@@ -1,7 +1,7 @@
 //! HTTP/1.x security validation, incremental framing state machine, and trusted/strict header scanners.
 
 use crate::{
-    _swar, bad_alnum_mask16, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, compact_items, ensure, eq_ascii_4, eq_ascii_7, has_us_le16, host_valid, is_all_vchar_sp,
+    _swar, bad_alnum, bad_alnum_mask16, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, compact_items, ensure, eq_ascii_4, eq_ascii_7, has_us_le16, host_valid,
     is_connection_name_10, is_host_name_4, is_nonzero16, masked_nonzero16, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore,
     span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us_mask16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK,
     SEC_FIRST_BYTE, SEC_FIRST_MASK_M1,
@@ -23,51 +23,30 @@ pub struct FramingState {
 }
 
 compact_items! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum NameKind { Other, Host, Expect, Connection, Upgrade, ContentLength, Http2Settings, TransferEncoding }
-    const FS_RESP: u32 = 1 << 0; const FS_NO_US: u32 = 1 << 1; const FS_TE_LIST: u32 = 1 << 2; const FS_BR: u32 = 1 << 3;
-    const FS_CRLF: u32 = 1 << 4; const FS_CL: u32 = 1 << 5; const FS_TE: u32 = 1 << 6; pub(crate) const FS_HOST: u32 = 1 << 7;
-    const FS_CHUNK: u32 = 1 << 8; const FS_H2: u32 = 1 << 9; const FS_H2C: u32 = 1 << 10; const FS_UPG: u32 = 1 << 11;
-    const FS_HOST_U: u32 = 1 << 12; const FS_KA: u32 = 1 << 13; const FS_CLOSE: u32 = 1 << 14; const FS_CUPG: u32 = 1 << 15;
-    const FS_EXPECT_100: u32 = 1 << 16; const FS_BAD_CRLF: u32 = 1 << 17;
-    const SEC_LEN_MASK: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
-    const RESP_LEN_MASK: u32 = (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(crate) enum NameKind { Other, Host, Expect, Connection, Upgrade, ContentLength, Http2Settings, TransferEncoding }
+    const FS_RESP: u32 = 1 << 0; const FS_NO_US: u32 = 1 << 1; const FS_TE_LIST: u32 = 1 << 2; const FS_BR: u32 = 1 << 3; const FS_CRLF: u32 = 1 << 4; const FS_CL: u32 = 1 << 5; const FS_TE: u32 = 1 << 6; pub(crate) const FS_HOST: u32 = 1 << 7;
+    const FS_CHUNK: u32 = 1 << 8; const FS_H2: u32 = 1 << 9; const FS_H2C: u32 = 1 << 10; const FS_UPG: u32 = 1 << 11; const FS_HOST_U: u32 = 1 << 12; const FS_KA: u32 = 1 << 13; const FS_CLOSE: u32 = 1 << 14; const FS_CUPG: u32 = 1 << 15;
+    const FS_EXPECT_100: u32 = 1 << 16; const FS_BAD_CRLF: u32 = 1 << 17; const SEC_LEN_MASK: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17); const RESP_LEN_MASK: u32 = (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
     const RESP_FIRST_MASK_M1: [u32; 16] = [0, 0, 0, 0, 0, 0, 1 << (b'u' & 31), 0, 0, 1 << (b'c' & 31), 0, 0, 0, 1 << (b'c' & 31), 0, 0];
     #[inline(always)] fn parse_cl_fast(vs: &[u8], max_cl: u64) -> Option<u64> { (vs.len().wrapping_sub(1) < 19).then(|| parse_cl_le19(vs).filter(|&v| v <= max_cl)).flatten() }
-    #[inline(always)] fn match_conn_fast(v: &[u8]) -> u32 {
-        match v.len() {
-            10 if (read_le_u64(v, 0) | 0x2020_2000_2020_2020) == _swar::pack8(b"keep-ali", 0) && (read_le_u16(v, 8) | 0x2020) == u16::from_le_bytes(*b"ve") => FS_KA,
-            7 if eq_ascii_4(v, 0, b"upgr") && eq_ascii_4(v, 3, b"rade") => FS_CUPG,
-            5 if (read_le_u32(v, 0) | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (v[4] | 0x20) == b'e' => FS_CLOSE,
-            _ => 0, } }
+    #[inline(always)] fn match_conn_fast(v: &[u8]) -> u32 { match v.len() { 10 if (read_le_u64(v, 0) | 0x2020_2000_2020_2020) == _swar::pack8(b"keep-ali", 0) && (read_le_u16(v, 8) | 0x2020) == u16::from_le_bytes(*b"ve") => FS_KA, 7 if eq_ascii_4(v, 0, b"upgr") && eq_ascii_4(v, 3, b"rade") => FS_CUPG, 5 if (read_le_u32(v, 0) | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (v[4] | 0x20) == b'e' => FS_CLOSE, _ => 0 } }
     impl FramingState {
-        /// Creates a request framing validator from `cfg`.
-        #[inline] pub fn new(cfg: &SecureConfig) -> Self { Self::init(false, cfg) }
-        /// Creates a response framing validator from `cfg`.
-        #[inline] pub fn new_response(cfg: &SecureConfig) -> Self { Self::init(true, cfg) }
-        /// Returns the first framing error recorded so far, if any.
-        #[inline] pub fn error(&self) -> Option<SecureError> { self.error }
-        /// Returns `true` if all observed line endings were strict CRLF.
-        #[inline] pub fn crlf_ok(&self) -> bool { (self.flags & FS_BAD_CRLF) == 0 }
-        /// Records whether a line ending was strict CRLF.
-        #[inline(always)] pub fn record_crlf(&mut self, crlf: bool) { self.flags |= u32::from(!crlf) * FS_BAD_CRLF; }
-        #[inline(always)] fn init(resp: bool, c: &SecureConfig) -> Self {
-            let f = |b, m| u32::from(b) * m;
-            Self { error: None, flags: f(resp, FS_RESP) | f(c.strict_no_underscores, FS_NO_US) | f(c.allow_te_list, FS_TE_LIST) | f(c.allow_browser_target, FS_BR) | f(c.strict_crlf, FS_CRLF), max_name: c.max_name.min(u32::MAX as usize) as u32, max_value: c.max_value.min(u32::MAX as usize) as u32, max_target: c.max_target.min(u32::MAX as usize) as u32, max_cl: c.max_content_length, cl_value: 0, host_span: Span::default(), upgrade_span: Span::default() } }
-        #[inline(always)]
-        pub(crate) fn try_fast_slice(&mut self, vs: Span, vb: &[u8], ver: u8, kind: NameKind) -> bool {
+        #[doc = "Creates a request framing validator from `cfg`."] #[inline] pub fn new(cfg: &SecureConfig) -> Self { Self::init(false, cfg) }
+        #[doc = "Creates a response framing validator from `cfg`."] #[inline] pub fn new_response(cfg: &SecureConfig) -> Self { Self::init(true, cfg) }
+        #[doc = "Returns the first framing error recorded so far, if any."] #[inline] pub fn error(&self) -> Option<SecureError> { self.error }
+        #[doc = "Returns `true` if all observed line endings were strict CRLF."] #[inline] pub fn crlf_ok(&self) -> bool { (self.flags & FS_BAD_CRLF) == 0 }
+        #[doc = "Records whether a line ending was strict CRLF."] #[inline(always)] pub fn record_crlf(&mut self, crlf: bool) { self.flags |= u32::from(!crlf) * FS_BAD_CRLF; }
+        #[inline(always)] fn init(resp: bool, c: &SecureConfig) -> Self { let f = |b, m| u32::from(b) * m; Self { error: None, flags: f(resp, FS_RESP) | f(c.strict_no_underscores, FS_NO_US) | f(c.allow_te_list, FS_TE_LIST) | f(c.allow_browser_target, FS_BR) | f(c.strict_crlf, FS_CRLF), max_name: c.max_name.min(u32::MAX as usize) as u32, max_value: c.max_value.min(u32::MAX as usize) as u32, max_target: c.max_target.min(u32::MAX as usize) as u32, max_cl: c.max_content_length, cl_value: 0, host_span: Span::default(), upgrade_span: Span::default() } }
+        #[inline(always)] pub(crate) fn try_fast_slice(&mut self, vs: Span, vb: &[u8], ver: u8, kind: NameKind) -> bool {
             use NameKind::*; match kind {
-                Other => true,
-                Host if (self.flags & (FS_RESP | FS_HOST)) == 0 => { (self.flags, self.host_span) = (self.flags | FS_HOST | FS_HOST_U, vs); true }
-                Host => (self.flags & FS_RESP) != 0,
-                Expect => { if (self.flags & FS_RESP) == 0 && vb.eq_ignore_ascii_case(b"100-continue") { self.flags |= FS_EXPECT_100; } true }
-                Connection => { let b = match_conn_fast(vb); self.flags |= b; b != 0 }
+                Other => true, Host if (self.flags & (FS_RESP | FS_HOST)) == 0 => { (self.flags, self.host_span) = (self.flags | FS_HOST | FS_HOST_U, vs); true } Host => (self.flags & FS_RESP) != 0,
+                Expect => { if (self.flags & FS_RESP) == 0 && vb.eq_ignore_ascii_case(b"100-continue") { self.flags |= FS_EXPECT_100; } true } Connection => { let b = match_conn_fast(vb); self.flags |= b; b != 0 }
                 ContentLength => (self.flags & FS_CL) == 0 && (1..=19).contains(&vb.len()) && parse_cl_le19(vb).is_some_and(|cl| cl <= self.max_cl && { (self.flags, self.cl_value) = (self.flags | FS_CL, cl); true }),
                 TransferEncoding => ver == 1 && (self.flags & FS_TE) == 0 && eq_ascii_7(vb, b"chun", b"nked") && { self.flags |= FS_TE | FS_CHUNK; true },
                 Upgrade => {
                     if (self.flags & FS_UPG) == 0 { (self.flags, self.upgrade_span) = (self.flags | FS_UPG, vs); }
-                    if vb.len() == 3 && (vb[0] | 0x20) == b'h' && vb[1] == b'2' && (vb[2] | 0x20) == b'c' { self.flags |= FS_H2C; return true; } !vb.contains(&b',')
-                } Http2Settings => { self.flags |= FS_H2; true } } }
+                    if vb.len() == 3 && (vb[0] | 0x20) == b'h' && vb[1] == b'2' && (vb[2] | 0x20) == b'c' { self.flags |= FS_H2C; return true; } !vb.contains(&b',') }
+                Http2Settings => { self.flags |= FS_H2; true } } }
         #[inline(always)] fn try_fast_span(&mut self, buf: &[u8], val: Span, ver: u8, k: NameKind) -> bool {
             let vb = if matches!(k, NameKind::Connection | NameKind::ContentLength | NameKind::TransferEncoding | NameKind::Expect | NameKind::Upgrade) { val.get(buf) } else { Some(&[][..]) };
             vb.is_some_and(|s| self.try_fast_slice(val, s, ver, k)) }
@@ -141,7 +120,7 @@ compact_items! {
             let (plen, len_mask, mut or_nl, mut or_vl, mut host_p, mut cl_val, mut rem, mut fl) = (pre.len(), if IS_RESP { RESP_LEN_MASK } else { SEC_LEN_MASK }, 0u32, 0u32, 0u64, 0u64, 0u64, 0u8);
             for (idx, hdr) in init.iter().enumerate() {
                 let (nl, vl) = (hdr.name.len, hdr.value.len); (or_nl, or_vl) = (or_nl | nl, or_vl | vl); let nl_u = nl as usize;
-                if (if IS_RESP { 7 } else { 4 }..=17).contains(&nl_u) && ((len_mask >> nl_u) & 1) != 0 {
+                if nl_u <= 17 && ((len_mask >> nl_u) & 1) != 0 {
                     let no = hdr.name.off as usize; if no + nl_u > plen { return None; }
                     if !IS_RESP && nl_u == 4 { if is_host_name_4(pre, no) { if (fl & 16) != 0 { return None; } (fl, host_p) = (fl | 16, (hdr.value.off as u64) | ((vl as u64) << 32)); } } else {
                         let f = pre[no] | 0x20;
@@ -240,48 +219,53 @@ compact_items! {
         ensure!(ok, SecureError::UnknownMethod); Ok(()) }
     /// Validates a request method against the 9-method whitelist (or tchar token syntax if `allow_any_method`).
     #[inline(always)] pub fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> { validate_method_slice(span_bytes(buf, method)?, config) }
-    #[inline(always)]
-    fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(
-        buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>,
-    ) -> Option<SecureMetadata> {
-        let blen = buf.len();
-        if !cfg.strict_crlf || hs.is_empty() || hs.len() > cfg.max_headers || ver > 1 || blen < 16 || (!TRUSTED && RESP && cfg.allow_relaxed_header_values) { return None; }
+    #[cold] #[inline(never)] fn validate_long_names<const TRUSTED: bool>(buf: &[u8], hs: &[Header], max_name: usize) -> bool {
+        for h in hs {
+            let (no, nl) = (h.name.off as usize, h.name.len as usize); if nl <= 16 { continue; }
+            if nl > 32 || nl > max_name || no + nl > buf.len() { return false; } let n = &buf[no..no + nl];
+            if nl == 17 && _swar::is_transfer_encoding_17(n) { return false; }
+            if TRUSTED { if !name_has_no_us_fast(buf, no, nl) { return false; } } else if is_nonzero16(or16(bad_alnum(chunk16(n, 0)), bad_alnum(chunk16(n, nl - 16)))) { return false; }
+        } true }
+    #[inline(always)] fn scan_values_bulk_crlf(s: &[u8], expected: usize) -> bool {
+        if s.len() > 8160 { return false; }
+        let ((chunks64, rem64), mut acc0, mut acc1, mut cnt0, mut cnt1) = (s.as_chunks::<64>(), [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32]);
+        for c in chunks64 { for i in 0..32 {
+            let (b0, b1) = (c[i], c[i + 32]);
+            acc0[i] |= b0.wrapping_sub(0x20).saturating_sub(0x5e).min(b0 ^ b'\r').min(b0 ^ b'\n'); acc1[i] |= b1.wrapping_sub(0x20).saturating_sub(0x5e).min(b1 ^ b'\r').min(b1 ^ b'\n');
+            cnt0[i] = cnt0[i].wrapping_add(u8::from((b0 & 0xe0) == 0)); cnt1[i] = cnt1[i].wrapping_add(u8::from((b1 & 0xe0) == 0));
+        } }
+        let (chunks32, rem) = rem64.as_chunks::<32>();
+        for c in chunks32 { for i in 0..32 { let b = c[i]; acc0[i] |= b.wrapping_sub(0x20).saturating_sub(0x5e).min(b ^ b'\r').min(b ^ b'\n'); cnt0[i] = cnt0[i].wrapping_add(u8::from((b & 0xe0) == 0)); } }
+        for i in 0..32 { acc0[i] |= acc1[i]; cnt0[i] = cnt0[i].wrapping_add(cnt1[i]); }
+        let mut cnt = cnt0.iter().fold(0usize, |a, &x| a + x as usize);
+        for &b in rem { if (b == b'\r') | (b == b'\n') { cnt += 1; } else if b.wrapping_sub(0x20) > 0x5e { return false; } }
+        !is_nonzero16(or16(*chunk16(&acc0, 0), *chunk16(&acc0, 16))) && cnt == expected }
+    #[inline(always)] fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>) -> Option<SecureMetadata> {
+        let blen = buf.len(); if !cfg.strict_crlf || hs.is_empty() || hs.len() > cfg.max_headers || ver > 1 || blen < 16 || (!TRUSTED && RESP && cfg.allow_relaxed_header_values) { return None; }
         let (lim16, lim2) = (blen - 16, blen - 2); if cfg.max_name < 16 || cfg.max_value < lim2 { return None; }
         if !RESP && let Some(ms) = method {
-            let (mo, ml) = (ms.off as usize, ms.len as usize); if mo != 0 || cfg.allow_any_method { return None; } let w = read_le_u32(buf, 0); let ok = match ml {
-                3 => (w & 0x00FF_FFFF) == 0x0054_4547 || (w & 0x00FF_FFFF) == 0x0054_5550,
-                4 => w == u32::from_le_bytes(*b"POST") || w == u32::from_le_bytes(*b"HEAD"),
-                _ => false,
-            }; if !ok { return None; }
+            let (mo, ml) = (ms.off as usize, ms.len as usize); if mo != 0 || cfg.allow_any_method { return None; } let w = read_le_u32(buf, 0);
+            if !match ml { 3 => (w & 0x00FF_FFFF) == 0x0054_4547 || (w & 0x00FF_FFFF) == 0x0054_5550, 4 => w == u32::from_le_bytes(*b"POST") || w == u32::from_le_bytes(*b"HEAD"), _ => false } { return None; }
         } let no0 = hs[0].name.off as usize;
         if no0 < 2 || no0 > blen || read_le_u16(buf, no0 - 2) != u16::from_le_bytes(*b"\r\n") || ((RESP || method.is_none()) && matches!(buf[0], b'\n' | b'\r')) { return None; }
-        let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut name_acc) = (0u32, 0u64, 0u64, 0u32, [0u8; 16]); for h in hs {
-            let (no, nl, mut vo, mut vl) = (h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize);
-            let (nm1, ve) = (nl.wrapping_sub(1), vo.wrapping_add(vl)); if ve < vo || ve > lim2 || no > lim16 || nm1 >= 16 { return None; }
-            crlf_diff |= (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32; if !TRUSTED && vl > 0 {
-                let sp = usize::from(buf[vo] == b' '); (vo, vl) = (vo + sp, vl - sp);
-                if vl > 0 && (!is_all_vchar_sp(&buf[vo..ve]) || (buf[vo] == b' ') | (buf[ve - 1] == b' ')) { return None; }
-            } let (c, idx) = (chunk16(buf, no), nm1 & 15); let (mask, first_tbl) = (&LEN_MASK[idx + 1], if RESP { &RESP_FIRST_MASK_M1 } else { &SEC_FIRST_MASK_M1 });
+        let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut prev_end, mut name_acc) = (0u32, 0u64, 0u64, 0u32, no0, [0u8; 16]); for h in hs {
+            let (no, nl, mut vo, mut vl) = (h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize); let (nm1, ve) = (nl.wrapping_sub(1), vo.wrapping_add(vl)); if ve < vo || ve > lim2 { return None; }
+            if !TRUSTED { crlf_diff |= u32::from((no < prev_end) | (vo < no.wrapping_add(nl))); prev_end = ve + 2; if vl > 0 { let sp = usize::from(buf[vo] == b' '); (vo, vl) = (vo + sp, vl - sp); if vl > 0 { crlf_diff |= u32::from((buf[vo] == b' ') | (buf[ve - 1] == b' ')); } } }
+            crlf_diff |= (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32; if nm1 >= 16 { flags |= 1 << 31; continue; }
+            if no > lim16 { return None; } let (c, idx) = (chunk16(buf, no), nm1 & 15); let (mask, first_tbl) = (&LEN_MASK[idx + 1], if RESP { &RESP_FIRST_MASK_M1 } else { &SEC_FIRST_MASK_M1 });
             name_acc = or16(name_acc, if TRUSTED { us_mask16(c, mask) } else { bad_alnum_mask16(c, mask) }); if ((first_tbl[idx] >> (c[0] & 31)) & 1) != 0 {
-                if nl <= 10 {
-                    if !RESP && nl == 4 { if is_host_name_4(buf, no) { if (flags & FS_HOST) != 0 { return None; } (flags, host_p) = (flags | FS_HOST, (vo as u64) | ((vl as u64) << 32)); } }
-                    else if nl == 10 { if is_connection_name_10(buf, no) { let b = match_conn_fast(&buf[vo..ve]); if b == 0 { return None; } flags |= b; } }
-                    else { return None; }
-                } else {
-                    if (flags & FS_CL) != 0 || !_swar::is_content_length_14(&buf[no..no + 14]) { return None; }
-                    (flags, cl_value) = (flags | FS_CL, parse_cl_fast(&buf[vo..ve], cfg.max_content_length)?); } }
+                if nl <= 10 { if !RESP && nl == 4 { if is_host_name_4(buf, no) { if (flags & FS_HOST) != 0 { return None; } (flags, host_p) = (flags | FS_HOST, (vo as u64) | ((vl as u64) << 32)); } } else if nl == 10 { if is_connection_name_10(buf, no) { let b = match_conn_fast(&buf[vo..ve]); if b == 0 { return None; } flags |= b; } } else { return None; } }
+                else { if (flags & FS_CL) != 0 || !_swar::is_content_length_14(&buf[no..no + 14]) { return None; } (flags, cl_value) = (flags | FS_CL, parse_cl_fast(&buf[vo..ve], cfg.max_content_length)?); } }
         } let last = hs[hs.len() - 1].value; let last_ve = last.off as usize + last.len as usize; let has_cl = (flags & FS_CL) != 0;
         if is_nonzero16(name_acc) || crlf_diff != 0 || last_ve + 4 > blen || read_le_u32(buf, last_ve) != u32::from_le_bytes(*b"\r\n\r\n") { return None; }
+        if (flags & (1 << 31)) != 0 && !validate_long_names::<TRUSTED>(buf, hs, cfg.max_name) { return None; }
+        if !TRUSTED && !scan_values_bulk_crlf(&buf[no0..last_ve], (hs.len() - 1) * 2) { return None; }
         let host = if !RESP {
             let has_host = (flags & FS_HOST) != 0; let hs_span = Span { off: host_p as u32, len: (host_p >> 32) as u32 };
-            if (ver == 1 && !has_host) || (has_host && !crate::host_alpha_fast(&buf[hs_span.off as usize..hs_span.off as usize + hs_span.len as usize])) { return None; }
-            if let Some(p) = path {
-                let (po, pl) = (p.off as usize, p.len as usize);
-                if pl == 0 || po + pl > blen || pl > cfg.max_target || buf[po] != b'/' || !uri::origin_target_fast(buf, po, pl) { return None; }
-            } has_host.then_some(hs_span)
+            if (ver == 1 && !has_host) || (has_host && { let hb = &buf[hs_span.off as usize..hs_span.off as usize + hs_span.len as usize]; !(crate::host_alpha_fast(hb) || uri::host_valid_impl(hb)) }) { return None; }
+            if let Some(p) = path { let (po, pl) = (p.off as usize, p.len as usize); if pl == 0 || po + pl > blen || pl > cfg.max_target || buf[po] != b'/' || !(uri::origin_target_fast(buf, po, pl) || uri::origin_target_fallback(buf, po, pl, cfg.allow_browser_target)) { return None; } } has_host.then_some(hs_span)
         } else { if matches!(status, Some(s) if (s < 200 || s == 204) && has_cl) { return None; } None };
-        Some(SecureMetadata { content_length: has_cl.then_some(cl_value), is_chunked: false, host, upgrade: None, h2c_upgrade: false, connection: ConnectionSignals(((flags >> 13) & 0x7) as u8), expect_100_continue: false })
-    }
+        Some(SecureMetadata { content_length: has_cl.then_some(cl_value), is_chunked: false, host, upgrade: None, h2c_upgrade: false, connection: ConnectionSignals(((flags >> 13) & 0x7) as u8), expect_100_continue: false }) }
     #[inline(never)] fn validate_entry<const T: bool, const RESP: bool>(buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
         if let Some(meta) = try_validate_fast::<T, RESP>(buf, hs, cfg, ver, method, path, status) { return Ok(meta); }
         validate_headers_loop::<T, RESP>(buf, hs, cfg, ver, method, path, status) }
@@ -327,22 +311,14 @@ compact_items! {
                     return fail_with_eol(buf, &hs[..idx + 1], crlf_bad, &mut fr, e); } }
         }
         if crlf { finish_trailing_crlf(buf, hs, 0, crlf_bad, &mut fr)?; } fr.finish(buf, req_method, req_path, ver, if RESP { status } else { None }) }
-    /// Fail-closed response header validator over already-parsed spans.
-    #[inline] pub fn validate_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> { validate_entry::<false, true>(buf, headers, config, version, None, None, status) }
-    /// Response framing validator over spans already syntax-validated by `marbhttp-header`.
-    #[inline] pub fn validate_preparsed_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> { validate_entry::<true, true>(buf, headers, config, version, None, None, status) }
-    /// Fail-closed request header validator over already-parsed spans.
-    #[inline] pub fn validate_request_headers_strict(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> { validate_entry::<false, false>(buf, headers, config, version, method, path, None) }
-    /// Request framing validator over spans already syntax-validated by `marbhttp-header`.
-    #[inline] pub fn validate_preparsed_request_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> { validate_entry::<true, false>(buf, headers, config, version, method, path, None) }
-    /// Obfuscated-header matching bitmask for RFC 9110 §6.5.1 forbidden trailer names.
-    #[doc(hidden)] pub const OBF_TRAILER: u8 = 1;
-    /// Obfuscated-header matching bitmask for HTTP/1.x framing/hop-by-hop security headers.
-    #[doc(hidden)] pub const OBF_FRAMING: u8 = 2;
-    /// Obfuscated-header matching bitmask for headers forbidden inside `Connection`.
-    #[doc(hidden)] pub const OBF_CONN: u8 = 4;
-    const OBF_F: u8 = OBF_TRAILER | OBF_FRAMING;
-    const OBF_C: u8 = OBF_TRAILER | OBF_FRAMING | OBF_CONN;
+    #[doc = "Fail-closed response header validator over already-parsed spans."] #[inline] pub fn validate_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> { validate_entry::<false, true>(buf, headers, config, version, None, None, status) }
+    #[doc = "Response framing validator over spans already syntax-validated by `marbhttp-header`."] #[inline] pub fn validate_preparsed_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> { validate_entry::<true, true>(buf, headers, config, version, None, None, status) }
+    #[doc = "Fail-closed request header validator over already-parsed spans."] #[inline] pub fn validate_request_headers_strict(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> { validate_entry::<false, false>(buf, headers, config, version, method, path, None) }
+    #[doc = "Request framing validator over spans already syntax-validated by `marbhttp-header`."] #[inline] pub fn validate_preparsed_request_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> { validate_entry::<true, false>(buf, headers, config, version, method, path, None) }
+    #[doc = "Obfuscated-header matching bitmask for RFC 9110 §6.5.1 forbidden trailer names."] #[doc(hidden)] pub const OBF_TRAILER: u8 = 1;
+    #[doc = "Obfuscated-header matching bitmask for HTTP/1.x framing/hop-by-hop security headers."] #[doc(hidden)] pub const OBF_FRAMING: u8 = 2;
+    #[doc = "Obfuscated-header matching bitmask for headers forbidden inside `Connection`."] #[doc(hidden)] pub const OBF_CONN: u8 = 4;
+    const OBF_F: u8 = OBF_TRAILER | OBF_FRAMING; const OBF_C: u8 = OBF_TRAILER | OBF_FRAMING | OBF_CONN;
     macro_rules! define_forbidden_trailers {
         ($(($l:literal, $c:literal => $($lit:literal : $mask:ident)|+)),* $(,)?) => {
             const FORBIDDEN_TRAILERS: &[(&[u8], u8)] = &[$($(($lit, $mask),)+)*];

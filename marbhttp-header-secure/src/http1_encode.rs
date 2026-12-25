@@ -30,10 +30,10 @@ compact_items! {
             500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout", 505 => "HTTP Version Not Supported",
             506 => "Variant Also Negotiates", 507 => "Insufficient Storage", 508 => "Loop Detected", 510 => "Not Extended", 511 => "Network Authentication Required", _ => "",
         } }
-    #[inline(always)] fn validate_outbound_headers<'a, I: ExactSizeIterator<Item = (&'a [u8], &'a [u8])>>(headers: I, fr: &mut FramingState, cfg: &SecureConfig, is_req: bool) -> Result<(usize, Option<&'a [u8]>), SecureError> {
+    #[inline(always)] fn validate_outbound_headers<'a, const PREVALIDATED: bool, I: ExactSizeIterator<Item = (&'a [u8], &'a [u8])>>(headers: I, fr: &mut FramingState, cfg: &SecureConfig, is_req: bool, may_have_us: bool) -> Result<(usize, Option<&'a [u8]>), SecureError> {
         ensure!(headers.len() <= cfg.max_headers, SecureError::TooLarge); let (mut total, mut host_val) = (0usize, None); for (name, value) in headers {
-            ensure!(!name.is_empty(), SecureError::MalformedHeaderName); ensure!(name.len() <= cfg.max_name && value.len() <= cfg.max_value, SecureError::TooLarge);
-            let us = tchar_name_valid_no_us(name)?; ensure!(value_control_free(value), SecureError::MalformedHeaderValue);
+            ensure!(name.len() <= cfg.max_name && value.len() <= cfg.max_value, SecureError::TooLarge);
+            let us = if PREVALIDATED { may_have_us && name.contains(&b'_') } else { ensure!(!name.is_empty(), SecureError::MalformedHeaderName); let u = tchar_name_valid_no_us(name)?; ensure!(value_control_free(value), SecureError::MalformedHeaderValue); u };
             if us || _swar::maybe_security_header_first(name.len(), name[0]) {
                 let kind = if us { NameKind::Other } else { classify_name_kind(name) }; if us || kind != NameKind::Other {
                     let vb = trim_slice(value, 0).0; if !us && kind == NameKind::Host && is_req {
@@ -56,9 +56,9 @@ compact_items! {
         if let Some(dst) = out.try_claim_slice(total) { write_http1_head_slice(start_line, headers, dst); return Ok(()); }
         if total <= 512 { let mut tmp = [0u8; 512]; write_http1_head_slice(start_line, headers, &mut tmp[..total]); return out.try_extend_from_slice(&tmp[..total]); }
         out.reserve(total); write_http1_head_extend(start_line, headers, out) }
-    #[inline(always)] fn encode_http1_request_head_iter<'a, I: ExactSizeIterator<Item = (&'a [u8], &'a [u8])> + Clone, S: ByteSink + ?Sized>(method: &[u8], target: &[u8], headers: I, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
+    #[inline(always)] fn encode_http1_request_head_iter<'a, const PREVALIDATED: bool, I: ExactSizeIterator<Item = (&'a [u8], &'a [u8])> + Clone, S: ByteSink + ?Sized>(method: &[u8], target: &[u8], headers: I, cfg: &SecureConfig, may_have_us: bool, out: &mut S) -> Result<usize, Http1EncodeError> {
         validate_method_slice(method, cfg)?; let mut fr = FramingState::new(cfg);
-        let (hdr_bytes, host_val) = validate_outbound_headers(headers.clone(), &mut fr, cfg, true)?; let (cl, te) = fr.finish_framing(1, None)?;
+        let (hdr_bytes, host_val) = validate_outbound_headers::<PREVALIDATED, _>(headers.clone(), &mut fr, cfg, true, may_have_us)?; let (cl, te) = fr.finish_framing(1, None)?;
         let hv = host_val.ok_or(Http1EncodeError::Security(SecureError::MissingHost))?;
         ensure!(!((cl.is_some() || te) && method == b"CONNECT"), Http1EncodeError::Security(SecureError::UnexpectedBody));
         ensure!(!target.is_empty(), Http1EncodeError::Security(SecureError::MalformedRequestTarget));
@@ -68,15 +68,15 @@ compact_items! {
         let total = method.len().checked_add(1).and_then(|n| n.checked_add(target.len())).and_then(|n| n.checked_add(13)).and_then(|n| n.checked_add(hdr_bytes)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
         ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
         write_http1_head(&[method, b" ", target, b" HTTP/1.1\r\n"], total, headers, out)?; Ok(total) }
-    #[inline(always)] fn encode_http1_response_head_iter<'a, I: ExactSizeIterator<Item = (&'a [u8], &'a [u8])> + Clone, S: ByteSink + ?Sized>(status: u16, headers: I, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
+    #[inline(always)] fn encode_http1_response_head_iter<'a, const PREVALIDATED: bool, I: ExactSizeIterator<Item = (&'a [u8], &'a [u8])> + Clone, S: ByteSink + ?Sized>(status: u16, headers: I, cfg: &SecureConfig, may_have_us: bool, out: &mut S) -> Result<usize, Http1EncodeError> {
         ensure!((100..=599).contains(&status), Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid))); let mut fr = FramingState::new_response(cfg);
-        let (hdr_bytes, _) = validate_outbound_headers(headers.clone(), &mut fr, cfg, false)?; fr.finish_framing(1, Some(status))?;
+        let (hdr_bytes, _) = validate_outbound_headers::<PREVALIDATED, _>(headers.clone(), &mut fr, cfg, false, may_have_us)?; fr.finish_framing(1, Some(status))?;
         let (reason, prefix) = (canonical_reason(status).as_bytes(), http1_status_prefix(status));
         let total = prefix.len().checked_add(reason.len()).and_then(|n| n.checked_add(4)).and_then(|n| n.checked_add(hdr_bytes)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
         ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
         write_http1_head(&[prefix.as_slice(), reason, b"\r\n"], total, headers, out)?; Ok(total) }
-    #[doc = "Validates and encodes an outbound HTTP/1.1 request head into `out` in a single allocation-free claim, returning bytes written."] pub fn encode_http1_request_head<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> { encode_http1_request_head_iter(method, target, headers.iter().copied(), cfg, out) }
-    #[doc = "Validates and encodes an outbound HTTP/1.1 response head (with canonical RFC 9110 reason phrase) into `out`, returning bytes written."] pub fn encode_http1_response_head<S: ByteSink + ?Sized>(status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> { encode_http1_response_head_iter(status, headers.iter().copied(), cfg, out) }
-    #[doc = "Validates and encodes an outbound HTTP/1.1 request head directly from a [`crate::HeaderMap`] into `out`, returning bytes written."] #[cfg(feature = "alloc")] pub fn encode_http1_request_head_map<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> { encode_http1_request_head_iter(method, target, headers.iter(), cfg, out) }
-    #[doc = "Validates and encodes an outbound HTTP/1.1 response head directly from a [`crate::HeaderMap`] into `out`, returning bytes written."] #[cfg(feature = "alloc")] pub fn encode_http1_response_head_map<S: ByteSink + ?Sized>(status: u16, headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> { encode_http1_response_head_iter(status, headers.iter(), cfg, out) }
+    #[doc = "Validates and encodes an outbound HTTP/1.1 request head into `out` in a single allocation-free claim, returning bytes written."] pub fn encode_http1_request_head<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> { encode_http1_request_head_iter::<false, _, _>(method, target, headers.iter().copied(), cfg, true, out) }
+    #[doc = "Validates and encodes an outbound HTTP/1.1 response head (with canonical RFC 9110 reason phrase) into `out`, returning bytes written."] pub fn encode_http1_response_head<S: ByteSink + ?Sized>(status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> { encode_http1_response_head_iter::<false, _, _>(status, headers.iter().copied(), cfg, true, out) }
+    #[doc = "Validates and encodes an outbound HTTP/1.1 request head directly from a [`crate::HeaderMap`] into `out`, returning bytes written."] #[cfg(feature = "alloc")] pub fn encode_http1_request_head_map<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> { encode_http1_request_head_iter::<true, _, _>(method, target, headers.iter(), cfg, headers.may_have_underscore(), out) }
+    #[doc = "Validates and encodes an outbound HTTP/1.1 response head directly from a [`crate::HeaderMap`] into `out`, returning bytes written."] #[cfg(feature = "alloc")] pub fn encode_http1_response_head_map<S: ByteSink + ?Sized>(status: u16, headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> { encode_http1_response_head_iter::<true, _, _>(status, headers.iter(), cfg, headers.may_have_underscore(), out) }
 }
