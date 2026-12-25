@@ -290,34 +290,29 @@ compact_items! {
             if i >= v.len() { return Ok(None); } } }
     #[inline(always)] fn scan_trl_val_ctl_inner(v: &[u8]) -> usize { scan_val_ctl_or_eol(v).ok().flatten().unwrap_or(usize::MAX) }
     #[cold] #[inline(never)] fn scan_short_trailer_line<const CHECK_CTL: bool>(lim: &[u8], max_name: usize) -> Option<(usize, usize)> {
-        let eol = if CHECK_CTL { scan_trl_val_ctl_inner(lim) } else { scan_bytes_swar::<false>(lim) }; if eol == usize::MAX { return None; }
-        let c = find_colon_swar(&lim[..eol.min(max_name.saturating_add(1))]); (c < eol).then_some((c, eol)) }
+        let eol = if CHECK_CTL { scan_trl_val_ctl_inner(lim) } else { scan_bytes_swar::<false>(lim) };
+        if eol == usize::MAX { return None; } find_col_slow::<CHECK_CTL>(lim, eol, max_name).map(|c| (c, eol)) }
     #[inline(always)] fn scan_eol_tail<const CHECK_CTL: bool>(lim: &[u8], mut base: usize) -> usize {
         while base + 32 <= lim.len() { let m = mask_eol32::<CHECK_CTL>(lim[base..].first_chunk::<32>().unwrap()); if m != 0 { return base + m.trailing_zeros() as usize; } base += 32; }
         if base < lim.len() { let m = mask_eol32::<CHECK_CTL>(lim.last_chunk::<32>().unwrap()); if m != 0 { return lim.len() - 32 + m.trailing_zeros() as usize; } } usize::MAX }
     #[inline(always)] fn is_common_hdr_byte(b: u8) -> bool { (((b | 0x20).wrapping_add(31) as i8) < -102i8) | ((b.wrapping_add(80) as i8) < -118i8) | (b == b'-') }
-    #[inline(always)] fn name_tchar_no_us(name: &[u8]) -> bool {
-        if name.len() <= 16 {
-            if let (Some(a), Some(b)) = (name.first_chunk::<8>(), name.last_chunk::<8>()) { let ab = [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]; if mask16(&ab, |c| !is_common_hdr_byte(c)) == 0 { return true; } }
-            else if let (Some(a), Some(b)) = (name.first_chunk::<4>(), name.last_chunk::<4>()) && a.iter().chain(b).all(|&c| is_common_hdr_byte(c)) { return true; }
-        } name_tchar_no_us_slow(name) }
-    #[cold] #[inline(never)] fn name_tchar_no_us_slow(name: &[u8]) -> bool { validate_token_name(name) == Some(false) }
+    #[cold] #[inline(never)] fn find_col_slow<const CHECK_CTL: bool>(lim: &[u8], eol: usize, max_name: usize) -> Option<usize> { let c = find_colon_swar(&lim[..eol.min(max_name.saturating_add(1))]); (c > 0 && c < eol && (!CHECK_CTL || validate_token_name(&lim[..c]) == Some(false))).then_some(c) }
     #[cold] #[inline(never)] fn trim_ows_cold(s: &[u8]) -> &[u8] { trim_ows(s) }
-    #[inline(always)] fn trim_ows_fast(mut s: &[u8]) -> &[u8] { if let Some((&b' ', r)) = s.split_first() { s = r; }
+    #[inline(always)] pub(crate) fn trim_ows_fast(mut s: &[u8]) -> &[u8] { if let Some((&b' ', r)) = s.split_first() { s = r; }
         if let (Some(&f), Some(&l)) = (s.first(), s.last()) && ((f == b' ') | (f == b'\t') | (l == b' ') | (l == b'\t')) { trim_ows_cold(s) } else { s } }
     #[inline(always)] fn mask_eol32<const CHECK_CTL: bool>(c: &[u8; 32]) -> u32 { if CHECK_CTL { mask32(c, |b| (b.wrapping_add(1) as i8) < 0x21i8) } else { mask32(c, |b| (b == b'\r') | (b == b'\n')) } }
     #[doc(hidden)] #[inline(always)] pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize, max_name: usize, strict_crlf: bool) -> Option<(usize, usize, usize)> {
         let lim = if rem.len() <= max_line { rem } else { &rem[..max_line + 1] };
         let (col, eol) = if let Some(c0) = lim.first_chunk::<32>() {
-            let (m0, m_col) = (mask_eol32::<CHECK_CTL>(c0), mask32(c0, |b| b == b':'));
+            let m0 = mask_eol32::<CHECK_CTL>(c0);
             let eol = if m0 != 0 { m0.trailing_zeros() as usize }
                 else if let Some(c1) = lim[32..].first_chunk::<32>() { let m1 = mask_eol32::<CHECK_CTL>(c1); if m1 != 0 { 32 + m1.trailing_zeros() as usize } else { let p = scan_eol_tail::<CHECK_CTL>(lim, 64); if p == usize::MAX { return None; } p } }
                 else { let m1 = mask_eol32::<CHECK_CTL>(lim.last_chunk::<32>().unwrap()); if m1 == 0 { return None; } lim.len() - 32 + m1.trailing_zeros() as usize };
-            let col = if m_col != 0 { let c = m_col.trailing_zeros() as usize; if c < eol { c } else { return None; } } else if eol > 32 { let c = 32 + find_colon_swar(&lim[32..eol.min(max_name.saturating_add(1))]); if c >= eol { return None; } c } else { return None; }; (col, eol)
+            let col = if CHECK_CTL { let c = mask16(c0.first_chunk::<16>().unwrap(), |b| !is_common_hdr_byte(b)).trailing_zeros() as usize; if c > 0 && c <= 16 && c0[c] == b':' { c } else if c == 16 { let c2 = 16 + mask16(c0.last_chunk::<16>().unwrap(), |b| !is_common_hdr_byte(b)).trailing_zeros() as usize; if c2 < 32 && c0[c2] == b':' { c2 } else { find_col_slow::<true>(lim, eol, max_name)? } } else { find_col_slow::<true>(lim, eol, max_name)? } }
+                else { let m_col = mask32(c0, |b| b == b':'); if m_col != 0 { let c = m_col.trailing_zeros() as usize; if c < eol { c } else { return None; } } else if eol > 32 { find_col_slow::<false>(lim, eol, max_name)? } else { return None; } }; (col, eol)
         } else { scan_short_trailer_line::<CHECK_CTL>(lim, max_name)? };
         if eol > max_line || col == 0 || col > max_name { return None; }
-        let after = if starts_with_crlf(&rem[eol..]) { eol + 2 } else if !strict_crlf && rem[eol] == b'\n' { eol + 1 } else { return None; };
-        if CHECK_CTL && !name_tchar_no_us(&rem[..col]) { return None; } Some((col, eol, after)) }
+        let after = if starts_with_crlf(&rem[eol..]) { eol + 2 } else if !strict_crlf && rem[eol] == b'\n' { eol + 1 } else { return None; }; Some((col, eol, after)) }
     #[inline(always)] fn find_colon_swar(s: &[u8]) -> usize { let (mut base, (c8, r8)) = (0usize, s.as_chunks::<8>()); for c in c8 { let m = word_has_mask(u64::from_le_bytes(*c), b':'); if m != 0 { return base + (m.trailing_zeros() >> 3) as usize; } base += 8; } for &b in r8 { if b == b':' { return base; } base += 1; } base }
     /// Single-pass pure-safe AVX2+SWAR trailer scanner for both chunked and standalone blocks.
     #[doc(hidden)] #[inline(always)] pub fn scan_trailers_block<'a, const STANDALONE: bool, const HAS_CB: bool, const CHECK_CTL: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(buf: &'a [u8], (pos, cnt, lim, rem_bytes): (usize, usize, usize, usize), strict_crlf: bool, (max_trailers, max_line): (usize, usize), mut check_name: F, mut on_trl: T) -> FastTrailerScan {
@@ -408,7 +403,7 @@ compact_items! {
                 if d3 == 0xFF { (v2, 3) } else { let v3 = (v2 << 4) | d3 as usize; if (w >> 32) as u16 == CRLF_U16 { return Some((v3, 6, 4, 0)); } (v3, 4) } } };
         if eff_me >= 2 && ((w >> (n * 8)) as u8) == b';' { scan_simple_ext_end(s, n + 1, s.len().min(n.saturating_add(eff_me))).map(|p| (sz, p + 2, n, p - n)) } else { None } }
     #[inline(always)] fn is_zero_chunk_end(s: &[u8]) -> bool { let [b'0', b1, b2, b3, b4, ..] = *s else { return false }; u32::from_le_bytes([b1, b2, b3, b4]) == CRLF2_U32 }
-    #[inline(always)] fn is_crlf_zero_end(s: &[u8]) -> bool { let Some(t) = s.first_chunk::<7>() else { return false }; u32::from_le_bytes([t[0], t[1], t[2], t[3]]) == u32::from_le_bytes(*b"\r\n0\r") && u32::from_le_bytes([t[3], t[4], t[5], t[6]]) == CRLF2_U32 }
+    #[inline(always)] fn is_crlf_zero_end(s: &[u8]) -> bool { let Some(t) = s.first_chunk::<7>() else { return false }; ((u32::from_le_bytes([t[0], t[1], t[2], t[3]]) ^ u32::from_le_bytes(*b"\r\n0\r")) | (u32::from_le_bytes([t[3], t[4], t[5], t[6]]) ^ CRLF2_U32)) == 0 }
     #[inline(always)] fn parse_chunk_size_slice(s: &[u8], me: usize, st: bool) -> R<(u64, &[u8])> { if let Some((sz, hdr, _, _)) = parse_chunk_hdr_fast(s, 0) { return Ok((sz as u64, &s[hdr..])); } parse_chunk_size_slow_ext(s, me, st).map(|(sz, r, _)| (sz, r)) }
     #[doc = "Parses one chunk-size line from `buf[pos..]`, returning `(size, data_start)`."] #[inline(always)] pub fn parse_chunk_size_line(buf: &[u8], pos: usize, cfg: &BodyConfig) -> R<(u64, usize)> { let s = buf.get(pos..).ok_or(BE::Incomplete)?; let (sz, rest) = parse_chunk_size_slice(s, cfg.max_extension, cfg.strict_crlf)?; Ok((sz, pos + s.len() - rest.len())) }
     #[doc = "Zero-allocation iterator over a raw HTTP trailer block enforcing [`BodyPolicy`] limits and OWS trimming."]
@@ -644,7 +639,7 @@ compact_items! {
     #[doc = "Zero-copy streaming / pull Content-Length decoder."] #[derive(Clone, Debug)] pub struct ClDecoder<P = BodyConfig> { remaining: u64, total: u64, state: ClState, _policy: PhantomData<P> }
     impl<P: BodyPolicy> ClDecoder<P> {
         #[doc = "Creates a new Content-Length decoder for `cl` bytes under `config`."] #[inline(always)] pub fn new(cl: u64, config: P) -> Result<Self, P::Error> { if cl > config.max_body() { Err(P::Error::from(BE::BodyTooLarge)) } else { Ok(Self { remaining: cl, total: 0, state: ClState::Active, _policy: PhantomData }) } }
-        #[inline(always)] fn latched_err(&self) -> Option<P::Error> { match self.state { ClState::Active => None, ClState::ErroredTooLarge => Some(P::Error::from(BE::BodyTooLarge)), ClState::ErroredIncomplete => Some(P::Error::from(BE::Incomplete)) } }
+        #[cold] #[inline(never)] fn latched_err_cold(&self) -> P::Error { match self.state { ClState::ErroredTooLarge => P::Error::from(BE::BodyTooLarge), _ => P::Error::from(BE::Incomplete) } } #[inline(always)] fn latched_err(&self) -> Option<P::Error> { (self.state != ClState::Active).then(|| self.latched_err_cold()) }
         #[doc = "Resets the decoder for a new `cl` byte length under `config`."] #[inline(always)] pub fn reset(&mut self, cl: u64, config: P) -> Result<(), P::Error> { match Self::new(cl, config) { Ok(d) => { *self = d; Ok(()) } Err(e) => { *self = Self { remaining: 0, total: 0, state: ClState::ErroredTooLarge, _policy: PhantomData }; Err(e) } } }
         #[doc = "Verifies that all expected Content-Length bytes were received before EOF."] #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> { if let Some(e) = self.latched_err() { Err(e) } else if self.remaining == 0 { Ok(()) } else { self.state = ClState::ErroredIncomplete; Err(P::Error::from(BE::Incomplete)) } }
         #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."] #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> { if let Some(e) = self.latched_err() { return Err(e); } let take = self.remaining.min(buf.len() as u64) as usize; if take == 0 { return Ok(if self.remaining == 0 { Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } }); } (self.remaining, self.total) = (self.remaining - take as u64, self.total + take as u64); Ok(Step::Data { data: &buf[..take], consumed: take }) }

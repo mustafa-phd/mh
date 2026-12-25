@@ -13,7 +13,7 @@
 
 use marbhttp_header_secure::{_swar::u64_dec_len, bail_if, binary_http::write_atomic, compact_items, doc_struct_enum, trim_ows, value_control_free, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS};
 
-use crate::{find_byte_simd, find_two_bytes_simd, scan_bytes_swar, scan_tchar_no_us, scan_val_ctl_or_eol, validate_token_name, HEX_UPPER};
+use crate::{find_byte_simd, find_two_bytes_simd, scan_bytes_swar, scan_tchar_no_us, scan_trailer_line_fast, scan_val_ctl_or_eol, trim_ows_fast, validate_token_name, HEX_UPPER};
 
 compact_items! {
     #[doc = "Maximum RFC 2046 boundary length in bytes (`70`)."] pub const MAX_BOUNDARY_LEN: usize = 70;
@@ -102,14 +102,19 @@ compact_items! {
             if self.hdr_scanned == 0 && (buf[0] == b'\r' || buf[0] == b'\n') {
                 let consumed = if buf[0] == b'\r' { if buf.len() < 2 { return Ok(MS::Incomplete { consumed: 0 }); } bail_if!(buf[1] != b'\n', ME::MalformedHeader); 2 } else { bail_if!(self.config.strict_crlf, ME::MalformedHeader); 1 };
                 bail_if!(rules.is_some_and(|r| r.allowlist_only) && (self.flags & MP_FLG_ALLOWED) == 0, ME::FieldNotAllowed); self.state = DecState::Body; return Ok(MS::HeadersEnd { consumed });
-            } let (max_line, lim) = (self.config.max_part_header_line, buf.len().min(self.config.max_part_header_line.saturating_add(1)));
+            } let max_line = self.config.max_part_header_line; if self.hdr_scanned == 0 && self.hdr_colon == usize::MAX && let Some((col, eol, after)) = scan_trailer_line_fast::<true>(buf, max_line, max_line, self.config.strict_crlf) { self.flags &= !MP_FLG_US; return self.finish_header(buf, col, eol, after, rules); }
+            let lim = buf.len().min(max_line.saturating_add(1));
             if self.hdr_colon == usize::MAX {
                 let fc = if self.hdr_scanned == 0 { scan_tchar_no_us(&buf[..lim]) } else { 0 };
                 let (col, has_us) = if fc > 0 && fc < lim && buf[fc] == b':' { (fc, false) } else { let rel = scan_bytes_swar::<true>(&buf[self.hdr_scanned..lim]); if rel == usize::MAX { self.hdr_scanned = lim; bail_if!(buf.len() > max_line, ME::HeaderLineTooLong); self.check_header_budget(buf)?; return Ok(MS::Incomplete { consumed: 0 }); } let c = self.hdr_scanned + rel; bail_if!(buf[c] != b':', ME::MalformedHeader); (c, validate_token_name(&buf[..c]).ok_or(ME::MalformedHeader)?) };
                 (self.hdr_colon, self.hdr_scanned, self.flags) = (col, col + 1, (self.flags & !MP_FLG_US) | if has_us { MP_FLG_US } else { 0 });
             } let col = self.hdr_colon; match scan_val_ctl_or_eol(&buf[self.hdr_scanned..lim]) {
-                Ok(Some(rel)) => { let eol = self.hdr_scanned + rel; let after = if buf[eol] == b'\r' { if eol + 1 >= buf.len() { bail_if!(eol > max_line, ME::HeaderLineTooLong); self.hdr_scanned = eol; self.check_header_budget(buf)?; return Ok(MS::Incomplete { consumed: 0 }); } bail_if!(buf[eol + 1] != b'\n', ME::MalformedHeader); eol + 2 } else { bail_if!(self.config.strict_crlf, ME::MalformedHeader); eol + 1 }; bail_if!(eol > max_line, ME::HeaderLineTooLong); self.part_header_count += 1; bail_if!(self.part_header_count > self.config.max_part_headers, ME::TooManyHeaders); (self.part_header_bytes, self.total_header_bytes) = (self.part_header_bytes.saturating_add(after), self.total_header_bytes.saturating_add(after)); bail_if!(self.part_header_bytes > self.config.max_header_bytes_per_part || self.total_header_bytes > self.config.max_total_header_bytes, ME::HeaderBytesTooLarge); (self.hdr_scanned, self.hdr_colon) = (0, usize::MAX); let (name, value) = (&buf[..col], trim_ows(&buf[col + 1..eol])); if let Some(r) = rules && name.len() == 19 && name.eq_ignore_ascii_case(b"content-disposition") { self.apply_field_rules(value, r)?; } Ok(MS::Header { name, value, consumed: after }) }
+                Ok(Some(rel)) => { let eol = self.hdr_scanned + rel; let after = if buf[eol] == b'\r' { if eol + 1 >= buf.len() { bail_if!(eol > max_line, ME::HeaderLineTooLong); self.hdr_scanned = eol; self.check_header_budget(buf)?; return Ok(MS::Incomplete { consumed: 0 }); } bail_if!(buf[eol + 1] != b'\n', ME::MalformedHeader); eol + 2 } else { bail_if!(self.config.strict_crlf, ME::MalformedHeader); eol + 1 }; bail_if!(eol > max_line, ME::HeaderLineTooLong); (self.hdr_scanned, self.hdr_colon) = (0, usize::MAX); self.finish_header(buf, col, eol, after, rules) }
                 Ok(None) => { bail_if!(lim > max_line, ME::HeaderLineTooLong); self.hdr_scanned = lim; self.check_header_budget(buf)?; Ok(MS::Incomplete { consumed: 0 }) } Err(()) => Err(ME::MalformedHeader), } }
+        #[inline(always)] fn finish_header<'a>(&mut self, buf: &'a [u8], col: usize, eol: usize, after: usize, rules: Option<&MultipartFieldRules<'_>>) -> Result<MS<'a>, ME> {
+            self.part_header_count += 1; bail_if!(self.part_header_count > self.config.max_part_headers, ME::TooManyHeaders); (self.part_header_bytes, self.total_header_bytes) = (self.part_header_bytes.saturating_add(after), self.total_header_bytes.saturating_add(after));
+            bail_if!(self.part_header_bytes > self.config.max_header_bytes_per_part || self.total_header_bytes > self.config.max_total_header_bytes, ME::HeaderBytesTooLarge); let (name, value) = (&buf[..col], trim_ows_fast(&buf[col + 1..eol]));
+            if let Some(r) = rules && name.len() == 19 && name.eq_ignore_ascii_case(b"content-disposition") { self.apply_field_rules(value, r)?; } Ok(MS::Header { name, value, consumed: after }) }
         #[inline] fn emit_body<'a>(&mut self, data: &'a [u8]) -> Result<MS<'a>, ME> { let (np, nt) = (self.part_body_bytes.saturating_add(data.len() as u64), self.total_body_bytes.saturating_add(data.len() as u64)); bail_if!(np > self.active_part_max_body, ME::PartBodyTooLarge); bail_if!(nt > self.config.max_total_body, ME::TotalBodyTooLarge); (self.part_body_bytes, self.total_body_bytes) = (np, nt); Ok(MS::Body { data, consumed: data.len() }) }
         fn step_body<'a>(&mut self, buf: &'a [u8]) -> Result<MS<'a>, ME> {
             if buf.is_empty() { return Ok(MS::Incomplete { consumed: 0 }); }
