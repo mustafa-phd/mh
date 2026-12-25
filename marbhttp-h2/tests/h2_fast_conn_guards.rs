@@ -1,13 +1,12 @@
 mod common;
-#[path = "common/hdr.rs"]
-mod hdr;
+#[path = "common/hdr_end.rs"]
+mod hdr_end;
 marbhttp_header_secure::compact_items! {
-    use common::{enc_frame, enc_headers};
+    use common::{enc_frame, enc_headers}; use hdr_end::hdr_f;
     use marbhttp_h2::{encode_int, encode_settings, huffman_encode_into, parse_frame, validate_h2_request, validate_h2_trailers, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, RequestMethod, Setting, SettingId, StreamPriority, StreamState};
     use marbhttp_header_secure::{SecureConfig, SecureError};
     fn encode_req(headers: &[(&[u8], &[u8])], use_dyn: bool) -> Vec<u8> { enc_headers(headers, if use_dyn { 4096 } else { 0 }) }
     fn decode_req(block: &[u8]) -> HeaderBlockScratch { let (mut dec, mut sc) = (HpackDecoder::default(), HeaderBlockScratch::new()); dec.decode_into(block, &mut sc, 65_536).unwrap(); sc }
-    fn hdr_f(sid: u32, es: bool, blk: &[u8]) -> Vec<u8> { hdr::hdr_f(sid, es, true, blk) }
     #[test] fn fast_req_cache_fast_path_and_fallback_parity() {
         let cfg = SecureConfig::new();
         let std_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/items?a=1"), (b"content-type", b"application/json"), (b"content-length", b"128"), (b"x-trace-id", b"abc123")];
