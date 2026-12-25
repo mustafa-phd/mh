@@ -1,22 +1,4 @@
-use std::hint::black_box;
-use std::io::Write as _;
-
-use bench::parser_competitors::{
-    bench_chumsky_with, bench_nom, bench_pest, bench_winnow, chumsky_http1_parser, chumsky_range_parser, chumsky_uri_parser, parse_chumsky_usize_with, parse_nom_range, parse_nom_uri, parse_pest_range, parse_pest_uri,
-    parse_winnow_range, parse_winnow_uri,
-};
-use bench::timing::{print_tsv_row, EXT_ROUND, EXT_ROUNDS, EXT_WARMUP, TSV_HEADER};
-use bench::{
-    baseline_usage_options, bench_gated_ns_per_iter, build_chunked_payload, build_chunked_payload_with_trailers, build_http_request_payloads, die_arg, eager_chunked_len as eager_c, eager_secure_chunked_len as eager_sc,
-    export_manifest_payloads, finish_or_exit, gib_per_sec, items, parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_range as marb_range, parse_marb_secure, parse_proto_args,
-    preload_baseline, run_step_full, BaselineGate, BenchReport, BenchRole, ManifestPayload, ProtoCli, TimingSpec,
-};
-use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder};
-use marbhttp_body_secure::{decode_secure_chunked_with, validate_trailers, SecureBodyConfig, SecureChunkedDecoder};
-use marbhttp_header_secure::SecureConfig;
-
-const TRL: &[u8] =
-    b"X-Checksum: sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\nX-Signature: ed25519=abcdef0123456789abcdef0123456789abcdef0123456789\r\nServer-Timing: db;dur=53, app;dur=47.2\r\n";
+use bench::items;
 
 macro_rules! sz {
     ($k:ident) => {
@@ -28,10 +10,18 @@ macro_rules! sz {
 }
 macro_rules! ntex_msg { ($($n:ident => $ty:ident);*) => {$(#[inline] fn $n(b: &[u8]) -> usize { match ntex_httparse::$ty::default().parse(b) { Ok(ntex_httparse::Status::Complete(p)) => ntex_hdrs::<64>(b, p).map_or(0, |(e, c)| e + c), _ => 0 } })*}; }
 macro_rules! dec_c { ($($n:ident => $k:ident);*) => {$(#[inline] fn $n(b: &[u8]) -> usize { chunk_loop(b, sz!($k), |b, p, t| if b.get(p..p + 2) == Some(b"\r\n") { t } else { 0 }) })*}; }
-ntex_msg!(ntex_req => Request; ntex_resp => Response);
-dec_c!(dec_hp_c => httparse; dec_nx_c => ntex_httparse);
 
 items! {
+    use std::{hint::black_box, io::Write as _};
+    use bench::parser_competitors::{bench_chumsky_with, bench_nom, bench_pest, bench_winnow, chumsky_http1_parser, chumsky_range_parser, chumsky_uri_parser, parse_chumsky_usize_with, parse_nom_range, parse_nom_uri, parse_pest_range, parse_pest_uri, parse_winnow_range, parse_winnow_uri};
+    use bench::timing::{print_tsv_row, EXT_ROUND, EXT_ROUNDS, EXT_WARMUP, TSV_HEADER};
+    use bench::{baseline_usage_options, bench_gated_ns_per_iter, build_chunked_payload, build_chunked_payload_with_trailers, build_http_request_payloads, die_arg, eager_chunked_len as eager_c, eager_secure_chunked_len as eager_sc, export_manifest_payloads, finish_or_exit, gib_per_sec, parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_range as marb_range, parse_marb_secure, parse_proto_args, preload_baseline, run_step_full, BaselineGate, BenchReport, BenchRole, ManifestPayload, ProtoCli, TimingSpec};
+    use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder};
+    use marbhttp_body_secure::{decode_secure_chunked_with, validate_trailers, SecureBodyConfig, SecureChunkedDecoder};
+    use marbhttp_header_secure::SecureConfig;
+    const TRL: &[u8] = b"X-Checksum: sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\nX-Signature: ed25519=abcdef0123456789abcdef0123456789abcdef0123456789\r\nServer-Timing: db;dur=53, app;dur=47.2\r\n";
+    ntex_msg!(ntex_req => Request; ntex_resp => Response);
+    dec_c!(dec_hp_c => httparse; dec_nx_c => ntex_httparse);
     struct Res { name: &'static str, ns: f64, mr: f64, gib: f64, role: BenchRole }
     fn rb(gate: Option<&BaselineGate>, kp: &str, name: &'static str, pb: usize, role: BenchRole, f: impl FnMut() -> usize) -> Res {
         let ns = bench_gated_ns_per_iter(gate, &format!("{kp}/{name}"), role, TimingSpec::EXT, f);
@@ -67,10 +57,9 @@ items! {
         println!("\n### {t}\n| {:<pw$} | {:>5} | {:>11} | {:>sw$} | {:>10} | {:>13} |\n|{:-<pw2$}|{:-<7}|{:-<13}|{:-<sw2$}|{:-<12}|{:-<15}|", "Payload", "Bytes", bh, sh, "httparse", "ntex-httparse", "", "", "", "", "", "");
         rows.iter().for_each(|(l, len, bn, sn, hx, nx)| println!("| {l:<pw$} | {len:>5} | {bn:>9.1}ns | {sn:>snw$.1}ns | {hx:>9.2}x | {nx:>12.2}x |"));
     }
-    struct CombSumRow<'a> { label: &'a str, bytes: usize, marb_ns: f64, sec_ns: f64, ratios: [f64; 4] }
-    fn print_comb_sum(rows: &[CombSumRow<'_>]) {
+    fn print_comb_sum(rows: &[(&str, usize, f64, f64, [f64; 4])]) {
         println!("\n### HTTP/1.x Rust Parser Combinators Speedup Summary (combinator / marb-normal)\n| {:<8} | {:>5} | {:>11} | {:>11} | {:>9} | {:>9} | {:>9} | {:>9} |\n|{:-<10}|{:-<7}|{:-<13}|{:-<13}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|", "Payload", "Bytes", "marb-normal", "marb-secure", "nom", "winnow", "pest", "chumsky", "", "", "", "", "", "", "", "");
-        rows.iter().for_each(|r| println!("| {:<8} | {:>5} | {:>9.1}ns | {:>9.1}ns | {:>8.2}x | {:>8.2}x | {:>8.2}x | {:>8.2}x |", r.label, r.bytes, r.marb_ns, r.sec_ns, r.ratios[0], r.ratios[1], r.ratios[2], r.ratios[3]));
+        rows.iter().for_each(|(l, b, m, s, r)| println!("| {l:<8} | {b:>5} | {m:>9.1}ns | {s:>9.1}ns | {:>8.2}x | {:>8.2}x | {:>8.2}x | {:>8.2}x |", r[0], r[1], r[2], r[3]));
     }
     impl Sink {
         fn u(&mut self, meta: [&str; 5], wb: usize, rows: &[Res]) {
@@ -88,12 +77,7 @@ items! {
         let mut lg = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 4096\r\nConnection: keep-alive\r\n".to_vec();
         (0..30).for_each(|i| _ = write!(lg, "X-Response-Header-{i:02}: value-{i:02}-padding-padding-padding-padding\r\n"));
         lg.extend_from_slice(b"Set-Cookie: session=abcdefghijklmnopqrstuvwxyz0123456789; Path=/; HttpOnly; Secure\r\n\r\n");
-        vec![
-            ("resp-tiny", b"HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n".to_vec()),
-            ("resp-small", b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 128\r\nConnection: keep-alive\r\nX-Request-Id: req-0192837465\r\n\r\n".to_vec()),
-            ("resp-med", b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nCache-Control: public, max-age=3600, stale-while-revalidate=60\r\nETag: \"v1-abcdef0123456789\"\r\nVary: Accept-Encoding, Accept-Language\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains; preload\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nX-Request-Id: 9f8e7d6c5b4a3210\r\n\r\n".to_vec()),
-            ("resp-large", lg),
-        ]
+        vec![("resp-tiny", b"HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n".to_vec()), ("resp-small", b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 128\r\nConnection: keep-alive\r\nX-Request-Id: req-0192837465\r\n\r\n".to_vec()), ("resp-med", b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nCache-Control: public, max-age=3600, stale-while-revalidate=60\r\nETag: \"v1-abcdef0123456789\"\r\nVary: Accept-Encoding, Accept-Language\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains; preload\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nX-Request-Id: 9f8e7d6c5b4a3210\r\n\r\n".to_vec()), ("resp-large", lg)]
     }
     fn verify_all(reqs: &[(&str, Vec<u8>)], resps: &[(&str, Vec<u8>)], chks: &[(&str, &[u8], usize, Option<usize>)]) {
         let mut out = marbhttp_header::span::Request::default();
@@ -124,11 +108,9 @@ items! {
         }
     }
     fn export_payloads(dir: &std::path::Path, reqs: &[(&str, Vec<u8>)], cs: (&[u8], usize), cl: (&[u8], usize)) -> Result<(), String> {
-        let mut out = marbhttp_header::span::Request::default();
-        let mut heads = Vec::with_capacity(reqs.len());
+        let (mut out, mut heads) = (marbhttp_header::span::Request::default(), Vec::with_capacity(reqs.len()));
         for (n, b) in reqs {
-            let c = marbhttp_header::span::parse_request(b, &mut out).map_err(|e| format!("{n}: {e:?}"))?;
-            assert_eq!(c, b.len());
+            assert_eq!(marbhttp_header::span::parse_request(b, &mut out).map_err(|e| format!("{n}: {e:?}"))?, b.len());
             heads.push((*n, format!("head_{n}.bin"), b.as_slice(), out.count));
         }
         let mut entries: Vec<ManifestPayload<'_>> = heads.iter().map(|(n, f, b, c)| ("head", *n, f.as_str(), *b, None, *c)).collect();
@@ -149,24 +131,17 @@ items! {
         verify_all(&reqs, &resps, &[("chunk-small", &csw, csb, None), ("chunk-large", &clw, clb, None), ("chunk-small-trailers", &cstw, cstb, Some(3)), ("chunk-large-trailers", &cltw, cltb, Some(3))]);
         let mode = if cli.tsv { Mode::Tsv } else if cli.base.json { Mode::Json } else { Mode::Md };
         let gate = BaselineGate::from_cli(&cli.base, pre.as_ref());
-        let g_ref = gate.as_ref();
-        let mut sink = Sink { mode, report: BenchReport::new("competitors") };
+        let (g_ref, mut sink) = (gate.as_ref(), Sink { mode, report: BenchReport::new("competitors") });
         if mode == Mode::Tsv { println!("{TSV_HEADER}"); }
         else if mode == Mode::Md { println!("# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + {EXT_ROUNDS} rounds x {}ms (lower-quartile ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing", EXT_WARMUP.as_millis(), EXT_ROUND.as_millis()); }
         let (g, rf, mut sum, mut comb_sum, chumsky_p) = (BenchRole::Gated, BenchRole::Reference, Vec::new(), Vec::new(), chumsky_http1_parser());
         for (lbl, buf) in &reqs {
             let (len, mut out, kp) = (buf.len(), marbhttp_header::span::Request::default(), format!("request/{lbl}"));
             let rows = [
-                rb(g_ref, &kp, "marb-normal", len, g, || parse_marb_normal(black_box(buf), &mut out)), rb(g_ref, &kp, "marb-lazy", len, g, || parse_marb_lazy(black_box(buf))),
-                rb(g_ref, &kp, "marb-lazy+Host", len, g, || parse_marb_lazy_host(black_box(buf))), rb(g_ref, &kp, "marb-secure", len, g, || parse_marb_secure(black_box(buf), &mut out)),
-                rb(g_ref, &kp, "httparse", len, rf, || parse_httparse(black_box(buf))), rb(g_ref, &kp, "ntex-httparse", len, rf, || ntex_req(black_box(buf))),
-                rb(g_ref, &kp, "nom", len, rf, || bench_nom(black_box(buf))), rb(g_ref, &kp, "winnow", len, rf, || bench_winnow(black_box(buf))),
-                rb(g_ref, &kp, "pest", len, rf, || bench_pest(black_box(buf))), rb(g_ref, &kp, "chumsky", len, rf, || bench_chumsky_with(&chumsky_p, black_box(buf))),
+                rb(g_ref, &kp, "marb-normal", len, g, || parse_marb_normal(black_box(buf), &mut out)), rb(g_ref, &kp, "marb-lazy", len, g, || parse_marb_lazy(black_box(buf))), rb(g_ref, &kp, "marb-lazy+Host", len, g, || parse_marb_lazy_host(black_box(buf))), rb(g_ref, &kp, "marb-secure", len, g, || parse_marb_secure(black_box(buf), &mut out)),
+                rb(g_ref, &kp, "httparse", len, rf, || parse_httparse(black_box(buf))), rb(g_ref, &kp, "ntex-httparse", len, rf, || ntex_req(black_box(buf))), rb(g_ref, &kp, "nom", len, rf, || bench_nom(black_box(buf))), rb(g_ref, &kp, "winnow", len, rf, || bench_winnow(black_box(buf))), rb(g_ref, &kp, "pest", len, rf, || bench_pest(black_box(buf))), rb(g_ref, &kp, "chumsky", len, rf, || bench_chumsky_with(&chumsky_p, black_box(buf))),
             ];
-            if mode != Mode::Tsv {
-                sum.push((*lbl, len, rows[0].ns, rows[3].ns, rows[4].ns / rows[0].ns, rows[5].ns / rows[0].ns));
-                comb_sum.push(CombSumRow { label: lbl, bytes: len, marb_ns: rows[0].ns, sec_ns: rows[3].ns, ratios: [rows[6].ns / rows[0].ns, rows[7].ns / rows[0].ns, rows[8].ns / rows[0].ns, rows[9].ns / rows[0].ns] });
-            }
+            if mode != Mode::Tsv { sum.push((*lbl, len, rows[0].ns, rows[3].ns, rows[4].ns / rows[0].ns, rows[5].ns / rows[0].ns)); comb_sum.push((*lbl, len, rows[0].ns, rows[3].ns, [rows[6].ns / rows[0].ns, rows[7].ns / rows[0].ns, rows[8].ns / rows[0].ns, rows[9].ns / rows[0].ns])); }
             sink.u(["head", lbl, &kp, &format!("{lbl} ({len}B)"), "marb-normal"], len, &rows);
         }
         if mode == Mode::Md { print_sum("HTTP/1.x Head Speedup Summary (competitor / marb-normal)", 8, "marb-normal", "marb-secure", 11, &sum); print_comb_sum(&comb_sum); }
@@ -199,32 +174,26 @@ items! {
         if mode == Mode::Md { println!("\n## 5. Range Request Parsing (marbhttp vs httparse + http-range-header)"); }
         let (rreq, rval): (&[u8], &str) = (b"GET /video/chunk.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nUser-Agent: Mozilla/5.0\r\nRange: bytes=0-499, 500-999, 1000-1499\r\nAccept: */*\r\n\r\n", "bytes=0-499, 500-999, 1000-1499");
         assert!(http_range_header::parse_range_header(rval).is_ok() && marb_range(rval.as_bytes()) == 3);
-        let (rl, rvl, mut rout) = (rreq.len(), rval.len(), marbhttp_header::span::Request::default());
-        let req_rows = [
+        let (rl, rvl, mut rout, chumsky_range_p, chumsky_uri_p) = (rreq.len(), rval.len(), marbhttp_header::span::Request::default(), chumsky_range_parser(), chumsky_uri_parser());
+        sink.u(["range", "range-req", "range/range-req", &format!("Range Request Parsing ({rl}B)"), "marb-norm+range"], rl, &[
             rb(g_ref, "range/range-req", "marb-norm+range", rl, g, || marbhttp_header::span::parse_request(black_box(rreq), &mut rout).ok().and_then(|_| rout.get_header(rreq, b"Range")).map_or(0, marb_range)),
             rb(g_ref, "range/range-req", "marb-lazy+range", rl, g, || marbhttp_header::lazy::parse_head(black_box(rreq)).ok().and_then(|(h, _)| marbhttp_header::lazy::get_header(rreq, &h, b"Range")).map_or(0, |s| marb_range(s.as_slice(rreq)))),
             rb(g_ref, "range/range-req", "httparse+range", rl, rf, || hp_range(black_box(rreq))),
-        ];
-        sink.u(["range", "range-req", "range/range-req", &format!("Range Request Parsing ({rl}B)"), "marb-norm+range"], rl, &req_rows);
-        let (chumsky_range_p, chumsky_uri_p) = (chumsky_range_parser(), chumsky_uri_parser());
-        let val_rows = [
+        ]);
+        sink.u(["range", "range-val", "range/range-val", &format!("Range Header Value Parsing ({rvl}B)"), "marb-range"], rvl, &[
             rb(g_ref, "range/range-val", "marb-range", rvl, g, || marb_range(black_box(rval.as_bytes()))), rb(g_ref, "range/range-val", "http-range-header", rvl, rf, || http_range_header::parse_range_header(black_box(rval)).map_or(0, |x| { let _ = black_box(&x); x.len() })),
             rb(g_ref, "range/range-val", "nom-range", rvl, rf, || parse_nom_range(black_box(rval.as_bytes()))), rb(g_ref, "range/range-val", "winnow-range", rvl, rf, || parse_winnow_range(black_box(rval.as_bytes()))),
             rb(g_ref, "range/range-val", "pest-range", rvl, rf, || parse_pest_range(black_box(rval.as_bytes()))), rb(g_ref, "range/range-val", "chumsky-range", rvl, rf, || parse_chumsky_usize_with(&chumsky_range_p, black_box(rval.as_bytes()))),
-        ];
-        sink.u(["range", "range-val", "range/range-val", &format!("Range Header Value Parsing ({rvl}B)"), "marb-range"], rvl, &val_rows);
+        ]);
         if mode == Mode::Md { println!("\n## 6. URI / Authority Parsing (marbhttp vs nom / winnow / pest / chumsky)"); }
         for (ulbl, ubytes) in [("uri-origin", &b"/v1/items/42?sort=desc&limit=50"[..]), ("uri-abs", b"https://api.example.com:8443/v1/items?a=1&b=2"), ("uri-ipv6", b"http://[2001:db8::1]:8080/health?check=full")] {
             let (ul, fast, kp) = (ubytes.len(), marbhttp_header::uri::parse_target_bytes(ubytes), format!("uri/{ulbl}"));
             assert!(fast.is_ok() && fast == marbhttp_header_secure::uri::parse_target_bytes(ubytes), "{ulbl}");
             assert_eq!((parse_nom_uri(ubytes), parse_winnow_uri(ubytes), parse_pest_uri(ubytes), parse_chumsky_usize_with(&chumsky_uri_p, ubytes)), (ul, ul, ul, ul), "{ulbl}");
-            let urows = [
-                rb(g_ref, &kp, "marb-uri", ul, g, || marbhttp_header::uri::parse_target_bytes(black_box(ubytes)).map_or(0, |t| { let _ = black_box(t); ul })),
-                rb(g_ref, &kp, "marb-uri-sec", ul, g, || marbhttp_header_secure::uri::parse_target_bytes(black_box(ubytes)).map_or(0, |t| { let _ = black_box(t); ul })),
-                rb(g_ref, &kp, "nom-uri", ul, rf, || parse_nom_uri(black_box(ubytes))), rb(g_ref, &kp, "winnow-uri", ul, rf, || parse_winnow_uri(black_box(ubytes))),
-                rb(g_ref, &kp, "pest-uri", ul, rf, || parse_pest_uri(black_box(ubytes))), rb(g_ref, &kp, "chumsky-uri", ul, rf, || parse_chumsky_usize_with(&chumsky_uri_p, black_box(ubytes))),
-            ];
-            sink.u(["uri", ulbl, &kp, &format!("{ulbl} ({ul}B)"), "marb-uri"], ul, &urows);
+            sink.u(["uri", ulbl, &kp, &format!("{ulbl} ({ul}B)"), "marb-uri"], ul, &[
+                rb(g_ref, &kp, "marb-uri", ul, g, || marbhttp_header::uri::parse_target_bytes(black_box(ubytes)).map_or(0, |t| { let _ = black_box(t); ul })), rb(g_ref, &kp, "marb-uri-sec", ul, g, || marbhttp_header_secure::uri::parse_target_bytes(black_box(ubytes)).map_or(0, |t| { let _ = black_box(t); ul })),
+                rb(g_ref, &kp, "nom-uri", ul, rf, || parse_nom_uri(black_box(ubytes))), rb(g_ref, &kp, "winnow-uri", ul, rf, || parse_winnow_uri(black_box(ubytes))), rb(g_ref, &kp, "pest-uri", ul, rf, || parse_pest_uri(black_box(ubytes))), rb(g_ref, &kp, "chumsky-uri", ul, rf, || parse_chumsky_usize_with(&chumsky_uri_p, black_box(ubytes))),
+            ]);
         }
         if mode != Mode::Tsv { finish_or_exit(&cli.base, &sink.report, pre.as_ref()); }
     }

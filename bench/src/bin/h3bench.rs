@@ -1,23 +1,13 @@
-use std::hint::black_box;
-
-use bench::{encode_kv_headers, export_manifest_payloads, items, run_proto_bin, TableRunner};
-use marbhttp_h3::{
-    decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, H3Config, H3Connection, H3Event, H3Frame, H3FrameHeader, H3FrameType,
-    QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QUIC_VERSION_1,
-};
-use marbhttp_header_secure::SecureConfig;
+use bench::items;
 
 items! {
+    use std::hint::black_box;
+    use bench::{encode_kv_headers, export_manifest_payloads, run_proto_bin, TableRunner};
+    use marbhttp_h3::{decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, H3Config, H3Connection, H3Event, H3Frame, H3FrameHeader, H3FrameType, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QUIC_VERSION_1};
+    use marbhttp_header_secure::SecureConfig;
     const STATIC_HEADERS: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"accept", b"*/*"), (b"accept-encoding", b"gzip, deflate, br"), (b"cache-control", b"no-cache")];
-    const REQ_HEADERS: &[(&[u8], &[u8])] = &[
-        (b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/users/profile?include=roles&lang=en"), (b"content-type", b"application/json"),
-        (b"content-length", b"64"), (b"user-agent", b"marbhttp-h3-bench/0.1"), (b"accept", b"application/json"), (b"x-request-id", b"req-0192837465abcdef"),
-    ];
-    const SECURE_REQ_12: &[(&[u8], &[u8])] = &[
-        (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/orders/2026/summary?limit=50&currency=USD"), (b"accept", b"application/json"),
-        (b"accept-encoding", b"gzip, deflate, br"), (b"accept-language", b"en-US,en;q=0.9"), (b"cache-control", b"no-cache"), (b"user-agent", b"marbhttp-h3-bench/0.1"),
-        (b"origin", b"https://app.example.com"), (b"x-request-id", b"req-0192837465abcdef"), (b"x-forwarded-proto", b"https"),
-    ];
+    const REQ_HEADERS: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/users/profile?include=roles&lang=en"), (b"content-type", b"application/json"), (b"content-length", b"64"), (b"user-agent", b"marbhttp-h3-bench/0.1"), (b"accept", b"application/json"), (b"x-request-id", b"req-0192837465abcdef")];
+    const SECURE_REQ_12: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/orders/2026/summary?limit=50&currency=USD"), (b"accept", b"application/json"), (b"accept-encoding", b"gzip, deflate, br"), (b"accept-language", b"en-US,en;q=0.9"), (b"cache-control", b"no-cache"), (b"user-agent", b"marbhttp-h3-bench/0.1"), (b"origin", b"https://app.example.com"), (b"x-request-id", b"req-0192837465abcdef"), (b"x-forwarded-proto", b"https")];
     const DCID: &[u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08";
     const SCID: &[u8] = b"\xaa\xbb\xcc\xdd\xee\xff\x11\x22";
     const QUIC_VARINTS: &[u64] = &[37, 15_293, 1_000_000, 151_288_809_941_952_652];
@@ -61,9 +51,7 @@ items! {
             Self { conn: H3Connection::new_established(cfg), cfg, reset_iters, streams_per_iter, iters: 0, next_sid: 0 }
         }
         fn step(&mut self, stream_wire: &[u8]) -> usize {
-            if self.iters >= self.reset_iters {
-                (self.conn, self.iters, self.next_sid) = (H3Connection::new_established(self.cfg), 0, 0);
-            }
+            if self.iters >= self.reset_iters { (self.conn, self.iters, self.next_sid) = (H3Connection::new_established(self.cfg), 0, 0); }
             let (base, mut acc) = (self.next_sid, 0usize);
             (self.next_sid, self.iters) = (self.next_sid + self.streams_per_iter * 4, self.iters + 1);
             for i in 0..self.streams_per_iter {
@@ -86,29 +74,19 @@ items! {
         pos + acc
     }
     fn verify_all(p: &H3Payloads) {
-        assert_eq!(p.vi_wire.len(), 15);
-        assert_eq!(decode_varints(&p.vi_wire).0, QUIC_VARINTS.len());
-        assert!(p.init_wire.len() >= 1200);
-        assert_eq!((p.init_hdr_len, parse_quic_packet_header(&p.init_wire, DCID.len()).unwrap().1), (26, 26));
-        assert_eq!((p.short_hdr_len, parse_quic_packet_header(&p.short_wire, DCID.len()).unwrap().1), (9, 9));
+        assert!(p.vi_wire.len() == 15 && decode_varints(&p.vi_wire).0 == QUIC_VARINTS.len() && p.init_wire.len() >= 1200);
+        assert_eq!((p.init_hdr_len, parse_quic_packet_header(&p.init_wire, DCID.len()).unwrap().1, p.short_hdr_len, parse_quic_packet_header(&p.short_wire, DCID.len()).unwrap().1), (26, 26, 9, 9));
         let (mut scratch, mut dec) = (QpackScratch::new(), QpackDecoder::new(4096, 0));
         dec.decode_field_section(&p.secure_12_block, &mut scratch, 65_536).unwrap();
         assert_eq!(validate_h3_request(&scratch, &SecureConfig::new()).unwrap().header_count, 12);
         let (mut pos, mut hn, mut dn, mut gn, mut db) = (0, 0usize, 0usize, 0usize, 0usize);
         while pos < p.frame_data_large_wire.len() {
-            let (f, c) = parse_h3_frame(&p.frame_data_large_wire[pos..], 65_536).unwrap();
-            pos += c;
-            match f {
-                H3Frame::Headers { .. } => hn += 1,
-                H3Frame::Data { payload } => { dn += 1; db += payload.len(); }
-                H3Frame::Unknown { frame_type, .. } => { assert!(H3FrameType::is_grease(frame_type)); gn += 1; }
-                other => panic!("unexpected frame in stream: {other:?}"),
-            }
+            let (f, c) = parse_h3_frame(&p.frame_data_large_wire[pos..], 65_536).unwrap(); pos += c;
+            match f { H3Frame::Headers { .. } => hn += 1, H3Frame::Data { payload } => { dn += 1; db += payload.len(); } H3Frame::Unknown { frame_type, .. } => { assert!(H3FrameType::is_grease(frame_type)); gn += 1; } other => panic!("unexpected frame in stream: {other:?}") }
         }
         assert_eq!((pos, hn, dn, gn, db), (p.frame_data_large_wire.len(), 1, 4, 2, 65_536));
         let mut conn = H3Connection::new_established(H3Config::new());
-        let (ev1, n1) = conn.feed_request_frame(0, &p.stream_wire, true).unwrap();
-        let (ev2, n2) = conn.feed_request_frame(0, &p.stream_wire[n1..], true).unwrap();
+        let (ev1, n1) = conn.feed_request_frame(0, &p.stream_wire, true).unwrap(); let (ev2, n2) = conn.feed_request_frame(0, &p.stream_wire[n1..], true).unwrap();
         assert!(n1 + n2 == p.stream_wire.len() && matches!(ev1, H3Event::RequestHeaders { .. }) && matches!(ev2, H3Event::Data { data, .. } if data.len() == 64));
         assert_eq!(run_stress_h3_conn(&p.stream_wire, H3Config::new()), 8 * (p.stream_wire.len() + REQ_HEADERS.len() + 64));
     }
@@ -120,10 +98,7 @@ items! {
         r.run("marb-h3-frame-data-large", "marb-h3-frame-data-large (DATA+HDR+GREASE)", p.frame_data_large_wire.len(), 1, || demux_h3_frame_stream(black_box(&p.frame_data_large_wire)));
         let mut enc_pkt_buf = Vec::with_capacity(64);
         r.run("quic_varint_decode", "quic varint decode (1/2/4/8B)", p.vi_wire.len(), 1, || decode_varints(black_box(&p.vi_wire)).1);
-        r.run("quic_varint_encode", "quic varint encode (1/2/4/8B)", p.vi_wire.len(), 1, || {
-            let mut out = [0u8; 8];
-            black_box(QUIC_VARINTS).iter().map(|&v| { let n = encode_varint(v, &mut out).unwrap(); (out[0] as usize) + n }).sum()
-        });
+        r.run("quic_varint_encode", "quic varint encode (1/2/4/8B)", p.vi_wire.len(), 1, || { let mut out = [0u8; 8]; black_box(QUIC_VARINTS).iter().map(|&v| { let n = encode_varint(v, &mut out).unwrap(); (out[0] as usize) + n }).sum() });
         r.run("quic_initial_header_decode", "quic Initial Long Header decode", p.init_hdr_len, 1, || match parse_quic_packet_header(black_box(&p.init_wire), 8).unwrap() { (QuicPacketHeader::Initial { payload_len, .. }, n) => (payload_len as usize) + n, _ => unreachable!() });
         r.run("quic_initial_header_encode", "quic Initial Long Header encode", p.init_hdr_len, 1, || { enc_pkt_buf.clear(); let n = encode_quic_packet_header(black_box(&p.init_hdr), &mut enc_pkt_buf).unwrap(); let _ = black_box(enc_pkt_buf.as_slice()); n });
         r.run("quic_short_header_decode", "quic 1-RTT Short Header decode", p.short_hdr_len, 1, || match parse_quic_packet_header(black_box(&p.short_wire), 8).unwrap() { (QuicPacketHeader::ShortOneRtt { pn_len, .. }, n) => (pn_len as usize) + n, _ => unreachable!() });
@@ -174,13 +149,9 @@ mod tests {
     items! {
         #[test] fn h3_payloads_verify_cleanly() { verify_all(&H3Payloads::build()); }
         #[test] fn h3_stress_runner_resets_every_64_iterations() {
-            let p = H3Payloads::build();
-            let exp = 8 * (p.stream_wire.len() + REQ_HEADERS.len() + 64);
+            let p = H3Payloads::build(); let exp = 8 * (p.stream_wire.len() + REQ_HEADERS.len() + 64);
             let mut sr = H3StressRunner::new(H3Config::new(), STRESS_RESET_ITERS, 8);
-            for _ in 0..(STRESS_RESET_ITERS + 2) {
-                assert_eq!(sr.step(&p.stream_wire), exp);
-            }
-            assert_eq!(sr.iters, 2);
+            (0..STRESS_RESET_ITERS + 2).for_each(|_| assert_eq!(sr.step(&p.stream_wire), exp)); assert_eq!(sr.iters, 2);
         }
         #[test] fn h3_export_payloads_writes_manifest_and_init_files() {
             let dir = std::env::temp_dir().join(format!("marb_h3_export_{}", std::process::id()));
@@ -196,18 +167,10 @@ mod tests {
             run_all(&mut r, &p);
             const KEYS: &[&str] = &["marb-h3-qpack-req-secure", "qpack_req_secure_raw", "marb-h3-frame-data-large", "quic_varint_decode", "quic_varint_encode", "quic_initial_header_decode", "quic_initial_header_encode", "quic_short_header_decode", "quic_short_header_encode", "h3_frame_header_decode", "h3_frame_header_encode", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn", "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate", "e2e_h3_conn", "h3_stress_multistream"];
             bench::assert_bench_report_contract(&r.report, "h3bench", KEYS);
-            for (k, exp) in [("quic_initial_header_decode", 26), ("quic_initial_header_encode", 26), ("quic_short_header_decode", 9), ("quic_short_header_encode", 9)] {
-                assert_eq!(r.report.results.iter().find(|e| e.key == k).unwrap().payload_bytes, exp, "unexpected payload_bytes for {k}");
-            }
-            let tsv = format_tsv_simple(&r.report);
-            let lines: Vec<&str> = tsv.lines().collect();
+            for (k, exp) in [("quic_initial_header_decode", 26), ("quic_initial_header_encode", 26), ("quic_short_header_decode", 9), ("quic_short_header_encode", 9)] { assert_eq!(r.report.results.iter().find(|e| e.key == k).unwrap().payload_bytes, exp, "unexpected payload_bytes for {k}"); }
+            let tsv = format_tsv_simple(&r.report); let lines: Vec<&str> = tsv.lines().collect();
             assert_eq!((lines[0], lines.len()), ("workload\tns_per_op\tgibs", r.report.results.len() + 1));
-            for line in &lines[1..] {
-                let cols: Vec<&str> = line.split('\t').collect();
-                assert_eq!(cols.len(), 3, "expected 3 TSV columns in '{line}'");
-                let (ns, gibs): (f64, f64) = (cols[1].parse().expect("ns_per_op float"), cols[2].parse().expect("gibs float"));
-                assert!(ns.is_finite() && ns > 0.0 && gibs.is_finite() && gibs > 0.0);
-            }
+            for line in &lines[1..] { let c: Vec<&str> = line.split('\t').collect(); assert_eq!(c.len(), 3, "expected 3 TSV columns in '{line}'"); let (ns, gibs): (f64, f64) = (c[1].parse().expect("ns_per_op float"), c[2].parse().expect("gibs float")); assert!(ns.is_finite() && ns > 0.0 && gibs.is_finite() && gibs > 0.0); }
         }
     }
 }

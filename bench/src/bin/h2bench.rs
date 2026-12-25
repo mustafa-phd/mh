@@ -1,26 +1,14 @@
-use std::hint::black_box;
-
-use bench::{encode_kv_headers, export_manifest_payloads, items, run_proto_bin, TableRunner};
-use marbhttp_h2::{
-    detect_cleartext_protocol, encode_frame, encode_settings, parse_frame, validate_h2_request, CleartextProtocol, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder,
-    HpackEncoder, Setting, SettingId, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
-};
-use marbhttp_header_secure::SecureConfig;
+use bench::items;
 
 items! {
-    const REQ_HEADERS: &[(&[u8], &[u8])] = &[
-        (b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/users/profile?include=roles&lang=en"), (b"content-type", b"application/json"),
-        (b"content-length", b"64"), (b"user-agent", b"marbhttp-h2-bench/0.1"), (b"accept", b"application/json"), (b"x-request-id", b"req-0192837465abcdef"),
-    ];
+    use std::hint::black_box;
+    use bench::{encode_kv_headers, export_manifest_payloads, run_proto_bin, TableRunner};
+    use marbhttp_h2::{detect_cleartext_protocol, encode_frame, encode_settings, parse_frame, validate_h2_request, CleartextProtocol, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, Setting, SettingId, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
+    use marbhttp_header_secure::SecureConfig;
+    const REQ_HEADERS: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/users/profile?include=roles&lang=en"), (b"content-type", b"application/json"), (b"content-length", b"64"), (b"user-agent", b"marbhttp-h2-bench/0.1"), (b"accept", b"application/json"), (b"x-request-id", b"req-0192837465abcdef")];
     const MIXED_WARM: &[(&[u8], &[u8])] = &[(b":authority", b"api.example.com"), (b"user-agent", b"marbhttp-h2-bench/0.1"), (b"accept", b"application/json"), (b"content-type", b"application/json")];
-    const MIXED_INDEXED: &[(&[u8], &[u8])] = &[
-        (b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b"accept-encoding", b"gzip, deflate"), (b"user-agent", b"marbhttp-h2-bench/0.1"), (b"accept", b"application/json"),
-        (b"content-type", b"application/json"),
-    ];
-    const MIXED_LITERAL: &[(&[u8], &[u8])] = &[
-        (b":path", b"/v1/users/profile?include=roles&lang=en"), (b"authorization", b"Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"), (b"cookie", b"session=abcdef0123456789; theme=dark"),
-        (b"x-request-id", b"req-0192837465abcdef"),
-    ];
+    const MIXED_INDEXED: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b"accept-encoding", b"gzip, deflate"), (b"user-agent", b"marbhttp-h2-bench/0.1"), (b"accept", b"application/json"), (b"content-type", b"application/json")];
+    const MIXED_LITERAL: &[(&[u8], &[u8])] = &[(b":path", b"/v1/users/profile?include=roles&lang=en"), (b"authorization", b"Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"), (b"cookie", b"session=abcdef0123456789; theme=dark"), (b"x-request-id", b"req-0192837465abcdef")];
     const HTTP1_UPGRADE: &[u8] = b"GET /v1/users/profile?include=roles&lang=en HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAgAA\r\nUser-Agent: marbhttp-h2-bench/0.1\r\nAccept: application/json\r\n\r\n";
     const EVICT_TABLE_SIZE: usize = 256;
     struct H2Payloads { hdr: FrameHeader, hdr_bytes: [u8; 9], indexed_block: [u8; 6], lit_block: Vec<u8>, warm_init: Vec<u8>, dyn_block: Vec<u8>, evict_init: Vec<u8>, evict_block: Vec<u8>, mixed_init: Vec<u8>, mixed_req_block: Vec<u8>, req_headers_kv: Vec<u8>, frame_seq_wire: Vec<u8>, stream_wire: Vec<u8>, stress_wire: Vec<u8> }
@@ -30,13 +18,10 @@ items! {
             hdr.encode(&mut hdr_bytes).unwrap();
             let (mut lit_block, mut warm_init, mut dyn_block, mut evict_init, mut evict_block, mut mixed_init, mut mixed_req_block) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             HpackEncoder::new(0).encode_into(REQ_HEADERS, &mut lit_block);
-            let mut enc_dyn = HpackEncoder::default();
+            let (mut enc_dyn, mut enc_evict_init, mut enc_mix) = (HpackEncoder::default(), HpackEncoder::default(), HpackEncoder::default());
             enc_dyn.encode_into(REQ_HEADERS, &mut warm_init); enc_dyn.encode_into(REQ_HEADERS, &mut dyn_block);
-            let mut enc_evict_init = HpackEncoder::default();
-            enc_evict_init.set_max_table_size(EVICT_TABLE_SIZE);
-            enc_evict_init.encode_into(REQ_HEADERS, &mut evict_init);
+            enc_evict_init.set_max_table_size(EVICT_TABLE_SIZE); enc_evict_init.encode_into(REQ_HEADERS, &mut evict_init);
             HpackEncoder::new(EVICT_TABLE_SIZE).encode_into(REQ_HEADERS, &mut evict_block);
-            let mut enc_mix = HpackEncoder::default();
             enc_mix.encode_into(MIXED_WARM, &mut mixed_init); enc_mix.encode_into(MIXED_INDEXED, &mut mixed_req_block);
             MIXED_LITERAL.iter().for_each(|&(n, v)| enc_mix.encode_never_indexed(n, v, &mut mixed_req_block));
             let (payload, mut stream_wire, mut stress_wire) = ([b'a'; 64], Vec::new(), Vec::with_capacity(2048));
@@ -54,15 +39,9 @@ items! {
     struct StressRunner { conn: H2Connection, cfg: H2Config, wire: Vec<u8>, stream_slots: Vec<(usize, u32)>, reset_iters: usize, sid_stride: u32, iters: usize, next_sid: u32 }
     impl StressRunner {
         fn new(wire: &[u8], cfg: H2Config, reset_iters: usize, sid_stride: u32) -> Self {
-            let min_s = (reset_iters * (sid_stride as usize / 2)) as u32;
-            let cfg = cfg.with_require_preface(false);
-            let cfg = if cfg.max_concurrent_streams < min_s { cfg.with_max_concurrent_streams(min_s) } else { cfg };
-            let (mut pos, mut slots) = (0usize, Vec::with_capacity(16));
-            while pos + 9 <= wire.len() {
-                let h = FrameHeader::decode(&wire[pos..pos + 9]).unwrap();
-                if h.stream_id != 0 { slots.push((pos + 5, (h.stream_id - 1) / 2)); }
-                pos += 9 + h.length as usize;
-            }
+            let (min_s, cfg) = ((reset_iters * (sid_stride as usize / 2)) as u32, cfg.with_require_preface(false));
+            let (cfg, mut pos, mut slots) = (if cfg.max_concurrent_streams < min_s { cfg.with_max_concurrent_streams(min_s) } else { cfg }, 0usize, Vec::with_capacity(16));
+            while pos + 9 <= wire.len() { let h = FrameHeader::decode(&wire[pos..pos + 9]).unwrap(); if h.stream_id != 0 { slots.push((pos + 5, (h.stream_id - 1) / 2)); } pos += 9 + h.length as usize; }
             Self { conn: H2Connection::new(cfg), cfg, wire: wire.to_vec(), stream_slots: slots, reset_iters, sid_stride, iters: 0, next_sid: 1 }
         }
         fn step(&mut self) -> usize {
@@ -72,8 +51,7 @@ items! {
             (self.next_sid, self.iters) = (self.next_sid + self.sid_stride, self.iters + 1);
             let (mut pos, mut acc) = (0, 0usize);
             while pos < self.wire.len() {
-                let (ev, n) = self.conn.feed_frame(black_box(&self.wire[pos..])).unwrap();
-                pos += n;
+                let (ev, n) = self.conn.feed_frame(black_box(&self.wire[pos..])).unwrap(); pos += n;
                 acc += match ev { H2Event::RequestHeaders { head, .. } => head.header_count, H2Event::Data { data, .. } => data.len(), _ => unreachable!() };
             }
             pos + acc
@@ -93,33 +71,21 @@ items! {
         assert_eq!(FrameHeader::decode(&p.hdr_bytes).unwrap(), p.hdr);
         let (mut pos, mut fk) = (0, 0usize);
         while pos < p.frame_seq_wire.len() {
-            let (f, c) = parse_frame(&p.frame_seq_wire[pos..], MIN_MAX_FRAME_SIZE).unwrap();
-            pos += c;
-            match (fk, f) {
-                (0, Frame::Headers { stream_id: 1, .. }) | (3, Frame::WindowUpdate { stream_id: 0, increment: 65_536 }) => {}
-                (1, Frame::Data { stream_id: 1, end_stream: true, data, .. }) => assert_eq!(data.len(), 64),
-                (2, Frame::Settings { ack: false, payload }) => assert_eq!(payload.len(), 12),
-                other => panic!("unexpected frame in sequence: {other:?}"),
-            }
+            let (f, c) = parse_frame(&p.frame_seq_wire[pos..], MIN_MAX_FRAME_SIZE).unwrap(); pos += c;
+            match (fk, f) { (0, Frame::Headers { stream_id: 1, .. }) | (3, Frame::WindowUpdate { stream_id: 0, increment: 65_536 }) => {} (1, Frame::Data { stream_id: 1, end_stream: true, data, .. }) => assert_eq!(data.len(), 64), (2, Frame::Settings { ack: false, payload }) => assert_eq!(payload.len(), 12), other => panic!("unexpected frame in sequence: {other:?}") }
             fk += 1;
         }
         assert_eq!((pos, fk), (p.frame_seq_wire.len(), 4));
-        let (mut scratch, mut dec_mix, mut dec_lit) = (HeaderBlockScratch::new(), HpackDecoder::default(), HpackDecoder::default());
+        let (mut scratch, mut dec_mix, mut dec_lit, mut dec_evict, mut dec_evict_dtsu) = (HeaderBlockScratch::new(), HpackDecoder::default(), HpackDecoder::default(), HpackDecoder::new(EVICT_TABLE_SIZE), HpackDecoder::default());
         dec_mix.decode_into(&p.mixed_init, &mut scratch, 65_536).unwrap(); dec_mix.decode_into(&p.mixed_req_block, &mut scratch, 65_536).unwrap();
         assert_eq!(scratch.len(), MIXED_INDEXED.len() + MIXED_LITERAL.len());
         dec_lit.decode_into(&p.lit_block, &mut scratch, 65_536).unwrap();
         let head = validate_h2_request(&scratch, &SecureConfig::new()).unwrap();
         assert_eq!((head.header_count, head.content_length), (REQ_HEADERS.len(), Some(64)));
-        let (mut dec_evict, mut dec_evict_dtsu) = (HpackDecoder::new(EVICT_TABLE_SIZE), HpackDecoder::default());
-        dec_evict_dtsu.decode_into(&p.evict_init, &mut scratch, 65_536).unwrap();
-        assert_eq!(scratch.len(), REQ_HEADERS.len());
-        for _ in 0..2 {
-            dec_evict.decode_into(&p.evict_block, &mut scratch, 65_536).unwrap(); assert_eq!(scratch.len(), REQ_HEADERS.len());
-            dec_evict_dtsu.decode_into(&p.evict_block, &mut scratch, 65_536).unwrap(); assert_eq!(scratch.len(), REQ_HEADERS.len());
-        }
+        dec_evict_dtsu.decode_into(&p.evict_init, &mut scratch, 65_536).unwrap(); assert_eq!(scratch.len(), REQ_HEADERS.len());
+        for _ in 0..2 { dec_evict.decode_into(&p.evict_block, &mut scratch, 65_536).unwrap(); assert_eq!(scratch.len(), REQ_HEADERS.len()); dec_evict_dtsu.decode_into(&p.evict_block, &mut scratch, 65_536).unwrap(); assert_eq!(scratch.len(), REQ_HEADERS.len()); }
         let (bench_cfg, mut conn) = (H2Config::new().with_require_preface(false), H2Connection::new(H2Config::new().with_require_preface(false)));
-        let (ev1, n1) = conn.feed_frame(&p.stream_wire).unwrap();
-        let (ev2, n2) = conn.feed_frame(&p.stream_wire[n1..]).unwrap();
+        let (ev1, n1) = conn.feed_frame(&p.stream_wire).unwrap(); let (ev2, n2) = conn.feed_frame(&p.stream_wire[n1..]).unwrap();
         assert!(n1 + n2 == p.stream_wire.len() && matches!(ev1, H2Event::RequestHeaders { .. }) && matches!(ev2, H2Event::Data { data, .. } if data.len() == 64));
         assert_eq!(run_stress_conn(&p.stress_wire, bench_cfg), p.stress_wire.len() + 8 * (REQ_HEADERS.len() + 64));
         assert_eq!((detect_cleartext_protocol(CLIENT_PREFACE), detect_cleartext_protocol(HTTP1_UPGRADE)), (CleartextProtocol::H2cPriorKnowledge, CleartextProtocol::Http1));
@@ -188,13 +154,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
         #[test] fn h2_stress_runner_resets_every_64_iterations() {
-            let p = H2Payloads::build();
-            let exp = p.stress_wire.len() + 8 * (REQ_HEADERS.len() + 64);
+            let p = H2Payloads::build(); let exp = p.stress_wire.len() + 8 * (REQ_HEADERS.len() + 64);
             let mut sr = StressRunner::new(&p.stress_wire, H2Config::new().with_require_preface(false), STRESS_RESET_ITERS, 16);
-            for _ in 0..(STRESS_RESET_ITERS + 2) {
-                assert_eq!(sr.step(), exp);
-            }
-            assert_eq!(sr.iters, 2);
+            (0..STRESS_RESET_ITERS + 2).for_each(|_| assert_eq!(sr.step(), exp)); assert_eq!(sr.iters, 2);
         }
         #[test] fn h2bench_records_required_keys_and_valid_json() {
             let (p, mut r) = (H2Payloads::build(), TableRunner::new("h2bench", false, 44, Duration::ZERO, Duration::from_micros(100), 1, 1));

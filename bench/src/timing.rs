@@ -45,42 +45,21 @@ items! {
         }).collect();
         lower_quartile(&mut samples)
     }
-    pub fn bench_ns_per_iter<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, f: F) -> f64 {
-        bench_ns_checked(warmup, round_dur, rounds, batch_size, None, f)
-    }
+    pub fn bench_ns_per_iter<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, f: F) -> f64 { bench_ns_checked(warmup, round_dur, rounds, batch_size, None, f) }
     pub fn load_manifest(dir: &Path) -> Vec<ExtPayload> {
         std::fs::read_to_string(dir.join("manifest.tsv")).expect("read manifest.tsv").lines().skip(1).filter(|l| !l.is_empty()).map(|l| {
-            let c: Vec<&str> = l.split('\t').collect();
-            assert!(c.len() >= 5, "malformed manifest line: {l}");
-            let path = dir.join(c[2]);
-            let (wire_bytes, expected_count) = (c[3].parse().expect("invalid wire_bytes"), c[4].parse().expect("invalid expected_count"));
-            let raw = std::fs::read(&path).expect("read payload");
-            assert_eq!(raw.len(), wire_bytes, "payload {} size mismatch", c[1]);
-            let init = std::fs::read(format!("{}.init", path.display())).ok();
-            ExtPayload { kind: c[0].into(), name: c[1].into(), wire_bytes, expected_count, raw, init }
+            let c: Vec<&str> = l.split('\t').collect(); assert!(c.len() >= 5, "malformed manifest line: {l}");
+            let (path, wire_bytes, expected_count) = (dir.join(c[2]), c[3].parse().expect("invalid wire_bytes"), c[4].parse().expect("invalid expected_count"));
+            let raw = std::fs::read(&path).expect("read payload"); assert_eq!(raw.len(), wire_bytes, "payload {} size mismatch", c[1]);
+            ExtPayload { kind: c[0].into(), name: c[1].into(), wire_bytes, expected_count, raw, init: std::fs::read(format!("{}.init", path.display())).ok() }
         }).collect()
     }
-    pub fn init_ext_bench(bin: &str) -> Vec<ExtPayload> {
-        let Some(dir) = std::env::args().nth(1) else { eprintln!("Usage: {bin} <payload_dir>"); std::process::exit(2); };
-        println!("{TSV_HEADER}");
-        load_manifest(Path::new(&dir))
-    }
-    pub fn print_tsv_row(kind: &str, name: &str, parser: &str, wire_bytes: usize, ns: f64) {
-        println!("{kind}\t{name}\t{parser}\t{wire_bytes}\t{ns:.3}\t{:.4}\t{:.4}\tok", 1e3 / ns, (wire_bytes as f64) / (ns * 1e-9) / 1_073_741_824.0);
-    }
-    pub fn print_tsv_skipped(kind: &str, name: &str, parser: &str, wire_bytes: usize, reason: &str) {
-        println!("{kind}\t{name}\t{parser}\t{wire_bytes}\t0.000\t0.0000\t0.0000\tskipped:{reason}");
-    }
-    pub fn parse_kv_headers(raw: &[u8]) -> Vec<(&[u8], &[u8])> {
-        raw.split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| {
-            let tab = l.iter().position(|&b| b == b'\t').expect("malformed kv header line");
-            (&l[..tab], &l[tab + 1..])
-        }).collect()
-    }
+    pub fn init_ext_bench(bin: &str) -> Vec<ExtPayload> { let Some(dir) = std::env::args().nth(1) else { eprintln!("Usage: {bin} <payload_dir>"); std::process::exit(2); }; println!("{TSV_HEADER}"); load_manifest(Path::new(&dir)) }
+    pub fn print_tsv_row(kind: &str, name: &str, parser: &str, wire_bytes: usize, ns: f64) { println!("{kind}\t{name}\t{parser}\t{wire_bytes}\t{ns:.3}\t{:.4}\t{:.4}\tok", 1e3 / ns, (wire_bytes as f64) / (ns * 1e-9) / 1_073_741_824.0); }
+    pub fn print_tsv_skipped(kind: &str, name: &str, parser: &str, wire_bytes: usize, reason: &str) { println!("{kind}\t{name}\t{parser}\t{wire_bytes}\t0.000\t0.0000\t0.0000\tskipped:{reason}"); }
+    pub fn parse_kv_headers(raw: &[u8]) -> Vec<(&[u8], &[u8])> { raw.split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| { let t = l.iter().position(|&b| b == b'\t').expect("malformed kv header line"); (&l[..t], &l[t + 1..]) }).collect() }
     pub fn run_ext_row(kind: &str, name: &str, parser: &str, wire_bytes: usize, mut f: impl FnMut() -> usize) {
-        let expected = f();
-        if expected == 0 { eprintln!("PARITY FAIL [{parser}] on {name}"); std::process::exit(1); }
-        let ns = bench_ns_checked(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, Some((parser, name, expected)), f);
-        print_tsv_row(kind, name, parser, wire_bytes, ns);
+        let expected = f(); if expected == 0 { eprintln!("PARITY FAIL [{parser}] on {name}"); std::process::exit(1); }
+        print_tsv_row(kind, name, parser, wire_bytes, bench_ns_checked(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, Some((parser, name, expected)), f));
     }
 }

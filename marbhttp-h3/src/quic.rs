@@ -62,19 +62,15 @@ compact_items! {
     #[inline(always)] const fn long_pkt_type(v: u32, raw: u8, enc: bool) -> u8 { if v == QUIC_VERSION_2 { (if enc { raw + 1 } else { raw.wrapping_sub(1) }) & 3 } else { raw } }
 
     #[cold] #[inline(never)] fn parse_quic_long_slow(buf: &[u8]) -> Result<(QuicPacketHeader<'_>, usize), H3Error> {
-        let first = buf[0]; bail_if!(buf.len() < 7, H3Error::Incomplete);
-        let (version, dcid_len) = (u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]), buf[5] as usize);
-        bail_if!(version != 0 && dcid_len > MAX_CID_LEN, H3Error::InvalidQuicPacket); bail_if!(buf.len() < 7 + dcid_len, H3Error::Incomplete);
-        let (dcid, scid_len, pos) = (&buf[6..6 + dcid_len], buf[6 + dcid_len] as usize, 7 + dcid_len);
-        bail_if!(version != 0 && scid_len > MAX_CID_LEN, H3Error::InvalidQuicPacket); bail_if!(buf.len() < pos + scid_len, H3Error::Incomplete);
-        let (scid, mut pos) = (&buf[pos..pos + scid_len], pos + scid_len);
+        let first = buf[0]; bail_if!(buf.len() < 7, H3Error::Incomplete); let (version, dcid_len) = (u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]), buf[5] as usize);
+        bail_if!(version != 0 && dcid_len > MAX_CID_LEN, H3Error::InvalidQuicPacket); bail_if!(buf.len() < 7 + dcid_len, H3Error::Incomplete); let (dcid, scid_len, pos) = (&buf[6..6 + dcid_len], buf[6 + dcid_len] as usize, 7 + dcid_len);
+        bail_if!(version != 0 && scid_len > MAX_CID_LEN, H3Error::InvalidQuicPacket); bail_if!(buf.len() < pos + scid_len, H3Error::Incomplete); let (scid, mut pos) = (&buf[pos..pos + scid_len], pos + scid_len);
         if version == 0 { let versions = &buf[pos..]; bail_if!(versions.is_empty() || (versions.len() & 3) != 0, H3Error::InvalidQuicPacket); return Ok((QuicPacketHeader::VersionNegotiation { dcid, scid, versions }, buf.len())); }
         bail_if!((first & 0x40) == 0, H3Error::InvalidQuicPacket); let (pkt_type, pn_len) = (long_pkt_type(version, (first >> 4) & 0x03, false), (first & 0x03) + 1);
-        match pkt_type {
-            0 => { bail_if!((first & 0x0c) != 0, H3Error::InvalidQuicPacket); let (tlen_u64, n1) = decode_varint(&buf[pos..])?; pos += n1; let tlen = usize::try_from(tlen_u64).map_err(|_| H3Error::InvalidQuicPacket)?; bail_if!(buf.len() < pos.saturating_add(tlen), H3Error::Incomplete); let token = &buf[pos..pos + tlen]; pos += tlen; let (payload_len, n2) = decode_varint(&buf[pos..])?; Ok((QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len }, pos + n2)) }
-            1 | 2 => { bail_if!((first & 0x0c) != 0, H3Error::InvalidQuicPacket); let (payload_len, n) = decode_varint(&buf[pos..])?; Ok((if pkt_type == 1 { QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len } } else { QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len } }, pos + n)) }
-            _ => { bail_if!(buf.len() < pos + RETRY_INTEGRITY_TAG_LEN, H3Error::Incomplete); let tag_start = buf.len() - RETRY_INTEGRITY_TAG_LEN; bail_if!(tag_start == pos, H3Error::InvalidQuicPacket); let mut integrity_tag = [0u8; RETRY_INTEGRITY_TAG_LEN]; integrity_tag.copy_from_slice(&buf[tag_start..]); Ok((QuicPacketHeader::Retry { version, dcid, scid, retry_token: &buf[pos..tag_start], integrity_tag }, buf.len())) }
-        }
+        if pkt_type == 3 { bail_if!(buf.len() < pos + RETRY_INTEGRITY_TAG_LEN, H3Error::Incomplete); let tag_start = buf.len() - RETRY_INTEGRITY_TAG_LEN; bail_if!(tag_start == pos, H3Error::InvalidQuicPacket); let mut integrity_tag = [0u8; RETRY_INTEGRITY_TAG_LEN]; integrity_tag.copy_from_slice(&buf[tag_start..]); return Ok((QuicPacketHeader::Retry { version, dcid, scid, retry_token: &buf[pos..tag_start], integrity_tag }, buf.len())); }
+        bail_if!((first & 0x0c) != 0, H3Error::InvalidQuicPacket);
+        let token = if pkt_type == 0 { let (tl, n1) = decode_varint(&buf[pos..])?; pos += n1; let tlen = usize::try_from(tl).map_err(|_| H3Error::InvalidQuicPacket)?; bail_if!(buf.len() < pos.saturating_add(tlen), H3Error::Incomplete); let t = &buf[pos..pos + tlen]; pos += tlen; t } else { &[] };
+        let (payload_len, n2) = decode_varint(&buf[pos..])?; Ok((match pkt_type { 0 => QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len }, 1 => QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len }, _ => QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len } }, pos + n2))
     }
     #[doc = "Parses a QUIC Long Header or Short Header packet header from `buf`, returning `(QuicPacketHeader, bytes_consumed)`."] #[inline(always)] pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> Result<(QuicPacketHeader<'_>, usize), H3Error> {
         let &first = buf.first().ok_or(H3Error::Incomplete)?;
@@ -105,16 +101,11 @@ compact_items! {
     }
     #[doc = "Detects an RFC 9000 §10.3 Stateless Reset datagram in constant time over the trailing 16-byte token."] #[inline] pub fn detect_stateless_reset(datagram: &[u8], expected_token: &[u8; STATELESS_RESET_TOKEN_LEN]) -> bool { datagram.len() >= MIN_STATELESS_RESET_LEN && (datagram[0] & 0xc0) == 0x40 && datagram[datagram.len() - STATELESS_RESET_TOKEN_LEN..].iter().zip(expected_token).fold(0u8, |acc, (&a, &b)| acc | (a ^ b)) == 0 }
     #[doc = "Parses an RFC 9000 §19.19 `CONNECTION_CLOSE` frame from `buf`."] pub fn parse_connection_close(buf: &[u8]) -> Result<(ConnectionCloseFrame<'_>, usize), H3Error> {
-        let (ty, mut pos) = decode_varint(buf)?; bail_if!(ty != FRAME_CONNECTION_CLOSE_TRANSPORT && ty != FRAME_CONNECTION_CLOSE_APP, H3Error::InvalidConnectionClose);
-        let (error_code, n1) = decode_varint(&buf[pos..])?; pos += n1;
+        let (ty, mut pos) = decode_varint(buf)?; bail_if!(ty != FRAME_CONNECTION_CLOSE_TRANSPORT && ty != FRAME_CONNECTION_CLOSE_APP, H3Error::InvalidConnectionClose); let (error_code, n1) = decode_varint(&buf[pos..])?; pos += n1;
         let frame_type = if ty == FRAME_CONNECTION_CLOSE_TRANSPORT { let (ft, n2) = decode_varint(&buf[pos..])?; pos += n2; Some(ft) } else { None };
-        let (reason_len_u64, n3) = decode_varint(&buf[pos..])?; pos += n3; let reason_len = usize::try_from(reason_len_u64).map_err(|_| H3Error::InvalidConnectionClose)?; bail_if!(buf.len() < pos.saturating_add(reason_len), H3Error::Incomplete);
-        let reason = &buf[pos..pos + reason_len]; Ok((frame_type.map_or(ConnectionCloseFrame::Application { error_code, reason }, |frame_type| ConnectionCloseFrame::Transport { error_code, frame_type, reason }), pos + reason_len))
+        let (reason_len_u64, n3) = decode_varint(&buf[pos..])?; pos += n3; let reason_len = usize::try_from(reason_len_u64).map_err(|_| H3Error::InvalidConnectionClose)?; bail_if!(buf.len() < pos.saturating_add(reason_len), H3Error::Incomplete); let reason = &buf[pos..pos + reason_len]; Ok((frame_type.map_or(ConnectionCloseFrame::Application { error_code, reason }, |frame_type| ConnectionCloseFrame::Transport { error_code, frame_type, reason }), pos + reason_len))
     }
-    #[doc = "Encodes an RFC 9000 §19.19 `CONNECTION_CLOSE` frame into any [`ByteSink`]."] pub fn encode_connection_close<S: ByteSink + ?Sized>(frame: &ConnectionCloseFrame<'_>, out: &mut S) -> Result<usize, H3Error> {
-        let (ty, error_code, frame_type, reason) = match *frame { ConnectionCloseFrame::Transport { error_code, frame_type, reason } => (FRAME_CONNECTION_CLOSE_TRANSPORT, error_code, Some(frame_type), reason), ConnectionCloseFrame::Application { error_code, reason } => (FRAME_CONNECTION_CLOSE_APP, error_code, None, reason) };
-        crate::write_atomic(out, |out| { encode_varint_vec(ty, out)?; encode_varint_vec(error_code, out)?; if let Some(ft) = frame_type { encode_varint_vec(ft, out)?; } encode_varint_vec(reason.len() as u64, out)?; out.try_extend_from_slice(reason)?; Ok(()) })
-    }
+    #[doc = "Encodes an RFC 9000 §19.19 `CONNECTION_CLOSE` frame into any [`ByteSink`]."] pub fn encode_connection_close<S: ByteSink + ?Sized>(frame: &ConnectionCloseFrame<'_>, out: &mut S) -> Result<usize, H3Error> { let (ty, error_code, frame_type, reason) = match *frame { ConnectionCloseFrame::Transport { error_code, frame_type, reason } => (FRAME_CONNECTION_CLOSE_TRANSPORT, error_code, Some(frame_type), reason), ConnectionCloseFrame::Application { error_code, reason } => (FRAME_CONNECTION_CLOSE_APP, error_code, None, reason) }; crate::write_atomic(out, |out| { encode_varint_vec(ty, out)?; encode_varint_vec(error_code, out)?; if let Some(ft) = frame_type { encode_varint_vec(ft, out)?; } encode_varint_vec(reason.len() as u64, out)?; out.try_extend_from_slice(reason)?; Ok(()) }) }
     #[doc = "Returns `true` if `method` is an RFC 9110 §9.2.1 safe HTTP method permitted on `0-RTT`."] #[inline] pub fn is_safe_zero_rtt_method(method: &[u8]) -> bool { matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE") }
 
     #[doc = "RFC 9000 / RFC 9001 QUIC encryption-level and anti-amplification lifecycle state machine."] #[derive(Clone, Debug, PartialEq, Eq)] pub struct QuicLifecycle {
