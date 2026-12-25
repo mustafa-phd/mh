@@ -48,6 +48,7 @@ def_items! {
             self.pos = crate::simd::advance_eol_idx(self.buf, le, self.end);
             Some(sp)
         }
+        #[inline] fn fold<B, F: FnMut(B, Span) -> B>(mut self, init: B, f: F) -> B { if self.pos >= self.end { return init; } let p = self.pos; self.pos = self.end; crate::simd::fold_header_matches(self.buf, p, self.end, self.name, self.pre, init, f) }
     }
     impl core::iter::FusedIterator for LazyHeaderValuesIter<'_, '_> {}
     /// Returns an iterator yielding all header value spans matching `name` (ASCII case-insensitive), such as repeated `Set-Cookie` or `Connection` headers.
