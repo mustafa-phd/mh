@@ -1,39 +1,15 @@
+mod mp_common;
+type Hdr = (Vec<u8>, Vec<u8>);
+fn drive_multipart(boundary: &[u8], wire: &[u8], cfg: MC, chunk_size: usize) -> Result<Vec<mp_common::Part<Hdr>>, ME> {
+    mp_common::drive_multipart(boundary, wire, cfg, chunk_size, |n, v, _| (n.to_vec(), v.to_vec()))
+}
 use marbhttp_body::multipart::{
     byteranges_wire_len, parse_content_disposition, validate_boundary, ContentDisposition, MultipartConfig as MC, MultipartDecoder, MultipartEncoder, MultipartError as ME, MultipartStep as MS, MAX_BOUNDARY_LEN,
 };
 use marbhttp_body::{Framing as F, SliceSink};
 use marbhttp_header_secure::{compact_items, ResponseFraming as RF};
 
-type DecodedPart = (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>);
-
 compact_items! {
-    fn drive_multipart(boundary: &[u8], wire: &[u8], cfg: MC, chunk_size: usize) -> Result<Vec<DecodedPart>, ME> {
-        let mut dec = MultipartDecoder::new(boundary, cfg)?;
-        let (mut cur, mut avail, mut parts, mut cur_hdrs, mut cur_body, mut in_part) = (0usize, chunk_size.min(wire.len()), Vec::<DecodedPart>::new(), Vec::new(), Vec::new(), false);
-        loop {
-            match dec.step(&wire[cur..avail])? {
-                MS::PartStart { consumed } => { assert!(!in_part); in_part = true; cur += consumed; }
-                MS::Header { name, value, consumed } => { assert!(in_part); cur_hdrs.push((name.to_vec(), value.to_vec())); cur += consumed; }
-                MS::HeadersEnd { consumed } => { assert!(in_part); cur += consumed; }
-                MS::Body { data, consumed } => { assert!(in_part); cur_body.extend_from_slice(data); cur += consumed; }
-                MS::PartEnd { consumed } => { assert!(in_part); parts.push((core::mem::take(&mut cur_hdrs), core::mem::take(&mut cur_body))); in_part = false; cur += consumed; }
-                MS::Done { consumed } => {
-                    cur += consumed; avail = avail.max(cur);
-                    if avail >= wire.len() && cur >= wire.len() { dec.finish_eof()?; assert!(dec.is_done()); return Ok(parts); }
-                    avail = avail.saturating_add(chunk_size).min(wire.len());
-                }
-                MS::Incomplete { consumed } => {
-                    cur += consumed; avail = avail.max(cur);
-                    if consumed == 0 {
-                        if avail >= wire.len() { dec.finish_eof()?; assert!(dec.is_done()); return Ok(parts); }
-                        avail = avail.saturating_add(chunk_size).min(wire.len());
-                    }
-                }
-            }
-            avail = avail.max(cur);
-        }
-    }
-
     #[test] fn boundary_validation_rfc2046_edges() {
         for (b, m, exp) in [
             (b"".as_slice(), 70, Err(ME::InvalidBoundary)), (&[b'a'; 71][..], 70, Err(ME::InvalidBoundary)), (&[b'a'; 70][..], 70, Ok(())),

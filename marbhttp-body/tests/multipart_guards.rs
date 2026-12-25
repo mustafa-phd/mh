@@ -1,63 +1,10 @@
-use marbhttp_body::multipart::{parse_content_disposition, ContentDisposition, MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartError, MultipartStep};
-use marbhttp_body::{ByteSink, SinkOverflow, SliceSink};
-
-type DecodedPart = (Vec<(Vec<u8>, Vec<u8>, bool)>, Vec<u8>);
-
-fn drive_chunks(boundary: &[u8], wire: &[u8], cfg: MultipartConfig, chunk: usize) -> Result<Vec<DecodedPart>, MultipartError> {
-    let mut dec = MultipartDecoder::new(boundary, cfg)?;
-    let (mut cur, mut avail) = (0usize, chunk.min(wire.len()));
-    let (mut parts, mut hdrs, mut body, mut in_part) = (Vec::new(), Vec::new(), Vec::new(), false);
-    loop {
-        match dec.step(&wire[cur..avail])? {
-            MultipartStep::PartStart { consumed } => {
-                assert!(!in_part);
-                in_part = true;
-                cur += consumed;
-            }
-            MultipartStep::Header { name, value, consumed } => {
-                assert!(in_part);
-                hdrs.push((name.to_vec(), value.to_vec(), dec.last_header_has_underscore()));
-                cur += consumed;
-            }
-            MultipartStep::HeadersEnd { consumed } => {
-                assert!(in_part);
-                cur += consumed;
-            }
-            MultipartStep::Body { data, consumed } => {
-                assert!(in_part);
-                body.extend_from_slice(data);
-                cur += consumed;
-            }
-            MultipartStep::PartEnd { consumed } => {
-                assert!(in_part);
-                parts.push((core::mem::take(&mut hdrs), core::mem::take(&mut body)));
-                in_part = false;
-                cur += consumed;
-            }
-            MultipartStep::Done { consumed } => {
-                cur += consumed;
-                avail = avail.max(cur);
-                if avail >= wire.len() && cur >= wire.len() {
-                    dec.finish_eof()?;
-                    return Ok(parts);
-                }
-                avail = avail.saturating_add(chunk).min(wire.len());
-            }
-            MultipartStep::Incomplete { consumed } => {
-                cur += consumed;
-                avail = avail.max(cur);
-                if consumed == 0 {
-                    if avail >= wire.len() {
-                        dec.finish_eof()?;
-                        return Ok(parts);
-                    }
-                    avail = avail.saturating_add(chunk).min(wire.len());
-                }
-            }
-        }
-        avail = avail.max(cur);
-    }
+mod mp_common;
+type HdrUs = (Vec<u8>, Vec<u8>, bool);
+fn drive_chunks(boundary: &[u8], wire: &[u8], cfg: MultipartConfig, chunk_size: usize) -> Result<Vec<mp_common::Part<HdrUs>>, MultipartError> {
+    mp_common::drive_multipart(boundary, wire, cfg, chunk_size, |n, v, u| (n.to_vec(), v.to_vec(), u))
 }
+use marbhttp_body::multipart::{parse_content_disposition, ContentDisposition, MultipartConfig, MultipartEncoder, MultipartError};
+use marbhttp_body::{ByteSink, SinkOverflow, SliceSink};
 
 #[test]
 fn fragmented_one_byte_header_upload_linear_and_exact() {
