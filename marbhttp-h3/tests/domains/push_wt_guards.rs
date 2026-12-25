@@ -1,5 +1,5 @@
 marbhttp_header_secure::compact_items! {
-mod common; #[path = "common/bidi.rs"] mod bidi; #[path = "common/frame.rs"] mod frame; #[path = "common/hdrs.rs"] mod hdrs; #[path = "common/settings.rs"] mod settings; #[path = "common/uni_bytes.rs"] mod uni_bytes;
+use crate::{bidi, common, hdrs, settings, uni_bytes};
 use bidi::bidi_stream; use common::MockTransport; use crate::frame::mk_frame; use hdrs::mk_hdrs as mk_headers_frame; use marbhttp_h3::*; use settings::mk_settings as mk_settings_frame; use uni_bytes::uni_bytes;
 fn mk_push_promise_frame(push_id: u64, h: &[(&[u8], &[u8])]) -> Vec<u8> { let (mut e, mut o) = (QpackEncoder::new(0, true), Vec::new()); e.encode_field_section(h, &mut o, None); mk_frame(&H3Frame::PushPromise { push_id, encoded_field_section: &o }) }
 

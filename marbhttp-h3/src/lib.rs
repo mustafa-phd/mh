@@ -149,7 +149,7 @@ pub mod frame {
             }
         }
         pub_consts! {
-            "RFC 9114 §6.2.2 Push unidirectional stream type identifier (`0x01`)." => UNI_STREAM_PUSH: u64 = 0x01; "WebTransport over HTTP/3 unidirectional stream type identifier (`0x54`)." => UNI_STREAM_WEBTRANSPORT: u64 = 0x54; "WebTransport over HTTP/3 bidirectional stream signal identifier (`0x41`)." => BIDI_STREAM_WEBTRANSPORT: u64 = 0x41;
+            "RFC 9114 §6.2.2 Push unidirectional stream type identifier (`0x01`)." => UNI_STREAM_PUSH: u64 = 0x01; "WebTransport over HTTP/3 unidirectional stream type identifier (`0x54`)." => UNI_STREAM_WEBTRANSPORT: u64 = 0x54; "WebTransport over HTTP/3 bidirectional stream signal identifier (`0x41`)." => BIDI_STREAM_WEBTRANSPORT: u64 = 0x41; "WebTransport over HTTP/3 `WT_SESSION_GONE` (`0x170d7b68`) stream error code." => WT_SESSION_GONE: u64 = 0x170d7b68;
             "RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`)." => CAPSULE_TYPE_DATAGRAM: u64 = 0x00; "WebTransport `CLOSE_WEBTRANSPORT_SESSION` capsule type identifier (`0x2843`)." => CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION: u64 = 0x2843; "WebTransport `DRAIN_WEBTRANSPORT_SESSION` capsule type identifier (`0x78ae`)." => CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION: u64 = 0x78ae; "Maximum UTF-8 error message length in a `CLOSE_WEBTRANSPORT_SESSION` capsule (`1024` bytes)." => MAX_WEBTRANSPORT_CLOSE_MSG_LEN: usize = 1024;
         }
         doc_enum! {

@@ -1,6 +1,4 @@
-extern crate alloc;
-
-mod common;
+use crate::common;
 use alloc::{format, vec, vec::Vec};
 use common::MockTransport;
 use marbhttp_h3::{

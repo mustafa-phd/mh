@@ -1,5 +1,4 @@
-#[path = "common/fin_transport.rs"]
-mod fin_transport;
+use crate::fin_transport;
 use fin_transport::{setup_driver_pair, LegacyMockTransport};
 use marbhttp_h3::*;
 

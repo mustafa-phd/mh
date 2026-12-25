@@ -1,5 +1,5 @@
 marbhttp_header_secure::compact_items! {
-mod common; #[path = "common/bidi.rs"] mod bidi; #[path = "common/frame.rs"] mod frame; #[path = "common/settings.rs"] mod settings; #[path = "common/uni.rs"] mod uni; #[path = "common/uni_bytes.rs"] mod uni_bytes;
+use crate::{bidi, common, frame, settings, uni, uni_bytes};
 use common::MockTransport as GuardTransport; use marbhttp_h3::*; use settings::mk_settings; use uni::mk_uni;
 trait GuardTrExt { fn uni_bytes(&self, id: u64) -> Vec<u8>; fn bidi_bytes(&self, id: u64) -> (Vec<u8>, bool); }
 impl GuardTrExt for GuardTransport { fn uni_bytes(&self, id: u64) -> Vec<u8> { uni_bytes::uni_bytes(&self.uni, id) } fn bidi_bytes(&self, id: u64) -> (Vec<u8>, bool) { bidi::bidi_stream(&self.bidi, id) } }
