@@ -511,3 +511,107 @@ fn hpack_decode_mixed_wide_24_headers_and_never_indexed_parity() {
     dec.decode_into(&bad_wire, &mut scratch, 65_536).unwrap();
     assert!(validate_h2_request(&scratch, &sec_cfg).is_err());
 }
+
+#[test]
+fn hpack_varied_64_field_cache_and_2hit_admission_roundtrip() {
+    let sec_cfg = SecureConfig::new();
+    let paths: Vec<String> = (0..64).map(|i| format!("/v1/users/{i:04}/profile?include=roles&lang=en")).collect();
+    let req_ids: Vec<String> = (0..64).map(|i| format!("req-0192837465abcd{i:02x}")).collect();
+    for use_huff in [true, false] {
+        let mut enc_nod = HpackEncoder::new(0);
+        enc_nod.set_use_huffman(use_huff);
+        let mut dec = HpackDecoder::default();
+        let mut scratch = HeaderBlockScratch::new();
+        for pass in 0..2 {
+            for i in 0..64 {
+                let hdrs = [
+                    (b":method".as_slice(), b"POST".as_slice()),
+                    (b":scheme", b"https"),
+                    (b":authority", b"api.example.com"),
+                    (b":path", paths[i].as_bytes()),
+                    (b"content-type", b"application/json"),
+                    (b"content-length", b"64"),
+                    (b"user-agent", b"marbhttp-h2-test/0.1"),
+                    (b"accept", b"application/json"),
+                    (b"x-request-id", req_ids[i].as_bytes()),
+                ];
+                let mut wire = Vec::new();
+                enc_nod.encode_into(&hdrs, &mut wire);
+                dec.decode_into(&wire, &mut scratch, 65_536).unwrap();
+                let head = validate_h2_request(&scratch, &sec_cfg).unwrap();
+                assert_eq!((pass, head.header_count, head.content_length), (pass, 9, Some(64)));
+                assert_eq!(head.path(&scratch), Some(paths[i].as_bytes()));
+                assert_eq!(scratch.get(8), Some((b"x-request-id".as_slice(), req_ids[i].as_bytes())));
+            }
+        }
+        // Repeated block triggers 2-hit DecCache admission and preserves exact headers.
+        let mut rep = Vec::new();
+        let rep_hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/healthz"), (b"accept", b"application/json")];
+        enc_nod.encode_into(&rep_hdrs, &mut rep);
+        for _ in 0..4 {
+            dec.decode_into(&rep, &mut scratch, 65_536).unwrap();
+            let head = validate_h2_request(&scratch, &sec_cfg).unwrap();
+            assert_eq!((head.header_count, head.path(&scratch)), (5, Some(b"/healthz".as_slice())));
+        }
+    }
+}
+
+#[test]
+fn single_pass_outbound_framing_atomicity_varied_and_slicesink() {
+    let cfg = H2Config::new().with_require_preface(false).with_max_concurrent_streams(256).with_max_local_concurrent_streams(256);
+    let (mut cli, mut srv) = (H2Connection::new_client(cfg), H2Connection::new(cfg));
+    let mut wire = Vec::new();
+    for i in 0..64u32 {
+        let path = format!("/v1/orders/{i:04}?region=us");
+        let rid = format!("rid-{i:08x}");
+        let hdrs = [
+            (b":method".as_slice(), b"POST".as_slice()),
+            (b":scheme", b"https"),
+            (b":authority", b"api.example.com"),
+            (b":path", path.as_bytes()),
+            (b"content-type", b"application/json"),
+            (b"content-length", b"0"),
+            (b"x-request-id", rid.as_bytes()),
+        ];
+        wire.clear();
+        let sid = cli.send_request(&hdrs, true, &mut wire).unwrap();
+        let (ev, consumed) = srv.feed_frame(&wire).unwrap();
+        assert_eq!(consumed, wire.len());
+        match ev {
+            H2Event::RequestHeaders { stream_id, head, end_stream } => {
+                assert_eq!((stream_id, end_stream, head.content_length), (sid, true, Some(0)));
+                assert_eq!(head.path(srv.header_scratch()), Some(path.as_bytes()));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // Server 100-continue + 200 OK via fast path.
+        wire.clear();
+        srv.send_informational_response(sid, &[(b":status", b"100")], &mut wire).unwrap();
+        srv.send_response(sid, &[(b":status", b"200"), (b"content-type", b"application/json"), (b"content-length", b"0")], true, &mut wire).unwrap();
+        cli.close_local(sid);
+        srv.close_local(sid);
+    }
+    // Validation failure must leave `out` untouched and keep HPACK encoder/decoder in sync.
+    let mut bad_out = b"prefix".to_vec();
+    assert_eq!(
+        cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/ok"), (b"connection", b"keep-alive")], true, &mut bad_out),
+        Err(H2Error::ForbiddenHeader)
+    );
+    assert_eq!(bad_out, b"prefix");
+    // Tiny SliceSink overflow must roll back cleanly without corrupting HPACK state.
+    let mut tiny = [0u8; 8];
+    let mut sink = marbhttp_header_secure::SliceSink::new(&mut tiny);
+    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/after-err"), (b"x-unique", b"abc123")], true, &mut sink), Err(H2Error::BufferTooSmall));
+    assert!(sink.as_slice().is_empty());
+    // Subsequent valid request decodes cleanly on server, proving zero HPACK desync.
+    wire.clear();
+    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/sync-check"), (b"x-unique", b"abc123")], true, &mut wire).unwrap();
+    let (ev, _) = srv.feed_frame(&wire).unwrap();
+    match ev {
+        H2Event::RequestHeaders { stream_id, head, .. } => {
+            assert_eq!(stream_id, sid);
+            assert_eq!(head.path(srv.header_scratch()), Some(b"/sync-check".as_slice()));
+        }
+        other => panic!("unexpected event after rollback: {other:?}"),
+    }
+}

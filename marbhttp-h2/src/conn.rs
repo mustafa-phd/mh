@@ -9,7 +9,7 @@ use crate::{
         RawHeader, Setting, SettingId, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, STREAM_ID_MASK,
     },
     hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE},
-    outbound::{validate_outbound_request, validate_outbound_response, validate_outbound_trailers, write_header_frames, OutboundEncoder, OutboundHeaders},
+    outbound::{try_validate_request_fast, try_validate_response_fast, validate_outbound_request, validate_outbound_response, validate_outbound_trailers, write_header_frames, OutboundEncoder, OutboundHeaders},
     sched::{next_seed32, StreamEntry, StreamInit, StreamQueues, StreamTable, QUEUE_READY, QUEUE_WRITABLE, SLOT_NONE},
     validate::{validate_h2_response, validate_h2_trailers, validate_req_cold, H2RequestHead, H2ResponseHead, RequestMethod},
 };
@@ -1351,7 +1351,10 @@ impl H2Connection {
     #[doc = "Encodes a client request (`HEADERS` + `CONTINUATION`) into `out`, returning the allocated odd stream ID."]
     pub fn send_request(&mut self, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
-        let (m, cl, sz) = validate_outbound_request(headers.iter().copied(), self.remote_enable_connect_protocol(), self.remote_max_header_list_size, &self.config.header_security)?;
+        let (m, cl, sz) = match try_validate_request_fast(headers, self.remote_max_header_list_size, &self.config.header_security) {
+            Some(v) => v,
+            None => validate_outbound_request(headers.iter().copied(), self.remote_enable_connect_protocol(), self.remote_max_header_list_size, &self.config.header_security)?,
+        };
         self.send_request_inner(end_stream, m, cl, sz, out, OutboundHeaders::Pairs(headers))
     }
     #[doc = "Encodes a client request with per-header [`IndexingMode`] control into `out`."]
@@ -1363,7 +1366,10 @@ impl H2Connection {
     #[doc = "Encodes a server `1xx` informational response into `out`."]
     pub fn send_informational_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
-        let (_, _, sz) = validate_outbound_response(headers.iter().copied(), true, false, self.remote_max_header_list_size, &self.config.header_security)?;
+        let (_, _, sz) = match try_validate_response_fast(headers, true, false, self.remote_max_header_list_size, &self.config.header_security) {
+            Some(v) => v,
+            None => validate_outbound_response(headers.iter().copied(), true, false, self.remote_max_header_list_size, &self.config.header_security)?,
+        };
         self.writable_stream(stream_id, false)?;
         self.encode_and_write_headers(stream_id, false, sz, out, OutboundHeaders::Pairs(headers))
     }
@@ -1371,7 +1377,10 @@ impl H2Connection {
     pub fn send_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         let is_c = self.streams.get(stream_id).is_some_and(|e| e.request_method() == RequestMethod::Connect);
-        let meta = validate_outbound_response(headers.iter().copied(), false, is_c, self.remote_max_header_list_size, &self.config.header_security)?;
+        let meta = match try_validate_response_fast(headers, false, is_c, self.remote_max_header_list_size, &self.config.header_security) {
+            Some(v) => v,
+            None => validate_outbound_response(headers.iter().copied(), false, is_c, self.remote_max_header_list_size, &self.config.header_security)?,
+        };
         self.send_response_inner(stream_id, meta, end_stream, out, OutboundHeaders::Pairs(headers))
     }
     #[doc = "Encodes a server final response with per-header [`IndexingMode`] control into `out`."]
@@ -1979,6 +1988,19 @@ impl H2Connection {
         let max_wire = max_enc.div_ceil(max_f as usize).max(1).saturating_mul(FRAME_HEADER_LEN).saturating_add(max_enc);
         if sink_has_capacity(out, max_wire) {
             let ob = self.ensure_outbound();
+            if let OutboundHeaders::Pairs(h) = headers
+                && max_enc <= max_f as usize
+            {
+                let start = out.len();
+                if let Some(dst) = out.try_claim_slice(FRAME_HEADER_LEN + max_enc) {
+                    if let Some(payload_len) = ob.hpack.encode_into_slice(h, &mut dst[FRAME_HEADER_LEN..]) {
+                        FrameHeader { length: payload_len as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode((&mut dst[..FRAME_HEADER_LEN]).try_into().unwrap())?;
+                        out.truncate(start + FRAME_HEADER_LEN + payload_len);
+                        return Ok(FRAME_HEADER_LEN + payload_len);
+                    }
+                    out.truncate(start);
+                }
+            }
             ob.buf.clear();
             ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
             match headers {
