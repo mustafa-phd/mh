@@ -160,3 +160,34 @@ fn body_reader_drain_keep_alive_pipelined_and_edge_cases() {
     assert!(reader_err.read(&mut tmp).is_err());
     assert!(!reader_err.drain(64).unwrap());
 }
+
+#[test]
+fn body_reader_direct_read_and_scratch_pending_invariants() {
+    // 1. Direct-read CL (out.len() >= BUF) preserves pipelined bytes without over-reading.
+    let mut wire = vec![b'A'; 40];
+    wire.extend_from_slice(b"NEXT");
+    let dec = BodyDecoder::new(Framing::ContentLength(40), BodyConfig::new()).unwrap();
+    let mut r = BodyReader::<_, BodyConfig, 16>::new(Cursor::new(wire.as_slice()), dec);
+    let mut big = [0u8; 64];
+    assert_eq!(r.read(&mut big).unwrap(), 40);
+    assert_eq!(&big[..40], &[b'A'; 40]);
+    assert_eq!(r.read(&mut big).unwrap(), 0);
+    assert_eq!(collect_remaining(r), b"NEXT");
+
+    // 2. Direct-read CloseDelimited enforces max_body overflow cleanly.
+    let dec_cd = BodyDecoder::new(Framing::CloseDelimited, BodyConfig::new().with_max_body(20)).unwrap();
+    let mut r_cd = BodyReader::<_, BodyConfig, 16>::new(Cursor::new([b'B'; 21].as_slice()), dec_cd);
+    let err = r_cd.read(&mut big).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 3. Zero-alloc pending inside scratch (prefill > BUF, tiny out reads) + drain mid-pending.
+    let prefill = b"a\r\n0123456789\r\n0\r\n\r\nPIPE";
+    let dec_sc = BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap();
+    let mut r_sc = BodyReader::<_, BodyConfig, 8>::with_prefill(Cursor::new(b"".as_slice()), dec_sc, prefill);
+    let mut tiny = [0u8; 3];
+    assert_eq!(r_sc.read(&mut tiny).unwrap(), 3);
+    assert_eq!(&tiny, b"012");
+    assert_eq!(r_sc.buffered(), b"0\r\n\r\nPIPE");
+    assert!(r_sc.drain(64).unwrap());
+    assert_eq!(r_sc.buffered(), b"PIPE");
+}
