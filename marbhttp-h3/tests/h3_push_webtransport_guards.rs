@@ -1,65 +1,25 @@
 use marbhttp_h3::*;
 
-#[derive(Default)]
-struct MockTransport {
-    uni: Vec<(u64, Vec<u8>)>,
-    bidi: Vec<(u64, Vec<u8>, bool)>,
-    closed: Option<H3ErrorCode>,
-    stopped: Vec<(u64, H3ErrorCode)>,
-    reset: Vec<(u64, H3ErrorCode)>,
-}
+macro_rules! t_compact { ($($it:item)*) => { $($it)* }; }
+t_compact! {
+#[derive(Default)] struct MockTransport { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)>, closed: Option<H3ErrorCode>, stopped: Vec<(u64, H3ErrorCode)>, reset: Vec<(u64, H3ErrorCode)> }
 impl MockTransport {
-    fn uni_bytes(&self, sid: u64) -> Vec<u8> {
-        self.uni.iter().filter(|(id, _)| *id == sid).flat_map(|(_, d)| d.iter().copied()).collect()
-    }
-    fn bidi_bytes(&self, sid: u64) -> Vec<u8> {
-        self.bidi.iter().filter(|(id, _, _)| *id == sid).flat_map(|(_, d, _)| d.iter().copied()).collect()
-    }
+    fn uni_bytes(&self, sid: u64) -> Vec<u8> { self.uni.iter().filter(|(id, _)| *id == sid).flat_map(|(_, d)| d.iter().copied()).collect() }
+    fn bidi_bytes(&self, sid: u64) -> Vec<u8> { self.bidi.iter().filter(|(id, _, _)| *id == sid).flat_map(|(_, d, _)| d.iter().copied()).collect() }
 }
 impl QuicTransport for MockTransport {
     type Error = ();
-    fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, ()> {
-        self.uni.push((sid, data.to_vec()));
-        Ok(data.len())
-    }
-    fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-        self.bidi.push((sid, data.to_vec(), fin));
-        Ok(data.len())
-    }
-    fn close_connection(&mut self, code: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
-        self.closed = Some(code);
-        Ok(())
-    }
-    fn reset_stream(&mut self, sid: u64, code: H3ErrorCode) -> Result<(), ()> {
-        self.reset.push((sid, code));
-        Ok(())
-    }
-    fn stop_sending(&mut self, sid: u64, code: H3ErrorCode) -> Result<(), ()> {
-        self.stopped.push((sid, code));
-        Ok(())
-    }
+    fn send_uni_stream(&mut self, sid: u64, d: &[u8]) -> Result<usize, ()> { self.uni.push((sid, d.to_vec())); Ok(d.len()) }
+    fn send_bidi_stream(&mut self, sid: u64, d: &[u8], fin: bool) -> Result<usize, ()> { self.bidi.push((sid, d.to_vec(), fin)); Ok(d.len()) }
+    fn close_connection(&mut self, c: H3ErrorCode, _: &[u8]) -> Result<(), ()> { self.closed = Some(c); Ok(()) }
+    fn reset_stream(&mut self, sid: u64, c: H3ErrorCode) -> Result<(), ()> { self.reset.push((sid, c)); Ok(()) }
+    fn stop_sending(&mut self, sid: u64, c: H3ErrorCode) -> Result<(), ()> { self.stopped.push((sid, c)); Ok(()) }
 }
-
-fn encode_qpack(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let (mut enc, mut out) = (QpackEncoder::new(0, true), Vec::new());
-    enc.encode_field_section(headers, &mut out, None);
-    out
-}
-fn mk_frame(f: &H3Frame<'_>) -> Vec<u8> {
-    let mut wire = Vec::new();
-    encode_h3_frame(f, &mut wire).unwrap();
-    wire
-}
-fn mk_headers_frame(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
-    mk_frame(&H3Frame::Headers { encoded_field_section: &encode_qpack(headers) })
-}
-fn mk_push_promise_frame(push_id: u64, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
-    mk_frame(&H3Frame::PushPromise { push_id, encoded_field_section: &encode_qpack(headers) })
-}
-fn mk_settings_frame(settings: &[H3Setting]) -> Vec<u8> {
-    let mut wire = Vec::new();
-    encode_h3_settings(settings, &mut wire).unwrap();
-    wire
+fn encode_qpack(headers: &[(&[u8], &[u8])]) -> Vec<u8> { let (mut e, mut o) = (QpackEncoder::new(0, true), Vec::new()); e.encode_field_section(headers, &mut o, None); o }
+fn mk_frame(f: &H3Frame<'_>) -> Vec<u8> { let mut w = Vec::new(); encode_h3_frame(f, &mut w).unwrap(); w }
+fn mk_headers_frame(h: &[(&[u8], &[u8])]) -> Vec<u8> { mk_frame(&H3Frame::Headers { encoded_field_section: &encode_qpack(h) }) }
+fn mk_push_promise_frame(push_id: u64, h: &[(&[u8], &[u8])]) -> Vec<u8> { mk_frame(&H3Frame::PushPromise { push_id, encoded_field_section: &encode_qpack(h) }) }
+fn mk_settings_frame(s: &[H3Setting]) -> Vec<u8> { let mut w = Vec::new(); encode_h3_settings(s, &mut w).unwrap(); w }
 }
 
 #[test]

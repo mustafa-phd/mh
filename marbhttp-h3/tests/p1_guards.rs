@@ -1,109 +1,28 @@
 use marbhttp_h3::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MockErr {
-    Stream,
-    Conn,
-}
-
-#[derive(Default)]
-struct GuardTransport {
-    uni: Vec<(u64, Vec<u8>)>,
-    bidi: Vec<(u64, Vec<u8>, bool)>,
-    closed: Vec<H3ErrorCode>,
-    resets: Vec<(u64, H3ErrorCode)>,
-    stopped: Vec<(u64, H3ErrorCode)>,
-    stall_bidi: bool,
-    fail_bidi_conn: bool,
-    fail_bidi_stream_id: Option<u64>,
-    bidi_chunk_limit: Option<usize>,
-}
+macro_rules! t_compact { ($($it:item)*) => { $($it)* }; }
+t_compact! {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] enum MockErr { Stream, Conn }
+#[derive(Default)] struct GuardTransport { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)>, closed: Vec<H3ErrorCode>, resets: Vec<(u64, H3ErrorCode)>, stopped: Vec<(u64, H3ErrorCode)>, stall_bidi: bool, fail_bidi_conn: bool, fail_bidi_stream_id: Option<u64>, bidi_chunk_limit: Option<usize> }
 impl GuardTransport {
-    fn uni_bytes(&self, id: u64) -> Vec<u8> {
-        self.uni.iter().filter(|(sid, _)| *sid == id).flat_map(|(_, b)| b.iter().copied()).collect()
-    }
-    fn bidi_bytes(&self, id: u64) -> (Vec<u8>, bool) {
-        self.bidi.iter().filter(|(sid, _, _)| *sid == id).fold((Vec::new(), false), |(mut o, f), (_, b, df)| {
-            o.extend_from_slice(b);
-            (o, f || *df)
-        })
-    }
+    fn uni_bytes(&self, id: u64) -> Vec<u8> { self.uni.iter().filter(|(sid, _)| *sid == id).flat_map(|(_, b)| b.iter().copied()).collect() }
+    fn bidi_bytes(&self, id: u64) -> (Vec<u8>, bool) { self.bidi.iter().filter(|(sid, _, _)| *sid == id).fold((Vec::new(), false), |(mut o, f), (_, b, df)| { o.extend_from_slice(b); (o, f || *df) }) }
 }
 impl QuicTransport for GuardTransport {
     type Error = MockErr;
-    fn is_stream_error(&self, err: &MockErr) -> bool {
-        *err == MockErr::Stream
-    }
-    fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, MockErr> {
-        if !data.is_empty() {
-            self.uni.push((sid, data.to_vec()));
-        }
-        Ok(data.len())
-    }
-    fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, MockErr> {
-        if self.fail_bidi_conn {
-            return Err(MockErr::Conn);
-        }
-        if self.fail_bidi_stream_id == Some(sid) {
-            return Err(MockErr::Stream);
-        }
-        if self.stall_bidi {
-            return Ok(0);
-        }
-        let n = self.bidi_chunk_limit.map_or(data.len(), |lim| data.len().min(lim));
-        let sent_fin = fin && n == data.len();
-        if n > 0 || sent_fin {
-            self.bidi.push((sid, data[..n].to_vec(), sent_fin));
-        }
-        Ok(n)
-    }
-    fn close_connection(&mut self, code: H3ErrorCode, _: &[u8]) -> Result<(), MockErr> {
-        self.closed.push(code);
-        Ok(())
-    }
-    fn reset_stream(&mut self, sid: u64, code: H3ErrorCode) -> Result<(), MockErr> {
-        self.resets.push((sid, code));
-        Ok(())
-    }
-    fn stop_sending(&mut self, sid: u64, code: H3ErrorCode) -> Result<(), MockErr> {
-        self.stopped.push((sid, code));
-        Ok(())
-    }
+    fn is_stream_error(&self, err: &MockErr) -> bool { *err == MockErr::Stream }
+    fn send_uni_stream(&mut self, sid: u64, d: &[u8]) -> Result<usize, MockErr> { if !d.is_empty() { self.uni.push((sid, d.to_vec())); } Ok(d.len()) }
+    fn send_bidi_stream(&mut self, sid: u64, d: &[u8], fin: bool) -> Result<usize, MockErr> { if self.fail_bidi_conn { Err(MockErr::Conn) } else if self.fail_bidi_stream_id == Some(sid) { Err(MockErr::Stream) } else if self.stall_bidi { Ok(0) } else { let n = self.bidi_chunk_limit.map_or(d.len(), |lim| d.len().min(lim)); let sf = fin && n == d.len(); if n > 0 || sf { self.bidi.push((sid, d[..n].to_vec(), sf)); } Ok(n) } }
+    fn close_connection(&mut self, c: H3ErrorCode, _: &[u8]) -> Result<(), MockErr> { self.closed.push(c); Ok(()) }
+    fn reset_stream(&mut self, sid: u64, c: H3ErrorCode) -> Result<(), MockErr> { self.resets.push((sid, c)); Ok(()) }
+    fn stop_sending(&mut self, sid: u64, c: H3ErrorCode) -> Result<(), MockErr> { self.stopped.push((sid, c)); Ok(()) }
 }
-
-fn mk_settings(s: &[H3Setting]) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_h3_settings(s, &mut out).unwrap();
-    out
-}
-fn mk_uni(ty: UniStreamType, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    ty.encode(&mut out).unwrap();
-    out.extend_from_slice(payload);
-    out
-}
-fn mk_frame(f: H3Frame<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_h3_frame(&f, &mut out).unwrap();
-    out
-}
-fn req_hdrs(val: &[u8]) -> [(&[u8], &[u8]); 5] {
-    [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"guard.example"), (b":path", b"/item"), (b"x-custom-guard", val)]
-}
-fn seed_decoder_out(drv: &mut H3TransportDriver, name: &[u8], val: &[u8]) {
-    let mut enc_inst = Vec::new();
-    encode_encoder_instruction(&QpackEncoderInstruction::SetDynamicTableCapacity(256), false, &mut enc_inst);
-    encode_encoder_instruction(&QpackEncoderInstruction::InsertWithLiteralName { name: name.to_vec(), value: val.to_vec() }, false, &mut enc_inst);
-    drv.connection_mut().feed_qpack_encoder_stream(&enc_inst).unwrap();
-    assert_eq!(drv.connection_mut().emit_qpack_insert_count_increment(), 1);
-}
-fn decode_enc_and_bidi(enc_bytes: &[u8], bidi_bytes: &[u8], max_cap: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-    assert!(!enc_bytes.is_empty() && enc_bytes[0] == 0x02);
-    let (mut dec, mut sc) = (QpackDecoder::new(max_cap, 4), QpackScratch::new());
-    dec.feed_encoder_stream(&enc_bytes[1..]).unwrap();
-    let (H3Frame::Headers { encoded_field_section }, _) = parse_h3_frame(bidi_bytes, 4096).unwrap() else { panic!("expected HEADERS") };
-    dec.decode_field_section(encoded_field_section, &mut sc, 4096).unwrap();
-    sc.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect()
+fn mk_settings(s: &[H3Setting]) -> Vec<u8> { let mut o = Vec::new(); encode_h3_settings(s, &mut o).unwrap(); o }
+fn mk_uni(ty: UniStreamType, p: &[u8]) -> Vec<u8> { let mut o = Vec::new(); ty.encode(&mut o).unwrap(); o.extend_from_slice(p); o }
+fn mk_frame(f: H3Frame<'_>) -> Vec<u8> { let mut o = Vec::new(); encode_h3_frame(&f, &mut o).unwrap(); o }
+fn req_hdrs(val: &[u8]) -> [(&[u8], &[u8]); 5] { [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"guard.example"), (b":path", b"/item"), (b"x-custom-guard", val)] }
+fn seed_decoder_out(drv: &mut H3TransportDriver, name: &[u8], val: &[u8]) { let mut e = Vec::new(); encode_encoder_instruction(&QpackEncoderInstruction::SetDynamicTableCapacity(256), false, &mut e); encode_encoder_instruction(&QpackEncoderInstruction::InsertWithLiteralName { name: name.to_vec(), value: val.to_vec() }, false, &mut e); drv.connection_mut().feed_qpack_encoder_stream(&e).unwrap(); assert_eq!(drv.connection_mut().emit_qpack_insert_count_increment(), 1); }
+fn decode_enc_and_bidi(enc_bytes: &[u8], bidi_bytes: &[u8], max_cap: usize) -> Vec<(Vec<u8>, Vec<u8>)> { assert!(!enc_bytes.is_empty() && enc_bytes[0] == 0x02); let (mut dec, mut sc) = (QpackDecoder::new(max_cap, 4), QpackScratch::new()); dec.feed_encoder_stream(&enc_bytes[1..]).unwrap(); let (H3Frame::Headers { encoded_field_section }, _) = parse_h3_frame(bidi_bytes, 4096).unwrap() else { panic!("expected HEADERS") }; dec.decode_field_section(encoded_field_section, &mut sc, 4096).unwrap(); sc.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect() }
 }
 
 #[test]
