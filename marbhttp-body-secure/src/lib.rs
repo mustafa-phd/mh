@@ -15,8 +15,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod form;
 pub mod multipart;
+pub mod sse;
+pub use crate::form::{SecureFormConfig, SecureFormDecoder, SecureFormEncoder};
 pub use crate::multipart::{SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
+pub use crate::sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder};
 pub use marbhttp_body::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyPolicy, ByteSink, ClEncoder, DecodedChunked, DrainStep,
     EncodeError, Framing, InPlaceDecoded, InPlaceStep, IntoHeaderPair, RequestMethod, ResumableTrailerEncoder, SinkOverflow, SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer,
