@@ -158,12 +158,13 @@ record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests pass
 
 case "$(uname -m)" in
     x86_64|amd64)
-        printf '  [run] x86_64 SIMD tier tests (scalar, x86-64-v2, x86-64-v3, avx2-nobmi)\n'
+        printf '  [run] x86_64 SIMD tier tests (scalar, x86-64-v2, x86-64-v3, avx2-nobmi, avx512)\n'
         RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-scalar
         RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v2
         RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v3
         RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-avx2-nobmi
-        record_result "Core" "x86_64 SIMD tiers" "PASS" "scalar, x86-64-v2, x86-64-v3, avx2-nobmi integration tests passed"
+        RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
+        record_result "Core" "x86_64 SIMD tiers" "PASS" "scalar, x86-64-v2, x86-64-v3, avx2-nobmi tests + avx512 check passed"
         ;;
 esac
 
@@ -401,8 +402,8 @@ if cargo kani --version >/dev/null 2>&1; then
     if [[ "${kani_verified:-0}" -ge 1 ]]; then
         record_result "Rust/Formal" "Kani (cargo kani)" "PASS" "${kani_verified} proof harness(es) verified in bench"
     else
-        echo "  [SKIP: 0 Kani harnesses executed] refusing hollow PASS."
-        record_result "Rust/Formal" "Kani (cargo kani)" "SKIP" "0 proof harnesses executed"
+        echo "error: Kani verified 0 proof harnesses in bench; refusing hollow PASS" >&2
+        exit 1
     fi
 else
     echo "  [SKIP: install cargo install --locked kani-verifier && cargo kani setup] Kani not installed."

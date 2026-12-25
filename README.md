@@ -155,10 +155,11 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 
 ```bash
 # Enable versioned repository Git hooks once per clone
-# (.githooks/pre-commit runs the structural guardrails above, workspace + fuzz fmt, 6-crate no_std check,
-#  locked workspace + fuzz metadata, and workspace + optional-feature + fuzz Clippy;
-#  .githooks/pre-push runs fast debug library tests + doctests, release workspace tests, warning-free rustdoc,
-#  6-crate no_std unit tests + doctests, --features alloc tests, x86_64 SIMD tier --tests (including non-BMI AVX2),
+# (.githooks/pre-commit runs the structural guardrails above, locked workspace + fuzz metadata,
+#  workspace + fuzz fmt, 6-crate no_std Clippy, and workspace + optional-feature + HTTP/3 + fuzz Clippy;
+#  .githooks/pre-push runs debug workspace tests + doctests, release workspace tests, rfc_conformance,
+#  sec_diff, difffuzz, proto_harness --self-test, warning-free rustdoc, 6-crate no_std unit tests + doctests,
+#  --features alloc tests, all 5 x86_64 SIMD tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512),
 #  optional Miri, shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check)
 git config core.hooksPath .githooks
 
@@ -170,20 +171,34 @@ cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format
 cargo fmt --all -- --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
 
-# Run fast debug library tests and full workspace test suite in release mode
-cargo test --workspace --exclude bench --lib --tests
+# Run debug workspace tests (libs, tests, bins), doctests, and full release workspace suite
+cargo test --workspace --lib --tests --bins
+cargo test --workspace --doc
 cargo test --release --workspace
 
-# Run compiler-verified rustdoc doc-tests and warning-free rustdoc builds
-cargo test --workspace --doc
+# Run RFC conformance, differential fuzzing, smuggling parity, and protocol harness checks
+cargo run --release -p bench --bin rfc_conformance
+cargo run --release -p bench --bin sec_diff
+cargo run --release -p bench --bin difffuzz -- --iters 2000
+cargo run --release -p bench --bin proto_harness -- --self-test
+
+# Build warning-free rustdoc across the workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-# Verify no_std compilation, unit tests, doctests, and alloc feature (split so H2/H3 `alloc` does not unify onto HTTP/1.x)
-cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
-cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
-cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
-cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
+# Verify no_std Clippy, unit tests, doctests, and alloc feature (split so H2/H3 `alloc` does not unify onto HTTP/1.x)
+cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 -- -D warnings
+cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
+cargo test --no-default-features --doc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features --doc -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+
+# Verify all 5 x86_64 SIMD tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512)
+RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-scalar
+RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v2
+RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v3
+RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-avx2-nobmi
+RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
 
 # Verify shell syntax and run offline competitor harness & report tests
 sh -n .githooks/pre-commit .githooks/pre-push
@@ -193,15 +208,12 @@ bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 bash bench/competitors_ext/test_h2_h3_competitors.sh
 python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 
-# Run Clippy with zero warnings across workspace, optional features, and fuzz crate
+# Run Clippy with zero warnings across workspace, optional features, HTTP/3, and fuzz crate
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
+cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
-
-# Run differential fuzzers & security parity checks
-cargo run --release --bin difffuzz -p bench
-cargo run --release --bin sec_diff -p bench
 
 # Run benchmarks
 cargo run --release --bin competitors -p bench
