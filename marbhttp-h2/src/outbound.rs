@@ -1,18 +1,9 @@
 //! Transactional zero-copy outbound HTTP/2 header validation and `HEADERS`/`CONTINUATION` framing.
 
-use crate::{
-    error::H2Error,
-    frame::{encode_frame, Frame},
-    hpack::{HpackEncoder, IndexingMode, HPACK_ENTRY_OVERHEAD},
-    validate::map_err,
-};
-use alloc::vec::Vec;
-use marbhttp_header_secure::{
-    binary_http::{has_non_empty_port, is_forbidden_regular, parse_cl_checked, parse_status, path_valid, scheme_valid, validate_name, validate_value, write_atomic, RequestMethod},
-    host_valid, is_forbidden_trailer_name, ByteSink, SecureConfig, SecureError, TE_TOKEN_CHARS,
-};
-
 compact_items! {
+    use crate::{error::H2Error, frame::{encode_frame, Frame}, hpack::{HpackEncoder, IndexingMode, HPACK_ENTRY_OVERHEAD}, validate::map_err};
+    use alloc::vec::Vec;
+    use marbhttp_header_secure::{binary_http::{has_non_empty_port, is_forbidden_regular, parse_cl_checked, parse_status, path_valid, scheme_valid, validate_name, validate_value, write_atomic, RequestMethod}, host_valid, is_forbidden_trailer_name, ByteSink, SecureConfig, SecureError, TE_TOKEN_CHARS};
     #[derive(Clone, Debug)] pub(crate) struct OutboundEncoder { pub(crate) hpack: HpackEncoder, pub(crate) buf: Vec<u8> }
     #[derive(Clone, Copy)] pub(crate) enum OutboundHeaders<'a> { Pairs(&'a [(&'a [u8], &'a [u8])]), Modes(&'a [(&'a [u8], &'a [u8], IndexingMode)]) }
     #[inline(always)] fn add_entry(count: &mut usize, total: &mut usize, n: &[u8], v: &[u8], max_list: Option<u32>, cfg: &SecureConfig, is_pseudo: bool) -> Result<(), H2Error> {
@@ -20,11 +11,9 @@ compact_items! {
         *total = total.saturating_add(n.len().saturating_add(v.len()).saturating_add(HPACK_ENTRY_OVERHEAD)); ensure!(max_list.is_none_or(|m| *total <= m as usize), H2Error::HeaderListTooLarge); Ok(())
     }
     #[inline] pub(crate) fn validate_outbound_request<'a>(iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, allow_connect_proto: bool, max_list: Option<u32>, cfg: &SecureConfig) -> Result<(RequestMethod, Option<u64>, usize), H2Error> {
-        let [mut method, mut scheme, mut authority, mut path, mut protocol]: [Option<&[u8]>; 5] = [None; 5];
-        let (mut host, mut host_eq_auth, mut content_length, mut saw_regular, mut count, mut total) = (None::<&[u8]>, false, None::<u64>, false, 0usize, 0usize);
+        let ([mut method, mut scheme, mut authority, mut path, mut protocol], mut host, mut host_eq_auth, mut content_length, mut saw_regular, mut count, mut total) = ([None::<&[u8]>; 5], None::<&[u8]>, false, None::<u64>, false, 0usize, 0usize);
         for (n, v) in iter {
-            let is_pseudo = n.first() == Some(&b':');
-            add_entry(&mut count, &mut total, n, v, max_list, cfg, is_pseudo)?;
+            let is_pseudo = n.first() == Some(&b':'); add_entry(&mut count, &mut total, n, v, max_list, cfg, is_pseudo)?;
             if is_pseudo {
                 ensure!(!saw_regular, H2Error::InvalidPseudoHeader);
                 match n {
@@ -38,11 +27,7 @@ compact_items! {
             } else {
                 saw_regular = true; validate_name(n, cfg).map_err(map_err)?;
                 match (n.len(), n[0]) {
-                    (4, b'h') if n == b"host" => {
-                        if authority.is_some_and(|a| v == a) { host_eq_auth = true; }
-                        else if !host_valid(v) { validate_value(v, cfg).map_err(map_err)?; ensure!(host.is_none(), H2Error::HeaderSecurity(SecureError::DuplicateHost)); return Err(H2Error::HeaderSecurity(SecureError::MalformedHost)); }
-                        ensure!(host.is_none(), H2Error::HeaderSecurity(SecureError::DuplicateHost)); host = Some(v);
-                    }
+                    (4, b'h') if n == b"host" => { if authority.is_some_and(|a| v == a) { host_eq_auth = true; } else if !host_valid(v) { validate_value(v, cfg).map_err(map_err)?; ensure!(host.is_none(), H2Error::HeaderSecurity(SecureError::DuplicateHost)); return Err(H2Error::HeaderSecurity(SecureError::MalformedHost)); } ensure!(host.is_none(), H2Error::HeaderSecurity(SecureError::DuplicateHost)); host = Some(v); }
                     (14, b'c') if n == b"content-length" => parse_cl_checked(v, &mut content_length, cfg).map_err(map_err)?,
                     _ => { ensure!(!is_forbidden_regular(n, v), H2Error::ForbiddenHeader); validate_value(v, cfg).map_err(map_err)?; }
                 }
@@ -53,10 +38,7 @@ compact_items! {
             let auth = authority.ok_or(H2Error::InvalidPseudoHeader)?; ensure!(content_length.is_none(), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
             if protocol.is_some() { ensure!(scheme.is_some(), H2Error::InvalidPseudoHeader); let p = path.ok_or(H2Error::InvalidPseudoHeader)?; if let Err(e) = path_valid(p, m, cfg) { validate_value(p, cfg).map_err(map_err)?; return Err(map_err(e)); } }
             else { ensure!(scheme.is_none() && path.is_none(), H2Error::InvalidPseudoHeader); ensure!(has_non_empty_port(auth), H2Error::HeaderSecurity(SecureError::MalformedHost)); }
-        } else {
-            ensure!(protocol.is_none() && scheme.is_some(), H2Error::InvalidPseudoHeader);
-            let p = path.ok_or(H2Error::InvalidPseudoHeader)?; if let Err(e) = path_valid(p, m, cfg) { validate_value(p, cfg).map_err(map_err)?; return Err(map_err(e)); }
-        }
+        } else { ensure!(protocol.is_none() && scheme.is_some(), H2Error::InvalidPseudoHeader); let p = path.ok_or(H2Error::InvalidPseudoHeader)?; if let Err(e) = path_valid(p, m, cfg) { validate_value(p, cfg).map_err(map_err)?; return Err(map_err(e)); } }
         if let (Some(a), Some(h)) = (authority, host) && !host_eq_auth { ensure!(a.eq_ignore_ascii_case(h), H2Error::HeaderSecurity(SecureError::HostAuthorityMismatch)); }
         Ok((RequestMethod::from_bytes(m), content_length, total))
     }
@@ -71,7 +53,6 @@ compact_items! {
         let (mut count, mut total) = (0usize, 0usize); for (n, v) in iter { ensure!(n.first() != Some(&b':'), H2Error::InvalidPseudoHeader); add_entry(&mut count, &mut total, n, v, max_list, cfg, false)?; validate_name(n, cfg).map_err(map_err)?; ensure!(!is_forbidden_trailer_name(n), H2Error::ForbiddenHeader); validate_value(v, cfg).map_err(map_err)?; } Ok(total)
     }
     #[inline] pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        let max_f = max_frame_size as usize;
-        write_atomic(out, |out| { let (first, mut rem) = block.split_at(block.len().min(max_f)); encode_frame(&Frame::Headers { stream_id, end_stream, end_headers: rem.is_empty(), priority: None, header_block: first, pad_len: 0 }, out)?; while !rem.is_empty() { let (chunk, next) = rem.split_at(rem.len().min(max_f)); encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?; rem = next; } Ok(()) })
+        let max_f = max_frame_size as usize; write_atomic(out, |out| { let (first, mut rem) = block.split_at(block.len().min(max_f)); encode_frame(&Frame::Headers { stream_id, end_stream, end_headers: rem.is_empty(), priority: None, header_block: first, pad_len: 0 }, out)?; while !rem.is_empty() { let (chunk, next) = rem.split_at(rem.len().min(max_f)); encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?; rem = next; } Ok(()) })
     }
 }

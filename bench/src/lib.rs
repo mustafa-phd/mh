@@ -424,26 +424,53 @@ pub mod loopback {
             dbg(cli.write_client_preface(&mut w).and_then(|_| cli.send_local_settings(&mut w)))?;
             c.write_all(&w).map_err(|e| e.to_string())?; Ok((c, cli, w, rb))
         }
+        fn graceful_close(st: &mut TcpStream) {
+            let _ = (st.flush(), st.shutdown(Shutdown::Write), st.set_read_timeout(Some(Duration::from_millis(50))));
+            let mut sink = [0u8; 256];
+            while st.read(&mut sink).is_ok_and(|n| n > 0) {}
+        }
         pub fn serve_h2_conn(mut st: TcpStream, get_body: &[u8], err_msg: &[u8]) {
             let (_, mut pref, cfg) = (st.set_read_timeout(Some(Duration::from_secs(2))), [0u8; CLIENT_PREFACE.len()], H2Config::new());
-            let (mut conn, mut out, mut fbuf, mut bodies) = (H2Connection::new(cfg), Vec::new(), Vec::new(), HashMap::<u32, Vec<u8>>::new());
-            if st.read_exact(&mut pref).is_err() || conn.feed_preface(&pref).is_err() || conn.send_local_settings(&mut out).is_err() || st.write_all(&out).is_err() { return; }
-            let send_ok = |conn: &mut H2Connection, sid: u32, body: &[u8], out: &mut Vec<u8>| { let _ = (conn.send_response(sid, &[(b":status", b"200")], false, out), conn.send_data(sid, body, true, out)); };
-            let send_goaway = |conn: &mut H2Connection, st: &mut TcpStream, code: ErrorCode, out: &mut Vec<u8>| { let _ = (conn.send_goaway(conn.last_remote_stream_id(), code, err_msg, out), st.write_all(out)); };
+            let (mut conn, mut out, mut fbuf, mut bodies, mut pending_tx) = (H2Connection::new(cfg), Vec::new(), Vec::new(), HashMap::<u32, Vec<u8>>::new(), HashMap::<u32, (Vec<u8>, usize)>::new());
+            let send_goaway = |conn: &mut H2Connection, st: &mut TcpStream, code: ErrorCode, out: &mut Vec<u8>| { let _ = (conn.send_goaway(conn.last_remote_stream_id(), code, err_msg, out), st.write_all(out)); graceful_close(st); };
+            if st.read_exact(&mut pref).is_err() || conn.feed_preface(&pref).is_err() { send_goaway(&mut conn, &mut st, ErrorCode::ProtocolError, &mut out); return; }
+            if conn.send_local_settings(&mut out).is_err() || st.write_all(&out).is_err() { return; }
+            let send_ok = |conn: &mut H2Connection, pending_tx: &mut HashMap<u32, (Vec<u8>, usize)>, sid: u32, body: &[u8], out: &mut Vec<u8>| {
+                if conn.send_response(sid, &[(b":status", b"200")], false, out).is_err() { return; }
+                match conn.send_data_partial(sid, body, true, out) {
+                    Ok((n, _)) if n < body.len() => { pending_tx.insert(sid, (body.to_vec(), n)); }
+                    _ => {}
+                }
+            };
+            let flush_tx = |conn: &mut H2Connection, pending_tx: &mut HashMap<u32, (Vec<u8>, usize)>, out: &mut Vec<u8>| {
+                let mut sids: Vec<u32> = pending_tx.keys().copied().collect();
+                sids.sort_unstable();
+                for sid in sids {
+                    let done = if let Some((body, off)) = pending_tx.get_mut(&sid) {
+                        match conn.send_data_partial(sid, &body[*off..], true, out) {
+                            Ok((n, _)) => { *off += n; *off >= body.len() }
+                            Err(_) => true,
+                        }
+                    } else { false };
+                    if done { pending_tx.remove(&sid); }
+                }
+            };
             loop {
                 out.clear();
                 match read_h2_frame_capped(&mut st, &mut fbuf, cfg.max_frame_size) {
                     Ok(()) => {} Err(e) if e == "frame_size_error" => { send_goaway(&mut conn, &mut st, ErrorCode::FrameSizeError, &mut out); break; } Err(_) => break,
                 }
                 match conn.feed_frame(&fbuf) {
-                    Ok((H2Event::Settings { ack: false }, _)) => _ = conn.send_settings_ack(&mut out),
+                    Ok((H2Event::Settings { ack: false }, _)) => { let _ = conn.send_settings_ack(&mut out); flush_tx(&mut conn, &mut pending_tx, &mut out); }
+                    Ok((H2Event::WindowUpdate { .. }, _)) => flush_tx(&mut conn, &mut pending_tx, &mut out),
                     Ok((H2Event::Ping { ack: false, opaque_data }, _)) => _ = conn.send_ping(opaque_data, true, &mut out),
-                    Ok((H2Event::RequestHeaders { stream_id, end_stream, .. }, _)) => if end_stream { send_ok(&mut conn, stream_id, get_body, &mut out); } else { bodies.insert(stream_id, Vec::new()); }
-                    Ok((H2Event::Data { stream_id, data, end_stream }, _)) => { let _ = bodies.get_mut(&stream_id).map(|b| b.extend_from_slice(data)); if end_stream { let p = bodies.remove(&stream_id).unwrap_or_default(); send_ok(&mut conn, stream_id, &p, &mut out); } }
-                    Ok((H2Event::Trailers { stream_id, .. }, _)) => { let p = bodies.remove(&stream_id).unwrap_or_default(); send_ok(&mut conn, stream_id, &p, &mut out); }
-                    Ok((H2Event::RstStream { stream_id, .. }, _)) => _ = bodies.remove(&stream_id),
-                    Ok((H2Event::GoAway { .. }, _)) => break, Ok(_) => {}
-                    Err(err) if err.scope() == ErrorScope::Stream => if let Some(se) = conn.take_last_stream_error() { bodies.remove(&se.stream_id); let _ = conn.send_rst_stream(se.stream_id, se.error_code, &mut out); } else { send_goaway(&mut conn, &mut st, err.error_code(), &mut out); break; }
+                    Ok((H2Event::RequestHeaders { stream_id, end_stream, .. }, _)) => if end_stream { send_ok(&mut conn, &mut pending_tx, stream_id, get_body, &mut out); } else { bodies.insert(stream_id, Vec::new()); }
+                    Ok((H2Event::Data { stream_id, data, end_stream }, _)) => { let _ = bodies.get_mut(&stream_id).map(|b| b.extend_from_slice(data)); if end_stream { let p = bodies.remove(&stream_id).unwrap_or_default(); send_ok(&mut conn, &mut pending_tx, stream_id, &p, &mut out); } }
+                    Ok((H2Event::Trailers { stream_id, .. }, _)) => { let p = bodies.remove(&stream_id).unwrap_or_default(); send_ok(&mut conn, &mut pending_tx, stream_id, &p, &mut out); }
+                    Ok((H2Event::RstStream { stream_id, .. }, _)) => { bodies.remove(&stream_id); pending_tx.remove(&stream_id); }
+                    Ok((H2Event::GoAway { .. }, _)) => { graceful_close(&mut st); break; }
+                    Ok(_) => {}
+                    Err(err) if err.scope() == ErrorScope::Stream => if let Some(se) = conn.take_last_stream_error() { bodies.remove(&se.stream_id); pending_tx.remove(&se.stream_id); let _ = conn.send_rst_stream(se.stream_id, se.error_code, &mut out); } else { send_goaway(&mut conn, &mut st, err.error_code(), &mut out); break; }
                     Err(err) => { send_goaway(&mut conn, &mut st, err.error_code(), &mut out); break; }
                 }
                 if !out.is_empty() && st.write_all(&out).is_err() { break; }
