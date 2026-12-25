@@ -41,10 +41,10 @@ no trailing whitespace before CRLF, no trailer handling).
   `SecureResponseStatus`) so existing callers do not break. The
   secure error's `Parse` variant holds
   `marbhttp_header_secure::ParseError`.
-- `marbhttp-body`: body decoder for marbhttp-header ONLY
-  (Normal analogue): CL slices + chunked pull/lazy decoder,
-  zero-copy, takes `Request` spans + the original buffer,
-  never re-parses headers.
+- `marbhttp-body`: standalone body decoder & encoder (Normal analogue,
+  depending only on `marbhttp-header-secure`): CL slices + chunked pull/lazy
+  decoder, zero-copy, takes `marbhttp_header_secure::Header` spans + the
+  original buffer (or generic header pairs), never re-parses headers.
 - `marbhttp-body-secure`: secure body decoder for marbhttp-header
   ONLY (Secure analogue): CL + chunked + trailer validation
   from a `SecureOutcome` (requests, via `framing_from_secure_outcome`)
@@ -208,10 +208,10 @@ a replacement for a server that only needs 1-2 headers.
 - **`Method` & `StatusCode`**: zero-copy typed wrappers at the crate root (`Method::from_bytes`, `as_bytes`, `is_safe`, `is_idempotent`; `StatusCode::from_u16`, `canonical_reason`, `is_informational`/`is_success`/`is_redirection`/`is_client_error`/`is_server_error`, plus `From`/`TryFrom` conversions).
 - **`marbhttp_header::range`**: zero-allocation `no_std` RFC 9110 §13.1.5 / §14.1.2 / §14.4 range parsers and formatters (`parse_range_header`, `parse_byte_ranges_into`, `resolve_byte_ranges`, `coalesce_byte_ranges`, `resolve_byte_ranges_coalesced`, `parse_content_range`, `ContentRange::format_into`, `format_content_range`, `format_unsatisfied_content_range`, `parse_if_range`).
 - **`marbhttp_header::cond`**: RFC 9110 / RFC 9111 conditional and caching header codecs (`HttpDate`, `parse_http_date`, `EntityTag`, `parse_etag`, `RetryAfter`, `parse_retry_after`, `Preconditions`, `evaluate_preconditions`, `Vary`, `CacheControl`, `parse_cache_control`, `parse_age`).
-- **`marbhttp_header::media`**: RFC 9110 §8.3 / §12.5 MIME type and `Accept` / `Accept-Encoding` / `Accept-Language` content negotiation (`MediaType`, `Accept`, `select_media_type`).
+- **`marbhttp_header::media`**: RFC 9110 §8.3 / §8.4 / §12.5 MIME type, `Content-Encoding`, and `Accept` / `Accept-Encoding` / `Accept-Language` content negotiation (`MediaType`, `Accept`, `AcceptEncoding`, `AcceptLanguage`, `ContentEncoding`, `ContentCoding`, with `.negotiate(...)` and `parse_*` helpers).
 - **`marbhttp_header::uri`**: SIMD-accelerated RFC 9112 §3.2 / RFC 3986 request-target and authority parsers, path normalization, and percent-decoding (`parse_target`, `parse_target_bytes`, `parse_target_with_browser`, `parse_authority`, `parse_authority_bytes`, `parse_path_and_query`, `normalize_path*`, `percent_decode*`, `is_clean_path`).
 - **Connection / proxy & chunk helpers**: `is_hop_by_hop_header`, `is_connection_option`, `is_protected_forwarding_header`, `parse_chunk_size_with_max_ext`, and `span::diagnostic` (`diagnose_request`, `diagnose_request_with_config`, `diagnose_response`, `diagnose_response_with_config` with byte offsets and line/column diagnostics).
-- **Re-exports from `marbhttp-header-secure`**: `auth`, `cookie`, `cors`, `forwarded`, `sfv`, `ExtensiblePriority`, `KnownHeader`, `classify_known_header`, `HeaderIndex`, `ByteSink`, `SliceSink`, `SinkOverflow`, `encode_http1_request_head`, `encode_http1_response_head`, `canonical_reason`, `RequestMethod`, `ResponseFraming`, and (with `std`) `HeaderMap`, `HeaderKey`, `encode_http1_request_head_map`, `encode_http1_response_head_map`.
+- **Re-exports from `marbhttp-header-secure`**: `auth`, `cookie`, `cors`, `forwarded`, `sfv`, `ExtensiblePriority`, `KnownHeader`, `classify_known_header`, `HeaderIndex`, `ByteSink`, `SliceSink`, `SinkOverflow`, `encode_http1_request_head`, `encode_http1_response_head`, `canonical_reason`, `RequestMethod`, `ResponseFraming`, and (with `alloc` / `std`) `HeaderMap`, `HeaderKey`, `HeaderMapIter`, `HeaderMapValues`, `RequestHead`, `ResponseHead`, `sanitize_hop_by_hop`, `encode_http1_request_head_map`, `encode_http1_response_head_map`.
 
 ```rust
 use marbhttp_header::range::{

@@ -11,7 +11,7 @@ High-performance, zero-dependency HTTP/1.x, HTTP/2, and HTTP/3 parsing, security
 
 | Crate | Role |
 |---|---|
-| `marbhttp-header` | HTTP/1.x head parser with SIMD tiers (AVX2, AVX-512, NEON, scalar), strict + span APIs, multi-value header lookup (`get_all`/`headers_all`), O(1) `KnownHeader`/`HeaderIndex`, zero-copy `uri` parsing, conditional/Cache-Control (`cond`), `media` (`Accept-Encoding`/`MediaType`), RFC 9110 `Range` / `Content-Range` / `If-Range` parsers, and re-exports of `HeaderMap` (`std`), `auth`, `cookie`, `cors`, `forwarded`, and `sfv`/`ExtensiblePriority`. |
+| `marbhttp-header` | HTTP/1.x head parser with SIMD tiers (AVX2, AVX-512, NEON, scalar), strict + span APIs, multi-value header lookup (`get_all`/`headers_all`), O(1) `KnownHeader`/`HeaderIndex`, zero-copy `uri` parsing, conditional/Cache-Control (`cond`), `media` (`Accept`/`AcceptEncoding`/`AcceptLanguage`/`ContentEncoding`/`MediaType`), RFC 9110 `Range` / `Content-Range` / `If-Range` parsers, and re-exports of `HeaderMap` (`alloc`/`std`), `auth`, `cookie`, `cors`, `forwarded`, and `sfv`/`ExtensiblePriority`. |
 | `marbhttp-header-secure` | Standalone secure HTTP/1.x head validation (framing, `Host`, request-target, `tchar`, limits), zero-copy `uri`, `cookie` (`CookieIter`/`SetCookie`), `content_disposition` (`ContentDisposition`, RFC 6266/8187), `HeaderMap` + `HeaderMap::entry` (`alloc`/`std`), `auth`, `cors`, `forwarded`, `sfv`/`ExtensiblePriority`, and `KnownHeader`/`HeaderIndex`, plus shared `ByteSink`/`SliceSink` and binary HTTP codec primitives. Zero dependencies. |
 | `marbhttp-body` | Standalone, zero-third-party-dependency (depends only on `marbhttp-header-secure`), zero-copy `BodyDecoder` for Content-Length, chunked (with cumulative extension/trailer budgets), and close-delimited bodies, plus `multipart` (`MultipartDecoder`/`MultipartEncoder`/`MultipartFieldRules`/`ContentDisposition`), `form` (`FormDecoder`/`FormEncoder`), `sse` (`SseDecoder`/`SseEncoder`), outbound `BodyEncoder`/`ChunkedEncoder`/`ClEncoder`, `alloc` `CollectedBody`, and `std` `BodyReader`/`BodyWriter`. |
 | `marbhttp-body-secure` | Secure Content-Length, chunked, and trailer body decoder/encoder (`SecureBodyDecoder`/`SecureBodyEncoder`, `TrailerAllowlist`) driven by `marbhttp-header-secure` outcomes, plus `SecureMultipartDecoder`/`SecureMultipartEncoder` (with `MultipartFieldRules`), `SecureFormDecoder`/`SecureFormEncoder`, `SecureSseDecoder`/`SecureSseEncoder`, `alloc` `CollectedBody`, and `std` `SecureBodyReader`/`SecureBodyWriter`. |
@@ -198,7 +198,7 @@ cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-he
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features --doc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features --doc -p marbhttp-h2 -p marbhttp-h3
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 
 # Verify all 5 x86_64 SIMD tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512)
 RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-scalar
@@ -220,7 +220,11 @@ cargo clippy --no-deps --workspace --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
-cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
+cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
+
+# Optional nightly sanitizers & Miri (requires nightly toolchain + miri/rust-src components)
+ASAN_OPTIONS=detect_leaks=0 RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo +nightly test --workspace
+bash scripts/miri_verify.sh --quick
 
 # Run benchmarks
 cargo run --release --bin competitors -p bench
