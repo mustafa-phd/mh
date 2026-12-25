@@ -328,3 +328,53 @@ fn forwarded_and_verify_http1_and_sfv_many_params() {
     assert!(s.contains(";k05=40"), "expected last-wins dedup for k05, got: {s}");
     assert!(!s.contains(";k05=5;"));
 }
+
+#[test]
+fn insight_ad60d4d4_robustness_guards() {
+    use marbhttp_header_secure::{
+        cookie::{parse_set_cookie, parse_set_cookie_strict, CookieError, SetCookie},
+        forwarded::{parse_x_forwarded_host, ForwardedError},
+        FramingState,
+    };
+
+    // 1. parse_x_forwarded_host must anchor Authority span offsets to `input`, not trimmed subslice
+    for &(raw, exp_host, exp_port) in
+        &[(b" example.com".as_slice(), b"example.com".as_slice(), None), (b" \t edge.example.com:8443 \t", b"edge.example.com", Some(8443)), (b"\t[2001:db8::1]:443 ", b"[2001:db8::1]", Some(443))]
+    {
+        let auth = parse_x_forwarded_host(raw).unwrap();
+        assert_eq!(auth.host_slice(raw), exp_host, "raw={raw:?}");
+        assert_eq!(auth.port(), exp_port, "raw={raw:?}");
+    }
+    assert_eq!(parse_x_forwarded_host(b"   "), Err(ForwardedError::Empty));
+    assert_eq!(parse_x_forwarded_host(b" example.com: "), Err(ForwardedError::InvalidHost));
+
+    // 2. _scan_fused_fast must return None when init.len() > 64 instead of shift-overflowing 1u64 << idx
+    let mut raw = Vec::from(b"GET / HTTP/1.1\r\nHost: example.com\r\n".as_slice());
+    let mut hdrs = vec![Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }];
+    for i in 0..64 {
+        let ns = raw.len() as u32;
+        if i == 63 {
+            raw.extend_from_slice(b"Connection: custom\r\n");
+            hdrs.push(Header { name: Span { off: ns, len: 10 }, value: Span { off: ns + 12, len: 6 } });
+        } else {
+            let line = format!("X-H-{i:02}: ok\r\n");
+            raw.extend_from_slice(line.as_bytes());
+            hdrs.push(Header { name: Span { off: ns, len: 6 }, value: Span { off: ns + 8, len: 2 } });
+        }
+    }
+    raw.extend_from_slice(b"\r\n");
+    assert_eq!(hdrs.len(), 65);
+    let cfg = SecureConfig::default();
+    assert_eq!(FramingState::_scan_fused_fast::<false>(&raw, &hdrs, 1, 0, &cfg), None);
+    assert_eq!(FramingState::_scan_fused_fast::<true>(&raw, &hdrs, 1, 200, &cfg), None);
+    // 64 headers still succeeds
+    assert!(FramingState::_scan_fused_fast::<false>(&raw, &hdrs[..64], 1, 0, &cfg).is_some());
+
+    // 3. SetCookie::parse remains syntactic-only while parse_strict / parse_set_cookie_strict enforce validate_security()
+    assert!(parse_set_cookie_strict(b"__Host-sid=abc; Path=/; Secure; HttpOnly").is_ok());
+    assert!(SetCookie::parse_strict(b"__Secure-tok=1; Secure; SameSite=None").is_ok());
+    assert!(parse_set_cookie(b"__Host-sid=abc; Path=/").is_ok());
+    assert_eq!(parse_set_cookie_strict(b"__Host-sid=abc; Path=/"), Err(CookieError::InsecurePrefix));
+    assert_eq!(SetCookie::parse_strict(b"__Secure-tok=1"), Err(CookieError::InsecurePrefix));
+    assert_eq!(parse_set_cookie_strict(b"sid=1; SameSite=None"), Err(CookieError::SameSiteNoneWithoutSecure));
+}

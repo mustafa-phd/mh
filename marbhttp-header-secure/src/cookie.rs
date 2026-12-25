@@ -97,7 +97,7 @@ compact_items! {
                 if self.partitioned { s.try_extend_from_slice(b"; Partitioned")?; } Ok(())
             }) }
         #[doc = "Alias for [`Self::write_to`]."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, sink: &mut S) -> Result<usize, CookieError> { self.write_to(sink) }
-        #[doc = "Parses a single RFC 6265 §4.1.1 `Set-Cookie` header value with O(1) attribute dispatch."] pub fn parse(header: &'a [u8]) -> Result<Self, CookieError> {
+        #[doc = "Parses a single RFC 6265 §4.1.1 `Set-Cookie` header value with O(1) attribute dispatch. Performs syntax validation only; call [`Self::validate_security`] or [`Self::parse_strict`] to also enforce RFC 6265bis `__Secure-`, `__Host-`, and `SameSite=None` invariants (which [`Self::write_to`] always enforces)."] pub fn parse(header: &'a [u8]) -> Result<Self, CookieError> {
             let (pair_raw, mut rest) = split_byte_swar(trim_ows(header), b';'); let (name, value) = parse_cookie_pair(trim_ows(pair_raw))?;
             let mut sc = Self::new(name, value); while let Some(rem) = rest {
                 let (attr_raw, next_rem) = split_byte_swar(rem, b';'); rest = next_rem;
@@ -115,6 +115,8 @@ compact_items! {
                     (11, b'p') if eq_ascii_8(aname, 0, b"partitio") && eq_ascii_4(aname, 7, b"oned") => sc.partitioned = req_flag()?,
                     _ => { ensure!(tchar_name_valid(aname), CookieError::InvalidAttribute); if let Some(v) = aval { ensure!(v.is_empty() || is_all_vchar_sp(v), CookieError::InvalidAttribute); } }
                 }
-            } Ok(sc) } }
-    #[doc = "Parses a single RFC 6265 §4.1.1 `Set-Cookie` response header value."] #[inline] pub fn parse_set_cookie(header: &[u8]) -> Result<SetCookie<'_>, CookieError> { SetCookie::parse(header) }
+            } Ok(sc) }
+        #[doc = "Parses a `Set-Cookie` header value with [`Self::parse`] and immediately enforces RFC 6265bis security invariants via [`Self::validate_security`]."] #[inline] pub fn parse_strict(header: &'a [u8]) -> Result<Self, CookieError> { let sc = Self::parse(header)?; sc.validate_security()?; Ok(sc) } }
+    #[doc = "Parses a single RFC 6265 §4.1.1 `Set-Cookie` response header value (syntax only; use [`parse_set_cookie_strict`] to also enforce RFC 6265bis security invariants)."] #[inline] pub fn parse_set_cookie(header: &[u8]) -> Result<SetCookie<'_>, CookieError> { SetCookie::parse(header) }
+    #[doc = "Parses a `Set-Cookie` response header value and enforces RFC 6265bis security invariants (`__Secure-`, `__Host-`, and `SameSite=None` requiring `Secure`)."] #[inline] pub fn parse_set_cookie_strict(header: &[u8]) -> Result<SetCookie<'_>, CookieError> { SetCookie::parse_strict(header) }
 }

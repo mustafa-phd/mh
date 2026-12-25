@@ -117,6 +117,7 @@ compact_items! {
         #[doc = "Fast fused header framing scan for SIMD-validated underscore-free headers (works identically in `std` and `no_std`)."]
         #[doc(hidden)] #[inline(always)]
         pub fn _scan_fused_fast<const IS_RESP: bool>(pre: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
+            if init.len() > 64 { return None; }
             let (plen, len_mask, mut or_nl, mut or_vl, mut host_p, mut cl_val, mut rem, mut fl) = (pre.len(), if IS_RESP { RESP_LEN_MASK } else { SEC_LEN_MASK }, 0u32, 0u32, 0u64, 0u64, 0u64, 0u8);
             for (idx, hdr) in init.iter().enumerate() {
                 let (nl, vl) = (hdr.name.len, hdr.value.len); (or_nl, or_vl) = (or_nl | nl, or_vl | vl); let nl_u = nl as usize;

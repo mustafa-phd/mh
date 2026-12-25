@@ -13,7 +13,7 @@ use crate::{
     sink::write_atomic,
     skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows,
     uri::{self, Authority},
-    walk_quoted_pairs, write_u64_sink, ByteSink, SinkOverflow, StreamCursor, TE_TOKEN_CHARS,
+    walk_quoted_pairs, write_u64_sink, ByteSink, SinkOverflow, Span, StreamCursor, TE_TOKEN_CHARS,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -145,8 +145,9 @@ compact_items! {
         let ip = trim_ows(ip); ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode); append_with_existing(existing, out, parse_x_forwarded_for, |s| Ok(s.try_extend_from_slice(ip)?)) }
     #[doc = "Parses and validates an `X-Forwarded-Proto` scheme (RFC 3986 scheme syntax)."] #[inline] pub fn parse_x_forwarded_proto(input: &[u8]) -> Result<&[u8], ForwardedError> { let s = trim_ows(input); ensure!(!s.is_empty(), ForwardedError::Empty); ensure!(uri::scheme_valid(s), ForwardedError::InvalidProto); Ok(s) }
     #[doc = "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`."] #[inline] pub fn encode_x_forwarded_proto<S: ByteSink + ?Sized>(proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> { let p = parse_x_forwarded_proto(proto)?; write_atomic(out, |s| Ok(s.try_extend_from_slice(p)?)) }
-    #[doc = "Parses and validates an `X-Forwarded-Host` RFC 3986 authority (rejecting empty ports)."] #[inline] pub fn parse_x_forwarded_host(input: &[u8]) -> Result<Authority, ForwardedError> {
-        let s = trim_ows(input); ensure!(!s.is_empty(), ForwardedError::Empty); ensure!(s.last() != Some(&b':'), ForwardedError::InvalidHost); uri::parse_authority_bytes(s).map_err(|_| ForwardedError::InvalidHost) }
+    #[doc = "Parses and validates an `X-Forwarded-Host` RFC 3986 authority (rejecting empty ports), returning an [`Authority`] whose span offsets are anchored to `input`."] #[inline] pub fn parse_x_forwarded_host(input: &[u8]) -> Result<Authority, ForwardedError> {
+        let start = skip_ows(input, 0); let s = trim_ows(&input[start..]); ensure!(!s.is_empty(), ForwardedError::Empty); ensure!(s.last() != Some(&b':'), ForwardedError::InvalidHost);
+        let span = Span { off: u32::try_from(start).map_err(|_| ForwardedError::InvalidHost)?, len: u32::try_from(s.len()).map_err(|_| ForwardedError::InvalidHost)? }; uri::parse_authority(input, span).map_err(|_| ForwardedError::InvalidHost) }
     #[doc = "Transactionally encodes a validated `X-Forwarded-Host` authority into `out`."] #[inline] pub fn encode_x_forwarded_host<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -> Result<usize, ForwardedError> { let s = trim_ows(host); parse_x_forwarded_host(s)?; write_atomic(out, |o| Ok(o.try_extend_from_slice(s)?)) }
     #[inline(always)] fn scan_clean_comment(s: &[u8], mut i: usize) -> usize {
         while i + 8 <= s.len() {
