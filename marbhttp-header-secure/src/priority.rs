@@ -13,19 +13,10 @@ pub mod sfv {
 
     compact_items! {
         doc_enum! { /// Error returned when parsing or serializing an RFC 9651 Structured Field Value.
-            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SfvError {
-                InvalidSyntax => "Structured Field violated RFC 9651 syntax."; NumberOutOfRange => "Structured Field integer or decimal exceeded RFC 9651 range.";
-                InvalidKey => "Structured Field key or parameter name was invalid."; InvalidValue => "Structured Field bare item value was invalid for serialization.";
-                Overflow => "Destination [`ByteSink`] overflowed.";
-            } }
+            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SfvError { InvalidSyntax => "Structured Field violated RFC 9651 syntax."; NumberOutOfRange => "Structured Field integer or decimal exceeded RFC 9651 range."; InvalidKey => "Structured Field key or parameter name was invalid."; InvalidValue => "Structured Field bare item value was invalid for serialization."; Overflow => "Destination [`ByteSink`] overflowed."; } }
         #[doc = "Zero-copy RFC 9651 §3.3 Bare Item."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum BareItem<'a> {
-            #[doc = "RFC 9651 §3.3.1 Integer (`-999_999_999_999_999..=999_999_999_999_999`)."] Integer(i64),
-            #[doc = "RFC 9651 §3.3.2 Decimal scaled by `1000` (thousandths, e.g. `1.5` => `1500`, `-0.25` => `-250`)."] Decimal(i64),
-            #[doc = "RFC 9651 §3.3.3 String (borrowed raw bytes inside `\"...\"` when parsed; unescaped bytes when passed to [`encode_item`]/[`encode_list`]/[`encode_dict`])."] String(&'a [u8]),
-            #[doc = "RFC 9651 §3.3.3 pre-escaped wire String bytes (emitted verbatim inside `\"...\"` without re-escaping)."] RawString(&'a [u8]),
-            #[doc = "RFC 9651 §3.3.4 Token."] Token(&'a [u8]), #[doc = "RFC 9651 §3.3.5 Byte Sequence (borrowed base64 bytes inside `:...:`)."] ByteSequence(&'a [u8]),
-            #[doc = "RFC 9651 §3.3.6 Boolean (`?0` / `?1`)."] Boolean(bool), #[doc = "RFC 9651 §3.3.7 Date (`@<integer>`)."] Date(i64),
-            #[doc = "RFC 9651 §3.3.8 Display String (borrowed bytes inside `%\"...\"`)."] DisplayString(&'a [u8]), }
+            #[doc = "RFC 9651 §3.3.1 Integer (`-999_999_999_999_999..=999_999_999_999_999`)."] Integer(i64), #[doc = "RFC 9651 §3.3.2 Decimal scaled by `1000` (thousandths, e.g. `1.5` => `1500`, `-0.25` => `-250`)."] Decimal(i64), #[doc = "RFC 9651 §3.3.3 String (borrowed raw bytes inside `\"...\"` when parsed; unescaped bytes when passed to [`encode_item`]/[`encode_list`]/[`encode_dict`])."] String(&'a [u8]), #[doc = "RFC 9651 §3.3.3 pre-escaped wire String bytes (emitted verbatim inside `\"...\"` without re-escaping)."] RawString(&'a [u8]),
+            #[doc = "RFC 9651 §3.3.4 Token."] Token(&'a [u8]), #[doc = "RFC 9651 §3.3.5 Byte Sequence (borrowed base64 bytes inside `:...:`)."] ByteSequence(&'a [u8]), #[doc = "RFC 9651 §3.3.6 Boolean (`?0` / `?1`)."] Boolean(bool), #[doc = "RFC 9651 §3.3.7 Date (`@<integer>`)."] Date(i64), #[doc = "RFC 9651 §3.3.8 Display String (borrowed bytes inside `%\"...\"`)."] DisplayString(&'a [u8]), }
         #[doc = "Zero-copy RFC 9651 §3.1.2 Parameters slice (`;k=v;k2`)."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Params<'a>(&'a [u8]);
         #[doc = "Zero-copy iterator over validated [`Params`] `(key, BareItem)` entries."] #[derive(Clone, Debug)] pub struct ParamsIter<'a> { raw: &'a [u8], pos: usize }
         #[doc = "Zero-copy RFC 9651 §3.3 Item (`bare` item plus [`Params`])."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Item<'a> { #[doc = "Bare item value."] pub bare: BareItem<'a>, #[doc = "Associated parameters."] pub params: Params<'a> }
@@ -65,16 +56,9 @@ pub mod sfv {
         #[inline(always)] fn lower_hex_val(b: u8) -> Option<u8> { match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), _ => None } }
         #[inline] fn is_valid_display_string(s: &[u8]) -> bool {
             let (mut i, mut rem, mut lo, mut hi) = (0usize, 0u8, 0x80u8, 0xBFu8); while i < s.len() {
-                let b = match s[i] {
-                    b'%' => { let Some(&[h0, h1]) = s.get(i + 1..i + 3) else { return false }; let (Some(n0), Some(n1)) = (lower_hex_val(h0), lower_hex_val(h1)) else { return false }; i += 3; (n0 << 4) | n1 }
-                    c if (0x20..=0x7e).contains(&c) && c != b'"' => { i += 1; c } _ => return false,
-                }; if rem == 0 {
-                    match b {
-                        0x00..=0x7F => {} 0xC2..=0xDF => (rem, lo, hi) = (1, 0x80, 0xBF), 0xE0 => (rem, lo, hi) = (2, 0xA0, 0xBF),
-                        0xE1..=0xEC | 0xEE..=0xEF => (rem, lo, hi) = (2, 0x80, 0xBF), 0xED => (rem, lo, hi) = (2, 0x80, 0x9F),
-                        0xF0 => (rem, lo, hi) = (3, 0x90, 0xBF), 0xF1..=0xF3 => (rem, lo, hi) = (3, 0x80, 0xBF), 0xF4 => (rem, lo, hi) = (3, 0x80, 0x8F),
-                        _ => return false, }
-                } else { if b < lo || b > hi { return false; } (rem, lo, hi) = (rem - 1, 0x80, 0xBF); }
+                let b = match s[i] { b'%' => { let Some(&[h0, h1]) = s.get(i + 1..i + 3) else { return false }; let (Some(n0), Some(n1)) = (lower_hex_val(h0), lower_hex_val(h1)) else { return false }; i += 3; (n0 << 4) | n1 } c if (0x20..=0x7e).contains(&c) && c != b'"' => { i += 1; c } _ => return false };
+                if rem == 0 { match b { 0x00..=0x7F => {} 0xC2..=0xDF => (rem, lo, hi) = (1, 0x80, 0xBF), 0xE0 => (rem, lo, hi) = (2, 0xA0, 0xBF), 0xE1..=0xEC | 0xEE..=0xEF => (rem, lo, hi) = (2, 0x80, 0xBF), 0xED => (rem, lo, hi) = (2, 0x80, 0x9F), 0xF0 => (rem, lo, hi) = (3, 0x90, 0xBF), 0xF1..=0xF3 => (rem, lo, hi) = (3, 0x80, 0xBF), 0xF4 => (rem, lo, hi) = (3, 0x80, 0x8F), _ => return false } }
+                else { if b < lo || b > hi { return false; } (rem, lo, hi) = (rem - 1, 0x80, 0xBF); }
             } rem == 0 }
         #[inline] fn walk_raw_string<'a>(raw: &'a [u8], mut on_slice: impl FnMut(&'a [u8]) -> Result<(), SfvError>) -> Result<(), SfvError> {
             let mut i = 0usize; while i < raw.len() {
@@ -131,12 +115,8 @@ pub mod sfv {
                 let abs = scaled.unsigned_abs(); write_u64_sink(abs / 1000, out)?; out.try_push(b'.')?;
                 let f = (abs % 1000) as u16; let (d0, d1, d2) = ((f / 100) as u8, ((f / 10) % 10) as u8, (f % 10) as u8);
                 out.try_extend_from_slice(&[b'0' + d0, b'0' + d1, b'0' + d2][..if d2 != 0 { 3 } else if d1 != 0 { 2 } else { 1 }])?; }
-            BareItem::String(s) => {
-                out.try_push(b'"')?; let mut i = 0usize; while i < s.len() {
-                    let next = scan_clean_quoted(s, i); if next > i { out.try_extend_from_slice(&s[i..next])?; }
-                    if next == s.len() { break; }
-                    let b = s[next]; ensure!(b == b'"' || b == b'\\', SfvError::InvalidValue); out.try_extend_from_slice(&[b'\\', b])?; i = next + 1;
-                } out.try_push(b'"')?; }
+            BareItem::String(s) => { out.try_push(b'"')?; let mut i = 0usize; while i < s.len() { let next = scan_clean_quoted(s, i); if next > i { out.try_extend_from_slice(&s[i..next])?; }
+                if next == s.len() { break; } let b = s[next]; ensure!(b == b'"' || b == b'\\', SfvError::InvalidValue); out.try_extend_from_slice(&[b'\\', b])?; i = next + 1; } out.try_push(b'"')?; }
             BareItem::RawString(s) => { ensure!(is_valid_raw_string(s), SfvError::InvalidValue); write_wrapped(b"\"", s, b'"', out)?; }
             BareItem::Token(t) => { ensure!(scan_token_end(t, 0) == Some(t.len()), SfvError::InvalidValue); out.try_extend_from_slice(t)?; }
             BareItem::ByteSequence(b) => { ensure!(is_valid_sfv_base64(b), SfvError::InvalidValue); write_wrapped(b":", b, b':', out)?; }
@@ -155,28 +135,38 @@ pub mod sfv {
                 let (k, v) = item?; if (entries.len() + 1) * 2 > tab.len() { (tab, mask) = rebuild(&entries, tab.len() * 2); } let mut s = hash_key(k) & mask;
                 loop { let e = tab[s]; if e == 0 { tab[s] = (entries.len() + 1) as u32; entries.push((k, v)); break; } let idx = (e - 1) as usize; if entries[idx].0 == k { entries[idx].1 = v; break; } s = (s + 1) & mask; }
             } for &(k, v) in &entries { write_param_kv(k, v, out)?; } Ok(()) }
+        #[cfg(not(feature = "alloc"))] #[inline(always)] fn bloom_mark(once: &mut [u64; 8], dup: &mut [u64; 8], h: usize) { let (w, b) = ((h >> 6) & 7, 1u64 << (h & 63)); dup[w] |= once[w] & b; once[w] |= b; }
+        #[cfg(not(feature = "alloc"))] #[inline(always)] fn bloom_has(dup: &[u64; 8], h: usize) -> bool { (dup[(h >> 6) & 7] & (1u64 << (h & 63))) != 0 }
         #[inline] fn try_dedup_params<'a, S: ByteSink + ?Sized>(mut iter: impl Iterator<Item = Result<ParamEntry<'a>, SfvError>>, out: &mut S) -> Result<bool, SfvError> {
-            let (mut entries, mut tab, mut len) = ([(&[][..], BareItem::Boolean(true)); 32], [0u8; 64], 0usize); while let Some(item) = iter.next() {
+            let (mut entries, mut tab, mut len) = ([(&[][..], BareItem::Boolean(true)); 32], [0u8; 64], 0usize);
+            #[cfg(feature = "alloc")] let mut spill = None;
+            for item in &mut iter {
                 let (k, v) = item?; let mut s = hash_key(k) & 63; loop {
                     let e = tab[s]; if e == 0 {
-                        if len == 32 {
-                            #[cfg(feature = "alloc")] { write_dedup_alloc(&entries, core::iter::once(Ok((k, v))).chain(iter), out)?; return Ok(true); }
-                            #[cfg(not(feature = "alloc"))] return Ok(false);
-                        } (entries[len], tab[s], len) = ((k, v), (len + 1) as u8, len + 1); break;
+                        if len == 32 { #[cfg(feature = "alloc")] { spill = Some((k, v)); break; } #[cfg(not(feature = "alloc"))] return Ok(false); }
+                        (entries[len], tab[s], len) = ((k, v), (len + 1) as u8, len + 1); break;
                     } let idx = (e - 1) as usize; if entries[idx].0 == k { entries[idx].1 = v; break; } s = (s + 1) & 63; }
-            } for &(k, v) in &entries[..len] { write_param_kv(k, v, out)?; } Ok(true) }
+                #[cfg(feature = "alloc")] if spill.is_some() { break; }
+            }
+            #[cfg(feature = "alloc")] if let Some(first) = spill { write_dedup_alloc(&entries, core::iter::once(Ok(first)).chain(iter), out)?; return Ok(true); }
+            for &(k, v) in &entries[..len] { write_param_kv(k, v, out)?; } Ok(true) }
         fn write_params<S: ByteSink + ?Sized>(params: &[(&[u8], BareItem<'_>)], out: &mut S) -> Result<(), SfvError> {
-            if params.is_empty() { return Ok(()); }
-            if params.len() == 1 { let (k, v) = params[0]; ensure!(is_valid_key(k), SfvError::InvalidKey); return write_param_kv(k, v, out); }
+            if params.is_empty() { return Ok(()); } else if params.len() == 1 { let (k, v) = params[0]; ensure!(is_valid_key(k), SfvError::InvalidKey); return write_param_kv(k, v, out); }
             if try_dedup_params(params.iter().map(|&(k, v)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, v)) }), out)? { return Ok(()); }
-            #[cfg(not(feature = "alloc"))] for (idx, &(k, _)) in params.iter().enumerate() {
-                ensure!(is_valid_key(k), SfvError::InvalidKey); if params[..idx].iter().any(|&(pk, _)| pk == k) { continue; }
-                write_param_kv(k, params[idx..].iter().rev().find(|&&(pk, _)| pk == k).map_or(BareItem::Boolean(true), |&(_, pv)| pv), out)?;
-            } Ok(()) }
+            #[cfg(not(feature = "alloc"))] {
+                let (mut once, mut dup) = ([0u64; 8], [0u64; 8]); for &(k, _) in params { ensure!(is_valid_key(k), SfvError::InvalidKey); bloom_mark(&mut once, &mut dup, hash_key(k)); }
+                for (idx, &(k, v)) in params.iter().enumerate() {
+                    if !bloom_has(&dup, hash_key(k)) { write_param_kv(k, v, out)?; continue; }
+                    if !params[..idx].iter().any(|&(pk, _)| pk == k) { write_param_kv(k, params[idx..].iter().rev().find(|&&(pk, _)| pk == k).map_or(v, |&(_, pv)| pv), out)?; }
+                } } Ok(()) }
         fn write_parsed_params<S: ByteSink + ?Sized>(params: Params<'_>, out: &mut S) -> Result<(), SfvError> {
             if params.is_empty() || try_dedup_params(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), out)? { return Ok(()); }
-            #[cfg(not(feature = "alloc"))] for (idx, (k, _)) in params.iter().enumerate() { if !params.iter().take(idx).any(|(pk, _)| pk == k) { write_param_kv(k, as_parsed_bare(params.get(k).unwrap_or(BareItem::Boolean(true))), out)?; } }
-            Ok(()) }
+            #[cfg(not(feature = "alloc"))] {
+                let (mut once, mut dup) = ([0u64; 8], [0u64; 8]); for (k, _) in params.iter() { bloom_mark(&mut once, &mut dup, hash_key(k)); }
+                for (idx, (k, v)) in params.iter().enumerate() {
+                    if !bloom_has(&dup, hash_key(k)) { write_param_kv(k, as_parsed_bare(v), out)?; continue; }
+                    if !params.iter().take(idx).any(|(pk, _)| pk == k) { write_param_kv(k, as_parsed_bare(params.get(k).unwrap_or(BareItem::Boolean(true))), out)?; }
+                } } Ok(()) }
         fn write_inner_list_entries<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
             out.try_push(b'(')?; for (idx, &(bare, iparams)) in items.iter().enumerate() { if idx > 0 { out.try_push(b' ')?; } write_bare_item(bare, out)?; write_params(iparams, out)?; }
             out.try_push(b')')?; write_params(params, out) }

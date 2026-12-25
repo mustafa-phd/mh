@@ -3,7 +3,7 @@
 compact_items! {
     use crate::{error::H2Error, frame::{encode_frame, Frame}, hpack::{HpackEncoder, IndexingMode, HPACK_ENTRY_OVERHEAD}, validate::map_err};
     use alloc::vec::Vec;
-    use marbhttp_header_secure::{binary_http::{has_non_empty_port, is_forbidden_regular, parse_cl_checked, parse_status, path_valid, scheme_valid, validate_name, validate_value, write_atomic, RequestMethod}, host_valid, is_forbidden_trailer_name, ByteSink, SecureConfig, SecureError, TE_TOKEN_CHARS};
+    use marbhttp_header_secure::{binary_http::{has_non_empty_port, is_forbidden_regular, parse_cl_checked, parse_status, path_valid, scheme_valid, validate_name, validate_value, write_atomic, RequestMethod}, host_valid, is_forbidden_trailer_name, validate_method, ByteSink, SecureConfig, SecureError, Span, TE_TOKEN_CHARS};
     #[derive(Clone, Debug)] pub(crate) struct OutboundEncoder { pub(crate) hpack: HpackEncoder, pub(crate) buf: Vec<u8> }
     #[derive(Clone, Copy)] pub(crate) enum OutboundHeaders<'a> { Pairs(&'a [(&'a [u8], &'a [u8])]), Modes(&'a [(&'a [u8], &'a [u8], IndexingMode)]) }
     #[inline(always)] fn add_entry(count: &mut usize, total: &mut usize, n: &[u8], v: &[u8], max_list: Option<u32>, cfg: &SecureConfig, is_pseudo: bool) -> Result<(), H2Error> { *count += 1; ensure!(*count <= cfg.max_headers && (is_pseudo || n.len() <= cfg.max_name) && v.len() <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge)); *total = total.saturating_add(n.len().saturating_add(v.len()).saturating_add(HPACK_ENTRY_OVERHEAD)); ensure!(max_list.is_none_or(|m| *total <= m as usize), H2Error::HeaderListTooLarge); Ok(()) }
@@ -12,7 +12,7 @@ compact_items! {
         for (n, v) in iter {
             let is_pseudo = n.first() == Some(&b':'); add_entry(&mut count, &mut total, n, v, max_list, cfg, is_pseudo)?;
             if is_pseudo { ensure!(!saw_regular, H2Error::InvalidPseudoHeader); match n {
-                b":method" if method.is_none() => { if !matches!(v, b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" | b"CONNECT") { validate_value(v, cfg).map_err(map_err)?; ensure!(!v.is_empty() && v.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), H2Error::InvalidPseudoHeader); } method = Some(v); }
+                b":method" if method.is_none() => { if !matches!(v, b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" | b"CONNECT") { validate_value(v, cfg).map_err(map_err)?; validate_method(v, Span { off: 0, len: v.len() as u32 }, cfg)?; } method = Some(v); }
                 b":scheme" if scheme.is_none() => { if v != b"https" && v != b"http" { validate_value(v, cfg).map_err(map_err)?; ensure!(scheme_valid(v), H2Error::InvalidPseudoHeader); } scheme = Some(v); }
                 b":authority" if authority.is_none() => { if !host_valid(v) { validate_value(v, cfg).map_err(map_err)?; return Err(H2Error::HeaderSecurity(SecureError::MalformedHost)); } authority = Some(v); }
                 b":path" if path.is_none() => path = Some(v),
@@ -28,7 +28,7 @@ compact_items! {
         if m == b"CONNECT" {
             let auth = authority.ok_or(H2Error::InvalidPseudoHeader)?; ensure!(content_length.is_none(), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
             if protocol.is_some() { ensure!(scheme.is_some(), H2Error::InvalidPseudoHeader); check_path(path.ok_or(H2Error::InvalidPseudoHeader)?)?; } else { ensure!(scheme.is_none() && path.is_none(), H2Error::InvalidPseudoHeader); ensure!(has_non_empty_port(auth), H2Error::HeaderSecurity(SecureError::MalformedHost)); }
-        } else { ensure!(protocol.is_none() && scheme.is_some(), H2Error::InvalidPseudoHeader); check_path(path.ok_or(H2Error::InvalidPseudoHeader)?)?; }
+        } else { let s = scheme.ok_or(H2Error::InvalidPseudoHeader)?; ensure!(protocol.is_none(), H2Error::InvalidPseudoHeader); check_path(path.ok_or(H2Error::InvalidPseudoHeader)?)?; if cfg.require_authority_or_host && authority.is_none() && host.is_none() { ensure!(!(s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https")), H2Error::HeaderSecurity(SecureError::MissingHost)); } }
         if let (Some(a), Some(h)) = (authority, host) && !host_eq_auth { ensure!(a.eq_ignore_ascii_case(h), H2Error::HeaderSecurity(SecureError::HostAuthorityMismatch)); }
         Ok((RequestMethod::from_bytes(m), content_length, total)) }
     #[inline] pub(crate) fn validate_outbound_response<'a>(mut iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, informational: bool, is_connect: bool, max_list: Option<u32>, cfg: &SecureConfig) -> Result<(u16, Option<u64>, usize), H2Error> {

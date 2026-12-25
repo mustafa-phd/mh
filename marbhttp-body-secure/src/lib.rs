@@ -25,6 +25,8 @@ pub use marbhttp_body::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyPolicy, ByteSink, ClEncoder, DecodedChunked, DrainStep,
     EncodeError, Framing, InPlaceDecoded, InPlaceStep, IntoHeaderPair, RequestMethod, ResumableTrailerEncoder, SinkOverflow, SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer,
 };
+#[cfg(feature = "alloc")]
+pub use marbhttp_body::{collect_body_bounded, CollectedBody};
 use marbhttp_body::{
     decide_framing, decide_response_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, scan_standalone_trailers_fast,
     scan_trailer_line, scan_trailer_line_fast, validate_token_name, wrap_response_framing_ka, BodyError as BE, FramingAccum,
@@ -140,6 +142,8 @@ compact_items! {
         encode_chunk_end_with_trailers_config['a, S: ByteSink + ?Sized](trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, cfg: &SC, allowlist: Option<&[&[u8]]>, out: &mut S) -> Result<usize, EncodeError> : "Writes the terminating chunk and trailer lines checked against `cfg` (RFC 9110 §6.5.1) and optional `allowlist`." => { let compiled = match allowlist { Some(a) => Some(TrailerAllowlist::try_from_slice(a)?), None => None }; marbhttp_body::encode::encode_chunk_end_with_trailers_checked(trailers, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, cfg, compiled.as_ref())) };
     );
     marbhttp_body::impl_body_policy!(SecureBodyConfig, SecureBodyError, |s| s, |s, b, p, nc| match scan_trl_line(&b[p..], nc, s, None) { Ok((n, col, eol)) => Ok(Some((col, p + eol, p + n))), Err(SE::Incomplete) => Ok(None), Err(e) => Err(e) }, |s, name| secure_trailer_name_fast_no_allow(name, s.max_trailer_name), |s, headers, version| framing_ka_expect_from_secure_pairs(headers, version, None, true, SF::NoBody, s.max_body, s), |s, headers, version, code, method| wrap_response_framing_ka(code, method, s.max_body, |lim| framing_ka_expect_from_secure_pairs(headers, version, Some(code), false, SF::CloseDelimited, lim, s).map(|(f, ka, _)| (f, ka))), ctl: true);
+    #[cfg(feature = "alloc")] #[doc = "Decodes and collects an HTTP body and validated secure trailers from `buf` into a bounded [`CollectedBody`], returning `(collected, consumed)`."]
+    #[inline] pub fn collect_secure_body_bounded(framing: Framing, buf: &[u8], config: SC) -> R<(CollectedBody, usize)> { collect_body_bounded(framing, buf, config) }
     marbhttp_body::define_decode_wrappers!(SC, SE, decode_secure_cl, decode_secure_chunked_with, decode_secure_chunked_with_trailers, decode_secure_chunked_with_trailer_cb, decode_secure_chunked_in_place);
     macro_rules! impl_secure_encoder {
         ($name:ident, $alias:ident, $inner:ident, $doc:literal, const_fns: [ $($cf:ident($($cp:ident: $ct:ty),*) -> $cr:ty : $cdoc:literal => $cb:expr;)* ] methods: [ $($mf:ident $([$($mg:tt)*])? (&mut $ms:ident $(, $mp:ident: $mt:ty)*) -> $mr:ty : $mdoc:literal => $mb:expr;)* ] $(extra: { $($extra:tt)* })?) => {

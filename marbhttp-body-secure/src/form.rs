@@ -2,7 +2,7 @@
 
 pub use marbhttp_body::form::{form_decode_into, form_decode_slice, FormConfig, FormError, FormIter, FormStep};
 use marbhttp_body::form::{FormDecoder, FormEncoder};
-use marbhttp_header_secure::{bail_if, compact_items, ByteSink};
+use marbhttp_header_secure::{compact_items, ByteSink};
 
 compact_items! {
     #[doc = "Hardened `application/x-www-form-urlencoded` configuration enforcing conservative DoS caps, strict `%XX` validation, and default NUL + UTF-8 checks."]
@@ -28,6 +28,6 @@ compact_items! {
         #[doc = "Creates a new hardened form encoder enforcing `config`."] #[inline(always)] pub const fn new(config: SecureFormConfig) -> Self { Self { inner: FormEncoder::new(), config } }
         crate::delegate_methods!(inner => const fields_written(&self) -> usize : "Returns the number of fields written so far."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; mut reset(&mut self) -> () : "Resets the encoder for reuse while preserving policy.";);
         #[doc = "Validates `(name, value)` against [`SecureFormConfig`] and encodes the pair atomically into `out`."]
-        pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> { let c = self.config.inner; bail_if!(self.inner.fields_written() >= c.max_fields, FormError::TooManyFields); bail_if!(name.len() > c.max_name_bytes, FormError::NameTooLong); bail_if!(value.len() > c.max_value_bytes, FormError::ValueTooLong); bail_if!(c.reject_nul && (name.contains(&0) || value.contains(&0)), FormError::NullByte); bail_if!(c.require_utf8 && (core::str::from_utf8(name).is_err() || core::str::from_utf8(value).is_err()), FormError::InvalidUtf8); let add = usize::from(self.inner.fields_written() > 0) + FormEncoder::encoded_len(name) + 1 + FormEncoder::encoded_len(value); bail_if!(self.inner.wire_written().saturating_add(add as u64) > c.max_total_bytes, FormError::TotalBytesTooLarge); self.inner.field(name, value, out) } }
+        #[inline] pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> { self.inner.field_checked(name, value, &self.config.inner, out) } }
     impl Default for SecureFormEncoder { #[inline(always)] fn default() -> Self { Self::new(SecureFormConfig::new()) } }
 }
