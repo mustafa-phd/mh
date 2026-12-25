@@ -2,9 +2,22 @@
 
 compact_items! {
     use alloc::{collections::VecDeque, vec::Vec}; use marbhttp_header_secure::binary_http::{BodyTracker, IntMap, IntSet, IntrusiveLink, IntrusiveList};
-    use crate::{conn::H3Role, error::H3Error, frame::H3Priority, qpack::{QpackDecoder, QpackDecoderInstruction}, quic::EncryptionLevel, validate::RequestMethod};
+    use crate::{conn::H3Role, error::H3Error, frame::{H3Priority, H3Setting}, qpack::{QpackDecoder, QpackDecoderInstruction}, quic::EncryptionLevel, validate::RequestMethod};
+    #[derive(Clone, Debug, Default)] pub(crate) struct BoundedPushIdSet { contiguous_below: u64, above: IntSet, order: VecDeque<u64> }
+    impl BoundedPushIdSet {
+        #[inline] pub(crate) fn contains(&self, id: u64) -> bool { id < self.contiguous_below || self.above.contains(id) }
+        #[inline] pub(crate) fn len(&self) -> usize { self.above.len() }
+        #[inline] pub(crate) fn insert(&mut self, id: u64, cap: usize) {
+            if id < self.contiguous_below || !self.above.insert(id) { return; }
+            while self.above.remove(self.contiguous_below) { self.contiguous_below = self.contiguous_below.saturating_add(1); }
+            if id >= self.contiguous_below { self.order.push_back(id); }
+            let cap = cap.max(1);
+            while self.above.len() > cap { let Some(old) = self.order.pop_front() else { break }; if old >= self.contiguous_below { self.above.remove(old); } }
+            if self.order.len() > cap.saturating_mul(2) { let cb = self.contiguous_below; self.order.retain(|&x| x >= cb && self.above.contains(x)); }
+        }
+    }
     #[derive(Clone, Copy, Debug)] pub(crate) struct PushStreamState { pub(crate) push_id: u64, pub(crate) headers_received: bool, pub(crate) awaiting_final_response: bool, pub(crate) trailers_received: bool, pub(crate) informational_count: u32, pub(crate) body: BodyTracker }
-    #[derive(Clone, Debug, Default)] pub(crate) struct ExtConnState { pub(crate) peer_max_push_id: Option<u64>, pub(crate) local_max_push_id: Option<u64>, pub(crate) promised_pushes: IntSet, pub(crate) cancelled_pushes: IntSet, pub(crate) opened_push_ids: IntSet, pub(crate) push_streams: IntMap<PushStreamState>, pub(crate) push_priorities: PriorityTable, pub(crate) wt_sessions: IntSet, pub(crate) wt_pending_client_sessions: IntSet, pub(crate) wt_uni_streams: IntMap<u64>, pub(crate) wt_bidi_streams: IntMap<u64> }
+    #[derive(Clone, Debug, Default)] pub(crate) struct ExtConnState { pub(crate) peer_max_push_id: Option<u64>, pub(crate) local_max_push_id: Option<u64>, pub(crate) promised_pushes: BoundedPushIdSet, pub(crate) cancelled_pushes: BoundedPushIdSet, pub(crate) opened_push_ids: BoundedPushIdSet, pub(crate) push_streams: IntMap<PushStreamState>, pub(crate) push_priorities: PriorityTable, pub(crate) wt_sessions: IntSet, pub(crate) wt_pending_client_sessions: IntSet, pub(crate) wt_uni_streams: IntMap<u64>, pub(crate) wt_bidi_streams: IntMap<u64>, pub(crate) custom_settings: Vec<H3Setting>, pub(crate) unknown_peer_settings: Vec<H3Setting> }
     impl ExtConnState { #[inline] pub(crate) fn close_wt_session(&mut self, session_id: u64) { self.wt_sessions.remove(session_id); self.wt_pending_client_sessions.remove(session_id); } }
     #[derive(Clone, Copy, Debug)] pub(crate) struct RequestStreamState { pub(crate) body: BodyTracker, pub(crate) trailers_received: bool, pub(crate) trailers_pending: bool, pub(crate) awaiting_final_response: bool, pub(crate) is_connect_tunnel: bool, pub(crate) informational_count: u32 }
     #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedStreamMeta { pub(crate) fin: bool, pub(crate) level: EncryptionLevel, pub(crate) is_trailers: bool }
