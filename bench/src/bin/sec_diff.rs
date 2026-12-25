@@ -2,7 +2,7 @@ use bench::items;
 
 items! {
     use std::process::ExitCode;
-    use bench::{diff_oracle::{check_strict_and_ntex, record_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_range_parity, verify_uri_invariants, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle}, run_help_only_bin, DiffReport};
+    use bench::{diff_oracle::{check_strict_and_ntex, record_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_header_map_invariants, verify_range_parity, verify_uri_invariants, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle}, run_help_only_bin, DiffReport};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{validate_h2_request, HeaderBlockScratch, HpackDecoder};
     use marbhttp_h3::{parse_h3_frame, validate_h3_request, QpackDecoder, QpackScratch};
@@ -15,7 +15,8 @@ items! {
     const URI_SAMPLE: &[u8] = b"https://api.example.com:8443/v1/items?a=1&b=2";
     const H2_SAMPLE: &[u8] = b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90";
     const H3_SAMPLE: &[u8] = b"\x01\x06\x00\x00\xd1\xd7\xc1\x5f";
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct SecDiffReport { totals: [usize; 11], fails: [usize; 16] }
+    const HMAP_SAMPLE: &[u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\nX-A: 2\r\n\r\n";
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct SecDiffReport { totals: [usize; 12], fails: [usize; 17] }
     impl DiffReport for SecDiffReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
     fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid: &[&[u8]], r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
         let (mut tm, mut cm) = (0, 0);
@@ -93,20 +94,21 @@ items! {
         let mut h2_c: Vec<&[u8]> = vec![b"", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80", b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\xff\xff\xff\x00\x00\x00\x00\x00\x01", b"\x00\x00\x07\x10\x00\x00\x00\x00\x00\x00\x00\x00\x01u=1", b"\x00\x00\x03\x01\x04\x00\x00\x00\x01\x82\x87\x84\x00\x00\x05\x00\x01\x00\x00\x00\x01hello", b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\x00\x00\x02\x00\x08\x00\x00\x00\x01\x02\x00", b"\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82", b"\x00\x00\x01\x09\x04\x00\x00\x00\x01\x87", b"\x82\x87\x84\x00\x01a\x01b", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"\x80", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"];
         h2_c.extend_from_slice(h2_smug);
         let (h3_res, h3_smug): (&[&[u8]], &[&[u8]]) = (&[b"\x02\x00", b"\x06\x00", b"\x08\x00", b"\x09\x00"], &[b"\x00\x00\xd1\xd7\xc1\x23x-a\x0bv\r\nX-Smug: 1"]);
-        let mut h3_c: Vec<&[u8]> = vec![b"", b"\xff\xff\xff\xff\xff\xff\xff\xff", b"\x00\x00", b"\x01\x05\x00\x00\xd1\xd7\xc1\x00\x05hello", b"\x04\x00\x07\x01\x04", b"\x40\x00", b"\x80\x00\x00\x3f", b"\x04\x02\x06\x40\x40", b"\x07\x01\x04", b"\x21\x04test", b"\x80\x0f\x07\x00\x04\x00u=0", b"\x00hello-dgram", b"\x00\x05hello\x21\x03ext", b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81", b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40"];
+        let mut h3_c: Vec<&[u8]> = vec![b"", b"\xff\xff\xff\xff\xff\xff\xff\xff", b"\x00\x00", b"\x01\x05\x00\x00\xd1\xd7\xc1\x00\x05hello", b"\x04\x00\x07\x01\x04", b"\x40\x00", b"\x80\x00\x00\x3f", b"\x04\x02\x06\x40\x40", b"\x07\x01\x04", b"\x21\x04test", b"\x80\x0f\x07\x00\x04\x00u=0", b"\x00hello-dgram", b"\x00\x05hello\x21\x03ext", b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81", b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40", b"\x54\x00", b"\x40\x41\x00", b"\x68\x43\x04\x00\x00\x00\x00", b"\xb8\xae\x00"];
         h3_c.extend_from_slice(h3_res); h3_c.extend_from_slice(h3_smug);
+        let hmap_c: &[&[u8]] = &[b"", b"GET / HTTP/1.1\r\nHost: a\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n", b"bad\x00: val\nX-Ok: 1", b"X-Ctl: a\x7fb\nX-Good: ok"];
         let (h, mut r, sec_cfg) = (bench::REQ_B430, SecDiffReport::default(), SecureConfig::new());
         (r.totals[0], r.fails[0], r.totals[3], r.fails[3]) = sweep_msg::<RequestOracle>(h, req_c, &[h, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"], &mut r);
         (r.totals[1], r.fails[1], r.totals[4], r.fails[4]) = sweep_msg::<ResponseOracle>(RESP_SAMPLE, resp_c, &[RESP_SAMPLE, b"HTTP/1.1 204 No Content\r\n\r\n", b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"], &mut r);
         println!("strict-req-truncations total={} mismatches={}\nreq-hand-cases mismatches={}/{}\nstrict-resp-truncations total={} mismatches={}\nresp-hand-cases mismatches={}/{}", r.totals[0], r.fails[0], r.fails[3], r.totals[3], r.totals[1], r.fails[1], r.fails[4], r.totals[4]);
         r.totals[2] = sweep_verdict(CHUNKED_SAMPLE, chk_c, "CHUNKED", "SECURE-CHUNKED-VERDICT", verify_chunked_parity, |b| decode_secure_chunked_with_trailers(b, &SecureBodyConfig::default(), |_| {}).is_ok(), &mut r.fails[9]);
         r.totals[10] = sweep_verdict(URI_SAMPLE, uri_c, "URI", "SECURE-URI-VERDICT", verify_uri_invariants, |b| parse_target_bytes(b).is_ok(), &mut r.fails[15]);
-        for (ti, fi, sample, cases, tag, f) in [(5usize, 10usize, RANGE_SAMPLE, &rng_c[..], "RANGE", verify_range_parity as fn(&[u8]) -> Result<(), String>), (6, 11, H2_SAMPLE, &h2_c[..], "H2", verify_h2_invariants), (7, 12, H3_SAMPLE, &h3_c[..], "H3", verify_h3_invariants), (8, 13, BODY_SAMPLE, body_c, "BODY-FRAME", verify_body_framing_parity), (9, 14, COND_SAMPLE, &cond_c[..], "COND", verify_cond_invariants)] { r.totals[ti] = sweep_oracle(sample, cases, tag, f, &mut r.fails[fi]); }
+        for (ti, fi, sample, cases, tag, f) in [(5usize, 10usize, RANGE_SAMPLE, &rng_c[..], "RANGE", verify_range_parity as fn(&[u8]) -> Result<(), String>), (6, 11, H2_SAMPLE, &h2_c[..], "H2", verify_h2_invariants), (7, 12, H3_SAMPLE, &h3_c[..], "H3", verify_h3_invariants), (8, 13, BODY_SAMPLE, body_c, "BODY-FRAME", verify_body_framing_parity), (9, 14, COND_SAMPLE, &cond_c[..], "COND", verify_cond_invariants), (11, 16, HMAP_SAMPLE, hmap_c, "HMAP", verify_header_map_invariants)] { r.totals[ti] = sweep_oracle(sample, cases, tag, f, &mut r.fails[fi]); }
         let (mut h2d, mut h2s, mut h3d, mut h3s) = (HpackDecoder::default(), HeaderBlockScratch::new(), QpackDecoder::new(4096, 0), QpackScratch::new());
         for (i, &blk) in h2_smug.iter().enumerate() { if h2d.decode_into(blk, &mut h2s, 65_536).is_ok() && validate_h2_request(&h2s, &sec_cfg).is_ok() { record_capped(&mut r.fails[11], usize::MAX, || format!("H2-SMUG-ACCEPTED CASE {i}")); } }
         for (i, &raw) in h3_res.iter().enumerate() { if parse_h3_frame(raw, 65_536).is_ok() { record_capped(&mut r.fails[12], usize::MAX, || format!("H3-RESERVED-FRAME-ACCEPTED CASE {i}")); } }
         for (i, &blk) in h3_smug.iter().enumerate() { if h3d.decode_field_section(blk, &mut h3s, 65_536).is_ok() && validate_h3_request(&h3s, &sec_cfg).is_ok() { record_capped(&mut r.fails[12], usize::MAX, || format!("H3-SMUG-QPACK-ACCEPTED CASE {i}")); } }
-        println!("chunked={} range={} h2={} h3={} body={} cond={} uri={} fails={:?}", r.totals[2], r.totals[5], r.totals[6], r.totals[7], r.totals[8], r.totals[9], r.totals[10], r.fails); r
+        println!("chunked={} range={} h2={} h3={} body={} cond={} uri={} hmap={} fails={:?}", r.totals[2], r.totals[5], r.totals[6], r.totals[7], r.totals[8], r.totals[9], r.totals[10], r.totals[11], r.fails); r
     }
     fn main() -> ExitCode { run_help_only_bin("sec_diff", run_sec_diff) }
 }
@@ -117,11 +119,11 @@ mod tests {
     items! {
         #[test] fn sec_diff_suite_and_report_flags() {
             let r = run_sec_diff();
-            assert_eq!(r.totals, [bench::REQ_B430.len() + 1, RESP_SAMPLE.len() + 1, CHUNKED_SAMPLE.len() + 1, 45, 16, RANGE_SAMPLE.len() + 1, H2_SAMPLE.len() + 1, H3_SAMPLE.len() + 1, BODY_SAMPLE.len() + 1, COND_SAMPLE.len() + 1, URI_SAMPLE.len() + 1]);
+            assert_eq!(r.totals, [bench::REQ_B430.len() + 1, RESP_SAMPLE.len() + 1, CHUNKED_SAMPLE.len() + 1, 45, 16, RANGE_SAMPLE.len() + 1, H2_SAMPLE.len() + 1, H3_SAMPLE.len() + 1, BODY_SAMPLE.len() + 1, COND_SAMPLE.len() + 1, URI_SAMPLE.len() + 1, HMAP_SAMPLE.len() + 1]);
             assert!(!r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "failures: {r:?}");
-            let clean = SecDiffReport { totals: [431, 200, 50, 18, 12, 34, 16, 9, 35, 30, 46], fails: [0; 16] };
+            let clean = SecDiffReport { totals: [431, 200, 50, 18, 12, 34, 16, 9, 35, 30, 46, 53], fails: [0; 17] };
             assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);
-            (0..16).for_each(|i| { let mut f = clean; f.fails[i] = 1; assert!(f.has_failures() && f.exit_code() == ExitCode::FAILURE); });
+            (0..17).for_each(|i| { let mut f = clean; f.fails[i] = 1; assert!(f.has_failures() && f.exit_code() == ExitCode::FAILURE); });
             assert_eq!((bench::parse_help_only(["--help"]).unwrap(), bench::parse_help_only(["-h"]).unwrap(), bench::parse_help_only::<[&str; 0], _>([]).unwrap()), (true, true, false));
             assert!(bench::parse_help_only(["--unknown"]).is_err());
         }
