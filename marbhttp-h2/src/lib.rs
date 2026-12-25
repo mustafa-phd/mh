@@ -94,42 +94,24 @@ pub mod error {
     }
 
     define_h2_errors! {
-        Incomplete => ProtocolError, Local, "incomplete HTTP/2 input", "Input buffer does not yet contain a complete preface or frame.";
-        InvalidPreface => ProtocolError, Connection, "invalid HTTP/2 client connection preface", "Client connection preface does not match RFC 9113 §3.4.";
-        FrameSizeError => FrameSizeError, Connection, "HTTP/2 frame size error", "Frame payload length violates `max_frame_size` or fixed frame size rules.";
-        StreamFrameSizeError => FrameSizeError, Stream, "HTTP/2 stream frame size error", "Stream-scoped frame size violation (e.g. `PRIORITY` length != 5).";
-        ProtocolError => ProtocolError, Connection, "HTTP/2 protocol error", "General RFC 9113 protocol violation.";
-        StreamProtocolError => ProtocolError, Stream, "HTTP/2 stream protocol error", "Stream-scoped RFC 9113 protocol violation.";
-        InvalidPadding => ProtocolError, Connection, "HTTP/2 invalid frame padding", "Padding length equals or exceeds remaining frame payload length.";
-        InvalidStreamId => ProtocolError, Connection, "HTTP/2 invalid stream identifier", "Stream ID is invalid for the frame type or violates monotonicity.";
-        StreamClosed => StreamClosed, Stream, "HTTP/2 stream is closed", "Frame received for a half-closed remote or peer-reset stream.";
-        ConnectionStreamClosed => StreamClosed, Connection, "HTTP/2 closed stream violation", "Frame received for an implicitly closed or closed stream requiring teardown.";
-        RefusedStream => RefusedStream, Stream, "HTTP/2 stream refused", "Stream refused because concurrency limit or GOAWAY was reached.";
-        FlowControlError => FlowControlError, Connection, "HTTP/2 flow-control error", "Connection flow-control window exhausted or violated.";
-        StreamFlowControlError => FlowControlError, Stream, "HTTP/2 stream flow-control error", "Stream flow-control window exhausted or overflowed.";
-        WindowOverflow => FlowControlError, Connection, "HTTP/2 flow-control window overflow", "Connection flow-control window increment would overflow `2^31 - 1` or was zero.";
-        ContinuationRequired => ProtocolError, Connection, "HTTP/2 CONTINUATION frame required", "Expected a `CONTINUATION` frame for the active header block.";
-        UnexpectedContinuation => ProtocolError, Connection, "HTTP/2 unexpected CONTINUATION frame", "Received an unexpected `CONTINUATION` frame without an open header block.";
-        ContinuationLimitExceeded => EnhanceYourCalm, Connection, "HTTP/2 CONTINUATION frame limit exceeded", "Exceeded configured `max_continuation_frames` flood limit.";
-        RapidResetLimitExceeded => EnhanceYourCalm, Connection, "HTTP/2 RST_STREAM rate limit exceeded", "Exceeded configured `max_rst_stream_per_conn` Rapid Reset limit.";
-        ControlFrameLimitExceeded => EnhanceYourCalm, Connection, "HTTP/2 control frame flood limit exceeded", "Exceeded configured `max_control_frames` flood limit.";
-        MaxConcurrentStreamsExceeded => RefusedStream, Stream, "HTTP/2 maximum concurrent streams exceeded", "Exceeded configured `max_concurrent_streams` limit.";
-        HeaderListTooLarge => ProtocolError, Connection, "HTTP/2 header list exceeds configured limit", "Decoded header list size exceeded configured `max_header_list_size`.";
-        CompressionError => CompressionError, Connection, "HPACK compression error", "HPACK decoding or compression state error.";
-        InvalidHuffman => CompressionError, Connection, "HPACK invalid Huffman encoding", "Invalid HPACK Huffman code or EOS padding.";
-        IntegerOverflow => CompressionError, Connection, "HPACK integer overflow", "HPACK integer representation overflowed.";
-        InvalidTableIndex => CompressionError, Connection, "HPACK invalid table index", "HPACK static/dynamic table index is zero or out of bounds.";
-        InvalidDynamicTableSizeUpdate => CompressionError, Connection, "HPACK invalid dynamic table size update", "HPACK dynamic table size update appeared mid-block or exceeded protocol max.";
-        InvalidPseudoHeader => ProtocolError, Stream, "HTTP/2 invalid pseudo-header", "Missing, duplicate, unknown, or misordered HTTP/2 pseudo-header.";
-        ForbiddenHeader => ProtocolError, Stream, "HTTP/2 forbidden connection-specific header", "Forbidden HTTP/1.x connection-specific header or invalid `te` header.";
-        InvalidHeaderName => ProtocolError, Stream, "HTTP/2 invalid header name", "Invalid HTTP/2 header name.";
-        InvalidHeaderValue => ProtocolError, Stream, "HTTP/2 invalid header value", "Invalid HTTP/2 header value.";
-        ContentLengthMismatch => ProtocolError, Stream, "HTTP/2 DATA length does not match content-length", "Received `DATA` length does not match `content-length`.";
-        BodyTooLarge => ProtocolError, Stream, "HTTP/2 message body exceeds configured maximum size", "Request or response body or `content-length` exceeded configured maximum size.";
-        BufferTooSmall => InternalError, Local, "destination buffer too small", "Destination buffer is too small for encoding.";
-        H2cUpgradeDisabled => ProtocolError, Connection, "h2c HTTP/1.1 upgrade is disabled", "`h2c` HTTP/1.1 upgrade is disabled by [`crate::H2Config::allow_h2c_upgrade`].";
-        InvalidH2cUpgrade => ProtocolError, Connection, "invalid h2c HTTP/1.1 upgrade request", "Invalid HTTP/1.1 `Upgrade: h2c` request or `HTTP2-Settings` header.";
-        SettingsTimeout => SettingsTimeout, Connection, "HTTP/2 SETTINGS ACK timeout", "Peer failed to acknowledge local `SETTINGS` within configured timeout.";
+        Incomplete => ProtocolError, Local, "incomplete HTTP/2 input", "Input buffer does not yet contain a complete preface or frame."; InvalidPreface => ProtocolError, Connection, "invalid HTTP/2 client connection preface", "Client connection preface does not match RFC 9113 §3.4.";
+        FrameSizeError => FrameSizeError, Connection, "HTTP/2 frame size error", "Frame payload length violates `max_frame_size` or fixed frame size rules."; StreamFrameSizeError => FrameSizeError, Stream, "HTTP/2 stream frame size error", "Stream-scoped frame size violation (e.g. `PRIORITY` length != 5).";
+        ProtocolError => ProtocolError, Connection, "HTTP/2 protocol error", "General RFC 9113 protocol violation."; StreamProtocolError => ProtocolError, Stream, "HTTP/2 stream protocol error", "Stream-scoped RFC 9113 protocol violation.";
+        InvalidPadding => ProtocolError, Connection, "HTTP/2 invalid frame padding", "Padding length equals or exceeds remaining frame payload length."; InvalidStreamId => ProtocolError, Connection, "HTTP/2 invalid stream identifier", "Stream ID is invalid for the frame type or violates monotonicity.";
+        StreamClosed => StreamClosed, Stream, "HTTP/2 stream is closed", "Frame received for a half-closed remote or peer-reset stream."; ConnectionStreamClosed => StreamClosed, Connection, "HTTP/2 closed stream violation", "Frame received for an implicitly closed or closed stream requiring teardown.";
+        RefusedStream => RefusedStream, Stream, "HTTP/2 stream refused", "Stream refused because concurrency limit or GOAWAY was reached."; FlowControlError => FlowControlError, Connection, "HTTP/2 flow-control error", "Connection flow-control window exhausted or violated.";
+        StreamFlowControlError => FlowControlError, Stream, "HTTP/2 stream flow-control error", "Stream flow-control window exhausted or overflowed."; WindowOverflow => FlowControlError, Connection, "HTTP/2 flow-control window overflow", "Connection flow-control window increment would overflow `2^31 - 1` or was zero.";
+        ContinuationRequired => ProtocolError, Connection, "HTTP/2 CONTINUATION frame required", "Expected a `CONTINUATION` frame for the active header block."; UnexpectedContinuation => ProtocolError, Connection, "HTTP/2 unexpected CONTINUATION frame", "Received an unexpected `CONTINUATION` frame without an open header block.";
+        ContinuationLimitExceeded => EnhanceYourCalm, Connection, "HTTP/2 CONTINUATION frame limit exceeded", "Exceeded configured `max_continuation_frames` flood limit."; RapidResetLimitExceeded => EnhanceYourCalm, Connection, "HTTP/2 RST_STREAM rate limit exceeded", "Exceeded configured `max_rst_stream_per_conn` Rapid Reset limit.";
+        ControlFrameLimitExceeded => EnhanceYourCalm, Connection, "HTTP/2 control frame flood limit exceeded", "Exceeded configured `max_control_frames` flood limit."; MaxConcurrentStreamsExceeded => RefusedStream, Stream, "HTTP/2 maximum concurrent streams exceeded", "Exceeded configured `max_concurrent_streams` limit.";
+        HeaderListTooLarge => ProtocolError, Connection, "HTTP/2 header list exceeds configured limit", "Decoded header list size exceeded configured `max_header_list_size`."; CompressionError => CompressionError, Connection, "HPACK compression error", "HPACK decoding or compression state error.";
+        InvalidHuffman => CompressionError, Connection, "HPACK invalid Huffman encoding", "Invalid HPACK Huffman code or EOS padding."; IntegerOverflow => CompressionError, Connection, "HPACK integer overflow", "HPACK integer representation overflowed.";
+        InvalidTableIndex => CompressionError, Connection, "HPACK invalid table index", "HPACK static/dynamic table index is zero or out of bounds."; InvalidDynamicTableSizeUpdate => CompressionError, Connection, "HPACK invalid dynamic table size update", "HPACK dynamic table size update appeared mid-block or exceeded protocol max.";
+        InvalidPseudoHeader => ProtocolError, Stream, "HTTP/2 invalid pseudo-header", "Missing, duplicate, unknown, or misordered HTTP/2 pseudo-header."; ForbiddenHeader => ProtocolError, Stream, "HTTP/2 forbidden connection-specific header", "Forbidden HTTP/1.x connection-specific header or invalid `te` header.";
+        InvalidHeaderName => ProtocolError, Stream, "HTTP/2 invalid header name", "Invalid HTTP/2 header name."; InvalidHeaderValue => ProtocolError, Stream, "HTTP/2 invalid header value", "Invalid HTTP/2 header value.";
+        ContentLengthMismatch => ProtocolError, Stream, "HTTP/2 DATA length does not match content-length", "Received `DATA` length does not match `content-length`."; BodyTooLarge => ProtocolError, Stream, "HTTP/2 message body exceeds configured maximum size", "Request or response body or `content-length` exceeded configured maximum size.";
+        BufferTooSmall => InternalError, Local, "destination buffer too small", "Destination buffer is too small for encoding."; H2cUpgradeDisabled => ProtocolError, Connection, "h2c HTTP/1.1 upgrade is disabled", "`h2c` HTTP/1.1 upgrade is disabled by [`crate::H2Config::allow_h2c_upgrade`].";
+        InvalidH2cUpgrade => ProtocolError, Connection, "invalid h2c HTTP/1.1 upgrade request", "Invalid HTTP/1.1 `Upgrade: h2c` request or `HTTP2-Settings` header."; SettingsTimeout => SettingsTimeout, Connection, "HTTP/2 SETTINGS ACK timeout", "Peer failed to acknowledge local `SETTINGS` within configured timeout.";
         KeepAliveTimeout => NoError, Connection, "HTTP/2 keep-alive PING ACK timeout", "Peer failed to acknowledge keep-alive `PING` within configured timeout.";
     }
 }

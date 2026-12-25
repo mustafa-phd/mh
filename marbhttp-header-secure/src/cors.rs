@@ -22,130 +22,45 @@ use crate::{
     write_u64_sink, ByteSink, KnownHeader, SinkOverflow,
 };
 
-doc_enum! {
-    /// Error returned when parsing or encoding `Origin` or `Access-Control-*` CORS headers.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum CorsError {
-        Empty => "CORS header value was empty.";
-        InvalidOrigin => "`Origin` header value violated RFC 6454 / Fetch syntax.";
-        InvalidMethod => "CORS method token was empty or contained non-`tchar` bytes.";
-        InvalidHeaderName => "CORS header name was empty or contained non-`tchar` bytes.";
-        InvalidCredentials => "`Access-Control-Allow-Credentials` value was not exact case-sensitive `true`.";
-        InvalidMaxAge => "`Access-Control-Max-Age` value was not a valid non-negative decimal integer.";
-        Overflow => "Numeric value overflowed `u64` or destination [`ByteSink`] overflowed.";
-        InvalidSyntax => "CORS header value contained invalid syntax or control bytes.";
-    }
-}
-
-/// Parsed RFC 6454 / Fetch `Origin` header value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Origin<'a> {
-    /// Serialized opaque origin (`null`).
-    Null,
-    /// Validated `(scheme, host, host_kind, port)` origin tuple.
-    Tuple {
-        /// Validated RFC 3986 URI scheme (e.g. `b"https"`).
-        scheme: &'a [u8],
-        /// Validated host slice (includes brackets for [`HostKind::Ipv6`]).
-        host: &'a [u8],
-        /// Classification of `host`.
-        host_kind: HostKind,
-        /// Optional explicit TCP port (`None` when omitted).
-        port: Option<u16>,
-    },
-}
-
-/// Parsed `Access-Control-Allow-Origin` response header value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AccessControlAllowOrigin<'a> {
-    /// Wildcard `*`.
-    Any,
-    /// Literal `null`.
-    Null,
-    /// Exact validated [`Origin`] tuple.
-    Origin(Origin<'a>),
-}
-
-/// Compact `Copy` classification of an HTTP method token for CORS headers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CorsMethod<'a> {
-    /// `GET`
-    Get,
-    /// `HEAD`
-    Head,
-    /// `POST`
-    Post,
-    /// `PUT`
-    Put,
-    /// `DELETE`
-    Delete,
-    /// `CONNECT`
-    Connect,
-    /// `OPTIONS`
-    Options,
-    /// `TRACE`
-    Trace,
-    /// `PATCH`
-    Patch,
-    /// Validated custom RFC 9110 `tchar` method token.
-    Other(&'a [u8]),
-}
-
-/// O(1) bitmask over the 9 standard RFC 9110 / RFC 5789 HTTP methods.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct CorsMethodMask(u16);
-
-/// Parsed `Access-Control-Allow-Methods` response header value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CorsMethods<'a> {
-    /// Wildcard `*`.
-    Any,
-    /// Validated comma-separated method list with O(1) standard-method bitmask.
-    List {
-        /// Trimmed validated raw header slice.
-        raw: &'a [u8],
-        /// Bitmask of standard methods observed in the list.
-        standard: CorsMethodMask,
-        /// Whether any custom non-standard method token appeared in the list.
-        has_custom: bool,
-    },
-}
-
-/// Zero-copy iterator over validated method tokens in a CORS method list.
-#[derive(Clone, Debug)]
-pub struct CorsMethodIter<'a> {
-    rest: &'a [u8],
-}
-
-/// O(1) bitmask over all [`KnownHeader`] variants.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct KnownHeaderMask(u128);
-
-/// Parsed `Access-Control-Request-Headers` (or non-wildcard CORS header list).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CorsRequestHeaders<'a> {
-    raw: &'a [u8],
-    known: KnownHeaderMask,
-    has_custom: bool,
-}
-
-/// Parsed `Access-Control-Allow-Headers` or `Access-Control-Expose-Headers` value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CorsHeaderList<'a> {
-    /// Wildcard `*`.
-    Any,
-    /// Validated comma-separated header-name list.
-    List(CorsRequestHeaders<'a>),
-}
-
-/// Zero-copy iterator over validated `tchar` header names in a CORS header list.
-#[derive(Clone, Debug)]
-pub struct CorsHeaderIter<'a> {
-    rest: &'a [u8],
-}
-
 compact_items! {
+    doc_enum! { /// Error returned when parsing or encoding `Origin` or `Access-Control-*` CORS headers.
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CorsError {
+            Empty => "CORS header value was empty."; InvalidOrigin => "`Origin` header value violated RFC 6454 / Fetch syntax.";
+            InvalidMethod => "CORS method token was empty or contained non-`tchar` bytes."; InvalidHeaderName => "CORS header name was empty or contained non-`tchar` bytes.";
+            InvalidCredentials => "`Access-Control-Allow-Credentials` value was not exact case-sensitive `true`."; InvalidMaxAge => "`Access-Control-Max-Age` value was not a valid non-negative decimal integer.";
+            Overflow => "Numeric value overflowed `u64` or destination [`ByteSink`] overflowed."; InvalidSyntax => "CORS header value contained invalid syntax or control bytes.";
+        } }
+    /// Parsed RFC 6454 / Fetch `Origin` header value.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Origin<'a> {
+        #[doc = "Serialized opaque origin (`null`)."] Null,
+        #[doc = "Validated `(scheme, host, host_kind, port)` origin tuple."]
+        Tuple { #[doc = "Validated RFC 3986 URI scheme (e.g. `b\"https\"`)."] scheme: &'a [u8], #[doc = "Validated host slice (includes brackets for [`HostKind::Ipv6`])."] host: &'a [u8], #[doc = "Classification of `host`."] host_kind: HostKind, #[doc = "Optional explicit TCP port (`None` when omitted)."] port: Option<u16> },
+    }
+    /// Parsed `Access-Control-Allow-Origin` response header value.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum AccessControlAllowOrigin<'a> { #[doc = "Wildcard `*`."] Any, #[doc = "Literal `null`."] Null, #[doc = "Exact validated [`Origin`] tuple."] Origin(Origin<'a>) }
+    /// Compact `Copy` classification of an HTTP method token for CORS headers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CorsMethod<'a> {
+        #[doc = "`GET`"] Get, #[doc = "`HEAD`"] Head, #[doc = "`POST`"] Post, #[doc = "`PUT`"] Put, #[doc = "`DELETE`"] Delete,
+        #[doc = "`CONNECT`"] Connect, #[doc = "`OPTIONS`"] Options, #[doc = "`TRACE`"] Trace, #[doc = "`PATCH`"] Patch, #[doc = "Validated custom RFC 9110 `tchar` method token."] Other(&'a [u8]),
+    }
+    /// O(1) bitmask over the 9 standard RFC 9110 / RFC 5789 HTTP methods.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct CorsMethodMask(u16);
+    /// Parsed `Access-Control-Allow-Methods` response header value.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CorsMethods<'a> {
+        #[doc = "Wildcard `*`."] Any,
+        #[doc = "Validated comma-separated method list with O(1) standard-method bitmask."]
+        List { #[doc = "Trimmed validated raw header slice."] raw: &'a [u8], #[doc = "Bitmask of standard methods observed in the list."] standard: CorsMethodMask, #[doc = "Whether any custom non-standard method token appeared in the list."] has_custom: bool },
+    }
+    /// Zero-copy iterator over validated method tokens in a CORS method list.
+    #[derive(Clone, Debug)] pub struct CorsMethodIter<'a> { rest: &'a [u8] }
+    /// O(1) bitmask over all [`KnownHeader`] variants.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct KnownHeaderMask(u128);
+    /// Parsed `Access-Control-Request-Headers` (or non-wildcard CORS header list).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct CorsRequestHeaders<'a> { raw: &'a [u8], known: KnownHeaderMask, has_custom: bool }
+    /// Parsed `Access-Control-Allow-Headers` or `Access-Control-Expose-Headers` value.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CorsHeaderList<'a> { #[doc = "Wildcard `*`."] Any, #[doc = "Validated comma-separated header-name list."] List(CorsRequestHeaders<'a>) }
+    /// Zero-copy iterator over validated `tchar` header names in a CORS header list.
+    #[derive(Clone, Debug)] pub struct CorsHeaderIter<'a> { rest: &'a [u8] }
     impl_error_display!(CorsError {
         Empty => "empty CORS header value", InvalidOrigin => "invalid Origin header value", InvalidMethod => "invalid CORS method token",
         InvalidHeaderName => "invalid CORS header name", InvalidCredentials => "invalid Access-Control-Allow-Credentials value",

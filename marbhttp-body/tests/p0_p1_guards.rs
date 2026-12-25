@@ -83,23 +83,45 @@ fn multipart_rfc2046_nested_prefix_and_binary_delimiters() {
         assert_eq!(parts[1].1, b"second", "step_sz={step_sz}");
     }
 
-    // Closing boundary followed by \r + non-\n (or invalid suffix) must return MalformedDelimiter identically across full and 1-byte split decoding.
-    for bad_close in [
-        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r \n".as_slice(),
+    // Double-dash closing delimiters followed by non-EOL bytes (--bnd--X, --bnd--\rX, --bnd-- \t \rX, etc.)
+    // must fail consistently with MalformedDelimiter across every split size (strict chunk-split invariance).
+    let malformed_close_cases: &[&[u8]] = &[
+        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r \n",
         b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\x06\n",
         b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r*",
-        b"--bnd\r\n\r\nhi\r\n--bnd--  \t\rX",
-        b"--bnd--\rX",
+        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\x0b",
+        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\rB",
+        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r'\n",
+        b"--bnd\r\n\r\nhi\r\n--bnd--\rX",
+        b"--bnd\r\n\r\nhi\r\n--bnd--X",
+        b"--bnd\r\n\r\nhi\r\n--bnd---",
         b"--bnd\r\n\r\nhi\r\n--bnd--nested\r\n",
-    ] {
+        b"--bnd\r\n\r\nhi\r\n--bnd--nested\r\n--bnd--\r\n",
+        b"--bnd\r\n\r\nhi\r\n--bnd-- \t \rX",
+        b"--bnd\r\n\r\nhi\r\n--bnd-- \t X",
+        b"pre\r\n--bnd--\rX",
+        b"pre\r\n--bnd--notclose\r\n--bnd\r\n\r\nhi\r\n--bnd--\r\n",
+        b"--bnd--\rX",
+        b"--bnd-- \t \rX",
+    ];
+    for &bad in malformed_close_cases {
         for strict in [true, false] {
             let cfg = MultipartConfig::new().with_strict_crlf(strict);
-            let full = decode_multipart_split(bad_close, bnd, cfg, bad_close.len());
-            assert_eq!(full, Err(MultipartError::MalformedDelimiter), "full strict={strict} bad_close={bad_close:?}");
-            for step_sz in [1, 2, 3, 7] {
-                assert_eq!(decode_multipart_split(bad_close, bnd, cfg, step_sz), full, "split={step_sz} strict={strict} bad_close={bad_close:?}");
+            let full = decode_multipart_split(bad, bnd, cfg, bad.len());
+            assert_eq!(full, Err(MultipartError::MalformedDelimiter), "strict={strict} bad={bad:?}");
+            for step_sz in [1, 2, 3, 5, 7] {
+                let split = decode_multipart_split(bad, bnd, cfg, step_sz);
+                assert_eq!(split, full, "full vs split mismatch strict={strict} step_sz={step_sz} bad={bad:?}");
             }
         }
+    }
+
+    // Overlong transport-padding (> 64 bytes) after closing boundary also fails identically across all splits.
+    let mut overlong_pad = b"--bnd\r\n\r\nhi\r\n--bnd--".to_vec();
+    overlong_pad.extend_from_slice(&[b' '; 65]);
+    overlong_pad.extend_from_slice(b"\r\n");
+    for step_sz in [1, 2, 7, 32, overlong_pad.len()] {
+        assert_eq!(decode_multipart_split(&overlong_pad, bnd, MultipartConfig::new(), step_sz), Err(MultipartError::MalformedDelimiter), "step_sz={step_sz}");
     }
 }
 
