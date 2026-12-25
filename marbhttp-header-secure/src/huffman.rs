@@ -5,7 +5,7 @@ use crate::{bail_if, compact_items, doc_enum, impl_error_display, pub_consts, si
 use alloc::vec::Vec;
 compact_items! {
     doc_enum! { /// Error returned by the shared RFC 7541/9204 Huffman decoder.
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum HuffmanError {
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum HuffmanError {
             InvalidCode => "Invalid Huffman code, embedded EOS symbol, or invalid/excessive padding bits."; OutputTooLarge => "Decoded output exceeded the caller-supplied maximum length.";
         } }
     pub_consts! {

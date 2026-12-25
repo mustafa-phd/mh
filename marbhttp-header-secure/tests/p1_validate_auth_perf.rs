@@ -86,4 +86,110 @@ compact_items! {
         let ((dup_h, ms, ps, hs), (cl_te, ms2, ps2, hs2)) = (build_req_with_headers(b"GET", b"/", 1, &[(b"Host", b"a.com"), (b"Host", b"b.com")]), build_req_with_headers(b"POST", b"/", 1, &[(b"Host", b"a.com"), (b"Content-Length", b"5"), (b"Transfer-Encoding", b"chunked")]));
         assert_eq!((validate_preparsed_request_headers(&dup_h, &hs, &cfg, Some(ps), 1, Some(ms)), FramingState::_scan_fused_fast::<false>(&dup_h, &hs, 1, 0, &cfg), validate_preparsed_request_headers(&cl_te, &hs2, &cfg, Some(ps2), 1, Some(ms2)), FramingState::_scan_fused_fast::<false>(&cl_te, &hs2, 1, 0, &cfg)), (Err(SecureError::DuplicateHost), None, Err(SecureError::ContentLengthAndTransferEncoding), None));
     }
+    #[test] fn validate_fast_long_names_hosts_queries_and_bulk_ctl_guards() {
+        let parse_raw = |raw: &[u8]| {
+            let line_end = raw.windows(2).position(|w| w == b"\r\n").unwrap();
+            let sp1 = raw[..line_end].iter().position(|&b| b == b' ').unwrap();
+            let sp2 = sp1 + 1 + raw[sp1 + 1..line_end].iter().position(|&b| b == b' ').unwrap();
+            let (mut pos, mut hdrs) = (line_end + 2, Vec::new());
+            while pos < raw.len() && &raw[pos..pos + 2] != b"\r\n" {
+                let eol = pos + raw[pos..].windows(2).position(|w| w == b"\r\n").unwrap();
+                let colon = pos + raw[pos..eol].iter().position(|&b| b == b':').unwrap();
+                let mut vs = colon + 1; while vs < eol && raw[vs] == b' ' { vs += 1; }
+                hdrs.push(Header { name: Span { off: pos as u32, len: (colon - pos) as u32 }, value: Span { off: vs as u32, len: (eol - vs) as u32 } });
+                pos = eol + 2;
+            }
+            (Span { off: 0, len: sp1 as u32 }, Span { off: (sp1 + 1) as u32, len: (sp2 - sp1 - 1) as u32 }, hdrs)
+        };
+        let cfg = SecureConfig::default();
+        let raw = b"GET /a?b=1 HTTP/1.1\r\nHost: [2001:db8::1]:8443\r\nUpgrade-Insecure-Requests: 1\r\nAccess-Control-Request-Headers: content-type\r\n\r\n";
+        let (m, p, hs) = parse_raw(raw);
+        let meta1 = validate_request_headers_strict(raw, &hs, &cfg, Some(p), 1, Some(m)).unwrap();
+        assert_eq!((meta1, meta1.host.unwrap().as_slice(raw)), (validate_preparsed_request_headers(raw, &hs, &cfg, Some(p), 1, Some(m)).unwrap(), b"[2001:db8::1]:8443".as_slice()));
+        let te_raw = b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let (m, p, hs) = parse_raw(te_raw);
+        assert!(validate_request_headers_strict(te_raw, &hs, &cfg, Some(p), 1, Some(m)).unwrap().is_chunked);
+        let cl_te_raw = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let (m, p, hs) = parse_raw(cl_te_raw);
+        assert_eq!(validate_request_headers_strict(cl_te_raw, &hs, &cfg, Some(p), 1, Some(m)), Err(SecureError::ContentLengthAndTransferEncoding));
+        for bad_byte in [0x00u8, 0x07, b'\r', b'\n', 0x7F] {
+            let mut bad = b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX-Test: abcdXefgh\r\n\r\n".to_vec();
+            let x_pos = bad.windows(9).position(|w| w == b"abcdXefgh").unwrap() + 4; bad[x_pos] = bad_byte;
+            let hs = [Header { name: Span { off: 18, len: 4 }, value: Span { off: 24, len: 11 } }, Header { name: Span { off: 37, len: 6 }, value: Span { off: 45, len: 9 } }];
+            assert!(validate_request_headers_strict(&bad, &hs, &cfg, Some(Span { off: 4, len: 3 }), 1, Some(Span { off: 0, len: 3 })).is_err());
+        }
+    }
+    #[test] fn insight_ad60d4d4_robustness_guards() {
+        use marbhttp_header_secure::{cookie::{parse_set_cookie, parse_set_cookie_strict, CookieError, SetCookie}, forwarded::{parse_x_forwarded_host, ForwardedError}};
+        for &(raw, exp_host, exp_port) in &[(b" example.com".as_slice(), b"example.com".as_slice(), None), (b" \t edge.example.com:8443 \t", b"edge.example.com", Some(8443)), (b"\t[2001:db8::1]:443 ", b"[2001:db8::1]", Some(443))] {
+            let auth = parse_x_forwarded_host(raw).unwrap();
+            assert_eq!((auth.host_slice(raw), auth.port()), (exp_host, exp_port));
+        }
+        assert_eq!((parse_x_forwarded_host(b"   "), parse_x_forwarded_host(b" example.com: ")), (Err(ForwardedError::Empty), Err(ForwardedError::InvalidHost)));
+        let mut raw = Vec::from(b"GET / HTTP/1.1\r\nHost: example.com\r\n".as_slice());
+        let mut hdrs = vec![Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }];
+        for i in 0..64 {
+            let ns = raw.len() as u32;
+            if i == 63 { raw.extend_from_slice(b"Connection: custom\r\n"); hdrs.push(Header { name: Span { off: ns, len: 10 }, value: Span { off: ns + 12, len: 6 } }); }
+            else { raw.extend_from_slice(format!("X-H-{i:02}: ok\r\n").as_bytes()); hdrs.push(Header { name: Span { off: ns, len: 6 }, value: Span { off: ns + 8, len: 2 } }); }
+        }
+        raw.extend_from_slice(b"\r\n");
+        let cfg = SecureConfig::default();
+        assert_eq!((FramingState::_scan_fused_fast::<false>(&raw, &hdrs, 1, 0, &cfg), FramingState::_scan_fused_fast::<true>(&raw, &hdrs, 1, 200, &cfg)), (None, None));
+        assert!(FramingState::_scan_fused_fast::<false>(&raw, &hdrs[..64], 1, 0, &cfg).is_some());
+        assert!(parse_set_cookie_strict(b"__Host-sid=abc; Path=/; Secure; HttpOnly").is_ok() && SetCookie::parse_strict(b"__Secure-tok=1; Secure; SameSite=None").is_ok() && parse_set_cookie(b"__Host-sid=abc; Path=/").is_ok());
+        assert_eq!((parse_set_cookie_strict(b"__Host-sid=abc; Path=/"), SetCookie::parse_strict(b"__Secure-tok=1"), parse_set_cookie_strict(b"sid=1; SameSite=None")), (Err(CookieError::InsecurePrefix), Err(CookieError::InsecurePrefix), Err(CookieError::SameSiteNoneWithoutSecure)));
+    }
+    #[test] fn wave24a_dynamic_arena_try_evict_to_and_codec_helpers() {
+        use marbhttp_header_secure::binary_http::{eq_bytes_swar, next_intmap_seed, split_prefixed_string};
+        #[cfg(feature = "alloc")]
+        {
+            let mut arena = marbhttp_header_secure::binary_http::DynamicArena::<u32>::new(256);
+            arena.insert(b"k1", b"v1", 1, false).unwrap(); arena.insert(b"k2", b"v2", 0, false).unwrap();
+            assert_eq!((arena.try_evict_to::<()>(0, |_abs, &rc| Ok(rc == 0)), arena.len()), (Ok(false), 2));
+            assert_eq!((arena.try_evict_to::<&str>(0, |_abs, _| Err("pinned")), arena.len()), (Err("pinned"), 2));
+            *arena.meta_mut_absolute(0).unwrap() = 0;
+            assert_eq!((arena.try_evict_to::<()>(0, |_abs, &rc| Ok(rc == 0)), arena.is_empty()), (Ok(true), true));
+        }
+        assert!(eq_bytes_swar(b"abcdefgh1234", b"abcdefgh1234") && !eq_bytes_swar(b"abcdefgh1234", b"abcdefgh1235") && eq_bytes_swar(b"abcd", b"abcd") && !eq_bytes_swar(b"ab", b"ac"));
+        assert_eq!(split_prefixed_string(&[3, b'a', b'b', b'c'], 7, 0x80).unwrap(), (b"abc".as_slice(), 4, false));
+        assert_ne!(next_intmap_seed(), next_intmap_seed());
+    }
+    #[test] fn wave24a_forbidden_trailers_perfect_hash_completeness() {
+        use marbhttp_header_secure::is_forbidden_trailer_name;
+        for &name in &[b"te".as_slice(), b"Age", b"VIA", b"date", b"host", b"vary", b"range", b"cookie", b"expect", b"pragma", b"expires", b"trailer", b"upgrade", b"warning", b"if-match", b"if-range", b"location", b"forwarded", b"connection", b"keep-alive", b"set-cookie", b"retry-after", b"content-type", b"max-forwards", b"authorization", b"cache-control", b"content-range", b"if-none-match", b"content-length", b"http2-settings", b"content-encoding", b"content-location", b"proxy-connection", b"www-authenticate", b"if-modified-since", b"transfer-encoding", b"proxy-authenticate", b"authentication-info", b"if-unmodified-since", b"proxy-authorization", b"proxy-authentication-info"] {
+            assert!(is_forbidden_trailer_name(name), "expected forbidden: {:?}", core::str::from_utf8(name));
+        }
+        assert!(!is_forbidden_trailer_name(b"x-checksum") && !is_forbidden_trailer_name(b"grpc-status"));
+    }
+    #[test] fn host_valid_15_16_17_31_32_boundaries() {
+        assert!(host_valid(b"a.b.c.d.e.f.com") && host_valid(b"ab.b.c.d.e.f.com") && !host_valid(b"abcdefg..ijklmno") && !host_valid(b"abcdef..hijklmno") && host_valid(b"abc.def.ghi.jkl.m") && host_valid(b"sub.domain.example.com.org.net1") && host_valid(b"sub.domain.example.com.org.net12"));
+        for len in 17usize..=32 {
+            let mut h = vec![b'a'; len]; assert!(host_valid(&h), "all-alpha len={len}");
+            for pos in 1..len - 2 { h.fill(b'a'); (h[pos], h[pos + 1]) = (b'.', b'.'); assert!(!host_valid(&h)); }
+            h.fill(b'a'); (h[len - 2], h[len - 1]) = (b'.', b'9'); assert!(!host_valid(&h));
+        }
+    }
+    #[test] fn short_1_3_byte_header_names_and_vary_origin_validation() {
+        let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nTe: trailers\r\nAge: 10\r\nVia: 1.1 p\r\nX: 1\r\nVary: Accept-Encoding\r\nOrigin: https://example.com\r\n\r\n";
+        let hdrs = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }, Header { name: Span { off: 35, len: 2 }, value: Span { off: 39, len: 8 } }, Header { name: Span { off: 49, len: 3 }, value: Span { off: 54, len: 2 } }, Header { name: Span { off: 58, len: 3 }, value: Span { off: 63, len: 5 } }, Header { name: Span { off: 70, len: 1 }, value: Span { off: 73, len: 1 } }, Header { name: Span { off: 76, len: 4 }, value: Span { off: 82, len: 15 } }, Header { name: Span { off: 99, len: 6 }, value: Span { off: 107, len: 19 } }];
+        let cfg = SecureConfig::new();
+        assert_eq!(validate_request_headers_strict(raw, &hdrs, &cfg, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap().host.unwrap().as_slice(raw), b"example.com");
+        let bad = b"GET / HTTP/1.1\r\nHost: example.com\r\nX_1: 1\r\n\r\n";
+        let bad_hdrs = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }, Header { name: Span { off: 35, len: 3 }, value: Span { off: 40, len: 1 } }];
+        assert_eq!(validate_request_headers_strict(bad, &bad_hdrs, &cfg, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })), Err(SecureError::UnderscoreInHeaderName));
+    }
+    #[test] fn huffman_late_slow_symbol_resume_slice() {
+        use marbhttp_header_secure::huffman::{huffman_decode_into_slice_checked, huffman_encode_into_slice, HuffmanError, HUFF_FLAG_CLEAN_VALUE};
+        for prefix_len in [0usize, 1, 7, 16, 64, 180] {
+            let mut plain = vec![b'a'; prefix_len]; plain.extend_from_slice(b"~{tail}\\end");
+            let mut enc = vec![0u8; plain.len() * 4 + 16];
+            let elen = huffman_encode_into_slice(&plain, &mut enc).unwrap();
+            let mut out = vec![0u8; plain.len()];
+            let (n, fl) = huffman_decode_into_slice_checked(&enc[..elen], &mut out).unwrap();
+            assert_eq!((n, &out[..n], fl & HUFF_FLAG_CLEAN_VALUE), (plain.len(), plain.as_slice(), 0));
+            let mut tiny = vec![0u8; plain.len() - 1];
+            assert_eq!(huffman_decode_into_slice_checked(&enc[..elen], &mut tiny), Err(HuffmanError::OutputTooLarge));
+        }
+    }
 }

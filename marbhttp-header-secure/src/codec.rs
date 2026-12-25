@@ -12,7 +12,7 @@ pub mod prefixed_int {
     use alloc::vec::Vec;
     compact_items! {
         doc_enum! { /// Error returned when decoding a variable-length prefixed integer.
-            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum PrefixedIntError {
+            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum PrefixedIntError {
                 Incomplete => "Input ended before the integer's terminating byte."; Overflow => "Decoded integer exceeded `u64::MAX` or `prefix_bits` was outside `1..=8`.";
             } }
         impl_error_display!(PrefixedIntError { Incomplete => "incomplete prefixed integer", Overflow => "prefixed integer overflow" });
@@ -39,7 +39,7 @@ compact_items! {
     #[doc = "Per-header HPACK / QPACK indexing policy."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub enum IndexingMode { #[doc = "Allow static/dynamic table lookup and incremental indexing."] #[default] Indexed, #[doc = "Encode as literal without updating the dynamic table."] WithoutIndexing, #[doc = "Encode as literal never-indexed; intermediaries must preserve non-indexing."] NeverIndexed }
     doc_enum! { /// Error returned by shared HPACK / QPACK prefixed-string codecs.
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum StringCodecError {
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum StringCodecError {
             Incomplete => "Input ended before the length prefix or string payload completed."; IntegerOverflow => "Length prefix overflowed `u64` or `usize`.";
             TooLarge => "Decoded string exceeded the caller-supplied maximum byte length."; InvalidHuffman => "Huffman payload contained an invalid code, EOS symbol, or invalid padding.";
         } }

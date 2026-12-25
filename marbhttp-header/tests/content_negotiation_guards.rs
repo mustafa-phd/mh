@@ -116,4 +116,49 @@ def_items! {
         assert_eq!(al.negotiate(&loffered), Some(b"aw-us".as_slice()));
         assert_eq!(al.negotiate(&[b"ax-US"]), None);
     }
+
+    #[test] fn media_negotiate_multi_candidate_and_overflow_fallback() {
+        let mut accept_hdr = Vec::new();
+        for i in 0..38u32 {
+            if i > 0 { accept_hdr.extend_from_slice(b", "); }
+            accept_hdr.extend_from_slice(format!("application/vnd.x{i}+json;q=0.5").as_bytes());
+        }
+        accept_hdr.extend_from_slice(b", text/html;q=0.9, application/json;q=0.8");
+        let acc = parse_accept(&accept_hdr).unwrap();
+        let offered: &[&[u8]] = &[b"application/xml", b"application/json", b"text/html", b"application/vnd.x5+json"];
+        assert_eq!(acc.negotiate(offered), Some(b"text/html".as_slice()));
+        assert_eq!(acc.negotiate(&[b"application/vnd.x37+json", b"application/json"]), Some(b"application/json".as_slice()));
+        assert_eq!(acc.negotiate(&[b"application/vnd.x37+json"]), Some(b"application/vnd.x37+json".as_slice()));
+
+        let mut lang_hdr = Vec::new();
+        for i in 0..38u8 {
+            if i > 0 { lang_hdr.extend_from_slice(b", "); }
+            let (a, b) = (b'a' + (i / 26), b'a' + (i % 26));
+            lang_hdr.extend_from_slice(&[a, b]);
+            lang_hdr.extend_from_slice(b"-latn;q=0.4");
+        }
+        lang_hdr.extend_from_slice(b", en-GB;q=0.95, fr;q=0.8");
+        let al = parse_accept_language(&lang_hdr).unwrap();
+        assert_eq!(al.negotiate(&[b"de", b"fr", b"en-GB", b"bl-latn"]), Some(b"en-GB".as_slice()));
+        assert_eq!(al.negotiate(&[b"de", b"bl-latn", b"fr"]), Some(b"fr".as_slice()));
+        assert_eq!(al.negotiate(&[b"bl-latn"]), Some(b"bl-latn".as_slice()));
+    }
+
+    #[test] fn wave24a_media_negotiate_large_offered_and_many_params() {
+        let accept = parse_accept(b"text/plain;q=0.4, application/json;v=2;charset=utf-8;q=0.9, */*;q=0.1").unwrap();
+        let offered: Vec<&[u8]> = (0..20).map(|i| if i == 18 { b"application/json; a=1; b=2; c=3; d=4; e=5; f=6; g=7; h=8; v=2; charset=utf-8".as_slice() } else { b"text/plain".as_slice() }).collect();
+        assert_eq!(accept.negotiate(&offered), Some(offered[18]));
+        let lang = parse_accept_language(b"fr;q=0.5, de;q=0.6, en-GB;q=0.95, en;q=0.8").unwrap();
+        let langs: Vec<&[u8]> = (0..22).map(|i| if i == 20 { b"en-GB".as_slice() } else { b"fr".as_slice() }).collect();
+        assert_eq!(lang.negotiate(&langs), Some(b"en-GB".as_slice()));
+    }
+
+    #[test] fn wave26a1_accept_and_language_negotiate_over_32_candidates_and_exact_params() {
+        let acc = parse_accept(b"text/plain;q=0.2, application/json;v=1;q=0.85, text/html;q=0.7").unwrap();
+        let offered: Vec<&[u8]> = (0..40).map(|i| if i == 37 { b"application/json;v=1".as_slice() } else { b"text/plain".as_slice() }).collect();
+        assert_eq!(acc.negotiate(&offered), Some(b"application/json;v=1".as_slice()));
+        let al = parse_accept_language(b"fr;q=0.3, de;q=0.5, en-US;q=0.9, en;q=0.7").unwrap();
+        let langs: Vec<&[u8]> = (0..40).map(|i| if i == 38 { b"en-US".as_slice() } else { b"fr".as_slice() }).collect();
+        assert_eq!(al.negotiate(&langs), Some(b"en-US".as_slice()));
+    }
 }

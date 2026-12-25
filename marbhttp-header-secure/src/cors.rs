@@ -24,7 +24,7 @@ use crate::{
 
 compact_items! {
     doc_enum! { /// Error returned when parsing or encoding `Origin` or `Access-Control-*` CORS headers.
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CorsError {
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CorsError {
             Empty => "CORS header value was empty."; InvalidOrigin => "`Origin` header value violated RFC 6454 / Fetch syntax.";
             InvalidMethod => "CORS method token was empty or contained non-`tchar` bytes."; InvalidHeaderName => "CORS header name was empty or contained non-`tchar` bytes.";
             InvalidCredentials => "`Access-Control-Allow-Credentials` value was not exact case-sensitive `true`."; InvalidMaxAge => "`Access-Control-Max-Age` value was not a valid non-negative decimal integer.";

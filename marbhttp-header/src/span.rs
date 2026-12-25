@@ -165,7 +165,7 @@ pub mod diagnostic {
         macro_rules! def_syntax_errors {
             ($($v:ident => ($m:literal, $c:ident)),* $(,)?) => {
                 /// Classification of an HTTP/1.x syntax error reported by [`SyntaxDiagnostic`].
-                #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SyntaxErrorKind { $(#[doc = $m] $v,)* }
+                #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SyntaxErrorKind { $(#[doc = $m] $v,)* }
                 impl fmt::Display for SyntaxErrorKind { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str([$($m,)*][*self as usize]) } }
                 impl DiagOutcome {
                     pub(crate) fn into_compat<T>(res: Result<T, Self>) -> crate::Result<T> {
@@ -178,7 +178,7 @@ pub mod diagnostic {
             HeaderValue => ("invalid HTTP header value", HeaderValue), NewLine => ("invalid HTTP line ending", NewLine),
             TooManyHeaders => ("too many HTTP headers", TooManyHeaders), HeadTooLarge => ("HTTP head too large", HeaderName),
         );
-        #[doc = "Detailed syntax error with classification and 0-based byte offset."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SyntaxDiagnostic { #[doc = "Category of the syntax failure."] pub kind: SyntaxErrorKind, #[doc = "Zero-based byte offset in the input buffer where the error occurred."] pub offset: usize }
+        #[doc = "Detailed syntax error with classification and 0-based byte offset."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct SyntaxDiagnostic { #[doc = "Category of the syntax failure."] pub kind: SyntaxErrorKind, #[doc = "Zero-based byte offset in the input buffer where the error occurred."] pub offset: usize }
         impl fmt::Display for SyntaxDiagnostic { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{} at byte offset {}", self.kind, self.offset) } }
         impl core::error::Error for SyntaxDiagnostic {} pub(crate) enum DiagOutcome { Incomplete, Invalid(SyntaxDiagnostic) }
         impl DiagOutcome { pub(super) fn into_err(self) -> Error { match self { Self::Incomplete => Error::Incomplete, Self::Invalid(d) if d.kind == SyntaxErrorKind::TooManyHeaders => Error::TooManyHeaders, Self::Invalid(_) => Error::Invalid } } }

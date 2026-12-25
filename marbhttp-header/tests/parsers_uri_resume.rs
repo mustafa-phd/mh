@@ -125,4 +125,125 @@ def_items! {
         let (idx, (vidx, active)) = (build_header_index(raw, &head), head.index_headers(raw, &mut hs).unwrap());
         assert_eq!((idx, head.get_indexed(raw, &idx, active, KnownHeader::Host), head.get_indexed(raw, &idx, active, KnownHeader::ContentLength), head.get_indexed(raw, &idx, active, KnownHeader::Connection)), (vidx, Some(b"very-long-first-line-hostname.example.com".as_slice()), Some(b"42".as_slice()), Some(b"keep-alive".as_slice())));
     }
+
+    #[test] fn lazy_and_span_incomplete_request_framing_boundaries() {
+        use marbhttp_header::{Request, Status, EMPTY_HEADER};
+        let cfg = SecureConfig::default();
+        for path_len in 16usize..64 {
+            let mut req = b"GET /".to_vec(); req.resize(req.len() + path_len, b'a'); req.extend_from_slice(b" HTTP/1.1\r\n");
+            assert_eq!(parse_head(&req), Err(SpanError::Incomplete), "path_len={path_len}");
+            let mut hdrs = [EMPTY_HEADER; 8]; let mut hreq = Request::new(&mut hdrs);
+            assert_eq!(hreq.parse(&req), Ok(Status::Partial), "path_len={path_len}");
+            let (mut sreq, mut cur) = (SpanRequest::default(), ParseCursor::new());
+            assert_eq!(span::parse_request(&req, &mut sreq), Err(SpanError::Incomplete));
+            assert_eq!(span::parse_request_secure(&req, &mut sreq, &cfg), Ok(SecureStatus::Partial));
+            assert_eq!(span::parse_request_resume(&req, &mut sreq, &mut cur), Err(SpanError::Incomplete));
+            assert_eq!(parse_head(&req[..req.len() - 1]), Err(SpanError::Incomplete));
+            let mut plus_cr = req.clone(); plus_cr.push(b'\r');
+            assert_eq!(parse_head(&plus_cr), Err(SpanError::Incomplete));
+            let mut complete = req; complete.extend_from_slice(b"\r\n");
+            let (head, consumed) = parse_head(&complete).unwrap();
+            assert_eq!((head.headers_start, consumed), (head.headers_end, complete.len()));
+        }
+    }
+
+    #[test] fn non_200_response_status_lines_and_headers() {
+        use marbhttp_header::{span::SecureResponseStatus, Response, Status, EMPTY_HEADER};
+        let cfg = SecureConfig::default();
+        let cases: &[(&[u8], u16, &str, usize)] = &[
+            (b"HTTP/1.1 204 No Content\r\nDate: Tue, 01 Jan 2026 00:00:00 GMT\r\n\r\n", 204, "No Content", 1),
+            (b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://example.com/\r\nContent-Length: 0\r\n\r\n", 301, "Moved Permanently", 2),
+            (b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n", 304, "Not Modified", 1),
+            (b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", 400, "Bad Request", 1),
+            (b"HTTP/1.1 404 Not Found\r\nServer: marb\r\nContent-Length: 9\r\n\r\nnot found", 404, "Not Found", 2),
+            (b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n", 500, "Internal Server Error", 1),
+            (b"HTTP/1.1 204\r\n\r\n", 204, "", 0),
+            (b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", 200, "OK", 1),
+        ];
+        for &(raw, code, reason, nhdr) in cases {
+            let mut hdrs = [EMPTY_HEADER; 8]; let mut resp = Response::new(&mut hdrs);
+            let Status::Complete(consumed) = resp.parse(raw).unwrap() else { panic!("expected Complete"); };
+            assert_eq!((resp.code, resp.reason, resp.headers.len()), (Some(code), Some(reason), nhdr));
+            let mut sresp = SpanResponse::default(); let scons = span::parse_response(raw, &mut sresp).unwrap();
+            assert_eq!((sresp.code, sresp.reason_slice(raw), sresp.count, scons), (code, reason.as_bytes(), nhdr, consumed));
+            let mut sec_resp = SpanResponse::default();
+            let Ok(SecureResponseStatus::Complete(sec)) = span::parse_response_secure(raw, &mut sec_resp, &cfg) else { panic!("expected Complete"); };
+            assert_eq!((sec_resp.code, sec.consumed), (code, consumed));
+        }
+        for bad in [b"HTTP/1.1 99 Too Short\r\n\r\n".as_slice(), b"HTTP/1.1 abc Bad\r\n\r\n", b"HTTP/1.1 2000 Too Long\r\n\r\n"] {
+            let mut hdrs = [EMPTY_HEADER; 8]; let mut resp = Response::new(&mut hdrs);
+            assert!(resp.parse(bad).is_err());
+        }
+    }
+
+    #[test] fn uri_short_paths_long_hosts_ipv6_and_ports() {
+        use marbhttp_header::uri::TargetForm;
+        for &(raw, path, query) in &[(b"/".as_slice(), b"/".as_slice(), None), (b"/a", b"/a", None), (b"/health", b"/health", None), (b"/a?b=1", b"/a", Some(b"b=1".as_slice())), (b"/a?", b"/a", Some(b"".as_slice())), (b"/?x", b"/", Some(b"x".as_slice()))] {
+            let t = parse_target_bytes(raw).unwrap();
+            assert_eq!((t.form, t.path_slice(raw), t.query_slice(raw)), (TargetForm::Origin, Some(path), query));
+        }
+        assert!(parse_target_bytes(b"/a\x01b").is_err() && parse_target_bytes(b"/a?b\x7fc").is_err() && parse_target_bytes(b"/v1/items?a\xe61&b=2&empty=&flag").is_err() && parse_target_bytes(b"/evil.com\\@good.com").is_err());
+        let t = parse_target_bytes(b"/v1/items?a=1&b=2&e@mpty=&flag").unwrap();
+        assert_eq!((t.path_slice(b"/v1/items?a=1&b=2&e@mpty=&flag"), t.query_slice(b"/v1/items?a=1&b=2&e@mpty=&flag")), (Some(b"/v1/items".as_slice()), Some(b"a=1&b=2&e@mpty=&flag".as_slice())));
+        let raw = b"https://api.production.example.com:8443/v1/items?k=v";
+        let t = parse_target_bytes(raw).unwrap();
+        assert_eq!((t.form, t.scheme_slice(raw), t.host_slice(raw), t.port(), t.path_slice(raw), t.query_slice(raw)), (TargetForm::Absolute, Some(b"https".as_slice()), Some(b"api.production.example.com".as_slice()), Some(8443), Some(b"/v1/items".as_slice()), Some(b"k=v".as_slice())));
+        let raw = b"http://very-long-service-name.internal.cluster.local/status";
+        let t = parse_target_bytes(raw).unwrap();
+        assert_eq!((t.host_slice(raw), t.port(), t.path_slice(raw)), (Some(b"very-long-service-name.internal.cluster.local".as_slice()), None, Some(b"/status".as_slice())));
+        assert_eq!((parse_target_bytes(b"http://example.com:80/a").unwrap().port(), parse_target_bytes(b"http://example.com:65535/a").unwrap().port(), parse_target_bytes(b"http://example.com:0080/a").unwrap().port(), parse_target_bytes(b"http://example.com:/a").unwrap().port()), (Some(80), Some(65535), Some(80), None));
+        let raw = b"http://[2001:db8::1]:8080/health?check=full";
+        let t = parse_target_bytes(raw).unwrap();
+        assert_eq!((t.form, t.host_slice(raw), t.port(), t.path_slice(raw), t.query_slice(raw)), (TargetForm::Absolute, Some(b"[2001:db8::1]".as_slice()), Some(8080), Some(b"/health".as_slice()), Some(b"check=full".as_slice())));
+        let raw = b"http://[::1]/";
+        let t = parse_target_bytes(raw).unwrap();
+        assert_eq!((t.host_slice(raw), t.port(), t.path_slice(raw)), (Some(b"[::1]".as_slice()), None, Some(b"/".as_slice())));
+        for bad in [b"http://api.production.example.com\x01/v1".as_slice(), b"http://example.com:65536/a", b"http://example.com:80a0/a", b"http://[2001:db8::1/a"] { assert!(parse_target_bytes(bad).is_err(), "expected err for {:?}", core::str::from_utf8(bad)); }
+    }
+
+    #[test] fn resumable_two_chunk_path_ok_connect_and_underscore_headers() {
+        let cfg = SecureConfig::default();
+        let raw = b"GET /api/v1/items?page=2 HTTP/1.1\r\nHost: example.com\r\nX-Trace-Id: abcdef123456\r\n\r\n";
+        let (mut sreq, mut cur) = (SpanRequest::default(), ParseCursor::new());
+        assert_eq!(span::parse_request_secure_resume(&raw[..48], &mut sreq, &mut cur, &cfg), Ok(SecureStatus::Partial));
+        let Ok(SecureStatus::Complete(out)) = span::parse_request_secure_resume(raw, &mut sreq, &mut cur, &cfg) else { panic!("expected Complete"); };
+        assert_eq!((sreq.method_slice(raw), sreq.path_slice(raw), out.header_count), (b"GET".as_slice(), b"/api/v1/items?page=2".as_slice(), 2));
+        let conn = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+        let (mut sreq, mut cur) = (SpanRequest::default(), ParseCursor::new());
+        assert_eq!(span::parse_request_secure_resume(&conn[..40], &mut sreq, &mut cur, &cfg), Ok(SecureStatus::Partial));
+        let Ok(SecureStatus::Complete(out)) = span::parse_request_secure_resume(conn, &mut sreq, &mut cur, &cfg) else { panic!("expected Complete"); };
+        assert_eq!((sreq.method_slice(conn), sreq.path_slice(conn), out.header_count), (b"CONNECT".as_slice(), b"example.com:443".as_slice(), 1));
+        let bad_hdr = b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX_Bad: 1\r\n\r\n";
+        let (mut sreq, mut cur) = (SpanRequest::default(), ParseCursor::new());
+        assert_eq!(span::parse_request_secure_resume(&bad_hdr[..30], &mut sreq, &mut cur, &cfg), Ok(SecureStatus::Partial));
+        assert!(span::parse_request_secure_resume(bad_hdr, &mut sreq, &mut cur, &cfg).is_err());
+    }
+
+    #[test] fn wave24a_absolute_target_port_delegation() {
+        let raw = b"https://example.com:8443/api/v1?x=1";
+        assert_eq!(span::uri::parse_target(raw, span::Span { off: 0, len: raw.len() as u32 }).unwrap().authority.unwrap().port, Some(8443));
+        let raw2 = b"http://example.com:80/a";
+        assert_eq!(span::uri::parse_target(raw2, span::Span { off: 0, len: raw2.len() as u32 }).unwrap().authority.unwrap().port, Some(80));
+    }
+
+    #[test] fn uri_host_dns_label_and_length_parity() {
+        let (l63, l64) = ([b'a'; 63], [b'a'; 64]);
+        let make_uri = |host: &[u8], tail: &[u8]| { let mut v = Vec::with_capacity(8 + host.len() + tail.len()); v.extend_from_slice(b"https://"); v.extend_from_slice(host); v.extend_from_slice(tail); v };
+        let mut h253 = Vec::new(); for _ in 0..3 { h253.extend_from_slice(&l63); h253.push(b'.'); } h253.extend_from_slice(&[b'b'; 61]); assert_eq!(h253.len(), 253);
+        let mut h254 = h253.clone(); h254.push(b'c');
+        let mut h255 = h254.clone(); h255.push(b'd');
+        let mut h256 = h255.clone(); h256.push(b'e');
+        let l63_dot_l63 = [l63.as_slice(), b".", l63.as_slice()].concat();
+        let l64_com = [l64.as_slice(), b".com"].concat();
+        let sub_l64_com = [b"sub.".as_slice(), l64.as_slice(), b".com"].concat();
+        let mut trail_dot_16 = vec![b'a'; 15]; trail_dot_16.push(b'.');
+        let cases: Vec<Vec<u8>> = vec![
+            make_uri(&l63, b"/ok"), make_uri(&l64, b"/bad"), make_uri(&l64_com, b"/bad"), make_uri(&sub_l64_com, b":443/bad"), make_uri(&l63_dot_l63, b":8443/ok?x=1"),
+            make_uri(&h253, b""), make_uri(&h253, b"/tail"), make_uri(&h253, b":443/tail"), make_uri(&h254, b""), make_uri(&h254, b"/tail"), make_uri(&h255, b""), make_uri(&h255, b"/tail"),
+            make_uri(&h256, b""), make_uri(&h256, b"/tail"), make_uri(&trail_dot_16, b":80/a"), make_uri(b"aaaaaaaaaaaaaaaa..com", b"/a"), make_uri(b"[2001:db8::1]", b":8443/v6?q=1"),
+            b"/origin/path?a=1&b=2".to_vec(), b"//double-slash".to_vec(), b"*".to_vec(), b"example.com:443".to_vec(),
+        ];
+        for raw in &cases { assert_eq!(parse_target_bytes(raw), marbhttp_header_secure::uri::parse_target_bytes(raw), "URI parity mismatch on {:?}", core::str::from_utf8(raw)); }
+        assert!(parse_target_bytes(&make_uri(&l64_com, b"/bad")).is_err() && parse_target_bytes(&make_uri(&h256, b"/tail")).is_err() && parse_target_bytes(&make_uri(&h256, b"")).is_err() && parse_target_bytes(&make_uri(&l63, b"/ok")).is_ok());
+    }
 }

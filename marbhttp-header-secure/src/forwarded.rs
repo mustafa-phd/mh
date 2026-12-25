@@ -11,9 +11,9 @@
 use crate::{
     _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
-    skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows,
+    skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows, unescape_quoted_to_sink,
     uri::{self, Authority},
-    walk_quoted_pairs, write_quoted_escaped, write_u64_sink, ByteSink, SinkOverflow, Span, StreamCursor, TE_TOKEN_CHARS,
+    validate_quoted_raw, write_quoted_escaped, write_u64_sink, ByteSink, SinkOverflow, Span, StreamCursor, TE_TOKEN_CHARS,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -21,7 +21,7 @@ pub const MAX_FORWARDED_EXTENSIONS: usize = 8;
 
 compact_items! {
     doc_enum! { /// Error returned when parsing or formatting `Forwarded`, `X-Forwarded-*`, or `Via` headers.
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ForwardedError {
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ForwardedError {
             Empty => "Forwarding header value was empty."; InvalidSyntax => "Forwarding header violated RFC 7239 / RFC 9110 syntax or contained control bytes.";
             InvalidNode => "RFC 7239 `for`/`by` node identifier or port was invalid."; InvalidHost => "`host` / `X-Forwarded-Host` authority was invalid.";
             InvalidProto => "`proto` / `X-Forwarded-Proto` scheme was invalid."; InvalidVia => "RFC 9110 `Via` hop entry was malformed.";
@@ -87,9 +87,8 @@ compact_items! {
                     if (self.raw_ext_mask & (1u8 << idx)) != 0 { encode_raw_quoted(v, s)?; } else { encode_param_val(v, s)?; }
                 } ensure!(wrote, ForwardedError::Empty); Ok(())
             }) } }
-    fn walk_quoted_inner(raw: &[u8], f: impl FnMut(u8) -> Result<(), ForwardedError>) -> Result<(), ForwardedError> { walk_quoted_pairs(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, f) }
-    fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> { walk_quoted_inner(val, |_| Ok(()))?; out.try_push(b'"')?; out.try_extend_from_slice(val)?; Ok(out.try_push(b'"')?) }
-    #[doc = "Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation."] pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, ForwardedError> { write_atomic(out, |s| walk_quoted_inner(raw, |b| Ok(s.try_push(b)?))) }
+    fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> { validate_quoted_raw(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax)?; out.try_push(b'"')?; out.try_extend_from_slice(val)?; Ok(out.try_push(b'"')?) }
+    #[doc = "Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation."] pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, ForwardedError> { unescape_quoted_to_sink(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out) }
     fn encode_param_val<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
         if is_tchar(val) { Ok(out.try_extend_from_slice(val)?) } else { write_quoted_escaped(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, out) } }
     fn encode_node<S: ByteSink + ?Sized>(node: Node<'_>, out: &mut S) -> Result<(), ForwardedError> {

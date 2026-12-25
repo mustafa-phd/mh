@@ -143,6 +143,8 @@ pub mod _swar {
     #[doc = "Returns `true` when `n` is ASCII case-insensitively `\"content-length\"`."] #[inline(always)] pub fn is_content_length_14(n: &[u8]) -> bool { n.len() == 14 && (read_le_u64(n, 0) | 0x0020_2020_2020_2020) == CL.0 && (read_le_u64(n, 6) | 0x2020_2020_2020_0020) == CL.1 }
     #[doc = "Returns `true` when `n` is ASCII case-insensitively `\"transfer-encoding\"`."] #[inline(always)] pub fn is_transfer_encoding_17(n: &[u8]) -> bool { n.len() == 17 && n[8] == b'-' && (read_le_u64(n, 0) | LOWER) == TE.0 && (read_le_u64(n, 9) | LOWER) == TE.1 }
     #[doc = "Returns `true` when lowercase 4-byte little-endian `w4_lower` equals `\"host\"`."] #[inline(always)] pub const fn is_host_w4(w4_lower: u32) -> bool { w4_lower == u32::from_le_bytes(*b"host") }
+    #[doc = "Canonical bitmask of request security header name lengths (6, 7, 10, 14, 15, 17)."] pub const SEC_LEN_MASK_REQ: u64 = super::validate::SEC_LEN_MASK_REQ as u64;
+    #[doc = "Canonical bitmask of response security header name lengths (7, 10, 14, 17)."] pub const SEC_LEN_MASK_RESP: u64 = super::validate::SEC_LEN_MASK_RESP as u64;
     #[doc = "Returns `true` if a header name of length `len` starting with `first_byte` could match any HTTP/1.x security/framing header."] #[inline(always)] pub const fn maybe_security_header_first(len: usize, first_byte: u8) -> bool { if len > 17 { return false; } let f = first_byte | 0x20; (f == super::SEC_FIRST_BYTE[len]) | ((len == 14) & (f == b'h')) }
     #[doc = "Returns a SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."] #[inline(always)] pub const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 { super::swar_out8(w, lo, hi) }
     #[doc = "Returns a 4-byte SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."] #[inline(always)] pub const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 { super::swar_out4(w, lo, hi) }
@@ -162,7 +164,7 @@ pub mod _swar {
         let n = 20 - i; dst.get_mut(..n)?.copy_from_slice(&buf[i..]); Some(n) }
     #[doc = "Returns `true` when `b` is a forbidden RFC 9110 control byte (`< 0x20` except `\\t`, or `0x7F`)."] #[inline(always)] pub const fn is_ctl_byte(b: u8) -> bool { super::is_ctl_byte(b) }
     #[doc = "Returns `true` when `b` is a valid HTTP/1.x field-value byte (strict RFC 9110 or relaxed non-NUL/CR/LF)."] #[inline(always)] pub const fn is_val_byte(b: u8, relaxed: bool) -> bool { if relaxed { b != 0 && b != b'\r' && b != b'\n' } else { !super::is_ctl_byte(b) } }
-    #[doc = "Walks RFC 9110 quoted-string body bytes unescaping quoted-pairs, calling `f` for each decoded byte."] #[inline(always)] pub fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> { super::walk_quoted_pairs(raw, bad, ctl_err, syn_err, f) }
+    #[doc = "Walks RFC 9110 quoted-string body bytes unescaping quoted-pairs, calling `f` for each decoded byte."] #[inline(always)] pub fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> { super::walk_quoted_chunks(raw, bad, ctl_err, syn_err, |chunk| { for &b in chunk { f(b)?; } Ok(()) }) }
     #[doc = "Scans an RFC 9110 quoted-string body starting at `start` (after opening `\"`), returning `(inner, next_pos, had_escapes)`."] #[inline(always)] pub fn scan_quoted_checked<E: Copy>(s: &[u8], start: usize, bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E) -> Result<(&[u8], usize, bool), E> { super::scan_quoted_checked(s, start, bad, ctl_err, syn_err) }
     #[doc = "ASCII case-insensitive byte-slice equality using 8-byte SWAR."] #[inline(always)] pub fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool { super::eq_ascii_ci_fast(a, b) }
     #[doc = "Validates short HTTP/1.x fast-path security headers (`Connection`, `Content-Length`) via the canonical framing validator."] #[inline] pub fn finish_short_secure_headers(buf: &[u8], hdrs: &[super::Header], host: Option<super::Span>, code: Option<u16>, g: &super::SecureConfig) -> Option<super::SecureMetadata> { super::validate::finish_short_secure_headers(buf, hdrs, host, code, g) } }
@@ -237,11 +239,17 @@ compact_items! {
         #[inline(always)] pub const fn is_complete(self) -> bool { self.need == 0 } }
     pub(crate) const LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0usize); while l <= 16 { let mut i = 0; while i < l { t[l][i] = 0xff; i += 1; } l += 1; } t }; pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
     #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i } #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) } #[inline(always)] pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize { while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; } i }
-    #[inline(always)] pub(crate) fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
+    #[inline(always)] pub(crate) fn walk_quoted_chunks<'a, E: Copy>(raw: &'a [u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), E>) -> Result<(), E> {
         let mut i = 0usize; while i < raw.len() {
-            let b = raw[i]; bail_if!(bad(b), ctl_err);
-            let ch = if b == b'\\' { i += 1; let &c = raw.get(i).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); c } else { bail_if!(b == b'"', syn_err); b };
-            f(ch)?; i += 1; } Ok(()) }
+            let next = scan_clean_quoted(raw, i); if next > i { on_slice(&raw[i..next])?; }
+            if next == raw.len() { break; } let b = raw[next];
+            if b == b'\\' { let &c = raw.get(next + 1).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); on_slice(&raw[next + 1..next + 2])?; i = next + 2; }
+            else if b == b'"' { return Err(syn_err); }
+            else { bail_if!(bad(b), ctl_err); on_slice(&raw[next..next + 1])?; i = next + 1; }
+        } Ok(()) }
+    #[inline(always)] pub(crate) fn validate_quoted_raw<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E) -> Result<(), E> { walk_quoted_chunks(raw, bad, ctl_err, syn_err, |_| Ok(())) }
+    #[inline(always)] pub(crate) fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<usize, E> {
+        sink::write_atomic(out, |s| walk_quoted_chunks(raw, bad, ctl_err, syn_err, |seg| Ok(s.try_extend_from_slice(seg)?))) }
     #[inline(always)] fn write_dec_sink<S: ByteSink + ?Sized>(mut u: u64, neg: bool, out: &mut S) -> Result<(), SinkOverflow> {
         let (mut buf, mut i) = ([0u8; 21], 21usize); loop { i -= 1; buf[i] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
         if neg { i -= 1; buf[i] = b'-'; } out.try_extend_from_slice(&buf[i..]) }

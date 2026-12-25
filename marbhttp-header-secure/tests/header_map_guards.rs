@@ -145,4 +145,174 @@ compact_items! {
         assert_eq!(run_case(b"PURGE", Some(b"ex.test"), Some(b"/"), &[], &cfg).0, Err(BinaryHttpError::HeaderSecurity(SecureError::UnknownMethod)));
         assert_eq!(run_case(b"GET", Some(b"ex.test"), Some(b"/"), &[(&b"x-a"[..], &b"1"[..]), (&b"x-b"[..], &b"2"[..])], &cfg.with_max_headers(2)).0, Err(BinaryHttpError::HeaderSecurity(SecureError::TooLarge)));
     }
+    #[test] fn header_map_entry_keys_values_and_into_iter() {
+        use marbhttp_header_secure::Entry;
+        let mut map = HeaderMap::new();
+        match map.entry(KnownHeader::Host) {
+            Entry::Vacant(v) => { assert_eq!(*v.key(), KnownHeader::Host); v.insert(b"example.com").unwrap(); }
+            Entry::Occupied(_) => panic!("expected vacant Host"),
+        }
+        assert_eq!(map.entry("X-Trace-Id").or_insert(b"abc-123").unwrap().to_vec(), b"abc-123");
+        assert_eq!(map.entry("x-trace-id").or_insert(b"ignored").unwrap().to_vec(), b"abc-123");
+        match map.entry("X-TRACE-ID") {
+            Entry::Occupied(mut o) => {
+                assert_eq!((o.key(), o.get()), (b"X-Trace-Id".as_slice(), b"abc-123".as_slice()));
+                o.append(b"def-456").unwrap();
+                assert_eq!(o.get_all().collect::<Vec<_>>(), vec![b"abc-123".as_slice(), b"def-456".as_slice()]);
+                assert_eq!(o.append(b"bad\r\nval"), Err(SecureError::MalformedHeaderValue));
+                assert_eq!(o.get_all().count(), 2);
+            }
+            Entry::Vacant(_) => panic!("expected occupied X-Trace-Id"),
+        }
+        map.append(KnownHeader::SetCookie, b"a=1").unwrap();
+        map.append(KnownHeader::SetCookie, b"b=2").unwrap();
+        assert_eq!(map.keys().collect::<Vec<_>>(), vec![b"host".as_slice(), b"X-Trace-Id".as_slice(), b"set-cookie".as_slice()]);
+        let vals_iter = map.values();
+        assert_eq!(vals_iter.len(), 5);
+        assert_eq!(vals_iter.collect::<Vec<_>>(), vec![b"example.com".as_slice(), b"abc-123", b"def-456", b"a=1", b"b=2"]);
+        let pairs: Vec<(&[u8], &[u8])> = (&map).into_iter().collect();
+        assert_eq!((pairs.len(), pairs[0], pairs[2]), (5, (b"host".as_slice(), b"example.com".as_slice()), (b"X-Trace-Id".as_slice(), b"def-456".as_slice())));
+        if let Entry::Occupied(mut o) = map.entry("x-trace-id") {
+            o.insert(b"only-one").unwrap();
+            assert_eq!(o.get_all().collect::<Vec<_>>(), vec![b"only-one".as_slice()]);
+            assert!(o.remove());
+        } else { panic!("expected occupied"); }
+        assert!(!map.contains_key("x-trace-id") && map.len() == 3);
+    }
+    #[test] fn header_map_underscore_enforcement_on_prevalidated_encode() {
+        let mut cfg = SecureConfig::default(); cfg.strict_no_underscores = true;
+        let mut map = HeaderMap::new();
+        map.insert(KnownHeader::Host, b"example.com").unwrap();
+        map.insert("X_Custom", b"val").unwrap();
+        let mut out = Vec::new();
+        assert_eq!(encode_http1_request_head_map(b"GET", b"/", &map, &cfg, &mut out), Err(Http1EncodeError::Security(SecureError::UnderscoreInHeaderName)));
+        assert!(out.is_empty());
+        let mut lax = SecureConfig::default(); lax.strict_no_underscores = false;
+        let mut obf_map = HeaderMap::new();
+        obf_map.insert(KnownHeader::Host, b"example.com").unwrap();
+        obf_map.insert("Content_Length", b"5").unwrap();
+        assert_eq!(encode_http1_request_head_map(b"POST", b"/", &obf_map, &lax, &mut out), Err(Http1EncodeError::Security(SecureError::UnderscoreInHeaderName)));
+        assert_eq!(encode_http1_response_head_map(200, &obf_map, &lax, &mut out), Err(Http1EncodeError::Security(SecureError::UnderscoreInHeaderName)));
+        map.clear();
+        map.insert(KnownHeader::Host, b"example.com").unwrap();
+        assert!(encode_http1_request_head_map(b"GET", b"/", &map, &cfg, &mut out).is_ok());
+        assert!(out.starts_with(b"GET / HTTP/1.1\r\nhost: example.com\r\n\r\n"));
+    }
+    #[test] fn header_map_custom_key_stress_all_lengths() {
+        let mut map = HeaderMap::with_capacity(4096);
+        for i in 0..4096usize {
+            let name = match i % 5 { 0 => format!("X{i}"), 1 => format!("X-K-{i}"), 2 => format!("X-Mid-Key-{i:04}"), 3 => format!("X-Long-Custom-Header-{i:04}"), _ => format!("X-Very-Long-Custom-Header-Name-Entry-{i:04}") };
+            map.insert(name.as_str(), format!("v-{i}").as_bytes()).unwrap();
+        }
+        assert_eq!(map.len(), 4096);
+        for i in 0..4096usize {
+            let upper = match i % 5 { 0 => format!("x{i}"), 1 => format!("x-k-{i}"), 2 => format!("X-MID-KEY-{i:04}"), 3 => format!("x-long-custom-header-{i:04}"), _ => format!("X-VERY-LONG-CUSTOM-HEADER-NAME-ENTRY-{i:04}") };
+            assert_eq!(map.get(upper.as_str()), Some(format!("v-{i}").as_bytes()));
+        }
+    }
+    #[test] fn header_map_contiguous_and_non_contiguous_encode_parity() {
+        let cfg = SecureConfig::new();
+        let mut map = HeaderMap::new();
+        for (k, v) in [(b"Host".as_slice(), b"api.example.com".as_slice()), (b"Te", b"trailers"), (b"Vary", b"Accept-Encoding"), (b"Origin", b"https://example.com"), (b"Content-Length", b"42"), (b"X-Custom-1", b"val")] { map.insert(k, v).unwrap(); }
+        let (mut out_map, mut out_slice) = (Vec::new(), Vec::new());
+        encode_http1_request_head_map(b"POST", b"/v1/items", &map, &cfg, &mut out_map).unwrap();
+        encode_http1_request_head(b"POST", b"/v1/items", &map.iter().collect::<Vec<_>>(), &cfg, &mut out_slice).unwrap();
+        assert_eq!(out_map, out_slice);
+        map.remove(KnownHeader::Vary); map.insert(b"X-Added", b"after-remove").unwrap();
+        out_map.clear(); out_slice.clear();
+        encode_http1_request_head_map(b"POST", b"/v1/items", &map, &cfg, &mut out_map).unwrap();
+        encode_http1_request_head(b"POST", b"/v1/items", &map.iter().collect::<Vec<_>>(), &cfg, &mut out_slice).unwrap();
+        assert_eq!(out_map, out_slice);
+        map.append(b"Transfer-Encoding", b"chunked").unwrap(); out_map.clear();
+        assert_eq!(encode_http1_request_head_map(b"POST", b"/v1/items", &map, &cfg, &mut out_map), Err(Http1EncodeError::Security(SecureError::ContentLengthAndTransferEncoding)));
+        assert!(out_map.is_empty());
+        let mut rmap = HeaderMap::new(); rmap.insert(b"Content-Length", b"5").unwrap();
+        let mut rout = Vec::new();
+        assert_eq!(encode_http1_response_head_map(204, &rmap, &cfg, &mut rout), Err(Http1EncodeError::Security(SecureError::UnexpectedBody)));
+        rmap.remove(KnownHeader::ContentLength); rmap.insert(b"Vary", b"Accept").unwrap();
+        let mut rout_slice = Vec::new();
+        encode_http1_response_head_map(204, &rmap, &cfg, &mut rout).unwrap();
+        encode_http1_response_head(204, &rmap.iter().collect::<Vec<_>>(), &cfg, &mut rout_slice).unwrap();
+        assert_eq!(rout, rout_slice);
+    }
+    #[test] fn huffman_bf64_round_trip_all_bytes_and_sizes() {
+        use marbhttp_header_secure::huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let (mut enc, mut dec) = (Vec::new(), Vec::new());
+        huffman_encode(&all_bytes, &mut enc);
+        assert_eq!(enc.len(), huffman_encoded_len(&all_bytes));
+        huffman_decode(&enc, &mut dec, 1024).unwrap();
+        assert_eq!(dec, all_bytes);
+        for len in [0usize, 1, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64, 127, 255, 512] {
+            let input: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            enc.clear(); dec.clear();
+            huffman_encode(&input, &mut enc);
+            assert_eq!(enc.len(), huffman_encoded_len(&input));
+            huffman_decode(&enc, &mut dec, len + 16).unwrap();
+            assert_eq!(dec, input);
+        }
+    }
+    #[test] fn huffman_heap_spill_provenance_and_late_slow_resume() {
+        use marbhttp_header_secure::{binary_http::FieldBlock, huffman::{huffman_decode, huffman_encode_into_slice, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE, HUFF_FLAG_HAS_OWS, HUFF_FLAG_HAS_UNDERSCORE, HUFF_FLAG_LOWER_TCHAR}};
+        let mut fb = FieldBlock::new();
+        let long_val = vec![b'v'; 600];
+        let mut enc = vec![0u8; 1024];
+        let elen = huffman_encode_into_slice(&long_val, &mut enc).unwrap();
+        let mut wire = Vec::new(); wire.push(0x80 | 0x7f);
+        let mut rem = elen - 0x7f; while rem >= 128 { wire.push(((rem & 0x7f) as u8) | 0x80); rem >>= 7; } wire.push(rem as u8);
+        wire.extend_from_slice(&enc[..elen]);
+        let (sp, consumed, fl) = fb.decode_string_with_flags::<7, 0x80>(&wire, 2048).unwrap();
+        assert_eq!((consumed, sp.as_slice(fb.buffer())), (wire.len(), long_val.as_slice()));
+        assert!(fl & HUFF_FLAG_CLEAN_VALUE != 0 && fl & HUFF_FLAG_CLEAN_NAME != 0 && fl & HUFF_FLAG_CLEAN_PCHAR != 0 && fl & HUFF_FLAG_LOWER_TCHAR != 0 && fl & (HUFF_FLAG_HAS_OWS | HUFF_FLAG_HAS_UNDERSCORE) == 0);
+        let mut late = vec![b'x'; 620]; late.extend_from_slice(b"~end");
+        let mut enc2 = vec![0u8; 2048];
+        let elen2 = huffman_encode_into_slice(&late, &mut enc2).unwrap();
+        let mut out = Vec::new();
+        huffman_decode(&enc2[..elen2], &mut out, 1024).unwrap();
+        assert_eq!(out, late);
+    }
+    #[test] fn huffman_large_and_tight_limit_decode_edge_cases() {
+        use marbhttp_header_secure::huffman::{huffman_decode, huffman_encode, HuffmanError};
+        let mut large = Vec::new();
+        for i in 0..40 { large.extend_from_slice(b"https://api.example.com/v2/items/0123456789abcdef?page="); large.push(b'0' + (i % 10)); large.push(b'\n'); }
+        let (mut encoded, mut out, mut tight) = (Vec::new(), Vec::from(&b"PREFIX:"[..]), Vec::from(&b"PREFIX:"[..]));
+        huffman_encode(&large, &mut encoded);
+        let (exact_lim, tight_lim) = (out.len() + large.len(), tight.len() + large.len() - 1);
+        huffman_decode(&encoded, &mut out, exact_lim).unwrap();
+        assert_eq!((&out[7..], huffman_decode(&encoded, &mut tight, tight_lim), tight.as_slice()), (large.as_slice(), Err(HuffmanError::OutputTooLarge), b"PREFIX:".as_slice()));
+        let (med, mut med_enc, mut med_out, mut rare, mut rare_enc, mut rare_out) = (&large[..412], Vec::new(), Vec::new(), large.clone(), Vec::new(), Vec::new());
+        huffman_encode(med, &mut med_enc); huffman_decode(&med_enc, &mut med_out, med.len()).unwrap(); assert_eq!(med_out, med);
+        med_out.clear(); assert_eq!((huffman_decode(&med_enc, &mut med_out, med.len() - 1), med_out.is_empty()), (Err(HuffmanError::OutputTooLarge), true));
+        (rare[100], rare[700], rare[1500]) = (0x00, 0xff, 0x01);
+        huffman_encode(&rare, &mut rare_enc); huffman_decode(&rare_enc, &mut rare_out, rare.len()).unwrap(); assert_eq!(rare_out, rare);
+        let (mut bad_enc, mut atomic) = (encoded.clone(), Vec::from(&b"KEEP"[..])); bad_enc.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(huffman_decode(&bad_enc, &mut atomic, large.len() + 64).is_err() && atomic == b"KEEP");
+    }
+    #[test] fn wave26a1_header_map_bounded_compaction_under_churn_and_inline_parts_debug() {
+        use marbhttp_header_secure::{binary_http::FieldBlock, Entry};
+        let mut map = HeaderMap::new();
+        map.insert(KnownHeader::Host, b"churn.example.com").unwrap();
+        map.insert("X-Keep", b"stable-value").unwrap();
+        let big_val = [b'a'; 128];
+        for i in 0..2000usize {
+            map.insert("X-Churn-Custom", big_val).unwrap();
+            map.insert(KnownHeader::UserAgent, big_val).unwrap();
+            if i % 3 == 0 && let Entry::Occupied(mut o) = map.entry("x-churn-custom") {
+                o.insert(b"short").unwrap();
+            }
+            if i % 5 == 0 { assert!(map.remove("X-Churn-Custom")); }
+        }
+        assert_eq!(map.get(KnownHeader::Host), Some(b"churn.example.com".as_slice()));
+        assert_eq!(map.get("x-keep"), Some(b"stable-value".as_slice()));
+        assert_eq!(map.get(KnownHeader::UserAgent), Some(big_val.as_slice()));
+        let (cfg, mut out_map, mut out_slice) = (SecureConfig::new(), Vec::new(), Vec::new());
+        encode_http1_request_head_map(b"GET", b"/", &map, &cfg, &mut out_map).unwrap();
+        encode_http1_request_head(b"GET", b"/", &map.iter().collect::<Vec<_>>(), &cfg, &mut out_slice).unwrap();
+        assert_eq!(out_map, out_slice);
+
+        // FieldBlockInlineParts implements Debug
+        let mut fb = FieldBlock::new();
+        let parts = fb.inline_parts_mut().unwrap();
+        assert!(!format!("{parts:?}").is_empty());
+    }
 }

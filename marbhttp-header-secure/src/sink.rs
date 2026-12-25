@@ -3,7 +3,7 @@
 use crate::{codec, compact_items};
 
 compact_items! {
-    #[doc = "Error returned when a fixed-capacity [`ByteSink`] cannot accommodate more bytes."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SinkOverflow;
+    #[doc = "Error returned when a fixed-capacity [`ByteSink`] cannot accommodate more bytes."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct SinkOverflow;
     /// Zero-cost byte output sink supporting both stack slices ([`SliceSink`]) and growable buffers (`Vec<u8>`).
     pub trait ByteSink {
         #[doc = "Appends a single byte, returning [`SinkOverflow`] if capacity is exhausted."] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow>;

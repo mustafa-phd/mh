@@ -118,4 +118,186 @@ compact_items! {
         let (buf, reg, _, _, _) = pack(&[(b"content-length", b"0")]); let mut rout = [0u8; 128]; let mut rsink = SliceSink::new(&mut rout);
         assert_eq!((write_http1_response(204, &reg, &buf, &mut rsink), rsink.is_empty()), (Err(BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody)), true));
     }
+    #[test] fn content_disposition_rfc6266_and_rfc8187() {
+        use marbhttp_header_secure::content_disposition::{parse_content_disposition, ContentDisposition, DispositionError, DispositionType, ExtValue};
+        let cd = parse_content_disposition(b"attachment; filename=\"a \\\"quoted\\\" \\\\file.txt\"; filename*=UTF-8'en'hello%20%E2%82%AC%F0%9F%9A%80.txt").unwrap();
+        assert_eq!((cd.kind, cd.filename_quoted, cd.filename), (DispositionType::Attachment, true, Some(b"a \\\"quoted\\\" \\\\file.txt".as_slice())));
+        let mut unesc_buf = [0u8; 64]; let mut unesc = SliceSink::new(&mut unesc_buf);
+        assert_eq!((cd.unescape_filename(&mut unesc).unwrap().unwrap(), unesc.as_slice()), (20, b"a \"quoted\" \\file.txt".as_slice()));
+        let ext = cd.filename_ext.unwrap();
+        assert_eq!((ext.charset, ext.language), (b"UTF-8".as_slice(), Some(b"en".as_slice())));
+        let mut dec_buf = [0u8; 64]; let mut decoded = SliceSink::new(&mut dec_buf);
+        ext.decode(&mut decoded).unwrap();
+        assert_eq!(decoded.as_slice(), "hello €🚀.txt".as_bytes());
+        let fd = parse_content_disposition(b"form-data; name=avatar; filename=pic.png").unwrap();
+        assert_eq!((fd.kind, fd.name, fd.filename, fd.filename_quoted), (DispositionType::FormData, Some(b"avatar".as_slice()), Some(b"pic.png".as_slice()), false));
+        assert_eq!(parse_content_disposition(b"signal; custom=1").unwrap().kind, DispositionType::Other(b"signal"));
+        let mut enc_buf = [0u8; 128]; let mut enc = SliceSink::new(&mut enc_buf);
+        fd.encode(&mut enc).unwrap();
+        assert_eq!(enc.as_slice(), b"form-data; name=\"avatar\"; filename=\"pic.png\"");
+        let reparsed = ContentDisposition::parse(enc.as_slice()).unwrap();
+        assert_eq!((reparsed.name, reparsed.filename), (Some(b"avatar".as_slice()), Some(b"pic.png".as_slice())));
+        let mut small = [0u8; 10]; let mut sink = SliceSink::new(&mut small); sink.try_extend_from_slice(b"PRE:").unwrap();
+        assert_eq!((fd.encode(&mut sink), sink.as_slice()), (Err(DispositionError::BufferTooSmall), b"PRE:".as_slice()));
+        assert_eq!((parse_content_disposition(b""), parse_content_disposition(b"attachment; filename=a; filename=b"), parse_content_disposition(b"attachment; filename*=\"UTF-8''a\""), parse_content_disposition(b"attachment; filename*=UTF-8''%GG")), (Err(DispositionError::Empty), Err(DispositionError::DuplicateParameter), Err(DispositionError::InvalidExtValue), Err(DispositionError::InvalidPercentEncoding)));
+        let bad_utf8 = parse_content_disposition(b"attachment; filename*=UTF-8''%C0%AF").unwrap();
+        let mut sink_arr = [0u8; 64]; let mut sink_buf = SliceSink::new(&mut sink_arr);
+        assert_eq!((bad_utf8.filename_ext.unwrap().decode(&mut sink_buf), sink_buf.as_slice().is_empty()), (Err(DispositionError::InvalidUtf8), true));
+        assert_eq!(parse_content_disposition(b"attachment; filename*=UTF-8''a%0Db"), Err(DispositionError::ControlChar));
+        let raw_ctl_ext = ExtValue { charset: b"UTF-8", language: None, value: b"a%0Db" };
+        assert_eq!((raw_ctl_ext.decode(&mut sink_buf), sink_buf.as_slice().is_empty()), (Err(DispositionError::ControlChar), true));
+    }
+    #[test] fn forwarded_and_verify_http1_and_sfv_many_params() {
+        use marbhttp_header_secure::{binary_http::verify_http1_request_head, sfv::ParamEntry, SecureConfig};
+        let elems: Vec<_> = parse_forwarded(b"for=192.0.2.60;proto=https;by=\"_gazonk\";ext=\"quoted\\\"val\";host=example.com").collect::<Result<_, _>>().unwrap();
+        assert_eq!((elems.len(), elems[0].for_node.unwrap().id), (1, NodeId::Ipv4(b"192.0.2.60")));
+        let req = b"GET /items?a=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent: marbhttp/1.0\r\nAccept: */*\r\n\r\n";
+        let outcome = verify_http1_request_head(req, &SecureConfig::default()).unwrap();
+        assert_eq!((outcome.consumed, outcome.header_count), (req.len(), 3));
+        let mut owned_keys: Vec<String> = (0..40).map(|i| format!("k{i:02}")).collect(); owned_keys.push("k05".to_string());
+        let params: Vec<ParamEntry<'_>> = owned_keys.iter().enumerate().map(|(i, k)| (k.as_bytes(), BareItem::Integer(i as i64))).collect();
+        let mut out_buf = [0u8; 512]; let mut out = SliceSink::new(&mut out_buf);
+        encode_item(BareItem::Token(b"tok"), &params, &mut out).unwrap();
+        let s = core::str::from_utf8(out.as_slice()).unwrap();
+        assert!(s.contains(";k05=40") && !s.contains(";k05=5;"));
+    }
+    #[test] fn wave24a_content_disposition_ctl_lang_and_raw_helpers() {
+        use marbhttp_header_secure::content_disposition::{_parse_disposition_raw, _parse_ext_value, ContentDisposition, DispositionError};
+        assert_eq!(ContentDisposition::parse(b"attachment; filename*=UTF-8''a%20b\x01"), Err(DispositionError::ControlChar));
+        assert_eq!(ContentDisposition::parse(b"attachment; filename*=UTF-8'-en'a"), Err(DispositionError::InvalidExtValue));
+        assert_eq!(ContentDisposition::parse(b"attachment; filename*=UTF-8'en-'a"), Err(DispositionError::InvalidExtValue));
+        assert!(ContentDisposition::parse(b"attachment; filename*=UTF-8'en-US'a%20b.txt").is_ok());
+        let ext = _parse_ext_value(b"UTF-8'en'hello%20world").unwrap();
+        assert_eq!((ext.charset, ext.language, ext.value), (b"UTF-8".as_slice(), Some(b"en".as_slice()), b"hello%20world".as_slice()));
+        let (kind, name, filename, quoted, filename_ext) = _parse_disposition_raw(b"form-data; name=\"File\"; filename=\"A.txt\"; filename*=UTF-8''B.txt").unwrap();
+        assert_eq!((kind, name, filename, quoted, filename_ext), (b"form-data".as_slice(), Some(b"File".as_slice()), Some(b"A.txt".as_slice()), true, Some(b"UTF-8''B.txt".as_slice())));
+    }
+    #[test] fn wave24a_priority_merge_transactional() {
+        use marbhttp_header_secure::ExtensiblePriority;
+        let mut p = ExtensiblePriority::parse(b"u=1, i").unwrap();
+        assert_eq!(p.merge(b"u=5"), Some(()));
+        assert_eq!((p.urgency, p.incremental), (5, true));
+        assert_eq!(p.merge(b"u=2, bad=\"unterminated"), None);
+        assert_eq!((p.urgency, p.incremental), (5, true));
+    }
+    #[test] fn wave24a_binary_http_outbound_options_star_and_multi_cookie_rollback() {
+        use marbhttp_header_secure::{binary_http::{validate_outbound_request, validate_outbound_response, validate_outbound_trailers, validate_request_ex, ValidationProvenance}, SecureConfig};
+        let cfg = SecureConfig::default();
+        assert_eq!(validate_outbound_request(b"GET", Some(b"https"), Some(b"example.com"), Some(b"/ok"), [(b"accept".as_slice(), b"*/*".as_slice())], &cfg), Ok(None));
+        assert_eq!(validate_outbound_request(b"GET", Some(b"https"), Some(b"example.com"), Some(b"/ok"), [(b"connection".as_slice(), b"keep-alive".as_slice())], &cfg), Err(BinaryHttpError::ForbiddenHeader));
+        assert_eq!(validate_outbound_response(200, [(b"content-length".as_slice(), b"42".as_slice())], &cfg), Ok(Some(42)));
+        assert_eq!(validate_outbound_response(204, [(b"content-length".as_slice(), b"0".as_slice())], &cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody)));
+        assert_eq!(validate_outbound_trailers([(b"x-checksum".as_slice(), b"abc".as_slice())], &cfg), Ok(()));
+        assert_eq!(validate_outbound_trailers([(b"content-length".as_slice(), b"5".as_slice())], &cfg), Err(BinaryHttpError::ForbiddenHeader));
+        let mut buf = Vec::new();
+        let mut push_hdr = |k: &[u8], v: &[u8]| { let no = buf.len() as u32; buf.extend_from_slice(k); let vo = buf.len() as u32; buf.extend_from_slice(v); Header { name: Span { off: no, len: k.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } } };
+        let hs = [push_hdr(b":method", b"OPTIONS"), push_hdr(b":scheme", b"https"), push_hdr(b":path", b"*")];
+        let req_host_cfg = SecureConfig::new().with_require_authority_or_host(true);
+        assert_eq!(validate_request_ex::<false, true, false>(&hs, &buf, ValidationProvenance::default(), &req_host_cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MissingHost)));
+        assert!(validate_request_ex::<false, true, true>(&hs, &buf, ValidationProvenance::default(), &req_host_cfg).is_ok());
+        let mut hbuf = Vec::new();
+        let mut add = |s: &[u8]| { let off = hbuf.len() as u32; hbuf.extend_from_slice(s); Span { off, len: s.len() as u32 } };
+        let (m, a, p) = (add(b"GET"), add(b"example.com"), add(b"/"));
+        let reg = [Header { name: add(b"cookie"), value: add(b"a=1") }, Header { name: add(b"x-id"), value: add(b"9") }, Header { name: add(b"cookie"), value: add(b"b=2") }];
+        let mut out = [0u8; 128]; let mut sink = SliceSink::new(&mut out);
+        write_http1_request(m, Some(a), Some(p), None, &reg, &hbuf, &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b"GET / HTTP/1.1\r\nhost: example.com\r\nx-id: 9\r\ncookie: a=1; b=2\r\n\r\n");
+        let mut tiny = [0u8; 12]; let mut tsink = SliceSink::new(&mut tiny);
+        assert_eq!((write_http1_request(m, Some(a), Some(p), None, &reg, &hbuf, &mut tsink), tsink.as_slice().is_empty()), (Err(BinaryHttpError::BufferTooSmall), true));
+    }
+    #[test] fn content_disposition_raw_and_ext_reject_percent_decoded_ctls() {
+        use marbhttp_header_secure::content_disposition::{_parse_disposition_raw, _parse_ext_value, parse_content_disposition, DispositionError};
+        for bad_ext in [b"UTF-8''a%00b.txt".as_slice(), b"UTF-8''a%0Db.txt", b"UTF-8''a%0db.txt", b"UTF-8''a%0Ab.txt", b"UTF-8''a%0ab.txt", b"UTF-8''a%01b.txt", b"UTF-8''a%1Fb.txt", b"UTF-8''a%7Fb.txt"] {
+            assert_eq!(_parse_ext_value(bad_ext), Err(DispositionError::ControlChar));
+            let mut hdr = Vec::from(b"attachment; filename*=".as_slice()); hdr.extend_from_slice(bad_ext);
+            assert_eq!((_parse_disposition_raw(&hdr), parse_content_disposition(&hdr)), (Err(DispositionError::ControlChar), Err(DispositionError::ControlChar)));
+        }
+    }
+    #[test] fn sfv_keyed_hash_linear_scaling_on_fnv1a_collisions() {
+        use marbhttp_header_secure::sfv::ParamEntry;
+        let fnv1a_folded = |k: &[u8]| -> usize { let mut h = 0xcbf2_9ce4_8422_2325u64; for &b in k { h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3); } (h ^ (h >> 32)) as usize };
+        let (mut keys, mut n) = (Vec::with_capacity(256), 0u64);
+        while keys.len() < 256 { let candidate = format!("k{n:x}"); if (fnv1a_folded(candidate.as_bytes()) & 511) == 0 { keys.push(candidate); } n += 1; }
+        let mut params: Vec<ParamEntry<'_>> = keys.iter().enumerate().map(|(i, k)| (k.as_bytes(), BareItem::Integer(i as i64))).collect();
+        params.push((keys[10].as_bytes(), BareItem::Integer(999_999)));
+        let mut out_arr = vec![0u8; 8192]; let mut sink = SliceSink::new(&mut out_arr);
+        encode_item(BareItem::Token(b"tok"), &params, &mut sink).unwrap();
+        let encoded = core::str::from_utf8(sink.as_slice()).unwrap();
+        assert!(encoded.contains(&format!(";{}=999999", keys[10])) && !encoded.contains(&format!(";{}=10;", keys[10])) && encoded.bytes().filter(|&b| b == b';').count() == 256);
+    }
+    #[cfg(feature = "alloc")] #[test] fn sfv_swar_rejects_htab() {
+        for bad in [b"\t42".as_slice(), b"42\t", b"\"\t\"", b"1;\tk=1", b"1;k=\t1", b"1;k=1\t"] { assert!(parse_item(bad).is_err(), "sfv_item={bad:?}"); }
+        for bad in [b"\t1, 2".as_slice(), b"1, 2\t", b"(1\t2)", b"(\t1)", b"(1\t)"] { assert!(parse_list(bad).any(|r| r.is_err()), "sfv_list={bad:?}"); }
+        for bad in [b"\t".as_slice(), b"\tu=1", b"u=1\t", b"a=(1\t2)", b"u=1;\ti"] { assert!(parse_dict(bad).any(|r| r.is_err()), "sfv_dict={bad:?}"); }
+        assert_eq!(encode_item(BareItem::String(b"a\tb"), &[], &mut Vec::new()), Err(SfvError::InvalidValue));
+    }
+    #[cfg(feature = "alloc")] #[test] fn sfv_swar_simd_boundaries_and_round_trip() {
+        use marbhttp_header_secure::sfv::{encode_dict, encode_list};
+        let raw_bytes: Vec<u8> = (0..48u8).collect(); const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for n in 0..=48 {
+            let mut b64 = Vec::new();
+            for chunk in raw_bytes[..n].chunks(3) {
+                let (b0, b1, b2) = (chunk[0] as usize, *chunk.get(1).unwrap_or(&0) as usize, *chunk.get(2).unwrap_or(&0) as usize);
+                b64.extend_from_slice(&[B64[b0 >> 2], B64[((b0 & 3) << 4) | (b1 >> 4)], if chunk.len() > 1 { B64[((b1 & 0x0f) << 2) | (b2 >> 6)] } else { b'=' }, if chunk.len() > 2 { B64[b2 & 0x3f] } else { b'=' }]);
+            }
+            let wire = [b":".as_slice(), &b64, b":"].concat(); assert_eq!(parse_item(&wire).unwrap().bare, BareItem::ByteSequence(&b64));
+            for pos in 0..b64.iter().take_while(|&&c| c != b'=').count() { let mut bad = wire.clone(); bad[1 + pos] = b'!'; assert!(parse_item(&bad).is_err(), "n={n} pos={pos}"); }
+        }
+        assert!(parse_item(b":AB==:").is_err() && parse_item(b":AAB=:").is_err() && parse_item(b":AA=A:").is_err());
+        for esc_pos in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32] {
+            let mut plain = vec![b'a'; esc_pos]; plain.push(b'"'); plain.extend_from_slice(b"mid\\tail_0123456789abcdef");
+            let (mut encoded, mut unescaped, mut raw_enc) = (Vec::new(), Vec::new(), Vec::new());
+            encode_item(BareItem::String(&plain), &[], &mut encoded).unwrap();
+            let BareItem::String(raw) = parse_item(&encoded).unwrap().bare else { panic!("expected string") };
+            unescape_string(raw, &mut unescaped).unwrap(); encode_item(BareItem::RawString(raw), &[], &mut raw_enc).unwrap();
+            assert_eq!((unescaped, raw_enc), (plain, encoded));
+        }
+        let (mut dict_wire, mut list_wire) = (Vec::new(), Vec::new());
+        encode_dict(&[(b"long_key_0123456789-._*", BareItem::Token(b"tok/0123456789:abcdef-xyz"), &[(b"p_0123456789", BareItem::Integer(42))]), (b"b64_key", BareItem::ByteSequence(b"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU2Nzg5+w=="), &[]), (b"disp", BareItem::DisplayString(b"hello%20%c3%a9"), &[])], &mut dict_wire).unwrap();
+        let entries: Vec<_> = parse_dict(&dict_wire).map(Result::unwrap).collect();
+        encode_list(&[(BareItem::String(b"alpha\"beta\\gamma_0123456789"), &[]), (BareItem::Boolean(true), &[])], &mut list_wire).unwrap();
+        assert!(entries.len() == 3 && entries[0].0 == b"long_key_0123456789-._*" && matches!(entries[1].1, ListMember::Item(it) if it.bare == BareItem::ByteSequence(b"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU2Nzg5+w==")) && parse_list(&list_wire).map(Result::unwrap).count() == 2);
+    }
+    #[cfg(feature = "alloc")] #[test] fn binary_http_write_http1_swar_and_multi_cookie_round_trip() {
+        use marbhttp_header_secure::{binary_http::verify_http1_request_head, SecureConfig};
+        let sp = |buf: &mut Vec<u8>, s: &[u8]| { let off = buf.len() as u32; buf.extend_from_slice(s); Span { off, len: s.len() as u32 } };
+        let mut buf = Vec::new();
+        let (m, auth, path, host_val) = (sp(&mut buf, b"POST"), sp(&mut buf, b"api.example.com:443"), sp(&mut buf, b"/v1/orders?limit=25"), sp(&mut buf, b"API.EXAMPLE.COM:443"));
+        let hdrs = vec![Header { name: sp(&mut buf, b"host"), value: host_val }, Header { name: sp(&mut buf, b"cookie"), value: sp(&mut buf, b"sid=abc123") }, Header { name: sp(&mut buf, b"content-type"), value: sp(&mut buf, b"application/json") }, Header { name: sp(&mut buf, b"cookie"), value: sp(&mut buf, b"theme=dark") }, Header { name: sp(&mut buf, b"cookie"), value: sp(&mut buf, b"lang=en-US") }, Header { name: sp(&mut buf, b"te"), value: sp(&mut buf, b"trailers") }];
+        let (mut wire_vec, mut raw_slice, cfg) = (Vec::new(), [0u8; 512], SecureConfig::default());
+        write_http1_request(m, Some(auth), Some(path), Some(host_val), &hdrs, &buf, &mut wire_vec).unwrap();
+        let mut slice_sink = SliceSink::new(&mut raw_slice); write_http1_request(m, Some(auth), Some(path), Some(host_val), &hdrs, &buf, &mut slice_sink).unwrap();
+        assert!(wire_vec.as_slice() == slice_sink.into_written() && wire_vec.windows(b"cookie: sid=abc123; theme=dark; lang=en-US\r\n".len()).any(|w| w == b"cookie: sid=abc123; theme=dark; lang=en-US\r\n") && verify_http1_request_head(&wire_vec, &cfg).is_ok());
+        let (mut lbuf, big_val, mut big_wire) = (Vec::new(), vec![b'x'; 300], Vec::new());
+        let (lm, lauth, lpath) = (sp(&mut lbuf, b"GET"), sp(&mut lbuf, b"example.com"), sp(&mut lbuf, b"/big"));
+        let lhdrs = vec![Header { name: sp(&mut lbuf, b"cookie"), value: sp(&mut lbuf, &big_val) }, Header { name: sp(&mut lbuf, b"cookie"), value: sp(&mut lbuf, &big_val) }];
+        write_http1_request(lm, Some(lauth), Some(lpath), None, &lhdrs, &lbuf, &mut big_wire).unwrap(); assert!(verify_http1_request_head(&big_wire, &cfg).is_ok());
+        for forbidden in [b"connection".as_slice(), b"upgrade", b"keep-alive", b"proxy-connection", b"transfer-encoding"] { let mut fbuf = Vec::new(); let (fm, fa, fp) = (sp(&mut fbuf, b"GET"), sp(&mut fbuf, b"example.com"), sp(&mut fbuf, b"/")); let fh = [Header { name: sp(&mut fbuf, forbidden), value: sp(&mut fbuf, b"close") }]; assert_eq!(write_http1_request(fm, Some(fa), Some(fp), None, &fh, &fbuf, &mut Vec::new()), Err(BinaryHttpError::ForbiddenHeader)); }
+        let mut mbuf = Vec::new(); let (mm, ma, mp, mh_val) = (sp(&mut mbuf, b"GET"), sp(&mut mbuf, b"a.example.com"), sp(&mut mbuf, b"/"), sp(&mut mbuf, b"b.example.com"));
+        let mhdrs = [Header { name: sp(&mut mbuf, b"host"), value: mh_val }];
+        assert_eq!(write_http1_request(mm, Some(ma), Some(mp), Some(mh_val), &mhdrs, &mbuf, &mut Vec::new()), Err(BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch)));
+        let (mut rbuf, mut out) = (Vec::new(), Vec::new()); let cl = [Header { name: sp(&mut rbuf, b"content-length"), value: sp(&mut rbuf, b"10") }];
+        assert_eq!(write_http1_response(204, &cl, &rbuf, &mut out), Err(BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody)));
+        write_http1_response(200, &cl, &rbuf, &mut out).unwrap(); assert_eq!(out, b"HTTP/1.1 200 \r\ncontent-length: 10\r\n\r\n");
+    }
+    #[test] fn wave26a1_sfv_1_to_3_param_dedup_swar_display_string_and_quoted_unescape() {
+        // 1, 2, 3 params inline dedup fast paths
+        assert_eq!(enc_with(64, |s| encode_params(&[(b"a", BareItem::Integer(1))], s)).as_slice(), b";a=1");
+        assert_eq!(enc_with(64, |s| encode_params(&[(b"a", BareItem::Integer(1)), (b"a", BareItem::Integer(2))], s)).as_slice(), b";a=2");
+        assert_eq!(enc_with(64, |s| encode_params(&[(b"a", BareItem::Integer(1)), (b"b", BareItem::Integer(2)), (b"a", BareItem::Integer(3))], s)).as_slice(), b";a=3;b=2");
+        assert_eq!(enc_with(64, |s| encode_params(&[(b"a", BareItem::Integer(1)), (b"b", BareItem::Integer(2)), (b"b", BareItem::Boolean(true))], s)).as_slice(), b";a=1;b");
+        assert_eq!(enc_with(64, |s| encode_params(&[(b"a", BareItem::Integer(1)), (b"a", BareItem::Integer(2)), (b"a", BareItem::Integer(3))], s)).as_slice(), b";a=3");
+        // Parsed 2-param & 3-param dedup fast path
+        let p3 = parse_item(b"tok;a=1;b=2;a=3").unwrap();
+        assert_eq!(enc_with(64, |s| p3.encode_parsed(s)).as_slice(), b"tok;a=3;b=2");
+        // Long SWAR display string (>= 16B clean and with %xx)
+        let long_disp = b"abcdefghijklmno0123456789%20caf%c3%a9_0123456789abcdef";
+        let wire = [b"%\"".as_slice(), long_disp, b"\""].concat();
+        assert_eq!(enc_with(128, |s| parse_item(&wire).unwrap().encode_parsed(s)).as_slice(), wire.as_slice());
+        assert_eq!(BareItem::DisplayString(b"0123456789abcdef\x01tail").encode(&mut SliceSink::new(&mut [0u8; 64])), Err(SfvError::InvalidValue));
+        // SWAR quoted-pair unescaping across 8-byte boundaries
+        let long_quoted = br#"0123456789abcdef\"middle-0123456789abcdef\\tail-0123456789"#;
+        assert_eq!(enc_with(128, |s| auth_unescape_quoted(long_quoted, s)).as_slice(), b"0123456789abcdef\"middle-0123456789abcdef\\tail-0123456789");
+        assert_eq!(enc_with(128, |s| fwd_unescape_quoted(long_quoted, s)).as_slice(), b"0123456789abcdef\"middle-0123456789abcdef\\tail-0123456789");
+    }
 }
