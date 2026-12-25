@@ -1,5 +1,8 @@
 /target/
 /marbhttp-header/fuzz/target/
+/marbhttp-header/fuzz/corpus/
+/marbhttp-header/fuzz/artifacts/
+/marbhttp-header/fuzz/coverage/
 **/__pycache__/
 *.py[cod]
 **/*.rs.bk

@@ -42,7 +42,7 @@ cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-he
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features --doc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features --doc -p marbhttp-h2 -p marbhttp-h3
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-scalar
 RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v2
 RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v3
@@ -58,7 +58,7 @@ cargo clippy --no-deps --workspace --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
-cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
+cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```
 
 Optional official upstream corpora verification (downloads pinned `http2jp/hpack-test-case`, `httpwg/structured-field-tests`, WPT `urltestdata.json`, `qpackers/qifs`, `narfindustries/http-garden`, `nodejs/llhttp`, WPT `eventsource`, and `kazu-yamamoto/h3spec` into a local cache without dirtying the git tree):

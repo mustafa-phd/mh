@@ -12,7 +12,7 @@ and Extended CONNECT (RFC 8441) codec integrated with `marbhttp-header` and
   `encode_frame`, `encode_settings`, `SettingsIter`, `CLIENT_PREFACE`).
 - **`hpack` & `huffman`**: O(1) indexed HPACK encoder (`HpackEncoder`,
   `IndexingMode`), flat-arena `HeaderBlockScratch` decoder (`HpackDecoder`),
-  and 12-bit 2-symbol static Huffman codec (`huffman_encode` / `huffman_decode`).
+  and 13-bit 2-symbol static Huffman codec (`huffman_encode` / `huffman_decode`).
 - **`validate`**: Strict `marbhttp-header-secure`-aligned HTTP/2 request,
   response, and trailer validation (`validate_h2_request`, `validate_h2_response`,
   `validate_h2_trailers`) and HTTP/1.1 wire translation (`write_http1`,

@@ -1,8 +1,12 @@
 # marbhttp-body-secure
 
-Secure body decoder for marbhttp-header ONLY. Zero runtime
+Secure HTTP/1.1 body decoder and encoder. Zero runtime
 dependencies beyond `marbhttp-body` and `marbhttp-header-secure`,
-MSRV 1.89, `no_std` when the `std` feature is off.
+MSRV 1.89, `#![forbid(unsafe_code)]`, and `no_std` (alloc-free when both
+`std` and `alloc` features are off; `alloc` enables `CollectedBody`,
+`collect_secure_body_bounded`, and `SecureSseEventDecoder`; `std` enables
+`SecureBodyReader`, `SecureBodyWriter`, `SecureMultipartReader`, and
+`SecureMultipartField`).
 
 ## Quickstart
 
@@ -84,9 +88,10 @@ models).
   `Incomplete { consumed }`). `SecureBodyError` and `SecureBodyConfig` are
   `#[non_exhaustive]`.
 - `SecureBodyConfig::new().with_*()`: `const fn` fluent builders
-  (`with_max_body`, `with_max_extension`, `with_strict_crlf`,
-  `with_strict_no_underscores`, `with_max_trailers`,
-  `with_max_trailer_line`, `with_max_trailer_name`, `with_allow_te_list`)
+  (`with_max_body`, `with_max_extension`, `with_max_total_ext_bytes`,
+  `with_strict_crlf`, `with_strict_no_underscores`, `with_max_trailers`,
+  `with_max_trailer_line`, `with_max_total_trailer_bytes`,
+  `with_max_trailer_name`, `with_allow_te_list`)
   alongside existing public fields and `Default`.
 - `SecureTrailerIter::new(raw, config)` and `validate_trailers(raw, config)`:
   the shared SWAR-accelerated secure trailer iterator and validator. Per line: 8-byte SWAR scan for CRLF, colon,
@@ -123,16 +128,17 @@ models).
   - `SecureBodyEncoder` (`BodyEncoder`), `SecureChunkedEncoder` (`ChunkedEncoder`),
     `SecureEncodePolicy`, and O(1) `TrailerAllowlist` (`parse_trailer_header`,
     `SecureAllowlistConfig`, `validate_trailers_with_allowlist`).
-  - `std`-gated `SecureBodyReader` / `SecureBodyWriter` (`BodyReader` / `BodyWriter`
-    aliases backed by `SecureBodyDecoder` / `SecureEncodePolicy`).
-  - `alloc`-gated `CollectedBody` and `collect_secure_body_bounded`.
+  - `std`-gated `SecureBodyReader` / `SecureBodyWriter` (aliases of
+    `BodyReader<R, SecureBodyConfig, BUF>` / `BodyWriter<W, SecureEncodePolicy>`).
+  - `alloc`-gated `CollectedBody`, `collect_secure_body_bounded`, and `SecureSseEventDecoder`.
 
 ## Defaults (`SecureBodyConfig`)
 
 `max_body` 16 MiB, `max_extension` 1024, `max_total_ext_bytes` 16 KiB,
 `strict_crlf` true, `strict_no_underscores` true, `max_trailers` 64,
 `max_trailer_line` 8192 (excluding line terminator), `max_total_trailer_bytes`
-16 KiB, `max_trailer_name` 256 (mirroring secure head `max_name`). Nothing is unlimited.
+16 KiB, `max_trailer_name` 256 (mirroring secure head `max_name`),
+`allow_te_list` false. Nothing is unlimited.
 
 ## Eager & Streaming Decoding
 

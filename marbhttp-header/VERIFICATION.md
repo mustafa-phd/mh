@@ -10,11 +10,11 @@ an AddressSanitizer error, a Miri UB error, or a test failure.
 | Crate | `no_std` (`--no-default-features`) | `clippy -D warnings` | `rustdoc` (`--doc` & `-D warnings`) | Miri (scalar/safe) | Differential / Fuzz / Bench |
 |---|---|---|---|---|---|
 | `marbhttp-header` | `check` + `test` | `--no-deps --all-targets` | `--doc` + `cargo doc` | Scalar/SWAR unit & integration filters below | `difffuzz`, `sec_diff`, `competitors`, `allbench` |
-| `marbhttp-header-secure` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo miri test -p marbhttp-header-secure`) | `sec_diff`, `competitors`, `allbench` |
-| `marbhttp-body` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo miri test -p marbhttp-body`) | `bodybench`, `competitors` |
-| `marbhttp-body-secure` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo miri test -p marbhttp-body-secure`) | `bodybench`, `competitors` |
-| `marbhttp-h2` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo miri test -p marbhttp-h2`) | `h2bench` |
-| `marbhttp-h3` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo miri test -p marbhttp-h3`) | `h3bench` |
+| `marbhttp-header-secure` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo +nightly miri test -p marbhttp-header-secure`) | `sec_diff`, `competitors`, `allbench` |
+| `marbhttp-body` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo +nightly miri test -p marbhttp-body`) | `bodybench`, `competitors` |
+| `marbhttp-body-secure` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo +nightly miri test -p marbhttp-body-secure`) | `bodybench`, `competitors` |
+| `marbhttp-h2` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo +nightly miri test -p marbhttp-h2`) | `h2bench` |
+| `marbhttp-h3` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo +nightly miri test -p marbhttp-h3`) | `h3bench` |
 
 ## Normal tests + differential fuzz + security parity
 
@@ -28,8 +28,8 @@ an AddressSanitizer error, a Miri UB error, or a test failure.
 
 ## AddressSanitizer (native SIMD tiers, tail loads)
 
-- `RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo test --workspace`
-  (debug, nightly, `ASAN_OPTIONS=detect_leaks=0`):
+- `ASAN_OPTIONS=detect_leaks=0 RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo +nightly test --workspace`
+  (debug, nightly):
   0 failed, 0 sanitizer reports across all 6 library crates.
 - `difffuzz` under the same ASan flags: 20000/0, 0 sanitizer reports.
 - Tail coverage: the boundary test parses exact-size (`to_vec()`,
@@ -48,17 +48,18 @@ library crates (`marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure
 `marbhttp-h2`, and `marbhttp-h3`) are `#![forbid(unsafe_code)]` and run their
 full suites under Miri:
 
-- `cargo miri test -p marbhttp-header-secure`
-- `cargo miri test -p marbhttp-header --test suite span_syntax_methods_and_stale_reset`
+- `scripts/miri_verify.sh` (or `scripts/miri_verify.sh --quick` as run by `.githooks/pre-push`)
+- `cargo +nightly miri test -p marbhttp-header-secure`
+- `cargo +nightly miri test -p marbhttp-header --test suite -- span_syntax_methods_and_stale_reset`
   (generic caps, stale reset, syntax methods, and tchar checks)
-- `cargo miri test -p marbhttp-header --test suite span_resume_request_response_and_headers`
+- `cargo +nightly miri test -p marbhttp-header --test suite -- span_resume_request_response_and_headers`
   (resumable request/response parsing, cursor bounds, and headers, scalar path)
-- `cargo miri test -p marbhttp-header --test suite request_response_and_config_matrix`
+- `cargo +nightly miri test -p marbhttp-header --test suite -- request_response_and_config_matrix`
   (strict request + response whitespace and config tests, scalar path)
-- `cargo miri test -p marbhttp-body`
-- `cargo miri test -p marbhttp-body-secure`
-- `cargo miri test -p marbhttp-h2`
-- `cargo miri test -p marbhttp-h3`
+- `cargo +nightly miri test -p marbhttp-body`
+- `cargo +nightly miri test -p marbhttp-body-secure`
+- `cargo +nightly miri test -p marbhttp-h2`
+- `cargo +nightly miri test -p marbhttp-h3`
 
 ## HTTP Garden: not run (no Docker on this machine)
 
@@ -115,15 +116,17 @@ bash bench/competitors_ext/test_llhttp_sha256.sh
 bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 bash bench/competitors_ext/test_h2_h3_competitors.sh
 python3 -B -m unittest bench/competitors_ext/test_merge_report.py
-cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 -- -D warnings
+# Split no_std Clippy so H2/H3 `alloc` does not unify onto alloc-free HTTP/1.x crates
+cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib -- -D warnings
+cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib -- -D warnings
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
-cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
+cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```
 
 - Differential & security parity: `cargo run --release --bin difffuzz -p bench` and `cargo run --release --bin sec_diff -p bench`
 - HTTP/2 & HTTP/3 benchmarks: `cargo run --release --bin h2bench -p bench` and `cargo run --release --bin h3bench -p bench`
-- ASan (nightly): `RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo test -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3` with `ASAN_OPTIONS=detect_leaks=0`
-- Miri (nightly, needs the `rust-src` component): `cargo miri test -p marbhttp-header-secure`, `cargo miri test -p marbhttp-body`, `cargo miri test -p marbhttp-body-secure`, `cargo miri test -p marbhttp-h2`, `cargo miri test -p marbhttp-h3`, and the `marbhttp-header --test suite` filters above.
+- ASan (nightly): `ASAN_OPTIONS=detect_leaks=0 RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo +nightly test -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3`
+- Miri (nightly, needs `miri` and `rust-src` components): `scripts/miri_verify.sh` (or per-crate `cargo +nightly miri test -p marbhttp-header-secure`, `cargo +nightly miri test -p marbhttp-body`, `cargo +nightly miri test -p marbhttp-body-secure`, `cargo +nightly miri test -p marbhttp-h2`, `cargo +nightly miri test -p marbhttp-h3`, and the `marbhttp-header --test suite` filters above).

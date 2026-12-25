@@ -82,7 +82,7 @@ Its checklist, each covered by tests in `marbhttp-header/tests/suite.rs`
   version are default, so a reused `Request` (as benches
   do) never shows the previous success after a failure.
 - Caps: head > 1 MiB is `Invalid` (u32 spans); a 49th
-  header is `Invalid` in syntax (see Secure for TooLarge).
+  header is `TooManyHeaders` in syntax (see Secure for `TooLarge`).
 - Normal does NOT do framing: duplicate CL/TE/Host, CL+TE,
   malformed CL/TE values, Host RFC validity, target forms,
   known-method whitelist, tchar-minus-underscore, strict

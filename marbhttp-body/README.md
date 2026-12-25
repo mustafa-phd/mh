@@ -30,10 +30,10 @@ assert_eq!((trailer.name, trailer.value), (b"X-Digest".as_slice(), b"sha256:ok".
 
 ## Why marbhttp-only
 
-Tight coupling is the point: this crate takes `Request`
-spans (or framing decided from them) plus the original buffer
-and NEVER re-parses headers, never re-searches for CL/TE/Host,
-never copies body bytes unless the caller asks. A
+Tight coupling is the point: this crate takes `marbhttp_header_secure::Header`
+spans (or any `IntoHeaderPair` iterator / `Framing` decided from them) plus
+the original buffer and NEVER re-parses headers, never re-searches for
+CL/TE/Host, never copies body bytes unless the caller asks. A
 parser-agnostic design would pay a header re-scan or a copy on
 every body; the measured coupling gain is reported in the
 workspace bench notes (CL slice is O(1) span math; chunked
@@ -42,12 +42,20 @@ yields).
 
 ## API
 
-- `framing_from_request(buf, req)` / `framing_from_response(buf, resp, method)`:
-  scan parsed spans once. Duplicate CL, CL+TE, duplicate TE, or non-chunked TE is
-  `FramingConflict`; malformed CL is `MalformedContentLength`.
+- `framing_from_request_span_headers(buf, headers, version)` /
+  `framing_from_response_span_headers(buf, headers, version, code, method)` and
+  `framing_from_request_headers(headers, version)` /
+  `framing_from_response_headers(headers, version, code, method)` (plus
+  `framing_from_headers`, `framing_from_span_headers`, and `_with_config`
+  variants): scan parsed spans or header pairs once. Duplicate CL, CL+TE,
+  duplicate TE, or non-chunked TE is `FramingConflict`; malformed CL is
+  `MalformedContentLength`.
 - `BodyDecoder`: unified, stack-allocated streaming decoder across `NoBody`,
-  `ContentLength`, `Chunked`, and `CloseDelimited` (`new`, `from_request`,
-  `from_response`, `step`, `finish_eof`, and config-preserving `reset`).
+  `ContentLength`, `Chunked`, and `CloseDelimited` (`new`,
+  `from_request_span_headers`, `from_response_span_headers`,
+  `from_request_headers`, `from_response_headers`, `from_secure_outcome`,
+  `from_secure_response_outcome`, `step`, `step_with_trailers`, `finish_eof`,
+  `drain`, and config-preserving `reset`).
 - `decode_cl(buf, content_length, config)` (alias `cl_slice`):
   exactly the first `content_length` bytes; short buffer is
   `Incomplete`, never a truncated body; over `max_body` is
@@ -77,8 +85,9 @@ yields).
 - `Step<'a>`: pull API output enum (`#[must_use]`, carrying `consumed: usize`
   on every variant). `BodyError` and `BodyConfig` are `#[non_exhaustive]`.
 - `BodyConfig::new().with_*()`: `const fn` fluent builders
-  (`with_max_body`, `with_max_extension`, `with_strict_crlf`,
-  `with_max_trailers`, `with_max_trailer_line`) alongside the
+  (`with_max_body`, `with_max_extension`, `with_max_total_ext_bytes`,
+  `with_strict_crlf`, `with_max_trailers`, `with_max_trailer_line`,
+  `with_max_total_trailer_bytes`, `with_allow_te_list`) alongside the
   existing public fields and `Default`.
 - `parse_chunk_size_line(buf, pos, config)`: the ONE shared
   chunk-size scanner (buffered, pull, and secure decoders all
@@ -136,7 +145,8 @@ yields).
 exceed heads; 16 MiB bounds decode work while fitting typical
 API bodies), `max_extension` 1024, `max_total_ext_bytes` 16 KiB,
 `strict_crlf` true, `max_trailers` 64, `max_trailer_line` 8192
-(excluding line terminator), `max_total_trailer_bytes` 16 KiB. Nothing is
+(excluding line terminator), `max_total_trailer_bytes` 16 KiB,
+`allow_te_list` false. Nothing is
 unlimited. `strict_crlf = false` allows bare LF; it exists
 only for a controlled peer, never for untrusted input.
 
