@@ -29,55 +29,33 @@ items! {
             encode_h3_frame(&H3Frame::Unknown { frame_type: 0x21, payload: &grease }, &mut frame_data_large_wire).unwrap();
             (0..4).for_each(|_| _ = encode_h3_frame(&H3Frame::Data { payload: &data_chunk }, &mut frame_data_large_wire).unwrap());
             encode_h3_frame(&H3Frame::Unknown { frame_type: 0x40, payload: &grease }, &mut frame_data_large_wire).unwrap();
-            encode_h3_frame(&H3Frame::Headers { encoded_field_section: &lit_block }, &mut stream_wire).unwrap();
-            encode_h3_frame(&H3Frame::Data { payload: &payload }, &mut stream_wire).unwrap();
+            encode_h3_frame(&H3Frame::Headers { encoded_field_section: &lit_block }, &mut stream_wire).unwrap(); encode_h3_frame(&H3Frame::Data { payload: &payload }, &mut stream_wire).unwrap();
             Self { vi_wire, init_hdr, init_hdr_len, init_wire, short_hdr, short_hdr_len, short_wire, fh, fh_wire, static_block, lit_block, secure_12_block, enc_stream, dyn_block, req_headers_kv: encode_kv_headers(REQ_HEADERS), frame_data_large_wire, stream_wire }
         }
     }
-    fn decode_varints(wire: &[u8]) -> (usize, usize) {
-        let (mut pos, mut cnt, mut acc) = (0usize, 0usize, 0usize);
-        while pos < wire.len() { let (v, n) = decode_varint(&wire[pos..]).unwrap(); pos += n; cnt += 1; acc = acc.wrapping_add(v as usize).wrapping_add(n); }
-        (cnt, acc)
-    }
+    fn decode_varints(wire: &[u8]) -> (usize, usize) { let (mut pos, mut cnt, mut acc) = (0, 0, 0usize); while pos < wire.len() { let (v, n) = decode_varint(&wire[pos..]).unwrap(); pos += n; cnt += 1; acc = acc.wrapping_add(v as usize).wrapping_add(n); } (cnt, acc) }
     struct H3StressRunner { conn: H3Connection, cfg: H3Config, reset_iters: usize, streams_per_iter: u64, iters: usize, next_sid: u64 }
     impl H3StressRunner {
-        fn new(cfg: H3Config, reset_iters: usize, streams_per_iter: u64) -> Self {
-            let min_s = (reset_iters as u64 * streams_per_iter) as u32;
-            let cfg = if cfg.max_concurrent_streams < min_s { cfg.with_max_concurrent_streams(min_s) } else { cfg };
-            Self { conn: H3Connection::new_established(cfg), cfg, reset_iters, streams_per_iter, iters: 0, next_sid: 0 }
-        }
+        fn new(cfg: H3Config, reset_iters: usize, streams_per_iter: u64) -> Self { let min_s = (reset_iters as u64 * streams_per_iter) as u32; let cfg = if cfg.max_concurrent_streams < min_s { cfg.with_max_concurrent_streams(min_s) } else { cfg }; Self { conn: H3Connection::new_established(cfg), cfg, reset_iters, streams_per_iter, iters: 0, next_sid: 0 } }
         fn step(&mut self, stream_wire: &[u8]) -> usize {
             if self.iters >= self.reset_iters { (self.conn, self.iters, self.next_sid) = (H3Connection::new_established(self.cfg), 0, 0); }
-            let (base, mut acc) = (self.next_sid, 0usize);
-            (self.next_sid, self.iters) = (self.next_sid + self.streams_per_iter * 4, self.iters + 1);
+            let (base, mut acc) = (self.next_sid, 0usize); (self.next_sid, self.iters) = (self.next_sid + self.streams_per_iter * 4, self.iters + 1);
             for i in 0..self.streams_per_iter {
-                let sid = base + i * 4;
-                let (ev1, n1) = self.conn.feed_request_frame(sid, black_box(stream_wire), true).unwrap();
-                let (ev2, n2) = self.conn.feed_request_frame(sid, black_box(&stream_wire[n1..]), true).unwrap();
+                let sid = base + i * 4; let (ev1, n1) = self.conn.feed_request_frame(sid, black_box(stream_wire), true).unwrap(); let (ev2, n2) = self.conn.feed_request_frame(sid, black_box(&stream_wire[n1..]), true).unwrap();
                 acc += match (ev1, ev2) { (H3Event::RequestHeaders { head, .. }, H3Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() };
             }
             acc
         }
     }
-    fn demux_h3_frame_stream(wire: &[u8]) -> usize {
-        let (mut pos, mut acc) = (0, 0usize);
-        while pos < wire.len() { let (f, c) = parse_h3_frame(&wire[pos..], 65_536).unwrap(); pos += c; acc += match f { H3Frame::Data { payload } => payload.len(), H3Frame::Headers { encoded_field_section } => encoded_field_section.len(), H3Frame::Unknown { frame_type, payload } => (frame_type as usize) + payload.len(), _ => unreachable!() }; }
-        pos + acc
-    }
+    fn demux_h3_frame_stream(wire: &[u8]) -> usize { let (mut pos, mut acc) = (0, 0usize); while pos < wire.len() { let (f, c) = parse_h3_frame(&wire[pos..], 65_536).unwrap(); pos += c; acc += match f { H3Frame::Data { payload } => payload.len(), H3Frame::Headers { encoded_field_section } => encoded_field_section.len(), H3Frame::Unknown { frame_type, payload } => (frame_type as usize) + payload.len(), _ => unreachable!() }; } pos + acc }
     fn verify_all(p: &H3Payloads) {
         assert!(p.vi_wire.len() == 15 && decode_varints(&p.vi_wire).0 == QUIC_VARINTS.len() && p.init_wire.len() >= 1200);
         assert_eq!((p.init_hdr_len, parse_quic_packet_header(&p.init_wire, DCID.len()).unwrap().1, p.short_hdr_len, parse_quic_packet_header(&p.short_wire, DCID.len()).unwrap().1), (26, 26, 9, 9));
-        let (mut scratch, mut dec) = (QpackScratch::new(), QpackDecoder::new(4096, 0));
-        dec.decode_field_section(&p.secure_12_block, &mut scratch, 65_536).unwrap();
-        assert_eq!(validate_h3_request(&scratch, &SecureConfig::new()).unwrap().header_count, 12);
-        let (mut pos, mut hn, mut dn, mut gn, mut db) = (0, 0usize, 0usize, 0usize, 0usize);
-        while pos < p.frame_data_large_wire.len() {
-            let (f, c) = parse_h3_frame(&p.frame_data_large_wire[pos..], 65_536).unwrap(); pos += c;
-            match f { H3Frame::Headers { .. } => hn += 1, H3Frame::Data { payload } => { dn += 1; db += payload.len(); } H3Frame::Unknown { frame_type, .. } => { assert!(H3FrameType::is_grease(frame_type)); gn += 1; } other => panic!("unexpected frame in stream: {other:?}") }
-        }
+        let (mut scratch, mut dec) = (QpackScratch::new(), QpackDecoder::new(4096, 0)); dec.decode_field_section(&p.secure_12_block, &mut scratch, 65_536).unwrap(); assert_eq!(validate_h3_request(&scratch, &SecureConfig::new()).unwrap().header_count, 12);
+        let (mut pos, mut hn, mut dn, mut gn, mut db) = (0, 0, 0, 0, 0);
+        while pos < p.frame_data_large_wire.len() { let (f, c) = parse_h3_frame(&p.frame_data_large_wire[pos..], 65_536).unwrap(); pos += c; match f { H3Frame::Headers { .. } => hn += 1, H3Frame::Data { payload } => { dn += 1; db += payload.len(); } H3Frame::Unknown { frame_type, .. } => { assert!(H3FrameType::is_grease(frame_type)); gn += 1; } other => panic!("unexpected frame in stream: {other:?}") } }
         assert_eq!((pos, hn, dn, gn, db), (p.frame_data_large_wire.len(), 1, 4, 2, 65_536));
-        let mut conn = H3Connection::new_established(H3Config::new());
-        let (ev1, n1) = conn.feed_request_frame(0, &p.stream_wire, true).unwrap(); let (ev2, n2) = conn.feed_request_frame(0, &p.stream_wire[n1..], true).unwrap();
+        let mut conn = H3Connection::new_established(H3Config::new()); let (ev1, n1) = conn.feed_request_frame(0, &p.stream_wire, true).unwrap(); let (ev2, n2) = conn.feed_request_frame(0, &p.stream_wire[n1..], true).unwrap();
         assert!(n1 + n2 == p.stream_wire.len() && matches!(ev1, H3Event::RequestHeaders { .. }) && matches!(ev2, H3Event::Data { data, .. } if data.len() == 64));
         assert_eq!(H3StressRunner::new(H3Config::new(), STRESS_RESET_ITERS, 8).step(&p.stream_wire), 8 * (p.stream_wire.len() + REQ_HEADERS.len() + 64));
     }
