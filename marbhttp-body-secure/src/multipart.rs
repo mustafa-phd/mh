@@ -11,13 +11,17 @@
 
 pub use marbhttp_body::multipart::{
     byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, FieldRule, FormPartSpec, MultipartConfig,
-    MultipartError, MultipartFieldRules, MultipartStep, MAX_BOUNDARY_LEN,
+    MultipartError, MultipartFieldRules, MultipartStep, MultipartStreamDecoder, MAX_BOUNDARY_LEN,
 };
+#[cfg(feature = "alloc")]
+pub use marbhttp_body::multipart::{collect_multipart_bounded, CollectedPart};
 use marbhttp_body::multipart::{MultipartDecoder, MultipartEncoder};
+#[cfg(feature = "std")]
+pub use marbhttp_body::multipart::{MultipartField, MultipartReadError, MultipartReader};
 use marbhttp_header_secure::{bail_if, compact_items, ByteSink};
 
 compact_items! {
-    #[doc = "Hardened streaming multipart decoding configuration enforcing strict CRLF and conservative DoS caps."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureMultipartConfig { #[doc = "Underlying multipart decoder limits (`strict_crlf` is always `true`)."] pub inner: MultipartConfig, #[doc = "Reject underscores `_` in part header names (default: `true`)."] pub strict_no_underscores: bool, #[doc = "Maximum byte length of a single part header name (default: `256`)."] pub max_header_name: usize }
+    #[doc = "Hardened streaming multipart decoding configuration enforcing strict CRLF and conservative DoS caps."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct SecureMultipartConfig { #[doc = "Underlying multipart decoder limits (`strict_crlf` is always `true`)."] pub inner: MultipartConfig, #[doc = "Reject underscores `_` in part header names (default: `true`)."] pub strict_no_underscores: bool, #[doc = "Maximum byte length of a single part header name (default: `256`)."] pub max_header_name: usize }
     impl SecureMultipartConfig {
         #[doc = "Creates a new hardened configuration with conservative caps and strict CRLF enforcement."] #[inline(always)] pub const fn new() -> Self { Self { inner: MultipartConfig::new().with_max_parts(256).with_max_part_headers(32).with_max_part_header_line(4096).with_max_header_bytes_per_part(8192).with_max_total_header_bytes(32 * 1024).with_max_part_body(16 * 1024 * 1024).with_max_total_body(32 * 1024 * 1024).with_max_preamble_bytes(1024).with_max_epilogue_bytes(1024).with_strict_crlf(true), strict_no_underscores: true, max_header_name: 256 } }
         #[doc = "Sets the underlying [`MultipartConfig`] limits while keeping `strict_crlf = true`."] #[inline(always)] pub const fn with_limits(mut self, limits: MultipartConfig) -> Self { (self.inner = limits.with_strict_crlf(true), self).1 } #[doc = "Configures whether underscores `_` are rejected in part header names."] #[inline(always)] pub const fn with_strict_no_underscores(mut self, strict: bool) -> Self { (self.strict_no_underscores = strict, self).1 } #[doc = "Configures the maximum byte length of a single part header name."] #[inline(always)] pub const fn with_max_header_name(mut self, max_header_name: usize) -> Self { (self.max_header_name = max_header_name, self).1 } }
@@ -48,4 +52,68 @@ compact_items! {
         #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range`."] #[inline] pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, MultipartError> { self.inner.start_byterange_part(content_type, start, end, total, out) }
         #[doc = "Writes part payload bytes directly into `out`."] #[inline] pub fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, MultipartError> { self.inner.write_body(data, out) } #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`."] #[inline] pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, MultipartError> { self.inner.finish(out) }
         #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/form-data` payload."] #[inline(always)] pub const fn form_data_wire_len(boundary: &[u8], parts: &[FormPartSpec<'_>]) -> Option<u64> { MultipartEncoder::form_data_wire_len(boundary, parts) } #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/byteranges` response."] #[inline(always)] pub const fn byteranges_wire_len(boundary: &[u8], content_type: &[u8], total: u64, ranges: &[(u64, u64)]) -> Option<u64> { MultipartEncoder::byteranges_wire_len(boundary, content_type, total, ranges) } }
+}
+
+impl MultipartStreamDecoder for SecureMultipartDecoder {
+    #[inline]
+    fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, MultipartError> {
+        SecureMultipartDecoder::step(self, buf)
+    }
+
+    #[inline]
+    fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MultipartStep<'a>, MultipartError> {
+        SecureMultipartDecoder::step_with_rules(self, buf, rules)
+    }
+
+    #[inline]
+    fn finish_eof(&mut self) -> Result<(), MultipartError> {
+        SecureMultipartDecoder::finish_eof(self)
+    }
+
+    #[inline(always)]
+    fn is_done(&self) -> bool {
+        SecureMultipartDecoder::is_done(self)
+    }
+
+    #[inline(always)]
+    fn boundary(&self) -> &[u8] {
+        SecureMultipartDecoder::boundary(self)
+    }
+
+    #[inline(always)]
+    fn part_count(&self) -> usize {
+        SecureMultipartDecoder::part_count(self)
+    }
+
+    #[inline(always)]
+    fn total_body_bytes(&self) -> u64 {
+        SecureMultipartDecoder::total_body_bytes(self)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl SecureMultipartDecoder {
+    /// Collects all parts from `input` into [`CollectedPart`] entries, enforcing `max_total_bytes`
+    /// on cumulative collected payload bytes in addition to all security and decoder limits.
+    #[inline]
+    pub fn collect_bounded(&mut self, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartError> {
+        collect_multipart_bounded(self, input, max_total_bytes)
+    }
+}
+
+/// Streaming multipart field reader backed by [`SecureMultipartDecoder`].
+#[cfg(feature = "std")]
+pub type SecureMultipartReader<R, const BUF: usize = 4096> = MultipartReader<R, SecureMultipartDecoder, BUF>;
+
+/// Streaming handle to one multipart part yielded by [`SecureMultipartReader::next_field`].
+#[cfg(feature = "std")]
+pub type SecureMultipartField<'a, R, const BUF: usize = 4096> = MultipartField<'a, R, SecureMultipartDecoder, BUF>;
+
+#[cfg(feature = "std")]
+impl SecureMultipartDecoder {
+    /// Wraps this hardened decoder and `reader` into a [`SecureMultipartReader`].
+    #[inline]
+    pub fn into_reader<R, const BUF: usize>(self, reader: R) -> SecureMultipartReader<R, BUF> {
+        MultipartReader::new(reader, self)
+    }
 }

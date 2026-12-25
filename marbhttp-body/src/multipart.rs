@@ -11,17 +11,24 @@
 //! assert!(matches!(dec.step(wire), Ok(MultipartStep::PartStart { .. })));
 //! ```
 
-use marbhttp_header_secure::{_swar::u64_dec_len, bail_if, binary_http::write_atomic, compact_items, doc_struct_enum, trim_ows, value_control_free, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS};
+use marbhttp_header_secure::{
+    _swar::{u64_dec_len, walk_quoted_pairs},
+    bail_if,
+    binary_http::write_atomic,
+    compact_items,
+    content_disposition::{_parse_disposition_raw, _parse_ext_value, DispositionError},
+    doc_struct_enum, trim_ows, value_control_free, ByteSink, SinkOverflow, SliceSink, TE_TOKEN_CHARS,
+};
 
 use crate::{find_byte_simd, find_two_bytes_simd, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name, HEX_UPPER};
 
 compact_items! {
     #[doc = "Maximum RFC 2046 boundary length in bytes (`70`)."] pub const MAX_BOUNDARY_LEN: usize = 70;
     const MAX_DELIM_LEN: usize = MAX_BOUNDARY_LEN + 4; const MAX_TRANSPORT_PAD: usize = 64;
-    const MP_BCHAR: u8 = 1; const MP_ATTR: u8 = 2; const MP_CHARSET: u8 = 4; const MP_SAFE_Q: u8 = 8; const MP_LANG: u8 = 16;
+    const MP_BCHAR: u8 = 1; const MP_ATTR: u8 = 2; const MP_SAFE_Q: u8 = 8;
     const MP_LUT: [u8; 256] = {
         let (mut t, mut i) = ([0u8; 256], 0usize);
-        while i < 256 { let (b, a) = (i as u8, (i as u8).is_ascii_alphanumeric()); t[i] = (if a || matches!(b, b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?' | b' ') { MP_BCHAR } else { 0 }) | (if a || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') { MP_ATTR } else { 0 }) | (if a || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'+' | b'-' | b'^' | b'_' | b'`' | b'{' | b'}' | b'~') { MP_CHARSET } else { 0 }) | (if b >= 0x20 && b < 0x7F && b != b'"' && b != b'\\' { MP_SAFE_Q } else { 0 }) | (if a || b == b'-' { MP_LANG } else { 0 }); i += 1; } t
+        while i < 256 { let (b, a) = (i as u8, (i as u8).is_ascii_alphanumeric()); t[i] = (if a || matches!(b, b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?' | b' ') { MP_BCHAR } else { 0 }) | (if a || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') { MP_ATTR } else { 0 }) | (if b >= 0x20 && b < 0x7F && b != b'"' && b != b'\\' { MP_SAFE_Q } else { 0 }); i += 1; } t
     };
     define_body_error!(#[doc = "Errors returned by streaming multipart decoders, encoders, and `Content-Disposition` parsing."] MultipartError { InvalidBoundary => "invalid RFC 2046 multipart boundary", TooManyParts => "multipart stream exceeds maximum part count", TooManyHeaders => "multipart part exceeds maximum header count", HeaderLineTooLong => "multipart part header line exceeds maximum length", HeaderBytesTooLarge => "multipart headers exceed maximum byte budget", MalformedHeader => "malformed multipart part header", PartBodyTooLarge => "multipart part body exceeds maximum size", TotalBodyTooLarge => "multipart total body exceeds maximum size", PreambleTooLarge => "multipart preamble exceeds maximum size", EpilogueTooLarge => "multipart epilogue exceeds maximum size", MalformedDelimiter => "malformed multipart boundary delimiter", PrematureEof => "multipart stream ended before closing boundary", InvalidContentDisposition => "malformed Content-Disposition header", InvalidField => "invalid control or forbidden character in multipart field", InvalidRange => "invalid byte range for multipart/byteranges", AlreadyFinished => "multipart encoder already finished", SinkOverflow => "destination byte sink overflow", ForbiddenHeader => "multipart header rejected by security policy", FieldNotAllowed => "multipart field name not permitted by allowlist" });
     define_config_builders!(#[doc = "Secure-by-default limits for streaming multipart decoding."] MultipartConfig {
@@ -37,7 +44,7 @@ compact_items! {
         max_boundary_len: usize = MAX_BOUNDARY_LEN => with_max_boundary_len : "Maximum accepted boundary byte length, clamped to RFC 2046 limit 70 (default: 70).",
         strict_crlf: bool = true => with_strict_crlf : "Require strict `\\r\\n` line terminators (default: `true`).",
     });
-    doc_struct_enum!(#[doc = "One explicit-advance pull step from [`MultipartDecoder::step`]."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum MultipartStep<'a> {
+    doc_struct_enum!(#[doc = "One explicit-advance pull step from [`MultipartDecoder::step`]."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum MultipartStep<'a> {
         PartStart => "A new part delimiter was consumed; part headers follow." { consumed: usize => "Number of input bytes to advance before the next `step()` call.", }
         Header => "One validated part header line (`name` and OWS-trimmed `value`)." { name: &'a [u8] => "Header field name bytes.", value: &'a [u8] => "OWS-trimmed header field value bytes.", consumed: usize => "Number of input bytes to advance before the next `step()` call.", }
         HeadersEnd => "End of the current part's header section; part body follows." { consumed: usize => "Number of input bytes to advance before the next `step()` call.", }
@@ -52,13 +59,13 @@ compact_items! {
     #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum DecState { Preamble, Headers, Body, AfterNextDelim, CloseEol, CloseCr, Done, Errored }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum DelimSuffix { NextPart(usize), Close(usize), NotDelimiter, NeedMore }
     #[doc = "Per-field multipart policy rule matching a `Content-Disposition` `name` parameter with an optional tighter body byte limit."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct FieldRule<'a> { #[doc = "Expected `Content-Disposition` `name` parameter bytes."] pub name: &'a [u8], #[doc = "Optional tighter per-part body byte cap (clamped to `config.max_part_body`)."] pub max_body: Option<u64> }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct FieldRule<'a> { #[doc = "Expected `Content-Disposition` `name` parameter bytes."] pub name: &'a [u8], #[doc = "Optional tighter per-part body byte cap (clamped to `config.max_part_body`)."] pub max_body: Option<u64> }
     impl<'a> FieldRule<'a> {
         #[doc = "Creates a rule matching field `name` with the decoder's default `max_part_body`."] #[inline(always)] pub const fn new(name: &'a [u8]) -> Self { Self { name, max_body: None } }
         #[doc = "Sets a per-field maximum body byte limit."] #[inline(always)] pub const fn with_max_body(mut self, max_body: u64) -> Self { (self.max_body = Some(max_body), self).1 }
     }
     #[doc = "Optional zero-allocation per-field size limits and field-name allowlist for [`MultipartDecoder`]."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct MultipartFieldRules<'a> { #[doc = "Field rules matched against each part's `Content-Disposition` `name` parameter."] pub rules: &'a [FieldRule<'a>], #[doc = "When `true`, reject parts whose `name` is missing or not listed in `rules` with [`MultipartError::FieldNotAllowed`]."] pub allowlist_only: bool }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct MultipartFieldRules<'a> { #[doc = "Field rules matched against each part's `Content-Disposition` `name` parameter."] pub rules: &'a [FieldRule<'a>], #[doc = "When `true`, reject parts whose `name` is missing or not listed in `rules` with [`MultipartError::FieldNotAllowed`]."] pub allowlist_only: bool }
     impl<'a> MultipartFieldRules<'a> {
         #[doc = "Creates per-field limit rules without rejecting unlisted field names."] #[inline(always)] pub const fn new(rules: &'a [FieldRule<'a>]) -> Self { Self { rules, allowlist_only: false } }
         #[doc = "Creates a strict allowlist rejecting any field name not present in `rules`."] #[inline(always)] pub const fn allowlist(rules: &'a [FieldRule<'a>]) -> Self { Self { rules, allowlist_only: true } }
@@ -95,7 +102,7 @@ compact_items! {
             if let Some((pos, dlen)) = self.find_boundary(buf) { return if pos > 0 { self.add_preamble(pos)?; Ok(MS::Incomplete { consumed: pos }) } else { self.consume_preamble_delim(buf, dlen) }; }
             let safe = buf.len().saturating_sub(self.needle_len as usize - 1); if safe > 0 { self.add_preamble(safe)?; Ok(MS::Incomplete { consumed: safe }) } else { Ok(MS::Incomplete { consumed: 0 }) } }
         #[inline] fn check_header_budget(&self, buf: &[u8]) -> Result<(), ME> { let est = buf.len().saturating_add((if self.config.strict_crlf { 2usize } else { 1 }).saturating_sub(usize::from(buf.last() == Some(&b'\r')))); bail_if!(self.part_header_bytes.saturating_add(est) > self.config.max_header_bytes_per_part || self.total_header_bytes.saturating_add(est) > self.config.max_total_header_bytes, ME::HeaderBytesTooLarge); Ok(()) }
-        #[cold] #[inline(never)] fn apply_field_rules(&mut self, val: &[u8], rules: &MultipartFieldRules<'_>) -> Result<(), ME> { let cd = parse_content_disposition(val)?; let Some(raw_name) = cd.name else { return if rules.allowlist_only { Err(ME::FieldNotAllowed) } else { Ok(()) }; }; let mut tmp = [0u8; 256]; let name = if find_byte_simd(raw_name, b'\\').is_some() { unescape_quoted_string(raw_name, &mut tmp).map_err(|_| ME::InvalidContentDisposition)? } else { raw_name }; if let Some(rule) = rules.rules.iter().find(|r| r.name == name) { self.flags |= MP_FLG_ALLOWED; if let Some(lim) = rule.max_body { self.active_part_max_body = self.active_part_max_body.min(lim); } Ok(()) } else if rules.allowlist_only { Err(ME::FieldNotAllowed) } else { Ok(()) } }
+        #[cold] #[inline(never)] fn apply_field_rules(&mut self, val: &[u8], rules: &MultipartFieldRules<'_>) -> Result<(), ME> { let cd = parse_content_disposition(val)?; let Some(raw_name) = cd.name else { return if rules.allowlist_only { Err(ME::FieldNotAllowed) } else { Ok(()) }; }; let mut tmp = [0u8; 256]; let name = if find_byte_simd(raw_name, b'\\').is_some() { cd.unescape_name(&mut tmp)?.unwrap_or(b"") } else { raw_name }; if let Some(rule) = rules.rules.iter().find(|r| r.name == name) { self.flags |= MP_FLG_ALLOWED; if let Some(lim) = rule.max_body { self.active_part_max_body = self.active_part_max_body.min(lim); } Ok(()) } else if rules.allowlist_only { Err(ME::FieldNotAllowed) } else { Ok(()) } }
         fn step_headers<'a>(&mut self, buf: &'a [u8], rules: Option<&MultipartFieldRules<'_>>) -> Result<MS<'a>, ME> {
             if self.hdr_scanned > buf.len() { (self.hdr_scanned, self.hdr_colon, self.flags) = (0, usize::MAX, self.flags & !MP_FLG_US); }
             if buf.is_empty() { return Ok(MS::Incomplete { consumed: 0 }); }
@@ -129,10 +136,9 @@ compact_items! {
             let safe = buf.len().saturating_sub(self.needle_len as usize - 1); if safe > 0 { self.emit_body(&buf[..safe]) } else { Ok(MS::Incomplete { consumed: 0 }) } }
         fn step_inner<'a>(&mut self, buf: &'a [u8], rules: Option<&MultipartFieldRules<'_>>) -> Result<MS<'a>, ME> { match self.state { DecState::Preamble => self.step_preamble(buf), DecState::Headers => self.step_headers(buf, rules), DecState::Body => self.step_body(buf), DecState::AfterNextDelim => { self.begin_part()?; Ok(MS::PartStart { consumed: 0 }) } DecState::CloseEol => self.step_close_eol(buf, 0), DecState::CloseCr => if buf.is_empty() { Ok(MS::Incomplete { consumed: 0 }) } else if buf[0] == b'\n' { self.state = DecState::Done; Ok(MS::Done { consumed: 1 }) } else { Err(ME::MalformedDelimiter) }, DecState::Done => { let next = self.epilogue_bytes.saturating_add(buf.len()); bail_if!(next > self.config.max_epilogue_bytes, ME::EpilogueTooLarge); self.epilogue_bytes = next; Ok(MS::Done { consumed: buf.len() }) } DecState::Errored => Err(self.latched()) } }
     }
-    #[doc = "Zero-copy parsed `Content-Disposition` header value (RFC 6266 / RFC 7578)."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ContentDisposition<'a> { #[doc = "Disposition type token (e.g., `b\"form-data\"`, `b\"attachment\"`)."] pub disposition_type: &'a [u8], #[doc = "Optional `name` parameter value (unquoted slice)."] pub name: Option<&'a [u8]>, #[doc = "Optional `filename` parameter value (unquoted slice)."] pub filename: Option<&'a [u8]>, #[doc = "Optional raw RFC 5987 `filename*` parameter value (without percent-decoding)."] pub filename_ext: Option<&'a [u8]> }
-    #[inline] fn split_ext_value(raw: &[u8]) -> Option<(&[u8], &[u8], &[u8])> { let q1 = find_byte_simd(raw, b'\'')?; if q1 == 0 || !raw[..q1].iter().all(|&b| (MP_LUT[b as usize] & MP_CHARSET) != 0) { return None; } let after = &raw[q1 + 1..]; let q2 = find_byte_simd(after, b'\'')?; let (lang, val) = (&after[..q2], &after[q2 + 1..]); if !lang.is_empty() && (lang[0] == b'-' || lang[lang.len() - 1] == b'-' || !lang.iter().all(|&b| (MP_LUT[b as usize] & MP_LANG) != 0)) { return None; } Some((&raw[..q1], lang, val)) }
+    #[doc = "Zero-copy parsed `Content-Disposition` header value (RFC 6266 / RFC 7578)."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct ContentDisposition<'a> { #[doc = "Disposition type token (e.g., `b\"form-data\"`, `b\"attachment\"`)."] pub disposition_type: &'a [u8], #[doc = "Optional `name` parameter value (unquoted slice)."] pub name: Option<&'a [u8]>, #[doc = "Optional `filename` parameter value (unquoted slice)."] pub filename: Option<&'a [u8]>, #[doc = "Optional raw RFC 5987 `filename*` parameter value (without percent-decoding)."] pub filename_ext: Option<&'a [u8]> }
     #[inline(always)] fn has_ctl_byte(s: &[u8]) -> bool { s.iter().any(|&b| b < 0x20 || b == 0x7F) }
-    #[inline] fn validate_ext_value(raw: &[u8]) -> bool { let Some((_, _, val)) = split_ext_value(raw) else { return false }; let mut i = 0; while i < val.len() { if val[i] == b'%' { if i + 2 >= val.len() { return false; } let (hi, lo) = (HEX_LUT[val[i + 1] as usize], HEX_LUT[val[i + 2] as usize]); if hi == 0xFF || lo == 0xFF { return false; } let b = (hi << 4) | lo; if b < 0x20 || b == 0x7F { return false; } i += 3; } else if (MP_LUT[val[i] as usize] & MP_ATTR) != 0 { i += 1; } else { return false; } } true }
+    #[inline(always)] fn ext_has_pct_tab(raw: &[u8]) -> bool { raw.windows(3).any(|w| w == b"%09") }
     type ParsedParam<'a> = (&'a [u8], &'a [u8], bool, &'a [u8]);
     #[inline] fn next_param<'a>(rest: &'a [u8], err: ME) -> Result<ParsedParam<'a>, ME> {
         let next_after = |s: &'a [u8]| -> Result<&'a [u8], ME> { let r = trim_ows(s); bail_if!(r.is_empty(), err); Ok(r) };
@@ -146,33 +152,40 @@ compact_items! {
             if name.len() == 8 && name.eq_ignore_ascii_case(b"boundary") { bail_if!(found.is_some(), ME::InvalidBoundary); found = Some((val, quoted)); } params = next; } found.ok_or(ME::InvalidBoundary) }
     #[doc = "Extracts and strictly validates the `boundary` parameter from a `Content-Type: multipart/...` header (zero-copy)."] pub fn extract_multipart_boundary(content_type: &[u8], max_len: usize) -> Result<&[u8], ME> { let (raw, quoted) = parse_multipart_ct_boundary(content_type)?; bail_if!(quoted && raw.contains(&b'\\'), ME::InvalidBoundary); validate_boundary(raw, max_len)?; Ok(raw) }
     #[doc = "Decodes an RFC 8187 `UTF-8'<lang>'<pct-encoded>` parameter value into `buf` with strict percent-escape, control-byte, and UTF-8 validation."]
-    pub fn decode_rfc8187_utf8<'b>(ext_value: &[u8], buf: &'b mut [u8]) -> Result<&'b str, ME> { let Some((charset, _, val)) = split_ext_value(ext_value) else { return Err(ME::InvalidContentDisposition) }; bail_if!(!charset.eq_ignore_ascii_case(b"utf-8"), ME::InvalidContentDisposition); let (mut i, mut w) = (0usize, 0usize); while i < val.len() { let b = if val[i] == b'%' { bail_if!(i + 2 >= val.len(), ME::InvalidContentDisposition); let (hi, lo) = (HEX_LUT[val[i + 1] as usize], HEX_LUT[val[i + 2] as usize]); bail_if!(hi == 0xFF || lo == 0xFF, ME::InvalidContentDisposition); i += 3; (hi << 4) | lo } else { bail_if!((MP_LUT[val[i] as usize] & MP_ATTR) == 0, ME::InvalidContentDisposition); let c = val[i]; i += 1; c }; bail_if!(b < 0x20 || b == 0x7F, ME::InvalidContentDisposition); bail_if!(w >= buf.len(), ME::SinkOverflow); buf[w] = b; w += 1; } core::str::from_utf8(&buf[..w]).map_err(|_| ME::InvalidContentDisposition) }
+    pub fn decode_rfc8187_utf8<'b>(ext_value: &[u8], buf: &'b mut [u8]) -> Result<&'b str, ME> {
+        let ext = _parse_ext_value(ext_value).map_err(|_| ME::InvalidContentDisposition)?;
+        bail_if!(!ext.charset.eq_ignore_ascii_case(b"utf-8") || ext_has_pct_tab(ext.value), ME::InvalidContentDisposition);
+        let mut sink = SliceSink::new(buf);
+        let n = ext.decode(&mut sink).map_err(|e| if e == DispositionError::BufferTooSmall { ME::SinkOverflow } else { ME::InvalidContentDisposition })?;
+        let out = &buf[..n];
+        bail_if!(has_ctl_byte(out), ME::InvalidContentDisposition);
+        core::str::from_utf8(out).map_err(|_| ME::InvalidContentDisposition)
+    }
     #[doc = "Unescapes an RFC 9110 `quoted-string` payload (processing `\\<char>` escapes) into `buf`."]
-    pub fn unescape_quoted_string<'b>(raw: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8], ME> { let (mut i, mut w) = (0usize, 0usize); while i < raw.len() { let b = if raw[i] == b'\\' { bail_if!(i + 1 >= raw.len(), ME::InvalidContentDisposition); let c = raw[i + 1]; bail_if!((c < 0x20 && c != b'\t') || c == 0x7F, ME::InvalidContentDisposition); i += 2; c } else { let c = raw[i]; i += 1; c }; bail_if!(w >= buf.len(), ME::SinkOverflow); buf[w] = b; w += 1; } Ok(&buf[..w]) }
+    pub fn unescape_quoted_string<'b>(raw: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8], ME> {
+        let mut w = 0usize;
+        walk_quoted_pairs(raw, |b| (b < 0x20 && b != b'\t') || b == 0x7F, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| { bail_if!(w >= buf.len(), ME::SinkOverflow); buf[w] = c; w += 1; Ok(()) })?;
+        Ok(&buf[..w])
+    }
     impl ContentDisposition<'_> {
         #[doc = "Percent-decodes `filename*` (RFC 8187 `UTF-8''...`) into `buf`, validating escapes and UTF-8."] #[inline] pub fn decode_filename_ext<'b>(&self, buf: &'b mut [u8]) -> Result<Option<&'b str>, ME> { self.filename_ext.map(|raw| decode_rfc8187_utf8(raw, buf)).transpose() }
-        #[doc = "Unescapes RFC 9110 `quoted-pair` sequences in `filename` into `buf`."] #[inline] pub fn unescape_filename<'b>(&self, buf: &'b mut [u8]) -> Result<Option<&'b [u8]>, ME> { self.filename.map(|raw| { let out = unescape_quoted_string(raw, buf)?; bail_if!(has_ctl_byte(out), ME::InvalidContentDisposition); Ok(out) }).transpose() }
+        #[doc = "Unescapes RFC 9110 `quoted-pair` sequences in `name` into `buf` while strictly rejecting control bytes."] #[inline] pub fn unescape_name<'b>(&self, buf: &'b mut [u8]) -> Result<Option<&'b [u8]>, ME> { self.name.map(|raw| { let out = unescape_quoted_string(raw, buf)?; bail_if!(has_ctl_byte(out), ME::InvalidContentDisposition); Ok(out) }).transpose() }
+        #[doc = "Unescapes RFC 9110 `quoted-pair` sequences in `filename` into `buf` while strictly rejecting control bytes."] #[inline] pub fn unescape_filename<'b>(&self, buf: &'b mut [u8]) -> Result<Option<&'b [u8]>, ME> { self.filename.map(|raw| { let out = unescape_quoted_string(raw, buf)?; bail_if!(has_ctl_byte(out), ME::InvalidContentDisposition); Ok(out) }).transpose() }
         #[doc = "Resolves the effective UTF-8 filename per RFC 6266 §4.3 (`filename*` preferred over unescaped `filename`)."] #[inline] pub fn resolved_filename<'b>(&self, buf: &'b mut [u8]) -> Result<Option<&'b str>, ME> { if let Some(raw) = self.filename_ext { return Ok(Some(decode_rfc8187_utf8(raw, buf)?)); } self.filename.map(|raw| { let out = unescape_quoted_string(raw, buf)?; bail_if!(has_ctl_byte(out), ME::InvalidContentDisposition); core::str::from_utf8(out).map_err(|_| ME::InvalidContentDisposition) }).transpose() }
     }
     #[doc = "Parses a `Content-Disposition` header value with zero heap allocations and strict validation."]
     pub fn parse_content_disposition(value: &[u8]) -> Result<ContentDisposition<'_>, ME> {
-        let mut rest = trim_ows(value); let semi = find_byte_simd(rest, b';').unwrap_or(rest.len());
-        let disposition_type = trim_ows(&rest[..semi]); bail_if!(validate_token_name(disposition_type).is_none(), ME::InvalidContentDisposition);
-        rest = if semi < rest.len() { let r = trim_ows(&rest[semi + 1..]); bail_if!(r.is_empty(), ME::InvalidContentDisposition); r } else { b"" };
-        let (mut name, mut filename, mut filename_ext) = (None, None, None); while !rest.is_empty() {
-            let (param, val, quoted, next) = next_param(rest, ME::InvalidContentDisposition)?; rest = next;
-            if param.len() == 9 && param.eq_ignore_ascii_case(b"filename*") { bail_if!(quoted || !validate_ext_value(val) || filename_ext.is_some(), ME::InvalidContentDisposition); filename_ext = Some(val); continue; }
-            if !quoted { bail_if!(validate_token_name(val).is_none(), ME::InvalidContentDisposition); }
-            let slot = match param.len() { 4 if param.eq_ignore_ascii_case(b"name") => Some(&mut name), 8 if param.eq_ignore_ascii_case(b"filename") => { bail_if!(has_ctl_byte(val), ME::InvalidContentDisposition); Some(&mut filename) } _ => None };
-            if let Some(s) = slot { bail_if!(s.is_some(), ME::InvalidContentDisposition); *s = Some(val); }
-        } Ok(ContentDisposition { disposition_type, name, filename, filename_ext }) }
+        let (disposition_type, name, filename, _, filename_ext) = _parse_disposition_raw(value).map_err(|_| ME::InvalidContentDisposition)?;
+        bail_if!(name.is_some_and(has_ctl_byte) || filename.is_some_and(has_ctl_byte) || filename_ext.is_some_and(ext_has_pct_tab), ME::InvalidContentDisposition);
+        Ok(ContentDisposition { disposition_type, name, filename, filename_ext })
+    }
     #[inline(always)] fn is_safe_quoted_param(s: &[u8]) -> bool { s.iter().all(|&b| (MP_LUT[b as usize] & MP_SAFE_Q) != 0 || b >= 0x80) }
     #[inline(always)] const fn is_val_ctl_free_const(s: &[u8]) -> bool { let mut i = 0; while i < s.len() { if (s[i] < 0x20 && s[i] != b'\t') || s[i] == 0x7F { return false; } i += 1; } true }
     #[inline] const fn escaped_quoted_len(s: &[u8]) -> Option<usize> { let (mut i, mut n) = (0usize, 0usize); while i < s.len() { let b = s[i]; if b < 0x20 || b == 0x7F { return None; } let add = if b == b'"' || b == b'\\' { 2 } else { 1 }; let Some(next) = n.checked_add(add) else { return None }; (n, i) = (next, i + 1); } Some(n) }
     #[inline] fn push_escaped_quoted<S: ByteSink + ?Sized>(s: &[u8], b: &mut BatchSink<'_, S>) -> Result<(), ME> { let mut i = 0; while i < s.len() { let start = i; while i < s.len() && ((MP_LUT[s[i] as usize] & MP_SAFE_Q) != 0 || s[i] >= 0x80) { i += 1; } if i > start { b.push(&s[start..i])?; }
         if i < s.len() { let c = s[i]; bail_if!(c < 0x20 || c == 0x7F, ME::InvalidField); b.push(&[b'\\', c])?; i += 1; } } Ok(()) }
     #[doc = "Metadata for one `multipart/form-data` part used to compute exact wire `Content-Length` via [`MultipartEncoder::form_data_wire_len`]."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct FormPartSpec<'a> { #[doc = "Field `name` parameter bytes."] pub name: &'a [u8], #[doc = "Optional `filename` parameter bytes."] pub filename: Option<&'a [u8]>, #[doc = "Optional `Content-Type` header value bytes."] pub content_type: Option<&'a [u8]>, #[doc = "Part body payload length in bytes."] pub body_len: u64 }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct FormPartSpec<'a> { #[doc = "Field `name` parameter bytes."] pub name: &'a [u8], #[doc = "Optional `filename` parameter bytes."] pub filename: Option<&'a [u8]>, #[doc = "Optional `Content-Type` header value bytes."] pub content_type: Option<&'a [u8]>, #[doc = "Part body payload length in bytes."] pub body_len: u64 }
     impl<'a> FormPartSpec<'a> { #[doc = "Creates a form part spec with `name` and `body_len`."] #[inline(always)] pub const fn new(name: &'a [u8], body_len: u64) -> Self { Self { name, filename: None, content_type: None, body_len } } #[doc = "Attaches an optional `filename` parameter."] #[inline(always)] pub const fn with_filename(mut self, filename: &'a [u8]) -> Self { (self.filename = Some(filename), self).1 } #[doc = "Attaches an optional part `Content-Type`."] #[inline(always)] pub const fn with_content_type(mut self, content_type: &'a [u8]) -> Self { (self.content_type = Some(content_type), self).1 } }
     struct BatchSink<'a, S: ByteSink + ?Sized> { out: &'a mut S, buf: &'a mut [u8], pos: usize }
     impl<'a, S: ByteSink + ?Sized> BatchSink<'a, S> {
@@ -237,4 +250,692 @@ compact_items! {
         pub const fn form_data_wire_len(boundary: &[u8], parts: &[FormPartSpec<'_>]) -> Option<u64> { if validate_boundary(boundary, MAX_BOUNDARY_LEN).is_err() { return None; } let (blen, mut wire, mut i) = (boundary.len() as u64, 0u64, 0usize); while i < parts.len() { let p = parts[i]; let Some(nlen) = escaped_quoted_len(p.name) else { return None }; let fn_len = match p.filename { Some(f) => { let Some(fl) = escaped_quoted_len(f) else { return None }; 13u64 + fl as u64 } None => 0 }; let ct_len = match p.content_type { Some(ct) => { if ct.is_empty() || !is_val_ctl_free_const(ct) { return None; } 16u64 + ct.len() as u64 } None => 0 }; wire = cadd!(wire, blen, if i == 0 { 4 } else { 6 }, 41, nlen as u64, fn_len, ct_len, 2, p.body_len); i += 1; } Some(cadd!(wire, blen, if parts.is_empty() { 6 } else { 8 })) }
         #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/byteranges` response."] pub const fn byteranges_wire_len(boundary: &[u8], content_type: &[u8], total: u64, ranges: &[(u64, u64)]) -> Option<u64> { if validate_boundary(boundary, MAX_BOUNDARY_LEN).is_err() || content_type.is_empty() || !is_val_ctl_free_const(content_type) { return None; } let (ct_hdr, blen, total_digits, mut wire, mut i) = (cadd!(16, content_type.len() as u64), boundary.len() as u64, u64_dec_len(total), 0u64, 0usize); while i < ranges.len() { let (start, end) = ranges[i]; if start > end || end >= total { return None; } wire = cadd!(wire, blen, if i == 0 { 4 } else { 6 }, ct_hdr, 27, u64_dec_len(start), u64_dec_len(end), total_digits, end - start, 1); i += 1; } Some(cadd!(wire, blen, if ranges.is_empty() { 6 } else { 8 })) } }
     #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/byteranges` response."] #[inline(always)] pub const fn byteranges_wire_len(boundary: &[u8], content_type: &[u8], total: u64, ranges: &[(u64, u64)]) -> Option<u64> { MultipartEncoder::byteranges_wire_len(boundary, content_type, total, ranges) }
+}
+
+/// Streaming pull-based multipart decoder interface shared by [`MultipartDecoder`]
+/// and policy-enforcing wrappers (such as `SecureMultipartDecoder`).
+pub trait MultipartStreamDecoder {
+    /// Advances decoding on `buf`, returning the next [`MultipartStep`] and bytes consumed.
+    fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, MultipartError>;
+    /// Advances decoding on `buf` while enforcing runtime-scoped `rules`.
+    fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MultipartStep<'a>, MultipartError>;
+    /// Verifies that the multipart stream reached its closing `--boundary--` before EOF.
+    fn finish_eof(&mut self) -> Result<(), MultipartError>;
+    /// Returns `true` once the closing `--boundary--` delimiter has been reached cleanly.
+    fn is_done(&self) -> bool;
+    /// Returns the validated boundary bytes.
+    fn boundary(&self) -> &[u8];
+    /// Returns the number of parts started so far.
+    fn part_count(&self) -> usize;
+    /// Returns cumulative part payload bytes emitted so far.
+    fn total_body_bytes(&self) -> u64;
+}
+
+impl MultipartStreamDecoder for MultipartDecoder {
+    #[inline]
+    fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, MultipartError> {
+        MultipartDecoder::step(self, buf)
+    }
+
+    #[inline]
+    fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MultipartStep<'a>, MultipartError> {
+        MultipartDecoder::step_with_rules(self, buf, rules)
+    }
+
+    #[inline]
+    fn finish_eof(&mut self) -> Result<(), MultipartError> {
+        MultipartDecoder::finish_eof(self)
+    }
+
+    #[inline(always)]
+    fn is_done(&self) -> bool {
+        MultipartDecoder::is_done(self)
+    }
+
+    #[inline(always)]
+    fn boundary(&self) -> &[u8] {
+        MultipartDecoder::boundary(self)
+    }
+
+    #[inline(always)]
+    fn part_count(&self) -> usize {
+        MultipartDecoder::part_count(self)
+    }
+
+    #[inline(always)]
+    fn total_body_bytes(&self) -> u64 {
+        MultipartDecoder::total_body_bytes(self)
+    }
+}
+
+#[cfg(feature = "alloc")]
+type OwnedCdFields = (Option<alloc::vec::Vec<u8>>, Option<alloc::vec::Vec<u8>>);
+
+#[cfg(feature = "alloc")]
+fn resolve_cd_owned(val: &[u8]) -> Result<OwnedCdFields, MultipartError> {
+    let cd = parse_content_disposition(val)?;
+    let name = match cd.name {
+        Some(raw) if find_byte_simd(raw, b'\\').is_none() => Some(raw.to_vec()),
+        Some(raw) => {
+            let mut buf = alloc::vec![0u8; raw.len()];
+            let n = cd.unescape_name(&mut buf)?.map_or(0, |s| s.len());
+            buf.truncate(n);
+            Some(buf)
+        }
+        None => None,
+    };
+    let filename = if let Some(raw_ext) = cd.filename_ext {
+        let mut buf = alloc::vec![0u8; raw_ext.len()];
+        let n = decode_rfc8187_utf8(raw_ext, &mut buf)?.len();
+        buf.truncate(n);
+        Some(buf)
+    } else {
+        match cd.filename {
+            Some(raw) if find_byte_simd(raw, b'\\').is_none() => Some(raw.to_vec()),
+            Some(raw) => {
+                let mut buf = alloc::vec![0u8; raw.len()];
+                let n = cd.unescape_filename(&mut buf)?.map_or(0, |s| s.len());
+                buf.truncate(n);
+                Some(buf)
+            }
+            None => None,
+        }
+    };
+    Ok((name, filename))
+}
+
+/// Owned multipart part collected by [`collect_multipart_bounded`] or [`MultipartReader::collect_all`].
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CollectedPart {
+    /// Parsed `Content-Disposition` `name` parameter (unescaped if quoted), if present.
+    pub name: Option<alloc::vec::Vec<u8>>,
+    /// Resolved `Content-Disposition` filename (`filename*` UTF-8 preferred over unescaped `filename`), if present.
+    pub filename: Option<alloc::vec::Vec<u8>>,
+    /// Part `Content-Type` header value, if present.
+    pub content_type: Option<alloc::vec::Vec<u8>>,
+    /// All validated part headers `(name, value)` in wire order.
+    pub headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>,
+    /// Part payload bytes.
+    pub body: alloc::vec::Vec<u8>,
+}
+
+#[cfg(feature = "alloc")]
+impl CollectedPart {
+    /// Returns the `Content-Disposition` `name` parameter as UTF-8, if present and valid UTF-8.
+    #[inline]
+    pub fn name_str(&self) -> Option<&str> {
+        self.name.as_deref().and_then(|b| core::str::from_utf8(b).ok())
+    }
+
+    /// Returns the resolved filename as UTF-8, if present and valid UTF-8.
+    #[inline]
+    pub fn filename_str(&self) -> Option<&str> {
+        self.filename.as_deref().and_then(|b| core::str::from_utf8(b).ok())
+    }
+
+    /// Returns the part `Content-Type` header value as UTF-8, if present and valid UTF-8.
+    #[inline]
+    pub fn content_type_str(&self) -> Option<&str> {
+        self.content_type.as_deref().and_then(|b| core::str::from_utf8(b).ok())
+    }
+
+    /// Returns the part payload bytes as a UTF-8 string slice.
+    #[inline]
+    pub fn body_str(&self) -> Result<&str, core::str::Utf8Error> {
+        core::str::from_utf8(&self.body)
+    }
+}
+
+/// Collects all parts from `input` using any [`MultipartStreamDecoder`], enforcing `max_total_bytes`
+/// on cumulative collected payload bytes in addition to all decoder limits.
+#[cfg(feature = "alloc")]
+pub fn collect_multipart_bounded<D: MultipartStreamDecoder>(dec: &mut D, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartError> {
+    let mut parts = alloc::vec::Vec::new();
+    let mut cur: Option<CollectedPart> = None;
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    loop {
+        match dec.step(&input[pos..])? {
+            MultipartStep::PartStart { consumed } => {
+                pos += consumed;
+                cur = Some(CollectedPart::default());
+            }
+            MultipartStep::Header { name, value, consumed } => {
+                if let Some(part) = cur.as_mut() {
+                    if name.len() == 19 && name.eq_ignore_ascii_case(b"content-disposition") {
+                        let (n, f) = resolve_cd_owned(value)?;
+                        part.name = n;
+                        part.filename = f;
+                    } else if name.len() == 12 && name.eq_ignore_ascii_case(b"content-type") && part.content_type.is_none() {
+                        part.content_type = Some(value.to_vec());
+                    }
+                    part.headers.push((name.to_vec(), value.to_vec()));
+                }
+                pos += consumed;
+            }
+            MultipartStep::HeadersEnd { consumed } => {
+                pos += consumed;
+            }
+            MultipartStep::Body { data, consumed } => {
+                let next = total.saturating_add(data.len());
+                bail_if!(next > max_total_bytes, MultipartError::TotalBodyTooLarge);
+                total = next;
+                if let Some(part) = cur.as_mut() {
+                    part.body.extend_from_slice(data);
+                }
+                pos += consumed;
+            }
+            MultipartStep::PartEnd { consumed } => {
+                pos += consumed;
+                if let Some(part) = cur.take() {
+                    parts.push(part);
+                }
+            }
+            MultipartStep::Done { consumed } => {
+                pos += consumed;
+                if consumed == 0 || pos >= input.len() {
+                    break;
+                }
+            }
+            MultipartStep::Incomplete { consumed } => {
+                pos += consumed;
+                if consumed == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    dec.finish_eof()?;
+    Ok(parts)
+}
+
+#[cfg(feature = "alloc")]
+impl MultipartDecoder {
+    /// Collects all parts from `input` into [`CollectedPart`] entries, enforcing `max_total_bytes`
+    /// on cumulative collected payload bytes in addition to all decoder limits.
+    #[inline]
+    pub fn collect_bounded(&mut self, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartError> {
+        collect_multipart_bounded(self, input, max_total_bytes)
+    }
+}
+
+/// Error returned by [`MultipartReader`] and [`MultipartField`].
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub enum MultipartReadError {
+    /// Underlying I/O error from the reader.
+    Io(std::io::Error),
+    /// Multipart framing, limit, or security policy error from the decoder.
+    Multipart(MultipartError),
+}
+
+#[cfg(feature = "std")]
+impl core::fmt::Display for MultipartReadError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Io(e) => core::fmt::Display::fmt(e, f),
+            Self::Multipart(e) => core::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for MultipartReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Multipart(e) => Some(e),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl From<std::io::Error> for MultipartReadError {
+    #[inline(always)]
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+#[cfg(feature = "std")]
+impl From<MultipartError> for MultipartReadError {
+    #[inline(always)]
+    fn from(e: MultipartError) -> Self {
+        Self::Multipart(e)
+    }
+}
+
+/// Ergonomic streaming multipart field reader over any [`std::io::Read`] and [`MultipartStreamDecoder`].
+///
+/// Yields one [`MultipartField`] per part via [`Self::next_field`]. If a field is dropped before
+/// its body is completely consumed, the next [`Self::next_field`] call automatically drains the
+/// remainder of the previous part while still enforcing all decoder size and framing limits.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub struct MultipartReader<R, D = MultipartDecoder, const BUF: usize = 4096> {
+    reader: R,
+    decoder: D,
+    buf: [u8; BUF],
+    pos: usize,
+    len: usize,
+    eof: bool,
+    in_part: bool,
+    done: bool,
+}
+
+#[cfg(feature = "std")]
+impl<R, const BUF: usize> MultipartReader<R, MultipartDecoder, BUF> {
+    /// Creates a new streaming multipart reader for `boundary` and `config`.
+    #[inline]
+    pub fn from_boundary(reader: R, boundary: &[u8], config: MultipartConfig) -> Result<Self, MultipartError> {
+        Ok(Self::new(reader, MultipartDecoder::new(boundary, config)?))
+    }
+
+    /// Creates a new streaming multipart reader from a `Content-Type: multipart/...` header value.
+    #[inline]
+    pub fn from_content_type(reader: R, content_type: &[u8], config: MultipartConfig) -> Result<Self, MultipartError> {
+        Ok(Self::new(reader, MultipartDecoder::from_content_type(content_type, config)?))
+    }
+}
+
+#[cfg(feature = "std")]
+impl<R, D, const BUF: usize> MultipartReader<R, D, BUF> {
+    /// Wraps `reader` and `decoder` into a streaming multipart field reader.
+    #[inline]
+    pub fn new(reader: R, decoder: D) -> Self {
+        Self { reader, decoder, buf: [0u8; BUF], pos: 0, len: 0, eof: false, in_part: false, done: false }
+    }
+
+    /// Returns a shared reference to the underlying multipart decoder.
+    #[inline(always)]
+    pub const fn decoder(&self) -> &D {
+        &self.decoder
+    }
+
+    /// Returns a mutable reference to the underlying multipart decoder.
+    #[inline(always)]
+    pub const fn decoder_mut(&mut self) -> &mut D {
+        &mut self.decoder
+    }
+
+    /// Returns `true` once the closing `--boundary--` delimiter has been reached cleanly.
+    #[inline(always)]
+    pub const fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Returns any unconsumed bytes remaining in the internal read buffer.
+    #[inline(always)]
+    pub fn remaining_buffered(&self) -> &[u8] {
+        &self.buf[self.pos..self.len]
+    }
+
+    /// Consumes this reader and returns the underlying `R`.
+    #[inline]
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+}
+
+#[cfg(feature = "std")]
+impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartReader<R, D, BUF> {
+    fn fill_more(&mut self) -> Result<usize, MultipartReadError> {
+        if self.pos > 0 {
+            self.buf.copy_within(self.pos..self.len, 0);
+            self.len -= self.pos;
+            self.pos = 0;
+        }
+        if self.eof || self.len == BUF {
+            return Ok(0);
+        }
+        loop {
+            match self.reader.read(&mut self.buf[self.len..]) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Ok(n) => {
+                    self.len += n;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(MultipartReadError::Io(e)),
+            }
+        }
+    }
+
+    fn drain_current_part(&mut self) -> Result<(), MultipartReadError> {
+        while self.in_part {
+            match self.decoder.step(&self.buf[self.pos..self.len])? {
+                MultipartStep::Body { consumed, .. } => {
+                    self.pos += consumed;
+                }
+                MultipartStep::PartEnd { consumed } => {
+                    self.pos += consumed;
+                    self.in_part = false;
+                }
+                MultipartStep::Incomplete { consumed } => {
+                    self.pos += consumed;
+                    if consumed == 0 {
+                        let n = self.fill_more()?;
+                        if n == 0 {
+                            if self.eof {
+                                self.decoder.finish_eof()?;
+                                self.in_part = false;
+                                self.done = true;
+                            } else {
+                                return Err(MultipartError::MalformedDelimiter.into());
+                            }
+                        }
+                    }
+                }
+                _ => return Err(MultipartError::MalformedDelimiter.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Advances to the next part in the multipart stream, returning `Ok(None)` at the closing boundary.
+    ///
+    /// Automatically drains any unread body bytes from the previous part before reading the next.
+    pub fn next_field(&mut self) -> Result<Option<MultipartField<'_, R, D, BUF>>, MultipartReadError> {
+        if self.in_part {
+            self.drain_current_part()?;
+        }
+        if self.done {
+            return Ok(None);
+        }
+        let mut name: Option<alloc::vec::Vec<u8>> = None;
+        let mut filename: Option<alloc::vec::Vec<u8>> = None;
+        let mut content_type: Option<alloc::vec::Vec<u8>> = None;
+        let mut headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
+        let mut started = false;
+        loop {
+            match self.decoder.step(&self.buf[self.pos..self.len])? {
+                MultipartStep::PartStart { consumed } => {
+                    self.pos += consumed;
+                    started = true;
+                }
+                MultipartStep::Header { name: hn, value: hv, consumed } => {
+                    if hn.len() == 19 && hn.eq_ignore_ascii_case(b"content-disposition") {
+                        let (n, f) = resolve_cd_owned(hv)?;
+                        name = n;
+                        filename = f;
+                    } else if hn.len() == 12 && hn.eq_ignore_ascii_case(b"content-type") && content_type.is_none() {
+                        content_type = Some(hv.to_vec());
+                    }
+                    headers.push((hn.to_vec(), hv.to_vec()));
+                    self.pos += consumed;
+                }
+                MultipartStep::HeadersEnd { consumed } => {
+                    self.pos += consumed;
+                    self.in_part = true;
+                    return Ok(Some(MultipartField { reader: self, name, filename, content_type, headers, pending_start: 0, pending_end: 0, finished: false }));
+                }
+                MultipartStep::Done { consumed } => {
+                    self.pos += consumed;
+                    self.done = true;
+                    return Ok(None);
+                }
+                MultipartStep::Incomplete { consumed } => {
+                    self.pos += consumed;
+                    if consumed == 0 {
+                        let n = self.fill_more()?;
+                        if n == 0 {
+                            if self.eof {
+                                self.decoder.finish_eof()?;
+                                self.done = true;
+                                return Ok(None);
+                            }
+                            if !started {
+                                return Err(MultipartError::MalformedDelimiter.into());
+                            }
+                            let mut spill = alloc::vec::Vec::from(&self.buf[self.pos..self.len]);
+                            (self.pos, self.len) = (0, 0);
+                            loop {
+                                let rd = loop {
+                                    match self.reader.read(&mut self.buf) {
+                                        Ok(0) => {
+                                            self.eof = true;
+                                            break 0;
+                                        }
+                                        Ok(k) => break k,
+                                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                        Err(e) => return Err(MultipartReadError::Io(e)),
+                                    }
+                                };
+                                if rd > 0 {
+                                    spill.extend_from_slice(&self.buf[..rd]);
+                                }
+                                match self.decoder.step(&spill)? {
+                                    MultipartStep::Header { name: hn, value: hv, consumed: c } => {
+                                        if hn.len() == 19 && hn.eq_ignore_ascii_case(b"content-disposition") {
+                                            let (n, f) = resolve_cd_owned(hv)?;
+                                            name = n;
+                                            filename = f;
+                                        } else if hn.len() == 12 && hn.eq_ignore_ascii_case(b"content-type") && content_type.is_none() {
+                                            content_type = Some(hv.to_vec());
+                                        }
+                                        headers.push((hn.to_vec(), hv.to_vec()));
+                                        let rem = &spill[c..];
+                                        if rem.len() <= BUF {
+                                            self.buf[..rem.len()].copy_from_slice(rem);
+                                            self.len = rem.len();
+                                            break;
+                                        }
+                                        spill.drain(..c);
+                                    }
+                                    MultipartStep::HeadersEnd { consumed: c } => {
+                                        let rem = &spill[c..];
+                                        self.buf[..rem.len()].copy_from_slice(rem);
+                                        self.len = rem.len();
+                                        self.in_part = true;
+                                        return Ok(Some(MultipartField { reader: self, name, filename, content_type, headers, pending_start: 0, pending_end: 0, finished: false }));
+                                    }
+                                    MultipartStep::Incomplete { consumed: c } => {
+                                        if c > 0 {
+                                            spill.drain(..c);
+                                        }
+                                        if rd == 0 && self.eof {
+                                            self.decoder.finish_eof()?;
+                                            self.done = true;
+                                            return Ok(None);
+                                        }
+                                    }
+                                    _ => return Err(MultipartError::MalformedDelimiter.into()),
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => return Err(MultipartError::MalformedDelimiter.into()),
+            }
+        }
+    }
+
+    /// Collects all remaining parts from the stream into [`CollectedPart`] entries while enforcing
+    /// `max_total_bytes` on cumulative collected payload bytes.
+    pub fn collect_all(&mut self, max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartReadError> {
+        let mut parts = alloc::vec::Vec::new();
+        let mut total = 0usize;
+        while let Some(mut field) = self.next_field()? {
+            let rem = max_total_bytes.saturating_sub(total);
+            let body = field.bytes_bounded(rem)?;
+            total = total.saturating_add(body.len());
+            parts.push(CollectedPart { name: field.name.take(), filename: field.filename.take(), content_type: field.content_type.take(), headers: core::mem::take(&mut field.headers), body });
+        }
+        Ok(parts)
+    }
+}
+
+/// Streaming handle to one multipart part yielded by [`MultipartReader::next_field`].
+///
+/// Implements [`std::io::Read`] and provides zero-copy chunk iteration via [`Self::next_chunk`]
+/// as well as bounded collection helpers ([`Self::bytes_bounded`], [`Self::bytes`], [`Self::text`]).
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub struct MultipartField<'a, R, D = MultipartDecoder, const BUF: usize = 4096> {
+    reader: &'a mut MultipartReader<R, D, BUF>,
+    name: Option<alloc::vec::Vec<u8>>,
+    filename: Option<alloc::vec::Vec<u8>>,
+    content_type: Option<alloc::vec::Vec<u8>>,
+    headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>,
+    pending_start: usize,
+    pending_end: usize,
+    finished: bool,
+}
+
+#[cfg(feature = "std")]
+impl<R, D, const BUF: usize> MultipartField<'_, R, D, BUF> {
+    /// Returns the parsed `Content-Disposition` `name` parameter bytes, if present.
+    #[inline]
+    pub fn name(&self) -> Option<&[u8]> {
+        self.name.as_deref()
+    }
+
+    /// Returns the parsed `Content-Disposition` `name` parameter as UTF-8, if present and valid UTF-8.
+    #[inline]
+    pub fn name_str(&self) -> Option<&str> {
+        self.name.as_deref().and_then(|b| core::str::from_utf8(b).ok())
+    }
+
+    /// Returns the resolved `Content-Disposition` filename bytes, if present.
+    #[inline]
+    pub fn filename(&self) -> Option<&[u8]> {
+        self.filename.as_deref()
+    }
+
+    /// Returns the resolved `Content-Disposition` filename as UTF-8, if present and valid UTF-8.
+    #[inline]
+    pub fn filename_str(&self) -> Option<&str> {
+        self.filename.as_deref().and_then(|b| core::str::from_utf8(b).ok())
+    }
+
+    /// Returns the part `Content-Type` header value bytes, if present.
+    #[inline]
+    pub fn content_type(&self) -> Option<&[u8]> {
+        self.content_type.as_deref()
+    }
+
+    /// Returns the part `Content-Type` header value as UTF-8, if present and valid UTF-8.
+    #[inline]
+    pub fn content_type_str(&self) -> Option<&str> {
+        self.content_type.as_deref().and_then(|b| core::str::from_utf8(b).ok())
+    }
+
+    /// Returns all validated part headers `(name, value)` in wire order.
+    #[inline]
+    pub fn headers(&self) -> &[(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)] {
+        &self.headers
+    }
+
+    /// Returns `true` once this part's body has been completely consumed.
+    #[inline(always)]
+    pub const fn is_finished(&self) -> bool {
+        self.finished
+    }
+}
+
+#[cfg(feature = "std")]
+impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartField<'_, R, D, BUF> {
+    fn pull_chunk_range(&mut self) -> Result<Option<(usize, usize)>, MultipartReadError> {
+        if self.pending_start < self.pending_end {
+            let range = (self.pending_start, self.pending_end);
+            self.pending_start = self.pending_end;
+            return Ok(Some(range));
+        }
+        if self.finished {
+            return Ok(None);
+        }
+        loop {
+            match self.reader.decoder.step(&self.reader.buf[self.reader.pos..self.reader.len])? {
+                MultipartStep::Body { data, consumed } => {
+                    let start = self.reader.pos;
+                    let end = start + data.len();
+                    self.reader.pos += consumed;
+                    return Ok(Some((start, end)));
+                }
+                MultipartStep::PartEnd { consumed } => {
+                    self.reader.pos += consumed;
+                    self.reader.in_part = false;
+                    self.finished = true;
+                    return Ok(None);
+                }
+                MultipartStep::Incomplete { consumed } => {
+                    self.reader.pos += consumed;
+                    if consumed == 0 {
+                        let n = self.reader.fill_more()?;
+                        if n == 0 {
+                            if self.reader.eof {
+                                self.reader.decoder.finish_eof()?;
+                                self.reader.in_part = false;
+                                self.reader.done = true;
+                                self.finished = true;
+                                return Ok(None);
+                            }
+                            return Err(MultipartError::MalformedDelimiter.into());
+                        }
+                    }
+                }
+                _ => return Err(MultipartError::MalformedDelimiter.into()),
+            }
+        }
+    }
+
+    /// Returns the next zero-copy chunk of this part's payload, or `Ok(None)` at end of part.
+    pub fn next_chunk(&mut self) -> Result<Option<&[u8]>, MultipartReadError> {
+        Ok(self.pull_chunk_range()?.map(|(s, e)| &self.reader.buf[s..e]))
+    }
+
+    /// Collects the remaining bytes of this part's payload up to `max_bytes`.
+    pub fn bytes_bounded(&mut self, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, MultipartReadError> {
+        let mut out = alloc::vec::Vec::new();
+        while let Some(chunk) = self.next_chunk()? {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(MultipartError::PartBodyTooLarge.into());
+            }
+            out.extend_from_slice(chunk);
+        }
+        Ok(out)
+    }
+
+    /// Collects the remaining bytes of this part's payload (subject to decoder part/total limits).
+    #[inline]
+    pub fn bytes(&mut self) -> Result<alloc::vec::Vec<u8>, MultipartReadError> {
+        self.bytes_bounded(usize::MAX)
+    }
+
+    /// Collects the remaining bytes of this part's payload and validates UTF-8.
+    pub fn text(&mut self) -> Result<alloc::string::String, MultipartReadError> {
+        let bytes = self.bytes()?;
+        alloc::string::String::from_utf8(bytes).map_err(|e| MultipartReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+    }
+}
+
+#[cfg(feature = "std")]
+impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> std::io::Read for MultipartField<'_, R, D, BUF> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pending_start == self.pending_end {
+            match self.pull_chunk_range() {
+                Ok(Some((s, e))) => {
+                    self.pending_start = s;
+                    self.pending_end = e;
+                }
+                Ok(None) => return Ok(0),
+                Err(MultipartReadError::Io(e)) => return Err(e),
+                Err(MultipartReadError::Multipart(e)) => {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+                }
+            }
+        }
+        let avail = self.pending_end - self.pending_start;
+        let n = avail.min(out.len());
+        out[..n].copy_from_slice(&self.reader.buf[self.pending_start..self.pending_start + n]);
+        self.pending_start += n;
+        Ok(n)
+    }
 }

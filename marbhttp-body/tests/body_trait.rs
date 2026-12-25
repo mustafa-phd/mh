@@ -1,0 +1,144 @@
+use core::hash::{Hash, Hasher};
+
+use marbhttp_body::{Body, BodyFrame, Empty, Full, LengthLimitError, Limited, LimitedError, MapFrame, SizeHint};
+
+fn hash_of<T: Hash>(v: &T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+type TrailerSlice<'a> = &'a [(&'a [u8], &'a [u8])];
+
+struct MultiFrameBody<'a> {
+    frames: &'a [BodyFrame<&'a [u8], TrailerSlice<'a>>],
+    idx: usize,
+}
+
+impl<'a> Body for MultiFrameBody<'a> {
+    type Data = &'a [u8];
+    type Trailers = TrailerSlice<'a>;
+    type Error = &'static str;
+
+    fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+        let Some(&f) = self.frames.get(self.idx) else {
+            return Ok(None);
+        };
+        self.idx += 1;
+        Ok(Some(f))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.idx >= self.frames.len()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let rem: u64 = self.frames[self.idx..]
+            .iter()
+            .map(|f| match f {
+                BodyFrame::Data(d) => d.len() as u64,
+                BodyFrame::Trailers(_) => 0,
+            })
+            .sum();
+        SizeHint::with_exact(rem)
+    }
+}
+
+#[test]
+fn body_empty_full_limited_and_map_frame_no_std_core() {
+    let mut empty: Empty<&[u8], ()> = Empty::new();
+    assert!(empty.is_end_stream());
+    assert_eq!(empty.size_hint(), SizeHint::with_exact(0));
+    assert_eq!(empty.next_frame(), Ok(None));
+
+    let mut full = Full::new(b"hello world".as_slice());
+    assert!(!full.is_end_stream());
+    assert_eq!(full.size_hint(), SizeHint::with_exact(11));
+    assert_eq!(full.next_frame(), Ok(Some(BodyFrame::Data(b"hello world".as_slice()))));
+    assert!(full.is_end_stream());
+    assert_eq!(full.size_hint(), SizeHint::with_exact(0));
+    assert_eq!(full.next_frame(), Ok(None));
+
+    let mut empty_full = Full::new(b"".as_slice());
+    assert!(empty_full.is_end_stream());
+    assert_eq!(empty_full.next_frame(), Ok(None));
+
+    // Limited: exact cap succeeds, trailers do not count against body cap
+    let trls: &[(&[u8], &[u8])] = &[(b"X-Sig", b"ok")];
+    let frames = [BodyFrame::Data(b"hel".as_slice()), BodyFrame::Data(b"lo".as_slice()), BodyFrame::Trailers(trls)];
+    let mut lim_ok = Limited::new(MultiFrameBody { frames: &frames, idx: 0 }, 5);
+    assert_eq!(lim_ok.size_hint(), SizeHint::with_exact(5));
+    assert_eq!(lim_ok.next_frame(), Ok(Some(BodyFrame::Data(b"hel".as_slice()))));
+    assert_eq!(lim_ok.remaining(), 2);
+    assert_eq!(lim_ok.next_frame(), Ok(Some(BodyFrame::Data(b"lo".as_slice()))));
+    assert_eq!(lim_ok.remaining(), 0);
+    assert_eq!(lim_ok.next_frame(), Ok(Some(BodyFrame::Trailers(trls))));
+    assert_eq!(lim_ok.next_frame(), Ok(None));
+
+    // Limited: 1 byte over returns LengthLimitError
+    let mut lim_over = Limited::new(MultiFrameBody { frames: &frames, idx: 0 }, 4);
+    assert_eq!(lim_over.size_hint().upper, Some(4));
+    assert_eq!(lim_over.next_frame(), Ok(Some(BodyFrame::Data(b"hel".as_slice()))));
+    assert_eq!(lim_over.next_frame(), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 4 })));
+
+    // MapFrame transforms data/trailers while preserving size_hint
+    let mut mapped = MapFrame::new(Full::new(b"abc".as_slice()), |f: BodyFrame<&'static [u8], ()>| match f {
+        BodyFrame::Data(d) => BodyFrame::Data(&d[..2]),
+        BodyFrame::Trailers(()) => BodyFrame::Trailers(()),
+    });
+    assert_eq!(mapped.size_hint(), SizeHint::with_exact(3));
+    assert_eq!(mapped.next_frame(), Ok(Some(BodyFrame::Data(b"ab".as_slice()))));
+    assert_eq!(mapped.next_frame(), Ok(None));
+
+    // Hash / Debug / Clone / PartialEq / Eq derives
+    let lim_err = LengthLimitError { limit: 10 };
+    assert_eq!(hash_of(&lim_err), hash_of(&lim_err));
+    assert_eq!(hash_of(&LimitedError::<u8>::LimitExceeded(lim_err)), hash_of(&LimitedError::<u8>::LimitExceeded(lim_err)));
+    assert_eq!(hash_of(&BodyFrame::<&[u8], ()>::Data(b"x")), hash_of(&BodyFrame::<&[u8], ()>::Data(b"x")));
+    assert_eq!(hash_of(&Empty::<&[u8], ()>::new()), hash_of(&Empty::<&[u8], ()>::default()));
+    assert_eq!(hash_of(&Full::new(b"hi".as_slice())), hash_of(&Full::new(b"hi".as_slice())));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn body_collect_combinator_collects_data_and_trailers() {
+    let trls: &[(&[u8], &[u8])] = &[(b"X-Digest", b"sha256"), (b"X-Note", b"done")];
+    let frames = [BodyFrame::Data(b"hello ".as_slice()), BodyFrame::Data(b"world".as_slice()), BodyFrame::Trailers(trls)];
+    let collected = MultiFrameBody { frames: &frames, idx: 0 }.collect().collect().unwrap();
+    assert_eq!(collected.body, b"hello world");
+    assert_eq!(collected.trailers, vec![(b"X-Digest".to_vec(), b"sha256".to_vec()), (b"X-Note".to_vec(), b"done".to_vec())]);
+    assert_eq!(hash_of(&collected), hash_of(&collected.clone()));
+
+    let full_col = Full::new(b"exact".as_slice()).collect().collect().unwrap();
+    assert_eq!(full_col.body, b"exact");
+    assert!(full_col.trailers.is_empty());
+
+    let empty_col = Empty::<&[u8], ()>::new().collect().collect().unwrap();
+    assert!(empty_col.body.is_empty() && empty_col.trailers.is_empty());
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn body_reader_implements_body_and_collect_bounded_preserving_pipelined_wire() {
+    use marbhttp_body::{BodyConfig, BodyDecoder, BodyReader, Framing};
+    use std::io::Cursor;
+
+    let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: ok\r\n\r\nGET /next HTTP/1.1\r\n";
+    let mut reader = BodyReader::<_, _, 64>::new(Cursor::new(&wire[..]), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+    let collected = reader.collect_bounded(64).unwrap();
+    assert_eq!(collected.body, b"hello world");
+    assert_eq!(collected.trailers, vec![(b"X-Check".to_vec(), b"ok".to_vec())]);
+    assert_eq!(reader.remaining_wire(), b"GET /next HTTP/1.1\r\n");
+
+    // Exceeding collect_bounded limit returns LimitedError::LimitExceeded
+    let mut reader2 = BodyReader::<_, _, 64>::new(Cursor::new(&wire[..]), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+    assert!(matches!(reader2.collect_bounded(4), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 4 }))));
+
+    // Content-Length + Limited combinator over &mut BodyReader
+    let mut cl_reader = BodyReader::<_, _, 32>::new(Cursor::new(b"0123456789PIPE".as_slice()), BodyDecoder::new(Framing::ContentLength(10), BodyConfig::new()).unwrap());
+    assert_eq!(cl_reader.size_hint(), SizeHint::with_exact(10));
+    let cl_col = Limited::new(&mut cl_reader, 10).collect().collect().unwrap();
+    assert_eq!(cl_col.body, b"0123456789");
+    assert!(cl_col.trailers.is_empty());
+    assert_eq!(cl_reader.remaining_wire(), b"PIPE");
+}

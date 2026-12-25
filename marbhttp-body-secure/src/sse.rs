@@ -9,12 +9,14 @@
 //! assert_eq!(dec.step(sink.as_slice()), Ok(SseStep::Data { data: b"ok", consumed: 9 }));
 //! ```
 
-pub use marbhttp_body::sse::{SseConfig, SseError, SseStep};
+#[cfg(feature = "alloc")]
+pub use marbhttp_body::sse::{OwnedSseEvent, SseEventDecoder, SseEventStep};
+pub use marbhttp_body::sse::{SseConfig, SseError, SseEvent, SseStep};
 use marbhttp_body::sse::{SseDecoder, SseEncoder};
-use marbhttp_header_secure::{bail_if, compact_items, ByteSink};
+use marbhttp_header_secure::{bail_if, binary_http::write_atomic, compact_items, ByteSink};
 
 compact_items! {
-    #[doc = "Hardened Server-Sent Events (`text/event-stream`) configuration enforcing conservative DoS caps."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureSseConfig { #[doc = "Underlying SSE decoder and encoder limits."] pub inner: SseConfig }
+    #[doc = "Hardened Server-Sent Events (`text/event-stream`) configuration enforcing conservative DoS caps."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct SecureSseConfig { #[doc = "Underlying SSE decoder and encoder limits."] pub inner: SseConfig }
     impl SecureSseConfig {
         #[doc = "Creates a new hardened configuration with conservative caps (`8` KiB line, `64` fields/event, `64` KiB event, `4` KiB comments, `16` MiB stream)."] #[inline(always)] pub const fn new() -> Self { Self { inner: SseConfig::new().with_max_line_bytes(8192).with_max_fields_per_event(64).with_max_event_bytes(64 * 1024).with_max_comment_bytes(4096).with_max_stream_bytes(16 * 1024 * 1024) } }
         #[doc = "Sets the underlying [`SseConfig`] limits."] #[inline(always)] pub const fn with_limits(mut self, limits: SseConfig) -> Self { (self.inner = limits, self).1 }
@@ -24,7 +26,22 @@ compact_items! {
     impl SecureSseDecoder {
         #[doc = "Creates a new hardened SSE decoder enforcing `config`."] #[inline(always)] pub const fn new(config: SecureSseConfig) -> Self { Self { inner: SseDecoder::new(config.inner) } } #[doc = "Returns a copy of the effective underlying [`SseConfig`] limits."] #[inline(always)] pub const fn config(&self) -> SseConfig { self.inner.config() } #[doc = "Returns a copy of the full [`SecureSseConfig`] policy."] #[inline(always)] pub const fn secure_config(&self) -> SecureSseConfig { SecureSseConfig { inner: self.inner.config() } }
         #[doc = "Advances SSE decoding on `buf`, enforcing all DoS caps."] #[inline] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<SseStep<'a>, SseError> { self.inner.step(buf) }
+        #[cfg(feature = "alloc")] #[doc = "Wraps this hardened pull decoder in a WHATWG §9.2 [`SecureSseEventDecoder`] that assembles multi-line events and tracks `Last-Event-ID`."] #[inline] pub fn into_event_decoder(self) -> SecureSseEventDecoder { SecureSseEventDecoder { inner: self.inner.into_event_decoder() } }
         crate::delegate_methods!(inner => const total_bytes(&self) -> u64 : "Returns cumulative wire bytes consumed so far."; const event_fields(&self) -> usize : "Returns field count accumulated in the current pending event."; const event_bytes(&self) -> usize : "Returns field byte count accumulated in the current pending event."; mut reset(&mut self) -> () : "Resets the decoder for reuse while preserving policy."; mut finish_eof(&mut self) -> Result<(), SseError> : "Checks end-of-stream state on EOF.";); }
+    #[cfg(feature = "alloc")]
+    #[doc = "Policy-enforcing WHATWG §9.2 SSE event assembler and `Last-Event-ID` tracker delegating to [`SseEventDecoder`]."]
+    #[derive(Clone, Debug)] pub struct SecureSseEventDecoder { inner: SseEventDecoder }
+    #[cfg(feature = "alloc")]
+    impl SecureSseEventDecoder {
+        #[doc = "Creates a new hardened WHATWG §9.2 SSE event assembler enforcing `config`."] #[inline] pub fn new(config: SecureSseConfig) -> Self { Self { inner: SseEventDecoder::new(config.inner) } }
+        #[doc = "Seeds the initial persistent `Last-Event-ID` (rejecting CR, LF, and NUL)."] #[inline] pub fn with_last_event_id(mut self, id: &[u8]) -> Result<Self, SseError> { self.inner = self.inner.with_last_event_id(id)?; Ok(self) }
+        #[doc = "Returns a copy of the effective underlying [`SseConfig`] limits."] #[inline(always)] pub const fn config(&self) -> SseConfig { self.inner.config() }
+        #[doc = "Returns a copy of the full [`SecureSseConfig`] policy."] #[inline(always)] pub const fn secure_config(&self) -> SecureSseConfig { SecureSseConfig { inner: self.inner.config() } }
+        #[doc = "Returns the current persistent `Last-Event-ID` bytes."] #[inline(always)] pub fn last_event_id(&self) -> &[u8] { self.inner.last_event_id() }
+        #[doc = "Returns the most recent valid `retry:` reconnection delay in milliseconds, if any."] #[inline(always)] pub const fn retry(&self) -> Option<u64> { self.inner.retry() }
+        #[doc = "Advances SSE event assembly on `buf`, enforcing all DoS caps."] #[inline] pub fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SseError> { self.inner.step(buf) }
+        crate::delegate_methods!(inner => const total_bytes(&self) -> u64 : "Returns cumulative wire bytes consumed so far."; mut reset(&mut self) -> () : "Resets the assembler for reuse while preserving policy."; mut finish_eof(&mut self) -> Result<(), SseError> : "Checks end-of-stream state on EOF.";);
+    }
     #[doc = "Policy-enforcing, injection-safe Server-Sent Events encoder delegating to [`SseEncoder`]."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureSseEncoder { inner: SseEncoder, config: SecureSseConfig, event_fields: usize, event_bytes: usize, comment_bytes: usize }
     impl SecureSseEncoder {
         #[doc = "Creates a new hardened SSE encoder enforcing `config`."] #[inline(always)] pub const fn new(config: SecureSseConfig) -> Self { Self { inner: SseEncoder::new(), config, event_fields: 0, event_bytes: 0, comment_bytes: 0 } } #[doc = "Resets the encoder for reuse while preserving policy."] #[inline] pub fn reset(&mut self) { self.inner.reset(); (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0); } #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.inner.wire_written() }
@@ -35,7 +52,22 @@ compact_items! {
         #[doc = "Writes an `id: <id>\\n` line after validating limits and rejecting CR/LF/NUL."] pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SseError> { self.write_checked_field(4usize.saturating_add(id.len()), |e| e.id(id, out)) }
         #[doc = "Writes a `retry: <millis>\\n` line after validating limits."] pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SseError> { self.write_checked_field(7 + marbhttp_header_secure::_swar::u64_dec_len(millis) as usize, |e| e.retry(millis, out)) }
         #[doc = "Writes a `: <text>\\n` comment line after validating limits and rejecting CR/LF/NUL."] pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SseError> { let (c, line_len, comment_len) = (self.config.inner, if text.is_empty() { 1 } else { 2usize.saturating_add(text.len()) }, if text.is_empty() { 0 } else { 1usize.saturating_add(text.len()) }); let next_c = self.comment_bytes.saturating_add(comment_len); bail_if!(line_len > c.max_line_bytes, SseError::LineTooLong); bail_if!(next_c > c.max_comment_bytes, SseError::CommentTooLarge); self.check_stream((line_len + 1) as u64)?; let n = self.inner.comment(text, out)?; self.comment_bytes = next_c; Ok(n) }
-        #[doc = "Writes a keep-alive ping comment (`:\\n`) enforcing stream limits."] pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> { self.check_stream(2)?; self.inner.keep_alive(out) }
-        #[doc = "Writes the blank event-dispatch line (`\\n`) and resets per-event counters."] pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> { self.check_stream(1)?; let n = self.inner.end_event(out)?; (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0); Ok(n) } }
+        #[doc = "Writes a keep-alive ping comment (`:\\n`) enforcing line and stream limits."] pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> { bail_if!(1 > self.config.inner.max_line_bytes, SseError::LineTooLong); self.check_stream(2)?; self.inner.keep_alive(out) }
+        #[doc = "Writes the blank event-dispatch line (`\\n`) and resets per-event counters."] pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> { self.check_stream(1)?; let n = self.inner.end_event(out)?; (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0); Ok(n) }
+        #[doc = "Atomically encodes a complete structured [`SseEvent`] enforcing all [`SecureSseConfig`] line, field, event, comment, and stream limits."]
+        pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> {
+            let snap = *self;
+            let res = write_atomic(out, |out| -> Result<(), SseError> {
+                if let Some(c) = ev.comment { self.comment(c, out)?; }
+                if let Some(t) = ev.event { self.event(t, out)?; }
+                if let Some(id) = ev.id { self.id(id, out)?; }
+                if let Some(ms) = ev.retry { self.retry(ms, out)?; }
+                self.data(ev.data, out)?;
+                self.end_event(out)?;
+                Ok(())
+            });
+            if res.is_err() { *self = snap; }
+            res
+        } }
     impl Default for SecureSseEncoder { #[inline(always)] fn default() -> Self { Self::new(SecureSseConfig::new()) } }
 }

@@ -14,7 +14,7 @@ use marbhttp_body::form::{FormDecoder, FormEncoder};
 use marbhttp_header_secure::{compact_items, ByteSink};
 
 compact_items! {
-    #[doc = "Hardened `application/x-www-form-urlencoded` configuration enforcing conservative DoS caps, strict `%XX` validation, and default NUL + UTF-8 checks."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureFormConfig { #[doc = "Underlying form decoder limits (`strict_percent` is always `true`)."] pub inner: FormConfig }
+    #[doc = "Hardened `application/x-www-form-urlencoded` configuration enforcing conservative DoS caps, strict `%XX` validation, and default NUL + UTF-8 checks."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct SecureFormConfig { #[doc = "Underlying form decoder limits (`strict_percent` is always `true`)."] pub inner: FormConfig }
     impl SecureFormConfig {
         #[doc = "Creates a new hardened configuration with conservative caps (`256` fields, `256` B names, `64` KiB values, `1` MiB total, strict `%XX`, NUL rejection, UTF-8 validation)."] #[inline(always)] pub const fn new() -> Self { Self { inner: FormConfig::new().with_max_fields(256).with_max_name_bytes(256).with_max_value_bytes(64 * 1024).with_max_total_bytes(1024 * 1024).with_strict_percent(true).with_reject_nul(true).with_require_utf8(true) } }
         #[doc = "Sets the underlying [`FormConfig`] limits while keeping `strict_percent = true`."] #[inline(always)] pub const fn with_limits(mut self, limits: FormConfig) -> Self { (self.inner = limits.with_strict_percent(true), self).1 }
