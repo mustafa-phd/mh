@@ -26,16 +26,14 @@ compact_items! {
         #[doc = "Returns the written prefix of the backing buffer."] #[inline(always)] pub fn as_slice(&self) -> &[u8] { &self.buf[..self.pos] }
         #[doc = "Consumes the sink and returns the written prefix with lifetime `'a`."] #[inline(always)] pub fn into_written(self) -> &'a [u8] { &self.buf[..self.pos] }
         #[doc = "Returns the remaining writable capacity in bytes."] #[inline(always)] pub fn remaining(&self) -> usize { self.buf.len() - self.pos }
-        #[doc = "Resets the write cursor to zero."] #[inline(always)] pub fn clear(&mut self) { self.pos = 0; }
-    }
+        #[doc = "Resets the write cursor to zero."] #[inline(always)] pub fn clear(&mut self) { self.pos = 0; } }
     impl ByteSink for SliceSink<'_> {
         #[inline(always)] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { if self.pos >= self.buf.len() { return Err(SinkOverflow); } (self.buf[self.pos], self.pos) = (byte, self.pos + 1); Ok(()) }
         #[inline(always)] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { let end = self.pos.checked_add(bytes.len()).filter(|&e| e <= self.buf.len()).ok_or(SinkOverflow)?; codec::copy_short_inline(&mut self.buf[self.pos..end], bytes); self.pos = end; Ok(()) }
         #[inline(always)] fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> { let end = self.pos.checked_add(count).filter(|&e| e <= self.buf.len()).ok_or(SinkOverflow)?; self.buf[self.pos..end].fill(0); self.pos = end; Ok(()) }
         #[inline(always)] fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> { let s = self.pos; let e = s.checked_add(len).filter(|&e| e <= self.buf.len())?; self.pos = e; Some(&mut self.buf[s..e]) }
         #[inline(always)] fn len(&self) -> usize { self.pos }
-        #[inline(always)] fn truncate(&mut self, len: usize) { if len < self.pos { self.pos = len; } }
-    }
+        #[inline(always)] fn truncate(&mut self, len: usize) { if len < self.pos { self.pos = len; } } }
     #[cfg(feature = "alloc")]
     impl ByteSink for alloc::vec::Vec<u8> {
         #[inline(always)] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { self.push(byte); Ok(()) }
@@ -44,10 +42,8 @@ compact_items! {
         #[inline(always)] fn reserve(&mut self, additional: usize) { self.reserve(additional); }
         #[inline(always)] fn is_unbounded(&self) -> bool { true }
         #[inline(always)] fn len(&self) -> usize { self.len() }
-        #[inline(always)] fn truncate(&mut self, len: usize) { self.truncate(len); }
-    }
+        #[inline(always)] fn truncate(&mut self, len: usize) { self.truncate(len); } }
     #[doc = "Executes `f(out)` transactionally, rolling `out` back to its initial length on error and returning bytes written on success."]
     #[inline(always)] pub fn write_atomic<S: ByteSink + ?Sized, E, F: FnOnce(&mut S) -> Result<(), E>>(out: &mut S, f: F) -> Result<usize, E> {
-        let start = out.len(); match f(out) { Ok(()) => Ok(out.len() - start), Err(e) => { out.truncate(start); Err(e) } }
-    }
+        let start = out.len(); match f(out) { Ok(()) => Ok(out.len() - start), Err(e) => { out.truncate(start); Err(e) } } }
 }

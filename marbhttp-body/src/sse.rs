@@ -42,12 +42,9 @@ doc_struct_enum!(
 compact_items! {
     type SE = SseError; type SS<'a> = SseStep<'a>;
     impl From<SinkOverflow> for SE { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::SinkOverflow } }
-
     #[inline(always)] fn parse_ascii_u64(s: &[u8]) -> Option<u64> { (!s.is_empty()).then_some(())?; s.iter().try_fold(0u64, |a, &b| b.is_ascii_digit().then(|| a.checked_mul(10)?.checked_add((b - b'0') as u64)).flatten()) }
     #[inline(always)] fn has_cr_lf_or_nul(s: &[u8]) -> bool { find_eol_simd(s).is_some() || find_byte_simd(s, 0).is_some() }
-
     #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum SseState { Start, Line, Errored }
-
     #[doc = "Stack-allocated, zero-copy streaming pull decoder for Server-Sent Events (`text/event-stream`) per WHATWG HTML Living Standard §9.2."]
     #[derive(Clone, Debug)] pub struct SseDecoder { config: SseConfig, state: SseState, latched_err: u8, skip_lf: bool, event_fields: usize, event_bytes: usize, comment_bytes: usize, total_bytes: u64 }
     impl SseDecoder {
@@ -62,23 +59,17 @@ compact_items! {
         #[inline(always)] fn charge_stream(&mut self, n: usize) -> Result<(), SE> { let next = self.total_bytes.saturating_add(n as u64); if next > self.config.max_stream_bytes { return Err(self.fail(SE::StreamTooLarge)); } self.total_bytes = next; Ok(()) }
         #[doc = "Advances SSE decoding on `buf`, yielding the next [`SseStep`] and exact wire bytes consumed."]
         pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<SS<'a>, SE> {
-            if matches!(self.state, SseState::Errored) { return Err(self.latched()); }
-            let mut pos = 0usize;
-            if matches!(self.state, SseState::Start) {
+            if matches!(self.state, SseState::Errored) { return Err(self.latched()); } let mut pos = 0usize; if matches!(self.state, SseState::Start) {
                 if buf.is_empty() { return Ok(SS::Incomplete { consumed: 0 }); }
                 if buf[0] == 0xEF {
                     if buf.len() < 3 { return Ok(if buf.len() == 2 && buf[1] != 0xBB { self.state = SseState::Line; self.step_lines(buf, 0)? } else { SS::Incomplete { consumed: 0 } }); }
                     if buf[1] == 0xBB && buf[2] == 0xBF { self.charge_stream(3)?; pos = 3; }
-                }
-                self.state = SseState::Line;
-            }
-            self.step_lines(buf, pos)
-        }
+                } self.state = SseState::Line;
+            } self.step_lines(buf, pos) }
         #[inline] fn step_lines<'a>(&mut self, buf: &'a [u8], mut pos: usize) -> Result<SS<'a>, SE> {
             loop {
                 if self.skip_lf { if pos >= buf.len() { return Ok(SS::Incomplete { consumed: pos }); } self.skip_lf = false; if buf[pos] == b'\n' { self.charge_stream(1)?; pos += 1; } }
-                if pos >= buf.len() { return Ok(SS::Incomplete { consumed: pos }); }
-                let rem = &buf[pos..];
+                if pos >= buf.len() { return Ok(SS::Incomplete { consumed: pos }); } let rem = &buf[pos..];
                 let Some(eol) = find_eol_simd(rem) else { return if rem.len() > self.config.max_line_bytes { Err(self.fail(SE::LineTooLong)) } else { Ok(SS::Incomplete { consumed: pos }) }; };
                 if eol > self.config.max_line_bytes { return Err(self.fail(SE::LineTooLong)); }
                 let (line, term) = (&rem[..eol], if rem[eol] == b'\r' { if eol + 1 < rem.len() { 1 + usize::from(rem[eol + 1] == b'\n') } else { self.skip_lf = true; 1 } } else { 1 });
@@ -92,15 +83,9 @@ compact_items! {
                 match field {
                     b"data" => return Ok(SS::Data { data: val, consumed: pos }), b"event" => return Ok(SS::EventType { event: val, consumed: pos }),
                     b"id" => return if find_byte_simd(val, 0).is_some() { Err(self.fail(SE::InvalidField)) } else { Ok(SS::Id { id: val, consumed: pos }) },
-                    b"retry" => if let Some(millis) = parse_ascii_u64(val) { return Ok(SS::Retry { millis, consumed: pos }); }
-                    _ => {}
-                }
-            }
-        }
+                    b"retry" => if let Some(millis) = parse_ascii_u64(val) { return Ok(SS::Retry { millis, consumed: pos }); } _ => {} } } }
         #[doc = "Checks end-of-stream state on EOF (per WHATWG §9.2, any incomplete trailing line without a newline is discarded)."]
-        #[inline] pub fn finish_eof(&mut self) -> Result<(), SE> { if matches!(self.state, SseState::Errored) { Err(self.latched()) } else { Ok(()) } }
-    }
-
+        #[inline] pub fn finish_eof(&mut self) -> Result<(), SE> { if matches!(self.state, SseState::Errored) { Err(self.latched()) } else { Ok(()) } } }
     #[doc = "Stack-allocated, injection-safe Server-Sent Events (`text/event-stream`) encoder targeting any [`ByteSink`]."]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct SseEncoder { wire_written: u64 }
     impl SseEncoder {
@@ -111,28 +96,20 @@ compact_items! {
         #[inline] fn write_single<S: ByteSink + ?Sized>(&mut self, prefix: &[u8], val: &[u8], out: &mut S) -> Result<usize, SE> {
             bail_if!(has_cr_lf_or_nul(val), SE::InvalidField);
             let n = write_atomic(out, |out| { out.try_extend_from_slice(prefix)?; out.try_extend_from_slice(val)?; out.try_push(b'\n')?; Ok::<(), SE>(()) })?;
-            Ok(self.record(n))
-        }
+            Ok(self.record(n)) }
         #[doc = "Writes a `data:` payload, safely splitting multi-line input on `\\r\\n`, `\\n`, and `\\r` across separate `data:` lines."]
         pub fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SE> {
             let n = write_atomic(out, |out| {
-                let mut rem = data;
-                loop {
+                let mut rem = data; loop {
                     let eol = find_eol_simd(rem); let seg = eol.map_or(rem, |i| &rem[..i]);
                     if seg.is_empty() { out.try_extend_from_slice(b"data:\n")?; } else { out.try_extend_from_slice(b"data: ")?; out.try_extend_from_slice(seg)?; out.try_push(b'\n')?; }
-                    let Some(i) = eol else { return Ok::<(), SE>(()) };
-                    rem = &rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..];
-                }
-            })?;
-            Ok(self.record(n))
-        }
+                    let Some(i) = eol else { return Ok::<(), SE>(()) }; rem = &rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..]; }
+            })?; Ok(self.record(n)) }
         #[doc = "Writes an `event: <type>\\n` line, rejecting CR, LF, and NUL injection."] #[inline] pub fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SE> { self.write_single(b"event: ", event_type, out) }
         #[doc = "Writes an `id: <id>\\n` line, rejecting CR, LF, and NUL injection."] #[inline] pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE> { self.write_single(b"id: ", id, out) }
         #[doc = "Writes a `retry: <millis>\\n` line."] #[inline] pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE> {
-            let (mut tmp, mut p, mut v) = ([0u8; 20], 20usize, millis);
-            loop { p -= 1; tmp[p] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
-            self.write_single(b"retry: ", &tmp[p..], out)
-        }
+            let (mut tmp, mut p, mut v) = ([0u8; 20], 20usize, millis); loop { p -= 1; tmp[p] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+            self.write_single(b"retry: ", &tmp[p..], out) }
         #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."] #[inline] pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> { if text.is_empty() { self.keep_alive(out) } else { self.write_single(b": ", text, out) } }
         #[doc = "Writes a keep-alive ping comment (`:\\n`)."] #[inline] pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { out.try_extend_from_slice(b":\n")?; Ok(self.record(2)) }
         #[doc = "Writes the blank event-dispatch line (`\\n`)."] #[inline] pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { out.try_push(b'\n')?; Ok(self.record(1)) }

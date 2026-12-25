@@ -18,43 +18,29 @@ compact_items! {
             with_max_total_bytes(u64) : "Configures the maximum cumulative wire bytes across the form body.";
             with_reject_nul(bool) : "Configures whether decoded NUL (`0x00`) bytes are rejected.";
             with_require_utf8(bool) : "Configures whether decoded names and values must be valid UTF-8.";
-        );
-    }
+        ); }
     impl Default for SecureFormConfig { #[inline(always)] fn default() -> Self { Self::new() } }
-
     #[doc = "Policy-enforcing streaming `application/x-www-form-urlencoded` decoder delegating to [`FormDecoder`]."]
     #[derive(Clone, Debug)] pub struct SecureFormDecoder { inner: FormDecoder, config: SecureFormConfig }
     impl SecureFormDecoder {
         #[doc = "Creates a new hardened form decoder enforcing `config`."] #[inline(always)] pub const fn new(mut config: SecureFormConfig) -> Self { config.inner = config.inner.with_strict_percent(true); Self { inner: FormDecoder::new(config.inner), config } }
-        #[doc = "Resets the decoder for reuse while preserving policy."] #[inline] pub fn reset(&mut self) { self.inner.reset(); }
         #[doc = "Returns a copy of the effective underlying [`FormConfig`] limits."] #[inline(always)] pub const fn config(&self) -> FormConfig { self.config.inner }
         #[doc = "Returns a copy of the full [`SecureFormConfig`] policy."] #[inline(always)] pub const fn secure_config(&self) -> SecureFormConfig { self.config }
         #[doc = "Advances form decoding on `buf`, enforcing all security caps."] #[inline] pub fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FormStep<'a>, FormError> { self.inner.step(buf) }
         #[doc = "Signals EOF on the form stream; call until [`FormStep::End`]."] #[inline] pub fn finish(&mut self) -> Result<FormStep<'_>, FormError> { self.inner.finish() }
-        #[doc = "Returns `true` once [`Self::finish`] has emitted [`FormStep::End`]."] #[inline(always)] pub const fn is_done(&self) -> bool { self.inner.is_done() }
-        #[doc = "Returns the number of non-empty fields started so far."] #[inline(always)] pub const fn field_count(&self) -> usize { self.inner.field_count() }
-        #[doc = "Returns cumulative wire bytes consumed so far."] #[inline(always)] pub const fn total_bytes(&self) -> u64 { self.inner.total_bytes() }
+        crate::delegate_methods!(inner => const is_done(&self) -> bool : "Returns `true` once [`Self::finish`] has emitted [`FormStep::End`]."; const field_count(&self) -> usize : "Returns the number of non-empty fields started so far."; const total_bytes(&self) -> u64 : "Returns cumulative wire bytes consumed so far."; mut reset(&mut self) -> () : "Resets the decoder for reuse while preserving policy.";);
     }
-
     #[doc = "Policy-enforcing `application/x-www-form-urlencoded` encoder delegating to [`FormEncoder`]."]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureFormEncoder { inner: FormEncoder, config: SecureFormConfig }
     impl SecureFormEncoder {
         #[doc = "Creates a new hardened form encoder enforcing `config`."] #[inline(always)] pub const fn new(config: SecureFormConfig) -> Self { Self { inner: FormEncoder::new(), config } }
-        #[doc = "Resets the encoder for reuse while preserving policy."] #[inline] pub fn reset(&mut self) { self.inner.reset(); }
-        #[doc = "Returns the number of fields written so far."] #[inline(always)] pub const fn fields_written(&self) -> usize { self.inner.fields_written() }
-        #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.inner.wire_written() }
+        crate::delegate_methods!(inner => const fields_written(&self) -> usize : "Returns the number of fields written so far."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; mut reset(&mut self) -> () : "Resets the encoder for reuse while preserving policy.";);
         #[doc = "Validates `(name, value)` against [`SecureFormConfig`] and encodes the pair atomically into `out`."]
         pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
             let c = self.config.inner;
-            bail_if!(self.inner.fields_written() >= c.max_fields, FormError::TooManyFields);
-            bail_if!(name.len() > c.max_name_bytes, FormError::NameTooLong);
-            bail_if!(value.len() > c.max_value_bytes, FormError::ValueTooLong);
-            bail_if!(c.reject_nul && (name.contains(&0) || value.contains(&0)), FormError::NullByte);
-            bail_if!(c.require_utf8 && (core::str::from_utf8(name).is_err() || core::str::from_utf8(value).is_err()), FormError::InvalidUtf8);
+            bail_if!(self.inner.fields_written() >= c.max_fields, FormError::TooManyFields); bail_if!(name.len() > c.max_name_bytes, FormError::NameTooLong); bail_if!(value.len() > c.max_value_bytes, FormError::ValueTooLong);
+            bail_if!(c.reject_nul && (name.contains(&0) || value.contains(&0)), FormError::NullByte); bail_if!(c.require_utf8 && (core::str::from_utf8(name).is_err() || core::str::from_utf8(value).is_err()), FormError::InvalidUtf8);
             let add = usize::from(self.inner.fields_written() > 0) + FormEncoder::encoded_len(name) + 1 + FormEncoder::encoded_len(value);
-            bail_if!(self.inner.wire_written().saturating_add(add as u64) > c.max_total_bytes, FormError::TotalBytesTooLarge);
-            self.inner.field(name, value, out)
-        }
-    }
+            bail_if!(self.inner.wire_written().saturating_add(add as u64) > c.max_total_bytes, FormError::TotalBytesTooLarge); self.inner.field(name, value, out) } }
     impl Default for SecureFormEncoder { #[inline(always)] fn default() -> Self { Self::new(SecureFormConfig::new()) } }
 }

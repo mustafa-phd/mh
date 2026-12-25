@@ -44,22 +44,16 @@ def_items! {
                 #[doc = "Returns the quality weight (`0..=1000`) for `*` (`0` if rejected or absent)."] #[inline(always)] pub const fn wildcard_weight(self) -> u16 { self.weights[5] }
                 #[doc = "Selects the highest-ranked coding from `offered` per RFC 9110 §12.5.3 (honoring `q=0`, `*`, and implicit `identity` fallback, breaking ties by `offered` order)."]
                 #[inline] pub fn negotiate(self, offered: &[ContentCoding]) -> Option<ContentCoding> {
-                    let (mut best, mut best_rank) = (None, (0u8, 0u16));
-                    for &c in offered {
+                    let (mut best, mut best_rank) = (None, (0u8, 0u16)); for &c in offered {
                         let bit = c.bit();
                         let rank = if (self.rejected & bit) != 0 { (0, 0) } else if (self.accepted & bit) != 0 { (2, self.weights[c as usize]) } else if (self.rejected & Self::WILDCARD) != 0 { (0, 0) } else if (self.accepted & Self::WILDCARD) != 0 { (2, self.weights[5]) } else if matches!(c, ContentCoding::Identity) { (1, 1) } else { (0, 0) };
                         if rank > best_rank { (best_rank, best) = (rank, Some(c)); }
-                    }
-                    best
-                }
+                    } best }
                 #[doc = "Merges another `Accept-Encoding` header value into `self` (explicit `q=0` rejections remain fail-closed)."]
                 #[inline] pub fn merge(&mut self, other: Self) {
                     self.rejected |= other.rejected; self.accepted = (self.accepted | other.accepted) & !self.rejected;
                     let mut i = 0; while i < 6 { self.weights[i] = if (self.rejected & (1u8 << i)) != 0 { 0 } else if other.weights[i] > self.weights[i] { other.weights[i] } else { self.weights[i] }; i += 1; }
-                }
-            }
-        };
-    }
+                } } }; }
     ae_flag_fns!(
         GZIP = 1 << 0, "Bitmask flag for `gzip` (and RFC 9110 §8.4.1.3 alias `x-gzip`)."; gzip, "Returns `true` if `gzip` (or `x-gzip`) was explicitly accepted (`q > 0`) and not rejected.";
         BR = 1 << 1, "Bitmask flag for `br` (Brotli)."; br, "Returns `true` if `br` was explicitly accepted (`q > 0`) and not rejected.";
@@ -73,34 +67,25 @@ def_items! {
             1 if tok[0] == b'*' => 5, 2 if (crate::simd::read_le_u16(tok, 0) | 0x2020) == u16::from_le_bytes(*b"br") => 1,
             4 if eq_ascii_4(tok, 0, b"gzip") => 0, 4 if eq_ascii_4(tok, 0, b"zstd") => 2,
             6 if (tok[0] | 0x20) == b'x' && tok[1] == b'-' && eq_ascii_4(tok, 2, b"gzip") => 0,
-            7 if eq_ascii_4(tok, 0, b"defl") && eq_ascii_4(tok, 3, b"late") => 3, 8 if eq_ascii_8(tok, 0, b"identity") => 4, _ => 0xFF,
-        }
-    }
+            7 if eq_ascii_4(tok, 0, b"defl") && eq_ascii_4(tok, 3, b"late") => 3, 8 if eq_ascii_8(tok, 0, b"identity") => 4, _ => 0xFF, } }
     #[inline(always)] fn parse_qvalue_at(b: &[u8], mut i: usize) -> Result<(u16, usize), MediaError> {
-        let len = b.len(); ensure!(i < len, MediaError::InvalidWeight);
-        let first = b[i]; ensure!(first == b'0' || first == b'1', MediaError::InvalidWeight); i += 1;
-        let mut q = if first == b'1' { 1000u16 } else { 0u16 };
-        if i < len && b[i] == b'.' {
+        let len = b.len(); ensure!(i < len, MediaError::InvalidWeight); let first = b[i]; ensure!(first == b'0' || first == b'1', MediaError::InvalidWeight); i += 1;
+        let mut q = if first == b'1' { 1000u16 } else { 0u16 }; if i < len && b[i] == b'.' {
             i += 1; let (mut mul, lim) = (100u16, len.min(i + 3));
             while i < lim { let d = b[i].wrapping_sub(b'0'); if d > 9 { break; } ensure!(first == b'0' || d == 0, MediaError::InvalidWeight); q += (d as u16) * mul; mul /= 10; i += 1; }
             ensure!(i == len || !b[i].is_ascii_digit(), MediaError::InvalidWeight);
-        }
-        Ok((q, i))
-    }
+        } Ok((q, i)) }
     #[doc = "Parses an RFC 9110 §12.4.2 quality value (`0`..=`1.000`) into an exact fixed-point `u16` in `0..=1000`."] #[inline] pub fn parse_qvalue(input: &[u8]) -> Option<u16> { let b = trim_ows(input); let (q, end) = parse_qvalue_at(b, 0).ok()?; (end == b.len()).then_some(q) }
     #[inline(always)] fn parse_weight_param(b: &[u8], i: usize) -> Result<(u16, usize), MediaError> { let i = skip_ows(b, i); ensure!(i + 2 <= b.len() && (b[i] | 0x20) == b'q' && b[i + 1] == b'=', MediaError::InvalidWeight); parse_qvalue_at(b, i + 2) }
     #[doc = "Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value into a compact weighted [`AcceptEncoding`]."] pub fn parse_accept_encoding(input: &[u8]) -> Result<AcceptEncoding, MediaError> {
-        let (len, mut i, mut accepted, mut rejected, mut weights) = (input.len(), 0usize, 0u8, 0u8, [0u16; 6]);
-        while i < len {
+        let (len, mut i, mut accepted, mut rejected, mut weights) = (input.len(), 0usize, 0u8, 0u8, [0u16; 6]); while i < len {
             i = skip_ows_sep(input, i, b','); if i >= len { break; }
             let ts = i; i = crate::simd::scan_token_end(input, i); ensure!(i > ts, MediaError::InvalidAcceptEncoding);
             let (idx, mut q) = (classify_coding(&input[ts..i]), 1000u16); i = skip_ows(input, i);
             if i < len && input[i] == b';' { (q, i) = parse_weight_param(input, i + 1)?; i = skip_ows(input, i); }
             if i < len { ensure!(input[i] == b',', MediaError::InvalidAcceptEncoding); i += 1; }
             if idx < 6 { let bit = 1u8 << idx; if q > 0 { if (rejected & bit) == 0 { accepted |= bit; if q > weights[idx as usize] { weights[idx as usize] = q; } } } else { rejected |= bit; accepted &= !bit; weights[idx as usize] = 0; } }
-        }
-        Ok(AcceptEncoding { accepted, rejected, weights })
-    }
+        } Ok(AcceptEncoding { accepted, rejected, weights }) }
     #[doc = "Unescapes RFC 9110 §5.6.4 `quoted-pair` (`\\X` -> `X`) escapes in a raw quoted parameter value, returning `Some(raw)` zero-copy when no backslash is present."] #[inline] pub fn unescape_quoted_param<'a>(raw: &'a [u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
         let Some(mut bs) = crate::simd::find_byte_fast(raw, 0, b'\\') else { return Some(raw); };
         let (mut i, mut w, len, olen, sp, dp) = (0usize, 0usize, raw.len(), out.len(), raw.as_ptr(), out.as_mut_ptr());
@@ -110,9 +95,7 @@ def_items! {
             // SAFETY: `w + chunk + 1 <= olen` and `bs + 1 < len`.
             copy_seg!(i, chunk); unsafe { *dp.add(w) = *sp.add(bs + 1); } w += 1; i = bs + 2;
             let Some(next) = crate::simd::find_byte_fast(raw, i, b'\\') else { let rem = len - i; if w + rem > olen { return None; } copy_seg!(i, rem); return Some(&out[..w]); };
-            bs = next;
-        }
-    }
+            bs = next; } }
     #[doc = "Zero-copy parsed RFC 9110 §8.3.1 `Content-Type` media-type (`type/subtype *(; param)`)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct MediaType<'a> { #[doc = "Top-level media type token (e.g. `b\"text\"`, `b\"application\"`, `b\"multipart\"`)."] pub ty: &'a [u8], #[doc = "Media subtype token (e.g. `b\"html\"`, `b\"json\"`, `b\"form-data\"`)."] pub subtype: &'a [u8], params: &'a [u8], charset_sp: (u32, u32), boundary_sp: (u32, u32) }
     impl<'a> MediaType<'a> {
@@ -129,21 +112,16 @@ def_items! {
         let (len, ns) = (b.len(), i); i = crate::simd::scan_token_end(b, i);
         let ne = i; ensure!(ne > ns && i + 1 < len && b[i] == b'=', MediaError::InvalidParameter); i += 1;
         if b[i] == b'"' { let end = crate::simd::scan_quoted_string_end(b, i + 1).ok_or(MediaError::InvalidParameter)?; Ok((ne, i + 1, end, end + 1)) }
-        else { let vs = i; i = crate::simd::scan_token_end(b, i); ensure!(i > vs, MediaError::InvalidParameter); Ok((ne, vs, i, i)) }
-    }
+        else { let vs = i; i = crate::simd::scan_token_end(b, i); ensure!(i > vs, MediaError::InvalidParameter); Ok((ne, vs, i, i)) } }
     #[doc = "Zero-copy iterator over validated `(name, value)` parameters of a [`MediaType`] or [`MediaRange`] (surrounding `\"` stripped; raw `quoted-pair` escapes preserved)."] #[derive(Clone, Debug)] pub struct MediaParamsIter<'a> { rest: &'a [u8] }
     impl<'a> Iterator for MediaParamsIter<'a> {
         type Item = (&'a [u8], &'a [u8]);
         #[inline] fn next(&mut self) -> Option<Self::Item> {
-            let (b, len) = (self.rest, self.rest.len());
-            let i = skip_ows_sep(b, 0, b';');
+            let (b, len) = (self.rest, self.rest.len()); let i = skip_ows_sep(b, 0, b';');
             let Some(eq) = (i < len).then(|| crate::simd::find_byte_fast(b, i, b'=')).flatten() else { self.rest = b""; return None; };
             let vi = eq + 1; if vi >= len { self.rest = b""; return None; }
             let (val, ni) = if b[vi] == b'"' { let Some(end) = crate::simd::scan_quoted_string_end(b, vi + 1) else { self.rest = b""; return None; }; (&b[vi + 1..end], end + 1) }
-            else { let ve = crate::simd::find_byte_fast(b, vi, b';').unwrap_or(len); (trim_ows(&b[vi..ve]), ve) };
-            self.rest = &b[ni..]; Some((&b[i..eq], val))
-        }
-    }
+            else { let ve = crate::simd::find_byte_fast(b, vi, b';').unwrap_or(len); (trim_ows(&b[vi..ve]), ve) }; self.rest = &b[ni..]; Some((&b[i..eq], val)) } }
     impl core::iter::FusedIterator for MediaParamsIter<'_> {}
     #[doc = "Parses and validates an RFC 9110 §8.3.1 `Content-Type` media-type header value."] pub fn parse_media_type(input: &[u8]) -> Result<MediaType<'_>, MediaError> {
         let b = trim_ows(input); let len = b.len(); ensure!(len >= 3, MediaError::InvalidMediaType);
@@ -151,30 +129,23 @@ def_items! {
         let (ty, sub_start) = (&b[..slash], slash + 1);
         let mut i = crate::simd::scan_token_end(b, sub_start); ensure!(i > sub_start && TOKEN_MAP[b[sub_start] as usize], MediaError::InvalidMediaType);
         let (subtype, none) = (&b[sub_start..i], (u32::MAX, 0u32)); i = skip_ows(b, i);
-        if i == len { return Ok(MediaType { ty, subtype, params: b"", charset_sp: none, boundary_sp: none }); }
-        ensure!(b[i] == b';', MediaError::InvalidMediaType);
+        if i == len { return Ok(MediaType { ty, subtype, params: b"", charset_sp: none, boundary_sp: none }); } ensure!(b[i] == b';', MediaError::InvalidMediaType);
         let (params_start, mut charset_sp, mut boundary_sp) = (skip_ows_sep(b, i, b';'), none, none);
         while i < len { i = skip_ows(b, i); if i >= len { break; } ensure!(b[i] == b';', MediaError::InvalidParameter); i = skip_ows(b, i + 1); if i < len && b[i] != b';' { let (ns, (ne, vs, ve, ni)) = (i, scan_one_param(b, i)?); let (k, sp) = (&b[ns..ne], ((vs - params_start) as u32, (ve - vs) as u32)); if charset_sp.0 == u32::MAX && k.len() == 7 && eq_ascii_4(k, 0, b"char") && eq_ascii_4(k, 3, b"rset") { charset_sp = sp; } else if boundary_sp.0 == u32::MAX && k.len() == 8 && eq_ascii_8(k, 0, b"boundary") { boundary_sp = sp; } i = ni; } }
-        Ok(MediaType { ty, subtype, params: &b[params_start..], charset_sp, boundary_sp })
-    }
+        Ok(MediaType { ty, subtype, params: &b[params_start..], charset_sp, boundary_sp }) }
     #[inline] fn scan_media_range(b: &[u8], mut i: usize) -> Result<(MediaRange<'_>, usize), MediaError> {
         let (len, ts) = (b.len(), i);
         let slash = crate::simd::scan_token_end(b, ts); ensure!(slash > ts && slash < len && b[slash] == b'/', MediaError::InvalidAccept);
-        let (ty, ss) = (&b[ts..slash], slash + 1);
-        i = crate::simd::scan_token_end(b, ss); ensure!(i > ss, MediaError::InvalidAccept);
+        let (ty, ss) = (&b[ts..slash], slash + 1); i = crate::simd::scan_token_end(b, ss); ensure!(i > ss, MediaError::InvalidAccept);
         let subtype = &b[ss..i]; ensure!(ty != b"*" || subtype == b"*", MediaError::InvalidAccept);
-        let (mut q, mut saw_q, mut p_start, mut p_end, mut p_cnt) = (1000u16, false, i, i, 0u16);
-        loop {
-            i = skip_ows(b, i); if i >= len || b[i] == b',' { break; }
-            ensure!(b[i] == b';', MediaError::InvalidAccept);
+        let (mut q, mut saw_q, mut p_start, mut p_end, mut p_cnt) = (1000u16, false, i, i, 0u16); loop {
+            i = skip_ows(b, i); if i >= len || b[i] == b',' { break; } ensure!(b[i] == b';', MediaError::InvalidAccept);
             let semi = i; i = skip_ows(b, i + 1); ensure!(i < len, MediaError::InvalidParameter);
             if i + 1 < len && (b[i] | 0x20) == b'q' && b[i + 1] == b'=' { ensure!(!saw_q, MediaError::InvalidWeight); (q, i) = parse_qvalue_at(b, i + 2)?; saw_q = true; }
             else { let (_, _, _, ni) = scan_one_param(b, i)?; if !saw_q { if p_cnt == 0 { p_start = semi; } p_end = ni; p_cnt = p_cnt.saturating_add(1); } i = ni; }
         }
-        if i < len { i += 1; }
-        let base: u16 = if ty == b"*" { 0 } else if subtype == b"*" { 1 } else { 2 };
-        Ok((MediaRange { ty, subtype, q, params: if p_cnt > 0 { &b[p_start..p_end] } else { b"" }, specificity: (base << 8) | p_cnt.min(255) }, i))
-    }
+        if i < len { i += 1; } let base: u16 = if ty == b"*" { 0 } else if subtype == b"*" { 1 } else { 2 };
+        Ok((MediaRange { ty, subtype, q, params: if p_cnt > 0 { &b[p_start..p_end] } else { b"" }, specificity: (base << 8) | p_cnt.min(255) }, i)) }
     #[doc = "Single zero-copy media-range item from an RFC 9110 §12.5.1 `Accept` header."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct MediaRange<'a> { #[doc = "Media type token or `b\"*\"`."] pub ty: &'a [u8], #[doc = "Media subtype token or `b\"*\"`."] pub subtype: &'a [u8], #[doc = "Fixed-point quality weight in `0..=1000`."] pub q: u16, params: &'a [u8], specificity: u16 }
     impl<'a> MediaRange<'a> {
@@ -183,9 +154,7 @@ def_items! {
         #[inline] fn matches(&self, mt: &MediaType<'_>) -> bool {
             if self.ty != b"*" && !crate::simd::eq_ci(self.ty, mt.ty) { return false; }
             if self.subtype != b"*" && !crate::simd::eq_ci(self.subtype, mt.subtype) { return false; }
-            self.params().all(|(k, v)| mt.param(k).is_some_and(|ov| ov == v))
-        }
-    }
+            self.params().all(|(k, v)| mt.param(k).is_some_and(|ov| ov == v)) } }
     macro_rules! def_range_iter {
         ($doc:literal, $iter:ident, $item:ident, $scan:ident) => {
             #[doc = $doc] #[derive(Clone, Debug)] pub struct $iter<'a> { rest: &'a [u8] }
@@ -193,13 +162,8 @@ def_items! {
                 type Item = $item<'a>;
                 #[inline] fn next(&mut self) -> Option<Self::Item> {
                     let i = skip_ows_sep(self.rest, 0, b','); if i >= self.rest.len() { self.rest = b""; return None; }
-                    let Ok((it, ni)) = $scan(self.rest, i) else { self.rest = b""; return None; };
-                    self.rest = &self.rest[ni..]; Some(it)
-                }
-            }
-            impl core::iter::FusedIterator for $iter<'_> {}
-        };
-    }
+                    let Ok((it, ni)) = $scan(self.rest, i) else { self.rest = b""; return None; }; self.rest = &self.rest[ni..]; Some(it) } }
+            impl core::iter::FusedIterator for $iter<'_> {} }; }
     def_range_iter!("Zero-copy iterator over validated [`MediaRange`] entries in an [`Accept`] header.", AcceptIter, MediaRange, scan_media_range);
     #[inline(always)] fn update_best_q<S: Copy + Ord>(bs: &mut Option<S>, bq: &mut u16, rej: &mut bool, spec: S, q: u16) {
         match *bs { None => { (*bs, *bq, *rej) = (Some(spec), q, q == 0); } Some(s) if spec > s => { (*bs, *bq, *rej) = (Some(spec), q, q == 0); } Some(s) if spec == s => { if q == 0 { (*rej, *bq) = (true, 0); } else if !*rej && q > *bq { *bq = q; } } _ => {} }
@@ -208,7 +172,8 @@ def_items! {
     impl<'a> Accept<'a> {
         #[doc = "Parses and validates an RFC 9110 §12.5.1 `Accept` header value."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, MediaError> { parse_accept(input) }
         #[doc = "Returns a zero-copy iterator over parsed [`MediaRange`] items."] #[inline(always)] pub const fn iter(&self) -> AcceptIter<'a> { AcceptIter { rest: self.raw } }
-        #[inline] fn score(&self, mt: &MediaType<'_>) -> (u16, u16) { let (mut bs, mut bq, mut rej) = (None::<u16>, 0u16, false); for mr in self.iter() { if mr.matches(mt) { update_best_q(&mut bs, &mut bq, &mut rej, mr.specificity, mr.q); } } if rej || bq == 0 { (0, 0) } else { (bq, bs.unwrap_or(0)) } }
+        #[inline] fn score(&self, mt: &MediaType<'_>) -> (u16, u16) { let (mut bs, mut bq, mut rej) = (None::<u16>, 0u16, false); for mr in self.iter() { if mr.matches(mt) { update_best_q(&mut bs, &mut bq, &mut rej, mr.specificity, mr.q); } }
+        if rej || bq == 0 { (0, 0) } else { (bq, bs.unwrap_or(0)) } }
         #[doc = "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for `media_type`."] #[inline] pub fn quality(&self, media_type: &[u8]) -> u16 { parse_media_type(media_type).map_or(0, |mt| self.score(&mt).0) }
         #[doc = "Selects the highest-ranked media type from `offered` per RFC 9110 §12.5.1 (`q`, then specificity, then `offered` order)."] #[inline] pub fn negotiate<'b>(&self, offered: &[&'b [u8]]) -> Option<&'b [u8]> { let (mut best, mut bsc) = (None, (0u16, 0u16)); for &c in offered { if let Ok(mt) = parse_media_type(c) { let sc = self.score(&mt); if sc.0 > 0 && sc > bsc { (bsc, best) = (sc, Some(c)); } } } best }
     }
@@ -216,17 +181,15 @@ def_items! {
     #[inline] fn scan_lang_tag(b: &[u8], mut i: usize) -> Option<usize> {
         let (len, start) = (b.len(), i); if i >= len { return None; }
         if b[i] == b'*' { return Some(i + 1); }
-        while i < len && b[i].is_ascii_alphabetic() { i += 1; } if i == start || i - start > 8 { return None; }
-        while i < len && b[i] == b'-' { i += 1; let ss = i; while i < len && b[i].is_ascii_alphanumeric() { i += 1; } if i == ss || i - ss > 8 { return None; } }
-        Some(i)
-    }
+        while i < len && b[i].is_ascii_alphabetic() { i += 1; }
+        if i == start || i - start > 8 { return None; }
+        while i < len && b[i] == b'-' { i += 1; let ss = i; while i < len && b[i].is_ascii_alphanumeric() { i += 1; }
+        if i == ss || i - ss > 8 { return None; } }
+        Some(i) }
     #[inline] fn scan_lang_range(b: &[u8], i: usize) -> Result<(LanguageRange<'_>, usize), MediaError> {
-        let (len, te) = (b.len(), scan_lang_tag(b, i).ok_or(MediaError::InvalidAcceptLanguage)?);
-        let (tag, mut q, mut pos) = (&b[i..te], 1000u16, skip_ows(b, te));
+        let (len, te) = (b.len(), scan_lang_tag(b, i).ok_or(MediaError::InvalidAcceptLanguage)?); let (tag, mut q, mut pos) = (&b[i..te], 1000u16, skip_ows(b, te));
         if pos < len && b[pos] == b';' { (q, pos) = parse_weight_param(b, pos + 1)?; pos = skip_ows(b, pos); }
-        if pos < len { ensure!(b[pos] == b',', MediaError::InvalidAcceptLanguage); pos += 1; }
-        Ok((LanguageRange { tag, q }, pos))
-    }
+        if pos < len { ensure!(b[pos] == b',', MediaError::InvalidAcceptLanguage); pos += 1; } Ok((LanguageRange { tag, q }, pos)) }
     #[doc = "Single zero-copy language-range item from an RFC 9110 §12.5.4 `Accept-Language` header."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct LanguageRange<'a> { #[doc = "BCP 47 language-range tag or `b\"*\"`."] pub tag: &'a [u8], #[doc = "Fixed-point quality weight in `0..=1000`."] pub q: u16 }
     def_range_iter!("Zero-copy iterator over validated [`LanguageRange`] entries in an [`AcceptLanguage`] header.", AcceptLanguageIter, LanguageRange, scan_lang_range);
@@ -238,8 +201,7 @@ def_items! {
             let t = trim_ows(tag); if t.is_empty() || t == b"*" || scan_lang_tag(t, 0) != Some(t.len()) { return (0, 0); }
             let (mut bs, mut bq, mut rej) = (None::<usize>, 0u16, false);
             for lr in self.iter() { let spec = if lr.tag == b"*" { 0 } else if t.len() >= lr.tag.len() && (t.len() == lr.tag.len() || t[lr.tag.len()] == b'-') && crate::simd::eq_ci(&t[..lr.tag.len()], lr.tag) { lr.tag.len() } else { continue; }; update_best_q(&mut bs, &mut bq, &mut rej, spec, lr.q); }
-            if rej || bq == 0 { (0, 0) } else { (bq, bs.unwrap_or(0)) }
-        }
+            if rej || bq == 0 { (0, 0) } else { (bq, bs.unwrap_or(0)) } }
         #[doc = "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for BCP 47 `tag`."] #[inline] pub fn quality(&self, tag: &[u8]) -> u16 { self.score(tag).0 }
         #[doc = "Selects the highest-ranked language tag from `offered` per RFC 9110 §12.5.4 (`q`, then prefix specificity, then `offered` order)."] #[inline] pub fn negotiate<'b>(&self, offered: &[&'b [u8]]) -> Option<&'b [u8]> { let (mut best, mut bsc) = (None, (0u16, 0usize)); for &c in offered { let sc = self.score(c); if sc.0 > 0 && sc > bsc { (bsc, best) = (sc, Some(c)); } } best }
     }
