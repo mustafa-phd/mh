@@ -19,7 +19,7 @@ use core::fmt;
 
 use crate::{
     bad_alnum_mask16, bail_if, byte_mask_16, chunk16, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_nonzero16, is_tchar, read_le_u16, scan_all_16, scan_clean_quoted,
-    sink::write_atomic, skip_ows, tchar_name_valid, trim_ows, value_control_free, ByteSink, SinkOverflow, LEN_MASK, TE_TOKEN_CHARS,
+    sink::write_atomic, skip_ows, tchar_name_valid, trim_ows, value_control_free, walk_quoted_pairs, ByteSink, SinkOverflow, LEN_MASK, TE_TOKEN_CHARS,
 };
 
 compact_items! {
@@ -488,11 +488,8 @@ compact_items! {
             dst[..sb.len()].copy_from_slice(sb);
             let mut pos = sb.len();
             for (i, &(k, v)) in params.iter().enumerate() {
-                if i == 0 { dst[pos] = b' '; pos += 1; } else { dst[pos..pos + 2].copy_from_slice(b", "); pos += 2; }
-                dst[pos..pos + k.len()].copy_from_slice(k); pos += k.len();
-                dst[pos..pos + 2].copy_from_slice(b"=\""); pos += 2;
-                dst[pos..pos + v.len()].copy_from_slice(v); pos += v.len();
-                dst[pos] = b'"'; pos += 1;
+                let sep: &[u8] = if i == 0 { b" " } else { b", " };
+                for part in [sep, k, b"=\"", v, b"\""] { dst[pos..pos + part.len()].copy_from_slice(part); pos += part.len(); }
             }
             return Ok(total);
         }
@@ -504,15 +501,8 @@ compact_items! {
         if !is_valid_token68(token68) { return Err(ctl_or(token68, AuthError::InvalidToken68)); }
         write_atomic(out, |s| { s.try_extend_from_slice(sb)?; s.try_push(b' ')?; s.try_extend_from_slice(token68)?; Ok(()) })
     }
-    #[inline] fn walk_raw_quoted(raw: &[u8], mut f: impl FnMut(u8) -> Result<(), AuthError>) -> Result<(), AuthError> {
-        let mut i = 0usize;
-        while i < raw.len() {
-            let b = raw[i]; bail_if!(is_ctl_byte(b), AuthError::InvalidControlByte);
-            let ch = if b == b'\\' { i += 1; let &c = raw.get(i).ok_or(AuthError::InvalidParam)?; bail_if!(is_ctl_byte(c), AuthError::InvalidControlByte); c }
-            else { bail_if!(b == b'"', AuthError::InvalidParam); b };
-            f(ch)?; i += 1;
-        }
-        Ok(())
+    #[inline] fn walk_raw_quoted(raw: &[u8], f: impl FnMut(u8) -> Result<(), AuthError>) -> Result<(), AuthError> {
+        walk_quoted_pairs(raw, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam, f)
     }
     #[inline] fn write_auth_param<S: ByteSink + ?Sized>(p: AuthParam<'_>, first: bool, out: &mut S) -> Result<(), AuthError> {
         ensure!(!p.name.is_empty() && tchar_name_valid(p.name), AuthError::InvalidParam);

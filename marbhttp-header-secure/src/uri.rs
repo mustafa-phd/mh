@@ -16,21 +16,13 @@ use crate::{
     span_bytes, swar_out4, swar_out8, ByteSink, SecureError, SinkOverflow, SliceSink, Span, HEX_LUT, PCHAR_LUT,
 };
 
-const HOST_FAST: [u8; 256] = {
-    let (mut t, mut i) = ([0u8; 256], 0);
-    while i < 256 {
-        t[i] = match i as u8 {
-            b'.' => 2,
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' => 1,
-            _ => 0,
-        };
-        i += 1;
-    }
-    t
-};
-const MAX_NORMALIZE_DEPTH: usize = 256;
-
 compact_items! {
+    const MAX_NORMALIZE_DEPTH: usize = 256;
+    const HOST_FAST: [u8; 256] = {
+        let (mut t, mut i) = ([0u8; 256], 0);
+        while i < 256 { t[i] = match i as u8 { b'.' => 2, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' => 1, _ => 0 }; i += 1; }
+        t
+    };
     #[inline(always)] const fn is_unres(b: u8) -> bool { matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=') }
     #[inline(always)] const fn swar_bad_host8(w: u64) -> u64 { (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & swar_out8(w, b'-', b'.'))) & 0x8080_8080_8080_8080 }
     #[inline(always)] pub(crate) const fn swar_bad_path_fast8(w: u64) -> u64 { (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'-', b'9'))) & 0x8080_8080_8080_8080 }
@@ -69,7 +61,7 @@ compact_items! {
         let (start, mut p) = (i, 0u32);
         while i < v.len() {
             let (b, d) = (v[i], v[i].wrapping_sub(b'0'));
-            if d <= 9 { if i - start >= 5 { return None; } p = p * 10 + d as u32; i += 1; }
+            if d <= 9 { if i - start >= 5 { return None; } (p, i) = (p * 10 + d as u32, i + 1); }
             else if allow_tail && (b == b'/' || b == b'?') { break; }
             else { return None; }
         }
@@ -110,8 +102,7 @@ compact_items! {
         ipv6_masks_valid(n, col, bad).then_some(s_off + n)
     }
     #[cold] #[inline(never)] fn is_bare_ipv6_slow(s: &[u8]) -> bool {
-        let len = s.len();
-        let (mut i, mut groups, mut seen_dc) = (0usize, 0u8, false);
+        let (len, mut i, mut groups, mut seen_dc) = (s.len(), 0usize, 0u8, false);
         if s[0] == b':' { if s[1] != b':' { return false; } (seen_dc, i) = (true, 2); if i == len { return true; } }
         while i < len {
             let (seg, mut digits) = (i, 0u8);
@@ -119,9 +110,8 @@ compact_items! {
             if i == len { if digits == 0 || groups >= 8 { return false; } groups += 1; break; }
             match s[i] {
                 b':' => {
-                    if digits == 0 || groups >= 8 { return false; }
+                    if digits == 0 || groups >= 8 || i + 1 >= len { return false; }
                     (groups, i) = (groups + 1, i + 1);
-                    if i >= len { return false; }
                     if s[i] == b':' { if seen_dc { return false; } (seen_dc, i) = (true, i + 1); if i == len { break; } }
                 }
                 b'.' => { if !_fast_canonical_ipv4(&s[seg..]) { return false; } groups += 2; break; }
@@ -209,16 +199,9 @@ compact_items! {
         match col {
             Some(0) => None,
             Some(c) => {
-                let port = if l - (c + 1) == 5 {
-                    let p = (value[c + 1] - b'0') as u32 * 10_000 + (value[c + 2] - b'0') as u32 * 1_000 + (value[c + 3] - b'0') as u32 * 100 + (value[c + 4] - b'0') as u32 * 10 + (value[c + 5] - b'0') as u32;
-                    if p > 65_535 { return None; }
-                    p as u16
-                } else {
-                    let mut p = 0u32;
-                    for &ch in &value[c + 1..l] { p = p * 10 + (ch - b'0') as u32; }
-                    p as u16
-                };
-                Some((&value[..c], Some(port)))
+                let mut p = 0u32;
+                for &ch in &value[c + 1..l] { p = p * 10 + (ch - b'0') as u32; }
+                (p <= 65_535).then_some((&value[..c], Some(p as u16)))
             }
             None => Some((value, None)),
         }
@@ -275,16 +258,14 @@ compact_items! {
     #[cold] #[inline(never)] fn pchar_scalar_scan<const FIND_Q: bool>(pq: &[u8], br: bool, mut q: Option<usize>, base: usize) -> Option<Option<usize>> {
         let mut i = 0;
         while i < pq.len() {
-            let s = pchar_step(pq, i, br);
-            if s == 0 { return None; }
+            let s = pchar_step(pq, i, br); if s == 0 { return None; }
             if FIND_Q && q.is_none() && pq[i] == b'?' { q = Some(base + i); }
             i += s;
         }
         Some(q)
     }
     #[cold] #[inline(never)] fn pchar_hybrid_scan<const FIND_Q: bool>(pq: &[u8], mut i: usize, br: bool, mut q: Option<usize>) -> Option<Option<usize>> {
-        let len = pq.len();
-        while len - i >= 16 {
+        while pq.len() - i >= 16 {
             let (c, bits) = (chunk16(pq, i), u128::from_le_bytes(bad_pchar(chunk16(pq, i))));
             if bits == 0 {
                 if FIND_Q && q.is_none() { let qm = byte_mask_16(c, b'?'); if qm != 0 { q = Some(i + qm.trailing_zeros() as usize); } }
@@ -293,18 +274,14 @@ compact_items! {
             let adv = (bits.trailing_zeros() >> 3) as usize;
             if FIND_Q && q.is_none() && adv > 0 { let qm = byte_mask_16(c, b'?') & ((1u16 << adv) - 1); if qm != 0 { q = Some(i + qm.trailing_zeros() as usize); } }
             i += adv;
-            let s = pchar_step(pq, i, br);
-            if s == 0 { return None; }
+            let s = pchar_step(pq, i, br); if s == 0 { return None; }
             if FIND_Q && q.is_none() && pq[i] == b'?' { q = Some(i); }
             i += s;
         }
-        if i >= len { Some(q) } else { pchar_scalar_scan::<FIND_Q>(&pq[i..], br, q, i) }
+        if i >= pq.len() { Some(q) } else { pchar_scalar_scan::<FIND_Q>(&pq[i..], br, q, i) }
     }
     #[inline(never)] fn pchar_long_scan<const FIND_Q: bool>(pq: &[u8], br: bool) -> Option<Option<usize>> {
-        if !FIND_Q {
-            let pos = scan_ge16_pos(pq, bad_pchar);
-            return if pos == pq.len() { Some(None) } else { pchar_hybrid_scan::<false>(pq, pos, br, None) };
-        }
+        if !FIND_Q { let pos = scan_ge16_pos(pq, bad_pchar); return if pos == pq.len() { Some(None) } else { pchar_hybrid_scan::<false>(pq, pos, br, None) }; }
         let (len, (chunks, rem), mut i, mut q) = (pq.len(), pq.as_chunks::<16>(), 0usize, None);
         for c in chunks {
             if u128::from_ne_bytes(bad_pchar(c)) != 0 { return pchar_hybrid_scan::<true>(pq, i, br, q); }
@@ -600,21 +577,22 @@ compact_items! {
             while i < len && s[i] == b'&' { i += 1; }
             if i == len { self.rest = b""; return None; }
             let (start, mut eq) = (i, None);
+            let split = |end, eq: Option<usize>| match eq { Some(e) => (&s[start..e], &s[e + 1..end]), None => (&s[start..end], b"".as_slice()) };
             while i + 8 <= len {
                 let w = read_le_u64(s, i);
                 let amp = _swar::word_has_mask(w, b'&');
                 if eq.is_none() { let eqm = _swar::word_has_mask(w, b'='); if eqm != 0 && (amp == 0 || eqm.trailing_zeros() < amp.trailing_zeros()) { eq = Some(i + (eqm.trailing_zeros() >> 3) as usize); } }
-                if amp != 0 { let end = i + (amp.trailing_zeros() >> 3) as usize; self.rest = &s[end + 1..]; return Some(match eq { Some(e) => (&s[start..e], &s[e + 1..end]), None => (&s[start..end], b"") }); }
+                if amp != 0 { let end = i + (amp.trailing_zeros() >> 3) as usize; self.rest = &s[end + 1..]; return Some(split(end, eq)); }
                 i += 8;
             }
             while i < len {
                 let b = s[i];
-                if b == b'&' { self.rest = &s[i + 1..]; return Some(match eq { Some(e) => (&s[start..e], &s[e + 1..i]), None => (&s[start..i], b"") }); }
+                if b == b'&' { self.rest = &s[i + 1..]; return Some(split(i, eq)); }
                 if b == b'=' && eq.is_none() { eq = Some(i); }
                 i += 1;
             }
             self.rest = b"";
-            Some(match eq { Some(e) => (&s[start..e], &s[e + 1..len]), None => (&s[start..len], b"") })
+            Some(split(len, eq))
         }
     }
     impl core::iter::FusedIterator for QueryIter<'_> {}
@@ -652,28 +630,20 @@ compact_items! {
     });
     impl From<SinkOverflow> for UriNormalizeError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
     impl<'a> Decoded<'a> {
-        /// Returns `true` when the zero-copy fast path was taken.
-        #[inline(always)] pub const fn is_borrowed(&self) -> bool { matches!(self, Self::Borrowed(_)) }
-        /// Returns the borrowed input slice if the zero-copy fast path was taken.
-        #[inline(always)] pub const fn as_borrowed(&self) -> Option<&'a [u8]> { match *self { Self::Borrowed(s) => Some(s), Self::Written(_) => None } }
-        /// Returns the number of bytes written to the destination sink if the slow path was taken.
-        #[inline(always)] pub const fn written_len(&self) -> Option<usize> { match *self { Self::Borrowed(_) => None, Self::Written(n) => Some(n) } }
+        #[doc = "Returns `true` when the zero-copy fast path was taken."] #[inline(always)] pub const fn is_borrowed(&self) -> bool { matches!(self, Self::Borrowed(_)) }
+        #[doc = "Returns the borrowed input slice if the zero-copy fast path was taken."] #[inline(always)] pub const fn as_borrowed(&self) -> Option<&'a [u8]> { match *self { Self::Borrowed(s) => Some(s), Self::Written(_) => None } }
+        #[doc = "Returns the number of bytes written to the destination sink if the slow path was taken."] #[inline(always)] pub const fn written_len(&self) -> Option<usize> { match *self { Self::Borrowed(_) => None, Self::Written(n) => Some(n) } }
     }
     #[inline(always)] fn decode_pct(s: &[u8], i: usize) -> Result<u8, UriNormalizeError> {
         let hex = s.get(i + 1..i + 3).ok_or(UriNormalizeError::InvalidPercentEncoding)?;
         let (hi, lo) = (HEX_LUT[hex[0] as usize], HEX_LUT[hex[1] as usize]);
         bail_if!((hi | lo) == 0xFF, UriNormalizeError::InvalidPercentEncoding);
-        let decoded = (hi << 4) | lo;
-        bail_if!(decoded == 0, UriNormalizeError::EmbeddedNul);
-        Ok(decoded)
+        let d = (hi << 4) | lo; bail_if!(d == 0, UriNormalizeError::EmbeddedNul); Ok(d)
     }
     #[inline(always)] fn is_dot_segment_at(p: &[u8], d: usize) -> bool { match p.get(d + 1) { None | Some(b'/') => true, Some(b'.') => matches!(p.get(d + 2), None | Some(b'/')), _ => false } }
     #[inline(always)] fn scan_path_chunk16<const NORM: bool>(path: &[u8], off: usize, c: &[u8; 16], prev_sl: bool) -> Result<(Option<usize>, bool), UriNormalizeError> {
         let (zm, pm) = (byte_mask_16(c, 0), byte_mask_16(c, b'%'));
-        if !NORM {
-            if (zm | pm) != 0 { bail_if!(zm != 0, UriNormalizeError::EmbeddedNul); return Ok((Some(off + pm.trailing_zeros() as usize), false)); }
-            return Ok((None, false));
-        }
+        if !NORM { return if (zm | pm) != 0 { bail_if!(zm != 0, UriNormalizeError::EmbeddedNul); Ok((Some(off + pm.trailing_zeros() as usize), false)) } else { Ok((None, false)) }; }
         let (sm, dm) = (byte_mask_16(c, b'/'), byte_mask_16(c, b'.'));
         let aft = (sm << 1) | u16::from(prev_sl);
         let (dd, mut da) = (aft & sm, aft & dm);
@@ -682,37 +652,21 @@ compact_items! {
         let mut dirty = usize::MAX;
         if pm != 0 { dirty = off + pm.trailing_zeros() as usize; }
         if dd != 0 { dirty = dirty.min(off + dd.trailing_zeros() as usize); }
-        while da != 0 {
-            let at = off + da.trailing_zeros() as usize;
-            if at >= dirty { break; }
-            if is_dot_segment_at(path, at) { dirty = at; break; }
-            da &= da - 1;
-        }
+        while da != 0 { let at = off + da.trailing_zeros() as usize; if at >= dirty { break; } else if is_dot_segment_at(path, at) { dirty = at; break; } da &= da - 1; }
         Ok(((dirty != usize::MAX).then_some(dirty), (sm >> 15) != 0))
     }
     #[inline(always)] fn scan_path_swar<const NORM: bool>(path: &[u8], mut prev_sl: bool) -> Result<Option<usize>, UriNormalizeError> {
         let len = path.len();
         if len >= 16 {
             let ((chunks, rem), mut i) = (path.as_chunks::<16>(), 0usize);
-            for c in chunks {
-                let (dirty, next_sl) = scan_path_chunk16::<NORM>(path, i, c, prev_sl)?;
-                if dirty.is_some() { return Ok(dirty); }
-                prev_sl = next_sl; i += 16;
-            }
-            if !rem.is_empty() {
-                let tail = len - 16;
-                let (dirty, _) = scan_path_chunk16::<NORM>(path, tail, chunk16(path, tail), if tail == 0 { prev_sl } else { path[tail - 1] == b'/' })?;
-                if dirty.is_some() { return Ok(dirty); }
-            }
+            for c in chunks { let (d, ns) = scan_path_chunk16::<NORM>(path, i, c, prev_sl)?; if d.is_some() { return Ok(d); } (prev_sl, i) = (ns, i + 16); }
+            if !rem.is_empty() { let tail = len - 16; return Ok(scan_path_chunk16::<NORM>(path, tail, chunk16(path, tail), if tail == 0 { prev_sl } else { path[tail - 1] == b'/' })?.0); }
             return Ok(None);
         }
         for (i, &b) in path.iter().enumerate() {
             bail_if!(b == 0, UriNormalizeError::EmbeddedNul);
             if b == b'%' { return Ok(Some(i)); }
-            if NORM {
-                if b == b'/' { if prev_sl { return Ok(Some(i)); } prev_sl = true; }
-                else { if prev_sl && b == b'.' && is_dot_segment_at(path, i) { return Ok(Some(i)); } prev_sl = false; }
-            }
+            if NORM { if b == b'/' { if prev_sl { return Ok(Some(i)); } prev_sl = true; } else { if prev_sl && b == b'.' && is_dot_segment_at(path, i) { return Ok(Some(i)); } prev_sl = false; } }
         }
         Ok(None)
     }
@@ -730,21 +684,16 @@ compact_items! {
         })
     }
     #[inline(always)] fn decoded_to_slice<'a>(input: &'a [u8], buf: &'a mut [u8], f: impl FnOnce(&'a [u8], &mut SliceSink<'a>) -> Result<Decoded<'a>, UriNormalizeError>) -> Result<&'a [u8], UriNormalizeError> {
-        let mut sink = SliceSink::new(buf);
-        match f(input, &mut sink)? { Decoded::Borrowed(s) => Ok(s), Decoded::Written(_) => Ok(sink.into_written()) }
+        let mut sink = SliceSink::new(buf); match f(input, &mut sink)? { Decoded::Borrowed(s) => Ok(s), Decoded::Written(_) => Ok(sink.into_written()) }
     }
     #[cfg(feature = "alloc")] #[inline(always)] fn decoded_to_cow<'a>(input: &'a [u8], f: impl FnOnce(&'a [u8], &mut Vec<u8>) -> Result<Decoded<'a>, UriNormalizeError>) -> Result<Cow<'a, [u8]>, UriNormalizeError> {
-        let mut out = Vec::new();
-        match f(input, &mut out)? { Decoded::Borrowed(s) => Ok(Cow::Borrowed(s)), Decoded::Written(_) => Ok(Cow::Owned(out)) }
+        let mut out = Vec::new(); match f(input, &mut out)? { Decoded::Borrowed(s) => Ok(Cow::Borrowed(s)), Decoded::Written(_) => Ok(Cow::Owned(out)) }
     }
-    /// Percent-decodes `input` (RFC 3986 §2.1) using a single-pass SWAR fast path and O(1) hex LUT.
-    #[inline] pub fn percent_decode<'a, S: ByteSink + ?Sized>(input: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> {
-        match scan_pct_or_nul_swar(input)? { None => Ok(Decoded::Borrowed(input)), Some(first_pct) => Ok(Decoded::Written(percent_decode_slow(input, first_pct, out)?)) }
+    #[doc = "Percent-decodes `input` (RFC 3986 §2.1) using a single-pass SWAR fast path and O(1) hex LUT."] #[inline] pub fn percent_decode<'a, S: ByteSink + ?Sized>(input: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> {
+        match scan_pct_or_nul_swar(input)? { None => Ok(Decoded::Borrowed(input)), Some(p) => Ok(Decoded::Written(percent_decode_slow(input, p, out)?)) }
     }
-    /// Percent-decodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when no `%` is present.
-    #[inline] pub fn percent_decode_slice<'a>(input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> { decoded_to_slice(input, buf, percent_decode) }
-    /// Percent-decodes `input`, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when decoded.
-    #[cfg(feature = "alloc")] #[inline] pub fn percent_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> { decoded_to_cow(input, percent_decode) }
+    #[doc = "Percent-decodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when no `%` is present."] #[inline] pub fn percent_decode_slice<'a>(input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> { decoded_to_slice(input, buf, percent_decode) }
+    #[doc = "Percent-decodes `input`, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when decoded."] #[cfg(feature = "alloc")] #[inline] pub fn percent_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> { decoded_to_cow(input, percent_decode) }
     #[inline(always)] fn find_dirty_path_swar(path: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
         if path.is_empty() { return Ok(None); }
         bail_if!(path[0] == 0, UriNormalizeError::EmbeddedNul);
@@ -782,20 +731,22 @@ compact_items! {
         let (start, mut overflow) = (out.len(), false);
         let res = write_atomic(out, |o| {
             let (mut seg_starts, mut depth) = ([0usize; CAP], 0usize);
+            macro_rules! push_seg { ($pos:expr) => {{ if depth >= CAP { bail_if!(CAP >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); overflow = true; return Ok(()); } (seg_starts[depth], depth) = ($pos, depth + 1); }}; }
+            macro_rules! start_seg { ($bytes:expr) => {{ if !begin_segment(&mut seg_starts, &mut depth, o)? { overflow = true; return Ok(()); } o.try_extend_from_slice($bytes)?; }}; }
             let (mut i, mut trailing_slash, mut cur) = if let Some(last_sl) = path[..dirty].iter().rposition(|&b| b == b'/') {
-                if last_sl == 0 { o.try_push(b'/')?; let mut idx = 1usize; let c = next_decoded_byte(path, &mut idx)?; (idx, true, c) }
+                if last_sl == 0 { o.try_push(b'/')?; }
                 else {
                     (seg_starts[0], depth) = (start + usize::from(path[0] == b'/'), 1);
                     let mut p = 1usize;
                     while p + 16 <= last_sl {
                         let mut m = byte_mask_16(chunk16(path, p), b'/');
-                        while m != 0 { if depth >= CAP { bail_if!(CAP >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); overflow = true; return Ok(()); } (seg_starts[depth], depth, m) = (start + p + m.trailing_zeros() as usize, depth + 1, m & (m - 1)); }
+                        while m != 0 { push_seg!(start + p + m.trailing_zeros() as usize); m &= m - 1; }
                         p += 16;
                     }
-                    while p < last_sl { if path[p] == b'/' { if depth >= CAP { bail_if!(CAP >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); overflow = true; return Ok(()); } (seg_starts[depth], depth) = (start + p, depth + 1); } p += 1; }
+                    while p < last_sl { if path[p] == b'/' { push_seg!(start + p); } p += 1; }
                     o.try_extend_from_slice(&path[..last_sl])?;
-                    let mut idx = last_sl + 1; let c = next_decoded_byte(path, &mut idx)?; (idx, true, c)
                 }
+                let mut idx = last_sl + 1; let c = next_decoded_byte(path, &mut idx)?; (idx, true, c)
             } else {
                 let mut idx = 0usize; let Some(first) = next_decoded_byte(path, &mut idx)? else { return Ok(()) };
                 let leading_slash = first == b'/'; if leading_slash { o.try_push(b'/')?; }
@@ -803,7 +754,7 @@ compact_items! {
             };
             while let Some(b) = cur {
                 if b == b'/' { (trailing_slash, cur) = (true, next_decoded_byte(path, &mut i)?); continue; }
-                let prefix: &[u8] = if b == b'.' {
+                if b == b'.' {
                     match next_decoded_byte(path, &mut i)? {
                         None => { trailing_slash = true; break; }
                         Some(b'/') => { (trailing_slash, cur) = (true, next_decoded_byte(path, &mut i)?); continue; }
@@ -814,21 +765,18 @@ compact_items! {
                                 if nxt.is_none() { break; }
                                 cur = next_decoded_byte(path, &mut i)?; continue;
                             }
-                            Some(c) => { if !begin_segment(&mut seg_starts, &mut depth, o)? { overflow = true; return Ok(()); } o.try_extend_from_slice(&[b'.', b'.', c])?; &[] }
+                            Some(c) => start_seg!(&[b'.', b'.', c]),
                         },
-                        Some(c) => { if !begin_segment(&mut seg_starts, &mut depth, o)? { overflow = true; return Ok(()); } o.try_extend_from_slice(&[b'.', c])?; &[] }
+                        Some(c) => start_seg!(&[b'.', c]),
                     }
-                } else { if !begin_segment(&mut seg_starts, &mut depth, o)? { overflow = true; return Ok(()); } &[b] };
-                if !prefix.is_empty() { o.try_extend_from_slice(prefix)?; }
+                } else { start_seg!(&[b]); }
                 trailing_slash = false;
                 loop {
                     let j = scan_seg_delim_swar(path, i)?;
                     if j > i { o.try_extend_from_slice(&path[i..j])?; }
                     if j == path.len() { cur = None; break; }
-                    if path[j] == b'/' { i = j + 1; (trailing_slash, cur) = (true, next_decoded_byte(path, &mut i)?); break; }
-                    let d = decode_pct(path, j)?; i = j + 3;
-                    if d == b'/' { (trailing_slash, cur) = (true, next_decoded_byte(path, &mut i)?); break; }
-                    o.try_push(d)?;
+                    let is_sl = if path[j] == b'/' { i = j + 1; true } else { let d = decode_pct(path, j)?; i = j + 3; if d != b'/' { o.try_push(d)?; false } else { true } };
+                    if is_sl { (trailing_slash, cur) = (true, next_decoded_byte(path, &mut i)?); break; }
                 }
             }
             if trailing_slash && depth > 0 { o.try_push(b'/')?; }

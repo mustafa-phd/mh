@@ -90,17 +90,9 @@ const HUFFMAN_LENS: [u8; 257] = [
 compact_items! {
     impl_error_display!(HuffmanError { InvalidCode => "invalid Huffman code or padding", OutputTooLarge => "Huffman decoded output exceeded maximum length" });
     const HUFFMAN_ENC: [u64; 256] = { let (mut t, mut i) = ([0u64; 256], 0); while i < 256 { (t[i], i) = (((HUFFMAN_CODES[i] as u64) << 8) | (HUFFMAN_LENS[i] as u64), i + 1); } t };
-    const FAST_BITS: u32 = 13;
-    const FAST_SINGLE_MAX_BITS: u32 = 12;
-    const FAST_SIZE: usize = 1 << FAST_BITS;
-    const FAST_MASK: usize = FAST_SIZE - 1;
-    const FAST_SHIFT: u32 = 64 - FAST_BITS;
-    const CC_SHIFT: u32 = 12;
-    const CC_NOT_LOWER_TCHAR: u32 = 1 << CC_SHIFT;
-    const CC_UNDERSCORE: u32 = 1 << (CC_SHIFT + 1);
-    const CC_OWS: u32 = 1 << (CC_SHIFT + 2);
-    const CC_NOT_PCHAR: u32 = 1 << (CC_SHIFT + 3);
-    const CC_SLOW_ALL: u32 = CC_NOT_LOWER_TCHAR | CC_NOT_PCHAR;
+    const FAST_BITS: u32 = 13; const FAST_SINGLE_MAX_BITS: u32 = 12; const FAST_SIZE: usize = 1 << FAST_BITS; const FAST_MASK: usize = FAST_SIZE - 1; const FAST_SHIFT: u32 = 64 - FAST_BITS;
+    const CC_SHIFT: u32 = 12; const CC_NOT_LOWER_TCHAR: u32 = 1 << CC_SHIFT; const CC_UNDERSCORE: u32 = 1 << (CC_SHIFT + 1);
+    const CC_OWS: u32 = 1 << (CC_SHIFT + 2); const CC_NOT_PCHAR: u32 = 1 << (CC_SHIFT + 3); const CC_SLOW_ALL: u32 = CC_NOT_LOWER_TCHAR | CC_NOT_PCHAR;
     const BYTE_CC: [u8; 256] = { let (mut t, mut i) = ([0u8; 256], 0); while i < 256 { (t[i], i) = ((byte_char_class_u32(i as u8) >> CC_SHIFT) as u8, i + 1); } t };
     const CC_TO_FLAGS: [u8; 32] = {
         let (mut t, mut i) = ([0u8; 32], 0);
