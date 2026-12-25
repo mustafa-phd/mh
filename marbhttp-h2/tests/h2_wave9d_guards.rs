@@ -1,13 +1,12 @@
 mod common;
-#[path = "common/hdr.rs"]
-mod hdr;
+#[path = "common/hdr_end.rs"]
+mod hdr_end;
 marbhttp_header_secure::compact_items! {
-    use common::{enc_frame, enc_headers as encode_block};
+    use common::{enc_frame, enc_headers as encode_block}; use hdr_end::hdr_f;
     use marbhttp_h2::{encode_frame, encode_settings, validate_h2_request, Frame, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, Setting, SettingId};
     use marbhttp_header_secure::{SecureConfig, SecureError};
     fn make_server() -> H2Connection { H2Connection::new(H2Config::new().with_require_preface(false)) }
     fn make_client() -> H2Connection { H2Connection::new(H2Config::new().with_role(H2Role::Client).with_require_preface(false)) }
-    fn hdr_f(sid: u32, es: bool, blk: &[u8]) -> Vec<u8> { hdr::hdr_f(sid, es, true, blk) }
     fn open_client_stream(conn: &mut H2Connection, stream_id: u32, path: &[u8]) {
         let wire = hdr_f(stream_id, false, &encode_block(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", path)], 0));
         let (ev, consumed) = conn.feed_frame(&wire).unwrap();

@@ -15,8 +15,7 @@ pub_consts! {
 
 macro_rules! static_tbl { ($($k:literal => $v:literal;)*) => { [$(($k, $v),)*] }; }
 
-/// All 61 RFC 7541 Appendix A static table entries (1-based index `i` maps to `STATIC_TABLE[i - 1]`).
-pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = static_tbl! {
+const STATIC_RAW: [(&[u8], &[u8]); 61] = static_tbl! {
     b":authority" => b""; b":method" => b"GET"; b":method" => b"POST"; b":path" => b"/"; b":path" => b"/index.html"; b":scheme" => b"http"; b":scheme" => b"https"; b":status" => b"200"; b":status" => b"204";
     b":status" => b"206"; b":status" => b"304"; b":status" => b"400"; b":status" => b"404"; b":status" => b"500"; b"accept-charset" => b""; b"accept-encoding" => b"gzip, deflate"; b"accept-language" => b"";
     b"accept-ranges" => b""; b"accept" => b""; b"access-control-allow-origin" => b""; b"age" => b""; b"allow" => b""; b"authorization" => b""; b"cache-control" => b""; b"content-disposition" => b"";
@@ -25,6 +24,24 @@ pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = static_tbl! {
     b"if-unmodified-since" => b""; b"last-modified" => b""; b"link" => b""; b"location" => b""; b"max-forwards" => b""; b"proxy-authenticate" => b""; b"proxy-authorization" => b""; b"range" => b"";
     b"referer" => b""; b"refresh" => b""; b"retry-after" => b""; b"server" => b""; b"set-cookie" => b""; b"strict-transport-security" => b""; b"transfer-encoding" => b""; b"user-agent" => b"";
     b"vary" => b""; b"via" => b""; b"www-authenticate" => b"";
+};
+
+const STATIC_ARENA_LEN: usize = { let (mut s, mut i) = (0usize, 0usize); while i < STATIC_RAW.len() { s += STATIC_RAW[i].0.len() + STATIC_RAW[i].1.len(); i += 1; } s };
+const STATIC_PACKED_BUF: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = { let (mut buf, mut off, mut i) = ([0u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD], 0usize, 0usize); while i < STATIC_RAW.len() { let (k, v) = STATIC_RAW[i]; let (mut j, mut m) = (0usize, 0usize); while j < k.len() { buf[off + j] = k[j]; j += 1; } while m < v.len() { buf[off + k.len() + m] = v[m]; m += 1; } off += k.len() + v.len(); i += 1; } buf };
+const STATIC_META_U32: [u32; 64] = { let (mut m, mut off, mut i) = ([0u32; 64], 0usize, 1usize); while i <= STATIC_RAW.len() { let (k, v) = STATIC_RAW[i - 1]; let (nl, t) = (k.len(), k.len() + v.len()); let pf = PROV_VALID_VALUE | if i >= 15 && i != 57 { PROV_VALID_NAME | PROV_NON_FORBIDDEN } else { 0 } | if i == 4 || i == 5 { PROV_VALID_PCHAR } else { 0 }; let rk = match i { 1 => RK_AUTH, 2 | 3 => RK_METHOD, 4 | 5 => RK_PATH, 6 | 7 => RK_SCHEME, 28 => RK_CL, 8..=14 | 38 | 57 => RK_OTHER, _ => RK_REG }; m[i] = (off as u32) | ((nl as u32) << 12) | ((t as u32) << 18) | ((pf as u32) << 24) | ((rk as u32) << 28); off += t; i += 1; } m };
+
+/// All 61 RFC 7541 Appendix A static table entries (1-based index `i` maps to `STATIC_TABLE[i - 1]`).
+pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
+    let (mut t, mut i) = ([(&[] as &[u8], &[] as &[u8]); 61], 0usize);
+    while i < 61 {
+        let m = STATIC_META_U32[i + 1];
+        let (o, nl, tot) = ((m & 0xFFF) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 18) & 0x3F) as usize);
+        let (_, tail) = STATIC_PACKED_BUF.as_slice().split_at(o);
+        let (pair, _) = tail.split_at(tot);
+        t[i] = pair.split_at(nl);
+        i += 1;
+    }
+    t
 };
 
 compact_items! {
@@ -75,9 +92,6 @@ compact_items! {
     #[cold] #[inline(never)] fn find_static_non_pseudo_exact(name: &[u8], value: &[u8]) -> Option<u8> { if value.is_empty() { if name.len() < 3 { return None; } let idx = STATIC_NAME_HASH[static_name_slot(name)] as usize; return (idx != 0 && idx != 16 && eq_bytes(STATIC_TABLE[idx - 1].0, name)).then_some(0x80 | (idx as u8)); } (value.len() == 13 && name.len() == 15 && eq_bytes(value, b"gzip, deflate") && eq_bytes(name, b"accept-encoding")).then_some(0x80 | 16) }
     #[inline(always)] fn find_static_exact_warm(name: &[u8], value: &[u8]) -> Option<u8> { let vl = value.len(); if !name.is_empty() && name[0] == b':' { return if vl <= 11 { match find_static_pseudo(name, value) { Some((idx, true)) => Some(0x80 | (idx as u8)), _ => None } } else { None }; } else if vl == 0 || vl == 13 { return find_static_non_pseudo_exact(name, value); } None }
     #[inline(always)] fn find_static(name: &[u8], value: &[u8]) -> Option<(usize, bool)> { if name.len() < 3 { return None; } else if name[0] == b':' { return find_static_pseudo(name, value); } let idx = STATIC_NAME_HASH[static_name_slot(name)] as usize; (idx != 0 && eq_bytes(STATIC_TABLE[idx - 1].0, name)).then(|| (idx, if idx == 16 { eq_bytes(value, b"gzip, deflate") } else { value.is_empty() })) }
-    const STATIC_ARENA_LEN: usize = { let (mut s, mut i) = (0usize, 0usize); while i < STATIC_TABLE.len() { s += STATIC_TABLE[i].0.len() + STATIC_TABLE[i].1.len(); i += 1; } s };
-    const STATIC_PACKED_BUF: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = { let (mut buf, mut off, mut i) = ([0u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD], 0usize, 0usize); while i < STATIC_TABLE.len() { let (k, v) = STATIC_TABLE[i]; let (mut j, mut m) = (0usize, 0usize); while j < k.len() { buf[off + j] = k[j]; j += 1; } while m < v.len() { buf[off + k.len() + m] = v[m]; m += 1; } off += k.len() + v.len(); i += 1; } buf };
-    const STATIC_META_U32: [u32; 64] = { let (mut m, mut off, mut i) = ([0u32; 64], 0usize, 1usize); while i <= STATIC_TABLE.len() { let (k, v) = STATIC_TABLE[i - 1]; let (nl, t) = (k.len(), k.len() + v.len()); let pf = PROV_VALID_VALUE | if i >= 15 && i != 57 { PROV_VALID_NAME | PROV_NON_FORBIDDEN } else { 0 } | if i == 4 || i == 5 { PROV_VALID_PCHAR } else { 0 }; let rk = match i { 1 => RK_AUTH, 2 | 3 => RK_METHOD, 4 | 5 => RK_PATH, 6 | 7 => RK_SCHEME, 28 => RK_CL, 8..=14 | 38 | 57 => RK_OTHER, _ => RK_REG }; m[i] = (off as u32) | ((nl as u32) << 12) | ((t as u32) << 18) | ((pf as u32) << 24) | ((rk as u32) << 28); off += t; i += 1; } m };
     const STATIC_SPAN_HEADERS: [SpanHeader; 64] = { let (mut h, mut i) = ([SpanHeader { name: ZERO_SPAN, value: ZERO_SPAN }; 64], 0usize); while i < STATIC_TABLE.len() { let m = STATIC_META_U32[i + 1]; let (o, nl, t) = (m & 0xFFF, (m >> 12) & 0x3F, (m >> 18) & 0x3F); h[i] = SpanHeader { name: Span { off: o, len: nl }, value: Span { off: o + nl, len: t - nl } }; i += 1; } h };
     #[inline(always)] const fn pack_prov(flags: u8) -> u64 { ((flags & 0x0F) as u64).wrapping_mul(0x0000_2000_4000_8001) & 0x0001_0001_0001_0001 }
     #[inline(always)] fn classify_lit_name(nb: &[u8], clean_n: bool) -> (u8, u8, bool) { let nl = nb.len(); let non_forb = clean_n && nl > 0 && nb != b"te" && !is_forbidden_header_name(nb); let rk = if non_forb { if nl == 4 && nb == b"host" { RK_OTHER } else if nl == 14 && nb == b"content-length" { RK_CL } else { RK_REG } } else if nb == b":path" { RK_PATH } else if nb == b":authority" { RK_AUTH } else { RK_OTHER }; (u8::from(clean_n) | (u8::from(non_forb) << 2), rk, nl == 8 && nb == b"priority") }
