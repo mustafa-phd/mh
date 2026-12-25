@@ -116,11 +116,7 @@ compact_items! {
         #[inline(always)] fn push_hdr_flags(&mut self, hdr: SpanHeader, flags: u8) { self.block_used = true; self.block.push_span_header_provenance(hdr, (flags & PROV_VALID_NAME) != 0, (flags & PROV_VALID_VALUE) != 0, (flags & PROV_NON_FORBIDDEN) != 0, (flags & PROV_VALID_PCHAR) != 0, (flags & PROV_NEVER_INDEXED) != 0); }
         #[inline(always)] fn decode_str_general<const PREFIX_BITS: u8, const H_BIT: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, u8), H3Error> { self.block_used = true; self.block.decode_string_with_flags::<PREFIX_BITS, H_BIT>(buf, max_add).map_err(|e| map_str_err(e, H3Error::QpackDecompressionFailed)) }
         #[cold] #[inline(never)] fn materialize_static(&mut self) { let len = self.static_len as usize; if len == 0 { return; } let (mask, saved) = (self.static_mask as u64, self.static_hdrs); self.clear(); self.block_used = true; for (i, &h) in saved[..len].iter().enumerate() { self.block.push_packed_pair_padded(&STATIC.blob, h.name.off as usize, (h.name.len + h.value.len) as usize, h.name.len as usize, if ((mask >> i) & 1) != 0 { PROV_VALID_NAME | PROV_VALID_VALUE | PROV_NON_FORBIDDEN } else { PROV_VALID_VALUE }); } }
-        #[cold] #[inline(never)] fn materialize_fast(&mut self) {
-            let (len, prov) = (self.fast_hdr_len as usize, self.fast_prov); if len == 0 { return; } let Some(fast) = self.fast.take() else { return }; self.clear(); self.block_used = true;
-            for (i, &h) in fast.headers[..len].iter().enumerate() { let (ns, vs) = (self.block.append_bytes(h.name.as_slice(&fast.buf[..fast.buf_len])), self.block.append_bytes(h.value.as_slice(&fast.buf[..fast.buf_len]))); self.block.push_span_header_provenance(SpanHeader { name: ns, value: vs }, ((prov >> i) & 1) != 0, ((prov >> (16 + i)) & 1) != 0, ((prov >> (32 + i)) & 1) != 0, ((prov >> (48 + i)) & 1) != 0, false); }
-            self.fast = Some(fast);
-        }
+        #[cold] #[inline(never)] fn materialize_fast(&mut self) { let (len, prov) = (self.fast_hdr_len as usize, self.fast_prov); if len == 0 { return; } let Some(fast) = self.fast.take() else { return }; self.clear(); self.block_used = true; for (i, &h) in fast.headers[..len].iter().enumerate() { let (ns, vs) = (self.block.append_bytes(h.name.as_slice(&fast.buf[..fast.buf_len])), self.block.append_bytes(h.value.as_slice(&fast.buf[..fast.buf_len]))); self.block.push_span_header_provenance(SpanHeader { name: ns, value: vs }, ((prov >> i) & 1) != 0, ((prov >> (16 + i)) & 1) != 0, ((prov >> (32 + i)) & 1) != 0, ((prov >> (48 + i)) & 1) != 0, false); } self.fast = Some(fast); }
         #[doc = "Returns the contiguous backing byte buffer."] #[inline(always)] pub fn buffer(&self) -> &[u8] { if self.fast_hdr_len != 0 { let f = self.fast.as_deref().unwrap(); &f.buf[..f.buf_len] } else if self.static_len != 0 { &STATIC.blob[..STATIC_BLOB_LEN] } else { self.block.buffer() } }
         #[doc = "Returns the decoded [`SpanHeader`] span slice."] #[inline(always)] pub fn headers(&self) -> &[SpanHeader] { if self.fast_hdr_len != 0 { &self.fast.as_deref().unwrap().headers[..self.fast_hdr_len as usize] } else if self.static_len != 0 { &self.static_hdrs[..self.static_len as usize] } else { self.block.headers() } }
         #[doc = "Returns the number of decoded headers."] #[inline(always)] pub fn len(&self) -> usize { if self.fast_hdr_len != 0 { self.fast_hdr_len as usize } else if self.static_len != 0 { self.static_len as usize } else { self.block.len() } }
@@ -178,13 +174,7 @@ impl QpackDynamicTable {
         #[inline] pub(crate) fn insert_unvalidated_hashed(&mut self, name: &[u8], value: &[u8], pair_hash: u64) -> Result<u64, H3Error> { let abs = self.arena.insert(name, value, 0, false).ok_or(H3Error::QpackEncoderStreamError)?; if self.indexed { let tag = abs + 1; self.exact_index.insert(pair_hash as usize, tag); self.name_index.insert(fast_hash_slice(name) as usize, tag); } Ok(abs) }
         fn insert_static_name(&mut self, name: &[u8], value: &[u8], is_safe_regular: bool, is_path: bool) -> Result<u64, H3Error> { self.insert_with_meta(name, value, if is_safe_regular { SAFE_STATIC_NAME_BIT | SAFE_NON_FORBIDDEN_BIT } else { 0 } | Self::val_meta(is_path, value)) }
         pub(crate) fn insert_from_self(&mut self, rel_idx: u64, override_val: Option<&[u8]>) -> Result<u64, H3Error> { let src_entry = self.insert_count().checked_sub(rel_idx.checked_add(1).ok_or(H3Error::QpackEncoderStreamError)?).and_then(|a| self.arena.get_absolute_meta(a)); let src_meta = src_entry.map_or(0, |e| e.meta & SAFE_META_MASK); let meta = match override_val { Some(v) => (src_meta & (SAFE_STATIC_NAME_BIT | SAFE_NON_FORBIDDEN_BIT)) | Self::val_meta(src_entry.is_some_and(|e| &self.arena.buffer()[e.off as usize..e.off as usize + e.name_len as usize] == b":path"), v), None => src_meta }; let abs = self.arena.insert_from_self(rel_idx, override_val, meta).ok_or(H3Error::QpackEncoderStreamError)?; self.index_entry(abs); Ok(abs) }
-        #[inline] pub(crate) fn sim_evict(&self, entry_size: usize, sim_size: &mut usize, sim_dropped: &mut u64, min_abs: u64) -> bool {
-            if entry_size > self.capacity() { return false; }
-            if sim_size.saturating_add(entry_size) <= self.capacity() { *sim_size += entry_size; return true; }
-            let (target, mut rem, mut drop, ic) = (self.capacity() - entry_size, *sim_size, *sim_dropped, self.insert_count());
-            while rem > target { if drop >= min_abs || drop >= ic { return false; } let Some(e) = self.arena.get_absolute_meta(drop) else { return false }; if (e.meta & REF_COUNT_MASK) > 0 { return false; } rem -= e.size(); drop += 1; }
-            (*sim_size, *sim_dropped) = (rem + entry_size, drop); true
-        }
+        #[inline] pub(crate) fn sim_evict(&self, entry_size: usize, sim_size: &mut usize, sim_dropped: &mut u64, min_abs: u64) -> bool { if entry_size > self.capacity() { return false; } else if sim_size.saturating_add(entry_size) <= self.capacity() { *sim_size += entry_size; return true; } let (target, mut rem, mut drop, ic) = (self.capacity() - entry_size, *sim_size, *sim_dropped, self.insert_count()); while rem > target { if drop >= min_abs || drop >= ic { return false; } let Some(e) = self.arena.get_absolute_meta(drop) else { return false }; if (e.meta & REF_COUNT_MASK) > 0 { return false; } rem -= e.size(); drop += 1; } (*sim_size, *sim_dropped) = (rem + entry_size, drop); true }
         #[inline] pub(crate) fn would_evict(&self, entry_size: usize, min_abs: u64) -> bool { let (mut s, mut d) = (self.size(), self.dropped_count()); !self.sim_evict(entry_size, &mut s, &mut d, min_abs) }
         #[inline(always)] pub(crate) fn plan_warm_headers(&self, headers: &[(&[u8], &[u8])], plans: &mut [u64; 16], max_abs: u64, drain_before: u64, sens_mask: u128) -> Option<u64> {
             let (dropped, (entries, buf, head, _)) = (self.dropped_count(), self.arena.ring_parts()); let (mask, mut ric) = (entries.len().wrapping_sub(1), 0u64);
@@ -201,13 +191,8 @@ impl QpackDynamicTable {
         #[inline(always)] pub(crate) fn is_draining(&self, abs: u64) -> bool { let len = self.len() as u64; len >= 4 && self.size().saturating_mul(4) >= self.capacity().saturating_mul(3) && abs.saturating_sub(self.dropped_count()) < (len >> 2) }
         #[doc = "Searches resident dynamic entries for `(name, value)`, returning `(abs_idx, exact_value_match)` in O(1) on indexed encoder tables or via an O(n) linear scan on unindexed decoder tables."] #[inline] pub fn find(&self, name: &[u8], value: &[u8]) -> Option<(u64, bool)> {
             if self.is_empty() { return None; }
-            if !self.indexed {
-                let mut name_hit = None;
-                for rel in 0..self.len() { let abs = self.insert_count() - 1 - rel as u64; if self.matches_exact(abs, name, value) { return Some((abs, true)); } else if name_hit.is_none() && self.matches_name(abs, name) { name_hit = Some(abs); } }
-                return name_hit.map(|a| (a, false));
-            }
-            if let Some(abs) = self.find_exact_fast(name, value, u64::MAX) { return Some((abs, true)); }
-            self.find_name_fast(name, u64::MAX).map(|abs| (abs, self.matches_exact(abs, name, value)))
+            if !self.indexed { let mut name_hit = None; for rel in 0..self.len() { let abs = self.insert_count() - 1 - rel as u64; if self.matches_exact(abs, name, value) { return Some((abs, true)); } else if name_hit.is_none() && self.matches_name(abs, name) { name_hit = Some(abs); } } return name_hit.map(|a| (a, false)); }
+            self.find_exact_fast(name, value, u64::MAX).map(|a| (a, true)).or_else(|| self.find_name_fast(name, u64::MAX).map(|a| (a, self.matches_exact(a, name, value))))
         }
     }
 }
@@ -241,28 +226,12 @@ doc_enum! {
 }
 
 compact_items! {
-    #[doc = "Encodes a [`QpackEncoderInstruction`] into any [`ByteSink`], returning bytes written."] pub fn encode_encoder_instruction_into<S: ByteSink + ?Sized>(inst: &QpackEncoderInstruction, use_huffman: bool, out: &mut S) -> Result<usize, H3Error> {
-        crate::write_atomic(out, |out| match inst {
-            QpackEncoderInstruction::SetDynamicTableCapacity(cap) => encode_prefixed_int_into(*cap, 5, 0x20, out),
-            QpackEncoderInstruction::InsertWithNameRef { is_static, name_index, value } => { encode_prefixed_int_into(*name_index, 6, if *is_static { 0xc0 } else { 0x80 }, out)?; encode_string_prefixed(value, 7, 0x80, 0x00, use_huffman, out).map_err(H3Error::from) }
-            QpackEncoderInstruction::InsertWithLiteralName { name, value } => { encode_string_prefixed(name, 5, 0x20, 0x40, use_huffman, out)?; encode_string_prefixed(value, 7, 0x80, 0x00, use_huffman, out).map_err(H3Error::from) }
-            QpackEncoderInstruction::Duplicate(rel_idx) => encode_prefixed_int_into(*rel_idx, 5, 0x00, out),
-        })
-    }
+    #[doc = "Encodes a [`QpackEncoderInstruction`] into any [`ByteSink`], returning bytes written."] pub fn encode_encoder_instruction_into<S: ByteSink + ?Sized>(inst: &QpackEncoderInstruction, use_huffman: bool, out: &mut S) -> Result<usize, H3Error> { crate::write_atomic(out, |out| match inst { QpackEncoderInstruction::SetDynamicTableCapacity(cap) => encode_prefixed_int_into(*cap, 5, 0x20, out), QpackEncoderInstruction::InsertWithNameRef { is_static, name_index, value } => { encode_prefixed_int_into(*name_index, 6, if *is_static { 0xc0 } else { 0x80 }, out)?; encode_string_prefixed(value, 7, 0x80, 0x00, use_huffman, out).map_err(H3Error::from) } QpackEncoderInstruction::InsertWithLiteralName { name, value } => { encode_string_prefixed(name, 5, 0x20, 0x40, use_huffman, out)?; encode_string_prefixed(value, 7, 0x80, 0x00, use_huffman, out).map_err(H3Error::from) } QpackEncoderInstruction::Duplicate(rel_idx) => encode_prefixed_int_into(*rel_idx, 5, 0x00, out) }) }
     #[doc = "Encodes a [`QpackEncoderInstruction`] into `out`."] #[inline] pub fn encode_encoder_instruction(inst: &QpackEncoderInstruction, use_huffman: bool, out: &mut Vec<u8>) { let _ = encode_encoder_instruction_into(inst, use_huffman, out); }
-    #[doc = "Decodes a single [`QpackEncoderInstruction`] from `buf`, enforcing `max_string_len`."] pub fn decode_encoder_instruction(buf: &[u8], max_string_len: usize) -> Result<(QpackEncoderInstruction, usize), H3Error> {
-        let &first = buf.first().ok_or(H3Error::Incomplete)?;
-        if (first & 0x80) != 0 { let ((name_index, n1), mut value) = (decode_prefixed_int(buf, 6)?, Vec::new()); let n2 = decode_string_prefixed(&buf[n1..], 7, 0x80, &mut value, max_string_len)?; Ok((QpackEncoderInstruction::InsertWithNameRef { is_static: (first & 0x40) != 0, name_index, value }, n1 + n2)) }
-        else if (first & 0x40) != 0 { let (mut name, mut value) = (Vec::new(), Vec::new()); let n1 = decode_string_prefixed(buf, 5, 0x20, &mut name, max_string_len)?; let n2 = decode_string_prefixed(&buf[n1..], 7, 0x80, &mut value, max_string_len)?; Ok((QpackEncoderInstruction::InsertWithLiteralName { name, value }, n1 + n2)) }
-        else if (first & 0x20) != 0 { decode_prefixed_int(buf, 5).map(|(cap, n)| (QpackEncoderInstruction::SetDynamicTableCapacity(cap), n)) }
-        else { decode_prefixed_int(buf, 5).map(|(rel_idx, n)| (QpackEncoderInstruction::Duplicate(rel_idx), n)) }
-    }
+    #[doc = "Decodes a single [`QpackEncoderInstruction`] from `buf`, enforcing `max_string_len`."] pub fn decode_encoder_instruction(buf: &[u8], max_string_len: usize) -> Result<(QpackEncoderInstruction, usize), H3Error> { let &first = buf.first().ok_or(H3Error::Incomplete)?; if (first & 0x80) != 0 { let ((name_index, n1), mut value) = (decode_prefixed_int(buf, 6)?, Vec::new()); let n2 = decode_string_prefixed(&buf[n1..], 7, 0x80, &mut value, max_string_len)?; Ok((QpackEncoderInstruction::InsertWithNameRef { is_static: (first & 0x40) != 0, name_index, value }, n1 + n2)) } else if (first & 0x40) != 0 { let (mut name, mut value) = (Vec::new(), Vec::new()); let n1 = decode_string_prefixed(buf, 5, 0x20, &mut name, max_string_len)?; let n2 = decode_string_prefixed(&buf[n1..], 7, 0x80, &mut value, max_string_len)?; Ok((QpackEncoderInstruction::InsertWithLiteralName { name, value }, n1 + n2)) } else if (first & 0x20) != 0 { decode_prefixed_int(buf, 5).map(|(cap, n)| (QpackEncoderInstruction::SetDynamicTableCapacity(cap), n)) } else { decode_prefixed_int(buf, 5).map(|(rel_idx, n)| (QpackEncoderInstruction::Duplicate(rel_idx), n)) } }
     #[doc = "Encodes a [`QpackDecoderInstruction`] into any [`ByteSink`], returning bytes written."] pub fn encode_decoder_instruction_into<S: ByteSink + ?Sized>(inst: QpackDecoderInstruction, out: &mut S) -> Result<usize, H3Error> { crate::write_atomic(out, |out| match inst { QpackDecoderInstruction::SectionAck(id) => encode_prefixed_int_into(id, 7, 0x80, out), QpackDecoderInstruction::StreamCancellation(id) => encode_prefixed_int_into(id, 6, 0x40, out), QpackDecoderInstruction::InsertCountIncrement(inc) => encode_prefixed_int_into(inc, 6, 0x00, out) }) }
     #[doc = "Encodes a [`QpackDecoderInstruction`] into `out`."] #[inline] pub fn encode_decoder_instruction(inst: QpackDecoderInstruction, out: &mut Vec<u8>) { let _ = encode_decoder_instruction_into(inst, out); }
-    #[doc = "Decodes a single [`QpackDecoderInstruction`] from `buf`."] pub fn decode_decoder_instruction(buf: &[u8]) -> Result<(QpackDecoderInstruction, usize), H3Error> {
-        let &first = buf.first().ok_or(H3Error::Incomplete)?;
-        if (first & 0x80) != 0 { decode_prefixed_int(buf, 7).map(|(id, n)| (QpackDecoderInstruction::SectionAck(id), n)) } else if (first & 0x40) != 0 { decode_prefixed_int(buf, 6).map(|(id, n)| (QpackDecoderInstruction::StreamCancellation(id), n)) } else { let (inc, n) = decode_prefixed_int(buf, 6)?; bail_if!(inc == 0, H3Error::QpackDecoderStreamError); Ok((QpackDecoderInstruction::InsertCountIncrement(inc), n)) }
-    }
+    #[doc = "Decodes a single [`QpackDecoderInstruction`] from `buf`."] pub fn decode_decoder_instruction(buf: &[u8]) -> Result<(QpackDecoderInstruction, usize), H3Error> { let &first = buf.first().ok_or(H3Error::Incomplete)?; if (first & 0x80) != 0 { decode_prefixed_int(buf, 7).map(|(id, n)| (QpackDecoderInstruction::SectionAck(id), n)) } else if (first & 0x40) != 0 { decode_prefixed_int(buf, 6).map(|(id, n)| (QpackDecoderInstruction::StreamCancellation(id), n)) } else { let (inc, n) = decode_prefixed_int(buf, 6)?; bail_if!(inc == 0, H3Error::QpackDecoderStreamError); Ok((QpackDecoderInstruction::InsertCountIncrement(inc), n)) } }
     #[inline] pub(crate) fn drain_decoder_stream<F: FnMut(QpackDecoderInstruction) -> Result<(), H3Error>>(buf: &[u8], mut on_inst: F) -> Result<usize, H3Error> { let mut pos = 0; while pos < buf.len() { match decode_decoder_instruction(&buf[pos..]) { Ok((inst, n)) => { on_inst(inst)?; pos += n; } Err(H3Error::Incomplete) => break, Err(H3Error::QpackIntegerOverflow) => return Err(H3Error::QpackDecoderStreamError), Err(e) => return Err(e) } } Ok(pos) }
     #[inline(always)] fn decode_required_insert_count(encoded_ric: u64, max_table_capacity: usize, total_inserts: u64) -> Result<u64, H3Error> {
         if encoded_ric == 0 { return Ok(0); }
@@ -437,7 +406,7 @@ impl QpackDecoder {
             Ok(Some((SpanHeader { name: name_span, value: Span { off: dec_start as u32, len: vlen as u32 } }, wlen, dtotal, flags, kind, prov4)))
         }
         #[inline(never)] fn decode_static_literal_fast(cache: &mut FieldCache, fast: &mut FastScratch, body: &[u8]) -> Result<Option<(u8, u64, bool)>, H3Error> {
-            let (mut pos, mut buf_len, mut hdr_len, mut state, mut prov) = (0usize, STATIC_BLOB_LEN, 0usize, 0xff40u32, 0u64);
+            let (mut pos, mut buf_len, mut hdr_len, mut state, mut max_nl, mut prov) = (0usize, STATIC_BLOB_LEN, 0usize, 0xff40u32, 0u32, 0u64);
             if body.len() >= 2 && (0xd0..=0xd5).contains(&body[0]) && (0xd6..=0xd7).contains(&body[1]) {
                 let (s0, s1) = (STATIC.spans[(body[0] - 0xc0) as usize], STATIC.spans[(body[1] - 0xc0) as usize]);
                 (fast.headers[0], fast.headers[1], fast.req.method, fast.req.scheme, pos, hdr_len, state, prov) = (s0, s1, s0.value, s1.value, 2, 2, 0xff43, 3u64 << 16);
@@ -452,7 +421,7 @@ impl QpackDecoder {
                     if (sf & SM_REG) != 0 {
                         prov |= bit | (bit << 16) | (bit << 32);
                         if (state & 0xff00) == 0xff00 { state = (state & !0xff00) | ((hdr_len as u32) << 8); }
-                        let nl_hi = (nl_u8 as u32) << 16; if nl_hi > (state & 0xffff_0000) { state = (state & 0xffff) | nl_hi; }
+                        max_nl = max_nl.max(nl_u8 as u32);
                         if (sf & SM_KIND_MASK) == SM_KIND_CL { if (state & (1 << 4)) != 0 { state &= !(1 << 6); } else { state |= 1 << 4; fast.req.cl = sp.value; } }
                     } else {
                         prov |= bit << 16;
@@ -466,7 +435,7 @@ impl QpackDecoder {
                     let f8 = read_u64_ne(body, pos); let f4 = f8 as u32; let base = field_set_base(f4); let s0 = &cache.slots[base];
                     let s = if (s0.first8 as u32) == f4 { s0 } else { &cache.slots[base + 1] };
                     let wlen = s.wire_len as usize;
-                    if wlen >= 8 && wlen <= rem && ((s.first8 ^ f8) | (s.last8 ^ read_u64_ne(body, pos + wlen - 8))) == 0 && (wlen <= 16 || Self::wire_mid_eq(&s.mid, &body[pos..pos + wlen])) {
+                    if (wlen >= 8 && wlen <= rem && ((s.first8 ^ f8) | (s.last8 ^ read_u64_ne(body, pos + wlen - 8))) == 0 && (wlen <= 16 || Self::wire_mid_eq(&s.mid, &body[pos..pos + wlen]))) || ((4..8).contains(&wlen) && (s.first8 as u32) == f4 && (s.last8 as u32) == read_u32_ne(body, pos + wlen - 4)) {
                         let (nl, vl, dlen, fl, kind, p4) = (s.name_len as u32, s.val_len as u32, s.dec_len as usize, s.flags, s.kind, s.prov4);
                         if buf_len > FAST_BUF_CAP - 64 { return Ok(None); }
                         fast.buf[buf_len..buf_len + 32].copy_from_slice(&s.dec_lo); if dlen > 32 { fast.buf[buf_len + 32..buf_len + 64].copy_from_slice(&s.dec_hi); }
@@ -476,7 +445,7 @@ impl QpackDecoder {
                         if kind == SM_KIND_REG {
                             fast.headers[hdr_len] = hdr; buf_len += dlen; prov |= PROV_EXPAND[(p4 & 15) as usize] << hdr_len;
                             if (state & 0xff00) == 0xff00 { state = (state & !0xff00) | ((hdr_len as u32) << 8); }
-                            let nl_hi = nl << 16; if nl_hi > (state & 0xffff_0000) { state = (state & 0xffff) | nl_hi; }
+                            max_nl = max_nl.max(nl);
                             state &= (((fl & HF_VAL as u16) as u32) << 6) | !(1u32 << 6);
                             (hdr_len, pos) = (hdr_len + 1, pos + wlen); continue;
                         }
@@ -486,7 +455,7 @@ impl QpackDecoder {
                 fast.headers[hdr_len] = hdr; buf_len += dlen; prov |= PROV_EXPAND[(p4 & 15) as usize] << hdr_len;
                 if kind == SM_KIND_REG {
                     if (state & 0xff00) == 0xff00 { state = (state & !0xff00) | ((hdr_len as u32) << 8); }
-                    let nl_hi = hdr.name.len << 16; if nl_hi > (state & 0xffff_0000) { state = (state & 0xffff) | nl_hi; }
+                    max_nl = max_nl.max(hdr.name.len);
                     state &= (((fl & HF_VAL as u16) as u32) << 6) | !(1u32 << 6);
                 } else if kind == SM_KIND_AUTHORITY {
                     if (state & 0xff04) == 0xff00 && (fl & HF_HOST) != 0 { state |= 4; fast.req.authority = hdr.value; } else { state &= !(1 << 6); }
@@ -494,14 +463,14 @@ impl QpackDecoder {
                     if (state & 0xff08) == 0xff00 && (fl & HF_PATH_OK) != 0 { state |= 8; fast.req.path = hdr.value; } else { state &= !(1 << 6); }
                 } else if kind == SM_KIND_CL {
                     if (state & 0xff00) == 0xff00 { state = (state & !0xff00) | ((hdr_len as u32) << 8); }
-                    let nl_hi = hdr.name.len << 16; if nl_hi > (state & 0xffff_0000) { state = (state & 0xffff) | nl_hi; }
+                    max_nl = max_nl.max(hdr.name.len);
                     if (state & (1 << 4)) != 0 { state &= !(1 << 6); } else { state |= 1 << 4; fast.req.cl = hdr.value; }
                 } else { state &= !(1 << 6); }
                 (hdr_len, pos) = (hdr_len + 1, pos + wlen);
             }
             fast.buf_len = buf_len;
             let valid = (state & 0x4f) == 0x4f;
-            if valid { let rs = (state >> 8) as u8; (fast.req.max_name_len, fast.req.regular_start, fast.req.has_cl) = ((state >> 16) as u16, if rs == 0xff { hdr_len as u8 } else { rs }, (state & (1 << 4)) != 0); }
+            if valid { let rs = (state >> 8) as u8; (fast.req.max_name_len, fast.req.regular_start, fast.req.has_cl) = (max_nl as u16, if rs == 0xff { hdr_len as u8 } else { rs }, (state & (1 << 4)) != 0); }
             Ok(Some((hdr_len as u8, prov, valid)))
         }
         #[cold] #[inline(never)] fn decode_static_literal_slow(&mut self, body: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> { scratch.clear(); self.decode_general(body, 0, RicTracker::new(0), 0, scratch, max_size) }

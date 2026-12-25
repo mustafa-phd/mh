@@ -1,7 +1,7 @@
 use marbhttp_header::{
     cond::{
-        evaluate_preconditions, format_age_into, if_match, if_modified_since, if_none_match, if_range, if_unmodified_since, parse_age, parse_cache_control, parse_etag, parse_http_date, parse_vary, CacheControl,
-        CondError, EntityTag, HttpDate, PreconditionResult, Preconditions, Vary,
+        evaluate_preconditions, format_age_into, if_match, if_modified_since, if_none_match, if_range, if_unmodified_since, parse_age, parse_cache_control, parse_etag, parse_http_date, parse_retry_after, parse_vary,
+        CacheControl, CondError, EntityTag, HttpDate, PreconditionResult, Preconditions, RetryAfter, Vary,
     },
     Method,
 };
@@ -270,4 +270,113 @@ fn cache_control_format_into_roundtrip_and_freshness_ttl() {
     // Missing Date or Expires -> None
     assert_eq!(empty.freshness_lifetime(true, Some(d_now), None), None);
     assert_eq!(empty.freshness_lifetime(true, None, Some(d_exp)), None);
+}
+
+#[test]
+fn http_date_from_unix_secs_roundtrips_leap_years_and_boundaries() {
+    // Boundaries: 0000-01-01T00:00:00Z ..= 9999-12-31T23:59:59Z
+    let min_dt = HttpDate { year: 0, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
+    let max_dt = HttpDate { year: 9999, month: 12, day: 31, hour: 23, minute: 59, second: 59 };
+    assert_eq!(HttpDate::from_unix_secs(-62_167_219_200), Some(min_dt));
+    assert_eq!(min_dt.to_unix_secs(), -62_167_219_200);
+    assert_eq!(HttpDate::from_unix_secs(-62_167_219_201), None);
+    assert_eq!(HttpDate::from_unix_secs(253_402_300_799), Some(max_dt));
+    assert_eq!(max_dt.to_unix_secs(), 253_402_300_799);
+    assert_eq!(HttpDate::from_unix_secs(253_402_300_800), None);
+    assert_eq!(HttpDate::from_unix_secs(i64::MIN), None);
+    assert_eq!(HttpDate::from_unix_secs(i64::MAX), None);
+
+    // Epoch and negative timestamps (div_euclid / rem_euclid)
+    assert_eq!(HttpDate::from_unix_secs(0), Some(HttpDate { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 }));
+    assert_eq!(HttpDate::from_unix_secs(-1), Some(HttpDate { year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 59 }));
+    assert_eq!(HttpDate::from_unix_secs(-86_400), Some(HttpDate { year: 1969, month: 12, day: 31, hour: 0, minute: 0, second: 0 }));
+    assert_eq!(HttpDate::from_unix_secs(-86_401), Some(HttpDate { year: 1969, month: 12, day: 30, hour: 23, minute: 59, second: 59 }));
+
+    // Leap years (0000, 1968, 2000, 2024) and non-leap century years (1900, 2100)
+    let cases = [
+        HttpDate { year: 0, month: 2, day: 29, hour: 12, minute: 34, second: 56 },
+        HttpDate { year: 0, month: 3, day: 1, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 1900, month: 2, day: 28, hour: 23, minute: 59, second: 59 },
+        HttpDate { year: 1900, month: 3, day: 1, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 1968, month: 2, day: 29, hour: 6, minute: 7, second: 8 },
+        HttpDate { year: 1994, month: 11, day: 6, hour: 8, minute: 49, second: 37 },
+        HttpDate { year: 2000, month: 2, day: 29, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 2000, month: 3, day: 1, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 2015, month: 10, day: 21, hour: 7, minute: 28, second: 0 },
+        HttpDate { year: 2024, month: 2, day: 29, hour: 23, minute: 59, second: 59 },
+        HttpDate { year: 2100, month: 2, day: 28, hour: 23, minute: 59, second: 59 },
+        HttpDate { year: 2100, month: 3, day: 1, hour: 0, minute: 0, second: 0 },
+    ];
+    for expected in cases {
+        let secs = expected.to_unix_secs();
+        assert_eq!(HttpDate::from_unix_secs(secs), Some(expected), "failed round-trip for {expected:?}");
+        let mut buf = [0u8; 29];
+        let s = expected.format_into(&mut buf).unwrap();
+        assert_eq!(parse_http_date(s.as_bytes()), Ok(expected));
+    }
+    // Check 1900-02-28 + 1s == 1900-03-01 (no Feb 29)
+    assert_eq!(HttpDate::from_unix_secs(HttpDate { year: 1900, month: 2, day: 28, hour: 23, minute: 59, second: 59 }.to_unix_secs() + 1), Some(HttpDate { year: 1900, month: 3, day: 1, hour: 0, minute: 0, second: 0 }));
+    // Check 2000-02-28 + 1s == 2000-02-29 (leap century)
+    assert_eq!(HttpDate::from_unix_secs(HttpDate { year: 2000, month: 2, day: 28, hour: 23, minute: 59, second: 59 }.to_unix_secs() + 1), Some(HttpDate { year: 2000, month: 2, day: 29, hour: 0, minute: 0, second: 0 }));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn http_date_system_time_roundtrips() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let epoch = HttpDate::from_system_time(UNIX_EPOCH).unwrap();
+    assert_eq!(epoch, HttpDate { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 });
+    assert_eq!(epoch.to_system_time(), Some(UNIX_EPOCH));
+
+    let t = UNIX_EPOCH + Duration::new(1_445_412_480, 999_999_999);
+    let d = HttpDate::from_system_time(t).unwrap();
+    assert_eq!(d, dt(b"Wed, 21 Oct 2015 07:28:00 GMT"));
+    assert_eq!(d.to_system_time(), Some(UNIX_EPOCH + Duration::from_secs(1_445_412_480)));
+
+    // Pre-epoch with and without sub-second nanos
+    let pre_exact = UNIX_EPOCH - Duration::from_secs(1);
+    let d_pre = HttpDate::from_system_time(pre_exact).unwrap();
+    assert_eq!(d_pre, HttpDate { year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 59 });
+    assert_eq!(d_pre.to_system_time(), Some(pre_exact));
+
+    let pre_frac = UNIX_EPOCH - Duration::from_millis(250);
+    assert_eq!(HttpDate::from_system_time(pre_frac), Some(HttpDate { year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 59 }));
+
+    // Invalid HttpDate -> None
+    let bad = HttpDate { year: 2024, month: 2, day: 30, hour: 0, minute: 0, second: 0 };
+    assert_eq!(bad.to_system_time(), None);
+}
+
+#[test]
+fn retry_after_parse_format_display_and_errors() {
+    // Delay-seconds
+    assert_eq!(RetryAfter::parse(b"0"), Ok(RetryAfter::DelaySeconds(0)));
+    assert_eq!(parse_retry_after(b" 120 \t"), Ok(RetryAfter::DelaySeconds(120)));
+    assert_eq!(parse_retry_after(b"18446744073709551615"), Ok(RetryAfter::DelaySeconds(u64::MAX)));
+
+    let mut buf = [0u8; 32];
+    for &(v, expected) in &[(0u64, "0"), (120, "120"), (u64::MAX, "18446744073709551615")] {
+        let ra = RetryAfter::DelaySeconds(v);
+        assert_eq!(ra.format_into(&mut buf), Some(expected));
+        assert_eq!(format!("{ra}"), expected);
+        assert_eq!(RetryAfter::parse(expected.as_bytes()), Ok(ra));
+    }
+    let mut tiny = [0u8; 2];
+    assert_eq!(RetryAfter::DelaySeconds(120).format_into(&mut tiny), None);
+    assert_eq!(RetryAfter::DelaySeconds(99).format_into(&mut tiny), Some("99"));
+
+    // HTTP-date (IMF-fixdate, RFC 850, asctime)
+    let imf = dt(b"Wed, 21 Oct 2015 07:28:00 GMT");
+    assert_eq!(RetryAfter::parse(b"Wed, 21 Oct 2015 07:28:00 GMT"), Ok(RetryAfter::Date(imf)));
+    assert_eq!(parse_retry_after(b"  Sun, 06 Nov 1994 08:49:37 GMT  "), Ok(RetryAfter::Date(dt(b"Sun, 06 Nov 1994 08:49:37 GMT"))));
+    assert_eq!(parse_retry_after(b"Sunday, 06-Nov-94 08:49:37 GMT"), Ok(RetryAfter::Date(dt(b"Sun, 06 Nov 1994 08:49:37 GMT"))));
+    assert_eq!(RetryAfter::Date(imf).format_into(&mut buf), Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+    assert_eq!(format!("{}", RetryAfter::Date(imf)), "Wed, 21 Oct 2015 07:28:00 GMT");
+    assert_eq!(RetryAfter::Date(imf).format_into(&mut buf[..28]), None);
+
+    // Invalid Retry-After values fail closed
+    for bad in [b"".as_slice(), b"   ", b"+120", b"-5", b"18446744073709551616", b"99999999999999999999999", b"120s", b"12 34", b"not-a-date", b"Wed, 32 Oct 2015 07:28:00 GMT"] {
+        assert_eq!(parse_retry_after(bad), Err(CondError::InvalidRetryAfter), "expected error for {:?}", core::str::from_utf8(bad));
+    }
 }
