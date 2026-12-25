@@ -1,7 +1,7 @@
 marbhttp_header_secure::compact_items! {
 use crate::{bidi, common, frame, hdrs};
 use bidi::bidi_stream; use common::MockTransport as MemTransport; use frame::mk_frame; use hdrs::mk_hdrs as encode_headers_frame;
-use marbhttp_h3::{decode_varint, encode_capsule, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, encode_varint_vec, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, varint_len, Capsule, CapsuleReader, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, MAX_VARINT, QPACK_STATIC_TABLE, QUIC_VERSION_1, QUIC_VERSION_2};
+use marbhttp_h3::{decode_varint, encode_capsule, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, encode_varint_vec, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, varint_len, Capsule, CapsuleReader, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3FrameType, H3Role, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, MAX_VARINT, QPACK_STATIC_TABLE, QUIC_VERSION_1, QUIC_VERSION_2};
 use marbhttp_header_secure::SecureConfig;
 const FORBIDDEN_TRAILERS_41: &str = "te age via date host vary range cookie expect pragma expires trailer upgrade warning if-match if-range location forwarded connection keep-alive set-cookie retry-after content-type max-forwards authorization cache-control content-range if-none-match content-length http2-settings content-encoding content-location proxy-connection www-authenticate if-modified-since transfer-encoding proxy-authenticate authentication-info if-unmodified-since proxy-authorization proxy-authentication-info";
 fn req_get(host: &'static [u8], path: &'static [u8]) -> [(&'static [u8], &'static [u8]); 4] { [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", host), (b":path", path)] }
@@ -342,5 +342,176 @@ fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> { let mu
     for i in 0..32u64 { if i != 1 { conn.feed_request_frame(i * 4, &data_wire, true).unwrap(); } }
     for k in 2..=5u64 { conn.feed_request_frame(k * 128, &data_wire, true).unwrap(); }
     assert_eq!(conn.active_stream_count(), 0);
+}
+
+#[test] fn qpack_mixed_dynamic_and_literal_inline_decode_and_varied_requests() {
+    let (mut enc, mut dec, mut sc) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 0), QpackScratch::new());
+    let (mut enc_stream, mut seed_blk) = (Vec::new(), Vec::new());
+    let seed: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mixed.example"), (b":path", b"/seed"), (b"user-agent", b"marbhttp-h3/0.1"), (b"x-tenant", b"acme-prod")];
+    enc.encode_field_section(seed, &mut seed_blk, Some(&mut enc_stream));
+    dec.feed_encoder_stream(&enc_stream).unwrap();
+    dec.decode_field_section(&seed_blk, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.iter().collect::<Vec<_>>(), seed);
+
+    // 64 distinct mixed dynamic + static (>=63 included) + literal Huffman requests.
+    let (mut blocks, mut paths, mut rids) = (Vec::with_capacity(64), Vec::with_capacity(64), Vec::with_capacity(64));
+    for i in 0..64usize {
+        paths.push(format!("/v2/items/{i:04}/details?page={}", i % 7));
+        rids.push(format!("req-mixed-{i:08x}-trace"));
+    }
+    let mut stat_enc = QpackEncoder::new(0, true);
+    for i in 0..64usize {
+        let hdrs: &[(&[u8], &[u8])] = &[
+            (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mixed.example"),
+            (b":path", paths[i].as_bytes()), (b"user-agent", b"marbhttp-h3/0.1"),
+            (b"x-tenant", b"acme-prod"), (b"x-frame-options", b"deny"), (b"x-request-id", rids[i].as_bytes()),
+        ];
+        // Dynamic-indexed + literal-only (no new dynamic inserts) exercises mixed inline hot loop.
+        let mut blk = Vec::new();
+        enc.encode_field_section(hdrs, &mut blk, None);
+        let ric = dec.decode_field_section(&blk, &mut sc, 65_536).unwrap();
+        assert!(ric > 0);
+        assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+        let head = validate_h3_request(&sc, &SecureConfig::new()).unwrap();
+        assert_eq!((head.header_count, head.path(&sc)), (hdrs.len(), Some(paths[i].as_bytes())));
+        blocks.push(blk);
+
+        // Also exercise static+literal varied path (2-hit admission avoids thrashing).
+        let mut sblk = Vec::new();
+        stat_enc.encode_field_section(hdrs, &mut sblk, None);
+        assert_eq!(dec.decode_field_section(&sblk, &mut sc, 65_536).unwrap(), 0);
+        assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+    }
+    // Repeating the same mixed block >= 3 times warms 2-hit admission and returns identical headers.
+    for _ in 0..4 {
+        let ric = dec.decode_field_section(&blocks[0], &mut sc, 65_536).unwrap();
+        assert!(ric > 0);
+        assert_eq!(sc.len(), 8);
+        assert_eq!(validate_h3_request(&sc, &SecureConfig::new()).unwrap().path(&sc), Some(paths[0].as_bytes()));
+    }
+}
+
+#[test] fn qpack_varied_encode_two_hit_admission_and_cache_hits() {
+    let (mut stat_enc, mut dyn_enc, mut stat_dec, mut dyn_dec, mut sc) = (
+        QpackEncoder::new(0, true), QpackEncoder::new(4096, true),
+        QpackDecoder::new(0, 0), QpackDecoder::new(4096, 0), QpackScratch::new(),
+    );
+    let (mut out, mut enc_stream) = (Vec::new(), Vec::new());
+    for i in 0..64usize {
+        let path = format!("/api/v1/orders/{i:04}?fmt=json");
+        let rid = format!("corr-{i:06}-abcdef");
+        let hdrs: &[(&[u8], &[u8])] = &[
+            (b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"enc.example"),
+            (b":path", path.as_bytes()), (b"content-type", b"application/json"),
+            (b"x-request-id", rid.as_bytes()),
+        ];
+        out.clear();
+        stat_enc.encode_field_section(hdrs, &mut out, None);
+        stat_dec.decode_field_section(&out, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+
+        out.clear(); enc_stream.clear();
+        dyn_enc.encode_field_section(hdrs, &mut out, Some(&mut enc_stream));
+        if !enc_stream.is_empty() { dyn_dec.feed_encoder_stream(&enc_stream).unwrap(); }
+        dyn_dec.decode_field_section(&out, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+    }
+    // Repeated encode warms 2-hit section cache and stays exact even if caller mutates buffer contents.
+    let mut dyn_path = *b"/api/v1/orders/same?v=1";
+    for iter in 0..5usize {
+        if iter == 4 { dyn_path[22] = b'2'; }
+        let hdrs: &[(&[u8], &[u8])] = &[
+            (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"enc.example"),
+            (b":path", &dyn_path), (b"accept", b"application/json"),
+        ];
+        out.clear();
+        stat_enc.encode_field_section(hdrs, &mut out, None);
+        stat_dec.decode_field_section(&out, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+    }
+}
+
+#[test] fn h3_conn_fused_outbound_validation_roundtrip_and_rollback() {
+    let mut cli = H3Connection::new_client_established(H3Config::new());
+    let mut srv = H3Connection::new_established(H3Config::new());
+    let mut wire = Vec::new();
+    let req: &[(&[u8], &[u8])] = &[
+        (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"fused.example"),
+        (b":path", b"/health"), (b"accept", b"application/json"), (b"x-trace", b"t-1"),
+    ];
+    // Repeated valid requests exercise miss -> 2-hit admission -> cached OutboundMeta hit.
+    for i in 0..4u64 {
+        wire.clear();
+        let n = cli.encode_headers(i * 4, req, &mut wire, None).unwrap();
+        assert_eq!(n, wire.len());
+        let (ev, consumed) = srv.feed_request_frame(i * 4, &wire, true).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert!(matches!(ev, H3Event::RequestHeaders { head, .. } if head.header_count == req.len()));
+    }
+    // Varied requests exercise single-pass fused validation + LitSlot provenance flags.
+    for i in 4..12u64 {
+        wire.clear();
+        let p = format!("/items/{i}");
+        let vreq: &[(&[u8], &[u8])] = &[
+            (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"fused.example"),
+            (b":path", p.as_bytes()), (b"accept", b"application/json"), (b"x-trace", b"t-1"),
+        ];
+        cli.encode_headers(i * 4, vreq, &mut wire, None).unwrap();
+        let (ev, _) = srv.feed_request_frame(i * 4, &wire, true).unwrap();
+        assert!(matches!(ev, H3Event::RequestHeaders { head, .. } if head.path(srv.header_scratch()) == Some(p.as_bytes())));
+    }
+    // Error rollback: output buffer must remain completely untouched on validation or sink errors.
+    let sentinel = b"SENTINEL";
+    for bad in [
+        &[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"fused.example"), (b":path", b"/ok"), (b"connection", b"keep-alive")][..],
+        &[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":path", b"/no-auth")][..],
+        &[(b":status".as_slice(), b"200".as_slice())][..],
+    ] {
+        let mut out = sentinel.to_vec();
+        assert!(cli.encode_headers(64, bad, &mut out, None).is_err());
+        assert_eq!(&out[..], sentinel);
+    }
+    let mut tiny = [0u8; 4];
+    assert_eq!(cli.encode_headers(68, req, &mut SliceSink::new(&mut tiny), None), Err(H3Error::BufferTooSmall));
+    // Server response + trailers + push headers/trailers through fused path.
+    let resp: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-type", b"application/json"), (b"x-srv", b"ok")];
+    let trl: &[(&[u8], &[u8])] = &[(b"x-checksum", b"abc123")];
+    for i in 0..3u64 {
+        wire.clear();
+        srv.encode_headers(i * 4, resp, &mut wire, None).unwrap();
+        srv.encode_trailers(i * 4, trl, &mut wire, None).unwrap();
+        let (ev1, n1) = cli.feed_response_frame(i * 4, &wire, false).unwrap();
+        assert!(matches!(ev1, H3Event::Response { head, .. } if head.status == 200));
+        let (ev2, n2) = cli.feed_response_frame(i * 4, &wire[n1..], true).unwrap();
+        assert!(matches!(ev2, H3Event::Trailers { .. }) && n1 + n2 == wire.len());
+    }
+    wire.clear();
+    srv.encode_push_headers(3, resp, &mut wire, None).unwrap();
+    srv.encode_push_trailers(3, trl, &mut wire, None).unwrap();
+    assert!(!wire.is_empty());
+    let mut bad_trl_out = sentinel.to_vec();
+    assert!(srv.encode_trailers(0, &[(b"content-length", b"5")], &mut bad_trl_out, None).is_err());
+    assert_eq!(&bad_trl_out[..], sentinel);
+}
+
+#[test] fn quic_varint_and_frame_header_short_slice_exhaustive() {
+    for (v, n) in [(0u64, 1), (37, 1), (63, 1), (64, 2), (15_293, 2), (16_383, 2), (16_384, 4), (1_000_000, 4), (1_073_741_823, 4), (1_073_741_824, 8), (MAX_VARINT, 8)] {
+        let mut raw = [0u8; 16];
+        assert_eq!(encode_varint(v, &mut raw).unwrap(), n);
+        for extra in 0..=8usize {
+            assert_eq!(decode_varint(&raw[..n + extra]).unwrap(), (v, n));
+        }
+        if n > 1 { assert_eq!(decode_varint(&raw[..n - 1]), Err(H3Error::Incomplete)); }
+    }
+    for (ty, len) in [(H3FrameType::Data, 0u64), (H3FrameType::Data, 63), (H3FrameType::Data, 64), (H3FrameType::Data, 16_383), (H3FrameType::Data, 16_384), (H3FrameType::Headers, 42), (H3FrameType::Headers, 200), (H3FrameType::Headers, 70_000), (H3FrameType::Settings, 12), (H3FrameType::GoAway, 4), (H3FrameType::Unknown(0x21), 8)] {
+        let hdr = H3FrameHeader { frame_type: ty, length: len };
+        let mut wire = Vec::new();
+        let n = hdr.encode(&mut wire).unwrap();
+        assert_eq!(H3FrameHeader::decode(&wire).unwrap(), (hdr, n));
+        let mut padded = wire.clone();
+        padded.extend_from_slice(&[0xaa; 8]);
+        assert_eq!(H3FrameHeader::decode(&padded).unwrap(), (hdr, n));
+        if n > 1 { assert_eq!(H3FrameHeader::decode(&wire[..n - 1]), Err(H3Error::Incomplete)); }
+    }
 }
 }

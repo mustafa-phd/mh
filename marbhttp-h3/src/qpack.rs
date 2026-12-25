@@ -49,10 +49,9 @@ compact_items! {
     };
     #[doc = "Complete 99-entry RFC 9204 Appendix A static table (`0..=98`)."]
     pub const QPACK_STATIC_TABLE: [(&[u8], &[u8]); 99] = { let e: &[u8] = b""; let mut out = [(e, e); 99]; let mut i = 0usize; while i < 99 { let sp = STATIC.spans[i]; out[i] = (STATIC_BLOB.split_at(sp.name.off as usize).1.split_at(sp.name.len as usize).0, STATIC_BLOB.split_at(sp.value.off as usize).1.split_at(sp.value.len as usize).0); i += 1; } out };
-    #[cold] #[inline(never)] fn eq_bytes_short_outlined(a: &[u8], b: &[u8]) -> bool { eq_bytes_swar(a, b) }
     #[inline(always)] fn eq_bytes_wire(a: &[u8], b: &[u8]) -> bool {
         let n = a.len(); if n != b.len() { return false; }
-        if n < 64 { return eq_bytes_short_outlined(a, b); }
+        if n < 64 { return eq_bytes_swar(a, b); }
         if a.first_chunk::<64>().unwrap() != b.first_chunk::<64>().unwrap() || a.last_chunk::<64>().unwrap() != b.last_chunk::<64>().unwrap() { return false; }
         if n <= 128 { return true; }
         if n <= 192 { return a[64..].first_chunk::<64>().unwrap() == b[64..].first_chunk::<64>().unwrap(); }
@@ -67,9 +66,9 @@ compact_items! {
     }
 
     #[derive(Clone, Copy, Debug)] struct FastReqCache { method: Span, scheme: Span, authority: Span, path: Span, cl_val: u64, max_name_len: u16, max_val_bound: u16, regular_start: u8, has_cl: bool, is_head: bool }
-    #[repr(C, align(64))] #[derive(Clone, Debug)] struct FastScratch { req: FastReqCache, buf_len: usize, last_wire_len: u16, hdr_len: u8, req_valid: bool, last_is_dyn: bool, _pad0: [u8; 3], last_dyn_sig: u128, last_dyn_ric: u64, last_section_size: usize, last_wire: [u8; SEC_WIRE_MAX + 2], prov: u64, headers: [SpanHeader; 16], buf: [u8; FAST_BUF_CAP + FIELD_BLOCK_INLINE_PAD] }
+    #[repr(C, align(64))] #[derive(Clone, Debug)] struct FastScratch { req: FastReqCache, buf_len: usize, last_wire_len: u16, hdr_len: u8, req_valid: bool, last_is_dyn: bool, _pad0: [u8; 3], prev_static_sig: u64, prev_dyn_sig: u64, last_dyn_sig: u128, last_dyn_ric: u64, last_section_size: usize, last_wire: [u8; SEC_WIRE_MAX + 2], prov: u64, headers: [SpanHeader; 16], buf: [u8; FAST_BUF_CAP + FIELD_BLOCK_INLINE_PAD] }
     const INVALID_WIRE_LEN: u16 = u16::MAX;
-    impl FastScratch { #[cold] #[inline(never)] fn new() -> Self { let (mut buf, z) = ([0u8; FAST_BUF_CAP + FIELD_BLOCK_INLINE_PAD], Span { off: 0, len: 0 }); buf[..STATIC_BLOB_LEN].copy_from_slice(&STATIC_BLOB[..STATIC_BLOB_LEN]); Self { req: FastReqCache { method: z, scheme: z, authority: z, path: z, cl_val: 0, max_name_len: 0, max_val_bound: MAX_STATIC_VAL_LEN as u16, regular_start: 0, has_cl: false, is_head: false }, buf_len: STATIC_BLOB_LEN, last_wire_len: INVALID_WIRE_LEN, hdr_len: 0, req_valid: false, last_is_dyn: false, _pad0: [0; 3], last_dyn_sig: 0, last_dyn_ric: 0, last_section_size: 0, last_wire: [0; SEC_WIRE_MAX + 2], prov: 0, headers: [SpanHeader { name: z, value: z }; 16], buf } } }
+    impl FastScratch { #[cold] #[inline(never)] fn new() -> Self { let (mut buf, z) = ([0u8; FAST_BUF_CAP + FIELD_BLOCK_INLINE_PAD], Span { off: 0, len: 0 }); buf[..STATIC_BLOB_LEN].copy_from_slice(&STATIC_BLOB[..STATIC_BLOB_LEN]); Self { req: FastReqCache { method: z, scheme: z, authority: z, path: z, cl_val: 0, max_name_len: 0, max_val_bound: MAX_STATIC_VAL_LEN as u16, regular_start: 0, has_cl: false, is_head: false }, buf_len: STATIC_BLOB_LEN, last_wire_len: INVALID_WIRE_LEN, hdr_len: 0, req_valid: false, last_is_dyn: false, _pad0: [0; 3], prev_static_sig: 0, prev_dyn_sig: 0, last_dyn_sig: 0, last_dyn_ric: 0, last_section_size: 0, last_wire: [0; SEC_WIRE_MAX + 2], prov: 0, headers: [SpanHeader { name: z, value: z }; 16], buf } } }
     #[doc = "Reusable inline-first scratch buffer for QPACK-decoded field sections with fused validation provenance."]
     #[repr(C)] #[derive(Clone, Debug)] pub struct QpackScratch { fast: Option<Box<FastScratch>>, fast_prov: u64, static_block8: u64, static_wire: [u8; 8], fast_static_wire_len: u16, fast_dyn_wire_len: u8, fast_hdr_len: u8, static_len: u8, static_mask: u8, block_used: bool, fast_req_valid: bool, static_hdrs: [SpanHeader; 8], block: Option<Box<FieldBlock>>, block_prov: ValidationProvenance }
     impl_default!(QpackScratch => Self::new(););
@@ -210,11 +209,12 @@ compact_items! {
     const PROV_EXPAND: [u64; 16] = { let mut t = [0u64; 16]; let mut m = 0usize; while m < 16 { t[m] = (((m >> 3) & 1) as u64) | ((((m >> 2) & 1) as u64) << 16) | ((((m >> 1) & 1) as u64) << 32) | (((m & 1) as u64) << 48); m += 1; } t };
     type DecodedLit = (SpanHeader, usize, usize, u16, u64);
     #[repr(C, align(64))] #[derive(Clone, Debug)] struct FieldSlot { first8: u64, last8: u64, prov_bits: u64, name_off: u16, flags: u16, wire_len: u8, name_len: u8, val_len: u8, dec_len: u8, dec_lo: [u8; 32], mid: [u64; 4], dec_hi: [u8; 32] }
-    #[repr(C, align(64))] #[derive(Clone, Debug)] struct SectionSlot { wire_len: u16, dec_len: u16, hdr_len: u8, req_valid: bool, prov: u64, req: FastReqCache, headers: [SpanHeader; 16], wire: [u8; SEC_WIRE_MAX], dec: [u8; SEC_DEC_MAX] }
-    #[repr(C, align(64))] #[derive(Clone, Debug)] struct FieldCache { slots: [FieldSlot; FIELD_SLOTS], sections: [SectionSlot; SEC_CACHE_SLOTS] }
-    impl FieldCache { const EMPTY_SLOT: FieldSlot = FieldSlot { first8: 0, last8: 0, prov_bits: 0, name_off: 0, flags: 0, wire_len: 0, name_len: 0, val_len: 0, dec_len: 0, dec_lo: [0; 32], mid: [0; 4], dec_hi: [0; 32] }; const EMPTY_SEC: SectionSlot = { let z = Span { off: 0, len: 0 }; SectionSlot { wire_len: INVALID_WIRE_LEN, dec_len: 0, hdr_len: 0, req_valid: false, prov: 0, req: FastReqCache { method: z, scheme: z, authority: z, path: z, cl_val: 0, max_name_len: 0, max_val_bound: MAX_STATIC_VAL_LEN as u16, regular_start: 0, has_cl: false, is_head: false }, headers: [SpanHeader { name: z, value: z }; 16], wire: [0; SEC_WIRE_MAX], dec: [0; SEC_DEC_MAX] } }; fn new() -> Self { Self { slots: [Self::EMPTY_SLOT; FIELD_SLOTS], sections: [Self::EMPTY_SEC; SEC_CACHE_SLOTS] } } }
+    #[repr(C, align(64))] #[derive(Clone, Debug)] struct SectionSlot { admit_sig: u64, wire_len: u16, dec_len: u16, hdr_len: u8, req_valid: bool, prov: u64, req: FastReqCache, headers: [SpanHeader; 16], wire: [u8; SEC_WIRE_MAX], dec: [u8; SEC_DEC_MAX] }
+    #[repr(C, align(64))] #[derive(Clone, Debug)] struct FieldCache { admit_sigs: [u64; FIELD_SLOTS], slots: [FieldSlot; FIELD_SLOTS], sections: [SectionSlot; SEC_CACHE_SLOTS] }
+    impl FieldCache { const EMPTY_SLOT: FieldSlot = FieldSlot { first8: 0, last8: 0, prov_bits: 0, name_off: 0, flags: 0, wire_len: 0, name_len: 0, val_len: 0, dec_len: 0, dec_lo: [0; 32], mid: [0; 4], dec_hi: [0; 32] }; const EMPTY_SEC: SectionSlot = { let z = Span { off: 0, len: 0 }; SectionSlot { admit_sig: 0, wire_len: INVALID_WIRE_LEN, dec_len: 0, hdr_len: 0, req_valid: false, prov: 0, req: FastReqCache { method: z, scheme: z, authority: z, path: z, cl_val: 0, max_name_len: 0, max_val_bound: MAX_STATIC_VAL_LEN as u16, regular_start: 0, has_cl: false, is_head: false }, headers: [SpanHeader { name: z, value: z }; 16], wire: [0; SEC_WIRE_MAX], dec: [0; SEC_DEC_MAX] } }; fn new() -> Self { Self { admit_sigs: [0; FIELD_SLOTS], slots: [Self::EMPTY_SLOT; FIELD_SLOTS], sections: [Self::EMPTY_SEC; SEC_CACHE_SLOTS] } } }
     #[inline(always)] pub(crate) fn read_u64_ne(b: &[u8], off: usize) -> u64 { u64::from_ne_bytes(b[off..off + 8].try_into().unwrap()) }
     #[inline(always)] pub(crate) fn read_u32_ne(b: &[u8], off: usize) -> u32 { u32::from_ne_bytes(b[off..off + 4].try_into().unwrap()) }
+    #[inline(always)] fn wire_sig64(b: &[u8]) -> u64 { let n = b.len(); let h = if n >= 16 { read_u64_ne(b, 0) ^ read_u64_ne(b, n - 8).rotate_left(17) ^ read_u64_ne(b, n >> 1).rotate_left(31) ^ (n as u64) } else if n >= 8 { read_u64_ne(b, 0) ^ read_u64_ne(b, n - 8).rotate_left(17) ^ (n as u64) } else if n >= 4 { (read_u32_ne(b, 0) as u64) ^ ((read_u32_ne(b, n - 4) as u64) << 32) ^ (n as u64) } else if n > 0 { (b[0] as u64) | ((b[n - 1] as u64) << 8) | ((n as u64) << 16) } else { 0 }; h.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
     #[inline(always)] fn field_slot_idx(f8: u64) -> usize { (f8.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize }
     #[derive(Clone, Copy)] struct FastReqAcc { state: u32, max_nl: u32, max_vl: u32, is_head: bool, cl_span: Span }
     impl FastReqAcc {
@@ -352,7 +352,7 @@ impl QpackDecoder {
             if !is_huff { if buf_len + raw.len() > FAST_BUF_CAP { return Ok(None); } dst[buf_len..buf_len + raw.len()].copy_from_slice(raw); return Ok(Some((raw.len(), 0))); }
             if raw.is_empty() { return Ok(Some((0, HF_VAL | HF_PCHAR))); } match huffman_decode_into_slice_checked(raw, &mut dst[buf_len..FAST_BUF_CAP]) { Ok((dlen, rf)) => Ok(Some((dlen, rf & 0x07))), Err(HuffmanError::OutputTooLarge) => Ok(None), Err(_) => Err(H3Error::InvalidHuffman) }
         }
-        #[cold] #[inline(never)] fn decode_literal_miss(cache: Option<&mut FieldCache>, cur: &[u8], dst: &mut [u8; FAST_BUF_CAP + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<DecodedLit>, H3Error> {
+        #[inline] fn decode_literal_miss(cache: Option<&mut FieldCache>, cur: &[u8], dst: &mut [u8; FAST_BUF_CAP + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<DecodedLit>, H3Error> {
             let b = cur[0];
             let (name_span, vpos, mut flags, kind, dec_start, is_static_name) = if (b & 0x50) == 0x50 {
                 if (b & 0x20) != 0 { return Ok(None); } let (idx, n1) = if (b & 0x0f) < 0x0f { ((b & 0x0f) as usize, 1) } else if 1 < cur.len() && cur[1] < 84 { (15 + cur[1] as usize, 2) } else { return Ok(None); };
@@ -367,11 +367,16 @@ impl QpackDecoder {
             let prov_bits = u64::from((flags & HF_NAME as u16) != 0) | (u64::from((flags & HF_VAL as u16) != 0) << 16) | (u64::from((flags & HF_SAFE_REG_NAME) != 0) << 32) | (u64::from((flags & HF_PCHAR as u16) != 0) << 48);
             let (flags_k, dtotal) = (flags | ((kind as u16) << KIND_SHIFT), (dec_start - buf_len) + vlen);
             if let Some(cache) = cache && (8..=FIELD_WIRE_MAX).contains(&wlen) && dtotal <= FIELD_DEC_MAX && name_span.len <= 255 && vlen <= 255 {
-                let wire = &cur[..wlen]; let f8 = read_u64_ne(wire, 0); let s = &mut cache.slots[field_slot_idx(f8)];
-                if s.wire_len != 0 && (s.flags & FL_HOT) != 0 { s.flags &= !FL_HOT; } else {
-                    (s.first8, s.last8, s.prov_bits, s.name_off, s.flags, s.wire_len, s.name_len, s.val_len, s.dec_len) = (f8, read_u64_ne(wire, wlen - 8), prov_bits, if is_static_name { name_span.off as u16 } else { 0 }, flags_k, wlen as u8, name_span.len as u8, vlen as u8, dtotal as u8);
-                    if wlen > 16 { (s.mid[0], s.mid[1]) = (read_u64_ne(wire, 8), read_u64_ne(wire, wlen - 16)); if wlen > 32 { (s.mid[2], s.mid[3]) = (read_u64_ne(wire, 16), read_u64_ne(wire, wlen - 24)); } }
-                    let lo = dtotal.min(32); s.dec_lo[..lo].copy_from_slice(&dst[buf_len..buf_len + lo]); if dtotal > 32 { s.dec_hi[..dtotal - 32].copy_from_slice(&dst[buf_len + 32..buf_len + dtotal]); }
+                let wire = &cur[..wlen]; let f8 = read_u64_ne(wire, 0); let l8 = read_u64_ne(wire, wlen - 8);
+                let sidx = field_slot_idx(f8); let fsig = (f8 ^ l8.rotate_left(17) ^ (wlen as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                if cache.admit_sigs[sidx] != fsig { cache.admit_sigs[sidx] = fsig; }
+                else {
+                    let s = &mut cache.slots[sidx];
+                    if s.wire_len != 0 && (s.flags & FL_HOT) != 0 { s.flags &= !FL_HOT; } else {
+                        (s.first8, s.last8, s.prov_bits, s.name_off, s.flags, s.wire_len, s.name_len, s.val_len, s.dec_len) = (f8, l8, prov_bits, if is_static_name { name_span.off as u16 } else { 0 }, flags_k, wlen as u8, name_span.len as u8, vlen as u8, dtotal as u8);
+                        if wlen > 16 { (s.mid[0], s.mid[1]) = (read_u64_ne(wire, 8), read_u64_ne(wire, wlen - 16)); if wlen > 32 { (s.mid[2], s.mid[3]) = (read_u64_ne(wire, 16), read_u64_ne(wire, wlen - 24)); } }
+                        let lo = dtotal.min(32); s.dec_lo[..lo].copy_from_slice(&dst[buf_len..buf_len + lo]); if dtotal > 32 { s.dec_hi[..dtotal - 32].copy_from_slice(&dst[buf_len + 32..buf_len + dtotal]); }
+                    }
                 }
             } Ok(Some((SpanHeader { name: name_span, value: Span { off: dec_start as u32, len: vlen as u32 } }, wlen, dtotal, flags_k, prov_bits)))
         }
@@ -405,15 +410,17 @@ impl QpackDecoder {
             (fast.hdr_len, fast.prov, fast.req_valid) = (hdr_len as u8, prov, valid); Ok(None)
         }
         #[cold] #[inline(never)] fn decode_static_literal_slow(&mut self, body: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> { scratch.clear(); self.decode_general(body, 0, RicTracker::new(0), 0, scratch, max_size).map(|(ric, _)| ric) }
-        #[cold] #[inline(never)] fn decode_static_literal_miss(&mut self, body: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> {
+        #[inline(never)] fn decode_static_literal_miss(&mut self, body: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> {
             (scratch.fast_static_wire_len, scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid) = (0, 0, 0, false); let fast = scratch.fast_mut();
-            let (cache_opt, sec_idx) = if self.field_cache.is_some() || fast.last_wire_len != INVALID_WIRE_LEN {
+            let body_sig = wire_sig64(body);
+            let prev_hit = body_sig == fast.prev_static_sig;
+            let (cache_opt, sec_idx) = if self.field_cache.is_some() || prev_hit {
                 let cache = match self.field_cache.as_mut() { Some(c) => c, None => self.alloc_field_cache() };
                 if (8..=SEC_WIRE_MAX).contains(&body.len()) {
                     let idx = sec_slot_idx(body); let sec = &cache.sections[idx];
                     if (sec.wire_len as usize) == body.len() && eq_bytes_wire(&sec.wire[..body.len()], body) {
                         let (dl, hl) = (sec.dec_len as usize, sec.hdr_len as usize); fast.buf[STATIC_BLOB_LEN..STATIC_BLOB_LEN + dl].copy_from_slice(&sec.dec[..dl]); fast.headers[..hl].copy_from_slice(&sec.headers[..hl]); (fast.last_wire[0], fast.last_wire[1]) = (0, 0); fast.last_wire[2..2 + body.len()].copy_from_slice(body);
-                        (fast.buf_len, fast.req, fast.last_wire_len, fast.last_is_dyn, scratch.fast_static_wire_len, scratch.fast_hdr_len, scratch.fast_prov, scratch.fast_req_valid) = (STATIC_BLOB_LEN + dl, sec.req, body.len() as u16, false, if body.len() > 8 && hl != 0 { (body.len() + 2) as u16 } else { 0 }, sec.hdr_len, sec.prov, sec.req_valid); return Ok(0);
+                        (fast.buf_len, fast.req, fast.last_wire_len, fast.last_is_dyn, fast.prev_static_sig, scratch.fast_static_wire_len, scratch.fast_hdr_len, scratch.fast_prov, scratch.fast_req_valid) = (STATIC_BLOB_LEN + dl, sec.req, body.len() as u16, false, body_sig, if body.len() > 8 && hl != 0 { (body.len() + 2) as u16 } else { 0 }, sec.hdr_len, sec.prov, sec.req_valid); return Ok(0);
                     } (Some(cache), Some(idx))
                 } else { (Some(cache), None) }
             } else { (None, None) };
@@ -427,9 +434,18 @@ impl QpackDecoder {
                 self.decode_general(&body[consumed..], 0, RicTracker::new(0), sec_sz, scratch, max_size).map(|(ric, _)| ric)
             } else {
                 let (hl, pr, rv, dl) = (fast.hdr_len, fast.prov, fast.req_valid, fast.buf_len - STATIC_BLOB_LEN);
-                if body.len() <= SEC_WIRE_MAX { (fast.last_wire[0], fast.last_wire[1]) = (0, 0); fast.last_wire[2..2 + body.len()].copy_from_slice(body); (fast.last_wire_len, fast.last_is_dyn) = (body.len() as u16, false); } else { (fast.last_wire_len, fast.last_is_dyn) = (INVALID_WIRE_LEN, false); }
-                if cache_ptr_used && let Some(idx) = sec_idx && dl <= SEC_DEC_MAX { let sec = &mut self.field_cache.as_deref_mut().unwrap().sections[idx]; (sec.wire_len, sec.dec_len, sec.hdr_len, sec.req_valid, sec.prov, sec.req) = (body.len() as u16, dl as u16, hl, rv, pr, fast.req); sec.wire[..body.len()].copy_from_slice(body); sec.dec[..dl].copy_from_slice(&fast.buf[STATIC_BLOB_LEN..fast.buf_len]); sec.headers[..hl as usize].copy_from_slice(&fast.headers[..hl as usize]); }
-                (scratch.fast_static_wire_len, scratch.fast_hdr_len, scratch.fast_prov, scratch.fast_req_valid) = (if body.len() > 8 && body.len() <= SEC_WIRE_MAX && hl != 0 { (body.len() + 2) as u16 } else { 0 }, hl, pr, rv); Ok(0)
+                let sec_hit = if cache_ptr_used && let Some(idx) = sec_idx { let s = &mut self.field_cache.as_deref_mut().unwrap().sections[idx]; let h = s.admit_sig == body_sig; s.admit_sig = body_sig; h } else { false };
+                let admitted = prev_hit || sec_hit;
+                fast.prev_static_sig = body_sig;
+                if admitted && body.len() <= SEC_WIRE_MAX {
+                    (fast.last_wire[0], fast.last_wire[1]) = (0, 0); fast.last_wire[2..2 + body.len()].copy_from_slice(body); (fast.last_wire_len, fast.last_is_dyn) = (body.len() as u16, false);
+                    if cache_ptr_used && let Some(idx) = sec_idx && dl <= SEC_DEC_MAX { let sec = &mut self.field_cache.as_deref_mut().unwrap().sections[idx]; (sec.wire_len, sec.dec_len, sec.hdr_len, sec.req_valid, sec.prov, sec.req) = (body.len() as u16, dl as u16, hl, rv, pr, fast.req); sec.wire[..body.len()].copy_from_slice(body); sec.dec[..dl].copy_from_slice(&fast.buf[STATIC_BLOB_LEN..fast.buf_len]); sec.headers[..hl as usize].copy_from_slice(&fast.headers[..hl as usize]); }
+                    (scratch.fast_static_wire_len, scratch.fast_hdr_len, scratch.fast_prov, scratch.fast_req_valid) = (if body.len() > 8 && hl != 0 { (body.len() + 2) as u16 } else { 0 }, hl, pr, rv);
+                } else {
+                    (fast.last_wire_len, fast.last_is_dyn) = (INVALID_WIRE_LEN, false);
+                    (scratch.fast_static_wire_len, scratch.fast_hdr_len, scratch.fast_prov, scratch.fast_req_valid) = (0, hl, pr, rv);
+                }
+                Ok(0)
             }
         }
         #[inline(always)] fn decode_static_literal(&mut self, body: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> { if body.is_empty() { scratch.clear(); return Ok(0); } else if !scratch.block_used && scratch.fast_hdr_len != 0 && body.len() <= SEC_WIRE_MAX && max_size >= FAST_STATIC_MIN_BUDGET && let Some(fast) = scratch.fast.as_deref() && !fast.last_is_dyn && (fast.last_wire_len as usize) == body.len() && eq_bytes_wire(&fast.last_wire[2..2 + body.len()], body) { return Ok(0); }; if scratch.block_used { scratch.clear_block_cold(); }; scratch.static_len = 0; if max_size < FAST_STATIC_MIN_BUDGET { return self.decode_static_literal_slow(body, scratch, max_size); } self.decode_static_literal_miss(body, scratch, max_size) }
@@ -443,42 +459,72 @@ impl QpackDecoder {
                 let (entries, dyn_padded, head, _) = self.dynamic.arena.ring_parts(); let (ring_mask, valid_lo, valid_span, ring_base) = (entries.len().wrapping_sub(1), base.saturating_sub(base.min(ric)), base.min(ric).saturating_sub(dropped), head.wrapping_add(base.wrapping_sub(1).wrapping_sub(dropped) as usize));
                 let (mut buf_len, mut sec_bytes, mut hdr_i, mut prov, mut min_idx, mut acc, mut pos) = (STATIC_BLOB_LEN, 0usize, 0usize, 0u64, u64::MAX, FastReqAcc::new(), 0usize);
                 while pos < tail.len() && hdr_i < 16 {
-                    let b = tail[pos]; if (b & 0x80) == 0 || (b & 0x3f) == 0x3f { break; }
-                    let idx = (b & 0x3f) as usize;
-                    if (b & 0x40) != 0 {
-                        let (sp, sf) = (STATIC.spans[idx], STATIC.flags[idx]); fast.headers[hdr_i] = sp; sec_bytes += (sp.name.len + sp.value.len) as usize;
-                        acc.push_static(&mut fast.req, hdr_i, idx, sp, sf, &mut prov);
-                    } else {
-                        let idx_u64 = idx as u64; bail_if!(idx_u64.wrapping_sub(valid_lo) >= valid_span, H3Error::QpackDecompressionFailed);
-                        let e = entries[ring_base.wrapping_sub(idx) & ring_mask]; let (off, nl, vl, total) = (e.off as usize, e.name_len as usize, e.val_len as usize, (e.name_len + e.val_len) as usize);
-                        if buf_len + total > FAST_BUF_CAP { break; }
-                        min_idx = min_idx.min(idx_u64); copy_short_padded(&mut fast.buf, buf_len, dyn_padded, off, total);
-                        let vspan = Span { off: (buf_len + nl) as u32, len: vl as u32 };
+                    let b = tail[pos];
+                    if (b & 0x80) != 0 {
+                        if (b & 0x40) != 0 {
+                            let (idx, n) = if (b & 0x3f) < 0x3f { ((b & 0x3f) as usize, 1) } else if pos + 1 < tail.len() && tail[pos + 1] < 36 { (63 + tail[pos + 1] as usize, 2) } else { break; };
+                            let (sp, sf) = (STATIC.spans[idx], STATIC.flags[idx]); fast.headers[hdr_i] = sp; sec_bytes += (sp.name.len + sp.value.len) as usize;
+                            acc.push_static(&mut fast.req, hdr_i, idx, sp, sf, &mut prov);
+                            hdr_i += 1; pos += n;
+                        } else if (b & 0x3f) < 0x3f {
+                            let idx = (b & 0x3f) as usize; let idx_u64 = idx as u64; bail_if!(idx_u64.wrapping_sub(valid_lo) >= valid_span, H3Error::QpackDecompressionFailed);
+                            let e = entries[ring_base.wrapping_sub(idx) & ring_mask]; let (off, nl, vl, total) = (e.off as usize, e.name_len as usize, e.val_len as usize, (e.name_len + e.val_len) as usize);
+                            if buf_len + total > FAST_BUF_CAP { break; }
+                            min_idx = min_idx.min(idx_u64); copy_short_padded(&mut fast.buf, buf_len, dyn_padded, off, total);
+                            let vspan = Span { off: (buf_len + nl) as u32, len: vl as u32 };
+                            fast.headers[hdr_i] = SpanHeader { name: Span { off: buf_len as u32, len: nl as u32 }, value: vspan };
+                            prov |= PROV_EXPAND[(e.meta >> 28) as usize] << hdr_i; buf_len += total; sec_bytes += total;
+                            let kind = ((e.meta & DYN_KIND_MASK) >> DYN_KIND_SHIFT) as u8;
+                            acc.push_field::<true>(&mut fast.req, hdr_i, kind, nl as u32, vspan, (true, (e.meta & DYN_HOST_VALID_BIT) != 0, (e.meta & DYN_PATH_OK_BIT) != 0, (e.meta & DYN_IS_HEAD_BIT) != 0));
+                            hdr_i += 1; pos += 1;
+                        } else { break; }
+                    } else if (b & 0x70) == 0x50 || (b & 0xf0) == 0x20 {
+                        let Some((hdr, wlen, dtotal, fl, pbits)) = Self::decode_literal_miss(None, &tail[pos..], &mut fast.buf, buf_len)? else { break; };
+                        fast.headers[hdr_i] = hdr; buf_len += dtotal; sec_bytes += (hdr.name.len + hdr.value.len) as usize; prov |= pbits << hdr_i;
+                        let kind = ((fl >> KIND_SHIFT) & 0x07) as u8;
+                        acc.push_field::<true>(&mut fast.req, hdr_i, kind, hdr.name.len, hdr.value, ((fl & HF_VAL as u16) != 0, (fl & HF_HOST) != 0, (fl & HF_PATH_OK) != 0, false));
+                        hdr_i += 1; pos += wlen;
+                    } else if (b & 0x70) == 0x40 && (b & 0x0f) < 0x0f {
+                        let idx = (b & 0x0f) as usize; let idx_u64 = idx as u64; bail_if!(idx_u64.wrapping_sub(valid_lo) >= valid_span, H3Error::QpackDecompressionFailed);
+                        let e = entries[ring_base.wrapping_sub(idx) & ring_mask]; let (off, nl) = (e.off as usize, e.name_len as usize);
+                        if buf_len + nl > FAST_BUF_CAP { break; }
+                        let (raw_v, v_end, v_huff) = split_prefixed_string(&tail[pos + 1..], 7, 0x80).map_err(|err| map_str_err(err, H3Error::QpackDecompressionFailed))?;
+                        copy_short_padded(&mut fast.buf, buf_len, dyn_padded, off, nl);
+                        let Some((vlen, vrf)) = Self::decode_str_into(raw_v, v_huff, &mut fast.buf, buf_len + nl)? else { break; };
+                        min_idx = min_idx.min(idx_u64);
+                        let dyn_kind = ((e.meta & DYN_KIND_MASK) >> DYN_KIND_SHIFT) as u8;
+                        let vflags = Self::enrich_val_flags(&fast.buf[buf_len + nl..buf_len + nl + vlen], vrf, dyn_kind);
+                        let name_safe = (e.meta & (SAFE_STATIC_NAME_BIT | SAFE_NON_FORBIDDEN_BIT)) == (SAFE_STATIC_NAME_BIT | SAFE_NON_FORBIDDEN_BIT);
+                        let pbits = u64::from((e.meta & SAFE_STATIC_NAME_BIT) != 0) | (u64::from((vflags & HF_VAL as u16) != 0) << 16) | (u64::from((e.meta & SAFE_NON_FORBIDDEN_BIT) != 0) << 32) | (u64::from((vflags & HF_PCHAR as u16) != 0) << 48);
+                        let vspan = Span { off: (buf_len + nl) as u32, len: vlen as u32 };
                         fast.headers[hdr_i] = SpanHeader { name: Span { off: buf_len as u32, len: nl as u32 }, value: vspan };
-                        prov |= PROV_EXPAND[(e.meta >> 28) as usize] << hdr_i; buf_len += total; sec_bytes += total;
-                        let kind = ((e.meta & DYN_KIND_MASK) >> DYN_KIND_SHIFT) as u8;
-                        acc.push_field::<true>(&mut fast.req, hdr_i, kind, nl as u32, vspan, (true, (e.meta & DYN_HOST_VALID_BIT) != 0, (e.meta & DYN_PATH_OK_BIT) != 0, (e.meta & DYN_IS_HEAD_BIT) != 0));
-                    }
-                    hdr_i += 1; pos += 1;
+                        prov |= pbits << hdr_i; buf_len += nl + vlen; sec_bytes += nl + vlen;
+                        let eff_kind = if name_safe && dyn_kind == SM_KIND_REG { SM_KIND_REG } else { SM_KIND_OTHER_PSEUDO };
+                        acc.push_field::<true>(&mut fast.req, hdr_i, eff_kind, nl as u32, vspan, ((vflags & HF_VAL as u16) != 0, false, false, false));
+                        hdr_i += 1; pos += 1 + v_end;
+                    } else { break; }
                 }
                 if pos == tail.len() {
                     bail_if!(if min_idx == u64::MAX { 0 } else { base - min_idx } != ric, H3Error::QpackDecompressionFailed); let section_size = sec_bytes + hdr_i * QPACK_ENTRY_OVERHEAD; bail_if!(section_size > max_field_section_size, H3Error::FieldSectionTooLarge);
                     let valid = acc.finish(&mut fast.req, &fast.buf[..buf_len], hdr_i);
-                    let cached_len = if let Some(fw) = full_wire { fast.last_wire[..fw.len()].copy_from_slice(fw); fw.len() as u16 } else { INVALID_WIRE_LEN };
-                    (fast.buf_len, fast.hdr_len, fast.prov, fast.req_valid, fast.last_wire_len, fast.last_is_dyn, fast.last_section_size, fast.last_dyn_sig, fast.last_dyn_ric) = (buf_len, hdr_i as u8, prov, valid, cached_len, full_wire.is_some(), section_size, sig, ric);
-                    (scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_prov, scratch.fast_req_valid) = (if hdr_i != 0 && full_wire.is_some() { cached_len as u8 } else { 0 }, hdr_i as u8, prov, valid); return Ok(self.note_decoded(ric));
+                    let (cached_len, is_dyn_cached) = if let Some(fw) = full_wire {
+                        let fw_sig = wire_sig64(fw); let admit = fw_sig == fast.prev_dyn_sig; fast.prev_dyn_sig = fw_sig;
+                        if admit { fast.last_wire[..fw.len()].copy_from_slice(fw); (fw.len() as u16, true) } else { (INVALID_WIRE_LEN, false) }
+                    } else { (INVALID_WIRE_LEN, false) };
+                    (fast.buf_len, fast.hdr_len, fast.prov, fast.req_valid, fast.last_wire_len, fast.last_is_dyn, fast.last_section_size, fast.last_dyn_sig, fast.last_dyn_ric) = (buf_len, hdr_i as u8, prov, valid, cached_len, is_dyn_cached, section_size, sig, ric);
+                    (scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_prov, scratch.fast_req_valid) = (if hdr_i != 0 && is_dyn_cached { cached_len as u8 } else { 0 }, hdr_i as u8, prov, valid); return Ok(self.note_decoded(ric));
                 }
                 if hdr_i > 0 {
                     let section_size = sec_bytes + hdr_i * QPACK_ENTRY_OVERHEAD; bail_if!(section_size > max_field_section_size, H3Error::FieldSectionTooLarge);
                     (fast.buf_len, scratch.fast_hdr_len, scratch.fast_prov) = (buf_len, hdr_i as u8, prov); scratch.materialize_fast();
                     let tracker = RicTracker { ric, max_ref: if min_idx == u64::MAX { 0 } else { base - min_idx } };
                     let (res, final_sz) = self.decode_general(&tail[pos..], base, tracker, section_size, scratch, max_field_section_size)?;
-                    if let Some(fw) = full_wire { let fast = scratch.fast_mut(); fast.last_wire[..fw.len()].copy_from_slice(fw); (fast.last_wire_len, fast.last_is_dyn, fast.last_section_size, fast.last_dyn_sig, fast.last_dyn_ric, scratch.fast_dyn_wire_len) = (fw.len() as u16, true, final_sz, sig, res, fw.len() as u8); }
+                    if let Some(fw) = full_wire { let fast = scratch.fast_mut(); let fw_sig = wire_sig64(fw); let admit = fw_sig == fast.prev_dyn_sig; fast.prev_dyn_sig = fw_sig; if admit { fast.last_wire[..fw.len()].copy_from_slice(fw); (fast.last_wire_len, fast.last_is_dyn, fast.last_section_size, fast.last_dyn_sig, fast.last_dyn_ric, scratch.fast_dyn_wire_len) = (fw.len() as u16, true, final_sz, sig, res, fw.len() as u8); } }
                     return Ok(self.note_decoded(res));
                 }
             }
             scratch.clear(); let (res, final_sz) = self.decode_general(tail, base, RicTracker::new(ric), 0, scratch, max_field_section_size)?;
-            if let Some(fw) = full_wire && !scratch.is_empty() { let fast = scratch.fast_mut(); fast.last_wire[..fw.len()].copy_from_slice(fw); (fast.last_wire_len, fast.last_is_dyn, fast.last_section_size, fast.last_dyn_sig, fast.last_dyn_ric, scratch.fast_dyn_wire_len) = (fw.len() as u16, true, final_sz, sig, res, fw.len() as u8); }
+            if let Some(fw) = full_wire && !scratch.is_empty() { let fast = scratch.fast_mut(); let fw_sig = wire_sig64(fw); let admit = fw_sig == fast.prev_dyn_sig; fast.prev_dyn_sig = fw_sig; if admit { fast.last_wire[..fw.len()].copy_from_slice(fw); (fast.last_wire_len, fast.last_is_dyn, fast.last_section_size, fast.last_dyn_sig, fast.last_dyn_ric, scratch.fast_dyn_wire_len) = (fw.len() as u16, true, final_sz, sig, res, fw.len() as u8); } }
             Ok(self.note_decoded(res))
         }
         #[cold] #[inline(never)] fn decode_general(&mut self, block: &[u8], base: u64, mut tracker: RicTracker, mut section_size: usize, scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<(u64, usize), H3Error> {
