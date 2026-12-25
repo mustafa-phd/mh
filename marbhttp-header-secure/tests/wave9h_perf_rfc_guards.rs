@@ -4,9 +4,7 @@ extern crate alloc;
 
 use alloc::{vec, vec::Vec};
 use marbhttp_header_secure::{
-    auth::{parse_authorization, parse_challenges, AuthError, Credentials},
     binary_http::{verify_http1_request_head, write_http1_request, write_http1_response, BinaryHttpError},
-    cors::{encode_allow_methods, parse_allow_methods, CorsError, CorsMethod, CorsMethodMask, CorsMethods},
     forwarded::{append_forwarded, append_via, parse_forwarded, parse_via, parse_x_forwarded_for, resolve_x_forwarded_for_client, ForwardedElement, ForwardedError, Node, NodeId, NodePort, ViaHop},
     huffman::{huffman_decode, huffman_encode, HuffmanError},
     sfv::{encode_dict, encode_item, encode_list, parse_dict, parse_item, parse_list, unescape_string, BareItem, ListMember, SfvError},
@@ -21,63 +19,7 @@ fn span(buf: &mut Vec<u8>, s: &[u8]) -> Span {
 }
 
 #[test]
-fn cors_methods_rejects_wildcard_in_multi_item_lists() {
-    // Standalone wildcard remains valid.
-    assert_eq!(parse_allow_methods(b"*").unwrap(), CorsMethods::Any);
-    let mut out = Vec::new();
-    CorsMethods::Any.encode(&mut out).unwrap();
-    assert_eq!(out, b"*");
-    out.clear();
-    encode_allow_methods(&[CorsMethod::Other(b"*")], &mut out).unwrap();
-    assert_eq!(out, b"*");
-
-    // Wildcard inside any multi-item list must be rejected on parse.
-    for bad in [b"GET, *".as_slice(), b"*, GET", b"*, *", b"GET, *, POST", b"GET,*", b"*,GET", b"*,", b", *", b"GET, \t*"] {
-        assert_eq!(parse_allow_methods(bad), Err(CorsError::InvalidMethod), "input={bad:?}");
-    }
-
-    // Wildcard inside multi-item list must be rejected on CorsMethods::List::encode and encode_allow_methods.
-    for bad_list in [b"GET, *".as_slice(), b"*, GET", b"*, *"] {
-        out.clear();
-        assert_eq!(CorsMethods::List { raw: bad_list, standard: CorsMethodMask::default(), has_custom: true }.encode(&mut out), Err(CorsError::InvalidMethod));
-        assert!(out.is_empty());
-    }
-    for bad_slice in [&[CorsMethod::Get, CorsMethod::Other(b"*")][..], &[CorsMethod::Other(b"*"), CorsMethod::Post][..], &[CorsMethod::Other(b"*"), CorsMethod::Other(b"*")][..]] {
-        out.clear();
-        assert_eq!(encode_allow_methods(bad_slice, &mut out), Err(CorsError::InvalidMethod));
-        assert!(out.is_empty());
-    }
-
-    // Valid multi-item list round-trips cleanly.
-    let parsed = parse_allow_methods(b"GET, POST, DELETE").unwrap();
-    out.clear();
-    parsed.encode(&mut out).unwrap();
-    assert_eq!(out, b"GET, POST, DELETE");
-    assert_eq!(parse_allow_methods(&out).unwrap(), parsed);
-}
-
-#[test]
-fn strict_htab_rejected_in_auth_and_sfv() {
-    // RFC 9110 §11.6.2: auth-scheme 1*SP payload (HTAB is not SP).
-    for bad_auth in [b"Basic\tdXNlcjpwYXNz".as_slice(), b"Bearer\ttoken123", b"Digest\tusername=\"alice\"", b"Digest \tusername=\"alice\"", b"Custom\tpayload", b"Custom \tpayload"] {
-        assert_eq!(parse_authorization(bad_auth), Err(AuthError::InvalidSyntax), "auth={bad_auth:?}");
-    }
-    assert!(matches!(parse_authorization(b"Basic dXNlcjpwYXNz"), Ok(Credentials::Basic(_))));
-    assert!(matches!(parse_authorization(b"Bearer token123"), Ok(Credentials::Bearer(b"token123"))));
-    assert!(matches!(parse_authorization(b"Digest username=\"alice\""), Ok(Credentials::Digest(_))));
-    assert!(matches!(parse_authorization(b"Custom payload"), Ok(Credentials::Other { scheme: b"Custom", .. })));
-
-    // RFC 9110 §11.6.1 WWW-Authenticate challenges: scheme 1*SP payload.
-    for bad_chal in [b"Basic\trealm=\"a\"".as_slice(), b"Basic \trealm=\"a\"", b"Bearer\ttok", b"Custom\tfoo=bar"] {
-        let mut iter = parse_challenges(bad_chal);
-        assert!(matches!(iter.next(), Some(Err(AuthError::InvalidSyntax))), "chal={bad_chal:?}");
-    }
-    // Empty challenge followed by OWS + comma remains valid.
-    let chals: Vec<_> = parse_challenges(b"Basic\t, Bearer realm=\"a\"").collect();
-    assert_eq!(chals.len(), 2);
-    assert!(chals[0].is_ok());
-    assert!(chals[1].is_ok());
-
+fn sfv_swar_rejects_htab() {
     // RFC 9651 SFV: strict SP-only whitespace (no HTAB).
     for bad_item in [b"\t42".as_slice(), b"42\t", b"\"\t\"", b"1;\tk=1", b"1;k=\t1", b"1;k=1\t"] {
         assert!(parse_item(bad_item).is_err(), "sfv_item={bad_item:?}");

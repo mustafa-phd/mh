@@ -202,7 +202,7 @@ compact_items! {
         #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
             write_atomic(out, |s| match *self {
                 Self::Any => Ok(s.try_push(b'*')?),
-                Self::List { .. } => { let mut first = true; for m in self.iter() { ensure!(m.as_bytes() != b"*", CorsError::InvalidMethod); if !first { s.try_extend_from_slice(b", ")?; } first = false; m.encode(s)?; } ensure!(!first, CorsError::Empty); Ok(()) }
+                Self::List { .. } => { let mut first = true; for m in self.iter() { bail_if!(matches!(m, CorsMethod::Other(b"*")), CorsError::InvalidMethod); if !first { s.try_extend_from_slice(b", ")?; } first = false; m.encode(s)?; } ensure!(!first, CorsError::Empty); Ok(()) }
             })
         }
     }
@@ -211,7 +211,7 @@ compact_items! {
     /// Transactionally encodes a slice of [`CorsMethod`] values for `Access-Control-Allow-Methods`.
     #[inline] pub fn encode_allow_methods<S: ByteSink + ?Sized>(methods: &[CorsMethod<'_>], out: &mut S) -> Result<usize, CorsError> {
         ensure!(!methods.is_empty(), CorsError::Empty);
-        write_atomic(out, |s| { for (i, m) in methods.iter().enumerate() { bail_if!(m.as_bytes() == b"*" && methods.len() > 1, CorsError::InvalidMethod); if i > 0 { s.try_extend_from_slice(b", ")?; } m.encode(s)?; } Ok(()) })
+        write_atomic(out, |s| { for (i, m) in methods.iter().enumerate() { bail_if!(matches!(*m, CorsMethod::Other(b"*")) && methods.len() > 1, CorsError::InvalidMethod); if i > 0 { s.try_extend_from_slice(b", ")?; } m.encode(s)?; } Ok(()) })
     }
     impl KnownHeaderMask {
         /// Empty header bitmask.

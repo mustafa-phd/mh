@@ -671,7 +671,7 @@ compact_items! {
         bail_if!(name.is_empty() || name.iter().any(|&b| LOWER_NAME_LUT[b as usize] == 2), BinaryHttpError::InvalidHeaderName); Ok(())
     }
     #[inline(always)] fn write_http1_block<S: ByteSink + ?Sized>(prefix: &[&[u8]], prefix_len: usize, headers: &[Header], buf: &[u8], forbid_cl: bool, (max_hosts, expect_host): (usize, Option<&[u8]>), out: &mut S) -> Result<(), BinaryHttpError> {
-        let (mut total, mut cookies, mut hosts) = (prefix_len + 2, 0usize, 0usize);
+        let (mut total, mut cookies, mut hosts, mut cl_seen) = (prefix_len + 2, 0usize, 0usize, false);
         for h in headers {
             let (name, val) = (span_bytes(buf, h.name)?, span_bytes(buf, h.value)?);
             if !is_valid_strict_header_name(name) { validate_h1_name_slow(name)?; }
@@ -691,7 +691,13 @@ compact_items! {
                     }
                 }
                 (6, b'c') if name == b"cookie" => { if !is_valid_strict_header_value(val) { validate_value_slow(val)?; } cookies += 1; }
-                (14, b'c') if forbid_cl && name == b"content-length" => { if !is_valid_strict_header_value(val) { validate_value_slow(val)?; } return Err(BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody)); }
+                (14, b'c') if name == b"content-length" => {
+                    if !is_valid_strict_header_value(val) { validate_value_slow(val)?; }
+                    bail_if!(forbid_cl, BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
+                    bail_if!(cl_seen, BinaryHttpError::HeaderSecurity(SecureError::DuplicateContentLength));
+                    bail_if!(parse_content_length(val).is_none(), BinaryHttpError::HeaderSecurity(SecureError::MalformedContentLength));
+                    cl_seen = true;
+                }
                 _ => { if !is_valid_strict_header_value(val) { validate_value_slow(val)?; } }
             }
             total = total.checked_add(name.len() + val.len() + 4).ok_or(BinaryHttpError::BufferTooSmall)?;

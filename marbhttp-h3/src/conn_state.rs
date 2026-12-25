@@ -7,7 +7,7 @@ use crate::{
     conn::H3Role,
     error::H3Error,
     frame::H3Priority,
-    qpack::{encode_decoder_instruction, QpackDecoder, QpackDecoderInstruction},
+    qpack::{QpackDecoder, QpackDecoderInstruction},
     quic::EncryptionLevel,
     validate::RequestMethod,
 };
@@ -70,6 +70,6 @@ compact_items! {
             if let Some(bm) = self.blocked_meta.get_mut(id) && let Some(last) = bm.queue.back_mut() { last.fin = true; return Ok(()); }
             if let Some(entry) = self.remove(id, role, qpack_blocked) { bail_if!(entry.awaiting_final_response, H3Error::FrameUnexpected); entry.body.finish()?; } Ok(())
         }
-        #[inline] pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut Vec<u8>) -> bool { let cancelled = qpack.cancel_stream(id); self.remove(id, role, false); self.priorities.remove(id); self.remove_blocked(id, false); if cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0 { encode_decoder_instruction(QpackDecoderInstruction::StreamCancellation(id), decoder_out); return true; } false }
+        #[inline] pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut Vec<u8>, max_decoder_buf: usize) -> bool { let cancelled = qpack.cancel_stream(id); self.remove(id, role, false); self.priorities.remove(id); self.remove_blocked(id, false); if cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0 { crate::conn::push_decoder_inst_bounded(QpackDecoderInstruction::StreamCancellation(id), decoder_out, max_decoder_buf); return true; } false }
     }
 }

@@ -2,9 +2,11 @@
 //! and RFC 9651 Structured Field Values compliance.
 
 use marbhttp_header_secure::auth::{encode_challenge, encode_challenge_params, parse_challenges, unescape_quoted as auth_unescape_quoted, AuthError, AuthParam, AuthPayload, AuthScheme};
+use marbhttp_header_secure::binary_http::{write_http1_request, write_http1_response, BinaryHttpError};
+use marbhttp_header_secure::cors::{encode_allow_methods, parse_allow_methods, CorsError, CorsMethod, CorsMethods};
 use marbhttp_header_secure::forwarded::{parse_forwarded, unescape_quoted as fwd_unescape_quoted, ForwardedElement, ForwardedError, Node, NodeId};
 use marbhttp_header_secure::sfv::{encode_dict_members, encode_item, encode_list_members, encode_params, parse_dict, parse_item, parse_list, unescape_string, BareItem, ListMember, MemberEntry, SfvError};
-use marbhttp_header_secure::{ByteSink, SliceSink};
+use marbhttp_header_secure::{ByteSink, Header, SecureError, SliceSink, Span};
 
 fn enc_with<E: core::fmt::Debug>(cap: usize, f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, E>) -> Vec<u8> {
     let mut buf = vec![0u8; cap];
@@ -250,4 +252,117 @@ fn auth_quoted_challenge_round_trip_no_double_escape() {
     assert_eq!(auth_unescape_quoted(br#"a\"#, &mut sink), Err(AuthError::InvalidParam));
     assert_eq!(auth_unescape_quoted(br#"a"b"#, &mut sink), Err(AuthError::InvalidParam));
     assert_eq!(auth_unescape_quoted(b"a\x00b", &mut sink), Err(AuthError::InvalidControlByte));
+}
+
+#[test]
+fn cors_rejects_wildcard_in_method_lists() {
+    // Standalone wildcard '*' remains valid.
+    assert_eq!(parse_allow_methods(b"*"), Ok(CorsMethods::Any));
+    assert_eq!(parse_allow_methods(b" * "), Ok(CorsMethods::Any));
+    assert_eq!(enc_with(16, |s| encode_allow_methods(&[CorsMethod::Other(b"*")], s)), b"*");
+
+    // Wildcard '*' inside multi-item lists must be rejected on parse.
+    for bad in [b"GET, *".as_slice(), b"*, GET", b"*, *", b"GET, *, POST", b"*, ", b", *"] {
+        assert_eq!(parse_allow_methods(bad), Err(CorsError::InvalidMethod), "parse should reject {bad:?}");
+    }
+
+    // Wildcard '*' inside multi-item lists must be rejected transactionally on encode.
+    for bad in [[CorsMethod::Get, CorsMethod::Other(b"*")].as_slice(), [CorsMethod::Other(b"*"), CorsMethod::Get].as_slice(), [CorsMethod::Other(b"*"), CorsMethod::Other(b"*")].as_slice()] {
+        let mut buf = [0u8; 32];
+        let mut sink = SliceSink::new(&mut buf);
+        assert_eq!(encode_allow_methods(bad, &mut sink), Err(CorsError::InvalidMethod));
+        assert!(sink.is_empty());
+    }
+}
+
+#[test]
+fn auth_challenge_iter_requires_sp_not_htab_after_scheme() {
+    // RFC 9110 §11.1 requires 1*SP between auth-scheme and params/token68; HTAB must be rejected.
+    for bad in [b"Basic\trealm=\"x\"".as_slice(), b"Bearer\tabc=", b"Basic \trealm=\"x\"", b"Basic\t realm=\"x\"", b"Digest\trealm=\"a\", qop=auth"] {
+        let res: Result<Vec<_>, _> = parse_challenges(bad).collect();
+        assert_eq!(res, Err(AuthError::InvalidSyntax), "ChallengeIter should reject {bad:?}");
+    }
+
+    // Multiple SP between scheme and params/token68 remain valid per 1*SP.
+    let multi_sp: Vec<_> = parse_challenges(b"Basic   realm=\"x\", Bearer  abc=").collect::<Result<_, _>>().expect("1*SP should parse");
+    assert_eq!(multi_sp.len(), 2);
+    assert_eq!(multi_sp[0].scheme, AuthScheme::Basic);
+    assert_eq!(multi_sp[1].scheme, AuthScheme::Bearer);
+    assert_eq!(multi_sp[1].payload, AuthPayload::Token68(b"abc="));
+
+    // OWS (including HTAB) before a comma on an empty challenge remains valid.
+    let empty_ows: Vec<_> = parse_challenges(b"Basic\t, Bearer realm=\"ok\"").collect::<Result<_, _>>().expect("OWS before comma should parse");
+    assert_eq!(empty_ows.len(), 2);
+    assert_eq!(empty_ows[0].payload, AuthPayload::Empty);
+    assert_eq!(empty_ows[1].scheme, AuthScheme::Bearer);
+}
+
+#[test]
+fn binary_http_write_http1_validates_content_length_syntax_and_duplicates() {
+    fn pack_headers(pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<Header>) {
+        let (mut buf, mut hdrs) = (Vec::new(), Vec::with_capacity(pairs.len()));
+        for &(n, v) in pairs {
+            let no = buf.len() as u32;
+            buf.extend_from_slice(n);
+            let vo = buf.len() as u32;
+            buf.extend_from_slice(v);
+            hdrs.push(Header { name: Span { off: no, len: n.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } });
+        }
+        (buf, hdrs)
+    }
+
+    let push_span = |buf: &mut Vec<u8>, bytes: &[u8]| -> Span {
+        let off = buf.len() as u32;
+        buf.extend_from_slice(bytes);
+        Span { off, len: bytes.len() as u32 }
+    };
+
+    // Valid single numeric Content-Length succeeds.
+    {
+        let (mut buf, reg) = pack_headers(&[(b"content-length", b"42")]);
+        let (m, a, p) = (push_span(&mut buf, b"POST"), push_span(&mut buf, b"example.com"), push_span(&mut buf, b"/upload"));
+        let mut out = [0u8; 256];
+        let mut sink = SliceSink::new(&mut out);
+        write_http1_request(m, Some(a), Some(p), None, &reg, &buf, &mut sink).expect("valid CL should encode");
+        assert_eq!(sink.as_slice(), b"POST /upload HTTP/1.1\r\nhost: example.com\r\ncontent-length: 42\r\n\r\n");
+    }
+
+    // Malformed non-digit or overflowing Content-Length rejected in write_http1_request & write_http1_response.
+    for bad_cl in [b"".as_slice(), b"abc", b"-1", b"+5", b"5, 5", b"12a", b"99999999999999999999999"] {
+        let (mut buf, reg) = pack_headers(&[(b"content-length", bad_cl)]);
+        let (m, a, p) = (push_span(&mut buf, b"POST"), push_span(&mut buf, b"example.com"), push_span(&mut buf, b"/upload"));
+        let mut out = [0u8; 256];
+        let mut sink = SliceSink::new(&mut out);
+        assert_eq!(write_http1_request(m, Some(a), Some(p), None, &reg, &buf, &mut sink), Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedContentLength)), "req bad_cl={bad_cl:?}");
+        assert!(sink.is_empty());
+
+        let mut rout = [0u8; 256];
+        let mut rsink = SliceSink::new(&mut rout);
+        assert_eq!(write_http1_response(200, &reg, &buf, &mut rsink), Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedContentLength)), "resp bad_cl={bad_cl:?}");
+        assert!(rsink.is_empty());
+    }
+
+    // Duplicate (conflicting or identical) Content-Length rejected in write_http1_request & write_http1_response.
+    for dup in [(b"5".as_slice(), b"10".as_slice()), (b"5".as_slice(), b"5".as_slice())] {
+        let (mut buf, reg) = pack_headers(&[(b"content-length", dup.0), (b"content-length", dup.1)]);
+        let (m, a, p) = (push_span(&mut buf, b"POST"), push_span(&mut buf, b"example.com"), push_span(&mut buf, b"/upload"));
+        let mut out = [0u8; 256];
+        let mut sink = SliceSink::new(&mut out);
+        assert_eq!(write_http1_request(m, Some(a), Some(p), None, &reg, &buf, &mut sink), Err(BinaryHttpError::HeaderSecurity(SecureError::DuplicateContentLength)), "req dup={dup:?}");
+        assert!(sink.is_empty());
+
+        let mut rout = [0u8; 256];
+        let mut rsink = SliceSink::new(&mut rout);
+        assert_eq!(write_http1_response(200, &reg, &buf, &mut rsink), Err(BinaryHttpError::HeaderSecurity(SecureError::DuplicateContentLength)), "resp dup={dup:?}");
+        assert!(rsink.is_empty());
+    }
+
+    // CONNECT / 1xx / 204 still reject Content-Length with UnexpectedBody.
+    {
+        let (buf, reg) = pack_headers(&[(b"content-length", b"0")]);
+        let mut rout = [0u8; 128];
+        let mut rsink = SliceSink::new(&mut rout);
+        assert_eq!(write_http1_response(204, &reg, &buf, &mut rsink), Err(BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody)));
+        assert!(rsink.is_empty());
+    }
 }
