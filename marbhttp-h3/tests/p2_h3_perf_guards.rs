@@ -1,24 +1,10 @@
-use marbhttp_h3::{
-    decode_varint, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, H3Config,
-    H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, QuicPacketHeader,
-    QuicTransport, RequestMethod, SliceSink, TransportEvent, QUIC_VERSION_1, QUIC_VERSION_2,
-};
+marbhttp_header_secure::compact_items! {
+mod common; #[path = "common/bidi.rs"] mod bidi; #[path = "common/hdrs.rs"] mod hdrs;
+use bidi::bidi_stream; use common::MockTransport as MemTransport; use hdrs::mk_hdrs as encode_headers_frame;
+use marbhttp_h3::{decode_varint, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, QUIC_VERSION_1, QUIC_VERSION_2};
 use marbhttp_header_secure::SecureConfig;
-
 const FORBIDDEN_TRAILERS_41: &str = "te age via date host vary range cookie expect pragma expires trailer upgrade warning if-match if-range location forwarded connection keep-alive set-cookie retry-after content-type max-forwards authorization cache-control content-range if-none-match content-length http2-settings content-encoding content-location proxy-connection www-authenticate if-modified-since transfer-encoding proxy-authenticate authentication-info if-unmodified-since proxy-authorization proxy-authentication-info";
-
-macro_rules! t_compact { ($($it:item)*) => { $($it)* }; }
-t_compact! {
-#[derive(Default)] struct MemTransport { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)>, closed: Option<H3ErrorCode> }
-impl MemTransport { fn bidi_bytes(&self, sid: u64) -> Vec<u8> { self.bidi.iter().filter(|(id, _, _)| *id == sid).flat_map(|(_, d, _)| d.iter().copied()).collect() } }
-impl QuicTransport for MemTransport {
-    type Error = ();
-    fn send_uni_stream(&mut self, sid: u64, d: &[u8]) -> Result<usize, ()> { self.uni.push((sid, d.to_vec())); Ok(d.len()) }
-    fn send_bidi_stream(&mut self, sid: u64, d: &[u8], fin: bool) -> Result<usize, ()> { self.bidi.push((sid, d.to_vec(), fin)); Ok(d.len()) }
-    fn close_connection(&mut self, c: H3ErrorCode, _: &[u8]) -> Result<(), ()> { self.closed = Some(c); Ok(()) }
-}
 fn req_get(host: &'static [u8], path: &'static [u8]) -> [(&'static [u8], &'static [u8]); 4] { [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", host), (b":path", path)] }
-fn encode_headers_frame(headers: &[(&[u8], &[u8])]) -> Vec<u8> { let (mut enc, mut fs, mut frame) = (QpackEncoder::new(0, true), Vec::new(), Vec::new()); enc.encode_field_section(headers, &mut fs, None); encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut frame).unwrap(); frame }
 fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> { let mut huff = Vec::new(); huffman_encode(authority, &mut huff); let mut block = vec![0x00, 0x00, 0xc0 | 17, 0xc0 | 23, 0x50]; encode_prefixed_int(huff.len() as u64, 7, 0x80, &mut block); block.extend_from_slice(&huff); block.push(0xc0 | 1); block }
 
 #[test] fn forbidden_trailers_all_41_rejected_inbound_and_outbound() {
@@ -40,7 +26,7 @@ fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> { let mu
     let benign: &[(&[u8], &[u8])] = &[(b"x-checksum", b"sha256=deadbeef"), (b"grpc-status", b"0"), (b"server-timing", b"db;dur=12")];
     let (mut drv, mut tr) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), MemTransport::default());
     drv.send_response(&mut tr, 0, &[(b":status", b"200")], Some(b"ok"), false).unwrap(); drv.send_trailers(&mut tr, 0, benign).unwrap();
-    let (mut cli, wire, mut pos, mut saw_trailers) = (H3Connection::new_client_established(H3Config::new()), tr.bidi_bytes(0), 0, false);
+    let (mut cli, wire, mut pos, mut saw_trailers) = (H3Connection::new_client_established(H3Config::new()), bidi_stream(&tr.bidi, 0).0, 0, false);
     while pos < wire.len() { let (ev, n) = cli.feed_response_frame(0, &wire[pos..], true).unwrap(); saw_trailers |= matches!(ev, H3Event::Trailers { stream_id: 0 }); pos += n; }
     assert!(saw_trailers);
 }
@@ -90,7 +76,7 @@ fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> { let mu
     let (part1, part2): (Vec<u8>, Vec<u8>) = ((0u8..70).collect(), (70u8..135).collect());
     sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], Some(&part1), false).unwrap(); sdrv.send_data(&mut str_tr, 0, &part2, true).unwrap();
     let (mut got_body, mut got_fin) = (Vec::new(), false);
-    cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 0, data: &str_tr.bidi_bytes(0), fin: true }, |ev, _| if let H3Event::Data { data, fin, .. } = ev { got_body.extend_from_slice(data); got_fin |= fin; }).unwrap();
+    cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 0, data: &bidi_stream(&str_tr.bidi, 0).0, fin: true }, |ev, _| if let H3Event::Data { data, fin, .. } = ev { got_body.extend_from_slice(data); got_fin |= fin; }).unwrap();
     assert_eq!((got_body, got_fin), ([part1, part2].concat(), true));
 }
 

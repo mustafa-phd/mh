@@ -1,9 +1,11 @@
 extern crate alloc;
 
+mod common;
 use alloc::{format, vec, vec::Vec};
+use common::MockTransport;
 use marbhttp_h3::{
-    encode_h3_frame, encode_h3_settings, parse_h3_frame, validate_h3_request, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3SettingsIter, H3TransportDriver,
-    QpackDecoder, QpackEncoder, QpackScratch, QuicTransport, SliceSink, TransportEvent, UniStreamType,
+    encode_h3_frame, encode_h3_settings, parse_h3_frame, validate_h3_request, H3Config, H3Connection, H3Error, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3SettingsIter, H3TransportDriver, QpackDecoder,
+    QpackEncoder, QpackScratch, SliceSink, TransportEvent, UniStreamType,
 };
 use marbhttp_header_secure::SecureConfig;
 
@@ -202,7 +204,7 @@ fn p1_webtransport_fc4dd657_gating_body_order_fast_fin_cleanup_and_split_0x40() 
     // 4. Split 0x40 chunk followed by non-0x41 (e.g. [0x40, 0x00] -> 2-byte varint frame type 0x40, len 0)
     // must restore the 0x40 byte into bidi_in and parse as a normal H3 stream frame.
     let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true).with_webtransport_max_sessions(4)));
-    let mut t = MockTransport::new(usize::MAX);
+    let mut t = MockTransport { max_chunk: Some(usize::MAX), stream_cap: Some(usize::MAX), ..Default::default() };
     let mut saw_req = false;
     drv.process_event(&mut t, TransportEvent::BidiStreamData { stream_id: 0, data: &hdr_frame, fin: false }, |ev, _| {
         if matches!(ev, H3Event::RequestHeaders { .. }) {
@@ -320,50 +322,16 @@ fn p2_grease_custom_settings_peer_unknown_settings_and_partial_send_data() {
 
     // Flow-control-aware send_data_partial.
     let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
-    let mut t = MockTransport::new(1024);
+    let mut t = MockTransport { max_chunk: Some(1024), stream_cap: Some(1024), ..Default::default() };
     drv.send_headers(&mut t, 0, &[(b":status", b"200")], false).unwrap();
-    t.written.clear();
-    t.cap = 10; // cap 10 bytes -> 2B DATA header + 8B payload
+    t.bidi.clear();
+    t.stream_cap = Some(10);
+    t.max_chunk = Some(10); // cap 10 bytes -> 2B DATA header + 8B payload
     let (sent, _wire) = drv.send_data_partial(&mut t, 0, b"0123456789abcdef", true).unwrap();
     assert_eq!(sent, 8);
-    assert_eq!(t.written.len(), 1);
-    assert!(!t.written[0].2);
+    assert_eq!(t.bidi.len(), 1);
+    assert!(!t.bidi[0].2);
     let (sent2, _wire2) = drv.send_data_partial(&mut t, 0, &b"0123456789abcdef"[sent..], true).unwrap();
     assert_eq!(sent2, 8);
-    assert!(t.written[1].2);
-}
-
-struct MockTransport {
-    cap: usize,
-    written: Vec<(u64, Vec<u8>, bool)>,
-}
-
-impl MockTransport {
-    fn new(cap: usize) -> Self {
-        Self { cap, written: Vec::new() }
-    }
-}
-
-impl QuicTransport for MockTransport {
-    type Error = ();
-    fn send_uni_stream(&mut self, _stream_id: u64, data: &[u8]) -> Result<usize, ()> {
-        Ok(data.len().min(self.cap))
-    }
-    fn send_bidi_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-        let n = data.len().min(self.cap);
-        self.written.push((stream_id, data[..n].to_vec(), fin && n == data.len()));
-        Ok(n)
-    }
-    fn stream_capacity(&self, _stream_id: u64) -> Option<usize> {
-        Some(self.cap)
-    }
-    fn reset_stream(&mut self, _stream_id: u64, _error_code: H3ErrorCode) -> Result<(), ()> {
-        Ok(())
-    }
-    fn stop_sending(&mut self, _stream_id: u64, _error_code: H3ErrorCode) -> Result<(), ()> {
-        Ok(())
-    }
-    fn close_connection(&mut self, _error_code: H3ErrorCode, _reason: &[u8]) -> Result<(), ()> {
-        Ok(())
-    }
+    assert!(t.bidi[1].2);
 }

@@ -1,18 +1,13 @@
+mod common;
+use common::{enc_frame as enc_f, enc_headers};
 use marbhttp_h2::{
-    encode_frame, encode_settings, parse_frame, validate_h2_request, ByteSink, ErrorCode, ErrorScope, Frame, FrameType, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, HpackDecoder, HpackEncoder,
+    encode_settings, parse_frame, validate_h2_request, ByteSink, ErrorCode, ErrorScope, Frame, FrameType, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, HpackDecoder, HpackEncoder,
     PriorityScheduler, Setting, SettingId, SliceSink, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
 };
 use marbhttp_header_secure::{SecureConfig, SecureError};
 
-fn enc_f(frame: &Frame<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_frame(frame, &mut out).unwrap();
-    out
-}
-
 #[test]
 fn p0_hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks() {
-    let mut enc = HpackEncoder::new(0);
     let mut dec = HpackDecoder::new(0);
     let mut scratch = HeaderBlockScratch::new();
     let cfg = SecureConfig::new();
@@ -24,8 +19,7 @@ fn p0_hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks()
         benign_owned.push((format!("x-hdr-{i:02}").into_bytes(), format!("val-{i:02}").into_bytes()));
     }
     let benign_pairs: Vec<(&[u8], &[u8])> = benign_owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-    let mut benign_wire = Vec::new();
-    enc.encode_into(&benign_pairs, &mut benign_wire);
+    let benign_wire = enc_headers(&benign_pairs, 0);
     dec.decode_into(&benign_wire, &mut scratch, 65_536).unwrap();
     assert!(validate_h2_request(&scratch, &cfg).is_ok());
 
@@ -38,8 +32,7 @@ fn p0_hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks()
     let mut smuggle_owned = benign_owned.clone();
     smuggle_owned[17] = (b"connection".to_vec(), b"keep-alive".to_vec());
     let smuggle_pairs: Vec<(&[u8], &[u8])> = smuggle_owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-    let mut smuggle_wire = Vec::new();
-    enc.encode_into(&smuggle_pairs, &mut smuggle_wire);
+    let smuggle_wire = enc_headers(&smuggle_pairs, 0);
     dec.decode_into(&smuggle_wire, &mut scratch, 65_536).unwrap();
     assert!(validate_h2_request(&scratch, &cfg).is_err(), "forbidden header at index 17 must be rejected even after >16 -> static fast path");
 
@@ -49,8 +42,7 @@ fn p0_hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks()
     let mut crlf_owned = benign_owned;
     crlf_owned[18] = (b"x-inject".to_vec(), b"foo\r\nX-Evil: 1".to_vec());
     let crlf_pairs: Vec<(&[u8], &[u8])> = crlf_owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-    let mut crlf_wire = Vec::new();
-    enc.encode_into(&crlf_pairs, &mut crlf_wire);
+    let crlf_wire = enc_headers(&crlf_pairs, 0);
     dec.decode_into(&crlf_wire, &mut scratch, 65_536).unwrap();
     assert!(validate_h2_request(&scratch, &cfg).is_err(), "CRLF header value at index 18 must be rejected");
 }

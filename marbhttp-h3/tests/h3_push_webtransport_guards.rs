@@ -1,25 +1,7 @@
-use marbhttp_h3::*;
-
-macro_rules! t_compact { ($($it:item)*) => { $($it)* }; }
-t_compact! {
-#[derive(Default)] struct MockTransport { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)>, closed: Option<H3ErrorCode>, stopped: Vec<(u64, H3ErrorCode)>, reset: Vec<(u64, H3ErrorCode)> }
-impl MockTransport {
-    fn uni_bytes(&self, sid: u64) -> Vec<u8> { self.uni.iter().filter(|(id, _)| *id == sid).flat_map(|(_, d)| d.iter().copied()).collect() }
-    fn bidi_bytes(&self, sid: u64) -> Vec<u8> { self.bidi.iter().filter(|(id, _, _)| *id == sid).flat_map(|(_, d, _)| d.iter().copied()).collect() }
-}
-impl QuicTransport for MockTransport {
-    type Error = ();
-    fn send_uni_stream(&mut self, sid: u64, d: &[u8]) -> Result<usize, ()> { self.uni.push((sid, d.to_vec())); Ok(d.len()) }
-    fn send_bidi_stream(&mut self, sid: u64, d: &[u8], fin: bool) -> Result<usize, ()> { self.bidi.push((sid, d.to_vec(), fin)); Ok(d.len()) }
-    fn close_connection(&mut self, c: H3ErrorCode, _: &[u8]) -> Result<(), ()> { self.closed = Some(c); Ok(()) }
-    fn reset_stream(&mut self, sid: u64, c: H3ErrorCode) -> Result<(), ()> { self.reset.push((sid, c)); Ok(()) }
-    fn stop_sending(&mut self, sid: u64, c: H3ErrorCode) -> Result<(), ()> { self.stopped.push((sid, c)); Ok(()) }
-}
-fn encode_qpack(headers: &[(&[u8], &[u8])]) -> Vec<u8> { let (mut e, mut o) = (QpackEncoder::new(0, true), Vec::new()); e.encode_field_section(headers, &mut o, None); o }
-fn mk_frame(f: &H3Frame<'_>) -> Vec<u8> { let mut w = Vec::new(); encode_h3_frame(f, &mut w).unwrap(); w }
-fn mk_headers_frame(h: &[(&[u8], &[u8])]) -> Vec<u8> { mk_frame(&H3Frame::Headers { encoded_field_section: &encode_qpack(h) }) }
-fn mk_push_promise_frame(push_id: u64, h: &[(&[u8], &[u8])]) -> Vec<u8> { mk_frame(&H3Frame::PushPromise { push_id, encoded_field_section: &encode_qpack(h) }) }
-fn mk_settings_frame(s: &[H3Setting]) -> Vec<u8> { let mut w = Vec::new(); encode_h3_settings(s, &mut w).unwrap(); w }
+marbhttp_header_secure::compact_items! {
+mod common; #[path = "common/bidi.rs"] mod bidi; #[path = "common/frame.rs"] mod frame; #[path = "common/hdrs.rs"] mod hdrs; #[path = "common/settings.rs"] mod settings; #[path = "common/uni_bytes.rs"] mod uni_bytes;
+use bidi::bidi_stream; use common::MockTransport; use crate::frame::mk_frame; use hdrs::mk_hdrs as mk_headers_frame; use marbhttp_h3::*; use settings::mk_settings as mk_settings_frame; use uni_bytes::uni_bytes;
+fn mk_push_promise_frame(push_id: u64, h: &[(&[u8], &[u8])]) -> Vec<u8> { let (mut e, mut o) = (QpackEncoder::new(0, true), Vec::new()); e.encode_field_section(h, &mut o, None); mk_frame(&H3Frame::PushPromise { push_id, encoded_field_section: &o }) }
 
 #[test] fn push_promise_lifecycle_validation_and_error_guards() {
     let (mut client, mut server, settings) = (H3Connection::new_client_established(H3Config::new()), H3Connection::new_established(H3Config::new()), mk_settings_frame(&[]));
@@ -71,12 +53,12 @@ fn mk_settings_frame(s: &[H3Setting]) -> Vec<u8> { let mut w = Vec::new(); encod
 #[test] fn transport_driver_outbound_push_apis_and_cancel_push_guards() {
     let (mut cdrv, mut sdrv, mut ctr, mut str_tr) = (H3TransportDriver::new(H3Connection::new_client_established(H3Config::new())), H3TransportDriver::new(H3Connection::new_established(H3Config::new())), MockTransport::default(), MockTransport::default());
     cdrv.open_local_control_stream(&mut ctr, 2).unwrap(); sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
-    sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 2, data: &ctr.uni_bytes(2), fin: false }, |_, _| {}).unwrap();
-    cdrv.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 3, data: &str_tr.uni_bytes(3), fin: false }, |_, _| {}).unwrap();
-    let ctrl_before = ctr.uni_bytes(2).len();
+    sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 2, data: &uni_bytes(&ctr.uni, 2), fin: false }, |_, _| {}).unwrap();
+    cdrv.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 3, data: &uni_bytes(&str_tr.uni, 3), fin: false }, |_, _| {}).unwrap();
+    let ctrl_before = uni_bytes(&ctr.uni, 2).len();
     cdrv.send_max_push_id(&mut ctr, 3).unwrap(); cdrv.send_cancel_push(&mut ctr, 2).unwrap(); assert_eq!(cdrv.send_cancel_push(&mut ctr, 4), Err(H3Error::IdError));
     let mut ctrl_evs = Vec::new();
-    sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 2, data: &ctr.uni_bytes(2)[ctrl_before..], fin: false }, |ev, _| match ev {
+    sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 2, data: &uni_bytes(&ctr.uni, 2)[ctrl_before..], fin: false }, |ev, _| match ev {
         H3Event::MaxPushId { push_id } => ctrl_evs.push(("max", push_id)),
         H3Event::CancelPush { push_id } => ctrl_evs.push(("cancel", push_id)),
         other => panic!("unexpected control event: {other:?}"),
@@ -87,7 +69,7 @@ fn mk_settings_frame(s: &[H3Setting]) -> Vec<u8> { let mut w = Vec::new(); encod
     sdrv.send_push_promise(&mut str_tr, 0, 1, &promised_req).unwrap(); sdrv.open_push_stream(&mut str_tr, 7, 1).unwrap();
     assert_eq!(sdrv.open_push_stream(&mut str_tr, 6, 0), Err(H3Error::IdError));
     let mut got_pp = None;
-    cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 0, data: &str_tr.bidi_bytes(0), fin: false }, |ev, _| if let H3Event::PushPromise { stream_id, push_id, .. } = ev { got_pp = Some((stream_id, push_id)); }).unwrap();
+    cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 0, data: &bidi_stream(&str_tr.bidi, 0).0, fin: false }, |ev, _| if let H3Event::PushPromise { stream_id, push_id, .. } = ev { got_pp = Some((stream_id, push_id)); }).unwrap();
     assert_eq!(got_pp, Some((0, 1)));
     let (mut init_cli, mut init_srv) = (H3Connection::new_client(H3Config::new()), H3Connection::new(H3Config::new()));
     assert_eq!((init_cli.encode_max_push_id(1, &mut Vec::new()), init_srv.encode_push_stream_header(0, &mut Vec::new())), (Err(H3Error::InvalidEncryptionState), Err(H3Error::InvalidEncryptionState)));

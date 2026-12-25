@@ -1,4 +1,13 @@
 //! Zero-copy, stack-allocated, `no_std` streaming pull Server-Sent Events (`text/event-stream`) codec (WHATWG HTML Living Standard §9.2).
+//!
+//! ```rust
+//! use marbhttp_body::{SliceSink, sse::{SseConfig, SseDecoder, SseEncoder, SseStep}};
+//! let (mut buf, mut enc) = ([0u8; 64], SseEncoder::new());
+//! let mut sink = SliceSink::new(&mut buf);
+//! enc.data(b"hi", &mut sink).unwrap(); enc.end_event(&mut sink).unwrap();
+//! let mut dec = SseDecoder::new(SseConfig::new());
+//! assert_eq!(dec.step(sink.as_slice()), Ok(SseStep::Data { data: b"hi", consumed: 9 }));
+//! ```
 
 use marbhttp_header_secure::{
     _swar::{word_has_mask, write_u64_sink},
@@ -33,12 +42,9 @@ compact_items! {
     #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum SseState { Start, Line, Errored }
     #[doc = "Stack-allocated, zero-copy streaming pull decoder for Server-Sent Events (`text/event-stream`) per WHATWG HTML Living Standard §9.2."] #[derive(Clone, Debug)] pub struct SseDecoder { state: SseState, latched_err: u8, skip_lf: bool, line_scanned: usize, event_fields: usize, event_bytes: usize, comment_bytes: usize, total_bytes: u64, config: SseConfig }
     impl SseDecoder {
-        #[doc = "Creates a new streaming SSE decoder enforcing `config`."] #[inline(always)] pub const fn new(config: SseConfig) -> Self { Self { config, state: SseState::Start, latched_err: 0, skip_lf: false, line_scanned: 0, event_fields: 0, event_bytes: 0, comment_bytes: 0, total_bytes: 0 } }
-        #[doc = "Resets the decoder for reuse while preserving configuration."] #[inline] pub fn reset(&mut self) { *self = Self::new(self.config); }
-        #[doc = "Returns a copy of the decoder's configuration."] #[inline(always)] pub const fn config(&self) -> SseConfig { self.config }
-        #[doc = "Returns cumulative wire bytes consumed so far."] #[inline(always)] pub const fn total_bytes(&self) -> u64 { self.total_bytes }
-        #[doc = "Returns field count accumulated in the current pending event."] #[inline(always)] pub const fn event_fields(&self) -> usize { self.event_fields }
-        #[doc = "Returns field byte count accumulated in the current pending event."] #[inline(always)] pub const fn event_bytes(&self) -> usize { self.event_bytes }
+        #[doc = "Creates a new streaming SSE decoder enforcing `config`."] #[inline(always)] pub const fn new(config: SseConfig) -> Self { Self { config, state: SseState::Start, latched_err: 0, skip_lf: false, line_scanned: 0, event_fields: 0, event_bytes: 0, comment_bytes: 0, total_bytes: 0 } } #[doc = "Resets the decoder for reuse while preserving configuration."] #[inline] pub fn reset(&mut self) { *self = Self::new(self.config); }
+        #[doc = "Returns a copy of the decoder's configuration."] #[inline(always)] pub const fn config(&self) -> SseConfig { self.config } #[doc = "Returns cumulative wire bytes consumed so far."] #[inline(always)] pub const fn total_bytes(&self) -> u64 { self.total_bytes }
+        #[doc = "Returns field count accumulated in the current pending event."] #[inline(always)] pub const fn event_fields(&self) -> usize { self.event_fields } #[doc = "Returns field byte count accumulated in the current pending event."] #[inline(always)] pub const fn event_bytes(&self) -> usize { self.event_bytes }
         #[cold] #[inline(never)] fn fail(&mut self, err: SE) -> SE { (self.state, self.latched_err, self.line_scanned) = (SseState::Errored, err._to_u8(), 0); err }
         #[cold] #[inline(never)] fn latched(&self) -> SE { SE::_from_u8(self.latched_err).unwrap_or(SE::InvalidField) }
         #[inline(always)] fn charge_stream(&mut self, n: usize) -> Result<(), SE> { let next = self.total_bytes.saturating_add(n as u64); if next > self.config.max_stream_bytes { return Err(self.fail(SE::StreamTooLarge)); } self.total_bytes = next; Ok(()) }
@@ -62,9 +68,7 @@ compact_items! {
     #[inline(always)] fn write_prefixed_line<S: ByteSink + ?Sized>(prefix: &[u8], val: &[u8], out: &mut S) -> Result<(), SE> { let total = prefix.len().checked_add(val.len()).and_then(|n| n.checked_add(1)).ok_or(SE::SinkOverflow)?; if let Some(dst) = out.try_claim_slice(total) { dst[..prefix.len()].copy_from_slice(prefix); dst[prefix.len()..total - 1].copy_from_slice(val); dst[total - 1] = b'\n'; return Ok(()); } out.reserve(total); out.try_extend_from_slice(prefix)?; out.try_extend_from_slice(val)?; out.try_push(b'\n')?; Ok(()) }
     #[doc = "Stack-allocated, injection-safe Server-Sent Events (`text/event-stream`) encoder targeting any [`ByteSink`]."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct SseEncoder { wire_written: u64 }
     impl SseEncoder {
-        #[doc = "Creates a new SSE encoder."] #[inline(always)] pub const fn new() -> Self { Self { wire_written: 0 } }
-        #[doc = "Resets the encoder for a new stream."] #[inline(always)] pub fn reset(&mut self) { self.wire_written = 0; }
-        #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.wire_written }
+        #[doc = "Creates a new SSE encoder."] #[inline(always)] pub const fn new() -> Self { Self { wire_written: 0 } } #[doc = "Resets the encoder for a new stream."] #[inline(always)] pub fn reset(&mut self) { self.wire_written = 0; } #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.wire_written }
         #[inline] fn record(&mut self, n: usize) -> usize { self.wire_written = self.wire_written.saturating_add(n as u64); n }
         #[inline] fn write_single<S: ByteSink + ?Sized>(&mut self, prefix: &[u8], val: &[u8], out: &mut S) -> Result<usize, SE> { bail_if!(has_cr_lf_or_nul(val), SE::InvalidField); let n = write_atomic(out, |out| write_prefixed_line(prefix, val, out))?; Ok(self.record(n)) }
         #[inline(always)] fn data_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, data: &[u8], cfg: Option<&SseConfig>, event_fields: &mut usize, event_bytes: &mut usize, out: &mut S) -> Result<usize, SE> {

@@ -1,10 +1,14 @@
 mod common;
+#[path = "common/hdr.rs"]
+mod hdr;
+#[path = "common/rst.rs"]
+mod rst;
 marbhttp_header_secure::compact_items! {
-    use common::{enc_frame as enc_f, enc_headers};
+    use common::enc_frame as enc_f;
+    use hdr::hdr_f;
     use marbhttp_h2::*;
-    fn hdr_f(sid: u32, es: bool, eh: bool, blk: &[u8]) -> Vec<u8> { enc_f(&Frame::Headers { stream_id: sid, end_stream: es, end_headers: eh, priority: None, header_block: blk, pad_len: 0 }) }
-    fn rst_f(sid: u32) -> Vec<u8> { enc_f(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel }) }
-    fn std_req(path: &[u8]) -> Vec<u8> { enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"parity.test"), (b":path", path)], 0) }
+    use rst::rst_f;
+    fn std_req(path: &[u8]) -> Vec<u8> { rst::std_req(b"GET", b"parity.test", path) }
     #[test] fn rapid_reset_token_bucket_long_lived_burst_evasion_and_zero_timestamp() {
         let blk = std_req(b"/grpc");
         let mut long_conn = H2Connection::new(H2Config::new().with_max_rst_stream_per_conn(4).with_rst_stream_window_us(4_000_000));

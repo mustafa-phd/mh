@@ -25,11 +25,14 @@ and Extended CONNECT (RFC 8441) codec integrated with `marbhttp-header` and
   - Full client/server outbound framing (`write_client_preface`, `send_request`,
     `send_informational_response`, `send_response`, `send_data`, `send_data_partial`,
     `send_trailers`, `send_local_settings`, `send_settings_ack`, `send_window_update`,
-    `send_ping`, `send_rst_stream`, `send_goaway`, `send_priority_update`) generic
-    over `ByteSink` (re-exported alongside `SliceSink` for fixed-buffer encoding),
-    with automatic `CONTINUATION` splitting when header blocks exceed `max_frame_size`.
-  - **Extensible Priorities (RFC 9218)**: `Frame::PriorityUpdate` and
-    `send_priority_update` support alongside `StreamPriority`.
+    `send_ping`, `send_rst_stream`, `send_goaway`, `send_priority_update`,
+    `send_altsvc`, `send_origin`) generic over `ByteSink` (re-exported alongside
+    `SliceSink` for fixed-buffer encoding), with automatic `CONTINUATION` splitting
+    when header blocks exceed `max_frame_size`, plus `feed_frame_into` (auto-emitting
+    `SETTINGS`/`PING` ACKs) and `H2Event::{stream_id, is_end_stream}` helpers.
+  - **Extensions (`ALTSVC` RFC 7838, `ORIGIN` RFC 8336, Extensible Priorities RFC 9218)**:
+    `Frame::{AltSvc, Origin, PriorityUpdate}`, `H2Event::{AltSvc, Origin}`,
+    `send_altsvc`, `send_origin`, and `send_priority_update` alongside `StreamPriority`.
   - **Two-phase graceful `GOAWAY` (RFC 9113 §6.8)**: `begin_graceful_shutdown`
     (emits initial `GOAWAY(2^31 - 1)` + `PING`), `finish_graceful_shutdown`
     (emits final `GOAWAY(last_remote_stream_id)`), and `is_drained()`.

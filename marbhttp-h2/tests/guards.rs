@@ -1,10 +1,9 @@
-mod common;
 marbhttp_header_secure::compact_items! {
-    use common::{enc_frame, enc_headers as enc_headers_with_cap};
+    mod common; #[path = "common/data.rs"] mod data; #[path = "common/hdr.rs"] mod hdr;
+    use common::{enc_frame, enc_headers as enc_headers_with_cap}; use data::data_f;
     use marbhttp_h2::{encode_frame, encode_settings, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Error, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, PrioritySpec, Setting, SettingId, StreamErrorContext};
     fn enc_headers(hdrs: &[(&[u8], &[u8])]) -> Vec<u8> { enc_headers_with_cap(hdrs, 0) }
-    fn hdr_f(sid: u32, es: bool, blk: &[u8]) -> Vec<u8> { enc_frame(&Frame::Headers { stream_id: sid, end_stream: es, end_headers: true, priority: None, header_block: blk, pad_len: 0 }) }
-    fn data_f(sid: u32, es: bool, data: &[u8]) -> Vec<u8> { enc_frame(&Frame::Data { stream_id: sid, end_stream: es, data, pad_len: 0 }) }
+    fn hdr_f(sid: u32, es: bool, blk: &[u8]) -> Vec<u8> { hdr::hdr_f(sid, es, true, blk) }
     #[test] fn malformed_priority_on_idle_stream_escalates_and_never_leaves_unresettable_context() {
         let (mut s, req, pt) = (H2Connection::new(H2Config::new()), enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")]), FrameType::Priority.as_u8());
         s.feed_frame(&hdr_f(1, false, &req)).unwrap(); s.feed_frame(&hdr_f(3, true, &req)).unwrap();

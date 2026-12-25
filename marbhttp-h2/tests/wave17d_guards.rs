@@ -1,13 +1,7 @@
-use marbhttp_h2::{encode_frame, parse_frame, ByteSink, ErrorCode, Frame, H2Config, H2Connection, H2Error, HpackEncoder, StreamPriority, MIN_MAX_FRAME_SIZE};
-use marbhttp_header_secure::SliceSink;
+marbhttp_header_secure::compact_items! { mod common; #[path = "common/hdr.rs"] mod hdr; use common::enc_headers; use marbhttp_h2::{parse_frame, ByteSink, ErrorCode, Frame, H2Config, H2Connection, H2Error, StreamPriority, MIN_MAX_FRAME_SIZE}; use marbhttp_header_secure::SliceSink; }
 
 fn encode_headers_frame(stream_id: u32, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let mut enc = HpackEncoder::new(0);
-    let mut block = Vec::new();
-    enc.encode_into(headers, &mut block);
-    let mut wire = Vec::new();
-    encode_frame(&Frame::Headers { stream_id, end_stream: true, end_headers: true, priority: None, header_block: &block, pad_len: 0 }, &mut wire).unwrap();
-    wire
+    hdr::hdr_f(stream_id, true, true, &enc_headers(headers, 0))
 }
 
 #[test]
@@ -92,4 +86,17 @@ fn urgency_buckets_stream_queues_overflow_compaction_and_priority_order() {
     assert_eq!(drained.len(), 10);
     assert_eq!(conn.active_stream_count(), 0);
     assert_eq!(conn.next_ready_writable_stream(), None);
+}
+
+marbhttp_header_secure::compact_items! {
+#[test] fn wave21a_h2_error_hash_and_event_helpers() {
+    use marbhttp_h2::{H2Event, StreamErrorContext}; use std::collections::HashSet;
+    let (mut errs, mut ctxs, mut conn) = (HashSet::new(), HashSet::new(), H2Connection::new(H2Config::new()));
+    errs.insert(H2Error::ProtocolError); errs.insert(H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::UnexpectedBody));
+    ctxs.insert(StreamErrorContext { stream_id: 1, error_code: ErrorCode::Cancel, error: H2Error::StreamClosed });
+    let req = encode_headers_frame(1, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")]);
+    let (ev, _) = conn.feed_frame(&req).unwrap();
+    let ping = H2Event::Ping { ack: false, opaque_data: [0; 8] };
+    assert_eq!((errs.len(), ctxs.len(), ev.stream_id(), ev.is_end_stream(), ping.stream_id(), ping.is_end_stream()), (2, 1, Some(1), true, None, false));
+}
 }

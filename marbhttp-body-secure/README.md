@@ -108,17 +108,31 @@ models).
   with `SecureMultipartConfig`, `SecureMultipartDecoder`, and
   `SecureMultipartEncoder` re-exported at crate root):
   - Delegates to `marbhttp_body::multipart` with secure-by-default part,
-    header, and CRLF enforcement, and re-exports `ContentDisposition`,
+    header, and CRLF enforcement, optional per-field caps/allowlists via
+    `MultipartFieldRules` / `FieldRule`, and re-exports `ContentDisposition`,
     `MultipartConfig`, `MultipartError`, `MultipartStep`,
-    `parse_content_disposition`, `validate_boundary`, and
-    `byteranges_wire_len`.
+    `extract_multipart_boundary`, `parse_content_disposition`,
+    `validate_boundary`, `decode_rfc8187_utf8`, `unescape_quoted_string`,
+    `FormPartSpec`, and `byteranges_wire_len`.
+- **Hardened `form` & `sse` codecs** (`form` and `sse` modules, re-exported at crate root):
+  - `SecureFormConfig`, `SecureFormDecoder`, `SecureFormEncoder` (conservative DoS caps,
+    strict `%XX`, NUL rejection, and UTF-8 validation by default).
+  - `SecureSseConfig`, `SecureSseDecoder`, `SecureSseEncoder` (conservative line,
+    field, event, comment, and stream limits with CR/LF/NUL injection rejection).
+- **Secure outbound encoders, `std::io` adapters, & bounded `alloc` collection**:
+  - `SecureBodyEncoder` (`BodyEncoder`), `SecureChunkedEncoder` (`ChunkedEncoder`),
+    `SecureEncodePolicy`, and O(1) `TrailerAllowlist` (`parse_trailer_header`,
+    `SecureAllowlistConfig`, `validate_trailers_with_allowlist`).
+  - `std`-gated `SecureBodyReader` / `SecureBodyWriter` (`BodyReader` / `BodyWriter`
+    aliases backed by `SecureBodyDecoder` / `SecureEncodePolicy`).
+  - `alloc`-gated `CollectedBody` and `collect_secure_body_bounded`.
 
 ## Defaults (`SecureBodyConfig`)
 
-`max_body` 16 MiB, `max_extension` 1024, `strict_crlf` true,
-`strict_no_underscores` true, `max_trailers` 64,
-`max_trailer_line` 8192 (including terminator), `max_trailer_name` 256
-(mirroring secure head `max_name`). Nothing is unlimited.
+`max_body` 16 MiB, `max_extension` 1024, `max_total_ext_bytes` 16 KiB,
+`strict_crlf` true, `strict_no_underscores` true, `max_trailers` 64,
+`max_trailer_line` 8192 (excluding line terminator), `max_total_trailer_bytes`
+16 KiB, `max_trailer_name` 256 (mirroring secure head `max_name`). Nothing is unlimited.
 
 ## Eager & Streaming Decoding
 

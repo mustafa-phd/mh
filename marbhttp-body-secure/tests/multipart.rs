@@ -31,7 +31,7 @@ fn secure_multipart_defaults_and_header_policies() {
     // Control byte in part header value rejected.
     let mut dec3 = SecureMultipartDecoder::new(b"b", cfg).unwrap();
     assert_eq!(dec3.step(b"--b\r\nX-A: a\x01b\r\n\r\nhi\r\n--b--\r\n"), Ok(MultipartStep::PartStart { consumed: 5 }));
-    assert_eq!(dec3.step(b"X-A: a\x01b\r\n\r\nhi\r\n--b--\r\n"), Err(MultipartError::ForbiddenHeader));
+    assert_eq!(dec3.step(b"X-A: a\x01b\r\n\r\nhi\r\n--b--\r\n"), Err(MultipartError::MalformedHeader));
 
     // Oversized part header name rejected.
     let mut dec4 = SecureMultipartDecoder::new(b"b", cfg.with_max_header_name(4)).unwrap();

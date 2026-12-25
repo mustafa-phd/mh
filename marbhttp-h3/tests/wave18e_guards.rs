@@ -1,49 +1,5 @@
 extern crate alloc;
-
-use alloc::{vec, vec::Vec};
-use marbhttp_h3::{
-    encode_h3_frame, encode_webtransport_bidi_header, parse_h3_frame, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3SettingId, H3SettingsIter, H3TransportDriver, QpackEncoder, QuicTransport,
-    TransportEvent,
-};
-
-struct MockTransport {
-    sent: Vec<(u64, Vec<u8>, bool)>,
-}
-
-impl MockTransport {
-    fn new() -> Self {
-        Self { sent: Vec::new() }
-    }
-}
-
-impl QuicTransport for MockTransport {
-    type Error = ();
-    fn send_uni_stream(&mut self, _stream_id: u64, data: &[u8]) -> Result<usize, ()> {
-        Ok(data.len())
-    }
-    fn send_bidi_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-        self.sent.push((stream_id, data.to_vec(), fin));
-        Ok(data.len())
-    }
-    fn reset_stream(&mut self, _stream_id: u64, _error_code: H3ErrorCode) -> Result<(), ()> {
-        Ok(())
-    }
-    fn stop_sending(&mut self, _stream_id: u64, _error_code: H3ErrorCode) -> Result<(), ()> {
-        Ok(())
-    }
-    fn close_connection(&mut self, _error_code: H3ErrorCode, _reason: &[u8]) -> Result<(), ()> {
-        Ok(())
-    }
-}
-
-fn encode_headers_frame(hdrs: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let mut enc = QpackEncoder::new(0, true);
-    let mut block = Vec::new();
-    enc.encode_field_section(hdrs, &mut block, None);
-    let mut out = Vec::new();
-    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &block }, &mut out).unwrap();
-    out
-}
+marbhttp_header_secure::compact_items! { mod common; #[path = "common/hdrs.rs"] mod hdrs; use alloc::{vec, vec::Vec}; use common::MockTransport; use hdrs::mk_hdrs as encode_headers_frame; use marbhttp_h3::{encode_h3_frame, encode_webtransport_bidi_header, parse_h3_frame, H3Config, H3Connection, H3Error, H3Event, H3Frame, H3Role, H3SettingId, H3SettingsIter, H3TransportDriver, TransportEvent}; }
 
 fn ignore_ev(_: H3Event<'_>, _: &H3Connection) {}
 
@@ -62,7 +18,7 @@ fn p1_a0016f45_server_head_response_with_content_length_auto_tracked() {
 
     // 2. H3TransportDriver: HEAD with fin=true -> send_headers(fin=true) with Content-Length: 1024 succeeds!
     let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
-    let mut tx = MockTransport::new();
+    let mut tx = MockTransport::default();
     let mut events = Vec::new();
     drv.process_event(&mut tx, TransportEvent::BidiStreamData { stream_id: 0, data: &head_req, fin: true }, &mut |ev: H3Event<'_>, _: &H3Connection| {
         events.push(matches!(ev, H3Event::RequestHeaders { stream_id: 0, fin: true, .. }));
@@ -127,7 +83,7 @@ fn p1_a0016f45_webtransport_config_default_max_sessions() {
 #[test]
 fn p1_a0016f45_webtransport_bidi_inbound_fin_allows_server_reply() {
     let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_enable_webtransport(true)));
-    let mut tx = MockTransport::new();
+    let mut tx = MockTransport::default();
 
     // Establish WebTransport session on stream 0.
     let wt_connect = encode_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example.com"), (b":path", b"/echo")]);
@@ -203,9 +159,23 @@ fn p1_a0016f45_bounded_push_id_sets_under_churn() {
     assert_eq!(client.local_max_push_id(), Some(10_000));
 }
 
+marbhttp_header_secure::compact_items! {
+#[test] fn wave21a_h3_error_hash_config_strict_and_conn_parity() {
+    use marbhttp_h3::{H3ErrorCode, H3ErrorScope, ZeroRttPolicy, MAX_VARINT}; use std::collections::HashSet;
+    let (e1, e2, mut errs) = (H3Error::FrameUnexpected, H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::UnexpectedBody), HashSet::new());
+    errs.insert(e1); errs.insert(e2); assert_eq!((errs.len(), e1.error_code(), e1.h3_error_code(), e1.scope(), e1.is_connection_error(), e1.is_stream_error(), e1.is_local_error()), (2, H3ErrorCode::FrameUnexpected, H3ErrorCode::FrameUnexpected, H3ErrorScope::Connection, true, false, false));
+    let strict = H3Config::strict().with_max_field_section_size(usize::MAX).with_qpack_max_table_capacity(usize::MAX).with_qpack_blocked_streams(u64::MAX).with_webtransport_max_sessions(u64::MAX).with_max_frame_payload_size(usize::MAX);
+    assert!(strict.header_security.require_authority_or_host);
+    assert_eq!((strict.zero_rtt_policy, strict.max_field_section_size, strict.qpack_max_table_capacity, strict.qpack_blocked_streams, strict.webtransport_max_sessions), (ZeroRttPolicy::Disabled, MAX_VARINT as usize, MAX_VARINT as usize, MAX_VARINT, MAX_VARINT));
+    let (mut srv, mut settings, mut orig) = (H3Connection::new_established(H3Config::strict()), Vec::new(), Vec::new());
+    assert!(!srv.peer_settings_received()); encode_h3_frame(&H3Frame::Settings { payload: &[] }, &mut settings).unwrap(); srv.feed_control_frame(&settings).unwrap();
+    assert!(srv.peer_settings_received()); srv.send_origin(&[b"https://example.com"], &mut orig).unwrap(); assert!(matches!(parse_h3_frame(&orig, 4096).unwrap().0, H3Frame::Origin { .. }));
+}
+}
+
 #[test]
 fn rfc9114_s431_mandatory_authority_or_host_for_http_https() {
-    use marbhttp_h3::{validate_h3_request, QpackDecoder, QpackScratch};
+    use marbhttp_h3::{validate_h3_request, H3ErrorCode, QpackDecoder, QpackEncoder, QpackScratch};
     use marbhttp_header_secure::SecureError;
 
     let cfg = H3Config::new().header_security;

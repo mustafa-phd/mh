@@ -1,4 +1,14 @@
 //! Lean `std::io::Read` and `std::io::Write` streaming HTTP/1.1 body adapters (enabled only under `feature = "std"`).
+//!
+//! ```rust
+//! use std::io::{Cursor, Read, Write};
+//! use marbhttp_body::{BodyConfig, BodyDecoder, BodyEncoder, BodyReader, BodyWriter, Framing};
+//! let mut w = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
+//! w.write_all(b"hello").unwrap(); let wire = w.finish().unwrap();
+//! let mut r = BodyReader::<_, _, 4096>::new(Cursor::new(wire), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+//! let mut out = Vec::new(); r.read_to_end(&mut out).unwrap();
+//! assert_eq!(out, b"hello");
+//! ```
 
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 
@@ -15,16 +25,11 @@ compact_items! {
     impl<R, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF> {
         #[doc = "Wraps `inner` and `decoder` in a streaming [`std::io::Read`] adapter."] #[inline] pub const fn new(inner: R, decoder: BodyDecoder<P>) -> Self { Self { inner, decoder, buf: [0u8; BUF], pos: 0, filled: 0, data_pos: 0, data_end: 0, scratch: std::vec::Vec::new(), scratch_pos: 0, trailers: std::vec::Vec::new() } }
         #[doc = "Wraps `inner` and `decoder` seeded with leftover `prefill` wire bytes (preserving exact pipelined byte order even when `prefill.len() > BUF`)."] #[inline] pub fn with_prefill(inner: R, decoder: BodyDecoder<P>, prefill: &[u8]) -> Self { let mut r = Self::new(inner, decoder); if prefill.len() <= BUF { r.buf[..prefill.len()].copy_from_slice(prefill); r.filled = prefill.len(); } else { r.scratch.extend_from_slice(prefill); } r }
-        #[doc = "Returns a shared reference to the underlying inner reader."] #[inline(always)] pub const fn get_ref(&self) -> &R { &self.inner }
-        #[doc = "Returns a mutable reference to the underlying inner reader."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut R { &mut self.inner }
-        #[doc = "Returns a shared reference to the underlying [`BodyDecoder`]."] #[inline(always)] pub const fn decoder(&self) -> &BodyDecoder<P> { &self.decoder }
-        #[doc = "Returns a mutable reference to the underlying [`BodyDecoder`]."] #[inline(always)] pub const fn decoder_mut(&mut self) -> &mut BodyDecoder<P> { &mut self.decoder }
-        #[doc = "Returns unconsumed pipelined wire bytes remaining in the internal buffer (for HTTP/1.1 keep-alive)."] #[inline(always)] pub fn buffered(&self) -> &[u8] { if !self.scratch.is_empty() { &self.scratch[self.scratch_pos..] } else { &self.buf[self.pos..self.filled] } }
-        #[doc = "Alias for [`Self::buffered`], returning unconsumed pipelined wire bytes remaining for HTTP/1.1 keep-alive reuse."] #[inline(always)] pub fn remaining_wire(&self) -> &[u8] { self.buffered() }
-        #[doc = "Returns decoded HTTP trailer `(name, value)` pairs captured during chunked body reading."] #[inline(always)] pub fn trailers(&self) -> &[(std::vec::Vec<u8>, std::vec::Vec<u8>)] { &self.trailers }
-        #[doc = "Takes and returns all decoded HTTP trailer `(name, value)` pairs captured so far."] #[inline] pub fn take_trailers(&mut self) -> std::vec::Vec<(std::vec::Vec<u8>, std::vec::Vec<u8>)> { core::mem::take(&mut self.trailers) }
-        #[doc = "Consumes the adapter and returns `(inner, decoder)`."] #[inline] pub fn into_inner(self) -> (R, BodyDecoder<P>) { (self.inner, self.decoder) }
-        #[doc = "Consumes the adapter for HTTP/1.1 keep-alive reuse, returning `(inner, decoder, remaining_wire_bytes, captured_trailers)`."] #[inline] pub fn into_parts(mut self) -> (R, BodyDecoder<P>, std::vec::Vec<u8>, std::vec::Vec<OwnedTrailer>) { let wire = if !self.scratch.is_empty() { if self.scratch_pos > 0 { self.scratch.drain(..self.scratch_pos); } self.scratch } else { self.buf[self.pos..self.filled].to_vec() }; (self.inner, self.decoder, wire, self.trailers) }
+        #[doc = "Returns a shared reference to the underlying inner reader."] #[inline(always)] pub const fn get_ref(&self) -> &R { &self.inner } #[doc = "Returns a mutable reference to the underlying inner reader."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut R { &mut self.inner }
+        #[doc = "Returns a shared reference to the underlying [`BodyDecoder`]."] #[inline(always)] pub const fn decoder(&self) -> &BodyDecoder<P> { &self.decoder } #[doc = "Returns a mutable reference to the underlying [`BodyDecoder`]."] #[inline(always)] pub const fn decoder_mut(&mut self) -> &mut BodyDecoder<P> { &mut self.decoder }
+        #[doc = "Returns unconsumed pipelined wire bytes remaining in the internal buffer (for HTTP/1.1 keep-alive)."] #[inline(always)] pub fn buffered(&self) -> &[u8] { if !self.scratch.is_empty() { &self.scratch[self.scratch_pos..] } else { &self.buf[self.pos..self.filled] } } #[doc = "Alias for [`Self::buffered`], returning unconsumed pipelined wire bytes remaining for HTTP/1.1 keep-alive reuse."] #[inline(always)] pub fn remaining_wire(&self) -> &[u8] { self.buffered() }
+        #[doc = "Returns decoded HTTP trailer `(name, value)` pairs captured during chunked body reading."] #[inline(always)] pub fn trailers(&self) -> &[(std::vec::Vec<u8>, std::vec::Vec<u8>)] { &self.trailers } #[doc = "Takes and returns all decoded HTTP trailer `(name, value)` pairs captured so far."] #[inline] pub fn take_trailers(&mut self) -> std::vec::Vec<(std::vec::Vec<u8>, std::vec::Vec<u8>)> { core::mem::take(&mut self.trailers) }
+        #[doc = "Consumes the adapter and returns `(inner, decoder)`."] #[inline] pub fn into_inner(self) -> (R, BodyDecoder<P>) { (self.inner, self.decoder) } #[doc = "Consumes the adapter for HTTP/1.1 keep-alive reuse, returning `(inner, decoder, remaining_wire_bytes, captured_trailers)`."] #[inline] pub fn into_parts(mut self) -> (R, BodyDecoder<P>, std::vec::Vec<u8>, std::vec::Vec<OwnedTrailer>) { let wire = if !self.scratch.is_empty() { if self.scratch_pos > 0 { self.scratch.drain(..self.scratch_pos); } self.scratch } else { self.buf[self.pos..self.filled].to_vec() }; (self.inner, self.decoder, wire, self.trailers) }
         #[inline(always)] fn clear_window(&mut self) { (self.data_pos, self.data_end) = (0, 0); if !self.scratch.is_empty() && self.scratch_pos == self.scratch.len() { self.scratch.clear(); self.scratch_pos = 0; } }
         #[inline(always)] fn advance(&mut self, consumed: usize) { if !self.scratch.is_empty() { self.scratch_pos += consumed; if self.scratch_pos == self.scratch.len() && self.data_pos == self.data_end { self.scratch.clear(); self.scratch_pos = 0; } } else { self.pos += consumed; } }
         #[inline(always)] fn spill_cap(&self) -> usize { let cfg = self.decoder.config(); cfg.trailer_limits().1.saturating_add(4).max(cfg.limits().1.saturating_add(32)) }
@@ -79,12 +84,9 @@ compact_items! {
     #[doc = "Streaming `std::io::Write` adapter over any [`BodyEncoder`] using zero-copy vectored chunk framing."]
     #[derive(Debug)] pub struct BodyWriter<W, P = ()> { inner: W, encoder: BodyEncoder<P> }
     impl<W, P: EncodePolicy> BodyWriter<W, P> {
-        #[doc = "Wraps `inner` and `encoder` in a streaming [`std::io::Write`] adapter."] #[inline(always)] pub const fn new(inner: W, encoder: BodyEncoder<P>) -> Self { Self { inner, encoder } }
-        #[doc = "Returns a shared reference to the underlying inner writer."] #[inline(always)] pub const fn get_ref(&self) -> &W { &self.inner }
-        #[doc = "Returns a mutable reference to the underlying inner writer."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut W { &mut self.inner }
-        #[doc = "Returns a shared reference to the underlying [`BodyEncoder`]."] #[inline(always)] pub const fn encoder(&self) -> &BodyEncoder<P> { &self.encoder }
-        #[doc = "Returns a mutable reference to the underlying [`BodyEncoder`]."] #[inline(always)] pub const fn encoder_mut(&mut self) -> &mut BodyEncoder<P> { &mut self.encoder }
-        #[doc = "Consumes the adapter and returns `(inner, encoder)`."] #[inline(always)] pub fn into_inner(self) -> (W, BodyEncoder<P>) { (self.inner, self.encoder) }
+        #[doc = "Wraps `inner` and `encoder` in a streaming [`std::io::Write`] adapter."] #[inline(always)] pub const fn new(inner: W, encoder: BodyEncoder<P>) -> Self { Self { inner, encoder } } #[doc = "Consumes the adapter and returns `(inner, encoder)`."] #[inline(always)] pub fn into_inner(self) -> (W, BodyEncoder<P>) { (self.inner, self.encoder) }
+        #[doc = "Returns a shared reference to the underlying inner writer."] #[inline(always)] pub const fn get_ref(&self) -> &W { &self.inner } #[doc = "Returns a mutable reference to the underlying inner writer."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut W { &mut self.inner }
+        #[doc = "Returns a shared reference to the underlying [`BodyEncoder`]."] #[inline(always)] pub const fn encoder(&self) -> &BodyEncoder<P> { &self.encoder } #[doc = "Returns a mutable reference to the underlying [`BodyEncoder`]."] #[inline(always)] pub const fn encoder_mut(&mut self) -> &mut BodyEncoder<P> { &mut self.encoder }
     }
     impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
         #[doc = "Finalizes the outbound HTTP body (emitting `0\\r\\n\\r\\n` when chunked or verifying `Content-Length`) and returns `inner`."] pub fn finish(mut self) -> io::Result<W> { let mut end = [0u8; 8]; let n = self.encoder.finish(&mut SliceSink::new(&mut end)).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?; if n > 0 { self.inner.write_all(&end[..n])?; } Ok(self.inner) }
