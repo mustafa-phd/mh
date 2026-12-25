@@ -52,13 +52,14 @@ items! {
         let mut best = bench_ns_per_iter(spec.warmup, spec.round, spec.rounds, spec.batch, &mut f);
         if let Some(g) = gate && g.is_regressed(key, role, best) { for _ in 0..CONFIRM_RERUNS { best = best.min(bench_ns_per_iter(spec.warmup, spec.round, spec.rounds, spec.batch, &mut f)); if !g.is_regressed(key, role, best) { break; } } } best
     }
-    pub struct TableRunner { pub print_table: bool, label_w: usize, wu: Duration, rd: Duration, rounds: usize, batch: usize, gate: Option<BaselineGate>, pub report: BenchReport }
+    pub struct TableRunner { pub print_table: bool, label_w: usize, spec: TimingSpec, gate: Option<BaselineGate>, pub report: BenchReport }
     impl TableRunner {
-        pub fn new(bin: &str, print_table: bool, label_w: usize, wu: Duration, rd: Duration, rounds: usize, batch: usize) -> Self { Self { print_table, label_w, wu, rd, rounds, batch, gate: None, report: BenchReport::new(bin) } }
+        pub fn new(bin: &str, print_table: bool, label_w: usize, wu: Duration, rd: Duration, rounds: usize, batch: usize) -> Self { Self { print_table, label_w, spec: TimingSpec::new(wu, rd, rounds, batch), gate: None, report: BenchReport::new(bin) } }
         pub fn with_gate(mut self, gate: Option<BaselineGate>) -> Self { self.gate = gate; self }
         pub fn banner(&self, title: &str, width: usize) { if self.print_table { println!("{title}\n{}", "-".repeat(width)); } }
         pub fn run(&mut self, key: &str, label: &str, bytes: usize, mult: usize, f: impl FnMut() -> usize) {
-            let ns = bench_gated_ns_per_iter(self.gate.as_ref(), key, BenchRole::Gated, TimingSpec::new(self.wu, self.rd, self.rounds, (self.batch * mult).max(1)), f);
+            let mut sp = self.spec; sp.batch = (sp.batch * mult).max(1);
+            let ns = bench_gated_ns_per_iter(self.gate.as_ref(), key, BenchRole::Gated, sp, f);
             if self.print_table { let (g, o, w) = (gib_per_sec(bytes, ns), if ns > 0.0 { 1000.0 / ns } else { 0.0 }, self.label_w); println!("{label:<w$} {bytes:>6} B | {ns:>8.1} ns/op | {o:>7.2} Mops/s | {g:>6.2} GiB/s"); }
             self.report.push_with_role(key, bytes, ns, BenchRole::Gated);
         }
@@ -174,11 +175,7 @@ items! {
                 let n = self.0.bytes().position(|c| c < 0x20 || c == b'"' || c == b'\\').ok_or("eof")?; out.push_str(&self.0[..n]); self.0 = &self.0[n..];
                 match self.0.as_bytes()[0] {
                     b'"' => return (self.0 = &self.0[1..], Ok(out)).1,
-                    b'\\' => {
-                        let e = *self.0.as_bytes().get(1).ok_or("esc")?; self.0 = &self.0[2..];
-                        if let Some(k) = b"\"\\/bfnrt".iter().position(|&x| x == e) { out.push(b"\"\\/\x08\x0c\n\r\t"[k] as char); }
-                        else if e == b'u' { let u1 = self.hex4()?; let ch = if (0xD800..=0xDBFF).contains(&u1) && self.0.starts_with("\\u") { self.0 = &self.0[2..]; let u2 = self.hex4()?; (0xDC00..=0xDFFF).contains(&u2).then(|| char::from_u32(0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00)))).flatten() } else { char::from_u32(u1 as u32) }; out.push(ch.unwrap_or('\u{FFFD}')); } else { return Err("esc".into()); }
-                    }
+                    b'\\' => { let e = *self.0.as_bytes().get(1).ok_or("esc")?; self.0 = &self.0[2..]; if let Some(k) = b"\"\\/bfnrt".iter().position(|&x| x == e) { out.push(b"\"\\/\x08\x0c\n\r\t"[k] as char); } else if e == b'u' { let u1 = self.hex4()?; let ch = if (0xD800..=0xDBFF).contains(&u1) && self.0.starts_with("\\u") { self.0 = &self.0[2..]; let u2 = self.hex4()?; (0xDC00..=0xDFFF).contains(&u2).then(|| char::from_u32(0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00)))).flatten() } else { char::from_u32(u1 as u32) }; out.push(ch.unwrap_or('\u{FFFD}')); } else { return Err("esc".into()); } }
                     _ => return Err("ctrl".into()),
                 }
             } Err("eof".into())
@@ -187,11 +184,7 @@ items! {
             self.ws();
             match self.0.as_bytes().first().copied().ok_or("eof")? {
                 b'"' => self.str().map(JVal::Str),
-                b'{' | b'[' => {
-                    let (is_obj, cl, mut obj, mut arr) = (self.0.as_bytes()[0] == b'{', if self.0.as_bytes()[0] == b'{' { '}' } else { ']' }, Vec::new(), Vec::new()); self.0 = &self.0[1..]; self.ws();
-                    if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(if is_obj { JVal::Obj(obj) } else { JVal::Arr(arr) })).1; }
-                    loop { if is_obj { let k = self.str()?; self.eat(':')?; obj.push((k, self.val()?)); } else { arr.push(self.val()?); } self.ws(); if let Some(r) = self.0.strip_prefix(',') { self.0 = r; } else if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(if is_obj { JVal::Obj(obj) } else { JVal::Arr(arr) })).1; } else { return Err(format!("expected '{cl}'")); } }
-                }
+                b'{' | b'[' => { let (is_obj, cl, mut obj, mut arr) = (self.0.as_bytes()[0] == b'{', if self.0.as_bytes()[0] == b'{' { '}' } else { ']' }, Vec::new(), Vec::new()); self.0 = &self.0[1..]; self.ws(); if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(if is_obj { JVal::Obj(obj) } else { JVal::Arr(arr) })).1; } loop { if is_obj { let k = self.str()?; self.eat(':')?; obj.push((k, self.val()?)); } else { arr.push(self.val()?); } self.ws(); if let Some(r) = self.0.strip_prefix(',') { self.0 = r; } else if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(if is_obj { JVal::Obj(obj) } else { JVal::Arr(arr) })).1; } else { return Err(format!("expected '{cl}'")); } } }
                 b't' if self.0.starts_with("true") => (self.0 = &self.0[4..], Ok(JVal::Bool(true))).1, b'f' if self.0.starts_with("false") => (self.0 = &self.0[5..], Ok(JVal::Bool(false))).1, b'n' if self.0.starts_with("null") => (self.0 = &self.0[4..], Ok(JVal::Null)).1,
                 b'-' | b'0'..=b'9' => { let n = self.0.bytes().take_while(|b| b.is_ascii_digit() || b"-+.eE".contains(b)).count(); let s = &self.0[..n]; ensure!(!s.is_empty() && !s.starts_with(['+', '.']) && !s.ends_with(['.', 'e', 'E', '+', '-']), "num"); (self.0 = &self.0[n..], Ok(JVal::Num(s.to_string()))).1 }
                 c => Err(format!("unexpected 0x{c:02x}")),
@@ -205,15 +198,7 @@ items! {
             match f.as_str() {
                 "binary" => set1(&mut bin, v.as_str().filter(|s| !s.is_empty()).ok_or("bin")?.to_string())?,
                 "schema_version" => set1(&mut ver, v.as_num().and_then(|s| s.parse::<u32>().ok()).filter(|&n| n == SCHEMA_VERSION).ok_or("ver")?)?,
-                "results" => {
-                    let (mut es, mut seen) = (Vec::new(), HashSet::new());
-                    for item in v.as_arr().ok_or("arr")? {
-                        let (mut k, mut pb, mut ns, mut rl) = (None, None, None, None);
-                        for (kf, kv) in item.as_obj().ok_or("item")? { match kf.as_str() { "key" => set1(&mut k, kv.as_str().filter(|s| !s.is_empty()).ok_or("key")?.to_string())?, "payload_bytes" => set1(&mut pb, kv.as_num().and_then(|s| s.parse().ok()).ok_or("pb")?)?, "ns_per_iter" => set1(&mut ns, kv.as_num().and_then(|s| s.parse::<f64>().ok()).filter(|&x| x.is_finite() && x >= 0.0).ok_or("ns")?)?, "role" => set1(&mut rl, match kv.as_str().ok_or("role")? { "gated" => BenchRole::Gated, "reference" => BenchRole::Reference, o => return Err(format!("role '{o}'")) })?, o => return Err(format!("unknown '{o}'")) } }
-                        let (key, payload_bytes, ns_per_iter) = (k.ok_or("k")?, pb.ok_or("pb")?, ns.ok_or("ns")?); ensure!(seen.insert(key.clone()), "dup '{key}'"); es.push(BenchEntry { key, payload_bytes, ns_per_iter, role: rl.unwrap_or(BenchRole::Gated) });
-                    }
-                    set1(&mut res, es)?;
-                }
+                "results" => { let (mut es, mut seen) = (Vec::new(), HashSet::new()); for item in v.as_arr().ok_or("arr")? { let (mut k, mut pb, mut ns, mut rl) = (None, None, None, None); for (kf, kv) in item.as_obj().ok_or("item")? { match kf.as_str() { "key" => set1(&mut k, kv.as_str().filter(|s| !s.is_empty()).ok_or("key")?.to_string())?, "payload_bytes" => set1(&mut pb, kv.as_num().and_then(|s| s.parse().ok()).ok_or("pb")?)?, "ns_per_iter" => set1(&mut ns, kv.as_num().and_then(|s| s.parse::<f64>().ok()).filter(|&x| x.is_finite() && x >= 0.0).ok_or("ns")?)?, "role" => set1(&mut rl, match kv.as_str().ok_or("role")? { "gated" => BenchRole::Gated, "reference" => BenchRole::Reference, o => return Err(format!("role '{o}'")) })?, o => return Err(format!("unknown '{o}'")) } } let (key, payload_bytes, ns_per_iter) = (k.ok_or("k")?, pb.ok_or("pb")?, ns.ok_or("ns")?); ensure!(seen.insert(key.clone()), "dup '{key}'"); es.push(BenchEntry { key, payload_bytes, ns_per_iter, role: rl.unwrap_or(BenchRole::Gated) }); } set1(&mut res, es)?; }
                 o => return Err(format!("unknown '{o}'")),
             }
         }
@@ -532,6 +517,7 @@ pub mod diff_oracle {
             match (&slice_res, &iter_res) {
                 (Ok(n), Ok(v)) => {
                     ceq("range iter vs slice", &specs[..*n], &v[..])?;
+                    let (mut res10k, mut rn10k) = ([ResolvedByteRange { start: 0, end: 0 }; 32], 0usize);
                     for &elen in &[0u64, 1, 100, 10_000] {
                         let (mut res, mut coal) = ([ResolvedByteRange { start: 0, end: 0 }; 32], [ResolvedByteRange { start: 0, end: 0 }; 32]);
                         let rn = dbg_ctx("resolve", resolve_byte_ranges(&specs[..*n], elen, &mut res))?;
@@ -539,13 +525,12 @@ pub mod diff_oracle {
                         let (cn, mut exp_coal) = (dbg_ctx("coalesce", resolve_byte_ranges_coalesced(&specs[..*n], elen, 32, &mut coal))?, res);
                         let exp_cn = marbhttp_header::range::coalesce_byte_ranges(&mut exp_coal[..rn]);
                         ensure!(cn <= rn && coal[..cn].windows(2).all(|w| w[0].end + 1 < w[1].start), "bad coalesced"); ceq("coalesced parity", &coal[..cn], &exp_coal[..exp_cn])?;
+                        if elen == 10_000 { (res10k, rn10k) = (res, rn); }
                     }
                     if let Ok(s) = std::str::from_utf8(input) {
-                        let mut res = [ResolvedByteRange { start: 0, end: 0 }; 32];
-                        let rn = dbg_ctx("resolve", resolve_byte_ranges(&specs[..*n], 10_000, &mut res))?;
-                        let ours: Vec<(u64, u64)> = res[..rn].iter().map(|r| (r.start, r.end)).collect();
+                        let ours: Vec<(u64, u64)> = res10k[..rn10k].iter().map(|r| (r.start, r.end)).collect();
                         match http_range_header::parse_range_header(s) {
-                            Ok(hr) => match hr.validate(10_000) { Ok(vr) => ceq("range vs hrh", &ours, &vr.iter().map(|r| (*r.start(), *r.end())).collect::<Vec<_>>())?, Err(e) => ensure!(rn == 0 || rn < *n || ours.iter().enumerate().any(|(i, a)| ours[i + 1..].iter().any(|b| a.0 <= b.1 && b.0 <= a.1)), "range validate mismatch: {ours:?} vs {e:?}") },
+                            Ok(hr) => match hr.validate(10_000) { Ok(vr) => ceq("range vs hrh", &ours, &vr.iter().map(|r| (*r.start(), *r.end())).collect::<Vec<_>>())?, Err(e) => ensure!(rn10k == 0 || rn10k < *n || ours.iter().enumerate().any(|(i, a)| ours[i + 1..].iter().any(|b| a.0 <= b.1 && b.0 <= a.1)), "range validate mismatch: {ours:?} vs {e:?}") },
                             Err(e) => ensure!(!canon(s, *n), "range parse mismatch: {v:?} vs {e:?}"),
                         }
                     }
@@ -578,11 +563,9 @@ pub mod diff_oracle {
             }
             let auth = parse_authority_bytes(input); ceq("uri auth fast vs sec", &auth, &sec_uri::parse_authority_bytes(input))?;
             if let Ok(a) = auth { ensure!(!a.host_slice(input).is_empty() && !a.host_unbracketed(input).is_empty(), "empty auth host"); }
-            let (mut n1, mut n2, mut p1, mut p2) = (vec![0u8; input.len()], vec![0u8; input.len()], vec![0u8; input.len()], vec![0u8; input.len()]);
-            let (nf, ns, nc) = (marbhttp_header::uri::normalize_path(input, &mut n1), sec_uri::normalize_path_slice(input, &mut n2), sec_uri::normalize_path_cow(input));
-            match (&ns, &nc) { (Ok(s), Ok(c)) => cbytes("norm sec vs cow", s, c.as_ref())?, (Err(_), Err(_)) => {} (b, c) => return Err(format!("normalize_path sec vs cow: {b:?} vs {c:?}")) }
-            if input.starts_with(b"/") { match (&nf, &ns) { (Ok(f), Ok(s)) => { cbytes("norm fast vs sec", f.as_bytes(), s)?; let mut id = vec![0u8; s.len()]; ensure!(matches!(marbhttp_header::uri::normalize_path(s, &mut id), Ok(marbhttp_header::uri::NormalizedPath::Borrowed(b)) if b == *s), "normalize_path not idempotent"); } (Err(_), Err(_)) => {} (a, b) => return Err(format!("normalize_path parity: {a:?} vs {b:?}")) } } else { ensure!(nf.is_err(), "normalize_path accepted non-leading-slash path"); }
-            match (marbhttp_header::uri::percent_decode(input, &mut p1), sec_uri::percent_decode_slice(input, &mut p2)) { (Ok(f), Ok(s)) => { cbytes("pct_dec fast vs sec", f.as_bytes(), s)?; ensure!(!s.contains(&0), "pct_dec emitted NUL"); } (Err(_), Err(_)) => {} (a, b) => return Err(format!("percent_decode parity: {a:?} vs {b:?}")) } Ok(())
+            let (mut b1, mut b2) = (vec![0u8; input.len()], vec![0u8; input.len()]);
+            { let (nf, ns, nc) = (marbhttp_header::uri::normalize_path(input, &mut b1), sec_uri::normalize_path_slice(input, &mut b2), sec_uri::normalize_path_cow(input)); match (&ns, &nc) { (Ok(s), Ok(c)) => cbytes("norm sec vs cow", s, c.as_ref())?, (Err(_), Err(_)) => {} (b, c) => return Err(format!("normalize_path sec vs cow: {b:?} vs {c:?}")) } if input.starts_with(b"/") { match (&nf, &ns) { (Ok(f), Ok(s)) => { cbytes("norm fast vs sec", f.as_bytes(), s)?; let mut id = vec![0u8; s.len()]; ensure!(matches!(marbhttp_header::uri::normalize_path(s, &mut id), Ok(marbhttp_header::uri::NormalizedPath::Borrowed(b)) if b == *s), "normalize_path not idempotent"); } (Err(_), Err(_)) => {} (a, b) => return Err(format!("normalize_path parity: {a:?} vs {b:?}")) } } else { ensure!(nf.is_err(), "normalize_path accepted non-leading-slash path"); } }
+            match (marbhttp_header::uri::percent_decode(input, &mut b1), sec_uri::percent_decode_slice(input, &mut b2)) { (Ok(f), Ok(s)) => { cbytes("pct_dec fast vs sec", f.as_bytes(), s)?; ensure!(!s.contains(&0), "pct_dec emitted NUL"); } (Err(_), Err(_)) => {} (a, b) => return Err(format!("percent_decode parity: {a:?} vs {b:?}")) } Ok(())
         }
         fn run_close<D, E: std::fmt::Debug>(mut d: D, buf: &[u8], split: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, E>, finish: impl FnOnce(&mut D) -> Result<(), E>) -> Result<Vec<u8>, String> { let (mut p, mut out) = (0, Vec::with_capacity(buf.len())); while p < buf.len() { if let Step::Data { data, consumed } = dbg_err(step(&mut d, &buf[p..(p + split).min(buf.len())]))? { out.extend_from_slice(data); p += consumed; } else { break; } } dbg_err(finish(&mut d))?; Ok(out) }
         fn check_slice_sink<E: std::fmt::Debug>(ctx: &str, expected: &[u8], f: impl Fn(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<usize, E>) -> Result<(), String> {
@@ -671,30 +654,27 @@ pub mod diff_oracle {
             cbytes("close delim", &run_close(CloseDelimitedDecoder::new(fc), buf, split, |d, s| d.step(s), |d| d.finish_eof())?, buf)?;
             cbytes("sec close delim", &run_close(SecureCloseDelimitedDecoder::new(sc), buf, split, |d, s| d.step(s), |d| d.finish_eof())?, buf)?;
             if let Ok(cd) = marbhttp_body::multipart::parse_content_disposition(buf) { ensure!(!cd.disposition_type.is_empty(), "empty content-disposition"); }
+            fn chk_split_sec<T: PartialEq + std::fmt::Debug, E: PartialEq + std::fmt::Debug>(tag: &str, full: usize, split: usize, mut run: impl FnMut(usize, bool) -> Result<T, E>) -> Result<Result<T, E>, String> { let (fn_, sn, fs, ss) = (run(full, false), run(split, false), run(full, true), run(split, true)); ceq(&format!("{tag} full vs split"), &(&fn_, &fs), &(&sn, &ss))?; if let Ok(sp) = ss { ceq(&format!("{tag} sec <= norm"), &sn, &Ok(sp))?; } Ok(sn) }
+            fn feed_chunks<E>(buf: &[u8], cap: usize, ovh: E, mut on_chunk: impl FnMut(&[u8]) -> Result<(usize, bool, bool), E>) -> Result<(), E> { let (mut pos, mut av) = (0usize, cap.min(buf.len())); for _ in 0..buf.len().saturating_mul(4) + 64 { let (c, done, inc) = on_chunk(&buf[pos..av])?; pos += c; if done { return Ok(()); } else if inc { if av < buf.len() { av = (av + cap).min(buf.len()); } else if c == 0 || pos >= buf.len() { return Ok(()); } } } Err(ovh) }
             fn drive_sse(buf: &[u8], cap: usize, secure: bool) -> Result<Vec<(u8, Vec<u8>)>, marbhttp_body::sse::SseError> {
                 use marbhttp_body::sse::{SseConfig, SseDecoder, SseStep as Ss};
-                let (mut d, mut sd, mut pos, mut av, mut evs) = (SseDecoder::new(SseConfig::default()), marbhttp_body_secure::sse::SecureSseDecoder::new(marbhttp_body_secure::sse::SecureSseConfig::default()), 0usize, cap.min(buf.len()), Vec::new());
-                for _ in 0..buf.len().saturating_mul(4) + 64 {
-                    let st = if secure { sd.step(&buf[pos..av])? } else { d.step(&buf[pos..av])? };
-                    match st { Ss::Data { data, consumed } => { evs.push((0, data.to_vec())); pos += consumed; } Ss::EventType { event, consumed } => { evs.push((1, event.to_vec())); pos += consumed; } Ss::Id { id, consumed } => { evs.push((2, id.to_vec())); pos += consumed; } Ss::Retry { millis, consumed } => { evs.push((3, millis.to_be_bytes().to_vec())); pos += consumed; } Ss::Comment { comment, consumed } => { evs.push((4, comment.to_vec())); pos += consumed; } Ss::Dispatch { consumed } => { evs.push((5, Vec::new())); pos += consumed; } Ss::Incomplete { consumed } => { pos += consumed; if av < buf.len() { av = (av + cap).min(buf.len()); } else if consumed == 0 || pos >= buf.len() { if secure { sd.finish_eof()?; } else { d.finish_eof()?; } return Ok(evs); } } }
-                } Err(marbhttp_body::sse::SseError::InvalidField)
+                let (mut evs, mut d, mut sd) = (Vec::new(), (!secure).then(|| SseDecoder::new(SseConfig::default())), secure.then(|| marbhttp_body_secure::sse::SecureSseDecoder::new(marbhttp_body_secure::sse::SecureSseConfig::default())));
+                feed_chunks(buf, cap, marbhttp_body::sse::SseError::InvalidField, |sl| match if let Some(sd) = &mut sd { sd.step(sl)? } else { d.as_mut().unwrap().step(sl)? } { Ss::Data { data, consumed } => { evs.push((0, data.to_vec())); Ok((consumed, false, false)) } Ss::EventType { event, consumed } => { evs.push((1, event.to_vec())); Ok((consumed, false, false)) } Ss::Id { id, consumed } => { evs.push((2, id.to_vec())); Ok((consumed, false, false)) } Ss::Retry { millis, consumed } => { evs.push((3, millis.to_be_bytes().to_vec())); Ok((consumed, false, false)) } Ss::Comment { comment, consumed } => { evs.push((4, comment.to_vec())); Ok((consumed, false, false)) } Ss::Dispatch { consumed } => { evs.push((5, Vec::new())); Ok((consumed, false, false)) } Ss::Incomplete { consumed } => Ok((consumed, false, true)) })?;
+                if let Some(sd) = &mut sd { sd.finish_eof()?; } else { d.as_mut().unwrap().finish_eof()?; } Ok(evs)
             }
-            for s in [false, true] { ceq("sse full vs split", &drive_sse(buf, buf.len().max(1), s), &drive_sse(buf, split, s))?; }
-            if let Ok(sp) = drive_sse(buf, split, true) { ceq("sse sec <= norm", &drive_sse(buf, split, false), &Ok(sp))?; }
+            let full = buf.len().max(1); let _ = chk_split_sec("sse", full, split, |c, s| drive_sse(buf, c, s))?;
             let ((mut sw, mut ssw), (mut se, mut sse)) = ((Vec::new(), Vec::new()), (marbhttp_body::sse::SseEncoder::new(), marbhttp_body_secure::sse::SecureSseEncoder::default()));
             dbg_ctx("sse enc", se.data(buf, &mut sw).and_then(|_| se.end_event(&mut sw)))?; check_slice_sink("sse enc", &sw, |s| { let mut e = marbhttp_body::sse::SseEncoder::new(); Ok::<_, marbhttp_body::sse::SseError>(e.data(buf, s)? + e.end_event(s)?) })?;
             if sse.data(buf, &mut ssw).and_then(|_| sse.end_event(&mut ssw)).is_ok() { cbytes("sse enc vs sec", &sw, &ssw)?; }
             ensure!(dbg_ctx("sse rt", drive_sse(&sw, split, false))?.last().is_some_and(|(k, _)| *k == 5), "sse rt missing dispatch");
             fn drive_form(buf: &[u8], cap: usize, secure: bool) -> Result<HeaderPairs, marbhttp_body::form::FormError> {
                 use marbhttp_body::form::{FormConfig, FormDecoder, FormStep as Fs};
-                let (mut d, mut sd, mut pos, mut av, mut out, mut k, mut v) = (FormDecoder::new(FormConfig::default()), marbhttp_body_secure::form::SecureFormDecoder::new(marbhttp_body_secure::form::SecureFormConfig::default()), 0usize, cap.min(buf.len()), Vec::new(), Vec::new(), Vec::new());
-                for _ in 0..buf.len().saturating_mul(4) + 64 {
-                    match if secure { sd.step(&buf[pos..av])? } else { d.step(&buf[pos..av])? } { Fs::Name { data, consumed } => { k.extend_from_slice(data); pos += consumed; } Fs::Value { data, consumed } => { v.extend_from_slice(data); pos += consumed; } Fs::FieldEnd { consumed } => { out.push((std::mem::take(&mut k), std::mem::take(&mut v))); pos += consumed; } Fs::End { .. } => return Ok(out), Fs::Incomplete { consumed } => { pos += consumed; if av < buf.len() { av = (av + cap).min(buf.len()); } else if consumed == 0 || pos >= buf.len() { break; } } }
-                }
-                loop { match if secure { sd.finish()? } else { d.finish()? } { Fs::Name { data, .. } => k.extend_from_slice(data), Fs::Value { data, .. } => v.extend_from_slice(data), Fs::FieldEnd { .. } => out.push((std::mem::take(&mut k), std::mem::take(&mut v))), Fs::End { .. } => return Ok(out), Fs::Incomplete { .. } => return Err(marbhttp_body::form::FormError::InvalidPercentEncoding) } }
+                let (mut out, mut k, mut v, mut done_end, mut d, mut sd) = (Vec::new(), Vec::new(), Vec::new(), false, (!secure).then(|| FormDecoder::new(FormConfig::default())), secure.then(|| marbhttp_body_secure::form::SecureFormDecoder::new(marbhttp_body_secure::form::SecureFormConfig::default())));
+                feed_chunks(buf, cap, marbhttp_body::form::FormError::InvalidPercentEncoding, |sl| match if let Some(sd) = &mut sd { sd.step(sl)? } else { d.as_mut().unwrap().step(sl)? } { Fs::Name { data, consumed } => { k.extend_from_slice(data); Ok((consumed, false, false)) } Fs::Value { data, consumed } => { v.extend_from_slice(data); Ok((consumed, false, false)) } Fs::FieldEnd { consumed } => { out.push((std::mem::take(&mut k), std::mem::take(&mut v))); Ok((consumed, false, false)) } Fs::End { consumed } => { done_end = true; Ok((consumed, true, false)) } Fs::Incomplete { consumed } => Ok((consumed, false, true)) })?;
+                if done_end { return Ok(out); }
+                loop { match if let Some(sd) = &mut sd { sd.finish()? } else { d.as_mut().unwrap().finish()? } { Fs::Name { data, .. } => k.extend_from_slice(data), Fs::Value { data, .. } => v.extend_from_slice(data), Fs::FieldEnd { .. } => out.push((std::mem::take(&mut k), std::mem::take(&mut v))), Fs::End { .. } => return Ok(out), Fs::Incomplete { .. } => return Err(marbhttp_body::form::FormError::InvalidPercentEncoding) } }
             }
-            for s in [false, true] { ceq("form full vs split", &drive_form(buf, buf.len().max(1), s), &drive_form(buf, split, s))?; }
-            let form_norm = drive_form(buf, split, false); if let Ok(sp) = drive_form(buf, split, true) { ceq("form sec <= norm", &form_norm, &Ok(sp))?; }
+            let form_norm = chk_split_sec("form", full, split, |c, s| drive_form(buf, c, s))?;
             if let Ok(ref fs) = form_norm { let mut it_fs = Vec::new(); for (rk, rv) in marbhttp_body::form::FormIter::new(buf) { let (mut dk, mut dv) = (Vec::new(), Vec::new()); dbg_ctx("form iter k", marbhttp_body::form::form_decode_into(rk, &mut dk, true))?; dbg_ctx("form iter v", marbhttp_body::form::form_decode_into(rv, &mut dv, true))?; it_fs.push((dk, dv)); } ceq("form iter vs dec", fs, &it_fs)?; }
             let ((mut fw, mut sfw), (mut fe, mut sfe)) = ((Vec::new(), Vec::new()), (marbhttp_body::form::FormEncoder::new(), marbhttp_body_secure::form::SecureFormEncoder::default()));
             let fn_w = dbg_ctx("form enc", fe.field(b"k", buf, &mut fw))?; ceq("form encoded_len", &(fn_w, marbhttp_body::form::FormEncoder::encoded_len(b"k") + 1 + marbhttp_body::form::FormEncoder::encoded_len(buf)), &(fw.len(), fw.len()))?;
@@ -702,22 +682,11 @@ pub mod diff_oracle {
             if sfe.field(b"k", buf, &mut sfw).is_ok() { cbytes("form enc vs sec", &fw, &sfw)?; ceq("sform rt", &dbg_ctx("sform rt", drive_form(&sfw, split, true))?, &vec![(b"k".to_vec(), buf.to_vec())])?; }
             fn drive_mp(buf: &[u8], cap: usize, secure: bool) -> Result<Vec<(HeaderPairs, Vec<u8>)>, marbhttp_body::multipart::MultipartError> {
                 use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartStep as Ms};
-                use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartDecoder};
-                let (mut md, mut sd, mut pos, mut av, mut parts, mut cur_h, mut cur_b) = (MultipartDecoder::new(b"bnd", MultipartConfig::default())?, SecureMultipartDecoder::new(b"bnd", SecureMultipartConfig::default())?, 0usize, cap.min(buf.len()), Vec::new(), Vec::new(), Vec::new());
-                for _ in 0..buf.len().saturating_mul(4) + 64 {
-                    match if secure { sd.step(&buf[pos..av])? } else { md.step(&buf[pos..av])? } {
-                        Ms::PartStart { consumed } => { pos += consumed; cur_h.clear(); cur_b.clear(); }
-                        Ms::Header { name, value, consumed } => { cur_h.push((name.to_vec(), value.to_vec())); pos += consumed; }
-                        Ms::HeadersEnd { consumed } => pos += consumed, Ms::Body { data, consumed } => { cur_b.extend_from_slice(data); pos += consumed; }
-                        Ms::PartEnd { consumed } => { parts.push((std::mem::take(&mut cur_h), std::mem::take(&mut cur_b))); pos += consumed; }
-                        Ms::Done { .. } => { if secure { sd.finish_eof()?; } else { md.finish_eof()?; } return Ok(parts); }
-                        Ms::Incomplete { consumed } => { pos += consumed; if av < buf.len() { av = (av + cap).min(buf.len()); } else if consumed == 0 || pos >= buf.len() { if secure { sd.finish_eof()?; } else { md.finish_eof()?; } return Ok(parts); } }
-                    }
-                }
-                Err(marbhttp_body::multipart::MultipartError::PrematureEof)
+                let (mut parts, mut cur_h, mut cur_b, mut md, mut sd) = (Vec::new(), Vec::new(), Vec::new(), if secure { None } else { Some(MultipartDecoder::new(b"bnd", MultipartConfig::default())?) }, if secure { Some(marbhttp_body_secure::multipart::SecureMultipartDecoder::new(b"bnd", marbhttp_body_secure::multipart::SecureMultipartConfig::default())?) } else { None });
+                feed_chunks(buf, cap, marbhttp_body::multipart::MultipartError::PrematureEof, |sl| match if let Some(sd) = &mut sd { sd.step(sl)? } else { md.as_mut().unwrap().step(sl)? } { Ms::PartStart { consumed } => { cur_h.clear(); cur_b.clear(); Ok((consumed, false, false)) } Ms::Header { name, value, consumed } => { cur_h.push((name.to_vec(), value.to_vec())); Ok((consumed, false, false)) } Ms::HeadersEnd { consumed } => Ok((consumed, false, false)), Ms::Body { data, consumed } => { cur_b.extend_from_slice(data); Ok((consumed, false, false)) } Ms::PartEnd { consumed } => { parts.push((std::mem::take(&mut cur_h), std::mem::take(&mut cur_b))); Ok((consumed, false, false)) } Ms::Done { consumed } => Ok((consumed, true, false)), Ms::Incomplete { consumed } => Ok((consumed, false, true)) })?;
+                if let Some(sd) = &mut sd { sd.finish_eof()?; } else { md.as_mut().unwrap().finish_eof()?; } Ok(parts)
             }
-            for s in [false, true] { ceq("mp full vs split", &drive_mp(buf, buf.len().max(1), s), &drive_mp(buf, split, s))?; }
-            if let Ok(sp) = drive_mp(buf, split, true) { ceq("mp sec <= norm", &drive_mp(buf, split, false), &Ok(sp))?; }
+            let _ = chk_split_sec("mp", full, split, |c, s| drive_mp(buf, c, s))?;
             let ((mut mpw, mut smpw), (mut me, mut sme)) = ((Vec::new(), Vec::new()), (marbhttp_body::multipart::MultipartEncoder::new(b"bnd").unwrap(), marbhttp_body_secure::multipart::SecureMultipartEncoder::new(b"bnd", marbhttp_body_secure::multipart::SecureMultipartConfig::default()).unwrap()));
             dbg_ctx("mp enc", me.start_form_part(b"f", Some(b"a.bin"), Some(b"application/octet-stream"), [], &mut mpw).and_then(|_| me.write_body(buf, &mut mpw)).and_then(|_| me.finish(&mut mpw)))?;
             dbg_ctx("smp enc", sme.start_form_part(b"f", Some(b"a.bin"), Some(b"application/octet-stream"), [], &mut smpw).and_then(|_| sme.write_body(buf, &mut smpw)).and_then(|_| sme.finish(&mut smpw)))?;
