@@ -19,39 +19,16 @@ compact_items! {
         #[inline(always)] const fn new() -> Self { Self { slots: Vec::new(), len: 0, seed: 0 } }
         #[inline(always)] const fn is_empty(&self) -> bool { self.len == 0 }
         #[inline(always)] const fn bucket(key: u32, seed: u32, mask: usize) -> usize { let x = (key ^ seed).wrapping_mul(0x85EB_CA6B); ((x ^ (x >> 13)) as usize) & mask }
-        #[inline(always)] fn get(&self, key: u32) -> Option<u32> {
-            if self.len == 0 { return None; }
-            let (slots, mask) = (self.slots.as_slice(), self.slots.len() - 1);
-            let mut i = Self::bucket(key, self.seed, mask);
-            loop { let (k, v) = slots[i]; if k == key { return Some(v); } else if k == 0 { return None; } i = (i + 1) & mask; }
-        }
-        #[cold] #[inline(never)] fn grow(&mut self) {
-            if self.seed == 0 { self.seed = next_seed32(); }
-            let new_cap = (self.slots.len() * 2).max(32);
-            let (mut next, mask, seed) = (vec![(0u32, 0u32); new_cap], new_cap - 1, self.seed);
-            for &(k, v) in &self.slots { if k != 0 { let mut i = Self::bucket(k, seed, mask); while next[i].0 != 0 { i = (i + 1) & mask; } next[i] = (k, v); } }
-            self.slots = next;
-        }
-        #[inline] fn insert(&mut self, key: u32, val: u32) {
-            if (self.len as usize + 1) * 4 >= self.slots.len() * 3 { self.grow(); }
-            let mask = self.slots.len() - 1; let mut i = Self::bucket(key, self.seed, mask);
-            loop { let k = self.slots[i].0; if k == 0 { self.slots[i] = (key, val); self.len += 1; return; } else if k == key { self.slots[i].1 = val; return; } i = (i + 1) & mask; }
-        }
+        #[inline(always)] fn get(&self, key: u32) -> Option<u32> { if self.len == 0 { return None; } let (slots, mask) = (self.slots.as_slice(), self.slots.len() - 1); let mut i = Self::bucket(key, self.seed, mask); loop { let (k, v) = slots[i]; if k == key { return Some(v); } else if k == 0 { return None; } i = (i + 1) & mask; } }
+        #[cold] #[inline(never)] fn grow(&mut self) { if self.seed == 0 { self.seed = next_seed32(); } let new_cap = (self.slots.len() * 2).max(32); let (mut next, mask, seed) = (vec![(0u32, 0u32); new_cap], new_cap - 1, self.seed); for &(k, v) in &self.slots { if k != 0 { let mut i = Self::bucket(k, seed, mask); while next[i].0 != 0 { i = (i + 1) & mask; } next[i] = (k, v); } } self.slots = next; }
+        #[inline] fn insert(&mut self, key: u32, val: u32) { if (self.len as usize + 1) * 4 >= self.slots.len() * 3 { self.grow(); } let mask = self.slots.len() - 1; let mut i = Self::bucket(key, self.seed, mask); loop { let k = self.slots[i].0; if k == 0 { self.slots[i] = (key, val); self.len += 1; return; } else if k == key { self.slots[i].1 = val; return; } i = (i + 1) & mask; } }
         #[inline] fn remove(&mut self, key: u32) -> Option<u32> {
-            if self.len == 0 { return None; }
-            let mask = self.slots.len() - 1; let mut i = Self::bucket(key, self.seed, mask);
+            if self.len == 0 { return None; } let mask = self.slots.len() - 1; let mut i = Self::bucket(key, self.seed, mask);
             loop {
-                let (k, v) = self.slots[i];
-                if k == 0 { return None; }
+                let (k, v) = self.slots[i]; if k == 0 { return None; }
                 if k == key {
                     self.len -= 1; let (mut hole, mut j) = (i, (i + 1) & mask);
-                    loop {
-                        let (nk, nv) = self.slots[j];
-                        if nk == 0 { self.slots[hole] = (0, 0); return Some(v); }
-                        let ideal = Self::bucket(nk, self.seed, mask);
-                        if (hole.wrapping_sub(ideal) & mask) < (j.wrapping_sub(ideal) & mask) { self.slots[hole] = (nk, nv); hole = j; }
-                        j = (j + 1) & mask;
-                    }
+                    loop { let (nk, nv) = self.slots[j]; if nk == 0 { self.slots[hole] = (0, 0); return Some(v); } let ideal = Self::bucket(nk, self.seed, mask); if (hole.wrapping_sub(ideal) & mask) < (j.wrapping_sub(ideal) & mask) { self.slots[hole] = (nk, nv); hole = j; } j = (j + 1) & mask; }
                 }
                 i = (i + 1) & mask;
             }
@@ -71,50 +48,32 @@ compact_items! {
         #[inline(always)] fn free_node(&mut self, slot: u32) { self.nodes[slot as usize].link.next = self.free_head; self.free_head = slot; }
         /// Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries.
         #[inline] pub fn push(&mut self, stream_id: u32, priority: StreamPriority) {
-            if stream_id == 0 { return; }
-            let u = priority.urgency.min(7);
-            if let Some(slot) = self.index.get(stream_id) {
-                let old_u = self.nodes[slot as usize].urgency;
-                if old_u != u { self.unlink_node(slot, old_u as usize); self.nodes[slot as usize].urgency = u; self.link_tail(slot, u as usize); }
-                return;
-            }
+            if stream_id == 0 { return; } let u = priority.urgency.min(7);
+            if let Some(slot) = self.index.get(stream_id) { let old_u = self.nodes[slot as usize].urgency; if old_u != u { self.unlink_node(slot, old_u as usize); self.nodes[slot as usize].urgency = u; self.link_tail(slot, u as usize); } return; }
             let node = SchedNode { sid: stream_id, link: IntrusiveLink::EMPTY, urgency: u };
-            let slot = if self.free_head != SLOT_NONE { let s = self.free_head; self.free_head = self.nodes[s as usize].link.next; self.nodes[s as usize] = node; s }
-                else { let s = self.nodes.len() as u32; self.nodes.push(node); s };
+            let slot = if self.free_head != SLOT_NONE { let s = self.free_head; self.free_head = self.nodes[s as usize].link.next; self.nodes[s as usize] = node; s } else { let s = self.nodes.len() as u32; self.nodes.push(node); s };
             self.index.insert(stream_id, slot); self.link_tail(slot, u as usize);
         }
         /// Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse.
-        #[inline] pub fn remove(&mut self, stream_id: u32) {
-            let Some(slot) = self.index.remove(stream_id) else { return };
-            let u = self.nodes[slot as usize].urgency as usize; self.unlink_node(slot, u); self.free_node(slot);
-        }
+        #[inline] pub fn remove(&mut self, stream_id: u32) { let Some(slot) = self.index.remove(stream_id) else { return }; let u = self.nodes[slot as usize].urgency as usize; self.unlink_node(slot, u); self.free_node(slot); }
         /// Updates `stream_id`'s bucket when its RFC 9218 [`StreamPriority`] changes in O(1).
         #[inline] pub fn reprioritize(&mut self, stream_id: u32, priority: StreamPriority) { self.push(stream_id, priority); }
         /// Pops the next highest-priority writable stream in O(1) amortized, skipping flow-control-blocked streams without heap allocation.
         #[inline] pub fn next_stream(&mut self, conn: &H2Connection, requeue_if_incremental: bool) -> Option<u32> {
-            if conn.conn_send_window() <= 0 { return None; }
-            let mut mask = self.buckets.mask();
+            if conn.conn_send_window() <= 0 { return None; } let mut mask = self.buckets.mask();
             while mask != 0 {
-                let (u, mut jumped) = (mask.trailing_zeros() as usize, false);
-                let (mut cur, stop) = (self.buckets.head(u), self.buckets.tail(u));
+                let (u, mut jumped, mut cur, stop) = (mask.trailing_zeros() as usize, false, self.buckets.head(mask.trailing_zeros() as usize), self.buckets.tail(mask.trailing_zeros() as usize));
                 while let Some(c) = cur {
                     let (next, sid, at_stop) = (u32::from_link(self.nodes[c as usize].link.next), self.nodes[c as usize].sid, Some(c) == stop);
-                    if !matches!(conn.stream_state(sid), StreamState::Open | StreamState::HalfClosedRemote) {
-                        self.unlink_node(c, u); self.free_node(c); self.index.remove(sid); if at_stop { break; } cur = next; continue;
-                    }
+                    if !matches!(conn.stream_state(sid), StreamState::Open | StreamState::HalfClosedRemote) { self.unlink_node(c, u); self.free_node(c); self.index.remove(sid); if at_stop { break; } cur = next; continue; }
                     let prio = conn.stream_priority(sid); let nu = prio.urgency.min(7) as usize;
-                    if nu != u {
-                        self.unlink_node(c, u); self.nodes[c as usize].urgency = nu as u8; self.link_tail(c, nu); mask |= 1u8 << nu;
-                        if nu < u { jumped = true; break; } else if at_stop { break; } cur = next; continue;
-                    }
+                    if nu != u { self.unlink_node(c, u); self.nodes[c as usize].urgency = nu as u8; self.link_tail(c, nu); mask |= 1u8 << nu; if nu < u { jumped = true; break; } else if at_stop { break; } cur = next; continue; }
                     if conn.stream_send_window(sid).is_some_and(|w| w <= 0) { if at_stop { break; } cur = next; continue; }
-                    if !requeue_if_incremental { self.unlink_node(c, u); self.free_node(c); self.index.remove(sid); }
-                    else if prio.incremental && self.buckets.tail(u) != Some(c) { self.unlink_node(c, u); self.link_tail(c, u); }
+                    if !requeue_if_incremental { self.unlink_node(c, u); self.free_node(c); self.index.remove(sid); } else if prio.incremental && self.buckets.tail(u) != Some(c) { self.unlink_node(c, u); self.link_tail(c, u); }
                     return Some(sid);
                 }
                 if !jumped { mask &= !(1u8 << u); }
-            }
-            None
+            } None
         }
     }
     pub(crate) const QUEUE_WRITABLE: usize = 0; pub(crate) const QUEUE_READY: usize = 1;
