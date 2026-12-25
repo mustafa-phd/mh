@@ -112,20 +112,16 @@ pub mod error {
 
 compact_items! {
     mod bdp; pub mod conn; pub mod frame; pub mod hpack; mod outbound; mod sched;
-    /// RFC 7541 Appendix B static Huffman codec backed by [`marbhttp_header_secure::huffman`].
-    pub mod huffman {
+    #[doc = "RFC 7541 Appendix B static Huffman codec backed by [`marbhttp_header_secure::huffman`]."] pub mod huffman {
         use crate::error::H2Error; use alloc::vec::Vec; use marbhttp_header_secure::huffman as shared;
         pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
-        /// Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.
-        #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> { shared::huffman_decode(input, out, max_out_len).map_err(|e| match e { shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge, _ => H2Error::InvalidHuffman }) }
+        #[doc = "Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`."] #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> { shared::huffman_decode(input, out, max_out_len).map_err(|e| match e { shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge, _ => H2Error::InvalidHuffman }) }
     }
-    /// RFC 9113 §8.2/§8.3 and RFC 8441 HTTP/2 header validation integrated with `marbhttp-header-secure`.
-    pub mod validate {
+    #[doc = "RFC 9113 §8.2/§8.3 and RFC 8441 HTTP/2 header validation integrated with `marbhttp-header-secure`."] pub mod validate {
         pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
         mod inner { marbhttp_header_secure::define_binary_http_validate!("HTTP/2", H2RequestHead, H2ResponseHead, crate::hpack::HeaderBlockScratch, crate::error::H2Error, true, true, validate_h2_request_inner, validate_h2_response, validate_h2_trailers, crate::hpack::HeaderBlockScratch::validation_provenance); #[cold] #[inline(never)] pub(crate) fn validate_req_cold(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> { validate_h2_request_inner(sc, cfg) } }
         pub(crate) use inner::{map_err, validate_req_cold}; pub use inner::{validate_h2_response, validate_h2_trailers, H2RequestHead, H2ResponseHead};
-        /// Validates a decoded HTTP/2 request header block against RFC and `marbhttp-header-secure` security policies.
-        #[inline(always)] pub fn validate_h2_request(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> { if let Some(head) = sc.try_fast_request(cfg) { return Ok(head.into()); } inner::validate_req_cold(sc, cfg) }
+        #[doc = "Validates a decoded HTTP/2 request header block against RFC and `marbhttp-header-secure` security policies."] #[inline(always)] pub fn validate_h2_request(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> { if let Some(head) = sc.try_fast_request(cfg) { return Ok(head.into()); } inner::validate_req_cold(sc, cfg) }
     }
     pub use conn::{h2c, ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
     pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
