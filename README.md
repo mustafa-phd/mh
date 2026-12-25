@@ -11,15 +11,15 @@ High-performance, zero-dependency HTTP/1.x, HTTP/2, and HTTP/3 parsing, security
 
 | Crate | Role |
 |---|---|
-| `marbhttp-header` | HTTP/1.x head parser with SIMD tiers (AVX2, AVX-512, NEON, scalar), strict + span APIs, multi-value header lookup (`get_all`/`headers_all`), O(1) `KnownHeader`/`HeaderIndex`, zero-copy `uri` parsing, conditional/Cache-Control (`cond`), `media` (`Accept-Encoding`/`MediaType`), and RFC 9110 `Range` / `Content-Range` / `If-Range` parsers. |
-| `marbhttp-header-secure` | Standalone secure HTTP/1.x head validation (framing, `Host`, request-target, `tchar`, limits), zero-copy `uri`, `cookie` (`Cookie`/`Set-Cookie`), and `KnownHeader`/`HeaderIndex`, plus shared `ByteSink`/`SliceSink` and binary HTTP codec primitives. Zero dependencies. |
-| `marbhttp-body` | Standalone, zero-third-party-dependency (depends only on `marbhttp-header-secure`), zero-copy Content-Length, chunked (with cumulative extension/trailer budgets), close-delimited, and `multipart` body decoder plus outbound `BodyEncoder`/`ChunkedEncoder`/`ClEncoder`/`MultipartEncoder`. |
-| `marbhttp-body-secure` | Secure Content-Length, chunked, and trailer body decoder driven by `marbhttp-header-secure` outcomes. |
-| `marbhttp-h2` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/2 (RFC 9113), HPACK (RFC 7541), client/server roles, `1xx` informational responses, Extended CONNECT (RFC 8441), `PRIORITY_UPDATE` (RFC 9218), two-phase `GOAWAY`, `ErrorScope`, `ByteSink`/`SliceSink`, and `h2c` upgrade codec. |
-| `marbhttp-h3` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114), QPACK (RFC 9204), `PRIORITY_UPDATE` (RFC 9218), Extended CONNECT (RFC 9220), Datagrams & Capsules (RFC 9297), QUIC packet/lifecycle (RFC 9000/9001), `ByteSink`/`SliceSink`, and `QuicTransport` / `H3TransportDriver`. |
-| `bench` | Workspace benchmark harnesses, differential fuzzers (`difffuzz`, `sec_diff`), and competitor comparisons (not a published library crate). |
+| `marbhttp-header` | HTTP/1.x head parser with SIMD tiers (AVX2, AVX-512, NEON, scalar), strict + span APIs, multi-value header lookup (`get_all`/`headers_all`), O(1) `KnownHeader`/`HeaderIndex`, zero-copy `uri` parsing, conditional/Cache-Control (`cond`), `media` (`Accept-Encoding`/`MediaType`), RFC 9110 `Range` / `Content-Range` / `If-Range` parsers, and re-exports of `HeaderMap` (`std`), `auth`, `cookie`, `cors`, `forwarded`, and `sfv`/`ExtensiblePriority`. |
+| `marbhttp-header-secure` | Standalone secure HTTP/1.x head validation (framing, `Host`, request-target, `tchar`, limits), zero-copy `uri`, `cookie` (`CookieIter`/`SetCookie`), `content_disposition` (`ContentDisposition`, RFC 6266/8187), `HeaderMap` + `HeaderMap::entry` (`alloc`/`std`), `auth`, `cors`, `forwarded`, `sfv`/`ExtensiblePriority`, and `KnownHeader`/`HeaderIndex`, plus shared `ByteSink`/`SliceSink` and binary HTTP codec primitives. Zero dependencies. |
+| `marbhttp-body` | Standalone, zero-third-party-dependency (depends only on `marbhttp-header-secure`), zero-copy `BodyDecoder` for Content-Length, chunked (with cumulative extension/trailer budgets), and close-delimited bodies, plus `multipart` (`MultipartDecoder`/`MultipartEncoder`/`ContentDisposition`), `form` (`FormDecoder`/`FormEncoder`), `sse` (`SseDecoder`/`SseEncoder`), outbound `BodyEncoder`/`ChunkedEncoder`/`ClEncoder`, and `std` `BodyReader`/`BodyWriter`. |
+| `marbhttp-body-secure` | Secure Content-Length, chunked, and trailer body decoder/encoder (`SecureBodyDecoder`/`SecureBodyEncoder`, `TrailerAllowlist`) driven by `marbhttp-header-secure` outcomes, plus `SecureMultipartDecoder`/`SecureMultipartEncoder`, `SecureFormDecoder`/`SecureFormEncoder`, `SecureSseDecoder`/`SecureSseEncoder`, and `std` `SecureBodyReader`/`SecureBodyWriter`. |
+| `marbhttp-h2` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/2 (RFC 9113) `H2Connection` & HPACK (`HpackDecoder`/`HpackEncoder`, RFC 7541), client/server roles, `1xx` informational responses, Extended CONNECT (RFC 8441), `PRIORITY_UPDATE` (RFC 9218), two-phase `GOAWAY`, `ErrorScope`, `ByteSink`/`SliceSink`, and `h2c` upgrade codec. |
+| `marbhttp-h3` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114) `H3Connection`, QPACK (`QpackDecoder`/`QpackEncoder`, RFC 9204), `PRIORITY_UPDATE` (RFC 9218), Extended CONNECT (RFC 9220), Datagrams & Capsules (RFC 9297), WebTransport, `ORIGIN` (RFC 9412), QUIC packet/lifecycle (RFC 9000/9001), `ByteSink`/`SliceSink`, and `QuicTransport` / `H3TransportDriver` (optional `tokio-quiche` feature for `TokioQuicheTransport`). |
+| `bench` | Workspace benchmark harnesses, RFC conformance (`rfc_conformance`, with optional official upstream corpora via `bench/verify/fetch_official_corpora.sh`), differential fuzzers (`difffuzz`, `sec_diff`), protocol harness (`proto_harness`), security verification runner (`bench/verify/run_security_verify.sh`), and competitor comparisons (not a published library crate). |
 
-See each crate's `README.md` for API details and security contracts.
+See [SECURITY.md](SECURITY.md) for the workspace security architecture and each crate's `README.md` for API details and security contracts.
 
 ## Quickstart
 
@@ -122,8 +122,9 @@ assert_eq!((data, fin), (b"hello".as_slice(), true));
 | Scenario | Crate(s) | Entry Point(s) | Security / Notes |
 |---|---|---|---|
 | **Untrusted requests or responses** (default choice) | `marbhttp-header` (+ `marbhttp-body-secure`) | `span::parse_request_secure*`, `span::parse_response_secure*`, `SecureBodyDecoder::from_secure_outcome` | Full syntax + RFC 9112 framing (`1xx`/`204` reject CL/TE; `304` rejects TE and allows CL as representation metadata with `NoBody` framing), `Host`, target, `ConnectionSignals`, limits, and trailer policy. |
-| **Standalone secure validation** over existing spans | `marbhttp-header-secure` | `validate_request_headers_strict`, `validate_response_headers`, `SecureConfig::new().with_*()` | Zero dependencies; reuse when you already have `Span` headers. |
+| **Standalone secure validation & typed headers** | `marbhttp-header-secure` | `validate_request_headers_strict`, `validate_response_headers`, `SecureConfig::new().with_*()`, `HeaderMap` / `HeaderMap::entry`, `content_disposition::ContentDisposition`, `cookie::SetCookie` | Zero dependencies; `HeaderMap` (`alloc`/`std`) with in-place `Entry` API, RFC 6266/8187 `Content-Disposition`, RFC 6265/6265bis `Cookie`/`Set-Cookie`, and `Span` header validation. |
 | **Trusted full head parsing & multi-value lookup** (syntax-only) | `marbhttp-header` (+ `marbhttp-body`) | `span::parse_request`, `span::parse_response`, `Request::get_all` / `headers_all`, `BodyDecoder`, `decode_chunked_in_place`, `TrailerIter` | SIMD/SWAR full parse (`RequestN<N>` / `ResponseN<N>`); no framing security policy. |
+| **Multipart, form, and SSE body streams** | `marbhttp-body-secure` (or `marbhttp-body`) | `SecureMultipartDecoder`, `SecureFormDecoder`, `SecureSseDecoder` (or `MultipartDecoder`, `FormDecoder`, `SseDecoder`) | Bounded streaming decoders/encoders for `multipart/form-data`, `application/x-www-form-urlencoded`, and WHATWG Server-Sent Events (`text/event-stream`). |
 | **Outbound HTTP/1.1 body encoding** | `marbhttp-body` | `BodyEncoder`, `ChunkedEncoder`, `ClEncoder`, `encode_chunk`, `ByteSink` / `SliceSink` | Allocation-free `no_std` chunked and Content-Length wire encoders with trailer support. |
 | **Lenient upstream responses** (opt-in syntax quirks) | `marbhttp-header` | `span::parse_response_with_config` with `SpanConfig::new().with_*()` | Default strict SIMD fast path; opt-in leniency only when enabled. |
 | **Fragmented / streaming head reads** | `marbhttp-header` | `span::parse_request_resume`, `span::parse_request_secure_default_resume` (+ `ParseCursor`) | Resumable Normal or Secure parsing without rescanning completed lines. |
@@ -156,9 +157,10 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 ```bash
 # Enable versioned repository Git hooks once per clone
 # (.githooks/pre-commit runs the structural guardrails above, locked workspace + fuzz metadata,
-#  workspace + fuzz fmt, 6-crate no_std Clippy, and workspace + optional-feature + HTTP/3 + fuzz Clippy;
+#  workspace + fuzz fmt, split no_std Clippy (alloc-free HTTP/1.x + alloc HTTP/2 & HTTP/3),
+#  and workspace + optional-feature + HTTP/3 + fuzz Clippy;
 #  .githooks/pre-push runs debug workspace tests + doctests, release workspace tests, rfc_conformance,
-#  sec_diff, difffuzz, proto_harness --self-test, warning-free rustdoc, 6-crate no_std unit tests + doctests,
+#  sec_diff, difffuzz, proto_harness --self-test, warning-free rustdoc, split no_std unit tests + doctests,
 #  --features alloc tests, all 5 x86_64 SIMD tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512),
 #  optional Miri, shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check)
 git config core.hooksPath .githooks
@@ -182,11 +184,16 @@ cargo run --release -p bench --bin sec_diff
 cargo run --release -p bench --bin difffuzz -- --iters 2000
 cargo run --release -p bench --bin proto_harness -- --self-test
 
+# Optional: fetch pinned official upstream corpora and run rfc_conformance against them
+bench/verify/fetch_official_corpora.sh --dir /tmp/mh_corpora
+cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora
+
 # Build warning-free rustdoc across the workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 # Verify no_std Clippy, unit tests, doctests, and alloc feature (split so H2/H3 `alloc` does not unify onto HTTP/1.x)
-cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 -- -D warnings
+cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib -- -D warnings
+cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib -- -D warnings
 cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features --doc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure

@@ -15,7 +15,7 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
 
 ## Required Local Verification
 
-Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails—zero forbidden attributes and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus locked workspace + fuzz metadata, workspace + fuzz formatting, 6-crate `no_std` Clippy, and workspace + optional-feature + HTTP/3 + fuzz Clippy; `.githooks/pre-push` runs debug workspace tests + doctests, release tests, `rfc_conformance`, `sec_diff`, `difffuzz`, `proto_harness --self-test`, warning-free rustdoc, `no_std` unit + doc tests, `alloc` tests, all 5 x86_64 SIMD tiers including non-BMI AVX2 and AVX-512, optional Miri, shell syntax checks, offline competitor tests, and locked fuzz fmt + check):
+Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails—zero forbidden attributes and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus locked workspace + fuzz metadata, workspace + fuzz formatting, split `no_std` Clippy across alloc-free HTTP/1.x and `alloc` HTTP/2 & HTTP/3 crates, and workspace + optional-feature + HTTP/3 + fuzz Clippy; `.githooks/pre-push` runs debug workspace tests + doctests, release tests, `rfc_conformance`, `sec_diff`, `difffuzz`, `proto_harness --self-test`, warning-free rustdoc, split `no_std` unit + doc tests, `alloc` tests, all 5 x86_64 SIMD tiers including non-BMI AVX2 and AVX-512, optional Miri, shell syntax checks, offline competitor tests, and locked fuzz fmt + check):
 
 ```bash
 git config core.hooksPath .githooks
@@ -36,7 +36,8 @@ cargo run --release -p bench --bin sec_diff
 cargo run --release -p bench --bin difffuzz -- --iters 2000
 cargo run --release -p bench --bin proto_harness -- --self-test
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 -- -D warnings
+cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib -- -D warnings
+cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib -- -D warnings
 cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features --doc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
@@ -58,6 +59,13 @@ cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-
 cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
+```
+
+Optional official upstream corpora verification (downloads pinned `http2jp/hpack-test-case`, `httpwg/structured-field-tests`, WPT `urltestdata.json`, `qpackers/qifs`, `narfindustries/http-garden`, `nodejs/llhttp`, WPT `eventsource`, and `kazu-yamamoto/h3spec` into a local cache without dirtying the git tree):
+
+```bash
+bench/verify/fetch_official_corpora.sh --dir /tmp/mh_corpora
+cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora
 ```
 
 For performance-sensitive changes in `marbhttp-*`, save a local baseline before editing and compare after editing using `competitors`, `allbench`, `bodybench`, `h2bench`, or `h3bench` (exit code `0` = pass, `1` = regression, `2` = invalid args or baseline):

@@ -28,6 +28,7 @@ pub mod auth;
 #[doc(hidden)]
 pub mod binary_http;
 mod codec;
+pub mod content_disposition;
 pub mod cookie;
 pub mod cors;
 pub mod forwarded;
@@ -46,7 +47,7 @@ mod validate;
 pub use binary_http::RequestMethod;
 pub use codec::prefixed_int;
 #[cfg(feature = "alloc")]
-pub use header_map::{HeaderKey, HeaderMap, HeaderMapIter, HeaderMapValues};
+pub use header_map::{Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, VacantEntry};
 pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_response_head, Http1EncodeError};
 #[cfg(feature = "alloc")]
 pub use http1_encode::{encode_http1_request_head_map, encode_http1_response_head_map};
@@ -147,13 +148,7 @@ pub mod _swar {
         #[doc = "Returns a SWAR bitmask with bit 7 set in each byte of `w` that is not ASCII `[A-Za-z0-9-]`."] #[inline(always)] pub const fn swar_bad_alnum8(w: u64) -> u64 { super::swar_bad_alnum8(w) }
         #[doc = "Returns `true` if the 4 bytes at `s[off..off + 4]` ASCII case-insensitively equal `lower4`."] #[inline(always)] pub fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool { super::eq_ascii_4(s, off, lower4) }
         #[doc = "Returns `true` if the 8 bytes at `s[off..off + 8]` ASCII case-insensitively equal `lower8`."] #[inline(always)] pub fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool { super::eq_ascii_8(s, off, lower8) }
-        #[cold] #[inline(never)] fn validate_token_name_slow(name: &[u8]) -> Option<bool> { name.iter().try_fold(false, |u, &b| super::TE_TOKEN_CHARS[b as usize].then_some(u | (b == b'_'))) }
-        #[cold] #[inline(never)] fn validate_token_name_long(name: &[u8]) -> Option<bool> { let mut bad = swar_bad_alnum8(read_le_u64(name, name.len() - 8)); for c in name.as_chunks::<8>().0 { bad |= swar_bad_alnum8(u64::from_le_bytes(*c)); } if bad == 0 { Some(false) } else { validate_token_name_slow(name) } }
-        #[doc = "Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`."] #[inline(always)] pub fn validate_token_name(name: &[u8]) -> Option<bool> {
-            let len = name.len(); if len == 0 { return None; }
-            if len >= 8 { if len > 16 { return validate_token_name_long(name); } return if (swar_bad_alnum8(read_le_u64(name, 0)) | swar_bad_alnum8(read_le_u64(name, len - 8))) == 0 { Some(false) } else { validate_token_name_slow(name) }; }
-            if len >= 4 { let e = len - 4; return if swar_bad_alnum8(u64::from_le_bytes([name[0], name[1], name[2], name[3], name[e], name[e + 1], name[e + 2], name[e + 3]])) == 0 { Some(false) } else { validate_token_name_slow(name) }; }
-            validate_token_name_slow(name) }
+        #[doc = "Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`."] #[inline(always)] pub fn validate_token_name(name: &[u8]) -> Option<bool> { if name.is_empty() { None } else { super::tchar_name_valid_no_us(name).ok() } }
         #[doc = "Returns the decimal digit count of `n`."] #[inline(always)] pub const fn u64_dec_len(mut n: u64) -> u64 { let mut l = 1u64; while n >= 10 { n /= 10; l += 1; } l }
         #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) }
     }
@@ -223,7 +218,7 @@ compact_items! {
     #[inline(always)] const fn swar_bad_alnum4(w: u32) -> u32 { let z = w ^ 0x2d2d_2d2d; (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & swar_out4(w, b'0', b'9') & !(z.wrapping_sub(0x0101_0101) & !z & 0x8080_8080))) & 0x8080_8080 }
     #[inline(always)] pub(crate) fn bad_alnum(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-'); } r }
     #[inline(always)] pub(crate) const fn swar_bad_vchar8(w: u64) -> u64 { (w | w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080 }
-    #[inline(always)] const fn swar_bad_vchar4(w: u32) -> u32 { (w | w.wrapping_sub(0x2020_2020) | w.wrapping_add(0x0101_0101)) & 0x8080_8080 }
+    #[inline(always)] pub(crate) const fn swar_bad_vchar4(w: u32) -> u32 { (w | w.wrapping_sub(0x2020_2020) | w.wrapping_add(0x0101_0101)) & 0x8080_8080 }
     #[inline(always)] fn bad_val_byte(b: u8) -> u8 { 0x20u8.saturating_sub(b).min(b ^ 0x09) | 1u8.saturating_sub(b ^ 0x7f) }
     #[inline(always)] pub(crate) fn bad_val(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = bad_val_byte(c[i]); } r }
     #[inline(always)] pub(crate) fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = c[i].wrapping_sub(0x20).saturating_sub(0x5e); } r }
@@ -277,8 +272,7 @@ compact_items! {
             let (a, b) = (c0[i], c1[i]);
             bad[i] = (a | 0x20).wrapping_sub(b'a').saturating_sub(25).min(a.wrapping_sub(b'-').saturating_sub(1)) | (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(1));
         } if is_nonzero16(bad) { return false; }
-        let (d0, d1, d2, d3) = (_swar::word_has_mask(read_le_u64(c0, 0), b'.'), _swar::word_has_mask(read_le_u64(c0, 8), b'.'), _swar::word_has_mask(read_le_u64(c1, 0), b'.'), _swar::word_has_mask(read_le_u64(c1, 8), b'.'));
-        ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | ((d0 >> 56) & d1) | (d2 & (d2 >> 8)) | (d3 & (d3 >> 8)) | ((d2 >> 56) & d3)) == 0 }
+        let (m0, m1) = (byte_mask_16(c0, b'.'), byte_mask_16(c1, b'.')); ((m0 & (m0 >> 1)) | (m1 & (m1 >> 1))) == 0 }
     #[doc = "Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3."] #[inline(always)] pub fn host_valid(value: &[u8]) -> bool { (!value.is_empty() && !value[value.len() - 1].is_ascii_digit() && host_alpha_fast(value)) || uri::host_valid_impl(value) }
     #[inline] pub(crate) fn te_list_line(value: &[u8]) -> Option<bool> {
         let (mut last, mut cnt) = (b"".as_slice(), 0usize); let ok = !value.is_empty() && value.split(|&b| b == b',').all(|p| {

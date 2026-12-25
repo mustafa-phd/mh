@@ -85,10 +85,10 @@ fn p1_a0016f45_server_head_response_with_content_length_auto_tracked() {
 
 #[test]
 fn p1_a0016f45_webtransport_config_default_max_sessions() {
-    // Default with_enable_webtransport(true) sets a non-zero max_sessions cap (16) and advertises it in SETTINGS.
+    // Default with_enable_webtransport(true) sets a non-zero max_sessions cap (64) and advertises it in SETTINGS.
     let cfg = H3Config::new().with_enable_webtransport(true);
     assert!(cfg.enable_webtransport);
-    assert_eq!(cfg.webtransport_max_sessions, 16);
+    assert_eq!(cfg.webtransport_max_sessions, 64);
 
     let mut settings_wire = Vec::new();
     H3Connection::new_established(cfg).encode_local_control_stream(&mut settings_wire).unwrap();
@@ -106,7 +106,7 @@ fn p1_a0016f45_webtransport_config_default_max_sessions() {
         }
     }
     assert!(saw_enable);
-    assert_eq!(saw_max, Some(16));
+    assert_eq!(saw_max, Some(64));
 
     // Explicit override before or after with_enable_webtransport(true) is preserved.
     let before = H3Config::new().with_webtransport_max_sessions(4).with_enable_webtransport(true);
