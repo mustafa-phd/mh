@@ -24,7 +24,7 @@ extern crate marbhttp_header_secure;
 
 macro_rules! wire_enum {
     ($(#[$ed:meta])* pub enum $name:ident ($repr:ty, $from:ident, $as:ident, $udoc:literal) { $($var:ident = $val:literal $(=> $disp:literal)?, $doc:literal;)* }) => {
-        $(#[$ed])* #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $doc] $var,)* #[doc = $udoc] Unknown($repr) }
+        $(#[$ed])* #[repr($repr)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $doc] $var = $val,)* #[doc = $udoc] Unknown($repr) = <$repr>::MAX }
         impl $name {
             /// Converts a raw wire identifier into this enum.
             #[inline(always)] pub const fn $from(v: $repr) -> Self { match v { $($val => Self::$var,)* other => Self::Unknown(other) } }
