@@ -25,73 +25,44 @@ fn decode_secure_multipart_split(wire: &[u8], bnd: &[u8], cfg: SecureMultipartCo
 #[test]
 fn secure_body_decoder_interleaved_max_body_no_bypass_or_underflow() {
     let chunk = b"10\r\n0123456789abcdef\r\n";
-    let mut wire = Vec::new();
-    for _ in 0..4 {
-        wire.extend_from_slice(chunk);
-    }
-    wire.extend_from_slice(b"0\r\n\r\n");
-
-    let cfg = SecureBodyConfig::new().with_max_body(48);
-    let mut dec = SecureBodyDecoder::new(Framing::Chunked, cfg).unwrap();
+    let wire = [chunk.repeat(4), b"0\r\n\r\n".to_vec()].concat();
+    let mut dec = SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new().with_max_body(48)).unwrap();
 
     let Step::Data { consumed: c1, .. } = dec.step(&wire).unwrap() else { panic!() };
     let Step::Data { consumed: c2, .. } = dec.step_with_trailers(&wire[c1..], |_| {}).unwrap() else { panic!() };
     let Step::Data { consumed: c3, .. } = dec.step(&wire[c1 + c2..]).unwrap() else { panic!() };
     assert_eq!(dec.total_decoded(), 48);
     assert_eq!(dec.step(&wire[c1 + c2 + c3..]), Err(SecureBodyError::BodyTooLarge));
-    assert!(dec.is_errored());
-    assert_eq!(dec.finish_eof(), Err(SecureBodyError::BodyTooLarge));
+    assert!(dec.is_errored() && dec.finish_eof() == Err(SecureBodyError::BodyTooLarge));
 
     dec.reset(Framing::Chunked).unwrap();
-    let d1 = dec.drain(&wire, chunk.len()).unwrap();
-    assert_eq!(d1, DrainStep::LimitExceeded { consumed: chunk.len() });
+    assert_eq!(dec.drain(&wire, chunk.len()).unwrap(), DrainStep::LimitExceeded { consumed: chunk.len() });
     let Step::Data { consumed: a, .. } = dec.step(&wire[chunk.len()..]).unwrap() else { panic!() };
     let Step::Data { consumed: b, .. } = dec.step(&wire[chunk.len() + a..]).unwrap() else { panic!() };
-    assert_eq!(dec.total_decoded(), 48);
-    assert_eq!(dec.step(&wire[chunk.len() + a + b..]), Err(SecureBodyError::BodyTooLarge));
+    assert_eq!((dec.total_decoded(), dec.step(&wire[chunk.len() + a + b..])), (48, Err(SecureBodyError::BodyTooLarge)));
 }
 
 #[test]
 fn secure_multipart_decoder_split_buffer_policy_and_latch_reset() {
-    // Underscore header rejected under strict_no_underscores = true across 1B/3B/full splits.
-    let us_wire = b"--bnd\r\nX_Custom: ok\r\n\r\nbody\r\n--bnd--\r\n";
-    for step_sz in [1, 3, us_wire.len()] {
-        assert_eq!(decode_secure_multipart_split(us_wire, b"bnd", SecureMultipartConfig::new(), step_sz), Err(MultipartError::ForbiddenHeader));
+    let (strict, relaxed) = (SecureMultipartConfig::new(), SecureMultipartConfig::new().with_strict_no_underscores(false));
+    let (us_wire, obf_wire, ctl_wire) = (b"--bnd\r\nX_Custom: ok\r\n\r\nbody\r\n--bnd--\r\n", b"--bnd\r\nContent_Length: 4\r\n\r\nbody\r\n--bnd--\r\n", b"--bnd\r\nX-Ctl: a\x7fb\r\n\r\nbody\r\n--bnd--\r\n");
+    for &(w, cfg) in &[(us_wire.as_slice(), strict), (obf_wire.as_slice(), relaxed), (ctl_wire.as_slice(), strict)] {
+        for step_sz in [1, 3, w.len()] {
+            assert_eq!(decode_secure_multipart_split(w, b"bnd", cfg, step_sz), Err(MultipartError::ForbiddenHeader));
+        }
     }
-    // Allowed when strict_no_underscores = false for non-obfuscated header.
-    let relaxed = SecureMultipartConfig::new().with_strict_no_underscores(false);
     for step_sz in [1, 3, us_wire.len()] {
         let parts = decode_secure_multipart_split(us_wire, b"bnd", relaxed, step_sz).unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].0, vec![(b"X_Custom".to_vec(), b"ok".to_vec())]);
-        assert_eq!(parts[0].1, b"body");
+        assert_eq!((parts.len(), parts[0].0.as_slice(), parts[0].1.as_slice()), (1, &[(b"X_Custom".to_vec(), b"ok".to_vec())][..], b"body".as_slice()));
     }
+    assert_eq!(decode_secure_multipart_split(b"--bnd\r\nX-Long: ok\r\n\r\nbody\r\n--bnd--\r\n", b"bnd", strict.with_max_header_name(4), 3), Err(MultipartError::ForbiddenHeader));
 
-    // Obfuscated framing headers ALWAYS rejected even when strict_no_underscores = false.
-    let obf_wire = b"--bnd\r\nContent_Length: 4\r\n\r\nbody\r\n--bnd--\r\n";
-    for step_sz in [1, 3, obf_wire.len()] {
-        assert_eq!(decode_secure_multipart_split(obf_wire, b"bnd", relaxed, step_sz), Err(MultipartError::ForbiddenHeader));
-    }
-
-    // Control characters and oversized header names rejected.
-    let ctl_wire = b"--bnd\r\nX-Ctl: a\x7fb\r\n\r\nbody\r\n--bnd--\r\n";
-    for step_sz in [1, 3, ctl_wire.len()] {
-        assert_eq!(decode_secure_multipart_split(ctl_wire, b"bnd", SecureMultipartConfig::new(), step_sz), Err(MultipartError::ForbiddenHeader));
-    }
-    let long_name_cfg = SecureMultipartConfig::new().with_max_header_name(4);
-    let long_wire = b"--bnd\r\nX-Long: ok\r\n\r\nbody\r\n--bnd--\r\n";
-    assert_eq!(decode_secure_multipart_split(long_wire, b"bnd", long_name_cfg, 3), Err(MultipartError::ForbiddenHeader));
-
-    // Error stays latched until reset().
-    let mut dec = SecureMultipartDecoder::new(b"bnd", SecureMultipartConfig::new()).unwrap();
+    let mut dec = SecureMultipartDecoder::new(b"bnd", strict).unwrap();
     let MultipartStep::PartStart { consumed } = dec.step(us_wire).unwrap() else { panic!() };
-    assert_eq!(dec.step(&us_wire[consumed..]), Err(MultipartError::ForbiddenHeader));
-    assert_eq!(dec.step(&us_wire[consumed..]), Err(MultipartError::ForbiddenHeader));
-    assert_eq!(dec.finish_eof(), Err(MultipartError::ForbiddenHeader));
+    assert_eq!((dec.step(&us_wire[consumed..]), dec.step(&us_wire[consumed..]), dec.finish_eof()), (Err(MultipartError::ForbiddenHeader), Err(MultipartError::ForbiddenHeader), Err(MultipartError::ForbiddenHeader)));
 
     dec.reset();
-    let ok_wire = b"--bnd\r\nContent-Type: text/plain\r\n\r\nhi\r\n--bnd--\r\n";
-    let mut off = 0;
+    let (ok_wire, mut off) = (b"--bnd\r\nContent-Type: text/plain\r\n\r\nhi\r\n--bnd--\r\n", 0);
     loop {
         match dec.step(&ok_wire[off..]).unwrap() {
             MultipartStep::Done { consumed } => {
@@ -110,52 +81,36 @@ fn secure_multipart_decoder_split_buffer_policy_and_latch_reset() {
 
 #[test]
 fn secure_multipart_encoder_single_pass_non_clone_and_duplicate_rejection() {
-    let mut enc = SecureMultipartEncoder::new(b"bnd", SecureMultipartConfig::new()).unwrap();
-    let mut buf = [0u8; 1024];
+    let (mut enc, mut buf) = (SecureMultipartEncoder::new(b"bnd", SecureMultipartConfig::new()).unwrap(), [0u8; 1024]);
     let mut out = SliceSink::new(&mut buf);
+    fn nc<'a>(items: &'a [(&'a [u8], &'a [u8])]) -> NonCloneHeaders<'a> {
+        NonCloneHeaders { items, idx: 0 }
+    }
 
-    // Works with a non-Clone iterator for start_part and start_form_part.
-    let hdrs = [(b"Content-Type".as_slice(), b"text/plain".as_slice())];
-    enc.start_part(NonCloneHeaders { items: &hdrs, idx: 0 }, &mut out).unwrap();
+    enc.start_part(nc(&[(b"Content-Type".as_slice(), b"text/plain".as_slice())]), &mut out).unwrap();
     enc.write_body(b"hello", &mut out).unwrap();
-
-    let extra = [(b"X-Note".as_slice(), b"ok".as_slice())];
-    enc.start_form_part(b"file", Some(b"a.txt"), Some(b"application/octet-stream"), NonCloneHeaders { items: &extra, idx: 0 }, &mut out).unwrap();
+    enc.start_form_part(b"file", Some(b"a.txt"), Some(b"application/octet-stream"), nc(&[(b"X-Note", b"ok")]), &mut out).unwrap();
     enc.write_body(b"world", &mut out).unwrap();
 
-    // Policy error on non-Clone iterator rolls back atomically.
-    let before_len = out.as_slice().len();
-    let before_wire = enc.wire_written();
-    let bad_hdrs = [(b"X-Ok".as_slice(), b"1".as_slice()), (b"X_Bad".as_slice(), b"2".as_slice())];
-    assert_eq!(enc.start_part(NonCloneHeaders { items: &bad_hdrs, idx: 0 }, &mut out), Err(MultipartError::ForbiddenHeader));
-    assert_eq!(out.as_slice().len(), before_len);
-    assert_eq!(enc.wire_written(), before_wire);
-
-    // Duplicate Content-Disposition / Content-Type rejected atomically.
-    let dup_cd = [(b"Content-Disposition".as_slice(), b"form-data; name=\"x\"".as_slice())];
-    assert_eq!(enc.start_form_part(b"f", None, None, NonCloneHeaders { items: &dup_cd, idx: 0 }, &mut out), Err(MultipartError::InvalidField));
-    assert_eq!(out.as_slice().len(), before_len);
-
-    let dup_ct = [(b"content-type".as_slice(), b"text/html".as_slice())];
-    assert_eq!(enc.start_form_part(b"f", None, Some(b"text/plain"), NonCloneHeaders { items: &dup_ct, idx: 0 }, &mut out), Err(MultipartError::InvalidField));
-    assert_eq!(out.as_slice().len(), before_len);
+    let (before_len, before_wire) = (out.as_slice().len(), enc.wire_written());
+    assert_eq!(enc.start_part(nc(&[(b"X-Ok", b"1"), (b"X_Bad", b"2")]), &mut out), Err(MultipartError::ForbiddenHeader));
+    assert_eq!((out.as_slice().len(), enc.wire_written()), (before_len, before_wire));
+    for (ct, hdrs) in [(None, &[(b"Content-Disposition".as_slice(), b"form-data; name=\"x\"".as_slice())][..]), (Some(b"text/plain".as_slice()), &[(b"content-type".as_slice(), b"text/html".as_slice())][..])] {
+        assert_eq!(enc.start_form_part(b"f", None, ct, nc(hdrs), &mut out), Err(MultipartError::InvalidField));
+        assert_eq!(out.as_slice().len(), before_len);
+    }
 
     enc.finish(&mut out).unwrap();
     let parts = decode_secure_multipart_split(out.as_slice(), b"bnd", SecureMultipartConfig::new(), 5).unwrap();
-    assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0].1, b"hello");
-    assert_eq!(parts[1].1, b"world");
+    assert_eq!((parts.len(), parts[0].1.as_slice(), parts[1].1.as_slice()), (2, b"hello".as_slice(), b"world".as_slice()));
 
-    // byteranges_wire_len matches actual encoded output.
-    let ranges = [(0u64, 4u64), (10u64, 15u64)];
-    let expected = SecureMultipartEncoder::byteranges_wire_len(b"rng", b"text/plain", 100, &ranges).unwrap();
-    let mut renc = SecureMultipartEncoder::new(b"rng", SecureMultipartConfig::new()).unwrap();
-    let mut rbuf = [0u8; 512];
+    let expected = SecureMultipartEncoder::byteranges_wire_len(b"rng", b"text/plain", 100, &[(0u64, 4u64), (10u64, 15u64)]).unwrap();
+    let (mut renc, mut rbuf) = (SecureMultipartEncoder::new(b"rng", SecureMultipartConfig::new()).unwrap(), [0u8; 512]);
     let mut rout = SliceSink::new(&mut rbuf);
-    renc.start_byterange_part(b"text/plain", 0, 4, 100, &mut rout).unwrap();
-    renc.write_body(b"01234", &mut rout).unwrap();
-    renc.start_byterange_part(b"text/plain", 10, 15, 100, &mut rout).unwrap();
-    renc.write_body(b"abcdef", &mut rout).unwrap();
+    for (s, e, body) in [(0u64, 4u64, b"01234".as_slice()), (10, 15, b"abcdef")] {
+        renc.start_byterange_part(b"text/plain", s, e, 100, &mut rout).unwrap();
+        renc.write_body(body, &mut rout).unwrap();
+    }
     renc.finish(&mut rout).unwrap();
     assert_eq!(rout.as_slice().len() as u64, expected);
 }
