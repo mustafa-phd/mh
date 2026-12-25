@@ -152,7 +152,7 @@ def_items! {
         "Allow leading whitespace before the first header name.", allow_space_before_first_header_name / with_allow_space_before_first_header_name, "Skip malformed header lines in responses instead of failing.", ignore_invalid_headers_in_responses / with_ignore_invalid_headers_in_responses,
         "Skip malformed header lines in requests instead of failing.", ignore_invalid_headers_in_requests / with_ignore_invalid_headers_in_requests; "Allow non-NUL/non-CR/non-LF control bytes in header values.", allow_relaxed_header_values / with_allow_relaxed_header_values
     );
-    #[inline(always)] fn is_val_byte(b: u8, relaxed: bool) -> bool { if relaxed { b != 0 && b != b'\r' && b != b'\n' } else { b == b'\t' || (b >= 0x20 && b != 0x7f) } }
+    #[inline(always)] fn is_val_byte(b: u8, relaxed: bool) -> bool { marbhttp_header_secure::_swar::is_val_byte(b, relaxed) }
     #[inline(always)] fn consume_eol_scalar_meta(buf: &[u8], pos: usize) -> Result<(usize, bool), Error> { match buf.get(pos) { None => Err(Error::Incomplete), Some(b'\r') => match buf.get(pos + 1) { None => Err(Error::Incomplete), Some(b'\n') => Ok((pos + 2, true)), Some(_) => Err(Error::Invalid) }, Some(b'\n') => Ok((pos + 1, false)), Some(_) => Err(Error::Invalid) } }
 }
 
@@ -483,17 +483,6 @@ def_items! {
         if cfg.strict_crlf { ensure!(f.crlf_ok(), SecureError::BareLineEnding); } let m = f.finish(b, None, None, h.version, Some(h.code))?;
         Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m))) }
     #[cfg(target_arch = "x86_64")] #[inline(always)] fn clear_tail_if(h: &mut [Header], from: usize, to: usize) { if to > from { clear_headers_tail(&mut h[from..to]); } }
-    #[cfg(target_arch = "x86_64")] #[inline(never)] fn finish_short_secure_headers(buf: &[u8], hdrs: &[Header], host: Option<Span>, code: Option<u16>, g: &SecureConfig) -> Option<SecureMetadata> {
-        let (mut cl, mut sf) = (None, 0u8); for h in hdrs {
-            let (name, val) = (h.name.as_slice(buf), h.value.as_slice(buf)); if name.len() == 10 && name.eq_ignore_ascii_case(b"connection") {
-                if val.eq_ignore_ascii_case(b"keep-alive") { sf |= 1; } else if val.eq_ignore_ascii_case(b"close") { sf |= 2; } else { return None; }
-            } else if name.len() == 14 {
-                if marbhttp_header_secure::_swar::is_content_length_14(name) {
-                    if cl.is_some() || !(1..=19).contains(&val.len()) || code.is_some_and(|c| c < 200 || c == 204) { return None; }
-                    let v = marbhttp_header_secure::parse_content_length(val)?;
-                    if v > g.max_content_length { return None; } cl = Some(v);
-                } else if (name[0] | 0x20) == b'h' { return None; } }
-        } Some(SecureMetadata::_new(cl, false, host, None, false, ConnectionSignals::_from_bits(sf))) }
     macro_rules! define_msg_pipeline {
         (@short_fast , $b:ident, $o:ident) => {
             #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) {
@@ -513,7 +502,7 @@ def_items! {
                     if cnt <= $g.max_headers && (ver == 0 || hp != 0) && (hok || host.is_none_or(|hs| host_valid_fallback(hs.as_slice($b)))) {
                         let (m, p) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen });
                         if !has_sec { ($o.method, $o.path, $o.version, $o.count) = (m, p, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, m, p, ver, cnt, SecureMetadata::_new(None, false, host, None, false, ConnectionSignals::default())))); }
-                        if let Some(meta) = finish_short_secure_headers($b, &$o.headers[..cnt], host, None, $g) { ($o.method, $o.path, $o.version, $o.count) = (m, p, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, m, p, ver, cnt, meta))); }
+                        if let Some(meta) = marbhttp_header_secure::_swar::finish_short_secure_headers($b, &$o.headers[..cnt], host, None, $g) { ($o.method, $o.path, $o.version, $o.count) = (m, p, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, m, p, ver, cnt, meta))); }
                     } clear_tail_if(&mut $o.headers, prev, cnt);
                 } else { clear_tail_if(&mut $o.headers, prev, r as usize); } }
         }; (@short_fast_secure $len:ident, $b:ident, $o:ident, $g:ident) => {
@@ -523,7 +512,7 @@ def_items! {
                     let (pos, cnt, code, ver, reason, has_sec) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as usize, ((r >> 16) & 0x3ff) as u16, ((r >> 26) & 1) as u8, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 }, ((r >> 41) & 1) != 0);
                     if cnt <= $g.max_headers {
                         if !has_sec { ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, ver, code, reason, cnt, SecureMetadata::_new(None, false, None, None, false, ConnectionSignals::default())))); }
-                        if let Some(meta) = finish_short_secure_headers($b, &$o.headers[..cnt], None, Some(code), $g) { ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, ver, code, reason, cnt, meta))); }
+                        if let Some(meta) = marbhttp_header_secure::_swar::finish_short_secure_headers($b, &$o.headers[..cnt], None, Some(code), $g) { ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, ver, code, reason, cnt, meta))); }
                     } clear_tail_if(&mut $o.headers, prev, cnt);
                 } else { clear_tail_if(&mut $o.headers, prev, r as usize); } }
         }; (@dispatch_inline , $d:path) => { crate::simd::dispatch_parse_simd };

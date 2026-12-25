@@ -53,7 +53,7 @@ compact_items! {
             let close = s.iter().position(|&b| b == b']').ok_or(ForwardedError::InvalidNode)?; let ip = &s[1..close]; ensure!(uri::is_bare_ipv6(ip), ForwardedError::InvalidNode); let rest = &s[close + 1..];
             return Ok(Node { id: NodeId::Ipv6(ip), port: if rest.is_empty() { None } else { ensure!(rest[0] == b':', ForwardedError::InvalidNode); Some(parse_node_port(&rest[1..])?) } });
         }
-        if s[0].is_ascii_digit() && !s.contains(&b':') && uri::_fast_canonical_ipv4(s) { return Ok(Node { id: NodeId::Ipv4(s), port: None }); } parse_node_ipv4_slow(s) }
+        if s[0].is_ascii_digit() && uri::_fast_canonical_ipv4(s) { return Ok(Node { id: NodeId::Ipv4(s), port: None }); } parse_node_ipv4_slow(s) }
     fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ForwardedElement<'a>, Option<&'a [u8]>), ForwardedError> {
         let mut i = skip_ows(s, 0); if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); } let mut el = ForwardedElement::empty(); loop {
             i = skip_ows(s, i); let ks = i; i = scan_tchar_end(s, i); ensure!(i > ks && i < s.len() && s[i] == b'=', ForwardedError::InvalidSyntax);
@@ -125,7 +125,7 @@ compact_items! {
     #[doc = "Parses and validates an `X-Forwarded-Host` RFC 3986 authority (rejecting empty ports), returning an [`Authority`] whose span offsets are anchored to `input`."] #[inline] pub fn parse_x_forwarded_host(input: &[u8]) -> Result<Authority, ForwardedError> {
         let start = skip_ows(input, 0); let s = trim_ows(&input[start..]); ensure!(!s.is_empty(), ForwardedError::Empty); ensure!(s.last() != Some(&b':'), ForwardedError::InvalidHost);
         let span = Span { off: u32::try_from(start).map_err(|_| ForwardedError::InvalidHost)?, len: u32::try_from(s.len()).map_err(|_| ForwardedError::InvalidHost)? }; uri::parse_authority(input, span).map_err(|_| ForwardedError::InvalidHost) }
-    #[doc = "Transactionally encodes a validated `X-Forwarded-Host` authority into `out`."] #[inline] pub fn encode_x_forwarded_host<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -> Result<usize, ForwardedError> { let s = trim_ows(host); parse_x_forwarded_host(s)?; write_atomic(out, |o| Ok(o.try_extend_from_slice(s)?)) }
+    #[doc = "Transactionally encodes a validated `X-Forwarded-Host` authority into `out`."] #[inline] pub fn encode_x_forwarded_host<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -> Result<usize, ForwardedError> { let s = trim_ows(host); ensure!(!s.is_empty(), ForwardedError::Empty); ensure!(is_valid_host(s), ForwardedError::InvalidHost); write_atomic(out, |o| Ok(o.try_extend_from_slice(s)?)) }
     #[inline(always)] fn scan_clean_comment(s: &[u8], mut i: usize) -> usize {
         while i + 8 <= s.len() { let w = read_le_u64(s, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'(') | _swar::word_has_mask(w, b')') | _swar::word_has_mask(w, b'\\'); if m != 0 { return i + (m.trailing_zeros() >> 3) as usize; } i += 8; }
         while i < s.len() { let b = s[i]; if !(0x20..=0x7e).contains(&b) || matches!(b, b'(' | b')' | b'\\') { break; } i += 1; } i }

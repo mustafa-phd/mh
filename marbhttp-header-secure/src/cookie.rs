@@ -10,7 +10,7 @@
 
 use crate::{
     _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, read_le_u16, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar,
-    tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, TE_TOKEN_CHARS,
+    swar_bad_vchar8, tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS, TE_TOKEN_CHARS,
 };
 
 compact_items! {
@@ -31,7 +31,6 @@ compact_items! {
         #[doc = "Whether the `Secure` attribute was present."] pub secure: bool, #[doc = "Whether the `HttpOnly` attribute was present."] pub http_only: bool,
         #[doc = "Parsed `SameSite` attribute, if present."] pub same_site: Option<SameSite>, #[doc = "Whether the `Partitioned` attribute (CHIPS) was present."] pub partitioned: bool,
     }
-    const COOKIE_BYTE_LUT: [bool; 256] = { let (mut t, mut i) = ([false; 256], 0usize); while i < 256 { t[i] = matches!(i as u8, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E); i += 1; } t };
     impl_error_display!(CookieError {
         EmptyName => "empty cookie name", InvalidName => "invalid cookie name", InvalidValue => "invalid cookie value",
         MissingEquals => "missing '=' in cookie pair", InvalidAttribute => "invalid Set-Cookie attribute",
@@ -42,7 +41,7 @@ compact_items! {
     #[inline(always)] const fn swar_bad_cookie8(w: u64) -> u64 { (w | _swar::swar_out8(w, 0x21, 0x7e) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b',') | _swar::word_has_mask(w, b';') | _swar::word_has_mask(w, b'\\')) & 0x8080_8080_8080_8080 }
     #[inline(always)] fn is_cookie_octets(s: &[u8]) -> bool {
         let l = s.len();
-        if l >= 16 { scan_all_16(s, bad_cookie_octet16) } else if l >= 8 { (swar_bad_cookie8(read_le_u64(s, 0)) | swar_bad_cookie8(read_le_u64(s, l - 8))) == 0 } else { s.iter().all(|&b| COOKIE_BYTE_LUT[b as usize]) }
+        if l >= 16 { scan_all_16(s, bad_cookie_octet16) } else if l >= 8 { (swar_bad_cookie8(read_le_u64(s, 0)) | swar_bad_cookie8(read_le_u64(s, l - 8))) == 0 } else { s.iter().all(|&b| (CHAR_FLAGS[b as usize] & CF_COOKIE) != 0) }
     }
     #[inline(always)] fn is_valid_cookie_value(val: &[u8]) -> bool {
         is_cookie_octets(if val.first() == Some(&b'"') { if val.len() < 2 || val[val.len() - 1] != b'"' { return false; } &val[1..val.len() - 1] } else { val }) }
@@ -60,7 +59,12 @@ compact_items! {
     impl core::iter::FusedIterator for CookieIter<'_> {}
     #[doc = "Parses an RFC 6265 §4.2.1 `Cookie` request header value into a zero-copy [`CookieIter`]."] #[inline] pub const fn parse_cookies(header: &[u8]) -> CookieIter<'_> { CookieIter::new(header) }
     #[inline(always)] fn is_valid_av(val: &[u8]) -> bool { !val.is_empty() && is_all_vchar_sp(val) }
-    #[inline(always)] fn is_valid_av_no_semi(val: &[u8]) -> bool { is_valid_av(val) && split_byte_swar(val, b';').1.is_none() }
+    #[inline(always)] const fn swar_bad_av8(w: u64) -> u64 { swar_bad_vchar8(w) | _swar::word_has_mask(w, b';') }
+    #[inline(always)] fn is_valid_av_no_semi(val: &[u8]) -> bool {
+        let l = val.len(); if l == 0 { return false; } let mut i = 0usize;
+        while i + 8 <= l { if swar_bad_av8(read_le_u64(val, i)) != 0 { return false; } i += 8; }
+        if l >= 8 { return swar_bad_av8(read_le_u64(val, l - 8)) == 0; }
+        val[i..].iter().all(|&b| (0x20..=0x7e).contains(&b) && b != b';') }
     #[inline(always)] fn parse_max_age(val: &[u8]) -> Result<i64, CookieError> {
         let (neg, digits) = val.strip_prefix(b"-").map_or((false, val), |d| (true, d)); ensure!(!digits.is_empty(), CookieError::InvalidAttribute);
         digits.iter().try_fold(0i64, |acc, &b| { let d = b.wrapping_sub(b'0'); ensure!(d <= 9, CookieError::InvalidAttribute); let m = acc.checked_mul(10).ok_or(CookieError::InvalidAttribute)?; (if neg { m.checked_sub(d as i64) } else { m.checked_add(d as i64) }).ok_or(CookieError::InvalidAttribute) }) }

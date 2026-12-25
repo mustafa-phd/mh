@@ -114,11 +114,10 @@ def_items! {
     impl<'a> Iterator for MediaParamsIter<'a> {
         type Item = (&'a [u8], &'a [u8]);
         #[inline] fn next(&mut self) -> Option<Self::Item> {
-            let (b, len) = (self.rest, self.rest.len()); let i = skip_ows_sep(b, 0, b';');
-            let Some(eq) = (i < len).then(|| crate::simd::find_byte_fast(b, i, b'=')).flatten() else { self.rest = b""; return None; };
-            let vi = eq + 1; if vi >= len { self.rest = b""; return None; }
-            let (val, ni) = if b[vi] == b'"' { let Some(end) = crate::simd::scan_quoted_string_end(b, vi + 1) else { self.rest = b""; return None; }; (&b[vi + 1..end], end + 1) }
-            else { let ve = crate::simd::find_byte_fast(b, vi, b';').unwrap_or(len); (trim_ows(&b[vi..ve]), ve) }; self.rest = &b[ni..]; Some((&b[i..eq], val)) } }
+            let (b, i) = (self.rest, skip_ows_sep(self.rest, 0, b';'));
+            if i >= b.len() { self.rest = b""; return None; }
+            let Ok((ne, vs, ve, ni)) = scan_one_param(b, i) else { self.rest = b""; return None; };
+            self.rest = &b[ni..]; Some((&b[i..ne], &b[vs..ve])) } }
     impl core::iter::FusedIterator for MediaParamsIter<'_> {}
     #[doc = "Parses and validates an RFC 9110 §8.3.1 `Content-Type` media-type header value."] pub fn parse_media_type(input: &[u8]) -> Result<MediaType<'_>, MediaError> {
         let b = trim_ows(input); let len = b.len(); ensure!(len >= 3, MediaError::InvalidMediaType);
@@ -151,17 +150,53 @@ def_items! {
         #[inline] fn matches(&self, mt: &MediaType<'_>) -> bool {
             if self.ty != b"*" && !crate::simd::eq_ci(self.ty, mt.ty) { return false; }
             if self.subtype != b"*" && !crate::simd::eq_ci(self.subtype, mt.subtype) { return false; }
-            self.params().all(|(k, v)| mt.param(k).is_some_and(|ov| ov == v)) } }
+            if self.params.is_empty() { return true; }
+            if mt.params.is_empty() { return false; }
+            let (mut cached, mut cn, mut mt_it) = ([([].as_slice(), [].as_slice()); 8], 0usize, mt.params());
+            while cn < cached.len() { if let Some(kv) = mt_it.next() { cached[cn] = kv; cn += 1; } else { break; } }
+            let tail = mt_it.rest;
+            self.params().all(|(k, v)| {
+                if let Some(&(_, ov)) = cached[..cn].iter().find(|&&(ck, _)| crate::simd::eq_ci(ck, k)) { ov == v }
+                else if !tail.is_empty() { (MediaParamsIter { rest: tail }).find(|&(ck, _)| crate::simd::eq_ci(ck, k)).is_some_and(|(_, ov)| ov == v) }
+                else { false }
+            }) } }
     #[inline(always)] fn update_best_q<S: Copy + Ord>(bs: &mut Option<S>, bq: &mut u16, rej: &mut bool, spec: S, q: u16) {
         match *bs { None => { (*bs, *bq, *rej) = (Some(spec), q, q == 0); } Some(s) if spec > s => { (*bs, *bq, *rej) = (Some(spec), q, q == 0); } Some(s) if spec == s => { if q == 0 { (*rej, *bq) = (true, 0); } else if !*rej && q > *bq { *bq = q; } } _ => {} }
     }
-    #[inline(always)] fn negotiate_chunked<'b, P: Copy, S: Copy + Ord + Default, R, I: Iterator<Item = R>>(offered: &[&'b [u8]], mut ranges: impl FnMut() -> I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut match_spec: impl FnMut(&R, &P) -> Option<(S, u16)>) -> Option<&'b [u8]> {
-        let (mut best, mut bsc) = (None, (0u16, S::default())); for chunk in offered.chunks(16) {
-            let (mut parsed, mut scores, mut any) = ([None::<P>; 16], [(None::<S>, 0u16, false); 16], false);
-            for (i, &c) in chunk.iter().enumerate() { parsed[i] = parse(c); any |= parsed[i].is_some(); } if !any { continue; }
-            for r in ranges() { for i in 0..chunk.len() { if let Some(ref p) = parsed[i] && let Some((spec, q)) = match_spec(&r, p) { let s = &mut scores[i]; update_best_q(&mut s.0, &mut s.1, &mut s.2, spec, q); } } }
-            for i in 0..chunk.len() { let (bs, bq, rej) = scores[i]; if !rej && bq > 0 { let sc = (bq, bs.unwrap_or_default()); if sc > bsc { (bsc, best) = (sc, Some(chunk[i])); } } }
-        } best }
+    #[inline(always)] fn negotiate_chunked<'b, P: Copy, S: Copy + Ord + Default, R: Copy, I: Iterator<Item = R> + Clone>(offered: &[&'b [u8]], ranges_iter: I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut match_spec: impl FnMut(&R, &P) -> Option<(S, u16)>) -> Option<&'b [u8]> {
+        let (mut best, mut bsc) = (None, (0u16, S::default()));
+        let mut chunks = offered.chunks(16);
+        let first_chunk = chunks.next()?;
+        macro_rules! score_chunk {
+            ($chunk:expr, $r:ident => $loop_body:expr) => {{
+                let (mut parsed, mut scores, mut any) = ([None::<P>; 16], [(None::<S>, 0u16, false); 16], false);
+                for (i, &c) in $chunk.iter().enumerate() { parsed[i] = parse(c); any |= parsed[i].is_some(); }
+                if any {
+                    macro_rules! apply_r { ($val:expr) => {{ let $r = $val; for i in 0..$chunk.len() { if let Some(ref p) = parsed[i] && let Some((spec, q)) = match_spec($r, p) { let s = &mut scores[i]; update_best_q(&mut s.0, &mut s.1, &mut s.2, spec, q); } } }}; }
+                    $loop_body
+                    for i in 0..$chunk.len() { let (bs, bq, rej) = scores[i]; if !rej && bq > 0 { let sc = (bq, bs.unwrap_or_default()); if sc > bsc { (bsc, best) = (sc, Some($chunk[i])); } } }
+                }
+            }};
+        }
+        if offered.len() <= 16 {
+            score_chunk!(first_chunk, r => for item in ranges_iter { apply_r!(&item); });
+            return best;
+        }
+        let (mut cached, mut cached_len, mut it) = ([None::<R>; 32], 0usize, ranges_iter);
+        while cached_len < cached.len() { if let Some(r) = it.next() { cached[cached_len] = Some(r); cached_len += 1; } else { break; } }
+        let mut rem = it.clone().peekable();
+        let tail_iter = rem.peek().is_some().then_some(it);
+        score_chunk!(first_chunk, r => {
+            for item in cached[..cached_len].iter().flatten() { apply_r!(item); }
+            if let Some(ref ti) = tail_iter { for item in ti.clone() { apply_r!(&item); } }
+        });
+        for chunk in chunks {
+            score_chunk!(chunk, r => {
+                for item in cached[..cached_len].iter().flatten() { apply_r!(item); }
+                if let Some(ref ti) = tail_iter { for item in ti.clone() { apply_r!(&item); } }
+            });
+        }
+        best }
     macro_rules! def_negotiated_header {
         ($ty:ident, $iter:ident, $item:ident, $parse_fn:ident, $scan:ident, $spec_ty:ty, $parse_cand:expr, $match_spec:expr, $tdoc:literal, $idoc:literal, $pdoc:literal, $itdoc:literal, $qdoc:literal, $ndoc:literal, $pfdoc:literal) => {
             #[doc = $idoc] #[derive(Clone, Debug)] pub struct $iter<'a> { rest: &'a [u8] }
@@ -178,7 +213,7 @@ def_items! {
                 #[doc = $qdoc] #[inline] pub fn quality(&self, cand: &[u8]) -> u16 {
                     let Some(p) = ($parse_cand)(cand) else { return 0; }; let (mut bs, mut bq, mut rej) = (None::<$spec_ty>, 0u16, false);
                     for r in self.iter() { if let Some((spec, q)) = ($match_spec)(&r, &p) { update_best_q(&mut bs, &mut bq, &mut rej, spec, q); } } if rej { 0 } else { bq } }
-                #[doc = $ndoc] #[inline] pub fn negotiate<'b>(&self, offered: &[&'b [u8]]) -> Option<&'b [u8]> { negotiate_chunked(offered, || self.iter(), $parse_cand, $match_spec) } }
+                #[doc = $ndoc] #[inline] pub fn negotiate<'b>(&self, offered: &[&'b [u8]]) -> Option<&'b [u8]> { negotiate_chunked(offered, self.iter(), $parse_cand, $match_spec) } }
             #[doc = $pfdoc] pub fn $parse_fn(input: &[u8]) -> Result<$ty<'_>, MediaError> { let (len, mut i) = (input.len(), 0usize); while i < len { i = skip_ows_sep(input, i, b','); if i >= len { break; } (_, i) = $scan(input, i)?; } Ok($ty { raw: input }) }
         }; }
     def_negotiated_header!(Accept, AcceptIter, MediaRange, parse_accept, scan_media_range, u16, |c| parse_media_type(c).ok(), |mr: &MediaRange<'_>, mt: &MediaType<'_>| mr.matches(mt).then_some((mr.specificity, mr.q)),

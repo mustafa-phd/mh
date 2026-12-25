@@ -231,34 +231,26 @@ pub mod range {
         pub enum ContentRange { #[doc = "Satisfied byte range: `bytes <start>-<end>/<complete_len|*>` (`206 Partial Content`)."] Bytes { #[doc = "Inclusive start byte offset."] start: u64, #[doc = "Inclusive end byte offset."] end: u64, #[doc = "Complete representation length, or `None` for `*`."] complete_len: Option<u64> }, #[doc = "Unsatisfied range: `bytes */<complete_len>` (`416 Range Not Satisfiable`)."] Unsatisfied { #[doc = "Complete representation length."] complete_len: u64 } }
         #[doc = "Parsed RFC 9110 §13.1.5 `If-Range` header value (strong entity-tag or HTTP-date)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub enum IfRange<'a> { #[doc = "Strong entity-tag (`\"...\"`)."] EntityTag(&'a [u8]), #[doc = "Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`)."] HttpDate(&'a [u8]) }
-        pub(crate) const DEC_PAIRS_100: [[u8; 2]; 100] = { let (mut t, mut i) = ([*b"00"; 100], 0usize); while i < 100 { t[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8]; i += 1; } t };
-        #[inline(always)] fn dec_len(v: u64) -> usize { marbhttp_header_secure::_swar::u64_dec_len(v) as usize }
-        #[inline(always)] unsafe fn write_u64_dec_ptr(mut v: u64, out: *mut u8, mut k: usize) {
-            // SAFETY: caller guarantees `out..out.add(dec_len(v_init))` is writable; `k >= 2` while `v >= 100`.
-            unsafe {
-                while v >= 100 { let p = DEC_PAIRS_100[(v % 100) as usize]; v /= 100; k -= 2; core::ptr::copy_nonoverlapping(p.as_ptr(), out.add(k), 2); }
-                if v >= 10 { core::ptr::copy_nonoverlapping(DEC_PAIRS_100[v as usize].as_ptr(), out, 2); } else { *out = b'0' + v as u8; } } }
-        #[inline(always)] pub(crate) fn write_u64_dec(v: u64, dst: &mut [u8]) -> Option<usize> {
-            let n = dec_len(v); if dst.len() < n { return None; }
-            // SAFETY: `dst.len() >= n == dec_len(v)`, so `dst.as_mut_ptr()..dst.as_mut_ptr().add(n)` is valid for writes.
-            unsafe { write_u64_dec_ptr(v, dst.as_mut_ptr(), n); } Some(n) }
+        #[inline(always)] pub(crate) fn write_u64_dec(v: u64, dst: &mut [u8]) -> Option<usize> { marbhttp_header_secure::_swar::write_u64_slice(v, dst) }
         impl ContentRange {
             #[doc = "Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`."] #[inline] pub const fn bytes(range: ResolvedByteRange, complete_len: Option<u64>) -> Self { Self::Bytes { start: range.start, end: range.end, complete_len } }
             #[doc = "Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`)."] #[inline] pub const fn unsatisfied(complete_len: u64) -> Self { Self::Unsatisfied { complete_len } }
             #[doc = "Parses an RFC 9110 §14.4 `Content-Range` header value."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, RangeError> { parse_content_range(input) }
             #[inline(always)] const fn is_valid(self) -> bool { match self { Self::Bytes { start, end, complete_len: Some(len) } => start <= end && end < len, Self::Bytes { start, end, complete_len: None } => start <= end, Self::Unsatisfied { .. } => true } }
-        #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."] #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
-                if !self.is_valid() { return None; } let p = buf.as_mut_ptr(); let n = match *self {
+            #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."] #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
+                if !self.is_valid() { return None; }
+                let mut pos = 0usize;
+                let put = |b: &mut [u8], pos: &mut usize, s: &[u8]| -> Option<()> { b.get_mut(*pos..*pos + s.len())?.copy_from_slice(s); *pos += s.len(); Some(()) };
+                match *self {
                     Self::Bytes { start, end, complete_len } => {
-                        let (ls, le, ll) = (dec_len(start), dec_len(end), complete_len.map_or(1, dec_len)); let total = 8 + ls + le + ll; if buf.len() < total { return None; }
-                        // SAFETY: `buf.len() >= total == 8 + ls + le + ll`, so every write below is within `buf[..total]`.
-                        unsafe { core::ptr::copy_nonoverlapping(b"bytes ".as_ptr(), p, 6); write_u64_dec_ptr(start, p.add(6), ls); *p.add(6 + ls) = b'-'; write_u64_dec_ptr(end, p.add(7 + ls), le); *p.add(7 + ls + le) = b'/'; if let Some(len) = complete_len { write_u64_dec_ptr(len, p.add(8 + ls + le), ll); } else { *p.add(8 + ls + le) = b'*'; } } total
-                    } Self::Unsatisfied { complete_len } => {
-                        let (ll, total) = (dec_len(complete_len), 8 + dec_len(complete_len)); if buf.len() < total { return None; }
-                        // SAFETY: `buf.len() >= total == 8 + ll`, so every write below is within `buf[..total]`.
-                        unsafe { core::ptr::copy_nonoverlapping(b"bytes */".as_ptr(), p, 8); write_u64_dec_ptr(complete_len, p.add(8), ll); } total } };
-                // SAFETY: `n <= buf.len()` and `buf[..n]` contains only ASCII literals ("bytes ", "-", "/", "*") and decimal digits ('0'..='9').
-                Some(unsafe { crate::simd::ascii_str_unchecked(core::slice::from_raw_parts(p, n)) }) } }
+                        put(buf, &mut pos, b"bytes ")?; pos += write_u64_dec(start, &mut buf[pos..])?;
+                        put(buf, &mut pos, b"-")?; pos += write_u64_dec(end, &mut buf[pos..])?;
+                        put(buf, &mut pos, b"/")?; if let Some(len) = complete_len { pos += write_u64_dec(len, &mut buf[pos..])?; } else { put(buf, &mut pos, b"*")?; }
+                    }
+                    Self::Unsatisfied { complete_len } => { put(buf, &mut pos, b"bytes */")?; pos += write_u64_dec(complete_len, &mut buf[pos..])?; }
+                }
+                // SAFETY: `pos <= buf.len()` and `buf[..pos]` contains only ASCII literals ("bytes ", "-", "/", "*") and decimal digits ('0'..='9').
+                Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..pos]) }) } }
         impl fmt::Display for ContentRange { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { if !self.is_valid() { return Err(fmt::Error); } match *self { Self::Bytes { start, end, complete_len: Some(len) } => write!(f, "bytes {start}-{end}/{len}"), Self::Bytes { start, end, complete_len: None } => write!(f, "bytes {start}-{end}/*"), Self::Unsatisfied { complete_len } => write!(f, "bytes */{complete_len}") } } }
         #[doc = "Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation."] #[inline] pub fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str> { ContentRange::bytes(range, complete_len).format_into(buf) }
         #[doc = "Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`."] #[inline] pub fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str> { ContentRange::unsatisfied(complete_len).format_into(buf) }
@@ -396,9 +388,10 @@ pub mod cond {
         #[doc = "Converts this UTC date/time to signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1)."] #[inline] pub fn to_unix_secs(self) -> i64 { let (era, doe) = civil_era_doe(self.year, self.month, self.day); ((era as i64) * 146_097 + (doe as i64) - 865_565) * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64 }
         #[inline(always)] fn is_valid(self) -> bool { self.year <= 9999 && (1..=12).contains(&self.month) && self.day >= 1 && (self.day <= 28 || self.day <= days_in_month(self.year, self.month)) && self.hour <= 23 && self.minute <= 59 && self.second <= 60 }
         #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."] #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-            if !self.is_valid() { return None; } let (out, pairs) = (buf.first_chunk_mut::<29>()?, &crate::range::DEC_PAIRS_100);
+            if !self.is_valid() { return None; } let out = buf.first_chunk_mut::<29>()?;
+            #[inline(always)] const fn d2(v: u8) -> [u8; 2] { [b'0' + v / 10, b'0' + v % 10] }
             let (day4, mon4) = (DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize & 7], MONTHS_4[((self.month - 1) as usize) & 15]);
-            let (d, y_hi, y_lo, h, m, s) = (pairs[self.day as usize], pairs[(self.year / 100) as usize], pairs[(self.year % 100) as usize], pairs[self.hour as usize], pairs[self.minute as usize], pairs[self.second as usize]);
+            let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
             *out = [day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M', b'T'];
             // SAFETY: `out` contains only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
             Some(unsafe { crate::simd::ascii_str_unchecked(out) }) } }
