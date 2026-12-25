@@ -202,3 +202,52 @@ fn p1_a0016f45_bounded_push_id_sets_under_churn() {
     assert!(client.tracked_push_id_count() <= 64);
     assert_eq!(client.local_max_push_id(), Some(10_000));
 }
+
+#[test]
+fn rfc9114_s431_mandatory_authority_or_host_for_http_https() {
+    use marbhttp_h3::{validate_h3_request, QpackDecoder, QpackScratch};
+    use marbhttp_header_secure::SecureError;
+
+    let cfg = H3Config::new().header_security;
+    assert!(cfg.require_authority_or_host);
+    let check = |hdrs: &[(&[u8], &[u8])]| {
+        let mut sc = QpackScratch::new();
+        for &(k, v) in hdrs {
+            sc.push(k, v);
+        }
+        validate_h3_request(&sc, &cfg)
+    };
+
+    // h3spec::illegalHeader0: https request omitting both :authority and host -> MissingHost (H3_MESSAGE_ERROR).
+    let err = check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")]).unwrap_err();
+    assert_eq!(err, H3Error::HeaderSecurity(SecureError::MissingHost));
+    assert_eq!(err.h3_error_code(), H3ErrorCode::MessageError);
+
+    // Same for http (case-insensitive scheme).
+    assert_eq!(check(&[(b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/index.html")]), Err(H3Error::HeaderSecurity(SecureError::MissingHost)));
+    assert_eq!(check(&[(b":method", b"GET"), (b":scheme", b"HTTPS"), (b":path", b"/")]), Err(H3Error::HeaderSecurity(SecureError::MissingHost)));
+
+    // Inbound H3Connection also rejects illegalHeader0 wire bytes (QPACK static indexed :method=GET, :scheme=https, :path=/).
+    let illegal_wire = encode_headers_frame(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")]);
+    let mut server = H3Connection::new_established(H3Config::new());
+    assert_eq!(server.feed_request_frame(0, &illegal_wire, true), Err(H3Error::HeaderSecurity(SecureError::MissingHost)));
+
+    // Outbound client H3Connection also rejects http/https requests omitting both :authority and host.
+    let mut client = H3Connection::new_client_established(H3Config::new());
+    let mut out = Vec::new();
+    assert_eq!(client.encode_headers(0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], &mut out, None), Err(H3Error::HeaderSecurity(SecureError::MissingHost)));
+
+    // Valid: :authority present, or host present, or OPTIONS * (RFC 9114 §4.3.1), or non-http(s) scheme.
+    assert!(check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")]).is_ok());
+    assert!(check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"host", b"example.com")]).is_ok());
+    assert!(check(&[(b":method", b"OPTIONS"), (b":scheme", b"https"), (b":path", b"*")]).is_ok());
+    assert!(check(&[(b":method", b"GET"), (b":scheme", b"urn"), (b":path", b"/foo")]).is_ok());
+
+    // QPACK-decoded illegalHeader0 wire bytes also fail validate_h3_request.
+    let mut enc = QpackEncoder::new(0, true);
+    let mut block = Vec::new();
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], &mut block, None);
+    let mut qsc = QpackScratch::new();
+    QpackDecoder::new(4096, 0).decode_field_section(&block, &mut qsc, 65_536).unwrap();
+    assert_eq!(validate_h3_request(&qsc, &cfg), Err(H3Error::HeaderSecurity(SecureError::MissingHost)));
+}
