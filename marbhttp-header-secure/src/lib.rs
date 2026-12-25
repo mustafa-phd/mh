@@ -417,25 +417,7 @@ compact_items! {
     }
     /// True when `value` is `chunked`, or (with `allow_list`) a tchar token list ending in a single `chunked`.
     #[inline] pub fn te_chunked(value: &[u8], allow_list: bool) -> bool { if !allow_list { trim_slice(value, 0).0.eq_ignore_ascii_case(b"chunked") } else { te_list_line(value) == Some(true) } }
-    /// Compares `name` against `target` after replacing `_` with `-` and ASCII lower-casing.
-    #[doc(hidden)] pub fn normalized_eq_security(n: &[u8], t: &[u8]) -> bool { n.len() == t.len() && n.iter().zip(t).all(|(&a, &b)| (if a == b'_' { b'-' } else { a.to_ascii_lowercase() }) == b.to_ascii_lowercase()) }
-    /// Compares `name` against `target` after stripping all `_` and ASCII lower-casing.
-    #[doc(hidden)] pub fn stripped_eq_security(n: &[u8], t: &[u8]) -> bool { let mut ti = 0; n.iter().all(|&b| b == b'_' || (ti < t.len() && b.eq_ignore_ascii_case(&t[ti]) && { ti += 1; true })) && ti == t.len() }
-    #[inline(always)] fn is_security_target_lower(s: &[u8]) -> bool {
-        match (s.len(), s.first().copied().unwrap_or(0)) {
-            (2, b't') => s == b"te", (4, b'h') => s == b"host", (7, b'u') => s == b"upgrade", (10, b'c') => s == b"connection", (10, b'k') => s == b"keep-alive",
-            (14, b'c') => s == b"content-length", (14, b'h') => s == b"http2-settings", (16, b'p') => s == b"proxy-connection", (17, b't') => s == b"transfer-encoding", _ => false,
-        }
-    }
-    #[cold] #[inline(never)] pub(crate) fn is_obscured_security_name(name: &[u8]) -> bool {
-        let (mut norm, mut strip, mut nl, mut sl, mut has_us) = ([0u8; 17], [0u8; 17], 0usize, 0usize, false);
-        for &b in name {
-            if b == b'_' { has_us = true; if nl < 17 { norm[nl] = b'-'; } nl += 1; }
-            else { let lo = b.to_ascii_lowercase(); if nl < 17 { norm[nl] = lo; } nl += 1; if sl >= 17 { return false; } (strip[sl], sl) = (lo, sl + 1); }
-        }
-        has_us && ((nl <= 17 && is_security_target_lower(&norm[..nl])) || is_security_target_lower(&strip[..sl]))
-    }
-    #[inline(always)] pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores: bool) -> Result<(), SecureError> { ensure!(!(strict_no_underscores || is_obscured_security_name(name)), SecureError::UnderscoreInHeaderName); Ok(()) }
+    #[inline(always)] pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores: bool) -> Result<(), SecureError> { ensure!(!(strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)), SecureError::UnderscoreInHeaderName); Ok(()) }
     #[inline(always)] pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
         let l = value.len();
         if l >= 32 {

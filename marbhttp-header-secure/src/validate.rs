@@ -85,10 +85,14 @@ compact_items! {
         #[inline(always)] fn set_err(&mut self, buf: &[u8], err: SecureError) { self.error = self.fail::<()>(buf, err).err(); }
         #[inline(always)] fn header_sec_inline(&mut self, buf: &[u8], name: Span, val: Span, ver: u8) -> bool {
             let (no, nl) = (name.off as usize, name.len as usize);
-            if (no as u64 + nl as u64) > buf.len() as u64 { self.set_err(buf, SecureError::Parse(ParseError::Invalid)); return true; }
-            let k = classify_name_kind(&buf[no..no + nl]);
+            let Some(nb) = buf.get(no..no + nl) else { self.set_err(buf, SecureError::Parse(ParseError::Invalid)); return true };
+            let k = classify_name_kind(nb);
             if k == NameKind::Other { return false; }
-            if !self.try_fast_span(buf, val, ver, k) { self.header_slow(buf, name, val, ver); }
+            if !self.try_fast_span(buf, val, ver, k) {
+                let skip = matches!(k, NameKind::Http2Settings) || (k == NameKind::Host && (self.flags & FS_RESP) != 0);
+                let vb = if skip { Ok(&[][..]) } else { span_bytes(buf, val) };
+                if let Err(e) = vb.and_then(|v| self.apply_cold(nb, v, val, ver, (false, k))) { self.set_err(buf, e); }
+            }
             true
         }
         #[inline(never)] fn header_sec_outlined(&mut self, buf: &[u8], name: Span, val: Span, ver: u8) -> bool { self.header_sec_inline(buf, name, val, ver) }
@@ -182,12 +186,12 @@ compact_items! {
                 let (nl, vl) = (hdr.name.len, hdr.value.len);
                 (or_nl, or_vl) = (or_nl | nl, or_vl | vl);
                 let nl_u = nl as usize;
-                if nl_u <= 17 && ((len_mask >> nl_u) & 1) != 0 {
+                if (4..=17).contains(&nl_u) && ((len_mask >> nl_u) & 1) != 0 {
                     let no = hdr.name.off as usize;
                     if no + nl_u > plen { return None; }
-                    let f = pre[no] | 0x20;
+                    let ns = &pre[no..no + nl_u];
+                    let f = ns[0] | 0x20;
                     if f == SEC_FIRST_BYTE[nl_u] || (!IS_RESP && nl_u == 14 && f == b'h') {
-                        let ns = &pre[no..no + nl_u];
                         if !IS_RESP && nl_u == 4 { if is_host_name_4(ns, 0) { if (fl & 16) != 0 { return None; } (fl, host_p) = (fl | 16, (hdr.value.off as u64) | ((vl as u64) << 32)); } }
                         else if nl_u == 10 { if is_connection_name_10(ns, 0) { let (vo, ve) = (hdr.value.off as usize, hdr.value.off as usize + vl as usize); if ve > plen { return None; } let cb = (match_conn_fast(&pre[vo..ve]) >> 13) as u8; if (cb & 3) != 0 { fl |= cb; } else if IS_RESP { return None; } else { rem |= 1u64 << idx; } } }
                         else if nl_u == 14 && f == b'c' { if _swar::is_content_length_14(ns) { let (vo, ve) = (hdr.value.off as usize, hdr.value.off as usize + vl as usize); if ve > plen || (fl & 4) != 0 || (IS_RESP && (code < 200 || code == 204)) { return None; } (fl, cl_val) = (fl | 4, parse_cl_fast(&pre[vo..ve], g.max_content_length)?); } }
