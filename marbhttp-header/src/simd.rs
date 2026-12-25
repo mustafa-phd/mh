@@ -750,7 +750,17 @@ def_items! {
             } ensure!(cnt < hcap, Error::TooManyHeaders); let ns = pos;
             // SAFETY: caller guarantees target features required by `S` are available; `cnt < hcap`.
             unsafe {
-                let (cp, vf) = if RESUME && hp == 2 { (ha, hs) } else { match S::scan_name(buf, if RESUME && hp == 1 { hs } else { pos }) { SwarNameScan::Colon(c) if c > ns => (c, 0), SwarNameScan::Eof => inc!(ns, 1, tot, 0), _ => return Err(Error::Invalid) } };
+                let (cp, vf) = if RESUME && hp == 2 { (ha, hs) } else {
+                    let nstart = if RESUME && hp == 1 { hs } else { pos };
+                    match S::scan_name(buf, nstart) {
+                        SwarNameScan::Colon(c) if c > ns => (c, 0),
+                        SwarNameScan::Eof => {
+                            if RESUME && FUSED && (flags & crate::span::CUR_US) == 0 && find_byte_fast(buf, nstart, b'_').is_some() { flags |= crate::span::CUR_US; }
+                            inc!(ns, 1, tot, 0);
+                        }
+                        _ => return Err(Error::Invalid),
+                    }
+                };
                 if RESUME && FUSED && (flags & crate::span::CUR_US) == 0 && find_byte_fast(&buf[..cp], ns, b'_').is_some() { flags |= crate::span::CUR_US; }
                 hp = 0; let vsc = if RESUME { vf.max(cp + 1) } else { cp + 1 }; if vsc >= tot { inc!(ns, 2, tot, cp); }
                 let (eol, cr) = match S::scan_value(buf, vsc) { SwarValueScan::Eol(e, c) => (e, c), SwarValueScan::Invalid => return Err(Error::Invalid), SwarValueScan::Eof => inc!(ns, 2, tot, cp) };
