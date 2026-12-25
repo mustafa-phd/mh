@@ -1,13 +1,8 @@
 //! PING-RTT BDP auto-tuning and RFC 9113 §6.9.2 overflow-safe receive-window scaling.
 
-use marbhttp_header_secure::binary_http::write_atomic;
-use marbhttp_header_secure::ByteSink;
-
-use crate::error::H2Error;
-use crate::frame::{encode_frame, encode_settings, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE};
-use crate::sched::StreamTable;
-
 compact_items! {
+    use crate::{error::H2Error, frame::{encode_frame, encode_settings, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE}, sched::StreamTable};
+    use marbhttp_header_secure::{binary_http::write_atomic, ByteSink};
     #[derive(Clone, Copy, Debug, Default)] pub(crate) struct BdpState { ping_sent_us: u64, ping_opaque: [u8; 8], ping_in_flight: bool, bytes_since_ping: u64, last_rtt_us: Option<u64> }
     impl BdpState {
         #[inline] pub(crate) fn start_ping(&mut self, now_us: u64, opaque: [u8; 8]) { (self.ping_sent_us, self.ping_opaque, self.ping_in_flight, self.bytes_since_ping) = (now_us, opaque, true, 0); }
