@@ -106,6 +106,18 @@ compact_items! {
         for i in 0..16 { let b = c[i]; r[i] = b.wrapping_sub(b'0').saturating_sub(10).min((b | 0x20).wrapping_sub(b'a').saturating_sub(5)); }
         r
     }
+    #[inline(always)] fn ipv6_masks_valid(n: usize, col: u64, bad: u64) -> bool {
+        if !(2..=39).contains(&n) { return false; }
+        let mask = (1u64 << n) - 1;
+        if (bad & mask) != 0 { return false; }
+        let (c, last) = (col & mask, 1u64 << (n - 1));
+        let dc = c & (c >> 1);
+        if (c & (c >> 1) & (c >> 2)) != 0 || (dc & dc.wrapping_sub(1)) != 0 || ((c & 1) != 0 && (c & 2) == 0) || ((c & last) != 0 && (c & (last >> 1)) == 0) { return false; }
+        let (h, h1) = ((!c) & mask, ((!c) & mask) & (((!c) & mask) >> 1));
+        if (h1 & (h1 >> 2) & (h >> 4)) != 0 { return false; }
+        let g = (h & !(h << 1)).count_ones();
+        if dc != 0 { g < 8 } else { g == 8 }
+    }
     #[inline(always)] fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
         let (len, mut off, mut shift, mut rb, mut col, mut bad) = (v.len(), s_off, 0u32, 0u64, 0u64, 0u64);
         while shift < 48 && off + 16 <= len {
@@ -123,22 +135,10 @@ compact_items! {
         }
         if rb == 0 { return None; }
         let n = rb.trailing_zeros() as usize;
-        if !(2..=39).contains(&n) { return None; }
-        let mask = (1u64 << n) - 1;
-        if (bad & mask) != 0 { return None; }
-        let (c, last) = (col & mask, 1u64 << (n - 1));
-        let dc = c & (c >> 1);
-        if (c & (c >> 1) & (c >> 2)) != 0 || (dc & dc.wrapping_sub(1)) != 0 || ((c & 1) != 0 && (c & 2) == 0) || ((c & last) != 0 && (c & (last >> 1)) == 0) { return None; }
-        let h = (!c) & mask;
-        let h1 = h & (h >> 1);
-        if (h1 & (h1 >> 2) & (h >> 4)) != 0 { return None; }
-        let g = (h & !(h << 1)).count_ones();
-        (if dc != 0 { g < 8 } else { g == 8 }).then_some(s_off + n)
+        ipv6_masks_valid(n, col, bad).then_some(s_off + n)
     }
-    /// Validates an unbracketed RFC 3986 IPv6 address literal (including embedded IPv4).
-    #[inline] pub(crate) fn is_bare_ipv6(s: &[u8]) -> bool {
+    #[cold] #[inline(never)] fn is_bare_ipv6_slow(s: &[u8]) -> bool {
         let len = s.len();
-        if !(2..=45).contains(&len) { return false; }
         let (mut i, mut groups, mut seen_dc) = (0usize, 0u8, false);
         if s[0] == b':' { if s[1] != b':' { return false; } (seen_dc, i) = (true, 2); if i == len { return true; } }
         while i < len {
@@ -157,6 +157,26 @@ compact_items! {
             }
         }
         if seen_dc { groups < 8 } else { groups == 8 }
+    }
+    /// Validates an unbracketed RFC 3986 IPv6 address literal (including embedded IPv4).
+    #[inline] pub(crate) fn is_bare_ipv6(s: &[u8]) -> bool {
+        let len = s.len();
+        if !(2..=45).contains(&len) { return false; }
+        if len <= 39 {
+            let (mut off, mut shift, mut col, mut bad) = (0usize, 0u32, 0u64, 0u64);
+            while off + 16 <= len {
+                let ch = chunk16(s, off);
+                col |= (byte_mask_16(ch, b':') as u64) << shift; bad |= (nonzero_mask_16(bad_ipv6_char(ch)) as u64) << shift;
+                off += 16; shift += 16;
+            }
+            for (i, &b) in s[off..].iter().enumerate() {
+                let bit = 1u64 << (shift as usize + i);
+                if b == b':' { col |= bit; } else if HEX_LUT[b as usize] == 0xFF { bad |= bit; }
+            }
+            if bad == 0 { return ipv6_masks_valid(len, col, 0); }
+            if !s.contains(&b'.') { return false; }
+        }
+        is_bare_ipv6_slow(s)
     }
     #[cold] #[inline(never)] fn parse_ipv6_slow(v: &[u8], start: usize) -> Option<usize> {
         let (s_off, max_end) = (start + 1, v.len().min(start + 47));
@@ -644,12 +664,25 @@ compact_items! {
     impl<'a> Iterator for QueryIter<'a> {
         type Item = (&'a [u8], &'a [u8]);
         #[inline] fn next(&mut self) -> Option<Self::Item> {
-            while !self.rest.is_empty() {
-                let (seg, next) = match self.rest.iter().position(|&b| b == b'&') { Some(i) => (&self.rest[..i], &self.rest[i + 1..]), None => (self.rest, b"".as_slice()) };
-                self.rest = next;
-                if !seg.is_empty() { return Some(match seg.iter().position(|&b| b == b'=') { Some(eq) => (&seg[..eq], &seg[eq + 1..]), None => (seg, b"".as_slice()) }); }
+            let (s, mut i, len) = (self.rest, 0usize, self.rest.len());
+            while i < len && s[i] == b'&' { i += 1; }
+            if i == len { self.rest = b""; return None; }
+            let (start, mut eq) = (i, None);
+            while i + 8 <= len {
+                let w = read_le_u64(s, i);
+                let amp = _swar::word_has_mask(w, b'&');
+                if eq.is_none() { let eqm = _swar::word_has_mask(w, b'='); if eqm != 0 && (amp == 0 || eqm.trailing_zeros() < amp.trailing_zeros()) { eq = Some(i + (eqm.trailing_zeros() >> 3) as usize); } }
+                if amp != 0 { let end = i + (amp.trailing_zeros() >> 3) as usize; self.rest = &s[end + 1..]; return Some(match eq { Some(e) => (&s[start..e], &s[e + 1..end]), None => (&s[start..end], b"") }); }
+                i += 8;
             }
-            None
+            while i < len {
+                let b = s[i];
+                if b == b'&' { self.rest = &s[i + 1..]; return Some(match eq { Some(e) => (&s[start..e], &s[e + 1..i]), None => (&s[start..i], b"") }); }
+                if b == b'=' && eq.is_none() { eq = Some(i); }
+                i += 1;
+            }
+            self.rest = b"";
+            Some(match eq { Some(e) => (&s[start..e], &s[e + 1..len]), None => (&s[start..len], b"") })
         }
     }
     impl core::iter::FusedIterator for QueryIter<'_> {}
@@ -778,15 +811,16 @@ compact_items! {
         let mut out = Vec::new();
         match percent_decode(input, &mut out)? { Decoded::Borrowed(s) => Ok(Cow::Borrowed(s)), Decoded::Written(_) => Ok(Cow::Owned(out)) }
     }
-    #[inline(always)] fn path_is_clean_swar(path: &[u8]) -> Result<bool, UriNormalizeError> {
-        if path.is_empty() { return Ok(true); }
+    #[inline(always)] fn find_dirty_path_swar(path: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
+        if path.is_empty() { return Ok(None); }
         bail_if!(path[0] == 0, UriNormalizeError::EmbeddedNul);
-        if path[0] == b'.' || scan_path_swar::<true>(path, false)?.is_some() { return Ok(false); }
+        if path[0] == b'.' && is_dot_segment_at(path, 0) { return Ok(Some(0)); }
+        if let Some(dirty) = scan_path_swar::<true>(path, false)? { return Ok(Some(dirty)); }
         if path.len() >= MAX_NORMALIZE_DEPTH * 2 - 1 {
             let segs = path.iter().filter(|&&b| b == b'/').count() + usize::from(path[0] != b'/') - usize::from(path[path.len() - 1] == b'/');
             bail_if!(segs > MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
         }
-        Ok(true)
+        Ok(None)
     }
     #[inline(always)] fn next_decoded_byte(path: &[u8], i: &mut usize) -> Result<Option<u8>, UriNormalizeError> {
         let Some(&b) = path.get(*i) else { return Ok(None) };
@@ -810,15 +844,29 @@ compact_items! {
         if *depth > 0 { out.try_push(b'/')?; }
         *depth += 1; Ok(true)
     }
-    #[inline(always)] fn normalize_path_slow_buf<const CAP: usize, S: ByteSink + ?Sized>(path: &[u8], out: &mut S) -> Result<Option<usize>, UriNormalizeError> {
+    #[inline(always)] fn normalize_path_slow_buf<const CAP: usize, S: ByteSink + ?Sized>(path: &[u8], dirty: usize, out: &mut S) -> Result<Option<usize>, UriNormalizeError> {
         let (start, mut overflow) = (out.len(), false);
         let res = write_atomic(out, |o| {
-            let mut i = 0usize;
-            let Some(first) = next_decoded_byte(path, &mut i)? else { return Ok(()) };
-            let leading_slash = first == b'/';
-            if leading_slash { o.try_push(b'/')?; }
-            let (mut seg_starts, mut depth, mut trailing_slash) = ([0usize; CAP], 0usize, leading_slash);
-            let mut cur = if leading_slash { next_decoded_byte(path, &mut i)? } else { Some(first) };
+            let (mut seg_starts, mut depth) = ([0usize; CAP], 0usize);
+            let (mut i, mut trailing_slash, mut cur) = if let Some(last_sl) = path[..dirty].iter().rposition(|&b| b == b'/') {
+                if last_sl == 0 { o.try_push(b'/')?; let mut idx = 1usize; let c = next_decoded_byte(path, &mut idx)?; (idx, true, c) }
+                else {
+                    (seg_starts[0], depth) = (start + usize::from(path[0] == b'/'), 1);
+                    let mut p = 1usize;
+                    while p + 16 <= last_sl {
+                        let mut m = byte_mask_16(chunk16(path, p), b'/');
+                        while m != 0 { if depth >= CAP { bail_if!(CAP >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); overflow = true; return Ok(()); } (seg_starts[depth], depth, m) = (start + p + m.trailing_zeros() as usize, depth + 1, m & (m - 1)); }
+                        p += 16;
+                    }
+                    while p < last_sl { if path[p] == b'/' { if depth >= CAP { bail_if!(CAP >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); overflow = true; return Ok(()); } (seg_starts[depth], depth) = (start + p, depth + 1); } p += 1; }
+                    o.try_extend_from_slice(&path[..last_sl])?;
+                    let mut idx = last_sl + 1; let c = next_decoded_byte(path, &mut idx)?; (idx, true, c)
+                }
+            } else {
+                let mut idx = 0usize; let Some(first) = next_decoded_byte(path, &mut idx)? else { return Ok(()) };
+                let leading_slash = first == b'/'; if leading_slash { o.try_push(b'/')?; }
+                let c = if leading_slash { next_decoded_byte(path, &mut idx)? } else { Some(first) }; (idx, leading_slash, c)
+            };
             while let Some(b) = cur {
                 if b == b'/' { (trailing_slash, cur) = (true, next_decoded_byte(path, &mut i)?); continue; }
                 let prefix: &[u8] = if b == b'.' {
@@ -855,18 +903,18 @@ compact_items! {
         if overflow { out.truncate(start); return Ok(None); }
         res.map(Some)
     }
-    #[cold] #[inline(never)] fn normalize_path_slow_deep<S: ByteSink + ?Sized>(path: &[u8], out: &mut S) -> Result<usize, UriNormalizeError> { Ok(normalize_path_slow_buf::<MAX_NORMALIZE_DEPTH, S>(path, out)?.unwrap_or(0)) }
-    #[cold] #[inline(never)] fn normalize_path_slow<S: ByteSink + ?Sized>(path: &[u8], out: &mut S) -> Result<usize, UriNormalizeError> {
+    #[cold] #[inline(never)] fn normalize_path_slow_deep<S: ByteSink + ?Sized>(path: &[u8], dirty: usize, out: &mut S) -> Result<usize, UriNormalizeError> { Ok(normalize_path_slow_buf::<MAX_NORMALIZE_DEPTH, S>(path, dirty, out)?.unwrap_or(0)) }
+    #[cold] #[inline(never)] fn normalize_path_slow<S: ByteSink + ?Sized>(path: &[u8], dirty: usize, out: &mut S) -> Result<usize, UriNormalizeError> {
         out.reserve(path.len());
-        match normalize_path_slow_buf::<16, S>(path, out)? { Some(n) => Ok(n), None => normalize_path_slow_deep(path, out) }
+        match normalize_path_slow_buf::<16, S>(path, dirty, out)? { Some(n) => Ok(n), None => normalize_path_slow_deep(path, dirty, out) }
     }
     /// Normalizes an RFC 3986 URI path with percent-decoding and §5.2.4 dot-segment resolution.
     #[inline] pub fn normalize_path<'a, S: ByteSink + ?Sized>(path: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> {
-        if path_is_clean_swar(path)? { Ok(Decoded::Borrowed(path)) } else { Ok(Decoded::Written(normalize_path_slow(path, out)?)) }
+        match find_dirty_path_swar(path)? { None => Ok(Decoded::Borrowed(path)), Some(dirty) => Ok(Decoded::Written(normalize_path_slow(path, dirty, out)?)) }
     }
     /// Slow-path path normalization directly into a caller-supplied stack slice `buf`.
     #[doc(hidden)] #[inline] pub fn _normalize_path_slice_slow<'a>(path: &[u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> {
-        let mut sink = SliceSink::new(buf); normalize_path_slow(path, &mut sink)?; Ok(sink.into_written())
+        let mut sink = SliceSink::new(buf); normalize_path_slow(path, 0, &mut sink)?; Ok(sink.into_written())
     }
     /// Normalizes an RFC 3986 URI path into a caller-supplied stack slice `buf`, returning `path` zero-copy on the fast path.
     #[inline] pub fn normalize_path_slice<'a>(path: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> {
