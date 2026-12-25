@@ -651,10 +651,10 @@ pub mod uri {
     use marbhttp_header_secure::{SecureError, SliceSink, Span};
     crate::def_items! {
         #[cold] #[inline(never)] fn parse_target_slow(buf: &[u8], span: Span, br: bool) -> Result<ParsedTarget, SecureError> { marbhttp_header_secure::uri::parse_target_with_browser(buf, span, br) }
-        #[cold] #[inline(never)] fn parse_target_non_origin_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
+        #[inline(always)] fn parse_target_non_origin_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
             #[cfg(target_arch = "x86_64")] if let Some(t) = crate::simd::parse_target_abs_sse2(bytes, 0) { return Ok(t); }
             let len = u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)?;
-            marbhttp_header_secure::uri::parse_target_with_browser(bytes, Span { off: 0, len }, false)
+            parse_target_slow(bytes, Span { off: 0, len }, false)
         }
         #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_origin_fast(ps: &[u8], off: u32) -> Option<ParsedTarget> {
             let pq = if ps.len() == 1 { Some(PathAndQuery { path: Span { off, len: 1 }, query: None }) } else if ps[1] == b'/' { None } else { crate::simd::scan_pq_sse2(ps, off) };
@@ -667,7 +667,7 @@ pub mod uri {
             parse_target_slow(buf, span, allow_browser_target)
         }
         #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."] #[inline] pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> { parse_target_with_browser(buf, span, false) }
-        #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."] #[inline] pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
+        #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."] #[inline(always)] pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
             if !bytes.is_empty() && bytes[0] == b'/' {
                 #[cfg(target_arch = "x86_64")] if let Some(t) = parse_origin_fast(bytes, 0) { return Ok(t); }
                 let len = u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)?;

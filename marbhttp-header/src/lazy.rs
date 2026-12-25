@@ -18,8 +18,8 @@ def_items! {
     #[cold] #[inline(never)] fn parse_head_err(e: Error, over: bool) -> Error { if matches!(e, Error::Incomplete) && over { Error::Invalid } else { e } }
     #[doc = "Parses the HTTP/1.x request line and locates the terminating blank line without eagerly parsing headers."] #[inline(always)] pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
         let head = &buf[..buf.len().min(crate::simd::MAX_TOTAL)];
-        let (method, path, version, hs, end) = match crate::simd::parse_lazy_head(head) { Ok(v) => v, Err(e) => return Err(parse_head_err(e, buf.len() > crate::simd::MAX_TOTAL)) };
-        Ok((LazyHead { method, path, version, headers_start: hs as u32, headers_end: end as u32 }, end + 1 + usize::from(end + 1 < head.len() && head[end] == b'\r')))
+        let (method, path, version, hs, end, consumed) = match crate::simd::parse_lazy_head(head) { Ok(v) => v, Err(e) => return Err(parse_head_err(e, buf.len() > crate::simd::MAX_TOTAL)) };
+        Ok((LazyHead { method, path, version, headers_start: hs as u32, headers_end: end as u32 }, consumed))
     }
     #[doc = "Returns `true` if the raw header block contains an obsolete folded (`obs-fold`) line or invalid bounds."] pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool { crate::simd::has_folded_line_simd(buf, head.headers_start as usize, head.headers_end as usize) }
     #[doc = "Finds the first header matching `name` (ASCII case-insensitive) without validating other headers."] #[inline(always)] pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
