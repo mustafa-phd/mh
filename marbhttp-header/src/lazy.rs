@@ -25,8 +25,7 @@ def_items! {
     #[doc = "Finds the first header matching `name` (ASCII case-insensitive) without validating other headers."] #[inline(always)] pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         if hs >= he || he > buf.len() { return None; }
-        if let Some((sp, _)) = crate::simd::first_line_match_fast::<true>(buf, hs, he, name) { return Some(sp); }
-        crate::simd::get_header_slow::<true>(buf, hs, he, name).map(|(sp, _)| sp)
+        crate::simd::first_line_match_fast::<true>(buf, hs, he, name).or_else(|| crate::simd::get_header_slow::<true>(buf, hs, he, name)).map(|(sp, _)| sp)
     }
     #[doc = "Validates every header in the block with SIMD/SWAR syntax checks and returns the first match for `name`."] pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Option<Span>, Error> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
