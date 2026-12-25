@@ -330,29 +330,24 @@ compact_items! {
     #[cold] #[inline(never)] fn scan_short_trailer_line<const CHECK_CTL: bool>(lim: &[u8], max_name: usize) -> Option<(usize, usize)> {
         let eol = if CHECK_CTL { scan_trl_val_ctl_inner(lim) } else { scan_bytes_swar::<false>(lim) }; if eol == usize::MAX { return None; }
         let c = find_colon_swar(&lim[..eol.min(max_name.saturating_add(1))]); (c < eol).then_some((c, eol)) }
-    #[inline(always)] fn scan_eol_rest<const CHECK_CTL: bool>(rest: &[u8]) -> usize {
-        let (mut base, (c32, r32)) = (0usize, rest.as_chunks::<32>()); for c in c32 { let m = mask_eol32::<CHECK_CTL>(c); if m != 0 { return base + m.trailing_zeros() as usize; } base += 32; }
-        let (c16, r16) = r32.as_chunks::<16>(); if let Some(c) = c16.first() { let m = if CHECK_CTL { mask16(c, |b| (b < 0x20) | (b == 0x7F)) } else { mask16(c, |b| (b == b'\r') | (b == b'\n')) }; if m != 0 { return base + m.trailing_zeros() as usize; } base += 16; }
-        let (c8, r8) = r16.as_chunks::<8>(); if let Some(c) = c8.first() { let w = u64::from_le_bytes(*c); let m = if CHECK_CTL { swar_val_ctl(w) } else { w.wrapping_sub(SWAR_LT_0E) & !w & SWAR_HI }; if m != 0 { let idx = base + (m.trailing_zeros() >> 3) as usize; return if !CHECK_CTL || (rest[idx] == b'\r' || rest[idx] == b'\n') { idx } else { usize::MAX }; } base += 8; }
-        for &b in r8 { if b == b'\r' || b == b'\n' { return base; } else if CHECK_CTL && (b < 0x20 || b == 0x7F) { return usize::MAX; } base += 1; } usize::MAX }
+    #[inline(always)] fn scan_eol_tail<const CHECK_CTL: bool>(lim: &[u8], mut base: usize) -> usize {
+        while base + 32 <= lim.len() { let m = mask_eol32::<CHECK_CTL>(lim[base..].first_chunk::<32>().unwrap()); if m != 0 { return base + m.trailing_zeros() as usize; } base += 32; }
+        if base < lim.len() { let m = mask_eol32::<CHECK_CTL>(lim.last_chunk::<32>().unwrap()); if m != 0 { return lim.len() - 32 + m.trailing_zeros() as usize; } } usize::MAX }
     #[inline(always)] fn tchar_bad4(c: &[u8; 4]) -> u8 { (TCHAR_BAD[c[0] as usize] | TCHAR_BAD[c[1] as usize]) | (TCHAR_BAD[c[2] as usize] | TCHAR_BAD[c[3] as usize]) }
-    #[inline(always)] fn is_common_hdr_byte(b: u8) -> bool { ((b | 0x20).wrapping_sub(b'a') <= 25) | (b.wrapping_sub(b'0') <= 9) | (b == b'-') }
+    #[inline(always)] fn is_common_hdr_byte(b: u8) -> bool { (((b | 0x20).wrapping_add(31) as i8) < -102i8) | ((b.wrapping_add(80) as i8) < -118i8) | (b == b'-') }
     #[inline(always)] fn name_tchar_no_us(name: &[u8]) -> bool { if let (Some(a), Some(b)) = (name.first_chunk::<8>(), name.last_chunk::<8>()) && name.len() <= 16 { let ab = [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]; if mask16(&ab, |c| !is_common_hdr_byte(c)) == 0 { return true; } } name_tchar_no_us_slow(name) }
     #[cold] #[inline(never)] fn name_tchar_no_us_slow(name: &[u8]) -> bool { if name.len() <= 7 && let (Some(a), Some(b)) = (name.first_chunk::<4>(), name.last_chunk::<4>()) { return (tchar_bad4(a) | tchar_bad4(b)) == 0; } let mut bad = 0u8; for &b in name { bad |= TCHAR_BAD[b as usize]; } bad == 0 }
     #[cold] #[inline(never)] fn trim_ows_cold(s: &[u8]) -> &[u8] { trim_ows(s) }
     #[inline(always)] fn trim_ows_fast(mut s: &[u8]) -> &[u8] { if let Some((&b' ', r)) = s.split_first() { s = r; }
         if let (Some(&f), Some(&l)) = (s.first(), s.last()) && ((f == b' ') | (f == b'\t') | (l == b' ') | (l == b'\t')) { trim_ows_cold(s) } else { s } }
-    #[inline(always)] fn mask_eol32<const CHECK_CTL: bool>(c: &[u8; 32]) -> u32 { if CHECK_CTL { mask32(c, |b| (b < 0x20) | (b == 0x7F)) } else { mask32(c, |b| (b == b'\r') | (b == b'\n')) } }
+    #[inline(always)] fn mask_eol32<const CHECK_CTL: bool>(c: &[u8; 32]) -> u32 { if CHECK_CTL { mask32(c, |b| (b.wrapping_add(1) as i8) < 0x21i8) } else { mask32(c, |b| (b == b'\r') | (b == b'\n')) } }
     #[doc(hidden)] #[inline(always)] pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize, max_name: usize, strict_crlf: bool) -> Option<(usize, usize, usize)> {
         let lim = if rem.len() <= max_line { rem } else { &rem[..max_line + 1] };
-        let (col, eol) = if let Some((c64, rest64)) = lim.split_first_chunk::<64>() {
-            let (c0, r) = c64.split_first_chunk::<32>().unwrap(); let c1 = r.first_chunk::<32>().unwrap();
-            let (m0, m1, m_col) = (mask_eol32::<CHECK_CTL>(c0), mask_eol32::<CHECK_CTL>(c1), mask32(c0, |b| b == b':'));
-            let m64 = (m0 as u64) | ((m1 as u64) << 32); let eol = if m64 != 0 { m64.trailing_zeros() as usize } else { let rel = scan_eol_rest::<CHECK_CTL>(rest64); if rel == usize::MAX { return None; } 64 + rel };
-            let col = if m_col != 0 { let c = m_col.trailing_zeros() as usize; if c < eol { c } else { return None; } } else if eol > 32 { let c = 32 + find_colon_swar(&lim[32..eol.min(max_name.saturating_add(1))]); if c >= eol { return None; } c } else { return None; }; (col, eol)
-        } else if let Some((c0, rest)) = lim.split_first_chunk::<32>() {
-            let (m_eol, m_col) = (mask_eol32::<CHECK_CTL>(c0), mask32(c0, |b| b == b':'));
-            let eol = if m_eol != 0 { m_eol.trailing_zeros() as usize } else { let rel = scan_eol_rest::<CHECK_CTL>(rest); if rel == usize::MAX { return None; } 32 + rel };
+        let (col, eol) = if let Some(c0) = lim.first_chunk::<32>() {
+            let (m0, m_col) = (mask_eol32::<CHECK_CTL>(c0), mask32(c0, |b| b == b':'));
+            let eol = if m0 != 0 { m0.trailing_zeros() as usize }
+                else if let Some(c1) = lim[32..].first_chunk::<32>() { let m1 = mask_eol32::<CHECK_CTL>(c1); if m1 != 0 { 32 + m1.trailing_zeros() as usize } else { let p = scan_eol_tail::<CHECK_CTL>(lim, 64); if p == usize::MAX { return None; } p } }
+                else { let m1 = mask_eol32::<CHECK_CTL>(lim.last_chunk::<32>().unwrap()); if m1 == 0 { return None; } lim.len() - 32 + m1.trailing_zeros() as usize };
             let col = if m_col != 0 { let c = m_col.trailing_zeros() as usize; if c < eol { c } else { return None; } } else if eol > 32 { let c = 32 + find_colon_swar(&lim[32..eol.min(max_name.saturating_add(1))]); if c >= eol { return None; } c } else { return None; }; (col, eol)
         } else { scan_short_trailer_line::<CHECK_CTL>(lim, max_name)? };
         if eol > max_line || col == 0 || col > max_name { return None; }
@@ -441,21 +436,22 @@ compact_items! {
             } self.scan_ext(s, me, st) } }
     #[cold] #[inline(never)] fn parse_chunk_size_slow_ext(s: &[u8], me: usize, st: bool) -> R<(u64, &[u8], usize)> { let mut sc = SizeScanState::new(); let (sz, rest) = sc.scan(s, me, st)?; Ok((sz, rest, sc.ext_bytes)) }
     #[inline(always)] fn parse_chunk_hdr_fast(s: &[u8], eff_me: usize) -> Option<(usize, usize, usize, usize)> {
-        let &[b0, b1, b2, ref rest @ ..] = s else { return None }; let d0 = HEX_LUT[b0 as usize]; if d0 == 0 || d0 == 0xFF { return None; }
-        if u16::from_le_bytes([b1, b2]) == CRLF_U16 { return Some((d0 as usize, 3, 1, 0)); }
-        let d1 = HEX_LUT[b1 as usize];
+        let w = u64::from_le_bytes(*s.first_chunk::<8>()?);
+        let d0 = HEX_LUT[(w as u8) as usize]; if d0 == 0 || d0 == 0xFF { return None; }
+        if (w >> 8) as u16 == CRLF_U16 { return Some((d0 as usize, 3, 1, 0)); }
+        let d1 = HEX_LUT[((w >> 8) as u8) as usize];
         let (sz, n) = if d1 == 0xFF { (d0 as usize, 1usize) } else {
-            let &[b3, ref r2 @ ..] = rest else { return None }; let v1 = ((d0 as usize) << 4) | d1 as usize;
-            if u16::from_le_bytes([b2, b3]) == CRLF_U16 { return Some((v1, 4, 2, 0)); }
-            let d2 = HEX_LUT[b2 as usize];
+            let v1 = ((d0 as usize) << 4) | d1 as usize;
+            if (w >> 16) as u16 == CRLF_U16 { return Some((v1, 4, 2, 0)); }
+            let d2 = HEX_LUT[((w >> 16) as u8) as usize];
             if d2 == 0xFF { (v1, 2) } else {
-                let &[b4, ref r3 @ ..] = r2 else { return None }; let v2 = (v1 << 4) | d2 as usize;
-                if u16::from_le_bytes([b3, b4]) == CRLF_U16 { return Some((v2, 5, 3, 0)); }
-                let d3 = HEX_LUT[b3 as usize];
+                let v2 = (v1 << 4) | d2 as usize;
+                if (w >> 24) as u16 == CRLF_U16 { return Some((v2, 5, 3, 0)); }
+                let d3 = HEX_LUT[((w >> 24) as u8) as usize];
                 if d3 == 0xFF { (v2, 3) } else {
-                    let &[b5, ..] = r3 else { return None }; let v3 = (v2 << 4) | d3 as usize;
-                    if u16::from_le_bytes([b4, b5]) == CRLF_U16 { return Some((v3, 6, 4, 0)); } (v3, 4) } } };
-        if eff_me >= 2 && s.get(n) == Some(&b';') { scan_simple_ext_end(s, n + 1, s.len().min(n.saturating_add(eff_me))).map(|p| (sz, p + 2, n, p - n)) } else { None }
+                    let v3 = (v2 << 4) | d3 as usize;
+                    if (w >> 32) as u16 == CRLF_U16 { return Some((v3, 6, 4, 0)); } (v3, 4) } } };
+        if eff_me >= 2 && ((w >> (n * 8)) as u8) == b';' { scan_simple_ext_end(s, n + 1, s.len().min(n.saturating_add(eff_me))).map(|p| (sz, p + 2, n, p - n)) } else { None }
     }
     #[inline(always)] fn is_zero_chunk_end(s: &[u8]) -> bool { let [b'0', b1, b2, b3, b4, ..] = *s else { return false }; u32::from_le_bytes([b1, b2, b3, b4]) == CRLF2_U32 }
     #[inline(always)] fn is_crlf_zero_end(s: &[u8]) -> bool { let Some(t) = s.first_chunk::<7>() else { return false }; u32::from_le_bytes([t[0], t[1], t[2], t[3]]) == u32::from_le_bytes(*b"\r\n0\r") && u32::from_le_bytes([t[3], t[4], t[5], t[6]]) == CRLF2_U32 }
@@ -503,25 +499,28 @@ compact_items! {
         if no_limit {
             while let Some((sz_raw, hdr, n_hex_raw, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext_total)) {
                 let (n_hex, sz) = (n_hex_raw & 7, sz_raw & 0xFFFF); let (end, step_cur) = (hdr + sz, hdr + sz + 2);
-                if step_cur > rem.len() || u16::from_le_bytes([rem[end], rem[end + 1]]) != CRLF_U16 { break; }
+                if step_cur > rem.len() || !starts_with_crlf(&rem[end..]) { break; }
                 if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) { return Err(E::from(BE::OverheadTooLarge)); }
                 rem_ext_total -= ext_used; let (u_hdr, step) = (n_hex + 2, n_hex + sz + 4);
                 if (1..=4).contains(&n_hex) && sz >= 4 && (!CHK || (sz >= 16 && (mb - rem_max) >= (((buf.len() - rem.len()) as u64) >> 2))) && let Some(h8) = rem.first_chunk::<8>() {
                     let h = (u64::from_le_bytes(*h8) & ((1u64 << (n_hex * 8)) - 1)) | ((CRLF_U16 as u64) << (n_hex * 8));
                     let (cmask, ch) = (u64::MAX >> ((6 - u_hdr) * 8), (CRLF_U16 as u64) | (h << 16));
-                    if CHK { rem_max -= sz as u64; } on_data(&rem[hdr..end]); rem = &rem[end..]; let (p0, step8) = (u_hdr + 2, step * 8);
+                    if CHK { rem_max -= sz as u64; } on_data(&rem[hdr..end]); rem = &rem[end..];
+                    let (p0, step4, step8, o1, o2, o3) = (u_hdr + 2, step * 4, step * 8, step, step * 2, step * 3);
                     while rem.len() >= step8 + 2 {
-                        let s0 = &rem[..step8]; let (o1, o2, o3, o4, o5, o6, o7) = (step, step * 2, step * 3, step * 4, step * 5, step * 6, step * 7);
-                        let x = ((hdr_xor(s0, 0, ch) | hdr_xor(s0, o1, ch)) | (hdr_xor(s0, o2, ch) | hdr_xor(s0, o3, ch))) | ((hdr_xor(s0, o4, ch) | hdr_xor(s0, o5, ch)) | (hdr_xor(s0, o6, ch) | hdr_xor(s0, o7, ch)));
-                        if (x & cmask) != 0 { break; }
+                        let (s0, s1) = rem[..step8].split_at(step4);
+                        let x0 = (hdr_xor(s0, 0, ch) | hdr_xor(s0, o1, ch)) | (hdr_xor(s0, o2, ch) | hdr_xor(s0, o3, ch));
+                        let x1 = (hdr_xor(s1, 0, ch) | hdr_xor(s1, o1, ch)) | (hdr_xor(s1, o2, ch) | hdr_xor(s1, o3, ch));
+                        if ((x0 | x1) & cmask) != 0 { break; }
                         if CHK { rem_max -= (sz as u64) * 8; }
-                        on_data(&s0[p0..o1]); on_data(&s0[o1 + p0..o2]); on_data(&s0[o2 + p0..o3]); on_data(&s0[o3 + p0..o4]); on_data(&s0[o4 + p0..o5]); on_data(&s0[o5 + p0..o6]); on_data(&s0[o6 + p0..o7]); on_data(&s0[o7 + p0..step8]); rem = &rem[step8..];
+                        on_data(&s0[p0..o1]); on_data(&s0[o1 + p0..o2]); on_data(&s0[o2 + p0..o3]); on_data(&s0[o3 + p0..step4]);
+                        on_data(&s1[p0..o1]); on_data(&s1[o1 + p0..o2]); on_data(&s1[o2 + p0..o3]); on_data(&s1[o3 + p0..step4]); rem = &rem[step8..];
                     }
-                    let step4 = step * 4; if rem.len() >= step4 + 2 { let s0 = &rem[..step4]; let (o1, o2, o3) = (step, step * 2, step * 3); if (((hdr_xor(s0, 0, ch) | hdr_xor(s0, o1, ch)) | (hdr_xor(s0, o2, ch) | hdr_xor(s0, o3, ch))) & cmask) == 0 { if CHK { rem_max -= (sz as u64) * 4; } on_data(&s0[p0..o1]); on_data(&s0[o1 + p0..o2]); on_data(&s0[o2 + p0..o3]); on_data(&s0[o3 + p0..step4]); rem = &rem[step4..]; } }
-                    let step2 = step * 2; if rem.len() >= step2 + 2 { let s0 = &rem[..step2]; if ((hdr_xor(s0, 0, ch) | hdr_xor(s0, step, ch)) & cmask) == 0 { if CHK { rem_max -= (sz as u64) * 2; } on_data(&s0[p0..step]); on_data(&s0[step + p0..step2]); rem = &rem[step2..]; } }
+                    if rem.len() >= step4 + 2 { let s0 = &rem[..step4]; if (((hdr_xor(s0, 0, ch) | hdr_xor(s0, o1, ch)) | (hdr_xor(s0, o2, ch) | hdr_xor(s0, o3, ch))) & cmask) == 0 { if CHK { rem_max -= (sz as u64) * 4; } on_data(&s0[p0..o1]); on_data(&s0[o1 + p0..o2]); on_data(&s0[o2 + p0..o3]); on_data(&s0[o3 + p0..step4]); rem = &rem[step4..]; } }
+                    if rem.len() >= o2 + 2 { let s0 = &rem[..o2]; if ((hdr_xor(s0, 0, ch) | hdr_xor(s0, step, ch)) & cmask) == 0 { if CHK { rem_max -= (sz as u64) * 2; } on_data(&s0[p0..step]); on_data(&s0[step + p0..o2]); rem = &rem[o2..]; } }
                     while rem.len() >= step + 2 { let s0 = &rem[..step]; if (hdr_xor(s0, 0, ch) & cmask) != 0 { break; } else if CHK { rem_max -= sz as u64; } on_data(&s0[p0..step]); rem = &rem[step..]; }
                     if is_crlf_zero_end(rem) { let end = buf.len() - rem.len() + 7; bail_if!(CHK && overhead_exceeded(end as u64, mb - rem_max), E::from(BE::OverheadTooLarge)); return Ok(on_empty(end)); }
-                    if rem.len() >= 5 && rem[..5] == *b"\r\n0\r\n" { return on_trl(buf, buf.len() - rem.len() + 5, mb - rem_max); }
+                    if rem.first_chunk::<5>() == Some(b"\r\n0\r\n") { return on_trl(buf, buf.len() - rem.len() + 5, mb - rem_max); }
                     if starts_with_crlf(rem) { rem = &rem[2..]; } else { match consume_crlf_slow(rem, st) { Ok(next) => rem = next, Err(true) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)), Err(false) => return Err(E::from(BE::MissingChunkTerminator)) } }
                 } else { if CHK { rem_max -= sz as u64; } on_data(&rem[hdr..end]); rem = &rem[step_cur..]; }
             }
@@ -731,13 +730,13 @@ compact_items! {
         #[doc = "Returns `true` when the server should emit `100 Continue` (or reject early) before reading body bytes: `Expect: 100-continue` was signaled, not yet marked sent, and no body bytes have been read or completed."] #[inline(always)] pub fn needs_100_continue(&self) -> bool { (self.flags & (BD_EXPECT_100 | BD_100_SENT)) == BD_EXPECT_100 && !self.is_done() && !self.is_errored() && self.wire_read() == 0 }
         #[doc = "Marks `100 Continue` as emitted (or acknowledged) so [`Self::needs_100_continue`] returns `false`."] #[inline(always)] pub fn mark_100_continue_sent(&mut self) { self.flags |= BD_100_SENT; }
         #[inline(always)] fn step_fixed<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> { match self.core.state { PS::Errored => Err(self.core.latched_error::<P>()), PS::Done => Ok(Step::End { trailers: &[], consumed: 0 }), _ if self.kind() == BD_CLOSE => { let len = buf.len() as u64; if len <= self.core.remaining { (self.core.remaining, self.core.total) = (self.core.remaining - len, self.core.total + len); Ok(if len == 0 { Step::Incomplete { consumed: 0 } } else { Step::Data { data: buf, consumed: buf.len() } }) } else { self.core.remaining = 0; Err(self.core.latch_if_needed::<P>(P::Error::from(BE::BodyTooLarge))) } } _ => { let take = self.core.remaining.min(buf.len() as u64) as usize; if take == 0 { return Ok(if self.core.remaining == 0 { self.core.state = PS::Done; Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } }); } (self.core.remaining, self.core.total) = (self.core.remaining - take as u64, self.core.total + take as u64); if self.core.remaining == 0 { self.core.state = PS::Done; } Ok(Step::Data { data: &buf[..take], consumed: take }) } } }
-        #[cold] #[inline(never)] fn step_slow_cold<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> { self.step_slow(buf) }
-        #[inline(never)] fn step_slow<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> { match self.kind() { BD_CHUNKED => { let res = self.core.step_slow_tx::<false, P, _>(buf, &self.config, |_| {}); self.core.latch_result::<P, _>(res) } BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }), _ => self.step_fixed(buf) } }
+        #[cold] #[inline(never)] fn step_slow_cold<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> { match self.kind() { BD_CHUNKED => { let res = self.core.step_slow_tx::<false, P, _>(buf, &self.config, |_| {}); self.core.latch_result::<P, _>(res) } BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }), _ => self.step_fixed(buf) } }
         #[cfg(feature = "std")] #[inline(always)] pub(crate) fn direct_read_limit(&self) -> usize { match self.core.state { PS::Fixed | PS::Data => usize::try_from(self.core.remaining).unwrap_or(usize::MAX), _ => 0 } }
         #[cfg(feature = "std")] #[inline(always)] pub(crate) fn advance_direct(&mut self, n: usize) { let n64 = n as u64; (self.core.remaining, self.core.total, self.core.read) = (self.core.remaining - n64, self.core.total + n64, self.core.read + n64); if self.core.remaining == 0 { match self.kind() { BD_CL => self.core.state = PS::Done, BD_CHUNKED => self.core.state = PS::DataCrlf, _ => {} } } }
         #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."] #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
             if self.core.state == PS::SizeCached && let Some((data, consumed)) = self.core.step_fast_cached(buf, self.config.max_body()) { return Ok(Step::Data { data, consumed }); }
-            if self.core.state == PS::Fixed && (buf.len() as u64).wrapping_sub(1) < self.core.remaining { let n = buf.len(); (self.core.remaining, self.core.total) = (self.core.remaining - n as u64, self.core.total + n as u64); return Ok(Step::Data { data: buf, consumed: n }); }
+            if self.core.state == PS::Fixed && (buf.len() as u64).wrapping_sub(1) < self.core.remaining { let n = buf.len(); let nr = self.core.remaining - n as u64; (self.core.remaining, self.core.total) = (nr, self.core.total + n as u64); if nr == 0 && self.kind() == BD_CL { self.core.state = PS::Done; } return Ok(Step::Data { data: buf, consumed: n }); }
+            if self.core.state == PS::Done { return Ok(Step::End { trailers: &[], consumed: 0 }); }
             self.step_slow_cold(buf) }
         #[doc = "Advances decoding on `buf`, delivering complete chunked trailer lines incrementally to `on_trailer` with constant memory."] #[inline(always)] pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], on_trailer: F) -> Result<Step<'a>, P::Error> { match self.kind() { BD_CHUNKED => self.core.step_with_trailers(buf, &self.config, on_trailer), BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }), _ => self.step_fixed(buf) } }
         #[doc = "Verifies end-of-stream state on connection EOF (or completes a close-delimited body)."] #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> { match self.kind() { BD_NO_BODY => Ok(()), BD_CHUNKED => self.core.finish_eof::<P>(), BD_CLOSE => { bail_if!(self.core.is_errored(), self.core.latched_error::<P>()); (self.core.remaining, self.core.state) = (0, PS::Done); Ok(()) } _ => { bail_if!(self.core.is_errored(), self.core.latched_error::<P>()); if self.core.remaining == 0 { Ok(()) } else { self.core.remaining = 0; Err(self.core.latch_if_needed::<P>(P::Error::from(BE::Incomplete))) } } } }
