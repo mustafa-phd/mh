@@ -7,8 +7,8 @@ pub use crate::priority::ExtensiblePriority;
 pub use crate::sink::write_atomic;
 
 use crate::{
-    _swar, bad_alnum, bad_val_fast, bail_if, chunk16, compact_items, doc_enum, doc_struct, host_valid, http1_status_prefix, impl_error_display, is_all_vchar_sp, is_connect_2xx, is_ctl_byte, is_no_body_response,
-    parse_content_length, read_le_u64, reject_if_forbidden_underscore, scan_all_16, span_bytes,
+    _swar, bad_val_fast, bail_if, chunk16, compact_items, doc_enum, doc_struct, host_valid, http1_status_prefix, impl_error_display, is_all_vchar_sp, is_connect_2xx, is_no_body_response, is_nonzero16,
+    parse_content_length, read_le_u64, reject_if_forbidden_underscore, scan_all_16, span_bytes, swar_bad_alnum8,
     uri::{bad_pchar, pchar_valid, swar_bad_path_fast4, swar_bad_path_fast8},
     validate_method, value_control_free, write_http1_head, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, PCHAR_LUT, TE_TOKEN_CHARS,
 };
@@ -96,26 +96,23 @@ compact_items! {
             if b == b'_' { has_us = true; } else if !TE_TOKEN_CHARS[b as usize] { name_bad = true; } i += 1;
         } Err(if truncated_large { SecureError::TooLarge } else { SecureError::Parse(ParseError::Invalid) }) }
     #[inline(always)] fn scan_name_colon_simd(s: &[u8], pos: usize, strict_crlf: bool, truncated_large: bool) -> Result<(usize, bool), SecureError> {
-        let mut i = pos; while i + 16 <= s.len() {
-            let bits = u128::from_le_bytes(bad_alnum(chunk16(s, i))); if bits == 0 { i += 16; continue; } let idx = i + ((bits.trailing_zeros() >> 3) as usize);
+        let mut i = pos; while i + 8 <= s.len() {
+            let m = swar_bad_alnum8(read_le_u64(s, i)); if m == 0 { i += 8; continue; } let idx = i + ((m.trailing_zeros() >> 3) as usize);
             if s[idx] == b':' { bail_if!(idx == pos, SecureError::MalformedHeaderName); return Ok((idx, false)); }
             return scan_name_colon_tail(s, pos, idx, strict_crlf, truncated_large);
         } scan_name_colon_tail(s, pos, i, strict_crlf, truncated_large) }
     #[inline(always)] fn scan_val_eol_simd(s: &[u8], mut i: usize, strict_crlf: bool, truncated_large: bool) -> Result<(usize, usize, bool, bool), SecureError> {
-        let mut val_bad = false; while i + 16 <= s.len() {
-            let bits = u128::from_le_bytes(bad_val_fast(chunk16(s, i))); if bits == 0 { i += 16; continue; } let idx = i + ((bits.trailing_zeros() >> 3) as usize);
-            let b = s[idx]; if matches!(b, b'\r' | b'\n') { return check_eol_at(s, idx, strict_crlf).map(|(e, n, cr)| (e, n, cr, val_bad)); }
-            if b != b'\t' && b < 0x80 { val_bad = true; } i = idx + 1;
-        } while i < s.len() {
-            let b = s[i]; if matches!(b, b'\r' | b'\n') { return check_eol_at(s, i, strict_crlf).map(|(e, n, cr)| (e, n, cr, val_bad)); }
-            if is_ctl_byte(b) { val_bad = true; } i += 1;
-        } Err(if truncated_large { SecureError::TooLarge } else { SecureError::Parse(ParseError::Invalid) }) }
+        let mut val_bad = false; loop {
+            while i + 32 <= s.len() { if !is_nonzero16(crate::or16(bad_val_fast(chunk16(s, i)), bad_val_fast(chunk16(s, i + 16)))) { i += 32; continue; } break; }
+            while i + 16 <= s.len() { if !is_nonzero16(bad_val_fast(chunk16(s, i))) { i += 16; continue; } break; }
+            while i < s.len() { let b = s[i]; if (0x20..=0x7e).contains(&b) { i += 1; continue; } else if matches!(b, b'\r' | b'\n') { return check_eol_at(s, i, strict_crlf).map(|(e, n, cr)| (e, n, cr, val_bad)); } else if b != b'\t' && b < 0x80 { val_bad = true; } i += 1; break; }
+            if i >= s.len() { return Err(if truncated_large { SecureError::TooLarge } else { SecureError::Parse(ParseError::Invalid) }); } } }
     /// Parses and validates a serialized HTTP/1.1 request head in pure safe `#![forbid(unsafe_code)]` Rust.
     pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<SecureOutcome, SecureError> {
         let (truncated_large, head) = (raw.len() > cfg.max_head, &raw[..raw.len().min(cfg.max_head)]);
         let (line_end, mut pos, line_crlf) = find_eol_swar(head, 0, cfg.strict_crlf, truncated_large)?; let line = &head[..line_end];
-        let sp1 = line.iter().position(|&b| b == b' ').ok_or(SecureError::Parse(ParseError::Invalid))?;
-        let sp2 = line[sp1 + 1..].iter().position(|&b| b == b' ').map(|p| sp1 + 1 + p).ok_or(SecureError::Parse(ParseError::Invalid))?;
+        let sp1 = if line.get(3) == Some(&b' ') { 3 } else if line.get(4) == Some(&b' ') { 4 } else { line.iter().position(|&b| b == b' ').ok_or(SecureError::Parse(ParseError::Invalid))? };
+        let sp2 = if line_end >= sp1 + 10 && line[line_end - 9] == b' ' { line_end - 9 } else { line[sp1 + 1..].iter().position(|&b| b == b' ').map(|p| sp1 + 1 + p).ok_or(SecureError::Parse(ParseError::Invalid))? };
         let ver = match &line[sp2 + 1..] { b"HTTP/1.0" => 0u8, b"HTTP/1.1" => 1u8, _ => return Err(SecureError::Parse(ParseError::Invalid)) };
         let (method, path) = (Span { off: 0, len: sp1 as u32 }, Span { off: (sp1 + 1) as u32, len: (sp2 - sp1 - 1) as u32 }); validate_method(head, method, cfg)?;
         let (mut framing, mut count) = (FramingState::new(cfg), 0usize); framing.record_crlf(line_crlf); loop {
@@ -127,7 +124,7 @@ compact_items! {
             }
             if head[pos] == b'\n' { bail_if!(cfg.strict_crlf, SecureError::BareLineEnding); framing.record_crlf(false); pos += 1; break; } count += 1;
             bail_if!(count > cfg.max_headers, SecureError::TooLarge); let (colon, has_us) = scan_name_colon_simd(head, pos, cfg.strict_crlf, truncated_large)?;
-            let mut vs = colon + 1; while vs < head.len() && matches!(head[vs], b' ' | b'\t') { vs += 1; }
+            let mut vs = colon + 1; if head.get(vs) == Some(&b' ') { vs += 1; } while vs < head.len() && matches!(head[vs], b' ' | b'\t') { vs += 1; }
             let (eol, next_pos, crlf, val_bad) = scan_val_eol_simd(head, vs, cfg.strict_crlf, truncated_large)?;
             bail_if!(val_bad, SecureError::Parse(ParseError::Invalid)); let mut ve = eol; while ve > vs && matches!(head[ve - 1], b' ' | b'\t') { ve -= 1; }
             let (ns, vs_span) = (Span { off: pos as u32, len: (colon - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 });
@@ -202,38 +199,20 @@ compact_items! {
     #[inline(always)] const fn span_hdr_bad(h: Header, blen: u64, mn: u64, mv: u64) -> bool {
         let (no, nl, vo, vl) = (h.name.off as u64, h.name.len as u64, h.value.off as u64, h.value.len as u64);
         (no + nl > blen) | (vo + vl > blen) | (nl.wrapping_sub(1) >= mn) | (vl > mv) }
-    #[cold] #[inline(never)] fn validate_connect_request<const CHECK_PATH_VALUE: bool>(
-        buf: &[u8], (scheme, authority, path, protocol): (Option<Span>, Option<Span>, Option<Span>, Option<Span>), content_length: Option<u64>, path_pchar_clean: bool, cfg: &SecureConfig,
-    ) -> Result<(), BinaryHttpError> {
-        let auth_span = authority.ok_or(BinaryHttpError::InvalidPseudoHeader)?;
-        bail_if!(content_length.is_some(), BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody)); if protocol.is_some() {
-            bail_if!(scheme.is_none() || path.is_none(), BinaryHttpError::InvalidPseudoHeader); let path_sl = path.unwrap().as_slice(buf);
-            if let Err(e) = path_valid_provenance(path_sl, b"CONNECT", path_pchar_clean, cfg) { if CHECK_PATH_VALUE { validate_value(path_sl, cfg)?; } return Err(e); }
-        } else {
-            bail_if!(scheme.is_some() || path.is_some(), BinaryHttpError::InvalidPseudoHeader);
-            bail_if!(!has_non_empty_port(auth_span.as_slice(buf)), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
-        } Ok(()) }
-    #[inline(always)] fn all_prov_clean(prov: ValidationProvenance, start: usize, count: usize) -> bool {
-        if start + count > 64 { return false; } let mask = if count == 64 { u64::MAX } else { (1u64 << count) - 1 };
-        (((prov.valid_name & prov.valid_value & prov.non_forbidden) >> start) & mask) == mask }
+    #[cold] #[inline(never)] fn validate_connect_request<const CHECK_PATH_VALUE: bool>(buf: &[u8], (scheme, authority, path, protocol): (Option<Span>, Option<Span>, Option<Span>, Option<Span>), content_length: Option<u64>, path_pchar_clean: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+        let auth_span = authority.ok_or(BinaryHttpError::InvalidPseudoHeader)?; bail_if!(content_length.is_some(), BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
+        if protocol.is_some() { bail_if!(scheme.is_none() || path.is_none(), BinaryHttpError::InvalidPseudoHeader); let path_sl = path.unwrap().as_slice(buf); if let Err(e) = path_valid_provenance(path_sl, b"CONNECT", path_pchar_clean, cfg) { if CHECK_PATH_VALUE { validate_value(path_sl, cfg)?; } return Err(e); } }
+        else { bail_if!(scheme.is_some() || path.is_some(), BinaryHttpError::InvalidPseudoHeader); bail_if!(!has_non_empty_port(auth_span.as_slice(buf)), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost)); } Ok(()) }
+    #[inline(always)] fn all_prov_clean(prov: ValidationProvenance, start: usize, count: usize) -> bool { if start + count > 64 { return false; } let mask = if count == 64 { u64::MAX } else { (1u64 << count) - 1 }; (((prov.valid_name & prov.valid_value & prov.non_forbidden) >> start) & mask) == mask }
     #[derive(Default)] struct RegReqState { host: Option<Span>, priority: Option<Span>, content_length: Option<u64>, host_eq_auth: bool }
     #[cold] #[inline(never)] fn validate_host_header(buf: &[u8], value: &[u8], h_val: Span, is_sv: bool, authority: Option<Span>, st: &mut RegReqState, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
         bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-        if authority.is_some_and(|a| value == a.as_slice(buf)) { st.host_eq_auth = true; } else if !host_valid_outlined(value) {
-            if !is_sv { validate_value(value, cfg)?; } bail_if!(st.host.is_some(), BinaryHttpError::HeaderSecurity(SecureError::DuplicateHost));
-            return Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
-        } bail_if!(st.host.is_some(), BinaryHttpError::HeaderSecurity(SecureError::DuplicateHost)); st.host = Some(h_val); Ok(()) }
-    #[inline(always)] fn walk_reg_slow<const STATIC_MASKS: bool>(
-        headers: &[Header], buf: &[u8], prov: ValidationProvenance, shift: usize, cfg: &SecureConfig,
-        mut on_hdr: impl FnMut(&[u8], &[u8], Span, bool, bool) -> Result<(), BinaryHttpError>,
-    ) -> Result<(), BinaryHttpError> {
+        if authority.is_some_and(|a| value == a.as_slice(buf)) { st.host_eq_auth = true; } else if !host_valid_outlined(value) { if !is_sv { validate_value(value, cfg)?; } bail_if!(st.host.is_some(), BinaryHttpError::HeaderSecurity(SecureError::DuplicateHost)); return Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedHost)); }
+        bail_if!(st.host.is_some(), BinaryHttpError::HeaderSecurity(SecureError::DuplicateHost)); st.host = Some(h_val); Ok(()) }
+    #[inline(always)] fn walk_reg_slow<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], prov: ValidationProvenance, shift: usize, cfg: &SecureConfig, mut on_hdr: impl FnMut(&[u8], &[u8], Span, bool, bool) -> Result<(), BinaryHttpError>) -> Result<(), BinaryHttpError> {
         let (mut vn, mut vv, mut nf) = if STATIC_MASKS && shift < 64 { (prov.valid_name >> shift, prov.valid_value >> shift, prov.non_forbidden >> shift) } else { (0, 0, 0) };
-        for &h in headers {
-            let (name, value) = (span_bytes(buf, h.name)?, span_bytes(buf, h.value)?); bail_if!(name.first() == Some(&b':'), BinaryHttpError::InvalidPseudoHeader);
-            let (is_sn, is_sv, is_nf) = pop_prov::<STATIC_MASKS>(&mut vn, &mut vv, &mut nf); validate_name_checked(name, is_sn, cfg)?;
-            on_hdr(name, value, h.value, is_sv, is_nf)?;
-        } Ok(()) }
-    #[cold] #[inline(never)] fn validate_request_reg_slow<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], prov: ValidationProvenance, regular_start: usize, authority: Option<Span>, cfg: &SecureConfig) -> Result<RegReqState, BinaryHttpError> {
+        for &h in headers { let (name, value) = (span_bytes(buf, h.name)?, span_bytes(buf, h.value)?); bail_if!(name.first() == Some(&b':'), BinaryHttpError::InvalidPseudoHeader); let (is_sn, is_sv, is_nf) = pop_prov::<STATIC_MASKS>(&mut vn, &mut vv, &mut nf); validate_name_checked(name, is_sn, cfg)?; on_hdr(name, value, h.value, is_sv, is_nf)?; } Ok(()) }
+    #[inline(never)] fn validate_request_reg_slow_inner<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], prov: ValidationProvenance, regular_start: usize, authority: Option<Span>, cfg: &SecureConfig) -> Result<RegReqState, BinaryHttpError> {
         let mut st = RegReqState::default();
         walk_reg_slow::<STATIC_MASKS>(&headers[regular_start..], buf, prov, regular_start, cfg, |name, value, hval, is_sv, is_nf| match (name.len(), name[0]) {
             (4, b'h') if name == b"host" => validate_host_header(buf, value, hval, is_sv, authority, &mut st, cfg),
@@ -241,10 +220,12 @@ compact_items! {
             (14, b'c') if name == b"content-length" => parse_cl_checked(value, &mut st.content_length, cfg),
             _ => validate_regular_val(name, value, is_sv, is_nf, cfg),
         })?; Ok(st) }
-    #[cold] #[inline(never)] fn validate_response_reg_slow<const STATIC_MASKS: bool>(rest: &[Header], buf: &[u8], prov: ValidationProvenance, cfg: &SecureConfig) -> Result<Option<u64>, BinaryHttpError> {
+    #[cold] #[inline(never)] fn validate_request_reg_slow<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], prov: ValidationProvenance, regular_start: usize, authority: Option<Span>, cfg: &SecureConfig) -> Result<RegReqState, BinaryHttpError> { validate_request_reg_slow_inner::<STATIC_MASKS>(headers, buf, prov, regular_start, authority, cfg) }
+    #[inline(never)] fn validate_response_reg_slow_inner<const STATIC_MASKS: bool>(rest: &[Header], buf: &[u8], prov: ValidationProvenance, cfg: &SecureConfig) -> Result<Option<u64>, BinaryHttpError> {
         let mut content_length = None; walk_reg_slow::<STATIC_MASKS>(rest, buf, prov, 1, cfg, |name, value, _, is_sv, is_nf| {
             if name.len() == 14 && name == b"content-length" { parse_cl_checked(value, &mut content_length, cfg) } else { validate_regular_val(name, value, is_sv, is_nf, cfg) }
         })?; Ok(content_length) }
+    #[cold] #[inline(never)] fn validate_response_reg_slow<const STATIC_MASKS: bool>(rest: &[Header], buf: &[u8], prov: ValidationProvenance, cfg: &SecureConfig) -> Result<Option<u64>, BinaryHttpError> { validate_response_reg_slow_inner::<STATIC_MASKS>(rest, buf, prov, cfg) }
     #[cold] #[inline(never)] fn validate_trailers_slow<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], prov: ValidationProvenance, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
         walk_reg_slow::<STATIC_MASKS>(headers, buf, prov, 0, cfg, |name, value, _, is_sv, _| {
             bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
