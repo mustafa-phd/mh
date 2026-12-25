@@ -21,7 +21,9 @@ compact_items! {
     pub struct ExtValue<'a> { #[doc = "Character set token (e.g. `UTF-8`)."] pub charset: &'a [u8], #[doc = "Optional BCP 47 language tag."] pub language: Option<&'a [u8]>, #[doc = "Raw percent-encoded `value-chars` slice."] pub value: &'a [u8] }
     #[inline(always)] const fn is_attr_char(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') }
     #[inline(always)] const fn is_lang_char(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'-' }
-    fn validate_ext_val(val: &[u8]) -> Result<(), DispositionError> {
+    #[inline(always)] const fn is_encode_ctl(b: u8) -> bool { b < 0x20 || b == 0x7f }
+    fn validate_ext_val<const REJECT_TAB: bool>(val: &[u8]) -> Result<(), DispositionError> {
+        let ctl = if REJECT_TAB { is_encode_ctl } else { is_ctl_byte };
         let mut j = 0usize;
         while j < val.len() {
             while j + 8 <= val.len() { let m = swar_bad_alnum8(read_le_u64(val, j)); if m != 0 { j += (m.trailing_zeros() >> 3) as usize; break; } j += 8; }
@@ -30,20 +32,20 @@ compact_items! {
             if b == b'%' {
                 ensure!(j + 2 < val.len(), DispositionError::InvalidPercentEncoding);
                 let (h0, h1) = (val[j + 1], val[j + 2]);
-                bail_if!(is_ctl_byte(h0) || is_ctl_byte(h1), DispositionError::ControlChar);
+                bail_if!(ctl(h0) || ctl(h1), DispositionError::ControlChar);
                 let (hi, lo) = (HEX_LUT[h0 as usize], HEX_LUT[h1 as usize]);
                 ensure!(hi != 0xFF && lo != 0xFF, DispositionError::InvalidPercentEncoding);
-                bail_if!(is_ctl_byte((hi << 4) | lo), DispositionError::ControlChar);
+                bail_if!(ctl((hi << 4) | lo), DispositionError::ControlChar);
                 j += 3;
-            } else { bail_if!(is_ctl_byte(b), DispositionError::ControlChar); ensure!(is_attr_char(b), DispositionError::InvalidExtValue); j += 1; }
+            } else { bail_if!(ctl(b), DispositionError::ControlChar); ensure!(is_attr_char(b), DispositionError::InvalidExtValue); j += 1; }
         }
         Ok(()) }
     fn validate_ext_parts(charset: &[u8], lang: &[u8], val: &[u8]) -> Result<(), DispositionError> {
-        bail_if!(charset.iter().any(|&b| is_ctl_byte(b)), DispositionError::ControlChar);
+        bail_if!(charset.iter().any(|&b| is_encode_ctl(b)), DispositionError::ControlChar);
         ensure!(!charset.is_empty() && is_tchar(charset), DispositionError::InvalidCharset);
-        bail_if!(lang.iter().any(|&b| is_ctl_byte(b)), DispositionError::ControlChar);
+        bail_if!(lang.iter().any(|&b| is_encode_ctl(b)), DispositionError::ControlChar);
         ensure!(lang.is_empty() || (lang[0] != b'-' && lang[lang.len() - 1] != b'-' && lang.iter().all(|&b| is_lang_char(b))), DispositionError::InvalidExtValue);
-        validate_ext_val(val) }
+        validate_ext_val::<true>(val) }
     fn parse_ext_value(raw: &[u8]) -> Result<ExtValue<'_>, DispositionError> {
         let (mut i, mut charset_ok) = (0usize, true);
         while i < raw.len() && raw[i] != b'\'' { let b = raw[i]; bail_if!(is_ctl_byte(b), DispositionError::ControlChar); charset_ok &= TE_TOKEN_CHARS[b as usize]; i += 1; }
@@ -55,7 +57,7 @@ compact_items! {
         ensure!(!charset.is_empty() && charset_ok, DispositionError::InvalidCharset);
         let (lang, val) = (&raw[lang_start..i], &raw[i + 1..]);
         ensure!(lang.is_empty() || (lang_ok && lang[0] != b'-' && lang[lang.len() - 1] != b'-'), DispositionError::InvalidExtValue);
-        validate_ext_val(val)?;
+        validate_ext_val::<false>(val)?;
         Ok(ExtValue { charset, language: (!lang.is_empty()).then_some(lang), value: val }) }
     #[doc = "Parses and validates an RFC 8187 extended parameter value (`charset'lang'value`)."] #[doc(hidden)] #[inline] pub fn _parse_ext_value(raw: &[u8]) -> Result<ExtValue<'_>, DispositionError> { parse_ext_value(raw) }
     impl<'a> ExtValue<'a> {
@@ -114,9 +116,9 @@ compact_items! {
         #[doc = "Validates all fields and encodes this `Content-Disposition` value into `out` atomically, returning bytes written."]
         pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
             write_atomic(out, |o| {
-                if let DispositionType::Other(t) = self.kind { bail_if!(t.iter().any(|&b| is_ctl_byte(b)), DispositionError::ControlChar); ensure!(is_tchar(t), DispositionError::InvalidType); }
+                if let DispositionType::Other(t) = self.kind { bail_if!(t.iter().any(|&b| is_encode_ctl(b)), DispositionError::ControlChar); ensure!(is_tchar(t), DispositionError::InvalidType); }
                 o.try_extend_from_slice(self.kind.as_bytes())?;
-                if let Some(n) = self.name { o.try_extend_from_slice(b"; name=")?; write_quoted_escaped(n, is_ctl_byte, DispositionError::ControlChar, o)?; }
+                if let Some(n) = self.name { o.try_extend_from_slice(b"; name=")?; write_quoted_escaped(n, is_encode_ctl, DispositionError::ControlChar, o)?; }
                 if let Some(f) = self.filename {
                     o.try_extend_from_slice(b"; filename=")?;
                     if self.filename_quoted {
@@ -124,11 +126,11 @@ compact_items! {
                         while i < f.len() {
                             let next = scan_clean_quoted(f, i); if next > i { o.try_extend_from_slice(&f[i..next])?; }
                             if next == f.len() { break; } let b = f[next];
-                            if b == b'\\' { let &c = f.get(next + 1).ok_or(DispositionError::InvalidQuotedString)?; bail_if!(is_ctl_byte(c), DispositionError::ControlChar); o.try_extend_from_slice(&f[next..next + 2])?; i = next + 2; }
+                            if b == b'\\' { let &c = f.get(next + 1).ok_or(DispositionError::InvalidQuotedString)?; bail_if!(is_encode_ctl(c), DispositionError::ControlChar); o.try_extend_from_slice(&f[next..next + 2])?; i = next + 2; }
                             else if b == b'"' { return Err(DispositionError::InvalidQuotedString); }
-                            else { bail_if!(is_ctl_byte(b), DispositionError::ControlChar); o.try_push(b)?; i = next + 1; }
+                            else { bail_if!(is_encode_ctl(b), DispositionError::ControlChar); o.try_push(b)?; i = next + 1; }
                         } o.try_push(b'"')?;
-                    } else { write_quoted_escaped(f, is_ctl_byte, DispositionError::ControlChar, o)?; }
+                    } else { write_quoted_escaped(f, is_encode_ctl, DispositionError::ControlChar, o)?; }
                 }
                 if let Some(ext) = self.filename_ext {
                     validate_ext_parts(ext.charset, ext.language.unwrap_or(b""), ext.value)?;

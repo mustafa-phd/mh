@@ -32,7 +32,10 @@ pub mod cookie;
 pub mod cors;
 pub mod forwarded;
 #[cfg(feature = "alloc")]
+mod head;
+#[cfg(feature = "alloc")]
 mod header_map;
+mod hsts;
 mod http1_encode;
 #[doc(hidden)]
 pub mod huffman;
@@ -46,7 +49,10 @@ mod validate;
 pub use binary_http::RequestMethod;
 pub use codec::prefixed_int;
 #[cfg(feature = "alloc")]
+pub use head::{sanitize_hop_by_hop, RequestHead, ResponseHead};
+#[cfg(feature = "alloc")]
 pub use header_map::{Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, VacantEntry};
+pub use hsts::{parse_hsts, HstsError, StrictTransportSecurity};
 pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_response_head, Http1EncodeError};
 #[cfg(feature = "alloc")]
 pub use http1_encode::{encode_http1_request_head_map, encode_http1_response_head_map};
