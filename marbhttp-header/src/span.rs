@@ -407,9 +407,10 @@ def_items! {
     #[cold] #[inline(never)] fn parse_http_version(buf: &[u8], pos: usize) -> Result<u8, Error> { let Some(v) = crate::simd::get_le_u64(buf, pos) else { let a = &buf[pos..]; return Err(if a != &b"HTTP/1."[..a.len()] { Error::Invalid } else { Error::Incomplete }); }; parse_http_version_u64(v) }
     #[cold] #[inline(never)] fn version_and_crlf_slow(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> { let (v, (n, c)) = (parse_http_version(buf, pos)?, consume_eol_scalar_meta(buf, pos + 8)?); Ok((v, n, c)) }
     #[inline(always)] pub(crate) fn version_and_crlf_meta(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> {
-        if buf.len() - pos >= 10 {
-            let (ver, nl) = (parse_http_version_u64(crate::simd::read_le_u64(buf, pos))?, crate::simd::read_le_u16(buf, pos + 8));
-            return if nl == u16::from_le_bytes(*b"\r\n") { Ok((ver, pos + 10, true)) } else if (nl as u8) == b'\n' { Ok((ver, pos + 9, false)) } else { Err(Error::Invalid) };
+        if let Some(c) = buf.get(pos..).and_then(<[u8]>::first_chunk::<10>) {
+            let ver = parse_http_version_u64(u64::from_le_bytes(*c.first_chunk::<8>().unwrap()))?;
+            let nl = u16::from_le_bytes([c[8], c[9]]);
+            return if nl == u16::from_le_bytes(*b"\r\n") { Ok((ver, pos + 10, true)) } else if c[8] == b'\n' { Ok((ver, pos + 9, false)) } else { Err(Error::Invalid) };
         } version_and_crlf_slow(buf, pos) }
     #[inline(always)] pub(crate) fn parse_status_code_3(b0: u8, b1: u8, b2: u8) -> Option<u16> { let (d0, d1, d2) = (b0.wrapping_sub(b'0'), b1.wrapping_sub(b'0'), b2.wrapping_sub(b'0')); ((d0 <= 9) & (d1 <= 9) & (d2 <= 9)).then(|| (d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16)) }
     enum ResponseLinePrefix { Done(u8, u16, Span, usize, bool), Reason(u8, u16, usize) }

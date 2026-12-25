@@ -150,4 +150,11 @@ items! {
             assert!(w <= c && marbhttp_h3::decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
         }
     }
+    #[kani::proof] #[kani::unwind(10)] fn kani_sse_and_form_bounds() {
+        let ((buf, len), mut fbuf) = (any_buf::<6>(), [0u8; 6]); let s = &buf[..len];
+        let (mut sse, mut fd) = (marbhttp_body::sse::SseDecoder::new(marbhttp_body::sse::SseConfig::default()), marbhttp_body::form::FormDecoder::new(marbhttp_body::form::FormConfig::default()));
+        if let Ok(st) = sse.step(s) { let c = match st { marbhttp_body::sse::SseStep::Data { consumed, .. } | marbhttp_body::sse::SseStep::EventType { consumed, .. } | marbhttp_body::sse::SseStep::Id { consumed, .. } | marbhttp_body::sse::SseStep::Retry { consumed, .. } | marbhttp_body::sse::SseStep::Comment { consumed, .. } | marbhttp_body::sse::SseStep::Dispatch { consumed } | marbhttp_body::sse::SseStep::Incomplete { consumed } => consumed }; assert!(c <= len && sse.total_bytes() <= len as u64); }
+        if let Ok(dec) = marbhttp_body::form::form_decode_slice(s, &mut fbuf, true) { assert!(dec.len() <= len); }
+        if let Ok(st) = fd.step(s) { let c = match st { marbhttp_body::form::FormStep::Name { consumed, .. } | marbhttp_body::form::FormStep::Value { consumed, .. } | marbhttp_body::form::FormStep::FieldEnd { consumed } | marbhttp_body::form::FormStep::End { consumed } | marbhttp_body::form::FormStep::Incomplete { consumed } => consumed }; assert!(c <= len && fd.total_bytes() <= len as u64); }
+    }
 }

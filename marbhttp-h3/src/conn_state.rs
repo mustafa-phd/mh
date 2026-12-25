@@ -57,7 +57,7 @@ compact_items! {
         #[inline] pub(crate) fn insert(&mut self, id: u64, state: RequestStreamState) {
             if !self.has_active(id) && !self.blocked_meta.is_empty() && let Some(bm) = self.blocked_meta.get_mut(id) && bm.counted_unstarted { bm.counted_unstarted = false; self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); }
             if let Some(i) = self.find_slot(id) { self.fast_states[i] = state; } else if self.active_mask != 0xff && (self.streams.is_empty() || !self.streams.contains_key(id)) { let i = self.active_mask.trailing_ones() as usize; self.active_mask |= 1u8 << i; self.fast_ids[i] = id; self.fast_states[i] = state; } else { self.streams.insert(id, state); }
-            self.priorities.mark_active(id);
+            if !self.priorities.is_empty() { self.priorities.mark_active(id); }
         }
         #[inline(always)] fn release_stream_meta(&mut self, id: u64, role: H3Role, qpack_blocked: bool) {
             if !self.request_methods.is_empty() { self.request_methods.remove(id); }

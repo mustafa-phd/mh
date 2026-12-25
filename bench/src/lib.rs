@@ -670,7 +670,36 @@ pub mod diff_oracle {
             ceq("cl/body split", &(o1.body.as_slice(), o1.consumed, o2.body.as_slice(), o2.consumed, a.body.as_slice(), a.consumed, b.body.as_slice(), b.consumed), &(buf, buf.len(), buf, buf.len(), buf, buf.len(), buf, buf.len()))?;
             cbytes("close delim", &run_close(CloseDelimitedDecoder::new(fc), buf, split, |d, s| d.step(s), |d| d.finish_eof())?, buf)?;
             cbytes("sec close delim", &run_close(SecureCloseDelimitedDecoder::new(sc), buf, split, |d, s| d.step(s), |d| d.finish_eof())?, buf)?;
-            let _ = marbhttp_body::multipart::parse_content_disposition(buf);
+            if let Ok(cd) = marbhttp_body::multipart::parse_content_disposition(buf) { ensure!(!cd.disposition_type.is_empty(), "empty content-disposition"); }
+            fn drive_sse(buf: &[u8], cap: usize, secure: bool) -> Result<Vec<(u8, Vec<u8>)>, marbhttp_body::sse::SseError> {
+                use marbhttp_body::sse::{SseConfig, SseDecoder, SseStep as Ss};
+                let (mut d, mut sd, mut pos, mut av, mut evs) = (SseDecoder::new(SseConfig::default()), marbhttp_body_secure::sse::SecureSseDecoder::new(marbhttp_body_secure::sse::SecureSseConfig::default()), 0usize, cap.min(buf.len()), Vec::new());
+                for _ in 0..buf.len().saturating_mul(4) + 64 {
+                    let st = if secure { sd.step(&buf[pos..av])? } else { d.step(&buf[pos..av])? };
+                    match st { Ss::Data { data, consumed } => { evs.push((0, data.to_vec())); pos += consumed; } Ss::EventType { event, consumed } => { evs.push((1, event.to_vec())); pos += consumed; } Ss::Id { id, consumed } => { evs.push((2, id.to_vec())); pos += consumed; } Ss::Retry { millis, consumed } => { evs.push((3, millis.to_be_bytes().to_vec())); pos += consumed; } Ss::Comment { comment, consumed } => { evs.push((4, comment.to_vec())); pos += consumed; } Ss::Dispatch { consumed } => { evs.push((5, Vec::new())); pos += consumed; } Ss::Incomplete { consumed } => { pos += consumed; if av < buf.len() { av = (av + cap).min(buf.len()); } else if consumed == 0 || pos >= buf.len() { if secure { sd.finish_eof()?; } else { d.finish_eof()?; } return Ok(evs); } } }
+                } Err(marbhttp_body::sse::SseError::InvalidField)
+            }
+            for s in [false, true] { ceq("sse full vs split", &drive_sse(buf, buf.len().max(1), s), &drive_sse(buf, split, s))?; }
+            if let Ok(sp) = drive_sse(buf, split, true) { ceq("sse sec <= norm", &drive_sse(buf, split, false), &Ok(sp))?; }
+            let ((mut sw, mut ssw), (mut se, mut sse)) = ((Vec::new(), Vec::new()), (marbhttp_body::sse::SseEncoder::new(), marbhttp_body_secure::sse::SecureSseEncoder::default()));
+            dbg_ctx("sse enc", se.data(buf, &mut sw).and_then(|_| se.end_event(&mut sw)))?; check_slice_sink("sse enc", &sw, |s| { let mut e = marbhttp_body::sse::SseEncoder::new(); Ok::<_, marbhttp_body::sse::SseError>(e.data(buf, s)? + e.end_event(s)?) })?;
+            if sse.data(buf, &mut ssw).and_then(|_| sse.end_event(&mut ssw)).is_ok() { cbytes("sse enc vs sec", &sw, &ssw)?; }
+            ensure!(dbg_ctx("sse rt", drive_sse(&sw, split, false))?.last().is_some_and(|(k, _)| *k == 5), "sse rt missing dispatch");
+            fn drive_form(buf: &[u8], cap: usize, secure: bool) -> Result<HeaderPairs, marbhttp_body::form::FormError> {
+                use marbhttp_body::form::{FormConfig, FormDecoder, FormStep as Fs};
+                let (mut d, mut sd, mut pos, mut av, mut out, mut k, mut v) = (FormDecoder::new(FormConfig::default()), marbhttp_body_secure::form::SecureFormDecoder::new(marbhttp_body_secure::form::SecureFormConfig::default()), 0usize, cap.min(buf.len()), Vec::new(), Vec::new(), Vec::new());
+                for _ in 0..buf.len().saturating_mul(4) + 64 {
+                    match if secure { sd.step(&buf[pos..av])? } else { d.step(&buf[pos..av])? } { Fs::Name { data, consumed } => { k.extend_from_slice(data); pos += consumed; } Fs::Value { data, consumed } => { v.extend_from_slice(data); pos += consumed; } Fs::FieldEnd { consumed } => { out.push((std::mem::take(&mut k), std::mem::take(&mut v))); pos += consumed; } Fs::End { .. } => return Ok(out), Fs::Incomplete { consumed } => { pos += consumed; if av < buf.len() { av = (av + cap).min(buf.len()); } else if consumed == 0 || pos >= buf.len() { break; } } }
+                }
+                loop { match if secure { sd.finish()? } else { d.finish()? } { Fs::Name { data, .. } => k.extend_from_slice(data), Fs::Value { data, .. } => v.extend_from_slice(data), Fs::FieldEnd { .. } => out.push((std::mem::take(&mut k), std::mem::take(&mut v))), Fs::End { .. } => return Ok(out), Fs::Incomplete { .. } => return Err(marbhttp_body::form::FormError::InvalidPercentEncoding) } }
+            }
+            for s in [false, true] { ceq("form full vs split", &drive_form(buf, buf.len().max(1), s), &drive_form(buf, split, s))?; }
+            let form_norm = drive_form(buf, split, false); if let Ok(sp) = drive_form(buf, split, true) { ceq("form sec <= norm", &form_norm, &Ok(sp))?; }
+            if let Ok(ref fs) = form_norm { let mut it_fs = Vec::new(); for (rk, rv) in marbhttp_body::form::FormIter::new(buf) { let (mut dk, mut dv) = (Vec::new(), Vec::new()); dbg_ctx("form iter k", marbhttp_body::form::form_decode_into(rk, &mut dk, true))?; dbg_ctx("form iter v", marbhttp_body::form::form_decode_into(rv, &mut dv, true))?; it_fs.push((dk, dv)); } ceq("form iter vs dec", fs, &it_fs)?; }
+            let ((mut fw, mut sfw), (mut fe, mut sfe)) = ((Vec::new(), Vec::new()), (marbhttp_body::form::FormEncoder::new(), marbhttp_body_secure::form::SecureFormEncoder::default()));
+            let fn_w = dbg_ctx("form enc", fe.field(b"k", buf, &mut fw))?; ceq("form encoded_len", &(fn_w, marbhttp_body::form::FormEncoder::encoded_len(b"k") + 1 + marbhttp_body::form::FormEncoder::encoded_len(buf)), &(fw.len(), fw.len()))?;
+            check_slice_sink("form enc", &fw, |s| marbhttp_body::form::FormEncoder::new().field(b"k", buf, s))?; ceq("form rt", &dbg_ctx("form rt", drive_form(&fw, split, false))?, &vec![(b"k".to_vec(), buf.to_vec())])?;
+            if sfe.field(b"k", buf, &mut sfw).is_ok() { cbytes("form enc vs sec", &fw, &sfw)?; ceq("sform rt", &dbg_ctx("sform rt", drive_form(&sfw, split, true))?, &vec![(b"k".to_vec(), buf.to_vec())])?; }
             fn drive_mp(buf: &[u8], cap: usize, secure: bool) -> Result<Vec<(HeaderPairs, Vec<u8>)>, marbhttp_body::multipart::MultipartError> {
                 use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartStep as Ms};
                 use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartDecoder};
@@ -740,7 +769,7 @@ pub mod diff_oracle {
             HpackEncoder::default().encode_into(&[(b":authority", b"api.example.com"), (b"x-trace", b"dyn-1")], &mut wb);
             dbg_err(wdec.decode_into(&wb, &mut sc, 65_536))?; if let Err(e) = wdec.decode_into(buf, &mut sc, 65_536) { let _ = e.scope(); }
             for mut conn in [H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), H2Connection::new_client(H2Config::new())] { match conn.feed_frame(buf) { Ok((_, n)) => { ensure!(n <= buf.len(), "h2 conn n={n}"); if let Ok((_, c)) = pf { ceq("h2 conn c", &n, &c)?; } } Err(e) => _ = e.scope() } }
-            let _ = (srv.feed_preface(CLIENT_PREFACE), encode_frame(&Frame::Settings { ack: false, payload: &[] }, &mut es), srv.feed_frame(&es), cli.feed_frame(&es));
+            dbg_err(srv.feed_preface(CLIENT_PREFACE))?; dbg_err(encode_frame(&Frame::Settings { ack: false, payload: &[] }, &mut es))?; dbg_err(srv.feed_frame(&es))?; dbg_err(cli.feed_frame(&es))?;
             for mut conn in [srv, cli] { drive_stateful("h2 stateful", buf, |s| conn.feed_frame(s).map(|(_, n)| n).map_err(|e| _ = e.scope()))?; } Ok(())
         }
         pub fn verify_h3_invariants(buf: &[u8]) -> Result<(), String> {
@@ -866,7 +895,7 @@ mod tests {
             [&b"bytes=0-499, 500-999, -200, 9000-"[..], b"bytes=0-0", b"bytes=-0", b"bytes=10-5", b"bytes=0-9, 5-15, 10-20", b"bytes=20000-20005", b"items=0-1", b""].iter().for_each(|b| verify_range_parity(b).unwrap());
             [&b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello"[..], b"\x82\x87\x84\x85\x88\x90", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", b""].iter().for_each(|b| verify_h2_invariants(b).unwrap());
             [&b"\x00\x05hello"[..], b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81", b"\x04\x02\x06\x40\x40", b"\x40\x40", b"\xff\xff\xff\xff\xff\xff\xff\xff", b""].iter().for_each(|b| verify_h3_invariants(b).unwrap());
-            [&b""[..], b"x", b"0123456789abcdef\r\nbody"].iter().for_each(|b| verify_body_framing_parity(b).unwrap());
+            [&b""[..], b"x", b"0123456789abcdef\r\nbody", b"event: msg\ndata: hi\nid: 1\nretry: 500\n\n", b"a=1&b=hello+world%21&c=%20"].iter().for_each(|b| verify_body_framing_parity(b).unwrap());
         }
         #[test] fn timing_load_manifest_reads_payloads_and_init() {
             let dir = std::env::temp_dir().join(format!("marb_timing_manifest_{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir);

@@ -273,12 +273,13 @@ compact_items! {
             let bad = |w: u64| (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'-', b'.'))) & 0x8080_8080_8080_8080;
             if (bad(w0) | bad(w1)) != 0 { return false; } let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'));
             return ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) == 0;
-        } let (c0, c1, mut bad, mut m0, mut m1) = (chunk16(v, 0), chunk16(v, l - 16), [0u8; 16], 0u16, 0u16); for i in 0..16 {
+        } let (c0, c1, mut bad) = (chunk16(v, 0), chunk16(v, l - 16), [0u8; 16]); for i in 0..16 {
             let (a, b) = (c0[i], c1[i]);
             bad[i] = (a | 0x20).wrapping_sub(b'a').saturating_sub(25).min(a.wrapping_sub(b'-').saturating_sub(1)) | (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(1));
-            m0 |= u16::from(a == b'.') << i; m1 |= u16::from(b == b'.') << i;
-        } !is_nonzero16(bad) && ((m0 & (m0 >> 1)) | (m1 & (m1 >> 1))) == 0 }
-    #[doc = "Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3."] #[inline(always)] pub fn host_valid(value: &[u8]) -> bool { host_alpha_fast(value) || uri::host_valid_impl(value) }
+        } if is_nonzero16(bad) { return false; }
+        let (d0, d1, d2, d3) = (_swar::word_has_mask(read_le_u64(c0, 0), b'.'), _swar::word_has_mask(read_le_u64(c0, 8), b'.'), _swar::word_has_mask(read_le_u64(c1, 0), b'.'), _swar::word_has_mask(read_le_u64(c1, 8), b'.'));
+        ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | ((d0 >> 56) & d1) | (d2 & (d2 >> 8)) | (d3 & (d3 >> 8)) | ((d2 >> 56) & d3)) == 0 }
+    #[doc = "Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3."] #[inline(always)] pub fn host_valid(value: &[u8]) -> bool { (!value.is_empty() && !value[value.len() - 1].is_ascii_digit() && host_alpha_fast(value)) || uri::host_valid_impl(value) }
     #[inline] pub(crate) fn te_list_line(value: &[u8]) -> Option<bool> {
         let (mut last, mut cnt) = (b"".as_slice(), 0usize); let ok = !value.is_empty() && value.split(|&b| b == b',').all(|p| {
             let t = trim_slice_slow(p, 0).0; cnt += usize::from(t.eq_ignore_ascii_case(b"chunked")); last = t; !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) });

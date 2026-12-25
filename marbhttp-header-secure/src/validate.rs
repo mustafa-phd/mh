@@ -126,35 +126,32 @@ compact_items! {
             ensure!((f & (FS_TE | FS_CHUNK)) != FS_TE, MalformedTransferEncoding);
             if has(FS_RESP) { ensure!(!matches!(status, Some(s) if ((s < 200 || s == 204) && (cl || te)) || (s == 304 && te)), UnexpectedBody); }
             Ok((cl.then_some(self.cl_value), has(FS_CHUNK))) }
-        #[inline(never)]
-        fn scan_fused_sec_other<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl): (u8, u16, u64), cl_val: &mut u64, rem: &mut u64, fl: &mut u8) -> bool {
-            let (no, nl_u, vo, vl) = (hdr.name.off as usize, hdr.name.len as usize, hdr.value.off as usize, hdr.value.len as usize);
-            let (ns, ve) = (&pre[no..no + nl_u], vo + vl);
-            if nl_u == 10 {
-                if is_connection_name_10(ns, 0) {
-                    if ve > pre.len() { return false; } let cb = (match_conn_fast(&pre[vo..ve]) >> 13) as u8;
-                    if (cb & 3) != 0 { *fl |= cb; } else if IS_RESP { return false; } else { *rem |= 1u64 << idx; } }
-            } else if nl_u == 14 && (ns[0] | 0x20) == b'c' {
-                if _swar::is_content_length_14(ns) {
-                    if ve > pre.len() || (*fl & 4) != 0 || (IS_RESP && (code < 200 || code == 204)) { return false; }
-                    let Some(v) = parse_cl_fast(&pre[vo..ve], max_cl) else { return false }; (*fl, *cl_val) = (*fl | 4, v); }
+        #[cold] #[inline(never)]
+        fn scan_fused_other<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl): (u8, u16, u64), (mut cl_val, mut rem, mut fl): (u64, u64, u8)) -> Option<(u64, u64, u8)> {
+            let (no, nl_u, vo, vl) = (hdr.name.off as usize, hdr.name.len as usize, hdr.value.off as usize, hdr.value.len as usize); let ns = &pre[no..no + nl_u];
+            if nl_u == 14 && (ns[0] | 0x20) == b'c' {
+                if _swar::is_content_length_14(ns) { if (fl & 4) != 0 || (IS_RESP && (code < 200 || code == 204)) { return None; } (fl, cl_val) = (fl | 4, parse_cl_fast(pre.get(vo..vo + vl)?, max_cl)?); }
             } else if nl_u == 17 {
-                if _swar::is_transfer_encoding_17(ns) {
-                    if ve > pre.len() || (*fl & 8) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) || !eq_ascii_7(&pre[vo..ve], b"chun", b"nked") { return false; }
-                    *fl |= 8; }
-            } else if IS_RESP {
-                if nl_u == 7 && eq_ascii_7(ns, b"upgr", b"rade") { return false; }
-            } else { *rem |= 1u64 << idx; } true }
+                if _swar::is_transfer_encoding_17(ns) { if (fl & 8) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) || !eq_ascii_7(pre.get(vo..vo + vl)?, b"chun", b"nked") { return None; } fl |= 8; }
+            } else if IS_RESP { if eq_ascii_7(ns, b"upgr", b"rade") { return None; } } else { rem |= 1u64 << idx; }
+            Some((cl_val, rem, fl)) }
         #[doc = "Fast fused header framing scan for SIMD-validated underscore-free headers (works identically in `std` and `no_std`)."]
-        #[doc(hidden)] #[inline]
+        #[doc(hidden)] #[inline(always)]
         pub fn _scan_fused_fast<const IS_RESP: bool>(pre: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
-            let (plen, len_mask) = (pre.len(), if IS_RESP { RESP_LEN_MASK } else { SEC_LEN_MASK });
-            let (mut or_nl, mut or_vl, mut host_p, mut cl_val, mut rem, mut fl) = (0u32, 0u32, 0u64, 0u64, 0u64, 0u8); for (idx, &hdr) in init.iter().enumerate() {
+            let (plen, len_mask, mut or_nl, mut or_vl, mut host_p, mut cl_val, mut rem, mut fl) = (pre.len(), if IS_RESP { RESP_LEN_MASK } else { SEC_LEN_MASK }, 0u32, 0u32, 0u64, 0u64, 0u64, 0u8);
+            for (idx, hdr) in init.iter().enumerate() {
                 let (nl, vl) = (hdr.name.len, hdr.value.len); (or_nl, or_vl) = (or_nl | nl, or_vl | vl); let nl_u = nl as usize;
-                if (4..=17).contains(&nl_u) && ((len_mask >> nl_u) & 1) != 0 {
-                    let no = hdr.name.off as usize; if no + nl_u > plen { return None; } let f = pre[no] | 0x20;
-                    if !IS_RESP && nl_u == 4 { if is_host_name_4(pre, no) { if (fl & 16) != 0 { return None; } (fl, host_p) = (fl | 16, (hdr.value.off as u64) | ((vl as u64) << 32)); } }
-                    else if (f == SEC_FIRST_BYTE[nl_u] || (!IS_RESP && nl_u == 14 && f == b'h')) && !Self::scan_fused_sec_other::<IS_RESP>(pre, hdr, idx, (ver, code, g.max_content_length), &mut cl_val, &mut rem, &mut fl) { return None; }
+                if (if IS_RESP { 7 } else { 4 }..=17).contains(&nl_u) && ((len_mask >> nl_u) & 1) != 0 {
+                    let no = hdr.name.off as usize; if no + nl_u > plen { return None; }
+                    if !IS_RESP && nl_u == 4 { if is_host_name_4(pre, no) { if (fl & 16) != 0 { return None; } (fl, host_p) = (fl | 16, (hdr.value.off as u64) | ((vl as u64) << 32)); } } else {
+                        let f = pre[no] | 0x20;
+                        if nl_u == 10 {
+                            if f == b'c' && is_connection_name_10(pre, no) {
+                                let vo = hdr.value.off as usize; let cb = (match_conn_fast(pre.get(vo..vo + vl as usize)?) >> 13) as u8;
+                                if (cb & 3) != 0 { fl |= cb; } else if IS_RESP { return None; } else { rem |= 1u64 << idx; }
+                            }
+                        } else if f == SEC_FIRST_BYTE[nl_u] || (!IS_RESP && nl_u == 14 && f == b'h') { (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, *hdr, idx, (ver, code, g.max_content_length), (cl_val, rem, fl))?; }
+                    }
                 }
             } ((or_nl as usize <= g.max_name) & (or_vl as usize <= g.max_value) && (fl & 12) != 12).then_some((host_p, cl_val, rem, fl)) }
         #[cold] #[inline(never)]
