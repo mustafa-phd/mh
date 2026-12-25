@@ -33,14 +33,10 @@ extern crate alloc;
 #[macro_use]
 extern crate marbhttp_header_secure;
 
-pub mod conn;
-mod conn_state;
-pub mod qpack;
-mod qpack_enc;
-pub mod quic;
-pub mod transport;
-
-pub(crate) use marbhttp_header_secure::binary_http::write_atomic;
+compact_items! {
+    pub mod conn; mod conn_state; pub mod qpack; mod qpack_enc; pub mod quic; pub mod transport;
+    pub(crate) use marbhttp_header_secure::binary_http::write_atomic;
+}
 
 macro_rules! define_u64_enum {
     ($(#[$meta:meta])* pub enum $ty:ident { $($var:ident = $code:literal $(=> $name:literal)?, $doc:literal;)* } $(extra: $(#[$em:meta])* $ev:ident($et:ty), $efp:pat => $efe:expr, $etp:pat => $ete:expr, $edp:pat => $ede:expr;)? $(reject $rej:pat => $err:expr;)?) => {
@@ -56,95 +52,60 @@ macro_rules! define_u64_enum {
 
 /// RFC 9114 §8 HTTP/3, RFC 9204 §8 QPACK, and RFC 9000 §20 QUIC error codes and crate error type.
 pub mod error {
-    use core::fmt;
-    use marbhttp_header_secure::{SecureError, SinkOverflow};
-    define_u64_enum! {
-        /// RFC 9114 §8.1 HTTP/3 and RFC 9204 §8.3 QPACK application error codes.
-        pub enum H3ErrorCode {
-            NoError = 0x0100 => "H3_NO_ERROR", "`0x0100`: No error."; GeneralProtocolError = 0x0101 => "H3_GENERAL_PROTOCOL_ERROR", "`0x0101`: General protocol error."; InternalError = 0x0102 => "H3_INTERNAL_ERROR", "`0x0102`: Internal error.";
-            StreamCreationError = 0x0103 => "H3_STREAM_CREATION_ERROR", "`0x0103`: Stream creation error."; ClosedCriticalStream = 0x0104 => "H3_CLOSED_CRITICAL_STREAM", "`0x0104`: Critical stream closed.";
-            FrameUnexpected = 0x0105 => "H3_FRAME_UNEXPECTED", "`0x0105`: Unexpected frame or reserved H2 frame."; FrameError = 0x0106 => "H3_FRAME_ERROR", "`0x0106`: Malformed frame.";
-            ExcessiveLoad = 0x0107 => "H3_EXCESSIVE_LOAD", "`0x0107`: Excessive load."; IdError = 0x0108 => "H3_ID_ERROR", "`0x0108`: Invalid stream or push ID."; SettingsError = 0x0109 => "H3_SETTINGS_ERROR", "`0x0109`: Invalid SETTINGS.";
-            MissingSettings = 0x010a => "H3_MISSING_SETTINGS", "`0x010a`: Missing initial SETTINGS."; RequestRejected = 0x010b => "H3_REQUEST_REJECTED", "`0x010b`: Request rejected."; RequestCancelled = 0x010c => "H3_REQUEST_CANCELLED", "`0x010c`: Request cancelled.";
-            RequestIncomplete = 0x010d => "H3_REQUEST_INCOMPLETE", "`0x010d`: Incomplete request."; MessageError = 0x010e => "H3_MESSAGE_ERROR", "`0x010e`: Malformed HTTP message."; ConnectError = 0x010f => "H3_CONNECT_ERROR", "`0x010f`: CONNECT tunnel error.";
-            VersionFallback = 0x0110 => "H3_VERSION_FALLBACK", "`0x0110`: Retry over HTTP/1.1."; QpackDecompressionFailed = 0x0200 => "QPACK_DECOMPRESSION_FAILED", "`0x0200`: QPACK decompression failed.";
-            QpackEncoderStreamError = 0x0201 => "QPACK_ENCODER_STREAM_ERROR", "`0x0201`: QPACK encoder stream error."; QpackDecoderStreamError = 0x0202 => "QPACK_DECODER_STREAM_ERROR", "`0x0202`: QPACK decoder stream error.";
+    compact_items! {
+        use core::fmt; use marbhttp_header_secure::{SecureError, SinkOverflow};
+        define_u64_enum! {
+            /// RFC 9114 §8.1 HTTP/3 and RFC 9204 §8.3 QPACK application error codes.
+            pub enum H3ErrorCode {
+                NoError = 0x0100 => "H3_NO_ERROR", "`0x0100`: No error."; GeneralProtocolError = 0x0101 => "H3_GENERAL_PROTOCOL_ERROR", "`0x0101`: General protocol error."; InternalError = 0x0102 => "H3_INTERNAL_ERROR", "`0x0102`: Internal error."; StreamCreationError = 0x0103 => "H3_STREAM_CREATION_ERROR", "`0x0103`: Stream creation error."; ClosedCriticalStream = 0x0104 => "H3_CLOSED_CRITICAL_STREAM", "`0x0104`: Critical stream closed."; FrameUnexpected = 0x0105 => "H3_FRAME_UNEXPECTED", "`0x0105`: Unexpected frame or reserved H2 frame."; FrameError = 0x0106 => "H3_FRAME_ERROR", "`0x0106`: Malformed frame.";
+                ExcessiveLoad = 0x0107 => "H3_EXCESSIVE_LOAD", "`0x0107`: Excessive load."; IdError = 0x0108 => "H3_ID_ERROR", "`0x0108`: Invalid stream or push ID."; SettingsError = 0x0109 => "H3_SETTINGS_ERROR", "`0x0109`: Invalid SETTINGS."; MissingSettings = 0x010a => "H3_MISSING_SETTINGS", "`0x010a`: Missing initial SETTINGS."; RequestRejected = 0x010b => "H3_REQUEST_REJECTED", "`0x010b`: Request rejected."; RequestCancelled = 0x010c => "H3_REQUEST_CANCELLED", "`0x010c`: Request cancelled."; RequestIncomplete = 0x010d => "H3_REQUEST_INCOMPLETE", "`0x010d`: Incomplete request.";
+                MessageError = 0x010e => "H3_MESSAGE_ERROR", "`0x010e`: Malformed HTTP message."; ConnectError = 0x010f => "H3_CONNECT_ERROR", "`0x010f`: CONNECT tunnel error."; VersionFallback = 0x0110 => "H3_VERSION_FALLBACK", "`0x0110`: Retry over HTTP/1.1."; QpackDecompressionFailed = 0x0200 => "QPACK_DECOMPRESSION_FAILED", "`0x0200`: QPACK decompression failed."; QpackEncoderStreamError = 0x0201 => "QPACK_ENCODER_STREAM_ERROR", "`0x0201`: QPACK encoder stream error."; QpackDecoderStreamError = 0x0202 => "QPACK_DECODER_STREAM_ERROR", "`0x0202`: QPACK decoder stream error.";
+            }
         }
-    }
-    define_u64_enum! {
-        /// RFC 9000 §20.1 QUIC transport error codes.
-        pub enum QuicTransportErrorCode {
-            NoError = 0x00 => "NO_ERROR", "`0x00`: No error."; InternalError = 0x01 => "INTERNAL_ERROR", "`0x01`: Internal error."; ConnectionRefused = 0x02 => "CONNECTION_REFUSED", "`0x02`: Connection refused.";
-            FlowControlError = 0x03 => "FLOW_CONTROL_ERROR", "`0x03`: Flow control error."; StreamLimitError = 0x04 => "STREAM_LIMIT_ERROR", "`0x04`: Stream limit error."; StreamStateError = 0x05 => "STREAM_STATE_ERROR", "`0x05`: Invalid stream state.";
-            FinalSizeError = 0x06 => "FINAL_SIZE_ERROR", "`0x06`: Final size error."; FrameEncodingError = 0x07 => "FRAME_ENCODING_ERROR", "`0x07`: Malformed QUIC frame."; TransportParameterError = 0x08 => "TRANSPORT_PARAMETER_ERROR", "`0x08`: Invalid transport parameter.";
-            ConnectionIdLimitError = 0x09 => "CONNECTION_ID_LIMIT_ERROR", "`0x09`: Connection ID limit exceeded."; ProtocolViolation = 0x0a => "PROTOCOL_VIOLATION", "`0x0a`: Protocol violation."; InvalidToken = 0x0b => "INVALID_TOKEN", "`0x0b`: Invalid token.";
-            ApplicationError = 0x0c => "APPLICATION_ERROR", "`0x0c`: Application error."; CryptoBufferExceeded = 0x0d => "CRYPTO_BUFFER_EXCEEDED", "`0x0d`: CRYPTO buffer exceeded."; KeyUpdateError = 0x0e => "KEY_UPDATE_ERROR", "`0x0e`: Key update failed.";
-            AeadLimitReached = 0x0f => "AEAD_LIMIT_REACHED", "`0x0f`: AEAD limit reached."; NoViablePath = 0x10 => "NO_VIABLE_PATH", "`0x10`: No viable path.";
+        define_u64_enum! {
+            /// RFC 9000 §20.1 QUIC transport error codes.
+            pub enum QuicTransportErrorCode {
+                NoError = 0x00 => "NO_ERROR", "`0x00`: No error."; InternalError = 0x01 => "INTERNAL_ERROR", "`0x01`: Internal error."; ConnectionRefused = 0x02 => "CONNECTION_REFUSED", "`0x02`: Connection refused."; FlowControlError = 0x03 => "FLOW_CONTROL_ERROR", "`0x03`: Flow control error."; StreamLimitError = 0x04 => "STREAM_LIMIT_ERROR", "`0x04`: Stream limit error."; StreamStateError = 0x05 => "STREAM_STATE_ERROR", "`0x05`: Invalid stream state."; FinalSizeError = 0x06 => "FINAL_SIZE_ERROR", "`0x06`: Final size error."; FrameEncodingError = 0x07 => "FRAME_ENCODING_ERROR", "`0x07`: Malformed QUIC frame."; TransportParameterError = 0x08 => "TRANSPORT_PARAMETER_ERROR", "`0x08`: Invalid transport parameter.";
+                ConnectionIdLimitError = 0x09 => "CONNECTION_ID_LIMIT_ERROR", "`0x09`: Connection ID limit exceeded."; ProtocolViolation = 0x0a => "PROTOCOL_VIOLATION", "`0x0a`: Protocol violation."; InvalidToken = 0x0b => "INVALID_TOKEN", "`0x0b`: Invalid token."; ApplicationError = 0x0c => "APPLICATION_ERROR", "`0x0c`: Application error."; CryptoBufferExceeded = 0x0d => "CRYPTO_BUFFER_EXCEEDED", "`0x0d`: CRYPTO buffer exceeded."; KeyUpdateError = 0x0e => "KEY_UPDATE_ERROR", "`0x0e`: Key update failed."; AeadLimitReached = 0x0f => "AEAD_LIMIT_REACHED", "`0x0f`: AEAD limit reached."; NoViablePath = 0x10 => "NO_VIABLE_PATH", "`0x10`: No viable path.";
+            }
+            extra: /// `0x0100..=0x01ff`: TLS alert carried as a QUIC CRYPTO_ERROR.
+                CryptoError(u8), c @ 0x0100..=0x01ff => Self::CryptoError((c & 0xff) as u8), Self::CryptoError(alert) => 0x0100 | (alert as u64), Self::CryptoError(alert) => |f: &mut fmt::Formatter<'_>| write!(f, "CRYPTO_ERROR({alert:#x})");
         }
-        extra: /// `0x0100..=0x01ff`: TLS alert carried as a QUIC CRYPTO_ERROR.
-            CryptoError(u8), c @ 0x0100..=0x01ff => Self::CryptoError((c & 0xff) as u8), Self::CryptoError(alert) => 0x0100 | (alert as u64), Self::CryptoError(alert) => |f: &mut fmt::Formatter<'_>| write!(f, "CRYPTO_ERROR({alert:#x})");
-    }
-    doc_enum! {
-        /// RFC 9114 / RFC 9204 error scope indicating whether an [`H3Error`] terminates the connection or only a single stream.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum H3ErrorScope { "Connection-level error: endpoint must close the QUIC connection (`CONNECTION_CLOSE`)." => Connection; "Stream-level error: only the affected stream is reset (`RESET_STREAM` / `STOP_SENDING`)." => Stream; "Local or transient operational error (e.g. `Incomplete` input or caller `BufferTooSmall`)." => Local; }
+        doc_enum! { /// RFC 9114 / RFC 9204 error scope indicating whether an [`H3Error`] terminates the connection or only a single stream.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum H3ErrorScope { "Connection-level error: endpoint must close the QUIC connection (`CONNECTION_CLOSE`)." => Connection; "Stream-level error: only the affected stream is reset (`RESET_STREAM` / `STOP_SENDING`)." => Stream; "Local or transient operational error (e.g. `Incomplete` input or caller `BufferTooSmall`)." => Local; } }
     }
     macro_rules! define_h3_errors {
         ($($var:ident => ($code:ident, $scope:ident, $msg:literal);)*) => {
             #[doc = "Unified error type returned by `marbhttp-h3` QUIC, QPACK, framing, validation, and connection APIs."]
             #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum H3Error { $(#[doc = $msg] $var,)* #[doc = "Security violation reported by `marbhttp-header-secure`."] HeaderSecurity(SecureError) }
             impl H3Error {
-                #[doc = "Maps this error to the corresponding RFC 9114 / RFC 9204 [`H3ErrorCode`]."] #[inline] pub const fn h3_error_code(self) -> H3ErrorCode { match self { $(Self::$var => H3ErrorCode::$code,)* Self::HeaderSecurity(_) => H3ErrorCode::MessageError } }
-                #[doc = "Alias for [`Self::h3_error_code`] matching `marbhttp-h2`'s `H2Error::error_code`."] #[inline] pub const fn error_code(self) -> H3ErrorCode { self.h3_error_code() }
-                #[doc = "Returns the RFC 9114 / RFC 9204 [`H3ErrorScope`] (`Connection`, `Stream`, or `Local`) for this error."] #[inline] pub const fn scope(self) -> H3ErrorScope { match self { $(Self::$var => H3ErrorScope::$scope,)* Self::HeaderSecurity(_) => H3ErrorScope::Stream } }
-                #[doc = "Returns `true` if this error requires closing the entire HTTP/3 connection."] #[inline] pub const fn is_connection_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Connection) }
-                #[doc = "Returns `true` if this error is scoped to a single HTTP/3 stream."] #[inline] pub const fn is_stream_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Stream) }
-                #[doc = "Returns `true` if this error is a local/transient operational error."] #[inline] pub const fn is_local_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Local) }
+                #[doc = "Maps this error to the corresponding RFC 9114 / RFC 9204 [`H3ErrorCode`]."] #[inline] pub const fn h3_error_code(self) -> H3ErrorCode { match self { $(Self::$var => H3ErrorCode::$code,)* Self::HeaderSecurity(_) => H3ErrorCode::MessageError } } #[doc = "Alias for [`Self::h3_error_code`] matching `marbhttp-h2`'s `H2Error::error_code`."] #[inline] pub const fn error_code(self) -> H3ErrorCode { self.h3_error_code() }
+                #[doc = "Returns the RFC 9114 / RFC 9204 [`H3ErrorScope`] (`Connection`, `Stream`, or `Local`) for this error."] #[inline] pub const fn scope(self) -> H3ErrorScope { match self { $(Self::$var => H3ErrorScope::$scope,)* Self::HeaderSecurity(_) => H3ErrorScope::Stream } } #[doc = "Returns `true` if this error requires closing the entire HTTP/3 connection."] #[inline] pub const fn is_connection_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Connection) } #[doc = "Returns `true` if this error is scoped to a single HTTP/3 stream."] #[inline] pub const fn is_stream_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Stream) } #[doc = "Returns `true` if this error is a local/transient operational error."] #[inline] pub const fn is_local_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Local) }
             }
             impl fmt::Display for H3Error { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { $(Self::$var => f.write_str($msg),)* Self::HeaderSecurity(e) => write!(f, "HTTP/3 header security error: {e}") } } }
             impl core::error::Error for H3Error { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::HeaderSecurity(e) => Some(e), _ => None } } }
         };
     }
     define_h3_errors! {
-        Incomplete => (GeneralProtocolError, Local, "incomplete input"); BufferTooSmall => (GeneralProtocolError, Local, "output buffer too small");
-        VarIntOverflow => (FrameError, Connection, "QUIC variable-length integer overflow"); NonMinimalVarInt => (FrameError, Connection, "non-minimal QUIC variable-length integer encoding");
-        InvalidQuicPacket => (GeneralProtocolError, Connection, "malformed QUIC packet header"); InitialDatagramTooSmall => (GeneralProtocolError, Connection, "client Initial datagram smaller than 1200 bytes");
-        AntiAmplificationLimit => (GeneralProtocolError, Connection, "QUIC 3x anti-amplification budget exceeded"); InvalidAlpn => (GeneralProtocolError, Connection, "TLS ALPN did not negotiate h3");
-        InvalidEncryptionState => (GeneralProtocolError, Connection, "invalid QUIC encryption-level state transition"); ZeroRttReplayRejected => (RequestRejected, Stream, "unsafe HTTP method rejected on 0-RTT early data");
-        RequestRejected => (RequestRejected, Stream, "HTTP/3 request rejected"); InvalidConnectionClose => (GeneralProtocolError, Connection, "malformed QUIC CONNECTION_CLOSE frame");
-        FrameUnexpected => (FrameUnexpected, Connection, "unexpected HTTP/3 frame or reserved HTTP/2 frame type"); FrameError => (FrameError, Connection, "malformed HTTP/3 frame");
-        FrameTooLarge => (ExcessiveLoad, Connection, "HTTP/3 frame payload exceeds configured limit"); DuplicateCriticalStream => (StreamCreationError, Connection, "duplicate critical HTTP/3 unidirectional stream");
-        StreamCreationError => (StreamCreationError, Connection, "disallowed HTTP/3 unidirectional stream type for peer role"); ClosedCriticalStream => (ClosedCriticalStream, Connection, "critical HTTP/3 unidirectional stream closed");
-        MissingSettings => (MissingSettings, Connection, "control stream missing initial SETTINGS frame"); SettingsError => (SettingsError, Connection, "invalid HTTP/3 SETTINGS parameter");
-        IdError => (IdError, Connection, "invalid HTTP/3 stream or push ID"); MaxConcurrentStreamsExceeded => (ExcessiveLoad, Connection, "maximum concurrent HTTP/3 streams exceeded");
-        QpackIntegerOverflow => (QpackDecompressionFailed, Connection, "QPACK integer overflow"); InvalidHuffman => (QpackDecompressionFailed, Connection, "invalid QPACK Huffman encoding");
-        QpackDecompressionFailed => (QpackDecompressionFailed, Connection, "QPACK decompression failed"); QpackEncoderStreamError => (QpackEncoderStreamError, Connection, "QPACK encoder stream error");
-        QpackDecoderStreamError => (QpackDecoderStreamError, Connection, "QPACK decoder stream error"); QpackTableCapacityExceeded => (QpackEncoderStreamError, Connection, "QPACK dynamic table capacity exceeded");
-        QpackBlockedStreamLimit => (QpackDecompressionFailed, Connection, "QPACK blocked stream limit exceeded"); FieldSectionTooLarge => (ExcessiveLoad, Stream, "decoded field section exceeds max size");
-        InvalidPseudoHeader => (MessageError, Stream, "invalid HTTP/3 pseudo-header"); InvalidHeaderName => (MessageError, Stream, "invalid HTTP/3 header name");
-        InvalidHeaderValue => (MessageError, Stream, "invalid HTTP/3 header value"); ForbiddenHeader => (MessageError, Stream, "forbidden HTTP/1.1 connection-specific header");
-        ContentLengthMismatch => (MessageError, Stream, "HTTP/3 DATA length does not match content-length"); BodyTooLarge => (MessageError, Stream, "HTTP/3 request body exceeds configured maximum size");
-        ControlFrameLimitExceeded => (ExcessiveLoad, Connection, "HTTP/3 control, empty DATA, or informational response flood limit exceeded"); ConnectionClosed => (GeneralProtocolError, Connection, "QUIC connection is closed");
-        StreamStopped => (RequestCancelled, Stream, "peer stopped sending on QUIC stream");
+        Incomplete => (GeneralProtocolError, Local, "incomplete input"); BufferTooSmall => (GeneralProtocolError, Local, "output buffer too small"); VarIntOverflow => (FrameError, Connection, "QUIC variable-length integer overflow"); NonMinimalVarInt => (FrameError, Connection, "non-minimal QUIC variable-length integer encoding");
+        InvalidQuicPacket => (GeneralProtocolError, Connection, "malformed QUIC packet header"); InitialDatagramTooSmall => (GeneralProtocolError, Connection, "client Initial datagram smaller than 1200 bytes"); AntiAmplificationLimit => (GeneralProtocolError, Connection, "QUIC 3x anti-amplification budget exceeded"); InvalidAlpn => (GeneralProtocolError, Connection, "TLS ALPN did not negotiate h3");
+        InvalidEncryptionState => (GeneralProtocolError, Connection, "invalid QUIC encryption-level state transition"); ZeroRttReplayRejected => (RequestRejected, Stream, "unsafe HTTP method rejected on 0-RTT early data"); RequestRejected => (RequestRejected, Stream, "HTTP/3 request rejected"); InvalidConnectionClose => (GeneralProtocolError, Connection, "malformed QUIC CONNECTION_CLOSE frame");
+        FrameUnexpected => (FrameUnexpected, Connection, "unexpected HTTP/3 frame or reserved HTTP/2 frame type"); FrameError => (FrameError, Connection, "malformed HTTP/3 frame"); FrameTooLarge => (ExcessiveLoad, Connection, "HTTP/3 frame payload exceeds configured limit"); DuplicateCriticalStream => (StreamCreationError, Connection, "duplicate critical HTTP/3 unidirectional stream");
+        StreamCreationError => (StreamCreationError, Connection, "disallowed HTTP/3 unidirectional stream type for peer role"); ClosedCriticalStream => (ClosedCriticalStream, Connection, "critical HTTP/3 unidirectional stream closed"); MissingSettings => (MissingSettings, Connection, "control stream missing initial SETTINGS frame"); SettingsError => (SettingsError, Connection, "invalid HTTP/3 SETTINGS parameter");
+        IdError => (IdError, Connection, "invalid HTTP/3 stream or push ID"); MaxConcurrentStreamsExceeded => (ExcessiveLoad, Connection, "maximum concurrent HTTP/3 streams exceeded"); QpackIntegerOverflow => (QpackDecompressionFailed, Connection, "QPACK integer overflow"); InvalidHuffman => (QpackDecompressionFailed, Connection, "invalid QPACK Huffman encoding");
+        QpackDecompressionFailed => (QpackDecompressionFailed, Connection, "QPACK decompression failed"); QpackEncoderStreamError => (QpackEncoderStreamError, Connection, "QPACK encoder stream error"); QpackDecoderStreamError => (QpackDecoderStreamError, Connection, "QPACK decoder stream error"); QpackTableCapacityExceeded => (QpackEncoderStreamError, Connection, "QPACK dynamic table capacity exceeded");
+        QpackBlockedStreamLimit => (QpackDecompressionFailed, Connection, "QPACK blocked stream limit exceeded"); FieldSectionTooLarge => (ExcessiveLoad, Stream, "decoded field section exceeds max size"); InvalidPseudoHeader => (MessageError, Stream, "invalid HTTP/3 pseudo-header"); InvalidHeaderName => (MessageError, Stream, "invalid HTTP/3 header name");
+        InvalidHeaderValue => (MessageError, Stream, "invalid HTTP/3 header value"); ForbiddenHeader => (MessageError, Stream, "forbidden HTTP/1.1 connection-specific header"); ContentLengthMismatch => (MessageError, Stream, "HTTP/3 DATA length does not match content-length"); BodyTooLarge => (MessageError, Stream, "HTTP/3 request body exceeds configured maximum size");
+        ControlFrameLimitExceeded => (ExcessiveLoad, Connection, "HTTP/3 control, empty DATA, or informational response flood limit exceeded"); ConnectionClosed => (GeneralProtocolError, Connection, "QUIC connection is closed"); StreamStopped => (RequestCancelled, Stream, "peer stopped sending on QUIC stream");
     }
-    compact_items! {
-        impl From<SecureError> for H3Error { #[inline] fn from(err: SecureError) -> Self { Self::HeaderSecurity(err) } }
-        impl From<SinkOverflow> for H3Error { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
-    }
+    compact_items! { impl From<SecureError> for H3Error { #[inline] fn from(err: SecureError) -> Self { Self::HeaderSecurity(err) } } impl From<SinkOverflow> for H3Error { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } } }
 }
 
 /// RFC 9000 §16 QUIC variable-length integer (`u64` up to `2^62 - 1`) codec.
 pub mod varint {
-    use crate::error::H3Error;
-    use marbhttp_header_secure::ByteSink;
-    pub_consts! {
-        "Maximum representable QUIC variable-length integer (`2^62 - 1`)." => MAX_VARINT: u64 = (1u64 << 62) - 1;
-        "Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`)." => MAX_VARINT_1B: u64 = 63;
-        "Maximum value representable in a 2-byte QUIC VarInt (`2^14 - 1 = 16_383`)." => MAX_VARINT_2B: u64 = 16_383;
-        "Maximum value representable in a 4-byte QUIC VarInt (`2^30 - 1 = 1_073_741_823`)." => MAX_VARINT_4B: u64 = 1_073_741_823;
-        "Largest valid client-initiated bidirectional QUIC stream ID (`2^62 - 4`) for RFC 9114 §5.2 Phase-1 `GOAWAY`." => MAX_CLIENT_BIDI_STREAM_ID: u64 = (1u64 << 62) - 4;
-    }
     compact_items! {
+        use crate::error::H3Error; use marbhttp_header_secure::ByteSink;
+        pub_consts! { "Maximum representable QUIC variable-length integer (`2^62 - 1`)." => MAX_VARINT: u64 = (1u64 << 62) - 1; "Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`)." => MAX_VARINT_1B: u64 = 63; "Maximum value representable in a 2-byte QUIC VarInt (`2^14 - 1 = 16_383`)." => MAX_VARINT_2B: u64 = 16_383; "Maximum value representable in a 4-byte QUIC VarInt (`2^30 - 1 = 1_073_741_823`)." => MAX_VARINT_4B: u64 = 1_073_741_823; "Largest valid client-initiated bidirectional QUIC stream ID (`2^62 - 4`) for RFC 9114 §5.2 Phase-1 `GOAWAY`." => MAX_CLIENT_BIDI_STREAM_ID: u64 = (1u64 << 62) - 4; }
         #[doc = "Returns the encoded byte length (`1`, `2`, `4`, or `8`) for `v`, or `None` if `v > MAX_VARINT`."] #[inline] pub const fn varint_len(v: u64) -> Option<usize> { if v <= MAX_VARINT_1B { Some(1) } else if v <= MAX_VARINT_2B { Some(2) } else if v <= MAX_VARINT_4B { Some(4) } else if v <= MAX_VARINT { Some(8) } else { None } }
         #[doc = "Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`, returning `(value, bytes_consumed)`."] #[inline(always)] pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> { let &first = buf.first().ok_or(H3Error::Incomplete)?; match first >> 6 { 0 => Ok((first as u64, 1)), 1 => Ok(((u16::from_be_bytes(*buf.first_chunk::<2>().ok_or(H3Error::Incomplete)?) & 0x3fff) as u64, 2)), 2 => Ok(((u32::from_be_bytes(*buf.first_chunk::<4>().ok_or(H3Error::Incomplete)?) & 0x3fff_ffff) as u64, 4)), _ => Ok((u64::from_be_bytes(*buf.first_chunk::<8>().ok_or(H3Error::Incomplete)?) & 0x3fff_ffff_ffff_ffff, 8)) } }
         #[doc = "Decodes a QUIC variable-length integer and verifies that it used the minimal-length encoding."] #[inline] pub fn decode_varint_minimal(buf: &[u8]) -> Result<(u64, usize), H3Error> { let (val, len) = decode_varint(buf)?; bail_if!(len != varint_len(val).ok_or(H3Error::VarIntOverflow)?, H3Error::NonMinimalVarInt); Ok((val, len)) }
@@ -155,72 +116,47 @@ pub mod varint {
 
 /// RFC 9114 §7 HTTP/3 frame codecs, `SETTINGS` iterator, RFC 9218 [`H3Priority`], and unidirectional stream types.
 pub mod frame {
-    use crate::{
-        error::H3Error,
-        varint::{decode_varint, encode_varint, encode_varint_vec, varint_len, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B},
-    };
-    use marbhttp_header_secure::ByteSink;
-    define_u64_enum! {
-        /// RFC 9114 §7.2 HTTP/3 frame types.
-        pub enum H3FrameType {
-            Data = 0x00, "`0x00`: Request/response payload bytes."; Headers = 0x01, "`0x01`: QPACK-encoded HTTP header or trailer field section."; CancelPush = 0x03, "`0x03`: Cancels a server push (`push_id`)."; Settings = 0x04, "`0x04`: Connection-level configuration parameters."; PushPromise = 0x05, "`0x05`: Initiates a server push (`push_id` + field section)."; GoAway = 0x07, "`0x07`: Graceful connection shutdown."; Origin = 0x0c, "`0x0c`: RFC 9412 `ORIGIN` frame advertising authoritative origins."; MaxPushId = 0x0d, "`0x0d`: Upper bound on server push IDs."; PriorityUpdateRequest = 0x0f0700, "`0x0f0700`: RFC 9218 `PRIORITY_UPDATE` for a request stream."; PriorityUpdatePush = 0x0f0701, "`0x0f0701`: RFC 9218 `PRIORITY_UPDATE` for a push stream.";
-        }
-        reject 0x02 | 0x06 | 0x08 | 0x09 => H3Error::FrameUnexpected;
-    }
-    define_u64_enum! {
-        /// RFC 9114 §7.2.4.1 / RFC 9204 §5 / RFC 9220 §3 / WebTransport HTTP/3 `SETTINGS` parameter identifiers.
-        pub enum H3SettingId {
-            QpackMaxTableCapacity = 0x01, "`0x01`: `SETTINGS_QPACK_MAX_TABLE_CAPACITY`."; MaxFieldSectionSize = 0x06, "`0x06`: `SETTINGS_MAX_FIELD_SECTION_SIZE`."; QpackBlockedStreams = 0x07, "`0x07`: `SETTINGS_QPACK_BLOCKED_STREAMS`."; EnableConnectProtocol = 0x08, "`0x08`: `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 9220)."; H3Datagram = 0x33, "`0x33`: `SETTINGS_H3_DATAGRAM` (RFC 9297)."; EnableWebTransport = 0x2b603742, "`0x2b603742`: `SETTINGS_ENABLE_WEBTRANSPORT` (WebTransport over HTTP/3)."; WebTransportMaxSessions = 0xc671706a, "`0xc671706a`: `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` (WebTransport over HTTP/3).";
-        }
-        reject 0x02..=0x05 => H3Error::SettingsError;
-    }
-    define_u64_enum! {
-        /// RFC 9114 §6.2 / RFC 9204 §4.2 / WebTransport HTTP/3 unidirectional stream types.
-        pub enum UniStreamType { Control = 0x00, "`0x00`: Control stream."; Push = 0x01, "`0x01`: Push stream."; QpackEncoder = 0x02, "`0x02`: QPACK encoder stream."; QpackDecoder = 0x03, "`0x03`: QPACK decoder stream."; WebTransport = 0x54, "`0x54`: WebTransport unidirectional stream."; }
-    }
-    doc_struct! { /// Decoded RFC 9114 §7.1 HTTP/3 frame header (`Type` + `Length`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct H3FrameHeader { "Frame type." => pub frame_type: H3FrameType, "Payload length in bytes." => pub length: u64 } }
-    doc_struct! { /// A single HTTP/3 `SETTINGS` identifier/value pair.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct H3Setting { "Setting identifier." => pub id: H3SettingId, "Setting value." => pub value: u64 } }
-    /// Canonical RFC 9218 §4 HTTP Extensible Priority type alias (`u` urgency `0..=7`, `i` incremental delivery).
-    pub type H3Priority = marbhttp_header_secure::ExtensiblePriority;
-    doc_enum! {
-        /// Typed RFC 9114 §7.2 HTTP/3 frame borrowing payload slices directly from input wire bytes.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum H3Frame<'a> {
-            "`DATA` (`0x00`) frame." => Data { "Application payload bytes." => payload: &'a [u8] };
-            "`HEADERS` (`0x01`) frame carrying a QPACK-encoded field section." => Headers { "Encoded QPACK field section bytes." => encoded_field_section: &'a [u8] };
-            "`CANCEL_PUSH` (`0x03`) frame." => CancelPush { "Push ID being cancelled." => push_id: u64 };
-            "`SETTINGS` (`0x04`) frame." => Settings { "Raw VarInt key-value pairs (iterate with [`H3SettingsIter`])." => payload: &'a [u8] };
-            "`PUSH_PROMISE` (`0x05`) frame." => PushPromise { "Promised push ID." => push_id: u64, "Encoded QPACK field section bytes." => encoded_field_section: &'a [u8] };
-            "`GOAWAY` (`0x07`) frame." => GoAway { "Highest stream ID (from server) or push ID (from client)." => id: u64 };
-            "RFC 9412 `ORIGIN` (`0x0c`) frame carrying 16-bit length-prefixed ASCII origins (iterate with [`H3OriginIter`])." => Origin { "Raw 16-bit length-prefixed origin entries." => payload: &'a [u8] };
-            "`MAX_PUSH_ID` (`0x0d`) frame." => MaxPushId { "Maximum allowed push ID." => push_id: u64 };
-            "RFC 9218 `PRIORITY_UPDATE` (`0x0f0700`) frame for a request stream." => PriorityUpdateRequest { "Prioritized request stream ID." => element_id: u64, "Structured Fields Priority value." => priority_field_value: &'a [u8] };
-            "RFC 9218 `PRIORITY_UPDATE` (`0x0f0701`) frame for a push stream." => PriorityUpdatePush { "Prioritized push ID." => element_id: u64, "Structured Fields Priority value." => priority_field_value: &'a [u8] };
-            "Unknown / GREASE extension frame to be ignored per RFC 9114 §7.2.8." => Unknown { "Raw frame type identifier." => frame_type: u64, "Raw payload bytes." => payload: &'a [u8] };
-        }
-    }
-    pub_consts! {
-        "RFC 9114 §6.2.2 Push unidirectional stream type identifier (`0x01`)." => UNI_STREAM_PUSH: u64 = 0x01;
-        "WebTransport over HTTP/3 unidirectional stream type identifier (`0x54`)." => UNI_STREAM_WEBTRANSPORT: u64 = 0x54;
-        "WebTransport over HTTP/3 bidirectional stream signal identifier (`0x41`)." => BIDI_STREAM_WEBTRANSPORT: u64 = 0x41;
-        "RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`)." => CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
-        "WebTransport `CLOSE_WEBTRANSPORT_SESSION` capsule type identifier (`0x2843`)." => CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION: u64 = 0x2843;
-        "WebTransport `DRAIN_WEBTRANSPORT_SESSION` capsule type identifier (`0x78ae`)." => CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION: u64 = 0x78ae;
-        "Maximum UTF-8 error message length in a `CLOSE_WEBTRANSPORT_SESSION` capsule (`1024` bytes)." => MAX_WEBTRANSPORT_CLOSE_MSG_LEN: usize = 1024;
-    }
-    doc_enum! {
-        /// RFC 9297 §3.2 HTTP Capsule borrowing its payload slice directly from the stream `DATA` buffer.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum Capsule<'a> {
-            "RFC 9297 §3.5 `DATAGRAM` (`0x00`) capsule carrying an HTTP Datagram payload." => Datagram { "HTTP Datagram payload bytes." => payload: &'a [u8] };
-            "WebTransport `CLOSE_WEBTRANSPORT_SESSION` (`0x2843`) capsule carrying a 32-bit application error code and UTF-8 message." => CloseWebTransportSession { "32-bit application error code." => error_code: u32, "UTF-8 diagnostic message (`<= 1024` bytes)." => message: &'a [u8] };
-            "WebTransport `DRAIN_WEBTRANSPORT_SESSION` (`0x78ae`) capsule signaling graceful session drain." => DrainWebTransportSession;
-            "Unknown or extension capsule type (RFC 9297 §3.2: endpoints skip; intermediaries may forward)." => Unknown { "Raw capsule type VarInt identifier." => capsule_type: u64, "Raw capsule value bytes." => value: &'a [u8] };
-        }
-    }
     compact_items! {
+        use crate::{error::H3Error, varint::{decode_varint, encode_varint, encode_varint_vec, varint_len, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B}};
+        use marbhttp_header_secure::ByteSink;
+        define_u64_enum! { /// RFC 9114 §7.2 HTTP/3 frame types.
+            pub enum H3FrameType { Data = 0x00, "`0x00`: Request/response payload bytes."; Headers = 0x01, "`0x01`: QPACK-encoded HTTP header or trailer field section."; CancelPush = 0x03, "`0x03`: Cancels a server push (`push_id`)."; Settings = 0x04, "`0x04`: Connection-level configuration parameters."; PushPromise = 0x05, "`0x05`: Initiates a server push (`push_id` + field section)."; GoAway = 0x07, "`0x07`: Graceful connection shutdown."; Origin = 0x0c, "`0x0c`: RFC 9412 `ORIGIN` frame advertising authoritative origins."; MaxPushId = 0x0d, "`0x0d`: Upper bound on server push IDs."; PriorityUpdateRequest = 0x0f0700, "`0x0f0700`: RFC 9218 `PRIORITY_UPDATE` for a request stream."; PriorityUpdatePush = 0x0f0701, "`0x0f0701`: RFC 9218 `PRIORITY_UPDATE` for a push stream."; }
+            reject 0x02 | 0x06 | 0x08 | 0x09 => H3Error::FrameUnexpected;
+        }
+        define_u64_enum! { /// RFC 9114 §7.2.4.1 / RFC 9204 §5 / RFC 9220 §3 / WebTransport HTTP/3 `SETTINGS` parameter identifiers.
+            pub enum H3SettingId { QpackMaxTableCapacity = 0x01, "`0x01`: `SETTINGS_QPACK_MAX_TABLE_CAPACITY`."; MaxFieldSectionSize = 0x06, "`0x06`: `SETTINGS_MAX_FIELD_SECTION_SIZE`."; QpackBlockedStreams = 0x07, "`0x07`: `SETTINGS_QPACK_BLOCKED_STREAMS`."; EnableConnectProtocol = 0x08, "`0x08`: `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 9220)."; H3Datagram = 0x33, "`0x33`: `SETTINGS_H3_DATAGRAM` (RFC 9297)."; EnableWebTransport = 0x2b603742, "`0x2b603742`: `SETTINGS_ENABLE_WEBTRANSPORT` (WebTransport over HTTP/3)."; WebTransportMaxSessions = 0xc671706a, "`0xc671706a`: `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` (WebTransport over HTTP/3)."; }
+            reject 0x02..=0x05 => H3Error::SettingsError;
+        }
+        define_u64_enum! { /// RFC 9114 §6.2 / RFC 9204 §4.2 / WebTransport HTTP/3 unidirectional stream types.
+            pub enum UniStreamType { Control = 0x00, "`0x00`: Control stream."; Push = 0x01, "`0x01`: Push stream."; QpackEncoder = 0x02, "`0x02`: QPACK encoder stream."; QpackDecoder = 0x03, "`0x03`: QPACK decoder stream."; WebTransport = 0x54, "`0x54`: WebTransport unidirectional stream."; }
+        }
+        doc_struct! { /// Decoded RFC 9114 §7.1 HTTP/3 frame header (`Type` + `Length`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct H3FrameHeader { "Frame type." => pub frame_type: H3FrameType, "Payload length in bytes." => pub length: u64 } }
+        doc_struct! { /// A single HTTP/3 `SETTINGS` identifier/value pair.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct H3Setting { "Setting identifier." => pub id: H3SettingId, "Setting value." => pub value: u64 } }
+        #[doc = "Canonical RFC 9218 §4 HTTP Extensible Priority type alias (`u` urgency `0..=7`, `i` incremental delivery)."] pub type H3Priority = marbhttp_header_secure::ExtensiblePriority;
+        doc_enum! {
+            /// Typed RFC 9114 §7.2 HTTP/3 frame borrowing payload slices directly from input wire bytes.
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum H3Frame<'a> {
+                "`DATA` (`0x00`) frame." => Data { "Application payload bytes." => payload: &'a [u8] }; "`HEADERS` (`0x01`) frame carrying a QPACK-encoded field section." => Headers { "Encoded QPACK field section bytes." => encoded_field_section: &'a [u8] };
+                "`CANCEL_PUSH` (`0x03`) frame." => CancelPush { "Push ID being cancelled." => push_id: u64 }; "`SETTINGS` (`0x04`) frame." => Settings { "Raw VarInt key-value pairs (iterate with [`H3SettingsIter`])." => payload: &'a [u8] };
+                "`PUSH_PROMISE` (`0x05`) frame." => PushPromise { "Promised push ID." => push_id: u64, "Encoded QPACK field section bytes." => encoded_field_section: &'a [u8] }; "`GOAWAY` (`0x07`) frame." => GoAway { "Highest stream ID (from server) or push ID (from client)." => id: u64 };
+                "RFC 9412 `ORIGIN` (`0x0c`) frame carrying 16-bit length-prefixed ASCII origins (iterate with [`H3OriginIter`])." => Origin { "Raw 16-bit length-prefixed origin entries." => payload: &'a [u8] }; "`MAX_PUSH_ID` (`0x0d`) frame." => MaxPushId { "Maximum allowed push ID." => push_id: u64 };
+                "RFC 9218 `PRIORITY_UPDATE` (`0x0f0700`) frame for a request stream." => PriorityUpdateRequest { "Prioritized request stream ID." => element_id: u64, "Structured Fields Priority value." => priority_field_value: &'a [u8] }; "RFC 9218 `PRIORITY_UPDATE` (`0x0f0701`) frame for a push stream." => PriorityUpdatePush { "Prioritized push ID." => element_id: u64, "Structured Fields Priority value." => priority_field_value: &'a [u8] };
+                "Unknown / GREASE extension frame to be ignored per RFC 9114 §7.2.8." => Unknown { "Raw frame type identifier." => frame_type: u64, "Raw payload bytes." => payload: &'a [u8] };
+            }
+        }
+        pub_consts! {
+            "RFC 9114 §6.2.2 Push unidirectional stream type identifier (`0x01`)." => UNI_STREAM_PUSH: u64 = 0x01; "WebTransport over HTTP/3 unidirectional stream type identifier (`0x54`)." => UNI_STREAM_WEBTRANSPORT: u64 = 0x54; "WebTransport over HTTP/3 bidirectional stream signal identifier (`0x41`)." => BIDI_STREAM_WEBTRANSPORT: u64 = 0x41;
+            "RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`)." => CAPSULE_TYPE_DATAGRAM: u64 = 0x00; "WebTransport `CLOSE_WEBTRANSPORT_SESSION` capsule type identifier (`0x2843`)." => CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION: u64 = 0x2843; "WebTransport `DRAIN_WEBTRANSPORT_SESSION` capsule type identifier (`0x78ae`)." => CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION: u64 = 0x78ae; "Maximum UTF-8 error message length in a `CLOSE_WEBTRANSPORT_SESSION` capsule (`1024` bytes)." => MAX_WEBTRANSPORT_CLOSE_MSG_LEN: usize = 1024;
+        }
+        doc_enum! {
+            /// RFC 9297 §3.2 HTTP Capsule borrowing its payload slice directly from the stream `DATA` buffer.
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum Capsule<'a> {
+                "RFC 9297 §3.5 `DATAGRAM` (`0x00`) capsule carrying an HTTP Datagram payload." => Datagram { "HTTP Datagram payload bytes." => payload: &'a [u8] }; "WebTransport `CLOSE_WEBTRANSPORT_SESSION` (`0x2843`) capsule carrying a 32-bit application error code and UTF-8 message." => CloseWebTransportSession { "32-bit application error code." => error_code: u32, "UTF-8 diagnostic message (`<= 1024` bytes)." => message: &'a [u8] };
+                "WebTransport `DRAIN_WEBTRANSPORT_SESSION` (`0x78ae`) capsule signaling graceful session drain." => DrainWebTransportSession; "Unknown or extension capsule type (RFC 9297 §3.2: endpoints skip; intermediaries may forward)." => Unknown { "Raw capsule type VarInt identifier." => capsule_type: u64, "Raw capsule value bytes." => value: &'a [u8] };
+            }
+        }
         #[doc = "Zero-allocation iterator over `SETTINGS` pairs in a `SETTINGS` frame payload."] #[derive(Clone, Copy, Debug)] pub struct H3SettingsIter<'a> { buf: &'a [u8] }
         #[doc = "Zero-allocation iterator over 16-bit big-endian length-prefixed origin entries in an RFC 9412 `ORIGIN` frame payload."] #[derive(Clone, Copy, Debug)] pub struct H3OriginIter<'a> { buf: &'a [u8] }
         impl H3FrameType {
@@ -249,9 +185,13 @@ pub mod frame {
         }
         #[inline(always)] fn parse_h3_frame_fast<const REQ_ONLY: bool>(buf: &[u8], max_payload_len: usize, allow_push: bool) -> Result<(H3Frame<'_>, usize), H3Error> {
             if let Some(&c) = buf.first_chunk::<10>() {
-                let (raw, n1, len_raw) = if c[0] < 64 { if c[0].wrapping_sub(2) <= 0x0b { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push); } (c[0] as u64, 1usize, u64::from_be_bytes([c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]])) } else if c[0] < 0x80 { let v = (u16::from_be_bytes([c[0], c[1]]) & 0x3fff) as u64; if v <= 0x0d { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push); } (v, 2usize, u64::from_be_bytes([c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]])) } else { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push); };
-                let n2 = 1usize << (len_raw >> 62); let (raw_len, hdr_len) = ((len_raw & 0x3fff_ffff_ffff_ffff) >> (64 - (n2 << 3)), n1 + n2); if raw_len > (max_payload_len as u64) { return Err(H3Error::FrameTooLarge); }
-                let payload_len = raw_len as usize; if payload_len > buf.len() - hdr_len { return Err(H3Error::Incomplete); } let (total, payload) = (hdr_len + payload_len, &buf[hdr_len..hdr_len + payload_len]);
+                let (raw, n1, b1, len_raw) = if c[0] < 64 { if c[0].wrapping_sub(2) <= 0x0b { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push); } (c[0] as u64, 1usize, c[1], u64::from_be_bytes([c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]])) }
+                else if c[0] < 0x80 { let v = (u16::from_be_bytes([c[0], c[1]]) & 0x3fff) as u64; if v <= 0x0d { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push); } (v, 2usize, c[2], u64::from_be_bytes([c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]])) }
+                else { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push); };
+                let tag = (b1 >> 6) as u32; let (raw_len, hdr_len) = ((len_raw & 0x3fff_ffff_ffff_ffff) >> (64 - (8u32 << tag)), n1 + (1usize << tag));
+                if raw_len > (max_payload_len as u64) { return Err(H3Error::FrameTooLarge); }
+                let payload_len = raw_len as usize; if payload_len > buf.len() - hdr_len { return Err(H3Error::Incomplete); }
+                let (total, payload) = (hdr_len + payload_len, &buf[hdr_len..hdr_len + payload_len]);
                 return Ok((match raw { 0 => H3Frame::Data { payload }, 1 => H3Frame::Headers { encoded_field_section: payload }, _ => H3Frame::Unknown { frame_type: raw, payload } }, total));
             } parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push)
         }
@@ -287,12 +227,8 @@ pub mod frame {
         #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental `H3Event::Data` slices."] #[derive(Clone, Debug)] pub struct CapsuleReader { max_capsule_len: usize, hdr_buf: [u8; 16], hdr_len: u8, parsed: Option<(u64, usize)>, payload: alloc::vec::Vec<u8> }
         impl CapsuleReader {
             #[doc = "Creates a new [`CapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload."] #[inline] pub const fn new(max_capsule_len: usize) -> Self { Self { max_capsule_len, hdr_buf: [0; 16], hdr_len: 0, parsed: None, payload: alloc::vec::Vec::new() } }
-            pub_getters! {
-                "Returns the configured maximum capsule payload length in bytes." => pub const fn max_capsule_len(&self) -> usize { self.max_capsule_len };
-                "Returns `true` if no partial capsule header or payload bytes are currently buffered." => pub const fn is_empty(&self) -> bool { self.hdr_len == 0 && self.parsed.is_none() };
-                "Returns the number of partial capsule bytes currently buffered awaiting completion." => pub const fn buffered_len(&self) -> usize { self.hdr_len as usize + self.payload.len() };
-                "Verifies that no truncated trailing capsule bytes remain at stream end (`fin`)." => pub const fn finish(&self) -> Result<(), H3Error> { if self.is_empty() { Ok(()) } else { Err(H3Error::Incomplete) } };
-            }
+            #[doc = "Returns the configured maximum capsule payload length in bytes."] #[inline] pub const fn max_capsule_len(&self) -> usize { self.max_capsule_len } #[doc = "Returns `true` if no partial capsule header or payload bytes are currently buffered."] #[inline] pub const fn is_empty(&self) -> bool { self.hdr_len == 0 && self.parsed.is_none() }
+            #[doc = "Returns the number of partial capsule bytes currently buffered awaiting completion."] #[inline] pub const fn buffered_len(&self) -> usize { self.hdr_len as usize + self.payload.len() } #[doc = "Verifies that no truncated trailing capsule bytes remain at stream end (`fin`)."] #[inline] pub const fn finish(&self) -> Result<(), H3Error> { if self.is_empty() { Ok(()) } else { Err(H3Error::Incomplete) } }
             #[doc = "Resets all buffered partial capsule state."] #[inline] pub fn clear(&mut self) { self.hdr_len = 0; self.parsed = None; self.payload.clear(); }
             #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete [`Capsule`] and returning the count decoded."] pub fn feed(&mut self, mut chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H3Error> {
                 let mut count = 0usize;
@@ -308,11 +244,8 @@ pub mod frame {
 
 /// RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman codec delegating to `marbhttp-header-secure`.
 pub mod huffman {
-    use crate::error::H3Error;
-    use alloc::vec::Vec;
-    use marbhttp_header_secure::huffman as shared;
-    pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
     compact_items! {
+        use crate::error::H3Error; use alloc::vec::Vec; use marbhttp_header_secure::huffman as shared; pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
         #[inline(always)] pub(crate) const fn map_huff_err(e: shared::HuffmanError) -> H3Error { match e { shared::HuffmanError::OutputTooLarge => H3Error::FieldSectionTooLarge, _ => H3Error::InvalidHuffman } }
         #[doc = "Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`."] #[inline(always)] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H3Error> { shared::huffman_decode(input, out, max_out_len).map_err(map_huff_err) }
     }
@@ -320,8 +253,8 @@ pub mod huffman {
 
 /// RFC 9114 §4.2/§4.3 & RFC 9220 HTTP/3 header validation integrated with `marbhttp-header-secure`.
 pub mod validate {
-    pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
     compact_items! {
+        pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
         mod inner {
             marbhttp_header_secure::define_binary_http_validate!("HTTP/3", H3RequestHead, H3ResponseHead, crate::qpack::QpackScratch, crate::error::H3Error, true, false, validate_h3_request_slow, validate_h3_response, validate_h3_trailers, |sc: &crate::qpack::QpackScratch| sc.validation_provenance());
             #[cold] #[inline(never)] pub(super) fn validate_req_cold(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H3RequestHead, crate::error::H3Error> { validate_h3_request_slow(sc, cfg) }
@@ -333,15 +266,8 @@ pub mod validate {
     }
 }
 
-pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
-pub use error::{H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode};
-pub use frame::*;
-pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
-pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
-pub use qpack::*;
-pub use quic::*;
-#[cfg(feature = "tokio-quiche")]
-pub use transport::TokioQuicheTransport;
-pub use transport::{H3TransportDriver, QuicTransport, TransportEvent};
-pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod};
-pub use varint::*;
+compact_items! {
+    pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings}; pub use error::{H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode}; pub use frame::*; pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
+    pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink}; pub use qpack::*; pub use quic::*; #[cfg(feature = "tokio-quiche")] pub use transport::TokioQuicheTransport;
+    pub use transport::{H3TransportDriver, QuicTransport, TransportEvent}; pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod}; pub use varint::*;
+}

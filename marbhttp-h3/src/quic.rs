@@ -1,57 +1,33 @@
 //! RFC 9000 / RFC 9001 QUIC packet header codecs, `StatelessReset`, `CONNECTION_CLOSE`, and encryption-level lifecycle state machine.
 
-use marbhttp_header_secure::ByteSink;
-
-use crate::{
-    error::H3Error,
-    varint::{decode_varint, encode_varint, encode_varint_vec, MAX_VARINT_1B, MAX_VARINT_2B},
-};
-
-pub_consts! {
-    "QUIC version 1 (RFC 9000)." => QUIC_VERSION_1: u32 = 0x0000_0001;
-    "QUIC version 2 (RFC 9369)." => QUIC_VERSION_2: u32 = 0x6b33_43cf;
-    "RFC 9000 §14.1 minimum UDP datagram size for a client `Initial` packet." => MIN_INITIAL_DATAGRAM_LEN: usize = 1200;
-    "RFC 9000 §8.1 anti-amplification multiplier before client address validation." => ANTI_AMPLIFICATION_FACTOR: u64 = 3;
-    "RFC 9001 §5.8 Retry Integrity Tag length in bytes." => RETRY_INTEGRITY_TAG_LEN: usize = 16;
-    "RFC 9000 §10.3 Stateless Reset token length in bytes." => STATELESS_RESET_TOKEN_LEN: usize = 16;
-    "Minimum length of a QUIC Stateless Reset datagram (5 bytes + 16-byte token)." => MIN_STATELESS_RESET_LEN: usize = 21;
-    "Maximum Connection ID length in QUIC v1/v2 (RFC 9000 §17.2)." => MAX_CID_LEN: usize = 20;
-    "HTTP/3 TLS ALPN token (RFC 9114 §3.1)." => ALPN_H3: &[u8] = b"h3";
-    "RFC 9000 §19.19 `CONNECTION_CLOSE` transport frame type (`0x1c`)." => FRAME_CONNECTION_CLOSE_TRANSPORT: u64 = 0x1c;
-    "RFC 9000 §19.19 `CONNECTION_CLOSE` application frame type (`0x1d`)." => FRAME_CONNECTION_CLOSE_APP: u64 = 0x1d;
-}
-doc_enum! {
-    /// RFC 9001 §4.1.3 QUIC encryption levels.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub enum EncryptionLevel { "Initial keys derived from client DCID." => Initial; "0-RTT early-data keys (subject to replay protection)." => ZeroRtt; "TLS 1.3 Handshake keys." => Handshake; "1-RTT application data keys (post-handshake confirmation)." => OneRtt; }
-}
-doc_enum! {
-    /// Replay-safety policy for HTTP/3 requests received at [`EncryptionLevel::ZeroRtt`].
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-    pub enum ZeroRttPolicy { "Reject non-idempotent / unsafe HTTP methods on `0-RTT`; allow safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`)." => #[default] RejectNonIdempotent; "Explicitly permit all HTTP methods on `0-RTT` (application handles replay protection)." => AllowAll; "Reject all `0-RTT` early-data requests." => Disabled; }
-}
-doc_enum! {
-    /// Parsed QUIC Long Header or Short Header packet header (RFC 9000 §17).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum QuicPacketHeader<'a> {
+compact_items! {
+    use marbhttp_header_secure::ByteSink; use crate::{error::H3Error, varint::{decode_varint, encode_varint, encode_varint_vec, MAX_VARINT_1B, MAX_VARINT_2B}};
+    pub_consts! {
+        "QUIC version 1 (RFC 9000)." => QUIC_VERSION_1: u32 = 0x0000_0001; "QUIC version 2 (RFC 9369)." => QUIC_VERSION_2: u32 = 0x6b33_43cf;
+        "RFC 9000 §14.1 minimum UDP datagram size for a client `Initial` packet." => MIN_INITIAL_DATAGRAM_LEN: usize = 1200; "RFC 9000 §8.1 anti-amplification multiplier before client address validation." => ANTI_AMPLIFICATION_FACTOR: u64 = 3;
+        "RFC 9001 §5.8 Retry Integrity Tag length in bytes." => RETRY_INTEGRITY_TAG_LEN: usize = 16; "RFC 9000 §10.3 Stateless Reset token length in bytes." => STATELESS_RESET_TOKEN_LEN: usize = 16;
+        "Minimum length of a QUIC Stateless Reset datagram (5 bytes + 16-byte token)." => MIN_STATELESS_RESET_LEN: usize = 21; "Maximum Connection ID length in QUIC v1/v2 (RFC 9000 §17.2)." => MAX_CID_LEN: usize = 20;
+        "HTTP/3 TLS ALPN token (RFC 9114 §3.1)." => ALPN_H3: &[u8] = b"h3"; "RFC 9000 §19.19 `CONNECTION_CLOSE` transport frame type (`0x1c`)." => FRAME_CONNECTION_CLOSE_TRANSPORT: u64 = 0x1c;
+        "RFC 9000 §19.19 `CONNECTION_CLOSE` application frame type (`0x1d`)." => FRAME_CONNECTION_CLOSE_APP: u64 = 0x1d;
+    }
+    doc_enum! { /// RFC 9001 §4.1.3 QUIC encryption levels.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum EncryptionLevel { "Initial keys derived from client DCID." => Initial; "0-RTT early-data keys (subject to replay protection)." => ZeroRtt; "TLS 1.3 Handshake keys." => Handshake; "1-RTT application data keys (post-handshake confirmation)." => OneRtt; } }
+    doc_enum! { /// Replay-safety policy for HTTP/3 requests received at [`EncryptionLevel::ZeroRtt`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)] pub enum ZeroRttPolicy { "Reject non-idempotent / unsafe HTTP methods on `0-RTT`; allow safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`)." => #[default] RejectNonIdempotent; "Explicitly permit all HTTP methods on `0-RTT` (application handles replay protection)." => AllowAll; "Reject all `0-RTT` early-data requests." => Disabled; } }
+    doc_enum! { /// Parsed QUIC Long Header or Short Header packet header (RFC 9000 §17).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum QuicPacketHeader<'a> {
         "Long Header `Initial` packet (RFC 9000 §17.2.2)." => Initial { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Address validation token." => token: &'a [u8], "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8 };
         "Long Header `0-RTT` early-data packet (RFC 9000 §17.2.3)." => ZeroRtt { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8 };
         "Long Header `Handshake` packet (RFC 9000 §17.2.4)." => Handshake { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8 };
         "Long Header `Retry` packet (RFC 9000 §17.2.5)." => Retry { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Opaque Retry Token." => retry_token: &'a [u8], "16-byte Retry Integrity Tag." => integrity_tag: [u8; RETRY_INTEGRITY_TAG_LEN] };
         "Long Header `VersionNegotiation` packet (`version == 0`, RFC 9000 §17.2.1)." => VersionNegotiation { "Destination CID." => dcid: &'a [u8], "Source CID." => scid: &'a [u8], "Raw big-endian 4-byte supported version list." => versions: &'a [u8] };
         "Short Header `1-RTT` protected packet (RFC 9000 §17.3.1)." => ShortOneRtt { "Latency spin bit (`0x20`)." => spin_bit: bool, "Key phase bit (`0x04`)." => key_phase: bool, "Packet number length (`1..=4`)." => pn_len: u8, "Destination CID." => dcid: &'a [u8] };
-    }
-}
-doc_enum! {
-    /// RFC 9000 §19.19 `CONNECTION_CLOSE` frame (`0x1c` transport or `0x1d` application).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ConnectionCloseFrame<'a> {
+    } }
+    doc_enum! { /// RFC 9000 §19.19 `CONNECTION_CLOSE` frame (`0x1c` transport or `0x1d` application).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ConnectionCloseFrame<'a> {
         "Transport-layer `CONNECTION_CLOSE` (`0x1c`)." => Transport { "QUIC transport error code." => error_code: u64, "Triggering QUIC frame type (`0` if unknown)." => frame_type: u64, "UTF-8 diagnostic reason phrase." => reason: &'a [u8] };
         "Application-layer `CONNECTION_CLOSE` (`0x1d`, carrying an HTTP/3 error code)." => Application { "Application error code (see [`crate::error::H3ErrorCode`])." => error_code: u64, "UTF-8 diagnostic reason phrase." => reason: &'a [u8] };
-    }
-}
-
-compact_items! {
+    } }
     impl<'a> QuicPacketHeader<'a> {
         #[doc = "Returns the [`EncryptionLevel`] associated with this packet header, or `None` for `Retry` / `VersionNegotiation`."] #[inline] pub const fn encryption_level(&self) -> Option<EncryptionLevel> { match self { Self::Initial { .. } => Some(EncryptionLevel::Initial), Self::ZeroRtt { .. } => Some(EncryptionLevel::ZeroRtt), Self::Handshake { .. } => Some(EncryptionLevel::Handshake), Self::ShortOneRtt { .. } => Some(EncryptionLevel::OneRtt), Self::Retry { .. } | Self::VersionNegotiation { .. } => None } }
         #[doc = "Returns an iterator over supported `u32` versions for a `VersionNegotiation` header."] #[inline] pub fn version_list(&self) -> Option<VersionListIter<'a>> { match self { Self::VersionNegotiation { versions, .. } => Some(VersionListIter { data: versions }), _ => None } }
@@ -60,7 +36,6 @@ compact_items! {
     impl Iterator for VersionListIter<'_> { type Item = u32; #[inline] fn next(&mut self) -> Option<Self::Item> { let (&c, r) = self.data.split_first_chunk::<4>()?; self.data = r; Some(u32::from_be_bytes(c)) } #[inline] fn size_hint(&self) -> (usize, Option<usize>) { (self.data.len() / 4, Some(self.data.len() / 4)) } }
     impl ExactSizeIterator for VersionListIter<'_> {}
     #[inline(always)] const fn long_pkt_type(v: u32, raw: u8, enc: bool) -> u8 { if v == QUIC_VERSION_2 { (if enc { raw + 1 } else { raw.wrapping_sub(1) }) & 3 } else { raw } }
-
     #[cold] #[inline(never)] fn parse_quic_long_slow(buf: &[u8]) -> Result<(QuicPacketHeader<'_>, usize), H3Error> {
         let first = buf[0]; bail_if!(buf.len() < 7, H3Error::Incomplete); let (version, dcid_len) = (u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]), buf[5] as usize);
         bail_if!(version != 0 && dcid_len > MAX_CID_LEN, H3Error::InvalidQuicPacket); bail_if!(buf.len() < 7 + dcid_len, H3Error::Incomplete); let (dcid, scid_len, pos) = (&buf[6..6 + dcid_len], buf[6 + dcid_len] as usize, 7 + dcid_len);
@@ -83,22 +58,18 @@ compact_items! {
     }
     #[inline(always)] fn write_long_prefix(first: u8, version: u32, dcid: &[u8], scid: &[u8], hdr: &mut [u8; 64]) -> usize { hdr[0] = first; hdr[1..5].copy_from_slice(&version.to_be_bytes()); hdr[5] = dcid.len() as u8; let pos = 6 + dcid.len(); hdr[6..pos].copy_from_slice(dcid); hdr[pos] = scid.len() as u8; hdr[pos + 1..pos + 1 + scid.len()].copy_from_slice(scid); pos + 1 + scid.len() }
     #[inline(always)] fn check_long_hdr(version: u32, dcid: &[u8], scid: &[u8], pn_len: u8) -> Result<(), H3Error> { bail_if!(version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket); Ok(()) }
-    #[cold] #[inline(never)] fn encode_quic_packet_header_slow<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
-        match *header {
-            QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } => { bail_if!(dcid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket); let mut hdr = [0u8; 1 + MAX_CID_LEN]; hdr[0] = 0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1); hdr[1..1 + dcid.len()].copy_from_slice(dcid); out.try_extend_from_slice(&hdr[..1 + dcid.len()])?; Ok(1 + dcid.len()) }
-            QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len } => { check_long_hdr(version, dcid, scid, pn_len)?; let mut hdr = [0u8; 64]; let mut pos = write_long_prefix(0xc0 | (long_pkt_type(version, 0, true) << 4) | (pn_len - 1), version, dcid, scid, &mut hdr); if token.is_empty() { hdr[pos] = 0; pos += 1 + encode_varint(payload_len, &mut hdr[pos + 1..])?; out.try_extend_from_slice(&hdr[..pos])?; return Ok(pos); } pos += encode_varint(token.len() as u64, &mut hdr[pos..])?; if pos + token.len() + 8 <= hdr.len() { hdr[pos..pos + token.len()].copy_from_slice(token); pos += token.len(); pos += encode_varint(payload_len, &mut hdr[pos..])?; out.try_extend_from_slice(&hdr[..pos])?; Ok(pos) } else { crate::write_atomic(out, |out| { out.reserve(pos + token.len() + 8); out.try_extend_from_slice(&hdr[..pos])?; out.try_extend_from_slice(token)?; encode_varint_vec(payload_len, out)?; Ok(()) }) } }
-            QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len } | QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len } => { check_long_hdr(version, dcid, scid, pn_len)?; let mut hdr = [0u8; 64]; let mut pos = write_long_prefix(0xc0 | (long_pkt_type(version, if matches!(*header, QuicPacketHeader::ZeroRtt { .. }) { 1 } else { 2 }, true) << 4) | (pn_len - 1), version, dcid, scid, &mut hdr); pos += encode_varint(payload_len, &mut hdr[pos..])?; out.try_extend_from_slice(&hdr[..pos])?; Ok(pos) }
-            QuicPacketHeader::Retry { version, dcid, scid, retry_token, integrity_tag } => { check_long_hdr(version, dcid, scid, 1)?; bail_if!(retry_token.is_empty(), H3Error::InvalidQuicPacket); let mut hdr = [0u8; 64]; let pos = write_long_prefix(0xc0 | (long_pkt_type(version, 3, true) << 4), version, dcid, scid, &mut hdr); crate::write_atomic(out, |out| { out.reserve(pos + retry_token.len() + RETRY_INTEGRITY_TAG_LEN); for p in [&hdr[..pos], retry_token, &integrity_tag] { out.try_extend_from_slice(p)?; } Ok(()) }) }
-            QuicPacketHeader::VersionNegotiation { dcid, scid, versions } => { bail_if!(dcid.len() > 255 || scid.len() > 255 || versions.is_empty() || (versions.len() & 3) != 0, H3Error::InvalidQuicPacket); crate::write_atomic(out, |out| { out.reserve(7 + dcid.len() + scid.len() + versions.len()); for p in [&[0x80, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid, versions] { out.try_extend_from_slice(p)?; } Ok(()) }) }
-        }
-    }
-    #[doc = "Encodes a [`QuicPacketHeader`] into any [`ByteSink`], returning the number of bytes written."] #[inline(always)] pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
-        match *header {
-            QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } if (1..=4).contains(&pn_len) && let Ok(&d) = <&[u8; 8]>::try_from(dcid) => { out.try_extend_from_slice(&[0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])?; Ok(9) }
-            QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len } if version != 0 && (1..=4).contains(&pn_len) && token.is_empty() && payload_len > MAX_VARINT_1B && payload_len <= MAX_VARINT_2B && let (Ok(&d), Ok(&s)) = (<&[u8; 8]>::try_from(dcid), <&[u8; 8]>::try_from(scid)) => { let (first, v, p) = (0xc0 | (long_pkt_type(version, 0, true) << 4) | (pn_len - 1), version.to_be_bytes(), ((payload_len as u16) | 0x4000).to_be_bytes()); out.try_extend_from_slice(&[first, v[0], v[1], v[2], v[3], 8, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], 8, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 0, p[0], p[1]])?; Ok(26) }
-            _ => encode_quic_packet_header_slow(header, out),
-        }
-    }
+    #[cold] #[inline(never)] fn encode_quic_packet_header_slow<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> { match *header {
+        QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } => { bail_if!(dcid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket); let mut hdr = [0u8; 1 + MAX_CID_LEN]; hdr[0] = 0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1); hdr[1..1 + dcid.len()].copy_from_slice(dcid); out.try_extend_from_slice(&hdr[..1 + dcid.len()])?; Ok(1 + dcid.len()) }
+        QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len } => { check_long_hdr(version, dcid, scid, pn_len)?; let mut hdr = [0u8; 64]; let mut pos = write_long_prefix(0xc0 | (long_pkt_type(version, 0, true) << 4) | (pn_len - 1), version, dcid, scid, &mut hdr); if token.is_empty() { hdr[pos] = 0; pos += 1 + encode_varint(payload_len, &mut hdr[pos + 1..])?; out.try_extend_from_slice(&hdr[..pos])?; return Ok(pos); } pos += encode_varint(token.len() as u64, &mut hdr[pos..])?; if pos + token.len() + 8 <= hdr.len() { hdr[pos..pos + token.len()].copy_from_slice(token); pos += token.len(); pos += encode_varint(payload_len, &mut hdr[pos..])?; out.try_extend_from_slice(&hdr[..pos])?; Ok(pos) } else { crate::write_atomic(out, |out| { out.reserve(pos + token.len() + 8); out.try_extend_from_slice(&hdr[..pos])?; out.try_extend_from_slice(token)?; encode_varint_vec(payload_len, out)?; Ok(()) }) } }
+        QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len } | QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len } => { check_long_hdr(version, dcid, scid, pn_len)?; let mut hdr = [0u8; 64]; let mut pos = write_long_prefix(0xc0 | (long_pkt_type(version, if matches!(*header, QuicPacketHeader::ZeroRtt { .. }) { 1 } else { 2 }, true) << 4) | (pn_len - 1), version, dcid, scid, &mut hdr); pos += encode_varint(payload_len, &mut hdr[pos..])?; out.try_extend_from_slice(&hdr[..pos])?; Ok(pos) }
+        QuicPacketHeader::Retry { version, dcid, scid, retry_token, integrity_tag } => { check_long_hdr(version, dcid, scid, 1)?; bail_if!(retry_token.is_empty(), H3Error::InvalidQuicPacket); let mut hdr = [0u8; 64]; let pos = write_long_prefix(0xc0 | (long_pkt_type(version, 3, true) << 4), version, dcid, scid, &mut hdr); crate::write_atomic(out, |out| { out.reserve(pos + retry_token.len() + RETRY_INTEGRITY_TAG_LEN); for p in [&hdr[..pos], retry_token, &integrity_tag] { out.try_extend_from_slice(p)?; } Ok(()) }) }
+        QuicPacketHeader::VersionNegotiation { dcid, scid, versions } => { bail_if!(dcid.len() > 255 || scid.len() > 255 || versions.is_empty() || (versions.len() & 3) != 0, H3Error::InvalidQuicPacket); crate::write_atomic(out, |out| { out.reserve(7 + dcid.len() + scid.len() + versions.len()); for p in [&[0x80, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid, versions] { out.try_extend_from_slice(p)?; } Ok(()) }) }
+    } }
+    #[doc = "Encodes a [`QuicPacketHeader`] into any [`ByteSink`], returning the number of bytes written."] #[inline(always)] pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> { match *header {
+        QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } if (1..=4).contains(&pn_len) && let Ok(&d) = <&[u8; 8]>::try_from(dcid) => { out.try_extend_from_slice(&[0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])?; Ok(9) }
+        QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len } if version != 0 && (1..=4).contains(&pn_len) && token.is_empty() && payload_len > MAX_VARINT_1B && payload_len <= MAX_VARINT_2B && let (Ok(&d), Ok(&s)) = (<&[u8; 8]>::try_from(dcid), <&[u8; 8]>::try_from(scid)) => { let (first, v, p) = (0xc0 | (long_pkt_type(version, 0, true) << 4) | (pn_len - 1), version.to_be_bytes(), ((payload_len as u16) | 0x4000).to_be_bytes()); out.try_extend_from_slice(&[first, v[0], v[1], v[2], v[3], 8, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], 8, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 0, p[0], p[1]])?; Ok(26) }
+        _ => encode_quic_packet_header_slow(header, out),
+    } }
     #[doc = "Detects an RFC 9000 §10.3 Stateless Reset datagram in constant time over the trailing 16-byte token."] #[inline] pub fn detect_stateless_reset(datagram: &[u8], expected_token: &[u8; STATELESS_RESET_TOKEN_LEN]) -> bool { datagram.len() >= MIN_STATELESS_RESET_LEN && (datagram[0] & 0xc0) == 0x40 && datagram[datagram.len() - STATELESS_RESET_TOKEN_LEN..].iter().zip(expected_token).fold(0u8, |acc, (&a, &b)| acc | (a ^ b)) == 0 }
     #[doc = "Parses an RFC 9000 §19.19 `CONNECTION_CLOSE` frame from `buf`."] pub fn parse_connection_close(buf: &[u8]) -> Result<(ConnectionCloseFrame<'_>, usize), H3Error> {
         let (ty, mut pos) = decode_varint(buf)?; bail_if!(ty != FRAME_CONNECTION_CLOSE_TRANSPORT && ty != FRAME_CONNECTION_CLOSE_APP, H3Error::InvalidConnectionClose); let (error_code, n1) = decode_varint(&buf[pos..])?; pos += n1;
@@ -107,12 +78,7 @@ compact_items! {
     }
     #[doc = "Encodes an RFC 9000 §19.19 `CONNECTION_CLOSE` frame into any [`ByteSink`]."] pub fn encode_connection_close<S: ByteSink + ?Sized>(frame: &ConnectionCloseFrame<'_>, out: &mut S) -> Result<usize, H3Error> { let (ty, error_code, frame_type, reason) = match *frame { ConnectionCloseFrame::Transport { error_code, frame_type, reason } => (FRAME_CONNECTION_CLOSE_TRANSPORT, error_code, Some(frame_type), reason), ConnectionCloseFrame::Application { error_code, reason } => (FRAME_CONNECTION_CLOSE_APP, error_code, None, reason) }; crate::write_atomic(out, |out| { encode_varint_vec(ty, out)?; encode_varint_vec(error_code, out)?; if let Some(ft) = frame_type { encode_varint_vec(ft, out)?; } encode_varint_vec(reason.len() as u64, out)?; out.try_extend_from_slice(reason)?; Ok(()) }) }
     #[doc = "Returns `true` if `method` is an RFC 9110 §9.2.1 safe HTTP method permitted on `0-RTT`."] #[inline] pub fn is_safe_zero_rtt_method(method: &[u8]) -> bool { matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE") }
-
-    #[doc = "RFC 9000 / RFC 9001 QUIC encryption-level and anti-amplification lifecycle state machine."] #[derive(Clone, Debug, PartialEq, Eq)] pub struct QuicLifecycle {
-        level: EncryptionLevel, zero_rtt_accepted: bool, alpn_h3_negotiated: bool, handshake_confirmed: bool, address_validated: bool,
-        bytes_received_before_validation: u64, bytes_sent_before_validation: u64, key_phase: bool, key_updates: u32, highest_pn_by_phase: [Option<u64>; 2],
-        zero_rtt_policy: ZeroRttPolicy, path_challenges_pending: u32, migrations_completed: u32, closed: bool,
-    }
+    #[doc = "RFC 9000 / RFC 9001 QUIC encryption-level and anti-amplification lifecycle state machine."] #[derive(Clone, Debug, PartialEq, Eq)] pub struct QuicLifecycle { level: EncryptionLevel, zero_rtt_accepted: bool, alpn_h3_negotiated: bool, handshake_confirmed: bool, address_validated: bool, bytes_received_before_validation: u64, bytes_sent_before_validation: u64, key_phase: bool, key_updates: u32, highest_pn_by_phase: [Option<u64>; 2], zero_rtt_policy: ZeroRttPolicy, path_challenges_pending: u32, migrations_completed: u32, closed: bool }
     impl_default! { QuicLifecycle => Self::new(ZeroRttPolicy::RejectNonIdempotent); }
     impl QuicLifecycle {
         #[doc = "Creates a new [`QuicLifecycle`] starting at [`EncryptionLevel::Initial`]."] pub const fn new(zero_rtt_policy: ZeroRttPolicy) -> Self { Self { level: EncryptionLevel::Initial, zero_rtt_accepted: false, alpn_h3_negotiated: false, handshake_confirmed: false, address_validated: false, bytes_received_before_validation: 0, bytes_sent_before_validation: 0, key_phase: false, key_updates: 0, highest_pn_by_phase: [None, None], zero_rtt_policy, path_challenges_pending: 0, migrations_completed: 0, closed: false } }
