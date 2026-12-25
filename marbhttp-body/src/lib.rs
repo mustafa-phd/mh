@@ -32,12 +32,14 @@ pub use crate::encode::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, encode_chunk_end_with_trailers, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyEncoder, ChunkedEncoder,
     ClEncoder, EncodeError, EncodePolicy, ResumableTrailerEncoder, VectoredChunk, VectoredTrailer,
 };
+pub use crate::form::{form_decode_into, form_decode_slice, FormConfig, FormDecoder, FormEncoder, FormError, FormIter, FormStep};
 #[cfg(feature = "std")]
 pub use crate::io::{BodyReader, BodyWriter};
 pub use crate::multipart::{
     byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, MultipartConfig, MultipartDecoder, MultipartEncoder,
     MultipartError, MultipartStep,
 };
+pub use crate::sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseStep};
 pub use marbhttp_header_secure::{ByteSink, RequestMethod, SinkOverflow, SliceSink};
 
 compact_items! {
@@ -109,9 +111,11 @@ compact_items! {
     }
 }
 
+pub mod form;
 #[cfg(feature = "std")]
 pub mod io;
 pub mod multipart;
+pub mod sse;
 
 /// Zero-copy, `no_std`, safe outbound HTTP/1.1 body encoders targeting any [`ByteSink`].
 pub mod encode {
@@ -594,6 +598,10 @@ compact_items! {
     }
     #[inline(always)] const fn response_has_no_body(code: u16, m: RequestMethod) -> bool { matches!(m, RequestMethod::Head) || (matches!(m, RequestMethod::Connect) && code >= 200 && code < 300) || (code >= 100 && code < 200) || code == 204 || code == 304 }
 
+    #[inline(always)] pub(crate) fn find_eol_simd(s: &[u8]) -> Option<usize> {
+        let idx = scan_bytes_swar::<false>(s);
+        if idx == usize::MAX { None } else { Some(idx) }
+    }
     #[inline(always)] fn scan_bytes_swar<const COLON: bool>(s: &[u8]) -> usize {
         let mut i = if COLON {
             let (mut base, (c16, r16)) = (0usize, s.as_chunks::<16>());
