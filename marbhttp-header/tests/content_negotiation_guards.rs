@@ -83,4 +83,37 @@ def_items! {
         for bad in [b"123".as_slice(), b"en-", b"-en", b"en--US", b"abcdefghi", b"en-123456789", b"en_US", b"*-US", b"en;q=1.5", b"en;q=0.1234", b"en;level=1", b"en fr"] { assert!(parse_accept_language(bad).is_err(), "expected error for {:?}", core::str::from_utf8(bad)); }
         assert_eq!((parse_accept_language(b"en_US"), parse_accept_language(b"en;q=1.5")), (Err(MediaError::InvalidAcceptLanguage), Err(MediaError::InvalidWeight)));
     }
+
+    #[test] fn accept_and_language_negotiate_large_candidate_and_range_sets() {
+        let mut hdr = Vec::new();
+        for i in 0..36u8 {
+            if i > 0 { hdr.extend_from_slice(b", "); }
+            let q = format!("0.{:03}", 100 + (i as u16) * 20);
+            hdr.extend_from_slice(format!("application/vnd.t{i};q={q}").as_bytes());
+        }
+        hdr.extend_from_slice(b", application/vnd.t22;q=0, */*;q=0.05");
+        let acc = parse_accept(&hdr).unwrap();
+        let owned: Vec<Vec<u8>> = (0..24u8).map(|i| format!("application/vnd.t{i}").into_bytes()).collect();
+        let offered: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let expected = offered.iter().copied().max_by_key(|&m| acc.quality(m)).filter(|&m| acc.quality(m) > 0);
+        assert_eq!(acc.negotiate(&offered), expected);
+        assert_eq!(acc.negotiate(&offered), Some(b"application/vnd.t23".as_slice()));
+        assert_eq!(acc.negotiate(&[b"application/vnd.t22"]), None);
+
+        let mut lhdr = Vec::new();
+        for i in 0..34u8 {
+            if i > 0 { lhdr.extend_from_slice(b", "); }
+            let c1 = (b'a' + (i / 26)) as char;
+            let c2 = (b'a' + (i % 26)) as char;
+            lhdr.extend_from_slice(format!("{c1}{c2}-US;q=0.{:03}", 100 + (i as u16) * 20).as_bytes());
+        }
+        lhdr.extend_from_slice(b", ax-US;q=0, *;q=0.01");
+        let al = parse_accept_language(&lhdr).unwrap();
+        let lowned: Vec<Vec<u8>> = (0..24u8).map(|i| format!("{}{}-us", (b'a' + (i / 26)) as char, (b'a' + (i % 26)) as char).into_bytes()).collect();
+        let loffered: Vec<&[u8]> = lowned.iter().map(Vec::as_slice).collect();
+        let lexpected = loffered.iter().copied().max_by_key(|&t| al.quality(t)).filter(|&t| al.quality(t) > 0);
+        assert_eq!(al.negotiate(&loffered), lexpected);
+        assert_eq!(al.negotiate(&loffered), Some(b"aw-us".as_slice()));
+        assert_eq!(al.negotiate(&[b"ax-US"]), None);
+    }
 }

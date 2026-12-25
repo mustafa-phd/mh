@@ -1,3 +1,11 @@
+//! Standard 65-variant [`KnownHeader`] enum, O(1) classifier, and compact [`HeaderIndex`].
+//!
+//! # Examples
+//! ```
+//! use marbhttp_header_secure::{classify_known_header, KnownHeader};
+//! assert_eq!(classify_known_header(b"Content-Type"), Some(KnownHeader::ContentType));
+//! assert_eq!(KnownHeader::ContentType.as_str(), "content-type");
+//! ```
 use crate::{compact_items, impl_default, Header, Span};
 
 macro_rules! define_known_headers {

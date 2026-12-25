@@ -1,4 +1,14 @@
 //! RFC 9651 Structured Field Values (`sfv`) and RFC 9218 §4 HTTP Extensible Priority parser and encoder.
+//!
+//! # Examples
+//! ```
+//! use marbhttp_header_secure::{ExtensiblePriority, SliceSink};
+//! let p = ExtensiblePriority::parse(b"u=1, i").unwrap();
+//! let mut buf = [0u8; 16];
+//! let mut sink = SliceSink::new(&mut buf);
+//! p.encode(&mut sink).unwrap();
+//! assert_eq!((p.urgency, p.incremental, sink.as_slice()), (1, true, b"u=1, i".as_slice()));
+//! ```
 
 use crate::{compact_items, doc_struct, impl_default, ByteSink, SinkOverflow};
 
@@ -63,9 +73,7 @@ pub mod sfv {
         #[inline] fn walk_raw_string<'a>(raw: &'a [u8], mut on_slice: impl FnMut(&'a [u8]) -> Result<(), SfvError>) -> Result<(), SfvError> {
             let mut i = 0usize; while i < raw.len() {
                 let next = scan_clean_quoted(raw, i); if next > i { on_slice(&raw[i..next])?; }
-                if next == raw.len() { break; }
-                ensure!(raw[next] == b'\\' && matches!(raw.get(next + 1), Some(b'"' | b'\\')), SfvError::InvalidSyntax);
-                on_slice(&raw[next + 1..next + 2])?; i = next + 2;
+                if next == raw.len() { break; } ensure!(raw[next] == b'\\' && matches!(raw.get(next + 1), Some(b'"' | b'\\')), SfvError::InvalidSyntax); on_slice(&raw[next + 1..next + 2])?; i = next + 2;
             } Ok(()) }
         #[inline] fn is_valid_raw_string(s: &[u8]) -> bool { walk_raw_string(s, |_| Ok(())).is_ok() }
         #[inline] fn finish_member_delim(raw: &[u8], pos: &mut usize) -> Result<bool, SfvError> {
@@ -79,22 +87,17 @@ pub mod sfv {
             ensure!(int_digits > 0, SfvError::InvalidSyntax); if s.get(*i) == Some(&b'.') {
                 ensure!(allow_dec, SfvError::InvalidSyntax); ensure!(int_digits <= 12, SfvError::NumberOutOfRange); *i += 1; let (mut frac_val, mut frac) = (0i64, 0u8);
                 while let Some(&b) = s.get(*i) { let d = b.wrapping_sub(b'0'); if d > 9 { break; } frac += 1; ensure!(frac <= 3, SfvError::InvalidSyntax); (frac_val, *i) = (frac_val * 10 + d as i64, *i + 1); }
-                ensure!(frac > 0, SfvError::InvalidSyntax); let total = val * 1000 + frac_val * match frac { 1 => 100, 2 => 10, _ => 1 };
-                return Ok(BareItem::Decimal(if neg { -total } else { total }));
+                ensure!(frac > 0, SfvError::InvalidSyntax); let total = val * 1000 + frac_val * match frac { 1 => 100, 2 => 10, _ => 1 }; return Ok(BareItem::Decimal(if neg { -total } else { total }));
             } Ok(BareItem::Integer(if neg { -val } else { val })) }
         fn parse_bare_item<'a>(s: &'a [u8], i: &mut usize) -> Result<BareItem<'a>, SfvError> {
             match *s.get(*i).ok_or(SfvError::InvalidSyntax)? {
                 b'-' | b'0'..=b'9' => parse_int_or_dec(s, i, true),
                 b'?' => { *i += 1; let res = match *s.get(*i).ok_or(SfvError::InvalidSyntax)? { b'0' => false, b'1' => true, _ => return Err(SfvError::InvalidSyntax) }; *i += 1; Ok(BareItem::Boolean(res)) }
-                b'"' => { *i += 1; let start = *i; loop { *i = scan_clean_quoted(s, *i); match s.get(*i) {
-                    Some(b'"') => { let out = &s[start..*i]; *i += 1; return Ok(BareItem::String(out)); }
-                    Some(b'\\') => { *i += 1; ensure!(matches!(s.get(*i), Some(b'"' | b'\\')), SfvError::InvalidSyntax); *i += 1; }
-                    _ => return Err(SfvError::InvalidSyntax), } } }
+                b'"' => { *i += 1; let start = *i; loop { *i = scan_clean_quoted(s, *i); match s.get(*i) { Some(b'"') => { let out = &s[start..*i]; *i += 1; return Ok(BareItem::String(out)); } Some(b'\\') => { *i += 1; ensure!(matches!(s.get(*i), Some(b'"' | b'\\')), SfvError::InvalidSyntax); *i += 1; } _ => return Err(SfvError::InvalidSyntax) } } }
                 b':' => { *i += 1; let (out, nx) = split_byte_swar(&s[*i..], b':'); ensure!(nx.is_some() && is_valid_sfv_base64(out), SfvError::InvalidSyntax); *i += out.len() + 1; Ok(BareItem::ByteSequence(out)) }
                 b'@' => { *i += 1; match parse_int_or_dec(s, i, false)? { BareItem::Integer(n) => Ok(BareItem::Date(n)), _ => Err(SfvError::InvalidSyntax) } }
                 b'%' => { *i += 1; ensure!(s.get(*i) == Some(&b'"'), SfvError::InvalidSyntax); *i += 1; let (out, nx) = split_byte_swar(&s[*i..], b'"'); ensure!(nx.is_some() && is_valid_display_string(out), SfvError::InvalidSyntax); *i += out.len() + 1; Ok(BareItem::DisplayString(out)) }
-                b'A'..=b'Z' | b'a'..=b'z' | b'*' => { let start = *i; let end = scan_token_end(s, start).ok_or(SfvError::InvalidSyntax)?; *i = end; Ok(BareItem::Token(&s[start..end])) }
-                _ => Err(SfvError::InvalidSyntax), } }
+                b'A'..=b'Z' | b'a'..=b'z' | b'*' => { let start = *i; let end = scan_token_end(s, start).ok_or(SfvError::InvalidSyntax)?; *i = end; Ok(BareItem::Token(&s[start..end])) } _ => Err(SfvError::InvalidSyntax), } }
         fn parse_params<'a>(s: &'a [u8], i: &mut usize) -> Result<Params<'a>, SfvError> {
             let start = *i; while s.get(*i) == Some(&b';') { *i += 1; skip_sp(s, i); parse_key(s, i)?; if s.get(*i) == Some(&b'=') { *i += 1; parse_bare_item(s, i)?; } } Ok(Params(&s[start..*i])) }
         #[inline(always)] fn parse_params_opt<'a>(s: &'a [u8], i: &mut usize) -> Result<Params<'a>, SfvError> { if s.get(*i) == Some(&b';') { parse_params(s, i) } else { Ok(Params::EMPTY) } }
@@ -135,8 +138,12 @@ pub mod sfv {
                 let (k, v) = item?; if (entries.len() + 1) * 2 > tab.len() { (tab, mask) = rebuild(&entries, tab.len() * 2); } let mut s = hash_key(k) & mask;
                 loop { let e = tab[s]; if e == 0 { tab[s] = (entries.len() + 1) as u32; entries.push((k, v)); break; } let idx = (e - 1) as usize; if entries[idx].0 == k { entries[idx].1 = v; break; } s = (s + 1) & mask; }
             } for &(k, v) in &entries { write_param_kv(k, v, out)?; } Ok(()) }
-        #[cfg(not(feature = "alloc"))] #[inline(always)] fn bloom_mark(once: &mut [u64; 8], dup: &mut [u64; 8], h: usize) { let (w, b) = ((h >> 6) & 7, 1u64 << (h & 63)); dup[w] |= once[w] & b; once[w] |= b; }
-        #[cfg(not(feature = "alloc"))] #[inline(always)] fn bloom_has(dup: &[u64; 8], h: usize) -> bool { (dup[(h >> 6) & 7] & (1u64 << (h & 63))) != 0 }
+        #[cfg(not(feature = "alloc"))] fn bloom_dedup_params<'a, S: ByteSink + ?Sized, I: Iterator<Item = Result<ParamEntry<'a>, SfvError>>>(mk: impl Fn() -> I, last_for: impl Fn(usize, &'a [u8], BareItem<'a>) -> BareItem<'a>, out: &mut S) -> Result<(), SfvError> {
+            let (mut once, mut dup) = ([0u64; 8], [0u64; 8]);
+            for item in mk() { let h = hash_key(item?.0); let (w, b) = ((h >> 6) & 7, 1u64 << (h & 63)); dup[w] |= once[w] & b; once[w] |= b; }
+            for (idx, item) in mk().enumerate() { let (k, v) = item?; let h = hash_key(k);
+                if (dup[(h >> 6) & 7] & (1u64 << (h & 63))) == 0 { write_param_kv(k, v, out)?; }
+                else if !mk().take(idx).any(|p| p.is_ok_and(|(pk, _)| pk == k)) { write_param_kv(k, last_for(idx, k, v), out)?; } } Ok(()) }
         #[inline] fn try_dedup_params<'a, S: ByteSink + ?Sized>(mut iter: impl Iterator<Item = Result<ParamEntry<'a>, SfvError>>, out: &mut S) -> Result<bool, SfvError> {
             let (mut entries, mut tab, mut len) = ([(&[][..], BareItem::Boolean(true)); 32], [0u8; 64], 0usize);
             #[cfg(feature = "alloc")] let mut spill = None;
@@ -146,27 +153,20 @@ pub mod sfv {
                         if len == 32 { #[cfg(feature = "alloc")] { spill = Some((k, v)); break; } #[cfg(not(feature = "alloc"))] return Ok(false); }
                         (entries[len], tab[s], len) = ((k, v), (len + 1) as u8, len + 1); break;
                     } let idx = (e - 1) as usize; if entries[idx].0 == k { entries[idx].1 = v; break; } s = (s + 1) & 63; }
-                #[cfg(feature = "alloc")] if spill.is_some() { break; }
-            }
+                #[cfg(feature = "alloc")] if spill.is_some() { break; } }
             #[cfg(feature = "alloc")] if let Some(first) = spill { write_dedup_alloc(&entries, core::iter::once(Ok(first)).chain(iter), out)?; return Ok(true); }
             for &(k, v) in &entries[..len] { write_param_kv(k, v, out)?; } Ok(true) }
         fn write_params<S: ByteSink + ?Sized>(params: &[(&[u8], BareItem<'_>)], out: &mut S) -> Result<(), SfvError> {
             if params.is_empty() { return Ok(()); } else if params.len() == 1 { let (k, v) = params[0]; ensure!(is_valid_key(k), SfvError::InvalidKey); return write_param_kv(k, v, out); }
-            if try_dedup_params(params.iter().map(|&(k, v)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, v)) }), out)? { return Ok(()); }
-            #[cfg(not(feature = "alloc"))] {
-                let (mut once, mut dup) = ([0u64; 8], [0u64; 8]); for &(k, _) in params { ensure!(is_valid_key(k), SfvError::InvalidKey); bloom_mark(&mut once, &mut dup, hash_key(k)); }
-                for (idx, &(k, v)) in params.iter().enumerate() {
-                    if !bloom_has(&dup, hash_key(k)) { write_param_kv(k, v, out)?; continue; }
-                    if !params[..idx].iter().any(|&(pk, _)| pk == k) { write_param_kv(k, params[idx..].iter().rev().find(|&&(pk, _)| pk == k).map_or(v, |&(_, pv)| pv), out)?; }
-                } } Ok(()) }
+            let mk = || params.iter().map(|&(k, v)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, v)) });
+            if try_dedup_params(mk(), out)? { return Ok(()); }
+            #[cfg(not(feature = "alloc"))] bloom_dedup_params(mk, |idx, k, v| params[idx..].iter().rev().find(|&&(pk, _)| pk == k).map_or(v, |&(_, pv)| pv), out)?;
+            Ok(()) }
         fn write_parsed_params<S: ByteSink + ?Sized>(params: Params<'_>, out: &mut S) -> Result<(), SfvError> {
-            if params.is_empty() || try_dedup_params(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), out)? { return Ok(()); }
-            #[cfg(not(feature = "alloc"))] {
-                let (mut once, mut dup) = ([0u64; 8], [0u64; 8]); for (k, _) in params.iter() { bloom_mark(&mut once, &mut dup, hash_key(k)); }
-                for (idx, (k, v)) in params.iter().enumerate() {
-                    if !bloom_has(&dup, hash_key(k)) { write_param_kv(k, as_parsed_bare(v), out)?; continue; }
-                    if !params.iter().take(idx).any(|(pk, _)| pk == k) { write_param_kv(k, as_parsed_bare(params.get(k).unwrap_or(BareItem::Boolean(true))), out)?; }
-                } } Ok(()) }
+            let mk = || params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v))));
+            if params.is_empty() || try_dedup_params(mk(), out)? { return Ok(()); }
+            #[cfg(not(feature = "alloc"))] bloom_dedup_params(mk, |_, k, _| as_parsed_bare(params.get(k).unwrap_or(BareItem::Boolean(true))), out)?;
+            Ok(()) }
         fn write_inner_list_entries<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
             out.try_push(b'(')?; for (idx, &(bare, iparams)) in items.iter().enumerate() { if idx > 0 { out.try_push(b' ')?; } write_bare_item(bare, out)?; write_params(iparams, out)?; }
             out.try_push(b')')?; write_params(params, out) }

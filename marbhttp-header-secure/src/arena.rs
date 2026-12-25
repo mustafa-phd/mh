@@ -30,9 +30,7 @@ compact_items! {
             let had_hi = self.inline_hdr_len > 16 || !self.heap_headers.is_empty();
             (self.inline_buf_len, self.inline_hdr_len, self.inline_prov_packed, self.never_indexed_mask, self.last_clean_val) = (0, 0, 0, 0, CLEAN_SPAN_NONE);
             if had_hi { (self.static_name_mask, self.static_val_mask, self.non_forbidden_mask, self.pchar_val_mask) = (0, 0, 0, 0); }
-            if !self.heap_buf.is_empty() { self.heap_buf.clear(); }
-            if !self.heap_headers.is_empty() { self.heap_headers.clear(); }
-            if !self.never_indexed_extra.is_empty() { self.never_indexed_extra.clear(); } }
+            self.heap_buf.clear(); self.heap_headers.clear(); self.never_indexed_extra.clear(); }
         #[doc = "Returns the contiguous backing byte buffer."] #[inline(always)] pub fn buffer(&self) -> &[u8] { if self.heap_buf.is_empty() { &self.inline_buf[..self.inline_buf_len] } else { &self.heap_buf } }
         #[doc = "Returns the decoded [`Header`] span slice."] #[inline(always)] pub fn headers(&self) -> &[Header] { if self.heap_headers.is_empty() { &self.inline_headers[..self.inline_hdr_len] } else { &self.heap_headers } }
         #[doc = "Returns the number of decoded headers."] #[inline(always)] pub fn len(&self) -> usize { if self.heap_headers.is_empty() { self.inline_hdr_len } else { self.heap_headers.len() } }
@@ -132,11 +130,9 @@ compact_items! {
         #[doc = "Looks up contiguous `(name_and_value, name_len, val_len)` by monotonic absolute index."] #[inline(always)] pub fn get_absolute_packed(&self, abs_idx: u64) -> Option<(&[u8], usize, usize)> { let e = self.get_absolute_meta(abs_idx)?; let (s, nl, vl) = (e.off as usize, e.name_len as usize, e.val_len as usize); Some((&self.buf[s..s + nl + vl], nl, vl)) }
         #[doc = "Iterates resident [`ArenaEntry`] items from oldest to newest."] #[inline] pub fn iter_oldest_to_newest(&self) -> impl Iterator<Item = ArenaEntry<M>> + '_ { let mask = self.entries.len().wrapping_sub(1); (0..self.count).map(move |i| self.entries[self.head.wrapping_add(i) & mask]) }
         #[cold] #[inline(never)] fn grow_entries(&mut self) {
-            let mut next = vec![ArenaEntry::<M>::default(); (self.entries.len() * 2).max(16)]; if self.count > 0 {
-                let tail = self.entries.len() - self.head;
-                if tail >= self.count { next[..self.count].copy_from_slice(&self.entries[self.head..self.head + self.count]); }
-                else { next[..tail].copy_from_slice(&self.entries[self.head..]); next[tail..self.count].copy_from_slice(&self.entries[..self.count - tail]); }
-            } (self.entries, self.head) = (next, 0); }
+            let mut next = vec![ArenaEntry::<M>::default(); (self.entries.len() * 2).max(16)];
+            if self.count > 0 { let tail = self.entries.len() - self.head; if tail >= self.count { next[..self.count].copy_from_slice(&self.entries[self.head..self.head + self.count]); } else { next[..tail].copy_from_slice(&self.entries[self.head..]); next[tail..self.count].copy_from_slice(&self.entries[..self.count - tail]); } }
+            (self.entries, self.head) = (next, 0); }
         #[cold] #[inline(never)] fn ensure_buf_len(&mut self, needed: usize) {
             let target = if self.buf.is_empty() { needed.max(self.capacity.min(512) + FIELD_BLOCK_INLINE_PAD) } else { needed.max(self.buf.len().saturating_mul(2)) };
             self.buf.resize(target, 0); }
@@ -164,8 +160,7 @@ compact_items! {
         /// Inserts contiguous `pair` (`name || value`) split at `name_len` with `meta`, evicting oldest entries as needed.
         #[inline] pub fn insert_packed(&mut self, pair: &[u8], name_len: usize, meta: M, clear_on_oversize: bool) -> Option<u64> {
             let (add, val_len) = (pair.len(), pair.len() - name_len); let (off, entry_size) = self.prepare_insert(name_len, val_len, clear_on_oversize)?;
-            copy_short_inline(&mut self.buf[off..off + add], pair); self.data_len = off + add; Some(self.push_entry(off as u32, name_len, val_len, entry_size, meta))
-        }
+            copy_short_inline(&mut self.buf[off..off + add], pair); self.data_len = off + add; Some(self.push_entry(off as u32, name_len, val_len, entry_size, meta)) }
         /// Inserts `(name, value)` with `meta`, evicting oldest entries as needed.
         #[inline] pub fn insert(&mut self, name: &[u8], value: &[u8], meta: M, clear_on_oversize: bool) -> Option<u64> {
             let (off, entry_size) = self.prepare_insert(name.len(), value.len(), clear_on_oversize)?; let add = name.len() + value.len();
@@ -225,20 +220,14 @@ compact_items! {
         #[doc = "Returns the number of entries stored in this map."] #[inline(always)] pub const fn len(&self) -> usize { self.table.len }
         #[doc = "Returns `true` if this map contains no entries."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.table.len == 0 }
         #[doc = "Returns the allocated hash-table slot capacity."] #[inline(always)] pub fn capacity(&self) -> usize { self.table.keys.len() }
-        #[doc = "Clears all entries while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) {
-            if self.table.len > 0 { for (k, v) in self.table.keys.iter_mut().zip(&mut self.vals) { if *k != INTMAP_EMPTY { (*k, *v) = (INTMAP_EMPTY, None); } } (self.max_val, self.table.len) = (None, 0); }
-        }
+        #[doc = "Clears all entries while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) { if self.table.len > 0 { for (k, v) in self.table.keys.iter_mut().zip(&mut self.vals) { if *k != INTMAP_EMPTY { (*k, *v) = (INTMAP_EMPTY, None); } } (self.max_val, self.table.len) = (None, 0); } }
         #[cold] #[inline(never)] fn get_max(&self) -> Option<&V> { self.max_val.as_deref() }
         #[cold] #[inline(never)] fn get_mut_max(&mut self) -> Option<&mut V> { self.max_val.as_deref_mut() }
         #[cold] #[inline(never)] fn insert_max(&mut self, value: V) -> Option<V> { match &mut self.max_val { Some(b) => Some(core::mem::replace(b, value)), None => { (self.max_val, self.table.len) = (Some(Box::new(value)), self.table.len + 1); None } } }
         #[cold] #[inline(never)] fn remove_max(&mut self) -> Option<V> { let prev = self.max_val.take().map(|b| *b); if prev.is_some() { self.table.len -= 1; } prev }
-        #[doc = "Returns a shared reference to the value for `key`, if present."] #[inline(always)] pub fn get(&self, key: u64) -> Option<&V> {
-            if self.table.len == 0 { None } else if key == INTMAP_EMPTY { self.get_max() } else { self.table.find(key).and_then(|i| self.vals.get(i)?.as_ref()) } }
-        #[doc = "Returns `true` if `key` is present in this map."] #[inline(always)] pub fn contains_key(&self, key: u64) -> bool {
-            if self.table.len == 0 { false } else if key == INTMAP_EMPTY { self.max_val.is_some() } else { self.table.find(key).is_some() } }
-        #[doc = "Returns a mutable reference to the value for `key`, if present."] #[inline(always)] pub fn get_mut(&mut self, key: u64) -> Option<&mut V> {
-            if self.table.len == 0 { None } else if key == INTMAP_EMPTY { self.get_mut_max() } else { let i = self.table.find(key)?; self.vals.get_mut(i)?.as_mut() }
-        }
+        #[doc = "Returns a shared reference to the value for `key`, if present."] #[inline(always)] pub fn get(&self, key: u64) -> Option<&V> { if self.table.len == 0 { None } else if key == INTMAP_EMPTY { self.get_max() } else { self.table.find(key).and_then(|i| self.vals.get(i)?.as_ref()) } }
+        #[doc = "Returns `true` if `key` is present in this map."] #[inline(always)] pub fn contains_key(&self, key: u64) -> bool { if self.table.len == 0 { false } else if key == INTMAP_EMPTY { self.max_val.is_some() } else { self.table.find(key).is_some() } }
+        #[doc = "Returns a mutable reference to the value for `key`, if present."] #[inline(always)] pub fn get_mut(&mut self, key: u64) -> Option<&mut V> { if self.table.len == 0 { None } else if key == INTMAP_EMPTY { self.get_mut_max() } else { let i = self.table.find(key)?; self.vals.get_mut(i)?.as_mut() } }
         #[cold] #[inline(never)] fn grow(&mut self) {
             let new_cap = (self.table.keys.len() * 2).max(16); let mut next_vals = Vec::with_capacity(new_cap); next_vals.resize_with(new_cap, || None);
             let old_vals = &mut self.vals; self.table.rehash_keys(|old_i, new_i| next_vals[new_i] = old_vals[old_i].take()); self.vals = next_vals; }
