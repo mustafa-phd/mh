@@ -146,6 +146,7 @@ pub mod _swar {
         let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12; (t + (n >= P10[t]) as usize) as u64 }
     #[doc = "Skips ASCII OWS (`' '` / `'\\t'`) starting at `i`."] #[inline(always)] pub fn skip_ows(s: &[u8], i: usize) -> usize { super::skip_ows(s, i) }
     #[doc = "Splits `s` on the first `delim` byte using SWAR 8-byte scanning."] #[inline(always)] pub fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) { super::split_byte_swar(s, delim) }
+    #[doc = "Scans an RFC 9110 quoted-string body starting at `i`, returning the index of the closing `\"`."] #[inline(always)] pub fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> { super::scan_quoted_checked(s, i, super::is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1) }
     #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) } }
 }
 compact_items! {
@@ -179,12 +180,21 @@ compact_items! {
     #[inline(always)] pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize {
         while i + 8 <= s.len() { let w = read_le_u64(s, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\'); if m != 0 { return i + (m.trailing_zeros() >> 3) as usize; } i += 8; }
         while i < s.len() { let b = s[i]; if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' { break; } i += 1; } i }
+    #[inline(always)] pub(crate) fn scan_quoted_checked<E: Copy>(s: &[u8], start: usize, bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E) -> Result<(&[u8], usize, bool), E> {
+        let (mut i, mut esc) = (start, false); loop {
+            i = scan_clean_quoted(s, i); let &b = s.get(i).ok_or(syn_err)?;
+            if b == b'"' { return Ok((&s[start..i], i + 1, esc)); } else if b == b'\\' { let &c = s.get(i + 1).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); (esc, i) = (true, i + 2); } else { bail_if!(bad(b), ctl_err); i += 1; } } }
+    #[inline(always)] pub(crate) fn write_quoted_escaped<S: ByteSink + ?Sized, E: From<SinkOverflow>>(val: &[u8], bad: impl Fn(u8) -> bool, err: E, out: &mut S) -> Result<(), E> {
+        out.try_push(b'"')?; let mut i = 0usize; while i < val.len() {
+            let next = scan_clean_quoted(val, i); if next > i { out.try_extend_from_slice(&val[i..next])?; }
+            if next == val.len() { break; } let b = val[next]; bail_if!(bad(b), err); if b == b'"' || b == b'\\' { out.try_extend_from_slice(&[b'\\', b])?; } else { out.try_push(b)?; } i = next + 1;
+        } Ok(out.try_push(b'"')?) }
+    #[inline(always)] pub(crate) fn find_byte_from(s: &[u8], i: usize, delim: u8) -> usize { i + split_byte_swar(&s[i..], delim).0.len() }
     #[derive(Clone, Debug)] pub(crate) struct StreamCursor<'a> { pub rest: &'a [u8], pub started: bool, pub done: bool }
     impl<'a> StreamCursor<'a> {
         #[inline(always)] pub const fn new(rest: &'a [u8]) -> Self { Self { rest, started: false, done: false } }
         #[inline(always)] pub fn step<T, E>(&mut self, empty_err: Option<E>, f: impl FnOnce(&'a [u8]) -> Result<(T, Option<&'a [u8]>), E>) -> Option<Result<T, E>> {
-            if self.done { return None; }
-            if !self.started { self.started = true; self.rest = trim_ows(self.rest); if self.rest.is_empty() { self.done = true; return empty_err.map(Err); } }
+            if self.done { return None; } else if !self.started { self.started = true; self.rest = trim_ows(self.rest); if self.rest.is_empty() { self.done = true; return empty_err.map(Err); } }
             match f(self.rest) { Ok((v, nx)) => { match nx { Some(r) => self.rest = r, None => self.done = true } Some(Ok(v)) } Err(e) => { self.done = true; Some(Err(e)) } } } }
     #[inline(always)] pub(crate) fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
         let mut i = 0usize; while i + 8 <= s.len() { let m = _swar::word_has_mask(read_le_u64(s, i), delim); if m != 0 { let p = i + (m.trailing_zeros() >> 3) as usize; return (&s[..p], Some(&s[p + 1..])); } i += 8; }
@@ -203,13 +213,6 @@ compact_items! {
     #[inline(always)] pub(crate) fn bad_alnum_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] { let b = bad_alnum(c); let mut r = [0u8; 16]; for i in 0..16 { r[i] = b[i] & mask[i]; } r }
     #[inline(always)] pub(crate) fn us_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = (if c[i] == b'_' { 0xff } else { 0 }) & mask[i]; } r }
     #[inline(always)] pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool { is_nonzero16(us_mask16(c, &LEN_MASK[nl])) }
-    #[inline(always)] pub(crate) fn scan_ge16_pos(v: &[u8], f: fn(&[u8; 16]) -> [u8; 16]) -> usize {
-        let l = v.len(); if l <= 32 { if is_nonzero16(f(chunk16(v, 0))) { return 0; } return if l == 16 || !is_nonzero16(f(chunk16(v, l - 16))) { l } else { l - 16 }; }
-        let ((chunks64, _), mut off) = (v.as_chunks::<64>(), 0usize);
-        for ch in chunks64 { if is_nonzero16(or16(or16(f(chunk16(ch, 0)), f(chunk16(ch, 16))), or16(f(chunk16(ch, 32)), f(chunk16(ch, 48))))) { return off; } off += 64; }
-        if l - off >= 32 { if is_nonzero16(or16(f(chunk16(v, off)), f(chunk16(v, off + 16)))) { return off; } off += 32; }
-        if l - off >= 16 { if is_nonzero16(f(chunk16(v, off))) { return off; } off += 16; }
-        if off == l || !is_nonzero16(f(chunk16(v, l - 16))) { l } else { l - 16 } }
     #[inline(always)] pub(crate) fn classify_name_kind(n: &[u8]) -> NameKind { use NameKind::*; match n.len() {
         4 if is_host_name_4(n, 0) => Host, 6 if eq_ascii_4(n, 0, b"expe") && (read_le_u16(n, 4) | 0x2020) == u16::from_le_bytes(*b"ct") => Expect,
         7 if eq_ascii_4(n, 0, b"upgr") && eq_ascii_4(n, 3, b"rade") => Upgrade, 10 if is_connection_name_10(n, 0) => Connection,

@@ -15,7 +15,7 @@
 //! ```
 
 use crate::{
-    bail_if, classify_known_header, compact_items, doc_enum, ensure, impl_error_display, is_tchar, read_le_u32, read_le_u64,
+    bail_if, classify_known_header, compact_items, doc_enum, ensure, impl_error_display, is_tchar,
     sink::write_atomic,
     split_byte_swar, trim_ows,
     uri::{self, HostKind},
@@ -56,8 +56,7 @@ compact_items! {
     #[inline] fn write_comma_list<S: ByteSink + ?Sized, T>(items: impl IntoIterator<Item = T>, out: &mut S, mut write_one: impl FnMut(T, &mut S) -> Result<(), CorsError>) -> Result<usize, CorsError> { write_atomic(out, |s| { let mut first = true; for item in items { if !first { s.try_extend_from_slice(b", ")?; } first = false; write_one(item, s)?; } ensure!(!first, CorsError::Empty); Ok(()) }) }
     impl<'a> Origin<'a> {
         #[inline] fn parse_tuple_trimmed(s: &'a [u8]) -> Result<Self, CorsError> {
-            let (scheme, auth) = if s.len() >= 8 && read_le_u64(s, 0) == u64::from_le_bytes(*b"https://") { (&s[..5], &s[8..]) }
-            else if s.len() >= 7 && read_le_u32(s, 0) == u32::from_le_bytes(*b"http") && &s[4..7] == b"://" { (&s[..4], &s[7..]) }
+            let (scheme, auth) = if let Some(sl) = uri::fast_http_scheme_len(s) { (&s[..sl], &s[sl + 3..]) }
             else { let col = s.iter().position(|&b| b == b':').ok_or(CorsError::InvalidOrigin)?; ensure!(s.get(col..col + 3) == Some(b"://") && uri::scheme_valid(&s[..col]), CorsError::InvalidOrigin); (&s[..col], &s[col + 3..]) };
             let parsed = uri::parse_authority_no_empty_port(auth).ok_or(CorsError::InvalidOrigin)?;
             Ok(Self::Tuple { scheme, host: parsed.host_slice(auth), host_kind: parsed.kind(), port: parsed.port() }) }
