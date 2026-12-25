@@ -23,6 +23,9 @@ Fetched corpora (pinned to verified commit SHAs / SHA-256 digests):
   3. WPT urltestdata.json          (WHATWG / RFC 3986 URI/URL edge cases)
   4. qpackers/qifs                 (RFC 9204 QPACK interop vectors)
   5. narfindustries/http-garden    (HTTP Garden smuggling & differential vectors)
+  6. nodejs/llhttp                 (HTTP/1.1 request & response parser fixtures)
+  7. WPT eventsource/resources     (WHATWG Server-Sent Events test fixtures)
+  8. kazu-yamamoto/h3spec          (RFC 9114 / RFC 9204 HTTP/3 conformance vectors)
 
 Options:
   --dir <path>   Destination cache directory (default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora).
@@ -153,6 +156,7 @@ fetch_git_repo() {
     local name="$1"
     local url="$2"
     local pinned_sha="$3"
+    local sparse_path="${4:-}"
     local dest="$CORPORA_DIR/$name"
 
     if [[ ! "$pinned_sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
@@ -186,6 +190,10 @@ fetch_git_repo() {
             return 1
         fi
         verify_git_checkout_sha "$dest" "$expected_sha" || return 1
+        if [[ -n "$sparse_path" && ! -d "$dest/$sparse_path" ]]; then
+            echo "[corpora] [ERROR] $name: cached sparse path '$dest/$sparse_path' is missing (pass --refresh to re-fetch)" >&2
+            return 1
+        fi
         printf '[corpora] [CACHED] %s @ %s -> %s\n' "$name" "${expected_sha:0:12}" "$dest"
         CACHED=$((CACHED + 1))
         return 0
@@ -202,10 +210,26 @@ fetch_git_repo() {
     tmp_dest="$(mktemp -d "$STAGE_DIR/${name}.XXXXXX")"
     chmod 0700 "$tmp_dest"
 
-    if git -C "$tmp_dest" init -q \
-        && git -C "$tmp_dest" remote add origin "$url" \
-        && git -C "$tmp_dest" fetch --depth 1 -q origin "$expected_sha" 2>/dev/null \
-        && git -C "$tmp_dest" checkout -q FETCH_HEAD 2>/dev/null; then
+    local fetch_ok=0
+    if [[ -n "$sparse_path" ]]; then
+        if git -C "$tmp_dest" init -q \
+            && git -C "$tmp_dest" remote add origin "$url" \
+            && git -C "$tmp_dest" config core.sparseCheckout true \
+            && printf '%s\n' "$sparse_path" > "$tmp_dest/.git/info/sparse-checkout" \
+            && git -C "$tmp_dest" fetch --depth 1 --filter=blob:none -q origin "$expected_sha" 2>/dev/null \
+            && git -C "$tmp_dest" checkout -q FETCH_HEAD 2>/dev/null; then
+            fetch_ok=1
+        fi
+    else
+        if git -C "$tmp_dest" init -q \
+            && git -C "$tmp_dest" remote add origin "$url" \
+            && git -C "$tmp_dest" fetch --depth 1 -q origin "$expected_sha" 2>/dev/null \
+            && git -C "$tmp_dest" checkout -q FETCH_HEAD 2>/dev/null; then
+            fetch_ok=1
+        fi
+    fi
+
+    if [[ "$fetch_ok" -eq 1 ]]; then
         if ! verify_git_checkout_sha "$tmp_dest" "$expected_sha"; then
             rm -rf "$tmp_dest"
             return 1
@@ -331,6 +355,16 @@ main() {
     fetch_git_repo "http-garden" \
         "https://github.com/narfindustries/http-garden.git" \
         "b417e806c1b15e8ea0b9312f81a91fbdcbc7a83e"
+    fetch_git_repo "llhttp" \
+        "https://github.com/nodejs/llhttp.git" \
+        "485eb19ecd469c37e40e3d5ae444415c7c4b2eae"
+    fetch_git_repo "wpt-eventsource" \
+        "https://github.com/web-platform-tests/wpt.git" \
+        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
+        "eventsource/resources/"
+    fetch_git_repo "h3spec" \
+        "https://github.com/kazu-yamamoto/h3spec.git" \
+        "45444f7cb9b4bbe7a9a7295144352ab16c3064ed"
 
     printf '[corpora] Summary: dir=%s fetched=%d cached=%d failed=%d\n' "$CORPORA_DIR" "$FETCHED" "$CACHED" "$FAILED"
     printf '[corpora] Run with: cargo run --release -p bench --bin rfc_conformance -- --corpora-dir %s\n' "$CORPORA_DIR"
