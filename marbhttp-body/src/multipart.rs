@@ -132,11 +132,7 @@ compact_items! {
         }
         fn parse_delim_suffix(&self, after: &[u8]) -> Result<DelimSuffix, ME> {
             if after.is_empty() { return Ok(DelimSuffix::NeedMore); }
-            if after[0] == b'-' {
-                if after.len() < 2 { return Ok(DelimSuffix::NeedMore); } else if after[1] != b'-' { return Ok(DelimSuffix::NotDelimiter); }
-                if after.len() == 2 { return Ok(DelimSuffix::Close(2)); }
-                return Ok(if self.scan_pad_eol(&after[2..], true)? == DelimSuffix::NotDelimiter { DelimSuffix::NotDelimiter } else { DelimSuffix::Close(2) });
-            }
+            if after[0] == b'-' { return Ok(if after.len() < 2 { DelimSuffix::NeedMore } else if after[1] == b'-' { DelimSuffix::Close(2) } else { DelimSuffix::NotDelimiter }); }
             self.scan_pad_eol(after, true)
         }
         #[inline] fn begin_part(&mut self) -> Result<(), ME> { let next = self.part_count.checked_add(1).ok_or(ME::TooManyParts)?; bail_if!(next > self.config.max_parts, ME::TooManyParts); (self.part_count, self.part_header_count, self.part_header_bytes, self.hdr_scanned, self.hdr_colon, self.last_header_has_underscore, self.part_body_bytes, self.state) = (next, 0, 0, 0, usize::MAX, false, 0, DecState::Headers); Ok(()) }

@@ -83,15 +83,24 @@ fn multipart_rfc2046_nested_prefix_and_binary_delimiters() {
         assert_eq!(parts[1].1, b"second", "step_sz={step_sz}");
     }
 
-    // Double-dash non-close suffixes (--bnd--nested, --bnd---, --bnd--\rX) are rejected as delimiters when lookahead is present.
-    let body_dd = b"a\r\n--bnd--nested\r\n--bnd---\r\n--bnd--\rX\r\nb";
-    let mut wire_dd = Vec::new();
-    wire_dd.extend_from_slice(b"pre\r\n--bnd--notclose\r\n--bnd\r\n\r\n");
-    wire_dd.extend_from_slice(body_dd);
-    wire_dd.extend_from_slice(b"\r\n--bnd--\r\n");
-    let parts_dd = decode_multipart_split(&wire_dd, bnd, MultipartConfig::new(), wire_dd.len()).unwrap();
-    assert_eq!(parts_dd.len(), 1);
-    assert_eq!(parts_dd[0].1, body_dd);
+    // Closing boundary followed by \r + non-\n (or invalid suffix) must return MalformedDelimiter identically across full and 1-byte split decoding.
+    for bad_close in [
+        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r \n".as_slice(),
+        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\x06\n",
+        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r*",
+        b"--bnd\r\n\r\nhi\r\n--bnd--  \t\rX",
+        b"--bnd--\rX",
+        b"--bnd\r\n\r\nhi\r\n--bnd--nested\r\n",
+    ] {
+        for strict in [true, false] {
+            let cfg = MultipartConfig::new().with_strict_crlf(strict);
+            let full = decode_multipart_split(bad_close, bnd, cfg, bad_close.len());
+            assert_eq!(full, Err(MultipartError::MalformedDelimiter), "full strict={strict} bad_close={bad_close:?}");
+            for step_sz in [1, 2, 3, 7] {
+                assert_eq!(decode_multipart_split(bad_close, bnd, cfg, step_sz), full, "split={step_sz} strict={strict} bad_close={bad_close:?}");
+            }
+        }
+    }
 }
 
 #[test]
