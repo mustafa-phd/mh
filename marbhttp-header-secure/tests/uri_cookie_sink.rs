@@ -9,298 +9,151 @@ use marbhttp_header_secure::{
 };
 
 compact_items! {
-    #[test]
-    fn uri_percent_decode_fast_and_slow_paths() {
+    #[test] fn uri_percent_decode_fast_and_slow_paths() {
         let mut buf = [0u8; 128];
         for clean in [b"".as_slice(), b"/", b"/hello", b"/api/v1/items/42", b"/very/long/clean/path/without/percent/encoding/1234567890"] {
-            let mut sink = SliceSink::new(&mut buf);
-            let res = percent_decode(clean, &mut sink).unwrap();
-            assert_eq!((res, res.is_borrowed(), res.as_borrowed(), res.written_len(), sink.is_empty()), (Decoded::Borrowed(clean), true, Some(clean), None, true));
-            assert_eq!(percent_decode_slice(clean, &mut buf).unwrap(), clean);
+            let mut sink = SliceSink::new(&mut buf); let res = percent_decode(clean, &mut sink).unwrap();
+            assert_eq!((res, res.is_borrowed(), res.as_borrowed(), res.written_len(), sink.is_empty()), (Decoded::Borrowed(clean), true, Some(clean), None, true)); assert_eq!(percent_decode_slice(clean, &mut buf).unwrap(), clean);
         }
-        for &(input, expected) in &[
-            (b"%20".as_slice(), b" ".as_slice()), (b"hello%20world", b"hello world"), (b"%2fapi%2Fv1%7euser%21", b"/api/v1~user!"), (b"caf%C3%A9", "café".as_bytes()),
-            (b"prefix_12345678%20middle_12345678%21suffix_12345678", b"prefix_12345678 middle_12345678!suffix_12345678"),
-        ] {
-            let mut sink = SliceSink::new(&mut buf);
-            let res = percent_decode(input, &mut sink).unwrap();
-            assert_eq!((res, res.is_borrowed(), res.written_len(), sink.as_slice()), (Decoded::Written(expected.len()), false, Some(expected.len()), expected));
-            assert_eq!(percent_decode_slice(input, &mut buf).unwrap(), expected);
+        for &(input, expected) in &[(b"%20".as_slice(), b" ".as_slice()), (b"hello%20world", b"hello world"), (b"%2fapi%2Fv1%7euser%21", b"/api/v1~user!"), (b"caf%C3%A9", "café".as_bytes()), (b"prefix_12345678%20middle_12345678%21suffix_12345678", b"prefix_12345678 middle_12345678!suffix_12345678")] {
+            let mut sink = SliceSink::new(&mut buf); let res = percent_decode(input, &mut sink).unwrap();
+            assert_eq!((res, res.is_borrowed(), res.written_len(), sink.as_slice()), (Decoded::Written(expected.len()), false, Some(expected.len()), expected)); assert_eq!(percent_decode_slice(input, &mut buf).unwrap(), expected);
         }
-        for (cases, err) in [
-            (&[b"\0".as_slice(), b"abc\0def", b"1234567\0", b"12345678\0", b"123456789\0", b"%00", b"abc%00def", b"abc%20%00", b"abc%20def\0"][..], UriNormalizeError::EmbeddedNul),
-            (&[b"%".as_slice(), b"%2", b"abc%", b"abc%A", b"%GG", b"%2G", b"%G2", b"%20%ZZ"][..], UriNormalizeError::InvalidPercentEncoding),
-        ] {
+        for (cases, err) in [(&[b"\0".as_slice(), b"abc\0def", b"1234567\0", b"12345678\0", b"123456789\0", b"%00", b"abc%00def", b"abc%20%00", b"abc%20def\0"][..], UriNormalizeError::EmbeddedNul), (&[b"%".as_slice(), b"%2", b"abc%", b"abc%A", b"%GG", b"%2G", b"%G2", b"%20%ZZ"][..], UriNormalizeError::InvalidPercentEncoding)] {
             for &c in cases { let mut sink = SliceSink::new(&mut buf); sink.try_extend_from_slice(b"keep").unwrap(); assert_eq!((percent_decode(c, &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice())); }
         }
         let mut tiny = [0u8; 6]; let mut sink = SliceSink::new(&mut tiny); sink.try_extend_from_slice(b"ab").unwrap();
         assert_eq!((percent_decode(b"12345%20", &mut sink), sink.as_slice()), (Err(UriNormalizeError::BufferTooSmall), b"ab".as_slice()));
     }
-
-    #[test]
-    fn uri_normalize_path_rfc3986_and_security() {
+    #[test] fn uri_normalize_path_rfc3986_and_security() {
         let mut buf = [0u8; 256];
-        for clean in [b"".as_slice(), b"/", b"/a/b/c", b"/index.html", b"/api/v1.2/static/bundle.min.js", b"a/b/c.txt", b"/1234567/89abcdef/file.tar.gz", b"/.hidden", b"/..hidden", b"/a/.../b"] {
-            let mut sink = SliceSink::new(&mut buf);
-            assert_eq!((normalize_path(clean, &mut sink).unwrap(), sink.is_empty(), normalize_path_slice(clean, &mut buf).unwrap()), (Decoded::Borrowed(clean), true, clean));
-        }
+        for clean in [b"".as_slice(), b"/", b"/a/b/c", b"/index.html", b"/api/v1.2/static/bundle.min.js", b"a/b/c.txt", b"/1234567/89abcdef/file.tar.gz", b"/.hidden", b"/..hidden", b"/a/.../b"] { let mut sink = SliceSink::new(&mut buf); assert_eq!((normalize_path(clean, &mut sink).unwrap(), sink.is_empty()), (Decoded::Borrowed(clean), true)); assert_eq!(normalize_path_slice(clean, &mut buf).unwrap(), clean); }
         for &(input, expected) in &[
-            (b"//".as_slice(), b"/".as_slice()), (b"///", b"/"), (b"/a//b///c", b"/a/b/c"), (b"/123456//a", b"/123456/a"), (b"/1234567//a", b"/1234567/a"),
-            (b"/123456/./a", b"/123456/a"), (b"/1234567/./a", b"/1234567/a"), (b"/123456/../a", b"/a"), (b"/1234567/../a", b"/a"), (b"/a/./b", b"/a/b"),
-            (b"/a/b/.", b"/a/b/"), (b"/.", b"/"), (b"/./", b"/"), (b"/a/b/..", b"/a/"), (b"/a/b/../c", b"/a/c"), (b"/a/b/../../c", b"/c"), (b"/a/b/../..", b"/"),
-            (b"/a//b/", b"/a/b/"), (b"/a/.hidden/..", b"/a/"), (b"/a%20b/c%21", b"/a b/c!"), (b"/a/%2e/b", b"/a/b"), (b"/a/%2e%2e/b", b"/b"), (b"/a/%2E%2E/b", b"/b"),
-            (b"/a%2fb", b"/a/b"), (b"/%2f/a", b"/a"), (b".", b""), (b"./", b""), (b"./a", b"a"), (b"a/.", b"a/"), (b"a/b/..", b"a/"), (b"a/..", b""), (b"a//b", b"a/b"),
-        ] {
-            let mut sink = SliceSink::new(&mut buf);
-            assert_eq!((normalize_path(input, &mut sink).unwrap(), sink.as_slice()), (Decoded::Written(expected.len()), expected), "input={:?}", core::str::from_utf8(input));
-            assert_eq!(normalize_path_slice(input, &mut buf).unwrap(), expected);
-        }
-        for trav in [b"/..".as_slice(), b"/../", b"/../etc/passwd", b"/a/../../etc/passwd", b"/%2e%2e/etc/passwd", b"/%2E%2e/etc/passwd", b"/a/%2e%2e%2f%2e%2e/etc/passwd", b"..", b"../a", b"a/../../b"] {
-            let mut sink = SliceSink::new(&mut buf); sink.try_extend_from_slice(b"keep").unwrap();
-            assert_eq!((normalize_path(trav, &mut sink), sink.as_slice()), (Err(UriNormalizeError::PathTraversal), b"keep".as_slice()));
-        }
+            (b"//".as_slice(), b"/".as_slice()), (b"///", b"/"), (b"/a//b///c", b"/a/b/c"), (b"/123456//a", b"/123456/a"), (b"/1234567//a", b"/1234567/a"), (b"/123456/./a", b"/123456/a"), (b"/1234567/./a", b"/1234567/a"), (b"/123456/../a", b"/a"), (b"/1234567/../a", b"/a"), (b"/a/./b", b"/a/b"), (b"/a/b/.", b"/a/b/"), (b"/.", b"/"), (b"/./", b"/"), (b"/a/b/..", b"/a/"), (b"/a/b/../c", b"/a/c"), (b"/a/b/../../c", b"/c"), (b"/a/b/../..", b"/"), (b"/a//b/", b"/a/b/"), (b"/a/.hidden/..", b"/a/"), (b"/a%20b/c%21", b"/a b/c!"), (b"/a/%2e/b", b"/a/b"), (b"/a/%2e%2e/b", b"/b"), (b"/a/%2E%2E/b", b"/b"), (b"/a%2fb", b"/a/b"), (b"/%2f/a", b"/a"), (b".", b""), (b"./", b""), (b"./a", b"a"), (b"a/.", b"a/"), (b"a/b/..", b"a/"), (b"a/..", b""), (b"a//b", b"a/b"),
+        ] { let mut sink = SliceSink::new(&mut buf); assert_eq!((normalize_path(input, &mut sink).unwrap(), sink.as_slice()), (Decoded::Written(expected.len()), expected), "input={:?}", core::str::from_utf8(input)); assert_eq!(normalize_path_slice(input, &mut buf).unwrap(), expected); }
+        for trav in [b"/..".as_slice(), b"/../", b"/../etc/passwd", b"/a/../../etc/passwd", b"/%2e%2e/etc/passwd", b"/%2E%2e/etc/passwd", b"/a/%2e%2e%2f%2e%2e/etc/passwd", b"..", b"../a", b"a/../../b"] { let mut sink = SliceSink::new(&mut buf); sink.try_extend_from_slice(b"keep").unwrap(); assert_eq!((normalize_path(trav, &mut sink), sink.as_slice()), (Err(UriNormalizeError::PathTraversal), b"keep".as_slice())); }
         for nul in [b"\0".as_slice(), b"/a\0b", b"/12345678\0", b"/a%00b", b"/a/./%00"] { assert_eq!(normalize_path_slice(nul, &mut buf), Err(UriNormalizeError::EmbeddedNul)); }
         for bad in [b"/a%2".as_slice(), b"/a%ZZ", b"/%"] { assert_eq!(normalize_path_slice(bad, &mut buf), Err(UriNormalizeError::InvalidPercentEncoding)); }
         let (mut deep, mut pos) = ([0u8; 520], 2usize); (deep[0], deep[1]) = (b'/', b'/');
         for _ in 0..257 { (deep[pos], deep[pos + 1], pos) = (b'a', b'/', pos + 2); }
         assert_eq!(normalize_path_slice(&deep[..pos], &mut [0u8; 600]), Err(UriNormalizeError::PathTooDeep));
-        for err in [UriNormalizeError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul, UriNormalizeError::PathTraversal, UriNormalizeError::PathTooDeep, UriNormalizeError::BufferTooSmall] {
-            assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty());
-        }
+        for err in [UriNormalizeError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul, UriNormalizeError::PathTraversal, UriNormalizeError::PathTooDeep, UriNormalizeError::BufferTooSmall] { assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty()); }
     }
-
     #[cfg(feature = "alloc")]
-    #[test]
-    fn uri_cow_wrappers() {
+    #[test] fn uri_cow_wrappers() {
         extern crate alloc; use alloc::borrow::Cow; use marbhttp_header_secure::uri::{normalize_path_cow, percent_decode_cow};
-        assert!(matches!(percent_decode_cow(b"/clean/path").unwrap(), Cow::Borrowed(b"/clean/path")));
-        assert_eq!(percent_decode_cow(b"/a%20b").unwrap(), Cow::<[u8]>::Owned(b"/a b".to_vec()));
-        assert!(matches!(normalize_path_cow(b"/api/v1.0/app.js").unwrap(), Cow::Borrowed(b"/api/v1.0/app.js")));
-        assert_eq!(normalize_path_cow(b"/a/b/../c%20d").unwrap(), Cow::<[u8]>::Owned(b"/a/c d".to_vec()));
+        assert!(matches!(percent_decode_cow(b"/clean/path").unwrap(), Cow::Borrowed(b"/clean/path")) && percent_decode_cow(b"/a%20b").unwrap() == Cow::<[u8]>::Owned(b"/a b".to_vec()) && matches!(normalize_path_cow(b"/api/v1.0/app.js").unwrap(), Cow::Borrowed(b"/api/v1.0/app.js")) && normalize_path_cow(b"/a/b/../c%20d").unwrap() == Cow::<[u8]>::Owned(b"/a/c d".to_vec()));
     }
-
-    #[test]
-    fn cookie_request_header_parsing_and_rejection() {
-        assert_eq!((parse_cookies(b"").next(), parse_cookies(b"  \t ").next()), (None, None));
-        let mut it = parse_cookies(b" a=1; b=\"hello\"; c=; !#$%&'*+-.^_`|~=val_123 ;d=4 ");
+    #[test] fn cookie_request_header_parsing_and_rejection() {
+        let (mut it, mut it_q) = (parse_cookies(b" a=1; b=\"hello\"; c=; !#$%&'*+-.^_`|~=val_123 ;d=4 "), parse_cookies(b"empty=\"\""));
+        assert_eq!((parse_cookies(b"").next(), parse_cookies(b"  \t ").next(), it_q.next(), it_q.next()), (None, None, Some(Ok((b"empty".as_slice(), b"\"\"".as_slice()))), None));
         for exp in [(b"a".as_slice(), b"1".as_slice()), (b"b", b"\"hello\""), (b"c", b""), (b"!#$%&'*+-.^_`|~", b"val_123"), (b"d", b"4")] { assert_eq!(it.next(), Some(Ok(exp))); }
         assert_eq!((it.next(), it.next()), (None, None));
-        let mut it_q = parse_cookies(b"empty=\"\"");
-        assert_eq!((it_q.next(), it_q.next()), (Some(Ok((b"empty".as_slice(), b"\"\"".as_slice()))), None));
-        for &(hdr, expected_err) in &[
-            (b"noequals".as_slice(), CookieError::MissingEquals), (b"=val", CookieError::EmptyName), (b"a=1; ", CookieError::MissingEquals), (b"a=1; ; b=2", CookieError::MissingEquals),
-            (b"bad name=1", CookieError::InvalidName), (b"bad\r\n=1", CookieError::InvalidName), (b"bad\0=1", CookieError::InvalidName), (b"bad(=1", CookieError::InvalidName),
-            (b"a=bad val", CookieError::InvalidValue), (b"a=bad,val", CookieError::InvalidValue), (b"a=bad\\val", CookieError::InvalidValue), (b"a=\"unclosed", CookieError::InvalidValue),
-            (b"a=\"", CookieError::InvalidValue), (b"a=un\"quoted", CookieError::InvalidValue), (b"a=val\r\n", CookieError::InvalidValue), (b"a=val\n", CookieError::InvalidValue),
-            (b"a=val\0", CookieError::InvalidValue), (b"a=val\x7f", CookieError::InvalidValue), (b"a=val\x80", CookieError::InvalidValue),
-        ] {
-            let mut it = parse_cookies(hdr);
-            assert_eq!((it.by_ref().find_map(Result::err), it.next()), (Some(expected_err), None), "hdr={hdr:?}");
+        for &(hdr, expected_err) in &[(b"noequals".as_slice(), CookieError::MissingEquals), (b"=val", CookieError::EmptyName), (b"a=1; ", CookieError::MissingEquals), (b"a=1; ; b=2", CookieError::MissingEquals), (b"bad name=1", CookieError::InvalidName), (b"bad\r\n=1", CookieError::InvalidName), (b"bad\0=1", CookieError::InvalidName), (b"bad(=1", CookieError::InvalidName), (b"a=bad val", CookieError::InvalidValue), (b"a=bad,val", CookieError::InvalidValue), (b"a=bad\\val", CookieError::InvalidValue), (b"a=\"unclosed", CookieError::InvalidValue), (b"a=\"", CookieError::InvalidValue), (b"a=un\"quoted", CookieError::InvalidValue), (b"a=val\r\n", CookieError::InvalidValue), (b"a=val\n", CookieError::InvalidValue), (b"a=val\0", CookieError::InvalidValue), (b"a=val\x7f", CookieError::InvalidValue), (b"a=val\x80", CookieError::InvalidValue)] {
+            let mut it = parse_cookies(hdr); assert_eq!((it.by_ref().find_map(Result::err), it.next()), (Some(expected_err), None), "hdr={hdr:?}");
         }
     }
-
-    #[test]
-    fn set_cookie_response_header_parsing_and_rejection() {
+    #[test] fn set_cookie_response_header_parsing_and_rejection() {
         let sc = parse_set_cookie(b"sid=\"abc123\"; eXpIrEs=Wed, 21 Oct 2015 07:28:00 GMT; mAx-AgE=3600; dOmAiN=example.com; pAtH=/v1; sEcUrE; hTtPoNlY; sAmEsItE=lAx; pArTiTiOnEd; Priority=High; ExtFlag").unwrap();
         assert_eq!(sc, SetCookie { name: b"sid", value: b"\"abc123\"", expires: Some(b"Wed, 21 Oct 2015 07:28:00 GMT"), max_age: Some(3600), domain: Some(b"example.com"), path: Some(b"/v1"), secure: true, http_only: true, same_site: Some(SameSite::Lax), partitioned: true });
-        let sc2 = parse_set_cookie(b"k=; Max-Age=0; Max-Age=-42; SameSite=Strict; SameSite=None").unwrap();
-        assert_eq!((sc2.name, sc2.value, sc2.max_age, sc2.same_site, SetCookie::parse(b"k=v; SameSite=STRICT").unwrap().same_site), (b"k".as_slice(), b"".as_slice(), Some(-42), Some(SameSite::None), Some(SameSite::Strict)));
+        let (sc2, sc_ows) = (parse_set_cookie(b"k=; Max-Age=0; Max-Age=-42; SameSite=Strict; SameSite=None").unwrap(), parse_set_cookie(b"k=v; Path = /v1; Max-Age = 60; Domain = example.com").unwrap());
+        assert_eq!((sc2.name, sc2.value, sc2.max_age, sc2.same_site, SetCookie::parse(b"k=v; SameSite=STRICT").unwrap().same_site, sc_ows.path, sc_ows.max_age, sc_ows.domain), (b"k".as_slice(), b"".as_slice(), Some(-42), Some(SameSite::None), Some(SameSite::Strict), Some(b"/v1".as_slice()), Some(60), Some(b"example.com".as_slice())));
         for &(hdr, expected_err) in &[
-            (b"".as_slice(), CookieError::MissingEquals), (b"noeq; Secure", CookieError::MissingEquals), (b"=v; Secure", CookieError::EmptyName), (b"bad name=v", CookieError::InvalidName),
-            (b"k=v\r\n; Secure", CookieError::InvalidValue), (b"k=v\0; Secure", CookieError::InvalidValue), (b"k=v; ", CookieError::InvalidAttribute), (b"k=v; ; Secure", CookieError::InvalidAttribute),
-            (b"k=v; =1", CookieError::InvalidAttribute), (b"k=v; Secure=true", CookieError::InvalidAttribute), (b"k=v; HttpOnly=1", CookieError::InvalidAttribute), (b"k=v; Partitioned=yes", CookieError::InvalidAttribute),
-            (b"k=v; Path", CookieError::InvalidAttribute), (b"k=v; Path=", CookieError::InvalidAttribute), (b"k=v; Path=/\r\n", CookieError::InvalidAttribute), (b"k=v; Domain", CookieError::InvalidAttribute),
-            (b"k=v; Domain=", CookieError::InvalidAttribute), (b"k=v; Domain=ex.com\0", CookieError::InvalidAttribute), (b"k=v; Expires", CookieError::InvalidAttribute), (b"k=v; Expires=", CookieError::InvalidAttribute),
-            (b"k=v; Max-Age", CookieError::InvalidAttribute), (b"k=v; Max-Age=", CookieError::InvalidAttribute), (b"k=v; Max-Age=-", CookieError::InvalidAttribute), (b"k=v; Max-Age=+10", CookieError::InvalidAttribute),
-            (b"k=v; Max-Age=abc", CookieError::InvalidAttribute), (b"k=v; Max-Age=999999999999999999999999", CookieError::InvalidAttribute), (b"k=v; SameSite", CookieError::InvalidAttribute),
-            (b"k=v; SameSite=", CookieError::InvalidAttribute), (b"k=v; SameSite=Unknown", CookieError::InvalidAttribute), (b"k=v; Bad\x00Attr=1", CookieError::InvalidAttribute), (b"k=v; Ext=bad\nval", CookieError::InvalidAttribute),
+            (b"".as_slice(), CookieError::MissingEquals), (b"noeq; Secure", CookieError::MissingEquals), (b"=v; Secure", CookieError::EmptyName), (b"bad name=v", CookieError::InvalidName), (b"k=v\r\n; Secure", CookieError::InvalidValue), (b"k=v\0; Secure", CookieError::InvalidValue), (b"k=v; ", CookieError::InvalidAttribute), (b"k=v; ; Secure", CookieError::InvalidAttribute), (b"k=v; =1", CookieError::InvalidAttribute), (b"k=v; Secure=true", CookieError::InvalidAttribute), (b"k=v; HttpOnly=1", CookieError::InvalidAttribute), (b"k=v; Partitioned=yes", CookieError::InvalidAttribute), (b"k=v; Path", CookieError::InvalidAttribute), (b"k=v; Path=", CookieError::InvalidAttribute), (b"k=v; Path=/\r\n", CookieError::InvalidAttribute), (b"k=v; Domain", CookieError::InvalidAttribute), (b"k=v; Domain=", CookieError::InvalidAttribute), (b"k=v; Domain=ex.com\0", CookieError::InvalidAttribute), (b"k=v; Expires", CookieError::InvalidAttribute), (b"k=v; Expires=", CookieError::InvalidAttribute), (b"k=v; Max-Age", CookieError::InvalidAttribute), (b"k=v; Max-Age=", CookieError::InvalidAttribute), (b"k=v; Max-Age=-", CookieError::InvalidAttribute), (b"k=v; Max-Age=+10", CookieError::InvalidAttribute), (b"k=v; Max-Age=abc", CookieError::InvalidAttribute), (b"k=v; Max-Age=999999999999999999999999", CookieError::InvalidAttribute), (b"k=v; SameSite", CookieError::InvalidAttribute), (b"k=v; SameSite=", CookieError::InvalidAttribute), (b"k=v; SameSite=Unknown", CookieError::InvalidAttribute), (b"k=v; Bad\x00Attr=1", CookieError::InvalidAttribute), (b"k=v; Ext=bad\nval", CookieError::InvalidAttribute), (b"k=v; max\rage=10", CookieError::InvalidAttribute), (b"k=v; Bad Attr=1", CookieError::InvalidAttribute), (b"k=v; Bad\x00Attr", CookieError::InvalidAttribute), (b"k=v; Bad Attr", CookieError::InvalidAttribute),
         ] { assert_eq!(parse_set_cookie(hdr), Err(expected_err), "hdr={hdr:?}"); }
-        for err in [CookieError::EmptyName, CookieError::InvalidName, CookieError::InvalidValue, CookieError::MissingEquals, CookieError::InvalidAttribute] {
-            assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty());
-        }
-        // Exhaustive RFC 6265 cookie-octet validation across scalar (<8), SWAR (8..16), and SIMD (>=16) paths
+        for err in [CookieError::EmptyName, CookieError::InvalidName, CookieError::InvalidValue, CookieError::MissingEquals, CookieError::InvalidAttribute] { assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty()); }
         for b in 0u8..=255 {
             let ok = matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E);
             for len in [1usize, 7, 8, 15, 16, 17, 31, 32, 33] {
                 let mut raw = vec![b'a'; len + 2]; (raw[0], raw[1]) = (b'k', b'=');
                 for pos in [0, len / 2, len - 1] {
-                    raw[2..].fill(b'a'); raw[2 + pos] = b;
-                    let res = parse_cookies(&raw).next().unwrap();
-                    if b == b';' { assert!(res.is_ok() || res.is_err()); }
-                    else if b == b' ' || b == b'\t' { if pos == len - 1 { assert!(res.is_ok()); } else { assert_eq!(res, Err(CookieError::InvalidValue)); } }
-                    else if b == b'"' && len == 1 { assert_eq!(res, Err(CookieError::InvalidValue)); }
-                    else if ok { assert!(res.is_ok(), "b={b:#x} len={len} pos={pos}"); }
-                    else { assert_eq!(res, Err(CookieError::InvalidValue), "b={b:#x} len={len} pos={pos}"); }
+                    raw[2..].fill(b'a'); raw[2 + pos] = b; let res = parse_cookies(&raw).next().unwrap();
+                    if b == b';' { assert!(res.is_ok() || res.is_err()); } else if b == b' ' || b == b'\t' { assert_eq!(res.is_ok(), pos == len - 1); } else if b == b'"' && len == 1 { assert_eq!(res, Err(CookieError::InvalidValue)); } else if ok { assert!(res.is_ok(), "b={b:#x} len={len} pos={pos}"); } else { assert_eq!(res, Err(CookieError::InvalidValue), "b={b:#x} len={len} pos={pos}"); }
                 }
             }
         }
-        let sc_ows = parse_set_cookie(b"k=v; Path = /v1; Max-Age = 60; Domain = example.com").unwrap();
-        assert_eq!((sc_ows.path, sc_ows.max_age, sc_ows.domain), (Some(b"/v1".as_slice()), Some(60), Some(b"example.com".as_slice())));
-        for bad in [b"k=v; max\rage=10".as_slice(), b"k=v; Bad Attr=1", b"k=v; Bad\x00Attr", b"k=v; Bad Attr"] { assert_eq!(parse_set_cookie(bad), Err(CookieError::InvalidAttribute)); }
     }
-
-    #[test]
-    fn byte_sink_slice_and_vec_no_zero_fill() {
+    #[test] fn byte_sink_slice_and_vec_no_zero_fill() {
         struct CustomBoundedSink;
-        impl ByteSink for CustomBoundedSink {
-            fn try_push(&mut self, _: u8) -> Result<(), marbhttp_header_secure::SinkOverflow> { Err(marbhttp_header_secure::SinkOverflow) }
-            fn try_extend_from_slice(&mut self, _: &[u8]) -> Result<(), marbhttp_header_secure::SinkOverflow> { Err(marbhttp_header_secure::SinkOverflow) }
-            fn len(&self) -> usize { 0 } fn truncate(&mut self, _: usize) {}
-        }
-        assert!(!CustomBoundedSink.is_unbounded());
-        let (mut backing, cfg) = ([0u8; 128], SecureConfig::default());
-        let mut slice_sink = SliceSink::new(&mut backing);
-        assert!(!slice_sink.is_unbounded() && slice_sink.try_claim_slice(8).is_some() && slice_sink.len() == 8 && slice_sink.try_claim_slice(200).is_none());
-        slice_sink.clear();
-        let n_s = encode_http1_request_head(b"GET", b"/ok", &[(b"Host", b"ex.com")], &cfg, &mut slice_sink).unwrap();
+        impl ByteSink for CustomBoundedSink { fn try_push(&mut self, _: u8) -> Result<(), marbhttp_header_secure::SinkOverflow> { Err(marbhttp_header_secure::SinkOverflow) } fn try_extend_from_slice(&mut self, _: &[u8]) -> Result<(), marbhttp_header_secure::SinkOverflow> { Err(marbhttp_header_secure::SinkOverflow) } fn len(&self) -> usize { 0 } fn truncate(&mut self, _: usize) {} }
+        let (mut backing, cfg) = ([0u8; 128], SecureConfig::default()); let mut slice_sink = SliceSink::new(&mut backing);
+        assert!(!CustomBoundedSink.is_unbounded() && !slice_sink.is_unbounded() && slice_sink.try_claim_slice(8).is_some() && slice_sink.len() == 8 && slice_sink.try_claim_slice(200).is_none());
+        slice_sink.clear(); let n_s = encode_http1_request_head(b"GET", b"/ok", &[(b"Host", b"ex.com")], &cfg, &mut slice_sink).unwrap();
         assert_eq!((n_s, slice_sink.as_slice()), (slice_sink.len(), b"GET /ok HTTP/1.1\r\nHost: ex.com\r\n\r\n".as_slice()));
-        slice_sink.clear();
-        let n_r = encode_http1_response_head(200, &[(b"Content-Length", b"0")], &cfg, &mut slice_sink).unwrap();
+        slice_sink.clear(); let n_r = encode_http1_response_head(200, &[(b"Content-Length", b"0")], &cfg, &mut slice_sink).unwrap();
         assert_eq!((n_r, slice_sink.as_slice()), (slice_sink.len(), b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice()));
-        #[cfg(feature = "alloc")]
-        {
-            extern crate alloc;
-            let mut vec_sink = alloc::vec::Vec::new();
+        #[cfg(feature = "alloc")] {
+            extern crate alloc; let mut vec_sink = alloc::vec::Vec::new();
             assert!(vec_sink.is_unbounded() && vec_sink.try_claim_slice(16).is_none() && vec_sink.is_empty());
             let n_req = encode_http1_request_head(b"GET", b"/v1/health", &[(b"Host", b"example.com"), (b"Accept", b"*/*")], &cfg, &mut vec_sink).unwrap();
             assert_eq!((n_req, vec_sink.as_slice()), (vec_sink.len(), b"GET /v1/health HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n".as_slice()));
-            vec_sink.clear();
-            let n_resp = encode_http1_response_head(200, &[(b"X-Pad", &[b'x'; 600]), (b"Content-Length", b"0")], &cfg, &mut vec_sink).unwrap();
+            vec_sink.clear(); let n_resp = encode_http1_response_head(200, &[(b"X-Pad", &[b'x'; 600]), (b"Content-Length", b"0")], &cfg, &mut vec_sink).unwrap();
             assert!(n_resp == vec_sink.len() && vec_sink.starts_with(b"HTTP/1.1 200 OK\r\nX-Pad: ") && vec_sink.ends_with(b"\r\nContent-Length: 0\r\n\r\n"));
         }
     }
-
-    #[test]
-    fn cycle20_wave4_uri_depth_and_host_regressions() {
+    #[test] fn cycle20_wave4_uri_depth_and_host_regressions() {
         use marbhttp_header_secure::uri;
         let (mut out, mut p256, mut p257) = ([0u8; 2048], [0u8; 512], [0u8; 514]);
         for i in 0..256 { (p256[2 * i], p256[2 * i + 1]) = (b'/', b'a'); }
         for i in 0..257 { (p257[2 * i], p257[2 * i + 1]) = (b'/', b'a'); }
-        assert_eq!(uri::normalize_path(&p256, &mut SliceSink::new(&mut out)), Ok(uri::Decoded::Borrowed(&p256)));
-        assert_eq!(uri::normalize_path(&p257, &mut SliceSink::new(&mut out)), Err(uri::UriNormalizeError::PathTooDeep));
+        assert_eq!((uri::normalize_path(&p256, &mut SliceSink::new(&mut out)), uri::normalize_path(&p257, &mut SliceSink::new(&mut out))), (Ok(uri::Decoded::Borrowed(&p256)), Err(uri::UriNormalizeError::PathTooDeep)));
         let mut sink = SliceSink::new(&mut out);
-        assert!(matches!(uri::normalize_path(b"/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/s19/../%7320/./ok", &mut sink), Ok(uri::Decoded::Written(_))));
-        assert_eq!(sink.as_slice(), b"/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/s20/ok");
+        assert!(matches!(uri::normalize_path(b"/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/s19/../%7320/./ok", &mut sink), Ok(uri::Decoded::Written(_))) && sink.as_slice() == b"/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/s20/ok");
         for trav in [b"/../a".as_slice(), b"/a/../../b", b"/%2e%2e/x"] { assert_eq!(uri::normalize_path(trav, &mut SliceSink::new(&mut out)), Err(uri::UriNormalizeError::PathTraversal)); }
         for ok_uri in [b"https://api.example.com:8443/v1/items?a=1&b=2".as_slice(), b"http://[2001:db8::1]:8080/health?check=full", b"http://[2001:db8::]:8080/p", b"http://[::ffff:192.0.2.1]:443/p"] { assert!(uri::parse_target_bytes(ok_uri).is_ok()); }
         for bad_uri in [b"http://[::1:]/p".as_slice(), b"http://a..b/p", b"http://a.1/p"] { assert!(uri::parse_target_bytes(bad_uri).is_err()); }
     }
-
-    #[test]
-    fn uri_simd_boundaries_query_ipv6_regname_and_norm() {
+    #[test] fn uri_simd_boundaries_query_ipv6_regname_and_norm() {
         use marbhttp_header_secure::uri;
-        for qpos in 1..=35 {
-            for qlen in [0usize, 1, 3, 7, 15, 16, 17] {
-                let mut raw = Vec::with_capacity(qpos + 1 + qlen);
-                raw.push(b'/'); raw.resize(qpos, b'a'); raw.push(b'?');
-                for k in 0..qlen { raw.push(if k % 3 == 1 { b'=' } else if k % 5 == 4 { b'&' } else { b'x' }); }
-                let t = uri::parse_target_bytes(&raw).unwrap();
-                assert_eq!((t.form(), t.path_slice(&raw), t.query_slice(&raw)), (uri::TargetForm::Origin, Some(&raw[..qpos]), Some(&raw[qpos + 1..])));
-            }
-        }
-        for bad in [b"/a?b c".as_slice(), b"/a?b<c", b"/a?b>c", b"/v1/items?a=1 ", b"/v1/items?a=1\x01"] { assert!(uri::parse_target_bytes(bad).is_err()); }
-        for ok in [b"http://[::]/p".as_slice(), b"http://[::1]:80/p", b"http://[2001:db8::]/p", b"http://[1234:5678:9abc:def0:1234:5678:9abc:def0]:8443/p", b"http://[::ffff:192.0.2.1]:443/p"] {
-            assert_eq!(uri::parse_target_bytes(ok).unwrap().authority().unwrap().kind(), uri::HostKind::Ipv6);
-        }
-        for bad in [b"http://[:::1]/p".as_slice(), b"http://[1::2::3]/p", b"http://[12345::1]/p", b"http://[1:2:3:4:5:6:7::8]/p", b"http://[:1::]/p", b"http://[::1:]/p", b"http://[1234:5678:9abc:def0:1234:5678:9abc:def01]/p"] {
-            assert!(uri::parse_target_bytes(bad).is_err());
-        }
-        assert!(uri::parse_target_bytes(b"https://aaaaaaaaaaaaaaa..com/p").is_err());
-        let (mut ok63, mut bad64) = (b"https://".to_vec(), b"https://".to_vec());
-        ok63.extend_from_slice(&[b'a'; 63]); ok63.extend_from_slice(b".com/p");
-        bad64.extend_from_slice(&[b'a'; 64]); bad64.extend_from_slice(b".com/p");
+        for qpos in 1..=35 { for qlen in [0usize, 1, 3, 7, 15, 16, 17] { let mut raw = Vec::with_capacity(qpos + 1 + qlen); raw.push(b'/'); raw.resize(qpos, b'a'); raw.push(b'?'); for k in 0..qlen { raw.push(if k % 3 == 1 { b'=' } else if k % 5 == 4 { b'&' } else { b'x' }); } let t = uri::parse_target_bytes(&raw).unwrap(); assert_eq!((t.form(), t.path_slice(&raw), t.query_slice(&raw)), (uri::TargetForm::Origin, Some(&raw[..qpos]), Some(&raw[qpos + 1..]))); } }
+        for bad in [b"/a?b c".as_slice(), b"/a?b<c", b"/a?b>c", b"/v1/items?a=1 ", b"/v1/items?a=1\x01", b"http://[:::1]/p", b"http://[1::2::3]/p", b"http://[12345::1]/p", b"http://[1:2:3:4:5:6:7::8]/p", b"http://[:1::]/p", b"http://[::1:]/p", b"http://[1234:5678:9abc:def0:1234:5678:9abc:def01]/p", b"https://aaaaaaaaaaaaaaa..com/p"] { assert!(uri::parse_target_bytes(bad).is_err()); }
+        for ok in [b"http://[::]/p".as_slice(), b"http://[::1]:80/p", b"http://[2001:db8::]/p", b"http://[1234:5678:9abc:def0:1234:5678:9abc:def0]:8443/p", b"http://[::ffff:192.0.2.1]:443/p"] { assert_eq!(uri::parse_target_bytes(ok).unwrap().authority().unwrap().kind(), uri::HostKind::Ipv6); }
+        let (mut ok63, mut bad64, mut scratch) = (b"https://".to_vec(), b"https://".to_vec(), [0u8; 256]);
+        ok63.extend_from_slice(&[b'a'; 63]); ok63.extend_from_slice(b".com/p"); bad64.extend_from_slice(&[b'a'; 64]); bad64.extend_from_slice(b".com/p");
         assert!(uri::parse_target_bytes(&ok63).is_ok() && uri::parse_target_bytes(&bad64).is_err());
-        let mut scratch = [0u8; 256];
         for len in 1..=65 {
             let mut clean = vec![b'a'; len]; clean[0] = b'/'; if len > 4 { clean[len / 2] = b'/'; }
             assert_eq!(normalize_path_slice(&clean, &mut scratch).unwrap(), clean.as_slice());
-            if len >= 3 {
-                let (mut dslash, mut nul) = (clean.clone(), clean.clone());
-                (dslash[len - 2], dslash[len - 1], nul[len - 1]) = (b'/', b'/', 0);
-                assert!(matches!(normalize_path(&dslash, &mut SliceSink::new(&mut scratch)).unwrap(), Decoded::Written(_)));
-                assert_eq!(normalize_path_slice(&nul, &mut scratch), Err(UriNormalizeError::EmbeddedNul));
-            }
+            if len >= 3 { let (mut dslash, mut nul) = (clean.clone(), clean.clone()); (dslash[len - 2], dslash[len - 1], nul[len - 1]) = (b'/', b'/', 0); assert!(matches!(normalize_path(&dslash, &mut SliceSink::new(&mut scratch)).unwrap(), Decoded::Written(_)) && normalize_path_slice(&nul, &mut scratch) == Err(UriNormalizeError::EmbeddedNul)); }
         }
     }
-
-    #[test]
-    fn set_cookie_encode_and_rfc6265bis_invariants() {
-        let mut buf = [0u8; 256]; let mut sink = SliceSink::new(&mut buf);
+    #[test] fn set_cookie_encode_and_rfc6265bis_invariants() {
+        let (mut buf, mut tiny) = ([0u8; 256], [0u8; 8]); let (mut sink, mut tsink) = (SliceSink::new(&mut buf), SliceSink::new(&mut tiny));
         let full = SetCookie { name: b"__Host-sid", value: b"\"tok_123\"", expires: Some(b"Wed, 21 Oct 2015 07:28:00 GMT"), max_age: Some(3600), domain: None, path: Some(b"/"), secure: true, http_only: true, same_site: Some(SameSite::None), partitioned: true };
         assert_eq!((full.write_to(&mut sink).unwrap(), sink.as_slice()), (sink.len(), b"__Host-sid=\"tok_123\"; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=None; Partitioned".as_slice()));
-        let reparsed = parse_set_cookie(sink.as_slice()).unwrap();
-        assert_eq!((reparsed, reparsed.validate_security()), (full, Ok(())));
-        for ma in [0i64, -1, i64::MIN, i64::MAX] {
-            let sc = SetCookie { max_age: Some(ma), ..SetCookie::new(b"k", b"v") };
-            sink.clear(); sc.encode(&mut sink).unwrap(); assert_eq!(parse_set_cookie(sink.as_slice()).unwrap().max_age, Some(ma));
-        }
-        for &(raw, expected) in &[
-            (b"__Secure-a=1; Secure".as_slice(), Ok(())), (b"__secure-a=1", Err(CookieError::InsecurePrefix)), (b"__SECURE-a=1; Path=/", Err(CookieError::InsecurePrefix)),
-            (b"__Host-a=1; Path=/; Secure", Ok(())), (b"__host-a=1; Path=/", Err(CookieError::InsecurePrefix)), (b"__HOST-a=1; Secure", Err(CookieError::InsecurePrefix)),
-            (b"__Host-a=1; Path=/app; Secure", Err(CookieError::InsecurePrefix)), (b"__Host-a=1; Path=/; Domain=example.com; Secure", Err(CookieError::InsecurePrefix)),
-            (b"s=1; SameSite=None", Err(CookieError::SameSiteNoneWithoutSecure)), (b"s=1; SameSite=None; Secure", Ok(())), (b"_regular=1; SameSite=Lax", Ok(())),
-        ] {
-            let parsed = parse_set_cookie(raw).unwrap();
-            assert_eq!(parsed.validate_security(), expected, "raw={raw:?}");
+        let reparsed = parse_set_cookie(sink.as_slice()).unwrap(); assert_eq!((reparsed, reparsed.validate_security()), (full, Ok(())));
+        for ma in [0i64, -1, i64::MIN, i64::MAX] { let sc = SetCookie { max_age: Some(ma), ..SetCookie::new(b"k", b"v") }; sink.clear(); sc.encode(&mut sink).unwrap(); assert_eq!(parse_set_cookie(sink.as_slice()).unwrap().max_age, Some(ma)); }
+        for &(raw, expected) in &[(b"__Secure-a=1; Secure".as_slice(), Ok(())), (b"__secure-a=1", Err(CookieError::InsecurePrefix)), (b"__SECURE-a=1; Path=/", Err(CookieError::InsecurePrefix)), (b"__Host-a=1; Path=/; Secure", Ok(())), (b"__host-a=1; Path=/", Err(CookieError::InsecurePrefix)), (b"__HOST-a=1; Secure", Err(CookieError::InsecurePrefix)), (b"__Host-a=1; Path=/app; Secure", Err(CookieError::InsecurePrefix)), (b"__Host-a=1; Path=/; Domain=example.com; Secure", Err(CookieError::InsecurePrefix)), (b"s=1; SameSite=None", Err(CookieError::SameSiteNoneWithoutSecure)), (b"s=1; SameSite=None; Secure", Ok(())), (b"_regular=1; SameSite=Lax", Ok(()))] {
+            let parsed = parse_set_cookie(raw).unwrap(); assert_eq!(parsed.validate_security(), expected, "raw={raw:?}");
             sink.clear(); sink.try_extend_from_slice(b"keep").unwrap();
             if let Err(e) = expected { assert_eq!((parsed.encode(&mut sink), sink.as_slice()), (Err(e), b"keep".as_slice())); } else { assert!(parsed.encode(&mut sink).is_ok()); }
         }
-        for (sc, err) in [
-            (SetCookie::new(b"", b"v"), CookieError::EmptyName), (SetCookie::new(b"bad\r\nname", b"v"), CookieError::InvalidName), (SetCookie::new(b"bad;name", b"v"), CookieError::InvalidName),
-            (SetCookie::new(b"k", b"val\r\nX-Evil: 1"), CookieError::InvalidValue), (SetCookie::new(b"k", b"val; Secure"), CookieError::InvalidValue), (SetCookie::new(b"k", b"\"unclosed"), CookieError::InvalidValue),
-            (SetCookie { path: Some(b"/; Secure"), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute), (SetCookie { domain: Some(b"ex.com\r\n"), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute),
-            (SetCookie { expires: Some(b""), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute), (SetCookie { expires: Some(b"Mon; HttpOnly"), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute),
-        ] {
-            sink.clear(); sink.try_extend_from_slice(b"keep").unwrap();
-            assert_eq!((sc.write_to(&mut sink), sink.as_slice()), (Err(err), b"keep".as_slice()));
+        for (sc, err) in [(SetCookie::new(b"", b"v"), CookieError::EmptyName), (SetCookie::new(b"bad\r\nname", b"v"), CookieError::InvalidName), (SetCookie::new(b"bad;name", b"v"), CookieError::InvalidName), (SetCookie::new(b"k", b"val\r\nX-Evil: 1"), CookieError::InvalidValue), (SetCookie::new(b"k", b"val; Secure"), CookieError::InvalidValue), (SetCookie::new(b"k", b"\"unclosed"), CookieError::InvalidValue), (SetCookie { path: Some(b"/; Secure"), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute), (SetCookie { domain: Some(b"ex.com\r\n"), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute), (SetCookie { expires: Some(b""), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute), (SetCookie { expires: Some(b"Mon; HttpOnly"), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute)] {
+            sink.clear(); sink.try_extend_from_slice(b"keep").unwrap(); assert_eq!((sc.write_to(&mut sink), sink.as_slice()), (Err(err), b"keep".as_slice()));
         }
-        let mut tiny = [0u8; 8]; let mut tsink = SliceSink::new(&mut tiny); tsink.try_extend_from_slice(b"ab").unwrap();
-        assert_eq!((full.write_to(&mut tsink), tsink.as_slice()), (Err(CookieError::Overflow), b"ab".as_slice()));
+        tsink.try_extend_from_slice(b"ab").unwrap(); assert_eq!((full.write_to(&mut tsink), tsink.as_slice()), (Err(CookieError::Overflow), b"ab".as_slice()));
         for err in [CookieError::InsecurePrefix, CookieError::SameSiteNoneWithoutSecure, CookieError::Overflow] { assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty()); }
     }
-
-    #[test]
-    fn sfv_rfc9651_parse_and_encode() {
+    #[test] fn sfv_rfc9651_parse_and_encode() {
         use marbhttp_header_secure::sfv::{encode_dict, encode_inner_list, encode_item, encode_list, encode_params, parse_dict, parse_item, parse_list, unescape_string, BareItem, Item, ListMember, Params, SfvError};
-        for &(wire, exp) in &[
-            (b"42".as_slice(), BareItem::Integer(42)), (b"-999999999999999", BareItem::Integer(-999_999_999_999_999)), (b"1.5", BareItem::Decimal(1_500)),
-            (b"-0.25", BareItem::Decimal(-250)), (b"12.005", BareItem::Decimal(12_005)), (b"0.0", BareItem::Decimal(0)), (b"?1", BareItem::Boolean(true)),
-            (b"?0", BareItem::Boolean(false)), (b"foo/bar:1", BareItem::Token(b"foo/bar:1")), (b":cHJldGVuZA==:", BareItem::ByteSequence(b"cHJldGVuZA==")),
-            (b"@1659578233", BareItem::Date(1_659_578_233)), (b"%\"hello%20world\"", BareItem::DisplayString(b"hello%20world")),
-        ] { assert_eq!(parse_item(wire).unwrap().bare, exp); }
+        for &(wire, exp) in &[(b"42".as_slice(), BareItem::Integer(42)), (b"-999999999999999", BareItem::Integer(-999_999_999_999_999)), (b"1.5", BareItem::Decimal(1_500)), (b"-0.25", BareItem::Decimal(-250)), (b"12.005", BareItem::Decimal(12_005)), (b"0.0", BareItem::Decimal(0)), (b"?1", BareItem::Boolean(true)), (b"?0", BareItem::Boolean(false)), (b"foo/bar:1", BareItem::Token(b"foo/bar:1")), (b":cHJldGVuZA==:", BareItem::ByteSequence(b"cHJldGVuZA==")), (b"@1659578233", BareItem::Date(1_659_578_233)), (b"%\"hello%20world\"", BareItem::DisplayString(b"hello%20world"))] { assert_eq!(parse_item(wire).unwrap().bare, exp); }
         let s_item = parse_item(br#""a\"b\\c";k=1;flag;k=2"#).unwrap();
-        assert_eq!((s_item.bare, s_item.params.get(b"k"), s_item.params.get(b"flag"), s_item.params.get(b"missing")), (BareItem::String(br#"a\"b\\c"#), Some(BareItem::Integer(2)), Some(BareItem::Boolean(true)), None));
-        let mut buf = [0u8; 256]; let mut sink = SliceSink::new(&mut buf);
-        unescape_string(br#"a\"b\\c"#, &mut sink).unwrap(); assert_eq!(sink.as_slice(), br#"a"b\c"#);
-        assert_eq!(parse_list(b"  \t ").count(), 0);
-        let members: Vec<_> = parse_list(b"1, (foo \"bar\";a=?0);b=3.5, :AQID:").collect::<Result<_, _>>().unwrap();
-        assert_eq!((members.len(), members[0]), (3, ListMember::Item(Item { bare: BareItem::Integer(1), params: Params::EMPTY })));
-        let ListMember::InnerList(il) = members[1] else { panic!("expected inner list") };
-        let il_items: Vec<_> = il.iter().collect();
-        assert_eq!((il_items.len(), il_items[0].bare, il_items[1].bare, il_items[1].params.get(b"a"), il.params.get(b"b")), (2, BareItem::Token(b"foo"), BareItem::String(b"bar"), Some(BareItem::Boolean(false)), Some(BareItem::Decimal(3_500))));
-        assert_eq!(parse_dict(b"").count(), 0);
-        let dict: Vec<_> = parse_dict(b"a=?0, b, c=(1 2);p=tok, d=-0.5").collect::<Result<_, _>>().unwrap();
-        assert_eq!((dict.len(), dict[0].0, dict[1], dict[3]), (4, b"a".as_slice(), (b"b".as_slice(), ListMember::Item(Item { bare: BareItem::Boolean(true), params: Params::EMPTY })), (b"d".as_slice(), ListMember::Item(Item { bare: BareItem::Decimal(-500), params: Params::EMPTY }))));
-        sink.clear(); encode_dict(&[(b"u", BareItem::Integer(2), &[]), (b"i", BareItem::Boolean(true), &[(b"q", BareItem::Decimal(-250))])], &mut sink).unwrap();
-        assert_eq!((sink.as_slice(), parse_dict(sink.as_slice()).collect::<Result<Vec<_>, _>>().unwrap().len()), (b"u=2, i;q=-0.25".as_slice(), 2));
-        sink.clear(); encode_list(&[(BareItem::String(br#"hi "x""#), &[(b"ok", BareItem::Boolean(true))]), (BareItem::ByteSequence(b"AQID"), &[])], &mut sink).unwrap();
-        assert_eq!((sink.as_slice(), parse_list(sink.as_slice()).collect::<Result<Vec<_>, _>>().unwrap().len()), (br#""hi \"x\"";ok, :AQID:"#.as_slice(), 2));
-        sink.clear(); encode_inner_list(&[(BareItem::Token(b"a"), &[]), (BareItem::Decimal(1_000), &[])], &[(b"k", BareItem::Date(10))], &mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"(a 1.0);k=@10");
-        sink.clear(); encode_item(BareItem::DisplayString(b"ok%20!"), &[(b"p", BareItem::Boolean(false))], &mut sink).unwrap();
-        assert_eq!((sink.as_slice(), parse_item(sink.as_slice()).unwrap().bare), (b"%\"ok%20!\";p=?0".as_slice(), BareItem::DisplayString(b"ok%20!")));
-        sink.clear(); encode_params(&[(b"a", BareItem::Boolean(true)), (b"b", BareItem::Integer(7))], &mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b";a;b=7");
-        for &(wire, err) in &[(b"1000000000000000".as_slice(), SfvError::NumberOutOfRange), (b"1000000000000.0", SfvError::NumberOutOfRange), (b"1.2345", SfvError::InvalidSyntax), (b"1.", SfvError::InvalidSyntax), (b"1 trailing", SfvError::InvalidSyntax)] {
-            assert_eq!(parse_item(wire), Err(err));
-        }
+        let (mut buf, mut tiny) = ([0u8; 256], [0u8; 4]); let (mut sink, mut tsink) = (SliceSink::new(&mut buf), SliceSink::new(&mut tiny));
+        unescape_string(br#"a\"b\\c"#, &mut sink).unwrap();
+        assert_eq!((s_item.bare, s_item.params.get(b"k"), s_item.params.get(b"flag"), s_item.params.get(b"missing"), sink.as_slice(), parse_list(b"  \t ").count(), parse_dict(b"").count()), (BareItem::String(br#"a\"b\\c"#), Some(BareItem::Integer(2)), Some(BareItem::Boolean(true)), None, br#"a"b\c"#.as_slice(), 0, 0));
+        let (members, dict): (Vec<_>, Vec<_>) = (parse_list(b"1, (foo \"bar\";a=?0);b=3.5, :AQID:").collect::<Result<_, _>>().unwrap(), parse_dict(b"a=?0, b, c=(1 2);p=tok, d=-0.5").collect::<Result<_, _>>().unwrap());
+        let ListMember::InnerList(il) = members[1] else { panic!("expected inner list") }; let il_items: Vec<_> = il.iter().collect();
+        assert_eq!((members.len(), members[0], il_items.len(), il_items[0].bare, il_items[1].bare, il_items[1].params.get(b"a"), il.params.get(b"b"), dict.len(), dict[0].0, dict[1], dict[3]), (3, ListMember::Item(Item { bare: BareItem::Integer(1), params: Params::EMPTY }), 2, BareItem::Token(b"foo"), BareItem::String(b"bar"), Some(BareItem::Boolean(false)), Some(BareItem::Decimal(3_500)), 4, b"a".as_slice(), (b"b".as_slice(), ListMember::Item(Item { bare: BareItem::Boolean(true), params: Params::EMPTY })), (b"d".as_slice(), ListMember::Item(Item { bare: BareItem::Decimal(-500), params: Params::EMPTY }))));
+        sink.clear(); encode_dict(&[(b"u", BareItem::Integer(2), &[]), (b"i", BareItem::Boolean(true), &[(b"q", BareItem::Decimal(-250))])], &mut sink).unwrap(); assert_eq!((sink.as_slice(), parse_dict(sink.as_slice()).collect::<Result<Vec<_>, _>>().unwrap().len()), (b"u=2, i;q=-0.25".as_slice(), 2));
+        sink.clear(); encode_list(&[(BareItem::String(br#"hi "x""#), &[(b"ok", BareItem::Boolean(true))]), (BareItem::ByteSequence(b"AQID"), &[])], &mut sink).unwrap(); assert_eq!((sink.as_slice(), parse_list(sink.as_slice()).collect::<Result<Vec<_>, _>>().unwrap().len()), (br#""hi \"x\"";ok, :AQID:"#.as_slice(), 2));
+        sink.clear(); encode_inner_list(&[(BareItem::Token(b"a"), &[]), (BareItem::Decimal(1_000), &[])], &[(b"k", BareItem::Date(10))], &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"(a 1.0);k=@10");
+        sink.clear(); encode_item(BareItem::DisplayString(b"ok%20!"), &[(b"p", BareItem::Boolean(false))], &mut sink).unwrap(); assert_eq!((sink.as_slice(), parse_item(sink.as_slice()).unwrap().bare), (b"%\"ok%20!\";p=?0".as_slice(), BareItem::DisplayString(b"ok%20!")));
+        sink.clear(); encode_params(&[(b"a", BareItem::Boolean(true)), (b"b", BareItem::Integer(7))], &mut sink).unwrap(); assert_eq!(sink.as_slice(), b";a;b=7");
+        for &(wire, err) in &[(b"1000000000000000".as_slice(), SfvError::NumberOutOfRange), (b"1000000000000.0", SfvError::NumberOutOfRange), (b"1.2345", SfvError::InvalidSyntax), (b"1.", SfvError::InvalidSyntax), (b"1 trailing", SfvError::InvalidSyntax)] { assert_eq!(parse_item(wire), Err(err)); }
         assert!(parse_list(b"1, ").any(|r| r.is_err()) && parse_dict(b"Upper=1").any(|r| r == Err(SfvError::InvalidKey)) && parse_dict(b"a=1, ").any(|r| r.is_err()));
-        for (bi, err) in [(BareItem::Integer(1_000_000_000_000_000), SfvError::NumberOutOfRange), (BareItem::String(b"bad\r\n"), SfvError::InvalidValue), (BareItem::Token(b"1bad"), SfvError::InvalidValue), (BareItem::ByteSequence(b"not base64!"), SfvError::InvalidValue)] {
-            assert_eq!(bi.encode(&mut sink), Err(err));
-        }
-        assert_eq!(encode_params(&[(b"BadKey", BareItem::Integer(1))], &mut sink), Err(SfvError::InvalidKey));
-        let mut tiny = [0u8; 4]; let mut tsink = SliceSink::new(&mut tiny); tsink.try_extend_from_slice(b"ab").unwrap();
-        assert_eq!((BareItem::Token(b"abcdef").encode(&mut tsink), tsink.as_slice()), (Err(SfvError::Overflow), b"ab".as_slice()));
+        for (bi, err) in [(BareItem::Integer(1_000_000_000_000_000), SfvError::NumberOutOfRange), (BareItem::String(b"bad\r\n"), SfvError::InvalidValue), (BareItem::Token(b"1bad"), SfvError::InvalidValue), (BareItem::ByteSequence(b"not base64!"), SfvError::InvalidValue)] { assert_eq!(bi.encode(&mut sink), Err(err)); }
+        tsink.try_extend_from_slice(b"ab").unwrap();
+        assert_eq!((encode_params(&[(b"BadKey", BareItem::Integer(1))], &mut sink), BareItem::Token(b"abcdef").encode(&mut tsink), tsink.as_slice()), (Err(SfvError::InvalidKey), Err(SfvError::Overflow), b"ab".as_slice()));
         for err in [SfvError::InvalidSyntax, SfvError::NumberOutOfRange, SfvError::InvalidKey, SfvError::InvalidValue, SfvError::Overflow] { assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty()); }
     }
 }

@@ -18,23 +18,15 @@ compact_items! {
     #[doc(hidden)] #[macro_export]
     macro_rules! define_binary_http_validate {
         ($proto:literal, $req_head:ident, $resp_head:ident, $scratch:ty, $err:ty, $static_masks:expr, $check_path:expr, $req_fn:ident, $resp_fn:ident, $tr_fn:ident, $masks_expr:expr) => {
-            #[inline(always)] pub(crate) fn map_err(e: $crate::binary_http::BinaryHttpError) -> $err {
-                use $crate::binary_http::BinaryHttpError as E;
-                match e { E::InvalidPseudoHeader => <$err>::InvalidPseudoHeader, E::ForbiddenHeader => <$err>::ForbiddenHeader, E::InvalidHeaderName => <$err>::InvalidHeaderName, E::InvalidHeaderValue => <$err>::InvalidHeaderValue, E::BufferTooSmall => <$err>::BufferTooSmall, E::HeaderSecurity(se) => <$err>::HeaderSecurity(se), _ => <$err>::InvalidPseudoHeader }
-            }
-            impl From<$crate::binary_http::BodyTrackerError> for $err {
-                #[inline(always)] fn from(e: $crate::binary_http::BodyTrackerError) -> Self { match e { $crate::binary_http::BodyTrackerError::BodyTooLarge => Self::BodyTooLarge, _ => Self::ContentLengthMismatch } }
-            }
+            #[inline(always)] pub(crate) fn map_err(e: $crate::binary_http::BinaryHttpError) -> $err { use $crate::binary_http::BinaryHttpError as E; match e { E::InvalidPseudoHeader => <$err>::InvalidPseudoHeader, E::ForbiddenHeader => <$err>::ForbiddenHeader, E::InvalidHeaderName => <$err>::InvalidHeaderName, E::InvalidHeaderValue => <$err>::InvalidHeaderValue, E::BufferTooSmall => <$err>::BufferTooSmall, E::HeaderSecurity(se) => <$err>::HeaderSecurity(se), _ => <$err>::InvalidPseudoHeader } }
+            impl From<$crate::binary_http::BodyTrackerError> for $err { #[inline(always)] fn from(e: $crate::binary_http::BodyTrackerError) -> Self { match e { $crate::binary_http::BodyTrackerError::BodyTooLarge => Self::BodyTooLarge, _ => Self::ContentLengthMismatch } } }
             #[doc = concat!("Validated ", $proto, " request head with spans indexing into the associated scratch buffer.")] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             pub struct $req_head {
                 #[doc = "Span of the `:method` pseudo-header value."] pub method: $crate::Span, #[doc = "Span of the `:scheme` pseudo-header value (`None` for `CONNECT`)."] pub scheme: Option<$crate::Span>,
                 #[doc = "Span of the `:authority` pseudo-header value, if present."] pub authority: Option<$crate::Span>, #[doc = "Span of the `:path` pseudo-header value (`None` for plain `CONNECT`)."] pub path: Option<$crate::Span>,
                 #[doc = "Span of the `:protocol` pseudo-header value (RFC 8441 / RFC 9220 Extended `CONNECT`), if present."] pub protocol: Option<$crate::Span>, #[doc = "Span of the `host` regular header value, if present."] pub host: Option<$crate::Span>,
-                #[doc = "Parsed `content-length` value, if present."] pub content_length: Option<u64>, #[doc = "Start index of regular (non-pseudo) headers in the scratch header list."] pub regular_start: usize,
-                #[doc = "Total number of headers (pseudo + regular) in the block."] pub header_count: usize, }
-            impl From<$crate::binary_http::BinaryRequestHead> for $req_head {
-                #[inline(always)] fn from(h: $crate::binary_http::BinaryRequestHead) -> Self { Self { method: h.method, scheme: h.scheme, authority: h.authority, path: h.path, protocol: h.protocol, host: h.host, content_length: h.content_length, regular_start: h.regular_start, header_count: h.header_count } }
-            }
+                #[doc = "Parsed `content-length` value, if present."] pub content_length: Option<u64>, #[doc = "Start index of regular (non-pseudo) headers in the scratch header list."] pub regular_start: usize, #[doc = "Total number of headers (pseudo + regular) in the block."] pub header_count: usize, }
+            impl From<$crate::binary_http::BinaryRequestHead> for $req_head { #[inline(always)] fn from(h: $crate::binary_http::BinaryRequestHead) -> Self { Self { method: h.method, scheme: h.scheme, authority: h.authority, path: h.path, protocol: h.protocol, host: h.host, content_length: h.content_length, regular_start: h.regular_start, header_count: h.header_count } } }
             impl $req_head {
                 #[doc = "Returns the `:method` slice from `scratch`."] #[inline] pub fn method<'a>(&self, sc: &'a $scratch) -> &'a [u8] { self.method.as_slice(sc.buffer()) }
                 #[doc = "Returns the `:scheme` slice from `scratch`, if present."] #[inline] pub fn scheme<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> { self.scheme.map(|s| s.as_slice(sc.buffer())) }
@@ -46,19 +38,14 @@ compact_items! {
                 #[doc = "Returns the [`RequestMethod`] category for response-framing rules."] #[inline] pub fn request_method(&self, sc: &$scratch) -> $crate::binary_http::RequestMethod { $crate::binary_http::RequestMethod::from_bytes(self.method(sc)) }
                 #[doc = "Returns the binary HTTP body [`Framing`] corresponding to this validated request."] #[inline] pub const fn framing(&self) -> $crate::binary_http::Framing { match self.content_length { Some(cl) => $crate::binary_http::Framing::ContentLength(cl), None => $crate::binary_http::Framing::StreamDelimited } }
                 #[doc = "Serializes this validated request head into an HTTP/1.1 request wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> { if self.protocol.is_some() { return Err(<$err>::InvalidPseudoHeader); } $crate::binary_http::write_http1_request(self.method, self.authority, self.path, self.host, self.regular_headers(sc), sc.buffer(), out).map_err(map_err) }
-                #[doc = "Translates this validated request to HTTP/1.1 wire bytes and verifies it with `marbhttp-header-secure`."] pub fn to_verified_http1(&self, sc: &$scratch, cfg: &$crate::SecureConfig, out: &mut alloc::vec::Vec<u8>) -> Result<$crate::SecureOutcome, $err> { let start = out.len(); self.write_http1(sc, out)?; $crate::binary_http::verify_http1_request_head(&out[start..], cfg).map_err(<$err>::from) }
-            }
+                #[doc = "Translates this validated request to HTTP/1.1 wire bytes and verifies it with `marbhttp-header-secure`."] pub fn to_verified_http1(&self, sc: &$scratch, cfg: &$crate::SecureConfig, out: &mut alloc::vec::Vec<u8>) -> Result<$crate::SecureOutcome, $err> { let start = out.len(); self.write_http1(sc, out)?; $crate::binary_http::verify_http1_request_head(&out[start..], cfg).map_err(<$err>::from) } }
             #[doc = concat!("Validated ", $proto, " response head with spans indexing into the associated scratch buffer.")] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-            pub struct $resp_head {
-                #[doc = "Parsed 3-digit HTTP status code (`100..=599`)."] pub status: u16, #[doc = "Parsed `content-length` value, if present."] pub content_length: Option<u64>,
-                #[doc = "Start index of regular (non-pseudo) headers in the scratch header list."] pub regular_start: usize, #[doc = "Total number of headers (pseudo + regular) in the block."] pub header_count: usize,
-            }
+            pub struct $resp_head { #[doc = "Parsed 3-digit HTTP status code (`100..=599`)."] pub status: u16, #[doc = "Parsed `content-length` value, if present."] pub content_length: Option<u64>, #[doc = "Start index of regular (non-pseudo) headers in the scratch header list."] pub regular_start: usize, #[doc = "Total number of headers (pseudo + regular) in the block."] pub header_count: usize }
             impl From<$crate::binary_http::BinaryResponseHead> for $resp_head { #[inline(always)] fn from(h: $crate::binary_http::BinaryResponseHead) -> Self { Self { status: h.status, content_length: h.content_length, regular_start: h.regular_start, header_count: h.header_count } } }
             impl $resp_head {
                 #[doc = "Returns the slice of regular (non-pseudo) header spans from `scratch`."] #[inline] pub fn regular_headers<'a>(&self, sc: &'a $scratch) -> &'a [$crate::Header] { &sc.headers()[self.regular_start..self.header_count] }
                 #[doc = "Returns the binary HTTP body [`Framing`] for this response given the originating [`RequestMethod`]."] #[inline] pub const fn framing(&self, method: $crate::binary_http::RequestMethod) -> $crate::binary_http::Framing { $crate::binary_http::response_framing(self.status, self.content_length, method) }
-                #[doc = "Serializes this validated response head into an HTTP/1.1 response wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> { $crate::binary_http::write_http1_response(self.status, self.regular_headers(sc), sc.buffer(), out).map_err(map_err) }
-            }
+                #[doc = "Serializes this validated response head into an HTTP/1.1 response wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> { $crate::binary_http::write_http1_response(self.status, self.regular_headers(sc), sc.buffer(), out).map_err(map_err) } }
             #[doc = concat!("Validates a decoded ", $proto, " request header block against RFC and `marbhttp-header-secure` security policies.")] #[inline] pub fn $req_fn(sc: &$scratch, cfg: &$crate::SecureConfig) -> Result<$req_head, $err> { $crate::binary_http::validate_request::<$static_masks, $check_path>(sc.headers(), sc.buffer(), $masks_expr(sc), cfg).map($req_head::from).map_err(map_err) }
             #[doc = concat!("Validates a decoded ", $proto, " response header block against RFC and `marbhttp-header-secure` security policies.")] #[inline] pub fn $resp_fn(sc: &$scratch, cfg: &$crate::SecureConfig) -> Result<$resp_head, $err> { $crate::binary_http::validate_response::<$static_masks>(sc.headers(), sc.buffer(), $masks_expr(sc), cfg).map($resp_head::from).map_err(map_err) }
             #[doc = concat!("Validates a decoded ", $proto, " trailing header block.")] #[inline] pub fn $tr_fn(sc: &$scratch, cfg: &$crate::SecureConfig) -> Result<(), $err> { $crate::binary_http::validate_trailers::<$static_masks>(sc.headers(), sc.buffer(), $masks_expr(sc), cfg).map_err(map_err) }
@@ -68,76 +55,31 @@ compact_items! {
     doc_enum! { /// Binary HTTP (HTTP/2 & HTTP/3) body framing derived from a validated message head.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Framing { NoBody => "Message carries no body (`HEAD`, `1xx`, `204`, `304`, or `2xx` `CONNECT`)."; ContentLength(u64) => "Message body has an exact `content-length` in bytes."; StreamDelimited => "Message body is delimited by stream end (`END_STREAM` / QUIC `FIN`, no `content-length`)."; } }
     doc_enum! { /// Validation or serialization failure returned by shared binary HTTP helpers.
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum BinaryHttpError {
-            InvalidPseudoHeader => "Missing, duplicate, unknown, out-of-order, or syntactically invalid pseudo-header."; ForbiddenHeader => "Connection-specific or disallowed header in HTTP/2 or HTTP/3.";
-            InvalidHeaderName => "Header name violates RFC 9113/9114 lowercase tchar rules."; InvalidHeaderValue => "Header value contains forbidden control characters or leading/trailing OWS.";
-            BufferTooSmall => "Output [`ByteSink`] did not have enough space for HTTP/1.1 translation."; HeaderSecurity(SecureError) => "Underlying [`SecureError`] from `marbhttp-header-secure`.";
-        } }
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum BinaryHttpError { InvalidPseudoHeader => "Missing, duplicate, unknown, out-of-order, or syntactically invalid pseudo-header."; ForbiddenHeader => "Connection-specific or disallowed header in HTTP/2 or HTTP/3."; InvalidHeaderName => "Header name violates RFC 9113/9114 lowercase tchar rules."; InvalidHeaderValue => "Header value contains forbidden control characters or leading/trailing OWS."; BufferTooSmall => "Output [`ByteSink`] did not have enough space for HTTP/1.1 translation."; HeaderSecurity(SecureError) => "Underlying [`SecureError`] from `marbhttp-header-secure`."; } }
     doc_enum! { /// Error returned by [`BodyTracker`] when received `DATA` violates `content-length` or `max_body`.
         #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum BodyTrackerError { BodyTooLarge => "Body exceeded the configured `max_body` limit."; ContentLengthMismatch => "Received body length did not match the declared `content-length`."; } }
     doc_struct! { /// Validated binary HTTP request head spans.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct BinaryRequestHead {
-            method: Span => "Span of the `:method` pseudo-header value."; scheme: Option<Span> => "Span of the `:scheme` pseudo-header value (`None` for plain `CONNECT`).";
-            authority: Option<Span> => "Span of the `:authority` pseudo-header value, if present."; path: Option<Span> => "Span of the `:path` pseudo-header value (`None` for plain `CONNECT`).";
-            protocol: Option<Span> => "Span of the `:protocol` pseudo-header value (RFC 8441 / RFC 9220 Extended `CONNECT`), if present."; host: Option<Span> => "Span of the `host` regular header value, if present.";
-            priority: Option<Span> => "Span of the first `priority` regular header value (RFC 9218), if present."; content_length: Option<u64> => "Parsed `content-length` value, if present.";
-            regular_start: usize => "Start index of regular (non-pseudo) headers in the header slice."; header_count: usize => "Total number of headers (pseudo + regular) in the block.";
-        } }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct BinaryRequestHead { method: Span => "Span of the `:method` pseudo-header value."; scheme: Option<Span> => "Span of the `:scheme` pseudo-header value (`None` for plain `CONNECT`)."; authority: Option<Span> => "Span of the `:authority` pseudo-header value, if present."; path: Option<Span> => "Span of the `:path` pseudo-header value (`None` for plain `CONNECT`)."; protocol: Option<Span> => "Span of the `:protocol` pseudo-header value (RFC 8441 / RFC 9220 Extended `CONNECT`), if present."; host: Option<Span> => "Span of the `host` regular header value, if present."; priority: Option<Span> => "Span of the first `priority` regular header value (RFC 9218), if present."; content_length: Option<u64> => "Parsed `content-length` value, if present."; regular_start: usize => "Start index of regular (non-pseudo) headers in the header slice."; header_count: usize => "Total number of headers (pseudo + regular) in the block."; } }
     doc_struct! { /// Per-header validation provenance bitmasks (headers `0..64`) accumulated during HPACK/QPACK decoding.
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ValidationProvenance {
-            valid_name: u64 => "Bit `i` is set when header `i`'s name is guaranteed non-empty lowercase non-underscore `tchar`."; valid_value: u64 => "Bit `i` is set when header `i`'s value is guaranteed control-free with no leading/trailing OWS.";
-            non_forbidden: u64 => "Bit `i` is set when header `i`'s name is guaranteed not to be an HTTP/2 or HTTP/3 forbidden header."; valid_pchar: u64 => "Bit `i` is set when header `i`'s value consists exclusively of strict RFC 3986 `pchar` bytes.";
-        } }
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ValidationProvenance { valid_name: u64 => "Bit `i` is set when header `i`'s name is guaranteed non-empty lowercase non-underscore `tchar`."; valid_value: u64 => "Bit `i` is set when header `i`'s value is guaranteed control-free with no leading/trailing OWS."; non_forbidden: u64 => "Bit `i` is set when header `i`'s name is guaranteed not to be an HTTP/2 or HTTP/3 forbidden header."; valid_pchar: u64 => "Bit `i` is set when header `i`'s value consists exclusively of strict RFC 3986 `pchar` bytes."; } }
     doc_struct! { /// Validated binary HTTP response head spans.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct BinaryResponseHead {
-            status: u16 => "Parsed 3-digit HTTP status code (`100..=599`)."; content_length: Option<u64> => "Parsed `content-length` value, if present.";
-            regular_start: usize => "Start index of regular (non-pseudo) headers in the header slice."; header_count: usize => "Total number of headers (pseudo + regular) in the block.";
-        } }
-    const LOWER_NAME_LUT: [u8; 256] = {
-        let (mut t, mut i) = ([2u8; 256], 0);
-        while i < 256 { if TE_TOKEN_CHARS[i] && !(i >= b'A' as usize && i <= b'Z' as usize) { t[i] = if i == b'_' as usize { 1 } else { 0 }; } i += 1; } t };
-    impl RequestMethod {
-        /// Categorizes an HTTP method byte slice.
-        #[inline(always)] pub const fn from_bytes(m: &[u8]) -> Self { match m { b"HEAD" => Self::Head, b"CONNECT" => Self::Connect, _ => Self::Other } } }
-    /// Computes binary HTTP response [`Framing`] from status code, optional `content-length`, and originating [`RequestMethod`].
-    #[inline(always)] pub const fn response_framing(status: u16, content_length: Option<u64>, method: RequestMethod) -> Framing {
-        if is_no_body_response(Some(status), method) { Framing::NoBody } else if let Some(cl) = content_length { Framing::ContentLength(cl) } else { Framing::StreamDelimited }
-    }
-    /// Computes the expected `DATA` body length for a final (`>= 200`) HTTP/2 or HTTP/3 response stream.
-    #[inline(always)] pub const fn expected_response_body_len(status: u16, content_length: Option<u64>, method: RequestMethod) -> Option<u64> {
-        if is_connect_2xx(Some(status), method) { return None; }
-        match response_framing(status, content_length, method) { Framing::NoBody => Some(0), Framing::ContentLength(cl) => Some(cl), Framing::StreamDelimited => None }
-    }
-    impl core::fmt::Display for BinaryHttpError {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            match self {
-                Self::HeaderSecurity(e) => core::fmt::Display::fmt(e, f),
-                _ => f.write_str(match self {
-                    Self::InvalidPseudoHeader => "invalid binary HTTP pseudo-header", Self::ForbiddenHeader => "forbidden binary HTTP header",
-                    Self::InvalidHeaderName => "invalid binary HTTP header name", Self::InvalidHeaderValue => "invalid binary HTTP header value",
-                    _ => "destination byte sink overflow",
-                }), } } }
-    impl core::error::Error for BinaryHttpError {
-        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { if let Self::HeaderSecurity(e) = self { Some(e) } else { None } } }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct BinaryResponseHead { status: u16 => "Parsed 3-digit HTTP status code (`100..=599`)."; content_length: Option<u64> => "Parsed `content-length` value, if present."; regular_start: usize => "Start index of regular (non-pseudo) headers in the header slice."; header_count: usize => "Total number of headers (pseudo + regular) in the block."; } }
+    const LOWER_NAME_LUT: [u8; 256] = { let (mut t, mut i) = ([2u8; 256], 0); while i < 256 { if TE_TOKEN_CHARS[i] && !(i >= b'A' as usize && i <= b'Z' as usize) { t[i] = if i == b'_' as usize { 1 } else { 0 }; } i += 1; } t };
+    impl RequestMethod { #[doc = "Categorizes an HTTP method byte slice."] #[inline(always)] pub const fn from_bytes(m: &[u8]) -> Self { match m { b"HEAD" => Self::Head, b"CONNECT" => Self::Connect, _ => Self::Other } } }
+    #[doc = "Computes binary HTTP response [`Framing`] from status code, optional `content-length`, and originating [`RequestMethod`]."] #[inline(always)] pub const fn response_framing(status: u16, content_length: Option<u64>, method: RequestMethod) -> Framing { if is_no_body_response(Some(status), method) { Framing::NoBody } else if let Some(cl) = content_length { Framing::ContentLength(cl) } else { Framing::StreamDelimited } }
+    #[doc = "Computes the expected `DATA` body length for a final (`>= 200`) HTTP/2 or HTTP/3 response stream."] #[inline(always)] pub const fn expected_response_body_len(status: u16, content_length: Option<u64>, method: RequestMethod) -> Option<u64> { if is_connect_2xx(Some(status), method) { None } else { match response_framing(status, content_length, method) { Framing::NoBody => Some(0), Framing::ContentLength(cl) => Some(cl), Framing::StreamDelimited => None } } }
+    impl core::fmt::Display for BinaryHttpError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::HeaderSecurity(e) => core::fmt::Display::fmt(e, f), _ => f.write_str(match self { Self::InvalidPseudoHeader => "invalid binary HTTP pseudo-header", Self::ForbiddenHeader => "forbidden binary HTTP header", Self::InvalidHeaderName => "invalid binary HTTP header name", Self::InvalidHeaderValue => "invalid binary HTTP header value", _ => "destination byte sink overflow" }) } } }
+    impl core::error::Error for BinaryHttpError { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { if let Self::HeaderSecurity(e) = self { Some(e) } else { None } } }
     impl_error_display!(BodyTrackerError { BodyTooLarge => "body exceeded maximum allowed length", ContentLengthMismatch => "body length did not match content-length" });
     impl From<SecureError> for BinaryHttpError { #[inline(always)] fn from(err: SecureError) -> Self { Self::HeaderSecurity(err) } }
     impl From<SinkOverflow> for BinaryHttpError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
     impl From<(u64, u64)> for ValidationProvenance { #[inline(always)] fn from((valid_name, valid_value): (u64, u64)) -> Self { Self { valid_name, valid_value, non_forbidden: 0, valid_pchar: 0 } } }
     /// Per-stream `content-length` and `max_body` framing tracker shared by HTTP/2 and HTTP/3 connections.
-    #[derive(Clone, Copy, Debug)]
-    pub struct BodyTracker { expected: Option<u64>, received: u64, max_body: u64 }
+    #[derive(Clone, Copy, Debug)] pub struct BodyTracker { expected: Option<u64>, received: u64, max_body: u64 }
     impl BodyTracker {
-        /// Creates a new tracker for an optional `expected` `content-length` and `max_body` cap.
-        #[inline(always)] pub const fn new(expected: Option<u64>, max_body: u64) -> Result<Self, BodyTrackerError> {
-            match expected { Some(cl) if cl > max_body => Err(BodyTrackerError::BodyTooLarge), _ => Ok(Self { expected, received: 0, max_body }) } }
-        /// Records `len` received body bytes, enforcing `content-length` and `max_body`.
-        #[inline(always)] pub fn push(&mut self, len: usize) -> Result<(), BodyTrackerError> {
-            let n = len as u64;
-            match self.expected { Some(cl) => bail_if!(n > cl - self.received, BodyTrackerError::ContentLengthMismatch), None => bail_if!(n > self.max_body - self.received, BodyTrackerError::BodyTooLarge) }
-            self.received += n; Ok(()) }
-        /// Finalizes the stream, verifying exact `content-length` match when declared.
-        #[inline(always)] pub const fn finish(&self) -> Result<(), BodyTrackerError> {
-            match self.expected { Some(cl) if self.received != cl => Err(BodyTrackerError::ContentLengthMismatch), _ => Ok(()) } } }
+        #[doc = "Creates a new tracker for an optional `expected` `content-length` and `max_body` cap."] #[inline(always)] pub const fn new(expected: Option<u64>, max_body: u64) -> Result<Self, BodyTrackerError> { match expected { Some(cl) if cl > max_body => Err(BodyTrackerError::BodyTooLarge), _ => Ok(Self { expected, received: 0, max_body }) } }
+        #[doc = "Records `len` received body bytes, enforcing `content-length` and `max_body`."] #[inline(always)] pub fn push(&mut self, len: usize) -> Result<(), BodyTrackerError> { let n = len as u64; match self.expected { Some(cl) => bail_if!(n > cl - self.received, BodyTrackerError::ContentLengthMismatch), None => bail_if!(n > self.max_body - self.received, BodyTrackerError::BodyTooLarge) } self.received += n; Ok(()) }
+        #[doc = "Finalizes the stream, verifying exact `content-length` match when declared."] #[inline(always)] pub const fn finish(&self) -> Result<(), BodyTrackerError> { match self.expected { Some(cl) if self.received != cl => Err(BodyTrackerError::ContentLengthMismatch), _ => Ok(()) } } }
     #[inline(always)] fn check_eol_at(s: &[u8], i: usize, strict_crlf: bool) -> Result<(usize, usize, bool), SecureError> {
         if s[i] == b'\r' { if s.get(i + 1) == Some(&b'\n') { Ok((i, i + 2, true)) } else { Err(if strict_crlf { SecureError::BareLineEnding } else { SecureError::Parse(ParseError::Invalid) }) } }
         else if strict_crlf { Err(SecureError::BareLineEnding) } else { Ok((i, i + 1, false)) } }
@@ -192,38 +134,24 @@ compact_items! {
             if !has_us { framing.record_crlf(crlf); framing.header_no_us(head, ns, vs_span, ver); } else { framing.header(head, ns, vs_span, ver, crlf); }
             pos = next_pos;
         } Ok(SecureOutcome::_from_meta(pos, method, path, ver, count, framing.finish(head, Some(method), Some(path), ver, None)?)) }
-    #[inline(always)] const fn swar_lower_name8(w: u64) -> bool {
-        (w & 0x8080_8080_8080_8080) == 0 && (((w.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !w.wrapping_add(0x0505_0505_0505_0505)) | !(w ^ 0x2d2d_2d2d_2d2d_2d2d).wrapping_add(0x7f7f_7f7f_7f7f_7f7f)) & 0x8080_8080_8080_8080) == 0x8080_8080_8080_8080
-    }
-    #[inline(always)] const fn swar_lower_name4(w: u32) -> bool {
-        (w & 0x8080_8080) == 0 && (((w.wrapping_add(0x1f1f_1f1f) & !w.wrapping_add(0x0505_0505)) | !(w ^ 0x2d2d_2d2d).wrapping_add(0x7f7f_7f7f)) & 0x8080_8080) == 0x8080_8080
-    }
-    #[inline(always)] fn bad_lower_name16(c: &[u8; 16]) -> bool {
-        let mut acc = 0u8; for &b in c { acc |= b.wrapping_sub(b'a').saturating_sub(25).min(b ^ b'-'); } acc != 0 }
-    /// Returns `true` when `name` is a non-empty lowercase RFC 9110 `tchar` header name without `'_'`.
-    #[inline] pub fn is_valid_strict_header_name(name: &[u8]) -> bool {
+    #[inline(always)] const fn swar_lower_name8(w: u64) -> bool { (w & 0x8080_8080_8080_8080) == 0 && (((w.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !w.wrapping_add(0x0505_0505_0505_0505)) | !(w ^ 0x2d2d_2d2d_2d2d_2d2d).wrapping_add(0x7f7f_7f7f_7f7f_7f7f)) & 0x8080_8080_8080_8080) == 0x8080_8080_8080_8080 }
+    #[inline(always)] const fn swar_lower_name4(w: u32) -> bool { (w & 0x8080_8080) == 0 && (((w.wrapping_add(0x1f1f_1f1f) & !w.wrapping_add(0x0505_0505)) | !(w ^ 0x2d2d_2d2d).wrapping_add(0x7f7f_7f7f)) & 0x8080_8080) == 0x8080_8080 }
+    #[inline(always)] fn bad_lower_name16(c: &[u8; 16]) -> bool { let mut acc = 0u8; for &b in c { acc |= b.wrapping_sub(b'a').saturating_sub(25).min(b ^ b'-'); } acc != 0 }
+    #[doc = "Returns `true` when `name` is a non-empty lowercase RFC 9110 `tchar` header name without `'_'`."] #[inline] pub fn is_valid_strict_header_name(name: &[u8]) -> bool {
         let len = name.len(); if len == 0 { return false; }
-        if len >= 16 {
-            let (chunks, rem) = name.as_chunks::<16>();
-            if chunks.iter().all(|c| !bad_lower_name16(c)) && (rem.is_empty() || !bad_lower_name16(name[len - 16..].try_into().unwrap())) { return true; }
-        } else if len >= 8 {
-            if swar_lower_name8(u64::from_ne_bytes(name[..8].try_into().unwrap())) && swar_lower_name8(u64::from_ne_bytes(name[len - 8..].try_into().unwrap())) { return true; }
-        } else if len >= 4 && swar_lower_name4(u32::from_ne_bytes(name[..4].try_into().unwrap())) && swar_lower_name4(u32::from_ne_bytes(name[len - 4..].try_into().unwrap())) {
-            return true;
-        } name.iter().fold(0u8, |a, &b| a | LOWER_NAME_LUT[b as usize]) == 0 }
-    /// Returns `true` when `value` is empty, or has no leading/trailing OWS and contains only printable ASCII (`0x20..=0x7E`).
-    #[inline] pub fn is_valid_strict_header_value(value: &[u8]) -> bool {
-        value.is_empty() || (!matches!(value[0], b' ' | b'\t') && !matches!(value[value.len() - 1], b' ' | b'\t') && is_all_vchar_sp(value)) }
-    /// Returns `true` when every byte in `value` is a strict RFC 3986 `pchar` (excluding `%`-escapes and browser-only chars).
-    #[inline] pub fn is_valid_strict_pchar(value: &[u8]) -> bool {
+        if len >= 16 { let (chunks, rem) = name.as_chunks::<16>(); if chunks.iter().all(|c| !bad_lower_name16(c)) && (rem.is_empty() || !bad_lower_name16(name[len - 16..].try_into().unwrap())) { return true; } }
+        else if len >= 8 { if swar_lower_name8(u64::from_ne_bytes(name[..8].try_into().unwrap())) && swar_lower_name8(u64::from_ne_bytes(name[len - 8..].try_into().unwrap())) { return true; } }
+        else if len >= 4 && swar_lower_name4(u32::from_ne_bytes(name[..4].try_into().unwrap())) && swar_lower_name4(u32::from_ne_bytes(name[len - 4..].try_into().unwrap())) { return true; }
+        name.iter().fold(0u8, |a, &b| a | LOWER_NAME_LUT[b as usize]) == 0 }
+    #[doc = "Returns `true` when `value` is empty, or has no leading/trailing OWS and contains only printable ASCII (`0x20..=0x7E`)."] #[inline] pub fn is_valid_strict_header_value(value: &[u8]) -> bool { value.is_empty() || (!matches!(value[0], b' ' | b'\t') && !matches!(value[value.len() - 1], b' ' | b'\t') && is_all_vchar_sp(value)) }
+    #[doc = "Returns `true` when every byte in `value` is a strict RFC 3986 `pchar` (excluding `%`-escapes and browser-only chars)."] #[inline] pub fn is_valid_strict_pchar(value: &[u8]) -> bool {
         let len = value.len(); if len >= 16 { if scan_all_16(value, bad_pchar) { return true; } }
         else if len >= 8 { if (swar_bad_path_fast8(u64::from_ne_bytes(value[..8].try_into().unwrap())) | swar_bad_path_fast8(u64::from_ne_bytes(value[len - 8..].try_into().unwrap()))) == 0 { return true; } }
         else if len >= 4 && (swar_bad_path_fast4(u32::from_ne_bytes(value[..4].try_into().unwrap())) | swar_bad_path_fast4(u32::from_ne_bytes(value[len - 4..].try_into().unwrap()))) == 0 { return true; }
         value.iter().all(|&b| PCHAR_LUT[b as usize] == 1) }
     #[cold] #[inline(never)] fn validate_name_slow(name: &[u8], strict_no_underscores: bool) -> Result<(), BinaryHttpError> {
         let acc = name.iter().fold(0u8, |a, &b| a | LOWER_NAME_LUT[b as usize]); if acc == 0 { return Ok(()); }
-        bail_if!((acc & 2) != 0, BinaryHttpError::InvalidHeaderName);
-        reject_if_forbidden_underscore(name, strict_no_underscores).map_err(BinaryHttpError::HeaderSecurity) }
+        bail_if!((acc & 2) != 0, BinaryHttpError::InvalidHeaderName); reject_if_forbidden_underscore(name, strict_no_underscores).map_err(BinaryHttpError::HeaderSecurity) }
     #[doc = "Validates a binary HTTP header name against RFC 9113/9114 lowercase `tchar` and underscore policies."] #[doc(hidden)] #[inline(never)] pub fn validate_name(name: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
         bail_if!(name.is_empty(), BinaryHttpError::InvalidHeaderName); bail_if!(name.len() > cfg.max_name, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
         if is_valid_strict_header_name(name) { Ok(()) } else { validate_name_slow(name, cfg.strict_no_underscores) } }
@@ -231,23 +159,14 @@ compact_items! {
         if let (Some(&f), Some(&l)) = (value.first(), value.last()) { bail_if!(matches!(f, b' ' | b'\t') || matches!(l, b' ' | b'\t'), BinaryHttpError::InvalidHeaderValue); }
         bail_if!(!value_control_free(value), BinaryHttpError::InvalidHeaderValue); Ok(()) }
     #[doc = "Validates a binary HTTP header value against control-byte, OWS, and length policies."] #[doc(hidden)] #[inline(never)] pub fn validate_value(value: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
-        bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-        if is_valid_strict_header_value(value) { Ok(()) } else { validate_value_slow(value) } }
+        bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); if is_valid_strict_header_value(value) { Ok(()) } else { validate_value_slow(value) } }
     #[inline(always)] const fn eq_ic<const N: usize>(a: &[u8], b: &[u8; N]) -> bool { let mut i = 0; while i < N { if a[i].to_ascii_lowercase() != b[i] { return false; } i += 1; } true }
     #[doc = "Returns `true` when `name` is a sensitive HTTP header (`cookie`, `x-api-key`, `set-cookie`, `authorization`, or `proxy-authorization`) that must use `NeverIndexed`."] #[inline(always)] pub const fn is_sensitive_header(name: &[u8]) -> bool { match name.len() { 6 => eq_ic(name, b"cookie"), 9 => eq_ic(name, b"x-api-key"), 10 => eq_ic(name, b"set-cookie"), 13 => eq_ic(name, b"authorization"), 19 => eq_ic(name, b"proxy-authorization"), _ => false } }
-    /// Returns `true` when `name` is an HTTP/2 / HTTP/3 forbidden connection-specific header name.
-    #[inline(always)] pub fn is_forbidden_header_name(name: &[u8]) -> bool {
-        !name.is_empty() && match (name.len(), name[0]) {
-            (7, b'u') => name == b"upgrade", (10, b'c') => name == b"connection", (10, b'k') => name == b"keep-alive",
-            (16, b'p') => name == b"proxy-connection", (17, b't') => name == b"transfer-encoding", _ => false, } }
+    #[doc = "Returns `true` when `name` is an HTTP/2 / HTTP/3 forbidden connection-specific header name."] #[inline(always)] pub fn is_forbidden_header_name(name: &[u8]) -> bool { !name.is_empty() && match (name.len(), name[0]) { (7, b'u') => name == b"upgrade", (10, b'c') => name == b"connection", (10, b'k') => name == b"keep-alive", (16, b'p') => name == b"proxy-connection", (17, b't') => name == b"transfer-encoding", _ => false } }
     #[doc = "Returns `true` when a regular header `(name, value)` is forbidden in HTTP/2 or HTTP/3."] #[doc(hidden)] #[inline(always)] pub fn is_forbidden_regular(name: &[u8], value: &[u8]) -> bool { (name == b"te" && value != b"trailers") || is_forbidden_header_name(name) }
     #[doc = "Returns `true` when `s` is a syntactically valid RFC 3986 URI scheme."] #[doc(hidden)] #[inline(always)] pub fn scheme_valid(s: &[u8]) -> bool { crate::uri::scheme_valid(s) }
     #[doc = "Returns `true` when `auth` contains a non-empty `:port` suffix."] #[doc(hidden)] #[inline] pub fn has_non_empty_port(auth: &[u8]) -> bool { crate::uri::has_non_empty_port(auth) }
-    #[inline(always)] fn validate_name_checked(name: &[u8], static_name: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
-        if static_name {
-            bail_if!(name.is_empty(), BinaryHttpError::InvalidHeaderName);
-            bail_if!(name.len() > cfg.max_name, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); Ok(())
-        } else { validate_name(name, cfg) } }
+    #[inline(always)] fn validate_name_checked(name: &[u8], static_name: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> { if static_name { bail_if!(name.is_empty(), BinaryHttpError::InvalidHeaderName); bail_if!(name.len() > cfg.max_name, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); Ok(()) } else { validate_name(name, cfg) } }
     #[inline(always)] fn validate_regular_val(name: &[u8], value: &[u8], static_val: bool, non_forbidden: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
         if !non_forbidden { bail_if!(is_forbidden_regular(name, value), BinaryHttpError::ForbiddenHeader); }
         if static_val { bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); Ok(()) } else { validate_value(value, cfg) } }
