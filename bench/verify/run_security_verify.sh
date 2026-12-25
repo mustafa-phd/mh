@@ -180,6 +180,10 @@ printf '  [run] difffuzz --iters %s (ABNF grammar-aware differential fuzzer)\n' 
 cargo run --release -p bench --bin difffuzz -- --iters "$ITERS"
 record_result "Diff/Smuggling" "difffuzz" "PASS" "grammar-aware differential fuzzer (${ITERS} iters)"
 
+printf '  [run] fuzz_all --iters %s (all-API deterministic corpus fuzzer)\n' "$ITERS"
+cargo run --release -p bench --bin fuzz_all -- --iters "$ITERS"
+record_result "Fuzz/Sanitizers" "fuzz_all" "PASS" "all-API deterministic corpus fuzzer (${ITERS} iters)"
+
 printf '  [run] proto_harness --self-test (stdin/loopback TCP/grammar seeds/qlog)\n'
 cargo run --release -p bench --bin proto_harness -- --self-test
 record_result "Core" "proto_harness" "PASS" "stdin/TCP/grammar-seeds/qlog self-test passed"
