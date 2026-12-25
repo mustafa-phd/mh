@@ -126,28 +126,27 @@ macro_rules! pub_getters {
 pub mod _swar {
     use super::read_le_u64;
     compact_items! {
-        pub(crate) const fn pack8(s: &[u8], at: usize) -> u64 {
-            let (mut w, mut i) = (0u64, 0usize); while i < 8 { if at + i < s.len() { w |= (s[at + i] as u64) << (8 * i); } i += 1; } w }
-        const CL: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 6)); const TE: (u64, u64) = (pack8(b"transfer-encoding", 0), pack8(b"transfer-encoding", 9));
-        pub(crate) const LOWER: u64 = 0x2020_2020_2020_2020; const H8: u64 = 0x8080_8080_8080_8080;
-        #[doc = "Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."] #[inline(always)] pub const fn word_has_mask(w: u64, c: u8) -> u64 { let z = w ^ (c as u64 * 0x0101_0101_0101_0101); z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8 }
-        #[doc = "Returns `true` when `n` is ASCII case-insensitively `\"content-length\"`."] #[inline(always)] pub fn is_content_length_14(n: &[u8]) -> bool { n.len() == 14 && (read_le_u64(n, 0) | 0x0020_2020_2020_2020) == CL.0 && (read_le_u64(n, 6) | 0x2020_2020_2020_0020) == CL.1 }
-        #[doc = "Returns `true` when `n` is ASCII case-insensitively `\"transfer-encoding\"`."] #[inline(always)] pub fn is_transfer_encoding_17(n: &[u8]) -> bool { n.len() == 17 && n[8] == b'-' && (read_le_u64(n, 0) | LOWER) == TE.0 && (read_le_u64(n, 9) | LOWER) == TE.1 }
-        #[doc = "Returns `true` when lowercase 4-byte little-endian `w4_lower` equals `\"host\"`."] #[inline(always)] pub const fn is_host_w4(w4_lower: u32) -> bool { w4_lower == u32::from_le_bytes(*b"host") }
-        #[doc = "Returns `true` if a header name of length `len` starting with `first_byte` could match any HTTP/1.x security/framing header."] #[inline(always)] pub const fn maybe_security_header_first(len: usize, first_byte: u8) -> bool { if len > 17 { return false; } let f = first_byte | 0x20; (f == super::SEC_FIRST_BYTE[len]) | ((len == 14) & (f == b'h')) }
-        #[doc = "Returns a SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."] #[inline(always)] pub const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 { super::swar_out8(w, lo, hi) }
-        #[doc = "Returns a 4-byte SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."] #[inline(always)] pub const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 { super::swar_out4(w, lo, hi) }
-        #[doc = "Returns a SWAR bitmask with bit 7 set in each byte of `w` that is not ASCII `[A-Za-z0-9-]`."] #[inline(always)] pub const fn swar_bad_alnum8(w: u64) -> u64 { super::swar_bad_alnum8(w) }
-        #[doc = "Returns `true` if the 4 bytes at `s[off..off + 4]` ASCII case-insensitively equal `lower4`."] #[inline(always)] pub fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool { super::eq_ascii_4(s, off, lower4) }
-        #[doc = "Returns `true` if the 8 bytes at `s[off..off + 8]` ASCII case-insensitively equal `lower8`."] #[inline(always)] pub fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool { super::eq_ascii_8(s, off, lower8) }
-        #[doc = "Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`."] #[inline(always)] pub fn validate_token_name(name: &[u8]) -> Option<bool> { if name.is_empty() { None } else { super::tchar_name_valid_no_us(name).ok() } }
-        #[doc = "Returns the decimal digit count of `n` in O(1) time."] #[inline(always)] pub const fn u64_dec_len(n: u64) -> u64 {
-            const P10: [u64; 20] = [0, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000];
-            let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12; (t + (n >= P10[t]) as usize) as u64 }
-        #[doc = "Skips ASCII OWS (`' '` / `'\\t'`) starting at `i`."] #[inline(always)] pub fn skip_ows(s: &[u8], i: usize) -> usize { super::skip_ows(s, i) }
-        #[doc = "Splits `s` on the first `delim` byte using SWAR 8-byte scanning."] #[inline(always)] pub fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) { super::split_byte_swar(s, delim) }
-        #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) }
-    }
+    pub(crate) const fn pack8(s: &[u8], at: usize) -> u64 {
+        let (mut w, mut i) = (0u64, 0usize); while i < 8 { if at + i < s.len() { w |= (s[at + i] as u64) << (8 * i); } i += 1; } w }
+    const CL: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 6)); const TE: (u64, u64) = (pack8(b"transfer-encoding", 0), pack8(b"transfer-encoding", 9));
+    pub(crate) const LOWER: u64 = 0x2020_2020_2020_2020; const H8: u64 = 0x8080_8080_8080_8080;
+    #[doc = "Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."] #[inline(always)] pub const fn word_has_mask(w: u64, c: u8) -> u64 { let z = w ^ (c as u64 * 0x0101_0101_0101_0101); z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8 }
+    #[doc = "Returns `true` when `n` is ASCII case-insensitively `\"content-length\"`."] #[inline(always)] pub fn is_content_length_14(n: &[u8]) -> bool { n.len() == 14 && (read_le_u64(n, 0) | 0x0020_2020_2020_2020) == CL.0 && (read_le_u64(n, 6) | 0x2020_2020_2020_0020) == CL.1 }
+    #[doc = "Returns `true` when `n` is ASCII case-insensitively `\"transfer-encoding\"`."] #[inline(always)] pub fn is_transfer_encoding_17(n: &[u8]) -> bool { n.len() == 17 && n[8] == b'-' && (read_le_u64(n, 0) | LOWER) == TE.0 && (read_le_u64(n, 9) | LOWER) == TE.1 }
+    #[doc = "Returns `true` when lowercase 4-byte little-endian `w4_lower` equals `\"host\"`."] #[inline(always)] pub const fn is_host_w4(w4_lower: u32) -> bool { w4_lower == u32::from_le_bytes(*b"host") }
+    #[doc = "Returns `true` if a header name of length `len` starting with `first_byte` could match any HTTP/1.x security/framing header."] #[inline(always)] pub const fn maybe_security_header_first(len: usize, first_byte: u8) -> bool { if len > 17 { return false; } let f = first_byte | 0x20; (f == super::SEC_FIRST_BYTE[len]) | ((len == 14) & (f == b'h')) }
+    #[doc = "Returns a SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."] #[inline(always)] pub const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 { super::swar_out8(w, lo, hi) }
+    #[doc = "Returns a 4-byte SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."] #[inline(always)] pub const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 { super::swar_out4(w, lo, hi) }
+    #[doc = "Returns a SWAR bitmask with bit 7 set in each byte of `w` that is not ASCII `[A-Za-z0-9-]`."] #[inline(always)] pub const fn swar_bad_alnum8(w: u64) -> u64 { super::swar_bad_alnum8(w) }
+    #[doc = "Returns `true` if the 4 bytes at `s[off..off + 4]` ASCII case-insensitively equal `lower4`."] #[inline(always)] pub fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool { super::eq_ascii_4(s, off, lower4) }
+    #[doc = "Returns `true` if the 8 bytes at `s[off..off + 8]` ASCII case-insensitively equal `lower8`."] #[inline(always)] pub fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool { super::eq_ascii_8(s, off, lower8) }
+    #[doc = "Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`."] #[inline(always)] pub fn validate_token_name(name: &[u8]) -> Option<bool> { if name.is_empty() { None } else { super::tchar_name_valid_no_us(name).ok() } }
+    #[doc = "Returns the decimal digit count of `n` in O(1) time."] #[inline(always)] pub const fn u64_dec_len(n: u64) -> u64 {
+        const P10: [u64; 20] = [0, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000];
+        let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12; (t + (n >= P10[t]) as usize) as u64 }
+    #[doc = "Skips ASCII OWS (`' '` / `'\\t'`) starting at `i`."] #[inline(always)] pub fn skip_ows(s: &[u8], i: usize) -> usize { super::skip_ows(s, i) }
+    #[doc = "Splits `s` on the first `delim` byte using SWAR 8-byte scanning."] #[inline(always)] pub fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) { super::split_byte_swar(s, delim) }
+    #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) } }
 }
 compact_items! {
     #[inline(always)] pub(crate) fn read_le_u16(s: &[u8], off: usize) -> u16 { u16::from_le_bytes(s[off..off + 2].try_into().unwrap()) }
@@ -171,7 +170,6 @@ compact_items! {
     } t };
     pub(crate) const LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0usize); while l <= 16 { let mut i = 0; while i < l { t[l][i] = 0xff; i += 1; } l += 1; } t };
     pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
-    pub(crate) const SEC_FIRST_MASK_M1: [u32; 16] = [0, 0, 0, 1 << (b'h' & 31), 0, 1 << (b'e' & 31), 1 << (b'u' & 31), 0, 0, 1 << (b'c' & 31), 0, 0, 0, (1 << (b'c' & 31)) | (1 << (b'h' & 31)), 0, 0];
     #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i }
     #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) }
     #[inline(always)] pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize { while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; } i }

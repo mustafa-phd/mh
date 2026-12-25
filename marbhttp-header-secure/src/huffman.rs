@@ -5,48 +5,6 @@ use alloc::vec::Vec;
 
 use crate::{bail_if, compact_items, doc_enum, impl_error_display, pub_consts, sink::write_atomic, ByteSink, SinkOverflow};
 
-macro_rules! encode_bits_bf64 {
-    ($input:expr, ($b8:ident, $do_flush:ident) => $emit8:expr, ($tb:ident, $tail:ident) => $emit_tail:expr) => {{
-        let (mut acc, mut acc_bits) = (0u64, 0u32);
-        macro_rules! push_bits {
-            ($code:expr, $bits:expr) => {{
-                let (code, bits, next) = ($code, $bits, acc_bits + $bits);
-                if next < 64 {
-                    (acc, acc_bits) = ((acc << bits) | code, next);
-                } else {
-                    let (rem, spill) = (64 - acc_bits, next - 64);
-                    let ($b8, $do_flush) = (((acc << rem) | (code >> spill)).to_be_bytes(), 1usize);
-                    $emit8;
-                    (acc, acc_bits) = (code, spill);
-                }
-            }};
-        }
-        let (quads, rem) = $input.as_chunks::<4>();
-        for &q in quads {
-            let (e0, e1, e2, e3) = (HUFFMAN_ENC[q[0] as usize], HUFFMAN_ENC[q[1] as usize], HUFFMAN_ENC[q[2] as usize], HUFFMAN_ENC[q[3] as usize]);
-            let (l0, l1, l2, l3) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32, (e2 & 0xff) as u32, (e3 & 0xff) as u32);
-            let (l01, c01, l23, c23) = (l0 + l1, ((e0 >> 8) << l1) | (e1 >> 8), l2 + l3, ((e2 >> 8) << l3) | (e3 >> 8));
-            let tot = l01 + l23;
-            if tot < 64 {
-                push_bits!((c01 << l23) | c23, tot);
-            } else {
-                for b in q {
-                    let e = HUFFMAN_ENC[b as usize];
-                    push_bits!(e >> 8, (e & 0xff) as u32);
-                }
-            }
-        }
-        for &b in rem {
-            let e = HUFFMAN_ENC[b as usize];
-            push_bits!(e >> 8, (e & 0xff) as u32);
-        }
-        if acc_bits > 0 {
-            let ($tail, $tb) = ((acc_bits as usize).div_ceil(8), ((acc << (64 - acc_bits)) | (u64::MAX >> acc_bits)).to_be_bytes());
-            $emit_tail
-        }
-    }};
-}
-
 doc_enum! {
     /// Error returned by the shared RFC 7541/9204 Huffman decoder.
     #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +45,20 @@ const HUFFMAN_LENS: [u8; 257] = [
 ];
 
 compact_items! {
+    macro_rules! encode_bits_bf64 {
+        ($input:expr, ($b8:ident, $do_flush:ident) => $emit8:expr, ($tb:ident, $tail:ident) => $emit_tail:expr) => {{
+            let (mut acc, mut acc_bits) = (0u64, 0u32);
+            macro_rules! push_bits { ($code:expr, $bits:expr) => {{ let (code, bits, next) = ($code, $bits, acc_bits + $bits); if next < 64 { (acc, acc_bits) = ((acc << bits) | code, next); } else { let (rem, spill) = (64 - acc_bits, next - 64); let ($b8, $do_flush) = (((acc << rem) | (code >> spill)).to_be_bytes(), 1usize); $emit8; (acc, acc_bits) = (code, spill); } }}; }
+            let (quads, rem) = $input.as_chunks::<4>();
+            for &q in quads {
+                let (e0, e1, e2, e3) = (HUFFMAN_ENC[q[0] as usize], HUFFMAN_ENC[q[1] as usize], HUFFMAN_ENC[q[2] as usize], HUFFMAN_ENC[q[3] as usize]);
+                let (l0, l1, l2, l3) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32, (e2 & 0xff) as u32, (e3 & 0xff) as u32);
+                let (l01, c01, l23, c23) = (l0 + l1, ((e0 >> 8) << l1) | (e1 >> 8), l2 + l3, ((e2 >> 8) << l3) | (e3 >> 8));
+                if l01 + l23 < 64 { push_bits!((c01 << l23) | c23, l01 + l23); } else { for b in q { let e = HUFFMAN_ENC[b as usize]; push_bits!(e >> 8, (e & 0xff) as u32); } }
+            }
+            for &b in rem { let e = HUFFMAN_ENC[b as usize]; push_bits!(e >> 8, (e & 0xff) as u32); }
+            if acc_bits > 0 { let ($tail, $tb) = ((acc_bits as usize).div_ceil(8), ((acc << (64 - acc_bits)) | (u64::MAX >> acc_bits)).to_be_bytes()); $emit_tail }
+        }}; }
     impl_error_display!(HuffmanError { InvalidCode => "invalid Huffman code or padding", OutputTooLarge => "Huffman decoded output exceeded maximum length" });
     const HUFFMAN_ENC: [u64; 256] = { let (mut t, mut i) = ([0u64; 256], 0); while i < 256 { (t[i], i) = (((HUFFMAN_CODES[i] as u64) << 8) | (HUFFMAN_LENS[i] as u64), i + 1); } t };
     const FAST_BITS: u32 = 13; const FAST_SINGLE_MAX_BITS: u32 = 12; const FAST_SIZE: usize = 1 << FAST_BITS; const FAST_MASK: usize = FAST_SIZE - 1; const FAST_SHIFT: u32 = 64 - FAST_BITS;

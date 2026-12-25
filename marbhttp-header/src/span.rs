@@ -90,8 +90,7 @@ def_items! {
     }
     #[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping (ASCII case-insensitive)."] #[inline] pub fn is_protected_forwarding_header(name: &[u8]) -> bool {
         let eq = |lit: &[u8]| crate::simd::eq_ci(name, lit);
-        match name.len() { 9 => eq(b"forwarded"), 15 => eq(b"x-forwarded-for"), 16 => eq(b"x-forwarded-host"), 17 => eq(b"x-forwarded-proto"), _ => false }
-    }
+        match name.len() { 9 => eq(b"forwarded"), 15 => eq(b"x-forwarded-for"), 16 => eq(b"x-forwarded-host"), 17 => eq(b"x-forwarded-proto"), _ => false } }
     #[doc = "Double-ended iterator over `(name, value)` byte slices of parsed headers."] #[derive(Clone, Debug)] pub struct HeadersIter<'a> { headers: core::slice::Iter<'a, Header>, buf: &'a [u8] }
     impl<'a> HeadersIter<'a> { #[doc = "Creates a [`HeadersIter`] over a dynamic slice of parsed [`Header`] spans referencing `buf`."] #[inline] pub fn new(headers: &'a [Header], buf: &'a [u8]) -> Self { Self { headers: headers.iter(), buf } } }
     impl<'a> Iterator for HeadersIter<'a> { type Item = (&'a [u8], &'a [u8]); #[inline] fn next(&mut self) -> Option<Self::Item> { self.headers.next().map(|h| (h.name.as_slice(self.buf), h.value.as_slice(self.buf))) } #[inline] fn size_hint(&self) -> (usize, Option<usize>) { self.headers.size_hint() } }
@@ -115,8 +114,7 @@ def_items! {
         #[doc = "Resets this cursor back to its initial state."] #[inline(always)] pub fn reset(&mut self) { *self = Self::new(); }
         #[doc = "Returns `true` if no partial parse progress is stored in this cursor."] #[inline(always)] pub const fn is_fresh(&self) -> bool { self.offset == 0 && self.count == 0 && self.scan == 0 && self.aux == 0 && self.phase == 0 && self.flags == 0 }
         #[doc = "Returns the current committed byte offset where the next incremental resume will continue."] #[inline(always)] pub const fn offset(&self) -> usize { self.offset as usize }
-        #[doc = "Returns the number of complete headers already parsed and preserved in this cursor."] #[inline(always)] pub const fn header_count(&self) -> usize { self.count as usize }
-    }
+        #[doc = "Returns the number of complete headers already parsed and preserved in this cursor."] #[inline(always)] pub const fn header_count(&self) -> usize { self.count as usize } }
     #[doc = "Finds the first header value matching `name` (ASCII case-insensitive) in a dynamic header slice, returning `None` if absent or spans are out of bounds."] #[inline] pub fn get_header_in<'a>(headers: &[Header], buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> { let (lf, lt) = if name.is_empty() { (0, 0) } else { crate::simd::fold_byte(name[name.len() - 1]) }; headers.iter().find_map(|h| match_header_span(h, buf, name, lf, lt)) }
     use crate::simd::{dispatch_parse, dispatch_parse_headers, dispatch_parse_response, slice_as_uninit_mut};
     use marbhttp_header_secure::{FramingState, HeadMeta};
@@ -311,8 +309,7 @@ def_items! {
     #[doc = "Incrementally parses a standalone HTTP/1.x header block with `SpanConfig` leniency."] pub fn parse_headers_resume_with_config(b: &[u8], o: &mut [Header], c: &mut ParseCursor, g: &SpanConfig) -> Result<(usize, usize), Error> { parse_headers_cfg_raw(b, slice_as_uninit_mut(o), Some(c), g) }
     #[inline(always)] fn finish_resume_headers<const FUSED: bool>(b: &[u8], p: usize, hs: &mut [Header], c: &mut ParseCursor, cnt: usize, oc: &mut usize, init_flags: Option<u8>) -> Result<usize, Error> {
         if let Some(fl) = init_flags { *oc = 0; *c = ParseCursor { offset: p as u32, count: 0, scan: 0, aux: 0, phase: 0, flags: fl }; }
-        match crate::simd::dispatch_parse_headers_resume::<FUSED>(b, p, hs, c, cnt) { Ok((e, n)) => { *oc = n; Ok(e) } Err(Error::Incomplete) => { *oc = c.count as usize; Err(Error::Incomplete) } Err(e) => Err(e) }
-    }
+        match crate::simd::dispatch_parse_headers_resume::<FUSED>(b, p, hs, c, cnt) { Ok((e, n)) => { *oc = n; Ok(e) } Err(Error::Incomplete) => { *oc = c.count as usize; Err(Error::Incomplete) } Err(e) => Err(e) } }
     fn skip_leading_empty_lines_resume(b: &[u8], c: &mut ParseCursor) -> Result<(usize, bool), Error> {
         let sc = c.scan as usize; ensure!(c.count == 0 && c.offset == 0 && c.aux == 0 && sc != 0 && sc <= b.len() && b[sc - 1] == b'\n', Error::Invalid);
         let prev_crlf = (c.flags & CUR_NON_CRLF) == 0; let (p, crlf, _) = skip_crlf_loop_meta(b, sc, Some(c))?; Ok((p, prev_crlf & crlf)) }
@@ -338,8 +335,7 @@ def_items! {
             c.scan = pos as u32; let (ver, end, line_crlf) = version_and_crlf_meta(b, pos + 1)?;
             let pok = FUSED && (c.flags & CUR_KNOWN_METHOD) != 0 && b[moff] != b'C' && b[pstart] == b'/' && (pos - pstart == 1 || b[pstart + 1] != b'/') && {
                 #[cfg(target_arch = "x86_64")] { crate::simd::scan_pq_tail_sse2(&b[pstart..pos], 0).is_some() }
-                #[cfg(not(target_arch = "x86_64"))] { false }
-            };
+                #[cfg(not(target_arch = "x86_64"))] { false } };
             (o.method, o.path, o.version) = (Span { off: c.aux, len: c.offset - c.aux - 1 }, Span { off: pstart as u32, len: (pos - pstart) as u32 }, ver);
             return finish_resume_headers::<FUSED>(b, end, hs, c, 0, &mut o.count, Some(c.flags | (u8::from(!line_crlf) * CUR_NON_CRLF) | (u8::from(pok) * CUR_PATH_OK)));
         } finish_resume_headers::<FUSED>(b, c.offset as usize, hs, c, c.count as usize, &mut o.count, None) }
@@ -396,8 +392,7 @@ def_items! {
         let p = match crate::simd::path_scan(buf, ps) { crate::simd::PathScan::Space(p) if p > ps => p, crate::simd::PathScan::Eof => return Err(Error::Incomplete), _ => return Err(Error::Invalid) };
         let (ver, next, lc) = version_and_crlf_meta(buf, p + 1)?; if FUSED { meta.strict_crlf &= lc; }
         Ok((ms, Span { off: ps as u32, len: (p - ps) as u32 }, ver, next, meta)) }
-    #[cfg(not(any(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))]
-    #[inline(always)] pub(crate) fn parse_request_line_meta(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize, HeadMeta), Error> { parse_request_line_impl::<true>(buf, pos) }
+    #[cfg(not(any(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))] #[inline(always)] pub(crate) fn parse_request_line_meta(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize, HeadMeta), Error> { parse_request_line_impl::<true>(buf, pos) }
     #[inline(always)] pub(crate) fn parse_request_line(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize), Error> { parse_request_line_impl::<false>(buf, pos).map(|(m, p, v, n, _)| (m, p, v, n)) }
     #[cold] #[inline(never)] fn request_line_prefix_slow<const FUSED: bool>(buf: &[u8], pos: usize) -> Result<(Span, usize, HeadMeta), Error> {
         const EMPTY_META: HeadMeta = HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0); if buf.len().saturating_sub(pos) >= 4 {
@@ -452,8 +447,7 @@ def_items! {
                 let (ver, Some(code)) = (((lo >> 56) & 1) as u8, parse_status_code_3(buf[pos + 9], buf[pos + 10], buf[pos + 11])) else { return Err(Error::Invalid); };
                 if buf[pos + 12] == b' ' { if let Some((r, nx, cr)) = crate::simd::scan_reason_fast(buf, pos + 13) { return Ok((ver, code, r, nx, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, cr, 0))); } }
                 else if crate::simd::read_le_u16(buf, pos + 12) == u16::from_le_bytes(*b"\r\n") { return Ok((ver, code, Span { off: (pos + 12) as u32, len: 0 }, pos + 14, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0))); }
-            }
-        }
+            } }
         let (pref, lc, ln) = response_line_prefix_meta(buf, pos)?;
         let (v, c, r, nx, cr) = match pref { ResponseLinePrefix::Done(v, c, r, nx, cr) => (v, c, r, nx, cr), ResponseLinePrefix::Reason(v, c, rs) => { let (r, nx, cr) = crate::simd::scan_reason_fast(buf, rs).map_or_else(|| scan_reason_line(buf, rs, rs, None), Ok)?; (v, c, r, nx, cr) } };
         Ok((v, c, r, nx, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, lc & cr, ln))) }
@@ -478,7 +472,8 @@ def_items! {
     #[cfg(target_arch = "x86_64")] #[inline(never)]
     fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
         let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
-        if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || !meta.is_known_method() || meta.is_connect() || !path_ok || (h.path.len as usize) > g.max_target || init.len() > 64 { return None; }
+        if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || !meta.is_known_method() || meta.is_connect() || (h.path.len as usize) > g.max_target || init.len() > 64 { return None; }
+        if !path_ok && !marbhttp_header_secure::uri::_origin_target_fast(pre, h.path.off as usize, h.path.len as usize) { return None; }
         let (host_p, cl_val, rem, fl) = FramingState::_scan_fused_fast::<false>(pre, init, h.version, 0, g)?;
         let (simple, has_host) = (rem == 0 && (fl & 15) == 0, (fl & 16) != 0);
         if h.version == 1 && !has_host { return simple.then_some(Err(SecureError::MissingHost)); }

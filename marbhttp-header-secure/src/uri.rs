@@ -48,8 +48,7 @@ compact_items! {
         let rest = &v[i..];
         if allow_tail && rest.len() >= 5 && (rest[4] == b'/' || rest[4] == b'?') {
             let d = read_le_u32(rest, 0).wrapping_sub(0x3030_3030);
-            if ((d | d.wrapping_add(0x0606_0606)) & 0xF0F0_F0F0) == 0 { return Some((Some(((d & 0xff) * 1000 + ((d >> 8) & 0xff) * 100 + ((d >> 16) & 0xff) * 10 + (d >> 24)) as u16), i + 4)); }
-        }
+            if ((d | d.wrapping_add(0x0606_0606)) & 0xF0F0_F0F0) == 0 { return Some((Some(((d & 0xff) * 1000 + ((d >> 8) & 0xff) * 100 + ((d >> 16) & 0xff) * 10 + (d >> 24)) as u16), i + 4)); } }
         let (lim, mut n, mut p) = (rest.len().min(5), 0usize, 0u32);
         while n < lim { let d = rest[n].wrapping_sub(b'0'); if d <= 9 { (p, n) = (p * 10 + d as u32, n + 1); } else { break; } }
         let end = i + n; if end < v.len() && !(allow_tail && (v[end] == b'/' || v[end] == b'?')) { return None; }
@@ -140,8 +139,7 @@ compact_items! {
         let l = value.len(); if l == 0 || l > 261 { return Err(false); } else if value[0] == b'[' { return Err(true); }
         if value[l - 1].is_ascii_digit() {
             let Some((h, p)) = _split_digit_end_port(value) else { return Err(false) }; if h.len() > 255 { return Err(false); }
-            return Ok((h, p, h[h.len() - 1].is_ascii_digit() && _fast_canonical_ipv4(h)));
-        }
+            return Ok((h, p, h[h.len() - 1].is_ascii_digit() && _fast_canonical_ipv4(h))); }
         if l > 255 && !(l == 256 && value[255] == b':') { return Err(false); } Ok((value, None, false)) }
     #[inline(always)] fn parse_host_parts(value: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
         match split_host_fast(value) { Ok((h, p, true)) => Some((h.len(), p, HostKind::Ipv4)), Ok((h, p, false)) if host_fast_ok(h) => Some((h.len(), p, HostKind::RegName)), Ok(_) => host_valid_slow(value), Err(true) => parse_ipv6_authority(value), Err(false) => None } }
@@ -151,8 +149,7 @@ compact_items! {
             if i >= l { return false; } let d0 = v[i].wrapping_sub(b'0'); if d0 > 9 { return false; }
             let mut val = d0 as u32; i += 1;
             if d0 != 0 && i < l { let d1 = v[i].wrapping_sub(b'0'); if d1 <= 9 { val = val * 10 + d1 as u32; i += 1; if i < l { let d2 = v[i].wrapping_sub(b'0'); if d2 <= 9 { val = val * 10 + d2 as u32; if val > 255 { return false; } i += 1; } } } }
-            oct += 1; if oct == 4 { break; } else if i >= l || v[i] != b'.' { return false; } i += 1;
-        }
+            oct += 1; if oct == 4 { break; } else if i >= l || v[i] != b'.' { return false; } i += 1; }
         if i == l { return true; } else if v[i] != b':' { return false; } i += 1; let plen = l - i; if plen == 0 || plen > 5 { return false; }
         let mut p = 0u32; while i < l { let d = v[i].wrapping_sub(b'0'); if d > 9 { return false; } p = p * 10 + d as u32; i += 1; } p <= 65_535 }
     #[cold] #[inline(never)] fn host_valid_other(value: &[u8]) -> bool { parse_host_parts(value).is_some() }
@@ -183,8 +180,7 @@ compact_items! {
         } else if len <= 16 { return (swar_bad_path_fast8(read_le_u64(buf, off)) | swar_bad_path_fast8(read_le_u64(buf, off + len - 8))) == 0; } false }
     #[inline(always)] fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
         let s = &buf[off..off + len]; if len >= 16 { return scan_all_16(s, bad_pchar) || pchar_hybrid_scan::<false>(s, 0, br, None).is_some(); }
-        len == 0 || pchar_fast_no_query(buf, off, len) || (len < 4 && s.iter().all(|&b| PCHAR_LUT[b as usize] == 1)) || pchar_scalar_scan::<false>(s, br, None, 0).is_some()
-    }
+        len == 0 || pchar_fast_no_query(buf, off, len) || (len < 4 && s.iter().all(|&b| PCHAR_LUT[b as usize] == 1)) || pchar_scalar_scan::<false>(s, br, None, 0).is_some() }
     #[inline] pub(crate) fn pchar_valid(pq: &[u8], br: bool) -> bool { pchar_in_buf(pq, 0, pq.len(), br) }
     #[inline(always)] pub(crate) fn scheme_valid(s: &[u8]) -> bool { s == b"https" || s == b"http" || (s.first().is_some_and(u8::is_ascii_alphabetic) && s.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))) }
     #[inline(always)] fn find_port_colon(h: &[u8]) -> Option<usize> { if h.first() == Some(&b'[') { h.iter().position(|&b| b == b']').and_then(|c| (h.get(c + 1) == Some(&b':')).then_some(c + 1)) } else { h.iter().position(|&b| b == b':') } }
@@ -215,8 +211,7 @@ compact_items! {
                 let q1 = _swar::word_has_mask(read_le_u64(c0, 8), b'?');
                 if q1 != 0 { Some(8 + (q1.trailing_zeros() >> 3) as usize) } else {
                     let q2 = _swar::word_has_mask(read_le_u64(c1, 0), b'?');
-                    if q2 != 0 { Some(len - 16 + (q2.trailing_zeros() >> 3) as usize) } else { let q3 = _swar::word_has_mask(read_le_u64(c1, 8), b'?'); (q3 != 0).then(|| len - 8 + (q3.trailing_zeros() >> 3) as usize) }
-                }
+                    if q2 != 0 { Some(len - 16 + (q2.trailing_zeros() >> 3) as usize) } else { let q3 = _swar::word_has_mask(read_le_u64(c1, 8), b'?'); (q3 != 0).then(|| len - 8 + (q3.trailing_zeros() >> 3) as usize) } }
             }
         } else if len >= 8 {
             let (w0, w1) = (read_le_u64(buf, off), read_le_u64(buf, off + len - 8)); if (swar_bad_pchar8(w0) | swar_bad_pchar8(w1)) != 0 { return None; }
@@ -231,15 +226,20 @@ compact_items! {
         let q = if len >= 16 { pchar_long_scan::<true>(&buf[off..off + len], br) } else { pchar_scalar_scan::<true>(&buf[off..off + len], br, None, 0) }.ok_or(SecureError::MalformedRequestTarget)?;
         Ok(_make_pq(base_off, len, q)) }
     #[inline(always)] fn bad_path32(c: &[u8; 32]) -> [u8; 32] { let mut r = [0u8; 32]; for i in 0..32 { let b = c[i]; r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(12)); } r }
+    #[cold] #[inline(never)] fn origin_target_long(s: &[u8]) -> bool {
+        let (mut acc, (chunks, _)) = ([0u8; 32], s.as_chunks::<32>()); for c in chunks { let r = bad_path32(c); for i in 0..32 { acc[i] |= r[i]; } }
+        let r = bad_path32(s.last_chunk::<32>().unwrap()); for i in 0..32 { acc[i] |= r[i]; }
+        !crate::is_nonzero16(crate::or16(*chunk16(&acc, 0), *chunk16(&acc, 16))) || scan_all_16(s, bad_pchar) }
+    #[doc(hidden)] #[inline(always)] pub fn _origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool { len > 0 && off + len <= buf.len() && buf[off] == b'/' && origin_target_fast(buf, off, len) }
     #[inline(always)] pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
         if len == 1 { return true; } else if buf[off + 1] == b'/' { return false; } let s = &buf[off..off + len];
         if len >= 32 {
-            let (mut acc, (chunks, _)) = ([0u8; 32], s.as_chunks::<32>());
-            for c in chunks { let r = bad_path32(c); for i in 0..32 { acc[i] |= r[i]; } }
-            let r = bad_path32(s[len - 32..].try_into().unwrap()); for i in 0..32 { acc[i] |= r[i]; }
-            return !crate::is_nonzero16(crate::or16(*chunk16(&acc, 0), *chunk16(&acc, 16))) || scan_all_16(s, bad_pchar);
-        }
-        if len >= 16 { scan_all_16(s, bad_pchar) } else { pchar_fast_no_query(buf, off, len) } }
+            if len <= 64 {
+                let (r0, r1) = (bad_path32(s.first_chunk::<32>().unwrap()), bad_path32(s.last_chunk::<32>().unwrap()));
+                let mut acc = [0u8; 32]; for i in 0..32 { acc[i] = r0[i] | r1[i]; }
+                return !crate::is_nonzero16(crate::or16(*chunk16(&acc, 0), *chunk16(&acc, 16))) || scan_all_16(s, bad_pchar); }
+            return origin_target_long(s); }
+        if len >= 16 { !crate::is_nonzero16(crate::or16(bad_pchar(chunk16(s, 0)), bad_pchar(chunk16(s, len - 16)))) } else { pchar_fast_no_query(buf, off, len) } }
     #[cold] #[inline(never)] pub(crate) fn origin_target_fallback(buf: &[u8], off: usize, len: usize, br: bool) -> bool { origin_target_valid(buf, off, len, br) }
     #[inline(always)] pub(crate) fn origin_target_valid(buf: &[u8], off: usize, len: usize, br: bool) -> bool { len == 1 || (buf[off + 1] != b'/' && pchar_in_buf(buf, off, len, br)) }
     #[inline(always)] fn find_auth_end_swar(s: &[u8]) -> usize {
@@ -261,8 +261,7 @@ compact_items! {
             return (hlen > 0 && hlen - last_ls <= 63 && !rest[last_ls].is_ascii_digit()).then_some(hlen);
         } while i < max_end {
             let k = HOST_FAST[rest[i] as usize]; if k == 0 { break; }
-            if k == 2 { if prev_dot || i - last_ls > 63 { return None; } (prev_dot, last_ls) = (true, i + 1); } else { prev_dot = false; } i += 1;
-        }
+            if k == 2 { if prev_dot || i - last_ls > 63 { return None; } (prev_dot, last_ls) = (true, i + 1); } else { prev_dot = false; } i += 1; }
         if i == 255 && rest.len() > 255 && HOST_FAST[rest[255] as usize] != 0 { return None; }
         (i > 0 && !prev_dot && i - last_ls <= 63 && !rest[last_ls].is_ascii_digit()).then_some(i) }
     #[doc = "SIMD/scalar prefix scanner for reg-name hosts starting at `ps[a_start..]`."] #[doc(hidden)] #[inline(always)] pub fn _scan_regname_prefix_swar(ps: &[u8], a_start: usize) -> Option<usize> {
@@ -306,8 +305,7 @@ compact_items! {
         let kind = if hp.is_empty() || hp.len() > 255 { return Err(bad); }
             else if hp[hp.len() - 1].is_ascii_digit() && _fast_canonical_ipv4(hp) { HostKind::Ipv4 } else if host_fast_ok(hp) { HostKind::RegName }
             else { validate_host_slow(hp).ok_or(bad)? };
-        Ok((ParsedTarget { form: TargetForm::Authority, scheme: None, authority: Some(Authority { host: Span { off: base_off, len: col as u32 }, port: Some(port), kind }), path_and_query: None }, 0, ps.len()))
-    }
+        Ok((ParsedTarget { form: TargetForm::Authority, scheme: None, authority: Some(Authority { host: Span { off: base_off, len: col as u32 }, port: Some(port), kind }), path_and_query: None }, 0, ps.len())) }
     #[cold] #[inline(never)] fn parse_target_other(ps: &[u8], base_off: u32, br: bool) -> Result<(ParsedTarget, usize, usize), SecureError> {
         let bad = SecureError::MalformedRequestTarget;
         if ps == b"*" { return Ok((ParsedTarget { form: TargetForm::Asterisk, scheme: None, authority: None, path_and_query: None }, 0, 0)); }
@@ -498,8 +496,7 @@ compact_items! {
                     let j = scan_seg_delim_swar(path, i)?; if j > i { o.try_extend_from_slice(&path[i..j])?; }
                     if j == path.len() { cur = None; break; }
                     let is_sl = if path[j] == b'/' { i = j + 1; true } else { let d = decode_pct(path, j)?; i = j + 3; if d != b'/' { o.try_push(d)?; false } else { true } };
-                    if is_sl { (trailing_slash, cur) = (true, next_decoded_byte(path, &mut i)?); break; } }
-            }
+                    if is_sl { (trailing_slash, cur) = (true, next_decoded_byte(path, &mut i)?); break; } } }
             if trailing_slash && depth > 0 { o.try_push(b'/')?; } Ok(())
         }); if overflow { out.truncate(start); return Ok(None); } res.map(Some) }
     #[cold] #[inline(never)] fn normalize_path_slow_deep<S: ByteSink + ?Sized>(path: &[u8], dirty: usize, out: &mut S) -> Result<usize, UriNormalizeError> { Ok(normalize_path_slow_buf::<MAX_NORMALIZE_DEPTH, S>(path, dirty, out)?.unwrap_or(0)) }
