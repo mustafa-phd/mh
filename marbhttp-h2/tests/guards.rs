@@ -1,17 +1,11 @@
+mod common;
+use common::{enc_frame, enc_headers as enc_headers_with_cap};
 use marbhttp_h2::{
     encode_frame, encode_settings, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Error, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, PrioritySpec, Setting, SettingId, StreamErrorContext,
 };
 
 fn enc_headers(hdrs: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let (mut enc, mut blk) = (HpackEncoder::new(0), Vec::new());
-    enc.encode_into(hdrs, &mut blk);
-    blk
-}
-
-fn enc_frame(frame: &Frame<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_frame(frame, &mut out).unwrap();
-    out
+    enc_headers_with_cap(hdrs, 0)
 }
 
 #[test]
