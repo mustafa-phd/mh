@@ -114,8 +114,26 @@ compact_items! {
                 } return self.emit_scratch(w, pos, is_name); } }
         #[doc = "Signals EOF on the form stream; call in a loop until [`FormStep::End`] to flush any final field boundary (or non-strict trailing `%`)."]
         pub fn finish(&mut self) -> Result<FS<'_>, FE> { match self.state { FormState::Errored => Err(self.latched()), FormState::Done => Ok(FS::End { consumed: 0 }), FormState::Between | FormState::Finishing => { self.state = FormState::Done; Ok(FS::End { consumed: 0 }) } FormState::Name | FormState::Value => { let is_name = matches!(self.state, FormState::Name); if self.carry_len > 0 { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(0, is_name) }; } else if self.config.require_utf8 && self.utf8_len != 0 { return Err(self.fail(FE::InvalidUtf8)); } self.state = FormState::Finishing; Ok(FS::FieldEnd { consumed: 0 }) } } } }
-    #[inline(always)] fn encode_component<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<(), FE> { let mut i = 0; while i < raw.len() { let s = i; while i < raw.len() && (FORM_LUT[raw[i] as usize] & 4) != 0 { i += 1; } if i > s { out.try_extend_from_slice(&raw[s..i])?; }
-        if i < raw.len() { let b = raw[i]; if b == b' ' { out.try_push(b'+')?; } else { out.try_extend_from_slice(&[b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0xF) as usize]])?; } i += 1; } } Ok(()) }
+    #[inline(always)] fn find_form_unsafe(s: &[u8]) -> usize {
+        let mut i = find_simd_swar(s, |b| !(((b | 0x20).wrapping_sub(b'a') <= 25) | (b.wrapping_sub(b'0') <= 9) | (b == b'*') | (b == b'-') | (b == b'.') | (b == b'_')), |_| 1);
+        while i < s.len() && (FORM_LUT[s[i] as usize] & 4) != 0 { i += 1; } i }
+    #[inline(always)] fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], reject_nul: bool, require_utf8: bool, other_for_nul: &[u8], out: &mut S) -> Result<(), FE> {
+        let first = find_form_unsafe(raw); if first == raw.len() { return out.try_extend_from_slice(raw).map_err(FE::from); }
+        if first > 0 { out.try_extend_from_slice(&raw[..first])?; }
+        let (mut i, mut utf8_ok, mut buf, mut w) = (first, !CHECK || !require_utf8, [0u8; 256], 0usize);
+        macro_rules! flush { () => { if w > 0 { out.try_extend_from_slice(&buf[..w])?; w = 0; } }; }
+        while i < raw.len() {
+            let b = raw[i];
+            if CHECK {
+                if reject_nul && b == 0 { return Err(FE::NullByte); }
+                if !utf8_ok && b >= 0x80 { if core::str::from_utf8(&raw[i..]).is_err() { if reject_nul && (find_byte_simd(&raw[i..], 0).is_some() || find_byte_simd(other_for_nul, 0).is_some()) { return Err(FE::NullByte); } return Err(FE::InvalidUtf8); } utf8_ok = true; }
+            }
+            if w + 3 > buf.len() { flush!(); }
+            if b == b' ' { buf[w] = b'+'; w += 1; } else { (buf[w], buf[w + 1], buf[w + 2]) = (b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0xF) as usize]); w += 3; }
+            i += 1; let run = find_form_unsafe(&raw[i..]);
+            if run > 0 { if w + run <= buf.len() { buf[w..w + run].copy_from_slice(&raw[i..i + run]); w += run; } else { flush!(); out.try_extend_from_slice(&raw[i..i + run])?; } i += run; }
+        }
+        if w > 0 { out.try_extend_from_slice(&buf[..w])?; } Ok(()) }
     #[doc = "Stack-allocated, zero-allocation `application/x-www-form-urlencoded` encoder (WHATWG URL Standard §5.2) targeting any [`ByteSink`]."]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct FormEncoder { fields_written: usize, wire_written: u64 }
     impl FormEncoder {
@@ -124,6 +142,28 @@ compact_items! {
         #[doc = "Returns the number of fields written so far."] #[inline(always)] pub const fn fields_written(&self) -> usize { self.fields_written }
         #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.wire_written }
         #[doc = "Returns the exact WHATWG §5.2 encoded byte length of one field name or value."] #[inline] pub const fn encoded_len(raw: &[u8]) -> usize { let (mut i, mut len) = (0usize, 0usize); while i < raw.len() { let b = raw[i]; len += if (FORM_LUT[b as usize] & 4) != 0 || b == b' ' { 1 } else { 3 }; i += 1; } len }
-        #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, returning wire bytes written."] #[inline] pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> { let need_amp = self.fields_written > 0; let n = write_atomic(out, |out| { if need_amp { out.try_push(b'&')?; } encode_component(name, out)?; out.try_push(b'=')?; encode_component(value, out) })?; (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(n as u64)); Ok(n) }
+        #[doc(hidden)] #[inline] pub fn field_checked<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: &FormConfig, out: &mut S) -> Result<usize, FE> {
+            bail_if!(self.fields_written >= cfg.max_fields, FE::TooManyFields); bail_if!(name.len() > cfg.max_name_bytes, FE::NameTooLong); bail_if!(value.len() > cfg.max_value_bytes, FE::ValueTooLong);
+            let (need_amp, rem_budget) = (self.fields_written > 0, cfg.max_total_bytes.saturating_sub(self.wire_written));
+            let base = usize::from(need_amp) + 1;
+            if (base as u64).saturating_add((name.len() as u64).saturating_add(value.len() as u64).saturating_mul(3)) > rem_budget {
+                let min_add = (base as u64).saturating_add(name.len() as u64).saturating_add(value.len() as u64);
+                let exact = if min_add > rem_budget { min_add } else { (base as u64).saturating_add(Self::encoded_len(name) as u64).saturating_add(Self::encoded_len(value) as u64) };
+                if exact > rem_budget { bail_if!(cfg.reject_nul && (find_byte_simd(name, 0).is_some() || find_byte_simd(value, 0).is_some()), FE::NullByte); bail_if!(cfg.require_utf8 && (core::str::from_utf8(name).is_err() || core::str::from_utf8(value).is_err()), FE::InvalidUtf8); return Err(FE::TotalBytesTooLarge); }
+            }
+            let n = write_atomic(out, |out| -> Result<(), FE> {
+                if find_form_unsafe(name) == name.len() && find_form_unsafe(value) == value.len() {
+                    let total = base + name.len() + value.len();
+                    if let Some(dst) = out.try_claim_slice(total) { let mut p = 0; if need_amp { dst[0] = b'&'; p = 1; } dst[p..p + name.len()].copy_from_slice(name); p += name.len(); dst[p] = b'='; dst[p + 1..total].copy_from_slice(value); return Ok(()); }
+                    out.reserve(total); if need_amp { out.try_push(b'&')?; } out.try_extend_from_slice(name)?; out.try_push(b'=')?; out.try_extend_from_slice(value)?; return Ok(());
+                }
+                out.reserve(base.saturating_add(name.len()).saturating_add(value.len())); if need_amp { out.try_push(b'&')?; }
+                encode_component_inner::<true, _>(name, cfg.reject_nul, cfg.require_utf8, value, out)?; out.try_push(b'=')?;
+                encode_component_inner::<true, _>(value, cfg.reject_nul, cfg.require_utf8, b"", out) })?;
+            (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(n as u64)); Ok(n) }
+        #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, returning wire bytes written."] #[inline] pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> {
+            let need_amp = self.fields_written > 0;
+            let n = write_atomic(out, |out| -> Result<(), FE> { out.reserve(usize::from(need_amp) + 1 + name.len() + value.len()); if need_amp { out.try_push(b'&')?; } encode_component_inner::<false, _>(name, false, false, b"", out)?; out.try_push(b'=')?; encode_component_inner::<false, _>(value, false, false, b"", out) })?;
+            (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(n as u64)); Ok(n) }
     }
 }
