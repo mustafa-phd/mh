@@ -88,6 +88,7 @@ compact_items! {
         #[doc = "Sends a QUIC `STOP_SENDING` frame for a peer-initiated stream (optional, no-op by default)."] fn stop_sending(&mut self, _stream_id: u64, _error_code: H3ErrorCode) -> Result<(), Self::Error> { Ok(()) }
         #[doc = "Sends an RFC 9221 / RFC 9297 QUIC `DATAGRAM` frame payload (optional, no-op by default)."] fn send_datagram(&mut self, _data: &[u8]) -> Result<usize, Self::Error> { Ok(0) }
         #[doc = "Returns the maximum writable QUIC `DATAGRAM` payload size in bytes, if supported by the transport."] fn max_datagram_size(&self) -> Option<usize> { None }
+        #[doc = "Returns the number of bytes currently writable on `stream_id` under QUIC flow control, if supported by the transport."] #[inline] fn stream_capacity(&self, _stream_id: u64) -> Option<usize> { None }
         #[doc = "Returns `true` if `err` from a stream write is stream-scoped (e.g. `StreamStopped`) rather than connection-fatal."] #[inline] fn is_stream_error(&self, _err: &Self::Error) -> bool { false }
     }
 
@@ -230,7 +231,11 @@ compact_items! {
         }
         #[cold] #[inline(never)] fn handle_wt_bidi_open_cold<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, sid: u64, data: &[u8], fin: bool, on_event: &mut F) -> Result<bool, H3Error> {
             let (hdr, prev_len, total) = accum_prefix(self.ext.as_deref_mut().and_then(|e| e.pending_wt_bidi.remove(sid)).unwrap_or(([0u8; 16], 0)), data);
-            if total >= 2 && (hdr[0] != 0x40 || hdr[1] != 0x41) { bail_if!((sid & 0x03) == 0x01, H3Error::FrameUnexpected); return Ok(false); }
+            if total >= 2 && (hdr[0] != 0x40 || hdr[1] != 0x41) {
+                bail_if!((sid & 0x03) == 0x01, H3Error::FrameUnexpected);
+                if prev_len > 0 { let mut st = self.bidi_in.remove(sid).unwrap_or_default(); self.check_stream_buf_cap(st.buf.len(), prev_len)?; st.buf.append(&hdr[..prev_len], self.max_frame_buf())?; self.bidi_in.insert(sid, st, self.conn.has_active_stream(sid)); }
+                return Ok(false);
+            }
             match self.conn.feed_webtransport_bidi_header(sid, &hdr[..total]) { Ok((session_id, consumed)) => { let rem = &data[consumed.saturating_sub(prev_len)..]; if !rem.is_empty() || fin { on_event(H3Event::WebTransportBidiData { stream_id: sid, session_id, data: rem, fin }, &self.conn); } let _ = fin.then(|| self.conn.reset_request_stream(sid)); Ok(true) } Err(H3Error::Incomplete) if !fin => { bail_if!(self.ext.as_deref().is_some_and(|e| e.pending_wt_bidi.len() >= self.conn.metadata_cap()), H3Error::MaxConcurrentStreamsExceeded); self.ext_mut().pending_wt_bidi.insert(sid, (hdr, total as u8)); Ok(true) } Err(H3Error::Incomplete) => Err(H3Error::FrameError), Err(e) => Err(e) }
         }
         fn drain_bidi_slice<F: FnMut(H3Event<'_>, &H3Connection)>(conn: &mut H3Connection, sid: u64, slice: &[u8], fin: bool, remaining_data: &mut u64, on_event: &mut F) -> Result<(usize, bool), H3Error> {
@@ -281,7 +286,16 @@ compact_items! {
         #[doc = "Sends RFC 9114 §5.2 Phase-2 graceful `GOAWAY` on the local Control stream."] pub fn send_graceful_goaway_final<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> { self.send_control_frame(transport, |c, b| c.encode_graceful_goaway_final(b)) } #[doc = "Sends an RFC 9218 `PRIORITY_UPDATE` frame on the local Control stream (client role only)."] pub fn send_priority_update<T: QuicTransport>(&mut self, transport: &mut T, is_push: bool, element_id: u64, val: &[u8]) -> Result<usize, H3Error> { self.send_control_frame(transport, |c, b| c.encode_priority_update(is_push, element_id, val, b)) }
         #[doc = "Sends an RFC 9412 `ORIGIN` (`0x0c`) frame on the local Control stream (server role only)."] pub fn send_origin<T: QuicTransport>(&mut self, transport: &mut T, origins: &[&[u8]]) -> Result<usize, H3Error> { self.send_control_frame(transport, |c, b| c.encode_origin(origins, b)) } #[doc = "Sends a `MAX_PUSH_ID` frame on the local Control stream (client role only)."] pub fn send_max_push_id<T: QuicTransport>(&mut self, transport: &mut T, push_id: u64) -> Result<usize, H3Error> { self.send_control_frame(transport, |c, b| c.encode_max_push_id(push_id, b)) }
         #[doc = "Sends a `CANCEL_PUSH` frame on the local Control stream, enforcing `MAX_PUSH_ID` bounds."] pub fn send_cancel_push<T: QuicTransport>(&mut self, transport: &mut T, push_id: u64) -> Result<usize, H3Error> { self.send_control_frame(transport, |c, b| c.encode_cancel_push(push_id, b)) }
-        #[doc = "Encodes and sends a server `PUSH_PROMISE` frame on request `stream_id` (server role only)."] pub fn send_push_promise<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, push_id: u64, headers: &[(&[u8], &[u8])]) -> Result<usize, H3Error> { self.conn.ensure_app_data()?; self.queue_tx_enc_buf(); if let Some(id) = self.local_qpack_encoder_stream_id && !self.pending_encoder_out.is_empty() { Self::flush_uni_queue(transport, id, &mut self.pending_encoder_out)?; } let enc_id = self.prepare_qpack_encoder_stream(); self.tx_wire_buf.clear(); self.conn.encode_push_promise(stream_id, push_id, headers, &mut self.tx_wire_buf, enc_id.map(|_| &mut self.tx_enc_buf))?; let wire = core::mem::take(&mut self.tx_wire_buf); let res = self.send_parts_into::<T, false>(transport, stream_id, &wire, &[], false, false); self.tx_wire_buf = wire; let sent = res?; self.flush_qpack_encoder_stream(transport)?; Ok(sent) }
+        #[doc = "Encodes and sends a server `PUSH_PROMISE` frame on request `stream_id` (server role only)."] pub fn send_push_promise<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, push_id: u64, headers: &[(&[u8], &[u8])]) -> Result<usize, H3Error> {
+            self.conn.ensure_app_data()?; let avail = self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes());
+            self.queue_tx_enc_buf(); if let Some(id) = self.local_qpack_encoder_stream_id && !self.pending_encoder_out.is_empty() { Self::flush_uni_queue(transport, id, &mut self.pending_encoder_out)?; }
+            let saved_blocked = if self.local_qpack_encoder_stream_id.is_some() && !self.pending_encoder_out.is_empty() { let p = self.conn.encoder().max_blocked_streams(); self.conn.encoder_mut().set_max_blocked_streams(0); Some(p) } else { None };
+            let (prev_enc_len, enc_id) = (self.tx_enc_buf.len(), self.prepare_qpack_encoder_stream()); self.tx_wire_buf.clear();
+            let enc_res = { let mut sink = BoundedVecSink { buf: &mut self.tx_wire_buf, limit: avail }; self.conn.encode_push_promise(stream_id, push_id, headers, &mut sink, enc_id.map(|_| &mut self.tx_enc_buf)) };
+            if let Some(p) = saved_blocked { self.conn.encoder_mut().set_max_blocked_streams(p); }
+            if let Err(e) = enc_res { if prev_enc_len == 0 && !self.local_qpack_encoder_opened && self.tx_enc_buf.len() <= 1 { self.tx_enc_buf.clear(); } return Err(if e == H3Error::BufferTooSmall { H3Error::FrameTooLarge } else { e }); }
+            let wire = core::mem::take(&mut self.tx_wire_buf); let res = self.send_parts_into::<T, false>(transport, stream_id, &wire, &[], false, false); self.tx_wire_buf = wire; let sent = match res { Ok(n) => n, Err(e) => { self.queue_tx_enc_buf(); return Err(e); } }; self.flush_qpack_encoder_stream(transport)?; Ok(sent)
+        }
         #[inline] fn check_ext_uni_open(&self, sid: u64) -> Result<(), H3Error> { if let Some(e) = self.ext.as_deref() { bail_if!(e.out_push_state.contains_key(sid) || e.out_wt_uni.contains_key(sid), H3Error::IdError); bail_if!(e.out_push_state.len() + e.out_wt_uni.len() >= self.conn.config().max_uni_streams, H3Error::MaxConcurrentStreamsExceeded); } Ok(()) }
         #[doc = "Opens a server-initiated Push unidirectional stream (`uni_stream_id % 4 == 3`), writes its `0x01` + `push_id` header, and registers outbound push framing state."] pub fn open_push_stream<T: QuicTransport>(&mut self, transport: &mut T, uni_stream_id: u64, push_id: u64) -> Result<usize, H3Error> { bail_if!((uni_stream_id & 0x03) != 0x03, H3Error::IdError); self.check_ext_uni_open(uni_stream_id)?; let mut hdr = [0u8; 16]; let mut sink = marbhttp_header_secure::SliceSink::new(&mut hdr); self.conn.encode_push_stream_header(push_id, &mut sink)?; let sent = self.send_parts_into::<T, true>(transport, uni_stream_id, sink.as_slice(), &[], false, false)?; self.ext_mut().out_push_state.insert(uni_stream_id, OutPushState { push_id, out: OutStreamState::default() }); Ok(sent) }
         #[inline] fn encode_hdr_body_wire<'a, T: QuicTransport, F: FnOnce(&mut H3Connection, &mut BoundedVecSink<'_>, Option<&mut Vec<u8>>) -> Result<(usize, Option<u64>, bool), H3Error>>(&mut self, transport: &mut T, body: Option<&'a [u8]>, encode: F) -> Result<(&'a [u8], Option<u64>, bool), H3Error> {
@@ -340,6 +354,22 @@ compact_items! {
             "Encodes and sends an HTTP/3 response with per-header [`IndexingMode`] controls on `stream_id` (server role only) with an explicit RFC 9218 [`H3Priority`] override (the explicit `priority` argument takes precedence over any `priority` response header)." => send_response_with_modes_and_priority(@role Server, @prio priority, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool, priority: H3Priority) => (body, fin, false, encode_headers_with_modes_checked, headers);
         }
         #[doc = "Sends a streaming `DATA` frame chunk (auto-chunked to `max_frame_payload_size`) on `stream_id` without copying single-frame payloads into an intermediate heap staging buffer."] pub fn send_data<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, payload: &[u8], fin: bool) -> Result<usize, H3Error> { self.send_data_common::<false, T>(transport, sid, payload, fin) }
+        #[doc = "Flow-control-aware streaming `DATA` write: sizes the `DATA` frame to [`QuicTransport::stream_capacity`] when available, returning `(payload_bytes_accepted, wire_bytes_written)` or `Ok((0, 0))` when flow-control blocked."] pub fn send_data_partial<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, payload: &[u8], fin: bool) -> Result<(usize, usize), H3Error> {
+            self.conn.ensure_app_data()?; bail_if!((sid & 0x03) != 0x00, H3Error::IdError);
+            let st = self.bidi_out_state.get(sid).copied().unwrap_or_default(); let _ = Self::check_out_data_len(st, payload.len(), fin)?;
+            if let Some(mut e) = self.bidi_out.take_unlinked(sid) {
+                let urg = self.conn.stream_priority(sid).urgency; let r = BidiOutQueue::flush_entry(transport, sid, &mut e.buf, &mut e.fin);
+                if !e.buf.is_empty() || e.fin { self.bidi_out.insert_and_enqueue(sid, e, urg); return r.map(|_| (0, 0)); } r?;
+            }
+            let (take, send_fin) = if let Some(cap) = transport.stream_capacity(sid) {
+                if payload.is_empty() { (0, fin) } else {
+                    let fit = if cap >= 16_389 { cap - 5 } else if cap >= 16_386 { 16_383 } else if cap >= 67 { cap - 3 } else if cap >= 65 { 63 } else { cap.saturating_sub(2) };
+                    if fit == 0 { return Ok((0, 0)); }
+                    let t = payload.len().min(fit).min(self.conn.config().max_frame_payload_size); (t, fin && t == payload.len())
+                }
+            } else { (payload.len(), fin) };
+            match self.send_data_common::<false, T>(transport, sid, &payload[..take], send_fin) { Ok(w) => Ok((take, w)), Err(H3Error::BufferTooSmall) => Ok((0, 0)), Err(e) => Err(e) }
+        }
         #[doc = "Resets `stream_id` locally and notifies `transport` with `error_code`, flushing any QPACK cancellation."] pub fn reset_stream<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> { self.reset_bidi_stream(sid); self.flush_decoder_out(transport)?; transport.reset_stream(sid, code).map_err(|_| H3Error::ConnectionClosed) }
     }
 
@@ -360,7 +390,7 @@ compact_items! {
         }
     }
     #[cfg(feature = "tokio-quiche")] impl QuicTransport for TokioQuicheTransport<'_> {
-        type Error = Qe; #[inline] fn is_stream_error(&self, err: &Qe) -> bool { matches!(err, Qe::StreamStopped(_) | Qe::StreamReset(_)) } #[inline] fn max_datagram_size(&self) -> Option<usize> { self.conn.dgram_max_writable_len() }
+        type Error = Qe; #[inline] fn is_stream_error(&self, err: &Qe) -> bool { matches!(err, Qe::StreamStopped(_) | Qe::StreamReset(_)) } #[inline] fn max_datagram_size(&self) -> Option<usize> { self.conn.dgram_max_writable_len() } #[inline] fn stream_capacity(&self, sid: u64) -> Option<usize> { self.conn.stream_capacity(sid).ok() }
         #[inline] fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, Qe> { self.send_bidi_stream(sid, data, false) } #[inline] fn send_uni_stream_fin(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, Qe> { self.send_bidi_stream(sid, data, fin) } #[inline] fn send_uni_fin(&mut self, sid: u64) -> Result<bool, Qe> { self.send_bidi_fin(sid) }
         #[inline] fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, Qe> { if data.is_empty() && !fin { return Ok(0); } match self.conn.stream_send(sid, data, fin) { Ok(n) => Ok(n), Err(Qe::Done | Qe::StreamLimit) => Ok(0), Err(e) => Err(e) } } #[inline] fn send_bidi_fin(&mut self, sid: u64) -> Result<bool, Qe> { match self.conn.stream_send(sid, &[], true) { Ok(_) => Ok(true), Err(Qe::Done | Qe::StreamLimit) => Ok(false), Err(e) => Err(e) } }
         #[inline] fn close_connection(&mut self, code: H3ErrorCode, reason: &[u8]) -> Result<(), Qe> { match self.conn.close(true, code.as_u64(), reason) { Ok(()) | Err(Qe::Done) => Ok(()), Err(e) => Err(e) } } #[inline] fn reset_stream(&mut self, sid: u64, code: H3ErrorCode) -> Result<(), Qe> { match self.conn.stream_shutdown(sid, Qs::Write, code.as_u64()) { Ok(()) | Err(Qe::Done) => Ok(()), Err(e) => Err(e) } }
