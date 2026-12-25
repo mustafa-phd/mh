@@ -726,8 +726,13 @@ impl StreamTable {
     #[cold]
     #[inline(never)]
     fn grow_overflow(&mut self) {
-        let add = self.overflow.capacity().max(512);
-        self.overflow.reserve(add);
+        let cur = self.overflow.capacity();
+        let next = match cur {
+            0 => 16,
+            1..=128 => cur * 4,
+            _ => cur * 2,
+        };
+        self.overflow.reserve_exact(next - self.overflow.len());
     }
     #[inline(always)]
     pub(crate) fn remove_slot_compact(&mut self, slot: u32) -> Option<(u32, u32)> {
@@ -1016,24 +1021,33 @@ impl StreamQueues {
     }
     #[cold]
     #[inline(never)]
-    fn link_inserted_writable(q: &mut StreamQueuesInner, table: &mut StreamTable, slot: u32) {
-        let e = table.get_slot(slot);
-        if e.is_writable() {
-            let u = e.priority.urgency.min(7) as usize;
-            Self::link_slot_in::<QUEUE_WRITABLE>(q, table, slot, u);
+    fn insert_stream_queued(&mut self, table: &mut StreamTable, slot: u32, sid: u32, u: u8, writable: bool) {
+        if let Some(q) = self.inner.as_deref_mut()
+            && !q.lazy_writable
+        {
+            if writable {
+                Self::link_slot_in::<QUEUE_WRITABLE>(q, table, slot, u.min(7) as usize);
+            }
+        } else if writable {
+            self.note_lazy_writable(slot, sid, u);
         }
     }
     #[inline(always)]
     pub(crate) fn insert_stream(&mut self, table: &mut StreamTable, sid: u32, entry: StreamEntry) {
-        let (writable, u) = (entry.is_writable(), entry.priority.urgency);
-        let slot = table.insert_slot(sid, entry);
-        if let Some(q) = self.inner.as_deref_mut()
-            && !q.lazy_writable
-        {
-            Self::link_inserted_writable(q, table, slot);
-        } else if writable {
-            self.note_lazy_writable(slot, sid, u);
+        let u = entry.priority.urgency;
+        if self.inner.is_none() {
+            let key = Self::lazy_key(u, sid);
+            if key < self.lazy_best_key && entry.is_writable() {
+                let slot = table.insert_slot(sid, entry);
+                (self.lazy_best_key, self.lazy_best_slot) = (key, slot);
+            } else {
+                table.insert_slot(sid, entry);
+            }
+            return;
         }
+        let writable = entry.is_writable();
+        let slot = table.insert_slot(sid, entry);
+        self.insert_stream_queued(table, slot, sid, u, writable);
     }
     #[cold]
     #[inline(never)]

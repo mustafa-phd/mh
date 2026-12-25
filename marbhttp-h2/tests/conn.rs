@@ -1106,3 +1106,79 @@ fn outbound_validation_delegation_parity_edge_cases() {
     wire.clear();
     assert!(srv.send_trailers(1, &[(b"grpc-status", b"0")], &mut wire).is_ok());
 }
+
+#[test]
+fn set_stream_recv_window_size_handles_negative_window_and_pending_settings_increases() {
+    // 1. Negative stream receive window (after SETTINGS_INITIAL_WINDOW_SIZE shrink + in-flight DATA)
+    //    must not overflow i32 or exceed MAX_WINDOW_SIZE when resized upward.
+    let mut srv = H2Connection::new(H2Config::new().with_initial_window_size(65_535));
+    let mut out = Vec::new();
+    srv.feed_frame(&req_frame(1, b"POST", b"/neg", false)).unwrap();
+    srv.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 10_000 }], &mut out).unwrap();
+    // Peer sends 20_000 bytes before ACKing the shrink (recv_window: 65_535 -> 45_535).
+    srv.feed_frame(&data_f(1, false, &[b'a'; 16_384])).unwrap();
+    srv.feed_frame(&data_f(1, false, &[b'b'; 3_616])).unwrap();
+    assert_eq!(srv.stream_recv_window(1), Some(45_535));
+    // Peer ACKs shrink (delta = -55_535 -> recv_window = -10_000).
+    srv.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap();
+    assert_eq!(srv.stream_recv_window(1), Some(-10_000));
+
+    // Moderate resize upward from negative window (active 10_000 -> target 32_768 => inc 22_768).
+    out.clear();
+    let w = srv.set_stream_recv_window_size(1, 32_768, &mut out).unwrap();
+    assert!(w > 0);
+    assert_eq!(collect_frames(&out), vec![Frame::WindowUpdate { stream_id: 1, increment: 22_768 }]);
+    assert_eq!(srv.stream_recv_window(1), Some(12_768));
+
+    // Extreme negative window + resize to MAX_WINDOW_SIZE: must not panic/overflow i32 and must cap increment at MAX_WINDOW_SIZE.
+    srv.feed_frame(&req_frame(3, b"POST", b"/neg-max", false)).unwrap();
+    out.clear();
+    srv.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut out).unwrap();
+    srv.feed_frame(&data_f(3, false, &[b'c'; 5_000])).unwrap();
+    srv.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap();
+    assert_eq!(srv.stream_recv_window(3), Some(-5_000));
+    out.clear();
+    let w2 = srv.set_stream_recv_window_size(3, MAX_WINDOW_SIZE, &mut out).unwrap();
+    assert!(w2 > 0);
+    assert_eq!(collect_frames(&out), vec![Frame::WindowUpdate { stream_id: 3, increment: MAX_WINDOW_SIZE }]);
+    assert_eq!(srv.stream_recv_window(3), Some((MAX_WINDOW_SIZE as i64) - 5_000));
+
+    // 2. Unacknowledged local SETTINGS_INITIAL_WINDOW_SIZE increase + per-stream resize to MAX_WINDOW_SIZE
+    //    must reserve headroom so the subsequent SETTINGS ACK never triggers WindowOverflow.
+    let mut srv2 = H2Connection::new(H2Config::new().with_initial_window_size(65_535));
+    srv2.feed_frame(&req_frame(1, b"POST", b"/pending", false)).unwrap();
+    out.clear();
+    srv2.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 1_000_000 }], &mut out).unwrap();
+    out.clear();
+    let w3 = srv2.set_stream_recv_window_size(1, MAX_WINDOW_SIZE, &mut out).unwrap();
+    assert!(w3 > 0);
+    let expected_inc = MAX_WINDOW_SIZE - 1_000_000;
+    assert_eq!(collect_frames(&out), vec![Frame::WindowUpdate { stream_id: 1, increment: expected_inc }]);
+    assert_eq!(srv2.stream_recv_window(1), Some((65_535 + expected_inc) as i64));
+    // Peer ACKs the pending SETTINGS: must succeed without WindowOverflow!
+    assert_eq!(srv2.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap().0, H2Event::Settings { ack: true });
+    assert_eq!(srv2.stream_recv_window(1), Some(MAX_WINDOW_SIZE as i64));
+
+    // 3. Multiple queued unacknowledged local SETTINGS frames (peak higher than final) + resize + ACKs.
+    let mut srv3 = H2Connection::new(H2Config::new().with_initial_window_size(65_535));
+    srv3.feed_frame(&req_frame(1, b"POST", b"/multi-pending", false)).unwrap();
+    out.clear();
+    srv3.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 2_000_000 }], &mut out).unwrap();
+    srv3.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 500_000 }], &mut out).unwrap();
+    out.clear();
+    srv3.set_stream_recv_window_size(1, MAX_WINDOW_SIZE, &mut out).unwrap();
+    assert_eq!(collect_frames(&out), vec![Frame::WindowUpdate { stream_id: 1, increment: MAX_WINDOW_SIZE - 2_000_000 }]);
+    // Both ACKs must succeed cleanly!
+    srv3.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap();
+    assert_eq!(srv3.stream_recv_window(1), Some(MAX_WINDOW_SIZE as i64));
+    srv3.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap();
+    assert_eq!(srv3.stream_recv_window(1), Some((MAX_WINDOW_SIZE - 1_500_000) as i64));
+
+    // 4. Already at MAX_WINDOW_SIZE boundary: no WINDOW_UPDATE emitted and no overflow.
+    let mut srv4 = H2Connection::new(H2Config::new().with_initial_window_size(MAX_WINDOW_SIZE));
+    srv4.feed_frame(&req_frame(1, b"POST", b"/max", false)).unwrap();
+    out.clear();
+    assert_eq!(srv4.set_stream_recv_window_size(1, MAX_WINDOW_SIZE, &mut out).unwrap(), 0);
+    assert!(out.is_empty());
+    assert_eq!(srv4.stream_recv_window(1), Some(MAX_WINDOW_SIZE as i64));
+}
