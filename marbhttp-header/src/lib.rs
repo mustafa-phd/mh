@@ -456,7 +456,14 @@ pub mod cond {
         impl RetryAfter {
             #[doc = "Parses an RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_retry_after(input) }
             #[doc = "Formats this `Retry-After` value into `buf` without allocation, returning `None` if `buf` is too small or an inner [`HttpDate`] is invalid."] #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-                match self { Self::DelaySeconds(s) => { let n = crate::range::write_u64_dec(s, buf)?; /* SAFETY: `write_u64_dec` writes only ASCII digits `'0'..='9'` into `buf[..n]`. */ Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) }) } Self::Date(d) => d.format_into(buf) }
+                match self {
+                    Self::DelaySeconds(s) => {
+                        let n = crate::range::write_u64_dec(s, buf)?;
+                        // SAFETY: `write_u64_dec` writes only ASCII digits `'0'..='9'` into `buf[..n]`.
+                        Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) })
+                    }
+                    Self::Date(d) => d.format_into(buf),
+                }
             } }
         impl fmt::Display for RetryAfter { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [0u8; 29]; f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?) } }
         #[doc = "Parses an RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."] #[inline] pub fn parse_retry_after(input: &[u8]) -> Result<RetryAfter, CondError> {
