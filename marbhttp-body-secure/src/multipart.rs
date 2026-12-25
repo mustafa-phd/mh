@@ -2,6 +2,7 @@
 
 pub use marbhttp_body::multipart::{
     byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, MultipartConfig, MultipartError, MultipartStep,
+    MAX_BOUNDARY_LEN,
 };
 use marbhttp_body::multipart::{MultipartDecoder, MultipartEncoder};
 use marbhttp_header_secure::{bail_if, compact_items, ByteSink};
@@ -33,8 +34,10 @@ compact_items! {
         #[doc = "Creates a new hardened multipart decoder for `boundary` and `config`."] pub fn new(boundary: &[u8], mut config: SecureMultipartConfig) -> Result<Self, MultipartError> { config.inner = config.inner.with_strict_crlf(true); Ok(Self { inner: MultipartDecoder::new(boundary, config.inner)?, config, latched: None }) }
         #[doc = "Extracts and strictly validates the `boundary` parameter from a `Content-Type: multipart/...` header and constructs a hardened decoder."] pub fn from_content_type(content_type: &[u8], mut config: SecureMultipartConfig) -> Result<Self, MultipartError> { config.inner = config.inner.with_strict_crlf(true); Ok(Self { inner: MultipartDecoder::from_content_type(content_type, config.inner)?, config, latched: None }) }
         #[doc = "Resets the decoder for reuse while preserving boundary and policy."] #[inline] pub fn reset(&mut self) { self.inner.reset(); self.latched = None; }
-        #[doc = "Returns the validated boundary bytes."] #[inline(always)] pub fn boundary(&self) -> &[u8] { self.inner.boundary() }
-        #[doc = "Returns the effective underlying [`MultipartConfig`] limits."] #[inline(always)] pub const fn config(&self) -> &MultipartConfig { &self.config.inner }
+        #[doc = "Returns the validated boundary bytes."] #[inline(always)] pub const fn boundary(&self) -> &[u8] { self.inner.boundary() }
+        #[doc = "Returns a copy of the effective underlying [`MultipartConfig`] limits."] #[inline(always)] pub const fn config(&self) -> MultipartConfig { self.config.inner }
+        #[doc = "Returns a copy of the full [`SecureMultipartConfig`] policy."] #[inline(always)] pub const fn secure_config(&self) -> SecureMultipartConfig { self.config }
+        #[doc = "Returns `true` if the most recently emitted part header name contained an underscore (`_`)."] #[inline(always)] pub const fn last_header_has_underscore(&self) -> bool { self.inner.last_header_has_underscore() }
         #[doc = "Advances decoding on `buf`, enforcing part header control-byte and underscore policies."] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, MultipartError> {
             if let Some(e) = self.latched { return Err(e); }
             let step = self.inner.step(buf)?;
@@ -52,7 +55,7 @@ compact_items! {
     impl SecureMultipartEncoder {
         #[doc = "Creates a new hardened multipart encoder for `boundary` and `config`."] pub fn new(boundary: &[u8], config: SecureMultipartConfig) -> Result<Self, MultipartError> { validate_boundary(boundary, config.inner.max_boundary_len)?; Ok(Self { inner: MultipartEncoder::new(boundary)?, strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name }) }
         #[doc = "Resets the encoder for reuse with the same boundary and policy."] #[inline] pub fn reset(&mut self) { self.inner.reset(); }
-        #[doc = "Returns the validated boundary bytes."] #[inline(always)] pub fn boundary(&self) -> &[u8] { self.inner.boundary() }
+        #[doc = "Returns the validated boundary bytes."] #[inline(always)] pub const fn boundary(&self) -> &[u8] { self.inner.boundary() }
         #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.inner.wire_written() }
         #[doc = "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`."] #[inline(always)] pub const fn is_finished(&self) -> bool { self.inner.is_finished() }
         #[doc = "Starts a generic multipart part after validating every header against the security policy."] pub fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> { let (u, m) = (self.strict_no_underscores, self.max_header_name); self.inner.start_part_checked(headers, out, |n, has_us, ok| check_part_policy(n, has_us, ok, u, m)) }

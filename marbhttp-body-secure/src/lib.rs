@@ -22,12 +22,11 @@ pub use marbhttp_body::{
     EncodeError, Framing, InPlaceDecoded, InPlaceStep, IntoHeaderPair, RequestMethod, ResumableTrailerEncoder, SinkOverflow, SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer,
 };
 use marbhttp_body::{
-    decide_framing, decide_response_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, is_connection_10, is_expect_6,
-    scan_standalone_trailers_fast, scan_trailer_line, scan_trl_val_ctl, starts_with_crlf, validate_token_name, wrap_response_framing_ka, BodyError as BE, FramingAccum, TCHAR_NO_UNDERSCORE,
+    decide_framing, decide_response_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, scan_standalone_trailers_fast,
+    scan_trailer_line, scan_trl_val_ctl, starts_with_crlf, validate_token_name, wrap_response_framing_ka, BodyError as BE, FramingAccum, TCHAR_NO_UNDERSCORE,
 };
 #[cfg(feature = "std")]
 pub use marbhttp_body::{BodyReader, BodyWriter};
-use marbhttp_header_secure::_swar::{eq_ascii_4, is_content_length_14, is_transfer_encoding_17};
 pub use marbhttp_header_secure::KnownHeader;
 use marbhttp_header_secure::{
     bail_if, classify_known_header, compact_items, host_valid, impl_default, is_forbidden_trailer_name as is_forbidden_trailer_fast, matches_obfuscated_header as matches_obfuscated, trim_ows, value_control_free,
@@ -83,9 +82,8 @@ compact_items! {
     #[cfg(feature = "std")] #[doc = "Streaming `std::io::Read` adapter backed by [`SecureBodyDecoder`]."] pub type SecureBodyReader<R, const BUF: usize = 4096> = marbhttp_body::BodyReader<R, SecureBodyConfig, BUF>;
     #[cfg(feature = "std")] #[doc = "Streaming `std::io::Write` adapter backed by [`SecureBodyEncoder`]."] pub type SecureBodyWriter<W> = marbhttp_body::BodyWriter<W, SecureEncodePolicy>;
 
-    #[inline(always)] fn is_host_4(n: &[u8]) -> bool { n.len() == 4 && eq_ascii_4(n, 0, b"host") }
     #[cold] #[inline(never)] fn parse_and_validate_connection(val: &[u8], acc: &mut FramingAccum) -> R<()> {
-        for tok in val.split(|&b| b == b',').map(trim_ows) { bail_if!(is_host_4(tok) || is_content_length_14(tok) || is_transfer_encoding_17(tok) || (tok.contains(&b'_') && matches_obfuscated(tok, OBF_CONN)), SE::FramingConflict); acc.push_connection_token(tok); } Ok(())
+        for tok in val.split(|&b| b == b',').map(trim_ows) { bail_if!(matches!(classify_known_header(tok), Some(KnownHeader::Host | KnownHeader::ContentLength | KnownHeader::TransferEncoding)) || (tok.contains(&b'_') && matches_obfuscated(tok, OBF_CONN)), SE::FramingConflict); acc.push_connection_token(tok); } Ok(())
     }
     #[inline] fn framing_ka_expect_from_secure_pairs<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, response_status: Option<u16>, require_host: bool, default: SF, max_cl: u64, cfg: &SC) -> R<(SF, bool, bool)> {
         let (mut acc, mut host_seen) = (FramingAccum::new(response_status.is_some(), cfg.allow_te_list, max_cl), false);
@@ -93,12 +91,11 @@ compact_items! {
             let (name, val) = h.into_header_pair();
             bail_if!(name.len() > cfg.max_trailer_name || val.len() > 8192 || !value_control_free(val), SE::FramingConflict);
             if validate_token_name(name).ok_or(SE::FramingConflict)? { bail_if!(cfg.strict_no_underscores || matches_obfuscated(name, OBF_FRAMING), SE::FramingConflict); continue; }
-            match name.len() {
-                4 if is_host_4(name) => { bail_if!(response_status.is_none() && (host_seen || !host_valid(trim_ows(val))), SE::FramingConflict); host_seen = true; }
-                6 if response_status.is_none() && is_expect_6(name) => acc.push_expect_value(val),
-                10 if is_connection_10(name) => parse_and_validate_connection(val, &mut acc)?,
-                14 if is_content_length_14(name) => acc.push_framing_pair(name, val, version)?,
-                17 if is_transfer_encoding_17(name) => acc.push_framing_pair(name, val, version)?,
+            match classify_known_header(name) {
+                Some(KnownHeader::Host) => { bail_if!(response_status.is_none() && (host_seen || !host_valid(trim_ows(val))), SE::FramingConflict); host_seen = true; }
+                Some(KnownHeader::Expect) if response_status.is_none() => acc.push_expect_value(val),
+                Some(KnownHeader::Connection) => parse_and_validate_connection(val, &mut acc)?,
+                Some(KnownHeader::ContentLength | KnownHeader::TransferEncoding) => acc.push_framing_pair(name, val, version)?,
                 _ => {}
             }
         }

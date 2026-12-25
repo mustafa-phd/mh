@@ -98,7 +98,7 @@ compact_items! {
             let mut tmp = [0u8; MAX_BOUNDARY_LEN]; Self::new(unescape_quoted_string(raw, &mut tmp).map_err(|_| ME::InvalidBoundary)?, config)
         }
         #[doc = "Resets the decoder for a new multipart stream while preserving boundary and configuration."] #[inline] pub fn reset(&mut self) { (self.state, self.latched_err, self.last_header_has_underscore, self.part_count, self.part_header_count, self.part_header_bytes, self.total_header_bytes, self.hdr_scanned, self.hdr_colon, self.part_body_bytes, self.total_body_bytes, self.preamble_bytes, self.epilogue_bytes) = (DecState::Preamble, 0, false, 0, 0, 0, 0, 0, usize::MAX, 0, 0, 0, 0); }
-        #[doc = "Returns the validated boundary bytes."] #[inline(always)] pub fn boundary(&self) -> &[u8] { &self.needle[4..self.needle_len as usize] }
+        #[doc = "Returns the validated boundary bytes."] #[inline(always)] pub const fn boundary(&self) -> &[u8] { self.needle.split_at(self.needle_len as usize).0.split_at(4).1 }
         #[doc = "Returns a copy of the decoder configuration."] #[inline(always)] pub const fn config(&self) -> MultipartConfig { self.config }
         #[doc = "Returns `true` once the closing `--boundary--` delimiter has been reached cleanly."] #[inline(always)] pub const fn is_done(&self) -> bool { matches!(self.state, DecState::Done) }
         #[doc = "Returns the number of parts started so far."] #[inline(always)] pub const fn part_count(&self) -> usize { self.part_count }
@@ -315,7 +315,7 @@ compact_items! {
     impl MultipartEncoder {
         #[doc = "Creates a new multipart encoder after validating `boundary` per RFC 2046."] pub fn new(boundary: &[u8]) -> Result<Self, ME> { validate_boundary(boundary, MAX_BOUNDARY_LEN)?; let mut buf = [0u8; MAX_BOUNDARY_LEN]; buf[..boundary.len()].copy_from_slice(boundary); Ok(Self { boundary: buf, boundary_len: boundary.len() as u8, parts_started: 0, wire_written: 0, finished: false }) }
         #[doc = "Resets the encoder for reuse on a new multipart stream with the same boundary."] #[inline] pub fn reset(&mut self) { (self.parts_started, self.wire_written, self.finished) = (0, 0, false); }
-        #[doc = "Returns the validated boundary bytes."] #[inline(always)] pub fn boundary(&self) -> &[u8] { &self.boundary[..self.boundary_len as usize] }
+        #[doc = "Returns the validated boundary bytes."] #[inline(always)] pub const fn boundary(&self) -> &[u8] { self.boundary.split_at(self.boundary_len as usize).0 }
         #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.wire_written }
         #[doc = "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`."] #[inline(always)] pub const fn is_finished(&self) -> bool { self.finished }
         #[inline] fn write_headers_checked<'a, S: ByteSink + ?Sized>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, b: &mut BatchSink<'_, S>, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<(), ME> { for (n, v) in headers { check(n, validate_token_name(n).ok_or(ME::InvalidField)?, value_control_free(v))?; b.put(&[n, b": ", v, b"\r\n"])?; } Ok(()) }

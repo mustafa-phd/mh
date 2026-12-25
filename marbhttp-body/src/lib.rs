@@ -22,10 +22,10 @@
 
 use core::marker::PhantomData;
 
-use marbhttp_header_secure::_swar::{eq_ascii_4, eq_ascii_8, is_content_length_14, is_transfer_encoding_17, swar_bad_alnum8, word_has_mask};
+use marbhttp_header_secure::_swar::{swar_bad_alnum8, word_has_mask};
 use marbhttp_header_secure::{
-    bail_if, compact_items, doc_enum, doc_struct, doc_struct_enum, trim_ows, FramingState, Header as SpanHeader, ResponseFraming, SecureConfig, SecureError, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT,
-    TE_TOKEN_CHARS,
+    bail_if, classify_known_header, compact_items, doc_enum, doc_struct, doc_struct_enum, trim_ows, FramingState, Header as SpanHeader, KnownHeader, ResponseFraming, SecureConfig, SecureError, SecureOutcome,
+    SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS,
 };
 
 pub use crate::encode::{
@@ -381,8 +381,7 @@ define_config_builders!(
 );
 
 compact_items! {
-    #[doc = "Remaining decoded/outbound body payload size bounds (`lower`..=`upper`)."]
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct SizeHint { #[doc = "Guaranteed minimum remaining payload bytes."] pub lower: u64, #[doc = "Optional guaranteed maximum remaining payload bytes."] pub upper: Option<u64> }
+    #[doc = "Remaining decoded/outbound body payload size bounds (`lower`..=`upper`)."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct SizeHint { #[doc = "Guaranteed minimum remaining payload bytes."] pub lower: u64, #[doc = "Optional guaranteed maximum remaining payload bytes."] pub upper: Option<u64> }
     impl SizeHint {
         #[doc = "Creates a new [`SizeHint`] with explicit `lower` and optional `upper` bounds."] #[inline(always)] pub const fn new(lower: u64, upper: Option<u64>) -> Self { Self { lower, upper } }
         #[doc = "Creates an exact [`SizeHint`] where `lower == upper == Some(exact)`."] #[inline(always)] pub const fn with_exact(exact: u64) -> Self { Self { lower: exact, upper: Some(exact) } }
@@ -390,154 +389,64 @@ compact_items! {
         #[doc = "Returns the optional upper bound of remaining payload bytes."] #[inline(always)] pub const fn upper(&self) -> Option<u64> { self.upper }
         #[doc = "Returns `Some(n)` if `lower == upper == Some(n)`, otherwise `None`."] #[inline(always)] pub const fn exact(&self) -> Option<u64> { match self.upper { Some(u) if u == self.lower => Some(u), _ => None } }
     }
-}
-
-doc_enum!(
-    /// Framing decided from an already-parsed HTTP head without re-parsing.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Framing {
-        NoBody => "Message carries no body.";
-        ContentLength(u64) => "Fixed-length body delimited by `Content-Length`.";
-        Chunked => "Chunked transfer-coding body.";
-        CloseDelimited => "Response body terminated by connection EOF.";
-    }
-);
-
-compact_items! {
+    doc_enum!(#[doc = "Framing decided from an already-parsed HTTP head without re-parsing."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Framing { NoBody => "Message carries no body."; ContentLength(u64) => "Fixed-length body delimited by `Content-Length`."; Chunked => "Chunked transfer-coding body."; CloseDelimited => "Response body terminated by connection EOF."; });
     impl From<ResponseFraming> for Framing { #[inline(always)] fn from(f: ResponseFraming) -> Self { match f { ResponseFraming::NoBody => Self::NoBody, ResponseFraming::ContentLength(n) => Self::ContentLength(n), ResponseFraming::Chunked => Self::Chunked, ResponseFraming::CloseDelimited => Self::CloseDelimited } } }
     impl From<Framing> for ResponseFraming { #[inline(always)] fn from(f: Framing) -> Self { match f { Framing::NoBody => Self::NoBody, Framing::ContentLength(n) => Self::ContentLength(n), Framing::Chunked => Self::Chunked, Framing::CloseDelimited => Self::CloseDelimited } } }
-}
-
-doc_struct_enum!(
-    /// One step from the explicit-advance pull API (`step()`), carrying exact `consumed` input bytes.
-    #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Step<'a> {
+    doc_struct_enum!(#[doc = "One step from the explicit-advance pull API (`step()`), carrying exact `consumed` input bytes."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Step<'a> {
         Data => "Decoded payload slice and total wire bytes consumed." { data: &'a [u8] => "Zero-copy slice of decoded body bytes.", consumed: usize => "Number of input bytes to advance before the next `step()` call.", }
         End => "Body finished; carries raw trailer block slice and total wire bytes consumed." { trailers: &'a [u8] => "Raw validated trailer block slice (empty if none).", consumed: usize => "Number of input bytes to advance past the body terminator.", }
         Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input bytes already consumed before stalling.", }
-    }
-);
-
-doc_struct_enum!(
-    /// Outcome of a bounded [`BodyDecoder::drain`] call.
-    #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum DrainStep {
+    });
+    doc_struct_enum!(#[doc = "Outcome of a bounded [`BodyDecoder::drain`] call."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum DrainStep {
         Done => "Body finished cleanly within the drain budget; advance caller buffer by `consumed`." { consumed: usize => "Total input wire bytes consumed from `buf`.", }
         Incomplete => "More input bytes are needed to finish draining; advance caller buffer by `consumed`." { consumed: usize => "Total input wire bytes consumed from `buf`.", }
         LimitExceeded => "Drain budget was exhausted (or body is close-delimited / errored) before completion; close the connection." { consumed: usize => "Total input wire bytes consumed from `buf` before stopping.", }
-    }
-);
-
-doc_struct_enum!(
-    /// One step from [`InPlaceChunkedDecoder::step`].
-    #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum InPlaceStep {
+    });
+    doc_struct_enum!(#[doc = "One step from [`InPlaceChunkedDecoder::step`]."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum InPlaceStep {
         Incomplete => "Need more input bytes; decoded payload is compacted into `&buf[..written]`." { written: usize => "Decoded payload bytes compacted at the start of the buffer.", consumed: usize => "Input wire bytes consumed from the start of the buffer.", }
         End => "Body finished; payload is in `&buf[..written]` and raw trailers in `&buf[trailers_start..trailers_end]`." { written: usize => "Decoded payload bytes compacted at the start of the buffer.", consumed: usize => "Total input wire bytes consumed from the buffer.", trailers_start: usize => "Start byte offset of raw trailers in the buffer.", trailers_end: usize => "End byte offset of raw trailers in the buffer.", }
+    });
+    #[doc = "Result of buffered chunked decoding with `consumed` bytes and raw `trailers` slice."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct DecodedChunked<'a> { #[doc = "Total wire bytes consumed from the input buffer."] pub consumed: usize, #[doc = "Raw validated trailer block slice (empty if none)."] pub trailers: &'a [u8] }
+    #[doc = "One parsed HTTP trailer header (`name` and OWS-trimmed `value`)."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Trailer<'a> { #[doc = "Trailer field name bytes."] pub name: &'a [u8], #[doc = "OWS-trimmed trailer field value bytes."] pub value: &'a [u8] }
+    doc_struct!(#[doc = "Result of one-shot in-place chunked decoding with decoded body, consumed, and trailer offsets."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct InPlaceDecoded { decoded_len: usize => "Number of decoded body bytes compacted at `&buf[..decoded_len]`."; consumed: usize => "Total input wire bytes consumed from the buffer."; trailers_start: usize => "Start byte offset of raw trailers in the buffer."; trailers_end: usize => "End byte offset of raw trailers in the buffer."; });
+    impl_body_policy!(BodyConfig, BodyError, |s, buf, pos, nc| if nc > s.max_trailers { Err(BE::MalformedTrailer) } else { scan_trailer_line(buf, pos, s.strict_crlf, s.max_trailer_line) }, |_s, _n| true, |s, headers, version| framing_keep_alive_expect_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, Framing::NoBody, s.allow_te_list, s.max_body), |s, headers, version, code, method| wrap_response_framing_ka(code, method, s.max_body, |lim| framing_and_keep_alive_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Some(code), Framing::CloseDelimited, s.allow_te_list, lim)));
+    define_decode_wrappers!(BodyConfig, BodyError, decode_cl, decode_chunked_with, decode_chunked_with_trailers, decode_chunked_with_trailer_cb, decode_chunked_in_place);
+    #[doc = "Alias for [`decode_cl`]."] pub use self::decode_cl as cl_slice;
+    macro_rules! define_chunked_wrapper {
+        ($(#[$m:meta])* $name:ident { $($step:tt)* }) => {
+            $(#[$m])* #[derive(Clone, Debug)] pub struct $name<P = BodyConfig> { config: P, core: ChunkedPullCore }
+            impl<P: BodyPolicy> $name<P> {
+                #[doc = "Creates a new decoder with the given configuration."] #[inline(always)] pub const fn new(config: P) -> Self { Self { config, core: ChunkedPullCore::new() } }
+                #[doc = "Resets the decoder to its initial state while preserving configuration."] #[inline(always)] pub fn reset(&mut self) { self.core.reset(); }
+                #[doc = "Returns total decoded payload bytes emitted so far."] #[inline(always)] pub fn total_decoded(&self) -> u64 { self.core.total }
+                #[doc = "Returns total wire bytes consumed so far (including chunked framing overhead)."] #[inline(always)] pub fn wire_read(&self) -> u64 { self.core.read }
+                #[doc = "Alias for [`Self::wire_read`]."] #[inline(always)] pub fn total_read(&self) -> u64 { self.core.read }
+                #[doc = "Returns `true` once the complete chunked body and trailers have been decoded."] #[inline(always)] pub fn is_done(&self) -> bool { self.core.is_done() }
+                #[doc = "Returns a copy of the decoder's configuration."] #[inline(always)] pub const fn config(&self) -> P { self.config }
+                #[doc = "Returns remaining decoded payload size bounds (`lower`..=`upper`)."] #[inline(always)] pub fn size_hint(&self) -> SizeHint { self.core.size_hint(self.config.max_body()) }
+                #[doc = "Verifies that the body has reached a valid end-of-stream state on EOF."] #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> { self.core.finish_eof::<P>() }
+                $($step)*
+            }
+        };
     }
-);
-
-compact_items! {
-    #[doc = "Result of buffered chunked decoding with `consumed` bytes and raw `trailers` slice."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct DecodedChunked<'a> { #[doc = "Total wire bytes consumed from the input buffer."] pub consumed: usize, #[doc = "Raw validated trailer block slice (empty if none)."] pub trailers: &'a [u8] }
-    #[doc = "One parsed HTTP trailer header (`name` and OWS-trimmed `value`)."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Trailer<'a> { #[doc = "Trailer field name bytes."] pub name: &'a [u8], #[doc = "OWS-trimmed trailer field value bytes."] pub value: &'a [u8] }
-}
-
-doc_struct!(
-    /// Result of one-shot in-place chunked decoding with decoded body, consumed, and trailer offsets.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct InPlaceDecoded {
-        decoded_len: usize => "Number of decoded body bytes compacted at `&buf[..decoded_len]`.";
-        consumed: usize => "Total input wire bytes consumed from the buffer.";
-        trailers_start: usize => "Start byte offset of raw trailers in the buffer.";
-        trailers_end: usize => "End byte offset of raw trailers in the buffer.";
-    }
-);
-
-impl_body_policy!(
-    BodyConfig,
-    BodyError,
-    |s, buf, pos, nc| if nc > s.max_trailers { Err(BE::MalformedTrailer) } else { scan_trailer_line(buf, pos, s.strict_crlf, s.max_trailer_line) },
-    |_s, _n| true,
-    |s, headers, version| framing_keep_alive_expect_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, Framing::NoBody, s.allow_te_list, s.max_body),
-    |s, headers, version, code, method| wrap_response_framing_ka(code, method, s.max_body, |lim| framing_and_keep_alive_from_pairs(
-        headers.into_iter().map(|h| Ok(h.into_header_pair())),
-        version,
-        Some(code),
-        Framing::CloseDelimited,
-        s.allow_te_list,
-        lim
-    ))
-);
-
-define_decode_wrappers!(BodyConfig, BodyError, decode_cl, decode_chunked_with, decode_chunked_with_trailers, decode_chunked_with_trailer_cb, decode_chunked_in_place);
-
-/// Alias for [`decode_cl`].
-pub use self::decode_cl as cl_slice;
-
-macro_rules! define_chunked_wrapper {
-    ($(#[$m:meta])* $name:ident { $($step:tt)* }) => {
-        $(#[$m])* #[derive(Clone, Debug)] pub struct $name<P = BodyConfig> { config: P, core: ChunkedPullCore }
-        impl<P: BodyPolicy> $name<P> {
-            #[doc = "Creates a new decoder with the given configuration."] #[inline(always)] pub const fn new(config: P) -> Self { Self { config, core: ChunkedPullCore::new() } }
-            #[doc = "Resets the decoder to its initial state while preserving configuration."] #[inline(always)] pub fn reset(&mut self) { self.core.reset(); }
-            #[doc = "Returns total decoded payload bytes emitted so far."] #[inline(always)] pub fn total_decoded(&self) -> u64 { self.core.total }
-            #[doc = "Returns total wire bytes consumed so far (including chunked framing overhead)."] #[inline(always)] pub fn wire_read(&self) -> u64 { self.core.read }
-            #[doc = "Alias for [`Self::wire_read`]."] #[inline(always)] pub fn total_read(&self) -> u64 { self.core.read }
-            #[doc = "Returns `true` once the complete chunked body and trailers have been decoded."] #[inline(always)] pub fn is_done(&self) -> bool { self.core.is_done() }
-            #[doc = "Returns a copy of the decoder's configuration."] #[inline(always)] pub const fn config(&self) -> P { self.config }
-            #[doc = "Returns remaining decoded payload size bounds (`lower`..=`upper`)."] #[inline(always)] pub fn size_hint(&self) -> SizeHint { self.core.size_hint(self.config.max_body()) }
-            #[doc = "Verifies that the body has reached a valid end-of-stream state on EOF."] #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> { self.core.finish_eof::<P>() }
-            $($step)*
-        }
-    };
-}
-
-define_chunked_wrapper!(
-    /// Zero-copy streaming / pull chunked decoder; pass `&buf[cursor..]` to [`Self::step()`] and advance by `consumed`.
-    ChunkedDecoder {
+    define_chunked_wrapper!(#[doc = "Zero-copy streaming / pull chunked decoder; pass `&buf[cursor..]` to [`Self::step()`] and advance by `consumed`."] ChunkedDecoder {
         #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."] #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> { self.core.step_with(buf, &self.config) }
         #[doc = "Advances decoding on `buf`, delivering complete trailer lines incrementally to `on_trailer` with constant memory."] #[inline] pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], on_trailer: F) -> Result<Step<'a>, P::Error> { self.core.step_with_trailers(buf, &self.config, on_trailer) }
-    }
-);
-
-define_chunked_wrapper!(
-    /// Stateful, zero-allocation, safe in-place chunked decoder compacting payloads to `&buf[..written]`.
-    InPlaceChunkedDecoder {
+    });
+    define_chunked_wrapper!(#[doc = "Stateful, zero-allocation, safe in-place chunked decoder compacting payloads to `&buf[..written]`."] InPlaceChunkedDecoder {
         #[doc = "Decodes chunked bytes in place, compacting payload into `&buf[..written]`."] #[inline] pub fn step(&mut self, buf: &mut [u8]) -> Result<InPlaceStep, P::Error> { self.core.in_place_step_with(buf, &self.config) }
-        #[doc = "Decodes chunked bytes in place, compacting payload into `&buf[..written]` and delivering complete trailer lines incrementally to `on_trailer` with constant memory."]
-        #[inline] pub fn step_with_trailers<F: FnMut(Trailer<'_>)>(&mut self, buf: &mut [u8], on_trailer: F) -> Result<InPlaceStep, P::Error> { self.core.in_place_step_with_trailers(buf, &self.config, on_trailer) }
-    }
-);
-
-compact_items! {
-    const SWAR_LO: u64 = 0x0101_0101_0101_0101;
-    const SWAR_LT_0E: u64 = 0x0E0E_0E0E_0E0E_0E0E;
-    const SWAR_HI: u64 = 0x8080_8080_8080_8080;
-    const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
-    const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
+        #[doc = "Decodes chunked bytes in place, compacting payload into `&buf[..written]` and delivering complete trailer lines incrementally to `on_trailer` with constant memory."] #[inline] pub fn step_with_trailers<F: FnMut(Trailer<'_>)>(&mut self, buf: &mut [u8], on_trailer: F) -> Result<InPlaceStep, P::Error> { self.core.in_place_step_with_trailers(buf, &self.config, on_trailer) }
+    });
+    const SWAR_LO: u64 = 0x0101_0101_0101_0101; const SWAR_LT_0E: u64 = 0x0E0E_0E0E_0E0E_0E0E; const SWAR_HI: u64 = 0x8080_8080_8080_8080; const SWAR_0X60: u64 = 0x6060_6060_6060_6060; const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
     #[doc(hidden)] pub const TCHAR_NO_UNDERSCORE: [bool; 256] = { let mut t = TE_TOKEN_CHARS; t[b'_' as usize] = false; t };
-    const CRLF_U16: u16 = u16::from_le_bytes(*b"\r\n");
-    const CRLF2_U32: u32 = u32::from_le_bytes(*b"\r\n\r\n");
+    const CRLF_U16: u16 = u16::from_le_bytes(*b"\r\n"); const CRLF2_U32: u32 = u32::from_le_bytes(*b"\r\n\r\n");
     const UNBOUNDED_FRAMING_CFG: BodyConfig = BodyConfig::new().with_max_body(u64::MAX);
     #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum ClState { Active, ErroredTooLarge, ErroredIncomplete }
     #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum CloseState { Active, Done, Errored }
     #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum SizePhase { Hex, PreSemiBws, ExtPreName, ExtName, ExtPostNameBws, ExtPreVal, ExtValTok, ExtQuoted, ExtQuotedEsc, ExtPostQuoted, ExtPostValBws, Cr }
-    impl SizePhase {
-        #[inline(always)] const fn from_u8(v: u8) -> Self {
-            use SizePhase as P;
-            const T: [P; 12] = [P::Hex, P::PreSemiBws, P::ExtPreName, P::ExtName, P::ExtPostNameBws, P::ExtPreVal, P::ExtValTok, P::ExtQuoted, P::ExtQuotedEsc, P::ExtPostQuoted, P::ExtPostValBws, P::Cr];
-            if (v as usize) < T.len() { T[v as usize] } else { P::Hex }
-        }
-    }
-
-    #[doc(hidden)] #[inline(always)] pub const fn starts_with_crlf(s: &[u8]) -> bool {
-        match s { [b0, b1, ..] => u16::from_le_bytes([*b0, *b1]) == CRLF_U16, _ => false }
-    }
-    #[cold] #[inline(never)] fn validate_token_name_slow(name: &[u8]) -> Option<bool> {
-        name.iter().try_fold(false, |u, &b| TE_TOKEN_CHARS[b as usize].then_some(u | (b == b'_')))
-    }
+    impl SizePhase { #[inline(always)] const fn from_u8(v: u8) -> Self { use SizePhase as P; const T: [P; 12] = [P::Hex, P::PreSemiBws, P::ExtPreName, P::ExtName, P::ExtPostNameBws, P::ExtPreVal, P::ExtValTok, P::ExtQuoted, P::ExtQuotedEsc, P::ExtPostQuoted, P::ExtPostValBws, P::Cr]; if (v as usize) < T.len() { T[v as usize] } else { P::Hex } } }
+    #[doc(hidden)] #[inline(always)] pub const fn starts_with_crlf(s: &[u8]) -> bool { match s { [b0, b1, ..] => u16::from_le_bytes([*b0, *b1]) == CRLF_U16, _ => false } }
+    #[cold] #[inline(never)] fn validate_token_name_slow(name: &[u8]) -> Option<bool> { name.iter().try_fold(false, |u, &b| TE_TOKEN_CHARS[b as usize].then_some(u | (b == b'_'))) }
     #[cold] #[inline(never)] fn validate_token_name_long(name: &[u8]) -> Option<bool> {
         let e = name.len() - 8;
         let mut bad = swar_bad_alnum8(u64::from_le_bytes([name[e], name[e + 1], name[e + 2], name[e + 3], name[e + 4], name[e + 5], name[e + 6], name[e + 7]]));
@@ -586,24 +495,12 @@ compact_items! {
         #[doc = "Returns `(max_total_ext_bytes, max_total_trailer_bytes)` cumulative body budgets."] #[inline(always)] fn total_budgets(&self) -> (usize, usize) { (usize::MAX, usize::MAX) }
         #[doc = "Returns `(max_trailers, max_trailer_line)` limits for incremental trailer scanning."] #[inline(always)] fn trailer_limits(&self) -> (usize, usize) { (usize::MAX, usize::MAX) }
         #[doc = "Scans and validates one trailer line starting at `buf[pos..]` with 1-based trailer index `next_count`."] fn trailer_line(&self, buf: &[u8], pos: usize, next_count: usize) -> Result<Option<(usize, usize, usize)>, Self::Error>;
-        #[doc = "Decides request body framing, authoritative RFC 9112 keep-alive, and `Expect: 100-continue` flag from header pairs under this policy."]
-        #[inline] fn framing_keep_alive_and_expect_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<(Framing, bool, bool), Self::Error> {
-            let (f, ka) = self.framing_and_keep_alive_from_request_headers(headers, version)?;
-            Ok((f, ka, false))
-        }
-        #[doc = "Decides request body framing and authoritative RFC 9112 keep-alive from header pairs under this policy."]
-        #[inline] fn framing_and_keep_alive_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<(Framing, bool), Self::Error> { Ok((self.framing_from_request_headers(headers, version)?, version >= 1)) }
-        #[doc = "Decides response body framing and authoritative RFC 9112 keep-alive from header pairs, status `code`, and `method` under this policy."]
-        #[inline] fn framing_and_keep_alive_from_response_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8, code: u16, method: RequestMethod) -> Result<(Framing, bool), Self::Error> {
-            let f = self.framing_from_response_headers(headers, version, code, method)?;
-            Ok((f, version >= 1 && !response_disables_keep_alive(code, method) && f != Framing::CloseDelimited))
-        }
+        #[doc = "Decides request body framing, authoritative RFC 9112 keep-alive, and `Expect: 100-continue` flag from header pairs under this policy."] #[inline] fn framing_keep_alive_and_expect_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<(Framing, bool, bool), Self::Error> { let (f, ka) = self.framing_and_keep_alive_from_request_headers(headers, version)?; Ok((f, ka, false)) }
+        #[doc = "Decides request body framing and authoritative RFC 9112 keep-alive from header pairs under this policy."] #[inline] fn framing_and_keep_alive_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<(Framing, bool), Self::Error> { Ok((self.framing_from_request_headers(headers, version)?, version >= 1)) }
+        #[doc = "Decides response body framing and authoritative RFC 9112 keep-alive from header pairs, status `code`, and `method` under this policy."] #[inline] fn framing_and_keep_alive_from_response_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8, code: u16, method: RequestMethod) -> Result<(Framing, bool), Self::Error> { let f = self.framing_from_response_headers(headers, version, code, method)?; Ok((f, version >= 1 && !response_disables_keep_alive(code, method) && f != Framing::CloseDelimited)) }
         #[doc = "Decides request body framing from header pairs under this policy."] #[inline] fn framing_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<Framing, Self::Error> { self.framing_and_keep_alive_from_request_headers(headers, version).map(|(f, _)| f) }
         #[doc = "Decides response body framing from header pairs, status `code`, and originating `method` under this policy."] #[inline] fn framing_from_response_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8, code: u16, method: RequestMethod) -> Result<Framing, Self::Error> { self.framing_and_keep_alive_from_response_headers(headers, version, code, method).map(|(f, _)| f) }
-        #[doc = "Parses one trailer line from a standalone raw trailer block where incomplete input is malformed."]
-        #[inline(always)] fn trailer_iter_line<'a>(&self, raw: &'a [u8], pos: usize, next_count: usize) -> Result<(Trailer<'a>, usize), Self::Error> {
-            self.trailer_line(raw, pos, next_count)?.map_or_else(|| Err(Self::Error::from(BE::MalformedTrailer)), |(c, e, a)| Ok((Trailer { name: &raw[pos..pos + c], value: trim_ows(&raw[pos + c + 1..e]) }, a)))
-        }
+        #[doc = "Parses one trailer line from a standalone raw trailer block where incomplete input is malformed."] #[inline(always)] fn trailer_iter_line<'a>(&self, raw: &'a [u8], pos: usize, next_count: usize) -> Result<(Trailer<'a>, usize), Self::Error> { self.trailer_line(raw, pos, next_count)?.map_or_else(|| Err(Self::Error::from(BE::MalformedTrailer)), |(c, e, a)| Ok((Trailer { name: &raw[pos..pos + c], value: trim_ows(&raw[pos + c + 1..e]) }, a))) }
         #[doc = "Optional pure-safe SWAR fast path to validate a trailer block starting at `buf[pos..]`."] #[inline(always)] fn scan_trailers_fast(&self, _buf: &[u8], pos: usize, cnt: usize, _lim: usize, _rem_bytes: usize) -> FastTrailerScan { FastTrailerScan::Partial { pos, count: cnt, bytes: 0 } }
         #[doc = "Optional pure-safe SWAR fast path validating a trailer block and delivering parsed trailers to `on_trl`."] #[inline(always)] fn scan_trailers_fast_cb<'a, F: FnMut(Trailer<'a>)>(&self, _buf: &'a [u8], pos: usize, cnt: usize, _lim: usize, _rem_bytes: usize, _on_trl: F) -> FastTrailerScan { FastTrailerScan::Partial { pos, count: cnt, bytes: 0 } }
         #[doc(hidden)] const CHECK_TRAILER_CTL: bool = false;
@@ -1182,8 +1079,6 @@ compact_items! {
     }
 
     #[inline(always)] const fn map_sec_framing_err(e: SecureError) -> BE { match e { SecureError::MalformedContentLength => BE::MalformedContentLength, SecureError::ContentLengthTooLarge => BE::BodyTooLarge, _ => BE::FramingConflict } }
-    #[doc(hidden)] #[inline(always)] pub fn is_connection_10(n: &[u8]) -> bool { n.len() == 10 && eq_ascii_8(n, 0, b"connecti") && (u16::from_le_bytes([n[8], n[9]]) | 0x2020) == u16::from_le_bytes(*b"on") }
-    #[doc(hidden)] #[inline(always)] pub fn is_expect_6(n: &[u8]) -> bool { n.len() == 6 && eq_ascii_4(n, 0, b"expe") && (u16::from_le_bytes([n[4], n[5]]) | 0x2020) == u16::from_le_bytes(*b"ct") }
 
     #[doc(hidden)] pub struct FramingAccum { state: FramingState, conn_close: bool, conn_keep_alive: bool, expect_100: bool, expect_failed: bool, is_response: bool }
     impl FramingAccum {
@@ -1196,7 +1091,7 @@ compact_items! {
             if !saw_any { self.expect_failed = true; }
         }
         #[inline(always)] pub fn push_framing_pair(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> { self.state.header_pair(name, val, version); self.state.error().map_or(Ok(()), |e| Err(map_sec_framing_err(e))) }
-        #[inline(always)] pub fn push_header(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> { if is_content_length_14(name) || is_transfer_encoding_17(name) { self.push_framing_pair(name, val, version)?; } else if is_connection_10(name) { self.push_connection_value(val); } else if is_expect_6(name) { self.push_expect_value(val); } Ok(()) }
+        #[inline(always)] pub fn push_header(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> { match classify_known_header(name) { Some(KnownHeader::ContentLength | KnownHeader::TransferEncoding) => self.push_framing_pair(name, val, version)?, Some(KnownHeader::Connection) => self.push_connection_value(val), Some(KnownHeader::Expect) => self.push_expect_value(val), _ => {} } Ok(()) }
         #[inline(always)] pub const fn persists(&self, version: u8) -> bool { !self.conn_close && (version >= 1 || self.conn_keep_alive) }
         #[inline(always)] pub fn finish_with_keep_alive_and_expect(self, version: u8, status: Option<u16>, default: Framing) -> R<(Framing, bool, bool)> { bail_if!(!self.is_response && self.expect_failed, BE::ExpectationFailed); let (ka, exp) = (self.persists(version), version >= 1 && self.expect_100); let (cl, ch) = self.state.finish_framing(version, status).map_err(map_sec_framing_err)?; Ok((decide_framing(cl, ch, default)?, ka, exp)) }
     }
