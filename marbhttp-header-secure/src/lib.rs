@@ -223,15 +223,20 @@ compact_items! {
         }
         t
     };
-    pub(crate) const LEN_MASK: [[u8; 16]; 17] = {
-        let (mut t, mut l) = ([[0u8; 16]; 17], 0usize);
-        while l <= 16 { let mut i = 0; while i < l { t[l][i] = 0xff; i += 1; } l += 1; }
-        t
-    };
+    pub(crate) const LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0usize); while l <= 16 { let mut i = 0; while i < l { t[l][i] = 0xff; i += 1; } l += 1; } t };
     pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
     pub(crate) const SEC_FIRST_MASK_M1: [u32; 16] = [0, 0, 0, 1 << (b'h' & 31), 0, 1 << (b'e' & 31), 1 << (b'u' & 31), 0, 0, 1 << (b'c' & 31), 0, 0, 0, (1 << (b'c' & 31)) | (1 << (b'h' & 31)), 0, 0];
     #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i }
     #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && s.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) }
+    #[inline(always)] pub(crate) fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
+        let mut i = 0usize;
+        while i < raw.len() {
+            let b = raw[i]; bail_if!(bad(b), ctl_err);
+            let ch = if b == b'\\' { i += 1; let &c = raw.get(i).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); c } else { bail_if!(b == b'"', syn_err); b };
+            f(ch)?; i += 1;
+        }
+        Ok(())
+    }
     #[inline(always)] fn write_dec_sink<S: ByteSink + ?Sized>(mut u: u64, neg: bool, out: &mut S) -> Result<(), SinkOverflow> {
         let (mut buf, mut i) = ([0u8; 21], 21usize);
         loop { i -= 1; buf[i] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }

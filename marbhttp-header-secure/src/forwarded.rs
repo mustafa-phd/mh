@@ -13,7 +13,7 @@ use crate::{
     sink::write_atomic,
     skip_ows, split_byte_swar, trim_ows,
     uri::{self, Authority},
-    write_u64_sink, ByteSink, SinkOverflow, StreamCursor, TE_TOKEN_CHARS,
+    walk_quoted_pairs, write_u64_sink, ByteSink, SinkOverflow, StreamCursor, TE_TOKEN_CHARS,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -140,15 +140,8 @@ compact_items! {
             })
         }
     }
-    fn walk_quoted_inner(raw: &[u8], mut f: impl FnMut(u8) -> Result<(), ForwardedError>) -> Result<(), ForwardedError> {
-        let mut i = 0usize;
-        while i < raw.len() {
-            let b = raw[i]; bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax);
-            let ch = if b == b'\\' { i += 1; let &c = raw.get(i).ok_or(ForwardedError::InvalidSyntax)?; bail_if!(is_bad_ascii_qbyte(c), ForwardedError::InvalidSyntax); c }
-            else { bail_if!(b == b'"', ForwardedError::InvalidSyntax); b };
-            f(ch)?; i += 1;
-        }
-        Ok(())
+    fn walk_quoted_inner(raw: &[u8], f: impl FnMut(u8) -> Result<(), ForwardedError>) -> Result<(), ForwardedError> {
+        walk_quoted_pairs(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, f)
     }
     fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
         walk_quoted_inner(val, |_| Ok(()))?;
