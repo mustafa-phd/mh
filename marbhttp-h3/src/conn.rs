@@ -4,7 +4,7 @@
 compact_items! {
     use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
     use marbhttp_header_secure::{binary_http::{expected_response_body_len, is_forbidden_regular, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, parse_status, validate_outbound_request, validate_outbound_response, validate_outbound_trailers, BodyTracker}, host_valid, is_forbidden_trailer_name, parse_content_length, ByteSink, SecureConfig, SecureError, SliceSink, TE_TOKEN_CHARS};
-    use crate::{conn_state::{BlockedKind, BlockedPushMeta, BlockedStreamMeta, ExtConnState, PushStreamState, RequestStreamState, StreamRegistry, ST_AWAIT_FINAL, ST_CONNECT, ST_EXT_CONNECT, ST_TRAILERS_PEND, ST_TRAILERS_RECV, ST_WT_CLOSED}, error::{H3Error, H3ErrorCode}, frame::{decode_h3_datagram, decode_webtransport_bidi_header, encode_h3_frame, encode_h3_origin, encode_h3_settings, parse_h3_frame, parse_h3_request_frame, Capsule, CapsuleReader, H3Frame, H3FrameType, H3OriginIter, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType}, qpack::{encode_decoder_instruction_into, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY}, quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy}, validate::{map_bin_err, validate_h3_request, validate_h3_request_with_priority, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod}, varint::{decode_varint, encode_varint_vec, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT}};
+    use crate::{conn_state::{BlockedKind, BlockedPushMeta, BlockedStreamMeta, ExtConnState, PushStreamState, RequestStreamState, StreamRegistry, ST_AWAIT_FINAL, ST_CONNECT, ST_EXT_CONNECT, ST_TRAILERS_PEND, ST_TRAILERS_RECV, ST_WT_CLOSED}, error::{H3Error, H3ErrorCode}, frame::{decode_h3_datagram, decode_webtransport_bidi_header, encode_h3_frame, encode_h3_origin, encode_h3_settings, parse_h3_frame, parse_h3_request_frame, Capsule, CapsuleReader, H3Frame, H3FrameType, H3OriginIter, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType}, qpack::{encode_decoder_instruction_into, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY}, qpack_enc::{OutboundMeta, OutboundValidator}, quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy}, validate::{map_bin_err, validate_h3_request, validate_h3_request_with_priority, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod}, varint::{decode_varint, encode_varint_vec, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT}};
     pub use crate::transport;
     doc_enum! { /// Endpoint role of an [`H3Connection`] (RFC 9114 §3).
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub enum H3Role { "Server endpoint receiving client requests and sending responses (default)." => #[default] Server; "Client endpoint sending requests and receiving 1xx/final responses." => Client; }
@@ -70,10 +70,12 @@ compact_items! {
     }
 }
 macro_rules! define_encode_hdr_methods {
-    ($($doc:literal => $(@push $push:tt)? $fn_name:ident / $chk_name:ident($arg:ident: $ty:ty, $is_trl:expr, $iter:expr, $enc_m:ident);)*) => {
+    ($($doc:literal => $(@fused $fused:tt)? $(@push $push:tt)? $fn_name:ident / $chk_name:ident($arg:ident: $ty:ty, $is_trl:expr, $iter:expr, $enc_m:ident);)*) => {
         $(#[doc = $doc] pub fn $fn_name<S: ByteSink + ?Sized>(&mut self, stream_id: u64, $arg: $ty, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> { self.$chk_name(stream_id, $arg, 0, false, out, encoder_stream_out).map(|(w, _, _)| w) }
         pub(crate) fn $chk_name<S: ByteSink + ?Sized>(&mut self, stream_id: u64, $arg: $ty, body_len: usize, fin: bool, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<(usize, Option<u64>, bool), H3Error> {
-            self.ensure_open()?; define_encode_hdr_methods!(@guard self, stream_id $(, $push)?); let (method, expected_body, is_info) = self.check_outbound_headers(stream_id, $is_trl, $iter)?;
+            self.ensure_open()?; define_encode_hdr_methods!(@guard self, stream_id $(, $push)?);
+            define_encode_hdr_methods!(@try_fused self, stream_id, $arg, $is_trl, body_len, fin, out, encoder_stream_out $(, $fused)?);
+            let (method, expected_body, is_info) = self.check_outbound_headers(stream_id, $is_trl, $iter)?;
             if !$is_trl { if is_info { bail_if!(fin || body_len > 0, H3Error::FrameUnexpected); } else if let Some(exp) = expected_body { let b = body_len as u64; bail_if!(b > exp || (fin && b != exp), H3Error::ContentLengthMismatch); } }
             let (is_ext_connect, is_wt_connect) = if method == Some(RequestMethod::Connect) && self.config.role == H3Role::Client { self.check_client_ext_connect(stream_id, $iter)? } else { (false, false) };
             let written = self.encoder.$enc_m(stream_id, $arg, &mut self.hdr_enc_buf, out, encoder_stream_out)?; if let Some(m) = method { self.register_request_method(stream_id, m); if is_wt_connect { self.ext_mut().wt_pending_client_sessions.insert(stream_id); } else if is_ext_connect { self.ext_mut().ext_connect_pending.insert(stream_id); } } else if !$is_trl && !is_info && self.config.role == H3Role::Server { self.streams.clear_request_method(stream_id); } Ok((written, expected_body, is_info))
@@ -81,6 +83,8 @@ macro_rules! define_encode_hdr_methods {
     };
     (@guard $self:ident, $sid:ident) => { bail_if!(($sid & 0x03) != 0x00, H3Error::IdError); };
     (@guard $self:ident, $sid:ident, push) => { bail_if!($self.config.role != H3Role::Server, H3Error::FrameUnexpected); bail_if!(($sid & 0x03) != 0x03, H3Error::IdError); };
+    (@try_fused $self:ident, $sid:ident, $arg:ident, $is_trl:expr, $bl:ident, $fin:ident, $out:ident, $enc_out:ident) => {};
+    (@try_fused $self:ident, $sid:ident, $arg:ident, $is_trl:expr, $bl:ident, $fin:ident, $out:ident, $enc_out:ident, fused) => { if $self.encoder.is_static_only() { return $self.encode_headers_fused_static($sid, $arg, ($is_trl, $bl, $fin), $out, $enc_out); } };
 }
 
 compact_items! {
@@ -162,13 +166,13 @@ compact_items! {
         #[doc = "Alias for [`Self::encode_local_control_stream`] matching `marbhttp-h2`'s `send_local_settings`."] #[inline] pub fn send_local_settings<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H3Error> { self.encode_local_control_stream(out) } #[doc = "Alias for [`Self::encode_headers`] (parallel to `marbhttp-h2`'s `H2Connection::send_request` and `H2Connection::send_response`)."] #[inline] pub fn send_headers<S: ByteSink + ?Sized>(&mut self, stream_id: u64, headers: &[(&[u8], &[u8])], out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> { self.encode_headers(stream_id, headers, out, encoder_stream_out) } #[doc = "Alias for [`Self::encode_trailers`] matching `marbhttp-h2`'s `send_trailers`."] #[inline] pub fn send_trailers<S: ByteSink + ?Sized>(&mut self, stream_id: u64, trailers: &[(&[u8], &[u8])], out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> { self.encode_trailers(stream_id, trailers, out, encoder_stream_out) }
 
         define_encode_hdr_methods! {
-            "Encodes a trailing `HEADERS` frame for `stream_id` into `out`." => encode_trailers / encode_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers);
+            "Encodes a trailing `HEADERS` frame for `stream_id` into `out`." => @fused fused encode_trailers / encode_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers);
             "Encodes a trailing `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls." => encode_trailers_with_modes / encode_trailers_with_modes_checked(trailers: &[(&[u8], &[u8], IndexingMode)], true, trailers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
-            "Encodes a `HEADERS` frame for `stream_id` into `out` (enforcing peer `GOAWAY`, `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 validation, and RFC 9220 `:protocol` gating)." => encode_headers / encode_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers);
+            "Encodes a `HEADERS` frame for `stream_id` into `out` (enforcing peer `GOAWAY`, `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 validation, and RFC 9220 `:protocol` gating)." => @fused fused encode_headers / encode_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers);
             "Encodes a `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls." => encode_headers_with_modes / encode_headers_with_modes_checked(headers: &[(&[u8], &[u8], IndexingMode)], false, headers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
-            "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)." => @push push encode_push_headers / encode_push_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers);
+            "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)." => @fused fused @push push encode_push_headers / encode_push_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers);
             "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` with per-header [`IndexingMode`] controls (server role only)." => @push push encode_push_headers_with_modes / encode_push_headers_with_modes_checked(headers: &[(&[u8], &[u8], IndexingMode)], false, headers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
-            "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)." => @push push encode_push_trailers / encode_push_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers);
+            "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)." => @fused fused @push push encode_push_trailers / encode_push_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers);
             "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` with per-header [`IndexingMode`] controls (server role only)." => @push push encode_push_trailers_with_modes / encode_push_trailers_with_modes_checked(trailers: &[(&[u8], &[u8], IndexingMode)], true, trailers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
         }
 
@@ -378,6 +382,79 @@ compact_items! {
                 bail_if!(req_m == RequestMethod::Connect && (200..300).contains(&status) && cl.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
                 Ok((None, expected_response_body_len(status, cl, req_m), (100..200).contains(&status)))
             }
+        }
+        #[inline] fn encode_headers_fused_static<S: ByteSink + ?Sized>(&mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (is_trailers, body_len, fin): (bool, usize, bool), out: &mut S, mut encoder_stream_out: Option<&mut Vec<u8>>) -> Result<(usize, Option<u64>, bool), H3Error> {
+            let is_client_req = !is_trailers && self.config.role == H3Role::Client;
+            bail_if!(is_client_req && self.peer_goaway_id.is_some_and(|gid| stream_id >= gid), H3Error::RequestRejected);
+            struct FusedVal<'a, 'c> { hdr_len: usize, is_trailers: bool, is_client_req: bool, body_len: usize, fin: bool, peer_max: Option<u64>, cfg: &'c SecureConfig, req_m: RequestMethod, total_size: u64, count: usize, max_name: usize, max_val: usize, path_len: usize, cl: Option<u64>, in_reg: bool, status: Option<u16>, method: Option<RequestMethod>, scheme: bool, auth: Option<&'a [u8]>, host: Option<&'a [u8]>, has_path: bool, ok: bool }
+            impl<'a> OutboundValidator<'a> for FusedVal<'a, '_> {
+                type Output = (Option<RequestMethod>, Option<u64>, bool);
+                #[inline(always)] fn check_cached(&self, m: OutboundMeta) -> Result<Option<Self::Output>, H3Error> {
+                    if m.is_trailers != self.is_trailers || m.is_client_req != self.is_client_req || self.hdr_len > self.cfg.max_headers || (m.max_name as usize) > self.cfg.max_name || (m.max_val as usize) > self.cfg.max_value { return Ok(None); }
+                    bail_if!(self.peer_max.is_some_and(|limit| m.total_size > limit), H3Error::FieldSectionTooLarge);
+                    if self.is_trailers { return Ok(Some((None, None, false))); }
+                    if self.is_client_req {
+                        if (m.path_len as usize) > self.cfg.max_target || (m.has_cl && m.cl > self.cfg.max_content_length) || (!m.has_auth_or_host && self.cfg.require_authority_or_host) { return Ok(None); }
+                        let expected_body = if m.has_cl { Some(m.cl) } else { None };
+                        if let Some(exp) = expected_body { let b = self.body_len as u64; bail_if!(b > exp || (self.fin && b != exp), H3Error::ContentLengthMismatch); }
+                        return Ok(Some((Some(if m.method_code == 1 { RequestMethod::Head } else { RequestMethod::Other }), expected_body, false)));
+                    }
+                    if m.has_cl && m.cl > self.cfg.max_content_length { return Ok(None); }
+                    let (c, cl_opt) = (m.status, if m.has_cl { Some(m.cl) } else { None });
+                    bail_if!((c < 200 || c == 204 || (self.req_m == RequestMethod::Connect && (200..300).contains(&c))) && cl_opt.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
+                    let (is_info, expected_body) = ((100..200).contains(&c), expected_response_body_len(c, cl_opt, self.req_m));
+                    if is_info { bail_if!(self.fin || self.body_len > 0, H3Error::FrameUnexpected); } else if let Some(exp) = expected_body { let b = self.body_len as u64; bail_if!(b > exp || (self.fin && b != exp), H3Error::ContentLengthMismatch); }
+                    Ok(Some((None, expected_body, is_info)))
+                }
+                #[inline(always)] fn step(&mut self, k: &'a [u8], v: &'a [u8], safe_reg: bool, safe_trl: bool) -> Result<u8, H3Error> {
+                    self.total_size = self.total_size.saturating_add((k.len() as u64).saturating_add(v.len() as u64).saturating_add(32));
+                    bail_if!(self.peer_max.is_some_and(|limit| self.total_size > limit), H3Error::FieldSectionTooLarge);
+                    self.count += 1; self.max_name = self.max_name.max(k.len()); self.max_val = self.max_val.max(v.len());
+                    if !self.ok || self.count > self.cfg.max_headers || k.is_empty() || k.len() > self.cfg.max_name || v.len() > self.cfg.max_value { self.ok = false; return Ok(0); }
+                    if !self.in_reg && k[0] == b':' {
+                        if self.is_client_req { match k { b":method" if self.method.is_none() => match v { b"GET" | b"POST" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" => self.method = Some(RequestMethod::Other), b"HEAD" => self.method = Some(RequestMethod::Head), _ => self.ok = false }, b":scheme" if !self.scheme && (v == b"https" || v == b"http") => self.scheme = true, b":authority" if self.auth.is_none() && host_valid(v) => self.auth = Some(v), b":path" if !self.has_path && !v.is_empty() && v[0] == b'/' && (v.len() == 1 || v[1] != b'/') && v.len() <= self.cfg.max_target && is_valid_strict_pchar(v) => { self.has_path = true; self.path_len = v.len(); } _ => self.ok = false } }
+                        else if k == b":status" && self.status.is_none() && let Some(c) = parse_status(v) { self.status = Some(c); } else { self.ok = false; }
+                        return Ok(0);
+                    }
+                    self.in_reg = true;
+                    if safe_reg && (!self.is_trailers || safe_trl) { return Ok(0); }
+                    if k[0] == b':' || !is_valid_strict_header_name(k) || !is_valid_strict_header_value(v) || is_forbidden_regular(k, v) { self.ok = false; return Ok(0); }
+                    let is_forb_trl = is_forbidden_trailer_name(k);
+                    if self.is_trailers && is_forb_trl { self.ok = false; return Ok(0); }
+                    if k == b"host" { if self.is_client_req { if self.host.is_some() || self.auth.is_some_and(|a| !a.eq_ignore_ascii_case(v)) || (self.auth.is_none() && !host_valid(v)) { self.ok = false; } else { self.host = Some(v); } } return Ok(0); }
+                    if k == b"content-length" { if !self.is_trailers { if self.cl.is_none() && let Some(n) = parse_content_length(v).filter(|&n| n <= self.cfg.max_content_length) { self.cl = Some(n); } else { self.ok = false; } } return Ok(0); }
+                    Ok(1 | if !is_forb_trl { 2 } else { 0 })
+                }
+                #[inline(always)] fn finish(&self) -> Result<Option<(OutboundMeta, Self::Output)>, H3Error> {
+                    if !self.ok { return Ok(None); }
+                    let fits_u16 = self.max_name <= (u16::MAX as usize) && self.max_val <= (u16::MAX as usize) && self.path_len <= (u16::MAX as usize);
+                    let base_meta = OutboundMeta { valid: fits_u16, is_trailers: self.is_trailers, is_client_req: self.is_client_req, has_auth_or_host: self.auth.is_some() || self.host.is_some(), has_cl: self.cl.is_some(), method_code: if self.method == Some(RequestMethod::Head) { 1 } else { 0 }, status: self.status.unwrap_or(0), max_name: self.max_name as u16, max_val: self.max_val as u16, path_len: self.path_len as u16, cl: self.cl.unwrap_or(0), total_size: self.total_size };
+                    if self.is_trailers { return Ok(Some((base_meta, (None, None, false)))); }
+                    if self.is_client_req {
+                        if let Some(m) = self.method && self.scheme && self.has_path && (self.auth.is_some() || self.host.is_some() || !self.cfg.require_authority_or_host) {
+                            if let Some(exp) = self.cl { let b = self.body_len as u64; bail_if!(b > exp || (self.fin && b != exp), H3Error::ContentLengthMismatch); }
+                            return Ok(Some((base_meta, (Some(m), self.cl, false))));
+                        }
+                    } else if let Some(c) = self.status {
+                        bail_if!((c < 200 || c == 204 || (self.req_m == RequestMethod::Connect && (200..300).contains(&c))) && self.cl.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
+                        let (is_info, expected_body) = ((100..200).contains(&c), expected_response_body_len(c, self.cl, self.req_m));
+                        if is_info { bail_if!(self.fin || self.body_len > 0, H3Error::FrameUnexpected); } else if let Some(exp) = expected_body { let b = self.body_len as u64; bail_if!(b > exp || (self.fin && b != exp), H3Error::ContentLengthMismatch); }
+                        return Ok(Some((base_meta, (None, expected_body, is_info))));
+                    }
+                    Ok(None)
+                }
+            }
+            let mut val = FusedVal { hdr_len: headers.len(), is_trailers, is_client_req, body_len, fin, peer_max: self.peer_settings.max_field_section_size, cfg: &self.config.header_security, req_m: if !is_trailers && !is_client_req { self.streams.request_method(stream_id) } else { RequestMethod::Other }, total_size: 0, count: 0, max_name: 0, max_val: 0, path_len: 0, cl: None, in_reg: is_trailers, status: None, method: None, scheme: false, auth: None, host: None, has_path: false, ok: true };
+            if let Some((written, (method, expected_body, is_info))) = self.encoder.encode_framed_static_fused(headers, &mut self.hdr_enc_buf, out, encoder_stream_out.as_deref_mut(), &mut val)? {
+                if let Some(m) = method { self.register_request_method(stream_id, m); } else if !is_trailers && !is_info && self.config.role == H3Role::Server { self.streams.clear_request_method(stream_id); }
+                return Ok((written, expected_body, is_info));
+            }
+            let (method, expected_body, is_info) = self.check_outbound_headers_slow(stream_id, is_trailers, is_client_req, self.peer_settings.enable_connect_protocol, self.peer_enable_webtransport(), headers.iter().copied())?;
+            if !is_trailers { if is_info { bail_if!(fin || body_len > 0, H3Error::FrameUnexpected); } else if let Some(exp) = expected_body { let b = body_len as u64; bail_if!(b > exp || (fin && b != exp), H3Error::ContentLengthMismatch); } }
+            let (is_ext_connect, is_wt_connect) = if method == Some(RequestMethod::Connect) && self.config.role == H3Role::Client { self.check_client_ext_connect(stream_id, headers.iter().copied())? } else { (false, false) };
+            let written = self.encoder.encode_framed_headers(stream_id, headers, &mut self.hdr_enc_buf, out, encoder_stream_out)?;
+            if let Some(m) = method { self.register_request_method(stream_id, m); if is_wt_connect { self.ext_mut().wt_pending_client_sessions.insert(stream_id); } else if is_ext_connect { self.ext_mut().ext_connect_pending.insert(stream_id); } } else if !is_trailers && !is_info && self.config.role == H3Role::Server { self.streams.clear_request_method(stream_id); }
+            Ok((written, expected_body, is_info))
         }
         #[inline] fn check_outbound_headers<'a, I: Iterator<Item = (&'a [u8], &'a [u8])> + Clone>(&mut self, stream_id: u64, is_trailers: bool, headers: I) -> Result<(Option<RequestMethod>, Option<u64>, bool), H3Error> {
             let is_client_req = !is_trailers && self.config.role == H3Role::Client; bail_if!(is_client_req && self.peer_goaway_id.is_some_and(|gid| stream_id >= gid), H3Error::RequestRejected);
