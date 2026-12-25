@@ -20,11 +20,12 @@ use marbhttp_header_secure::_swar::{eq_ascii_4, eq_ascii_8};
 use marbhttp_header_secure::HEX_LUT;
 pub(crate) use marbhttp_header_secure::TOKEN_MAP;
 pub use marbhttp_header_secure::{
-    auth, canonical_reason, classify_known_header, cookie, cors, encode_http1_request_head, encode_http1_response_head, forwarded, host_valid, is_forbidden_trailer_name, parse_content_length, sfv, te_chunked,
-    value_control_free, ByteSink, ExtensiblePriority, HeaderIndex, Http1EncodeError, IndexedHeaderValuesIter, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink,
+    auth, canonical_reason, classify_known_header, cookie, cors, encode_http1_request_head, encode_http1_response_head, forwarded, host_valid, is_forbidden_trailer_name, parse_content_length, parse_hsts, sfv,
+    te_chunked, value_control_free, ByteSink, ExtensiblePriority, HeaderIndex, HstsError, Http1EncodeError, IndexedHeaderValuesIter, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink,
+    StrictTransportSecurity,
 };
 #[cfg(feature = "alloc")]
-pub use marbhttp_header_secure::{encode_http1_request_head_map, encode_http1_response_head_map, HeaderKey, HeaderMap, HeaderMapIter, HeaderMapValues};
+pub use marbhttp_header_secure::{encode_http1_request_head_map, encode_http1_response_head_map, sanitize_hop_by_hop, HeaderKey, HeaderMap, HeaderMapIter, HeaderMapValues, RequestHead, ResponseHead};
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwarding_header};
 
@@ -70,6 +71,51 @@ def_items! {
             impl<'a> TryFrom<cors::CorsMethod<'a>> for Method { type Error = cors::CorsError; #[inline] fn try_from(m: cors::CorsMethod<'a>) -> core::result::Result<Self, Self::Error> { match m { $(cors::CorsMethod::$v => Ok(Self::$v),)* cors::CorsMethod::Other(_) => Err(cors::CorsError::InvalidMethod) } } }
         }; }
     def_methods!(Get => "GET", Head => "HEAD", Post => "POST", Put => "PUT", Delete => "DELETE", Connect => "CONNECT", Options => "OPTIONS", Trace => "TRACE", Patch => "PATCH");
+    #[doc = "Parsed zero-allocation RFC 9110 §10.2.1 `Allow` header value (comma-separated HTTP method tokens)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct Allow<'a> { raw: &'a [u8] }
+    #[doc = "Zero-allocation iterator over validated HTTP method tokens in an [`Allow`] header value."] #[derive(Clone, Debug)] pub struct AllowIter<'a> { rest: &'a [u8] }
+    impl<'a> Iterator for AllowIter<'a> {
+        type Item = &'a [u8];
+        #[inline] fn next(&mut self) -> Option<Self::Item> {
+            let (b, s) = (self.rest, skip_ows_sep(self.rest, 0, b',')); if s >= b.len() { self.rest = b""; return None; }
+            let e = simd::scan_token_end(b, s); self.rest = &b[e..]; Some(&b[s..e]) } }
+    impl core::iter::FusedIterator for AllowIter<'_> {}
+    impl<'a> Allow<'a> {
+        #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty value is permitted and denotes no allowed methods)."] #[inline] pub fn parse(input: &'a [u8]) -> result::Result<Self, Error> { parse_allow(input) }
+        #[doc = "Returns a zero-allocation iterator over listed method token slices."] #[inline(always)] pub const fn iter(&self) -> AllowIter<'a> { AllowIter { rest: self.raw } }
+        #[doc = "Returns `true` if no methods are listed."] #[inline] pub fn is_empty(&self) -> bool { self.iter().next().is_none() }
+        #[doc = "Returns `true` if `method` is listed (case-sensitive per RFC 9110 §9.1)."] #[inline] pub fn contains(&self, method: &[u8]) -> bool { self.iter().any(|m| m == method) }
+        #[doc = "Returns `true` if `method` is listed."] #[inline] pub fn contains_method(&self, method: Method) -> bool { self.contains(method.as_bytes()) }
+        #[doc = "Formats this `Allow` header value into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
+            let mut pos = 0usize;
+            for m in self.iter() {
+                if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; }
+                dst.get_mut(pos..pos + m.len())?.copy_from_slice(m); pos += m.len();
+            }
+            Some(pos) }
+    }
+    impl fmt::Display for Allow<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            for (idx, m) in self.iter().enumerate() {
+                if idx > 0 { f.write_str(", ")?; }
+                f.write_str(str::from_utf8(m).map_err(|_| fmt::Error)?)?;
+            }
+            Ok(()) } }
+    #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty or comma-separated `token` list)."] #[inline] pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> {
+        let (b, mut i) = (marbhttp_header_secure::trim_ows(input), 0usize);
+        while i < b.len() {
+            i = skip_ows_sep(b, i, b','); if i >= b.len() { break; }
+            let s = i; i = simd::scan_token_end(b, i); ensure!(i > s, Error::Token);
+            i = skip_ows(b, i); if i < b.len() { ensure!(b[i] == b',', Error::Token); i += 1; }
+        }
+        Ok(Allow { raw: b }) }
+    #[doc = "Formats a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `dst` without allocation."] #[inline] pub fn format_allow_into(methods: &[Method], dst: &mut [u8]) -> Option<usize> {
+        let mut pos = 0usize;
+        for &m in methods {
+            let b = m.as_bytes();
+            if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; }
+            dst.get_mut(pos..pos + b.len())?.copy_from_slice(b); pos += b.len();
+        }
+        Some(pos) }
     #[doc = "Validated RFC 9110 HTTP status code (`100..=599`)."] #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct StatusCode(u16);
     macro_rules! def_status_consts {
         ($($c:ident = $v:literal => $doc:literal),* $(,)?) => {
@@ -496,7 +542,23 @@ pub mod cond {
         #[doc = "Returns `true` if `Vary` contains `*`."] #[inline(always)] pub const fn is_any(&self) -> bool { matches!(*self, Self::Any) }
         #[doc = "Returns a zero-allocation iterator over listed field-names (empty for [`Vary::Any`])."] #[inline(always)] pub const fn iter(&self) -> VaryIter<'a> { VaryIter { rest: match *self { Self::Any => b"", Self::Fields(b) => b } } }
         #[doc = "Returns `true` if `self` is [`Vary::Any`] or lists `header_name` (ASCII case-insensitive)."] #[inline] pub fn contains(&self, header_name: &[u8]) -> bool { self.is_any() || self.iter().any(|f| crate::simd::eq_ci(f, header_name)) }
+        #[doc = "Formats this `Vary` header value into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
+            if self.is_any() { *dst.first_mut()? = b'*'; return Some(1); }
+            let mut pos = 0usize;
+            for field in self.iter() {
+                if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; }
+                dst.get_mut(pos..pos + field.len())?.copy_from_slice(field); pos += field.len();
+            }
+            Some(pos) }
     }
+    impl fmt::Display for Vary<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            if self.is_any() { return f.write_str("*"); }
+            for (idx, field) in self.iter().enumerate() {
+                if idx > 0 { f.write_str(", ")?; }
+                f.write_str(core::str::from_utf8(field).map_err(|_| fmt::Error)?)?;
+            }
+            Ok(()) } }
     #[doc = "Parses an RFC 9110 §12.5.5 `Vary` header value (`*` or comma-separated header field-names)."] #[inline] pub fn parse_vary(input: &[u8]) -> Result<Vary<'_>, CondError> {
         let (b, mut i, mut saw, mut any) = (trim_ows(input), 0usize, false, false); while i < b.len() {
             i = crate::skip_ows_sep(b, i, b','); if i >= b.len() { break; }

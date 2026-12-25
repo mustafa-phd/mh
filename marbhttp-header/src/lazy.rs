@@ -53,6 +53,10 @@ def_items! {
         if hs == he { return Ok((HeaderIndex::empty(), &[])); }
         let term = if he + 1 < buf.len() && buf[he] == b'\r' && buf[he + 1] == b'\n' { 2 } else if he < buf.len() && buf[he] == b'\n' { 1 } else { 0 };
         if term != 0 {
+            if let Some(res) = crate::simd::index_headers_simd(buf, hs, he + term, out) {
+                let (idx, cnt) = res?;
+                return Ok((idx, &out[..cnt]));
+            }
             let (mut idx, end) = (HeaderIndex::empty(), he + term);
             let (consumed, cnt) = crate::simd::dispatch_parse_headers(&buf[hs..end], crate::simd::slice_as_uninit_mut(out)).map_err(|e| if e == Error::TooManyHeaders { e } else { Error::Invalid })?;
             ensure!(consumed == end - hs, Error::Invalid);
