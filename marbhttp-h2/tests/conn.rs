@@ -1565,12 +1565,12 @@ fn rfc9297_extended_connect_capsules_e2e_and_limits() {
     let mut small_reader = CapsuleReader::new(4);
     let mut big_wire = Vec::new();
     encode_capsule(&Capsule::Datagram { payload: b"12345" }, &mut big_wire).unwrap();
-    assert_eq!(small_reader.feed(&big_wire, |_| {}), Err(H2Error::FrameSizeError));
+    assert_eq!(small_reader.feed(&big_wire, |_| {}), Err(H2Error::CapsuleError));
 
     let mut trunc_reader = CapsuleReader::new(64);
     trunc_reader.feed(&big_wire[..big_wire.len() - 1], |_| {}).unwrap();
     assert!(!trunc_reader.is_empty());
-    assert_eq!(trunc_reader.finish(), Err(H2Error::Incomplete));
+    assert_eq!(trunc_reader.finish(), Err(H2Error::CapsuleError));
 
     // 3. Full client/server Extended CONNECT + send_capsule + feed_capsule_data + non-CONNECT rejection + cleanup.
     let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true));
@@ -1630,4 +1630,199 @@ fn rfc9297_extended_connect_capsules_e2e_and_limits() {
     srv.feed_frame(&rst).unwrap();
     assert_eq!(srv.capsule_buffered_bytes(), 0);
     assert!(!srv.is_extended_connect_stream(ext_sid));
+}
+
+#[test]
+fn capsule_stream_error_isolation_and_multi_frame_send_capsule() {
+    use marbhttp_h2::{encode_capsule, Capsule, CAPSULE_TYPE_DATAGRAM};
+
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true));
+    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
+    let mut wire = Vec::new();
+    srv.send_local_settings(&mut wire).unwrap();
+    cli.feed_frame(&wire).unwrap();
+
+    // Open two concurrent Extended CONNECT streams: stream 1 and stream 3.
+    fn open_ext(cli: &mut H2Connection, srv: &mut H2Connection, wire: &mut Vec<u8>, path: &[u8]) -> u32 {
+        wire.clear();
+        let sid = cli.send_request(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"cap.test"), (b":path", path)], false, wire).unwrap();
+        srv.feed_frame(wire).unwrap();
+        wire.clear();
+        srv.send_response(sid, &[(b":status", b"200")], false, wire).unwrap();
+        cli.feed_frame(wire).unwrap();
+        sid
+    }
+    let s1 = open_ext(&mut cli, &mut srv, &mut wire, b"/s1");
+    let s3 = open_ext(&mut cli, &mut srv, &mut wire, b"/s3");
+    assert_eq!((s1, s3), (1, 3));
+
+    // Multi-frame zero-alloc send_capsule (> 16384 default max_frame_size) splits across DATA frames and reassembles cleanly.
+    let big_payload = vec![0xABu8; 20_000];
+    wire.clear();
+    cli.send_capsule(s3, &Capsule::Datagram { payload: &big_payload }, false, &mut wire).unwrap();
+    let mut pos = 0;
+    let mut frame_count = 0usize;
+    let mut decoded_caps = Vec::new();
+    while pos < wire.len() {
+        let (ev, consumed) = srv.feed_frame(&wire[pos..]).unwrap();
+        pos += consumed;
+        let H2Event::Data { stream_id, data, end_stream } = ev else {
+            panic!("expected Data frame");
+        };
+        assert_eq!(stream_id, s3);
+        frame_count += 1;
+        let chunk = data.to_vec();
+        srv.feed_capsule_data(stream_id, &chunk, end_stream, |e, _| {
+            if let H2Event::Capsule { stream_id: csid, capsule } = e {
+                decoded_caps.push((csid, capsule.capsule_type(), capsule.payload().to_vec()));
+            }
+        })
+        .unwrap();
+    }
+    assert!(frame_count >= 2, "expected multi-frame DATA split, got {frame_count}");
+    assert_eq!(decoded_caps, vec![(s3, CAPSULE_TYPE_DATAGRAM, big_payload)]);
+
+    // Oversized capsule (> default 1 MiB max_capsule_size) on stream 1 resets ONLY stream 1 (H2Error::CapsuleError) while stream 3 stays healthy.
+    let mut oversized_hdr = [0u8; 16];
+    let ohlen = marbhttp_header_secure::capsule::encode_raw_capsule_header(CAPSULE_TYPE_DATAGRAM, 2 * 1024 * 1024, &mut oversized_hdr).unwrap();
+    assert_eq!(srv.feed_capsule_data(s1, &oversized_hdr[..ohlen], false, |_, _| {}), Err(H2Error::CapsuleError));
+    assert_eq!(srv.last_stream_error().map(|ctx| ctx.stream_id), Some(s1));
+    assert!(!srv.is_extended_connect_stream(s1));
+    assert_eq!(srv.capsule_buffered_bytes(), 0);
+    assert!(srv.is_extended_connect_stream(s3));
+
+    // Stream 3 still processes capsules cleanly after stream 1 failed.
+    let mut ok_cap = Vec::new();
+    encode_capsule(&Capsule::Datagram { payload: b"still-alive" }, &mut ok_cap).unwrap();
+    let mut got_s3 = Vec::new();
+    srv.feed_capsule_data(s3, &ok_cap, false, |e, _| {
+        if let H2Event::Capsule { stream_id, capsule } = e {
+            got_s3.push((stream_id, capsule.payload().to_vec()));
+        }
+    })
+    .unwrap();
+    assert_eq!(got_s3, vec![(s3, b"still-alive".to_vec())]);
+
+    // Truncated capsule at end_stream on stream 3 resets ONLY stream 3; connection can still open stream 5.
+    assert_eq!(srv.feed_capsule_data(s3, &ok_cap[..ok_cap.len() - 1], true, |_, _| {}), Err(H2Error::CapsuleError));
+    assert_eq!(srv.last_stream_error().map(|ctx| ctx.stream_id), Some(s3));
+    assert!(!srv.is_extended_connect_stream(s3));
+    let s5 = open_ext(&mut cli, &mut srv, &mut wire, b"/s5");
+    assert_eq!(s5, 5);
+    assert!(srv.is_extended_connect_stream(s5));
+}
+
+#[test]
+fn stream_table_idle_overflow_reclamation_zero_delta_iws_and_conn_footprint() {
+    use marbhttp_h2::encode_settings;
+
+    // 1. Compact inline H2Connection footprint.
+    assert!(core::mem::size_of::<H2Connection>() <= 8192, "H2Connection size {} exceeded 8192-byte budget", core::mem::size_of::<H2Connection>());
+
+    // 2. StreamTable overflow allocation on >16 concurrent streams and automatic reclamation when idle.
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(64));
+    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false).with_max_concurrent_streams(64));
+    assert!(!srv.has_stream_overflow());
+    assert!(!cli.has_stream_overflow());
+
+    let mut wire = Vec::new();
+    let mut sids = Vec::new();
+    for i in 0..24u32 {
+        wire.clear();
+        let path = format!("/item/{i}");
+        let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"pool.test"), (b":path", path.as_bytes())], true, &mut wire).unwrap();
+        srv.feed_frame(&wire).unwrap();
+        sids.push(sid);
+    }
+    assert!(srv.has_stream_overflow(), "expected server overflow after 24 concurrent streams");
+    assert!(cli.has_stream_overflow(), "expected client overflow after 24 concurrent streams");
+
+    // 3. Zero-delta SETTINGS_INITIAL_WINDOW_SIZE (65535 -> 65535) succeeds with active streams and preserves windows.
+    let before_win = cli.stream_send_window(sids[0]).unwrap();
+    let mut zero_delta_settings = Vec::new();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 65_535 }], &mut zero_delta_settings).unwrap();
+    let (ev, _) = cli.feed_frame(&zero_delta_settings).unwrap();
+    assert!(matches!(ev, H2Event::Settings { .. }));
+    assert_eq!(cli.stream_send_window(sids[0]).unwrap(), before_win);
+
+    // Close all 24 streams -> both sides reclaim overflow buffers when active count reaches 0.
+    for sid in sids {
+        wire.clear();
+        srv.send_response(sid, &[(b":status", b"200")], true, &mut wire).unwrap();
+        cli.feed_frame(&wire).unwrap();
+    }
+    assert_eq!(srv.active_stream_count(), 0);
+    assert_eq!(cli.active_stream_count(), 0);
+    assert!(!srv.has_stream_overflow(), "server overflow should be reclaimed when idle");
+    assert!(!cli.has_stream_overflow(), "client overflow should be reclaimed when idle");
+}
+
+#[test]
+fn with_seed_parity_header_map_request_response_head_and_trailer_allowlist() {
+    use marbhttp_h2::{validate_h2_trailers_allowlist, HeaderBlockScratch, HpackDecoder, HpackEncoder, RequestHead, ResponseHead, SecureConfig};
+    use marbhttp_header_secure::KnownHeader;
+
+    // 1. Explicit-seed HPACK encoder & decoder round-trip (no_std HashDoS parity).
+    let mut enc = HpackEncoder::with_seed(4096, 0x1234_5678_9ABC_DEF0);
+    let mut dec = HpackDecoder::with_seed(4096, 0xFEDC_BA98_7654_3210);
+    let mut block = Vec::new();
+    let req_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"seed.test"), (b":path", b"/v1"), (b"x-custom", b"seeded-val")];
+    enc.encode_into(req_hdrs, &mut block);
+    let mut scratch = HeaderBlockScratch::new();
+    dec.decode_into(&block, &mut scratch, 16 * 1024).unwrap();
+    let hmap = scratch.to_header_map().unwrap();
+    assert_eq!(hmap.get(b":method"), None);
+    assert_eq!(hmap.get(b"x-custom"), Some(b"seeded-val".as_slice()));
+    let hmap_seeded = scratch.to_header_map_with_seed(0xCAFE_BABE_1234_5678).unwrap();
+    assert_eq!(hmap_seeded.get(b"x-custom"), Some(b"seeded-val".as_slice()));
+
+    // 2. Explicit-seed H2Connection + send_request_head + send_response_head (103 + 200).
+    let mut srv = H2Connection::with_seed(H2Config::new().with_require_preface(false), 0x1111_2222_3333_4444);
+    let mut cli = H2Connection::new_client_with_seed(H2Config::new().with_require_preface(false), 0x5555_6666_7777_8888);
+    let req_head = RequestHead::new(b"POST", b"/submit").unwrap().header(KnownHeader::Host, b"api.seed.test").unwrap().header(b"x-trace-id".as_slice(), b"trace-42").unwrap();
+    let mut wire = Vec::new();
+    let sid = cli.send_request_head(&req_head, b"https", None, true, &mut wire).unwrap();
+    let (ev, _) = srv.feed_frame(&wire).unwrap();
+    let H2Event::RequestHeaders { stream_id, head, end_stream: true } = ev else {
+        panic!("expected RequestHeaders event");
+    };
+    assert_eq!(stream_id, sid);
+    assert_eq!(head.method(srv.header_scratch()), b"POST".as_slice());
+    assert_eq!(head.authority(srv.header_scratch()), Some(b"api.seed.test".as_slice()));
+    assert_eq!(head.path(srv.header_scratch()), Some(b"/submit".as_slice()));
+    let mut srv_map = marbhttp_h2::HeaderMap::new();
+    srv.header_scratch().populate_header_map(&mut srv_map).unwrap();
+    assert_eq!(srv_map.get(b"x-trace-id"), Some(b"trace-42".as_slice()));
+
+    // Informational 103 Early Hints followed by 200 OK via send_response_head.
+    let hints = ResponseHead::new(103).unwrap().header(b"link".as_slice(), b"</app.css>; rel=preload").unwrap();
+    wire.clear();
+    srv.send_response_head(sid, &hints, false, &mut wire).unwrap();
+    let (ev103, _) = cli.feed_frame(&wire).unwrap();
+    assert!(matches!(ev103, H2Event::InformationalResponse { stream_id, head } if stream_id == sid && head.status == 103));
+
+    let resp = ResponseHead::new(200).unwrap().header(KnownHeader::ContentType, b"application/json").unwrap();
+    wire.clear();
+    srv.send_response_head(sid, &resp, true, &mut wire).unwrap();
+    let (ev200, _) = cli.feed_frame(&wire).unwrap();
+    assert!(matches!(ev200, H2Event::Response { stream_id, head, end_stream: true } if stream_id == sid && head.status == 200));
+
+    // 3. validate_h2_trailers_allowlist: allowed, undeclared, forbidden, and pseudo-header cases.
+    let cfg = SecureConfig::new();
+    let allow: &[&[u8]] = &[b"grpc-status", b"x-checksum"];
+    let decode_block = |enc: &mut HpackEncoder, dec: &mut HpackDecoder, hdrs: &[(&[u8], &[u8])]| {
+        let mut b = Vec::new();
+        enc.encode_into(hdrs, &mut b);
+        let mut sc = HeaderBlockScratch::new();
+        dec.decode_into(&b, &mut sc, 16 * 1024).unwrap();
+        sc
+    };
+    let sc_ok = decode_block(&mut enc, &mut dec, &[(b"grpc-status", b"0"), (b"x-checksum", b"abc")]);
+    assert_eq!(validate_h2_trailers_allowlist(&sc_ok, &cfg, allow), Ok(()));
+    let sc_undeclared = decode_block(&mut enc, &mut dec, &[(b"x-undeclared", b"1")]);
+    assert_eq!(validate_h2_trailers_allowlist(&sc_undeclared, &cfg, allow), Err(H2Error::ForbiddenHeader));
+    let sc_forbidden = decode_block(&mut enc, &mut dec, &[(b"content-length", b"5")]);
+    assert!(validate_h2_trailers_allowlist(&sc_forbidden, &cfg, &[b"content-length"]).is_err());
+    let sc_pseudo = decode_block(&mut enc, &mut dec, &[(b":status", b"200")]);
+    assert!(validate_h2_trailers_allowlist(&sc_pseudo, &cfg, &[b":status"]).is_err());
 }

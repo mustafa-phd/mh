@@ -58,7 +58,7 @@ pub mod uri;
 mod validate;
 
 pub use binary_http::RequestMethod;
-pub use codec::prefixed_int;
+pub use codec::{capsule, prefixed_int, varint};
 #[cfg(feature = "alloc")]
 pub use head::{sanitize_hop_by_hop, RequestHead, ResponseHead};
 #[cfg(feature = "alloc")]

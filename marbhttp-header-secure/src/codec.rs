@@ -100,13 +100,19 @@ compact_items! {
         if prefix_bits == 0 || prefix_bits > 8 { return Err(SinkOverflow); } let (max_1b, ph) = (((1u16 << prefix_bits) - 1) as usize, first_byte_prefix | h_bit_mask);
         if use_huffman && input.len() > 2 && if input.len() <= 124 { let mut buf = [0u8; 144]; try_huff_buf(input, &mut buf, prefix_bits, max_1b, ph, out)? } else { encode_string_prefixed_long_huff(input, prefix_bits, h_bit_mask, first_byte_prefix, out)? } { return Ok(()); }
         let int_len = prefixed_int::encoded_len(input.len() as u64, prefix_bits);
-        if input.len() <= 116 {
-            let mut lit = [0u8; 128];
-            prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, &mut SliceSink::new(&mut lit[..int_len]))?;
-            lit[int_len..int_len + input.len()].copy_from_slice(input);
-            return out.try_extend_from_slice(&lit[..int_len + input.len()]);
+        let total = int_len + input.len();
+        if let Some(dst) = out.try_claim_slice(total) {
+            if int_len == 1 {
+                dst[0] = (first_byte_prefix & !((max_1b) as u8)) | (input.len() as u8);
+            } else {
+                prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, &mut SliceSink::new(&mut dst[..int_len]))?;
+            }
+            if !input.is_empty() {
+                dst[int_len..].copy_from_slice(input);
+            }
+            return Ok(());
         }
-        out.reserve(int_len + input.len()); write_atomic(out, |o| { prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, o)?; o.try_extend_from_slice(input) })?; Ok(()) }
+        out.reserve(total); write_atomic(out, |o| { prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, o)?; o.try_extend_from_slice(input) })?; Ok(()) }
     #[doc = "Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass."] #[cfg(feature = "alloc")] #[inline] pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) { let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out); }
     #[doc = "Splits an RFC 7541/9204 prefixed string from `buf`, returning `(payload, bytes_consumed, is_huffman)`."] #[doc(hidden)] #[inline(always)] pub fn split_prefixed_string(buf: &[u8], prefix_bits: u8, h_bit_mask: u8) -> Result<(&[u8], usize, bool), StringCodecError> {
         bail_if!(prefix_bits == 0 || prefix_bits > 8, StringCodecError::IntegerOverflow); let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
@@ -122,7 +128,7 @@ compact_items! {
         Ok(end) }
     #[doc = "Fast non-cryptographic 64-bit hash over a byte slice for HPACK/QPACK lookup tables."] #[inline(always)] pub const fn fast_hash_slice(s: &[u8]) -> u64 {
         let len = s.len();
-        let w = if len >= 8 { let o = len - 8; u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) ^ u64::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3], s[o + 4], s[o + 5], s[o + 6], s[o + 7]]) }
+        let w = if len >= 8 { let o = len - 8; u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) ^ u64::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3], s[o + 4], s[o + 5], s[o + 6], s[o + 7]]).rotate_left(17) }
             else if len >= 4 { let o = len - 4; (u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u64) ^ ((u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]) as u64) << 32) }
             else if len > 0 { (s[0] as u64) | ((s[len - 1] as u64) << 8) } else { 0 };
         let h = (w ^ (len as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15); h ^ (h >> 32) }
@@ -185,4 +191,205 @@ compact_items! {
         ((flags & 0x0F) as u64).wrapping_mul(0x0000_2000_4000_8001) & 0x0001_0001_0001_0001 }
     #[doc = "Unpacks a 4x16-bit provenance word into [`crate::binary_http::ValidationProvenance`]."] #[doc(hidden)] #[inline(always)] pub const fn unpack_prov16(prov: u64) -> crate::binary_http::ValidationProvenance {
         crate::binary_http::ValidationProvenance { valid_name: prov & 0xffff, valid_value: (prov >> 16) & 0xffff, non_forbidden: (prov >> 32) & 0xffff, valid_pchar: prov >> 48 } }
+}
+
+/// Shared RFC 9000 §16 QUIC variable-length integer (`u64` up to `2^62 - 1`) codec.
+pub mod varint {
+    use crate::{bail_if, compact_items, doc_enum, impl_error_display, pub_consts, ByteSink, SinkOverflow};
+    compact_items! {
+        pub_consts! {
+            "Maximum representable QUIC variable-length integer (`2^62 - 1`)." => MAX_VARINT: u64 = (1u64 << 62) - 1;
+            "Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`)." => MAX_VARINT_1B: u64 = 63;
+            "Maximum value representable in a 2-byte QUIC VarInt (`2^14 - 1 = 16_383`)." => MAX_VARINT_2B: u64 = 16_383;
+            "Maximum value representable in a 4-byte QUIC VarInt (`2^30 - 1 = 1_073_741_823`)." => MAX_VARINT_4B: u64 = 1_073_741_823;
+        }
+        doc_enum! { /// Error returned when encoding or decoding a QUIC variable-length integer.
+            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum VarIntError {
+                Incomplete => "Input ended before the variable-length integer completed.";
+                Overflow => "Integer value exceeded `2^62 - 1`.";
+                NonMinimal => "Variable-length integer did not use minimal-length encoding.";
+                BufferTooSmall => "Destination buffer was too small for the encoded integer.";
+            }
+        }
+        impl_error_display!(VarIntError {
+            Incomplete => "incomplete QUIC variable-length integer",
+            Overflow => "QUIC variable-length integer overflow",
+            NonMinimal => "non-minimal QUIC variable-length integer encoding",
+            BufferTooSmall => "destination buffer too small for QUIC variable-length integer",
+        });
+        impl From<SinkOverflow> for VarIntError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
+        #[doc = "Returns the encoded byte length (`1`, `2`, `4`, or `8`) for `v`, or `None` if `v > MAX_VARINT`."]
+        #[inline(always)] pub const fn varint_len(v: u64) -> Option<usize> {
+            if v > MAX_VARINT { return None; }
+            let tag = (v > MAX_VARINT_1B) as u32 + (v > MAX_VARINT_2B) as u32 + (v > MAX_VARINT_4B) as u32;
+            Some(1usize << tag)
+        }
+        #[doc = "Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`, returning `(value, bytes_consumed)`."]
+        #[inline(always)] pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), VarIntError> {
+            let &first = buf.first().ok_or(VarIntError::Incomplete)?;
+            match first >> 6 {
+                0 => Ok((first as u64, 1)),
+                1 => { let &c = buf.first_chunk::<2>().ok_or(VarIntError::Incomplete)?; Ok(((u16::from_be_bytes(c) & 0x3fff) as u64, 2)) }
+                2 => { let &c = buf.first_chunk::<4>().ok_or(VarIntError::Incomplete)?; Ok(((u32::from_be_bytes(c) & 0x3fff_ffff) as u64, 4)) }
+                _ => { let &c = buf.first_chunk::<8>().ok_or(VarIntError::Incomplete)?; Ok((u64::from_be_bytes(c) & MAX_VARINT, 8)) }
+            }
+        }
+        #[doc = "Decodes a QUIC variable-length integer and verifies that it used the minimal-length encoding."]
+        #[inline] pub fn decode_varint_minimal(buf: &[u8]) -> Result<(u64, usize), VarIntError> {
+            let (val, len) = decode_varint(buf)?;
+            bail_if!(len != varint_len(val).ok_or(VarIntError::Overflow)?, VarIntError::NonMinimal);
+            Ok((val, len))
+        }
+        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`, returning bytes written."]
+        #[inline(always)] pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, VarIntError> {
+            if v <= MAX_VARINT_2B {
+                if v <= MAX_VARINT_1B { *out.first_mut().ok_or(VarIntError::BufferTooSmall)? = v as u8; Ok(1) }
+                else { *out.first_chunk_mut::<2>().ok_or(VarIntError::BufferTooSmall)? = ((v as u16) | 0x4000).to_be_bytes(); Ok(2) }
+            } else if v <= MAX_VARINT_4B { *out.first_chunk_mut::<4>().ok_or(VarIntError::BufferTooSmall)? = ((v as u32) | 0x8000_0000).to_be_bytes(); Ok(4) }
+            else if v <= MAX_VARINT { *out.first_chunk_mut::<8>().ok_or(VarIntError::BufferTooSmall)? = (v | 0xc000_0000_0000_0000).to_be_bytes(); Ok(8) }
+            else { Err(VarIntError::Overflow) }
+        }
+        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`]."]
+        #[inline(always)] pub fn encode_varint_into<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, VarIntError> {
+            if v <= MAX_VARINT_1B { out.try_push(v as u8)?; return Ok(1); }
+            if v > MAX_VARINT { return Err(VarIntError::Overflow); }
+            if v <= MAX_VARINT_2B { out.try_extend_from_slice(&((v as u16) | 0x4000).to_be_bytes())?; Ok(2) }
+            else if v <= MAX_VARINT_4B { out.try_extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes())?; Ok(4) }
+            else { out.try_extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes())?; Ok(8) }
+        }
+    }
+}
+
+/// Shared RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) framing helpers.
+pub mod capsule {
+    use super::varint::{decode_varint, encode_varint, VarIntError};
+    use crate::{bail_if, compact_items, doc_enum, impl_error_display, pub_consts, sink::write_atomic, ByteSink, SinkOverflow};
+    #[cfg(feature = "alloc")]
+    use alloc::vec::Vec;
+    compact_items! {
+        pub_consts! {
+            "RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`)." => CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
+        }
+        doc_enum! { /// Error returned when framing or reassembling an RFC 9297 HTTP Capsule.
+            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CapsuleCodecError {
+                Incomplete => "Input ended before the capsule header or payload completed.";
+                TooLarge => "Capsule payload length exceeded the configured maximum or `usize::MAX`.";
+                VarIntOverflow => "Capsule type or payload length exceeded `2^62 - 1`.";
+                BufferTooSmall => "Destination buffer was too small for the encoded capsule.";
+            }
+        }
+        impl_error_display!(CapsuleCodecError {
+            Incomplete => "incomplete HTTP capsule",
+            TooLarge => "HTTP capsule exceeds configured maximum length",
+            VarIntOverflow => "HTTP capsule varint overflow",
+            BufferTooSmall => "destination buffer too small for HTTP capsule",
+        });
+        impl From<VarIntError> for CapsuleCodecError {
+            #[inline(always)] fn from(e: VarIntError) -> Self {
+                match e { VarIntError::Incomplete => Self::Incomplete, VarIntError::Overflow | VarIntError::NonMinimal => Self::VarIntOverflow, VarIntError::BufferTooSmall => Self::BufferTooSmall }
+            }
+        }
+        impl From<SinkOverflow> for CapsuleCodecError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
+        #[doc = "Decodes a raw RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`, returning `(capsule_type, value, bytes_consumed)`."]
+        #[inline] pub fn decode_raw_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(u64, &[u8], usize), CapsuleCodecError> {
+            let (ty, n1) = decode_varint(buf)?;
+            let (length, n2) = decode_varint(&buf[n1..])?;
+            let plen = usize::try_from(length).map_err(|_| CapsuleCodecError::TooLarge)?;
+            bail_if!(plen > max_capsule_len, CapsuleCodecError::TooLarge);
+            let hdr_len = n1 + n2;
+            let total = hdr_len.checked_add(plen).ok_or(CapsuleCodecError::TooLarge)?;
+            bail_if!(buf.len() < total, CapsuleCodecError::Incomplete);
+            Ok((ty, &buf[hdr_len..total], total))
+        }
+        #[doc = "Encodes an RFC 9297 §3.2 capsule header (`Type` VarInt + `Length` VarInt) into a 16-byte stack buffer, returning header length (`2..=16`)."]
+        #[inline] pub fn encode_raw_capsule_header(capsule_type: u64, payload_len: u64, dst: &mut [u8; 16]) -> Result<usize, CapsuleCodecError> {
+            let n1 = encode_varint(capsule_type, dst)?;
+            let n2 = encode_varint(payload_len, &mut dst[n1..])?;
+            Ok(n1 + n2)
+        }
+        #[doc = "Encodes an RFC 9297 §3.2 capsule header plus optional `prefix` and `payload` slices atomically into any [`ByteSink`]."]
+        #[inline] pub fn encode_raw_capsule_parts<S: ByteSink + ?Sized>(capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut S) -> Result<usize, CapsuleCodecError> {
+            let mut hdr = [0u8; 16];
+            let total_len = (prefix.len() as u64).checked_add(payload.len() as u64).ok_or(CapsuleCodecError::VarIntOverflow)?;
+            let hdr_len = encode_raw_capsule_header(capsule_type, total_len, &mut hdr)?;
+            write_atomic(out, |o| -> Result<(), CapsuleCodecError> {
+                o.try_extend_from_slice(&hdr[..hdr_len])?;
+                if !prefix.is_empty() { o.try_extend_from_slice(prefix)?; }
+                if !payload.is_empty() { o.try_extend_from_slice(payload)?; }
+                Ok(())
+            })
+        }
+        #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reassembler shared by HTTP/2 and HTTP/3."]
+        #[cfg(feature = "alloc")] #[derive(Clone, Debug)] pub struct RawCapsuleReader {
+            max_capsule_len: usize,
+            hdr_buf: [u8; 16],
+            hdr_len: u8,
+            parsed: Option<(u64, usize)>,
+            payload: Vec<u8>,
+        }
+        #[cfg(feature = "alloc")] impl RawCapsuleReader {
+            #[doc = "Creates a new [`RawCapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload."]
+            #[inline] pub const fn new(max_capsule_len: usize) -> Self { Self { max_capsule_len, hdr_buf: [0; 16], hdr_len: 0, parsed: None, payload: Vec::new() } }
+            #[doc = "Returns the configured maximum capsule payload length in bytes."]
+            #[inline] pub const fn max_capsule_len(&self) -> usize { self.max_capsule_len }
+            #[doc = "Updates the maximum capsule payload length in bytes."]
+            #[inline] pub fn set_max_capsule_len(&mut self, max_capsule_len: usize) { self.max_capsule_len = max_capsule_len; }
+            #[doc = "Returns `true` if no partial capsule header or payload bytes are currently buffered."]
+            #[inline] pub const fn is_empty(&self) -> bool { self.hdr_len == 0 && self.parsed.is_none() }
+            #[doc = "Returns the number of partial capsule bytes currently buffered awaiting completion."]
+            #[inline] pub fn buffered_len(&self) -> usize { self.hdr_len as usize + self.payload.len() }
+            #[doc = "Verifies that no truncated trailing capsule bytes remain at stream end."]
+            #[inline] pub const fn finish(&self) -> Result<(), CapsuleCodecError> { if self.is_empty() { Ok(()) } else { Err(CapsuleCodecError::Incomplete) } }
+            #[doc = "Resets all buffered partial capsule state."]
+            #[inline] pub fn clear(&mut self) { (self.hdr_len, self.parsed) = (0, None); self.payload.clear(); }
+            #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete `(capsule_type, payload)` pair."]
+            pub fn feed<E>(&mut self, mut chunk: &[u8], map_err: impl Fn(CapsuleCodecError) -> E, mut on_capsule: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<usize, E> {
+                let mut count = 0usize;
+                while !chunk.is_empty() {
+                    if let Some((ty, plen)) = self.parsed {
+                        if plen > self.max_capsule_len { return Err(map_err(CapsuleCodecError::TooLarge)); }
+                        let take = (plen - self.payload.len()).min(chunk.len());
+                        self.payload.extend_from_slice(&chunk[..take]);
+                        chunk = &chunk[take..];
+                        if self.payload.len() == plen {
+                            self.parsed = None;
+                            let res = on_capsule(ty, &self.payload);
+                            self.payload.clear();
+                            res?;
+                            count += 1;
+                        }
+                        continue;
+                    }
+                    let (ty, length) = if self.hdr_len == 0 {
+                        let Ok((ty, n1)) = decode_varint(chunk) else { self.hdr_buf[..chunk.len()].copy_from_slice(chunk); self.hdr_len = chunk.len() as u8; break; };
+                        let Ok((length, n2)) = decode_varint(&chunk[n1..]) else { self.hdr_buf[..chunk.len()].copy_from_slice(chunk); self.hdr_len = chunk.len() as u8; break; };
+                        chunk = &chunk[n1 + n2..];
+                        (ty, length)
+                    } else {
+                        let (prev, take) = (self.hdr_len as usize, (16 - self.hdr_len as usize).min(chunk.len()));
+                        self.hdr_buf[prev..prev + take].copy_from_slice(&chunk[..take]);
+                        let avail = prev + take;
+                        let Ok((ty, n1)) = decode_varint(&self.hdr_buf[..avail]) else { self.hdr_len = avail as u8; break; };
+                        let Ok((length, n2)) = decode_varint(&self.hdr_buf[n1..avail]) else { self.hdr_len = avail as u8; break; };
+                        chunk = &chunk[n1 + n2 - prev..];
+                        self.hdr_len = 0;
+                        (ty, length)
+                    };
+                    let Ok(plen) = usize::try_from(length) else { return Err(map_err(CapsuleCodecError::TooLarge)); };
+                    if plen > self.max_capsule_len { return Err(map_err(CapsuleCodecError::TooLarge)); }
+                    if chunk.len() >= plen {
+                        on_capsule(ty, &chunk[..plen])?;
+                        count += 1;
+                        chunk = &chunk[plen..];
+                    } else {
+                        self.payload.clear();
+                        self.payload.extend_from_slice(chunk);
+                        self.parsed = Some((ty, plen));
+                        break;
+                    }
+                }
+                Ok(count)
+            }
+        }
+    }
 }

@@ -115,34 +115,16 @@ pub mod error {
 /// RFC 9000 §16 QUIC variable-length integer (`u64` up to `2^62 - 1`) codec.
 pub mod varint {
     compact_items! {
-        use crate::error::H3Error; use marbhttp_header_secure::ByteSink;
-        pub_consts! { "Maximum representable QUIC variable-length integer (`2^62 - 1`)." => MAX_VARINT: u64 = (1u64 << 62) - 1; "Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`)." => MAX_VARINT_1B: u64 = 63; "Maximum value representable in a 2-byte QUIC VarInt (`2^14 - 1 = 16_383`)." => MAX_VARINT_2B: u64 = 16_383; "Maximum value representable in a 4-byte QUIC VarInt (`2^30 - 1 = 1_073_741_823`)." => MAX_VARINT_4B: u64 = 1_073_741_823; "Largest valid client-initiated bidirectional QUIC stream ID (`2^62 - 4`) for RFC 9114 §5.2 Phase-1 `GOAWAY`." => MAX_CLIENT_BIDI_STREAM_ID: u64 = (1u64 << 62) - 4; }
-        #[doc = "Returns the encoded byte length (`1`, `2`, `4`, or `8`) for `v`, or `None` if `v > MAX_VARINT`."] #[inline(always)] pub const fn varint_len(v: u64) -> Option<usize> { if v > MAX_VARINT { return None; } let tag = (v > MAX_VARINT_1B) as u32 + (v > MAX_VARINT_2B) as u32 + (v > MAX_VARINT_4B) as u32; Some(1usize << tag) }
-        #[doc = "Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`, returning `(value, bytes_consumed)`."] #[inline(always)] pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> {
-            let &first = buf.first().ok_or(H3Error::Incomplete)?;
-            match first >> 6 {
-                0 => Ok((first as u64, 1)),
-                1 => { let &c = buf.first_chunk::<2>().ok_or(H3Error::Incomplete)?; Ok(((u16::from_be_bytes(c) & 0x3fff) as u64, 2)) }
-                2 => { let &c = buf.first_chunk::<4>().ok_or(H3Error::Incomplete)?; Ok(((u32::from_be_bytes(c) & 0x3fff_ffff) as u64, 4)) }
-                _ => { let &c = buf.first_chunk::<8>().ok_or(H3Error::Incomplete)?; Ok((u64::from_be_bytes(c) & MAX_VARINT, 8)) }
-            }
+        use crate::error::H3Error; use marbhttp_header_secure::{varint as shared, ByteSink};
+        pub use marbhttp_header_secure::varint::{varint_len, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B};
+        pub_consts! { "Largest valid client-initiated bidirectional QUIC stream ID (`2^62 - 4`) for RFC 9114 §5.2 Phase-1 `GOAWAY`." => MAX_CLIENT_BIDI_STREAM_ID: u64 = (1u64 << 62) - 4; }
+        #[inline(always)] const fn map_varint_err(e: shared::VarIntError) -> H3Error {
+            match e { shared::VarIntError::Incomplete => H3Error::Incomplete, shared::VarIntError::Overflow => H3Error::VarIntOverflow, shared::VarIntError::NonMinimal => H3Error::NonMinimalVarInt, shared::VarIntError::BufferTooSmall => H3Error::BufferTooSmall, _ => H3Error::VarIntOverflow }
         }
-        #[doc = "Decodes a QUIC variable-length integer and verifies that it used the minimal-length encoding."] #[inline] pub fn decode_varint_minimal(buf: &[u8]) -> Result<(u64, usize), H3Error> { let (val, len) = decode_varint(buf)?; bail_if!(len != varint_len(val).ok_or(H3Error::VarIntOverflow)?, H3Error::NonMinimalVarInt); Ok((val, len)) }
-        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`, returning bytes written."] #[inline(always)] pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, H3Error> {
-            if v <= MAX_VARINT_2B {
-                if v <= MAX_VARINT_1B { *out.first_mut().ok_or(H3Error::BufferTooSmall)? = v as u8; Ok(1) }
-                else { *out.first_chunk_mut::<2>().ok_or(H3Error::BufferTooSmall)? = ((v as u16) | 0x4000).to_be_bytes(); Ok(2) }
-            } else if v <= MAX_VARINT_4B { *out.first_chunk_mut::<4>().ok_or(H3Error::BufferTooSmall)? = ((v as u32) | 0x8000_0000).to_be_bytes(); Ok(4) }
-            else if v <= MAX_VARINT { *out.first_chunk_mut::<8>().ok_or(H3Error::BufferTooSmall)? = (v | 0xc000_0000_0000_0000).to_be_bytes(); Ok(8) }
-            else { Err(H3Error::VarIntOverflow) }
-        }
-        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`]."] #[inline(always)] pub fn encode_varint_into<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, H3Error> {
-            if v <= MAX_VARINT_1B { out.try_push(v as u8)?; return Ok(1); }
-            if v > MAX_VARINT { return Err(H3Error::VarIntOverflow); }
-            if v <= MAX_VARINT_2B { out.try_extend_from_slice(&((v as u16) | 0x4000).to_be_bytes())?; Ok(2) }
-            else if v <= MAX_VARINT_4B { out.try_extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes())?; Ok(4) }
-            else { out.try_extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes())?; Ok(8) }
-        }
+        #[doc = "Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`, returning `(value, bytes_consumed)`."] #[inline(always)] pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> { shared::decode_varint(buf).map_err(map_varint_err) }
+        #[doc = "Decodes a QUIC variable-length integer and verifies that it used the minimal-length encoding."] #[inline] pub fn decode_varint_minimal(buf: &[u8]) -> Result<(u64, usize), H3Error> { shared::decode_varint_minimal(buf).map_err(map_varint_err) }
+        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`, returning bytes written."] #[inline(always)] pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, H3Error> { shared::encode_varint(v, out).map_err(map_varint_err) }
+        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`]."] #[inline(always)] pub fn encode_varint_into<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, H3Error> { shared::encode_varint_into(v, out).map_err(map_varint_err) }
         #[doc = "Alias for [`encode_varint_into`] accepting any [`ByteSink`]."] #[inline(always)] pub fn encode_varint_vec<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, H3Error> { encode_varint_into(v, out) }
     }
 }
@@ -260,30 +242,35 @@ pub mod frame {
             #[doc = "Returns `true` if this capsule has an unrecognized type."] #[inline] pub const fn is_unknown(&self) -> bool { matches!(self, Self::Unknown { .. }) }
         }
         #[inline] fn make_capsule(capsule_type: u64, value: &[u8]) -> Result<Capsule<'_>, H3Error> { match capsule_type { CAPSULE_TYPE_DATAGRAM => Ok(Capsule::Datagram { payload: value }), CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION => decode_close_webtransport_session(value).map(|(error_code, message)| Capsule::CloseWebTransportSession { error_code, message }), CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION => { bail_if!(!value.is_empty(), H3Error::FrameError); Ok(Capsule::DrainWebTransportSession) } _ => Ok(Capsule::Unknown { capsule_type, value }) } }
-        #[doc = "Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`."] #[inline] pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> { let (ty, n1) = decode_varint(buf)?; let (length, n2) = decode_varint(&buf[n1..])?; let (value, total) = slice_frame_payload(buf, n1 + n2, length, max_capsule_len)?; Ok((make_capsule(ty, value)?, total)) }
-        #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."] #[inline] pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> { let (ty, prefix, payload) = match *capsule { Capsule::CloseWebTransportSession { error_code, message } => { bail_if!(message.len() > MAX_WEBTRANSPORT_CLOSE_MSG_LEN || core::str::from_utf8(message).is_err(), H3Error::FrameError); (CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION, Some(error_code.to_be_bytes()), message) } _ => (capsule.capsule_type(), None, capsule.payload()) }; let mut hdr = [0u8; 16]; let n1 = encode_varint(ty, &mut hdr)?; let n2 = encode_varint((payload.len() + if prefix.is_some() { 4 } else { 0 }) as u64, &mut hdr[n1..])?; crate::write_atomic(out, |out| { out.try_extend_from_slice(&hdr[..n1 + n2])?; for part in [prefix.as_ref().map_or(&[][..], |c| c.as_slice()), payload] { if !part.is_empty() { out.try_extend_from_slice(part)?; } } Ok(()) }) }
-        #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental `H3Event::Data` slices."] #[derive(Clone, Debug)] pub struct CapsuleReader { max_capsule_len: usize, hdr_buf: [u8; 16], hdr_len: u8, parsed: Option<(u64, usize)>, payload: alloc::vec::Vec<u8> }
+        #[inline(always)] const fn map_capsule_err(e: marbhttp_header_secure::capsule::CapsuleCodecError) -> H3Error {
+            match e {
+                marbhttp_header_secure::capsule::CapsuleCodecError::Incomplete => H3Error::Incomplete,
+                marbhttp_header_secure::capsule::CapsuleCodecError::TooLarge => H3Error::FrameTooLarge,
+                marbhttp_header_secure::capsule::CapsuleCodecError::VarIntOverflow => H3Error::VarIntOverflow,
+                marbhttp_header_secure::capsule::CapsuleCodecError::BufferTooSmall => H3Error::BufferTooSmall,
+                _ => H3Error::FrameError,
+            }
+        }
+        #[doc = "Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`."] #[inline] pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> { let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?; Ok((make_capsule(ty, value)?, total)) }
+        #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."] #[inline] pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> {
+            let (ty, prefix, payload) = match *capsule {
+                Capsule::CloseWebTransportSession { error_code, message } => {
+                    bail_if!(message.len() > MAX_WEBTRANSPORT_CLOSE_MSG_LEN || core::str::from_utf8(message).is_err(), H3Error::FrameError);
+                    (CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION, Some(error_code.to_be_bytes()), message)
+                }
+                _ => (capsule.capsule_type(), None, capsule.payload()),
+            };
+            marbhttp_header_secure::capsule::encode_raw_capsule_parts(ty, prefix.as_ref().map_or(&[][..], |c| c.as_slice()), payload, out).map_err(map_capsule_err)
+        }
+        #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental `H3Event::Data` slices."] #[derive(Clone, Debug)] pub struct CapsuleReader { inner: marbhttp_header_secure::capsule::RawCapsuleReader }
         impl CapsuleReader {
-            #[doc = "Creates a new [`CapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload."] #[inline] pub const fn new(max_capsule_len: usize) -> Self { Self { max_capsule_len, hdr_buf: [0; 16], hdr_len: 0, parsed: None, payload: alloc::vec::Vec::new() } }
-            pub_getters! { "Returns the configured maximum capsule payload length in bytes." => pub const fn max_capsule_len(&self) -> usize { self.max_capsule_len }; "Returns `true` if no partial capsule header or payload bytes are currently buffered." => pub const fn is_empty(&self) -> bool { self.hdr_len == 0 && self.parsed.is_none() }; "Returns the number of partial capsule bytes currently buffered awaiting completion." => pub const fn buffered_len(&self) -> usize { self.hdr_len as usize + self.payload.len() }; "Verifies that no truncated trailing capsule bytes remain at stream end (`fin`)." => pub const fn finish(&self) -> Result<(), H3Error> { if self.is_empty() { Ok(()) } else { Err(H3Error::Incomplete) } }; }
-            #[doc = "Resets all buffered partial capsule state."] #[inline] pub fn clear(&mut self) { self.hdr_len = 0; self.parsed = None; self.payload.clear(); }
-            #[inline] pub(crate) fn set_max_capsule_len(&mut self, max_capsule_len: usize) { self.max_capsule_len = max_capsule_len; }
-            #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete [`Capsule`] and returning the count decoded."] pub fn feed(&mut self, mut chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H3Error> {
-                let mut count = 0usize; while !chunk.is_empty() {
-                    if let Some((ty, plen)) = self.parsed { bail_if!(plen > self.max_capsule_len, H3Error::FrameTooLarge); let take = (plen - self.payload.len()).min(chunk.len()); self.payload.extend_from_slice(&chunk[..take]); chunk = &chunk[take..]; if self.payload.len() == plen { self.parsed = None; let res = make_capsule(ty, &self.payload).map(|c| { on_capsule(c); count += 1; }); self.payload.clear(); res?; } continue; }
-                    let (ty, length) = if self.hdr_len == 0 {
-                        let Ok((ty, n1)) = decode_varint(chunk) else { self.hdr_buf[..chunk.len()].copy_from_slice(chunk); self.hdr_len = chunk.len() as u8; break; };
-                        let Ok((length, n2)) = decode_varint(&chunk[n1..]) else { self.hdr_buf[..chunk.len()].copy_from_slice(chunk); self.hdr_len = chunk.len() as u8; break; };
-                        chunk = &chunk[n1 + n2..]; (ty, length)
-                    } else {
-                        let (prev, take) = (self.hdr_len as usize, (16 - self.hdr_len as usize).min(chunk.len())); self.hdr_buf[prev..prev + take].copy_from_slice(&chunk[..take]); let avail = prev + take;
-                        let Ok((ty, n1)) = decode_varint(&self.hdr_buf[..avail]) else { self.hdr_len = avail as u8; break; };
-                        let Ok((length, n2)) = decode_varint(&self.hdr_buf[n1..avail]) else { self.hdr_len = avail as u8; break; };
-                        chunk = &chunk[n1 + n2 - prev..]; self.hdr_len = 0; (ty, length)
-                    };
-                    let plen = usize::try_from(length).map_err(|_| H3Error::FrameTooLarge)?; bail_if!(plen > self.max_capsule_len, H3Error::FrameTooLarge);
-                    if chunk.len() >= plen { on_capsule(make_capsule(ty, &chunk[..plen])?); count += 1; chunk = &chunk[plen..]; } else { self.payload.clear(); self.payload.extend_from_slice(chunk); self.parsed = Some((ty, plen)); break; }
-                } Ok(count)
+            #[doc = "Creates a new [`CapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload."] #[inline] pub const fn new(max_capsule_len: usize) -> Self { Self { inner: marbhttp_header_secure::capsule::RawCapsuleReader::new(max_capsule_len) } }
+            pub_getters! { "Returns the configured maximum capsule payload length in bytes." => pub const fn max_capsule_len(&self) -> usize { self.inner.max_capsule_len() }; "Returns `true` if no partial capsule header or payload bytes are currently buffered." => pub const fn is_empty(&self) -> bool { self.inner.is_empty() }; "Verifies that no truncated trailing capsule bytes remain at stream end (`fin`)." => pub const fn finish(&self) -> Result<(), H3Error> { if self.inner.is_empty() { Ok(()) } else { Err(H3Error::Incomplete) } }; }
+            #[doc = "Returns the number of partial capsule bytes currently buffered awaiting completion."] #[inline] pub fn buffered_len(&self) -> usize { self.inner.buffered_len() }
+            #[doc = "Resets all buffered partial capsule state."] #[inline] pub fn clear(&mut self) { self.inner.clear(); }
+            #[inline] pub(crate) fn set_max_capsule_len(&mut self, max_capsule_len: usize) { self.inner.set_max_capsule_len(max_capsule_len); }
+            #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete [`Capsule`] and returning the count decoded."] pub fn feed(&mut self, chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H3Error> {
+                self.inner.feed(chunk, map_capsule_err, |ty, payload| { on_capsule(make_capsule(ty, payload)?); Ok(()) })
             }
         }
     }
