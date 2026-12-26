@@ -348,6 +348,7 @@ compact_items! {
         wymix(wymix(a ^ h, b ^ K1) ^ (len as u64).wrapping_mul(K0), K0 ^ seed) }
     #[inline] pub(crate) fn parse_u64_decimal<E: Copy>(b: &[u8], bad_digit: E, overflow: E) -> Result<u64, E> {
         ensure!(!b.is_empty(), bad_digit);
+        if b.len() <= 19 { return parse_cl_le19(b).ok_or(bad_digit); }
         let mut v = 0u64;
         for &c in b {
             let d = c.wrapping_sub(b'0');

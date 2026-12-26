@@ -467,7 +467,6 @@ compact_items! {
         /// RFC 3986 §3.2.1 userinfo (unreserved + `sub-delims` + `:`).
         Userinfo = 16,
     }
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     #[inline(always)] const fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
         let f = crate::CHAR_FLAGS_CONST[b as usize];
         match set {
@@ -477,6 +476,55 @@ compact_items! {
             EncodeSet::PathSegment => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/',
             EncodeSet::Userinfo => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/' && b != b'@',
         }
+    }
+    #[inline(always)] fn bad_unres_16(c: &[u8; 16]) -> [u8; 16] {
+        let h = bad_host(c);
+        let mut r = [0u8; 16];
+        for i in 0..16 { r[i] = h[i].min(c[i] ^ b'_').min(c[i] ^ b'~'); }
+        r
+    }
+    #[inline(always)] fn bad_encode_16(c: &[u8; 16], set: EncodeSet) -> [u8; 16] {
+        match set {
+            EncodeSet::Unreserved => bad_unres_16(c),
+            EncodeSet::Query => bad_pchar(c),
+            EncodeSet::Path => {
+                let mut r = bad_pchar(c);
+                for i in 0..16 { r[i] |= 1u8.saturating_sub(c[i] ^ b'?'); }
+                r
+            }
+            EncodeSet::PathSegment | EncodeSet::Userinfo => {
+                let mut r = bad_pchar(c);
+                for i in 0..16 { r[i] |= 1u8.saturating_sub(c[i] ^ b'?') | 1u8.saturating_sub(c[i] ^ b'/'); }
+                r
+            }
+        }
+    }
+    #[cold] #[inline(never)] fn find_first_encode_unsafe_from(input: &[u8], set: EncodeSet, mut i: usize) -> Option<usize> {
+        while i < input.len() {
+            if !is_encode_safe(input[i], set) { return Some(i); }
+            i += 1;
+        }
+        None
+    }
+    #[inline(always)] fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
+        let len = input.len();
+        if len >= 16 {
+            let ((chunks, rem), mut i) = (input.as_chunks::<16>(), 0usize);
+            for c in chunks {
+                if crate::is_nonzero16(bad_encode_16(c, set)) { return find_first_encode_unsafe_from(input, set, i); }
+                i += 16;
+            }
+            if !rem.is_empty() && crate::is_nonzero16(bad_encode_16(chunk16(input, len - 16), set)) {
+                return find_first_encode_unsafe_from(input, set, i);
+            }
+            return None;
+        }
+        let mut i = 0usize;
+        while i < len {
+            if !is_encode_safe(input[i], set) { return Some(i); }
+            i += 1;
+        }
+        None
     }
     #[doc = "Returns the exact byte length produced by [`percent_encode`] for `input` under `set`."]
     #[inline] pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
@@ -496,7 +544,7 @@ compact_items! {
                 if !is_encode_safe(input[i], set) {
                     if i > run { o.try_extend_from_slice(&input[run..i])?; }
                     let b = input[i];
-                    o.try_extend_from_slice(&[b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0x0f) as usize]])?;
+                    o.try_extend_from_slice(&[b'%', _swar::HEX_UPPER[(b >> 4) as usize], _swar::HEX_UPPER[(b & 0x0f) as usize]])?;
                     i += 1;
                     run = i;
                 } else { i += 1; }
@@ -507,14 +555,10 @@ compact_items! {
     }
     #[doc = "Percent-encodes `input` (RFC 3986 §2.1) using `set`, returning [`Decoded::Borrowed`] zero-copy when all bytes are already safe."]
     #[inline] pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet, out: &mut S) -> Result<Decoded<'a>, SinkOverflow> {
-        let mut i = 0usize;
-        while i < input.len() {
-            if !is_encode_safe(input[i], set) {
-                return Ok(Decoded::Written(percent_encode_slow(input, set, i, out)?));
-            }
-            i += 1;
+        match find_first_encode_unsafe(input, set) {
+            None => Ok(Decoded::Borrowed(input)),
+            Some(i) => Ok(Decoded::Written(percent_encode_slow(input, set, i, out)?)),
         }
-        Ok(Decoded::Borrowed(input))
     }
     #[doc = "Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe."]
     #[inline] pub fn percent_encode_slice<'a>(input: &'a [u8], set: EncodeSet, buf: &'a mut [u8]) -> Result<&'a [u8], SinkOverflow> {
@@ -523,34 +567,64 @@ compact_items! {
     }
     #[doc = "Percent-encodes `input`, returning [`Cow::Borrowed`] zero-copy when all bytes are safe or [`Cow::Owned`] when encoded."]
     #[cfg(feature = "alloc")] #[inline] pub fn percent_encode_cow(input: &[u8], set: EncodeSet) -> Cow<'_, [u8]> {
-        let mut i = 0usize;
-        while i < input.len() {
-            if !is_encode_safe(input[i], set) {
+        match find_first_encode_unsafe(input, set) {
+            None => Cow::Borrowed(input),
+            Some(i) => {
                 let mut out = Vec::with_capacity(input.len().saturating_add(16));
                 let _ = percent_encode_slow(input, set, i, &mut out);
-                return Cow::Owned(out);
+                Cow::Owned(out)
             }
-            i += 1;
         }
-        Cow::Borrowed(input)
+    }
+    #[inline(always)] fn bad_form_16(c: &[u8; 16]) -> [u8; 16] {
+        let mut r = [0u8; 16];
+        for i in 0..16 { let b = c[i]; r[i] = 1u8.saturating_sub(b) | 1u8.saturating_sub(b ^ b'%') | 1u8.saturating_sub(b ^ b'+'); }
+        r
+    }
+    #[cold] #[inline(never)] fn form_dirty_at_chunk(c: &[u8; 16], off: usize) -> Result<usize, UriNormalizeError> {
+        let m = byte_mask_16(c, 0) | byte_mask_16(c, b'%') | byte_mask_16(c, b'+');
+        let rel = m.trailing_zeros() as usize;
+        bail_if!(c[rel] == 0, UriNormalizeError::EmbeddedNul);
+        Ok(off + rel)
     }
     #[inline(always)] fn scan_form_dirty_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
-        let (mut i, len) = (0usize, input.len());
-        while i + 8 <= len {
-            let w = read_le_u64(input, i);
-            let m = _swar::word_has_mask(w, 0) | _swar::word_has_mask(w, b'%') | _swar::word_has_mask(w, b'+');
-            if m != 0 {
-                let idx = i + (m.trailing_zeros() >> 3) as usize;
+        let len = input.len();
+        if len >= 16 {
+            let ((chunks, rem), mut i) = (input.as_chunks::<16>(), 0usize);
+            for c in chunks {
+                if crate::is_nonzero16(bad_form_16(c)) { return form_dirty_at_chunk(c, i).map(Some); }
+                i += 16;
+            }
+            if !rem.is_empty() {
+                let tail = len - 16;
+                let c = chunk16(input, tail);
+                if crate::is_nonzero16(bad_form_16(c)) { return form_dirty_at_chunk(c, tail).map(Some); }
+            }
+            return Ok(None);
+        }
+        if len >= 8 {
+            let w0 = read_le_u64(input, 0);
+            let m0 = _swar::word_has_mask(w0, 0) | _swar::word_has_mask(w0, b'%') | _swar::word_has_mask(w0, b'+');
+            if m0 != 0 {
+                let idx = (m0.trailing_zeros() >> 3) as usize;
                 bail_if!(input[idx] == 0, UriNormalizeError::EmbeddedNul);
                 return Ok(Some(idx));
             }
-            i += 8;
+            if len > 8 {
+                let off = len - 8;
+                let w1 = read_le_u64(input, off);
+                let m1 = _swar::word_has_mask(w1, 0) | _swar::word_has_mask(w1, b'%') | _swar::word_has_mask(w1, b'+');
+                if m1 != 0 {
+                    let idx = off + (m1.trailing_zeros() >> 3) as usize;
+                    bail_if!(input[idx] == 0, UriNormalizeError::EmbeddedNul);
+                    return Ok(Some(idx));
+                }
+            }
+            return Ok(None);
         }
-        while i < len {
-            let b = input[i];
+        for (i, &b) in input.iter().enumerate() {
             bail_if!(b == 0, UriNormalizeError::EmbeddedNul);
             if b == b'%' || b == b'+' { return Ok(Some(i)); }
-            i += 1;
         }
         Ok(None)
     }

@@ -50,7 +50,7 @@ compact_items! {
         Ok(Node { id, port }) }
     #[inline] fn parse_node(s: &[u8]) -> Result<Node<'_>, ForwardedError> {
         ensure!(!s.is_empty(), ForwardedError::InvalidNode); if s[0] == b'[' {
-            let close = s.iter().position(|&b| b == b']').ok_or(ForwardedError::InvalidNode)?; let ip = &s[1..close]; ensure!(uri::is_bare_ipv6(ip), ForwardedError::InvalidNode); let rest = &s[close + 1..];
+            let close = _swar::find_byte_swar(s, b']').ok_or(ForwardedError::InvalidNode)?; let ip = &s[1..close]; ensure!(uri::is_bare_ipv6(ip), ForwardedError::InvalidNode); let rest = &s[close + 1..];
             return Ok(Node { id: NodeId::Ipv6(ip), port: if rest.is_empty() { None } else { ensure!(rest[0] == b':', ForwardedError::InvalidNode); Some(parse_node_port(&rest[1..])?) } });
         }
         if s[0].is_ascii_digit() && uri::_fast_canonical_ipv4(s) { return Ok(Node { id: NodeId::Ipv4(s), port: None }); } parse_node_ipv4_slow(s) }
@@ -79,7 +79,7 @@ compact_items! {
             let mut wrote = false; let mut sep = |s: &mut S| -> Result<(), ForwardedError> { if wrote { s.try_push(b';')?; } wrote = true; Ok(()) };
             if let Some(node) = self.by { sep(s)?; s.try_extend_from_slice(b"by=")?; encode_node(node, s)?; }
             if let Some(node) = self.for_node { sep(s)?; s.try_extend_from_slice(b"for=")?; encode_node(node, s)?; }
-            if let Some(host) = self.host { ensure!(is_valid_host(host), ForwardedError::InvalidHost); sep(s)?; s.try_extend_from_slice(b"host=")?; encode_param_val(host, s)?; }
+            if let Some(host) = self.host { ensure!(is_valid_host(host), ForwardedError::InvalidHost); sep(s)?; s.try_extend_from_slice(b"host=")?; if is_tchar(host) { s.try_extend_from_slice(host)?; } else { s.try_push(b'"')?; s.try_extend_from_slice(host)?; s.try_push(b'"')?; } }
             if let Some(proto) = self.proto { ensure!(uri::scheme_valid(proto), ForwardedError::InvalidProto); sep(s)?; s.try_extend_from_slice(b"proto=")?; s.try_extend_from_slice(proto)?; }
             for (idx, &(k, v)) in self.extensions().iter().enumerate() {
                 ensure!(is_tchar(k), ForwardedError::InvalidSyntax); sep(s)?; s.try_extend_from_slice(k)?; s.try_push(b'=')?;
@@ -161,15 +161,17 @@ compact_items! {
         if i == s.len() { Ok((hop, None)) } else if allow_comma && s[i] == b',' { Ok((hop, Some(&s[i + 1..]))) } else { Err(ForwardedError::InvalidVia) } }
     impl<'a> ViaHop<'a> {
         #[doc = "Parses a single RFC 9110 §7.6.3 `Via` hop (`[proto/]version received-by [comment]`)."] #[inline] pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> { parse_via_step(raw, false).map(|(hop, _)| hop) }
+        #[inline] fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), ForwardedError> {
+            if let Some(pn) = self.protocol_name { ensure!(is_tchar(pn), ForwardedError::InvalidVia); s.try_extend_from_slice(pn)?; s.try_push(b'/')?; }
+            ensure!(is_tchar(self.protocol_version), ForwardedError::InvalidVia); s.try_extend_from_slice(self.protocol_version)?; s.try_push(b' ')?;
+            ensure!(is_tchar(self.received_by) || is_valid_host(self.received_by), ForwardedError::InvalidVia); s.try_extend_from_slice(self.received_by)?;
+            if let Some(c) = self.comment { ensure!(scan_comment(c, 0)? == c.len(), ForwardedError::InvalidVia); s.try_push(b' ')?; s.try_extend_from_slice(c)?; }
+            Ok(()) }
         #[doc = "Transactionally encodes this [`ViaHop`] into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
             if out.is_unbounded() { out.reserve(self.protocol_name.map_or(0, |p| p.len() + 1) + self.protocol_version.len() + 1 + self.received_by.len() + self.comment.map_or(0, |c| c.len() + 1)); }
-            write_atomic(out, |s| {
-                if let Some(pn) = self.protocol_name { ensure!(is_tchar(pn), ForwardedError::InvalidVia); s.try_extend_from_slice(pn)?; s.try_push(b'/')?; }
-                ensure!(is_tchar(self.protocol_version), ForwardedError::InvalidVia); s.try_extend_from_slice(self.protocol_version)?; s.try_push(b' ')?;
-                ensure!(is_tchar(self.received_by) || is_valid_host(self.received_by), ForwardedError::InvalidVia); s.try_extend_from_slice(self.received_by)?;
-                if let Some(c) = self.comment { ensure!(scan_comment(c, 0)? == c.len(), ForwardedError::InvalidVia); s.try_push(b' ')?; s.try_extend_from_slice(c)?; } Ok(()) }) } }
+            write_atomic(out, |s| self.encode_into(s)) } }
     impl<'a> Iterator for ViaIter<'a> { type Item = Result<ViaHop<'a>, ForwardedError>; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(Some(ForwardedError::Empty), |r| parse_via_step(r, true)) } }
     impl core::iter::FusedIterator for ViaIter<'_> {}
     #[doc = "Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]."] #[inline] pub const fn parse_via(input: &[u8]) -> ViaIter<'_> { ViaIter(StreamCursor::new(input)) }
-    #[doc = "Transactionally formats or appends a [`ViaHop`] onto an optional existing `Via` value."] #[inline] pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> { append_with_existing(existing, out, |r| parse_via_step(r, true).map(|(_, nx)| nx), |s| { hop.encode(s)?; Ok(()) }) }
+    #[doc = "Transactionally formats or appends a [`ViaHop`] onto an optional existing `Via` value."] #[inline] pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> { append_with_existing(existing, out, |r| parse_via_step(r, true).map(|(_, nx)| nx), |s| hop.encode_into(s)) }
 }

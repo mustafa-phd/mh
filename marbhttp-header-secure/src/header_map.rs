@@ -41,6 +41,18 @@ compact_items! {
     #[derive(Clone, Copy, Debug)] enum EntryLoc { Known(KnownHeader), Custom(usize) }
     #[derive(Clone, Copy, Debug)] enum VacantLoc { Known(KnownHeader), Custom(u64, Option<usize>) }
     #[derive(Clone, Copy)] struct ExtendSnap { buf_len: usize, entries_len: usize, order: IntrusiveList<u32>, free_head: u32, len: usize, wire_bytes: usize, may_have_underscore: bool, contiguous: bool, sec_mask: u8, max_name_len: u32, max_val_len: u32 }
+    struct AppendOnlyVecSink<'a> { buf: &'a mut Vec<u8>, base: usize }
+    impl crate::ByteSink for AppendOnlyVecSink<'_> {
+        #[inline(always)] fn try_push(&mut self, byte: u8) -> Result<(), crate::SinkOverflow> { self.buf.push(byte); Ok(()) }
+        #[inline(always)] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), crate::SinkOverflow> { self.buf.extend_from_slice(bytes); Ok(()) }
+        #[inline(always)] fn try_extend_zeros(&mut self, count: usize) -> Result<(), crate::SinkOverflow> { self.buf.resize(self.buf.len() + count, 0); Ok(()) }
+        #[inline(always)] fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> { let s = self.buf.len(); let e = s.checked_add(len)?; self.buf.try_reserve(len).ok()?; self.buf.resize(e, 0); Some(&mut self.buf[s..e]) }
+        #[inline(always)] fn claim_is_zero_fill(&self) -> bool { true }
+        #[inline(always)] fn reserve(&mut self, additional: usize) { self.buf.reserve(additional); }
+        #[inline(always)] fn is_unbounded(&self) -> bool { true }
+        #[inline(always)] fn len(&self) -> usize { self.buf.len() - self.base }
+        #[inline(always)] fn truncate(&mut self, len: usize) { self.buf.truncate(self.base.saturating_add(len)); }
+    }
     #[cold] #[inline(never)] fn grow_custom(table: &mut KeyTable, chains: &mut Vec<(u32, u32)>) {
         let mut next_chains = vec![(SLOT_NONE, SLOT_NONE); (table.keys.len() * 2).max(16)];
         table.rehash_keys(|old_i, new_i| next_chains[new_i] = chains[old_i]); *chains = next_chains; }
@@ -74,11 +86,8 @@ compact_items! {
         #[inline(always)] fn known_head(&self, idx: usize) -> u32 { if self.known_has(idx) { self.known.as_ref().map_or(SLOT_NONE, |k| k[idx].0) } else { SLOT_NONE } }
         #[inline(always)] fn ensure_known(&mut self) -> &mut [(u32, u32); KnownHeader::COUNT] { self.known.get_or_insert_with(|| Box::new([(SLOT_NONE, SLOT_NONE); KnownHeader::COUNT])) }
         #[inline] fn clear_tables(&mut self) {
-            if let Some(ref mut k) = self.known {
-                for word_idx in 0..2 { let mut m = self.known_mask[word_idx]; while m != 0 { let b = m.trailing_zeros() as usize; k[(word_idx << 6) | b] = (SLOT_NONE, SLOT_NONE); m &= m - 1; } }
-            }
             self.known_mask = [0; 2];
-            if self.custom_table.len > 0 { self.custom_table.keys.fill(INTMAP_EMPTY); self.custom_chains.fill((SLOT_NONE, SLOT_NONE)); self.custom_table.len = 0; } }
+            if self.custom_table.len > 0 { self.custom_table.keys.fill(INTMAP_EMPTY); self.custom_table.len = 0; } }
         #[inline(always)] fn register_known(&mut self, ki: usize, sec_mask: &mut u8) -> (EntryLoc, bool) {
             if ki < 7 { *sec_mask |= 1u8 << ki; }
             let ex = self.known_has(ki); self.known_set(ki); (EntryLoc::Known(KnownHeader::ALL[ki]), ex) }
@@ -124,23 +133,22 @@ compact_items! {
             if headers.is_empty() { return Ok(()); }
             if self.len == 0 {
                 ensure!(headers.len() < SLOT_NONE as usize, SecureError::TooLarge);
-                let mut total_bytes = 0usize;
+                let (mut total_bytes, mut max_n, mut max_v) = (0u64, 0u32, 0u32);
                 for h in headers {
-                    total_bytes = total_bytes.checked_add(h.name.len as usize).and_then(|s| s.checked_add(h.value.len as usize)).ok_or(SecureError::TooLarge)?;
+                    total_bytes += h.name.len as u64 + h.value.len as u64;
+                    if h.name.len > max_n { max_n = h.name.len; }
+                    if h.value.len > max_v { max_v = h.value.len; }
                 }
-                ensure!(total_bytes <= u32::MAX as usize, SecureError::TooLarge);
-                self.buf.reserve(total_bytes);
+                ensure!(total_bytes <= u32::MAX as u64, SecureError::TooLarge);
+                self.buf.reserve(total_bytes as usize);
                 self.entries.reserve(headers.len());
-                let (mut max_n, mut max_v, mut wire, mut has_us, mut sec_mask) = (0u32, 0u32, 0usize, false, 0u8);
+                let (mut has_us, mut sec_mask) = (false, 0u8);
                 let res: Result<(), SecureError> = headers.iter().try_for_each(|h| {
                     let (n, v, known, us) = Self::validate_hdr_span(buf, h)?;
                     has_us |= us;
                     let noff = self.buf.len() as u32; self.buf.extend_from_slice(n);
                     let voff = self.buf.len() as u32; self.buf.extend_from_slice(v);
                     let (nl, vl) = (n.len() as u32, v.len() as u32);
-                    if nl > max_n { max_n = nl; }
-                    if vl > max_v { max_v = vl; }
-                    wire += n.len() + v.len() + 4;
                     let (loc, existed, known_id) = if let Some(kh) = known {
                         let ki = kh.index(); let (l, ex) = self.register_known(ki, &mut sec_mask); (l, ex, ki as u8)
                     } else {
@@ -152,6 +160,7 @@ compact_items! {
                     Ok(())
                 });
                 if res.is_err() { self.clear(); return res; }
+                let wire = total_bytes as usize + headers.len() * 4;
                 self.order = IntrusiveList::from_raw(0, (headers.len() - 1) as u32);
                 (self.wire_bytes, self.may_have_underscore, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) = (wire, has_us, true, sec_mask, max_n, max_v);
                 return Ok(());
@@ -187,7 +196,7 @@ compact_items! {
             if self.custom_table.len == 0 { return None; }
             self.custom_table.find_by(hash_name_ci(name, self.custom_table.seed), |slot| eq_ascii_ci_fast(self.entries[self.custom_chains[slot].0 as usize].name.as_slice(&self.buf), name)) }
         #[inline(always)] fn head_for<K: HeaderKey>(&self, key: K) -> u32 { if let Some(kh) = key.known() { self.known_head(kh.index()) } else { self.find_custom_slot(key.as_bytes()).map_or(SLOT_NONE, |s| self.custom_chains[s].0) } }
-        #[doc = "Returns `true` if at least one entry exists for `key` (ASCII case-insensitive)."] #[inline] pub fn contains_key<K: HeaderKey>(&self, key: K) -> bool { self.head_for(key) != SLOT_NONE }
+        #[doc = "Returns `true` if at least one entry exists for `key` (ASCII case-insensitive)."] #[inline] pub fn contains_key<K: HeaderKey>(&self, key: K) -> bool { if let Some(kh) = key.known() { self.known_has(kh.index()) } else { self.find_custom_slot(key.as_bytes()).is_some() } }
         #[doc = "Returns the first value associated with `key` in insertion order, if present."] #[inline] pub fn get<K: HeaderKey>(&self, key: K) -> Option<&[u8]> { let head = self.head_for(key); (head != SLOT_NONE).then(|| self.entries[head as usize].value.as_slice(&self.buf)) }
         #[doc = "Returns an iterator over all values associated with `key` in insertion order."] #[inline] pub fn get_all<K: HeaderKey>(&self, key: K) -> HeaderMapValues<'_> { HeaderMapValues { map: self, cur: self.head_for(key) } }
         #[doc = "Returns an iterator over all `(name, value)` pairs in insertion order, preserving original name casing."] #[inline] pub fn iter(&self) -> HeaderMapIter<'_> { HeaderMapIter { map: self, cur: self.order.head().unwrap_or(ORDER_NONE), rem: self.len } }
@@ -195,7 +204,7 @@ compact_items! {
         #[doc = "Returns an iterator over all header values in insertion order."] #[inline] pub fn values(&self) -> HeaderMapAllValues<'_> { HeaderMapAllValues { map: self, cur: self.order.head().unwrap_or(ORDER_NONE), rem: self.len } }
         #[doc = "Gets the given key's corresponding entry in the map for in-place manipulation."] #[inline] pub fn entry<K: HeaderKey>(&mut self, key: K) -> Entry<'_, K> {
             if let Some(kh) = key.known() {
-                if self.known_head(kh.index()) != SLOT_NONE { return Entry::Occupied(OccupiedEntry { map: self, loc: EntryLoc::Known(kh) }); }
+                if self.known_has(kh.index()) { return Entry::Occupied(OccupiedEntry { map: self, loc: EntryLoc::Known(kh) }); }
                 return Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Known(kh) });
             }
             let name = key.as_bytes();
@@ -216,14 +225,16 @@ compact_items! {
                 let e = self.entries[cur as usize]; self.order.unlink_links(e.order, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order));
                 (self.entries[cur as usize].order, self.entries[cur as usize].next_same) = (IntrusiveLink::EMPTY, self.free_head);
                 self.wire_bytes -= e.name.len as usize + e.value.len as usize + 4; (self.free_head, self.len, cur) = (cur, self.len - 1, e.next_same()); } }
-        #[inline] fn alloc_slot(&mut self, name_span: Span, value: &[u8], is_head: bool, known_id: u8) -> u32 {
-            let (voff, vlen) = (self.buf.len() as u32, value.len() as u32); self.buf.extend_from_slice(value); let value_span = Span { off: voff, len: vlen };
+        #[inline] fn alloc_slot_spans(&mut self, name_span: Span, value_span: Span, is_head: bool, known_id: u8) -> u32 {
             if name_span.len > self.max_name_len { self.max_name_len = name_span.len; }
-            if vlen > self.max_val_len { self.max_val_len = vlen; }
+            if value_span.len > self.max_val_len { self.max_val_len = value_span.len; }
             let next_same = Slot::pack_next(SLOT_NONE, is_head, known_id);
             let idx = if self.free_head != SLOT_NONE { let i = self.free_head; self.free_head = self.entries[i as usize].next_same(); let link = self.order.link_tail(i, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order)); self.entries[i as usize] = Slot { name: name_span, value: value_span, order: link, next_same }; i }
             else { let i = self.entries.len() as u32; let link = self.order.link_tail(i, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order)); self.entries.push(Slot { name: name_span, value: value_span, order: link, next_same }); i };
-            self.len += 1; self.wire_bytes += name_span.len as usize + value.len() + 4; idx }
+            self.len += 1; self.wire_bytes += name_span.len as usize + value_span.len as usize + 4; idx }
+        #[inline] fn alloc_slot(&mut self, name_span: Span, value: &[u8], is_head: bool, known_id: u8) -> u32 {
+            let (voff, vlen) = (self.buf.len() as u32, value.len() as u32); self.buf.extend_from_slice(value);
+            self.alloc_slot_spans(name_span, Span { off: voff, len: vlen }, is_head, known_id) }
         #[inline] fn alloc_entry(&mut self, name: &[u8], value: &[u8], is_head: bool, known_id: u8) -> u32 { self.buf.reserve(name.len() + value.len()); let noff = self.buf.len() as u32; self.buf.extend_from_slice(name); self.alloc_slot(Span { off: noff, len: name.len() as u32 }, value, is_head, known_id) }
         #[inline] fn chain_mut(&mut self, loc: EntryLoc) -> &mut (u32, u32) { match loc { EntryLoc::Known(kh) => &mut self.ensure_known()[kh.index()], EntryLoc::Custom(s) => &mut self.custom_chains[s] } }
         #[inline] fn link_into_chain(&mut self, loc: EntryLoc, idx: u32, tail: u32, replace: bool) { if replace { *self.chain_mut(loc) = (idx, idx); } else { self.entries[tail as usize].set_next_same(idx); self.chain_mut(loc).1 = idx; } }
@@ -291,24 +302,71 @@ compact_items! {
         #[inline] pub fn typed_try_get<'a, H: crate::TypedHeader<'a>>(&'a self) -> Result<Option<H>, H::DecodeError> { self.typed_get().transpose() }
         #[doc = "Returns an iterator decoding all values for [`crate::TypedHeader`] `H` in insertion order."]
         #[inline] pub fn typed_get_all<'a, H: crate::TypedHeader<'a> + 'a>(&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a { self.get_all(H::NAME).map(H::decode) }
+        #[inline] fn mutate_typed<'a, H: crate::TypedHeader<'a>>(&mut self, value: &H, replace: bool) -> Result<bool, crate::TypedInsertError<H::EncodeError>> {
+            let (known, raw_name) = (H::NAME.known(), H::NAME.as_bytes());
+            let mut has_us = false;
+            if known.is_none() {
+                ensure!(!raw_name.is_empty(), crate::TypedInsertError::Header(SecureError::MalformedHeaderName));
+                has_us = tchar_name_valid_no_us(raw_name).map_err(crate::TypedInsertError::Header)?;
+            }
+            let buf_start = self.buf.len();
+            self.buf.extend_from_slice(raw_name);
+            let val_start = self.buf.len();
+            if let Err(e) = value.encode(&mut AppendOnlyVecSink { buf: &mut self.buf, base: val_start }) {
+                self.buf.truncate(buf_start);
+                return Err(crate::TypedInsertError::Encode(e));
+            }
+            if !value_control_free(&self.buf[val_start..]) {
+                self.buf.truncate(buf_start);
+                return Err(crate::TypedInsertError::Header(SecureError::MalformedHeaderValue));
+            }
+            if self.buf.len() > u32::MAX as usize {
+                let tail = self.buf.split_off(val_start);
+                self.buf.truncate(buf_start);
+                self.compact();
+                ensure!(self.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(tail.len())).is_some_and(|n| n <= u32::MAX as usize), crate::TypedInsertError::Header(SecureError::TooLarge));
+                ensure!(self.free_head != SLOT_NONE || self.entries.len() < SLOT_NONE as usize, crate::TypedInsertError::Header(SecureError::TooLarge));
+                self.may_have_underscore |= has_us;
+                let (existed, _) = self.push_validated(known, raw_name, &tail, replace);
+                if replace && existed { self.maybe_compact(); }
+                return Ok(existed);
+            }
+            if self.free_head == SLOT_NONE && self.entries.len() >= SLOT_NONE as usize {
+                self.buf.truncate(buf_start);
+                return Err(crate::TypedInsertError::Header(SecureError::TooLarge));
+            }
+            self.may_have_underscore |= has_us;
+            let name_span = Span { off: buf_start as u32, len: raw_name.len() as u32 };
+            let value_span = Span { off: val_start as u32, len: (self.buf.len() - val_start) as u32 };
+            let (loc, existed, known_id) = if let Some(kh) = known {
+                let ki = kh.index(); let mut sm = self.sec_mask; let (l, ex) = self.register_known(ki, &mut sm); self.sec_mask = sm; (l, ex, ki as u8)
+            } else {
+                let (slot, ex) = insert_custom_key(&mut self.custom_table, &mut self.custom_chains, raw_name, &self.entries, &self.buf);
+                (EntryLoc::Custom(slot), ex, KNOWN_NONE)
+            };
+            let (head, tail) = *self.chain_mut(loc);
+            if replace && existed { self.unlink_chain(head); }
+            let is_head = replace || !existed;
+            let idx = self.alloc_slot_spans(name_span, value_span, is_head, known_id);
+            self.link_into_chain(loc, idx, tail, is_head);
+            if replace && existed { self.maybe_compact(); }
+            Ok(existed)
+        }
         #[doc = "Encodes `value` and inserts it under `H::NAME`, replacing any existing values."]
         #[inline] pub fn typed_insert<'a, H: crate::TypedHeader<'a>>(&mut self, value: &H) -> Result<bool, crate::TypedInsertError<H::EncodeError>> {
-            let mut buf = Vec::new();
-            value.encode(&mut buf).map_err(crate::TypedInsertError::Encode)?;
-            self.insert(H::NAME, &buf).map_err(crate::TypedInsertError::Header)
+            self.mutate_typed(value, true)
         }
         #[doc = "Encodes `value` and appends it under `H::NAME` without removing existing values."]
         #[inline] pub fn typed_append<'a, H: crate::TypedHeader<'a>>(&mut self, value: &H) -> Result<(), crate::TypedInsertError<H::EncodeError>> {
-            let mut buf = Vec::new();
-            value.encode(&mut buf).map_err(crate::TypedInsertError::Encode)?;
-            self.append(H::NAME, &buf).map_err(crate::TypedInsertError::Header)
+            self.mutate_typed(value, false)?;
+            Ok(())
         }
         #[inline] fn remove_loc_inner<const COMPACT: bool>(&mut self, loc: EntryLoc) -> bool {
             let head = match loc {
                 EntryLoc::Known(kh) => {
                     let ki = kh.index(); if !self.known_has(ki) { return false; }
                     self.known_clear(ki); if ki < 7 { self.sec_mask &= !(1u8 << ki); }
-                    self.known.as_mut().map_or(SLOT_NONE, |k| core::mem::replace(&mut k[ki], (SLOT_NONE, SLOT_NONE)).0)
+                    self.known.as_ref().map_or(SLOT_NONE, |k| k[ki].0)
                 }
                 EntryLoc::Custom(slot) => { let (head, chains) = (self.custom_chains[slot].0, &mut self.custom_chains); self.custom_table.delete_at(slot, |dst, src| chains[dst] = chains[src]); head }
             };

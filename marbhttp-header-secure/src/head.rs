@@ -146,31 +146,34 @@ compact_items! {
         for &(s, e) in &spill_spans { removed |= headers.remove_custom_no_compact(&spill_buf[s..e]); }
         removed
     }
-    const HOP_BY_HOP_KNOWN_MASK: [u64; 2] = {
+    const HOP_BY_HOP_KNOWN_MASK: u64 = {
         let headers = [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te];
-        let (mut mask, mut i) = ([0u64; 2], 0usize);
-        while i < headers.len() { let idx = headers[i].index(); mask[idx >> 6] |= 1u64 << (idx & 63); i += 1; }
+        let (mut mask, mut i) = (0u64, 0usize);
+        while i < headers.len() { let idx = headers[i].index(); assert!(idx < 64); mask |= 1u64 << idx; i += 1; }
         mask
     };
+    const CONN_BIT: u64 = 1u64 << KnownHeader::Connection.index();
     #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.\n\nRemoves `Connection` plus non-protected field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection` tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`)."]
     pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
-        let km = headers.known_mask();
-        let hop_hit = (km[0] & HOP_BY_HOP_KNOWN_MASK[0]) | (km[1] & HOP_BY_HOP_KNOWN_MASK[1]);
+        let hop_hit = headers.known_mask()[0] & HOP_BY_HOP_KNOWN_MASK;
         if hop_hit == 0 && !headers.has_custom() { return; }
         let mut removed = false;
-        if hop_hit != 0 {
+        if (hop_hit & CONN_BIT) != 0 {
             let mut conn_it = headers.get_all(KnownHeader::Connection);
             if let Some(first) = conn_it.next() {
                 let fast_only = conn_it.next().is_none() && { let t = trim_ows(first); eq_ascii_ci_fast(t, b"keep-alive") || eq_ascii_ci_fast(t, b"close") };
                 if !fast_only { removed |= remove_connection_nominated(headers); }
                 removed |= headers.remove_known_no_compact(KnownHeader::Connection);
             }
-            removed |= headers.remove_known_no_compact(KnownHeader::ProxyAuthenticate);
-            removed |= headers.remove_known_no_compact(KnownHeader::ProxyAuthorization);
-            removed |= headers.remove_known_no_compact(KnownHeader::Trailer);
-            removed |= headers.remove_known_no_compact(KnownHeader::TransferEncoding);
-            removed |= headers.remove_known_no_compact(KnownHeader::Upgrade);
-            if headers.contains_key(KnownHeader::Te) {
+        }
+        let other_hop = hop_hit & !CONN_BIT;
+        if other_hop != 0 {
+            if (other_hop & (1u64 << KnownHeader::ProxyAuthenticate.index())) != 0 { removed |= headers.remove_known_no_compact(KnownHeader::ProxyAuthenticate); }
+            if (other_hop & (1u64 << KnownHeader::ProxyAuthorization.index())) != 0 { removed |= headers.remove_known_no_compact(KnownHeader::ProxyAuthorization); }
+            if (other_hop & (1u64 << KnownHeader::Trailer.index())) != 0 { removed |= headers.remove_known_no_compact(KnownHeader::Trailer); }
+            if (other_hop & (1u64 << KnownHeader::TransferEncoding.index())) != 0 { removed |= headers.remove_known_no_compact(KnownHeader::TransferEncoding); }
+            if (other_hop & (1u64 << KnownHeader::Upgrade.index())) != 0 { removed |= headers.remove_known_no_compact(KnownHeader::Upgrade); }
+            if (other_hop & (1u64 << KnownHeader::Te.index())) != 0 {
                 let mut te_it = headers.get_all(KnownHeader::Te);
                 let already_clean = keep_te_trailers && te_it.next().is_some_and(|v| v == b"trailers") && te_it.next().is_none();
                 if !already_clean {
