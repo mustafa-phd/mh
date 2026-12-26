@@ -38,19 +38,7 @@ const fn is_form_safe(b: u8) -> bool {
 const fn is_form_unquoted(b: u8, is_name: bool) -> bool {
     b != 0 && b != b'&' && b != b'+' && b != b'%' && (!is_name || b != b'=')
 }
-define_body_error!(
-    #[doc = "Errors returned by `application/x-www-form-urlencoded` decoders and encoders."]
-    FormError {
-        TooManyFields => "form exceeds maximum field count",
-        NameTooLong => "form field name exceeds maximum byte length",
-        ValueTooLong => "form field value exceeds maximum byte length",
-        TotalBytesTooLarge => "form payload exceeds maximum total byte budget",
-        InvalidPercentEncoding => "invalid percent-encoding in form field",
-        NullByte => "forbidden NUL byte in form field",
-        InvalidUtf8 => "invalid UTF-8 in form field",
-        SinkOverflow => "destination byte sink overflow",
-    }
-);
+define_body_error!(#[doc = "Errors returned by `application/x-www-form-urlencoded` decoders and encoders."] FormError { TooManyFields => "form exceeds maximum field count", NameTooLong => "form field name exceeds maximum byte length", ValueTooLong => "form field value exceeds maximum byte length", TotalBytesTooLarge => "form payload exceeds maximum total byte budget", InvalidPercentEncoding => "invalid percent-encoding in form field", NullByte => "forbidden NUL byte in form field", InvalidUtf8 => "invalid UTF-8 in form field", SinkOverflow => "destination byte sink overflow" });
 define_config_builders!(#[doc = "Limits and validation flags for streaming `application/x-www-form-urlencoded` decoding."] FormConfig {
     max_fields: usize = 1024 => with_max_fields : "Maximum number of non-empty form fields (default: 1024).",
     max_name_bytes: usize = 4096 => with_max_name_bytes : "Maximum decoded byte length of a single field name (default: 4096).",

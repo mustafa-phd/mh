@@ -498,6 +498,281 @@ mod std_tests {
 
         let mut bomb_r: CodecReader<_, _> = CodecReader::new(Cursor::new(BOMB), BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new().with_max_expansion_ratio(50).with_ratio_grace_bytes(4096)));
         let mut bomb_out = Vec::new();
-        assert_eq!(bomb_r.read_to_end(&mut bomb_out).unwrap_err().kind(), ErrorKind::InvalidData);
+        let bomb_err = bomb_r.read_to_end(&mut bomb_out).unwrap_err();
+        assert_eq!(bomb_err.kind(), ErrorKind::InvalidData);
+        assert_eq!(bomb_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::codec::CodecError>()), Some(&marbhttp_body::codec::CodecError::ExpansionRatioExceeded));
     }
+
+    #[test]
+    fn codec_reader_stalled_input_cap_and_multimember_gzip_read_to_end() {
+        use marbhttp_body::codec::{CodecError, CodecProgress, StreamCodec};
+
+        struct StallingCodec;
+        impl StreamCodec for StallingCodec {
+            fn process(&mut self, _input: &[u8], _output: &mut [u8], _is_eof: bool) -> Result<CodecProgress, CodecError> {
+                Ok(CodecProgress { consumed: 0, produced: 0, finished: false })
+            }
+            fn is_finished(&self) -> bool {
+                false
+            }
+            fn reset(&mut self) {}
+        }
+
+        // Stalling codec must hit the bounded input buffer cap cleanly instead of growing unboundedly.
+        let big = vec![0xAAu8; 256 * 1024];
+        let mut stalled: CodecReader<_, _, 1024> = CodecReader::new(Cursor::new(big), StallingCodec);
+        let mut out = Vec::new();
+        let err = stalled.read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<CodecError>()), Some(&CodecError::InvalidData));
+
+        // Multi-member gzip via CodecReader::read_to_end
+        const G1: &[u8] = &[
+            31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 243, 72, 205, 201, 201, 215, 81, 200, 77, 44, 74, 202, 40, 41, 41, 80, 40, 46, 41, 74, 77, 204, 205, 204, 75, 87, 72, 206, 79, 73, 77, 86, 84, 240, 24, 85, 48, 170,
+            128, 190, 10, 0, 134, 165, 12, 232, 148, 2, 0, 0,
+        ];
+        let mut multi = Vec::with_capacity(G1.len() * 2);
+        multi.extend_from_slice(G1);
+        multi.extend_from_slice(G1);
+        let mut cr: CodecReader<_, _, 64> = CodecReader::new(Cursor::new(multi), BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new()));
+        let mut dec_out = Vec::new();
+        let n = cr.read_to_end(&mut dec_out).unwrap();
+        let expected = b"Hello, marbhttp streaming codec! ".repeat(40);
+        assert_eq!(n, expected.len());
+        assert_eq!(dec_out, expected);
+    }
+}
+
+#[test]
+fn wave44b_decompression_guard_latching_and_all_ndjson_error_variants() {
+    // 1. DecompressionGuard error latching (ratio & max output)
+    let mut g_ratio = DecompressionGuard::new(DecompressionGuardConfig::new().with_max_output_bytes(100_000).with_max_expansion_ratio(10).with_ratio_grace_bytes(64));
+    assert!(g_ratio.record(1, 74).is_ok());
+    assert_eq!(g_ratio.record(0, 1), Err(CodecError::ExpansionRatioExceeded));
+    assert_eq!(g_ratio.latched_error(), Some(CodecError::ExpansionRatioExceeded));
+    // Subsequent valid-looking call must still return the latched error!
+    assert_eq!(g_ratio.record(1000, 1), Err(CodecError::ExpansionRatioExceeded));
+    g_ratio.reset();
+    assert_eq!(g_ratio.latched_error(), None);
+    assert!(g_ratio.record(10, 50).is_ok());
+
+    // BoundedDecoder latching: once DecompressedTooLarge latches, retry immediately returns latched error.
+    let mut bd = BoundedDecoder::new(IdentityCodec::new(), DecompressionGuardConfig::new().with_max_output_bytes(4));
+    let mut out = [0u8; 8];
+    assert_eq!(bd.process(b"12345", &mut out, false), Err(CodecError::DecompressedTooLarge));
+    assert_eq!(bd.process(b"a", &mut out, false), Err(CodecError::DecompressedTooLarge));
+    bd.reset();
+    assert_eq!(bd.process(b"ok", &mut out, true).unwrap().produced, 2);
+    // AlreadyFinished on IdentityCodec
+    assert_eq!(bd.process(b"x", &mut out, true), Err(CodecError::AlreadyFinished));
+
+    // 2. All NDJSON error variants (including previously untested RecordTooLarge, TooManyRecords, StreamTooLarge, InvalidUtf8, SinkOverflow)
+    let mut dec_rec = NdjsonDecoder::new(NdjsonConfig::new().with_max_record_bytes(4));
+    assert_eq!(dec_rec.step(b"12345\n"), Err(NdjsonError::RecordTooLarge));
+    // Latched error on retry
+    assert_eq!(dec_rec.step(b"ok\n"), Err(NdjsonError::RecordTooLarge));
+
+    let mut dec_cnt = NdjsonDecoder::new(NdjsonConfig::new().with_max_records(1));
+    assert!(matches!(dec_cnt.step(b"a\nb\n"), Ok(NdjsonStep::Record { data: b"a", consumed: 2 })));
+    assert_eq!(dec_cnt.step(b"b\n"), Err(NdjsonError::TooManyRecords));
+
+    let mut dec_stream = NdjsonDecoder::new(NdjsonConfig::new().with_max_stream_bytes(5));
+    assert!(matches!(dec_stream.step(b"ab\n"), Ok(NdjsonStep::Record { data: b"ab", consumed: 3 })));
+    assert_eq!(dec_stream.step(b"cd\n"), Err(NdjsonError::StreamTooLarge));
+
+    let mut dec_utf8 = NdjsonDecoder::new(NdjsonConfig::new().with_require_utf8(true));
+    assert_eq!(dec_utf8.step(b"ok\xFF\n"), Err(NdjsonError::InvalidUtf8));
+    // Multi-byte valid UTF-8 passes single-pass SWAR scanner
+    let mut dec_utf8_ok = NdjsonDecoder::new(NdjsonConfig::new().with_require_utf8(true));
+    let utf8_line = "{\"s\":\"héllo 🚀\"}\n".as_bytes();
+    assert_eq!(dec_utf8_ok.step(utf8_line), Ok(NdjsonStep::Record { data: &utf8_line[..utf8_line.len() - 1], consumed: utf8_line.len() }));
+
+    // SinkOverflow on NdjsonEncoder
+    let mut tiny = [0u8; 2];
+    let mut enc = NdjsonEncoder::ndjson();
+    assert_eq!(enc.write_record(b"abc", &mut SliceSink::new(&mut tiny)), Err(NdjsonError::SinkOverflow));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn wave44b_gzip_header_dos_multimember_codec_body_trailers_and_multipart_256_rules() {
+    extern crate alloc;
+    use alloc::vec::Vec;
+    use marbhttp_body::body::{Body, BodyFrame, Full, IterBody, WithTrailers};
+    use marbhttp_body::codec::{BoundedDecoder, CodecBody, CodecError, DecompressionGuardConfig, DeflateDecoder, GzipDecoder, StreamCodec, ZlibDecoder};
+    use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules, MultipartStep};
+
+    const G1: &[u8] = &[
+        31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 243, 72, 205, 201, 201, 215, 81, 200, 77, 44, 74, 202, 40, 41, 41, 80, 40, 46, 41, 74, 77, 204, 205, 204, 75, 87, 72, 206, 79, 73, 77, 86, 84, 240, 24, 85, 48, 170, 128,
+        190, 10, 0, 134, 165, 12, 232, 148, 2, 0, 0,
+    ];
+    // Minimal empty gzip member (0 output bytes)
+    const GZ_EMPTY: &[u8] = &[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    // 1. Gzip unbounded FNAME / FCOMMENT DoS cap
+    let mut fname_dos = alloc::vec![0x1F, 0x8B, 0x08, 0x08, 0, 0, 0, 0, 0, 0xFF];
+    fname_dos.extend(core::iter::repeat_n(b'a', 200));
+    let mut gz_cap = GzipDecoder::new().with_max_header_bytes(64);
+    let mut out = [0u8; 64];
+    assert_eq!(gz_cap.process(&fname_dos, &mut out, false), Err(CodecError::InvalidData));
+
+    let mut fcomment_dos = alloc::vec![0x1F, 0x8B, 0x08, 0x10, 0, 0, 0, 0, 0, 0xFF];
+    fcomment_dos.extend(core::iter::repeat_n(b'b', 200));
+    let mut gz_cap2 = GzipDecoder::new().with_max_header_bytes(64);
+    assert_eq!(gz_cap2.process(&fcomment_dos, &mut out, false), Err(CodecError::InvalidData));
+
+    // Empty-member gzip flood cap (no output produced across repeated headers)
+    let mut empty_flood = Vec::new();
+    for _ in 0..20 {
+        empty_flood.extend_from_slice(GZ_EMPTY);
+    }
+    let mut gz_flood = GzipDecoder::new().with_max_header_bytes(64);
+    let mut fpos = 0;
+    let mut flood_err = None;
+    while fpos < empty_flood.len() {
+        match gz_flood.process(&empty_flood[fpos..], &mut out, false) {
+            Ok(p) => {
+                fpos += p.consumed;
+                if p.consumed == 0 {
+                    break;
+                }
+            }
+            Err(e) => {
+                flood_err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(flood_err, Some(CodecError::InvalidData));
+
+    // 2. Multi-member gzip (1-byte input splits, 3-byte output splits) + trailing garbage rejection
+    let mut multi = Vec::new();
+    multi.extend_from_slice(G1);
+    multi.extend_from_slice(G1);
+    let mut gz = GzipDecoder::new();
+    let mut dec = Vec::new();
+    let mut pos = 0;
+    let mut small_out = [0u8; 3];
+    loop {
+        let end = (pos + 1).min(multi.len());
+        let is_eof = end == multi.len();
+        let p = gz.process(&multi[pos..end], &mut small_out, is_eof).unwrap();
+        pos += p.consumed;
+        dec.extend_from_slice(&small_out[..p.produced]);
+        if p.finished {
+            break;
+        }
+    }
+    assert_eq!(dec, b"Hello, marbhttp streaming codec! ".repeat(40));
+    // AlreadyFinished after multi-member EOF
+    assert_eq!(gz.process(b"x", &mut small_out, true), Err(CodecError::AlreadyFinished));
+
+    // Trailing non-gzip garbage after valid member must fail with InvalidData
+    let mut bad_tail = G1.to_vec();
+    bad_tail.extend_from_slice(b"junk");
+    let mut gz_tail = GzipDecoder::new();
+    let mut tpos = 0;
+    let mut tail_err = None;
+    let mut big_out = [0u8; 1024];
+    loop {
+        match gz_tail.process(&bad_tail[tpos..], &mut big_out, true) {
+            Ok(p) => {
+                tpos += p.consumed;
+                if p.finished {
+                    break;
+                }
+            }
+            Err(e) => {
+                tail_err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(tail_err, Some(CodecError::InvalidData));
+
+    // 3. Previously untested CodecError variants: UnexpectedEof, UnsupportedMethod, AlreadyFinished
+    let mut gz_eof = GzipDecoder::new();
+    let _ = gz_eof.process(&G1[..G1.len() - 3], &mut big_out, true).unwrap();
+    assert_eq!(gz_eof.process(b"", &mut big_out, true), Err(CodecError::UnexpectedEof));
+    let mut gz_meth = GzipDecoder::new();
+    assert_eq!(gz_meth.process(&[0x1F, 0x8B, 0x09, 0x00, 0, 0, 0, 0, 0, 0], &mut big_out, true), Err(CodecError::UnsupportedMethod));
+    let mut zl_meth = ZlibDecoder::new();
+    assert_eq!(zl_meth.process(&[0x79, 0x01], &mut big_out, true), Err(CodecError::UnsupportedMethod));
+    let mut def_eof = DeflateDecoder::new();
+    let _ = def_eof.process(&[0x01, 0x05, 0x00, 0xFA, 0xFF, b'h'], &mut big_out, true).unwrap();
+    assert_eq!(def_eof.process(b"", &mut big_out, true), Err(CodecError::UnexpectedEof));
+
+    // 4. CodecBody trailer preservation after decompression EOF
+    let body_with_tr = WithTrailers::new(Full::new(G1), alloc::vec![(b"x-digest".to_vec(), b"ok".to_vec())]);
+    let mut cb = CodecBody::<_, _, 128>::new(body_with_tr, BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new()));
+    let mut body_out = Vec::new();
+    let mut got_trailers = None;
+    while let Some(frame) = cb.next_frame().unwrap() {
+        match frame {
+            BodyFrame::Data(chunk) => body_out.extend_from_slice(&chunk),
+            BodyFrame::Trailers(tr) => got_trailers = Some(tr),
+        }
+    }
+    assert_eq!(body_out, b"Hello, marbhttp streaming codec! ".repeat(20));
+    assert_eq!(got_trailers, Some(alloc::vec![(b"x-digest".to_vec(), b"ok".to_vec())]));
+    assert!(cb.is_end_stream());
+
+    // 5. CodecBody 1-byte chunk streaming (must not livelock on partial compressed frames)
+    let one_byte_chunks: Vec<&[u8]> = G1.chunks(1).collect();
+    let mut cb_1b = CodecBody::<_, _, 64>::new(IterBody::new(one_byte_chunks.into_iter().map(|c| Ok::<_, CodecError>(BodyFrame::<&[u8], ()>::Data(c)))), GzipDecoder::new());
+    let mut out_1b = Vec::new();
+    while let Some(frame) = cb_1b.next_frame().unwrap() {
+        if let BodyFrame::Data(chunk) = frame {
+            out_1b.extend_from_slice(&chunk);
+        }
+    }
+    assert_eq!(out_1b, b"Hello, marbhttp streaming codec! ".repeat(20));
+
+    // 6. Multipart 256-rule O(1) MultipartFieldRules via RuleIndex
+    let names: Vec<alloc::string::String> = (0..256).map(|i| alloc::format!("field_{i:03}")).collect();
+    let rule_vec: Vec<FieldRule<'_>> = names.iter().enumerate().map(|(i, n)| FieldRule::new(n.as_bytes()).with_max_body((i + 1) as u64)).collect();
+    let rules = MultipartFieldRules::allowlist(&rule_vec);
+    let wire = b"--b\r\nContent-Disposition: form-data; name=\"field_000\"\r\n\r\na\r\n--b\r\nContent-Disposition: form-data; name=\"field_255\"\r\n\r\nhello\r\n--b--\r\n";
+    let mut mdec = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
+    for _ in 0..2 {
+        let mut mpos = 0;
+        let mut parts = 0usize;
+        while mpos < wire.len() {
+            match mdec.step_with_rules(&wire[mpos..], &rules).unwrap() {
+                MultipartStep::PartStart { consumed } => {
+                    parts += 1;
+                    mpos += consumed;
+                }
+                MultipartStep::Done { .. } => break,
+                MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed } | MultipartStep::Incomplete { consumed } => {
+                    mpos += consumed
+                }
+            }
+        }
+        assert!(mdec.is_done());
+        assert_eq!(parts, 2);
+        mdec.reset();
+    }
+    // Unlisted field rejected by 256-rule allowlist
+    let wire_bad = b"--b\r\nContent-Disposition: form-data; name=\"field_999\"\r\n\r\nx\r\n--b--\r\n";
+    let mut mpos = 0;
+    let mut merr = None;
+    while mpos < wire_bad.len() {
+        match mdec.step_with_rules(&wire_bad[mpos..], &rules) {
+            Ok(
+                MultipartStep::PartStart { consumed }
+                | MultipartStep::Header { consumed, .. }
+                | MultipartStep::HeadersEnd { consumed }
+                | MultipartStep::Body { consumed, .. }
+                | MultipartStep::PartEnd { consumed }
+                | MultipartStep::Done { consumed }
+                | MultipartStep::Incomplete { consumed },
+            ) => mpos += consumed,
+            Err(e) => {
+                merr = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(merr, Some(MultipartError::FieldNotAllowed));
 }

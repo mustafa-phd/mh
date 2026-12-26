@@ -18,18 +18,7 @@ use marbhttp_header_secure::{
 
 use crate::{find_byte_simd, find_eol_simd, find_simd_swar};
 
-define_body_error!(
-    #[doc = "Errors returned by Server-Sent Events (`text/event-stream`) decoders and encoders."]
-    SseError {
-        LineTooLong => "SSE line exceeds maximum byte length",
-        TooManyFields => "SSE event exceeds maximum field count",
-        EventTooLarge => "SSE event exceeds maximum byte budget",
-        CommentTooLarge => "SSE comment exceeds maximum byte budget",
-        StreamTooLarge => "SSE stream exceeds maximum total byte budget",
-        InvalidField => "invalid character in SSE field",
-        SinkOverflow => "destination byte sink overflow",
-    }
-);
+define_body_error!(#[doc = "Errors returned by Server-Sent Events (`text/event-stream`) decoders and encoders."] SseError { LineTooLong => "SSE line exceeds maximum byte length", TooManyFields => "SSE event exceeds maximum field count", EventTooLarge => "SSE event exceeds maximum byte budget", CommentTooLarge => "SSE comment exceeds maximum byte budget", StreamTooLarge => "SSE stream exceeds maximum total byte budget", InvalidField => "invalid character in SSE field", SinkOverflow => "destination byte sink overflow" });
 define_config_builders!(#[doc = "Limits for streaming Server-Sent Events (`text/event-stream`) decoding."] SseConfig {
     max_line_bytes: usize = 64 * 1024 => with_max_line_bytes : "Maximum byte length of a single SSE line excluding line terminator (default: 64 KiB).",
     max_fields_per_event: usize = 256 => with_max_fields_per_event : "Maximum number of field lines per SSE event (default: 256).",
@@ -332,26 +321,22 @@ impl<'a> SseEvent<'a> {
     #[doc = "Sets the `event:` type field."]
     #[inline(always)]
     pub const fn with_event(mut self, event: &'a [u8]) -> Self {
-        self.event = Some(event);
-        self
+        (self.event = Some(event), self).1
     }
     #[doc = "Sets the `id:` field."]
     #[inline(always)]
     pub const fn with_id(mut self, id: &'a [u8]) -> Self {
-        self.id = Some(id);
-        self
+        (self.id = Some(id), self).1
     }
     #[doc = "Sets the `retry:` reconnection time in milliseconds."]
     #[inline(always)]
     pub const fn with_retry(mut self, millis: u64) -> Self {
-        self.retry = Some(millis);
-        self
+        (self.retry = Some(millis), self).1
     }
     #[doc = "Attaches a leading comment line."]
     #[inline(always)]
     pub const fn with_comment(mut self, comment: &'a [u8]) -> Self {
-        self.comment = Some(comment);
-        self
+        (self.comment = Some(comment), self).1
     }
 }
 #[inline(always)]

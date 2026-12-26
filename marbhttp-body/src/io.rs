@@ -118,18 +118,16 @@ impl<const BUF: usize> SpillBuf<BUF> {
             self.buf.resize(base_cap, 0);
         }
         let live = self.filled - self.pos;
-        if self.filled == self.buf.len() {
-            if self.pos > 0 {
-                self.buf.copy_within(self.pos..self.filled, 0);
-                (self.pos, self.filled) = (0, live);
-            } else {
-                if self.buf.len() >= base_cap && live >= cap {
-                    return Ok(Refill::Exhausted);
-                }
-                let max_cap = cap.max(base_cap);
-                let target = self.buf.len().saturating_mul(2).max(self.filled.saturating_add(max_cap.saturating_sub(live).min(BUF.max(64)))).min(max_cap).max(base_cap);
-                self.buf.resize(target, 0);
+        if self.pos > 0 && (self.filled == self.buf.len() || self.pos >= self.buf.len() / 2) {
+            self.buf.copy_within(self.pos..self.filled, 0);
+            (self.pos, self.filled) = (0, live);
+        } else if self.filled == self.buf.len() {
+            if self.buf.len() >= base_cap && live >= cap {
+                return Ok(Refill::Exhausted);
             }
+            let max_cap = cap.max(base_cap);
+            let target = self.buf.len().saturating_mul(2).max(self.filled.saturating_add(max_cap.saturating_sub(live).min(BUF.max(64)))).min(max_cap).max(base_cap);
+            self.buf.resize(target, 0);
         }
         let read_end = if self.buf.len() > base_cap { self.buf.len().min(self.filled + cap.saturating_sub(live)) } else { self.buf.len() };
         if read_end <= self.filled {
@@ -164,6 +162,99 @@ pub(crate) fn run_flush_sink<W: Write, E: From<io::Error> + From<CE>, CE, T>(wri
     let val = res?;
     sink.finish()?;
     Ok(val)
+}
+#[inline]
+pub(crate) fn run_vec_flush_sink<W: Write, E: From<io::Error> + From<CE>, CE, T>(writer: &mut W, buf: &mut std::vec::Vec<u8>, f: impl FnOnce(&mut VecFlushSink<'_, W>) -> Result<T, CE>) -> Result<T, E> {
+    buf.clear();
+    let mut sink = VecFlushSink::new(writer, buf);
+    let res = f(&mut sink);
+    if let Some(e) = sink.take_io_err() {
+        return Err(e.into());
+    }
+    let val = res?;
+    sink.finish()?;
+    Ok(val)
+}
+pub(crate) struct VecFlushSink<'a, W> {
+    inner: &'a mut W,
+    buf: &'a mut std::vec::Vec<u8>,
+    flushed: usize,
+    io_err: Option<io::Error>,
+}
+impl<'a, W: Write> VecFlushSink<'a, W> {
+    const FLUSH_THRESHOLD: usize = 4096;
+    #[inline(always)]
+    pub(crate) fn new(inner: &'a mut W, buf: &'a mut std::vec::Vec<u8>) -> Self {
+        Self { inner, buf, flushed: 0, io_err: None }
+    }
+    #[inline]
+    fn flush_buf(&mut self) -> Result<(), SinkOverflow> {
+        if !self.buf.is_empty() {
+            if let Err(e) = self.inner.write_all(self.buf) {
+                self.io_err = Some(e);
+                return Err(SinkOverflow);
+            }
+            self.flushed += self.buf.len();
+            self.buf.clear();
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    pub(crate) fn take_io_err(&mut self) -> Option<io::Error> {
+        self.io_err.take()
+    }
+    #[inline]
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        if let Some(e) = self.io_err.take() {
+            return Err(e);
+        } else if !self.buf.is_empty() {
+            self.inner.write_all(self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+impl<W: Write> ByteSink for VecFlushSink<'_, W> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.flushed + self.buf.len()
+    }
+    #[inline(always)]
+    fn truncate(&mut self, len: usize) {
+        if len >= self.flushed {
+            self.buf.truncate(len - self.flushed);
+        }
+    }
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional.min(Self::FLUSH_THRESHOLD));
+    }
+    #[inline]
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        if self.buf.len() >= Self::FLUSH_THRESHOLD {
+            self.flush_buf()?;
+        }
+        self.buf.push(byte);
+        Ok(())
+    }
+    #[inline]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        if self.buf.len().saturating_add(bytes.len()) <= Self::FLUSH_THRESHOLD {
+            self.buf.extend_from_slice(bytes);
+            return Ok(());
+        }
+        self.flush_buf()?;
+        if bytes.len() <= Self::FLUSH_THRESHOLD {
+            self.buf.extend_from_slice(bytes);
+            return Ok(());
+        }
+        if let Err(e) = self.inner.write_all(bytes) {
+            self.io_err = Some(e);
+            return Err(SinkOverflow);
+        }
+        self.flushed += bytes.len();
+        Ok(())
+    }
 }
 pub(crate) struct StackFlushSink<'a, W, const N: usize> {
     inner: &'a mut W,

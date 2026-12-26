@@ -8,88 +8,129 @@
 //! assert_eq!((&out[..p.produced], p.finished), (b"hello".as_slice(), true));
 //! ```
 
-use marbhttp_header_secure::bail_if;
+define_body_error!(
+    #[doc = "Errors returned by streaming compression/decompression codecs and decompression-bomb guards."]
+    CodecError {
+        DecompressedTooLarge => "decompressed output exceeds maximum byte limit",
+        ExpansionRatioExceeded => "decompression expansion ratio exceeds security limit",
+        InvalidData => "corrupt or invalid compressed stream",
+        ChecksumMismatch => "compressed stream checksum mismatch",
+        LengthMismatch => "gzip stream ISIZE length mismatch",
+        UnexpectedEof => "compressed stream ended unexpectedly before trailer",
+        UnsupportedMethod => "unsupported compression method or header flags",
+        AlreadyFinished => "streaming codec already finished",
+    }
+);
 
-define_body_error!(#[doc = "Errors returned by streaming compression/decompression codecs and decompression-bomb guards."] CodecError {
-    DecompressedTooLarge => "decompressed output exceeds maximum byte limit", ExpansionRatioExceeded => "decompression expansion ratio exceeds security limit",
-    InvalidData => "corrupt or invalid compressed stream", ChecksumMismatch => "compressed stream checksum mismatch",
-    LengthMismatch => "gzip stream ISIZE length mismatch", UnexpectedEof => "compressed stream ended unexpectedly before trailer",
-    UnsupportedMethod => "unsupported compression method or header flags", AlreadyFinished => "streaming codec already finished",
-});
-define_config_builders!(#[doc = "Security limits protecting streaming decoders against decompression bombs (zip bombs)."] DecompressionGuardConfig {
-    max_output_bytes: u64 = 16 * 1024 * 1024 => with_max_output_bytes : "Maximum cumulative decompressed output bytes allowed (default: 16 MiB).",
-    max_expansion_ratio: u32 = 100 => with_max_expansion_ratio : "Maximum output-to-input expansion ratio above `ratio_grace_bytes` (`0` disables ratio enforcement; default: 100).",
-    ratio_grace_bytes: u64 = 16 * 1024 => with_ratio_grace_bytes : "Output byte threshold below which expansion ratio is not enforced (default: 16 KiB).",
-});
+define_config_builders!(
+    #[doc = "Security limits protecting streaming decoders against decompression bombs (zip bombs)."]
+    DecompressionGuardConfig {
+        max_output_bytes: u64 = 16 * 1024 * 1024 => with_max_output_bytes : "Maximum cumulative decompressed output bytes allowed (default: 16 MiB).",
+        max_expansion_ratio: u32 = 100 => with_max_expansion_ratio : "Maximum output-to-input expansion ratio above `ratio_grace_bytes` (`0` disables ratio enforcement; default: 100).",
+        ratio_grace_bytes: u64 = 16 * 1024 => with_ratio_grace_bytes : "Output byte threshold below which expansion ratio is not enforced (default: 16 KiB).",
+    }
+);
+
 type CE = CodecError;
+
 impl From<core::convert::Infallible> for CodecError {
     #[inline(always)]
     fn from(never: core::convert::Infallible) -> Self {
         match never {}
     }
 }
-#[doc = "Progress returned by a single [`StreamCodec::process`] call."]
+
+/// Progress returned by a single [`StreamCodec::process`] call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CodecProgress {
-    #[doc = "Number of bytes consumed from the input slice."]
+    /// Number of bytes consumed from the input slice.
     pub consumed: usize,
-    #[doc = "Number of bytes written into the output slice."]
+    /// Number of bytes written into the output slice.
     pub produced: usize,
-    #[doc = "Whether the codec has cleanly reached end-of-stream."]
+    /// Whether the codec has cleanly reached end-of-stream.
     pub finished: bool,
 }
-#[doc = "Byte-oriented streaming compression or decompression codec interface."]
+
+/// Byte-oriented streaming compression or decompression codec interface.
 pub trait StreamCodec {
-    #[doc = "Processes as many bytes as possible from `input` into `output`, returning bytes consumed/produced and completion status."]
+    /// Processes as many bytes as possible from `input` into `output`, returning bytes consumed/produced and completion status.
     fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE>;
-    #[doc = "Returns `true` once the codec has cleanly finished its stream."]
+    /// Returns `true` once the codec has cleanly finished its stream.
     fn is_finished(&self) -> bool;
-    #[doc = "Resets the codec to its initial state for reuse on a new stream."]
+    /// Resets the codec to its initial state for reuse on a new stream.
     fn reset(&mut self);
 }
-#[doc = "Stateful decompression-bomb guard enforcing both cumulative byte ceilings and expansion-ratio bounds."]
+
+/// Stateful decompression-bomb guard enforcing both cumulative byte ceilings and expansion-ratio bounds.
+///
+/// Once a limit or ratio error triggers, the error is latched so subsequent calls immediately return the same
+/// error until [`Self::reset`] is called.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecompressionGuard {
     config: DecompressionGuardConfig,
     in_bytes: u64,
     out_bytes: u64,
+    latched_err: Option<CE>,
 }
+
 impl DecompressionGuard {
-    #[doc = "Creates a new decompression guard enforcing `config`."]
+    /// Creates a new decompression guard enforcing `config`.
     #[inline(always)]
     pub const fn new(config: DecompressionGuardConfig) -> Self {
-        Self { config, in_bytes: 0, out_bytes: 0 }
+        Self { config, in_bytes: 0, out_bytes: 0, latched_err: None }
     }
-    #[doc = "Resets byte counters while preserving configuration."]
+
+    /// Resets byte counters and any latched error while preserving configuration.
     #[inline(always)]
     pub fn reset(&mut self) {
-        (self.in_bytes, self.out_bytes) = (0, 0);
+        (self.in_bytes, self.out_bytes, self.latched_err) = (0, 0, None);
     }
-    #[doc = "Returns a copy of the guard's configuration."]
+
+    /// Returns a copy of the guard's configuration.
     #[inline(always)]
     pub const fn config(&self) -> DecompressionGuardConfig {
         self.config
     }
-    #[doc = "Returns cumulative compressed input bytes recorded so far."]
+
+    /// Returns cumulative compressed input bytes recorded so far.
     #[inline(always)]
     pub const fn in_bytes(&self) -> u64 {
         self.in_bytes
     }
-    #[doc = "Returns cumulative decompressed output bytes recorded so far."]
+
+    /// Returns cumulative decompressed output bytes recorded so far.
     #[inline(always)]
     pub const fn out_bytes(&self) -> u64 {
         self.out_bytes
     }
-    #[doc = "Records `consumed` input bytes and `produced` output bytes, returning an error if any limit is exceeded."]
+
+    /// Returns the latched limit/ratio error if this guard has previously rejected the stream.
+    #[inline(always)]
+    pub const fn latched_error(&self) -> Option<CE> {
+        self.latched_err
+    }
+
+    /// Records `consumed` input bytes and `produced` output bytes, returning an error if any limit is exceeded.
     #[inline]
     pub fn record(&mut self, consumed: usize, produced: usize) -> Result<(), CE> {
+        if let Some(err) = self.latched_err {
+            return Err(err);
+        }
         (self.in_bytes, self.out_bytes) = (self.in_bytes.saturating_add(consumed as u64), self.out_bytes.saturating_add(produced as u64));
-        bail_if!(self.out_bytes > self.config.max_output_bytes, CE::DecompressedTooLarge);
-        if self.config.max_expansion_ratio > 0 && self.out_bytes > self.config.ratio_grace_bytes {
-            bail_if!(self.out_bytes > self.in_bytes.max(1).saturating_mul(self.config.max_expansion_ratio as u64).saturating_add(self.config.ratio_grace_bytes), CE::ExpansionRatioExceeded);
+        if self.out_bytes > self.config.max_output_bytes {
+            self.latched_err = Some(CE::DecompressedTooLarge);
+            return Err(CE::DecompressedTooLarge);
+        }
+        if self.config.max_expansion_ratio > 0
+            && self.out_bytes > self.config.ratio_grace_bytes
+            && self.out_bytes > self.in_bytes.max(1).saturating_mul(self.config.max_expansion_ratio as u64).saturating_add(self.config.ratio_grace_bytes)
+        {
+            self.latched_err = Some(CE::ExpansionRatioExceeded);
+            return Err(CE::ExpansionRatioExceeded);
         }
         Ok(())
     }
+
     #[inline]
     fn max_safe_out_cap(&self, pending_in: usize) -> usize {
         let rem_abs = self.config.max_output_bytes.saturating_sub(self.out_bytes).saturating_add(1);
@@ -102,22 +143,28 @@ impl DecompressionGuard {
         rem.min(usize::MAX as u64) as usize
     }
 }
-#[doc = "Zero-cost pass-through [`StreamCodec`] copying input bytes directly to output."]
+
+/// Zero-cost pass-through [`StreamCodec`] copying input bytes directly to output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IdentityCodec {
     finished: bool,
 }
+
 impl IdentityCodec {
-    #[doc = "Creates a new identity codec."]
+    /// Creates a new identity codec.
     #[inline(always)]
     pub const fn new() -> Self {
         Self { finished: false }
     }
 }
+
 impl StreamCodec for IdentityCodec {
     #[inline]
     fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
         if self.finished {
+            if !input.is_empty() {
+                return Err(CE::AlreadyFinished);
+            }
             return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
         }
         let n = input.len().min(output.len());
@@ -130,96 +177,160 @@ impl StreamCodec for IdentityCodec {
         }
         Ok(CodecProgress { consumed: n, produced: n, finished: done })
     }
+
     #[inline(always)]
     fn is_finished(&self) -> bool {
         self.finished
     }
+
     #[inline(always)]
     fn reset(&mut self) {
         self.finished = false;
     }
 }
-#[doc = "Wraps any [`StreamCodec`] with a [`DecompressionGuard`] enforcing cumulative output and expansion-ratio limits."]
+
+/// Wraps any [`StreamCodec`] with a [`DecompressionGuard`] enforcing cumulative output and expansion-ratio limits.
 #[derive(Clone, Debug)]
 pub struct BoundedDecoder<C> {
     inner: C,
     guard: DecompressionGuard,
 }
+
 impl<C> BoundedDecoder<C> {
-    #[doc = "Wraps `inner` with a decompression guard enforcing `config`."]
+    /// Wraps `inner` with a decompression guard enforcing `config`.
     #[inline(always)]
     pub const fn new(inner: C, config: DecompressionGuardConfig) -> Self {
         Self { inner, guard: DecompressionGuard::new(config) }
     }
-    #[doc = "Returns a shared reference to the inner codec."]
+
+    /// Returns a shared reference to the inner codec.
     #[inline(always)]
     pub const fn inner(&self) -> &C {
         &self.inner
     }
-    #[doc = "Returns a mutable reference to the inner codec."]
+
+    /// Returns a mutable reference to the inner codec.
     #[inline(always)]
     pub const fn inner_mut(&mut self) -> &mut C {
         &mut self.inner
     }
-    #[doc = "Returns a shared reference to the [`DecompressionGuard`]."]
+
+    /// Returns a shared reference to the [`DecompressionGuard`].
     #[inline(always)]
     pub const fn guard(&self) -> &DecompressionGuard {
         &self.guard
     }
-    #[doc = "Consumes this wrapper and returns the inner codec."]
+
+    /// Consumes this wrapper and returns the inner codec.
     #[inline]
     pub fn into_inner(self) -> C {
         self.inner
     }
 }
+
 impl<C: StreamCodec> StreamCodec for BoundedDecoder<C> {
     #[inline]
     fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+        if let Some(err) = self.guard.latched_error() {
+            return Err(err);
+        }
         let cap = self.guard.max_safe_out_cap(input.len()).min(output.len());
         let p = self.inner.process(input, &mut output[..cap], is_eof)?;
         self.guard.record(p.consumed, p.produced)?;
         Ok(p)
     }
+
     #[inline(always)]
     fn is_finished(&self) -> bool {
         self.inner.is_finished()
     }
+
     #[inline]
     fn reset(&mut self) {
         self.inner.reset();
         self.guard.reset();
     }
 }
-const CRC32_TABLE: [u32; 256] = {
-    let (mut t, mut i) = ([0u32; 256], 0usize);
+
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
     while i < 256 {
-        let (mut c, mut k) = (i as u32, 0);
+        let mut c = i as u32;
+        let mut k = 0;
         while k < 8 {
             c = if (c & 1) != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
             k += 1;
         }
-        t[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    t
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 };
-#[doc = "Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially)."]
+
+/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using slice-by-8 table lookup.
 #[inline]
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
-    for &b in data {
-        c = CRC32_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    let (chunks, rem) = data.as_chunks::<8>();
+    for ch in chunks {
+        let lo = c ^ u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+        c = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in rem {
+        c = CRC32_TABLES[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
     }
     !c
 }
-#[doc = "Updates a running RFC 1950 Adler-32 checksum (pass `1` initially)."]
+
+/// Updates a running RFC 1950 Adler-32 checksum (pass `1` initially) using 16-byte chunked accumulation.
 #[inline]
 pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
     let (mut s1, mut s2) = (adler & 0xFFFF, (adler >> 16) & 0xFFFF);
     for chunk in data.chunks(5552) {
-        for &b in chunk {
-            s1 += b as u32;
+        let (blocks, rem) = chunk.as_chunks::<16>();
+        for b in blocks {
+            s2 = s2.wrapping_add(s1.wrapping_mul(16));
+            let b0 = u32::from(b[0]);
+            let b1 = u32::from(b[1]);
+            let b2 = u32::from(b[2]);
+            let b3 = u32::from(b[3]);
+            let b4 = u32::from(b[4]);
+            let b5 = u32::from(b[5]);
+            let b6 = u32::from(b[6]);
+            let b7 = u32::from(b[7]);
+            let b8 = u32::from(b[8]);
+            let b9 = u32::from(b[9]);
+            let b10 = u32::from(b[10]);
+            let b11 = u32::from(b[11]);
+            let b12 = u32::from(b[12]);
+            let b13 = u32::from(b[13]);
+            let b14 = u32::from(b[14]);
+            let b15 = u32::from(b[15]);
+            s1 = s1.wrapping_add(b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + b11 + b12 + b13 + b14 + b15);
+            s2 = s2.wrapping_add(b0 * 16 + b1 * 15 + b2 * 14 + b3 * 13 + b4 * 12 + b5 * 11 + b6 * 10 + b7 * 9 + b8 * 8 + b9 * 7 + b10 * 6 + b11 * 5 + b12 * 4 + b13 * 3 + b14 * 2 + b15);
+        }
+        for &b in rem {
+            s1 += u32::from(b);
             s2 += s1;
         }
         s1 %= MOD;
@@ -230,22 +341,28 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
 
 #[cfg(feature = "alloc")]
 mod inflate {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use marbhttp_header_secure::bail_if;
+
     use super::{adler32_update, crc32_update, CodecError as CE, CodecProgress, StreamCodec};
     use crate::body::{Body, BodyFrame};
     use crate::SizeHint;
-    use alloc::vec::Vec;
-    use marbhttp_header_secure::bail_if;
 
     const WIN_SIZE: usize = 32768;
     const WIN_MASK: usize = WIN_SIZE - 1;
     const FAST_BITS: usize = 9;
     const FAST_SIZE: usize = 1 << FAST_BITS;
     const FAST_MASK: u64 = (FAST_SIZE as u64) - 1;
+    const DEFAULT_MAX_GZIP_HEADER_BYTES: u32 = 64 * 1024;
+    const MAX_PENDING_IN_STALL: usize = 64 * 1024;
+
     const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
     const LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
     const LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
     const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
     const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
     #[inline(always)]
     const fn bit_rev(mut v: u16, bits: usize) -> usize {
         let (mut r, mut i) = (0usize, 0);
@@ -256,6 +373,7 @@ mod inflate {
         }
         r
     }
+
     #[inline(always)]
     fn fill_fixed(buf: &mut [u8], buf_len: &mut u8, target: usize, input: &[u8], in_pos: &mut usize) -> bool {
         let len = *buf_len as usize;
@@ -264,6 +382,7 @@ mod inflate {
         (*buf_len, *in_pos) = ((len + take) as u8, *in_pos + take);
         (*buf_len as usize) >= target
     }
+
     #[inline(always)]
     fn finish_step(res: Result<bool, CE>, is_eof: bool, in_pos: usize, in_len: usize, out_pos: usize, latch: impl FnOnce(CE)) -> Result<CodecProgress, CE> {
         match res {
@@ -280,6 +399,134 @@ mod inflate {
             }
         }
     }
+
+    struct FixedHuff<const N: usize> {
+        fast: [u16; FAST_SIZE],
+        counts: [u16; 16],
+        first_code: [u16; 16],
+        first_sym: [u16; 16],
+        syms: [u16; N],
+        max_bits: u8,
+    }
+
+    const fn build_fixed_huff<const N: usize>(lengths: &[u8; N]) -> FixedHuff<N> {
+        let mut fast = [0u16; FAST_SIZE];
+        let mut counts = [0u16; 16];
+        let mut first_code = [0u16; 16];
+        let mut first_sym = [0u16; 16];
+        let mut next_code = [0u16; 16];
+        let mut syms = [0u16; N];
+        let mut max_bits = 0u8;
+        let mut i = 0usize;
+        while i < N {
+            let l = lengths[i];
+            if l > 0 {
+                counts[l as usize] += 1;
+                if l > max_bits {
+                    max_bits = l;
+                }
+            }
+            i += 1;
+        }
+        let (mut code, mut sym_off, mut b) = (0u16, 0u16, 1usize);
+        while b <= 15 {
+            first_code[b] = code;
+            first_sym[b] = sym_off;
+            next_code[b] = code;
+            code = code.wrapping_add(counts[b]) << 1;
+            sym_off += counts[b];
+            b += 1;
+        }
+        let mut cur_off = first_sym;
+        let mut sym = 0usize;
+        while sym < N {
+            let len = lengths[sym];
+            if len > 0 {
+                let l = len as usize;
+                syms[cur_off[l] as usize] = sym as u16;
+                cur_off[l] += 1;
+                let c = next_code[l];
+                next_code[l] += 1;
+                if l <= FAST_BITS {
+                    let entry = ((l as u16) << 10) | (sym as u16);
+                    let step = 1usize << l;
+                    let mut p = bit_rev(c, l);
+                    while p < FAST_SIZE {
+                        fast[p] = entry;
+                        p += step;
+                    }
+                }
+            }
+            sym += 1;
+        }
+        FixedHuff { fast, counts, first_code, first_sym, syms, max_bits }
+    }
+
+    static FIXED_LIT: FixedHuff<288> = {
+        let mut lit = [8u8; 288];
+        let mut i = 144usize;
+        while i < 256 {
+            lit[i] = 9;
+            i += 1;
+        }
+        let mut j = 256usize;
+        while j < 280 {
+            lit[j] = 7;
+            j += 1;
+        }
+        build_fixed_huff(&lit)
+    };
+
+    static FIXED_DIST: FixedHuff<32> = build_fixed_huff(&[5u8; 32]);
+
+    #[derive(Clone, Copy)]
+    struct HuffView<'a> {
+        fast: &'a [u16; FAST_SIZE],
+        counts: &'a [u16; 16],
+        first_code: &'a [u16; 16],
+        first_sym: &'a [u16; 16],
+        syms: &'a [u16],
+        max_bits: u8,
+    }
+
+    impl HuffView<'_> {
+        #[inline(always)]
+        fn decode(&self, bits: u64, nbits: u8) -> Result<Option<(u16, u8)>, CE> {
+            bail_if!(self.max_bits == 0, CE::InvalidData);
+            let entry = self.fast[(bits & FAST_MASK) as usize];
+            if entry != 0 {
+                let len = (entry >> 10) as u8;
+                return Ok((nbits >= len).then_some((entry & 0x3FF, len)));
+            }
+            self.decode_slow(bits, nbits)
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn decode_slow(&self, bits: u64, nbits: u8) -> Result<Option<(u16, u8)>, CE> {
+            let mut code = 0u16;
+            for len in 1..=self.max_bits {
+                if nbits < len {
+                    return Ok(None);
+                }
+                code = (code << 1) | (((bits >> (len - 1)) & 1) as u16);
+                let l = len as usize;
+                let (cnt, fc) = (self.counts[l], self.first_code[l]);
+                if code >= fc && (code - fc) < cnt {
+                    return Ok(Some((self.syms[self.first_sym[l] as usize + (code - fc) as usize], len)));
+                }
+            }
+            Err(CE::InvalidData)
+        }
+    }
+
+    impl<const N: usize> FixedHuff<N> {
+        #[inline(always)]
+        const fn as_view(&self) -> HuffView<'_> {
+            HuffView { fast: &self.fast, counts: &self.counts, first_code: &self.first_code, first_sym: &self.first_sym, syms: &self.syms, max_bits: self.max_bits }
+        }
+    }
+
     #[derive(Clone, Debug)]
     struct HuffTable {
         fast: [u16; FAST_SIZE],
@@ -289,10 +536,17 @@ mod inflate {
         syms: Vec<u16>,
         max_bits: u8,
     }
+
     impl HuffTable {
         fn empty() -> Self {
             Self { fast: [0; FAST_SIZE], counts: [0; 16], first_code: [0; 16], first_sym: [0; 16], syms: Vec::new(), max_bits: 0 }
         }
+
+        #[inline(always)]
+        fn as_view(&self) -> HuffView<'_> {
+            HuffView { fast: &self.fast, counts: &self.counts, first_code: &self.first_code, first_sym: &self.first_sym, syms: &self.syms, max_bits: self.max_bits }
+        }
+
         fn build(&mut self, lengths: &[u8], allow_single: bool) -> Result<(), CE> {
             self.fast.fill(0);
             self.counts.fill(0);
@@ -344,29 +598,22 @@ mod inflate {
             }
             Ok(())
         }
-        #[inline]
-        fn decode(&self, bits: u64, nbits: u8) -> Result<Option<(u16, u8)>, CE> {
-            bail_if!(self.max_bits == 0, CE::InvalidData);
-            let entry = self.fast[(bits & FAST_MASK) as usize];
-            if entry != 0 {
-                let len = (entry >> 10) as u8;
-                return Ok((nbits >= len).then_some((entry & 0x3FF, len)));
-            }
-            let mut code = 0u16;
-            for len in 1..=self.max_bits {
-                if nbits < len {
-                    return Ok(None);
-                }
-                code = (code << 1) | (((bits >> (len - 1)) & 1) as u16);
-                let l = len as usize;
-                let (cnt, fc) = (self.counts[l], self.first_code[l]);
-                if code >= fc && (code - fc) < cnt {
-                    return Ok(Some((self.syms[self.first_sym[l] as usize + (code - fc) as usize], len)));
-                }
-            }
-            Err(CE::InvalidData)
+    }
+
+    #[derive(Clone, Debug)]
+    struct DynTables {
+        lit: HuffTable,
+        dist: HuffTable,
+        cl_lens: [u8; 19],
+        code_lens: [u8; 320],
+    }
+
+    impl DynTables {
+        fn new() -> Self {
+            Self { lit: HuffTable::empty(), dist: HuffTable::empty(), cl_lens: [0; 19], code_lens: [0; 320] }
         }
     }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum InfState {
         BlockHeader,
@@ -383,71 +630,112 @@ mod inflate {
         Done,
         Errored(CE),
     }
-    #[doc = "Pure-Rust, zero-dependency streaming RFC 1951 DEFLATE decoder implementing [`StreamCodec`]."]
+
+    /// Pure-Rust, zero-dependency streaming RFC 1951 DEFLATE decoder implementing [`StreamCodec`].
     #[derive(Clone, Debug)]
     pub struct DeflateDecoder {
         state: InfState,
         bfinal: bool,
-        bits: u64,
+        use_fixed: bool,
         nbits: u8,
         stored_rem: u16,
-        hlit: usize,
-        hdist: usize,
-        hclen: usize,
-        cl_idx: usize,
-        cl_lens: [u8; 19],
-        code_lens: [u8; 320],
-        lit_tab: HuffTable,
-        dist_tab: HuffTable,
-        cl_tab: HuffTable,
-        window: Vec<u8>,
+        hlit: u16,
+        hdist: u16,
+        hclen: u8,
+        cl_idx: u16,
+        bits: u64,
         win_pos: usize,
         win_filled: usize,
+        window: Vec<u8>,
+        dyn_tables: Option<Box<DynTables>>,
     }
+
+    const _: () = assert!(core::mem::size_of::<DeflateDecoder>() <= 96);
+
     impl Default for DeflateDecoder {
         #[inline]
         fn default() -> Self {
             Self::new()
         }
     }
+
     impl DeflateDecoder {
-        #[doc = "Creates a new streaming RFC 1951 DEFLATE decoder (lazily allocates its 32 KiB sliding window on first use)."]
+        /// Creates a new streaming RFC 1951 DEFLATE decoder (lazily allocates its 32 KiB sliding window and dynamic tables on first use).
         #[inline]
         pub fn new() -> Self {
             Self {
                 state: InfState::BlockHeader,
                 bfinal: false,
-                bits: 0,
+                use_fixed: false,
                 nbits: 0,
                 stored_rem: 0,
                 hlit: 0,
                 hdist: 0,
                 hclen: 0,
                 cl_idx: 0,
-                cl_lens: [0; 19],
-                code_lens: [0; 320],
-                lit_tab: HuffTable::empty(),
-                dist_tab: HuffTable::empty(),
-                cl_tab: HuffTable::empty(),
-                window: Vec::new(),
+                bits: 0,
                 win_pos: 0,
                 win_filled: 0,
+                window: Vec::new(),
+                dyn_tables: None,
             }
         }
+
         #[inline(always)]
         fn ensure_window(&mut self) {
             if self.window.len() != WIN_SIZE {
                 self.window.resize(WIN_SIZE, 0);
             }
         }
+
         #[inline(always)]
-        fn refill(&mut self, input: &[u8], in_pos: &mut usize) {
-            while self.nbits <= 56 && *in_pos < input.len() {
-                self.bits |= u64::from(input[*in_pos]) << self.nbits;
-                self.nbits += 8;
-                *in_pos += 1;
+        fn ensure_dyn_tables(&mut self) -> &mut DynTables {
+            self.dyn_tables.get_or_insert_with(|| Box::new(DynTables::new()))
+        }
+
+        #[inline(always)]
+        fn active_lit_view(&self) -> HuffView<'_> {
+            if self.use_fixed {
+                FIXED_LIT.as_view()
+            } else if let Some(dt) = self.dyn_tables.as_deref() {
+                dt.lit.as_view()
+            } else {
+                FIXED_LIT.as_view()
             }
         }
+
+        #[inline(always)]
+        fn active_dist_view(&self) -> HuffView<'_> {
+            if self.use_fixed {
+                FIXED_DIST.as_view()
+            } else if let Some(dt) = self.dyn_tables.as_deref() {
+                dt.dist.as_view()
+            } else {
+                FIXED_DIST.as_view()
+            }
+        }
+
+        #[inline(always)]
+        fn refill(&mut self, input: &[u8], in_pos: &mut usize) {
+            if self.nbits < 56 {
+                if let Some(chunk) = input[*in_pos..].first_chunk::<8>() {
+                    let word = u64::from_le_bytes(*chunk);
+                    let avail_bytes = (63 - self.nbits) >> 3;
+                    let new_nbits = self.nbits + (avail_bytes << 3);
+                    self.bits |= word << self.nbits;
+                    self.bits &= (1u64 << new_nbits) - 1;
+                    self.nbits = new_nbits;
+                    *in_pos += avail_bytes as usize;
+                    return;
+                }
+                while self.nbits <= 56 && *in_pos < input.len() {
+                    self.bits |= u64::from(input[*in_pos]) << self.nbits;
+                    self.nbits += 8;
+                    *in_pos += 1;
+                }
+            }
+        }
+
         #[inline(always)]
         fn take_bits(&mut self, n: u8) -> Option<u32> {
             if self.nbits < n {
@@ -458,6 +746,7 @@ mod inflate {
             self.nbits -= n;
             Some(v)
         }
+
         #[inline(always)]
         fn push_byte(&mut self, b: u8, output: &mut [u8], out_pos: &mut usize) {
             self.window[self.win_pos] = b;
@@ -468,13 +757,79 @@ mod inflate {
             output[*out_pos] = b;
             *out_pos += 1;
         }
-        fn build_fixed_tables(&mut self) -> Result<(), CE> {
-            let mut lit = [8u8; 288];
-            lit[144..256].fill(9);
-            lit[256..280].fill(7);
-            self.lit_tab.build(&lit, false)?;
-            self.dist_tab.build(&[5u8; 32], true)
+
+        #[inline]
+        fn push_slice_to_window(&mut self, data: &[u8]) {
+            let len = data.len();
+            if len == 0 {
+                return;
+            }
+            if len >= WIN_SIZE {
+                self.window[..WIN_SIZE].copy_from_slice(&data[len - WIN_SIZE..]);
+                self.win_pos = 0;
+                self.win_filled = WIN_SIZE;
+                return;
+            }
+            let first = (WIN_SIZE - self.win_pos).min(len);
+            self.window[self.win_pos..self.win_pos + first].copy_from_slice(&data[..first]);
+            if first < len {
+                self.window[..len - first].copy_from_slice(&data[first..]);
+            }
+            self.win_pos = (self.win_pos + len) & WIN_MASK;
+            self.win_filled = (self.win_filled + len).min(WIN_SIZE);
         }
+
+        #[inline]
+        fn fill_window_byte(&mut self, b: u8, len: usize) {
+            if len >= WIN_SIZE {
+                self.window[..WIN_SIZE].fill(b);
+                self.win_pos = 0;
+                self.win_filled = WIN_SIZE;
+                return;
+            }
+            let first = (WIN_SIZE - self.win_pos).min(len);
+            self.window[self.win_pos..self.win_pos + first].fill(b);
+            if first < len {
+                self.window[..len - first].fill(b);
+            }
+            self.win_pos = (self.win_pos + len) & WIN_MASK;
+            self.win_filled = (self.win_filled + len).min(WIN_SIZE);
+        }
+
+        #[inline]
+        fn copy_from_window(&self, dist: usize, dst: &mut [u8]) {
+            let src = self.win_pos.wrapping_sub(dist) & WIN_MASK;
+            let first = (WIN_SIZE - src).min(dst.len());
+            dst[..first].copy_from_slice(&self.window[src..src + first]);
+            if first < dst.len() {
+                let second = dst.len() - first;
+                dst[first..].copy_from_slice(&self.window[..second]);
+            }
+        }
+
+        #[inline]
+        fn copy_match(&mut self, take: usize, dist: usize, output: &mut [u8], out_pos: &mut usize) {
+            let start = *out_pos;
+            if dist == 1 {
+                let b = self.window[self.win_pos.wrapping_sub(1) & WIN_MASK];
+                output[start..start + take].fill(b);
+                self.fill_window_byte(b, take);
+            } else if dist >= take {
+                self.copy_from_window(dist, &mut output[start..start + take]);
+                self.push_slice_to_window(&output[start..start + take]);
+            } else {
+                self.copy_from_window(dist, &mut output[start..start + dist]);
+                let mut copied = dist;
+                while copied < take {
+                    let step = copied.min(take - copied);
+                    output.copy_within(start..start + step, start + copied);
+                    copied += step;
+                }
+                self.push_slice_to_window(&output[start..start + take]);
+            }
+            *out_pos = start + take;
+        }
+
         #[inline]
         fn rewind_unused_bytes(&mut self, in_pos: &mut usize) {
             let back = ((self.nbits / 8) as usize).min(*in_pos);
@@ -484,6 +839,7 @@ mod inflate {
                 self.bits &= (1u64 << self.nbits) - 1;
             }
         }
+
         #[inline]
         fn drain_unused_bytes(&mut self, dst: &mut [u8]) -> usize {
             let pad = self.nbits & 7;
@@ -499,6 +855,7 @@ mod inflate {
             n
         }
     }
+
     impl StreamCodec for DeflateDecoder {
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
             if let InfState::Errored(e) = self.state {
@@ -524,10 +881,13 @@ mod inflate {
                                 self.state = InfState::StoredLen;
                             }
                             1 => {
-                                self.build_fixed_tables()?;
+                                self.use_fixed = true;
                                 self.state = InfState::HuffLitLen;
                             }
-                            2 => self.state = InfState::DynHeader,
+                            2 => {
+                                self.use_fixed = false;
+                                self.state = InfState::DynHeader;
+                            }
                             _ => return Err(CE::InvalidData),
                         }
                     }
@@ -558,11 +918,12 @@ mod inflate {
                                 self.push_byte(b, output, &mut out_pos);
                                 self.stored_rem -= 1;
                             } else if in_pos < input.len() {
-                                let av = (input.len() - in_pos).min(output.len() - out_pos).min(self.stored_rem as usize);
-                                for &b in &input[in_pos..in_pos + av] {
-                                    self.push_byte(b, output, &mut out_pos);
-                                }
+                                let av = (input.len() - in_pos).min(output.len() - out_pos).min(usize::from(self.stored_rem));
+                                let src = &input[in_pos..in_pos + av];
+                                output[out_pos..out_pos + av].copy_from_slice(src);
+                                self.push_slice_to_window(src);
                                 in_pos += av;
+                                out_pos += av;
                                 self.stored_rem -= av as u16;
                             } else {
                                 return Ok(false);
@@ -579,39 +940,47 @@ mod inflate {
                         let Some(v) = self.take_bits(14) else {
                             return Ok(false);
                         };
-                        (self.hlit, self.hdist, self.hclen) = ((v & 0x1F) as usize + 257, ((v >> 5) & 0x1F) as usize + 1, ((v >> 10) & 0x0F) as usize + 4);
-                        bail_if!(self.hlit > 286 || self.hdist > 30, CE::InvalidData);
-                        (self.cl_lens, self.cl_idx, self.state) = ([0; 19], 0, InfState::DynCodeLens);
+                        let hlit = (v & 0x1F) as u16 + 257;
+                        let hdist = ((v >> 5) & 0x1F) as u16 + 1;
+                        let hclen = ((v >> 10) & 0x0F) as u8 + 4;
+                        bail_if!(hlit > 286 || hdist > 30, CE::InvalidData);
+                        (self.hlit, self.hdist, self.hclen, self.cl_idx) = (hlit, hdist, hclen, 0);
+                        self.ensure_dyn_tables().cl_lens = [0; 19];
+                        self.state = InfState::DynCodeLens;
                     }
                     InfState::DynCodeLens => {
-                        while self.cl_idx < self.hclen {
+                        while usize::from(self.cl_idx) < usize::from(self.hclen) {
                             self.refill(input, &mut in_pos);
                             let Some(v) = self.take_bits(3) else {
                                 return Ok(false);
                             };
-                            self.cl_lens[CL_ORDER[self.cl_idx]] = v as u8;
+                            let idx = CL_ORDER[usize::from(self.cl_idx)];
+                            self.ensure_dyn_tables().cl_lens[idx] = v as u8;
                             self.cl_idx += 1;
                         }
-                        self.cl_tab.build(&self.cl_lens, false)?;
+                        let dt = self.ensure_dyn_tables();
+                        dt.lit.build(&dt.cl_lens, false)?;
                         (self.cl_idx, self.state) = (0, InfState::DynLengths);
                     }
                     InfState::DynLengths => {
-                        let total = self.hlit + self.hdist;
-                        while self.cl_idx < total {
+                        let total = usize::from(self.hlit) + usize::from(self.hdist);
+                        while usize::from(self.cl_idx) < total {
                             self.refill(input, &mut in_pos);
-                            let Some((sym, bu)) = self.cl_tab.decode(self.bits, self.nbits)? else {
+                            let Some((sym, bu)) = self.dyn_tables.as_deref().ok_or(CE::InvalidData)?.lit.as_view().decode(self.bits, self.nbits)? else {
                                 return Ok(false);
                             };
+                            let cur = usize::from(self.cl_idx);
                             if sym <= 15 {
                                 self.bits >>= bu;
                                 self.nbits -= bu;
-                                self.code_lens[self.cl_idx] = sym as u8;
+                                self.ensure_dyn_tables().code_lens[cur] = sym as u8;
                                 self.cl_idx += 1;
                             } else {
                                 let (eb, base, val) = match sym {
                                     16 => {
-                                        bail_if!(self.cl_idx == 0, CE::InvalidData);
-                                        (2u8, 3usize, self.code_lens[self.cl_idx - 1])
+                                        bail_if!(cur == 0, CE::InvalidData);
+                                        let prev = self.dyn_tables.as_deref().ok_or(CE::InvalidData)?.code_lens[cur - 1];
+                                        (2u8, 3usize, prev)
                                     }
                                     17 => (3, 3, 0),
                                     18 => (7, 11, 0),
@@ -625,19 +994,21 @@ mod inflate {
                                 let rep = base + (self.bits & ((1u64 << eb) - 1)) as usize;
                                 self.bits >>= eb;
                                 self.nbits -= eb;
-                                bail_if!(self.cl_idx + rep > total, CE::InvalidData);
-                                self.code_lens[self.cl_idx..self.cl_idx + rep].fill(val);
-                                self.cl_idx += rep;
+                                bail_if!(cur + rep > total, CE::InvalidData);
+                                self.ensure_dyn_tables().code_lens[cur..cur + rep].fill(val);
+                                self.cl_idx = (cur + rep) as u16;
                             }
                         }
-                        bail_if!(self.code_lens[256] == 0, CE::InvalidData);
-                        self.lit_tab.build(&self.code_lens[..self.hlit], false)?;
-                        self.dist_tab.build(&self.code_lens[self.hlit..total], true)?;
+                        let hlit = usize::from(self.hlit);
+                        let dt = self.ensure_dyn_tables();
+                        bail_if!(dt.code_lens[256] == 0, CE::InvalidData);
+                        dt.lit.build(&dt.code_lens[..hlit], false)?;
+                        dt.dist.build(&dt.code_lens[hlit..total], true)?;
                         self.state = InfState::HuffLitLen;
                     }
-                    InfState::HuffLitLen => {
+                    InfState::HuffLitLen => loop {
                         self.refill(input, &mut in_pos);
-                        let Some((sym, bu)) = self.lit_tab.decode(self.bits, self.nbits)? else {
+                        let Some((sym, bu)) = self.active_lit_view().decode(self.bits, self.nbits)? else {
                             return Ok(false);
                         };
                         if sym < 256 {
@@ -651,16 +1022,18 @@ mod inflate {
                             self.bits >>= bu;
                             self.nbits -= bu;
                             self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
+                            break;
                         } else if sym <= 285 {
                             self.bits >>= bu;
                             self.nbits -= bu;
                             let idx = (sym - 257) as usize;
                             let (b, e) = (LEN_BASE[idx], LEN_EXTRA[idx]);
                             self.state = if e == 0 { InfState::HuffDist(b) } else { InfState::HuffLenExtra(b, e) };
+                            break;
                         } else {
                             return Err(CE::InvalidData);
                         }
-                    }
+                    },
                     InfState::HuffLenExtra(base, extra) => {
                         self.refill(input, &mut in_pos);
                         let Some(v) = self.take_bits(extra) else {
@@ -670,7 +1043,7 @@ mod inflate {
                     }
                     InfState::HuffDist(len) => {
                         self.refill(input, &mut in_pos);
-                        let Some((sym, bu)) = self.dist_tab.decode(self.bits, self.nbits)? else {
+                        let Some((sym, bu)) = self.active_dist_view().decode(self.bits, self.nbits)? else {
                             return Ok(false);
                         };
                         bail_if!(sym >= 30, CE::InvalidData);
@@ -694,11 +1067,10 @@ mod inflate {
                         self.state = InfState::Copy(len, dist);
                     }
                     InfState::Copy(mut rem, dist) => {
-                        let d = usize::from(dist);
-                        while rem > 0 && out_pos < output.len() {
-                            let b = self.window[self.win_pos.wrapping_sub(d) & WIN_MASK];
-                            self.push_byte(b, output, &mut out_pos);
-                            rem -= 1;
+                        let take = usize::from(rem).min(output.len() - out_pos);
+                        if take > 0 {
+                            self.copy_match(take, usize::from(dist), output, &mut out_pos);
+                            rem -= take as u16;
                         }
                         if rem == 0 {
                             self.state = InfState::HuffLitLen;
@@ -716,14 +1088,17 @@ mod inflate {
             })();
             finish_step(res, is_eof, in_pos, input.len(), out_pos, |e| self.state = InfState::Errored(e))
         }
+
         #[inline(always)]
         fn is_finished(&self) -> bool {
             matches!(self.state, InfState::Done)
         }
+
         fn reset(&mut self) {
-            (self.state, self.bfinal, self.bits, self.nbits, self.stored_rem, self.win_pos, self.win_filled) = (InfState::BlockHeader, false, 0, 0, 0, 0, 0);
+            (self.state, self.bfinal, self.use_fixed, self.bits, self.nbits, self.stored_rem, self.win_pos, self.win_filled) = (InfState::BlockHeader, false, false, 0, 0, 0, 0, 0);
         }
     }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ZlibState {
         Header,
@@ -732,7 +1107,8 @@ mod inflate {
         Done,
         Errored(CE),
     }
-    #[doc = "Pure-Rust, zero-dependency streaming RFC 1950 zlib decoder implementing [`StreamCodec`]."]
+
+    /// Pure-Rust, zero-dependency streaming RFC 1950 zlib decoder implementing [`StreamCodec`].
     #[derive(Clone, Debug)]
     pub struct ZlibDecoder {
         state: ZlibState,
@@ -741,24 +1117,30 @@ mod inflate {
         buf_len: u8,
         adler: u32,
     }
+
     impl Default for ZlibDecoder {
         #[inline]
         fn default() -> Self {
             Self::new()
         }
     }
+
     impl ZlibDecoder {
-        #[doc = "Creates a new streaming RFC 1950 zlib decoder."]
+        /// Creates a new streaming RFC 1950 zlib decoder.
         #[inline]
         pub fn new() -> Self {
             Self { state: ZlibState::Header, deflate: DeflateDecoder::new(), buf: [0; 4], buf_len: 0, adler: 1 }
         }
     }
+
     impl StreamCodec for ZlibDecoder {
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
             if let ZlibState::Errored(e) = self.state {
                 return Err(e);
             } else if matches!(self.state, ZlibState::Done) {
+                if !input.is_empty() {
+                    return Err(CE::AlreadyFinished);
+                }
                 return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
             }
             let (mut in_pos, mut out_pos) = (0usize, 0usize);
@@ -801,16 +1183,19 @@ mod inflate {
             })();
             finish_step(res, is_eof, in_pos, input.len(), out_pos, |e| self.state = ZlibState::Errored(e))
         }
+
         #[inline(always)]
         fn is_finished(&self) -> bool {
             matches!(self.state, ZlibState::Done)
         }
+
         fn reset(&mut self) {
             self.state = ZlibState::Header;
             self.deflate.reset();
             (self.buf_len, self.adler) = (0, 1);
         }
     }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum GzipState {
         Header,
@@ -821,10 +1206,12 @@ mod inflate {
         Fhcrc,
         Body,
         Trailer,
+        MemberEnd,
         Done,
         Errored(CE),
     }
-    #[doc = "Pure-Rust, zero-dependency streaming RFC 1952 gzip decoder implementing [`StreamCodec`]."]
+
+    /// Pure-Rust, zero-dependency streaming RFC 1952 gzip decoder supporting multi-member streams and bounded header DoS protection.
     #[derive(Clone, Debug)]
     pub struct GzipDecoder {
         state: GzipState,
@@ -833,21 +1220,42 @@ mod inflate {
         buf_len: u8,
         flg: u8,
         skip_rem: u16,
+        header_bytes: u32,
+        max_header_bytes: u32,
         crc: u32,
         isize_mod: u32,
     }
+
     impl Default for GzipDecoder {
         #[inline]
         fn default() -> Self {
             Self::new()
         }
     }
+
     impl GzipDecoder {
-        #[doc = "Creates a new streaming RFC 1952 gzip decoder."]
+        /// Creates a new streaming RFC 1952 gzip decoder with a default 64 KiB header byte cap.
         #[inline]
         pub fn new() -> Self {
-            Self { state: GzipState::Header, deflate: DeflateDecoder::new(), buf: [0; 10], buf_len: 0, flg: 0, skip_rem: 0, crc: 0, isize_mod: 0 }
+            Self { state: GzipState::Header, deflate: DeflateDecoder::new(), buf: [0; 10], buf_len: 0, flg: 0, skip_rem: 0, header_bytes: 0, max_header_bytes: DEFAULT_MAX_GZIP_HEADER_BYTES, crc: 0, isize_mod: 0 }
         }
+
+        /// Configures the maximum cumulative gzip header bytes allowed without producing output (default: 64 KiB).
+        #[inline(always)]
+        pub const fn with_max_header_bytes(mut self, max_header_bytes: usize) -> Self {
+            self.max_header_bytes = if max_header_bytes > u32::MAX as usize { u32::MAX } else { max_header_bytes as u32 };
+            self
+        }
+
+        #[inline(always)]
+        fn charge_header(&mut self, bytes: usize) -> Result<(), CE> {
+            let add = u32::try_from(bytes).unwrap_or(u32::MAX);
+            let next = self.header_bytes.saturating_add(add);
+            bail_if!(next > self.max_header_bytes, CE::InvalidData);
+            self.header_bytes = next;
+            Ok(())
+        }
+
         #[inline]
         fn next_hdr_state(&self, after: GzipState) -> GzipState {
             let (f, rank) = (
@@ -873,18 +1281,25 @@ mod inflate {
             }
         }
     }
+
     impl StreamCodec for GzipDecoder {
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
             if let GzipState::Errored(e) = self.state {
                 return Err(e);
             } else if matches!(self.state, GzipState::Done) {
+                if !input.is_empty() {
+                    return Err(CE::AlreadyFinished);
+                }
                 return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
             }
             let (mut in_pos, mut out_pos) = (0usize, 0usize);
             let res: Result<bool, CE> = (|| loop {
                 match self.state {
                     GzipState::Header => {
-                        if !fill_fixed(&mut self.buf, &mut self.buf_len, 10, input, &mut in_pos) {
+                        let before = in_pos;
+                        let ready = fill_fixed(&mut self.buf, &mut self.buf_len, 10, input, &mut in_pos);
+                        self.charge_header(in_pos - before)?;
+                        if !ready {
                             return Ok(false);
                         }
                         bail_if!(self.buf[0] != 0x1F || self.buf[1] != 0x8B, CE::InvalidData);
@@ -893,13 +1308,17 @@ mod inflate {
                         self.state = self.next_hdr_state(GzipState::Header);
                     }
                     GzipState::ExtraLen => {
-                        if !fill_fixed(&mut self.buf, &mut self.buf_len, 2, input, &mut in_pos) {
+                        let before = in_pos;
+                        let ready = fill_fixed(&mut self.buf, &mut self.buf_len, 2, input, &mut in_pos);
+                        self.charge_header(in_pos - before)?;
+                        if !ready {
                             return Ok(false);
                         }
                         (self.skip_rem, self.buf_len, self.state) = (u16::from_le_bytes([self.buf[0], self.buf[1]]), 0, GzipState::ExtraData);
                     }
                     GzipState::ExtraData => {
-                        let take = (self.skip_rem as usize).min(input.len() - in_pos);
+                        let take = usize::from(self.skip_rem).min(input.len() - in_pos);
+                        self.charge_header(take)?;
                         in_pos += take;
                         self.skip_rem -= take as u16;
                         if self.skip_rem > 0 {
@@ -909,16 +1328,26 @@ mod inflate {
                     }
                     GzipState::Fname | GzipState::Fcomment => {
                         let cur = self.state;
-                        if let Some(nul) = crate::find_byte_simd(&input[in_pos..], 0) {
+                        let rem_budget = (self.max_header_bytes.saturating_sub(self.header_bytes)) as usize;
+                        let avail = input.len() - in_pos;
+                        let scan_len = avail.min(rem_budget);
+                        if let Some(nul) = crate::find_byte_simd(&input[in_pos..in_pos + scan_len], 0) {
+                            self.charge_header(nul + 1)?;
                             in_pos += nul + 1;
                             self.state = self.next_hdr_state(cur);
+                        } else if avail > rem_budget {
+                            return Err(CE::InvalidData);
                         } else {
+                            self.charge_header(avail)?;
                             in_pos = input.len();
                             return Ok(false);
                         }
                     }
                     GzipState::Fhcrc => {
-                        if !fill_fixed(&mut self.buf, &mut self.buf_len, 2, input, &mut in_pos) {
+                        let before = in_pos;
+                        let ready = fill_fixed(&mut self.buf, &mut self.buf_len, 2, input, &mut in_pos);
+                        self.charge_header(in_pos - before)?;
+                        if !ready {
                             return Ok(false);
                         }
                         (self.buf_len, self.state) = (0, GzipState::Body);
@@ -926,6 +1355,7 @@ mod inflate {
                     GzipState::Body => {
                         let p = self.deflate.process(&input[in_pos..], &mut output[out_pos..], is_eof)?;
                         if p.produced > 0 {
+                            self.header_bytes = 0;
                             self.crc = crc32_update(self.crc, &output[out_pos..out_pos + p.produced]);
                             self.isize_mod = self.isize_mod.wrapping_add(p.produced as u32);
                             out_pos += p.produced;
@@ -944,8 +1374,20 @@ mod inflate {
                         }
                         bail_if!(u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) != self.crc, CE::ChecksumMismatch);
                         bail_if!(u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) != self.isize_mod, CE::LengthMismatch);
-                        self.state = GzipState::Done;
-                        return Ok(true);
+                        self.state = GzipState::MemberEnd;
+                    }
+                    GzipState::MemberEnd => {
+                        if in_pos < input.len() {
+                            bail_if!(input[in_pos] != 0x1F, CE::InvalidData);
+                            self.deflate.reset();
+                            (self.buf_len, self.flg, self.skip_rem, self.crc, self.isize_mod) = (0, 0, 0, 0, 0);
+                            self.state = GzipState::Header;
+                        } else if is_eof {
+                            self.state = GzipState::Done;
+                            return Ok(true);
+                        } else {
+                            return Ok(false);
+                        }
                     }
                     GzipState::Done => return Ok(true),
                     GzipState::Errored(e) => return Err(e),
@@ -953,49 +1395,155 @@ mod inflate {
             })();
             finish_step(res, is_eof, in_pos, input.len(), out_pos, |e| self.state = GzipState::Errored(e))
         }
+
         #[inline(always)]
         fn is_finished(&self) -> bool {
             matches!(self.state, GzipState::Done)
         }
+
         fn reset(&mut self) {
             self.state = GzipState::Header;
             self.deflate.reset();
-            (self.buf_len, self.flg, self.skip_rem, self.crc, self.isize_mod) = (0, 0, 0, 0, 0);
+            (self.buf_len, self.flg, self.skip_rem, self.header_bytes, self.crc, self.isize_mod) = (0, 0, 0, 0, 0, 0);
         }
     }
-    #[doc = "Streaming [`Body`] adapter applying any [`StreamCodec`] (such as `BoundedDecoder<GzipDecoder>`) to an inner body."]
+
+    /// Streaming [`Body`] adapter applying any [`StreamCodec`] (such as `BoundedDecoder<GzipDecoder>`) to an inner body.
     #[derive(Debug)]
     pub struct CodecBody<B: Body, C, const OUT: usize = 8192> {
         inner: B,
         codec: C,
+        current_in: Option<B::Data>,
+        cur_pos: usize,
         pending_in: Vec<u8>,
         in_pos: usize,
+        scratch: Vec<u8>,
         pending_trailers: Option<B::Trailers>,
         inner_eof: bool,
+        codec_done: bool,
         done: bool,
     }
+
     impl<B: Body, C, const OUT: usize> CodecBody<B, C, OUT> {
-        #[doc = "Wraps `inner` and `codec` into a streaming [`Body`] adapter."]
+        /// Wraps `inner` and `codec` into a streaming [`Body`] adapter.
         #[inline]
         pub fn new(inner: B, codec: C) -> Self {
-            Self { inner, codec, pending_in: Vec::new(), in_pos: 0, pending_trailers: None, inner_eof: false, done: false }
+            Self { inner, codec, current_in: None, cur_pos: 0, pending_in: Vec::new(), in_pos: 0, scratch: Vec::new(), pending_trailers: None, inner_eof: false, codec_done: false, done: false }
         }
-        #[doc = "Returns a shared reference to the underlying body."]
+
+        /// Returns a shared reference to the underlying body.
         #[inline(always)]
         pub const fn inner(&self) -> &B {
             &self.inner
         }
-        #[doc = "Returns a shared reference to the codec."]
+
+        /// Returns a shared reference to the codec.
         #[inline(always)]
         pub const fn codec(&self) -> &C {
             &self.codec
         }
-        #[doc = "Consumes this adapter and returns the underlying body and codec."]
+
+        /// Consumes this adapter and returns the underlying body and codec.
         #[inline]
         pub fn into_parts(self) -> (B, C) {
             (self.inner, self.codec)
         }
     }
+
+    impl<B, C, const OUT: usize> CodecBody<B, C, OUT>
+    where
+        B: Body,
+        B::Data: AsRef<[u8]>,
+        B::Error: Into<CE>,
+    {
+        fn compact_pending(&mut self) {
+            if self.in_pos >= self.pending_in.len() {
+                self.pending_in.clear();
+                self.in_pos = 0;
+            } else if self.in_pos >= self.pending_in.len() / 2 {
+                let rem = self.pending_in.len() - self.in_pos;
+                self.pending_in.copy_within(self.in_pos.., 0);
+                self.pending_in.truncate(rem);
+                self.in_pos = 0;
+            }
+        }
+
+        fn pull_next_input(&mut self, append_to_pending: bool) -> Result<(), CE> {
+            if append_to_pending {
+                self.compact_pending();
+                if let Some(cur) = self.current_in.take() {
+                    let s = cur.as_ref();
+                    if self.cur_pos < s.len() {
+                        self.pending_in.extend_from_slice(&s[self.cur_pos..]);
+                    }
+                    self.cur_pos = 0;
+                }
+            }
+            loop {
+                match self.inner.next_frame() {
+                    Ok(Some(BodyFrame::Data(d))) => {
+                        let s = d.as_ref();
+                        if s.is_empty() {
+                            continue;
+                        }
+                        if append_to_pending || !self.pending_in.is_empty() {
+                            if self.pending_in.len().saturating_sub(self.in_pos).saturating_add(s.len()) > MAX_PENDING_IN_STALL.max(OUT) {
+                                self.done = true;
+                                return Err(CE::InvalidData);
+                            }
+                            self.pending_in.extend_from_slice(s);
+                        } else {
+                            self.current_in = Some(d);
+                            self.cur_pos = 0;
+                        }
+                        return Ok(());
+                    }
+                    Ok(Some(BodyFrame::Trailers(t))) => {
+                        self.pending_trailers = Some(t);
+                        self.inner_eof = true;
+                        return Ok(());
+                    }
+                    Ok(None) => {
+                        self.inner_eof = true;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        self.done = true;
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+
+        fn poll_trailers_after_codec_eof(&mut self) -> Result<Option<B::Trailers>, CE> {
+            if let Some(t) = self.pending_trailers.take() {
+                if self.inner_eof {
+                    self.done = true;
+                }
+                return Ok(Some(t));
+            }
+            while !self.inner_eof {
+                match self.inner.next_frame() {
+                    Ok(Some(BodyFrame::Trailers(t))) => {
+                        return Ok(Some(t));
+                    }
+                    Ok(Some(BodyFrame::Data(_))) => continue,
+                    Ok(None) => {
+                        self.inner_eof = true;
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        self.done = true;
+                        return Err(e.into());
+                    }
+                }
+            }
+            self.done = true;
+            Ok(None)
+        }
+    }
+
     impl<B, C, const OUT: usize> Body for CodecBody<B, C, OUT>
     where
         B: Body,
@@ -1006,60 +1554,95 @@ mod inflate {
         type Data = Vec<u8>;
         type Trailers = B::Trailers;
         type Error = CE;
+
         fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
             if self.done {
                 return Ok(None);
             }
-            let mut out = alloc::vec![0u8; OUT.max(64)];
+            if self.codec_done {
+                return Ok(self.poll_trailers_after_codec_eof()?.map(BodyFrame::Trailers));
+            }
+            let out_cap = OUT.max(64);
+            if self.scratch.len() != out_cap {
+                self.scratch.resize(out_cap, 0);
+            }
             loop {
-                if self.in_pos >= self.pending_in.len() && !self.inner_eof {
+                let has_pending = self.in_pos < self.pending_in.len();
+                let has_current = self.current_in.as_ref().is_some_and(|d| self.cur_pos < d.as_ref().len());
+                if !has_pending && !has_current && !self.inner_eof {
                     self.pending_in.clear();
                     self.in_pos = 0;
-                    match self.inner.next_frame() {
-                        Ok(Some(BodyFrame::Data(d))) => {
-                            let s = d.as_ref();
-                            if !s.is_empty() {
-                                self.pending_in.extend_from_slice(s);
+                    self.current_in = None;
+                    self.cur_pos = 0;
+                    self.pull_next_input(false)?;
+                }
+                let p = if self.in_pos < self.pending_in.len() {
+                    let res = self.codec.process(&self.pending_in[self.in_pos..], &mut self.scratch, self.inner_eof);
+                    match res {
+                        Ok(p) => {
+                            self.in_pos += p.consumed;
+                            if self.in_pos >= self.pending_in.len() {
+                                self.pending_in.clear();
+                                self.in_pos = 0;
                             }
-                        }
-                        Ok(Some(BodyFrame::Trailers(t))) => {
-                            self.pending_trailers = Some(t);
-                            self.inner_eof = true;
+                            p
                         }
                         Err(e) => {
                             self.done = true;
-                            return Err(e.into());
+                            return Err(e);
                         }
-                        Ok(None) => self.inner_eof = true,
                     }
-                }
-                let p = match self.codec.process(&self.pending_in[self.in_pos..], &mut out, self.inner_eof) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.done = true;
-                        return Err(e);
+                } else if let Some(ref cur) = self.current_in {
+                    let slice = &cur.as_ref()[self.cur_pos..];
+                    match self.codec.process(slice, &mut self.scratch, self.inner_eof) {
+                        Ok(p) => {
+                            self.cur_pos += p.consumed;
+                            if self.cur_pos >= cur.as_ref().len() {
+                                self.current_in = None;
+                                self.cur_pos = 0;
+                            }
+                            p
+                        }
+                        Err(e) => {
+                            self.done = true;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    match self.codec.process(&[], &mut self.scratch, self.inner_eof) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.done = true;
+                            return Err(e);
+                        }
                     }
                 };
-                self.in_pos += p.consumed;
+                if p.finished {
+                    self.codec_done = true;
+                }
                 if p.produced > 0 {
-                    out.truncate(p.produced);
-                    if p.finished && self.pending_trailers.is_none() {
+                    let data = self.scratch[..p.produced].to_vec();
+                    if self.codec_done && self.inner_eof && self.pending_trailers.is_none() {
                         self.done = true;
                     }
-                    return Ok(Some(BodyFrame::Data(out)));
-                } else if p.finished {
-                    self.done = true;
-                    return Ok(self.pending_trailers.take().map(BodyFrame::Trailers));
-                } else if p.consumed == 0 && self.inner_eof {
-                    self.done = true;
-                    return Err(CE::UnexpectedEof);
+                    return Ok(Some(BodyFrame::Data(data)));
+                } else if self.codec_done {
+                    return Ok(self.poll_trailers_after_codec_eof()?.map(BodyFrame::Trailers));
+                } else if p.consumed == 0 {
+                    if self.inner_eof {
+                        self.done = true;
+                        return Err(CE::UnexpectedEof);
+                    }
+                    self.pull_next_input(true)?;
                 }
             }
         }
+
         #[inline(always)]
         fn is_end_stream(&self) -> bool {
             self.done
         }
+
         #[inline(always)]
         fn size_hint(&self) -> SizeHint {
             if self.done {
@@ -1076,93 +1659,111 @@ pub use inflate::{CodecBody, DeflateDecoder, GzipDecoder, ZlibDecoder};
 
 #[cfg(feature = "std")]
 mod std_io {
+    use std::io::{self, ErrorKind, Read};
+
     use super::{CodecError, StreamCodec};
-    #[doc = "Streaming [`std::io::Read`] adapter applying any [`StreamCodec`] (such as `BoundedDecoder<GzipDecoder>`) to an underlying reader."]
+    use crate::io::SpillBuf;
+
+    const MAX_STALLED_INPUT_BYTES: usize = 64 * 1024;
+
+    /// Streaming [`std::io::Read`] adapter applying any [`StreamCodec`] (such as `BoundedDecoder<GzipDecoder>`) to an underlying reader.
     #[derive(Debug)]
     pub struct CodecReader<R, C, const BUF: usize = 8192> {
         reader: R,
         codec: C,
-        buf: alloc::vec::Vec<u8>,
-        pos: usize,
+        buf: SpillBuf<BUF>,
         eof: bool,
     }
+
     impl<R, C, const BUF: usize> CodecReader<R, C, BUF> {
-        #[doc = "Wraps `reader` and `codec` into a streaming [`std::io::Read`] adapter (lazily allocates its read buffer on first read)."]
+        /// Wraps `reader` and `codec` into a streaming [`std::io::Read`] adapter (lazily allocates its read buffer on first read).
         #[inline(always)]
         pub const fn new(reader: R, codec: C) -> Self {
-            Self { reader, codec, buf: alloc::vec::Vec::new(), pos: 0, eof: false }
+            Self { reader, codec, buf: SpillBuf::new(), eof: false }
         }
-        #[doc = "Returns a shared reference to the underlying codec."]
+
+        /// Returns a shared reference to the underlying codec.
         #[inline(always)]
         pub const fn codec(&self) -> &C {
             &self.codec
         }
-        #[doc = "Returns a mutable reference to the underlying codec."]
+
+        /// Returns a mutable reference to the underlying codec.
         #[inline(always)]
         pub const fn codec_mut(&mut self) -> &mut C {
             &mut self.codec
         }
-        #[doc = "Consumes this reader and returns the underlying `R`."]
+
+        /// Consumes this reader and returns the underlying `R`.
         #[inline]
         pub fn into_inner(self) -> R {
             self.reader
         }
     }
-    impl<R: std::io::Read, C: StreamCodec, const BUF: usize> CodecReader<R, C, BUF> {
-        fn read_more(&mut self, cap: usize) -> std::io::Result<bool> {
-            if self.pos >= self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
-            } else if self.pos > 0 {
-                let rem = self.buf.len() - self.pos;
-                self.buf.copy_within(self.pos.., 0);
-                self.buf.truncate(rem);
-                self.pos = 0;
-            }
-            let old = self.buf.len();
-            self.buf.resize(old + cap, 0);
-            match self.reader.read(&mut self.buf[old..]) {
-                Ok(0) => {
-                    self.buf.truncate(old);
-                    self.eof = true;
-                    Ok(true)
-                }
-                Ok(n) => {
-                    self.buf.truncate(old + n);
-                    Ok(true)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                    self.buf.truncate(old);
-                    Ok(false)
-                }
-                Err(e) => {
-                    self.buf.truncate(old);
-                    Err(e)
-                }
-            }
+
+    impl<R: Read, C: StreamCodec, const BUF: usize> CodecReader<R, C, BUF> {
+        #[inline]
+        fn refill(&mut self) -> io::Result<bool> {
+            let cap = BUF.max(64).max(MAX_STALLED_INPUT_BYTES);
+            self.buf.refill_state(&mut self.reader, &mut self.eof, cap, |e| e, || io::Error::new(ErrorKind::InvalidData, CodecError::InvalidData))
         }
     }
-    impl<R: std::io::Read, C: StreamCodec, const BUF: usize> std::io::Read for CodecReader<R, C, BUF> {
-        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+
+    impl<R: Read, C: StreamCodec, const BUF: usize> Read for CodecReader<R, C, BUF> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
             if out.is_empty() || self.codec.is_finished() {
                 return Ok(0);
             }
-            let cap = BUF.max(64);
             loop {
-                if self.pos >= self.buf.len() && !self.eof && !self.read_more(cap)? {
-                    continue;
+                self.buf.maybe_reset();
+                if self.buf.is_empty() && !self.eof {
+                    let _ = self.refill()?;
                 }
-                let p = self.codec.process(&self.buf[self.pos..], out, self.eof).map_err(|e: CodecError| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                self.pos += p.consumed;
+                let p = self.codec.process(self.buf.buffered(), out, self.eof).map_err(|e: CodecError| io::Error::new(ErrorKind::InvalidData, e))?;
+                self.buf.advance(p.consumed, true);
                 if p.produced > 0 || p.finished {
                     return Ok(p.produced);
                 }
                 if p.consumed == 0 {
                     if self.eof {
-                        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, CodecError::UnexpectedEof));
+                        return Err(io::Error::new(ErrorKind::UnexpectedEof, CodecError::UnexpectedEof));
                     }
-                    if !self.read_more(cap)? {
-                        continue;
+                    let _ = self.refill()?;
+                }
+            }
+        }
+
+        fn read_to_end(&mut self, out: &mut alloc::vec::Vec<u8>) -> io::Result<usize> {
+            if self.codec.is_finished() {
+                return Ok(0);
+            }
+            let start = out.len();
+            let chunk = BUF.max(4096);
+            loop {
+                self.buf.maybe_reset();
+                if self.buf.is_empty() && !self.eof {
+                    let _ = self.refill()?;
+                }
+                let old = out.len();
+                out.resize(old + chunk, 0);
+                let res = self.codec.process(self.buf.buffered(), &mut out[old..], self.eof);
+                match res {
+                    Ok(p) => {
+                        out.truncate(old + p.produced);
+                        self.buf.advance(p.consumed, true);
+                        if p.finished {
+                            return Ok(out.len() - start);
+                        }
+                        if p.produced == 0 && p.consumed == 0 {
+                            if self.eof {
+                                return Err(io::Error::new(ErrorKind::UnexpectedEof, CodecError::UnexpectedEof));
+                            }
+                            let _ = self.refill()?;
+                        }
+                    }
+                    Err(e) => {
+                        out.truncate(old);
+                        return Err(io::Error::new(ErrorKind::InvalidData, e));
                     }
                 }
             }

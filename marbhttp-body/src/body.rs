@@ -911,49 +911,12 @@ impl<B: Body> Iterator for BodyDataIter<B> {
     }
 }
 #[cfg(feature = "alloc")]
-macro_rules! define_box_body {
-    ($($doc:literal, $new_doc:literal, $name:ident $(+ $bound:path)*;)*) => {
-        $(
-            #[cfg(feature = "alloc")]
-            #[doc = $doc]
-            pub struct $name<D, T = (), E = Infallible> {
-                inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> $(+ $bound)* + 'static>,
-            }
-            #[cfg(feature = "alloc")]
-            impl<D, T, E> fmt::Debug for $name<D, T, E> {
-                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.debug_struct(stringify!($name)).finish_non_exhaustive()
-                }
-            }
-            #[cfg(feature = "alloc")]
-            impl<D: AsRef<[u8]>, T, E> $name<D, T, E> {
-                #[doc = $new_doc]
-                #[inline]
-                pub fn new<B: Body<Data = D, Trailers = T, Error = E> $(+ $bound)* + 'static>(body: B) -> Self {
-                    Self { inner: alloc::boxed::Box::new(body) }
-                }
-            }
-            #[cfg(feature = "alloc")]
-            impl<D: AsRef<[u8]>, T, E> Body for $name<D, T, E> {
-                type Data = D;
-                type Trailers = T;
-                type Error = E;
-                #[inline]
-                fn next_frame(&mut self) -> NextFrame<D, T, E> {
-                    self.inner.next_frame()
-                }
-                #[inline]
-                fn is_end_stream(&self) -> bool {
-                    self.inner.is_end_stream()
-                }
-                #[inline]
-                fn size_hint(&self) -> SizeHint {
-                    self.inner.size_hint()
-                }
-            }
-        )*
-    };
-}
+macro_rules! define_box_body { ($($doc:literal, $new_doc:literal, $name:ident $(+ $bound:path)*;)*) => { $(
+        #[cfg(feature = "alloc")] #[doc = $doc] pub struct $name<D, T = (), E = Infallible> { inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> $(+ $bound)* + 'static> }
+        #[cfg(feature = "alloc")] impl<D, T, E> fmt::Debug for $name<D, T, E> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct(stringify!($name)).finish_non_exhaustive() } }
+        #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> $name<D, T, E> { #[doc = $new_doc] #[inline] pub fn new<B: Body<Data = D, Trailers = T, Error = E> $(+ $bound)* + 'static>(body: B) -> Self { Self { inner: alloc::boxed::Box::new(body) } } }
+        #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> Body for $name<D, T, E> { type Data = D; type Trailers = T; type Error = E; #[inline] fn next_frame(&mut self) -> NextFrame<D, T, E> { self.inner.next_frame() } #[inline] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() } #[inline] fn size_hint(&self) -> SizeHint { self.inner.size_hint() } }
+    )* }; }
 #[cfg(feature = "alloc")]
 define_box_body!(
     "Type-erased, heap-allocated [`Body`] backed by dynamic dispatch.", "Boxes any compatible `Send + 'static` [`Body`] behind dynamic dispatch.", BoxBody + Send;

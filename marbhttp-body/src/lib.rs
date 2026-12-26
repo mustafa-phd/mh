@@ -73,140 +73,17 @@ pub use marbhttp_header_secure::{ByteSink, RequestMethod, ResponseFraming as Fra
 
 #[doc(hidden)]
 #[macro_export]
-macro_rules! define_body_error {
-    ($($(#[$em:meta])* $name:ident { $($v:ident => $msg:literal),* $(,)? })*) => {
-        $(
-            $(#[$em])*
-            #[repr(u8)]
-            #[non_exhaustive]
-            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-            pub enum $name {
-                $(#[doc = $msg] $v),*
-            }
-            impl $name {
-                #[doc(hidden)]
-                #[inline(always)]
-                pub const fn _to_u8(self) -> u8 {
-                    self as u8
-                }
-                #[doc(hidden)]
-                #[inline(always)]
-                pub const fn _from_u8(v: u8) -> Option<Self> {
-                    const T: &[$name] = &[$($name::$v),*];
-                    if (v as usize) < T.len() {
-                        Some(T[v as usize])
-                    } else {
-                        None
-                    }
-                }
-            }
-            impl core::fmt::Display for $name {
-                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                    f.write_str(match *self {
-                        $(Self::$v => $msg),*
-                    })
-                }
-            }
-            impl core::error::Error for $name {}
-        )*
-    };
-}
+macro_rules! define_body_error { ($($(#[$em:meta])* $name:ident { $($v:ident => $msg:literal),* $(,)? })*) => { $($(#[$em])* #[repr(u8)] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $msg] $v),* } impl $name { #[doc(hidden)] #[inline(always)] pub const fn _to_u8(self) -> u8 { self as u8 } #[doc(hidden)] #[inline(always)] pub const fn _from_u8(v: u8) -> Option<Self> { const T: &[$name] = &[$($name::$v),*]; if (v as usize) < T.len() { Some(T[v as usize]) } else { None } } } impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { $(Self::$v => $msg),* }) } } impl core::error::Error for $name {})* }; }
 #[doc(hidden)]
 #[macro_export]
-macro_rules! define_io_codec_error {
-    ($(#[$em:meta])* $name:ident, $var:ident($err:ty) => $vdoc:literal) => {
-        #[cfg(feature = "std")]
-        $(#[$em])*
-        #[non_exhaustive]
-        #[derive(Debug)]
-        pub enum $name {
-            #[doc = "Underlying I/O error."]
-            Io(std::io::Error),
-            #[doc = $vdoc]
-            $var($err),
-        }
-        #[cfg(feature = "std")]
-        impl core::fmt::Display for $name {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                match self {
-                    Self::Io(e) => core::fmt::Display::fmt(e, f),
-                    Self::$var(e) => core::fmt::Display::fmt(e, f),
-                }
-            }
-        }
-        #[cfg(feature = "std")]
-        impl core::error::Error for $name {
-            fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-                match self {
-                    Self::Io(e) => Some(e),
-                    Self::$var(e) => Some(e),
-                }
-            }
-        }
-        #[cfg(feature = "std")]
-        impl From<std::io::Error> for $name {
-            #[inline(always)]
-            fn from(e: std::io::Error) -> Self {
-                Self::Io(e)
-            }
-        }
-        #[cfg(feature = "std")]
-        impl From<$err> for $name {
-            #[inline(always)]
-            fn from(e: $err) -> Self {
-                Self::$var(e)
-            }
-        }
-    };
-}
+macro_rules! define_io_codec_error { ($(#[$em:meta])* $name:ident, $var:ident($err:ty) => $vdoc:literal) => { #[cfg(feature = "std")] $(#[$em])* #[non_exhaustive] #[derive(Debug)] pub enum $name { #[doc = "Underlying I/O error."] Io(std::io::Error), #[doc = $vdoc] $var($err) } #[cfg(feature = "std")] impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::Io(e) => core::fmt::Display::fmt(e, f), Self::$var(e) => core::fmt::Display::fmt(e, f) } } } #[cfg(feature = "std")] impl core::error::Error for $name { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::Io(e) => Some(e), Self::$var(e) => Some(e) } } } #[cfg(feature = "std")] impl From<std::io::Error> for $name { #[inline(always)] fn from(e: std::io::Error) -> Self { Self::Io(e) } } #[cfg(feature = "std")] impl From<$err> for $name { #[inline(always)] fn from(e: $err) -> Self { Self::$var(e) } } }; }
 #[doc(hidden)]
 #[macro_export]
-macro_rules! define_config_builders {
-    ($(#[$sm:meta])* $name:ident { $($f:ident : $t:ty = $d:expr => $w:ident : $doc:literal),* $(,)? }) => {
-        $(#[$sm])*
-        #[non_exhaustive]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub struct $name {
-            $(#[doc = $doc] pub $f: $t),*
-        }
-        impl $name {
-            #[doc = "Creates a new configuration with secure defaults."]
-            #[inline(always)]
-            pub const fn new() -> Self {
-                Self { $($f: $d),* }
-            }
-            $(
-                #[doc = $doc]
-                #[inline(always)]
-                pub const fn $w(mut self, $f: $t) -> Self {
-                    self.$f = $f;
-                    self
-                }
-            )*
-        }
-        impl Default for $name {
-            #[inline(always)]
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-    };
-}
+macro_rules! define_config_builders { ($(#[$sm:meta])* $name:ident { $($f:ident : $t:ty = $d:expr => $w:ident : $doc:literal),* $(,)? }) => { $(#[$sm])* #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct $name { $(#[doc = $doc] pub $f: $t),* } impl $name { #[doc = "Creates a new configuration with secure defaults."] #[inline(always)] pub const fn new() -> Self { Self { $($f: $d),* } } $(#[doc = $doc] #[inline(always)] pub const fn $w(mut self, $f: $t) -> Self { self.$f = $f; self })* } impl Default for $name { #[inline(always)] fn default() -> Self { Self::new() } } }; }
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_body_policy {
-    (
-        $cfg:ty,
-        $err:ty,
-        |$base_s:ident| $base:expr,
-        |$s1:ident, $b:ident, $p:ident, $nc:ident| $trl:expr,
-        |$s5:ident, $b5:ident, $p5:ident, $e5:ident, $nc5:ident| $trl_eol:expr,
-        |$s4:ident, $nm:ident| $fast_ok:expr,
-        |$s2:ident, $h1:ident, $v1:ident| $req:expr,
-        |$s3:ident, $h2:ident, $v2:ident, $code:ident, $m:ident| $resp:expr,
-        max_name: |$mn_s:ident| $max_name:expr,
-        ctl: $ctl:expr
-    ) => {
+    ($cfg:ty, $err:ty, |$base_s:ident| $base:expr, |$s1:ident, $b:ident, $p:ident, $nc:ident| $trl:expr, |$s5:ident, $b5:ident, $p5:ident, $e5:ident, $nc5:ident| $trl_eol:expr, |$s4:ident, $nm:ident| $fast_ok:expr, |$s2:ident, $h1:ident, $v1:ident| $req:expr, |$s3:ident, $h2:ident, $v2:ident, $code:ident, $m:ident| $resp:expr, max_name: |$mn_s:ident| $max_name:expr, ctl: $ctl:expr) => {
         impl $crate::BodyPolicy for $cfg {
             type Error = $err;
             #[inline(always)]
@@ -370,19 +247,7 @@ pub mod encode {
         value_control_free, ByteSink, SinkOverflow, SliceSink,
     };
 
-    define_body_error!(
-        #[doc = "Errors returned by outbound HTTP/1.1 body encoders."]
-        EncodeError {
-            SinkOverflow => "destination byte sink overflow",
-            AlreadyFinished => "body encoder already finished",
-            LengthOverflow => "body exceeds declared Content-Length",
-            IncompleteBody => "body shorter than declared Content-Length",
-            InvalidTrailerName => "invalid HTTP trailer header name",
-            InvalidTrailerValue => "invalid HTTP trailer header value",
-            ForbiddenTrailer => "forbidden HTTP trailer header",
-            InvalidFraming => "invalid outbound HTTP body framing",
-        }
-    );
+    define_body_error!(#[doc = "Errors returned by outbound HTTP/1.1 body encoders."] EncodeError { SinkOverflow => "destination byte sink overflow", AlreadyFinished => "body encoder already finished", LengthOverflow => "body exceeds declared Content-Length", IncompleteBody => "body shorter than declared Content-Length", InvalidTrailerName => "invalid HTTP trailer header name", InvalidTrailerValue => "invalid HTTP trailer header value", ForbiddenTrailer => "forbidden HTTP trailer header", InvalidFraming => "invalid outbound HTTP body framing" });
     type EE = EncodeError;
     macro_rules! impl_encoder_policy {
         () => {
@@ -404,8 +269,7 @@ pub mod encode {
             #[doc = "Replaces the encoder's policy and returns `self`."]
             #[inline(always)]
             pub const fn set_policy(mut self, policy: P) -> Self {
-                self.policy = policy;
-                self
+                (self.policy = policy, self).1
             }
             #[doc = "Frames `payload` as a zero-copy [`VectoredChunk`] without copying payload bytes."]
             #[inline]
@@ -1297,35 +1161,13 @@ pub mod encode {
 
 use {BodyError as BE, ChunkPullState as PS};
 type R<T> = Result<T, BodyError>;
-define_body_error!(
-    #[doc = "Errors returned by the syntax-level HTTP body decoders."]
-    BodyError {
-        Incomplete => "incomplete HTTP body",
-        MalformedChunkSize => "malformed chunk size",
-        ChunkSizeOverflow => "chunk size overflow",
-        MalformedChunkExtension => "malformed chunk extension",
-        MissingChunkTerminator => "missing chunk terminator",
-        MalformedTrailer => "malformed trailer",
-        BodyTooLarge => "body exceeds configured maximum size",
-        MalformedContentLength => "malformed Content-Length header",
-        FramingConflict => "conflicting HTTP body framing headers",
-        OverheadTooLarge => "chunked framing overhead exceeds limit",
-        ExpectationFailed => "unsupported HTTP Expect header (417 Expectation Failed)",
-    }
-);
-define_config_builders!(
-    #[doc = "Secure-by-default limits for body decoding."]
-    BodyConfig {
-        max_body: u64 = 16 * 1024 * 1024 => with_max_body : "Maximum decoded body size in bytes (default: 16 MiB).",
-        max_extension: usize = 1024 => with_max_extension : "Maximum chunk-extension byte length per chunk (default: 1024).",
-        max_total_ext_bytes: usize = 16 * 1024 => with_max_total_ext_bytes : "Maximum cumulative chunk-extension bytes across an entire chunked body (default: 16 KiB).",
-        strict_crlf: bool = true => with_strict_crlf : "Require strict `\\r\\n` line terminators (default: `true`).",
-        max_trailers: usize = 64 => with_max_trailers : "Maximum number of trailer header lines (default: 64).",
-        max_trailer_line: usize = 8192 => with_max_trailer_line : "Maximum byte length of a single trailer line excluding line terminator (default: 8192).",
-        max_total_trailer_bytes: usize = 16 * 1024 => with_max_total_trailer_bytes : "Maximum cumulative byte length of all trailer lines across a chunked body (default: 16 KiB).",
-        allow_te_list: bool = false => with_allow_te_list : "Accept RFC 9112 stacked `Transfer-Encoding` lists ending in a single `chunked` (default: `false`).",
-    }
-);
+define_body_error!(#[doc = "Errors returned by the syntax-level HTTP body decoders."] BodyError { Incomplete => "incomplete HTTP body", MalformedChunkSize => "malformed chunk size", ChunkSizeOverflow => "chunk size overflow", MalformedChunkExtension => "malformed chunk extension", MissingChunkTerminator => "missing chunk terminator", MalformedTrailer => "malformed trailer", BodyTooLarge => "body exceeds configured maximum size", MalformedContentLength => "malformed Content-Length header", FramingConflict => "conflicting HTTP body framing headers", OverheadTooLarge => "chunked framing overhead exceeds limit", ExpectationFailed => "unsupported HTTP Expect header (417 Expectation Failed)" });
+define_config_builders!(#[doc = "Secure-by-default limits for body decoding."] BodyConfig {
+    max_body: u64 = 16 * 1024 * 1024 => with_max_body : "Maximum decoded body size in bytes (default: 16 MiB).", max_extension: usize = 1024 => with_max_extension : "Maximum chunk-extension byte length per chunk (default: 1024).",
+    max_total_ext_bytes: usize = 16 * 1024 => with_max_total_ext_bytes : "Maximum cumulative chunk-extension bytes across an entire chunked body (default: 16 KiB).", strict_crlf: bool = true => with_strict_crlf : "Require strict `\\r\\n` line terminators (default: `true`).",
+    max_trailers: usize = 64 => with_max_trailers : "Maximum number of trailer header lines (default: 64).", max_trailer_line: usize = 8192 => with_max_trailer_line : "Maximum byte length of a single trailer line excluding line terminator (default: 8192).",
+    max_total_trailer_bytes: usize = 16 * 1024 => with_max_total_trailer_bytes : "Maximum cumulative byte length of all trailer lines across a chunked body (default: 16 KiB).", allow_te_list: bool = false => with_allow_te_list : "Accept RFC 9112 stacked `Transfer-Encoding` lists ending in a single `chunked` (default: `false`).",
+});
 #[doc = "Remaining decoded/outbound body payload size bounds (`lower`..=`upper`)."]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SizeHint {
@@ -1394,134 +1236,33 @@ pub struct Trailer<'a> {
     #[doc = "OWS-trimmed trailer field value bytes."]
     pub value: &'a [u8],
 }
-doc_struct!(
-    #[doc = "Result of one-shot in-place chunked decoding with decoded body, consumed, and trailer offsets."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct InPlaceDecoded {
-        decoded_len: usize => "Number of decoded body bytes compacted at `&buf[..decoded_len]`.";
-        consumed: usize => "Total input wire bytes consumed from the buffer.";
-        trailers_start: usize => "Start byte offset of raw trailers in the buffer.";
-        trailers_end: usize => "End byte offset of raw trailers in the buffer.";
-    }
-);
-impl_body_policy!(
-    BodyConfig,
-    BodyError,
-    |s| s,
-    |s, buf, pos, nc| {
-        if nc > s.max_trailers {
-            Err(BE::MalformedTrailer)
-        } else {
-            scan_trailer_line(buf, pos, s.strict_crlf, s.max_trailer_line)
-        }
-    },
-    |s, buf, pos, eol, nc| {
-        bail_if!(nc > s.max_trailers || eol - pos > s.max_trailer_line, BE::MalformedTrailer);
-        let col = find_colon_swar(&buf[pos..eol]);
-        bail_if!(col == 0 || col >= eol - pos, BE::MalformedTrailer);
-        Ok(col)
-    },
-    |_s, _n| true,
-    |s, headers, version| framing_keep_alive_expect_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, Framing::NoBody, s.allow_te_list, s.max_body),
-    |s, headers, version, code, method| {
-        wrap_response_framing_ka(code, method, s.max_body, |lim| {
-            framing_and_keep_alive_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Some(code), Framing::CloseDelimited, s.allow_te_list, lim)
-        })
-    },
-    max_name: |s| s.max_trailer_line,
-    ctl: false
-);
+doc_struct!(#[doc = "Result of one-shot in-place chunked decoding with decoded body, consumed, and trailer offsets."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct InPlaceDecoded { decoded_len: usize => "Number of decoded body bytes compacted at `&buf[..decoded_len]`."; consumed: usize => "Total input wire bytes consumed from the buffer."; trailers_start: usize => "Start byte offset of raw trailers in the buffer."; trailers_end: usize => "End byte offset of raw trailers in the buffer."; });
+impl_body_policy!(BodyConfig, BodyError, |s| s, |s, buf, pos, nc| if nc > s.max_trailers { Err(BE::MalformedTrailer) } else { scan_trailer_line(buf, pos, s.strict_crlf, s.max_trailer_line) }, |s, buf, pos, eol, nc| { bail_if!(nc > s.max_trailers || eol - pos > s.max_trailer_line, BE::MalformedTrailer); let col = find_colon_swar(&buf[pos..eol]); bail_if!(col == 0 || col >= eol - pos, BE::MalformedTrailer); Ok(col) }, |_s, _n| true, |s, headers, version| framing_keep_alive_expect_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, Framing::NoBody, s.allow_te_list, s.max_body), |s, headers, version, code, method| wrap_response_framing_ka(code, method, s.max_body, |lim| framing_and_keep_alive_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Some(code), Framing::CloseDelimited, s.allow_te_list, lim)), max_name: |s| s.max_trailer_line, ctl: false);
 define_decode_wrappers!(BodyConfig, BodyError, decode_cl, decode_chunked_with, decode_chunked_with_trailers, decode_chunked_with_trailer_cb, decode_chunked_in_place);
 #[doc = "Alias for [`decode_cl`]."]
 pub use self::decode_cl as cl_slice;
 macro_rules! define_chunked_wrapper {
-    ($(#[$m:meta])* $name:ident { $($step:tt)* }) => {
-        $(#[$m])*
-        #[derive(Clone, Debug)]
-        pub struct $name<P = BodyConfig> {
-            core: ChunkedPullCore,
-            config: P,
-        }
-        impl<P: BodyPolicy> $name<P> {
-            #[doc = "Creates a new decoder with the given configuration."]
-            #[inline(always)]
-            pub const fn new(config: P) -> Self {
-                Self { core: ChunkedPullCore::new(), config }
-            }
-            #[doc = "Resets the decoder to its initial state while preserving configuration."]
-            #[inline(always)]
-            pub fn reset(&mut self) {
-                self.core.reset();
-            }
-            #[doc = "Returns total decoded payload bytes emitted so far."]
-            #[inline(always)]
-            pub fn total_decoded(&self) -> u64 {
-                self.core.total
-            }
-            #[doc = "Returns total wire bytes consumed so far (including chunked framing overhead)."]
-            #[inline(always)]
-            pub fn wire_read(&self) -> u64 {
-                self.core.wire_read()
-            }
-            #[doc = "Alias for [`Self::wire_read`]."]
-            #[inline(always)]
-            pub fn total_read(&self) -> u64 {
-                self.core.wire_read()
-            }
-            #[doc = "Returns `true` once the complete chunked body and trailers have been decoded."]
-            #[inline(always)]
-            pub fn is_done(&self) -> bool {
-                self.core.is_done()
-            }
-            #[doc = "Returns a copy of the decoder's configuration."]
-            #[inline(always)]
-            pub const fn config(&self) -> P {
-                self.config
-            }
-            #[doc = "Returns remaining decoded payload size bounds (`lower`..=`upper`)."]
-            #[inline(always)]
-            pub fn size_hint(&self) -> SizeHint {
-                self.core.size_hint(self.config.max_body())
-            }
-            #[doc = "Verifies that the body has reached a valid end-of-stream state on EOF."]
-            #[inline(always)]
-            pub fn finish_eof(&mut self) -> Result<(), P::Error> {
-                self.core.finish_eof::<P>()
-            }
-            $($step)*
-        }
-    };
-}
-define_chunked_wrapper!(
-    #[doc = "Zero-copy streaming / pull chunked decoder; pass `&buf[cursor..]` to [`Self::step()`] and advance by `consumed`."]
-    ChunkedDecoder {
-        #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."]
-        #[inline(always)]
-        pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
-            self.core.step_with(buf, &self.config)
-        }
-        #[doc = "Advances decoding on `buf`, delivering complete trailer lines incrementally to `on_trailer` with constant memory."]
-        #[inline]
-        pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], on_trailer: F) -> Result<Step<'a>, P::Error> {
-            self.core.step_with_trailers(buf, &self.config, on_trailer)
-        }
-    }
-);
-define_chunked_wrapper!(
-    #[doc = "Stateful, zero-allocation, safe in-place chunked decoder compacting payloads to `&buf[..written]`."]
-    InPlaceChunkedDecoder {
-        #[doc = "Decodes chunked bytes in place, compacting payload into `&buf[..written]`."]
-        #[inline]
-        pub fn step(&mut self, buf: &mut [u8]) -> Result<InPlaceStep, P::Error> {
-            self.core.in_place_step_with(buf, &self.config)
-        }
-        #[doc = "Decodes chunked bytes in place, compacting payload into `&buf[..written]` and delivering complete trailer lines incrementally to `on_trailer` with constant memory."]
-        #[inline]
-        pub fn step_with_trailers<F: FnMut(Trailer<'_>)>(&mut self, buf: &mut [u8], on_trailer: F) -> Result<InPlaceStep, P::Error> {
-            self.core.in_place_step_with_trailers(buf, &self.config, on_trailer)
-        }
-    }
-);
+        ($(#[$m:meta])* $name:ident { $($step:tt)* }) => {
+            $(#[$m])* #[derive(Clone, Debug)] pub struct $name<P = BodyConfig> { core: ChunkedPullCore, config: P }
+            impl<P: BodyPolicy> $name<P> {
+                #[doc = "Creates a new decoder with the given configuration."] #[inline(always)] pub const fn new(config: P) -> Self { Self { core: ChunkedPullCore::new(), config } }
+                #[doc = "Resets the decoder to its initial state while preserving configuration."] #[inline(always)] pub fn reset(&mut self) { self.core.reset(); }
+                #[doc = "Returns total decoded payload bytes emitted so far."] #[inline(always)] pub fn total_decoded(&self) -> u64 { self.core.total }
+                #[doc = "Returns total wire bytes consumed so far (including chunked framing overhead)."] #[inline(always)] pub fn wire_read(&self) -> u64 { self.core.wire_read() }
+                #[doc = "Alias for [`Self::wire_read`]."] #[inline(always)] pub fn total_read(&self) -> u64 { self.core.wire_read() }
+                #[doc = "Returns `true` once the complete chunked body and trailers have been decoded."] #[inline(always)] pub fn is_done(&self) -> bool { self.core.is_done() }
+                #[doc = "Returns a copy of the decoder's configuration."] #[inline(always)] pub const fn config(&self) -> P { self.config }
+                #[doc = "Returns remaining decoded payload size bounds (`lower`..=`upper`)."] #[inline(always)] pub fn size_hint(&self) -> SizeHint { self.core.size_hint(self.config.max_body()) }
+                #[doc = "Verifies that the body has reached a valid end-of-stream state on EOF."] #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> { self.core.finish_eof::<P>() }
+                $($step)* } }; }
+define_chunked_wrapper!(#[doc = "Zero-copy streaming / pull chunked decoder; pass `&buf[cursor..]` to [`Self::step()`] and advance by `consumed`."] ChunkedDecoder {
+    #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."] #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> { self.core.step_with(buf, &self.config) }
+    #[doc = "Advances decoding on `buf`, delivering complete trailer lines incrementally to `on_trailer` with constant memory."] #[inline] pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], on_trailer: F) -> Result<Step<'a>, P::Error> { self.core.step_with_trailers(buf, &self.config, on_trailer) }
+});
+define_chunked_wrapper!(#[doc = "Stateful, zero-allocation, safe in-place chunked decoder compacting payloads to `&buf[..written]`."] InPlaceChunkedDecoder {
+    #[doc = "Decodes chunked bytes in place, compacting payload into `&buf[..written]`."] #[inline] pub fn step(&mut self, buf: &mut [u8]) -> Result<InPlaceStep, P::Error> { self.core.in_place_step_with(buf, &self.config) }
+    #[doc = "Decodes chunked bytes in place, compacting payload into `&buf[..written]` and delivering complete trailer lines incrementally to `on_trailer` with constant memory."] #[inline] pub fn step_with_trailers<F: FnMut(Trailer<'_>)>(&mut self, buf: &mut [u8], on_trailer: F) -> Result<InPlaceStep, P::Error> { self.core.in_place_step_with_trailers(buf, &self.config, on_trailer) }
+});
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_LT_0E: u64 = 0x0E0E_0E0E_0E0E_0E0E;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
@@ -3785,50 +3526,14 @@ pub fn wrap_response_framing_ka<E: From<BE>>(code: u16, method: RequestMethod, m
     let final_framing = if no_body { Framing::NoBody } else { res };
     Ok((final_framing, ka && !response_disables_keep_alive(code, method) && final_framing != Framing::CloseDelimited))
 }
-macro_rules! framing_wrappers {
-    ($($name:ident / $cfg_name:ident $([$($g:tt)*])? ($($p:ident: $pt:ty),*) : $doc:literal / $cdoc:literal => |$c:ident| $body:expr;)*) => {
-        $(
-            #[doc = $doc]
-            pub fn $name $(<$($g)*>)? ($($p: $pt),*) -> R<Framing> {
-                $cfg_name($($p),*, &UNBOUNDED_FRAMING_CFG)
-            }
-            #[doc = $cdoc]
-            pub fn $cfg_name $(<$($g)*>)? ($($p: $pt,)* $c: &BodyConfig) -> R<Framing> {
-                $body
-            }
-        )*
-    };
-}
+macro_rules! framing_wrappers { ($($name:ident / $cfg_name:ident $([$($g:tt)*])? ($($p:ident: $pt:ty),*) : $doc:literal / $cdoc:literal => |$c:ident| $body:expr;)*) => { $(#[doc = $doc] pub fn $name $(<$($g)*>)? ($($p: $pt),*) -> R<Framing> { $cfg_name($($p),*, &UNBOUNDED_FRAMING_CFG) } #[doc = $cdoc] pub fn $cfg_name $(<$($g)*>)? ($($p: $pt,)* $c: &BodyConfig) -> R<Framing> { $body })* }; }
 framing_wrappers!(
-    framing_from_request_span_headers / framing_from_request_span_headers_with_config(buf: &[u8], headers: &[SpanHeader], version: u8) :
-        "Determines HTTP request body framing from a raw buffer and `&[marbhttp_header_secure::Header]` slice." /
-        "Determines HTTP request body framing from a raw buffer, `&[marbhttp_header_secure::Header]` slice, and `cfg`." =>
-        |cfg| framing_and_keep_alive_from_span_headers_inner(buf, headers, version, None, Framing::NoBody, cfg.allow_te_list, cfg.max_body).map(|(f, _)| f);
-    framing_from_response_span_headers / framing_from_response_span_headers_with_config(buf: &[u8], headers: &[SpanHeader], version: u8, code: u16, method: RequestMethod) :
-        "Determines HTTP response body framing from a raw buffer, `&[marbhttp_header_secure::Header]` slice, status `code`, and `method`." /
-        "Determines HTTP response body framing from a raw buffer, `&[marbhttp_header_secure::Header]` slice, status `code`, `method`, and `cfg`." =>
-        |cfg| wrap_response_framing_ka(code, method, cfg.max_body, |lim| {
-            framing_and_keep_alive_from_span_headers_inner(buf, headers, version, Some(code), Framing::CloseDelimited, cfg.allow_te_list, lim)
-        }).map(|(f, _)| f);
-    framing_from_headers / framing_from_headers_with_config['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: Framing) :
-        "Determines HTTP body framing from header pairs, HTTP minor `version`, and fallback `default`." /
-        "Determines HTTP body framing from header pairs, HTTP minor `version`, fallback `default`, and `cfg`." =>
-        |cfg| framing_and_keep_alive_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, default, cfg.allow_te_list, cfg.max_body).map(|(f, _)| f);
-    framing_from_request_headers / framing_from_request_headers_with_config['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8) :
-        "Determines HTTP request body framing from header pairs and HTTP minor `version`." /
-        "Determines HTTP request body framing from header pairs, HTTP minor `version`, and `cfg`." =>
-        |cfg| framing_from_headers_with_config(headers, version, Framing::NoBody, cfg);
-    framing_from_response_headers / framing_from_response_headers_with_config['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RequestMethod) :
-        "Determines HTTP response body framing from header pairs, `version`, status `code`, and `method`." /
-        "Determines HTTP response body framing from header pairs, `version`, status `code`, `method`, and `cfg`." =>
-        |cfg| wrap_response_framing_ka(code, method, cfg.max_body, |lim| {
-            framing_and_keep_alive_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Some(code), Framing::CloseDelimited, cfg.allow_te_list, lim)
-        }).map(|(f, _)| f);
-    framing_from_span_headers / framing_from_span_headers_with_config(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing) :
-        "Determines HTTP body framing from a raw buffer and dynamic `&[marbhttp_header_secure::Header]` slice." /
-        "Determines HTTP body framing from a raw buffer, dynamic `&[marbhttp_header_secure::Header]` slice, and `cfg`." =>
-        |cfg| framing_and_keep_alive_from_span_headers_inner(buf, headers, version, None, default, cfg.allow_te_list, cfg.max_body).map(|(f, _)| f);
-);
+        framing_from_request_span_headers / framing_from_request_span_headers_with_config(buf: &[u8], headers: &[SpanHeader], version: u8) : "Determines HTTP request body framing from a raw buffer and `&[marbhttp_header_secure::Header]` slice." / "Determines HTTP request body framing from a raw buffer, `&[marbhttp_header_secure::Header]` slice, and `cfg`." => |cfg| framing_and_keep_alive_from_span_headers_inner(buf, headers, version, None, Framing::NoBody, cfg.allow_te_list, cfg.max_body).map(|(f, _)| f);
+        framing_from_response_span_headers / framing_from_response_span_headers_with_config(buf: &[u8], headers: &[SpanHeader], version: u8, code: u16, method: RequestMethod) : "Determines HTTP response body framing from a raw buffer, `&[marbhttp_header_secure::Header]` slice, status `code`, and `method`." / "Determines HTTP response body framing from a raw buffer, `&[marbhttp_header_secure::Header]` slice, status `code`, `method`, and `cfg`." => |cfg| wrap_response_framing_ka(code, method, cfg.max_body, |lim| framing_and_keep_alive_from_span_headers_inner(buf, headers, version, Some(code), Framing::CloseDelimited, cfg.allow_te_list, lim)).map(|(f, _)| f);
+        framing_from_headers / framing_from_headers_with_config['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: Framing) : "Determines HTTP body framing from header pairs, HTTP minor `version`, and fallback `default`." / "Determines HTTP body framing from header pairs, HTTP minor `version`, fallback `default`, and `cfg`." => |cfg| framing_and_keep_alive_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, default, cfg.allow_te_list, cfg.max_body).map(|(f, _)| f);
+        framing_from_request_headers / framing_from_request_headers_with_config['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8) : "Determines HTTP request body framing from header pairs and HTTP minor `version`." / "Determines HTTP request body framing from header pairs, HTTP minor `version`, and `cfg`." => |cfg| framing_from_headers_with_config(headers, version, Framing::NoBody, cfg);
+        framing_from_response_headers / framing_from_response_headers_with_config['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RequestMethod) : "Determines HTTP response body framing from header pairs, `version`, status `code`, and `method`." / "Determines HTTP response body framing from header pairs, `version`, status `code`, `method`, and `cfg`." => |cfg| wrap_response_framing_ka(code, method, cfg.max_body, |lim| framing_and_keep_alive_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Some(code), Framing::CloseDelimited, cfg.allow_te_list, lim)).map(|(f, _)| f);
+        framing_from_span_headers / framing_from_span_headers_with_config(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing) : "Determines HTTP body framing from a raw buffer and dynamic `&[marbhttp_header_secure::Header]` slice." / "Determines HTTP body framing from a raw buffer, dynamic `&[marbhttp_header_secure::Header]` slice, and `cfg`." => |cfg| framing_and_keep_alive_from_span_headers_inner(buf, headers, version, None, default, cfg.allow_te_list, cfg.max_body).map(|(f, _)| f); );
 #[doc = "Policy-generic buffered Content-Length decode returning the first `cl` bytes without copying."]
 #[inline(always)]
 pub fn decode_cl_with_policy<'a, P: BodyPolicy>(buf: &'a [u8], cl: u64, policy: &P) -> Result<&'a [u8], P::Error> {

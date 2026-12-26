@@ -33,16 +33,9 @@ impl SecureSseConfig {
     #[doc = "Sets the underlying [`SseConfig`] limits."]
     #[inline(always)]
     pub const fn with_limits(mut self, limits: SseConfig) -> Self {
-        self.inner = limits;
-        self
+        (self.inner = limits, self).1
     }
-    crate::delegate_inner_builders!(
-        with_max_line_bytes(usize) : "Configures the maximum byte length of a single SSE line.";
-        with_max_fields_per_event(usize) : "Configures the maximum number of field lines per SSE event.";
-        with_max_event_bytes(usize) : "Configures the maximum cumulative field bytes per SSE event.";
-        with_max_comment_bytes(usize) : "Configures the maximum cumulative comment bytes between dispatches.";
-        with_max_stream_bytes(u64) : "Configures the maximum cumulative wire bytes across the entire SSE stream.";
-    );
+    crate::delegate_inner_builders!(with_max_line_bytes(usize) : "Configures the maximum byte length of a single SSE line."; with_max_fields_per_event(usize) : "Configures the maximum number of field lines per SSE event."; with_max_event_bytes(usize) : "Configures the maximum cumulative field bytes per SSE event."; with_max_comment_bytes(usize) : "Configures the maximum cumulative comment bytes between dispatches."; with_max_stream_bytes(u64) : "Configures the maximum cumulative wire bytes across the entire SSE stream.";);
 }
 impl Default for SecureSseConfig {
     #[inline(always)]
@@ -50,78 +43,21 @@ impl Default for SecureSseConfig {
         Self::new()
     }
 }
-crate::define_secure_decoder!(
-    #[doc = "Policy-enforcing streaming Server-Sent Events decoder delegating to [`SseDecoder`]."]
-    SecureSseDecoder(SseDecoder, SseConfig, SecureSseConfig) {
-        #[doc = "Creates a new hardened SSE decoder enforcing `config`."]
-        #[inline(always)]
-        pub const fn new(config: SecureSseConfig) -> Self {
-            Self { inner: SseDecoder::new(config.inner) }
-        }
-        #[doc = "Advances SSE decoding on `buf`, enforcing all DoS caps."]
-        #[inline]
-        pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<SseStep<'a>, SseError> {
-            self.inner.step(buf)
-        }
-        #[cfg(feature = "alloc")]
-        #[doc = "Wraps this hardened pull decoder in a WHATWG §9.2 [`SecureSseEventDecoder`] that assembles multi-line events and tracks `Last-Event-ID`."]
-        #[inline]
-        pub fn into_event_decoder(self) -> SecureSseEventDecoder {
-            SecureSseEventDecoder { inner: self.inner.into_event_decoder() }
-        }
-        crate::delegate_methods!(
-            inner =>
-            const total_bytes(&self) -> u64 : "Returns cumulative wire bytes consumed so far.";
-            const event_fields(&self) -> usize : "Returns field count accumulated in the current pending event.";
-            const event_bytes(&self) -> usize : "Returns field byte count accumulated in the current pending event.";
-            mut reset(&mut self) -> () : "Resets the decoder for reuse while preserving policy.";
-            mut finish_eof(&mut self) -> Result<(), SseError> : "Checks end-of-stream state on EOF.";
-        );
-    }
-);
-crate::define_secure_decoder!(
-    #[cfg(feature = "alloc")]
-    #[doc = "Policy-enforcing WHATWG §9.2 SSE event assembler and `Last-Event-ID` tracker delegating to [`SseEventDecoder`]."]
-    SecureSseEventDecoder(SseEventDecoder, SseConfig, SecureSseConfig) {
-        #[doc = "Creates a new hardened WHATWG §9.2 SSE event assembler enforcing `config`."]
-        #[inline]
-        pub fn new(config: SecureSseConfig) -> Self {
-            Self { inner: SseEventDecoder::new(config.inner) }
-        }
-        #[doc = "Seeds the initial persistent `Last-Event-ID` (rejecting CR, LF, and NUL)."]
-        #[inline]
-        pub fn with_last_event_id(mut self, id: &[u8]) -> Result<Self, SseError> {
-            self.inner = self.inner.with_last_event_id(id)?;
-            Ok(self)
-        }
-        #[doc = "Returns the current persistent `Last-Event-ID` bytes."]
-        #[inline(always)]
-        pub fn last_event_id(&self) -> &[u8] {
-            self.inner.last_event_id()
-        }
-        #[doc = "Returns the most recent valid `retry:` reconnection delay in milliseconds, if any."]
-        #[inline(always)]
-        pub const fn retry(&self) -> Option<u64> {
-            self.inner.retry()
-        }
-        #[doc = "Advances SSE event assembly on `buf`, enforcing all DoS caps."]
-        #[inline]
-        pub fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SseError> {
-            self.inner.step(buf)
-        }
-        #[doc = "Advances SSE event assembly on `buf`, writing any dispatched event into `out` while reusing its buffers and returning `(dispatched, consumed)`."]
-        #[inline]
-        pub fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SseError> {
-            self.inner.step_into(buf, out)
-        }
-        crate::delegate_methods!(
-            inner =>
-            const total_bytes(&self) -> u64 : "Returns cumulative wire bytes consumed so far.";
-            mut reset(&mut self) -> () : "Resets the assembler for reuse while preserving policy.";
-            mut finish_eof(&mut self) -> Result<(), SseError> : "Checks end-of-stream state on EOF.";
-        );
-    }
-);
+crate::define_secure_decoder!(#[doc = "Policy-enforcing streaming Server-Sent Events decoder delegating to [`SseDecoder`]."] SecureSseDecoder(SseDecoder, SseConfig, SecureSseConfig) {
+    #[doc = "Creates a new hardened SSE decoder enforcing `config`."] #[inline(always)] pub const fn new(config: SecureSseConfig) -> Self { Self { inner: SseDecoder::new(config.inner) } }
+    #[doc = "Advances SSE decoding on `buf`, enforcing all DoS caps."] #[inline] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<SseStep<'a>, SseError> { self.inner.step(buf) }
+    #[cfg(feature = "alloc")] #[doc = "Wraps this hardened pull decoder in a WHATWG §9.2 [`SecureSseEventDecoder`] that assembles multi-line events and tracks `Last-Event-ID`."] #[inline] pub fn into_event_decoder(self) -> SecureSseEventDecoder { SecureSseEventDecoder { inner: self.inner.into_event_decoder() } }
+    crate::delegate_methods!(inner => const total_bytes(&self) -> u64 : "Returns cumulative wire bytes consumed so far."; const event_fields(&self) -> usize : "Returns field count accumulated in the current pending event."; const event_bytes(&self) -> usize : "Returns field byte count accumulated in the current pending event."; mut reset(&mut self) -> () : "Resets the decoder for reuse while preserving policy."; mut finish_eof(&mut self) -> Result<(), SseError> : "Checks end-of-stream state on EOF.";);
+});
+crate::define_secure_decoder!(#[cfg(feature = "alloc")] #[doc = "Policy-enforcing WHATWG §9.2 SSE event assembler and `Last-Event-ID` tracker delegating to [`SseEventDecoder`]."] SecureSseEventDecoder(SseEventDecoder, SseConfig, SecureSseConfig) {
+    #[doc = "Creates a new hardened WHATWG §9.2 SSE event assembler enforcing `config`."] #[inline] pub fn new(config: SecureSseConfig) -> Self { Self { inner: SseEventDecoder::new(config.inner) } }
+    #[doc = "Seeds the initial persistent `Last-Event-ID` (rejecting CR, LF, and NUL)."] #[inline] pub fn with_last_event_id(mut self, id: &[u8]) -> Result<Self, SseError> { self.inner = self.inner.with_last_event_id(id)?; Ok(self) }
+    #[doc = "Returns the current persistent `Last-Event-ID` bytes."] #[inline(always)] pub fn last_event_id(&self) -> &[u8] { self.inner.last_event_id() }
+    #[doc = "Returns the most recent valid `retry:` reconnection delay in milliseconds, if any."] #[inline(always)] pub const fn retry(&self) -> Option<u64> { self.inner.retry() }
+    #[doc = "Advances SSE event assembly on `buf`, enforcing all DoS caps."] #[inline] pub fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SseError> { self.inner.step(buf) }
+    #[doc = "Advances SSE event assembly on `buf`, writing any dispatched event into `out` while reusing its buffers and returning `(dispatched, consumed)`."] #[inline] pub fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SseError> { self.inner.step_into(buf, out) }
+    crate::delegate_methods!(inner => const total_bytes(&self) -> u64 : "Returns cumulative wire bytes consumed so far."; mut reset(&mut self) -> () : "Resets the assembler for reuse while preserving policy."; mut finish_eof(&mut self) -> Result<(), SseError> : "Checks end-of-stream state on EOF.";);
+});
 #[doc = "Policy-enforcing, injection-safe Server-Sent Events encoder delegating to [`SseEncoder`]."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecureSseEncoder {

@@ -54,20 +54,17 @@ impl SecureMultipartConfig {
     #[doc = "Sets the underlying [`MultipartConfig`] limits while keeping `strict_crlf = true`."]
     #[inline(always)]
     pub const fn with_limits(mut self, limits: MultipartConfig) -> Self {
-        self.inner = limits.with_strict_crlf(true);
-        self
+        (self.inner = limits.with_strict_crlf(true), self).1
     }
     #[doc = "Configures whether underscores `_` are rejected in part header names."]
     #[inline(always)]
     pub const fn with_strict_no_underscores(mut self, strict: bool) -> Self {
-        self.strict_no_underscores = strict;
-        self
+        (self.strict_no_underscores = strict, self).1
     }
     #[doc = "Configures the maximum byte length of a single part header name."]
     #[inline(always)]
     pub const fn with_max_header_name(mut self, max_header_name: usize) -> Self {
-        self.max_header_name = max_header_name;
-        self
+        (self.max_header_name = max_header_name, self).1
     }
     crate::delegate_inner_builders!(
         with_max_parts(usize) : "Configures the maximum number of parts in a multipart stream.";
@@ -119,47 +116,56 @@ pub type SecureMultipartDecoder = MultipartDecoder<SecureMultipartConfig>;
 pub struct SecureMultipartEncoder {
     inner: MultipartEncoder,
     strict_no_underscores: bool,
+    boundary_valid: bool,
     max_header_name: usize,
-    max_boundary_len: usize,
 }
 impl SecureMultipartEncoder {
     #[doc = "Creates a new hardened multipart encoder for `boundary` and `config`."]
     pub fn new(boundary: &[u8], config: SecureMultipartConfig) -> Result<Self, MultipartError> {
-        Ok(Self {
-            inner: MultipartEncoder::new_with_max_len(boundary, config.inner.max_boundary_len)?,
-            strict_no_underscores: config.strict_no_underscores,
-            max_header_name: config.max_header_name,
-            max_boundary_len: config.inner.max_boundary_len,
-        })
+        Ok(Self { inner: MultipartEncoder::new_with_max_len(boundary, config.inner.max_boundary_len)?, strict_no_underscores: config.strict_no_underscores, boundary_valid: true, max_header_name: config.max_header_name })
     }
     #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex RFC 2046 boundary derived from 30 caller-supplied CSPRNG bytes."]
     #[inline]
     pub const fn from_random_bytes(bytes: [u8; 30], config: SecureMultipartConfig) -> Self {
-        Self { inner: MultipartEncoder::from_random_bytes(bytes), strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name, max_boundary_len: config.inner.max_boundary_len }
+        Self { inner: MultipartEncoder::from_random_bytes(bytes), strict_no_underscores: config.strict_no_underscores, boundary_valid: config.inner.max_boundary_len >= 60, max_header_name: config.max_header_name }
+    }
+    #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex RFC 2046 boundary derived from 30 caller-supplied CSPRNG bytes, eagerly returning `Err(MultipartError::InvalidBoundary)` if `config.inner.max_boundary_len < 60`."]
+    #[inline]
+    pub const fn try_from_random_bytes(bytes: [u8; 30], config: SecureMultipartConfig) -> Result<Self, MultipartError> {
+        if config.inner.max_boundary_len < 60 {
+            return Err(MultipartError::InvalidBoundary);
+        }
+        Ok(Self::from_random_bytes(bytes, config))
     }
     #[cfg(feature = "std")]
     #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex boundary derived from `std::collections::hash_map::RandomState` (per-thread OS-seeded 128-bit SipHash entropy). For full 240-bit CSPRNG entropy, use [`Self::from_random_bytes`]."]
     #[inline]
     pub fn with_random_boundary(config: SecureMultipartConfig) -> Self {
-        Self { inner: MultipartEncoder::with_random_boundary(), strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name, max_boundary_len: config.inner.max_boundary_len }
+        Self { inner: MultipartEncoder::with_random_boundary(), strict_no_underscores: config.strict_no_underscores, boundary_valid: config.inner.max_boundary_len >= 60, max_header_name: config.max_header_name }
     }
+    #[cfg(feature = "std")]
+    #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex random boundary, eagerly returning `Err(MultipartError::InvalidBoundary)` if `config.inner.max_boundary_len < 60`."]
     #[inline]
+    pub fn try_with_random_boundary(config: SecureMultipartConfig) -> Result<Self, MultipartError> {
+        if config.inner.max_boundary_len < 60 {
+            return Err(MultipartError::InvalidBoundary);
+        }
+        Ok(Self::with_random_boundary(config))
+    }
+    #[inline(always)]
     fn check_boundary(&self) -> Result<(), MultipartError> {
-        validate_boundary(self.inner.boundary(), self.max_boundary_len)
+        if self.boundary_valid {
+            Ok(())
+        } else {
+            Err(MultipartError::InvalidBoundary)
+        }
     }
     #[inline(always)]
     fn policy(&self) -> impl FnMut(&[u8], bool, bool) -> Result<(), MultipartError> + use<> {
         let (u, m) = (self.strict_no_underscores, self.max_header_name);
         move |n, has_us, ok| check_part_policy(n, has_us, ok, u, m)
     }
-    crate::delegate_methods!(
-        inner =>
-        const boundary(&self) -> &[u8] : "Returns the validated boundary bytes.";
-        const wire_written(&self) -> u64 : "Returns total wire bytes written so far.";
-        const is_finished(&self) -> bool : "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`.";
-        const content_type_len(&self) -> usize : "Returns the exact byte length of the formatted `multipart/form-data; boundary=...` header value.";
-        mut reset(&mut self) -> () : "Resets the encoder for reuse with the same boundary and policy.";
-    );
+    crate::delegate_methods!(inner => const boundary(&self) -> &[u8] : "Returns the validated boundary bytes."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; const is_finished(&self) -> bool : "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`."; const content_type_len(&self) -> usize : "Returns the exact byte length of the formatted `multipart/form-data; boundary=...` header value."; mut reset(&mut self) -> () : "Resets the encoder for reuse with the same boundary and policy.";);
     #[doc = "Writes the `multipart/form-data; boundary=...` `Content-Type` header value into `out`."]
     #[inline]
     pub fn write_content_type<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, MultipartError> {
