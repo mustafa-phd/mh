@@ -350,6 +350,126 @@ mod alloc_tests {
     }
 
     #[test]
+    fn request_and_response_head_builder_append_with_and_into_headers() {
+        use marbhttp_header_secure::ResponseHead;
+
+        let mut custom_map = HeaderMap::new();
+        custom_map.insert(KnownHeader::Host, b"replaced.example").unwrap();
+
+        let req =
+            RequestHead::new(b"GET", b"/items").unwrap().header(KnownHeader::Host, b"initial.example").unwrap().with_headers(custom_map).append_header(b"x-tag", b"one").unwrap().append_header(b"x-tag", b"two").unwrap();
+        let req_headers = req.into_headers();
+        assert_eq!(req_headers.get(KnownHeader::Host), Some(b"replaced.example".as_slice()));
+        let tags: Vec<&[u8]> = req_headers.get_all(b"x-tag").collect();
+        assert_eq!(tags, alloc::vec![b"one".as_slice(), b"two".as_slice()]);
+
+        let mut resp_map = HeaderMap::new();
+        resp_map.insert(KnownHeader::Server, b"mh").unwrap();
+        let resp = ResponseHead::new(200).unwrap().with_headers(resp_map).append_header(KnownHeader::SetCookie, b"a=1").unwrap().append_header(KnownHeader::SetCookie, b"b=2").unwrap();
+        let resp_headers = resp.into_headers();
+        assert_eq!(resp_headers.get(KnownHeader::Server), Some(b"mh".as_slice()));
+        let cookies: Vec<&[u8]> = resp_headers.get_all(KnownHeader::SetCookie).collect();
+        assert_eq!(cookies, alloc::vec![b"a=1".as_slice(), b"b=2".as_slice()]);
+    }
+
+    #[test]
+    fn binary_http_macro_heads_methods_and_http1_translation() {
+        use marbhttp_header_secure::binary_http::{RequestMethod, ValidationProvenance};
+        use marbhttp_header_secure::SliceSink;
+
+        struct MockScratch {
+            buf: Vec<u8>,
+            hdrs: Vec<Header>,
+        }
+        impl MockScratch {
+            fn from_pairs(pairs: &[(&[u8], &[u8])]) -> Self {
+                let (mut buf, mut hdrs) = (Vec::new(), Vec::with_capacity(pairs.len()));
+                for &(n, v) in pairs {
+                    let no = buf.len() as u32;
+                    buf.extend_from_slice(n);
+                    let vo = buf.len() as u32;
+                    buf.extend_from_slice(v);
+                    hdrs.push(Header { name: Span { off: no, len: n.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } });
+                }
+                Self { buf, hdrs }
+            }
+            fn buffer(&self) -> &[u8] {
+                &self.buf
+            }
+            fn headers(&self) -> &[Header] {
+                &self.hdrs
+            }
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum MockErr {
+            InvalidPseudoHeader,
+            ForbiddenHeader,
+            InvalidHeaderName,
+            InvalidHeaderValue,
+            BufferTooSmall,
+            HeaderSecurity(SecureError),
+            BodyTooLarge,
+            ContentLengthMismatch,
+        }
+        marbhttp_header_secure::define_binary_http_validate!(
+            "MockBin",
+            MockReqHead,
+            MockRespHead,
+            MockScratch,
+            MockErr,
+            false,
+            true,
+            validate_mock_req,
+            validate_mock_resp,
+            validate_mock_trailers,
+            |_sc: &MockScratch| ValidationProvenance::default()
+        );
+
+        let cfg = SecureConfig::new().with_allow_extended_connect(true);
+
+        // Request with :authority and host: effective_host prefers :authority, regular_headers skips pseudos.
+        let sc = MockScratch::from_pairs(&[(b":method", b"HEAD"), (b":scheme", b"https"), (b":authority", b"auth.example"), (b":path", b"/v1"), (b"host", b"AUTH.EXAMPLE"), (b"x-id", b"7")]);
+        let req = validate_mock_req(&sc, &cfg).unwrap();
+        assert_eq!(req.effective_host(&sc), Some(b"auth.example".as_slice()));
+        assert_eq!(req.regular_headers(&sc).len(), 2);
+        assert_eq!(req.request_method(&sc), RequestMethod::Head);
+        let mut raw = [0u8; 256];
+        let mut sink = SliceSink::new(&mut raw);
+        req.write_http1(&sc, &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b"HEAD /v1 HTTP/1.1\r\nhost: AUTH.EXAMPLE\r\nx-id: 7\r\n\r\n");
+        let mut verified = Vec::new();
+        let outcome = req.to_verified_http1(&sc, &cfg, &mut verified).unwrap();
+        assert_eq!(verified.as_slice(), sink.as_slice());
+        assert_eq!(outcome.header_count, 2);
+
+        // Request with only host (no :authority): effective_host falls back to host.
+        let sc_host = MockScratch::from_pairs(&[(b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/"), (b"host", b"fallback.example")]);
+        let req_host = validate_mock_req(&sc_host, &cfg).unwrap();
+        assert_eq!(req_host.effective_host(&sc_host), Some(b"fallback.example".as_slice()));
+        assert_eq!(req_host.request_method(&sc_host), RequestMethod::Other);
+
+        // Extended CONNECT rejects write_http1 and to_verified_http1 with InvalidPseudoHeader.
+        let sc_ext = MockScratch::from_pairs(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example"), (b":path", b"/ws")]);
+        let req_ext = validate_mock_req(&sc_ext, &cfg).unwrap();
+        assert_eq!(req_ext.request_method(&sc_ext), RequestMethod::Connect);
+        assert_eq!(req_ext.write_http1(&sc_ext, &mut Vec::new()), Err(MockErr::InvalidPseudoHeader));
+        assert_eq!(req_ext.to_verified_http1(&sc_ext, &cfg, &mut Vec::new()), Err(MockErr::InvalidPseudoHeader));
+
+        // Response regular_headers and write_http1.
+        let sc_resp = MockScratch::from_pairs(&[(b":status", b"200"), (b"content-length", b"5"), (b"x-r", b"ok")]);
+        let resp = validate_mock_resp(&sc_resp, &cfg).unwrap();
+        assert_eq!(resp.regular_headers(&sc_resp).len(), 2);
+        let mut rwire = [0u8; 128];
+        let mut rsink = SliceSink::new(&mut rwire);
+        resp.write_http1(&sc_resp, &mut rsink).unwrap();
+        assert_eq!(rsink.as_slice(), b"HTTP/1.1 200 \r\ncontent-length: 5\r\nx-r: ok\r\n\r\n");
+
+        // Trailers helper sanity.
+        let sc_trl = MockScratch::from_pairs(&[(b"x-checksum", b"abc")]);
+        assert!(validate_mock_trailers(&sc_trl, &cfg).is_ok());
+    }
+
+    #[test]
     fn field_block_lazy_inline_clear_and_clone() {
         let empty = FieldBlock::new();
         let empty_clone = empty.clone();
@@ -507,4 +627,105 @@ fn swar_canonical_helper_exports() {
     assert!(_swar::no_body_status(304));
     assert!(!_swar::no_body_status(200));
     assert!(!_swar::no_body_status(404));
+}
+
+#[test]
+fn outbound_host_parity_request_and_response() {
+    use marbhttp_header_secure::binary_http::{validate_outbound_request, validate_outbound_response};
+
+    let strict_cfg = SecureConfig::new().with_require_authority_or_host(true);
+    let lax_cfg = SecureConfig::new().with_require_authority_or_host(false);
+
+    // Hostless http/https requests rejected when require_authority_or_host is enabled.
+    for scheme in [b"http".as_slice(), b"https", b"HTTP", b"HTTPS"] {
+        let mut v = OutboundHeaderValidator::new(OutboundMode::Request);
+        v.push(b":method", b"GET", &strict_cfg).unwrap();
+        v.push(b":scheme", scheme, &strict_cfg).unwrap();
+        v.push(b":path", b"/resource", &strict_cfg).unwrap();
+        assert_eq!(v.finish(&strict_cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MissingHost)));
+        assert_eq!(validate_outbound_request(b"GET", Some(scheme), None, Some(b"/resource"), core::iter::empty(), &strict_cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MissingHost)));
+        // Same request succeeds when require_authority_or_host is disabled.
+        assert!(v.finish(&lax_cfg).is_ok());
+        assert!(validate_outbound_request(b"GET", Some(scheme), None, Some(b"/resource"), core::iter::empty(), &lax_cfg).is_ok());
+    }
+
+    // Providing either :authority or host satisfies require_authority_or_host.
+    assert!(validate_outbound_request(b"GET", Some(b"https"), Some(b"example.com"), Some(b"/"), core::iter::empty(), &strict_cfg).is_ok());
+    assert!(validate_outbound_request(b"GET", Some(b"https"), None, Some(b"/"), [(b"host".as_slice(), b"example.com".as_slice())], &strict_cfg).is_ok());
+    // Non-http/https scheme is exempt from require_authority_or_host.
+    assert!(validate_outbound_request(b"GET", Some(b"ftp"), None, Some(b"/file"), core::iter::empty(), &strict_cfg).is_ok());
+
+    // Response mode accepts duplicate host headers (matching inbound validate_response).
+    let mut resp = OutboundHeaderValidator::new(OutboundMode::Response);
+    resp.push(b":status", b"200", &strict_cfg).unwrap();
+    resp.push_regular(b"host", b"a.example", false, false, &strict_cfg).unwrap();
+    resp.push_regular(b"host", b"b.example", false, false, &strict_cfg).unwrap();
+    let rsum = resp.finish(&strict_cfg).unwrap();
+    assert_eq!((rsum.status, rsum.header_count), (Some(200), 3));
+    assert_eq!(validate_outbound_response(200, [(b"host".as_slice(), b"a.example".as_slice()), (b"host".as_slice(), b"b.example".as_slice())], &strict_cfg), Ok(None));
+}
+
+#[test]
+fn outbound_push_with_provenance_and_request_method_from_bytes() {
+    assert_eq!(RequestMethod::from_bytes(b"HEAD"), RequestMethod::Head);
+    assert_eq!(RequestMethod::from_bytes(b"CONNECT"), RequestMethod::Connect);
+    assert_eq!(RequestMethod::from_bytes(b"GET"), RequestMethod::Other);
+    assert_eq!(RequestMethod::from_bytes(b"POST"), RequestMethod::Other);
+    assert_eq!(RequestMethod::from_bytes(b"head"), RequestMethod::Other);
+    assert_eq!(RequestMethod::from_bytes(b""), RequestMethod::Other);
+
+    let cfg = SecureConfig::new();
+    let mut req = OutboundHeaderValidator::new(OutboundMode::Request);
+    req.push_with_provenance(b":method", b"HEAD", false, false, &cfg).unwrap();
+    req.push_with_provenance(b":scheme", b"https", false, false, &cfg).unwrap();
+    req.push_with_provenance(b":authority", b"api.example", false, false, &cfg).unwrap();
+    req.push_with_provenance(b":path", b"/ping", false, false, &cfg).unwrap();
+    req.push_with_provenance(b"x-fast", b"ok", true, false, &cfg).unwrap();
+    req.push_with_provenance(b"x-checked", b"val", false, false, &cfg).unwrap();
+    assert_eq!(req.header_count(), 6);
+    assert!(req.total_list_size() > 6 * 32);
+    let sum = req.finish(&cfg).unwrap();
+    assert_eq!(sum.method, Some(RequestMethod::Head));
+
+    let mut trl = OutboundHeaderValidator::new(OutboundMode::Trailers);
+    trl.push_with_provenance(b"grpc-status", b"0", false, true, &cfg).unwrap();
+    assert_eq!(trl.push_with_provenance(b"connection", b"close", false, false, &cfg), Err(BinaryHttpError::ForbiddenHeader));
+    assert!(trl.finish(&cfg).is_ok());
+}
+
+#[test]
+fn header_index_get_span_and_connection_signals_has_upgrade() {
+    let raw = b"Host: example.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let sp = |needle: &[u8]| {
+        let off = raw.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
+        Span { off, len: needle.len() as u32 }
+    };
+    let hs = [Header { name: sp(b"Host"), value: sp(b"example.com") }, Header { name: sp(b"Connection"), value: sp(b"keep-alive, Upgrade") }, Header { name: sp(b"Upgrade"), value: sp(b"websocket") }];
+    let idx = HeaderIndex::from_headers(raw, &hs);
+    assert_eq!(idx.get_span(KnownHeader::Host, raw, &hs), Some(sp(b"example.com")));
+    assert_eq!(idx.get_span(KnownHeader::Upgrade, raw, &hs), Some(sp(b"websocket")));
+    assert_eq!(idx.get_span(KnownHeader::Cookie, raw, &hs), None);
+
+    // Overflow slot (>= 254) lookup via get_span.
+    let mut many = [Header { name: sp(b"Host"), value: sp(b"example.com") }; 256];
+    many[255] = Header { name: sp(b"Upgrade"), value: sp(b"websocket") };
+    let idx_many = HeaderIndex::from_headers(raw, &many);
+    assert_eq!(idx_many.get_span(KnownHeader::Upgrade, raw, &many), Some(sp(b"websocket")));
+
+    // ConnectionSignals::has_upgrade on upgrade vs non-upgrade requests.
+    let cfg = SecureConfig::new();
+    let meta_up = validate_request_headers_strict(raw, &hs, &cfg, None, 1, None).unwrap();
+    assert!(meta_up.connection.has_upgrade());
+    assert!(meta_up.connection.has_keep_alive());
+    assert!(!meta_up.connection.has_close());
+
+    let raw_no_up = b"Host: example.com\r\nConnection: close\r\n\r\n";
+    let sp2 = |needle: &[u8]| {
+        let off = raw_no_up.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
+        Span { off, len: needle.len() as u32 }
+    };
+    let hs_no_up = [Header { name: sp2(b"Host"), value: sp2(b"example.com") }, Header { name: sp2(b"Connection"), value: sp2(b"close") }];
+    let meta_no_up = validate_request_headers_strict(raw_no_up, &hs_no_up, &cfg, None, 1, None).unwrap();
+    assert!(!meta_no_up.connection.has_upgrade());
+    assert!(meta_no_up.connection.has_close());
 }

@@ -152,7 +152,46 @@ mod api_symmetry {
     }
 
     #[test]
-    fn wave24a_content_range_and_http_date_format_without_lut() {
+    fn method_safe_idempotent_and_status_code_predicates() {
+        use marbhttp_header::{Method, StatusCode};
+
+        let safe_methods = [Method::Get, Method::Head, Method::Options, Method::Trace];
+        let unsafe_methods = [Method::Post, Method::Put, Method::Delete, Method::Connect, Method::Patch];
+        for m in safe_methods {
+            assert!(m.is_safe(), "{m:?} should be safe");
+            assert!(m.is_idempotent(), "{m:?} should be idempotent");
+        }
+        for m in unsafe_methods {
+            assert!(!m.is_safe(), "{m:?} should not be safe");
+        }
+        for m in [Method::Put, Method::Delete] {
+            assert!(m.is_idempotent(), "{m:?} should be idempotent");
+        }
+        for m in [Method::Post, Method::Connect, Method::Patch] {
+            assert!(!m.is_idempotent(), "{m:?} should not be idempotent");
+        }
+
+        assert_eq!(StatusCode::from_u16(99), None);
+        assert_eq!(StatusCode::from_u16(600), None);
+        let c100 = StatusCode::from_u16(100).unwrap();
+        let c199 = StatusCode::from_u16(199).unwrap();
+        let c200 = StatusCode::from_u16(200).unwrap();
+        let c299 = StatusCode::from_u16(299).unwrap();
+        let c300 = StatusCode::from_u16(300).unwrap();
+        let c304 = StatusCode::from_u16(304).unwrap();
+        let c399 = StatusCode::from_u16(399).unwrap();
+        let c400 = StatusCode::from_u16(400).unwrap();
+        let c499 = StatusCode::from_u16(499).unwrap();
+        let c500 = StatusCode::from_u16(500).unwrap();
+        let c599 = StatusCode::from_u16(599).unwrap();
+        assert_eq!((c100.as_u16(), c200.as_u16(), c304.as_u16(), c500.as_u16(), c599.as_u16()), (100, 200, 304, 500, 599));
+        assert!(c100.is_informational() && c199.is_informational() && !c200.is_informational());
+        assert!(!c299.is_redirection() && c300.is_redirection() && c304.is_redirection() && c399.is_redirection() && !c400.is_redirection());
+        assert!(!c499.is_server_error() && c500.is_server_error() && c599.is_server_error());
+    }
+
+    #[test]
+    fn content_range_and_http_date_format_without_lut() {
         use marbhttp_header::{
             cond::HttpDate,
             range::{ContentRange, ResolvedByteRange},
@@ -261,7 +300,7 @@ mod api_symmetry {
     }
 
     #[test]
-    fn wave26a1_public_error_enums_implement_hash() {
+    fn public_error_enums_implement_hash() {
         fn assert_hash<T: core::hash::Hash>() {}
         assert_hash::<marbhttp_header::Error>();
         assert_hash::<marbhttp_header::InvalidChunkSize>();
@@ -304,7 +343,7 @@ mod perf_guards {
     use marbhttp_header::{Status, EMPTY_HEADER};
 
     #[test]
-    fn p1_incomplete_response_70_to_82b_no_shift_overflow() {
+    fn incomplete_response_70_to_82b_no_shift_overflow() {
         for total in 70..=82 {
             let mk = |pfx: &[u8], fill: u8, sfx: &[u8]| {
                 let mut v = Vec::from(pfx);
@@ -323,7 +362,7 @@ mod perf_guards {
     }
 
     #[test]
-    fn p1_incomplete_request_70_to_82b_no_shift_overflow() {
+    fn incomplete_request_70_to_82b_no_shift_overflow() {
         for total in 70..=82 {
             let mut raw = Vec::from(&b"GET /p HTTP/1.1\r\nHost: a.com\r\nX-Pad: "[..]);
             raw.resize(total - 2, b'x');
@@ -335,7 +374,7 @@ mod perf_guards {
     }
 
     #[test]
-    fn p2_cloud_hostname_over_63b_and_label_limits() {
+    fn cloud_hostname_over_63b_and_label_limits() {
         let host_72 = b"svc-prod-us-east-1-blue-green.internal.elb.us-east-1.cloud.amazonaws.com";
         assert_eq!(host_72.len(), 72);
         let mk = |h: &[u8], tail: &[u8]| [b"GET /health HTTP/1.1\r\nHost: ".as_slice(), h, tail].concat();
@@ -350,7 +389,7 @@ mod perf_guards {
     }
 
     #[test]
-    fn p2_secure_fast_path_combined_headers() {
+    fn secure_fast_path_combined_headers() {
         let mut req = Request::default();
         let SecureStatus::Complete(o1) = parse_request_secure_default(b"POST /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 1024\r\nExpect: 100-continue\r\nUser-Agent: test/1\r\n\r\n", &mut req).unwrap()
         else {
@@ -375,7 +414,7 @@ mod perf_guards {
     }
 
     #[test]
-    fn p2_short_messages_methods_and_secure_conn_cl() {
+    fn short_messages_methods_and_secure_conn_cl() {
         let (mut req, mut resp) = (Request::default(), Response::default());
         for (raw, m) in [
             (b"POST /v1 HTTP/1.1\r\nHost: a.com\r\nContent-Length: 4\r\n\r\n".as_slice(), b"POST".as_slice()),
@@ -412,7 +451,7 @@ mod perf_guards {
     }
 
     #[test]
-    fn p2_lazy_index_and_get_all_multi_header() {
+    fn lazy_index_and_get_all_multi_header() {
         let raw = b"GET /items HTTP/1.1\r\nHost: example.com\r\nSet-Cookie: a=1\r\nX-Trace: 42\r\nSet-Cookie: b=2\r\nConnection: keep-alive\r\nSet-Cookie: c=3\r\n\r\n";
         let ((head, consumed), mut hdrs) = (parse_head(raw).unwrap(), [Header::default(); 16]);
         let cookies: Vec<_> = lazy::get_all(raw, &head, b"set-cookie").map(|sp| sp.as_slice(raw)).collect();
@@ -425,7 +464,7 @@ mod perf_guards {
     }
 
     #[test]
-    fn p2_normalize_path_over_512b_and_dirty_prefix() {
+    fn normalize_path_over_512b_and_dirty_prefix() {
         let mut clean_200 = Vec::new();
         for i in 0..200 {
             clean_200.extend_from_slice(format!("/s{i:02}").as_bytes());
@@ -445,7 +484,7 @@ mod perf_guards {
     }
 
     #[test]
-    fn p2_content_range_format_and_multi_digit_ranges() {
+    fn content_range_format_and_multi_digit_ranges() {
         let (mut buf, cr) = ([0u8; 64], ContentRange::bytes(ResolvedByteRange { start: 0, end: 99 }, Some(1000)));
         assert_eq!(cr.format_into(&mut buf), Some("bytes 0-99/1000"));
         assert_eq!(cr.format_into(&mut buf[..15]), Some("bytes 0-99/1000"));
@@ -466,7 +505,7 @@ mod perf_guards {
     }
 
     #[test]
-    fn p2_token_quoted_media_and_cache_control() {
+    fn token_quoted_media_and_cache_control() {
         let cc = parse_cache_control(b"public, max-age=3600, s-maxage=600, stale-while-revalidate=60, stale-if-error=120, must-revalidate, no-transform").unwrap();
         assert!(cc.public() && cc.must_revalidate() && cc.no_transform() && (cc.max_age, cc.s_maxage, cc.stale_while_revalidate, cc.stale_if_error) == (Some(3600), Some(600), Some(60), Some(120)));
         let (mt, mut unesc) = (parse_media_type(br#"multipart/form-data; boundary="----abc\"def;123"; charset=utf-8; ;"#).unwrap(), [0u8; 32]);
@@ -894,7 +933,7 @@ mod perf_cliffs {
     }
 
     #[test]
-    fn wave12c_range_short_and_large_offsets() {
+    fn range_short_and_large_offsets() {
         use ByteRangeSpec::*;
         for &(inp, exp) in &[
             (b"bytes=0-1023".as_slice(), [FromTo(0, 1023)].as_slice()),
@@ -914,7 +953,7 @@ mod perf_cliffs {
     }
 
     #[test]
-    fn wave12c_short_headers_65_to_80b_and_lazy_guards() {
+    fn short_headers_65_to_80b_and_lazy_guards() {
         for pad in 48..=63 {
             let mut raw = Vec::from(&b"Host: a\r\nX-P: "[..]);
             raw.resize(14 + pad, b'z');
@@ -950,7 +989,7 @@ mod perf_cliffs {
     }
 
     #[test]
-    fn wave12c_uri_empty_ipv4_connect_and_normalize_bounds() {
+    fn uri_empty_ipv4_connect_and_normalize_bounds() {
         assert!(parse_target_bytes(b"").is_err() && parse_target_bytes(b"/ok/%2Fpath").is_ok() && parse_target_bytes(b"/bad/%ZZpath").is_err());
         let (ipv4, conn) = (parse_target_bytes(b"http://192.168.1.1:8080/v1/items?a=1").unwrap(), parse_target_bytes(b"example.com:443").unwrap());
         assert_eq!(
@@ -1110,7 +1149,7 @@ mod perf_cliffs {
     }
 
     #[test]
-    fn wave26a1_range_5_to_8_digit_fast_path_and_avx2_64_resumable_lazy_parity() {
+    fn range_5_to_8_digit_fast_path() {
         let mut out = [ByteRangeSpec::From(0); 8];
         for &(inp, exp) in &[
             (b"bytes=0-0".as_slice(), [ByteRangeSpec::FromTo(0, 0)].as_slice()),
@@ -1141,7 +1180,10 @@ mod perf_cliffs {
             let it_err = marbhttp_header::range::parse_range_header(bad).and_then(|it| it.collect::<Result<Vec<_>, _>>());
             assert!(it_err.is_err());
         }
+    }
 
+    #[test]
+    fn avx2_64_resumable_and_lazy_header_parity() {
         // > 64B header block exercises 64-byte AVX2 kernels for resumable, checked lookup, and build_header_index
         let mut req = Vec::from(b"GET /api/v2/items HTTP/1.1\r\nHost: api.example.com\r\n".as_slice());
         for i in 0..12 {

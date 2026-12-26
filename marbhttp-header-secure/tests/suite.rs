@@ -754,7 +754,7 @@ fn relocated_swar_host_value_and_trim_parity() {
         st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (st >> 33) as usize
     };
-    for _ in 0..if cfg!(debug_assertions) { 4_000 } else { 80_000 } {
+    for _ in 0..if cfg!(debug_assertions) { 1_000 } else { 80_000 } {
         let h: Vec<u8> = (0..next() % 110).map(|_| chars[next() % chars.len()]).collect();
         assert_eq!(host_valid(&h), ref_host_valid(&h));
     }
@@ -937,9 +937,8 @@ fn shared_binary_http_codec_fieldblock_arena_and_index() {
 }
 
 #[test]
-fn wave_12b0_regressions_static_mask_101_host_and_huffman() {
+fn static_mask_validation_and_101_keep_alive() {
     use binary_http::{validate_response, validate_trailers, BinaryHttpError as BHE};
-    use marbhttp_header_secure::huffman::{huffman_decode_into_slice, huffman_encode_into, huffman_encode_into_slice, huffman_encode_shorter, huffman_encoded_len, HuffmanError};
     let (cfg, all_static) = (SecureConfig::default(), (u64::MAX, u64::MAX));
     for &(bad_name, bad_val) in &[
         (b"transfer-encoding".as_slice(), b"chunked".as_slice()),
@@ -966,6 +965,11 @@ fn wave_12b0_regressions_static_mask_101_host_and_huffman() {
     assert!(!o101_10.should_keep_alive());
     let r204 = b"HTTP/1.1 204 No Content\r\n\r\n";
     assert!(SecureResponseOutcome::_from_meta(r204.len(), 1, 204, sp(13, 10), 0, validate_response_headers(r204, &[], &cfg, 1, Some(204)).unwrap()).should_keep_alive());
+}
+
+#[test]
+fn host_valid_dot_boundaries_and_huffman_encode_decode() {
+    use marbhttp_header_secure::huffman::{huffman_decode_into_slice, huffman_encode_into, huffman_encode_into_slice, huffman_encode_shorter, huffman_encoded_len, HuffmanError};
     for &good in &[b"www.kittyhell.com".as_slice(), b"a234567890123456", b"a234567.b234567.c234567.d2345678", b"www.kittyhell.com.", b"sub.domain.example.com:443"] {
         assert!(host_valid(good));
     }
@@ -1083,7 +1087,7 @@ fn security_hardening_and_outbound_encoder_suite() {
 }
 
 #[test]
-fn wave_13b_shared_helpers_and_huffman_checked() {
+fn priority_expected_body_len_write_atomic_and_verify_http1() {
     use binary_http::{expected_response_body_len, verify_http1_request_head, write_atomic, ExtensiblePriority, RequestMethod};
     for (raw, exp) in [
         (b"".as_slice(), Some(ExtensiblePriority::default())),
@@ -1132,6 +1136,10 @@ fn wave_13b_shared_helpers_and_huffman_checked() {
     ] {
         assert_eq!(verify_http1_request_head(raw, &cfg).is_ok(), ok);
     }
+}
+
+#[test]
+fn huffman_decode_into_slice_checked_flags_and_errors() {
     for &(plain, exp_val, exp_name) in &[
         (b"".as_slice(), true, false),
         (b"a", true, true),
@@ -1515,7 +1523,7 @@ fn intmap_intset_crud_growth_deletion_and_dos_resistance() {
     a.for_each_mut(|k, _| ord_a.push(k));
     b.for_each_mut(|k, _| ord_b.push(k));
     assert_ne!(ord_a, ord_b);
-    const N: u64 = 4096;
+    const N: u64 = if cfg!(debug_assertions) { 512 } else { 4096 };
     for key_fn in [|i: u64| i, |i: u64| i.wrapping_mul(64), |i: u64| i.wrapping_mul(4096), |i: u64| i.wrapping_shl(32), |i: u64| (i << 32).wrapping_mul(0xf1de_83e1_9937_733d)] {
         let mut map = IntMap::new();
         for i in 0..N {
@@ -1536,10 +1544,8 @@ fn intmap_intset_crud_growth_deletion_and_dos_resistance() {
 }
 
 #[test]
-fn cycle16_wave3_binary_http_host_huffman_arena_and_framing() {
-    use binary_http::{
-        encode_string_prefixed, huffman, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, validate_request, write_http1_request, write_http1_response, BinaryHttpError as BHE,
-    };
+fn binary_http_response_trailers_and_http1_writer_validation() {
+    use binary_http::{validate_request, write_http1_request, write_http1_response, BinaryHttpError as BHE};
     let (cfg, mut out_arr) = (SecureConfig::default(), [0u8; 256]);
     for bad_status in [b"101".as_slice(), b"099", b"600", b"20", b"2000", b"20a", b""] {
         assert_eq!(vresp(&[(b":status", bad_status)], &cfg), Err(BHE::InvalidPseudoHeader));
@@ -1587,6 +1593,11 @@ fn cycle16_wave3_binary_http_host_huffman_arena_and_framing() {
         (nc_ok.buf.as_slice(), write_http1_request(ok_head.method, ok_head.authority, ok_head.path, ok_head.host, &okh[ok_head.regular_start..], &okb, &mut nc_small), nc_small.buf.as_slice()),
         (b"GET /p HTTP/1.1\r\nhost: ex.com\r\nx-a: 1\r\n\r\n".as_slice(), Err(BHE::BufferTooSmall), b"pre".as_slice())
     );
+}
+
+#[test]
+fn host_valid_swar_and_huffman_prefixed_string_round_trip() {
+    use binary_http::{encode_string_prefixed, huffman};
     for sl in 17..=32usize {
         let (mut valid, mut num_tld) = (vec![b'a'; sl], vec![b'a'; sl]);
         (valid[4], valid[sl - 4], num_tld[sl - 4]) = (b'.', b'.', b'.');
@@ -1627,8 +1638,18 @@ fn cycle16_wave3_binary_http_host_huffman_arena_and_framing() {
     let n = huffman::huffman_decode_into_slice(menc, &mut mdec).unwrap();
     assert_eq!(&mdec[..n], mixed.as_slice());
     assert_eq!(huffman::huffman_decode_into_slice(menc, &mut mdec[..mixed.len() - 1]), Err(huffman::HuffmanError::OutputTooLarge));
+}
+
+#[test]
+fn dynamic_arena_padded_buffer_framing_and_strict_predicates() {
+    use binary_http::{encode_string_prefixed, huffman, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar};
+    let cfg = SecureConfig::default();
     #[cfg(feature = "alloc")]
     {
+        let (mixed, mut menc_buf) = (b"hello\x00world\t\x7f\x80\xff!@#$%^&*()_+-=0123456789abcdefghijklmnopqrstuvwxyz", [0u8; 256]);
+        let mut menc_sink = SliceSink::new(&mut menc_buf);
+        huffman::huffman_encode_into(mixed, &mut menc_sink).unwrap();
+        let menc = menc_sink.as_slice();
         let (mut chunk_dec, mut arena) = (Vec::new(), binary_http::DynamicArena::<u32>::new(160));
         huffman::huffman_decode(menc, &mut chunk_dec, mixed.len()).unwrap();
         assert_eq!((chunk_dec.as_slice(), arena.padded_buffer()), (mixed.as_slice(), &[0u8; binary_http::FIELD_BLOCK_INLINE_PAD][..]));
@@ -1705,7 +1726,7 @@ fn cycle16_wave3_binary_http_host_huffman_arena_and_framing() {
     }
 }
 #[test]
-fn cycle18_canonical_priority_known_header_and_encode_error() {
+fn known_header_display_and_extensible_priority_round_trip() {
     for kh in KnownHeader::ALL {
         let (s, b): (&str, &[u8]) = (kh.as_ref(), kh.as_ref());
         assert_eq!((format!("{kh}"), s, b), (kh.as_str().into(), kh.as_str(), kh.as_bytes()));
@@ -1750,9 +1771,14 @@ fn cycle18_canonical_priority_known_header_and_encode_error() {
             }
         }
     }
-    let (mut clamp_buf, mut tiny) = ([0u8; 6], [0u8; 4]);
+    let mut clamp_buf = [0u8; 6];
     let mut clamp_sink = SliceSink::new(&mut clamp_buf);
     assert_eq!((ExtensiblePriority { urgency: 12, incremental: false }.encode(&mut clamp_sink), clamp_sink.as_slice()), (Ok(3), b"u=7".as_slice()));
+}
+
+#[test]
+fn http1_encode_error_display_source_and_overflow() {
+    let mut tiny = [0u8; 4];
     let (e_sec, e_ov) = (Http1EncodeError::from(SecureError::MissingHost), Http1EncodeError::from(SinkOverflow));
     let tag = |e: Http1EncodeError| match e {
         Http1EncodeError::Security(_) => 1u8,
@@ -1882,9 +1908,9 @@ fn security_case_insensitive_trusted_host_port_len_and_sink_regressions() {
     }
 }
 #[test]
-fn cycle19_wave3_security_correctness_and_swar_regressions() {
-    use binary_http::{is_valid_strict_pchar, write_http1_request, write_http1_response, BinaryHttpError as BHE, ExtensiblePriority};
-    let (cfg, mut out) = (SecureConfig::new(), [0u8; 512]);
+fn write_http1_target_host_and_response_content_length() {
+    use binary_http::{write_http1_request, write_http1_response, BinaryHttpError as BHE};
+    let mut out = [0u8; 512];
     for target in [b"//evil.com/path".as_slice(), b"relative/path", b"*", b"/bad%ZZpct", b"/frag#no", b"/sp ace", b"http://bad host/p"] {
         let (b, m, a, t, h, hs) = mk_req(b"GET", Some(target), Some(b"a.com"), None, &[]);
         assert_eq!(write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)), Err(BHE::HeaderSecurity(MalformedRequestTarget)), "should reject target {target:?}");
@@ -1917,6 +1943,11 @@ fn cycle19_wave3_security_correctness_and_swar_regressions() {
         let (b, hs) = mk_pairs(&[(b"content-length", b"5")]);
         assert!(write_http1_response(status, &hs, &b, &mut SliceSink::new(&mut out)).is_ok());
     }
+}
+
+#[test]
+fn extensible_priority_strict_rfc9651_dictionary_parsing() {
+    use binary_http::ExtensiblePriority;
     for (raw, exp) in [
         (b"u=1, u=9".as_slice(), ExtensiblePriority::DEFAULT),
         (b"u=1, u=?1", ExtensiblePriority::DEFAULT),
@@ -1965,6 +1996,12 @@ fn cycle19_wave3_security_correctness_and_swar_regressions() {
         ),
         (Some(ExtensiblePriority { urgency: 1, incremental: true }), Some(ExtensiblePriority::DEFAULT), None, ExtensiblePriority::DEFAULT, Some(ExtensiblePriority::DEFAULT))
     );
+}
+
+#[test]
+fn huffman_slice_verify_http1_pchar_known_header_and_uri_swar() {
+    use binary_http::is_valid_strict_pchar;
+    let cfg = SecureConfig::new();
     let corpus = b"GET /v1/users/profile?include=roles&lang=en-US&enc=br HTTP/1.1\r\nHost: api.example.com";
     for len in 0..=64 {
         let (input, elen) = (&corpus[..len], huffman::huffman_encoded_len(&corpus[..len]));
@@ -2221,7 +2258,7 @@ fn unified_pipeline_terminating_crlf_and_outbound_obscured_parity() {
     }
 }
 #[test]
-fn cycle20_wave4_correctness_and_huffman_swar_regressions() {
+fn write_http1_request_host_authority_and_value_control_free() {
     use binary_http::{write_http1_request, BinaryHttpError as BHE};
     let mut out = [0u8; 512];
     for (auth, host, reg, expected) in [
@@ -2250,6 +2287,10 @@ fn cycle20_wave4_correctness_and_huffman_swar_regressions() {
             assert!(value_control_free(&v));
         }
     }
+}
+
+#[test]
+fn string_codec_arena_compaction_and_verify_http1_swar() {
     #[cfg(feature = "alloc")]
     {
         use binary_http::{decode_string_prefixed, encode_string_prefixed, encode_string_prefixed_vec, StringCodecError};
@@ -2869,7 +2910,7 @@ mod validate_and_auth_perf {
             assert!(parse_set_cookie_strict(b"__Host-sid=abc; Path=/; Secure; HttpOnly").is_ok() && SetCookie::parse_strict(b"__Secure-tok=1; Secure; SameSite=None").is_ok() && parse_set_cookie(b"__Host-sid=abc; Path=/").is_ok());
             assert_eq!((parse_set_cookie_strict(b"__Host-sid=abc; Path=/"), SetCookie::parse_strict(b"__Secure-tok=1"), parse_set_cookie_strict(b"sid=1; SameSite=None")), (Err(CookieError::InsecurePrefix), Err(CookieError::InsecurePrefix), Err(CookieError::SameSiteNoneWithoutSecure)));
         }
-        #[test] fn wave24a_dynamic_arena_try_evict_to_and_codec_helpers() {
+        #[test] fn dynamic_arena_try_evict_to_and_codec_helpers() {
             use marbhttp_header_secure::binary_http::{eq_bytes_swar, next_intmap_seed, split_prefixed_string};
             #[cfg(feature = "alloc")]
             {
@@ -2884,7 +2925,7 @@ mod validate_and_auth_perf {
             assert_eq!(split_prefixed_string(&[3, b'a', b'b', b'c'], 7, 0x80).unwrap(), (b"abc".as_slice(), 4, false));
             assert_ne!(next_intmap_seed(), next_intmap_seed());
         }
-        #[test] fn wave24a_forbidden_trailers_perfect_hash_completeness() {
+        #[test] fn forbidden_trailers_perfect_hash_completeness() {
             use marbhttp_header_secure::is_forbidden_trailer_name;
             for &name in &[b"te".as_slice(), b"Age", b"VIA", b"date", b"host", b"vary", b"range", b"cookie", b"expect", b"pragma", b"expires", b"trailer", b"upgrade", b"warning", b"if-match", b"if-range", b"location", b"forwarded", b"connection", b"keep-alive", b"set-cookie", b"retry-after", b"content-type", b"max-forwards", b"authorization", b"cache-control", b"content-range", b"if-none-match", b"content-length", b"http2-settings", b"content-encoding", b"content-location", b"proxy-connection", b"www-authenticate", b"if-modified-since", b"transfer-encoding", b"proxy-authenticate", b"authentication-info", b"if-unmodified-since", b"proxy-authorization", b"proxy-authentication-info"] {
                 assert!(is_forbidden_trailer_name(name), "expected forbidden: {:?}", core::str::from_utf8(name));

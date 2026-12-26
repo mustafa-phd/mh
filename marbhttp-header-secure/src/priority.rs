@@ -293,17 +293,16 @@ pub mod sfv {
         impl ListMember<'_> { #[doc = "Transactionally serializes a parsed [`ListMember`] (item or inner list) in canonical RFC 9651 form without double-escaping strings."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> { match self { Self::Item(it) => it.encode_parsed(out), Self::InnerList(il) => il.encode(out) } } }
         impl<'a> SfvCursor<'a> {
             #[inline(always)] const fn new(raw: &'a [u8]) -> Self { Self { raw, pos: 0, started: false, done: false } }
-            #[inline] fn step<T>(&mut self, allow_empty_tab: bool, parse_one: impl FnOnce(&'a [u8], &mut usize) -> Result<T, SfvError>) -> Option<Result<T, SfvError>> {
+            #[inline] fn step<T>(&mut self, parse_one: impl FnOnce(&'a [u8], &mut usize) -> Result<T, SfvError>) -> Option<Result<T, SfvError>> {
                 if self.done { return None; }
-                if !self.started { self.started = true; skip_sp(self.raw, &mut self.pos);
-                    if self.pos == self.raw.len() || (allow_empty_tab && self.raw[self.pos] == b'\t' && { let mut j = self.pos; skip_ows(self.raw, &mut j); j == self.raw.len() }) { self.done = true; return None; } }
+                if !self.started { self.started = true; skip_sp(self.raw, &mut self.pos); if self.pos == self.raw.len() { self.done = true; return None; } }
                 let item = match parse_one(self.raw, &mut self.pos) { Ok(v) => v, Err(e) => { self.done = true; return Some(Err(e)); } };
                 match finish_member_delim(self.raw, &mut self.pos) { Ok(d) => { self.done = d; Some(Ok(item)) } Err(e) => { self.done = true; Some(Err(e)) } } } }
-        impl<'a> Iterator for ListIter<'a> { type Item = Result<ListMember<'a>, SfvError>; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(true, parse_member) } }
+        impl<'a> Iterator for ListIter<'a> { type Item = Result<ListMember<'a>, SfvError>; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(parse_member) } }
         impl core::iter::FusedIterator for ListIter<'_> {}
         impl<'a> Iterator for DictIter<'a> {
             type Item = Result<(&'a [u8], ListMember<'a>), SfvError>;
-            #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(false, |raw, pos| {
+            #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(|raw, pos| {
                 let key = parse_key(raw, pos)?;
                 Ok((key, if raw.get(*pos) == Some(&b'=') { *pos += 1; parse_member(raw, pos)? } else { ListMember::Item(Item { bare: BareItem::Boolean(true), params: parse_params_opt(raw, pos)? }) }))
             }) } }

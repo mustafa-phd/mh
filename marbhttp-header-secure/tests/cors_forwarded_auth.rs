@@ -3,7 +3,7 @@ use marbhttp_header_secure::{
     classify_known_header, compact_items,
     cors::{
         encode_allow_credentials, encode_allow_methods, encode_header_names, encode_max_age, parse_allow_credentials, parse_allow_headers, parse_allow_methods, parse_allow_origin, parse_expose_headers, parse_max_age,
-        parse_origin, parse_request_headers, parse_request_method, AccessControlAllowOrigin, CorsError, CorsHeaderList, CorsMethod, CorsMethods, Origin,
+        parse_origin, parse_request_headers, parse_request_method, AccessControlAllowOrigin, CorsError, CorsHeaderList, CorsMethod, CorsMethods, KnownHeaderMask, Origin,
     },
     forwarded::{
         append_forwarded, append_via, append_x_forwarded_for, encode_x_forwarded_host, encode_x_forwarded_proto, parse_forwarded, parse_via, parse_x_forwarded_for, parse_x_forwarded_host, parse_x_forwarded_proto,
@@ -138,7 +138,28 @@ compact_items! {
         sink.clear(); append_x_forwarded_for(Some(b"   "), b"10.0.0.1", &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"10.0.0.1");
         sink.clear(); append_via(Some(b" \t "), &via_hop, &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"HTTP/2 edge1");
     }
-    #[test] fn wave24a_decode_basic_into_zeroes_output_on_error() {
+    #[test] fn cors_method_bit_known_header_mask_bits_u64_and_known_mask() {
+        let std_methods = [CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch];
+        for (i, m) in std_methods.iter().enumerate() { assert_eq!(m.bit(), 1u16 << i); }
+        assert_eq!(CorsMethod::Other(b"PURGE").bit(), 0);
+
+        let mut mask = KnownHeaderMask::EMPTY;
+        assert_eq!(mask.bits_u64(), 0);
+        mask.insert(KnownHeader::Host);
+        mask.insert(KnownHeader::Authorization);
+        assert_eq!(mask.bits_u64(), (1u64 << KnownHeader::Host.index()) | (1u64 << KnownHeader::Authorization.index()));
+
+        let mut hi_only = KnownHeaderMask::EMPTY;
+        hi_only.insert(KnownHeader::XForwardedProto);
+        assert_eq!(hi_only.bits_u64(), 0);
+        assert_eq!(hi_only.bits(), 1u128 << KnownHeader::XForwardedProto.index());
+
+        let parsed = parse_request_headers(b"Host, Authorization, X-Forwarded-Proto, X-Custom").unwrap();
+        let km = parsed.known_mask();
+        assert!(km.contains(KnownHeader::Host) && km.contains(KnownHeader::Authorization) && km.contains(KnownHeader::XForwardedProto) && !km.contains(KnownHeader::Cookie));
+        assert_eq!(km.bits_u64(), (1u64 << KnownHeader::Host.index()) | (1u64 << KnownHeader::Authorization.index()));
+    }
+    #[test] fn decode_basic_into_zeroes_output_on_error() {
         let mut out = [0xAAu8; 32];
         assert_eq!(decode_basic_into(b"dXNlcjpwYXNzBw==", &mut out), Err(AuthError::InvalidControlByte));
         assert!(out[..10].iter().all(|&b| b == 0));
@@ -149,7 +170,7 @@ compact_items! {
         let creds = decode_basic_into(b"QWxhZGRpbjpvcGVuIHNlc2FtZQ==", &mut out3).unwrap();
         assert_eq!((creds.user_id, creds.password), (b"Aladdin".as_slice(), b"open sesame".as_slice()));
     }
-    #[test] fn wave24a_challenge_iter_lazy_ctl_and_precedence() {
+    #[test] fn challenge_iter_lazy_ctl_and_precedence() {
         let mut it = parse_challenges(b"Basic realm=\"ok\", Bearer error=\"bad\x01\"");
         assert!(it.next().unwrap().is_ok());
         assert_eq!((it.next(), it.next()), (Some(Err(AuthError::InvalidControlByte)), None));

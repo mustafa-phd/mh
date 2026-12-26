@@ -200,7 +200,7 @@ mod content_negotiation {
     }
 
     #[test]
-    fn wave24a_media_negotiate_large_offered_and_many_params() {
+    fn media_negotiate_large_offered_and_many_params() {
         let accept = parse_accept(b"text/plain;q=0.4, application/json;v=2;charset=utf-8;q=0.9, */*;q=0.1").unwrap();
         let offered: Vec<&[u8]> = (0..20).map(|i| if i == 18 { b"application/json; a=1; b=2; c=3; d=4; e=5; f=6; g=7; h=8; v=2; charset=utf-8".as_slice() } else { b"text/plain".as_slice() }).collect();
         assert_eq!(accept.negotiate(&offered), Some(offered[18]));
@@ -210,7 +210,7 @@ mod content_negotiation {
     }
 
     #[test]
-    fn wave26a1_accept_and_language_negotiate_over_32_candidates_and_exact_params() {
+    fn accept_and_language_negotiate_over_32_candidates_and_exact_params() {
         let acc = parse_accept(b"text/plain;q=0.2, application/json;v=1;q=0.85, text/html;q=0.7").unwrap();
         let offered: Vec<&[u8]> = (0..40).map(|i| if i == 37 { b"application/json;v=1".as_slice() } else { b"text/plain".as_slice() }).collect();
         assert_eq!(acc.negotiate(&offered), Some(b"application/json;v=1".as_slice()));
