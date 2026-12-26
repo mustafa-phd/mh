@@ -1040,3 +1040,43 @@ fn hpack_encoder_set_use_huffman_invalidates_warm_cache() {
     dec.decode_into(&w_huff2, &mut scratch, 16_384).unwrap();
     assert_eq!(scratch.get(4), Some((b"authorization".as_slice(), b"Bearer secret-token-value-1234567890".as_slice())));
 }
+
+#[test]
+fn hpack_tx_pending_log_spill_index_exact_name_eviction_and_rollback() {
+    use marbhttp_h2::{ByteSink, SliceSink};
+
+    let mut cli = H2Connection::new_client_with_seed(H2Config::new().with_require_preface(false), 0x1357_9BDF_2468_ACE0);
+    let mut srv = H2Connection::with_seed(H2Config::new().with_require_preface(false), 0x1357_9BDF_2468_ACE0);
+
+    // Build a 40-header request that spills TxPendingLog well past TX_STACK_CAP (16),
+    // with repeated custom names and repeated exact (name, value) pairs within the same block.
+    let mut owned: Vec<(String, String)> = vec![(":method".into(), "GET".into()), (":scheme".into(), "https".into()), (":authority".into(), "spill.example".into()), (":path".into(), "/tx-spill".into())];
+    for i in 0..24 {
+        owned.push((format!("x-spill-{i:02}"), format!("val-{i:02}-payload-data")));
+    }
+    // Repeat exact pairs and name-only matches from earlier in the same spilled TxPendingLog.
+    for i in 0..6 {
+        owned.push((format!("x-spill-{i:02}"), format!("val-{i:02}-payload-data")));
+        owned.push((format!("x-spill-{i:02}"), format!("val-{i:02}-second-val")));
+    }
+    let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+
+    // 1. Transactional rollback on tiny SliceSink must leave encoder dynamic table untouched.
+    let mut tiny = [0u8; 32];
+    let mut tiny_sink = SliceSink::new(&mut tiny);
+    assert_eq!(cli.send_request(&refs, true, &mut tiny_sink), Err(H2Error::BufferTooSmall));
+    assert_eq!(tiny_sink.len(), 0);
+
+    // 2. Full encode & decode roundtrip across 2 requests verifies spilled TxPendingLog indices match decoder.
+    for _ in 0..2 {
+        let mut wire = Vec::new();
+        let sid = cli.send_request(&refs, true, &mut wire).unwrap();
+        let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = srv.feed_frame(&wire).unwrap() else {
+            panic!("expected RequestHeaders");
+        };
+        assert_eq!((stream_id, end_stream, head.header_count), (sid, true, refs.len()));
+        for (i, &(ek, ev)) in refs.iter().enumerate() {
+            assert_eq!(srv.header_scratch().get(i), Some((ek, ev)));
+        }
+    }
+}

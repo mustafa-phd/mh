@@ -49,7 +49,7 @@ const STATIC_ARENA_LEN: usize = {
     }
     s
 };
-const STATIC_PACKED_INIT: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = {
+const STATIC_PACKED_BUF: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = {
     let (mut buf, mut off, mut i) = ([0u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD], 0usize, 0usize);
     while i < STATIC_RAW.len() {
         let ((k, v), mut j, mut m) = (STATIC_RAW[i], 0usize, 0usize);
@@ -66,8 +66,7 @@ const STATIC_PACKED_INIT: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = {
     }
     buf
 };
-static STATIC_PACKED_BUF: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = STATIC_PACKED_INIT;
-const STATIC_META_INIT: [u32; 64] = {
+const STATIC_META_U32: [u32; 64] = {
     let (mut m, mut off, mut i) = ([0u32; 64], 0usize, 1usize);
     while i <= STATIC_RAW.len() {
         let (k, v) = STATIC_RAW[i - 1];
@@ -88,14 +87,13 @@ const STATIC_META_INIT: [u32; 64] = {
     }
     m
 };
-static STATIC_META_U32: [u32; 64] = STATIC_META_INIT;
 /// All 61 RFC 7541 Appendix A static table entries (1-based index `i` maps to `STATIC_TABLE[i - 1]`).
 pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
     let (mut t, mut i) = ([(&[] as &[u8], &[] as &[u8]); 61], 0usize);
     while i < 61 {
-        let m = STATIC_META_INIT[i + 1];
+        let m = STATIC_META_U32[i + 1];
         let (off, nl, tot) = ((m & 0xFFF) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 18) & 0x3F) as usize);
-        t[i] = (STATIC_PACKED_INIT.split_at(off).1.split_at(nl).0, STATIC_PACKED_INIT.split_at(off + nl).1.split_at(tot - nl).0);
+        t[i] = (STATIC_PACKED_BUF.split_at(off).1.split_at(nl).0, STATIC_PACKED_BUF.split_at(off + nl).1.split_at(tot - nl).0);
         i += 1;
     }
     t
@@ -111,10 +109,8 @@ const HASH_INIT_CAP: usize = 128;
 const HASH_MAX_PROBE: usize = 16;
 const BLOCK_WIRE_MAX: usize = 256;
 const BLOCK_DEC_MAX: usize = 384;
-const BF_READS_DYN: u8 = 1;
-const BF_MUTATES_DYN: u8 = 2;
-const BF_REQ_VALID: u8 = 4;
-const BF_TAIL_REG: u8 = 8;
+const BF_REQ_VALID: u8 = 1;
+const BF_TAIL_REG: u8 = 2;
 const ENC_SEC_HDR_MAX: usize = 10;
 const ENC_SEC_NAME_MAX: usize = 16;
 const ENC_SEC_VAL_MAX: usize = 44;
@@ -509,6 +505,10 @@ pub fn encode_int(value: usize, prefix_bits: u8, prefix_mask: u8, out: &mut Vec<
     prefixed_int::encode(value as u64, prefix_bits, prefix_mask, out);
 }
 #[inline(always)]
+const fn pack_lit_meta(name_prov: u8, rk: u8, v_ok: bool, p_ok: bool, is_prio: bool) -> u8 {
+    name_prov | ((v_ok as u8) << 1) | ((p_ok as u8) << 3) | ((rk & 7) << 4) | ((is_prio as u8) << 7)
+}
+#[inline(always)]
 fn classify_lit_value(rk: u8, vb: &[u8], vf: u8, v_huff: bool) -> (bool, bool) {
     if rk == RK_AUTH {
         let po = host_valid(vb);
@@ -563,21 +563,121 @@ struct TxPending<'a> {
     entry_size: usize,
 }
 const EMPTY_TX_PENDING: TxPending<'static> = TxPending { name: b"", value: b"", hn_opt: None, he_opt: None, static_idx: 0, entry_size: 0 };
+struct TxSpillIndex {
+    exact: Vec<(u32, u32)>,
+    names: Vec<(u32, u32)>,
+    exact_used: usize,
+    names_used: usize,
+    seed: u64,
+}
+impl TxSpillIndex {
+    #[cold]
+    #[inline(never)]
+    fn new(seed: u64) -> Self {
+        let s = if seed != 0 { seed } else { ((next_seed32() as u64) << 32) | (next_seed32() as u64) | 1 };
+        Self { exact: alloc::vec![(0, 0); 64], names: alloc::vec![(0, 0); 64], exact_used: 0, names_used: 0, seed: s }
+    }
+    #[inline]
+    fn clear(&mut self) {
+        if self.exact_used > 0 {
+            self.exact.fill((0, 0));
+            self.exact_used = 0;
+        }
+        if self.names_used > 0 {
+            self.names.fill((0, 0));
+            self.names_used = 0;
+        }
+    }
+    #[inline(always)]
+    fn insert_slot(slots: &mut [(u32, u32)], used: &mut usize, hash: usize, tag: u32, fp: u32, live_start: usize) -> bool {
+        let (mask, mut i, mut oldest_i, mut oldest_tag) = (slots.len() - 1, hash & (slots.len() - 1), 0usize, u32::MAX);
+        for _ in 0..HASH_MAX_PROBE {
+            let (cur, cfp) = slots[i];
+            if cur == 0 {
+                slots[i] = (tag, fp);
+                *used += 1;
+                return *used * 4 >= slots.len() * 3;
+            }
+            if ((cur - 1) as usize) < live_start || cfp == fp {
+                slots[i] = (tag, fp);
+                return false;
+            }
+            if cur < oldest_tag {
+                (oldest_tag, oldest_i) = (cur, i);
+            }
+            i = (i + 1) & mask;
+        }
+        slots[oldest_i] = (tag, fp);
+        *used * 4 >= slots.len() * 3
+    }
+    #[cold]
+    #[inline(never)]
+    fn grow_and_rehash(&mut self, log_stack: &[TxPending<'_>; TX_STACK_CAP], log_spill: &[TxPending<'_>], live_start: usize, len: usize, exact: bool) {
+        let cap = ((len - live_start) * 4).max(64).next_power_of_two();
+        if exact {
+            self.exact.clear();
+            self.exact.resize(cap, (0, 0));
+            self.exact_used = 0;
+        } else {
+            self.names.clear();
+            self.names.resize(cap, (0, 0));
+            self.names_used = 0;
+        }
+        let seed = self.seed;
+        for idx in live_start..len {
+            let p = if idx < TX_STACK_CAP { log_stack[idx] } else { log_spill[idx - TX_STACK_CAP] };
+            let hn = seeded_hash_slice(seed, p.name);
+            let tag = (idx + 1) as u32;
+            if exact {
+                let he = mix_val_hash(hn, p.value);
+                Self::insert_slot(&mut self.exact, &mut self.exact_used, he as usize, tag, pack_exact_fp(he, p.name.len(), p.value.len()), live_start);
+            } else {
+                Self::insert_slot(&mut self.names, &mut self.names_used, hn as usize, tag, hn as u32, live_start);
+            }
+        }
+    }
+    #[inline]
+    fn insert(&mut self, log_stack: &[TxPending<'_>; TX_STACK_CAP], log_spill: &[TxPending<'_>], idx: usize, p: TxPending<'_>, live_start: usize, len: usize) {
+        let hn = seeded_hash_slice(self.seed, p.name);
+        let he = mix_val_hash(hn, p.value);
+        let tag = (idx + 1) as u32;
+        if Self::insert_slot(&mut self.exact, &mut self.exact_used, he as usize, tag, pack_exact_fp(he, p.name.len(), p.value.len()), live_start) {
+            self.grow_and_rehash(log_stack, log_spill, live_start, len, true);
+        }
+        if Self::insert_slot(&mut self.names, &mut self.names_used, hn as usize, tag, hn as u32, live_start) {
+            self.grow_and_rehash(log_stack, log_spill, live_start, len, false);
+        }
+    }
+}
 pub(crate) struct TxPendingLog<'a> {
     stack: [TxPending<'a>; TX_STACK_CAP],
     len: usize,
     spill: Vec<TxPending<'a>>,
+    spill_index: Option<Box<TxSpillIndex>>,
     live_start: usize,
     virt_size: usize,
     virt_dropped: usize,
     name_bloom: u64,
+    hash_seed: u64,
     cleared_real: bool,
     pending_miss_fp: Option<u32>,
 }
 impl<'a> TxPendingLog<'a> {
     #[inline(always)]
-    fn new(dyn_size: usize) -> Self {
-        Self { stack: [EMPTY_TX_PENDING; TX_STACK_CAP], len: 0, spill: Vec::new(), live_start: 0, virt_size: dyn_size, virt_dropped: 0, name_bloom: 0, cleared_real: false, pending_miss_fp: None }
+    fn new(dyn_size: usize, hash_seed: u64) -> Self {
+        Self {
+            stack: [EMPTY_TX_PENDING; TX_STACK_CAP],
+            len: 0,
+            spill: Vec::new(),
+            spill_index: None,
+            live_start: 0,
+            virt_size: dyn_size,
+            virt_dropped: 0,
+            name_bloom: 0,
+            hash_seed,
+            cleared_real: false,
+            pending_miss_fp: None,
+        }
     }
     #[inline(always)]
     fn live_count(&self) -> usize {
@@ -591,15 +691,46 @@ impl<'a> TxPendingLog<'a> {
             self.spill[i - TX_STACK_CAP]
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn materialize_spill_index(&mut self) {
+        let mut ix = Box::new(TxSpillIndex::new(self.hash_seed));
+        for i in self.live_start..self.len {
+            let p = self.get(i);
+            ix.insert(&self.stack, &self.spill, i, p, self.live_start, self.len);
+        }
+        self.spill_index = Some(ix);
+    }
     #[inline(always)]
     fn find_exact(&self, name: &[u8], value: &[u8]) -> Option<usize> {
         if self.len == self.live_start || (self.name_bloom & tx_name_bit(name)) == 0 {
             return None;
         }
+        if let Some(ix) = self.spill_index.as_deref() {
+            let he = mix_val_hash(seeded_hash_slice(ix.seed, name), value);
+            let (want_fp, mask, mut i) = (pack_exact_fp(he, name.len(), value.len()), ix.exact.len() - 1, (he as usize) & (ix.exact.len() - 1));
+            for _ in 0..HASH_MAX_PROBE {
+                let (tag, fp) = ix.exact[i];
+                if tag == 0 {
+                    return None;
+                }
+                if fp == want_fp {
+                    let idx = (tag - 1) as usize;
+                    if idx >= self.live_start {
+                        let p = self.get(idx);
+                        if p.name.len() == name.len() && p.value.len() == value.len() && eq_bytes_swar(p.value, value) && eq_bytes_swar(p.name, name) {
+                            return Some(STATIC_LEN + 1 + (self.len - 1 - idx));
+                        }
+                    }
+                }
+                i = (i + 1) & mask;
+            }
+            return None;
+        }
         let mut i = self.len;
         while i > self.live_start {
             i -= 1;
-            let p = self.get(i);
+            let p = self.stack[i];
             if p.name.len() == name.len() && p.value.len() == value.len() && eq_bytes_swar(p.value, value) && eq_bytes_swar(p.name, name) {
                 return Some(STATIC_LEN + 1 + (self.len - 1 - i));
             }
@@ -611,10 +742,31 @@ impl<'a> TxPendingLog<'a> {
         if self.len == self.live_start || (self.name_bloom & tx_name_bit(name)) == 0 {
             return None;
         }
+        if let Some(ix) = self.spill_index.as_deref() {
+            let hn = seeded_hash_slice(ix.seed, name);
+            let (want_fp, mask, mut i) = (hn as u32, ix.names.len() - 1, (hn as usize) & (ix.names.len() - 1));
+            for _ in 0..HASH_MAX_PROBE {
+                let (tag, fp) = ix.names[i];
+                if tag == 0 {
+                    return None;
+                }
+                if fp == want_fp {
+                    let idx = (tag - 1) as usize;
+                    if idx >= self.live_start {
+                        let p = self.get(idx);
+                        if p.name.len() == name.len() && eq_bytes_swar(p.name, name) {
+                            return Some(STATIC_LEN + 1 + (self.len - 1 - idx));
+                        }
+                    }
+                }
+                i = (i + 1) & mask;
+            }
+            return None;
+        }
         let mut i = self.len;
         while i > self.live_start {
             i -= 1;
-            let p = self.get(i);
+            let p = self.stack[i];
             if p.name.len() == name.len() && eq_bytes_swar(p.name, name) {
                 return Some(STATIC_LEN + 1 + (self.len - 1 - i));
             }
@@ -629,6 +781,9 @@ impl<'a> TxPendingLog<'a> {
         }
         if p.entry_size > max_sz {
             (self.cleared_real, self.virt_dropped, self.live_start, self.virt_size, self.name_bloom) = (true, dynamic.len(), self.len, 0, 0);
+            if let Some(ix) = self.spill_index.as_deref_mut() {
+                ix.clear();
+            }
             return;
         }
         let target = max_sz - p.entry_size;
@@ -646,13 +801,25 @@ impl<'a> TxPendingLog<'a> {
             self.live_start += 1;
         }
         self.name_bloom |= tx_name_bit(p.name);
-        if self.len < TX_STACK_CAP {
-            self.stack[self.len] = p;
+        let idx = self.len;
+        if idx < TX_STACK_CAP {
+            self.stack[idx] = p;
+            self.len += 1;
+            self.virt_size += p.entry_size;
+            if let Some(ix) = self.spill_index.as_deref_mut() {
+                ix.insert(&self.stack, &self.spill, idx, p, self.live_start, self.len);
+            }
         } else {
+            if self.spill_index.is_none() {
+                self.materialize_spill_index();
+            }
             self.spill.push(p);
+            self.len += 1;
+            self.virt_size += p.entry_size;
+            if let Some(ix) = self.spill_index.as_deref_mut() {
+                ix.insert(&self.stack, &self.spill, idx, p, self.live_start, self.len);
+            }
         }
-        self.len += 1;
-        self.virt_size += p.entry_size;
     }
 }
 
@@ -1002,6 +1169,13 @@ impl HeaderBlockScratch {
         Ok(self.block.push_lower_name(name, value))
     }
     #[inline(always)]
+    fn prepare_inline(&mut self) -> Option<marbhttp_header_secure::binary_http::FieldBlockInlineParts<'_>> {
+        if self.slow_dirty || self.block.len() > 16 || self.block.inline_parts_mut().is_none() {
+            self.clear();
+        }
+        self.block.inline_parts_mut()
+    }
+    #[inline(always)]
     pub(crate) fn fresh_inline_parts(&mut self) -> Option<marbhttp_header_secure::binary_http::FieldBlockInlineParts<'_>> {
         (self.block_stamp, self.static_len, self.priority_val, self.never_indexed_mask) = (0, 0, SPAN_NONE, 0);
         self.reset_fast_meta();
@@ -1070,9 +1244,9 @@ impl HpackDecoder {
             idx += 1;
         }
     }
-    #[inline]
-    fn insert_dyn_packed_tracked(dynamic: &mut DynamicTable, dyn_priority_count: &mut u16, pair: &[u8], nlen: usize, meta: u8) {
-        let (esz, max_sz) = (pair.len().saturating_add(HPACK_ENTRY_OVERHEAD), dynamic.max_size());
+    #[inline(always)]
+    fn account_evictions_for_insert(dynamic: &DynamicTable, dyn_priority_count: &mut u16, esz: usize) {
+        let max_sz = dynamic.max_size();
         if *dyn_priority_count > 0 {
             if esz > max_sz {
                 *dyn_priority_count = 0;
@@ -1080,6 +1254,10 @@ impl HpackDecoder {
                 Self::account_evictions_before(dynamic, dyn_priority_count, max_sz - esz);
             }
         }
+    }
+    #[inline]
+    fn insert_dyn_packed_tracked(dynamic: &mut DynamicTable, dyn_priority_count: &mut u16, pair: &[u8], nlen: usize, meta: u8) {
+        Self::account_evictions_for_insert(dynamic, dyn_priority_count, pair.len().saturating_add(HPACK_ENTRY_OVERHEAD));
         if dynamic.arena.insert_packed(pair, nlen, meta, true).is_some() && (meta & DYN_META_IS_PRIORITY) != 0 {
             *dyn_priority_count = dyn_priority_count.saturating_add(1);
         }
@@ -1202,8 +1380,7 @@ impl HpackDecoder {
         let vstart = bpos + nlen;
         let Some((vlen, vf)) = Self::decode_str_inline(raw_v, v_huff, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, ibuf, vstart)? else { return Ok(None) };
         let (v_ok, p_ok) = classify_lit_value(rk, &ibuf[vstart..vstart + vlen], vf, v_huff);
-        let meta = name_prov | (u8::from(v_ok) << 1) | (u8::from(p_ok) << 3) | ((rk & 7) << 4) | (u8::from(is_prio) << 7);
-        Ok(Some((next_pos, nlen, nlen + vlen, meta, mode, r_dyn)))
+        Ok(Some((next_pos, nlen, nlen + vlen, pack_lit_meta(name_prov, rk, v_ok, p_ok, is_prio), mode, r_dyn)))
     }
     #[inline(always)]
     fn decode_lit_inline(dynamic: &DynamicTable, block: &[u8], pos: usize, ibuf: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], bpos: usize) -> Result<Option<LitMiss>, H2Error> {
@@ -1218,8 +1395,7 @@ impl HpackDecoder {
             let (name_prov, rk, vstart) = (pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), if raw_rk.wrapping_sub(1) < 2 { RK_OTHER } else { raw_rk }, bpos + nlen);
             let Some((vlen, vf)) = Self::decode_str_inline(raw_v, v_huff, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, ibuf, vstart)? else { return Ok(None) };
             let (v_ok, p_ok) = classify_lit_value(rk, &ibuf[vstart..vstart + vlen], vf, v_huff);
-            let meta = name_prov | (u8::from(v_ok) << 1) | (u8::from(p_ok) << 3) | ((rk & 7) << 4);
-            return Ok(Some((next_pos, nlen, nlen + vlen, meta, mode, false)));
+            return Ok(Some((next_pos, nlen, nlen + vlen, pack_lit_meta(name_prov, rk, v_ok, p_ok, false), mode, false)));
         }
         Self::decode_lit_other_inline(dynamic, block, index, vpos, mode, ibuf, bpos)
     }
@@ -1258,20 +1434,17 @@ impl HpackDecoder {
             {
                 return Ok(());
             }
-            if scratch.slow_dirty || scratch.block.len() > 16 || scratch.block.inline_parts_mut().is_none() {
-                scratch.clear();
-            }
-            if let Some(parts) = scratch.block.inline_parts_mut() {
+            if let Some(parts) = scratch.prepare_inline() {
                 let mut ok = true;
                 for i in 0..len {
                     let b = block[i];
                     let idx0 = b.wrapping_sub(0x81);
                     ok &= idx0 < 61;
-                    scratch.static_indices[i] = b;
                     parts.headers[i] = static_span_header(STATIC_META_U32[(idx0.wrapping_add(1) & 63) as usize]);
                 }
                 if ok {
                     (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (0, len, 0);
+                    scratch.static_indices[..len].copy_from_slice(block);
                     (scratch.block_stamp, scratch.static_len, scratch.priority_val, scratch.never_indexed_mask) = (0, len as u8, SPAN_NONE, 0);
                     scratch.reset_fast_meta();
                     return Ok(());
@@ -1319,19 +1492,12 @@ impl HpackDecoder {
         };
         let (vc, pc) =
             ((vf & HUFF_FLAG_CLEAN_VALUE) != 0 || is_valid_strict_header_value(vb), if rk == RK_AUTH { host_valid(vb) } else { (vf & HUFF_FLAG_CLEAN_PCHAR) != 0 || (rk == RK_PATH && is_valid_strict_pchar(vb)) });
-        let meta = np | (u8::from(vc) << 1) | (u8::from(pc) << 3) | ((rk & 7) << 4) | (u8::from(is_prio) << 7);
+        let meta = pack_lit_meta(np, rk, vc, pc, is_prio);
         if val_span.off == name_span.off + name_span.len {
             let s = name_span.off as usize;
             Self::insert_dyn_packed_tracked(dynamic, dyn_priority_count, &buf[s..s + (name_span.len + val_span.len) as usize], name_span.len as usize, meta);
         } else {
-            let (esz, max_sz) = (nb.len().saturating_add(vb.len()).saturating_add(HPACK_ENTRY_OVERHEAD), dynamic.max_size());
-            if *dyn_priority_count > 0 {
-                if esz > max_sz {
-                    *dyn_priority_count = 0;
-                } else if dynamic.size() + esz > max_sz {
-                    Self::account_evictions_before(dynamic, dyn_priority_count, max_sz - esz);
-                }
-            }
+            Self::account_evictions_for_insert(dynamic, dyn_priority_count, nb.len().saturating_add(vb.len()).saturating_add(HPACK_ENTRY_OVERHEAD));
             if dynamic.insert_with_meta(nb, vb, meta).is_some() && is_prio {
                 *dyn_priority_count = dyn_priority_count.saturating_add(1);
             }
@@ -1346,10 +1512,7 @@ impl HpackDecoder {
     }
     #[inline(never)]
     fn copy_block_slot(slot: &BlockSlot, scratch: &mut HeaderBlockScratch) {
-        if scratch.slow_dirty || scratch.block.len() > 16 || scratch.block.inline_parts_mut().is_none() {
-            scratch.clear();
-        }
-        let Some(parts) = scratch.block.inline_parts_mut() else { return };
+        let Some(parts) = scratch.prepare_inline() else { return };
         let (dl, hl) = (slot.dec_len as usize, slot.hdr_len as usize);
         copy_padded_32(parts.buf, &slot.dec, dl);
         copy_hdrs_fast(parts.headers, &slot.headers, hl);
@@ -1380,11 +1543,8 @@ impl HpackDecoder {
         if next_pos != block.len() {
             return Ok(false);
         }
-        if scratch.slow_dirty || scratch.block.len() > 16 || scratch.block.inline_parts_mut().is_none() {
-            scratch.clear();
-        }
-        let same_prefix = slot.stamp != 0 && (scratch.block_stamp & !1) == slot.stamp;
-        let Some(parts) = scratch.block.inline_parts_mut() else { return Ok(false) };
+        let same_prefix = slot.stamp != 0 && (scratch.block_stamp & !1) == slot.stamp && !scratch.slow_dirty && scratch.block.len() <= 16;
+        let Some(parts) = scratch.prepare_inline() else { return Ok(false) };
         let nlen = slot.headers[p_hl].name.len as usize;
         let vstart = p_dl + nlen;
         if vstart > FIELD_BLOCK_INLINE_BUF {
@@ -1464,7 +1624,7 @@ impl HpackDecoder {
         let dc = Self::get_or_alloc_cache(cache, hash_seed);
         let (stamp, bpos, hpos, s) = (next_block_stamp(dc.seed), ibuf.len(), ihdrs.len(), &mut dc.block);
         let tail_reg = hpos > 4 && p_wlen > 0 && tail_nwlen > 0 && ((tail_meta >> 4) & 7) == RK_REG && (tail_meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN)) == (PROV_VALID_NAME | PROV_NON_FORBIDDEN);
-        let fl = (u8::from(reads_dyn) * BF_READS_DYN) | (u8::from(ins_mask != 0) * BF_MUTATES_DYN) | (u8::from(req_valid) * BF_REQ_VALID) | (u8::from(tail_reg) * BF_TAIL_REG);
+        let fl = (u8::from(req_valid) * BF_REQ_VALID) | (u8::from(tail_reg) * BF_TAIL_REG);
         (s.stamp, s.dyn_gen, s.dyn_gen_mask, s.mut_mask, s.prov, s.priority_val, s.fast_req, s.wire_len, s.dec_len, s.list_size, s.max_name_len, s.never_indexed_mask, s.ins_mask, s.hdr_len, s.flags, s.ins_meta) = (
             stamp,
             dyn_gen,
@@ -1973,6 +2133,41 @@ impl HpackEncoder {
         }
     }
     #[inline(always)]
+    fn find_tx_or_dyn_name(&self, name: &[u8], hn64: Option<u64>, live_real: usize, live_pending: usize, tx: Option<&TxPendingLog<'_>>) -> usize {
+        if let Some(pidx) = tx.and_then(|t| t.find_name(name)) {
+            pidx
+        } else if live_real > 0 && !self.name_slots.slots.is_empty() {
+            let hn = hn64.unwrap_or_else(|| seeded_hash_slice(self.hash_seed, name)) as usize;
+            self.find_dyn_name(hn, name).filter(|&i| i - STATIC_LEN - 1 < live_real).map_or(0, |i| i + live_pending)
+        } else {
+            0
+        }
+    }
+    #[inline(always)]
+    fn try_emit_tx_or_dyn_exact<S: ByteSink + ?Sized>(
+        &self, (name, value): (&[u8], &[u8]), static_idx: u8, hn64: Option<u64>, (live_real, live_pending): (usize, usize), tx: Option<&TxPendingLog<'_>>, out: &mut S,
+    ) -> Result<(bool, Option<usize>), SinkOverflow> {
+        if let Some(t) = tx
+            && let Some(pidx) = t.find_exact(name, value)
+        {
+            emit_indexed(pidx, out)?;
+            return Ok((true, None));
+        }
+        if live_real > 0 && !self.exact_slots.slots.is_empty() {
+            let hn = if static_idx != 0 { static_name_hash(self.hash_seed, static_idx as usize) } else { hn64.unwrap_or_else(|| seeded_hash_slice(self.hash_seed, name)) };
+            let he = mix_val_hash(hn, value) as usize;
+            let hit = if static_idx != 0 { self.find_dyn_exact_static(self.dynamic.arena.buffer(), he, static_idx, name.len(), value) } else { self.find_dyn_exact(self.dynamic.arena.buffer(), he, name, value) };
+            if let Some(didx) = hit
+                && didx - STATIC_LEN - 1 < live_real
+            {
+                emit_indexed(didx + live_pending, out)?;
+                return Ok((true, None));
+            }
+            return Ok((false, Some(he)));
+        }
+        Ok((false, None))
+    }
+    #[inline(always)]
     fn encode_header_core<S: ByteSink + ?Sized>(
         &self, name: &[u8], value: &[u8], mode: IndexingMode, allow_insert: bool, tx: Option<&TxPendingLog<'_>>, out: &mut S,
     ) -> Result<(bool, Option<PendingDynInsert>, Option<u32>), SinkOverflow> {
@@ -1980,11 +2175,7 @@ impl HpackEncoder {
         let live_real = tx.map_or(self.dynamic.len(), |t| if t.cleared_real { 0 } else { self.dynamic.len().saturating_sub(t.virt_dropped) });
         if mode != IndexingMode::Indexed {
             let prefix_mask = if mode == IndexingMode::NeverIndexed || is_sensitive_header(name) { 0x10 } else { 0x00 };
-            let nidx = find_static(name, value)
-                .map(|(i, _)| i)
-                .or_else(|| tx.and_then(|t| t.find_name(name)))
-                .or_else(|| (live_real > 0).then(|| self.find_dyn_name(seeded_hash_slice(self.hash_seed, name) as usize, name).filter(|&i| i - STATIC_LEN - 1 < live_real).map(|i| i + live_pending)).flatten())
-                .unwrap_or(0);
+            let nidx = find_static(name, value).map(|(i, _)| i).unwrap_or_else(|| self.find_tx_or_dyn_name(name, None, live_real, live_pending, tx));
             prefixed_int::encode_into(nidx as u64, 4, prefix_mask, out)?;
             if nidx == 0 {
                 encode_hpack_str(name, self.use_huffman, out)?;
@@ -2000,53 +2191,27 @@ impl HpackEncoder {
             Some((idx, false)) => {
                 let (s, v, mut he_opt) = (((SENSITIVE_STATIC_MASK >> idx) & 1) != 0, ((VOLATILE_STATIC_MASK >> idx) & 1) != 0, None);
                 if !s && !v {
-                    if let Some(t) = tx
-                        && let Some(pidx) = t.find_exact(name, value)
-                    {
-                        emit_indexed(pidx, out)?;
+                    let (emitted, he) = self.try_emit_tx_or_dyn_exact((name, value), idx as u8, None, (live_real, live_pending), tx, out)?;
+                    if emitted {
                         return Ok((true, None, None));
                     }
-                    if live_real > 0 && !self.exact_slots.slots.is_empty() {
-                        let he = mix_val_hash(static_name_hash(self.hash_seed, idx), value) as usize;
-                        if let Some(didx) = self.find_dyn_exact_static(self.dynamic.arena.buffer(), he, idx as u8, name.len(), value)
-                            && didx - STATIC_LEN - 1 < live_real
-                        {
-                            emit_indexed(didx + live_pending, out)?;
-                            return Ok((true, None, None));
-                        }
-                        he_opt = Some(he);
-                    }
+                    he_opt = he;
                 }
                 (idx, idx as u8, s, v, Some(0usize), he_opt, None)
             }
             None => {
                 let s = is_sensitive_header(name);
-                if !s
-                    && let Some(t) = tx
-                    && let Some(pidx) = t.find_exact(name, value)
-                {
-                    emit_indexed(pidx, out)?;
-                    return Ok((true, None, None));
-                }
                 let hn64 = (self.hash_seed != 0 && live_real > 0 && (!self.exact_slots.slots.is_empty() || !self.name_slots.slots.is_empty())).then(|| seeded_hash_slice(self.hash_seed, name));
-                let mut he_opt = None;
-                if !s && live_real > 0 && !self.exact_slots.slots.is_empty() {
-                    let he = mix_val_hash(hn64.unwrap_or_else(|| seeded_hash_slice(self.hash_seed, name)), value) as usize;
-                    if let Some(didx) = self.find_dyn_exact(self.dynamic.arena.buffer(), he, name, value)
-                        && didx - STATIC_LEN - 1 < live_real
-                    {
-                        emit_indexed(didx + live_pending, out)?;
+                let he_opt = if !s {
+                    let (emitted, he) = self.try_emit_tx_or_dyn_exact((name, value), 0, hn64, (live_real, live_pending), tx, out)?;
+                    if emitted {
                         return Ok((true, None, None));
                     }
-                    he_opt = Some(he);
-                }
-                let name_idx = if let Some(pidx) = tx.and_then(|t| t.find_name(name)) {
-                    pidx
-                } else if live_real > 0 && !self.name_slots.slots.is_empty() {
-                    self.find_dyn_name(hn64.unwrap_or_else(|| seeded_hash_slice(self.hash_seed, name)) as usize, name).filter(|&i| i - STATIC_LEN - 1 < live_real).map_or(0, |i| i + live_pending)
+                    he
                 } else {
-                    0
+                    None
                 };
+                let name_idx = self.find_tx_or_dyn_name(name, hn64, live_real, live_pending, tx);
                 let cur_miss_fp = tx.and_then(|t| t.pending_miss_fp).unwrap_or(self.last_dyn_name_miss_fp);
                 let miss_fp = if !s
                     && name_idx > STATIC_LEN
@@ -2139,7 +2304,7 @@ impl HpackEncoder {
     fn encode_iter_core<'a, S: ByteSink + ?Sized, const TRANSACTIONAL: bool>(&mut self, iter: impl Iterator<Item = (&'a [u8], &'a [u8], IndexingMode)>, out: &mut S) -> Result<bool, SinkOverflow> {
         let (allow_insert, mut all_indexed) = (self.dynamic.max_size() > 0, true);
         if TRANSACTIONAL {
-            let mut log = TxPendingLog::new(self.dynamic.size());
+            let mut log = TxPendingLog::new(self.dynamic.size(), self.hash_seed);
             for (n, v, mode) in iter {
                 all_indexed &= self.encode_one_deferred(n, v, mode, allow_insert, &mut log, out)?;
             }
@@ -2154,40 +2319,52 @@ impl HpackEncoder {
         Ok(all_indexed)
     }
     #[inline(always)]
+    fn encode_iter_sink<'a, S: ByteSink + ?Sized>(&mut self, iter: impl Iterator<Item = (&'a [u8], &'a [u8], IndexingMode)>, out: &mut S) -> Result<(), SinkOverflow> {
+        if out.is_unbounded() {
+            self.encode_iter_core::<_, false>(iter, out).map(|_| ())
+        } else {
+            self.encode_iter_core::<_, true>(iter, out).map(|_| ())
+        }
+    }
+    #[inline(always)]
     fn encode_pairs_core<S: ByteSink + ?Sized, const TRANSACTIONAL: bool>(&mut self, headers: &[(&[u8], &[u8])], out: &mut S) -> Result<bool, SinkOverflow> {
         self.encode_iter_core::<_, TRANSACTIONAL>(headers.iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), out)
+    }
+    #[inline(always)]
+    fn push_and_encode_deferred<'a>(
+        &self, (n, v): (&'a [u8], &'a [u8]), mode: IndexingMode, allow_insert: bool, val: &mut crate::outbound::H2OutboundValidator<'a>, log: &mut TxPendingLog<'a>, out: &mut Vec<u8>,
+    ) -> Result<(), H2Error> {
+        val.push(n, v)?;
+        let _ = self.encode_one_deferred(n, v, mode, allow_insert, log, out);
+        Ok(())
     }
     #[inline]
     pub(crate) fn encode_validated_deferred<'a>(
         &self, headers: crate::outbound::OutboundHeaders<'a>, skip_prefix: usize, val: &mut crate::outbound::H2OutboundValidator<'a>, out: &mut Vec<u8>,
     ) -> Result<TxPendingLog<'a>, H2Error> {
         self.peek_pending_size_updates(out);
-        let (allow_insert, mut log) = (self.dynamic.max_size() > 0, TxPendingLog::new(self.dynamic.size()));
+        let (allow_insert, mut log) = (self.dynamic.max_size() > 0, TxPendingLog::new(self.dynamic.size(), self.hash_seed));
         match headers {
             crate::outbound::OutboundHeaders::Pairs(h) => {
                 out.reserve(h.len().saturating_sub(skip_prefix));
                 for &(n, v) in &h[skip_prefix..] {
-                    val.push(n, v)?;
-                    let _ = self.encode_one_deferred(n, v, IndexingMode::Indexed, allow_insert, &mut log, out);
+                    self.push_and_encode_deferred((n, v), IndexingMode::Indexed, allow_insert, val, &mut log, out)?;
                 }
             }
             crate::outbound::OutboundHeaders::Modes(h) => {
                 out.reserve(h.len().saturating_sub(skip_prefix));
                 for &(n, v, mode) in &h[skip_prefix..] {
-                    val.push(n, v)?;
-                    let _ = self.encode_one_deferred(n, v, mode, allow_insert, &mut log, out);
+                    self.push_and_encode_deferred((n, v), mode, allow_insert, val, &mut log, out)?;
                 }
             }
             crate::outbound::OutboundHeaders::Head { prefix, headers, skip_host } => {
                 out.reserve(prefix.len() + headers.len());
                 for &(n, v) in prefix {
-                    val.push(n, v)?;
-                    let _ = self.encode_one_deferred(n, v, IndexingMode::Indexed, allow_insert, &mut log, out);
+                    self.push_and_encode_deferred((n, v), IndexingMode::Indexed, allow_insert, val, &mut log, out)?;
                 }
                 for (name, value) in headers.iter().filter(|&(n, _)| !(skip_host && n.eq_ignore_ascii_case(b"host"))) {
                     if !name.iter().any(u8::is_ascii_uppercase) {
-                        val.push(name, value)?;
-                        let _ = self.encode_one_deferred(name, value, IndexingMode::Indexed, allow_insert, &mut log, out);
+                        self.push_and_encode_deferred((name, value), IndexingMode::Indexed, allow_insert, val, &mut log, out)?;
                     } else {
                         crate::outbound::with_lowered_name(name, |ln| -> Result<(), H2Error> {
                             val.push(ln, value)?;
@@ -2412,7 +2589,7 @@ impl HpackEncoder {
             self.maybe_cache_enc_sec(headers, flags, &out[start..], prefix_wlen);
         }
     }
-    #[inline(never)]
+    #[inline]
     fn encode_into_prefix_hit(&mut self, headers: &[(&[u8], &[u8])], hit: u8, out: &mut Vec<u8>) {
         let (flags, n) = (self.fast_flags, headers.len());
         let Some(sec) = self.enc_sec.as_deref() else {
@@ -2511,7 +2688,7 @@ impl HpackEncoder {
             out.try_extend_from_slice(&sec.wire[..wlen])?;
             return Ok(wlen);
         }
-        self.with_tx_sink(out, |s, out| if out.is_unbounded() { s.encode_pairs_core::<_, false>(headers, out).map(|_| ()) } else { s.encode_pairs_core::<_, true>(headers, out).map(|_| ()) })
+        self.with_tx_sink(out, |s, out| s.encode_iter_sink(headers.iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), out))
     }
     #[doc = "Transactionally encodes a single `(name, value)` header into any [`ByteSink`] using an explicit [`IndexingMode`], returning bytes written."]
     #[inline]
@@ -2522,11 +2699,7 @@ impl HpackEncoder {
     pub fn encode_headers_with_modes_into_sink<S: ByteSink + ?Sized>(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut S) -> Result<usize, SinkOverflow> {
         self.with_tx_sink(out, |s, out| {
             out.reserve(headers.len());
-            if out.is_unbounded() {
-                s.encode_iter_core::<_, false>(headers.iter().copied(), out).map(|_| ())
-            } else {
-                s.encode_iter_core::<_, true>(headers.iter().copied(), out).map(|_| ())
-            }
+            s.encode_iter_sink(headers.iter().copied(), out)
         })
     }
     #[doc = "Transactionally encodes a single sensitive header as Never-Indexed (RFC 7541 §6.2.3) into any [`ByteSink`], returning bytes written."]

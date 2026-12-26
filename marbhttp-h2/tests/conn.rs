@@ -1656,7 +1656,8 @@ fn stream_table_idle_overflow_reclamation_zero_delta_iws_and_conn_footprint() {
     assert!(matches!(ev, H2Event::Settings { .. }));
     assert_eq!(cli.stream_send_window(sids[0]).unwrap(), before_win);
 
-    // Close all 24 streams -> both sides reclaim overflow buffers when active count reaches 0.
+    // Close all 24 streams -> both sides retain bounded overflow capacity within max_concurrent_streams (64)
+    // so subsequent >16-stream bursts avoid reallocation.
     for sid in sids {
         wire.clear();
         srv.send_response(sid, &[(b":status", b"200")], true, &mut wire).unwrap();
@@ -1664,8 +1665,43 @@ fn stream_table_idle_overflow_reclamation_zero_delta_iws_and_conn_footprint() {
     }
     assert_eq!(srv.active_stream_count(), 0);
     assert_eq!(cli.active_stream_count(), 0);
-    assert!(!srv.has_stream_overflow(), "server overflow should be reclaimed when idle");
-    assert!(!cli.has_stream_overflow(), "client overflow should be reclaimed when idle");
+    assert!(srv.has_stream_overflow(), "server should retain bounded overflow capacity within max_concurrent_streams");
+    assert!(cli.has_stream_overflow(), "client should retain bounded overflow capacity within max_concurrent_streams");
+
+    // Lowering max_concurrent_streams via SETTINGS + ACK below the overflow capacity reclaims idle overflow.
+    wire.clear();
+    srv.send_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 16 }], &mut wire).unwrap();
+    let mut ack = Vec::new();
+    cli.send_settings_ack(&mut ack).unwrap();
+    srv.feed_frame(&ack).unwrap();
+    assert!(!srv.has_stream_overflow(), "server overflow should be reclaimed when max_concurrent_streams drops below capacity");
+}
+
+#[test]
+fn outbound_options_asterisk_accepted_under_strict_config() {
+    let mut cli = H2Connection::new_client(H2Config::strict());
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(true));
+    let mut c2s = Vec::new();
+    let mut s2c = Vec::new();
+    cli.write_client_preface(&mut c2s).unwrap();
+    cli.send_local_settings(&mut c2s).unwrap();
+    srv.send_local_settings(&mut s2c).unwrap();
+    let pos = srv.feed_preface(&c2s).unwrap();
+    srv.feed_frame(&c2s[pos..]).unwrap();
+    cli.feed_frame(&s2c).unwrap();
+
+    // `OPTIONS *` without `:authority` or `host` is valid per RFC 9110 §7.1 / RFC 9113 §8.3.1.
+    let mut wire = Vec::new();
+    let sid = cli.send_request(&[(b":method", b"OPTIONS"), (b":scheme", b"https"), (b":path", b"*")], true, &mut wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = srv.feed_frame(&wire).unwrap() else {
+        panic!("expected RequestHeaders for OPTIONS *");
+    };
+    assert_eq!((stream_id, end_stream, head.method(srv.header_scratch()), head.path(srv.header_scratch())), (sid, true, b"OPTIONS".as_slice(), Some(b"*".as_slice())));
+
+    // Non-`OPTIONS *` request without `:authority` or `host` is still rejected under `H2Config::strict()`.
+    wire.clear();
+    assert!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], true, &mut wire).is_err());
+    assert!(wire.is_empty());
 }
 
 #[test]

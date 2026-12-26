@@ -23,13 +23,20 @@ with `marbhttp-header-secure`.
   supporting both **`H2Role::Server`** (`H2Connection::new`) and
   **`H2Role::Client`** (`H2Connection::new_client` / `with_role`):
   - Full client/server outbound framing (`write_client_preface`, `send_request`,
-    `send_informational_response`, `send_response`, `send_data`, `send_data_partial`,
-    `send_trailers`, `send_local_settings`, `send_settings_ack`, `send_window_update`,
+    `send_push_promise`, `send_push_promise_with_modes`, `send_informational_response`,
+    `send_response`, `send_data`, `send_data_partial`, `send_trailers`,
+    `send_local_settings`, `send_settings_ack`, `send_window_update`,
     `send_ping`, `send_rst_stream`, `send_goaway`, `send_priority_update`,
     `send_altsvc`, `send_origin`) generic over `ByteSink` (re-exported alongside
     `SliceSink` for fixed-buffer encoding), with automatic `CONTINUATION` splitting
     when header blocks exceed `max_frame_size`, plus `feed_frame_into` (auto-emitting
     `SETTINGS`/`PING` ACKs) and `H2Event::{stream_id, is_end_stream}` helpers.
+  - **Opt-in HTTP/2 Server Push (RFC 9113 §8.4)**: disabled by default for security
+    (`H2Config::enable_push = false`, advertising `SETTINGS_ENABLE_PUSH = 0` on clients);
+    opt in via `H2Config::new().with_enable_push(true)` to emit `PUSH_PROMISE` frames
+    (`send_push_promise`, `send_push_promise_with_modes`) with strict `GET`/`HEAD` &
+    bodyless validation and receive `H2Event::PushPromise` on clients
+    (`local_enable_push`, `peer_enable_push`, `is_pushed_stream`).
   - **Extensions (`ALTSVC` RFC 7838, `ORIGIN` RFC 8336, Extensible Priorities RFC 9218, Custom Frames/Settings, & RFC 9297 Capsules)**:
     `Frame::{AltSvc, Origin, PriorityUpdate}`, `H2Event::{AltSvc, Origin, ExtensionFrame, Capsule}`,
     `send_altsvc`, `send_origin`, `send_priority_update`, `send_extension_frame`,
@@ -138,8 +145,9 @@ assert_eq!((info.status, resp.status, end_stream), (103, 200, false));
 
 Integration suites live in `tests/api_gaps.rs`, `tests/capsule.rs`,
 `tests/conn.rs`, `tests/extensions.rs`, `tests/h2c.rs`, `tests/hpack.rs`,
-`tests/lifecycle.rs`, `tests/sched.rs`, and `tests/suite.rs` (run
-`cargo test -p marbhttp-h2` and `cargo test --no-default-features -p marbhttp-h2`).
+`tests/lifecycle.rs`, `tests/sched.rs`, `tests/server_push.rs`, and
+`tests/suite.rs` (run `cargo test -p marbhttp-h2` and
+`cargo test --no-default-features -p marbhttp-h2`).
 
 ## License
 
