@@ -117,7 +117,7 @@ compact_items! {
         } }
     #[cfg(feature = "alloc")]
     #[doc = "Owned WHATWG §9.2 Server-Sent Event assembled by [`SseEventDecoder`]."]
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
     pub struct OwnedSseEvent { #[doc = "Event type bytes (defaults to `b\"message\"` per WHATWG §9.2)."] pub event: alloc::vec::Vec<u8>, #[doc = "Joined `data:` payload bytes (multi-line `data:` fields joined with `\\n`)."] pub data: alloc::vec::Vec<u8>, #[doc = "Persistent `Last-Event-ID` value active at dispatch time."] pub last_event_id: alloc::vec::Vec<u8>, #[doc = "Optional `retry:` reconnection delay (milliseconds) observed on this event."] pub retry: Option<u64> }
     #[cfg(feature = "alloc")]
     impl OwnedSseEvent {
@@ -157,8 +157,7 @@ compact_items! {
         #[doc = "Returns a mutable reference to the underlying [`SseDecoder`]."] #[inline(always)] pub const fn decoder_mut(&mut self) -> &mut SseDecoder { &mut self.decoder }
         #[doc = "Checks end-of-stream state on EOF (per WHATWG §9.2, any incomplete pending event without a blank line is discarded)."]
         #[inline] pub fn finish_eof(&mut self) -> Result<(), SE> { self.event_type.clear(); self.data.clear(); self.event_retry = None; self.has_data = false; self.decoder.finish_eof() }
-        #[doc = "Advances decoding on `buf`, suppressing keep-alive/comment-only blank lines and returning the next complete [`OwnedSseEvent`] or [`SseEventStep::Incomplete`]."]
-        pub fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SE> {
+        fn step_until_dispatch(&mut self, buf: &[u8]) -> Result<(bool, usize), SE> {
             let mut pos = 0usize;
             loop {
                 match self.decoder.step(&buf[pos..])? {
@@ -179,15 +178,39 @@ compact_items! {
                             self.event_retry = None;
                             continue;
                         }
-                        let event = if self.event_type.is_empty() { b"message".to_vec() } else { core::mem::take(&mut self.event_type) };
-                        let data = core::mem::take(&mut self.data);
-                        let retry = self.event_retry.take();
                         self.has_data = false;
-                        return Ok(SseEventStep::Event { event: OwnedSseEvent { event, data, last_event_id: self.last_event_id.clone(), retry }, consumed: pos });
+                        return Ok((true, pos));
                     }
-                    SS::Incomplete { consumed } => return Ok(SseEventStep::Incomplete { consumed: pos + consumed }),
+                    SS::Incomplete { consumed } => return Ok((false, pos + consumed)),
                 }
             }
+        }
+        #[doc = "Advances decoding on `buf`, reusing `out`'s existing buffers on dispatch (avoiding allocations for default `message` types and unchanged `Last-Event-ID`). Returns `Ok((true, consumed))` when an event was written into `out`, or `Ok((false, consumed))` when more input is needed."]
+        pub fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SE> {
+            let (dispatched, consumed) = self.step_until_dispatch(buf)?;
+            if !dispatched { return Ok((false, consumed)); }
+            if self.event_type.is_empty() {
+                if out.event.as_slice() != b"message" { out.event.clear(); out.event.extend_from_slice(b"message"); }
+            } else {
+                out.event.clear(); out.event.extend_from_slice(&self.event_type); self.event_type.clear();
+            }
+            core::mem::swap(&mut out.data, &mut self.data);
+            self.data.clear();
+            if out.last_event_id != self.last_event_id {
+                out.last_event_id.clear(); out.last_event_id.extend_from_slice(&self.last_event_id);
+            }
+            out.retry = self.event_retry.take();
+            Ok((true, consumed))
+        }
+        #[doc = "Advances decoding on `buf`, suppressing keep-alive/comment-only blank lines and returning the next complete [`OwnedSseEvent`] or [`SseEventStep::Incomplete`]."]
+        pub fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SE> {
+            let (dispatched, consumed) = self.step_until_dispatch(buf)?;
+            if !dispatched { return Ok(SseEventStep::Incomplete { consumed }); }
+            let event = if self.event_type.is_empty() { b"message".to_vec() } else { core::mem::take(&mut self.event_type) };
+            let data = core::mem::take(&mut self.data);
+            let last_event_id = if self.last_event_id.is_empty() { alloc::vec::Vec::new() } else { self.last_event_id.clone() };
+            let retry = self.event_retry.take();
+            Ok(SseEventStep::Event { event: OwnedSseEvent { event, data, last_event_id, retry }, consumed })
         }
     }
 }

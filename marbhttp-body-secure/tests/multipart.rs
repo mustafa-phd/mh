@@ -294,5 +294,23 @@ mod wave26b_secure_multipart_guards {
         let bad_wire = b"--sec-rdr\r\nX_Evil: 1\r\n\r\nhi\r\n--sec-rdr--\r\n";
         let mut bad_reader: SecureMultipartReader<_, 64> = SecureMultipartDecoder::new(b"sec-rdr", cfg).unwrap().into_reader(Cursor::new(bad_wire.as_slice()));
         assert!(matches!(bad_reader.next_field(), Err(MultipartReadError::Multipart(MultipartError::ForbiddenHeader))));
+
+        // Tiny BUF (4 bytes) smaller than boundary and headers streams cleanly and still enforces policy
+        let mut tiny_reader: SecureMultipartReader<_, 4> = SecureMultipartDecoder::new(b"sec-rdr", cfg).unwrap().into_reader(Cursor::new(sink.as_slice().to_vec()));
+        {
+            let mut f1 = tiny_reader.next_field().unwrap().unwrap();
+            assert_eq!(f1.name_str(), Some("first"));
+            assert_eq!(f1.text().unwrap(), "ignored-rest");
+        }
+        {
+            let mut f2 = tiny_reader.next_field().unwrap().unwrap();
+            assert_eq!(f2.name_str(), Some("second"));
+            assert_eq!(f2.filename_str(), Some("a.bin"));
+            assert_eq!(f2.text().unwrap(), "payload");
+        }
+        assert!(tiny_reader.next_field().unwrap().is_none());
+
+        let mut bad_tiny: SecureMultipartReader<_, 4> = SecureMultipartDecoder::new(b"sec-rdr", cfg).unwrap().into_reader(Cursor::new(bad_wire.as_slice()));
+        assert!(matches!(bad_tiny.next_field(), Err(MultipartReadError::Multipart(MultipartError::ForbiddenHeader))));
     }
 }

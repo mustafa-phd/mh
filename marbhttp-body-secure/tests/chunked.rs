@@ -1076,4 +1076,26 @@ mod secure_chunked_trailer_and_hash_guards {
         assert_hash_eq(SecureAllowlistConfig { config: SecureBodyConfig::new(), allowlist: Some(&allow) });
         assert_hash_eq(SecureEncodePolicy::new(SecureBodyConfig::new()));
     }
+
+    #[test]
+    fn secure_header_cap_uses_max_trailer_line_and_slow_trailer_single_pass() {
+        use marbhttp_body_secure::{framing_from_secure_request_headers, Framing};
+
+        // Custom smaller cap rejects value > max_trailer_line
+        let small_cfg = SecureBodyConfig::new().with_max_trailer_line(32);
+        let v33 = vec![b'a'; 33];
+        assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"example.com".as_slice()), (b"X-Val".as_slice(), v33.as_slice())], 1, &small_cfg), Err(SecureBodyError::FramingConflict));
+        assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"example.com".as_slice()), (b"X-Val".as_slice(), &v33[..32])], 1, &small_cfg), Ok(Framing::NoBody));
+
+        // Custom larger cap (> 8192) allows value up to max_trailer_line
+        let big_cfg = SecureBodyConfig::new().with_max_trailer_line(10_000);
+        let v9000 = vec![b'b'; 9000];
+        assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"example.com".as_slice()), (b"X-Big".as_slice(), v9000.as_slice())], 1, &big_cfg), Ok(Framing::NoBody));
+
+        // Single-pass slow trailer fallback: underscore-allowed line followed by valid and invalid lines
+        let us_cfg = SecureBodyConfig::new().with_strict_no_underscores(false);
+        assert_eq!(validate_trailers(b"X_First: ok\r\nX-Second: ok2\r\n", &us_cfg), Ok(()));
+        assert_eq!(validate_trailers(b"X_First: ok\r\nContent-Length: 5\r\n", &us_cfg), Err(SecureBodyError::TrailerFramingHeader));
+        assert_eq!(validate_trailers(b"X_First: bad\x01\r\nX-Second: ok\r\n", &us_cfg), Err(SecureBodyError::TrailerMalformedValue));
+    }
 }

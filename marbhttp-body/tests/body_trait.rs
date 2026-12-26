@@ -142,3 +142,40 @@ fn body_reader_implements_body_and_collect_bounded_preserving_pipelined_wire() {
     assert!(cl_col.trailers.is_empty());
     assert_eq!(cl_reader.remaining_wire(), b"PIPE");
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn body_writer_finish_with_trailers_small_large_and_invalid() {
+    use marbhttp_body::{decode_chunked_with_trailers, BodyConfig, BodyEncoder, BodyWriter, Framing, TrailerIter};
+    use std::io::Write;
+
+    // Small trailers fitting entirely within the 2 KiB stack buffer
+    let mut w = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
+    w.write_all(b"hello").unwrap();
+    let wire = w.finish_with_trailers([(b"X-Sig".as_slice(), b"abc".as_slice())]).unwrap();
+    let mut body = Vec::new();
+    let dec = decode_chunked_with_trailers(&wire, &BodyConfig::new(), |c| body.extend_from_slice(c)).unwrap();
+    assert_eq!(body, b"hello");
+    let trls: Vec<_> = TrailerIter::new(dec.trailers, BodyConfig::new()).map(|r| r.unwrap()).collect();
+    assert_eq!(trls.len(), 1);
+    assert_eq!((trls[0].name, trls[0].value), (b"X-Sig".as_slice(), b"abc".as_slice()));
+
+    // Large trailers (> 4 KiB) exceeding the 2 KiB stack buffer across multiple flushes
+    let big_val = vec![b'x'; 3000];
+    let mut w_big = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
+    w_big.write_all(b"hi").unwrap();
+    let wire_big = w_big.finish_with_trailers([(b"X-Big-1".as_slice(), big_val.as_slice()), (b"X-Big-2".as_slice(), big_val.as_slice())]).unwrap();
+    let mut body_big = Vec::new();
+    let dec_big = decode_chunked_with_trailers(&wire_big, &BodyConfig::new(), |c| body_big.extend_from_slice(c)).unwrap();
+    assert_eq!(body_big, b"hi");
+    let trls_big: Vec<_> = TrailerIter::new(dec_big.trailers, BodyConfig::new()).map(|r| r.unwrap()).collect();
+    assert_eq!(trls_big.len(), 2);
+    assert_eq!(trls_big[0].value.len(), 3000);
+    assert_eq!(trls_big[1].value.len(), 3000);
+
+    // Invalid trailer name returns InvalidInput io::Error
+    let mut w_bad = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
+    w_bad.write_all(b"ok").unwrap();
+    let err = w_bad.finish_with_trailers([(b"Bad Name".as_slice(), b"v".as_slice())]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
