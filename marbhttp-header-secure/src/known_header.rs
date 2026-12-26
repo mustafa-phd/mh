@@ -1,4 +1,4 @@
-//! Standard 65-variant [`KnownHeader`] enum, O(1) classifier, and compact [`HeaderIndex`].
+//! Standard 70-variant [`KnownHeader`] enum, O(1) classifier, and compact [`HeaderIndex`].
 //!
 //! # Examples
 //! ```
@@ -20,7 +20,7 @@ macro_rules! define_known_headers {
             total
         };
         impl KnownHeader {
-            /// Total number of [`KnownHeader`] variants (`65`).
+            /// Total number of [`KnownHeader`] variants (`70`).
             pub const COUNT: usize = [$(Self::$v,)*].len();
             /// All [`KnownHeader`] variants in discriminant order.
             pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
@@ -35,7 +35,7 @@ macro_rules! define_known_headers {
             #[inline(always)] pub const fn as_str(self) -> &'static str {
                 match core::str::from_utf8(self.as_bytes()) { Ok(s) => s, Err(_) => "" }
             }
-            /// Returns the compact `0..65` table index for this header.
+            /// Returns the compact `0..70` table index for this header.
             #[inline(always)] pub const fn index(self) -> usize { self as usize }
             /// Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1.
             #[inline(always)] pub const fn is_forbidden_trailer(self) -> bool { crate::validate::is_forbidden_trailer_known(self) }
@@ -64,13 +64,14 @@ define_known_headers! {
     Range => "range", Referer => "referer", RetryAfter => "retry-after", Server => "server", SetCookie => "set-cookie",
     StrictTransportSecurity => "strict-transport-security", Te => "te", Trailer => "trailer", UserAgent => "user-agent",
     Vary => "vary", Via => "via", WwwAuthenticate => "www-authenticate", XForwardedFor => "x-forwarded-for", XForwardedHost => "x-forwarded-host", XForwardedProto => "x-forwarded-proto",
+    SecWebSocketKey => "sec-websocket-key", SecWebSocketAccept => "sec-websocket-accept", SecWebSocketVersion => "sec-websocket-version", SecWebSocketProtocol => "sec-websocket-protocol", SecWebSocketExtensions => "sec-websocket-extensions",
 }
 
 compact_items! {
     const INDEX_EMPTY: u8 = 0xFF;
     const INDEX_OVERFLOW: u8 = 0xFE;
     const PHF_EMPTY: u16 = 0xFFFF;
-    const PHF_MUL: u32 = 0x9e37_88b5;
+    const PHF_MUL: u32 = 0x9e37_9679;
     #[doc = "Stack-allocated, `Copy`, allocation-free O(1) index for standard [`KnownHeader`] values."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct HeaderIndex { multi_lo: u64, slots: [u8; KnownHeader::COUNT], multi_hi: u8 }
     const _: () = { assert!(KnownHeader::COUNT <= 72); assert!(core::mem::size_of::<HeaderIndex>() == 80); };
     impl_default!(HeaderIndex => Self::empty());

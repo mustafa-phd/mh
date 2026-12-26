@@ -164,7 +164,7 @@ compact_items! {
         (!(pad == 1 && b[len - 2] == b'=')).then_some(pad) }
     #[inline(always)] pub(crate) fn b64_trailing_bits_ok(b: &[u8], pad: usize) -> bool {
         let len = b.len(); if pad == 2 { (ct_b64_val(b[len - 3]).0 & 0x0F) == 0 } else if pad == 1 { (ct_b64_val(b[len - 2]).0 & 0x03) == 0 } else { true } }
-    #[inline(always)] fn ct_b64_enc(v: u8) -> u8 {
+    #[inline(always)] pub(crate) fn ct_b64_enc(v: u8) -> u8 {
         let x = v & 0x3F; x.wrapping_add(65).wrapping_add(0u8.wrapping_sub(u8::from(x >= 26)) & 6).wrapping_sub(0u8.wrapping_sub(u8::from(x >= 52)) & 75)
             .wrapping_sub(0u8.wrapping_sub(u8::from(x >= 62)) & 15).wrapping_add(0u8.wrapping_sub(u8::from(x == 63)) & 3) }
     #[inline(always)] fn ct_track_basic(b: u8, pos: usize, ctl: &mut u8, colon_idx: &mut usize, found_colon: &mut usize) {
