@@ -76,7 +76,7 @@ fn o1_stream_table_sparse_inline_and_overflow_sweeps() {
 }
 
 #[test]
-fn p0_priority_scheduler_o1_unlinks_blocked_streams_and_wakes_on_window_update() {
+fn priority_scheduler_o1_unlinks_blocked_streams_and_wakes_on_window_update() {
     let mut client = H2Connection::new(H2Config::new().with_role(H2Role::Client).with_max_local_concurrent_streams(2048));
     // Start with remote initial window size = 1 so we can exhaust streams with 1-byte DATA.
     let mut peer_set = Vec::new();
@@ -286,30 +286,20 @@ fn priority_scheduler_direct_block_unblock_and_clamped_urgency_gt7() {
     encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 1 }], &mut peer_set).unwrap();
     conn.feed_frame(&peer_set).unwrap();
 
-    open_stream(&mut conn, 1, b"GET", b"/u1", true);
-    open_stream(&mut conn, 3, b"GET", b"/u6", true);
-    open_stream(&mut conn, 5, b"GET", b"/u8", true);
-    open_stream(&mut conn, 7, b"GET", b"/u255", true);
-
-    // Out-of-range urgency values must clamp to 7 (lowest priority), never wrap via & 7 to urgency 0.
-    let u1 = StreamPriority { urgency: 1, incremental: false };
-    let u6 = StreamPriority { urgency: 6, incremental: false };
-    let u8 = StreamPriority { urgency: 8, incremental: false };
-    let u255 = StreamPriority { urgency: 255, incremental: true };
-
-    assert!(conn.set_stream_priority(1, u1));
-    assert!(conn.set_stream_priority(3, u6));
-    assert!(conn.set_stream_priority(5, u8));
-    assert!(conn.set_stream_priority(7, u255));
+    for (sid, path) in [(1, b"/u1".as_slice()), (3, b"/u6"), (5, b"/u8"), (7, b"/u255")] {
+        open_stream(&mut conn, sid, b"GET", path, true);
+    }
+    let (u1, u6, u8p, u255) =
+        (StreamPriority { urgency: 1, incremental: false }, StreamPriority { urgency: 6, incremental: false }, StreamPriority { urgency: 8, incremental: false }, StreamPriority { urgency: 255, incremental: true });
+    for (sid, p) in [(1, u1), (3, u6), (5, u8p), (7, u255)] {
+        assert!(conn.set_stream_priority(sid, p));
+    }
     assert_eq!((conn.stream_priority(5).urgency, conn.stream_priority(7).urgency), (7, 7));
 
     let mut sched = PriorityScheduler::new();
-    sched.push(5, u8);
-    sched.push(7, u255);
-    sched.push(3, u6);
-    sched.push(1, u1);
-
-    // Exhaust stream 1's send window, then notify scheduler directly via on_stream_blocked.
+    for (sid, p) in [(5, u8p), (7, u255), (3, u6), (1, u1)] {
+        sched.push(sid, p);
+    }
     let mut out = Vec::new();
     conn.send_response(1, &[(b":status", b"200")], false, &mut out).unwrap();
     conn.send_data(1, b"x", false, &mut out).unwrap();
@@ -318,28 +308,21 @@ fn priority_scheduler_direct_block_unblock_and_clamped_urgency_gt7() {
     sched.on_stream_blocked(999);
     sched.on_window_update(999);
     sched.on_stream_blocked(1);
-    sched.on_stream_blocked(1); // idempotent when already blocked
+    sched.on_stream_blocked(1);
     assert_eq!(sched.next_stream(&conn, true), Some(3));
 
-    // Replenish stream 1's send window and re-link directly via on_window_update.
     conn.feed_frame(&enc_frame(&Frame::WindowUpdate { stream_id: 1, increment: 64 })).unwrap();
     sched.on_window_update(1);
-    sched.on_window_update(1); // idempotent when already unblocked
-    assert_eq!(sched.next_stream(&conn, false), Some(1));
-    assert_eq!(sched.next_stream(&conn, false), Some(3));
-    assert_eq!(sched.next_stream(&conn, false), Some(5));
-    assert_eq!(sched.next_stream(&conn, false), Some(7));
-    assert_eq!(sched.next_stream(&conn, false), None);
+    sched.on_window_update(1);
+    assert_eq!(
+        [sched.next_stream(&conn, false), sched.next_stream(&conn, false), sched.next_stream(&conn, false), sched.next_stream(&conn, false), sched.next_stream(&conn, false)],
+        [Some(1), Some(3), Some(5), Some(7), None]
+    );
 
-    // Verify connection-level writable order also puts clamped urgency-7 streams behind urgency 1 and 6.
-    assert_eq!(conn.next_writable_stream(), Some(1));
-    conn.close_local(1);
-    assert_eq!(conn.next_writable_stream(), Some(3));
-    conn.close_local(3);
-    assert_eq!(conn.next_writable_stream(), Some(5));
-    conn.close_local(5);
-    assert_eq!(conn.next_writable_stream(), Some(7));
-    conn.close_local(7);
+    for expected in [1, 3, 5, 7] {
+        assert_eq!(conn.next_writable_stream(), Some(expected));
+        conn.close_local(expected);
+    }
     assert_eq!(conn.next_writable_stream(), None);
 }
 
@@ -394,53 +377,39 @@ fn o_active_iteration_after_10k_open_close_cycles() {
 fn priority_scheduler_recheck_after_unblocked_ring_overflow_and_iws_bursts() {
     let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256));
     let mut sched = PriorityScheduler::new();
-
-    // Open 64 streams with mixed urgencies and shrink peer initial window to 0 so all become blocked.
-    let mut sids = Vec::with_capacity(64);
-    for i in 0..64u32 {
-        let sid = i * 2 + 1;
+    let sids: Vec<u32> = (0..64u32).map(|i| i * 2 + 1).collect();
+    for (i, &sid) in sids.iter().enumerate() {
         open_stream(&mut conn, sid, b"POST", b"/recheck", false);
         let prio = StreamPriority::new((i % 8) as u8, (i & 1) != 0);
         conn.set_stream_priority(sid, prio);
         sched.push(sid, prio);
-        sids.push(sid);
     }
     let mut wire = Vec::new();
     encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut wire).unwrap();
     conn.feed_frame(&wire).unwrap();
     assert_eq!(sched.next_stream(&conn, false), None);
 
-    // Close 8 blocked streams, then overflow the unblocked ring with 40 WINDOW_UPDATE frames
-    // and follow up with two SETTINGS_INITIAL_WINDOW_SIZE bursts (0 -> 4096 -> 0).
     for &sid in &sids[0..8] {
         conn.feed_frame(&enc_frame(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel })).unwrap();
     }
-    let mut expected_open = Vec::new();
     for &sid in &sids[8..48] {
         conn.feed_frame(&enc_frame(&Frame::WindowUpdate { stream_id: sid, increment: 512 })).unwrap();
-        expected_open.push(sid);
     }
-    wire.clear();
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 4_096 }], &mut wire).unwrap();
-    conn.feed_frame(&wire).unwrap();
-    wire.clear();
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut wire).unwrap();
-    conn.feed_frame(&wire).unwrap();
-
-    // Streams 8..48 still have +512 window; streams 48..64 have 0; streams 0..8 are closed.
-    let mut popped = Vec::new();
-    let mut last_u = 0u8;
+    for val in [4_096u32, 0] {
+        wire.clear();
+        encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: val }], &mut wire).unwrap();
+        conn.feed_frame(&wire).unwrap();
+    }
+    let (mut popped, mut last_u) = (Vec::new(), 0u8);
     while let Some(sid) = sched.next_stream(&conn, false) {
         let u = conn.stream_priority(sid).urgency;
         assert!(u >= last_u, "pending_recheck drain must preserve RFC 9218 urgency order");
         last_u = u;
         popped.push(sid);
     }
-    assert_eq!(popped.len(), expected_open.len());
     popped.sort_unstable();
-    assert_eq!(popped, expected_open);
+    assert_eq!(popped, sids[8..48]);
 
-    // Restoring SETTINGS_INITIAL_WINDOW_SIZE wakes the remaining 16 still-blocked streams (48..64).
     wire.clear();
     encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 1_024 }], &mut wire).unwrap();
     conn.feed_frame(&wire).unwrap();

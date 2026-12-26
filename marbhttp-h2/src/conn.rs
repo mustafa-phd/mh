@@ -5,9 +5,8 @@ use crate::{
     bdp::{clamp_stream_window_target, plan_conn_window_update, BdpAckPlan, BdpState, ConnWindowPlan, ConnWindowSnapshot},
     error::{ErrorCode, H2Error, StreamErrorContext},
     frame::{
-        decode_raw_header, encode_frame, encode_settings, encode_settings_unchecked, encode_settings_with, fast_unpadded_stream_payload, parse_frame_for_conn_raw, write_client_preface, Capsule, CapsuleReader, Frame,
-        FrameFlags, FrameHeader, FrameType, PrioritySpec, RawHeader, Setting, SettingId, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
-        STREAM_ID_MASK,
+        decode_raw_header, encode_frame, encode_settings_unchecked, encode_settings_with, fast_unpadded_stream_payload, parse_frame_for_conn_raw, write_client_preface, Capsule, CapsuleReader, Frame, FrameFlags,
+        FrameHeader, FrameType, PrioritySpec, RawHeader, Setting, SettingId, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, STREAM_ID_MASK,
     },
     hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE},
     outbound::{write_header_frames, H2OutboundKind, H2OutboundMeta, H2OutboundValidator, OutboundEncoder, OutboundHeaders},
@@ -16,7 +15,7 @@ use crate::{
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use marbhttp_header_secure::{
-    binary_http::{expected_response_body_len, write_atomic, BoundedIdSet, IntMap},
+    binary_http::{expected_response_body_len, write_atomic, BoundedIdSet, IntMap, IntSet},
     ByteSink, SecureConfig, SecureError,
 };
 
@@ -165,11 +164,20 @@ pub mod h2c {
         })
         .inspect_err(|_| out.clear())
     }
+    pub(crate) type H2cExtSettings = Option<Vec<(u16, u32)>>;
     #[inline(always)]
-    pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, eff_enc_hts: usize) -> Result<super::RemoteSettingsState, H2Error> {
+    pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, eff_enc_hts: usize) -> Result<(super::RemoteSettingsState, H2cExtSettings), H2Error> {
         let mut st = super::RemoteSettingsState::default_initial();
-        for_each_http2_setting(input, max_frame_size, MAX_H2C_SETTINGS_BYTES, |s, _| st.apply_setting(s, eff_enc_hts, false))?;
-        Ok(st)
+        let mut exts: Option<Vec<(u16, u32)>> = None;
+        for_each_http2_setting(input, max_frame_size, MAX_H2C_SETTINGS_BYTES, |s, _| {
+            if let SettingId::Unknown(id) = s.id {
+                exts.get_or_insert_with(Vec::new).push((id, s.value));
+                Ok(())
+            } else {
+                st.apply_setting(s, eff_enc_hts, false)
+            }
+        })?;
+        Ok((st, exts))
     }
     #[inline(always)]
     fn ascii_lower_hash64(s: &[u8]) -> u64 {
@@ -387,6 +395,7 @@ pub mod h2c {
         pub(crate) content_length: Option<u64>,
         pub(crate) priority: crate::frame::StreamPriority,
         pub(crate) settings: RemoteSettingsState,
+        pub(crate) ext_settings: Option<Vec<(u16, u32)>>,
         pub(crate) kept_inline: [(Span, Span, bool); 16],
         pub(crate) kept_inline_len: usize,
         pub(crate) kept_overflow: Vec<(Span, Span, bool)>,
@@ -605,7 +614,7 @@ pub mod h2c {
         let pseudo_bytes = method.len() + 4 + host.len() + path_pre.len() + path_tail.len() + 29;
         let total_list = pseudo_bytes.saturating_add(kept_bytes).saturating_add(total_hdr_count * HPACK_ENTRY_OVERHEAD);
         ensure!(total_list <= config.max_header_list_size, H2Error::HeaderListTooLarge);
-        let settings = decode_h2c_settings_state(settings_raw, max_frame_size, eff_enc_hts)?;
+        let (settings, ext_settings) = decode_h2c_settings_state(settings_raw, max_frame_size, eff_enc_hts)?;
         Ok(H2cPreParsed {
             method,
             host,
@@ -614,6 +623,7 @@ pub mod h2c {
             content_length,
             priority: prio.unwrap_or(crate::frame::StreamPriority::DEFAULT),
             settings,
+            ext_settings,
             kept_inline,
             kept_inline_len,
             kept_overflow,
@@ -718,6 +728,10 @@ define_h2_config! {
     bdp_auto_tune_stream_window: bool = false, with_bdp_auto_tune_stream_window(v) = v, "Whether [`H2Connection::on_bdp_ping_ack`] also scales local `SETTINGS_INITIAL_WINDOW_SIZE`."; bdp_max_window_size: u32 = 0, with_bdp_max_window_size(v) = if v > MAX_WINDOW_SIZE { MAX_WINDOW_SIZE } else { v }, "Max connection receive window for automatic BDP scaling in [`H2Connection::feed_frame_into`] (`0` disables)."; settings_ack_timeout_us: u64 = 0, with_settings_ack_timeout_us(v) = v, "Timeout in microseconds for unacknowledged local `SETTINGS` (`0` disables).";
     keep_alive_interval_us: u64 = 0, with_keep_alive_interval_us(v) = v, "Idle interval in microseconds before sending a keep-alive `PING` (`0` disables)."; keep_alive_timeout_us: u64 = 0, with_keep_alive_timeout_us(v) = v, "Timeout in microseconds awaiting a keep-alive `PING ACK` (`0` disables).";
     keep_alive_while_idle: bool = false, with_keep_alive_while_idle(v) = v, "Whether to send keep-alive `PING` probes when no streams are active (`false` by default to avoid `ENHANCE_YOUR_CALM` on idle pooled connections)."; graceful_shutdown_timeout_us: u64 = 0, with_graceful_shutdown_timeout_us(v) = v, "Fallback timeout in microseconds to emit Phase-2 `GOAWAY(last_remote_stream_id)` if the peer does not acknowledge the Phase-1 graceful-shutdown `PING` (`0` disables).";
+    keep_alive_min_ping_interval_us: u64 = 0, with_keep_alive_min_ping_interval_us(v) = v, "Minimum interval in microseconds between incoming client `PING` frames on server connections (`0` disables strike enforcement)."; keep_alive_permit_without_stream: bool = false, with_keep_alive_permit_without_stream(v) = v, "Whether server connections permit incoming client `PING` frames at `keep_alive_min_ping_interval_us` when no streams are active (`false` enforces a 2-hour idle minimum).";
+    keep_alive_max_ping_strikes: u32 = 2, with_keep_alive_max_ping_strikes(v) = v, "Maximum consecutive early client `PING` strikes allowed on server connections before sending `GOAWAY(ENHANCE_YOUR_CALM, \"too_many_pings\")`.";
+    max_connection_idle_us: u64 = 0, with_max_connection_idle_us(v) = v, "Server-side maximum idle duration in microseconds with zero active streams before emitting `GOAWAY(NO_ERROR)` (`0` disables)."; max_connection_age_us: u64 = 0, with_max_connection_age_us(v) = v, "Server-side maximum connection lifetime in microseconds before starting two-phase graceful `GOAWAY` rotation (`0` disables).";
+    max_connection_age_grace_us: u64 = 0, with_max_connection_age_grace_us(v) = v, "Server-side grace period in microseconds after max-age rotation begins before returning [`H2Error::ConnectionAgeGraceExpired`] if streams remain active (`0` disables)."; max_connection_age_jitter_pct: u8 = 10, with_max_connection_age_jitter_pct(v) = if v > 50 { 50 } else { v }, "Percentage (`0..=50`, default `10`) of +/- random jitter applied to `max_connection_age_us` to avoid synchronized reconnect storms.";
 }
 
 doc_enum! {
@@ -729,7 +743,10 @@ doc_enum! {
 const MAX_PENDING_PRIORITIES: usize = 64;
 const MAX_PENDING_LOCAL_SETTINGS: usize = 64;
 const MAX_LOCAL_RESET_STREAMS: usize = 64;
+const MAX_PENDING_EOF_CAPSULES: usize = 64;
+const MAX_REMOTE_EXTENSION_SETTINGS: usize = 32;
 const MAX_SETTINGS_PARAMS: usize = 64;
+const IDLE_MIN_PING_INTERVAL_US: u64 = 7_200_000_000;
 const DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS: u32 = 100;
 const RST_DECAY_CLEAN_STREAMS: u8 = 8;
 const FLAG_METHOD_MASK: u16 = 3 << 3;
@@ -751,8 +768,12 @@ enum PendingReply {
     SettingsAck,
     PingAck([u8; 8]),
     RstStream(u32, ErrorCode),
-    GoAway(u32, ErrorCode),
+    GoAway(u32, ErrorCode, &'static [u8]),
     ConnWindowUpdate,
+}
+#[inline(always)]
+const fn is_builtin_frame_type(frame_type: u8) -> bool {
+    matches!(frame_type, 0x00..=0x09 | 0x0a | 0x0c | 0x10 | 0x11)
 }
 #[derive(Clone, Copy, Debug)]
 struct StreamRecvWindow {
@@ -765,6 +786,8 @@ struct ColdQueues {
     stream_recv_windows: IntMap<StreamRecvWindow>,
     capsule_readers: IntMap<CapsuleReader>,
     capsule_buffered_bytes: usize,
+    pending_eof_capsule_queue: VecDeque<u32>,
+    pending_eof_capsules: IntSet,
     pending_local_settings: VecDeque<PendingLocalSettings>,
     local_reset_streams: BoundedIdSet,
     peer_reset_streams: BoundedIdSet,
@@ -780,6 +803,17 @@ struct ColdQueues {
     keep_alive_ping_deadline_us: Option<u64>,
     keep_alive_opaque: [u8; 8],
     keep_alive_seq: u64,
+    last_peer_ping_us: Option<u64>,
+    ping_strikes: u32,
+    reset_ping_strikes: bool,
+    extension_frame_mask: [u64; 4],
+    remote_ext_settings: IntMap<u32>,
+    remote_ext_setting_ids: Vec<u16>,
+    idle_deadline_us: Option<u64>,
+    max_age_deadline_us: Option<u64>,
+    max_age_grace_deadline_us: Option<u64>,
+    max_age_armed: bool,
+    rotation_ping_seq: u64,
     graceful_shutdown_ping: Option<[u8; 8]>,
     graceful_shutdown_deadline_us: Option<u64>,
     bdp_ping_seq: u64,
@@ -791,6 +825,45 @@ struct ColdQueues {
     peer_header_table_size: Option<u32>,
     clean_stream_completions: u8,
     continuation: Option<Box<ContinuationState>>,
+}
+impl ColdQueues {
+    #[inline]
+    fn record_remote_ext_setting(&mut self, id: u16, value: u32) {
+        if self.remote_ext_settings.contains_key(id as u64) {
+            self.remote_ext_settings.insert(id as u64, value);
+        } else if self.remote_ext_settings.len() < MAX_REMOTE_EXTENSION_SETTINGS {
+            self.remote_ext_settings.insert(id as u64, value);
+            self.remote_ext_setting_ids.push(id);
+        }
+    }
+    #[inline]
+    fn record_pending_eof_capsule(&mut self, sid: u32) {
+        if self.pending_eof_capsules.insert(sid as u64) {
+            if self.pending_eof_capsule_queue.len() >= MAX_PENDING_EOF_CAPSULES
+                && let Some(evicted) = self.pending_eof_capsule_queue.pop_front()
+            {
+                self.pending_eof_capsules.remove(evicted as u64);
+                if let Some(r) = self.capsule_readers.remove(evicted as u64) {
+                    self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(r.buffered_len());
+                }
+            }
+            self.pending_eof_capsule_queue.push_back(sid);
+        }
+    }
+    #[inline]
+    fn take_pending_eof_capsule(&mut self, sid: u32) -> bool {
+        if !self.pending_eof_capsules.remove(sid as u64) {
+            return false;
+        }
+        if self.pending_eof_capsules.is_empty() {
+            self.pending_eof_capsule_queue.clear();
+        } else {
+            while self.pending_eof_capsule_queue.front().is_some_and(|&f| !self.pending_eof_capsules.contains(f as u64)) {
+                self.pending_eof_capsule_queue.pop_front();
+            }
+        }
+        true
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderBlockKind {
@@ -843,6 +916,32 @@ impl Iterator for ActiveStreams<'_> {
 }
 impl ExactSizeIterator for ActiveStreams<'_> {}
 impl core::iter::FusedIterator for ActiveStreams<'_> {}
+#[doc = "Zero-allocation iterator over bounded peer extension `(id, value)` `SETTINGS` parameters received by an [`H2Connection`]."]
+#[derive(Clone, Debug)]
+pub struct RemoteExtensionSettings<'a> {
+    ids: core::slice::Iter<'a, u16>,
+    map: Option<&'a IntMap<u32>>,
+}
+impl Iterator for RemoteExtensionSettings<'_> {
+    type Item = (u16, u32);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let map = self.map?;
+        for &id in self.ids.by_ref() {
+            if let Some(&val) = map.get(id as u64) {
+                return Some((id, val));
+            }
+        }
+        None
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.ids.len();
+        (n, Some(n))
+    }
+}
+impl ExactSizeIterator for RemoteExtensionSettings<'_> {}
+impl core::iter::FusedIterator for RemoteExtensionSettings<'_> {}
 #[inline(always)]
 fn add_window_i32(win: &mut i32, delta: i64) -> Result<(), H2Error> {
     let next = (*win as i64) + delta;
@@ -933,6 +1032,7 @@ doc_struct_enum! {
         Capsule => "Decoded RFC 9297 HTTP Capsule received on an Extended CONNECT stream." { stream_id: u32 => "Extended CONNECT stream ID.", capsule: Capsule<'a> => "Decoded capsule.", }
         ContinuationPending => "`HEADERS`/`CONTINUATION` without `END_HEADERS` buffered." { stream_id: u32 => "Stream ID awaiting `CONTINUATION`.", }
         PushPromiseCancelled => "Pre-ACK `PUSH_PROMISE` decoded to keep HPACK synchronized; caller should emit `RST_STREAM(CANCEL)` for `promised_stream_id`." { stream_id: u32 => "Associated request stream ID.", promised_stream_id: u32 => "Promised server stream ID to cancel.", }
+        ExtensionFrame => "Received registered HTTP/2 extension frame." { frame_type: u8 => "Raw extension frame type identifier.", flags: u8 => "Raw 8-bit frame flags.", stream_id: u32 => "Stream ID (`0` for connection-level).", payload: &'a [u8] => "Zero-copy frame payload slice.", }
         Ignored => "Unknown or grace-window frame ignored per RFC 9113." { frame_type: FrameType => "Frame type.", stream_id: u32 => "Stream ID.", }
     }
 }
@@ -942,7 +1042,7 @@ impl H2Event<'_> {
     #[inline]
     pub const fn stream_id(&self) -> Option<u32> {
         match *self {
-            Self::WindowUpdate { stream_id, .. } | Self::AltSvc { stream_id, .. } | Self::Ignored { stream_id, .. } => {
+            Self::WindowUpdate { stream_id, .. } | Self::AltSvc { stream_id, .. } | Self::ExtensionFrame { stream_id, .. } | Self::Ignored { stream_id, .. } => {
                 if stream_id != 0 {
                     Some(stream_id)
                 } else {
@@ -1321,10 +1421,14 @@ impl H2Connection {
         ensure!(8usize.saturating_add(debug_data.len()) <= self.remote_max_frame_size as usize, H2Error::FrameSizeError);
         let w = encode_frame(&Frame::GoAway { last_stream_id, error_code, debug_data }, out)?;
         self.local_goaway_last_stream_id = last_stream_id + 1;
-        if last_stream_id < STREAM_ID_MASK
-            && let Some(c) = self.cold.as_deref_mut()
-        {
-            (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us) = (None, None);
+        if let Some(c) = self.cold.as_deref_mut() {
+            (c.idle_deadline_us, c.max_age_deadline_us) = (None, None);
+            if last_stream_id < STREAM_ID_MASK {
+                (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us) = (None, None);
+                if self.streams.is_empty() {
+                    c.max_age_grace_deadline_us = None;
+                }
+            }
         }
         Ok(w)
     }
@@ -1442,12 +1546,15 @@ impl H2Connection {
     fn keep_alive_probing_enabled(&self) -> bool {
         self.config.keep_alive_interval_us > 0 && (self.config.keep_alive_while_idle || self.active_stream_count() > 0)
     }
-    #[doc = "Returns the earliest active sans-IO timer deadline in microseconds (`SETTINGS ACK`, graceful-shutdown fallback, or keep-alive `PING`), if any."]
+    #[doc = "Returns the earliest active sans-IO timer deadline in microseconds (`SETTINGS ACK`, graceful-shutdown fallback, keep-alive `PING`, or connection rotation), if any."]
     #[inline]
     pub fn next_timeout_us(&self) -> Option<u64> {
         let c = self.cold.as_deref()?;
         let ka_probe = if self.keep_alive_probing_enabled() { c.keep_alive_next_probe_us } else { None };
-        [c.settings_deadline_us, c.graceful_shutdown_deadline_us, c.keep_alive_ping_deadline_us, ka_probe].into_iter().flatten().min()
+        let idle = if self.active_stream_count() == 0 && self.local_goaway_last_stream_id == GOAWAY_NONE { c.idle_deadline_us } else { None };
+        let max_age = if self.local_goaway_last_stream_id == GOAWAY_NONE { c.max_age_deadline_us } else { None };
+        let grace = if !self.is_drained() { c.max_age_grace_deadline_us } else { None };
+        [c.settings_deadline_us, c.graceful_shutdown_deadline_us, c.keep_alive_ping_deadline_us, ka_probe, idle, max_age, grace].into_iter().flatten().min()
     }
     #[doc = "Returns a zero-allocation iterator over all currently active `(stream_id, StreamState)` pairs."]
     #[inline]
@@ -1503,7 +1610,7 @@ impl H2Connection {
             }
         }
     }
-    #[doc = "Drives sans-IO `SETTINGS ACK` timeout, Phase-2 graceful-shutdown fallback, and keep-alive `PING` probing/ACK timeout at `now_us`, writing any emitted frames into `out`."]
+    #[doc = "Drives sans-IO `SETTINGS ACK` timeout, Phase-2 graceful-shutdown fallback, keep-alive `PING` probing/ACK timeout, and server idle/max-age connection rotation at `now_us`, writing any emitted frames into `out`."]
     pub fn poll_timers(&mut self, now_us: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.note_now_us(now_us);
         let (s_to, ka_int, ka_to) = (self.config.settings_ack_timeout_us, self.config.keep_alive_interval_us, self.config.keep_alive_timeout_us);
@@ -1519,7 +1626,17 @@ impl H2Connection {
         if let Some(dl) = ka_ping_dl {
             ensure!(now_us < dl, H2Error::KeepAliveTimeout);
         }
+        if self.is_drained() {
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.max_age_grace_deadline_us = None;
+            }
+        } else if let Some(dl) = self.cold.as_deref().and_then(|c| c.max_age_grace_deadline_us) {
+            ensure!(now_us < dl, H2Error::ConnectionAgeGraceExpired);
+        }
         let do_shutdown = self.cold.as_deref().and_then(|c| c.graceful_shutdown_deadline_us).is_some_and(|dl| now_us >= dl);
+        let do_max_age = !do_shutdown && self.local_goaway_last_stream_id == GOAWAY_NONE && self.cold.as_deref().and_then(|c| c.max_age_deadline_us).is_some_and(|dl| now_us >= dl);
+        let do_idle =
+            !do_shutdown && !do_max_age && self.local_goaway_last_stream_id == GOAWAY_NONE && self.active_stream_count() == 0 && self.cold.as_deref().and_then(|c| c.idle_deadline_us).is_some_and(|dl| now_us >= dl);
         let ka_probe = if ka_ping_dl.is_none() && self.keep_alive_probing_enabled() {
             let probe_at = *self.cold_mut().keep_alive_next_probe_us.get_or_insert_with(|| now_us.saturating_add(ka_int));
             if now_us >= probe_at {
@@ -1537,14 +1654,22 @@ impl H2Connection {
             }
             None
         };
-        if !do_shutdown && ka_probe.is_none() {
+        if !do_shutdown && !do_max_age && !do_idle && ka_probe.is_none() {
             return Ok(0);
         }
         let prev_goaway = self.local_goaway_last_stream_id;
-        let prev_gs = self.cold.as_deref().map(|c| (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us));
+        let prev_gs = self.cold.as_deref().map(|c| (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us, c.idle_deadline_us, c.max_age_deadline_us, c.max_age_grace_deadline_us, c.rotation_ping_seq));
+        let rot_ping = if do_max_age {
+            let seq = self.cold.as_deref().map_or(0, |c| c.rotation_ping_seq).wrapping_add(1);
+            Some((seq, (0x4147_4500_0000_0000u64 | (seq & 0x0000_FFFF_FFFF_FFFF)).to_be_bytes()))
+        } else {
+            None
+        };
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
-            if do_shutdown {
+            if do_shutdown || do_idle {
                 self.finish_graceful_shutdown(out)?;
+            } else if let Some((_, opaque)) = rot_ping {
+                self.begin_graceful_shutdown(opaque, out)?;
             }
             if let Some((_, opaque)) = ka_probe {
                 self.send_ping(opaque, false, out)?;
@@ -1553,10 +1678,19 @@ impl H2Connection {
         })
         .inspect_err(|_| {
             self.local_goaway_last_stream_id = prev_goaway;
-            if let (Some((ping, dl)), Some(c)) = (prev_gs, self.cold.as_deref_mut()) {
-                (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us) = (ping, dl);
+            if let (Some((ping, dl, idle_dl, age_dl, grace_dl, rot_seq)), Some(c)) = (prev_gs, self.cold.as_deref_mut()) {
+                (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us, c.idle_deadline_us, c.max_age_deadline_us, c.max_age_grace_deadline_us, c.rotation_ping_seq) = (ping, dl, idle_dl, age_dl, grace_dl, rot_seq);
             }
         })?;
+        if let Some((seq, _)) = rot_ping {
+            let grace = self.config.max_connection_age_grace_us;
+            let c = self.cold_mut();
+            c.rotation_ping_seq = seq;
+            (c.max_age_deadline_us, c.idle_deadline_us) = (None, None);
+            if grace > 0 {
+                c.max_age_grace_deadline_us = Some(now_us.saturating_add(grace));
+            }
+        }
         if let Some((seq, opaque)) = ka_probe {
             let c = self.cold_mut();
             c.keep_alive_seq = seq;
@@ -1596,6 +1730,26 @@ impl H2Connection {
             {
                 c.capsule_buffered_bytes = c.capsule_buffered_bytes.saturating_sub(r.buffered_len());
             }
+            if !c.pending_eof_capsules.is_empty() {
+                c.take_pending_eof_capsule(sid);
+            }
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn on_streams_empty_cold(&mut self) {
+        let is_drained = self.is_drained();
+        let (is_srv, idle_us, no_goaway) = (self.config.role == H2Role::Server, self.config.max_connection_idle_us, self.local_goaway_last_stream_id == GOAWAY_NONE);
+        if let Some(c) = self.cold.as_deref_mut() {
+            if is_drained {
+                c.max_age_grace_deadline_us = None;
+            } else if is_srv
+                && idle_us > 0
+                && no_goaway
+                && let Some(now) = c.last_now_us
+            {
+                c.idle_deadline_us = Some(now.saturating_add(idle_us));
+            }
         }
     }
     #[inline(always)]
@@ -1604,6 +1758,9 @@ impl H2Connection {
             let sid = self.streams.get_slot(slot).sid;
             self.queues.remove_slot(&mut self.streams, slot);
             self.clear_stream_recv_window_cold(sid);
+            if self.streams.is_empty() {
+                self.on_streams_empty_cold();
+            }
         } else {
             self.queues.remove_slot(&mut self.streams, slot);
         }
@@ -1613,6 +1770,9 @@ impl H2Connection {
         let removed = self.queues.remove_stream(&mut self.streams, sid);
         if removed && self.cold.is_some() {
             self.clear_stream_recv_window_cold(sid);
+            if self.streams.is_empty() {
+                self.on_streams_empty_cold();
+            }
         }
         removed
     }
@@ -1629,7 +1789,16 @@ impl H2Connection {
     }
     #[inline]
     fn note_now_us(&mut self, now_us: u64) {
-        let (s_to, gs_to) = (self.config.settings_ack_timeout_us, self.config.graceful_shutdown_timeout_us);
+        let (s_to, gs_to, is_srv, idle_us, age_us, jitter_pct, active_cnt, no_goaway) = (
+            self.config.settings_ack_timeout_us,
+            self.config.graceful_shutdown_timeout_us,
+            self.config.role == H2Role::Server,
+            self.config.max_connection_idle_us,
+            self.config.max_connection_age_us,
+            self.config.max_connection_age_jitter_pct.min(50),
+            self.active_stream_count(),
+            self.local_goaway_last_stream_id == GOAWAY_NONE,
+        );
         let c = self.cold_mut();
         let now = c.last_now_us.map_or(now_us, |p| p.max(now_us));
         c.last_now_us = Some(now);
@@ -1638,6 +1807,27 @@ impl H2Connection {
         }
         if gs_to > 0 && c.graceful_shutdown_ping.is_some() && c.graceful_shutdown_deadline_us.is_none() {
             c.graceful_shutdown_deadline_us = Some(now.saturating_add(gs_to));
+        }
+        if is_srv && age_us > 0 && !c.max_age_armed {
+            c.max_age_armed = true;
+            if no_goaway {
+                let dur = if jitter_pct == 0 {
+                    age_us
+                } else {
+                    let max_j = ((age_us as u128) * (jitter_pct as u128)) / 100;
+                    let seed = next_seed32();
+                    let off = if max_j == 0 { 0 } else { (((seed & 0x7FFF_FFFF) as u128) % (max_j + 1)) as u64 };
+                    if (seed & 0x8000_0000) != 0 {
+                        age_us.saturating_sub(off)
+                    } else {
+                        age_us.saturating_add(off)
+                    }
+                };
+                c.max_age_deadline_us = Some(now.saturating_add(dur));
+            }
+        }
+        if is_srv && idle_us > 0 && active_cnt == 0 && no_goaway && c.idle_deadline_us.is_none() {
+            c.idle_deadline_us = Some(now.saturating_add(idle_us));
         }
         if self.rst_stream_count > 0 {
             self.refill_rst_bucket();
@@ -1861,6 +2051,9 @@ impl H2Connection {
                             let mut hdr = [0u8; FRAME_HEADER_LEN];
                             FrameHeader { length: n as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut hdr)?;
                             dst[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+                            if let Some(c) = self.cold.as_deref_mut() {
+                                c.reset_ping_strikes = true;
+                            }
                             return Ok((meta, t, FRAME_HEADER_LEN + n));
                         }
                         Err(e) => {
@@ -1930,6 +2123,9 @@ impl H2Connection {
                     ob.hpack.commit_tx_log(&log);
                 }
                 ob.hpack.commit_pending_size_updates();
+                if let Some(c) = self.cold.as_deref_mut() {
+                    c.reset_ping_strikes = true;
+                }
                 Ok((meta, extra, w))
             }
             Err(e) => {
@@ -1991,6 +2187,9 @@ impl H2Connection {
     fn insert_stream(&mut self, stream_id: u32, init: StreamInit) -> Result<(), H2Error> {
         let e = StreamEntry::new(stream_id, self.active_initial_window_size, self.remote_initial_window_size, if init.method == RequestMethod::Connect { u64::MAX } else { self.config.max_body }, init)?;
         self.queues.insert_stream(&mut self.streams, stream_id, e);
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.idle_deadline_us = None;
+        }
         Ok(())
     }
     #[inline]
@@ -2045,6 +2244,12 @@ impl H2Connection {
         let head = materialize_h2c_scratch(raw, &pre, &mut conn.scratch)?;
         conn.last_remote_stream_id = 1;
         conn.commit_remote_settings(pre.settings);
+        if let Some(exts) = pre.ext_settings {
+            let c = conn.cold_mut();
+            for (id, val) in exts {
+                c.record_remote_ext_setting(id, val);
+            }
+        }
         let method = if pre.method == b"HEAD" { RequestMethod::Head } else { RequestMethod::Other };
         conn.queues.insert_first(
             &mut conn.streams,
@@ -2369,6 +2574,9 @@ impl H2Connection {
             }
             Ok(())
         })?;
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.reset_ping_strikes = true;
+        }
         if total > 0 {
             let len = total as i32;
             self.conn_send_window -= len;
@@ -2456,15 +2664,57 @@ impl H2Connection {
         self.push_pending_local_settings(pending);
         Ok(written)
     }
-    #[doc = "Encodes this connection's local [`H2Config`] parameters as `SETTINGS` (plus connection `WINDOW_UPDATE` if `initial_connection_window_size > 65_535`)."]
-    pub fn send_local_settings(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    #[doc = "Returns the most recent value of a peer-advertised extension `SETTINGS` parameter (`SettingId::Unknown(id)`), if stored (capped at 32 distinct IDs)."]
+    #[inline]
+    pub fn remote_extension_setting(&self, id: u16) -> Option<u32> {
+        self.cold.as_deref().and_then(|c| c.remote_ext_settings.get(id as u64).copied())
+    }
+    #[doc = "Returns a zero-allocation iterator over stored peer extension `(id, value)` `SETTINGS` parameters."]
+    #[inline]
+    pub fn remote_extension_settings(&self) -> RemoteExtensionSettings<'_> {
+        match self.cold.as_deref() {
+            Some(c) => RemoteExtensionSettings { ids: c.remote_ext_setting_ids.iter(), map: Some(&c.remote_ext_settings) },
+            None => RemoteExtensionSettings { ids: [].iter(), map: None },
+        }
+    }
+    #[doc = "Registers an HTTP/2 extension frame type to be delivered as [`H2Event::ExtensionFrame`] instead of [`H2Event::Ignored`]. Rejects core RFC 9113 (`0x00..=0x09`) and built-in handled (`0x0a`, `0x0c`, `0x10`, `0x11`) frame types."]
+    pub fn register_extension_frame_type(&mut self, frame_type: u8) -> Result<(), H2Error> {
+        ensure!(!is_builtin_frame_type(frame_type), H2Error::ProtocolError);
+        self.cold_mut().extension_frame_mask[(frame_type >> 6) as usize] |= 1u64 << (frame_type & 63);
+        Ok(())
+    }
+    #[doc = "Unregisters a previously registered HTTP/2 extension frame type so future frames revert to [`H2Event::Ignored`]."]
+    #[inline]
+    pub fn unregister_extension_frame_type(&mut self, frame_type: u8) {
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.extension_frame_mask[(frame_type >> 6) as usize] &= !(1u64 << (frame_type & 63));
+        }
+    }
+    #[inline]
+    fn is_extension_frame_registered(&self, frame_type: u8) -> bool {
+        self.cold.as_deref().is_some_and(|c| (c.extension_frame_mask[(frame_type >> 6) as usize] & (1u64 << (frame_type & 63))) != 0)
+    }
+    #[doc = "Encodes a validated HTTP/2 extension frame into `out`, rejecting core RFC 9113 frame types (`0x00..=0x09`) and enforcing `STREAM_ID_MASK` and `remote_max_frame_size`."]
+    pub fn send_extension_frame(&mut self, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        ensure!(frame_type > 0x09, H2Error::ProtocolError);
+        ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
+        ensure!(payload.len() <= self.remote_max_frame_size as usize, H2Error::FrameSizeError);
+        encode_frame(&Frame::Unknown { header: FrameHeader { length: payload.len() as u32, frame_type: FrameType::from_u8(frame_type), flags, stream_id }, payload }, out)
+    }
+    #[doc = "Encodes this connection's local [`H2Config`] parameters plus custom `SettingId::Unknown` extension settings in one atomic `SETTINGS` frame (plus connection `WINDOW_UPDATE` if `initial_connection_window_size > 65_535`)."]
+    pub fn send_local_settings_with_extensions(&mut self, extensions: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         ensure!(self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded);
+        for &s in extensions {
+            ensure!(matches!(s.id, SettingId::Unknown(_)), H2Error::ProtocolError);
+        }
         if self.has_flag(F_LOC_SETTINGS_SENT) {
-            let written = encode_settings(&[], out)?;
+            ensure!(extensions.len() <= MAX_SETTINGS_PARAMS, H2Error::ControlFrameLimitExceeded);
+            ensure!(extensions.len().checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
+            let written = encode_settings_unchecked(extensions, out)?;
             self.push_pending_local_settings(PendingLocalSettings::default());
             return Ok(written);
         }
-        let (mut settings, mut n) = ([Setting { id: SettingId::HeaderTableSize, value: 0 }; 8], 0usize);
+        let (mut settings, mut n) = ([Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_SETTINGS_PARAMS], 0usize);
         let mut push = |id, value| {
             settings[n] = Setting { id, value };
             n += 1;
@@ -2486,8 +2736,12 @@ impl H2Connection {
                 push(id, 1);
             }
         }
+        ensure!(n.checked_add(extensions.len()).is_some_and(|tot| tot <= MAX_SETTINGS_PARAMS), H2Error::ControlFrameLimitExceeded);
+        let total = n + extensions.len();
+        ensure!(total.checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
+        settings[n..total].copy_from_slice(extensions);
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
-            encode_settings_unchecked(&settings[..n], out)?;
+            encode_settings_unchecked(&settings[..total], out)?;
             let d = self.config.initial_connection_window_size - DEFAULT_INITIAL_WINDOW_SIZE;
             if !self.has_flag(F_CONN_WIN_ANNOUNCED) && d > 0 {
                 encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: d }, out)?;
@@ -2514,6 +2768,11 @@ impl H2Connection {
             enable_push: (self.config.role == H2Role::Client).then_some(false),
         });
         Ok(written)
+    }
+    #[doc = "Encodes this connection's local [`H2Config`] parameters as `SETTINGS` (plus connection `WINDOW_UPDATE` if `initial_connection_window_size > 65_535`)."]
+    #[inline]
+    pub fn send_local_settings(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_local_settings_with_extensions(&[], out)
     }
     fn max_pending<T: Ord + Default>(&self, f: fn(&PendingLocalSettings) -> Option<T>) -> T {
         self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().filter_map(f).max()).unwrap_or_default()
@@ -2710,9 +2969,11 @@ impl H2Connection {
         self.remove_stream(stream_id);
         err
     }
-    #[doc = "Feeds incremental `DATA` bytes from an active Extended CONNECT stream into its bounded RFC 9297 [`CapsuleReader`], emitting [`H2Event::Capsule`] events and isolating framing errors to `stream_id`."]
+    #[doc = "Feeds incremental `DATA` bytes from an active (or pending-EOF) Extended CONNECT stream into its bounded RFC 9297 [`CapsuleReader`], emitting [`H2Event::Capsule`] events and isolating framing errors to `stream_id`."]
     pub fn feed_capsule_data<F: FnMut(H2Event<'_>, &H2Connection)>(&mut self, stream_id: u32, data: &[u8], end_stream: bool, mut on_event: F) -> Result<(), H2Error> {
-        ensure!(self.is_extended_connect_stream(stream_id), H2Error::CapsuleError);
+        let is_active = self.is_extended_connect_stream(stream_id);
+        let is_pending_eof = !is_active && self.cold.as_deref_mut().is_some_and(|c| c.take_pending_eof_capsule(stream_id));
+        ensure!(is_active || is_pending_eof, H2Error::CapsuleError);
         let reader = self.cold.as_deref_mut().and_then(|c| {
             let r = c.capsule_readers.remove(stream_id as u64)?;
             c.capsule_buffered_bytes = c.capsule_buffered_bytes.saturating_sub(r.buffered_len());
@@ -2730,7 +2991,7 @@ impl H2Connection {
         if !data.is_empty() && reader.feed(data, |capsule| on_event(H2Event::Capsule { stream_id, capsule }, self)).is_err() {
             return Err(self.fail_capsule_stream(stream_id));
         }
-        if end_stream {
+        if end_stream || is_pending_eof {
             if reader.finish().is_err() {
                 return Err(self.fail_capsule_stream(stream_id));
             }
@@ -2757,7 +3018,7 @@ impl H2Connection {
                 self.record_local_reset(stream_id);
                 Ok(w)
             }
-            PendingReply::GoAway(last_stream_id, error_code) => self.send_goaway(last_stream_id, error_code, &[], out),
+            PendingReply::GoAway(last_stream_id, error_code, debug_data) => self.send_goaway(last_stream_id, error_code, debug_data, out),
             PendingReply::ConnWindowUpdate => self.release_capacity_inner(0, 0, 0, out),
         }
     }
@@ -2833,7 +3094,8 @@ impl H2Connection {
         let reply = if error.is_stream_error() {
             self.take_last_stream_error().map(|c| PendingReply::RstStream(c.stream_id, c.error_code))
         } else if error.is_connection_error() && (self.local_goaway_last_stream_id == GOAWAY_NONE || self.last_remote_stream_id < self.local_goaway_last_stream_id) {
-            Some(PendingReply::GoAway(self.last_remote_stream_id, error.error_code()))
+            let debug = if error == H2Error::PingStrikeLimitExceeded { b"too_many_pings".as_slice() } else { &[] };
+            Some(PendingReply::GoAway(self.last_remote_stream_id, error.error_code(), debug))
         } else {
             None
         };
@@ -2871,7 +3133,7 @@ impl H2Connection {
                     H2Event::Settings { ack: false } => Some(PendingReply::SettingsAck),
                     H2Event::Ping { ack: false, opaque_data } => Some(PendingReply::PingAck(opaque_data)),
                     H2Event::Ping { ack: true, opaque_data } if self.cold.as_deref().and_then(|c| c.graceful_shutdown_ping) == Some(opaque_data) => {
-                        Some(PendingReply::GoAway(self.last_remote_stream_id, ErrorCode::NoError))
+                        Some(PendingReply::GoAway(self.last_remote_stream_id, ErrorCode::NoError, &[]))
                     }
                     H2Event::PushPromiseCancelled { promised_stream_id, .. } => Some(PendingReply::RstStream(promised_stream_id, ErrorCode::Cancel)),
                     H2Event::Ignored { frame_type: FrameType::Data, .. } if self.pending_conn_release() > 0 => Some(PendingReply::ConnWindowUpdate),
@@ -2915,14 +3177,32 @@ impl H2Connection {
             }
             Frame::Ping { ack, opaque_data } => {
                 self.record_control_frame()?;
-                if ack
-                    && let Some(c) = self.cold.as_deref_mut()
-                    && c.keep_alive_ping_deadline_us.is_some()
-                    && c.keep_alive_opaque == opaque_data
-                {
-                    c.keep_alive_ping_deadline_us = None;
-                    if self.config.keep_alive_interval_us > 0 {
-                        c.keep_alive_next_probe_us = c.last_now_us.map(|now| now.saturating_add(self.config.keep_alive_interval_us));
+                if ack {
+                    if let Some(c) = self.cold.as_deref_mut()
+                        && c.keep_alive_ping_deadline_us.is_some()
+                        && c.keep_alive_opaque == opaque_data
+                    {
+                        c.keep_alive_ping_deadline_us = None;
+                        if self.config.keep_alive_interval_us > 0 {
+                            c.keep_alive_next_probe_us = c.last_now_us.map(|now| now.saturating_add(self.config.keep_alive_interval_us));
+                        }
+                    }
+                } else if self.config.role == H2Role::Server && self.config.keep_alive_min_ping_interval_us > 0 {
+                    let min_int = if self.active_stream_count() == 0 && !self.config.keep_alive_permit_without_stream { IDLE_MIN_PING_INTERVAL_US } else { self.config.keep_alive_min_ping_interval_us };
+                    let max_strikes = self.config.keep_alive_max_ping_strikes;
+                    if let Some(c) = self.cold.as_deref_mut()
+                        && let Some(now) = c.last_now_us
+                    {
+                        if c.reset_ping_strikes {
+                            (c.ping_strikes, c.reset_ping_strikes) = (0, false);
+                        }
+                        if let Some(last) = c.last_peer_ping_us
+                            && now.saturating_sub(last) < min_int
+                        {
+                            c.ping_strikes = c.ping_strikes.saturating_add(1);
+                            ensure!(c.ping_strikes <= max_strikes, H2Error::PingStrikeLimitExceeded);
+                        }
+                        c.last_peer_ping_us = Some(now);
                     }
                 }
                 Ok(H2Event::Ping { ack, opaque_data })
@@ -2983,7 +3263,15 @@ impl H2Connection {
                     Ok(H2Event::Origin { payload })
                 }
             }
-            Frame::Unknown { header, .. } => self.record_control_frame().map(|()| H2Event::Ignored { frame_type: header.frame_type, stream_id: header.stream_id }),
+            Frame::Unknown { header, payload } => {
+                self.record_control_frame()?;
+                let raw_ty = header.frame_type.as_u8();
+                if self.is_extension_frame_registered(raw_ty) {
+                    Ok(H2Event::ExtensionFrame { frame_type: raw_ty, flags: header.flags, stream_id: header.stream_id, payload })
+                } else {
+                    Ok(H2Event::Ignored { frame_type: header.frame_type, stream_id: header.stream_id })
+                }
+            }
             Frame::Headers { .. } | Frame::Data { .. } => Err(H2Error::ProtocolError),
         }
     }
@@ -3006,11 +3294,17 @@ impl H2Connection {
             hts_final: None,
             hts_shrunk: false,
         };
+        let (mut ext_buf, mut ext_n) = ([(0u16, 0u32); MAX_SETTINGS_PARAMS], 0usize);
         for c in payload.as_chunks::<6>().0 {
             let s = Setting { id: SettingId::from_u16(u16::from_be_bytes([c[0], c[1]])), value: u32::from_be_bytes([c[2], c[3], c[4], c[5]]) };
             if let Err(e) = s.validate() {
                 self.last_consumed_frame_len = 0;
                 return Err(e);
+            }
+            if let SettingId::Unknown(id) = s.id {
+                ext_buf[ext_n] = (id, s.value);
+                ext_n += 1;
+                continue;
             }
             st.apply_setting(s, eff_enc_hts, is_client)?;
             if s.id == SettingId::InitialWindowSize {
@@ -3027,6 +3321,12 @@ impl H2Connection {
             self.check_stream_windows(min_delta, max_delta, false)?;
         }
         self.commit_remote_settings(st);
+        if ext_n > 0 {
+            let c = self.cold_mut();
+            for &(id, val) in &ext_buf[..ext_n] {
+                c.record_remote_ext_setting(id, val);
+            }
+        }
         if seen_iws && final_delta != 0 && !self.streams.is_empty() {
             self.queues.apply_send_window_delta(&mut self.streams, final_delta);
             if final_delta > 0 {
@@ -3076,7 +3376,11 @@ impl H2Connection {
         self.finish_or_buffer_headers(stream_id, false, end_headers, HeaderBlockKind::PushPromise { promised_stream_id }, header_block)
     }
     fn handle_rst_stream(&mut self, stream_id: u32) -> Result<(), H2Error> {
-        ensure!(self.remove_stream(stream_id) || self.is_known_closed(stream_id) || self.is_goaway_refused(stream_id), H2Error::ProtocolError);
+        let removed = self.remove_stream(stream_id);
+        ensure!(removed || self.is_known_closed(stream_id) || self.is_goaway_refused(stream_id), H2Error::ProtocolError);
+        if !removed && self.cold.is_some() {
+            self.clear_stream_recv_window_cold(stream_id);
+        }
         self.record_peer_reset(stream_id);
         self.record_rst_event()?;
         self.record_control_frame()
@@ -3084,10 +3388,13 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     fn resolve_request_priority(&mut self, stream_id: u32) -> StreamPriority {
-        self.cold
-            .as_mut()
-            .and_then(|c| c.pending_priorities.remove(stream_id as u64))
-            .unwrap_or_else(|| self.scratch.priority_value().map_or(StreamPriority::DEFAULT, |v| StreamPriority::parse_or_default(v.as_slice(self.scratch.buffer()))))
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.idle_deadline_us = None;
+            if let Some(p) = c.pending_priorities.remove(stream_id as u64) {
+                return p;
+            }
+        }
+        self.scratch.priority_value().map_or(StreamPriority::DEFAULT, |v| StreamPriority::parse_or_default(v.as_slice(self.scratch.buffer())))
     }
     #[cold]
     #[inline(never)]
@@ -3299,7 +3606,21 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     fn finish_data_remove(&mut self, slot: u32) {
-        self.remove_stream_slot(slot);
+        let e = self.streams.get_slot(slot);
+        if e.is_ext_connect() {
+            let sid = e.sid;
+            self.queues.remove_slot(&mut self.streams, slot);
+            let c = self.cold_mut();
+            if !c.stream_recv_windows.is_empty() {
+                c.stream_recv_windows.remove(sid as u64);
+            }
+            c.record_pending_eof_capsule(sid);
+            if self.streams.is_empty() {
+                self.on_streams_empty_cold();
+            }
+        } else {
+            self.remove_stream_slot(slot);
+        }
         self.record_clean_completion();
     }
     #[cold]
