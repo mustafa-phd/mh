@@ -225,6 +225,14 @@ fn copy_hdrs_fast(dst: &mut [SpanHeader; 24], src: &[SpanHeader; 16], len: usize
     }
 }
 #[inline(always)]
+fn finalize_hash(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+#[inline(always)]
 fn seeded_hash_slice(seed: u64, s: &[u8]) -> u64 {
     let mut h = fast_hash_slice(s) ^ seed;
     if s.len() > 8 {
@@ -232,8 +240,7 @@ fn seeded_hash_slice(seed: u64, s: &[u8]) -> u64 {
     } else if s.len() >= 3 {
         h ^= (s[s.len() >> 1] as u64) << 24;
     }
-    let m = h.wrapping_mul(seed | 1);
-    m ^ (m >> 32)
+    finalize_hash(h)
 }
 #[inline(always)]
 fn seeded_hash_pair(seed: u64, n: &[u8], v: &[u8]) -> u64 {
@@ -246,8 +253,7 @@ fn seeded_hash_pair(seed: u64, n: &[u8], v: &[u8]) -> u64 {
     } else if v.len() >= 3 {
         h ^= (v[v.len() >> 1] as u64) << 16;
     }
-    let m = h.wrapping_mul(seed | 1);
-    m ^ (m >> 32)
+    finalize_hash(h)
 }
 static BLOCK_STAMP: AtomicU32 = AtomicU32::new(1);
 #[inline(always)]
@@ -809,7 +815,7 @@ macro_rules! define_hash_index {
                     i = (i + 1) & mask;
                 }
                 self.slots[oldest_i] = val;
-                false
+                self.used * 4 >= self.slots.len() * 3 || (count as usize) * 4 >= self.slots.len() * 3
             }
         }
     };

@@ -3,6 +3,8 @@
 mod common;
 #[path = "common/frames.rs"]
 mod frames;
+#[path = "common/streams.rs"]
+mod streams;
 
 use common::{enc_frame, enc_headers, hdr_f};
 use frames::{data_f, rst_f};
@@ -11,6 +13,7 @@ use marbhttp_header_secure::{SecureConfig, SecureError};
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
+use streams::open_stream;
 
 fn req_frame(stream_id: u32, method: &[u8], path: &[u8], end_stream: bool) -> Vec<u8> {
     let block = enc_headers(&[(b":method", method), (b":scheme", b"https"), (b":authority", b"example.test"), (b":path", path)], 4096);
@@ -44,12 +47,6 @@ fn make_server() -> H2Connection {
 
 fn make_client() -> H2Connection {
     H2Connection::new(H2Config::new().with_role(H2Role::Client).with_require_preface(false))
-}
-
-fn open_client_stream(conn: &mut H2Connection, stream_id: u32, path: &[u8]) {
-    let wire = hdr_f(stream_id, false, true, &enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", path)], 0));
-    let (ev, consumed) = conn.feed_frame(&wire).unwrap();
-    assert!(consumed == wire.len() && matches!(ev, H2Event::RequestHeaders { stream_id: s, .. } if s == stream_id));
 }
 
 #[test]
@@ -256,8 +253,8 @@ fn bad_settings_leave_zero_dirty_state_or_outbound_bytes() {
 #[test]
 fn peer_settings_is_atomic_on_invalid_param_and_window_overflow() {
     let mut server = make_server();
-    open_client_stream(&mut server, 1, b"/a");
-    open_client_stream(&mut server, 3, b"/b");
+    open_stream(&mut server, 1, b"POST", b"/a", false);
+    open_stream(&mut server, 3, b"POST", b"/b", false);
     assert!(matches!(server.feed_frame(&enc_frame(&Frame::WindowUpdate { stream_id: 3, increment: i32::MAX as u32 - 65_535 })).unwrap().0, H2Event::WindowUpdate { stream_id: 3, .. }));
     let (s1_b, s3_b, mcs_b, mfs_b, iws_b) =
         (server.stream_send_window(1).unwrap(), server.stream_send_window(3).unwrap(), server.remote_max_concurrent_streams(), server.remote_max_frame_size(), server.remote_initial_window_size());
@@ -274,8 +271,8 @@ fn peer_settings_is_atomic_on_invalid_param_and_window_overflow() {
 #[test]
 fn local_settings_ack_is_atomic_on_recv_window_overflow() {
     let (mut server, mut out) = (make_server(), Vec::new());
-    open_client_stream(&mut server, 1, b"/one");
-    open_client_stream(&mut server, 3, b"/two");
+    open_stream(&mut server, 1, b"POST", b"/one", false);
+    open_stream(&mut server, 3, b"POST", b"/two", false);
     server.send_window_update(3, (i32::MAX - 65_535) as u32, &mut out).unwrap();
     let (s1_b, s3_b) = (server.stream_recv_window(1).unwrap(), server.stream_recv_window(3).unwrap());
     out.clear();
@@ -1334,4 +1331,71 @@ fn h2_config_hash_strict_authority_and_hpack_sink_transactional() {
     dec2.decode_into(full.as_slice(), &mut scratch2, 65536).unwrap();
     let out2: Vec<(&[u8], &[u8])> = scratch2.iter().collect();
     assert_eq!(out2, vec![(b"x-tx-1".as_slice(), b"value-one".as_slice()), (b"x-tx-2".as_slice(), b"value-two".as_slice())]);
+}
+
+#[test]
+fn frame_header_encode_to_vec_and_flag_predicates() {
+    let hdr = FrameHeader { length: 42, frame_type: FrameType::Headers, flags: FrameFlags::END_HEADERS | FrameFlags::PADDED | FrameFlags::PRIORITY, stream_id: 7 };
+    assert!(hdr.is_end_headers());
+    assert!(hdr.is_padded());
+    assert!(hdr.is_priority());
+    assert!(!hdr.is_end_stream());
+    assert!(!hdr.is_ack());
+
+    let mut via_vec = Vec::new();
+    hdr.encode_to_vec(&mut via_vec).unwrap();
+    let mut fixed = [0u8; FRAME_HEADER_LEN];
+    hdr.encode(&mut fixed).unwrap();
+    assert_eq!(via_vec.as_slice(), &fixed);
+    assert_eq!(FrameHeader::decode(&via_vec).unwrap(), hdr);
+
+    let clear = FrameHeader { length: 0, frame_type: FrameType::Headers, flags: 0, stream_id: 1 };
+    assert!(!clear.is_end_headers() && !clear.is_padded() && !clear.is_priority());
+
+    let bad = FrameHeader { length: 0, frame_type: FrameType::Data, flags: 0, stream_id: 0x8000_0001 };
+    let mut out = b"keep".to_vec();
+    assert_eq!(bad.encode_to_vec(&mut out), Err(H2Error::InvalidStreamId));
+    assert_eq!(out, b"keep");
+}
+
+#[test]
+fn poll_timers_is_transactional_on_concurrent_shutdown_and_keepalive_errors() {
+    // Case 1: graceful-shutdown deadline and keep-alive ACK timeout expire on the same tick.
+    let cfg = H2Config::new().with_require_preface(false).with_graceful_shutdown_timeout_us(100).with_keep_alive_interval_us(50).with_keep_alive_timeout_us(50).with_keep_alive_while_idle(true);
+    let mut srv = H2Connection::new(cfg);
+    let mut out = Vec::new();
+    assert_eq!(srv.poll_timers(0, &mut out).unwrap(), 0);
+    // Arm Phase-1 graceful shutdown at t=0 -> deadline at t=100.
+    srv.begin_graceful_shutdown(*b"shutping", &mut out).unwrap();
+    out.clear();
+    // At t=50, keep-alive PING fires -> ACK deadline at t=100.
+    assert_eq!(srv.poll_timers(50, &mut out).unwrap(), 17);
+    out.clear();
+    // At t=100, both graceful-shutdown deadline (100) and keep-alive ACK timeout (100) expire.
+    // poll_timers must return KeepAliveTimeout without writing orphaned GOAWAY bytes or clearing shutdown state.
+    assert_eq!(srv.poll_timers(100, &mut out), Err(H2Error::KeepAliveTimeout));
+    assert!(out.is_empty());
+    assert!(!srv.is_drained());
+
+    // Case 2: graceful-shutdown deadline and keep-alive PING probe fire on the same tick into a too-small SliceSink.
+    let cfg2 = H2Config::new().with_require_preface(false).with_graceful_shutdown_timeout_us(100).with_keep_alive_interval_us(100).with_keep_alive_timeout_us(50).with_keep_alive_while_idle(true);
+    let mut srv2 = H2Connection::new(cfg2);
+    let mut scratch = Vec::new();
+    assert_eq!(srv2.poll_timers(0, &mut scratch).unwrap(), 0);
+    srv2.begin_graceful_shutdown(*b"shutping", &mut scratch).unwrap();
+    // Buffer of 20 bytes fits the 17-byte GOAWAY but overflows the 17-byte keep-alive PING (34 bytes total).
+    let mut tiny_buf = [0u8; 20];
+    let mut tiny = SliceSink::new(&mut tiny_buf);
+    assert_eq!(srv2.poll_timers(100, &mut tiny), Err(H2Error::BufferTooSmall));
+    assert!(tiny.as_slice().is_empty());
+    assert!(!srv2.is_drained());
+
+    // Retry with a large enough buffer succeeds and emits both GOAWAY and PING atomically.
+    let mut full = Vec::new();
+    assert_eq!(srv2.poll_timers(100, &mut full).unwrap(), 34);
+    let frames = collect_frames(&full);
+    assert_eq!(frames.len(), 2);
+    assert!(matches!(frames[0], Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::NoError, .. }));
+    assert!(matches!(frames[1], Frame::Ping { ack: false, .. }));
+    assert!(srv2.is_drained());
 }

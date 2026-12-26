@@ -1413,7 +1413,7 @@ impl H2Connection {
     #[doc = "Drives sans-IO `SETTINGS ACK` timeout, Phase-2 graceful-shutdown fallback, and keep-alive `PING` probing/ACK timeout at `now_us`, writing any emitted frames into `out`."]
     pub fn poll_timers(&mut self, now_us: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.note_now_us(now_us);
-        let (mut written, s_to, ka_int, ka_to) = (0usize, self.config.settings_ack_timeout_us, self.config.keep_alive_interval_us, self.config.keep_alive_timeout_us);
+        let (s_to, ka_int, ka_to) = (self.config.settings_ack_timeout_us, self.config.keep_alive_interval_us, self.config.keep_alive_timeout_us);
         if s_to > 0 {
             if self.pending_settings_acks() > 0 {
                 let dl = *self.cold_mut().settings_deadline_us.get_or_insert_with(|| now_us.saturating_add(s_to));
@@ -1422,30 +1422,52 @@ impl H2Connection {
                 c.settings_deadline_us = None;
             }
         }
-        if let Some(dl) = self.cold.as_deref().and_then(|c| c.graceful_shutdown_deadline_us)
-            && now_us >= dl
-        {
-            written += self.finish_graceful_shutdown(out)?;
-        }
-        if let Some(dl) = self.cold.as_deref().and_then(|c| c.keep_alive_ping_deadline_us) {
+        let ka_ping_dl = self.cold.as_deref().and_then(|c| c.keep_alive_ping_deadline_us);
+        if let Some(dl) = ka_ping_dl {
             ensure!(now_us < dl, H2Error::KeepAliveTimeout);
-        } else if self.keep_alive_probing_enabled() {
+        }
+        let do_shutdown = self.cold.as_deref().and_then(|c| c.graceful_shutdown_deadline_us).is_some_and(|dl| now_us >= dl);
+        let ka_probe = if ka_ping_dl.is_none() && self.keep_alive_probing_enabled() {
             let probe_at = *self.cold_mut().keep_alive_next_probe_us.get_or_insert_with(|| now_us.saturating_add(ka_int));
             if now_us >= probe_at {
-                let seq = {
-                    let c = self.cold_mut();
-                    c.keep_alive_seq = c.keep_alive_seq.wrapping_add(1);
-                    c.keep_alive_seq
-                };
-                let opaque = (0x4B41_0000_0000_0000u64 | (seq & 0x0000_FFFF_FFFF_FFFF)).to_be_bytes();
-                written += self.send_ping(opaque, false, out)?;
-                let c = self.cold_mut();
-                (c.keep_alive_opaque, c.keep_alive_ping_deadline_us, c.keep_alive_next_probe_us) = (opaque, (ka_to > 0).then(|| now_us.saturating_add(ka_to)), (ka_to == 0).then(|| now_us.saturating_add(ka_int)));
+                let seq = self.cold.as_deref().map_or(0, |c| c.keep_alive_seq).wrapping_add(1);
+                Some((seq, (0x4B41_0000_0000_0000u64 | (seq & 0x0000_FFFF_FFFF_FFFF)).to_be_bytes()))
+            } else {
+                None
             }
-        } else if ka_int > 0
-            && let Some(c) = self.cold.as_deref_mut()
-        {
-            c.keep_alive_next_probe_us = Some(now_us.saturating_add(ka_int));
+        } else {
+            if ka_ping_dl.is_none()
+                && ka_int > 0
+                && let Some(c) = self.cold.as_deref_mut()
+            {
+                c.keep_alive_next_probe_us = Some(now_us.saturating_add(ka_int));
+            }
+            None
+        };
+        if !do_shutdown && ka_probe.is_none() {
+            return Ok(0);
+        }
+        let prev_goaway = self.local_goaway_last_stream_id;
+        let prev_gs = self.cold.as_deref().map(|c| (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us));
+        let written = write_atomic(out, |out| -> Result<(), H2Error> {
+            if do_shutdown {
+                self.finish_graceful_shutdown(out)?;
+            }
+            if let Some((_, opaque)) = ka_probe {
+                self.send_ping(opaque, false, out)?;
+            }
+            Ok(())
+        })
+        .inspect_err(|_| {
+            self.local_goaway_last_stream_id = prev_goaway;
+            if let (Some((ping, dl)), Some(c)) = (prev_gs, self.cold.as_deref_mut()) {
+                (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us) = (ping, dl);
+            }
+        })?;
+        if let Some((seq, opaque)) = ka_probe {
+            let c = self.cold_mut();
+            c.keep_alive_seq = seq;
+            (c.keep_alive_opaque, c.keep_alive_ping_deadline_us, c.keep_alive_next_probe_us) = (opaque, (ka_to > 0).then(|| now_us.saturating_add(ka_to)), (ka_to == 0).then(|| now_us.saturating_add(ka_int)));
         }
         Ok(written)
     }

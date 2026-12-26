@@ -1,18 +1,12 @@
 //! Consolidated O(1) priority scheduler, stream-table compaction, and urgency-bucket queue tests.
 
 mod common;
+#[path = "common/streams.rs"]
+mod streams;
 
 use common::{enc_frame, enc_headers, hdr_f};
-use marbhttp_h2::{encode_settings, ErrorCode, Frame, H2Config, H2Connection, H2Event, H2Role, HpackEncoder, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
-
-fn open_get_stream(conn: &mut H2Connection, enc: &mut HpackEncoder, sid: u32, end_stream: bool) {
-    let mut block = Vec::new();
-    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], &mut block);
-    let wire = hdr_f(sid, end_stream, true, &block);
-    let (ev, n) = conn.feed_frame(&wire).unwrap();
-    assert_eq!(n, wire.len());
-    assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid));
-}
+use marbhttp_h2::{encode_settings, ErrorCode, Frame, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
+use streams::open_stream;
 
 #[test]
 fn stream_table_swap_remove_compaction_and_lazy_queue_parity() {
@@ -174,11 +168,10 @@ fn o1_scheduler_head_close_remap_4000_streams_preserves_fifo() {
     const N: u32 = 4_000;
     let cfg = H2Config::new().with_require_preface(false).with_max_concurrent_streams(N + 16);
     let mut conn = H2Connection::new(cfg);
-    let mut enc = HpackEncoder::default();
 
     for i in 0..N {
         let sid = i * 2 + 1;
-        open_get_stream(&mut conn, &mut enc, sid, true);
+        open_stream(&mut conn, sid, b"GET", b"/", true);
         assert!(conn.set_stream_data_ready(sid, true));
     }
     // Materialize writable queue explicitly via a same-urgency/changed-urgency priority update.
@@ -206,10 +199,9 @@ fn o1_lazy_next_writable_stream_at_1024_streams_and_window_updates() {
     const N: u32 = 1_024;
     let cfg = H2Config::new().with_require_preface(false).with_max_concurrent_streams(N + 16);
     let mut conn = H2Connection::new(cfg);
-    let mut enc = HpackEncoder::default();
 
     for i in 0..N {
-        open_get_stream(&mut conn, &mut enc, i * 2 + 1, true);
+        open_stream(&mut conn, i * 2 + 1, b"GET", b"/", true);
     }
     // Pure lazy mode: repeated next_writable_stream() queries must be O(1) and return stream 1.
     for _ in 0..10_000 {
@@ -236,13 +228,12 @@ fn o1_lazy_next_writable_stream_at_1024_streams_and_window_updates() {
 fn priority_scheduler_unblocked_burst_gt16_and_freelist_slot_reuse() {
     let cfg = H2Config::new().with_require_preface(false).with_max_concurrent_streams(256);
     let mut conn = H2Connection::new(cfg);
-    let mut enc = HpackEncoder::default();
     let mut sched = PriorityScheduler::new();
 
     // Open 80 streams and shrink peer initial window to 0 so all 80 become flow-control blocked.
     for i in 0..80u32 {
         let sid = i * 2 + 1;
-        open_get_stream(&mut conn, &mut enc, sid, true);
+        open_stream(&mut conn, sid, b"GET", b"/", true);
         let prio = StreamPriority::new((i % 8) as u8, false);
         conn.set_stream_priority(sid, prio);
         sched.push(sid, prio);
@@ -281,9 +272,73 @@ fn priority_scheduler_unblocked_burst_gt16_and_freelist_slot_reuse() {
     assert_eq!(conn.active_stream_count(), 40);
     for i in 0..32u32 {
         let sid = 161 + i * 2;
-        open_get_stream(&mut conn, &mut enc, sid, true);
+        open_stream(&mut conn, sid, b"GET", b"/", true);
         assert_eq!(conn.stream_state(sid), StreamState::HalfClosedRemote);
     }
     assert_eq!(conn.active_stream_count(), 72);
     assert_eq!(conn.active_streams().count(), 72);
+}
+
+#[test]
+fn priority_scheduler_direct_block_unblock_and_clamped_urgency_gt7() {
+    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut peer_set = Vec::new();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 1 }], &mut peer_set).unwrap();
+    conn.feed_frame(&peer_set).unwrap();
+
+    open_stream(&mut conn, 1, b"GET", b"/u1", true);
+    open_stream(&mut conn, 3, b"GET", b"/u6", true);
+    open_stream(&mut conn, 5, b"GET", b"/u8", true);
+    open_stream(&mut conn, 7, b"GET", b"/u255", true);
+
+    // Out-of-range urgency values must clamp to 7 (lowest priority), never wrap via & 7 to urgency 0.
+    let u1 = StreamPriority { urgency: 1, incremental: false };
+    let u6 = StreamPriority { urgency: 6, incremental: false };
+    let u8 = StreamPriority { urgency: 8, incremental: false };
+    let u255 = StreamPriority { urgency: 255, incremental: true };
+
+    assert!(conn.set_stream_priority(1, u1));
+    assert!(conn.set_stream_priority(3, u6));
+    assert!(conn.set_stream_priority(5, u8));
+    assert!(conn.set_stream_priority(7, u255));
+    assert_eq!((conn.stream_priority(5).urgency, conn.stream_priority(7).urgency), (7, 7));
+
+    let mut sched = PriorityScheduler::new();
+    sched.push(5, u8);
+    sched.push(7, u255);
+    sched.push(3, u6);
+    sched.push(1, u1);
+
+    // Exhaust stream 1's send window, then notify scheduler directly via on_stream_blocked.
+    let mut out = Vec::new();
+    conn.send_response(1, &[(b":status", b"200")], false, &mut out).unwrap();
+    conn.send_data(1, b"x", false, &mut out).unwrap();
+    assert_eq!(conn.stream_send_window(1), Some(0));
+
+    sched.on_stream_blocked(999);
+    sched.on_window_update(999);
+    sched.on_stream_blocked(1);
+    sched.on_stream_blocked(1); // idempotent when already blocked
+    assert_eq!(sched.next_stream(&conn, true), Some(3));
+
+    // Replenish stream 1's send window and re-link directly via on_window_update.
+    conn.feed_frame(&enc_frame(&Frame::WindowUpdate { stream_id: 1, increment: 64 })).unwrap();
+    sched.on_window_update(1);
+    sched.on_window_update(1); // idempotent when already unblocked
+    assert_eq!(sched.next_stream(&conn, false), Some(1));
+    assert_eq!(sched.next_stream(&conn, false), Some(3));
+    assert_eq!(sched.next_stream(&conn, false), Some(5));
+    assert_eq!(sched.next_stream(&conn, false), Some(7));
+    assert_eq!(sched.next_stream(&conn, false), None);
+
+    // Verify connection-level writable order also puts clamped urgency-7 streams behind urgency 1 and 6.
+    assert_eq!(conn.next_writable_stream(), Some(1));
+    conn.close_local(1);
+    assert_eq!(conn.next_writable_stream(), Some(3));
+    conn.close_local(3);
+    assert_eq!(conn.next_writable_stream(), Some(5));
+    conn.close_local(5);
+    assert_eq!(conn.next_writable_stream(), Some(7));
+    conn.close_local(7);
+    assert_eq!(conn.next_writable_stream(), None);
 }
