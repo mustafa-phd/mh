@@ -584,4 +584,85 @@ def_items! {
         for &bad_auth in &[b"example.com:".as_slice(), b"[::1]:"] { assert!(fast_uri::parse_target_bytes(bad_auth).is_err() && fast_uri::parse_target_bytes(bad_auth) == ref_uri::parse_target_bytes(bad_auth)); }
         let oob = Span { off: 10, len: 5 }; assert_eq!((fast_uri::parse_target(b"short", oob), fast_uri::parse_authority(b"short", oob), fast_uri::parse_path_and_query(b"short", oob)), (ref_uri::parse_target(b"short", oob), ref_uri::parse_authority(b"short", oob), ref_uri::parse_path_and_query(b"short", oob)));
     }
+
+    #[test] fn secure_resume_chunk_boundary_every_offset_parity() {
+        let strict = SecureConfig::default();
+        let lax_us = SecureConfig::default().with_strict_no_underscores(false);
+        let check_req = |raw: &[u8], cfg: &SecureConfig, exp_err: Option<SE>| {
+            let single = span::parse_request_secure(raw, &mut SRequest::default(), cfg);
+            if let Some(e) = exp_err { assert_eq!(single, Err(e), "single-shot req mismatch for {:?}", core::str::from_utf8(raw)); }
+            for split in 1..raw.len() {
+                let (mut req, mut cur) = (SRequest::default(), ParseCursor::new());
+                let res = match span::parse_request_secure_resume(&raw[..split], &mut req, &mut cur, cfg) {
+                    Ok(SecureStatus::Partial) => span::parse_request_secure_resume(raw, &mut req, &mut cur, cfg),
+                    other => other,
+                };
+                assert_eq!(res, single, "2-chunk split={split} req mismatch for {:?}", core::str::from_utf8(raw));
+            }
+            for step in [1usize, 2] {
+                let (mut req, mut cur, mut k) = (SRequest::default(), ParseCursor::new(), step.min(raw.len()));
+                let res = loop {
+                    match span::parse_request_secure_resume(&raw[..k], &mut req, &mut cur, cfg) {
+                        Ok(SecureStatus::Partial) if k < raw.len() => k = (k + step).min(raw.len()),
+                        other => break other,
+                    }
+                };
+                assert_eq!(res, single, "{step}-byte chunk req mismatch for {:?}", core::str::from_utf8(raw));
+            }
+        };
+        let check_resp = |raw: &[u8], cfg: &SecureConfig, exp_err: Option<SE>| {
+            let single = span::parse_response_secure(raw, &mut SResponse::default(), cfg);
+            if let Some(e) = exp_err { assert_eq!(single, Err(e), "single-shot resp mismatch for {:?}", core::str::from_utf8(raw)); }
+            for split in 1..raw.len() {
+                let (mut resp, mut cur) = (SResponse::default(), ParseCursor::new());
+                let res = match span::parse_response_secure_resume(&raw[..split], &mut resp, &mut cur, cfg) {
+                    Ok(SecureResponseStatus::Partial) => span::parse_response_secure_resume(raw, &mut resp, &mut cur, cfg),
+                    other => other,
+                };
+                assert_eq!(res, single, "2-chunk split={split} resp mismatch for {:?}", core::str::from_utf8(raw));
+            }
+            for step in [1usize, 2] {
+                let (mut resp, mut cur, mut k) = (SResponse::default(), ParseCursor::new(), step.min(raw.len()));
+                let res = loop {
+                    match span::parse_response_secure_resume(&raw[..k], &mut resp, &mut cur, cfg) {
+                        Ok(SecureResponseStatus::Partial) if k < raw.len() => k = (k + step).min(raw.len()),
+                        other => break other,
+                    }
+                };
+                assert_eq!(res, single, "{step}-byte chunk resp mismatch for {:?}", core::str::from_utf8(raw));
+            }
+        };
+        for &(raw, cfg, exp) in &[
+            (&b"GET / HTTP/1.1\r\nHost: a.com\r\nX_Bad: v\r\n\r\n"[..], &strict, Some(SE::UnderscoreInHeaderName)),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nX_Bawd: v\r\n\r\n", &strict, Some(SE::UnderscoreInHeaderName)),
+            (b"GET / HTTP/1.1\r\nHos: a.com\r\nX_Bad: v\r\n\r\n", &strict, Some(SE::UnderscoreInHeaderName)),
+            (b"GET / HTTP/1.1\r\nHst: a.com\r\nX_Bad: v\r\n\r\n\r\n", &strict, Some(SE::UnderscoreInHeaderName)),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\n_Bad: v\r\n\r\n", &strict, Some(SE::UnderscoreInHeaderName)),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nX_Very_Long_Header_Name_Over_64_Bytes_01234567890123456789: v\r\n\r\n", &strict, Some(SE::UnderscoreInHeaderName)),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nContent_Length: 5\r\n\r\n", &lax_us, Some(SE::UnderscoreInHeaderName)),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nX_Ok: v\r\n\r\n", &lax_us, None),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n", &strict, Some(SE::DuplicateHost)),
+            (b"POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &strict, Some(SE::ContentLengthAndTransferEncoding)),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Ctl: a\x01b\r\n\r\n", &strict, Some(SE::Parse(PErr::Invalid))),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Fold: a\r\n b\r\n\r\n", &strict, Some(SE::Parse(PErr::Invalid))),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Ws : v\r\n\r\n", &strict, Some(SE::Parse(PErr::Invalid))),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Lf: v\n\r\n", &strict, Some(SE::BareLineEnding)),
+        ] {
+            check_req(raw, cfg, exp);
+        }
+        for &(raw, cfg, exp) in &[
+            (&b"HTTP/1.1 200 OK\r\nX-A: 1\r\nX_Bad: v\r\n\r\n"[..], &strict, Some(SE::UnderscoreInHeaderName)),
+            (b"HTTP/1.1 200 OK\r\nX-A: 1\r\n_Bad: v\r\n\r\n", &strict, Some(SE::UnderscoreInHeaderName)),
+            (b"HTTP/1.1 200 OK\r\nX-A: 1\r\nX_Very_Long_Header_Name_Over_64_Bytes_01234567890123456789: v\r\n\r\n", &strict, Some(SE::UnderscoreInHeaderName)),
+            (b"HTTP/1.1 200 OK\r\nX-A: 1\r\nContent_Length: 5\r\n\r\n", &lax_us, Some(SE::UnderscoreInHeaderName)),
+            (b"HTTP/1.1 200 OK\r\nX-A: 1\r\nX_Ok: v\r\n\r\n", &lax_us, None),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &strict, Some(SE::ContentLengthAndTransferEncoding)),
+            (b"HTTP/1.1 200 OK\r\nX-Ctl: a\x01b\r\n\r\n", &strict, Some(SE::Parse(PErr::Invalid))),
+            (b"HTTP/1.1 200 OK\r\nX-Fold: a\r\n b\r\n\r\n", &strict, Some(SE::Parse(PErr::Invalid))),
+            (b"HTTP/1.1 200 OK\r\nX-Ws : v\r\n\r\n", &strict, Some(SE::Parse(PErr::Invalid))),
+            (b"HTTP/1.1 200 OK\r\nX-Lf: v\n\r\n", &strict, Some(SE::BareLineEnding)),
+        ] {
+            check_resp(raw, cfg, exp);
+        }
+    }
 }
