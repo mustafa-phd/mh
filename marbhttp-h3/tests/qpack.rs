@@ -1433,4 +1433,85 @@ mod qpack_security {
         let decoded: Vec<(&[u8], &[u8])> = sc.iter().collect();
         assert_eq!(decoded, batch);
     }
+
+    #[test]
+    fn repeated_section_inline_ref_tracking_and_static_full_section_cache_admission() {
+        // 1. Repeated static-only headers admit into the full-section cache after 2-hit admission
+        //    (previously starved by the pfx_valid early return).
+        let req: &[(&[u8], &[u8])] = &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"api.example.com"),
+            (b":path", b"/v1/users/profile?include=roles&lang=en"),
+            (b"content-type", b"application/json"),
+            (b"content-length", b"64"),
+            (b"user-agent", b"marbhttp-h3-test/0.1"),
+            (b"accept", b"application/json"),
+            (b"x-request-id", b"req-0192837465abcdef"),
+        ];
+        let (mut enc_lit, mut dec, mut sc) = (QpackEncoder::new(0, true), QpackDecoder::new(4096, 4), QpackScratch::new());
+        let mut first_wire = Vec::new();
+        enc_lit.encode_field_section(req, &mut first_wire, None);
+        for _ in 0..6 {
+            let mut w = Vec::new();
+            enc_lit.encode_field_section(req, &mut w, None);
+            assert_eq!(w, first_wire);
+            dec.decode_field_section(&w, &mut sc, 65_536).unwrap();
+            let got: Vec<(&[u8], &[u8])> = sc.iter().collect();
+            assert_eq!(got, req);
+        }
+
+        // 2. Repeated identical dynamic sections on the same stream stay on the inline fast path
+        //    even when an earlier section remains unacked, and handle ack/cancel/spill cleanly.
+        let mut enc = QpackEncoder::new(4096, true);
+        enc.set_max_blocked_streams(16);
+        let (mut fs, mut es) = (Vec::new(), Vec::new());
+        enc.encode_field_section_for_stream(0, req, &mut fs, Some(&mut es));
+        assert_eq!(enc.unacked_section_count(), 1);
+        // Leave the first section unacked and encode+ack 3 more identical sections on stream 0.
+        for _ in 0..3 {
+            fs.clear();
+            es.clear();
+            enc.encode_field_section_for_stream(0, req, &mut fs, Some(&mut es));
+            assert_eq!(enc.unacked_section_count(), 2);
+            assert_eq!(enc.feed_decoder_stream(&[0x80]).unwrap(), 1);
+            assert_eq!(enc.unacked_section_count(), 1);
+        }
+        // Encode two more unacked sections on stream 0 (total 3 in flight on inline slot), then spill
+        // to slow path by encoding on stream 4, and verify all 4 sections ack cleanly.
+        for _ in 0..2 {
+            fs.clear();
+            enc.encode_field_section_for_stream(0, req, &mut fs, Some(&mut es));
+        }
+        assert_eq!(enc.unacked_section_count(), 3);
+        fs.clear();
+        enc.encode_field_section_for_stream(4, req, &mut fs, Some(&mut es));
+        assert_eq!(enc.unacked_section_count(), 4);
+        assert_eq!(enc.feed_decoder_stream(&[0x80, 0x80, 0x80, 0x84]).unwrap(), 4);
+        assert_eq!((enc.unacked_section_count(), enc.potentially_blocked_stream_count()), (0, 0));
+
+        // StreamCancellation on multi-count inline slot clears all unacked sections and releases refs.
+        for _ in 0..2 {
+            fs.clear();
+            enc.encode_field_section_for_stream(8, req, &mut fs, Some(&mut es));
+        }
+        assert_eq!(enc.unacked_section_count(), 2);
+        enc.apply_decoder_instruction(QpackDecoderInstruction::StreamCancellation(8)).unwrap();
+        assert_eq!((enc.unacked_section_count(), enc.potentially_blocked_stream_count()), (0, 0));
+
+        // 3. QpackDecoder::emit_insert_count_increment_into writes into any ByteSink atomically.
+        let (mut enc2, mut dec2, mut es2, mut fs2) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 4), Vec::new(), Vec::new());
+        enc2.encode_field_section(req, &mut fs2, Some(&mut es2));
+        dec2.feed_encoder_stream(&es2).unwrap();
+        let mut tiny_buf = Vec::new();
+        let mut tiny = marbhttp_header_secure::BoundedVecSink::new(&mut tiny_buf, 0);
+        assert!(dec2.emit_insert_count_increment_into(&mut tiny).is_err());
+        let mut out_buf = Vec::new();
+        let mut sink = marbhttp_header_secure::BoundedVecSink::new(&mut out_buf, 16);
+        let inc = dec2.emit_insert_count_increment_into(&mut sink).unwrap();
+        assert!(inc > 0 && !out_buf.is_empty());
+        let mut empty_buf = Vec::new();
+        let mut sink_empty = marbhttp_header_secure::BoundedVecSink::new(&mut empty_buf, 16);
+        assert_eq!(dec2.emit_insert_count_increment_into(&mut sink_empty).unwrap(), 0);
+    }
 }

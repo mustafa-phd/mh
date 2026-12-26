@@ -103,7 +103,7 @@ assert_eq!(statuses, [103, 200]);
 `H3TransportDriver::process_event` enforces RFC 9114 error propagation automatically:
 - Connection-scoped `H3Error`s call `QuicTransport::close_connection` with the matching `H3ErrorCode` before returning `Err(err)`.
 - Stream-scoped `H3Error`s on bidirectional streams clean up stream state and call `QuicTransport::reset_stream` and `QuicTransport::stop_sending` with the matching `H3ErrorCode`.
-- QPACK decoder stream write failures during `process_event` or `reset_stream` propagate `Err(H3Error::ConnectionClosed)` instead of being silently dropped.
+- QPACK decoder stream write failures during `process_event`, `reset_stream`, `stop_sending_bidi_stream`, or `flush_pending` close the QUIC connection with `H3ErrorCode::ClosedCriticalStream` and return `Err(H3Error::ClosedCriticalStream)` on stream-level failures (RFC 9114 §6.2.1 / RFC 9204 §4.2), or return `Err(H3Error::ConnectionClosed)` on connection-level write failures, instead of being silently dropped.
 
 To plug directly into `tokio-quiche` in an environment with BoringSSL build tools (`cmake`, `clang`, `perl`, `go`), enable the opt-in `tokio-quiche` feature:
 

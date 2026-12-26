@@ -3278,7 +3278,7 @@ impl<'a> OutboundVal<'a, '_> {
         }
         Ok(())
     }
-    #[inline(always)]
+    #[inline]
     fn finish_response(&self, c: u16, cl_opt: Option<u64>, merged_prio: Option<H3Priority>) -> Result<OutboundChecked<'a>, H3Error> {
         bail_if!((c < 200 || c == 204 || (self.req_m == RequestMethod::Connect && (200..300).contains(&c))) && cl_opt.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
         let (is_info, expected_body) = ((100..200).contains(&c), expected_response_body_len(c, cl_opt, self.req_m));
@@ -3288,7 +3288,7 @@ impl<'a> OutboundVal<'a, '_> {
 }
 impl<'a> OutboundValidator<'a> for OutboundVal<'a, '_> {
     type Output = OutboundChecked<'a>;
-    #[inline(always)]
+    #[inline]
     fn check_cached(&self, m: OutboundMeta) -> Result<Option<Self::Output>, H3Error> {
         if m.is_trailers != self.is_trailers
             || m.is_client_req != self.is_client_req
@@ -3321,7 +3321,7 @@ impl<'a> OutboundValidator<'a> for OutboundVal<'a, '_> {
         }
         self.finish_response(m.status, m.has_cl.then_some(m.cl), None).map(Some)
     }
-    #[inline(always)]
+    #[inline]
     fn step(&mut self, k: &'a [u8], v: &'a [u8], safe_reg: bool, safe_trl: bool) -> Result<OutboundStep, H3Error> {
         self.total_size = self.total_size.saturating_add((k.len() as u64).saturating_add(v.len() as u64).saturating_add(32));
         bail_if!(self.peer_max.is_some_and(|limit| self.total_size > limit), H3Error::FieldSectionTooLarge);
