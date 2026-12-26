@@ -762,5 +762,190 @@ mod multipart_relocated_and_api_coverage {
             assert!(io_err.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::BrokenPipe));
             assert!(!format!("{io_err}").is_empty());
         }
+
+        #[test] fn random_bytes_boundary_format_unquoted_and_roundtrip() {
+            use marbhttp_body::multipart::{MultipartDecoder, MultipartEncoder};
+            let mut seed = [0u8; 30];
+            for (i, b) in seed.iter_mut().enumerate() { *b = (i as u8).wrapping_mul(9).wrapping_add(1); }
+            let mut enc = MultipartEncoder::from_random_bytes(seed);
+            let bnd = enc.boundary().to_vec();
+            assert_eq!(bnd.len(), 60);
+            assert!(bnd.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            let mut ct_buf = [0u8; 128];
+            let mut ct_sink = SliceSink::new(&mut ct_buf);
+            let ct_len = enc.write_content_type(&mut ct_sink).unwrap();
+            assert_eq!(ct_len, 90);
+            assert_eq!(enc.content_type_len(), 90);
+            assert!(!ct_sink.as_slice().contains(&b'"'));
+            let mut wire = [0u8; 512];
+            let mut ws = SliceSink::new(&mut wire);
+            enc.start_form_part(b"k", None, None, [], &mut ws).unwrap();
+            enc.write_body(b"val", &mut ws).unwrap();
+            enc.finish(&mut ws).unwrap();
+            let dec = MultipartDecoder::from_content_type(ct_sink.as_slice(), MultipartConfig::new()).unwrap();
+            assert_eq!(dec.boundary(), bnd.as_slice());
+            let parts = super::mp_common::drive_multipart_hdrs(dec.boundary(), ws.as_slice(), MultipartConfig::new(), 7).unwrap();
+            assert_eq!((parts.len(), parts[0].1.as_slice()), (1, b"val".as_slice()));
+        }
+
+        #[cfg(feature = "alloc")] #[test] fn owned_constraints_o1_table_seed_and_collect_with_rules() {
+            use marbhttp_body::multipart::{collect_multipart_bounded_with_rules, FieldRule, MultipartConstraints, MultipartDecoder, MultipartEncoder, MultipartFieldRules};
+            // Verify with_seed, rehash across many dynamic fields, update semantics, and seed-independent PartialEq.
+            let mut c1 = MultipartConstraints::allowlist_with_seed(0xdead_beef_cafe_babe);
+            let mut c2 = MultipartConstraints::allowlist_with_seed(0x1234_5678_9abc_def0);
+            assert!(c1.is_empty() && c1.is_allowlist_only());
+            for i in 0..64u64 {
+                let name = format!("field_{i}");
+                c1 = c1.with_field_limit(&name, 100 + i);
+                c2 = c2.with_field_limit(&name, 100 + i);
+            }
+            c1 = c1.allow_field("field_0"); // does not erase existing max_body
+            assert_eq!(c1.len(), 64);
+            assert_eq!(c1.max_body_for(b"field_0"), Some(Some(100)));
+            assert_eq!(c1.max_body_for(b"field_63"), Some(Some(163)));
+            assert_eq!(c1.max_body_for(b"missing"), None);
+            assert!(c1.contains(b"field_31") && !c1.contains(b"unknown"));
+            assert_eq!(c1, c2);
+
+            let mut wire = Vec::new();
+            let mut enc = MultipartEncoder::new(b"rule-bnd").unwrap();
+            enc.start_form_part(b"meta", None, None, [], &mut wire).unwrap();
+            enc.write_body(b"1234", &mut wire).unwrap();
+            enc.start_form_part(b"avatar", Some(b"a.png"), Some(b"image/png"), [], &mut wire).unwrap();
+            enc.write_body(b"0123456789", &mut wire).unwrap();
+            enc.finish(&mut wire).unwrap();
+
+            // Borrowed rules and owned constraints behave identically in collect_multipart_bounded_with_rules.
+            let rules_slice = [FieldRule::new(b"meta").with_max_body(4), FieldRule::new(b"avatar").with_max_body(10)];
+            let borrowed = MultipartFieldRules::allowlist(&rules_slice);
+            let owned = MultipartConstraints::from_field_rules_with_seed(borrowed, 42);
+            let p_borrowed = collect_multipart_bounded_with_rules(&mut MultipartDecoder::new(b"rule-bnd", MultipartConfig::new()).unwrap(), &wire, 64, &borrowed).unwrap();
+            let p_owned = MultipartDecoder::new(b"rule-bnd", MultipartConfig::new()).unwrap().collect_bounded_with_rules(&wire, 64, &owned).unwrap();
+            assert_eq!(p_borrowed, p_owned);
+            assert_eq!((p_owned.len(), p_owned[0].name_str(), p_owned[1].body.as_slice()), (2, Some("meta"), b"0123456789".as_slice()));
+
+            // Tighter per-field limit triggers PartBodyTooLarge.
+            let tight = MultipartConstraints::allowlist().with_field_limit("meta", 3).allow_field("avatar");
+            assert_eq!(MultipartDecoder::new(b"rule-bnd", MultipartConfig::new()).unwrap().collect_bounded_with_rules(&wire, 64, &tight), Err(MultipartError::PartBodyTooLarge));
+
+            // Missing field in allowlist triggers FieldNotAllowed.
+            let partial = MultipartConstraints::allowlist().allow_field("meta");
+            assert_eq!(MultipartDecoder::new(b"rule-bnd", MultipartConfig::new()).unwrap().collect_bounded_with_rules(&wire, 64, &partial), Err(MultipartError::FieldNotAllowed));
+
+            // Unnamed part rejected under allowlist_only = true, allowed under allowlist_only = false.
+            let unnamed_wire = b"--u\r\nContent-Type: text/plain\r\n\r\nhi\r\n--u--\r\n";
+            assert_eq!(MultipartDecoder::new(b"u", MultipartConfig::new()).unwrap().collect_bounded_with_rules(unnamed_wire, 64, &partial), Err(MultipartError::FieldNotAllowed));
+            let non_allowlist = MultipartConstraints::new().with_field_limit("meta", 2);
+            let p_unlisted = MultipartDecoder::new(b"u", MultipartConfig::new()).unwrap().collect_bounded_with_rules(unnamed_wire, 64, &non_allowlist).unwrap();
+            assert_eq!((p_unlisted.len(), p_unlisted[0].body.as_slice()), (1, b"hi".as_slice()));
+
+            // Escaped field names (short and >256 bytes) match owned constraints.
+            let long_unescaped = format!("{}\"end", "a".repeat(260));
+            let mut esc_wire = Vec::new();
+            let mut enc_esc = MultipartEncoder::new(b"esc").unwrap();
+            enc_esc.start_form_part_escaped(long_unescaped.as_bytes(), None, None, [], &mut esc_wire).unwrap();
+            enc_esc.write_body(b"12345", &mut esc_wire).unwrap();
+            enc_esc.finish(&mut esc_wire).unwrap();
+            let esc_ok = MultipartConstraints::allowlist().with_field_limit(&long_unescaped, 5);
+            let esc_parts = MultipartDecoder::new(b"esc", MultipartConfig::new()).unwrap().collect_bounded_with_rules(&esc_wire, 64, &esc_ok).unwrap();
+            assert_eq!(esc_parts[0].name_str(), Some(long_unescaped.as_str()));
+            let esc_tight = MultipartConstraints::allowlist().with_field_limit(&long_unescaped, 4);
+            assert_eq!(MultipartDecoder::new(b"esc", MultipartConfig::new()).unwrap().collect_bounded_with_rules(&esc_wire, 64, &esc_tight), Err(MultipartError::PartBodyTooLarge));
+        }
+
+        #[cfg(feature = "alloc")] #[test] fn content_range_single_pass_decode_and_rejection() {
+            use super::hash_util::assert_hash_eq;
+            use marbhttp_body::multipart::{ContentRange, MultipartDecoder, MultipartEncoder};
+            let entity = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            let mut wire = Vec::new();
+            let mut enc = MultipartEncoder::new(b"rng-bnd").unwrap();
+            enc.start_byterange_part(b"text/plain", 0, 9, entity.len() as u64, &mut wire).unwrap();
+            enc.write_body(&entity[0..=9], &mut wire).unwrap();
+            enc.start_byterange_part(b"text/plain", 15, 20, entity.len() as u64, &mut wire).unwrap();
+            enc.write_body(&entity[15..=20], &mut wire).unwrap();
+            enc.finish(&mut wire).unwrap();
+            let parts = MultipartDecoder::new(b"rng-bnd", MultipartConfig::new()).unwrap().collect_bounded(&wire, 256).unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0].content_range, Some(ContentRange::Bytes { start: 0, end: 9, complete_len: Some(36) }));
+            assert_eq!(parts[1].content_range, Some(ContentRange::Bytes { start: 15, end: 20, complete_len: Some(36) }));
+            assert_hash_eq(parts[0].clone());
+
+            // Open-ended and unsatisfied ranges parse cleanly.
+            let special = b"--r\r\nContent-Range: bytes 0-4/*\r\n\r\nhello\r\n--r\r\nContent-Range: bytes */42\r\n\r\n\r\n--r--\r\n";
+            let sp = MultipartDecoder::new(b"r", MultipartConfig::new()).unwrap().collect_bounded(special, 64).unwrap();
+            assert_eq!(sp[0].content_range, Some(ContentRange::Bytes { start: 0, end: 4, complete_len: None }));
+            assert_eq!(sp[1].content_range, Some(ContentRange::Unsatisfied { complete_len: 42 }));
+            assert_hash_eq(sp[1].clone());
+
+            // Malformed and duplicate Content-Range headers are rejected with InvalidRange.
+            for bad in [
+                b"--r\r\nContent-Range: items 0-1/2\r\n\r\na\r\n--r--\r\n".as_slice(),
+                b"--r\r\nContent-Range: bytes 5-2/10\r\n\r\na\r\n--r--\r\n",
+                b"--r\r\nContent-Range: bytes 0-1/10\r\nContent-Range: bytes 2-3/10\r\n\r\nab\r\n--r--\r\n",
+            ] {
+                assert_eq!(MultipartDecoder::new(b"r", MultipartConfig::new()).unwrap().collect_bounded(bad, 64), Err(MultipartError::InvalidRange));
+            }
+        }
+
+        #[cfg(feature = "std")] #[test] fn std_random_boundary_reader_constraints_and_content_range() {
+            use marbhttp_body::multipart::{ContentRange, MultipartConstraints, MultipartEncoder, MultipartReadError, MultipartReader, MultipartWriter};
+            use std::io::Cursor;
+
+            // OS CSPRNG boundary uniqueness and format on MultipartEncoder and MultipartWriter.
+            let e1 = MultipartEncoder::with_random_boundary();
+            let e2 = MultipartEncoder::with_random_boundary();
+            assert_eq!((e1.boundary().len(), e2.boundary().len()), (60, 60));
+            assert!(e1.boundary().iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            assert_ne!(e1.boundary(), e2.boundary());
+
+            let mut mw: MultipartWriter<Vec<u8>> = MultipartWriter::with_random_boundary(Vec::new());
+            let ct = mw.content_type();
+            assert!(ct.starts_with("multipart/form-data; boundary=") && ct.len() == 90 && !ct.contains('"'));
+            mw.write_form_field(b"title", b"hello").unwrap();
+            mw.write_form_field(b"note", b"world").unwrap();
+            let wire = mw.finish().unwrap();
+
+            // MultipartReader::with_constraints enforces allowlist + per-field limits in next_field and collect_all.
+            let constraints = MultipartConstraints::allowlist().with_field_limit("title", 5).with_field_limit("note", 5);
+            let mut mr = MultipartReader::<_, _, 64>::from_content_type(Cursor::new(wire.clone()), ct.as_bytes(), MultipartConfig::new()).unwrap().with_constraints(constraints.clone());
+            assert_eq!(mr.constraints(), Some(&constraints));
+            let collected = mr.collect_all(64).unwrap();
+            assert_eq!((collected.len(), collected[0].name_str(), collected[1].body_str().unwrap()), (2, Some("title"), "world"));
+
+            // Reject unlisted field via next_field.
+            let strict = MultipartConstraints::allowlist().allow_field("title");
+            let mut mr_rej = MultipartReader::<_, _, 64>::from_content_type(Cursor::new(wire.clone()), ct.as_bytes(), MultipartConfig::new()).unwrap().with_constraints(strict);
+            assert_eq!(mr_rej.next_field().unwrap().unwrap().name_str(), Some("title"));
+            assert!(matches!(mr_rej.next_field(), Err(MultipartReadError::Multipart(MultipartError::FieldNotAllowed))));
+
+            // set_constraints(None) clears constraints dynamically.
+            let mut mr_dyn = MultipartReader::<_, _, 64>::from_content_type(Cursor::new(wire), ct.as_bytes(), MultipartConfig::new()).unwrap().with_constraints(MultipartConstraints::allowlist().allow_field("title"));
+            assert_eq!(mr_dyn.next_field().unwrap().unwrap().text().unwrap(), "hello");
+            mr_dyn.set_constraints(None);
+            assert!(mr_dyn.constraints().is_none());
+            assert_eq!(mr_dyn.next_field().unwrap().unwrap().text().unwrap(), "world");
+            assert!(mr_dyn.next_field().unwrap().is_none());
+
+            // Content-Range through MultipartReader::next_field and collect_all.
+            let mut rw: MultipartWriter<Vec<u8>> = MultipartWriter::with_random_boundary(Vec::new());
+            let rbnd = rw.boundary().to_vec();
+            {
+                use std::io::Write;
+                let mut p = rw.start_byterange_part(b"application/octet-stream", 10, 14, 100).unwrap();
+                p.write_all(b"abcde").unwrap();
+            }
+            let rwire = rw.finish().unwrap();
+            let mut rr = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(rwire.clone()), &rbnd, MultipartConfig::new()).unwrap();
+            let mut f = rr.next_field().unwrap().unwrap();
+            assert_eq!(f.content_range(), Some(ContentRange::Bytes { start: 10, end: 14, complete_len: Some(100) }));
+            assert_eq!(f.bytes().unwrap().as_slice(), b"abcde".as_slice());
+            let mut rr_all = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(rwire), &rbnd, MultipartConfig::new()).unwrap();
+            let rparts = rr_all.collect_all(64).unwrap();
+            assert_eq!(rparts[0].content_range, Some(ContentRange::Bytes { start: 10, end: 14, complete_len: Some(100) }));
+
+            let dup_range = b"--rb\r\nContent-Range: bytes 0-1/5\r\nContent-Range: bytes 2-3/5\r\n\r\nab\r\n--rb--\r\n";
+            let mut rr_bad = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(dup_range.as_slice()), b"rb", MultipartConfig::new()).unwrap();
+            assert!(matches!(rr_bad.next_field(), Err(MultipartReadError::Multipart(MultipartError::InvalidRange))));
+        }
     }
 }
