@@ -140,46 +140,23 @@ pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_pe
     if out.is_unbounded() {
         out.reserve(raw.len());
     }
-    let (mut written, mut buf, mut w) = (0usize, [0u8; 64], 0usize);
+    let mut written = 0usize;
     if i > 0 {
-        if i <= buf.len() {
-            buf[..i].copy_from_slice(&raw[..i]);
-            w = i;
-        } else {
-            out.try_extend_from_slice(&raw[..i])?;
-            written = i;
-        }
+        out.try_extend_from_slice(&raw[..i])?;
+        written = i;
     }
     while i < raw.len() {
         if raw[i] == b'+' || raw[i] == b'%' {
-            if w == buf.len() {
-                out.try_extend_from_slice(&buf)?;
-                written += w;
-                w = 0;
-            }
-            buf[w] = decode_esc_byte(raw, &mut i, strict_percent)?;
-            w += 1;
+            let b = decode_esc_byte(raw, &mut i, strict_percent)?;
+            out.try_push(b)?;
+            written += 1;
         } else {
             let s = i;
             i = next_form_run(raw, i);
             let run = i - s;
-            if w + run <= buf.len() {
-                buf[w..w + run].copy_from_slice(&raw[s..i]);
-                w += run;
-            } else {
-                if w > 0 {
-                    out.try_extend_from_slice(&buf[..w])?;
-                    written += w;
-                    w = 0;
-                }
-                out.try_extend_from_slice(&raw[s..i])?;
-                written += run;
-            }
+            out.try_extend_from_slice(&raw[s..i])?;
+            written += run;
         }
-    }
-    if w > 0 {
-        out.try_extend_from_slice(&buf[..w])?;
-        written += w;
     }
     Ok(written)
 }
@@ -570,22 +547,9 @@ fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], f
     if first == raw.len() {
         return out.try_extend_from_slice(raw).map_err(FE::from);
     }
-    let (mut i, mut utf8_ok, mut buf, mut w) = (first, !CHECK || !require_utf8, [0u8; 64], 0usize);
+    let (mut i, mut utf8_ok) = (first, !CHECK || !require_utf8);
     if first > 0 {
-        if first <= buf.len() {
-            buf[..first].copy_from_slice(&raw[..first]);
-            w = first;
-        } else {
-            out.try_extend_from_slice(&raw[..first])?;
-        }
-    }
-    macro_rules! flush {
-        () => {
-            if w > 0 {
-                out.try_extend_from_slice(&buf[..w])?;
-                w = 0;
-            }
-        };
+        out.try_extend_from_slice(&raw[..first])?;
     }
     while i < raw.len() {
         let b = raw[i];
@@ -602,31 +566,17 @@ fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], f
                 utf8_ok = true;
             }
         }
-        if w + 3 > buf.len() {
-            flush!();
-        }
         if b == b' ' {
-            buf[w] = b'+';
-            w += 1;
+            out.try_push(b'+')?;
         } else {
-            (buf[w], buf[w + 1], buf[w + 2]) = (b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0xF) as usize]);
-            w += 3;
+            out.try_extend_from_slice(&[b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0xF) as usize]])?;
         }
         i += 1;
         if i < raw.len() && is_form_safe(raw[i]) {
             let run = 1 + find_form_unsafe(&raw[i + 1..]);
-            if w + run <= buf.len() {
-                buf[w..w + run].copy_from_slice(&raw[i..i + run]);
-                w += run;
-            } else {
-                flush!();
-                out.try_extend_from_slice(&raw[i..i + run])?;
-            }
+            out.try_extend_from_slice(&raw[i..i + run])?;
             i += run;
         }
-    }
-    if w > 0 {
-        out.try_extend_from_slice(&buf[..w])?;
     }
     Ok(())
 }
@@ -921,11 +871,13 @@ impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
     #[doc = "Encodes and writes an iterator of `(name, value)` pairs, returning total wire bytes written."]
     #[inline]
     pub fn fields<'a>(&mut self, iter: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<usize, FormWriteError> {
-        let mut total = 0usize;
-        for (n, v) in iter {
-            total = total.saturating_add(self.field(n, v)?);
-        }
-        Ok(total)
+        crate::io::run_flush_sink(&mut self.writer, |s| {
+            let mut total = 0usize;
+            for (n, v) in iter {
+                total = total.saturating_add(self.encoder.field(n, v, s)?);
+            }
+            Ok::<usize, FE>(total)
+        })
     }
     #[doc = "Flushes the underlying writer."]
     #[inline]

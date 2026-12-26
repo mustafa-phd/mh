@@ -3380,6 +3380,27 @@ impl ChunkedPullCore {
         }
     }
 }
+#[inline]
+fn te_list_line_fast(value: &[u8]) -> Option<bool> {
+    if value.is_empty() {
+        return None;
+    }
+    let (mut cnt, mut last_chunked) = (0usize, false);
+    for p in value.split(|&b| b == b',') {
+        let t = trim_ows(p);
+        if t.is_empty() || !t.iter().all(|&b| marbhttp_header_secure::TE_TOKEN_CHARS[b as usize]) {
+            return None;
+        }
+        last_chunked = t.len() == 7 && t.eq_ignore_ascii_case(b"chunked");
+        if last_chunked {
+            cnt += 1;
+            if cnt > 1 {
+                return None;
+            }
+        }
+    }
+    (cnt == 0 || last_chunked).then_some(last_chunked)
+}
 const FA_CLOSE: u16 = 1 << 0;
 const FA_KEEP_ALIVE: u16 = 1 << 1;
 const FA_EXP_100: u16 = 1 << 2;
@@ -3448,7 +3469,7 @@ impl FramingAccum {
                 }
                 bail_if!(version == 0 || (self.flags & FA_CHUNK) != 0, BE::FramingConflict);
                 self.flags |= FA_TE;
-                if marbhttp_header_secure::_swar::te_list_line(vb).ok_or(BE::FramingConflict)? {
+                if te_list_line_fast(vb).ok_or(BE::FramingConflict)? {
                     self.flags |= FA_CHUNK;
                 }
                 Ok(())
@@ -3881,6 +3902,14 @@ impl<P: BodyPolicy> BodyDecoder<P> {
     pub(crate) fn direct_read_limit(&self) -> usize {
         match self.core.state {
             PS::Fixed | PS::Data => usize::try_from(self.core.remaining).unwrap_or(usize::MAX),
+            _ => 0,
+        }
+    }
+    #[cfg(feature = "std")]
+    #[inline(always)]
+    pub(crate) fn direct_read_remaining_u64(&self) -> u64 {
+        match self.core.state {
+            PS::Fixed | PS::Data => self.core.remaining,
             _ => 0,
         }
     }

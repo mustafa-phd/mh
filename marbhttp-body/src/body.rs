@@ -973,10 +973,19 @@ where
     }
     #[doc = "Drives the inner [`Body`] to completion and returns the [`CollectedBody`] containing all payload bytes and trailers."]
     pub fn collect(mut self) -> Result<CollectedBody, B::Error> {
-        let mut out = CollectedBody { body: alloc::vec::Vec::with_capacity(self.inner.size_hint().lower.min(64 * 1024) as usize), trailers: alloc::vec::Vec::new() };
+        let mut out = CollectedBody { body: alloc::vec::Vec::new(), trailers: alloc::vec::Vec::new() };
         while let Some(frame) = self.inner.next_frame()? {
             match frame {
-                BodyFrame::Data(d) => out.body.extend_from_slice(d.as_ref()),
+                BodyFrame::Data(d) => {
+                    let bytes = d.as_ref();
+                    if !bytes.is_empty() {
+                        if out.body.is_empty() {
+                            let hint = (bytes.len() as u64).saturating_add(self.inner.size_hint().lower).min(64 * 1024) as usize;
+                            out.body.reserve(hint);
+                        }
+                        out.body.extend_from_slice(bytes);
+                    }
+                }
                 BodyFrame::Trailers(t) => t.extend_trailers(&mut out.trailers),
             }
         }

@@ -677,6 +677,93 @@ where
             Err(e) => Err(e),
         }
     }
+    fn read_close_delim_direct_into<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64, mut remaining: u64) -> Result<(), LimitedError<io::Error>> {
+        let dec_rem = self.decoder.direct_read_remaining_u64();
+        let cap = if CHECK { dec_rem.min(remaining) } else { dec_rem };
+        let base = dst.len();
+        let res = (&mut self.inner).take(cap).read_to_end(dst);
+        let got = dst.len() - base;
+        self.decoder.advance_direct(got);
+        if CHECK {
+            remaining -= got as u64;
+        }
+        res.map_err(LimitedError::Inner)?;
+        if (got as u64) == cap {
+            let mut probe = [0u8; 1];
+            let p = read_no_intr(&mut self.inner, &mut probe).map_err(LimitedError::Inner)?;
+            if p > 0 {
+                if self.decoder.direct_read_remaining_u64() == 0 {
+                    let _ = self.decoder.step_non_chunked(&probe[..1]).map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
+                }
+                if CHECK && remaining == 0 {
+                    return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
+                }
+            }
+        }
+        self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))
+    }
+    fn read_chunked_into<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64, mut remaining: u64) -> Result<(), LimitedError<io::Error>> {
+        loop {
+            while !self.buf.is_empty() {
+                let slice = self.buf.buffered();
+                match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))? {
+                    Step::Data { data, consumed } => {
+                        let n = data.len();
+                        if CHECK && (n as u64) > remaining {
+                            return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
+                        }
+                        dst.extend_from_slice(data);
+                        if CHECK {
+                            remaining -= n as u64;
+                        }
+                        self.buf.advance(consumed, true);
+                    }
+                    Step::End { consumed, .. } => {
+                        self.buf.advance(consumed, true);
+                        return Ok(());
+                    }
+                    Step::Incomplete { consumed } => {
+                        self.buf.advance(consumed, true);
+                        if !self.buf.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if self.buf.is_empty() {
+                let direct = self.decoder.direct_read_remaining_u64();
+                if direct > 0 {
+                    let cap = if CHECK { direct.min(remaining) } else { direct };
+                    let base = dst.len();
+                    let res = (&mut self.inner).take(cap).read_to_end(dst);
+                    let got = dst.len() - base;
+                    self.decoder.advance_direct(got);
+                    if CHECK {
+                        remaining -= got as u64;
+                    }
+                    res.map_err(LimitedError::Inner)?;
+                    if (got as u64) < cap {
+                        self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
+                        return Ok(());
+                    }
+                    if CHECK && cap < direct {
+                        let mut probe = [0u8; 1];
+                        let p = read_no_intr(&mut self.inner, &mut probe).map_err(LimitedError::Inner)?;
+                        if p == 0 {
+                            self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
+                            return Ok(());
+                        }
+                        return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
+                    }
+                    continue;
+                }
+            }
+            if !self.refill().map_err(LimitedError::Inner)? {
+                self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
+                return Ok(());
+            }
+        }
+    }
     fn read_into_bounded<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64) -> Result<(), LimitedError<io::Error>> {
         let mut remaining = max_bytes;
         macro_rules! push_chunk {
@@ -720,6 +807,31 @@ where
                 }
                 return self.read_cl_direct_into(dst).map_err(LimitedError::Inner);
             }
+        } else if self.decoder.needs_eof() {
+            while !self.buf.is_empty() {
+                let slice = self.buf.buffered();
+                match self.decoder.step_non_chunked(slice).map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))? {
+                    Step::Data { data, consumed } => {
+                        push_chunk!(data);
+                        self.buf.advance(consumed, true);
+                    }
+                    Step::End { consumed, .. } => {
+                        self.buf.advance(consumed, true);
+                        return Ok(());
+                    }
+                    Step::Incomplete { consumed } => {
+                        self.buf.advance(consumed, true);
+                        if consumed == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if self.buf.is_empty() {
+                return self.read_close_delim_direct_into::<CHECK>(dst, max_bytes, remaining);
+            }
+        } else if self.decoder.is_chunked_kind() {
+            return self.read_chunked_into::<CHECK>(dst, max_bytes, remaining);
         }
         loop {
             let n = {
@@ -739,7 +851,7 @@ where
         if hint.lower > max_bytes {
             return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
         }
-        let mut out = CollectedBody { body: std::vec::Vec::with_capacity(hint.lower.min(max_bytes).min(64 * 1024) as usize), trailers: std::vec::Vec::new() };
+        let mut out = CollectedBody { body: std::vec::Vec::new(), trailers: std::vec::Vec::new() };
         self.read_into_bounded::<true>(&mut out.body, max_bytes)?;
         if !self.trailers.is_empty() {
             out.trailers = self.take_trailers();
@@ -792,10 +904,7 @@ where
         Ok(written)
     }
     fn read_to_end(&mut self, buf: &mut std::vec::Vec<u8>) -> io::Result<usize> {
-        let (start, hint) = (buf.len(), self.size_hint().lower.min(64 * 1024) as usize);
-        if hint > 0 {
-            buf.reserve(hint);
-        }
+        let start = buf.len();
         match self.read_into_bounded::<false>(buf, u64::MAX) {
             Ok(()) | Err(LimitedError::LimitExceeded(_)) => Ok(buf.len() - start),
             Err(LimitedError::Inner(e)) => Err(e),
@@ -1002,18 +1111,19 @@ pub struct ReadBody<R, const BUF: usize = 8192> {
     inner: R,
     remaining: Option<u64>,
     scratch: std::vec::Vec<u8>,
+    next_want: usize,
     eof: bool,
 }
 impl<R, const BUF: usize> ReadBody<R, BUF> {
     #[doc = "Wraps `inner` into a streaming [`Body`] with unbounded [`SizeHint`]."]
     #[inline(always)]
     pub const fn new(inner: R) -> Self {
-        Self { inner, remaining: None, scratch: std::vec::Vec::new(), eof: false }
+        Self { inner, remaining: None, scratch: std::vec::Vec::new(), next_want: 0, eof: false }
     }
     #[doc = "Wraps `inner` into a streaming [`Body`] enforcing an exact `len`-byte payload with an exact [`SizeHint`] (returning an error on premature EOF or excess trailing bytes)."]
     #[inline(always)]
     pub const fn with_exact_len(inner: R, len: u64) -> Self {
-        Self { inner, remaining: Some(len), scratch: std::vec::Vec::new(), eof: false }
+        Self { inner, remaining: Some(len), scratch: std::vec::Vec::new(), next_want: 0, eof: false }
     }
     #[doc = "Returns a shared reference to the underlying reader."]
     #[inline(always)]
@@ -1049,19 +1159,23 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
             Some(rem) => rem.min(BUF.max(1) as u64) as usize,
             None => BUF.max(1),
         };
-        let want = if self.scratch.is_empty() {
-            if self.remaining.is_some() {
-                max_read
-            } else {
-                max_read.min(512)
-            }
+        let want = if self.remaining.is_some() {
+            max_read
+        } else if self.next_want == 0 {
+            max_read.min(512)
         } else {
-            self.scratch.len().min(max_read)
+            self.next_want.min(max_read)
         };
-        if self.scratch.len() < want {
-            self.scratch.resize(want, 0);
-        }
-        let n = read_no_intr(&mut self.inner, &mut self.scratch[..want])?;
+        let mut buf = if !self.scratch.is_empty() {
+            let mut b = core::mem::take(&mut self.scratch);
+            if b.len() < want {
+                b.resize(want, 0);
+            }
+            b
+        } else {
+            alloc::vec![0u8; want]
+        };
+        let n = read_no_intr(&mut self.inner, &mut buf[..want])?;
         if n == 0 {
             self.eof = true;
             if let Some(rem) = self.remaining {
@@ -1074,15 +1188,16 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
         }
         if let Some(rem) = &mut self.remaining {
             *rem = rem.saturating_sub(n as u64);
-            if *rem == 0 && n == self.scratch.len() {
-                return Ok(Some(BodyFrame::Data(core::mem::take(&mut self.scratch))));
-            }
         } else if n == want && want < max_read {
-            let out = self.scratch[..n].to_vec();
-            self.scratch.resize(want.saturating_mul(4).min(max_read), 0);
-            return Ok(Some(BodyFrame::Data(out)));
+            self.next_want = want.saturating_mul(4).min(max_read);
         }
-        Ok(Some(BodyFrame::Data(self.scratch[..n].to_vec())))
+        if n >= want / 2 || self.remaining == Some(0) {
+            buf.truncate(n);
+            return Ok(Some(BodyFrame::Data(buf)));
+        }
+        let out = buf[..n].to_vec();
+        self.scratch = buf;
+        Ok(Some(BodyFrame::Data(out)))
     }
     #[inline(always)]
     fn is_end_stream(&self) -> bool {
@@ -1192,15 +1307,16 @@ where
         Ok(n)
     }
     fn read_to_end(&mut self, buf: &mut std::vec::Vec<u8>) -> io::Result<usize> {
-        let (start, buffered) = (buf.len(), self.chunk.as_ref().map_or(0, |d| d.as_ref().len().saturating_sub(self.pos)));
-        let hint = (buffered as u64).saturating_add(self.inner.size_hint().lower).min(1024 * 1024) as usize;
-        if hint > 0 {
-            buf.reserve(hint);
-        }
+        let start = buf.len();
+        let mut reserved = false;
         if let Some(chunk) = self.chunk.take() {
             let s = chunk.as_ref();
             if self.pos < s.len() {
-                buf.extend_from_slice(&s[self.pos..]);
+                let rem = &s[self.pos..];
+                let hint = (rem.len() as u64).saturating_add(self.inner.size_hint().lower).min(64 * 1024) as usize;
+                buf.reserve(hint);
+                reserved = true;
+                buf.extend_from_slice(rem);
             }
             self.pos = 0;
         }
@@ -1209,6 +1325,11 @@ where
                 Some(BodyFrame::Data(d)) => {
                     let s = d.as_ref();
                     if !s.is_empty() {
+                        if !reserved {
+                            let hint = (s.len() as u64).saturating_add(self.inner.size_hint().lower).min(64 * 1024) as usize;
+                            buf.reserve(hint);
+                            reserved = true;
+                        }
                         buf.extend_from_slice(s);
                     }
                 }

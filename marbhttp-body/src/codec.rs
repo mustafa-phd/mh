@@ -1657,14 +1657,819 @@ mod inflate {
 #[cfg(feature = "alloc")]
 pub use inflate::{CodecBody, DeflateDecoder, GzipDecoder, ZlibDecoder};
 
+#[cfg(feature = "alloc")]
+mod deflate {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::{adler32_update, crc32_update, CodecError as CE, CodecProgress, StreamCodec};
+
+    const WIN_SIZE: usize = 32768;
+    const WIN_MASK: usize = WIN_SIZE - 1;
+    const MAX_MATCH: usize = 258;
+    const MIN_MATCH: usize = 3;
+    const SLIDE_TRIGGER: usize = 65535 - MAX_MATCH;
+    const HASH_BITS: usize = 12;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    const HASH_MASK: usize = HASH_SIZE - 1;
+    const MAX_STORED_BLOCK: usize = 65535;
+
+    const LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    const LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+    #[inline(always)]
+    const fn bit_rev_u16(mut v: u16, bits: u8) -> u16 {
+        let mut r = 0u16;
+        let mut i = 0u8;
+        while i < bits {
+            r = (r << 1) | (v & 1);
+            v >>= 1;
+            i += 1;
+        }
+        r
+    }
+
+    const FIXED_LITLEN: ([u16; 286], [u8; 286]) = {
+        let mut codes = [0u16; 286];
+        let mut lens = [0u8; 286];
+        let mut sym = 0usize;
+        while sym < 286 {
+            let (raw, len) = if sym <= 143 {
+                ((0x30 + sym) as u16, 8u8)
+            } else if sym <= 255 {
+                ((0x190 + (sym - 144)) as u16, 9u8)
+            } else if sym <= 279 {
+                ((sym - 256) as u16, 7u8)
+            } else {
+                ((0xC0 + (sym - 280)) as u16, 8u8)
+            };
+            codes[sym] = bit_rev_u16(raw, len);
+            lens[sym] = len;
+            sym += 1;
+        }
+        (codes, lens)
+    };
+
+    const FIXED_DIST: [u8; 30] = {
+        let mut codes = [0u8; 30];
+        let mut sym = 0usize;
+        while sym < 30 {
+            codes[sym] = bit_rev_u16(sym as u16, 5) as u8;
+            sym += 1;
+        }
+        codes
+    };
+
+    const LEN_CODE_TABLE: [u8; 259] = {
+        let mut t = [0u8; 259];
+        let mut idx = 0usize;
+        while idx < 29 {
+            let base = LEN_BASE[idx] as usize;
+            let end = if idx == 28 { 259 } else { LEN_BASE[idx + 1] as usize };
+            let mut l = base;
+            while l < end {
+                t[l] = idx as u8;
+                l += 1;
+            }
+            idx += 1;
+        }
+        t
+    };
+
+    #[inline(always)]
+    fn dist_code_index(dist: usize) -> usize {
+        if dist <= 4 {
+            return dist - 1;
+        }
+        let d = dist - 1;
+        let msb = (usize::BITS - 1 - d.leading_zeros()) as usize;
+        let slot = (msb - 1) * 2 + ((d >> (msb - 1)) & 1);
+        slot + 2
+    }
+
+    #[inline(always)]
+    fn hash3(b0: u8, b1: u8, b2: u8) -> usize {
+        let v = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        ((v.wrapping_mul(0x1E35_A7BD)) >> (32 - HASH_BITS)) as usize & HASH_MASK
+    }
+
+    /// Compression level for [`DeflateEncoder`], [`ZlibEncoder`], and [`GzipEncoder`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum CompressionLevel {
+        /// No compression (RFC 1951 stored blocks, fastest possible framing).
+        None,
+        /// Fast LZ77 + fixed Huffman compression with shallow hash-chain search.
+        Fast,
+        /// Balanced LZ77 + fixed Huffman compression (default).
+        #[default]
+        Default,
+    }
+
+    impl CompressionLevel {
+        #[inline(always)]
+        const fn max_chain(self) -> usize {
+            match self {
+                Self::None => 0,
+                Self::Fast => 4,
+                Self::Default => 16,
+            }
+        }
+
+        #[inline(always)]
+        const fn nice_match(self) -> usize {
+            match self {
+                Self::None => 0,
+                Self::Fast => 32,
+                Self::Default => 128,
+            }
+        }
+
+        #[inline(always)]
+        const fn zlib_flg(self) -> u8 {
+            match self {
+                Self::None => 0x01,
+                Self::Fast => 0x5E,
+                Self::Default => 0x9C,
+            }
+        }
+
+        #[inline(always)]
+        const fn gzip_xfl(self) -> u8 {
+            match self {
+                Self::Fast => 4,
+                Self::None | Self::Default => 0,
+            }
+        }
+    }
+
+    /// Pure-Rust, zero-dependency streaming RFC 1951 raw DEFLATE encoder implementing [`StreamCodec`].
+    #[derive(Clone, Debug)]
+    pub struct DeflateEncoder {
+        level: CompressionLevel,
+        win: Vec<u8>,
+        pos: usize,
+        end: usize,
+        head: Vec<u16>,
+        prev: Vec<u16>,
+        out_buf: Vec<u8>,
+        out_pos: usize,
+        bit_buf: u64,
+        bit_len: u8,
+        block_open: bool,
+        block_is_final: bool,
+        finished_encoding: bool,
+        done: bool,
+    }
+
+    impl Default for DeflateEncoder {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl DeflateEncoder {
+        /// Creates a new streaming raw DEFLATE encoder using [`CompressionLevel::Default`].
+        #[inline]
+        pub fn new() -> Self {
+            Self::with_level(CompressionLevel::Default)
+        }
+
+        /// Creates a new streaming raw DEFLATE encoder with the given [`CompressionLevel`].
+        #[inline]
+        pub fn with_level(level: CompressionLevel) -> Self {
+            Self {
+                level,
+                win: Vec::new(),
+                pos: 0,
+                end: 0,
+                head: Vec::new(),
+                prev: Vec::new(),
+                out_buf: Vec::new(),
+                out_pos: 0,
+                bit_buf: 0,
+                bit_len: 0,
+                block_open: false,
+                block_is_final: false,
+                finished_encoding: false,
+                done: false,
+            }
+        }
+
+        /// Returns the configured [`CompressionLevel`].
+        #[inline(always)]
+        pub const fn level(&self) -> CompressionLevel {
+            self.level
+        }
+
+        #[inline(always)]
+        fn ensure_lz77_tables(&mut self) {
+            if self.win.is_empty() {
+                self.win = vec![0u8; 2 * WIN_SIZE];
+                self.head = vec![0u16; HASH_SIZE];
+                self.prev = vec![0u16; WIN_SIZE];
+            }
+        }
+
+        #[inline(always)]
+        fn put_bits(&mut self, bits: u32, nbits: u8) {
+            self.bit_buf |= u64::from(bits) << self.bit_len;
+            self.bit_len += nbits;
+            while self.bit_len >= 8 {
+                self.out_buf.push(self.bit_buf as u8);
+                self.bit_buf >>= 8;
+                self.bit_len -= 8;
+            }
+        }
+
+        #[inline(always)]
+        fn flush_bits(&mut self) {
+            if self.bit_len > 0 {
+                self.out_buf.push(self.bit_buf as u8);
+                self.bit_buf = 0;
+                self.bit_len = 0;
+            }
+        }
+
+        #[inline(always)]
+        fn emit_litlen(&mut self, sym: usize) {
+            self.put_bits(u32::from(FIXED_LITLEN.0[sym]), FIXED_LITLEN.1[sym]);
+        }
+
+        #[inline(always)]
+        fn emit_match(&mut self, len: usize, dist: usize) {
+            let lidx = usize::from(LEN_CODE_TABLE[len]);
+            self.emit_litlen(257 + lidx);
+            let lextra = LEN_EXTRA[lidx];
+            if lextra > 0 {
+                self.put_bits((len - usize::from(LEN_BASE[lidx])) as u32, lextra);
+            }
+            let didx = dist_code_index(dist);
+            self.put_bits(u32::from(FIXED_DIST[didx]), 5);
+            let dextra = DIST_EXTRA[didx];
+            if dextra > 0 {
+                self.put_bits((dist - usize::from(DIST_BASE[didx])) as u32, dextra);
+            }
+        }
+
+        #[inline]
+        fn drain_out(&mut self, output: &mut [u8]) -> usize {
+            let avail = self.out_buf.len() - self.out_pos;
+            if avail == 0 || output.is_empty() {
+                return 0;
+            }
+            let n = avail.min(output.len());
+            output[..n].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + n]);
+            self.out_pos += n;
+            if self.out_pos == self.out_buf.len() {
+                self.out_buf.clear();
+                self.out_pos = 0;
+            }
+            n
+        }
+
+        fn emit_stored_block(&mut self, is_final: bool) {
+            let len = self.win.len();
+            let header = if is_final { 0x01u8 } else { 0x00u8 };
+            self.out_buf.reserve(5 + len);
+            self.out_buf.push(header);
+            let len16 = len as u16;
+            self.out_buf.extend_from_slice(&len16.to_le_bytes());
+            self.out_buf.extend_from_slice(&(!len16).to_le_bytes());
+            self.out_buf.extend_from_slice(&self.win);
+            self.win.clear();
+        }
+
+        fn slide_window(&mut self) {
+            self.win.copy_within(WIN_SIZE..self.end, 0);
+            self.pos -= WIN_SIZE;
+            self.end -= WIN_SIZE;
+            for h in &mut self.head {
+                *h = h.saturating_sub(WIN_SIZE as u16);
+            }
+            for p in &mut self.prev {
+                *p = p.saturating_sub(WIN_SIZE as u16);
+            }
+        }
+
+        #[inline(always)]
+        fn insert_hash(&mut self, idx: usize) -> usize {
+            let h = hash3(self.win[idx], self.win[idx + 1], self.win[idx + 2]);
+            let prev_entry = usize::from(self.head[h]);
+            self.prev[idx & WIN_MASK] = self.head[h];
+            self.head[h] = (idx + 1) as u16;
+            prev_entry
+        }
+
+        fn encode_lz77(&mut self, is_eof: bool, out_limit: usize) {
+            if !self.block_open {
+                if self.end == 0 && !is_eof {
+                    return;
+                }
+                self.block_open = true;
+                self.block_is_final = is_eof;
+                let header = if is_eof { 0b011u32 } else { 0b010u32 };
+                self.put_bits(header, 3);
+            }
+
+            let max_chain = self.level.max_chain();
+            let nice_match = self.level.nice_match();
+            let min_lookahead = if is_eof { 1 } else { MAX_MATCH };
+
+            while self.end - self.pos >= min_lookahead && self.out_buf.len() < out_limit {
+                if self.pos >= SLIDE_TRIGGER {
+                    self.slide_window();
+                }
+                let avail = self.end - self.pos;
+                let mut best_len = 0usize;
+                let mut best_dist = 0usize;
+
+                if avail >= MIN_MATCH {
+                    let mut cand = self.insert_hash(self.pos);
+                    let max_len = avail.min(MAX_MATCH);
+                    let min_pos = self.pos.saturating_sub(WIN_SIZE);
+                    let mut steps = max_chain;
+                    let b0 = self.win[self.pos];
+                    let b1 = self.win[self.pos + 1];
+                    let b2 = self.win[self.pos + 2];
+
+                    while cand > 0 && steps > 0 {
+                        let cpos = cand - 1;
+                        if cpos < min_pos || cpos >= self.pos {
+                            break;
+                        }
+                        if self.win[cpos] == b0 && self.win[cpos + 1] == b1 && self.win[cpos + 2] == b2 {
+                            let mut mlen = 3usize;
+                            while mlen < max_len && self.win[cpos + mlen] == self.win[self.pos + mlen] {
+                                mlen += 1;
+                            }
+                            if mlen > best_len {
+                                best_len = mlen;
+                                best_dist = self.pos - cpos;
+                                if best_len >= nice_match || best_len == max_len {
+                                    break;
+                                }
+                            }
+                        }
+                        cand = usize::from(self.prev[cpos & WIN_MASK]);
+                        steps -= 1;
+                    }
+                }
+
+                if best_len >= MIN_MATCH {
+                    self.emit_match(best_len, best_dist);
+                    let limit = (self.pos + best_len).min(self.end.saturating_sub(2));
+                    let mut p = self.pos + 1;
+                    while p < limit {
+                        let _ = self.insert_hash(p);
+                        p += 1;
+                    }
+                    self.pos += best_len;
+                } else {
+                    let lit = usize::from(self.win[self.pos]);
+                    self.emit_litlen(lit);
+                    self.pos += 1;
+                }
+            }
+
+            if is_eof && self.pos == self.end && !self.finished_encoding {
+                self.emit_litlen(256);
+                if !self.block_is_final {
+                    self.put_bits(0b011, 3);
+                    self.emit_litlen(256);
+                }
+                self.flush_bits();
+                self.finished_encoding = true;
+            }
+        }
+    }
+
+    impl StreamCodec for DeflateEncoder {
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            if self.done {
+                if !input.is_empty() {
+                    return Err(CE::AlreadyFinished);
+                }
+                return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+            }
+
+            let mut out_pos = self.drain_out(output);
+            if self.out_pos < self.out_buf.len() {
+                return Ok(CodecProgress { consumed: 0, produced: out_pos, finished: false });
+            }
+            if self.finished_encoding {
+                self.done = true;
+                return Ok(CodecProgress { consumed: 0, produced: out_pos, finished: true });
+            }
+
+            let mut in_pos = 0usize;
+            if self.level == CompressionLevel::None {
+                while in_pos < input.len() {
+                    let space = MAX_STORED_BLOCK - self.win.len();
+                    let take = space.min(input.len() - in_pos);
+                    self.win.extend_from_slice(&input[in_pos..in_pos + take]);
+                    in_pos += take;
+                    if self.win.len() == MAX_STORED_BLOCK {
+                        let final_now = is_eof && in_pos == input.len();
+                        self.emit_stored_block(final_now);
+                        if final_now {
+                            self.finished_encoding = true;
+                        }
+                        out_pos += self.drain_out(&mut output[out_pos..]);
+                        if self.out_pos < self.out_buf.len() {
+                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                        }
+                    }
+                }
+                if is_eof && !self.finished_encoding {
+                    self.emit_stored_block(true);
+                    self.finished_encoding = true;
+                    out_pos += self.drain_out(&mut output[out_pos..]);
+                }
+                if self.finished_encoding && self.out_buf.is_empty() {
+                    self.done = true;
+                }
+                return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: self.done });
+            }
+
+            self.ensure_lz77_tables();
+            let out_limit = output.len().max(4096);
+            loop {
+                if self.pos >= SLIDE_TRIGGER {
+                    self.slide_window();
+                }
+                let space = self.win.len() - self.end;
+                let take = space.min(input.len() - in_pos);
+                if take > 0 {
+                    self.win[self.end..self.end + take].copy_from_slice(&input[in_pos..in_pos + take]);
+                    self.end += take;
+                    in_pos += take;
+                }
+                let at_eof = is_eof && in_pos == input.len();
+                self.encode_lz77(at_eof, out_limit);
+                out_pos += self.drain_out(&mut output[out_pos..]);
+                if self.out_pos < self.out_buf.len() || out_pos == output.len() {
+                    break;
+                }
+                if self.finished_encoding {
+                    self.done = true;
+                    break;
+                }
+                if in_pos == input.len() {
+                    break;
+                }
+            }
+            if self.finished_encoding && self.out_buf.is_empty() {
+                self.done = true;
+            }
+            Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: self.done })
+        }
+
+        #[inline(always)]
+        fn is_finished(&self) -> bool {
+            self.done
+        }
+
+        fn reset(&mut self) {
+            if self.level == CompressionLevel::None {
+                self.win.clear();
+            } else if !self.head.is_empty() {
+                self.head.fill(0);
+                self.prev.fill(0);
+            }
+            self.pos = 0;
+            self.end = 0;
+            self.out_buf.clear();
+            self.out_pos = 0;
+            self.bit_buf = 0;
+            self.bit_len = 0;
+            self.block_open = false;
+            self.block_is_final = false;
+            self.finished_encoding = false;
+            self.done = false;
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WrapperEncState {
+        Header,
+        Body,
+        Trailer,
+        Done,
+    }
+
+    #[inline(always)]
+    fn emit_fixed(bytes: &[u8], pos: &mut u8, output: &mut [u8], out_pos: &mut usize) -> bool {
+        let p = usize::from(*pos);
+        let rem = bytes.len() - p;
+        let take = rem.min(output.len() - *out_pos);
+        output[*out_pos..*out_pos + take].copy_from_slice(&bytes[p..p + take]);
+        *out_pos += take;
+        *pos += take as u8;
+        usize::from(*pos) == bytes.len()
+    }
+
+    /// Pure-Rust, zero-dependency streaming RFC 1950 zlib encoder implementing [`StreamCodec`].
+    #[derive(Clone, Debug)]
+    pub struct ZlibEncoder {
+        state: WrapperEncState,
+        deflate: DeflateEncoder,
+        adler: u32,
+        buf_pos: u8,
+    }
+
+    impl Default for ZlibEncoder {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl ZlibEncoder {
+        /// Creates a new streaming RFC 1950 zlib encoder using [`CompressionLevel::Default`].
+        #[inline]
+        pub fn new() -> Self {
+            Self::with_level(CompressionLevel::Default)
+        }
+
+        /// Creates a new streaming RFC 1950 zlib encoder with the given [`CompressionLevel`].
+        #[inline]
+        pub fn with_level(level: CompressionLevel) -> Self {
+            Self { state: WrapperEncState::Header, deflate: DeflateEncoder::with_level(level), adler: 1, buf_pos: 0 }
+        }
+
+        /// Returns the configured [`CompressionLevel`].
+        #[inline(always)]
+        pub const fn level(&self) -> CompressionLevel {
+            self.deflate.level()
+        }
+    }
+
+    impl StreamCodec for ZlibEncoder {
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            if self.state == WrapperEncState::Done {
+                if !input.is_empty() {
+                    return Err(CE::AlreadyFinished);
+                }
+                return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+            }
+            let (mut in_pos, mut out_pos) = (0usize, 0usize);
+            loop {
+                match self.state {
+                    WrapperEncState::Header => {
+                        let hdr = [0x78u8, self.deflate.level().zlib_flg()];
+                        if !emit_fixed(&hdr, &mut self.buf_pos, output, &mut out_pos) {
+                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                        }
+                        self.buf_pos = 0;
+                        self.state = WrapperEncState::Body;
+                    }
+                    WrapperEncState::Body => {
+                        let p = self.deflate.process(&input[in_pos..], &mut output[out_pos..], is_eof)?;
+                        if p.consumed > 0 {
+                            self.adler = adler32_update(self.adler, &input[in_pos..in_pos + p.consumed]);
+                            in_pos += p.consumed;
+                        }
+                        out_pos += p.produced;
+                        if p.finished {
+                            self.buf_pos = 0;
+                            self.state = WrapperEncState::Trailer;
+                        } else {
+                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                        }
+                    }
+                    WrapperEncState::Trailer => {
+                        let trl = self.adler.to_be_bytes();
+                        if !emit_fixed(&trl, &mut self.buf_pos, output, &mut out_pos) {
+                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                        }
+                        self.state = WrapperEncState::Done;
+                        return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
+                    }
+                    WrapperEncState::Done => {
+                        return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
+                    }
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn is_finished(&self) -> bool {
+            self.state == WrapperEncState::Done
+        }
+
+        fn reset(&mut self) {
+            self.state = WrapperEncState::Header;
+            self.deflate.reset();
+            self.adler = 1;
+            self.buf_pos = 0;
+        }
+    }
+
+    /// Pure-Rust, zero-dependency streaming RFC 1952 gzip encoder implementing [`StreamCodec`].
+    #[derive(Clone, Debug)]
+    pub struct GzipEncoder {
+        state: WrapperEncState,
+        deflate: DeflateEncoder,
+        crc: u32,
+        isize_mod: u32,
+        buf_pos: u8,
+    }
+
+    impl Default for GzipEncoder {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl GzipEncoder {
+        /// Creates a new streaming RFC 1952 gzip encoder using [`CompressionLevel::Default`].
+        #[inline]
+        pub fn new() -> Self {
+            Self::with_level(CompressionLevel::Default)
+        }
+
+        /// Creates a new streaming RFC 1952 gzip encoder with the given [`CompressionLevel`].
+        #[inline]
+        pub fn with_level(level: CompressionLevel) -> Self {
+            Self { state: WrapperEncState::Header, deflate: DeflateEncoder::with_level(level), crc: 0, isize_mod: 0, buf_pos: 0 }
+        }
+
+        /// Returns the configured [`CompressionLevel`].
+        #[inline(always)]
+        pub const fn level(&self) -> CompressionLevel {
+            self.deflate.level()
+        }
+    }
+
+    impl StreamCodec for GzipEncoder {
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            if self.state == WrapperEncState::Done {
+                if !input.is_empty() {
+                    return Err(CE::AlreadyFinished);
+                }
+                return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+            }
+            let (mut in_pos, mut out_pos) = (0usize, 0usize);
+            loop {
+                match self.state {
+                    WrapperEncState::Header => {
+                        let hdr = [0x1Fu8, 0x8B, 8, 0, 0, 0, 0, 0, self.deflate.level().gzip_xfl(), 255];
+                        if !emit_fixed(&hdr, &mut self.buf_pos, output, &mut out_pos) {
+                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                        }
+                        self.buf_pos = 0;
+                        self.state = WrapperEncState::Body;
+                    }
+                    WrapperEncState::Body => {
+                        let p = self.deflate.process(&input[in_pos..], &mut output[out_pos..], is_eof)?;
+                        if p.consumed > 0 {
+                            self.crc = crc32_update(self.crc, &input[in_pos..in_pos + p.consumed]);
+                            self.isize_mod = self.isize_mod.wrapping_add(p.consumed as u32);
+                            in_pos += p.consumed;
+                        }
+                        out_pos += p.produced;
+                        if p.finished {
+                            self.buf_pos = 0;
+                            self.state = WrapperEncState::Trailer;
+                        } else {
+                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                        }
+                    }
+                    WrapperEncState::Trailer => {
+                        let crc = self.crc.to_le_bytes();
+                        let len = self.isize_mod.to_le_bytes();
+                        let trl = [crc[0], crc[1], crc[2], crc[3], len[0], len[1], len[2], len[3]];
+                        if !emit_fixed(&trl, &mut self.buf_pos, output, &mut out_pos) {
+                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                        }
+                        self.state = WrapperEncState::Done;
+                        return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
+                    }
+                    WrapperEncState::Done => {
+                        return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
+                    }
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn is_finished(&self) -> bool {
+            self.state == WrapperEncState::Done
+        }
+
+        fn reset(&mut self) {
+            self.state = WrapperEncState::Header;
+            self.deflate.reset();
+            self.crc = 0;
+            self.isize_mod = 0;
+            self.buf_pos = 0;
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+pub use deflate::{CompressionLevel, DeflateEncoder, GzipEncoder, ZlibEncoder};
+
 #[cfg(feature = "std")]
 mod std_io {
-    use std::io::{self, ErrorKind, Read};
+    use std::io::{self, ErrorKind, Read, Write};
 
     use super::{CodecError, StreamCodec};
     use crate::io::SpillBuf;
 
     const MAX_STALLED_INPUT_BYTES: usize = 64 * 1024;
+
+    /// Streaming [`std::io::Write`] adapter applying any [`StreamCodec`] (such as [`crate::codec::GzipEncoder`]) to an underlying writer.
+    #[derive(Debug)]
+    pub struct CodecWriter<W, C, const BUF: usize = 8192> {
+        writer: W,
+        codec: C,
+        out: alloc::vec::Vec<u8>,
+    }
+
+    impl<W, C, const BUF: usize> CodecWriter<W, C, BUF> {
+        /// Wraps `writer` and `codec` into a streaming [`std::io::Write`] adapter (lazily allocates its output buffer on first write).
+        #[inline(always)]
+        pub const fn new(writer: W, codec: C) -> Self {
+            Self { writer, codec, out: alloc::vec::Vec::new() }
+        }
+
+        /// Returns a shared reference to the underlying codec.
+        #[inline(always)]
+        pub const fn codec(&self) -> &C {
+            &self.codec
+        }
+
+        /// Returns a mutable reference to the underlying codec.
+        #[inline(always)]
+        pub const fn codec_mut(&mut self) -> &mut C {
+            &mut self.codec
+        }
+
+        /// Consumes this writer and returns the underlying `W` without finalizing the codec stream.
+        #[inline]
+        pub fn into_inner(self) -> W {
+            self.writer
+        }
+    }
+
+    impl<W: Write, C: StreamCodec, const BUF: usize> CodecWriter<W, C, BUF> {
+        #[inline(always)]
+        fn ensure_out(&mut self) {
+            let cap = BUF.max(64);
+            if self.out.len() != cap {
+                self.out.resize(cap, 0);
+            }
+        }
+
+        /// Finalizes the codec stream (flushing all pending compressed/decoded bytes and trailers), flushes the underlying writer, and returns `W`.
+        pub fn finish(mut self) -> io::Result<W> {
+            self.ensure_out();
+            loop {
+                let p = self.codec.process(&[], &mut self.out, true).map_err(|e: CodecError| io::Error::new(ErrorKind::InvalidData, e))?;
+                if p.produced > 0 {
+                    self.writer.write_all(&self.out[..p.produced])?;
+                }
+                if p.finished {
+                    self.writer.flush()?;
+                    return Ok(self.writer);
+                }
+                if p.produced == 0 {
+                    return Err(io::Error::new(ErrorKind::UnexpectedEof, CodecError::UnexpectedEof));
+                }
+            }
+        }
+    }
+
+    impl<W: Write, C: StreamCodec, const BUF: usize> Write for CodecWriter<W, C, BUF> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            self.ensure_out();
+            loop {
+                let p = self.codec.process(buf, &mut self.out, false).map_err(|e: CodecError| io::Error::new(ErrorKind::InvalidData, e))?;
+                if p.produced > 0 {
+                    self.writer.write_all(&self.out[..p.produced])?;
+                }
+                if p.consumed > 0 {
+                    return Ok(p.consumed);
+                }
+                if p.produced == 0 {
+                    return Err(io::Error::new(ErrorKind::WriteZero, CodecError::AlreadyFinished));
+                }
+            }
+        }
+
+        #[inline]
+        fn flush(&mut self) -> io::Result<()> {
+            self.writer.flush()
+        }
+    }
 
     /// Streaming [`std::io::Read`] adapter applying any [`StreamCodec`] (such as `BoundedDecoder<GzipDecoder>`) to an underlying reader.
     #[derive(Debug)]
@@ -1772,4 +2577,4 @@ mod std_io {
 }
 
 #[cfg(feature = "std")]
-pub use std_io::CodecReader;
+pub use std_io::{CodecReader, CodecWriter};
