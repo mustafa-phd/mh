@@ -13,31 +13,15 @@ use crate::{
     tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS, TE_TOKEN_CHARS_STATIC,
 };
 
-doc_enum! {
-    /// Error returned when parsing, validating, or encoding a `Cookie` or `Set-Cookie` header fails RFC 6265 / RFC 6265bis checks.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum CookieError {
-        EmptyName => "Cookie name was empty.";
-        InvalidName => "Cookie name contained a byte outside RFC 9110 `tchar` (including CTLs, whitespace, `=`, `;`).";
-        InvalidValue => "Cookie value violated RFC 6265 §4.1.1 `cookie-value` syntax or contained control bytes.";
-        MissingEquals => "Cookie pair was missing the required `=` separator.";
-        InvalidAttribute => "A `Set-Cookie` attribute was malformed, empty, or contained control bytes.";
-        InsecurePrefix => "`Set-Cookie` `__Secure-` or `__Host-` prefix violated RFC 6265bis security invariants.";
-        SameSiteNoneWithoutSecure => "`Set-Cookie` `SameSite=None` requires the `Secure` attribute per RFC 6265bis.";
-        PartitionedWithoutSecure => "`Set-Cookie` `Partitioned` requires the `Secure` attribute per CHIPS.";
-        Overflow => "Destination [`ByteSink`] overflowed.";
-    }
-}
-doc_enum! {
-    /// Parsed `SameSite` attribute value from a `Set-Cookie` response header.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum SameSite {
-        Strict => "`SameSite=Strict`.";
-        Lax => "`SameSite=Lax`.";
-        None => "`SameSite=None`.";
-    }
-}
+doc_enum! { /// Error returned when parsing, validating, or encoding a `Cookie` or `Set-Cookie` header fails RFC 6265 / RFC 6265bis checks.
+#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CookieError {
+    EmptyName => "Cookie name was empty."; InvalidName => "Cookie name contained a byte outside RFC 9110 `tchar` (including CTLs, whitespace, `=`, `;`).";
+    InvalidValue => "Cookie value violated RFC 6265 §4.1.1 `cookie-value` syntax or contained control bytes."; MissingEquals => "Cookie pair was missing the required `=` separator.";
+    InvalidAttribute => "A `Set-Cookie` attribute was malformed, empty, or contained control bytes."; InsecurePrefix => "`Set-Cookie` `__Secure-` or `__Host-` prefix violated RFC 6265bis security invariants.";
+    SameSiteNoneWithoutSecure => "`Set-Cookie` `SameSite=None` requires the `Secure` attribute per RFC 6265bis."; PartitionedWithoutSecure => "`Set-Cookie` `Partitioned` requires the `Secure` attribute per CHIPS."; Overflow => "Destination [`ByteSink`] overflowed.";
+} }
+doc_enum! { /// Parsed `SameSite` attribute value from a `Set-Cookie` response header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SameSite { Strict => "`SameSite=Strict`."; Lax => "`SameSite=Lax`."; None => "`SameSite=None`."; } }
 #[doc = "Zero-copy iterator over RFC 6265 §4.2.1 `Cookie` request header `(name, value)` pairs."]
 #[derive(Clone, Debug)]
 pub struct CookieIter<'a>(StreamCursor<'a>);
@@ -66,15 +50,9 @@ pub struct SetCookie<'a> {
     pub partitioned: bool,
 }
 impl_error_display!(CookieError {
-    EmptyName => "empty cookie name",
-    InvalidName => "invalid cookie name",
-    InvalidValue => "invalid cookie value",
-    MissingEquals => "missing '=' in cookie pair",
-    InvalidAttribute => "invalid Set-Cookie attribute",
-    InsecurePrefix => "cookie prefix violates RFC 6265bis security invariants",
-    SameSiteNoneWithoutSecure => "SameSite=None requires Secure attribute",
-    PartitionedWithoutSecure => "Partitioned requires Secure attribute",
-    Overflow => "cookie sink overflow",
+    EmptyName => "empty cookie name", InvalidName => "invalid cookie name", InvalidValue => "invalid cookie value",
+    MissingEquals => "missing '=' in cookie pair", InvalidAttribute => "invalid Set-Cookie attribute",
+    InsecurePrefix => "cookie prefix violates RFC 6265bis security invariants", SameSiteNoneWithoutSecure => "SameSite=None requires Secure attribute", PartitionedWithoutSecure => "Partitioned requires Secure attribute", Overflow => "cookie sink overflow",
 });
 impl From<SinkOverflow> for CookieError {
     #[inline(always)]

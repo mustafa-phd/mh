@@ -255,3 +255,56 @@ fn deterministic_connection_age_jitter_with_seed() {
     }
     assert!(distinct.len() >= 4, "distinct explicit seeds should spread connection-age jitter");
 }
+
+#[test]
+fn auto_bdp_does_not_poison_epoch0_timers_or_wedge_on_bounded_sink() {
+    use marbhttp_h2::{parse_frame, HpackEncoder};
+
+    let cfg = H2Config::new().with_require_preface(false).with_bdp_max_window_size(1_048_576).with_max_connection_idle_us(5_000_000).with_max_connection_age_us(20_000_000).with_max_connection_age_jitter_pct(0);
+    let mut srv = H2Connection::new(cfg);
+
+    // Open stream 1 without ever calling record_activity() / poll_timers().
+    let mut enc = HpackEncoder::new(0);
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"bdp.test"), (b":path", b"/stream")], &mut blk);
+    let hdr_frame = enc_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 });
+    let mut out = Vec::new();
+    srv.feed_frame_into(&hdr_frame, &mut out).unwrap();
+    assert_eq!(srv.next_timeout_us(), None);
+
+    // 1. Auto-BDP PING triggered by DATA before any clock sample MUST NOT poison timers at epoch 0.
+    let data_small = enc_frame(&Frame::Data { stream_id: 1, end_stream: false, data: b"hello", pad_len: 0 });
+    out.clear();
+    srv.feed_frame_into(&data_small, &mut out).unwrap();
+    assert_eq!(out.len(), 17, "auto-BDP should emit 17-byte PING probe");
+    let (Frame::Ping { ack: false, opaque_data: opaque1 }, _) = parse_frame(&out, 16_384).unwrap() else {
+        panic!("expected auto-BDP PING");
+    };
+    assert_eq!(srv.next_timeout_us(), None, "auto-BDP PING must not poison timers at epoch 0");
+
+    // 2. Feed > 32 KiB DATA so BDP wants to grow the window, then feed PING ACK into a tiny bounded
+    //    SliceSink (too small for the 13-byte WINDOW_UPDATE). Auto-BDP must NOT wedge ping_in_flight.
+    let big_chunk = vec![b'z'; 16_384];
+    let big_data = enc_frame(&Frame::Data { stream_id: 1, end_stream: false, data: &big_chunk, pad_len: 0 });
+    for _ in 0..3 {
+        out.clear();
+        srv.feed_frame_into(&big_data, &mut out).unwrap();
+    }
+    let ping_ack1 = enc_frame(&Frame::Ping { ack: true, opaque_data: opaque1 });
+    let mut tiny = [0u8; 4];
+    srv.feed_frame_into(&ping_ack1, &mut SliceSink::new(&mut tiny)).unwrap();
+    assert_eq!(srv.next_timeout_us(), None, "auto-BDP PING ACK must not poison timers at epoch 0");
+
+    // 3. Subsequent DATA with an ample sink MUST emit a fresh auto-BDP PING (proving it is not wedged).
+    out.clear();
+    srv.feed_frame_into(&data_small, &mut out).unwrap();
+    assert_eq!(out.len(), 17, "auto-BDP must recover after bounded-sink PING ACK failure");
+    let (Frame::Ping { ack: false, opaque_data: opaque2 }, _) = parse_frame(&out, 16_384).unwrap() else {
+        panic!("expected second auto-BDP PING");
+    };
+    assert_ne!(opaque2, opaque1);
+
+    // 4. First real clock sample at t=10s arms idle/max-age relative to 10s (not 0).
+    srv.record_activity(10_000_000);
+    assert_eq!(srv.next_timeout_us(), Some(30_000_000));
+}

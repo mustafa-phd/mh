@@ -15,17 +15,11 @@ use crate::{
 };
 use core::fmt;
 
-doc_err_enum! {
-    /// Errors returned when parsing an RFC 6797 `Strict-Transport-Security` header value.
-    #[non_exhaustive]
-    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-    pub enum HstsError {
-        InvalidSyntax => "invalid Strict-Transport-Security syntax";
-        MissingMaxAge => "missing required max-age directive";
-        DuplicateDirective => "duplicate Strict-Transport-Security directive";
-        InvalidMaxAge => "invalid Strict-Transport-Security max-age value";
-    }
-}
+doc_err_enum! { /// Errors returned when parsing an RFC 6797 `Strict-Transport-Security` header value.
+#[non_exhaustive] #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)] pub enum HstsError {
+    InvalidSyntax => "invalid Strict-Transport-Security syntax"; MissingMaxAge => "missing required max-age directive";
+    DuplicateDirective => "duplicate Strict-Transport-Security directive"; InvalidMaxAge => "invalid Strict-Transport-Security max-age value";
+} }
 #[doc = "Parsed RFC 6797 `Strict-Transport-Security` header value."]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StrictTransportSecurity {

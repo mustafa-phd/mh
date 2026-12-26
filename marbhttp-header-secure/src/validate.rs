@@ -338,8 +338,25 @@ impl FramingState {
         }
         Ok((cl.then_some(self.cl_value), has(FS_CHUNK)))
     }
+    #[doc = "Seeds already-scanned fused framing flags and Content-Length before feeding remaining security headers."]
+    #[doc(hidden)]
     #[inline(always)]
-    fn scan_fused_other<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl): (u8, u16, u64), (mut cl_val, mut rem, mut fl): (u64, u64, u8)) -> Option<(u64, u64, u8)> {
+    pub fn _seed_fused(&mut self, cl_val: u64, fl: u8, host_span: Option<Span>) {
+        if (fl & 4) != 0 {
+            self.flags |= FS_CL;
+            self.cl_value = cl_val;
+        }
+        if (fl & 8) != 0 {
+            self.flags |= FS_TE | FS_CHUNK;
+        }
+        self.flags |= ((fl & 3) as u32) << 13;
+        if let Some(hs) = host_span {
+            self.flags |= FS_HOST;
+            self.host_span = hs;
+        }
+    }
+    #[inline(always)]
+    fn scan_fused_other<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl, allow_te_list): (u8, u16, u64, bool), (mut cl_val, mut rem, mut fl): (u64, u64, u8)) -> Option<(u64, u64, u8)> {
         let (no, nl_u) = (hdr.name.off as usize, hdr.name.len as usize);
         let ns = &pre[no..no + nl_u];
         if nl_u == 14 && (ns[0] | 0x20) == b'c' {
@@ -351,14 +368,20 @@ impl FramingState {
             }
         } else if nl_u == 17 {
             if _swar::is_transfer_encoding_17(ns) {
-                if (fl & 8) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) || !eq_ascii_7(hdr.value.get(pre)?, b"chun", b"nked") {
+                if (fl & 8) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) {
                     return None;
                 }
-                fl |= 8;
+                if eq_ascii_7(hdr.value.get(pre)?, b"chun", b"nked") {
+                    fl |= 8;
+                } else if allow_te_list {
+                    rem |= 1u64 << idx;
+                } else {
+                    return None;
+                }
             }
         } else if IS_RESP {
             if eq_ascii_7(ns, b"upgr", b"rade") {
-                return None;
+                rem |= 1u64 << idx;
             }
         } else {
             rem |= 1u64 << idx;
@@ -367,17 +390,26 @@ impl FramingState {
     }
     #[doc = "Fast fused header framing scan for SIMD-validated underscore-free headers (works identically in `std` and `no_std`)."]
     #[doc(hidden)]
-    #[inline(always)]
+    #[inline]
     pub fn _scan_fused_fast<const IS_RESP: bool>(pre: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
-        let max_n = g.max_name;
-        if init.len() > 64 || max_n < 17 || pre.len() > g.max_value {
+        if init.len() > 64 {
             return None;
         }
+        let max_n = g.max_name;
+        let max_v = g.max_value;
+        let check_val = pre.len() > max_v;
+        let check_short_name = max_n < 17;
         let (plen, len_bits, hash_bits) = (pre.len(), if IS_RESP { SEC_LEN_MASK_RESP } else { SEC_LEN_MASK_REQ }, if IS_RESP { SEC_HASH_MASK_RESP } else { SEC_HASH_MASK_REQ });
         let (mut host_p, mut cl_val, mut rem, mut fl) = (0u64, 0u64, 0u64, 0u8);
         for (idx, hdr) in init.iter().enumerate() {
             let nl = hdr.name.len as usize;
+            if check_val && (hdr.value.len as usize) > max_v {
+                return None;
+            }
             if nl <= 17 {
+                if check_short_name && nl > max_n {
+                    return None;
+                }
                 if ((len_bits >> nl) & 1) != 0 {
                     let no = hdr.name.off as usize;
                     if (no as u64 + nl as u64) > plen as u64 {
@@ -385,7 +417,7 @@ impl FramingState {
                     }
                     if nl == 17 {
                         if (pre[no] | 0x20) == b't' {
-                            (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, *hdr, idx, (ver, code, g.max_content_length), (cl_val, rem, fl))?;
+                            (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, *hdr, idx, (ver, code, g.max_content_length, g.allow_te_list), (cl_val, rem, fl))?;
                         }
                     } else if ((hash_bits >> ((nl as u32) ^ ((pre[no] & 31) as u32))) & 1) != 0 {
                         if !IS_RESP && nl == 4 {
@@ -400,14 +432,12 @@ impl FramingState {
                                 let cb = (match_conn_fast(hdr.value.get(pre)?) >> 13) as u8;
                                 if (cb & 3) != 0 {
                                     fl |= cb;
-                                } else if IS_RESP {
-                                    return None;
                                 } else {
                                     rem |= 1u64 << idx;
                                 }
                             }
                         } else {
-                            (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, *hdr, idx, (ver, code, g.max_content_length), (cl_val, rem, fl))?;
+                            (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, *hdr, idx, (ver, code, g.max_content_length, g.allow_te_list), (cl_val, rem, fl))?;
                         }
                     }
                 }
@@ -481,7 +511,10 @@ impl FramingState {
             Connection => {
                 for p in vb.split(|&c| c == b',') {
                     let t = trim_slice_slow(p, 0).0;
-                    ensure!(!(t.eq_ignore_ascii_case(b"host") || t.eq_ignore_ascii_case(b"content-length") || t.eq_ignore_ascii_case(b"transfer-encoding")), ConnectionListsFramingHeader);
+                    ensure!(
+                        !crate::classify_known_header(t).is_some_and(|kh| matches!(kh, crate::KnownHeader::Host | crate::KnownHeader::ContentLength | crate::KnownHeader::TransferEncoding)),
+                        ConnectionListsFramingHeader
+                    );
                     self.flags |= match_conn_fast(t);
                 }
             }
@@ -591,17 +624,51 @@ fn finish_trailing_crlf(buf: &[u8], hs: &[Header], checked_up_to: usize, mut crl
 }
 #[cold]
 #[inline(never)]
-fn check_head_crlf(buf: &[u8], hs: &[Header], method: Option<Span>, path: Option<Span>) -> Result<(), SecureError> {
+fn check_leading_empty_lines(prefix: &[u8], strict_crlf: bool, max_leading: usize) -> Result<(), SecureError> {
+    let mut i = 0usize;
+    let mut lines = 0usize;
+    while i < prefix.len() {
+        match prefix[i] {
+            b'\r' => {
+                if prefix.get(i + 1) != Some(&b'\n') {
+                    return Err(SecureError::BareLineEnding);
+                }
+                lines += 1;
+                ensure!(lines <= max_leading, SecureError::TooManyLeadingEmptyLines);
+                i += 2;
+            }
+            b'\n' => {
+                if strict_crlf {
+                    return Err(SecureError::BareLineEnding);
+                }
+                lines += 1;
+                ensure!(lines <= max_leading, SecureError::TooManyLeadingEmptyLines);
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+#[cold]
+#[inline(never)]
+fn check_head_crlf(buf: &[u8], hs: &[Header], method: Option<Span>, path: Option<Span>, max_leading: usize) -> Result<(), SecureError> {
     use SecureError::*;
     let lead = |p: &[u8]| !p.iter().enumerate().any(|(i, &b)| (b == b'\n' && p.get(i.wrapping_sub(1)) != Some(&b'\r')) || (b == b'\r' && p.get(i + 1) != Some(&b'\n')));
     if let Some(ms) = method {
         let mo = ms.off as usize;
         ensure!(mo <= buf.len(), Parse(ParseError::Invalid));
-        ensure!(mo == 0 || lead(&buf[..mo]), BareLineEnding);
+        if mo > 0 {
+            check_leading_empty_lines(&buf[..mo], true, max_leading)?;
+            ensure!(lead(&buf[..mo]), BareLineEnding);
+        }
     }
     if let Some(first) = hs.first() {
         let no = first.name.off as usize;
         ensure!(no <= buf.len(), Parse(ParseError::Invalid));
+        if method.is_none() && matches!(buf.first(), Some(b'\n' | b'\r')) {
+            check_leading_empty_lines(&buf[..no], true, max_leading)?;
+        }
         let bare = no > 0 && buf.get(no.wrapping_sub(2)..no) != Some(b"\r\n") && matches!(buf[no - 1], b'\n' | b'\r');
         ensure!(!bare && (method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r')) || lead(&buf[..no])), BareLineEnding);
         Ok(())
@@ -913,7 +980,17 @@ fn validate_headers_loop<const T: bool, const RESP: bool>(
                 o >= 2 && o <= buf.len() && read_le_u16(buf, o - 2) == u16::from_le_bytes(*b"\r\n") && (req_method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r')))
             });
         if !head_crlf_fast_ok {
-            check_head_crlf(buf, hs, req_method, req_path)?;
+            check_head_crlf(buf, hs, req_method, req_path, cfg.max_leading_empty_lines)?;
+        }
+    } else if !crlf && !head_crlf_ok {
+        if let Some(ms) = req_method {
+            let mo = ms.off as usize;
+            if mo > 0 && mo <= buf.len() {
+                check_leading_empty_lines(&buf[..mo], false, cfg.max_leading_empty_lines)?;
+            }
+        } else if matches!(buf.first(), Some(b'\n' | b'\r')) {
+            let end = hs.first().map_or(buf.len(), |h| (h.name.off as usize).min(buf.len()));
+            check_leading_empty_lines(&buf[..end], false, cfg.max_leading_empty_lines)?;
         }
     }
     if T {
@@ -1152,7 +1229,8 @@ const TRAILER_PHF_PAIR: (u32, [u8; 128]) = {
 };
 const TRAILER_PHF_MUL: u32 = TRAILER_PHF_PAIR.0;
 static TRAILER_PHF: [u8; 128] = TRAILER_PHF_PAIR.1;
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn is_forbidden_trailer_match(name: &[u8]) -> bool {
     let idx = TRAILER_PHF[(trailer_phf_key(name).wrapping_mul(TRAILER_PHF_MUL) >> 25) as usize] as usize;
     idx < FORBIDDEN_COUNT && eq_ascii_ci_fast(FORBIDDEN_TRAILERS.entry(idx).0, name)

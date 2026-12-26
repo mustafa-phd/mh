@@ -24,18 +24,8 @@ pub mod sfv {
 
     const MAX_INT: i64 = 999_999_999_999_999;
 
-    doc_enum! {
-        /// Error returned when parsing or serializing an RFC 9651 Structured Field Value.
-        #[non_exhaustive]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum SfvError {
-            InvalidSyntax => "Structured Field violated RFC 9651 syntax.";
-            NumberOutOfRange => "Structured Field integer or decimal exceeded RFC 9651 range.";
-            InvalidKey => "Structured Field key or parameter name was invalid.";
-            InvalidValue => "Structured Field bare item value was invalid for serialization.";
-            Overflow => "Destination [`ByteSink`] overflowed.";
-        }
-    }
+    doc_enum! { /// Error returned when parsing or serializing an RFC 9651 Structured Field Value.
+    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SfvError { InvalidSyntax => "Structured Field violated RFC 9651 syntax."; NumberOutOfRange => "Structured Field integer or decimal exceeded RFC 9651 range."; InvalidKey => "Structured Field key or parameter name was invalid."; InvalidValue => "Structured Field bare item value was invalid for serialization."; Overflow => "Destination [`ByteSink`] overflowed."; } }
     #[doc = "Zero-copy RFC 9651 §3.3 Bare Item."]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum BareItem<'a> {
@@ -186,13 +176,7 @@ pub mod sfv {
     }
     #[doc = "Dictionary `(key, member)` entry supporting both items and inner lists."]
     pub type DictMemberEntry<'a> = (&'a [u8], MemberEntry<'a>);
-    impl_error_display!(SfvError {
-        InvalidSyntax => "invalid RFC 9651 Structured Field syntax",
-        NumberOutOfRange => "RFC 9651 number out of range",
-        InvalidKey => "invalid RFC 9651 key",
-        InvalidValue => "invalid RFC 9651 bare item value",
-        Overflow => "Structured Field sink overflow",
-    });
+    impl_error_display!(SfvError { InvalidSyntax => "invalid RFC 9651 Structured Field syntax", NumberOutOfRange => "RFC 9651 number out of range", InvalidKey => "invalid RFC 9651 key", InvalidValue => "invalid RFC 9651 bare item value", Overflow => "Structured Field sink overflow" });
     impl From<SinkOverflow> for SfvError {
         #[inline(always)]
         fn from(_: SinkOverflow) -> Self {

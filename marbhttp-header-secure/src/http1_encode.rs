@@ -175,15 +175,19 @@ fn http1_req_version_bytes(version: u8) -> Result<&'static [u8], Http1EncodeErro
 #[inline]
 fn write_http1_head_extend<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(start_line: &[&[u8]], headers: I, out: &mut S) -> Result<(), SinkOverflow> {
     write_atomic(out, |o| {
+        let mut stage = [0u8; 512];
+        let mut sp = 0usize;
         for s in start_line {
-            o.try_extend_from_slice(s)?;
+            write_staged(o, &mut stage, &mut sp, s)?;
         }
         for (n, v) in headers {
-            for s in [n, b": ", v, b"\r\n"] {
-                o.try_extend_from_slice(s)?;
-            }
+            write_hdr_staged(o, &mut stage, &mut sp, n, v)?;
         }
-        o.try_extend_from_slice(b"\r\n")
+        write_staged(o, &mut stage, &mut sp, b"\r\n")?;
+        if sp > 0 {
+            o.try_extend_from_slice(&stage[..sp])?;
+        }
+        Ok(())
     })?;
     Ok(())
 }
@@ -216,6 +220,26 @@ fn write_staged<S: ByteSink + ?Sized>(o: &mut S, stage: &mut [u8; 512], sp: &mut
     } else {
         o.try_extend_from_slice(bytes)
     }
+}
+#[inline(always)]
+fn write_hdr_staged<S: ByteSink + ?Sized>(o: &mut S, stage: &mut [u8; 512], sp: &mut usize, n: &[u8], v: &[u8]) -> Result<(), SinkOverflow> {
+    let step = n.len() + v.len() + 4;
+    if *sp + step <= 512 {
+        write_hdr_to(stage, sp, n, v);
+        return Ok(());
+    }
+    if *sp > 0 {
+        o.try_extend_from_slice(&stage[..*sp])?;
+        *sp = 0;
+    }
+    if step <= 512 {
+        write_hdr_to(stage, sp, n, v);
+        return Ok(());
+    }
+    o.try_extend_from_slice(n)?;
+    o.try_extend_from_slice(b": ")?;
+    o.try_extend_from_slice(v)?;
+    o.try_extend_from_slice(b"\r\n")
 }
 #[inline(always)]
 fn finish_req_checks(method: &[u8], target: &[u8], host_val: Option<&[u8]>, version: u8, cl: Option<u64>, te: bool, cfg: &SecureConfig) -> Result<(), Http1EncodeError> {
@@ -266,35 +290,24 @@ fn encode_http1_stream<'a, const PREVALIDATED: bool, I: IntoIterator<Item = (&'a
     if out.is_unbounded() {
         out.reserve(known_total.unwrap_or_else(|| base.saturating_add(256).min(cfg.max_head)));
     }
-    let use_stage = out.claim_is_zero_fill();
     write_atomic(out, |o| {
-        let (mut total, mut fr, mut host_val, mut stage, mut sp) = (base, if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) }, None, [0u8; 512], 0usize);
-        let emit = |o: &mut S, stage: &mut [u8; 512], sp: &mut usize, bytes: &[u8]| -> Result<(), Http1EncodeError> {
-            if use_stage {
-                write_staged(o, stage, sp, bytes)?;
-            } else {
-                o.try_extend_from_slice(bytes)?;
-            }
-            Ok(())
-        };
+        let mut total = base;
+        let mut fr = if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) };
+        let mut host_val = None;
+        let mut stage = [0u8; 512];
+        let mut sp = 0usize;
         for s in start_line {
-            emit(o, &mut stage, &mut sp, s)?;
+            write_staged(o, &mut stage, &mut sp, s)?;
         }
         for (n, v) in headers {
             let step = n.len().checked_add(v.len()).and_then(|s| s.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
             total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
             ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
             validate_one_header::<PREVALIDATED>(n, v, &mut fr, cfg, (is_req, version, may_have_us), &mut host_val)?;
-            if use_stage && sp + step <= 512 {
-                write_hdr_to(&mut stage, &mut sp, n, v);
-            } else {
-                for s in [n, b": ".as_slice(), v, b"\r\n"] {
-                    emit(o, &mut stage, &mut sp, s)?;
-                }
-            }
+            write_hdr_staged(o, &mut stage, &mut sp, n, v)?;
         }
-        emit(o, &mut stage, &mut sp, b"\r\n")?;
-        if use_stage && sp > 0 {
+        write_staged(o, &mut stage, &mut sp, b"\r\n")?;
+        if sp > 0 {
             o.try_extend_from_slice(&stage[..sp])?;
         }
         finish(&fr, host_val)

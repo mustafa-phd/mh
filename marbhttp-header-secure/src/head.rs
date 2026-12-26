@@ -22,11 +22,8 @@
 
 use crate::{
     canonical_reason, classify_known_header, encode_http1_request_head_map_version, encode_http1_response_head_map_version, ensure, eq_ascii_ci_fast, is_hop_by_hop_known,
-    known_header::is_protected_connection_target_known,
-    trim_ows,
-    uri::{resolve_reference_vec, UriBuilder},
-    validate::validate_method_slice,
-    ByteSink, Extensions, Header, HeaderKey, HeaderMap, Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError, Span, TypedHeader, TypedInsertError,
+    known_header::is_protected_connection_target_known, trim_ows, uri::UriBuilder, validate::validate_method_slice, ByteSink, Extensions, Header, HeaderKey, HeaderMap, Http1EncodeError, KnownHeader, ParseError,
+    SecureConfig, SecureError, Span, TypedHeader, TypedInsertError,
 };
 use alloc::vec::Vec;
 
@@ -315,14 +312,27 @@ impl RequestHead {
         Self::validate_req_target(m, t, cfg)?;
         Ok(Self { method: SmallBytes::from_slice(m), target: SmallBytes::from_slice(t), version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
     }
+    #[inline]
+    fn build_target_from_uri(builder: &UriBuilder<'_>) -> Result<SmallBytes<64>, SecureError> {
+        let mut stack = [0u8; 256];
+        let mut sink = crate::SliceSink::new(&mut stack);
+        match builder.write_into(&mut sink) {
+            Ok(_) => Ok(SmallBytes::from_slice(sink.as_slice())),
+            Err(crate::uri::UriBuildError::BufferTooSmall) => {
+                let target = builder.build_vec().map_err(|_| SecureError::MalformedRequestTarget)?;
+                Ok(SmallBytes::from_vec(target))
+            }
+            Err(_) => Err(SecureError::MalformedRequestTarget),
+        }
+    }
     #[doc = "Creates a new HTTP/1.1 request head from `method` and a validated [`UriBuilder`]."]
     #[inline]
     pub fn with_uri_builder(method: impl AsRef<[u8]>, builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<Self, SecureError> {
         let m = method.as_ref();
         validate_method_slice(m, cfg)?;
-        let target = builder.build_vec().map_err(|_| SecureError::MalformedRequestTarget)?;
-        Self::validate_req_target(m, &target, cfg)?;
-        Ok(Self { method: SmallBytes::from_slice(m), target: SmallBytes::from_vec(target), version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
+        let target = Self::build_target_from_uri(builder)?;
+        Self::validate_req_target(m, target.as_slice(), cfg)?;
+        Ok(Self { method: SmallBytes::from_slice(m), target, version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
     }
     #[doc = "Constructs an owned [`RequestHead`] from parsed wire spans referencing `raw`."]
     #[inline]
@@ -364,34 +374,29 @@ impl RequestHead {
     #[doc = "Atomically formats `builder`, validates the resulting target against `cfg`, and updates this request head's target."]
     #[inline]
     pub fn set_target_from_builder(&mut self, builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<(), SecureError> {
-        let t = builder.build_vec().map_err(|_| SecureError::MalformedRequestTarget)?;
-        Self::validate_req_target(self.method.as_slice(), &t, cfg)?;
-        self.target = SmallBytes::from_vec(t);
+        let target = Self::build_target_from_uri(builder)?;
+        Self::validate_req_target(self.method.as_slice(), target.as_slice(), cfg)?;
+        self.target = target;
         Ok(())
     }
     #[doc = "Resolves an RFC 3986 §5.2 redirect `location` against the current request target, validates it against `cfg`, and updates this request head's target atomically."]
     pub fn resolve_redirect_target(&mut self, location: &[u8], cfg: &SecureConfig) -> Result<(), SecureError> {
         let cur = self.target.as_slice();
-        let resolved = if cur.first() == Some(&b'/') {
-            const SYNTH: &[u8] = b"http://localhost";
-            let mut base = Vec::with_capacity(SYNTH.len() + cur.len());
-            base.extend_from_slice(SYNTH);
-            base.extend_from_slice(cur);
-            let full = resolve_reference_vec(&base, location).map_err(|_| SecureError::MalformedRequestTarget)?;
-            if let Some(rel) = full.strip_prefix(SYNTH) {
-                if rel.is_empty() {
-                    b"/".to_vec()
-                } else {
-                    rel.to_vec()
-                }
-            } else {
-                full
+        let mut stack = [0u8; 256];
+        let mut sink = crate::SliceSink::new(&mut stack);
+        let res = if cur.first() == Some(&b'/') { crate::uri::resolve_origin_redirect_into(cur, location, &mut sink) } else { crate::uri::resolve_reference_into(cur, location, &mut sink) };
+        let resolved = match res {
+            Ok(_) => SmallBytes::from_slice(sink.as_slice()),
+            Err(crate::uri::UriResolveError::BufferTooSmall) => {
+                let mut vec = Vec::with_capacity(cur.len().saturating_add(location.len()));
+                if cur.first() == Some(&b'/') { crate::uri::resolve_origin_redirect_into(cur, location, &mut vec) } else { crate::uri::resolve_reference_into(cur, location, &mut vec) }
+                    .map_err(|_| SecureError::MalformedRequestTarget)?;
+                SmallBytes::from_vec(vec)
             }
-        } else {
-            resolve_reference_vec(cur, location).map_err(|_| SecureError::MalformedRequestTarget)?
+            Err(_) => return Err(SecureError::MalformedRequestTarget),
         };
-        Self::validate_req_target(self.method.as_slice(), &resolved, cfg)?;
-        self.target = SmallBytes::from_vec(resolved);
+        Self::validate_req_target(self.method.as_slice(), resolved.as_slice(), cfg)?;
+        self.target = resolved;
         Ok(())
     }
     #[doc = "Validates against `cfg` and encodes this HTTP/1.x request head into `out` atomically."]

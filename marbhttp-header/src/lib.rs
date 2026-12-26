@@ -39,25 +39,10 @@ pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwardi
 pub fn __set_simd_tier_cap(mask: u8) -> u8 {
     simd::set_simd_tier_cap(mask)
 }
-
 pub(crate) use marbhttp_header_secure::ensure;
 
-macro_rules! def_err_enum {
-    ($(#[$meta:meta])* $v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => {
-        $(#[$meta])*
-        #[non_exhaustive]
-        #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-        $v enum $n {
-            $(#[doc = $m] $k,)*
-        }
-        impl fmt::Display for $n {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str([$($m,)*][*self as usize])
-            }
-        }
-        impl core::error::Error for $n {}
-    };
-}
+macro_rules! def_err_enum { ($(#[$meta:meta])* $v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => { $(#[$meta])* #[non_exhaustive] #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)] $v enum $n { $(#[doc = $m] $k,)* }
+            impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str([$($m,)*][*self as usize]) } } impl core::error::Error for $n {} }; }
 pub(crate) use def_err_enum;
 macro_rules! impl_req_target_methods {
     () => {
@@ -79,29 +64,11 @@ macro_rules! impl_req_target_methods {
     };
 }
 pub(crate) use impl_req_target_methods;
-macro_rules! impl_typed_header {
-    ($ty:ty, $err:ty, $kh:ident, |$v:ident| $dec:expr, |$s:ident, $o:ident| $enc:expr) => {
-        impl<'a> crate::TypedHeader<'a> for $ty {
-            type DecodeError = $err;
-            type EncodeError = crate::SinkOverflow;
-            const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::$kh);
-            #[inline]
-            fn decode($v: &'a [u8]) -> core::result::Result<Self, Self::DecodeError> {
-                $dec
-            }
-            #[inline]
-            fn encode<S: crate::ByteSink + ?Sized>(&$s, $o: &mut S) -> core::result::Result<usize, Self::EncodeError> {
-                $enc
-            }
-        }
-    };
-    ($ty:ty, $err:ty, $kh:ident, copy) => {
-        crate::impl_typed_header!($ty, $err, $kh, |v| Self::parse(v), |self, out| Self::encode(*self, out));
-    };
-    ($ty:ty, $err:ty, $kh:ident) => {
-        crate::impl_typed_header!($ty, $err, $kh, |v| Self::parse(v), |self, out| Self::encode(self, out));
-    };
-}
+macro_rules! impl_typed_header { ($ty:ty, $err:ty, $kh:ident, |$v:ident| $dec:expr, |$s:ident, $o:ident| $enc:expr) => { impl<'a> crate::TypedHeader<'a> for $ty {
+                type DecodeError = $err; type EncodeError = crate::SinkOverflow; const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::$kh);
+                #[inline] fn decode($v: &'a [u8]) -> core::result::Result<Self, Self::DecodeError> { $dec } #[inline] fn encode<S: crate::ByteSink + ?Sized>(&$s, $o: &mut S) -> core::result::Result<usize, Self::EncodeError> { $enc } } };
+        ($ty:ty, $err:ty, $kh:ident, copy) => { crate::impl_typed_header!($ty, $err, $kh, |v| Self::parse(v), |self, out| Self::encode(*self, out)); };
+        ($ty:ty, $err:ty, $kh:ident) => { crate::impl_typed_header!($ty, $err, $kh, |v| Self::parse(v), |self, out| Self::encode(self, out)); }; }
 pub(crate) use impl_typed_header;
 #[inline(always)]
 pub(crate) fn skip_ows(b: &[u8], i: usize) -> usize {
@@ -114,172 +81,23 @@ pub(crate) fn skip_ows_sep(b: &[u8], mut i: usize, sep: u8) -> usize {
     }
     i
 }
-def_err_enum!(
-    #[doc = "Syntax error returned by the compatibility HTTP/1.x parser APIs."]
-    pub enum Error {
-        HeaderName => "invalid header name",
-        HeaderValue => "invalid header value",
-        NewLine => "invalid new line",
-        Status => "invalid response status",
-        Token => "invalid token",
-        TooManyHeaders => "too many headers",
-        Version => "invalid HTTP version",
-    }
-);
-macro_rules! def_methods {
-    ($($v:ident => $s:literal),* $(,)?) => {
-        #[doc = "Standard RFC 9110 / RFC 5789 HTTP request method."]
-        #[non_exhaustive]
-        #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-        pub enum Method {
-            $(
-                #[doc = $s]
-                $v,
-            )*
-        }
-        impl Method {
-            #[doc = "Parses a standard HTTP method token (case-sensitive per RFC 9110 §9.1)."]
-            #[inline]
-            pub const fn from_bytes(b: &[u8]) -> Option<Self> {
-                match b {
-                    b"GET" => Some(Self::Get),
-                    b"PUT" => Some(Self::Put),
-                    b"HEAD" => Some(Self::Head),
-                    b"POST" => Some(Self::Post),
-                    b"TRACE" => Some(Self::Trace),
-                    b"PATCH" => Some(Self::Patch),
-                    b"DELETE" => Some(Self::Delete),
-                    b"CONNECT" => Some(Self::Connect),
-                    b"OPTIONS" => Some(Self::Options),
-                    _ => None,
-                }
-            }
-            #[doc = "Returns the canonical uppercase method name as `&'static str`."]
-            #[inline]
-            pub const fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$v => $s,)*
-                }
-            }
-            #[doc = "Returns the canonical uppercase method name as `&'static [u8]`."]
-            #[inline]
-            pub const fn as_bytes(self) -> &'static [u8] {
-                self.as_str().as_bytes()
-            }
-            #[doc = "Returns `true` if the method is safe per RFC 9110 §9.2.1 (`GET`, `HEAD`, `OPTIONS`, `TRACE`)."]
-            #[inline]
-            pub const fn is_safe(self) -> bool {
-                matches!(self, Self::Get | Self::Head | Self::Options | Self::Trace)
-            }
-            #[doc = "Returns `true` if the method is idempotent per RFC 9110 §9.2.2 (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`)."]
-            #[inline]
-            pub const fn is_idempotent(self) -> bool {
-                matches!(self, Self::Get | Self::Head | Self::Put | Self::Delete | Self::Options | Self::Trace)
-            }
-        }
-        impl fmt::Display for Method {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-        impl AsRef<str> for Method {
-            #[inline]
-            fn as_ref(&self) -> &str {
-                self.as_str()
-            }
-        }
-        impl AsRef<[u8]> for Method {
-            #[inline]
-            fn as_ref(&self) -> &[u8] {
-                self.as_bytes()
-            }
-        }
-        impl TryFrom<&[u8]> for Method {
-            type Error = Error;
-            #[inline]
-            fn try_from(b: &[u8]) -> result::Result<Self, Error> {
-                Self::from_bytes(b).ok_or(Error::Token)
-            }
-        }
-        impl TryFrom<&str> for Method {
-            type Error = Error;
-            #[inline]
-            fn try_from(s: &str) -> result::Result<Self, Error> {
-                Self::from_bytes(s.as_bytes()).ok_or(Error::Token)
-            }
-        }
-        impl str::FromStr for Method {
-            type Err = Error;
-            #[inline]
-            fn from_str(s: &str) -> result::Result<Self, Error> {
-                Self::try_from(s)
-            }
-        }
-        impl PartialEq<str> for Method {
-            #[inline]
-            fn eq(&self, o: &str) -> bool {
-                self.as_str() == o
-            }
-        }
-        impl PartialEq<&str> for Method {
-            #[inline]
-            fn eq(&self, o: &&str) -> bool {
-                self.as_str() == *o
-            }
-        }
-        impl PartialEq<[u8]> for Method {
-            #[inline]
-            fn eq(&self, o: &[u8]) -> bool {
-                self.as_bytes() == o
-            }
-        }
-        impl PartialEq<&[u8]> for Method {
-            #[inline]
-            fn eq(&self, o: &&[u8]) -> bool {
-                self.as_bytes() == *o
-            }
-        }
-        impl From<Method> for marbhttp_header_secure::RequestMethod {
-            #[inline]
-            fn from(m: Method) -> Self {
-                match m {
-                    Method::Head => Self::Head,
-                    Method::Connect => Self::Connect,
-                    _ => Self::Other,
-                }
-            }
-        }
-        impl From<Method> for cors::CorsMethod<'static> {
-            #[inline]
-            fn from(m: Method) -> Self {
-                match m {
-                    $(Method::$v => Self::$v,)*
-                }
-            }
-        }
-        impl<'a> TryFrom<cors::CorsMethod<'a>> for Method {
-            type Error = cors::CorsError;
-            #[inline]
-            fn try_from(m: cors::CorsMethod<'a>) -> core::result::Result<Self, Self::Error> {
-                match m {
-                    $(cors::CorsMethod::$v => Ok(Self::$v),)*
-                    cors::CorsMethod::Other(_) => Err(cors::CorsError::InvalidMethod),
-                }
-            }
-        }
-    };
-}
-def_methods!(
-    Get => "GET",
-    Head => "HEAD",
-    Post => "POST",
-    Put => "PUT",
-    Delete => "DELETE",
-    Connect => "CONNECT",
-    Options => "OPTIONS",
-    Trace => "TRACE",
-    Patch => "PATCH",
-);
+def_err_enum!(#[doc = "Syntax error returned by the compatibility HTTP/1.x parser APIs."] pub enum Error { HeaderName => "invalid header name", HeaderValue => "invalid header value", NewLine => "invalid new line", Status => "invalid response status", Token => "invalid token", TooManyHeaders => "too many headers", Version => "invalid HTTP version" });
+macro_rules! def_methods { ($($v:ident => $s:literal),* $(,)?) => { #[doc = "Standard RFC 9110 / RFC 5789 HTTP request method."] #[non_exhaustive] #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)] pub enum Method { $(#[doc = $s] $v,)* } impl Method {
+                #[doc = "Parses a standard HTTP method token (case-sensitive per RFC 9110 §9.1)."] #[inline] pub const fn from_bytes(b: &[u8]) -> Option<Self> {
+                    match b { b"GET" => Some(Self::Get), b"PUT" => Some(Self::Put), b"HEAD" => Some(Self::Head), b"POST" => Some(Self::Post), b"TRACE" => Some(Self::Trace), b"PATCH" => Some(Self::Patch), b"DELETE" => Some(Self::Delete), b"CONNECT" => Some(Self::Connect), b"OPTIONS" => Some(Self::Options), _ => None }
+                } #[doc = "Returns the canonical uppercase method name as `&'static str`."] #[inline] pub const fn as_str(self) -> &'static str { match self { $(Self::$v => $s,)* } }
+                #[doc = "Returns the canonical uppercase method name as `&'static [u8]`."] #[inline] pub const fn as_bytes(self) -> &'static [u8] { self.as_str().as_bytes() }
+                #[doc = "Returns `true` if the method is safe per RFC 9110 §9.2.1 (`GET`, `HEAD`, `OPTIONS`, `TRACE`)."] #[inline] pub const fn is_safe(self) -> bool { matches!(self, Self::Get | Self::Head | Self::Options | Self::Trace) }
+                #[doc = "Returns `true` if the method is idempotent per RFC 9110 §9.2.2 (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`)."] #[inline] pub const fn is_idempotent(self) -> bool { matches!(self, Self::Get | Self::Head | Self::Put | Self::Delete | Self::Options | Self::Trace) }
+            } impl fmt::Display for Method { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
+            impl AsRef<str> for Method { #[inline] fn as_ref(&self) -> &str { self.as_str() } } impl AsRef<[u8]> for Method { #[inline] fn as_ref(&self) -> &[u8] { self.as_bytes() } }
+            impl TryFrom<&[u8]> for Method { type Error = Error; #[inline] fn try_from(b: &[u8]) -> result::Result<Self, Error> { Self::from_bytes(b).ok_or(Error::Token) } } impl TryFrom<&str> for Method { type Error = Error; #[inline] fn try_from(s: &str) -> result::Result<Self, Error> { Self::from_bytes(s.as_bytes()).ok_or(Error::Token) } }
+            impl str::FromStr for Method { type Err = Error; #[inline] fn from_str(s: &str) -> result::Result<Self, Error> { Self::try_from(s) } }
+            impl PartialEq<str> for Method { #[inline] fn eq(&self, o: &str) -> bool { self.as_str() == o } } impl PartialEq<&str> for Method { #[inline] fn eq(&self, o: &&str) -> bool { self.as_str() == *o } } impl PartialEq<[u8]> for Method { #[inline] fn eq(&self, o: &[u8]) -> bool { self.as_bytes() == o } } impl PartialEq<&[u8]> for Method { #[inline] fn eq(&self, o: &&[u8]) -> bool { self.as_bytes() == *o } }
+            impl From<Method> for marbhttp_header_secure::RequestMethod { #[inline] fn from(m: Method) -> Self { match m { Method::Head => Self::Head, Method::Connect => Self::Connect, _ => Self::Other } } } impl From<Method> for cors::CorsMethod<'static> { #[inline] fn from(m: Method) -> Self { match m { $(Method::$v => Self::$v,)* } } }
+            impl<'a> TryFrom<cors::CorsMethod<'a>> for Method { type Error = cors::CorsError; #[inline] fn try_from(m: cors::CorsMethod<'a>) -> core::result::Result<Self, Self::Error> { match m { $(cors::CorsMethod::$v => Ok(Self::$v),)* cors::CorsMethod::Other(_) => Err(cors::CorsError::InvalidMethod) } } }
+        }; }
+def_methods!(Get => "GET", Head => "HEAD", Post => "POST", Put => "PUT", Delete => "DELETE", Connect => "CONNECT", Options => "OPTIONS", Trace => "TRACE", Patch => "PATCH");
 #[derive(Clone, Debug)]
 pub(crate) struct TokenListIter<'a> {
     rest: &'a [u8],
@@ -501,130 +319,20 @@ pub fn format_allow_into(methods: &[Method], dst: &mut [u8]) -> Option<usize> {
 #[doc = "Validated RFC 9110 HTTP status code (`100..=599`)."]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StatusCode(u16);
-macro_rules! def_status_consts {
-    ($($c:ident = $v:literal => $doc:literal),* $(,)?) => {
-        impl StatusCode {
-            $(
-                #[doc = $doc]
-                pub const $c: Self = Self($v);
-            )*
-            #[doc = "Validates and constructs a [`StatusCode`] if `code` is in `100..=599`."]
-            #[inline]
-            pub const fn from_u16(code: u16) -> Option<Self> {
-                if code >= 100 && code <= 599 {
-                    Some(Self(code))
-                } else {
-                    None
-                }
-            }
-            #[doc = "Parses a 3-digit ASCII HTTP status code (`100..=599`)."]
-            #[inline]
-            pub const fn from_bytes(b: &[u8]) -> Option<Self> {
-                if b.len() != 3 {
-                    return None;
-                }
-                let (d0, d1, d2) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0'), b[2].wrapping_sub(b'0'));
-                if d0 <= 9 && d1 <= 9 && d2 <= 9 {
-                    Self::from_u16((d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16))
-                } else {
-                    None
-                }
-            }
-            #[doc = "Returns the numeric status code (`100..=599`)."]
-            #[inline]
-            pub const fn as_u16(self) -> u16 {
-                self.0
-            }
-            #[doc = "Returns `true` for `1xx` informational status codes."]
-            #[inline]
-            pub const fn is_informational(self) -> bool {
-                self.0 < 200
-            }
-            #[doc = "Returns `true` for `2xx` success status codes."]
-            #[inline]
-            pub const fn is_success(self) -> bool {
-                self.0 >= 200 && self.0 < 300
-            }
-            #[doc = "Returns `true` for `3xx` redirection status codes."]
-            #[inline]
-            pub const fn is_redirection(self) -> bool {
-                self.0 >= 300 && self.0 < 400
-            }
-            #[doc = "Returns `true` for `4xx` client error status codes."]
-            #[inline]
-            pub const fn is_client_error(self) -> bool {
-                self.0 >= 400 && self.0 < 500
-            }
-            #[doc = "Returns `true` for `5xx` server error status codes."]
-            #[inline]
-            pub const fn is_server_error(self) -> bool {
-                self.0 >= 500
-            }
-            #[doc = "Returns the canonical IANA/RFC 9110 reason phrase for common status codes."]
-            #[inline]
-            pub const fn canonical_reason(self) -> Option<&'static str> {
-                let r = marbhttp_header_secure::canonical_reason(self.0);
-                if r.is_empty() {
-                    None
-                } else {
-                    Some(r)
-                }
-            }
-        }
-    };
-}
-def_status_consts!(
-    CONTINUE = 100 => "`100 Continue`",
-    SWITCHING_PROTOCOLS = 101 => "`101 Switching Protocols`",
-    EARLY_HINTS = 103 => "`103 Early Hints`",
-    OK = 200 => "`200 OK`",
-    CREATED = 201 => "`201 Created`",
-    ACCEPTED = 202 => "`202 Accepted`",
-    NON_AUTHORITATIVE_INFORMATION = 203 => "`203 Non-Authoritative Information`",
-    NO_CONTENT = 204 => "`204 No Content`",
-    RESET_CONTENT = 205 => "`205 Reset Content`",
-    PARTIAL_CONTENT = 206 => "`206 Partial Content`",
-    MULTIPLE_CHOICES = 300 => "`300 Multiple Choices`",
-    MOVED_PERMANENTLY = 301 => "`301 Moved Permanently`",
-    FOUND = 302 => "`302 Found`",
-    SEE_OTHER = 303 => "`303 See Other`",
-    NOT_MODIFIED = 304 => "`304 Not Modified`",
-    TEMPORARY_REDIRECT = 307 => "`307 Temporary Redirect`",
-    PERMANENT_REDIRECT = 308 => "`308 Permanent Redirect`",
-    BAD_REQUEST = 400 => "`400 Bad Request`",
-    UNAUTHORIZED = 401 => "`401 Unauthorized`",
-    PAYMENT_REQUIRED = 402 => "`402 Payment Required`",
-    FORBIDDEN = 403 => "`403 Forbidden`",
-    NOT_FOUND = 404 => "`404 Not Found`",
-    METHOD_NOT_ALLOWED = 405 => "`405 Method Not Allowed`",
-    NOT_ACCEPTABLE = 406 => "`406 Not Acceptable`",
-    PROXY_AUTHENTICATION_REQUIRED = 407 => "`407 Proxy Authentication Required`",
-    REQUEST_TIMEOUT = 408 => "`408 Request Timeout`",
-    CONFLICT = 409 => "`409 Conflict`",
-    GONE = 410 => "`410 Gone`",
-    LENGTH_REQUIRED = 411 => "`411 Length Required`",
-    PRECONDITION_FAILED = 412 => "`412 Precondition Failed`",
-    PAYLOAD_TOO_LARGE = 413 => "`413 Payload Too Large`",
-    URI_TOO_LONG = 414 => "`414 URI Too Long`",
-    UNSUPPORTED_MEDIA_TYPE = 415 => "`415 Unsupported Media Type`",
-    RANGE_NOT_SATISFIABLE = 416 => "`416 Range Not Satisfiable`",
-    EXPECTATION_FAILED = 417 => "`417 Expectation Failed`",
-    MISDIRECTED_REQUEST = 421 => "`421 Misdirected Request`",
-    UNPROCESSABLE_ENTITY = 422 => "`422 Unprocessable Entity`",
-    UPGRADE_REQUIRED = 426 => "`426 Upgrade Required`",
-    PRECONDITION_REQUIRED = 428 => "`428 Precondition Required`",
-    TOO_MANY_REQUESTS = 429 => "`429 Too Many Requests`",
-    REQUEST_HEADER_FIELDS_TOO_LARGE = 431 => "`431 Request Header Fields Too Large`",
-    UNAVAILABLE_FOR_LEGAL_REASONS = 451 => "`451 Unavailable For Legal Reasons`",
-    INTERNAL_SERVER_ERROR = 500 => "`500 Internal Server Error`",
-    NOT_IMPLEMENTED = 501 => "`501 Not Implemented`",
-    BAD_GATEWAY = 502 => "`502 Bad Gateway`",
-    SERVICE_UNAVAILABLE = 503 => "`503 Service Unavailable`",
-    GATEWAY_TIMEOUT = 504 => "`504 Gateway Timeout`",
-    HTTP_VERSION_NOT_SUPPORTED = 505 => "`505 HTTP Version Not Supported`",
-    INSUFFICIENT_STORAGE = 507 => "`507 Insufficient Storage`",
-    LOOP_DETECTED = 508 => "`508 Loop Detected`",
-    NETWORK_AUTHENTICATION_REQUIRED = 511 => "`511 Network Authentication Required`",
+macro_rules! def_status_consts { ($($c:ident = $v:literal => $doc:literal),* $(,)?) => {
+            impl StatusCode { $(#[doc = $doc] pub const $c: Self = Self($v);)*
+                #[doc = "Validates and constructs a [`StatusCode`] if `code` is in `100..=599`."] #[inline] pub const fn from_u16(code: u16) -> Option<Self> { if code >= 100 && code <= 599 { Some(Self(code)) } else { None } }
+                #[doc = "Parses a 3-digit ASCII HTTP status code (`100..=599`)."] #[inline] pub const fn from_bytes(b: &[u8]) -> Option<Self> { if b.len() != 3 { return None; } let (d0, d1, d2) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0'), b[2].wrapping_sub(b'0')); if d0 <= 9 && d1 <= 9 && d2 <= 9 { Self::from_u16((d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16)) } else { None } }
+                #[doc = "Returns the numeric status code (`100..=599`)."] #[inline] pub const fn as_u16(self) -> u16 { self.0 } #[doc = "Returns `true` for `1xx` informational status codes."] #[inline] pub const fn is_informational(self) -> bool { self.0 < 200 }
+                #[doc = "Returns `true` for `2xx` success status codes."] #[inline] pub const fn is_success(self) -> bool { self.0 >= 200 && self.0 < 300 } #[doc = "Returns `true` for `3xx` redirection status codes."] #[inline] pub const fn is_redirection(self) -> bool { self.0 >= 300 && self.0 < 400 }
+                #[doc = "Returns `true` for `4xx` client error status codes."] #[inline] pub const fn is_client_error(self) -> bool { self.0 >= 400 && self.0 < 500 } #[doc = "Returns `true` for `5xx` server error status codes."] #[inline] pub const fn is_server_error(self) -> bool { self.0 >= 500 }
+                #[doc = "Returns the canonical IANA/RFC 9110 reason phrase for common status codes."] #[inline] pub const fn canonical_reason(self) -> Option<&'static str> { let r = marbhttp_header_secure::canonical_reason(self.0); if r.is_empty() { None } else { Some(r) } }
+            } }; }
+def_status_consts!( CONTINUE = 100 => "`100 Continue`", SWITCHING_PROTOCOLS = 101 => "`101 Switching Protocols`", EARLY_HINTS = 103 => "`103 Early Hints`",
+    OK = 200 => "`200 OK`", CREATED = 201 => "`201 Created`", ACCEPTED = 202 => "`202 Accepted`", NON_AUTHORITATIVE_INFORMATION = 203 => "`203 Non-Authoritative Information`", NO_CONTENT = 204 => "`204 No Content`", RESET_CONTENT = 205 => "`205 Reset Content`", PARTIAL_CONTENT = 206 => "`206 Partial Content`",
+    MULTIPLE_CHOICES = 300 => "`300 Multiple Choices`", MOVED_PERMANENTLY = 301 => "`301 Moved Permanently`", FOUND = 302 => "`302 Found`", SEE_OTHER = 303 => "`303 See Other`", NOT_MODIFIED = 304 => "`304 Not Modified`", TEMPORARY_REDIRECT = 307 => "`307 Temporary Redirect`", PERMANENT_REDIRECT = 308 => "`308 Permanent Redirect`",
+    BAD_REQUEST = 400 => "`400 Bad Request`", UNAUTHORIZED = 401 => "`401 Unauthorized`", PAYMENT_REQUIRED = 402 => "`402 Payment Required`", FORBIDDEN = 403 => "`403 Forbidden`", NOT_FOUND = 404 => "`404 Not Found`", METHOD_NOT_ALLOWED = 405 => "`405 Method Not Allowed`", NOT_ACCEPTABLE = 406 => "`406 Not Acceptable`", PROXY_AUTHENTICATION_REQUIRED = 407 => "`407 Proxy Authentication Required`", REQUEST_TIMEOUT = 408 => "`408 Request Timeout`", CONFLICT = 409 => "`409 Conflict`", GONE = 410 => "`410 Gone`", LENGTH_REQUIRED = 411 => "`411 Length Required`", PRECONDITION_FAILED = 412 => "`412 Precondition Failed`", PAYLOAD_TOO_LARGE = 413 => "`413 Payload Too Large`", URI_TOO_LONG = 414 => "`414 URI Too Long`", UNSUPPORTED_MEDIA_TYPE = 415 => "`415 Unsupported Media Type`", RANGE_NOT_SATISFIABLE = 416 => "`416 Range Not Satisfiable`", EXPECTATION_FAILED = 417 => "`417 Expectation Failed`", MISDIRECTED_REQUEST = 421 => "`421 Misdirected Request`", UNPROCESSABLE_ENTITY = 422 => "`422 Unprocessable Entity`", UPGRADE_REQUIRED = 426 => "`426 Upgrade Required`", PRECONDITION_REQUIRED = 428 => "`428 Precondition Required`", TOO_MANY_REQUESTS = 429 => "`429 Too Many Requests`", REQUEST_HEADER_FIELDS_TOO_LARGE = 431 => "`431 Request Header Fields Too Large`", UNAVAILABLE_FOR_LEGAL_REASONS = 451 => "`451 Unavailable For Legal Reasons`",
+    INTERNAL_SERVER_ERROR = 500 => "`500 Internal Server Error`", NOT_IMPLEMENTED = 501 => "`501 Not Implemented`", BAD_GATEWAY = 502 => "`502 Bad Gateway`", SERVICE_UNAVAILABLE = 503 => "`503 Service Unavailable`", GATEWAY_TIMEOUT = 504 => "`504 Gateway Timeout`", HTTP_VERSION_NOT_SUPPORTED = 505 => "`505 HTTP Version Not Supported`", INSUFFICIENT_STORAGE = 507 => "`507 Insufficient Storage`", LOOP_DETECTED = 508 => "`508 Loop Detected`", NETWORK_AUTHENTICATION_REQUIRED = 511 => "`511 Network Authentication Required`",
 );
 impl Default for StatusCode {
     #[inline]
@@ -744,66 +452,17 @@ impl<'b> HeaderSink<'b> for CompatSliceSink<'_, 'b> {
         }
     }
 }
-macro_rules! def_parser_config {
-    ($($s:ident / $w:ident / $g:ident),* $(,)?) => {
-        #[doc = "Configuration for opt-in HTTP/1.x leniency in the compatibility parser APIs."]
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-        pub struct ParserConfig {
-            $(pub(crate) $s: bool,)*
-        }
-        impl ParserConfig {
-            #[doc = "Creates a strict `ParserConfig` with all leniency options disabled."]
-            #[inline(always)]
-            pub const fn new() -> Self {
-                Self { $($s: false,)* }
-            }
-            $(
-                #[doc = "Sets the corresponding parser leniency option in place."]
-                pub fn $s(&mut self, value: bool) -> &mut Self {
-                    self.$s = value;
-                    self
-                }
-                #[doc = "Consuming builder setter for the corresponding parser leniency option."]
-                #[inline(always)]
-                pub const fn $w(mut self, value: bool) -> Self {
-                    self.$s = value;
-                    self
-                }
-                #[doc = "Returns whether the corresponding parser leniency option is enabled."]
-                #[inline(always)]
-                pub const fn $g(&self) -> bool {
-                    self.$s
-                }
-            )*
-            #[doc = "Parses an HTTP/1.x request using this configuration."]
-            pub fn parse_request<'b>(&self, req: &mut Request<'_, 'b>, buf: &'b [u8]) -> Result<usize> {
-                req.parse_cfg(buf, &span::SpanConfig::from(self))
-            }
-            #[doc = "Parses an HTTP/1.x request into uninitialized header storage using this configuration."]
-            pub fn parse_request_with_uninit_headers<'h, 'b>(
-                &self,
-                req: &mut Request<'h, 'b>,
-                buf: &'b [u8],
-                h: &'h mut [MaybeUninit<Header<'b>>],
-            ) -> Result<usize> {
-                req.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h)
-            }
-            #[doc = "Parses an HTTP/1.x response using this configuration."]
-            pub fn parse_response<'b>(&self, resp: &mut Response<'_, 'b>, buf: &'b [u8]) -> Result<usize> {
-                resp.parse_cfg(buf, &span::SpanConfig::from(self))
-            }
-            #[doc = "Parses an HTTP/1.x response into uninitialized header storage using this configuration."]
-            pub fn parse_response_with_uninit_headers<'h, 'b>(
-                &self,
-                resp: &mut Response<'h, 'b>,
-                buf: &'b [u8],
-                h: &'h mut [MaybeUninit<Header<'b>>],
-            ) -> Result<usize> {
-                resp.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h)
-            }
-        }
-    };
-}
+macro_rules! def_parser_config { ($($s:ident / $w:ident / $g:ident),* $(,)?) => {
+            #[doc = "Configuration for opt-in HTTP/1.x leniency in the compatibility parser APIs."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct ParserConfig { $(pub(crate) $s: bool,)* } impl ParserConfig {
+                #[doc = "Creates a strict `ParserConfig` with all leniency options disabled."] #[inline(always)] pub const fn new() -> Self { Self { $($s: false,)* } }
+                $(#[doc = "Sets the corresponding parser leniency option in place."] pub fn $s(&mut self, value: bool) -> &mut Self { self.$s = value; self }
+                #[doc = "Consuming builder setter for the corresponding parser leniency option."] #[inline(always)] pub const fn $w(mut self, value: bool) -> Self { self.$s = value; self }
+                #[doc = "Returns whether the corresponding parser leniency option is enabled."] #[inline(always)] pub const fn $g(&self) -> bool { self.$s })*
+                #[doc = "Parses an HTTP/1.x request using this configuration."] pub fn parse_request<'b>(&self, req: &mut Request<'_, 'b>, buf: &'b [u8]) -> Result<usize> { req.parse_cfg(buf, &span::SpanConfig::from(self)) }
+                #[doc = "Parses an HTTP/1.x request into uninitialized header storage using this configuration."] pub fn parse_request_with_uninit_headers<'h, 'b>(&self, req: &mut Request<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { req.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h) }
+                #[doc = "Parses an HTTP/1.x response using this configuration."] pub fn parse_response<'b>(&self, resp: &mut Response<'_, 'b>, buf: &'b [u8]) -> Result<usize> { resp.parse_cfg(buf, &span::SpanConfig::from(self)) }
+                #[doc = "Parses an HTTP/1.x response into uninitialized header storage using this configuration."] pub fn parse_response_with_uninit_headers<'h, 'b>(&self, resp: &mut Response<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { resp.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h) }
+            } }; }
 def_parser_config!(
     allow_spaces_after_header_name_in_responses / with_allow_spaces_after_header_name_in_responses / spaces_after_header_name_in_responses_are_allowed,
     allow_obsolete_multiline_headers_in_responses / with_allow_obsolete_multiline_headers_in_responses / obsolete_multiline_headers_in_responses_are_allowed,
@@ -814,118 +473,23 @@ def_parser_config!(
     ignore_invalid_headers_in_requests / with_ignore_invalid_headers_in_requests / invalid_headers_in_requests_are_ignored,
 );
 macro_rules! def_strict_msg {
-    (
-        $doc:literal,
-        $ty:ident,
-        $Head:ty,
-        $disp:ident,
-        $is_resp:expr,
-        ($($fdoc:literal, $f:ident : $ft:ty),* $(,)?),
-        |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr,
-        |$s:ident, $b:ident, $c:ident| $line:expr $(,)?
-    ) => {
-        #[doc = $doc]
-        #[derive(Debug, Eq, PartialEq)]
-        pub struct $ty<'headers, 'buf> {
-            $(
-                #[doc = $fdoc]
-                pub $f: Option<$ft>,
-            )*
-            #[doc = "Slice of parsed headers referencing `buf`."]
-            pub headers: &'headers mut [Header<'buf>],
-        }
-        impl<'h, 'b> $ty<'h, 'b> {
-            #[doc = "Creates a new message backed by `headers`."]
-            #[inline]
-            pub fn new(headers: &'h mut [Header<'b>]) -> Self {
-                Self { $($f: None,)* headers }
-            }
-            #[cold]
-            #[inline(never)]
-            fn parse_core_slow(
-                &mut self,
-                $b: &'b [u8],
-                $c: &span::SpanConfig,
-                dst: &mut [MaybeUninit<Header<'b>>],
-            ) -> Result<(usize, usize)> {
-                $(self.$f = None;)*
-                let ($s, mut sink) = (self, CompatSliceSink(dst));
-                DiagOutcome::into_compat(
-                    $line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None)),
-                )
-            }
-            #[inline(always)]
-            fn parse_core<const RESTORE_ON_ERR: bool>(
-                &mut self,
-                $fb: &'b [u8],
-                $fc: &span::SpanConfig,
-                out: &mut [MaybeUninit<Header<'b>>],
-            ) -> Result<(usize, usize)> {
-                if $fb.len() <= simd::MAX_TOTAL {
-                    let mut $fh = <$Head>::default();
-                    match $disp::<RESTORE_ON_ERR>($fb, &mut $fh, out) {
-                        Ok((pos, $fa)) => {
-                            let $fs = self;
-                            $fast;
-                            return Ok(Status::Complete((pos, $fh.count)));
-                        }
-                        Err(span::Error::Incomplete) => {
-                            $(self.$f = None;)*
-                            return Ok(Status::Partial);
-                        }
-                        Err(_) => {}
-                    }
-                }
-                self.parse_core_slow($fb, $fc, out)
-            }
-            #[inline(always)]
-            fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> {
-                let o = core::mem::take(&mut self.headers);
-                match self.parse_core::<true>(buf, cfg, simd::slice_as_uninit_mut(o)) {
-                    // SAFETY: `parse_core` guarantees `c <= o.len()`.
-                    Ok(Status::Complete((pos, c))) => {
-                        self.headers = unsafe { o.get_unchecked_mut(..c) };
-                        Ok(Status::Complete(pos))
-                    }
-                    r => {
-                        self.headers = o;
-                        r.map(|_| Status::Partial)
-                    }
-                }
-            }
-            #[inline]
-            fn parse_uninit_cfg(
-                &mut self,
-                buf: &'b [u8],
-                cfg: &span::SpanConfig,
-                h: &'h mut [MaybeUninit<Header<'b>>],
-            ) -> Result<usize> {
-                match self.parse_core::<false>(buf, cfg, h)? {
-                    // SAFETY: `c <= h.len()` elements were initialized by `parse_core`.
-                    Status::Complete((pos, c)) => {
-                        self.headers = unsafe { simd::assume_init_slice_mut(h, c) };
-                        Ok(Status::Complete(pos))
-                    }
-                    Status::Partial => Ok(Status::Partial),
-                }
-            }
-            #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."]
-            #[inline]
-            pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> {
-                self.parse_cfg(buf, &span::SpanConfig::new())
-            }
-            #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."]
-            #[inline]
-            pub fn parse_with_uninit_headers(
-                &mut self,
-                buf: &'b [u8],
-                h: &'h mut [MaybeUninit<Header<'b>>],
-            ) -> Result<usize> {
-                self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h)
-            }
-        }
-    };
-}
+        ($doc:literal, $ty:ident, $Head:ty, $disp:ident, $is_resp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
+            #[doc = $doc] #[derive(Debug, Eq, PartialEq)] pub struct $ty<'headers, 'buf> { $(#[doc = $fdoc] pub $f: Option<$ft>,)* #[doc = "Slice of parsed headers referencing `buf`."] pub headers: &'headers mut [Header<'buf>] } impl<'h, 'b> $ty<'h, 'b> {
+                #[doc = "Creates a new message backed by `headers`."] #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
+                #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> { $(self.$f = None;)* let ($s, mut sink) = (self, CompatSliceSink(dst));
+                    DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None))) }
+                #[inline(always)] fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> { if $fb.len() <= simd::MAX_TOTAL {
+                        let mut $fh = <$Head>::default(); match $disp::<RESTORE_ON_ERR>($fb, &mut $fh, out) { Ok((pos, $fa)) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
+                            Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); } Err(_) => {} } } self.parse_core_slow($fb, $fc, out) }
+                #[inline(always)] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> { let o = core::mem::take(&mut self.headers); match self.parse_core::<true>(buf, cfg, simd::slice_as_uninit_mut(o)) {
+                        // SAFETY: `parse_core` guarantees `c <= o.len()`.
+                        Ok(Status::Complete((pos, c))) => { self.headers = unsafe { o.get_unchecked_mut(..c) }; Ok(Status::Complete(pos)) } r => { self.headers = o; r.map(|_| Status::Partial) } } }
+                #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { match self.parse_core::<false>(buf, cfg, h)? {
+                        // SAFETY: `c <= h.len()` elements were initialized by `parse_core`.
+                        Status::Complete((pos, c)) => { self.headers = unsafe { simd::assume_init_slice_mut(h, c) }; Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial), } }
+                #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."] #[inline] pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_cfg(buf, &span::SpanConfig::new()) }
+                #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."] #[inline] pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) }
+            } }; }
 #[inline(always)]
 fn dispatch_req_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span::RequestHead, o: &mut [MaybeUninit<Header<'b>>]) -> result::Result<(usize, bool), span::Error> {
     simd::dispatch_parse_compat::<RESTORE_ON_ERR>(b, h, o).map(|p| (p, true))
@@ -934,71 +498,18 @@ fn dispatch_req_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span
 fn dispatch_resp_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span::ResponseHead, o: &mut [MaybeUninit<Header<'b>>]) -> result::Result<(usize, bool), span::Error> {
     simd::dispatch_parse_response_compat_ascii::<RESTORE_ON_ERR>(b, h, o)
 }
-def_strict_msg!(
-    "Parsed HTTP/1.x request referencing slices of the input buffer.",
-    Request,
-    span::RequestHead,
-    dispatch_req_compat,
-    false,
-    (
-        "Parsed HTTP request method (e.g. `\"GET\"`).",
-        method: &'buf str,
-        "Parsed HTTP request target/path.",
-        path: &'buf str,
-        "HTTP/1.x minor version (`0` or `1`).",
-        version: u8,
-    ),
-    |r, b, _c, h, _ascii| {
+def_strict_msg!( "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, dispatch_req_compat, false,
+    ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8), |r, b, _c, h, _ascii| {
         // SAFETY: `$disp` validated `h.method` and `h.path` as in-bounds ASCII spans within `b`.
-        (r.method, r.path, r.version) = (
-            Some(unsafe { simd::span_str_unchecked(b, h.method) }),
-            Some(unsafe { simd::span_str_unchecked(b, h.path) }),
-            Some(h.version),
-        );
-    },
-    |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| {
-        (r.method, r.path, r.version) = (
-            Some(simd::ascii_or_empty(ms.as_slice(b))),
-            Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")),
-            Some(v),
-        );
-        p
-    }),
+        (r.method, r.path, r.version) = (Some(unsafe { simd::span_str_unchecked(b, h.method) }), Some(unsafe { simd::span_str_unchecked(b, h.path) }), Some(h.version)); },
+    |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v)); p })
 );
-def_strict_msg!(
-    "Parsed HTTP/1.x response referencing slices of the input buffer.",
-    Response,
-    span::ResponseHead,
-    dispatch_resp_compat,
-    true,
-    (
-        "HTTP/1.x minor version (`0` or `1`).",
-        version: u8,
-        "Three-digit HTTP status code (e.g. `200`).",
-        code: u16,
-        "ASCII reason phrase (empty if non-ASCII).",
-        reason: &'buf str,
-    ),
-    |r, b, c, h, ascii| {
-        let mut sl = h.reason.as_slice(b);
-        if c.allow_multiple_spaces_in_response_status_delimiters {
-            while let Some(rest) = sl.strip_prefix(b" ") {
-                sl = rest;
-            }
-        }
-        // SAFETY: `ascii` is `true` only when SIMD scanning proved every byte of `h.reason` is in `0x20..=0x7e`; stripping leading ASCII spaces preserves ASCII validity.
-        let reason = if ascii {
-            unsafe { simd::ascii_str_unchecked(sl) }
-        } else {
-            simd::ascii_or_empty(sl)
-        };
-        (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason));
-    },
-    |r, b, c| scalar_resp_line(b, c.allow_multiple_spaces_in_response_status_delimiters, false, false).map(|(v, co, rs, p)| {
-        (r.version, r.code, r.reason) = (Some(v), Some(co), Some(simd::ascii_or_empty(rs.as_slice(b))));
-        p
-    }),
-);
+def_strict_msg!( "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, dispatch_resp_compat, true,
+        ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str), |r, b, c, h, ascii| { let mut sl = h.reason.as_slice(b);
+            if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = sl.strip_prefix(b" ") { sl = rest; } }
+            // SAFETY: `ascii` is `true` only when SIMD scanning proved every byte of `h.reason` is in `0x20..=0x7e`; stripping leading ASCII spaces preserves ASCII validity.
+            let reason = if ascii { unsafe { simd::ascii_str_unchecked(sl) } } else { simd::ascii_or_empty(sl) }; (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason)); },
+        |r, b, c| scalar_resp_line(b, c.allow_multiple_spaces_in_response_status_delimiters, false, false).map(|(v, co, rs, p)| { (r.version, r.code, r.reason) = (Some(v), Some(co), Some(simd::ascii_or_empty(rs.as_slice(b)))); p }) );
 #[doc = "A single parsed HTTP header name and raw value slice."]
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct Header<'a> {
@@ -1519,17 +1030,7 @@ pub mod cond {
     use core::fmt;
     use marbhttp_header_secure::trim_ows;
 
-    def_err_enum!(
-        #[doc = "Errors returned when parsing HTTP-date, ETag, Cache-Control, Vary, Age, or Retry-After header values."]
-        pub enum CondError {
-            InvalidDate => "invalid HTTP-date",
-            InvalidETag => "invalid entity-tag",
-            InvalidCacheControl => "invalid Cache-Control directive",
-            InvalidVary => "invalid Vary header",
-            InvalidAge => "invalid Age header",
-            InvalidRetryAfter => "invalid Retry-After header",
-        }
-    );
+    def_err_enum!(#[doc = "Errors returned when parsing HTTP-date, ETag, Cache-Control, Vary, Age, or Retry-After header values."] pub enum CondError { InvalidDate => "invalid HTTP-date", InvalidETag => "invalid entity-tag", InvalidCacheControl => "invalid Cache-Control directive", InvalidVary => "invalid Vary header", InvalidAge => "invalid Age header", InvalidRetryAfter => "invalid Retry-After header" });
     #[doc = "Parsed RFC 9110 §5.6.7 HTTP-date in GMT/UTC."]
     #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct HttpDate {
@@ -2183,163 +1684,30 @@ pub mod cond {
         #[doc = "`stale-if-error=<delta-seconds>` directive (RFC 5861)."]
         pub stale_if_error: Option<u32>,
     }
-    macro_rules! cc_flag_fns {
-        ($($doc:literal, $fn:ident / $with:ident => $bit:ident = $val:expr),* $(,)?) => {
-            $(const $bit: u16 = $val;)*
-            impl CacheControl {
-                #[doc = "Parses an RFC 9111 §5.2 `Cache-Control` header value."]
-                #[inline]
-                pub fn parse(input: &[u8]) -> Result<Self, CondError> {
-                    parse_cache_control(input)
-                }
-                $(
-                    #[doc = $doc]
-                    #[inline(always)]
-                    pub const fn $fn(self) -> bool {
-                        (self.flags & $bit) != 0
-                    }
-                    #[doc = "Consuming builder setter for the corresponding `Cache-Control` flag directive."]
-                    #[inline(always)]
-                    pub const fn $with(mut self, value: bool) -> Self {
-                        if value {
-                            self.flags |= $bit;
-                        } else {
-                            self.flags &= !$bit;
-                        }
-                        self
-                    }
-                )*
-                #[doc = "Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present)."]
-                #[inline]
-                pub fn merge(&mut self, other: Self) {
-                    self.flags |= other.flags;
-                    (
-                        self.max_age,
-                        self.s_maxage,
-                        self.min_fresh,
-                        self.stale_while_revalidate,
-                        self.stale_if_error,
-                    ) = (
-                        other.max_age.or(self.max_age),
-                        other.s_maxage.or(self.s_maxage),
-                        other.min_fresh.or(self.min_fresh),
-                        other.stale_while_revalidate.or(self.stale_while_revalidate),
-                        other.stale_if_error.or(self.stale_if_error),
-                    );
-                    self.max_stale = if other.has_max_stale() {
-                        other.max_stale
-                    } else {
-                        other.max_stale.or(self.max_stale)
-                    };
-                }
-                #[inline(always)]
-                fn write_directives<E>(&self, mut push: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
-                    let mut first = true;
-                    let mut sep = |p: &mut dyn FnMut(&[u8]) -> Result<(), E>| -> Result<(), E> {
-                        if !first {
-                            p(b", ")?;
-                        }
-                        first = false;
-                        Ok(())
-                    };
-                    if self.flags != 0 {
-                        const FLAG_DIRECTIVES: [(u16, &[u8]); 10] = [
-                            (CC_PUBLIC, b"public"),
-                            (CC_PRIVATE, b"private"),
-                            (CC_NO_CACHE, b"no-cache"),
-                            (CC_NO_STORE, b"no-store"),
-                            (CC_NO_TRANSFORM, b"no-transform"),
-                            (CC_ONLY_IF_CACHED, b"only-if-cached"),
-                            (CC_MUST_REVALIDATE, b"must-revalidate"),
-                            (CC_PROXY_REVALIDATE, b"proxy-revalidate"),
-                            (CC_IMMUTABLE, b"immutable"),
-                            (CC_MUST_UNDERSTAND, b"must-understand"),
-                        ];
-                        for (bit, name) in FLAG_DIRECTIVES {
-                            if (self.flags & bit) != 0 {
-                                sep(&mut push)?;
-                                push(name)?;
-                            }
-                        }
-                    }
-                    let mut tmp = [0u8; 20];
-                    if let Some(v) = self.max_stale {
-                        sep(&mut push)?;
-                        push(b"max-stale=")?;
-                        if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) {
-                            push(&tmp[..n])?;
-                        }
-                    } else if self.has_max_stale() {
-                        sep(&mut push)?;
-                        push(b"max-stale")?;
-                    }
-                    let delta_directives = [
-                        (self.max_age, b"max-age=".as_slice()),
-                        (self.s_maxage, b"s-maxage="),
-                        (self.min_fresh, b"min-fresh="),
-                        (self.stale_while_revalidate, b"stale-while-revalidate="),
-                        (self.stale_if_error, b"stale-if-error="),
-                    ];
-                    for (val, pfx) in delta_directives {
-                        if let Some(v) = val {
-                            sep(&mut push)?;
-                            push(pfx)?;
-                            if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) {
-                                push(&tmp[..n])?;
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                #[doc = "Encodes these `Cache-Control` directives into `out` without allocation."]
-                #[inline]
-                pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-                    let s = out.len();
-                    if self.write_directives(|x| out.try_extend_from_slice(x)).is_err() {
-                        out.truncate(s);
-                        return Err(crate::SinkOverflow);
-                    }
-                    Ok(out.len() - s)
-                }
-                #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."]
-                #[inline]
-                pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-                    self.encode(&mut crate::SliceSink::new(dst)).ok()
-                }
-                #[doc = "Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`)."]
-                #[inline]
-                pub fn freshness_lifetime(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>) -> Option<u64> {
-                    if is_shared && let Some(s) = self.s_maxage {
-                        Some(s as u64)
-                    } else if let Some(m) = self.max_age {
-                        Some(m as u64)
-                    } else if let (Some(d), Some(e)) = (date, expires) {
-                        Some(e.to_unix_secs().saturating_sub(d.to_unix_secs()).max(0) as u64)
-                    } else {
-                        None
-                    }
-                }
-                #[doc = "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`)."]
-                #[inline]
-                pub fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> {
-                    self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64))
-                }
-            }
-        };
-    }
-    cc_flag_fns!(
-        "Returns `true` if `no-cache` was present.", no_cache / with_no_cache => CC_NO_CACHE = 1 << 0,
-        "Returns `true` if `no-store` was present.", no_store / with_no_store => CC_NO_STORE = 1 << 1,
-        "Returns `true` if `no-transform` was present.", no_transform / with_no_transform => CC_NO_TRANSFORM = 1 << 2,
-        "Returns `true` if `only-if-cached` was present.", only_if_cached / with_only_if_cached => CC_ONLY_IF_CACHED = 1 << 3,
-        "Returns `true` if `public` was present.", public / with_public => CC_PUBLIC = 1 << 4,
-        "Returns `true` if `private` was present.", private / with_private => CC_PRIVATE = 1 << 5,
-        "Returns `true` if `must-revalidate` was present.", must_revalidate / with_must_revalidate => CC_MUST_REVALIDATE = 1 << 6,
-        "Returns `true` if `proxy-revalidate` was present.", proxy_revalidate / with_proxy_revalidate => CC_PROXY_REVALIDATE = 1 << 7,
-        "Returns `true` if `immutable` was present.", immutable / with_immutable => CC_IMMUTABLE = 1 << 8,
-        "Returns `true` if `must-understand` was present.", must_understand / with_must_understand => CC_MUST_UNDERSTAND = 1 << 9,
-        "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale / with_has_max_stale => CC_MAX_STALE = 1 << 10,
-    );
+    macro_rules! cc_flag_fns { ($($doc:literal, $fn:ident / $with:ident => $bit:ident = $val:expr),* $(,)?) => { $(const $bit: u16 = $val;)* impl CacheControl {
+                #[doc = "Parses an RFC 9111 §5.2 `Cache-Control` header value."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_cache_control(input) }
+                $(#[doc = $doc] #[inline(always)] pub const fn $fn(self) -> bool { (self.flags & $bit) != 0 }
+                #[doc = "Consuming builder setter for the corresponding `Cache-Control` flag directive."] #[inline(always)] pub const fn $with(mut self, value: bool) -> Self { if value { self.flags |= $bit; } else { self.flags &= !$bit; } self })*
+                #[doc = "Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present)."] #[inline] pub fn merge(&mut self, other: Self) { self.flags |= other.flags; (self.max_age, self.s_maxage, self.min_fresh, self.stale_while_revalidate, self.stale_if_error) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh), other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error)); self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) }; }
+                #[inline(always)] fn write_directives<E>(&self, mut push: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> { let mut first = true;
+                    let mut sep = |p: &mut dyn FnMut(&[u8]) -> Result<(), E>| -> Result<(), E> { if !first { p(b", ")?; } first = false; Ok(()) }; if self.flags != 0 {
+                        for (bit, name) in [(CC_PUBLIC, b"public".as_slice()), (CC_PRIVATE, b"private"), (CC_NO_CACHE, b"no-cache"), (CC_NO_STORE, b"no-store"), (CC_NO_TRANSFORM, b"no-transform"), (CC_ONLY_IF_CACHED, b"only-if-cached"), (CC_MUST_REVALIDATE, b"must-revalidate"), (CC_PROXY_REVALIDATE, b"proxy-revalidate"), (CC_IMMUTABLE, b"immutable"), (CC_MUST_UNDERSTAND, b"must-understand")] {
+                            if (self.flags & bit) != 0 { sep(&mut push)?; push(name)?; } } } let mut tmp = [0u8; 20];
+                    if let Some(v) = self.max_stale { sep(&mut push)?; push(b"max-stale=")?; if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) { push(&tmp[..n])?; } } else if self.has_max_stale() { sep(&mut push)?; push(b"max-stale")?; }
+                    for (val, pfx) in [(self.max_age, b"max-age=".as_slice()), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] {
+                        if let Some(v) = val { sep(&mut push)?; push(pfx)?; if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) { push(&tmp[..n])?; } } } Ok(()) }
+                #[doc = "Encodes these `Cache-Control` directives into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> { let s = out.len(); if self.write_directives(|x| out.try_extend_from_slice(x)).is_err() { out.truncate(s); return Err(crate::SinkOverflow); } Ok(out.len() - s) }
+                #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { self.encode(&mut crate::SliceSink::new(dst)).ok() }
+                #[doc = "Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`)."] #[inline] pub fn freshness_lifetime(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>) -> Option<u64> {
+                    if is_shared && let Some(s) = self.s_maxage { Some(s as u64) } else if let Some(m) = self.max_age { Some(m as u64) } else if let (Some(d), Some(e)) = (date, expires) { Some(e.to_unix_secs().saturating_sub(d.to_unix_secs()).max(0) as u64) } else { None } }
+                #[doc = "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`)."] #[inline] pub fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> { self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64)) }
+            } }; }
+    cc_flag_fns!( "Returns `true` if `no-cache` was present.", no_cache / with_no_cache => CC_NO_CACHE = 1 << 0, "Returns `true` if `no-store` was present.", no_store / with_no_store => CC_NO_STORE = 1 << 1,
+        "Returns `true` if `no-transform` was present.", no_transform / with_no_transform => CC_NO_TRANSFORM = 1 << 2, "Returns `true` if `only-if-cached` was present.", only_if_cached / with_only_if_cached => CC_ONLY_IF_CACHED = 1 << 3,
+        "Returns `true` if `public` was present.", public / with_public => CC_PUBLIC = 1 << 4, "Returns `true` if `private` was present.", private / with_private => CC_PRIVATE = 1 << 5,
+        "Returns `true` if `must-revalidate` was present.", must_revalidate / with_must_revalidate => CC_MUST_REVALIDATE = 1 << 6, "Returns `true` if `proxy-revalidate` was present.", proxy_revalidate / with_proxy_revalidate => CC_PROXY_REVALIDATE = 1 << 7,
+        "Returns `true` if `immutable` was present.", immutable / with_immutable => CC_IMMUTABLE = 1 << 8, "Returns `true` if `must-understand` was present.", must_understand / with_must_understand => CC_MUST_UNDERSTAND = 1 << 9,
+        "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale / with_has_max_stale => CC_MAX_STALE = 1 << 10, );
     crate::impl_typed_header!(CacheControl, CondError, CacheControl);
     impl<'a> crate::CombinableTypedHeader<'a> for CacheControl {
         #[inline]
@@ -2550,18 +1918,7 @@ pub mod uri {
     pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
         parse_target(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? })
     }
-    crate::def_err_enum!(
-        #[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."]
-        pub enum PathNormError {
-            Empty => "empty URI path",
-            InvalidPath => "invalid URI path",
-            InvalidPercentEncoding => "invalid percent-encoding",
-            EmbeddedNul => "embedded NUL byte in URI path",
-            BufferTooSmall => "output buffer too small for normalized path",
-            PathTraversal => "URI path traversal above root",
-            PathTooDeep => "URI path exceeds maximum normalization depth",
-        }
-    );
+    crate::def_err_enum!(#[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."] pub enum PathNormError { Empty => "empty URI path", InvalidPath => "invalid URI path", InvalidPercentEncoding => "invalid percent-encoding", EmbeddedNul => "embedded NUL byte in URI path", BufferTooSmall => "output buffer too small for normalized path", PathTraversal => "URI path traversal above root", PathTooDeep => "URI path exceeds maximum normalization depth" });
     impl From<UriNormalizeError> for PathNormError {
         #[inline]
         fn from(e: UriNormalizeError) -> Self {

@@ -743,20 +743,91 @@ impl HeaderMap {
         }
         true
     }
-    #[doc = "Retains only header entries for which `f(name, value)` returns `true`, filtering in insertion order in a single pass."]
+    #[inline]
+    fn unlink_single_slot(&mut self, cur: u32, e: Slot) {
+        let kid = e.known_id() as usize;
+        let next_same = e.next_same();
+        if kid < KnownHeader::COUNT {
+            let (head, tail) = self.known.as_ref().map_or((SLOT_NONE, SLOT_NONE), |k| k[kid]);
+            if cur == head {
+                if next_same == SLOT_NONE {
+                    if let Some(k) = self.known.as_mut() {
+                        k[kid] = (SLOT_NONE, SLOT_NONE);
+                    }
+                    self.known_clear(kid);
+                    if kid < 7 {
+                        self.sec_mask &= !(1u8 << kid);
+                    }
+                } else {
+                    if let Some(k) = self.known.as_mut() {
+                        k[kid].0 = next_same;
+                    }
+                    let ns = self.entries[next_same as usize];
+                    self.entries[next_same as usize].next_same = Slot::pack_next(ns.next_same(), true, ns.known_id(), ns.is_sensitive());
+                }
+            } else {
+                let mut prev = head;
+                while prev != SLOT_NONE && self.entries[prev as usize].next_same() != cur {
+                    prev = self.entries[prev as usize].next_same();
+                }
+                if prev != SLOT_NONE {
+                    self.entries[prev as usize].set_next_same(next_same);
+                    if cur == tail
+                        && let Some(k) = self.known.as_mut()
+                    {
+                        k[kid].1 = prev;
+                    }
+                }
+            }
+        } else {
+            let n = e.name.as_slice(&self.buf);
+            let h = hash_name_ci(n, self.custom_table.seed);
+            if let Some(slot) = self.custom_table.find_by(h, |s| eq_ascii_ci_fast(self.entries[self.custom_chains[s].0 as usize].name.as_slice(&self.buf), n)) {
+                let (head, tail) = self.custom_chains[slot];
+                if cur == head {
+                    if next_same == SLOT_NONE {
+                        let chains = &mut self.custom_chains;
+                        self.custom_table.delete_at(slot, |dst, src| chains[dst] = chains[src]);
+                    } else {
+                        self.custom_chains[slot].0 = next_same;
+                        let ns = self.entries[next_same as usize];
+                        self.entries[next_same as usize].next_same = Slot::pack_next(ns.next_same(), true, ns.known_id(), ns.is_sensitive());
+                    }
+                } else {
+                    let mut prev = head;
+                    while prev != SLOT_NONE && self.entries[prev as usize].next_same() != cur {
+                        prev = self.entries[prev as usize].next_same();
+                    }
+                    if prev != SLOT_NONE {
+                        self.entries[prev as usize].set_next_same(next_same);
+                        if cur == tail {
+                            self.custom_chains[slot].1 = prev;
+                        }
+                    }
+                }
+            }
+        }
+        self.order.unlink_links(e.order, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order));
+        self.entries[cur as usize].order = IntrusiveLink::EMPTY;
+        self.entries[cur as usize].next_same = self.free_head;
+        self.wire_bytes -= e.name.len as usize + e.value.len as usize + 4;
+        self.free_head = cur;
+        self.len -= 1;
+        self.contiguous = false;
+    }
+    #[doc = "Retains only entries for which `f(name, value)` returns `true`, preserving insertion order."]
     pub fn retain(&mut self, mut f: impl FnMut(&[u8], &[u8]) -> bool) {
         if self.len == 0 {
             return;
         }
-        let (mut cur, mut any_removed) = (self.order.head().unwrap_or(ORDER_NONE), false);
+        let mut cur = self.order.head().unwrap_or(ORDER_NONE);
+        let mut any_removed = false;
         while cur != ORDER_NONE {
             let e = self.entries[cur as usize];
             let next_order = e.order.next;
             if !f(e.name.as_slice(&self.buf), e.value.as_slice(&self.buf)) {
-                self.order.unlink_links(e.order, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order));
-                (self.entries[cur as usize].order, self.entries[cur as usize].next_same) = (IntrusiveLink::EMPTY, self.free_head);
-                self.wire_bytes -= e.name.len as usize + e.value.len as usize + 4;
-                (self.free_head, self.len, self.contiguous, any_removed) = (cur, self.len - 1, false, true);
+                self.unlink_single_slot(cur, e);
+                any_removed = true;
             }
             cur = next_order;
         }
@@ -767,11 +838,16 @@ impl HeaderMap {
             self.clear_tables();
             self.entries.clear();
             self.buf.clear();
-            (self.order, self.free_head, self.wire_bytes, self.may_have_underscore, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) = (IntrusiveList::EMPTY, SLOT_NONE, 0, false, true, 0, 0, 0);
+            self.order = IntrusiveList::EMPTY;
+            self.free_head = SLOT_NONE;
+            self.wire_bytes = 0;
+            self.may_have_underscore = false;
+            self.contiguous = true;
+            self.sec_mask = 0;
+            self.max_name_len = 0;
+            self.max_val_len = 0;
         } else if self.should_compact() {
             self.compact();
-        } else {
-            self.rebuild_tables_from_order();
         }
     }
     #[doc = "Returns a draining iterator yielding all `(name, value)` entries in insertion order and clearing the map on drop while retaining allocated capacity."]
@@ -1365,33 +1441,9 @@ impl<'a, K: HeaderKey> VacantEntry<'a, K> {
         Ok(())
     }
 }
-macro_rules! impl_order_iter {
-    ($ty:ident, $item:ty, |$e:ident, $buf:ident| $proj:expr) => {
-        impl<'a> Iterator for $ty<'a> {
-            type Item = $item;
-            #[inline]
-            fn next(&mut self) -> Option<Self::Item> {
-                if self.cur == ORDER_NONE {
-                    return None;
-                }
-                let ($e, $buf) = (self.map.entries[self.cur as usize], &self.map.buf);
-                (self.cur, self.rem) = ($e.order.next, self.rem - 1);
-                Some($proj)
-            }
-            #[inline(always)]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                (self.rem, Some(self.rem))
-            }
-        }
-        impl ExactSizeIterator for $ty<'_> {
-            #[inline(always)]
-            fn len(&self) -> usize {
-                self.rem
-            }
-        }
-        impl core::iter::FusedIterator for $ty<'_> {}
-    };
-}
+macro_rules! impl_order_iter { ($ty:ident, $item:ty, |$e:ident, $buf:ident| $proj:expr) => {
+        impl<'a> Iterator for $ty<'a> { type Item = $item; #[inline] fn next(&mut self) -> Option<Self::Item> { if self.cur == ORDER_NONE { return None; } let ($e, $buf) = (self.map.entries[self.cur as usize], &self.map.buf); (self.cur, self.rem) = ($e.order.next, self.rem - 1); Some($proj) } #[inline(always)] fn size_hint(&self) -> (usize, Option<usize>) { (self.rem, Some(self.rem)) } }
+        impl ExactSizeIterator for $ty<'_> { #[inline(always)] fn len(&self) -> usize { self.rem } } impl core::iter::FusedIterator for $ty<'_> {} }; }
 impl<'a> IntoIterator for &'a HeaderMap {
     type Item = (&'a [u8], &'a [u8]);
     type IntoIter = HeaderMapIter<'a>;

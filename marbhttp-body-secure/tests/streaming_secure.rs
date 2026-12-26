@@ -105,4 +105,46 @@ mod std_secure_tests {
         let mut bomb_out = Vec::new();
         assert_eq!(bomb_r.read_to_end(&mut bomb_out).unwrap_err().kind(), ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn wave44b_secure_ndjson_writer_caps_builders_and_random_boundary_try_ctors() {
+        use marbhttp_body_secure::multipart::{MultipartError, SecureMultipartConfig, SecureMultipartEncoder};
+        use marbhttp_body_secure::ndjson::{NdjsonError, NdjsonWriteError};
+
+        // SecureNdjsonConfig builders + SecureNdjsonWriter DoS caps
+        let cfg = SecureNdjsonConfig::new().with_max_record_bytes(8).with_max_records(2).with_max_stream_bytes(14).with_require_utf8(true).with_allow_trailing_without_lf(false).with_skip_empty_lines(true);
+        let mut w = cfg.writer(Vec::new());
+        // Oversized record rejected
+        assert!(matches!(w.write_record(b"123456789"), Err(NdjsonWriteError::Ndjson(NdjsonError::RecordTooLarge))));
+        // Invalid UTF-8 rejected
+        assert!(matches!(w.write_record(b"\xFF\xFE"), Err(NdjsonWriteError::Ndjson(NdjsonError::InvalidUtf8))));
+        // Valid records up to max_records
+        assert_eq!(w.write_record(b"{\"a\":1}").unwrap(), 8);
+        assert_eq!(w.records_written(), 1);
+        assert_eq!(w.wire_written(), 8);
+        // Exceeding max_stream_bytes (8 + 8 = 16 > 14) rejected
+        assert!(matches!(w.write_record(b"{\"b\":2}"), Err(NdjsonWriteError::Ndjson(NdjsonError::StreamTooLarge))));
+        // Smaller record fits (8 + 3 = 11 <= 14)
+        assert_eq!(w.write_record(b"{}").unwrap(), 3);
+        // Exceeding max_records (2) rejected
+        assert!(matches!(w.write_record(b"{}"), Err(NdjsonWriteError::Ndjson(NdjsonError::TooManyRecords))));
+
+        // SecureDecompressionConfig builders
+        let dcfg = SecureDecompressionConfig::new().with_max_output_bytes(128).with_max_expansion_ratio(20).with_ratio_grace_bytes(64);
+        assert_eq!(dcfg.inner.max_output_bytes, 128);
+        assert_eq!(dcfg.inner.max_expansion_ratio, 20);
+        assert_eq!(dcfg.inner.ratio_grace_bytes, 64);
+        let mut gr = dcfg.gzip_reader(Cursor::new(G1));
+        let mut out = Vec::new();
+        let err = gr.read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body_secure::codec::CodecError>()), Some(&marbhttp_body_secure::codec::CodecError::DecompressedTooLarge));
+
+        // SecureMultipartEncoder eager random-boundary validation
+        let short_cfg = SecureMultipartConfig::new().with_max_boundary_len(32);
+        assert_eq!(SecureMultipartEncoder::try_from_random_bytes([0x42; 30], short_cfg), Err(MultipartError::InvalidBoundary));
+        assert_eq!(SecureMultipartEncoder::try_with_random_boundary(short_cfg), Err(MultipartError::InvalidBoundary));
+        assert!(SecureMultipartEncoder::try_from_random_bytes([0x42; 30], SecureMultipartConfig::new()).is_ok());
+        assert!(SecureMultipartEncoder::try_with_random_boundary(SecureMultipartConfig::new()).is_ok());
+    }
 }

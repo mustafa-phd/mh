@@ -4,22 +4,14 @@ use crate::{bail_if, doc_enum, impl_error_display, pub_consts, sink::write_atomi
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-doc_enum! {
-    /// Error returned by the shared RFC 7541/9204 Huffman decoder.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum HuffmanError {
-        InvalidCode => "Invalid Huffman code, embedded EOS symbol, or invalid/excessive padding bits.";
-        OutputTooLarge => "Decoded output exceeded the caller-supplied maximum length.";
-    }
-}
+doc_enum! { /// Error returned by the shared RFC 7541/9204 Huffman decoder.
+#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum HuffmanError {
+    InvalidCode => "Invalid Huffman code, embedded EOS symbol, or invalid/excessive padding bits."; OutputTooLarge => "Decoded output exceeded the caller-supplied maximum length.";
+} }
 pub_consts! {
-    "Returned flag bit 0: decoded bytes are valid HTTP field-value characters with no leading/trailing OWS." => HUFF_FLAG_CLEAN_VALUE: u8 = 1 << 0;
-    "Returned flag bit 1: decoded bytes are a non-empty lowercase RFC 9110 `tchar` header name without underscores." => HUFF_FLAG_CLEAN_NAME: u8 = 1 << 1;
-    "Returned flag bit 2: decoded bytes are all strict RFC 3986 `pchar` bytes (`PCHAR_LUT == 1`)." => HUFF_FLAG_CLEAN_PCHAR: u8 = 1 << 2;
-    "Returned flag bit 3: decoded bytes contain at least one underscore (`_`)." => HUFF_FLAG_HAS_UNDERSCORE: u8 = 1 << 3;
-    "Returned flag bit 4: decoded bytes contain at least one OWS byte (`' '` or `'\t'`)." => HUFF_FLAG_HAS_OWS: u8 = 1 << 4;
-    "Returned flag bit 5: decoded bytes are a non-empty lowercase RFC 9110 `tchar` sequence (underscores allowed)." => HUFF_FLAG_LOWER_TCHAR: u8 = 1 << 5;
+    "Returned flag bit 0: decoded bytes are valid HTTP field-value characters with no leading/trailing OWS." => HUFF_FLAG_CLEAN_VALUE: u8 = 1 << 0; "Returned flag bit 1: decoded bytes are a non-empty lowercase RFC 9110 `tchar` header name without underscores." => HUFF_FLAG_CLEAN_NAME: u8 = 1 << 1;
+    "Returned flag bit 2: decoded bytes are all strict RFC 3986 `pchar` bytes (`PCHAR_LUT == 1`)." => HUFF_FLAG_CLEAN_PCHAR: u8 = 1 << 2; "Returned flag bit 3: decoded bytes contain at least one underscore (`_`)." => HUFF_FLAG_HAS_UNDERSCORE: u8 = 1 << 3;
+    "Returned flag bit 4: decoded bytes contain at least one OWS byte (`' '` or `'\t'`)." => HUFF_FLAG_HAS_OWS: u8 = 1 << 4; "Returned flag bit 5: decoded bytes are a non-empty lowercase RFC 9110 `tchar` sequence (underscores allowed)." => HUFF_FLAG_LOWER_TCHAR: u8 = 1 << 5;
 }
 const HUFFMAN_CODES: [u32; 257] = [
     0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7, 0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec, 0xfffffed, 0xfffffee, 0xfffffef,
@@ -116,10 +108,7 @@ macro_rules! encode_bits_bf64_exact {
         }
     }};
 }
-impl_error_display!(HuffmanError {
-    InvalidCode => "invalid Huffman code or padding",
-    OutputTooLarge => "Huffman decoded output exceeded maximum length",
-});
+impl_error_display!(HuffmanError { InvalidCode => "invalid Huffman code or padding", OutputTooLarge => "Huffman decoded output exceeded maximum length" });
 static HUFFMAN_ENC: [u64; 256] = {
     let (mut t, mut i) = ([0u64; 256], 0);
     while i < 256 {
@@ -228,41 +217,18 @@ pub fn huffman_encoded_len(input: &[u8]) -> usize {
 #[inline(always)]
 pub(crate) fn huffman_encode_into_slice_padded(input: &[u8], dst: &mut [u8], max_out: usize) -> Option<usize> {
     let mut rem_dst = dst.get_mut(..max_out + 8)?;
-    encode_bits_bf64_padded!(
-        input,
-        (b8, adv) => {
-            *rem_dst.first_chunk_mut::<8>()? = b8;
-            rem_dst = &mut rem_dst[adv..];
-        },
-        tb => {
-            if rem_dst.len() < 9 {
-                return None;
-            }
-            rem_dst[0] = tb;
-            rem_dst = &mut rem_dst[1..];
-        }
-    );
+    encode_bits_bf64_padded!(input,
+            (b8, adv) => { *rem_dst.first_chunk_mut::<8>()? = b8; rem_dst = &mut rem_dst[adv..]; },
+            tb => { if rem_dst.len() < 9 { return None; } rem_dst[0] = tb; rem_dst = &mut rem_dst[1..]; });
     (rem_dst.len() >= 8).then_some(max_out + 8 - rem_dst.len())
 }
 #[doc = "Encodes `input` into `dst` if the result fits in `dst.len()`, returning bytes written or `None`."]
 #[inline(always)]
 pub fn huffman_encode_into_slice(input: &[u8], mut dst: &mut [u8]) -> Option<usize> {
     let init_len = dst.len();
-    encode_bits_bf64_exact!(
-        input,
-        b8 => {
-            let (chunk, rest) = dst.split_first_chunk_mut::<8>()?;
-            *chunk = b8;
-            dst = rest;
-        },
-        (tb, tail) => {
-            if tail > dst.len() {
-                return None;
-            }
-            dst[..tail].copy_from_slice(&tb[..tail]);
-            dst = &mut dst[tail..];
-        }
-    );
+    encode_bits_bf64_exact!(input,
+            b8 => { let (chunk, rest) = dst.split_first_chunk_mut::<8>()?; *chunk = b8; dst = rest; },
+            (tb, tail) => { if tail > dst.len() { return None; } dst[..tail].copy_from_slice(&tb[..tail]); dst = &mut dst[tail..]; });
     Some(init_len - dst.len())
 }
 #[doc = "Encodes `input` using the RFC 7541/9204 static Huffman code into any [`ByteSink`]."]
@@ -270,21 +236,9 @@ pub fn huffman_encode_into_slice(input: &[u8], mut dst: &mut [u8]) -> Option<usi
 pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
     out.reserve(input.len());
     let (mut tmp, mut pos) = ([0u8; 72], 0usize);
-    encode_bits_bf64_padded!(
-        input,
-        (b8, adv) => {
-            tmp[pos..pos + 8].copy_from_slice(&b8);
-            pos += adv;
-            if pos >= 64 {
-                out.try_extend_from_slice(&tmp[..pos])?;
-                pos = 0;
-            }
-        },
-        tb => {
-            tmp[pos] = tb;
-            pos += 1;
-        }
-    );
+    encode_bits_bf64_padded!(input,
+            (b8, adv) => { tmp[pos..pos + 8].copy_from_slice(&b8); pos += adv; if pos >= 64 { out.try_extend_from_slice(&tmp[..pos])?; pos = 0; } },
+            tb => { tmp[pos] = tb; pos += 1; });
     if pos > 0 {
         out.try_extend_from_slice(&tmp[..pos])?;
     }
@@ -512,17 +466,7 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
             }
         };
     }
-    macro_rules! emit_fast_entry {
-        ($e:expr, $s:expr) => {{
-            let count = (($e >> 6) & 3) as usize;
-            bail_if!(out.len() < count, HuffmanError::OutputTooLarge);
-            out[0] = ($e >> 16) as u8;
-            if count == 2 {
-                out[1] = ($e >> 24) as u8;
-            }
-            (out, cc_acc, st.br.bits, st.br.avail) = (&mut out[count..], cc_acc | $e, st.br.bits << $s, st.br.avail - $s);
-        }};
-    }
+    macro_rules! emit_fast_entry { ($e:expr, $s:expr) => {{ let count = (($e >> 6) & 3) as usize; bail_if!(out.len() < count, HuffmanError::OutputTooLarge); out[0] = ($e >> 16) as u8; if count == 2 { out[1] = ($e >> 24) as u8; } (out, cc_acc, st.br.bits, st.br.avail) = (&mut out[count..], cc_acc | $e, st.br.bits << $s, st.br.avail - $s); }}; }
     macro_rules! emit_slow {
         () => {{
             if has_more!() && st.br.avail < 30 {

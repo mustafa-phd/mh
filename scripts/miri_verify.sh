@@ -147,11 +147,16 @@ run_miri "marbhttp-header/api_symmetry" --no-default-features -p marbhttp-header
 run_miri "marbhttp-header/content_negotiation_guards" --no-default-features -p marbhttp-header --test content_and_preconditions -- content_negotiation
 
 if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
+    run_miri "marbhttp-header/parsers_uri_resume" --no-default-features -p marbhttp-header --test parsers_uri_resume -- uri_path_helpers_short_and_simd_lengths
     run_miri "marbhttp-header/std_quick" -p marbhttp-header --test content_and_preconditions -- precondition_caching::http_date_system_time_roundtrips
     run_miri "marbhttp-header-secure/consistency" --no-default-features -p marbhttp-header-secure --test suite -- consistency
     run_miri "marbhttp-header-secure/alloc_header_map" --no-default-features --features alloc -p marbhttp-header-secure --test header_map_and_sfv -- header_map
     run_miri "marbhttp-header-secure/compact_framing" --no-default-features -p marbhttp-header-secure --test compact_framing_validator -- hop_by_hop_and_protected_target_predicates_nostd
     run_miri "marbhttp-header-secure/cors_forwarded_auth" --no-default-features -p marbhttp-header-secure --test cors_forwarded_auth -- cors_origin_and_all_access_control_headers
+    run_miri "marbhttp-header-secure/browser_sec_and_cors" --no-default-features -p marbhttp-header-secure --test browser_sec_and_cors -- \
+        browser_security_headers_round_trip_and_errors \
+        fetch_metadata_csrf_resource_isolation_policy \
+        cors_policy_actual_and_preflight_evaluation
     run_miri "marbhttp-header-secure/uri_cookie_sink" --no-default-features -p marbhttp-header-secure --test uri_cookie_sink -- uri_percent_decode_fast_and_slow_paths
     run_miri "marbhttp-body/body_trait" --no-default-features -p marbhttp-body --test body_trait
     run_miri "marbhttp-body/chunked_quick" --no-default-features -p marbhttp-body --test chunked -- chunked_long_hex_overhead_and_short_trailer_guards::chunked_long_hex_varied_sizes_and_split_reads
@@ -159,6 +164,13 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body/sse_form_quick" --no-default-features -p marbhttp-body --test sse_form -- \
         form_decoder_whatwg_segments_plus_and_split_percent_across_1byte_chunks \
         sse_decoder_bom_line_endings_split_crlf_and_whatwg_rules
+    run_miri "marbhttp-body/streaming_codecs_quick" --no-default-features -p marbhttp-body --test streaming_codecs -- \
+        crc32_and_adler32_reference_vectors \
+        identity_codec_and_decompression_guard_no_std \
+        ndjson_and_json_seq_no_std_streaming
+    run_miri "marbhttp-body/streaming_codecs_std" -p marbhttp-body --test streaming_codecs -- \
+        deflate_zlib_gzip_stored_fixed_dynamic_and_byte_streaming \
+        ndjson_reader_writer_and_codec_reader_roundtrips
     run_miri "marbhttp-body/std_body_trait" -p marbhttp-body --test body_trait
     run_miri "marbhttp-body-secure/body_trait" --no-default-features -p marbhttp-body-secure --test body_trait
     run_miri "marbhttp-body-secure/chunked_quick" --no-default-features -p marbhttp-body-secure --test chunked -- rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting
@@ -172,6 +184,11 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body-secure/sse_form_quick" --no-default-features -p marbhttp-body-secure --test sse_form -- \
         secure_form_decoder_and_encoder_enforce_hardened_policy \
         secure_sse_decoder_and_encoder_enforce_hardened_policy
+    run_miri "marbhttp-body-secure/streaming_secure_quick" --no-default-features -p marbhttp-body-secure --test streaming_secure -- \
+        compiled_allowlist_and_small_slice_fast_path \
+        secure_ndjson_config_defaults_and_utf8_enforcement
+    run_miri "marbhttp-body-secure/streaming_secure_std" -p marbhttp-body-secure --test streaming_secure -- \
+        secure_ndjson_reader_writer_and_decompression_config
     run_miri "marbhttp-body-secure/std_body_trait" -p marbhttp-body-secure --test body_trait
     run_miri "marbhttp-h2/sched" --no-default-features -p marbhttp-h2 --test sched
     run_miri "marbhttp-h2/conn_quick" --no-default-features -p marbhttp-h2 --test conn -- \
@@ -212,6 +229,10 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         masque_datagram_context_id_roundtrip_and_h3_composition \
         masque_connect_ip_capsules_ipv4_ipv6_roundtrip_and_validation \
         masque_end_to_end_connect_udp_and_connect_ip_over_h3_connection
+    run_miri "marbhttp-h3/conformance_and_parity_quick" --no-default-features -p marbhttp-h3 --test conformance_and_parity -- \
+        qpack_two_hit_admission_prevents_rotating_header_thrashing \
+        masque_rfc9484_address_request_zero_and_route_overlap_and_dot_segments \
+        generic_rfc9297_capsule_vs_webtransport_capsule_separation
 fi
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then

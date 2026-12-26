@@ -8,150 +8,41 @@
 //! ```
 use crate::{eq_ascii_ci_fast, impl_default, Header, Span};
 
-macro_rules! define_known_headers {
-    ($($v:ident => $name:literal),* $(,)?) => {
-        /// Standard RFC 9110 HTTP request and response header names for O(1) indexed lookup via [`HeaderIndex`].
-        #[repr(u8)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum KnownHeader {
-            $(#[doc = concat!("The `", $name, "` header.")] $v,)*
-        }
-        const RAW_KNOWN_NAMES: [&str; KnownHeader::COUNT] = [$($name,)*];
-        const KNOWN_PACKED_LEN: usize = {
-            let (mut t, mut i) = (0usize, 0usize);
-            while i < KnownHeader::COUNT {
-                t += RAW_KNOWN_NAMES[i].len();
-                i += 1;
-            }
-            t
-        };
-        impl KnownHeader {
-            /// Total number of [`KnownHeader`] variants (`70`).
-            pub const COUNT: usize = [$(Self::$v,)*].len();
-            /// All [`KnownHeader`] variants in discriminant order.
-            pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
-            /// Returns the canonical lowercase HTTP header name as a byte slice.
-            #[inline(always)]
-            pub const fn as_bytes(self) -> &'static [u8] {
-                let id = self as usize;
-                let s = KNOWN_TABLE.offsets[id] as usize;
-                let e = if id + 1 < Self::COUNT {
-                    KNOWN_TABLE.offsets[id + 1] as usize
-                } else {
-                    KNOWN_PACKED_LEN
-                };
-                KNOWN_TABLE.buf.split_at(e).0.split_at(s).1
-            }
-            /// Returns the canonical lowercase HTTP header name as a `&'static str`.
-            #[inline(always)]
-            pub const fn as_str(self) -> &'static str {
-                match core::str::from_utf8(self.as_bytes()) {
-                    Ok(s) => s,
-                    Err(_) => "",
-                }
-            }
-            /// Returns the compact `0..70` table index for this header.
-            #[inline(always)]
-            pub const fn index(self) -> usize {
-                self as usize
-            }
-            /// Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1.
-            #[inline(always)]
-            pub const fn is_forbidden_trailer(self) -> bool {
-                crate::validate::is_forbidden_trailer_known(self)
-            }
-        }
-        impl core::fmt::Display for KnownHeader {
-            #[inline]
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-        impl AsRef<str> for KnownHeader {
-            #[inline(always)]
-            fn as_ref(&self) -> &str {
-                self.as_str()
-            }
-        }
-        impl AsRef<[u8]> for KnownHeader {
-            #[inline(always)]
-            fn as_ref(&self) -> &[u8] {
-                self.as_bytes()
-            }
-        }
-    };
-}
+macro_rules! define_known_headers { ($($v:ident => $name:literal),* $(,)?) => {
+    #[doc = "Standard RFC 9110 HTTP request and response header names for O(1) indexed lookup via [`HeaderIndex`]."] #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum KnownHeader { $(#[doc = concat!("The `", $name, "` header.")] $v,)* }
+    const RAW_KNOWN_NAMES: [&str; KnownHeader::COUNT] = [$($name,)*];
+    const KNOWN_PACKED_LEN: usize = { let (mut t, mut i) = (0usize, 0usize); while i < KnownHeader::COUNT { (t, i) = (t + RAW_KNOWN_NAMES[i].len(), i + 1); } t };
+    impl KnownHeader {
+        #[doc = "Total number of [`KnownHeader`] variants (`70`)."] pub const COUNT: usize = [$(Self::$v,)*].len();
+        #[doc = "All [`KnownHeader`] variants in discriminant order."] pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
+        #[doc = "Returns the canonical lowercase HTTP header name as a byte slice."] #[inline(always)] pub const fn as_bytes(self) -> &'static [u8] { let id = self as usize; let (s, e) = (KNOWN_TABLE.offsets[id] as usize, if id + 1 < Self::COUNT { KNOWN_TABLE.offsets[id + 1] as usize } else { KNOWN_PACKED_LEN }); KNOWN_TABLE.buf.split_at(e).0.split_at(s).1 }
+        #[doc = "Returns the canonical lowercase HTTP header name as a `&'static str`."] #[inline(always)] pub const fn as_str(self) -> &'static str { match core::str::from_utf8(self.as_bytes()) { Ok(s) => s, Err(_) => "" } }
+        #[doc = "Returns the compact `0..70` table index for this header."] #[inline(always)] pub const fn index(self) -> usize { self as usize }
+        #[doc = "Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1."] #[inline(always)] pub const fn is_forbidden_trailer(self) -> bool { crate::validate::is_forbidden_trailer_known(self) } }
+    impl core::fmt::Display for KnownHeader { #[inline] fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) } }
+    impl AsRef<str> for KnownHeader { #[inline(always)] fn as_ref(&self) -> &str { self.as_str() } }
+    impl AsRef<[u8]> for KnownHeader { #[inline(always)] fn as_ref(&self) -> &[u8] { self.as_bytes() } } }; }
 define_known_headers! {
-    Host => "host",
-    Connection => "connection",
-    ContentLength => "content-length",
-    TransferEncoding => "transfer-encoding",
-    Upgrade => "upgrade",
-    Expect => "expect",
-    Http2Settings => "http2-settings",
-    Accept => "accept",
-    AcceptCharset => "accept-charset",
-    AcceptEncoding => "accept-encoding",
-    AcceptLanguage => "accept-language",
-    AcceptRanges => "accept-ranges",
-    AccessControlAllowCredentials => "access-control-allow-credentials",
-    AccessControlAllowHeaders => "access-control-allow-headers",
-    AccessControlAllowMethods => "access-control-allow-methods",
-    AccessControlAllowOrigin => "access-control-allow-origin",
-    AccessControlExposeHeaders => "access-control-expose-headers",
-    AccessControlMaxAge => "access-control-max-age",
-    AccessControlRequestHeaders => "access-control-request-headers",
-    AccessControlRequestMethod => "access-control-request-method",
-    Age => "age",
-    Allow => "allow",
-    AltSvc => "alt-svc",
-    Authorization => "authorization",
-    CacheControl => "cache-control",
-    ContentDisposition => "content-disposition",
-    ContentEncoding => "content-encoding",
-    ContentLanguage => "content-language",
-    ContentLocation => "content-location",
-    ContentRange => "content-range",
-    ContentType => "content-type",
-    Cookie => "cookie",
-    Date => "date",
-    ETag => "etag",
-    Expires => "expires",
-    Forwarded => "forwarded",
-    From => "from",
-    IfMatch => "if-match",
-    IfModifiedSince => "if-modified-since",
-    IfNoneMatch => "if-none-match",
-    IfRange => "if-range",
-    IfUnmodifiedSince => "if-unmodified-since",
-    LastModified => "last-modified",
-    Link => "link",
-    Location => "location",
-    MaxForwards => "max-forwards",
-    Origin => "origin",
-    Pragma => "pragma",
-    ProxyAuthenticate => "proxy-authenticate",
-    ProxyAuthorization => "proxy-authorization",
-    Range => "range",
-    Referer => "referer",
-    RetryAfter => "retry-after",
-    Server => "server",
-    SetCookie => "set-cookie",
-    StrictTransportSecurity => "strict-transport-security",
-    Te => "te",
-    Trailer => "trailer",
-    UserAgent => "user-agent",
-    Vary => "vary",
-    Via => "via",
-    WwwAuthenticate => "www-authenticate",
-    XForwardedFor => "x-forwarded-for",
-    XForwardedHost => "x-forwarded-host",
-    XForwardedProto => "x-forwarded-proto",
-    SecWebSocketKey => "sec-websocket-key",
-    SecWebSocketAccept => "sec-websocket-accept",
-    SecWebSocketVersion => "sec-websocket-version",
-    SecWebSocketProtocol => "sec-websocket-protocol",
-    SecWebSocketExtensions => "sec-websocket-extensions",
+    Host => "host", Connection => "connection", ContentLength => "content-length", TransferEncoding => "transfer-encoding",
+    Upgrade => "upgrade", Expect => "expect", Http2Settings => "http2-settings", Accept => "accept",
+    AcceptCharset => "accept-charset", AcceptEncoding => "accept-encoding", AcceptLanguage => "accept-language", AcceptRanges => "accept-ranges",
+    AccessControlAllowCredentials => "access-control-allow-credentials", AccessControlAllowHeaders => "access-control-allow-headers",
+    AccessControlAllowMethods => "access-control-allow-methods", AccessControlAllowOrigin => "access-control-allow-origin",
+    AccessControlExposeHeaders => "access-control-expose-headers", AccessControlMaxAge => "access-control-max-age",
+    AccessControlRequestHeaders => "access-control-request-headers", AccessControlRequestMethod => "access-control-request-method",
+    Age => "age", Allow => "allow", AltSvc => "alt-svc", Authorization => "authorization",
+    CacheControl => "cache-control", ContentDisposition => "content-disposition", ContentEncoding => "content-encoding",
+    ContentLanguage => "content-language", ContentLocation => "content-location", ContentRange => "content-range",
+    ContentType => "content-type", Cookie => "cookie", Date => "date", ETag => "etag", Expires => "expires",
+    Forwarded => "forwarded", From => "from", IfMatch => "if-match", IfModifiedSince => "if-modified-since",
+    IfNoneMatch => "if-none-match", IfRange => "if-range", IfUnmodifiedSince => "if-unmodified-since",
+    LastModified => "last-modified", Link => "link", Location => "location", MaxForwards => "max-forwards",
+    Origin => "origin", Pragma => "pragma", ProxyAuthenticate => "proxy-authenticate", ProxyAuthorization => "proxy-authorization",
+    Range => "range", Referer => "referer", RetryAfter => "retry-after", Server => "server", SetCookie => "set-cookie",
+    StrictTransportSecurity => "strict-transport-security", Te => "te", Trailer => "trailer", UserAgent => "user-agent",
+    Vary => "vary", Via => "via", WwwAuthenticate => "www-authenticate", XForwardedFor => "x-forwarded-for", XForwardedHost => "x-forwarded-host", XForwardedProto => "x-forwarded-proto",
+    SecWebSocketKey => "sec-websocket-key", SecWebSocketAccept => "sec-websocket-accept", SecWebSocketVersion => "sec-websocket-version", SecWebSocketProtocol => "sec-websocket-protocol", SecWebSocketExtensions => "sec-websocket-extensions",
 }
 
 const INDEX_EMPTY: u8 = 0xFF;
@@ -250,6 +141,30 @@ pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
     let id = (entry & 0xFF) as usize;
     let off = KNOWN_TABLE.offsets[id] as usize;
     eq_known_lower_row(name, &KNOWN_TABLE.buf[off..off + len], len).then_some(KnownHeader::ALL[id])
+}
+#[inline]
+pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHeader> {
+    let len = name.len();
+    if len < 2 || len > 32 {
+        return None;
+    }
+    let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
+    let entry = KNOWN_TABLE.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
+    if (entry >> 8) as usize != len {
+        return None;
+    }
+    let id = (entry & 0xFF) as usize;
+    let off = KNOWN_TABLE.offsets[id] as usize;
+    let mut i = 0usize;
+    while i < len {
+        let row_b = KNOWN_TABLE.buf[off + i];
+        let name_b = name[i] | ((row_b & 0x40) >> 1);
+        if name_b != row_b {
+            return None;
+        }
+        i += 1;
+    }
+    Some(KnownHeader::ALL[id])
 }
 pub(crate) const HOP_BY_HOP_KNOWN_MASK: u64 = {
     let headers = [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te];

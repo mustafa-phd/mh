@@ -12,20 +12,11 @@ use core::fmt;
 
 use crate::{doc_err_enum, ensure, eq_ascii_4, read_le_u64, trim_ows, ByteSink, KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName};
 
-doc_err_enum! {
-    /// Errors returned when parsing or resolving an HTTP `Range`, `Content-Range`, or `If-Range` header.
-    #[non_exhaustive]
-    #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-    pub enum RangeError {
-        InvalidUnit => "invalid range unit";
-        InvalidSyntax => "invalid byte range syntax";
-        Overflow => "byte range integer overflow";
-        InvalidBounds => "byte range start exceeds end";
-        Empty => "empty range set";
-        TooManyRanges => "too many byte ranges";
-        TooManyOverlaps => "too many overlapping byte ranges";
-    }
-}
+doc_err_enum! { /// Errors returned when parsing or resolving an HTTP `Range`, `Content-Range`, or `If-Range` header.
+#[non_exhaustive] #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)] pub enum RangeError {
+    InvalidUnit => "invalid range unit"; InvalidSyntax => "invalid byte range syntax"; Overflow => "byte range integer overflow";
+    InvalidBounds => "byte range start exceeds end"; Empty => "empty range set"; TooManyRanges => "too many byte ranges"; TooManyOverlaps => "too many overlapping byte ranges";
+} }
 #[doc = "Inclusive `[start, end]` byte range resolved against an entity length."]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ResolvedByteRange {

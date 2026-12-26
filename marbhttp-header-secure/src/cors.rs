@@ -22,20 +22,13 @@ use crate::{
     write_u64_sink, ByteSink, KnownHeader, SinkOverflow,
 };
 
-doc_enum! {
-    /// Error returned when parsing or encoding `Origin` or `Access-Control-*` CORS headers.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum CorsError {
-        Empty => "CORS header value was empty.";
-        InvalidOrigin => "`Origin` header value violated RFC 6454 / Fetch syntax.";
-        InvalidMethod => "CORS method token was empty or contained non-`tchar` bytes.";
-        InvalidHeaderName => "CORS header name was empty or contained non-`tchar` bytes.";
-        InvalidCredentials => "`Access-Control-Allow-Credentials` value was not exact case-sensitive `true`.";
-        InvalidMaxAge => "`Access-Control-Max-Age` value was not a valid non-negative decimal integer.";
-        Overflow => "Numeric value overflowed `u64` or destination [`ByteSink`] overflowed.";
-    }
-}
+doc_enum! { /// Error returned when parsing or encoding `Origin` or `Access-Control-*` CORS headers.
+#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CorsError {
+    Empty => "CORS header value was empty."; InvalidOrigin => "`Origin` header value violated RFC 6454 / Fetch syntax.";
+    InvalidMethod => "CORS method token was empty or contained non-`tchar` bytes."; InvalidHeaderName => "CORS header name was empty or contained non-`tchar` bytes.";
+    InvalidCredentials => "`Access-Control-Allow-Credentials` value was not exact case-sensitive `true`."; InvalidMaxAge => "`Access-Control-Max-Age` value was not a valid non-negative decimal integer.";
+    Overflow => "Numeric value overflowed `u64` or destination [`ByteSink`] overflowed.";
+} }
 #[doc = "Parsed RFC 6454 / Fetch `Origin` header value."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin<'a> {
@@ -133,15 +126,7 @@ pub enum CorsHeaderList<'a> {
 pub struct CorsHeaderIter<'a> {
     rest: &'a [u8],
 }
-impl_error_display!(CorsError {
-    Empty => "empty CORS header value",
-    InvalidOrigin => "invalid Origin header value",
-    InvalidMethod => "invalid CORS method token",
-    InvalidHeaderName => "invalid CORS header name",
-    InvalidCredentials => "invalid Access-Control-Allow-Credentials value",
-    InvalidMaxAge => "invalid Access-Control-Max-Age value",
-    Overflow => "CORS numeric or buffer overflow",
-});
+impl_error_display!(CorsError { Empty => "empty CORS header value", InvalidOrigin => "invalid Origin header value", InvalidMethod => "invalid CORS method token", InvalidHeaderName => "invalid CORS header name", InvalidCredentials => "invalid Access-Control-Allow-Credentials value", InvalidMaxAge => "invalid Access-Control-Max-Age value", Overflow => "CORS numeric or buffer overflow" });
 impl From<SinkOverflow> for CorsError {
     #[inline(always)]
     fn from(_: SinkOverflow) -> Self {
@@ -600,19 +585,19 @@ impl<'a> CorsHeaderList<'a> {
             Ok(Self::List(CorsRequestHeaders::parse_trimmed(s)?))
         }
     }
-    #[doc = "Returns `true` in O(1) if `header` is allowed/exposed."]
+    #[doc = "Returns `true` in O(1) if `header` is allowed/exposed.\n\nPer the Fetch standard, wildcard `*` does not cover `Authorization`."]
     #[inline(always)]
     pub const fn allows_known(&self, header: KnownHeader) -> bool {
         match *self {
-            Self::Any => true,
+            Self::Any => !matches!(header, KnownHeader::Authorization),
             Self::List(ref l) => l.contains_known(header),
         }
     }
-    #[doc = "Returns `true` if `name` (ASCII case-insensitive) is allowed/exposed."]
+    #[doc = "Returns `true` if `name` (ASCII case-insensitive) is allowed/exposed.\n\nPer the Fetch standard, wildcard `*` does not cover `Authorization`."]
     #[inline]
     pub fn allows(&self, name: &[u8]) -> bool {
         match *self {
-            Self::Any => true,
+            Self::Any => !name.eq_ignore_ascii_case(b"authorization"),
             Self::List(ref l) => l.contains(name),
         }
     }
@@ -701,6 +686,8 @@ pub struct CorsPolicy<'a> {
     allowed_origins: CorsAllowedOrigins<'a>,
     allowed_methods: CorsMethodMask,
     allowed_headers: &'a [&'a [u8]],
+    allowed_known: KnownHeaderMask,
+    allowed_has_custom: bool,
     allow_any_header: bool,
     allow_credentials: bool,
     max_age: Option<u64>,
@@ -713,6 +700,8 @@ impl<'a> CorsPolicy<'a> {
             allowed_origins,
             allowed_methods: CorsMethodMask(CorsMethod::Get.bit() | CorsMethod::Head.bit() | CorsMethod::Post.bit()),
             allowed_headers: &[],
+            allowed_known: KnownHeaderMask::EMPTY,
+            allowed_has_custom: false,
             allow_any_header: false,
             allow_credentials: false,
             max_age: None,
@@ -727,7 +716,19 @@ impl<'a> CorsPolicy<'a> {
     #[doc = "Sets the list of permitted request header names (matched ASCII case-insensitively)."]
     #[inline]
     pub const fn with_headers(mut self, headers: &'a [&'a [u8]]) -> Self {
+        let mut known_bits = 0u128;
+        let mut has_custom = false;
+        let mut i = 0usize;
+        while i < headers.len() {
+            match crate::known_header::classify_known_header_const(headers[i]) {
+                Some(kh) => known_bits |= 1u128 << kh.index(),
+                None => has_custom = true,
+            }
+            i += 1;
+        }
         self.allowed_headers = headers;
+        self.allowed_known = KnownHeaderMask(known_bits);
+        self.allowed_has_custom = has_custom;
         self
     }
     #[doc = "Permits any valid requested header (ignored when credentials are enabled unless explicit headers are listed)."]
@@ -782,9 +783,19 @@ impl<'a> CorsPolicy<'a> {
         ensure!(self.allowed_methods.contains(method), CorsRejectReason::MethodNotAllowed);
         if let Some(raw_hdrs) = req_headers {
             let parsed_hdrs = CorsRequestHeaders::parse(raw_hdrs).map_err(|_| CorsRejectReason::InvalidRequestHeaders)?;
-            if !(self.allow_any_header && !self.allow_credentials) {
-                for h in parsed_hdrs.iter() {
-                    ensure!(self.allowed_headers.iter().any(|a| h.eq_ignore_ascii_case(a)), CorsRejectReason::HeaderNotAllowed);
+            if self.allow_any_header && !self.allow_credentials {
+                if parsed_hdrs.contains_known(KnownHeader::Authorization) && !self.allowed_known.contains(KnownHeader::Authorization) {
+                    return Err(CorsRejectReason::HeaderNotAllowed);
+                }
+            } else {
+                ensure!((parsed_hdrs.known_mask().bits() & !self.allowed_known.bits()) == 0, CorsRejectReason::HeaderNotAllowed);
+                if parsed_hdrs.has_custom() {
+                    ensure!(self.allowed_has_custom, CorsRejectReason::HeaderNotAllowed);
+                    for h in parsed_hdrs.iter() {
+                        if classify_known_header(h).is_none() {
+                            ensure!(self.allowed_headers.iter().any(|a| h.eq_ignore_ascii_case(a)), CorsRejectReason::HeaderNotAllowed);
+                        }
+                    }
                 }
             }
         }

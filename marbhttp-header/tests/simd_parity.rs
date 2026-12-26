@@ -258,10 +258,19 @@ fn simd_tier_parity_fused_limits_and_lazy_get_all() {
         let err_res = span::parse_request_secure(req, &mut r2, &too_tight);
         let (head, _) = lazy::parse_head(req).unwrap();
         let dups: Vec<Vec<u8>> = lazy::get_all(req, &head, b"x-dup").map(|sp| sp.as_slice(req).to_vec()).collect();
+        let checked = lazy::get_header_checked(req, &head, b"content-length").map(|o| o.map(|sp| sp.as_slice(req).to_vec()));
+        let folded = lazy::has_folded_line(req, &head);
         let mut idx_hdrs = [span::Header::default(); 16];
         let (idx, hdrs_slice) = lazy::index_headers(req, &head, &mut idx_hdrs).unwrap();
         let cl = idx.get(KnownHeader::ContentLength, req, hdrs_slice).map(|s| s.to_vec());
-        (ok_res, err_res, dups, cl)
+        let mut r_res = RequestN::<32>::default();
+        let mut cur = ParseCursor::new();
+        let split = req.len() / 2;
+        let res_plain = match span::parse_request_resume(&req[..split], &mut r_res, &mut cur) {
+            Err(span::Error::Incomplete) => span::parse_request_resume(req, &mut r_res, &mut cur),
+            other => other,
+        };
+        (ok_res, err_res, dups, checked, folded, cl, res_plain)
     };
 
     let base = {
@@ -271,7 +280,10 @@ fn simd_tier_parity_fused_limits_and_lazy_get_all() {
     assert!(matches!(base.0, Ok(SecureStatus::Complete(_))));
     assert!(base.1.is_err());
     assert_eq!(base.2, vec![b"a".to_vec(), b"b".to_vec()]);
-    assert_eq!(base.3, Some(b"42".to_vec()));
+    assert_eq!(base.3, Ok(Some(b"42".to_vec())));
+    assert!(!base.4);
+    assert_eq!(base.5, Some(b"42".to_vec()));
+    assert_eq!(base.6, Ok(req.len()));
 
     for cap in [1u8, 3u8, 7u8] {
         let _g = TierGuard::set(cap);

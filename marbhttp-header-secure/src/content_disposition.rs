@@ -21,53 +21,21 @@ use crate::{
     swar_bad_vchar8, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, HEX_LUT_STATIC, TE_TOKEN_CHARS_STATIC,
 };
 
-doc_enum! {
-    /// Error returned when parsing or decoding a `Content-Disposition` header value.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum DispositionError {
-        Empty => "Header value was empty or contained only whitespace.";
-        InvalidType => "Disposition type was missing or contained non-tchar bytes.";
-        InvalidParameter => "Disposition parameter name or syntax was malformed.";
-        InvalidQuotedString => "Quoted parameter value was unterminated or had an invalid escape.";
-        InvalidExtValue => "RFC 8187 extended parameter value (`charset'lang'value`) was malformed.";
-        InvalidCharset => "RFC 8187 charset token was empty or contained invalid bytes.";
-        InvalidPercentEncoding => "RFC 8187 percent-encoding was truncated or contained non-hex digits.";
-        InvalidUtf8 => "Decoded UTF-8 RFC 8187 value was not valid UTF-8.";
-        DuplicateParameter => "A `name`, `filename`, or `filename*` parameter appeared more than once.";
-        ControlChar => "Header value contained a forbidden control byte.";
-        BufferTooSmall => "Destination [`ByteSink`] did not have enough capacity.";
-    }
-}
-impl_error_display!(DispositionError {
-    Empty => "empty content-disposition",
-    InvalidType => "invalid disposition type",
-    InvalidParameter => "invalid disposition parameter",
-    InvalidQuotedString => "invalid quoted string",
-    InvalidExtValue => "invalid RFC 8187 ext-value",
-    InvalidCharset => "invalid RFC 8187 charset",
-    InvalidPercentEncoding => "invalid percent-encoding",
-    InvalidUtf8 => "invalid UTF-8",
-    DuplicateParameter => "duplicate disposition parameter",
-    ControlChar => "control character",
-    BufferTooSmall => "destination byte sink overflow",
-});
+doc_enum! { /// Error returned when parsing or decoding a `Content-Disposition` header value.
+#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum DispositionError {
+    Empty => "Header value was empty or contained only whitespace."; InvalidType => "Disposition type was missing or contained non-tchar bytes."; InvalidParameter => "Disposition parameter name or syntax was malformed."; InvalidQuotedString => "Quoted parameter value was unterminated or had an invalid escape.";
+    InvalidExtValue => "RFC 8187 extended parameter value (`charset'lang'value`) was malformed."; InvalidCharset => "RFC 8187 charset token was empty or contained invalid bytes."; InvalidPercentEncoding => "RFC 8187 percent-encoding was truncated or contained non-hex digits."; InvalidUtf8 => "Decoded UTF-8 RFC 8187 value was not valid UTF-8.";
+    DuplicateParameter => "A `name`, `filename`, or `filename*` parameter appeared more than once."; ControlChar => "Header value contained a forbidden control byte."; BufferTooSmall => "Destination [`ByteSink`] did not have enough capacity.";
+} }
+impl_error_display!(DispositionError { Empty => "empty content-disposition", InvalidType => "invalid disposition type", InvalidParameter => "invalid disposition parameter", InvalidQuotedString => "invalid quoted string", InvalidExtValue => "invalid RFC 8187 ext-value", InvalidCharset => "invalid RFC 8187 charset", InvalidPercentEncoding => "invalid percent-encoding", InvalidUtf8 => "invalid UTF-8", DuplicateParameter => "duplicate disposition parameter", ControlChar => "control character", BufferTooSmall => "destination byte sink overflow" });
 impl From<SinkOverflow> for DispositionError {
     #[inline(always)]
     fn from(_: SinkOverflow) -> Self {
         Self::BufferTooSmall
     }
 }
-doc_enum! {
-    /// RFC 6266 disposition type token.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum DispositionType<'a> {
-        "`inline` disposition." => Inline;
-        "`attachment` disposition." => Attachment;
-        "`form-data` disposition (RFC 7578)." => FormData;
-        "Custom RFC 9110 token disposition type." => Other(&'a [u8]);
-    }
-}
+doc_enum! { /// RFC 6266 disposition type token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum DispositionType<'a> { "`inline` disposition." => Inline; "`attachment` disposition." => Attachment; "`form-data` disposition (RFC 7578)." => FormData; "Custom RFC 9110 token disposition type." => Other(&'a [u8]); } }
 impl<'a> DispositionType<'a> {
     #[doc = "Returns the canonical or original disposition type bytes."]
     #[inline]

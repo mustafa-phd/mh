@@ -2,90 +2,29 @@
 
 use crate::{binary_http::RequestMethod, doc_enum, doc_struct, impl_default, pub_consts, uri};
 
-macro_rules! define_secure_config {
-    ($($field:ident: $ty:ty = $def:expr, $with:ident => $doc:literal;)*) => {
-        /// Tunable fail-closed configuration for secure HTTP/1.x head validation.
-        #[non_exhaustive]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub struct SecureConfig {
-            $(#[doc = $doc] pub $field: $ty,)*
-        }
-        impl SecureConfig {
-            /// Creates a fail-closed configuration with default security limits.
-            pub const fn new() -> Self {
-                Self { $($field: $def,)* }
-            }
-            /// Returns `true` if any response leniency option is enabled.
-            pub const fn has_response_leniency(&self) -> bool {
-                self.allow_spaces_after_header_name_in_responses
-                    || self.allow_multiple_spaces_in_response_status_delimiters
-                    || self.allow_relaxed_header_values
-            }
-            $(
-                #[doc = $doc]
-                pub const fn $with(mut self, $field: $ty) -> Self {
-                    self.$field = $field;
-                    self
-                }
-            )*
-        }
-        impl_default!(SecureConfig => Self::new());
-    };
-}
+macro_rules! define_secure_config { ($($field:ident: $ty:ty = $def:expr, $with:ident => $doc:literal;)*) => {
+    #[doc = "Tunable fail-closed configuration for secure HTTP/1.x head validation."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct SecureConfig { $(#[doc = $doc] pub $field: $ty,)* }
+    impl SecureConfig {
+        #[doc = "Creates a fail-closed configuration with default security limits."] pub const fn new() -> Self { Self { $($field: $def,)* } }
+        #[doc = "Returns `true` if any response leniency option is enabled."] pub const fn has_response_leniency(&self) -> bool { self.allow_spaces_after_header_name_in_responses || self.allow_multiple_spaces_in_response_status_delimiters || self.allow_relaxed_header_values }
+        $(#[doc = $doc] pub const fn $with(mut self, $field: $ty) -> Self { self.$field = $field; self })*
+    } impl_default!(SecureConfig => Self::new()); }; }
+macro_rules! define_secure_error { ($($var:ident => $doc:literal, $msg:literal;)*) => {
+    #[doc = "Granular rejection error from secure HTTP/1.x head validation."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SecureError { #[doc = "Underlying HTTP syntax or span error."] Parse(ParseError), $(#[doc = $doc] $var,)* }
+    impl core::fmt::Display for SecureError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::Parse(e) => core::fmt::Display::fmt(e, f), $(Self::$var => f.write_str($msg),)* } } }
+    impl core::error::Error for SecureError { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { if let Self::Parse(e) = self { Some(e) } else { None } } } }; }
 
-macro_rules! define_secure_error {
-    ($($var:ident => $doc:literal, $msg:literal;)*) => {
-        /// Granular rejection error from secure HTTP/1.x head validation.
-        #[non_exhaustive]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum SecureError {
-            /// Underlying HTTP syntax or span error.
-            Parse(ParseError),
-            $(#[doc = $doc] $var,)*
-        }
-        impl core::fmt::Display for SecureError {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                match self {
-                    Self::Parse(e) => core::fmt::Display::fmt(e, f),
-                    $(Self::$var => f.write_str($msg),)*
-                }
-            }
-        }
-        impl core::error::Error for SecureError {
-            fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-                if let Self::Parse(e) = self {
-                    Some(e)
-                } else {
-                    None
-                }
-            }
-        }
-    };
-}
-
-doc_struct! {
-    /// Zero-copy head-line metadata handed off from `marbhttp-header` parsers to `marbhttp-header-secure`.
-    #[doc(hidden)]
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct HeadMeta {
-        known_method: u8 => "Known HTTP method tag (`0` = unknown/other, `1`..=`9` = GET/POST/HEAD/PUT/DELETE/OPTIONS/PATCH/TRACE/CONNECT).";
-        strict_crlf: bool => "True when all observed line endings in the head were strict CRLF.";
-        leading_empty_lines: u16 => "Number of leading empty lines skipped before the start line.";
-    }
-}
+doc_struct! { /// Zero-copy head-line metadata handed off from `marbhttp-header` parsers to `marbhttp-header-secure`.
+#[doc(hidden)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct HeadMeta {
+    known_method: u8 => "Known HTTP method tag (`0` = unknown/other, `1`..=`9` = GET/POST/HEAD/PUT/DELETE/OPTIONS/PATCH/TRACE/CONNECT).";
+    strict_crlf: bool => "True when all observed line endings in the head were strict CRLF."; leading_empty_lines: u16 => "Number of leading empty lines skipped before the start line.";
+} }
 impl HeadMeta {
     pub_consts! {
-        "Unknown or non-standard HTTP method tag." => METHOD_UNKNOWN: u8 = 0;
-        "`GET` method tag." => METHOD_GET: u8 = 1;
-        "`POST` method tag." => METHOD_POST: u8 = 2;
-        "`HEAD` method tag." => METHOD_HEAD: u8 = 3;
-        "`PUT` method tag." => METHOD_PUT: u8 = 4;
-        "`DELETE` method tag." => METHOD_DELETE: u8 = 5;
-        "`OPTIONS` method tag." => METHOD_OPTIONS: u8 = 6;
-        "`PATCH` method tag." => METHOD_PATCH: u8 = 7;
-        "`TRACE` method tag." => METHOD_TRACE: u8 = 8;
-        "`CONNECT` method tag." => METHOD_CONNECT: u8 = 9;
-    }
+    "Unknown or non-standard HTTP method tag." => METHOD_UNKNOWN: u8 = 0; "`GET` method tag." => METHOD_GET: u8 = 1;
+    "`POST` method tag." => METHOD_POST: u8 = 2; "`HEAD` method tag." => METHOD_HEAD: u8 = 3; "`PUT` method tag." => METHOD_PUT: u8 = 4;
+    "`DELETE` method tag." => METHOD_DELETE: u8 = 5; "`OPTIONS` method tag." => METHOD_OPTIONS: u8 = 6; "`PATCH` method tag." => METHOD_PATCH: u8 = 7;
+    "`TRACE` method tag." => METHOD_TRACE: u8 = 8; "`CONNECT` method tag." => METHOD_CONNECT: u8 = 9; }
     #[doc = "Constructs a [`HeadMeta`] handoff value."]
     #[inline(always)]
     pub const fn new(known_method: u8, strict_crlf: bool, leading_empty_lines: u16) -> Self {
@@ -102,108 +41,46 @@ impl HeadMeta {
         self.known_method == Self::METHOD_CONNECT
     }
 }
-doc_struct! {
-    /// Byte span (`off`, `len`) into the caller's buffer (8 bytes, `#[repr(C)]`).
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Span {
-        off: u32 => "Byte offset from the start of the buffer.";
-        len: u32 => "Length in bytes.";
-    }
-}
-doc_struct! {
-    /// One parsed header as name/value spans.
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Header {
-        name: Span => "Span of the header name.";
-        value: Span => "Span of the header value.";
-    }
-}
-doc_struct! {
-    /// Framing metadata returned by secure head validators.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SecureMetadata {
-        content_length: Option<u64> => "Parsed `Content-Length` value, if present.";
-        is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
-        host: Option<Span> => "Span of the validated `Host` header value, if present.";
-        upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present.";
-        h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed.";
-        connection: ConnectionSignals => "Observed `Connection` header signals.";
-        expect_100_continue: bool => "True when `Expect: 100-continue` was observed.";
-    }
-}
-doc_struct! {
-    /// `Complete` payload of `parse_request_secure`.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SecureOutcome {
-        consumed: usize => "Total bytes consumed from the input buffer.";
-        method: Span => "Span of the HTTP request method.";
-        path: Span => "Span of the HTTP request-target.";
-        version: u8 => "HTTP minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
-        header_count: usize => "Number of parsed headers.";
-        content_length: Option<u64> => "Parsed `Content-Length` value, if present.";
-        is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
-        host: Option<Span> => "Span of the validated `Host` header value, if present.";
-        upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present.";
-        h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed.";
-        connection: ConnectionSignals => "Observed `Connection` header signals.";
-        expect_100_continue: bool => "True when `Expect: 100-continue` was observed.";
-    }
-}
-doc_struct! {
-    /// `Complete` payload of `parse_response_secure`.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SecureResponseOutcome {
-        consumed: usize => "Total bytes consumed from the input buffer.";
-        version: u8 => "HTTP minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
-        code: u16 => "3-digit HTTP status code.";
-        reason: Span => "Span of the HTTP reason phrase.";
-        header_count: usize => "Number of parsed headers.";
-        content_length: Option<u64> => "Parsed `Content-Length` value, if present.";
-        is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
-        upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present.";
-        h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed.";
-        connection: ConnectionSignals => "Observed `Connection` header signals.";
-    }
-}
-doc_enum! {
-    /// Syntax-parse failure, mirroring `marbhttp-header::Error`.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum ParseError {
-        Invalid => "Input violates HTTP/1.x syntax or contains invalid spans.";
-    }
-}
-doc_enum! {
-    /// Result of `parse_request_secure`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum SecureStatus {
-        Complete(SecureOutcome) => "Complete validated request head.";
-        Partial => "More bytes are needed before the request head is complete.";
-    }
-}
-doc_enum! {
-    /// Result of `parse_response_secure`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum SecureResponseStatus {
-        Complete(SecureResponseOutcome) => "Complete validated response head.";
-        Partial => "More bytes are needed before the response head is complete.";
-    }
-}
-doc_enum! {
-    /// HTTP/1.x response body framing determined from validated headers, status code, and originating request method.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ResponseFraming {
-        NoBody => "Response carries no HTTP message body (`HEAD`, `1xx`, `204`, `304`, or `2xx` `CONNECT` tunnel).";
-        ContentLength(u64) => "Response body has an exact `Content-Length` in bytes.";
-        Chunked => "Response body uses `Transfer-Encoding: chunked`.";
-        CloseDelimited => "Response body is delimited by connection close (EOF).";
-    }
-}
+doc_struct! { /// Byte span (`off`, `len`) into the caller's buffer (8 bytes, `#[repr(C)]`).
+#[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct Span { off: u32 => "Byte offset from the start of the buffer."; len: u32 => "Length in bytes."; } }
+doc_struct! { /// One parsed header as name/value spans.
+#[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct Header { name: Span => "Span of the header name."; value: Span => "Span of the header value."; } }
+doc_struct! { /// Framing metadata returned by secure head validators.
+#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureMetadata {
+    content_length: Option<u64> => "Parsed `Content-Length` value, if present."; is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
+    host: Option<Span> => "Span of the validated `Host` header value, if present."; upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present.";
+    h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed."; connection: ConnectionSignals => "Observed `Connection` header signals.";
+    expect_100_continue: bool => "True when `Expect: 100-continue` was observed.";
+} }
+doc_struct! { /// `Complete` payload of `parse_request_secure`.
+#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureOutcome {
+    consumed: usize => "Total bytes consumed from the input buffer."; method: Span => "Span of the HTTP request method."; path: Span => "Span of the HTTP request-target.";
+    version: u8 => "HTTP minor version (`0` for HTTP/1.0, `1` for HTTP/1.1)."; header_count: usize => "Number of parsed headers.";
+    content_length: Option<u64> => "Parsed `Content-Length` value, if present."; is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
+    host: Option<Span> => "Span of the validated `Host` header value, if present."; upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present.";
+    h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed."; connection: ConnectionSignals => "Observed `Connection` header signals.";
+    expect_100_continue: bool => "True when `Expect: 100-continue` was observed.";
+} }
+doc_struct! { /// `Complete` payload of `parse_response_secure`.
+#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureResponseOutcome {
+    consumed: usize => "Total bytes consumed from the input buffer."; version: u8 => "HTTP minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
+    code: u16 => "3-digit HTTP status code."; reason: Span => "Span of the HTTP reason phrase."; header_count: usize => "Number of parsed headers.";
+    content_length: Option<u64> => "Parsed `Content-Length` value, if present."; is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
+    upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present."; h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed.";
+    connection: ConnectionSignals => "Observed `Connection` header signals.";
+} }
+doc_enum! { /// Syntax-parse failure, mirroring `marbhttp-header::Error`.
+#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ParseError { Invalid => "Input violates HTTP/1.x syntax or contains invalid spans."; } }
+doc_enum! { /// Result of `parse_request_secure`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SecureStatus { Complete(SecureOutcome) => "Complete validated request head."; Partial => "More bytes are needed before the request head is complete."; } }
+doc_enum! { /// Result of `parse_response_secure`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SecureResponseStatus { Complete(SecureResponseOutcome) => "Complete validated response head."; Partial => "More bytes are needed before the response head is complete."; } }
+doc_enum! { /// HTTP/1.x response body framing determined from validated headers, status code, and originating request method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ResponseFraming {
+    NoBody => "Response carries no HTTP message body (`HEAD`, `1xx`, `204`, `304`, or `2xx` `CONNECT` tunnel).";
+    ContentLength(u64) => "Response body has an exact `Content-Length` in bytes."; Chunked => "Response body uses `Transfer-Encoding: chunked`.";
+    CloseDelimited => "Response body is delimited by connection close (EOF).";
+} }
 /// 1-byte bitfield of `Connection` header tokens observed during validation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionSignals(pub(crate) u8);
@@ -403,46 +280,26 @@ impl core::fmt::Display for ParseError {
 impl core::error::Error for ParseError {}
 
 define_secure_config! {
-    max_head: usize = 65_536, with_max_head => "Maximum consumed header length in bytes (default 65,536).";
-    max_headers: usize = 48, with_max_headers => "Maximum header count (default 48).";
-    max_name: usize = 256, with_max_name => "Maximum header-name length in bytes (default 256).";
-    max_value: usize = 65_536, with_max_value => "Maximum header-value length in bytes (default 65,536).";
-    strict_no_underscores: bool = true, with_strict_no_underscores => "Reject any header name containing `_` (default true).";
-    allow_te_list: bool = false, with_allow_te_list => "Accept single- or multi-line Transfer-Encoding lists ending in a single `chunked` (default false).";
-    strict_crlf: bool = true, with_strict_crlf => "Reject bare LF/CR line endings (default true).";
-    max_leading_empty_lines: usize = 1, with_max_leading_empty_lines => "Maximum leading empty lines before the request line (default 1).";
-    max_content_length: u64 = i64::MAX as u64, with_max_content_length => "Maximum Content-Length value (default 2^63 - 1).";
-    allow_any_method: bool = false, with_allow_any_method => "Accept any token method instead of the nine known methods (default false).";
-    max_target: usize = 65_536, with_max_target => "Maximum request-target length in bytes (default 65,536).";
-    allow_browser_target: bool = false, with_allow_browser_target => "Accept extra unencoded printable browser target chars (default false).";
-    allow_spaces_after_header_name_in_responses: bool = false, with_allow_spaces_after_header_name_in_responses => "Accept spaces/tabs before `:` in responses (default false).";
-    allow_multiple_spaces_in_response_status_delimiters: bool = false, with_allow_multiple_spaces_in_response_status_delimiters => "Accept multiple SP in response status lines (default false).";
-    allow_relaxed_header_values: bool = false, with_allow_relaxed_header_values => "Accept non-dangerous control bytes in response values (default false).";
-    allow_extended_connect: bool = false, with_allow_extended_connect => "Accept RFC 8441 / RFC 9220 Extended CONNECT (`:protocol`) in binary HTTP requests (default false).";
+    max_head: usize = 65_536, with_max_head => "Maximum consumed header length in bytes (default 65,536)."; max_headers: usize = 48, with_max_headers => "Maximum header count (default 48).";
+    max_name: usize = 256, with_max_name => "Maximum header-name length in bytes (default 256)."; max_value: usize = 65_536, with_max_value => "Maximum header-value length in bytes (default 65,536).";
+    strict_no_underscores: bool = true, with_strict_no_underscores => "Reject any header name containing `_` (default true)."; allow_te_list: bool = false, with_allow_te_list => "Accept single- or multi-line Transfer-Encoding lists ending in a single `chunked` (default false).";
+    strict_crlf: bool = true, with_strict_crlf => "Reject bare LF/CR line endings (default true)."; max_leading_empty_lines: usize = 1, with_max_leading_empty_lines => "Maximum leading empty lines before the request line (default 1).";
+    max_content_length: u64 = i64::MAX as u64, with_max_content_length => "Maximum Content-Length value (default 2^63 - 1)."; allow_any_method: bool = false, with_allow_any_method => "Accept any token method instead of the nine known methods (default false).";
+    max_target: usize = 65_536, with_max_target => "Maximum request-target length in bytes (default 65,536)."; allow_browser_target: bool = false, with_allow_browser_target => "Accept extra unencoded printable browser target chars (default false).";
+    allow_spaces_after_header_name_in_responses: bool = false, with_allow_spaces_after_header_name_in_responses => "Accept spaces/tabs before `:` in responses (default false)."; allow_multiple_spaces_in_response_status_delimiters: bool = false, with_allow_multiple_spaces_in_response_status_delimiters => "Accept multiple SP in response status lines (default false).";
+    allow_relaxed_header_values: bool = false, with_allow_relaxed_header_values => "Accept non-dangerous control bytes in response values (default false)."; allow_extended_connect: bool = false, with_allow_extended_connect => "Accept RFC 8441 / RFC 9220 Extended CONNECT (`:protocol`) in binary HTTP requests (default false).";
     require_authority_or_host: bool = false, with_require_authority_or_host => "Reject http/https binary-HTTP requests missing both `:authority` and `host` headers (default false).";
 }
-
 define_secure_error! {
-    TooLarge => "HTTP header section exceeds configured limit.", "HTTP header section exceeds configured limit";
-    DuplicateContentLength => "Duplicate Content-Length header.", "duplicate Content-Length header";
-    DuplicateTransferEncoding => "Duplicate Transfer-Encoding header.", "duplicate Transfer-Encoding header";
-    ContentLengthAndTransferEncoding => "Conflicting Content-Length and Transfer-Encoding headers.", "conflicting Content-Length and Transfer-Encoding headers";
-    DuplicateHost => "Duplicate Host header.", "duplicate Host header";
-    MissingHost => "Missing Host header.", "missing Host header";
-    UnknownMethod => "Unknown HTTP method.", "unknown HTTP method";
-    MalformedMethod => "Malformed HTTP method.", "malformed HTTP method";
-    HostAuthorityMismatch => "Host header does not match request-target authority.", "Host header does not match request-target authority";
-    UnderscoreInHeaderName => "Underscore not allowed in header name.", "underscore not allowed in header name";
-    MalformedContentLength => "Malformed Content-Length header.", "malformed Content-Length header";
-    ContentLengthTooLarge => "Content-Length exceeds configured maximum.", "Content-Length exceeds configured maximum";
-    MalformedTransferEncoding => "Malformed Transfer-Encoding header.", "malformed Transfer-Encoding header";
-    MalformedHost => "Malformed Host header.", "malformed Host header";
-    MalformedRequestTarget => "Malformed request-target.", "malformed request-target";
-    MalformedHeaderName => "Malformed header name.", "malformed header name";
-    MalformedHeaderValue => "Malformed header value.", "malformed header value";
-    BareLineEnding => "Bare line ending not allowed.", "bare line ending not allowed";
-    UnexpectedBody => "Unexpected body framing header for method or status.", "unexpected body framing header for method or status";
-    TooManyLeadingEmptyLines => "Too many leading empty lines.", "too many leading empty lines";
-    ConnectionListsFramingHeader => "Connection header lists forbidden framing header.", "Connection header lists forbidden framing header";
-    TargetTooLarge => "Request-target exceeds configured maximum length.", "request-target exceeds configured maximum length";
+    TooLarge => "HTTP header section exceeds configured limit.", "HTTP header section exceeds configured limit"; DuplicateContentLength => "Duplicate Content-Length header.", "duplicate Content-Length header";
+    DuplicateTransferEncoding => "Duplicate Transfer-Encoding header.", "duplicate Transfer-Encoding header"; ContentLengthAndTransferEncoding => "Conflicting Content-Length and Transfer-Encoding headers.", "conflicting Content-Length and Transfer-Encoding headers";
+    DuplicateHost => "Duplicate Host header.", "duplicate Host header"; MissingHost => "Missing Host header.", "missing Host header";
+    UnknownMethod => "Unknown HTTP method.", "unknown HTTP method"; MalformedMethod => "Malformed HTTP method.", "malformed HTTP method";
+    HostAuthorityMismatch => "Host header does not match request-target authority.", "Host header does not match request-target authority"; UnderscoreInHeaderName => "Underscore not allowed in header name.", "underscore not allowed in header name";
+    MalformedContentLength => "Malformed Content-Length header.", "malformed Content-Length header"; ContentLengthTooLarge => "Content-Length exceeds configured maximum.", "Content-Length exceeds configured maximum";
+    MalformedTransferEncoding => "Malformed Transfer-Encoding header.", "malformed Transfer-Encoding header"; MalformedHost => "Malformed Host header.", "malformed Host header";
+    MalformedRequestTarget => "Malformed request-target.", "malformed request-target"; MalformedHeaderName => "Malformed header name.", "malformed header name";
+    MalformedHeaderValue => "Malformed header value.", "malformed header value"; BareLineEnding => "Bare line ending not allowed.", "bare line ending not allowed";
+    UnexpectedBody => "Unexpected body framing header for method or status.", "unexpected body framing header for method or status"; TooManyLeadingEmptyLines => "Too many leading empty lines.", "too many leading empty lines";
+    ConnectionListsFramingHeader => "Connection header lists forbidden framing header.", "Connection header lists forbidden framing header"; TargetTooLarge => "Request-target exceeds configured maximum length.", "request-target exceeds configured maximum length";
 }

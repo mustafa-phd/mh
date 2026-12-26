@@ -19,21 +19,13 @@ use crate::{
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
 pub const MAX_FORWARDED_EXTENSIONS: usize = 8;
 
-doc_enum! {
-    /// Error returned when parsing or formatting `Forwarded`, `X-Forwarded-*`, or `Via` headers.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum ForwardedError {
-        Empty => "Forwarding header value was empty.";
-        InvalidSyntax => "Forwarding header violated RFC 7239 / RFC 9110 syntax or contained control bytes.";
-        InvalidNode => "RFC 7239 `for`/`by` node identifier or port was invalid.";
-        InvalidHost => "`host` / `X-Forwarded-Host` authority was invalid.";
-        InvalidProto => "`proto` / `X-Forwarded-Proto` scheme was invalid.";
-        InvalidVia => "RFC 9110 `Via` hop entry was malformed.";
-        TooManyExtensions => "`Forwarded` element exceeded `MAX_FORWARDED_EXTENSIONS`.";
-        Overflow => "Destination [`ByteSink`] overflowed.";
-    }
-}
+doc_enum! { /// Error returned when parsing or formatting `Forwarded`, `X-Forwarded-*`, or `Via` headers.
+#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ForwardedError {
+    Empty => "Forwarding header value was empty."; InvalidSyntax => "Forwarding header violated RFC 7239 / RFC 9110 syntax or contained control bytes.";
+    InvalidNode => "RFC 7239 `for`/`by` node identifier or port was invalid."; InvalidHost => "`host` / `X-Forwarded-Host` authority was invalid.";
+    InvalidProto => "`proto` / `X-Forwarded-Proto` scheme was invalid."; InvalidVia => "RFC 9110 `Via` hop entry was malformed.";
+    TooManyExtensions => "`Forwarded` element exceeded `MAX_FORWARDED_EXTENSIONS`."; Overflow => "Destination [`ByteSink`] overflowed.";
+} }
 #[doc = "Validated RFC 7239 §6 `nodename` identifier."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeId<'a> {
@@ -98,16 +90,7 @@ pub struct ViaHop<'a> {
 #[doc = "Zero-copy streaming iterator over comma-separated RFC 9110 `Via` hops."]
 #[derive(Clone, Debug)]
 pub struct ViaIter<'a>(StreamCursor<'a>);
-impl_error_display!(ForwardedError {
-    Empty => "empty forwarding header",
-    InvalidSyntax => "invalid forwarding header syntax",
-    InvalidNode => "invalid Forwarded node",
-    InvalidHost => "invalid forwarded host",
-    InvalidProto => "invalid forwarded proto",
-    InvalidVia => "invalid Via header",
-    TooManyExtensions => "too many Forwarded extension parameters",
-    Overflow => "forwarding sink overflow",
-});
+impl_error_display!(ForwardedError { Empty => "empty forwarding header", InvalidSyntax => "invalid forwarding header syntax", InvalidNode => "invalid Forwarded node", InvalidHost => "invalid forwarded host", InvalidProto => "invalid forwarded proto", InvalidVia => "invalid Via header", TooManyExtensions => "too many Forwarded extension parameters", Overflow => "forwarding sink overflow" });
 impl From<SinkOverflow> for ForwardedError {
     #[inline(always)]
     fn from(_: SinkOverflow) -> Self {

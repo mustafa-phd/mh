@@ -483,6 +483,7 @@ if command -v rustc >/dev/null 2>&1; then
     mkdir -p "${qdir}/src/h3"
     cp "${SCRIPT_DIR}/quiche/src/main.rs" "${qdir}/src/main.rs"
     cp "${SCRIPT_DIR}/../src/timing.rs" "${qdir}/src/timing.rs"
+    cp "${SCRIPT_DIR}/common/h3_harness.rs" "${qdir}/src/h3_harness.rs"
     cat > "${qdir}/octets.rs" <<'RS'
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct BufferTooShortError;
 pub struct Octets<'a>(&'a [u8]);
@@ -532,6 +533,7 @@ RS
     mkdir -p "${hdir}/src/proto"
     cp "${SCRIPT_DIR}/hyperium-h3/src/main.rs" "${hdir}/src/main.rs"
     cp "${SCRIPT_DIR}/../src/timing.rs" "${hdir}/src/timing.rs"
+    cp "${SCRIPT_DIR}/common/h3_harness.rs" "${hdir}/src/h3_harness.rs"
     cat > "${hdir}/bytes.rs" <<'RS'
 pub trait Buf { fn remaining(&self) -> usize; fn has_remaining(&self) -> bool { self.remaining() > 0 } fn advance(&mut self, cnt: usize); }
 pub trait BufMut {}
