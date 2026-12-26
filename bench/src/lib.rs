@@ -1796,14 +1796,14 @@ pub mod diff_oracle {
             }).as_ref().map_err(Clone::clone)
         }
         pub fn verify_h3_transport_and_wt_invariants(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_h3::{decode_capsule, decode_webtransport_bidi_header, decode_webtransport_uni_header, encode_close_webtransport_session, encode_webtransport_bidi_header, encode_webtransport_uni_header, transport::{H3TransportDriver, TransportEvent}, Capsule, H3Connection, H3Role};
+            use marbhttp_h3::{decode_capsule, decode_webtransport_bidi_header, decode_webtransport_capsule, decode_webtransport_uni_header, encode_close_webtransport_session, encode_webtransport_bidi_header, encode_webtransport_uni_header, transport::{H3TransportDriver, TransportEvent}, Capsule, H3Connection, H3Role};
             if let Ok((sid, n)) = decode_webtransport_uni_header(buf) { ensure!(n <= buf.len(), "wt uni n={n}"); check_enc_rt!("wt uni hdr", sid, |v| encode_webtransport_uni_header(sid, v), |s| encode_webtransport_uni_header(sid, s), decode_webtransport_uni_header); }
             if let Ok((sid, n)) = decode_webtransport_bidi_header(buf) { ensure!(n <= buf.len(), "wt bidi n={n}"); check_enc_rt!("wt bidi hdr", sid, |v| encode_webtransport_bidi_header(sid, v), |s| encode_webtransport_bidi_header(sid, s), decode_webtransport_bidi_header); }
             if let Ok(msg_str) = std::str::from_utf8(buf) && msg_str.len() <= 1024 {
                 let (mut cc, code) = (Vec::new(), buf.first().map_or(0u32, |&b| u32::from(b)));
                 dbg_ctx("wt close enc", encode_close_webtransport_session(code, msg_str.as_bytes(), &mut cc))?;
                 check_slice_sink("wt close", &cc, |s| encode_close_webtransport_session(code, msg_str.as_bytes(), s))?;
-                ceq("wt close rt", &dbg_ctx("wt close dec", decode_capsule(&cc, 65_536))?, &(Capsule::CloseWebTransportSession { error_code: code, message: msg_str.as_bytes() }, cc.len()))?;
+                ceq("wt close rt", &dbg_ctx("wt close dec", decode_webtransport_capsule(&cc, 65_536))?, &(Capsule::CloseWebTransportSession { error_code: code, message: msg_str.as_bytes() }, cc.len()))?;
             }
             let (mut cli, mut srv) = h3_wt_established_pair()?.clone();
             let (mut cli_tx, mut srv_tx) = (MemQuic::default(), MemQuic::default());
@@ -1928,7 +1928,7 @@ pub mod diff_oracle {
                     Capsule::WtStreamsBlockedUni { limit: 1 },
                 ];
                 for fc in &fc_caps {
-                    check_enc_rt!("wt d15 fc", *fc, |v| encode_capsule(fc, v), |s| encode_capsule(fc, s), |b| decode_capsule(b, 1024));
+                    check_enc_rt!("wt d15 fc", *fc, |v| encode_capsule(fc, v), |s| encode_capsule(fc, s), |b| decode_webtransport_capsule(b, 1024));
                 }
                 let d15_cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_wt_enabled(true).with_wt_max_sessions(4).with_wt_initial_max_data(16).with_wt_initial_max_streams_uni(1).with_wt_initial_max_streams_bidi(1);
                 let (mut dcli, mut dsrv, mut dctx, mut dstx) = (H3TransportDriver::new(H3Connection::new_client_established(d15_cfg)), H3TransportDriver::new(H3Connection::new_established(d15_cfg)), MemQuic::default(), MemQuic::default());
@@ -1943,7 +1943,7 @@ pub mod diff_oracle {
                 dbg_ctx("d15 open uni 1", dcli.open_webtransport_uni_stream(&mut dctx, 6, 0))?;
                 ensure!(dcli.open_webtransport_uni_stream(&mut dctx, 10, 0) == Err(H3Error::MaxConcurrentStreamsExceeded), "d15 uni stream credit");
                 dbg_ctx("d15 send uni data", dcli.send_webtransport_uni_data(&mut dctx, 6, b"0123456789ab", false))?;
-                ensure!(dcli.send_webtransport_uni_data(&mut dctx, 6, b"overflow", false) == Err(H3Error::FrameTooLarge), "d15 data credit");
+                ensure!(dcli.send_webtransport_uni_data(&mut dctx, 6, b"overflow", false) == Err(H3Error::BodyTooLarge), "d15 data credit");
                 dbg_ctx("d15 grant uni", dsrv.send_capsule(&mut dstx, 0, &Capsule::WtMaxStreamsUni { max_streams: 2 }, false))?;
                 dbg_ctx("d15 grant data", dsrv.send_capsule(&mut dstx, 0, &Capsule::WtMaxData { max_data: 64 }, false))?;
                 let mut got_d15_fc = 0usize;
@@ -1960,7 +1960,7 @@ pub mod diff_oracle {
         pub fn verify_static_protocol_invariants() -> Result<(), String> {
             use marbhttp_body::{Body as _, Empty};
             use marbhttp_h2::{encode_frame, parse_frame, Frame, H2Config, H2Connection, H2Error, H2Event, OriginIter, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
-            use marbhttp_h3::{decode_capsule, encode_drain_webtransport_session, Capsule, EncryptionLevel, H3Error, QuicLifecycle, QuicPacketHeader, ZeroRttPolicy, MIN_INITIAL_DATAGRAM_LEN, QUIC_VERSION_1};
+            use marbhttp_h3::{decode_webtransport_capsule, encode_drain_webtransport_session, Capsule, EncryptionLevel, H3Error, QuicLifecycle, QuicPacketHeader, ZeroRttPolicy, MIN_INITIAL_DATAGRAM_LEN, QUIC_VERSION_1};
             use marbhttp_header::media::{format_content_encoding_into, parse_content_encoding, ContentCoding};
             let mut fbuf = [0u8; 32];
             let fn_ = format_content_encoding_into(&[ContentCoding::Gzip, ContentCoding::Br], &mut fbuf).ok_or("format_content_encoding_into")?;
@@ -2025,7 +2025,7 @@ pub mod diff_oracle {
             let mut dc = Vec::new();
             dbg_ctx("wt drain enc", encode_drain_webtransport_session(&mut dc))?;
             check_slice_sink("wt drain", &dc, |s| encode_drain_webtransport_session(s))?;
-            ceq("wt drain rt", &dbg_ctx("wt drain dec", decode_capsule(&dc, 65_536))?, &(Capsule::DrainWebTransportSession, dc.len()))?;
+            ceq("wt drain rt", &dbg_ctx("wt drain dec", decode_webtransport_capsule(&dc, 65_536))?, &(Capsule::DrainWebTransportSession, dc.len()))?;
             cbytes("H2_EMPTY_SETTINGS", &es, H2_EMPTY_SETTINGS)?;
             {
                 use marbhttp_body_secure::{parse_trailer_header, CompactSecureChunkedEncoder, SecureChunkedEncoder};
