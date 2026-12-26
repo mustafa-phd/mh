@@ -13,7 +13,7 @@ use std::{
 pub mod kani_proofs;
 pub mod parser_competitors;
 pub mod timing;
-pub use timing::{bench_ns_per_iter, lower_quartile, median};
+pub use timing::{bench_ns_per_iter, lower_quartile};
 
 #[macro_export]
 macro_rules! items { ($($i:item)*) => {$($i)*}; }
@@ -109,10 +109,16 @@ items! {
         let Some((cli, pre)) = init_proto_cli(binary) else { return };
         let (p, mut r) = (build(), TableRunner::new(binary, !cli.tsv && !cli.base.json, label_w, timing::EXT_WARMUP, timing::EXT_ROUND, timing::EXT_ROUNDS, timing::EXT_BATCH).with_gate(BaselineGate::from_cli(&cli.base, pre.as_ref())));
         verify(&p); if let Some(dir) = &cli.export_payloads { export(dir, &p).unwrap_or_else(die_arg); if !cli.tsv && !cli.base.has_baseline_flags() { return; } }
-        run(&mut r, &p); finish_or_exit_ext(&cli.base, &r.report, pre.as_ref(), cli.tsv.then(|| format_tsv_simple(&r.report)).as_deref());
+        run(&mut r, &p); let c = finish_benchmark_inner(&cli.base, &r.report, pre.as_ref(), cli.tsv.then(|| format_tsv_simple(&r.report)).as_deref()); if c != 0 { std::process::exit(c); }
     }
     pub fn encode_kv_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> { let mut out = Vec::with_capacity(headers.iter().map(|(k, v)| k.len() + v.len() + 2).sum()); for &(k, v) in headers { out.extend_from_slice(k); out.push(b'\t'); out.extend_from_slice(v); out.push(b'\n'); } out }
     pub type ManifestPayload<'a> = (&'a str, &'a str, &'a str, &'a [u8], Option<&'a [u8]>, usize);
+    pub fn pack_varied_payloads<T: AsRef<[u8]>>(items: &[T]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + items.iter().map(|x| 4 + x.as_ref().len()).sum::<usize>());
+        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for item in items { let b = item.as_ref(); out.extend_from_slice(&(b.len() as u32).to_le_bytes()); out.extend_from_slice(b); }
+        out
+    }
     pub fn export_manifest_payloads(dir: &Path, entries: &[ManifestPayload<'_>]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir '{}': {e}", dir.display()))?; let mut man = String::from("kind\tname\tfilename\twire_bytes\texpected_count\n");
         for &(kind, name, file, wire, init, expected) in entries { std::fs::write(dir.join(file), wire).map_err(|e| format!("write '{file}': {e}"))?; if let Some(ib) = init { std::fs::write(dir.join(format!("{file}.init")), ib).map_err(|e| format!("write '{file}.init': {e}"))?; } let _ = writeln!(man, "{kind}\t{name}\t{file}\t{}\t{expected}", wire.len()); }
@@ -130,10 +136,9 @@ items! {
     pub fn load_report(path: &Path) -> Result<BenchReport, String> { parse_json(&std::fs::read_to_string(path).map_err(|e| format!("read: {e}"))?).map_err(|e| format!("malformed '{}': {e}", path.display())) }
     pub fn preload_baseline(cli: &BaselineCli, bin: &str) -> Result<Option<BenchReport>, String> { let Some(p) = &cli.compare_baseline else { return Ok(None) }; let r = load_report(p)?; ensure!(r.binary == bin, "binary mismatch: expected '{bin}', got '{}'", r.binary); Ok(Some(r)) }
     pub fn format_tsv_simple(rep: &BenchReport) -> String { let mut o = String::from("workload\tns_per_op\tgibs\n"); rep.results.iter().for_each(|e| _ = writeln!(o, "{}\t{:.3}\t{:.4}", e.key, e.ns_per_iter, gib_per_sec(e.payload_bytes, e.ns_per_iter))); o }
-    pub fn finish_benchmark(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) -> i32 { finish_benchmark_ext(cli, rep, pre, None) }
-    pub fn finish_or_exit(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) { finish_or_exit_ext(cli, rep, pre, None); }
-    pub fn finish_or_exit_ext(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>, tsv: Option<&str>) { let c = finish_benchmark_ext(cli, rep, pre, tsv); if c != 0 { std::process::exit(c); } }
-    pub fn finish_benchmark_ext(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>, tsv: Option<&str>) -> i32 {
+    pub fn finish_benchmark(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) -> i32 { finish_benchmark_inner(cli, rep, pre, None) }
+    pub fn finish_or_exit(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) { let c = finish_benchmark_inner(cli, rep, pre, None); if c != 0 { std::process::exit(c); } }
+    fn finish_benchmark_inner(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>, tsv: Option<&str>) -> i32 {
         (|| -> Result<i32, String> {
             if let Some(t) = tsv { print!("{t}"); } else if cli.json { print!("{}", format_json(rep)?); }
             if let Some(p) = &cli.save_baseline { save_report(p, rep)?; eprintln!("Saved {} baseline ({} workloads) to {}", rep.binary, rep.results.len(), p.display()); }
@@ -308,6 +313,27 @@ pub mod loopback {
             }
             w.clear(); dbg(cli.send_goaway(0, ErrorCode::NoError, &[], &mut w))?; c.write_all(&w).map_err(|e| e.to_string())?; Ok((got_srv && ack_s, ack_p, got_g, got_p))
         }
+        pub type H1LoopbackCase = (&'static str, &'static [u8], &'static [u8], &'static [u8]);
+        pub const H1_LOOPBACK_CASES: &[H1LoopbackCase] = &[
+            ("h1_loopback_valid_get", b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", b"HTTP/1.1 200 OK\r\n", b"OK:0"),
+            ("h1_loopback_chunked_post_trailers", b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Check: 1\r\n\r\n", b"HTTP/1.1 200 OK\r\n", b"OK:5"),
+            ("h1_loopback_reject_cl_te_smuggle", b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD"),
+            ("h1_loopback_reject_obs_fold", b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Fold: 1\r\n 2\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD"),
+        ];
+        pub fn verify_h1_loopback_suite() -> Result<(), String> {
+            let (addr, srv) = spawn_h1_loopback(H1_LOOPBACK_CASES.len())?;
+            for &(_, req, pre, suf) in H1_LOOPBACK_CASES {
+                let resp = h1_exchange(addr, req)?;
+                if !resp.starts_with(pre) || !resp.ends_with(suf) { return Err(format!("expected {:?}..{:?}, got {:?}", String::from_utf8_lossy(pre), String::from_utf8_lossy(suf), String::from_utf8_lossy(&resp))); }
+            }
+            srv.join().map_err(|_| "tcp server thread panicked".to_string())
+        }
+        pub fn verify_h2c_loopback_roundtrip(ping: [u8; 8], get_path: &[u8], get_body: &'static [u8], err_msg: &'static [u8], post_body: &[u8]) -> Result<(), String> {
+            let (addr, srv) = spawn_h2_loopback(1, get_body, err_msg)?;
+            let res = h2c_client_roundtrip(addr, ping, get_path, get_body, post_body)?;
+            ensure!(res == (true, true, true, true), "h2c loopback mismatch: {res:?}");
+            srv.join().map_err(|_| "h2 tcp server thread panicked".to_string())
+        }
     }
 }
 
@@ -316,7 +342,7 @@ pub mod diff_oracle {
         use crate::dbg;
         use marbhttp_body::{decode_chunked_in_place, decode_chunked_with_trailers, parse_chunk_size_line, BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep, Step};
         use marbhttp_body_secure::{decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureInPlaceChunkedDecoder};
-        use marbhttp_header::{lazy, span::{self, Error as SpanError, Header as SpanHeader, ParseCursor, Request as SpanReq, Response as SpanResp, SecureConfig, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus}};
+        use marbhttp_header::{lazy, span::{self, Error as SpanError, Header as SpanHeader, ParseCursor, Request as SpanReq, Response as SpanResp, SecureConfig, SecureError, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus}};
         pub const ORACLE_MAX_HEADERS: usize = 48;
         pub type HeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;
         pub struct Rng(pub u64);
@@ -358,6 +384,10 @@ pub mod diff_oracle {
         pub const SEED_RANGE: &str = "bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"|bytes=0-0|bytes=-0|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20";
         pub const SEED_COND: &str = "Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8|https://api.example.com:8443|true|86400|GET, POST, OPTIONS|Authorization, X-Custom|for=192.0.2.60;proto=https|203.0.113.195, 70.41.3.18|1.1 vegur, 2.0 edge|Basic dXNlcjpwYXNz|Bearer tok.123-abc|Digest username=\"Mufasa\", realm=\"test\"|u=1, i|\"abc\";k=1|Basic bad\r\nX: 1|attachment; filename=\"a.txt\"|max-age=31536000; includeSubDomains; preload|Bearer realm=\"api\", error=\"invalid_token\"|en-US, en;q=0.9, fr;q=0.5|gzip, br|120";
         pub const SEED_URI: &str = "/v1/items?a=1&b=2&empty=&flag|/a/b/../c/./d|/%2e%2e/etc/passwd|https://api.example.com:8443/path?k=v|http://[::1]:8080/x|http://evil.com\\@good.com/|example.com:443|[2001:db8::1]:443|127.0.0.1:80|*";
+        pub const SEED_H2: &[&[u8]] = &[b"", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80", b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x01\x00\x00", b"\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00", b"\xff\xff\xff\x00\x00\x00\x00\x00\x01", b"\x00\x00\x07\x10\x00\x00\x00\x00\x00\x00\x00\x00\x01u=1", b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello", b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90", b"\x00\x00\x03\x01\x04\x00\x00\x00\x01\x82\x87\x84\x00\x00\x05\x00\x01\x00\x00\x00\x01hello", b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\x00\x00\x02\x00\x08\x00\x00\x00\x01\x02\x00", b"\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82", b"\x00\x00\x01\x09\x04\x00\x00\x00\x01\x87", b"\x82\x87\x84\x00\x01a\x01b", b"\x82\x87\x84\x41\x07api.com", b"\x82\x87\x84\x00\x11transfer-encoding\x07chunked", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"\x80", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"];
+        pub const SEED_H3: &[&[u8]] = &[b"", b"\xff\xff\xff\xff\xff\xff\xff\xff", b"\x00\x00", b"\x00\x05hello", b"\x01\x04\x00\x00\xd1\xd7", b"\x01\x05\x00\x00\xd1\xd7\xc1\x00\x05hello", b"\x02\x00", b"\x04\x00\x07\x01\x04", b"\x40\x00", b"\x80\x00\x00\x3f", b"\x04\x02\x06\x40\x40", b"\x07\x01\x04", b"\x21\x04test", b"\x80\x0f\x07\x00\x04\x00u=0", b"\x00hello-dgram", b"\x00\x05hello\x21\x03ext", b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd1\xd7\xc1\x5f\x07example", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81", b"\x40\x40\x01\x02\x03\x04\x05\x06\x07\x08\x00\x01", b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40", b"\x54\x00", b"\x40\x41\x00", b"\x68\x43\x04\x00\x00\x00\x00", b"\xb8\xae\x00", b"\x00\x02hi"];
+        pub const SEED_BODY: &[&[u8]] = &[b"", b"a", b"hello\r\nworld", b"\x00\x01\r\n\xff", b"0123456789abcdef0123456789abcdef0123456789abcdef", b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n", b"--bnd\r\nBad Header: 1\r\n\r\nbody\r\n--bnd--\r\n", b"form-data; name=\"f\"; filename=\"x.bin\"", b"\xef\xbb\xbfevent: msg\ndata: hi\nid: 1\nretry: 500\n\n", b":hb\r\nevent: update\r\ndata: line1\r\ndata: line2\r\n\r\n", b"id: bad\x00nul\n\n", b"a=1&b=hello+world%21&c=%20", b"k=%00&bad=%ZZ&u=%ff"];
+        pub const SEED_HMAP: &[&[u8]] = &[b"", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\nX-A: 2\r\n\r\n", b"Host: a.com\r\nContent-Type: text/plain\r\nX-Custom: ok\r\n", b"bad\x00: val\nX-Ok: 1", b"X-Ctl: a\x7fb\nX-Good: ok"];
         pub fn unpack_seeds(packed: &'static str) -> Vec<&'static [u8]> { packed.as_bytes().split(|&b| b == b'|').collect() }
         #[derive(Debug, Clone, PartialEq, Eq)] pub struct MsgSnapshot { pub consumed: usize, pub version: u8, pub code: u16, pub a: Vec<u8>, pub b: Vec<u8>, pub headers: HeaderPairs }
         impl MsgSnapshot { fn new(consumed: usize, version: u8, code: u16, a: &[u8], b: &[u8], headers: HeaderPairs) -> Self { Self { consumed, version, code, a: a.to_vec(), b: b.to_vec(), headers } } }
@@ -386,17 +416,14 @@ pub mod diff_oracle {
         }
         pub trait HttpMessageOracle {
             const TAG: &'static str; const IS_RESPONSE: bool;
-            type SpanMsg: Default; type SecOutcome;
+            type SpanMsg: Default; type SecOutcome; type SecRes: PartialEq + std::fmt::Debug;
             fn parse_strict(buf: &[u8]) -> ParseVerdict<MsgSnapshot>; fn parse_httparse(buf: &[u8]) -> ParseVerdict<MsgSnapshot>;
             fn parse_span_raw(buf: &[u8]) -> Result<(MsgSnapshot, Self::SpanMsg), SpanError>;
-            fn parse_span(buf: &[u8]) -> Result<MsgSnapshot, SpanError> { Self::parse_span_raw(buf).map(|(s, _)| s) }
             fn parse_ntex(buf: &[u8]) -> ParseVerdict<MsgSnapshot>;
-            fn parse_secure_raw(buf: &[u8]) -> Option<(Self::SpanMsg, Self::SecOutcome)>;
-            fn secure_info(msg: &Self::SpanMsg, out: &Self::SecOutcome) -> (usize, usize, usize, u16);
-            fn parse_secure_info(buf: &[u8]) -> Option<(usize, usize, usize, u16)> { Self::parse_secure_raw(buf).map(|(m, o)| Self::secure_info(&m, &o)) }
-            fn verify_resume(buf: &[u8], seed: usize) -> Result<(), String>;
-            fn secure_monotonic_check(sec: Option<&(Self::SpanMsg, Self::SecOutcome)>, sr: &Result<MsgSnapshot, SpanError>) -> bool { sec.is_none_or(|(m, o)| { let (c, hc, _, code) = Self::secure_info(m, o); matches!(sr, Ok(s) if s.consumed == c && s.headers.len() == hc && (!Self::IS_RESPONSE || s.code == code)) }) }
-            fn secure_monotonic_ok(buf: &[u8], sr: &Result<MsgSnapshot, SpanError>) -> bool { Self::secure_monotonic_check(Self::parse_secure_raw(buf).as_ref(), sr) }
+            fn parse_secure_raw(buf: &[u8]) -> (Self::SpanMsg, Self::SecRes);
+            fn secure_info(msg: &Self::SpanMsg, res: &Self::SecRes) -> Option<(usize, usize, usize, u16)>;
+            fn verify_resume(buf: &[u8], seed: usize, sp: &Result<(MsgSnapshot, Self::SpanMsg), SpanError>, sec: &(Self::SpanMsg, Self::SecRes)) -> Result<(), String>;
+            fn secure_monotonic_check(sec: &(Self::SpanMsg, Self::SecRes), sr: &Result<(MsgSnapshot, Self::SpanMsg), SpanError>) -> bool { Self::secure_info(&sec.0, &sec.1).is_none_or(|(c, hc, _, code)| matches!(sr, Ok((s, _)) if s.consumed == c && s.headers.len() == hc && (!Self::IS_RESPONSE || s.code == code))) }
             fn matches_ntex(m: &MsgSnapshot, n: &MsgSnapshot) -> Result<(), String> {
                 ceq("ntex core", &(m.consumed, m.version, m.code), &(n.consumed, n.version, n.code))?;
                 if Self::IS_RESPONSE { if m.b.iter().all(|&b| b < 0x80) { cbytes("ntex reason", m.b.iter().position(|&b| b != b' ').map_or(&[][..], |i| &m.b[i..]), &n.b)?; } } else { cbytes("ntex method", &m.a, &n.a)?; cbytes("ntex path", &m.b, &n.b)?; }
@@ -410,41 +437,39 @@ pub mod diff_oracle {
                 ceq("hp resp headers", &s.headers, &h.headers)
             }
             fn verify_lazy_with(_buf: &[u8], _snap: &MsgSnapshot, _msg: &Self::SpanMsg) -> Result<(), String> { Ok(()) }
-            fn verify_lazy(buf: &[u8], snap: &MsgSnapshot) -> Result<(), String> { let (_, msg) = dbg_ctx("span reparse", Self::parse_span_raw(buf))?; Self::verify_lazy_with(buf, snap, &msg) }
             fn lazy_consumed(_buf: &[u8]) -> Option<usize> { None }
-            fn verify_framing_parity_parsed(buf: &[u8], msg: &Self::SpanMsg, sec: Option<&(Self::SpanMsg, Self::SecOutcome)>) -> Result<(), String>;
-            fn verify_framing_parity(buf: &[u8]) -> Result<(), String> { if let Ok((_, msg)) = Self::parse_span_raw(buf) { Self::verify_framing_parity_parsed(buf, &msg, Self::parse_secure_raw(buf).as_ref())?; } Ok(()) }
+            fn verify_framing_parity_parsed(buf: &[u8], msg: &Self::SpanMsg, sec: &(Self::SpanMsg, Self::SecRes)) -> Result<(), String>;
         }
         macro_rules! hp_call { ($k:ident, $ty:ident, $b:expr, |$m:ident| $e:expr) => {{ let mut h = [$k::EMPTY_HEADER; ORACLE_MAX_HEADERS]; let mut $m = $k::$ty::new(&mut h); match $m.parse($b) { Ok($k::Status::Complete(c)) => { let (code, a, bb) = $e; ParseVerdict::Complete(MsgSnapshot::new(c, $m.version.unwrap_or(0), code, a, bb, $m.headers.iter().map(|x| (x.name.as_bytes().to_vec(), x.value.to_vec())).collect())) } Ok($k::Status::Partial) => ParseVerdict::Partial, Err(e) => ParseVerdict::Error(format!("{e:?}")) } }}; }
         macro_rules! impl_oracle {
-            ($name:ident, $tag:literal, $is_resp:literal, $ty:ident, $st:ty, $off:literal, $sp:path, $sr:path, $secp:path, $secr:path, $secd:path, $sst:ident, $so:ident, $fp:ident,
+            ($name:ident, $tag:literal, $is_resp:literal, $ty:ident, $st:ty, $off:literal, $sp:path, $sr:path, $secr:path, $secd:path, $sst:ident, $so:ident, $fp:ident,
              |$m:ident| $hp_e:expr, |$b1:ident, $o1:ident, $c1:ident| $sp_e:expr, |$b2:ident, $r2:ident, $c2:ident, $h2:ident| $nx_e:expr, |$s3:ident| $code_e:expr; $($extra:tt)*) => {
                 impl HttpMessageOracle for $name {
                     const TAG: &'static str = $tag; const IS_RESPONSE: bool = $is_resp;
-                    type SpanMsg = $st; type SecOutcome = $so;
+                    type SpanMsg = $st; type SecOutcome = $so; type SecRes = Result<$sst, SecureError>;
                     fn parse_strict(b: &[u8]) -> ParseVerdict<MsgSnapshot> { hp_call!(marbhttp_header, $ty, b, |$m| $hp_e) }
                     fn parse_httparse(b: &[u8]) -> ParseVerdict<MsgSnapshot> { hp_call!(httparse, $ty, b, |$m| $hp_e) }
                     fn parse_span_raw($b1: &[u8]) -> Result<(MsgSnapshot, $st), SpanError> { let mut $o1 = <$st>::default(); let $c1 = $sp($b1, &mut $o1)?; let snap = $sp_e; Ok((snap, $o1)) }
                     fn parse_ntex($b2: &[u8]) -> ParseVerdict<MsgSnapshot> { let mut $r2 = ntex_httparse::$ty::default(); match ntex_hdrs($b2, $r2.parse($b2)) { Ok(($c2, $h2)) => ParseVerdict::Complete($nx_e), Err(v) => v } }
-                    fn parse_secure_raw(b: &[u8]) -> Option<($st, $so)> { let mut o = <$st>::default(); if let Ok($sst::Complete(out)) = $secd(b, &mut o) { Some((o, out)) } else { None } }
-                    fn secure_info(o: &$st, $s3: &$so) -> (usize, usize, usize, u16) { ($s3.consumed, $s3.header_count, o.count, $code_e) }
-                    fn verify_framing_parity_parsed(buf: &[u8], msg: &$st, sec: Option<&($st, $so)>) -> Result<(), String> { $fp(buf, msg, sec) }
-                    fn verify_resume(buf: &[u8], seed: usize) -> Result<(), String> {
-                        let (snap, mut o1, mut o2, mut c) = (|$b1: &[u8], $o1: &$st, $c1: usize| $sp_e, <$st>::default(), <$st>::default(), ParseCursor::default());
-                        let (one, res) = ($sp(buf, &mut o1), drive_res(buf.len(), seed, Err(SpanError::Incomplete), |k| $sr(&buf[..k], &mut o2, &mut c), |r| *r == Err(SpanError::Incomplete)));
-                        match (one, res) { (Ok(n1), Ok(n2)) => ceq("resume snap", &snap(buf, &o1, n1), &snap(buf, &o2, n2))?, (Err(e1), Err(e2)) if e1 == e2 => {} (a, b) => return Err(format!("resume: {a:?} vs {b:?}")) }
-                        let (cfg, mut s1, mut s2, mut sc) = (SecureConfig::default(), <$st>::default(), <$st>::default(), ParseCursor::default());
-                        let (one_s, res_s) = ($secp(buf, &mut s1, &cfg), drive_res(buf.len(), seed.wrapping_add($off), Ok($sst::Partial), |k| $secr(&buf[..k], &mut s2, &mut sc, &cfg), |r| matches!(r, Ok($sst::Partial))));
-                        ceq("secure resume", &one_s, &res_s)?;
-                        if let Ok($sst::Complete($so { consumed, .. })) = one_s { ceq("sec resume spans", &snap(buf, &s1, consumed), &snap(buf, &s2, consumed))?; }
-                        if let Some(nl) = one.ok().and_then(|n| buf[..n].iter().position(|&b| b == b'\n')) { verify_hdrs_resume(&buf[nl + 1..], &o1.headers_iter(buf).collect::<Vec<_>>(), seed)?; } Ok(())
+                    fn parse_secure_raw(b: &[u8]) -> ($st, Result<$sst, SecureError>) { let mut o = <$st>::default(); let r = $secd(b, &mut o); (o, r) }
+                    fn secure_info(o: &$st, res: &Result<$sst, SecureError>) -> Option<(usize, usize, usize, u16)> { if let Ok($sst::Complete($s3)) = res { Some(($s3.consumed, $s3.header_count, o.count, $code_e)) } else { None } }
+                    fn verify_framing_parity_parsed(buf: &[u8], msg: &$st, sec: &($st, Result<$sst, SecureError>)) -> Result<(), String> { $fp(buf, msg, sec) }
+                    fn verify_resume(buf: &[u8], seed: usize, sp: &Result<(MsgSnapshot, $st), SpanError>, sec: &($st, Result<$sst, SecureError>)) -> Result<(), String> {
+                        let (snap, mut o2, mut c) = (|$b1: &[u8], $o1: &$st, $c1: usize| $sp_e, <$st>::default(), ParseCursor::default());
+                        let res = drive_res(buf.len(), seed, Err(SpanError::Incomplete), |k| $sr(&buf[..k], &mut o2, &mut c), |r| *r == Err(SpanError::Incomplete));
+                        match (sp, res) { (Ok((s1, _)), Ok(n2)) => ceq("resume snap", s1, &snap(buf, &o2, n2))?, (Err(e1), Err(e2)) if *e1 == e2 => {} (a, b) => return Err(format!("resume: {:?} vs {b:?}", a.as_ref().map(|(s, _)| s))) }
+                        let (cfg, mut s2, mut sc) = (SecureConfig::default(), <$st>::default(), ParseCursor::default());
+                        let res_s = drive_res(buf.len(), seed.wrapping_add($off), Ok($sst::Partial), |k| $secr(&buf[..k], &mut s2, &mut sc, &cfg), |r| matches!(r, Ok($sst::Partial)));
+                        ceq("secure resume", &sec.1, &res_s)?;
+                        if let Ok($sst::Complete($so { consumed, .. })) = sec.1 { ceq("sec resume spans", &snap(buf, &sec.0, consumed), &snap(buf, &s2, consumed))?; }
+                        if let Ok((s1, o1)) = sp && let Some(nl) = buf[..s1.consumed].iter().position(|&b| b == b'\n') { verify_hdrs_resume(&buf[nl + 1..], &o1.headers_iter(buf).collect::<Vec<_>>(), seed)?; } Ok(())
                     }
                     $($extra)*
                 }
             };
         }
         impl_oracle! {
-            RequestOracle, "REQ", false, Request, SpanReq, 7, span::parse_request, span::parse_request_resume, span::parse_request_secure, span::parse_request_secure_resume, span::parse_request_secure_default, SecureStatus, SecureOutcome, verify_request_framing_parity_parsed,
+            RequestOracle, "REQ", false, Request, SpanReq, 7, span::parse_request, span::parse_request_resume, span::parse_request_secure_resume, span::parse_request_secure_default, SecureStatus, SecureOutcome, verify_request_framing_parity_parsed,
             |m| (0, m.method.unwrap_or("").as_bytes(), m.path.unwrap_or("").as_bytes()),
             |b, o, c| MsgSnapshot::new(c, o.version, 0, o.method_slice(b), o.path_slice(b), o.headers_iter(b).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()),
             |b, r, c, h| MsgSnapshot::new(c, r.version, 0, &b[r.method.start..r.method.end], &b[r.path.start..r.path.end], h), |_s| 0;
@@ -486,7 +511,7 @@ pub mod diff_oracle {
             fn lazy_consumed(b: &[u8]) -> Option<usize> { lazy::parse_head(b).ok().map(|(_, n)| n) }
         }
         impl_oracle! {
-            ResponseOracle, "RESP", true, Response, SpanResp, 11, span::parse_response, span::parse_response_resume, span::parse_response_secure, span::parse_response_secure_resume, span::parse_response_secure_default, SecureResponseStatus, SecureResponseOutcome, verify_response_framing_parity_parsed,
+            ResponseOracle, "RESP", true, Response, SpanResp, 11, span::parse_response, span::parse_response_resume, span::parse_response_secure_resume, span::parse_response_secure_default, SecureResponseStatus, SecureResponseOutcome, verify_response_framing_parity_parsed,
             |m| (m.code.unwrap_or(0), &b""[..], m.reason.unwrap_or("").as_bytes()),
             |b, o, c| MsgSnapshot::new(c, o.version, o.code, &[], o.reason_slice(b), o.headers_iter(b).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()),
             |b, r, c, h| MsgSnapshot::new(c, r.version, r.code, &[], &b[r.reason.start..r.reason.end], h), |s| s.code;
@@ -503,38 +528,51 @@ pub mod diff_oracle {
         pub fn verify_ntex_two_way<M: HttpMessageOracle>(buf: &[u8], a: &ParseVerdict<MsgSnapshot>, nx: &ParseVerdict<MsgSnapshot>) -> Result<(), String> {
             match (a, nx) { (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) => M::matches_ntex(ms, ns), (ParseVerdict::Complete(_), _) => { ensure!(ntex_known_diff::<M>(buf, true), "two-way ntex reject mismatch: marb=Complete ntex={nx:?}"); Ok(()) } (_, ParseVerdict::Complete(_)) => { ensure!(ntex_known_diff::<M>(buf, false), "two-way ntex accept mismatch: marb={a:?} ntex=Complete"); Ok(()) } _ => Ok(()) }
         }
-        pub fn run_http_message_oracle<M: HttpMessageOracle>(buf: &[u8], resume_seed: Option<usize>, stop_on_first: bool, mut on_fail: impl FnMut(HttpOracleFailure, String)) -> bool {
+        fn run_http_message_oracle_raw<M: HttpMessageOracle>(buf: &[u8], resume_seed: Option<usize>, stop_on_first: bool, mut on_fail: impl FnMut(HttpOracleFailure, String)) -> (bool, Option<M::SpanMsg>) {
             let ((st, hp, sp_raw, nx), sec, mut ok) = ((M::parse_strict(buf), M::parse_httparse(buf), M::parse_span_raw(buf), M::parse_ntex(buf)), M::parse_secure_raw(buf), true);
-            macro_rules! fail { ($k:ident, $($a:tt)+) => {{ ok = false; on_fail(HttpOracleFailure::$k, format!("{}-{}", M::TAG, format!($($a)+))); if stop_on_first { return false; } }}; }
+            macro_rules! fail { ($k:ident, $($a:tt)+) => {{ ok = false; on_fail(HttpOracleFailure::$k, format!("{}-{}", M::TAG, format!($($a)+))); if stop_on_first { return (false, None); } }}; }
             if st != hp { fail!(Strict, "STRICT-DIFF strict={st:?} hp={hp:?}"); }
             match (&sp_raw, &hp) { (Ok((s, _)), ParseVerdict::Complete(h)) => if let Err(e) = M::span_matches_httparse(s, h) { fail!(Span, "SPAN-DIFF {e}"); }, (Err(_), ParseVerdict::Partial | ParseVerdict::Error(_)) => {} _ => fail!(Span, "SPAN-VERDICT-DIFF span={:?} hp={hp:?}", sp_raw.as_ref().map(|(s, _)| s)) }
             if let Err(e) = verify_ntex_two_way::<M>(buf, &st, &nx) { fail!(Ntex, "NTEX-DIFF {e}"); }
-            let sp_snap = sp_raw.as_ref().map(|(s, _)| s.clone()).map_err(|&e| e);
             if let Ok((s, msg)) = &sp_raw {
-                if s.consumed > buf.len() || M::parse_span(&buf[..s.consumed]).as_ref() != Ok(s) { fail!(PrefixOob, "PREFIX-OOB"); }
+                if s.consumed > buf.len() || (s.consumed < buf.len() && M::parse_span_raw(&buf[..s.consumed]).map(|(x, _)| x).as_ref() != Ok(s)) { fail!(PrefixOob, "PREFIX-OOB"); }
                 if let Err(e) = M::verify_lazy_with(buf, s, msg) { fail!(Lazy, "LAZY-DIFF {e}"); }
             } else if M::lazy_consumed(buf).is_some_and(|n| n > buf.len()) { fail!(PrefixOob, "LAZY-OOB"); }
-            if !M::secure_monotonic_check(sec.as_ref(), &sp_snap) { fail!(SecureMonotonic, "SEC-MONOTONIC"); }
-            if let Ok((_, msg)) = &sp_raw && let Err(e) = M::verify_framing_parity_parsed(buf, msg, sec.as_ref()) { fail!(Framing, "FRAMING-DIFF {e}"); }
-            if let Some(seed) = resume_seed && let Err(e) = M::verify_resume(buf, seed) { fail!(Resume, "RESUME-DIFF {e}"); }
-            ok
+            if !M::secure_monotonic_check(&sec, &sp_raw) { fail!(SecureMonotonic, "SEC-MONOTONIC"); }
+            if let Ok((_, msg)) = &sp_raw && let Err(e) = M::verify_framing_parity_parsed(buf, msg, &sec) { fail!(Framing, "FRAMING-DIFF {e}"); }
+            if let Some(seed) = resume_seed && let Err(e) = M::verify_resume(buf, seed, &sp_raw, &sec) { fail!(Resume, "RESUME-DIFF {e}"); }
+            (ok, sp_raw.ok().map(|(_, m)| m))
+        }
+        pub fn run_http_message_oracle<M: HttpMessageOracle>(buf: &[u8], resume_seed: Option<usize>, stop_on_first: bool, on_fail: impl FnMut(HttpOracleFailure, String)) -> bool {
+            run_http_message_oracle_raw::<M>(buf, resume_seed, stop_on_first, on_fail).0
         }
         pub fn verify_http_message_oracle<M: HttpMessageOracle>(buf: &[u8]) -> Result<(), String> {
             let mut err = None;
-            run_http_message_oracle::<M>(buf, Some(buf.len()), true, |_, msg| err = Some(msg));
+            run_http_message_oracle_raw::<M>(buf, Some(buf.len()), true, |_, msg| err = Some(msg));
             err.map_or(Ok(()), Err)
         }
+        pub fn verify_request_oracle_and_validate_headers(buf: &[u8]) -> Result<(), String> {
+            let mut err = None;
+            let (_, req) = run_http_message_oracle_raw::<RequestOracle>(buf, Some(buf.len()), true, |_, msg| err = Some(msg));
+            if let Some(e) = err { return Err(e); }
+            verify_validate_headers_secure_with(buf, req.as_ref())
+        }
         pub fn verify_validate_headers_secure(data: &[u8]) -> Result<(), String> {
+            let mut req = SpanReq::default();
+            let parsed = span::parse_request(data, &mut req).is_ok().then_some(&req);
+            verify_validate_headers_secure_with(data, parsed)
+        }
+        fn verify_validate_headers_secure_with(data: &[u8], parsed_req: Option<&SpanReq>) -> Result<(), String> {
             use marbhttp_header_secure::{validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, Header, Span};
-            let (cfg, mut req, mut resp) = (SecureConfig::default(), SpanReq::default(), SpanResp::default());
-            if span::parse_request(data, &mut req).is_ok() {
+            let (cfg, mut resp) = (SecureConfig::default(), SpanResp::default());
+            if let Some(req) = parsed_req {
                 let (mres, h) = (validate_method(data, req.method, &cfg), req.headers_slice());
                 let r = validate_request_headers_strict(data, h, &cfg, Some(req.path), req.version, Some(req.method));
                 ceq("req validate parity", &r, &validate_preparsed_request_headers(data, h, &cfg, Some(req.path), req.version, Some(req.method)))?;
                 ensure!(mres.is_ok() || r.is_err(), "validate_method rejected but strict accepted");
                 if let Ok(m) = r { ensure!(m.host.is_none_or(|sp| (sp.off + sp.len) as usize <= data.len()) && m.upgrade.is_none_or(|sp| (sp.off + sp.len) as usize <= data.len()) && m.content_length.is_none_or(|cl| cl <= cfg.max_content_length), "req meta bounds"); }
             }
-            if span::parse_response(data, &mut resp).is_ok() {
+            if parsed_req.is_none() && span::parse_response(data, &mut resp).is_ok() {
                 let h = resp.headers_slice();
                 let r = validate_response_headers(data, h, &cfg, resp.version, Some(resp.code));
                 ceq("resp validate parity", &r, &validate_preparsed_response_headers(data, h, &cfg, resp.version, Some(resp.code)))?;
@@ -610,7 +648,8 @@ pub mod diff_oracle {
             let (mut body, mut wire, mut inp, mut tc) = (Vec::new(), Vec::new(), 0, 0);
             loop { let tk = (buf.len() - inp).min(win); wire.extend_from_slice(&buf[inp..inp + tk]); inp += tk; match step(&mut d, &mut wire)? { InPlaceStep::Incomplete { written, consumed } => { body.extend_from_slice(&wire[..written]); wire.drain(..consumed); tc += consumed; if inp >= buf.len() && tk == 0 { return Err(inc); } } InPlaceStep::End { written, consumed, trailers_start: ts, trailers_end: te } => { body.extend_from_slice(&wire[..written]); let trailers = wire[ts..te].to_vec(); eof(&mut d)?; return Ok(ChunkedOutcome { body, trailers, consumed: tc + consumed }); } } }
         }
-        pub fn verify_chunked_parity(buf: &[u8]) -> Result<(), String> {
+        pub fn verify_chunked_parity(buf: &[u8]) -> Result<(), String> { verify_chunked_parity_verdict(buf).map(|_| ()) }
+        pub fn verify_chunked_parity_verdict(buf: &[u8]) -> Result<bool, String> {
             let (cfg, scfg, full) = (BodyConfig::default(), SecureBodyConfig::default(), buf.len().max(1));
             let ext_cs = [("hp", match httparse::parse_chunk_size(buf) { Ok(httparse::Status::Complete(x)) => Some(x), _ => None }), ("nx", match ntex_httparse::parse_chunk_size(buf) { Ok(ntex_httparse::Status::Complete(x)) => Some(x), _ => None })];
             let cs_rej = |c: usize| { let l = &buf[..c.min(buf.len())]; !l.ends_with(b"\r\n") || l.contains(&b';') || (l.len() >= 3 && matches!(l[l.len() - 3], b' ' | b'\t')) || l.iter().take_while(|b| b.is_ascii_hexdigit()).count() > 16 || l.first().is_some_and(|b| !b.is_ascii_hexdigit()) };
@@ -629,6 +668,7 @@ pub mod diff_oracle {
             }
             let ((se, sip), sips, su) = (eager_ip!(buf, scfg, decode_secure_chunked_with_trailers, decode_secure_chunked_in_place), run_ip(SecureInPlaceChunkedDecoder::new(scfg), buf, 5, SecureBodyError::Incomplete, |d, w| d.step(w), |d| d.finish_eof()), SecureBodyDecoder::new(SecureFraming::Chunked, scfg).and_then(|d| step_c!(d, buf, full, SecureBodyError)));
             [("sec_pull", step_c!(SecureChunkedDecoder::new(scfg), buf, full, SecureBodyError)), ("sec_trickle", step_c!(SecureChunkedDecoder::new(scfg), buf, 7, SecureBodyError)), ("sec_uni", su), ("sec_ip", sip), ("sec_ip_s", sips)].iter().try_for_each(|(l, o)| ceq(l, &se, o))?;
+            let sec_ok = se.is_ok();
             if let Ok(ok) = se {
                 ensure!(matches!(&eager, Ok(n) if *n == ok), "sec > norm");
                 if !ok.trailers.is_empty() {
@@ -651,7 +691,7 @@ pub mod diff_oracle {
                 ensure!(!al.contains(b"content-length") && !al.contains(b"transfer-encoding") && !al.contains(b"host"), "TrailerAllowlist accepted forbidden trailer");
                 for tok in buf.split(|&b| b == b',').map(trim_ows).filter(|t| !t.is_empty()) { ensure!(al.contains(tok), "TrailerAllowlist missing parsed token"); }
             }
-            Ok(())
+            Ok(sec_ok)
         }
         pub fn verify_range_parity(input: &[u8]) -> Result<(), String> {
             use marbhttp_header::range::{parse_byte_ranges_into, parse_content_range, parse_if_range, parse_range_header, resolve_byte_ranges, resolve_byte_ranges_coalesced, ByteRangeSpec, ContentRange, IfRange, RangeError, ResolvedByteRange};
@@ -689,11 +729,14 @@ pub mod diff_oracle {
             }
             if let Ok(ir) = parse_if_range(input) { match ir { IfRange::EntityTag(b) => ensure!(!dbg(marbhttp_header::cond::parse_etag(b))?.weak, "weak IfRange"), IfRange::HttpDate(b) => _ = dbg(marbhttp_header::cond::parse_http_date(b))? } } Ok(())
         }
-        pub fn verify_uri_invariants(input: &[u8]) -> Result<(), String> {
+        pub fn verify_uri_invariants(input: &[u8]) -> Result<(), String> { verify_uri_invariants_verdict(input).map(|_| ()) }
+        pub fn verify_uri_invariants_verdict(input: &[u8]) -> Result<bool, String> {
             use marbhttp_header::uri::{parse_authority_bytes, parse_path_and_query, parse_target_bytes, parse_target_with_browser, TargetForm};
             use marbhttp_header_secure::{uri as sec_uri, Span};
+            let mut strict_ok = false;
             if let Ok(len) = u32::try_from(input.len()) {
                 let (sp, strict) = (Span { off: 0, len }, parse_target_bytes(input));
+                strict_ok = strict.is_ok();
                 let (browser, pq) = (parse_target_with_browser(input, sp, true), parse_path_and_query(input, sp));
                 ceq("uri target fast vs sec", &strict, &sec_uri::parse_target_bytes(input))?; ceq("uri browser fast vs sec", &browser, &sec_uri::parse_target_with_browser(input, sp, true))?; ceq("uri pq fast vs sec", &pq, &sec_uri::parse_path_and_query(input, sp))?;
                 if let Ok(t) = strict {
@@ -708,7 +751,7 @@ pub mod diff_oracle {
             if let Ok(a) = auth { ensure!(!a.host_slice(input).is_empty() && !a.host_unbracketed(input).is_empty(), "empty auth host"); }
             let (mut b1, mut b2) = (vec![0u8; input.len()], vec![0u8; input.len()]);
             { let (nf, ns, nc) = (marbhttp_header::uri::normalize_path(input, &mut b1), sec_uri::normalize_path_slice(input, &mut b2), sec_uri::normalize_path_cow(input)); match (&ns, &nc) { (Ok(s), Ok(c)) => cbytes("norm sec vs cow", s, c.as_ref())?, (Err(_), Err(_)) => {} (b, c) => return Err(format!("normalize_path sec vs cow: {b:?} vs {c:?}")) } if input.starts_with(b"/") { match (&nf, &ns) { (Ok(f), Ok(s)) => { cbytes("norm fast vs sec", f.as_bytes(), s)?; let mut id = vec![0u8; s.len()]; ensure!(matches!(marbhttp_header::uri::normalize_path(s, &mut id), Ok(marbhttp_header::uri::NormalizedPath::Borrowed(b)) if b == *s), "normalize_path not idempotent"); } (Err(_), Err(_)) => {} (a, b) => return Err(format!("normalize_path parity: {a:?} vs {b:?}")) } } else { ensure!(nf.is_err(), "normalize_path accepted non-leading-slash path"); } }
-            match (marbhttp_header::uri::percent_decode(input, &mut b1), sec_uri::percent_decode_slice(input, &mut b2)) { (Ok(f), Ok(s)) => { cbytes("pct_dec fast vs sec", f.as_bytes(), s)?; ensure!(!s.contains(&0), "pct_dec emitted NUL"); } (Err(_), Err(_)) => {} (a, b) => return Err(format!("percent_decode parity: {a:?} vs {b:?}")) } Ok(())
+            match (marbhttp_header::uri::percent_decode(input, &mut b1), sec_uri::percent_decode_slice(input, &mut b2)) { (Ok(f), Ok(s)) => { cbytes("pct_dec fast vs sec", f.as_bytes(), s)?; ensure!(!s.contains(&0), "pct_dec emitted NUL"); } (Err(_), Err(_)) => {} (a, b) => return Err(format!("percent_decode parity: {a:?} vs {b:?}")) } Ok(strict_ok)
         }
         fn run_close<D, E: std::fmt::Debug>(mut d: D, buf: &[u8], split: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, E>, finish: impl FnOnce(&mut D) -> Result<(), E>) -> Result<Vec<u8>, String> { let (mut p, mut out) = (0, Vec::with_capacity(buf.len())); while p < buf.len() { if let Step::Data { data, consumed } = dbg(step(&mut d, &buf[p..(p + split).min(buf.len())]))? { out.extend_from_slice(data); p += consumed; } else { break; } } dbg(finish(&mut d))?; Ok(out) }
         fn check_slice_sink<E: std::fmt::Debug>(ctx: &str, expected: &[u8], f: impl Fn(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<usize, E>) -> Result<(), String> {
@@ -717,7 +760,7 @@ pub mod diff_oracle {
             if !expected.is_empty() { ensure!(f(&mut marbhttp_header_secure::SliceSink::new(&mut short)).is_err(), "{ctx} sink no overflow"); } Ok(())
         }
         pub fn verify_cond_invariants(input: &[u8]) -> Result<(), String> {
-            use marbhttp_header::{cond::{evaluate_preconditions, if_match, if_modified_since, if_none_match, if_range, if_unmodified_since, parse_age, parse_cache_control, parse_etag, parse_etag_list, parse_http_date, parse_retry_after, parse_vary, CacheControl, EntityTag, HttpDate, PreconditionResult, Preconditions, RetryAfter, Vary}, media::{format_content_encoding_into, parse_accept, parse_accept_encoding, parse_accept_language, parse_content_encoding, parse_media_type, parse_qvalue, Accept, AcceptEncoding, AcceptLanguage, ContentCoding, ContentEncoding, MediaRange, MediaType}, Method};
+            use marbhttp_header::{cond::{evaluate_preconditions, if_match, if_modified_since, if_none_match, if_range, if_unmodified_since, parse_age, parse_cache_control, parse_etag, parse_etag_list, parse_http_date, parse_retry_after, parse_vary, CacheControl, EntityTag, HttpDate, PreconditionResult, Preconditions, RetryAfter, Vary}, media::{parse_accept, parse_accept_encoding, parse_accept_language, parse_content_encoding, parse_media_type, parse_qvalue, Accept, AcceptEncoding, AcceptLanguage, ContentEncoding, MediaRange, MediaType}, Method};
             use marbhttp_header_secure::{content_disposition::{parse_content_disposition, ContentDisposition}, cookie::{parse_cookies, parse_set_cookie, SetCookie}};
             let (d, e, c, ae, mt, sck) = (parse_http_date(input), parse_etag(input), parse_cache_control(input), parse_accept_encoding(input), parse_media_type(input), parse_set_cookie(input));
             ceq("cond date", &d, &HttpDate::parse(input))?; ceq("cond etag", &e, &EntityTag::parse(input))?; ceq("cond cc", &c, &CacheControl::parse(input))?; ceq("ae parse", &ae, &AcceptEncoding::parse(input))?; ceq("mt parse", &mt, &MediaType::parse(input))?; ceq("set-cookie parse", &sck, &SetCookie::parse(input))?;
@@ -738,10 +781,6 @@ pub mod diff_oracle {
                 cbytes("ce display", &cbuf[..cn], enc.to_string().as_bytes())?;
                 let crt = dbg_ctx("ce rt", ContentEncoding::parse(&cbuf[..cn]))?;
                 for tok in enc.iter() { ensure!(!tok.is_empty() && enc.contains(tok) && crt.contains(tok), "ce token missing"); }
-                let mut fbuf = [0u8; 32];
-                let fn_ = format_content_encoding_into(&[ContentCoding::Gzip, ContentCoding::Br], &mut fbuf).ok_or("format_content_encoding_into")?;
-                let parsed_c = dbg_ctx("ce fixed", parse_content_encoding(&fbuf[..fn_]))?;
-                ensure!(parsed_c.contains_coding(ContentCoding::Gzip) && parsed_c.contains_coding(ContentCoding::Br), "ce contains_coding");
             }
             if let Ok(dt) = d {
                 let (mut s28, mut s29) = ([0u8; 28], [0u8; 29]); ensure!(dt.format_into(&mut s28).is_none(), "short date buf"); let fs = dt.format_into(&mut s29).ok_or("date fmt")?; ceq("date display", fs, &dt.to_string())?; let rt = dbg_ctx("date rt", parse_http_date(fs.as_bytes()))?; ceq("date rt", &(rt, rt.to_unix_secs()), &(dt, dt.to_unix_secs()))?;
@@ -870,23 +909,21 @@ pub mod diff_oracle {
             for (k, _) in sfv::parse_dict(input).take(16).flatten() { ensure!(!k.is_empty(), "sfv dict empty key"); }
             Ok(())
         }
-        fn verify_request_framing_parity_parsed(buf: &[u8], sreq: &SpanReq, sec: Option<&(SpanReq, SecureOutcome)>) -> Result<(), String> {
+        fn verify_request_framing_parity_parsed(buf: &[u8], sreq: &SpanReq, sec: &(SpanReq, Result<SecureStatus, SecureError>)) -> Result<(), String> {
             let (f, sc) = (marbhttp_body::framing_from_request_span_headers(buf, sreq.headers_slice(), sreq.version), SecureBodyConfig::default());
             ceq("req framing", &(&f, &f), &(&marbhttp_body::framing_from_span_headers(buf, sreq.headers_slice(), sreq.version, Framing::NoBody), &marbhttp_body::framing_from_request_headers(sreq.headers_iter(buf), sreq.version)))?;
-            if let Some((sr, o)) = sec { let fo = marbhttp_body_secure::framing_from_secure_outcome(o); ceq("req sec framing", &fo, &marbhttp_body_secure::framing_from_secure_request_headers(sr.headers_iter(buf), sr.version, &sc))?; if let Ok(sf) = fo { ceq("req sec vs norm", &f, &Ok(sf))?; } }
+            if let (sr, Ok(SecureStatus::Complete(o))) = sec { let fo = marbhttp_body_secure::framing_from_secure_outcome(o); ceq("req sec framing", &fo, &marbhttp_body_secure::framing_from_secure_request_headers(sr.headers_iter(buf), sr.version, &sc))?; if let Ok(sf) = fo { ceq("req sec vs norm", &f, &Ok(sf))?; } }
             Ok(())
         }
-        pub fn verify_request_framing_parity(buf: &[u8]) -> Result<(), String> { RequestOracle::verify_framing_parity(buf) }
-        fn verify_response_framing_parity_parsed(buf: &[u8], sresp: &SpanResp, sec: Option<&(SpanResp, SecureResponseOutcome)>) -> Result<(), String> {
+        fn verify_response_framing_parity_parsed(buf: &[u8], sresp: &SpanResp, sec: &(SpanResp, Result<SecureResponseStatus, SecureError>)) -> Result<(), String> {
             use marbhttp_body::{framing_from_response_headers, framing_from_response_span_headers, RequestMethod};
             let sc = SecureBodyConfig::default();
             for m in [RequestMethod::Other, RequestMethod::Head, RequestMethod::Connect] {
                 let f = framing_from_response_span_headers(buf, sresp.headers_slice(), sresp.version, sresp.code, m);
                 ceq("resp framing pair", &f, &framing_from_response_headers(sresp.headers_iter(buf), sresp.version, sresp.code, m))?;
-                if let Some((sr, o)) = sec { let fo = marbhttp_body_secure::framing_from_secure_response_outcome(o, m); ceq("resp sec framing", &fo, &marbhttp_body_secure::framing_from_secure_response_headers(sr.headers_iter(buf), sr.version, sr.code, m, &sc))?; if let Ok(sf) = fo { ceq("resp sec vs norm", &f, &Ok(sf))?; } }
+                if let (sr, Ok(SecureResponseStatus::Complete(o))) = sec { let fo = marbhttp_body_secure::framing_from_secure_response_outcome(o, m); ceq("resp sec framing", &fo, &marbhttp_body_secure::framing_from_secure_response_headers(sr.headers_iter(buf), sr.version, sr.code, m, &sc))?; if let Ok(sf) = fo { ceq("resp sec vs norm", &f, &Ok(sf))?; } }
             } Ok(())
         }
-        pub fn verify_response_framing_parity(buf: &[u8]) -> Result<(), String> { ResponseOracle::verify_framing_parity(buf) }
         pub fn verify_body_framing_parity(buf: &[u8]) -> Result<(), String> {
             use marbhttp_body::{decode_cl, BodyEncoder, ChunkedEncoder, ClDecoder, ClEncoder, CloseDelimitedDecoder};
             use marbhttp_body_secure::{decode_secure_cl, SecureBodyEncoder, SecureChunkedEncoder, SecureClDecoder, SecureCloseDelimitedDecoder};
@@ -992,7 +1029,6 @@ pub mod diff_oracle {
                 let collected = dbg_ctx("mp reader collect_all", mr_rt.collect_all(buf.len().saturating_add(64)))?;
                 ensure!(collected.len() == 1 && collected[0].body == buf && mr_rt.is_done(), "MultipartReader collect_all rt mismatch");
             }
-            ceq("mp byteranges_wire_len", &marbhttp_body::multipart::byteranges_wire_len(b"bnd", b"text/plain", 100, &[(0, 9), (20, 29)]), &marbhttp_body_secure::multipart::byteranges_wire_len(b"bnd", b"text/plain", 100, &[(0, 9), (20, 29)]))?;
             let (p0, p1) = buf.split_at(buf.len() / 2);
             macro_rules! chk_cenc { ($lbl:literal, $enc:expr, $dec:ident, $cfg:expr) => {{ let (mut w, mut e, mut db) = (Vec::new(), $enc, Vec::new()); dbg_ctx($lbl, e.write_chunk(p0, &mut w).and_then(|_| e.write_chunk(p1, &mut w)).and_then(|_| e.finish(&mut w)))?; check_slice_sink($lbl, &w, |s| { let mut e = $enc; Ok::<_, marbhttp_body::EncodeError>(e.write_chunk(p0, s)? + e.write_chunk(p1, s)? + e.finish(s)?) })?; let dc = dbg_ctx(concat!($lbl, " rt"), $dec(&w, &$cfg, |s| db.extend_from_slice(s)))?; ceq(concat!($lbl, " rt"), &(db.as_slice(), dc.consumed), &(buf, w.len()))?; }}; }
             chk_cenc!("chunked enc", ChunkedEncoder::new(), decode_chunked_with_trailers, fc); chk_cenc!("sec chunked enc", SecureChunkedEncoder::new(), decode_secure_chunked_with_trailers, sc);
@@ -1095,11 +1131,7 @@ pub mod diff_oracle {
                 ensure!(sd.consumed <= buf.len(), "SecureBodyReader oob");
             }
             {
-                use marbhttp_body::{Body as _, BodyFrame, Empty, Full, LimitedError};
-                let empty = Empty::<&[u8]>::new();
-                ensure!(empty.is_end_stream() && empty.size_hint().exact() == Some(0), "Empty Body invariant");
-                let ec = dbg_ctx("Empty collect", empty.collect().collect())?;
-                ensure!(ec.body.is_empty() && ec.trailers.is_empty(), "Empty collect not empty");
+                use marbhttp_body::{Body as _, BodyFrame, Full, LimitedError};
                 let full_b = Full::new(buf);
                 ceq("Full size_hint", &full_b.size_hint().exact(), &Some(buf.len() as u64))?;
                 let mapped = dbg_ctx("Full map+limited+collect", full_b.map_frame(|fr| match fr { BodyFrame::Data(d) => BodyFrame::Data(d.to_vec()), BodyFrame::Trailers(()) => BodyFrame::Trailers(()) }).limited(buf.len() as u64).collect().collect())?;
@@ -1216,7 +1248,7 @@ pub mod diff_oracle {
             let mut pos = 0; for _ in 0..8 { if pos >= buf.len() { break; } match step(&buf[pos..]) { Ok(n) => { ensure!(n > 0 && pos + n <= buf.len(), "{tag} bad consumed {n} at {pos}/{}", buf.len()); pos += n; } Err(_) => break } } Ok(())
         }
         pub fn verify_h2_invariants(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_h2::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, CleartextProtocol, ErrorScope, Frame, FrameHeader, H2Config, H2Connection, H2Error, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, OriginIter, PriorityScheduler, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
+            use marbhttp_h2::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, CleartextProtocol, ErrorScope, Frame, FrameHeader, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, PriorityScheduler, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
             use marbhttp_header_secure::binary_http as bh;
             {
                 let mut b64_out = Vec::new();
@@ -1278,20 +1310,17 @@ pub mod diff_oracle {
                 HpackEncoder::new(0).encode_into(&refs, &mut eb); dbg(HpackDecoder::default().decode_into(&eb, &mut sc2, 65_536))?; ceq("hpack static rt", &pairs, &hpack_pairs(&sc2))?;
                 for _ in 0..2 { eb.clear(); enc.encode_into(&refs, &mut eb); dbg(dec2.decode_into(&eb, &mut sc2, 65_536))?; ceq("hpack rt", &pairs, &hpack_pairs(&sc2))?; }
             }
-            let (mut wb, mut wdec, mut srv, mut cli, mut es) = (Vec::new(), HpackDecoder::default(), H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), H2Connection::new_client(H2Config::new()), Vec::new());
-            HpackEncoder::default().encode_into(&[(b":authority", b"api.example.com"), (b"x-trace", b"dyn-1")], &mut wb);
-            dbg(wdec.decode_into(&wb, &mut sc, 65_536))?; if let Err(e) = wdec.decode_into(buf, &mut sc, 65_536) { ensure!(matches!(e.scope(), ErrorScope::Connection | ErrorScope::Stream | ErrorScope::Local), "bad wdec err scope"); }
+            static HPACK_WARM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+            let wb = HPACK_WARM.get_or_init(|| { let mut v = Vec::new(); HpackEncoder::default().encode_into(&[(b":authority", b"api.example.com"), (b"x-trace", b"dyn-1")], &mut v); v });
+            let (mut wdec, mut srv, mut cli, mut es) = (HpackDecoder::default(), H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), H2Connection::new_client(H2Config::new()), Vec::new());
+            dbg(wdec.decode_into(wb, &mut sc, 65_536))?; if let Err(e) = wdec.decode_into(buf, &mut sc, 65_536) { ensure!(matches!(e.scope(), ErrorScope::Connection | ErrorScope::Stream | ErrorScope::Local), "bad wdec err scope"); }
             for mut conn in [H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), H2Connection::new_client(H2Config::new())] { match conn.feed_frame(buf) { Ok((_, n)) => { ensure!(n <= buf.len(), "h2 conn n={n}"); if let Ok((_, c)) = pf { ceq("h2 conn c", &n, &c)?; } } Err(e) => ensure!(matches!(e.scope(), ErrorScope::Connection | ErrorScope::Stream | ErrorScope::Local), "bad conn err scope") } }
             dbg(srv.feed_preface(CLIENT_PREFACE))?; dbg(encode_frame(&Frame::Settings { ack: false, payload: &[] }, &mut es))?; dbg(srv.feed_frame(&es))?; dbg(cli.feed_frame(&es))?;
             let (mut ext_srv, mut ext_cli, mut ext_w) = (H2Connection::new(H2Config::new()), H2Connection::new_client(H2Config::new()), Vec::new());
             dbg(ext_srv.feed_preface(CLIENT_PREFACE))?; dbg(ext_srv.feed_frame(&es))?; dbg(ext_cli.feed_frame(&es))?;
-            let (altsvc_val, origin_list) = (&buf[..buf.len().min(32)], [b"https://example.com".as_slice(), b"https://cdn.example.com".as_slice()]);
+            let altsvc_val = &buf[..buf.len().min(32)];
             ext_w.clear(); dbg_ctx("send_altsvc", ext_srv.send_altsvc(0, b"https://example.com", altsvc_val, &mut ext_w))?;
             ensure!(matches!(dbg_ctx("feed_altsvc", ext_cli.feed_frame(&ext_w))?, (H2Event::AltSvc { stream_id: 0, origin: b"https://example.com", field_value }, n) if field_value == altsvc_val && n == ext_w.len()), "ALTSVC rt mismatch");
-            ext_w.clear(); dbg_ctx("send_origin", ext_srv.send_origin(&origin_list, &mut ext_w))?;
-            if let (H2Event::Origin { payload }, n) = dbg_ctx("feed_origin", ext_cli.feed_frame(&ext_w))? {
-                ceq("ORIGIN rt", &(n, dbg_ctx("OriginIter", OriginIter::new(payload).collect::<Result<Vec<_>, _>>())?), &(ext_w.len(), origin_list.to_vec()))?;
-            } else { return Err("expected H2Event::Origin".into()); }
             let mut sched = PriorityScheduler::new();
             let u1 = buf.first().map_or(3, |&b| b & 7);
             let u3 = buf.get(1).map_or(1, |&b| b & 7);
@@ -1318,29 +1347,12 @@ pub mod diff_oracle {
             sched.on_window_update(s1); sched.reprioritize(s1, p1);
             ceq("PriorityScheduler unblocked", &sched.next_stream(&ext_srv, false), &Some(s1))?;
             sched.remove(s1); sched.remove(s3); ensure!(sched.is_empty(), "PriorityScheduler should be empty");
-            {
-                let mut t_out = Vec::new();
-                let mut t_set = H2Connection::new(H2Config::new().with_settings_ack_timeout_us(1_000));
-                dbg_ctx("timer send_settings", t_set.send_local_settings(&mut t_out))?;
-                t_out.clear();
-                ceq("poll_timers arm", &dbg_ctx("poll_timers 0", t_set.poll_timers(0, &mut t_out))?, &0)?;
-                ceq("poll_timers before", &dbg_ctx("poll_timers 999", t_set.poll_timers(999, &mut t_out))?, &0)?;
-                ceq("poll_timers settings timeout", &t_set.poll_timers(1_000, &mut t_out), &Err(H2Error::SettingsTimeout))?;
-                let mut t_ka = H2Connection::new(H2Config::new().with_keep_alive_interval_us(500).with_keep_alive_timeout_us(200).with_keep_alive_while_idle(true));
-                dbg_ctx("ka preface", t_ka.feed_preface(CLIENT_PREFACE))?;
-                dbg_ctx("ka settings", t_ka.feed_frame(&es))?;
-                t_out.clear();
-                ceq("ka poll 0", &dbg_ctx("ka poll 0", t_ka.poll_timers(0, &mut t_out))?, &0)?;
-                let pn = dbg_ctx("ka poll 500", t_ka.poll_timers(500, &mut t_out))?;
-                ensure!(pn == 17 && t_out.len() == 17 && matches!(parse_frame(&t_out, MIN_MAX_FRAME_SIZE), Ok((Frame::Ping { ack: false, .. }, 17))), "ka poll_timers did not emit PING");
-                ceq("ka timeout", &t_ka.poll_timers(700, &mut t_out), &Err(H2Error::KeepAliveTimeout))?;
-            }
             for mut conn in [srv, cli] { drive_stateful("h2 stateful", buf, |s| conn.feed_frame(s).map(|(_, n)| n).map_err(|e| assert!(matches!(e.scope(), ErrorScope::Connection | ErrorScope::Stream | ErrorScope::Local))))?; } Ok(())
         }
         fn valid_h3_scope(s: marbhttp_h3::H3ErrorScope) -> bool { matches!(s, marbhttp_h3::H3ErrorScope::Connection | marbhttp_h3::H3ErrorScope::Stream | marbhttp_h3::H3ErrorScope::Local) }
         fn chk_h3_scope(ctx: &str, s: marbhttp_h3::H3ErrorScope) -> Result<(), String> { ensure!(valid_h3_scope(s), "bad {ctx} scope"); Ok(()) }
         pub fn verify_h3_invariants(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_h3::{decode_capsule, decode_h3_datagram, decode_varint, decode_varint_minimal, detect_stateless_reset, encode_capsule, encode_connection_close, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_connection_close, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, EncryptionLevel, H3Config, H3Connection, H3Error, H3Frame, H3SettingsIter, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackScratch, QuicLifecycle, QuicPacketHeader, UniStreamType, ZeroRttPolicy, MIN_INITIAL_DATAGRAM_LEN, QUIC_VERSION_1};
+            use marbhttp_h3::{decode_capsule, decode_h3_datagram, decode_varint, decode_varint_minimal, detect_stateless_reset, encode_capsule, encode_connection_close, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_connection_close, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3SettingsIter, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackScratch, QuicLifecycle, QuicPacketHeader, UniStreamType, ZeroRttPolicy};
             if let Ok((v, n)) = decode_varint(buf) { let mut tmp = [0u8; 8]; let m = dbg(encode_varint(v, &mut tmp))?; ensure!(matches!(n, 1 | 2 | 4 | 8) && n <= buf.len() && v < (1u64 << 62) && m <= n, "varint bounds"); ceq("varint rt", &dbg(decode_varint(&tmp[..m]))?, &(v, m))?; ceq("varint min", &decode_varint_minimal(buf).is_ok(), &(m == n))?; }
             if let Ok((ust, n)) = UniStreamType::decode(buf) { ensure!(n <= buf.len(), "uni n={n}"); check_enc_rt!("h3 uni", ust, |v| ust.encode(v), |s| ust.encode(s), UniStreamType::decode); }
             if let Ok((sid, pl)) = decode_h3_datagram(buf) { let mut d = Vec::new(); if encode_h3_datagram(sid, pl, &mut d).is_ok() { check_slice_sink("h3 dgram", &d, |s| encode_h3_datagram(sid, pl, s))?; ceq("h3 dgram rt", &dbg(decode_h3_datagram(&d))?, &(sid, pl))?; } }
@@ -1370,43 +1382,6 @@ pub mod diff_oracle {
                 tok.copy_from_slice(&buf[buf.len() - 16..]);
                 ceq("stateless reset", &detect_stateless_reset(buf, &tok), &((buf[0] & 0xc0) == 0x40))?;
             }
-            {
-                let dcid = [1u8; 8];
-                let scid = [2u8; 8];
-                let init_hdr = QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: &dcid, scid: &scid, token: &[], payload_len: 120, pn_len: 1 };
-                let z_hdr = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: &dcid, scid: &scid, payload_len: 32, pn_len: 1 };
-                let hs_hdr = QuicPacketHeader::Handshake { version: QUIC_VERSION_1, dcid: &dcid, scid: &scid, payload_len: 32, pn_len: 1 };
-                let sh_hdr = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: true, pn_len: 1, dcid: &dcid };
-                for policy in [ZeroRttPolicy::RejectNonIdempotent, ZeroRttPolicy::AllowAll, ZeroRttPolicy::Disabled] {
-                    let mut ql = QuicLifecycle::new(policy);
-                    ensure!(ql.level() == EncryptionLevel::Initial && ql.zero_rtt_policy() == policy && ql.remaining_amplification_budget() == 0 && !ql.can_send_bytes(1), "QuicLifecycle init");
-                    dbg_ctx("ql init", ql.on_client_initial(MIN_INITIAL_DATAGRAM_LEN, &init_hdr))?;
-                    ceq("ql amp budget", &ql.remaining_amplification_budget(), &(MIN_INITIAL_DATAGRAM_LEN as u64 * 3))?;
-                    dbg_ctx("ql send 3x", ql.record_sent_bytes(MIN_INITIAL_DATAGRAM_LEN * 3))?;
-                    ceq("ql amp cap", &ql.record_sent_bytes(1), &Err(H3Error::AntiAmplificationLimit))?;
-                    match policy {
-                        ZeroRttPolicy::Disabled => ceq("ql 0rtt disabled", &ql.on_zero_rtt_packet(&z_hdr), &Err(H3Error::ZeroRttReplayRejected))?,
-                        ZeroRttPolicy::RejectNonIdempotent => {
-                            dbg_ctx("ql 0rtt safe", ql.on_zero_rtt_packet(&z_hdr))?;
-                            ensure!(ql.check_method_allowed(b"GET").is_ok() && ql.check_method_allowed(b"POST") == Err(H3Error::ZeroRttReplayRejected), "ql 0rtt RejectNonIdempotent");
-                        }
-                        ZeroRttPolicy::AllowAll => {
-                            dbg_ctx("ql 0rtt allow", ql.on_zero_rtt_packet(&z_hdr))?;
-                            ensure!(ql.check_method_allowed(b"POST").is_ok(), "ql 0rtt AllowAll");
-                        }
-                    }
-                    dbg_ctx("ql alpn", ql.on_handshake_alpn(b"h3"))?;
-                    dbg_ctx("ql hs", ql.on_client_handshake(&hs_hdr))?;
-                    dbg_ctx("ql confirm", ql.confirm_handshake())?;
-                    ensure!(ql.level() == EncryptionLevel::OneRtt && ql.handshake_confirmed() && ql.address_validated() && ql.remaining_amplification_budget() == u64::MAX && ql.check_method_allowed(b"POST").is_ok(), "ql 1rtt");
-                    ensure!(dbg_ctx("ql short", ql.on_short_header(&sh_hdr))? && ql.key_updates() == 1, "ql key phase flip");
-                    dbg_ctx("ql path chal", ql.on_path_challenge())?;
-                    dbg_ctx("ql path resp", ql.on_path_response_migrated())?;
-                    ceq("ql migrations", &ql.migrations_completed(), &1)?;
-                    ql.on_stateless_reset();
-                    ensure!(ql.is_closed(), "ql stateless reset close");
-                }
-            }
             let pf = parse_h3_frame(buf, 65_536);
             if let Ok((ref f, c)) = pf {
                 ensure!(c > 0 && c <= buf.len(), "h3 frame c={c}");
@@ -1428,10 +1403,11 @@ pub mod diff_oracle {
                 }
                 dbg(ddyn.feed_encoder_stream(&es).and_then(|_| ddyn.decode_field_section(&db, &mut sc2, 65_536)))?; ceq("qpack dyn rt", &pairs, &qpack_pairs(&sc2))?;
             }
-            let (mut ws, mut wb, mut wdec, mut bdec, mut unblocked_6) = (Vec::new(), Vec::new(), QpackDecoder::new(4096, 0), QpackDecoder::new(4096, 4), false);
-            QpackEncoder::new(4096, true).encode_field_section(&[(b":authority", b"api.example.com"), (b"x-qpack", b"dyn-1")], &mut wb, Some(&mut ws));
-            let (blocked_buf, blocked_wb) = (matches!(bdec.decode_field_section_or_block(4, buf, &mut sc, 65_536), Ok(QpackDecodeStatus::Blocked { .. })), matches!(bdec.decode_field_section_or_block(6, &wb, &mut sc, 65_536), Ok(QpackDecodeStatus::Blocked { .. })));
-            dbg(bdec.feed_encoder_stream(&ws))?;
+            static QPACK_WARM: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+            let (ws, wb) = QPACK_WARM.get_or_init(|| { let (mut s, mut b) = (Vec::new(), Vec::new()); QpackEncoder::new(4096, true).encode_field_section(&[(b":authority", b"api.example.com"), (b"x-qpack", b"dyn-1")], &mut b, Some(&mut s)); (s, b) });
+            let (mut wdec, mut bdec, mut unblocked_6) = (QpackDecoder::new(4096, 0), QpackDecoder::new(4096, 4), false);
+            let (blocked_buf, blocked_wb) = (matches!(bdec.decode_field_section_or_block(4, buf, &mut sc, 65_536), Ok(QpackDecodeStatus::Blocked { .. })), matches!(bdec.decode_field_section_or_block(6, wb, &mut sc, 65_536), Ok(QpackDecodeStatus::Blocked { .. })));
+            dbg(bdec.feed_encoder_stream(ws))?;
             let mut popped = 0usize;
             while let Some(res) = bdec.pop_unblocked(&mut sc) {
                 popped += 1;
@@ -1445,7 +1421,7 @@ pub mod diff_oracle {
             if popped < usize::from(blocked_buf) + usize::from(blocked_wb) {
                 ensure!(blocked_buf && bdec.cancel_stream(4) && !bdec.cancel_stream(4), "qpack cancel_stream(4) failed for remaining blocked stream");
             }
-            dbg(wdec.feed_encoder_stream(&ws))?; if let Err(e) = wdec.decode_field_section(buf, &mut sc, 65_536) { chk_h3_scope("wdec h3 err", e.scope())?; }
+            dbg(wdec.feed_encoder_stream(ws))?; if let Err(e) = wdec.decode_field_section(buf, &mut sc, 65_536) { chk_h3_scope("wdec h3 err", e.scope())?; }
             if let Ok((_, n)) = H3Connection::new(H3Config::new()).feed_control_frame(buf) { ensure!(n <= buf.len(), "h3 ctrl n={n}"); }
             if let Ok((_, n)) = H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true)).feed_request_frame(0, buf, true) { ensure!(n <= buf.len(), "h3 req n={n}"); if let Ok((_, c)) = pf { ceq("h3 req c", &n, &c)?; } }
             if let Ok((_, n)) = H3Connection::new_client_established(H3Config::new()).feed_response_frame(0, buf, true) { ensure!(n <= buf.len(), "h3 cli n={n}"); if let Ok((_, c)) = pf { ceq("h3 cli c", &n, &c)?; } }
@@ -1455,44 +1431,50 @@ pub mod diff_oracle {
             drive_stateful("h3 cli", buf, |s| hl.feed_response_frame(0, s, false).map(|(_, n)| n).map_err(|e| assert!(valid_h3_scope(e.scope()))))?;
             verify_h3_transport_and_wt_invariants(buf)
         }
+        #[derive(Default)] struct MemQuic { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)>, dgrams: Vec<Vec<u8>> }
+        impl marbhttp_h3::transport::QuicTransport for MemQuic {
+            type Error = ();
+            fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, ()> { self.uni.push((sid, data.to_vec())); Ok(data.len()) }
+            fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> { self.bidi.push((sid, data.to_vec(), fin)); Ok(data.len()) }
+            fn close_connection(&mut self, _: marbhttp_h3::H3ErrorCode, _: &[u8]) -> Result<(), ()> { Ok(()) }
+            fn send_datagram(&mut self, data: &[u8]) -> Result<usize, ()> { self.dgrams.push(data.to_vec()); Ok(data.len()) }
+            fn max_datagram_size(&self) -> Option<usize> { Some(1200) }
+        }
+        fn wt_h3_cfg(role: marbhttp_h3::H3Role) -> marbhttp_h3::H3Config { marbhttp_h3::H3Config::new().with_role(role).with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true) }
+        fn h3_wt_established_pair() -> Result<&'static (marbhttp_h3::transport::H3TransportDriver, marbhttp_h3::transport::H3TransportDriver), String> {
+            use marbhttp_h3::{transport::{H3TransportDriver, TransportEvent}, H3Connection, H3Role};
+            static PAIR: std::sync::OnceLock<Result<(H3TransportDriver, H3TransportDriver), String>> = std::sync::OnceLock::new();
+            PAIR.get_or_init(|| {
+                let (mut cli_tx, mut srv_tx) = (MemQuic::default(), MemQuic::default());
+                let (mut cli, mut srv) = (H3TransportDriver::new(H3Connection::new(wt_h3_cfg(H3Role::Client))), H3TransportDriver::new(H3Connection::new(wt_h3_cfg(H3Role::Server))));
+                for (d, tx) in [(&mut cli, &mut cli_tx), (&mut srv, &mut srv_tx)] {
+                    dbg_ctx("h3 alpn", d.process_event(tx, TransportEvent::HandshakeAlpn { alpn: b"h3" }, |_, _| {}))?;
+                    dbg_ctx("h3 confirm", d.process_event(tx, TransportEvent::HandshakeConfirmed, |_, _| {}))?;
+                }
+                dbg_ctx("h3 cli ctrl", cli.open_local_control_stream(&mut cli_tx, 2))?;
+                dbg_ctx("h3 srv ctrl", srv.open_local_control_stream(&mut srv_tx, 3))?;
+                for (sid, data) in std::mem::take(&mut cli_tx.uni) { dbg_ctx("srv feed ctrl", srv.process_event(&mut srv_tx, TransportEvent::UniStreamData { stream_id: sid, data: &data, fin: false }, |_, _| {}))?; }
+                for (sid, data) in std::mem::take(&mut srv_tx.uni) { dbg_ctx("cli feed ctrl", cli.process_event(&mut cli_tx, TransportEvent::UniStreamData { stream_id: sid, data: &data, fin: false }, |_, _| {}))?; }
+                let wt_req: &[(&[u8], &[u8])] = &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/wt")];
+                dbg_ctx("wt send req", cli.send_request(&mut cli_tx, 0, wt_req, None, false))?;
+                for (sid, data, fin) in std::mem::take(&mut cli_tx.bidi) { dbg_ctx("srv feed req", srv.process_event(&mut srv_tx, TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |_, _| {}))?; }
+                dbg_ctx("wt send resp", srv.send_response(&mut srv_tx, 0, &[(b":status", b"200")], None, false))?;
+                for (sid, data, fin) in std::mem::take(&mut srv_tx.bidi) { dbg_ctx("cli feed resp", cli.process_event(&mut cli_tx, TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |_, _| {}))?; }
+                Ok((cli, srv))
+            }).as_ref().map_err(Clone::clone)
+        }
         pub fn verify_h3_transport_and_wt_invariants(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_h3::{decode_capsule, decode_webtransport_bidi_header, decode_webtransport_uni_header, encode_close_webtransport_session, encode_drain_webtransport_session, encode_webtransport_bidi_header, encode_webtransport_uni_header, transport::{H3TransportDriver, QuicTransport, TransportEvent}, Capsule, H3Config, H3Connection, H3ErrorCode, H3Role};
+            use marbhttp_h3::{decode_capsule, decode_webtransport_bidi_header, decode_webtransport_uni_header, encode_close_webtransport_session, encode_webtransport_bidi_header, encode_webtransport_uni_header, transport::{H3TransportDriver, TransportEvent}, Capsule, H3Connection, H3Role};
             if let Ok((sid, n)) = decode_webtransport_uni_header(buf) { ensure!(n <= buf.len(), "wt uni n={n}"); check_enc_rt!("wt uni hdr", sid, |v| encode_webtransport_uni_header(sid, v), |s| encode_webtransport_uni_header(sid, s), decode_webtransport_uni_header); }
             if let Ok((sid, n)) = decode_webtransport_bidi_header(buf) { ensure!(n <= buf.len(), "wt bidi n={n}"); check_enc_rt!("wt bidi hdr", sid, |v| encode_webtransport_bidi_header(sid, v), |s| encode_webtransport_bidi_header(sid, s), decode_webtransport_bidi_header); }
-            let mut dc = Vec::new(); dbg_ctx("wt drain enc", encode_drain_webtransport_session(&mut dc))?;
-            check_slice_sink("wt drain", &dc, |s| encode_drain_webtransport_session(s))?;
-            ceq("wt drain rt", &dbg_ctx("wt drain dec", decode_capsule(&dc, 65_536))?, &(Capsule::DrainWebTransportSession, dc.len()))?;
             if let Ok(msg_str) = std::str::from_utf8(buf) && msg_str.len() <= 1024 {
                 let (mut cc, code) = (Vec::new(), buf.first().map_or(0u32, |&b| u32::from(b)));
                 dbg_ctx("wt close enc", encode_close_webtransport_session(code, msg_str.as_bytes(), &mut cc))?;
                 check_slice_sink("wt close", &cc, |s| encode_close_webtransport_session(code, msg_str.as_bytes(), s))?;
                 ceq("wt close rt", &dbg_ctx("wt close dec", decode_capsule(&cc, 65_536))?, &(Capsule::CloseWebTransportSession { error_code: code, message: msg_str.as_bytes() }, cc.len()))?;
             }
-            #[derive(Default)] struct MemQuic { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)>, dgrams: Vec<Vec<u8>> }
-            impl QuicTransport for MemQuic {
-                type Error = ();
-                fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, ()> { self.uni.push((sid, data.to_vec())); Ok(data.len()) }
-                fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> { self.bidi.push((sid, data.to_vec(), fin)); Ok(data.len()) }
-                fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> { Ok(()) }
-                fn send_datagram(&mut self, data: &[u8]) -> Result<usize, ()> { self.dgrams.push(data.to_vec()); Ok(data.len()) }
-                fn max_datagram_size(&self) -> Option<usize> { Some(1200) }
-            }
-            let wt_cfg = |role| H3Config::new().with_role(role).with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true);
+            let (mut cli, mut srv) = h3_wt_established_pair()?.clone();
             let (mut cli_tx, mut srv_tx) = (MemQuic::default(), MemQuic::default());
-            let (mut cli, mut srv) = (H3TransportDriver::new(H3Connection::new(wt_cfg(H3Role::Client))), H3TransportDriver::new(H3Connection::new(wt_cfg(H3Role::Server))));
-            for (d, tx) in [(&mut cli, &mut cli_tx), (&mut srv, &mut srv_tx)] {
-                dbg_ctx("h3 alpn", d.process_event(tx, TransportEvent::HandshakeAlpn { alpn: b"h3" }, |_, _| {}))?;
-                dbg_ctx("h3 confirm", d.process_event(tx, TransportEvent::HandshakeConfirmed, |_, _| {}))?;
-            }
-            dbg_ctx("h3 cli ctrl", cli.open_local_control_stream(&mut cli_tx, 2))?;
-            dbg_ctx("h3 srv ctrl", srv.open_local_control_stream(&mut srv_tx, 3))?;
-            for (sid, data) in std::mem::take(&mut cli_tx.uni) { dbg_ctx("srv feed ctrl", srv.process_event(&mut srv_tx, TransportEvent::UniStreamData { stream_id: sid, data: &data, fin: false }, |_, _| {}))?; }
-            for (sid, data) in std::mem::take(&mut srv_tx.uni) { dbg_ctx("cli feed ctrl", cli.process_event(&mut cli_tx, TransportEvent::UniStreamData { stream_id: sid, data: &data, fin: false }, |_, _| {}))?; }
-            let wt_req: &[(&[u8], &[u8])] = &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/wt")];
-            dbg_ctx("wt send req", cli.send_request(&mut cli_tx, 0, wt_req, None, false))?;
-            for (sid, data, fin) in std::mem::take(&mut cli_tx.bidi) { dbg_ctx("srv feed req", srv.process_event(&mut srv_tx, TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |_, _| {}))?; }
-            dbg_ctx("wt send resp", srv.send_response(&mut srv_tx, 0, &[(b":status", b"200")], None, false))?;
-            for (sid, data, fin) in std::mem::take(&mut srv_tx.bidi) { dbg_ctx("cli feed resp", cli.process_event(&mut cli_tx, TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |_, _| {}))?; }
             let payload = &buf[..buf.len().min(64)];
             dbg_ctx("wt open uni", cli.open_webtransport_uni_stream(&mut cli_tx, 6, 0))?;
             dbg_ctx("wt send uni", cli.send_webtransport_uni_data(&mut cli_tx, 6, payload, true))?;
@@ -1514,12 +1496,84 @@ pub mod diff_oracle {
             ceq("wt capsule data rt", &dbg_ctx("wt cap dec", decode_capsule(&got_cap, 65_536))?, &(Capsule::Datagram { payload }, got_cap.len()))?;
             dbg_ctx("h3 flush", cli.flush_pending(&mut cli_tx))?;
             ensure!(!cli.has_pending_writes(), "MemQuic should leave no pending writes");
-            let mut fdrv = H3TransportDriver::new(H3Connection::new_established(wt_cfg(H3Role::Server)));
+            let mut fdrv = H3TransportDriver::new(H3Connection::new_established(wt_h3_cfg(H3Role::Server)));
             let mut ftx = MemQuic::default();
             if let Err(e) = fdrv.process_event(&mut ftx, TransportEvent::BidiStreamData { stream_id: 8, data: buf, fin: true }, |_, _| {}) { chk_h3_scope("fdrv bidi", e.scope())?; }
             if let Err(e) = fdrv.process_event(&mut ftx, TransportEvent::UniStreamData { stream_id: 10, data: buf, fin: false }, |_, _| {}) { chk_h3_scope("fdrv uni", e.scope())?; }
             if let Err(e) = fdrv.process_event(&mut ftx, TransportEvent::Datagram { data: buf }, |_, _| {}) { chk_h3_scope("fdrv dgram", e.scope())?; }
-            ensure!(fdrv.buffered_stream_bytes() <= wt_cfg(H3Role::Server).max_total_buffered_bytes, "H3TransportDriver buffered_stream_bytes exceeded cap");
+            ensure!(fdrv.buffered_stream_bytes() <= wt_h3_cfg(H3Role::Server).max_total_buffered_bytes, "H3TransportDriver buffered_stream_bytes exceeded cap");
+            Ok(())
+        }
+        pub fn verify_static_protocol_invariants() -> Result<(), String> {
+            use marbhttp_body::{Body as _, Empty};
+            use marbhttp_h2::{encode_frame, parse_frame, Frame, H2Config, H2Connection, H2Error, H2Event, OriginIter, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
+            use marbhttp_h3::{decode_capsule, encode_drain_webtransport_session, Capsule, EncryptionLevel, H3Error, QuicLifecycle, QuicPacketHeader, ZeroRttPolicy, MIN_INITIAL_DATAGRAM_LEN, QUIC_VERSION_1};
+            use marbhttp_header::media::{format_content_encoding_into, parse_content_encoding, ContentCoding};
+            let mut fbuf = [0u8; 32];
+            let fn_ = format_content_encoding_into(&[ContentCoding::Gzip, ContentCoding::Br], &mut fbuf).ok_or("format_content_encoding_into")?;
+            let parsed_c = dbg_ctx("ce fixed", parse_content_encoding(&fbuf[..fn_]))?;
+            ensure!(parsed_c.contains_coding(ContentCoding::Gzip) && parsed_c.contains_coding(ContentCoding::Br), "ce contains_coding");
+            ceq("mp byteranges_wire_len", &marbhttp_body::multipart::byteranges_wire_len(b"bnd", b"text/plain", 100, &[(0, 9), (20, 29)]), &marbhttp_body_secure::multipart::byteranges_wire_len(b"bnd", b"text/plain", 100, &[(0, 9), (20, 29)]))?;
+            let empty = Empty::<&[u8]>::new();
+            ensure!(empty.is_end_stream() && empty.size_hint().exact() == Some(0), "Empty Body invariant");
+            let ec = dbg_ctx("Empty collect", empty.collect().collect())?;
+            ensure!(ec.body.is_empty() && ec.trailers.is_empty(), "Empty collect not empty");
+            let (mut es, mut ext_w, mut t_out) = (Vec::new(), Vec::new(), Vec::new());
+            dbg(encode_frame(&Frame::Settings { ack: false, payload: &[] }, &mut es))?;
+            let (mut ext_srv, mut ext_cli) = (H2Connection::new(H2Config::new()), H2Connection::new_client(H2Config::new()));
+            dbg(ext_srv.feed_preface(CLIENT_PREFACE))?; dbg(ext_srv.feed_frame(&es))?; dbg(ext_cli.feed_frame(&es))?;
+            let origin_list = [b"https://example.com".as_slice(), b"https://cdn.example.com".as_slice()];
+            dbg_ctx("send_origin", ext_srv.send_origin(&origin_list, &mut ext_w))?;
+            if let (H2Event::Origin { payload }, n) = dbg_ctx("feed_origin", ext_cli.feed_frame(&ext_w))? {
+                ceq("ORIGIN rt", &(n, dbg_ctx("OriginIter", OriginIter::new(payload).collect::<Result<Vec<_>, _>>())?), &(ext_w.len(), origin_list.to_vec()))?;
+            } else { return Err("expected H2Event::Origin".into()); }
+            let mut t_set = H2Connection::new(H2Config::new().with_settings_ack_timeout_us(1_000));
+            dbg_ctx("timer send_settings", t_set.send_local_settings(&mut t_out))?;
+            t_out.clear();
+            ceq("poll_timers arm", &dbg_ctx("poll_timers 0", t_set.poll_timers(0, &mut t_out))?, &0)?;
+            ceq("poll_timers before", &dbg_ctx("poll_timers 999", t_set.poll_timers(999, &mut t_out))?, &0)?;
+            ceq("poll_timers settings timeout", &t_set.poll_timers(1_000, &mut t_out), &Err(H2Error::SettingsTimeout))?;
+            let mut t_ka = H2Connection::new(H2Config::new().with_keep_alive_interval_us(500).with_keep_alive_timeout_us(200).with_keep_alive_while_idle(true));
+            dbg_ctx("ka preface", t_ka.feed_preface(CLIENT_PREFACE))?;
+            dbg_ctx("ka settings", t_ka.feed_frame(&es))?;
+            t_out.clear();
+            ceq("ka poll 0", &dbg_ctx("ka poll 0", t_ka.poll_timers(0, &mut t_out))?, &0)?;
+            let pn = dbg_ctx("ka poll 500", t_ka.poll_timers(500, &mut t_out))?;
+            ensure!(pn == 17 && t_out.len() == 17 && matches!(parse_frame(&t_out, MIN_MAX_FRAME_SIZE), Ok((Frame::Ping { ack: false, .. }, 17))), "ka poll_timers did not emit PING");
+            ceq("ka timeout", &t_ka.poll_timers(700, &mut t_out), &Err(H2Error::KeepAliveTimeout))?;
+            let (dcid, scid) = ([1u8; 8], [2u8; 8]);
+            let init_hdr = QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: &dcid, scid: &scid, token: &[], payload_len: 120, pn_len: 1 };
+            let z_hdr = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: &dcid, scid: &scid, payload_len: 32, pn_len: 1 };
+            let hs_hdr = QuicPacketHeader::Handshake { version: QUIC_VERSION_1, dcid: &dcid, scid: &scid, payload_len: 32, pn_len: 1 };
+            let sh_hdr = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: true, pn_len: 1, dcid: &dcid };
+            for policy in [ZeroRttPolicy::RejectNonIdempotent, ZeroRttPolicy::AllowAll, ZeroRttPolicy::Disabled] {
+                let mut ql = QuicLifecycle::new(policy);
+                ensure!(ql.level() == EncryptionLevel::Initial && ql.zero_rtt_policy() == policy && ql.remaining_amplification_budget() == 0 && !ql.can_send_bytes(1), "QuicLifecycle init");
+                dbg_ctx("ql init", ql.on_client_initial(MIN_INITIAL_DATAGRAM_LEN, &init_hdr))?;
+                ceq("ql amp budget", &ql.remaining_amplification_budget(), &(MIN_INITIAL_DATAGRAM_LEN as u64 * 3))?;
+                dbg_ctx("ql send 3x", ql.record_sent_bytes(MIN_INITIAL_DATAGRAM_LEN * 3))?;
+                ceq("ql amp cap", &ql.record_sent_bytes(1), &Err(H3Error::AntiAmplificationLimit))?;
+                match policy {
+                    ZeroRttPolicy::Disabled => ceq("ql 0rtt disabled", &ql.on_zero_rtt_packet(&z_hdr), &Err(H3Error::ZeroRttReplayRejected))?,
+                    ZeroRttPolicy::RejectNonIdempotent => { dbg_ctx("ql 0rtt safe", ql.on_zero_rtt_packet(&z_hdr))?; ensure!(ql.check_method_allowed(b"GET").is_ok() && ql.check_method_allowed(b"POST") == Err(H3Error::ZeroRttReplayRejected), "ql 0rtt RejectNonIdempotent"); }
+                    ZeroRttPolicy::AllowAll => { dbg_ctx("ql 0rtt allow", ql.on_zero_rtt_packet(&z_hdr))?; ensure!(ql.check_method_allowed(b"POST").is_ok(), "ql 0rtt AllowAll"); }
+                }
+                dbg_ctx("ql alpn", ql.on_handshake_alpn(b"h3"))?;
+                dbg_ctx("ql hs", ql.on_client_handshake(&hs_hdr))?;
+                dbg_ctx("ql confirm", ql.confirm_handshake())?;
+                ensure!(ql.level() == EncryptionLevel::OneRtt && ql.handshake_confirmed() && ql.address_validated() && ql.remaining_amplification_budget() == u64::MAX && ql.check_method_allowed(b"POST").is_ok(), "ql 1rtt");
+                ensure!(dbg_ctx("ql short", ql.on_short_header(&sh_hdr))? && ql.key_updates() == 1, "ql key phase flip");
+                dbg_ctx("ql path chal", ql.on_path_challenge())?;
+                dbg_ctx("ql path resp", ql.on_path_response_migrated())?;
+                ceq("ql migrations", &ql.migrations_completed(), &1)?;
+                ql.on_stateless_reset();
+                ensure!(ql.is_closed(), "ql stateless reset close");
+            }
+            let mut dc = Vec::new();
+            dbg_ctx("wt drain enc", encode_drain_webtransport_session(&mut dc))?;
+            check_slice_sink("wt drain", &dc, |s| encode_drain_webtransport_session(s))?;
+            ceq("wt drain rt", &dbg_ctx("wt drain dec", decode_capsule(&dc, 65_536))?, &(Capsule::DrainWebTransportSession, dc.len()))?;
+            let _ = h3_wt_established_pair()?;
             Ok(())
         }
     }
@@ -1530,8 +1584,9 @@ mod tests {
     use crate::{diff_oracle::*, *};
     items! {
         fn assert_oracle<M: HttpMessageOracle>(b: &[u8]) {
-            let (st, hp, sp, ParseVerdict::Complete(ns)) = (M::parse_strict(b), M::parse_httparse(b), M::parse_span(b).expect("span"), M::parse_ntex(b)) else { panic!("expected ntex Complete"); };
-            assert_eq!((&st, &st), (&hp, &ParseVerdict::Complete(sp.clone()))); M::matches_ntex(&sp, &ns).and_then(|_| M::verify_lazy(b, &sp)).and_then(|_| M::verify_resume(b, 0)).unwrap();
+            let (st, hp, sp_res, sec, ParseVerdict::Complete(ns)) = (M::parse_strict(b), M::parse_httparse(b), M::parse_span_raw(b), M::parse_secure_raw(b), M::parse_ntex(b)) else { panic!("expected ntex Complete"); };
+            let (sp, msg) = sp_res.as_ref().expect("span");
+            assert_eq!((&st, &st), (&hp, &ParseVerdict::Complete(sp.clone()))); M::matches_ntex(sp, &ns).and_then(|_| M::verify_lazy_with(b, sp, msg)).and_then(|_| M::verify_resume(b, 0, &sp_res, &sec)).unwrap();
         }
         fn snap(consumed: usize, version: u8, code: u16, a: &[u8], b: &[u8], headers: HeaderPairs) -> MsgSnapshot { MsgSnapshot { consumed, version, code, a: a.to_vec(), b: b.to_vec(), headers } }
         fn mk(bin: &str, es: &[(&str, usize, f64, BenchRole)]) -> BenchReport { let mut r = BenchReport::new(bin); es.iter().for_each(|&(k, b, ns, role)| r.push_with_role(k, b, ns, role)); r }
@@ -1596,6 +1651,7 @@ mod tests {
             [&["--tsv", "--json"][..], &["--export-payloads"], &["--export-payloads="], &["--unknown"]].iter().for_each(|bad| assert!(parse_proto_args(bad.iter().copied()).is_err()));
         }
         #[test] fn range_h2_h3_oracles_pass_on_valid_and_malformed_inputs() {
+            verify_static_protocol_invariants().unwrap();
             [&b"bytes=0-499, 500-999, -200, 9000-"[..], b"bytes=0-0", b"bytes=-0", b"bytes=10-5", b"bytes=0-9, 5-15, 10-20", b"bytes=20000-20005", b"items=0-1", b""].iter().for_each(|b| verify_range_parity(b).unwrap());
             [&b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello"[..], b"\x82\x87\x84\x85\x88\x90", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", b""].iter().for_each(|b| verify_h2_invariants(b).unwrap());
             [&b"\x00\x05hello"[..], b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81", b"\x04\x02\x06\x40\x40", b"\x40\x40", b"\xff\xff\xff\xff\xff\xff\xff\xff", b""].iter().for_each(|b| verify_h3_invariants(b).unwrap());

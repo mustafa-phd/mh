@@ -2,7 +2,7 @@ use bench::items;
 
 items! {
     use std::{fs, io::Read, net::TcpListener, path::{Path, PathBuf}, process::ExitCode};
-    use bench::{loopback::{h1_exchange, h2c_client_roundtrip, handle_h1_bytes, serve_h1_conn, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback}, split_flag};
+    use bench::{loopback::{handle_h1_bytes, serve_h1_conn, serve_h2_conn, verify_h1_loopback_suite, verify_h2c_loopback_roundtrip}, split_flag};
     use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig};
     use marbhttp_h2::{parse_frame, Frame, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
     use marbhttp_h3::{decode_varint, encode_h3_frame, encode_varint, parse_h3_frame, H3Frame, QpackDecoder, QpackEncoder, QpackScratch};
@@ -42,10 +42,8 @@ items! {
     fn run_self_test() -> Result<(), String> {
         assert!(handle_stdin_mode("h1", b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").is_ok() && handle_stdin_mode("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n").is_err() && handle_stdin_mode("uri", b"https://api.example.com:8443/v1?x=1").is_ok() && handle_stdin_mode("uri", b"http://evil.com\\@good.com/").is_err());
         assert_eq!((handle_stdin_mode("range", b"bytes=0-499, 500-999"), handle_stdin_mode("chunked", b"4\r\nWiki\r\n0\r\n\r\n")), (Ok(2), Ok(4)));
-        let (a1, s1) = spawn_h1_loopback(4)?;
-        for &(req, pre, suf) in &[(&b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"[..], &b"HTTP/1.1 200 OK\r\n"[..], &b"OK:0"[..]), (b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD"), (b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Check: 1\r\n\r\n", b"HTTP/1.1 200 OK\r\n", b"OK:5"), (b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Fold: 1\r\n 2\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD")] { let resp = h1_exchange(a1, req)?; if !resp.starts_with(pre) || !resp.ends_with(suf) { return Err(format!("expected {:?}..{:?}, got {:?}", String::from_utf8_lossy(pre), String::from_utf8_lossy(suf), String::from_utf8_lossy(&resp))); } }
-        s1.join().map_err(|_| "tcp server thread panicked".to_string())?;
-        let (a2, s2) = spawn_h2_loopback(1, b"ok", b"proto")?; assert_eq!(h2c_client_roundtrip(a2, *b"mh2probe", b"/health", b"ok", b"loopback-h2c-payload")?, (true, true, true, true)); s2.join().map_err(|_| "h2 tcp server thread panicked".to_string())?;
+        verify_h1_loopback_suite()?;
+        verify_h2c_loopback_roundtrip(*b"mh2probe", b"/health", b"ok", b"proto", b"loopback-h2c-payload")?;
         let tmp = std::env::temp_dir().join(format!("marbhttp_proto_harness_{}", std::process::id())); let _ = fs::remove_dir_all(&tmp);
         let seeds = dump_grammar_seeds(&tmp.join("seeds"))?;
         assert_eq!((handle_stdin_mode("h2", &fs::read(tmp.join("seeds/h2_headers_frame.bin")).map_err(|e| e.to_string())?), handle_stdin_mode("h3", &fs::read(tmp.join("seeds/h3_headers_frame.bin")).map_err(|e| e.to_string())?)), (Ok(4), Ok(4)));
