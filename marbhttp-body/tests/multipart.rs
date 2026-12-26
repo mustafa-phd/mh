@@ -645,5 +645,78 @@ mod multipart_relocated_and_api_coverage {
             let ok_cd = parse_content_disposition(b"form-data;\t name\t=\t\"field\"\t;\tother=\"ok\tval\";\tfilename*=UTF-8''a%20b.txt\t").unwrap();
             assert_eq!((ok_cd.name, ok_cd.filename_ext), (Some(b"field".as_slice()), Some(b"UTF-8''a%20b.txt".as_slice())));
         }
+
+        #[test] fn multipart_field_rules_single_pass_escaped_long_and_ctl_validation() {
+            use marbhttp_body::multipart::MultipartStep;
+            fn run_all(dec: &mut MultipartDecoder, wire: &[u8]) -> Result<(), MultipartError> {
+                let mut pos = 0;
+                loop {
+                    match dec.step(&wire[pos..])? {
+                        MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed } => pos += consumed,
+                        MultipartStep::Done { .. } => return Ok(()),
+                        MultipartStep::Incomplete { consumed } => { pos += consumed; if consumed == 0 { return dec.finish_eof(); } }
+                    }
+                }
+            }
+            const RULES: [FieldRule<'static>; 1] = [FieldRule::new(b"a\"b\\c").with_max_body(3)];
+            let cfg = MultipartConfig::new();
+            let mut dec = MultipartDecoder::new(b"b", cfg).unwrap().with_field_rules(MultipartFieldRules::new(&RULES));
+            let wire = b"--b\r\nContent-Disposition: form-data; name=\"a\\\"b\\\\c\"\r\n\r\n1234\r\n--b--\r\n";
+            assert_eq!(run_all(&mut dec, wire), Err(MultipartError::PartBodyTooLarge));
+
+            // >256-byte rule name exercises the fallback path cleanly.
+            const LONG_NAME: [u8; 280] = [b'x'; 280];
+            const LONG_RULES: [FieldRule<'static>; 1] = [FieldRule::new(&LONG_NAME).with_max_body(2)];
+            let mut dec_long = MultipartDecoder::new(b"b", cfg).unwrap().with_field_rules(MultipartFieldRules::new(&LONG_RULES));
+            let mut wire_long = Vec::new();
+            wire_long.extend_from_slice(b"--b\r\nContent-Disposition: form-data; name=\"");
+            wire_long.extend_from_slice(&LONG_NAME);
+            wire_long.extend_from_slice(b"\"\r\n\r\nabc\r\n--b--\r\n");
+            assert_eq!(run_all(&mut dec_long, &wire_long), Err(MultipartError::PartBodyTooLarge));
+
+            // Invalid escape/CTL in quoted name must still be rejected even with non-matching rules.
+            const OTHER_RULES: [FieldRule<'static>; 1] = [FieldRule::new(b"other").with_max_body(10)];
+            let mut dec_ctl = MultipartDecoder::new(b"b", cfg).unwrap().with_field_rules(MultipartFieldRules::new(&OTHER_RULES));
+            assert_eq!(run_all(&mut dec_ctl, b"--b\r\nContent-Disposition: form-data; name=\"a\\\x01b\"\r\n\r\nok\r\n--b--\r\n"), Err(MultipartError::MalformedHeader));
+        }
+
+        #[cfg(feature = "std")] #[test] fn multipart_writer_streaming_roundtrip_and_body_writer_composition() {
+            use marbhttp_body::multipart::{MultipartReader, MultipartWriter};
+            use marbhttp_body::{BodyConfig, BodyDecoder, BodyEncoder, BodyReader, BodyWriter, Framing};
+            use std::io::{self, Cursor, Write};
+
+            let mut mw = MultipartWriter::new(Vec::new(), b"stream-bnd").unwrap();
+            assert_eq!(mw.content_type(), "multipart/form-data; boundary=stream-bnd");
+            mw.write_form_field(b"title", b"hello world").unwrap();
+            {
+                let mut part = mw.start_form_part(b"upload", Some(b"data.bin"), Some(b"application/octet-stream"), []).unwrap();
+                let payload = vec![0xABu8; 8192];
+                io::copy(&mut Cursor::new(&payload), &mut part).unwrap();
+                part.flush().unwrap();
+            }
+            let wire = mw.finish().unwrap();
+
+            let mut mr = MultipartReader::<_, _, 256>::from_boundary(Cursor::new(wire), b"stream-bnd", MultipartConfig::new()).unwrap();
+            let mut f1 = mr.next_field().unwrap().unwrap();
+            assert_eq!(f1.name(), Some(b"title".as_slice()));
+            assert_eq!(f1.text().unwrap(), "hello world");
+            let mut f2 = mr.next_field().unwrap().unwrap();
+            assert_eq!((f2.name(), f2.filename(), f2.content_type()), (Some(b"upload".as_slice()), Some(b"data.bin".as_slice()), Some(b"application/octet-stream".as_slice())));
+            assert_eq!(f2.bytes().unwrap(), vec![0xABu8; 8192]);
+            assert!(mr.next_field().unwrap().is_none());
+
+            // Compose MultipartWriter directly on top of chunked BodyWriter.
+            let bw = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
+            let mut cmw = MultipartWriter::new(bw, b"chunk-mp").unwrap();
+            cmw.write_form_field(b"k", b"v").unwrap();
+            let bw_done = cmw.finish().unwrap();
+            let chunked_wire = bw_done.finish().unwrap();
+            let br = BodyReader::<_, _, 128>::new(Cursor::new(chunked_wire), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+            let mut cmr = MultipartReader::<_, _, 128>::from_boundary(br, b"chunk-mp", MultipartConfig::new()).unwrap();
+            let mut cf = cmr.next_field().unwrap().unwrap();
+            assert_eq!(cf.name(), Some(b"k".as_slice()));
+            assert_eq!(cf.bytes().unwrap().as_slice(), b"v".as_slice());
+            assert!(cmr.next_field().unwrap().is_none());
+        }
     }
 }

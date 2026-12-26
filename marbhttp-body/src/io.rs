@@ -14,48 +14,73 @@ use std::io::{self, BufRead, ErrorKind, Read, Write};
 
 use marbhttp_header_secure::compact_items;
 
-use crate::{Body, BodyConfig, BodyDecoder, BodyEncoder, BodyFrame, BodyPolicy, ByteSink, CollectedBody, DrainStep, EncodePolicy, LengthLimitError, LimitedError, SinkOverflow, SizeHint, SliceSink, Step};
+use crate::{
+    Body, BodyConfig, BodyDecoder, BodyEncoder, BodyFrame, BodyPolicy, ByteSink, CollectedBody, DrainStep, EncodePolicy, IntoCollectedTrailers, LengthLimitError, LimitedError, SinkOverflow, SizeHint, SliceSink, Step,
+};
 
 compact_items! {
     #[doc = "Owned `(name, value)` HTTP trailer pair captured by [`BodyReader`]."] pub type OwnedTrailer = (std::vec::Vec<u8>, std::vec::Vec<u8>);
     #[inline] fn to_io_err<E: core::error::Error + Send + Sync + 'static>(kind: ErrorKind, e: E) -> io::Error { io::Error::new(kind, e) }
     #[inline] fn read_no_intr<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> { loop { match r.read(dst) { Err(e) if e.kind() == ErrorKind::Interrupted => continue, res => return res } } }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(crate) enum Refill { Read, Eof, Exhausted }
-    #[derive(Debug)] pub(crate) struct SpillBuf<const BUF: usize> { buf: [u8; BUF], pos: usize, filled: usize, scratch: std::vec::Vec<u8>, scratch_pos: usize }
+    #[derive(Debug)] pub(crate) struct SpillBuf<const BUF: usize> { buf: [u8; BUF], pos: usize, filled: usize, scratch: std::vec::Vec<u8>, scratch_pos: usize, scratch_filled: usize }
     impl<const BUF: usize> SpillBuf<BUF> {
-        #[inline(always)] pub(crate) const fn new() -> Self { Self { buf: [0u8; BUF], pos: 0, filled: 0, scratch: std::vec::Vec::new(), scratch_pos: 0 } }
-        #[inline] pub(crate) fn with_prefill(prefill: &[u8]) -> Self { let mut s = Self::new(); if prefill.len() <= BUF { s.buf[..prefill.len()].copy_from_slice(prefill); s.filled = prefill.len(); } else { s.scratch.extend_from_slice(prefill); } s }
-        #[inline(always)] pub(crate) fn buffered(&self) -> &[u8] { if !self.scratch.is_empty() { &self.scratch[self.scratch_pos..] } else { &self.buf[self.pos..self.filled] } }
-        #[inline(always)] pub(crate) fn base_and_slice(&self) -> (usize, &[u8]) { if !self.scratch.is_empty() { (self.scratch.as_ptr() as usize, &self.scratch[self.scratch_pos..]) } else { (self.buf.as_ptr() as usize, &self.buf[self.pos..self.filled]) } }
+        #[inline(always)] pub(crate) const fn new() -> Self { Self { buf: [0u8; BUF], pos: 0, filled: 0, scratch: std::vec::Vec::new(), scratch_pos: 0, scratch_filled: 0 } }
+        #[inline] pub(crate) fn with_prefill(prefill: &[u8]) -> Self { let mut s = Self::new(); if prefill.len() <= BUF { s.buf[..prefill.len()].copy_from_slice(prefill); s.filled = prefill.len(); } else { s.scratch.extend_from_slice(prefill); s.scratch_filled = prefill.len(); } s }
+        #[inline(always)] pub(crate) fn buffered(&self) -> &[u8] { if !self.scratch.is_empty() { &self.scratch[self.scratch_pos..self.scratch_filled] } else { &self.buf[self.pos..self.filled] } }
+        #[inline(always)] pub(crate) fn base_and_slice(&self) -> (usize, &[u8]) { if !self.scratch.is_empty() { (self.scratch.as_ptr() as usize, &self.scratch[self.scratch_pos..self.scratch_filled]) } else { (self.buf.as_ptr() as usize, &self.buf[self.pos..self.filled]) } }
         #[inline(always)] pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] { if !self.scratch.is_empty() { &self.scratch[start..end] } else { &self.buf[start..end] } }
         #[inline(always)] pub(crate) fn is_empty_stack(&self) -> bool { self.scratch.is_empty() && self.pos == self.filled }
-        #[inline(always)] pub(crate) fn maybe_clear_scratch(&mut self) { if !self.scratch.is_empty() && self.scratch_pos == self.scratch.len() { self.scratch.clear(); self.scratch_pos = 0; } }
-        #[inline(always)] pub(crate) fn advance(&mut self, consumed: usize, allow_clear: bool) { if !self.scratch.is_empty() { self.scratch_pos += consumed; if allow_clear { self.maybe_clear_scratch(); } } else { self.pos += consumed; } }
-        #[inline] pub(crate) fn into_remaining_vec(mut self) -> std::vec::Vec<u8> { if !self.scratch.is_empty() { if self.scratch_pos > 0 { self.scratch.drain(..self.scratch_pos); } self.scratch } else { self.buf[self.pos..self.filled].to_vec() } }
+        #[inline(always)] pub(crate) fn maybe_clear_scratch(&mut self) { if !self.scratch.is_empty() && self.scratch_pos == self.scratch_filled { self.scratch.clear(); (self.scratch_pos, self.scratch_filled) = (0, 0); } }
+        #[inline(always)] pub(crate) fn advance(&mut self, consumed: usize, allow_clear: bool) { if !self.scratch.is_empty() { self.scratch_pos += consumed; if allow_clear { self.maybe_clear_scratch(); } } else { self.pos += consumed; if self.pos == self.filled { (self.pos, self.filled) = (0, 0); } } }
+        #[inline] pub(crate) fn into_remaining_vec(mut self) -> std::vec::Vec<u8> { if !self.scratch.is_empty() { self.scratch.truncate(self.scratch_filled); if self.scratch_pos > 0 { self.scratch.drain(..self.scratch_pos); } self.scratch } else { self.buf[self.pos..self.filled].to_vec() } }
         pub(crate) fn refill<R: Read>(&mut self, reader: &mut R, cap: usize) -> io::Result<Refill> {
             self.maybe_clear_scratch();
             if self.scratch.is_empty() {
-                if self.pos > 0 { self.buf.copy_within(self.pos..self.filled, 0); self.filled -= self.pos; self.pos = 0; }
+                if self.pos == self.filled { (self.pos, self.filled) = (0, 0); }
+                else if self.filled == BUF && self.pos > 0 { self.buf.copy_within(self.pos..self.filled, 0); self.filled -= self.pos; self.pos = 0; }
                 if self.filled < BUF { let n = read_no_intr(reader, &mut self.buf[self.filled..])?; self.filled += n; return Ok(if n > 0 { Refill::Read } else { Refill::Eof }); }
                 if BUF >= cap { return Ok(Refill::Exhausted); }
-                self.scratch.reserve(cap.min(BUF.saturating_mul(2).max(64))); self.scratch.extend_from_slice(&self.buf[..BUF]); (self.pos, self.filled, self.scratch_pos) = (0, 0, 0);
-            } else if self.scratch_pos > 0 { let rem = self.scratch.len() - self.scratch_pos; self.scratch.copy_within(self.scratch_pos.., 0); self.scratch.truncate(rem); self.scratch_pos = 0; }
-            if self.scratch.len() >= cap { return Ok(Refill::Exhausted); }
-            let want = (cap - self.scratch.len()).min(BUF.max(1));
-            let n = if BUF > 0 { let n = read_no_intr(reader, &mut self.buf[..want])?; if n > 0 { self.scratch.extend_from_slice(&self.buf[..n]); } n } else { let mut b = [0u8; 1]; let n = read_no_intr(reader, &mut b)?; if n > 0 { self.scratch.push(b[0]); } n };
+                let grow = cap.min(BUF.saturating_mul(2).max(64));
+                self.scratch.reserve(grow.saturating_sub(self.scratch.capacity()));
+                self.scratch.extend_from_slice(&self.buf[..BUF]);
+                if self.scratch.len() < grow { self.scratch.resize(grow, 0); }
+                (self.pos, self.filled, self.scratch_pos, self.scratch_filled) = (0, 0, 0, BUF);
+            }
+            let live = self.scratch_filled - self.scratch_pos;
+            if live >= cap { return Ok(Refill::Exhausted); }
+            if self.scratch_filled == self.scratch.len() {
+                if self.scratch_pos > 0 {
+                    self.scratch.copy_within(self.scratch_pos..self.scratch_filled, 0);
+                    (self.scratch_filled, self.scratch_pos) = (live, 0);
+                } else {
+                    let want = (cap - live).min(BUF.max(64));
+                    let target = self.scratch.len().saturating_mul(2).max(self.scratch_filled.saturating_add(want)).min(cap);
+                    self.scratch.resize(target, 0);
+                }
+            }
+            let read_end = self.scratch.len().min(self.scratch_filled + (cap - live));
+            let n = read_no_intr(reader, &mut self.scratch[self.scratch_filled..read_end])?;
+            self.scratch_filled += n;
             Ok(if n > 0 { Refill::Read } else { Refill::Eof })
         }
+        #[inline] pub(crate) fn refill_state<R: Read, E>(&mut self, reader: &mut R, eof: &mut bool, cap: usize, on_io: impl FnOnce(io::Error) -> E, on_exhausted: impl FnOnce() -> E) -> Result<bool, E> {
+            if *eof { return Ok(false); }
+            match self.refill(reader, cap).map_err(on_io)? { Refill::Read => Ok(true), Refill::Eof => { *eof = true; Ok(false) } Refill::Exhausted => Err(on_exhausted()) }
+        }
     }
-    struct StackFlushSink<'a, W, const N: usize> { inner: &'a mut W, buf: [u8; N], pos: usize, flushed: usize, io_err: Option<io::Error> }
+    pub(crate) struct StackFlushSink<'a, W, const N: usize> { inner: &'a mut W, buf: [u8; N], pos: usize, flushed: usize, io_err: Option<io::Error> }
     impl<'a, W: Write, const N: usize> StackFlushSink<'a, W, N> {
-        #[inline(always)] fn new(inner: &'a mut W) -> Self { Self { inner, buf: [0u8; N], pos: 0, flushed: 0, io_err: None } }
-        #[inline] fn flush_buf(&mut self) -> Result<(), SinkOverflow> {
+        #[inline(always)] pub(crate) fn new(inner: &'a mut W) -> Self { Self { inner, buf: [0u8; N], pos: 0, flushed: 0, io_err: None } }
+        #[inline] pub(crate) fn flush_buf(&mut self) -> Result<(), SinkOverflow> {
             if self.pos > 0 {
                 if let Err(e) = self.inner.write_all(&self.buf[..self.pos]) { self.io_err = Some(e); return Err(SinkOverflow); }
                 self.flushed += self.pos; self.pos = 0;
             }
             Ok(())
         }
+        #[inline(always)] pub(crate) fn take_io_err(&mut self) -> Option<io::Error> { self.io_err.take() }
+        #[inline] pub(crate) fn finish(mut self) -> io::Result<()> { if let Some(e) = self.io_err.take() { return Err(e); } else if self.pos > 0 { self.inner.write_all(&self.buf[..self.pos])?; } Ok(()) }
     }
     impl<W: Write, const N: usize> ByteSink for StackFlushSink<'_, W, N> {
         #[inline(always)] fn len(&self) -> usize { self.flushed + self.pos }
@@ -70,11 +95,27 @@ compact_items! {
             self.flushed += bytes.len(); Ok(())
         }
     }
+    struct StackSpillSink<const N: usize> { buf: [u8; N], pos: usize, spill: Option<std::vec::Vec<u8>> }
+    impl<const N: usize> StackSpillSink<N> {
+        #[inline(always)] const fn new() -> Self { Self { buf: [0u8; N], pos: 0, spill: None } }
+        #[inline(always)] fn as_slice(&self) -> &[u8] { match &self.spill { Some(v) => v.as_slice(), None => &self.buf[..self.pos] } }
+        #[cold] #[inline(never)] fn spill_with(&mut self, extra: usize) -> &mut std::vec::Vec<u8> {
+            self.spill.get_or_insert_with(|| { let mut v = std::vec::Vec::with_capacity(self.pos.saturating_add(extra).max(N.saturating_mul(2))); v.extend_from_slice(&self.buf[..self.pos]); v })
+        }
+    }
+    impl<const N: usize> ByteSink for StackSpillSink<N> {
+        #[inline(always)] fn len(&self) -> usize { match &self.spill { Some(v) => v.len(), None => self.pos } }
+        #[inline(always)] fn truncate(&mut self, len: usize) { match &mut self.spill { Some(v) => v.truncate(len), None => self.pos = self.pos.min(len) } }
+        #[inline(always)] fn reserve(&mut self, additional: usize) { if let Some(v) = &mut self.spill { v.reserve(additional); } }
+        #[inline(always)] fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> { if self.spill.is_none() && len <= N - self.pos { let s = self.pos; self.pos += len; Some(&mut self.buf[s..self.pos]) } else { None } }
+        #[inline] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { if self.spill.is_none() && self.pos < N { self.buf[self.pos] = byte; self.pos += 1; } else { self.spill_with(1).push(byte); } Ok(()) }
+        #[inline] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { if self.spill.is_none() && bytes.len() <= N - self.pos { self.buf[self.pos..self.pos + bytes.len()].copy_from_slice(bytes); self.pos += bytes.len(); } else { self.spill_with(bytes.len()).extend_from_slice(bytes); } Ok(()) }
+    }
     #[doc = "Streaming `std::io::Read` and `std::io::BufRead` adapter over any [`BodyDecoder`] with zero-copy common path, trailer preservation, bounded framing spill, and pipelined-byte preservation."]
-    #[derive(Debug)] pub struct BodyReader<R, P = BodyConfig, const BUF: usize = 4096> { inner: R, decoder: BodyDecoder<P>, buf: SpillBuf<BUF>, data_pos: usize, data_end: usize, trailers: std::vec::Vec<(std::vec::Vec<u8>, std::vec::Vec<u8>)> }
+    #[derive(Debug)] pub struct BodyReader<R, P = BodyConfig, const BUF: usize = 4096> { inner: R, decoder: BodyDecoder<P>, buf: SpillBuf<BUF>, data_pos: usize, data_end: usize, eof: bool, trailers: std::vec::Vec<(std::vec::Vec<u8>, std::vec::Vec<u8>)> }
     impl<R, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF> {
-        #[doc = "Wraps `inner` and `decoder` in a streaming [`std::io::Read`] adapter."] #[inline] pub const fn new(inner: R, decoder: BodyDecoder<P>) -> Self { Self { inner, decoder, buf: SpillBuf::new(), data_pos: 0, data_end: 0, trailers: std::vec::Vec::new() } }
-        #[doc = "Wraps `inner` and `decoder` seeded with leftover `prefill` wire bytes (preserving exact pipelined byte order even when `prefill.len() > BUF`)."] #[inline] pub fn with_prefill(inner: R, decoder: BodyDecoder<P>, prefill: &[u8]) -> Self { Self { inner, decoder, buf: SpillBuf::with_prefill(prefill), data_pos: 0, data_end: 0, trailers: std::vec::Vec::new() } }
+        #[doc = "Wraps `inner` and `decoder` in a streaming [`std::io::Read`] adapter."] #[inline] pub const fn new(inner: R, decoder: BodyDecoder<P>) -> Self { Self { inner, decoder, buf: SpillBuf::new(), data_pos: 0, data_end: 0, eof: false, trailers: std::vec::Vec::new() } }
+        #[doc = "Wraps `inner` and `decoder` seeded with leftover `prefill` wire bytes (preserving exact pipelined byte order even when `prefill.len() > BUF`)."] #[inline] pub fn with_prefill(inner: R, decoder: BodyDecoder<P>, prefill: &[u8]) -> Self { Self { inner, decoder, buf: SpillBuf::with_prefill(prefill), data_pos: 0, data_end: 0, eof: false, trailers: std::vec::Vec::new() } }
         #[doc = "Returns a shared reference to the underlying inner reader."] #[inline(always)] pub const fn get_ref(&self) -> &R { &self.inner } #[doc = "Returns a mutable reference to the underlying inner reader."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut R { &mut self.inner }
         #[doc = "Returns a shared reference to the underlying [`BodyDecoder`]."] #[inline(always)] pub const fn decoder(&self) -> &BodyDecoder<P> { &self.decoder } #[doc = "Returns a mutable reference to the underlying [`BodyDecoder`]."] #[inline(always)] pub const fn decoder_mut(&mut self) -> &mut BodyDecoder<P> { &mut self.decoder }
         #[doc = "Returns unconsumed pipelined wire bytes remaining in the internal buffer (for HTTP/1.1 keep-alive)."] #[inline(always)] pub fn buffered(&self) -> &[u8] { self.buf.buffered() } #[doc = "Alias for [`Self::buffered`], returning unconsumed pipelined wire bytes remaining for HTTP/1.1 keep-alive reuse."] #[inline(always)] pub fn remaining_wire(&self) -> &[u8] { self.buffered() }
@@ -88,7 +129,7 @@ compact_items! {
     impl<R: Read, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
         fn refill(&mut self) -> io::Result<bool> {
             let cap = self.spill_cap();
-            match self.buf.refill(&mut self.inner, cap)? { Refill::Read => Ok(true), Refill::Eof => Ok(false), Refill::Exhausted => Err(io::Error::new(ErrorKind::InvalidData, "body framing buffer exhausted")) }
+            self.buf.refill_state(&mut self.inner, &mut self.eof, cap, |e| e, || io::Error::new(ErrorKind::InvalidData, "body framing buffer exhausted"))
         }
         #[inline(always)] fn fill_window_with(&mut self, mut step_fn: impl for<'a> FnMut(&mut BodyDecoder<P>, &'a [u8], &mut std::vec::Vec<OwnedTrailer>) -> Result<Step<'a>, P::Error>) -> io::Result<bool> {
             loop {
@@ -119,7 +160,7 @@ compact_items! {
                 if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(self.decoder.is_done()); } } }
         #[doc = "Collects all remaining payload bytes and validated trailers into a [`CollectedBody`], enforcing a hard `max_bytes` limit while preserving pipelined bytes in [`Self::buffered`]."]
         pub fn collect_bounded(&mut self, max_bytes: u64) -> Result<CollectedBody, LimitedError<io::Error>> {
-            let (mut out, mut remaining) = (CollectedBody { body: std::vec::Vec::with_capacity((self.size_hint().lower as usize).min(max_bytes.min(64 * 1024) as usize)), trailers: std::vec::Vec::new() }, max_bytes);
+            let (mut out, mut remaining) = (CollectedBody { body: std::vec::Vec::with_capacity(self.size_hint().lower.min(max_bytes).min(64 * 1024) as usize), trailers: std::vec::Vec::new() }, max_bytes);
             loop {
                 let chunk = self.fill_buf().map_err(LimitedError::Inner)?; if chunk.is_empty() { break; }
                 let n = chunk.len(); if (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
@@ -143,10 +184,32 @@ compact_items! {
     impl<R: Read, P: BodyPolicy, const BUF: usize> Body for BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
         type Data = std::vec::Vec<u8>; type Trailers = std::vec::Vec<OwnedTrailer>; type Error = io::Error;
         fn next_frame(&mut self) -> io::Result<Option<BodyFrame<Self::Data, Self::Trailers>>> {
-            let chunk = self.fill_buf()?;
-            if !chunk.is_empty() { let data = chunk.to_vec(); let n = data.len(); self.consume(n); return Ok(Some(BodyFrame::Data(data))); }
-            if !self.trailers.is_empty() { return Ok(Some(BodyFrame::Trailers(self.take_trailers()))); }
-            Ok(None)
+            let mut data = {
+                let chunk = self.fill_buf()?;
+                if chunk.is_empty() {
+                    if !self.trailers.is_empty() { return Ok(Some(BodyFrame::Trailers(self.take_trailers()))); }
+                    return Ok(None);
+                }
+                let d = chunk.to_vec(); let n = d.len(); self.consume(n); d
+            };
+            if self.decoder.is_chunked_kind() && data.len() < BUF && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
+                let want = BUF.min(data.len().saturating_add(self.buf.buffered().len()));
+                data.reserve(want.saturating_sub(data.len()));
+                while data.len() < BUF && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
+                    let (base_ptr, slice) = self.buf.base_and_slice();
+                    match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
+                        Step::Data { data: more, consumed } => {
+                            let off = more.as_ptr() as usize - base_ptr;
+                            let take = (BUF - data.len()).min(more.len());
+                            data.extend_from_slice(&more[..take]);
+                            if take < more.len() { (self.data_pos, self.data_end) = (off + take, off + more.len()); self.advance(consumed); break; }
+                            self.advance(consumed);
+                        }
+                        Step::End { consumed, .. } | Step::Incomplete { consumed } => { self.advance(consumed); break; }
+                    }
+                }
+            }
+            Ok(Some(BodyFrame::Data(data)))
         }
         #[inline] fn is_end_stream(&self) -> bool { self.decoder.is_done() && self.data_pos == self.data_end && self.trailers.is_empty() }
         #[inline] fn size_hint(&self) -> SizeHint { let (buffered, h) = ((self.data_end - self.data_pos) as u64, self.decoder.size_hint()); SizeHint::new(h.lower.saturating_add(buffered), h.upper.map(|u| u.saturating_add(buffered))) }
@@ -160,13 +223,33 @@ compact_items! {
     }
     impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
         #[doc = "Finalizes the outbound HTTP body (emitting `0\\r\\n\\r\\n` when chunked or verifying `Content-Length`) and returns `inner`."] pub fn finish(mut self) -> io::Result<W> { let mut end = [0u8; 8]; let n = self.encoder.finish(&mut SliceSink::new(&mut end)).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?; if n > 0 { self.inner.write_all(&end[..n])?; } Ok(self.inner) }
-        #[doc = "Finalizes a chunked body with validated trailers and returns `inner`."] pub fn finish_with_trailers<'a>(mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> io::Result<W> {
-            let mut sink = StackFlushSink::<_, 2048>::new(&mut self.inner);
-            let res = self.encoder.finish_with_trailers(trailers, &mut sink);
-            if let Some(e) = sink.io_err { return Err(e); }
-            res.map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-            if sink.pos > 0 { sink.inner.write_all(&sink.buf[..sink.pos])?; }
+        #[doc = "Finalizes a chunked body with validated trailers atomically and returns `inner`."] pub fn finish_with_trailers<'a>(mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> io::Result<W> {
+            let mut sink = StackSpillSink::<2048>::new();
+            self.encoder.finish_with_trailers(trailers, &mut sink).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+            let bytes = sink.as_slice();
+            if !bytes.is_empty() { self.inner.write_all(bytes)?; }
             Ok(self.inner)
+        }
+        #[doc = "Streams all data frames from `body` in O(1) extra memory, writes any yielded trailers atomically with the active policy (or finishes cleanly if none), and returns `inner`."]
+        pub fn write_body<B>(mut self, mut body: B) -> io::Result<W>
+        where
+            B: Body,
+            B::Trailers: crate::IntoCollectedTrailers,
+            B::Error: core::error::Error + Send + Sync + 'static,
+        {
+            let mut trailers = std::vec::Vec::new();
+            loop {
+                let frame = match body.next_frame() {
+                    Ok(Some(f)) => f,
+                    Ok(None) => break,
+                    Err(e) => {
+                        let boxed: std::boxed::Box<dyn core::error::Error + Send + Sync> = std::boxed::Box::new(e);
+                        return Err(match boxed.downcast::<io::Error>() { Ok(io_err) => *io_err, Err(other) => io::Error::other(other) });
+                    }
+                };
+                match frame { BodyFrame::Data(d) => self.write_all(d.as_ref())?, BodyFrame::Trailers(t) => t.extend_trailers(&mut trailers) }
+            }
+            if trailers.is_empty() { self.finish() } else { self.finish_with_trailers(trailers.iter().map(|(k, v)| (k.as_slice(), v.as_slice()))) }
         }
     }
     impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {

@@ -308,5 +308,33 @@ mod secure_multipart_guards {
             let (mut tiny_sink, mut enc_ovf) = (SliceSink::new(&mut tiny_buf), SecureMultipartEncoder::new(b"sec-u8", SecureMultipartConfig::new()).unwrap());
             assert_eq!((enc_ovf.start_form_part_utf8(b"doc", Some(&long_utf8), None, [], &mut tiny_sink), tiny_sink.as_slice().len(), enc_ovf.wire_written()), (Err(MultipartError::SinkOverflow), 0, 0));
         }
+
+        #[cfg(feature = "std")] #[test] fn secure_multipart_writer_roundtrip_and_forbidden_header_policy() {
+            use marbhttp_body_secure::{MultipartWriteError, SecureMultipartReader, SecureMultipartWriter};
+            use std::io::{self, Cursor, Write};
+
+            let mut mw: SecureMultipartWriter<Vec<u8>> = SecureMultipartEncoder::new(b"sec-stream", SecureMultipartConfig::new()).unwrap().into_writer(Vec::new());
+            assert_eq!(mw.content_type(), "multipart/form-data; boundary=sec-stream");
+            // Underscore header rejected by SecureMultipartConfig default policy.
+            let err = mw.start_form_part(b"bad", None, None, [(b"X_Bad".as_slice(), b"1".as_slice())]).unwrap_err();
+            assert!(matches!(err, MultipartWriteError::Multipart(MultipartError::ForbiddenHeader)));
+
+            mw.write_form_field(b"note", b"hello").unwrap();
+            {
+                let mut part = mw.start_form_part(b"file", Some(b"a.bin"), Some(b"application/octet-stream"), [(b"X-Good".as_slice(), b"ok".as_slice())]).unwrap();
+                io::copy(&mut Cursor::new(b"streamed-bytes".as_slice()), &mut part).unwrap();
+                part.flush().unwrap();
+            }
+            let wire = mw.finish().unwrap();
+
+            let mut mr: SecureMultipartReader<_> = SecureMultipartReader::from_boundary(Cursor::new(wire), b"sec-stream", SecureMultipartConfig::new()).unwrap();
+            let mut f1 = mr.next_field().unwrap().unwrap();
+            assert_eq!(f1.name(), Some(b"note".as_slice()));
+            assert_eq!(f1.text().unwrap(), "hello");
+            let mut f2 = mr.next_field().unwrap().unwrap();
+            assert_eq!((f2.name(), f2.filename()), (Some(b"file".as_slice()), Some(b"a.bin".as_slice())));
+            assert_eq!(f2.bytes().unwrap().as_slice(), b"streamed-bytes".as_slice());
+            assert!(mr.next_field().unwrap().is_none());
+        }
     }
 }

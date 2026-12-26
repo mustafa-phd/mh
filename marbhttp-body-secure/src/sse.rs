@@ -11,8 +11,10 @@
 
 use marbhttp_body::sse::{encode_event_atomic, SseDecoder, SseEncoder, SseEventTarget};
 #[cfg(feature = "alloc")]
-pub use marbhttp_body::sse::{OwnedSseEvent, SseEventDecoder, SseEventStep};
+pub use marbhttp_body::sse::{OwnedSseEvent, SseEventDecoder, SseEventStep, SseStreamDecoder};
 pub use marbhttp_body::sse::{SseConfig, SseError, SseEvent, SseStep};
+#[cfg(feature = "std")]
+pub use marbhttp_body::sse::{SseReadError, SseReader};
 use marbhttp_header_secure::{bail_if, compact_items, ByteSink};
 
 compact_items! {
@@ -61,3 +63,35 @@ compact_items! {
     }
     impl Default for SecureSseEncoder { #[inline(always)] fn default() -> Self { Self::new(SecureSseConfig::new()) } }
 }
+
+#[cfg(feature = "alloc")]
+impl SseStreamDecoder for SecureSseEventDecoder {
+    #[inline]
+    fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SseError> {
+        self.inner.step(buf)
+    }
+    #[inline]
+    fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SseError> {
+        self.inner.step_into(buf, out)
+    }
+    #[inline]
+    fn finish_eof(&mut self) -> Result<(), SseError> {
+        self.inner.finish_eof()
+    }
+    #[inline(always)]
+    fn last_event_id(&self) -> &[u8] {
+        self.inner.last_event_id()
+    }
+    #[inline(always)]
+    fn retry(&self) -> Option<u64> {
+        self.inner.retry()
+    }
+    #[inline(always)]
+    fn config(&self) -> SseConfig {
+        self.inner.config()
+    }
+}
+
+/// Streaming `std::io::Read` SSE reader backed by [`SecureSseEventDecoder`].
+#[cfg(feature = "std")]
+pub type SecureSseReader<R, const BUF: usize = 4096> = SseReader<R, SecureSseEventDecoder, BUF>;

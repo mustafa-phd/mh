@@ -9,8 +9,12 @@
 //! assert_eq!(dec.step(sink.as_slice()), Ok(FormStep::Name { data: b"a", consumed: 1 }));
 //! ```
 
-pub use marbhttp_body::form::{form_decode_into, form_decode_slice, FormConfig, FormError, FormIter, FormStep};
+#[cfg(feature = "alloc")]
+pub use marbhttp_body::form::collect_form_bounded;
+pub use marbhttp_body::form::{form_decode_into, form_decode_slice, FormConfig, FormError, FormIter, FormStep, FormStreamDecoder};
 use marbhttp_body::form::{FormDecoder, FormEncoder};
+#[cfg(feature = "std")]
+pub use marbhttp_body::form::{FormReadError, FormReader};
 use marbhttp_header_secure::{compact_items, ByteSink};
 
 compact_items! {
@@ -32,3 +36,26 @@ compact_items! {
         #[doc = "Validates `(name, value)` against [`SecureFormConfig`] and encodes the pair atomically into `out`."] #[inline] pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> { self.inner.field_checked(name, value, &self.config.inner, out) } }
     impl Default for SecureFormEncoder { #[inline(always)] fn default() -> Self { Self::new(SecureFormConfig::new()) } }
 }
+
+impl FormStreamDecoder for SecureFormDecoder {
+    #[inline]
+    fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FormStep<'a>, FormError> {
+        self.inner.step(buf)
+    }
+    #[inline]
+    fn finish(&mut self) -> Result<FormStep<'_>, FormError> {
+        self.inner.finish()
+    }
+    #[inline(always)]
+    fn config(&self) -> FormConfig {
+        self.inner.config()
+    }
+    #[inline(always)]
+    fn is_done(&self) -> bool {
+        self.inner.is_done()
+    }
+}
+
+/// Streaming `std::io::Read` form field reader backed by [`SecureFormDecoder`].
+#[cfg(feature = "std")]
+pub type SecureFormReader<R, const BUF: usize = 4096> = FormReader<R, SecureFormDecoder, BUF>;

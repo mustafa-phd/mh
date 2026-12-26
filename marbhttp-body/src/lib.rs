@@ -30,21 +30,31 @@ use marbhttp_header_secure::{
     bail_if, classify_known_header, compact_items, doc_struct, doc_struct_enum, parse_content_length, trim_ows, Header as SpanHeader, KnownHeader, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS,
 };
 
-pub use crate::body::{Body, BodyFrame, Empty, Full, LengthLimitError, Limited, LimitedError, MapFrame};
+pub use crate::body::{Body, BodyFrame, Either, Empty, Full, LengthLimitError, Limited, LimitedError, MapErr, MapFrame};
 #[cfg(feature = "alloc")]
-pub use crate::body::{Collect, IntoCollectedTrailers};
+pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers};
 pub use crate::encode::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, encode_chunk_end_with_trailers, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyEncoder, ChunkedEncoder,
     ClEncoder, EncodeError, EncodePolicy, ResumableTrailerEncoder, VectoredChunk, VectoredTrailer,
 };
-pub use crate::form::{form_decode_into, form_decode_slice, FormConfig, FormDecoder, FormEncoder, FormError, FormIter, FormStep};
+#[cfg(feature = "alloc")]
+pub use crate::form::collect_form_bounded;
+pub use crate::form::{form_decode_into, form_decode_slice, FormConfig, FormDecoder, FormEncoder, FormError, FormIter, FormStep, FormStreamDecoder};
+#[cfg(feature = "std")]
+pub use crate::form::{FormReadError, FormReader};
 #[cfg(feature = "std")]
 pub use crate::io::{BodyReader, BodyWriter};
 pub use crate::multipart::{
     byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, FieldRule, FormPartSpec, MultipartConfig,
-    MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartStep,
+    MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartStep, MultipartStreamEncoder,
 };
+#[cfg(feature = "std")]
+pub use crate::multipart::{MultipartPartWriter, MultipartWriteError, MultipartWriter};
+#[cfg(feature = "alloc")]
+pub use crate::sse::SseStreamDecoder;
 pub use crate::sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseStep};
+#[cfg(feature = "std")]
+pub use crate::sse::{SseReadError, SseReader};
 #[cfg(feature = "alloc")]
 pub use marbhttp_header_secure::BoundedVecSink;
 pub use marbhttp_header_secure::{ByteSink, RequestMethod, ResponseFraming as Framing, SinkOverflow, SliceSink};
@@ -542,26 +552,27 @@ compact_items! {
                     if (1..=4).contains(&n_hex) && sz >= 4 && (!CHK || (sz >= 16 && (mb - rem_max) >= (((buf.len() - rem.len()) as u64) >> 2))) && let Some(h8) = rem.first_chunk::<8>() {
                         let h = (u64::from_le_bytes(*h8) & ((1u64 << (n_hex * 8)) - 1)) | ((CRLF_U16 as u64) << (n_hex * 8));
                         let (cmask, ch) = (u64::MAX >> ((6 - u_hdr) * 8), (CRLF_U16 as u64) | (h << 16));
-                        if CHK { rem_max -= sz as u64; } on_data(&rem[hdr..end]); rem = &rem[end..];
+                        rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[end..];
                         if rem.len() >= step + 2 && (hdr_xor(rem, 0, ch) & cmask) == 0 {
-                            let (p0, step4, step8, o1, o2, o3) = (u_hdr + 2, step * 4, step * 8, step, step * 2, step * 3);
+                            let (p0, step4, step8, o1, o2, o3, mut n_batch) = (u_hdr + 2, step * 4, step * 8, step, step * 2, step * 3, 0u64);
                             macro_rules! xor4 { ($s:expr) => { (hdr_xor($s, 0, ch) | hdr_xor($s, o1, ch)) | (hdr_xor($s, o2, ch) | hdr_xor($s, o3, ch)) }; }
                             macro_rules! emit4 { ($s:expr) => { on_data(&$s[p0..o1]); on_data(&$s[o1 + p0..o2]); on_data(&$s[o2 + p0..o3]); on_data(&$s[o3 + p0..step4]); }; }
-                            while rem.len() >= step8 + 2 { let (s0, s1) = rem[..step8].split_at(step4); if ((xor4!(s0) | xor4!(s1)) & cmask) != 0 { break; } else if CHK { rem_max -= (sz as u64) * 8; } emit4!(s0); emit4!(s1); rem = &rem[step8..]; }
-                            if rem.len() >= step4 + 2 { let s0 = &rem[..step4]; if (xor4!(s0) & cmask) == 0 { if CHK { rem_max -= (sz as u64) * 4; } emit4!(s0); rem = &rem[step4..]; } }
-                            if rem.len() >= o2 + 2 { let s0 = &rem[..o2]; if ((hdr_xor(s0, 0, ch) | hdr_xor(s0, step, ch)) & cmask) == 0 { if CHK { rem_max -= (sz as u64) * 2; } on_data(&s0[p0..step]); on_data(&s0[step + p0..o2]); rem = &rem[o2..]; } }
-                            while rem.len() >= step + 2 { let s0 = &rem[..step]; if (hdr_xor(s0, 0, ch) & cmask) != 0 { break; } else if CHK { rem_max -= sz as u64; } on_data(&s0[p0..step]); rem = &rem[step..]; }
+                            while rem.len() >= step8 + 2 { let (s0, s1) = rem[..step8].split_at(step4); if ((xor4!(s0) | xor4!(s1)) & cmask) != 0 { break; } n_batch += 8; emit4!(s0); emit4!(s1); rem = &rem[step8..]; }
+                            if rem.len() >= step4 + 2 { let s0 = &rem[..step4]; if (xor4!(s0) & cmask) == 0 { n_batch += 4; emit4!(s0); rem = &rem[step4..]; } }
+                            if rem.len() >= o2 + 2 { let s0 = &rem[..o2]; if ((hdr_xor(s0, 0, ch) | hdr_xor(s0, step, ch)) & cmask) == 0 { n_batch += 2; on_data(&s0[p0..step]); on_data(&s0[step + p0..o2]); rem = &rem[o2..]; } }
+                            while rem.len() >= step + 2 { let s0 = &rem[..step]; if (hdr_xor(s0, 0, ch) & cmask) != 0 { break; } n_batch += 1; on_data(&s0[p0..step]); rem = &rem[step..]; }
+                            rem_max -= n_batch * (sz as u64);
                         }
                         if is_crlf_zero_end(rem) { let end = buf.len() - rem.len() + 7; bail_if!(CHK && overhead_exceeded(end as u64, mb - rem_max), E::from(BE::OverheadTooLarge)); return Ok(on_empty(end)); }
                         if rem.first_chunk::<5>() == Some(b"\r\n0\r\n") { return on_trl(buf, buf.len() - rem.len() + 5, mb - rem_max); }
                         if starts_with_crlf(rem) { rem = &rem[2..]; } else { match consume_crlf_slow(rem, st) { Ok(next) => rem = next, Err(true) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)), Err(false) => return Err(E::from(BE::MissingChunkTerminator)) } }
-                    } else { if CHK { rem_max -= sz as u64; } on_data(&rem[hdr..end]); rem = &rem[step_cur..]; }
+                    } else { rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[step_cur..]; }
                 } else if maybe_long_chunk_hdr(rem) && let Some((sz_u64, hdr, ext_used)) = parse_chunk_hdr_long(rem, me.min(rem_ext_total)) {
                     if rem.len() - hdr < 2 || sz_u64 > (rem.len() - hdr - 2) as u64 { break; }
                     let sz_u = sz_u64 as usize; let (end, step_cur) = (hdr + sz_u, hdr + sz_u + 2);
                     if !starts_with_crlf(&rem[end..]) { break; }
                     if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) { return Err(E::from(BE::OverheadTooLarge)); }
-                    rem_ext_total -= ext_used; if CHK { rem_max -= sz_u64; } on_data(&rem[hdr..end]); rem = &rem[step_cur..];
+                    rem_ext_total -= ext_used; rem_max -= sz_u64; on_data(&rem[hdr..end]); rem = &rem[step_cur..];
                 } else { break; }
             }
             if let Some(res) = finish_zero_chunk::<CHK, Out, E>(buf, rem, mb - rem_max, &mut on_empty, &mut on_trl) { return res; }
@@ -861,7 +872,16 @@ compact_items! {
             loop { match self.core.step_with_trailers(&buf[pos..limit], &self.config, |_| {})? { Step::End { consumed, .. } => return Ok(DrainStep::Done { consumed: pos + consumed }), Step::Data { consumed, .. } if consumed != 0 => pos += consumed, Step::Data { consumed, .. } | Step::Incomplete { consumed } => { pos += consumed; return Ok(if pos >= max_wire_bytes || buf.len() > max_wire_bytes { DrainStep::LimitExceeded { consumed: pos } } else { DrainStep::Incomplete { consumed: pos } }); } } } }
         #[cfg(feature = "alloc")] #[doc = "Collects the entire remaining body and validated trailers from `buf` into a bounded [`CollectedBody`] respecting `max_body` and trailer limits, returning `(collected, consumed)`."]
         pub fn collect_bounded(&mut self, buf: &[u8]) -> Result<(CollectedBody, usize), P::Error> {
-            let cap = self.size_hint().exact().map_or(0, |n| (n as usize).min(buf.len()));
+            if self.kind() == BD_CHUNKED && self.core.state == PS::Size && self.core.total == 0 && self.core.read == 0 {
+                let cap = (buf.len() as u64).min(self.config.max_body()).min(64 * 1024) as usize;
+                let mut out = CollectedBody { body: alloc::vec::Vec::with_capacity(cap), trailers: alloc::vec::Vec::new() };
+                return match decode_chunked_with_trailer_cb_policy(buf, &self.config, |c| out.body.extend_from_slice(c), |t| out.trailers.push((t.name.to_vec(), t.value.to_vec()))) {
+                    Ok(consumed) => { (self.core.remaining, self.core.total, self.core.read, self.core.trailer_cursor, self.core.trailer_count, self.core.budget_bytes, self.core.state) = (0, out.body.len() as u64, consumed as u64, 0, 0, 0, PS::Done); Ok((out, consumed)) }
+                    Err(e) if P::encode_error(&e) == P::encode_error(&P::Error::from(BE::Incomplete)) => Err(e),
+                    Err(e) => Err(self.core.latch_if_needed::<P>(e)),
+                };
+            }
+            let cap = self.size_hint().exact().map_or(0, |n| n.min(buf.len() as u64) as usize);
             let (mut out, mut pos) = (CollectedBody { body: alloc::vec::Vec::with_capacity(cap), trailers: alloc::vec::Vec::new() }, 0usize);
             match self.kind() {
                 BD_NO_BODY => Ok((out, 0)),
