@@ -1406,4 +1406,31 @@ mod qpack_security {
         // Spurious SectionAck on empty state must still fail with QpackDecoderStreamError.
         assert_eq!(enc.feed_decoder_stream(&[0x80 | 4]), Err(H3Error::QpackDecoderStreamError));
     }
+
+    #[test]
+    fn sim_evict_accounts_for_uncommitted_same_batch_dynamic_entries() {
+        // Table capacity = 128 bytes. Seed with one committed entry (size 32 + 10 + 22 = 64 bytes), unreferenced.
+        let mut enc = QpackEncoder::new(128, false);
+        let mut dec = QpackDecoder::new(128, 16);
+        let (mut fs, mut es, mut sc) = (Vec::new(), Vec::new(), QpackScratch::new());
+        enc.encode_field_section(&[(b"x-seed-key", b"0123456789012345678901")], &mut fs, Some(&mut es));
+        assert_eq!(dec.feed_encoder_stream(&es).unwrap(), es.len());
+        dec.decode_field_section(&fs, &mut sc, 4096).unwrap();
+        assert_eq!(enc.dynamic_table().size(), 64);
+
+        // Now encode a single field section containing:
+        // 1) An uncommitted 40-byte entry (32 + 4 + 4 = 40), which fits alongside the committed 64-byte entry.
+        // 2) An entry whose size == capacity (128 bytes: 32 + 6 + 90 = 128).
+        // Before the fix, sim_evict's fast path overwrote sim_size = 128 while ignoring the uncommitted 40-byte
+        // entry, causing commit to evict entry #1 which is referenced by the same field section.
+        let big_val = [b'v'; 90];
+        let batch: &[(&[u8], &[u8])] = &[(b"x-u1", b"val1"), (b"x-full", &big_val)];
+        fs.clear();
+        es.clear();
+        enc.encode_field_section(batch, &mut fs, Some(&mut es));
+        assert_eq!(dec.feed_encoder_stream(&es).unwrap(), es.len());
+        dec.decode_field_section(&fs, &mut sc, 4096).unwrap();
+        let decoded: Vec<(&[u8], &[u8])> = sc.iter().collect();
+        assert_eq!(decoded, batch);
+    }
 }

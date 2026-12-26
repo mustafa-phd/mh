@@ -721,6 +721,19 @@ fn tokio_quiche_loopback_zero_rtt_early_data_and_disabled_rejection() {
             assert!(!sdrv.connection().lifecycle().is_closed());
         }
     }
+
+    // Verify early-data datagrams are NOT forwarded when ZeroRttPolicy::Disabled.
+    {
+        let mut pair = QuicheLoopback::with_configs(&mut ccfg, &mut scfg, Some(&ticket));
+        assert!(pair.pump_c2s() > 0 && pair.client.is_in_early_data());
+        // Send an H3 datagram during 0-RTT early data.
+        let _ = pair.client.dgram_send(&[0x00, b'e', b'a', b'r', b'l', b'y']);
+        assert!(pair.pump_c2s() > 0);
+        let (mut sdrv, mut scratch, mut delivered) = (H3TransportDriver::new(H3Connection::new(H3Config::new().with_enable_h3_datagram(true).with_zero_rtt_policy(ZeroRttPolicy::Disabled))), [0u8; 2048], 0usize);
+        TokioQuicheTransport::new(&mut pair.server).poll_readable(&mut sdrv, &mut scratch, |_, _| delivered += 1).unwrap();
+        assert_eq!(delivered, 0, "early-data datagrams must not be forwarded when 0-RTT is disabled");
+        assert!(!sdrv.connection().lifecycle().is_closed());
+    }
 }
 
 #[test]
@@ -1228,35 +1241,27 @@ fn tokio_quiche_loopback_dynamic_qpack_wt_partial_stop_sending_alpn_0rtt() {
         let mut pair1 = QuicheLoopback::with_configs(&mut ccfg1, &mut scfg, None);
         pair1.handshake();
         pair1.exchange();
-        if let Some(session) = pair1.client.session() {
-            let mut ccfg2 = make_client_config(true);
-            let mut pair2 = QuicheLoopback::with_configs(&mut ccfg2, &mut scfg, Some(session));
-            let mut cdrv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
-            let mut sdrv = H3TransportDriver::new(H3Connection::new(H3Config::new().with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent)));
-            {
-                {
-                    let mut ctr = TokioQuicheTransport::new(&mut pair2.client);
-                    ctr.sync_lifecycle(&mut cdrv).unwrap();
-                }
-                if pair2.client.is_in_early_data() {
-                    let mut post_wire = Vec::new();
-                    let post_hdrs = req4(b"POST", b"0rtt.loopback", b"/mutate");
-                    let mut enc = QpackEncoder::new(0, true);
-                    let mut fs = Vec::new();
-                    enc.encode_field_section(&post_hdrs, &mut fs, None);
-                    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut post_wire).unwrap();
-                    let _ = TokioQuicheTransport::new(&mut pair2.client).send_bidi_stream(0, &post_wire, true);
-                    pair2.pump_c2s();
-                    let mut str_tr = TokioQuicheTransport::new(&mut pair2.server);
-                    let _ = str_tr.sync_lifecycle(&mut sdrv);
-                    let mut scratch = [0u8; 4096];
-                    if sdrv.connection().lifecycle().level() == EncryptionLevel::ZeroRtt {
-                        let res = str_tr.poll_readable(&mut sdrv, &mut scratch, |_, _| {});
-                        assert_eq!(res, Err(H3Error::ZeroRttReplayRejected));
-                    }
-                }
-            }
-        }
+        let session = pair1.client.session().expect("session ticket must be issued").to_vec();
+        let mut ccfg2 = make_client_config(true);
+        let mut pair2 = QuicheLoopback::with_configs(&mut ccfg2, &mut scfg, Some(&session));
+        let mut cdrv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
+        let mut sdrv = H3TransportDriver::new(H3Connection::new(H3Config::new().with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent)));
+        assert!(pair2.pump_c2s() > 0 && pair2.client.is_in_early_data(), "client must enter 0-RTT early data");
+        TokioQuicheTransport::new(&mut pair2.client).sync_lifecycle(&mut cdrv).unwrap();
+        let post_wire = mk_req(b"POST", b"0rtt.loopback", b"/mutate");
+        assert_eq!(TokioQuicheTransport::new(&mut pair2.client).send_bidi_stream(0, &post_wire, true), Ok(post_wire.len()));
+        assert!(pair2.pump_c2s() > 0);
+        let mut str_tr = TokioQuicheTransport::new(&mut pair2.server);
+        str_tr.sync_lifecycle(&mut sdrv).unwrap();
+        assert!(sdrv.connection().lifecycle().zero_rtt_accepted() && !sdrv.connection().lifecycle().handshake_confirmed(), "server must process early data with 0-RTT accepted before handshake confirmation");
+        let (mut scratch, mut delivered) = ([0u8; 4096], 0usize);
+        str_tr.poll_readable(&mut sdrv, &mut scratch, |_, _| delivered += 1).unwrap();
+        assert_eq!(delivered, 0, "0-RTT POST must be rejected and never delivered");
+        assert!(!sdrv.connection().lifecycle().is_closed(), "0-RTT POST rejection must be stream-scoped");
+        assert_eq!(sdrv.connection().active_stream_count(), 0);
+        // Pump server's RESET_STREAM / STOP_SENDING back to client to confirm stream 0 was rejected with H3_REQUEST_REJECTED.
+        assert!(pair2.pump_s2c() > 0);
+        assert_eq!(pair2.client.stream_recv(0, &mut scratch), Err(tokio_quiche::quiche::Error::StreamReset(H3ErrorCode::RequestRejected.as_u64())));
     }
 
     // 4. Verify RAII TempPemGuard left zero marbhttp_h3_test_*.pem files in temp_dir.
@@ -1270,4 +1275,154 @@ fn tokio_quiche_loopback_dynamic_qpack_wt_partial_stop_sending_alpn_0rtt() {
         })
         .collect();
     assert!(leaked.is_empty(), "leaked temp PEM files: {leaked:?}");
+}
+
+#[test]
+fn webtransport_stream_limit_and_max_data_error_scoping_no_cross_session_dos() {
+    let wt_cfg = H3Config::new()
+        .with_enable_connect_protocol(true)
+        .with_enable_h3_datagram(true)
+        .with_enable_webtransport(true)
+        .with_webtransport_max_sessions(4)
+        .with_wt_initial_max_data(16)
+        .with_wt_initial_max_streams_bidi(1)
+        .with_wt_initial_max_streams_uni(1);
+    let (mut sdrv, mut str_tr) = drv_tr(srv_cfg(wt_cfg));
+    // Open two independent WebTransport sessions: session 0 and session 4.
+    let wt_req = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport-h3"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")]);
+    for sid in [0u64, 4] {
+        feed_bidi_ok(&mut sdrv, &mut str_tr, sid, &wt_req, false).unwrap();
+        sdrv.send_response(&mut str_tr, sid, &[(b":status", b"200")], None, false).unwrap();
+        assert!(sdrv.connection().is_webtransport_session(sid));
+    }
+
+    // 1. Per-session WT_MAX_STREAMS_BIDI violation on session 0 returns stream-scoped RequestRejected
+    //    and MUST NOT close the HTTP/3 connection or affect session 4.
+    let mut wt_bidi_s0 = Vec::new();
+    encode_webtransport_bidi_header(0, &mut wt_bidi_s0).unwrap();
+    wt_bidi_s0.extend_from_slice(b"ok");
+    feed_bidi_ok(&mut sdrv, &mut str_tr, 8, &wt_bidi_s0, false).unwrap();
+    let err = sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 12, data: &wt_bidi_s0, fin: false }, |_, _| {}).unwrap_err();
+    assert_eq!(err, H3Error::RequestRejected);
+    assert!(err.is_stream_error() && !err.is_connection_error());
+    assert!(str_tr.closed.is_empty(), "per-session WT stream limit violation must not close HTTP/3 connection");
+    assert!(sdrv.connection().is_webtransport_session(0) && sdrv.connection().is_webtransport_session(4));
+
+    // 2. Per-session WT_MAX_STREAMS_UNI violation on session 0 is also stream-scoped.
+    let mut wt_uni_s0 = Vec::new();
+    UniStreamType::WebTransport.encode(&mut wt_uni_s0).unwrap();
+    encode_varint_vec(0, &mut wt_uni_s0).unwrap();
+    wt_uni_s0.extend_from_slice(b"hi");
+    feed_uni_ok(&mut sdrv, &mut str_tr, 6, &wt_uni_s0, false).unwrap();
+    let err = sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 10, data: &wt_uni_s0, fin: false }, |_, _| {}).unwrap_err();
+    assert_eq!(err, H3Error::RequestRejected);
+    assert!(err.is_stream_error() && !err.is_connection_error());
+    assert!(str_tr.closed.is_empty());
+
+    // 3. WT_MAX_DATA violation on session 0 closes session 0 (and resets its CONNECT stream + children)
+    //    while keeping the HTTP/3 connection and session 4 open and functional.
+    let err = sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 8, data: &[b'x'; 20], fin: false }, |_, _| {}).unwrap_err();
+    assert_eq!(err, H3Error::BodyTooLarge);
+    assert!(str_tr.closed.is_empty(), "WT_MAX_DATA violation must not close HTTP/3 connection");
+    assert!(!sdrv.connection().is_webtransport_session(0), "violating WT session 0 must be closed");
+    assert!(str_tr.resets.iter().any(|&(sid, _)| sid == 0), "session 0 CONNECT stream must be reset");
+    assert!(sdrv.connection().is_webtransport_session(4), "unrelated WT session 4 must stay open");
+    let mut wt_bidi_s4 = Vec::new();
+    encode_webtransport_bidi_header(4, &mut wt_bidi_s4).unwrap();
+    wt_bidi_s4.extend_from_slice(b"alive");
+    let mut saw_s4 = false;
+    sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 16, data: &wt_bidi_s4, fin: true }, |ev, _| {
+        if let H3Event::WebTransportBidiData { session_id: 4, data, fin: true, .. } = ev {
+            assert_eq!(data, b"alive");
+            saw_s4 = true;
+        }
+    })
+    .unwrap();
+    assert!(saw_s4);
+}
+
+#[test]
+fn hashdos_seed_propagation_across_init_lazy_ext_and_teardown() {
+    use crate::common::MockTransport;
+    let collect_uni = |uni: &[(u64, Vec<u8>)], id: u64| -> Vec<u8> { uni.iter().filter(|(s, _)| *s == id).flat_map(|(_, b)| b.iter().copied()).collect() };
+    // Default constructors and with_seed constructors both operate cleanly across lazy ext init
+    // (QPACK encoder/decoder streams, pending decoder out) and stream/session maps.
+    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8);
+    let mut cdrv = H3TransportDriver::with_seed(H3Connection::new_client_with_seed_established(cfg, 0xDEAD_BEEF_1234_5678), 0xDEAD_BEEF_1234_5678);
+    let mut sdrv = H3TransportDriver::with_seed(H3Connection::with_seed_established(cfg, 0xCAFE_BABE_8765_4321), 0xCAFE_BABE_8765_4321);
+    let (mut ctr, mut str_tr) = (MockTransport::default(), MockTransport::default());
+    cdrv.open_local_control_stream(&mut ctr, 2).unwrap();
+    cdrv.set_local_qpack_encoder_stream(6);
+    cdrv.set_local_qpack_decoder_stream(10);
+    sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
+    sdrv.set_local_qpack_encoder_stream(7);
+    sdrv.set_local_qpack_decoder_stream(11);
+    // Exchange settings so dynamic table is enabled.
+    let c_ctrl = collect_uni(&ctr.uni, 2);
+    let s_ctrl = collect_uni(&str_tr.uni, 3);
+    feed_uni_ok(&mut sdrv, &mut str_tr, 2, &c_ctrl, false).unwrap();
+    feed_uni_ok(&mut cdrv, &mut ctr, 3, &s_ctrl, false).unwrap();
+    // Send a request with dynamic headers -> triggers lazy ext init on both encoder & decoder paths.
+    cdrv.send_request(&mut ctr, 0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"seed.example"), (b":path", b"/a"), (b"x-seed-test", b"val")], None, true).unwrap();
+    let enc_bytes = collect_uni(&ctr.uni, 6);
+    assert!(!enc_bytes.is_empty());
+    feed_uni_ok(&mut sdrv, &mut str_tr, 6, &enc_bytes, false).unwrap();
+    let req_wire = crate::common::bidi_stream(&ctr.bidi, 0).0;
+    let mut got_req = false;
+    sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_wire, fin: true }, |ev, _| {
+        if matches!(ev, H3Event::RequestHeaders { stream_id: 0, .. }) {
+            got_req = true;
+        }
+    })
+    .unwrap();
+    assert!(got_req);
+    let dec_bytes = collect_uni(&str_tr.uni, 11);
+    assert!(!dec_bytes.is_empty());
+    feed_uni_ok(&mut cdrv, &mut ctr, 11, &dec_bytes, false).unwrap();
+    // Also verify default-seeded H3Connection::new / QpackEncoder::new / QpackDecoder::new / QpackDynamicTable::new.
+    let mut def_drv = H3TransportDriver::new(H3Connection::new_established(cfg));
+    let mut def_tr = MockTransport::default();
+    feed_uni_ok(&mut def_drv, &mut def_tr, 2, &c_ctrl, false).unwrap();
+    feed_uni_ok(&mut def_drv, &mut def_tr, 6, &enc_bytes, false).unwrap();
+    feed_bidi_ok(&mut def_drv, &mut def_tr, 0, &req_wire, true).unwrap();
+}
+
+#[test]
+fn stream_registry_over_32_concurrent_streams_and_prompt_displaced_drain() {
+    let mut conn = H3Connection::new_established(H3Config::new().with_max_concurrent_streams(128));
+    let req_hdrs = mk_hdrs(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"scale.example"), (b":path", b"/item"), (b"content-length", b"4")]);
+    let body_frame = mk_data(b"abcd");
+    // Open 64 concurrent streams (> 32 fast slots -> spills into slow map and sets SLOW_DISPLACED).
+    for i in 0..64u64 {
+        let sid = i * 4;
+        let (ev, n) = conn.feed_request_frame(sid, &req_hdrs, false).unwrap();
+        assert_eq!(n, req_hdrs.len());
+        assert!(matches!(ev, H3Event::RequestHeaders { stream_id, fin: false, .. } if stream_id == sid));
+    }
+    assert_eq!(conn.active_stream_count(), 64);
+    // Finish the 32 displaced streams (0..32) first, leaving 32..64 in the fast slots.
+    for i in 0..32u64 {
+        let sid = i * 4;
+        let (ev, n) = conn.feed_request_frame(sid, &body_frame, true).unwrap();
+        assert_eq!(n, body_frame.len());
+        assert!(matches!(ev, H3Event::Data { stream_id, data: b"abcd", fin: true } if stream_id == sid));
+    }
+    assert_eq!(conn.active_stream_count(), 32);
+    // Now finish the remaining 32 streams (32..64) and verify all slots drain cleanly to 0.
+    for i in 32..64u64 {
+        let sid = i * 4;
+        let (ev, n) = conn.feed_request_frame(sid, &body_frame, true).unwrap();
+        assert_eq!(n, body_frame.len());
+        assert!(matches!(ev, H3Event::Data { stream_id, data: b"abcd", fin: true } if stream_id == sid));
+    }
+    assert_eq!(conn.active_stream_count(), 0);
+    // Verify subsequent requests reuse fast slots cleanly with no stale state.
+    for i in 64..96u64 {
+        let sid = i * 4;
+        let (ev, _) = conn.feed_request_frame(sid, &req_hdrs, false).unwrap();
+        assert!(matches!(ev, H3Event::RequestHeaders { stream_id, fin: false, .. } if stream_id == sid));
+        let (ev, _) = conn.feed_request_frame(sid, &body_frame, true).unwrap();
+        assert!(matches!(ev, H3Event::Data { stream_id, data: b"abcd", fin: true } if stream_id == sid));
+    }
+    assert_eq!(conn.active_stream_count(), 0);
 }

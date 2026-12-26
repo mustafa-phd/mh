@@ -69,40 +69,39 @@ pub(crate) const WT_FC_UNI: u8 = 4;
 /// Compact O(1) per-session WebTransport draft-15 flow-control credit state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WtFlowControlState {
-    /// Local advertised maximum cumulative inbound session data bytes.
+    #[doc = "Local advertised maximum cumulative inbound session data bytes."]
     pub local_max_data: u64,
-    /// Cumulative inbound session data bytes received so far.
+    #[doc = "Cumulative inbound session data bytes received so far."]
     pub local_data_recv: u64,
-    /// Peer advertised maximum cumulative outbound session data bytes.
+    #[doc = "Peer advertised maximum cumulative outbound session data bytes."]
     pub peer_max_data: u64,
-    /// Cumulative outbound session data bytes sent so far.
+    #[doc = "Cumulative outbound session data bytes sent so far."]
     pub peer_data_sent: u64,
-    /// Local advertised maximum cumulative peer-initiated bidirectional streams.
+    #[doc = "Local advertised maximum cumulative peer-initiated bidirectional streams."]
     pub local_max_streams_bidi: u64,
-    /// Cumulative peer-initiated bidirectional streams opened so far.
+    #[doc = "Cumulative peer-initiated bidirectional streams opened so far."]
     pub local_streams_bidi_recv: u64,
-    /// Peer advertised maximum cumulative locally initiated bidirectional streams.
+    #[doc = "Peer advertised maximum cumulative locally initiated bidirectional streams."]
     pub peer_max_streams_bidi: u64,
-    /// Cumulative locally initiated bidirectional streams opened so far.
+    #[doc = "Cumulative locally initiated bidirectional streams opened so far."]
     pub peer_streams_bidi_sent: u64,
-    /// Local advertised maximum cumulative peer-initiated unidirectional streams.
+    #[doc = "Local advertised maximum cumulative peer-initiated unidirectional streams."]
     pub local_max_streams_uni: u64,
-    /// Cumulative peer-initiated unidirectional streams opened so far.
+    #[doc = "Cumulative peer-initiated unidirectional streams opened so far."]
     pub local_streams_uni_recv: u64,
-    /// Peer advertised maximum cumulative locally initiated unidirectional streams.
+    #[doc = "Peer advertised maximum cumulative locally initiated unidirectional streams."]
     pub peer_max_streams_uni: u64,
-    /// Cumulative locally initiated unidirectional streams opened so far.
+    #[doc = "Cumulative locally initiated unidirectional streams opened so far."]
     pub peer_streams_uni_sent: u64,
-    /// Whether any inbound draft-15 session flow-control limit is enforced.
+    #[doc = "Whether any inbound draft-15 session flow-control limit is enforced."]
     pub enforced_local: bool,
-    /// Whether any outbound draft-15 session flow-control limit is enforced.
+    #[doc = "Whether any outbound draft-15 session flow-control limit is enforced."]
     pub enforced_peer: bool,
-    /// Bitmask of independently enforced inbound limits (data, bidi, uni).
+    #[doc = "Bitmask of independently enforced inbound limits (data, bidi, uni)."]
     local_mask: u8,
-    /// Bitmask of independently enforced outbound limits (data, bidi, uni).
+    #[doc = "Bitmask of independently enforced outbound limits (data, bidi, uni)."]
     peer_mask: u8,
 }
-
 impl WtFlowControlState {
     #[inline]
     pub(crate) const fn from_limits(local_max_data: u64, local_max_streams_bidi: u64, local_max_streams_uni: u64, peer_max_data: u64, peer_max_streams_bidi: u64, peer_max_streams_uni: u64) -> Self {
@@ -127,37 +126,36 @@ impl WtFlowControlState {
             peer_mask,
         }
     }
-    /// Returns `true` if inbound session `MAX_DATA` enforcement is active.
+    #[doc = "Returns `true` if inbound session `MAX_DATA` enforcement is active."]
     #[inline]
     pub const fn is_local_data_enforced(&self) -> bool {
         (self.local_mask & WT_FC_DATA) != 0
     }
-    /// Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active.
+    #[doc = "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active."]
     #[inline]
     pub const fn is_local_streams_bidi_enforced(&self) -> bool {
         (self.local_mask & WT_FC_BIDI) != 0
     }
-    /// Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active.
+    #[doc = "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active."]
     #[inline]
     pub const fn is_local_streams_uni_enforced(&self) -> bool {
         (self.local_mask & WT_FC_UNI) != 0
     }
-    /// Returns `true` if outbound session `MAX_DATA` enforcement is active.
+    #[doc = "Returns `true` if outbound session `MAX_DATA` enforcement is active."]
     #[inline]
     pub const fn is_peer_data_enforced(&self) -> bool {
         (self.peer_mask & WT_FC_DATA) != 0
     }
-    /// Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active.
+    #[doc = "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active."]
     #[inline]
     pub const fn is_peer_streams_bidi_enforced(&self) -> bool {
         (self.peer_mask & WT_FC_BIDI) != 0
     }
-    /// Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active.
+    #[doc = "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active."]
     #[inline]
     pub const fn is_peer_streams_uni_enforced(&self) -> bool {
         (self.peer_mask & WT_FC_UNI) != 0
     }
-
     #[inline]
     pub(crate) fn enable_local(&mut self, bit: u8) {
         self.local_mask |= bit;
@@ -196,11 +194,11 @@ impl WtFlowControlState {
     }
     #[inline]
     pub(crate) fn check_and_inc_local_bidi(&mut self) -> Result<(), H3Error> {
-        Self::check_and_add(self.is_local_streams_bidi_enforced(), &mut self.local_streams_bidi_recv, 1, self.local_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded)
+        Self::check_and_add(self.is_local_streams_bidi_enforced(), &mut self.local_streams_bidi_recv, 1, self.local_max_streams_bidi, H3Error::RequestRejected)
     }
     #[inline]
     pub(crate) fn check_and_inc_local_uni(&mut self) -> Result<(), H3Error> {
-        Self::check_and_add(self.is_local_streams_uni_enforced(), &mut self.local_streams_uni_recv, 1, self.local_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded)
+        Self::check_and_add(self.is_local_streams_uni_enforced(), &mut self.local_streams_uni_recv, 1, self.local_max_streams_uni, H3Error::RequestRejected)
     }
     #[inline]
     pub(crate) fn check_peer_bidi(&self) -> Result<(), H3Error> {
@@ -220,7 +218,7 @@ impl WtFlowControlState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct ExtConnState {
     pub(crate) zero_rtt_peer_settings: Option<PeerSettings>,
     pub(crate) peer_max_push_id: Option<u64>,
@@ -252,6 +250,12 @@ pub(crate) struct ExtConnState {
     pub(crate) custom_settings: Vec<H3Setting>,
     pub(crate) unknown_peer_settings: Vec<H3Setting>,
     hash_seed: u64,
+}
+impl Default for ExtConnState {
+    #[inline]
+    fn default() -> Self {
+        Self::with_seed(crate::default_hash_seed())
+    }
 }
 impl ExtConnState {
     #[cold]
@@ -442,7 +446,7 @@ pub(crate) struct InactiveLruTable<T> {
 impl<T> Default for InactiveLruTable<T> {
     #[inline]
     fn default() -> Self {
-        Self::with_seed(0)
+        Self::with_seed(crate::default_hash_seed())
     }
 }
 impl<T> InactiveLruTable<T> {
@@ -551,6 +555,7 @@ impl SlowStreamMaps {
 pub(crate) struct StreamRegistry {
     active_mask: u32,
     slow_flags: u8,
+    displaced_count: u8,
     fast_ids: [u64; FAST_STREAMS],
     fast_states: [RequestStreamState; FAST_STREAMS],
     slow: Option<Box<SlowStreamMaps>>,
@@ -560,13 +565,13 @@ pub(crate) struct StreamRegistry {
 impl Default for StreamRegistry {
     #[inline]
     fn default() -> Self {
-        Self::with_seed(0)
+        Self::with_seed(crate::default_hash_seed())
     }
 }
 impl StreamRegistry {
     #[inline]
     pub(crate) fn with_seed(seed: u64) -> Self {
-        Self { active_mask: 0, slow_flags: 0, fast_ids: [0; FAST_STREAMS], fast_states: [EMPTY_REQ_STATE; FAST_STREAMS], slow: None, blocked_unstarted: 0, hash_seed: seed }
+        Self { active_mask: 0, slow_flags: 0, displaced_count: 0, fast_ids: [0; FAST_STREAMS], fast_states: [EMPTY_REQ_STATE; FAST_STREAMS], slow: None, blocked_unstarted: 0, hash_seed: seed }
     }
     #[cold]
     #[inline(never)]
@@ -742,6 +747,16 @@ impl StreamRegistry {
         }
     }
     #[inline(always)]
+    fn clear_fast_slot(&mut self, i: usize, id: u64) {
+        self.active_mask &= !(1u32 << i);
+        if i != Self::slot_idx(id) {
+            self.displaced_count = self.displaced_count.saturating_sub(1);
+            if self.displaced_count == 0 {
+                self.slow_flags &= !SLOW_DISPLACED;
+            }
+        }
+    }
+    #[inline(always)]
     pub(crate) fn insert_new(&mut self, id: u64, state: RequestStreamState) {
         let base = Self::slot_idx(id);
         if let Some(i) = self.find_free_slot(base) {
@@ -749,6 +764,7 @@ impl StreamRegistry {
             self.fast_ids[i] = id;
             self.fast_states[i] = state;
             if i != base {
+                self.displaced_count += 1;
                 self.slow_flags |= SLOW_DISPLACED;
             }
         } else {
@@ -757,7 +773,10 @@ impl StreamRegistry {
         self.mark_meta_active(id);
     }
     #[inline(never)]
-    fn insert_new_overflow_fast(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
+    fn try_insert_new_slow(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
+        if (self.slow_flags & SLOW_BLOCKED) != 0 {
+            return None;
+        }
         if self.active_count() >= max_concurrent || self.has_active(id) {
             return None;
         }
@@ -768,44 +787,24 @@ impl StreamRegistry {
         self.insert_new(id, state);
         Some(Ok(()))
     }
-    #[cold]
-    #[inline(never)]
-    fn try_insert_new_slow(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
-        if (self.slow_flags & SLOW_BLOCKED) != 0 {
-            return None;
-        }
-        if (self.slow_flags & (SLOW_STREAMS | SLOW_DISPLACED)) != 0 {
-            return self.insert_new_overflow_fast(id, max_concurrent, expected_body, max_body);
-        }
-        let (base, bit) = (Self::slot_idx(id), 1u32 << Self::slot_idx(id));
-        if (self.active_mask & bit) != 0 || (max_concurrent < FAST_STREAMS && (self.active_mask.count_ones() as usize) >= max_concurrent) {
-            return None;
-        }
-        let state = match RequestStreamState::new(expected_body, max_body, 0, 0) {
-            Ok(s) => s,
-            Err(e) => return Some(Err(e)),
-        };
-        self.active_mask |= bit;
-        self.fast_ids[base] = id;
-        self.fast_states[base] = state;
-        self.mark_meta_active(id);
-        Some(Ok(()))
-    }
     #[inline(always)]
     pub(crate) fn try_insert_new_fast(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
         if self.slow_flags == 0 {
-            let (base, bit) = (Self::slot_idx(id), 1u32 << Self::slot_idx(id));
-            if (self.active_mask & bit) != 0 || (max_concurrent < FAST_STREAMS && (self.active_mask.count_ones() as usize) >= max_concurrent) {
-                return None;
+            let base = Self::slot_idx(id);
+            let bit = 1u32 << base;
+            if (self.active_mask & bit) == 0 {
+                if max_concurrent < FAST_STREAMS && (self.active_mask.count_ones() as usize) >= max_concurrent {
+                    return None;
+                }
+                let state = match RequestStreamState::new(expected_body, max_body, 0, 0) {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e)),
+                };
+                self.active_mask |= bit;
+                self.fast_ids[base] = id;
+                self.fast_states[base] = state;
+                return Some(Ok(()));
             }
-            let state = match RequestStreamState::new(expected_body, max_body, 0, 0) {
-                Ok(s) => s,
-                Err(e) => return Some(Err(e)),
-            };
-            self.active_mask |= bit;
-            self.fast_ids[base] = id;
-            self.fast_states[base] = state;
-            return Some(Ok(()));
         }
         self.try_insert_new_slow(id, max_concurrent, expected_body, max_body)
     }
@@ -829,6 +828,7 @@ impl StreamRegistry {
             self.fast_ids[i] = id;
             self.fast_states[i] = state;
             if i != base {
+                self.displaced_count += 1;
                 self.slow_flags |= SLOW_DISPLACED;
             }
         } else {
@@ -898,7 +898,6 @@ impl StreamRegistry {
             Err(H3Error::BodyTooLarge)
         }
     }
-    #[cold]
     #[inline(never)]
     fn finish_fast_data_server_slow(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
         if let Some(i) = self.find_slot(id) {
@@ -906,10 +905,7 @@ impl StreamRegistry {
             if (st.flags & (ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED)) != 0 {
                 return None;
             }
-            self.active_mask &= !(1u32 << i);
-            if self.active_mask == 0 {
-                self.slow_flags &= !SLOW_DISPLACED;
-            }
+            self.clear_fast_slot(i, id);
             let res = Self::check_fin_body(st, data_len);
             self.finish_server_meta(id, res.is_err());
             return Some(res);
@@ -949,10 +945,7 @@ impl StreamRegistry {
     #[inline]
     pub(crate) fn remove(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> {
         let removed = if let Some(i) = self.find_slot(id) {
-            self.active_mask &= !(1u32 << i);
-            if self.active_mask == 0 {
-                self.slow_flags &= !SLOW_DISPLACED;
-            }
+            self.clear_fast_slot(i, id);
             Some(self.fast_states[i])
         } else if (self.slow_flags & SLOW_STREAMS) == 0 {
             None

@@ -36,59 +36,20 @@ use marbhttp_header_secure::{
 /// Endpoint role of an [`H3Connection`] (RFC 9114 §3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum H3Role {
-    /// Server endpoint receiving client requests and sending responses (default).
+    #[doc = "Server endpoint receiving client requests and sending responses (default)."]
     #[default]
     Server,
-    /// Client endpoint sending requests and receiving 1xx/final responses.
+    #[doc = "Client endpoint sending requests and receiving 1xx/final responses."]
     Client,
 }
 
 macro_rules! define_builder_struct {
-    (
-        $sdoc:literal,
-        $ndoc:literal,
-        $(#[$meta:meta])*
-        pub struct $name:ident {
-            $($field:ident: $ty:ty = $default:expr, $($setter:ident $(($val:expr))?,)? $doc:literal;)*
-        }
-    ) => {
-        #[doc = $sdoc]
-        #[non_exhaustive]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        $(#[$meta])*
-        pub struct $name {
-            $(
-                #[doc = $doc]
-                pub $field: $ty,
-            )*
-        }
-        impl $name {
-            #[doc = $ndoc]
-            pub const fn new() -> Self {
-                Self {
-                    $($field: $default,)*
-                }
-            }
-            $($(
-                #[doc = $doc]
-                pub const fn $setter(mut self, $field: $ty) -> Self {
-                    self.$field = define_builder_struct!(@val $field $(, $val)?);
-                    self
-                }
-            )?)*
-        }
-        impl Default for $name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
+    ($sdoc:literal, $ndoc:literal, $(#[$meta:meta])* pub struct $name:ident { $($field:ident: $ty:ty = $default:expr, $($setter:ident $(($val:expr))?,)? $doc:literal;)* }) => {
+        #[doc = $sdoc] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] $(#[$meta])* pub struct $name { $(#[doc = $doc] pub $field: $ty,)* }
+        impl $name { #[doc = $ndoc] pub const fn new() -> Self { Self { $($field: $default,)* } } $($(#[doc = $doc] pub const fn $setter(mut self, $field: $ty) -> Self { self.$field = define_builder_struct!(@val $field $(, $val)?); self })?)* }
+        impl Default for $name { fn default() -> Self { Self::new() } }
     };
-    (@val $field:ident) => {
-        $field
-    };
-    (@val $field:ident, $val:expr) => {
-        $val
-    };
+    (@val $field:ident) => { $field }; (@val $field:ident, $val:expr) => { $val };
 }
 
 #[inline(always)]
@@ -109,42 +70,30 @@ const fn clamp_varint_usize(v: usize) -> usize {
 }
 
 define_builder_struct! {
-    "Security-hardened configuration for an [`H3Connection`].",
-    "Creates a fail-closed HTTP/3 configuration with RFC 9114/9204 defaults and DoS guards (`header_security` defaults to `require_authority_or_host = true` per RFC 9114 §4.3.1, matching `marbhttp-h2`'s `H2Config::strict()` whereas `H2Config::new()` leaves it `false`).",
-    #[derive(Hash)]
-    pub struct H3Config {
-        role: H3Role = H3Role::Server, with_role, "Endpoint role (`H3Role::Server` by default, or `H3Role::Client`).";
-        max_field_section_size: usize = 65_536, with_max_field_section_size(clamp_varint_usize(max_field_section_size)), "Maximum decoded HTTP/3 field section size (`SETTINGS_MAX_FIELD_SECTION_SIZE`, default `65_536`, clamped to `MAX_VARINT`).";
-        qpack_max_table_capacity: usize = DEFAULT_QPACK_TABLE_CAPACITY, with_qpack_max_table_capacity(clamp_varint_usize(qpack_max_table_capacity)), "Maximum QPACK dynamic table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`, default `4096`, clamped to `MAX_VARINT`).";
-        qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams(clamp_varint_u64(qpack_blocked_streams)), "Maximum QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`, default `0` for zero-blocking, clamped to `MAX_VARINT`).";
-        enable_connect_protocol: bool = false, with_enable_connect_protocol, "Whether to advertise RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, default `false`).";
-        enable_h3_datagram: bool = false, with_enable_h3_datagram, "Whether to advertise RFC 9297 `SETTINGS_H3_DATAGRAM` (`0x33`, default `false`).";
-        enable_webtransport: bool = false, "Whether to advertise `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`, default `false`).";
-        webtransport_max_sessions: u64 = 0, with_webtransport_max_sessions(clamp_varint_u64(webtransport_max_sessions)), "Maximum concurrent WebTransport sessions (`SETTINGS_WEBTRANSPORT_MAX_SESSIONS` `0xc671706a`, default `0`, or `64` when enabled via [`Self::with_enable_webtransport`], clamped to `MAX_VARINT`).";
-        wt_enabled: bool = false, "Whether to advertise draft-15 `SETTINGS_WT_ENABLED` (`0x2c7cf000`, default `false`).";
-        wt_max_sessions: u64 = 0, with_wt_max_sessions(clamp_varint_u64(wt_max_sessions)), "Maximum concurrent draft-15 WebTransport sessions (`SETTINGS_WT_MAX_SESSIONS` `0x14e9cd29`, default `0`, or `64` when enabled via [`Self::with_wt_enabled`], clamped to `MAX_VARINT`).";
-        wt_initial_max_data: u64 = 0, with_wt_initial_max_data(clamp_varint_u64(wt_initial_max_data)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`, default `0`, clamped to `MAX_VARINT`).";
-        wt_initial_max_streams_uni: u64 = 0, with_wt_initial_max_streams_uni(clamp_varint_u64(wt_initial_max_streams_uni)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`, default `0`, clamped to `MAX_VARINT`).";
+    "Security-hardened configuration for an [`H3Connection`].", "Creates a fail-closed HTTP/3 configuration with RFC 9114/9204 defaults and DoS guards (`header_security` defaults to `require_authority_or_host = true` per RFC 9114 §4.3.1, matching `marbhttp-h2`'s `H2Config::strict()` whereas `H2Config::new()` leaves it `false`).",
+    #[derive(Hash)] pub struct H3Config {
+        role: H3Role = H3Role::Server, with_role, "Endpoint role (`H3Role::Server` by default, or `H3Role::Client`)."; max_field_section_size: usize = 65_536, with_max_field_section_size(clamp_varint_usize(max_field_section_size)), "Maximum decoded HTTP/3 field section size (`SETTINGS_MAX_FIELD_SECTION_SIZE`, default `65_536`, clamped to `MAX_VARINT`).";
+        qpack_max_table_capacity: usize = DEFAULT_QPACK_TABLE_CAPACITY, with_qpack_max_table_capacity(clamp_varint_usize(qpack_max_table_capacity)), "Maximum QPACK dynamic table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`, default `4096`, clamped to `MAX_VARINT`)."; qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams(clamp_varint_u64(qpack_blocked_streams)), "Maximum QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`, default `0` for zero-blocking, clamped to `MAX_VARINT`).";
+        enable_connect_protocol: bool = false, with_enable_connect_protocol, "Whether to advertise RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, default `false`)."; enable_h3_datagram: bool = false, with_enable_h3_datagram, "Whether to advertise RFC 9297 `SETTINGS_H3_DATAGRAM` (`0x33`, default `false`).";
+        enable_webtransport: bool = false, "Whether to advertise `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`, default `false`)."; webtransport_max_sessions: u64 = 0, with_webtransport_max_sessions(clamp_varint_u64(webtransport_max_sessions)), "Maximum concurrent WebTransport sessions (`SETTINGS_WEBTRANSPORT_MAX_SESSIONS` `0xc671706a`, default `0`, or `64` when enabled via [`Self::with_enable_webtransport`], clamped to `MAX_VARINT`).";
+        wt_enabled: bool = false, "Whether to advertise draft-15 `SETTINGS_WT_ENABLED` (`0x2c7cf000`, default `false`)."; wt_max_sessions: u64 = 0, with_wt_max_sessions(clamp_varint_u64(wt_max_sessions)), "Maximum concurrent draft-15 WebTransport sessions (`SETTINGS_WT_MAX_SESSIONS` `0x14e9cd29`, default `0`, or `64` when enabled via [`Self::with_wt_enabled`], clamped to `MAX_VARINT`).";
+        wt_initial_max_data: u64 = 0, with_wt_initial_max_data(clamp_varint_u64(wt_initial_max_data)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`, default `0`, clamped to `MAX_VARINT`)."; wt_initial_max_streams_uni: u64 = 0, with_wt_initial_max_streams_uni(clamp_varint_u64(wt_initial_max_streams_uni)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`, default `0`, clamped to `MAX_VARINT`).";
         wt_initial_max_streams_bidi: u64 = 0, with_wt_initial_max_streams_bidi(clamp_varint_u64(wt_initial_max_streams_bidi)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (`0x2b65`, default `0`, clamped to `MAX_VARINT`).";
-        max_frame_payload_size: usize = 1_048_576, with_max_frame_payload_size(clamp_varint_usize(max_frame_payload_size)), "Maximum accepted single HTTP/3 frame payload length (default `1_048_576`, clamped to `MAX_VARINT`).";
-        max_concurrent_streams: u32 = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
-        max_uni_streams: usize = 16, with_max_uni_streams, "Maximum concurrent tracked non-critical/pending unidirectional streams (default `16`).";
-        zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
-        header_security: SecureConfig = SecureConfig::new().with_require_authority_or_host(true), with_header_security, "`marbhttp-header-secure` validation policy (defaults to RFC 9114 §4.3.1 `require_authority_or_host = true`).";
-        max_body: u64 = 16 * 1024 * 1024, with_max_body, "Maximum allowed request/response body size in bytes across `DATA` frames (default `16 MiB`).";
-        max_control_frames: u32 = 1_000, with_max_control_frames, "Maximum consecutive control, unknown/GREASE, empty non-FIN `DATA`, or `1xx` frames before closing with `ControlFrameLimitExceeded` (default `1_000`).";
-        max_informational_responses: u32 = 8, with_max_informational_responses, "Maximum consecutive `1xx` informational responses permitted per stream before rejecting with `ControlFrameLimitExceeded` (default `8`).";
+        max_frame_payload_size: usize = 1_048_576, with_max_frame_payload_size(clamp_varint_usize(max_frame_payload_size)), "Maximum accepted single HTTP/3 frame payload length (default `1_048_576`, clamped to `MAX_VARINT`)."; max_concurrent_streams: u32 = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
+        max_uni_streams: usize = 16, with_max_uni_streams, "Maximum concurrent tracked non-critical/pending unidirectional streams (default `16`)."; zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
+        header_security: SecureConfig = SecureConfig::new().with_require_authority_or_host(true), with_header_security, "`marbhttp-header-secure` validation policy (defaults to RFC 9114 §4.3.1 `require_authority_or_host = true`)."; max_body: u64 = 16 * 1024 * 1024, with_max_body, "Maximum allowed request/response body size in bytes across `DATA` frames (default `16 MiB`).";
+        max_control_frames: u32 = 1_000, with_max_control_frames, "Maximum consecutive control, unknown/GREASE, empty non-FIN `DATA`, or `1xx` frames before closing with `ControlFrameLimitExceeded` (default `1_000`)."; max_informational_responses: u32 = 8, with_max_informational_responses, "Maximum consecutive `1xx` informational responses permitted per stream before rejecting with `ControlFrameLimitExceeded` (default `8`).";
         max_total_buffered_bytes: usize = 4 * 1024 * 1024, with_max_total_buffered_bytes, "Maximum aggregate bytes buffered across all inbound and outbound bidirectional streams in `H3TransportDriver` (default `4 MiB`).";
         grease: bool = false, with_grease, "Whether to emit an RFC 9114 §7.2.8 GREASE setting and GREASE frame on the local Control stream (default `false`).";
     }
 }
 
 impl H3Config {
-    /// Creates a strict RFC 9114/9204 HTTP/3 configuration disabling `0-RTT` early data (`ZeroRttPolicy::Disabled`).
+    #[doc = "Creates a strict RFC 9114/9204 HTTP/3 configuration disabling `0-RTT` early data (`ZeroRttPolicy::Disabled`)."]
     pub const fn strict() -> Self {
         Self::new().with_zero_rtt_policy(ZeroRttPolicy::Disabled)
     }
-    /// Whether to advertise `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`, default `false`); defaults `webtransport_max_sessions` to `64` if still `0`.
+    #[doc = "Whether to advertise `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`, default `false`); defaults `webtransport_max_sessions` to `64` if still `0`."]
     pub const fn with_enable_webtransport(mut self, enable_webtransport: bool) -> Self {
         self.enable_webtransport = enable_webtransport;
         if enable_webtransport && self.webtransport_max_sessions == 0 {
@@ -152,7 +101,7 @@ impl H3Config {
         }
         self
     }
-    /// Whether to advertise draft-15 `SETTINGS_WT_ENABLED` (`0x2c7cf000`, default `false`); defaults `wt_max_sessions` to `64` if still `0`.
+    #[doc = "Whether to advertise draft-15 `SETTINGS_WT_ENABLED` (`0x2c7cf000`, default `false`); defaults `wt_max_sessions` to `64` if still `0`."]
     pub const fn with_wt_enabled(mut self, wt_enabled: bool) -> Self {
         self.wt_enabled = wt_enabled;
         if wt_enabled && self.wt_max_sessions == 0 {
@@ -163,260 +112,253 @@ impl H3Config {
 }
 
 define_builder_struct! {
-    "Peer-advertised HTTP/3 `SETTINGS` values.",
-    "Creates default peer HTTP/3 `SETTINGS` values (`0` / `None` / `false`).",
-    #[derive(Hash)]
-    pub struct PeerSettings {
-        qpack_max_table_capacity: u64 = 0, with_qpack_max_table_capacity, "Peer `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (`0x01`).";
-        max_field_section_size: Option<u64> = None, with_max_field_section_size, "Peer `SETTINGS_MAX_FIELD_SECTION_SIZE` (`0x06`), if advertised.";
-        qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams, "Peer `SETTINGS_QPACK_BLOCKED_STREAMS` (`0x07`).";
-        enable_connect_protocol: bool = false, with_enable_connect_protocol, "Peer `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, RFC 9220).";
-        h3_datagram: bool = false, with_h3_datagram, "Peer `SETTINGS_H3_DATAGRAM` (`0x33`, RFC 9297).";
-        enable_webtransport: bool = false, with_enable_webtransport, "Peer `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`).";
-        webtransport_max_sessions: u64 = 0, with_webtransport_max_sessions, "Peer `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` (`0xc671706a`).";
-        wt_enabled: bool = false, with_wt_enabled, "Peer draft-15 `SETTINGS_WT_ENABLED` (`0x2c7cf000`).";
-        wt_max_sessions: u64 = 0, with_wt_max_sessions, "Peer draft-15 `SETTINGS_WT_MAX_SESSIONS` (`0x14e9cd29`).";
-        wt_initial_max_data: u64 = 0, with_wt_initial_max_data, "Peer draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`).";
-        wt_initial_max_streams_uni: u64 = 0, with_wt_initial_max_streams_uni, "Peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`).";
+    "Peer-advertised HTTP/3 `SETTINGS` values.", "Creates default peer HTTP/3 `SETTINGS` values (`0` / `None` / `false`).",
+    #[derive(Hash)] pub struct PeerSettings {
+        qpack_max_table_capacity: u64 = 0, with_qpack_max_table_capacity, "Peer `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (`0x01`)."; max_field_section_size: Option<u64> = None, with_max_field_section_size, "Peer `SETTINGS_MAX_FIELD_SECTION_SIZE` (`0x06`), if advertised.";
+        qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams, "Peer `SETTINGS_QPACK_BLOCKED_STREAMS` (`0x07`)."; enable_connect_protocol: bool = false, with_enable_connect_protocol, "Peer `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, RFC 9220).";
+        h3_datagram: bool = false, with_h3_datagram, "Peer `SETTINGS_H3_DATAGRAM` (`0x33`, RFC 9297)."; enable_webtransport: bool = false, with_enable_webtransport, "Peer `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`)."; webtransport_max_sessions: u64 = 0, with_webtransport_max_sessions, "Peer `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` (`0xc671706a`).";
+        wt_enabled: bool = false, with_wt_enabled, "Peer draft-15 `SETTINGS_WT_ENABLED` (`0x2c7cf000`)."; wt_max_sessions: u64 = 0, with_wt_max_sessions, "Peer draft-15 `SETTINGS_WT_MAX_SESSIONS` (`0x14e9cd29`).";
+        wt_initial_max_data: u64 = 0, with_wt_initial_max_data, "Peer draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`)."; wt_initial_max_streams_uni: u64 = 0, with_wt_initial_max_streams_uni, "Peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`).";
         wt_initial_max_streams_bidi: u64 = 0, with_wt_initial_max_streams_bidi, "Peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (`0x2b65`).";
     }
 }
+
 /// Events emitted by [`H3Connection`] frame processing methods.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum H3Event<'a> {
-    /// Initial `SETTINGS` frame on the peer Control stream was validated.
+    #[doc = "Initial `SETTINGS` frame on the peer Control stream was validated."]
     Settings(PeerSettings),
-    /// `GOAWAY` frame received on the peer Control stream.
+    #[doc = "`GOAWAY` frame received on the peer Control stream."]
     GoAway {
-        /// Highest stream ID (or push ID) processed by the peer.
+        #[doc = "Highest stream ID (or push ID) processed by the peer."]
         id: u64,
     },
-    /// `CANCEL_PUSH` frame received on the peer Control stream.
+    #[doc = "`CANCEL_PUSH` frame received on the peer Control stream."]
     CancelPush {
-        /// Cancelled push ID.
+        #[doc = "Cancelled push ID."]
         push_id: u64,
     },
-    /// `MAX_PUSH_ID` frame received on the peer Control stream.
+    #[doc = "`MAX_PUSH_ID` frame received on the peer Control stream."]
     MaxPushId {
-        /// Maximum permitted push ID.
+        #[doc = "Maximum permitted push ID."]
         push_id: u64,
     },
-    /// RFC 9412 `ORIGIN` (`0x0c`) frame received on the server Control stream (iterate with [`crate::H3OriginIter`]).
+    #[doc = "RFC 9412 `ORIGIN` (`0x0c`) frame received on the server Control stream (iterate with [`crate::H3OriginIter`])."]
     Origin {
-        /// Raw 16-bit length-prefixed origin entries.
+        #[doc = "Raw 16-bit length-prefixed origin entries."]
         payload: &'a [u8],
     },
-    /// Validated `PUSH_PROMISE` frame received on a client request stream (spans index into [`H3Connection::header_scratch`]).
+    #[doc = "Validated `PUSH_PROMISE` frame received on a client request stream (spans index into [`H3Connection::header_scratch`])."]
     PushPromise {
-        /// Request stream ID carrying the promise.
+        #[doc = "Request stream ID carrying the promise."]
         stream_id: u64,
-        /// Promised push ID.
+        #[doc = "Promised push ID."]
         push_id: u64,
-        /// Validated promised request head.
+        #[doc = "Validated promised request head."]
         head: H3RequestHead,
     },
-    /// Validated `HEADERS` frame received on a server-initiated push unidirectional stream (spans index into [`H3Connection::header_scratch`]).
+    #[doc = "Validated `HEADERS` frame received on a server-initiated push unidirectional stream (spans index into [`H3Connection::header_scratch`])."]
     PushHeaders {
-        /// Push unidirectional stream ID.
+        #[doc = "Push unidirectional stream ID."]
         stream_id: u64,
-        /// Associated push ID.
+        #[doc = "Associated push ID."]
         push_id: u64,
-        /// Validated response head.
+        #[doc = "Validated response head."]
         head: H3ResponseHead,
-        /// Whether stream carried `FIN`.
+        #[doc = "Whether stream carried `FIN`."]
         fin: bool,
     },
-    /// Validated `DATA` frame payload received on a server-initiated push unidirectional stream.
+    #[doc = "Validated `DATA` frame payload received on a server-initiated push unidirectional stream."]
     PushData {
-        /// Push unidirectional stream ID.
+        #[doc = "Push unidirectional stream ID."]
         stream_id: u64,
-        /// Associated push ID.
+        #[doc = "Associated push ID."]
         push_id: u64,
-        /// Payload slice borrowed from wire buffer.
+        #[doc = "Payload slice borrowed from wire buffer."]
         data: &'a [u8],
-        /// Whether stream carried `FIN`.
+        #[doc = "Whether stream carried `FIN`."]
         fin: bool,
     },
-    /// Validated trailing `HEADERS` block received on a server-initiated push unidirectional stream.
+    #[doc = "Validated trailing `HEADERS` block received on a server-initiated push unidirectional stream."]
     PushTrailers {
-        /// Push unidirectional stream ID.
+        #[doc = "Push unidirectional stream ID."]
         stream_id: u64,
-        /// Associated push ID.
+        #[doc = "Associated push ID."]
         push_id: u64,
     },
-    /// WebTransport unidirectional stream (`0x54`) payload associated with an active session.
+    #[doc = "WebTransport unidirectional stream (`0x54`) payload associated with an active session."]
     WebTransportUniData {
-        /// Unidirectional QUIC stream ID.
+        #[doc = "Unidirectional QUIC stream ID."]
         stream_id: u64,
-        /// Associated WebTransport session ID.
+        #[doc = "Associated WebTransport session ID."]
         session_id: u64,
-        /// Stream payload bytes.
+        #[doc = "Stream payload bytes."]
         data: &'a [u8],
-        /// Whether stream carried `FIN`.
+        #[doc = "Whether stream carried `FIN`."]
         fin: bool,
     },
-    /// WebTransport bidirectional stream (`0x41`) payload associated with an active session.
+    #[doc = "WebTransport bidirectional stream (`0x41`) payload associated with an active session."]
     WebTransportBidiData {
-        /// Bidirectional QUIC stream ID.
+        #[doc = "Bidirectional QUIC stream ID."]
         stream_id: u64,
-        /// Associated WebTransport session ID.
+        #[doc = "Associated WebTransport session ID."]
         session_id: u64,
-        /// Stream payload bytes.
+        #[doc = "Stream payload bytes."]
         data: &'a [u8],
-        /// Whether stream carried `FIN`.
+        #[doc = "Whether stream carried `FIN`."]
         fin: bool,
     },
-    /// RFC 9218 `PRIORITY_UPDATE` frame received on the peer Control stream.
+    #[doc = "RFC 9218 `PRIORITY_UPDATE` frame received on the peer Control stream."]
     PriorityUpdate {
-        /// `true` for push stream (`0x0f0701`), `false` for request stream (`0x0f0700`).
+        #[doc = "`true` for push stream (`0x0f0701`), `false` for request stream (`0x0f0700`)."]
         is_push: bool,
-        /// Prioritized stream or push ID.
+        #[doc = "Prioritized stream or push ID."]
         element_id: u64,
-        /// Structured Fields Priority value.
+        #[doc = "Structured Fields Priority value."]
         priority_field_value: &'a [u8],
     },
-    /// RFC 9297 HTTP/3 Datagram associated with a client-initiated bidirectional stream.
+    #[doc = "RFC 9297 HTTP/3 Datagram associated with a client-initiated bidirectional stream."]
     Datagram {
-        /// Associated bidirectional stream ID (`quarter_stream_id * 4`).
+        #[doc = "Associated bidirectional stream ID (`quarter_stream_id * 4`)."]
         stream_id: u64,
-        /// Datagram payload bytes.
+        #[doc = "Datagram payload bytes."]
         payload: &'a [u8],
     },
-    /// Validated HTTP/3 request head decoded from a `HEADERS` frame (spans index into [`H3Connection::header_scratch`]).
+    #[doc = "Validated HTTP/3 request head decoded from a `HEADERS` frame (spans index into [`H3Connection::header_scratch`])."]
     RequestHeaders {
-        /// QUIC bidirectional stream ID.
+        #[doc = "QUIC bidirectional stream ID."]
         stream_id: u64,
-        /// Validated HTTP/3 request head.
+        #[doc = "Validated HTTP/3 request head."]
         head: H3RequestHead,
-        /// Whether stream carried `FIN`.
+        #[doc = "Whether stream carried `FIN`."]
         fin: bool,
-        /// Encryption level (`ZeroRtt` or `OneRtt`).
+        #[doc = "Encryption level (`ZeroRtt` or `OneRtt`)."]
         level: EncryptionLevel,
     },
-    /// Validated HTTP/3 `1xx` informational response head (client role; spans index into [`H3Connection::header_scratch`]).
+    #[doc = "Validated HTTP/3 `1xx` informational response head (client role; spans index into [`H3Connection::header_scratch`])."]
     InformationalResponse {
-        /// QUIC bidirectional stream ID.
+        #[doc = "QUIC bidirectional stream ID."]
         stream_id: u64,
-        /// Validated HTTP/3 1xx response head.
+        #[doc = "Validated HTTP/3 1xx response head."]
         head: H3ResponseHead,
     },
-    /// Validated final HTTP/3 response head (client role; spans index into [`H3Connection::header_scratch`]).
+    #[doc = "Validated final HTTP/3 response head (client role; spans index into [`H3Connection::header_scratch`])."]
     Response {
-        /// QUIC bidirectional stream ID.
+        #[doc = "QUIC bidirectional stream ID."]
         stream_id: u64,
-        /// Validated HTTP/3 response head.
+        #[doc = "Validated HTTP/3 response head."]
         head: H3ResponseHead,
-        /// Whether stream carried `FIN`.
+        #[doc = "Whether stream carried `FIN`."]
         fin: bool,
     },
-    /// A `HEADERS` or `PUSH_PROMISE` frame was buffered waiting for QPACK encoder stream inserts to advance `insert_count`.
+    #[doc = "A `HEADERS` or `PUSH_PROMISE` frame was buffered waiting for QPACK encoder stream inserts to advance `insert_count`."]
     HeadersBlocked {
-        /// QUIC stream ID (request or push).
+        #[doc = "QUIC stream ID (request or push)."]
         stream_id: u64,
     },
-    /// Validated trailing `HEADERS` block on a bidirectional stream.
+    #[doc = "Validated trailing `HEADERS` block on a bidirectional stream."]
     Trailers {
-        /// QUIC bidirectional stream ID.
+        #[doc = "QUIC bidirectional stream ID."]
         stream_id: u64,
     },
-    /// Validated `DATA` frame payload on a bidirectional stream.
+    #[doc = "Validated `DATA` frame payload on a bidirectional stream."]
     Data {
-        /// QUIC bidirectional stream ID.
+        #[doc = "QUIC bidirectional stream ID."]
         stream_id: u64,
-        /// Payload slice borrowed from wire buffer.
+        #[doc = "Payload slice borrowed from wire buffer."]
         data: &'a [u8],
-        /// Whether stream carried `FIN`.
+        #[doc = "Whether stream carried `FIN`."]
         fin: bool,
     },
-    /// Peer reset a bidirectional stream with an HTTP/3 error code.
+    #[doc = "Peer reset a bidirectional stream with an HTTP/3 error code."]
     StreamReset {
-        /// QUIC bidirectional stream ID.
+        #[doc = "QUIC bidirectional stream ID."]
         stream_id: u64,
-        /// HTTP/3 error code reported by peer.
+        #[doc = "HTTP/3 error code reported by peer."]
         error_code: H3ErrorCode,
     },
-    /// Peer sent `STOP_SENDING` on a bidirectional stream (stopping only our outbound half while keeping the readable half open).
+    #[doc = "Peer sent `STOP_SENDING` on a bidirectional stream (stopping only our outbound half while keeping the readable half open)."]
     StreamStopSending {
-        /// QUIC bidirectional stream ID.
+        #[doc = "QUIC bidirectional stream ID."]
         stream_id: u64,
-        /// HTTP/3 error code reported by peer.
+        #[doc = "HTTP/3 error code reported by peer."]
         error_code: H3ErrorCode,
     },
-    /// RFC 9297 §3.2 HTTP Capsule (`DATAGRAM` or extension capsule) received on an active Extended CONNECT stream.
+    #[doc = "RFC 9297 §3.2 HTTP Capsule (`DATAGRAM` or extension capsule) received on an active Extended CONNECT stream."]
     Capsule {
-        /// Extended CONNECT bidirectional stream ID.
+        #[doc = "Extended CONNECT bidirectional stream ID."]
         stream_id: u64,
-        /// Decoded RFC 9297 HTTP Capsule borrowing its payload slice.
+        #[doc = "Decoded RFC 9297 HTTP Capsule borrowing its payload slice."]
         capsule: Capsule<'a>,
     },
-    /// WebTransport `CLOSE_WEBTRANSPORT_SESSION` (`0x2843`) control capsule received on an active WebTransport session.
+    #[doc = "WebTransport `CLOSE_WEBTRANSPORT_SESSION` (`0x2843`) control capsule received on an active WebTransport session."]
     WebTransportSessionClose {
-        /// WebTransport session stream ID.
+        #[doc = "WebTransport session stream ID."]
         session_id: u64,
-        /// Application error code carried by the close capsule.
+        #[doc = "Application error code carried by the close capsule."]
         error_code: u32,
-        /// UTF-8 error message borrowed from the capsule payload.
+        #[doc = "UTF-8 error message borrowed from the capsule payload."]
         message: &'a [u8],
     },
-    /// WebTransport `DRAIN_WEBTRANSPORT_SESSION` (`0x78ae`) control capsule received on an active WebTransport session.
+    #[doc = "WebTransport `DRAIN_WEBTRANSPORT_SESSION` (`0x78ae`) control capsule received on an active WebTransport session."]
     WebTransportSessionDrain {
-        /// WebTransport session stream ID.
+        #[doc = "WebTransport session stream ID."]
         session_id: u64,
     },
-    /// WebTransport draft-15 `WT_MAX_DATA` (`0x190b4d3d`) capsule received on an active WebTransport session.
+    #[doc = "WebTransport draft-15 `WT_MAX_DATA` (`0x190b4d3d`) capsule received on an active WebTransport session."]
     WebTransportMaxData {
-        /// WebTransport session stream ID.
+        #[doc = "WebTransport session stream ID."]
         session_id: u64,
-        /// Maximum cumulative session data bytes advertised by peer.
+        #[doc = "Maximum cumulative session data bytes advertised by peer."]
         max_data: u64,
     },
-    /// WebTransport draft-15 `WT_MAX_STREAMS` bidi (`0x190b4d3f`) capsule received on an active WebTransport session.
+    #[doc = "WebTransport draft-15 `WT_MAX_STREAMS` bidi (`0x190b4d3f`) capsule received on an active WebTransport session."]
     WebTransportMaxStreamsBidi {
-        /// WebTransport session stream ID.
+        #[doc = "WebTransport session stream ID."]
         session_id: u64,
-        /// Maximum cumulative bidirectional streams advertised by peer.
+        #[doc = "Maximum cumulative bidirectional streams advertised by peer."]
         max_streams: u64,
     },
-    /// WebTransport draft-15 `WT_MAX_STREAMS` uni (`0x190b4d40`) capsule received on an active WebTransport session.
+    #[doc = "WebTransport draft-15 `WT_MAX_STREAMS` uni (`0x190b4d40`) capsule received on an active WebTransport session."]
     WebTransportMaxStreamsUni {
-        /// WebTransport session stream ID.
+        #[doc = "WebTransport session stream ID."]
         session_id: u64,
-        /// Maximum cumulative unidirectional streams advertised by peer.
+        #[doc = "Maximum cumulative unidirectional streams advertised by peer."]
         max_streams: u64,
     },
-    /// WebTransport draft-15 `WT_DATA_BLOCKED` (`0x190b4d41`) capsule received on an active WebTransport session.
+    #[doc = "WebTransport draft-15 `WT_DATA_BLOCKED` (`0x190b4d41`) capsule received on an active WebTransport session."]
     WebTransportDataBlocked {
-        /// WebTransport session stream ID.
+        #[doc = "WebTransport session stream ID."]
         session_id: u64,
-        /// Session data limit reported by peer.
+        #[doc = "Session data limit reported by peer."]
         limit: u64,
     },
-    /// WebTransport draft-15 `WT_STREAMS_BLOCKED` bidi (`0x190b4d43`) capsule received on an active WebTransport session.
+    #[doc = "WebTransport draft-15 `WT_STREAMS_BLOCKED` bidi (`0x190b4d43`) capsule received on an active WebTransport session."]
     WebTransportStreamsBlockedBidi {
-        /// WebTransport session stream ID.
+        #[doc = "WebTransport session stream ID."]
         session_id: u64,
-        /// Bidirectional stream limit reported by peer.
+        #[doc = "Bidirectional stream limit reported by peer."]
         limit: u64,
     },
-    /// WebTransport draft-15 `WT_STREAMS_BLOCKED` uni (`0x190b4d44`) capsule received on an active WebTransport session.
+    #[doc = "WebTransport draft-15 `WT_STREAMS_BLOCKED` uni (`0x190b4d44`) capsule received on an active WebTransport session."]
     WebTransportStreamsBlockedUni {
-        /// WebTransport session stream ID.
+        #[doc = "WebTransport session stream ID."]
         session_id: u64,
-        /// Unidirectional stream limit reported by peer.
+        #[doc = "Unidirectional stream limit reported by peer."]
         limit: u64,
     },
-    /// Unknown / GREASE extension frame ignored per RFC 9114 §7.2.8.
+    #[doc = "Unknown / GREASE extension frame ignored per RFC 9114 §7.2.8."]
     Ignored {
-        /// Raw frame type identifier.
+        #[doc = "Raw frame type identifier."]
         frame_type: u64,
-        /// Stream ID on which the frame arrived.
+        #[doc = "Stream ID on which the frame arrived."]
         stream_id: u64,
     },
 }
 
 impl H3Event<'_> {
-    /// Returns the associated QUIC stream ID for stream-scoped events, or `None` for connection-level events.
+    #[doc = "Returns the associated QUIC stream ID for stream-scoped events, or `None` for connection-level events."]
     #[inline]
     pub const fn stream_id(&self) -> Option<u64> {
         match *self {
@@ -448,7 +390,7 @@ impl H3Event<'_> {
             Self::Settings(_) | Self::GoAway { .. } | Self::CancelPush { .. } | Self::MaxPushId { .. } | Self::Origin { .. } | Self::PriorityUpdate { .. } => None,
         }
     }
-    /// Returns `true` if this event carried stream `FIN` (`END_STREAM`).
+    #[doc = "Returns `true` if this event carried stream `FIN` (`END_STREAM`)."]
     #[inline]
     pub const fn is_fin(&self) -> bool {
         match *self {
@@ -462,7 +404,7 @@ impl H3Event<'_> {
             _ => false,
         }
     }
-    /// Alias for [`Self::is_fin`] matching `marbhttp-h2`'s `end_stream` terminology.
+    #[doc = "Alias for [`Self::is_fin`] matching `marbhttp-h2`'s `end_stream` terminology."]
     #[inline]
     pub const fn is_end_stream(&self) -> bool {
         self.is_fin()
@@ -470,55 +412,19 @@ impl H3Event<'_> {
 }
 
 macro_rules! define_encode_hdr_methods {
-    (
-        $(
-            $doc:literal =>
-            $(@fused $fused:tt)?
-            $(@push $push:tt)?
-            $fn_name:ident / $chk_name:ident($arg:ident: $ty:ty, $is_trl:expr, $iter:expr, $enc_m:ident);
-        )*
-    ) => {
-        $(
-            #[doc = $doc]
-            pub fn $fn_name<S: ByteSink + ?Sized>(
-                &mut self,
-                stream_id: u64,
-                $arg: $ty,
-                out: &mut S,
-                encoder_stream_out: Option<&mut Vec<u8>>,
-            ) -> Result<usize, H3Error> {
-                self.$chk_name(stream_id, $arg, 0, false, out, encoder_stream_out)
-                    .map(|(w, _, _, _)| w)
-            }
-            pub(crate) fn $chk_name<S: ByteSink + ?Sized>(
-                &mut self,
-                stream_id: u64,
-                $arg: $ty,
-                body_len: usize,
-                fin: bool,
-                out: &mut S,
-                encoder_stream_out: Option<&mut Vec<u8>>,
-            ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
-                self.ensure_open()?;
-                define_encode_hdr_methods!(@guard self, stream_id $(, $push)?);
-                let track_prio = !$is_trl && self.config.role == H3Role::Server && (stream_id & 0x03) == 0;
-                define_encode_hdr_methods!(@body self, stream_id, $arg, $is_trl, $iter, $enc_m, body_len, fin, track_prio, out, encoder_stream_out $(, $fused)?)
-            }
-        )*
+    ($($doc:literal => $(@fused $fused:tt)? $(@push $push:tt)? $fn_name:ident / $chk_name:ident($arg:ident: $ty:ty, $is_trl:expr, $iter:expr, $enc_m:ident);)*) => {
+        $(#[doc = $doc] pub fn $fn_name<S: ByteSink + ?Sized>(&mut self, stream_id: u64, $arg: $ty, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> { self.$chk_name(stream_id, $arg, 0, false, out, encoder_stream_out).map(|(w, _, _, _)| w) }
+        pub(crate) fn $chk_name<S: ByteSink + ?Sized>(&mut self, stream_id: u64, $arg: $ty, body_len: usize, fin: bool, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
+            self.ensure_open()?; define_encode_hdr_methods!(@guard self, stream_id $(, $push)?);
+            let track_prio = !$is_trl && self.config.role == H3Role::Server && (stream_id & 0x03) == 0;
+            define_encode_hdr_methods!(@body self, stream_id, $arg, $is_trl, $iter, $enc_m, body_len, fin, track_prio, out, encoder_stream_out $(, $fused)?)
+        })*
     };
-    (@guard $self:ident, $sid:ident) => {
-        bail_if!($sid > MAX_VARINT || ($sid & 0x03) != 0x00, H3Error::IdError);
+    (@guard $self:ident, $sid:ident) => { bail_if!($sid > MAX_VARINT || ($sid & 0x03) != 0x00, H3Error::IdError); };
+    (@guard $self:ident, $sid:ident, push) => { bail_if!($self.config.role != H3Role::Server, H3Error::FrameUnexpected); bail_if!($sid > MAX_VARINT || ($sid & 0x03) != 0x03, H3Error::IdError); };
+    (@body $self:ident, $sid:ident, $arg:ident, $is_trl:expr, $iter:expr, $enc_m:ident, $bl:ident, $fin:ident, $tp:ident, $out:ident, $enc_out:ident) => {
+        { let checked = $self.check_outbound_headers($sid, $is_trl, $tp, $iter)?; $self.finish_outbound_headers($sid, checked, ($is_trl, $bl, $fin), |enc, buf| enc.$enc_m($sid, $arg, buf, $out, $enc_out)) }
     };
-    (@guard $self:ident, $sid:ident, push) => {
-        bail_if!($self.config.role != H3Role::Server, H3Error::FrameUnexpected);
-        bail_if!($sid > MAX_VARINT || ($sid & 0x03) != 0x03, H3Error::IdError);
-    };
-    (@body $self:ident, $sid:ident, $arg:ident, $is_trl:expr, $iter:expr, $enc_m:ident, $bl:ident, $fin:ident, $tp:ident, $out:ident, $enc_out:ident) => {{
-        let checked = $self.check_outbound_headers($sid, $is_trl, $tp, $iter)?;
-        $self.finish_outbound_headers($sid, checked, ($is_trl, $bl, $fin), |enc, buf| {
-            enc.$enc_m($sid, $arg, buf, $out, $enc_out)
-        })
-    }};
     (@body $self:ident, $sid:ident, $arg:ident, $is_trl:expr, $iter:expr, $enc_m:ident, $bl:ident, $fin:ident, $tp:ident, $out:ident, $enc_out:ident, fused) => {
         $self.encode_headers_fused($sid, $arg, ($is_trl, $bl, $fin, $tp), $out, $enc_out)
     };
@@ -565,7 +471,7 @@ struct OutboundChecked<'a> {
     merged_prio: Option<H3Priority>,
 }
 
-/// RFC 9114 HTTP/3 connection engine (server or client) integrating [`QuicLifecycle`], QPACK, `marbhttp-header-secure`, RFC 9218 priorities, and `content-length` / `max_body` enforcement.
+#[doc = "RFC 9114 HTTP/3 connection engine (server or client) integrating [`QuicLifecycle`], QPACK, `marbhttp-header-secure`, RFC 9218 priorities, and `content-length` / `max_body` enforcement."]
 #[derive(Clone, Debug)]
 pub struct H3Connection {
     fast_flags: u8,
@@ -655,268 +561,268 @@ impl H3Connection {
             ext: None,
         }
     }
-    /// Creates a new [`H3Connection`] starting at [`EncryptionLevel::Initial`].
+    #[doc = "Creates a new [`H3Connection`] starting at [`EncryptionLevel::Initial`]."]
     pub fn new(config: H3Config) -> Self {
-        Self::with_lifecycle(config, QuicLifecycle::new(config.zero_rtt_policy), 0)
+        Self::with_lifecycle(config, QuicLifecycle::new(config.zero_rtt_policy), crate::default_hash_seed())
     }
-    /// Creates a new [`H3Connection`] whose QUIC handshake is already confirmed at `1-RTT`.
+    #[doc = "Creates a new [`H3Connection`] whose QUIC handshake is already confirmed at `1-RTT`."]
     #[inline]
     pub fn new_established(config: H3Config) -> Self {
-        Self::with_lifecycle(config, QuicLifecycle::established(config.zero_rtt_policy), 0)
+        Self::with_lifecycle(config, QuicLifecycle::established(config.zero_rtt_policy), crate::default_hash_seed())
     }
-    /// Creates a new [`H3Connection`] with an explicit QPACK hash `seed` starting at [`EncryptionLevel::Initial`].
+    #[doc = "Creates a new [`H3Connection`] with an explicit QPACK hash `seed` starting at [`EncryptionLevel::Initial`]."]
     pub fn with_seed(config: H3Config, seed: u64) -> Self {
         Self::with_lifecycle(config, QuicLifecycle::new(config.zero_rtt_policy), seed)
     }
-    /// Creates a new `1-RTT` established [`H3Connection`] with an explicit QPACK hash `seed`.
+    #[doc = "Creates a new `1-RTT` established [`H3Connection`] with an explicit QPACK hash `seed`."]
     #[inline]
     pub fn with_seed_established(config: H3Config, seed: u64) -> Self {
         Self::with_lifecycle(config, QuicLifecycle::established(config.zero_rtt_policy), seed)
     }
-    /// Creates a new client-role [`H3Connection`] starting at [`EncryptionLevel::Initial`].
+    #[doc = "Creates a new client-role [`H3Connection`] starting at [`EncryptionLevel::Initial`]."]
     pub fn new_client(config: H3Config) -> Self {
         Self::new(config.with_role(H3Role::Client))
     }
-    /// Creates a new client-role [`H3Connection`] already confirmed at `1-RTT`.
+    #[doc = "Creates a new client-role [`H3Connection`] already confirmed at `1-RTT`."]
     #[inline]
     pub fn new_client_established(config: H3Config) -> Self {
         Self::new_established(config.with_role(H3Role::Client))
     }
-    /// Creates a new client-role [`H3Connection`] with an explicit QPACK hash `seed` starting at [`EncryptionLevel::Initial`].
+    #[doc = "Creates a new client-role [`H3Connection`] with an explicit QPACK hash `seed` starting at [`EncryptionLevel::Initial`]."]
     pub fn new_client_with_seed(config: H3Config, seed: u64) -> Self {
         Self::with_seed(config.with_role(H3Role::Client), seed)
     }
-    /// Creates a new client-role `1-RTT` established [`H3Connection`] with an explicit QPACK hash `seed`.
+    #[doc = "Creates a new client-role `1-RTT` established [`H3Connection`] with an explicit QPACK hash `seed`."]
     #[inline]
     pub fn new_client_with_seed_established(config: H3Config, seed: u64) -> Self {
         Self::with_seed_established(config.with_role(H3Role::Client), seed)
     }
-    /// Creates a new [`H3Connection`] with an explicit [`H3Role`] (matching `marbhttp-h2`'s `H2Connection::with_role`).
+    #[doc = "Creates a new [`H3Connection`] with an explicit [`H3Role`] (matching `marbhttp-h2`'s `H2Connection::with_role`)."]
     pub fn with_role(config: H3Config, role: H3Role) -> Self {
         Self::new(config.with_role(role))
     }
-    /// Creates a new `1-RTT` established [`H3Connection`] with an explicit [`H3Role`].
+    #[doc = "Creates a new `1-RTT` established [`H3Connection`] with an explicit [`H3Role`]."]
     #[inline]
     pub fn with_role_established(config: H3Config, role: H3Role) -> Self {
         Self::new_established(config.with_role(role))
     }
 
-    /// Returns the active [`H3Config`].
+    #[doc = "Returns the active [`H3Config`]."]
     #[inline]
     pub const fn config(&self) -> &H3Config {
         &self.config
     }
-    /// Returns the endpoint [`H3Role`] (`Server` or `Client`).
+    #[doc = "Returns the endpoint [`H3Role`] (`Server` or `Client`)."]
     #[inline]
     pub const fn role(&self) -> H3Role {
         self.config.role
     }
-    /// Returns a shared reference to the [`QuicLifecycle`] state machine.
+    #[doc = "Returns a shared reference to the [`QuicLifecycle`] state machine."]
     #[inline]
     pub const fn lifecycle(&self) -> &QuicLifecycle {
         &self.lifecycle
     }
-    /// Returns a shared reference to the [`QpackDecoder`].
+    #[doc = "Returns a shared reference to the [`QpackDecoder`]."]
     #[inline]
     pub const fn qpack(&self) -> &QpackDecoder {
         &self.qpack
     }
-    /// Returns a shared reference to the [`QpackEncoder`].
+    #[doc = "Returns a shared reference to the [`QpackEncoder`]."]
     #[inline]
     pub const fn encoder(&self) -> &QpackEncoder {
         &self.encoder
     }
-    /// Returns peer-advertised [`PeerSettings`].
+    #[doc = "Returns peer-advertised [`PeerSettings`]."]
     #[inline]
     pub const fn peer_settings(&self) -> PeerSettings {
         self.peer_settings
     }
-    /// Alias for [`Self::peer_settings`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_settings`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub const fn remote_settings(&self) -> PeerSettings {
         self.peer_settings
     }
-    /// Returns `true` if the local endpoint advertises RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL`.
+    #[doc = "Returns `true` if the local endpoint advertises RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL`."]
     #[inline]
     pub const fn local_enable_connect_protocol(&self) -> bool {
         self.config.enable_connect_protocol
     }
-    /// Returns `true` if the peer advertised RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`.
+    #[doc = "Returns `true` if the peer advertised RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`."]
     #[inline]
     pub const fn peer_enable_connect_protocol(&self) -> bool {
         self.peer_settings.enable_connect_protocol
     }
-    /// Alias for [`Self::peer_enable_connect_protocol`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_enable_connect_protocol`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub const fn remote_enable_connect_protocol(&self) -> bool {
         self.peer_enable_connect_protocol()
     }
-    /// Returns `true` if the local endpoint advertises RFC 9297 `SETTINGS_H3_DATAGRAM`.
+    #[doc = "Returns `true` if the local endpoint advertises RFC 9297 `SETTINGS_H3_DATAGRAM`."]
     #[inline]
     pub const fn local_h3_datagram(&self) -> bool {
         self.config.enable_h3_datagram
     }
-    /// Returns `true` if the peer advertised RFC 9297 `SETTINGS_H3_DATAGRAM = 1`.
+    #[doc = "Returns `true` if the peer advertised RFC 9297 `SETTINGS_H3_DATAGRAM = 1`."]
     #[inline]
     pub const fn peer_h3_datagram(&self) -> bool {
         self.peer_settings.h3_datagram
     }
-    /// Alias for [`Self::peer_h3_datagram`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_h3_datagram`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub const fn remote_h3_datagram(&self) -> bool {
         self.peer_h3_datagram()
     }
-    /// Returns `true` if RFC 9297 HTTP/3 Datagrams are negotiated by both endpoints.
+    #[doc = "Returns `true` if RFC 9297 HTTP/3 Datagrams are negotiated by both endpoints."]
     #[inline]
     pub const fn h3_datagram_enabled(&self) -> bool {
         self.config.enable_h3_datagram && self.peer_settings.h3_datagram
     }
-    /// Returns `true` if the local endpoint advertises WebTransport (legacy or draft-15).
+    #[doc = "Returns `true` if the local endpoint advertises WebTransport (legacy or draft-15)."]
     #[inline]
     pub const fn local_enable_webtransport(&self) -> bool {
         self.config.enable_webtransport || self.config.webtransport_max_sessions > 0 || self.config.wt_enabled || self.config.wt_max_sessions > 0
     }
-    /// Returns `true` if the peer advertised WebTransport (legacy or draft-15).
+    #[doc = "Returns `true` if the peer advertised WebTransport (legacy or draft-15)."]
     #[inline]
     pub const fn peer_enable_webtransport(&self) -> bool {
         self.peer_settings.enable_webtransport || self.peer_settings.webtransport_max_sessions > 0 || self.peer_settings.wt_enabled || self.peer_settings.wt_max_sessions > 0
     }
-    /// Alias for [`Self::peer_enable_webtransport`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_enable_webtransport`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub const fn remote_enable_webtransport(&self) -> bool {
         self.peer_enable_webtransport()
     }
-    /// Returns the local `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` value.
+    #[doc = "Returns the local `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` value."]
     #[inline]
     pub const fn local_webtransport_max_sessions(&self) -> u64 {
         self.config.webtransport_max_sessions
     }
-    /// Returns the peer `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` value.
+    #[doc = "Returns the peer `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` value."]
     #[inline]
     pub const fn peer_webtransport_max_sessions(&self) -> u64 {
         self.peer_settings.webtransport_max_sessions
     }
-    /// Alias for [`Self::peer_webtransport_max_sessions`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_webtransport_max_sessions`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub const fn remote_webtransport_max_sessions(&self) -> u64 {
         self.peer_webtransport_max_sessions()
     }
-    /// Returns `true` if WebTransport over HTTP/3 is negotiated by both endpoints.
+    #[doc = "Returns `true` if WebTransport over HTTP/3 is negotiated by both endpoints."]
     #[inline]
     pub const fn webtransport_enabled(&self) -> bool {
         self.local_enable_webtransport() && self.peer_enable_webtransport()
     }
-    /// Returns the local draft-15 `SETTINGS_WT_MAX_SESSIONS` value.
+    #[doc = "Returns the local draft-15 `SETTINGS_WT_MAX_SESSIONS` value."]
     #[inline]
     pub const fn local_wt_max_sessions(&self) -> u64 {
         self.config.wt_max_sessions
     }
-    /// Returns the peer draft-15 `SETTINGS_WT_MAX_SESSIONS` value.
+    #[doc = "Returns the peer draft-15 `SETTINGS_WT_MAX_SESSIONS` value."]
     #[inline]
     pub const fn peer_wt_max_sessions(&self) -> u64 {
         self.peer_settings.wt_max_sessions
     }
-    /// Alias for [`Self::peer_wt_max_sessions`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_wt_max_sessions`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub const fn remote_wt_max_sessions(&self) -> u64 {
         self.peer_wt_max_sessions()
     }
-    /// Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` value.
+    #[doc = "Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` value."]
     #[inline]
     pub const fn local_wt_initial_max_data(&self) -> u64 {
         self.config.wt_initial_max_data
     }
-    /// Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` value.
+    #[doc = "Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` value."]
     #[inline]
     pub const fn peer_wt_initial_max_data(&self) -> u64 {
         self.peer_settings.wt_initial_max_data
     }
-    /// Alias for [`Self::peer_wt_initial_max_data`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_wt_initial_max_data`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub const fn remote_wt_initial_max_data(&self) -> u64 {
         self.peer_wt_initial_max_data()
     }
-    /// Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` value.
+    #[doc = "Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` value."]
     #[inline]
     pub const fn local_wt_initial_max_streams_uni(&self) -> u64 {
         self.config.wt_initial_max_streams_uni
     }
-    /// Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` value.
+    #[doc = "Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` value."]
     #[inline]
     pub const fn peer_wt_initial_max_streams_uni(&self) -> u64 {
         self.peer_settings.wt_initial_max_streams_uni
     }
-    /// Alias for [`Self::peer_wt_initial_max_streams_uni`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_wt_initial_max_streams_uni`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub const fn remote_wt_initial_max_streams_uni(&self) -> u64 {
         self.peer_wt_initial_max_streams_uni()
     }
-    /// Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` value.
+    #[doc = "Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` value."]
     #[inline]
     pub const fn local_wt_initial_max_streams_bidi(&self) -> u64 {
         self.config.wt_initial_max_streams_bidi
     }
-    /// Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` value.
+    #[doc = "Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` value."]
     #[inline]
     pub const fn peer_wt_initial_max_streams_bidi(&self) -> u64 {
         self.peer_settings.wt_initial_max_streams_bidi
     }
-    /// Alias for [`Self::peer_wt_initial_max_streams_bidi`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_wt_initial_max_streams_bidi`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub const fn remote_wt_initial_max_streams_bidi(&self) -> u64 {
         self.peer_wt_initial_max_streams_bidi()
     }
-    /// Returns `true` if the peer's initial `SETTINGS` frame has been received.
+    #[doc = "Returns `true` if the peer's initial `SETTINGS` frame has been received."]
     #[inline]
     pub const fn remote_settings_received(&self) -> bool {
         self.remote_settings_received
     }
-    /// Alias for [`Self::remote_settings_received`] matching `marbhttp-h2`'s `H2Connection::peer_settings_received`.
+    #[doc = "Alias for [`Self::remote_settings_received`] matching `marbhttp-h2`'s `H2Connection::peer_settings_received`."]
     #[inline]
     pub const fn peer_settings_received(&self) -> bool {
         self.remote_settings_received
     }
-    /// Returns the registered peer Control stream ID, if opened.
+    #[doc = "Returns the registered peer Control stream ID, if opened."]
     #[inline]
     pub const fn control_stream_id(&self) -> Option<u64> {
         id_opt(self.control_stream_id)
     }
-    /// Returns the registered peer QPACK encoder stream ID, if opened.
+    #[doc = "Returns the registered peer QPACK encoder stream ID, if opened."]
     #[inline]
     pub const fn qpack_encoder_stream_id(&self) -> Option<u64> {
         id_opt(self.qpack_encoder_stream_id)
     }
-    /// Returns the registered peer QPACK decoder stream ID, if opened.
+    #[doc = "Returns the registered peer QPACK decoder stream ID, if opened."]
     #[inline]
     pub const fn qpack_decoder_stream_id(&self) -> Option<u64> {
         id_opt(self.qpack_decoder_stream_id)
     }
-    /// Returns the last `GOAWAY` ID received from the peer, if any.
+    #[doc = "Returns the last `GOAWAY` ID received from the peer, if any."]
     #[inline]
     pub const fn peer_goaway_id(&self) -> Option<u64> {
         id_opt(self.peer_goaway_id)
     }
-    /// Alias for [`Self::peer_goaway_id`] matching `marbhttp-h2` naming.
+    #[doc = "Alias for [`Self::peer_goaway_id`] matching `marbhttp-h2` naming."]
     #[inline]
     pub const fn remote_goaway_id(&self) -> Option<u64> {
         id_opt(self.peer_goaway_id)
     }
-    /// Returns the last `GOAWAY` ID sent by this endpoint, if any.
+    #[doc = "Returns the last `GOAWAY` ID sent by this endpoint, if any."]
     #[inline]
     pub const fn local_goaway_id(&self) -> Option<u64> {
         id_opt(self.local_goaway_id)
     }
-    /// Returns `true` if the underlying QUIC connection is closed.
+    #[doc = "Returns `true` if the underlying QUIC connection is closed."]
     #[inline]
     pub const fn is_closed(&self) -> bool {
         self.lifecycle.is_closed()
     }
-    /// Returns the highest client-initiated bidirectional stream ID accepted so far, if any.
+    #[doc = "Returns the highest client-initiated bidirectional stream ID accepted so far, if any."]
     #[inline]
     pub const fn max_received_stream_id(&self) -> Option<u64> {
         self.max_received_stream_id_plus1.checked_sub(1)
     }
-    /// Computes the RFC 9114 §5.2 Phase-2 `GOAWAY` stream ID (`0` if no requests received, else `max_received_stream_id + 4`).
+    #[doc = "Computes the RFC 9114 §5.2 Phase-2 `GOAWAY` stream ID (`0` if no requests received, else `max_received_stream_id + 4`)."]
     #[inline]
     pub const fn next_goaway_stream_id(&self) -> u64 {
         match self.max_received_stream_id_plus1 {
@@ -925,23 +831,22 @@ impl H3Connection {
             n => n + 3,
         }
     }
-    /// Returns the reusable [`QpackScratch`] containing the most recently decoded header block.
+    #[doc = "Returns the reusable [`QpackScratch`] containing the most recently decoded header block."]
     #[inline]
     pub const fn header_scratch(&self) -> &QpackScratch {
         &self.scratch
     }
-
-    /// Returns remembered 0-RTT [`PeerSettings`], if restored via [`Self::restore_zero_rtt_settings`].
+    #[doc = "Returns remembered 0-RTT [`PeerSettings`], if restored via [`Self::restore_zero_rtt_settings`]."]
     #[inline]
     pub fn zero_rtt_peer_settings(&self) -> Option<PeerSettings> {
         self.ext.as_deref().and_then(|e| e.zero_rtt_peer_settings)
     }
-    /// Returns the number of currently active bidirectional request streams.
+    #[doc = "Returns the number of currently active bidirectional request streams."]
     #[inline]
     pub fn active_stream_count(&self) -> usize {
         self.streams.active_count()
     }
-    /// Returns `true` after a final graceful `GOAWAY` has been sent and all active bidirectional, push, and WebTransport streams/sessions have drained (matching `marbhttp-h2`'s `H2Connection::is_drained`).
+    #[doc = "Returns `true` after a final graceful `GOAWAY` has been sent and all active bidirectional, push, and WebTransport streams/sessions have drained (matching `marbhttp-h2`'s `H2Connection::is_drained`)."]
     #[inline]
     pub fn is_drained(&self) -> bool {
         self.local_goaway_id != NO_ID
@@ -959,117 +864,116 @@ impl H3Connection {
                     && e.wt_bidi_streams.is_empty()
             })
     }
-    /// Returns the highest server push ID received via `PUSH_PROMISE` or push stream binding so far, if any.
+    #[doc = "Returns the highest server push ID received via `PUSH_PROMISE` or push stream binding so far, if any."]
     #[inline]
     pub fn max_received_push_id(&self) -> Option<u64> {
         self.ext.as_deref().and_then(|e| e.max_received_push_id_plus1.checked_sub(1))
     }
-    /// Computes the RFC 9114 §5.2 Phase-2 client `GOAWAY` push ID (`0` if no pushes received, else `max_received_push_id + 1`, clamped to `MAX_VARINT`).
+    #[doc = "Computes the RFC 9114 §5.2 Phase-2 client `GOAWAY` push ID (`0` if no pushes received, else `max_received_push_id + 1`, clamped to `MAX_VARINT`)."]
     #[inline]
     pub fn next_goaway_push_id(&self) -> u64 {
         self.ext.as_deref().map_or(0, |e| e.max_received_push_id_plus1.min(MAX_VARINT))
     }
-    /// Returns `true` if `session_id` is currently an active WebTransport session marked as draining.
+    #[doc = "Returns `true` if `session_id` is currently an active WebTransport session marked as draining."]
     #[inline]
     pub fn is_webtransport_session_draining(&self, session_id: u64) -> bool {
         self.ext.as_deref().is_some_and(|e| e.wt_draining_sessions.contains(session_id))
     }
-    /// Returns the O(1) draft-15 [`WtFlowControlState`] for an active WebTransport `session_id`, if tracked.
+    #[doc = "Returns the O(1) draft-15 [`WtFlowControlState`] for an active WebTransport `session_id`, if tracked."]
     #[inline]
     pub fn webtransport_flow_control(&self, session_id: u64) -> Option<WtFlowControlState> {
         self.ext.as_deref().and_then(|e| e.wt_flow_control.get(session_id).copied())
     }
-    /// Returns `true` if `stream_id` is currently tracked as an active bidirectional stream.
+    #[doc = "Returns `true` if `stream_id` is currently tracked as an active bidirectional stream."]
     #[inline]
     pub fn has_active_stream(&self, stream_id: u64) -> bool {
         self.streams.has_active(stream_id)
     }
-    /// Returns `true` if `stream_id` currently has a QPACK-blocked header block.
+    #[doc = "Returns `true` if `stream_id` currently has a QPACK-blocked header block."]
     #[inline]
     pub fn is_stream_blocked(&self, stream_id: u64) -> bool {
         self.qpack.is_stream_blocked(stream_id)
     }
-    /// Returns the effective RFC 9218 [`H3Priority`] for `stream_id` (defaulting to [`H3Priority::DEFAULT`]).
+    #[doc = "Returns the effective RFC 9218 [`H3Priority`] for `stream_id` (defaulting to [`H3Priority::DEFAULT`])."]
     #[inline]
     pub fn stream_priority(&self, stream_id: u64) -> H3Priority {
         self.streams.stream_priority(stream_id)
     }
-    /// Returns the effective RFC 9218 [`H3Priority`] for server push `push_id` (defaulting to [`H3Priority::DEFAULT`]).
+    #[doc = "Returns the effective RFC 9218 [`H3Priority`] for server push `push_id` (defaulting to [`H3Priority::DEFAULT`])."]
     #[inline]
     pub fn push_priority(&self, push_id: u64) -> H3Priority {
         self.ext.as_deref().map_or(H3Priority::DEFAULT, |e| e.push_priorities.get_or(push_id, H3Priority::DEFAULT))
     }
-    /// Returns the peer-advertised `MAX_PUSH_ID`, if received.
+    #[doc = "Returns the peer-advertised `MAX_PUSH_ID`, if received."]
     #[inline]
     pub fn peer_max_push_id(&self) -> Option<u64> {
         self.ext.as_deref().and_then(|e| e.peer_max_push_id)
     }
-    /// Alias for [`Self::peer_max_push_id`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_max_push_id`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub fn remote_max_push_id(&self) -> Option<u64> {
         self.peer_max_push_id()
     }
-    /// Returns the locally sent `MAX_PUSH_ID`, if any.
+    #[doc = "Returns the locally sent `MAX_PUSH_ID`, if any."]
     #[inline]
     pub fn local_max_push_id(&self) -> Option<u64> {
         self.ext.as_deref().and_then(|e| e.local_max_push_id)
     }
-    /// Returns `true` if `session_id` is currently an active WebTransport session.
+    #[doc = "Returns `true` if `session_id` is currently an active WebTransport session."]
     #[inline]
     pub fn is_webtransport_session(&self, session_id: u64) -> bool {
         self.ext.as_deref().is_some_and(|e| e.wt_sessions.contains(session_id))
     }
-    /// Returns the number of currently active WebTransport sessions.
+    #[doc = "Returns the number of currently active WebTransport sessions."]
     #[inline]
     pub fn active_webtransport_session_count(&self) -> usize {
         self.ext.as_deref().map_or(0, |e| e.wt_sessions.len())
     }
-    /// Returns the aggregate partial capsule bytes currently buffered across all Extended CONNECT and WebTransport streams.
+    #[doc = "Returns the aggregate partial capsule bytes currently buffered across all Extended CONNECT and WebTransport streams."]
     #[inline]
     pub fn capsule_buffered_bytes(&self) -> usize {
         self.ext.as_deref().map_or(0, |e| e.capsule_buffered_bytes)
     }
-    /// Returns the bound WebTransport session ID for unidirectional `stream_id`, if any.
+    #[doc = "Returns the bound WebTransport session ID for unidirectional `stream_id`, if any."]
     #[inline]
     pub fn webtransport_uni_session(&self, stream_id: u64) -> Option<u64> {
         self.ext.as_deref().and_then(|e| e.wt_uni_streams.get(stream_id).copied().filter(|&s| e.wt_sessions.contains(s)))
     }
-    /// Returns the bound WebTransport session ID for bidirectional `stream_id`, if any.
+    #[doc = "Returns the bound WebTransport session ID for bidirectional `stream_id`, if any."]
     #[inline]
     pub fn webtransport_bidi_session(&self, stream_id: u64) -> Option<u64> {
         self.ext.as_deref().and_then(|e| e.wt_bidi_streams.get(stream_id).map(|&v| v & MAX_VARINT).filter(|&s| e.wt_sessions.contains(s)))
     }
-    /// Returns the bound push ID for unidirectional push `stream_id`, if any.
+    #[doc = "Returns the bound push ID for unidirectional push `stream_id`, if any."]
     #[inline]
     pub fn push_stream_id(&self, stream_id: u64) -> Option<u64> {
         self.ext.as_deref().and_then(|e| e.push_streams.get(stream_id).map(|s| s.push_id))
     }
-    /// Returns the total number of out-of-order push IDs currently retained across promised, cancelled, and opened push-ID sets.
+    #[doc = "Returns the total number of out-of-order push IDs currently retained across promised, cancelled, and opened push-ID sets."]
     #[inline]
     pub fn tracked_push_id_count(&self) -> usize {
         self.ext.as_deref().map_or(0, |e| e.promised_pushes.len() + e.cancelled_pushes.len() + e.opened_push_ids.len())
     }
-    /// Returns the configured custom outbound HTTP/3 `SETTINGS` parameters.
+    #[doc = "Returns the configured custom outbound HTTP/3 `SETTINGS` parameters."]
     #[inline]
     pub fn custom_settings(&self) -> &[H3Setting] {
         self.ext.as_deref().map_or(&[], |e| &e.custom_settings)
     }
-    /// Returns unknown/raw `SETTINGS` parameters received from the peer (bounded to 64 entries).
+    #[doc = "Returns unknown/raw `SETTINGS` parameters received from the peer (bounded to 64 entries)."]
     #[inline]
     pub fn peer_unknown_settings(&self) -> &[H3Setting] {
         self.ext.as_deref().map_or(&[], |e| &e.unknown_peer_settings)
     }
-    /// Alias for [`Self::peer_unknown_settings`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_unknown_settings`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub fn remote_unknown_settings(&self) -> &[H3Setting] {
         self.peer_unknown_settings()
     }
-
     #[inline(always)]
     pub(crate) const fn has_ext(&self) -> bool {
         (self.fast_flags & FAST_HAS_EXT) != 0
     }
-    /// Returns `true` if `stream_id` is currently an active Extended CONNECT stream (including WebTransport sessions).
+    #[doc = "Returns `true` if `stream_id` is currently an active Extended CONNECT stream (including WebTransport sessions)."]
     #[inline]
     pub fn is_extended_connect_stream(&self, stream_id: u64) -> bool {
         (self.fast_flags & FAST_HAS_EXT_CONNECT) != 0 && (self.is_webtransport_session(stream_id) || self.streams.get(stream_id).is_some_and(RequestStreamState::is_ext_connect))
@@ -1184,7 +1088,7 @@ impl H3Connection {
             }
         }
     }
-    /// Adds a custom outbound HTTP/3 `SETTINGS` parameter (bounded to 16 entries, rejecting reserved/known/duplicate IDs).
+    #[doc = "Adds a custom outbound HTTP/3 `SETTINGS` parameter (bounded to 16 entries, rejecting reserved/known/duplicate IDs)."]
     pub fn add_custom_setting(&mut self, id: u64, value: u64) -> Result<(), H3Error> {
         bail_if!(id > MAX_VARINT || value > MAX_VARINT, H3Error::VarIntOverflow);
         let sid = H3SettingId::from_u64(id)?;
@@ -1194,7 +1098,7 @@ impl H3Connection {
         cs.push(H3Setting { id: sid, value });
         Ok(())
     }
-    /// Looks up any known or unknown peer `SETTINGS` parameter value by raw wire identifier.
+    #[doc = "Looks up any known or unknown peer `SETTINGS` parameter value by raw wire identifier."]
     #[inline]
     pub fn peer_setting(&self, id: u64) -> Option<u64> {
         if !self.remote_settings_received {
@@ -1216,12 +1120,12 @@ impl H3Connection {
             H3SettingId::Unknown(raw) => self.peer_unknown_settings().iter().find(|s| s.id.as_u64() == raw).map(|s| s.value),
         }
     }
-    /// Alias for [`Self::peer_setting`] matching `marbhttp-h2`'s `remote_*` naming.
+    #[doc = "Alias for [`Self::peer_setting`] matching `marbhttp-h2`'s `remote_*` naming."]
     #[inline]
     pub fn remote_setting(&self, id: u64) -> Option<u64> {
         self.peer_setting(id)
     }
-    /// Notifies the connection that a peer unidirectional stream was closed or reset, returning [`H3Error::ClosedCriticalStream`] for critical streams.
+    #[doc = "Notifies the connection that a peer unidirectional stream was closed or reset, returning [`H3Error::ClosedCriticalStream`] for critical streams."]
     #[inline]
     pub fn close_uni_stream(&self, stream_id: u64) -> Result<(), H3Error> {
         bail_if!(stream_id > MAX_VARINT, H3Error::IdError);
@@ -1257,17 +1161,17 @@ impl H3Connection {
     pub(crate) fn decoder_stream_out_slice(&self) -> &[u8] {
         &self.decoder_stream_out
     }
-    /// Returns a mutable reference to the [`QuicLifecycle`] state machine.
+    #[doc = "Returns a mutable reference to the [`QuicLifecycle`] state machine."]
     #[inline]
     pub fn lifecycle_mut(&mut self) -> &mut QuicLifecycle {
         &mut self.lifecycle
     }
-    /// Returns a mutable reference to the [`QpackEncoder`].
+    #[doc = "Returns a mutable reference to the [`QpackEncoder`]."]
     #[inline]
     pub fn encoder_mut(&mut self) -> &mut QpackEncoder {
         &mut self.encoder
     }
-    /// Registers the originating [`RequestMethod`] for client-role response framing (e.g. `HEAD` or `CONNECT`).
+    #[doc = "Registers the originating [`RequestMethod`] for client-role response framing (e.g. `HEAD` or `CONNECT`)."]
     #[inline]
     pub fn register_request_method(&mut self, stream_id: u64, method: RequestMethod) {
         if stream_id > MAX_VARINT {
@@ -1276,7 +1180,7 @@ impl H3Connection {
         let cap = self.metadata_cap();
         self.streams.register_request_method(stream_id, method, cap);
     }
-    /// Emits an RFC 9204 §4.4.3 `InsertCountIncrement` instruction into the outgoing QPACK decoder stream buffer if unacknowledged inserts exist.
+    #[doc = "Emits an RFC 9204 §4.4.3 `InsertCountIncrement` instruction into the outgoing QPACK decoder stream buffer if unacknowledged inserts exist."]
     #[inline]
     pub fn emit_qpack_insert_count_increment(&mut self) -> u64 {
         let (ic, ack) = (self.qpack.dynamic_table().insert_count(), self.qpack.acknowledged_insert_count());
@@ -1293,7 +1197,7 @@ impl H3Connection {
             0
         }
     }
-    /// Returns queued outgoing QPACK decoder stream instruction bytes (e.g. `SectionAck`).
+    #[doc = "Returns queued outgoing QPACK decoder stream instruction bytes (e.g. `SectionAck`)."]
     #[inline]
     pub fn take_decoder_stream_bytes(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.decoder_stream_out)
@@ -1306,19 +1210,19 @@ impl H3Connection {
             self.decoder_stream_out.drain(..n);
         }
     }
-    /// Feeds QPACK encoder stream bytes (`0x02`) into the internal [`QpackDecoder`].
+    #[doc = "Feeds QPACK encoder stream bytes (`0x02`) into the internal [`QpackDecoder`]."]
     #[inline]
     pub fn feed_qpack_encoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         self.qpack.feed_encoder_stream(buf)
     }
-    /// Feeds QPACK decoder stream bytes (`0x03`), enforcing RFC 9204 §4.4 semantic checks and updating [`QpackEncoder`] KRC and references.
+    #[doc = "Feeds QPACK decoder stream bytes (`0x03`), enforcing RFC 9204 §4.4 semantic checks and updating [`QpackEncoder`] KRC and references."]
     #[inline]
     pub fn feed_qpack_decoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         self.encoder.feed_decoder_stream(buf)
     }
-    /// Signals stream `FIN` on a bidirectional stream without an accompanying frame payload.
+    #[doc = "Signals stream `FIN` on a bidirectional stream without an accompanying frame payload."]
     #[inline]
     pub fn finish_request_stream(&mut self, stream_id: u64) -> Result<(), H3Error> {
         self.ensure_open()?;
@@ -1337,13 +1241,13 @@ impl H3Connection {
         }
         Ok(())
     }
-    /// Processes a peer stream reset (`RESET_STREAM`), releasing state and returning [`H3Event::StreamReset`].
+    #[doc = "Processes a peer stream reset (`RESET_STREAM`), releasing state and returning [`H3Event::StreamReset`]."]
     #[inline]
     pub fn on_stream_reset(&mut self, stream_id: u64, error_code: H3ErrorCode) -> H3Event<'static> {
         self.reset_request_stream(stream_id);
         H3Event::StreamReset { stream_id, error_code }
     }
-    /// Processes a peer `STOP_SENDING` on a bidirectional stream without tearing down the readable half (or closing the WebTransport session if `stream_id` is a session stream), returning [`H3Event::StreamStopSending`].
+    #[doc = "Processes a peer `STOP_SENDING` on a bidirectional stream without tearing down the readable half (or closing the WebTransport session if `stream_id` is a session stream), returning [`H3Event::StreamStopSending`]."]
     #[inline]
     pub fn on_stream_stop_sending(&mut self, stream_id: u64, error_code: H3ErrorCode) -> H3Event<'static> {
         if self.is_webtransport_session(stream_id) {
@@ -1352,7 +1256,7 @@ impl H3Connection {
         self.mark_wt_bidi_fin(stream_id, true);
         H3Event::StreamStopSending { stream_id, error_code }
     }
-    /// Releases state for a reset or aborted bidirectional stream, emitting QPACK `StreamCancellation` if blocked.
+    #[doc = "Releases state for a reset or aborted bidirectional stream, emitting QPACK `StreamCancellation` if blocked."]
     #[inline]
     pub fn reset_request_stream(&mut self, stream_id: u64) {
         let cap = self.max_decoder_buf();
@@ -1361,7 +1265,7 @@ impl H3Connection {
             self.cleanup_ext_stream_cold(stream_id);
         }
     }
-    /// Sets or overrides the RFC 9218 [`H3Priority`] for `stream_id` in O(1), bounded by `metadata_cap()`.
+    #[doc = "Sets or overrides the RFC 9218 [`H3Priority`] for `stream_id` in O(1), bounded by `metadata_cap()`."]
     #[inline]
     pub fn set_stream_priority(&mut self, stream_id: u64, priority: H3Priority) {
         if stream_id > MAX_VARINT {
@@ -1370,12 +1274,12 @@ impl H3Connection {
         let cap = self.metadata_cap();
         self.streams.record_priority(stream_id, priority, true, cap, self.qpack.is_stream_blocked(stream_id));
     }
-    /// Releases stored RFC 9218 [`H3Priority`] metadata for `stream_id`.
+    #[doc = "Releases stored RFC 9218 [`H3Priority`] metadata for `stream_id`."]
     #[inline]
     pub fn clear_stream_priority(&mut self, stream_id: u64) {
         self.streams.clear_priority(stream_id);
     }
-    /// Sets or overrides the RFC 9218 [`H3Priority`] for push `push_id` in bounded connection state.
+    #[doc = "Sets or overrides the RFC 9218 [`H3Priority`] for push `push_id` in bounded connection state."]
     #[inline]
     pub fn set_push_priority(&mut self, push_id: u64, priority: H3Priority) {
         if push_id > MAX_VARINT {
@@ -1384,19 +1288,19 @@ impl H3Connection {
         let cap = self.metadata_cap();
         self.ext_mut().push_priorities.record(push_id, priority, true, false, cap);
     }
-    /// Releases stored RFC 9218 [`H3Priority`] metadata for push `push_id`.
+    #[doc = "Releases stored RFC 9218 [`H3Priority`] metadata for push `push_id`."]
     #[inline]
     pub fn clear_push_priority(&mut self, push_id: u64) {
         if let Some(ext) = self.ext.as_deref_mut() {
             ext.push_priorities.remove(push_id);
         }
     }
-    /// Drains the next QPACK-unblocked stream header block (if any), validating it and returning its [`H3Event`].
+    #[doc = "Drains the next QPACK-unblocked stream header block (if any), validating it and returning its [`H3Event`]."]
     #[inline]
     pub fn poll_unblocked(&mut self) -> Option<Result<H3Event<'static>, H3Error>> {
         self.poll_unblocked_with_stream().map(|(_, res)| res)
     }
-    /// Encodes `payload` into one or more bounded `DATA` frames (auto-chunked to `max_frame_payload_size`) into any [`ByteSink`].
+    #[doc = "Encodes `payload` into one or more bounded `DATA` frames (auto-chunked to `max_frame_payload_size`) into any [`ByteSink`]."]
     #[inline]
     pub fn encode_data<S: ByteSink + ?Sized>(&self, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
         self.ensure_open()?;
@@ -1412,17 +1316,17 @@ impl H3Connection {
             Ok(())
         })
     }
-    /// Alias for [`Self::encode_data`] matching `marbhttp-h2`'s `send_data` naming.
+    #[doc = "Alias for [`Self::encode_data`] matching `marbhttp-h2`'s `send_data` naming."]
     #[inline]
     pub fn send_data<S: ByteSink + ?Sized>(&self, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
         self.encode_data(payload, out)
     }
-    /// Alias for [`Self::encode_priority_update`] matching `marbhttp-h2`'s `send_priority_update` naming.
+    #[doc = "Alias for [`Self::encode_priority_update`] matching `marbhttp-h2`'s `send_priority_update` naming."]
     #[inline]
     pub fn send_priority_update<S: ByteSink + ?Sized>(&self, is_push: bool, element_id: u64, priority_field_value: &[u8], out: &mut S) -> Result<usize, H3Error> {
         self.encode_priority_update(is_push, element_id, priority_field_value, out)
     }
-    /// Encodes an RFC 9218 `PRIORITY_UPDATE` frame for a request or push stream into any [`ByteSink`] (client role only).
+    #[doc = "Encodes an RFC 9218 `PRIORITY_UPDATE` frame for a request or push stream into any [`ByteSink`] (client role only)."]
     #[inline]
     pub fn encode_priority_update<S: ByteSink + ?Sized>(&self, is_push: bool, element_id: u64, priority_field_value: &[u8], out: &mut S) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
@@ -1430,14 +1334,14 @@ impl H3Connection {
         bail_if!(!is_push && (element_id & 0x03) != 0, H3Error::IdError);
         encode_h3_frame(&if is_push { H3Frame::PriorityUpdatePush { element_id, priority_field_value } } else { H3Frame::PriorityUpdateRequest { element_id, priority_field_value } }, out)
     }
-    /// Encodes an RFC 9412 `ORIGIN` (`0x0c`) frame advertising `origins` into any [`ByteSink`] (server role only).
+    #[doc = "Encodes an RFC 9412 `ORIGIN` (`0x0c`) frame advertising `origins` into any [`ByteSink`] (server role only)."]
     #[inline]
     pub fn encode_origin<S: ByteSink + ?Sized>(&self, origins: &[&[u8]], out: &mut S) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Server, H3Error::FrameUnexpected);
         encode_h3_origin(origins, out)
     }
-    /// Alias for [`Self::encode_origin`] matching `marbhttp-h2`'s `H2Connection::send_origin`.
+    #[doc = "Alias for [`Self::encode_origin`] matching `marbhttp-h2`'s `H2Connection::send_origin`."]
     #[inline]
     pub fn send_origin<S: ByteSink + ?Sized>(&self, origins: &[&[u8]], out: &mut S) -> Result<usize, H3Error> {
         self.encode_origin(origins, out)
@@ -1449,7 +1353,7 @@ impl H3Connection {
         self.encoder.set_max_table_capacity(peer_cap.min(self.config.qpack_max_table_capacity), None);
         self.encoder.set_peer_max_table_capacity(peer_cap);
     }
-    /// Restores remembered 0-RTT [`PeerSettings`] prior to receiving the peer's 1-RTT `SETTINGS` frame per RFC 9114 §7.2.4.2.
+    #[doc = "Restores remembered 0-RTT [`PeerSettings`] prior to receiving the peer's 1-RTT `SETTINGS` frame per RFC 9114 §7.2.4.2."]
     pub fn restore_zero_rtt_settings(&mut self, remembered: PeerSettings) -> Result<(), H3Error> {
         self.ensure_open()?;
         bail_if!(self.remote_settings_received, H3Error::SettingsError);
@@ -1457,14 +1361,14 @@ impl H3Connection {
         self.apply_peer_settings(remembered);
         Ok(())
     }
-    /// Decodes an incoming RFC 9297 HTTP/3 Datagram, returning [`H3Event::Datagram`].
+    #[doc = "Decodes an incoming RFC 9297 HTTP/3 Datagram, returning [`H3Event::Datagram`]."]
     pub fn feed_datagram<'a>(&self, buf: &'a [u8]) -> Result<H3Event<'a>, H3Error> {
         self.ensure_app_data()?;
         bail_if!(!self.config.enable_h3_datagram || (self.remote_settings_received && !self.peer_settings.h3_datagram), H3Error::SettingsError);
         let (stream_id, payload) = decode_h3_datagram(buf)?;
         Ok(H3Event::Datagram { stream_id, payload })
     }
-    /// Records and encodes a graceful `GOAWAY` frame for the local Control stream, enforcing monotonic non-increasing IDs.
+    #[doc = "Records and encodes a graceful `GOAWAY` frame for the local Control stream, enforcing monotonic non-increasing IDs."]
     pub fn encode_goaway<S: ByteSink + ?Sized>(&mut self, id: u64, out: &mut S) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!((self.config.role == H3Role::Server && (id & 0x03) != 0) || (self.local_goaway_id != NO_ID && id > self.local_goaway_id), H3Error::IdError);
@@ -1473,62 +1377,45 @@ impl H3Connection {
         self.fast_flags |= FAST_HAS_GOAWAY;
         Ok(written)
     }
-    /// Encodes RFC 9114 §5.2 Phase-1 graceful `GOAWAY` (`MAX_CLIENT_BIDI_STREAM_ID` on server, `MAX_VARINT` on client).
+    #[doc = "Encodes RFC 9114 §5.2 Phase-1 graceful `GOAWAY` (`MAX_CLIENT_BIDI_STREAM_ID` on server, `MAX_VARINT` on client)."]
     pub fn encode_graceful_goaway_initial<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, H3Error> {
         self.encode_goaway(if self.config.role == H3Role::Server { MAX_CLIENT_BIDI_STREAM_ID } else { MAX_VARINT }, out)
     }
-    /// Encodes RFC 9114 §5.2 Phase-2 graceful `GOAWAY` (`next_goaway_stream_id()` on server, `next_goaway_push_id()` on client).
+    #[doc = "Encodes RFC 9114 §5.2 Phase-2 graceful `GOAWAY` (`next_goaway_stream_id()` on server, `next_goaway_push_id()` on client)."]
     pub fn encode_graceful_goaway_final<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, H3Error> {
         self.encode_goaway(if self.config.role == H3Role::Server { self.next_goaway_stream_id() } else { self.next_goaway_push_id() }, out)
     }
-    /// Alias for [`Self::encode_goaway`] matching `marbhttp-h2`'s `send_goaway` naming.
+    #[doc = "Alias for [`Self::encode_goaway`] matching `marbhttp-h2`'s `send_goaway` naming."]
     #[inline]
     pub fn send_goaway<S: ByteSink + ?Sized>(&mut self, id: u64, out: &mut S) -> Result<usize, H3Error> {
         self.encode_goaway(id, out)
     }
-    /// Alias for [`Self::encode_graceful_goaway_initial`] matching `marbhttp-h2`'s `begin_graceful_shutdown`.
+    #[doc = "Alias for [`Self::encode_graceful_goaway_initial`] matching `marbhttp-h2`'s `begin_graceful_shutdown`."]
     #[inline]
     pub fn begin_graceful_shutdown<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, H3Error> {
         self.encode_graceful_goaway_initial(out)
     }
-    /// Alias for [`Self::encode_graceful_goaway_final`] matching `marbhttp-h2`'s `finish_graceful_shutdown`.
+    #[doc = "Alias for [`Self::encode_graceful_goaway_final`] matching `marbhttp-h2`'s `finish_graceful_shutdown`."]
     #[inline]
     pub fn finish_graceful_shutdown<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, H3Error> {
         self.encode_graceful_goaway_final(out)
     }
-    /// Alias for [`Self::encode_local_control_stream`] matching `marbhttp-h2`'s `send_local_settings`.
+    #[doc = "Alias for [`Self::encode_local_control_stream`] matching `marbhttp-h2`'s `send_local_settings`."]
     #[inline]
     pub fn send_local_settings<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H3Error> {
         self.encode_local_control_stream(out)
     }
-    /// Alias for [`Self::encode_headers`] (parallel to `marbhttp-h2`'s `H2Connection::send_request` and `H2Connection::send_response`).
+    #[doc = "Alias for [`Self::encode_headers`] (parallel to `marbhttp-h2`'s `H2Connection::send_request` and `H2Connection::send_response`)."]
     #[inline]
     pub fn send_headers<S: ByteSink + ?Sized>(&mut self, stream_id: u64, headers: &[(&[u8], &[u8])], out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
         self.encode_headers(stream_id, headers, out, encoder_stream_out)
     }
-    /// Alias for [`Self::encode_trailers`] matching `marbhttp-h2`'s `send_trailers`.
+    #[doc = "Alias for [`Self::encode_trailers`] matching `marbhttp-h2`'s `send_trailers`."]
     #[inline]
     pub fn send_trailers<S: ByteSink + ?Sized>(&mut self, stream_id: u64, trailers: &[(&[u8], &[u8])], out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
         self.encode_trailers(stream_id, trailers, out, encoder_stream_out)
     }
-    define_encode_hdr_methods! {
-        "Encodes a trailing `HEADERS` frame for `stream_id` into `out`."
-            => @fused fused encode_trailers / encode_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers);
-        "Encodes a trailing `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls."
-            => encode_trailers_with_modes / encode_trailers_with_modes_checked(trailers: &[(&[u8], &[u8], IndexingMode)], true, trailers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
-        "Encodes a `HEADERS` frame for `stream_id` into `out` (enforcing peer `GOAWAY`, `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 validation, and RFC 9220 `:protocol` gating)."
-            => @fused fused encode_headers / encode_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers);
-        "Encodes a `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls."
-            => encode_headers_with_modes / encode_headers_with_modes_checked(headers: &[(&[u8], &[u8], IndexingMode)], false, headers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
-        "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)."
-            => @fused fused @push push encode_push_headers / encode_push_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers);
-        "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` with per-header [`IndexingMode`] controls (server role only)."
-            => @push push encode_push_headers_with_modes / encode_push_headers_with_modes_checked(headers: &[(&[u8], &[u8], IndexingMode)], false, headers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
-        "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)."
-            => @fused fused @push push encode_push_trailers / encode_push_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers);
-        "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` with per-header [`IndexingMode`] controls (server role only)."
-            => @push push encode_push_trailers_with_modes / encode_push_trailers_with_modes_checked(trailers: &[(&[u8], &[u8], IndexingMode)], true, trailers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes);
-    }
+    define_encode_hdr_methods! { "Encodes a trailing `HEADERS` frame for `stream_id` into `out`." => @fused fused encode_trailers / encode_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers); "Encodes a trailing `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls." => encode_trailers_with_modes / encode_trailers_with_modes_checked(trailers: &[(&[u8], &[u8], IndexingMode)], true, trailers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes); "Encodes a `HEADERS` frame for `stream_id` into `out` (enforcing peer `GOAWAY`, `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 validation, and RFC 9220 `:protocol` gating)." => @fused fused encode_headers / encode_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers); "Encodes a `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls." => encode_headers_with_modes / encode_headers_with_modes_checked(headers: &[(&[u8], &[u8], IndexingMode)], false, headers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes); "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)." => @fused fused @push push encode_push_headers / encode_push_headers_checked(headers: &[(&[u8], &[u8])], false, headers.iter().copied(), encode_framed_headers); "Encodes a push response `HEADERS` frame for server unidirectional push `stream_id` with per-header [`IndexingMode`] controls (server role only)." => @push push encode_push_headers_with_modes / encode_push_headers_with_modes_checked(headers: &[(&[u8], &[u8], IndexingMode)], false, headers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes); "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` (`stream_id % 4 == 3`, server role only)." => @fused fused @push push encode_push_trailers / encode_push_trailers_checked(trailers: &[(&[u8], &[u8])], true, trailers.iter().copied(), encode_framed_headers); "Encodes a trailing `HEADERS` frame for server unidirectional push `stream_id` with per-header [`IndexingMode`] controls (server role only)." => @push push encode_push_trailers_with_modes / encode_push_trailers_with_modes_checked(trailers: &[(&[u8], &[u8], IndexingMode)], true, trailers.iter().map(|&(k, v, _)| (k, v)), encode_framed_headers_with_modes); }
 
     #[inline]
     fn remove_stream(&mut self, id: u64) -> Option<RequestStreamState> {
@@ -1631,7 +1518,12 @@ impl H3Connection {
     }
     #[inline]
     pub(crate) fn record_wt_local_data(&mut self, session_id: u64, len: usize) -> Result<(), H3Error> {
-        self.with_wt_fc_mut(session_id, |fc| fc.check_and_add_local_data(len))
+        if let Err(e) = self.with_wt_fc_mut(session_id, |fc| fc.check_and_add_local_data(len)) {
+            self.close_webtransport_session(session_id);
+            self.reset_request_stream(session_id);
+            return Err(e);
+        }
+        Ok(())
     }
     #[inline]
     pub(crate) fn can_send_wt_peer_data(&self, session_id: u64, len: usize) -> Result<(), H3Error> {
@@ -1735,7 +1627,7 @@ impl H3Connection {
         }
         Ok(())
     }
-    /// Explicitly registers `session_id` as an active WebTransport session, enforcing `webtransport_max_sessions` / `wt_max_sessions`.
+    #[doc = "Explicitly registers `session_id` as an active WebTransport session, enforcing `webtransport_max_sessions` / `wt_max_sessions`."]
     pub fn register_webtransport_session(&mut self, session_id: u64) -> Result<(), H3Error> {
         self.ensure_open()?;
         let fc = self.default_wt_fc();
@@ -1747,14 +1639,14 @@ impl H3Connection {
         self.fast_flags |= FAST_HAS_EXT_CONNECT;
         Ok(())
     }
-    /// Removes `session_id` from active WebTransport sessions and aborts its tracked child streams.
+    #[doc = "Removes `session_id` from active WebTransport sessions and aborts its tracked child streams."]
     pub fn close_webtransport_session(&mut self, session_id: u64) {
         let max_ab = self.metadata_cap().saturating_mul(2);
         if let Some(ext) = self.ext.as_deref_mut() {
             ext.close_wt_session(session_id, WT_BIDI_IN_FIN, WT_BIDI_OUT_FIN, max_ab);
         }
     }
-    /// Marks an active WebTransport `session_id` as draining (e.g. upon sending or receiving `DRAIN_WEBTRANSPORT_SESSION`).
+    #[doc = "Marks an active WebTransport `session_id` as draining (e.g. upon sending or receiving `DRAIN_WEBTRANSPORT_SESSION`)."]
     pub fn drain_webtransport_session(&mut self, session_id: u64) {
         if self.is_webtransport_session(session_id) {
             self.ext_mut().wt_draining_sessions.insert(session_id);
@@ -1837,7 +1729,7 @@ impl H3Connection {
         }
         Ok(())
     }
-    /// Feeds incremental `DATA` bytes from an active Extended CONNECT stream into its bounded RFC 9297 [`CapsuleReader`], emitting [`H3Event::Capsule`] (and WebTransport control events for active WebTransport sessions).
+    #[doc = "Feeds incremental `DATA` bytes from an active Extended CONNECT stream into its bounded RFC 9297 [`CapsuleReader`], emitting [`H3Event::Capsule`] (and WebTransport control events for active WebTransport sessions)."]
     pub fn feed_capsule_data<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, stream_id: u64, data: &[u8], fin: bool, mut on_event: F) -> Result<(), H3Error> {
         self.ensure_app_data()?;
         bail_if!((stream_id & 0x03) != 0 || stream_id > MAX_VARINT, H3Error::FrameUnexpected);
@@ -1858,7 +1750,7 @@ impl H3Connection {
         let (reader, max_budget) = (self.take_capsule_reader(stream_id), self.config.max_total_buffered_bytes);
         self.feed_capsules_inner(stream_id, (is_wt, fin), reader, max_budget, data, &mut on_event)
     }
-    /// Releases any tracked push or WebTransport state associated with a closed unidirectional `stream_id`.
+    #[doc = "Releases any tracked push or WebTransport state associated with a closed unidirectional `stream_id`."]
     pub fn release_uni_stream_state(&mut self, stream_id: u64) {
         if self.qpack.cancel_stream(stream_id) {
             let cap = self.max_decoder_buf();
@@ -1878,7 +1770,7 @@ impl H3Connection {
             }
         }
     }
-    /// Binds a peer-initiated WebTransport unidirectional stream (`0x54`) by decoding its `session_id` VarInt and validating it against active sessions.
+    #[doc = "Binds a peer-initiated WebTransport unidirectional stream (`0x54`) by decoding its `session_id` VarInt and validating it against active sessions."]
     pub fn bind_webtransport_uni_stream(&mut self, stream_id: u64, buf: &[u8]) -> Result<(u64, usize), H3Error> {
         self.ensure_app_data()?;
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != if self.config.role == H3Role::Server { 0x02 } else { 0x03 }, H3Error::IdError);
@@ -1894,7 +1786,7 @@ impl H3Connection {
         ext.add_wt_child(session_id, stream_id);
         Ok((session_id, n))
     }
-    /// Decodes and binds a WebTransport bidirectional stream signal header (`0x41` + `session_id`), validating against active sessions.
+    #[doc = "Decodes and binds a WebTransport bidirectional stream signal header (`0x41` + `session_id`), validating against active sessions."]
     pub fn feed_webtransport_bidi_header(&mut self, stream_id: u64, buf: &[u8]) -> Result<(u64, usize), H3Error> {
         self.ensure_app_data()?;
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != if self.config.role == H3Role::Server { 0x00 } else { 0x01 }, H3Error::IdError);
@@ -1919,7 +1811,7 @@ impl H3Connection {
         ext.add_wt_child(session_id, stream_id);
         Ok((session_id, n))
     }
-    /// Encodes a client `MAX_PUSH_ID` frame into `out`, enforcing monotonic non-decreasing push IDs.
+    #[doc = "Encodes a client `MAX_PUSH_ID` frame into `out`, enforcing monotonic non-decreasing push IDs."]
     pub fn encode_max_push_id<S: ByteSink + ?Sized>(&mut self, push_id: u64, out: &mut S) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Client, H3Error::FrameUnexpected);
@@ -1949,7 +1841,7 @@ impl H3Connection {
         }
         Ok(())
     }
-    /// Encodes a `CANCEL_PUSH` frame into `out`, enforcing `MAX_PUSH_ID` bounds.
+    #[doc = "Encodes a `CANCEL_PUSH` frame into `out`, enforcing `MAX_PUSH_ID` bounds."]
     pub fn encode_cancel_push<S: ByteSink + ?Sized>(&mut self, push_id: u64, out: &mut S) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         let max_id = if self.config.role == H3Role::Server { self.peer_max_push_id() } else { self.local_max_push_id() };
@@ -1958,7 +1850,7 @@ impl H3Connection {
         self.record_cancel_push(push_id)?;
         Ok(written)
     }
-    /// Encodes a server `PUSH_PROMISE` frame on `stream_id` into `out`, validating headers and `MAX_PUSH_ID` / duplicate guards.
+    #[doc = "Encodes a server `PUSH_PROMISE` frame on `stream_id` into `out`, validating headers and `MAX_PUSH_ID` / duplicate guards."]
     pub fn encode_push_promise<S: ByteSink + ?Sized>(&mut self, stream_id: u64, push_id: u64, headers: &[(&[u8], &[u8])], out: &mut S, mut encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Server, H3Error::FrameUnexpected);
@@ -1992,7 +1884,7 @@ impl H3Connection {
         }
         Ok(written)
     }
-    /// Encodes a server Push unidirectional stream header (`0x01` + `push_id` VarInt) into `out`, enforcing `MAX_PUSH_ID` and duplicate guards.
+    #[doc = "Encodes a server Push unidirectional stream header (`0x01` + `push_id` VarInt) into `out`, enforcing `MAX_PUSH_ID` and duplicate guards."]
     pub fn encode_push_stream_header<S: ByteSink + ?Sized>(&mut self, push_id: u64, out: &mut S) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Server, H3Error::StreamCreationError);
@@ -2007,7 +1899,7 @@ impl H3Connection {
         self.ext_mut().opened_push_ids.insert_monotonic(push_id, cap);
         Ok(written)
     }
-    /// Binds an incoming server-initiated Push unidirectional stream (`0x01`) by decoding its `push_id` VarInt and enforcing `MAX_PUSH_ID` and duplicate guards.
+    #[doc = "Binds an incoming server-initiated Push unidirectional stream (`0x01`) by decoding its `push_id` VarInt and enforcing `MAX_PUSH_ID` and duplicate guards."]
     pub fn bind_push_stream(&mut self, stream_id: u64, buf: &[u8]) -> Result<(u64, usize), H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Client, H3Error::StreamCreationError);
@@ -2094,7 +1986,7 @@ impl H3Connection {
             Ok(H3Event::PushTrailers { stream_id, push_id })
         }
     }
-    /// Processes a single HTTP/3 frame from a bound incoming Push unidirectional stream, emitting `PushHeaders`, `PushData`, `PushTrailers`, `HeadersBlocked`, or `Ignored`.
+    #[doc = "Processes a single HTTP/3 frame from a bound incoming Push unidirectional stream, emitting `PushHeaders`, `PushData`, `PushTrailers`, `HeadersBlocked`, or `Ignored`."]
     pub fn feed_push_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Client, H3Error::StreamCreationError);
@@ -2165,7 +2057,7 @@ impl H3Connection {
         };
         Ok((ev, consumed))
     }
-    /// Signals stream `FIN` on a bound Push unidirectional stream without an accompanying frame payload.
+    #[doc = "Signals stream `FIN` on a bound Push unidirectional stream without an accompanying frame payload."]
     pub fn finish_push_stream(&mut self, stream_id: u64) -> Result<(), H3Error> {
         self.ensure_open()?;
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x03, H3Error::IdError);
@@ -2422,7 +2314,7 @@ impl H3Connection {
         }
         self.encode_headers_fallback_cold(stream_id, headers, (is_trailers, is_client_req, body_len, fin, track_prio), out, encoder_stream_out)
     }
-    #[inline]
+    #[inline(always)]
     fn encode_headers_fused<S: ByteSink + ?Sized>(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (is_trailers, body_len, fin, track_prio): (bool, usize, bool, bool), out: &mut S, mut encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
@@ -2465,7 +2357,7 @@ impl H3Connection {
         }
         self.check_outbound_headers_slow(stream_id, (is_trailers, is_client_req, allow_ext_connect, allow_wt_connect, track_prio), headers)
     }
-    /// Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only).
+    #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
     pub fn encode_request_head<S: ByteSink + ?Sized>(
         &mut self, stream_id: u64, head: &marbhttp_header_secure::RequestHead, scheme: &[u8], authority: Option<&[u8]>, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<usize, H3Error> {
@@ -2475,7 +2367,44 @@ impl H3Connection {
         &mut self, stream_id: u64, head: &marbhttp_header_secure::RequestHead, (scheme, authority): (&[u8], Option<&[u8]>), (body_len, fin): (usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         bail_if!(self.config.role != H3Role::Client, H3Error::FrameUnexpected);
-        let (auth, mut lower_buf, mut spans) = (authority.or_else(|| head.headers().get(b"host")), Vec::new(), Vec::with_capacity(head.headers().len()));
+        let auth = authority.or_else(|| head.headers().get(b"host"));
+        let mut stack_pairs: [(&[u8], &[u8]); 32] = [(&[], &[]); 32];
+        let mut n = 0usize;
+        stack_pairs[n] = (b":method", head.method());
+        n += 1;
+        stack_pairs[n] = (b":scheme", scheme);
+        n += 1;
+        if let Some(a) = auth {
+            stack_pairs[n] = (b":authority", a);
+            n += 1;
+        }
+        stack_pairs[n] = (b":path", head.target());
+        n += 1;
+        let mut fast = true;
+        for (name, value) in head.headers().iter() {
+            if authority.is_some() && name.eq_ignore_ascii_case(b"host") {
+                continue;
+            }
+            if n >= stack_pairs.len() || name.iter().any(u8::is_ascii_uppercase) {
+                fast = false;
+                break;
+            }
+            stack_pairs[n] = (name, value);
+            n += 1;
+        }
+        if fast {
+            return self.encode_headers_checked(stream_id, &stack_pairs[..n], body_len, fin, out, encoder_stream_out);
+        }
+        self.encode_request_head_slow(stream_id, head, (scheme, authority, auth), (body_len, fin), out, encoder_stream_out)
+    }
+    #[cold]
+    #[inline(never)]
+    fn encode_request_head_slow<S: ByteSink + ?Sized>(
+        &mut self, stream_id: u64, head: &marbhttp_header_secure::RequestHead, (scheme, authority, auth): (&[u8], Option<&[u8]>, Option<&[u8]>), (body_len, fin): (usize, bool), out: &mut S,
+        encoder_stream_out: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
+        let mut lower_buf = Vec::new();
+        let mut spans = Vec::with_capacity(head.headers().len());
         for (name, value) in head.headers().iter() {
             if authority.is_some() && name.eq_ignore_ascii_case(b"host") {
                 continue;
@@ -2496,7 +2425,7 @@ impl H3Connection {
         }
         self.encode_headers_checked(stream_id, &pairs, body_len, fin, out, encoder_stream_out)
     }
-    /// Encodes a server response `HEADERS` frame from a [`marbhttp_header_secure::ResponseHead`] into any [`ByteSink`] (server role only).
+    #[doc = "Encodes a server response `HEADERS` frame from a [`marbhttp_header_secure::ResponseHead`] into any [`ByteSink`] (server role only)."]
     pub fn encode_response_head<S: ByteSink + ?Sized>(&mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
         self.encode_response_head_checked(stream_id, head, 0, false, out, encoder_stream_out).map(|(w, _, _, _)| w)
     }
@@ -2506,20 +2435,43 @@ impl H3Connection {
         bail_if!(self.config.role != H3Role::Server, H3Error::FrameUnexpected);
         let st = head.status();
         let status_bytes = [b'0' + ((st / 100) as u8), b'0' + (((st / 10) % 10) as u8), b'0' + ((st % 10) as u8)];
-        let (mut lower_buf, mut spans) = (Vec::new(), Vec::with_capacity(head.headers().len()));
+        let mut stack_pairs: [(&[u8], &[u8]); 32] = [(&[], &[]); 32];
+        stack_pairs[0] = (b":status", &status_bytes);
+        let mut n = 1usize;
+        let mut fast = true;
+        for (name, value) in head.headers().iter() {
+            if n >= stack_pairs.len() || name.iter().any(u8::is_ascii_uppercase) {
+                fast = false;
+                break;
+            }
+            stack_pairs[n] = (name, value);
+            n += 1;
+        }
+        if fast {
+            return self.encode_headers_checked(stream_id, &stack_pairs[..n], body_len, fin, out, encoder_stream_out);
+        }
+        self.encode_response_head_slow(stream_id, head, &status_bytes, (body_len, fin), out, encoder_stream_out)
+    }
+    #[cold]
+    #[inline(never)]
+    fn encode_response_head_slow<S: ByteSink + ?Sized>(
+        &mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, status_bytes: &[u8; 3], (body_len, fin): (usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
+        let mut lower_buf = Vec::new();
+        let mut spans = Vec::with_capacity(head.headers().len());
         for (name, value) in head.headers().iter() {
             let off = lower_buf.len();
             lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
             spans.push((off, name.len(), value));
         }
         let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(1 + spans.len());
-        pairs.push((b":status", &status_bytes));
+        pairs.push((b":status", status_bytes));
         for &(off, len, val) in &spans {
             pairs.push((&lower_buf[off..off + len], val));
         }
         self.encode_headers_checked(stream_id, &pairs, body_len, fin, out, encoder_stream_out)
     }
-    /// Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`].
+    #[doc = "Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`]."]
     pub fn encode_local_control_stream<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         crate::write_atomic(out, |out| {
@@ -2562,7 +2514,7 @@ impl H3Connection {
             Ok(())
         })
     }
-    /// Registers a peer-initiated unidirectional stream by decoding its stream type VarInt.
+    #[doc = "Registers a peer-initiated unidirectional stream by decoding its stream type VarInt."]
     pub fn open_uni_stream(&mut self, stream_id: u64, buf: &[u8]) -> Result<(UniStreamType, usize), H3Error> {
         self.ensure_app_data()?;
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != if self.config.role == H3Role::Server { 0x02 } else { 0x03 }, H3Error::IdError);
@@ -2589,7 +2541,7 @@ impl H3Connection {
         self.fast_flags |= FAST_HAS_STREAK;
         Ok(())
     }
-    /// Processes a single HTTP/3 frame from the peer's Control stream (`0x00`), enforcing RFC 9114 §6.2.1 & role rules.
+    #[doc = "Processes a single HTTP/3 frame from the peer's Control stream (`0x00`), enforcing RFC 9114 §6.2.1 & role rules."]
     pub fn feed_control_frame<'a>(&mut self, buf: &'a [u8]) -> Result<(H3Event<'a>, usize), H3Error> {
         self.ensure_open()?;
         let allow_init_client_settings =
@@ -2832,7 +2784,7 @@ impl H3Connection {
         };
         Ok((ev, consumed))
     }
-    /// Processes a single HTTP/3 frame from a client-initiated bidirectional stream (`stream_id % 4 == 0`).
+    #[doc = "Processes a single HTTP/3 frame from a client-initiated bidirectional stream (`stream_id % 4 == 0`)."]
     #[inline(always)]
     pub fn feed_request_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
         let level = if self.lifecycle.is_one_rtt_open() {
@@ -2895,14 +2847,14 @@ impl H3Connection {
         let level = self.check_bidi_stream(stream_id)?;
         self.dispatch_request_frame(stream_id, frame_type, payload, is_last, level)
     }
-    /// Delivers an incremental `DATA` frame payload chunk on a bidirectional stream without buffering the full frame.
+    #[doc = "Delivers an incremental `DATA` frame payload chunk on a bidirectional stream without buffering the full frame."]
     #[inline]
     pub fn feed_request_data_chunk<'a>(&mut self, stream_id: u64, data: &'a [u8], fin: bool) -> Result<H3Event<'a>, H3Error> {
         let _ = self.check_bidi_stream(stream_id)?;
         self.handle_request_data(stream_id, data, fin)?;
         Ok(H3Event::Data { stream_id, data, fin })
     }
-    /// Client-role alias for [`Self::feed_request_frame`] to process incoming response `HEADERS`/`DATA`/trailers frames.
+    #[doc = "Client-role alias for [`Self::feed_request_frame`] to process incoming response `HEADERS`/`DATA`/trailers frames."]
     #[inline]
     pub fn feed_response_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
         self.feed_request_frame(stream_id, buf, fin)

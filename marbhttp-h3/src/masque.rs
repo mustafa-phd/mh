@@ -23,43 +23,43 @@ use marbhttp_header_secure::{
     ByteSink,
 };
 
-/// RFC 9298 §5 / RFC 9484 §6 default MASQUE datagram Context ID (`0x00`).
+#[doc = "RFC 9298 §5 / RFC 9484 §6 default MASQUE datagram Context ID (`0x00`)."]
 pub const MASQUE_CONTEXT_ID_ZERO: u64 = 0x00;
-/// RFC 9484 §4.7.1 `ADDRESS_ASSIGN` HTTP Capsule type identifier (`0x01`).
+#[doc = "RFC 9484 §4.7.1 `ADDRESS_ASSIGN` HTTP Capsule type identifier (`0x01`)."]
 pub const CAPSULE_TYPE_ADDRESS_ASSIGN: u64 = 0x01;
-/// RFC 9484 §4.7.2 `ADDRESS_REQUEST` HTTP Capsule type identifier (`0x02`).
+#[doc = "RFC 9484 §4.7.2 `ADDRESS_REQUEST` HTTP Capsule type identifier (`0x02`)."]
 pub const CAPSULE_TYPE_ADDRESS_REQUEST: u64 = 0x02;
-/// RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` HTTP Capsule type identifier (`0x03`).
+#[doc = "RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` HTTP Capsule type identifier (`0x03`)."]
 pub const CAPSULE_TYPE_ROUTE_ADVERTISEMENT: u64 = 0x03;
-/// Maximum number of address or route entries permitted in a single RFC 9484 IP capsule (`8192`).
+#[doc = "Maximum number of address or route entries permitted in a single RFC 9484 IP capsule (`8192`)."]
 pub const MAX_MASQUE_IP_ENTRIES: usize = 8192;
-/// RFC 9298 Extended CONNECT `:protocol` token for CONNECT-UDP (`"connect-udp"`).
+#[doc = "RFC 9298 Extended CONNECT `:protocol` token for CONNECT-UDP (`\"connect-udp\"`)."]
 pub const PROTOCOL_CONNECT_UDP: &[u8] = b"connect-udp";
-/// RFC 9484 Extended CONNECT `:protocol` token for CONNECT-IP (`"connect-ip"`).
+#[doc = "RFC 9484 Extended CONNECT `:protocol` token for CONNECT-IP (`\"connect-ip\"`)."]
 pub const PROTOCOL_CONNECT_IP: &[u8] = b"connect-ip";
-/// RFC 9297 §3.4 Structured Field header enabling the HTTP Capsule Protocol (`capsule-protocol: ?1`).
+#[doc = "RFC 9297 §3.4 Structured Field header enabling the HTTP Capsule Protocol (`capsule-protocol: ?1`)."]
 pub const CAPSULE_PROTOCOL_HEADER: (&[u8], &[u8]) = (b"capsule-protocol", b"?1");
 
-/// Decodes a single-pass MASQUE datagram payload (`Context ID` VarInt + payload) per RFC 9298 §5 / RFC 9484 §6.
+#[doc = "Decodes a single-pass MASQUE datagram payload (`Context ID` VarInt + payload) per RFC 9298 §5 / RFC 9484 §6."]
 #[inline]
 pub fn decode_masque_datagram(buf: &[u8]) -> Result<(u64, &[u8]), H3Error> {
     let (context_id, n) = decode_varint(buf).map_err(|_| H3Error::FrameError)?;
     Ok((context_id, &buf[n..]))
 }
-/// Decodes a MASQUE datagram payload, returning `Ok(Some(payload))` for Context ID `0x00` and `Ok(None)` for unknown non-zero contexts.
+#[doc = "Decodes a MASQUE datagram payload, returning `Ok(Some(payload))` for Context ID `0x00` and `Ok(None)` for unknown non-zero contexts."]
 #[inline]
 pub fn decode_masque_context_zero(buf: &[u8]) -> Result<Option<&[u8]>, H3Error> {
     let (context_id, payload) = decode_masque_datagram(buf)?;
     Ok((context_id == MASQUE_CONTEXT_ID_ZERO).then_some(payload))
 }
-/// Computes the maximum MASQUE datagram payload size in bytes for a given QUIC `DATAGRAM` frame limit, client-initiated bidirectional `stream_id`, and MASQUE `context_id`, accounting for both the HTTP/3 Quarter Stream ID and MASQUE Context ID VarInt headers.
+#[doc = "Computes the maximum MASQUE datagram payload size in bytes for a given QUIC `DATAGRAM` frame limit, client-initiated bidirectional `stream_id`, and MASQUE `context_id`, accounting for both the HTTP/3 Quarter Stream ID and MASQUE Context ID VarInt headers."]
 #[inline]
 pub const fn masque_max_datagram_payload_size(max_quic_datagram: usize, stream_id: u64, context_id: u64) -> Option<usize> {
     let Some(h3_max) = h3_max_datagram_payload_size(max_quic_datagram, stream_id) else { return None };
     let Some(ctx_len) = varint_len(context_id) else { return None };
     h3_max.checked_sub(ctx_len)
 }
-/// Encodes a MASQUE datagram payload (`Context ID` VarInt + `payload`) directly into `out` with zero heap allocations.
+#[doc = "Encodes a MASQUE datagram payload (`Context ID` VarInt + `payload`) directly into `out` with zero heap allocations."]
 #[inline]
 pub fn encode_masque_datagram<S: ByteSink + ?Sized>(context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
     write_atomic(out, |out| {
@@ -70,14 +70,14 @@ pub fn encode_masque_datagram<S: ByteSink + ?Sized>(context_id: u64, payload: &[
         Ok(())
     })
 }
-/// Decodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + payload). Returns `(client_bidi_stream_id, context_id, payload)`.
+#[doc = "Decodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + payload). Returns `(client_bidi_stream_id, context_id, payload)`."]
 #[inline]
 pub fn decode_h3_masque_datagram(buf: &[u8]) -> Result<(u64, u64, &[u8]), H3Error> {
     let (stream_id, rest) = decode_h3_datagram(buf)?;
     let (context_id, payload) = decode_masque_datagram(rest)?;
     Ok((stream_id, context_id, payload))
 }
-/// Encodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + `payload`) into `out`.
+#[doc = "Encodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + `payload`) into `out`."]
 #[inline]
 pub fn encode_h3_masque_datagram<S: ByteSink + ?Sized>(stream_id: u64, context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
     bail_if!((stream_id & 0x03) != 0 || stream_id > MAX_VARINT, H3Error::IdError);
@@ -94,58 +94,54 @@ pub fn encode_h3_masque_datagram<S: ByteSink + ?Sized>(stream_id: u64, context_i
 /// A single assigned IP prefix entry from an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` capsule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AssignedAddress {
-    /// Request ID correlating with an `ADDRESS_REQUEST` (`0` if unsolicited).
+    #[doc = "Request ID correlating with an `ADDRESS_REQUEST` (`0` if unsolicited)."]
     pub request_id: u64,
-    /// Assigned IPv4 or IPv6 network address (all host bits zero).
+    #[doc = "Assigned IPv4 or IPv6 network address (all host bits zero)."]
     pub addr: IpAddr,
-    /// Prefix length in bits (`1..=32` for IPv4, `1..=128` for IPv6).
+    #[doc = "Prefix length in bits (`1..=32` for IPv4, `1..=128` for IPv6)."]
     pub prefix_len: u8,
 }
-
 /// A single requested IP prefix entry from an RFC 9484 §4.7.2 `ADDRESS_REQUEST` capsule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequestedAddress {
-    /// Client-chosen request ID (`<= MAX_VARINT`).
+    #[doc = "Client-chosen request ID (`<= MAX_VARINT`)."]
     pub request_id: u64,
-    /// Requested IPv4 or IPv6 network address (all zeroes when `prefix_len == 0`, host bits zero otherwise).
+    #[doc = "Requested IPv4 or IPv6 network address (all zeroes when `prefix_len == 0`, host bits zero otherwise)."]
     pub addr: IpAddr,
-    /// Requested prefix length in bits (`0..=32` for IPv4, `0..=128` for IPv6).
+    #[doc = "Requested prefix length in bits (`0..=32` for IPv4, `0..=128` for IPv6)."]
     pub prefix_len: u8,
 }
-
 /// A single inclusive IP address range entry from an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` capsule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IpAddressRange {
-    /// Inclusive starting IPv4 or IPv6 address.
+    #[doc = "Inclusive starting IPv4 or IPv6 address."]
     pub start: IpAddr,
-    /// Inclusive ending IPv4 or IPv6 address (same IP version as `start`, `start <= end`).
+    #[doc = "Inclusive ending IPv4 or IPv6 address (same IP version as `start`, `start <= end`)."]
     pub end: IpAddr,
-    /// IP protocol number (`0` matches all IP protocols).
+    #[doc = "IP protocol number (`0` matches all IP protocols)."]
     pub ip_protocol: u8,
 }
-
 /// Zero-copy decoded RFC 9484 IP-proxying HTTP Capsule backed by borrowing iterators.
 #[derive(Clone, Copy, Debug)]
 pub enum IpCapsule<'a> {
-    /// RFC 9484 §4.7.1 `ADDRESS_ASSIGN` (`0x01`).
+    #[doc = "RFC 9484 §4.7.1 `ADDRESS_ASSIGN` (`0x01`)."]
     AddressAssign(AssignedAddressIter<'a>),
-    /// RFC 9484 §4.7.2 `ADDRESS_REQUEST` (`0x02`).
+    #[doc = "RFC 9484 §4.7.2 `ADDRESS_REQUEST` (`0x02`)."]
     AddressRequest(RequestedAddressIter<'a>),
-    /// RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` (`0x03`).
+    #[doc = "RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` (`0x03`)."]
     RouteAdvertisement(IpAddressRangeIter<'a>),
 }
-
-/// Zero-allocation borrowing iterator over validated [`AssignedAddress`] entries.
+#[doc = "Zero-allocation borrowing iterator over validated [`AssignedAddress`] entries."]
 #[derive(Clone, Copy, Debug)]
 pub struct AssignedAddressIter<'a> {
     buf: &'a [u8],
 }
-/// Zero-allocation borrowing iterator over validated [`RequestedAddress`] entries.
+#[doc = "Zero-allocation borrowing iterator over validated [`RequestedAddress`] entries."]
 #[derive(Clone, Copy, Debug)]
 pub struct RequestedAddressIter<'a> {
     buf: &'a [u8],
 }
-/// Zero-allocation borrowing iterator over validated [`IpAddressRange`] entries.
+#[doc = "Zero-allocation borrowing iterator over validated [`IpAddressRange`] entries."]
 #[derive(Clone, Copy, Debug)]
 pub struct IpAddressRangeIter<'a> {
     buf: &'a [u8],
@@ -267,7 +263,7 @@ fn validate_addr_capsule(buf: &[u8], is_request: bool) -> Result<(), H3Error> {
         Ok(rest)
     })
 }
-/// Validates and decodes an RFC 9484 IP-proxying capsule from raw `(capsule_type, value)` in a single zero-allocation pass.
+#[doc = "Validates and decodes an RFC 9484 IP-proxying capsule from raw `(capsule_type, value)` in a single zero-allocation pass."]
 pub fn decode_ip_capsule_raw(capsule_type: u64, value: &[u8]) -> Result<IpCapsule<'_>, H3Error> {
     match capsule_type {
         CAPSULE_TYPE_ADDRESS_ASSIGN => {
@@ -289,7 +285,7 @@ pub fn decode_ip_capsule_raw(capsule_type: u64, value: &[u8]) -> Result<IpCapsul
         _ => Err(H3Error::CapsuleError),
     }
 }
-/// Validates and decodes an RFC 9484 IP-proxying [`IpCapsule`] from a decoded HTTP [`Capsule`].
+#[doc = "Validates and decodes an RFC 9484 IP-proxying [`IpCapsule`] from a decoded HTTP [`Capsule`]."]
 #[inline]
 pub fn decode_ip_capsule<'a>(capsule: Capsule<'a>) -> Result<IpCapsule<'a>, H3Error> {
     match capsule {
@@ -329,15 +325,15 @@ fn encode_addr_capsule_iter<S: ByteSink + ?Sized, I: ExactSizeIterator<Item = (u
         Ok(())
     })
 }
-/// Validates and encodes an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` (`0x01`) capsule directly into `out`.
+#[doc = "Validates and encodes an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` (`0x01`) capsule directly into `out`."]
 pub fn encode_address_assign<S: ByteSink + ?Sized>(entries: &[AssignedAddress], out: &mut S) -> Result<usize, H3Error> {
     encode_addr_capsule_iter(CAPSULE_TYPE_ADDRESS_ASSIGN, false, entries.iter().map(|e| (e.request_id, e.addr, e.prefix_len)), out)
 }
-/// Validates and encodes an RFC 9484 §4.7.2 `ADDRESS_REQUEST` (`0x02`) capsule directly into `out`.
+#[doc = "Validates and encodes an RFC 9484 §4.7.2 `ADDRESS_REQUEST` (`0x02`) capsule directly into `out`."]
 pub fn encode_address_request<S: ByteSink + ?Sized>(entries: &[RequestedAddress], out: &mut S) -> Result<usize, H3Error> {
     encode_addr_capsule_iter(CAPSULE_TYPE_ADDRESS_REQUEST, true, entries.iter().map(|e| (e.request_id, e.addr, e.prefix_len)), out)
 }
-/// Validates and encodes an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` (`0x03`) capsule directly into `out`.
+#[doc = "Validates and encodes an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` (`0x03`) capsule directly into `out`."]
 pub fn encode_route_advertisement<S: ByteSink + ?Sized>(ranges: &[IpAddressRange], out: &mut S) -> Result<usize, H3Error> {
     bail_if!(ranges.len() > MAX_MASQUE_IP_ENTRIES, H3Error::CapsuleError);
     let mut payload_len = 0u64;
@@ -388,9 +384,7 @@ fn is_dot_segment(seg: &[u8]) -> bool {
     let Some(n1) = is_dot_token(seg) else { return false };
     n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len())
 }
-/// Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.
-///
-/// Percent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped before encoding). Rejects empty templates/hosts, port `0`, dot-segment path traversal (`.` / `..` or `%2e` equivalents), unclosed/stray braces, unknown variables, or templates missing either required variable.
+#[doc = "Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.\n\nPercent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped before encoding). Rejects empty templates/hosts, port `0`, dot-segment path traversal (`.` / `..` or `%2e` equivalents), unclosed/stray braces, unknown variables, or templates missing either required variable."]
 pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, H3Error> {
     bail_if!(template.is_empty() || target_host.is_empty() || target_port == 0, H3Error::InvalidPseudoHeader);
     let host = target_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(target_host);
@@ -438,17 +432,17 @@ pub fn expand_connect_udp_template(template: &str, target_host: &str, target_por
     bail_if!(!saw_host || !saw_port || out.split(['?', '#']).next().unwrap_or(&out).as_bytes().split(|&b| b == b'/').any(is_dot_segment), H3Error::InvalidPseudoHeader);
     Ok(out)
 }
-/// Builds RFC 9298 Extended CONNECT request headers for `connect-udp` with `capsule-protocol: ?1`.
+#[doc = "Builds RFC 9298 Extended CONNECT request headers for `connect-udp` with `capsule-protocol: ?1`."]
 #[inline]
 pub const fn connect_udp_request_headers<'a>(authority: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 6] {
     [(b":method", b"CONNECT"), (b":protocol", PROTOCOL_CONNECT_UDP), (b":scheme", b"https"), (b":authority", authority), (b":path", path), CAPSULE_PROTOCOL_HEADER]
 }
-/// Builds RFC 9484 Extended CONNECT request headers for `connect-ip` with `capsule-protocol: ?1`.
+#[doc = "Builds RFC 9484 Extended CONNECT request headers for `connect-ip` with `capsule-protocol: ?1`."]
 #[inline]
 pub const fn connect_ip_request_headers<'a>(authority: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 6] {
     [(b":method", b"CONNECT"), (b":protocol", PROTOCOL_CONNECT_IP), (b":scheme", b"https"), (b":authority", authority), (b":path", path), CAPSULE_PROTOCOL_HEADER]
 }
-/// Builds RFC 9297/9298/9484 `200` Extended CONNECT response headers with `capsule-protocol: ?1`.
+#[doc = "Builds RFC 9297/9298/9484 `200` Extended CONNECT response headers with `capsule-protocol: ?1`."]
 #[inline]
 pub const fn masque_response_headers() -> [(&'static [u8], &'static [u8]); 2] {
     [(b":status", b"200"), CAPSULE_PROTOCOL_HEADER]
