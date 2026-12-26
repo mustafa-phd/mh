@@ -15,7 +15,8 @@ use marbhttp_header_secure::{
 
 compact_items! {
     #[test] fn known_header_x_forwarded_host_and_65_variants() {
-        assert_eq!(KnownHeader::COUNT, 65);
+        assert_eq!(KnownHeader::COUNT, 70);
+        assert_eq!(core::mem::size_of::<HeaderIndex>(), 80);
         for raw in [b"X-Forwarded-Host".as_slice(), b"x-forwarded-host", b"X-FORWARDED-HOST"] { assert_eq!(classify_known_header(raw), Some(KnownHeader::XForwardedHost)); }
         for kh in KnownHeader::ALL { assert_eq!(classify_known_header(kh.as_bytes()), Some(kh)); }
         let (mut raw, mut hdrs) = (Vec::new(), Vec::new());
@@ -212,5 +213,163 @@ compact_items! {
         assert_eq!((append_forwarded(Some(b"for=192.0.2.1;x=\"\x80\""), &el, &mut out), out.is_empty(), append_via(Some(b"1.1 proxy (\x80)"), &hop, &mut out), out.is_empty()), (Err(ForwardedError::InvalidSyntax), true, Err(ForwardedError::InvalidVia), true));
         append_via(Some(b"1.1 edge-a.example.com:8080, 1.1 pseudonym_01"), &hop, &mut out).unwrap();
         let via_hops: Vec<_> = parse_via(out.as_slice()).map(Result::unwrap).collect(); assert_eq!((via_hops.len(), via_hops[2]), (3, hop));
+    }
+    #[test] fn websocket_rfc6455_codecs_and_typed_headers() {
+        use marbhttp_header_secure::websocket::{
+            SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, UpgradeProtocol, WebSocketError,
+        };
+        // 5 new Sec-WebSocket-* known headers classified case-insensitively in O(1).
+        for (raw, expected) in [
+            (b"Sec-WebSocket-Key".as_slice(), KnownHeader::SecWebSocketKey),
+            (b"sec-websocket-accept", KnownHeader::SecWebSocketAccept),
+            (b"SEC-WEBSOCKET-VERSION", KnownHeader::SecWebSocketVersion),
+            (b"Sec-WebSocket-Protocol", KnownHeader::SecWebSocketProtocol),
+            (b"sec-websocket-extensions", KnownHeader::SecWebSocketExtensions),
+        ] {
+            assert_eq!(classify_known_header(raw), Some(expected));
+        }
+
+        // RFC 6455 Section 1.2 canonical test vector.
+        let key = SecWebSocketKey::parse(b"dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+        let accept = SecWebSocketAccept::from(key);
+        assert_eq!(accept.as_bytes(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!(SecWebSocketAccept::parse(accept.as_bytes()), Ok(accept));
+        assert_eq!(SecWebSocketKey::from_nonce(*b"the sample nonce"), key);
+
+        // Key validation edge cases: length, non-Base64, missing padding, non-canonical trailing bits, CTLs.
+        assert_eq!(SecWebSocketKey::parse(b""), Err(WebSocketError::Empty));
+        for bad in [
+            b"dGhlIHNhbXBsZSBub25jZQ=".as_slice(),
+            b"dGhlIHNhbXBsZSBub25jZQ===",
+            b"dGhlIHNhbXBsZSBub25jZQ=A",
+            b"dGhlIHNhbXBsZSBub25jZR==", // trailing bits != 0 ('R' = 17, 17 & 0x0f != 0)
+            b"dGhlIHNhbXBsZSBub25jZ!== ",
+        ] {
+            assert_eq!(SecWebSocketKey::parse(bad), Err(WebSocketError::InvalidKey), "bad key {bad:?}");
+        }
+        assert_eq!(SecWebSocketKey::parse(b"dGhl\r\nNhbXBsZSBub25jZQ=="), Err(WebSocketError::InvalidControlByte));
+        // Accept validation edge cases.
+        assert_eq!(SecWebSocketAccept::parse(b""), Err(WebSocketError::Empty));
+        for bad in [
+            b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo".as_slice(),
+            b"s3pPLMBiTxaQ9kYGzzhZRbK+xOp=", // trailing bits != 0 ('p' = 41, 41 & 3 != 0)
+            b"s3pPLMBiTxaQ9kYGzzhZRbK+xO==",
+        ] {
+            assert_eq!(SecWebSocketAccept::parse(bad), Err(WebSocketError::InvalidAccept), "bad accept {bad:?}");
+        }
+        assert_eq!(SecWebSocketAccept::parse(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo\n"), Err(WebSocketError::InvalidControlByte));
+
+        // Upgrade header.
+        let up = Upgrade::parse(b"h2c, HTTP/2.0, WebSocket").unwrap();
+        assert!(up.contains_websocket());
+        let protos: Vec<_> = up.iter().collect();
+        assert_eq!(
+            protos,
+            vec![
+                UpgradeProtocol { name: b"h2c", version: None },
+                UpgradeProtocol { name: b"HTTP", version: Some(b"2.0") },
+                UpgradeProtocol { name: b"WebSocket", version: None },
+            ]
+        );
+        assert!(Upgrade::websocket().contains_websocket());
+        assert!(!Upgrade::parse(b"h2c").unwrap().contains_websocket());
+        assert_eq!(Upgrade::parse(b"   "), Err(WebSocketError::Empty));
+        for bad in [b"HTTP/".as_slice(), b"/2.0", b"HTTP/2/3", b"ws\r\n", b","] {
+            assert!(Upgrade::parse(bad).is_err(), "bad upgrade {bad:?}");
+        }
+
+        // Sec-WebSocket-Version.
+        assert_eq!(SecWebSocketVersion::parse(b" 13 "), Ok(SecWebSocketVersion::V13));
+        assert_eq!(SecWebSocketVersion::V13.as_bytes(), b"13");
+        for bad in [b"12".as_slice(), b"14", b"13, 8"] {
+            assert_eq!(SecWebSocketVersion::parse(bad), Err(WebSocketError::InvalidVersion));
+        }
+        assert_eq!(SecWebSocketVersion::parse(b"13\r\n"), Err(WebSocketError::InvalidControlByte));
+        assert_eq!(SecWebSocketVersion::parse(b""), Err(WebSocketError::Empty));
+
+        // Sec-WebSocket-Protocol + negotiate.
+        let sp = SecWebSocketProtocol::parse(b"graphql-ws, chat, superchat").unwrap();
+        assert_eq!(sp.negotiate(&[b"mqtt", b"chat", b"graphql-ws"]), Some(b"graphql-ws".as_slice()));
+        assert_eq!(sp.negotiate(&[b"mqtt", b"superchat"]), Some(b"superchat".as_slice()));
+        assert_eq!(sp.negotiate(&[b"mqtt"]), None);
+        assert_eq!(SecWebSocketProtocol::single(b"chat").unwrap().as_bytes(), b"chat");
+        assert_eq!(SecWebSocketProtocol::single(b"bad proto"), Err(WebSocketError::InvalidSubprotocol));
+        assert_eq!(SecWebSocketProtocol::parse(b"a, , b").unwrap().iter().collect::<Vec<_>>(), vec![b"a".as_slice(), b"b"]);
+        assert_eq!(SecWebSocketProtocol::parse(b"a, bad proto, b"), Err(WebSocketError::InvalidSubprotocol));
+
+        // Sec-WebSocket-Extensions (token + quoted-string params).
+        let exts = SecWebSocketExtensions::parse(br#"permessage-deflate; client_max_window_bits; server_max_window_bits="12", x-custom; key="a\"b""#).unwrap();
+        let ext_vec: Vec<_> = exts.iter().collect();
+        assert_eq!(ext_vec.len(), 2);
+        assert_eq!(ext_vec[0].name, b"permessage-deflate");
+        let p0: Vec<_> = ext_vec[0].params().collect();
+        assert_eq!(p0.len(), 2);
+        assert_eq!((p0[0].name, p0[0].value, p0[0].quoted), (b"client_max_window_bits".as_slice(), None, false));
+        assert_eq!((p0[1].name, p0[1].value, p0[1].quoted), (b"server_max_window_bits".as_slice(), Some(b"12".as_slice()), true));
+        assert_eq!(ext_vec[1].name, b"x-custom");
+        assert_eq!(SecWebSocketExtensions::parse(b"permessage-deflate; bad=\"unterminated"), Err(WebSocketError::InvalidExtension));
+
+        // Encode into SliceSink + transactional overflow check.
+        let mut buf = [0u8; 64];
+        let mut sink = SliceSink::new(&mut buf);
+        accept.encode(&mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        let mut tiny = [0u8; 4];
+        let mut tsink = SliceSink::new(&mut tiny);
+        assert_eq!(accept.encode(&mut tsink), Err(marbhttp_header_secure::SinkOverflow));
+        assert!(tsink.is_empty());
+
+        // TypedHeader round-trip via HeaderIndex, HeaderMap, RequestHead, ResponseHead.
+        let raw_req = b"Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, superchat\r\nSec-WebSocket-Extensions: permessage-deflate\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+        let sp_of = |needle: &[u8]| {
+            let off = raw_req.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
+            Span { off, len: needle.len() as u32 }
+        };
+        let hdrs = [
+            Header { name: sp_of(b"Upgrade"), value: sp_of(b"websocket") },
+            Header { name: sp_of(b"Sec-WebSocket-Key"), value: sp_of(b"dGhlIHNhbXBsZSBub25jZQ==") },
+            Header { name: sp_of(b"Sec-WebSocket-Version"), value: sp_of(b"13") },
+            Header { name: sp_of(b"Sec-WebSocket-Protocol"), value: sp_of(b"chat, superchat") },
+            Header { name: sp_of(b"Sec-WebSocket-Extensions"), value: sp_of(b"permessage-deflate") },
+            Header { name: sp_of(b"Sec-WebSocket-Accept"), value: sp_of(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") },
+        ];
+        let idx = HeaderIndex::from_headers(raw_req, &hdrs);
+        assert!(idx.typed_get::<Upgrade<'_>>(raw_req, &hdrs).unwrap().unwrap().contains_websocket());
+        assert_eq!(idx.typed_get::<SecWebSocketKey>(raw_req, &hdrs).unwrap(), Ok(key));
+        assert_eq!(idx.typed_get::<SecWebSocketVersion>(raw_req, &hdrs).unwrap(), Ok(SecWebSocketVersion::V13));
+        assert_eq!(idx.typed_get::<SecWebSocketAccept>(raw_req, &hdrs).unwrap(), Ok(accept));
+        assert_eq!(idx.typed_get::<SecWebSocketProtocol<'_>>(raw_req, &hdrs).unwrap().unwrap().negotiate(&[b"chat"]), Some(b"chat".as_slice()));
+        assert_eq!(idx.typed_get::<SecWebSocketExtensions<'_>>(raw_req, &hdrs).unwrap().unwrap().iter().count(), 1);
+
+        #[cfg(feature = "alloc")]
+        {
+            use marbhttp_header_secure::{RequestHead, ResponseHead};
+            let req = RequestHead::new(b"GET", b"/chat")
+                .unwrap()
+                .header(KnownHeader::Host, b"server.example.com")
+                .unwrap()
+                .header(KnownHeader::Connection, b"Upgrade")
+                .unwrap()
+                .typed_header(&Upgrade::websocket())
+                .unwrap()
+                .typed_header(&key)
+                .unwrap()
+                .typed_header(&SecWebSocketVersion::V13)
+                .unwrap()
+                .typed_header(&SecWebSocketProtocol::single(b"chat").unwrap())
+                .unwrap();
+            assert_eq!(req.headers().typed_get::<SecWebSocketKey>().unwrap(), Ok(key));
+            let resp = ResponseHead::new(101)
+                .unwrap()
+                .header(KnownHeader::Connection, b"Upgrade")
+                .unwrap()
+                .typed_header(&Upgrade::websocket())
+                .unwrap()
+                .typed_header(&SecWebSocketAccept::from(key))
+                .unwrap()
+                .typed_header(&SecWebSocketProtocol::single(b"chat").unwrap())
+                .unwrap();
+            assert_eq!(resp.headers().typed_get::<SecWebSocketAccept>().unwrap(), Ok(accept));
+        }
     }
 }

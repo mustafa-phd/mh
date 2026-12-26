@@ -183,7 +183,7 @@ marbhttp_header_secure::compact_items! {
     let (wire, fin) = bidi_stream(&tr.bidi, 0); assert!(fin);
     let (f1, n1) = parse_h3_frame(&wire, 4096).unwrap();
     let H3Frame::Data { payload: p1 } = f1 else { panic!("expected DATA frame") };
-    assert_eq!(decode_capsule(p1, 4096).unwrap().0, cap); assert!(n1 < wire.len());
+    assert_eq!(decode_webtransport_capsule(p1, 4096).unwrap().0, cap); assert!(n1 < wire.len());
 }
 
 #[test] fn p1_extended_connect_wt_settings_gating_and_options_star() {

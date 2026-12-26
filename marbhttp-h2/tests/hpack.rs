@@ -802,3 +802,119 @@ fn dynamic_priority_header_insert_decode_and_eviction_restores_fast_path() {
     srv.feed_frame(&hdr_f(29, true, true, &blk)).unwrap();
     assert_eq!(srv.stream_priority(29), marbhttp_h2::StreamPriority::new(5, false));
 }
+
+#[test]
+fn hpack_stale_lazy_flags_reset_across_all_decode_paths() {
+    let sec_cfg = SecureConfig::new();
+    let mut enc = HpackEncoder::new(4096);
+    let mut dec = HpackDecoder::new(4096);
+    let mut scratch = HeaderBlockScratch::new();
+
+    // Build a 22-header request with `content-length` at index 18 (>= 16) to populate `lazy_flags` and `lazy_hi_cl`.
+    let mut wide_owned: Vec<(String, String)> = vec![(":method".into(), "POST".into()), (":scheme".into(), "https".into()), (":authority".into(), "stale.example".into()), (":path".into(), "/wide".into())];
+    for i in 0..14 {
+        wide_owned.push((format!("x-pad-{i:02}"), format!("v-{i:02}")));
+    }
+    wide_owned.push(("content-length".into(), "42".into()));
+    wide_owned.push(("x-tail-a".into(), "1".into()));
+    wide_owned.push(("x-tail-b".into(), "2".into()));
+    wide_owned.push(("x-tail-c".into(), "3".into()));
+    let wide_refs: Vec<(&[u8], &[u8])> = wide_owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+    let mut wide_wire = Vec::new();
+    enc.encode_into(&wide_refs, &mut wide_wire);
+    dec.decode_into(&wide_wire, &mut scratch, 65_536).unwrap();
+    assert_eq!(validate_h2_request(&scratch, &sec_cfg).unwrap().content_length, Some(42));
+
+    // Path 1: Static-only fast path with a forbidden header (`transfer-encoding`, static index 57 = 0xb9).
+    // Must reject ForbiddenHeader and must NOT panic from stale `lazy_hi_cl = 18`.
+    let static_forbidden = [0x82u8, 0x87, 0x84, 0xb9]; // :method GET, :scheme https, :path /, transfer-encoding ""
+    dec.decode_into(&static_forbidden, &mut scratch, 65_536).unwrap();
+    assert_eq!(validate_h2_request(&scratch, &sec_cfg), Err(H2Error::ForbiddenHeader));
+
+    // Re-dirty `lazy_flags`/`lazy_hi_cl`, then decode a valid static-only short block.
+    dec.decode_into(&wide_wire, &mut scratch, 65_536).unwrap();
+    assert_eq!(validate_h2_request(&scratch, &sec_cfg).unwrap().content_length, Some(42));
+    let static_valid = [0x82u8, 0x87, 0x84]; // :method GET, :scheme https, :path /
+    dec.decode_into(&static_valid, &mut scratch, 65_536).unwrap();
+    let head_static = validate_h2_request(&scratch, &sec_cfg).unwrap();
+    assert_eq!((head_static.header_count, head_static.content_length), (3, None));
+
+    // Path 2: Cached block hit (`copy_block_slot`) with forbidden header and with valid short block.
+    let mut enc_nod = HpackEncoder::new(0);
+    let mut cached_forbidden_wire = Vec::new();
+    enc_nod.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/bad"), (b"connection", b"keep-alive")], &mut cached_forbidden_wire);
+    let mut cached_valid_wire = Vec::new();
+    enc_nod.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", b"/ok")], &mut cached_valid_wire);
+    // Warm both blocks into the decoder block cache (2-hit admission).
+    for _ in 0..3 {
+        dec.decode_into(&cached_forbidden_wire, &mut scratch, 65_536).unwrap();
+        assert_eq!(validate_h2_request(&scratch, &sec_cfg), Err(H2Error::ForbiddenHeader));
+        dec.decode_into(&cached_valid_wire, &mut scratch, 65_536).unwrap();
+        assert_eq!(validate_h2_request(&scratch, &sec_cfg).unwrap().content_length, None);
+    }
+    // Re-dirty `lazy_flags`/`lazy_hi_cl`, then hit cached forbidden block.
+    dec.decode_into(&wide_wire, &mut scratch, 65_536).unwrap();
+    dec.decode_into(&cached_forbidden_wire, &mut scratch, 65_536).unwrap();
+    assert_eq!(validate_h2_request(&scratch, &sec_cfg), Err(H2Error::ForbiddenHeader));
+    // Re-dirty again, then hit cached valid short block.
+    dec.decode_into(&wide_wire, &mut scratch, 65_536).unwrap();
+    dec.decode_into(&cached_valid_wire, &mut scratch, 65_536).unwrap();
+    assert_eq!(validate_h2_request(&scratch, &sec_cfg).unwrap().content_length, None);
+
+    // Path 3: `decode_loop_slow` (>64 headers) with forbidden header and with valid headers.
+    let mut slow_owned: Vec<(String, String)> = vec![(":method".into(), "GET".into()), (":scheme".into(), "https".into()), (":authority".into(), "slow.example".into()), (":path".into(), "/many".into())];
+    for i in 0..64 {
+        slow_owned.push((format!("x-h-{i:02}"), format!("v-{i:02}")));
+    }
+    slow_owned.push(("transfer-encoding".into(), "chunked".into()));
+    let slow_refs: Vec<(&[u8], &[u8])> = slow_owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+    let mut slow_wire = Vec::new();
+    enc_nod.encode_into(&slow_refs, &mut slow_wire);
+    dec.decode_into(&wide_wire, &mut scratch, 65_536).unwrap();
+    dec.decode_into(&slow_wire, &mut scratch, 65_536).unwrap();
+    let slow_cfg = SecureConfig::new().with_max_headers(128);
+    assert_eq!(validate_h2_request(&scratch, &slow_cfg), Err(H2Error::ForbiddenHeader));
+
+    // Also verify end-to-end on a reused H2Connection across streams.
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut wire_conn = Vec::new();
+    let mut enc_conn = HpackEncoder::new(4096);
+    enc_conn.encode_into(&wide_refs, &mut wire_conn);
+    srv.feed_frame(&hdr_f(1, false, true, &wire_conn)).unwrap();
+    assert_eq!(srv.feed_frame(&hdr_f(3, true, true, &static_forbidden)), Err(H2Error::ForbiddenHeader));
+}
+
+#[test]
+fn hpack_churn_filter_admits_repeated_custom_header_on_second_hit() {
+    let mut enc = HpackEncoder::new(4096);
+    let mut dec = HpackDecoder::new(4096);
+    let mut scratch = HeaderBlockScratch::new();
+
+    // Seed custom header name `x-req-id` into dynamic table (1st occurrence inserts name+value).
+    let mut w0 = Vec::new();
+    enc.encode_into(&[(b"x-req-id", b"id-0001")], &mut w0);
+    assert_eq!(enc.dynamic_table().len(), 1);
+
+    // Varied 1-hit values for the same dynamic name must be suppressed by the churn filter (no table bloat).
+    let mut w1 = Vec::new();
+    let mut w2 = Vec::new();
+    enc.encode_into(&[(b"x-req-id", b"id-0002")], &mut w1);
+    assert_eq!(enc.dynamic_table().len(), 1);
+    enc.encode_into(&[(b"x-req-id", b"id-0003")], &mut w2);
+    assert_eq!(enc.dynamic_table().len(), 1);
+
+    // Repeating `id-0003` a 2nd time matches `last_dyn_name_miss_fp` -> admitted into dynamic table.
+    let mut w3 = Vec::new();
+    enc.encode_into(&[(b"x-req-id", b"id-0003")], &mut w3);
+    assert_eq!(enc.dynamic_table().len(), 2);
+
+    // 3rd hit emits a 1-byte dynamic indexed representation.
+    let mut w4 = Vec::new();
+    enc.encode_into(&[(b"x-req-id", b"id-0003")], &mut w4);
+    assert_eq!(w4.len(), 1, "3rd hit should emit 1-byte dynamic indexed representation");
+
+    for (wire, expected) in [(&w0, b"id-0001".as_slice()), (&w1, b"id-0002"), (&w2, b"id-0003"), (&w3, b"id-0003"), (&w4, b"id-0003")] {
+        dec.decode_into(wire, &mut scratch, 16_384).unwrap();
+        assert_eq!(scratch.get(0), Some((b"x-req-id".as_slice(), expected)));
+    }
+}

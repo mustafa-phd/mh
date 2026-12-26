@@ -162,7 +162,13 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body/std_body_trait" -p marbhttp-body --test body_trait
     run_miri "marbhttp-body-secure/body_trait" --no-default-features -p marbhttp-body-secure --test body_trait
     run_miri "marbhttp-body-secure/chunked_quick" --no-default-features -p marbhttp-body-secure --test chunked -- rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting
-    run_miri "marbhttp-body-secure/multipart_quick" --no-default-features -p marbhttp-body-secure --test multipart -- secure_multipart_encoder_policy_and_roundtrip
+    run_miri "marbhttp-body-secure/multipart_quick" --no-default-features -p marbhttp-body-secure --test multipart -- \
+        secure_multipart_encoder_policy_and_roundtrip \
+        secure_random_bytes_boundary_and_from_content_type_roundtrip
+    run_miri "marbhttp-body-secure/multipart_constraints_alloc" --no-default-features --features alloc -p marbhttp-body-secure --test multipart -- \
+        secure_constraints_collect_with_rules_and_content_range
+    run_miri "marbhttp-body-secure/multipart_constraints_std" -p marbhttp-body-secure --test multipart -- \
+        secure_random_boundary_writer_and_reader_constraints
     run_miri "marbhttp-body-secure/sse_form_quick" --no-default-features -p marbhttp-body-secure --test sse_form -- \
         secure_form_decoder_and_encoder_enforce_hardened_policy \
         secure_sse_decoder_and_encoder_enforce_hardened_policy
@@ -200,7 +206,12 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         stream_registry_slow_displaced_and_method_table_lru_and_out_stream_bounded_id_set
     run_miri "marbhttp-h3/push_wt_capsules_quick" --no-default-features -p marbhttp-h3 --test push_wt_capsules -- \
         outbound_webtransport_uni_bidi_streams_and_capsules_roundtrip \
-        push_promise_lifecycle_validation_and_error_guards
+        push_promise_lifecycle_validation_and_error_guards \
+        wt_draft15_settings_protocol_capsules_and_flow_control
+    run_miri "marbhttp-h3/masque_quick" --no-default-features -p marbhttp-h3 --test masque -- \
+        masque_datagram_context_id_roundtrip_and_h3_composition \
+        masque_connect_ip_capsules_ipv4_ipv6_roundtrip_and_validation \
+        masque_end_to_end_connect_udp_and_connect_ip_over_h3_connection
 fi
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
@@ -225,7 +236,9 @@ if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body-secure/alloc" --no-default-features --features alloc -p marbhttp-body-secure --lib --tests
     run_miri "marbhttp-body-secure/std" -p marbhttp-body-secure --lib --tests
     run_miri "marbhttp-h2" --no-default-features -p marbhttp-h2 --lib --tests
+    run_miri "marbhttp-h2/std" -p marbhttp-h2 --lib --tests
     run_miri "marbhttp-h3" --no-default-features -p marbhttp-h3 --lib --tests
+    run_miri "marbhttp-h3/std" -p marbhttp-h3 --lib --tests
 fi
 
 if [ "$MODE" = "check-targets" ]; then

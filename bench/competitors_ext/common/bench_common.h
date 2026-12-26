@@ -48,6 +48,8 @@ typedef int (*bench_codec_init_fn_t)(void *ctx);
 typedef int (*bench_codec_warm_fn_t)(void *ctx, const unsigned char *buf, size_t len);
 typedef void (*bench_codec_bind_fn_t)(void *ctx, const unsigned char *buf, size_t len, size_t expected_count);
 typedef void (*bench_codec_cleanup_fn_t)(void *ctx);
+typedef int (*bench_varied_setup_fn_t)(void *ctx, const BenchPayload *p, const BenchVariedBatch *batch);
+typedef void (*bench_varied_reset_fn_t)(void *ctx);
 
 typedef struct {
     const char *name;
@@ -322,6 +324,89 @@ static inline int bench_run_named_payload_loaded(
     bench_fn_t decode_fn, bench_codec_cleanup_fn_t cleanup_fn, void *ctx
 ) {
     return bench_run_loaded_payloads(payloads, count, manifest_kind, payload_name, emit_kind, parser_name, init_fn, NULL, bind_fn, decode_fn, cleanup_fn, ctx);
+}
+
+static inline void bench_emit_skipped_varied(const char *emit_kind, const BenchPayload *p, const char *parser, const char *reason) {
+    BenchVariedBatch batch;
+    size_t wb = bench_unpack_varied(p->buf, p->wire_bytes, &batch) == 0 ? batch.items[0].len : p->wire_bytes;
+    bench_emit_skipped(emit_kind, p->name, parser, wb, reason);
+}
+
+static inline int bench_run_varied_payload(
+    const BenchPayload *p, const char *emit_kind, const char *parser_name,
+    bench_varied_setup_fn_t setup_fn, bench_fn_t step_fn, bench_varied_reset_fn_t reset_fn,
+    bench_codec_cleanup_fn_t cleanup_fn, void *ctx
+) {
+    BenchVariedBatch batch;
+    if (bench_unpack_varied(p->buf, p->wire_bytes, &batch) != 0) return 1;
+    if (setup_fn && setup_fn(ctx, p, &batch) != 0) {
+        if (cleanup_fn) cleanup_fn(ctx);
+        return 1;
+    }
+    for (size_t k = 0; k < batch.count; k++) {
+        if (step_fn(ctx) == 0) {
+            fprintf(stderr, "PARITY FAIL [%s] on %s[%zu]\n", parser_name, p->name, k);
+            if (cleanup_fn) cleanup_fn(ctx);
+            return 1;
+        }
+    }
+    if (reset_fn) reset_fn(ctx);
+    bench_run_timing_varied(emit_kind, p->name, parser_name, batch.items[0].len, step_fn, ctx);
+    if (cleanup_fn) cleanup_fn(ctx);
+    return 0;
+}
+
+typedef struct {
+    void *inner;
+    BenchVariedBatch batch;
+    size_t idx;
+    size_t expected_count;
+    bench_codec_bind_fn_t bind_fn;
+    bench_fn_t decode_fn;
+} BenchVariedCodecCtx;
+
+static inline size_t bench_varied_codec_step(void *vctx) {
+    BenchVariedCodecCtx *v = (BenchVariedCodecCtx *)vctx;
+    const BenchVariedItem *it = &v->batch.items[v->idx];
+    v->idx = (v->idx + 1) % v->batch.count;
+    v->bind_fn(v->inner, it->buf, it->len, v->expected_count);
+    return v->decode_fn(v->inner);
+}
+
+static inline int bench_run_varied_codec_loaded(
+    const BenchPayload *p, const char *emit_kind, const char *parser_name,
+    bench_codec_init_fn_t init_fn, bench_codec_warm_fn_t warm_fn, bench_codec_bind_fn_t bind_fn,
+    bench_fn_t decode_fn, bench_codec_cleanup_fn_t cleanup_fn, void *inner_ctx
+) {
+    BenchVariedCodecCtx v;
+    memset(&v, 0, sizeof(v));
+    v.inner = inner_ctx;
+    v.expected_count = p->expected_count;
+    v.bind_fn = bind_fn;
+    v.decode_fn = decode_fn;
+    if (bench_unpack_varied(p->buf, p->wire_bytes, &v.batch) != 0) return 1;
+    if (init_fn && init_fn(inner_ctx) != 0) return 1;
+    if (p->init_buf && p->init_bytes > 0) {
+        int warm_rc = warm_fn
+            ? warm_fn(inner_ctx, p->init_buf, p->init_bytes)
+            : (bind_fn(inner_ctx, p->init_buf, p->init_bytes, 0), decode_fn(inner_ctx) > 0 ? 0 : 1);
+        if (warm_rc != 0) {
+            fprintf(stderr, "WARM FAIL [%s] on %s\n", parser_name, p->name);
+            if (cleanup_fn) cleanup_fn(inner_ctx);
+            return 1;
+        }
+    }
+    for (size_t k = 0; k < v.batch.count; k++) {
+        if (bench_varied_codec_step(&v) == 0) {
+            fprintf(stderr, "PARITY FAIL [%s] on %s[%zu]\n", parser_name, p->name, k);
+            if (cleanup_fn) cleanup_fn(inner_ctx);
+            return 1;
+        }
+    }
+    v.idx = 0;
+    bench_run_timing_varied(emit_kind, p->name, parser_name, v.batch.items[0].len, bench_varied_codec_step, &v);
+    if (cleanup_fn) cleanup_fn(inner_ctx);
+    return 0;
 }
 
 #endif /* BENCH_COMMON_H */

@@ -568,5 +568,164 @@ mod uri_rfc_guards {
             assert_eq!(form_decode_slice(b"0123456789abcdef+\0", &mut big), Err(UriNormalizeError::EmbeddedNul));
             assert_eq!(form_decode_slice(b"0123456789abcdef\0+", &mut big), Err(UriNormalizeError::EmbeddedNul));
         }
+        #[test] fn uri_builder_and_rfc3986_reference_resolution() {
+            use marbhttp_header_secure::{
+                uri::{
+                    resolve_parsed_reference, resolve_reference, resolve_reference_into, resolve_reference_slice, UriBuildError, UriBuilder, UriResolveError,
+                },
+                ByteSink,
+            };
+
+            // UriBuilder: all 4 RFC 9110 request-target forms.
+            let mut buf = [0u8; 256];
+            let mut sink = SliceSink::new(&mut buf);
+            UriBuilder::new().path(b"/api/v2/items").query(b"page=2&limit=50").write_into(&mut sink).unwrap();
+            assert_eq!(sink.as_slice(), b"/api/v2/items?page=2&limit=50");
+
+            sink.clear();
+            UriBuilder::new().scheme(b"https").host(b"api.example.com").port(8443).path(b"/v1").query(b"a=1").write_into(&mut sink).unwrap();
+            assert_eq!(sink.as_slice(), b"https://api.example.com:8443/v1?a=1");
+
+            // IPv6 auto-bracketing and pre-bracketed passthrough.
+            sink.clear();
+            UriBuilder::new().scheme(b"http").host(b"::1").port(8080).path(b"/health").write_into(&mut sink).unwrap();
+            assert_eq!(sink.as_slice(), b"http://[::1]:8080/health");
+            sink.clear();
+            UriBuilder::new().scheme(b"http").host(b"[2001:db8::1]").path(b"/").write_into(&mut sink).unwrap();
+            assert_eq!(sink.as_slice(), b"http://[2001:db8::1]/");
+
+            // Authority form and Asterisk form.
+            sink.clear();
+            UriBuilder::new().host(b"proxy.example.com").port(443).write_into(&mut sink).unwrap();
+            assert_eq!(sink.as_slice(), b"proxy.example.com:443");
+            sink.clear();
+            UriBuilder::new().host(b"::1").port(443).write_into(&mut sink).unwrap();
+            assert_eq!(sink.as_slice(), b"[::1]:443");
+            sink.clear();
+            UriBuilder::asterisk().write_into(&mut sink).unwrap();
+            assert_eq!(sink.as_slice(), b"*");
+
+            // from_parsed round-trip and component override.
+            let raw_abs = b"https://origin.example:443/old/path?k=1";
+            let parsed_abs = parse_target_bytes(raw_abs).unwrap();
+            sink.clear();
+            UriBuilder::from_parsed(parsed_abs, raw_abs).path(b"/new/path").clear_port().write_into(&mut sink).unwrap();
+            assert_eq!(sink.as_slice(), b"https://origin.example/new/path?k=1");
+
+            // Validation errors + transactional rollback.
+            sink.clear();
+            sink.push_slice(b"KEEP").unwrap();
+            assert_eq!(UriBuilder::new().scheme(b"1bad").host(b"example.com").write_into(&mut sink), Err(UriBuildError::InvalidScheme));
+            assert_eq!(UriBuilder::new().scheme(b"https").host(b"bad host").write_into(&mut sink), Err(UriBuildError::InvalidHost));
+            assert_eq!(UriBuilder::new().path(b"no-leading-slash").write_into(&mut sink), Err(UriBuildError::InvalidPath));
+            assert_eq!(UriBuilder::new().path(b"/bad#frag").write_into(&mut sink), Err(UriBuildError::InvalidControlByte));
+            assert_eq!(UriBuilder::new().path(b"/ok").query(b"a=1#frag").write_into(&mut sink), Err(UriBuildError::InvalidControlByte));
+            assert_eq!(UriBuilder::new().path(b"/ok").query(b"a=1\r\n").write_into(&mut sink), Err(UriBuildError::InvalidControlByte));
+            assert_eq!(sink.as_slice(), b"KEEP");
+
+            let mut tiny = [0u8; 4];
+            let mut tsink = SliceSink::new(&mut tiny);
+            assert_eq!(UriBuilder::new().path(b"/too-long").write_into(&mut tsink), Err(UriBuildError::BufferTooSmall));
+            assert!(tsink.is_empty());
+
+            // RFC 3986 §5.4.1 Normal Examples + §5.4.2 Abnormal Examples (fragments stripped).
+            let base = b"http://a/b/c/d;p?q";
+            let rfc_cases: &[(&[u8], &[u8])] = &[
+                // §5.4.1 Normal
+                (b"g:h", b"g:h"),
+                (b"g", b"http://a/b/c/g"),
+                (b"./g", b"http://a/b/c/g"),
+                (b"g/", b"http://a/b/c/g/"),
+                (b"/g", b"http://a/g"),
+                (b"//g", b"http://g"),
+                (b"?y", b"http://a/b/c/d;p?y"),
+                (b"g?y", b"http://a/b/c/g?y"),
+                (b"#s", b"http://a/b/c/d;p?q"),
+                (b"g#s", b"http://a/b/c/g"),
+                (b"g?y#s", b"http://a/b/c/g?y"),
+                (b";x", b"http://a/b/c/;x"),
+                (b"g;x", b"http://a/b/c/g;x"),
+                (b"g;x?y#s", b"http://a/b/c/g;x?y"),
+                (b"", b"http://a/b/c/d;p?q"),
+                (b".", b"http://a/b/c/"),
+                (b"./", b"http://a/b/c/"),
+                (b"..", b"http://a/b/"),
+                (b"../", b"http://a/b/"),
+                (b"../g", b"http://a/b/g"),
+                (b"../..", b"http://a/"),
+                (b"../../", b"http://a/"),
+                (b"../../g", b"http://a/g"),
+                // §5.4.2 Abnormal
+                (b"../../../g", b"http://a/g"),
+                (b"../../../../g", b"http://a/g"),
+                (b"/./g", b"http://a/g"),
+                (b"/../g", b"http://a/g"),
+                (b"g.", b"http://a/b/c/g."),
+                (b".g", b"http://a/b/c/.g"),
+                (b"g..", b"http://a/b/c/g.."),
+                (b"..g", b"http://a/b/c/..g"),
+                (b"./../g", b"http://a/b/g"),
+                (b"./g/.", b"http://a/b/c/g/"),
+                (b"g/./h", b"http://a/b/c/g/h"),
+                (b"g/../h", b"http://a/b/c/h"),
+                (b"g;x=1/./y", b"http://a/b/c/g;x=1/y"),
+                (b"g;x=1/../y", b"http://a/b/c/y"),
+                (b"g?y/./x", b"http://a/b/c/g?y/./x"),
+                (b"g?y/../x", b"http://a/b/c/g?y/../x"),
+                (b"g#s/./x", b"http://a/b/c/g"),
+                (b"g#s/../x", b"http://a/b/c/g"),
+                // Percent-encoding preserved verbatim without double-decoding.
+                (b"../%2Fencoded%20path?q=%26", b"http://a/b/%2Fencoded%20path?q=%26"),
+            ];
+            let mut out_buf = [0u8; 256];
+            for &(reference, expected) in rfc_cases {
+                let resolved = resolve_reference_slice(base, reference, &mut out_buf).expect("resolve ok");
+                assert_eq!(resolved, expected, "base={base:?} ref={reference:?}");
+                let mut s = SliceSink::new(&mut out_buf);
+                let n = resolve_reference_into(base, reference, &mut s).unwrap();
+                assert_eq!((n, s.as_slice()), (expected.len(), expected));
+            }
+            let parsed_base = parse_target_bytes(base).unwrap();
+            let mut s = SliceSink::new(&mut out_buf);
+            resolve_parsed_reference(parsed_base, base, b"../g", &mut s).unwrap();
+            assert_eq!(s.as_slice(), b"http://a/b/g");
+
+            s.clear();
+            let n_abs = resolve_reference(base, b"https://other.example/x/y?z=1", &mut s).unwrap();
+            assert_eq!((n_abs, s.as_slice()), (29, b"https://other.example/x/y?z=1".as_slice()));
+
+            // Error cases: malformed base, embedded NUL, path too deep (>256 segments).
+            assert_eq!(resolve_reference_slice(b"/not-absolute", b"g", &mut out_buf), Err(UriResolveError::InvalidBaseUri));
+            assert_eq!(resolve_reference_slice(base, b"g\x00bad", &mut out_buf), Err(UriResolveError::EmbeddedNul));
+            let mut deep = Vec::from(b"/".as_slice());
+            for i in 0..257 { deep.extend_from_slice(format!("s{i}/").as_bytes()); }
+            let mut big_out = vec![0u8; 4096];
+            assert_eq!(resolve_reference_slice(base, &deep, &mut big_out), Err(UriResolveError::PathTooDeep));
+
+            #[cfg(feature = "alloc")]
+            {
+                use marbhttp_header_secure::{uri::resolve_reference_vec, KnownHeader, RequestHead, SecureConfig};
+                let mut vec_built = Vec::new();
+                UriBuilder::new().path(b"/hello").query(b"x=1").write_into(&mut vec_built).unwrap();
+                assert_eq!(vec_built, b"/hello?x=1");
+                let vec_res = resolve_reference_vec(base, b"../g").unwrap();
+                assert_eq!(vec_res, b"http://a/b/g");
+
+                let cfg = SecureConfig::new();
+                let mut req = RequestHead::with_uri_builder(b"GET", &UriBuilder::new().path(b"/old/page").query(b"k=1"), &cfg)
+                    .unwrap()
+                    .header(KnownHeader::Host, b"example.com")
+                    .unwrap();
+                assert_eq!(req.target(), b"/old/page?k=1");
+                req.set_target_from_builder(&UriBuilder::new().path(b"/v1/items/42"), &cfg).unwrap();
+                assert_eq!(req.target(), b"/v1/items/42");
+                req.resolve_redirect_target(b"../43?view=full#top", &cfg).unwrap();
+                assert_eq!(req.target(), b"/v1/43?view=full");
+
+                let mut abs_req = RequestHead::new(b"GET", b"http://a/b/c/d;p?q").unwrap();
+                abs_req.resolve_redirect_target(b"../g", &cfg).unwrap();
+                assert_eq!(abs_req.target(), b"http://a/b/g");
+            }
+        }
     }
 }

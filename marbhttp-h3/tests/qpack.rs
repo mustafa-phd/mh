@@ -298,7 +298,7 @@ mod perf_guards {
         encode_capsule(&Capsule::DrainWebTransportSession, &mut wire).unwrap();
         for split_mode in 0..3 {
             let (mut reader, mut out) = (CapsuleReader::new(64), Vec::new());
-            let mut feed_part = |part: &[u8]| reader.feed(part, |c| out.push((c.capsule_type(), c.payload().to_vec()))).unwrap();
+            let mut feed_part = |part: &[u8]| reader.feed_webtransport(part, |c| out.push((c.capsule_type(), c.payload().to_vec()))).unwrap();
             match split_mode {
                 0 => { for b in wire.chunks(1) { feed_part(b); } }
                 1 => { feed_part(&wire[..5]); feed_part(&wire[5..17]); feed_part(&wire[17..]); }

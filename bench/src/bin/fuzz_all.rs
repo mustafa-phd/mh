@@ -2,15 +2,15 @@ use bench::items;
 
 items! {
     use std::process::ExitCode;
-    use bench::{die_arg, diff_oracle::{log_capped, mutate_bytes, parse_fuzz_cli, unpack_seeds, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_header_map_invariants, verify_http_message_oracle, verify_range_parity, verify_request_oracle_and_validate_headers, verify_static_protocol_invariants, verify_uri_invariants, ResponseOracle, Rng, SEED_BODY, SEED_CHUNKED, SEED_COND, SEED_H2, SEED_H3, SEED_HMAP, SEED_HTTP1_REQ, SEED_HTTP1_RESP, SEED_RANGE, SEED_URI}, kani_proofs, DiffReport};
+    use bench::{die_arg, diff_oracle::{log_capped, mutate_bytes, parse_fuzz_cli, seed_corpus, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_header_map_invariants, verify_http_message_oracle, verify_range_parity, verify_request_oracle_and_validate_headers, verify_static_protocol_invariants, verify_uri_invariants, ResponseOracle, Rng, SEED_BODY, SEED_H2, SEED_H3, SEED_HMAP}, kani_proofs, DiffReport};
     const MODES: usize = 10;
     const TOKS: &[&[u8]] = &[b"\r\n", b"\n", b"\x00", b": ", b";", b"&", b"=", b"%", b"\x01\x00", b"\x03\x01\x00", b"\x05\x06\x00\x00\x00\xd1\xd7\xc1", b"\x0d\x01\x02", b"\x41\x00", b"\x54\x00", b"\x40\x41\x00", b"\x68\x43\x04\x00\x00\x00\x00", b"\xb8\xae\x00", b"0\r\n\r\n", b"data: ", b"--bnd\r\n"];
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct FuzzAllReport { totals: [usize; MODES], fails: [usize; MODES] }
     impl DiffReport for FuzzAllReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
 
     fn run_fuzz_all(iters: usize, seed: u64) -> FuzzAllReport {
-        let (req_s, resp_s, chk_s, rng_s, uri_s, cond_s) = (unpack_seeds(SEED_HTTP1_REQ), unpack_seeds(SEED_HTTP1_RESP), unpack_seeds(SEED_CHUNKED), unpack_seeds(SEED_RANGE), unpack_seeds(SEED_URI), unpack_seeds(SEED_COND));
-        let seeds: [&[&[u8]]; MODES] = [&req_s, &resp_s, SEED_HMAP, &chk_s, SEED_BODY, &rng_s, &uri_s, &cond_s, SEED_H2, SEED_H3];
+        let sc = seed_corpus();
+        let seeds: [&[&[u8]]; MODES] = [&sc.http1_req, &sc.http1_resp, SEED_HMAP, &sc.chunked, SEED_BODY, &sc.range, &sc.uri, &sc.cond, SEED_H2, SEED_H3];
         const NAMES: [&str; MODES] = ["req", "resp", "header_map", "chunked", "body_io", "range", "uri", "cond", "h2", "h3_wt"];
         type OracleFn = fn(&[u8]) -> Result<(), String>;
         let fns: [OracleFn; MODES] = [
