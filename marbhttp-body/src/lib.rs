@@ -25,7 +25,7 @@ extern crate alloc;
 
 use core::marker::PhantomData;
 
-use marbhttp_header_secure::_swar::word_has_mask;
+use marbhttp_header_secure::_swar::{is_ctl_byte, word_has_mask};
 use marbhttp_header_secure::{
     bail_if, classify_known_header, compact_items, doc_struct, doc_struct_enum, parse_content_length, trim_ows, Header as SpanHeader, KnownHeader, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS,
 };
@@ -245,7 +245,7 @@ compact_items! {
     #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum ClState { Active, ErroredTooLarge, ErroredIncomplete }
     #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum CloseState { Active, Done, Errored }
     #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum SizePhase { Hex, PreSemiBws, ExtPreName, ExtName, ExtPostNameBws, ExtPreVal, ExtValTok, ExtQuoted, ExtQuotedEsc, ExtPostQuoted, ExtPostValBws, Cr }
-    impl SizePhase { #[inline(always)] const fn from_u8(v: u8) -> Self { use SizePhase as P; const T: [P; 12] = [P::Hex, P::PreSemiBws, P::ExtPreName, P::ExtName, P::ExtPostNameBws, P::ExtPreVal, P::ExtValTok, P::ExtQuoted, P::ExtQuotedEsc, P::ExtPostQuoted, P::ExtPostValBws, P::Cr]; if (v as usize) < T.len() { T[v as usize] } else { P::Hex } } }
+    impl SizePhase { #[inline(always)] const fn from_u8(v: u8) -> Self { match v { 0 => Self::Hex, 1 => Self::PreSemiBws, 2 => Self::ExtPreName, 3 => Self::ExtName, 4 => Self::ExtPostNameBws, 5 => Self::ExtPreVal, 6 => Self::ExtValTok, 7 => Self::ExtQuoted, 8 => Self::ExtQuotedEsc, 9 => Self::ExtPostQuoted, 10 => Self::ExtPostValBws, _ => Self::Cr } } }
     #[doc(hidden)] #[inline(always)] pub const fn starts_with_crlf(s: &[u8]) -> bool { match s { [b0, b1, ..] => u16::from_le_bytes([*b0, *b1]) == CRLF_U16, _ => false } }
     #[doc(hidden)] pub use marbhttp_header_secure::_swar::validate_token_name;
     impl InPlaceDecoded {
@@ -383,12 +383,38 @@ compact_items! {
         Ok(Some((col, pos + er, after, val_ok))) }
     #[doc(hidden)] #[inline(always)] pub fn scan_trailer_line(buf: &[u8], pos: usize, strict_crlf: bool, max_line: usize) -> R<Option<(usize, usize, usize)>> {
         scan_trailer_line_checked::<false>(buf, pos, strict_crlf, max_line).map(|o| o.map(|(c, e, a, _)| (c, e, a))) }
-    const EXT_CLASS: [u8; 256] = { let (mut t, mut i) = ([0u8; 256], 0usize); while i < 256 { t[i] = match i as u8 { b' ' | b'\t' => 1, b';' => 2, b'=' => 3, b'"' => 4, b'\\' => 5, b'\r' => 8, b'\n' => 9, _ if TE_TOKEN_CHARS[i] => 6, 0x20..=0x7E | 0x80..=0xFF => 7, _ => 0 }; i += 1; } t };
-    const EXT_TRANS: [u8; 11 * 16] = {
-        let (mut t, mut c, mut k) = ([15u8; 11 * 16], 0usize, 1usize); while c < 16 { t[16 + c] = 14; c += 1; } while k <= 7 { t[128 + k] = 7; k += 1; }
-        (t[17], t[18], t[33], t[38], t[49], t[50], t[51], t[54], t[56], t[57], t[65], t[66], t[67], t[81], t[84], t[86]) = (1, 2, 2, 3, 4, 2, 5, 3, 12, 13, 4, 2, 5, 5, 7, 6);
-        (t[97], t[98], t[102], t[104], t[105], t[113], t[114], t[115], t[116], t[117], t[118], t[119], t[145], t[146], t[152], t[153], t[161], t[162]) = (10, 2, 6, 12, 13, 7, 7, 7, 9, 8, 7, 7, 10, 2, 12, 13, 10, 2); t
-    };
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum ExtNext { Phase(SizePhase), Cr, Lf, BadSize, BadExt }
+    #[inline(always)] const fn step_ext_phase(phase: SizePhase, b: u8) -> ExtNext {
+        use {ExtNext as N, SizePhase as P};
+        match (phase, b) {
+            (P::PreSemiBws, b' ' | b'\t') => N::Phase(P::PreSemiBws),
+            (P::PreSemiBws, b';') => N::Phase(P::ExtPreName),
+            (P::PreSemiBws, _) => N::BadSize,
+            (P::ExtPreName, b' ' | b'\t') => N::Phase(P::ExtPreName),
+            (P::ExtPreName, _) if TE_TOKEN_CHARS[b as usize] => N::Phase(P::ExtName),
+            (P::ExtName, b' ' | b'\t') => N::Phase(P::ExtPostNameBws),
+            (P::ExtName, b';') => N::Phase(P::ExtPreName),
+            (P::ExtName, b'=') => N::Phase(P::ExtPreVal),
+            (P::ExtName, _) if TE_TOKEN_CHARS[b as usize] => N::Phase(P::ExtName),
+            (P::ExtPostNameBws, b' ' | b'\t') => N::Phase(P::ExtPostNameBws),
+            (P::ExtPostNameBws, b';') => N::Phase(P::ExtPreName),
+            (P::ExtPostNameBws, b'=') => N::Phase(P::ExtPreVal),
+            (P::ExtPreVal, b' ' | b'\t') => N::Phase(P::ExtPreVal),
+            (P::ExtPreVal, b'"') => N::Phase(P::ExtQuoted),
+            (P::ExtPreVal, _) if TE_TOKEN_CHARS[b as usize] => N::Phase(P::ExtValTok),
+            (P::ExtValTok, b' ' | b'\t') => N::Phase(P::ExtPostValBws),
+            (P::ExtValTok, b';') => N::Phase(P::ExtPreName),
+            (P::ExtValTok, _) if TE_TOKEN_CHARS[b as usize] => N::Phase(P::ExtValTok),
+            (P::ExtQuoted, b'"') => N::Phase(P::ExtPostQuoted),
+            (P::ExtQuoted, b'\\') => N::Phase(P::ExtQuotedEsc),
+            (P::ExtQuoted | P::ExtQuotedEsc, _) if !is_ctl_byte(b) => N::Phase(P::ExtQuoted),
+            (P::ExtPostQuoted | P::ExtPostValBws, b' ' | b'\t') => N::Phase(P::ExtPostValBws),
+            (P::ExtPostQuoted | P::ExtPostValBws, b';') => N::Phase(P::ExtPreName),
+            (P::ExtName | P::ExtValTok | P::ExtPostQuoted, b'\r') => N::Cr,
+            (P::ExtName | P::ExtValTok | P::ExtPostQuoted, b'\n') => N::Lf,
+            _ => N::BadExt,
+        }
+    }
     #[inline(always)] fn scan_simple_ext_end(s: &[u8], start: usize, lim: usize) -> Option<usize> {
         let mut p = start; while p < lim && TE_TOKEN_CHARS[s[p] as usize] { p += 1; }
         if p == start { return None; }
@@ -399,15 +425,19 @@ compact_items! {
     impl SizeScanState {
         #[inline(always)] const fn new() -> Self { Self { pos: 0, ext_bytes: 0, sz: 0, phase: SizePhase::Hex, digits: 0 } }
         #[inline(always)] fn scan_ext<'a>(&mut self, s: &'a [u8], me: usize, st: bool) -> R<(u64, &'a [u8])> {
-            let (mut pos, mut ext, mut phase) = (self.pos, self.ext_bytes, self.phase as u8);
-            if phase == SizePhase::ExtPreName as u8 && let Some(p) = scan_simple_ext_end(s, pos, s.len().min(pos.saturating_add(me.saturating_sub(ext)))) { (self.pos, self.ext_bytes) = (p + 2, ext + (p - pos)); return Ok((self.sz, &s[p + 2..])); }
+            let (mut pos, mut ext, mut phase) = (self.pos, self.ext_bytes, self.phase);
+            if phase == SizePhase::ExtPreName && let Some(p) = scan_simple_ext_end(s, pos, s.len().min(pos.saturating_add(me.saturating_sub(ext)))) { (self.pos, self.ext_bytes) = (p + 2, ext + (p - pos)); return Ok((self.sz, &s[p + 2..])); }
             while pos < s.len() {
-                let next = EXT_TRANS[((phase as usize) << 4) | EXT_CLASS[s[pos] as usize] as usize]; pos += 1;
-                if next <= 10 { if ext >= me { return Err(if next == 1 { BE::MalformedChunkSize } else { BE::MalformedChunkExtension }); } (ext, phase) = (ext + 1, next); continue; }
+                let next = step_ext_phase(phase, s[pos]); pos += 1;
+                if let ExtNext::Phase(np) = next { if ext >= me { return Err(if np == SizePhase::PreSemiBws { BE::MalformedChunkSize } else { BE::MalformedChunkExtension }); } (ext, phase) = (ext + 1, np); continue; }
                 (self.pos, self.ext_bytes) = (pos, ext);
-                if next == 12 { self.phase = SizePhase::Cr; return if pos >= s.len() { Err(BE::Incomplete) } else if s[pos] == b'\n' { self.pos = pos + 1; Ok((self.sz, &s[pos + 1..])) } else { Err(BE::MalformedChunkSize) }; }
-                return if next == 13 && !st { Ok((self.sz, &s[pos..])) } else if next == 15 { Err(BE::MalformedChunkExtension) } else { Err(BE::MalformedChunkSize) };
-            } (self.pos, self.ext_bytes, self.phase) = (pos, ext, SizePhase::from_u8(phase)); Err(BE::Incomplete) }
+                return match next {
+                    ExtNext::Cr => { self.phase = SizePhase::Cr; if pos >= s.len() { Err(BE::Incomplete) } else if s[pos] == b'\n' { self.pos = pos + 1; Ok((self.sz, &s[pos + 1..])) } else { Err(BE::MalformedChunkSize) } }
+                    ExtNext::Lf if !st => Ok((self.sz, &s[pos..])),
+                    ExtNext::BadExt => Err(BE::MalformedChunkExtension),
+                    _ => Err(BE::MalformedChunkSize),
+                };
+            } (self.pos, self.ext_bytes, self.phase) = (pos, ext, phase); Err(BE::Incomplete) }
         #[inline(always)] fn scan<'a>(&mut self, s: &'a [u8], me: usize, st: bool) -> R<(u64, &'a [u8])> {
             use SizePhase as SP;
             if self.phase == SP::Cr { let Some(&b) = s.get(self.pos) else { return Err(BE::Incomplete) }; self.pos += 1; return if b == b'\n' { Ok((self.sz, &s[self.pos..])) } else { Err(BE::MalformedChunkSize) }; }

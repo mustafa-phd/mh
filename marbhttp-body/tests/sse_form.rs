@@ -201,6 +201,29 @@ mod sse_form_and_hash_guards {
         assert_eq!(event.last_event_id, b"good");
         assert_eq!(dec.step(b"id: bad\x00id\ndata: b\n\n"), Err(SseError::InvalidField));
         assert_eq!(dec.last_event_id(), b"good");
+
+        // Truncated SSE stream with uncommitted id: must not mutate last_event_id before dispatch or on finish_eof
+        let mut tdec = SseDecoder::new(SseConfig::new()).into_event_decoder();
+        let SseEventStep::Event { event, .. } = tdec.step(b"id: committed\ndata: ok\n\n").unwrap() else { panic!() };
+        assert_eq!(event.last_event_id, b"committed");
+        assert_eq!(tdec.step(b"id: uncommitted\ndata: partial\n").unwrap(), SseEventStep::Incomplete { consumed: 30 });
+        assert_eq!(tdec.last_event_id(), b"committed");
+        tdec.finish_eof().unwrap();
+        assert_eq!(tdec.last_event_id(), b"committed");
+
+        // reset() clears staged pending_id so it cannot leak into subsequent events
+        assert_eq!(tdec.step(b"id: stale\n").unwrap(), SseEventStep::Incomplete { consumed: 10 });
+        tdec.reset();
+        let SseEventStep::Event { event: after_reset, .. } = tdec.step(b"data: fresh\n\n").unwrap() else { panic!() };
+        assert_eq!(after_reset.last_event_id, b"");
+
+        // WHATWG: blank line commits id: even when data buffer is empty (no event dispatched)
+        assert_eq!(tdec.step(b"id: empty-commit\n\n").unwrap(), SseEventStep::Incomplete { consumed: 18 });
+        assert_eq!(tdec.last_event_id(), b"empty-commit");
+        let SseEventStep::Event { event: follow, .. } = tdec.step(b"data: next\n\n").unwrap() else { panic!() };
+        assert_eq!(follow.last_event_id, b"empty-commit");
+        assert_eq!(tdec.step(b"id:\n\n").unwrap(), SseEventStep::Incomplete { consumed: 5 });
+        assert_eq!(tdec.last_event_id(), b"");
     }
 
     #[cfg(feature = "alloc")]

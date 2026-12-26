@@ -1,6 +1,6 @@
 mod driver;
 
-use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartError, MultipartStep};
+use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules, MultipartStep};
 
 pub use driver::Part;
 
@@ -21,7 +21,26 @@ impl driver::MpDriver for BodyDriver {
     }
 }
 
+struct BodyRulesDriver<'r>(MultipartDecoder, &'r MultipartFieldRules<'r>);
+
+impl driver::MpDriver for BodyRulesDriver<'_> {
+    fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, MultipartError> {
+        self.0.step_with_rules(buf, self.1)
+    }
+    fn finish_eof(&mut self) -> Result<(), MultipartError> {
+        self.0.finish_eof()
+    }
+    fn is_done(&self) -> bool {
+        self.0.is_done()
+    }
+}
+
 pub fn drive_multipart<H>(boundary: &[u8], wire: &[u8], cfg: MultipartConfig, chunk_size: usize, on_hdr: impl FnMut(&[u8], &[u8], bool) -> H) -> Result<Vec<Part<H>>, MultipartError> {
     let mut dec = BodyDriver(MultipartDecoder::new(boundary, cfg)?);
     driver::drive_mp_driver(&mut dec, wire, chunk_size, on_hdr)
+}
+
+pub fn drive_multipart_with_rules(boundary: &[u8], wire: &[u8], cfg: MultipartConfig, rules: &MultipartFieldRules<'_>) -> Result<Vec<Part<()>>, MultipartError> {
+    let mut dec = BodyRulesDriver(MultipartDecoder::new(boundary, cfg)?, rules);
+    driver::drive_mp_driver(&mut dec, wire, usize::MAX, |_, _, _| ())
 }
