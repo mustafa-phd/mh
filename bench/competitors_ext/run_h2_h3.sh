@@ -495,6 +495,14 @@ PY
     fi
 }
 
+is_cargo_offline_cache_error() {
+    local log_file="$1"
+    if grep -qE '^error\[E[0-9]+\]:|^error: (could not compile |aborting due to )' "${log_file}"; then
+        return 1
+    fi
+    grep -qE 'offline mode \(via `--offline`\)|but --offline was (specified|passed)|no matching package named|failed to select a version for|failed to get `[^`]+` as a dependency' "${log_file}"
+}
+
 build_and_run_rust_h2_h3() {
     local comp="$1" proto="$2" out_tsv="$3"
     local src="${SRC_DIR}/${comp}" proj="${BUILD_DIR}/${comp}-proj" target_dir="${BUILD_DIR}/${comp}-target"
@@ -701,14 +709,17 @@ PY
     esac
 
     echo "[build] ${comp} (standalone Rust crate -C target-cpu=native)..." >&2
-    if ! CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="-C target-cpu=native -A warnings" \
-        cargo build --release "${cargo_extra[@]}" --manifest-path "${proj}/Cargo.toml" >&2; then
-        if [[ ${OFFLINE} -eq 1 ]]; then
+    local build_log="${BUILD_DIR}/${comp}-build.log" build_rc=0
+    CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="-C target-cpu=native -A warnings" \
+        cargo build --release "${cargo_extra[@]}" --manifest-path "${proj}/Cargo.toml" >"${build_log}" 2>&1 || build_rc=$?
+    cat "${build_log}" >&2
+    if [[ ${build_rc} -ne 0 ]]; then
+        if [[ ${OFFLINE} -eq 1 ]] && is_cargo_offline_cache_error "${build_log}"; then
             skip_h2_h3 "${proto}" "${comp}" "offline_cache_missing" "--offline specified and Cargo crate dependencies are not cached" "${out_tsv}"
-        else
-            skip_h2_h3 "${proto}" "${comp}" "build_failed" "standalone Rust build failed" "${out_tsv}"
+            return 0
         fi
-        return 0
+        echo "[error] ${comp}: standalone Rust build failed (exit ${build_rc}); see compiler diagnostics above" >&2
+        return "${build_rc}"
     fi
     echo "[run]   ${comp}..." >&2
     "${target_dir}/release/${bin_name}" "${pdir}" > "${out_tsv}"
