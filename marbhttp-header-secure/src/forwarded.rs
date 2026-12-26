@@ -9,7 +9,7 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
+    _swar, bail_if, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
     skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows, unescape_quoted_to_sink,
     uri::{self, Authority},
@@ -97,7 +97,8 @@ compact_items! {
             NodeId::Ipv4(ip) => { ensure!(uri::_fast_canonical_ipv4(ip), ForwardedError::InvalidNode); out.try_extend_from_slice(ip)?; }
             NodeId::Ipv6(ip) => { ensure!(uri::is_bare_ipv6(ip), ForwardedError::InvalidNode); out.try_push(b'[')?; out.try_extend_from_slice(ip)?; out.try_push(b']')?; }
             NodeId::Unknown => out.try_extend_from_slice(b"unknown")?, NodeId::Obfuscated(id) => { ensure!(is_obf(id), ForwardedError::InvalidNode); out.try_extend_from_slice(id)?; }
-        } if let Some(p) = node.port { out.try_push(b':')?; match p { NodePort::Numeric(n) => write_u64_sink(n as u64, out)?, NodePort::Obfuscated(o) => { ensure!(is_obf(o), ForwardedError::InvalidNode); out.try_extend_from_slice(o)?; } } }
+        }
+        if let Some(p) = node.port { out.try_push(b':')?; match p { NodePort::Numeric(n) => write_u64_sink(n as u64, out)?, NodePort::Obfuscated(o) => { ensure!(is_obf(o), ForwardedError::InvalidNode); out.try_extend_from_slice(o)?; } } }
         if needs_quote { out.try_push(b'"')?; } Ok(()) }
     #[inline] fn append_with_existing<'a, S: ByteSink + ?Sized>(existing: Option<&'a [u8]>, out: &mut S, mut step: impl FnMut(&'a [u8]) -> Result<Option<&'a [u8]>, ForwardedError>, write_new: impl FnOnce(&mut S) -> Result<(), ForwardedError>) -> Result<usize, ForwardedError> {
         let valid_existing = if let Some(trimmed) = existing.map(trim_ows).filter(|e| !e.is_empty()) {

@@ -9,8 +9,8 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, read_le_u16, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar,
-    swar_bad_vchar8, tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS, TE_TOKEN_CHARS_STATIC,
+    _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, read_le_u16, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar, swar_bad_vchar8,
+    tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS, TE_TOKEN_CHARS_STATIC,
 };
 
 compact_items! {
@@ -84,18 +84,7 @@ compact_items! {
             ensure!(!self.name.is_empty(), CookieError::EmptyName); ensure!(tchar_name_valid(self.name), CookieError::InvalidName); ensure!(is_valid_cookie_value(self.value), CookieError::InvalidValue);
             for v in [self.expires, self.domain, self.path].into_iter().flatten() { ensure!(is_valid_av_no_semi(v), CookieError::InvalidAttribute); }
             self.validate_security()?;
-            if sink.is_unbounded() {
-                let est = self.name.len() + 1 + self.value.len()
-                    + self.expires.map_or(0, |v| 10 + v.len())
-                    + if self.max_age.is_some() { 22 } else { 0 }
-                    + self.domain.map_or(0, |v| 9 + v.len())
-                    + self.path.map_or(0, |v| 7 + v.len())
-                    + if self.secure { 8 } else { 0 }
-                    + if self.http_only { 10 } else { 0 }
-                    + if self.same_site.is_some() { 17 } else { 0 }
-                    + if self.partitioned { 13 } else { 0 };
-                sink.reserve(est);
-            }
+            if sink.is_unbounded() { sink.reserve(self.name.len() + 1 + self.value.len() + self.expires.map_or(0, |v| 10 + v.len()) + if self.max_age.is_some() { 22 } else { 0 } + self.domain.map_or(0, |v| 9 + v.len()) + self.path.map_or(0, |v| 7 + v.len()) + if self.secure { 8 } else { 0 } + if self.http_only { 10 } else { 0 } + if self.same_site.is_some() { 17 } else { 0 } + if self.partitioned { 13 } else { 0 }); }
             write_atomic(sink, |s| {
                 s.try_extend_from_slice(self.name)?; s.try_push(b'=')?; s.try_extend_from_slice(self.value)?;
                 if let Some(v) = self.expires { s.try_extend_from_slice(b"; Expires=")?; s.try_extend_from_slice(v)?; }
