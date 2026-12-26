@@ -125,7 +125,7 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header-secure/consistency" --no-default-features -p marbhttp-header-secure --test suite -- consistency
     run_miri "marbhttp-header-secure/alloc_header_map" --no-default-features --features alloc -p marbhttp-header-secure --test header_map_and_sfv -- header_map
     run_miri "marbhttp-body/body_trait" --no-default-features -p marbhttp-body --test body_trait
-    run_miri "marbhttp-body/chunked_quick" --no-default-features -p marbhttp-body --test chunked -- wave25b_guards::chunked_long_hex_varied_sizes_and_split_reads
+    run_miri "marbhttp-body/chunked_quick" --no-default-features -p marbhttp-body --test chunked -- chunked_long_hex_overhead_and_short_trailer_guards::chunked_long_hex_varied_sizes_and_split_reads
     run_miri "marbhttp-body/multipart_quick" --no-default-features -p marbhttp-body --test multipart -- form_data_roundtrip_and_arbitrary_splits
     run_miri "marbhttp-body/std_body_trait" -p marbhttp-body --test body_trait
     run_miri "marbhttp-body-secure/body_trait" --no-default-features -p marbhttp-body-secure --test body_trait
@@ -133,7 +133,16 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body-secure/multipart_quick" --no-default-features -p marbhttp-body-secure --test multipart -- secure_multipart_encoder_policy_and_roundtrip
     run_miri "marbhttp-body-secure/std_body_trait" -p marbhttp-body-secure --test body_trait
     run_miri "marbhttp-h2/sched" --no-default-features -p marbhttp-h2 --test sched
-    run_miri "marbhttp-h3/o1_and_qpack_refactor" --no-default-features -p marbhttp-h3 --test o1_and_qpack_refactor
+    run_miri "marbhttp-h3/qpack_quick" --no-default-features -p marbhttp-h3 --test qpack -- \
+        qpack_security::qpack_cache_detects_single_byte_diff_beyond_byte_40 \
+        qpack_security::qpack_decode_inline_spill_preserves_validation_provenance \
+        qpack_security::qpack_single_pass_encoder_transactional_rollback_and_post_base_roundtrip
+    run_miri "marbhttp-h3/conn_quick" --no-default-features -p marbhttp-h3 --test conn -- \
+        api_parity::settings_supports_64_unknown_entries_and_rejects_duplicates_and_overflow \
+        api_parity::quic_lifecycle_rejects_packet_number_above_max_varint
+    run_miri "marbhttp-h3/transport_quick" --no-default-features -p marbhttp-h3 --test transport -- \
+        invalid_response_headers_with_priority_do_not_mutate_stream_priority \
+        stream_registry_slow_displaced_and_method_table_lru_and_out_stream_bounded_id_set
 fi
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
