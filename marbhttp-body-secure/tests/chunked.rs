@@ -451,6 +451,7 @@ mod secure_chunked_trailer_and_hash_guards {
                 let (name, block) = (h.as_bytes(), [h.as_bytes(), b": 1\r\n"].concat());
                 let (wire, allow) = ([b"0\r\n".as_slice(), &block, b"\r\n"].concat(), TrailerAllowlist::empty().with_known(h));
                 let acfg = cfg.with_trailer_allowlist(&allow);
+                assert_eq!(h.is_forbidden_trailer(), is_forbidden_trailer_name(name), "is_forbidden_trailer parity for {h:?}");
                 if is_forbidden_trailer_name(name) {
                     assert_eq!((validate_trailers(&block, &cfg), TrailerAllowlist::from_trailer_header(name), marbhttp_body::ChunkedDecoder::new(acfg).step(&wire)), (Err(SecureBodyError::TrailerFramingHeader), Err(SecureBodyError::TrailerFramingHeader), Err(SecureBodyError::TrailerFramingHeader)), "forbidden {h:?}");
                 } else {
@@ -466,7 +467,10 @@ mod secure_chunked_trailer_and_hash_guards {
         #[test] fn secure_body_types_implement_hash_eq_clone_debug() {
             assert_hash_eq(SecureBodyError::TrailerFramingHeader); assert_hash_eq(SecureBodyConfig::new());
             let allow = TrailerAllowlist::from_slice(&[b"x-digest"]);
-            assert_hash_eq(allow); assert_hash_eq(SecureAllowlistConfig { config: SecureBodyConfig::new(), allowlist: Some(&allow) }); assert_hash_eq(SecureEncodePolicy::new(SecureBodyConfig::new()));
+            assert_hash_eq(allow); assert_hash_eq(SecureAllowlistConfig { config: SecureBodyConfig::new(), allowlist: Some(&allow) });
+            let (pol_none, pol_empty) = (SecureEncodePolicy::new(SecureBodyConfig::new()), SecureEncodePolicy::new(SecureBodyConfig::new()).with_compiled_allowlist(TrailerAllowlist::empty()));
+            assert_hash_eq(pol_none); assert_hash_eq(pol_empty);
+            assert!(pol_none != pol_empty && core::mem::size_of::<SecureEncodePolicy>() <= 336);
         }
 
         #[test] fn secure_header_cap_uses_max_trailer_line_and_slow_trailer_single_pass() {

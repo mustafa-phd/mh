@@ -164,6 +164,22 @@ compact_items! {
             self.fill_window_non_chunked()
         }
         #[inline(never)] fn fill_window_non_chunked(&mut self) -> io::Result<bool> { self.fill_window_with(|d, s, _| d.step_non_chunked(s)) }
+        #[inline(always)] fn coalesce_chunked(&mut self, mut rem_cap: usize, mut push: impl FnMut(&[u8])) -> io::Result<()> {
+            while rem_cap > 0 && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
+                let (base_ptr, slice) = self.buf.base_and_slice();
+                match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
+                    Step::Data { data: more, consumed } => {
+                        let off = more.as_ptr() as usize - base_ptr;
+                        let take = rem_cap.min(more.len());
+                        push(&more[..take]); rem_cap -= take;
+                        if take < more.len() { (self.data_pos, self.data_end) = (off + take, off + more.len()); self.advance(consumed); break; }
+                        self.advance(consumed);
+                    }
+                    Step::End { consumed, .. } | Step::Incomplete { consumed } => { self.advance(consumed); break; }
+                }
+            }
+            Ok(())
+        }
         #[doc = "Drains unread body bytes within `max_wire_bytes` for HTTP/1.1 keep-alive reuse, returning `Ok(true)` if the body finished cleanly (preserving pipelined bytes in [`Self::buffered`]) or `Ok(false)` on close-delimited, errored, or over-budget bodies."]
         pub fn drain(&mut self, max_wire_bytes: usize) -> io::Result<bool> {
             self.clear_window(); if self.decoder.is_done() { return Ok(true); } else if self.decoder.is_errored() || self.decoder.needs_eof() { return Ok(false); }
@@ -234,19 +250,7 @@ compact_items! {
             if self.data_pos == self.data_end {
                 self.clear_window();
                 if written < out.len() && self.decoder.is_chunked_kind() && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
-                    while written < out.len() && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
-                        let (base_ptr, slice) = self.buf.base_and_slice();
-                        match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
-                            Step::Data { data: more, consumed } => {
-                                let off = more.as_ptr() as usize - base_ptr;
-                                let take = (out.len() - written).min(more.len());
-                                out[written..written + take].copy_from_slice(&more[..take]); written += take;
-                                if take < more.len() { (self.data_pos, self.data_end) = (off + take, off + more.len()); self.advance(consumed); break; }
-                                self.advance(consumed);
-                            }
-                            Step::End { consumed, .. } | Step::Incomplete { consumed } => { self.advance(consumed); break; }
-                        }
-                    }
+                    self.coalesce_chunked(out.len() - written, |more| { out[written..written + more.len()].copy_from_slice(more); written += more.len(); })?;
                 }
             }
             Ok(written)
@@ -306,21 +310,7 @@ compact_items! {
             let mut data = std::vec::Vec::with_capacity(cap);
             data.extend_from_slice(self.data_window());
             self.consume(chunk_len);
-            if can_coalesce {
-                while data.len() < BUF && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
-                    let (base_ptr, slice) = self.buf.base_and_slice();
-                    match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
-                        Step::Data { data: more, consumed } => {
-                            let off = more.as_ptr() as usize - base_ptr;
-                            let take = (BUF - data.len()).min(more.len());
-                            data.extend_from_slice(&more[..take]);
-                            if take < more.len() { (self.data_pos, self.data_end) = (off + take, off + more.len()); self.advance(consumed); break; }
-                            self.advance(consumed);
-                        }
-                        Step::End { consumed, .. } | Step::Incomplete { consumed } => { self.advance(consumed); break; }
-                    }
-                }
-            }
+            if can_coalesce { self.coalesce_chunked(BUF - data.len(), |more| data.extend_from_slice(more))?; }
             Ok(Some(BodyFrame::Data(data)))
         }
         #[inline] fn is_end_stream(&self) -> bool { self.decoder.is_done() && self.data_pos == self.data_end && self.trailers.is_empty() }
