@@ -149,6 +149,7 @@ typedef struct {
 typedef struct {
     h2o_qpack_encoder_t *enc;
     h2o_mem_pool_t pool;
+    h2o_byte_vector_t enc_buf;
     H2oQpackEncItem item;
     int use_dyn;
 } H2oQpackEncCtx;
@@ -214,17 +215,19 @@ static void bind_qpack_enc_payload(void *vctx, const unsigned char *buf, size_t 
     parse_qpack_enc_item(buf, len, expected_count, &ctx->item);
 }
 
+/* Note: h2o_qpack_flatten_request() emits a framed HTTP/3 HEADERS frame (frame type + length
+ * varints followed by the QPACK encoded field section) rather than a raw QPACK field section. */
 static size_t encode_qpack_item_once(H2oQpackEncCtx *ctx, const H2oQpackEncItem *item) {
     if (!item->valid || ensure_h2o_qpack_enc(ctx) != 0) {
         return 0;
     }
     h2o_mem_clear_pool(&ctx->pool);
-    h2o_byte_vector_t enc_buf = {NULL, 0, 0};
+    ctx->enc_buf.size = 0;
     h2o_iovec_t datagram_flow_id = {NULL, 0};
     h2o_qpack_section_stats_t stats;
     memset(&stats, 0, sizeof(stats));
     h2o_iovec_t out = h2o_qpack_flatten_request(
-        ctx->enc, &ctx->pool, 0, ctx->use_dyn ? &enc_buf : NULL,
+        ctx->enc, &ctx->pool, 0, ctx->use_dyn ? &ctx->enc_buf : NULL,
         item->method, item->scheme, item->authority, item->path, item->protocol,
         item->headers, item->num_headers, datagram_flow_id, &stats
     );
@@ -232,10 +235,21 @@ static size_t encode_qpack_item_once(H2oQpackEncCtx *ctx, const H2oQpackEncItem 
         return 0;
     }
     if (ctx->use_dyn) {
-        static const uint8_t section_ack[1] = {0x80};
-        const uint8_t *p = section_ack;
+        const uint8_t *fsrc = (const uint8_t *)out.base;
+        const uint8_t *fend = fsrc + out.len;
+        h2o_http3_read_frame_t frame;
         const char *err_desc = NULL;
-        (void)h2o_qpack_encoder_handle_input(ctx->enc, &p, section_ack + sizeof(section_ack), &err_desc);
+        if (h2o_http3_read_frame(&frame, 0, H2O_HTTP3_STREAM_TYPE_REQUEST, 65536, &fsrc, fend, &err_desc) != 0 ||
+            frame.type != H2O_HTTP3_FRAME_TYPE_HEADERS || frame.payload == NULL || frame.length == 0) {
+            return 0;
+        }
+        if (frame.payload[0] != 0) {
+            static const uint8_t section_ack[1] = {0x80};
+            const uint8_t *p = section_ack;
+            if (h2o_qpack_encoder_handle_input(ctx->enc, &p, section_ack + sizeof(section_ack), &err_desc) != 0) {
+                return 0;
+            }
+        }
     }
     return out.len;
 }
@@ -261,6 +275,10 @@ static void cleanup_qpack_enc_ctx(void *vctx) {
         h2o_qpack_destroy_encoder(ctx->enc);
         ctx->enc = NULL;
     }
+    free(ctx->enc_buf.entries);
+    ctx->enc_buf.entries = NULL;
+    ctx->enc_buf.size = 0;
+    ctx->enc_buf.capacity = 0;
     h2o_mem_clear_pool(&ctx->pool);
 }
 

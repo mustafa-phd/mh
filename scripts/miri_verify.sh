@@ -88,6 +88,31 @@ run_miri() {
             printf '[miri] ERROR: %s matched 0 tests; refusing hollow target\n' "$label" >&2
             exit 1
         fi
+        if [ "$has_sep" -eq 1 ]; then
+            in_filters=0
+            skip_next=0
+            for arg in "$@"; do
+                if [ "$in_filters" -eq 0 ]; then
+                    [ "$arg" = "--" ] && in_filters=1
+                    continue
+                fi
+                if [ "$skip_next" -eq 1 ]; then
+                    skip_next=0
+                    continue
+                fi
+                if [ "$arg" = "--skip" ]; then
+                    skip_next=1
+                    continue
+                fi
+                case "$arg" in
+                    -*) continue ;;
+                esac
+                if ! printf '%s\n' "$out" | grep -qF -- "$arg"; then
+                    printf '[miri] ERROR: %s filter '\''%s'\'' matched 0 tests; refusing stale filter\n' "$label" "$arg" >&2
+                    exit 1
+                fi
+            done
+        fi
         printf '[miri] check-targets %s: %d test(s) matched\n' "$label" "$matched"
         TOTAL_PASSED=$((TOTAL_PASSED + matched))
         return
@@ -144,16 +169,25 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body-secure/std_body_trait" -p marbhttp-body-secure --test body_trait
     run_miri "marbhttp-h2/sched" --no-default-features -p marbhttp-h2 --test sched
     run_miri "marbhttp-h2/conn_quick" --no-default-features -p marbhttp-h2 --test conn -- \
-        p1_inbound_2xx_connect_cl_outbound_secure_config_and_bdp_clamp \
-        rfc9297_extended_connect_capsules_e2e_and_limits
+        inbound_2xx_connect_cl_outbound_secure_config_and_bdp_clamp \
+        extended_connect_capsule_send_feed_and_reset_cleanup
+    run_miri "marbhttp-h2/capsule_quick" --no-default-features -p marbhttp-h2 --test capsule -- \
+        capsule_half_closed_local_eof_complete_and_split
+    run_miri "marbhttp-h2/extensions_quick" --no-default-features -p marbhttp-h2 --test extensions -- \
+        extension_frame_register_unregister_dispatch_and_send_validation
+    run_miri "marbhttp-h2/lifecycle_quick" --no-default-features -p marbhttp-h2 --test lifecycle -- \
+        ping_strike_enforcement_active_stream_and_goaway_debug_data
+    run_miri "marbhttp-h2/api_gaps_quick" --no-default-features -p marbhttp-h2 --test api_gaps -- \
+        split_push_promise_with_continuation_hpack_sync
     run_miri "marbhttp-h2/hpack_quick" --no-default-features -p marbhttp-h2 --test hpack -- \
         hpack_encode_never_indexed_flushes_pending_dynamic_table_size_updates \
-        hpack_short_block_leading_table_size_updates
+        hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks
     run_miri "marbhttp-h2/h2c_quick" --no-default-features -p marbhttp-h2 --test h2c -- \
         static_table_single_rodata_buffer_and_fused_h2c_settings
     run_miri "marbhttp-h2/suite_quick" --no-default-features -p marbhttp-h2 --test suite -- \
         rfc7541_c1_to_c6_vectors_and_huffman_limits \
-        rfc7838_altsvc_and_rfc8336_origin_frames_and_conn_apis
+        rfc7838_altsvc_and_rfc8336_origin_frame_codec \
+        rfc7838_altsvc_and_rfc8336_origin_conn_apis_and_flood_guards
     run_miri "marbhttp-h3/qpack_quick" --no-default-features -p marbhttp-h3 --test qpack -- \
         qpack_security::qpack_cache_detects_single_byte_diff_beyond_byte_40 \
         qpack_security::qpack_decode_inline_spill_preserves_validation_provenance \

@@ -180,6 +180,12 @@ fi
 if ! grep -q 'h2o_http3_read_frame' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q '"h3-validate"' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q 'h2o_qpack_flatten_request' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
     fail "h2o-h3/bench.c must use upstream h2o_http3_read_frame, restrict h2o_qpack_parse_request to h3-validate, and benchmark h3-encode via h2o_qpack_flatten_request"
 fi
+if ! grep -q 'free(ctx->enc_buf\.entries)' "${SCRIPT_DIR}/h2o-h3/bench.c" && ! grep -q 'free(enc_buf\.entries)' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
+    fail "h2o-h3/bench.c must free enc_buf.entries to avoid per-iteration leaks"
+fi
+if ! grep -q 'frame\.payload\[0\] != 0' "${SCRIPT_DIR}/h2o-h3/bench.c" || grep -q '(void)h2o_qpack_encoder_handle_input' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
+    fail "h2o-h3/bench.c must guard SectionAck on non-zero RIC and check h2o_qpack_encoder_handle_input return code"
+fi
 if ! grep -q '(end - p) < need' "${SCRIPT_DIR}/ngtcp2/bench.c"; then
     fail "ngtcp2/bench.c must bounds-check varint width before calling ngtcp2_get_varint"
 fi
@@ -228,6 +234,9 @@ if ! grep -q '"qpack_req_secure_raw"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
    ! grep -q '"qpack_varied_encode_dyn"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
    ! grep -q '"e2e_h3_conn_varied"' "${SCRIPT_DIR}/../src/bin/h3bench.rs"; then
     fail "h3bench.rs must export qpack_req_secure_raw, marb-h3-qpack-req-secure, marb-h3-frame-data-large, and all 5 varied H3 payloads"
+fi
+if ! grep -q 'qpack_varied_encode_dyn.*Some(&mut enc_dyn_stream)' "${SCRIPT_DIR}/../src/bin/h3bench.rs"; then
+    fail "h3bench.rs must pass Some(&mut enc_dyn_stream) in qpack_varied_encode_dyn for dynamic QPACK parity"
 fi
 pass "h2bench.rs and h3bench.rs export required parity payloads"
 
