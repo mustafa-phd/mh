@@ -64,4 +64,49 @@ compact_items! {
         assert_eq!(err2.kind(), ErrorKind::InvalidInput);
         assert_eq!(sink.len(), before);
     }
+
+    #[test]
+    fn secure_crate_reexports_full_streaming_body_parity() {
+        use marbhttp_body_secure::{BodyDataIter, BodyFrames, Chain, Fuse, InspectErr, InspectFrame, IterBody, WithTrailers};
+        type TrlSlice<'a> = &'a [(&'a [u8], &'a [u8])];
+        let trls: TrlSlice<'_> = &[(b"X-Sec", b"1")];
+        let chained: Chain<Full<&'static [u8]>, Full<&'static [u8]>> = Full::new(b"a".as_slice()).chain(Full::new(b"b".as_slice()));
+        let wt: WithTrailers<_, TrlSlice<'_>> = chained.with_trailers(trls);
+        let mut count = 0usize;
+        let fused: Fuse<InspectFrame<_, _>> = wt.inspect_frame(|_| count += 1).fuse();
+        let mut frames: BodyFrames<_> = fused.into_frames();
+        assert_eq!(frames.next(), Some(Ok(BodyFrame::Data(b"a".as_slice()))));
+        assert_eq!(frames.next(), Some(Ok(BodyFrame::Data(b"b".as_slice()))));
+        assert_eq!(frames.next(), Some(Ok(BodyFrame::Trailers(trls))));
+        assert_eq!(frames.next(), None);
+        assert_eq!(count, 3);
+
+        let mut errs = 0usize;
+        let mut data_it: BodyDataIter<InspectErr<IterBody<_>, _>> = IterBody::new([Ok(BodyFrame::<&[u8], ()>::Data(b"z".as_slice())), Err("e")].into_iter()).inspect_err(|_| errs += 1).into_data_iter();
+        assert_eq!((data_it.next(), data_it.next(), errs), (Some(Ok(b"z".as_slice())), Some(Err("e")), 1));
+
+        #[cfg(feature = "alloc")]
+        {
+            use marbhttp_body_secure::{LocalBoxBody, SyncBoxBody};
+            let lb: LocalBoxBody<&'static [u8], (), &'static str> = Full::new(b"lb".as_slice()).map_err(|never| match never {}).boxed_local();
+            let sb: SyncBoxBody<&'static [u8], (), &'static str> = Full::new(b"sb".as_slice()).map_err(|never| match never {}).boxed_sync();
+            assert_eq!(lb.collect().collect().unwrap().body.as_slice(), b"lb");
+            assert_eq!(sb.collect().collect().unwrap().body.as_slice(), b"sb");
+        }
+
+        #[cfg(feature = "std")]
+        {
+            use marbhttp_body_secure::{BodyStreamReader, Channel, ReadBody, Sender};
+            use std::io::{Cursor, Read};
+            let mut reader: BodyStreamReader<ReadBody<Cursor<&[u8]>, 4>> = ReadBody::<_, 4>::new(Cursor::new(b"stream".as_slice())).into_reader();
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).unwrap();
+            assert_eq!(out.as_slice(), b"stream");
+
+            let (tx, ch): (Sender, Channel) = Channel::new(2);
+            tx.send_data(b"chan".to_vec()).unwrap();
+            drop(tx);
+            assert_eq!(ch.collect().collect().unwrap().body.as_slice(), b"chan");
+        }
+    }
 }

@@ -50,8 +50,18 @@ compact_items! {
         #[doc = "Wraps this body in a [`Limited`] combinator rejecting payloads exceeding `limit` bytes."] #[inline(always)] fn limited(self, limit: u64) -> Limited<Self> where Self: Sized { Limited::new(self, limit) }
         #[doc = "Wraps this body in a [`MapFrame`] combinator transforming each yielded [`BodyFrame`]."] #[inline(always)] fn map_frame<F, D2, T2>(self, f: F) -> MapFrame<Self, F> where Self: Sized, D2: AsRef<[u8]>, F: FnMut(BodyFrame<Self::Data, Self::Trailers>) -> BodyFrame<D2, T2> { MapFrame::new(self, f) }
         #[doc = "Wraps this body in a [`MapErr`] combinator transforming any yielded error."] #[inline(always)] fn map_err<F, E2>(self, f: F) -> MapErr<Self, F> where Self: Sized, F: FnMut(Self::Error) -> E2 { MapErr::new(self, f) }
-        #[cfg(feature = "alloc")] #[doc = "Erases this body's concrete type behind a heap-allocated [`BoxBody`]."] #[inline(always)] fn boxed(self) -> BoxBody<Self::Data, Self::Trailers, Self::Error> where Self: Sized + Send + 'static { BoxBody::new(self) }
+        #[doc = "Wraps this body in a [`WithTrailers`] combinator appending or merging `trailers` after the inner body finishes."] #[inline(always)] fn with_trailers<T>(self, trailers: T) -> WithTrailers<Self, T> where Self: Sized, Self::Trailers: MergeTrailers<T> { WithTrailers::new(self, trailers) }
+        #[doc = "Chains `other` immediately after this body finishes."] #[inline(always)] fn chain<B>(self, other: B) -> Chain<Self, B> where Self: Sized, B: Body<Data = Self::Data, Trailers = Self::Trailers, Error = Self::Error> { Chain::new(self, other) }
+        #[doc = "Wraps this body in a [`Fuse`] combinator that stops polling once `Ok(None)` is observed."] #[inline(always)] fn fuse(self) -> Fuse<Self> where Self: Sized { Fuse::new(self) }
+        #[doc = "Wraps this body in an [`InspectFrame`] combinator invoking `f` on every yielded [`BodyFrame`]."] #[inline(always)] fn inspect_frame<F>(self, f: F) -> InspectFrame<Self, F> where Self: Sized, F: FnMut(&BodyFrame<Self::Data, Self::Trailers>) { InspectFrame::new(self, f) }
+        #[doc = "Wraps this body in an [`InspectErr`] combinator invoking `f` on every yielded error."] #[inline(always)] fn inspect_err<F>(self, f: F) -> InspectErr<Self, F> where Self: Sized, F: FnMut(&Self::Error) { InspectErr::new(self, f) }
+        #[doc = "Adapts this body into a [`BodyFrames`] iterator yielding `Result<BodyFrame<_, _>, _>` items."] #[inline(always)] fn into_frames(self) -> BodyFrames<Self> where Self: Sized { BodyFrames::new(self) }
+        #[doc = "Adapts this body into a [`BodyDataIter`] iterator yielding `Result<Self::Data, Self::Error>` items (skipping trailers)."] #[inline(always)] fn into_data_iter(self) -> BodyDataIter<Self> where Self: Sized { BodyDataIter::new(self) }
+        #[cfg(feature = "alloc")] #[doc = "Erases this body's concrete type behind a heap-allocated `Send` [`BoxBody`]."] #[inline(always)] fn boxed(self) -> BoxBody<Self::Data, Self::Trailers, Self::Error> where Self: Sized + Send + 'static { BoxBody::new(self) }
+        #[cfg(feature = "alloc")] #[doc = "Erases this body's concrete type behind a heap-allocated `!Send` [`LocalBoxBody`]."] #[inline(always)] fn boxed_local(self) -> LocalBoxBody<Self::Data, Self::Trailers, Self::Error> where Self: Sized + 'static { LocalBoxBody::new(self) }
+        #[cfg(feature = "alloc")] #[doc = "Erases this body's concrete type behind a heap-allocated `Send + Sync` [`SyncBoxBody`]."] #[inline(always)] fn boxed_sync(self) -> SyncBoxBody<Self::Data, Self::Trailers, Self::Error> where Self: Sized + Send + Sync + 'static { SyncBoxBody::new(self) }
         #[cfg(feature = "alloc")] #[doc = "Wraps this body in a [`Collect`] combinator that gathers all data and trailers into a [`CollectedBody`]."] #[inline(always)] fn collect(self) -> Collect<Self> where Self: Sized, Self::Trailers: IntoCollectedTrailers { Collect::new(self) }
+        #[cfg(feature = "std")] #[doc = "Adapts this body into a streaming [`crate::BodyStreamReader`] implementing [`std::io::Read`] and [`std::io::BufRead`]."] #[inline(always)] fn into_reader(self) -> crate::io::BodyStreamReader<Self> where Self: Sized, Self::Trailers: IntoCollectedTrailers, Self::Error: core::error::Error + Send + Sync + 'static { crate::io::BodyStreamReader::new(self) }
     }
 
     impl<B: Body + ?Sized> Body for &mut B {
@@ -162,6 +172,179 @@ compact_items! {
         #[inline(always)] fn size_hint(&self) -> SizeHint { match self { Self::Left(l) => l.size_hint(), Self::Right(r) => r.size_hint() } }
     }
 
+    #[doc = "Trait for merging an inner [`Body::Trailers`] block with appended trailers in [`WithTrailers`]."]
+    pub trait MergeTrailers<T = Self>: Sized {
+        #[doc = "Resulting trailer type emitted by [`WithTrailers`]."] type Output;
+        #[doc = "Merges `extra` trailers into an inner trailer block `self`."] fn merge_trailers(self, extra: T) -> Self::Output;
+        #[doc = "Converts appended trailers `extra` into [`Self::Output`] when the inner body yielded no trailers."] fn from_extra(extra: T) -> Self::Output;
+        #[doc = "Converts a subsequent inner trailer block after appended trailers were already emitted (`None` skips empty unit trailers)."] fn into_output(self) -> Option<Self::Output>;
+    }
+    impl<T> MergeTrailers<T> for () {
+        type Output = T;
+        #[inline(always)] fn merge_trailers(self, extra: T) -> T { extra }
+        #[inline(always)] fn from_extra(extra: T) -> T { extra }
+        #[inline(always)] fn into_output(self) -> Option<T> { None }
+    }
+    #[cfg(feature = "alloc")]
+    impl MergeTrailers<alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>> for alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> {
+        type Output = Self;
+        #[inline] fn merge_trailers(mut self, mut extra: Self) -> Self { if self.is_empty() { extra } else { self.append(&mut extra); self } }
+        #[inline(always)] fn from_extra(extra: Self) -> Self { extra }
+        #[inline(always)] fn into_output(self) -> Option<Self> { Some(self) }
+    }
+    #[cfg(feature = "alloc")]
+    impl MergeTrailers<&[(&[u8], &[u8])]> for alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> {
+        type Output = Self;
+        #[inline] fn merge_trailers(mut self, extra: &[(&[u8], &[u8])]) -> Self { self.reserve(extra.len()); for &(k, v) in extra { self.push((k.to_vec(), v.to_vec())); } self }
+        #[inline] fn from_extra(extra: &[(&[u8], &[u8])]) -> Self { let mut out = alloc::vec::Vec::with_capacity(extra.len()); for &(k, v) in extra { out.push((k.to_vec(), v.to_vec())); } out }
+        #[inline(always)] fn into_output(self) -> Option<Self> { Some(self) }
+    }
+
+    #[doc = "Streaming [`Body`] combinator appending or merging trailing headers after the inner body finishes."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct WithTrailers<B, T> { inner: B, trailers: Option<T>, inner_done: bool }
+    impl<B, T> WithTrailers<B, T> {
+        #[doc = "Wraps `inner` to emit or merge `trailers` at the end of the stream."] #[inline(always)] pub const fn new(inner: B, trailers: T) -> Self { Self { inner, trailers: Some(trailers), inner_done: false } }
+        impl_inner_accessors!();
+    }
+    impl<B: Body, T> Body for WithTrailers<B, T> where B::Trailers: MergeTrailers<T> {
+        type Data = B::Data; type Trailers = <B::Trailers as MergeTrailers<T>>::Output; type Error = B::Error;
+        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
+            if self.inner_done { return Ok(self.trailers.take().map(|t| BodyFrame::Trailers(B::Trailers::from_extra(t)))); }
+            loop {
+                match self.inner.next_frame()? {
+                    Some(BodyFrame::Data(d)) => return Ok(Some(BodyFrame::Data(d))),
+                    Some(BodyFrame::Trailers(t)) => {
+                        if let Some(extra) = self.trailers.take() { return Ok(Some(BodyFrame::Trailers(t.merge_trailers(extra)))); }
+                        if let Some(out) = t.into_output() { return Ok(Some(BodyFrame::Trailers(out))); }
+                    }
+                    None => { self.inner_done = true; return Ok(self.trailers.take().map(|t| BodyFrame::Trailers(B::Trailers::from_extra(t)))); }
+                }
+            }
+        }
+        #[inline(always)] fn is_end_stream(&self) -> bool { (self.inner_done || self.inner.is_end_stream()) && self.trailers.is_none() }
+        #[inline(always)] fn size_hint(&self) -> SizeHint { if self.inner_done { SizeHint::with_exact(0) } else { self.inner.size_hint() } }
+    }
+
+    #[doc = "Adapter turning any [`Iterator`] yielding `Result<BodyFrame<D, T>, E>` into a synchronous [`Body`]."]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct IterBody<I> { inner: I }
+    impl<I> IterBody<I> {
+        #[doc = "Creates a new [`IterBody`] wrapping `inner`."] #[inline(always)] pub const fn new(inner: I) -> Self { Self { inner } }
+        #[doc = "Returns a shared reference to the underlying iterator."] #[inline(always)] pub const fn get_ref(&self) -> &I { &self.inner }
+        #[doc = "Returns a mutable reference to the underlying iterator."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut I { &mut self.inner }
+        #[doc = "Unwraps and returns the underlying iterator."] #[inline(always)] pub fn into_inner(self) -> I { self.inner }
+    }
+    impl<I, D, T, E> Body for IterBody<I> where I: Iterator<Item = Result<BodyFrame<D, T>, E>>, D: AsRef<[u8]> {
+        type Data = D; type Trailers = T; type Error = E;
+        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> { self.inner.next().transpose() }
+    }
+
+    #[doc = "Streaming [`Body`] combinator concatenating two bodies sequentially."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Chain<A, B> { first: A, second: B, first_done: bool }
+    impl<A, B> Chain<A, B> {
+        #[doc = "Creates a new [`Chain`] yielding all frames from `first`, followed by all frames from `second`."] #[inline(always)] pub const fn new(first: A, second: B) -> Self { Self { first, second, first_done: false } }
+        #[doc = "Returns a shared reference to the first body."] #[inline(always)] pub const fn first_ref(&self) -> &A { &self.first }
+        #[doc = "Returns a mutable reference to the first body."] #[inline(always)] pub const fn first_mut(&mut self) -> &mut A { &mut self.first }
+        #[doc = "Returns a shared reference to the second body."] #[inline(always)] pub const fn second_ref(&self) -> &B { &self.second }
+        #[doc = "Returns a mutable reference to the second body."] #[inline(always)] pub const fn second_mut(&mut self) -> &mut B { &mut self.second }
+        #[doc = "Unwraps and returns `(first, second)`."] #[inline(always)] pub fn into_inner(self) -> (A, B) { (self.first, self.second) }
+    }
+    impl<A: Body, B: Body<Data = A::Data, Trailers = A::Trailers, Error = A::Error>> Body for Chain<A, B> {
+        type Data = A::Data; type Trailers = A::Trailers; type Error = A::Error;
+        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
+            if !self.first_done { match self.first.next_frame()? { Some(frame) => return Ok(Some(frame)), None => self.first_done = true } }
+            self.second.next_frame()
+        }
+        #[inline(always)] fn is_end_stream(&self) -> bool { (self.first_done || self.first.is_end_stream()) && self.second.is_end_stream() }
+        #[inline] fn size_hint(&self) -> SizeHint {
+            if self.first_done { return self.second.size_hint(); }
+            let (a, b) = (self.first.size_hint(), self.second.size_hint());
+            SizeHint::new(a.lower.saturating_add(b.lower), match (a.upper, b.upper) { (Some(au), Some(bu)) => au.checked_add(bu), _ => None })
+        }
+    }
+
+    #[doc = "Streaming [`Body`] combinator that stops polling the inner body once `Ok(None)` has been observed."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Fuse<B> { inner: B, done: bool }
+    impl<B> Fuse<B> {
+        #[doc = "Creates a new [`Fuse`] combinator wrapping `inner`."] #[inline(always)] pub const fn new(inner: B) -> Self { Self { inner, done: false } }
+        impl_inner_accessors!();
+    }
+    impl<B: Body> Body for Fuse<B> {
+        type Data = B::Data; type Trailers = B::Trailers; type Error = B::Error;
+        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
+            if self.done { return Ok(None); }
+            let frame = self.inner.next_frame()?;
+            if frame.is_none() { self.done = true; }
+            Ok(frame)
+        }
+        #[inline(always)] fn is_end_stream(&self) -> bool { self.done || self.inner.is_end_stream() }
+        #[inline(always)] fn size_hint(&self) -> SizeHint { if self.done { SizeHint::with_exact(0) } else { self.inner.size_hint() } }
+    }
+
+    #[doc = "Streaming [`Body`] combinator invoking an inspection closure `F` on every yielded [`BodyFrame`]."]
+    #[derive(Clone, Copy, Debug)] pub struct InspectFrame<B, F> { inner: B, f: F }
+    impl<B, F> InspectFrame<B, F> {
+        #[doc = "Creates a new [`InspectFrame`] combinator over `inner` and inspection closure `f`."] #[inline(always)] pub const fn new(inner: B, f: F) -> Self { Self { inner, f } }
+        impl_inner_accessors!();
+    }
+    impl<B: Body, F: FnMut(&BodyFrame<B::Data, B::Trailers>)> Body for InspectFrame<B, F> {
+        type Data = B::Data; type Trailers = B::Trailers; type Error = B::Error;
+        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
+            let frame = self.inner.next_frame()?;
+            if let Some(ref f) = frame { (self.f)(f); }
+            Ok(frame)
+        }
+        #[inline(always)] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
+        #[inline(always)] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
+    }
+
+    #[doc = "Streaming [`Body`] combinator invoking an inspection closure `F` on every yielded error."]
+    #[derive(Clone, Copy, Debug)] pub struct InspectErr<B, F> { inner: B, f: F }
+    impl<B, F> InspectErr<B, F> {
+        #[doc = "Creates a new [`InspectErr`] combinator over `inner` and error-inspection closure `f`."] #[inline(always)] pub const fn new(inner: B, f: F) -> Self { Self { inner, f } }
+        impl_inner_accessors!();
+    }
+    impl<B: Body, F: FnMut(&B::Error)> Body for InspectErr<B, F> {
+        type Data = B::Data; type Trailers = B::Trailers; type Error = B::Error;
+        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
+            let res = self.inner.next_frame();
+            if let Err(ref e) = res { (self.f)(e); }
+            res
+        }
+        #[inline(always)] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
+        #[inline(always)] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
+    }
+
+    #[doc = "Iterator adapter yielding `Result<BodyFrame<B::Data, B::Trailers>, B::Error>` from any [`Body`]."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct BodyFrames<B> { inner: B }
+    impl<B> BodyFrames<B> {
+        #[doc = "Creates a new [`BodyFrames`] iterator wrapping `inner`."] #[inline(always)] pub const fn new(inner: B) -> Self { Self { inner } }
+        impl_inner_accessors!();
+    }
+    impl<B: Body> Iterator for BodyFrames<B> {
+        type Item = Result<BodyFrame<B::Data, B::Trailers>, B::Error>;
+        #[inline] fn next(&mut self) -> Option<Self::Item> { self.inner.next_frame().transpose() }
+    }
+
+    #[doc = "Iterator adapter yielding `Result<B::Data, B::Error>` payload chunks from any [`Body`], skipping trailers."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct BodyDataIter<B> { inner: B }
+    impl<B> BodyDataIter<B> {
+        #[doc = "Creates a new [`BodyDataIter`] iterator wrapping `inner`."] #[inline(always)] pub const fn new(inner: B) -> Self { Self { inner } }
+        impl_inner_accessors!();
+    }
+    impl<B: Body> Iterator for BodyDataIter<B> {
+        type Item = Result<B::Data, B::Error>;
+        #[inline] fn next(&mut self) -> Option<Self::Item> {
+            loop {
+                match self.inner.next_frame() {
+                    Ok(Some(BodyFrame::Data(d))) => return Some(Ok(d)),
+                    Ok(Some(BodyFrame::Trailers(_))) => continue,
+                    Ok(None) => return None,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "alloc")] #[doc = "Type-erased, heap-allocated [`Body`] backed by dynamic dispatch."]
     pub struct BoxBody<D, T = (), E = Infallible> { inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> + Send + 'static> }
     #[cfg(feature = "alloc")] impl<D, T, E> fmt::Debug for BoxBody<D, T, E> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("BoxBody").finish_non_exhaustive() } }
@@ -169,6 +352,32 @@ compact_items! {
         #[doc = "Boxes any compatible `Send + 'static` [`Body`] behind dynamic dispatch."] #[inline] pub fn new<B: Body<Data = D, Trailers = T, Error = E> + Send + 'static>(body: B) -> Self { Self { inner: alloc::boxed::Box::new(body) } }
     }
     #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> Body for BoxBody<D, T, E> {
+        type Data = D; type Trailers = T; type Error = E;
+        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> { self.inner.next_frame() }
+        #[inline] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
+        #[inline] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
+    }
+
+    #[cfg(feature = "alloc")] #[doc = "Type-erased, heap-allocated `!Send` [`Body`] for single-threaded dynamic dispatch."]
+    pub struct LocalBoxBody<D, T = (), E = Infallible> { inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> + 'static> }
+    #[cfg(feature = "alloc")] impl<D, T, E> fmt::Debug for LocalBoxBody<D, T, E> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("LocalBoxBody").finish_non_exhaustive() } }
+    #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> LocalBoxBody<D, T, E> {
+        #[doc = "Boxes any compatible `'static` [`Body`] (including `!Send` bodies) behind dynamic dispatch."] #[inline] pub fn new<B: Body<Data = D, Trailers = T, Error = E> + 'static>(body: B) -> Self { Self { inner: alloc::boxed::Box::new(body) } }
+    }
+    #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> Body for LocalBoxBody<D, T, E> {
+        type Data = D; type Trailers = T; type Error = E;
+        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> { self.inner.next_frame() }
+        #[inline] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
+        #[inline] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
+    }
+
+    #[cfg(feature = "alloc")] #[doc = "Type-erased, heap-allocated `Send + Sync` [`Body`] backed by dynamic dispatch."]
+    pub struct SyncBoxBody<D, T = (), E = Infallible> { inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> + Send + Sync + 'static> }
+    #[cfg(feature = "alloc")] impl<D, T, E> fmt::Debug for SyncBoxBody<D, T, E> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("SyncBoxBody").finish_non_exhaustive() } }
+    #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> SyncBoxBody<D, T, E> {
+        #[doc = "Boxes any compatible `Send + Sync + 'static` [`Body`] behind dynamic dispatch."] #[inline] pub fn new<B: Body<Data = D, Trailers = T, Error = E> + Send + Sync + 'static>(body: B) -> Self { Self { inner: alloc::boxed::Box::new(body) } }
+    }
+    #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> Body for SyncBoxBody<D, T, E> {
         type Data = D; type Trailers = T; type Error = E;
         #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> { self.inner.next_frame() }
         #[inline] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
