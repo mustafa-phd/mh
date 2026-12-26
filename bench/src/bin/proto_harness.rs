@@ -21,7 +21,19 @@ items! {
             _ => Err("unknown_mode"),
         }
     }
-    fn run_server(addr: &str, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> { let l = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?; eprintln!("[proto_harness] {tag} listening on {}", l.local_addr().map_err(|e| e.to_string())?); for inc in l.incoming() { handle(inc.map_err(|e| format!("accept error: {e}"))?); } Ok(()) }
+    fn run_server(addr: &str, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> {
+        let l = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+        eprintln!("[proto_harness] {tag} listening on {}", l.local_addr().map_err(|e| e.to_string())?);
+        for inc in l.incoming() {
+            match inc {
+                Ok(stream) => {
+                    std::thread::spawn(move || handle(stream));
+                }
+                Err(e) => eprintln!("[proto_harness] {tag} accept error: {e}"),
+            }
+        }
+        Ok(())
+    }
     fn emit_qlog_trace(path: &Path) -> Result<usize, String> {
         if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p).map_err(|e| format!("create_dir_all: {e}"))?; }
         let (mut vb, mut blk, mut dec, mut sc) = ([0u8; 8], Vec::new(), QpackDecoder::new(0, 0), QpackScratch::new());
@@ -80,7 +92,7 @@ items! {
             ProtoCmd::SelfTest => run_res(run_self_test().map_err(|e| format!("FAIL: {e}"))),
             ProtoCmd::Stdin(m) => { let mut b = Vec::new(); if std::io::stdin().read_to_end(&mut b).is_err() { return ExitCode::FAILURE; } run_stdin_bytes(&m, &b) }
             ProtoCmd::TcpServer(a) => run_res(run_server(&a, "h1", serve_h1_conn)),
-            ProtoCmd::H2TcpServer(a) => run_res(run_server(&a, "h2c", |s| serve_h2_conn(s, b"ok", b"proto"))),
+            ProtoCmd::H2TcpServer(a) => run_res(run_server(&a, "h2c", |s| serve_h2_conn(s, b"ok-marbhttp-h2c", b"proto"))),
             ProtoCmd::EmitQlog(p) => run_res(emit_qlog_trace(&p).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {}", p.display()))),
             ProtoCmd::DumpGrammarSeeds(d) => run_res(dump_grammar_seeds(&d).map(|n| println!("proto_harness: wrote {n} grammar seed files to {}", d.display()))),
         }

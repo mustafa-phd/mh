@@ -4,7 +4,7 @@ items! {
     use std::process::ExitCode;
     use bench::{die_arg, diff_oracle::{log_capped, mutate_bytes, parse_fuzz_cli, unpack_seeds, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_header_map_invariants, verify_http_message_oracle, verify_range_parity, verify_request_oracle_and_validate_headers, verify_static_protocol_invariants, verify_uri_invariants, ResponseOracle, Rng, SEED_BODY, SEED_CHUNKED, SEED_COND, SEED_H2, SEED_H3, SEED_HMAP, SEED_HTTP1_REQ, SEED_HTTP1_RESP, SEED_RANGE, SEED_URI}, kani_proofs, DiffReport};
     const MODES: usize = 10;
-    const TOKS: &[&[u8]] = &[b"\r\n", b"\n", b"\x00", b": ", b";", b"&", b"=", b"%", b"\x54\x00", b"\x40\x41\x00", b"\x68\x43\x04\x00\x00\x00\x00", b"\xb8\xae\x00", b"0\r\n\r\n", b"data: ", b"--bnd\r\n"];
+    const TOKS: &[&[u8]] = &[b"\r\n", b"\n", b"\x00", b": ", b";", b"&", b"=", b"%", b"\x01\x00", b"\x03\x01\x00", b"\x05\x06\x00\x00\x00\xd1\xd7\xc1", b"\x0d\x01\x02", b"\x41\x00", b"\x54\x00", b"\x40\x41\x00", b"\x68\x43\x04\x00\x00\x00\x00", b"\xb8\xae\x00", b"0\r\n\r\n", b"data: ", b"--bnd\r\n"];
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct FuzzAllReport { totals: [usize; MODES], fails: [usize; MODES] }
     impl DiffReport for FuzzAllReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
 

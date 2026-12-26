@@ -104,8 +104,9 @@ items! {
         let mut h2_c: Vec<&[u8]> = SEED_H2.to_vec();
         h2_c.extend_from_slice(h2_smug);
         let (h3_res, h3_smug): (&[&[u8]], &[&[u8]]) = (&[b"\x02\x00", b"\x06\x00", b"\x08\x00", b"\x09\x00"], &[b"\x00\x00\xd1\xd7\xc1\x23x-a\x0bv\r\nX-Smug: 1"]);
+        let h3_push_wt: &[&[u8]] = &[b"\x0d\x01\x02", b"\x03\x01\x01", b"\x05\x06\x00\x00\x00\xd1\xd7\xc1", b"\x01\x00", b"\x54\x00", b"\x41\x00", b"\xb8\xae\x00", b"\x68\x43\x04\x00\x00\x00\x00"];
         let mut h3_c: Vec<&[u8]> = SEED_H3.to_vec();
-        h3_c.extend_from_slice(h3_res); h3_c.extend_from_slice(h3_smug);
+        h3_c.extend_from_slice(h3_res); h3_c.extend_from_slice(h3_smug); h3_c.extend_from_slice(h3_push_wt);
         let (h, mut r, sec_cfg) = (bench::REQ_B430, SecDiffReport::default(), SecureConfig::new());
         if let Err(e) = verify_static_protocol_invariants() { record_capped(&mut r.fails[12], usize::MAX, || format!("STATIC-PROTO {e}")); }
         (r.totals[0], r.fails[0], r.totals[3], r.fails[3]) = sweep_msg::<RequestOracle>(h, req_c, &[h, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"], trunc_stride, &mut r);
