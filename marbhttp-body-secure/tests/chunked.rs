@@ -521,6 +521,18 @@ mod secure_chunked_trailer_and_hash_guards {
             assert_eq!((be.finish_with_allowed_trailers([(b"X-Alpha".as_slice(), b"1".as_slice())], rt, &mut SliceSink::new(&mut buf)), be.finish_with_allowed_trailers([(b"X-Gamma".as_slice(), b"1".as_slice())], rt, &mut SliceSink::new(&mut buf))), (Err(EncodeError::ForbiddenTrailer), Err(EncodeError::ForbiddenTrailer)));
             let mut sink2 = SliceSink::new(&mut buf);
             assert_eq!((be.finish_with_allowed_trailers([(b"X-Beta".as_slice(), b"ok".as_slice())], rt, &mut sink2), sink2.as_slice()), (Ok(17), b"0\r\nX-Beta: ok\r\n\r\n".as_slice()));
+
+            // Wave 36a: empty trailer iterator fast path skips 320B TrailerAllowlist build when <= 16,
+            // while still failing closed when allowlist overflows (> 16).
+            let empty: [(&[u8], &[u8]); 0] = [];
+            let mut s_empty = SliceSink::new(&mut buf);
+            assert_eq!(marbhttp_body_secure::encode_chunk_end_with_trailers_config(empty, &marbhttp_body_secure::SecureBodyConfig::new(), Some(&[b"X-Ok".as_slice()]), &mut s_empty), Ok(5));
+            assert_eq!(s_empty.as_slice(), b"0\r\n\r\n");
+            assert_eq!(marbhttp_body_secure::encode_chunk_end_with_trailers_config(empty, &marbhttp_body_secure::SecureBodyConfig::new(), Some(TOO_MANY_17_NAMES), &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+            assert_eq!(SecureChunkedEncoder::new().finish_with_allowed_trailers(empty, &[b"X-Ok"], &mut SliceSink::new(&mut buf)), Ok(5));
+            assert_eq!(SecureChunkedEncoder::new().finish_with_allowed_trailers(empty, TOO_MANY_17_NAMES, &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+            assert_eq!(SecureBodyEncoder::new(Framing::Chunked).finish_with_allowed_trailers(empty, &[b"X-Ok"], &mut SliceSink::new(&mut buf)), Ok(5));
+            assert_eq!(SecureBodyEncoder::new(Framing::Chunked).finish_with_allowed_trailers(empty, TOO_MANY_17_NAMES, &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
         }
 
         #[test] fn extend_from_trailer_header_is_atomic_on_error_and_fails_closed_on_overflow() {

@@ -187,4 +187,77 @@ compact_items! {
         let err = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)).write_body(IoErrBody).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::BrokenPipe);
     }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn wave36a_body_reader_and_writer_hot_paths() {
+        use marbhttp_body::{BodyConfig, BodyDecoder, BodyEncoder, BodyReader, BodyWriter, Framing};
+        use std::io::{self, Cursor, Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. BodyReader::collect_bounded rejects Content-Length > max_bytes BEFORE doing any I/O.
+        struct PanicOnRead;
+        impl Read for PanicOnRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("collect_bounded must reject oversized Content-Length before reading");
+            }
+        }
+        let mut r = BodyReader::<_, _, 64>::new(PanicOnRead, BodyDecoder::new(Framing::ContentLength(100), BodyConfig::new()).unwrap());
+        let err = r.collect_bounded(50).unwrap_err();
+        assert!(matches!(err, LimitedError::LimitExceeded(_)));
+
+        // 2. BodyReader::read coalesces multiple already-buffered small chunks into one read() call.
+        let chunked = b"2\r\nab\r\n2\r\ncd\r\n2\r\nef\r\n0\r\n\r\n";
+        let mut r2 = BodyReader::<_, _, 64>::new(Cursor::new(&chunked[..]), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+        let mut out = [0u8; 16];
+        let n = r2.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"abcdef");
+        assert_eq!(r2.read(&mut out).unwrap(), 0);
+
+        // 3. BodyReader::read_to_end direct-reads Content-Length payload into destination Vec.
+        let payload = vec![b'x'; 5000];
+        let mut r3 = BodyReader::<_, _, 64>::new(Cursor::new(payload.as_slice()), BodyDecoder::new(Framing::ContentLength(5000), BodyConfig::new()).unwrap());
+        let mut dst = Vec::new();
+        assert_eq!(r3.read_to_end(&mut dst).unwrap(), 5000);
+        assert_eq!(dst, payload);
+
+        // 4. BodyWriter counts underlying write calls: non-chunked, small chunked, and single-frame write_body coalescing.
+        struct CountingWriter {
+            buf: Vec<u8>,
+            writes: AtomicUsize,
+        }
+        impl CountingWriter {
+            fn new() -> Self { Self { buf: Vec::new(), writes: AtomicUsize::new(0) } }
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                self.buf.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+
+        // Small chunked write (<=116 and <=500) coalesces into a single underlying write call.
+        let mut cw = BodyWriter::new(CountingWriter::new(), BodyEncoder::new(Framing::Chunked));
+        cw.write_all(b"hello").unwrap();
+        assert_eq!(cw.get_ref().writes.load(Ordering::Relaxed), 1);
+        cw.write_all(&[b'y'; 200]).unwrap();
+        assert_eq!(cw.get_ref().writes.load(Ordering::Relaxed), 2);
+        let inner = cw.finish().unwrap();
+        assert_eq!(inner.writes.load(Ordering::Relaxed), 3);
+
+        // Single-frame Full body into chunked BodyWriter coalesces chunk + final 0\r\n\r\n into 1 write!
+        let cw2 = BodyWriter::new(CountingWriter::new(), BodyEncoder::new(Framing::Chunked))
+            .write_body(Full::new(b"single-frame".as_slice()))
+            .unwrap();
+        assert_eq!(cw2.writes.load(Ordering::Relaxed), 1);
+        assert_eq!(cw2.buf, b"c\r\nsingle-frame\r\n0\r\n\r\n");
+
+        // Non-chunked Content-Length BodyWriter writes directly in 1 call.
+        let mut cw3 = BodyWriter::new(CountingWriter::new(), BodyEncoder::new(Framing::ContentLength(5)));
+        cw3.write_all(b"exact").unwrap();
+        assert_eq!(cw3.get_ref().writes.load(Ordering::Relaxed), 1);
+        assert_eq!(cw3.finish().unwrap().buf, b"exact");
+    }
 }
