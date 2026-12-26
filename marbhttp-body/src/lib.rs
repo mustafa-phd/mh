@@ -356,7 +356,7 @@ compact_items! {
                 base }
         } else { find_simd_swar(s, |b| (b == b'\r') | (b == b'\n'), |w| w.wrapping_sub(SWAR_LT_0E) & !w & SWAR_HI) };
         while i < s.len() { if (COLON && s[i] == b':') || s[i] == b'\r' || s[i] == b'\n' { return i; } i += 1; } usize::MAX }
-    #[cold] #[inline(never)] fn scan_trailer_line_malformed(s: &[u8], lim_s: &[u8], col: usize, max_line: usize) -> R<Option<(usize, usize, usize)>> {
+    #[cold] #[inline(never)] fn scan_trailer_line_malformed(s: &[u8], lim_s: &[u8], col: usize, max_line: usize) -> R<Option<(usize, usize, usize, bool)>> {
         if lim_s[col] == b':' && scan_bytes_swar::<false>(&lim_s[1..]) == usize::MAX && s.len() <= max_line { return Ok(None); }
         Err(BE::MalformedTrailer) }
     #[cold] #[inline(never)] fn consume_crlf_slow(s: &[u8], st: bool) -> Result<&[u8], bool> { match s.first() { None => Err(true), Some(&b'\r') => Err(s.len() < 2), Some(&b'\n') if !st => Ok(&s[1..]), _ => Err(false) } }
@@ -364,14 +364,25 @@ compact_items! {
     #[inline(always)] fn overhead_exceeded(r: u64, d: u64) -> bool { r.saturating_sub(d) >= 102_400 && d < (r >> 2) }
     #[inline(always)] fn trailer_overhead_limit(s: u64, t: u64, base: u64) -> usize { if overhead_exceeded(s, t) { usize::try_from(t.saturating_add(102_400).max(t.saturating_add(1).saturating_mul(4)).saturating_sub(base)).unwrap_or(usize::MAX) } else { usize::MAX } }
     #[inline(always)] fn eol_after(b: &[u8], s: &[u8], er: usize, st: bool) -> R<Option<usize>> { match consume_crlf(&s[er..], st) { Ok(r) => Ok(Some(b.len() - r.len())), Err(true) => Ok(None), Err(false) => Err(BE::MalformedTrailer) } }
-    #[doc(hidden)] #[inline(always)] pub fn scan_trailer_line(buf: &[u8], pos: usize, strict_crlf: bool, max_line: usize) -> R<Option<(usize, usize, usize)>> {
+    #[doc(hidden)] #[inline(always)] pub fn scan_trailer_line_checked<const CHECK_CTL: bool>(buf: &[u8], pos: usize, strict_crlf: bool, max_line: usize) -> R<Option<(usize, usize, usize, bool)>> {
         let Some(s) = buf.get(pos..) else { return Ok(None) }; let lim_s = &s[..s.len().min(max_line.saturating_add(1))]; let col = scan_bytes_swar::<true>(lim_s);
         if col == usize::MAX { return if s.len() > max_line { Err(BE::MalformedTrailer) } else { Ok(None) }; }
         if col == 0 || lim_s[col] != b':' { return scan_trailer_line_malformed(s, lim_s, col, max_line); }
-        let rel_eol = scan_bytes_swar::<false>(&lim_s[col + 1..]);
-        if rel_eol == usize::MAX { return if s.len() > max_line { Err(BE::MalformedTrailer) } else { Ok(None) }; } let er = col + 1 + rel_eol;
+        let (er, val_ok) = if CHECK_CTL {
+            match scan_val_ctl_or_eol(&lim_s[col + 1..]) {
+                Ok(Some(rel)) => (col + 1 + rel, true),
+                Ok(None) => return if s.len() > max_line { Err(BE::MalformedTrailer) } else { Ok(None) },
+                Err(ctl) => { let rel = scan_bytes_swar::<false>(&lim_s[col + 2 + ctl..]); if rel == usize::MAX { return if s.len() > max_line { Err(BE::MalformedTrailer) } else { Ok(None) }; } (col + 2 + ctl + rel, false) }
+            }
+        } else {
+            let rel_eol = scan_bytes_swar::<false>(&lim_s[col + 1..]);
+            if rel_eol == usize::MAX { return if s.len() > max_line { Err(BE::MalformedTrailer) } else { Ok(None) }; }
+            (col + 1 + rel_eol, true)
+        };
         let after = if starts_with_crlf(&s[er..]) { pos + er + 2 } else if let Some(a) = eol_after(buf, s, er, strict_crlf)? { a } else { return Ok(None); };
-        Ok(Some((col, pos + er, after))) }
+        Ok(Some((col, pos + er, after, val_ok))) }
+    #[doc(hidden)] #[inline(always)] pub fn scan_trailer_line(buf: &[u8], pos: usize, strict_crlf: bool, max_line: usize) -> R<Option<(usize, usize, usize)>> {
+        scan_trailer_line_checked::<false>(buf, pos, strict_crlf, max_line).map(|o| o.map(|(c, e, a, _)| (c, e, a))) }
     const EXT_CLASS: [u8; 256] = { let (mut t, mut i) = ([0u8; 256], 0usize); while i < 256 { t[i] = match i as u8 { b' ' | b'\t' => 1, b';' => 2, b'=' => 3, b'"' => 4, b'\\' => 5, b'\r' => 8, b'\n' => 9, _ if TE_TOKEN_CHARS[i] => 6, 0x20..=0x7E | 0x80..=0xFF => 7, _ => 0 }; i += 1; } t };
     const EXT_TRANS: [u8; 11 * 16] = {
         let (mut t, mut c, mut k) = ([15u8; 11 * 16], 0usize, 1usize); while c < 16 { t[16 + c] = 14; c += 1; } while k <= 7 { t[128 + k] = 7; k += 1; }
