@@ -358,18 +358,21 @@ fn encode_addr_capsule_iter<S: ByteSink + ?Sized, I: ExactSizeIterator<Item = (u
         encode_varint_into(capsule_type, out)?;
         encode_varint_into(payload_len, out)?;
         for (req_id, addr, prefix_len) in entries {
-            encode_varint_into(req_id, out)?;
+            let mut entry = [0u8; 26];
+            let mut sink = marbhttp_header_secure::SliceSink::new(&mut entry);
+            encode_varint_into(req_id, &mut sink)?;
             match addr {
                 IpAddr::V4(v4) => {
-                    out.try_extend_from_slice(&[4])?;
-                    out.try_extend_from_slice(&v4.octets())?;
+                    sink.try_push(4)?;
+                    sink.try_extend_from_slice(&v4.octets())?;
                 }
                 IpAddr::V6(v6) => {
-                    out.try_extend_from_slice(&[6])?;
-                    out.try_extend_from_slice(&v6.octets())?;
+                    sink.try_push(6)?;
+                    sink.try_extend_from_slice(&v6.octets())?;
                 }
             }
-            out.try_extend_from_slice(&[prefix_len])?;
+            sink.try_push(prefix_len)?;
+            out.try_extend_from_slice(sink.as_slice())?;
         }
         Ok(())
     })
@@ -400,18 +403,23 @@ pub fn encode_route_advertisement<S: ByteSink + ?Sized>(ranges: &[IpAddressRange
         for &r in ranges {
             match (r.start, r.end) {
                 (IpAddr::V4(sv), IpAddr::V4(ev)) => {
-                    out.try_extend_from_slice(&[4])?;
-                    out.try_extend_from_slice(&sv.octets())?;
-                    out.try_extend_from_slice(&ev.octets())?;
+                    let mut entry = [0u8; 10];
+                    entry[0] = 4;
+                    entry[1..5].copy_from_slice(&sv.octets());
+                    entry[5..9].copy_from_slice(&ev.octets());
+                    entry[9] = r.ip_protocol;
+                    out.try_extend_from_slice(&entry)?;
                 }
                 (IpAddr::V6(sv), IpAddr::V6(ev)) => {
-                    out.try_extend_from_slice(&[6])?;
-                    out.try_extend_from_slice(&sv.octets())?;
-                    out.try_extend_from_slice(&ev.octets())?;
+                    let mut entry = [0u8; 34];
+                    entry[0] = 6;
+                    entry[1..17].copy_from_slice(&sv.octets());
+                    entry[17..33].copy_from_slice(&ev.octets());
+                    entry[33] = r.ip_protocol;
+                    out.try_extend_from_slice(&entry)?;
                 }
                 _ => return Err(H3Error::CapsuleError),
             }
-            out.try_extend_from_slice(&[r.ip_protocol])?;
         }
         Ok(())
     })

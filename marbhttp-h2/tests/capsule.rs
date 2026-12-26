@@ -1,10 +1,8 @@
-use marbhttp_h2::{decode_capsule, encode_capsule, encode_frame, ByteSink, Capsule, CapsuleReader, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, SliceSink, StreamState, CAPSULE_TYPE_DATAGRAM};
+#[path = "common/frame.rs"]
+mod frame;
 
-fn enc_frame(frame: &Frame<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_frame(frame, &mut out).unwrap();
-    out
-}
+use frame::enc_frame;
+use marbhttp_h2::{decode_capsule, encode_capsule, ByteSink, Capsule, CapsuleReader, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, SliceSink, StreamState, CAPSULE_TYPE_DATAGRAM};
 
 fn setup_ext_connect_pair(srv_cfg: H2Config) -> (H2Connection, H2Connection) {
     let mut srv = H2Connection::new(srv_cfg.with_require_preface(false).with_enable_connect_protocol(true));

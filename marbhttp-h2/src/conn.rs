@@ -9,7 +9,7 @@ use crate::{
     h2c::{decode_h2c_settings_state, parse_h2c_upgrade_into_scratch, precheck_h2c_upgrade, H2cPreLine},
     hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE},
     lifecycle::{PendingLocalSettings, PendingReply, StreamRecvWindow, TimerState},
-    outbound::{with_lowered_name, write_header_frames, H2OutboundKind, H2OutboundMeta, H2OutboundValidator, OutboundEncoder, OutboundHeaders},
+    outbound::{write_header_frames, H2OutboundKind, H2OutboundMeta, H2OutboundValidator, OutboundEncoder, OutboundHeaders},
     sched::{next_seed32, StreamEntry, StreamInit, StreamQueues, StreamTable, QUEUE_READY, QUEUE_WRITABLE, SLOT_NONE},
     validate::{validate_h2_response, validate_h2_trailers, validate_req_cold, H2RequestHead, H2ResponseHead, RequestMethod},
 };
@@ -1161,31 +1161,6 @@ impl H2Connection {
                 }
             }
         }
-        match headers {
-            OutboundHeaders::Pairs(h) => {
-                for &(n, v) in &h[prefix_n..] {
-                    val.push(n, v)?;
-                }
-            }
-            OutboundHeaders::Modes(h) => {
-                for &(n, v, _) in &h[prefix_n..] {
-                    val.push(n, v)?;
-                }
-            }
-            OutboundHeaders::Head { prefix, headers: hm, skip_host } => {
-                for &(n, v) in prefix {
-                    val.push(n, v)?;
-                }
-                for (n, v) in hm.iter() {
-                    if skip_host && n.eq_ignore_ascii_case(b"host") {
-                        continue;
-                    }
-                    with_lowered_name(n, |ln| val.push(ln, v))?;
-                }
-            }
-        }
-        let meta = val.finish()?;
-        let extra = check_precond(self, meta)?;
         let (had_outbound, (saved_min, saved_fin)) = (self.outbound.is_some(), self.cold.as_deref().map_or((None, None), |c| (c.outbound_pending_min, c.outbound_pending_final)));
         let ob = self.ensure_outbound();
         ob.buf.clear();
@@ -1193,46 +1168,37 @@ impl H2Connection {
         if prefix_n > 0 {
             ob.buf.extend_from_slice(&prefix_bytes[..prefix_n]);
         }
-        let deferred = if out.is_unbounded() {
-            ob.hpack.encode_prevalidated_direct(headers, prefix_n, &mut ob.buf);
-            None
-        } else {
-            Some(ob.hpack.encode_prevalidated_deferred(headers, prefix_n, &mut ob.buf))
-        };
-        let payload_len = ob.buf.len() - FRAME_HEADER_LEN;
-        let write_res = if payload_len <= max_f as usize {
-            let mut hdr = [0u8; FRAME_HEADER_LEN];
-            FrameHeader { length: payload_len as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }
-                .encode(&mut hdr)
-                .and_then(|()| {
-                    ob.buf[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-                    out.try_extend_from_slice(&ob.buf).map_err(H2Error::from)
-                })
-                .map(|()| ob.buf.len())
-        } else {
-            write_header_frames(stream_id, end_stream, &ob.buf[FRAME_HEADER_LEN..], max_f, out)
-        };
-        match write_res {
-            Ok(w) => {
-                if let Some(log) = deferred {
-                    ob.hpack.commit_tx_log(&log);
-                }
-                ob.hpack.commit_pending_size_updates();
-                if let Some(t) = self.timers_mut_existing() {
-                    t.reset_ping_strikes = true;
-                }
-                Ok((meta, extra, w))
+        let log_res = ob.hpack.encode_validated_deferred(headers, prefix_n, &mut val, &mut ob.buf);
+        let res = log_res.and_then(|log| {
+            let meta = val.finish()?;
+            let extra = check_precond(self, meta)?;
+            let ob = self.ensure_outbound();
+            let payload_len = ob.buf.len() - FRAME_HEADER_LEN;
+            let w = if payload_len <= max_f as usize {
+                let mut hdr = [0u8; FRAME_HEADER_LEN];
+                FrameHeader { length: payload_len as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut hdr)?;
+                ob.buf[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+                out.try_extend_from_slice(&ob.buf).map_err(H2Error::from)?;
+                ob.buf.len()
+            } else {
+                write_header_frames(stream_id, end_stream, &ob.buf[FRAME_HEADER_LEN..], max_f, out)?
+            };
+            ob.hpack.commit_tx_log(&log);
+            ob.hpack.commit_pending_size_updates();
+            if let Some(t) = self.timers_mut_existing() {
+                t.reset_ping_strikes = true;
             }
-            Err(e) => {
-                if !had_outbound {
-                    self.outbound = None;
-                }
-                if let Some(c) = self.cold.as_deref_mut() {
-                    (c.outbound_pending_min, c.outbound_pending_final) = (saved_min, saved_fin);
-                }
-                Err(e)
+            Ok((meta, extra, w))
+        });
+        if res.is_err() {
+            if !had_outbound {
+                self.outbound = None;
+            }
+            if let Some(c) = self.cold.as_deref_mut() {
+                (c.outbound_pending_min, c.outbound_pending_final) = (saved_min, saved_fin);
             }
         }
+        res
     }
     #[inline(always)]
     fn advance_last_remote_stream_id(&mut self, sid: u32, inclusive: bool) {

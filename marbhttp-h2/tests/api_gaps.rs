@@ -1,20 +1,14 @@
+#[path = "common/frame.rs"]
+mod frame;
+#[path = "common/headers.rs"]
+mod headers;
+
+use frame::enc_frame;
+use headers::enc_headers;
 use marbhttp_h2::{
-    encode_frame, parse_frame, verify_preface, ErrorCode, ErrorScope, FeedError, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Error, H2Event, H2Framing, HpackEncoder, SecureError, Setting, SettingId,
-    CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
+    parse_frame, verify_preface, ErrorCode, ErrorScope, FeedError, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Error, H2Event, H2Framing, SecureError, Setting, SettingId, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
 };
 use std::error::Error;
-
-fn enc_frame(frame: &Frame<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_frame(frame, &mut out).unwrap();
-    out
-}
-
-fn enc_headers(headers: &[(&[u8], &[u8])], table_size: usize) -> Vec<u8> {
-    let (mut enc, mut out) = (HpackEncoder::new(table_size), Vec::new());
-    enc.encode_into(headers, &mut out);
-    out
-}
 
 #[test]
 fn verify_preface_valid_incomplete_and_invalid() {
