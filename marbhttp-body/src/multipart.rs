@@ -271,6 +271,34 @@ compact_items! {
         #[doc = "Unescapes RFC 9110 `quoted-pair` sequences in `filename` into `buf` while strictly rejecting control bytes."] #[inline] pub fn unescape_filename<'b>(&self, buf: &'b mut [u8]) -> Result<Option<&'b [u8]>, ME> { self.filename.map(|raw| unescape_param_no_ctl(raw, buf)).transpose() }
         #[doc = "Resolves the effective UTF-8 filename per RFC 6266 §4.3 (`filename*` preferred over unescaped `filename`)."] #[inline] pub fn resolved_filename<'b>(&self, buf: &'b mut [u8]) -> Result<Option<&'b str>, ME> { if let Some(raw) = self.filename_ext { return Ok(Some(decode_rfc8187_utf8(raw, buf)?)); } self.filename.map(|raw| core::str::from_utf8(unescape_param_no_ctl(raw, buf)?).map_err(|_| ME::InvalidContentDisposition)).transpose() }
     }
+    impl<'a> TryFrom<ContentDisposition<'a>> for marbhttp_header_secure::content_disposition::ContentDisposition<'a> {
+        type Error = marbhttp_header_secure::content_disposition::DispositionError;
+        #[inline]
+        fn try_from(cd: ContentDisposition<'a>) -> Result<Self, Self::Error> {
+            use marbhttp_header_secure::content_disposition::{DispositionType, _parse_ext_value};
+            let kind = if cd.disposition_type.eq_ignore_ascii_case(b"inline") { DispositionType::Inline }
+            else if cd.disposition_type.eq_ignore_ascii_case(b"attachment") { DispositionType::Attachment }
+            else if cd.disposition_type.eq_ignore_ascii_case(b"form-data") { DispositionType::FormData }
+            else { DispositionType::Other(cd.disposition_type) };
+            let filename_ext = cd.filename_ext.map(_parse_ext_value).transpose()?;
+            Ok(Self {
+                kind,
+                name: cd.name,
+                name_quoted: cd.name.is_some_and(|s| s.contains(&b'\\')),
+                filename: cd.filename,
+                filename_quoted: cd.filename.is_some_and(|s| s.contains(&b'\\')),
+                filename_ext,
+            })
+        }
+    }
+    impl<'a> TryFrom<marbhttp_header_secure::content_disposition::ContentDisposition<'a>> for ContentDisposition<'a> {
+        type Error = ME;
+        #[inline]
+        fn try_from(cd: marbhttp_header_secure::content_disposition::ContentDisposition<'a>) -> Result<Self, Self::Error> {
+            bail_if!(cd.filename_ext.is_some(), ME::InvalidContentDisposition);
+            Ok(Self { disposition_type: cd.kind.as_bytes(), name: cd.name, filename: cd.filename, filename_ext: None })
+        }
+    }
     #[doc = "Parses a `Content-Disposition` header value with zero heap allocations and strict validation."]
     pub fn parse_content_disposition(value: &[u8]) -> Result<ContentDisposition<'_>, ME> {
         let (disposition_type, name, filename, _, filename_ext) = _parse_disposition_raw(value).map_err(|_| ME::InvalidContentDisposition)?;
@@ -612,6 +640,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
 
 /// Error returned by [`MultipartReader`] and [`MultipartField`].
 #[cfg(feature = "std")]
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum MultipartReadError {
     /// Underlying I/O error from the reader.
@@ -631,8 +660,8 @@ impl core::fmt::Display for MultipartReadError {
 }
 
 #[cfg(feature = "std")]
-impl std::error::Error for MultipartReadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for MultipartReadError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
             Self::Multipart(e) => Some(e),

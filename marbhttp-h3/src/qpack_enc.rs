@@ -56,10 +56,10 @@ compact_items! {
         #[inline(always)] fn pop_front(&mut self) -> Option<SectionRef> { let sec = self.first.take()?; if !self.more.is_empty() { self.first = self.more.pop_front(); } Some(sec) }
         #[inline(always)] fn recompute_max_ric(&self) -> u64 { self.more.iter().fold(self.first.as_ref().map_or(0, |s| s.ric), |m, s| m.max(s.ric)) }
     }
-    pub(crate) const STEP_BAIL: u8 = 0x80;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(crate) enum OutboundStep { Continue(u8), AbortFastPath }
     #[derive(Clone, Copy, Debug)] pub(crate) struct OutboundMeta { pub(crate) valid: bool, pub(crate) is_trailers: bool, pub(crate) is_client_req: bool, pub(crate) has_auth_or_host: bool, pub(crate) has_cl: bool, pub(crate) has_priority: bool, pub(crate) method_code: u8, pub(crate) status: u16, pub(crate) max_name: u16, pub(crate) max_val: u16, pub(crate) path_len: u16, pub(crate) cl: u64, pub(crate) total_size: u64 }
     impl OutboundMeta { pub(crate) const NONE: Self = Self { valid: false, is_trailers: false, is_client_req: false, has_auth_or_host: false, has_cl: false, has_priority: false, method_code: 0, status: 0, max_name: 0, max_val: 0, path_len: 0, cl: 0, total_size: 0 }; }
-    pub(crate) trait OutboundValidator<'a> { type Output; fn check_cached(&self, meta: OutboundMeta) -> Result<Option<Self::Output>, H3Error>; fn step(&mut self, name: &'a [u8], val: &'a [u8], safe_reg: bool, safe_trl: bool) -> Result<u8, H3Error>; fn finish(&self) -> Result<Option<(OutboundMeta, Self::Output)>, H3Error>; }
+    pub(crate) trait OutboundValidator<'a> { type Output; fn check_cached(&self, meta: OutboundMeta) -> Result<Option<Self::Output>, H3Error>; fn step(&mut self, name: &'a [u8], val: &'a [u8], safe_reg: bool, safe_trl: bool) -> Result<OutboundStep, H3Error>; fn finish(&self) -> Result<Option<(OutboundMeta, Self::Output)>, H3Error>; }
     #[repr(C, align(64))] #[derive(Clone, Debug)] struct LitSlot { meta: u32, name: [u8; LIT_CACHE_NAME_MAX], val: [u8; LIT_CACHE_VAL_MAX], wire: [u8; LIT_CACHE_WIRE_MAX] }
     #[repr(C)] #[derive(Clone, Debug)] struct SecKv { meta: [(u16, u8, u8); ENC_SEC_HDR_MAX], bytes: [u8; SEC_KV_BYTES] }
     #[repr(C, align(64))] #[derive(Clone, Debug)] struct EncSecSlot { sig: u64, wire_len: u16, hdr_len: u8, use_huff: bool, valid: bool, out_meta: OutboundMeta, kv: SecKv, wire: [u8; ENC_SEC_WIRE_MAX] }
@@ -283,15 +283,16 @@ impl QpackEncoder {
             for &(name, value) in headers {
                 let cache_key = match probe_lit_slot(slots, name, value, IndexingMode::Indexed, use_huff) {
                     LitProbe::Hit(s) => {
-                        let sb = validator.step(name, value, (s.meta & LIT_SAFE_REG_BIT) != 0, (s.meta & LIT_SAFE_TRL_BIT) != 0)?;
-                        if (sb & STEP_BAIL) != 0 { return Ok(None); }
+                        match validator.step(name, value, (s.meta & LIT_SAFE_REG_BIT) != 0, (s.meta & LIT_SAFE_TRL_BIT) != 0)? {
+                            OutboundStep::Continue(_) => {}
+                            OutboundStep::AbortFastPath => return Ok(None),
+                        }
                         if stage_lit_hit(buf, &mut pos, s, hdr_buf)? { spilled = true; }
                         continue;
                     }
                     LitProbe::Miss(k) => k,
                 };
-                let safe_bits = validator.step(name, value, false, false)?;
-                if (safe_bits & STEP_BAIL) != 0 { return Ok(None); }
+                let OutboundStep::Continue(safe_bits) = validator.step(name, value, false, false)? else { return Ok(None); };
                 let extra_flags = (if (safe_bits & 1) != 0 { LIT_SAFE_REG_BIT } else { 0 }) | (if (safe_bits & 2) != 0 { LIT_SAFE_TRL_BIT } else { 0 });
                 let prev_hdr_len = hdr_buf.len();
                 pos = Self::encode_static_miss(buf, pos, (slots, lit_admit), hdr_buf, (name, value, IndexingMode::Indexed), use_huff, cache_key.map(|(t, i)| (t, i, extra_flags)))?;

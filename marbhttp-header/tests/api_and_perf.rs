@@ -182,7 +182,7 @@ mod api_symmetry {
         reparsed.unescape_filename(&mut unesc).unwrap();
         assert_eq!(unesc.as_slice(), b"a \"quoted\" \\file.txt");
 
-        let manual = ContentDisposition { kind: DispositionType::Attachment, name: Some(b"up\"load"), filename: Some(b"a \"b\" \\c.txt"), filename_quoted: false, filename_ext: None };
+        let manual = ContentDisposition { kind: DispositionType::Attachment, name: Some(b"up\"load"), name_quoted: false, filename: Some(b"a \"b\" \\c.txt"), filename_quoted: false, filename_ext: None };
         let mut enc_buf = [0u8; 256];
         let mut enc = SliceSink::new(&mut enc_buf);
         manual.encode(&mut enc).unwrap();
@@ -193,27 +193,61 @@ mod api_symmetry {
         assert_eq!(u2.as_slice(), b"a \"b\" \\c.txt");
 
         let bad_cases: &[(ContentDisposition<'_>, DispositionError)] = &[
-            (ContentDisposition { kind: DispositionType::Other(b"att\r\nX: 1"), name: None, filename: None, filename_quoted: false, filename_ext: None }, DispositionError::ControlChar),
-            (ContentDisposition { kind: DispositionType::Other(b"bad type"), name: None, filename: None, filename_quoted: false, filename_ext: None }, DispositionError::InvalidType),
-            (ContentDisposition { kind: DispositionType::Attachment, name: Some(b"a\r\nX: 1"), filename: None, filename_quoted: false, filename_ext: None }, DispositionError::ControlChar),
-            (ContentDisposition { kind: DispositionType::Attachment, name: None, filename: Some(b"a.txt\r\nSet-Cookie: x=1"), filename_quoted: false, filename_ext: None }, DispositionError::ControlChar),
-            (ContentDisposition { kind: DispositionType::Attachment, name: None, filename: Some(b"a\x00.txt"), filename_quoted: false, filename_ext: None }, DispositionError::ControlChar),
-            (ContentDisposition { kind: DispositionType::Attachment, name: None, filename: Some(b"a\n.txt"), filename_quoted: true, filename_ext: None }, DispositionError::ControlChar),
-            (ContentDisposition { kind: DispositionType::Attachment, name: None, filename: Some(b"unescaped\"quote"), filename_quoted: true, filename_ext: None }, DispositionError::InvalidQuotedString),
+            (ContentDisposition { kind: DispositionType::Other(b"att\r\nX: 1"), name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None }, DispositionError::ControlChar),
+            (ContentDisposition { kind: DispositionType::Other(b"bad type"), name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None }, DispositionError::InvalidType),
+            (ContentDisposition { kind: DispositionType::Attachment, name: Some(b"a\r\nX: 1"), name_quoted: false, filename: None, filename_quoted: false, filename_ext: None }, DispositionError::ControlChar),
             (
-                ContentDisposition { kind: DispositionType::Attachment, name: None, filename: None, filename_quoted: false, filename_ext: Some(ExtValue { charset: b"UTF-8\r\n", language: None, value: b"a.txt" }) },
+                ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(b"a.txt\r\nSet-Cookie: x=1"), filename_quoted: false, filename_ext: None },
+                DispositionError::ControlChar,
+            ),
+            (ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(b"a\x00.txt"), filename_quoted: false, filename_ext: None }, DispositionError::ControlChar),
+            (ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(b"a\n.txt"), filename_quoted: true, filename_ext: None }, DispositionError::ControlChar),
+            (
+                ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(b"unescaped\"quote"), filename_quoted: true, filename_ext: None },
+                DispositionError::InvalidQuotedString,
+            ),
+            (
+                ContentDisposition {
+                    kind: DispositionType::Attachment,
+                    name: None,
+                    name_quoted: false,
+                    filename: None,
+                    filename_quoted: false,
+                    filename_ext: Some(ExtValue { charset: b"UTF-8\r\n", language: None, value: b"a.txt" }),
+                },
                 DispositionError::ControlChar,
             ),
             (
-                ContentDisposition { kind: DispositionType::Attachment, name: None, filename: None, filename_quoted: false, filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en\n"), value: b"a.txt" }) },
+                ContentDisposition {
+                    kind: DispositionType::Attachment,
+                    name: None,
+                    name_quoted: false,
+                    filename: None,
+                    filename_quoted: false,
+                    filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en\n"), value: b"a.txt" }),
+                },
                 DispositionError::ControlChar,
             ),
             (
-                ContentDisposition { kind: DispositionType::Attachment, name: None, filename: None, filename_quoted: false, filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%0D%0Ab.txt" }) },
+                ContentDisposition {
+                    kind: DispositionType::Attachment,
+                    name: None,
+                    name_quoted: false,
+                    filename: None,
+                    filename_quoted: false,
+                    filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%0D%0Ab.txt" }),
+                },
                 DispositionError::ControlChar,
             ),
             (
-                ContentDisposition { kind: DispositionType::Attachment, name: None, filename: None, filename_quoted: false, filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%00b.txt" }) },
+                ContentDisposition {
+                    kind: DispositionType::Attachment,
+                    name: None,
+                    name_quoted: false,
+                    filename: None,
+                    filename_quoted: false,
+                    filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%00b.txt" }),
+                },
                 DispositionError::ControlChar,
             ),
         ];
@@ -1214,5 +1248,100 @@ mod perf_cliffs {
         let cn = ce.format_into(&mut buf).unwrap();
         assert_eq!(&buf[..cn], b"gzip, br");
         assert_eq!(format!("{ce}"), "gzip, br");
+    }
+
+    #[test]
+    fn api_harmonization_and_header_dedup_parity() {
+        use core::hash::{Hash, Hasher};
+        use marbhttp_header::span::diagnostic::SyntaxErrorKind;
+        use marbhttp_header::span::SpanConfig;
+        use marbhttp_header::uri::{PathNormError, UriNormalizeError};
+        use marbhttp_header::ParserConfig;
+        use std::collections::hash_map::DefaultHasher;
+
+        // SyntaxErrorKind implements core::error::Error
+        let err_ref: &dyn core::error::Error = &SyntaxErrorKind::Method;
+        assert!(!err_ref.to_string().is_empty());
+
+        // ParserConfig and SpanConfig implement Hash
+        fn hash_of<T: Hash>(v: &T) -> u64 {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        }
+        assert_eq!(hash_of(&ParserConfig::new()), hash_of(&ParserConfig::new()));
+        let mut pc_mod = ParserConfig::new();
+        pc_mod.allow_spaces_after_header_name_in_responses(true);
+        assert_ne!(hash_of(&ParserConfig::new()), hash_of(&pc_mod));
+        assert_eq!(hash_of(&SpanConfig::new()), hash_of(&SpanConfig::new()));
+        let mut sc_mod = SpanConfig::new();
+        sc_mod.allow_relaxed_header_values = true;
+        assert_ne!(hash_of(&SpanConfig::new()), hash_of(&sc_mod));
+
+        // Re-exports: content_disposition and alloc HeaderMap / BoundedVecSink types
+        let cd = marbhttp_header::content_disposition::parse_content_disposition(b"attachment; filename=\"report.pdf\"").unwrap();
+        assert_eq!(cd.filename, Some(b"report.pdf".as_slice()));
+
+        #[cfg(feature = "alloc")]
+        {
+            use marbhttp_header::{BoundedVecSink, ByteSink, Entry, HeaderMap, HeaderMapAllValues, HeaderMapKeys, OccupiedEntry, VacantEntry};
+            let mut buf = Vec::new();
+            let mut sink = BoundedVecSink::new(&mut buf, 16);
+            sink.try_extend_from_slice(b"ok").unwrap();
+            assert_eq!(sink.as_slice(), b"ok");
+
+            let mut map = HeaderMap::new();
+            match map.entry(b"x-test".as_slice()) {
+                Entry::Vacant(v) => {
+                    let v: VacantEntry<'_, &[u8]> = v;
+                    v.insert(b"1").unwrap();
+                }
+                Entry::Occupied(_) => panic!("expected vacant"),
+            }
+            match map.entry(b"x-test".as_slice()) {
+                Entry::Occupied(mut o) => {
+                    let o_ref: &mut OccupiedEntry<'_> = &mut o;
+                    o_ref.append(b"2").unwrap();
+                }
+                Entry::Vacant(_) => panic!("expected occupied"),
+            }
+            let keys: HeaderMapKeys<'_> = map.keys();
+            assert_eq!(keys.count(), 1);
+            let vals: HeaderMapAllValues<'_> = map.values();
+            assert_eq!(vals.count(), 2);
+        }
+
+        // From<UriNormalizeError> for PathNormError
+        assert_eq!(PathNormError::from(UriNormalizeError::InvalidPercentEncoding), PathNormError::InvalidPercentEncoding);
+        assert_eq!(PathNormError::from(UriNormalizeError::EmbeddedNul), PathNormError::EmbeddedNul);
+        assert_eq!(PathNormError::from(UriNormalizeError::BufferTooSmall), PathNormError::BufferTooSmall);
+        assert_eq!(PathNormError::from(UriNormalizeError::PathTraversal), PathNormError::PathTraversal);
+        assert_eq!(PathNormError::from(UriNormalizeError::PathTooDeep), PathNormError::PathTooDeep);
+
+        // Delegation parity with marbhttp-header-secure
+        for name in [
+            b"connection".as_slice(),
+            b"Keep-Alive",
+            b"Proxy-Authenticate",
+            b"Proxy-Authorization",
+            b"Proxy-Connection",
+            b"TE",
+            b"Trailer",
+            b"Transfer-Encoding",
+            b"Upgrade",
+            b"Forwarded",
+            b"X-Forwarded-For",
+            b"X-Forwarded-Host",
+            b"X-Forwarded-Proto",
+            b"X-Real-IP",
+            b"True-Client-IP",
+            b"CF-Connecting-IP",
+            b"Content-Type",
+            b"Host",
+            b"X-Custom",
+        ] {
+            assert_eq!(marbhttp_header::is_hop_by_hop_header(name), marbhttp_header_secure::is_hop_by_hop_header(name), "hop-by-hop mismatch for {name:?}");
+            assert_eq!(marbhttp_header::is_protected_forwarding_header(name), marbhttp_header_secure::is_protected_forwarding_header(name), "protected-forwarding mismatch for {name:?}");
+        }
     }
 }

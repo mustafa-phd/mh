@@ -294,4 +294,15 @@ mod wave26b_secure_multipart_guards {
         let mut bad_tiny: SecureMultipartReader<_, 4> = SecureMultipartDecoder::new(b"sec-rdr", cfg).unwrap().into_reader(Cursor::new(bad_wire.as_slice()));
         assert!(matches!(bad_tiny.next_field(), Err(MultipartReadError::Multipart(MultipartError::ForbiddenHeader))));
     }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bounded_vec_sink_reexport() {
+        use marbhttp_body_secure::BoundedVecSink;
+        use marbhttp_header_secure::ByteSink;
+        let mut buf = Vec::new();
+        let mut sink = BoundedVecSink::new(&mut buf, 16);
+        sink.try_extend_from_slice(b"secure").unwrap();
+        assert_eq!(sink.as_slice(), b"secure");
+    }
 }

@@ -2250,6 +2250,96 @@ impl HpackEncoder {
         }
         let _ = self.encode_header_core(name, value, IndexingMode::NeverIndexed, false, None, out);
     }
+    #[inline]
+    fn peek_pending_size_updates_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<(), SinkOverflow> {
+        if let Some(m) = self.pending_min_size {
+            prefixed_int::encode_into(m as u64, 5, 0x20, out)?;
+            if let Some(f) = self.pending_final_size
+                && f != m
+            {
+                prefixed_int::encode_into(f as u64, 5, 0x20, out)?;
+            }
+        }
+        Ok(())
+    }
+    #[doc = "Transactionally encodes a slice of `(name, value)` header pairs into any [`ByteSink`], returning bytes written or rolling back both sink and encoder state on [`SinkOverflow`]."]
+    pub fn encode_into_sink<S: ByteSink + ?Sized>(&mut self, headers: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, SinkOverflow> {
+        if self.pending_min_size.is_none() {
+            let flags = self.fast_flags;
+            if flags <= 2
+                && headers.len().wrapping_sub(1) < ENC_SEC_HDR_MAX
+                && let Some(sec) = self.enc_sec.as_deref()
+                && Self::enc_sec_matches(sec, headers, flags, self.dyn_gen)
+            {
+                let wlen = sec.wire_len as usize;
+                out.try_extend_from_slice(&sec.wire[..wlen])?;
+                return Ok(wlen);
+            }
+        }
+        let start = out.len();
+        if let Err(e) = self.peek_pending_size_updates_into(out) {
+            out.truncate(start);
+            return Err(e);
+        }
+        let snap = (!out.is_unbounded() && self.dynamic.max_size() > 0).then(|| self.snapshot());
+        if let Err(e) = self.encode_pairs_core(headers, false, out) {
+            if let Some(s) = snap {
+                self.restore(s);
+            }
+            out.truncate(start);
+            return Err(e);
+        }
+        self.commit_pending_size_updates();
+        Ok(out.len() - start)
+    }
+    #[doc = "Transactionally encodes a single `(name, value)` header into any [`ByteSink`] using an explicit [`IndexingMode`], returning bytes written."]
+    #[inline]
+    pub fn encode_header_with_mode_into_sink<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], mode: IndexingMode, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.encode_headers_with_modes_into_sink(&[(name, value, mode)], out)
+    }
+    #[doc = "Transactionally encodes a slice of `(name, value, IndexingMode)` headers into any [`ByteSink`], returning bytes written or rolling back both sink and encoder state on [`SinkOverflow`]."]
+    pub fn encode_headers_with_modes_into_sink<S: ByteSink + ?Sized>(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut S) -> Result<usize, SinkOverflow> {
+        let start = out.len();
+        if let Err(e) = self.peek_pending_size_updates_into(out) {
+            out.truncate(start);
+            return Err(e);
+        }
+        out.reserve(headers.len());
+        let allow_insert = self.dynamic.max_size() > 0;
+        let bounded = !out.is_unbounded();
+        let mut snap: Option<HpackSnapshot> = None;
+        for &(name, value, mode) in headers {
+            match self.encode_header_core(name, value, mode, allow_insert, None, out) {
+                Ok((_, Some((hn_opt, he_opt, static_idx)))) => {
+                    if bounded && snap.is_none() {
+                        snap = Some(self.snapshot());
+                    }
+                    self.commit_insert(name, value, hn_opt, he_opt, static_idx);
+                }
+                Ok((_, None)) => {}
+                Err(e) => {
+                    if let Some(s) = snap {
+                        self.restore(s);
+                    }
+                    out.truncate(start);
+                    return Err(e);
+                }
+            }
+        }
+        self.commit_pending_size_updates();
+        Ok(out.len() - start)
+    }
+    #[doc = "Transactionally encodes a single sensitive header as Never-Indexed (RFC 7541 §6.2.3) into any [`ByteSink`], returning bytes written."]
+    #[inline]
+    pub fn encode_never_indexed_into_sink<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, SinkOverflow> {
+        let start = out.len();
+        if let Err(e) = self.peek_pending_size_updates_into(out).and_then(|()| self.encode_header_core(name, value, IndexingMode::NeverIndexed, false, None, out).map(|_| ())) {
+            out.truncate(start);
+            return Err(e);
+        }
+        self.commit_pending_size_updates();
+        Ok(out.len() - start)
+    }
 }
 pub(crate) struct HpackSnapshot {
     dynamic: DynamicTable,

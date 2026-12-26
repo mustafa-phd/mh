@@ -626,8 +626,22 @@ fn public_types_debug_hash_and_h3_symmetry_traits() {
     assert_hash::<FeedError>();
 
     let mut feed_errs = HashSet::new();
-    feed_errs.insert(FeedError { error: H2Error::ProtocolError, consumed: 9, written: 0 });
-    feed_errs.insert(FeedError { error: H2Error::BufferTooSmall, consumed: 0, written: 0 });
+    let mut bad_conn = H2Connection::new(H2Config::new());
+    let mut out = Vec::new();
+    // Invalid PING on non-zero stream -> FeedError with InvalidStreamId.
+    let bad_ping = [0, 0, 8, 6, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8];
+    let e1 = bad_conn.feed_frame_into(&bad_ping, &mut out).unwrap_err();
+    assert_eq!(e1.error, H2Error::InvalidStreamId);
+    // Valid PING with tiny SliceSink -> FeedError with BufferTooSmall.
+    let mut ok_conn = H2Connection::new(H2Config::new());
+    let mut ping_wire = Vec::new();
+    encode_frame(&Frame::Ping { ack: false, opaque_data: *b"12345678" }, &mut ping_wire).unwrap();
+    let mut tiny = [0u8; 1];
+    let mut tiny_sink = marbhttp_h2::SliceSink::new(&mut tiny);
+    let e2 = ok_conn.feed_frame_into(&ping_wire, &mut tiny_sink).unwrap_err();
+    assert_eq!(e2.error, H2Error::BufferTooSmall);
+    feed_errs.insert(e1);
+    feed_errs.insert(e2);
     assert_eq!(feed_errs.len(), 2);
 
     let mut frames = HashSet::new();
@@ -1248,4 +1262,76 @@ fn outbound_max_value_enforced_on_path_and_status_pseudos() {
     assert_eq!(srv.send_response(1, &[(b":status", b"200")], true, &mut resp_wire), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
     assert_eq!(resp_wire, b"keep");
     assert_eq!(srv.stream_state(1), StreamState::HalfClosedRemote);
+}
+
+#[test]
+fn h2_config_hash_strict_authority_and_hpack_sink_transactional() {
+    use core::hash::{Hash, Hasher};
+    use marbhttp_h2::{BoundedVecSink, ByteSink, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, SinkOverflow, SliceSink};
+    use std::collections::hash_map::DefaultHasher;
+
+    // 1. H2Config derives Hash and strict() enables require_authority_or_host
+    fn hash_of<T: Hash>(v: &T) -> u64 {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+    assert_eq!(hash_of(&H2Config::new()), hash_of(&H2Config::new()));
+    assert_ne!(hash_of(&H2Config::new()), hash_of(&H2Config::strict()));
+    assert!(!H2Config::new().header_security.require_authority_or_host);
+    assert!(H2Config::strict().header_security.require_authority_or_host);
+
+    // Strict server rejects request missing both :authority and host
+    let mut strict_srv = H2Connection::new(H2Config::strict().with_require_preface(false));
+    let no_auth = hdr_f(1, true, true, &enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], 0));
+    assert_eq!(strict_srv.feed_frame(&no_auth), Err(H2Error::HeaderSecurity(SecureError::MissingHost)));
+
+    // 2. BoundedVecSink re-export and HpackEncoder *_into_sink methods
+    let mut bvs_buf = Vec::new();
+    let mut bvs = BoundedVecSink::new(&mut bvs_buf, 16);
+    bvs.try_extend_from_slice(b"h2").unwrap();
+    assert_eq!(bvs.as_slice(), b"h2");
+
+    let mut enc_vec = HpackEncoder::new(4096);
+    let mut enc_sink = HpackEncoder::new(4096);
+    let headers: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":path", b"/items"), (b"x-custom", b"alpha-beta-gamma")];
+    let mut out_vec = Vec::new();
+    let mut out_sink = Vec::new();
+    enc_vec.encode_into(headers, &mut out_vec);
+    enc_sink.encode_into_sink(headers, &mut out_sink).unwrap();
+    assert_eq!(out_vec, out_sink);
+
+    // SliceSink + encode_header_with_mode_into_sink + encode_never_indexed_into_sink
+    let mut buf = [0u8; 256];
+    let mut slice_sink = SliceSink::new(&mut buf);
+    enc_sink.encode_header_with_mode_into_sink(b"x-mode", b"val", IndexingMode::WithoutIndexing, &mut slice_sink).unwrap();
+    enc_sink.encode_never_indexed_into_sink(b"authorization", b"Bearer secret", &mut slice_sink).unwrap();
+    let mut dec = HpackDecoder::new(4096);
+    let mut scratch = HeaderBlockScratch::new();
+    dec.decode_into(slice_sink.as_slice(), &mut scratch, 65536).unwrap();
+    let decoded: Vec<(&[u8], &[u8])> = scratch.iter().collect();
+    assert_eq!(decoded, vec![(b"x-mode".as_slice(), b"val".as_slice()), (b"authorization".as_slice(), b"Bearer secret".as_slice())]);
+
+    // Transactional rollback on SinkOverflow preserves both sink bytes and encoder state (pending size update + dynamic table)
+    let mut tx_enc = HpackEncoder::new(4096);
+    tx_enc.set_max_table_size(2048);
+    let mut tiny_buf = Vec::new();
+    let mut tiny = BoundedVecSink::new(&mut tiny_buf, 6);
+    tiny.try_extend_from_slice(b"PRE").unwrap();
+    let err = tx_enc.encode_headers_with_modes_into_sink(&[(b"x-tx-1", b"value-one", IndexingMode::Indexed), (b"x-tx-2", b"value-two", IndexingMode::Indexed)], &mut tiny).unwrap_err();
+    assert_eq!(err, SinkOverflow);
+    assert_eq!(tiny.as_slice(), b"PRE");
+    assert_eq!(tx_enc.dynamic_table().len(), 0);
+    assert_eq!(tx_enc.dynamic_table().size(), 0);
+
+    // Subsequent encode into a large enough sink still emits the pending size update and decodes cleanly
+    let mut full_buf = Vec::new();
+    let mut full = BoundedVecSink::new(&mut full_buf, 256);
+    tx_enc.encode_headers_with_modes_into_sink(&[(b"x-tx-1", b"value-one", IndexingMode::Indexed), (b"x-tx-2", b"value-two", IndexingMode::Indexed)], &mut full).unwrap();
+    assert_eq!(tx_enc.dynamic_table().len(), 2);
+    let mut dec2 = HpackDecoder::new(4096);
+    let mut scratch2 = HeaderBlockScratch::new();
+    dec2.decode_into(full.as_slice(), &mut scratch2, 65536).unwrap();
+    let out2: Vec<(&[u8], &[u8])> = scratch2.iter().collect();
+    assert_eq!(out2, vec![(b"x-tx-1".as_slice(), b"value-one".as_slice()), (b"x-tx-2".as_slice(), b"value-two".as_slice())]);
 }

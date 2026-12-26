@@ -45,6 +45,8 @@ pub use crate::multipart::{
     MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartStep,
 };
 pub use crate::sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseStep};
+#[cfg(feature = "alloc")]
+pub use marbhttp_header_secure::BoundedVecSink;
 pub use marbhttp_header_secure::{ByteSink, RequestMethod, ResponseFraming as Framing, SinkOverflow, SliceSink};
 
 compact_items! {

@@ -33,7 +33,7 @@ pub use marbhttp_body::{
     SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer,
 };
 #[cfg(feature = "alloc")]
-pub use marbhttp_body::{collect_body_bounded, Collect, CollectedBody, IntoCollectedTrailers};
+pub use marbhttp_body::{collect_body_bounded, BoundedVecSink, Collect, CollectedBody, IntoCollectedTrailers};
 use marbhttp_body::{
     decide_framing, decide_response_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, find_colon_swar,
     scan_standalone_trailers_fast, scan_trailer_line_checked, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name, wrap_response_framing_ka, BodyError as BE, FramingAccum,

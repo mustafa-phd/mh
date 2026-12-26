@@ -173,7 +173,7 @@ pub use frame::{
 pub use h2c::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
 pub use hpack::{decode_int, encode_int, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
-pub use marbhttp_header_secure::{ByteSink, ExtensiblePriority, Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span};
+pub use marbhttp_header_secure::{BoundedVecSink, ByteSink, ExtensiblePriority, Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span};
 pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
 
 macro_rules! pub_aliases { ($($doc:literal => $a:ident $(<$lt:lifetime>)? = $t:ty;)*) => { $(#[doc = $doc] pub type $a $(<$lt>)? = $t;)* }; }

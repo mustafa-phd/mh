@@ -2489,30 +2489,37 @@ mod security_and_api_parity {
 
             // 1. DispositionType::Other
             let dt_bytes = [b'x', b, b'y'];
-            let cd_dt = ContentDisposition { kind: DispositionType::Other(&dt_bytes), name: None, filename: None, filename_quoted: false, filename_ext: None };
+            let cd_dt = ContentDisposition { kind: DispositionType::Other(&dt_bytes), name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None };
             assert_eq!(cd_dt.encode(&mut out), Err(DispositionError::ControlChar), "dt byte 0x{b:02x}");
             assert_eq!(out.len(), start);
 
             // 2. name
             let name_bytes = [b'f', b, b'1'];
-            let cd_name = ContentDisposition { kind: DispositionType::FormData, name: Some(&name_bytes), filename: None, filename_quoted: false, filename_ext: None };
+            let cd_name = ContentDisposition { kind: DispositionType::FormData, name: Some(&name_bytes), name_quoted: false, filename: None, filename_quoted: false, filename_ext: None };
             assert_eq!(cd_name.encode(&mut out), Err(DispositionError::ControlChar), "name byte 0x{b:02x}");
             assert_eq!(out.len(), start);
 
             // 3. filename (raw, quoted with space, and escaped backslash)
             let fn_raw = [b'a', b, b'z'];
-            let cd_fn = ContentDisposition { kind: DispositionType::Attachment, name: None, filename: Some(&fn_raw), filename_quoted: false, filename_ext: None };
+            let cd_fn = ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(&fn_raw), filename_quoted: false, filename_ext: None };
             assert_eq!(cd_fn.encode(&mut out), Err(DispositionError::ControlChar), "filename byte 0x{b:02x}");
             assert_eq!(out.len(), start);
 
             let fn_esc = [b'a', b'\\', b, b'z'];
-            let cd_fn_esc = ContentDisposition { kind: DispositionType::Attachment, name: None, filename: Some(&fn_esc), filename_quoted: true, filename_ext: None };
+            let cd_fn_esc = ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(&fn_esc), filename_quoted: true, filename_ext: None };
             assert_eq!(cd_fn_esc.encode(&mut out), Err(DispositionError::ControlChar), "filename escaped byte 0x{b:02x}");
             assert_eq!(out.len(), start);
 
             // 4. filename* charset, language, raw value, and percent-encoded value
             let cs_bad = [b'U', b, b'8'];
-            let cd_cs = ContentDisposition { kind: DispositionType::Attachment, name: None, filename: None, filename_quoted: false, filename_ext: Some(ExtValue { charset: &cs_bad, language: None, value: b"ok.txt" }) };
+            let cd_cs = ContentDisposition {
+                kind: DispositionType::Attachment,
+                name: None,
+                name_quoted: false,
+                filename: None,
+                filename_quoted: false,
+                filename_ext: Some(ExtValue { charset: &cs_bad, language: None, value: b"ok.txt" }),
+            };
             assert_eq!(cd_cs.encode(&mut out), Err(DispositionError::ControlChar), "ext charset byte 0x{b:02x}");
             assert_eq!(out.len(), start);
 
@@ -2520,6 +2527,7 @@ mod security_and_api_parity {
             let cd_lang = ContentDisposition {
                 kind: DispositionType::Attachment,
                 name: None,
+                name_quoted: false,
                 filename: None,
                 filename_quoted: false,
                 filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(&lang_bad), value: b"ok.txt" }),
@@ -2528,14 +2536,26 @@ mod security_and_api_parity {
             assert_eq!(out.len(), start);
 
             let val_raw = [b'a', b, b'b'];
-            let cd_val =
-                ContentDisposition { kind: DispositionType::Attachment, name: None, filename: None, filename_quoted: false, filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en"), value: &val_raw }) };
+            let cd_val = ContentDisposition {
+                kind: DispositionType::Attachment,
+                name: None,
+                name_quoted: false,
+                filename: None,
+                filename_quoted: false,
+                filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en"), value: &val_raw }),
+            };
             assert_eq!(cd_val.encode(&mut out), Err(DispositionError::ControlChar), "ext raw val byte 0x{b:02x}");
             assert_eq!(out.len(), start);
 
             let pct_str = format!("file%{b:02X}.txt");
-            let cd_pct =
-                ContentDisposition { kind: DispositionType::Attachment, name: None, filename: None, filename_quoted: false, filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: pct_str.as_bytes() }) };
+            let cd_pct = ContentDisposition {
+                kind: DispositionType::Attachment,
+                name: None,
+                name_quoted: false,
+                filename: None,
+                filename_quoted: false,
+                filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: pct_str.as_bytes() }),
+            };
             assert_eq!(cd_pct.encode(&mut out), Err(DispositionError::ControlChar), "ext pct val byte 0x{b:02x}");
             assert_eq!(out.len(), start);
         }
@@ -2544,6 +2564,7 @@ mod security_and_api_parity {
         let valid = ContentDisposition {
             kind: DispositionType::Attachment,
             name: Some(b"upload"),
+            name_quoted: false,
             filename: Some(b"report 2026.pdf"),
             filename_quoted: true,
             filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"report%202026.pdf" }),
@@ -2899,6 +2920,82 @@ mod validate_and_auth_perf {
                 let mut tiny = vec![0u8; plain.len() - 1];
                 assert_eq!(huffman_decode_into_slice_checked(&enc[..elen], &mut tiny), Err(HuffmanError::OutputTooLarge));
             }
+        }
+        #[test] fn content_disposition_name_quoted_unescape_and_hash_derives() {
+            use core::hash::{Hash, Hasher};
+            use marbhttp_header_secure::content_disposition::{
+                parse_content_disposition, ContentDisposition, DispositionType, ExtValue,
+            };
+            use marbhttp_header_secure::SliceSink;
+            use std::collections::hash_map::DefaultHasher;
+
+            // Quoted name with escaped quote and backslash does not double-escape on re-encode
+            let raw = br#"form-data; name="a\"b\\c"; filename="d\"e.txt""#;
+            let cd = parse_content_disposition(raw).unwrap();
+            assert_eq!(cd.name, Some(br#"a\"b\\c"#.as_slice()));
+            assert!(cd.name_quoted);
+            assert_eq!(cd.filename, Some(br#"d\"e.txt"#.as_slice()));
+            assert!(cd.filename_quoted);
+
+            let mut ubuf = [0u8; 32];
+            let mut usink = SliceSink::new(&mut ubuf);
+            assert_eq!(cd.unescape_name(&mut usink).unwrap(), Some(5));
+            assert_eq!(usink.as_slice(), b"a\"b\\c");
+            usink.clear();
+            assert_eq!(cd.unescape_filename(&mut usink).unwrap(), Some(7));
+            assert_eq!(usink.as_slice(), b"d\"e.txt");
+
+            let mut out = [0u8; 128];
+            let mut sink = SliceSink::new(&mut out);
+            cd.encode(&mut sink).unwrap();
+            assert_eq!(sink.as_slice(), raw);
+
+            // Manually constructed unquoted name with special chars is escaped on encode
+            let manual = ContentDisposition {
+                kind: DispositionType::FormData,
+                name: Some(b"x\"y\\z"),
+                name_quoted: false,
+                filename: Some(b"f\"g.txt"),
+                filename_quoted: false,
+                filename_ext: None,
+            };
+            let mut out2 = [0u8; 128];
+            let mut sink2 = SliceSink::new(&mut out2);
+            manual.encode(&mut sink2).unwrap();
+            assert_eq!(sink2.as_slice(), br#"form-data; name="x\"y\\z"; filename="f\"g.txt""#);
+            usink.clear();
+            assert_eq!(manual.unescape_name(&mut usink).unwrap(), Some(5));
+            assert_eq!(usink.as_slice(), b"x\"y\\z");
+
+            // name_quoted: true rejects unescaped quote and control bytes
+            for bad_name in [b"a\"b".as_slice(), b"a\rb".as_slice(), b"a\\".as_slice()] {
+                let bad = ContentDisposition {
+                    kind: DispositionType::FormData,
+                    name: Some(bad_name),
+                    name_quoted: true,
+                    filename: None,
+                    filename_quoted: false,
+                    filename_ext: None,
+                };
+                let mut sink_err = SliceSink::new(&mut out2);
+                assert!(bad.encode(&mut sink_err).is_err());
+            }
+
+            // Hash derives on SecureConfig, DispositionType, ExtValue, ContentDisposition
+            fn hash_of<T: Hash>(v: &T) -> u64 {
+                let mut h = DefaultHasher::new();
+                v.hash(&mut h);
+                h.finish()
+            }
+            assert_eq!(hash_of(&SecureConfig::new()), hash_of(&SecureConfig::new()));
+            assert_ne!(
+                hash_of(&SecureConfig::new()),
+                hash_of(&SecureConfig::new().with_require_authority_or_host(true))
+            );
+            assert_eq!(hash_of(&DispositionType::FormData), hash_of(&DispositionType::FormData));
+            let ext = ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"a%20b" };
+            assert_eq!(hash_of(&ext), hash_of(&ext));
+            assert_eq!(hash_of(&cd), hash_of(&parse_content_disposition(raw).unwrap()));
         }
     }
 }

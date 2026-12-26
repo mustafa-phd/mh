@@ -694,13 +694,20 @@ impl_default!(H2Role => Self::Server);
 macro_rules! define_h2_config {
     ($($field:ident: $ty:ty = $default:expr, $setter:ident($arg:ident) = $val:expr, $doc:literal;)*) => {
         /// Security-hardened configuration for an [`H2Connection`].
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub struct H2Config { $(#[doc = $doc] pub $field: $ty,)* }
         impl H2Config {
-            /// Creates a fail-closed HTTP/2 configuration with RFC 9113 defaults and DoS guards (see [`Self::strict`] for mandatory preface + initial `SETTINGS`).
+            /// Creates a fail-closed HTTP/2 configuration with RFC 9113 defaults and DoS guards.
+            ///
+            /// `header_security` defaults to `SecureConfig::new()` (`require_authority_or_host = false`)
+            /// to preserve compatibility with HTTP/2 requests that omit `:authority`/`host` for non-origin
+            /// or legacy cases. Use [`Self::strict`] to enforce `require_preface = true` and
+            /// `header_security.require_authority_or_host = true` (matching `marbhttp-h3`'s `H3Config::new()`).
             pub const fn new() -> Self { Self { $($field: $default,)* } }
-            /// Creates a strict RFC 9113 §3.4/§3.5 HTTP/2 configuration with `require_preface: true`.
-            pub const fn strict() -> Self { Self::new().with_require_preface(true) }
+            /// Creates a strict RFC 9113 §3.4/§3.5/§8.3.1 HTTP/2 configuration with `require_preface: true`
+            /// and `header_security` requiring `:authority` or `host` (`require_authority_or_host = true`),
+            /// matching `marbhttp-h3`'s `H3Config::new()` default.
+            pub const fn strict() -> Self { Self::new().with_require_preface(true).with_header_security(SecureConfig::new().with_require_authority_or_host(true)) }
             $(#[doc = $doc] pub const fn $setter(mut self, $arg: $ty) -> Self { self.$field = $val; self })*
         }
         impl Default for H2Config { fn default() -> Self { Self::new() } }
@@ -941,7 +948,7 @@ impl H2Event<'_> {
 
 doc_struct! {
     /// Error outcome of [`H2Connection::feed_frame_into`], preserving consumed input bytes and automatic reply bytes written.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct FeedError { error: H2Error => "Triggering [`H2Error`]."; consumed: usize => "Input wire bytes consumed from `buf`."; written: usize => "Automatic reply bytes written into `out`."; }
 }
 

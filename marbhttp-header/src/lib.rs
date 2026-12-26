@@ -20,12 +20,15 @@ use marbhttp_header_secure::_swar::{eq_ascii_4, eq_ascii_8};
 use marbhttp_header_secure::HEX_LUT;
 pub(crate) use marbhttp_header_secure::TOKEN_MAP;
 pub use marbhttp_header_secure::{
-    auth, canonical_reason, classify_known_header, cookie, cors, encode_http1_request_head, encode_http1_response_head, forwarded, host_valid, is_forbidden_trailer_name, parse_content_length, parse_hsts, sfv,
-    te_chunked, value_control_free, ByteSink, ExtensiblePriority, HeaderIndex, HstsError, Http1EncodeError, IndexedHeaderValuesIter, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink,
+    auth, canonical_reason, classify_known_header, content_disposition, cookie, cors, encode_http1_request_head, encode_http1_response_head, forwarded, host_valid, is_forbidden_trailer_name, parse_content_length,
+    parse_hsts, sfv, te_chunked, value_control_free, ByteSink, ExtensiblePriority, HeaderIndex, HstsError, Http1EncodeError, IndexedHeaderValuesIter, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink,
     StrictTransportSecurity,
 };
 #[cfg(feature = "alloc")]
-pub use marbhttp_header_secure::{encode_http1_request_head_map, encode_http1_response_head_map, sanitize_hop_by_hop, HeaderKey, HeaderMap, HeaderMapIter, HeaderMapValues, RequestHead, ResponseHead};
+pub use marbhttp_header_secure::{
+    encode_http1_request_head_map, encode_http1_response_head_map, sanitize_hop_by_hop, BoundedVecSink, Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry,
+    RequestHead, ResponseHead, VacantEntry,
+};
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwarding_header};
 
@@ -170,7 +173,7 @@ def_items! {
             else { let off = prev.as_ptr() as usize - buf.as_ptr() as usize; if vend > off { *prev = &buf[off..vend]; } } } }
     macro_rules! def_parser_config {
         ($($s:ident / $w:ident / $g:ident),* $(,)?) => {
-            #[doc = "Configuration for opt-in HTTP/1.x leniency in the compatibility parser APIs."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ParserConfig { $(pub(crate) $s: bool,)* }
+            #[doc = "Configuration for opt-in HTTP/1.x leniency in the compatibility parser APIs."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct ParserConfig { $(pub(crate) $s: bool,)* }
             impl ParserConfig {
                 #[doc = "Creates a strict `ParserConfig` with all leniency options disabled."] #[inline(always)] pub const fn new() -> Self { Self { $($s: false,)* } }
                 $(#[doc = "Sets the corresponding parser leniency option in place."] pub fn $s(&mut self, value: bool) -> &mut Self { self.$s = value; self }
@@ -710,10 +713,13 @@ pub mod uri {
         #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."] #[inline] pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> { parse_target_with_browser(buf, span, false) }
         #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."] #[inline(always)] pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> { parse_target(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }) }
         crate::def_err_enum!(#[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."] pub enum PathNormError { Empty => "empty URI path", InvalidPath => "invalid URI path", InvalidPercentEncoding => "invalid percent-encoding", EmbeddedNul => "embedded NUL byte in URI path", BufferTooSmall => "output buffer too small for normalized path", PathTraversal => "URI path traversal above root", PathTooDeep => "URI path exceeds maximum normalization depth" });
+        impl From<UriNormalizeError> for PathNormError {
+            #[inline] fn from(e: UriNormalizeError) -> Self { match e { UriNormalizeError::InvalidPercentEncoding => Self::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => Self::EmbeddedNul, UriNormalizeError::BufferTooSmall => Self::BufferTooSmall, UriNormalizeError::PathTraversal => Self::PathTraversal, UriNormalizeError::PathTooDeep => Self::PathTooDeep, _ => Self::InvalidPath } }
+        }
         #[doc = "Result of zero-copy URI path normalization or percent-decoding."] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub enum NormalizedPath<'a> { #[doc = "Input was already clean/normalized and is borrowed zero-copy."] Borrowed(&'a [u8]), #[doc = "Input was decoded and/or normalized into the caller-supplied output buffer."] Normalized(&'a [u8]) }
         impl<'a> NormalizedPath<'a> { #[doc = "Returns the resulting path byte slice."] #[inline(always)] pub const fn as_bytes(&self) -> &'a [u8] { match *self { Self::Borrowed(b) | Self::Normalized(b) => b } } #[doc = "Returns `true` if the fast path returned a zero-copy borrow of the original input."] #[inline(always)] pub const fn is_borrowed(&self) -> bool { matches!(*self, Self::Borrowed(_)) } }
         #[doc = "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."] #[inline] pub fn is_clean_path(path: &[u8]) -> bool { marbhttp_header_secure::uri::_is_clean_path(path) }
-        #[inline(always)] fn map_decoded<'a>(res: Result<Decoded<'a>, UriNormalizeError>, out: &'a [u8]) -> Result<NormalizedPath<'a>, PathNormError> { match res.map_err(|e| match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, UriNormalizeError::PathTraversal => PathNormError::PathTraversal, UriNormalizeError::PathTooDeep => PathNormError::PathTooDeep, _ => PathNormError::InvalidPath })? { Decoded::Borrowed(s) => Ok(NormalizedPath::Borrowed(s)), Decoded::Written(n) => Ok(NormalizedPath::Normalized(&out[..n])) } }
+        #[inline(always)] fn map_decoded<'a>(res: Result<Decoded<'a>, UriNormalizeError>, out: &'a [u8]) -> Result<NormalizedPath<'a>, PathNormError> { match res.map_err(PathNormError::from)? { Decoded::Borrowed(s) => Ok(NormalizedPath::Borrowed(s)), Decoded::Written(n) => Ok(NormalizedPath::Normalized(&out[..n])) } }
         #[doc = "Percent-decodes `input` with a zero-copy fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`."] #[inline] pub fn percent_decode<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> { map_decoded(marbhttp_header_secure::uri::percent_decode(input, &mut SliceSink::new(out)), out) }
         #[doc = "Percent-decodes and normalizes an origin-form URI path (`/`-prefixed) with a zero-copy fast path."] #[inline] pub fn normalize_path<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> { crate::ensure!(!input.is_empty(), PathNormError::Empty); crate::ensure!(input[0] == b'/', PathNormError::InvalidPath); map_decoded(marbhttp_header_secure::uri::normalize_path(input, &mut SliceSink::new(out)), out) }
     }

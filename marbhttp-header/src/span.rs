@@ -80,17 +80,12 @@ def_items! {
     def_msg_types!(ResponseHead, ResponseN, Response, reset_response, reset_response_head, ("Span of the HTTP response reason phrase.", reason: Span = Span::default(), "Three-digit HTTP status code.", code: u16 = 0, "HTTP/1.x minor version (`0` or `1`).", version: u8 = 0), (reason_slice: reason));
     impl ResponseHead { #[doc = "Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`."] #[inline] pub const fn status_code(&self) -> Option<crate::StatusCode> { crate::StatusCode::from_u16(self.code) } }
     impl<const N: usize> ResponseN<N> { #[doc = "Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`."] #[inline] pub const fn status_code(&self) -> Option<crate::StatusCode> { crate::StatusCode::from_u16(self.code) } }
-    #[doc = "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Proxy-Connection`)."] #[inline] pub fn is_hop_by_hop_header(name: &[u8]) -> bool {
-        let eq = |lit: &[u8]| crate::simd::eq_ci(name, lit);
-        match name.len() { 2 => eq(b"te"), 7 => eq(b"trailer") || eq(b"upgrade"), 10 => eq(b"connection") || eq(b"keep-alive"), 16 => eq(b"proxy-connection"), 17 => eq(b"transfer-encoding"), 18 => eq(b"proxy-authenticate"), 19 => eq(b"proxy-authorization"), _ => false }
-    }
+    #[doc = "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Proxy-Connection`)."] #[inline] pub fn is_hop_by_hop_header(name: &[u8]) -> bool { marbhttp_header_secure::is_hop_by_hop_header(name) }
     #[doc = "Returns `true` if `name` is nominated as a comma-separated token in a `Connection` header value (ASCII case-insensitive)."] #[inline] pub fn is_connection_option(mut connection_header: &[u8], name: &[u8]) -> bool {
         if name.is_empty() { return false; }
         loop { let (p, nx) = marbhttp_header_secure::_swar::split_byte_swar(connection_header, b','); if crate::simd::eq_ci(marbhttp_header_secure::trim_ows(p), name) { return true; } match nx { Some(r) => connection_header = r, None => return false } }
     }
-    #[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping (ASCII case-insensitive)."] #[inline] pub fn is_protected_forwarding_header(name: &[u8]) -> bool {
-        let eq = |lit: &[u8]| crate::simd::eq_ci(name, lit);
-        match name.len() { 9 => eq(b"forwarded"), 15 => eq(b"x-forwarded-for"), 16 => eq(b"x-forwarded-host"), 17 => eq(b"x-forwarded-proto"), _ => false } }
+    #[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping (ASCII case-insensitive)."] #[inline] pub fn is_protected_forwarding_header(name: &[u8]) -> bool { marbhttp_header_secure::is_protected_forwarding_header(name) }
     #[doc = "Double-ended iterator over `(name, value)` byte slices of parsed headers."] #[derive(Clone, Debug)] pub struct HeadersIter<'a> { headers: core::slice::Iter<'a, Header>, buf: &'a [u8] }
     impl<'a> HeadersIter<'a> { #[doc = "Creates a [`HeadersIter`] over a dynamic slice of parsed [`Header`] spans referencing `buf`."] #[inline] pub fn new(headers: &'a [Header], buf: &'a [u8]) -> Self { Self { headers: headers.iter(), buf } } }
     impl<'a> Iterator for HeadersIter<'a> { type Item = (&'a [u8], &'a [u8]); #[inline] fn next(&mut self) -> Option<Self::Item> { self.headers.next().map(|h| (h.name.as_slice(self.buf), h.value.as_slice(self.buf))) } #[inline] fn size_hint(&self) -> (usize, Option<usize>) { self.headers.size_hint() } }
@@ -135,7 +130,7 @@ def_items! {
     macro_rules! define_span_config {
         ($($fdoc:literal, $f:ident / $s:ident),*; $edoc:literal, $e:ident / $es:ident) => {
             #[doc = "Opt-in leniency flags for the span HTTP/1.x parser APIs."]
-            #[non_exhaustive] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct SpanConfig { $(#[doc = $fdoc] pub $f: bool,)* #[doc = $edoc] pub $e: bool }
+            #[non_exhaustive] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct SpanConfig { $(#[doc = $fdoc] pub $f: bool,)* #[doc = $edoc] pub $e: bool }
             impl SpanConfig {
                 #[doc = "Creates a strict `SpanConfig` with all leniency flags disabled."] #[inline(always)] pub const fn new() -> Self { Self { $($f: false,)* $e: false } }
                 $(#[doc = "Builder setter for the corresponding leniency flag."] #[inline(always)] pub const fn $s(mut self, v: bool) -> Self { self.$f = v; self })*
@@ -167,6 +162,7 @@ pub mod diagnostic {
                 /// Classification of an HTTP/1.x syntax error reported by [`SyntaxDiagnostic`].
                 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SyntaxErrorKind { $(#[doc = $m] $v,)* }
                 impl fmt::Display for SyntaxErrorKind { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str([$($m,)*][*self as usize]) } }
+                impl core::error::Error for SyntaxErrorKind {}
                 impl DiagOutcome {
                     pub(crate) fn into_compat<T>(res: Result<T, Self>) -> crate::Result<T> {
                         const MAP: [crate::Error; 10] = [$(crate::Error::$c,)*];

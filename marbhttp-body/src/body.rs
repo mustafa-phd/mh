@@ -124,6 +124,7 @@ compact_items! {
     impl core::error::Error for LengthLimitError {}
 
     #[doc = "Error returned by [`Limited`]: either an inner body error or a [`LengthLimitError`]."]
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum LimitedError<E> {
         #[doc = "Error produced by the wrapped inner [`Body`]."] Inner(E),
