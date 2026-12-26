@@ -63,6 +63,21 @@ impl PriorityScheduler {
             index: IntMap::new(),
         }
     }
+    #[doc = "Creates an empty [`PriorityScheduler`] with a caller-supplied 64-bit hash seed for `no_std` collision resistance."]
+    #[inline]
+    pub const fn with_seed(seed: u64) -> Self {
+        Self {
+            nodes: Vec::new(),
+            free_head: SLOT_NONE,
+            buckets: UrgencyBuckets::EMPTY,
+            blocked: IntrusiveList::EMPTY,
+            pending_recheck: IntrusiveList::EMPTY,
+            recheck_epoch: 0,
+            blocked_count: 0,
+            last_window_epoch: 0,
+            index: IntMap::with_seed(seed),
+        }
+    }
     #[doc = "Returns `true` if no streams are currently queued."]
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
@@ -518,6 +533,23 @@ impl StreamOverflow {
     fn new() -> Self {
         Self { entries: Vec::new(), dir: Vec::new(), index: None, active: IntrusiveList::EMPTY, active_links: Vec::new(), free_head: SLOT_NONE }
     }
+    #[inline]
+    fn reset_retaining_capacity(&mut self) {
+        self.entries.clear();
+        if !self.dir.is_empty() {
+            self.dir.fill(SLOT_NONE);
+        }
+        if let Some(ix) = self.index.as_deref_mut() {
+            ix.clear();
+        }
+        self.active = IntrusiveList::EMPTY;
+        self.active_links.clear();
+        self.free_head = SLOT_NONE;
+    }
+    #[inline]
+    fn new_index(seed: u64) -> Box<IntMap<u32>> {
+        Box::new(if seed != 0 { IntMap::with_seed(seed) } else { IntMap::new() })
+    }
     #[inline(always)]
     fn link_active(&mut self, slot: u32) {
         let idx = slot as usize;
@@ -547,7 +579,7 @@ impl StreamOverflow {
     }
     #[cold]
     #[inline(never)]
-    fn rebuild_dir(&mut self, next_len: usize) {
+    fn rebuild_dir(&mut self, next_len: usize, hash_seed: u64) {
         let cap = next_len.next_power_of_two().max(64);
         let mask = cap - 1;
         self.dir.clear();
@@ -563,7 +595,7 @@ impl StreamOverflow {
                 if self.dir[di] == SLOT_NONE {
                     self.dir[di] = slot;
                 } else {
-                    self.index.get_or_insert_with(|| Box::new(IntMap::new())).insert(e.sid as u64, slot);
+                    self.index.get_or_insert_with(|| Self::new_index(hash_seed)).insert(e.sid as u64, slot);
                     any_collision = true;
                 }
             }
@@ -574,8 +606,8 @@ impl StreamOverflow {
     }
     #[cold]
     #[inline(never)]
-    fn insert_collision_cold(&mut self, sid: u32, slot: u32) {
-        self.index.get_or_insert_with(|| Box::new(IntMap::new())).insert(sid as u64, slot);
+    fn insert_collision_cold(&mut self, sid: u32, slot: u32, hash_seed: u64) {
+        self.index.get_or_insert_with(|| Self::new_index(hash_seed)).insert(sid as u64, slot);
     }
     #[cold]
     #[inline(never)]
@@ -604,11 +636,20 @@ pub(crate) struct StreamTable {
     inline: StreamEntry,
     overflow: Option<Box<StreamOverflow>>,
     count: u32,
+    hash_seed: u64,
 }
 impl StreamTable {
     #[inline(always)]
     pub(crate) const fn new() -> Self {
-        Self { inline: StreamEntry::EMPTY, overflow: None, count: 0 }
+        Self { inline: StreamEntry::EMPTY, overflow: None, count: 0, hash_seed: 0 }
+    }
+    #[inline(always)]
+    pub(crate) fn set_hash_seed(&mut self, seed: u64) {
+        self.hash_seed = seed;
+    }
+    #[inline(always)]
+    pub(crate) const fn hash_seed(&self) -> u64 {
+        self.hash_seed
     }
     #[inline(always)]
     pub(crate) const fn len(&self) -> usize {
@@ -740,17 +781,28 @@ impl StreamTable {
             ov.link_active(slot);
         }
         self.count += 1;
+        let hash_seed = self.hash_seed;
         if (self.count as usize) >= ov.dir.len() {
-            ov.rebuild_dir((self.count as usize) * 4);
+            ov.rebuild_dir((self.count as usize) * 4, hash_seed);
             return slot;
         }
         let di = ((sid >> 1) as usize) & (ov.dir.len() - 1);
         if ov.dir[di] == SLOT_NONE {
             ov.dir[di] = slot;
         } else {
-            ov.insert_collision_cold(sid, slot);
+            ov.insert_collision_cold(sid, slot, hash_seed);
         }
         slot
+    }
+    #[inline]
+    fn on_empty_overflow(&mut self) {
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            if ov.entries.capacity() <= 16 {
+                ov.reset_retaining_capacity();
+            } else {
+                self.overflow = None;
+            }
+        }
     }
     #[inline(always)]
     pub(crate) fn remove_slot(&mut self, slot: u32) {
@@ -768,7 +820,7 @@ impl StreamTable {
     #[inline(never)]
     fn remove_slot0_overflow(&mut self) {
         if self.count == 0 {
-            self.overflow = None;
+            self.on_empty_overflow();
         } else if let Some(ov) = self.overflow.as_deref_mut()
             && !ov.active_links.is_empty()
         {
@@ -779,7 +831,7 @@ impl StreamTable {
     fn remove_overflow(&mut self, slot: u32) {
         self.count -= 1;
         if self.count == 0 {
-            self.overflow = None;
+            self.on_empty_overflow();
             return;
         }
         let Some(ov) = self.overflow.as_deref_mut() else {
