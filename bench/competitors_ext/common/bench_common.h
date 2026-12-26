@@ -16,10 +16,11 @@
 #define BENCH_ROUNDS    5
 #define BENCH_BATCH     64
 #define BENCH_MAX_PAYLOADS 32
+#define BENCH_MAX_VARIED   64
 #define BENCH_POST_PAD  64
 
 typedef struct {
-    char kind[16];
+    char kind[32];
     char name[64];
     char filename[128];
     unsigned char *buf;
@@ -28,6 +29,16 @@ typedef struct {
     size_t init_bytes;
     size_t expected_count;
 } BenchPayload;
+
+typedef struct {
+    const unsigned char *buf;
+    size_t len;
+} BenchVariedItem;
+
+typedef struct {
+    BenchVariedItem items[BENCH_MAX_VARIED];
+    size_t count;
+} BenchVariedBatch;
 
 typedef size_t (*bench_fn_t)(void *ctx);
 typedef const char *(*bench_head_skip_fn_t)(const BenchPayload *p, void *suite_ctx);
@@ -64,9 +75,13 @@ static inline void bench_emit_skipped(const char *kind, const char *payload, con
     printf("%s\t%s\t%s\t%zu\t0.000\t0.0000\t0.0000\tskipped:%s\n", kind, payload, parser, wire_bytes, reason);
 }
 
-static inline void bench_run_timing(const char *kind, const char *payload, const char *parser, size_t wire_bytes, bench_fn_t fn, void *ctx) {
+static inline void bench_run_timing_inner(const char *kind, const char *payload, const char *parser, size_t wire_bytes, bench_fn_t fn, void *ctx, int check_constant_acc) {
     volatile size_t sink = 0;
     size_t expected = fn(ctx);
+    if (expected == 0) {
+        fprintf(stderr, "PARITY FAIL [%s] during timing init on %s\n", parser, payload);
+        exit(1);
+    }
     sink += expected;
 
     uint64_t warm_start = bench_now_ns();
@@ -93,8 +108,13 @@ static inline void bench_run_timing(const char *kind, const char *payload, const
             elapsed = bench_now_ns() - start;
             if (elapsed >= BENCH_ROUND_NS) break;
         }
-        if (expected > 0 && acc != expected * (size_t)iters) {
-            fprintf(stderr, "PARITY FAIL [%s] during timing on %s (got %zu, expected %zu)\n", parser, payload, acc, expected * (size_t)iters);
+        if (check_constant_acc) {
+            if (expected > 0 && acc != expected * (size_t)iters) {
+                fprintf(stderr, "PARITY FAIL [%s] during timing on %s (got %zu, expected %zu)\n", parser, payload, acc, expected * (size_t)iters);
+                exit(1);
+            }
+        } else if (acc == 0) {
+            fprintf(stderr, "PARITY FAIL [%s] during varied timing on %s (acc=0)\n", parser, payload);
             exit(1);
         }
         sink += acc;
@@ -106,6 +126,37 @@ static inline void bench_run_timing(const char *kind, const char *payload, const
     double ns = samples[BENCH_ROUNDS / 4];
     double gib_s = ((double)wire_bytes) / (ns * 1e-9) / (1024.0 * 1024.0 * 1024.0);
     printf("%s\t%s\t%s\t%zu\t%.3f\t%.4f\t%.4f\tok\n", kind, payload, parser, wire_bytes, ns, 1e3 / ns, gib_s);
+}
+
+static inline void bench_run_timing(const char *kind, const char *payload, const char *parser, size_t wire_bytes, bench_fn_t fn, void *ctx) {
+    bench_run_timing_inner(kind, payload, parser, wire_bytes, fn, ctx, 1);
+}
+
+static inline void bench_run_timing_varied(const char *kind, const char *payload, const char *parser, size_t wire_bytes, bench_fn_t fn, void *ctx) {
+    bench_run_timing_inner(kind, payload, parser, wire_bytes, fn, ctx, 0);
+}
+
+static inline uint32_t bench_read_u32_le(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline int bench_unpack_varied(const unsigned char *raw, size_t raw_len, BenchVariedBatch *out) {
+    if (!raw || !out || raw_len < 4) return -1;
+    uint32_t count = bench_read_u32_le(raw);
+    if (count == 0 || count > BENCH_MAX_VARIED) return -1;
+    size_t pos = 4;
+    for (uint32_t i = 0; i < count; i++) {
+        if (raw_len - pos < 4) return -1;
+        uint32_t len = bench_read_u32_le(raw + pos);
+        pos += 4;
+        if (raw_len - pos < (size_t)len) return -1;
+        out->items[i].buf = raw + pos;
+        out->items[i].len = (size_t)len;
+        pos += (size_t)len;
+    }
+    if (pos != raw_len) return -1;
+    out->count = (size_t)count;
+    return 0;
 }
 
 static inline int bench_load_manifest(const char *payload_dir, BenchPayload *out, size_t max_out, size_t *out_count) {
@@ -126,7 +177,7 @@ static inline int bench_load_manifest(const char *payload_dir, BenchPayload *out
         BenchPayload *p = &out[count];
         memset(p, 0, sizeof(*p));
         unsigned long wb = 0, ec = 0;
-        if (sscanf(line, "%15[^\t]\t%63[^\t]\t%127[^\t]\t%lu\t%lu", p->kind, p->name, p->filename, &wb, &ec) != 5) {
+        if (sscanf(line, "%31[^\t]\t%63[^\t]\t%127[^\t]\t%lu\t%lu", p->kind, p->name, p->filename, &wb, &ec) != 5) {
             fprintf(stderr, "error: malformed manifest line: %s", line); fclose(fp); return -1;
         }
         p->wire_bytes = (size_t)wb;

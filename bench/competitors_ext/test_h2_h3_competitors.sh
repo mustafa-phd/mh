@@ -62,10 +62,12 @@ done
 if grep -qE 'bench_run_(named_payload|codec_suite)\s*\(' "${SCRIPT_DIR}/common/bench_common.h"; then
     fail "bench_common.h must not retain dead bench_run_named_payload or bench_run_codec_suite wrappers"
 fi
-if ! grep -q 'bench_parse_kv_headers' "${SCRIPT_DIR}/common/bench_common.h"; then
-    fail "bench_common.h must provide bench_parse_kv_headers helper"
+if ! grep -q 'bench_parse_kv_headers' "${SCRIPT_DIR}/common/bench_common.h" || \
+   ! grep -q 'bench_unpack_varied' "${SCRIPT_DIR}/common/bench_common.h" || \
+   ! grep -q 'bench_run_timing_varied' "${SCRIPT_DIR}/common/bench_common.h"; then
+    fail "bench_common.h must provide bench_parse_kv_headers, bench_unpack_varied, and bench_run_timing_varied helpers"
 fi
-pass "bench_common.h removes dead wrappers and provides bench_parse_kv_headers"
+pass "bench_common.h removes dead wrappers and provides bench_parse_kv_headers + varied batch helpers"
 
 for harness in nghttp2/bench.c ls-hpack/bench.c common/h2_harness.rs; do
     if ! grep -q 'h2-encode' "${SCRIPT_DIR}/${harness}"; then
@@ -90,8 +92,11 @@ if ! grep -q 'hpack_validate' "${SCRIPT_DIR}/nghttp2/bench.c"; then
     fail "nghttp2/bench.c must benchmark hpack_validate"
 fi
 for harness in nghttp3/bench.c ls-qpack/bench.c quiche/src/main.rs hyperium-h3/src/main.rs h2o-h3/bench.c; do
-    if ! grep -q 'h3-encode' "${SCRIPT_DIR}/${harness}"; then
-        fail "H3 harness ${harness} must benchmark h3-encode QPACK encoding payloads"
+    if ! grep -q 'h3-encode' "${SCRIPT_DIR}/${harness}" || \
+       ! grep -q 'h3-varied' "${SCRIPT_DIR}/${harness}" || \
+       ! grep -q 'h3-encode-varied' "${SCRIPT_DIR}/${harness}" || \
+       ! grep -q 'h3-conn-varied' "${SCRIPT_DIR}/${harness}"; then
+        fail "H3 harness ${harness} must cover h3-encode, h3-varied, h3-encode-varied, and h3-conn-varied payloads"
     fi
 done
 for harness in nghttp3/bench.c ls-qpack/bench.c quiche/src/main.rs hyperium-h3/src/main.rs; do
@@ -216,8 +221,13 @@ fi
 if ! grep -q '"qpack_req_secure_raw"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
    ! grep -q '"marb-h3-qpack-req-secure"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
    ! grep -q '"h3-validate"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
-   ! grep -q '"marb-h3-frame-data-large"' "${SCRIPT_DIR}/../src/bin/h3bench.rs"; then
-    fail "h3bench.rs must export qpack_req_secure_raw (h3), marb-h3-qpack-req-secure (h3-validate), and marb-h3-frame-data-large"
+   ! grep -q '"marb-h3-frame-data-large"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
+   ! grep -q '"qpack_varied_decode_lit"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
+   ! grep -q '"qpack_varied_decode_dyn"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
+   ! grep -q '"qpack_varied_encode_lit"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
+   ! grep -q '"qpack_varied_encode_dyn"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
+   ! grep -q '"e2e_h3_conn_varied"' "${SCRIPT_DIR}/../src/bin/h3bench.rs"; then
+    fail "h3bench.rs must export qpack_req_secure_raw, marb-h3-qpack-req-secure, marb-h3-frame-data-large, and all 5 varied H3 payloads"
 fi
 pass "h2bench.rs and h3bench.rs export required parity payloads"
 
