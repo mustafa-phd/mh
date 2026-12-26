@@ -162,6 +162,13 @@ mod secure_sse_form_guards {
         let (dispatched, n) = dec_reuse.step_into(b"id: 9\ndata: hi\n\n", &mut ev).unwrap();
         assert!(dispatched && n == 16);
         assert_eq!((ev.event_str().unwrap(), ev.data_str().unwrap(), ev.last_event_id_str().unwrap()), ("message", "hi", "9"));
+        // Truncated uncommitted id: must not overwrite committed last_event_id
+        let (dispatched2, _) = dec_reuse.step_into(b"id: leak\ndata: partial\n", &mut ev).unwrap();
+        assert!(!dispatched2);
+        assert_eq!(dec_reuse.last_event_id(), b"9");
+        dec_reuse.finish_eof().unwrap();
+        assert_eq!(dec_reuse.last_event_id(), b"9");
+        dec_reuse.reset();
         assert_eq!(dec_reuse.step_into(b"data: 1\ndata: 2\ndata: 3\n\n", &mut ev), Err(SseError::TooManyFields));
     }
 }

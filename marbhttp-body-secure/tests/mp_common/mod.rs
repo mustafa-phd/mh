@@ -5,9 +5,9 @@ mod shared;
 
 pub type DecodedPart = (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>);
 
-struct SecDriver(SecureMultipartDecoder);
+struct SecDriver<'a>(&'a mut SecureMultipartDecoder);
 
-impl shared::MpDriver for SecDriver {
+impl shared::MpDriver for SecDriver<'_> {
     fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, MultipartError> {
         self.0.step(buf)
     }
@@ -19,7 +19,12 @@ impl shared::MpDriver for SecDriver {
     }
 }
 
+pub fn drive_secure_dec(dec: &mut SecureMultipartDecoder, wire: &[u8], chunk_size: usize) -> Result<Vec<DecodedPart>, MultipartError> {
+    let mut drv = SecDriver(dec);
+    shared::drive_mp_driver(&mut drv, wire, chunk_size, |n, v, _| (n.to_vec(), v.to_vec()))
+}
+
 pub fn drive_secure_multipart(boundary: &[u8], wire: &[u8], cfg: SecureMultipartConfig, chunk_size: usize) -> Result<Vec<DecodedPart>, MultipartError> {
-    let mut dec = SecDriver(SecureMultipartDecoder::new(boundary, cfg)?);
-    shared::drive_mp_driver(&mut dec, wire, chunk_size, |n, v, _| (n.to_vec(), v.to_vec()))
+    let mut dec = SecureMultipartDecoder::new(boundary, cfg)?;
+    drive_secure_dec(&mut dec, wire, chunk_size)
 }

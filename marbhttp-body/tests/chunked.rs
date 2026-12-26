@@ -1126,68 +1126,26 @@ mod wave16_guards {
         static RULES_SLICE: &[FieldRule<'static>] = &[FieldRule::new(b"meta\"1").with_max_body(5), FieldRule::new(b"file\\a").with_max_body(10)];
         let rules = MultipartFieldRules::allowlist(RULES_SLICE);
         let mut dec = MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap().with_field_rules(rules);
-        let (mut cur, mut filenames) = (0usize, Vec::new());
-        loop {
-            match dec.step(&wire[cur..]).unwrap() {
-                MultipartStep::Header { name, value, consumed } => {
-                    if name.eq_ignore_ascii_case(b"content-disposition") {
-                        let cd = parse_content_disposition(value).unwrap();
-                        let mut tmp = [0u8; 64];
-                        if let Some(f) = cd.unescape_filename(&mut tmp).unwrap() {
-                            filenames.push(f.to_vec());
-                        }
-                    }
-                    cur += consumed;
-                }
-                MultipartStep::Done { .. } => break,
-                MultipartStep::PartStart { consumed } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed } | MultipartStep::Incomplete { consumed } => {
-                    cur += consumed;
-                }
-            }
-        }
+        let (parts, _) = crate::common::drive_mp_step(&wire, usize::MAX, |b| dec.step(b), |n, v| (n.to_vec(), v.to_vec())).unwrap();
+        let filenames: Vec<_> = parts
+            .iter()
+            .flat_map(|(hs, _)| hs.iter())
+            .filter(|(n, _)| n.eq_ignore_ascii_case(b"content-disposition"))
+            .filter_map(|(_, v)| parse_content_disposition(v).unwrap().unescape_filename(&mut [0u8; 64]).unwrap().map(|f| f.to_vec()))
+            .collect();
         assert_eq!(filenames, vec![b"a\"b\\c.txt".to_vec()]);
 
         // Per-field size limit exceeded
         let tight = [FieldRule::new(b"meta\"1").with_max_body(4), FieldRule::new(b"file\\a")];
         let tight_rules = MultipartFieldRules::allowlist(&tight);
         let mut dec2 = MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap();
-        let mut cur = 0usize;
-        let err = loop {
-            match dec2.step_with_rules(&wire[cur..], &tight_rules) {
-                Ok(MultipartStep::Done { .. }) => panic!("expected PartBodyTooLarge"),
-                Ok(
-                    MultipartStep::PartStart { consumed }
-                    | MultipartStep::Header { consumed, .. }
-                    | MultipartStep::HeadersEnd { consumed }
-                    | MultipartStep::Body { consumed, .. }
-                    | MultipartStep::PartEnd { consumed }
-                    | MultipartStep::Incomplete { consumed },
-                ) => cur += consumed,
-                Err(e) => break e,
-            }
-        };
-        assert_eq!(err, MultipartError::PartBodyTooLarge);
+        assert_eq!(crate::common::drive_mp_step(&wire, usize::MAX, |b| dec2.step_with_rules(b, &tight_rules), |_, _| ()), Err(MultipartError::PartBodyTooLarge));
 
         // Unlisted field rejected with FieldNotAllowed
         let only_one = [FieldRule::new(b"meta\"1")];
         let only_rules = MultipartFieldRules::allowlist(&only_one);
         let mut dec3 = MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap();
-        let mut cur = 0usize;
-        let err3 = loop {
-            match dec3.step_with_rules(&wire[cur..], &only_rules) {
-                Ok(MultipartStep::Done { .. }) => panic!("expected FieldNotAllowed"),
-                Ok(
-                    MultipartStep::PartStart { consumed }
-                    | MultipartStep::Header { consumed, .. }
-                    | MultipartStep::HeadersEnd { consumed }
-                    | MultipartStep::Body { consumed, .. }
-                    | MultipartStep::PartEnd { consumed }
-                    | MultipartStep::Incomplete { consumed },
-                ) => cur += consumed,
-                Err(e) => break e,
-            }
-        };
-        assert_eq!(err3, MultipartError::FieldNotAllowed);
+        assert_eq!(crate::common::drive_mp_step(&wire, usize::MAX, |b| dec3.step_with_rules(b, &only_rules), |_, _| ()), Err(MultipartError::FieldNotAllowed));
     }
 
     #[cfg(feature = "alloc")]
@@ -1267,7 +1225,7 @@ mod wave16_guards {
 
 mod wave25b_guards {
     use marbhttp_body::form::{FormConfig, FormDecoder, FormEncoder, FormStep};
-    use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartError, MultipartStep};
+    use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartError};
     use marbhttp_body::sse::{SseConfig, SseDecoder, SseError, SseStep};
     use marbhttp_body::{decode_chunked_with, BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, Framing, SliceSink, Step, TrailerIter};
     use marbhttp_header_secure::compact_items;
@@ -1402,22 +1360,8 @@ mod wave25b_guards {
             ].concat();
             for step_sz in [64, 4096, wire.len()] {
                 let mut dec = MultipartDecoder::new(bnd, MultipartConfig::new().with_max_part_body(1 << 20).with_max_total_body(1 << 21)).unwrap();
-                let (mut pos, mut end, mut parts, mut cur_body) = (0usize, step_sz.min(wire.len()), Vec::new(), Vec::new());
-                while !dec.is_done() {
-                    match dec.step(&wire[pos..end]).unwrap() {
-                        MultipartStep::PartStart { consumed } => { cur_body.clear(); pos += consumed; }
-                        MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } => pos += consumed,
-                        MultipartStep::Body { data, consumed } => { cur_body.extend_from_slice(data); pos += consumed; }
-                        MultipartStep::PartEnd { consumed } => { parts.push(core::mem::take(&mut cur_body)); pos += consumed; }
-                        MultipartStep::Done { consumed } => { assert_eq!(pos + consumed, wire.len()); break; }
-                        MultipartStep::Incomplete { consumed } => { pos += consumed; end = (end + step_sz).min(wire.len()); }
-                    }
-                    if pos == end { end = (end + step_sz).min(wire.len()); }
-                }
-                assert!(dec.is_done());
-                assert_eq!(parts.len(), 2);
-                assert_eq!(parts[0], json_body);
-                assert_eq!(parts[1], adv_body);
+                let (parts, consumed) = crate::common::drive_mp_step(&wire, step_sz, |b| dec.step(b), |_, _| ()).unwrap();
+                assert!(dec.is_done() && consumed == wire.len() && parts.len() == 2 && parts[0].1 == json_body && parts[1].1 == adv_body);
             }
         }
 
@@ -1507,73 +1451,23 @@ mod hash_util;
 
 mod chunked_trailer_and_hash_guards {
     use super::hash_util::assert_hash_eq;
-    use marbhttp_body::{
-        decode_chunked_in_place, decode_chunked_with_trailers, BodyConfig, BodyError, ChunkedDecoder, DecodedChunked, DrainStep, EncodeError, InPlaceDecoded, InPlaceStep, SizeHint, Step, Trailer, TrailerIter,
-    };
+    use marbhttp_body::{decode_chunked_with_trailers, BodyConfig, BodyError, DecodedChunked, DrainStep, EncodeError, InPlaceDecoded, InPlaceStep, SizeHint, Step, Trailer, TrailerIter};
 
     #[test]
     fn avx2_trailer_straddle_boundaries_16_to_68_bytes() {
         let cfg = BodyConfig::new();
-        // Test every total trailer line length across 16B, 32B, 48B, 64B SIMD boundaries
+        crate::common::assert_avx2_trailer_straddle(cfg, b"\r\n", BodyError::MalformedTrailer, &[(b"NoColonLine", BodyError::MalformedTrailer)], |_| {}, |_, _| {});
+        // HTAB at straddle positions is valid RFC 9110
         for val_len in 8..=68 {
-            let val = vec![b'a'; val_len];
-            let wire = [b"0\r\nX-Hdr: ".as_slice(), &val, b"\r\n\r\n"].concat();
-            let dec = decode_chunked_with_trailers(&wire, &cfg, |_| {}).unwrap();
-            let trls: Vec<_> = TrailerIter::new(dec.trailers, cfg).map(|r| r.unwrap()).collect();
-            assert_eq!(trls, vec![Trailer { name: b"X-Hdr", value: &val }]);
-
-            let mut ip_buf = wire.clone();
-            let ip = decode_chunked_in_place(&mut ip_buf, &cfg).unwrap();
-            assert_eq!(ip.trailers(&ip_buf), &wire[3..wire.len() - 2]);
-
-            // HTAB at straddle positions is valid RFC 9110
             for tab_pos in [0, 15, 16, 31, 32, 33, 47, 48, 63, 64] {
                 if tab_pos < val_len {
                     let mut tv = vec![b'v'; val_len];
                     tv[tab_pos] = b'\t';
                     let twire = [b"0\r\nX-Tab: ".as_slice(), &tv, b"\r\n\r\n"].concat();
                     let tdec = decode_chunked_with_trailers(&twire, &cfg, |_| {}).unwrap();
-                    let ttrls: Vec<_> = TrailerIter::new(tdec.trailers, cfg).map(|r| r.unwrap()).collect();
-                    assert_eq!(ttrls.len(), 1);
+                    assert_eq!(TrailerIter::new(tdec.trailers, cfg).collect::<Result<Vec<_>, _>>().unwrap().len(), 1);
                 }
             }
-
-            // Bare CR and bare LF at straddle positions rejected across all decoders
-            for bad_eol in *b"\r\n" {
-                for bad_pos in [0, 15, 16, 31, 32, 33, 47, 48, 63, 64] {
-                    if bad_pos < val_len {
-                        let mut bv = vec![b'v'; val_len];
-                        bv[bad_pos] = bad_eol;
-                        let bwire = [b"0\r\nX-Eol: ".as_slice(), &bv, b"\r\n\r\n"].concat();
-                        assert_eq!(decode_chunked_with_trailers(&bwire, &cfg, |_| {}), Err(BodyError::MalformedTrailer), "val_len={val_len} bad_eol={bad_eol:#x} bad_pos={bad_pos}");
-                        let mut ip_bad = bwire.clone();
-                        assert_eq!(decode_chunked_in_place(&mut ip_bad, &cfg), Err(BodyError::MalformedTrailer));
-                        let mut pull = ChunkedDecoder::new(cfg);
-                        assert_eq!(pull.step(&bwire), Err(BodyError::MalformedTrailer));
-                    }
-                }
-            }
-        }
-
-        // Multi-line 16-to-64-byte AVX2 straddles: first line length sweeps 16..=64 so the second
-        // trailer's name, colon, value, and terminating CRLF straddle 16/32/48/64-byte SIMD lanes.
-        for first_val_len in 8..=56 {
-            let v1 = vec![b'1'; first_val_len];
-            let v2 = b"straddle-val-1234567890";
-            let trl = [b"X-One: ".as_slice(), &v1, b"\r\nX-Two: ", v2, b"\r\n"].concat();
-            let wire = [b"0\r\n".as_slice(), &trl, b"\r\n"].concat();
-            let dec = decode_chunked_with_trailers(&wire, &cfg, |_| {}).unwrap();
-            let trls: Vec<_> = TrailerIter::new(dec.trailers, cfg).map(|r| r.unwrap()).collect();
-            assert_eq!(trls, vec![Trailer { name: b"X-One", value: &v1 }, Trailer { name: b"X-Two", value: v2 }]);
-            let mut ip_buf = wire.clone();
-            let ip = decode_chunked_in_place(&mut ip_buf, &cfg).unwrap();
-            assert_eq!(ip.trailers(&ip_buf), trl.as_slice());
-
-            // Second trailer missing colon at straddled offset must be rejected by all decoders
-            let bad_wire = [b"0\r\nX-One: ".as_slice(), &v1, b"\r\nNoColonLine\r\n\r\n"].concat();
-            assert_eq!(decode_chunked_with_trailers(&bad_wire, &cfg, |_| {}), Err(BodyError::MalformedTrailer));
-            assert_eq!(decode_chunked_in_place(&mut bad_wire.clone(), &cfg), Err(BodyError::MalformedTrailer));
-            assert_eq!(ChunkedDecoder::new(cfg).step(&bad_wire), Err(BodyError::MalformedTrailer));
         }
     }
 

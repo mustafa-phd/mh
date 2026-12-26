@@ -127,4 +127,68 @@ compact_items! {
             }
         }
     }
+
+    pub type MpRun<H> = (Vec<(Vec<H>, Vec<u8>)>, usize);
+    pub fn drive_mp_step<H>(wire: &[u8], step_sz: usize, mut step: impl for<'a> FnMut(&'a [u8]) -> Result<multipart::MultipartStep<'a>, multipart::MultipartError>, mut on_hdr: impl FnMut(&[u8], &[u8]) -> H) -> Result<MpRun<H>, multipart::MultipartError> {
+        let (mut cur, mut avail, mut parts, mut hdrs, mut body) = (0usize, step_sz.min(wire.len()), Vec::new(), Vec::new(), Vec::new());
+        loop {
+            match step(&wire[cur..avail])? {
+                multipart::MultipartStep::PartStart { consumed } | multipart::MultipartStep::HeadersEnd { consumed } => cur += consumed,
+                multipart::MultipartStep::Header { name, value, consumed } => { hdrs.push(on_hdr(name, value)); cur += consumed; }
+                multipart::MultipartStep::Body { data, consumed } => { body.extend_from_slice(data); cur += consumed; }
+                multipart::MultipartStep::PartEnd { consumed } => { parts.push((core::mem::take(&mut hdrs), core::mem::take(&mut body))); cur += consumed; }
+                multipart::MultipartStep::Done { consumed } => return Ok((parts, cur + consumed)),
+                multipart::MultipartStep::Incomplete { consumed } => { cur += consumed; assert!(avail < wire.len() || consumed > 0, "unexpected incomplete"); avail = avail.saturating_add(step_sz).min(wire.len()); }
+            }
+            if cur == avail && avail < wire.len() { avail = avail.saturating_add(step_sz).min(wire.len()); }
+        }
+    }
+
+    pub fn assert_avx2_trailer_straddle<P: BodyPolicy<Error: Copy + Debug + PartialEq>>(cfg: P, bad_bytes: &[u8], bad_err: P::Error, bad_second_lines: &[(&[u8], P::Error)], mut on_ok_block: impl FnMut(&[u8]), mut on_bad_block: impl FnMut(&[u8], P::Error)) {
+        for val_len in 8..=68 {
+            let val = vec![b'a'; val_len];
+            let block = [b"X-Hdr: ".as_slice(), &val, b"\r\n"].concat();
+            let wire = [b"0\r\n".as_slice(), &block, b"\r\n"].concat();
+            on_ok_block(&block);
+            let dec = decode_chunked_with_trailers_policy(&wire, &cfg, |_| {}).unwrap();
+            let trls: Vec<_> = TrailerIter::new(dec.trailers, cfg).map(|r| r.unwrap()).collect();
+            assert_eq!(trls, vec![Trailer { name: b"X-Hdr", value: &val }]);
+            let mut ip_buf = wire.clone();
+            let ip = decode_chunked_in_place_policy(&mut ip_buf, &cfg).unwrap();
+            assert_eq!(ip.trailers(&ip_buf), block.as_slice());
+
+            for &bad_b in bad_bytes {
+                for pos in [0, 15, 16, 31, 32, 33, 47, 48, 63, 64] {
+                    if pos < val_len {
+                        let mut bv = vec![b'v'; val_len];
+                        bv[pos] = bad_b;
+                        let bblock = [b"X-Bad: ".as_slice(), &bv, b"\r\n"].concat();
+                        let bwire = [b"0\r\n".as_slice(), &bblock, b"\r\n"].concat();
+                        on_bad_block(&bblock, bad_err);
+                        assert_eq!(decode_chunked_with_trailers_policy(&bwire, &cfg, |_| {}), Err(bad_err), "val_len={val_len} bad_b={bad_b:#x} pos={pos}");
+                        assert_eq!(decode_chunked_in_place_policy(&mut bwire.clone(), &cfg), Err(bad_err));
+                        assert_eq!(ChunkedDecoder::new(cfg).step(&bwire), Err(bad_err));
+                    }
+                }
+            }
+        }
+        for first_val_len in 8..=56 {
+            let (v1, v2) = (vec![b'1'; first_val_len], b"straddle-val-1234567890".as_slice());
+            let block = [b"X-One: ".as_slice(), &v1, b"\r\nX-Two: ", v2, b"\r\n"].concat();
+            let wire = [b"0\r\n".as_slice(), &block, b"\r\n"].concat();
+            on_ok_block(&block);
+            let dec = decode_chunked_with_trailers_policy(&wire, &cfg, |_| {}).unwrap();
+            let trls: Vec<_> = TrailerIter::new(dec.trailers, cfg).map(|r| r.unwrap()).collect();
+            assert_eq!(trls, vec![Trailer { name: b"X-One", value: &v1 }, Trailer { name: b"X-Two", value: v2 }]);
+            let mut ip_buf = wire.clone();
+            assert_eq!(decode_chunked_in_place_policy(&mut ip_buf, &cfg).unwrap().trailers(&ip_buf), block.as_slice());
+
+            for &(bad_line, err) in bad_second_lines {
+                let bad_wire = [b"0\r\nX-One: ".as_slice(), &v1, b"\r\n", bad_line, b"\r\n\r\n"].concat();
+                assert_eq!(decode_chunked_with_trailers_policy(&bad_wire, &cfg, |_| {}), Err(err));
+                assert_eq!(decode_chunked_in_place_policy(&mut bad_wire.clone(), &cfg), Err(err));
+                assert_eq!(ChunkedDecoder::new(cfg).step(&bad_wire), Err(err));
+            }
+        }
+    }
 }

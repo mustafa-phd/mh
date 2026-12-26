@@ -479,7 +479,9 @@ mod multipart_cd_and_hash_guards {
 
     #[test]
     fn multipart_field_rules_long_quoted_name_over_256_bytes_and_cd_cache() {
-        use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules, MultipartStep};
+        use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules};
+
+        assert!(core::mem::size_of::<MultipartDecoder>() <= 288);
 
         let mut expected = Vec::with_capacity(300);
         expected.extend_from_slice(&[b'a'; 260]);
@@ -491,71 +493,32 @@ mod multipart_cd_and_hash_guards {
         let wire = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &quoted, b"\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n12345\r\n--b--\r\n"].concat();
 
         let r_ok = [FieldRule::new(&expected).with_max_body(5)];
-        let rules_ok = MultipartFieldRules::allowlist(&r_ok);
-        let mut dec = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
-        let mut pos = 0;
-        while !dec.is_done() {
-            match dec.step_with_rules(&wire[pos..], &rules_ok).unwrap() {
-                MultipartStep::PartStart { consumed }
-                | MultipartStep::Header { consumed, .. }
-                | MultipartStep::HeadersEnd { consumed }
-                | MultipartStep::Body { consumed, .. }
-                | MultipartStep::PartEnd { consumed }
-                | MultipartStep::Done { consumed } => pos += consumed,
-                MultipartStep::Incomplete { .. } => panic!("unexpected incomplete"),
-            }
-        }
-        assert_eq!(pos, wire.len());
+        assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_ok)).unwrap().len(), 1);
 
         // Over-limit on matching >256B quoted name must trigger PartBodyTooLarge
         let r_tight = [FieldRule::new(&expected).with_max_body(4)];
-        let rules_tight = MultipartFieldRules::allowlist(&r_tight);
-        let mut dec2 = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
-        let mut pos2 = 0;
-        let mut err = None;
-        while pos2 < wire.len() {
-            match dec2.step_with_rules(&wire[pos2..], &rules_tight) {
-                Ok(
-                    MultipartStep::PartStart { consumed }
-                    | MultipartStep::Header { consumed, .. }
-                    | MultipartStep::HeadersEnd { consumed }
-                    | MultipartStep::Body { consumed, .. }
-                    | MultipartStep::PartEnd { consumed }
-                    | MultipartStep::Done { consumed },
-                ) => pos2 += consumed,
-                Ok(MultipartStep::Incomplete { .. }) => break,
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(err, Some(MultipartError::PartBodyTooLarge));
+        assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_tight)), Err(MultipartError::PartBodyTooLarge));
 
         // Non-matching allowlist rejects unknown >256B quoted name
         let r_other = [FieldRule::new(b"other").with_max_body(10)];
-        let rules_unknown = MultipartFieldRules::allowlist(&r_other);
-        let mut dec3 = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
-        let mut pos3 = 0;
-        let mut err3 = None;
-        while pos3 < wire.len() {
-            match dec3.step_with_rules(&wire[pos3..], &rules_unknown) {
-                Ok(
-                    MultipartStep::PartStart { consumed }
-                    | MultipartStep::Header { consumed, .. }
-                    | MultipartStep::HeadersEnd { consumed }
-                    | MultipartStep::Body { consumed, .. }
-                    | MultipartStep::PartEnd { consumed }
-                    | MultipartStep::Done { consumed },
-                ) => pos3 += consumed,
-                Ok(MultipartStep::Incomplete { .. }) => break,
-                Err(e) => {
-                    err3 = Some(e);
-                    break;
-                }
+        assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_other)), Err(MultipartError::FieldNotAllowed));
+
+        // Malformed >256B escaped field name: unclosed escape and escaped HTAB reach CD rules -> InvalidContentDisposition;
+        // raw CTL/DEL in header value are rejected earlier at header validation -> MalformedHeader.
+        for (bad_esc, expected_err) in
+            [(b'\\', MultipartError::InvalidContentDisposition), (b'\t', MultipartError::InvalidContentDisposition), (0x07, MultipartError::MalformedHeader), (0x7f, MultipartError::MalformedHeader)]
+        {
+            let mut bad_q = vec![b'a'; 260];
+            if bad_esc == b'\\' {
+                bad_q.push(b'\\');
+            } else {
+                bad_q.extend_from_slice(&[b'\\', bad_esc]);
             }
+            let bad_wire = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &bad_q, b"\"\r\n\r\nhi\r\n--b--\r\n"].concat();
+            assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &bad_wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_ok)), Err(expected_err));
+            let bad_cd = [b"form-data; name=\"".as_slice(), &bad_q, b"\""].concat();
+            assert_eq!(parse_content_disposition(&bad_cd), Err(MultipartError::InvalidContentDisposition));
         }
-        assert_eq!(err3, Some(MultipartError::FieldNotAllowed));
 
         #[cfg(feature = "alloc")]
         {

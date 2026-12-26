@@ -1,12 +1,7 @@
-use core::hash::{Hash, Hasher};
-
+#[path = "common/hash.rs"]
+mod hash_util;
+use hash_util::assert_hash_eq;
 use marbhttp_body::{Body, BodyFrame, Empty, Full, LengthLimitError, Limited, LimitedError, MapFrame, SizeHint};
-
-fn hash_of<T: Hash>(v: &T) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    v.hash(&mut h);
-    h.finish()
-}
 
 type TrailerSlice<'a> = &'a [(&'a [u8], &'a [u8])];
 
@@ -91,12 +86,11 @@ fn body_empty_full_limited_and_map_frame_no_std_core() {
     assert_eq!(mapped.next_frame(), Ok(None));
 
     // Hash / Debug / Clone / PartialEq / Eq derives
-    let lim_err = LengthLimitError { limit: 10 };
-    assert_eq!(hash_of(&lim_err), hash_of(&lim_err));
-    assert_eq!(hash_of(&LimitedError::<u8>::LimitExceeded(lim_err)), hash_of(&LimitedError::<u8>::LimitExceeded(lim_err)));
-    assert_eq!(hash_of(&BodyFrame::<&[u8], ()>::Data(b"x")), hash_of(&BodyFrame::<&[u8], ()>::Data(b"x")));
-    assert_eq!(hash_of(&Empty::<&[u8], ()>::new()), hash_of(&Empty::<&[u8], ()>::default()));
-    assert_eq!(hash_of(&Full::new(b"hi".as_slice())), hash_of(&Full::new(b"hi".as_slice())));
+    assert_hash_eq(LengthLimitError { limit: 10 });
+    assert_hash_eq(LimitedError::<u8>::LimitExceeded(LengthLimitError { limit: 10 }));
+    assert_hash_eq(BodyFrame::<&[u8], ()>::Data(b"x"));
+    assert_hash_eq(Empty::<&[u8], ()>::new());
+    assert_hash_eq(Full::new(b"hi".as_slice()));
 }
 
 #[cfg(feature = "alloc")]
@@ -107,7 +101,7 @@ fn body_collect_combinator_collects_data_and_trailers() {
     let collected = MultiFrameBody { frames: &frames, idx: 0 }.collect().collect().unwrap();
     assert_eq!(collected.body, b"hello world");
     assert_eq!(collected.trailers, vec![(b"X-Digest".to_vec(), b"sha256".to_vec()), (b"X-Note".to_vec(), b"done".to_vec())]);
-    assert_eq!(hash_of(&collected), hash_of(&collected.clone()));
+    assert_hash_eq(collected);
 
     let full_col = Full::new(b"exact".as_slice()).collect().collect().unwrap();
     assert_eq!(full_col.body, b"exact");

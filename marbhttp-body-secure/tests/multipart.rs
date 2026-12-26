@@ -59,23 +59,8 @@ fn secure_multipart_encoder_policy_and_roundtrip() {
 
     let wire = sink.as_slice();
     let mut dec = SecureMultipartDecoder::new(b"sec-bnd", cfg).unwrap();
-    let (mut cur, mut body) = (0usize, Vec::new());
-    loop {
-        match dec.step(&wire[cur..]).unwrap() {
-            MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } => cur += consumed,
-            MultipartStep::Body { data, consumed } => {
-                body.extend_from_slice(data);
-                cur += consumed;
-            }
-            MultipartStep::Done { consumed } => {
-                cur += consumed;
-                break;
-            }
-            MultipartStep::Incomplete { .. } => panic!("unexpected incomplete"),
-        }
-    }
-    assert_eq!(cur, wire.len());
-    assert_eq!(body, b"secure payload");
+    let parts = mp_common::drive_secure_dec(&mut dec, wire, usize::MAX).unwrap();
+    assert_eq!(parts[0].1, b"secure payload");
     assert_eq!(dec.part_count(), 1);
     assert_eq!(dec.total_body_bytes(), 14);
     assert!(dec.is_done());
@@ -185,9 +170,8 @@ mod p1_secure_guards {
             let MultipartStep::PartStart { consumed } = dec.step(us_wire).unwrap() else { panic!() };
             assert_eq!((dec.step(&us_wire[consumed..]), dec.step(&us_wire[consumed..]), dec.finish_eof()), (Err(MultipartError::ForbiddenHeader), Err(MultipartError::ForbiddenHeader), Err(MultipartError::ForbiddenHeader)));
             dec.reset();
-            let (ok_wire, mut off) = (b"--bnd\r\nContent-Type: text/plain\r\n\r\nhi\r\n--bnd--\r\n", 0);
-            loop { match dec.step(&ok_wire[off..]).unwrap() { MultipartStep::Done { consumed } => { off += consumed; break; } MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed } => off += consumed, MultipartStep::Incomplete { .. } => panic!("unexpected incomplete") } }
-            assert_eq!(off, ok_wire.len()); dec.finish_eof().unwrap();
+            let ok_wire = b"--bnd\r\nContent-Type: text/plain\r\n\r\nhi\r\n--bnd--\r\n";
+            assert_eq!(mp_common::drive_secure_dec(&mut dec, ok_wire, usize::MAX).unwrap()[0].1, b"hi");
         }
 
         #[test] fn secure_multipart_encoder_single_pass_non_clone_and_duplicate_rejection() {
@@ -209,8 +193,11 @@ mod p1_secure_guards {
     }
 }
 
+#[path = "../../marbhttp-body/tests/common/hash.rs"]
+mod hash_util;
+
 mod wave26b_secure_multipart_guards {
-    use core::hash::{Hash, Hasher};
+    use super::hash_util::assert_hash_eq;
     use marbhttp_body_secure::multipart::{parse_content_disposition, MultipartError, SecureMultipartConfig};
     #[cfg(feature = "alloc")]
     use marbhttp_body_secure::multipart::{SecureMultipartDecoder, SecureMultipartEncoder};
@@ -224,13 +211,7 @@ mod wave26b_secure_multipart_guards {
         let cd = parse_content_disposition(br#"form-data; name="k\"1""#).unwrap();
         let mut buf = [0u8; 16];
         assert_eq!(cd.unescape_name(&mut buf).unwrap(), Some(br#"k"1"#.as_slice()));
-
-        let cfg = SecureMultipartConfig::new();
-        let mut h1 = std::collections::hash_map::DefaultHasher::new();
-        let mut h2 = std::collections::hash_map::DefaultHasher::new();
-        cfg.hash(&mut h1);
-        cfg.hash(&mut h2);
-        assert_eq!(h1.finish(), h2.finish());
+        assert_hash_eq(SecureMultipartConfig::new());
     }
 
     #[cfg(feature = "alloc")]

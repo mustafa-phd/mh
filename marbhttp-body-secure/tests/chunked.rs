@@ -634,7 +634,7 @@ fn rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting() {
 }
 
 mod wave9g_secure_ergonomics {
-    use marbhttp_body_secure::multipart::{parse_content_disposition, MultipartError, MultipartStep, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
+    use marbhttp_body_secure::multipart::{parse_content_disposition, MultipartError, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
     use marbhttp_body_secure::{framing_from_secure_request_headers, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SliceSink, Step};
     use marbhttp_header_secure::compact_items;
 
@@ -648,9 +648,10 @@ mod wave9g_secure_ergonomics {
             enc.start_form_part_utf8(b"file", Some(orig), Some(b"text/plain"), [(b"X-Safe".as_slice(), b"yes".as_slice())], &mut sink).unwrap();
             enc.write_body(b"payload", &mut sink).unwrap(); enc.finish(&mut sink).unwrap();
             let mut dec = SecureMultipartDecoder::from_content_type(ct, cfg).unwrap(); assert_eq!(dec.boundary(), b"sec-wave9g-bnd");
-            let (wire, mut cur, mut cd_val, mut body) = (sink.as_slice(), 0usize, Vec::new(), Vec::new());
-            loop { match dec.step(&wire[cur..]).unwrap() { MultipartStep::PartStart { consumed } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } => cur += consumed, MultipartStep::Header { name, value, consumed } => { if name.eq_ignore_ascii_case(b"Content-Disposition") { cd_val = value.to_vec(); } cur += consumed; } MultipartStep::Body { data, consumed } => { body.extend_from_slice(data); cur += consumed; } MultipartStep::Done { consumed } => { cur += consumed; break; } MultipartStep::Incomplete { .. } => panic!("unexpected incomplete") } }
-            assert_eq!((cur, body.as_slice(), parse_content_disposition(&cd_val).unwrap().resolved_filename(&mut [0u8; 64]).unwrap()), (wire.len(), b"payload".as_slice(), Some(orig)));
+            let wire = sink.as_slice();
+            let (parts, cur) = crate::common::drive_mp_step(wire, usize::MAX, |b| dec.step(b), |n, v| (n.to_vec(), v.to_vec())).unwrap();
+            let cd_val = parts[0].0.iter().find(|(n, _)| n.eq_ignore_ascii_case(b"Content-Disposition")).unwrap().1.as_slice();
+            assert_eq!((cur, parts[0].1.as_slice(), parse_content_disposition(cd_val).unwrap().resolved_filename(&mut [0u8; 64]).unwrap()), (wire.len(), b"payload".as_slice(), Some(orig)));
         }
 
         #[test] fn secure_expect_417_and_keep_alive_reset_latching() {
@@ -690,7 +691,7 @@ mod wave16_secure_guards {
     use marbhttp_body_secure::{
         decode_secure_chunked_with,
         form::{FormError, SecureFormConfig, SecureFormEncoder},
-        multipart::{FieldRule, FormPartSpec, MultipartError, MultipartFieldRules, MultipartStep, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder},
+        multipart::{FieldRule, FormPartSpec, MultipartError, MultipartFieldRules, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder},
         sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseError, SseStep},
         validate_trailers, DrainStep, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureTrailerIter,
     };
@@ -779,22 +780,7 @@ mod wave16_secure_guards {
         let rules = [FieldRule::new(b"doc").with_max_body(3)];
         let fr = MultipartFieldRules::allowlist(&rules);
         let mut dec = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
-        let mut cur = 0usize;
-        let err = loop {
-            match dec.step_with_rules(&wire[cur..], &fr) {
-                Ok(MultipartStep::Done { .. }) => panic!("expected PartBodyTooLarge"),
-                Ok(
-                    MultipartStep::PartStart { consumed }
-                    | MultipartStep::Header { consumed, .. }
-                    | MultipartStep::HeadersEnd { consumed }
-                    | MultipartStep::Body { consumed, .. }
-                    | MultipartStep::PartEnd { consumed }
-                    | MultipartStep::Incomplete { consumed },
-                ) => cur += consumed,
-                Err(e) => break e,
-            }
-        };
-        assert_eq!(err, MultipartError::PartBodyTooLarge);
+        assert_eq!(crate::common::drive_mp_step(&wire, usize::MAX, |b| dec.step_with_rules(b, &fr), |_, _| ()), Err(MultipartError::PartBodyTooLarge));
     }
 
     #[test]
@@ -883,7 +869,7 @@ mod wave16_secure_guards {
 }
 
 mod wave25b_secure_guards {
-    use marbhttp_body::multipart::{MultipartError, MultipartStep};
+    use marbhttp_body::multipart::MultipartError;
     use marbhttp_body::sse::{SseError, SseStep};
     use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
     use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseDecoder};
@@ -981,15 +967,8 @@ mod wave25b_secure_guards {
             let body = b"{\"k\":\"v\"}\r\n".repeat(4000);
             let wire = [b"--".as_slice(), bnd, b"\r\nContent-Disposition: form-data; name=\"d\"\r\n\r\n", &body, b"\r\n--", bnd, b"--\r\n"].concat();
             let mut mdec = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
-            let (mut pos, mut got) = (0usize, Vec::new());
-            while pos < wire.len() {
-                match mdec.step(&wire[pos..]).unwrap() {
-                    MultipartStep::Body { data, consumed } => { got.extend_from_slice(data); pos += consumed; }
-                    MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } | MultipartStep::Done { consumed } | MultipartStep::Incomplete { consumed } => pos += consumed,
-                }
-                if mdec.is_done() { break; }
-            }
-            assert!(mdec.is_done() && got == body);
+            let (parts, _) = crate::common::drive_mp_step(&wire, usize::MAX, |b| mdec.step(b), |_, _| ()).unwrap();
+            assert!(mdec.is_done() && parts[0].1 == body);
 
             for bad in ["a\0b.txt", "a\tb.txt", "a\rb.txt", "a\nb.txt", "a\x7fb.txt"] {
                 let mut enc = SecureMultipartEncoder::new(b"bnd", SecureMultipartConfig::new()).unwrap();
@@ -1006,64 +985,47 @@ mod hash_util;
 
 mod secure_chunked_trailer_and_hash_guards {
     use super::hash_util::assert_hash_eq;
-    use marbhttp_body_secure::{
-        decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, validate_trailers, SecureAllowlistConfig, SecureBodyConfig, SecureBodyError, SecureChunkedDecoder, SecureEncodePolicy, SecureTrailerIter,
-        TrailerAllowlist,
-    };
+    use marbhttp_body_secure::{validate_trailers, SecureAllowlistConfig, SecureBodyConfig, SecureBodyError, SecureEncodePolicy, TrailerAllowlist};
+    use marbhttp_header_secure::is_forbidden_trailer_name;
 
     #[test]
     fn secure_avx2_trailer_straddle_boundaries_16_to_68_bytes() {
         let cfg = SecureBodyConfig::new();
-        for val_len in 8..=68 {
-            let val = vec![b'a'; val_len];
-            let trl_block = [b"X-Hdr: ".as_slice(), &val, b"\r\n"].concat();
-            let wire = [b"0\r\n".as_slice(), &trl_block, b"\r\n"].concat();
-            assert_eq!(validate_trailers(&trl_block, &cfg), Ok(()));
-            let dec = decode_secure_chunked_with_trailers(&wire, &cfg, |_| {}).unwrap();
-            let trls: Vec<_> = SecureTrailerIter::new(dec.trailers, cfg).map(|r| r.unwrap()).collect();
-            assert_eq!(trls.len(), 1);
-            assert_eq!(trls[0].value, val.as_slice());
+        crate::common::assert_avx2_trailer_straddle(
+            cfg,
+            &[0x00, 0x01, 0x07, 0x1F, 0x7F],
+            SecureBodyError::TrailerMalformedValue,
+            &[(b"Content-Length: 10", SecureBodyError::TrailerFramingHeader), (b"X-Second: bad\x7fval", SecureBodyError::TrailerMalformedValue)],
+            |b| assert_eq!(validate_trailers(b, &cfg), Ok(())),
+            |b, e| assert_eq!(validate_trailers(b, &cfg), Err(e)),
+        );
+    }
 
-            let mut ip_buf = wire.clone();
-            let ip = decode_secure_chunked_in_place(&mut ip_buf, &cfg).unwrap();
-            assert_eq!(ip.trailers(&ip_buf), trl_block.as_slice());
-
-            for ctl in [0x00u8, 0x01, 0x07, 0x1F, 0x7F] {
-                for ctl_pos in [0, 15, 16, 31, 32, 33, 47, 48, 63, 64] {
-                    if ctl_pos < val_len {
-                        let mut bv = vec![b'v'; val_len];
-                        bv[ctl_pos] = ctl;
-                        let bad_block = [b"X-Ctl: ".as_slice(), &bv, b"\r\n"].concat();
-                        let bwire = [b"0\r\n".as_slice(), &bad_block, b"\r\n"].concat();
-                        assert_eq!(validate_trailers(&bad_block, &cfg), Err(SecureBodyError::TrailerMalformedValue), "val_len={val_len} ctl={ctl:#x} ctl_pos={ctl_pos}");
-                        assert_eq!(decode_secure_chunked_with_trailers(&bwire, &cfg, |_| {}), Err(SecureBodyError::TrailerMalformedValue));
-                        let mut ip_bad = bwire.clone();
-                        assert_eq!(decode_secure_chunked_in_place(&mut ip_bad, &cfg), Err(SecureBodyError::TrailerMalformedValue));
-                        let mut pull = SecureChunkedDecoder::new(cfg);
-                        assert_eq!(pull.step(&bwire), Err(SecureBodyError::TrailerMalformedValue));
-                    }
-                }
+    #[test]
+    fn forbidden_known_mask_matches_is_forbidden_trailer_name_for_all_known_headers() {
+        let cfg = SecureBodyConfig::new();
+        for h in marbhttp_header_secure::KnownHeader::ALL {
+            let name = h.as_bytes();
+            let expected_forbidden = is_forbidden_trailer_name(name);
+            let block = [name, b": 1\r\n"].concat();
+            let wire = [b"0\r\n".as_slice(), &block, b"\r\n"].concat();
+            let allow = TrailerAllowlist::empty().with_known(h);
+            let acfg = cfg.with_trailer_allowlist(&allow);
+            if expected_forbidden {
+                assert_eq!(validate_trailers(&block, &cfg), Err(SecureBodyError::TrailerFramingHeader), "expected forbidden for {h:?}");
+                assert_eq!(TrailerAllowlist::from_trailer_header(name), Err(SecureBodyError::TrailerFramingHeader), "from_trailer_header mismatch for {h:?}");
+                assert_eq!(marbhttp_body::ChunkedDecoder::new(acfg).step(&wire), Err(SecureBodyError::TrailerFramingHeader), "allowlist pull mismatch for {h:?}");
+            } else {
+                assert_eq!(validate_trailers(&block, &cfg), Ok(()), "expected allowed for {h:?}");
+                assert!(TrailerAllowlist::from_trailer_header(name).is_ok(), "from_trailer_header mismatch for {h:?}");
+                assert!(marbhttp_body::ChunkedDecoder::new(acfg).step(&wire).is_ok(), "allowlist pull mismatch for {h:?}");
             }
         }
-
-        // Multi-line 16-to-64-byte AVX2 straddles: second trailer's name, forbidden-header check,
-        // control-byte validation, and CRLF straddle 16/32/48/64-byte SIMD boundaries.
-        for first_val_len in 8..=56 {
-            let v1 = vec![b's'; first_val_len];
-            let ok_block = [b"X-First: ".as_slice(), &v1, b"\r\nX-Second: ok-value-123456\r\n"].concat();
-            let ok_wire = [b"0\r\n".as_slice(), &ok_block, b"\r\n"].concat();
-            assert_eq!(validate_trailers(&ok_block, &cfg), Ok(()));
-            let dec = decode_secure_chunked_with_trailers(&ok_wire, &cfg, |_| {}).unwrap();
-            assert_eq!(SecureTrailerIter::new(dec.trailers, cfg).collect::<Result<Vec<_>, _>>().unwrap().len(), 2);
-
-            let forbidden_wire = [b"0\r\nX-First: ".as_slice(), &v1, b"\r\nContent-Length: 10\r\n\r\n"].concat();
-            assert_eq!(decode_secure_chunked_with_trailers(&forbidden_wire, &cfg, |_| {}), Err(SecureBodyError::TrailerFramingHeader));
-            assert_eq!(decode_secure_chunked_in_place(&mut forbidden_wire.clone(), &cfg), Err(SecureBodyError::TrailerFramingHeader));
-            assert_eq!(SecureChunkedDecoder::new(cfg).step(&forbidden_wire), Err(SecureBodyError::TrailerFramingHeader));
-
-            let ctl_wire = [b"0\r\nX-First: ".as_slice(), &v1, b"\r\nX-Second: bad\x7fval\r\n\r\n"].concat();
-            assert_eq!(decode_secure_chunked_with_trailers(&ctl_wire, &cfg, |_| {}), Err(SecureBodyError::TrailerMalformedValue));
-            assert_eq!(SecureChunkedDecoder::new(cfg).step(&ctl_wire), Err(SecureBodyError::TrailerMalformedValue));
+        // Non-KnownHeader RFC 9110 §6.5.1 forbidden names remain rejected
+        for name in [b"keep-alive".as_slice(), b"proxy-connection", b"warning", b"authentication-info", b"proxy-authentication-info"] {
+            assert!(is_forbidden_trailer_name(name));
+            assert_eq!(validate_trailers(&[name, b": 1\r\n"].concat(), &cfg), Err(SecureBodyError::TrailerFramingHeader));
+            assert_eq!(TrailerAllowlist::from_trailer_header(name), Err(SecureBodyError::TrailerFramingHeader));
         }
     }
 
