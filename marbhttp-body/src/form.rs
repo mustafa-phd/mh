@@ -126,4 +126,105 @@ compact_items! {
         #[doc(hidden)] #[inline] pub fn field_checked<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: &FormConfig, out: &mut S) -> Result<usize, FE> { self.field_inner::<true, _>(name, value, Some(cfg), out) }
         #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, returning wire bytes written."] #[inline] pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> { self.field_inner::<false, _>(name, value, None, out) }
     }
+    #[doc = "Streaming `application/x-www-form-urlencoded` decoder interface shared by [`FormDecoder`] and hardened wrappers (such as `SecureFormDecoder`)."]
+    pub trait FormStreamDecoder {
+        #[doc = "Advances form decoding on `buf`, yielding the next [`FormStep`] and exact wire bytes consumed."] fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FormStep<'a>, FE>;
+        #[doc = "Signals EOF on the form stream; call until [`FormStep::End`]."] fn finish(&mut self) -> Result<FormStep<'_>, FE>;
+        #[doc = "Returns the effective [`FormConfig`] limits."] fn config(&self) -> FormConfig;
+        #[doc = "Returns `true` once [`Self::finish`] has emitted [`FormStep::End`]."] fn is_done(&self) -> bool;
+    }
+    impl FormStreamDecoder for FormDecoder {
+        #[inline] fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FormStep<'a>, FE> { FormDecoder::step(self, buf) }
+        #[inline] fn finish(&mut self) -> Result<FormStep<'_>, FE> { FormDecoder::finish(self) }
+        #[inline(always)] fn config(&self) -> FormConfig { FormDecoder::config(self) }
+        #[inline(always)] fn is_done(&self) -> bool { FormDecoder::is_done(self) }
+    }
+    #[cfg(feature = "alloc")] type FormFieldPair = (alloc::vec::Vec<u8>, alloc::vec::Vec<u8>);
+    #[cfg(feature = "alloc")] #[doc = "Collects all `(name, value)` pairs from `input` using any [`FormStreamDecoder`], enforcing `max_total_bytes` on cumulative decoded bytes in addition to all decoder limits."]
+    pub fn collect_form_bounded<D: FormStreamDecoder>(dec: &mut D, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<FormFieldPair>, FE> {
+        let (mut fields, mut name, mut value, mut pos, mut total) = (alloc::vec::Vec::new(), alloc::vec::Vec::new(), alloc::vec::Vec::new(), 0usize, 0usize);
+        while pos < input.len() {
+            match dec.step(&input[pos..])? {
+                FS::Name { data, consumed } => { total = total.saturating_add(data.len()); bail_if!(total > max_total_bytes, FE::TotalBytesTooLarge); name.extend_from_slice(data); pos += consumed; }
+                FS::Value { data, consumed } => { total = total.saturating_add(data.len()); bail_if!(total > max_total_bytes, FE::TotalBytesTooLarge); value.extend_from_slice(data); pos += consumed; }
+                FS::FieldEnd { consumed } => { fields.push((core::mem::take(&mut name), core::mem::take(&mut value))); pos += consumed; }
+                FS::End { .. } => break,
+                FS::Incomplete { consumed } => { pos += consumed; if consumed == 0 { break; } }
+            }
+        }
+        loop {
+            match dec.finish()? {
+                FS::Name { data, .. } => { total = total.saturating_add(data.len()); bail_if!(total > max_total_bytes, FE::TotalBytesTooLarge); name.extend_from_slice(data); }
+                FS::Value { data, .. } => { total = total.saturating_add(data.len()); bail_if!(total > max_total_bytes, FE::TotalBytesTooLarge); value.extend_from_slice(data); }
+                FS::FieldEnd { .. } => fields.push((core::mem::take(&mut name), core::mem::take(&mut value))),
+                FS::End { .. } => break,
+                FS::Incomplete { .. } => break,
+            }
+        }
+        Ok(fields)
+    }
+    #[cfg(feature = "std")] #[doc = "Error returned by [`FormReader`]."]
+    #[non_exhaustive] #[derive(Debug)] pub enum FormReadError { #[doc = "Underlying I/O error from the reader."] Io(std::io::Error), #[doc = "Form decoding or DoS-limit error from the decoder."] Form(FE) }
+    #[cfg(feature = "std")] impl core::fmt::Display for FormReadError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::Io(e) => core::fmt::Display::fmt(e, f), Self::Form(e) => core::fmt::Display::fmt(e, f) } } }
+    #[cfg(feature = "std")] impl core::error::Error for FormReadError { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::Io(e) => Some(e), Self::Form(e) => Some(e) } } }
+    #[cfg(feature = "std")] impl From<std::io::Error> for FormReadError { #[inline(always)] fn from(e: std::io::Error) -> Self { Self::Io(e) } }
+    #[cfg(feature = "std")] impl From<FE> for FormReadError { #[inline(always)] fn from(e: FE) -> Self { Self::Form(e) } }
+    #[cfg(feature = "std")] #[doc = "Ergonomic streaming `application/x-www-form-urlencoded` reader over any [`std::io::Read`] and [`FormStreamDecoder`]."]
+    #[derive(Debug)] pub struct FormReader<R, D = FormDecoder, const BUF: usize = 4096> { reader: R, decoder: D, buf: crate::io::SpillBuf<BUF>, eof: bool, finishing: bool, done: bool }
+    #[cfg(feature = "std")] impl<R, D, const BUF: usize> FormReader<R, D, BUF> {
+        #[doc = "Wraps `reader` and `decoder` into a streaming form reader."] #[inline] pub const fn new(reader: R, decoder: D) -> Self { Self { reader, decoder, buf: crate::io::SpillBuf::new(), eof: false, finishing: false, done: false } }
+        #[doc = "Wraps `reader` and `decoder` seeded with leftover `prefill` bytes."] #[inline] pub fn with_prefill(reader: R, decoder: D, prefill: &[u8]) -> Self { Self { reader, decoder, buf: crate::io::SpillBuf::with_prefill(prefill), eof: false, finishing: false, done: false } }
+        #[doc = "Returns a shared reference to the underlying form decoder."] #[inline(always)] pub const fn decoder(&self) -> &D { &self.decoder }
+        #[doc = "Returns a mutable reference to the underlying form decoder."] #[inline(always)] pub const fn decoder_mut(&mut self) -> &mut D { &mut self.decoder }
+        #[doc = "Returns any unconsumed bytes remaining in the internal read buffer."] #[inline(always)] pub fn remaining_buffered(&self) -> &[u8] { self.buf.buffered() }
+        #[doc = "Consumes this reader and returns the underlying `R`."] #[inline] pub fn into_inner(self) -> R { self.reader }
+    }
+    #[cfg(feature = "std")] impl<R: std::io::Read, D: FormStreamDecoder, const BUF: usize> FormReader<R, D, BUF> {
+        #[inline] fn refill(&mut self) -> Result<bool, FormReadError> {
+            self.buf.refill_state(&mut self.reader, &mut self.eof, BUF.max(64), FormReadError::Io, || FormReadError::Form(FE::TotalBytesTooLarge))
+        }
+        #[doc = "Reads and decodes the next `(name, value)` form field, or `Ok(None)` at EOF."]
+        pub fn next_field(&mut self) -> Result<Option<FormFieldPair>, FormReadError> {
+            if self.done { return Ok(None); }
+            let (mut name, mut value) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+            loop {
+                if self.finishing {
+                    match self.decoder.finish()? {
+                        FS::Name { data, .. } => name.extend_from_slice(data),
+                        FS::Value { data, .. } => value.extend_from_slice(data),
+                        FS::FieldEnd { .. } => return Ok(Some((name, value))),
+                        FS::End { .. } | FS::Incomplete { .. } => { self.done = true; return Ok(None); }
+                    }
+                    continue;
+                }
+                self.buf.maybe_clear_scratch();
+                if self.buf.buffered().is_empty() && !self.refill()? { self.finishing = true; continue; }
+                let (consumed, field_end, end, incomplete) = match self.decoder.step(self.buf.buffered())? {
+                    FS::Name { data, consumed } => { name.extend_from_slice(data); (consumed, false, false, false) }
+                    FS::Value { data, consumed } => { value.extend_from_slice(data); (consumed, false, false, false) }
+                    FS::FieldEnd { consumed } => (consumed, true, false, false),
+                    FS::End { consumed } => (consumed, false, true, false),
+                    FS::Incomplete { consumed } => (consumed, false, false, true),
+                };
+                self.buf.advance(consumed, true);
+                if field_end { return Ok(Some((name, value))); }
+                if end { self.done = true; return Ok(None); }
+                if incomplete && self.buf.buffered().is_empty() && !self.refill()? { self.finishing = true; }
+            }
+        }
+        #[doc = "Collects all remaining `(name, value)` form fields from the stream, enforcing `max_total_bytes` on cumulative decoded bytes."]
+        pub fn collect_all(&mut self, max_total_bytes: usize) -> Result<alloc::vec::Vec<FormFieldPair>, FormReadError> {
+            let (mut fields, mut total) = (alloc::vec::Vec::new(), 0usize);
+            while let Some((n, v)) = self.next_field()? {
+                total = total.saturating_add(n.len()).saturating_add(v.len());
+                if total > max_total_bytes { return Err(FormReadError::Form(FE::TotalBytesTooLarge)); }
+                fields.push((n, v));
+            }
+            Ok(fields)
+        }
+    }
+    #[cfg(feature = "std")] impl<R: std::io::Read, D: FormStreamDecoder, const BUF: usize> core::iter::Iterator for FormReader<R, D, BUF> {
+        type Item = Result<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>), FormReadError>;
+        #[inline] fn next(&mut self) -> Option<Self::Item> { self.next_field().transpose() }
+    }
 }

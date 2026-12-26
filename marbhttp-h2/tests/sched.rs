@@ -342,3 +342,112 @@ fn priority_scheduler_direct_block_unblock_and_clamped_urgency_gt7() {
     conn.close_local(7);
     assert_eq!(conn.next_writable_stream(), None);
 }
+
+#[test]
+fn o_active_iteration_after_10k_open_close_cycles() {
+    let mut client = H2Connection::new(H2Config::new().with_role(H2Role::Client).with_require_preface(false).with_max_local_concurrent_streams(2048));
+    let mut peer_set = Vec::new();
+    encode_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 2048 }], &mut peer_set).unwrap();
+    client.feed_frame(&peer_set).unwrap();
+
+    let req: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"o-active.test"), (b":path", b"/")];
+    let resp_200 = enc_headers(&[(b":status", b"200")], 0);
+    let mut out = Vec::new();
+    let mut survivors = Vec::new();
+    // Open and close 10,000 streams in waves, keeping only 5 survivors across the full range.
+    for wave in 0..100u32 {
+        let mut batch = Vec::with_capacity(100);
+        for _ in 0..100 {
+            out.clear();
+            batch.push(client.send_request(req, true, &mut out).unwrap());
+        }
+        for (idx, &sid) in batch.iter().enumerate() {
+            if wave % 20 == 0 && idx == 50 {
+                survivors.push(sid);
+            } else {
+                client.feed_frame(&hdr_f(sid, true, true, &resp_200)).unwrap();
+            }
+        }
+    }
+    assert_eq!(survivors.len(), 5);
+    assert_eq!((client.active_stream_count(), client.active_streams().len()), (5, 5));
+    let mut active: Vec<u32> = client.active_streams().map(|(id, _)| id).collect();
+    active.sort_unstable();
+    assert_eq!(active, survivors);
+
+    // SETTINGS_INITIAL_WINDOW_SIZE shrink + restore must update all 5 survivors cleanly in O(active).
+    let mut wire = Vec::new();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 12_345 }], &mut wire).unwrap();
+    client.feed_frame(&wire).unwrap();
+    assert!(survivors.iter().all(|&sid| client.stream_send_window(sid) == Some(12_345)));
+
+    // GOAWAY must abort only survivors > last_stream_id in O(active).
+    let cutoff = survivors[1];
+    client.feed_frame(&enc_frame(&Frame::GoAway { last_stream_id: cutoff, error_code: ErrorCode::NoError, debug_data: b"" })).unwrap();
+    let expected_aborted: Vec<u32> = survivors.iter().copied().filter(|&id| id > cutoff).collect();
+    let mut aborted = client.take_goaway_aborted_streams();
+    aborted.sort_unstable();
+    assert_eq!((aborted, client.active_stream_count()), (expected_aborted, 2));
+}
+
+#[test]
+fn priority_scheduler_recheck_after_unblocked_ring_overflow_and_iws_bursts() {
+    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256));
+    let mut sched = PriorityScheduler::new();
+
+    // Open 64 streams with mixed urgencies and shrink peer initial window to 0 so all become blocked.
+    let mut sids = Vec::with_capacity(64);
+    for i in 0..64u32 {
+        let sid = i * 2 + 1;
+        open_stream(&mut conn, sid, b"POST", b"/recheck", false);
+        let prio = StreamPriority::new((i % 8) as u8, (i & 1) != 0);
+        conn.set_stream_priority(sid, prio);
+        sched.push(sid, prio);
+        sids.push(sid);
+    }
+    let mut wire = Vec::new();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut wire).unwrap();
+    conn.feed_frame(&wire).unwrap();
+    assert_eq!(sched.next_stream(&conn, false), None);
+
+    // Close 8 blocked streams, then overflow the unblocked ring with 40 WINDOW_UPDATE frames
+    // and follow up with two SETTINGS_INITIAL_WINDOW_SIZE bursts (0 -> 4096 -> 0).
+    for &sid in &sids[0..8] {
+        conn.feed_frame(&enc_frame(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel })).unwrap();
+    }
+    let mut expected_open = Vec::new();
+    for &sid in &sids[8..48] {
+        conn.feed_frame(&enc_frame(&Frame::WindowUpdate { stream_id: sid, increment: 512 })).unwrap();
+        expected_open.push(sid);
+    }
+    wire.clear();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 4_096 }], &mut wire).unwrap();
+    conn.feed_frame(&wire).unwrap();
+    wire.clear();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut wire).unwrap();
+    conn.feed_frame(&wire).unwrap();
+
+    // Streams 8..48 still have +512 window; streams 48..64 have 0; streams 0..8 are closed.
+    let mut popped = Vec::new();
+    let mut last_u = 0u8;
+    while let Some(sid) = sched.next_stream(&conn, false) {
+        let u = conn.stream_priority(sid).urgency;
+        assert!(u >= last_u, "pending_recheck drain must preserve RFC 9218 urgency order");
+        last_u = u;
+        popped.push(sid);
+    }
+    assert_eq!(popped.len(), expected_open.len());
+    popped.sort_unstable();
+    assert_eq!(popped, expected_open);
+
+    // Restoring SETTINGS_INITIAL_WINDOW_SIZE wakes the remaining 16 still-blocked streams (48..64).
+    wire.clear();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 1_024 }], &mut wire).unwrap();
+    conn.feed_frame(&wire).unwrap();
+    let mut tail = Vec::new();
+    while let Some(sid) = sched.next_stream(&conn, false) {
+        tail.push(sid);
+    }
+    tail.sort_unstable();
+    assert_eq!(tail, sids[48..64]);
+}

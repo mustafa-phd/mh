@@ -13,7 +13,6 @@ items! {
     pub const EXT_BATCH: usize = 64;
     pub const TSV_HEADER: &str = "kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus";
     pub struct ExtPayload { pub kind: String, pub name: String, pub wire_bytes: usize, pub expected_count: usize, pub raw: Vec<u8>, pub init: Option<Vec<u8>> }
-    pub fn median(times: &mut [f64]) -> f64 { times.sort_by(|a, b| a.partial_cmp(b).unwrap()); times[times.len() / 2] }
     pub fn lower_quartile(times: &mut [f64]) -> f64 { times.sort_by(|a, b| a.partial_cmp(b).unwrap()); times[times.len() / 4] }
     fn bench_ns_checked<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, parity: Option<(&str, &str, usize)>, mut f: F) -> f64 {
         assert!(batch_size >= 1 && rounds >= 1, "batch_size and rounds must both be at least 1");
@@ -48,5 +47,27 @@ items! {
     pub fn run_ext_row(kind: &str, name: &str, parser: &str, wire_bytes: usize, mut f: impl FnMut() -> usize) {
         let expected = f(); if expected == 0 { eprintln!("PARITY FAIL [{parser}] on {name}"); std::process::exit(1); }
         print_tsv_row(kind, name, parser, wire_bytes, bench_ns_checked(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, Some((parser, name, expected)), f));
+    }
+    pub fn unpack_varied_payloads(raw: &[u8]) -> Vec<&[u8]> {
+        assert!(raw.len() >= 4, "varied blob too short");
+        let (count, mut pos) = (u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize, 4usize);
+        assert!(count > 0, "varied blob empty");
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            assert!(pos + 4 <= raw.len(), "varied blob truncated len");
+            let n = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            assert!(pos + n <= raw.len(), "varied blob truncated item");
+            out.push(&raw[pos..pos + n]);
+            pos += n;
+        }
+        assert_eq!(pos, raw.len(), "varied blob trailing bytes");
+        out
+    }
+    pub fn run_ext_varied_row(kind: &str, name: &str, parser: &str, item_count: usize, wire_bytes: usize, mut f: impl FnMut(usize) -> usize) {
+        assert!(item_count > 0 && item_count.is_power_of_two(), "varied item_count must be power of two");
+        for i in 0..item_count { if f(i) == 0 { eprintln!("PARITY FAIL [{parser}] on {name} item {i}"); std::process::exit(1); } }
+        let (mask, mut idx) = (item_count - 1, 0usize);
+        print_tsv_row(kind, name, parser, wire_bytes, bench_ns_checked(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, None, || { let i = idx & mask; idx = idx.wrapping_add(1); f(i) }));
     }
 }

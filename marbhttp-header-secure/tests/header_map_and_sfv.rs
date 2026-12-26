@@ -20,6 +20,22 @@ mod header_map {
             assert_eq!(cap.len(), 2); cap.clear(); assert_eq!(cap.len(), 0); assert!(cap.is_empty() && !cap.contains_key(KnownHeader::Host) && !cap.contains_key("x-trace-id") && cap.iter().count() == 0);
             cap.insert("Host", "reused.example").unwrap(); assert_eq!((cap.get(KnownHeader::Host), cap.len()), (Some(b"reused.example".as_slice()), 1));
         }
+        #[test] fn with_seed_and_next_intmap_seed_behavior() {
+            let (s1, s2, s3) = (marbhttp_header_secure::_swar::next_intmap_seed(), marbhttp_header_secure::_swar::next_intmap_seed(), marbhttp_header_secure::_swar::next_intmap_seed());
+            assert!(s1 != 0 && s2 != 0 && s3 != 0 && (s1 & 1) == 1 && (s2 & 1) == 1 && (s3 & 1) == 1 && s1 != s2 && s2 != s3 && s1 != s3);
+            for seed in [0u64, 1, 0xdead_beef_cafe_babe, u64::MAX] {
+                let mut m = HeaderMap::with_seed(seed);
+                assert!(m.is_empty());
+                for i in 0..32usize { assert!(!m.insert(format!("X-Seeded-{i}").as_str(), format!("v-{i}").as_bytes()).unwrap()); }
+                m.insert(KnownHeader::Host, b"seeded.example").unwrap();
+                assert_eq!((m.len(), m.get(KnownHeader::Host), m.get("x-seeded-17")), (33, Some(b"seeded.example".as_slice()), Some(b"v-17".as_slice())));
+                assert!(m.remove("X-SEEDED-17") && !m.contains_key("x-seeded-17"));
+                m.clear();
+                assert!(m.is_empty());
+                m.insert("X-After-Clear", "ok").unwrap();
+                assert_eq!(m.get("x-after-clear"), Some(b"ok".as_slice()));
+            }
+        }
         #[test] fn all_65_known_headers_roundtrip() {
             let mut m = HeaderMap::with_capacity(KnownHeader::COUNT);
             for (i, &kh) in KnownHeader::ALL.iter().enumerate() { assert!(!m.insert(kh, format!("val-{i}").as_bytes()).unwrap()); }

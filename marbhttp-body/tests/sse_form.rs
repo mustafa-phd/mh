@@ -283,5 +283,61 @@ mod sse_form_relocated_and_api_coverage {
             enc.encode_event(&borrowed, &mut out).unwrap();
             assert_eq!(out.0, b"event: tick\nid: seed-42\nretry: 750\ndata: payload\n\n");
         }
+
+        #[test] fn sse_encoder_retry_digit_bypass_formatting_and_wire_written() {
+            let (mut enc, mut out) = (SseEncoder::new(), TestSink::default());
+            for (ms, expected) in [(0u64, b"retry: 0\n".as_slice()), (1500, b"retry: 1500\n".as_slice()), (u64::MAX, b"retry: 18446744073709551615\n".as_slice())] {
+                let before = out.0.len();
+                let n = enc.retry(ms, &mut out).unwrap();
+                assert_eq!((n, &out.0[before..]), (expected.len(), expected));
+            }
+            assert_eq!(enc.wire_written() as usize, out.0.len());
+        }
+
+        #[cfg(feature = "alloc")] #[test] fn collect_form_bounded_decodes_and_enforces_cap() {
+            use marbhttp_body::form::{collect_form_bounded, FormConfig, FormDecoder, FormError};
+            let mut dec = FormDecoder::new(FormConfig::new());
+            let fields = collect_form_bounded(&mut dec, b"a=1+2&b=hello%20world&empty=", 1024).unwrap();
+            assert_eq!(fields, vec![(b"a".to_vec(), b"1 2".to_vec()), (b"b".to_vec(), b"hello world".to_vec()), (b"empty".to_vec(), b"".to_vec())]);
+            let mut dec2 = FormDecoder::new(FormConfig::new());
+            assert_eq!(collect_form_bounded(&mut dec2, b"key=1234567890", 8), Err(FormError::TotalBytesTooLarge));
+        }
+
+        #[cfg(feature = "std")] #[test] fn sse_reader_streams_reuses_buffers_handles_bom_prefill_and_limits() {
+            use marbhttp_body::sse::{OwnedSseEvent, SseEventDecoder, SseReadError, SseReader};
+            use std::io::Cursor;
+
+            let wire = b"\xEF\xBB\xBFid: 1\nevent: ping\nretry: 500\ndata: line1\ndata: line2\n\ndata: second\n\ndata: trailing_discarded";
+            let mut reader = SseReader::<_, _, 16>::with_prefill(Cursor::new(&wire[10..]), SseEventDecoder::new(SseConfig::new()), &wire[..10]);
+            let mut ev = OwnedSseEvent::default();
+            assert!(reader.next_event_into(&mut ev).unwrap());
+            assert_eq!((ev.event.as_slice(), ev.data.as_slice(), ev.last_event_id.as_slice(), ev.retry), (b"ping".as_slice(), b"line1\nline2".as_slice(), b"1".as_slice(), Some(500)));
+            assert!(reader.next_event_into(&mut ev).unwrap());
+            assert_eq!((ev.event.as_slice(), ev.data.as_slice(), ev.last_event_id.as_slice(), ev.retry), (b"message".as_slice(), b"second".as_slice(), b"1".as_slice(), None));
+            assert!(!reader.next_event_into(&mut ev).unwrap());
+
+            // Iterator interface
+            let events: Vec<_> = SseReader::<_, _, 32>::new(Cursor::new(b"data: a\n\ndata: b\n\n".as_slice()), SseEventDecoder::new(SseConfig::new())).collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!((events[0].data.as_slice(), events[1].data.as_slice()), (b"a".as_slice(), b"b".as_slice()));
+
+            // LineTooLong error when line exceeds configured max_line_bytes
+            let long_line = [b"data: ".as_slice(), &[b'x'; 64], b"\n\n"].concat();
+            let mut r_lim = SseReader::<_, _, 16>::new(Cursor::new(long_line), SseEventDecoder::new(SseConfig::new().with_max_line_bytes(16)));
+            assert!(matches!(r_lim.next_event(), Err(SseReadError::Sse(SseError::LineTooLong))));
+        }
+
+        #[cfg(feature = "std")] #[test] fn form_reader_streams_split_percent_prefill_and_iterator() {
+            use marbhttp_body::form::{FormConfig, FormDecoder, FormReader};
+            use std::io::Cursor;
+
+            let wire = b"name=hello%20world&plus=a+b&tail=%2Fend";
+            let mut reader = FormReader::<_, _, 7>::with_prefill(Cursor::new(&wire[5..]), FormDecoder::new(FormConfig::new()), &wire[..5]);
+            let all = reader.collect_all(1024).unwrap();
+            assert_eq!(all, vec![(b"name".to_vec(), b"hello world".to_vec()), (b"plus".to_vec(), b"a b".to_vec()), (b"tail".to_vec(), b"/end".to_vec())]);
+
+            let iter_fields: Vec<_> = FormReader::<_, _, 5>::new(Cursor::new(wire.as_slice()), FormDecoder::new(FormConfig::new())).collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(iter_fields, all);
+        }
     }
 }

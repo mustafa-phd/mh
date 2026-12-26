@@ -1,7 +1,7 @@
 use bench::items;
 
 items! {
-    use bench::{die_arg, diff_oracle::{HttpMessageOracle, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_client, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
+    use bench::{die_arg, diff_oracle::{HttpMessageOracle, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_client, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
     use marbhttp_body::{decode_chunked_with_trailers, sse::{SseConfig, SseDecoder, SseStep}, BodyConfig};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, sse::{SecureSseConfig, SecureSseDecoder}, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
@@ -146,8 +146,9 @@ items! {
 
     fn run_loopback_tcp_conformance(r: &mut ConformanceReport) {
         let s = "loopback_tcp_h1_h2c";
-        let Ok((h1_addr, h1_srv)) = spawn_h1_loopback(4) else { return r.check(s, "h1_bind_loopback", false, "bind H1 failed"); };
-        r.check_map(s, &[("h1_loopback_valid_get", (&b"GET /v1 HTTP/1.1\r\nHost: localhost\r\n\r\n"[..], &b"HTTP/1.1 200 OK\r\n"[..], &b"OK:0"[..])), ("h1_loopback_chunked_post_trailers", (b"POST /v1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\nX-Sig: ok\r\n\r\n", b"HTTP/1.1 200 OK\r\n", b"OK:5")), ("h1_loopback_reject_cl_te_smuggle", (b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD")), ("h1_loopback_reject_obs_fold", (b"GET / HTTP/1.1\r\nHost: localhost\r\nX-A: 1\r\n 2\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD"))], |&(req, pre, suf)| h1_exchange(h1_addr, req).is_ok_and(|b| b.starts_with(pre) && b.ends_with(suf)), "H1 loopback");
+        let Ok((h1_addr, h1_srv)) = spawn_h1_loopback(H1_LOOPBACK_CASES.len()) else { return r.check(s, "h1_bind_loopback", false, "bind H1 failed"); };
+        let h1_cases: Vec<_> = H1_LOOPBACK_CASES.iter().map(|&(name, req, pre, suf)| (name, (req, pre, suf))).collect();
+        r.check_map(s, &h1_cases, |&(req, pre, suf)| h1_exchange(h1_addr, req).is_ok_and(|b| b.starts_with(pre) && b.ends_with(suf)), "H1 loopback");
         r.check(s, "h1_loopback_server_clean_exit", h1_srv.join().is_ok(), "H1 server panicked");
         let Ok((h2_addr, h2_srv)) = spawn_h2_loopback(3, b"pong", b"bad_frame") else { return r.check(s, "h2c_bind_loopback", false, "bind H2 failed"); };
         let (h2_ok, h2_hs) = (h2c_client_roundtrip(h2_addr, *b"rfc9113!", b"/ping", b"pong", b"rfc9113-loopback"), || -> Result<(TcpStream, H2Connection, Vec<u8>, Vec<u8>), String> { let (mut c, mut cli, w, mut rb) = h2_connect_client(h2_addr)?; for _ in 0..2 { read_h2_frame(&mut c, &mut rb)?; cli.feed_frame(&rb).map_err(|e| format!("{e:?}"))?; } Ok((c, cli, w, rb)) });
@@ -300,8 +301,8 @@ items! {
     }
     fn check_monotonic_secure<M: HttpMessageOracle>(raw: &[u8]) -> (bool, bool) {
         let sec = M::parse_secure_raw(raw);
-        let accepted = sec.is_some();
-        let mono_ok = !accepted || M::secure_monotonic_check(sec.as_ref(), &M::parse_span(raw));
+        let accepted = M::secure_info(&sec.0, &sec.1).is_some();
+        let mono_ok = !accepted || M::secure_monotonic_check(&sec, &M::parse_span_raw(raw));
         (accepted, mono_ok)
     }
     fn scan_py_literals(src: &str, allow_u: bool, mut on_lit: impl FnMut(u8, Vec<u8>)) {
@@ -319,20 +320,39 @@ items! {
     fn extract_py_byte_literals(src: &str) -> Vec<Vec<u8>> { let mut out = Vec::new(); scan_py_literals(src, false, |_, cur| if cur.windows(7).any(|w| w == b"HTTP/1.") { out.push(cur); }); out }
     fn has_rfc9112_head_defect(raw: &[u8]) -> bool {
         let head = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw, |i| &raw[..i + 2]);
-        if head.contains(&0) || head.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n') || head.ends_with(b"\r") { return true; }
-        let (mut has_cl, mut has_te) = (false, false);
+        if head.contains(&0)
+            || head.starts_with(b"\n")
+            || head.windows(2).any(|w| (w[0] == b'\r' && w[1] != b'\n') || (w[0] != b'\r' && w[1] == b'\n'))
+            || head.ends_with(b"\r")
+        {
+            return true;
+        }
+        let (mut has_cl, mut te_count, mut resp_status) = (false, 0usize, None);
         for (idx, line) in head.split(|&b| b == b'\n').enumerate() {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if idx == 0 || line.is_empty() { continue; }
+            if idx == 0 {
+                if line.starts_with(b"HTTP/1.") && line.len() >= 12 && line[8] == b' ' {
+                    resp_status = std::str::from_utf8(&line[9..12]).ok().and_then(|s| s.parse::<u16>().ok());
+                }
+                continue;
+            }
+            if line.is_empty() { continue; }
             if matches!(line[0], b' ' | b'\t') { return true; }
             if let Some(colon) = line.iter().position(|&b| b == b':') {
                 let name = &line[..colon];
                 if name.is_empty() || name.iter().any(|&b| b == b' ' || b == b'\t') { return true; }
                 if name.eq_ignore_ascii_case(b"content-length") { has_cl = true; }
-                if name.eq_ignore_ascii_case(b"transfer-encoding") { has_te = true; }
+                if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                    te_count += 1;
+                    let mut val = &line[colon + 1..];
+                    while let Some((&b, rest)) = val.split_first() { if matches!(b, b' ' | b'\t') { val = rest; } else { break; } }
+                    while let Some((&b, rest)) = val.split_last() { if matches!(b, b' ' | b'\t') { val = rest; } else { break; } }
+                    if te_count > 1 || !val.eq_ignore_ascii_case(b"chunked") { return true; }
+                }
             }
         }
-        has_cl && has_te
+        let has_te = te_count > 0;
+        (has_cl && has_te) || matches!(resp_status, Some(s) if ((s < 200 || s == 204) && (has_cl || has_te)) || (s == 304 && has_te))
     }
     fn run_http_garden_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let mut vecs: Vec<(Option<bool>, Vec<u8>)> = ["tools/probe_quirks.py", "tools/mutations.py"]
@@ -394,8 +414,9 @@ items! {
                 if has_err && !has_hdrs_done && !is_cb_or_pause {
                     Some(false)
                 } else if !lenient && !has_err && has_hdrs_done {
-                    let clean_req = !is_resp && cur.starts_with(b"GET ") && cur.windows(10).any(|w| w == b"HTTP/1.1\r\n") && cur.windows(6).any(|w| w.eq_ignore_ascii_case(b"\r\nhost")) && !cur.contains(&b'_');
-                    let clean_resp = is_resp && cur.starts_with(b"HTTP/1.1 ") && !cur.contains(&b'_');
+                    let has_end = cur.windows(4).any(|w| w == b"\r\n\r\n");
+                    let clean_req = !is_resp && has_end && cur.starts_with(b"GET ") && cur.windows(10).any(|w| w == b"HTTP/1.1\r\n") && cur.windows(6).any(|w| w.eq_ignore_ascii_case(b"\r\nhost")) && !cur.contains(&b'_');
+                    let clean_resp = is_resp && has_end && cur.starts_with(b"HTTP/1.1 ") && !cur.contains(&b'_');
                     (clean_req || clean_resp).then_some(true)
                 } else {
                     None
@@ -502,7 +523,7 @@ items! {
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return r.check("external_tools", "h2spec", false, "bind H2 failed"); };
         let Ok(addr) = listener.local_addr() else { return r.check("external_tools", "h2spec", false, "local_addr failed"); };
         let (stop, srv_stop) = { let s = Arc::new(AtomicBool::new(false)); (Arc::clone(&s), s) };
-        let srv = thread::spawn(move || { while !srv_stop.load(Ordering::SeqCst) { let Ok((st, _)) = listener.accept() else { break }; if srv_stop.load(Ordering::SeqCst) { break; } thread::spawn(move || serve_h2_conn(st, b"ok", b"proto")); } });
+        let srv = thread::spawn(move || { while !srv_stop.load(Ordering::SeqCst) { let Ok((st, _)) = listener.accept() else { break }; if srv_stop.load(Ordering::SeqCst) { break; } thread::spawn(move || serve_h2_conn(st, b"ok-marbhttp-h2", b"proto")); } });
         let status = Command::new(bin).args(["-h", "127.0.0.1", "-p", &addr.port().to_string(), "-o", "2"]).status();
         stop.store(true, Ordering::SeqCst); let _ = (TcpStream::connect(addr), srv.join());
         r.check("external_tools", "h2spec", status.as_ref().is_ok_and(|s| s.success()), &format!("h2spec failed: {status:?}"));
@@ -571,6 +592,25 @@ mod tests {
                 assert!(!fs_rep.has_failures() && fs_rep.skipped == 0 && fs_rep.exit_code() == ExitCode::SUCCESS && fh_rep.has_failures());
             }
             let _ = fs::remove_dir_all(&dir);
+        }
+        #[test] fn llhttp_strict_rfc9112_response_verdicts_pass() {
+            let md = concat!(
+                "```http\nHTTP/1.1 304 Not Modified\nTransfer-Encoding: chunked\n\n```\n```log\noff=55 headers complete status=304 v=1/1\n```\n",
+                "```http\nHTTP/1.1 200 \\r\\n\\\nContent-Length: 0\\r\\n\\\n\\r\\n\n```\n```log\noff=35 headers complete status=200 v=1/1\n```\n",
+                "```http\nHTTP/1.1 200 OK\nTransfer-Encoding: chunked, deflate\n\n```\n```log\noff=56 headers complete status=200 v=1/1\n```\n",
+                "```http\nHTTP/1.1 200 OK\nTransfer-Encoding: chunked\nTransfer-Encoding: identity\n\n```\n```log\noff=76 headers complete status=200 v=1/1\n```\n",
+                "```http\nHTTP/1.1 200 OK\nTransfer-Encoding: chunkedchunked\n\n```\n```log\noff=54 headers complete status=200 v=1/1\n```\n",
+                "```http\nHTTP/1.1 204 No Content\nContent-Length: 0\n\n```\n```log\noff=46 headers complete status=204 v=1/1\n```\n",
+                "```http\nHTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n```\n```log\noff=47 headers complete status=200 v=1/1\n```\n",
+            );
+            let cases = extract_llhttp_cases(md, true);
+            assert_eq!(cases.len(), 7);
+            for (i, c) in cases.iter().enumerate() {
+                let exp = if i < 6 { Some(false) } else { Some(true) };
+                assert_eq!(c.expected, exp, "case #{i}");
+                let (accepted, mono_ok) = check_monotonic_secure::<ResponseOracle>(&c.raw);
+                assert!(mono_ok && Some(accepted) == exp, "case #{i}: accepted={accepted} mono_ok={mono_ok}");
+            }
         }
     }
 }
