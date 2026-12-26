@@ -369,6 +369,23 @@ mod secure_multipart_guards {
             let mut brr = SecureMultipartReader::<_, 64>::from_boundary(Cursor::new(bwire), &bnd, cfg).unwrap();
             let f = brr.next_field().unwrap().unwrap();
             assert_eq!(f.content_range(), Some(ContentRange::Bytes { start: 0, end: 3, complete_len: Some(10) }));
+
+            // SecureMultipartEncoder enforces config.inner.max_boundary_len on random boundaries before emitting.
+            let tight_cfg = SecureMultipartConfig::new().with_limits(marbhttp_body_secure::multipart::MultipartConfig::new().with_max_boundary_len(32));
+            let mut tight_enc = SecureMultipartEncoder::from_random_bytes([0x11; 30], tight_cfg);
+            let mut out = Vec::new();
+            assert_eq!(tight_enc.write_content_type(&mut out), Err(MultipartError::InvalidBoundary));
+            assert_eq!(tight_enc.start_part([], &mut out), Err(MultipartError::InvalidBoundary));
+            assert_eq!(tight_enc.start_form_part(b"k", None, None, [], &mut out), Err(MultipartError::InvalidBoundary));
+            assert_eq!(tight_enc.start_form_part_escaped(b"k", None, None, [], &mut out), Err(MultipartError::InvalidBoundary));
+            assert_eq!(tight_enc.start_form_part_utf8(b"k", None, None, [], &mut out), Err(MultipartError::InvalidBoundary));
+            assert_eq!(tight_enc.start_byterange_part(b"text/plain", 0, 1, 2, &mut out), Err(MultipartError::InvalidBoundary));
+            assert_eq!(tight_enc.finish(&mut out), Err(MultipartError::InvalidBoundary));
+            assert!(out.is_empty());
+
+            let tight_w = SecureMultipartEncoder::with_random_boundary(tight_cfg).into_writer(Vec::new());
+            assert!(tight_w.content_type().is_empty());
+            assert!(matches!(tight_w.finish(), Err(marbhttp_body_secure::multipart::MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
         }
     }
 }
