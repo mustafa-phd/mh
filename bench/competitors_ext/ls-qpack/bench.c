@@ -5,6 +5,7 @@
 
 #include "bench_common.h"
 #include "lsxpack_header.h"
+#include "lsxpack_common.h"
 #include "lsqpack.h"
 
 typedef struct {
@@ -118,24 +119,6 @@ static int ensure_lsqpack_enc(LsQpackEncCtx *ctx) {
     }
     ctx->initialized = 1;
     return 0;
-}
-
-static size_t parse_lsxpack_hdrs(const unsigned char *buf, size_t len, size_t expected_count, struct lsxpack_header *hdrs) {
-    BenchKvHeader kvs[32];
-    size_t n = bench_parse_kv_headers(buf, len, kvs, 32);
-    size_t hdr_count = (expected_count != 0 && n != expected_count) ? 0 : n;
-    for (size_t i = 0; i < hdr_count; i++) {
-        memset(&hdrs[i], 0, sizeof(hdrs[i]));
-        lsxpack_header_set_offset2(
-            &hdrs[i],
-            (const char *)buf,
-            (size_t)(kvs[i].name - (const char *)buf),
-            kvs[i].name_len,
-            (size_t)(kvs[i].value - (const char *)buf),
-            kvs[i].value_len
-        );
-    }
-    return hdr_count;
 }
 
 static void bind_enc_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {

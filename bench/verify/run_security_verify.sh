@@ -408,15 +408,15 @@ if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
     fi
     record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${miri_passed} no_std tests verified via scripts/miri_verify.sh --full"
 else
-    echo "  [miri] nightly Miri not installed; falling back to bash scripts/miri_verify.sh --check-targets"
+    echo "  [miri] nightly Miri not installed; validating target list via bash scripts/miri_verify.sh --check-targets"
     miri_out="$(bash scripts/miri_verify.sh --check-targets)"
     printf '%s\n' "$miri_out"
     miri_matched="$(printf '%s\n' "$miri_out" | sed -nE 's/^\[miri\] OK: ([0-9]+) test\(s\) matched.*/\1/p' | tail -n 1)"
     if [ "${miri_matched:-0}" -le 0 ]; then
-        echo "error: scripts/miri_verify.sh --check-targets matched 0 tests; refusing hollow PASS" >&2
+        echo "error: scripts/miri_verify.sh --check-targets matched 0 tests; refusing hollow target check" >&2
         exit 1
     fi
-    record_result "Rust/Formal" "Miri (--check-targets)" "PASS" "nightly miri absent; ${miri_matched} target(s) verified via --check-targets"
+    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "SKIP" "nightly miri not installed; ${miri_matched} target(s) validated via --check-targets (install: rustup toolchain install nightly --component miri rust-src)"
 fi
 
 if cargo kani --version >/dev/null 2>&1; then

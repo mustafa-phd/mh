@@ -515,6 +515,7 @@ build_and_run_rust_h2_h3() {
 
     case "${comp}" in
         quiche)
+            cp "${SCRIPT_DIR}/common/h3_harness.rs" "${proj}/src/h3_harness.rs"
             mkdir -p "${proj}/octets" "${proj}/src/h3"
             printf '[package]\nname = "octets"\nversion = "0.3.7"\nedition = "2021"\n\n[features]\nhuffman_hpack = []\n' > "${proj}/octets/Cargo.toml"
             cp -R "${src}/octets/src" "${proj}/octets/src"
@@ -551,6 +552,7 @@ PY
             cargo_extra+=(--offline)
             ;;
         hyperium-h3)
+            cp "${SCRIPT_DIR}/common/h3_harness.rs" "${proj}/src/h3_harness.rs"
             mkdir -p "${proj}/src/proto"
             for f in coding.rs frame.rs push.rs stream.rs varint.rs; do cp "${src}/h3/src/proto/${f}" "${proj}/src/proto/${f}"; done
             cp -R "${src}/h3/src/qpack" "${proj}/src/qpack"
