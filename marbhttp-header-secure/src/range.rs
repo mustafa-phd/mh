@@ -1,4 +1,13 @@
 //! Zero-allocation, `#![forbid(unsafe_code)]`, `no_std` RFC 9110 §14.4 `Content-Range` parser and formatter.
+//!
+//! ```
+//! use marbhttp_header_secure::range::ContentRange;
+//!
+//! let cr = ContentRange::parse(b"bytes 0-499/1234").unwrap();
+//! assert_eq!(cr, ContentRange::Bytes { start: 0, end: 499, complete_len: Some(1234) });
+//! let mut buf = [0u8; 32];
+//! assert_eq!(cr.format_into(&mut buf).unwrap(), "bytes 0-499/1234");
+//! ```
 
 use core::fmt;
 

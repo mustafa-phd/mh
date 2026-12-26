@@ -57,9 +57,9 @@ compact_items! {
     impl From<prefixed_int::PrefixedIntError> for StringCodecError { #[inline(always)] fn from(e: prefixed_int::PrefixedIntError) -> Self { match e { prefixed_int::PrefixedIntError::Incomplete => Self::Incomplete, prefixed_int::PrefixedIntError::Overflow => Self::IntegerOverflow } } }
     impl From<huffman::HuffmanError> for StringCodecError { #[inline(always)] fn from(e: huffman::HuffmanError) -> Self { match e { huffman::HuffmanError::InvalidCode => Self::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => Self::TooLarge } } }
     impl_error_display!(StringCodecError { Incomplete => "incomplete prefixed string", IntegerOverflow => "prefixed string integer overflow", TooLarge => "prefixed string exceeds maximum length", InvalidHuffman => "invalid Huffman string encoding" });
-    #[inline(never)] fn try_huff_stack_mid<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut S) -> Result<bool, SinkOverflow> {
+    #[inline(never)] fn try_huff_stack_mid(input: &[u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
         let mut buf = [0u8; 528]; try_huff_buf(input, &mut buf, prefix_bits, max_1b, prefix_h, out) }
-    #[cold] #[inline(never)] fn encode_string_prefixed_long_huff<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, out: &mut S) -> Result<bool, SinkOverflow> {
+    #[cold] #[inline(never)] fn encode_string_prefixed_long_huff(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
         let max_huff = input.len() - 1; let max_int_len = prefixed_int::encoded_len(max_huff as u64, prefix_bits); if max_int_len == 0 { return Err(SinkOverflow); }
         let start = out.len();
         if out.is_unbounded() && input.len() <= 504 {
@@ -76,7 +76,7 @@ compact_items! {
             write_atomic(out, |o| { prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, o)?; huffman::huffman_encode_into(input, o) })?;
             return Ok(true);
         } Ok(false) }
-    #[inline(always)] fn try_huff_buf<S: ByteSink + ?Sized>(input: &[u8], buf: &mut [u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut S) -> Result<bool, SinkOverflow> {
+    #[inline(always)] fn try_huff_buf(input: &[u8], buf: &mut [u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
         const HDR_PAD: usize = 8;
         let Some(hlen) = huffman::huffman_encode_into_slice_padded(input, &mut buf[HDR_PAD..], input.len() - 1) else { return Ok(false) };
         if hlen < max_1b { buf[HDR_PAD - 1] = prefix_h | (hlen as u8); out.try_extend_from_slice(&buf[HDR_PAD - 1..HDR_PAD + hlen])?; }
@@ -87,8 +87,8 @@ compact_items! {
             out.try_extend_from_slice(&buf[start..HDR_PAD + hlen])?;
         }
         Ok(true) }
-    #[doc = "Encodes `input` as an RFC 7541/9204 prefixed string (optionally Huffman-compressed when shorter) into any [`ByteSink`]."] #[inline] pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut S) -> Result<(), SinkOverflow> {
-        if prefix_bits == 0 || prefix_bits > 8 { return Err(SinkOverflow); } let (max_1b, ph) = (((1u16 << prefix_bits) - 1) as usize, first_byte_prefix | h_bit_mask);
+    #[inline(never)] fn encode_string_prefixed_dyn(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
+        let (max_1b, ph) = (((1u16 << prefix_bits) - 1) as usize, first_byte_prefix | h_bit_mask);
         if use_huffman && input.len() > 2 && if input.len() <= 48 { let mut buf = [0u8; 64]; try_huff_buf(input, &mut buf, prefix_bits, max_1b, ph, out)? } else if input.len() <= 124 { let mut buf = [0u8; 144]; try_huff_buf(input, &mut buf, prefix_bits, max_1b, ph, out)? } else { encode_string_prefixed_long_huff(input, prefix_bits, h_bit_mask, first_byte_prefix, out)? } { return Ok(()); }
         if input.len() < max_1b && input.len() <= 31 {
             let mut buf = [0u8; 32];
@@ -110,7 +110,17 @@ compact_items! {
             return Ok(());
         }
         out.reserve(total); write_atomic(out, |o| { prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, o)?; o.try_extend_from_slice(input) })?; Ok(()) }
-    #[doc = "Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass."] #[cfg(feature = "alloc")] #[inline] pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) { let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out); }
+    #[doc = "Encodes `input` as an RFC 7541/9204 prefixed string (optionally Huffman-compressed when shorter) into any [`ByteSink`]."] #[inline(always)] pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut S) -> Result<(), SinkOverflow> {
+        if prefix_bits == 0 || prefix_bits > 8 { return Err(SinkOverflow); }
+        let max_1b = ((1u16 << prefix_bits) - 1) as usize;
+        if !use_huffman && input.len() < max_1b && input.len() <= 31 {
+            let mut buf = [0u8; 32];
+            buf[0] = (first_byte_prefix & !(max_1b as u8)) | (input.len() as u8);
+            if !input.is_empty() { copy_short_inline(&mut buf[1..1 + input.len()], input); }
+            return out.try_extend_from_slice(&buf[..1 + input.len()]);
+        }
+        encode_string_prefixed_dyn(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, &mut crate::sink::DynSinkRef(out)) }
+    #[doc = "Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass."] #[cfg(feature = "alloc")] #[inline(always)] pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) { let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out); }
     #[doc = "Splits an RFC 7541/9204 prefixed string from `buf`, returning `(payload, bytes_consumed, is_huffman)`."] #[doc(hidden)] #[inline(always)] pub fn split_prefixed_string(buf: &[u8], prefix_bits: u8, h_bit_mask: u8) -> Result<(&[u8], usize, bool), StringCodecError> {
         bail_if!(prefix_bits == 0 || prefix_bits > 8, StringCodecError::IntegerOverflow); let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
         let (is_huff, mask) = ((first & h_bit_mask) != 0, ((1u16 << prefix_bits) - 1) as u8); let low = first & mask; let (len, int_len) = if low < mask {

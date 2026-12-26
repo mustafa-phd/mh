@@ -1,8 +1,24 @@
 //! Zero-allocation RFC 6266 / RFC 8187 `Content-Disposition` parser and encoder.
+//!
+//! ```
+//! use marbhttp_header_secure::content_disposition::{parse_content_disposition, DispositionType};
+//! use marbhttp_header_secure::SliceSink;
+//!
+//! let cd = parse_content_disposition(
+//!     b"attachment; filename=\"report.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf",
+//! )
+//! .unwrap();
+//! assert_eq!(cd.kind, DispositionType::Attachment);
+//! assert_eq!(cd.filename, Some(b"report.pdf".as_slice()));
+//! let mut buf = [0u8; 32];
+//! let mut sink = SliceSink::new(&mut buf);
+//! cd.filename_ext.unwrap().decode(&mut sink).unwrap();
+//! assert_eq!(sink.as_slice(), "résumé.pdf".as_bytes());
+//! ```
 
 use crate::{
     _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_8, impl_error_display, is_ctl_byte, read_le_u16, read_le_u64, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, swar_bad_alnum8,
-    swar_bad_vchar8, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS,
+    swar_bad_vchar8, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, HEX_LUT_STATIC, TE_TOKEN_CHARS_STATIC,
 };
 
 compact_items! {
@@ -33,7 +49,7 @@ compact_items! {
                 let Some(&[h0, h1]) = raw.get(*i + 1..*i + 3) else { return Err(DispositionError::InvalidPercentEncoding); };
                 bail_if!(STOP_DELIM && (matches!(h0, b';' | b' ' | b'\t') || matches!(h1, b';' | b' ' | b'\t')), DispositionError::InvalidPercentEncoding);
                 bail_if!(ctl(h0) || ctl(h1), DispositionError::ControlChar);
-                let (hi, lo) = (HEX_LUT[h0 as usize], HEX_LUT[h1 as usize]);
+                let (hi, lo) = (HEX_LUT_STATIC[h0 as usize], HEX_LUT_STATIC[h1 as usize]);
                 ensure!(hi != 0xFF && lo != 0xFF, DispositionError::InvalidPercentEncoding);
                 bail_if!(ctl((hi << 4) | lo), DispositionError::ControlChar);
                 *i += 3;
@@ -42,7 +58,7 @@ compact_items! {
         Ok(()) }
     fn validate_ext_parts(charset: &[u8], lang: &[u8], val: &[u8]) -> Result<(), DispositionError> {
         let mut cs_ok = !charset.is_empty();
-        for &b in charset { bail_if!(is_encode_ctl(b), DispositionError::ControlChar); cs_ok &= TE_TOKEN_CHARS[b as usize]; }
+        for &b in charset { bail_if!(is_encode_ctl(b), DispositionError::ControlChar); cs_ok &= TE_TOKEN_CHARS_STATIC[b as usize]; }
         ensure!(cs_ok, DispositionError::InvalidCharset);
         let mut lang_ok = lang.is_empty() || (lang[0] != b'-' && lang[lang.len() - 1] != b'-');
         for &b in lang { bail_if!(is_encode_ctl(b), DispositionError::ControlChar); lang_ok &= is_lang_char(b); }
@@ -51,7 +67,7 @@ compact_items! {
     fn parse_ext_value_impl<'a, const REJECT_TAB: bool, const STOP_DELIM: bool>(raw: &'a [u8], i: &mut usize) -> Result<(&'a [u8], ExtValue<'a>), DispositionError> {
         let ctl = if REJECT_TAB { is_encode_ctl } else { is_ctl_byte };
         let (v0, mut charset_ok) = (*i, true);
-        while *i < raw.len() { let b = raw[*i]; bail_if!(ctl(b), DispositionError::ControlChar); if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) { break; } charset_ok &= TE_TOKEN_CHARS[b as usize]; *i += 1; }
+        while *i < raw.len() { let b = raw[*i]; bail_if!(ctl(b), DispositionError::ControlChar); if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) { break; } charset_ok &= TE_TOKEN_CHARS_STATIC[b as usize]; *i += 1; }
         ensure!(*i < raw.len() && raw[*i] == b'\'', DispositionError::InvalidExtValue);
         let charset = &raw[v0..*i]; *i += 1;
         let (lang_start, mut lang_ok) = (*i, true);
@@ -83,7 +99,7 @@ compact_items! {
                     }
                     let b = if val[i] == b'%' {
                         ensure!(i + 2 < val.len(), DispositionError::InvalidPercentEncoding);
-                        let (hi, lo) = (HEX_LUT[val[i + 1] as usize], HEX_LUT[val[i + 2] as usize]);
+                        let (hi, lo) = (HEX_LUT_STATIC[val[i + 1] as usize], HEX_LUT_STATIC[val[i + 2] as usize]);
                         ensure!(hi != 0xFF && lo != 0xFF, DispositionError::InvalidPercentEncoding);
                         i += 3; (hi << 4) | lo
                     } else { let c = val[i]; i += 1; c };
@@ -166,7 +182,7 @@ compact_items! {
             write_atomic(out, |o| {
                 if let DispositionType::Other(t) = self.kind {
                     let mut ok = !t.is_empty();
-                    for &b in t { bail_if!(is_encode_ctl(b), DispositionError::ControlChar); ok &= TE_TOKEN_CHARS[b as usize]; }
+                    for &b in t { bail_if!(is_encode_ctl(b), DispositionError::ControlChar); ok &= TE_TOKEN_CHARS_STATIC[b as usize]; }
                     ensure!(ok, DispositionError::InvalidType);
                 }
                 o.try_extend_from_slice(self.kind.as_bytes())?;

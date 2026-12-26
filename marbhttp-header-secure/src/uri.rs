@@ -13,7 +13,7 @@ use alloc::{borrow::Cow, vec::Vec};
 
 use crate::{
     _swar, bail_if, byte_mask_16, chunk16, compact_items, doc_enum, doc_struct, ensure, impl_error_display, parse_cl_le19, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, span_bytes, swar_out4, swar_out8,
-    ByteSink, SecureError, SinkOverflow, SliceSink, Span, CF_PCHAR_MASK, CHAR_FLAGS, HEX_LUT,
+    ByteSink, SecureError, SinkOverflow, SliceSink, Span, CF_PCHAR_MASK, CHAR_FLAGS, HEX_LUT_STATIC,
 };
 
 compact_items! {
@@ -30,8 +30,8 @@ compact_items! {
     #[inline(always)] pub(crate) fn bad_pchar(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(0x26).saturating_sub(25) | 1u8.saturating_sub((b | 2) ^ b'>')).min(b ^ b'_'); } r }
     #[inline(always)] pub(crate) fn parse_port_u16(p: &[u8]) -> Option<u16> { (!p.is_empty() && p.len() <= 5).then(|| parse_cl_le19(p).filter(|&n| n <= 65_535).map(|n| n as u16)).flatten() }
     #[inline] fn parse_port_opt(p: &[u8]) -> Option<Option<u16>> { if p.is_empty() { Some(None) } else { parse_port_u16(p).map(Some) } }
-    #[inline(always)] fn hex2_ok(s: &[u8], i: usize) -> bool { s.get(i + 1..i + 3).is_some_and(|x| (HEX_LUT[x[0] as usize] | HEX_LUT[x[1] as usize]) != 0xFF) }
-    #[inline(always)] fn hex2_non_ctl(s: &[u8], i: usize) -> bool { s.get(i + 1..i + 3).is_some_and(|x| { let (hi, lo) = (HEX_LUT[x[0] as usize], HEX_LUT[x[1] as usize]); (hi | lo) != 0xFF && { let v = (hi << 4) | lo; v >= 0x20 && v != 0x7f } }) }
+    #[inline(always)] fn hex2_ok(s: &[u8], i: usize) -> bool { s.get(i + 1..i + 3).is_some_and(|x| (HEX_LUT_STATIC[x[0] as usize] | HEX_LUT_STATIC[x[1] as usize]) != 0xFF) }
+    #[inline(always)] fn hex2_non_ctl(s: &[u8], i: usize) -> bool { s.get(i + 1..i + 3).is_some_and(|x| { let (hi, lo) = (HEX_LUT_STATIC[x[0] as usize], HEX_LUT_STATIC[x[1] as usize]); (hi | lo) != 0xFF && { let v = (hi << 4) | lo; v >= 0x20 && v != 0x7f } }) }
     #[inline(always)] fn parse_v4_oct<const LAST: bool>(s: &[u8], i: usize) -> Option<usize> {
         let (l, d0) = (s.len(), s.get(i)?.wrapping_sub(b'0')); if d0 > 9 { return None; } let j = i + 1; if d0 == 0 || j >= l || s[j] == b'.' { return Some(j); }
         let d1 = s[j].wrapping_sub(b'0'); if d1 > 9 { return LAST.then_some(j); } let k = j + 1; if k >= l || s[k] == b'.' { return Some(k); }
@@ -61,7 +61,7 @@ compact_items! {
     #[cold] #[inline(never)] fn scan_ipv6_masks<const FIND_RB: bool>(v: &[u8], s_off: usize, max_len: usize) -> (u64, u64, u64) {
         let (end, mut off, mut shift, mut rb, mut col, mut bad) = (v.len().min(s_off + max_len), s_off, 0u32, 0u64, 0u64, 0u64);
         while off + 16 <= end { let ch = chunk16(v, off); let r = if FIND_RB { byte_mask_16(ch, b']') } else { 0 }; rb |= (r as u64) << shift; col |= (byte_mask_16(ch, b':') as u64) << shift; bad |= (nonzero_mask_16(bad_ipv6_char(ch)) as u64) << shift; off += 16; shift += 16; if FIND_RB && r != 0 { return (rb, col, bad); } }
-        for (i, &b) in v[off..end].iter().enumerate() { let bit = 1u64 << (shift as usize + i); if FIND_RB && b == b']' { rb |= bit; break; } else if b == b':' { col |= bit; } else if HEX_LUT[b as usize] == 0xFF { bad |= bit; } } (rb, col, bad) }
+        for (i, &b) in v[off..end].iter().enumerate() { let bit = 1u64 << (shift as usize + i); if FIND_RB && b == b']' { rb |= bit; break; } else if b == b':' { col |= bit; } else if HEX_LUT_STATIC[b as usize] == 0xFF { bad |= bit; } } (rb, col, bad) }
     #[inline(always)] fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
         if s_off + 16 <= v.len() { let ch = chunk16(v, s_off); let bm = nonzero_mask_16(bad_ipv6_char(ch)); if bm != 0 { let n = bm.trailing_zeros() as usize; return (n >= 2 && ch[n] == b']' && _ipv6_masks_valid(n, byte_mask_16(ch, b':') as u64, 0)).then_some(s_off + n); } }
         let (rb, col, bad) = scan_ipv6_masks::<true>(v, s_off, 48); if rb == 0 { return None; } let n = rb.trailing_zeros() as usize; _ipv6_masks_valid(n, col, bad).then_some(s_off + n) }
@@ -69,7 +69,7 @@ compact_items! {
         let (len, mut i, mut groups, mut seen_dc) = (s.len(), 0usize, 0u8, false);
         if s[0] == b':' { if s[1] != b':' { return false; } (seen_dc, i) = (true, 2); if i == len { return true; } }
         while i < len {
-            let (seg, mut digits) = (i, 0u8); while i < len && digits < 4 && HEX_LUT[s[i] as usize] != 0xFF { (i, digits) = (i + 1, digits + 1); }
+            let (seg, mut digits) = (i, 0u8); while i < len && digits < 4 && HEX_LUT_STATIC[s[i] as usize] != 0xFF { (i, digits) = (i + 1, digits + 1); }
             if i == len { if digits == 0 || groups >= 8 { return false; } groups += 1; break; }
             match s[i] {
                 b':' => { if digits == 0 || groups >= 8 || i + 1 >= len { return false; } (groups, i) = (groups + 1, i + 1); if s[i] == b':' { if seen_dc { return false; } (seen_dc, i) = (true, i + 1); if i == len { break; } } }
@@ -409,7 +409,7 @@ compact_items! {
         #[doc = "Returns the borrowed input slice if the zero-copy fast path was taken."] #[inline(always)] pub const fn as_borrowed(&self) -> Option<&'a [u8]> { match *self { Self::Borrowed(s) => Some(s), Self::Written(_) => None } }
         #[doc = "Returns the number of bytes written to the destination sink if the slow path was taken."] #[inline(always)] pub const fn written_len(&self) -> Option<usize> { match *self { Self::Borrowed(_) => None, Self::Written(n) => Some(n) } } }
     #[inline(always)] fn decode_pct(s: &[u8], i: usize) -> Result<u8, UriNormalizeError> {
-        let hex = s.get(i + 1..i + 3).ok_or(UriNormalizeError::InvalidPercentEncoding)?; let (hi, lo) = (HEX_LUT[hex[0] as usize], HEX_LUT[hex[1] as usize]);
+        let hex = s.get(i + 1..i + 3).ok_or(UriNormalizeError::InvalidPercentEncoding)?; let (hi, lo) = (HEX_LUT_STATIC[hex[0] as usize], HEX_LUT_STATIC[hex[1] as usize]);
         bail_if!((hi | lo) == 0xFF, UriNormalizeError::InvalidPercentEncoding); let d = (hi << 4) | lo; bail_if!(d == 0, UriNormalizeError::EmbeddedNul); Ok(d) }
     #[inline(always)] fn is_dot_segment_at(p: &[u8], d: usize) -> bool { match p.get(d + 1) { None | Some(b'/') => true, Some(b'.') => matches!(p.get(d + 2), None | Some(b'/')), _ => false } }
     #[inline(always)] fn path_bad_pct_nul16(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = 1u8.saturating_sub(b) | 1u8.saturating_sub(b ^ b'%'); } r }
@@ -665,7 +665,7 @@ compact_items! {
     #[inline(always)] fn scan_seg_delim_swar(path: &[u8], mut i: usize) -> Result<usize, UriNormalizeError> {
         while i + 8 <= path.len() { let w = read_le_u64(path, i); let m = _swar::word_has_mask(w, 0) | _swar::word_has_mask(w, b'/') | _swar::word_has_mask(w, b'%'); if m != 0 { let idx = i + (m.trailing_zeros() >> 3) as usize; bail_if!(path[idx] == 0, UriNormalizeError::EmbeddedNul); return Ok(idx); } i += 8; }
         while i < path.len() { let b = path[i]; bail_if!(b == 0, UriNormalizeError::EmbeddedNul); if b == b'/' || b == b'%' { return Ok(i); } i += 1; } Ok(path.len()) }
-    #[inline(always)] fn begin_segment<const CAP: usize, S: ByteSink + ?Sized>(seg_starts: &mut [usize; CAP], depth: &mut usize, out: &mut S) -> Result<bool, UriNormalizeError> { if *depth >= CAP { bail_if!(CAP >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); return Ok(false); } seg_starts[*depth] = out.len(); if *depth > 0 { out.try_push(b'/')?; } *depth += 1; Ok(true) }
+    #[inline(always)] fn begin_segment<const CAP: usize, S: ByteSink + ?Sized>(seg_starts: &mut [u32; CAP], depth: &mut usize, start: usize, out: &mut S) -> Result<bool, UriNormalizeError> { if *depth >= CAP { bail_if!(CAP >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); return Ok(false); } seg_starts[*depth] = u32::try_from(out.len() - start).map_err(|_| UriNormalizeError::BufferTooSmall)?; if *depth > 0 { out.try_push(b'/')?; } *depth += 1; Ok(true) }
     #[inline(always)] fn finish_segment_body<S: ByteSink + ?Sized>(path: &[u8], i: &mut usize, trailing_slash: &mut bool, cur: &mut Option<u8>, o: &mut S) -> Result<(), UriNormalizeError> {
         *trailing_slash = false; loop {
             let j = scan_seg_delim_swar(path, *i)?;
@@ -673,15 +673,15 @@ compact_items! {
             if j == path.len() { *cur = None; return Ok(()); }
             let is_sl = if path[j] == b'/' { *i = j + 1; true } else { let d = decode_pct(path, j)?; *i = j + 3; if d != b'/' { o.try_push(d)?; false } else { true } };
             if is_sl { (*trailing_slash, *cur) = (true, next_decoded_byte(path, i)?); return Ok(()); } } }
-    #[inline(always)] fn normalize_main_loop<const CAP: usize, S: ByteSink + ?Sized>(path: &[u8], seg_starts: &mut [usize; CAP], depth: &mut usize, i: &mut usize, trailing_slash: &mut bool, mut cur: Option<u8>, o: &mut S) -> Result<Option<([u8; 3], u8)>, UriNormalizeError> {
-        macro_rules! start_seg { ($bytes:expr) => {{ let sl: &[u8] = $bytes; if !begin_segment(seg_starts, depth, o)? { let mut buf = [0u8; 3]; buf[..sl.len()].copy_from_slice(sl); return Ok(Some((buf, sl.len() as u8))); } o.try_extend_from_slice(sl)?; }}; }
+    #[inline(always)] fn normalize_main_loop<const CAP: usize, S: ByteSink + ?Sized>(path: &[u8], seg_starts: &mut [u32; CAP], (depth, start): (&mut usize, usize), i: &mut usize, trailing_slash: &mut bool, mut cur: Option<u8>, o: &mut S) -> Result<Option<([u8; 3], u8)>, UriNormalizeError> {
+        macro_rules! start_seg { ($bytes:expr) => {{ let sl: &[u8] = $bytes; if !begin_segment(seg_starts, depth, start, o)? { let mut buf = [0u8; 3]; buf[..sl.len()].copy_from_slice(sl); return Ok(Some((buf, sl.len() as u8))); } o.try_extend_from_slice(sl)?; }}; }
         while let Some(b) = cur {
             if b == b'/' { (*trailing_slash, cur) = (true, next_decoded_byte(path, i)?); continue; }
             if b == b'.' {
                 match next_decoded_byte(path, i)? {
                     None => { *trailing_slash = true; break; } Some(b'/') => { (*trailing_slash, cur) = (true, next_decoded_byte(path, i)?); continue; }
                     Some(b'.') => match next_decoded_byte(path, i)? {
-                        nxt @ (None | Some(b'/')) => { bail_if!(*depth == 0, UriNormalizeError::PathTraversal); *depth -= 1; o.truncate(seg_starts[*depth]); *trailing_slash = true; if nxt.is_none() { break; } cur = next_decoded_byte(path, i)?; continue; }
+                        nxt @ (None | Some(b'/')) => { bail_if!(*depth == 0, UriNormalizeError::PathTraversal); *depth -= 1; o.truncate(start + seg_starts[*depth] as usize); *trailing_slash = true; if nxt.is_none() { break; } cur = next_decoded_byte(path, i)?; continue; }
                         Some(c) => start_seg!(&[b'.', b'.', c]), },
                     Some(c) => start_seg!(&[b'.', c]), }
             } else { start_seg!(&[b]); }
@@ -689,42 +689,42 @@ compact_items! {
         }
         if *trailing_slash && *depth > 0 { o.try_push(b'/')?; }
         Ok(None) }
-    #[cold] #[inline(never)] fn normalize_resume_deep_prefix<S: ByteSink + ?Sized>(path: &[u8], last_sl: usize, start: usize, mut p: usize, init_segs: &[usize; 64], o: &mut S) -> Result<(), UriNormalizeError> {
-        let (mut seg_starts, mut depth) = ([0usize; MAX_NORMALIZE_DEPTH], 64usize);
+    #[cold] #[inline(never)] fn normalize_resume_deep_prefix<S: ByteSink + ?Sized>(path: &[u8], last_sl: usize, start: usize, mut p: usize, init_segs: &[u32; 64], o: &mut S) -> Result<(), UriNormalizeError> {
+        let (mut seg_starts, mut depth) = ([0u32; MAX_NORMALIZE_DEPTH], 64usize);
         seg_starts[..64].copy_from_slice(init_segs);
-        while p < last_sl { if path[p] == b'/' { bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); (seg_starts[depth], depth) = (start + p, depth + 1); } p += 1; }
+        while p < last_sl { if path[p] == b'/' { bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); (seg_starts[depth], depth) = (u32::try_from(p).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1); } p += 1; }
         o.try_extend_from_slice(&path[..last_sl])?;
         let (mut i, mut trailing_slash) = (last_sl + 1, true);
         let cur = next_decoded_byte(path, &mut i)?;
-        let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH, S>(path, &mut seg_starts, &mut depth, &mut i, &mut trailing_slash, cur, o)?;
+        let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH, S>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)?;
         Ok(()) }
-    #[cold] #[inline(never)] fn normalize_resume_deep_loop<S: ByteSink + ?Sized>(path: &[u8], init_segs: &[usize; 64], mut i: usize, pending: &[u8], o: &mut S) -> Result<(), UriNormalizeError> {
-        let (mut seg_starts, mut depth) = ([0usize; MAX_NORMALIZE_DEPTH], 64usize);
+    #[cold] #[inline(never)] fn normalize_resume_deep_loop<S: ByteSink + ?Sized>(path: &[u8], init_segs: &[u32; 64], start: usize, mut i: usize, pending: &[u8], o: &mut S) -> Result<(), UriNormalizeError> {
+        let (mut seg_starts, mut depth) = ([0u32; MAX_NORMALIZE_DEPTH], 64usize);
         seg_starts[..64].copy_from_slice(init_segs);
-        let _ = begin_segment(&mut seg_starts, &mut depth, o)?;
+        let _ = begin_segment(&mut seg_starts, &mut depth, start, o)?;
         o.try_extend_from_slice(pending)?;
         let (mut trailing_slash, mut cur) = (false, None);
         finish_segment_body(path, &mut i, &mut trailing_slash, &mut cur, o)?;
-        let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH, S>(path, &mut seg_starts, &mut depth, &mut i, &mut trailing_slash, cur, o)?;
+        let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH, S>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)?;
         Ok(()) }
     #[cold] #[inline(never)] fn normalize_path_slow<S: ByteSink + ?Sized>(path: &[u8], dirty: usize, out: &mut S) -> Result<usize, UriNormalizeError> {
         out.reserve(path.len()); let start = out.len();
         write_atomic(out, |o| {
-            let (mut seg_starts, mut depth) = ([0usize; 64], 0usize);
+            let (mut seg_starts, mut depth) = ([0u32; 64], 0usize);
             let (mut i, mut trailing_slash, cur) = if let Some(last_sl) = path[..dirty].iter().rposition(|&b| b == b'/') {
                 if last_sl == 0 { o.try_push(b'/')?; } else {
-                    (seg_starts[0], depth) = (start + usize::from(path[0] == b'/'), 1); let mut p = 1usize;
+                    (seg_starts[0], depth) = (u32::from(path[0] == b'/'), 1); let mut p = 1usize;
                     while p + 16 <= last_sl {
                         let mut m = byte_mask_16(chunk16(path, p), b'/');
                         while m != 0 {
                             let sl_off = p + m.trailing_zeros() as usize;
                             if depth >= 64 { return normalize_resume_deep_prefix(path, last_sl, start, sl_off, &seg_starts, o); }
-                            (seg_starts[depth], depth) = (start + sl_off, depth + 1); m &= m - 1;
+                            (seg_starts[depth], depth) = (u32::try_from(sl_off).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1); m &= m - 1;
                         } p += 16; }
                     while p < last_sl {
                         if path[p] == b'/' {
                             if depth >= 64 { return normalize_resume_deep_prefix(path, last_sl, start, p, &seg_starts, o); }
-                            (seg_starts[depth], depth) = (start + p, depth + 1);
+                            (seg_starts[depth], depth) = (u32::try_from(p).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1);
                         } p += 1; }
                     o.try_extend_from_slice(&path[..last_sl])?;
                 } let mut idx = last_sl + 1; let c = next_decoded_byte(path, &mut idx)?; (idx, true, c)
@@ -732,8 +732,8 @@ compact_items! {
                 let mut idx = 0usize; let Some(first) = next_decoded_byte(path, &mut idx)? else { return Ok(()) }; let leading_slash = first == b'/'; if leading_slash { o.try_push(b'/')?; }
                 let c = if leading_slash { next_decoded_byte(path, &mut idx)? } else { Some(first) }; (idx, leading_slash, c)
             };
-            if let Some((buf, len)) = normalize_main_loop::<64, S>(path, &mut seg_starts, &mut depth, &mut i, &mut trailing_slash, cur, o)? {
-                return normalize_resume_deep_loop(path, &seg_starts, i, &buf[..len as usize], o);
+            if let Some((buf, len)) = normalize_main_loop::<64, S>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)? {
+                return normalize_resume_deep_loop(path, &seg_starts, start, i, &buf[..len as usize], o);
             } Ok(()) }) }
     #[doc = "Normalizes an RFC 3986 URI path with percent-decoding and §5.2.4 dot-segment resolution."] #[inline] pub fn normalize_path<'a, S: ByteSink + ?Sized>(path: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> { match find_dirty_path_swar(path)? { None => Ok(Decoded::Borrowed(path)), Some(dirty) => Ok(Decoded::Written(normalize_path_slow(path, dirty, out)?)) } }
     #[doc = "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."] #[doc(hidden)] #[inline] pub fn _is_clean_path(path: &[u8]) -> bool { !path.is_empty() && path[0] == b'/' && matches!(scan_path_swar::<true, false>(path, false), Ok((None, _))) }

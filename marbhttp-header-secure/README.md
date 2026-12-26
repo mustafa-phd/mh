@@ -112,6 +112,14 @@ its spans to it.)
 - **`hsts` (re-exported at crate root)**: Zero-allocation RFC 6797
   `Strict-Transport-Security` parser and encoder (`parse_hsts`,
   `StrictTransportSecurity`, `HstsError`).
+- **`range` (re-exported at crate root)**: Zero-allocation `no_std` RFC 9110 §14.4
+  `Content-Range` parser and formatter (`ContentRange`, `ResolvedByteRange`,
+  `RangeError`, `parse_content_range`, `format_content_range`,
+  `format_unsatisfied_content_range`).
+- **`typed` (re-exported at crate root)**: Zero-dependency, `no_std`-compatible
+  strongly-typed header codec bridge (`TypedHeader`, `CombinableTypedHeader`,
+  `TypedHeaderName`, `TypedInsertError`, `decode_combined`) integrating with
+  `HeaderIndex`, `HeaderMap`, `RequestHead`, and `ResponseHead`.
 - **Outbound HTTP/1.1 head encoding (`http1_encode`, re-exported at crate root)**:
   validated HTTP/1.1 request and response head encoders targeting any
   `ByteSink` (`encode_http1_request_head`, `encode_http1_response_head`,

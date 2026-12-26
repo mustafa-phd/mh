@@ -10,7 +10,7 @@
 
 use crate::{
     _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, read_le_u16, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar,
-    swar_bad_vchar8, tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS, TE_TOKEN_CHARS,
+    swar_bad_vchar8, tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS, TE_TOKEN_CHARS_STATIC,
 };
 
 compact_items! {
@@ -46,7 +46,7 @@ compact_items! {
     #[inline(always)] fn is_valid_cookie_value(val: &[u8]) -> bool {
         is_cookie_octets(if val.first() == Some(&b'"') { if val.len() < 2 || val[val.len() - 1] != b'"' { return false; } &val[1..val.len() - 1] } else { val }) }
     #[inline(always)] fn parse_cookie_pair(seg: &[u8]) -> Result<(&[u8], &[u8]), CookieError> {
-        let mut i = 0usize; while i < seg.len() && TE_TOKEN_CHARS[seg[i] as usize] { i += 1; }
+        let mut i = 0usize; while i < seg.len() && TE_TOKEN_CHARS_STATIC[seg[i] as usize] { i += 1; }
         if i >= seg.len() { return Err(CookieError::MissingEquals); }
         if seg[i] != b'=' { return Err(if seg[i + 1..].contains(&b'=') { CookieError::InvalidName } else { CookieError::MissingEquals }); }
         ensure!(i > 0, CookieError::EmptyName);

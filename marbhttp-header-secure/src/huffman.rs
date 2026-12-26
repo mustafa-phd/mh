@@ -167,13 +167,15 @@ compact_items! {
         if pos == 0 { return HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR; } finalize_flags_edge(pos, dst[0], dst[pos - 1], cc_acc, all_vchar) }
     #[inline(always)] fn verify_huffman_padding(bits: u64, avail: u32) -> Result<(), HuffmanError> {
         bail_if!(avail > 7 || (avail > 0 && (bits | (u64::MAX >> avail)) != u64::MAX), HuffmanError::InvalidCode); Ok(()) }
-    #[inline(always)] fn flush_chunk_tail(dst: &[u8], pos: usize, first_byte: &mut u8, last_byte: &mut u8, total_written: &mut usize, mut on_flush: impl FnMut(&[u8])) {
+    #[inline(always)] fn flush_chunk_tail(dst: &[u8], pos: usize, first_byte: &mut u8, last_byte: &mut u8, total_written: &mut usize, on_flush: &mut dyn FnMut(&[u8])) {
         if pos > 0 { if *total_written == 0 { *first_byte = dst[0]; } *last_byte = dst[pos - 1]; *total_written += pos; on_flush(&dst[..pos]); } }
-    #[cold] #[inline(never)] fn decode_resume<const CHUNKED: bool>(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: impl FnMut(&[u8])) -> Result<(usize, u8), HuffmanError> {
+    type FlushFn<'a> = &'a mut dyn FnMut(&[u8]);
+    #[cold] #[inline(never)] fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<FlushFn<'_>>) -> Result<(usize, u8), HuffmanError> {
+        let chunked = on_flush.is_some();
         let (fast, max_chunk, mut cc_acc, mut all_vchar) = (&TABLES.fast, dst.len(), st.cc, true);
-        let mut limit = if CHUNKED { bail_if!(st.out_pos > st.rem_limit, HuffmanError::OutputTooLarge); max_chunk.min(st.rem_limit) } else { bail_if!(st.out_pos > max_chunk, HuffmanError::OutputTooLarge); max_chunk };
-        if CHUNKED && st.out_pos >= limit && st.out_pos > 0 {
-            flush_chunk_tail(dst, st.out_pos, &mut st.first_byte, &mut st.last_byte, &mut st.total_written, &mut on_flush);
+        let mut limit = if chunked { bail_if!(st.out_pos > st.rem_limit, HuffmanError::OutputTooLarge); max_chunk.min(st.rem_limit) } else { bail_if!(st.out_pos > max_chunk, HuffmanError::OutputTooLarge); max_chunk };
+        if let Some(f) = on_flush.as_deref_mut() && st.out_pos >= limit && st.out_pos > 0 {
+            flush_chunk_tail(dst, st.out_pos, &mut st.first_byte, &mut st.last_byte, &mut st.total_written, f);
             st.rem_limit -= st.out_pos; st.out_pos = 0; limit = max_chunk.min(st.rem_limit);
         }
         let mut out = &mut dst[st.out_pos..limit];
@@ -186,10 +188,10 @@ compact_items! {
         macro_rules! has_more { () => { st.extra_bits != 0 || !st.br.rem.is_empty() }; }
         macro_rules! do_flush { () => {{
             let w = limit - out.len();
-            if w > 0 { flush_chunk_tail(dst, w, &mut st.first_byte, &mut st.last_byte, &mut st.total_written, &mut on_flush); st.rem_limit -= w; }
+            if w > 0 && let Some(f) = on_flush.as_deref_mut() { flush_chunk_tail(dst, w, &mut st.first_byte, &mut st.last_byte, &mut st.total_written, f); st.rem_limit -= w; }
             limit = max_chunk.min(st.rem_limit); out = &mut dst[..limit];
         }}; }
-        macro_rules! maybe_flush { () => { if CHUNKED && out.len() <= 4 { do_flush!(); } }; }
+        macro_rules! maybe_flush { () => { if chunked && out.len() <= 4 { do_flush!(); } }; }
         macro_rules! emit_fast_entry { ($e:expr, $s:expr) => {{
             let count = (($e >> 6) & 3) as usize; bail_if!(out.len() < count, HuffmanError::OutputTooLarge); out[0] = ($e >> 16) as u8;
             if count == 2 { out[1] = ($e >> 24) as u8; } (out, cc_acc, st.br.bits, st.br.avail) = (&mut out[count..], cc_acc | $e, st.br.bits << $s, st.br.avail - $s);
@@ -214,7 +216,7 @@ compact_items! {
                 } emit_slow!(); maybe_flush!();
             }
             if has_more!() && st.br.avail < 2 * FAST_BITS { refill_res!(); if st.br.avail >= 2 * FAST_BITS && out.len() >= 4 { continue; } }
-            if CHUNKED && out.len() < limit && out.len() < 4 { do_flush!(); if st.br.avail >= 2 * FAST_BITS && out.len() >= 4 { continue; } }
+            if chunked && out.len() < limit && out.len() < 4 { do_flush!(); if st.br.avail >= 2 * FAST_BITS && out.len() >= 4 { continue; } }
             if st.br.avail < FAST_BITS { break; } let e = fast[(st.br.bits >> FAST_SHIFT) as usize]; if e != 0 { emit_fast_entry!(e, e & 0x3F); } else { emit_slow!(); }
             maybe_flush!(); if !has_more!() && st.br.avail < FAST_BITS { break; }
         } while st.br.avail >= 5 {
@@ -224,22 +226,23 @@ compact_items! {
                 (out, cc_acc, st.br.bits, st.br.avail) = (&mut out[1..], cc_acc | ((crate::CHAR_FLAGS[s0 as usize] & 0xF000) as u32), st.br.bits << l0, st.br.avail - l0);
             } else { break; } maybe_flush!();
         } verify_huffman_padding(st.br.bits, st.br.avail)?; let pos = limit - out.len();
-        if CHUNKED {
-            flush_chunk_tail(dst, pos, &mut st.first_byte, &mut st.last_byte, &mut st.total_written, on_flush);
+        if let Some(f) = on_flush {
+            flush_chunk_tail(dst, pos, &mut st.first_byte, &mut st.last_byte, &mut st.total_written, f);
             return Ok((st.total_written, finalize_flags_edge(st.total_written, st.first_byte, st.last_byte, cc_acc, all_vchar)));
         }
         Ok((pos, finalize_flags(dst, pos, cc_acc, all_vchar))) }
-    #[inline(always)] fn huffman_decode_fast_core<const CHUNKED: bool>(input: &[u8], dst: &mut [u8], mut rem_limit: usize, mut on_flush: impl FnMut(&[u8])) -> Result<(usize, u8), HuffmanError> {
+    #[inline] fn huffman_decode_fast_core<const CHUNKED: bool>(input: &[u8], dst: &mut [u8], mut rem_limit: usize, mut on_flush: impl FnMut(&[u8])) -> Result<(usize, u8), HuffmanError> {
         if input.is_empty() { return Ok((0, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR)); } let dlen = dst.len();
         let BitReader { mut bits, mut avail, mut rem } = BitReader::new(input);
         if !CHUNKED && dlen < 8 {
-            return decode_resume::<false>(ResumeState { br: BitReader { bits, avail, rem }, extra_bits: 0, last8_val: 0, out_pos: 0, rem_limit, cc: 0, first_byte: 0, last_byte: 0, total_written: 0 }, &mut dst[..rem_limit], on_flush);
+            return decode_resume(ResumeState { br: BitReader { bits, avail, rem }, extra_bits: 0, last8_val: 0, out_pos: 0, rem_limit, cc: 0, first_byte: 0, last_byte: 0, total_written: 0 }, &mut dst[..rem_limit], None);
         }
         let (fast, chunk_cap, mut out_pos, mut cc, mut first_byte, mut last_byte, mut total_written) = (&TABLES.fast, dlen - 8, 0usize, 0u32, 0u8, 0u8, 0usize);
         let mut limit = if CHUNKED { chunk_cap.min(rem_limit) } else { dlen };
         macro_rules! resume { ($rem:expr, $eb:expr, $l8:expr) => {{
             let slice = if CHUNKED { dst } else { &mut dst[..rem_limit] };
-            return decode_resume::<CHUNKED>(ResumeState { br: BitReader { bits, avail, rem: $rem }, extra_bits: $eb, last8_val: $l8, out_pos, rem_limit, cc, first_byte, last_byte, total_written }, slice, on_flush);
+            let flush_opt: Option<&mut dyn FnMut(&[u8])> = if CHUNKED { Some(&mut on_flush) } else { None };
+            return decode_resume(ResumeState { br: BitReader { bits, avail, rem: $rem }, extra_bits: $eb, last8_val: $l8, out_pos, rem_limit, cc, first_byte, last_byte, total_written }, slice, flush_opt);
         }}; }
         macro_rules! flush_buf { () => {{
             if total_written == 0 && out_pos > 0 { first_byte = dst[0]; } if out_pos > 0 { last_byte = dst[out_pos - 1]; total_written += out_pos; }
@@ -275,7 +278,7 @@ compact_items! {
             else { break; } check_flush!();
         } verify_huffman_padding(bits, avail)?;
         if CHUNKED {
-            flush_chunk_tail(dst, out_pos, &mut first_byte, &mut last_byte, &mut total_written, on_flush);
+            flush_chunk_tail(dst, out_pos, &mut first_byte, &mut last_byte, &mut total_written, &mut on_flush);
             return Ok((total_written, finalize_flags_edge(total_written, first_byte, last_byte, cc, true)));
         }
         bail_if!(out_pos > rem_limit, HuffmanError::OutputTooLarge);
@@ -283,11 +286,11 @@ compact_items! {
     #[inline(never)] pub(crate) fn huffman_decode_slice_capped(input: &[u8], dst: &mut [u8], max_out: usize) -> Result<(usize, u8), HuffmanError> { huffman_decode_fast_core::<false>(input, dst, max_out, |_| {}) }
     #[doc = "Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning `(bytes_written, flags)`."] #[inline] pub fn huffman_decode_into_slice_checked(input: &[u8], dst: &mut [u8]) -> Result<(usize, u8), HuffmanError> { let cap = dst.len(); huffman_decode_slice_capped(input, dst, cap) }
     #[doc = "Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning bytes written."] #[inline] pub fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, HuffmanError> { huffman_decode_into_slice_checked(input, dst).map(|(n, _)| n) }
-    #[cfg(feature = "alloc")] #[inline(never)] fn huffman_decode_mid(input: &[u8], out: &mut Vec<u8>) -> Result<u8, HuffmanError> { let mut tmp = [0u8; 1032]; let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?; out.extend_from_slice(&tmp[..n]); Ok(fl) }
+    #[cfg(feature = "alloc")] #[inline(never)] fn huffman_decode_mid(input: &[u8], out: &mut Vec<u8>) -> Result<u8, HuffmanError> { let mut tmp = [0u8; 520]; let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?; out.extend_from_slice(&tmp[..n]); Ok(fl) }
     #[cfg(feature = "alloc")] #[inline(never)] fn huffman_decode_chunked(input: &[u8], out: &mut Vec<u8>, rem_limit: usize) -> Result<u8, HuffmanError> { let mut buf = [0u8; 520]; huffman_decode_fast_core::<true>(input, &mut buf, rem_limit, |chunk| out.extend_from_slice(chunk)).map(|(_, fl)| fl) }
     #[cfg(feature = "alloc")] #[inline] pub(crate) fn huffman_decode_with_flags(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<u8, HuffmanError> {
         let (old_len, max_possible) = (out.len(), input.len().saturating_mul(8) / 5); let rem_limit = max_out_len.saturating_sub(old_len);
-        if rem_limit >= max_possible { if max_possible <= 256 { let mut tmp = [0u8; 264]; let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?; out.extend_from_slice(&tmp[..n]); return Ok(fl); } else if max_possible <= 1024 { return huffman_decode_mid(input, out); } }
+        if rem_limit >= max_possible { if max_possible <= 256 { let mut tmp = [0u8; 264]; let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?; out.extend_from_slice(&tmp[..n]); return Ok(fl); } else if max_possible <= 512 { return huffman_decode_mid(input, out); } }
         out.reserve(max_possible.min(rem_limit)); let mut fl = 0u8; write_atomic(out, |o| { fl = huffman_decode_chunked(input, o, rem_limit)?; Ok(()) })?; Ok(fl) }
     #[doc = "Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`."] #[cfg(feature = "alloc")] #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), HuffmanError> {
         huffman_decode_with_flags(input, out, max_out_len).map(|_| ()) }

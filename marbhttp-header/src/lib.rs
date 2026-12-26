@@ -450,12 +450,14 @@ pub mod cond {
     pub struct HttpDate {
         #[doc = "Four-digit Gregorian year (`0000`..=`9999`)."] pub year: u16, #[doc = "Month of year (`1`..=`12`)."] pub month: u8, #[doc = "Day of month (`1`..=`31`)."] pub day: u8,
         #[doc = "Hour of day (`0`..=`23`)."] pub hour: u8, #[doc = "Minute of hour (`0`..=`59`)."] pub minute: u8, #[doc = "Second of minute (`0`..=`60`, allowing leap second `60` per RFC 9110)."] pub second: u8, }
-    const DAYS_4: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
-    const MONTHS_4: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
+    const DAYS_4_INIT: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
+    const MONTHS_4_INIT: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
+    static DAYS_4: [[u8; 4]; 7] = DAYS_4_INIT;
+    static MONTHS_4: [[u8; 4]; 12] = MONTHS_4_INIT;
     #[inline(always)] const fn day_hash(b0: u8, b1: u8) -> usize { ((b0 as usize).wrapping_add((b1 as usize).wrapping_mul(14)) >> 1) & 7 }
     #[inline(always)] const fn month_hash(b1: u8, b2: u8) -> usize { (((b1 as usize) << 1).wrapping_add((b2 as usize).wrapping_mul(11)) >> 1) & 15 }
-    const DAY_LUT: [u32; 8] = { let (mut lut, mut i) = ([0u32; 8], 0usize); while i < 7 { let (b0, b1, b2) = (DAYS_4[i][0], DAYS_4[i][1], DAYS_4[i][2]); let h = day_hash(b0, b1); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000; i += 1; } lut };
-    const MONTH_LUT: [u32; 16] = { let (mut lut, mut i) = ([0u32; 16], 0usize); while i < 12 { let (b0, b1, b2) = (MONTHS_4[i][0], MONTHS_4[i][1], MONTHS_4[i][2]); let h = month_hash(b1, b2); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24); i += 1; } lut };
+    static DAY_LUT: [u32; 8] = { let (mut lut, mut i) = ([0u32; 8], 0usize); while i < 7 { let (b0, b1, b2) = (DAYS_4_INIT[i][0], DAYS_4_INIT[i][1], DAYS_4_INIT[i][2]); let h = day_hash(b0, b1); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000; i += 1; } lut };
+    static MONTH_LUT: [u32; 16] = { let (mut lut, mut i) = ([0u32; 16], 0usize); while i < 12 { let (b0, b1, b2) = (MONTHS_4_INIT[i][0], MONTHS_4_INIT[i][1], MONTHS_4_INIT[i][2]); let h = month_hash(b1, b2); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24); i += 1; } lut };
     #[inline(always)] fn is_day3(b: &[u8]) -> bool { DAY_LUT[day_hash(b[0], b[1])] == ((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | 0x0100_0000) }
     #[inline(always)] fn dec2(b: &[u8]) -> Option<u8> { let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0')); (d0 <= 9 && d1 <= 9).then(|| d0 * 10 + d1) }
     #[inline(always)] fn dec4(b: &[u8]) -> Option<u16> { let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]).wrapping_sub(0x3030_3030); (((w | w.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0) == 0).then(|| crate::range::swar_dec4_le(w) as u16) }
