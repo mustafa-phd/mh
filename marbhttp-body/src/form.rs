@@ -210,6 +210,20 @@ compact_items! {
             (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(n as u64)); Ok(n) }
         #[doc(hidden)] #[inline] pub fn field_checked<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: &FormConfig, out: &mut S) -> Result<usize, FE> { self.field_inner::<true, _>(name, value, Some(cfg), out) }
         #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, returning wire bytes written."] #[inline] pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> { self.field_inner::<false, _>(name, value, None, out) }
+        #[cfg(feature = "std")] #[doc = "Wraps this encoder around `writer` as a streaming [`FormWriter`]."] #[inline(always)] pub const fn into_writer<W>(self, writer: W) -> FormWriter<W, Self> { FormWriter::new(writer, self) }
+    }
+    #[doc = "Streaming `application/x-www-form-urlencoded` encoder interface shared by [`FormEncoder`] and hardened wrappers (such as `SecureFormEncoder`)."]
+    pub trait FormStreamEncoder {
+        #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2."] fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE>;
+        #[doc = "Returns the number of fields written so far."] fn fields_written(&self) -> usize;
+        #[doc = "Returns total wire bytes written so far."] fn wire_written(&self) -> u64;
+        #[doc = "Resets the encoder for a new form payload."] fn reset(&mut self);
+    }
+    impl FormStreamEncoder for FormEncoder {
+        #[inline] fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> { FormEncoder::field(self, name, value, out) }
+        #[inline(always)] fn fields_written(&self) -> usize { FormEncoder::fields_written(self) }
+        #[inline(always)] fn wire_written(&self) -> u64 { FormEncoder::wire_written(self) }
+        #[inline(always)] fn reset(&mut self) { FormEncoder::reset(self) }
     }
     #[doc = "Streaming `application/x-www-form-urlencoded` decoder interface shared by [`FormDecoder`] and hardened wrappers (such as `SecureFormDecoder`)."]
     pub trait FormStreamDecoder {
@@ -248,12 +262,23 @@ compact_items! {
         }
         Ok(fields)
     }
-    #[cfg(feature = "std")] #[doc = "Error returned by [`FormReader`]."]
-    #[non_exhaustive] #[derive(Debug)] pub enum FormReadError { #[doc = "Underlying I/O error from the reader."] Io(std::io::Error), #[doc = "Form decoding or DoS-limit error from the decoder."] Form(FE) }
-    #[cfg(feature = "std")] impl core::fmt::Display for FormReadError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::Io(e) => core::fmt::Display::fmt(e, f), Self::Form(e) => core::fmt::Display::fmt(e, f) } } }
-    #[cfg(feature = "std")] impl core::error::Error for FormReadError { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::Io(e) => Some(e), Self::Form(e) => Some(e) } } }
-    #[cfg(feature = "std")] impl From<std::io::Error> for FormReadError { #[inline(always)] fn from(e: std::io::Error) -> Self { Self::Io(e) } }
-    #[cfg(feature = "std")] impl From<FE> for FormReadError { #[inline(always)] fn from(e: FE) -> Self { Self::Form(e) } }
+    define_io_codec_error!(#[doc = "Error returned by [`FormReader`]."] FormReadError, Form(FE) => "Form decoding or DoS-limit error from the decoder.");
+    define_io_codec_error!(#[doc = "Error returned by [`FormWriter`]."] FormWriteError, Form(FE) => "Form encoding or policy error from the encoder.");
+    #[cfg(feature = "std")] #[doc = "Ergonomic streaming `application/x-www-form-urlencoded` writer over any [`std::io::Write`] and [`FormStreamEncoder`]."]
+    #[derive(Debug)] pub struct FormWriter<W, E = FormEncoder> { writer: W, encoder: E }
+    #[cfg(feature = "std")] impl<W, E> FormWriter<W, E> {
+        #[doc = "Wraps `writer` and `encoder` into a streaming form writer."] #[inline(always)] pub const fn new(writer: W, encoder: E) -> Self { Self { writer, encoder } }
+        #[doc = "Returns a shared reference to the underlying form encoder."] #[inline(always)] pub const fn encoder(&self) -> &E { &self.encoder }
+        #[doc = "Returns a mutable reference to the underlying form encoder."] #[inline(always)] pub const fn encoder_mut(&mut self) -> &mut E { &mut self.encoder }
+        #[doc = "Consumes this writer and returns the underlying `W`."] #[inline] pub fn into_inner(self) -> W { self.writer }
+    }
+    #[cfg(feature = "std")] impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
+        #[doc = "Encodes and writes one `(name, value)` pair to the underlying writer, returning wire bytes written."] #[inline] pub fn field(&mut self, name: &[u8], value: &[u8]) -> Result<usize, FormWriteError> { crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.field(name, value, s)) }
+        #[doc = "Encodes and writes an iterator of `(name, value)` pairs, returning total wire bytes written."] #[inline] pub fn fields<'a>(&mut self, iter: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<usize, FormWriteError> { let mut total = 0usize; for (n, v) in iter { total = total.saturating_add(self.field(n, v)?); } Ok(total) }
+        #[doc = "Flushes the underlying writer."] #[inline] pub fn flush(&mut self) -> Result<(), FormWriteError> { self.writer.flush().map_err(FormWriteError::Io) }
+        #[doc = "Returns the number of fields written so far."] #[inline(always)] pub fn fields_written(&self) -> usize { self.encoder.fields_written() }
+        #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub fn wire_written(&self) -> u64 { self.encoder.wire_written() }
+    }
     #[cfg(feature = "std")] #[doc = "Ergonomic streaming `application/x-www-form-urlencoded` reader over any [`std::io::Read`] and [`FormStreamDecoder`]."]
     #[derive(Debug)] pub struct FormReader<R, D = FormDecoder, const BUF: usize = 4096> { reader: R, decoder: D, buf: crate::io::SpillBuf<BUF>, eof: bool, finishing: bool, done: bool }
     #[cfg(feature = "std")] impl<R, D, const BUF: usize> FormReader<R, D, BUF> {
@@ -282,7 +307,7 @@ compact_items! {
                     }
                     continue;
                 }
-                self.buf.maybe_clear_scratch();
+                self.buf.maybe_reset();
                 if self.buf.buffered().is_empty() && !self.refill()? { self.finishing = true; continue; }
                 let (consumed, field_end, end, incomplete) = match self.decoder.step(self.buf.buffered())? {
                     FS::Name { data, consumed } => { name.extend_from_slice(data); (consumed, false, false, false) }

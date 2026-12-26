@@ -132,6 +132,13 @@ compact_items! {
             let (mut fields, mut ev_bytes, mut wire) = (*event_fields, *event_bytes, 0usize);
             let n = write_atomic(out, |out| Self::write_data_raw::<CHECK, _>(self.wire_written, data, cfg, &mut fields, &mut ev_bytes, &mut wire, out))?;
             if CHECK { (*event_fields, *event_bytes) = (fields, ev_bytes); } Ok(self.record(n)) }
+        #[inline(always)] fn write_event_headers<S: ByteSink + ?Sized>(ev: &SseEvent<'_>, retry_digits: &[u8], out: &mut S) -> Result<(), SE> {
+            if let Some(text) = ev.comment { if text.is_empty() { out.try_extend_from_slice(b":\n")?; } else { out.try_extend_from_slice(b": ")?; out.try_extend_from_slice(text)?; out.try_push(b'\n')?; } }
+            if let Some(t) = ev.event { out.try_extend_from_slice(b"event: ")?; out.try_extend_from_slice(t)?; out.try_push(b'\n')?; }
+            if let Some(id) = ev.id { out.try_extend_from_slice(b"id: ")?; out.try_extend_from_slice(id)?; out.try_push(b'\n')?; }
+            if ev.retry.is_some() { out.try_extend_from_slice(b"retry: ")?; out.try_extend_from_slice(retry_digits)?; out.try_push(b'\n')?; }
+            Ok(())
+        }
         #[inline(always)] fn encode_event_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, cfg: Option<&SseConfig>, mut fields: usize, mut ev_bytes: usize, mut c_bytes: usize, out: &mut S) -> Result<usize, SE> {
             let (base_wire, mut wire) = (self.wire_written, 0usize);
             macro_rules! check_field { ($line_len:expr) => { if CHECK && let Some(c) = cfg { let ll: usize = $line_len; bail_if!(ll > c.max_line_bytes, SE::LineTooLong); bail_if!(fields >= c.max_fields_per_event, SE::TooManyFields); ev_bytes = ev_bytes.saturating_add(ll); bail_if!(ev_bytes > c.max_event_bytes, SE::EventTooLarge); wire = wire.saturating_add(ll + 1); bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge); fields += 1; } }; }
@@ -168,10 +175,7 @@ compact_items! {
                 }
                 let n = write_atomic(out, |out| -> Result<(), SE> {
                     out.reserve(total);
-                    if let Some(text) = ev.comment { if text.is_empty() { out.try_extend_from_slice(b":\n")?; } else { out.try_extend_from_slice(b": ")?; out.try_extend_from_slice(text)?; out.try_push(b'\n')?; } }
-                    if let Some(t) = ev.event { out.try_extend_from_slice(b"event: ")?; out.try_extend_from_slice(t)?; out.try_push(b'\n')?; }
-                    if let Some(id) = ev.id { out.try_extend_from_slice(b"id: ")?; out.try_extend_from_slice(id)?; out.try_push(b'\n')?; }
-                    if ev.retry.is_some() { out.try_extend_from_slice(b"retry: ")?; out.try_extend_from_slice(&rtmp[..rn])?; out.try_push(b'\n')?; }
+                    Self::write_event_headers(ev, &rtmp[..rn], out)?;
                     if ev.data.is_empty() { out.try_extend_from_slice(b"data:\n\n")?; } else { out.try_extend_from_slice(b"data: ")?; out.try_extend_from_slice(ev.data)?; out.try_extend_from_slice(b"\n\n")?; }
                     Ok(())
                 })?;
@@ -179,10 +183,7 @@ compact_items! {
             }
             let n = write_atomic(out, |out| -> Result<(), SE> {
                 out.reserve(base_len.saturating_add(ev.data.len()).saturating_add(24));
-                if let Some(text) = ev.comment { if text.is_empty() { out.try_extend_from_slice(b":\n")?; } else { out.try_extend_from_slice(b": ")?; out.try_extend_from_slice(text)?; out.try_push(b'\n')?; } }
-                if let Some(t) = ev.event { out.try_extend_from_slice(b"event: ")?; out.try_extend_from_slice(t)?; out.try_push(b'\n')?; }
-                if let Some(id) = ev.id { out.try_extend_from_slice(b"id: ")?; out.try_extend_from_slice(id)?; out.try_push(b'\n')?; }
-                if ev.retry.is_some() { out.try_extend_from_slice(b"retry: ")?; out.try_extend_from_slice(&rtmp[..rn])?; out.try_push(b'\n')?; }
+                Self::write_event_headers(ev, &rtmp[..rn], out)?;
                 Self::write_data_raw::<CHECK, _>(base_wire, ev.data, cfg, &mut fields, &mut ev_bytes, &mut wire, out)?;
                 if CHECK && let Some(c) = cfg { wire = wire.saturating_add(1); bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge); }
                 out.try_push(b'\n')?; Ok(())
@@ -197,7 +198,33 @@ compact_items! {
         #[doc = "Writes a `retry: <millis>\\n` line."] #[inline] pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE> { let mut tmp = [0u8; 28]; tmp[..7].copy_from_slice(b"retry: "); let n = write_u64_slice(millis, &mut tmp[7..27]).unwrap_or(0); tmp[7 + n] = b'\n'; out.try_extend_from_slice(&tmp[..8 + n])?; Ok(self.record(8 + n)) } #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."] #[inline] pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> { if text.is_empty() { self.keep_alive(out) } else { self.write_single(b": ", text, out) } }
         #[doc = "Writes a keep-alive ping comment (`:\\n`)."] #[inline] pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { out.try_extend_from_slice(b":\n")?; Ok(self.record(2)) } #[doc = "Writes the blank event-dispatch line (`\\n`)."] #[inline] pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { out.try_push(b'\n')?; Ok(self.record(1)) }
         #[doc = "Atomically encodes a complete structured [`SseEvent`] (optional comment, event, id, retry, multi-line data, and terminating blank line) into `out`."]
-        #[inline] pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> { self.encode_event_inner::<false, _>(ev, None, 0, 0, 0, out) } }
+        #[inline] pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> { self.encode_event_inner::<false, _>(ev, None, 0, 0, 0, out) }
+        #[cfg(feature = "std")] #[doc = "Wraps this encoder around `writer` as a streaming [`SseWriter`]."] #[inline(always)] pub const fn into_writer<W>(self, writer: W) -> SseWriter<W, Self> { SseWriter::new(writer, self) } }
+    #[doc = "Streaming Server-Sent Events encoder interface shared by [`SseEncoder`] and hardened wrappers (such as `SecureSseEncoder`)."]
+    pub trait SseStreamEncoder {
+        #[doc = "Writes a `data:` payload, splitting multi-line input across separate `data:` lines."] fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes an `event: <type>\\n` line."] fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes an `id: <id>\\n` line."] fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes a `retry: <millis>\\n` line."] fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes a `: <text>\\n` comment line."] fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes a keep-alive ping comment (`:\\n`)."] fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes the blank event-dispatch line (`\\n`)."] fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE>;
+        #[doc = "Atomically encodes a complete structured [`SseEvent`] into `out`."] fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE>;
+        #[doc = "Returns total wire bytes written so far."] fn wire_written(&self) -> u64;
+        #[doc = "Resets the encoder for a new stream."] fn reset(&mut self);
+    }
+    impl SseStreamEncoder for SseEncoder {
+        #[inline] fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SE> { SseEncoder::data(self, data, out) }
+        #[inline] fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SE> { SseEncoder::event(self, event_type, out) }
+        #[inline] fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE> { SseEncoder::id(self, id, out) }
+        #[inline] fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE> { SseEncoder::retry(self, millis, out) }
+        #[inline] fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> { SseEncoder::comment(self, text, out) }
+        #[inline] fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { SseEncoder::keep_alive(self, out) }
+        #[inline] fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { SseEncoder::end_event(self, out) }
+        #[inline] fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> { SseEncoder::encode_event(self, ev, out) }
+        #[inline(always)] fn wire_written(&self) -> u64 { SseEncoder::wire_written(self) }
+        #[inline(always)] fn reset(&mut self) { SseEncoder::reset(self) }
+    }
     #[cfg(feature = "alloc")] #[doc = "Owned WHATWG §9.2 Server-Sent Event assembled by [`SseEventDecoder`]."]
     #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
     pub struct OwnedSseEvent { #[doc = "Event type bytes (defaults to `b\"message\"` per WHATWG §9.2)."] pub event: alloc::vec::Vec<u8>, #[doc = "Joined `data:` payload bytes (multi-line `data:` fields joined with `\\n`)."] pub data: alloc::vec::Vec<u8>, #[doc = "Persistent `Last-Event-ID` value active at dispatch time."] pub last_event_id: alloc::vec::Vec<u8>, #[doc = "Optional `retry:` reconnection delay (milliseconds) observed on this event."] pub retry: Option<u64> }
@@ -277,12 +304,28 @@ compact_items! {
         #[inline(always)] fn retry(&self) -> Option<u64> { SseEventDecoder::retry(self) }
         #[inline(always)] fn config(&self) -> SseConfig { SseEventDecoder::config(self) }
     }
-    #[cfg(feature = "std")] #[doc = "Error returned by [`SseReader`]."]
-    #[non_exhaustive] #[derive(Debug)] pub enum SseReadError { #[doc = "Underlying I/O error from the reader."] Io(std::io::Error), #[doc = "SSE framing or DoS-limit error from the decoder."] Sse(SE) }
-    #[cfg(feature = "std")] impl core::fmt::Display for SseReadError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::Io(e) => core::fmt::Display::fmt(e, f), Self::Sse(e) => core::fmt::Display::fmt(e, f) } } }
-    #[cfg(feature = "std")] impl core::error::Error for SseReadError { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::Io(e) => Some(e), Self::Sse(e) => Some(e) } } }
-    #[cfg(feature = "std")] impl From<std::io::Error> for SseReadError { #[inline(always)] fn from(e: std::io::Error) -> Self { Self::Io(e) } }
-    #[cfg(feature = "std")] impl From<SE> for SseReadError { #[inline(always)] fn from(e: SE) -> Self { Self::Sse(e) } }
+    define_io_codec_error!(#[doc = "Error returned by [`SseReader`]."] SseReadError, Sse(SE) => "SSE framing or DoS-limit error from the decoder.");
+    define_io_codec_error!(#[doc = "Error returned by [`SseWriter`]."] SseWriteError, Sse(SE) => "SSE encoding or policy error from the encoder.");
+    #[cfg(feature = "std")] #[doc = "Ergonomic streaming Server-Sent Events writer over any [`std::io::Write`] and [`SseStreamEncoder`]."]
+    #[derive(Debug)] pub struct SseWriter<W, E = SseEncoder> { writer: W, encoder: E }
+    #[cfg(feature = "std")] impl<W, E> SseWriter<W, E> {
+        #[doc = "Wraps `writer` and `encoder` into a streaming SSE writer."] #[inline(always)] pub const fn new(writer: W, encoder: E) -> Self { Self { writer, encoder } }
+        #[doc = "Returns a shared reference to the underlying SSE encoder."] #[inline(always)] pub const fn encoder(&self) -> &E { &self.encoder }
+        #[doc = "Returns a mutable reference to the underlying SSE encoder."] #[inline(always)] pub const fn encoder_mut(&mut self) -> &mut E { &mut self.encoder }
+        #[doc = "Consumes this writer and returns the underlying `W`."] #[inline] pub fn into_inner(self) -> W { self.writer }
+    }
+    #[cfg(feature = "std")] impl<W: std::io::Write, E: SseStreamEncoder> SseWriter<W, E> {
+        #[doc = "Writes a `data:` payload (splitting multi-line input) to the underlying writer."] #[inline] pub fn data(&mut self, data: &[u8]) -> Result<usize, SseWriteError> { crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.data(data, s)) }
+        #[doc = "Writes an `event: <type>\\n` line to the underlying writer."] #[inline] pub fn event(&mut self, event_type: &[u8]) -> Result<usize, SseWriteError> { crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.event(event_type, s)) }
+        #[doc = "Writes an `id: <id>\\n` line to the underlying writer."] #[inline] pub fn id(&mut self, id: &[u8]) -> Result<usize, SseWriteError> { crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.id(id, s)) }
+        #[doc = "Writes a `retry: <millis>\\n` line to the underlying writer."] #[inline] pub fn retry(&mut self, millis: u64) -> Result<usize, SseWriteError> { crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.retry(millis, s)) }
+        #[doc = "Writes a `: <text>\\n` comment line to the underlying writer."] #[inline] pub fn comment(&mut self, text: &[u8]) -> Result<usize, SseWriteError> { crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.comment(text, s)) }
+        #[doc = "Writes a keep-alive ping comment (`:\\n`) to the underlying writer."] #[inline] pub fn keep_alive(&mut self) -> Result<usize, SseWriteError> { crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.keep_alive(s)) }
+        #[doc = "Writes the blank event-dispatch line (`\\n`) to the underlying writer."] #[inline] pub fn end_event(&mut self) -> Result<usize, SseWriteError> { crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.end_event(s)) }
+        #[doc = "Atomically encodes and writes a complete structured [`SseEvent`] to the underlying writer."] #[inline] pub fn encode_event(&mut self, ev: &SseEvent<'_>) -> Result<usize, SseWriteError> { crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.encode_event(ev, s)) }
+        #[doc = "Flushes the underlying writer."] #[inline] pub fn flush(&mut self) -> Result<(), SseWriteError> { self.writer.flush().map_err(SseWriteError::Io) }
+        #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub fn wire_written(&self) -> u64 { self.encoder.wire_written() }
+    }
     #[cfg(feature = "std")] #[doc = "Ergonomic streaming Server-Sent Events reader over any [`std::io::Read`] and [`SseStreamDecoder`]."]
     #[derive(Debug)] pub struct SseReader<R, D = SseEventDecoder, const BUF: usize = 4096> { reader: R, decoder: D, buf: crate::io::SpillBuf<BUF>, eof: bool, done: bool }
     #[cfg(feature = "std")] impl<R, D, const BUF: usize> SseReader<R, D, BUF> {
@@ -306,7 +349,7 @@ compact_items! {
         pub fn next_event(&mut self) -> Result<Option<OwnedSseEvent>, SseReadError> {
             if self.done { return Ok(None); }
             loop {
-                self.buf.maybe_clear_scratch();
+                self.buf.maybe_reset();
                 match self.decoder.step(self.buf.buffered())? {
                     SseEventStep::Event { event, consumed } => { self.buf.advance(consumed, true); return Ok(Some(event)); }
                     SseEventStep::Incomplete { consumed } => {
@@ -320,7 +363,7 @@ compact_items! {
         pub fn next_event_into(&mut self, out: &mut OwnedSseEvent) -> Result<bool, SseReadError> {
             if self.done { return Ok(false); }
             loop {
-                self.buf.maybe_clear_scratch();
+                self.buf.maybe_reset();
                 let (dispatched, consumed) = self.decoder.step_into(self.buf.buffered(), out)?;
                 self.buf.advance(consumed, true);
                 if dispatched { return Ok(true); }

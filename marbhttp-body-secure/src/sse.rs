@@ -11,10 +11,10 @@
 
 #[cfg(feature = "alloc")]
 pub use marbhttp_body::sse::{OwnedSseEvent, SseEventDecoder, SseEventStep, SseStreamDecoder};
-pub use marbhttp_body::sse::{SseConfig, SseError, SseEvent, SseStep};
+pub use marbhttp_body::sse::{SseConfig, SseError, SseEvent, SseStep, SseStreamEncoder};
 use marbhttp_body::sse::{SseDecoder, SseEncoder};
 #[cfg(feature = "std")]
-pub use marbhttp_body::sse::{SseReadError, SseReader};
+pub use marbhttp_body::sse::{SseReadError, SseReader, SseWriteError, SseWriter};
 use marbhttp_header_secure::{bail_if, compact_items, ByteSink};
 
 compact_items! {
@@ -52,38 +52,29 @@ compact_items! {
         #[doc = "Writes a keep-alive ping comment (`:\\n`) enforcing line and stream limits."] pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> { bail_if!(1 > self.config.inner.max_line_bytes, SseError::LineTooLong); self.check_stream(2)?; self.inner.keep_alive(out) }
         #[doc = "Writes the blank event-dispatch line (`\\n`) and resets per-event counters."] pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> { self.check_stream(1)?; let n = self.inner.end_event(out)?; (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0); Ok(n) }
         #[doc = "Atomically encodes a complete structured [`SseEvent`] enforcing all [`SecureSseConfig`] line, field, event, comment, and stream limits."]
-        #[inline] pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> { let n = self.inner.encode_event_checked(ev, &self.config.inner, self.event_fields, self.event_bytes, self.comment_bytes, out)?; (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0); Ok(n) } }
+        #[inline] pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> { let n = self.inner.encode_event_checked(ev, &self.config.inner, self.event_fields, self.event_bytes, self.comment_bytes, out)?; (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0); Ok(n) }
+        #[cfg(feature = "std")] #[doc = "Wraps this encoder around `writer` as a streaming [`SecureSseWriter`]."] #[inline(always)] pub const fn into_writer<W>(self, writer: W) -> SecureSseWriter<W> { SseWriter::new(writer, self) } }
     impl Default for SecureSseEncoder { #[inline(always)] fn default() -> Self { Self::new(SecureSseConfig::new()) } }
+    #[cfg(feature = "alloc")] impl SseStreamDecoder for SecureSseEventDecoder {
+        #[inline] fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SseError> { self.inner.step(buf) }
+        #[inline] fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SseError> { self.inner.step_into(buf, out) }
+        #[inline] fn finish_eof(&mut self) -> Result<(), SseError> { self.inner.finish_eof() }
+        #[inline(always)] fn last_event_id(&self) -> &[u8] { self.inner.last_event_id() }
+        #[inline(always)] fn retry(&self) -> Option<u64> { self.inner.retry() }
+        #[inline(always)] fn config(&self) -> SseConfig { self.inner.config() }
+    }
+    impl SseStreamEncoder for SecureSseEncoder {
+        #[inline] fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SseError> { SecureSseEncoder::data(self, data, out) }
+        #[inline] fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SseError> { SecureSseEncoder::event(self, event_type, out) }
+        #[inline] fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SseError> { SecureSseEncoder::id(self, id, out) }
+        #[inline] fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SseError> { SecureSseEncoder::retry(self, millis, out) }
+        #[inline] fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SseError> { SecureSseEncoder::comment(self, text, out) }
+        #[inline] fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> { SecureSseEncoder::keep_alive(self, out) }
+        #[inline] fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> { SecureSseEncoder::end_event(self, out) }
+        #[inline] fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> { SecureSseEncoder::encode_event(self, ev, out) }
+        #[inline(always)] fn wire_written(&self) -> u64 { self.inner.wire_written() }
+        #[inline] fn reset(&mut self) { SecureSseEncoder::reset(self) }
+    }
+    #[cfg(feature = "std")] #[doc = "Streaming `std::io::Read` SSE reader backed by [`SecureSseEventDecoder`]."] pub type SecureSseReader<R, const BUF: usize = 4096> = SseReader<R, SecureSseEventDecoder, BUF>;
+    #[cfg(feature = "std")] #[doc = "Streaming `std::io::Write` SSE writer backed by [`SecureSseEncoder`]."] pub type SecureSseWriter<W> = SseWriter<W, SecureSseEncoder>;
 }
-
-#[cfg(feature = "alloc")]
-impl SseStreamDecoder for SecureSseEventDecoder {
-    #[inline]
-    fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SseError> {
-        self.inner.step(buf)
-    }
-    #[inline]
-    fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SseError> {
-        self.inner.step_into(buf, out)
-    }
-    #[inline]
-    fn finish_eof(&mut self) -> Result<(), SseError> {
-        self.inner.finish_eof()
-    }
-    #[inline(always)]
-    fn last_event_id(&self) -> &[u8] {
-        self.inner.last_event_id()
-    }
-    #[inline(always)]
-    fn retry(&self) -> Option<u64> {
-        self.inner.retry()
-    }
-    #[inline(always)]
-    fn config(&self) -> SseConfig {
-        self.inner.config()
-    }
-}
-
-/// Streaming `std::io::Read` SSE reader backed by [`SecureSseEventDecoder`].
-#[cfg(feature = "std")]
-pub type SecureSseReader<R, const BUF: usize = 4096> = SseReader<R, SecureSseEventDecoder, BUF>;
