@@ -64,8 +64,11 @@ if grep -qE 'bench_run_(named_payload|codec_suite)\s*\(' "${SCRIPT_DIR}/common/b
 fi
 if ! grep -q 'bench_parse_kv_headers' "${SCRIPT_DIR}/common/bench_common.h" || \
    ! grep -q 'bench_unpack_varied' "${SCRIPT_DIR}/common/bench_common.h" || \
-   ! grep -q 'bench_run_timing_varied' "${SCRIPT_DIR}/common/bench_common.h"; then
-    fail "bench_common.h must provide bench_parse_kv_headers, bench_unpack_varied, and bench_run_timing_varied helpers"
+   ! grep -q 'bench_run_timing_varied' "${SCRIPT_DIR}/common/bench_common.h" || \
+   ! grep -q 'bench_run_varied_payload' "${SCRIPT_DIR}/common/bench_common.h" || \
+   ! grep -q 'bench_run_varied_codec_loaded' "${SCRIPT_DIR}/common/bench_common.h" || \
+   ! grep -q 'bench_emit_skipped_varied' "${SCRIPT_DIR}/common/bench_common.h"; then
+    fail "bench_common.h must provide bench_parse_kv_headers and shared varied batch helpers"
 fi
 pass "bench_common.h removes dead wrappers and provides bench_parse_kv_headers + varied batch helpers"
 
@@ -187,14 +190,17 @@ fi
 if ! grep -q 'h3_frame_header_decode' "${SCRIPT_DIR}/nghttp3/bench.c"; then
     fail "nghttp3/bench.c must benchmark stateless h3_frame_header_decode"
 fi
-if ! grep -q 'h2o_http3_read_frame' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q '"h3-validate"' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q 'h2o_qpack_flatten_request' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
-    fail "h2o-h3/bench.c must use upstream h2o_http3_read_frame, restrict h2o_qpack_parse_request to h3-validate, and benchmark h3-encode via h2o_qpack_flatten_request"
+if grep -q 'next_stream_id >= 1024' "${SCRIPT_DIR}/nghttp3/bench.c"; then
+    fail "nghttp3/bench.c must not destroy and recreate nghttp3_conn every 256 iterations inside timed loops"
 fi
-if ! grep -q 'free(ctx->enc_buf\.entries)' "${SCRIPT_DIR}/h2o-h3/bench.c" && ! grep -q 'free(enc_buf\.entries)' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
-    fail "h2o-h3/bench.c must free enc_buf.entries to avoid per-iteration leaks"
+if ! grep -q 'h2o_http3_read_frame' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q '"h3-validate"' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
+    fail "h2o-h3/bench.c must use upstream h2o_http3_read_frame and restrict h2o_qpack_parse_request to h3-validate"
 fi
-if ! grep -q 'frame\.payload\[0\] != 0' "${SCRIPT_DIR}/h2o-h3/bench.c" || grep -q '(void)h2o_qpack_encoder_handle_input' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
-    fail "h2o-h3/bench.c must guard SectionAck on non-zero RIC and check h2o_qpack_encoder_handle_input return code"
+if grep -q 'h2o_qpack_flatten_request' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q 'framed_request_only' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
+    fail "h2o-h3/bench.c must exclude framed h2o_qpack_flatten_request() from raw h3-encode rows"
+fi
+if grep -A 4 'encode_hdrs_once(' "${SCRIPT_DIR}/ls-qpack/bench.c" | grep -q 'ensure_lsqpack_enc'; then
+    fail "ls-qpack/bench.c must initialize encoder before timing rather than calling ensure_lsqpack_enc inside encode_hdrs_once"
 fi
 if ! grep -q '(end - p) < need' "${SCRIPT_DIR}/ngtcp2/bench.c"; then
     fail "ngtcp2/bench.c must bounds-check varint width before calling ngtcp2_get_varint"

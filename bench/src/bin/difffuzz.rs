@@ -2,7 +2,7 @@ use bench::items;
 
 items! {
     use std::process::ExitCode;
-    use bench::{die_arg, diff_oracle::{apply_byte_mutation, log_capped, parse_iters_cli as parse_iters, run_http_message_oracle, unpack_seeds, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_header_map_invariants, verify_range_parity, verify_static_protocol_invariants, verify_uri_invariants, HttpMessageOracle, HttpOracleFailure, RequestOracle, ResponseOracle, Rng, SEED_BODY, SEED_CHUNKED, SEED_COND, SEED_H2, SEED_H3, SEED_HMAP, SEED_HTTP1_REQ, SEED_HTTP1_RESP, SEED_RANGE, SEED_URI}, DiffReport};
+    use bench::{die_arg, diff_oracle::{apply_byte_mutation, log_capped, parse_iters_cli as parse_iters, run_http_message_oracle, seed_corpus, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_header_map_invariants, verify_range_parity, verify_static_protocol_invariants, verify_uri_invariants, HttpMessageOracle, HttpOracleFailure, RequestOracle, ResponseOracle, Rng, SEED_BODY, SEED_H2, SEED_H3, SEED_HMAP}, DiffReport};
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct DiffFuzzReport { totals: [usize; 10], agrees: [usize; 10], fails: [usize; 14] }
     impl DiffReport for DiffFuzzReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
 
@@ -108,11 +108,11 @@ items! {
         }
     }
     fn run_difffuzz(req_n: usize, resp_n: usize, chk_n: usize, extra_n: usize, stride: usize) -> DiffFuzzReport {
-        let (req, resp, chk, rng_s, cond_s, uri_s) = (unpack_seeds(SEED_HTTP1_REQ), unpack_seeds(SEED_HTTP1_RESP), unpack_seeds(SEED_CHUNKED), unpack_seeds(SEED_RANGE), unpack_seeds(SEED_COND), unpack_seeds(SEED_URI));
+        let sc = seed_corpus();
         let (mut rng, mut r) = (Rng(0x9E37_79B9_7F4A_7C15), DiffFuzzReport::default());
         if let Err(e) = verify_static_protocol_invariants() { log_capped(&mut r.fails[9], &mut 0, 1, || format!("STATIC-PROTO {e}")); }
-        run_http::<RequestOracle>(&mut rng, req_n, stride, &req, &mut r); run_http::<ResponseOracle>(&mut rng, resp_n, stride, &resp, &mut r);
-        for (n, meta, seeds, f) in [(chk_n, (2, 2, 4, "CHUNKED-DIFF"), &chk[..], verify_chunked_parity as fn(&[u8]) -> Result<(), String>), (extra_n, (3, 3, 7, "RANGE-DIFF"), &rng_s[..], verify_range_parity), (extra_n, (4, 4, 8, "H2-INV-DIFF"), SEED_H2, verify_h2_invariants), (extra_n, (6, 5, 9, "H3-INV-DIFF"), SEED_H3, verify_h3_invariants), (extra_n, (7, 6, 10, "BODY-FRAME-DIFF"), SEED_BODY, verify_body_framing_parity), (extra_n, (5, 7, 11, "COND-INV-DIFF"), &cond_s[..], verify_cond_invariants), (extra_n, (8, 8, 12, "URI-INV-DIFF"), &uri_s[..], verify_uri_invariants), (extra_n, (0, 9, 13, "HMAP-INV-DIFF"), SEED_HMAP, verify_header_map_invariants)] { run_oracle_loop(&mut rng, n, meta, seeds, f, &mut r); }
+        run_http::<RequestOracle>(&mut rng, req_n, stride, &sc.http1_req, &mut r); run_http::<ResponseOracle>(&mut rng, resp_n, stride, &sc.http1_resp, &mut r);
+        for (n, meta, seeds, f) in [(chk_n, (2, 2, 4, "CHUNKED-DIFF"), &sc.chunked[..], verify_chunked_parity as fn(&[u8]) -> Result<(), String>), (extra_n, (3, 3, 7, "RANGE-DIFF"), &sc.range[..], verify_range_parity), (extra_n, (4, 4, 8, "H2-INV-DIFF"), SEED_H2, verify_h2_invariants), (extra_n, (6, 5, 9, "H3-INV-DIFF"), SEED_H3, verify_h3_invariants), (extra_n, (7, 6, 10, "BODY-FRAME-DIFF"), SEED_BODY, verify_body_framing_parity), (extra_n, (5, 7, 11, "COND-INV-DIFF"), &sc.cond[..], verify_cond_invariants), (extra_n, (8, 8, 12, "URI-INV-DIFF"), &sc.uri[..], verify_uri_invariants), (extra_n, (0, 9, 13, "HMAP-INV-DIFF"), SEED_HMAP, verify_header_map_invariants)] { run_oracle_loop(&mut rng, n, meta, seeds, f, &mut r); }
         r
     }
     fn main() -> ExitCode {
