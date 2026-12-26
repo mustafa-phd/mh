@@ -108,12 +108,26 @@ compact_items! {
         pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>,
         pub(crate) custom_settings: Vec<H3Setting>,
         pub(crate) unknown_peer_settings: Vec<H3Setting>,
+        hash_seed: u64,
     }
     impl ExtConnState {
+        #[cold] #[inline(never)] pub(crate) fn with_seed(seed: u64) -> Self {
+            Self {
+                zero_rtt_peer_settings: None, peer_max_push_id: None, local_max_push_id: None, max_received_push_id_plus1: 0,
+                promised_pushes: BoundedIdSet::with_seed(seed), cancelled_pushes: BoundedIdSet::with_seed(seed), opened_push_ids: BoundedIdSet::with_seed(seed),
+                push_streams: IntMap::with_seed(seed), push_id_to_stream: IntMap::with_seed(seed), cancelled_push_stream: None, blocked_push_meta: IntMap::with_seed(seed),
+                push_priorities: PriorityTable::with_seed(seed), push_methods: MethodTable::with_seed(seed),
+                wt_sessions: IntSet::with_seed(seed), wt_pending_client_sessions: IntSet::with_seed(seed), wt_pending_server_sessions: IntSet::with_seed(seed),
+                ext_connect_pending: IntSet::with_seed(seed), wt_draining_sessions: IntSet::with_seed(seed), wt_closed_sessions: BoundedIdSet::with_seed(seed),
+                wt_flow_control: IntMap::with_seed(seed), capsule_readers: IntMap::with_seed(seed), capsule_buffered_bytes: 0,
+                wt_uni_streams: IntMap::with_seed(seed), wt_out_uni_streams: IntMap::with_seed(seed), wt_bidi_streams: IntMap::with_seed(seed),
+                wt_session_children: IntMap::with_seed(seed), wt_aborted_children: Vec::new(), custom_settings: Vec::new(), unknown_peer_settings: Vec::new(), hash_seed: seed,
+            }
+        }
         #[inline] pub(crate) fn insert_capsule_reader(&mut self, stream_id: u64, reader: CapsuleReader) { self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_add(reader.buffered_len()); if let Some(prev) = self.capsule_readers.insert(stream_id, reader) { self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(prev.buffered_len()); } }
         #[inline] pub(crate) fn take_capsule_reader(&mut self, stream_id: u64) -> Option<CapsuleReader> { let r = self.capsule_readers.remove(stream_id)?; self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(r.buffered_len()); Some(r) }
         #[inline] pub(crate) fn remove_capsule_reader(&mut self, stream_id: u64) { let _ = self.take_capsule_reader(stream_id); }
-        #[inline] pub(crate) fn add_wt_child(&mut self, session_id: u64, child_id: u64) { self.wt_session_children.get_or_insert_with(session_id, IntMap::new).insert(child_id, ()); }
+        #[inline] pub(crate) fn add_wt_child(&mut self, session_id: u64, child_id: u64) { let seed = self.hash_seed; self.wt_session_children.get_or_insert_with(session_id, || IntMap::with_seed(seed)).insert(child_id, ()); }
         #[inline] pub(crate) fn remove_wt_child(&mut self, session_id: u64, child_id: u64) {
             if let Some(children) = self.wt_session_children.get_mut(session_id) {
                 children.remove(child_id);
@@ -171,7 +185,10 @@ compact_items! {
 
     #[derive(Clone, Copy, Debug)] struct InactiveEntry<T> { val: T, in_inactive: bool, link: IntrusiveLink<u64> }
     #[derive(Clone, Debug)] pub(crate) struct InactiveLruTable<T> { entries: IntMap<InactiveEntry<T>>, inactive: IntrusiveList<u64> }
-    impl<T> Default for InactiveLruTable<T> { #[inline] fn default() -> Self { Self { entries: IntMap::new(), inactive: IntrusiveList::EMPTY } } }
+    impl<T> Default for InactiveLruTable<T> { #[inline] fn default() -> Self { Self::with_seed(0) } }
+    impl<T> InactiveLruTable<T> {
+        #[inline] pub(crate) const fn with_seed(seed: u64) -> Self { Self { entries: IntMap::with_seed(seed), inactive: IntrusiveList::EMPTY } }
+    }
     impl<T: Copy> InactiveLruTable<T> {
         #[inline] fn link_mut(m: &mut IntMap<InactiveEntry<T>>, k: u64) -> Option<&mut IntrusiveLink<u64>> { m.get_mut(k).map(|e| &mut e.link) }
         #[inline] pub(crate) fn is_empty(&self) -> bool { self.entries.is_empty() }
@@ -200,6 +217,12 @@ compact_items! {
         request_methods: MethodTable,
     }
 
+    impl SlowStreamMaps {
+        #[cold] #[inline(never)] fn with_seed(seed: u64) -> Self {
+            Self { streams: IntMap::with_seed(seed), blocked_meta: IntMap::with_seed(seed), priorities: PriorityTable::with_seed(seed), request_methods: MethodTable::with_seed(seed) }
+        }
+    }
+
     #[repr(C)] #[derive(Clone, Debug)] pub(crate) struct StreamRegistry {
         active_mask: u32,
         slow_flags: u8,
@@ -207,15 +230,16 @@ compact_items! {
         fast_states: [RequestStreamState; FAST_STREAMS],
         slow: Option<Box<SlowStreamMaps>>,
         blocked_unstarted: usize,
+        hash_seed: u64,
     }
     impl Default for StreamRegistry {
-        #[inline] fn default() -> Self {
-            Self { active_mask: 0, slow_flags: 0, fast_ids: [0; FAST_STREAMS], fast_states: [EMPTY_REQ_STATE; FAST_STREAMS], slow: None, blocked_unstarted: 0 }
-        }
+        #[inline] fn default() -> Self { Self::with_seed(0) }
     }
     impl StreamRegistry {
-        #[inline] pub(crate) fn new() -> Self { Self::default() }
-        #[cold] #[inline(never)] fn alloc_slow(&mut self) -> &mut SlowStreamMaps { self.slow.insert(Box::new(SlowStreamMaps::default())) }
+        #[inline] pub(crate) fn with_seed(seed: u64) -> Self {
+            Self { active_mask: 0, slow_flags: 0, fast_ids: [0; FAST_STREAMS], fast_states: [EMPTY_REQ_STATE; FAST_STREAMS], slow: None, blocked_unstarted: 0, hash_seed: seed }
+        }
+        #[cold] #[inline(never)] fn alloc_slow(&mut self) -> &mut SlowStreamMaps { let seed = self.hash_seed; self.slow.insert(Box::new(SlowStreamMaps::with_seed(seed))) }
         #[inline(always)] fn slow_mut(&mut self) -> &mut SlowStreamMaps { match self.slow { Some(ref mut s) => s, None => self.alloc_slow() } }
         #[inline(always)] pub(crate) fn active_count(&self) -> usize {
             let fast = self.active_mask.count_ones() as usize;

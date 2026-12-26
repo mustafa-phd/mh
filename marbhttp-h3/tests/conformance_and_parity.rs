@@ -596,3 +596,90 @@ fn error_code_variants_and_webtransport_error_mapping() {
     assert_eq!(h3_error_to_wt(H3ErrorCode::Unknown(WT_ERROR_FIRST - 1)), None);
     assert_eq!(h3_error_to_wt(H3ErrorCode::Unknown(WT_ERROR_LAST + 1)), None);
 }
+
+#[test]
+fn h3_with_seed_propagation_aliases_reexports_and_trailers_allowlist() {
+    use marbhttp_h3::{is_forbidden_trailer_name, qpack::QpackDecodeStatus, validate_h3_trailers_allowlist, H3Capsule, H3CapsuleReader, H3TransportDriver, HeaderMap, RequestHead, ResponseHead, SecureConfig};
+
+    // 1. Root re-exports & dual-stack H3Capsule / H3CapsuleReader aliases
+    assert!(is_forbidden_trailer_name(b"content-length"));
+    assert!(!is_forbidden_trailer_name(b"x-checksum"));
+    let mut hm = HeaderMap::with_seed(0x4242);
+    hm.insert(b"x-test", b"ok").unwrap();
+    let mut req = RequestHead::new(b"GET", b"/").unwrap();
+    req.headers_mut().insert(b"x-test", b"ok").unwrap();
+    let mut resp = ResponseHead::new(200).unwrap();
+    resp.headers_mut().insert(b"x-test", b"ok").unwrap();
+
+    let cap: H3Capsule<'_> = H3Capsule::Datagram { payload: b"h3-cap" };
+    let mut cwire = Vec::new();
+    encode_capsule(&cap, &mut cwire).unwrap();
+    let mut cr = H3CapsuleReader::new(64);
+    let mut got_caps = Vec::new();
+    cr.feed(&cwire, |c| got_caps.push(c.payload().to_vec())).unwrap();
+    assert_eq!(got_caps, vec![b"h3-cap".to_vec()]);
+
+    // 2. validate_h3_trailers_allowlist parity with validate_h2_trailers_allowlist
+    let mut enc = QpackEncoder::with_seed(0, true, 0x1010);
+    let mut dec = QpackDecoder::with_seed(0, 0, 0x2020);
+    let mut sc = QpackScratch::new();
+    let mut fs = Vec::new();
+    enc.encode_field_section(&[(b"x-checksum", b"sha256=abc"), (b"grpc-status", b"0")], &mut fs, None);
+    assert_eq!(dec.decode_field_section(&fs, &mut sc, 4096).unwrap(), 0);
+    validate_h3_trailers_allowlist(&sc, &SecureConfig::default(), &[b"X-Checksum", b"grpc-status"]).unwrap();
+    assert_eq!(validate_h3_trailers_allowlist(&sc, &SecureConfig::default(), &[b"x-checksum"]), Err(H3Error::ForbiddenHeader));
+    fs.clear();
+    enc.encode_field_section(&[(b"content-length", b"0")], &mut fs, None);
+    assert_eq!(dec.decode_field_section(&fs, &mut sc, 4096).unwrap(), 0);
+    assert_eq!(validate_h3_trailers_allowlist(&sc, &SecureConfig::default(), &[b"content-length"]), Err(H3Error::ForbiddenHeader));
+
+    // 3. Seeded H3Connection + H3TransportDriver + remote_wt_* aliases + lazy table propagation (>32 streams, blocked QPACK, WT)
+    let scfg = H3Config::new()
+        .with_enable_connect_protocol(true)
+        .with_wt_enabled(true)
+        .with_wt_max_sessions(4)
+        .with_wt_initial_max_data(1024)
+        .with_wt_initial_max_streams_uni(3)
+        .with_wt_initial_max_streams_bidi(5)
+        .with_qpack_max_table_capacity(4096)
+        .with_qpack_blocked_streams(8);
+    let ccfg = H3Config::new().with_enable_connect_protocol(true).with_wt_enabled(true).with_wt_max_sessions(2).with_wt_initial_max_data(512).with_wt_initial_max_streams_uni(2).with_wt_initial_max_streams_bidi(2);
+    let mut sdrv = H3TransportDriver::with_seed(H3Connection::with_seed_established(scfg, 0xAAAA_BBBB), 0xAAAA_BBBB);
+    let mut cdrv = H3TransportDriver::with_seed(H3Connection::new_client_with_seed_established(ccfg, 0xCCCC_DDDD), 0xCCCC_DDDD);
+    let (mut str_tr, mut ctr) = (common::MockTransport::default(), common::MockTransport::default());
+
+    sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
+    let ctrl_bytes: Vec<u8> = str_tr.uni.iter().filter(|(s, _)| *s == 3).flat_map(|(_, b)| b.iter().copied()).collect();
+    cdrv.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 3, data: &ctrl_bytes, fin: false }, |_, _| {}).unwrap();
+    let cconn = cdrv.connection();
+    assert_eq!((cconn.remote_wt_max_sessions(), cconn.peer_wt_max_sessions()), (4, 4));
+    assert_eq!((cconn.remote_wt_initial_max_data(), cconn.peer_wt_initial_max_data()), (1024, 1024));
+    assert_eq!((cconn.remote_wt_initial_max_streams_uni(), cconn.peer_wt_initial_max_streams_uni()), (3, 3));
+    assert_eq!((cconn.remote_wt_initial_max_streams_bidi(), cconn.peer_wt_initial_max_streams_bidi()), (5, 5));
+
+    // Exercise >32 concurrent streams to force seeded SlowStreamMaps allocation in StreamRegistry
+    let req_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"seed.test"), (b":path", b"/item"), (b"content-length", b"1")];
+    for i in 0..36u64 {
+        let sid = i * 4;
+        cdrv.send_request(&mut ctr, sid, req_hdrs, None, false).unwrap();
+        let (bytes, fin) = common::bidi_stream(&ctr.bidi, sid);
+        sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: sid, data: &bytes, fin }, |_, _| {}).unwrap();
+    }
+    assert_eq!(sdrv.connection().active_stream_count(), 36);
+
+    // Exercise seeded QpackEncoder::with_seed + QpackDecoder::with_seed blocked stream wakeup
+    let mut dyn_enc = QpackEncoder::with_seed(4096, true, 0x9999);
+    let mut dyn_dec = QpackDecoder::with_seed(4096, 4, 0x8888);
+    let (mut fs_blk, mut enc_inst) = (Vec::new(), Vec::new());
+    dyn_enc.encode_field_section_for_stream(0, &[(b"x-seeded-key", b"seeded-value")], &mut fs_blk, Some(&mut enc_inst));
+    if !enc_inst.is_empty() {
+        let st = dyn_dec.decode_field_section_or_block(0, &fs_blk, &mut sc, 4096).unwrap();
+        assert!(matches!(st, QpackDecodeStatus::Blocked { .. }));
+        assert!(dyn_dec.is_stream_blocked(0));
+        dyn_dec.feed_encoder_stream(&enc_inst).unwrap();
+        assert!(dyn_dec.has_unblocked());
+        let (sid, _ric) = dyn_dec.pop_unblocked(&mut sc).unwrap().unwrap();
+        assert_eq!(sid, 0);
+        assert_eq!(sc.iter().collect::<Vec<_>>(), vec![(b"x-seeded-key".as_slice(), b"seeded-value".as_slice())]);
+    }
+}

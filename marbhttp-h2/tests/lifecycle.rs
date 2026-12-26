@@ -234,3 +234,24 @@ fn idle_refresh_monotonic_clock_ping_strike_reset_and_shutdown_rollback() {
     assert_eq!(sd_srv.begin_graceful_shutdown(*b"rollbk01", &mut out), Ok(34));
     assert_eq!(sd_srv.local_goaway_last_stream_id(), Some(0x7FFF_FFFF));
 }
+
+#[test]
+fn deterministic_connection_age_jitter_with_seed() {
+    let cfg = H2Config::new().with_max_connection_age_us(10_000_000).with_max_connection_age_jitter_pct(25);
+    let mut s1 = H2Connection::with_seed(cfg, 0xCAFE_BABE_1234_5678);
+    let mut s2 = H2Connection::with_seed(cfg, 0xCAFE_BABE_1234_5678);
+    s1.record_activity(1_000_000);
+    s2.record_activity(1_000_000);
+    let t1 = s1.next_timeout_us().unwrap();
+    let t2 = s2.next_timeout_us().unwrap();
+    assert_eq!(t1, t2, "identical explicit seeds must produce deterministic connection-age jitter");
+    assert!((8_500_000..=13_500_000).contains(&t1), "jittered deadline {t1} out of +/-25% bounds");
+
+    let mut distinct = std::collections::BTreeSet::new();
+    for seed in [1u64, 2, 3, 4, 5, 0xDEAD_BEEF, 0xCAFE_BABE_1234_5678] {
+        let mut s = H2Connection::with_seed(cfg, seed);
+        s.record_activity(1_000_000);
+        distinct.insert(s.next_timeout_us().unwrap());
+    }
+    assert!(distinct.len() >= 4, "distinct explicit seeds should spread connection-age jitter");
+}

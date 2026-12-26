@@ -197,4 +197,5 @@ pub_aliases! {
     "Alias for [`FrameType`] matching `marbhttp-h3::H3FrameType`." => H2FrameType = FrameType; "Alias for [`StreamPriority`] matching `marbhttp-h3::H3Priority`." => H2Priority = StreamPriority;
     "Alias for [`Setting`] matching `marbhttp-h3::H3Setting`." => H2Setting = Setting; "Alias for [`SettingId`] matching `marbhttp-h3::H3SettingId`." => H2SettingId = SettingId;
     "Alias for [`SettingsIter`] matching `marbhttp-h3::H3SettingsIter`." => H2SettingsIter<'a> = SettingsIter<'a>; "Alias for [`OriginIter`] matching `marbhttp-h3::H3OriginIter`." => H2OriginIter<'a> = OriginIter<'a>;
+    "Alias for [`Capsule`] matching `marbhttp-h3::H3Capsule`." => H2Capsule<'a> = Capsule<'a>; "Alias for [`CapsuleReader`] matching `marbhttp-h3::H3CapsuleReader`." => H2CapsuleReader = CapsuleReader;
 }
