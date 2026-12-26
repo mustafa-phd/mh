@@ -598,18 +598,87 @@ impl OutStreamQueue {
     }
 }
 
-doc_enum! {
-    /// Stream- and connection-level transport event delivered from a QUIC implementation into [`H3TransportDriver`].
-    #[non_exhaustive] #[derive(Clone, Debug, PartialEq, Eq)] pub enum TransportEvent<'a> {
-        "Bytes received on a peer-initiated unidirectional stream (`stream_id % 4 == 2` for server, `3` for client)." => UniStreamData { "QUIC unidirectional stream ID." => stream_id: u64, "Payload bytes read from the QUIC stream." => data: &'a [u8], "Whether the stream reached `FIN`." => fin: bool }; "Peer-initiated unidirectional stream was closed or reset." => UniStreamClosed { "QUIC unidirectional stream ID." => stream_id: u64 };
-        "Peer reset a peer-initiated unidirectional stream with an HTTP/3 error code (`RESET_STREAM`)." => UniStreamReset { "QUIC unidirectional stream ID." => stream_id: u64, "HTTP/3 error code reported by peer." => error_code: H3ErrorCode };
-        "Peer sent `STOP_SENDING` on a locally initiated unidirectional stream with an HTTP/3 error code." => UniStreamStopped { "QUIC unidirectional stream ID." => stream_id: u64, "HTTP/3 error code reported by peer." => error_code: H3ErrorCode };
-        "Bytes received on a client-initiated bidirectional stream (`stream_id % 4 == 0`)." => BidiStreamData { "QUIC bidirectional stream ID." => stream_id: u64, "Payload bytes read from the QUIC stream." => data: &'a [u8], "Whether the stream reached `FIN`." => fin: bool }; "Peer reset a bidirectional stream with an HTTP/3 error code." => BidiStreamReset { "QUIC bidirectional stream ID." => stream_id: u64, "HTTP/3 error code reported by peer." => error_code: H3ErrorCode }; "Peer sent `STOP_SENDING` on a bidirectional stream, aborting only our outbound half while keeping the readable half open." => BidiStreamStopSending { "QUIC bidirectional stream ID." => stream_id: u64, "HTTP/3 error code reported by peer." => error_code: H3ErrorCode };
-        "Incoming RFC 9297 HTTP/3 Datagram payload from a QUIC `DATAGRAM` frame." => Datagram { "Raw HTTP/3 datagram bytes (quarter stream ID + payload)." => data: &'a [u8] }; "TLS 1.3 ALPN negotiated during the QUIC handshake." => HandshakeAlpn { "Negotiated ALPN token (must be `b\"h3\"`)." => alpn: &'a [u8] };
-        "QUIC TLS 1.3 handshake confirmed (transitions lifecycle to `1-RTT`)." => HandshakeConfirmed; "Peer IP address validated (lifts RFC 9000 §8.1 3x anti-amplification limit)." => AddressValidated;
-        "Incoming QUIC `0-RTT` early-data packet header." => ZeroRttPacket { "Parsed QUIC `0-RTT` Long Header." => header: QuicPacketHeader<'a> }; "Incoming QUIC `CONNECTION_CLOSE` frame." => ConnectionClose { "Parsed transport or application close frame." => frame: ConnectionCloseFrame<'a> };
-        "Verified QUIC Stateless Reset received from peer." => StatelessReset;
-    }
+/// Stream- and connection-level transport event delivered from a QUIC implementation into [`H3TransportDriver`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportEvent<'a> {
+    #[doc = "Bytes received on a peer-initiated unidirectional stream (`stream_id % 4 == 2` for server, `3` for client)."]
+    UniStreamData {
+        #[doc = "QUIC unidirectional stream ID."]
+        stream_id: u64,
+        #[doc = "Payload bytes read from the QUIC stream."]
+        data: &'a [u8],
+        #[doc = "Whether the stream reached `FIN`."]
+        fin: bool,
+    },
+    #[doc = "Peer-initiated unidirectional stream was closed or reset."]
+    UniStreamClosed {
+        #[doc = "QUIC unidirectional stream ID."]
+        stream_id: u64,
+    },
+    #[doc = "Peer reset a peer-initiated unidirectional stream with an HTTP/3 error code (`RESET_STREAM`)."]
+    UniStreamReset {
+        #[doc = "QUIC unidirectional stream ID."]
+        stream_id: u64,
+        #[doc = "HTTP/3 error code reported by peer."]
+        error_code: H3ErrorCode,
+    },
+    #[doc = "Peer sent `STOP_SENDING` on a locally initiated unidirectional stream with an HTTP/3 error code."]
+    UniStreamStopped {
+        #[doc = "QUIC unidirectional stream ID."]
+        stream_id: u64,
+        #[doc = "HTTP/3 error code reported by peer."]
+        error_code: H3ErrorCode,
+    },
+    #[doc = "Bytes received on a client-initiated bidirectional stream (`stream_id % 4 == 0`)."]
+    BidiStreamData {
+        #[doc = "QUIC bidirectional stream ID."]
+        stream_id: u64,
+        #[doc = "Payload bytes read from the QUIC stream."]
+        data: &'a [u8],
+        #[doc = "Whether the stream reached `FIN`."]
+        fin: bool,
+    },
+    #[doc = "Peer reset a bidirectional stream with an HTTP/3 error code."]
+    BidiStreamReset {
+        #[doc = "QUIC bidirectional stream ID."]
+        stream_id: u64,
+        #[doc = "HTTP/3 error code reported by peer."]
+        error_code: H3ErrorCode,
+    },
+    #[doc = "Peer sent `STOP_SENDING` on a bidirectional stream, aborting only our outbound half while keeping the readable half open."]
+    BidiStreamStopSending {
+        #[doc = "QUIC bidirectional stream ID."]
+        stream_id: u64,
+        #[doc = "HTTP/3 error code reported by peer."]
+        error_code: H3ErrorCode,
+    },
+    #[doc = "Incoming RFC 9297 HTTP/3 Datagram payload from a QUIC `DATAGRAM` frame."]
+    Datagram {
+        #[doc = "Raw HTTP/3 datagram bytes (quarter stream ID + payload)."]
+        data: &'a [u8],
+    },
+    #[doc = "TLS 1.3 ALPN negotiated during the QUIC handshake."]
+    HandshakeAlpn {
+        #[doc = "Negotiated ALPN token (must be `b\"h3\"`)."]
+        alpn: &'a [u8],
+    },
+    #[doc = "QUIC TLS 1.3 handshake confirmed (transitions lifecycle to `1-RTT`)."]
+    HandshakeConfirmed,
+    #[doc = "Peer IP address validated (lifts RFC 9000 §8.1 3x anti-amplification limit)."]
+    AddressValidated,
+    #[doc = "Incoming QUIC `0-RTT` early-data packet header."]
+    ZeroRttPacket {
+        #[doc = "Parsed QUIC `0-RTT` Long Header."]
+        header: QuicPacketHeader<'a>,
+    },
+    #[doc = "Incoming QUIC `CONNECTION_CLOSE` frame."]
+    ConnectionClose {
+        #[doc = "Parsed transport or application close frame."]
+        frame: ConnectionCloseFrame<'a>,
+    },
+    #[doc = "Verified QUIC Stateless Reset received from peer."]
+    StatelessReset,
 }
 macro_rules! define_send_hdr_methods {
     ($($doc:literal => $fn_name:ident($(@push $is_push:expr,)? $(@role $role:ident,)? $(@merge_prio $merge:expr,)? $(@prio $prio:ident,)? $($arg:ident: $ty:ty),+) => ($body_expr:expr, $fin_expr:expr, $is_trl:expr, $enc_m:ident, $hdr_arg:ident);)*) => {
@@ -805,8 +874,47 @@ impl H3TransportDriver {
             hash_seed: seed,
         }
     }
-    pub_getters! { "Returns a shared reference to the underlying [`H3Connection`]." => pub const fn connection(&self) -> &H3Connection { &self.conn }; "Returns the configured local Control stream ID, if set." => pub const fn local_control_stream_id(&self) -> Option<u64> { self.local_control_stream_id }; "Returns the configured local QPACK encoder stream ID, if set." => pub const fn local_qpack_encoder_stream_id(&self) -> Option<u64> { self.local_qpack_encoder_stream_id }; "Returns the configured local QPACK decoder stream ID, if set." => pub const fn local_qpack_decoder_stream_id(&self) -> Option<u64> { self.local_qpack_decoder_stream_id }; }
-    pub_getters! { "Returns the aggregate bytes currently buffered across all inbound and outbound bidirectional streams, partial HTTP/3 capsules, and queued outbound push / WebTransport unidirectional streams." => pub fn buffered_stream_bytes(&self) -> usize { self.bidi_in.total_bytes().saturating_add(self.bidi_out.total_bytes()).saturating_add(self.conn.capsule_buffered_bytes()).saturating_add(self.ext.as_deref().map_or(0, |e| e.out_uni.total_bytes().saturating_add(e.in_push_bytes))) }; "Returns the number of currently tracked non-critical/pending unidirectional streams." => pub fn tracked_uni_stream_count(&self) -> usize { self.ext.as_deref().map_or(0, |e| e.unknown_uni_streams.len() + e.pending_uni_types.len() + e.pending_push_ids.len() + e.push_bufs.len() + e.pending_wt_uni.len()) }; "Returns `true` if any outbound control, QPACK, bidirectional, push, or WebTransport stream bytes are queued awaiting QUIC flow control." => pub fn has_pending_writes(&self) -> bool { (self.local_qpack_decoder_stream_id.is_some() && self.conn.has_decoder_stream_bytes()) || !self.bidi_out.is_empty() || self.ext.as_deref().is_some_and(|e| !e.pending_control_out.is_empty() || !e.out_uni.is_empty() || !e.pending_encoder_out.is_empty() || !e.tx_enc_buf.is_empty() || !e.pending_decoder_out.is_empty()) }; }
+    #[doc = "Returns a shared reference to the underlying [`H3Connection`]."]
+    #[inline]
+    pub const fn connection(&self) -> &H3Connection {
+        &self.conn
+    }
+    #[doc = "Returns the configured local Control stream ID, if set."]
+    #[inline]
+    pub const fn local_control_stream_id(&self) -> Option<u64> {
+        self.local_control_stream_id
+    }
+    #[doc = "Returns the configured local QPACK encoder stream ID, if set."]
+    #[inline]
+    pub const fn local_qpack_encoder_stream_id(&self) -> Option<u64> {
+        self.local_qpack_encoder_stream_id
+    }
+    #[doc = "Returns the configured local QPACK decoder stream ID, if set."]
+    #[inline]
+    pub const fn local_qpack_decoder_stream_id(&self) -> Option<u64> {
+        self.local_qpack_decoder_stream_id
+    }
+    #[doc = "Returns the aggregate bytes currently buffered across all inbound and outbound bidirectional streams, partial HTTP/3 capsules, and queued outbound push / WebTransport unidirectional streams."]
+    #[inline]
+    pub fn buffered_stream_bytes(&self) -> usize {
+        self.bidi_in
+            .total_bytes()
+            .saturating_add(self.bidi_out.total_bytes())
+            .saturating_add(self.conn.capsule_buffered_bytes())
+            .saturating_add(self.ext.as_deref().map_or(0, |e| e.out_uni.total_bytes().saturating_add(e.in_push_bytes)))
+    }
+    #[doc = "Returns the number of currently tracked non-critical/pending unidirectional streams."]
+    #[inline]
+    pub fn tracked_uni_stream_count(&self) -> usize {
+        self.ext.as_deref().map_or(0, |e| e.unknown_uni_streams.len() + e.pending_uni_types.len() + e.pending_push_ids.len() + e.push_bufs.len() + e.pending_wt_uni.len())
+    }
+    #[doc = "Returns `true` if any outbound control, QPACK, bidirectional, push, or WebTransport stream bytes are queued awaiting QUIC flow control."]
+    #[inline]
+    pub fn has_pending_writes(&self) -> bool {
+        (self.local_qpack_decoder_stream_id.is_some() && self.conn.has_decoder_stream_bytes())
+            || !self.bidi_out.is_empty()
+            || self.ext.as_deref().is_some_and(|e| !e.pending_control_out.is_empty() || !e.out_uni.is_empty() || !e.pending_encoder_out.is_empty() || !e.tx_enc_buf.is_empty() || !e.pending_decoder_out.is_empty())
+    }
     #[inline]
     fn max_frame_buf(&self) -> usize {
         self.conn.config().max_frame_payload_size.saturating_add(FRAME_HEADER_OVERHEAD)

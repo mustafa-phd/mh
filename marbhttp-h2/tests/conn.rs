@@ -1802,3 +1802,98 @@ fn stream_table_retains_small_burst_overflow_and_lowers_mixed_case_and_spill_hea
     sched.push(p2, StreamPriority::new(1, true));
     assert_eq!(sched.next_stream(&srv, false), Some(p2));
 }
+
+#[test]
+fn pre_settings_flow_control_large_conn_resize_and_small_stream_iws() {
+    use marbhttp_h2::{parse_frame, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE};
+
+    // 1. Large initial_connection_window_size (MAX_WINDOW_SIZE) resized before send_local_settings
+    //    must emit WINDOW_UPDATE(0, MAX_WINDOW_SIZE - 65_535) so the peer does not deadlock at 65_535.
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_initial_connection_window_size(MAX_WINDOW_SIZE));
+    let mut out = Vec::new();
+    let written = srv.set_conn_recv_window_target(MAX_WINDOW_SIZE, &mut out).unwrap();
+    assert_eq!(written, 13, "must emit 13-byte WINDOW_UPDATE before send_local_settings");
+    let (frame, _) = parse_frame(&out, 16_384).unwrap();
+    assert_eq!(frame, Frame::WindowUpdate { stream_id: 0, increment: MAX_WINDOW_SIZE - DEFAULT_INITIAL_WINDOW_SIZE });
+    assert_eq!(srv.conn_recv_window(), MAX_WINDOW_SIZE as i64);
+
+    // Also verify pre-SETTINGS resize after partial DATA arrival preserves exact peer credit.
+    let mut srv2 = H2Connection::new(H2Config::new().with_require_preface(false).with_initial_connection_window_size(1_000_000));
+    let mut cli2 = H2Connection::new_client(H2Config::new().with_require_preface(false));
+    let mut wire = Vec::new();
+    let sid = cli2.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"win.test"), (b":path", b"/up")], false, &mut wire).unwrap();
+    srv2.feed_frame(&wire).unwrap();
+    wire.clear();
+    let chunk = vec![b'x'; 10_000];
+    encode_frame(&Frame::Data { stream_id: sid, end_stream: false, data: &chunk, pad_len: 0 }, &mut wire).unwrap();
+    srv2.feed_frame(&wire).unwrap();
+    out.clear();
+    let w2 = srv2.set_conn_recv_window_target(2_000_000, &mut out).unwrap();
+    assert_eq!(w2, 13);
+    let (frame2, _) = parse_frame(&out, 16_384).unwrap();
+    assert_eq!(frame2, Frame::WindowUpdate { stream_id: 0, increment: 2_000_000 - DEFAULT_INITIAL_WINDOW_SIZE });
+    assert_eq!(srv2.conn_recv_window(), (2_000_000 - 10_000) as i64);
+
+    // 2. Small initial_window_size (1024) with stream opened BEFORE send_local_settings:
+    //    send_local_settings must raise active stream recv_window by +(65535 - 1024) so valid
+    //    pipelined DATA is accepted before SETTINGS ACK and SETTINGS ACK does not double-deduct.
+    let mut srv3 = H2Connection::new(H2Config::new().with_require_preface(false).with_initial_window_size(1024));
+    let mut cli3 = H2Connection::new_client(H2Config::new().with_require_preface(false));
+    wire.clear();
+    let s1 = cli3.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"small.test"), (b":path", b"/pipe")], false, &mut wire).unwrap();
+    srv3.feed_frame(&wire).unwrap();
+    assert_eq!(srv3.stream_recv_window(s1), Some(1024));
+
+    out.clear();
+    srv3.send_local_settings(&mut out).unwrap();
+    assert_eq!(srv3.stream_recv_window(s1), Some(DEFAULT_INITIAL_WINDOW_SIZE as i64));
+
+    // Peer pipelines 2000 bytes of DATA before receiving/ACKing local SETTINGS.
+    wire.clear();
+    let body = vec![b'd'; 2000];
+    encode_frame(&Frame::Data { stream_id: s1, end_stream: false, data: &body, pad_len: 0 }, &mut wire).unwrap();
+    let (ev, _) = srv3.feed_frame(&wire).unwrap();
+    assert!(matches!(ev, H2Event::Data { stream_id, data, end_stream: false } if stream_id == s1 && data.len() == 2000));
+    assert_eq!(srv3.stream_recv_window(s1), Some((DEFAULT_INITIAL_WINDOW_SIZE - 2000) as i64));
+
+    // Peer ACKs local SETTINGS(INITIAL_WINDOW_SIZE=1024) -> exact RFC 9113 §6.9.2 window: 1024 - 2000 = -976.
+    wire.clear();
+    encode_frame(&Frame::Settings { ack: true, payload: &[] }, &mut wire).unwrap();
+    srv3.feed_frame(&wire).unwrap();
+    assert_eq!(srv3.stream_recv_window(s1), Some(1024 - 2000));
+}
+
+#[test]
+fn fast_request_path_preserves_rfc9218_priority_across_cache_modes() {
+    let cfg = H2Config::new().with_require_preface(false).with_max_concurrent_streams(64);
+    let mut srv = H2Connection::new(cfg);
+    let mut enc = HpackEncoder::new(4096);
+
+    // 1. Cold inline, 2-hit DecCache exact hit, and dynamic-indexed priority header.
+    let hdrs_u1 = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"prio-fast.example"), (b":path", b"/a"), (b"priority", b"u=1, i")];
+    let mut blk = Vec::new();
+    let mut frame = Vec::new();
+    for (idx, sid) in [1u32, 3, 5, 7].into_iter().enumerate() {
+        blk.clear();
+        frame.clear();
+        enc.encode_into(&hdrs_u1, &mut blk);
+        encode_frame(&Frame::Headers { stream_id: sid, end_stream: true, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut frame).unwrap();
+        let (ev, _) = srv.feed_frame(&frame).unwrap();
+        assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid));
+        assert_eq!(srv.stream_priority(sid), StreamPriority::new(1, true), "failed on iter {idx}");
+    }
+
+    // 2. Prefix-tail cached request where only the trailing `priority` literal value changes.
+    let mut enc_lit = HpackEncoder::new(0);
+    let base_hdrs = |prio: &'static [u8]| [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"prio-tail.example"), (b":path", b"/tail"), (b"priority", prio)];
+    for (sid, prio_val, expected) in
+        [(9u32, b"u=2".as_slice(), StreamPriority::new(2, false)), (11, b"u=2", StreamPriority::new(2, false)), (13, b"u=0, i", StreamPriority::new(0, true)), (15, b"u=6", StreamPriority::new(6, false))]
+    {
+        blk.clear();
+        frame.clear();
+        enc_lit.encode_into(&base_hdrs(prio_val), &mut blk);
+        encode_frame(&Frame::Headers { stream_id: sid, end_stream: true, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut frame).unwrap();
+        srv.feed_frame(&frame).unwrap();
+        assert_eq!(srv.stream_priority(sid), expected, "prefix-tail priority mismatch on stream {sid}");
+    }
+}

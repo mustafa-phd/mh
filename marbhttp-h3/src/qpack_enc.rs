@@ -770,7 +770,46 @@ pub struct QpackEncoder {
 }
 
 impl QpackEncoder {
-    pub_getters! { "Returns a reference to the encoder's [`QpackDynamicTable`]." => pub const fn dynamic_table(&self) -> &QpackDynamicTable { &self.dynamic }; "Returns the peer decoder's advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` used for RFC 9204 §4.5.1.1 RIC encoding." => pub const fn peer_max_table_capacity(&self) -> usize { self.peer_max_table_capacity }; "Returns the peer's Known Received Count (RFC 9204 §2.1.4)." => pub const fn known_received_count(&self) -> u64 { self.known_received_count }; "Returns the configured peer `SETTINGS_QPACK_BLOCKED_STREAMS` limit." => pub const fn max_blocked_streams(&self) -> u64 { self.max_blocked_streams }; "Returns the configured maximum total unacknowledged sections tracked across streams." => pub const fn max_tracked_sections(&self) -> usize { self.max_tracked_sections }; "Returns the total number of unacknowledged field sections currently tracked across all streams." => pub const fn unacked_section_count(&self) -> usize { self.total_unacked_sections }; "Returns `true` if any unacknowledged field sections are currently tracked." => pub const fn has_tracked_sections(&self) -> bool { self.total_unacked_sections > 0 }; "Returns the number of tracked streams currently referencing entries above `known_received_count` in O(1)." => pub const fn potentially_blocked_stream_count(&self) -> u64 { self.blocked_streams_count }; }
+    #[doc = "Returns a reference to the encoder's [`QpackDynamicTable`]."]
+    #[inline]
+    pub const fn dynamic_table(&self) -> &QpackDynamicTable {
+        &self.dynamic
+    }
+    #[doc = "Returns the peer decoder's advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` used for RFC 9204 §4.5.1.1 RIC encoding."]
+    #[inline]
+    pub const fn peer_max_table_capacity(&self) -> usize {
+        self.peer_max_table_capacity
+    }
+    #[doc = "Returns the peer's Known Received Count (RFC 9204 §2.1.4)."]
+    #[inline]
+    pub const fn known_received_count(&self) -> u64 {
+        self.known_received_count
+    }
+    #[doc = "Returns the configured peer `SETTINGS_QPACK_BLOCKED_STREAMS` limit."]
+    #[inline]
+    pub const fn max_blocked_streams(&self) -> u64 {
+        self.max_blocked_streams
+    }
+    #[doc = "Returns the configured maximum total unacknowledged sections tracked across streams."]
+    #[inline]
+    pub const fn max_tracked_sections(&self) -> usize {
+        self.max_tracked_sections
+    }
+    #[doc = "Returns the total number of unacknowledged field sections currently tracked across all streams."]
+    #[inline]
+    pub const fn unacked_section_count(&self) -> usize {
+        self.total_unacked_sections
+    }
+    #[doc = "Returns `true` if any unacknowledged field sections are currently tracked."]
+    #[inline]
+    pub const fn has_tracked_sections(&self) -> bool {
+        self.total_unacked_sections > 0
+    }
+    #[doc = "Returns the number of tracked streams currently referencing entries above `known_received_count` in O(1)."]
+    #[inline]
+    pub const fn potentially_blocked_stream_count(&self) -> u64 {
+        self.blocked_streams_count
+    }
     #[doc = "Encodes `headers` into `field_section_out`, optionally appending dynamic-table insertions to `encoder_stream_out`."]
     #[inline]
     pub fn encode_field_section(&mut self, headers: &[(&[u8], &[u8])], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) {

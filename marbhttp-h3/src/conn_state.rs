@@ -66,19 +66,41 @@ pub(crate) const WT_FC_DATA: u8 = 1;
 pub(crate) const WT_FC_BIDI: u8 = 2;
 pub(crate) const WT_FC_UNI: u8 = 4;
 
-doc_struct! {
-    /// Compact O(1) per-session WebTransport draft-15 flow-control credit state.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct WtFlowControlState {
-        "Local advertised maximum cumulative inbound session data bytes." => pub local_max_data: u64, "Cumulative inbound session data bytes received so far." => pub local_data_recv: u64,
-        "Peer advertised maximum cumulative outbound session data bytes." => pub peer_max_data: u64, "Cumulative outbound session data bytes sent so far." => pub peer_data_sent: u64,
-        "Local advertised maximum cumulative peer-initiated bidirectional streams." => pub local_max_streams_bidi: u64, "Cumulative peer-initiated bidirectional streams opened so far." => pub local_streams_bidi_recv: u64,
-        "Peer advertised maximum cumulative locally initiated bidirectional streams." => pub peer_max_streams_bidi: u64, "Cumulative locally initiated bidirectional streams opened so far." => pub peer_streams_bidi_sent: u64,
-        "Local advertised maximum cumulative peer-initiated unidirectional streams." => pub local_max_streams_uni: u64, "Cumulative peer-initiated unidirectional streams opened so far." => pub local_streams_uni_recv: u64,
-        "Peer advertised maximum cumulative locally initiated unidirectional streams." => pub peer_max_streams_uni: u64, "Cumulative locally initiated unidirectional streams opened so far." => pub peer_streams_uni_sent: u64,
-        "Whether any inbound draft-15 session flow-control limit is enforced." => pub enforced_local: bool, "Whether any outbound draft-15 session flow-control limit is enforced." => pub enforced_peer: bool,
-        "Bitmask of independently enforced inbound limits (data, bidi, uni)." => local_mask: u8, "Bitmask of independently enforced outbound limits (data, bidi, uni)." => peer_mask: u8
-    }
+/// Compact O(1) per-session WebTransport draft-15 flow-control credit state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WtFlowControlState {
+    #[doc = "Local advertised maximum cumulative inbound session data bytes."]
+    pub local_max_data: u64,
+    #[doc = "Cumulative inbound session data bytes received so far."]
+    pub local_data_recv: u64,
+    #[doc = "Peer advertised maximum cumulative outbound session data bytes."]
+    pub peer_max_data: u64,
+    #[doc = "Cumulative outbound session data bytes sent so far."]
+    pub peer_data_sent: u64,
+    #[doc = "Local advertised maximum cumulative peer-initiated bidirectional streams."]
+    pub local_max_streams_bidi: u64,
+    #[doc = "Cumulative peer-initiated bidirectional streams opened so far."]
+    pub local_streams_bidi_recv: u64,
+    #[doc = "Peer advertised maximum cumulative locally initiated bidirectional streams."]
+    pub peer_max_streams_bidi: u64,
+    #[doc = "Cumulative locally initiated bidirectional streams opened so far."]
+    pub peer_streams_bidi_sent: u64,
+    #[doc = "Local advertised maximum cumulative peer-initiated unidirectional streams."]
+    pub local_max_streams_uni: u64,
+    #[doc = "Cumulative peer-initiated unidirectional streams opened so far."]
+    pub local_streams_uni_recv: u64,
+    #[doc = "Peer advertised maximum cumulative locally initiated unidirectional streams."]
+    pub peer_max_streams_uni: u64,
+    #[doc = "Cumulative locally initiated unidirectional streams opened so far."]
+    pub peer_streams_uni_sent: u64,
+    #[doc = "Whether any inbound draft-15 session flow-control limit is enforced."]
+    pub enforced_local: bool,
+    #[doc = "Whether any outbound draft-15 session flow-control limit is enforced."]
+    pub enforced_peer: bool,
+    #[doc = "Bitmask of independently enforced inbound limits (data, bidi, uni)."]
+    local_mask: u8,
+    #[doc = "Bitmask of independently enforced outbound limits (data, bidi, uni)."]
+    peer_mask: u8,
 }
 impl WtFlowControlState {
     #[inline]
@@ -104,13 +126,35 @@ impl WtFlowControlState {
             peer_mask,
         }
     }
-    pub_getters! {
-        "Returns `true` if inbound session `MAX_DATA` enforcement is active." => pub const fn is_local_data_enforced(&self) -> bool { (self.local_mask & WT_FC_DATA) != 0 };
-        "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active." => pub const fn is_local_streams_bidi_enforced(&self) -> bool { (self.local_mask & WT_FC_BIDI) != 0 };
-        "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active." => pub const fn is_local_streams_uni_enforced(&self) -> bool { (self.local_mask & WT_FC_UNI) != 0 };
-        "Returns `true` if outbound session `MAX_DATA` enforcement is active." => pub const fn is_peer_data_enforced(&self) -> bool { (self.peer_mask & WT_FC_DATA) != 0 };
-        "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active." => pub const fn is_peer_streams_bidi_enforced(&self) -> bool { (self.peer_mask & WT_FC_BIDI) != 0 };
-        "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active." => pub const fn is_peer_streams_uni_enforced(&self) -> bool { (self.peer_mask & WT_FC_UNI) != 0 };
+    #[doc = "Returns `true` if inbound session `MAX_DATA` enforcement is active."]
+    #[inline]
+    pub const fn is_local_data_enforced(&self) -> bool {
+        (self.local_mask & WT_FC_DATA) != 0
+    }
+    #[doc = "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active."]
+    #[inline]
+    pub const fn is_local_streams_bidi_enforced(&self) -> bool {
+        (self.local_mask & WT_FC_BIDI) != 0
+    }
+    #[doc = "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active."]
+    #[inline]
+    pub const fn is_local_streams_uni_enforced(&self) -> bool {
+        (self.local_mask & WT_FC_UNI) != 0
+    }
+    #[doc = "Returns `true` if outbound session `MAX_DATA` enforcement is active."]
+    #[inline]
+    pub const fn is_peer_data_enforced(&self) -> bool {
+        (self.peer_mask & WT_FC_DATA) != 0
+    }
+    #[doc = "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active."]
+    #[inline]
+    pub const fn is_peer_streams_bidi_enforced(&self) -> bool {
+        (self.peer_mask & WT_FC_BIDI) != 0
+    }
+    #[doc = "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active."]
+    #[inline]
+    pub const fn is_peer_streams_uni_enforced(&self) -> bool {
+        (self.peer_mask & WT_FC_UNI) != 0
     }
     #[inline]
     pub(crate) fn enable_local(&mut self, bit: u8) {

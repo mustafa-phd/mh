@@ -28,7 +28,10 @@ use marbhttp_header_secure::{
     prefixed_int::{self, PrefixedIntError},
     ByteSink, Header as SpanHeader, Span,
 };
-pub_consts! { "RFC 9204 §3.2.1 per-entry size overhead (`32` bytes)." => QPACK_ENTRY_OVERHEAD: usize = DYNAMIC_ENTRY_OVERHEAD; "Default QPACK dynamic table capacity (`4096` bytes)." => DEFAULT_QPACK_TABLE_CAPACITY: usize = 4096; }
+#[doc = "RFC 9204 §3.2.1 per-entry size overhead (`32` bytes)."]
+pub const QPACK_ENTRY_OVERHEAD: usize = DYNAMIC_ENTRY_OVERHEAD;
+#[doc = "Default QPACK dynamic table capacity (`4096` bytes)."]
+pub const DEFAULT_QPACK_TABLE_CAPACITY: usize = 4096;
 const SAFE_STATIC_NAME_BIT: u32 = 1u32 << 28;
 const SAFE_VAL_BIT: u32 = 1u32 << 29;
 const SAFE_NON_FORBIDDEN_BIT: u32 = 1u32 << 30;
@@ -445,7 +448,12 @@ pub struct QpackScratch {
     block: Option<Box<FieldBlock>>,
     block_prov: ValidationProvenance,
 }
-impl_default!(QpackScratch => Self::new(););
+impl Default for QpackScratch {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl QpackScratch {
     const EMPTY_PROV: ValidationProvenance = ValidationProvenance { valid_name: 0, valid_value: 0, non_forbidden: 0, valid_pchar: 0 };
     #[doc = "Creates an empty [`QpackScratch`] backed purely by inline storage."]
@@ -743,8 +751,61 @@ pub struct QpackDynamicTable {
 }
 
 impl QpackDynamicTable {
-    pub_getters! { "Returns the current byte size of entries in the dynamic table." => pub const fn size(&self) -> usize { self.arena.size() }; "Returns the active table capacity in bytes." => pub const fn capacity(&self) -> usize { self.arena.capacity() }; "Returns the configured maximum table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`)." => pub const fn max_capacity(&self) -> usize { self.max_capacity }; "Returns the total number of entries ever inserted (`Insert Count`)." => pub const fn insert_count(&self) -> u64 { self.arena.insert_count() }; "Returns the total number of evicted entries (`Dropped Count`)." => pub const fn dropped_count(&self) -> u64 { self.arena.dropped_count() }; "Returns the number of currently resident entries." => pub const fn len(&self) -> usize { self.arena.len() }; "Returns `true` if the dynamic table has no entries." => pub const fn is_empty(&self) -> bool { self.arena.is_empty() }; }
-    pub_getters! { "Retrieves an entry by absolute index (`dropped_count <= abs_idx < insert_count`)." => pub fn get_absolute(&self, abs_idx: u64) -> Option<(&[u8], &[u8])> { self.arena.get_absolute(abs_idx) }; "Retrieves an entry by encoder-stream relative index (`abs = insert_count - rel - 1`)." => pub fn get_encoder_relative(&self, rel_idx: u64) -> Option<(&[u8], &[u8])> { self.get_absolute(self.insert_count().checked_sub(rel_idx.checked_add(1)?)?) }; "Retrieves an entry by field-section relative index (`abs = base - rel - 1`)." => pub fn get_relative(&self, base: u64, rel_idx: u64) -> Option<(&[u8], &[u8])> { self.get_absolute(base.checked_sub(rel_idx.checked_add(1)?)?) }; "Retrieves an entry by field-section post-base index (`abs = base + post_idx`, `< ric`)." => pub fn get_post_base(&self, base: u64, post_idx: u64, required_insert_count: u64) -> Option<(&[u8], &[u8])> { base.checked_add(post_idx).filter(|&a| a < required_insert_count).and_then(|a| self.get_absolute(a)) }; }
+    #[doc = "Returns the current byte size of entries in the dynamic table."]
+    #[inline]
+    pub const fn size(&self) -> usize {
+        self.arena.size()
+    }
+    #[doc = "Returns the active table capacity in bytes."]
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        self.arena.capacity()
+    }
+    #[doc = "Returns the configured maximum table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`)."]
+    #[inline]
+    pub const fn max_capacity(&self) -> usize {
+        self.max_capacity
+    }
+    #[doc = "Returns the total number of entries ever inserted (`Insert Count`)."]
+    #[inline]
+    pub const fn insert_count(&self) -> u64 {
+        self.arena.insert_count()
+    }
+    #[doc = "Returns the total number of evicted entries (`Dropped Count`)."]
+    #[inline]
+    pub const fn dropped_count(&self) -> u64 {
+        self.arena.dropped_count()
+    }
+    #[doc = "Returns the number of currently resident entries."]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.arena.len()
+    }
+    #[doc = "Returns `true` if the dynamic table has no entries."]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.arena.is_empty()
+    }
+    #[doc = "Retrieves an entry by absolute index (`dropped_count <= abs_idx < insert_count`)."]
+    #[inline]
+    pub fn get_absolute(&self, abs_idx: u64) -> Option<(&[u8], &[u8])> {
+        self.arena.get_absolute(abs_idx)
+    }
+    #[doc = "Retrieves an entry by encoder-stream relative index (`abs = insert_count - rel - 1`)."]
+    #[inline]
+    pub fn get_encoder_relative(&self, rel_idx: u64) -> Option<(&[u8], &[u8])> {
+        self.get_absolute(self.insert_count().checked_sub(rel_idx.checked_add(1)?)?)
+    }
+    #[doc = "Retrieves an entry by field-section relative index (`abs = base - rel - 1`)."]
+    #[inline]
+    pub fn get_relative(&self, base: u64, rel_idx: u64) -> Option<(&[u8], &[u8])> {
+        self.get_absolute(base.checked_sub(rel_idx.checked_add(1)?)?)
+    }
+    #[doc = "Retrieves an entry by field-section post-base index (`abs = base + post_idx`, `< ric`)."]
+    #[inline]
+    pub fn get_post_base(&self, base: u64, post_idx: u64, required_insert_count: u64) -> Option<(&[u8], &[u8])> {
+        base.checked_add(post_idx).filter(|&a| a < required_insert_count).and_then(|a| self.get_absolute(a))
+    }
     #[doc = "Creates a new [`QpackDynamicTable`] with `max_capacity` (zero heap allocations until first insert)."]
     #[inline]
     pub const fn new(max_capacity: usize) -> Self {
@@ -1140,14 +1201,50 @@ impl QpackDynamicTable {
     }
 }
 
-doc_enum! { /// RFC 9204 §4.3 QPACK encoder stream instructions.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)] pub enum QpackEncoderInstruction { "`001xxxxx`: Set Dynamic Table Capacity." => SetDynamicTableCapacity(u64); "`1Txxxxxx`: Insert With Name Reference (static if `is_static`, else dynamic relative)." => InsertWithNameRef { "Whether `name_index` references the static table." => is_static: bool, "Static or encoder-relative dynamic index." => name_index: u64, "Header value bytes." => value: Vec<u8> }; "`01Hxxxxx`: Insert With Literal Name." => InsertWithLiteralName { "Header name bytes." => name: Vec<u8>, "Header value bytes." => value: Vec<u8> }; "`000xxxxx`: Duplicate existing dynamic table entry at encoder-relative index." => Duplicate(u64); }
+/// RFC 9204 §4.3 QPACK encoder stream instructions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum QpackEncoderInstruction {
+    #[doc = "`001xxxxx`: Set Dynamic Table Capacity."]
+    SetDynamicTableCapacity(u64),
+    #[doc = "`1Txxxxxx`: Insert With Name Reference (static if `is_static`, else dynamic relative)."]
+    InsertWithNameRef {
+        #[doc = "Whether `name_index` references the static table."]
+        is_static: bool,
+        #[doc = "Static or encoder-relative dynamic index."]
+        name_index: u64,
+        #[doc = "Header value bytes."]
+        value: Vec<u8>,
+    },
+    #[doc = "`01Hxxxxx`: Insert With Literal Name."]
+    InsertWithLiteralName {
+        #[doc = "Header name bytes."]
+        name: Vec<u8>,
+        #[doc = "Header value bytes."]
+        value: Vec<u8>,
+    },
+    #[doc = "`000xxxxx`: Duplicate existing dynamic table entry at encoder-relative index."]
+    Duplicate(u64),
 }
-doc_enum! { /// RFC 9204 §4.4 QPACK decoder stream instructions.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum QpackDecoderInstruction { "`1xxxxxxx`: Section Acknowledgment for `stream_id`." => SectionAck(u64); "`01xxxxxx`: Stream Cancellation for `stream_id`." => StreamCancellation(u64); "`00xxxxxx`: Insert Count Increment (`increment > 0`)." => InsertCountIncrement(u64); }
+/// RFC 9204 §4.4 QPACK decoder stream instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QpackDecoderInstruction {
+    #[doc = "`1xxxxxxx`: Section Acknowledgment for `stream_id`."]
+    SectionAck(u64),
+    #[doc = "`01xxxxxx`: Stream Cancellation for `stream_id`."]
+    StreamCancellation(u64),
+    #[doc = "`00xxxxxx`: Insert Count Increment (`increment > 0`)."]
+    InsertCountIncrement(u64),
 }
-doc_enum! { /// Result of stream-aware QPACK decoding when RFC 9204 blocked-stream buffering is enabled.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum QpackDecodeStatus { "Field section was decoded immediately with the given `Required Insert Count`." => Decoded(u64); "Field section requires dynamic table entries not yet received and was buffered." => Blocked { "`Required Insert Count` needed before this stream can unblock." => required_insert_count: u64 }; }
+/// Result of stream-aware QPACK decoding when RFC 9204 blocked-stream buffering is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QpackDecodeStatus {
+    #[doc = "Field section was decoded immediately with the given `Required Insert Count`."]
+    Decoded(u64),
+    #[doc = "Field section requires dynamic table entries not yet received and was buffered."]
+    Blocked {
+        #[doc = "`Required Insert Count` needed before this stream can unblock."]
+        required_insert_count: u64,
+    },
 }
 #[doc = "Encodes a [`QpackEncoderInstruction`] into any [`ByteSink`], returning bytes written."]
 pub fn encode_encoder_instruction_into<S: ByteSink + ?Sized>(inst: &QpackEncoderInstruction, use_huffman: bool, out: &mut S) -> Result<usize, H3Error> {
@@ -1667,11 +1764,66 @@ pub struct QpackDecoder {
     cold: Option<Box<DecoderBlockedState>>,
     field_cache: Option<Box<FieldCache>>,
 }
-impl_default! { QpackDynamicTable => Self::new(DEFAULT_QPACK_TABLE_CAPACITY); QpackDecoder => Self::new(DEFAULT_QPACK_TABLE_CAPACITY, 0); QpackEncoder => Self::new(DEFAULT_QPACK_TABLE_CAPACITY, true); }
+impl Default for QpackDynamicTable {
+    #[inline]
+    fn default() -> Self {
+        Self::new(DEFAULT_QPACK_TABLE_CAPACITY)
+    }
+}
+impl Default for QpackDecoder {
+    #[inline]
+    fn default() -> Self {
+        Self::new(DEFAULT_QPACK_TABLE_CAPACITY, 0)
+    }
+}
+impl Default for QpackEncoder {
+    #[inline]
+    fn default() -> Self {
+        Self::new(DEFAULT_QPACK_TABLE_CAPACITY, true)
+    }
+}
 
 impl QpackDecoder {
-    pub_getters! { "Returns a reference to the underlying [`QpackDynamicTable`]." => pub const fn dynamic_table(&self) -> &QpackDynamicTable { &self.dynamic }; "Returns the configured `SETTINGS_QPACK_BLOCKED_STREAMS` limit." => pub const fn max_blocked_streams(&self) -> u64 { self.max_blocked_streams }; "Returns the total number of bytes currently buffered across blocked streams." => pub const fn blocked_bytes(&self) -> usize { self.blocked_bytes }; "Returns the configured total byte cap across blocked streams." => pub const fn max_blocked_bytes(&self) -> usize { self.max_blocked_bytes }; "Returns the number of distinct streams currently buffered awaiting dynamic table inserts." => pub const fn blocked_stream_count(&self) -> usize { self.blocked_stream_count }; "Returns `true` if at least one buffered blocked header block can now be decoded." => pub const fn has_unblocked(&self) -> bool { self.ready_count > 0 }; "Returns the highest dynamic table `Insert Count` acknowledged to the peer so far." => pub const fn acknowledged_insert_count(&self) -> u64 { self.acknowledged_insert_count }; }
-    pub_getters! { "Returns `true` if `stream_id` currently has a buffered blocked field section." => pub fn is_stream_blocked(&self, stream_id: u64) -> bool { self.blocked_stream_count != 0 && self.cold.as_deref().is_some_and(|c| c.blocked_by_stream.contains_key(stream_id)) }; }
+    #[doc = "Returns a reference to the underlying [`QpackDynamicTable`]."]
+    #[inline]
+    pub const fn dynamic_table(&self) -> &QpackDynamicTable {
+        &self.dynamic
+    }
+    #[doc = "Returns the configured `SETTINGS_QPACK_BLOCKED_STREAMS` limit."]
+    #[inline]
+    pub const fn max_blocked_streams(&self) -> u64 {
+        self.max_blocked_streams
+    }
+    #[doc = "Returns the total number of bytes currently buffered across blocked streams."]
+    #[inline]
+    pub const fn blocked_bytes(&self) -> usize {
+        self.blocked_bytes
+    }
+    #[doc = "Returns the configured total byte cap across blocked streams."]
+    #[inline]
+    pub const fn max_blocked_bytes(&self) -> usize {
+        self.max_blocked_bytes
+    }
+    #[doc = "Returns the number of distinct streams currently buffered awaiting dynamic table inserts."]
+    #[inline]
+    pub const fn blocked_stream_count(&self) -> usize {
+        self.blocked_stream_count
+    }
+    #[doc = "Returns `true` if at least one buffered blocked header block can now be decoded."]
+    #[inline]
+    pub const fn has_unblocked(&self) -> bool {
+        self.ready_count > 0
+    }
+    #[doc = "Returns the highest dynamic table `Insert Count` acknowledged to the peer so far."]
+    #[inline]
+    pub const fn acknowledged_insert_count(&self) -> u64 {
+        self.acknowledged_insert_count
+    }
+    #[doc = "Returns `true` if `stream_id` currently has a buffered blocked field section."]
+    #[inline]
+    pub fn is_stream_blocked(&self, stream_id: u64) -> bool {
+        self.blocked_stream_count != 0 && self.cold.as_deref().is_some_and(|c| c.blocked_by_stream.contains_key(stream_id))
+    }
     #[doc = "Creates a new [`QpackDecoder`] with `max_table_capacity` (initial active capacity `0`) and `max_blocked_streams`."]
     pub fn new(max_table_capacity: usize, max_blocked_streams: u64) -> Self {
         Self::with_seed(max_table_capacity, max_blocked_streams, crate::default_hash_seed())

@@ -14,32 +14,149 @@ use crate::{
     varint::{decode_varint, encode_varint, encode_varint_vec, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B},
 };
 use marbhttp_header_secure::ByteSink;
-pub_consts! {
-    "QUIC version 1 (RFC 9000)." => QUIC_VERSION_1: u32 = 0x0000_0001; "QUIC version 2 (RFC 9369)." => QUIC_VERSION_2: u32 = 0x6b33_43cf;
-    "RFC 9000 §14.1 minimum UDP datagram size for a client `Initial` packet." => MIN_INITIAL_DATAGRAM_LEN: usize = 1200; "RFC 9000 §8.1 anti-amplification multiplier before client address validation." => ANTI_AMPLIFICATION_FACTOR: u64 = 3;
-    "RFC 9001 §5.8 Retry Integrity Tag length in bytes." => RETRY_INTEGRITY_TAG_LEN: usize = 16; "RFC 9000 §10.3 Stateless Reset token length in bytes." => STATELESS_RESET_TOKEN_LEN: usize = 16;
-    "Minimum length of a QUIC Stateless Reset datagram (5 bytes + 16-byte token)." => MIN_STATELESS_RESET_LEN: usize = 21; "Maximum Connection ID length in QUIC v1/v2 (RFC 9000 §17.2)." => MAX_CID_LEN: usize = 20;
-    "HTTP/3 TLS ALPN token (RFC 9114 §3.1)." => ALPN_H3: &[u8] = b"h3"; "RFC 9000 §19.19 `CONNECTION_CLOSE` transport frame type (`0x1c`)." => FRAME_CONNECTION_CLOSE_TRANSPORT: u64 = 0x1c;
-    "RFC 9000 §19.19 `CONNECTION_CLOSE` application frame type (`0x1d`)." => FRAME_CONNECTION_CLOSE_APP: u64 = 0x1d;
+#[doc = "QUIC version 1 (RFC 9000)."]
+pub const QUIC_VERSION_1: u32 = 0x0000_0001;
+#[doc = "QUIC version 2 (RFC 9369)."]
+pub const QUIC_VERSION_2: u32 = 0x6b33_43cf;
+#[doc = "RFC 9000 §14.1 minimum UDP datagram size for a client `Initial` packet."]
+pub const MIN_INITIAL_DATAGRAM_LEN: usize = 1200;
+#[doc = "RFC 9000 §8.1 anti-amplification multiplier before client address validation."]
+pub const ANTI_AMPLIFICATION_FACTOR: u64 = 3;
+#[doc = "RFC 9001 §5.8 Retry Integrity Tag length in bytes."]
+pub const RETRY_INTEGRITY_TAG_LEN: usize = 16;
+#[doc = "RFC 9000 §10.3 Stateless Reset token length in bytes."]
+pub const STATELESS_RESET_TOKEN_LEN: usize = 16;
+#[doc = "Minimum length of a QUIC Stateless Reset datagram (5 bytes + 16-byte token)."]
+pub const MIN_STATELESS_RESET_LEN: usize = 21;
+#[doc = "Maximum Connection ID length in QUIC v1/v2 (RFC 9000 §17.2)."]
+pub const MAX_CID_LEN: usize = 20;
+#[doc = "HTTP/3 TLS ALPN token (RFC 9114 §3.1)."]
+pub const ALPN_H3: &[u8] = b"h3";
+#[doc = "RFC 9000 §19.19 `CONNECTION_CLOSE` transport frame type (`0x1c`)."]
+pub const FRAME_CONNECTION_CLOSE_TRANSPORT: u64 = 0x1c;
+#[doc = "RFC 9000 §19.19 `CONNECTION_CLOSE` application frame type (`0x1d`)."]
+pub const FRAME_CONNECTION_CLOSE_APP: u64 = 0x1d;
+/// RFC 9001 §4.1.3 QUIC encryption levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EncryptionLevel {
+    #[doc = "Initial keys derived from client DCID."]
+    Initial,
+    #[doc = "0-RTT early-data keys (subject to replay protection)."]
+    ZeroRtt,
+    #[doc = "TLS 1.3 Handshake keys."]
+    Handshake,
+    #[doc = "1-RTT application data keys (post-handshake confirmation)."]
+    OneRtt,
 }
-doc_enum! { /// RFC 9001 §4.1.3 QUIC encryption levels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum EncryptionLevel { "Initial keys derived from client DCID." => Initial; "0-RTT early-data keys (subject to replay protection)." => ZeroRtt; "TLS 1.3 Handshake keys." => Handshake; "1-RTT application data keys (post-handshake confirmation)." => OneRtt; } }
-doc_enum! { /// Replay-safety policy for HTTP/3 requests received at [`EncryptionLevel::ZeroRtt`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)] pub enum ZeroRttPolicy { "Reject non-idempotent / unsafe HTTP methods on `0-RTT`; allow safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`)." => #[default] RejectNonIdempotent; "Explicitly permit all HTTP methods on `0-RTT` (application handles replay protection)." => AllowAll; "Reject all `0-RTT` early-data requests." => Disabled; } }
-doc_enum! { /// Parsed QUIC Long Header or Short Header packet header (RFC 9000 §17).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum QuicPacketHeader<'a> {
-    "Long Header `Initial` packet (RFC 9000 §17.2.2)." => Initial { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Address validation token." => token: &'a [u8], "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8 };
-    "Long Header `0-RTT` early-data packet (RFC 9000 §17.2.3)." => ZeroRtt { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8 };
-    "Long Header `Handshake` packet (RFC 9000 §17.2.4)." => Handshake { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8 };
-    "Long Header `Retry` packet (RFC 9000 §17.2.5)." => Retry { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Opaque Retry Token." => retry_token: &'a [u8], "16-byte Retry Integrity Tag." => integrity_tag: [u8; RETRY_INTEGRITY_TAG_LEN] };
-    "Long Header `VersionNegotiation` packet (`version == 0`, RFC 9000 §17.2.1)." => VersionNegotiation { "Destination CID." => dcid: &'a [u8], "Source CID." => scid: &'a [u8], "Raw big-endian 4-byte supported version list." => versions: &'a [u8] };
-    "Short Header `1-RTT` protected packet (RFC 9000 §17.3.1)." => ShortOneRtt { "Latency spin bit (`0x20`)." => spin_bit: bool, "Key phase bit (`0x04`)." => key_phase: bool, "Packet number length (`1..=4`)." => pn_len: u8, "Destination CID." => dcid: &'a [u8] };
-} }
-doc_enum! { /// RFC 9000 §19.19 `CONNECTION_CLOSE` frame (`0x1c` transport or `0x1d` application).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ConnectionCloseFrame<'a> {
-    "Transport-layer `CONNECTION_CLOSE` (`0x1c`)." => Transport { "QUIC transport error code." => error_code: u64, "Triggering QUIC frame type (`0` if unknown)." => frame_type: u64, "UTF-8 diagnostic reason phrase." => reason: &'a [u8] };
-    "Application-layer `CONNECTION_CLOSE` (`0x1d`, carrying an HTTP/3 error code)." => Application { "Application error code (see [`crate::error::H3ErrorCode`])." => error_code: u64, "UTF-8 diagnostic reason phrase." => reason: &'a [u8] };
-} }
+/// Replay-safety policy for HTTP/3 requests received at [`EncryptionLevel::ZeroRtt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ZeroRttPolicy {
+    #[doc = "Reject non-idempotent / unsafe HTTP methods on `0-RTT`; allow safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`)."]
+    #[default]
+    RejectNonIdempotent,
+    #[doc = "Explicitly permit all HTTP methods on `0-RTT` (application handles replay protection)."]
+    AllowAll,
+    #[doc = "Reject all `0-RTT` early-data requests."]
+    Disabled,
+}
+/// Parsed QUIC Long Header or Short Header packet header (RFC 9000 §17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuicPacketHeader<'a> {
+    #[doc = "Long Header `Initial` packet (RFC 9000 §17.2.2)."]
+    Initial {
+        #[doc = "Negotiated QUIC version."]
+        version: u32,
+        #[doc = "Destination CID (`0..=20`B)."]
+        dcid: &'a [u8],
+        #[doc = "Source CID (`0..=20`B)."]
+        scid: &'a [u8],
+        #[doc = "Address validation token."]
+        token: &'a [u8],
+        #[doc = "Payload length."]
+        payload_len: u64,
+        #[doc = "Packet number length (`1..=4`)."]
+        pn_len: u8,
+    },
+    #[doc = "Long Header `0-RTT` early-data packet (RFC 9000 §17.2.3)."]
+    ZeroRtt {
+        #[doc = "Negotiated QUIC version."]
+        version: u32,
+        #[doc = "Destination CID (`0..=20`B)."]
+        dcid: &'a [u8],
+        #[doc = "Source CID (`0..=20`B)."]
+        scid: &'a [u8],
+        #[doc = "Payload length."]
+        payload_len: u64,
+        #[doc = "Packet number length (`1..=4`)."]
+        pn_len: u8,
+    },
+    #[doc = "Long Header `Handshake` packet (RFC 9000 §17.2.4)."]
+    Handshake {
+        #[doc = "Negotiated QUIC version."]
+        version: u32,
+        #[doc = "Destination CID (`0..=20`B)."]
+        dcid: &'a [u8],
+        #[doc = "Source CID (`0..=20`B)."]
+        scid: &'a [u8],
+        #[doc = "Payload length."]
+        payload_len: u64,
+        #[doc = "Packet number length (`1..=4`)."]
+        pn_len: u8,
+    },
+    #[doc = "Long Header `Retry` packet (RFC 9000 §17.2.5)."]
+    Retry {
+        #[doc = "Negotiated QUIC version."]
+        version: u32,
+        #[doc = "Destination CID (`0..=20`B)."]
+        dcid: &'a [u8],
+        #[doc = "Source CID (`0..=20`B)."]
+        scid: &'a [u8],
+        #[doc = "Opaque Retry Token."]
+        retry_token: &'a [u8],
+        #[doc = "16-byte Retry Integrity Tag."]
+        integrity_tag: [u8; RETRY_INTEGRITY_TAG_LEN],
+    },
+    #[doc = "Long Header `VersionNegotiation` packet (`version == 0`, RFC 9000 §17.2.1)."]
+    VersionNegotiation {
+        #[doc = "Destination CID."]
+        dcid: &'a [u8],
+        #[doc = "Source CID."]
+        scid: &'a [u8],
+        #[doc = "Raw big-endian 4-byte supported version list."]
+        versions: &'a [u8],
+    },
+    #[doc = "Short Header `1-RTT` protected packet (RFC 9000 §17.3.1)."]
+    ShortOneRtt {
+        #[doc = "Latency spin bit (`0x20`)."]
+        spin_bit: bool,
+        #[doc = "Key phase bit (`0x04`)."]
+        key_phase: bool,
+        #[doc = "Packet number length (`1..=4`)."]
+        pn_len: u8,
+        #[doc = "Destination CID."]
+        dcid: &'a [u8],
+    },
+}
+/// RFC 9000 §19.19 `CONNECTION_CLOSE` frame (`0x1c` transport or `0x1d` application).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConnectionCloseFrame<'a> {
+    #[doc = "Transport-layer `CONNECTION_CLOSE` (`0x1c`)."]
+    Transport {
+        #[doc = "QUIC transport error code."]
+        error_code: u64,
+        #[doc = "Triggering QUIC frame type (`0` if unknown)."]
+        frame_type: u64,
+        #[doc = "UTF-8 diagnostic reason phrase."]
+        reason: &'a [u8],
+    },
+    #[doc = "Application-layer `CONNECTION_CLOSE` (`0x1d`, carrying an HTTP/3 error code)."]
+    Application {
+        #[doc = "Application error code (see [`crate::error::H3ErrorCode`])."]
+        error_code: u64,
+        #[doc = "UTF-8 diagnostic reason phrase."]
+        reason: &'a [u8],
+    },
+}
 impl<'a> QuicPacketHeader<'a> {
     #[doc = "Returns the [`EncryptionLevel`] associated with this packet header, or `None` for `Retry` / `VersionNegotiation`."]
     #[inline]
@@ -366,7 +483,12 @@ pub struct QuicLifecycle {
     migrations_completed: u32,
     closed: bool,
 }
-impl_default! { QuicLifecycle => Self::new(ZeroRttPolicy::RejectNonIdempotent); }
+impl Default for QuicLifecycle {
+    #[inline]
+    fn default() -> Self {
+        Self::new(ZeroRttPolicy::RejectNonIdempotent)
+    }
+}
 impl QuicLifecycle {
     #[doc = "Creates a new [`QuicLifecycle`] starting at [`EncryptionLevel::Initial`]."]
     pub const fn new(zero_rtt_policy: ZeroRttPolicy) -> Self {
@@ -393,7 +515,81 @@ impl QuicLifecycle {
         (s.level, s.alpn_h3_negotiated, s.handshake_confirmed, s.address_validated) = (EncryptionLevel::OneRtt, true, true, true);
         s
     }
-    pub_getters! { "Returns the active [`EncryptionLevel`]." => pub const fn level(&self) -> EncryptionLevel { self.level }; "Returns `true` if `0-RTT` early-data has been accepted on this connection." => pub const fn zero_rtt_accepted(&self) -> bool { self.zero_rtt_accepted }; "Returns `true` if TLS ALPN `h3` has been negotiated." => pub const fn alpn_h3_negotiated(&self) -> bool { self.alpn_h3_negotiated }; "Returns `true` if the TLS 1.3 handshake has been confirmed (`1-RTT` active)." => pub const fn handshake_confirmed(&self) -> bool { self.handshake_confirmed }; "Returns `true` if the peer address has been validated." => pub const fn address_validated(&self) -> bool { self.address_validated }; "Returns the current `1-RTT` key phase bit." => pub const fn key_phase(&self) -> bool { self.key_phase }; "Returns the number of `1-RTT` key-phase flips observed." => pub const fn key_updates(&self) -> u32 { self.key_updates }; "Returns the active [`ZeroRttPolicy`]." => pub const fn zero_rtt_policy(&self) -> ZeroRttPolicy { self.zero_rtt_policy }; "Returns the number of completed connection migrations." => pub const fn migrations_completed(&self) -> u32 { self.migrations_completed }; "Returns `true` if the connection has been closed." => pub const fn is_closed(&self) -> bool { self.closed }; "Returns the effective [`EncryptionLevel`] for incoming application stream data." => pub const fn app_data_level(&self) -> Option<EncryptionLevel> { if matches!(self.level, EncryptionLevel::OneRtt) { Some(EncryptionLevel::OneRtt) } else if matches!(self.level, EncryptionLevel::ZeroRtt) || (matches!(self.level, EncryptionLevel::Handshake) && self.zero_rtt_accepted) { Some(EncryptionLevel::ZeroRtt) } else { None } }; "Returns remaining bytes transmittable before address validation (`u64::MAX` once validated)." => pub const fn remaining_amplification_budget(&self) -> u64 { if self.address_validated { u64::MAX } else { self.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR).saturating_sub(self.bytes_sent_before_validation) } }; "Checks whether `len` bytes can be sent under the RFC 9000 §8.1 3x anti-amplification rule." => pub const fn can_send_bytes(&self, len: usize) -> bool { (len as u64) <= self.remaining_amplification_budget() }; }
+    #[doc = "Returns the active [`EncryptionLevel`]."]
+    #[inline]
+    pub const fn level(&self) -> EncryptionLevel {
+        self.level
+    }
+    #[doc = "Returns `true` if `0-RTT` early-data has been accepted on this connection."]
+    #[inline]
+    pub const fn zero_rtt_accepted(&self) -> bool {
+        self.zero_rtt_accepted
+    }
+    #[doc = "Returns `true` if TLS ALPN `h3` has been negotiated."]
+    #[inline]
+    pub const fn alpn_h3_negotiated(&self) -> bool {
+        self.alpn_h3_negotiated
+    }
+    #[doc = "Returns `true` if the TLS 1.3 handshake has been confirmed (`1-RTT` active)."]
+    #[inline]
+    pub const fn handshake_confirmed(&self) -> bool {
+        self.handshake_confirmed
+    }
+    #[doc = "Returns `true` if the peer address has been validated."]
+    #[inline]
+    pub const fn address_validated(&self) -> bool {
+        self.address_validated
+    }
+    #[doc = "Returns the current `1-RTT` key phase bit."]
+    #[inline]
+    pub const fn key_phase(&self) -> bool {
+        self.key_phase
+    }
+    #[doc = "Returns the number of `1-RTT` key-phase flips observed."]
+    #[inline]
+    pub const fn key_updates(&self) -> u32 {
+        self.key_updates
+    }
+    #[doc = "Returns the active [`ZeroRttPolicy`]."]
+    #[inline]
+    pub const fn zero_rtt_policy(&self) -> ZeroRttPolicy {
+        self.zero_rtt_policy
+    }
+    #[doc = "Returns the number of completed connection migrations."]
+    #[inline]
+    pub const fn migrations_completed(&self) -> u32 {
+        self.migrations_completed
+    }
+    #[doc = "Returns `true` if the connection has been closed."]
+    #[inline]
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+    #[doc = "Returns the effective [`EncryptionLevel`] for incoming application stream data."]
+    #[inline]
+    pub const fn app_data_level(&self) -> Option<EncryptionLevel> {
+        if matches!(self.level, EncryptionLevel::OneRtt) {
+            Some(EncryptionLevel::OneRtt)
+        } else if matches!(self.level, EncryptionLevel::ZeroRtt) || (matches!(self.level, EncryptionLevel::Handshake) && self.zero_rtt_accepted) {
+            Some(EncryptionLevel::ZeroRtt)
+        } else {
+            None
+        }
+    }
+    #[doc = "Returns remaining bytes transmittable before address validation (`u64::MAX` once validated)."]
+    #[inline]
+    pub const fn remaining_amplification_budget(&self) -> u64 {
+        if self.address_validated {
+            u64::MAX
+        } else {
+            self.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR).saturating_sub(self.bytes_sent_before_validation)
+        }
+    }
+    #[doc = "Checks whether `len` bytes can be sent under the RFC 9000 §8.1 3x anti-amplification rule."]
+    #[inline]
+    pub const fn can_send_bytes(&self, len: usize) -> bool {
+        (len as u64) <= self.remaining_amplification_budget()
+    }
     #[inline(always)]
     pub(crate) const fn is_one_rtt_open(&self) -> bool {
         !self.closed && matches!(self.level, EncryptionLevel::OneRtt)

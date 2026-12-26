@@ -23,16 +23,22 @@ use marbhttp_header_secure::{
     ByteSink,
 };
 
-pub_consts! {
-    "RFC 9298 §5 / RFC 9484 §6 default MASQUE datagram Context ID (`0x00`)." => MASQUE_CONTEXT_ID_ZERO: u64 = 0x00;
-    "RFC 9484 §4.7.1 `ADDRESS_ASSIGN` HTTP Capsule type identifier (`0x01`)." => CAPSULE_TYPE_ADDRESS_ASSIGN: u64 = 0x01;
-    "RFC 9484 §4.7.2 `ADDRESS_REQUEST` HTTP Capsule type identifier (`0x02`)." => CAPSULE_TYPE_ADDRESS_REQUEST: u64 = 0x02;
-    "RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` HTTP Capsule type identifier (`0x03`)." => CAPSULE_TYPE_ROUTE_ADVERTISEMENT: u64 = 0x03;
-    "Maximum number of address or route entries permitted in a single RFC 9484 IP capsule (`8192`)." => MAX_MASQUE_IP_ENTRIES: usize = 8192;
-    "RFC 9298 Extended CONNECT `:protocol` token for CONNECT-UDP (`\"connect-udp\"`)." => PROTOCOL_CONNECT_UDP: &[u8] = b"connect-udp";
-    "RFC 9484 Extended CONNECT `:protocol` token for CONNECT-IP (`\"connect-ip\"`)." => PROTOCOL_CONNECT_IP: &[u8] = b"connect-ip";
-    "RFC 9297 §3.4 Structured Field header enabling the HTTP Capsule Protocol (`capsule-protocol: ?1`)." => CAPSULE_PROTOCOL_HEADER: (&[u8], &[u8]) = (b"capsule-protocol", b"?1");
-}
+#[doc = "RFC 9298 §5 / RFC 9484 §6 default MASQUE datagram Context ID (`0x00`)."]
+pub const MASQUE_CONTEXT_ID_ZERO: u64 = 0x00;
+#[doc = "RFC 9484 §4.7.1 `ADDRESS_ASSIGN` HTTP Capsule type identifier (`0x01`)."]
+pub const CAPSULE_TYPE_ADDRESS_ASSIGN: u64 = 0x01;
+#[doc = "RFC 9484 §4.7.2 `ADDRESS_REQUEST` HTTP Capsule type identifier (`0x02`)."]
+pub const CAPSULE_TYPE_ADDRESS_REQUEST: u64 = 0x02;
+#[doc = "RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` HTTP Capsule type identifier (`0x03`)."]
+pub const CAPSULE_TYPE_ROUTE_ADVERTISEMENT: u64 = 0x03;
+#[doc = "Maximum number of address or route entries permitted in a single RFC 9484 IP capsule (`8192`)."]
+pub const MAX_MASQUE_IP_ENTRIES: usize = 8192;
+#[doc = "RFC 9298 Extended CONNECT `:protocol` token for CONNECT-UDP (`\"connect-udp\"`)."]
+pub const PROTOCOL_CONNECT_UDP: &[u8] = b"connect-udp";
+#[doc = "RFC 9484 Extended CONNECT `:protocol` token for CONNECT-IP (`\"connect-ip\"`)."]
+pub const PROTOCOL_CONNECT_IP: &[u8] = b"connect-ip";
+#[doc = "RFC 9297 §3.4 Structured Field header enabling the HTTP Capsule Protocol (`capsule-protocol: ?1`)."]
+pub const CAPSULE_PROTOCOL_HEADER: (&[u8], &[u8]) = (b"capsule-protocol", b"?1");
 
 #[doc = "Decodes a single-pass MASQUE datagram payload (`Context ID` VarInt + payload) per RFC 9298 §5 / RFC 9484 §6."]
 #[inline]
@@ -85,14 +91,46 @@ pub fn encode_h3_masque_datagram<S: ByteSink + ?Sized>(stream_id: u64, context_i
     })
 }
 
-doc_struct! { /// A single assigned IP prefix entry from an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` capsule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct AssignedAddress { "Request ID correlating with an `ADDRESS_REQUEST` (`0` if unsolicited)." => pub request_id: u64, "Assigned IPv4 or IPv6 network address (all host bits zero)." => pub addr: IpAddr, "Prefix length in bits (`1..=32` for IPv4, `1..=128` for IPv6)." => pub prefix_len: u8 } }
-doc_struct! { /// A single requested IP prefix entry from an RFC 9484 §4.7.2 `ADDRESS_REQUEST` capsule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct RequestedAddress { "Client-chosen request ID (`<= MAX_VARINT`)." => pub request_id: u64, "Requested IPv4 or IPv6 network address (all zeroes when `prefix_len == 0`, host bits zero otherwise)." => pub addr: IpAddr, "Requested prefix length in bits (`0..=32` for IPv4, `0..=128` for IPv6)." => pub prefix_len: u8 } }
-doc_struct! { /// A single inclusive IP address range entry from an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` capsule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct IpAddressRange { "Inclusive starting IPv4 or IPv6 address." => pub start: IpAddr, "Inclusive ending IPv4 or IPv6 address (same IP version as `start`, `start <= end`)." => pub end: IpAddr, "IP protocol number (`0` matches all IP protocols)." => pub ip_protocol: u8 } }
-doc_enum! { /// Zero-copy decoded RFC 9484 IP-proxying HTTP Capsule backed by borrowing iterators.
-#[derive(Clone, Copy, Debug)] pub enum IpCapsule<'a> { "RFC 9484 §4.7.1 `ADDRESS_ASSIGN` (`0x01`)." => AddressAssign(AssignedAddressIter<'a>); "RFC 9484 §4.7.2 `ADDRESS_REQUEST` (`0x02`)." => AddressRequest(RequestedAddressIter<'a>); "RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` (`0x03`)." => RouteAdvertisement(IpAddressRangeIter<'a>); } }
+/// A single assigned IP prefix entry from an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` capsule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AssignedAddress {
+    #[doc = "Request ID correlating with an `ADDRESS_REQUEST` (`0` if unsolicited)."]
+    pub request_id: u64,
+    #[doc = "Assigned IPv4 or IPv6 network address (all host bits zero)."]
+    pub addr: IpAddr,
+    #[doc = "Prefix length in bits (`1..=32` for IPv4, `1..=128` for IPv6)."]
+    pub prefix_len: u8,
+}
+/// A single requested IP prefix entry from an RFC 9484 §4.7.2 `ADDRESS_REQUEST` capsule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RequestedAddress {
+    #[doc = "Client-chosen request ID (`<= MAX_VARINT`)."]
+    pub request_id: u64,
+    #[doc = "Requested IPv4 or IPv6 network address (all zeroes when `prefix_len == 0`, host bits zero otherwise)."]
+    pub addr: IpAddr,
+    #[doc = "Requested prefix length in bits (`0..=32` for IPv4, `0..=128` for IPv6)."]
+    pub prefix_len: u8,
+}
+/// A single inclusive IP address range entry from an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` capsule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IpAddressRange {
+    #[doc = "Inclusive starting IPv4 or IPv6 address."]
+    pub start: IpAddr,
+    #[doc = "Inclusive ending IPv4 or IPv6 address (same IP version as `start`, `start <= end`)."]
+    pub end: IpAddr,
+    #[doc = "IP protocol number (`0` matches all IP protocols)."]
+    pub ip_protocol: u8,
+}
+/// Zero-copy decoded RFC 9484 IP-proxying HTTP Capsule backed by borrowing iterators.
+#[derive(Clone, Copy, Debug)]
+pub enum IpCapsule<'a> {
+    #[doc = "RFC 9484 §4.7.1 `ADDRESS_ASSIGN` (`0x01`)."]
+    AddressAssign(AssignedAddressIter<'a>),
+    #[doc = "RFC 9484 §4.7.2 `ADDRESS_REQUEST` (`0x02`)."]
+    AddressRequest(RequestedAddressIter<'a>),
+    #[doc = "RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` (`0x03`)."]
+    RouteAdvertisement(IpAddressRangeIter<'a>),
+}
 #[doc = "Zero-allocation borrowing iterator over validated [`AssignedAddress`] entries."]
 #[derive(Clone, Copy, Debug)]
 pub struct AssignedAddressIter<'a> {
