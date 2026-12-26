@@ -203,7 +203,7 @@ compact_items! {
         for e in [E::Incomplete, E::BodyTooLarge, E::MalformedChunkSize, E::ChunkSizeOverflow, E::MalformedChunkExtension, E::MissingChunkTerminator, E::MalformedTrailer, E::MalformedContentLength, E::FramingConflict, E::OverheadTooLarge] {
             assert!(!format!("{e}").is_empty() && format!("{e}") != format!("{e:?}"));
         }
-        assert!(core::mem::size_of::<BodyDecoder>() < 136);
+        assert!(core::mem::size_of::<BodyDecoder>() < 136 && core::mem::size_of::<BodyEncoder>() <= 24);
         for_cases!(
             |hex: &[u8], sz: usize, win: usize| {
                 let pay: Vec<u8> = (0..sz).map(|i| (i & 0xFF) as u8).collect();
@@ -870,25 +870,12 @@ mod chunked_long_hex_overhead_and_short_trailer_guards {
             wire.extend_from_slice(b"0\r\n\r\n");
             let (cfg, mut eager) = (BodyConfig::new().with_max_body(1 << 20), Vec::new());
             assert_eq!((decode_chunked_with(&wire, &cfg, |d| eager.extend_from_slice(d)).unwrap(), eager.as_slice()), (wire.len(), expected.as_slice()));
-            fn check_split<D>(dec: &mut D, wire: &[u8], step_sz: usize, mut step_fn: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, BodyError>, wire_read: impl Fn(&D) -> u64, is_done: impl Fn(&D) -> bool) -> Vec<u8> {
-                let (mut pos, mut end, mut out) = (0usize, step_sz.min(wire.len()), Vec::new());
-                while !is_done(dec) {
-                    match step_fn(dec, &wire[pos..end]).unwrap() {
-                        Step::Data { data, consumed } => { out.extend_from_slice(data); pos += consumed; }
-                        Step::End { consumed, .. } => { pos += consumed; assert_eq!(wire_read(dec), pos as u64); break; }
-                        Step::Incomplete { consumed } => { pos += consumed; end = (end + step_sz).min(wire.len()); }
-                    }
-                    assert_eq!(wire_read(dec), pos as u64);
-                    if pos == end { end = (end + step_sz).min(wire.len()); }
-                }
-                assert!(is_done(dec)); out
-            }
             let steps: &[usize] = if cfg!(debug_assertions) { &[64, 1024, 4096, wire.len()] } else { &[1, 7, 64, 1024, 4096, wire.len()] };
             for &step_sz in steps {
                 let (mut dec, mut bdec) = (ChunkedDecoder::new(cfg), BodyDecoder::new(Framing::Chunked, cfg).unwrap());
-                let out = check_split(&mut dec, &wire, step_sz, ChunkedDecoder::step, ChunkedDecoder::wire_read, ChunkedDecoder::is_done);
+                let out = crate::common::check_split(&mut dec, &wire, step_sz, ChunkedDecoder::step, ChunkedDecoder::wire_read, ChunkedDecoder::is_done);
                 assert_eq!((dec.finish_eof(), out.as_slice()), (Ok(()), expected.as_slice()), "ChunkedDecoder mismatch at step_sz={step_sz}");
-                let bout = check_split(&mut bdec, &wire, step_sz, BodyDecoder::step, BodyDecoder::wire_read, BodyDecoder::is_done);
+                let bout = crate::common::check_split(&mut bdec, &wire, step_sz, BodyDecoder::step, BodyDecoder::wire_read, BodyDecoder::is_done);
                 assert_eq!((bdec.finish_eof(), bout.as_slice()), (Ok(()), expected.as_slice()), "BodyDecoder mismatch at step_sz={step_sz}");
             }
             assert_eq!((decode_chunked_with(b"10000000000000000\r\n", &cfg, |_| {}), decode_chunked_with(b"ffffffffffffffff\r\n", &cfg, |_| {})), (Err(BodyError::ChunkSizeOverflow), Err(BodyError::BodyTooLarge)));
@@ -1063,61 +1050,31 @@ mod chunked_trailer_and_hash_guards {
 
         #[cfg(feature = "alloc")] #[test] fn body_decoder_collect_bounded_single_pass_chunked_latching_and_resumable_incomplete() {
             use marbhttp_body::{BodyDecoder, BodyError, Framing};
-            let cfg = BodyConfig::new().with_max_body(64);
-            let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\nNEXT";
+            let (cfg, wire) = (BodyConfig::new().with_max_body(64), b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\nNEXT");
             let mut dec = BodyDecoder::new(Framing::Chunked, cfg).unwrap();
             let (col, consumed) = dec.collect_bounded(wire).unwrap();
             assert_eq!((col.body.as_slice(), col.trailers.as_slice(), consumed, dec.is_done(), dec.total_decoded(), &wire[consumed..]), (b"hello world".as_slice(), [(b"X-A".to_vec(), b"1".to_vec()), (b"X-B".to_vec(), b"2".to_vec())].as_slice(), wire.len() - 4, true, 11, b"NEXT".as_slice()));
-
-            // Incomplete on fresh chunked decoder MUST NOT latch so caller can retry with full buffer.
             let mut dec_inc = BodyDecoder::new(Framing::Chunked, cfg).unwrap();
-            assert_eq!(dec_inc.collect_bounded(&wire[..12]), Err(BodyError::Incomplete));
-            assert!(!dec_inc.is_done());
+            assert_eq!((dec_inc.collect_bounded(&wire[..12]), dec_inc.is_done()), (Err(BodyError::Incomplete), false));
             let (col2, consumed2) = dec_inc.collect_bounded(wire).unwrap();
             assert_eq!((col2.body.as_slice(), consumed2, dec_inc.is_done()), (b"hello world".as_slice(), wire.len() - 4, true));
-
-            // Non-Incomplete error on fresh chunked decoder MUST latch.
             let mut dec_err = BodyDecoder::new(Framing::Chunked, BodyConfig::new().with_max_body(4)).unwrap();
-            assert_eq!(dec_err.collect_bounded(b"5\r\nhello\r\n0\r\n\r\n"), Err(BodyError::BodyTooLarge));
-            assert_eq!(dec_err.collect_bounded(b"1\r\na\r\n0\r\n\r\n"), Err(BodyError::BodyTooLarge));
+            assert_eq!((dec_err.collect_bounded(b"5\r\nhello\r\n0\r\n\r\n"), dec_err.collect_bounded(b"1\r\na\r\n0\r\n\r\n")), (Err(BodyError::BodyTooLarge), Err(BodyError::BodyTooLarge)));
         }
 
         #[test] fn decode_chunked_truncated_oversized_chunk_under_100kib_returns_body_too_large() {
-            use marbhttp_body::{decode_chunked_with, BodyError};
-            // Previously rem_max was skipped when max_body < 100 KiB, causing truncated oversized chunks to return Incomplete instead of BodyTooLarge.
-            let mut wire = Vec::new();
-            for _ in 0..5 { wire.extend_from_slice(b"10\r\n0123456789abcdef\r\n"); }
-            wire.extend_from_slice(b"20\r\npartial_only"); // 5*16 + 32 = 112 > max_body 96, truncated before payload ends
-            let cfg = BodyConfig::new().with_max_body(96);
-            assert_eq!(decode_chunked_with(&wire, &cfg, |_| {}), Err(BodyError::BodyTooLarge));
+            let wire = [b"10\r\n0123456789abcdef\r\n".repeat(5), b"20\r\npartial_only".to_vec()].concat();
+            assert_eq!(marbhttp_body::decode_chunked_with(&wire, &BodyConfig::new().with_max_body(96), |_| {}), Err(BodyError::BodyTooLarge));
         }
 
         #[cfg(feature = "std")] #[test] fn body_reader_next_frame_coalesces_buffered_chunks_and_handles_spill_cap() {
             use marbhttp_body::{Body, BodyDecoder, BodyFrame, BodyReader, Framing};
             use std::io::{self, Cursor, ErrorKind, Read};
-
             struct CountingReader<'a> { data: &'a [u8], pos: usize, reads: usize }
-            impl Read for CountingReader<'_> {
-                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                    self.reads += 1;
-                    let rem = &self.data[self.pos..];
-                    let n = rem.len().min(buf.len());
-                    buf[..n].copy_from_slice(&rem[..n]);
-                    self.pos += n;
-                    Ok(n)
-                }
-            }
-
+            impl Read for CountingReader<'_> { fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.reads += 1; let rem = &self.data[self.pos..]; let n = rem.len().min(buf.len()); buf[..n].copy_from_slice(&rem[..n]); self.pos += n; Ok(n) } }
             let wire = b"1\r\na\r\n1\r\nb\r\n1\r\nc\r\n1\r\nd\r\n1\r\ne\r\n0\r\nX-T: ok\r\n\r\n";
             let mut reader = BodyReader::<_, _, 64>::new(CountingReader { data: wire, pos: 0, reads: 0 }, BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
-            let first = reader.next_frame().unwrap();
-            assert_eq!(first, Some(BodyFrame::Data(b"abcde".to_vec())));
-            let second = reader.next_frame().unwrap();
-            assert_eq!(second, Some(BodyFrame::Trailers(vec![(b"X-T".to_vec(), b"ok".to_vec())])));
-            assert_eq!(reader.next_frame().unwrap(), None);
-            assert_eq!(reader.into_inner().0.reads, 1, "all buffered small chunks should coalesce without extra underlying reads");
-
-            // SpillBuf exact cap exhaustion when a single trailer exceeds max_trailer_line.
+            assert_eq!((reader.next_frame().unwrap(), reader.next_frame().unwrap(), reader.next_frame().unwrap(), reader.into_inner().0.reads), (Some(BodyFrame::Data(b"abcde".to_vec())), Some(BodyFrame::Trailers(vec![(b"X-T".to_vec(), b"ok".to_vec())])), None, 1));
             let huge_trailer = [b"0\r\nX-Huge: ".as_slice(), &[b'z'; 512], b"\r\n\r\n"].concat();
             let mut r_cap = BodyReader::<_, _, 16>::new(Cursor::new(huge_trailer), BodyDecoder::new(Framing::Chunked, BodyConfig::new().with_max_trailer_line(64)).unwrap());
             assert_eq!(r_cap.read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
@@ -1125,57 +1082,26 @@ mod chunked_trailer_and_hash_guards {
 
         #[test] fn in_place_chunked_fast_paths_extensions_long_hex_and_zero_chunk() {
             use marbhttp_body::{decode_chunked_in_place, InPlaceChunkedDecoder, InPlaceStep};
-            let cfg = BodyConfig::new().with_max_body(256 * 1024).with_max_extension(64);
-            let payload_64k = vec![b'A'; 0x10000];
-            let mut wire = Vec::new();
-            wire.extend_from_slice(b"5;a=1\r\nhello\r\n");
-            wire.extend_from_slice(b"10000;k=v\r\n");
-            wire.extend_from_slice(&payload_64k);
-            wire.extend_from_slice(b"\r\n0\r\n\r\n");
+            let (cfg, payload_64k) = (BodyConfig::new().with_max_body(256 * 1024).with_max_extension(64), vec![b'A'; 0x10000]);
+            let wire = [b"5;a=1\r\nhello\r\n10000;k=v\r\n".as_slice(), &payload_64k, b"\r\n0\r\n\r\n"].concat();
             let mut buf_one = wire.clone();
             let d = decode_chunked_in_place(&mut buf_one, &cfg).unwrap();
-            assert_eq!((d.decoded_len, d.consumed, d.trailers_start, d.trailers_end), (5 + 0x10000, wire.len(), wire.len() - 2, wire.len() - 2));
-            assert_eq!(&buf_one[..5], b"hello");
-            assert_eq!(&buf_one[5..5 + 0x10000], payload_64k.as_slice());
-
-            // Streaming in-place step with trailers after 0\r\n.
+            assert_eq!((d.decoded_len, d.consumed, d.trailers_start, d.trailers_end, &buf_one[..5], &buf_one[5..5 + 0x10000]), (5 + 0x10000, wire.len(), wire.len() - 2, wire.len() - 2, b"hello".as_slice(), payload_64k.as_slice()));
             let mut wire_trl = b"5;ext=ok\r\nworld\r\n0\r\nX-Trl: 1\r\n\r\n".to_vec();
-            let mut dec = InPlaceChunkedDecoder::new(cfg);
-            let step = dec.step(&mut wire_trl).unwrap();
-            assert!(matches!(step, InPlaceStep::End { written: 5, consumed, .. } if consumed == wire_trl.len()));
-            assert_eq!(&wire_trl[..5], b"world");
+            assert!(matches!(InPlaceChunkedDecoder::new(cfg).step(&mut wire_trl).unwrap(), InPlaceStep::End { written: 5, consumed, .. } if consumed == wire_trl.len()) && &wire_trl[..5] == b"world");
         }
 
         #[cfg(feature = "std")] #[test] fn body_writer_finish_with_trailers_atomicity_empty_small_and_large() {
             use marbhttp_body::{BodyEncoder, BodyWriter, Framing};
             use std::io::{ErrorKind, Write};
-            // Empty trailers fast path.
-            let mut w_empty = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
-            w_empty.write_all(b"hi").unwrap();
-            let out_empty = w_empty.finish_with_trailers(core::iter::empty::<(&[u8], &[u8])>()).unwrap();
-            assert_eq!(out_empty, b"2\r\nhi\r\n0\r\n\r\n");
-
-            // Small trailers (<= 256B stack path) + rollback on invalid trailer.
-            let mut w_small = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
-            w_small.write_all(b"ok").unwrap();
-            let out_small = w_small.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())]).unwrap();
-            assert_eq!(out_small, b"2\r\nok\r\n0\r\nX-A: 1\r\n\r\n");
-
-            let mut sink_small = Vec::new();
-            let err_small = BodyWriter::new(&mut sink_small, BodyEncoder::new(Framing::Chunked)).finish_with_trailers([(b"X-Good".as_slice(), b"1".as_slice()), (b"Bad Name".as_slice(), b"2".as_slice())]).unwrap_err();
-            assert_eq!(err_small.kind(), ErrorKind::InvalidInput);
-            assert!(sink_small.is_empty(), "0 bytes must reach inner sink on small trailer validation error");
-
-            // Large trailers (> 2048B heap path) + rollback on invalid trailing header.
-            let big_val = vec![b'v'; 2500];
-            let w_large = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
-            let out_large = w_large.finish_with_trailers([(b"X-Big".as_slice(), big_val.as_slice())]).unwrap();
+            let (mut w_empty, mut w_small, big_val) = (BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)), BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)), vec![b'v'; 2500]);
+            w_empty.write_all(b"hi").unwrap(); w_small.write_all(b"ok").unwrap();
+            assert_eq!((w_empty.finish_with_trailers(core::iter::empty::<(&[u8], &[u8])>()).unwrap().as_slice(), w_small.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())]).unwrap().as_slice()), (b"2\r\nhi\r\n0\r\n\r\n".as_slice(), b"2\r\nok\r\n0\r\nX-A: 1\r\n\r\n".as_slice()));
+            let (mut sink_small, mut sink_large) = (Vec::new(), Vec::new());
+            assert_eq!((BodyWriter::new(&mut sink_small, BodyEncoder::new(Framing::Chunked)).finish_with_trailers([(b"X-Good".as_slice(), b"1".as_slice()), (b"Bad Name".as_slice(), b"2".as_slice())]).unwrap_err().kind(), sink_small.is_empty()), (ErrorKind::InvalidInput, true));
+            let out_large = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)).finish_with_trailers([(b"X-Big".as_slice(), big_val.as_slice())]).unwrap();
             assert!(out_large.starts_with(b"0\r\nX-Big: ") && out_large.ends_with(b"\r\n\r\n"));
-
-            let mut sink_large = Vec::new();
-            let err_large = BodyWriter::new(&mut sink_large, BodyEncoder::new(Framing::Chunked)).finish_with_trailers([(b"X-Big".as_slice(), big_val.as_slice()), (b"X-Bad\r\n".as_slice(), b"x".as_slice())]).unwrap_err();
-            assert_eq!(err_large.kind(), ErrorKind::InvalidInput);
-            assert!(sink_large.is_empty(), "0 bytes must reach inner sink on >2048B trailer validation error");
+            assert_eq!((BodyWriter::new(&mut sink_large, BodyEncoder::new(Framing::Chunked)).finish_with_trailers([(b"X-Big".as_slice(), big_val.as_slice()), (b"X-Bad\r\n".as_slice(), b"x".as_slice())]).unwrap_err().kind(), sink_large.is_empty()), (ErrorKind::InvalidInput, true));
         }
     }
 }

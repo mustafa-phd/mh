@@ -192,14 +192,13 @@ mod multipart_guards {
 }
 
 mod p0_p1_guards {
-    use super::mp_common;
+    use super::drive_multipart as drive_mp;
     use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartError, MultipartStep};
     use marbhttp_body::{BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, DrainStep, Framing, SliceSink, Step};
     use marbhttp_header_secure::compact_items;
 
     compact_items! {
-        type Hdr = (Vec<u8>, Vec<u8>);
-        fn decode_multipart_split(wire: &[u8], bnd: &[u8], cfg: MultipartConfig, step_size: usize) -> Result<Vec<mp_common::Part<Hdr>>, MultipartError> { mp_common::drive_multipart(bnd, wire, cfg, step_size, |n, v, _| (n.to_vec(), v.to_vec())) }
+        fn decode_multipart_split(wire: &[u8], bnd: &[u8], cfg: MultipartConfig, step_size: usize) -> Result<Vec<super::mp_common::Part<super::Hdr>>, MultipartError> { drive_mp(bnd, wire, cfg, step_size) }
 
         #[test] fn body_decoder_interleaved_step_trailers_drain_max_body_no_bypass_or_underflow() {
             let (chunk, mut dec) = (b"10\r\n0123456789abcdef\r\n", BodyDecoder::new(Framing::Chunked, BodyConfig::new().with_max_body(48)).unwrap());

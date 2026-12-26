@@ -17,7 +17,7 @@ use marbhttp_header_secure::{
     binary_http::write_atomic,
     compact_items,
     content_disposition::_parse_disposition_raw_strict,
-    doc_struct_enum, trim_ows, value_control_free, ByteSink, SinkOverflow, SliceSink, HEX_LUT, TE_TOKEN_CHARS,
+    doc_struct_enum, trim_ows, value_control_free, ByteSink, SinkOverflow, SliceSink, TE_TOKEN_CHARS,
 };
 
 use crate::{find_byte_simd, find_simd_32_16, find_two_bytes_simd, is_common_hdr_byte, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name};
@@ -146,23 +146,21 @@ compact_items! {
             let cd = parse_content_disposition(val)?;
             self.last_cd = CdCache::store(val, cd);
             let Some(raw_name) = cd.name else { return if rules.allowlist_only { Err(ME::FieldNotAllowed) } else { Ok(()) }; };
-            let matched = if find_byte_simd(raw_name, b'\\').is_none() {
-                rules.rules.iter().find(|r| r.name == raw_name)
-            } else {
-                let (mut stack, mut len, mut overflowed) = ([0u8; 256], 0usize, false);
-                walk_quoted_pairs(raw_name, is_strict_ctl, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
-                    bail_if!(is_strict_ctl(c), ME::InvalidContentDisposition);
-                    if len < stack.len() { stack[len] = c; len += 1; } else { overflowed = true; }
-                    Ok(())
-                })?;
-                if !overflowed {
-                    rules.rules.iter().find(|r| r.name == &stack[..len])
-                } else {
-                    let mut found = None;
-                    for r in rules.rules {
-                        if r.name.len() > stack.len() && r.name.len() <= raw_name.len() && unescaped_name_eq(raw_name, r.name)? { found = Some(r); break; }
+            let matched = match find_byte_simd(raw_name, b'\\') {
+                None => rules.rules.iter().find(|r| r.name == raw_name),
+                Some(bs) => {
+                    let (mut stack, mut len, mut overflowed) = ([0u8; 256], bs.min(256), bs > 256);
+                    stack[..len].copy_from_slice(&raw_name[..len]);
+                    walk_quoted_pairs(&raw_name[bs..], is_strict_ctl, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
+                        bail_if!(is_strict_ctl(c), ME::InvalidContentDisposition);
+                        if !overflowed && len < stack.len() { stack[len] = c; len += 1; } else { overflowed = true; }
+                        Ok(())
+                    })?;
+                    if !overflowed {
+                        rules.rules.iter().find(|r| r.name == &stack[..len])
+                    } else {
+                        rules.rules.iter().find(|r| r.name.len() > stack.len() && r.name.len() <= raw_name.len() && unescaped_name_eq(raw_name, r.name).unwrap_or(false))
                     }
-                    found
                 }
             };
             if let Some(rule) = matched { self.flags |= MP_FLG_ALLOWED; if let Some(lim) = rule.max_body { self.active_part_max_body = self.active_part_max_body.min(lim); } Ok(()) } else if rules.allowlist_only { Err(ME::FieldNotAllowed) } else { Ok(()) }
@@ -221,56 +219,30 @@ compact_items! {
         bail_if!(!media[..slash].eq_ignore_ascii_case(b"multipart") || validate_token_name(&media[slash + 1..]).is_none(), ME::InvalidBoundary);
         let (mut params, mut found) = (trim_ows(&rest[semi + 1..]), None); bail_if!(params.is_empty(), ME::InvalidBoundary); while !params.is_empty() { let (name, val, quoted, next) = next_param(params, ME::InvalidBoundary)?; if !quoted { bail_if!(validate_token_name(val).is_none(), ME::InvalidBoundary); }
             if name.len() == 8 && name.eq_ignore_ascii_case(b"boundary") { bail_if!(found.is_some(), ME::InvalidBoundary); found = Some((val, quoted)); } params = next; } found.ok_or(ME::InvalidBoundary) }
-    #[doc = "Extracts and strictly validates the `boundary` parameter from a `Content-Type: multipart/...` header (zero-copy)."] pub fn extract_multipart_boundary(content_type: &[u8], max_len: usize) -> Result<&[u8], ME> { let (raw, quoted) = parse_multipart_ct_boundary(content_type)?; bail_if!(quoted && raw.contains(&b'\\'), ME::InvalidBoundary); validate_boundary(raw, max_len)?; Ok(raw) }
+    #[doc = "Extracts and strictly validates the `boundary` parameter from a `Content-Type: multipart/...` header (zero-copy)."] pub fn extract_multipart_boundary(content_type: &[u8], max_len: usize) -> Result<&[u8], ME> { let (raw, quoted) = parse_multipart_ct_boundary(content_type)?; bail_if!(quoted && find_byte_simd(raw, b'\\').is_some(), ME::InvalidBoundary); validate_boundary(raw, max_len)?; Ok(raw) }
     fn decode_rfc8187_utf8_into<S: ByteSink + ?Sized>(ext_value: &[u8], out: &mut S) -> Result<usize, ME> {
-        bail_if!(ext_value.get(5) != Some(&b'\'') || !ext_value[..5].eq_ignore_ascii_case(b"utf-8"), ME::InvalidContentDisposition);
-        let mut i = 6usize;
-        while i < ext_value.len() && ext_value[i] != b'\'' {
-            let b = ext_value[i];
-            bail_if!(!b.is_ascii_alphanumeric() && b != b'-', ME::InvalidContentDisposition);
-            i += 1;
-        }
-        bail_if!(i >= ext_value.len(), ME::InvalidContentDisposition);
-        let lang = &ext_value[6..i];
-        bail_if!(!lang.is_empty() && (lang[0] == b'-' || lang[lang.len() - 1] == b'-'), ME::InvalidContentDisposition);
-        let val = &ext_value[i + 1..];
-        let (mut j, mut w) = (0usize, 0usize);
-        while j < val.len() {
-            let start = j;
-            while j < val.len() && is_attr_char(val[j]) { j += 1; }
-            if j > start { out.try_extend_from_slice(&val[start..j])?; w += j - start; }
-            if j == val.len() { break; }
-            bail_if!(val[j] != b'%' || j + 2 >= val.len(), ME::InvalidContentDisposition);
-            let (hi, lo) = (HEX_LUT[val[j + 1] as usize], HEX_LUT[val[j + 2] as usize]);
-            bail_if!((hi | lo) == 0xFF, ME::InvalidContentDisposition);
-            let decoded = (hi << 4) | lo;
-            bail_if!(decoded < 0x20 || decoded == 0x7F, ME::InvalidContentDisposition);
-            out.try_push(decoded)?;
-            w += 1;
-            j += 3;
-        }
-        Ok(w)
+        use marbhttp_header_secure::content_disposition::{DispositionError, _parse_ext_value};
+        let ev = _parse_ext_value(ext_value).map_err(|_| ME::InvalidContentDisposition)?;
+        bail_if!(!ev.charset.eq_ignore_ascii_case(b"utf-8"), ME::InvalidContentDisposition);
+        ev.decode(out).map_err(|e| if e == DispositionError::BufferTooSmall { ME::SinkOverflow } else { ME::InvalidContentDisposition })
     }
     #[doc = "Decodes an RFC 8187 `UTF-8'<lang>'<pct-encoded>` parameter value into `buf` with strict percent-escape, control-byte, and UTF-8 validation."]
     pub fn decode_rfc8187_utf8<'b>(ext_value: &[u8], buf: &'b mut [u8]) -> Result<&'b str, ME> {
         let w = decode_rfc8187_utf8_into(ext_value, &mut SliceSink::new(buf))?;
+        bail_if!(find_byte_simd(&buf[..w], b'\t').is_some(), ME::InvalidContentDisposition);
         core::str::from_utf8(&buf[..w]).map_err(|_| ME::InvalidContentDisposition)
     }
-    #[doc = "Unescapes an RFC 9110 `quoted-string` payload (processing `\\<char>` escapes) into `buf`."]
-    pub fn unescape_quoted_string<'b>(raw: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8], ME> {
+    #[inline] fn unescape_into<'b, const STRICT_CTL: bool>(raw: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8], ME> {
         let mut w = 0usize;
-        walk_quoted_pairs(raw, is_ctl_byte, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| { bail_if!(w >= buf.len(), ME::SinkOverflow); buf[w] = c; w += 1; Ok(()) })?;
-        Ok(&buf[..w])
-    }
-    #[inline] fn unescape_param_no_ctl<'b>(raw: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8], ME> {
-        let mut w = 0usize;
-        walk_quoted_pairs(raw, is_strict_ctl, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
-            bail_if!(is_strict_ctl(c), ME::InvalidContentDisposition);
+        walk_quoted_pairs(raw, if STRICT_CTL { is_strict_ctl } else { is_ctl_byte }, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
+            bail_if!(STRICT_CTL && is_strict_ctl(c), ME::InvalidContentDisposition);
             bail_if!(w >= buf.len(), ME::SinkOverflow);
             buf[w] = c; w += 1; Ok(())
         })?;
         Ok(&buf[..w])
     }
+    #[doc = "Unescapes an RFC 9110 `quoted-string` payload (processing `\\<char>` escapes) into `buf`."] #[inline] pub fn unescape_quoted_string<'b>(raw: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8], ME> { unescape_into::<false>(raw, buf) }
+    #[inline] fn unescape_param_no_ctl<'b>(raw: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8], ME> { unescape_into::<true>(raw, buf) }
     impl ContentDisposition<'_> {
         #[doc = "Percent-decodes `filename*` (RFC 8187 `UTF-8''...`) into `buf`, validating escapes and UTF-8."] #[inline] pub fn decode_filename_ext<'b>(&self, buf: &'b mut [u8]) -> Result<Option<&'b str>, ME> { self.filename_ext.map(|raw| decode_rfc8187_utf8(raw, buf)).transpose() }
         #[doc = "Unescapes RFC 9110 `quoted-pair` sequences in `name` into `buf` while strictly rejecting control bytes."] #[inline] pub fn unescape_name<'b>(&self, buf: &'b mut [u8]) -> Result<Option<&'b [u8]>, ME> { self.name.map(|raw| unescape_param_no_ctl(raw, buf)).transpose() }
@@ -290,9 +262,9 @@ compact_items! {
             Ok(Self {
                 kind,
                 name: cd.name,
-                name_quoted: cd.name.is_some_and(|s| s.contains(&b'\\')),
+                name_quoted: cd.name.is_some_and(|s| find_byte_simd(s, b'\\').is_some()),
                 filename: cd.filename,
-                filename_quoted: cd.filename.is_some_and(|s| s.contains(&b'\\')),
+                filename_quoted: cd.filename.is_some_and(|s| find_byte_simd(s, b'\\').is_some()),
                 filename_ext,
             })
         }
@@ -420,7 +392,7 @@ compact_items! {
         let filename = if let Some(raw_ext) = cd.filename_ext {
             let mut buf = alloc::vec::Vec::with_capacity(raw_ext.len().saturating_sub(7));
             decode_rfc8187_utf8_into(raw_ext, &mut buf)?;
-            core::str::from_utf8(&buf).map_err(|_| ME::InvalidContentDisposition)?;
+            bail_if!(find_byte_simd(&buf, b'\t').is_some(), ME::InvalidContentDisposition);
             Some(buf)
         } else { unescape_owned(cd.filename)? };
         Ok((name, filename))
