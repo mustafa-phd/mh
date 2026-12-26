@@ -105,4 +105,86 @@ compact_items! {
         w_bad.write_all(b"ok").unwrap();
         assert_eq!(w_bad.finish_with_trailers([(b"Bad Name".as_slice(), b"v".as_slice())]).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
+
+    #[test] fn limited_latches_after_limit_exceeded_without_repolling_inner() {
+        struct CountingBody { polls: usize }
+        impl Body for CountingBody {
+            type Data = &'static [u8]; type Trailers = (); type Error = &'static str;
+            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> { self.polls += 1; Ok(Some(BodyFrame::Data(b"12345"))) }
+        }
+        let mut lim = Limited::new(CountingBody { polls: 0 }, 3);
+        assert_eq!(lim.next_frame(), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 3 })));
+        assert_eq!(lim.get_ref().polls, 1);
+        assert_eq!(lim.next_frame(), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 3 })));
+        assert_eq!(lim.get_ref().polls, 1, "Limited must stay latched and not re-poll inner after LimitExceeded");
+        assert!(!lim.is_end_stream());
+    }
+
+    #[test] fn body_combinators_map_err_and_either_no_std() {
+        use marbhttp_body::{Either, MapErr};
+        struct ErrBody;
+        impl Body for ErrBody {
+            type Data = &'static [u8]; type Trailers = (); type Error = u32;
+            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> { Err(42) }
+        }
+        let mut mapped = ErrBody.map_err(|e| e + 1);
+        assert_eq!(mapped.next_frame(), Err(43));
+        let mut ok_mapped = MapErr::new(Full::new(b"hi".as_slice()), |_| 0u8);
+        assert_eq!((ok_mapped.size_hint(), ok_mapped.next_frame(), ok_mapped.is_end_stream()), (SizeHint::with_exact(2), Ok(Some(BodyFrame::Data(b"hi".as_slice()))), true));
+
+        let mut left: Either<Full<&[u8]>, Empty<&[u8], ()>> = Either::Left(Full::new(b"left".as_slice()));
+        let mut right: Either<Full<&[u8]>, Empty<&[u8], ()>> = Either::Right(Empty::new());
+        assert_eq!((left.size_hint(), left.next_frame(), left.is_end_stream()), (SizeHint::with_exact(4), Ok(Some(BodyFrame::Data(b"left".as_slice()))), true));
+        assert_eq!((right.size_hint(), right.next_frame(), right.is_end_stream()), (SizeHint::with_exact(0), Ok(None), true));
+    }
+
+    #[cfg(feature = "alloc")] #[test] fn box_body_type_erasure_and_collect() {
+        use marbhttp_body::BoxBody;
+        let boxed: BoxBody<&'static [u8], (), &'static str> = Full::new(b"boxed".as_slice()).map_err(|never| match never {}).boxed();
+        assert_eq!(boxed.size_hint(), SizeHint::with_exact(5));
+        let collected = boxed.collect().collect().unwrap();
+        assert!(collected.body == b"boxed" && collected.trailers.is_empty());
+        let empty_boxed: BoxBody<&'static [u8], (), &'static str> = Empty::<&'static [u8], ()>::new().map_err(|never| match never {}).boxed();
+        assert!(empty_boxed.is_end_stream());
+    }
+
+    #[cfg(feature = "std")] #[test] fn body_writer_finish_with_trailers_is_atomic_above_2048_bytes() {
+        use marbhttp_body::{BodyEncoder, BodyWriter, Framing};
+        use std::io::{ErrorKind, Write};
+        let mut out = Vec::new();
+        let mut w = BodyWriter::new(&mut out, BodyEncoder::new(Framing::Chunked));
+        w.write_all(b"ok").unwrap();
+        let before_len = w.encoder().wire_written() as usize;
+        let big_ok = vec![b'a'; 3000];
+        let err = w.finish_with_trailers([(b"X-Large".as_slice(), big_ok.as_slice()), (b"Bad Name".as_slice(), b"v".as_slice())]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(out.len(), before_len, "0 bytes of trailer block may reach inner writer on validation error even when >2048B");
+    }
+
+    #[cfg(feature = "std")] #[test] fn body_writer_write_body_streams_data_trailers_and_errors() {
+        use marbhttp_body::{decode_chunked_with_trailers, BodyConfig, BodyDecoder, BodyEncoder, BodyReader, BodyWriter, Framing, TrailerIter};
+        use std::io::{self, Cursor, ErrorKind};
+
+        // Stream a chunked BodyReader (with data + trailers) directly into a chunked BodyWriter.
+        let src_wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sig: sha256\r\n\r\n";
+        let reader = BodyReader::<_, _, 64>::new(Cursor::new(&src_wire[..]), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+        let wire = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)).write_body(reader).unwrap();
+        let mut body = Vec::new();
+        let dec = decode_chunked_with_trailers(&wire, &BodyConfig::new(), |c| body.extend_from_slice(c)).unwrap();
+        let trls: Vec<_> = TrailerIter::new(dec.trailers, BodyConfig::new()).map(|r| r.unwrap()).collect();
+        assert_eq!((body.as_slice(), trls.len(), trls[0].name, trls[0].value), (b"hello world".as_slice(), 1, b"X-Sig".as_slice(), b"sha256".as_slice()));
+
+        // Stream Full into Content-Length BodyWriter.
+        let cl_wire = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::ContentLength(5))).write_body(Full::new(b"exact".as_slice())).unwrap();
+        assert_eq!(cl_wire, b"exact");
+
+        // Propagate io::Error kind from inner Body.
+        struct IoErrBody;
+        impl Body for IoErrBody {
+            type Data = Vec<u8>; type Trailers = (); type Error = io::Error;
+            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> { Err(io::Error::new(ErrorKind::BrokenPipe, "pipe")) }
+        }
+        let err = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)).write_body(IoErrBody).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    }
 }

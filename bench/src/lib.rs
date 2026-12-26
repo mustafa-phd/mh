@@ -275,7 +275,6 @@ pub mod loopback {
         pub fn h2_connect_client(addr: SocketAddr) -> Result<(TcpStream, H2Connection, Vec<u8>, Vec<u8>), String> { let (mut c, mut cli, mut w, rb) = (tcp_connect(addr)?, H2Connection::new_client(H2Config::new()), Vec::new(), Vec::new()); dbg(cli.write_client_preface(&mut w).and_then(|_| cli.send_local_settings(&mut w)))?; c.write_all(&w).map_err(|e| e.to_string())?; Ok((c, cli, w, rb)) }
         fn graceful_close(st: &mut TcpStream) { let _ = (st.flush(), st.shutdown(Shutdown::Write), st.set_read_timeout(Some(Duration::from_millis(50)))); let mut sink = [0u8; 256]; while st.read(&mut sink).is_ok_and(|n| n > 0) {} }
         pub fn serve_h2_conn(mut st: TcpStream, get_body: &[u8], err_msg: &[u8]) {
-            let _ = st.set_nodelay(true);
             let (_, mut pref, cfg) = (st.set_read_timeout(Some(Duration::from_secs(2))), [0u8; CLIENT_PREFACE.len()], H2Config::new());
             let (mut conn, mut out, mut fbuf, mut bodies, mut pending_tx) = (H2Connection::new(cfg), Vec::new(), Vec::new(), HashMap::<u32, Vec<u8>>::new(), HashMap::<u32, (Vec<u8>, usize)>::new());
             let send_goaway = |conn: &mut H2Connection, st: &mut TcpStream, code: ErrorCode, out: &mut Vec<u8>| { let _ = (conn.send_goaway(conn.last_remote_stream_id(), code, err_msg, out), st.write_all(out)); graceful_close(st); };
