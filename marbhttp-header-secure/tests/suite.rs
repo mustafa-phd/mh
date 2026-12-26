@@ -502,7 +502,7 @@ marbhttp_header_secure::compact_items! {
         let outcome = SecureOutcome::_from_meta(raw.len(), ms, ps, 1, 1, meta); let ot = outcome.parse_target(raw).unwrap(); assert_eq!(
             (ah.host_slice(raw), ah.port(), ah.kind(), ot.form(), ot.path_slice(raw), ot.query_slice(raw), outcome.parse_host(raw).unwrap().unwrap()),
             (b"api.example.com".as_slice(), Some(8443), HostKind::RegName, TargetForm::Origin, Some(b"/api/v1".as_slice()), Some(b"x=1".as_slice()), ah)); }
-    #[test] fn known_header_classifier_and_index_suite() { assert_eq!((KnownHeader::COUNT, KnownHeader::ALL.len()), (65, 65)); let mut seen = [false; KnownHeader::COUNT]; for &kh in &KnownHeader::ALL {
+    #[test] fn known_header_classifier_and_index_suite() { assert_eq!((KnownHeader::COUNT, KnownHeader::ALL.len()), (70, 70)); let mut seen = [false; KnownHeader::COUNT]; for &kh in &KnownHeader::ALL {
             assert!(!seen[kh.index()]); seen[kh.index()] = true; let lower = kh.as_bytes(); let upper: Vec<u8> = lower.iter().map(u8::to_ascii_uppercase).collect();
             let mixed: Vec<u8> = lower.iter().enumerate().map(|(i, &b)| if i % 2 == 0 { b.to_ascii_uppercase() } else { b }).collect();
             assert_eq!((classify_known_header(lower), classify_known_header(&upper), classify_known_header(&mixed)), (Some(kh), Some(kh), Some(kh))); for pos in 0..lower.len() { let mut mutated = lower.to_vec();

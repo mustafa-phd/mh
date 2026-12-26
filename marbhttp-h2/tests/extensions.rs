@@ -121,3 +121,11 @@ fn extension_frame_enforces_continuation_interleaving_and_flood_limits() {
     srv2.feed_frame(&hdr_f(1, true, false, &blk[..2])).unwrap();
     assert_eq!(srv2.feed_frame(&ext), Err(H2Error::ContinuationRequired));
 }
+
+#[test]
+fn send_extension_frame_rejects_builtin_handled_frame_types() {
+    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
+    for ty in [0x0au8, 0x0c, 0x10, 0x11] {
+        assert_eq!(cli.send_extension_frame(ty, 0, 0, b"payload", &mut Vec::new()), Err(H2Error::ProtocolError));
+    }
+}

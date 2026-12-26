@@ -27,51 +27,70 @@ compact_items! {
     }
     #[inline] fn read_no_intr<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> { loop { match r.read(dst) { Err(e) if e.kind() == ErrorKind::Interrupted => continue, res => return res } } }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(crate) enum Refill { Read, Eof, Exhausted }
-    #[derive(Debug)] pub(crate) struct SpillBuf<const BUF: usize> { buf: [u8; BUF], pos: usize, filled: usize, scratch: std::vec::Vec<u8>, scratch_pos: usize, scratch_filled: usize }
+    #[derive(Debug)] pub(crate) struct SpillBuf<const BUF: usize> { buf: std::vec::Vec<u8>, pos: usize, filled: usize }
     impl<const BUF: usize> SpillBuf<BUF> {
-        #[inline(always)] pub(crate) const fn new() -> Self { Self { buf: [0u8; BUF], pos: 0, filled: 0, scratch: std::vec::Vec::new(), scratch_pos: 0, scratch_filled: 0 } }
-        #[inline] pub(crate) fn with_prefill(prefill: &[u8]) -> Self { let mut s = Self::new(); if prefill.len() <= BUF { s.buf[..prefill.len()].copy_from_slice(prefill); s.filled = prefill.len(); } else { s.scratch.extend_from_slice(prefill); s.scratch_filled = prefill.len(); } s }
-        #[inline(always)] pub(crate) fn buffered(&self) -> &[u8] { if !self.scratch.is_empty() { &self.scratch[self.scratch_pos..self.scratch_filled] } else { &self.buf[self.pos..self.filled] } }
-        #[inline(always)] pub(crate) fn base_and_slice(&self) -> (usize, &[u8]) { if !self.scratch.is_empty() { (self.scratch.as_ptr() as usize, &self.scratch[self.scratch_pos..self.scratch_filled]) } else { (self.buf.as_ptr() as usize, &self.buf[self.pos..self.filled]) } }
-        #[inline(always)] pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] { if !self.scratch.is_empty() { &self.scratch[start..end] } else { &self.buf[start..end] } }
-        #[inline(always)] pub(crate) fn is_empty_stack(&self) -> bool { self.scratch.is_empty() && self.pos == self.filled }
-        #[inline(always)] pub(crate) fn maybe_clear_scratch(&mut self) { if !self.scratch.is_empty() && self.scratch_pos == self.scratch_filled { self.scratch.clear(); (self.scratch_pos, self.scratch_filled) = (0, 0); } }
-        #[inline(always)] pub(crate) fn advance(&mut self, consumed: usize, allow_clear: bool) { if !self.scratch.is_empty() { self.scratch_pos += consumed; if allow_clear { self.maybe_clear_scratch(); } } else { self.pos += consumed; if self.pos == self.filled { (self.pos, self.filled) = (0, 0); } } }
-        #[inline] pub(crate) fn into_remaining_vec(mut self) -> std::vec::Vec<u8> { if !self.scratch.is_empty() { self.scratch.truncate(self.scratch_filled); if self.scratch_pos > 0 { self.scratch.drain(..self.scratch_pos); } self.scratch } else { self.buf[self.pos..self.filled].to_vec() } }
-        pub(crate) fn refill<R: Read>(&mut self, reader: &mut R, cap: usize) -> io::Result<Refill> {
-            self.maybe_clear_scratch();
-            if self.scratch.is_empty() {
-                if self.pos == self.filled { (self.pos, self.filled) = (0, 0); }
-                else if self.filled == BUF && self.pos > 0 { self.buf.copy_within(self.pos..self.filled, 0); self.filled -= self.pos; self.pos = 0; }
-                if self.filled < BUF { let n = read_no_intr(reader, &mut self.buf[self.filled..])?; self.filled += n; return Ok(if n > 0 { Refill::Read } else { Refill::Eof }); }
-                if BUF >= cap { return Ok(Refill::Exhausted); }
-                let grow = cap.min(BUF.saturating_mul(2).max(64));
-                self.scratch.reserve(grow.saturating_sub(self.scratch.capacity()));
-                self.scratch.extend_from_slice(&self.buf[..BUF]);
-                if self.scratch.len() < grow { self.scratch.resize(grow, 0); }
-                (self.pos, self.filled, self.scratch_pos, self.scratch_filled) = (0, 0, 0, BUF);
-            }
-            let live = self.scratch_filled - self.scratch_pos;
-            if live >= cap { return Ok(Refill::Exhausted); }
-            if self.scratch_filled == self.scratch.len() {
-                if self.scratch_pos > 0 {
-                    self.scratch.copy_within(self.scratch_pos..self.scratch_filled, 0);
-                    (self.scratch_filled, self.scratch_pos) = (live, 0);
-                } else {
-                    let want = (cap - live).min(BUF.max(64));
-                    let target = self.scratch.len().saturating_mul(2).max(self.scratch_filled.saturating_add(want)).min(cap);
-                    self.scratch.resize(target, 0);
+        #[inline(always)] pub(crate) const fn new() -> Self { Self { buf: std::vec::Vec::new(), pos: 0, filled: 0 } }
+        #[inline] pub(crate) fn with_prefill(prefill: &[u8]) -> Self {
+            if prefill.is_empty() { return Self::new(); }
+            let mut buf = std::vec::Vec::with_capacity(prefill.len());
+            buf.extend_from_slice(prefill);
+            Self { buf, pos: 0, filled: prefill.len() }
+        }
+        #[inline(always)] pub(crate) fn buffered(&self) -> &[u8] { &self.buf[self.pos..self.filled] }
+        #[inline(always)] pub(crate) fn base_and_slice(&self) -> (usize, &[u8]) { (self.buf.as_ptr() as usize, &self.buf[self.pos..self.filled]) }
+        #[inline(always)] pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] { &self.buf[start..end] }
+        #[inline(always)] pub(crate) fn is_empty(&self) -> bool { self.pos == self.filled }
+        #[inline(always)] pub(crate) fn maybe_reset(&mut self) {
+            if self.pos == self.filled {
+                (self.pos, self.filled) = (0, 0);
+                let steady = BUF.max(64);
+                if self.buf.len() > steady {
+                    self.buf.truncate(steady);
+                    if self.buf.capacity() > steady.saturating_mul(4) { self.buf.shrink_to(steady); }
                 }
             }
-            let read_end = self.scratch.len().min(self.scratch_filled + (cap - live));
-            let n = read_no_intr(reader, &mut self.scratch[self.scratch_filled..read_end])?;
-            self.scratch_filled += n;
+        }
+        #[inline(always)] pub(crate) fn advance(&mut self, consumed: usize, allow_reset: bool) { self.pos += consumed; if allow_reset { self.maybe_reset(); } }
+        #[inline] pub(crate) fn into_remaining_vec(mut self) -> std::vec::Vec<u8> {
+            self.buf.truncate(self.filled);
+            if self.pos > 0 { self.buf.drain(..self.pos); }
+            self.buf
+        }
+        pub(crate) fn refill<R: Read>(&mut self, reader: &mut R, cap: usize) -> io::Result<Refill> {
+            self.maybe_reset();
+            let base_cap = BUF.max(1);
+            if self.buf.len() < base_cap { self.buf.resize(base_cap, 0); }
+            let live = self.filled - self.pos;
+            if self.filled == self.buf.len() {
+                if self.pos > 0 {
+                    self.buf.copy_within(self.pos..self.filled, 0);
+                    (self.pos, self.filled) = (0, live);
+                } else {
+                    if self.buf.len() >= base_cap && live >= cap { return Ok(Refill::Exhausted); }
+                    let max_cap = cap.max(base_cap);
+                    let want = max_cap.saturating_sub(live).min(BUF.max(64));
+                    let target = self.buf.len().saturating_mul(2).max(self.filled.saturating_add(want)).min(max_cap).max(base_cap);
+                    self.buf.resize(target, 0);
+                }
+            }
+            let read_end = if self.buf.len() > base_cap { self.buf.len().min(self.filled + cap.saturating_sub(live)) } else { self.buf.len() };
+            if read_end <= self.filled { return Ok(Refill::Exhausted); }
+            let n = read_no_intr(reader, &mut self.buf[self.filled..read_end])?;
+            self.filled += n;
             Ok(if n > 0 { Refill::Read } else { Refill::Eof })
         }
         #[inline] pub(crate) fn refill_state<R: Read, E>(&mut self, reader: &mut R, eof: &mut bool, cap: usize, on_io: impl FnOnce(io::Error) -> E, on_exhausted: impl FnOnce() -> E) -> Result<bool, E> {
             if *eof { return Ok(false); }
             match self.refill(reader, cap).map_err(on_io)? { Refill::Read => Ok(true), Refill::Eof => { *eof = true; Ok(false) } Refill::Exhausted => Err(on_exhausted()) }
         }
+    }
+    #[inline] pub(crate) fn run_flush_sink<W: Write, E: From<io::Error> + From<CE>, CE, T>(writer: &mut W, f: impl FnOnce(&mut StackFlushSink<'_, W, 256>) -> Result<T, CE>) -> Result<T, E> {
+        let mut sink = StackFlushSink::<_, 256>::new(writer);
+        let res = f(&mut sink);
+        if let Some(e) = sink.take_io_err() { return Err(e.into()); }
+        let val = res?;
+        sink.finish()?;
+        Ok(val)
     }
     pub(crate) struct StackFlushSink<'a, W, const N: usize> { inner: &'a mut W, buf: [u8; N], pos: usize, flushed: usize, io_err: Option<io::Error> }
     impl<'a, W: Write, const N: usize> StackFlushSink<'a, W, N> {
@@ -140,7 +159,7 @@ compact_items! {
         #[doc = "Returns decoded HTTP trailer `(name, value)` pairs captured during chunked body reading."] #[inline(always)] pub fn trailers(&self) -> &[(std::vec::Vec<u8>, std::vec::Vec<u8>)] { &self.trailers } #[doc = "Takes and returns all decoded HTTP trailer `(name, value)` pairs captured so far."] #[inline] pub fn take_trailers(&mut self) -> std::vec::Vec<(std::vec::Vec<u8>, std::vec::Vec<u8>)> { core::mem::take(&mut self.trailers) }
         #[doc = "Consumes the adapter and returns `(inner, decoder)`."] #[inline] pub fn into_inner(self) -> (R, BodyDecoder<P>) { (self.inner, self.decoder) } #[doc = "Consumes the adapter for HTTP/1.1 keep-alive reuse, returning `(inner, decoder, remaining_wire_bytes, captured_trailers)`."] #[inline] pub fn into_parts(self) -> (R, BodyDecoder<P>, std::vec::Vec<u8>, std::vec::Vec<OwnedTrailer>) { (self.inner, self.decoder, self.buf.into_remaining_vec(), self.trailers) }
         #[inline(always)] fn data_window(&self) -> &[u8] { self.buf.slice_range(self.data_pos, self.data_end) }
-        #[inline(always)] fn clear_window(&mut self) { (self.data_pos, self.data_end) = (0, 0); self.buf.maybe_clear_scratch(); }
+        #[inline(always)] fn clear_window(&mut self) { (self.data_pos, self.data_end) = (0, 0); self.buf.maybe_reset(); }
         #[inline(always)] fn advance(&mut self, consumed: usize) { self.buf.advance(consumed, self.data_pos == self.data_end); }
         #[inline(always)] fn spill_cap(&self) -> usize { let cfg = self.decoder.config(); cfg.trailer_limits().1.saturating_add(4).max(cfg.limits().1.saturating_add(32)) }
     }
@@ -193,30 +212,17 @@ compact_items! {
                 if rem == 0 { return Ok(false); }
                 if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(self.decoder.is_done()); } } }
         fn read_cl_direct_into(&mut self, dst: &mut std::vec::Vec<u8>) -> io::Result<()> {
-            let mut direct = self.decoder.direct_read_limit();
-            while direct > 0 {
-                let (step, base) = (direct.min(64 * 1024), dst.len());
-                dst.resize(base + step, 0);
-                let mut got = 0usize;
-                while got < step {
-                    match read_no_intr(&mut self.inner, &mut dst[base + got..base + step]) {
-                        Ok(0) => {
-                            dst.truncate(base + got);
-                            self.decoder.advance_direct(got);
-                            return self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e));
-                        }
-                        Ok(n) => got += n,
-                        Err(e) => {
-                            dst.truncate(base + got);
-                            self.decoder.advance_direct(got);
-                            return Err(e);
-                        }
-                    }
-                }
-                self.decoder.advance_direct(got);
-                direct = self.decoder.direct_read_limit();
+            let rem = self.decoder.remaining().unwrap_or(0);
+            if rem == 0 { return Ok(()); }
+            let base = dst.len();
+            let res = (&mut self.inner).take(rem).read_to_end(dst);
+            let got = dst.len() - base;
+            self.decoder.advance_direct(got);
+            match res {
+                Ok(_) if self.decoder.is_done() => Ok(()),
+                Ok(_) => self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e)),
+                Err(e) => Err(e),
             }
-            Ok(())
         }
         #[doc = "Collects all remaining payload bytes and validated trailers into a [`CollectedBody`], enforcing a hard `max_bytes` limit while preserving pipelined bytes in [`Self::buffered`]."]
         pub fn collect_bounded(&mut self, max_bytes: u64) -> Result<CollectedBody, LimitedError<io::Error>> {
@@ -230,7 +236,7 @@ compact_items! {
                 out.body.extend_from_slice(chunk); remaining -= n as u64; self.clear_window();
             }
             if self.decoder.is_cl_kind() && !self.decoder.is_done() {
-                if !self.buf.is_empty_stack() {
+                if !self.buf.is_empty() {
                     let chunk = self.fill_buf().map_err(LimitedError::Inner)?;
                     if !chunk.is_empty() {
                         let n = chunk.len();
@@ -238,7 +244,7 @@ compact_items! {
                         out.body.extend_from_slice(chunk); remaining -= n as u64; self.consume(n);
                     }
                 }
-                if self.buf.is_empty_stack() {
+                if self.buf.is_empty() {
                     if self.decoder.remaining().unwrap_or(0) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
                     self.read_cl_direct_into(&mut out.body).map_err(LimitedError::Inner)?;
                     return Ok(out);
@@ -257,7 +263,7 @@ compact_items! {
             if out.is_empty() { return Ok(0); }
             if self.data_pos == self.data_end {
                 if self.decoder.is_done() { return Ok(0); }
-                if self.buf.is_empty_stack() { let direct = self.decoder.direct_read_limit(); if direct > 0 && (out.len() >= BUF || direct <= out.len()) { let cap = out.len().min(direct); let n = read_no_intr(&mut self.inner, &mut out[..cap])?; if n == 0 { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(0); } self.decoder.advance_direct(n); return Ok(n); } }
+                if self.buf.is_empty() { let direct = self.decoder.direct_read_limit(); if direct > 0 && (out.len() >= BUF || direct <= out.len()) { let cap = out.len().min(direct); let n = read_no_intr(&mut self.inner, &mut out[..cap])?; if n == 0 { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(0); } self.decoder.advance_direct(n); return Ok(n); } }
                 if !self.fill_window()? { return Ok(0); }
             }
             let rem = self.data_window(); let mut written = rem.len().min(out.len()); out[..written].copy_from_slice(&rem[..written]); self.data_pos += written;
@@ -276,11 +282,11 @@ compact_items! {
             let hint = self.size_hint().lower.min(64 * 1024) as usize;
             if hint > 0 { buf.reserve(hint); }
             if self.decoder.is_cl_kind() && !self.decoder.is_done() {
-                if !self.buf.is_empty_stack() {
+                if !self.buf.is_empty() {
                     let chunk = self.fill_buf()?;
                     if !chunk.is_empty() { let n = chunk.len(); buf.extend_from_slice(chunk); self.consume(n); }
                 }
-                if self.buf.is_empty_stack() {
+                if self.buf.is_empty() {
                     self.read_cl_direct_into(buf)?;
                     return Ok(buf.len() - start);
                 }
@@ -411,10 +417,10 @@ compact_items! {
         #[inline] fn flush(&mut self) -> io::Result<()> { self.inner.flush() } }
 
     #[doc = "Streaming [`Body`] adapter wrapping any [`std::io::Read`] with bounded `BUF`-byte chunk reads and optional exact [`SizeHint`]."]
-    #[derive(Debug)] pub struct ReadBody<R, const BUF: usize = 8192> { inner: R, remaining: Option<u64>, eof: bool }
+    #[derive(Debug)] pub struct ReadBody<R, const BUF: usize = 8192> { inner: R, remaining: Option<u64>, scratch: std::vec::Vec<u8>, eof: bool }
     impl<R, const BUF: usize> ReadBody<R, BUF> {
-        #[doc = "Wraps `inner` into a streaming [`Body`] with unbounded [`SizeHint`]."] #[inline(always)] pub const fn new(inner: R) -> Self { Self { inner, remaining: None, eof: false } }
-        #[doc = "Wraps `inner` into a streaming [`Body`] capped at `len` bytes with an exact [`SizeHint`]."] #[inline(always)] pub const fn with_exact_len(inner: R, len: u64) -> Self { Self { inner, remaining: Some(len), eof: len == 0 } }
+        #[doc = "Wraps `inner` into a streaming [`Body`] with unbounded [`SizeHint`]."] #[inline(always)] pub const fn new(inner: R) -> Self { Self { inner, remaining: None, scratch: std::vec::Vec::new(), eof: false } }
+        #[doc = "Wraps `inner` into a streaming [`Body`] enforcing an exact `len`-byte payload with an exact [`SizeHint`] (returning an error on premature EOF or excess trailing bytes)."] #[inline(always)] pub const fn with_exact_len(inner: R, len: u64) -> Self { Self { inner, remaining: Some(len), scratch: std::vec::Vec::new(), eof: false } }
         #[doc = "Returns a shared reference to the underlying reader."] #[inline(always)] pub const fn get_ref(&self) -> &R { &self.inner }
         #[doc = "Returns a mutable reference to the underlying reader."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut R { &mut self.inner }
         #[doc = "Unwraps and returns the underlying reader."] #[inline(always)] pub fn into_inner(self) -> R { self.inner }
@@ -425,23 +431,41 @@ compact_items! {
             if self.eof { return Ok(None); }
             let cap = BUF.max(1);
             let max_read = match self.remaining {
-                Some(0) => { self.eof = true; return Ok(None); }
+                Some(0) => {
+                    let mut probe = [0u8; 1];
+                    let n = read_no_intr(&mut self.inner, &mut probe)?;
+                    self.eof = true;
+                    if n > 0 { return Err(to_io_err(ErrorKind::InvalidData, crate::BodyError::BodyTooLarge)); }
+                    return Ok(None);
+                }
                 Some(rem) => rem.min(cap as u64) as usize,
                 None => cap,
             };
-            let mut buf = std::vec![0u8; max_read];
-            let n = read_no_intr(&mut self.inner, &mut buf)?;
+            let want = if self.scratch.is_empty() {
+                if self.remaining.is_some() { max_read } else { max_read.min(512) }
+            } else {
+                self.scratch.len().min(max_read)
+            };
+            if self.scratch.len() < want { self.scratch.resize(want, 0); }
+            let n = read_no_intr(&mut self.inner, &mut self.scratch[..want])?;
             if n == 0 {
                 self.eof = true;
-                if self.remaining.is_some() { self.remaining = Some(0); }
+                if let Some(rem) = self.remaining {
+                    self.remaining = Some(0);
+                    if rem > 0 { return Err(to_io_err(ErrorKind::UnexpectedEof, crate::BodyError::Incomplete)); }
+                }
                 return Ok(None);
             }
-            buf.truncate(n);
             if let Some(rem) = &mut self.remaining {
                 *rem = rem.saturating_sub(n as u64);
-                if *rem == 0 { self.eof = true; }
+                if *rem == 0 && n == self.scratch.len() { return Ok(Some(BodyFrame::Data(core::mem::take(&mut self.scratch)))); }
+            } else if n == want && want < max_read {
+                let next_len = want.saturating_mul(4).min(max_read);
+                let out = self.scratch[..n].to_vec();
+                self.scratch.resize(next_len, 0);
+                return Ok(Some(BodyFrame::Data(out)));
             }
-            Ok(Some(BodyFrame::Data(buf)))
+            Ok(Some(BodyFrame::Data(self.scratch[..n].to_vec())))
         }
         #[inline(always)] fn is_end_stream(&self) -> bool { self.eof }
         #[inline(always)] fn size_hint(&self) -> SizeHint {
@@ -488,6 +512,25 @@ compact_items! {
             out[..n].copy_from_slice(&buf[..n]);
             self.consume(n);
             Ok(n)
+        }
+        fn read_to_end(&mut self, buf: &mut std::vec::Vec<u8>) -> io::Result<usize> {
+            let start = buf.len();
+            let buffered = self.chunk.as_ref().map_or(0, |d| d.as_ref().len().saturating_sub(self.pos));
+            let hint = (buffered as u64).saturating_add(self.inner.size_hint().lower).min(1024 * 1024) as usize;
+            if hint > 0 { buf.reserve(hint); }
+            if let Some(chunk) = self.chunk.take() {
+                let slice = chunk.as_ref();
+                if self.pos < slice.len() { buf.extend_from_slice(&slice[self.pos..]); }
+                self.pos = 0;
+            }
+            while !self.eof {
+                match self.inner.next_frame().map_err(body_err_to_io)? {
+                    Some(BodyFrame::Data(d)) => { let s = d.as_ref(); if !s.is_empty() { buf.extend_from_slice(s); } }
+                    Some(BodyFrame::Trailers(t)) => t.extend_trailers(&mut self.trailers),
+                    None => self.eof = true,
+                }
+            }
+            Ok(buf.len() - start)
         }
     }
 

@@ -21,7 +21,13 @@ compact_items! {
         let mut reader_lim = SecureBodyReader::<_, 64>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::new()).unwrap());
         assert!(matches!(reader_lim.collect_bounded(5), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 5 }))));
         let mut bad_reader = SecureBodyReader::<_, 64>::new(Cursor::new(b"2\r\nhi\r\n0\r\nHost: evil.com\r\n\r\n".as_slice()), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::new()).unwrap());
-        match bad_reader.collect_bounded(64) { Err(LimitedError::Inner(e)) => assert_eq!(e.kind(), ErrorKind::InvalidData), other => panic!("expected Inner(InvalidData), got {other:?}") }
+        match bad_reader.collect_bounded(64) {
+            Err(LimitedError::Inner(e)) => {
+                assert_eq!(e.kind(), ErrorKind::InvalidData);
+                assert_eq!(e.get_ref().and_then(|s| s.downcast_ref::<marbhttp_body_secure::SecureBodyError>()), Some(&marbhttp_body_secure::SecureBodyError::TrailerFramingHeader));
+            }
+            other => panic!("expected Inner(InvalidData(TrailerFramingHeader)), got {other:?}"),
+        }
     }
 
     #[test] fn secure_crate_reexports_map_err_either_and_box_body() {
@@ -53,6 +59,7 @@ compact_items! {
         let reader_bad = SecureBodyReader::<_, 64>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new()).unwrap());
         let err = pol.body_writer(Vec::new(), Framing::Chunked).write_body(reader_bad).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body_secure::EncodeError>()), Some(&marbhttp_body_secure::EncodeError::ForbiddenTrailer));
 
         // Atomic >2048B trailer rollback on forbidden trailer.
         let mut sink = Vec::new();
@@ -62,6 +69,7 @@ compact_items! {
         let big = vec![b'a'; 3000];
         let err2 = w.finish_with_trailers([(b"X-Big".as_slice(), big.as_slice()), (b"Host".as_slice(), b"evil".as_slice())]).unwrap_err();
         assert_eq!(err2.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err2.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body_secure::EncodeError>()), Some(&marbhttp_body_secure::EncodeError::ForbiddenTrailer));
         assert_eq!(sink.len(), before);
     }
 

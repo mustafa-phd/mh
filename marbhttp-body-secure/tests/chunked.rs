@@ -278,7 +278,7 @@ compact_items! {
     }
 
     #[test] fn trailer_allowlist_u128_all_65_known_headers_no_overflow_or_aliasing() {
-        assert_eq!((KnownHeader::COUNT, KnownHeader::XForwardedProto.index()), (65, 64));
+        assert_eq!((KnownHeader::COUNT, KnownHeader::XForwardedProto.index()), (70, 64));
         for kh in KnownHeader::ALL {
             let (via_known, via_slice) = (TrailerAllowlist::empty().with_known(kh), TrailerAllowlist::try_from_slice(&[kh.as_bytes()]).unwrap());
             let upper: Vec<u8> = kh.as_bytes().iter().map(u8::to_ascii_uppercase).collect();

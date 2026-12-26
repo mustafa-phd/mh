@@ -22,8 +22,11 @@
 
 use crate::{
     canonical_reason, classify_known_header, compact_items, encode_http1_request_head_map_version, encode_http1_response_head_map_version, ensure, eq_ascii_ci_fast, is_hop_by_hop_known,
-    known_header::is_protected_connection_target_known, trim_ows, validate::validate_method_slice, ByteSink, Header, HeaderKey, HeaderMap, Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError, Span,
-    TypedHeader, TypedInsertError,
+    known_header::is_protected_connection_target_known,
+    trim_ows,
+    uri::{resolve_reference_vec, UriBuilder},
+    validate::validate_method_slice,
+    ByteSink, Extensions, Header, HeaderKey, HeaderMap, Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError, Span, TypedHeader, TypedInsertError,
 };
 use alloc::vec::Vec;
 
@@ -39,6 +42,18 @@ macro_rules! impl_head_map_methods {
         #[inline]
         pub fn append_header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
             self.headers.append(name, value)?;
+            Ok(self)
+        }
+        #[doc = concat!("Inserts or replaces a sensitive header entry (redacted in `Debug`) on this ", $kind, " head.")]
+        #[inline]
+        pub fn sensitive_header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
+            self.headers.insert_sensitive(name, value)?;
+            Ok(self)
+        }
+        #[doc = concat!("Appends a sensitive header entry (redacted in `Debug`) to this ", $kind, " head without removing existing values.")]
+        #[inline]
+        pub fn append_sensitive_header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
+            self.headers.append_sensitive(name, value)?;
             Ok(self)
         }
         #[doc = concat!("Encodes and inserts or replaces a [`TypedHeader`] on this ", $kind, " head.")]
@@ -97,18 +112,32 @@ macro_rules! impl_head_map_methods {
         pub fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) {
             sanitize_hop_by_hop(&mut self.headers, keep_te_trailers);
         }
+        #[doc = concat!("Returns a shared reference to the ", $kind, " [`Extensions`] type map.")]
+        #[inline(always)]
+        pub const fn extensions(&self) -> &Extensions {
+            &self.extensions
+        }
+        #[doc = concat!("Returns a mutable reference to the ", $kind, " [`Extensions`] type map.")]
+        #[inline(always)]
+        pub const fn extensions_mut(&mut self) -> &mut Extensions {
+            &mut self.extensions
+        }
+        #[doc = "Replaces the underlying [`Extensions`] type map."]
+        #[inline]
+        pub fn with_extensions(mut self, extensions: Extensions) -> Self {
+            self.extensions = extensions;
+            self
+        }
+        #[doc = concat!("Inserts a typed extension value into this ", $kind, " head.")]
+        #[inline]
+        pub fn extension<T: Clone + Send + Sync + 'static>(mut self, value: T) -> Self {
+            let _ = self.extensions.insert(value);
+            self
+        }
     };
 }
 
 compact_items! {
-    #[inline] fn te_has_trailers(headers: &HeaderMap) -> bool {
-        for v in headers.get_all(KnownHeader::Te) {
-            for part in v.split(|&b| b == b',') {
-                if eq_ascii_ci_fast(trim_ows(part), b"trailers") { return true; }
-            }
-        }
-        false
-    }
     #[inline(never)] fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
         let mut extra_known: u128 = 0;
         let (mut stack_buf, mut stack_len) = ([0u8; 256], 0usize);
@@ -174,13 +203,21 @@ compact_items! {
             if (other_hop & (1u64 << KnownHeader::TransferEncoding.index())) != 0 { removed |= headers.remove_known_no_compact(KnownHeader::TransferEncoding); }
             if (other_hop & (1u64 << KnownHeader::Upgrade.index())) != 0 { removed |= headers.remove_known_no_compact(KnownHeader::Upgrade); }
             if (other_hop & (1u64 << KnownHeader::Te.index())) != 0 {
-                let mut te_it = headers.get_all(KnownHeader::Te);
-                let already_clean = keep_te_trailers && te_it.next().is_some_and(|v| v == b"trailers") && te_it.next().is_none();
-                if !already_clean {
-                    if keep_te_trailers && te_has_trailers(headers) {
-                        let _ = headers.insert(KnownHeader::Te, b"trailers");
-                    } else {
-                        removed |= headers.remove_known_no_compact(KnownHeader::Te);
+                if !keep_te_trailers {
+                    removed |= headers.remove_known_no_compact(KnownHeader::Te);
+                } else {
+                    let (mut count, mut exact_clean, mut has_trailers) = (0usize, false, false);
+                    for v in headers.get_all(KnownHeader::Te) {
+                        count += 1;
+                        if count == 1 && v == b"trailers" { exact_clean = true; has_trailers = true; }
+                        else {
+                            exact_clean = false;
+                            if !has_trailers && v.split(|&b| b == b',').any(|p| eq_ascii_ci_fast(trim_ows(p), b"trailers")) { has_trailers = true; }
+                        }
+                    }
+                    if !exact_clean {
+                        if has_trailers { let _ = headers.insert(KnownHeader::Te, b"trailers"); }
+                        else { removed |= headers.remove_known_no_compact(KnownHeader::Te); }
                     }
                 }
             }
@@ -192,9 +229,9 @@ compact_items! {
         if removed { headers.maybe_compact(); }
     }
 
-    #[doc = "Owned HTTP/1.x request head builder backed by [`HeaderMap`]."]
+    #[doc = "Owned HTTP/1.x request head builder backed by [`HeaderMap`] and lazily boxed [`Extensions`]."]
     #[derive(Clone, Debug)]
-    pub struct RequestHead { method: Vec<u8>, target: Vec<u8>, version: u8, headers: HeaderMap }
+    pub struct RequestHead { method: Vec<u8>, target: Vec<u8>, version: u8, headers: HeaderMap, extensions: Extensions }
     impl RequestHead {
         #[inline] fn validate_req_target(method: &[u8], target: &[u8], cfg: &SecureConfig) -> Result<(), SecureError> {
             let tlen = u32::try_from(target.len()).map_err(|_| SecureError::TargetTooLarge)?;
@@ -209,7 +246,15 @@ compact_items! {
             let (m, t) = (method.as_ref(), target.as_ref());
             validate_method_slice(m, cfg)?;
             Self::validate_req_target(m, t, cfg)?;
-            Ok(Self { method: m.to_vec(), target: t.to_vec(), version: 1, headers: HeaderMap::new() })
+            Ok(Self { method: m.to_vec(), target: t.to_vec(), version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
+        }
+        #[doc = "Creates a new HTTP/1.1 request head from `method` and a validated [`UriBuilder`]."]
+        #[inline] pub fn with_uri_builder(method: impl AsRef<[u8]>, builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<Self, SecureError> {
+            let m = method.as_ref();
+            validate_method_slice(m, cfg)?;
+            let target = builder.build_vec().map_err(|_| SecureError::MalformedRequestTarget)?;
+            Self::validate_req_target(m, &target, cfg)?;
+            Ok(Self { method: m.to_vec(), target, version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
         }
         #[doc = "Constructs an owned [`RequestHead`] from parsed wire spans referencing `raw`."]
         #[inline] pub fn from_parsed(raw: &[u8], method: Span, target: Span, version: u8, headers: &[Header], cfg: &SecureConfig) -> Result<Self, SecureError> {
@@ -219,7 +264,7 @@ compact_items! {
             validate_method_slice(m, cfg)?;
             Self::validate_req_target(m, t, cfg)?;
             let map = HeaderMap::from_headers(raw, headers)?;
-            Ok(Self { method: m.to_vec(), target: t.to_vec(), version, headers: map })
+            Ok(Self { method: m.to_vec(), target: t.to_vec(), version, headers: map, extensions: Extensions::new() })
         }
         impl_head_map_methods!("request");
         #[doc = "Returns the request method bytes."] #[inline(always)] pub fn method(&self) -> &[u8] { &self.method }
@@ -239,26 +284,53 @@ compact_items! {
             self.target.clear(); self.target.extend_from_slice(t);
             Ok(())
         }
+        #[doc = "Atomically formats `builder`, validates the resulting target against `cfg`, and updates this request head's target."]
+        #[inline] pub fn set_target_from_builder(&mut self, builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<(), SecureError> {
+            let t = builder.build_vec().map_err(|_| SecureError::MalformedRequestTarget)?;
+            Self::validate_req_target(&self.method, &t, cfg)?;
+            self.target = t;
+            Ok(())
+        }
+        #[doc = "Resolves an RFC 3986 §5.2 redirect `location` against the current request target, validates it against `cfg`, and updates this request head's target atomically."]
+        pub fn resolve_redirect_target(&mut self, location: &[u8], cfg: &SecureConfig) -> Result<(), SecureError> {
+            let resolved = if self.target.first() == Some(&b'/') {
+                const SYNTH: &[u8] = b"http://localhost";
+                let mut synth_base = Vec::with_capacity(SYNTH.len() + self.target.len());
+                synth_base.extend_from_slice(SYNTH);
+                synth_base.extend_from_slice(&self.target);
+                let full = resolve_reference_vec(&synth_base, location).map_err(|_| SecureError::MalformedRequestTarget)?;
+                if let Some(rel) = full.strip_prefix(SYNTH) {
+                    if rel.is_empty() { b"/".to_vec() } else { rel.to_vec() }
+                } else {
+                    full
+                }
+            } else {
+                resolve_reference_vec(&self.target, location).map_err(|_| SecureError::MalformedRequestTarget)?
+            };
+            Self::validate_req_target(&self.method, &resolved, cfg)?;
+            self.target = resolved;
+            Ok(())
+        }
         #[doc = "Validates against `cfg` and encodes this HTTP/1.x request head into `out` atomically."]
         #[inline] pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
             encode_http1_request_head_map_version(&self.method, &self.target, self.version, &self.headers, cfg, out)
         }
     }
 
-    #[doc = "Owned HTTP/1.x response head builder backed by [`HeaderMap`]."]
+    #[doc = "Owned HTTP/1.x response head builder backed by [`HeaderMap`] and lazily boxed [`Extensions`]."]
     #[derive(Clone, Debug)]
-    pub struct ResponseHead { status: u16, version: u8, headers: HeaderMap }
+    pub struct ResponseHead { status: u16, version: u8, headers: HeaderMap, extensions: Extensions }
     impl ResponseHead {
         #[doc = "Creates a new HTTP/1.1 response head after validating `status` is in `100..=599`."]
         #[inline] pub fn new(status: u16) -> Result<Self, SecureError> {
             ensure!((100..=599).contains(&status), SecureError::Parse(ParseError::Invalid));
-            Ok(Self { status, version: 1, headers: HeaderMap::new() })
+            Ok(Self { status, version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
         }
         #[doc = "Constructs an owned [`ResponseHead`] from parsed status, version, and header spans referencing `raw`."]
         #[inline] pub fn from_parsed(raw: &[u8], version: u8, status: u16, headers: &[Header]) -> Result<Self, SecureError> {
             ensure!(version <= 1 && (100..=599).contains(&status), SecureError::Parse(ParseError::Invalid));
             let map = HeaderMap::from_headers(raw, headers)?;
-            Ok(Self { status, version, headers: map })
+            Ok(Self { status, version, headers: map, extensions: Extensions::new() })
         }
         impl_head_map_methods!("response");
         #[doc = "Returns the numeric HTTP status code (`100..=599`)."] #[inline(always)] pub const fn status(&self) -> u16 { self.status }

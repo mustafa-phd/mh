@@ -36,10 +36,13 @@ mod arena;
 pub mod auth;
 #[doc(hidden)]
 pub mod binary_http;
+pub mod browser_sec;
 mod codec;
 pub mod content_disposition;
 pub mod cookie;
 pub mod cors;
+#[cfg(feature = "alloc")]
+mod extensions;
 pub mod forwarded;
 #[cfg(feature = "alloc")]
 mod head;
@@ -57,13 +60,16 @@ mod typed;
 mod types;
 pub mod uri;
 mod validate;
+pub mod websocket;
 
 pub use binary_http::RequestMethod;
-pub use codec::{capsule, prefixed_int, varint};
+pub use codec::{capsule, prefixed_int, varint, IndexingMode};
+#[cfg(feature = "alloc")]
+pub use extensions::Extensions;
 #[cfg(feature = "alloc")]
 pub use head::{sanitize_hop_by_hop, RequestHead, ResponseHead};
 #[cfg(feature = "alloc")]
-pub use header_map::{Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, VacantEntry};
+pub use header_map::{Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, VacantEntry};
 pub use hsts::{parse_hsts, HstsError, StrictTransportSecurity};
 pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head, encode_http1_response_head_version, Http1EncodeError};
 #[cfg(feature = "alloc")]
@@ -74,7 +80,7 @@ pub use range::{format_content_range, format_unsatisfied_content_range, parse_co
 #[cfg(feature = "alloc")]
 pub use sink::BoundedVecSink;
 pub use sink::{ByteSink, SinkOverflow, SliceSink};
-pub use typed::{TypedHeader, TypedHeaderName, TypedInsertError};
+pub use typed::{decode_combined, CombinableTypedHeader, TypedHeader, TypedHeaderName, TypedInsertError};
 pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
 pub use validate::{
     is_forbidden_trailer_known, is_forbidden_trailer_name, validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers,

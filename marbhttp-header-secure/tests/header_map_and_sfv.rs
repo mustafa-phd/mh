@@ -420,6 +420,206 @@ mod header_map {
             let parts = fb.inline_parts_mut().unwrap();
             assert!(!format!("{parts:?}").is_empty());
         }
+        #[test] fn sensitive_headers_redacted_debug_extensions_retain_and_drain() {
+            use marbhttp_header_secure::{Entry, Extensions, IndexingMode, RequestHead, ResponseHead};
+
+            // Compact stack-size invariants.
+            assert!(core::mem::size_of::<HeaderMap>() <= 200);
+            assert_eq!(core::mem::size_of::<Extensions>(), core::mem::size_of::<usize>());
+
+            // Sensitivity flags via insert_sensitive, append_sensitive, set_sensitive, Entry API.
+            let mut map = HeaderMap::new();
+            map.insert(KnownHeader::Host, b"api.example.com").unwrap();
+            map.insert_sensitive(KnownHeader::Authorization, b"Bearer super-secret-jwt").unwrap();
+            map.append_sensitive(KnownHeader::Cookie, b"sid=secret-1").unwrap();
+            map.append(KnownHeader::Cookie, b"theme=dark").unwrap();
+            map.insert("X-Api-Key", b"raw-key-123").unwrap();
+            assert!(!map.is_sensitive(KnownHeader::Host));
+            assert!(map.is_sensitive(KnownHeader::Authorization));
+            assert!(map.is_sensitive(KnownHeader::Cookie));
+            assert!(!map.is_sensitive("x-api-key"));
+            assert!(map.set_sensitive("X-Api-Key", true));
+            assert!(map.is_sensitive("x-api-key"));
+            assert!(!map.set_sensitive("X-Missing", true));
+
+            // Entry API sensitivity.
+            match map.entry("X-Entry-Secret") {
+                Entry::Vacant(v) => { v.insert_sensitive(b"entry-secret").unwrap(); }
+                Entry::Occupied(_) => panic!("expected vacant"),
+            }
+            match map.entry("x-entry-secret") {
+                Entry::Occupied(mut o) => {
+                    assert!(o.is_sensitive());
+                    o.set_sensitive(false);
+                    assert!(!o.is_sensitive());
+                    o.set_sensitive(true);
+                    assert!(o.is_sensitive());
+                }
+                Entry::Vacant(_) => panic!("expected occupied"),
+            }
+
+            // Redacted Debug on HeaderMap, RequestHead, ResponseHead.
+            let dbg_map = format!("{map:?}");
+            assert!(dbg_map.contains("Sensitive"));
+            assert!(dbg_map.contains("api.example.com"));
+            assert!(dbg_map.contains("theme=dark"));
+            assert!(!dbg_map.contains("super-secret-jwt"));
+            assert!(!dbg_map.contains("sid=secret-1"));
+            assert!(!dbg_map.contains("raw-key-123"));
+            assert!(!dbg_map.contains("entry-secret"));
+
+            let req = RequestHead::new(b"GET", b"/v1")
+                .unwrap()
+                .header(KnownHeader::Host, b"api.example.com")
+                .unwrap()
+                .sensitive_header(KnownHeader::Authorization, b"Bearer top-secret")
+                .unwrap()
+                .append_sensitive_header(KnownHeader::Cookie, b"tok=xyz")
+                .unwrap();
+            let dbg_req = format!("{req:?}");
+            assert!(dbg_req.contains("Sensitive") && !dbg_req.contains("top-secret") && !dbg_req.contains("tok=xyz"));
+
+            let resp = ResponseHead::new(200)
+                .unwrap()
+                .sensitive_header(KnownHeader::SetCookie, b"session=secret-cookie")
+                .unwrap();
+            let dbg_resp = format!("{resp:?}");
+            assert!(dbg_resp.contains("Sensitive") && !dbg_resp.contains("secret-cookie"));
+
+            // iter_with_flags and iter_with_indexing_modes.
+            let flags: Vec<_> = map.iter_with_flags().collect();
+            assert_eq!(flags.len(), map.len());
+            let modes: Vec<_> = map.iter_with_indexing_modes().collect();
+            assert_eq!(modes.len(), map.len());
+            for ((n1, v1, sens), (n2, v2, mode)) in flags.iter().zip(modes.iter()) {
+                assert_eq!((n1, v1), (n2, v2));
+                assert_eq!(*mode, if *sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed });
+            }
+
+            // from_headers_with_flags + rollback_extend preserves SENSITIVE_BIT.
+            let mk_hdrs = |pairs: &[(&[u8], &[u8])]| -> (Vec<u8>, Vec<Header>) {
+                let (mut raw, mut hs) = (Vec::new(), Vec::new());
+                for &(k, v) in pairs {
+                    let no = raw.len() as u32;
+                    raw.extend_from_slice(k);
+                    let vo = raw.len() as u32;
+                    raw.extend_from_slice(v);
+                    hs.push(Header { name: Span { off: no, len: k.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } });
+                }
+                (raw, hs)
+            };
+            let (raw_ok, hs_ok) = mk_hdrs(&[(b"Host", b"h.example"), (b"Authorization", b"Bearer s1"), (b"X-Custom-S", b"secret")]);
+            let mut m2 = HeaderMap::from_headers_with_flags(&raw_ok, &hs_ok, |i| i >= 1).unwrap();
+            assert!((!m2.is_sensitive(KnownHeader::Host), m2.is_sensitive(KnownHeader::Authorization), m2.is_sensitive("x-custom-s")) == (true, true, true));
+            let (raw_bad, hs_bad) = mk_hdrs(&[(b"X-Ok", b"ok"), (b"Bad Name", b"oops")]);
+            assert!(m2.extend_from_headers_with_flags(&raw_bad, &hs_bad, |_| true).is_err());
+            assert_eq!(m2.len(), 3);
+            assert!(m2.is_sensitive(KnownHeader::Authorization));
+            assert!(m2.is_sensitive("x-custom-s"));
+            assert!(!m2.contains_key("X-Ok"));
+
+            // Compaction under churn preserves SENSITIVE_BIT.
+            let mut churn = HeaderMap::new();
+            churn.insert_sensitive(KnownHeader::Authorization, b"Bearer keep-me").unwrap();
+            churn.insert_sensitive("X-Secret-Keep", b"keep-custom").unwrap();
+            for i in 0..512usize {
+                churn.insert("X-Temp", b"0123456789abcdef0123456789abcdef").unwrap();
+                if i % 2 == 0 { churn.remove("X-Temp"); }
+            }
+            assert!(churn.is_sensitive(KnownHeader::Authorization));
+            assert!(churn.is_sensitive("x-secret-keep"));
+            assert!(!format!("{churn:?}").contains("keep-me"));
+            assert!(!format!("{churn:?}").contains("keep-custom"));
+
+            // HeaderMap::retain: known + custom + multi-value + sensitive preservation.
+            let mut rmap = HeaderMap::new();
+            rmap.insert(KnownHeader::Host, b"example.com").unwrap();
+            rmap.append_sensitive(KnownHeader::Cookie, b"a=1").unwrap();
+            rmap.append(KnownHeader::Cookie, b"b=2").unwrap();
+            rmap.append_sensitive(KnownHeader::Cookie, b"c=3").unwrap();
+            rmap.insert("X-Drop", b"bye").unwrap();
+            rmap.insert_sensitive("X-Keep", b"secret-keep").unwrap();
+            rmap.retain(|name, val| !name.eq_ignore_ascii_case(b"x-drop") && val != b"b=2");
+            assert_eq!(rmap.len(), 4);
+            assert!(!rmap.contains_key("x-drop"));
+            assert_eq!(rmap.get(KnownHeader::Host), Some(b"example.com".as_slice()));
+            let cookies: Vec<_> = rmap.get_all(KnownHeader::Cookie).collect();
+            assert_eq!(cookies, vec![b"a=1".as_slice(), b"c=3"]);
+            assert!(rmap.is_sensitive(KnownHeader::Cookie));
+            assert!(rmap.is_sensitive("x-keep"));
+            let dbg_rmap = format!("{rmap:?}");
+            assert!(!dbg_rmap.contains("a=1") && !dbg_rmap.contains("c=3") && !dbg_rmap.contains("secret-keep"));
+            // Retain none.
+            rmap.retain(|_, _| false);
+            assert!(rmap.is_empty() && !rmap.contains_key(KnownHeader::Host));
+            // Capacity reuse after retain.
+            rmap.insert(KnownHeader::Host, b"reused.example").unwrap();
+            assert_eq!(rmap.get(KnownHeader::Host), Some(b"reused.example".as_slice()));
+
+            // HeaderMap::drain: order, ExactSizeIterator, early drop clears map, capacity reuse.
+            let mut dmap = HeaderMap::new();
+            dmap.insert(KnownHeader::Host, b"drain.example").unwrap();
+            dmap.append(KnownHeader::Cookie, b"k1=v1").unwrap();
+            dmap.append(KnownHeader::Cookie, b"k2=v2").unwrap();
+            dmap.insert("X-Tail", b"end").unwrap();
+            {
+                let mut dr = dmap.drain();
+                assert_eq!(dr.len(), 4);
+                assert_eq!(dr.next(), Some((b"host".to_vec(), b"drain.example".to_vec())));
+                assert_eq!(dr.len(), 3);
+                // Drop early without consuming remaining items.
+            }
+            assert!(dmap.is_empty() && !dmap.contains_key("X-Tail"));
+            dmap.insert(KnownHeader::Host, b"after-drain.example").unwrap();
+            assert_eq!(dmap.get(KnownHeader::Host), Some(b"after-drain.example".as_slice()));
+
+            // Extensions: lazily boxed, full CRUD, Clone, Debug, Send + Sync, RequestHead/ResponseHead integration.
+            fn assert_send_sync<T: Send + Sync>() {}
+            assert_send_sync::<Extensions>();
+
+            #[derive(Clone, Debug, PartialEq, Eq)]
+            struct TraceId(u64);
+            #[derive(Clone, Debug, PartialEq, Eq, Default)]
+            struct Counter(u32);
+
+            let mut ext = Extensions::new();
+            assert!(ext.is_empty() && !ext.contains::<TraceId>());
+            assert_eq!(ext.insert(TraceId(42)), None);
+            assert_eq!(ext.len(), 1);
+            assert_eq!(ext.get::<TraceId>(), Some(&TraceId(42)));
+            assert_eq!(ext.insert(TraceId(99)), Some(TraceId(42)));
+            assert_eq!(ext.get_or_insert(Counter(7)), &mut Counter(7));
+            assert_eq!(ext.get_or_insert_with(|| b"tag".to_vec()), &mut b"tag".to_vec());
+            ext.get_mut::<Counter>().unwrap().0 += 1;
+            assert_eq!(ext.get::<Counter>(), Some(&Counter(8)));
+            assert_eq!(ext.len(), 3);
+
+            let cloned = ext.clone();
+            assert_eq!(cloned.get::<TraceId>(), Some(&TraceId(99)));
+            assert_eq!(cloned.get::<Counter>(), Some(&Counter(8)));
+            assert!(!format!("{cloned:?}").is_empty());
+
+            let mut other = Extensions::with_seed(12345);
+            other.get_or_insert_default::<Counter>().0 = 55;
+            other.insert(true);
+            ext.extend(other);
+            assert_eq!(ext.get::<Counter>(), Some(&Counter(55)));
+            assert_eq!(ext.get::<bool>(), Some(&true));
+            assert_eq!(ext.remove::<TraceId>(), Some(TraceId(99)));
+            assert!(!ext.contains::<TraceId>());
+            ext.clear();
+            assert!(ext.is_empty());
+
+            let req_ext = RequestHead::new(b"GET", b"/ext").unwrap().extension(TraceId(777));
+            assert_eq!(req_ext.extensions().get::<TraceId>(), Some(&TraceId(777)));
+            let req_ext_clone = req_ext.clone();
+            assert_eq!(req_ext_clone.extensions().get::<TraceId>(), Some(&TraceId(777)));
+
+            let mut resp_ext = ResponseHead::new(200).unwrap().with_extensions(cloned);
+            assert_eq!(resp_ext.extensions().get::<TraceId>(), Some(&TraceId(99)));
+            resp_ext.extensions_mut().insert(TraceId(100));
+            assert_eq!(resp_ext.extensions().get::<TraceId>(), Some(&TraceId(100)));
+        }
     }
 }
 
@@ -988,7 +1188,7 @@ mod sfv_escape {
             assert_ne!(IndexingMode::WithoutIndexing, IndexingMode::NeverIndexed);
             assert_ne!(IndexingMode::Indexed, IndexingMode::WithoutIndexing);
         }
-        #[test] fn perf_hot_paths_edge_cases_and_invariants() {
+        #[cfg(feature = "alloc")] #[test] fn perf_hot_paths_edge_cases_and_invariants() {
             use marbhttp_header_secure::{
                 content_disposition::{DispositionError, ExtValue},
                 cors::{parse_max_age, CorsError},

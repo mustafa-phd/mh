@@ -409,11 +409,27 @@ marbhttp_header_secure::compact_items! {
             assert_eq!(hash_of(&SpanConfig::new()), hash_of(&SpanConfig::new())); let mut sc_mod = SpanConfig::new(); sc_mod.allow_relaxed_header_values = true; assert_ne!(hash_of(&SpanConfig::new()), hash_of(&sc_mod));
             // Re-exports: content_disposition and alloc HeaderMap / BoundedVecSink types
             let cd = marbhttp_header::content_disposition::parse_content_disposition(b"attachment; filename=\"report.pdf\"").unwrap(); assert_eq!(cd.filename, Some(b"report.pdf".as_slice()));
-            #[cfg(feature = "alloc")] { use marbhttp_header::{BoundedVecSink, ByteSink, Entry, HeaderMap, HeaderMapAllValues, HeaderMapKeys, OccupiedEntry, VacantEntry}; let mut buf = Vec::new();
+            #[cfg(feature = "alloc")] { use marbhttp_header::{BoundedVecSink, ByteSink, Entry, Extensions, HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapKeys, IndexingMode, OccupiedEntry, VacantEntry}; let mut buf = Vec::new();
                 let mut sink = BoundedVecSink::new(&mut buf, 16); sink.try_extend_from_slice(b"ok").unwrap(); assert_eq!(sink.as_slice(), b"ok"); let mut map = HeaderMap::new(); match map.entry(b"x-test".as_slice()) {
-                    Entry::Vacant(v) => { let v: VacantEntry<'_, &[u8]> = v; v.insert(b"1").unwrap(); } Entry::Occupied(_) => panic!("expected vacant"), } match map.entry(b"x-test".as_slice()) {
+                    Entry::Vacant(v) => { let v: VacantEntry<'_, &[u8]> = v; v.insert_sensitive(b"1").unwrap(); } Entry::Occupied(_) => panic!("expected vacant"), } match map.entry(b"x-test".as_slice()) {
                     Entry::Occupied(mut o) => { let o_ref: &mut OccupiedEntry<'_> = &mut o; o_ref.append(b"2").unwrap(); } Entry::Vacant(_) => panic!("expected occupied"), } let keys: HeaderMapKeys<'_> = map.keys();
-                assert_eq!(keys.count(), 1); let vals: HeaderMapAllValues<'_> = map.values(); assert_eq!(vals.count(), 2); }
+                assert_eq!(keys.count(), 1); let vals: HeaderMapAllValues<'_> = map.values(); assert_eq!(vals.count(), 2);
+                let flags_it: HeaderMapFlagsIter<'_> = map.iter_with_flags(); assert_eq!(flags_it.count(), 2);
+                let idx_it: HeaderMapIndexingIter<'_> = map.iter_with_indexing_modes(); assert_eq!(idx_it.collect::<Vec<_>>()[0].2, IndexingMode::NeverIndexed);
+                let mut ext = Extensions::new(); ext.insert(7u32); assert_eq!(ext.get::<u32>(), Some(&7u32));
+                let dr: HeaderMapDrain<'_> = map.drain(); assert_eq!(dr.count(), 2); }
+            // Re-exports: websocket and URI builder/resolver
+            {
+                use marbhttp_header::uri::{resolve_reference_slice, UriBuilder};
+                use marbhttp_header::websocket::{SecWebSocketAccept, SecWebSocketKey};
+                let key = SecWebSocketKey::parse(b"dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+                assert_eq!(SecWebSocketAccept::from(key).as_bytes(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+                let mut out = [0u8; 64];
+                assert_eq!(resolve_reference_slice(b"http://a/b/c/d;p?q", b"../g", &mut out).unwrap(), b"http://a/b/g");
+                let mut s = marbhttp_header::SliceSink::new(&mut out);
+                UriBuilder::new().path(b"/reexport").write_into(&mut s).unwrap();
+                assert_eq!(s.as_slice(), b"/reexport");
+            }
             // From<UriNormalizeError> for PathNormError
             assert_eq!(PathNormError::from(UriNormalizeError::InvalidPercentEncoding), PathNormError::InvalidPercentEncoding); assert_eq!(PathNormError::from(UriNormalizeError::EmbeddedNul), PathNormError::EmbeddedNul);
             assert_eq!(PathNormError::from(UriNormalizeError::BufferTooSmall), PathNormError::BufferTooSmall); assert_eq!(PathNormError::from(UriNormalizeError::PathTraversal), PathNormError::PathTraversal);

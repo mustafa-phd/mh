@@ -110,10 +110,11 @@ compact_items! {
         #[doc = "Unwraps and returns the inner body."] #[inline(always)] pub fn into_inner(self) -> B { self.inner }
     }; }
 
+    const LIM_ACTIVE: u8 = 0; const LIM_EOF: u8 = 1; const LIM_EXCEEDED: u8 = 2;
     #[doc = "Streaming [`Body`] combinator enforcing a hard upper bound on cumulative payload bytes."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Limited<B> { inner: B, limit: u64, remaining: u64, exceeded: bool }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Limited<B> { inner: B, limit: u64, remaining: u64, state: u8 }
     impl<B> Limited<B> {
-        #[doc = "Wraps `inner` with a maximum payload byte budget of `limit`."] #[inline(always)] pub const fn new(inner: B, limit: u64) -> Self { Self { inner, limit, remaining: limit, exceeded: false } }
+        #[doc = "Wraps `inner` with a maximum payload byte budget of `limit`."] #[inline(always)] pub const fn new(inner: B, limit: u64) -> Self { Self { inner, limit, remaining: limit, state: LIM_ACTIVE } }
         #[doc = "Returns the configured maximum byte limit."] #[inline(always)] pub const fn limit(&self) -> u64 { self.limit }
         #[doc = "Returns remaining allowed payload bytes."] #[inline(always)] pub const fn remaining(&self) -> u64 { self.remaining }
         impl_inner_accessors!();
@@ -121,15 +122,22 @@ compact_items! {
     impl<B: Body> Body for Limited<B> {
         type Data = B::Data; type Trailers = B::Trailers; type Error = LimitedError<B::Error>;
         #[inline] fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            if self.exceeded { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: self.limit })); }
+            match self.state {
+                LIM_EOF => return Ok(None),
+                LIM_EXCEEDED => return Err(LimitedError::LimitExceeded(LengthLimitError { limit: self.limit })),
+                _ => {}
+            }
             match self.inner.next_frame().map_err(LimitedError::Inner)? {
-                Some(BodyFrame::Data(d)) => { let len = d.as_ref().len() as u64; if len > self.remaining { self.exceeded = true; return Err(LimitedError::LimitExceeded(LengthLimitError { limit: self.limit })); } self.remaining -= len; Ok(Some(BodyFrame::Data(d))) }
+                Some(BodyFrame::Data(d)) => { let len = d.as_ref().len() as u64; if len > self.remaining { self.state = LIM_EXCEEDED; return Err(LimitedError::LimitExceeded(LengthLimitError { limit: self.limit })); } self.remaining -= len; Ok(Some(BodyFrame::Data(d))) }
                 Some(BodyFrame::Trailers(t)) => Ok(Some(BodyFrame::Trailers(t))),
-                None => Ok(None),
+                None => { self.state = LIM_EOF; Ok(None) }
             }
         }
-        #[inline(always)] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
-        #[inline(always)] fn size_hint(&self) -> SizeHint { let h = self.inner.size_hint(); SizeHint::new(h.lower.min(self.remaining), Some(h.upper.map_or(self.remaining, |u| u.min(self.remaining)))) }
+        #[inline(always)] fn is_end_stream(&self) -> bool { self.state == LIM_EOF || (self.state == LIM_ACTIVE && self.inner.is_end_stream()) }
+        #[inline(always)] fn size_hint(&self) -> SizeHint {
+            if self.state == LIM_EOF { return SizeHint::with_exact(0); }
+            let h = self.inner.size_hint(); SizeHint::new(h.lower.min(self.remaining), Some(h.upper.map_or(self.remaining, |u| u.min(self.remaining))))
+        }
     }
 
     #[doc = "Streaming [`Body`] combinator applying a mapping closure `F` to every yielded [`BodyFrame`]."]
@@ -142,7 +150,7 @@ compact_items! {
         type Data = D2; type Trailers = T2; type Error = B::Error;
         #[inline] fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> { self.inner.next_frame().map(|opt| opt.map(&mut self.f)) }
         #[inline(always)] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
-        #[inline(always)] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
+        #[inline(always)] fn size_hint(&self) -> SizeHint { if self.inner.is_end_stream() { SizeHint::with_exact(0) } else { SizeHint::default() } }
     }
 
     #[doc = "Streaming [`Body`] combinator applying a mapping closure `F` to any yielded error."]
@@ -345,44 +353,22 @@ compact_items! {
         }
     }
 
-    #[cfg(feature = "alloc")] #[doc = "Type-erased, heap-allocated [`Body`] backed by dynamic dispatch."]
-    pub struct BoxBody<D, T = (), E = Infallible> { inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> + Send + 'static> }
-    #[cfg(feature = "alloc")] impl<D, T, E> fmt::Debug for BoxBody<D, T, E> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("BoxBody").finish_non_exhaustive() } }
-    #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> BoxBody<D, T, E> {
-        #[doc = "Boxes any compatible `Send + 'static` [`Body`] behind dynamic dispatch."] #[inline] pub fn new<B: Body<Data = D, Trailers = T, Error = E> + Send + 'static>(body: B) -> Self { Self { inner: alloc::boxed::Box::new(body) } }
-    }
-    #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> Body for BoxBody<D, T, E> {
-        type Data = D; type Trailers = T; type Error = E;
-        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> { self.inner.next_frame() }
-        #[inline] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
-        #[inline] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
-    }
-
-    #[cfg(feature = "alloc")] #[doc = "Type-erased, heap-allocated `!Send` [`Body`] for single-threaded dynamic dispatch."]
-    pub struct LocalBoxBody<D, T = (), E = Infallible> { inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> + 'static> }
-    #[cfg(feature = "alloc")] impl<D, T, E> fmt::Debug for LocalBoxBody<D, T, E> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("LocalBoxBody").finish_non_exhaustive() } }
-    #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> LocalBoxBody<D, T, E> {
-        #[doc = "Boxes any compatible `'static` [`Body`] (including `!Send` bodies) behind dynamic dispatch."] #[inline] pub fn new<B: Body<Data = D, Trailers = T, Error = E> + 'static>(body: B) -> Self { Self { inner: alloc::boxed::Box::new(body) } }
-    }
-    #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> Body for LocalBoxBody<D, T, E> {
-        type Data = D; type Trailers = T; type Error = E;
-        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> { self.inner.next_frame() }
-        #[inline] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
-        #[inline] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
-    }
-
-    #[cfg(feature = "alloc")] #[doc = "Type-erased, heap-allocated `Send + Sync` [`Body`] backed by dynamic dispatch."]
-    pub struct SyncBoxBody<D, T = (), E = Infallible> { inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> + Send + Sync + 'static> }
-    #[cfg(feature = "alloc")] impl<D, T, E> fmt::Debug for SyncBoxBody<D, T, E> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("SyncBoxBody").finish_non_exhaustive() } }
-    #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> SyncBoxBody<D, T, E> {
-        #[doc = "Boxes any compatible `Send + Sync + 'static` [`Body`] behind dynamic dispatch."] #[inline] pub fn new<B: Body<Data = D, Trailers = T, Error = E> + Send + Sync + 'static>(body: B) -> Self { Self { inner: alloc::boxed::Box::new(body) } }
-    }
-    #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> Body for SyncBoxBody<D, T, E> {
-        type Data = D; type Trailers = T; type Error = E;
-        #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> { self.inner.next_frame() }
-        #[inline] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
-        #[inline] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
-    }
+    #[cfg(feature = "alloc")] macro_rules! define_box_body { ($($doc:literal, $new_doc:literal, $name:ident $(+ $bound:path)*;)*) => { $(
+        #[cfg(feature = "alloc")] #[doc = $doc] pub struct $name<D, T = (), E = Infallible> { inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> $(+ $bound)* + 'static> }
+        #[cfg(feature = "alloc")] impl<D, T, E> fmt::Debug for $name<D, T, E> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct(stringify!($name)).finish_non_exhaustive() } }
+        #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> $name<D, T, E> { #[doc = $new_doc] #[inline] pub fn new<B: Body<Data = D, Trailers = T, Error = E> $(+ $bound)* + 'static>(body: B) -> Self { Self { inner: alloc::boxed::Box::new(body) } } }
+        #[cfg(feature = "alloc")] impl<D: AsRef<[u8]>, T, E> Body for $name<D, T, E> {
+            type Data = D; type Trailers = T; type Error = E;
+            #[inline] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> { self.inner.next_frame() }
+            #[inline] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
+            #[inline] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
+        }
+    )* }; }
+    #[cfg(feature = "alloc")] define_box_body!(
+        "Type-erased, heap-allocated [`Body`] backed by dynamic dispatch.", "Boxes any compatible `Send + 'static` [`Body`] behind dynamic dispatch.", BoxBody + Send;
+        "Type-erased, heap-allocated `!Send` [`Body`] for single-threaded dynamic dispatch.", "Boxes any compatible `'static` [`Body`] (including `!Send` bodies) behind dynamic dispatch.", LocalBoxBody;
+        "Type-erased, heap-allocated `Send + Sync` [`Body`] backed by dynamic dispatch.", "Boxes any compatible `Send + Sync + 'static` [`Body`] behind dynamic dispatch.", SyncBoxBody + Send + Sync;
+    );
 
     #[cfg(feature = "alloc")] #[doc = "Conversion trait for appending [`Body::Trailers`] frames into a [`CollectedBody`]."]
     pub trait IntoCollectedTrailers { #[doc = "Appends all trailers from `self` into `out`."] fn extend_trailers(self, out: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>); }

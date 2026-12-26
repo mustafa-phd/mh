@@ -11,10 +11,10 @@
 
 #[cfg(feature = "alloc")]
 pub use marbhttp_body::form::collect_form_bounded;
-pub use marbhttp_body::form::{form_decode_into, form_decode_slice, FormConfig, FormError, FormIter, FormStep, FormStreamDecoder};
+pub use marbhttp_body::form::{form_decode_into, form_decode_slice, FormConfig, FormError, FormIter, FormStep, FormStreamDecoder, FormStreamEncoder};
 use marbhttp_body::form::{FormDecoder, FormEncoder};
 #[cfg(feature = "std")]
-pub use marbhttp_body::form::{FormReadError, FormReader};
+pub use marbhttp_body::form::{FormReadError, FormReader, FormWriteError, FormWriter};
 use marbhttp_header_secure::{compact_items, ByteSink};
 
 compact_items! {
@@ -33,29 +33,21 @@ compact_items! {
     impl SecureFormEncoder {
         #[doc = "Creates a new hardened form encoder enforcing `config`."] #[inline(always)] pub const fn new(config: SecureFormConfig) -> Self { Self { inner: FormEncoder::new(), config } }
         crate::delegate_methods!(inner => const fields_written(&self) -> usize : "Returns the number of fields written so far."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; mut reset(&mut self) -> () : "Resets the encoder for reuse while preserving policy.";);
-        #[doc = "Validates `(name, value)` against [`SecureFormConfig`] and encodes the pair atomically into `out`."] #[inline] pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> { self.inner.field_checked(name, value, &self.config.inner, out) } }
+        #[doc = "Validates `(name, value)` against [`SecureFormConfig`] and encodes the pair atomically into `out`."] #[inline] pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> { self.inner.field_checked(name, value, &self.config.inner, out) }
+        #[cfg(feature = "std")] #[doc = "Wraps this encoder around `writer` as a streaming [`SecureFormWriter`]."] #[inline(always)] pub const fn into_writer<W>(self, writer: W) -> SecureFormWriter<W> { FormWriter::new(writer, self) } }
     impl Default for SecureFormEncoder { #[inline(always)] fn default() -> Self { Self::new(SecureFormConfig::new()) } }
+    impl FormStreamDecoder for SecureFormDecoder {
+        #[inline] fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FormStep<'a>, FormError> { self.inner.step(buf) }
+        #[inline] fn finish(&mut self) -> Result<FormStep<'_>, FormError> { self.inner.finish() }
+        #[inline(always)] fn config(&self) -> FormConfig { self.inner.config() }
+        #[inline(always)] fn is_done(&self) -> bool { self.inner.is_done() }
+    }
+    impl FormStreamEncoder for SecureFormEncoder {
+        #[inline] fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> { SecureFormEncoder::field(self, name, value, out) }
+        #[inline(always)] fn fields_written(&self) -> usize { self.inner.fields_written() }
+        #[inline(always)] fn wire_written(&self) -> u64 { self.inner.wire_written() }
+        #[inline(always)] fn reset(&mut self) { self.inner.reset() }
+    }
+    #[cfg(feature = "std")] #[doc = "Streaming `std::io::Read` form field reader backed by [`SecureFormDecoder`]."] pub type SecureFormReader<R, const BUF: usize = 4096> = FormReader<R, SecureFormDecoder, BUF>;
+    #[cfg(feature = "std")] #[doc = "Streaming `std::io::Write` form field writer backed by [`SecureFormEncoder`]."] pub type SecureFormWriter<W> = FormWriter<W, SecureFormEncoder>;
 }
-
-impl FormStreamDecoder for SecureFormDecoder {
-    #[inline]
-    fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FormStep<'a>, FormError> {
-        self.inner.step(buf)
-    }
-    #[inline]
-    fn finish(&mut self) -> Result<FormStep<'_>, FormError> {
-        self.inner.finish()
-    }
-    #[inline(always)]
-    fn config(&self) -> FormConfig {
-        self.inner.config()
-    }
-    #[inline(always)]
-    fn is_done(&self) -> bool {
-        self.inner.is_done()
-    }
-}
-
-/// Streaming `std::io::Read` form field reader backed by [`SecureFormDecoder`].
-#[cfg(feature = "std")]
-pub type SecureFormReader<R, const BUF: usize = 4096> = FormReader<R, SecureFormDecoder, BUF>;

@@ -140,11 +140,11 @@ static size_t parse_lsxpack_hdrs(const unsigned char *buf, size_t len, size_t ex
 
 static void bind_enc_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
     LsQpackEncCtx *ctx = (LsQpackEncCtx *)vctx;
-    ctx->hdr_count = parse_lsxpack_hdrs(buf, len, expected_count, ctx->hdrs);
+    ctx->hdr_count = ensure_lsqpack_enc(ctx) == 0 ? parse_lsxpack_hdrs(buf, len, expected_count, ctx->hdrs) : 0;
 }
 
 static size_t encode_hdrs_once(LsQpackEncCtx *ctx, struct lsxpack_header *hdrs, size_t hdr_count) {
-    if (hdr_count == 0 || ensure_lsqpack_enc(ctx) != 0) {
+    if (hdr_count == 0) {
         return 0;
     }
     if (lsqpack_enc_start_header(&ctx->enc, 0, 0) != 0) {
@@ -202,21 +202,6 @@ static void cleanup_enc_ctx(void *vctx) {
 }
 
 typedef struct {
-    LsQpackCtx inner;
-    BenchVariedBatch batch;
-    size_t idx;
-} LsQpackVariedDecCtx;
-
-static size_t decode_varied_once(void *vctx) {
-    LsQpackVariedDecCtx *v = (LsQpackVariedDecCtx *)vctx;
-    const BenchVariedItem *it = &v->batch.items[v->idx];
-    v->idx = (v->idx + 1) % v->batch.count;
-    v->inner.buf = it->buf;
-    v->inner.len = it->len;
-    return decode_once(&v->inner);
-}
-
-typedef struct {
     LsQpackEncCtx inner;
     struct lsxpack_header items[BENCH_MAX_VARIED][32];
     size_t hdr_counts[BENCH_MAX_VARIED];
@@ -224,11 +209,39 @@ typedef struct {
     size_t idx;
 } LsQpackVariedEncCtx;
 
+static int setup_varied_enc(void *vctx, const BenchPayload *p, const BenchVariedBatch *batch) {
+    LsQpackVariedEncCtx *v = (LsQpackVariedEncCtx *)vctx;
+    if (init_enc_ctx(&v->inner) != 0) {
+        return 1;
+    }
+    if (p->init_buf && p->init_bytes > 0) {
+        if (warm_enc_ctx(&v->inner, p->init_buf, p->init_bytes) != 0) {
+            fprintf(stderr, "WARM FAIL [ls-qpack] on %s\n", p->name);
+            return 1;
+        }
+    } else if (ensure_lsqpack_enc(&v->inner) != 0) {
+        return 1;
+    }
+    v->count = batch->count;
+    for (size_t k = 0; k < batch->count; k++) {
+        v->hdr_counts[k] = parse_lsxpack_hdrs(batch->items[k].buf, batch->items[k].len, p->expected_count, v->items[k]);
+    }
+    return 0;
+}
+
 static size_t encode_varied_once(void *vctx) {
     LsQpackVariedEncCtx *v = (LsQpackVariedEncCtx *)vctx;
     size_t i = v->idx;
     v->idx = (i + 1) % v->count;
     return encode_hdrs_once(&v->inner, v->items[i], v->hdr_counts[i]);
+}
+
+static void reset_varied_enc(void *vctx) {
+    ((LsQpackVariedEncCtx *)vctx)->idx = 0;
+}
+
+static void cleanup_varied_enc(void *vctx) {
+    cleanup_enc_ctx(&((LsQpackVariedEncCtx *)vctx)->inner);
 }
 
 int main(int argc, char **argv) {
@@ -251,50 +264,18 @@ int main(int argc, char **argv) {
     for (size_t i = 0; rc == 0 && i < count; i++) {
         const BenchPayload *p = &payloads[i];
         if (strcmp(p->kind, "h3-varied") == 0) {
-            LsQpackVariedDecCtx vctx;
+            LsQpackCtx vctx;
             memset(&vctx, 0, sizeof(vctx));
-            if (bench_unpack_varied(p->buf, p->wire_bytes, &vctx.batch) != 0 || init_ctx(&vctx.inner) != 0) { rc = 1; break; }
-            if (p->init_buf && p->init_bytes > 0 && warm_ctx(&vctx.inner, p->init_buf, p->init_bytes) != 0) {
-                fprintf(stderr, "WARM FAIL [ls-qpack] on %s\n", p->name); cleanup_ctx(&vctx.inner); rc = 1; break;
-            }
-            vctx.inner.expected_count = p->expected_count;
-            for (size_t k = 0; k < vctx.batch.count; k++) {
-                if (decode_varied_once(&vctx) == 0) {
-                    fprintf(stderr, "PARITY FAIL [ls-qpack] on %s[%zu]\n", p->name, k); cleanup_ctx(&vctx.inner); rc = 1; break;
-                }
-            }
-            if (rc == 0) {
-                vctx.idx = 0;
-                bench_run_timing_varied("h3", p->name, "ls-qpack", vctx.batch.items[0].len, decode_varied_once, &vctx);
-                cleanup_ctx(&vctx.inner);
-            }
+            rc = bench_run_varied_codec_loaded(p, "h3", "ls-qpack", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &vctx);
         } else if (strcmp(p->kind, "h3-encode-varied") == 0) {
             LsQpackVariedEncCtx vctx;
             memset(&vctx, 0, sizeof(vctx));
-            BenchVariedBatch batch;
-            if (bench_unpack_varied(p->buf, p->wire_bytes, &batch) != 0 || init_enc_ctx(&vctx.inner) != 0) { rc = 1; break; }
-            if (p->init_buf && p->init_bytes > 0 && warm_enc_ctx(&vctx.inner, p->init_buf, p->init_bytes) != 0) {
-                fprintf(stderr, "WARM FAIL [ls-qpack] on %s\n", p->name); cleanup_enc_ctx(&vctx.inner); rc = 1; break;
-            }
-            vctx.count = batch.count;
-            for (size_t k = 0; k < batch.count; k++) {
-                vctx.hdr_counts[k] = parse_lsxpack_hdrs(batch.items[k].buf, batch.items[k].len, p->expected_count, vctx.items[k]);
-                if (encode_varied_once(&vctx) == 0) {
-                    fprintf(stderr, "PARITY FAIL [ls-qpack] on %s[%zu]\n", p->name, k); cleanup_enc_ctx(&vctx.inner); rc = 1; break;
-                }
-            }
-            if (rc == 0) {
-                vctx.idx = 0;
-                bench_run_timing_varied("h3", p->name, "ls-qpack", batch.items[0].len, encode_varied_once, &vctx);
-                cleanup_enc_ctx(&vctx.inner);
-            }
+            rc = bench_run_varied_payload(p, "h3", "ls-qpack", setup_varied_enc, encode_varied_once, reset_varied_enc, cleanup_varied_enc, &vctx);
         } else if (strcmp(p->kind, "h3-validate") == 0 || strcmp(p->kind, "h3-conn") == 0) {
             /* ls-qpack is a QPACK codec library with no HTTP/3 request validator or connection state machine. */
             bench_emit_skipped("h3", p->name, "ls-qpack", p->wire_bytes, "qpack_codec_only");
         } else if (strcmp(p->kind, "h3-conn-varied") == 0) {
-            BenchVariedBatch batch;
-            size_t wb = bench_unpack_varied(p->buf, p->wire_bytes, &batch) == 0 ? batch.items[0].len : p->wire_bytes;
-            bench_emit_skipped("h3", p->name, "ls-qpack", wb, "qpack_codec_only");
+            bench_emit_skipped_varied("h3", p, "ls-qpack", "qpack_codec_only");
         }
     }
     bench_free_payloads(payloads, count);

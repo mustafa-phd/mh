@@ -21,7 +21,7 @@ Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit`
 git config core.hooksPath .githooks
 ```
 
-Run all of the following locally before opening or updating a PR:
+Run all of the following locally before opening or updating a PR (use `bash scripts/test_debug_fast.sh` as the primary fast debug test entry point—it runs workspace `--lib --tests --bins` plus parallel per-crate doctests in under 3s warm, and is shared by `.githooks/pre-push` and `bench/verify/run_security_verify.sh`):
 
 ```bash
 cargo metadata --locked --format-version 1 >/dev/null

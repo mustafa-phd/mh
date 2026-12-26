@@ -188,3 +188,49 @@ fn connection_rotation_grace_clears_on_drain_rollback_and_manual_override() {
     srv2.begin_graceful_shutdown(*b"manual01", &mut out).unwrap();
     assert_eq!(srv2.poll_timers(10_000_000, &mut out), Ok(0));
 }
+
+#[test]
+fn idle_refresh_monotonic_clock_ping_strike_reset_and_shutdown_rollback() {
+    // 1. record_activity refreshes idle deadline and rejects backwards timestamps.
+    let mut srv = H2Connection::new(H2Config::new().with_max_connection_idle_us(5_000_000));
+    srv.record_activity(1_000_000);
+    assert_eq!(srv.next_timeout_us(), Some(6_000_000));
+    srv.record_activity(4_000_000);
+    assert_eq!(srv.next_timeout_us(), Some(9_000_000));
+    // Backwards timestamp must not rewind deadline or cause premature idle expiry.
+    srv.record_activity(2_000_000);
+    assert_eq!(srv.next_timeout_us(), Some(9_000_000));
+    assert_eq!(srv.poll_timers(8_000_000, &mut Vec::new()), Ok(0));
+
+    // 2. Valid spaced PING resets ping_strikes so later early PINGs do not falsely trigger PingStrikeLimitExceeded.
+    let mut ping_srv = H2Connection::new(H2Config::new().with_require_preface(false).with_keep_alive_min_ping_interval_us(1_000_000).with_keep_alive_permit_without_stream(true).with_keep_alive_max_ping_strikes(1));
+    let ping = enc_frame(&Frame::Ping { ack: false, opaque_data: *b"pingtest" });
+    let mut out = Vec::new();
+    // Establish initial PING at t=1s, then 1 early PING at t=1.1s (strikes = 1).
+    ping_srv.record_activity(1_000_000);
+    ping_srv.feed_frame_into(&ping, &mut out).unwrap();
+    ping_srv.record_activity(1_100_000);
+    ping_srv.feed_frame_into(&ping, &mut out).unwrap();
+    // Valid spaced PING at t=3.0s (>= 1s later) resets strikes back to 0.
+    ping_srv.record_activity(3_000_000);
+    ping_srv.feed_frame_into(&ping, &mut out).unwrap();
+    // Now 1 early PING at t=3.1s (strikes = 1) must still succeed; 2nd early PING at t=3.2s triggers PingStrikeLimitExceeded.
+    ping_srv.record_activity(3_100_000);
+    ping_srv.feed_frame_into(&ping, &mut out).unwrap();
+    ping_srv.record_activity(3_200_000);
+    assert_eq!(ping_srv.feed_frame_into(&ping, &mut out).unwrap_err().error, H2Error::PingStrikeLimitExceeded);
+
+    // 3. begin_graceful_shutdown rollback on short SliceSink (20B: fits 17B GOAWAY, fails 17B PING)
+    //    restores both local_goaway_last_stream_id AND idle/max-age deadlines.
+    let mut sd_srv = H2Connection::new(H2Config::new().with_max_connection_idle_us(5_000_000).with_max_connection_age_us(10_000_000).with_max_connection_age_jitter_pct(0));
+    sd_srv.record_activity(1_000_000);
+    assert_eq!(sd_srv.next_timeout_us(), Some(6_000_000));
+    let mut short = [0u8; 20];
+    assert_eq!(sd_srv.begin_graceful_shutdown(*b"rollbk01", &mut SliceSink::new(&mut short)), Err(H2Error::BufferTooSmall));
+    assert_eq!(sd_srv.local_goaway_last_stream_id(), None);
+    assert_eq!(sd_srv.next_timeout_us(), Some(6_000_000));
+    // Retry with adequate buffer succeeds cleanly.
+    out.clear();
+    assert_eq!(sd_srv.begin_graceful_shutdown(*b"rollbk01", &mut out), Ok(34));
+    assert_eq!(sd_srv.local_goaway_last_stream_id(), Some(0x7FFF_FFFF));
+}

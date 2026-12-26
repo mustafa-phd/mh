@@ -251,7 +251,7 @@ compact_items! {
         } while i < s.len() { if s[i] == b'/' || s[i] == b'?' { return i; } i += 1; } s.len() }
     #[inline(always)] fn check_dots_mask(mut dm: u16, off: usize, mut last_ls: usize) -> Option<usize> {
         while dm != 0 { let dp = off + dm.trailing_zeros() as usize; if dp - last_ls > 63 { return None; } last_ls = dp + 1; dm &= dm - 1; } Some(last_ls) }
-    #[cold] #[inline(never)] fn scan_regname_long(rest: &[u8]) -> Option<usize> {
+    #[inline(never)] fn scan_regname_long(rest: &[u8]) -> Option<usize> {
         let (mut i, mut prev_dot, mut last_ls, max_end) = (0usize, false, 0usize, rest.len().min(255)); while i + 16 <= max_end {
             let c = chunk16(rest, i); let (bh, dm) = (nonzero_mask_16(bad_host(c)), byte_mask_16(c, b'.')); if bh == 0 {
                 if (prev_dot && (dm & 1) != 0) || (dm & (dm >> 1)) != 0 { return None; }
@@ -277,7 +277,7 @@ compact_items! {
     #[inline(always)] pub(crate) fn fast_http_scheme_len(ps: &[u8]) -> Option<usize> {
         if ps.len() >= 8 { let w = read_le_u64(ps, 0); if (w | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"https://") { Some(5) } else if ((w & 0x00FF_FFFF_FFFF_FFFF) | 0x0000_0000_2020_2020) == u64::from_le_bytes(*b"http://\0") { Some(4) } else { None } }
         else if ps.len() == 7 && ps.eq_ignore_ascii_case(b"http://") { Some(4) } else { None } }
-    #[cold] #[inline(never)] fn parse_ipv4_prefix_fast(ps: &[u8], a_start: usize) -> Option<usize> {
+    #[inline] fn parse_ipv4_prefix_fast(ps: &[u8], a_start: usize) -> Option<usize> {
         scan_ipv4_end(ps, a_start).filter(|&i| i == ps.len() || matches!(ps[i], b':' | b'/' | b'?')).map(|i| i - a_start) }
     #[inline(always)] fn parse_abs_host_fast(ps: &[u8], a_start: usize) -> Option<(usize, Option<u16>, HostKind, usize)> {
         let len = ps.len(); if a_start >= len { return None; }
@@ -309,27 +309,26 @@ compact_items! {
     #[cold] #[inline(never)] fn parse_abs_host_fallback(ps: &[u8], a_start: usize) -> Result<(usize, Option<u16>, HostKind, usize), SecureError> {
         if ps.get(a_start) == Some(&b'[') { return Err(SecureError::MalformedRequestTarget); } let end = a_start + find_auth_end_swar(&ps[a_start..]);
         let (hl, p, k) = parse_host_parts(&ps[a_start..end]).ok_or(SecureError::MalformedRequestTarget)?; Ok((hl, p, k, end)) }
-    #[cold] #[inline(never)] fn parse_abs_after_scheme<const TRY_FAST: bool>(ps: &[u8], ss: usize, base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+    #[inline] fn parse_abs_after_scheme<const TRY_FAST: bool>(ps: &[u8], ss: usize, base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
         let a_start = ss + 3;
         let (host_len, port, kind, a_end) = if TRY_FAST { match parse_abs_host_fast(ps, a_start) { Some(fast) => fast, None => parse_abs_host_fallback(ps, a_start)? } } else { parse_abs_host_fallback(ps, a_start)? };
         let pq = (a_end < ps.len()).then(|| parse_pq_inner(ps, a_end, ps.len() - a_end, base_off + a_end as u32, br)).transpose()?;
         Ok(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: base_off, len: ss as u32 }), authority: Some(Authority { host: Span { off: base_off + a_start as u32, len: host_len as u32 }, port, kind }), path_and_query: pq }) }
-    #[cold] #[inline(never)] fn parse_authority_split(ps: &[u8], col: usize, base_off: u32) -> Result<ParsedTarget, SecureError> {
+    #[inline] fn parse_authority_split(ps: &[u8], col: usize, base_off: u32) -> Result<ParsedTarget, SecureError> {
         let (hp, pp, bad) = (&ps[..col], &ps[col + 1..], SecureError::MalformedRequestTarget); let port = parse_port_opt(pp).flatten().ok_or(bad)?;
         let kind = if hp.is_empty() || hp.len() > 255 { return Err(bad); } else if hp[hp.len() - 1].is_ascii_digit() && _fast_canonical_ipv4(hp) { HostKind::Ipv4 } else if host_fast_ok(hp) { HostKind::RegName } else { validate_host_slow(hp).ok_or(bad)? };
         Ok(ParsedTarget { form: TargetForm::Authority, scheme: None, authority: Some(Authority { host: Span { off: base_off, len: col as u32 }, port: Some(port), kind }), path_and_query: None }) }
-    #[cold] #[inline(never)] fn parse_target_other(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+    #[inline] fn parse_target_other(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
         let bad = SecureError::MalformedRequestTarget;
         if ps == b"*" { return Ok(ParsedTarget { form: TargetForm::Asterisk, scheme: None, authority: None, path_and_query: None }); }
         if ps[0] == b'[' { let (host_len, port, kind) = parse_ipv6_authority(ps).ok_or(bad)?; ensure!(port.is_some(), bad); return Ok(ParsedTarget { form: TargetForm::Authority, scheme: None, authority: Some(Authority { host: Span { off: base_off, len: host_len as u32 }, port, kind }), path_and_query: None }); }
         let col = ps.iter().position(|&b| b == b':').ok_or(bad)?; if ps.get(col..col + 3) != Some(b"://") { return parse_authority_split(ps, col, base_off); }
         ensure!(scheme_valid(&ps[..col]), bad); parse_abs_after_scheme::<true>(ps, col, base_off, br) }
-    #[inline(always)] fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
-        match fast_http_scheme_len(ps) { Some(ss) => parse_abs_after_scheme::<true>(ps, ss, base_off, br), None => parse_target_other(ps, base_off, br) } }
+    #[inline(always)] fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> { _parse_target_non_origin(ps, base_off, br) }
     #[inline(always)] pub(crate) fn validate_target(buf: &[u8], m: &[u8], p: Span, hs: Option<Span>, max_t: usize, br: bool) -> Result<(), SecureError> {
         let ps = span_bytes(buf, p)?; ensure!(!ps.is_empty(), SecureError::MalformedRequestTarget); ensure!(ps.len() <= max_t, SecureError::TargetTooLarge);
         if ps[0] != b'/' { return validate_target_non_origin(buf, m, ps, hs, br); } ensure!(m != b"CONNECT" && origin_target_valid(buf, p.off as usize, ps.len(), br), SecureError::MalformedRequestTarget); Ok(()) }
-    #[cold] #[inline(never)] pub(crate) fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Option<Span>, br: bool) -> Result<(), SecureError> {
+    #[inline] pub(crate) fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Option<Span>, br: bool) -> Result<(), SecureError> {
         let bad = SecureError::MalformedRequestTarget; let parsed = parse_target_non_origin(ps, 0, br)?; match parsed.form {
             TargetForm::Asterisk => ensure!(m == b"OPTIONS", bad),
             TargetForm::Absolute => { ensure!(m != b"CONNECT", bad); if let Some(h) = hs { let auth = parsed.authority.ok_or(bad)?; ensure!(authority_matches(auth.host_slice(ps), auth.port, span_bytes(buf, h)?, parsed.scheme.map_or(b"".as_slice(), |s| s.as_slice(ps))), SecureError::HostAuthorityMismatch); } }
@@ -740,4 +739,445 @@ compact_items! {
     #[doc = "Normalizes an RFC 3986 URI path into a caller-supplied stack slice `buf`, returning `path` zero-copy on the fast path."] #[inline] pub fn normalize_path_slice<'a>(path: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> { decoded_to_slice(path, buf, normalize_path) }
     #[doc = "Normalizes an RFC 3986 URI path, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when rewritten."] #[cfg(feature = "alloc")] #[inline] pub fn normalize_path_cow(path: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> { decoded_to_cow(path, normalize_path) }
     #[inline] pub(crate) fn parse_authority_no_empty_port(s: &[u8]) -> Option<Authority> { (!s.is_empty() && s.last() != Some(&b':')).then(|| parse_authority_bytes(s).ok()).flatten() }
+
+    doc_enum! { /// Error returned by [`UriBuilder`] when validating or emitting a URI target.
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum UriBuildError {
+            MissingComponent => "Required URI component was missing for the selected target form.";
+            InvalidScheme => "URI scheme violated RFC 3986 §3.1 syntax.";
+            InvalidHost => "URI host violated RFC 3986 §3.2.2 syntax.";
+            InvalidPort => "URI port was invalid or missing where required.";
+            InvalidPath => "URI path violated RFC 3986 / RFC 9112 syntax.";
+            InvalidQuery => "URI query violated RFC 3986 §3.4 syntax.";
+            InvalidAuthority => "URI authority violated RFC 3986 §3.2 syntax.";
+            InvalidControlByte => "URI component contained a forbidden control byte, NUL, or fragment `#`.";
+            BufferTooSmall => "Destination [`ByteSink`] or slice lacked capacity.";
+        }
+    }
+    impl_error_display!(UriBuildError {
+        MissingComponent => "missing required URI component",
+        InvalidScheme => "invalid URI scheme",
+        InvalidHost => "invalid URI host",
+        InvalidPort => "invalid URI port",
+        InvalidPath => "invalid URI path",
+        InvalidQuery => "invalid URI query",
+        InvalidAuthority => "invalid URI authority",
+        InvalidControlByte => "forbidden control byte or fragment in URI",
+        BufferTooSmall => "destination buffer too small for URI",
+    });
+    impl From<SinkOverflow> for UriBuildError {
+        #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall }
+    }
+
+    doc_enum! { /// Error returned by [`resolve_reference`] and related RFC 3986 §5.2 resolution functions.
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum UriResolveError {
+            InvalidBaseUri => "Base URI was not a valid absolute URI with scheme and authority.";
+            InvalidReference => "Relative or absolute URI reference contained invalid syntax or control bytes.";
+            EmbeddedNul => "URI or reference contained an embedded NUL byte.";
+            PathTooDeep => "Resolved URI path exceeded maximum segment nesting depth (`256`).";
+            BufferTooSmall => "Destination [`ByteSink`] or slice lacked capacity.";
+        }
+    }
+    impl_error_display!(UriResolveError {
+        InvalidBaseUri => "invalid base URI for relative resolution",
+        InvalidReference => "invalid URI reference",
+        EmbeddedNul => "embedded NUL byte in URI reference",
+        PathTooDeep => "resolved URI path exceeds maximum nesting depth",
+        BufferTooSmall => "destination buffer too small for resolved URI",
+    });
+    impl From<SinkOverflow> for UriResolveError {
+        #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall }
+    }
+
+    #[inline(always)] fn has_ctl_or_frag(s: &[u8]) -> bool {
+        s.iter().any(|&b| b < 0x20 || b == 0x7F || b == b'#')
+    }
+    #[inline(always)] fn write_host_validated<S: ByteSink + ?Sized>(
+        host: &[u8], out: &mut S,
+    ) -> Result<(), UriBuildError> {
+        bail_if!(host.is_empty(), UriBuildError::InvalidHost);
+        bail_if!(has_ctl_or_frag(host), UriBuildError::InvalidControlByte);
+        if is_bare_ipv6(host) {
+            out.try_push(b'[')?;
+            out.try_extend_from_slice(host)?;
+            out.try_push(b']')?;
+            return Ok(());
+        }
+        let (hl, port, _) = parse_host_parts(host).ok_or(UriBuildError::InvalidHost)?;
+        ensure!(hl == host.len() && port.is_none(), UriBuildError::InvalidHost);
+        out.try_extend_from_slice(host)?;
+        Ok(())
+    }
+    #[inline(always)] fn validate_build_path(path: &[u8]) -> Result<(), UriBuildError> {
+        bail_if!(has_ctl_or_frag(path), UriBuildError::InvalidControlByte);
+        ensure!(!path.contains(&b'?') && pchar_valid(path, false), UriBuildError::InvalidPath);
+        Ok(())
+    }
+    #[inline(always)] fn validate_build_query(query: &[u8]) -> Result<(), UriBuildError> {
+        bail_if!(has_ctl_or_frag(query), UriBuildError::InvalidControlByte);
+        ensure!(pchar_valid(query, false), UriBuildError::InvalidQuery);
+        Ok(())
+    }
+
+    /// Borrowed, zero-allocation builder for validated RFC 9112 §3.2 HTTP request-targets.
+    ///
+    /// Supports origin-form, absolute-form, authority-form, and asterisk-form targets,
+    /// automatically brackets bare IPv6 host literals, and emits bytes transactionally into any [`ByteSink`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct UriBuilder<'a> {
+        scheme: Option<&'a [u8]>,
+        authority_raw: Option<&'a [u8]>,
+        host: Option<&'a [u8]>,
+        port: Option<u16>,
+        path: Option<&'a [u8]>,
+        query: Option<&'a [u8]>,
+        asterisk: bool,
+    }
+    impl<'a> UriBuilder<'a> {
+        /// Creates an empty [`UriBuilder`].
+        #[inline(always)] pub const fn new() -> Self {
+            Self { scheme: None, authority_raw: None, host: None, port: None, path: None, query: None, asterisk: false }
+        }
+        /// Creates a [`UriBuilder`] configured for RFC 9112 §3.2.4 asterisk-form (`*`).
+        #[inline(always)] pub const fn asterisk() -> Self {
+            Self { scheme: None, authority_raw: None, host: None, port: None, path: None, query: None, asterisk: true }
+        }
+        /// Seeds a [`UriBuilder`] from an existing [`ParsedTarget`] and its backing buffer `buf`.
+        #[inline] pub fn from_parsed(target: ParsedTarget, buf: &'a [u8]) -> Self {
+            if matches!(target.form, TargetForm::Asterisk) { return Self::asterisk(); }
+            let mut b = Self::new();
+            b.scheme = target.scheme_slice(buf);
+            if let Some(auth) = target.authority {
+                b.host = Some(auth.host_slice(buf));
+                b.port = auth.port;
+            }
+            if let Some(pq) = target.path_and_query {
+                b.path = Some(pq.path_slice(buf));
+                b.query = pq.query_slice(buf);
+            }
+            b
+        }
+        /// Sets the URI scheme (e.g. `b"https"`).
+        #[inline(always)] pub const fn scheme(mut self, scheme: &'a [u8]) -> Self {
+            self.scheme = Some(scheme); self.asterisk = false; self
+        }
+        /// Sets the raw URI authority (`host[:port]` or `[IPv6][:port]`), clearing any prior `host` or `port`.
+        #[inline(always)] pub const fn authority(mut self, authority: &'a [u8]) -> Self {
+            self.authority_raw = Some(authority); self.host = None; self.port = None; self.asterisk = false; self
+        }
+        /// Sets the URI host (reg-name, IPv4, bracketed `[IPv6]`, or bare IPv6 which will be auto-bracketed).
+        #[inline(always)] pub const fn host(mut self, host: &'a [u8]) -> Self {
+            self.host = Some(host); self.authority_raw = None; self.asterisk = false; self
+        }
+        /// Sets the numeric TCP port.
+        #[inline(always)] pub const fn port(mut self, port: u16) -> Self {
+            self.port = Some(port); self.asterisk = false; self
+        }
+        /// Clears any previously configured port.
+        #[inline(always)] pub const fn clear_port(mut self) -> Self { self.port = None; self }
+        /// Sets the URI path component (without `?query`).
+        #[inline(always)] pub const fn path(mut self, path: &'a [u8]) -> Self {
+            self.path = Some(path); self.asterisk = false; self
+        }
+        /// Sets the URI query component (without leading `?`).
+        #[inline(always)] pub const fn query(mut self, query: &'a [u8]) -> Self {
+            self.query = Some(query); self.asterisk = false; self
+        }
+        /// Sets both path and optional query from a combined `path[?query]` slice.
+        #[inline] pub fn path_and_query(mut self, pq: &'a [u8]) -> Self {
+            let (p, q) = crate::split_byte_swar(pq, b'?');
+            self.path = Some(p);
+            self.query = q;
+            self.asterisk = false;
+            self
+        }
+        #[inline] fn write_authority_parts<S: ByteSink + ?Sized>(
+            &self, require_port: bool, out: &mut S,
+        ) -> Result<(), UriBuildError> {
+            if let Some(auth) = self.authority_raw {
+                bail_if!(has_ctl_or_frag(auth), UriBuildError::InvalidControlByte);
+                let (hl, parsed_port, _) = parse_host_parts(auth).ok_or(UriBuildError::InvalidAuthority)?;
+                let port = self.port.or(parsed_port);
+                if require_port { ensure!(port.is_some(), UriBuildError::InvalidPort); }
+                out.try_extend_from_slice(&auth[..hl])?;
+                if let Some(p) = port {
+                    out.try_push(b':')?;
+                    crate::write_u64_sink(p as u64, out)?;
+                }
+                Ok(())
+            } else if let Some(host) = self.host {
+                if require_port { ensure!(self.port.is_some(), UriBuildError::InvalidPort); }
+                write_host_validated(host, out)?;
+                if let Some(p) = self.port {
+                    out.try_push(b':')?;
+                    crate::write_u64_sink(p as u64, out)?;
+                }
+                Ok(())
+            } else {
+                Err(UriBuildError::MissingComponent)
+            }
+        }
+        /// Validates all components and transactionally writes the formatted URI into `out`.
+        pub fn write_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, UriBuildError> {
+            write_atomic(out, |s| {
+                let is_ast = self.asterisk
+                    || (self.path == Some(b"*") && self.scheme.is_none() && self.host.is_none() && self.authority_raw.is_none() && self.port.is_none() && self.query.is_none());
+                if is_ast {
+                    ensure!(self.scheme.is_none() && self.host.is_none() && self.authority_raw.is_none() && self.port.is_none() && self.query.is_none(), UriBuildError::InvalidPath);
+                    s.try_push(b'*')?;
+                    return Ok(());
+                }
+                if let Some(scheme) = self.scheme {
+                    bail_if!(has_ctl_or_frag(scheme), UriBuildError::InvalidControlByte);
+                    ensure!(scheme_valid(scheme), UriBuildError::InvalidScheme);
+                    s.try_extend_from_slice(scheme)?;
+                    s.try_extend_from_slice(b"://")?;
+                    self.write_authority_parts(false, s)?;
+                    if let Some(path) = self.path && !path.is_empty() {
+                        ensure!(path[0] == b'/', UriBuildError::InvalidPath);
+                        validate_build_path(path)?;
+                        s.try_extend_from_slice(path)?;
+                    }
+                    if let Some(query) = self.query {
+                        validate_build_query(query)?;
+                        s.try_push(b'?')?;
+                        s.try_extend_from_slice(query)?;
+                    }
+                    return Ok(());
+                }
+                if self.host.is_some() || self.authority_raw.is_some() {
+                    ensure!(self.path.is_none() && self.query.is_none(), UriBuildError::MissingComponent);
+                    return self.write_authority_parts(true, s);
+                }
+                ensure!(self.port.is_none(), UriBuildError::MissingComponent);
+                let path = self.path.ok_or(UriBuildError::MissingComponent)?;
+                ensure!(!path.is_empty() && path[0] == b'/' && path.get(1) != Some(&b'/'), UriBuildError::InvalidPath);
+                validate_build_path(path)?;
+                s.try_extend_from_slice(path)?;
+                if let Some(query) = self.query {
+                    validate_build_query(query)?;
+                    s.try_push(b'?')?;
+                    s.try_extend_from_slice(query)?;
+                }
+                Ok(())
+            })
+        }
+        /// Validates and formats this URI into a caller-supplied stack slice `dst`.
+        #[inline] pub fn write_slice<'b>(&self, dst: &'b mut [u8]) -> Result<&'b [u8], UriBuildError> {
+            let mut sink = SliceSink::new(dst);
+            self.write_into(&mut sink)?;
+            Ok(sink.into_written())
+        }
+        /// Validates and formats this URI into a newly allocated `Vec<u8>`.
+        #[cfg(feature = "alloc")]
+        #[inline] pub fn build_vec(&self) -> Result<Vec<u8>, UriBuildError> {
+            let mut out = Vec::new();
+            self.write_into(&mut out)?;
+            Ok(out)
+        }
+    }
+
+    #[inline(always)] fn check_ref_bytes(s: &[u8]) -> Result<(), UriResolveError> {
+        for &b in s {
+            bail_if!(b == 0, UriResolveError::EmbeddedNul);
+            bail_if!(b < 0x20 || b == 0x7F, UriResolveError::InvalidReference);
+        }
+        Ok(())
+    }
+    #[inline(always)] fn split_ref_scheme(r: &[u8]) -> Option<(&[u8], &[u8])> {
+        if r.first().is_none_or(|b| !b.is_ascii_alphabetic()) { return None; }
+        let mut i = 1usize;
+        while i < r.len() {
+            let b = r[i];
+            if b == b':' { return Some((&r[..i], &r[i + 1..])); }
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) { return None; }
+            i += 1;
+        }
+        None
+    }
+    #[inline(always)] fn pair_byte(a: &[u8], b: &[u8], i: usize) -> u8 {
+        if i < a.len() { a[i] } else { b[i - a.len()] }
+    }
+    #[inline(always)] fn write_pair_range<S: ByteSink + ?Sized>(
+        a: &[u8], b: &[u8], start: usize, end: usize, out: &mut S,
+    ) -> Result<(), SinkOverflow> {
+        if end <= a.len() {
+            out.try_extend_from_slice(&a[start..end])
+        } else if start >= a.len() {
+            out.try_extend_from_slice(&b[start - a.len()..end - a.len()])
+        } else {
+            out.try_extend_from_slice(&a[start..])?;
+            out.try_extend_from_slice(&b[..end - a.len()])
+        }
+    }
+    #[inline] fn remove_dot_segments_pair<S: ByteSink + ?Sized>(
+        a: &[u8], b: &[u8], out: &mut S,
+    ) -> Result<(), UriResolveError> {
+        let total = a.len().saturating_add(b.len());
+        if total == 0 { return Ok(()); }
+        let mut seg_starts = [0usize; MAX_NORMALIZE_DEPTH];
+        let mut depth = 0usize;
+        let has_leading = pair_byte(a, b, 0) == b'/';
+        let mut i = usize::from(has_leading);
+        let mut trailing_slash = has_leading && i == total;
+        while i < total {
+            let start = i;
+            while i < total && pair_byte(a, b, i) != b'/' { i += 1; }
+            let seg_len = i - start;
+            let had_slash = i < total;
+            if had_slash { i += 1; }
+            if seg_len == 1 && pair_byte(a, b, start) == b'.' {
+                trailing_slash = true;
+                continue;
+            }
+            if seg_len == 2 && pair_byte(a, b, start) == b'.' && pair_byte(a, b, start + 1) == b'.' {
+                if depth > 0 {
+                    depth -= 1;
+                    out.truncate(seg_starts[depth]);
+                }
+                trailing_slash = true;
+                continue;
+            }
+            if seg_len == 0 && !had_slash {
+                trailing_slash = true;
+                break;
+            }
+            bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriResolveError::PathTooDeep);
+            seg_starts[depth] = out.len();
+            if has_leading || depth > 0 { out.try_push(b'/')?; }
+            if seg_len > 0 { write_pair_range(a, b, start, start + seg_len, out)?; }
+            depth += 1;
+            trailing_slash = had_slash;
+        }
+        if trailing_slash && (depth > 0 || has_leading) { out.try_push(b'/')?; }
+        Ok(())
+    }
+
+    /// Resolves an RFC 3986 §5.2 URI reference against a pre-parsed absolute [`ParsedTarget`] in a single transactional pass.
+    ///
+    /// Strips any `#fragment` component per RFC 9112 request-target rules, preserves valid `%XX` escapes
+    /// without double-decoding, and enforces `MAX_NORMALIZE_DEPTH` (`256`).
+    pub fn resolve_parsed_reference<S: ByteSink + ?Sized>(
+        base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut S,
+    ) -> Result<usize, UriResolveError> {
+        ensure!(matches!(base.form, TargetForm::Absolute), UriResolveError::InvalidBaseUri);
+        let base_scheme = base.scheme_slice(base_buf).ok_or(UriResolveError::InvalidBaseUri)?;
+        let base_auth = base.authority.ok_or(UriResolveError::InvalidBaseUri)?;
+        let base_host = base_auth.host_slice(base_buf);
+        let base_path = base.path_slice(base_buf).unwrap_or(b"");
+        let base_query = base.query_slice(base_buf);
+
+        check_ref_bytes(reference)?;
+        let (ref_no_frag, _) = crate::split_byte_swar(reference, b'#');
+
+        write_atomic(out, |s| {
+            if let Some((r_scheme, after_colon)) = split_ref_scheme(ref_no_frag) {
+                s.try_extend_from_slice(r_scheme)?;
+                s.try_push(b':')?;
+                if let Some(rest) = after_colon.strip_prefix(b"//") {
+                    let a_end = find_auth_end_swar(rest);
+                    let auth = &rest[..a_end];
+                    ensure!(parse_host_parts(auth).is_some(), UriResolveError::InvalidReference);
+                    let (r_path, r_query) = crate::split_byte_swar(&rest[a_end..], b'?');
+                    ensure!(pchar_valid(r_path, false), UriResolveError::InvalidReference);
+                    if let Some(q) = r_query { ensure!(pchar_valid(q, false), UriResolveError::InvalidReference); }
+                    s.try_extend_from_slice(b"//")?;
+                    s.try_extend_from_slice(auth)?;
+                    remove_dot_segments_pair(r_path, b"", s)?;
+                    if let Some(q) = r_query { s.try_push(b'?')?; s.try_extend_from_slice(q)?; }
+                } else {
+                    let (r_path, r_query) = crate::split_byte_swar(after_colon, b'?');
+                    ensure!(pchar_valid(r_path, false), UriResolveError::InvalidReference);
+                    if let Some(q) = r_query { ensure!(pchar_valid(q, false), UriResolveError::InvalidReference); }
+                    remove_dot_segments_pair(r_path, b"", s)?;
+                    if let Some(q) = r_query { s.try_push(b'?')?; s.try_extend_from_slice(q)?; }
+                }
+                return Ok(());
+            }
+
+            s.try_extend_from_slice(base_scheme)?;
+            s.try_extend_from_slice(b"://")?;
+
+            if let Some(rest) = ref_no_frag.strip_prefix(b"//") {
+                let a_end = find_auth_end_swar(rest);
+                let auth = &rest[..a_end];
+                ensure!(parse_host_parts(auth).is_some(), UriResolveError::InvalidReference);
+                let (r_path, r_query) = crate::split_byte_swar(&rest[a_end..], b'?');
+                ensure!(pchar_valid(r_path, false), UriResolveError::InvalidReference);
+                if let Some(q) = r_query { ensure!(pchar_valid(q, false), UriResolveError::InvalidReference); }
+                s.try_extend_from_slice(auth)?;
+                remove_dot_segments_pair(r_path, b"", s)?;
+                if let Some(q) = r_query { s.try_push(b'?')?; s.try_extend_from_slice(q)?; }
+                return Ok(());
+            }
+
+            s.try_extend_from_slice(base_host)?;
+            if let Some(p) = base_auth.port {
+                s.try_push(b':')?;
+                crate::write_u64_sink(p as u64, s)?;
+            }
+
+            let (r_path, r_query) = crate::split_byte_swar(ref_no_frag, b'?');
+            ensure!(pchar_valid(r_path, false), UriResolveError::InvalidReference);
+            if let Some(q) = r_query { ensure!(pchar_valid(q, false), UriResolveError::InvalidReference); }
+
+            if r_path.is_empty() {
+                s.try_extend_from_slice(base_path)?;
+                if let Some(q) = r_query.or(base_query) {
+                    s.try_push(b'?')?;
+                    s.try_extend_from_slice(q)?;
+                }
+                return Ok(());
+            }
+
+            if r_path[0] == b'/' {
+                remove_dot_segments_pair(r_path, b"", s)?;
+            } else if base_path.is_empty() {
+                remove_dot_segments_pair(b"/", r_path, s)?;
+            } else {
+                let base_dir = match base_path.iter().rposition(|&b| b == b'/') {
+                    Some(pos) => &base_path[..=pos],
+                    None => b"",
+                };
+                remove_dot_segments_pair(base_dir, r_path, s)?;
+            }
+            if let Some(q) = r_query {
+                s.try_push(b'?')?;
+                s.try_extend_from_slice(q)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Resolves an RFC 3986 §5.2 URI `reference` against an absolute `base` URI into `out` in a single pass.
+    #[inline] pub fn resolve_reference<S: ByteSink + ?Sized>(
+        base: &[u8], reference: &[u8], out: &mut S,
+    ) -> Result<usize, UriResolveError> {
+        bail_if!(base.contains(&0), UriResolveError::EmbeddedNul);
+        let parsed = parse_target_bytes(base).map_err(|_| UriResolveError::InvalidBaseUri)?;
+        resolve_parsed_reference(parsed, base, reference, out)
+    }
+
+    /// Alias for [`resolve_reference`] writing the resolved URI into `out`.
+    #[inline] pub fn resolve_reference_into<S: ByteSink + ?Sized>(
+        base: &[u8], reference: &[u8], out: &mut S,
+    ) -> Result<usize, UriResolveError> {
+        resolve_reference(base, reference, out)
+    }
+
+    /// Resolves an RFC 3986 §5.2 URI `reference` against an absolute `base` URI into a stack slice `dst`.
+    #[inline] pub fn resolve_reference_slice<'a>(
+        base: &[u8], reference: &[u8], dst: &'a mut [u8],
+    ) -> Result<&'a [u8], UriResolveError> {
+        let mut sink = SliceSink::new(dst);
+        resolve_reference(base, reference, &mut sink)?;
+        Ok(sink.into_written())
+    }
+
+    /// Resolves an RFC 3986 §5.2 URI `reference` against an absolute `base` URI into a newly allocated `Vec<u8>`.
+    #[cfg(feature = "alloc")]
+    #[inline] pub fn resolve_reference_vec(base: &[u8], reference: &[u8]) -> Result<Vec<u8>, UriResolveError> {
+        let mut out = Vec::with_capacity(base.len().saturating_add(reference.len()));
+        resolve_reference(base, reference, &mut out)?;
+        Ok(out)
+    }
 }

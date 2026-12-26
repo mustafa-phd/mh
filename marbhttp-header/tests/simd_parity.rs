@@ -80,6 +80,8 @@ fn build_response_corpus() -> Vec<Vec<u8>> {
     out
 }
 
+type LazyIndexTriple = (Option<span::Span>, Option<span::Span>, Option<span::Span>);
+
 #[derive(Debug, PartialEq, Eq)]
 struct ReqSnapshot {
     compat: Result<CompatStatus<usize>, marbhttp_header::Error>,
@@ -90,7 +92,7 @@ struct ReqSnapshot {
     sec_resume_full: Result<SecureStatus, span::SecureError>,
     sec_resume_split: Result<SecureStatus, span::SecureError>,
     lazy_host: Result<(usize, Option<span::Span>), span::Error>,
-    lazy_index: Result<(Option<span::Span>, Option<span::Span>, Option<span::Span>), span::Error>,
+    lazy_index: Result<LazyIndexTriple, span::Error>,
 }
 
 fn eval_req(raw: &[u8], cfg: &SecureConfig) -> ReqSnapshot {
@@ -240,5 +242,39 @@ fn simd_tier_parity_uri_and_range_boundaries() {
             let got = range::parse_range_header(r).and_then(|it| it.collect::<Result<Vec<_>, _>>());
             assert_eq!(got, base_ranges[i], "range parity mismatch at cap={cap} idx={i}");
         }
+    }
+}
+
+#[test]
+fn simd_tier_parity_fused_limits_and_lazy_get_all() {
+    let req = b"GET /items HTTP/1.1\r\nHost: ex.com\r\nX-Dup: a\r\nX-Dup: b\r\nContent-Length: 42\r\nX-Val: 0123456789abcdef\r\n\r\n";
+    let tight = SecureConfig::default().with_max_value(20).with_max_headers(32);
+    let too_tight = SecureConfig::default().with_max_value(10).with_max_headers(32);
+
+    let eval_extra = || {
+        let mut r1 = RequestN::<32>::default();
+        let ok_res = span::parse_request_secure(req, &mut r1, &tight);
+        let mut r2 = RequestN::<32>::default();
+        let err_res = span::parse_request_secure(req, &mut r2, &too_tight);
+        let (head, _) = lazy::parse_head(req).unwrap();
+        let dups: Vec<Vec<u8>> = lazy::get_all(req, &head, b"x-dup").map(|sp| sp.as_slice(req).to_vec()).collect();
+        let mut idx_hdrs = [span::Header::default(); 16];
+        let (idx, hdrs_slice) = lazy::index_headers(req, &head, &mut idx_hdrs).unwrap();
+        let cl = idx.get(KnownHeader::ContentLength, req, hdrs_slice).map(|s| s.to_vec());
+        (ok_res, err_res, dups, cl)
+    };
+
+    let base = {
+        let _g = TierGuard::set(0);
+        eval_extra()
+    };
+    assert!(matches!(base.0, Ok(SecureStatus::Complete(_))));
+    assert!(base.1.is_err());
+    assert_eq!(base.2, vec![b"a".to_vec(), b"b".to_vec()]);
+    assert_eq!(base.3, Some(b"42".to_vec()));
+
+    for cap in [1u8, 3u8, 7u8] {
+        let _g = TierGuard::set(cap);
+        assert_eq!(eval_extra(), base, "extra parity mismatch at cap={cap}");
     }
 }

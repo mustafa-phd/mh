@@ -162,11 +162,18 @@ detect_external_tool() {
 # =============================================================================
 step "1/5 Built-in fast local verification gates"
 
-printf '  [run] cargo test -p bench --lib --bins (debug)\n'
-cargo test -p bench --lib --bins
+printf '  [run] bash scripts/test_debug_fast.sh (debug workspace + parallel doctests)\n'
+bash scripts/test_debug_fast.sh
+record_result "Core" "scripts/test_debug_fast.sh" "PASS" "debug workspace tests + parallel per-crate doctests passed"
+
 printf '  [run] cargo test --release -p bench\n'
 cargo test --release -p bench
-record_result "Core" "cargo test -p bench" "PASS" "all bench debug & release unit/parity tests passed"
+record_result "Core" "cargo test --release -p bench" "PASS" "all bench release unit/parity tests passed"
+
+printf '  [run] pure no_std tests (HTTP/1.x split from marbhttp-h2/marbhttp-h3 so alloc does not unify)\n'
+cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
+record_result "Core" "pure no_std tests" "PASS" "split --no-default-features HTTP/1.x and H2/H3 tests passed"
 
 printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure)\n'
 cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
@@ -401,8 +408,15 @@ if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
     fi
     record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${miri_passed} no_std tests verified via scripts/miri_verify.sh --full"
 else
-    echo "  [SKIP: install rustup toolchain install nightly --component miri] Miri not installed."
-    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "SKIP" "install: rustup toolchain install nightly --component miri"
+    echo "  [miri] nightly Miri not installed; falling back to bash scripts/miri_verify.sh --check-targets"
+    miri_out="$(bash scripts/miri_verify.sh --check-targets)"
+    printf '%s\n' "$miri_out"
+    miri_matched="$(printf '%s\n' "$miri_out" | sed -nE 's/^\[miri\] OK: ([0-9]+) test\(s\) matched.*/\1/p' | tail -n 1)"
+    if [ "${miri_matched:-0}" -le 0 ]; then
+        echo "error: scripts/miri_verify.sh --check-targets matched 0 tests; refusing hollow PASS" >&2
+        exit 1
+    fi
+    record_result "Rust/Formal" "Miri (--check-targets)" "PASS" "nightly miri absent; ${miri_matched} target(s) verified via --check-targets"
 fi
 
 if cargo kani --version >/dev/null 2>&1; then

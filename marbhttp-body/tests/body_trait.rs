@@ -34,7 +34,7 @@ compact_items! {
         assert_eq!((lim_over.size_hint().upper, lim_over.next_frame(), lim_over.next_frame()), (Some(4), Ok(Some(BodyFrame::Data(b"hel".as_slice()))), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 4 }))));
 
         let mut mapped = MapFrame::new(Full::new(b"abc".as_slice()), |f: BodyFrame<&'static [u8], ()>| match f { BodyFrame::Data(d) => BodyFrame::Data(&d[..2]), BodyFrame::Trailers(()) => BodyFrame::Trailers(()) });
-        assert_eq!((mapped.size_hint(), mapped.next_frame(), mapped.next_frame()), (SizeHint::with_exact(3), Ok(Some(BodyFrame::Data(b"ab".as_slice()))), Ok(None)));
+        assert_eq!((mapped.size_hint(), mapped.next_frame(), mapped.size_hint(), mapped.next_frame()), (SizeHint::default(), Ok(Some(BodyFrame::Data(b"ab".as_slice()))), SizeHint::with_exact(0), Ok(None)));
 
         assert_hash_eq(LengthLimitError { limit: 10 }); assert_hash_eq(LimitedError::<u8>::LimitExceeded(LengthLimitError { limit: 10 }));
         assert_hash_eq(BodyFrame::<&[u8], ()>::Data(b"x")); assert_hash_eq(Empty::<&[u8], ()>::new()); assert_hash_eq(Full::new(b"hi".as_slice()));
@@ -103,7 +103,9 @@ compact_items! {
 
         let mut w_bad = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
         w_bad.write_all(b"ok").unwrap();
-        assert_eq!(w_bad.finish_with_trailers([(b"Bad Name".as_slice(), b"v".as_slice())]).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        let bad_err = w_bad.finish_with_trailers([(b"Bad Name".as_slice(), b"v".as_slice())]).unwrap_err();
+        assert_eq!(bad_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(bad_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::EncodeError>()), Some(&marbhttp_body::EncodeError::InvalidTrailerName));
     }
 
     #[test] fn limited_latches_after_limit_exceeded_without_repolling_inner() {
@@ -165,6 +167,7 @@ compact_items! {
         let big_ok = vec![b'a'; 3000];
         let err = w.finish_with_trailers([(b"X-Large".as_slice(), big_ok.as_slice()), (b"Bad Name".as_slice(), b"v".as_slice())]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::EncodeError>()), Some(&marbhttp_body::EncodeError::InvalidTrailerName));
         assert_eq!(out.len(), before_len, "0 bytes of trailer block may reach inner writer on validation error even when >2048B");
     }
 
@@ -439,15 +442,33 @@ compact_items! {
         assert_eq!(trls.len(), 2);
         assert_eq!((trls[0].name, trls[0].value, trls[1].name, trls[1].value), (b"X-Digest".as_slice(), b"sha256".as_slice(), b"X-End".as_slice(), b"ok".as_slice()));
 
-        // ReadBody unbounded + exact-len cap + zero-len fast path.
-        let mut rb_cap = ReadBody::<_, 3>::with_exact_len(Cursor::new(b"abcdef".as_slice()), 4);
-        assert_eq!(rb_cap.next_frame().unwrap(), Some(BodyFrame::Data(b"abc".to_vec())));
-        assert_eq!(rb_cap.size_hint(), SizeHint::with_exact(1));
-        assert_eq!(rb_cap.next_frame().unwrap(), Some(BodyFrame::Data(b"d".to_vec())));
-        assert!(rb_cap.is_end_stream() && rb_cap.next_frame().unwrap().is_none());
+        // ReadBody exact-len rejects excess trailing bytes and premature EOF instead of silently truncating.
+        let mut rb_excess = ReadBody::<_, 3>::with_exact_len(Cursor::new(b"abcdef".as_slice()), 4);
+        assert_eq!(rb_excess.next_frame().unwrap(), Some(BodyFrame::Data(b"abc".to_vec())));
+        assert_eq!(rb_excess.size_hint(), SizeHint::with_exact(1));
+        assert_eq!(rb_excess.next_frame().unwrap(), Some(BodyFrame::Data(b"d".to_vec())));
+        assert!(!rb_excess.is_end_stream() && rb_excess.size_hint() == SizeHint::with_exact(0));
+        let excess_err = rb_excess.next_frame().unwrap_err();
+        assert_eq!(excess_err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(excess_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>()), Some(&marbhttp_body::BodyError::BodyTooLarge));
+        assert!(rb_excess.is_end_stream() && rb_excess.next_frame().unwrap().is_none());
 
-        let mut rb_zero = ReadBody::<_, 8>::with_exact_len(Cursor::new(b"unused".as_slice()), 0);
-        assert!(rb_zero.is_end_stream() && rb_zero.size_hint() == SizeHint::with_exact(0) && rb_zero.next_frame().unwrap().is_none());
+        let mut rb_short = ReadBody::<_, 4>::with_exact_len(Cursor::new(b"ab".as_slice()), 5);
+        assert_eq!(rb_short.next_frame().unwrap(), Some(BodyFrame::Data(b"ab".to_vec())));
+        let short_err = rb_short.next_frame().unwrap_err();
+        assert_eq!(short_err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(short_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>()), Some(&marbhttp_body::BodyError::Incomplete));
+        assert!(rb_short.is_end_stream() && rb_short.next_frame().unwrap().is_none());
+
+        let mut rb_zero_ok = ReadBody::<_, 8>::with_exact_len(Cursor::new(b"".as_slice()), 0);
+        assert_eq!(rb_zero_ok.size_hint(), SizeHint::with_exact(0));
+        assert!(rb_zero_ok.next_frame().unwrap().is_none() && rb_zero_ok.is_end_stream());
+
+        let mut rb_zero_excess = ReadBody::<_, 8>::with_exact_len(Cursor::new(b"unused".as_slice()), 0);
+        let zero_err = rb_zero_excess.next_frame().unwrap_err();
+        assert_eq!(zero_err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(zero_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>()), Some(&marbhttp_body::BodyError::BodyTooLarge));
+        assert!(rb_zero_excess.is_end_stream());
     }
 
     #[cfg(feature = "std")]
@@ -601,6 +622,7 @@ compact_items! {
         assert!(no_body_ok.is_empty());
         let no_body_err = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::NoBody)).write_body(Full::new(b"x".as_slice())).unwrap_err();
         assert_eq!(no_body_err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(no_body_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::EncodeError>()), Some(&marbhttp_body::EncodeError::LengthOverflow));
 
         let close_wire = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::CloseDelimited)).write_body(Full::new(b"eof-stream".as_slice())).unwrap();
         assert_eq!(close_wire, b"eof-stream");
@@ -617,5 +639,113 @@ compact_items! {
         }
         let chunked_empty_final = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)).write_body(EmptyFinalDataBody { yielded: false }).unwrap();
         assert_eq!(chunked_empty_final, b"0\r\n\r\n");
+    }
+
+    #[test] fn limited_eof_latching_map_frame_size_hint_and_combinator_accessors() {
+        use marbhttp_body::{BodyDataIter, BodyFrames, Chain, Fuse, InspectErr, InspectFrame, IterBody, MapErr, WithTrailers};
+
+        // 1. Limited latches EOF without re-polling a non-fusing inner body.
+        struct NonFusingBody { polls: usize }
+        impl Body for NonFusingBody {
+            type Data = &'static [u8]; type Trailers = (); type Error = &'static str;
+            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+                self.polls += 1;
+                match self.polls { 1 => Ok(Some(BodyFrame::Data(b"ok"))), 2 => Ok(None), _ => Err("polled after eof") }
+            }
+        }
+        let mut lim = Limited::new(NonFusingBody { polls: 0 }, 10);
+        assert_eq!(lim.limit(), 10);
+        assert_eq!(lim.next_frame(), Ok(Some(BodyFrame::Data(b"ok".as_slice()))));
+        assert_eq!(lim.remaining(), 8);
+        assert_eq!(lim.next_frame(), Ok(None));
+        assert!(lim.is_end_stream() && lim.size_hint() == SizeHint::with_exact(0));
+        assert_eq!(lim.next_frame(), Ok(None));
+        assert_eq!(lim.get_ref().polls, 2, "Limited must stay latched at EOF without re-polling inner");
+        assert_eq!(lim.into_inner().polls, 2);
+
+        // 2. MapFrame::size_hint returns unbounded before EOF (even if mapper expands/shrinks/converts frames) and exact(0) at EOF.
+        let mut expanded = Full::new(b"a".as_slice()).map_frame(|f| match f {
+            BodyFrame::Data(_) => BodyFrame::data(b"expanded-payload".as_slice()),
+            BodyFrame::Trailers(()) => BodyFrame::trailers(()),
+        });
+        assert_eq!(expanded.size_hint(), SizeHint::default());
+        assert_eq!(expanded.get_ref().size_hint(), SizeHint::with_exact(1));
+        assert_eq!(expanded.next_frame(), Ok(Some(BodyFrame::data(b"expanded-payload".as_slice()))));
+        assert!(expanded.is_end_stream() && expanded.size_hint() == SizeHint::with_exact(0));
+        assert!(expanded.into_inner().is_end_stream());
+
+        // 3. Previously untested public constructors & accessors on BodyFrame, Empty, Full, MapErr, WithTrailers, IterBody, Chain, Fuse, InspectFrame, InspectErr, BodyFrames, BodyDataIter.
+        assert_eq!(BodyFrame::<&[u8], u8>::data(b"d"), BodyFrame::Data(b"d".as_slice()));
+        assert_eq!(BodyFrame::<&[u8], u8>::trailers(9), BodyFrame::Trailers(9));
+        let mut empty_def: Empty<&[u8], ()> = Empty::default();
+        let mut full_def: Full<&[u8], ()> = Full::default();
+        assert!(empty_def.is_end_stream() && empty_def.next_frame() == Ok(None));
+        assert!(full_def.is_end_stream() && full_def.next_frame() == Ok(None));
+
+        let mut me = MapErr::new(Full::new(b"m".as_slice()), |n: core::convert::Infallible| match n {});
+        assert_eq!(me.get_ref().size_hint(), SizeHint::with_exact(1));
+        assert_eq!(me.get_mut().size_hint(), SizeHint::with_exact(1));
+        assert_eq!(me.into_inner().size_hint(), SizeHint::with_exact(1));
+
+        let mut wt = WithTrailers::new(Full::new(b"w".as_slice()), ());
+        assert_eq!(wt.get_ref().size_hint(), SizeHint::with_exact(1));
+        assert_eq!(wt.get_mut().size_hint(), SizeHint::with_exact(1));
+        assert_eq!(wt.into_inner().size_hint(), SizeHint::with_exact(1));
+
+        let mut ib = IterBody::new([Ok::<_, ()>(BodyFrame::<_, ()>::Data(b"i".as_slice()))].into_iter());
+        assert_eq!(ib.get_ref().len(), 1);
+        assert_eq!(ib.get_mut().len(), 1);
+        assert_eq!(ib.into_inner().len(), 1);
+
+        let mut ch = Chain::new(Full::new(b"aa".as_slice()), Full::new(b"bbb".as_slice()));
+        assert_eq!((ch.first_ref().size_hint(), ch.second_ref().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(3)));
+        assert_eq!((ch.first_mut().size_hint(), ch.second_mut().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(3)));
+        let (f1, f2) = ch.into_inner();
+        assert_eq!((f1.size_hint(), f2.size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(3)));
+
+        let mut fz = Fuse::new(Full::new(b"f".as_slice()));
+        assert_eq!(fz.get_mut().size_hint(), SizeHint::with_exact(1));
+        assert_eq!(fz.into_inner().size_hint(), SizeHint::with_exact(1));
+
+        let mut inf = InspectFrame::new(Full::new(b"if".as_slice()), |_: &BodyFrame<&[u8], ()>| {});
+        assert!(!inf.is_end_stream() && inf.size_hint() == SizeHint::with_exact(2));
+        assert_eq!((inf.get_ref().size_hint(), inf.get_mut().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2)));
+        assert_eq!(inf.into_inner().size_hint(), SizeHint::with_exact(2));
+
+        let mut ine = InspectErr::new(Full::new(b"ie".as_slice()), |_: &core::convert::Infallible| {});
+        assert!(!ine.is_end_stream() && ine.size_hint() == SizeHint::with_exact(2));
+        assert_eq!((ine.get_ref().size_hint(), ine.get_mut().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2)));
+        assert_eq!(ine.into_inner().size_hint(), SizeHint::with_exact(2));
+
+        let mut bf = BodyFrames::new(Full::new(b"bf".as_slice()));
+        assert_eq!((bf.get_ref().size_hint(), bf.get_mut().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2)));
+        assert_eq!(bf.into_inner().size_hint(), SizeHint::with_exact(2));
+
+        let mut bd = BodyDataIter::new(Full::new(b"bd".as_slice()));
+        assert_eq!((bd.get_ref().size_hint(), bd.get_mut().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2)));
+        assert_eq!(bd.into_inner().size_hint(), SizeHint::with_exact(2));
+    }
+
+    #[cfg(feature = "std")] #[test] fn std_io_adapter_accessors_and_sender_try_send_trailers() {
+        use marbhttp_body::{BodyStreamReader, Channel, ReadBody, Sender};
+        use std::io::Cursor;
+        use std::sync::mpsc::TrySendError;
+
+        let mut rb = ReadBody::<_, 8>::new(Cursor::new(b"hi".as_slice()));
+        assert_eq!(rb.get_ref().position(), 0);
+        rb.get_mut().set_position(1);
+        assert_eq!(rb.into_inner().position(), 1);
+
+        let mut bsr = BodyStreamReader::new(Full::new(b"sr".as_slice()));
+        assert_eq!((bsr.get_ref().size_hint(), bsr.get_mut().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2)));
+        assert_eq!(bsr.into_inner().size_hint(), SizeHint::with_exact(2));
+
+        let (tx, mut ch): (Sender, Channel) = Channel::new(1);
+        let tx_clone = tx.clone();
+        assert!(tx.try_send_trailers(vec![(b"X-T".to_vec(), b"1".to_vec())]).is_ok());
+        assert_eq!(tx_clone.try_send_trailers(vec![]), Err(TrySendError::Full(())));
+        assert_eq!(ch.next_frame().unwrap(), Some(BodyFrame::Trailers(vec![(b"X-T".to_vec(), b"1".to_vec())])));
+        drop(ch);
+        assert_eq!(tx_clone.try_send_trailers(vec![]), Err(TrySendError::Disconnected(())));
     }
 }
