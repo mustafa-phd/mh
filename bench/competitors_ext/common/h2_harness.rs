@@ -41,11 +41,7 @@ macro_rules! define_h2_harness {
                 }
                 Self { dec: hpack::Decoder::new(4096), scratch: <$bytes_mut>::with_capacity(256), wire: wire.to_vec(), stream_slots: slots, open_streams: Vec::with_capacity(16), reset_iters, sid_stride: (max_slot + 1) * 2, iters: 0, next_sid: 1, last_sid: 0, conn_window: 65_535, expected_frames }
             }
-            fn step(&mut self) -> usize {
-                if self.iters >= self.reset_iters { (self.dec, self.iters, self.next_sid, self.last_sid, self.conn_window) = (hpack::Decoder::new(4096), 0, 1, 0, 65_535); self.open_streams.clear(); }
-                let base = self.next_sid;
-                for &(off, slot) in &self.stream_slots { self.wire[off..off + 4].copy_from_slice(&((base + slot * 2) & 0x7fff_ffff).to_be_bytes()); }
-                (self.next_sid, self.iters) = (self.next_sid + self.sid_stride, self.iters + 1);
+            fn process_wire(&mut self) -> usize {
                 let (mut pos, mut acc, mut frames) = (0usize, 0usize, 0usize);
                 while pos + 9 <= self.wire.len() {
                     let ($fl, ftype, flags, $fh) = (u24_be(&self.wire[pos..]), self.wire[pos + 3], self.wire[pos + 4], $head_parse(&self.wire[pos..pos + 9]));
@@ -70,6 +66,27 @@ macro_rules! define_h2_harness {
                 }
                 if pos != self.wire.len() || frames != self.expected_frames || !self.open_streams.is_empty() { 0 } else { pos + acc }
             }
+            fn step(&mut self) -> usize {
+                if self.iters >= self.reset_iters { (self.dec, self.iters, self.next_sid, self.last_sid, self.conn_window) = (hpack::Decoder::new(4096), 0, 1, 0, 65_535); self.open_streams.clear(); }
+                let base = self.next_sid;
+                for &(off, slot) in &self.stream_slots { self.wire[off..off + 4].copy_from_slice(&((base + slot * 2) & 0x7fff_ffff).to_be_bytes()); }
+                (self.next_sid, self.iters) = (self.next_sid + self.sid_stride, self.iters + 1);
+                self.process_wire()
+            }
+            fn step_wire(&mut self, src: &[u8]) -> usize {
+                if self.iters >= self.reset_iters { (self.dec, self.iters, self.next_sid, self.last_sid, self.conn_window) = (hpack::Decoder::new(4096), 0, 1, 0, 65_535); self.open_streams.clear(); }
+                self.wire.clear();
+                self.wire.extend_from_slice(src);
+                let sid_bytes = (self.next_sid & 0x7fff_ffff).to_be_bytes();
+                let mut pos = 0usize;
+                while pos + 9 <= self.wire.len() {
+                    let fl = u24_be(&self.wire[pos..]);
+                    self.wire[pos + 5..pos + 9].copy_from_slice(&sid_bytes);
+                    pos += 9 + fl;
+                }
+                (self.next_sid, self.iters) = (self.next_sid + self.sid_stride, self.iters + 1);
+                self.process_wire()
+            }
         }
         fn main() {
             for p in &timing::init_ext_bench(concat!($parser, "-bench")) {
@@ -90,6 +107,24 @@ macro_rules! define_h2_harness {
                     }
                     ("h2-conn", "e2e_h2_conn") => { let mut r = H2ConnRunner::new(&p.raw, 256, p.expected_count); timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || r.step()); }
                     ("h2-conn", "h2_stress_multistream") => { let mut r = H2ConnRunner::new(&p.raw, 64, p.expected_count); timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || r.step()); }
+                    ("h2-varied", _) => define_h2_harness!(@run_decode_varied $mode, $parser, $bytes, $bytes_mut, p),
+                    ("h2-encode-varied", _) => {
+                        let items = timing::unpack_varied_payloads(&p.raw);
+                        let wb = items.first().map_or(p.wire_bytes, |b| b.len());
+                        let batches: Vec<Vec<_>> = items.iter().map(|b| parse_h2_headers(b)).collect();
+                        let (mut dst, mut enc) = (<$bytes_mut>::with_capacity(1024), if p.init.is_some() { hpack::Encoder::new(4096, 4096) } else { hpack::Encoder::new(0, 0) });
+                        if let Some(init) = &p.init {
+                            let warm_hdrs = parse_h2_headers(init);
+                            if encode_hpack_once(&mut enc, &warm_hdrs, &mut dst) == 0 { die("WARM ENCODE FAIL", &p.name); }
+                        }
+                        timing::run_ext_varied_row("h2", &p.name, $parser, batches.len(), wb, |i| encode_hpack_once(&mut enc, std::hint::black_box(batches[i].as_slice()), &mut dst));
+                    }
+                    ("h2-conn-varied", _) => {
+                        let items = timing::unpack_varied_payloads(&p.raw);
+                        let wb = items.first().map_or(p.wire_bytes, |b| b.len());
+                        let mut r = H2ConnRunner::new(items[0], 256, p.expected_count);
+                        timing::run_ext_varied_row("h2", &p.name, $parser, items.len(), wb, |i| r.step_wire(items[i]));
+                    }
                     _ => {}
                 }
             }
@@ -118,5 +153,20 @@ macro_rules! define_h2_harness {
         let (mut dec, mut s) = (hpack::Decoder::new(4096), <$bm>::with_capacity($p.wire_bytes + 64));
         if let Some(init) = &$p.init { if decode_hpack_once(&mut dec, init, &mut s, 0) == 0 { die("WARM FAIL", &$p.name); } }
         timing::run_ext_row("h2", &$p.name, $parser, $p.wire_bytes, || decode_hpack_once(&mut dec, std::hint::black_box(&$p.raw), &mut s, $p.expected_count));
+    }};
+    (@run_decode_varied bytes, $parser:literal, $b:ty, $bm:ty, $p:ident) => {{
+        let items = timing::unpack_varied_payloads(&$p.raw);
+        let wb = items.first().map_or($p.wire_bytes, |b| b.len());
+        let (mut dec, items_b): (_, Vec<$b>) = (hpack::Decoder::new(4096), items.iter().map(|b| <$b>::copy_from_slice(b)).collect());
+        if let Some(init) = &$p.init { if decode_hpack_once(&mut dec, &<$b>::copy_from_slice(init), 0) == 0 { die("WARM FAIL", &$p.name); } }
+        timing::run_ext_varied_row("h2", &$p.name, $parser, items_b.len(), wb, |i| decode_hpack_once(&mut dec, std::hint::black_box(&items_b[i]), $p.expected_count));
+    }};
+    (@run_decode_varied $cm:ident, $parser:literal, $b:ty, $bm:ty, $p:ident) => {{
+        let items = timing::unpack_varied_payloads(&$p.raw);
+        let wb = items.first().map_or($p.wire_bytes, |b| b.len());
+        let cap = items.iter().map(|b| b.len()).max().unwrap_or(wb) + 64;
+        let (mut dec, mut s) = (hpack::Decoder::new(4096), <$bm>::with_capacity(cap));
+        if let Some(init) = &$p.init { if decode_hpack_once(&mut dec, init, &mut s, 0) == 0 { die("WARM FAIL", &$p.name); } }
+        timing::run_ext_varied_row("h2", &$p.name, $parser, items.len(), wb, |i| decode_hpack_once(&mut dec, std::hint::black_box(items[i]), &mut s, $p.expected_count));
     }};
 }

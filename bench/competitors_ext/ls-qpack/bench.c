@@ -112,11 +112,7 @@ static int ensure_lsqpack_enc(LsQpackEncCtx *ctx) {
     unsigned char tsu[16];
     size_t tsu_sz = sizeof(tsu);
     enum lsqpack_enc_opts opts = LSQPACK_ENC_OPT_STAGE_2;
-    unsigned max_risked = 0;
-    if (ctx->cap > 0) {
-        opts = (enum lsqpack_enc_opts)(LSQPACK_ENC_OPT_STAGE_2 | LSQPACK_ENC_OPT_IX_AGGR);
-        max_risked = 1;
-    }
+    unsigned max_risked = ctx->cap > 0 ? 1 : 0;
     if (lsqpack_enc_init(&ctx->enc, NULL, ctx->cap, ctx->cap, max_risked, opts, tsu, &tsu_sz) != 0) {
         return 1;
     }
@@ -194,7 +190,7 @@ static int warm_enc_ctx(void *vctx, const unsigned char *buf, size_t len) {
         return 1;
     }
     bind_enc_payload(ctx, buf, len, 0);
-    return encode_once(ctx) == 0 ? 1 : 0;
+    return (encode_once(ctx) == 0 || encode_once(ctx) == 0) ? 1 : 0;
 }
 
 static void cleanup_enc_ctx(void *vctx) {
