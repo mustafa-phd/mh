@@ -202,4 +202,40 @@ mod sse_form_and_hash_guards {
         assert_eq!(dec.step(b"id: bad\x00id\ndata: b\n\n"), Err(SseError::InvalidField));
         assert_eq!(dec.last_event_id(), b"good");
     }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn sse_event_decoder_step_into_reuses_buffers_and_matches_step() {
+        use marbhttp_body::sse::{OwnedSseEvent, SseConfig, SseEventDecoder};
+
+        let wire = b"id: 10\ndata: first\n\nevent: custom\ndata: line1\ndata: line2\nretry: 500\n\ndata: third\n\n";
+        let mut dec = SseEventDecoder::new(SseConfig::new());
+        let mut ev = OwnedSseEvent::default();
+        let mut pos = 0;
+
+        // Event 1: default "message", id = "10"
+        let (dispatched, n) = dec.step_into(&wire[pos..], &mut ev).unwrap();
+        assert!(dispatched);
+        pos += n;
+        assert_eq!((ev.event_str().unwrap(), ev.data_str().unwrap(), ev.last_event_id_str().unwrap(), ev.retry), ("message", "first", "10", None));
+
+        // Event 2: custom type, multi-line data, same id = "10", retry = 500
+        let (dispatched, n) = dec.step_into(&wire[pos..], &mut ev).unwrap();
+        assert!(dispatched);
+        pos += n;
+        assert_eq!((ev.event_str().unwrap(), ev.data_str().unwrap(), ev.last_event_id_str().unwrap(), ev.retry), ("custom", "line1\nline2", "10", Some(500)));
+
+        // Event 3: back to default "message", unchanged id = "10", per-event retry cleared while dec.retry() persists
+        let (dispatched, n) = dec.step_into(&wire[pos..], &mut ev).unwrap();
+        assert!(dispatched);
+        pos += n;
+        assert_eq!((ev.event_str().unwrap(), ev.data_str().unwrap(), ev.last_event_id_str().unwrap(), ev.retry), ("message", "third", "10", None));
+        assert_eq!(dec.retry(), Some(500));
+        assert_eq!(pos, wire.len());
+
+        // Incomplete chunk returns (false, consumed)
+        let (dispatched, n) = dec.step_into(b"data: partial\n", &mut ev).unwrap();
+        assert!(!dispatched);
+        assert_eq!(n, 14);
+    }
 }

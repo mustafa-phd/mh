@@ -27,8 +27,7 @@ use core::marker::PhantomData;
 
 use marbhttp_header_secure::_swar::word_has_mask;
 use marbhttp_header_secure::{
-    bail_if, classify_known_header, compact_items, doc_struct, doc_struct_enum, trim_ows, FramingState, Header as SpanHeader, KnownHeader, SecureConfig, SecureError, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT,
-    TE_TOKEN_CHARS,
+    bail_if, classify_known_header, compact_items, doc_struct, doc_struct_enum, parse_content_length, trim_ows, Header as SpanHeader, KnownHeader, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS,
 };
 
 pub use crate::body::{Body, BodyFrame, Empty, Full, LengthLimitError, Limited, LimitedError, MapFrame};
@@ -43,7 +42,7 @@ pub use crate::form::{form_decode_into, form_decode_slice, FormConfig, FormDecod
 pub use crate::io::{BodyReader, BodyWriter};
 pub use crate::multipart::{
     byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, FieldRule, FormPartSpec, MultipartConfig,
-    MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartStep,
+    MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartStep,
 };
 pub use crate::sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseStep};
 pub use marbhttp_header_secure::{ByteSink, RequestMethod, ResponseFraming as Framing, SinkOverflow, SliceSink};
@@ -674,18 +673,58 @@ compact_items! {
                 match consume_crlf(&buf[de..], st) {
                     Ok(next) => { read = len - next.len(); if CHK && overhead_exceeded(base + read as u64, mb - rem_max) { set!(read = base + read as u64, total = mb - rem_max); return Err(P::Error::from(BE::OverheadTooLarge)); } }
                     Err(inc) => { let tot = mb - rem_max; set!(remaining = 0, read = base + de as u64, total = tot, state = PS::DataCrlf); chk_ovh!(base + de as u64, tot); bail_if!(!inc, P::Error::from(BE::MissingChunkTerminator)); chk_ovh!(base + len as u64, tot); return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceStep::Incomplete { written: w, consumed: de }) }; } } } } }
-    #[inline(always)] const fn map_sec_framing_err(e: SecureError) -> BE { match e { SecureError::MalformedContentLength => BE::MalformedContentLength, SecureError::ContentLengthTooLarge => BE::BodyTooLarge, _ => BE::FramingConflict } }
-    const FA_CLOSE: u8 = 1; const FA_KEEP_ALIVE: u8 = 2; const FA_EXP_100: u8 = 4; const FA_EXP_FAIL: u8 = 8; const FA_RESP: u8 = 16;
-    #[doc(hidden)] #[derive(Clone, Debug)] pub struct FramingAccum { state: FramingState, flags: u8 }
+    const FA_CLOSE: u16 = 1 << 0; const FA_KEEP_ALIVE: u16 = 1 << 1; const FA_EXP_100: u16 = 1 << 2; const FA_EXP_FAIL: u16 = 1 << 3; const FA_RESP: u16 = 1 << 4; const FA_ALLOW_TE_LIST: u16 = 1 << 5; const FA_CL: u16 = 1 << 6; const FA_TE: u16 = 1 << 7; const FA_CHUNK: u16 = 1 << 8;
+    #[doc(hidden)] #[derive(Clone, Debug)] pub struct FramingAccum { max_body: u64, cl_value: u64, flags: u16 }
     impl FramingAccum {
-        #[inline(always)] pub fn new(response: bool, allow_te_list: bool, max_body: u64) -> Self { let cfg = SecureConfig::new().with_allow_te_list(allow_te_list).with_max_content_length(max_body).with_strict_no_underscores(false).with_max_name(usize::MAX).with_max_value(usize::MAX); Self { state: if response { FramingState::new_response(&cfg) } else { FramingState::new(&cfg) }, flags: if response { FA_RESP } else { 0 } } }
+        #[inline(always)] pub const fn new(response: bool, allow_te_list: bool, max_body: u64) -> Self { Self { max_body, cl_value: 0, flags: (if response { FA_RESP } else { 0 }) | (if allow_te_list { FA_ALLOW_TE_LIST } else { 0 }) } }
         #[inline(always)] pub fn push_connection_token(&mut self, tok: &[u8]) { if tok.len() == 5 && tok.eq_ignore_ascii_case(b"close") { self.flags |= FA_CLOSE; } else if tok.len() == 10 && tok.eq_ignore_ascii_case(b"keep-alive") { self.flags |= FA_KEEP_ALIVE; } }
         #[inline] pub fn push_connection_value(&mut self, val: &[u8]) { for tok in val.split(|&b| b == b',').map(trim_ows) { self.push_connection_token(tok); } }
         #[inline(always)] pub fn push_expect_value(&mut self, val: &[u8]) { if (self.flags & FA_RESP) != 0 { return; } let mut saw_any = false; for tok in val.split(|&b| b == b',').map(trim_ows).filter(|t| !t.is_empty()) { saw_any = true; self.flags |= if tok.eq_ignore_ascii_case(b"100-continue") { FA_EXP_100 } else { FA_EXP_FAIL }; } if !saw_any { self.flags |= FA_EXP_FAIL; } }
-        #[inline(always)] pub fn push_framing_pair(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> { self.state.header_pair(name, val, version); self.state.error().map_or(Ok(()), |e| Err(map_sec_framing_err(e))) }
-        #[inline(always)] pub fn push_header(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> { match classify_known_header(name) { Some(KnownHeader::ContentLength | KnownHeader::TransferEncoding) => self.push_framing_pair(name, val, version)?, Some(KnownHeader::Connection) => self.push_connection_value(val), Some(KnownHeader::Expect) => self.push_expect_value(val), _ => {} } Ok(()) }
+        #[inline] pub fn push_known_framing(&mut self, header: KnownHeader, val: &[u8], version: u8) -> R<()> {
+            match header {
+                KnownHeader::ContentLength => {
+                    bail_if!((self.flags & FA_CL) != 0, BE::FramingConflict);
+                    let cl = parse_content_length(trim_ows(val)).ok_or(BE::MalformedContentLength)?;
+                    bail_if!(cl > self.max_body, BE::BodyTooLarge);
+                    (self.flags, self.cl_value) = (self.flags | FA_CL, cl);
+                    Ok(())
+                }
+                KnownHeader::TransferEncoding => {
+                    let vb = trim_ows(val);
+                    if (self.flags & FA_ALLOW_TE_LIST) == 0 {
+                        bail_if!((self.flags & FA_TE) != 0 || version == 0 || !vb.eq_ignore_ascii_case(b"chunked"), BE::FramingConflict);
+                        self.flags |= FA_TE | FA_CHUNK;
+                        return Ok(());
+                    }
+                    bail_if!(version == 0 || (self.flags & FA_CHUNK) != 0 || vb.is_empty(), BE::FramingConflict);
+                    self.flags |= FA_TE;
+                    let (mut last, mut cnt) = (b"".as_slice(), 0usize);
+                    let ok = vb.split(|&b| b == b',').all(|p| {
+                        let t = trim_ows(p);
+                        cnt += usize::from(t.eq_ignore_ascii_case(b"chunked"));
+                        last = t;
+                        !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS[b as usize])
+                    });
+                    let last_chunked = last.eq_ignore_ascii_case(b"chunked");
+                    bail_if!(!ok || (cnt != 0 && !(cnt == 1 && last_chunked)), BE::FramingConflict);
+                    if last_chunked { self.flags |= FA_CHUNK; }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        #[inline(always)] pub fn push_framing_pair(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> { match classify_known_header(name) { Some(kh @ (KnownHeader::ContentLength | KnownHeader::TransferEncoding)) => self.push_known_framing(kh, val, version), _ => Ok(()) } }
+        #[inline(always)] pub fn push_header(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> { match classify_known_header(name) { Some(kh @ (KnownHeader::ContentLength | KnownHeader::TransferEncoding)) => self.push_known_framing(kh, val, version)?, Some(KnownHeader::Connection) => self.push_connection_value(val), Some(KnownHeader::Expect) => self.push_expect_value(val), _ => {} } Ok(()) }
         #[inline(always)] pub const fn persists(&self, version: u8) -> bool { (self.flags & FA_CLOSE) == 0 && (version >= 1 || (self.flags & FA_KEEP_ALIVE) != 0) }
-        #[inline(always)] pub fn finish_with_keep_alive_and_expect(self, version: u8, status: Option<u16>, default: Framing) -> R<(Framing, bool, bool)> { bail_if!((self.flags & (FA_RESP | FA_EXP_FAIL)) == FA_EXP_FAIL, BE::ExpectationFailed); let (ka, exp) = (self.persists(version), version >= 1 && (self.flags & FA_EXP_100) != 0); let (cl, ch) = self.state.finish_framing(version, status).map_err(map_sec_framing_err)?; Ok((decide_framing(cl, ch, default)?, ka, exp)) }
+        #[inline(always)] pub fn finish_with_keep_alive_and_expect(self, version: u8, status: Option<u16>, default: Framing) -> R<(Framing, bool, bool)> {
+            bail_if!(version > 1, BE::FramingConflict);
+            bail_if!((self.flags & (FA_RESP | FA_EXP_FAIL)) == FA_EXP_FAIL, BE::ExpectationFailed);
+            let (cl, te, ch) = ((self.flags & FA_CL) != 0, (self.flags & FA_TE) != 0, (self.flags & FA_CHUNK) != 0);
+            bail_if!(cl && te || (te && !ch), BE::FramingConflict);
+            if (self.flags & FA_RESP) != 0 { bail_if!(matches!(status, Some(s) if ((s < 200 || s == 204) && (cl || te)) || (s == 304 && te)), BE::FramingConflict); }
+            let (ka, exp) = (self.persists(version), version >= 1 && (self.flags & FA_EXP_100) != 0);
+            Ok((decide_framing(cl.then_some(self.cl_value), ch, default)?, ka, exp))
+        }
     }
     #[inline] fn framing_keep_alive_expect_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, status: Option<u16>, default: Framing, allow_te_list: bool, max_body: u64) -> R<(Framing, bool, bool)> { let mut acc = FramingAccum::new(status.is_some(), allow_te_list, max_body); for pair in pairs { let (name, val) = pair?; acc.push_header(name, val, version)?; } acc.finish_with_keep_alive_and_expect(version, status, default) }
     #[inline] fn framing_and_keep_alive_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, status: Option<u16>, default: Framing, allow_te_list: bool, max_body: u64) -> R<(Framing, bool)> { framing_keep_alive_expect_from_pairs(pairs, version, status, default, allow_te_list, max_body).map(|(f, ka, _)| (f, ka)) }

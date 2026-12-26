@@ -432,4 +432,144 @@ mod multipart_cd_and_hash_guards {
         let mut r3 = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(data), b"stream-bnd", MultipartConfig::new()).unwrap();
         assert!(matches!(r3.collect_all(10), Err(MultipartReadError::Multipart(MultipartError::PartBodyTooLarge))));
     }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn multipart_reader_tiny_buf_handles_preamble_headers_drain_and_closing() {
+        use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartReader};
+        use std::io::{Cursor, Read};
+
+        let bnd = b"----TinyBufBoundary1234567890";
+        let wire = [
+            b"some-preamble-before-boundary\r\n--".as_slice(),
+            bnd,
+            b"\r\nContent-Disposition: form-data; name=\"skip\"\r\nX-Long-Header: 0123456789abcdef0123456789abcdef\r\n\r\nignored-body-bytes-0123456789\r\n--",
+            bnd,
+            b"\r\nContent-Disposition: form-data; name=\"keep\"; filename=\"f.txt\"\r\nContent-Type: text/plain\r\n\r\nhello-from-tiny-buf!\r\n--",
+            bnd,
+            b"--\r\n",
+        ]
+        .concat();
+
+        fn run_with_buf<const BUF: usize>(wire: &[u8], bnd: &[u8]) {
+            let mut reader = MultipartReader::<_, _, BUF>::new(Cursor::new(wire), MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap());
+            {
+                let mut f1 = reader.next_field().unwrap().unwrap();
+                assert_eq!(f1.name_str(), Some("skip"));
+                let mut head = [0u8; 4];
+                f1.read_exact(&mut head).unwrap();
+                assert_eq!(&head, b"igno");
+            }
+            {
+                let mut f2 = reader.next_field().unwrap().unwrap();
+                assert_eq!(f2.name_str(), Some("keep"));
+                assert_eq!(f2.filename_str(), Some("f.txt"));
+                assert_eq!(f2.content_type_str(), Some("text/plain"));
+                assert_eq!(f2.text().unwrap(), "hello-from-tiny-buf!");
+            }
+            assert!(reader.next_field().unwrap().is_none());
+            assert!(reader.is_done());
+        }
+
+        run_with_buf::<1>(&wire, bnd);
+        run_with_buf::<4>(&wire, bnd);
+        run_with_buf::<8>(&wire, bnd);
+        run_with_buf::<16>(&wire, bnd);
+    }
+
+    #[test]
+    fn multipart_field_rules_long_quoted_name_over_256_bytes_and_cd_cache() {
+        use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules, MultipartStep};
+
+        let mut expected = Vec::with_capacity(300);
+        expected.extend_from_slice(&[b'a'; 260]);
+        expected.extend_from_slice(b"\"\\end");
+        let mut quoted = Vec::with_capacity(310);
+        quoted.extend_from_slice(&[b'a'; 260]);
+        quoted.extend_from_slice(b"\\\"\\\\end");
+
+        let wire = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &quoted, b"\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n12345\r\n--b--\r\n"].concat();
+
+        let r_ok = [FieldRule::new(&expected).with_max_body(5)];
+        let rules_ok = MultipartFieldRules::allowlist(&r_ok);
+        let mut dec = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
+        let mut pos = 0;
+        while !dec.is_done() {
+            match dec.step_with_rules(&wire[pos..], &rules_ok).unwrap() {
+                MultipartStep::PartStart { consumed }
+                | MultipartStep::Header { consumed, .. }
+                | MultipartStep::HeadersEnd { consumed }
+                | MultipartStep::Body { consumed, .. }
+                | MultipartStep::PartEnd { consumed }
+                | MultipartStep::Done { consumed } => pos += consumed,
+                MultipartStep::Incomplete { .. } => panic!("unexpected incomplete"),
+            }
+        }
+        assert_eq!(pos, wire.len());
+
+        // Over-limit on matching >256B quoted name must trigger PartBodyTooLarge
+        let r_tight = [FieldRule::new(&expected).with_max_body(4)];
+        let rules_tight = MultipartFieldRules::allowlist(&r_tight);
+        let mut dec2 = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
+        let mut pos2 = 0;
+        let mut err = None;
+        while pos2 < wire.len() {
+            match dec2.step_with_rules(&wire[pos2..], &rules_tight) {
+                Ok(
+                    MultipartStep::PartStart { consumed }
+                    | MultipartStep::Header { consumed, .. }
+                    | MultipartStep::HeadersEnd { consumed }
+                    | MultipartStep::Body { consumed, .. }
+                    | MultipartStep::PartEnd { consumed }
+                    | MultipartStep::Done { consumed },
+                ) => pos2 += consumed,
+                Ok(MultipartStep::Incomplete { .. }) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(err, Some(MultipartError::PartBodyTooLarge));
+
+        // Non-matching allowlist rejects unknown >256B quoted name
+        let r_other = [FieldRule::new(b"other").with_max_body(10)];
+        let rules_unknown = MultipartFieldRules::allowlist(&r_other);
+        let mut dec3 = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
+        let mut pos3 = 0;
+        let mut err3 = None;
+        while pos3 < wire.len() {
+            match dec3.step_with_rules(&wire[pos3..], &rules_unknown) {
+                Ok(
+                    MultipartStep::PartStart { consumed }
+                    | MultipartStep::Header { consumed, .. }
+                    | MultipartStep::HeadersEnd { consumed }
+                    | MultipartStep::Body { consumed, .. }
+                    | MultipartStep::PartEnd { consumed }
+                    | MultipartStep::Done { consumed },
+                ) => pos3 += consumed,
+                Ok(MultipartStep::Incomplete { .. }) => break,
+                Err(e) => {
+                    err3 = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(err3, Some(MultipartError::FieldNotAllowed));
+
+        #[cfg(feature = "alloc")]
+        {
+            // Verify single-pass Content-Disposition cache works seamlessly with collect_bounded
+            static STATIC_RULES: [FieldRule<'static>; 1] = [FieldRule::new(b"k").with_max_body(10)];
+            let static_rules = MultipartFieldRules::allowlist(&STATIC_RULES);
+            let wire_simple = b"--b\r\nContent-Disposition: form-data; name=\"k\"; filename=\"f.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n";
+            let mut dec4 = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap().with_field_rules(static_rules);
+            let parts = dec4.collect_bounded(wire_simple, 64).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].name_str(), Some("k"));
+            assert_eq!(parts[0].filename_str(), Some("f.txt"));
+            assert_eq!(parts[0].content_type_str(), Some("text/plain"));
+            assert_eq!(parts[0].body, b"hello");
+        }
+    }
 }

@@ -155,5 +155,13 @@ mod secure_sse_form_guards {
         // Limit enforcement
         let mut dec_lim = SecureSseDecoder::new(SecureSseConfig::new().with_max_fields_per_event(1)).into_event_decoder();
         assert_eq!(dec_lim.step(b"data: 1\ndata: 2\n\n"), Err(SseError::TooManyFields));
+
+        // step_into buffer reuse + limit enforcement
+        let mut dec_reuse = marbhttp_body_secure::sse::SecureSseEventDecoder::new(SecureSseConfig::new().with_max_fields_per_event(2));
+        let mut ev = marbhttp_body_secure::sse::OwnedSseEvent::default();
+        let (dispatched, n) = dec_reuse.step_into(b"id: 9\ndata: hi\n\n", &mut ev).unwrap();
+        assert!(dispatched && n == 16);
+        assert_eq!((ev.event_str().unwrap(), ev.data_str().unwrap(), ev.last_event_id_str().unwrap()), ("message", "hi", "9"));
+        assert_eq!(dec_reuse.step_into(b"data: 1\ndata: 2\ndata: 3\n\n", &mut ev), Err(SseError::TooManyFields));
     }
 }
