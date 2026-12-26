@@ -434,7 +434,7 @@ compact_items! {
                 bail_if!(is_forbidden_regular(name, value), BinaryHttpError::ForbiddenHeader);
             }
             match (name.len(), name[0]) {
-                (4, b'h') if name == b"host" => {
+                (4, b'h') if name == b"host" && matches!(self.mode, OutboundMode::Request) => {
                     bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
                     if self.authority != Some(value) {
                         if !host_valid_outlined(value) {
@@ -486,9 +486,12 @@ compact_items! {
                         }
                     } else {
                         bail_if!(self.protocol.is_some(), BinaryHttpError::InvalidPseudoHeader);
-                        let _ = self.scheme.ok_or(BinaryHttpError::InvalidPseudoHeader)?;
+                        let s = self.scheme.ok_or(BinaryHttpError::InvalidPseudoHeader)?;
                         let p = self.path.ok_or(BinaryHttpError::InvalidPseudoHeader)?;
                         path_valid_provenance(p, m, false, cfg)?;
+                        if cfg.require_authority_or_host && self.authority.is_none() && !self.has_host && !(m == b"OPTIONS" && p == b"*") {
+                            bail_if!(s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https"), BinaryHttpError::HeaderSecurity(SecureError::MissingHost));
+                        }
                     }
                     Ok(OutboundSummary {
                         method: Some(RequestMethod::from_bytes(m)), status: None, content_length: self.content_length,

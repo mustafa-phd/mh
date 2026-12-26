@@ -363,7 +363,21 @@ mod header_map {
             let (mut bad_enc, mut atomic) = (encoded.clone(), Vec::from(&b"KEEP"[..])); bad_enc.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
             assert!(huffman_decode(&bad_enc, &mut atomic, large.len() + 64).is_err() && atomic == b"KEEP");
         }
-        #[test] fn wave26a1_header_map_bounded_compaction_under_churn_and_inline_parts_debug() {
+        #[test] fn header_map_entry_or_insert_with() {
+            use marbhttp_header_secure::Entry;
+            let mut map = HeaderMap::new();
+            let mut called = 0usize;
+            let v1 = map.entry(KnownHeader::Host).or_insert_with(|| { called += 1; b"first.example" }).unwrap();
+            assert_eq!((v1, called), (b"first.example".as_slice(), 1));
+            let v2 = map.entry(KnownHeader::Host).or_insert_with(|| { called += 1; b"second.example" }).unwrap();
+            assert_eq!((v2, called), (b"first.example".as_slice(), 1));
+            let c1 = map.entry("X-Lazy").or_insert_with(|| { called += 1; b"init" }).unwrap();
+            assert_eq!((c1, called), (b"init".as_slice(), 2));
+            let c2 = map.entry("x-lazy").or_insert_with(|| { called += 1; b"ignored" }).unwrap();
+            assert_eq!((c2, called), (b"init".as_slice(), 2));
+            assert!(matches!(map.entry("x-lazy"), Entry::Occupied(_)));
+        }
+        #[test] fn header_map_bounded_compaction_under_churn_and_inline_parts_debug() {
             use marbhttp_header_secure::{binary_http::FieldBlock, Entry};
             let mut map = HeaderMap::new();
             map.insert(KnownHeader::Host, b"churn.example.com").unwrap();
@@ -557,7 +571,7 @@ mod sfv_escape {
             let s = core::str::from_utf8(out.as_slice()).unwrap();
             assert!(s.contains(";k05=40") && !s.contains(";k05=5;"));
         }
-        #[test] fn wave24a_content_disposition_ctl_lang_and_raw_helpers() {
+        #[test] fn content_disposition_ctl_lang_raw_helpers_and_quoted_name_round_trip() {
             use marbhttp_header_secure::content_disposition::{_parse_disposition_raw, _parse_ext_value, ContentDisposition, DispositionError};
             assert_eq!(ContentDisposition::parse(b"attachment; filename*=UTF-8''a%20b\x01"), Err(DispositionError::ControlChar));
             assert_eq!(ContentDisposition::parse(b"attachment; filename*=UTF-8'-en'a"), Err(DispositionError::InvalidExtValue));
@@ -567,8 +581,27 @@ mod sfv_escape {
             assert_eq!((ext.charset, ext.language, ext.value), (b"UTF-8".as_slice(), Some(b"en".as_slice()), b"hello%20world".as_slice()));
             let (kind, name, filename, quoted, filename_ext) = _parse_disposition_raw(b"form-data; name=\"File\"; filename=\"A.txt\"; filename*=UTF-8''B.txt").unwrap();
             assert_eq!((kind, name, filename, quoted, filename_ext), (b"form-data".as_slice(), Some(b"File".as_slice()), Some(b"A.txt".as_slice()), true, Some(b"UTF-8''B.txt".as_slice())));
+
+            // Quoted name & filename round-trip preserves escapes byte-for-byte without double-escaping.
+            let wire = br#"form-data; name="a\"b\\c"; filename="x\"y.txt""#;
+            let parsed = ContentDisposition::parse(wire).unwrap();
+            assert!(parsed.name_quoted && parsed.filename_quoted);
+            let mut enc_buf = [0u8; 128];
+            let mut enc_sink = SliceSink::new(&mut enc_buf);
+            parsed.encode(&mut enc_sink).unwrap();
+            assert_eq!(enc_sink.as_slice(), wire.as_slice());
+            let reparsed = ContentDisposition::parse(enc_sink.as_slice()).unwrap();
+            assert_eq!(reparsed, parsed);
+            let mut name_buf = [0u8; 32];
+            let mut name_sink = SliceSink::new(&mut name_buf);
+            assert_eq!(parsed.unescape_name(&mut name_sink), Ok(Some(5)));
+            assert_eq!(name_sink.as_slice(), br#"a"b\c"#);
+            let mut fname_buf = [0u8; 32];
+            let mut fname_sink = SliceSink::new(&mut fname_buf);
+            assert_eq!(parsed.unescape_filename(&mut fname_sink), Ok(Some(7)));
+            assert_eq!(fname_sink.as_slice(), br#"x"y.txt"#);
         }
-        #[test] fn wave24a_priority_merge_transactional() {
+        #[test] fn priority_merge_transactional() {
             use marbhttp_header_secure::ExtensiblePriority;
             let mut p = ExtensiblePriority::parse(b"u=1, i").unwrap();
             assert_eq!(p.merge(b"u=5"), Some(()));
@@ -576,7 +609,7 @@ mod sfv_escape {
             assert_eq!(p.merge(b"u=2, bad=\"unterminated"), None);
             assert_eq!((p.urgency, p.incremental), (5, true));
         }
-        #[test] fn wave24a_binary_http_outbound_options_star_and_multi_cookie_rollback() {
+        #[test] fn binary_http_outbound_validation_and_options_star() {
             use marbhttp_header_secure::{binary_http::{validate_outbound_request, validate_outbound_response, validate_outbound_trailers, validate_request_ex, ValidationProvenance}, SecureConfig};
             let cfg = SecureConfig::default();
             assert_eq!(validate_outbound_request(b"GET", Some(b"https"), Some(b"example.com"), Some(b"/ok"), [(b"accept".as_slice(), b"*/*".as_slice())], &cfg), Ok(None));
@@ -591,6 +624,8 @@ mod sfv_escape {
             let req_host_cfg = SecureConfig::new().with_require_authority_or_host(true);
             assert_eq!(validate_request_ex::<false, true, false>(&hs, &buf, ValidationProvenance::default(), &req_host_cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MissingHost)));
             assert!(validate_request_ex::<false, true, true>(&hs, &buf, ValidationProvenance::default(), &req_host_cfg).is_ok());
+        }
+        #[test] fn binary_http_multi_cookie_write_and_rollback() {
             let mut hbuf = Vec::new();
             let mut add = |s: &[u8]| { let off = hbuf.len() as u32; hbuf.extend_from_slice(s); Span { off, len: s.len() as u32 } };
             let (m, a, p) = (add(b"GET"), add(b"example.com"), add(b"/"));
@@ -611,72 +646,134 @@ mod sfv_escape {
         }
         #[test] fn sfv_keyed_hash_linear_scaling_on_fnv1a_collisions() {
             use marbhttp_header_secure::sfv::ParamEntry;
+            const FNV1A_BUCKET0_KEYS: [&[u8]; 256] = [
+                b"k28b", b"k439", b"k6e1", b"k981", b"kf38", b"k13f0", b"k1517", b"k1706", b"k193a", b"k1980", b"k1a05", b"k21e8", b"k2495", b"k2613", b"k268d", b"k2749",
+                b"k27af", b"k28aa", b"k2bf5", b"k2c9e", b"k2f03", b"k340b", b"k3499", b"k37d5", b"k3c24", b"k3d52", b"k3f3f", b"k3f87", b"k41c5", b"k4275", b"k4687", b"k47aa",
+                b"k4936", b"k4b62", b"k5086", b"k51a4", b"k521b", b"k5525", b"k56bb", b"k59d3", b"k5ad6", b"k5b0a", b"k5ffc", b"k6258", b"k62fa", b"k6302", b"k6c30", b"k6c9f",
+                b"k6f71", b"k7278", b"k7749", b"k781d", b"k79b8", b"k7a20", b"k7e1e", b"k8090", b"k81d2", b"k84ad", b"k86c8", b"k8753", b"k8a81", b"k8ffd", b"k900e", b"k9092",
+                b"k921d", b"k93b0", b"k94c8", b"k97e9", b"k9827", b"k99f6", b"k9d46", b"ka0b3", b"ka485", b"ka7d2", b"kaa23", b"kab5a", b"kac65", b"kacdc", b"kad44", b"kb09d",
+                b"kb0b9", b"kb2c0", b"kb507", b"kb56a", b"kb865", b"kbff9", b"kc081", b"kc1a7", b"kc30b", b"kcaab", b"kcbf8", b"kcc1d", b"kcdd4", b"kcecd", b"kcf46", b"kcf9e",
+                b"kd323", b"kd38a", b"kd442", b"kd5d3", b"kd9cf", b"kdbb3", b"kdd03", b"ke019", b"ke0bd", b"ke35f", b"ke41e", b"ke598", b"ke5a0", b"ke693", b"ke921", b"ke99d",
+                b"kee86", b"kef37", b"kf37e", b"kf601", b"kf83f", b"kf999", b"kf9a1", b"kfd98", b"kfda0", b"kff31", b"kff8d", b"k10307", b"k105b7", b"k1083a", b"k11387", b"k11d5b",
+                b"k121ff", b"k12306", b"k12575", b"k1268c", b"k12c25", b"k12e52", b"k1337a", b"k13450", b"k134f9", b"k13656", b"k138ed", b"k1390c", b"k13998", b"k13a00", b"k13b8c", b"k13cb8",
+                b"k13ec1", b"k141a3", b"k1425d", b"k144f7", b"k14e5f", b"k14ed9", b"k1518b", b"k15335", b"k1542a", b"k15674", b"k157b6", b"k158cb", b"k15a88", b"k1617f", b"k16293", b"k165a4",
+                b"k16712", b"k168ae", b"k16b6d", b"k16fae", b"k17195", b"k171f8", b"k17313", b"k17450", b"k175df", b"k178c2", b"k17a86", b"k17d19", b"k180f8", b"k182a3", b"k1849a", b"k185e0",
+                b"k18622", b"k18860", b"k18d17", b"k18f34", b"k191c2", b"k19752", b"k19891", b"k19d98", b"k19feb", b"k1a026", b"k1a1bc", b"k1a2e9", b"k1a347", b"k1a541", b"k1a6db", b"k1a750",
+                b"k1aab6", b"k1ae31", b"k1afd7", b"k1b1e4", b"k1b27a", b"k1b5c6", b"k1b6f2", b"k1b846", b"k1baa3", b"k1bc46", b"k1bdda", b"k1bf25", b"k1bf9d", b"k1c0e3", b"k1c1bc", b"k1c61e",
+                b"k1c798", b"k1c7a0", b"k1c967", b"k1cbdc", b"k1cce5", b"k1cd09", b"k1ce00", b"k1d190", b"k1d316", b"k1d4ee", b"k1d801", b"k1d9fb", b"k1dae3", b"k1dbc2", b"k1de7e", b"k1df98",
+                b"k1dfa0", b"k1e0ee", b"k1e1b9", b"k1e486", b"k1e6c1", b"k1e7af", b"k1ea62", b"k1eba0", b"k1f4e6", b"k1f57a", b"k1f5d8", b"k1f650", b"k1f852", b"k1f9c1", b"k1fad6", b"k1fc71",
+                b"k1fe28", b"k1ff0e", b"k20189", b"k204bb", b"k2056c", b"k20628", b"k20916", b"k20a21", b"k20c8a", b"k20ec6", b"k20f40", b"k210f7", b"k2120c", b"k21405", b"k21917", b"k21a23",
+            ];
             let fnv1a_folded = |k: &[u8]| -> usize { let mut h = 0xcbf2_9ce4_8422_2325u64; for &b in k { h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3); } (h ^ (h >> 32)) as usize };
-            let (mut keys, mut n) = (Vec::with_capacity(256), 0u64);
-            while keys.len() < 256 { let candidate = format!("k{n:x}"); if (fnv1a_folded(candidate.as_bytes()) & 511) == 0 { keys.push(candidate); } n += 1; }
-            let mut params: Vec<ParamEntry<'_>> = keys.iter().enumerate().map(|(i, k)| (k.as_bytes(), BareItem::Integer(i as i64))).collect();
-            params.push((keys[10].as_bytes(), BareItem::Integer(999_999)));
-            let mut out_arr = vec![0u8; 8192]; let mut sink = SliceSink::new(&mut out_arr);
+            debug_assert!(FNV1A_BUCKET0_KEYS.iter().all(|k| (fnv1a_folded(k) & 511) == 0));
+            let mut params: [ParamEntry<'_>; 257] = [(b"", BareItem::Integer(0)); 257];
+            for (i, &k) in FNV1A_BUCKET0_KEYS.iter().enumerate() { params[i] = (k, BareItem::Integer(i as i64)); }
+            params[256] = (FNV1A_BUCKET0_KEYS[10], BareItem::Integer(999_999));
+            let mut out_arr = [0u8; 8192]; let mut sink = SliceSink::new(&mut out_arr);
             encode_item(BareItem::Token(b"tok"), &params, &mut sink).unwrap();
             let encoded = core::str::from_utf8(sink.as_slice()).unwrap();
-            assert!(encoded.contains(&format!(";{}=999999", keys[10])) && !encoded.contains(&format!(";{}=10;", keys[10])) && encoded.bytes().filter(|&b| b == b';').count() == 256);
+            assert!(encoded.contains(";k1a05=999999") && !encoded.contains(";k1a05=10;") && encoded.bytes().filter(|&b| b == b';').count() == 256);
         }
-        #[cfg(feature = "alloc")] #[test] fn sfv_swar_rejects_htab() {
+        #[test] fn sfv_swar_rejects_htab() {
             for bad in [b"\t42".as_slice(), b"42\t", b"\"\t\"", b"1;\tk=1", b"1;k=\t1", b"1;k=1\t"] { assert!(parse_item(bad).is_err(), "sfv_item={bad:?}"); }
-            for bad in [b"\t1, 2".as_slice(), b"1, 2\t", b"(1\t2)", b"(\t1)", b"(1\t)"] { assert!(parse_list(bad).any(|r| r.is_err()), "sfv_list={bad:?}"); }
+            for bad in [b"\t".as_slice(), b"\t1, 2", b"1, 2\t", b"(1\t2)", b"(\t1)", b"(1\t)"] { assert!(parse_list(bad).any(|r| r.is_err()), "sfv_list={bad:?}"); }
             for bad in [b"\t".as_slice(), b"\tu=1", b"u=1\t", b"a=(1\t2)", b"u=1;\ti"] { assert!(parse_dict(bad).any(|r| r.is_err()), "sfv_dict={bad:?}"); }
-            assert_eq!(encode_item(BareItem::String(b"a\tb"), &[], &mut Vec::new()), Err(SfvError::InvalidValue));
+            let mut out = [0u8; 32];
+            assert_eq!(encode_item(BareItem::String(b"a\tb"), &[], &mut SliceSink::new(&mut out)), Err(SfvError::InvalidValue));
         }
-        #[cfg(feature = "alloc")] #[test] fn sfv_swar_simd_boundaries_and_round_trip() {
+        #[test] fn sfv_swar_simd_boundaries_and_round_trip() {
             use marbhttp_header_secure::sfv::{encode_dict, encode_list};
-            let raw_bytes: Vec<u8> = (0..48u8).collect(); const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut raw_bytes = [0u8; 48];
+            for (i, b) in raw_bytes.iter_mut().enumerate() { *b = i as u8; }
+            const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
             for n in 0..=48 {
-                let mut b64 = Vec::new();
+                let mut b64_buf = [0u8; 64];
+                let mut b64_len = 0usize;
                 for chunk in raw_bytes[..n].chunks(3) {
                     let (b0, b1, b2) = (chunk[0] as usize, *chunk.get(1).unwrap_or(&0) as usize, *chunk.get(2).unwrap_or(&0) as usize);
-                    b64.extend_from_slice(&[B64[b0 >> 2], B64[((b0 & 3) << 4) | (b1 >> 4)], if chunk.len() > 1 { B64[((b1 & 0x0f) << 2) | (b2 >> 6)] } else { b'=' }, if chunk.len() > 2 { B64[b2 & 0x3f] } else { b'=' }]);
+                    b64_buf[b64_len..b64_len + 4].copy_from_slice(&[B64[b0 >> 2], B64[((b0 & 3) << 4) | (b1 >> 4)], if chunk.len() > 1 { B64[((b1 & 0x0f) << 2) | (b2 >> 6)] } else { b'=' }, if chunk.len() > 2 { B64[b2 & 0x3f] } else { b'=' }]);
+                    b64_len += 4;
                 }
-                let wire = [b":".as_slice(), &b64, b":"].concat(); assert_eq!(parse_item(&wire).unwrap().bare, BareItem::ByteSequence(&b64));
-                for pos in 0..b64.iter().take_while(|&&c| c != b'=').count() { let mut bad = wire.clone(); bad[1 + pos] = b'!'; assert!(parse_item(&bad).is_err(), "n={n} pos={pos}"); }
+                let b64 = &b64_buf[..b64_len];
+                let mut wire_buf = [0u8; 66];
+                wire_buf[0] = b':'; wire_buf[1..1 + b64_len].copy_from_slice(b64); wire_buf[1 + b64_len] = b':';
+                let wire = &wire_buf[..b64_len + 2];
+                assert_eq!(parse_item(wire).unwrap().bare, BareItem::ByteSequence(b64));
+                for pos in 0..b64.iter().take_while(|&&c| c != b'=').count() {
+                    let mut bad = wire_buf; bad[1 + pos] = b'!';
+                    assert!(parse_item(&bad[..b64_len + 2]).is_err(), "n={n} pos={pos}");
+                }
             }
             assert!(parse_item(b":AB==:").is_err() && parse_item(b":AAB=:").is_err() && parse_item(b":AA=A:").is_err());
             for esc_pos in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32] {
-                let mut plain = vec![b'a'; esc_pos]; plain.push(b'"'); plain.extend_from_slice(b"mid\\tail_0123456789abcdef");
-                let (mut encoded, mut unescaped, mut raw_enc) = (Vec::new(), Vec::new(), Vec::new());
-                encode_item(BareItem::String(&plain), &[], &mut encoded).unwrap();
-                let BareItem::String(raw) = parse_item(&encoded).unwrap().bare else { panic!("expected string") };
-                unescape_string(raw, &mut unescaped).unwrap(); encode_item(BareItem::RawString(raw), &[], &mut raw_enc).unwrap();
-                assert_eq!((unescaped, raw_enc), (plain, encoded));
+                let suffix = b"mid\\tail_0123456789abcdef";
+                let mut plain_buf = [b'a'; 64];
+                plain_buf[esc_pos] = b'"';
+                plain_buf[esc_pos + 1..esc_pos + 1 + suffix.len()].copy_from_slice(suffix);
+                let plain = &plain_buf[..esc_pos + 1 + suffix.len()];
+                let (mut enc_arr, mut unesc_arr, mut raw_arr) = ([0u8; 128], [0u8; 128], [0u8; 128]);
+                let (mut encoded, mut unescaped, mut raw_enc) = (SliceSink::new(&mut enc_arr), SliceSink::new(&mut unesc_arr), SliceSink::new(&mut raw_arr));
+                encode_item(BareItem::String(plain), &[], &mut encoded).unwrap();
+                let BareItem::String(raw) = parse_item(encoded.as_slice()).unwrap().bare else { panic!("expected string") };
+                unescape_string(raw, &mut unescaped).unwrap();
+                encode_item(BareItem::RawString(raw), &[], &mut raw_enc).unwrap();
+                assert_eq!((unescaped.as_slice(), raw_enc.as_slice()), (plain, encoded.as_slice()));
             }
-            let (mut dict_wire, mut list_wire) = (Vec::new(), Vec::new());
+            let (mut dict_arr, mut list_arr) = ([0u8; 256], [0u8; 128]);
+            let (mut dict_wire, mut list_wire) = (SliceSink::new(&mut dict_arr), SliceSink::new(&mut list_arr));
             encode_dict(&[(b"long_key_0123456789-._*", BareItem::Token(b"tok/0123456789:abcdef-xyz"), &[(b"p_0123456789", BareItem::Integer(42))]), (b"b64_key", BareItem::ByteSequence(b"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU2Nzg5+w=="), &[]), (b"disp", BareItem::DisplayString(b"hello%20%c3%a9"), &[])], &mut dict_wire).unwrap();
-            let entries: Vec<_> = parse_dict(&dict_wire).map(Result::unwrap).collect();
+            let mut dit = parse_dict(dict_wire.as_slice());
+            let e0 = dit.next().unwrap().unwrap();
+            let e1 = dit.next().unwrap().unwrap();
+            let e2 = dit.next().unwrap().unwrap();
+            assert!(dit.next().is_none() && e0.0 == b"long_key_0123456789-._*" && matches!(e1.1, ListMember::Item(it) if it.bare == BareItem::ByteSequence(b"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU2Nzg5+w==")) && e2.0 == b"disp");
             encode_list(&[(BareItem::String(b"alpha\"beta\\gamma_0123456789"), &[]), (BareItem::Boolean(true), &[])], &mut list_wire).unwrap();
-            assert!(entries.len() == 3 && entries[0].0 == b"long_key_0123456789-._*" && matches!(entries[1].1, ListMember::Item(it) if it.bare == BareItem::ByteSequence(b"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU2Nzg5+w==")) && parse_list(&list_wire).map(Result::unwrap).count() == 2);
+            assert_eq!(parse_list(list_wire.as_slice()).map(Result::unwrap).count(), 2);
         }
-        #[cfg(feature = "alloc")] #[test] fn binary_http_write_http1_swar_and_multi_cookie_round_trip() {
+        #[test] fn binary_http_write_http1_swar_and_multi_cookie_round_trip() {
             use marbhttp_header_secure::{binary_http::verify_http1_request_head, SecureConfig};
-            let sp = |buf: &mut Vec<u8>, s: &[u8]| { let off = buf.len() as u32; buf.extend_from_slice(s); Span { off, len: s.len() as u32 } };
-            let mut buf = Vec::new();
-            let (m, auth, path, host_val) = (sp(&mut buf, b"POST"), sp(&mut buf, b"api.example.com:443"), sp(&mut buf, b"/v1/orders?limit=25"), sp(&mut buf, b"API.EXAMPLE.COM:443"));
-            let hdrs = vec![Header { name: sp(&mut buf, b"host"), value: host_val }, Header { name: sp(&mut buf, b"cookie"), value: sp(&mut buf, b"sid=abc123") }, Header { name: sp(&mut buf, b"content-type"), value: sp(&mut buf, b"application/json") }, Header { name: sp(&mut buf, b"cookie"), value: sp(&mut buf, b"theme=dark") }, Header { name: sp(&mut buf, b"cookie"), value: sp(&mut buf, b"lang=en-US") }, Header { name: sp(&mut buf, b"te"), value: sp(&mut buf, b"trailers") }];
-            let (mut wire_vec, mut raw_slice, cfg) = (Vec::new(), [0u8; 512], SecureConfig::default());
-            write_http1_request(m, Some(auth), Some(path), Some(host_val), &hdrs, &buf, &mut wire_vec).unwrap();
-            let mut slice_sink = SliceSink::new(&mut raw_slice); write_http1_request(m, Some(auth), Some(path), Some(host_val), &hdrs, &buf, &mut slice_sink).unwrap();
-            assert!(wire_vec.as_slice() == slice_sink.into_written() && wire_vec.windows(b"cookie: sid=abc123; theme=dark; lang=en-US\r\n".len()).any(|w| w == b"cookie: sid=abc123; theme=dark; lang=en-US\r\n") && verify_http1_request_head(&wire_vec, &cfg).is_ok());
-            let (mut lbuf, big_val, mut big_wire) = (Vec::new(), vec![b'x'; 300], Vec::new());
-            let (lm, lauth, lpath) = (sp(&mut lbuf, b"GET"), sp(&mut lbuf, b"example.com"), sp(&mut lbuf, b"/big"));
-            let lhdrs = vec![Header { name: sp(&mut lbuf, b"cookie"), value: sp(&mut lbuf, &big_val) }, Header { name: sp(&mut lbuf, b"cookie"), value: sp(&mut lbuf, &big_val) }];
-            write_http1_request(lm, Some(lauth), Some(lpath), None, &lhdrs, &lbuf, &mut big_wire).unwrap(); assert!(verify_http1_request_head(&big_wire, &cfg).is_ok());
-            for forbidden in [b"connection".as_slice(), b"upgrade", b"keep-alive", b"proxy-connection", b"transfer-encoding"] { let mut fbuf = Vec::new(); let (fm, fa, fp) = (sp(&mut fbuf, b"GET"), sp(&mut fbuf, b"example.com"), sp(&mut fbuf, b"/")); let fh = [Header { name: sp(&mut fbuf, forbidden), value: sp(&mut fbuf, b"close") }]; assert_eq!(write_http1_request(fm, Some(fa), Some(fp), None, &fh, &fbuf, &mut Vec::new()), Err(BinaryHttpError::ForbiddenHeader)); }
-            let mut mbuf = Vec::new(); let (mm, ma, mp, mh_val) = (sp(&mut mbuf, b"GET"), sp(&mut mbuf, b"a.example.com"), sp(&mut mbuf, b"/"), sp(&mut mbuf, b"b.example.com"));
-            let mhdrs = [Header { name: sp(&mut mbuf, b"host"), value: mh_val }];
-            assert_eq!(write_http1_request(mm, Some(ma), Some(mp), Some(mh_val), &mhdrs, &mbuf, &mut Vec::new()), Err(BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch)));
-            let (mut rbuf, mut out) = (Vec::new(), Vec::new()); let cl = [Header { name: sp(&mut rbuf, b"content-length"), value: sp(&mut rbuf, b"10") }];
-            assert_eq!(write_http1_response(204, &cl, &rbuf, &mut out), Err(BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody)));
-            write_http1_response(200, &cl, &rbuf, &mut out).unwrap(); assert_eq!(out, b"HTTP/1.1 200 \r\ncontent-length: 10\r\n\r\n");
+            let sp = |buf: &mut [u8], pos: &mut usize, s: &[u8]| {
+                let off = *pos as u32;
+                buf[*pos..*pos + s.len()].copy_from_slice(s);
+                *pos += s.len();
+                Span { off, len: s.len() as u32 }
+            };
+            let (mut buf, mut pos) = ([0u8; 256], 0usize);
+            let (m, auth, path, host_val) = (sp(&mut buf, &mut pos, b"POST"), sp(&mut buf, &mut pos, b"api.example.com:443"), sp(&mut buf, &mut pos, b"/v1/orders?limit=25"), sp(&mut buf, &mut pos, b"API.EXAMPLE.COM:443"));
+            let hdrs = [Header { name: sp(&mut buf, &mut pos, b"host"), value: host_val }, Header { name: sp(&mut buf, &mut pos, b"cookie"), value: sp(&mut buf, &mut pos, b"sid=abc123") }, Header { name: sp(&mut buf, &mut pos, b"content-type"), value: sp(&mut buf, &mut pos, b"application/json") }, Header { name: sp(&mut buf, &mut pos, b"cookie"), value: sp(&mut buf, &mut pos, b"theme=dark") }, Header { name: sp(&mut buf, &mut pos, b"cookie"), value: sp(&mut buf, &mut pos, b"lang=en-US") }, Header { name: sp(&mut buf, &mut pos, b"te"), value: sp(&mut buf, &mut pos, b"trailers") }];
+            let (mut raw_a, mut raw_b, cfg) = ([0u8; 512], [0u8; 512], SecureConfig::default());
+            let (mut sink_a, mut sink_b) = (SliceSink::new(&mut raw_a), SliceSink::new(&mut raw_b));
+            write_http1_request(m, Some(auth), Some(path), Some(host_val), &hdrs, &buf[..pos], &mut sink_a).unwrap();
+            write_http1_request(m, Some(auth), Some(path), Some(host_val), &hdrs, &buf[..pos], &mut sink_b).unwrap();
+            let wire = sink_a.as_slice();
+            assert!(wire == sink_b.into_written() && wire.windows(b"cookie: sid=abc123; theme=dark; lang=en-US\r\n".len()).any(|w| w == b"cookie: sid=abc123; theme=dark; lang=en-US\r\n") && verify_http1_request_head(wire, &cfg).is_ok());
+
+            let (mut lbuf, mut lpos, big_val, mut big_arr) = ([0u8; 768], 0usize, [b'x'; 300], [0u8; 1024]);
+            let (lm, lauth, lpath) = (sp(&mut lbuf, &mut lpos, b"GET"), sp(&mut lbuf, &mut lpos, b"example.com"), sp(&mut lbuf, &mut lpos, b"/big"));
+            let lhdrs = [Header { name: sp(&mut lbuf, &mut lpos, b"cookie"), value: sp(&mut lbuf, &mut lpos, &big_val) }, Header { name: sp(&mut lbuf, &mut lpos, b"cookie"), value: sp(&mut lbuf, &mut lpos, &big_val) }];
+            let mut big_sink = SliceSink::new(&mut big_arr);
+            write_http1_request(lm, Some(lauth), Some(lpath), None, &lhdrs, &lbuf[..lpos], &mut big_sink).unwrap();
+            assert!(verify_http1_request_head(big_sink.as_slice(), &cfg).is_ok());
+
+            for forbidden in [b"connection".as_slice(), b"upgrade", b"keep-alive", b"proxy-connection", b"transfer-encoding"] {
+                let (mut fbuf, mut fpos, mut out_arr) = ([0u8; 64], 0usize, [0u8; 128]);
+                let (fm, fa, fp) = (sp(&mut fbuf, &mut fpos, b"GET"), sp(&mut fbuf, &mut fpos, b"example.com"), sp(&mut fbuf, &mut fpos, b"/"));
+                let fh = [Header { name: sp(&mut fbuf, &mut fpos, forbidden), value: sp(&mut fbuf, &mut fpos, b"close") }];
+                assert_eq!(write_http1_request(fm, Some(fa), Some(fp), None, &fh, &fbuf[..fpos], &mut SliceSink::new(&mut out_arr)), Err(BinaryHttpError::ForbiddenHeader));
+            }
+            let (mut mbuf, mut mpos, mut mout) = ([0u8; 64], 0usize, [0u8; 128]);
+            let (mm, ma, mp, mh_val) = (sp(&mut mbuf, &mut mpos, b"GET"), sp(&mut mbuf, &mut mpos, b"a.example.com"), sp(&mut mbuf, &mut mpos, b"/"), sp(&mut mbuf, &mut mpos, b"b.example.com"));
+            let mhdrs = [Header { name: sp(&mut mbuf, &mut mpos, b"host"), value: mh_val }];
+            assert_eq!(write_http1_request(mm, Some(ma), Some(mp), Some(mh_val), &mhdrs, &mbuf[..mpos], &mut SliceSink::new(&mut mout)), Err(BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch)));
+
+            let (mut rbuf, mut rpos, mut rout_arr) = ([0u8; 64], 0usize, [0u8; 128]);
+            let cl = [Header { name: sp(&mut rbuf, &mut rpos, b"content-length"), value: sp(&mut rbuf, &mut rpos, b"10") }];
+            let mut rout = SliceSink::new(&mut rout_arr);
+            assert_eq!(write_http1_response(204, &cl, &rbuf[..rpos], &mut rout), Err(BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody)));
+            write_http1_response(200, &cl, &rbuf[..rpos], &mut rout).unwrap();
+            assert_eq!(rout.as_slice(), b"HTTP/1.1 200 \r\ncontent-length: 10\r\n\r\n");
         }
-        #[test] fn wave26a1_sfv_1_to_3_param_dedup_swar_display_string_and_quoted_unescape() {
+        #[test] fn sfv_1_to_3_param_dedup_and_swar_display_string() {
             // 1, 2, 3 params inline dedup fast paths
             assert_eq!(enc_with(64, |s| encode_params(&[(b"a", BareItem::Integer(1))], s)).as_slice(), b";a=1");
             assert_eq!(enc_with(64, |s| encode_params(&[(b"a", BareItem::Integer(1)), (b"a", BareItem::Integer(2))], s)).as_slice(), b";a=2");
@@ -691,7 +788,8 @@ mod sfv_escape {
             let wire = [b"%\"".as_slice(), long_disp, b"\""].concat();
             assert_eq!(enc_with(128, |s| parse_item(&wire).unwrap().encode_parsed(s)).as_slice(), wire.as_slice());
             assert_eq!(BareItem::DisplayString(b"0123456789abcdef\x01tail").encode(&mut SliceSink::new(&mut [0u8; 64])), Err(SfvError::InvalidValue));
-            // SWAR quoted-pair unescaping across 8-byte boundaries
+        }
+        #[test] fn quoted_pair_unescape_swar_8b_boundaries() {
             let long_quoted = br#"0123456789abcdef\"middle-0123456789abcdef\\tail-0123456789"#;
             assert_eq!(enc_with(128, |s| auth_unescape_quoted(long_quoted, s)).as_slice(), b"0123456789abcdef\"middle-0123456789abcdef\\tail-0123456789");
             assert_eq!(enc_with(128, |s| fwd_unescape_quoted(long_quoted, s)).as_slice(), b"0123456789abcdef\"middle-0123456789abcdef\\tail-0123456789");

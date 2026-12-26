@@ -92,7 +92,7 @@ compact_items! {
             assert!(n_resp == vec_sink.len() && vec_sink.starts_with(b"HTTP/1.1 200 OK\r\nX-Pad: ") && vec_sink.ends_with(b"\r\nContent-Length: 0\r\n\r\n"));
         }
     }
-    #[test] fn cycle20_wave4_uri_depth_and_host_regressions() {
+    #[test] fn uri_depth_and_host_regressions() {
         use marbhttp_header_secure::uri;
         let (mut out, mut p256, mut p257) = ([0u8; 2048], [0u8; 512], [0u8; 514]);
         for i in 0..256 { (p256[2 * i], p256[2 * i + 1]) = (b'/', b'a'); }
@@ -141,7 +141,8 @@ compact_items! {
         let s_item = parse_item(br#""a\"b\\c";k=1;flag;k=2"#).unwrap();
         let (mut buf, mut tiny) = ([0u8; 256], [0u8; 4]); let (mut sink, mut tsink) = (SliceSink::new(&mut buf), SliceSink::new(&mut tiny));
         unescape_string(br#"a\"b\\c"#, &mut sink).unwrap();
-        assert_eq!((s_item.bare, s_item.params.get(b"k"), s_item.params.get(b"flag"), s_item.params.get(b"missing"), sink.as_slice(), parse_list(b"  \t ").count(), parse_dict(b"").count()), (BareItem::String(br#"a\"b\\c"#), Some(BareItem::Integer(2)), Some(BareItem::Boolean(true)), None, br#"a"b\c"#.as_slice(), 0, 0));
+        assert_eq!((s_item.bare, s_item.params.get(b"k"), s_item.params.get(b"flag"), s_item.params.get(b"missing"), sink.as_slice(), parse_list(b"   ").count(), parse_dict(b"").count()), (BareItem::String(br#"a\"b\\c"#), Some(BareItem::Integer(2)), Some(BareItem::Boolean(true)), None, br#"a"b\c"#.as_slice(), 0, 0));
+        assert!(parse_list(b"  \t ").any(|r| r.is_err()));
         let (members, dict): (Vec<_>, Vec<_>) = (parse_list(b"1, (foo \"bar\";a=?0);b=3.5, :AQID:").collect::<Result<_, _>>().unwrap(), parse_dict(b"a=?0, b, c=(1 2);p=tok, d=-0.5").collect::<Result<_, _>>().unwrap());
         let ListMember::InnerList(il) = members[1] else { panic!("expected inner list") }; let il_items: Vec<_> = il.iter().collect();
         assert_eq!((members.len(), members[0], il_items.len(), il_items[0].bare, il_items[1].bare, il_items[1].params.get(b"a"), il.params.get(b"b"), dict.len(), dict[0].0, dict[1], dict[3]), (3, ListMember::Item(Item { bare: BareItem::Integer(1), params: Params::EMPTY }), 2, BareItem::Token(b"foo"), BareItem::String(b"bar"), Some(BareItem::Boolean(false)), Some(BareItem::Decimal(3_500)), 4, b"a".as_slice(), (b"b".as_slice(), ListMember::Item(Item { bare: BareItem::Boolean(true), params: Params::EMPTY })), (b"d".as_slice(), ListMember::Item(Item { bare: BareItem::Decimal(-500), params: Params::EMPTY }))));

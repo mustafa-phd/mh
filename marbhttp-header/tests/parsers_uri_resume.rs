@@ -430,7 +430,7 @@ fn resumable_two_chunk_path_ok_connect_and_underscore_headers() {
 }
 
 #[test]
-fn wave24a_absolute_target_port_delegation() {
+fn absolute_target_port_delegation() {
     let raw = b"https://example.com:8443/api/v1?x=1";
     assert_eq!(span::uri::parse_target(raw, span::Span { off: 0, len: raw.len() as u32 }).unwrap().authority.unwrap().port, Some(8443));
     let raw2 = b"http://example.com:80/a";
