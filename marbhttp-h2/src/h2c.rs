@@ -254,27 +254,45 @@ fn malformed_h2c_no_colon_err(buf: &[u8], pos: usize, truncated: bool) -> H2Erro
     }
 }
 #[inline(always)]
-fn scan_h2c_header_line(buf: &[u8], pos: usize, truncated: bool) -> Result<(usize, usize, usize, usize, bool), H2Error> {
-    let Some(colon) = _swar::find_colon_swar(buf, pos) else {
-        return Err(malformed_h2c_no_colon_err(buf, pos, truncated));
-    };
-    let Some(has_us) = _swar::validate_token_name(&buf[pos..colon]) else {
-        return Err(malformed_h2c_name_err(buf, pos, colon));
-    };
-    let vs = _swar::skip_ows(buf, colon + 1);
+fn scan_h2c_value(buf: &[u8], colon: usize, truncated: bool) -> Result<(usize, usize, usize), H2Error> {
+    let mut vs = colon + 1;
+    if vs < buf.len() && buf[vs] == b' ' {
+        vs += 1;
+        if vs < buf.len() && matches!(buf[vs], b' ' | b'\t') {
+            vs = _swar::skip_ows(buf, vs + 1);
+        }
+    } else if vs < buf.len() && buf[vs] == b'\t' {
+        vs = _swar::skip_ows(buf, vs + 1);
+    }
     let eol = find_line_crlf(&buf[vs..], truncated)? + vs;
     let mut ve = eol;
-    while ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
+    if ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
         ve -= 1;
+        while ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
+            ve -= 1;
+        }
     }
-    ensure!(value_control_free(&buf[vs..ve]), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
-    Ok((colon, vs, ve, eol, has_us))
+    Ok((vs, ve, eol))
 }
 #[inline(always)]
 fn is_conn_upgrade_settings(v: &[u8]) -> bool {
     v.len() == 23
-        && ((_swar::eq_ascii_8(v, 0, b"upgrade,") && v[8] == b' ' && _swar::eq_ascii_8(v, 9, b"http2-se") && _swar::eq_ascii_8(v, 15, b"settings"))
-            || (_swar::eq_ascii_8(v, 0, b"http2-se") && _swar::eq_ascii_8(v, 6, b"settings") && v[14] == b',' && v[15] == b' ' && _swar::eq_ascii_8(v, 15, b" upgrade")))
+        && ((v[7] == b','
+            && v[8] == b' '
+            && v[13] == b'2'
+            && v[14] == b'-'
+            && _swar::eq_ascii_4(v, 0, b"upgr")
+            && _swar::eq_ascii_4(v, 3, b"rade")
+            && _swar::eq_ascii_4(v, 9, b"http")
+            && _swar::eq_ascii_8(v, 15, b"settings"))
+            || (v[4] == b'2'
+                && v[5] == b'-'
+                && v[14] == b','
+                && v[15] == b' '
+                && _swar::eq_ascii_4(v, 0, b"http")
+                && _swar::eq_ascii_8(v, 6, b"settings")
+                && _swar::eq_ascii_4(v, 16, b"upgr")
+                && _swar::eq_ascii_4(v, 19, b"rade")))
 }
 #[derive(Clone, Copy)]
 enum H2cHdr {
@@ -295,19 +313,21 @@ fn classify_h2c_hdr(n: &[u8]) -> H2cHdr {
         4 if _swar::eq_ascii_4(n, 0, b"host") => H2cHdr::Host,
         7 if _swar::eq_ascii_4(n, 0, b"upgr") && _swar::eq_ascii_4(n, 3, b"rade") => H2cHdr::Upgrade,
         10 if _swar::eq_ascii_8(n, 0, b"connecti") && (u16::from_le_bytes([n[8], n[9]]) | 0x2020) == u16::from_le_bytes(*b"on") => H2cHdr::Conn,
-        10 if _swar::eq_ascii_8(n, 0, b"keep-ali") && (u16::from_le_bytes([n[8], n[9]]) | 0x2020) == u16::from_le_bytes(*b"ve") => H2cHdr::Drop,
+        10 if n[4] == b'-' && _swar::eq_ascii_4(n, 0, b"keep") && _swar::eq_ascii_4(n, 5, b"aliv") && (n[9] | 0x20) == b'e' => H2cHdr::Drop,
         14 if n[4] == b'2' && n[5] == b'-' && _swar::eq_ascii_4(n, 0, b"http") && _swar::eq_ascii_8(n, 6, b"settings") => H2cHdr::Settings,
         14 if _swar::is_content_length_14(n) => H2cHdr::ContentLength,
-        16 if n[5] == b'-' && _swar::eq_ascii_8(n, 0, b"proxy-co") && _swar::eq_ascii_8(n, 8, b"nnection") => H2cHdr::Drop,
+        16 if n[5] == b'-' && _swar::eq_ascii_4(n, 0, b"prox") && (n[4] | 0x20) == b'y' && _swar::eq_ascii_8(n, 6, b"connecti") && (u16::from_le_bytes([n[14], n[15]]) | 0x2020) == u16::from_le_bytes(*b"on") => {
+            H2cHdr::Drop
+        }
         17 if _swar::is_transfer_encoding_17(n) => H2cHdr::TransferEncoding,
         _ => H2cHdr::Keep,
     }
 }
 #[cold]
 #[inline(never)]
-fn ensure_framing<'a>(f: &'a mut Option<FramingState>, cfg: &SecureConfig, raw: &[u8], host: Option<(Span, Span)>, ver: u8) -> &'a mut FramingState {
+fn ensure_framing<'a>(f: &'a mut Option<alloc::boxed::Box<FramingState>>, cfg: &SecureConfig, raw: &[u8], host: Option<(Span, Span)>, ver: u8) -> &'a mut FramingState {
     f.get_or_insert_with(|| {
-        let mut fr = FramingState::new(cfg);
+        let mut fr = alloc::boxed::Box::new(FramingState::new(cfg));
         if let Some((ns, vs)) = host {
             fr.header_no_underscores(raw, ns, vs, ver, true);
         }
@@ -468,7 +488,7 @@ fn finalize_h2c_spill(raw: &[u8], scratch: &mut HeaderBlockScratch, extra_spille
 #[inline(always)]
 pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Config, scratch: &mut HeaderBlockScratch, pre: H2cPreLine<'a>) -> Result<H2cParsedMeta<'a>, H2Error> {
     let cfg = &config.header_security;
-    let (mut framing, mut host_pair, mut count, mut kept_bytes, mut pos) = (None::<FramingState>, None::<(Span, Span)>, 0usize, 0usize, pre.line_end + 2);
+    let (mut framing, mut host_pair, mut count, mut kept_bytes, mut pos) = (None::<alloc::boxed::Box<FramingState>>, None::<(Span, Span)>, 0usize, 0usize, pre.line_end + 2);
     let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings, mut priority_val, mut extra_bloom, mut extra_hops) =
         (false, false, false, None::<&'a [u8]>, None::<&'a [u8]>, 0u64, Vec::new());
     let (mut extra_spilled, mut bp, mut hi, mut inline_opt) = (None::<Vec<(Span, Span, bool)>>, 0usize, 4usize, scratch.fresh_inline_parts());
@@ -487,20 +507,36 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
         ensure!(pre.buf[pos] != b'\n', H2Error::HeaderSecurity(SecureError::BareLineEnding));
         count += 1;
         ensure!(count <= cfg.max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
-        let (cur, vs, ve, eol, has_us) = scan_h2c_header_line(pre.buf, pos, pre.truncated)?;
+        let Some(cur) = _swar::find_colon_swar(pre.buf, pos) else {
+            return Err(malformed_h2c_no_colon_err(pre.buf, pos, pre.truncated));
+        };
+        let name = &raw[pos..cur];
+        let hdr_kind = classify_h2c_hdr(name);
+        let has_us = if matches!(hdr_kind, H2cHdr::Keep) {
+            let Some(us) = _swar::validate_token_name(name) else {
+                return Err(malformed_h2c_name_err(pre.buf, pos, cur));
+            };
+            us
+        } else {
+            false
+        };
+        let (vs, ve, eol) = scan_h2c_value(pre.buf, cur, pre.truncated)?;
         let (ns, val_sp) = (Span { off: pos as u32, len: (cur - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 });
-        let (name, value, mut keep, mut is_te_trailers) = (&raw[pos..cur], &raw[vs..ve], true, false);
+        let (value, mut keep, mut is_te_trailers) = (&raw[vs..ve], true, false);
         ensure!((ns.len as usize) <= cfg.max_name && (val_sp.len as usize) <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
         if has_us {
+            ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
             ensure!(!(cfg.strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
             ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header(raw, ns, val_sp, pre.version, true);
         } else {
-            match classify_h2c_hdr(name) {
+            match hdr_kind {
                 H2cHdr::Te => {
+                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     keep = value.eq_ignore_ascii_case(b"trailers");
                     is_te_trailers = keep;
                 }
                 H2cHdr::Host => {
+                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     keep = false;
                     if framing.is_none() && host_pair.is_none() {
                         host_pair = Some((ns, val_sp));
@@ -513,6 +549,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                     if value.eq_ignore_ascii_case(b"h2c") {
                         has_upgrade_h2c = true;
                     } else {
+                        ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                         parse_upgrade_slow(value, &mut has_upgrade_h2c)?;
                     }
                 }
@@ -521,22 +558,32 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                     if is_conn_upgrade_settings(value) {
                         (has_conn_upgrade, has_conn_settings) = (true, true);
                     } else {
+                        ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                         ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
                         parse_connection_slow(value, &mut has_conn_upgrade, &mut has_conn_settings, &mut extra_bloom, &mut extra_hops);
                     }
                 }
-                H2cHdr::Drop => keep = false,
+                H2cHdr::Drop => {
+                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
+                    keep = false;
+                }
                 H2cHdr::Settings => {
+                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     keep = false;
                     ensure!(http2_settings.is_none(), H2Error::InvalidH2cUpgrade);
                     http2_settings = Some(value);
                 }
-                H2cHdr::ContentLength => ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true),
+                H2cHdr::ContentLength => {
+                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
+                    ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
+                }
                 H2cHdr::TransferEncoding => {
+                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     keep = false;
                     ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
                 }
                 H2cHdr::Keep => {
+                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     if priority_val.is_none() && is_priority_8(name) {
                         priority_val = Some(value);
                     }

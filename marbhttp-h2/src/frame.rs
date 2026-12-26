@@ -197,8 +197,11 @@ impl FrameHeader {
         if ((self.length & !MAX_MAX_FRAME_SIZE) | (self.stream_id & !STREAM_ID_MASK)) != 0 {
             return Err(encode_header_err(self.length));
         }
-        let (w, s) = (((self.length << 8) | (self.frame_type.as_u8() as u32)).to_be_bytes(), self.stream_id.to_be_bytes());
-        *dst = [w[0], w[1], w[2], w[3], self.flags, s[0], s[1], s[2], s[3]];
+        let w = ((self.length << 8) | (self.frame_type.as_u8() as u32)).to_be_bytes();
+        let s = self.stream_id.to_be_bytes();
+        dst[0..4].copy_from_slice(&w);
+        dst[4] = self.flags;
+        dst[5..9].copy_from_slice(&s);
         Ok(())
     }
     #[doc = "Appends the encoded 9-byte frame header to any [`ByteSink`]."]

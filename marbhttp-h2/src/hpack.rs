@@ -638,6 +638,9 @@ impl<'a> TxPendingLog<'a> {
             }
             self.virt_dropped += 1;
         }
+        if self.virt_dropped == dynamic.len() && !dynamic.is_empty() {
+            self.cleared_real = true;
+        }
         while self.virt_size > target && self.live_start < self.len {
             self.virt_size = self.virt_size.saturating_sub(self.get(self.live_start).entry_size);
             self.live_start += 1;
@@ -964,7 +967,7 @@ impl HeaderBlockScratch {
             path: Some(f.path),
             protocol: None,
             host: None,
-            priority: None,
+            priority: self.priority_value(),
             content_length: f.has_cl.then_some(f.cl_val),
             regular_start: 4,
             header_count: n,
@@ -1405,31 +1408,20 @@ impl HpackDecoder {
         let val_span = Span { off: vstart as u32, len: vlen as u32 };
         parts.headers[p_hl] = SpanHeader { name: Span { off: p_dl as u32, len: nlen as u32 }, value: val_span };
         let prov = slot.prefix_prov | (pack_prov(meta) << p_hl);
-        *parts.buf_len = new_bpos;
-        *parts.hdr_len = new_hl;
-        *parts.prov_packed = prov;
+        (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (new_bpos, new_hl, prov);
         let mut prio_val = slot.prefix_prio_val;
         if (meta & DYN_META_IS_PRIORITY) != 0 {
             record_priority_span(&mut prio_val, val_span);
         }
         let fast_ok = (slot.flags & (BF_REQ_VALID | BF_TAIL_REG)) == (BF_REQ_VALID | BF_TAIL_REG) && v_ok && new_bpos <= u16::MAX as usize;
-        scratch.block_stamp = slot.stamp | 1;
-        scratch.static_len = 0;
-        scratch.priority_val = prio_val;
-        scratch.never_indexed_mask = (slot.prefix_ni_mask as u32) | (((slot.tail_mode & 1) as u32) << p_hl);
-        scratch.max_name_len = slot.prefix_max_nl.max(nlen as u16);
+        (scratch.block_stamp, scratch.static_len, scratch.priority_val, scratch.never_indexed_mask, scratch.max_name_len) =
+            (slot.stamp | 1, 0, prio_val, (slot.prefix_ni_mask as u32) | (((slot.tail_mode & 1) as u32) << p_hl), slot.prefix_max_nl.max(nlen as u16));
         if fast_ok {
             let mut fr = slot.fast_req;
             fr.dec_len = new_bpos as u16;
-            scratch.fast_req = fr;
-            scratch.fast_req_valid = true;
-            scratch.lazy_flags = 0;
+            (scratch.fast_req, scratch.fast_req_valid, scratch.lazy_flags) = (fr, true, 0);
         } else {
-            scratch.fast_req_valid = false;
-            scratch.lazy_rk_packed = slot.prefix_rk_packed | ((rk as u64) << (p_hl * 4));
-            scratch.lazy_prov = prov;
-            scratch.lazy_hi_cl = u8::MAX;
-            scratch.lazy_flags = 3;
+            (scratch.fast_req_valid, scratch.lazy_rk_packed, scratch.lazy_prov, scratch.lazy_hi_cl, scratch.lazy_flags) = (false, slot.prefix_rk_packed | ((rk as u64) << (p_hl * 4)), prov, u8::MAX, 3);
         }
         Ok(true)
     }
@@ -1473,33 +1465,26 @@ impl HpackDecoder {
         let (stamp, bpos, hpos, s) = (next_block_stamp(dc.seed), ibuf.len(), ihdrs.len(), &mut dc.block);
         let tail_reg = hpos > 4 && p_wlen > 0 && tail_nwlen > 0 && ((tail_meta >> 4) & 7) == RK_REG && (tail_meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN)) == (PROV_VALID_NAME | PROV_NON_FORBIDDEN);
         let fl = (u8::from(reads_dyn) * BF_READS_DYN) | (u8::from(ins_mask != 0) * BF_MUTATES_DYN) | (u8::from(req_valid) * BF_REQ_VALID) | (u8::from(tail_reg) * BF_TAIL_REG);
-        s.stamp = stamp;
-        s.dyn_gen = dyn_gen;
-        s.dyn_gen_mask = if reads_dyn { u64::MAX } else { 0 };
-        s.mut_mask = if ins_mask != 0 { u64::MAX } else { 0 };
-        s.prov = prov;
-        s.priority_val = prio_val;
-        s.fast_req = fast_req;
-        s.wire_len = block.len() as u16;
-        s.dec_len = bpos as u16;
-        s.list_size = (bpos + hpos * HPACK_ENTRY_OVERHEAD) as u16;
-        s.max_name_len = max_nl;
-        s.never_indexed_mask = ni_mask;
-        s.ins_mask = ins_mask;
-        s.hdr_len = hpos as u8;
-        s.flags = fl;
-        s.ins_meta = ins_meta;
-        s.prefix_wire_len = p_wlen;
-        s.prefix_dec_len = p_dlen;
-        s.prefix_max_nl = p_max_nl;
-        s.prefix_ni_mask = p_ni_mask;
-        s.prefix_reads_dyn = u8::from(p_reads_dyn);
-        s.prefix_prov = p_prov;
-        s.prefix_rk_packed = p_rk_packed;
-        s.prefix_prio_val = p_prio_val;
-        s.tail_name_wlen = tail_nwlen;
-        s.tail_name_meta = tail_meta;
-        s.tail_mode = tail_mode;
+        (s.stamp, s.dyn_gen, s.dyn_gen_mask, s.mut_mask, s.prov, s.priority_val, s.fast_req, s.wire_len, s.dec_len, s.list_size, s.max_name_len, s.never_indexed_mask, s.ins_mask, s.hdr_len, s.flags, s.ins_meta) = (
+            stamp,
+            dyn_gen,
+            if reads_dyn { u64::MAX } else { 0 },
+            if ins_mask != 0 { u64::MAX } else { 0 },
+            prov,
+            prio_val,
+            fast_req,
+            block.len() as u16,
+            bpos as u16,
+            (bpos + hpos * HPACK_ENTRY_OVERHEAD) as u16,
+            max_nl,
+            ni_mask,
+            ins_mask,
+            hpos as u8,
+            fl,
+            ins_meta,
+        );
+        (s.prefix_wire_len, s.prefix_dec_len, s.prefix_max_nl, s.prefix_ni_mask, s.prefix_reads_dyn, s.prefix_prov, s.prefix_rk_packed, s.prefix_prio_val, s.tail_name_wlen, s.tail_name_meta, s.tail_mode) =
+            (p_wlen, p_dlen, p_max_nl, p_ni_mask, u8::from(p_reads_dyn), p_prov, p_rk_packed, p_prio_val, tail_nwlen, tail_meta, tail_mode);
         s.headers[..hpos].copy_from_slice(ihdrs);
         s.wire[..block.len()].copy_from_slice(block);
         s.dec[..bpos].copy_from_slice(ibuf);
@@ -1836,8 +1821,14 @@ impl HpackEncoder {
     #[doc = "Enables or disables automatic Huffman encoding of string literals."]
     #[inline]
     pub fn set_use_huffman(&mut self, use_huffman: bool) {
-        self.use_huffman = use_huffman;
-        self.sync_fast_flags();
+        if self.use_huffman != use_huffman {
+            self.use_huffman = use_huffman;
+            self.last_enc_sig = 0;
+            if let Some(sec) = self.enc_sec.as_deref_mut() {
+                sec.meta = 0;
+            }
+            self.sync_fast_flags();
+        }
     }
     #[doc = "Updates the encoder's dynamic table maximum size and queues RFC 7541 §4.2 size update(s) for the next block."]
     pub fn set_max_table_size(&mut self, new_max: usize) {
@@ -1961,13 +1952,8 @@ impl HpackEncoder {
                 }
             }
         }
-        sec.dyn_gen = dyn_gen;
-        sec.dyn_gen_mask = if (flags & 2) != 0 { u64::MAX } else { 0 };
-        sec.tail_name_hash = tail_name_hash;
-        sec.wire_len = wire.len() as u16;
-        sec.prefix_wire_len = prefix_wire_len as u16;
-        sec.tail_wire_end = tail_wire_end;
-        sec.meta = (headers.len() as u16) | ((flags as u16) << 8);
+        (sec.dyn_gen, sec.dyn_gen_mask, sec.tail_name_hash, sec.wire_len, sec.prefix_wire_len, sec.tail_wire_end, sec.meta) =
+            (dyn_gen, if (flags & 2) != 0 { u64::MAX } else { 0 }, tail_name_hash, wire.len() as u16, prefix_wire_len as u16, tail_wire_end, (headers.len() as u16) | ((flags as u16) << 8));
         sec.wire[..wire.len()].copy_from_slice(wire);
     }
     #[inline(always)]

@@ -718,11 +718,54 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn get(&self, sid: u32) -> Option<&StreamEntry> {
-        self.slot_of(sid).map(|sl| self.get_slot(sl))
+        if sid == 0 {
+            return None;
+        }
+        if self.inline.sid == sid {
+            return Some(&self.inline);
+        }
+        let ov = self.overflow.as_deref()?;
+        if !ov.dir.is_empty() {
+            let s = ov.dir[((sid >> 1) as usize) & (ov.dir.len() - 1)];
+            if s != SLOT_NONE {
+                let entry = &ov.entries[(s as usize) - INLINE_SLOTS];
+                if entry.sid == sid {
+                    return Some(entry);
+                }
+            } else if ov.index.is_none() {
+                return None;
+            }
+        }
+        let s = ov.index.as_deref().and_then(|ix| ix.get(sid as u64).copied())?;
+        Some(&ov.entries[(s as usize) - INLINE_SLOTS])
+    }
+    #[inline(always)]
+    pub(crate) fn get_mut_with_slot_nonzero(&mut self, sid: u32) -> Option<(u32, &mut StreamEntry)> {
+        if self.inline.sid == sid {
+            return Some((0, &mut self.inline));
+        }
+        let ov = self.overflow.as_deref_mut()?;
+        if !ov.dir.is_empty() {
+            let s = ov.dir[((sid >> 1) as usize) & (ov.dir.len() - 1)];
+            if s != SLOT_NONE {
+                let idx = (s as usize) - INLINE_SLOTS;
+                if ov.entries[idx].sid == sid {
+                    return Some((s, &mut ov.entries[idx]));
+                }
+            } else if ov.index.is_none() {
+                return None;
+            }
+        }
+        let s = ov.index.as_deref().and_then(|ix| ix.get(sid as u64).copied())?;
+        Some((s, &mut ov.entries[(s as usize) - INLINE_SLOTS]))
     }
     #[inline(always)]
     pub(crate) fn get_mut(&mut self, sid: u32) -> Option<&mut StreamEntry> {
-        self.slot_of(sid).map(|sl| self.get_slot_mut(sl))
+        if sid == 0 {
+            None
+        } else {
+            self.get_mut_with_slot_nonzero(sid).map(|(_, e)| e)
+        }
     }
     #[inline(always)]
     pub(crate) fn insert_first(&mut self, entry: StreamEntry) {

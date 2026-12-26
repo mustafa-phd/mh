@@ -25,7 +25,7 @@ pub(crate) struct StreamRecvWindow {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BdpState {
-    pub(crate) ping_sent_us: u64,
+    pub(crate) ping_sent_us: Option<u64>,
     pub(crate) ping_opaque: [u8; 8],
     pub(crate) ping_in_flight: bool,
     pub(crate) bytes_since_ping: u64,
@@ -39,7 +39,7 @@ impl BdpState {
         }
     }
     #[inline]
-    pub(crate) const fn match_ack(&self, opaque: [u8; 8]) -> Option<(u64, u64)> {
+    pub(crate) const fn match_ack(&self, opaque: [u8; 8]) -> Option<(Option<u64>, u64)> {
         if self.ping_in_flight && u64::from_ne_bytes(self.ping_opaque) == u64::from_ne_bytes(opaque) {
             Some((self.ping_sent_us, self.bytes_since_ping))
         } else {
@@ -247,39 +247,29 @@ impl H2Connection {
         .inspect_err(|_| {
             self.local_goaway_last_stream_id = prev_goaway;
             if let (Some((p, dl, idl, adl, gdl, rseq)), Some(t)) = (prev_gs, self.timers_mut_existing()) {
-                t.graceful_shutdown_ping = p;
-                t.graceful_shutdown_deadline_us = dl;
-                t.idle_deadline_us = idl;
-                t.max_age_deadline_us = adl;
-                t.max_age_grace_deadline_us = gdl;
-                t.rotation_ping_seq = rseq;
+                (t.graceful_shutdown_ping, t.graceful_shutdown_deadline_us, t.idle_deadline_us, t.max_age_deadline_us, t.max_age_grace_deadline_us, t.rotation_ping_seq) = (p, dl, idl, adl, gdl, rseq);
             }
         })?;
         if let Some((seq, _)) = rot_ping {
             let grace = self.config.max_connection_age_grace_us;
             let t = self.timers_mut();
-            t.rotation_ping_seq = seq;
-            t.max_age_deadline_us = None;
-            t.idle_deadline_us = None;
+            (t.rotation_ping_seq, t.max_age_deadline_us, t.idle_deadline_us) = (seq, None, None);
             if grace > 0 {
                 t.max_age_grace_deadline_us = Some(now.saturating_add(grace));
             }
         }
         if let Some((seq, opaque)) = ka_probe {
             let t = self.timers_mut();
-            t.keep_alive_seq = seq;
-            t.keep_alive_opaque = opaque;
-            t.keep_alive_ping_deadline_us = (ka_to > 0).then(|| now.saturating_add(ka_to));
-            t.keep_alive_next_probe_us = (ka_to == 0).then(|| now.saturating_add(ka_int));
+            (t.keep_alive_seq, t.keep_alive_opaque, t.keep_alive_ping_deadline_us, t.keep_alive_next_probe_us) =
+                (seq, opaque, (ka_to > 0).then(|| now.saturating_add(ka_to)), (ka_to == 0).then(|| now.saturating_add(ka_int)));
         }
         Ok(written)
     }
     #[cold]
     #[inline(never)]
     pub(crate) fn on_streams_empty_cold(&mut self) {
-        let is_drained = self.is_drained();
-        let set_idle = self.config.role == H2Role::Server && self.config.max_connection_idle_us > 0 && self.local_goaway_last_stream_id == GOAWAY_NONE;
-        let idle_us = self.config.max_connection_idle_us;
+        let (is_drained, set_idle, idle_us) =
+            (self.is_drained(), self.config.role == H2Role::Server && self.config.max_connection_idle_us > 0 && self.local_goaway_last_stream_id == GOAWAY_NONE, self.config.max_connection_idle_us);
         if let Some(t) = self.timers_mut_existing() {
             if is_drained {
                 t.max_age_grace_deadline_us = None;
@@ -290,15 +280,17 @@ impl H2Connection {
     }
     #[inline]
     pub(crate) fn note_now_us(&mut self, now_us: u64) -> u64 {
-        let s_to = self.config.settings_ack_timeout_us;
-        let gs_to = self.config.graceful_shutdown_timeout_us;
-        let is_srv = self.config.role == H2Role::Server;
-        let idle_us = self.config.max_connection_idle_us;
-        let age_us = self.config.max_connection_age_us;
-        let jitter_pct = self.config.max_connection_age_jitter_pct.min(50);
-        let active_cnt = self.active_stream_count();
-        let no_goaway = self.local_goaway_last_stream_id == GOAWAY_NONE;
-        let explicit_seed = self.streams.hash_seed();
+        let (s_to, gs_to, is_srv, idle_us, age_us, jitter_pct, active_cnt, no_goaway, explicit_seed) = (
+            self.config.settings_ack_timeout_us,
+            self.config.graceful_shutdown_timeout_us,
+            self.config.role == H2Role::Server,
+            self.config.max_connection_idle_us,
+            self.config.max_connection_age_us,
+            self.config.max_connection_age_jitter_pct.min(50),
+            self.active_stream_count(),
+            self.local_goaway_last_stream_id == GOAWAY_NONE,
+            self.streams.hash_seed(),
+        );
         let c = self.cold_mut();
         let has_pending_settings = !c.pending_local_settings.is_empty();
         let t = c.timers_mut();
@@ -436,16 +428,23 @@ impl H2Connection {
     }
     #[inline]
     fn plan_conn_window(&self, target: u32) -> (u32, u32) {
-        let (clamped, max_inc) = (target.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE), (MAX_WINDOW_SIZE as i32 - self.conn_recv_window).max(0) as u32);
-        let inc = if !self.has_flag(F_CONN_WIN_ANNOUNCED) { (clamped - DEFAULT_INITIAL_WINDOW_SIZE).min(max_inc) } else { clamped.saturating_sub(self.active_conn_recv_window()).min(max_inc) };
-        (clamped, inc)
+        let clamped = target.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE);
+        if !self.has_flag(F_CONN_WIN_ANNOUNCED) {
+            let peer_win = (self.conn_recv_window as i64) - ((self.active_conn_recv_window() as i64) - (DEFAULT_INITIAL_WINDOW_SIZE as i64));
+            let max_inc = (MAX_WINDOW_SIZE as i64 - peer_win).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
+            (clamped, (clamped - DEFAULT_INITIAL_WINDOW_SIZE).min(max_inc))
+        } else {
+            let max_inc = (MAX_WINDOW_SIZE as i32 - self.conn_recv_window).max(0) as u32;
+            (clamped, clamped.saturating_sub(self.active_conn_recv_window()).min(max_inc))
+        }
     }
     #[inline]
     fn commit_conn_window_update(&mut self, clamped: u32, increment: u32) {
         let cur_active = self.active_conn_recv_window();
         if !self.has_flag(F_CONN_WIN_ANNOUNCED) {
-            self.conn_recv_window = ((self.conn_recv_window as i64) + (clamped as i64) - (cur_active as i64)).clamp(0, MAX_WINDOW_SIZE as i64) as i32;
-            self.cold_mut().active_conn_recv_window = clamped;
+            let peer_win = (self.conn_recv_window as i64) - ((cur_active as i64) - (DEFAULT_INITIAL_WINDOW_SIZE as i64));
+            self.conn_recv_window = (peer_win + (increment as i64)).clamp(i32::MIN as i64, MAX_WINDOW_SIZE as i64) as i32;
+            self.cold_mut().active_conn_recv_window = DEFAULT_INITIAL_WINDOW_SIZE + increment;
             self.flags |= F_CONN_WIN_ANNOUNCED;
         } else if increment > 0 {
             self.conn_recv_window += increment as i32;
@@ -463,6 +462,14 @@ impl H2Connection {
         self.commit_conn_window_update(clamped, inc);
         Ok(w)
     }
+    #[inline]
+    pub(crate) fn send_bdp_ping_inner(&mut self, now_us: Option<u64>, opaque_data: [u8; 8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        let now = now_us.map(|ts| self.note_now_us(ts));
+        let w = self.send_ping(opaque_data, false, out)?;
+        let bdp = &mut self.timers_mut().bdp;
+        (bdp.ping_sent_us, bdp.ping_opaque, bdp.ping_in_flight, bdp.bytes_since_ping) = (now, opaque_data, true, 0);
+        Ok(w)
+    }
     /// Sends a `PING` probe to start a PING-RTT BDP measurement window at `now_us`.
     ///
     /// ```
@@ -473,15 +480,10 @@ impl H2Connection {
     /// assert_eq!(conn.on_bdp_ping_ack(*b"bdp00001", 6_000, 1_048_576, &mut wire).unwrap(), None);
     /// ```
     pub fn send_bdp_ping(&mut self, now_us: u64, opaque_data: [u8; 8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        let now = self.note_now_us(now_us);
-        let w = self.send_ping(opaque_data, false, out)?;
-        let bdp = &mut self.timers_mut().bdp;
-        (bdp.ping_sent_us, bdp.ping_opaque, bdp.ping_in_flight, bdp.bytes_since_ping) = (now, opaque_data, true, 0);
-        Ok(w)
+        self.send_bdp_ping_inner(Some(now_us), opaque_data, out)
     }
-    #[doc = "Transactionally processes a matching `PING ACK` at `now_us` for BDP auto-tuning up to `max_window`."]
-    pub fn on_bdp_ping_ack(&mut self, opaque_data: [u8; 8], now_us: u64, max_window: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<u32>, H2Error> {
-        let now = self.note_now_us(now_us);
+    pub(crate) fn on_bdp_ping_ack_inner(&mut self, opaque_data: [u8; 8], now_us: Option<u64>, max_window: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<u32>, H2Error> {
+        let now = now_us.map(|ts| self.note_now_us(ts));
         let Some((ping_sent_us, bytes)) = self.timers().and_then(|t| t.bdp.match_ack(opaque_data)) else { return Ok(None) };
         let cap = max_window.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE);
         let mut conn_target = compute_bdp_target(bytes, self.config.initial_connection_window_size, cap);
@@ -524,9 +526,16 @@ impl H2Connection {
             self.push_pending_local_settings(PendingLocalSettings { initial_window_size: Some((st, st, st)), ..PendingLocalSettings::default() });
         }
         if let Some(t) = self.timers_mut_existing() {
-            (t.bdp.ping_in_flight, t.bdp.last_rtt_us) = (false, Some(now.saturating_sub(ping_sent_us).max(1)));
+            t.bdp.ping_in_flight = false;
+            if let (Some(now), Some(sent)) = (now, ping_sent_us) {
+                t.bdp.last_rtt_us = Some(now.saturating_sub(sent).max(1));
+            }
         }
         Ok(conn_plan.map(|(c, _)| c).or(stream_iws))
+    }
+    #[doc = "Transactionally processes a matching `PING ACK` at `now_us` for BDP auto-tuning up to `max_window`."]
+    pub fn on_bdp_ping_ack(&mut self, opaque_data: [u8; 8], now_us: u64, max_window: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<u32>, H2Error> {
+        self.on_bdp_ping_ack_inner(opaque_data, Some(now_us), max_window, out)
     }
     #[doc = "Replenishes the connection (`stream_id == 0`) or stream receive flow-control window."]
     pub fn replenish_recv_window(&mut self, stream_id: u32, increment: u32) -> Result<(), H2Error> {
