@@ -6,23 +6,35 @@
 //! assert_eq!(classify_known_header(b"Content-Type"), Some(KnownHeader::ContentType));
 //! assert_eq!(KnownHeader::ContentType.as_str(), "content-type");
 //! ```
-use crate::{compact_items, impl_default, Header, Span};
+use crate::{compact_items, eq_ascii_ci_fast, impl_default, Header, Span};
 
 macro_rules! define_known_headers {
     ($($v:ident => $name:literal),* $(,)?) => {
         /// Standard RFC 9110 HTTP request and response header names for O(1) indexed lookup via [`HeaderIndex`].
         #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum KnownHeader { $(#[doc = concat!("The `", $name, "` header.")] $v,)* }
+        const RAW_KNOWN_NAMES: [&str; KnownHeader::COUNT] = [$($name,)*];
+        const KNOWN_PACKED_LEN: usize = {
+            let (mut total, mut i) = (0usize, 0usize);
+            while i < KnownHeader::COUNT { total += RAW_KNOWN_NAMES[i].len(); i += 1; }
+            total
+        };
         impl KnownHeader {
             /// Total number of [`KnownHeader`] variants (`65`).
             pub const COUNT: usize = [$(Self::$v,)*].len();
             /// All [`KnownHeader`] variants in discriminant order.
             pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
-            const NAMES: [&'static str; Self::COUNT] = [$($name,)*];
-            /// Returns the canonical lowercase HTTP header name as a `&'static str`.
-            #[inline(always)] pub const fn as_str(self) -> &'static str { Self::NAMES[self as usize] }
             /// Returns the canonical lowercase HTTP header name as a byte slice.
-            #[inline(always)] pub const fn as_bytes(self) -> &'static [u8] { self.as_str().as_bytes() }
+            #[inline(always)] pub const fn as_bytes(self) -> &'static [u8] {
+                let id = self as usize;
+                let start = KNOWN_TABLE.offsets[id] as usize;
+                let end = if id + 1 < Self::COUNT { KNOWN_TABLE.offsets[id + 1] as usize } else { KNOWN_PACKED_LEN };
+                KNOWN_TABLE.buf.split_at(end).0.split_at(start).1
+            }
+            /// Returns the canonical lowercase HTTP header name as a `&'static str`.
+            #[inline(always)] pub const fn as_str(self) -> &'static str {
+                match core::str::from_utf8(self.as_bytes()) { Ok(s) => s, Err(_) => unreachable!() }
+            }
             /// Returns the compact `0..65` table index for this header.
             #[inline(always)] pub const fn index(self) -> usize { self as usize }
         }
@@ -64,16 +76,28 @@ compact_items! {
     #[inline(always)] const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
         let k = (len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24); (k.wrapping_mul(PHF_MUL) >> 24) as usize
     }
-    struct KnownTable { phf: [u16; 256], rows: [[u8; 32]; KnownHeader::COUNT] }
-    static KNOWN_TABLE: KnownTable = {
-        let (mut phf, mut rows, mut id) = ([PHF_EMPTY; 256], [[0u8; 32]; KnownHeader::COUNT], 0usize); while id < KnownHeader::COUNT {
-            let b = KnownHeader::NAMES[id].as_bytes(); let len = b.len(); assert!(len >= 2 && len <= 32);
+    struct KnownTable { phf: [u16; 256], offsets: [u16; KnownHeader::COUNT], buf: [u8; KNOWN_PACKED_LEN + 8] }
+    const KNOWN_TABLE: &KnownTable = &{
+        let (mut phf, mut offsets, mut buf, mut off, mut id) = ([PHF_EMPTY; 256], [0u16; KnownHeader::COUNT], [0u8; KNOWN_PACKED_LEN + 8], 0usize, 0usize);
+        while id < KnownHeader::COUNT {
+            let b = RAW_KNOWN_NAMES[id].as_bytes(); let len = b.len(); assert!(len >= 2 && len <= 32);
             let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]); assert!(phf[slot] == PHF_EMPTY); phf[slot] = (id as u16) | ((len as u16) << 8);
-            let mut j = 0; while j < len { (rows[id][j], j) = (b[j], j + 1); } id += 1;
-        } KnownTable { phf, rows } };
-    #[inline(always)] fn eq_known_lower8(a: &[u8], b: &[u8; 32], off: usize) -> bool { (u64::from_ne_bytes(a[off..off + 8].try_into().unwrap()) | ((u64::from_ne_bytes(b[off..off + 8].try_into().unwrap()) & 0x4040_4040_4040_4040) >> 1)) == u64::from_ne_bytes(b[off..off + 8].try_into().unwrap()) }
-    #[inline(always)] fn eq_known_lower4(a: &[u8], b: &[u8; 32], off: usize) -> bool { (u32::from_ne_bytes(a[off..off + 4].try_into().unwrap()) | ((u32::from_ne_bytes(b[off..off + 4].try_into().unwrap()) & 0x4040_4040) >> 1)) == u32::from_ne_bytes(b[off..off + 4].try_into().unwrap()) }
-    #[inline(always)] fn eq_known_lower_row(a: &[u8], row: &[u8; 32], len: usize) -> bool {
+            offsets[id] = off as u16;
+            let mut j = 0; while j < len { (buf[off + j], j) = (b[j], j + 1); }
+            (off, id) = (off + len, id + 1);
+        }
+        assert!(off == KNOWN_PACKED_LEN);
+        KnownTable { phf, offsets, buf }
+    };
+    #[inline(always)] fn eq_known_lower8(a: &[u8], b: &[u8], off: usize) -> bool {
+        let bw = u64::from_ne_bytes(b[off..off + 8].try_into().unwrap());
+        (u64::from_ne_bytes(a[off..off + 8].try_into().unwrap()) | ((bw & 0x4040_4040_4040_4040) >> 1)) == bw
+    }
+    #[inline(always)] fn eq_known_lower4(a: &[u8], b: &[u8], off: usize) -> bool {
+        let bw = u32::from_ne_bytes(b[off..off + 4].try_into().unwrap());
+        (u32::from_ne_bytes(a[off..off + 4].try_into().unwrap()) | ((bw & 0x4040_4040) >> 1)) == bw
+    }
+    #[inline(always)] fn eq_known_lower_row(a: &[u8], row: &[u8], len: usize) -> bool {
         if len >= 8 {
             if len <= 16 { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, len - 8) }
             else if len <= 24 { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, 8) & eq_known_lower8(a, row, len - 8) }
@@ -84,7 +108,26 @@ compact_items! {
         let len = name.len(); if !(2..=32).contains(&len) { return None; } let tail2 = u16::from_le_bytes(name[len - 2..].try_into().unwrap()) | 0x2020;
         let k = (len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16); let entry = KNOWN_TABLE.phf[(k.wrapping_mul(PHF_MUL) >> 24) as usize];
         if (entry >> 8) as usize != len { return None; } let id = (entry & 0xFF) as usize;
-        eq_known_lower_row(name, &KNOWN_TABLE.rows[id], len).then_some(KnownHeader::ALL[id]) }
+        let off = KNOWN_TABLE.offsets[id] as usize;
+        eq_known_lower_row(name, &KNOWN_TABLE.buf[off..off + len], len).then_some(KnownHeader::ALL[id]) }
+    #[doc = "Returns `true` if `header` is one of the standard RFC 9110 §7.6.1 hop-by-hop [`KnownHeader`] variants."] #[inline(always)] pub const fn is_hop_by_hop_known(header: KnownHeader) -> bool {
+        matches!(header, KnownHeader::Connection | KnownHeader::Te | KnownHeader::Trailer | KnownHeader::TransferEncoding | KnownHeader::Upgrade | KnownHeader::ProxyAuthenticate | KnownHeader::ProxyAuthorization)
+    }
+    #[doc = "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Keep-Alive` and `Proxy-Connection`), ASCII case-insensitively."] #[inline] pub fn is_hop_by_hop_header(name: &[u8]) -> bool {
+        match classify_known_header(name) { Some(kh) => is_hop_by_hop_known(kh), None => eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection") }
+    }
+    #[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping."] #[inline] pub fn is_protected_forwarding_header(name: &[u8]) -> bool {
+        classify_known_header(name).is_some_and(|kh| matches!(kh, KnownHeader::Forwarded | KnownHeader::XForwardedFor | KnownHeader::XForwardedHost | KnownHeader::XForwardedProto))
+    }
+    #[inline(always)] pub(crate) const fn is_protected_connection_target_known(header: KnownHeader) -> bool {
+        matches!(header, KnownHeader::Host | KnownHeader::ContentLength | KnownHeader::Authorization | KnownHeader::Forwarded | KnownHeader::XForwardedFor | KnownHeader::XForwardedHost | KnownHeader::XForwardedProto)
+    }
+    #[doc = "Returns `true` if `name` is a protected framing, authentication, or forwarding header (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`) that `Connection` tokens must not strip."] #[inline] pub fn is_protected_connection_target(name: &[u8]) -> bool {
+        classify_known_header(name).is_some_and(is_protected_connection_target_known)
+    }
+    #[inline(always)] fn header_matches_target<'a>(h: &Header, buf: &'a [u8], target: &[u8]) -> Option<&'a [u8]> {
+        (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| n.eq_ignore_ascii_case(target))).then(|| h.value.get(buf)).flatten()
+    }
     impl HeaderIndex {
         #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."] #[inline] pub const fn empty() -> Self { Self { multi_lo: 0, slots: [INDEX_EMPTY; KnownHeader::COUNT], multi_hi: 0 } }
         #[doc = "Records a [`KnownHeader`] occurrence at slot `slot_idx`."] #[doc(hidden)] #[inline(always)] pub fn record_slot(&mut self, header: KnownHeader, slot_idx: usize) {
@@ -102,7 +145,7 @@ compact_items! {
         #[doc = "Returns the first value [`Span`] for `header` in O(1) (or scanning from slot 254 on overflow)."] #[inline] pub fn get_span(&self, header: KnownHeader, buf: &[u8], headers: &[Header]) -> Option<Span> {
             let slot = self.slots[header.index()]; if slot == INDEX_EMPTY { return None; }
             if slot < INDEX_OVERFLOW { let h = headers.get(slot as usize)?; return h.value.get(buf).map(|_| h.value); } let target = header.as_bytes();
-            headers.get(INDEX_OVERFLOW as usize..)?.iter().find_map(|h| (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| n.eq_ignore_ascii_case(target)) && h.value.get(buf).is_some()).then_some(h.value))
+            headers.get(INDEX_OVERFLOW as usize..)?.iter().find_map(|h| header_matches_target(h, buf, target).map(|_| h.value))
         }
         #[doc = "Returns the first value byte slice for `header` in O(1) (or scanning from slot 254 on overflow)."] #[inline] pub fn get<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &[Header]) -> Option<&'a [u8]> { self.get_span(header, buf, headers).and_then(|s| s.get(buf)) }
         #[doc = "Returns a zero-allocation iterator over all value byte slices matching `header`."] #[inline] pub fn get_all<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &'a [Header]) -> IndexedHeaderValuesIter<'a> {
@@ -117,7 +160,7 @@ compact_items! {
                 self.pos = if self.scan_rest { self.pos + 1 } else { self.headers.len() }; if val.is_some() { return val; }
             } while self.pos < self.headers.len() {
                 let h = &self.headers[self.pos]; self.pos += 1;
-                if h.name.len as usize == self.target.len() && h.name.get(self.buf).is_some_and(|n| n.eq_ignore_ascii_case(self.target)) && let Some(v) = h.value.get(self.buf) { return Some(v); }
+                if let Some(v) = header_matches_target(h, self.buf, self.target) { return Some(v); }
             } None } }
     impl core::iter::FusedIterator for IndexedHeaderValuesIter<'_> {}
 }

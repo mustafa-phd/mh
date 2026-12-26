@@ -238,6 +238,78 @@ mod header_map {
             encode_http1_response_head(204, &rmap.iter().collect::<Vec<_>>(), &cfg, &mut rout_slice).unwrap();
             assert_eq!(rout, rout_slice);
         }
+        #[test] fn header_map_mutate_val_compaction_and_churn() {
+            use marbhttp_header_secure::Entry;
+            let mut map = HeaderMap::new();
+            map.insert(KnownHeader::Host, b"keep.example").unwrap();
+            map.insert("X-Anchor", b"stable-value").unwrap();
+            map.insert("X-Churn", b"initial").unwrap();
+            map.append("X-Churn", b"second").unwrap();
+            // Repeatedly replace values via OccupiedEntry::insert to trigger pre-check arena compaction.
+            for i in 0..64usize {
+                let payload = format!("replacement-value-payload-number-{i:04}-padding-to-grow-arena");
+                if let Entry::Occupied(mut o) = map.entry("x-churn") {
+                    o.insert(payload.as_bytes()).unwrap();
+                } else {
+                    panic!("expected occupied custom entry");
+                }
+                if let Entry::Occupied(mut o) = map.entry(KnownHeader::UserAgent) {
+                    o.insert(payload.as_bytes()).unwrap();
+                } else {
+                    map.insert(KnownHeader::UserAgent, payload.as_bytes()).unwrap();
+                }
+            }
+            assert_eq!(map.len(), 4);
+            assert_eq!(map.get(KnownHeader::Host), Some(b"keep.example".as_slice()));
+            assert_eq!(map.get("X-Anchor"), Some(b"stable-value".as_slice()));
+            let last = b"replacement-value-payload-number-0063-padding-to-grow-arena".as_slice();
+            assert_eq!(map.get("x-churn"), Some(last));
+            assert_eq!(map.get(KnownHeader::UserAgent), Some(last));
+            assert_eq!(map.keys().collect::<Vec<_>>(), vec![b"host".as_slice(), b"X-Anchor", b"X-Churn", b"user-agent"]);
+        }
+        #[test] fn header_map_extend_from_headers_atomic_rollback_on_populated_map() {
+            let mut map = HeaderMap::new();
+            map.insert(KnownHeader::Host, b"origin.example").unwrap();
+            map.append(KnownHeader::SetCookie, b"c1=a").unwrap();
+            map.append(KnownHeader::SetCookie, b"c2=b").unwrap();
+            map.insert("X-Temp", b"will-remove").unwrap();
+            map.remove("X-Temp");
+            map.append("X-Multi", b"m1").unwrap();
+            map.append("X-Multi", b"m2").unwrap();
+            let snapshot: Vec<(Vec<u8>, Vec<u8>)> = map.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+            let keys_before: Vec<Vec<u8>> = map.keys().map(|k| k.to_vec()).collect();
+
+            // Batch appends to existing known, existing custom, brand-new known, brand-new custom,
+            // then fails on a malformed value. All mutations must roll back atomically.
+            let raw = b"Set-Cookiec3=cX-Multim3Content-Typeapplication/jsonX-Brand-NewokBad-Valbad\r\nline";
+            let sp = |needle: &[u8]| Span {
+                off: raw.windows(needle.len()).position(|w| w == needle).unwrap() as u32,
+                len: needle.len() as u32,
+            };
+            let batch = [
+                Header { name: sp(b"Set-Cookie"), value: sp(b"c3=c") },
+                Header { name: sp(b"X-Multi"), value: sp(b"m3") },
+                Header { name: sp(b"Content-Type"), value: sp(b"application/json") },
+                Header { name: sp(b"X-Brand-New"), value: sp(b"ok") },
+                Header { name: sp(b"Bad-Val"), value: sp(b"bad\r\nline") },
+            ];
+            assert_eq!(map.extend_from_headers(raw, &batch), Err(SecureError::MalformedHeaderValue));
+
+            let after: Vec<(Vec<u8>, Vec<u8>)> = map.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+            let keys_after: Vec<Vec<u8>> = map.keys().map(|k| k.to_vec()).collect();
+            assert_eq!(after, snapshot);
+            assert_eq!(keys_after, keys_before);
+            assert!(!map.contains_key(KnownHeader::ContentType));
+            assert!(!map.contains_key("X-Brand-New"));
+            assert_eq!(map.get_all(KnownHeader::SetCookie).collect::<Vec<_>>(), vec![b"c1=a".as_slice(), b"c2=b"]);
+            assert_eq!(map.get_all("x-multi").collect::<Vec<_>>(), vec![b"m1".as_slice(), b"m2"]);
+
+            // Subsequent valid operations must still work cleanly on rolled-back map.
+            map.append("X-Multi", b"m3-ok").unwrap();
+            map.insert(KnownHeader::ContentType, b"text/plain").unwrap();
+            assert_eq!(map.get_all("X-Multi").collect::<Vec<_>>(), vec![b"m1".as_slice(), b"m2", b"m3-ok"]);
+            assert_eq!(map.get(KnownHeader::ContentType), Some(b"text/plain".as_slice()));
+        }
         #[test] fn huffman_bf64_round_trip_all_bytes_and_sizes() {
             use marbhttp_header_secure::huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
             let all_bytes: Vec<u8> = (0u8..=255).collect();

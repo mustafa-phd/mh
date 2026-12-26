@@ -80,9 +80,7 @@ compact_items! {
     #[doc = "Parses `Access-Control-Allow-Credentials`, accepting only strict case-sensitive `true`."] #[inline] pub fn parse_allow_credentials(input: &[u8]) -> Result<bool, CorsError> { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); ensure!(s == b"true", CorsError::InvalidCredentials); Ok(true) }
     #[doc = "Transactionally encodes `Access-Control-Allow-Credentials` (`true` only per Fetch spec)."] #[inline] pub fn encode_allow_credentials<S: ByteSink + ?Sized>(allow: bool, out: &mut S) -> Result<usize, CorsError> { ensure!(allow, CorsError::InvalidCredentials); write_atomic(out, |s| Ok(s.try_extend_from_slice(b"true")?)) }
     #[doc = "Parses `Access-Control-Max-Age` as a checked non-negative decimal `u64` (seconds)."] #[inline] pub fn parse_max_age(input: &[u8]) -> Result<u64, CorsError> {
-        let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); let mut n = 0u64;
-        for &b in s { let d = b.wrapping_sub(b'0'); ensure!(d <= 9, CorsError::InvalidMaxAge); n = n.checked_mul(10).and_then(|v| v.checked_add(d as u64)).ok_or(CorsError::Overflow)?; }
-        Ok(n) }
+        let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); crate::parse_u64_decimal(s, CorsError::InvalidMaxAge, CorsError::Overflow) }
     #[doc = "Transactionally encodes `Access-Control-Max-Age` seconds into `out`."] #[inline] pub fn encode_max_age<S: ByteSink + ?Sized>(seconds: u64, out: &mut S) -> Result<usize, CorsError> { write_atomic(out, |s| Ok(write_u64_sink(seconds, s)?)) }
     impl<'a> CorsMethod<'a> {
         #[inline(always)] fn classify_token(s: &'a [u8]) -> Self { match s { b"GET" => Self::Get, b"PUT" => Self::Put, b"HEAD" => Self::Head, b"POST" => Self::Post, b"TRACE" => Self::Trace, b"PATCH" => Self::Patch, b"DELETE" => Self::Delete, b"CONNECT" => Self::Connect, b"OPTIONS" => Self::Options, _ => Self::Other(s) } }

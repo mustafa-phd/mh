@@ -11,8 +11,8 @@
 //! ```
 
 use crate::{
-    _swar::{write_u64_sink, write_u64_slice},
-    bail_if, compact_items, doc_enum, ensure, eq_ascii_ci_fast, impl_error_display, is_ctl_byte, scan_quoted_checked, scan_tchar_end, skip_ows, walk_quoted_chunks, ByteSink, SinkOverflow,
+    _swar::write_u64_sink, bail_if, compact_items, doc_enum, ensure, eq_ascii_ci_fast, impl_error_display, is_ctl_byte, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows,
+    walk_quoted_chunks, ByteSink, SinkOverflow, SliceSink,
 };
 use core::fmt;
 
@@ -56,29 +56,16 @@ compact_items! {
         #[doc = "Parses an RFC 6797 `Strict-Transport-Security` header value."]
         #[inline] pub fn parse(input: &[u8]) -> Result<Self, HstsError> { parse_hsts(input) }
         #[doc = "Formats this HSTS header value into `dst` without allocation, returning `None` if `dst` is too small."]
-        #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-            const PFX: &[u8] = b"max-age=";
-            const ISD: &[u8] = b"; includeSubDomains";
-            const PRE: &[u8] = b"; preload";
-            dst.get_mut(..PFX.len())?.copy_from_slice(PFX);
-            let mut pos = PFX.len();
-            pos += write_u64_slice(self.max_age, &mut dst[pos..])?;
-            if self.include_sub_domains { dst.get_mut(pos..pos + ISD.len())?.copy_from_slice(ISD); pos += ISD.len(); }
-            if self.preload { dst.get_mut(pos..pos + PRE.len())?.copy_from_slice(PRE); pos += PRE.len(); }
-            Some(pos)
-        }
+        #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { let mut sink = SliceSink::new(dst); self.encode(&mut sink).ok() }
         #[doc = "Encodes this HSTS header value into `out` atomically (truncating `out` on overflow)."]
         #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-            let start = out.len();
-            let res: Result<(), SinkOverflow> = (|| {
-                out.try_extend_from_slice(b"max-age=")?;
-                write_u64_sink(self.max_age, out)?;
-                if self.include_sub_domains { out.try_extend_from_slice(b"; includeSubDomains")?; }
-                if self.preload { out.try_extend_from_slice(b"; preload")?; }
+            write_atomic(out, |o| {
+                o.try_extend_from_slice(b"max-age=")?;
+                write_u64_sink(self.max_age, o)?;
+                if self.include_sub_domains { o.try_extend_from_slice(b"; includeSubDomains")?; }
+                if self.preload { o.try_extend_from_slice(b"; preload")?; }
                 Ok(())
-            })();
-            if res.is_err() { out.truncate(start); return Err(SinkOverflow); }
-            Ok(out.len() - start)
+            })
         }
     }
 
@@ -90,16 +77,7 @@ compact_items! {
         }
     }
 
-    #[inline] fn parse_u64_strict(b: &[u8]) -> Result<u64, HstsError> {
-        ensure!(!b.is_empty(), HstsError::InvalidMaxAge);
-        let mut v = 0u64;
-        for &c in b {
-            let d = c.wrapping_sub(b'0');
-            ensure!(d <= 9, HstsError::InvalidMaxAge);
-            v = v.checked_mul(10).and_then(|x| x.checked_add(d as u64)).ok_or(HstsError::InvalidMaxAge)?;
-        }
-        Ok(v)
-    }
+    #[inline] fn parse_u64_strict(b: &[u8]) -> Result<u64, HstsError> { parse_u64_decimal(b, HstsError::InvalidMaxAge, HstsError::InvalidMaxAge) }
 
     #[inline] fn parse_quoted_max_age(raw: &[u8]) -> Result<u64, HstsError> {
         let (mut v, mut any) = (0u64, false);

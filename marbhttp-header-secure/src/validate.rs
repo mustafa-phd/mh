@@ -184,12 +184,10 @@ compact_items! {
         ensure!(is_standard_method(m), SecureError::UnknownMethod); Ok(()) }
     /// Validates a request method against the 9-method whitelist (or tchar token syntax if `allow_any_method`).
     #[inline(always)] pub fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> { validate_method_slice(span_bytes(buf, method)?, config) }
-    #[cold] #[inline(never)] fn validate_long_names<const TRUSTED: bool>(buf: &[u8], hs: &[Header], max_name: usize) -> bool {
-        for h in hs {
-            let (no, nl) = (h.name.off as usize, h.name.len as usize); if nl <= 16 { continue; }
-            if nl > 32 || nl > max_name || no + nl > buf.len() { return false; } let n = &buf[no..no + nl];
-            if (nl == 17 && _swar::is_transfer_encoding_17(n)) || if TRUSTED { !name_has_no_us_fast(buf, no, nl) } else { is_nonzero16(or16(bad_alnum(chunk16(n, 0)), bad_alnum(chunk16(n, nl - 16)))) } { return false; }
-        } true }
+    #[cold] #[inline(never)] fn check_long_name<const TRUSTED: bool>(buf: &[u8], no: usize, nl: usize, max_name: usize) -> bool {
+        if nl == 0 || nl > 32 || nl > max_name || no + nl > buf.len() { return false; }
+        let n = &buf[no..no + nl];
+        !((nl == 17 && _swar::is_transfer_encoding_17(n)) || if TRUSTED { !name_has_no_us_fast(buf, no, nl) } else { is_nonzero16(or16(bad_alnum(chunk16(n, 0)), bad_alnum(chunk16(n, nl - 16)))) }) }
     #[inline(always)] fn bad_alpha_dash_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
         let mut o = [0u8; 16]; for i in 0..16 { let b = c[i]; o[i] = u8::from(((b | 0x20).wrapping_sub(b'a') >= 26) & (b != b'-')) & mask[i]; } o }
     #[cold] #[inline(never)] fn scan_fast_sec_other<const RESP: bool>(buf: &[u8], (no, nl, vo, ve): (usize, usize, usize, usize), b0: u8, max_cl: u64, flags: u32) -> Option<(u32, u64)> {
@@ -198,7 +196,7 @@ compact_items! {
     struct ResumeState { idx: usize, fr: Option<FramingState>, head_crlf_ok: bool, method_ok: bool }
     enum FastOutcome { Done(SecureMetadata), Resume(ResumeState), Fallback }
     type FastScanFail = (usize, u32, u64, u64, u32, [u8; 16]);
-    #[inline(always)] fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_cl: u64) -> Result<(u32, u64, u64), FastScanFail> {
+    #[inline(always)] fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_name: usize, max_cl: u64) -> Result<(u32, u64, u64), FastScanFail> {
         let (lim16, lim2) = (buf.len() - 16, buf.len() - 2);
         let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut prev_end, mut name_acc) = (0u32, 0u64, 0u64, 0u32, no0, [0u8; 16]);
         let (sec_len_bits, sec_hash_bits): (u32, u32) = if RESP { (SEC_LEN_MASK_RESP & 0xFFFF, SEC_HASH_MASK_RESP) } else { (SEC_LEN_MASK_REQ & 0xFFFF, SEC_HASH_MASK_REQ) };
@@ -218,13 +216,12 @@ compact_items! {
                     if !RESP && nl == 4 { if is_host_name_4(buf, no) { if (flags & FS_HOST) != 0 { return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc)); } (flags, host_p) = (flags | FS_HOST, (vo as u64) | ((vl as u64) << 32)); } }
                     else if nl == 10 { if is_connection_name_10(buf, no) { let b = match_conn_fast(&buf[vo..ve]); if b == 0 { return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc)); } flags |= b; } }
                     else { let Some((nf, cv)) = scan_fast_sec_other::<RESP>(buf, (no, nl, vo, ve), c[0], max_cl, flags) else { return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc)); }; if (nf & FS_CL) != (flags & FS_CL) { cl_value = cv; } flags = nf; } }
-            } else { flags |= 1 << 31; } }
+            } else if !check_long_name::<TRUSTED>(buf, no, nl, max_name) { return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc)); } }
         if is_nonzero16(name_acc) || crlf_diff != 0 { return Err((0, 0, 0, 0, 1, name_acc)); }
         Ok((flags, host_p, cl_value)) }
     #[inline(always)] fn build_resumed_framing<const RESP: bool>(cfg: &SecureConfig, flags: u32, host_p: u64, cl_value: u64) -> FramingState {
         let mut fr = FramingState::init(RESP, cfg);
-        let clean = flags & !(1 << 31);
-        fr.flags |= clean | if (clean & FS_HOST) != 0 { FS_HOST_U } else { 0 };
+        fr.flags |= flags | if (flags & FS_HOST) != 0 { FS_HOST_U } else { 0 };
         fr.cl_value = cl_value;
         fr.host_span = Span { off: host_p as u32, len: (host_p >> 32) as u32 };
         fr }
@@ -238,17 +235,15 @@ compact_items! {
             if let Some(p) = path { let (po, pl) = (p.off as usize, p.len as usize); if pl == 0 || po + pl > blen || pl > cfg.max_target || buf[po] != b'/' || !(uri::origin_target_fast(buf, po, pl) || uri::origin_target_fallback(buf, po, pl, cfg.allow_browser_target)) { return FastOutcome::Fallback; } }
         } let no0 = hs[0].name.off as usize;
         if no0 < 2 || no0 > blen || read_le_u16(buf, no0 - 2) != u16::from_le_bytes(*b"\r\n") || ((RESP || method.is_none()) && matches!(buf[0], b'\n' | b'\r')) { return FastOutcome::Fallback; }
-        let (flags, host_p, cl_value) = match scan_fast_headers_inner::<TRUSTED, RESP>(buf, hs, no0, cfg.max_content_length) {
+        let (flags, host_p, cl_value) = match scan_fast_headers_inner::<TRUSTED, RESP>(buf, hs, no0, cfg.max_name, cfg.max_content_length) {
             Ok(v) => v,
             Err((idx, fl, hp, cv, prev_crlf, prev_acc)) => {
-                if idx > 0 && prev_crlf == 0 && !is_nonzero16(prev_acc) && ((fl & (1 << 31)) == 0 || validate_long_names::<TRUSTED>(buf, &hs[..idx], cfg.max_name)) {
+                if idx > 0 && prev_crlf == 0 && !is_nonzero16(prev_acc) {
                     return FastOutcome::Resume(ResumeState { idx, fr: Some(build_resumed_framing::<RESP>(cfg, fl, hp, cv)), head_crlf_ok: true, method_ok: !RESP && method.is_some() });
                 }
                 return FastOutcome::Fallback;
             }
         };
-        let long_ok = (flags & (1 << 31)) == 0 || validate_long_names::<TRUSTED>(buf, hs, cfg.max_name);
-        if !long_ok { return FastOutcome::Fallback; }
         let last = hs[hs.len() - 1].value; let last_ve = last.off as usize + last.len as usize; let has_cl = (flags & FS_CL) != 0;
         if last_ve + 4 > blen || read_le_u32(buf, last_ve) != u32::from_le_bytes(*b"\r\n\r\n") {
             return FastOutcome::Resume(ResumeState { idx: hs.len(), fr: Some(build_resumed_framing::<RESP>(cfg, flags, host_p, cl_value)), head_crlf_ok: true, method_ok: !RESP && method.is_some() });
@@ -354,21 +349,40 @@ compact_items! {
         (b"proxy-authenticate", OBF_TRAILER), (b"authentication-info", OBF_TRAILER), (b"if-unmodified-since", OBF_TRAILER), (b"proxy-authorization", OBF_TRAILER),
         (b"proxy-authentication-info", OBF_TRAILER),
     ];
-    static FORBIDDEN_TRAILERS: [(&[u8], u8); 41] = FORBIDDEN_TRAILERS_DATA;
+    const FORBIDDEN_COUNT: usize = FORBIDDEN_TRAILERS_DATA.len();
+    const FORBIDDEN_BUF_LEN: usize = {
+        let (mut len, mut i) = (0usize, 0usize);
+        while i < FORBIDDEN_COUNT { len += FORBIDDEN_TRAILERS_DATA[i].0.len(); i += 1; }
+        len
+    };
+    struct PackedForbiddenTrailers { buf: [u8; FORBIDDEN_BUF_LEN], offsets: [u16; FORBIDDEN_COUNT], lens: [u8; FORBIDDEN_COUNT], masks: [u8; FORBIDDEN_COUNT] }
+    impl PackedForbiddenTrailers {
+        #[inline(always)] fn entry(&self, idx: usize) -> (&[u8], u8) { let off = self.offsets[idx] as usize; (&self.buf[off..off + self.lens[idx] as usize], self.masks[idx]) }
+    }
+    static FORBIDDEN_TRAILERS: PackedForbiddenTrailers = {
+        let (mut buf, mut offsets, mut lens, mut masks, mut pos, mut i) = ([0u8; FORBIDDEN_BUF_LEN], [0u16; FORBIDDEN_COUNT], [0u8; FORBIDDEN_COUNT], [0u8; FORBIDDEN_COUNT], 0usize, 0usize);
+        while i < FORBIDDEN_COUNT {
+            let (s, m) = FORBIDDEN_TRAILERS_DATA[i];
+            (offsets[i], lens[i], masks[i]) = (pos as u16, s.len() as u8, m);
+            let mut j = 0; while j < s.len() { buf[pos + j] = s[j]; j += 1; }
+            pos += s.len(); i += 1;
+        }
+        PackedForbiddenTrailers { buf, offsets, lens, masks }
+    };
     static FORBIDDEN_LEN_MASKS: ([u32; 32], [u32; 32]) = {
         let (mut f, mut l, mut i) = ([0u32; 32], [0u32; 32], 0usize);
-        while i < FORBIDDEN_TRAILERS_DATA.len() { let s = FORBIDDEN_TRAILERS_DATA[i].0; let bit = 1u32 << s.len(); (f[(s[0] & 0x1F) as usize], l[(s[s.len() - 1] & 0x1F) as usize], i) = (f[(s[0] & 0x1F) as usize] | bit, l[(s[s.len() - 1] & 0x1F) as usize] | bit, i + 1); }
+        while i < FORBIDDEN_COUNT { let s = FORBIDDEN_TRAILERS_DATA[i].0; let bit = 1u32 << s.len(); (f[(s[0] & 0x1F) as usize], l[(s[s.len() - 1] & 0x1F) as usize], i) = (f[(s[0] & 0x1F) as usize] | bit, l[(s[s.len() - 1] & 0x1F) as usize] | bit, i + 1); }
         (f, l) };
     // Compile-time zero-collision 256-slot perfect hash table indexing into `FORBIDDEN_TRAILERS`.
     static OBF_IDX: [u8; 256] = {
-        let (mut idx, mut i) = ([0xFFu8; 256], 0usize); while i < FORBIDDEN_TRAILERS_DATA.len() {
+        let (mut idx, mut i) = ([0xFFu8; 256], 0usize); while i < FORBIDDEN_COUNT {
             let (s, mut h, mut j) = (FORBIDDEN_TRAILERS_DATA[i].0, 0u8, 0usize);
             while j < s.len() { if s[j] != b'-' { h = (h ^ s[j]).wrapping_mul(131); } j += 1; }
             assert!(idx[h as usize] == 0xFF, "obfuscated forbidden trailer hash collision"); (idx[h as usize], i) = (i as u8, i + 1);
         } idx };
     #[cold] #[inline(never)] fn is_forbidden_trailer_match(name: &[u8]) -> bool {
         let mut h = 0u8; for &b in name { if b != b'-' { h = (h ^ b.to_ascii_lowercase()).wrapping_mul(131); } }
-        let idx = OBF_IDX[h as usize] as usize; idx < FORBIDDEN_TRAILERS.len() && FORBIDDEN_TRAILERS[idx].0.eq_ignore_ascii_case(name) }
+        let idx = OBF_IDX[h as usize] as usize; idx < FORBIDDEN_COUNT && FORBIDDEN_TRAILERS.entry(idx).0.eq_ignore_ascii_case(name) }
     /// Returns `true` if `name` (ASCII case-insensitively) is one of the 41 RFC 9110 §6.5.1 forbidden HTTP trailer field names, using an O(1) first/last/length bitmask prefilter.
     #[inline(always)] pub fn is_forbidden_trailer_name(name: &[u8]) -> bool {
         let len = name.len();
@@ -378,6 +392,6 @@ compact_items! {
         let (mut buf, mut len, mut h) = ([0u8; 24], 0usize, 0u8); for &b in name {
             if b == b'_' || b == b'-' { continue; } else if len >= buf.len() { return false; }
             let lo = b.to_ascii_lowercase(); (buf[len], len, h) = (lo, len + 1, (h ^ lo).wrapping_mul(131));
-        } let idx = OBF_IDX[h as usize] as usize; if len == 0 || idx >= FORBIDDEN_TRAILERS.len() { return false; }
-        let (target, mask) = FORBIDDEN_TRAILERS[idx]; (mask & kind) != 0 && target.iter().copied().filter(|&b| b != b'-').eq(buf[..len].iter().copied()) }
+        } let idx = OBF_IDX[h as usize] as usize; if len == 0 || idx >= FORBIDDEN_COUNT { return false; }
+        let (target, mask) = FORBIDDEN_TRAILERS.entry(idx); (mask & kind) != 0 && target.iter().copied().filter(|&b| b != b'-').eq(buf[..len].iter().copied()) }
 }

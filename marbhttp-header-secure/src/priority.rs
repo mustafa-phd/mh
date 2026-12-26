@@ -132,12 +132,7 @@ pub mod sfv {
         } Ok(()) }
         #[inline] fn write_param_kv<S: ByteSink + ?Sized>(k: &[u8], v: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
             out.try_push(b';')?; out.try_extend_from_slice(k)?; if v != BareItem::Boolean(true) { out.try_push(b'=')?; write_bare_item(v, out)?; } Ok(()) }
-        #[inline(always)] fn hash_key(k: &[u8], seed: u64) -> usize {
-            let mut h = seed ^ (k.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let (chunks, rem) = k.as_chunks::<8>();
-            for c in chunks { let m = ((h ^ u64::from_le_bytes(*c)) as u128).wrapping_mul((seed ^ 0xa076_1d64_78bd_642f) as u128); h = (m as u64) ^ ((m >> 64) as u64); }
-            for &b in rem { let m = ((h ^ b as u64) as u128).wrapping_mul((seed ^ 0xe703_7ed1_a0b4_28db) as u128); h = (m as u64) ^ ((m >> 64) as u64); }
-            let m = (h as u128).wrapping_mul((seed ^ 0x8ebc_6af0_9c88_c6e3) as u128); ((m as u64) ^ ((m >> 64) as u64)) as usize }
+        #[inline(always)] fn hash_key(k: &[u8], seed: u64) -> usize { crate::hash_bytes_wy::<false>(k, seed) as usize }
         #[cfg(feature = "alloc")] #[cold] #[inline(never)]
         fn write_dedup_alloc<'a, S: ByteSink + ?Sized>(init: &[ParamEntry<'a>], rest: impl Iterator<Item = Result<ParamEntry<'a>, SfvError>>, out: &mut S) -> Result<(), SfvError> {
             let (seed, mut entries) = (_swar::next_intmap_seed(), alloc::vec::Vec::with_capacity(init.len() * 2)); entries.extend_from_slice(init);
@@ -188,27 +183,18 @@ pub mod sfv {
             else if k2 == k0 { write_param_kv(k0, v2, out)?; write_param_kv(k1, v1, out) }
             else if k2 == k1 { write_param_kv(k0, v0, out)?; write_param_kv(k1, v2, out) }
             else { write_param_kv(k0, v0, out)?; write_param_kv(k1, v1, out)?; write_param_kv(k2, v2, out) } }
-        fn write_params<S: ByteSink + ?Sized>(params: &[(&[u8], BareItem<'_>)], out: &mut S) -> Result<(), SfvError> {
-            match params {
-                [] => return Ok(()),
-                &[(k0, v0)] => { ensure!(is_valid_key(k0), SfvError::InvalidKey); return write_param_kv(k0, v0, out); }
-                &[(k0, v0), (k1, v1)] => { ensure!(is_valid_key(k0) && is_valid_key(k1), SfvError::InvalidKey); return write_params_2((k0, v0), (k1, v1), out); }
-                &[(k0, v0), (k1, v1), (k2, v2)] => { ensure!(is_valid_key(k0) && is_valid_key(k1) && is_valid_key(k2), SfvError::InvalidKey); return write_params_3((k0, v0), (k1, v1), (k2, v2), out); }
-                _ => {}
-            }
-            try_dedup_params(&[], params.iter().map(|&(k, v)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, v)) }), out) }
-        fn write_parsed_params<S: ByteSink + ?Sized>(params: Params<'_>, out: &mut S) -> Result<(), SfvError> {
+        fn write_params_iter<'a, S: ByteSink + ?Sized>(mut iter: impl Iterator<Item = Result<ParamEntry<'a>, SfvError>>, out: &mut S) -> Result<(), SfvError> {
+            let Some(p0) = iter.next().transpose()? else { return Ok(()); };
+            let Some(p1) = iter.next().transpose()? else { return write_param_kv(p0.0, p0.1, out); };
+            let Some(p2) = iter.next().transpose()? else { return write_params_2(p0, p1, out); };
+            let Some(p3) = iter.next().transpose()? else { return write_params_3(p0, p1, p2, out); };
+            try_dedup_params(&[p0, p1, p2, p3], iter, out) }
+        #[inline] fn write_params<S: ByteSink + ?Sized>(params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
             if params.is_empty() { return Ok(()); }
-            let mut it = params.iter();
-            let Some((k0, v0)) = it.next() else { return Ok(()); };
-            let p0 = (k0, as_parsed_bare(v0));
-            let Some((k1, v1)) = it.next() else { return write_param_kv(p0.0, p0.1, out); };
-            let p1 = (k1, as_parsed_bare(v1));
-            let Some((k2, v2)) = it.next() else { return write_params_2(p0, p1, out); };
-            let p2 = (k2, as_parsed_bare(v2));
-            let Some((k3, v3)) = it.next() else { return write_params_3(p0, p1, p2, out); };
-            let p3 = (k3, as_parsed_bare(v3));
-            try_dedup_params(&[p0, p1, p2, p3], it.map(|(k, v)| Ok((k, as_parsed_bare(v)))), out) }
+            write_params_iter(params.iter().map(|&(k, v)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, v)) }), out) }
+        #[inline] fn write_parsed_params<S: ByteSink + ?Sized>(params: Params<'_>, out: &mut S) -> Result<(), SfvError> {
+            if params.is_empty() { return Ok(()); }
+            write_params_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), out) }
         fn write_inner_list_entries<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
             out.try_push(b'(')?; for (idx, &(bare, iparams)) in items.iter().enumerate() { if idx > 0 { out.try_push(b' ')?; } write_bare_item(bare, out)?; write_params(iparams, out)?; }
             out.try_push(b')')?; write_params(params, out) }
