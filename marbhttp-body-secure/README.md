@@ -125,11 +125,10 @@ models).
   - `SecureSseConfig`, `SecureSseDecoder`, `SecureSseEncoder` (conservative line,
     field, event, comment, and stream limits with CR/LF/NUL injection rejection).
 - **Secure outbound encoders, `std::io` adapters, & bounded `alloc` collection**:
-  - `SecureBodyEncoder` (`BodyEncoder`), `SecureChunkedEncoder` (`ChunkedEncoder`),
-    `SecureEncodePolicy`, and O(1) `TrailerAllowlist` (`parse_trailer_header`,
-    `SecureAllowlistConfig`, `validate_trailers_with_allowlist`).
-  - `std`-gated `SecureBodyReader` / `SecureBodyWriter` (aliases of
-    `BodyReader<R, SecureBodyConfig, BUF>` / `BodyWriter<W, SecureEncodePolicy>`).
+  - Compact encoders (recommended for default/hot-path usage, `<= 96B` chunked / `<= 104B` body / `<= 192B` resumable trailers): construct directly from `SecureBodyConfig` (`chunked_encoder`, `body_encoder`, `for_response`, `for_request`, `resumable_trailers`, and `std` `body_writer`) or with a borrowed O(1) `TrailerAllowlist` via `SecureAllowlistEncodePolicy` (`CompactSecureChunkedEncoder`, `CompactSecureBodyEncoder`, `CompactSecureBodyWriter`).
+  - Owned-allowlist compatibility encoders: `SecureBodyEncoder` (`BodyEncoder`), `SecureChunkedEncoder` (`ChunkedEncoder`), `SecureEncodePolicy`, and `std`-gated `SecureBodyWriter` (`BodyWriter<W, SecureEncodePolicy>`).
+  - Inbound O(1) `TrailerAllowlist` (`parse_trailer_header`, `SecureAllowlistConfig`, `validate_trailers_with_allowlist`).
+  - `std`-gated `SecureBodyReader` (`BodyReader<R, SecureBodyConfig, BUF>`).
   - `alloc`-gated `CollectedBody`, `collect_secure_body_bounded`, and `SecureSseEventDecoder`.
 
 ## Defaults (`SecureBodyConfig`)
