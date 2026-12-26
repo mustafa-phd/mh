@@ -262,3 +262,235 @@ mod sse_form_and_hash_guards {
         assert_eq!(n, 14);
     }
 }
+
+#[path = "common/test_sink.rs"]
+mod test_sink;
+
+mod sse_form_relocated_and_api_coverage {
+    use super::test_sink::TestSink;
+    use marbhttp_body::form::{FormConfig, FormDecoder, FormEncoder, FormError, FormIter, FormStep};
+    use marbhttp_body::sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseEvent, SseStep};
+    use marbhttp_body::SliceSink;
+
+    #[test]
+    fn sse_incremental_cursor_split_and_long_unknown_field() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"data: ");
+        wire.extend(core::iter::repeat_n(b'a', 4096));
+        wire.extend_from_slice(b"\r\n");
+        wire.extend(core::iter::repeat_n(b'z', 4096));
+        wire.extend_from_slice(b"\nretry: 1500\n\n");
+
+        let cfg = SseConfig::new().with_max_line_bytes(8192).with_max_event_bytes(16384);
+        for chunk in [1usize, 16, 64, wire.len()] {
+            let mut dec = SseDecoder::new(cfg);
+            let (mut cur, mut avail, mut got_data, mut got_retry, mut dispatched) = (0usize, chunk.min(wire.len()), Vec::new(), None, false);
+            loop {
+                match dec.step(&wire[cur..avail]).unwrap() {
+                    SseStep::Data { data, consumed } => {
+                        got_data.extend_from_slice(data);
+                        cur += consumed;
+                    }
+                    SseStep::Retry { millis, consumed } => {
+                        got_retry = Some(millis);
+                        cur += consumed;
+                    }
+                    SseStep::Dispatch { consumed } => {
+                        dispatched = true;
+                        cur += consumed;
+                    }
+                    SseStep::Incomplete { consumed } => {
+                        cur += consumed;
+                        if avail >= wire.len() {
+                            break;
+                        }
+                        avail = (avail + chunk).min(wire.len());
+                    }
+                    SseStep::EventType { consumed, .. } | SseStep::Id { consumed, .. } | SseStep::Comment { consumed, .. } => {
+                        cur += consumed;
+                    }
+                }
+                avail = avail.max(cur);
+            }
+            assert_eq!(got_data.len(), 4096);
+            assert_eq!(got_retry, Some(1500));
+            assert!(dispatched);
+            dec.finish_eof().unwrap();
+        }
+
+        let mut dec = SseDecoder::new(SseConfig::new().with_max_line_bytes(10));
+        assert_eq!(dec.step(b"data: 1234"), Ok(SseStep::Incomplete { consumed: 0 }));
+        assert_eq!(dec.step(b"data: 12345"), Err(SseError::LineTooLong));
+    }
+
+    #[test]
+    fn form_encoder_single_pass_and_sse_encoder_retry_and_data() {
+        let mut enc = FormEncoder::new();
+        let mut out = TestSink::default();
+        enc.field(b"simple_key", b"plain_val-1.2*3", &mut out).unwrap();
+        enc.field(b"hello world", b"a+b=c&d\xC3\xA9", &mut out).unwrap();
+        let out = out.0;
+        assert_eq!(out, b"simple_key=plain_val-1.2*3&hello+world=a%2Bb%3Dc%26d%C3%A9");
+
+        let mut dec = FormDecoder::new(FormConfig::new());
+        let (mut cur, mut pairs, mut k, mut v) = (0usize, Vec::new(), Vec::new(), Vec::new());
+        loop {
+            match dec.step(&out[cur..]).unwrap() {
+                FormStep::Name { data, consumed } => {
+                    k.extend_from_slice(data);
+                    cur += consumed;
+                }
+                FormStep::Value { data, consumed } => {
+                    v.extend_from_slice(data);
+                    cur += consumed;
+                }
+                FormStep::FieldEnd { consumed } => {
+                    pairs.push((core::mem::take(&mut k), core::mem::take(&mut v)));
+                    cur += consumed;
+                }
+                FormStep::End { .. } | FormStep::Incomplete { .. } => break,
+            }
+        }
+        if let FormStep::FieldEnd { .. } = dec.finish().unwrap() {
+            pairs.push((core::mem::take(&mut k), core::mem::take(&mut v)));
+        }
+        assert_eq!(pairs, vec![(b"simple_key".to_vec(), b"plain_val-1.2*3".to_vec()), (b"hello world".to_vec(), b"a+b=c&d\xC3\xA9".to_vec())]);
+        assert_eq!(dec.field_count(), 2);
+        assert_eq!(dec.total_bytes(), out.len() as u64);
+
+        let mut tiny = [0u8; 4];
+        let mut sink = SliceSink::new(&mut tiny);
+        assert_eq!(enc.field(b"k", b"12345", &mut sink), Err(FormError::SinkOverflow));
+        assert_eq!(sink.as_slice(), b"");
+
+        let mut se = SseEncoder::new();
+        let mut sout = TestSink::default();
+        se.retry(4200, &mut sout).unwrap();
+        se.data(b"line1\r\nline2\rline3\n", &mut sout).unwrap();
+        se.end_event(&mut sout).unwrap();
+        assert_eq!(sout.0, b"retry: 4200\ndata: line1\ndata: line2\ndata: line3\ndata:\n\n");
+    }
+
+    #[test]
+    fn form_iter_single_pass_and_encoder_roundtrip_lengths() {
+        type Pair<'a> = (&'a [u8], &'a [u8]);
+        let cases: &[(&[u8], &[Pair<'_>])] = &[
+            (b"", &[]),
+            (b"&&&", &[]),
+            (b"&&a=1&&b&&=val&&c=x=y&", &[(b"a", b"1"), (b"b", b""), (b"", b"val"), (b"c", b"x=y")]),
+            (
+                b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&key_only_longer_than_thirty_two_bytes_xyz",
+                &[(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), (b"key_only_longer_than_thirty_two_bytes_xyz", b"")],
+            ),
+        ];
+        for &(raw, expected) in cases {
+            let got: Vec<_> = FormIter::new(raw).collect();
+            assert_eq!(got.as_slice(), expected);
+        }
+
+        let mut enc = FormEncoder::new();
+        let mut buf = [0u8; 512];
+        let mut sink = SliceSink::new(&mut buf);
+        let expected_pairs: &[(&[u8], &[u8])] =
+            &[(b"k", b"v"), (b"short_key", b"a b+c&d=e"), (b"medium_key_16_bb", b"0123456789abcdef value!"), (b"long_key_over_32_bytes_pure_safe_chars", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b")];
+        for &(k, v) in expected_pairs {
+            enc.field(k, v, &mut sink).unwrap();
+        }
+        let encoded = sink.as_slice();
+        let mut dec = FormDecoder::new(FormConfig::new());
+        let (mut pos, mut pairs, mut ck, mut cv) = (0usize, Vec::new(), Vec::new(), Vec::new());
+        while pos < encoded.len() {
+            match dec.step(&encoded[pos..]).unwrap() {
+                FormStep::Name { data, consumed } => {
+                    ck.extend_from_slice(data);
+                    pos += consumed;
+                }
+                FormStep::Value { data, consumed } => {
+                    cv.extend_from_slice(data);
+                    pos += consumed;
+                }
+                FormStep::FieldEnd { consumed } => {
+                    pairs.push((core::mem::take(&mut ck), core::mem::take(&mut cv)));
+                    pos += consumed;
+                }
+                FormStep::Incomplete { consumed } | FormStep::End { consumed } => {
+                    assert_eq!(pos + consumed, encoded.len());
+                    break;
+                }
+            }
+        }
+        loop {
+            match dec.finish().unwrap() {
+                FormStep::FieldEnd { .. } => pairs.push((core::mem::take(&mut ck), core::mem::take(&mut cv))),
+                FormStep::End { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(pairs.len(), expected_pairs.len());
+        for (got, &(ek, ev)) in pairs.iter().zip(expected_pairs) {
+            assert_eq!((got.0.as_slice(), got.1.as_slice()), (ek, ev));
+        }
+    }
+
+    #[test]
+    fn sse_enforces_all_limits_and_accessors() {
+        let mut dec = SseDecoder::new(SseConfig::new().with_max_line_bytes(16));
+        assert_eq!(dec.step(&[b'a'; 32]), Err(SseError::LineTooLong));
+
+        let mut dec2 = SseDecoder::new(SseConfig::new().with_max_line_bytes(16));
+        assert_eq!(dec2.step(&[b'a'; 10]), Ok(SseStep::Incomplete { consumed: 0 }));
+        assert_eq!(dec2.step(&[b'a'; 17]), Err(SseError::LineTooLong));
+
+        let mut dec3 = SseDecoder::new(SseConfig::new().with_max_stream_bytes(20));
+        assert_eq!(dec3.step(b"data: 123456\n"), Ok(SseStep::Data { data: b"123456", consumed: 13 }));
+        assert_eq!((dec3.total_bytes(), dec3.event_fields(), dec3.event_bytes()), (13, 1, 12));
+        assert_eq!(dec3.step(b"data: 789012"), Err(SseError::StreamTooLarge));
+
+        let mut dec4 = SseDecoder::new(SseConfig::new().with_max_comment_bytes(8));
+        assert_eq!(dec4.step(b":123456789"), Err(SseError::CommentTooLarge));
+
+        let mut dec5 = SseDecoder::new(SseConfig::new().with_max_event_bytes(20));
+        assert_eq!(dec5.step(b"data: 12345678\n"), Ok(SseStep::Data { data: b"12345678", consumed: 15 }));
+        assert_eq!(dec5.step(b"data: 90123"), Err(SseError::EventTooLarge));
+
+        // SseEvent::with_comment
+        let ev = SseEvent::new(b"hello").with_comment(b"ping").with_event(b"msg").with_id(b"1").with_retry(250);
+        let mut enc = SseEncoder::new();
+        let mut out = TestSink::default();
+        enc.encode_event(&ev, &mut out).unwrap();
+        assert_eq!(out.0, b": ping\nevent: msg\nid: 1\nretry: 250\ndata: hello\n\n");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn sse_event_decoder_from_decoder_with_last_event_id_accessors_and_as_event() {
+        use marbhttp_body::sse::{SseEventDecoder, SseEventStep};
+
+        let raw_dec = SseDecoder::new(SseConfig::new());
+        let mut dec = SseEventDecoder::from_decoder(raw_dec).with_last_event_id(b"seed-42").unwrap();
+        assert_eq!(dec.last_event_id(), b"seed-42");
+        assert_eq!(dec.total_bytes(), 0);
+        assert_eq!(dec.decoder_mut().total_bytes(), 0);
+
+        assert_eq!(SseEventDecoder::new(SseConfig::new()).with_last_event_id(b"bad\nid").unwrap_err(), SseError::InvalidField);
+
+        let SseEventStep::Event { event, consumed } = dec.step(b"event: tick\nretry: 750\ndata: payload\n\n").unwrap() else {
+            panic!("expected event");
+        };
+        assert_eq!(consumed, 38);
+        assert_eq!(dec.total_bytes(), 38);
+        assert_eq!(dec.decoder_mut().total_bytes(), 38);
+        assert_eq!(event.last_event_id, b"seed-42");
+
+        // OwnedSseEvent::as_event round-trips through SseEncoder::encode_event
+        let borrowed = event.as_event();
+        assert_eq!(borrowed.event, Some(b"tick".as_slice()));
+        assert_eq!(borrowed.data, b"payload");
+        assert_eq!(borrowed.id, Some(b"seed-42".as_slice()));
+        assert_eq!(borrowed.retry, Some(750));
+        let mut enc = SseEncoder::new();
+        let mut out = TestSink::default();
+        enc.encode_event(&borrowed, &mut out).unwrap();
+        assert_eq!(out.0, b"event: tick\nid: seed-42\nretry: 750\ndata: payload\n\n");
+    }
+}
