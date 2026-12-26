@@ -8,107 +8,425 @@
 //! ```
 use crate::{eq_ascii_ci_fast, impl_default, Header, Span};
 
-macro_rules! define_known_headers { ($($v:ident => $name:literal),* $(,)?) => {
-    #[doc = "Standard RFC 9110 HTTP request and response header names for O(1) indexed lookup via [`HeaderIndex`]."] #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum KnownHeader { $(#[doc = concat!("The `", $name, "` header.")] $v,)* }
-    const RAW_KNOWN_NAMES: [&str; KnownHeader::COUNT] = [$($name,)*];
-    const KNOWN_PACKED_LEN: usize = { let (mut t, mut i) = (0usize, 0usize); while i < KnownHeader::COUNT { (t, i) = (t + RAW_KNOWN_NAMES[i].len(), i + 1); } t };
-    impl KnownHeader {
-        #[doc = "Total number of [`KnownHeader`] variants (`70`)."] pub const COUNT: usize = [$(Self::$v,)*].len();
-        #[doc = "All [`KnownHeader`] variants in discriminant order."] pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
-        #[doc = "Returns the canonical lowercase HTTP header name as a byte slice."] #[inline(always)] pub const fn as_bytes(self) -> &'static [u8] { let id = self as usize; let (s, e) = (KNOWN_TABLE.offsets[id] as usize, if id + 1 < Self::COUNT { KNOWN_TABLE.offsets[id + 1] as usize } else { KNOWN_PACKED_LEN }); KNOWN_TABLE.buf.split_at(e).0.split_at(s).1 }
-        #[doc = "Returns the canonical lowercase HTTP header name as a `&'static str`."] #[inline(always)] pub const fn as_str(self) -> &'static str { match core::str::from_utf8(self.as_bytes()) { Ok(s) => s, Err(_) => "" } }
-        #[doc = "Returns the compact `0..70` table index for this header."] #[inline(always)] pub const fn index(self) -> usize { self as usize }
-        #[doc = "Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1."] #[inline(always)] pub const fn is_forbidden_trailer(self) -> bool { crate::validate::is_forbidden_trailer_known(self) } }
-    impl core::fmt::Display for KnownHeader { #[inline] fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) } }
-    impl AsRef<str> for KnownHeader { #[inline(always)] fn as_ref(&self) -> &str { self.as_str() } }
-    impl AsRef<[u8]> for KnownHeader { #[inline(always)] fn as_ref(&self) -> &[u8] { self.as_bytes() } } }; }
+macro_rules! define_known_headers {
+    ($($v:ident => $name:literal),* $(,)?) => {
+        /// Standard RFC 9110 HTTP request and response header names for O(1) indexed lookup via [`HeaderIndex`].
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum KnownHeader {
+            $(#[doc = concat!("The `", $name, "` header.")] $v,)*
+        }
+        const RAW_KNOWN_NAMES: [&str; KnownHeader::COUNT] = [$($name,)*];
+        const KNOWN_PACKED_LEN: usize = {
+            let (mut t, mut i) = (0usize, 0usize);
+            while i < KnownHeader::COUNT {
+                t += RAW_KNOWN_NAMES[i].len();
+                i += 1;
+            }
+            t
+        };
+        impl KnownHeader {
+            /// Total number of [`KnownHeader`] variants (`70`).
+            pub const COUNT: usize = [$(Self::$v,)*].len();
+            /// All [`KnownHeader`] variants in discriminant order.
+            pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
+            /// Returns the canonical lowercase HTTP header name as a byte slice.
+            #[inline(always)]
+            pub const fn as_bytes(self) -> &'static [u8] {
+                let id = self as usize;
+                let s = KNOWN_TABLE.offsets[id] as usize;
+                let e = if id + 1 < Self::COUNT {
+                    KNOWN_TABLE.offsets[id + 1] as usize
+                } else {
+                    KNOWN_PACKED_LEN
+                };
+                KNOWN_TABLE.buf.split_at(e).0.split_at(s).1
+            }
+            /// Returns the canonical lowercase HTTP header name as a `&'static str`.
+            #[inline(always)]
+            pub const fn as_str(self) -> &'static str {
+                match core::str::from_utf8(self.as_bytes()) {
+                    Ok(s) => s,
+                    Err(_) => "",
+                }
+            }
+            /// Returns the compact `0..70` table index for this header.
+            #[inline(always)]
+            pub const fn index(self) -> usize {
+                self as usize
+            }
+            /// Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1.
+            #[inline(always)]
+            pub const fn is_forbidden_trailer(self) -> bool {
+                crate::validate::is_forbidden_trailer_known(self)
+            }
+        }
+        impl core::fmt::Display for KnownHeader {
+            #[inline]
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+        impl AsRef<str> for KnownHeader {
+            #[inline(always)]
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+        impl AsRef<[u8]> for KnownHeader {
+            #[inline(always)]
+            fn as_ref(&self) -> &[u8] {
+                self.as_bytes()
+            }
+        }
+    };
+}
 define_known_headers! {
-    Host => "host", Connection => "connection", ContentLength => "content-length", TransferEncoding => "transfer-encoding",
-    Upgrade => "upgrade", Expect => "expect", Http2Settings => "http2-settings", Accept => "accept",
-    AcceptCharset => "accept-charset", AcceptEncoding => "accept-encoding", AcceptLanguage => "accept-language", AcceptRanges => "accept-ranges",
-    AccessControlAllowCredentials => "access-control-allow-credentials", AccessControlAllowHeaders => "access-control-allow-headers",
-    AccessControlAllowMethods => "access-control-allow-methods", AccessControlAllowOrigin => "access-control-allow-origin",
-    AccessControlExposeHeaders => "access-control-expose-headers", AccessControlMaxAge => "access-control-max-age",
-    AccessControlRequestHeaders => "access-control-request-headers", AccessControlRequestMethod => "access-control-request-method",
-    Age => "age", Allow => "allow", AltSvc => "alt-svc", Authorization => "authorization",
-    CacheControl => "cache-control", ContentDisposition => "content-disposition", ContentEncoding => "content-encoding",
-    ContentLanguage => "content-language", ContentLocation => "content-location", ContentRange => "content-range",
-    ContentType => "content-type", Cookie => "cookie", Date => "date", ETag => "etag", Expires => "expires",
-    Forwarded => "forwarded", From => "from", IfMatch => "if-match", IfModifiedSince => "if-modified-since",
-    IfNoneMatch => "if-none-match", IfRange => "if-range", IfUnmodifiedSince => "if-unmodified-since",
-    LastModified => "last-modified", Link => "link", Location => "location", MaxForwards => "max-forwards",
-    Origin => "origin", Pragma => "pragma", ProxyAuthenticate => "proxy-authenticate", ProxyAuthorization => "proxy-authorization",
-    Range => "range", Referer => "referer", RetryAfter => "retry-after", Server => "server", SetCookie => "set-cookie",
-    StrictTransportSecurity => "strict-transport-security", Te => "te", Trailer => "trailer", UserAgent => "user-agent",
-    Vary => "vary", Via => "via", WwwAuthenticate => "www-authenticate", XForwardedFor => "x-forwarded-for", XForwardedHost => "x-forwarded-host", XForwardedProto => "x-forwarded-proto",
-    SecWebSocketKey => "sec-websocket-key", SecWebSocketAccept => "sec-websocket-accept", SecWebSocketVersion => "sec-websocket-version", SecWebSocketProtocol => "sec-websocket-protocol", SecWebSocketExtensions => "sec-websocket-extensions",
+    Host => "host",
+    Connection => "connection",
+    ContentLength => "content-length",
+    TransferEncoding => "transfer-encoding",
+    Upgrade => "upgrade",
+    Expect => "expect",
+    Http2Settings => "http2-settings",
+    Accept => "accept",
+    AcceptCharset => "accept-charset",
+    AcceptEncoding => "accept-encoding",
+    AcceptLanguage => "accept-language",
+    AcceptRanges => "accept-ranges",
+    AccessControlAllowCredentials => "access-control-allow-credentials",
+    AccessControlAllowHeaders => "access-control-allow-headers",
+    AccessControlAllowMethods => "access-control-allow-methods",
+    AccessControlAllowOrigin => "access-control-allow-origin",
+    AccessControlExposeHeaders => "access-control-expose-headers",
+    AccessControlMaxAge => "access-control-max-age",
+    AccessControlRequestHeaders => "access-control-request-headers",
+    AccessControlRequestMethod => "access-control-request-method",
+    Age => "age",
+    Allow => "allow",
+    AltSvc => "alt-svc",
+    Authorization => "authorization",
+    CacheControl => "cache-control",
+    ContentDisposition => "content-disposition",
+    ContentEncoding => "content-encoding",
+    ContentLanguage => "content-language",
+    ContentLocation => "content-location",
+    ContentRange => "content-range",
+    ContentType => "content-type",
+    Cookie => "cookie",
+    Date => "date",
+    ETag => "etag",
+    Expires => "expires",
+    Forwarded => "forwarded",
+    From => "from",
+    IfMatch => "if-match",
+    IfModifiedSince => "if-modified-since",
+    IfNoneMatch => "if-none-match",
+    IfRange => "if-range",
+    IfUnmodifiedSince => "if-unmodified-since",
+    LastModified => "last-modified",
+    Link => "link",
+    Location => "location",
+    MaxForwards => "max-forwards",
+    Origin => "origin",
+    Pragma => "pragma",
+    ProxyAuthenticate => "proxy-authenticate",
+    ProxyAuthorization => "proxy-authorization",
+    Range => "range",
+    Referer => "referer",
+    RetryAfter => "retry-after",
+    Server => "server",
+    SetCookie => "set-cookie",
+    StrictTransportSecurity => "strict-transport-security",
+    Te => "te",
+    Trailer => "trailer",
+    UserAgent => "user-agent",
+    Vary => "vary",
+    Via => "via",
+    WwwAuthenticate => "www-authenticate",
+    XForwardedFor => "x-forwarded-for",
+    XForwardedHost => "x-forwarded-host",
+    XForwardedProto => "x-forwarded-proto",
+    SecWebSocketKey => "sec-websocket-key",
+    SecWebSocketAccept => "sec-websocket-accept",
+    SecWebSocketVersion => "sec-websocket-version",
+    SecWebSocketProtocol => "sec-websocket-protocol",
+    SecWebSocketExtensions => "sec-websocket-extensions",
 }
 
-compact_items! {
-    const INDEX_EMPTY: u8 = 0xFF; const INDEX_OVERFLOW: u8 = 0xFE; const PHF_EMPTY: u16 = 0xFFFF; const PHF_MUL: u32 = 0x9e37_9679;
-    #[doc = "Stack-allocated, `Copy`, allocation-free O(1) index for standard [`KnownHeader`] values."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct HeaderIndex { multi_lo: u64, slots: [u8; KnownHeader::COUNT], multi_hi: u8 }
-    const _: () = { assert!(KnownHeader::COUNT <= 72 && core::mem::size_of::<HeaderIndex>() == 80); };
-    impl_default!(HeaderIndex => Self::empty());
-    #[doc = "Zero-allocation iterator yielding all header value slices matching a [`KnownHeader`] via [`HeaderIndex`]."] #[derive(Clone, Debug)] pub struct IndexedHeaderValuesIter<'a> { buf: &'a [u8], headers: &'a [Header], pos: usize, target: &'static [u8], scan_rest: bool, first_direct: bool }
-    #[inline(always)] const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize { (((len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24)).wrapping_mul(PHF_MUL) >> 24) as usize }
-    struct KnownTable { phf: [u16; 256], offsets: [u16; KnownHeader::COUNT], buf: [u8; KNOWN_PACKED_LEN] }
-    const KNOWN_TABLE: &KnownTable = &{
-        let (mut phf, mut offsets, mut buf, mut off, mut id) = ([PHF_EMPTY; 256], [0u16; KnownHeader::COUNT], [0u8; KNOWN_PACKED_LEN], 0usize, 0usize);
-        while id < KnownHeader::COUNT {
-            let b = RAW_KNOWN_NAMES[id].as_bytes(); let len = b.len(); assert!(len >= 2 && len <= 32);
-            let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]); assert!(phf[slot] == PHF_EMPTY); phf[slot] = (id as u16) | ((len as u16) << 8);
-            offsets[id] = off as u16; let mut j = 0; while j < len { (buf[off + j], j) = (b[j], j + 1); } (off, id) = (off + len, id + 1);
-        } assert!(off == KNOWN_PACKED_LEN); KnownTable { phf, offsets, buf } };
-    #[inline(always)] fn eq_known_lower8(a: &[u8], b: &[u8], off: usize) -> bool {
-        let (Some(&ac), Some(&bc)) = (a.get(off..).and_then(<[u8]>::first_chunk::<8>), b.get(off..).and_then(<[u8]>::first_chunk::<8>)) else { return false };
-        let bw = u64::from_ne_bytes(bc); (u64::from_ne_bytes(ac) | ((bw & 0x4040_4040_4040_4040) >> 1)) == bw }
-    #[inline(always)] fn eq_known_lower4(a: &[u8], b: &[u8], off: usize) -> bool {
-        let (Some(&ac), Some(&bc)) = (a.get(off..).and_then(<[u8]>::first_chunk::<4>), b.get(off..).and_then(<[u8]>::first_chunk::<4>)) else { return false };
-        let bw = u32::from_ne_bytes(bc); (u32::from_ne_bytes(ac) | ((bw & 0x4040_4040) >> 1)) == bw }
-    #[inline(always)] fn eq_known_lower_row(a: &[u8], row: &[u8], len: usize) -> bool {
-        if len >= 8 { if len <= 16 { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, len - 8) } else if len <= 24 { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, 8) & eq_known_lower8(a, row, len - 8) } else { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, 8) & eq_known_lower8(a, row, 16) & eq_known_lower8(a, row, len - 8) } }
-        else if len >= 4 { eq_known_lower4(a, row, 0) & eq_known_lower4(a, row, len - 4) } else { ((a[0] | 0x20) == row[0]) & ((a[1] | 0x20) == row[1]) & ((a[len - 1] | 0x20) == row[len - 1]) } }
-    #[doc = "Classifies an HTTP header name into a [`KnownHeader`] in O(1) time (ASCII case-insensitive)."] #[inline(always)] pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
-        let len = name.len(); if !(2..=32).contains(&len) { return None; } let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
-        let entry = KNOWN_TABLE.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
-        if (entry >> 8) as usize != len { return None; } let id = (entry & 0xFF) as usize; let off = KNOWN_TABLE.offsets[id] as usize;
-        eq_known_lower_row(name, &KNOWN_TABLE.buf[off..off + len], len).then_some(KnownHeader::ALL[id]) }
-    pub(crate) const HOP_BY_HOP_KNOWN_MASK: u64 = {
-        let headers = [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te];
-        let (mut m, mut i) = (0u64, 0usize); while i < headers.len() { assert!(headers[i].index() < 64); (m, i) = (m | (1u64 << headers[i].index()), i + 1); } m };
-    #[doc = "Returns `true` if `header` is one of the standard RFC 9110 §7.6.1 hop-by-hop [`KnownHeader`] variants."] #[inline(always)] pub const fn is_hop_by_hop_known(header: KnownHeader) -> bool { let k = header as u8; k < 64 && ((HOP_BY_HOP_KNOWN_MASK >> k) & 1) != 0 }
-    #[doc = "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Keep-Alive` and `Proxy-Connection`), ASCII case-insensitively."] #[inline] pub fn is_hop_by_hop_header(name: &[u8]) -> bool { match classify_known_header(name) { Some(kh) => is_hop_by_hop_known(kh), None => eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection") } }
-    #[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping."] #[inline] pub fn is_protected_forwarding_header(name: &[u8]) -> bool { classify_known_header(name).is_some_and(|kh| matches!(kh, KnownHeader::Forwarded | KnownHeader::XForwardedFor | KnownHeader::XForwardedHost | KnownHeader::XForwardedProto)) }
-    #[inline(always)] pub(crate) const fn is_protected_connection_target_known(header: KnownHeader) -> bool { matches!(header, KnownHeader::Host | KnownHeader::ContentLength | KnownHeader::Authorization | KnownHeader::Forwarded | KnownHeader::XForwardedFor | KnownHeader::XForwardedHost | KnownHeader::XForwardedProto) }
-    #[doc = "Returns `true` if `name` is a protected framing, authentication, or forwarding header (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`) that `Connection` tokens must not strip."] #[inline] pub fn is_protected_connection_target(name: &[u8]) -> bool { classify_known_header(name).is_some_and(is_protected_connection_target_known) }
-    #[inline(always)] fn header_matches_target<'a>(h: &Header, buf: &'a [u8], target: &[u8]) -> Option<&'a [u8]> { (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| eq_ascii_ci_fast(n, target))).then(|| h.value.get(buf)).flatten() }
-    impl HeaderIndex {
-        #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."] #[inline] pub const fn empty() -> Self { Self { multi_lo: 0, slots: [INDEX_EMPTY; KnownHeader::COUNT], multi_hi: 0 } }
-        #[doc = "Records a [`KnownHeader`] occurrence at slot `slot_idx`."] #[doc(hidden)] #[inline(always)] pub fn record_slot(&mut self, header: KnownHeader, slot_idx: usize) {
-            let k = header.index(); if self.slots[k] == INDEX_EMPTY { self.slots[k] = if slot_idx < INDEX_OVERFLOW as usize { slot_idx as u8 } else { INDEX_OVERFLOW }; } else if k < 64 { self.multi_lo |= 1u64 << k; } else { self.multi_hi |= 1u8 << (k - 64); } }
-        #[doc = "Builds a [`HeaderIndex`] in a single O(N) pass over parsed [`Header`] spans referencing `buf`."] #[inline] pub fn from_headers(buf: &[u8], headers: &[Header]) -> Self {
-            let mut idx = Self::empty(); for (i, h) in headers.iter().enumerate() { if let Some(name) = h.name.get(buf).filter(|_| h.value.get(buf).is_some()) && let Some(kh) = classify_known_header(name) { idx.record_slot(kh, i); } } idx }
-        #[doc = "Returns `true` in O(1) if `header` was observed at least once."] #[inline(always)] pub const fn contains(&self, header: KnownHeader) -> bool { self.slots[header as usize] != INDEX_EMPTY }
-        #[doc = "Returns `true` in O(1) if `header` was observed two or more times."] #[inline(always)] pub const fn has_multiple(&self, header: KnownHeader) -> bool { let k = header as u8; if k < 64 { (self.multi_lo & (1u64 << k)) != 0 } else { (self.multi_hi & (1u8 << (k - 64))) != 0 } }
-        #[doc = "Returns the first value [`Span`] for `header` in O(1) (or scanning from slot 254 on overflow)."] #[inline] pub fn get_span(&self, header: KnownHeader, buf: &[u8], headers: &[Header]) -> Option<Span> {
-            let slot = self.slots[header.index()]; if slot == INDEX_EMPTY { None } else if slot < INDEX_OVERFLOW { let h = headers.get(slot as usize)?; h.value.get(buf).map(|_| h.value) } else { let t = header.as_bytes(); headers.get(INDEX_OVERFLOW as usize..)?.iter().find_map(|h| header_matches_target(h, buf, t).map(|_| h.value)) } }
-        #[doc = "Returns the first value byte slice for `header` in O(1) (or scanning from slot 254 on overflow)."] #[inline] pub fn get<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &[Header]) -> Option<&'a [u8]> { self.get_span(header, buf, headers).and_then(|s| s.get(buf)) }
-        #[doc = "Returns a zero-allocation iterator over all value byte slices matching `header`."] #[inline] pub fn get_all<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &'a [Header]) -> IndexedHeaderValuesIter<'a> {
-            let (slot, target) = (self.slots[header.index()], header.as_bytes());
-            let (pos, scan_rest, first_direct) = if slot == INDEX_EMPTY { (headers.len(), false, false) } else if slot < INDEX_OVERFLOW { (slot as usize, self.has_multiple(header), true) } else { ((INDEX_OVERFLOW as usize).min(headers.len()), true, false) };
-            IndexedHeaderValuesIter { buf, headers, pos, target, scan_rest, first_direct } }
-        #[inline(always)] fn iter_for_name<'a>(&self, name: crate::TypedHeaderName, buf: &'a [u8], headers: &'a [Header]) -> IndexedHeaderValuesIter<'a> { match name { crate::TypedHeaderName::Known(kh) => self.get_all(kh, buf, headers), crate::TypedHeaderName::Custom(target) => IndexedHeaderValuesIter { buf, headers, pos: 0, target, scan_rest: true, first_direct: false } } }
-        #[doc = "Looks up and decodes the first [`crate::TypedHeader`] occurrence from `headers` referencing `buf`."] #[inline] pub fn typed_get<'a, H: crate::TypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Option<Result<H, H::DecodeError>> {
-            Some(H::decode(match H::NAME { crate::TypedHeaderName::Known(kh) => self.get(kh, buf, headers)?, crate::TypedHeaderName::Custom(target) => headers.iter().find_map(|h| header_matches_target(h, buf, target))? })) }
-        #[doc = "Looks up and decodes the first [`crate::TypedHeader`] occurrence, returning `Ok(None)` if absent."] #[inline] pub fn typed_try_get<'a, H: crate::TypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Result<Option<H>, H::DecodeError> { self.typed_get(buf, headers).transpose() }
-        #[doc = "Returns a zero-allocation iterator decoding all [`crate::TypedHeader`] occurrences in `headers` referencing `buf`."] #[inline] pub fn typed_get_all<'a, H: crate::TypedHeader<'a> + 'a>(&self, buf: &'a [u8], headers: &'a [Header]) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a { self.iter_for_name(H::NAME, buf, headers).map(H::decode) }
-        #[doc = "Decodes and combines all occurrences of [`crate::CombinableTypedHeader`] `H` in wire order."] #[inline] pub fn typed_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Option<Result<H, H::DecodeError>> { crate::decode_combined(self.iter_for_name(H::NAME, buf, headers)) }
-        #[doc = "Decodes and combines all occurrences of [`crate::CombinableTypedHeader`] `H`, returning `Ok(None)` if absent."] #[inline] pub fn typed_try_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Result<Option<H>, H::DecodeError> { self.typed_get_combined(buf, headers).transpose() } }
-    impl<'a> Iterator for IndexedHeaderValuesIter<'a> {
-        type Item = &'a [u8];
-        #[inline] fn next(&mut self) -> Option<Self::Item> {
-            if self.first_direct { self.first_direct = false; let val = self.headers.get(self.pos).and_then(|h| h.value.get(self.buf)); self.pos = if self.scan_rest { self.pos + 1 } else { self.headers.len() }; if val.is_some() { return val; } }
-            while self.pos < self.headers.len() { let h = &self.headers[self.pos]; self.pos += 1; if let Some(v) = header_matches_target(h, self.buf, self.target) { return Some(v); } } None } }
-    impl core::iter::FusedIterator for IndexedHeaderValuesIter<'_> {}
+const INDEX_EMPTY: u8 = 0xFF;
+const INDEX_OVERFLOW: u8 = 0xFE;
+const PHF_EMPTY: u16 = 0xFFFF;
+const PHF_MUL: u32 = 0x9e37_9679;
+#[doc = "Stack-allocated, `Copy`, allocation-free O(1) index for standard [`KnownHeader`] values."]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeaderIndex {
+    multi_lo: u64,
+    slots: [u8; KnownHeader::COUNT],
+    multi_hi: u8,
 }
+const _: () = {
+    assert!(KnownHeader::COUNT <= 72 && core::mem::size_of::<HeaderIndex>() == 80);
+};
+impl_default!(HeaderIndex => Self::empty());
+#[doc = "Zero-allocation iterator yielding all header value slices matching a [`KnownHeader`] via [`HeaderIndex`]."]
+#[derive(Clone, Debug)]
+pub struct IndexedHeaderValuesIter<'a> {
+    buf: &'a [u8],
+    headers: &'a [Header],
+    pos: usize,
+    target: &'static [u8],
+    scan_rest: bool,
+    first_direct: bool,
+}
+#[inline(always)]
+const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
+    (((len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24)).wrapping_mul(PHF_MUL) >> 24) as usize
+}
+struct KnownTable {
+    phf: [u16; 256],
+    offsets: [u16; KnownHeader::COUNT],
+    buf: [u8; KNOWN_PACKED_LEN],
+}
+const KNOWN_TABLE: &KnownTable = &{
+    let (mut phf, mut offsets, mut buf, mut off, mut id) = ([PHF_EMPTY; 256], [0u16; KnownHeader::COUNT], [0u8; KNOWN_PACKED_LEN], 0usize, 0usize);
+    while id < KnownHeader::COUNT {
+        let b = RAW_KNOWN_NAMES[id].as_bytes();
+        let len = b.len();
+        assert!(len >= 2 && len <= 32);
+        let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]);
+        assert!(phf[slot] == PHF_EMPTY);
+        phf[slot] = (id as u16) | ((len as u16) << 8);
+        offsets[id] = off as u16;
+        let mut j = 0;
+        while j < len {
+            (buf[off + j], j) = (b[j], j + 1);
+        }
+        (off, id) = (off + len, id + 1);
+    }
+    assert!(off == KNOWN_PACKED_LEN);
+    KnownTable { phf, offsets, buf }
+};
+#[inline(always)]
+fn eq_known_lower8(a: &[u8], b: &[u8], off: usize) -> bool {
+    let (Some(&ac), Some(&bc)) = (a.get(off..).and_then(<[u8]>::first_chunk::<8>), b.get(off..).and_then(<[u8]>::first_chunk::<8>)) else { return false };
+    let bw = u64::from_ne_bytes(bc);
+    (u64::from_ne_bytes(ac) | ((bw & 0x4040_4040_4040_4040) >> 1)) == bw
+}
+#[inline(always)]
+fn eq_known_lower4(a: &[u8], b: &[u8], off: usize) -> bool {
+    let (Some(&ac), Some(&bc)) = (a.get(off..).and_then(<[u8]>::first_chunk::<4>), b.get(off..).and_then(<[u8]>::first_chunk::<4>)) else { return false };
+    let bw = u32::from_ne_bytes(bc);
+    (u32::from_ne_bytes(ac) | ((bw & 0x4040_4040) >> 1)) == bw
+}
+#[inline(always)]
+fn eq_known_lower_row(a: &[u8], row: &[u8], len: usize) -> bool {
+    if len >= 8 {
+        if len <= 16 {
+            eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, len - 8)
+        } else if len <= 24 {
+            eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, 8) & eq_known_lower8(a, row, len - 8)
+        } else {
+            eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, 8) & eq_known_lower8(a, row, 16) & eq_known_lower8(a, row, len - 8)
+        }
+    } else if len >= 4 {
+        eq_known_lower4(a, row, 0) & eq_known_lower4(a, row, len - 4)
+    } else {
+        ((a[0] | 0x20) == row[0]) & ((a[1] | 0x20) == row[1]) & ((a[len - 1] | 0x20) == row[len - 1])
+    }
+}
+#[doc = "Classifies an HTTP header name into a [`KnownHeader`] in O(1) time (ASCII case-insensitive)."]
+#[inline(always)]
+pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
+    let len = name.len();
+    if !(2..=32).contains(&len) {
+        return None;
+    }
+    let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
+    let entry = KNOWN_TABLE.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
+    if (entry >> 8) as usize != len {
+        return None;
+    }
+    let id = (entry & 0xFF) as usize;
+    let off = KNOWN_TABLE.offsets[id] as usize;
+    eq_known_lower_row(name, &KNOWN_TABLE.buf[off..off + len], len).then_some(KnownHeader::ALL[id])
+}
+pub(crate) const HOP_BY_HOP_KNOWN_MASK: u64 = {
+    let headers = [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te];
+    let (mut m, mut i) = (0u64, 0usize);
+    while i < headers.len() {
+        assert!(headers[i].index() < 64);
+        (m, i) = (m | (1u64 << headers[i].index()), i + 1);
+    }
+    m
+};
+#[doc = "Returns `true` if `header` is one of the standard RFC 9110 §7.6.1 hop-by-hop [`KnownHeader`] variants."]
+#[inline(always)]
+pub const fn is_hop_by_hop_known(header: KnownHeader) -> bool {
+    let k = header as u8;
+    k < 64 && ((HOP_BY_HOP_KNOWN_MASK >> k) & 1) != 0
+}
+#[doc = "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Keep-Alive` and `Proxy-Connection`), ASCII case-insensitively."]
+#[inline]
+pub fn is_hop_by_hop_header(name: &[u8]) -> bool {
+    match classify_known_header(name) {
+        Some(kh) => is_hop_by_hop_known(kh),
+        None => eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection"),
+    }
+}
+#[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping."]
+#[inline]
+pub fn is_protected_forwarding_header(name: &[u8]) -> bool {
+    classify_known_header(name).is_some_and(|kh| matches!(kh, KnownHeader::Forwarded | KnownHeader::XForwardedFor | KnownHeader::XForwardedHost | KnownHeader::XForwardedProto))
+}
+#[inline(always)]
+pub(crate) const fn is_protected_connection_target_known(header: KnownHeader) -> bool {
+    matches!(header, KnownHeader::Host | KnownHeader::ContentLength | KnownHeader::Authorization | KnownHeader::Forwarded | KnownHeader::XForwardedFor | KnownHeader::XForwardedHost | KnownHeader::XForwardedProto)
+}
+#[doc = "Returns `true` if `name` is a protected framing, authentication, or forwarding header (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`) that `Connection` tokens must not strip."]
+#[inline]
+pub fn is_protected_connection_target(name: &[u8]) -> bool {
+    classify_known_header(name).is_some_and(is_protected_connection_target_known)
+}
+#[inline(always)]
+fn header_matches_target<'a>(h: &Header, buf: &'a [u8], target: &[u8]) -> Option<&'a [u8]> {
+    (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| eq_ascii_ci_fast(n, target))).then(|| h.value.get(buf)).flatten()
+}
+impl HeaderIndex {
+    #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."]
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { multi_lo: 0, slots: [INDEX_EMPTY; KnownHeader::COUNT], multi_hi: 0 }
+    }
+    #[doc = "Records a [`KnownHeader`] occurrence at slot `slot_idx`."]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn record_slot(&mut self, header: KnownHeader, slot_idx: usize) {
+        let k = header.index();
+        if self.slots[k] == INDEX_EMPTY {
+            self.slots[k] = if slot_idx < INDEX_OVERFLOW as usize { slot_idx as u8 } else { INDEX_OVERFLOW };
+        } else if k < 64 {
+            self.multi_lo |= 1u64 << k;
+        } else {
+            self.multi_hi |= 1u8 << (k - 64);
+        }
+    }
+    #[doc = "Builds a [`HeaderIndex`] in a single O(N) pass over parsed [`Header`] spans referencing `buf`."]
+    #[inline]
+    pub fn from_headers(buf: &[u8], headers: &[Header]) -> Self {
+        let mut idx = Self::empty();
+        for (i, h) in headers.iter().enumerate() {
+            if let Some(name) = h.name.get(buf).filter(|_| h.value.get(buf).is_some())
+                && let Some(kh) = classify_known_header(name)
+            {
+                idx.record_slot(kh, i);
+            }
+        }
+        idx
+    }
+    #[doc = "Returns `true` in O(1) if `header` was observed at least once."]
+    #[inline(always)]
+    pub const fn contains(&self, header: KnownHeader) -> bool {
+        self.slots[header as usize] != INDEX_EMPTY
+    }
+    #[doc = "Returns `true` in O(1) if `header` was observed two or more times."]
+    #[inline(always)]
+    pub const fn has_multiple(&self, header: KnownHeader) -> bool {
+        let k = header as u8;
+        if k < 64 {
+            (self.multi_lo & (1u64 << k)) != 0
+        } else {
+            (self.multi_hi & (1u8 << (k - 64))) != 0
+        }
+    }
+    #[doc = "Returns the first value [`Span`] for `header` in O(1) (or scanning from slot 254 on overflow)."]
+    #[inline]
+    pub fn get_span(&self, header: KnownHeader, buf: &[u8], headers: &[Header]) -> Option<Span> {
+        let slot = self.slots[header.index()];
+        if slot == INDEX_EMPTY {
+            None
+        } else if slot < INDEX_OVERFLOW {
+            let h = headers.get(slot as usize)?;
+            h.value.get(buf).map(|_| h.value)
+        } else {
+            let t = header.as_bytes();
+            headers.get(INDEX_OVERFLOW as usize..)?.iter().find_map(|h| header_matches_target(h, buf, t).map(|_| h.value))
+        }
+    }
+    #[doc = "Returns the first value byte slice for `header` in O(1) (or scanning from slot 254 on overflow)."]
+    #[inline]
+    pub fn get<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &[Header]) -> Option<&'a [u8]> {
+        self.get_span(header, buf, headers).and_then(|s| s.get(buf))
+    }
+    #[doc = "Returns a zero-allocation iterator over all value byte slices matching `header`."]
+    #[inline]
+    pub fn get_all<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &'a [Header]) -> IndexedHeaderValuesIter<'a> {
+        let (slot, target) = (self.slots[header.index()], header.as_bytes());
+        let (pos, scan_rest, first_direct) = if slot == INDEX_EMPTY {
+            (headers.len(), false, false)
+        } else if slot < INDEX_OVERFLOW {
+            (slot as usize, self.has_multiple(header), true)
+        } else {
+            ((INDEX_OVERFLOW as usize).min(headers.len()), true, false)
+        };
+        IndexedHeaderValuesIter { buf, headers, pos, target, scan_rest, first_direct }
+    }
+    #[inline(always)]
+    fn iter_for_name<'a>(&self, name: crate::TypedHeaderName, buf: &'a [u8], headers: &'a [Header]) -> IndexedHeaderValuesIter<'a> {
+        match name {
+            crate::TypedHeaderName::Known(kh) => self.get_all(kh, buf, headers),
+            crate::TypedHeaderName::Custom(target) => IndexedHeaderValuesIter { buf, headers, pos: 0, target, scan_rest: true, first_direct: false },
+        }
+    }
+    #[doc = "Looks up and decodes the first [`crate::TypedHeader`] occurrence from `headers` referencing `buf`."]
+    #[inline]
+    pub fn typed_get<'a, H: crate::TypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Option<Result<H, H::DecodeError>> {
+        Some(H::decode(match H::NAME {
+            crate::TypedHeaderName::Known(kh) => self.get(kh, buf, headers)?,
+            crate::TypedHeaderName::Custom(target) => headers.iter().find_map(|h| header_matches_target(h, buf, target))?,
+        }))
+    }
+    #[doc = "Looks up and decodes the first [`crate::TypedHeader`] occurrence, returning `Ok(None)` if absent."]
+    #[inline]
+    pub fn typed_try_get<'a, H: crate::TypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Result<Option<H>, H::DecodeError> {
+        self.typed_get(buf, headers).transpose()
+    }
+    #[doc = "Returns a zero-allocation iterator decoding all [`crate::TypedHeader`] occurrences in `headers` referencing `buf`."]
+    #[inline]
+    pub fn typed_get_all<'a, H: crate::TypedHeader<'a> + 'a>(&self, buf: &'a [u8], headers: &'a [Header]) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a {
+        self.iter_for_name(H::NAME, buf, headers).map(H::decode)
+    }
+    #[doc = "Decodes and combines all occurrences of [`crate::CombinableTypedHeader`] `H` in wire order."]
+    #[inline]
+    pub fn typed_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Option<Result<H, H::DecodeError>> {
+        crate::decode_combined(self.iter_for_name(H::NAME, buf, headers))
+    }
+    #[doc = "Decodes and combines all occurrences of [`crate::CombinableTypedHeader`] `H`, returning `Ok(None)` if absent."]
+    #[inline]
+    pub fn typed_try_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Result<Option<H>, H::DecodeError> {
+        self.typed_get_combined(buf, headers).transpose()
+    }
+}
+impl<'a> Iterator for IndexedHeaderValuesIter<'a> {
+    type Item = &'a [u8];
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.first_direct {
+            self.first_direct = false;
+            let val = self.headers.get(self.pos).and_then(|h| h.value.get(self.buf));
+            self.pos = if self.scan_rest { self.pos + 1 } else { self.headers.len() };
+            if val.is_some() {
+                return val;
+            }
+        }
+        while self.pos < self.headers.len() {
+            let h = &self.headers[self.pos];
+            self.pos += 1;
+            if let Some(v) = header_matches_target(h, self.buf, self.target) {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+impl core::iter::FusedIterator for IndexedHeaderValuesIter<'_> {}
