@@ -338,27 +338,28 @@ static size_t decode_and_validate_once(void *vctx) {
 }
 
 typedef struct {
-    Nghttp2Ctx inner;
-    BenchVariedBatch batch;
-    size_t idx;
-} Nghttp2VariedDecCtx;
-
-static size_t decode_varied_once(void *vctx) {
-    Nghttp2VariedDecCtx *v = (Nghttp2VariedDecCtx *)vctx;
-    const BenchVariedItem *it = &v->batch.items[v->idx];
-    v->idx = (v->idx + 1) % v->batch.count;
-    v->inner.buf = it->buf;
-    v->inner.len = it->len;
-    return decode_once(&v->inner);
-}
-
-typedef struct {
     Nghttp2EncCtx inner;
     nghttp2_nv items[BENCH_MAX_VARIED][32];
     size_t nvlens[BENCH_MAX_VARIED];
     size_t count;
     size_t idx;
 } Nghttp2VariedEncCtx;
+
+static int setup_varied_enc(void *vctx, const BenchPayload *p, const BenchVariedBatch *batch) {
+    Nghttp2VariedEncCtx *v = (Nghttp2VariedEncCtx *)vctx;
+    if (init_enc_ctx(&v->inner) != 0) {
+        return 1;
+    }
+    if (p->init_buf && p->init_bytes > 0 && warm_enc_ctx(&v->inner, p->init_buf, p->init_bytes) != 0) {
+        fprintf(stderr, "WARM FAIL [nghttp2] on %s\n", p->name);
+        return 1;
+    }
+    v->count = batch->count;
+    for (size_t k = 0; k < batch->count; k++) {
+        v->nvlens[k] = parse_nva(batch->items[k].buf, batch->items[k].len, p->expected_count, v->items[k]);
+    }
+    return 0;
+}
 
 static size_t encode_varied_once(void *vctx) {
     Nghttp2VariedEncCtx *v = (Nghttp2VariedEncCtx *)vctx;
@@ -367,11 +368,46 @@ static size_t encode_varied_once(void *vctx) {
     return encode_nva_once(&v->inner, v->items[i], v->nvlens[i]);
 }
 
+static void reset_varied_enc(void *vctx) {
+    ((Nghttp2VariedEncCtx *)vctx)->idx = 0;
+}
+
+static void cleanup_varied_enc(void *vctx) {
+    cleanup_enc_ctx(&((Nghttp2VariedEncCtx *)vctx)->inner);
+}
+
 typedef struct {
     Nghttp2FrameCtx inner;
     BenchVariedBatch batch;
     size_t idx;
 } Nghttp2VariedConnCtx;
+
+static int setup_varied_conn(void *vctx, const BenchPayload *p, const BenchVariedBatch *batch) {
+    Nghttp2VariedConnCtx *v = (Nghttp2VariedConnCtx *)vctx;
+    v->batch = *batch;
+    v->inner.validate_http = 1;
+    v->inner.max_iters_before_reset = 256;
+    v->inner.expected_frames = p->expected_count;
+    if (init_frame_ctx(&v->inner) != 0) {
+        return 1;
+    }
+    size_t max_len = 0;
+    for (size_t k = 0; k < v->batch.count; k++) {
+        if (v->batch.items[k].len > max_len) {
+            max_len = v->batch.items[k].len;
+        }
+    }
+    v->inner.work_buf = (uint8_t *)malloc(max_len);
+    return v->inner.work_buf ? 0 : 1;
+}
+
+static void reset_varied_conn(void *vctx) {
+    ((Nghttp2VariedConnCtx *)vctx)->idx = 0;
+}
+
+static void cleanup_varied_conn(void *vctx) {
+    cleanup_frame_ctx(&((Nghttp2VariedConnCtx *)vctx)->inner);
+}
 
 static size_t decode_conn_varied_once(void *vctx) {
     Nghttp2VariedConnCtx *v = (Nghttp2VariedConnCtx *)vctx;
@@ -452,69 +488,17 @@ int main(int argc, char **argv) {
     for (size_t i = 0; rc == 0 && i < count; i++) {
         const BenchPayload *p = &payloads[i];
         if (strcmp(p->kind, "h2-varied") == 0) {
-            Nghttp2VariedDecCtx vctx;
+            Nghttp2Ctx vctx;
             memset(&vctx, 0, sizeof(vctx));
-            if (bench_unpack_varied(p->buf, p->wire_bytes, &vctx.batch) != 0 || init_ctx(&vctx.inner) != 0) { rc = 1; break; }
-            if (p->init_buf && p->init_bytes > 0) {
-                bind_payload(&vctx.inner, p->init_buf, p->init_bytes, 0);
-                if (decode_once(&vctx.inner) == 0) {
-                    fprintf(stderr, "WARM FAIL [nghttp2] on %s\n", p->name); cleanup_ctx(&vctx.inner); rc = 1; break;
-                }
-            }
-            vctx.inner.expected_count = p->expected_count;
-            for (size_t k = 0; k < vctx.batch.count; k++) {
-                if (decode_varied_once(&vctx) == 0) {
-                    fprintf(stderr, "PARITY FAIL [nghttp2] on %s[%zu]\n", p->name, k); cleanup_ctx(&vctx.inner); rc = 1; break;
-                }
-            }
-            if (rc == 0) {
-                vctx.idx = 0;
-                bench_run_timing_varied("h2", p->name, "nghttp2", vctx.batch.items[0].len, decode_varied_once, &vctx);
-                cleanup_ctx(&vctx.inner);
-            }
+            rc = bench_run_varied_codec_loaded(p, "h2", "nghttp2", init_ctx, NULL, bind_payload, decode_once, cleanup_ctx, &vctx);
         } else if (strcmp(p->kind, "h2-encode-varied") == 0) {
             Nghttp2VariedEncCtx vctx;
             memset(&vctx, 0, sizeof(vctx));
-            BenchVariedBatch batch;
-            if (bench_unpack_varied(p->buf, p->wire_bytes, &batch) != 0 || init_enc_ctx(&vctx.inner) != 0) { rc = 1; break; }
-            if (p->init_buf && p->init_bytes > 0 && warm_enc_ctx(&vctx.inner, p->init_buf, p->init_bytes) != 0) {
-                fprintf(stderr, "WARM FAIL [nghttp2] on %s\n", p->name); cleanup_enc_ctx(&vctx.inner); rc = 1; break;
-            }
-            vctx.count = batch.count;
-            for (size_t k = 0; k < batch.count; k++) {
-                vctx.nvlens[k] = parse_nva(batch.items[k].buf, batch.items[k].len, p->expected_count, vctx.items[k]);
-                if (encode_varied_once(&vctx) == 0) {
-                    fprintf(stderr, "PARITY FAIL [nghttp2] on %s[%zu]\n", p->name, k); cleanup_enc_ctx(&vctx.inner); rc = 1; break;
-                }
-            }
-            if (rc == 0) {
-                vctx.idx = 0;
-                bench_run_timing_varied("h2", p->name, "nghttp2", batch.items[0].len, encode_varied_once, &vctx);
-                cleanup_enc_ctx(&vctx.inner);
-            }
+            rc = bench_run_varied_payload(p, "h2", "nghttp2", setup_varied_enc, encode_varied_once, reset_varied_enc, cleanup_varied_enc, &vctx);
         } else if (strcmp(p->kind, "h2-conn-varied") == 0) {
             Nghttp2VariedConnCtx vctx;
             memset(&vctx, 0, sizeof(vctx));
-            vctx.inner.validate_http = 1;
-            vctx.inner.max_iters_before_reset = 256;
-            vctx.inner.expected_frames = p->expected_count;
-            if (bench_unpack_varied(p->buf, p->wire_bytes, &vctx.batch) != 0 || init_frame_ctx(&vctx.inner) != 0) { rc = 1; break; }
-            size_t max_len = 0;
-            for (size_t k = 0; k < vctx.batch.count; k++) {
-                if (vctx.batch.items[k].len > max_len) max_len = vctx.batch.items[k].len;
-            }
-            vctx.inner.work_buf = (uint8_t *)malloc(max_len);
-            if (!vctx.inner.work_buf) { cleanup_frame_ctx(&vctx.inner); rc = 1; break; }
-            for (size_t k = 0; k < vctx.batch.count; k++) {
-                if (decode_conn_varied_once(&vctx) == 0) {
-                    fprintf(stderr, "PARITY FAIL [nghttp2] on %s[%zu]\n", p->name, k); cleanup_frame_ctx(&vctx.inner); rc = 1; break;
-                }
-            }
-            if (rc == 0) {
-                vctx.idx = 0;
-                bench_run_timing_varied("h2", p->name, "nghttp2", vctx.batch.items[0].len, decode_conn_varied_once, &vctx);
-                cleanup_frame_ctx(&vctx.inner);
-            }
+            rc = bench_run_varied_payload(p, "h2", "nghttp2", setup_varied_conn, decode_conn_varied_once, reset_varied_conn, cleanup_varied_conn, &vctx);
         }
     }
     bench_free_payloads(payloads, count);

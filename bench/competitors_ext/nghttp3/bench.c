@@ -166,7 +166,7 @@ static void cleanup_frame_ctx(void *vctx) {
 
 static size_t decode_frames_once(void *vctx) {
     Nghttp3FrameCtx *ctx = (Nghttp3FrameCtx *)vctx;
-    if (ctx->next_stream_id >= 1024) {
+    if (ctx->next_stream_id >= 3900000000LL) {
         cleanup_frame_ctx(ctx);
         if (init_frame_ctx(ctx) != 0) {
             return 0;
@@ -358,7 +358,7 @@ static size_t validate_headers_once(void *vctx) {
     if (!ctx->framed || ctx->framed_len == 0) {
         return 0;
     }
-    if (ctx->next_stream_id >= 1024) {
+    if (ctx->next_stream_id >= 3900000000LL) {
         if (ctx->conn) {
             nghttp3_conn_del(ctx->conn);
             ctx->conn = NULL;
@@ -419,27 +419,28 @@ static size_t decode_h3_frame_header_once(void *vctx) {
 }
 
 typedef struct {
-    Nghttp3Ctx inner;
-    BenchVariedBatch batch;
-    size_t idx;
-} Nghttp3VariedDecCtx;
-
-static size_t decode_varied_once(void *vctx) {
-    Nghttp3VariedDecCtx *v = (Nghttp3VariedDecCtx *)vctx;
-    const BenchVariedItem *it = &v->batch.items[v->idx];
-    v->idx = (v->idx + 1) % v->batch.count;
-    v->inner.buf = it->buf;
-    v->inner.len = it->len;
-    return decode_once(&v->inner);
-}
-
-typedef struct {
     Nghttp3EncCtx inner;
     nghttp3_nv items[BENCH_MAX_VARIED][32];
     size_t nvlens[BENCH_MAX_VARIED];
     size_t count;
     size_t idx;
 } Nghttp3VariedEncCtx;
+
+static int setup_varied_enc(void *vctx, const BenchPayload *p, const BenchVariedBatch *batch) {
+    Nghttp3VariedEncCtx *v = (Nghttp3VariedEncCtx *)vctx;
+    if (init_enc_ctx(&v->inner) != 0) {
+        return 1;
+    }
+    if (p->init_buf && p->init_bytes > 0 && warm_enc_ctx(&v->inner, p->init_buf, p->init_bytes) != 0) {
+        fprintf(stderr, "WARM FAIL [nghttp3] on %s\n", p->name);
+        return 1;
+    }
+    v->count = batch->count;
+    for (size_t k = 0; k < batch->count; k++) {
+        v->nvlens[k] = parse_nva(batch->items[k].buf, batch->items[k].len, p->expected_count, v->items[k]);
+    }
+    return 0;
+}
 
 static size_t encode_varied_once(void *vctx) {
     Nghttp3VariedEncCtx *v = (Nghttp3VariedEncCtx *)vctx;
@@ -448,19 +449,12 @@ static size_t encode_varied_once(void *vctx) {
     return encode_nva_once(&v->inner, v->items[i], v->nvlens[i]);
 }
 
-typedef struct {
-    Nghttp3FrameCtx inner;
-    BenchVariedBatch batch;
-    size_t idx;
-} Nghttp3VariedFrameCtx;
+static void reset_varied_enc(void *vctx) {
+    ((Nghttp3VariedEncCtx *)vctx)->idx = 0;
+}
 
-static size_t decode_frames_varied_once(void *vctx) {
-    Nghttp3VariedFrameCtx *v = (Nghttp3VariedFrameCtx *)vctx;
-    const BenchVariedItem *it = &v->batch.items[v->idx];
-    v->idx = (v->idx + 1) % v->batch.count;
-    v->inner.buf = it->buf;
-    v->inner.len = it->len;
-    return decode_frames_once(&v->inner);
+static void cleanup_varied_enc(void *vctx) {
+    cleanup_enc_ctx(&((Nghttp3VariedEncCtx *)vctx)->inner);
 }
 
 int main(int argc, char **argv) {
@@ -499,57 +493,17 @@ int main(int argc, char **argv) {
     for (size_t i = 0; rc == 0 && i < count; i++) {
         const BenchPayload *p = &payloads[i];
         if (strcmp(p->kind, "h3-varied") == 0) {
-            Nghttp3VariedDecCtx vctx;
+            Nghttp3Ctx vctx;
             memset(&vctx, 0, sizeof(vctx));
-            if (bench_unpack_varied(p->buf, p->wire_bytes, &vctx.batch) != 0 || init_ctx(&vctx.inner) != 0) { rc = 1; break; }
-            if (p->init_buf && p->init_bytes > 0 && warm_ctx(&vctx.inner, p->init_buf, p->init_bytes) != 0) {
-                fprintf(stderr, "WARM FAIL [nghttp3] on %s\n", p->name); cleanup_ctx(&vctx.inner); rc = 1; break;
-            }
-            vctx.inner.expected_count = p->expected_count;
-            for (size_t k = 0; k < vctx.batch.count; k++) {
-                if (decode_varied_once(&vctx) == 0) {
-                    fprintf(stderr, "PARITY FAIL [nghttp3] on %s[%zu]\n", p->name, k); cleanup_ctx(&vctx.inner); rc = 1; break;
-                }
-            }
-            if (rc == 0) {
-                vctx.idx = 0;
-                bench_run_timing_varied("h3", p->name, "nghttp3", vctx.batch.items[0].len, decode_varied_once, &vctx);
-                cleanup_ctx(&vctx.inner);
-            }
+            rc = bench_run_varied_codec_loaded(p, "h3", "nghttp3", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &vctx);
         } else if (strcmp(p->kind, "h3-encode-varied") == 0) {
             Nghttp3VariedEncCtx vctx;
             memset(&vctx, 0, sizeof(vctx));
-            BenchVariedBatch batch;
-            if (bench_unpack_varied(p->buf, p->wire_bytes, &batch) != 0 || init_enc_ctx(&vctx.inner) != 0) { rc = 1; break; }
-            if (p->init_buf && p->init_bytes > 0 && warm_enc_ctx(&vctx.inner, p->init_buf, p->init_bytes) != 0) {
-                fprintf(stderr, "WARM FAIL [nghttp3] on %s\n", p->name); cleanup_enc_ctx(&vctx.inner); rc = 1; break;
-            }
-            vctx.count = batch.count;
-            for (size_t k = 0; k < batch.count; k++) {
-                vctx.nvlens[k] = parse_nva(batch.items[k].buf, batch.items[k].len, p->expected_count, vctx.items[k]);
-                if (encode_varied_once(&vctx) == 0) {
-                    fprintf(stderr, "PARITY FAIL [nghttp3] on %s[%zu]\n", p->name, k); cleanup_enc_ctx(&vctx.inner); rc = 1; break;
-                }
-            }
-            if (rc == 0) {
-                vctx.idx = 0;
-                bench_run_timing_varied("h3", p->name, "nghttp3", batch.items[0].len, encode_varied_once, &vctx);
-                cleanup_enc_ctx(&vctx.inner);
-            }
+            rc = bench_run_varied_payload(p, "h3", "nghttp3", setup_varied_enc, encode_varied_once, reset_varied_enc, cleanup_varied_enc, &vctx);
         } else if (strcmp(p->kind, "h3-conn-varied") == 0) {
-            Nghttp3VariedFrameCtx vctx;
+            Nghttp3FrameCtx vctx;
             memset(&vctx, 0, sizeof(vctx));
-            if (bench_unpack_varied(p->buf, p->wire_bytes, &vctx.batch) != 0 || init_frame_ctx(&vctx.inner) != 0) { rc = 1; break; }
-            for (size_t k = 0; k < vctx.batch.count; k++) {
-                if (decode_frames_varied_once(&vctx) == 0) {
-                    fprintf(stderr, "PARITY FAIL [nghttp3] on %s[%zu]\n", p->name, k); cleanup_frame_ctx(&vctx.inner); rc = 1; break;
-                }
-            }
-            if (rc == 0) {
-                vctx.idx = 0;
-                bench_run_timing_varied("h3", p->name, "nghttp3", vctx.batch.items[0].len, decode_frames_varied_once, &vctx);
-                cleanup_frame_ctx(&vctx.inner);
-            }
+            rc = bench_run_varied_codec_loaded(p, "h3", "nghttp3", init_frame_ctx, NULL, bind_frame_payload, decode_frames_once, cleanup_frame_ctx, &vctx);
         }
     }
     bench_free_payloads(payloads, count);
