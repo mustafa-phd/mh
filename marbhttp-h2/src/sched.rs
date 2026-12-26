@@ -697,7 +697,7 @@ impl StreamQueues {
     #[inline(always)]
     pub(crate) fn insert_first(&mut self, table: &mut StreamTable, mut entry: StreamEntry) {
         if entry.is_writable() {
-            let u = (entry.priority.urgency & 7) as usize;
+            let u = entry.priority.urgency.min(7) as usize;
             if u == DEFAULT_URGENCY {
                 entry.links[QUEUE_WRITABLE] = IntrusiveLink { prev: SLOT_NONE, next: 1 };
                 entry.flags |= FLAG_WRITABLE_LINKED;
@@ -898,7 +898,7 @@ impl StreamQueues {
     #[inline(never)]
     fn insert_stream_cold(&mut self, table: &mut StreamTable, sid: u32, entry: &StreamEntry) {
         let entry = *entry;
-        let (u, writable) = ((entry.priority.urgency & 7) as usize, entry.is_writable());
+        let (u, writable) = (entry.priority.urgency.min(7) as usize, entry.is_writable());
         let slot = table.insert_slot(sid, entry);
         if !writable {
             return;

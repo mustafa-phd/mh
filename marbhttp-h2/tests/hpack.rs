@@ -3,7 +3,9 @@
 mod common;
 
 use common::{enc_headers, hdr_f};
-use marbhttp_h2::{encode_int, huffman_encode_into, validate_h2_request, validate_h2_trailers, H2Config, H2Connection, H2Error, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, RequestMethod};
+use marbhttp_h2::{
+    encode_int, huffman_encode_into, validate_h2_request, validate_h2_trailers, DynamicTable, H2Config, H2Connection, H2Error, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, RequestMethod,
+};
 use marbhttp_header_secure::{SecureConfig, SecureError};
 
 fn encode_req(headers: &[(&[u8], &[u8])], use_dyn: bool) -> Vec<u8> {
@@ -695,5 +697,64 @@ fn encode_into_slice_and_encode_into_huffman_parity_for_len_ge_127() {
         assert_eq!(scratch.len(), headers.len());
         assert_eq!(scratch.get(4), Some((long_name_127.as_slice(), long_val_127.as_slice())));
         assert_eq!(scratch.get(5), Some((long_name_200.as_slice(), long_val_300.as_slice())));
+    }
+}
+
+#[test]
+fn dynamic_table_set_max_size_and_decoder_protocol_max_table_size() {
+    let mut table = DynamicTable::new(256);
+    assert_eq!((table.max_size(), table.len(), table.size()), (256, 0, 0));
+    // Each entry: 32 + 3 + 3 = 38 bytes; 3 entries = 114 bytes.
+    table.insert(b"k-1", b"v-1");
+    table.insert(b"k-2", b"v-2");
+    table.insert(b"k-3", b"v-3");
+    assert_eq!((table.len(), table.size()), (3, 114));
+
+    // Shrink max_size to fit only the 2 newest entries (76 <= 80 < 114).
+    table.set_max_size(80);
+    assert_eq!((table.max_size(), table.len(), table.size()), (80, 2, 76));
+    assert_eq!(table.get(0), Some((b"k-3".as_slice(), b"v-3".as_slice())));
+    assert_eq!(table.get(1), Some((b"k-2".as_slice(), b"v-2".as_slice())));
+    assert_eq!(table.get(2), None);
+
+    // Shrink to 0 evicts everything.
+    table.set_max_size(0);
+    assert!(table.is_empty());
+    assert_eq!((table.max_size(), table.size()), (0, 0));
+
+    // Grow back and insert a new entry.
+    table.set_max_size(128);
+    table.insert(b"k-4", b"v-4");
+    assert_eq!((table.max_size(), table.len(), table.get(0)), (128, 1, Some((b"k-4".as_slice(), b"v-4".as_slice()))));
+
+    // HpackDecoder::protocol_max_table_size tracks initial, reduced, and raised limits.
+    let mut dec = HpackDecoder::new(4096);
+    assert_eq!(dec.protocol_max_table_size(), 4096);
+    dec.set_protocol_max_table_size(1024);
+    assert_eq!((dec.protocol_max_table_size(), dec.dynamic_table().max_size()), (1024, 1024));
+    dec.set_protocol_max_table_size(8192);
+    assert_eq!(dec.protocol_max_table_size(), 8192);
+}
+
+#[test]
+fn hpack_multi_seed_hash_dispersion_and_growth_beyond_init_cap() {
+    let owned: Vec<(Vec<u8>, Vec<u8>)> = (0..320u16).map(|i| (format!("x-aaaa-{i:04}-zzzz").into_bytes(), format!("v-aaaa-{i:04}-zzzz").into_bytes())).collect();
+    let pairs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+
+    for trial in 0..64 {
+        let mut enc = HpackEncoder::new(65_536);
+        let mut dec = HpackDecoder::new(65_536);
+        let mut scratch = HeaderBlockScratch::new();
+
+        let mut wire1 = Vec::new();
+        enc.encode_into(&pairs, &mut wire1);
+        dec.decode_into(&wire1, &mut scratch, 131_072).unwrap();
+        assert_eq!(scratch.len(), 320, "trial {trial} cold decode length mismatch");
+
+        let mut wire2 = Vec::new();
+        enc.encode_into(&pairs, &mut wire2);
+        assert!(wire2.len() < wire1.len() / 2, "trial {trial}: warm lookup failed to compress ({} vs {})", wire2.len(), wire1.len());
+        dec.decode_into(&wire2, &mut scratch, 131_072).unwrap();
+        assert_eq!(scratch.iter().collect::<Vec<_>>(), pairs, "trial {trial} warm decode mismatch");
     }
 }
