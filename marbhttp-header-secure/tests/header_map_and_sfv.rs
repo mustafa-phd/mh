@@ -988,5 +988,87 @@ mod sfv_escape {
             assert_ne!(IndexingMode::WithoutIndexing, IndexingMode::NeverIndexed);
             assert_ne!(IndexingMode::Indexed, IndexingMode::WithoutIndexing);
         }
+        #[test] fn perf_hot_paths_edge_cases_and_invariants() {
+            use marbhttp_header_secure::{
+                content_disposition::{DispositionError, ExtValue},
+                cors::{parse_max_age, CorsError},
+                forwarded::{append_via, ForwardedElement, ForwardedError, Node, NodeId, NodePort, ViaHop},
+                parse_hsts,
+                sfv::{encode_dict, encode_params, parse_item, BareItem, ParamEntry, Params},
+                ByteSink, HeaderMap, HstsError, KnownHeader, SecureError, SinkOverflow, SliceSink, StrictTransportSecurity, TypedHeader, TypedHeaderName, TypedInsertError,
+            };
+
+            // 1. sfv::Params size & >4 overflow + 8/32-entry dedup tiers.
+            #[cfg(target_pointer_width = "64")]
+            assert_eq!(core::mem::size_of::<Params<'_>>(), 56);
+            let item = parse_item(b"1;a=1;b=2;c=3;d=4;e=5;b=20;f=6").unwrap();
+            assert_eq!((item.params.get(b"a"), item.params.get(b"b"), item.params.get(b"e"), item.params.get(b"f")), (Some(BareItem::Integer(1)), Some(BareItem::Integer(20)), Some(BareItem::Integer(5)), Some(BareItem::Integer(6))));
+            let mut p8: Vec<ParamEntry<'_>> = (0..8).map(|i| (match i { 0 => b"k0".as_slice(), 1 => b"k1", 2 => b"k2", 3 => b"k3", 4 => b"k4", 5 => b"k5", 6 => b"k6", _ => b"k7" }, BareItem::Integer(i))).collect();
+            p8.push((b"k3", BareItem::Integer(99)));
+            let mut out = Vec::new();
+            encode_params(&p8, &mut out).unwrap();
+            assert_eq!(out.as_slice(), b";k0=0;k1=1;k2=2;k3=99;k4=4;k5=5;k6=6;k7=7");
+            let mut keys36: Vec<String> = (0..36).map(|i| format!("k{i:02}")).collect();
+            keys36.push("k05".to_string());
+            let dict36: Vec<(&[u8], BareItem<'_>, &[ParamEntry<'_>])> = keys36.iter().enumerate().map(|(i, k)| (k.as_bytes(), BareItem::Integer(i as i64), &[][..])).collect();
+            out.clear();
+            encode_dict(&dict36, &mut out).unwrap();
+            assert!(out.starts_with(b"k00=0, k01=1, k02=2, k03=3, k04=4, k05=36, k06=6"));
+
+            // 2. ExtValue::decode truncated UTF-8 before ASCII + SWAR re-entry after %XX.
+            let mut dec_buf = [0u8; 128];
+            assert_eq!(ExtValue { charset: b"UTF-8", language: None, value: b"%C3a" }.decode(&mut SliceSink::new(&mut dec_buf)), Err(DispositionError::InvalidUtf8));
+            let long_ascii_after_pct = b"%200123456789abcdef_ghijklmnop%C3%A9_0123456789abcdef";
+            let mut dec = SliceSink::new(&mut dec_buf);
+            ExtValue { charset: b"UTF-8", language: None, value: long_ascii_after_pct }.decode(&mut dec).unwrap();
+            assert_eq!(dec.as_slice(), " 0123456789abcdef_ghijklmnopé_0123456789abcdef".as_bytes());
+
+            // 3. HSTS error precedence (InvalidSyntax > DuplicateDirective > InvalidMaxAge) + 19/20-digit u64 boundaries.
+            assert_eq!(parse_hsts(b"max-age=1; max-age=2 bad"), Err(HstsError::InvalidSyntax));
+            assert_eq!(parse_hsts(b"max-age=1; max-age=abc"), Err(HstsError::DuplicateDirective));
+            assert_eq!(parse_hsts(b"max-age=1; max-age"), Err(HstsError::DuplicateDirective));
+            assert_eq!(parse_hsts(b"max-age=1; max-age bad"), Err(HstsError::InvalidSyntax));
+            assert_eq!(parse_hsts(b"max-age=9999999999999999999").unwrap().max_age, 9_999_999_999_999_999_999);
+            assert_eq!(parse_hsts(b"max-age=18446744073709551615").unwrap().max_age, u64::MAX);
+            assert_eq!(parse_hsts(b"max-age=18446744073709551616"), Err(HstsError::InvalidMaxAge));
+            assert_eq!(parse_max_age(b"9999999999999999999"), Ok(9_999_999_999_999_999_999));
+            assert_eq!(parse_max_age(b"18446744073709551615"), Ok(u64::MAX));
+            assert_eq!(parse_max_age(b"18446744073709551616"), Err(CorsError::Overflow));
+
+            // 4. Forwarded IPv6 bracket parsing, quoted host encoding, and append_via rollback.
+            let mut hop = ForwardedElement::empty();
+            hop.for_node = Some(Node { id: NodeId::Ipv6(b"2001:db8:85a3:0:0:8a2e:370:7334"), port: Some(NodePort::Numeric(8443)) });
+            hop.host = Some(b"[2001:db8::1]:8443");
+            let mut fbuf = [0u8; 128];
+            let mut fsink = SliceSink::new(&mut fbuf);
+            hop.encode(&mut fsink).unwrap();
+            assert_eq!(fsink.as_slice(), br#"for="[2001:db8:85a3:0:0:8a2e:370:7334]:8443";host="[2001:db8::1]:8443""#);
+            assert_eq!(ForwardedElement::parse(fsink.as_slice()).unwrap(), hop);
+            let mut tiny_via = [0u8; 12];
+            let mut vsink = SliceSink::new(&mut tiny_via);
+            vsink.try_extend_from_slice(b"keep").unwrap();
+            let vhop = ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge-proxy", comment: None };
+            assert_eq!(append_via(Some(b"1.1 p1"), &vhop, &mut vsink), Err(ForwardedError::Overflow));
+            assert_eq!(vsink.as_slice(), b"keep");
+
+            // 5. HeaderMap::typed_insert / typed_append rollback on encode error and invalid value.
+            struct BadValHeader;
+            impl<'a> TypedHeader<'a> for BadValHeader {
+                type DecodeError = SecureError;
+                type EncodeError = SinkOverflow;
+                const NAME: TypedHeaderName = TypedHeaderName::Custom(b"x-bad-typed");
+                fn decode(_: &'a [u8]) -> Result<Self, Self::DecodeError> { Ok(Self) }
+                fn encode<S: ByteSink + ?Sized>(&self, sink: &mut S) -> Result<usize, Self::EncodeError> {
+                    sink.try_extend_from_slice(b"bad\r\nval")?;
+                    Ok(8)
+                }
+            }
+            let mut hmap = HeaderMap::new();
+            hmap.typed_insert(&StrictTransportSecurity { max_age: 60, include_sub_domains: true, preload: false }).unwrap();
+            assert_eq!(hmap.get(KnownHeader::StrictTransportSecurity), Some(b"max-age=60; includeSubDomains".as_slice()));
+            assert!(matches!(hmap.typed_insert(&BadValHeader), Err(TypedInsertError::Header(SecureError::MalformedHeaderValue))));
+            assert!(matches!(hmap.typed_append(&BadValHeader), Err(TypedInsertError::Header(SecureError::MalformedHeaderValue))));
+            assert_eq!((hmap.len(), hmap.get("x-bad-typed")), (1, None));
+        }
     }
 }

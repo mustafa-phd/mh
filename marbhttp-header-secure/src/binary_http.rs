@@ -458,7 +458,7 @@ compact_items! {
                 validate_name_inline(name, cfg)?;
                 bail_if!(is_forbidden_regular(name, value), BinaryHttpError::ForbiddenHeader);
             }
-            match (name.len(), name[0]) {
+            let check_val = match (name.len(), name[0]) {
                 (4, b'h') if name == b"host" && matches!(self.mode, OutboundMode::Request) => {
                     bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
                     if self.authority != Some(value) {
@@ -473,23 +473,21 @@ compact_items! {
                         bail_if!(self.has_host, BinaryHttpError::HeaderSecurity(SecureError::DuplicateHost));
                     }
                     self.has_host = true;
+                    false
                 }
-                (8, b'p') if name == b"priority" => {
-                    if safe_reg { bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); } else { validate_value_inline(value, cfg)?; }
-                    self.has_priority = true;
-                }
+                (8, b'p') if name == b"priority" => { self.has_priority = true; true }
                 (14, b'c') if name == b"content-length" => {
                     parse_cl_checked(value, &mut self.content_length, cfg)?;
                     let forbid_cl = match self.mode { OutboundMode::Request => self.method == Some(b"CONNECT"), OutboundMode::Response => self.status.is_some_and(|s| s < 200 || s == 204), OutboundMode::Trailers => false };
                     bail_if!(forbid_cl, BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
+                    false
                 }
-                (16, b'c') if name == b"capsule-protocol" => {
-                    if safe_reg { bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); } else { validate_value_inline(value, cfg)?; }
-                    self.has_capsule_protocol = true;
-                }
-                _ => {
-                    if safe_reg { bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); } else { validate_value_inline(value, cfg)?; }
-                }
+                (16, b'c') if name == b"capsule-protocol" => { self.has_capsule_protocol = true; true }
+                _ => true,
+            };
+            if check_val {
+                if safe_reg { bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); }
+                else { validate_value_inline(value, cfg)?; }
             }
             Ok(())
         }
@@ -665,8 +663,9 @@ compact_items! {
         Ok(meta) }
     #[inline(always)] fn write_http1_request_inner<S: ByteSink + ?Sized>((method, authority, path, host): (Span, Option<Span>, Option<Span>, Option<Span>), regular: &[Header], buf: &[u8], cfg: Option<&SecureConfig>, out: &mut S) -> Result<SecureOutcome, BinaryHttpError> {
         let m = span_bytes(buf, method)?;
-        let is_connect = if m == b"CONNECT" { true } else { if !is_standard_method(m) { bail_if!(m.is_empty() || !crate::tchar_name_valid(m), BinaryHttpError::HeaderSecurity(SecureError::MalformedMethod)); } false };
         if let Some(c) = cfg { crate::validate::validate_method_slice(m, c)?; }
+        else if !is_standard_method(m) { bail_if!(m.is_empty() || !crate::tchar_name_valid(m), BinaryHttpError::HeaderSecurity(SecureError::MalformedMethod)); }
+        let is_connect = m == b"CONNECT";
         let target = if is_connect {
             bail_if!(path.is_some(), BinaryHttpError::InvalidPseudoHeader); let auth = span_bytes(buf, authority.ok_or(BinaryHttpError::InvalidPseudoHeader)?)?;
             bail_if!(!host_valid(auth) || !has_non_empty_port(auth), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost)); auth

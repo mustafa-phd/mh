@@ -1,8 +1,8 @@
 //! Zero-allocation RFC 6266 / RFC 8187 `Content-Disposition` parser and encoder.
 
 use crate::{
-    _swar, bail_if, compact_items, doc_enum, ensure, impl_error_display, is_ctl_byte, read_le_u64, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, swar_bad_alnum8, swar_bad_vchar8,
-    unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS,
+    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_8, impl_error_display, is_ctl_byte, read_le_u16, read_le_u64, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, swar_bad_alnum8,
+    swar_bad_vchar8, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS,
 };
 
 compact_items! {
@@ -79,6 +79,7 @@ compact_items! {
                         if i > start { o.try_extend_from_slice(&val[start..i])?; }
                         if i == val.len() { break; }
                     }
+                    let mut hit_ascii = false;
                     while i < val.len() && pn < pct.len() {
                         let b = if val[i] == b'%' {
                             ensure!(i + 2 < val.len(), DispositionError::InvalidPercentEncoding);
@@ -87,7 +88,7 @@ compact_items! {
                             i += 3; (hi << 4) | lo
                         } else {
                             let c = val[i];
-                            if !is_utf8 && (0x20..=0x7e).contains(&c) { break; }
+                            if (0x20..=0x7e).contains(&c) { hit_ascii = true; break; }
                             i += 1; c
                         };
                         bail_if!(is_ctl_byte(b), DispositionError::ControlChar);
@@ -97,7 +98,7 @@ compact_items! {
                         match core::str::from_utf8(&pct[..pn]) {
                             Ok(_) => { o.try_extend_from_slice(&pct[..pn])?; pn = 0; }
                             Err(e) => {
-                                ensure!(e.error_len().is_none() && i < val.len(), DispositionError::InvalidUtf8);
+                                ensure!(e.error_len().is_none() && !hit_ascii && i < val.len(), DispositionError::InvalidUtf8);
                                 let valid = e.valid_up_to();
                                 if valid > 0 { o.try_extend_from_slice(&pct[..valid])?; }
                                 pct.copy_within(valid..pn, 0);
@@ -120,9 +121,9 @@ compact_items! {
             let p0 = i; i = scan_tchar_end(raw, i); let pname = &raw[p0..i]; ensure!(!pname.is_empty(), DispositionError::InvalidParameter);
             i = skip_ows(raw, i); ensure!(i < raw.len() && raw[i] == b'=', DispositionError::InvalidParameter); i = skip_ows(raw, i + 1); ensure!(i < raw.len(), DispositionError::InvalidParameter);
             let (is_ext, is_fn, is_name) = match (pname.len(), pname[0] | 0x20) {
-                (9, b'f') if crate::eq_ascii_ci_fast(pname, b"filename*") => (true, false, false),
-                (8, b'f') if crate::eq_ascii_ci_fast(pname, b"filename") => (false, true, false),
-                (4, b'n') if crate::eq_ascii_ci_fast(pname, b"name") => (false, false, true),
+                (9, b'f') if eq_ascii_8(pname, 0, b"filename") && pname[8] == b'*' => (true, false, false),
+                (8, b'f') if eq_ascii_8(pname, 0, b"filename") => (false, true, false),
+                (4, b'n') if eq_ascii_4(pname, 0, b"name") => (false, false, true),
                 _ => (false, false, false),
             };
             if is_ext && raw[i] != b'"' {
@@ -158,9 +159,9 @@ compact_items! {
         pub fn parse(raw: &'a [u8]) -> Result<Self, DispositionError> {
             let (raw_kind, name, name_quoted, filename, filename_quoted, ext) = parse_disposition_inner::<false>(raw)?;
             let kind = match (raw_kind.len(), raw_kind[0] | 0x20) {
-                (6, b'i') if crate::eq_ascii_ci_fast(raw_kind, b"inline") => DispositionType::Inline,
-                (10, b'a') if crate::eq_ascii_ci_fast(raw_kind, b"attachment") => DispositionType::Attachment,
-                (9, b'f') if crate::eq_ascii_ci_fast(raw_kind, b"form-data") => DispositionType::FormData,
+                (6, b'i') if eq_ascii_4(raw_kind, 0, b"inli") && (read_le_u16(raw_kind, 4) | 0x2020) == u16::from_le_bytes(*b"ne") => DispositionType::Inline,
+                (10, b'a') if eq_ascii_8(raw_kind, 0, b"attachme") && (read_le_u16(raw_kind, 8) | 0x2020) == u16::from_le_bytes(*b"nt") => DispositionType::Attachment,
+                (9, b'f') if eq_ascii_4(raw_kind, 0, b"form") && raw_kind[4] == b'-' && eq_ascii_4(raw_kind, 5, b"data") => DispositionType::FormData,
                 _ => DispositionType::Other(raw_kind),
             };
             Ok(Self { kind, name, name_quoted, filename, filename_quoted, filename_ext: ext.map(|(_, e)| e) }) }
