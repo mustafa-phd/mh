@@ -37,8 +37,20 @@ case "$(uname -m)" in
         run_step env RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
         ;;
 esac
+run_step bash scripts/miri_verify.sh --check-targets
 if rustup toolchain list 2>/dev/null | grep -q '^nightly' && cargo +nightly miri --version >/dev/null 2>&1; then
     run_step bash scripts/miri_verify.sh --quick
+fi
+missing_quiche_tools=""
+for tool in cmake clang perl go; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        missing_quiche_tools="${missing_quiche_tools:+${missing_quiche_tools}, }${tool}"
+    fi
+done
+if [ -z "$missing_quiche_tools" ]; then
+    run_step cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
+else
+    printf '[pre-push] SKIP: cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings (missing build tools: %s)\n' "$missing_quiche_tools"
 fi
 run_step sh -n .githooks/pre-commit .githooks/pre-push
 run_step bash -n bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh

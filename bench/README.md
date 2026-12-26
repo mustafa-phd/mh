@@ -122,10 +122,9 @@ bash bench/verify/run_security_verify.sh
 #### 4. Rust & Formal / C-ABI Verification Tools
 - **Miri (`cargo +nightly miri test`)**:
   ```bash
-  rustup toolchain install nightly --component miri
-  for pkg in marbhttp-header marbhttp-header-secure marbhttp-body marbhttp-body-secure marbhttp-h2 marbhttp-h3; do
-      cargo +nightly miri test --no-default-features --test suite -p "$pkg"
-  done
+  rustup toolchain install nightly --component miri rust-src
+  ./scripts/miri_verify.sh          # full scalar/SWAR + unsafe-free no_std suites
+  ./scripts/miri_verify.sh --quick  # faster subset (also run by .githooks/pre-push)
   ```
 - **Kani (`cargo kani -p bench`)**: `cargo install --locked kani-verifier && cargo kani setup && cargo kani -p bench`
 - **Rust deductive / specification verifiers**: **Verus** (`VERUS_DIR` / `verus`), **Prusti** (`PRUSTI_DIR` / `cargo-prusti`)

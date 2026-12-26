@@ -48,5 +48,4 @@ run_step cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp
 run_step cargo clippy --no-deps --workspace --all-targets -- -D warnings
 run_step cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
 run_step cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
-run_step cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
 run_step cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
