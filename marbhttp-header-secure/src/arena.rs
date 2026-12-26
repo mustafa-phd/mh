@@ -257,24 +257,43 @@ compact_items! {
         #[doc = "Removes `key`, returning `true` if it was present."] #[inline] pub fn remove(&mut self, key: u64) -> bool {
             if key == INTMAP_EMPTY { if !self.has_max { return false; } (self.has_max, self.table.len) = (false, self.table.len - 1); return true; }
             let Some(i) = self.table.find(key) else { return false }; self.table.delete_at(i, |_, _| {}); true } }
-    /// Bounded O(1) integer set with FIFO ring eviction, backed by [`IntSet`] and a `VecDeque<u64>`.
-    #[derive(Clone, Debug, Default)] pub struct BoundedIdSet { queue: VecDeque<u64>, set: IntSet }
+    /// Bounded O(1) integer set with FIFO ring eviction and optional O(1) monotonic watermark compaction.
+    #[derive(Clone, Debug, Default)] pub struct BoundedIdSet { contiguous_below: u64, queue: VecDeque<u64>, set: IntSet }
     impl BoundedIdSet {
-        #[doc = "Creates an empty [`BoundedIdSet`]."] #[inline(always)] pub const fn new() -> Self { Self { queue: VecDeque::new(), set: IntSet::new() } }
-        #[doc = "Creates an empty [`BoundedIdSet`] with an explicit deterministic hash `seed`."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { queue: VecDeque::new(), set: IntSet::with_seed(seed) } }
-        #[doc = "Returns the number of IDs currently tracked."] #[inline(always)] pub const fn len(&self) -> usize { self.set.len() }
-        #[doc = "Returns `true` if no IDs are currently tracked."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.set.is_empty() }
-        #[doc = "Returns `true` if `id` is present in this set."] #[inline(always)] pub fn contains(&self, id: u64) -> bool { self.set.contains(id) }
-        #[doc = "Clears all tracked IDs while retaining allocated capacity."] #[inline] pub fn clear(&mut self) { self.queue.clear(); self.set.clear(); }
-        #[doc = "Inserts `id` with O(1) FIFO eviction when `len >= cap`, returning `true` if `id` was newly added."]
-        #[inline] pub fn insert(&mut self, id: u64, cap: usize) -> bool {
-            if cap == 0 || !self.set.insert(id) { return false; }
-            while self.queue.len() >= cap {
-                if let Some(old) = self.queue.pop_front() { self.set.remove(old); }
+        #[doc = "Creates an empty [`BoundedIdSet`]."] #[inline(always)] pub const fn new() -> Self { Self { contiguous_below: 0, queue: VecDeque::new(), set: IntSet::new() } }
+        #[doc = "Creates an empty [`BoundedIdSet`] with an explicit deterministic hash `seed`."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { contiguous_below: 0, queue: VecDeque::new(), set: IntSet::with_seed(seed) } }
+        #[doc = "Returns the number of explicitly tracked IDs above the contiguous watermark."] #[inline(always)] pub const fn len(&self) -> usize { self.set.len() }
+        #[doc = "Returns `true` if no IDs are explicitly tracked above the contiguous watermark."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.set.is_empty() }
+        #[doc = "Returns the exclusive monotonic watermark below which all IDs are compacted."] #[inline(always)] pub const fn contiguous_below(&self) -> u64 { self.contiguous_below }
+        #[doc = "Returns `true` if `id` is present in this set (either below the watermark or explicitly stored)."] #[inline(always)] pub fn contains(&self, id: u64) -> bool { id < self.contiguous_below || self.set.contains(id) }
+        #[doc = "Clears all tracked IDs and resets the monotonic watermark while retaining allocated capacity."] #[inline] pub fn clear(&mut self) { self.contiguous_below = 0; self.queue.clear(); self.set.clear(); }
+        #[doc = "Removes an explicitly stored `id` above the watermark in O(1), returning `true` if it was present."] #[inline] pub fn remove(&mut self, id: u64) -> bool {
+            let removed = self.set.remove(id);
+            if removed {
+                if self.set.is_empty() { self.queue.clear(); }
+                else { while self.queue.front().is_some_and(|&f| !self.set.contains(f)) { self.queue.pop_front(); } }
             }
+            removed }
+        #[doc = "Retains only explicitly stored IDs matching `keep`, keeping the FIFO eviction queue synchronized."] #[inline] pub fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) {
+            self.queue.retain(|&id| if !self.set.contains(id) { false } else if keep(id) { true } else { self.set.remove(id); false }); }
+        #[doc = "Inserts `id` with O(1) FIFO eviction when `len >= cap`, returning `true` if `id` was newly added."] #[inline] pub fn insert(&mut self, id: u64, cap: usize) -> bool {
+            if cap == 0 || id < self.contiguous_below || !self.set.insert(id) { return false; }
             self.queue.push_back(id);
-            true
-        } }
+            while self.set.len() > cap {
+                if let Some(old) = self.queue.pop_front() { self.set.remove(old); } else { break; }
+            }
+            if self.queue.len() > cap.max(16).saturating_mul(2) { self.queue.retain(|&x| self.set.contains(x)); }
+            true }
+        #[doc = "Inserts `id` with O(1) sequential `contiguous_below` watermark compaction and bounded FIFO tracking for out-of-order IDs above the watermark."] #[inline] pub fn insert_monotonic(&mut self, id: u64, cap: usize) -> bool {
+            if id < self.contiguous_below { return false; }
+            if id == self.contiguous_below && id < u64::MAX {
+                self.contiguous_below += 1;
+                while self.contiguous_below < u64::MAX && self.set.remove(self.contiguous_below) { self.contiguous_below += 1; }
+                if self.set.is_empty() { self.queue.clear(); }
+                else { while self.queue.front().is_some_and(|&f| !self.set.contains(f)) { self.queue.pop_front(); } }
+                return true;
+            }
+            self.insert(id, cap) } }
     /// Key/link handle representation for zero-overhead intrusive doubly-linked lists (`u32` uses `u32::MAX` sentinel; `u64` uses `Option<u64>`).
     pub trait IntrusiveKey: Copy + Eq { #[doc = "Stored link handle type."] type Link: Copy + Eq + core::fmt::Debug; #[doc = "Empty link sentinel."] const NONE: Self::Link; #[doc = "Wraps a key into a non-empty link handle."] fn to_link(self) -> Self::Link; #[doc = "Unwraps a link handle, returning `None` if empty."] fn from_link(link: Self::Link) -> Option<Self>; }
     impl IntrusiveKey for u32 { type Link = u32; const NONE: u32 = u32::MAX; #[inline(always)] fn to_link(self) -> u32 { self } #[inline(always)] fn from_link(link: u32) -> Option<u32> { (link != u32::MAX).then_some(link) } }

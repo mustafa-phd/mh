@@ -1,7 +1,7 @@
 pub use crate::_swar::next_intmap_seed;
 #[cfg(feature = "alloc")]
 pub use crate::arena::*;
-use crate::{bail_if, compact_items, doc_enum, huffman, impl_error_display, pub_consts, read_le_u32, read_le_u64, sink::write_atomic, ByteSink, SinkOverflow, SliceSink};
+use crate::{bail_if, compact_items, doc_enum, huffman, impl_error_display, pub_consts, sink::write_atomic, ByteSink, SinkOverflow, SliceSink};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
@@ -111,10 +111,20 @@ compact_items! {
         let m = h.wrapping_mul(0x9e37_79b9_7f4a_7c15); m ^ (m >> 32) }
     #[doc = "SWAR-accelerated byte-slice equality check for equal-length slices."] #[doc(hidden)] #[inline(always)] pub fn eq_bytes_swar(a: &[u8], b: &[u8]) -> bool {
         let len = a.len(); if len != b.len() { return false; }
-        if len >= 8 {
-            let mut i = 0usize; while i + 8 <= len { if read_le_u64(a, i) != read_le_u64(b, i) { return false; } i += 8; }
-            read_le_u64(a, len - 8) == read_le_u64(b, len - 8)
-        } else if len >= 4 { read_le_u32(a, 0) == read_le_u32(b, 0) && read_le_u32(a, len - 4) == read_le_u32(b, len - 4) } else { a == b } }
+        #[inline(always)] fn xor4(x: &[u8; 4], y: &[u8; 4]) -> u32 { u32::from_ne_bytes(*x) ^ u32::from_ne_bytes(*y) }
+        #[inline(always)] fn xor8(x: &[u8; 8], y: &[u8; 8]) -> u64 { u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y) }
+        if len >= 32 {
+            let (la, lb) = (a.last_chunk::<32>().unwrap(), b.last_chunk::<32>().unwrap()); let mut acc = [0u64; 4];
+            for i in 0..4 { acc[i] = xor8(la[i * 8..].first_chunk::<8>().unwrap(), lb[i * 8..].first_chunk::<8>().unwrap()); }
+            let ((ca, _), (cb, _)) = (a.as_chunks::<32>(), b.as_chunks::<32>());
+            for (x, y) in ca.iter().zip(cb) { for i in 0..4 { acc[i] |= xor8(x[i * 8..].first_chunk::<8>().unwrap(), y[i * 8..].first_chunk::<8>().unwrap()); } }
+            (acc[0] | acc[1] | acc[2] | acc[3]) == 0
+        } else if len >= 8 {
+            let mut d = xor8(a.first_chunk::<8>().unwrap(), b.first_chunk::<8>().unwrap()) | xor8(a.last_chunk::<8>().unwrap(), b.last_chunk::<8>().unwrap());
+            if len > 16 { d |= xor8(a[8..].first_chunk::<8>().unwrap(), b[8..].first_chunk::<8>().unwrap()) | xor8(a[len - 16..].first_chunk::<8>().unwrap(), b[len - 16..].first_chunk::<8>().unwrap()); }
+            d == 0
+        } else if len >= 4 { (xor4(a.first_chunk::<4>().unwrap(), b.first_chunk::<4>().unwrap()) | xor4(a.last_chunk::<4>().unwrap(), b.last_chunk::<4>().unwrap())) == 0 }
+        else { len == 0 || ((a[0] ^ b[0]) | (a[len >> 1] ^ b[len >> 1]) | (a[len - 1] ^ b[len - 1])) == 0 } }
     #[cold] #[inline(never)] fn copy_long_cold(dst: &mut [u8], src: &[u8]) {
         let len = src.len();
         if len <= 64 { dst[..32].copy_from_slice(&src[..32]); dst[len - 32..len].copy_from_slice(&src[len - 32..len]); } else { dst[..len].copy_from_slice(src); } }

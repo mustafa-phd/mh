@@ -264,6 +264,151 @@ static void cleanup_enc_ctx(void *vctx) {
     }
 }
 
+typedef struct {
+    nghttp3_conn *conn;
+    uint8_t *framed;
+    size_t framed_len;
+    size_t expected_count;
+    int64_t next_stream_id;
+    size_t acc;
+    size_t hdrs;
+} Nghttp3ValCtx;
+
+static int on_val_recv_header(nghttp3_conn *conn, int64_t stream_id, int32_t token, nghttp3_rcbuf *name, nghttp3_rcbuf *value, uint8_t flags, void *user_data, void *stream_user_data) {
+    (void)conn;
+    (void)stream_id;
+    (void)token;
+    (void)flags;
+    (void)stream_user_data;
+    Nghttp3ValCtx *ctx = (Nghttp3ValCtx *)user_data;
+    ctx->acc += nghttp3_rcbuf_get_buf(name).len + nghttp3_rcbuf_get_buf(value).len;
+    ctx->hdrs++;
+    return 0;
+}
+
+static int init_val_ctx(void *vctx) {
+    Nghttp3ValCtx *ctx = (Nghttp3ValCtx *)vctx;
+    nghttp3_callbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.recv_header = on_val_recv_header;
+    nghttp3_settings settings;
+    nghttp3_settings_default(&settings);
+    if (nghttp3_conn_server_new(&ctx->conn, &cbs, &settings, nghttp3_mem_default(), ctx) != 0) {
+        return 1;
+    }
+    nghttp3_conn_set_max_client_streams_bidi(ctx->conn, 1000000000ULL);
+    ctx->next_stream_id = 0;
+    return 0;
+}
+
+static size_t encode_quic_varint_u64(uint8_t *dst, uint64_t v) {
+    if (v < 64) {
+        dst[0] = (uint8_t)v;
+        return 1;
+    }
+    if (v < 16384) {
+        dst[0] = (uint8_t)(0x40 | (v >> 8));
+        dst[1] = (uint8_t)(v & 0xff);
+        return 2;
+    }
+    dst[0] = (uint8_t)(0x80 | ((v >> 24) & 0x3f));
+    dst[1] = (uint8_t)((v >> 16) & 0xff);
+    dst[2] = (uint8_t)((v >> 8) & 0xff);
+    dst[3] = (uint8_t)(v & 0xff);
+    return 4;
+}
+
+static void bind_val_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
+    Nghttp3ValCtx *ctx = (Nghttp3ValCtx *)vctx;
+    free(ctx->framed);
+    ctx->framed = (uint8_t *)malloc(len + 10);
+    ctx->framed_len = 0;
+    ctx->expected_count = expected_count;
+    if (!ctx->framed) {
+        return;
+    }
+    size_t pos = 0;
+    ctx->framed[pos++] = 0x01; /* HTTP/3 HEADERS frame type */
+    pos += encode_quic_varint_u64(ctx->framed + pos, (uint64_t)len);
+    memcpy(ctx->framed + pos, buf, len);
+    ctx->framed_len = pos + len;
+}
+
+static void cleanup_val_ctx(void *vctx) {
+    Nghttp3ValCtx *ctx = (Nghttp3ValCtx *)vctx;
+    free(ctx->framed);
+    ctx->framed = NULL;
+    if (ctx->conn) {
+        nghttp3_conn_del(ctx->conn);
+        ctx->conn = NULL;
+    }
+}
+
+static size_t validate_headers_once(void *vctx) {
+    Nghttp3ValCtx *ctx = (Nghttp3ValCtx *)vctx;
+    if (!ctx->framed || ctx->framed_len == 0) {
+        return 0;
+    }
+    if (ctx->next_stream_id >= 1024) {
+        if (ctx->conn) {
+            nghttp3_conn_del(ctx->conn);
+            ctx->conn = NULL;
+        }
+        if (init_val_ctx(ctx) != 0) {
+            return 0;
+        }
+    }
+    int64_t sid = ctx->next_stream_id;
+    ctx->next_stream_id += 4;
+    ctx->acc = 0;
+    ctx->hdrs = 0;
+    nghttp3_ssize rv = nghttp3_conn_read_stream2(ctx->conn, sid, ctx->framed, ctx->framed_len, 0, 0);
+    nghttp3_conn_close_stream(ctx->conn, sid, 0);
+    if (rv < 0 || (size_t)rv != ctx->framed_len) {
+        return 0;
+    }
+    if (ctx->expected_count != 0 && ctx->hdrs != ctx->expected_count) {
+        return 0;
+    }
+    return ctx->acc;
+}
+
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+} Nghttp3HdrCtx;
+
+static void bind_hdr_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
+    (void)expected_count;
+    Nghttp3HdrCtx *ctx = (Nghttp3HdrCtx *)vctx;
+    ctx->buf = buf;
+    ctx->len = len;
+}
+
+static size_t decode_h3_frame_header_once(void *vctx) {
+    Nghttp3HdrCtx *ctx = (Nghttp3HdrCtx *)vctx;
+    const uint8_t *p = ctx->buf;
+    const uint8_t *end = ctx->buf + ctx->len;
+    if (p >= end) {
+        return 0;
+    }
+    size_t need = (size_t)1u << (p[0] >> 6);
+    if ((size_t)(end - p) < need) {
+        return 0;
+    }
+    int64_t ftype = 0, flen = 0;
+    p = nghttp3_get_varint(&ftype, p);
+    if (p >= end) {
+        return 0;
+    }
+    need = (size_t)1u << (p[0] >> 6);
+    if ((size_t)(end - p) < need) {
+        return 0;
+    }
+    p = nghttp3_get_varint(&flen, p);
+    return (size_t)ftype + (size_t)flen + (size_t)(p - ctx->buf);
+}
+
 int main(int argc, char **argv) {
     BenchPayload payloads[BENCH_MAX_PAYLOADS];
     size_t count = 0;
@@ -277,9 +422,19 @@ int main(int argc, char **argv) {
     memset(&ctx, 0, sizeof(ctx));
     rc = bench_run_codec_suite_loaded(payloads, count, "h3", "nghttp3", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
     if (rc == 0) {
+        Nghttp3ValCtx vctx;
+        memset(&vctx, 0, sizeof(vctx));
+        rc = bench_run_loaded_payloads(payloads, count, "h3-validate", NULL, "h3", "nghttp3", init_val_ctx, NULL, bind_val_payload, validate_headers_once, cleanup_val_ctx, &vctx);
+    }
+    if (rc == 0) {
         Nghttp3EncCtx ectx;
         memset(&ectx, 0, sizeof(ectx));
         rc = bench_run_loaded_payloads(payloads, count, "h3-encode", NULL, "h3", "nghttp3", init_enc_ctx, warm_enc_ctx, bind_enc_payload, encode_once, cleanup_enc_ctx, &ectx);
+    }
+    if (rc == 0) {
+        Nghttp3HdrCtx hctx;
+        memset(&hctx, 0, sizeof(hctx));
+        rc = bench_run_named_payload_loaded(payloads, count, "h3-frame", "h3_frame_header_decode", "h3", "nghttp3", NULL, bind_hdr_payload, decode_h3_frame_header_once, NULL, &hctx);
     }
     /* Note: nghttp3_conn_read_stream2() is stateful (connection + QPACK inflation), so it is excluded from stateless marb-h3-frame-data-large. */
     if (rc == 0) {

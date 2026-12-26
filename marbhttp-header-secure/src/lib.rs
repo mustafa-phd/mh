@@ -58,6 +58,8 @@ pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1
 pub use http1_encode::{encode_http1_request_head_map, encode_http1_response_head_map};
 pub use known_header::{classify_known_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 pub use priority::{sfv, ExtensiblePriority};
+#[cfg(feature = "alloc")]
+pub use sink::BoundedVecSink;
 pub use sink::{ByteSink, SinkOverflow, SliceSink};
 pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
 pub use validate::{is_forbidden_trailer_name, validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, FramingState};

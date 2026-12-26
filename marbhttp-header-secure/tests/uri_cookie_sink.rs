@@ -346,5 +346,58 @@ mod uri_rfc_guards {
             for ok in [b"[::1]:443".as_slice(), b"[2001:db8::1]:8080", b"[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:443", b"[::ffff:192.0.2.128]:8443", b"[fe80::1ff:fe23:4567:890a]"] { assert!(parse_authority(ok, Span { off: 0, len: ok.len() as u32 }).is_ok()); }
             for bad in [b"[2001:db8:::1]:443".as_slice(), b"[2001:db8:85a3:0:0:8a2e:370:7334:1]:443", b"[::ffff:999.0.2.1]:443", b"[2001:db8::g]:443"] { assert!(parse_authority(bad, Span { off: 0, len: bad.len() as u32 }).is_err()); }
         }
+        #[test] fn compact_body_tracker_16b_and_edge_cases() {
+            use marbhttp_header_secure::binary_http::{BodyTracker, BodyTrackerError};
+            assert_eq!(core::mem::size_of::<BodyTracker>(), 16);
+            assert_eq!(BodyTracker::new(Some(11), 10).unwrap_err(), BodyTrackerError::BodyTooLarge);
+            let mut exact = BodyTracker::new(Some(10), 10).unwrap();
+            assert_eq!((exact.push(0), exact.push(4), exact.finish()), (Ok(()), Ok(()), Err(BodyTrackerError::ContentLengthMismatch)));
+            assert_eq!(exact.push(7), Err(BodyTrackerError::ContentLengthMismatch));
+            assert_eq!((exact.push(6), exact.finish(), exact.push(1)), (Ok(()), Ok(()), Err(BodyTrackerError::ContentLengthMismatch)));
+            let mut zero = BodyTracker::new(Some(0), 0).unwrap();
+            assert_eq!((zero.push(0), zero.finish(), zero.push(1)), (Ok(()), Ok(()), Err(BodyTrackerError::ContentLengthMismatch)));
+            let mut stream = BodyTracker::new(None, 8).unwrap();
+            assert_eq!((stream.push(5), stream.finish(), stream.push(4), stream.push(3), stream.push(1)), (Ok(()), Ok(()), Err(BodyTrackerError::BodyTooLarge), Ok(()), Err(BodyTrackerError::BodyTooLarge)));
+            let mut tunnel = BodyTracker::new(None, u64::MAX).unwrap();
+            assert_eq!((tunnel.push(usize::MAX), tunnel.finish()), (Ok(()), Ok(())));
+            let mut max_cl = BodyTracker::new(Some(u64::MAX), u64::MAX).unwrap();
+            assert_eq!((max_cl.push(1), max_cl.finish()), (Ok(()), Err(BodyTrackerError::ContentLengthMismatch)));
+        }
+        #[cfg(feature = "alloc")] #[test] fn bounded_vec_sink_and_monotonic_id_set() {
+            extern crate alloc;
+            use marbhttp_header_secure::{binary_http::{write_atomic, BoundedIdSet}, BoundedVecSink, ByteSink, SinkOverflow};
+            let mut buf = alloc::vec::Vec::new();
+            let mut sink = BoundedVecSink::new(&mut buf, 10);
+            assert!(!sink.is_unbounded() && sink.limit() == 10 && sink.remaining() == 10 && sink.is_empty());
+            sink.reserve(1000);
+            assert_eq!((sink.try_push(b'a'), sink.try_extend_from_slice(b"bcde"), sink.try_extend_zeros(2), sink.len(), sink.remaining()), (Ok(()), Ok(()), Ok(()), 7, 3));
+            assert_eq!(sink.try_extend_from_slice(b"1234"), Err(SinkOverflow));
+            let claimed = sink.try_claim_slice(3).unwrap();
+            claimed.copy_from_slice(b"xyz");
+            assert_eq!((sink.as_slice(), sink.remaining()), (b"abcde\0\0xyz".as_slice(), 0));
+            assert_eq!((sink.try_push(b'!'), sink.try_claim_slice(1)), (Err(SinkOverflow), None));
+            sink.truncate(5);
+            assert_eq!(write_atomic(&mut sink, |s| { s.try_extend_from_slice(b"1234")?; s.try_extend_from_slice(b"56") }), Err(SinkOverflow));
+            assert_eq!(sink.as_slice(), b"abcde");
+            sink.clear();
+            assert!(sink.is_empty() && sink.remaining() == 10);
+            let mut ids = BoundedIdSet::with_seed(13);
+            for i in 0..16u64 { assert!(ids.insert_monotonic(i, 4)); }
+            assert_eq!((ids.contiguous_below(), ids.len(), ids.is_empty()), (16, 0, true));
+            assert!(!ids.insert_monotonic(5, 4) && ids.contains(0) && ids.contains(15) && !ids.contains(16));
+            assert!(ids.insert_monotonic(17, 4) && ids.insert_monotonic(18, 4) && ids.insert_monotonic(20, 4));
+            assert_eq!((ids.contiguous_below(), ids.len()), (16, 3));
+            assert!(ids.insert_monotonic(16, 4));
+            assert_eq!((ids.contiguous_below(), ids.len(), ids.contains(17), ids.contains(18), ids.contains(20)), (19, 1, true, true, true));
+            assert!(ids.remove(20) && !ids.remove(20) && ids.is_empty());
+            assert!(ids.insert(30, 3) && ids.insert(31, 3) && ids.insert(32, 3));
+            ids.retain(|x| x != 31);
+            assert_eq!((ids.len(), ids.contains(30), ids.contains(31), ids.contains(32)), (2, true, false, true));
+            assert!(ids.insert(33, 3) && ids.insert(34, 3));
+            assert_eq!((ids.len(), ids.contains(30), ids.contains(32), ids.contains(33), ids.contains(34)), (3, false, true, true, true));
+            assert!(ids.insert_monotonic(u64::MAX, 4) && ids.contains(u64::MAX));
+            ids.clear();
+            assert_eq!((ids.contiguous_below(), ids.len(), ids.contains(0), ids.contains(u64::MAX)), (0, 0, false, false));
+        }
     }
 }

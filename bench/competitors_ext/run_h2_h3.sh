@@ -113,7 +113,9 @@ import sys
 path = sys.argv[1]
 HEADER_BYTES = {
     "quic_initial_header_decode": 26,
+    "quic_initial_header_encode": 26,
     "quic_short_header_decode": 9,
+    "quic_short_header_encode": 9,
 }
 lines = open(path, "r", encoding="utf-8").readlines()
 out = []
@@ -580,6 +582,9 @@ PY
             "${PYTHON_BIN}" - "${src}/quinn-proto/src/packet.rs" "${proj}/src/packet_hdr.rs" <<'PY'
 import sys
 text = open(sys.argv[1], "r", encoding="utf-8").read()
+hdr_enc_start = text.index("    pub(crate) fn encode(&self, w: &mut Vec<u8>) -> PartialEncode {")
+hdr_enc_end = text.index("\n    /// Whether the packet is encrypted on the wire", hdr_enc_start)
+hdr_encode_impl = text[hdr_enc_start:hdr_enc_end].replace("use Header::*;", "use EncodeHeader::*;").replace("pub(crate) fn encode(", "pub fn encode(")
 hdr_dec_start = text.index("    /// Decode a plain header from given buffer")
 hdr_dec_end = text.index("\n/// Header of an Initial packet, before decryption", hdr_dec_start)
 hdr_decode_impl = text[hdr_dec_start:hdr_dec_end]
@@ -592,21 +597,26 @@ cid_parser_block = text[cid_parser_start:cid_parser_end]
 lht_start = cid_parser_end
 lht_end = text.index("\n/// Packet decode error", lht_start)
 lht_block = text[lht_start:lht_end]
-module = f"""// Auto-extracted upstream QUIC header decode from pinned quinn-rs/quinn (quinn-proto/src/packet.rs), zero TLS deps.
+module = f"""// Auto-extracted upstream QUIC header decode & encode from pinned quinn-rs/quinn (quinn-proto/src/packet.rs), zero TLS deps.
 use std::io;
-use std::ops::Range;
-use bytes::Buf;
-use crate::coding::{{BufExt, UnexpectedEnd}};
+use std::ops::{{Deref, Range}};
+use bytes::{{Buf, BufMut, Bytes}};
+use crate::coding::{{BufExt, BufMutExt, UnexpectedEnd}};
 
 const LONG_HEADER_FORM: u8 = 0x80;
 const FIXED_BIT: u8 = 0x40;
 const SPIN_BIT: u8 = 0x20;
+const KEY_PHASE_BIT: u8 = 0x04;
 const MAX_CID_SIZE: usize = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConnectionId {{
     len: u8,
     bytes: [u8; MAX_CID_SIZE],
+}}
+impl Deref for ConnectionId {{
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {{ &self.bytes[..self.len as usize] }}
 }}
 impl ConnectionId {{
     pub fn len(&self) -> usize {{ self.len as usize }}
@@ -623,6 +633,10 @@ impl ConnectionId {{
         }}
         Some(Self::from_buf(r, len))
     }}
+    pub fn encode_long(&self, w: &mut impl BufMut) {{
+        w.write(self.len);
+        w.put_slice(&self.bytes[..self.len as usize]);
+    }}
 }}
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -632,6 +646,31 @@ pub enum PacketDecodeError {{
 }}
 impl From<UnexpectedEnd> for PacketDecodeError {{
     fn from(_: UnexpectedEnd) -> Self {{ Self::InvalidHeader("unexpected end of packet") }}
+}}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum PacketNumber {{ U8(u8), U16(u16), U24(u32), U32(u32) }}
+impl PacketNumber {{
+    pub fn len(self) -> usize {{ match self {{ Self::U8(_) => 1, Self::U16(_) => 2, Self::U24(_) => 3, Self::U32(_) => 4 }} }}
+    pub fn tag(self) -> u8 {{ match self {{ Self::U8(_) => 0b00, Self::U16(_) => 0b01, Self::U24(_) => 0b10, Self::U32(_) => 0b11 }} }}
+    pub fn encode<W: BufMut>(self, w: &mut W) {{ match self {{ Self::U8(x) => w.write(x), Self::U16(x) => w.write(x), Self::U24(x) => w.put_uint(u64::from(x), 3), Self::U32(x) => w.write(x) }} }}
+}}
+
+#[derive(Clone, Debug)]
+pub struct InitialHeader {{ pub dst_cid: ConnectionId, pub src_cid: ConnectionId, pub token: Bytes, pub number: PacketNumber, pub version: u32 }}
+
+pub struct PartialEncode {{ pub start: usize, pub header_len: usize, pn: Option<(usize, bool)> }}
+
+#[derive(Clone, Debug)]
+pub enum EncodeHeader {{
+    Initial(InitialHeader),
+    Long {{ ty: LongType, dst_cid: ConnectionId, src_cid: ConnectionId, number: PacketNumber, version: u32 }},
+    Retry {{ dst_cid: ConnectionId, src_cid: ConnectionId, version: u32 }},
+    Short {{ spin: bool, key_phase: bool, dst_cid: ConnectionId, number: PacketNumber }},
+    VersionNegotiate {{ random: u8, src_cid: ConnectionId, dst_cid: ConnectionId }},
+}}
+impl EncodeHeader {{
+{hdr_encode_impl}
 }}
 
 #[derive(Clone, Debug)]

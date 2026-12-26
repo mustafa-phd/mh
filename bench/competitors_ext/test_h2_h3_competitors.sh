@@ -89,9 +89,19 @@ fi
 if ! grep -q 'hpack_validate' "${SCRIPT_DIR}/nghttp2/bench.c"; then
     fail "nghttp2/bench.c must benchmark hpack_validate"
 fi
-for harness in nghttp3/bench.c ls-qpack/bench.c quiche/src/main.rs hyperium-h3/src/main.rs; do
+for harness in nghttp3/bench.c ls-qpack/bench.c quiche/src/main.rs hyperium-h3/src/main.rs h2o-h3/bench.c; do
     if ! grep -q 'h3-encode' "${SCRIPT_DIR}/${harness}"; then
         fail "H3 harness ${harness} must benchmark h3-encode QPACK encoding payloads"
+    fi
+done
+for harness in nghttp3/bench.c ls-qpack/bench.c quiche/src/main.rs hyperium-h3/src/main.rs; do
+    if ! grep -q 'h3-validate' "${SCRIPT_DIR}/${harness}"; then
+        fail "H3 harness ${harness} must cover h3-validate parity rows"
+    fi
+done
+for harness in ls-qpack/bench.c quiche/src/main.rs hyperium-h3/src/main.rs; do
+    if ! grep -q 'h3-conn' "${SCRIPT_DIR}/${harness}"; then
+        fail "H3 harness ${harness} must cover h3-conn parity rows"
     fi
 done
 for harness in h2o/bench.c common/h2_harness.rs; do
@@ -149,11 +159,21 @@ if ! grep -q 'lsquic_ietf_v1_parse_packet_in_long_begin' "${SCRIPT_DIR}/lsquic/b
    ! grep -q 'lsquic_ietf_v1_parse_packet_in_short_begin' "${SCRIPT_DIR}/lsquic/bench.c"; then
     fail "lsquic/bench.c must invoke upstream lsquic_ietf_v1_parse_packet_in_{long,short}_begin"
 fi
+for harness in quinn/src/main.rs ngtcp2/bench.c; do
+    if ! grep -q 'quic_varint_encode' "${SCRIPT_DIR}/${harness}" || \
+       ! grep -q 'quic_initial_header_encode' "${SCRIPT_DIR}/${harness}" || \
+       ! grep -q 'quic_short_header_encode' "${SCRIPT_DIR}/${harness}"; then
+        fail "QUIC harness ${harness} must benchmark quic_varint_encode, quic_initial_header_encode, and quic_short_header_encode"
+    fi
+done
 if grep -q 'bench_run_named_payload_loaded.*"marb-h3-frame-data-large"' "${SCRIPT_DIR}/nghttp3/bench.c"; then
     fail "nghttp3/bench.c must not run stateful nghttp3_conn_read_stream2() on stateless marb-h3-frame-data-large"
 fi
-if ! grep -q 'h2o_http3_read_frame' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q '"h3-validate"' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
-    fail "h2o-h3/bench.c must use upstream h2o_http3_read_frame and restrict h2o_qpack_parse_request to h3-validate"
+if ! grep -q 'h3_frame_header_decode' "${SCRIPT_DIR}/nghttp3/bench.c"; then
+    fail "nghttp3/bench.c must benchmark stateless h3_frame_header_decode"
+fi
+if ! grep -q 'h2o_http3_read_frame' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q '"h3-validate"' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q 'h2o_qpack_flatten_request' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
+    fail "h2o-h3/bench.c must use upstream h2o_http3_read_frame, restrict h2o_qpack_parse_request to h3-validate, and benchmark h3-encode via h2o_qpack_flatten_request"
 fi
 if ! grep -q '(end - p) < need' "${SCRIPT_DIR}/ngtcp2/bench.c"; then
     fail "ngtcp2/bench.c must bounds-check varint width before calling ngtcp2_get_varint"
@@ -233,10 +253,14 @@ cat > "${tmp_dir}/ext.tsv" <<'EOF'
 kind	payload	parser	wire_bytes	ns_per_iter	m_req_s	gib_s	status
 h3	quic_initial_header_decode	quicly	1200	10.000	100.0000	111.7587	ok
 h3	quic_short_header_decode	quicly	29	2.000	500.0000	13.5042	ok
+h3	quic_initial_header_encode	ngtcp2	1200	10.000	100.0000	111.7587	ok
+h3	quic_short_header_encode	ngtcp2	29	2.000	500.0000	13.5042	ok
 EOF
 normalize_quic_header_tsv "${tmp_dir}/ext.tsv"
 if ! grep -q $'^h3\tquic_initial_header_decode\tquicly\t26\t10.000\t100.0000\t2.4214\tok$' "${tmp_dir}/ext.tsv" || \
-   ! grep -q $'^h3\tquic_short_header_decode\tquicly\t9\t2.000\t500.0000\t4.1910\tok$' "${tmp_dir}/ext.tsv"; then
+   ! grep -q $'^h3\tquic_short_header_decode\tquicly\t9\t2.000\t500.0000\t4.1910\tok$' "${tmp_dir}/ext.tsv" || \
+   ! grep -q $'^h3\tquic_initial_header_encode\tngtcp2\t26\t10.000\t100.0000\t2.4214\tok$' "${tmp_dir}/ext.tsv" || \
+   ! grep -q $'^h3\tquic_short_header_encode\tngtcp2\t9\t2.000\t500.0000\t4.1910\tok$' "${tmp_dir}/ext.tsv"; then
     fail "normalize_quic_header_tsv did not normalize padded QUIC header wire_bytes and GiB/s"
 fi
 pass "convert_marb_proto_json and normalize_quic_header_tsv preserve exact parsed QUIC header bytes (26B/9B)"

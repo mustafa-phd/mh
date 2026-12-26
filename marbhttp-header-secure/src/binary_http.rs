@@ -80,11 +80,12 @@ compact_items! {
     impl From<SinkOverflow> for BinaryHttpError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
     impl From<(u64, u64)> for ValidationProvenance { #[inline(always)] fn from((valid_name, valid_value): (u64, u64)) -> Self { Self { valid_name, valid_value, non_forbidden: 0, valid_pchar: 0 } } }
     /// Per-stream `content-length` and `max_body` framing tracker shared by HTTP/2 and HTTP/3 connections.
-    #[derive(Clone, Copy, Debug)] pub struct BodyTracker { expected: Option<u64>, received: u64, max_body: u64 }
+    #[derive(Clone, Copy, Debug)] pub struct BodyTracker { remaining: u64, has_expected: bool }
+    const _: () = assert!(core::mem::size_of::<BodyTracker>() == 16);
     impl BodyTracker {
-        #[doc = "Creates a new tracker for an optional `expected` `content-length` and `max_body` cap."] #[inline(always)] pub const fn new(expected: Option<u64>, max_body: u64) -> Result<Self, BodyTrackerError> { match expected { Some(cl) if cl > max_body => Err(BodyTrackerError::BodyTooLarge), _ => Ok(Self { expected, received: 0, max_body }) } }
-        #[doc = "Records `len` received body bytes, enforcing `content-length` and `max_body`."] #[inline(always)] pub fn push(&mut self, len: usize) -> Result<(), BodyTrackerError> { let n = len as u64; match self.expected { Some(cl) => bail_if!(n > cl - self.received, BodyTrackerError::ContentLengthMismatch), None => bail_if!(n > self.max_body - self.received, BodyTrackerError::BodyTooLarge) } self.received += n; Ok(()) }
-        #[doc = "Finalizes the stream, verifying exact `content-length` match when declared."] #[inline(always)] pub const fn finish(&self) -> Result<(), BodyTrackerError> { match self.expected { Some(cl) if self.received != cl => Err(BodyTrackerError::ContentLengthMismatch), _ => Ok(()) } } }
+        #[doc = "Creates a new tracker for an optional `expected` `content-length` and `max_body` cap."] #[inline(always)] pub const fn new(expected: Option<u64>, max_body: u64) -> Result<Self, BodyTrackerError> { match expected { Some(cl) if cl > max_body => Err(BodyTrackerError::BodyTooLarge), Some(cl) => Ok(Self { remaining: cl, has_expected: true }), None => Ok(Self { remaining: max_body, has_expected: false }) } }
+        #[doc = "Records `len` received body bytes, enforcing `content-length` and `max_body`."] #[inline(always)] pub fn push(&mut self, len: usize) -> Result<(), BodyTrackerError> { let n = len as u64; bail_if!(n > self.remaining, if self.has_expected { BodyTrackerError::ContentLengthMismatch } else { BodyTrackerError::BodyTooLarge }); self.remaining -= n; Ok(()) }
+        #[doc = "Finalizes the stream, verifying exact `content-length` match when declared."] #[inline(always)] pub const fn finish(&self) -> Result<(), BodyTrackerError> { if self.has_expected && self.remaining != 0 { Err(BodyTrackerError::ContentLengthMismatch) } else { Ok(()) } } }
     #[inline(always)] fn check_eol_at(s: &[u8], i: usize, strict_crlf: bool) -> Result<(usize, usize, bool), SecureError> {
         if s[i] == b'\r' { if s.get(i + 1) == Some(&b'\n') { Ok((i, i + 2, true)) } else { Err(if strict_crlf { SecureError::BareLineEnding } else { SecureError::Parse(ParseError::Invalid) }) } }
         else if strict_crlf { Err(SecureError::BareLineEnding) } else { Ok((i, i + 1, false)) } }
