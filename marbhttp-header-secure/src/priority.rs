@@ -68,9 +68,15 @@ pub mod sfv {
         #[inline(always)] const fn swar_bad_key8(w: u64) -> u64 { (w | (swar_out8(w, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-') & !_swar::word_has_mask(w, b'_'))) & 0x8080_8080_8080_8080 }
         #[inline(always)] fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/'); } r }
         #[inline(always)] fn scan_key_tail(s: &[u8], mut i: usize) -> usize {
+            let Some(&b) = s.get(i) else { return i; };
+            if (CHAR_FLAGS[b as usize] & CF_SFV_KEY) == 0 { return i; }
+            i += 1;
             while i + 8 <= s.len() { let m = swar_bad_key8(read_le_u64(s, i)); if m != 0 { i += (m.trailing_zeros() >> 3) as usize; break; } i += 8; }
             while let Some(&b) = s.get(i) { if (CHAR_FLAGS[b as usize] & CF_SFV_KEY) != 0 { i += 1; } else { break; } } i }
         #[inline(always)] fn scan_token_tail(s: &[u8], mut i: usize) -> usize {
+            let Some(&b) = s.get(i) else { return i; };
+            if (CHAR_FLAGS[b as usize] & CF_SFV_TOKEN) == 0 { return i; }
+            i += 1;
             while i + 8 <= s.len() { let m = swar_bad_alnum8(read_le_u64(s, i)); if m != 0 { i += (m.trailing_zeros() >> 3) as usize; break; } i += 8; }
             while let Some(&c) = s.get(i) { if (CHAR_FLAGS[c as usize] & CF_SFV_TOKEN) != 0 { i += 1; } else { break; } } i }
         #[inline(always)] fn scan_key_end(s: &[u8], start: usize) -> Option<usize> {
@@ -385,6 +391,7 @@ pub mod sfv {
         #[doc = "Unescapes a parsed [`BareItem::String`] slice (`\\\"` and `\\\\`) into `out` without heap allocation."] pub fn unescape_string<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, SfvError> {
             write_atomic(out, |s| walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| Ok(s.try_extend_from_slice(seg)?))) }
         #[inline] fn write_comma_items<S: ByteSink + ?Sized, T>(items: &[T], out: &mut S, mut f: impl FnMut(&T, &mut S) -> Result<(), SfvError>) -> Result<usize, SfvError> {
+            if out.is_unbounded() && !items.is_empty() { out.reserve(items.len() * 8); }
             write_atomic(out, |s| { for (idx, item) in items.iter().enumerate() { if idx > 0 { s.try_extend_from_slice(b", ")?; } f(item, s)?; } Ok(()) }) }
         #[inline] fn write_dict_kv<S: ByteSink + ?Sized>(k: &[u8], m: MemberEntry<'_>, s: &mut S) -> Result<(), SfvError> {
             ensure!(is_valid_key(k), SfvError::InvalidKey); s.try_extend_from_slice(k)?;
@@ -449,8 +456,10 @@ pub mod sfv {
         #[doc = "Transactionally serializes an RFC 9651 List of items into `out`."] pub fn encode_list<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], out: &mut S) -> Result<usize, SfvError> { write_comma_items(items, out, |&(bare, params), s| { write_bare_item(bare, s)?; write_params(params, s) }) }
         #[doc = "Transactionally serializes an RFC 9651 List of items and/or inner lists into `out`."] pub fn encode_list_members<S: ByteSink + ?Sized>(members: &[MemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> { write_comma_items(members, out, |&m, s| write_member_entry(m, s)) }
         #[doc = "Transactionally serializes an RFC 9651 Dictionary of `(key, bare, params)` entries into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins)."] pub fn encode_dict<S: ByteSink + ?Sized>(entries: &[DictEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
+            if out.is_unbounded() && !entries.is_empty() { out.reserve(entries.len() * 12); }
             write_atomic(out, |s| write_dict_dedup(entries.iter().map(|&(k, bare, params)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, MemberEntry::Item(bare, params))) }), s)) }
         #[doc = "Transactionally serializes an RFC 9651 Dictionary supporting both items and inner lists into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins)."] pub fn encode_dict_members<S: ByteSink + ?Sized>(entries: &[DictMemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
+            if out.is_unbounded() && !entries.is_empty() { out.reserve(entries.len() * 12); }
             write_atomic(out, |s| write_dict_dedup(entries.iter().map(|&(k, m)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, m)) }), s)) }
     }
 }

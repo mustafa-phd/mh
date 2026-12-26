@@ -242,7 +242,7 @@ compact_items! {
         #[doc = "Creates an empty, lazily allocated [`IntMap`] (zero heap allocation until first insert; keyed per instance on first allocation)."] #[inline(always)] pub const fn new() -> Self { Self { table: KeyTable::new(), vals: Vec::new(), max_val: None } }
         #[doc = "Creates an empty, lazily allocated [`IntMap`] with an explicit hash `seed` (pass a CSPRNG-derived seed on `no_std` targets without ASLR handling untrusted input)."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), vals: Vec::new(), max_val: None } }
         impl_key_table_meta!();
-        #[doc = "Clears all entries while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) { if self.table.len > 0 { for (k, v) in self.table.keys.iter_mut().zip(&mut self.vals) { if *k != INTMAP_EMPTY { (*k, *v) = (INTMAP_EMPTY, None); } } (self.max_val, self.table.len) = (None, 0); } }
+        #[doc = "Clears all entries while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) { if self.table.len > 0 { if self.table.len > usize::from(self.max_val.is_some()) { for (k, v) in self.table.keys.iter_mut().zip(&mut self.vals) { if *k != INTMAP_EMPTY { (*k, *v) = (INTMAP_EMPTY, None); } } } (self.max_val, self.table.len) = (None, 0); } }
         #[cold] #[inline(never)] fn get_max(&self) -> Option<&V> { self.max_val.as_deref() } #[cold] #[inline(never)] fn get_mut_max(&mut self) -> Option<&mut V> { self.max_val.as_deref_mut() }
         #[cold] #[inline(never)] fn insert_max(&mut self, value: V) -> Option<V> { match &mut self.max_val { Some(b) => Some(core::mem::replace(b, value)), None => { (self.max_val, self.table.len) = (Some(Box::new(value)), self.table.len + 1); None } } }
         #[cold] #[inline(never)] fn remove_max(&mut self) -> Option<V> { let prev = self.max_val.take().map(|b| *b); if prev.is_some() { self.table.len -= 1; } prev }
@@ -270,15 +270,19 @@ compact_items! {
             self.table.delete_at(i, |dst, src| vals[dst] = vals[src].take()); removed }
         #[doc = "Visits every `(key, &mut value)` entry in arbitrary order."] #[inline] pub fn for_each_mut(&mut self, mut f: impl FnMut(u64, &mut V)) { let _ = self.try_for_each_mut::<core::convert::Infallible>(|k, v| { f(k, v); Ok(()) }); }
         #[doc = "Fallibly visits every `(key, &mut value)` entry in arbitrary order."] #[inline] pub fn try_for_each_mut<E>(&mut self, mut f: impl FnMut(u64, &mut V) -> Result<(), E>) -> Result<(), E> {
+            if self.table.len == 0 { return Ok(()); }
+            let has_max = self.max_val.is_some();
             if let Some(v) = self.max_val.as_deref_mut() { f(INTMAP_EMPTY, v)?; }
-            for (&k, v) in self.table.keys.iter().zip(&mut self.vals) { if k != INTMAP_EMPTY && let Some(val) = v.as_mut() { f(k, val)?; } } Ok(()) } }
+            if self.table.len > usize::from(has_max) {
+                for (&k, v) in self.table.keys.iter().zip(&mut self.vals) { if k != INTMAP_EMPTY && let Some(val) = v.as_mut() { f(k, val)?; } }
+            } Ok(()) } }
     /// Lazily allocated O(1) open-addressed integer set keyed by `u64`.
     #[derive(Clone, Debug, Default)] pub struct IntSet { table: KeyTable, has_max: bool }
     impl IntSet {
         #[doc = "Creates an empty [`IntSet`]."] #[inline(always)] pub const fn new() -> Self { Self { table: KeyTable::new(), has_max: false } }
         #[doc = "Creates an empty [`IntSet`] with an explicit hash `seed` (pass a CSPRNG-derived seed on `no_std` targets without ASLR handling untrusted input)."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), has_max: false } }
         impl_key_table_meta!();
-        #[doc = "Clears all keys while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) { if self.table.len > 0 { self.table.keys.fill(INTMAP_EMPTY); (self.has_max, self.table.len) = (false, 0); } }
+        #[doc = "Clears all keys while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) { if self.table.len > 0 { if self.table.len > usize::from(self.has_max) { self.table.keys.fill(INTMAP_EMPTY); } (self.has_max, self.table.len) = (false, 0); } }
         #[doc = "Returns `true` if `key` is in this set."] #[inline(always)] pub fn contains(&self, key: u64) -> bool { if self.table.len == 0 { false } else if key == INTMAP_EMPTY { self.has_max } else { self.table.find(key).is_some() } }
         #[cold] #[inline(never)] fn grow(&mut self) { self.table.rehash_keys(|_, _| {}); }
         #[doc = "Inserts `key`, returning `true` if it was newly added."] #[inline] pub fn insert(&mut self, key: u64) -> bool {
@@ -319,9 +323,11 @@ compact_items! {
             if id < self.contiguous_below { return false; }
             if id == self.contiguous_below && id < u64::MAX {
                 self.contiguous_below += 1;
-                while self.contiguous_below < u64::MAX && self.set.remove(self.contiguous_below) { self.contiguous_below += 1; }
-                if self.set.is_empty() { self.queue.clear(); }
-                else { while self.queue.front().is_some_and(|&f| !self.set.contains(f)) { self.queue.pop_front(); } }
+                if !self.set.is_empty() {
+                    while self.contiguous_below < u64::MAX && self.set.remove(self.contiguous_below) { self.contiguous_below += 1; }
+                    if self.set.is_empty() { self.queue.clear(); }
+                    else { while self.queue.front().is_some_and(|&f| !self.set.contains(f)) { self.queue.pop_front(); } }
+                }
                 return true;
             }
             self.insert(id, cap) } }

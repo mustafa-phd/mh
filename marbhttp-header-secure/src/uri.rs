@@ -32,14 +32,15 @@ compact_items! {
     #[inline] fn parse_port_opt(p: &[u8]) -> Option<Option<u16>> { if p.is_empty() { Some(None) } else { parse_port_u16(p).map(Some) } }
     #[inline(always)] fn hex2_ok(s: &[u8], i: usize) -> bool { s.get(i + 1..i + 3).is_some_and(|x| (HEX_LUT[x[0] as usize] | HEX_LUT[x[1] as usize]) != 0xFF) }
     #[inline(always)] fn hex2_non_ctl(s: &[u8], i: usize) -> bool { s.get(i + 1..i + 3).is_some_and(|x| { let (hi, lo) = (HEX_LUT[x[0] as usize], HEX_LUT[x[1] as usize]); (hi | lo) != 0xFF && { let v = (hi << 4) | lo; v >= 0x20 && v != 0x7f } }) }
-    #[inline(always)] fn parse_v4_oct(s: &[u8], i: usize) -> Option<usize> {
+    #[inline(always)] fn parse_v4_oct<const LAST: bool>(s: &[u8], i: usize) -> Option<usize> {
         let (l, d0) = (s.len(), s.get(i)?.wrapping_sub(b'0')); if d0 > 9 { return None; } let j = i + 1; if d0 == 0 || j >= l || s[j] == b'.' { return Some(j); }
-        let d1 = s[j].wrapping_sub(b'0'); if d1 > 9 { return None; } let k = j + 1; if k >= l || s[k] == b'.' { return Some(k); }
-        let d2 = s[k].wrapping_sub(b'0'); (d2 <= 9 && (d0 as u32) * 100 + (d1 as u32) * 10 + (d2 as u32) <= 255).then_some(k + 1) }
+        let d1 = s[j].wrapping_sub(b'0'); if d1 > 9 { return LAST.then_some(j); } let k = j + 1; if k >= l || s[k] == b'.' { return Some(k); }
+        let d2 = s[k].wrapping_sub(b'0'); if d2 > 9 { return LAST.then_some(k); }
+        ((d0 as u32) * 100 + (d1 as u32) * 10 + (d2 as u32) <= 255).then_some(k + 1) }
     #[inline(always)] fn scan_ipv4_end(s: &[u8], start: usize) -> Option<usize> {
         let (l, mut i) = (s.len(), start); if l - i < 7 { return None; }
-        for oct in 0..4 { let nx = parse_v4_oct(s, i)?; i = nx; if oct < 3 { if i >= l || s[i] != b'.' { return None; } i += 1; } }
-        Some(i) }
+        for _ in 0..3 { i = parse_v4_oct::<false>(s, i)?; if i >= l || s[i] != b'.' { return None; } i += 1; }
+        parse_v4_oct::<true>(s, i) }
     /// Validates a canonical dotted-quad IPv4 literal (`0.0.0.0`..`255.255.255.255`, no leading zeros).
     #[doc(hidden)] #[inline] pub fn _fast_canonical_ipv4(s: &[u8]) -> bool { (7..=15).contains(&s.len()) && scan_ipv4_end(s, 0) == Some(s.len()) }
     /// Parses an optional numeric port starting at `v[i]` up to EOF (or `/` / `?` when `allow_tail` is true).
@@ -191,10 +192,20 @@ compact_items! {
         if q0 != 0 { Some((q0.trailing_zeros() >> shift) as usize) } else { let m = q1(); (m != 0).then(|| off1 + ((m.trailing_zeros() >> shift) as usize)) } }
     #[inline(always)] fn scan_pq_fast(buf: &[u8], off: usize, len: usize, base_off: u32) -> Option<PathAndQuery> {
         let q = if len >= 16 {
-            if len > 32 { return None; } let (c0, c1) = (chunk16(buf, off), chunk16(buf, off + len - 16));
-            if crate::is_nonzero16(crate::or16(bad_pchar(c0), bad_pchar(c1))) { return None; }
-            let q0 = _swar::word_has_mask(read_le_u64(c0, 0), b'?');
-            if q0 != 0 { Some((q0.trailing_zeros() >> 3) as usize) } else { let q1 = _swar::word_has_mask(read_le_u64(c0, 8), b'?'); if q1 != 0 { Some(8 + (q1.trailing_zeros() >> 3) as usize) } else { let q2 = _swar::word_has_mask(read_le_u64(c1, 0), b'?'); if q2 != 0 { Some(len - 16 + (q2.trailing_zeros() >> 3) as usize) } else { let q3 = _swar::word_has_mask(read_le_u64(c1, 8), b'?'); (q3 != 0).then(|| len - 8 + (q3.trailing_zeros() >> 3) as usize) } } }
+            if len <= 32 {
+                let (c0, c1) = (chunk16(buf, off), chunk16(buf, off + len - 16));
+                if crate::is_nonzero16(crate::or16(bad_pchar(c0), bad_pchar(c1))) { return None; }
+                let q0 = byte_mask_16(c0, b'?');
+                if q0 != 0 { Some(q0.trailing_zeros() as usize) } else { let q1 = byte_mask_16(c1, b'?'); (q1 != 0).then(|| len - 16 + q1.trailing_zeros() as usize) }
+            } else if len <= 64 {
+                let (c0, c1, c2, c3) = (chunk16(buf, off), chunk16(buf, off + 16), chunk16(buf, off + len - 32), chunk16(buf, off + len - 16));
+                if crate::is_nonzero16(crate::or16(crate::or16(bad_pchar(c0), bad_pchar(c1)), crate::or16(bad_pchar(c2), bad_pchar(c3)))) { return None; }
+                let q01 = (byte_mask_16(c0, b'?') as u32) | ((byte_mask_16(c1, b'?') as u32) << 16);
+                if q01 != 0 { Some(q01.trailing_zeros() as usize) } else {
+                    let q23 = (byte_mask_16(c2, b'?') as u32) | ((byte_mask_16(c3, b'?') as u32) << 16);
+                    (q23 != 0).then(|| len - 32 + q23.trailing_zeros() as usize)
+                }
+            } else { return None; }
         } else if len >= 8 {
             let (w0, w1) = (read_le_u64(buf, off), read_le_u64(buf, off + len - 8)); if (_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0 { return None; }
             pick_q(_swar::word_has_mask(w0, b'?'), || _swar::word_has_mask(w1, b'?'), len - 8, 3)
@@ -453,38 +464,32 @@ compact_items! {
         Userinfo = 16,
     }
     const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    const ENCODE_SAFE_LUT: [u8; 256] = {
-        let mut t = [0u8; 256];
-        let mut b = 0usize;
-        while b < 256 {
-            let c = b as u8;
-            let unres = matches!(c, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~');
-            let sub = matches!(c, b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=');
-            let pchar = unres || sub || c == b':' || c == b'@';
-            let path = pchar || c == b'/';
-            let query = path || c == b'?';
-            let userinfo = unres || sub || c == b':';
-            t[b] = (unres as u8) | ((pchar as u8) << 1) | ((path as u8) << 2) | ((query as u8) << 3) | ((userinfo as u8) << 4);
-            b += 1;
+    #[inline(always)] const fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
+        let f = crate::CHAR_FLAGS_CONST[b as usize];
+        match set {
+            EncodeSet::Unreserved => (f & crate::CF_URI_UNRES) != 0,
+            EncodeSet::Query => (f & CF_PCHAR_MASK) == 1,
+            EncodeSet::Path => (f & CF_PCHAR_MASK) == 1 && b != b'?',
+            EncodeSet::PathSegment => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/',
+            EncodeSet::Userinfo => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/' && b != b'@',
         }
-        t
-    };
+    }
     #[doc = "Returns the exact byte length produced by [`percent_encode`] for `input` under `set`."]
     #[inline] pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
-        let (mask, mut extra, mut i) = (set as u8, 0usize, 0usize);
+        let (mut extra, mut i) = (0usize, 0usize);
         while i < input.len() {
-            if (ENCODE_SAFE_LUT[input[i] as usize] & mask) == 0 { extra += 2; }
+            if !is_encode_safe(input[i], set) { extra += 2; }
             i += 1;
         }
         input.len().saturating_add(extra)
     }
-    #[cold] #[inline(never)] fn percent_encode_slow<S: ByteSink + ?Sized>(input: &[u8], mask: u8, first: usize, out: &mut S) -> Result<usize, SinkOverflow> {
+    #[cold] #[inline(never)] fn percent_encode_slow<S: ByteSink + ?Sized>(input: &[u8], set: EncodeSet, first: usize, out: &mut S) -> Result<usize, SinkOverflow> {
         if out.is_unbounded() { out.reserve(input.len().saturating_add(16)); }
         write_atomic(out, |o| {
             let mut run = 0usize;
             let mut i = first;
             while i < input.len() {
-                if (ENCODE_SAFE_LUT[input[i] as usize] & mask) == 0 {
+                if !is_encode_safe(input[i], set) {
                     if i > run { o.try_extend_from_slice(&input[run..i])?; }
                     let b = input[i];
                     o.try_extend_from_slice(&[b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0x0f) as usize]])?;
@@ -498,11 +503,10 @@ compact_items! {
     }
     #[doc = "Percent-encodes `input` (RFC 3986 §2.1) using `set`, returning [`Decoded::Borrowed`] zero-copy when all bytes are already safe."]
     #[inline] pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet, out: &mut S) -> Result<Decoded<'a>, SinkOverflow> {
-        let mask = set as u8;
         let mut i = 0usize;
         while i < input.len() {
-            if (ENCODE_SAFE_LUT[input[i] as usize] & mask) == 0 {
-                return Ok(Decoded::Written(percent_encode_slow(input, mask, i, out)?));
+            if !is_encode_safe(input[i], set) {
+                return Ok(Decoded::Written(percent_encode_slow(input, set, i, out)?));
             }
             i += 1;
         }
@@ -515,12 +519,11 @@ compact_items! {
     }
     #[doc = "Percent-encodes `input`, returning [`Cow::Borrowed`] zero-copy when all bytes are safe or [`Cow::Owned`] when encoded."]
     #[cfg(feature = "alloc")] #[inline] pub fn percent_encode_cow(input: &[u8], set: EncodeSet) -> Cow<'_, [u8]> {
-        let mask = set as u8;
         let mut i = 0usize;
         while i < input.len() {
-            if (ENCODE_SAFE_LUT[input[i] as usize] & mask) == 0 {
+            if !is_encode_safe(input[i], set) {
                 let mut out = Vec::with_capacity(input.len().saturating_add(16));
-                let _ = percent_encode_slow(input, mask, i, &mut out);
+                let _ = percent_encode_slow(input, set, i, &mut out);
                 return Cow::Owned(out);
             }
             i += 1;

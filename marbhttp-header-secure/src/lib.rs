@@ -197,10 +197,14 @@ pub mod _swar {
     #[doc = "Skips ASCII OWS (`' '` / `'\\t'`) starting at `i`."] #[inline(always)] pub fn skip_ows(s: &[u8], i: usize) -> usize { super::skip_ows(s, i) }
     #[doc = "Splits `s` on the first `delim` byte using SWAR 8-byte scanning."] #[inline(always)] pub fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) { super::split_byte_swar(s, delim) }
     #[doc = "Scans an RFC 9110 quoted-string body starting at `i`, returning the index of the closing `\"`."] #[inline(always)] pub fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> { super::scan_quoted_checked(s, i, super::is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1) }
+    #[doc = "200-byte two-digit ASCII decimal lookup table (`00`..`99`)."] pub const DEC_PAIRS: &[u8; 200] = super::DEC_PAIRS;
     #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) }
-    #[doc = "Formats `v` as ASCII decimal into `dst`, returning the number of bytes written or `None` if `dst` is too small."] #[inline(always)] pub fn write_u64_slice(mut v: u64, dst: &mut [u8]) -> Option<usize> {
-        let (mut buf, mut i) = ([0u8; 20], 20usize); loop { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
-        let n = 20 - i; dst.get_mut(..n)?.copy_from_slice(&buf[i..]); Some(n) }
+    #[doc = "Formats `v` as ASCII decimal into `dst`, returning the number of bytes written or `None` if `dst` is too small."] #[inline(always)] pub fn write_u64_slice(v: u64, dst: &mut [u8]) -> Option<usize> {
+        let mut buf = [0u8; 20];
+        let start = super::fmt_u64_back(v, &mut buf);
+        let n = 20 - start;
+        dst.get_mut(..n)?.copy_from_slice(&buf[start..]);
+        Some(n) }
     #[doc = "Returns `true` when `b` is a forbidden RFC 9110 control byte (`< 0x20` except `\\t`, or `0x7F`)."] #[inline(always)] pub const fn is_ctl_byte(b: u8) -> bool { super::is_ctl_byte(b) }
     #[doc = "Returns `true` when `b` is a valid HTTP/1.x field-value byte (strict RFC 9110 or relaxed non-NUL/CR/LF)."] #[inline(always)] pub const fn is_val_byte(b: u8, relaxed: bool) -> bool { if relaxed { b != 0 && b != b'\r' && b != b'\n' } else { !super::is_ctl_byte(b) } }
     #[doc = "Walks RFC 9110 quoted-string body bytes unescaping quoted-pairs, calling `f` for each decoded byte."] #[inline(always)] pub fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> { super::walk_quoted_chunks(raw, bad, ctl_err, syn_err, |chunk| { for &b in chunk { f(b)?; } Ok(()) }) }
@@ -224,7 +228,11 @@ compact_items! {
     #[inline(always)] pub(crate) fn eq_ascii_ci_fast(a: &[u8], b: &[u8]) -> bool {
         let len = a.len(); if len != b.len() { return false; } let mut i = 0usize; while i + 8 <= len {
             let (wa, wb) = (read_le_u64(a, i), read_le_u64(b, i)); let diff = wa ^ wb;
-            if diff != 0 { if (diff & !0x2020_2020_2020_2020) != 0 { return false; } for j in 0..8 { if !a[i + j].eq_ignore_ascii_case(&b[i + j]) { return false; } } } i += 8;
+            if diff != 0 {
+                if (diff & !0x2020_2020_2020_2020) != 0 { return false; }
+                let lc = wa | 0x2020_2020_2020_2020; let lo = lc & 0x7f7f_7f7f_7f7f_7f7f;
+                if ((diff << 2) & !((!lc) & (lo + 0x1f1f_1f1f_1f1f_1f1f) & !(lo + 0x0505_0505_0505_0505) & 0x8080_8080_8080_8080)) != 0 { return false; }
+            } i += 8;
         } while i < len { if !a[i].eq_ignore_ascii_case(&b[i]) { return false; } i += 1; } true }
     #[inline(always)] pub(crate) fn is_standard_method(m: &[u8]) -> bool {
         match m.len() {
@@ -239,7 +247,7 @@ compact_items! {
     #[doc = "The RFC 9110 tchar table, used for header-name validation."] pub const TE_TOKEN_CHARS: [bool; 256] = { let (mut t, mut i) = ([false; 256], 0usize); while i < 256 { (t[i], i) = (matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'), i + 1); } t };
     #[doc = "Shared RFC 9110 tchar lookup table alias for sibling crates."] #[doc(hidden)] pub use TE_TOKEN_CHARS as TOKEN_MAP;
     #[doc = "Shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."] #[doc(hidden)] pub const HEX_LUT: [u8; 256] = { let (mut t, mut i) = ([0xFFu8; 256], 0usize); while i < 256 { (t[i], i) = (match i as u8 { b'0'..=b'9' => i as u8 - b'0', b'a'..=b'f' => i as u8 - b'a' + 10, b'A'..=b'F' => i as u8 - b'A' + 10, _ => 0xFF }, i + 1); } t };
-    pub(crate) const CF_PCHAR_MASK: u16 = 0x0003; pub(crate) const CF_AUTH_TCHAR: u16 = 1 << 2; pub(crate) const CF_AUTH_OWS: u16 = CF_CC_OWS;
+    pub(crate) const CF_PCHAR_MASK: u16 = 0x0003; pub(crate) const CF_AUTH_TCHAR: u16 = 1 << 2; pub(crate) const CF_URI_UNRES: u16 = 1 << 3; pub(crate) const CF_AUTH_OWS: u16 = CF_CC_OWS;
     pub(crate) const CF_AUTH_OWS_COMMA: u16 = 1 << 4; pub(crate) const CF_AUTH_T68: u16 = 1 << 5; pub(crate) const CF_COOKIE: u16 = 1 << 6;
     pub(crate) const CF_SFV_KEY: u16 = 1 << 9; pub(crate) const CF_SFV_TOKEN: u16 = 1 << 10; pub(crate) const CF_SFV_B64: u16 = 1 << 11;
     pub(crate) const CF_CC_NOT_LOWER_TCHAR: u16 = 1 << 12; pub(crate) const CF_CC_UNDERSCORE: u16 = 1 << 13; pub(crate) const CF_CC_OWS: u16 = 1 << 14; pub(crate) const CF_CC_NOT_PCHAR: u16 = 1 << 15;
@@ -252,6 +260,7 @@ compact_items! {
             let not_lt = !tchar || b.is_ascii_uppercase();
             let mut f = pchar;
             if tchar { f |= CF_AUTH_TCHAR; }
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') { f |= CF_URI_UNRES; }
             if ows { f |= CF_AUTH_OWS_COMMA | CF_CC_OWS; } else if b == b',' { f |= CF_AUTH_OWS_COMMA; }
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/') { f |= CF_AUTH_T68; }
             if matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E) { f |= CF_COOKIE; }
@@ -292,8 +301,14 @@ compact_items! {
         } Ok(()) }
     #[inline(always)] pub(crate) fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<usize, E> {
         sink::write_atomic(out, |s| walk_quoted_chunks(raw, bad, ctl_err, syn_err, |seg| Ok(s.try_extend_from_slice(seg)?))) }
-    #[inline(always)] fn write_dec_sink<S: ByteSink + ?Sized>(mut u: u64, neg: bool, out: &mut S) -> Result<(), SinkOverflow> {
-        let (mut buf, mut i) = ([0u8; 21], 21usize); loop { i -= 1; buf[i] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
+    pub(crate) const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+    #[inline(always)] pub(crate) fn fmt_u64_back(mut u: u64, buf: &mut [u8]) -> usize {
+        let mut i = buf.len();
+        while u >= 100 { let rem = (u % 100) as usize * 2; u /= 100; i -= 2; buf[i] = DEC_PAIRS[rem]; buf[i + 1] = DEC_PAIRS[rem + 1]; }
+        if u >= 10 { let rem = (u as usize) * 2; i -= 2; buf[i] = DEC_PAIRS[rem]; buf[i + 1] = DEC_PAIRS[rem + 1]; } else { i -= 1; buf[i] = b'0' + u as u8; }
+        i }
+    #[inline(always)] fn write_dec_sink<S: ByteSink + ?Sized>(u: u64, neg: bool, out: &mut S) -> Result<(), SinkOverflow> {
+        let mut buf = [0u8; 21]; let mut i = fmt_u64_back(u, &mut buf);
         if neg { i -= 1; buf[i] = b'-'; } out.try_extend_from_slice(&buf[i..]) }
     #[inline(always)] pub(crate) fn write_u64_sink<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), SinkOverflow> { write_dec_sink(v, false, out) } #[inline(always)] pub(crate) fn write_i64_sink<S: ByteSink + ?Sized>(v: i64, out: &mut S) -> Result<(), SinkOverflow> { write_dec_sink(v.unsigned_abs(), v < 0, out) }
     #[inline(always)] pub(crate) fn byte_mask_16(c: &[u8; 16], target: u8) -> u16 { let mut m = 0u16; for (i, &b) in c.iter().enumerate() { m |= u16::from(b == target) << i; } m }

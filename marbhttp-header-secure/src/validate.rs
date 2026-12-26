@@ -359,19 +359,20 @@ compact_items! {
         while i < FORBIDDEN_COUNT { len += FORBIDDEN_TRAILERS_DATA[i].0.len(); i += 1; }
         len
     };
-    struct PackedForbiddenTrailers { buf: [u8; FORBIDDEN_BUF_LEN], offsets: [u16; FORBIDDEN_COUNT], lens: [u8; FORBIDDEN_COUNT], masks: [u8; FORBIDDEN_COUNT] }
+    struct PackedForbiddenTrailers { buf: [u8; FORBIDDEN_BUF_LEN], offsets: [u16; FORBIDDEN_COUNT + 1], masks: [u8; FORBIDDEN_COUNT] }
     impl PackedForbiddenTrailers {
-        #[inline(always)] fn entry(&self, idx: usize) -> (&[u8], u8) { let off = self.offsets[idx] as usize; (&self.buf[off..off + self.lens[idx] as usize], self.masks[idx]) }
+        #[inline(always)] fn entry(&self, idx: usize) -> (&[u8], u8) { (&self.buf[self.offsets[idx] as usize..self.offsets[idx + 1] as usize], self.masks[idx]) }
     }
     static FORBIDDEN_TRAILERS: PackedForbiddenTrailers = {
-        let (mut buf, mut offsets, mut lens, mut masks, mut pos, mut i) = ([0u8; FORBIDDEN_BUF_LEN], [0u16; FORBIDDEN_COUNT], [0u8; FORBIDDEN_COUNT], [0u8; FORBIDDEN_COUNT], 0usize, 0usize);
+        let (mut buf, mut offsets, mut masks, mut pos, mut i) = ([0u8; FORBIDDEN_BUF_LEN], [0u16; FORBIDDEN_COUNT + 1], [0u8; FORBIDDEN_COUNT], 0usize, 0usize);
         while i < FORBIDDEN_COUNT {
             let (s, m) = FORBIDDEN_TRAILERS_DATA[i];
-            (offsets[i], lens[i], masks[i]) = (pos as u16, s.len() as u8, m);
+            (offsets[i], masks[i]) = (pos as u16, m);
             let mut j = 0; while j < s.len() { buf[pos + j] = s[j]; j += 1; }
             pos += s.len(); i += 1;
         }
-        PackedForbiddenTrailers { buf, offsets, lens, masks }
+        offsets[FORBIDDEN_COUNT] = pos as u16;
+        PackedForbiddenTrailers { buf, offsets, masks }
     };
     static FORBIDDEN_LEN_MASKS: ([u32; 32], [u32; 32]) = {
         let (mut f, mut l, mut i) = ([0u32; 32], [0u32; 32], 0usize);

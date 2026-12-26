@@ -86,6 +86,7 @@ compact_items! {
                 if (self.raw_ext_mask & (1u8 << idx)) != 0 { encode_raw_quoted(v, s)?; } else { encode_param_val(v, s)?; }
             } ensure!(wrote, ForwardedError::Empty); Ok(()) }
         #[doc = "Transactionally formats this [`ForwardedElement`] into `out`, automatically quoting IPv6/port/host values without double-escaping parsed extensions."] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
+            if out.is_unbounded() { out.reserve(32 + self.host.map_or(0, <[u8]>::len) + self.proto.map_or(0, <[u8]>::len) + self.extension_count as usize * 16); }
             write_atomic(out, |s| self.encode_into(s)) } }
     fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> { write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out) }
     #[doc = "Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation."] pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, ForwardedError> { unescape_quoted_to_sink(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out) }
@@ -99,14 +100,15 @@ compact_items! {
         } if let Some(p) = node.port { out.try_push(b':')?; match p { NodePort::Numeric(n) => write_u64_sink(n as u64, out)?, NodePort::Obfuscated(o) => { ensure!(is_obf(o), ForwardedError::InvalidNode); out.try_extend_from_slice(o)?; } } }
         if needs_quote { out.try_push(b'"')?; } Ok(()) }
     #[inline] fn append_with_existing<'a, S: ByteSink + ?Sized>(existing: Option<&'a [u8]>, out: &mut S, mut step: impl FnMut(&'a [u8]) -> Result<Option<&'a [u8]>, ForwardedError>, write_new: impl FnOnce(&mut S) -> Result<(), ForwardedError>) -> Result<usize, ForwardedError> {
+        let valid_existing = if let Some(trimmed) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
+            let mut rem = trimmed;
+            while let Some(r) = step(rem)? { rem = r; }
+            Some(trimmed)
+        } else { None };
+        if out.is_unbounded() { out.reserve(valid_existing.map_or(0, |e| e.len() + 2) + 32); }
         write_atomic(out, |s| {
-            if let Some(mut rem) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
-                loop {
-                    let next = step(rem)?;
-                    let consumed = rem.len() - next.map_or(0, <[u8]>::len);
-                    s.try_extend_from_slice(&rem[..consumed])?;
-                    match next { Some(r) => rem = r, None => break }
-                }
+            if let Some(trimmed) = valid_existing {
+                s.try_extend_from_slice(trimmed)?;
                 s.try_extend_from_slice(b", ")?;
             }
             write_new(s)
@@ -160,6 +162,7 @@ compact_items! {
     impl<'a> ViaHop<'a> {
         #[doc = "Parses a single RFC 9110 §7.6.3 `Via` hop (`[proto/]version received-by [comment]`)."] #[inline] pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> { parse_via_step(raw, false).map(|(hop, _)| hop) }
         #[doc = "Transactionally encodes this [`ViaHop`] into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
+            if out.is_unbounded() { out.reserve(self.protocol_name.map_or(0, |p| p.len() + 1) + self.protocol_version.len() + 1 + self.received_by.len() + self.comment.map_or(0, |c| c.len() + 1)); }
             write_atomic(out, |s| {
                 if let Some(pn) = self.protocol_name { ensure!(is_tchar(pn), ForwardedError::InvalidVia); s.try_extend_from_slice(pn)?; s.try_push(b'/')?; }
                 ensure!(is_tchar(self.protocol_version), ForwardedError::InvalidVia); s.try_extend_from_slice(self.protocol_version)?; s.try_push(b' ')?;

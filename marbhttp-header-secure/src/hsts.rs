@@ -11,8 +11,7 @@
 //! ```
 
 use crate::{
-    _swar::write_u64_sink, bail_if, compact_items, doc_enum, ensure, eq_ascii_ci_fast, impl_error_display, is_ctl_byte, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows,
-    walk_quoted_chunks, ByteSink, SinkOverflow, SliceSink,
+    bail_if, compact_items, doc_enum, ensure, eq_ascii_ci_fast, impl_error_display, is_ctl_byte, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, skip_ows, walk_quoted_chunks, ByteSink, SinkOverflow, SliceSink,
 };
 use core::fmt;
 
@@ -59,13 +58,13 @@ compact_items! {
         #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { let mut sink = SliceSink::new(dst); self.encode(&mut sink).ok() }
         #[doc = "Encodes this HSTS header value into `out` atomically (truncating `out` on overflow)."]
         #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-            write_atomic(out, |o| {
-                o.try_extend_from_slice(b"max-age=")?;
-                write_u64_sink(self.max_age, o)?;
-                if self.include_sub_domains { o.try_extend_from_slice(b"; includeSubDomains")?; }
-                if self.preload { o.try_extend_from_slice(b"; preload")?; }
-                Ok(())
-            })
+            let mut buf = [0u8; 64];
+            buf[..8].copy_from_slice(b"max-age=");
+            let mut n = 8 + crate::_swar::write_u64_slice(self.max_age, &mut buf[8..]).ok_or(SinkOverflow)?;
+            if self.include_sub_domains { buf[n..n + 19].copy_from_slice(b"; includeSubDomains"); n += 19; }
+            if self.preload { buf[n..n + 9].copy_from_slice(b"; preload"); n += 9; }
+            out.try_extend_from_slice(&buf[..n])?;
+            Ok(n)
         }
     }
 
@@ -128,18 +127,23 @@ compact_items! {
                 ensure!(input[i] == b';', HstsError::InvalidSyntax);
                 i += 1;
             }
-            if eq_ascii_ci_fast(name, b"max-age") {
-                bail_if!(max_age.is_some(), HstsError::DuplicateDirective);
-                let (raw, quoted) = val.ok_or(HstsError::InvalidMaxAge)?;
-                max_age = Some(if quoted { parse_quoted_max_age(raw)? } else { parse_u64_strict(raw)? });
-            } else if eq_ascii_ci_fast(name, b"includesubdomains") {
-                bail_if!(include_sub_domains, HstsError::DuplicateDirective);
-                bail_if!(val.is_some(), HstsError::InvalidSyntax);
-                include_sub_domains = true;
-            } else if eq_ascii_ci_fast(name, b"preload") {
-                bail_if!(preload, HstsError::DuplicateDirective);
-                bail_if!(val.is_some(), HstsError::InvalidSyntax);
-                preload = true;
+            match (name.len(), name[0] | 0x20) {
+                (7, b'm') if eq_ascii_ci_fast(name, b"max-age") => {
+                    bail_if!(max_age.is_some(), HstsError::DuplicateDirective);
+                    let (raw, quoted) = val.ok_or(HstsError::InvalidMaxAge)?;
+                    max_age = Some(if quoted { parse_quoted_max_age(raw)? } else { parse_u64_strict(raw)? });
+                }
+                (17, b'i') if eq_ascii_ci_fast(name, b"includesubdomains") => {
+                    bail_if!(include_sub_domains, HstsError::DuplicateDirective);
+                    bail_if!(val.is_some(), HstsError::InvalidSyntax);
+                    include_sub_domains = true;
+                }
+                (7, b'p') if eq_ascii_ci_fast(name, b"preload") => {
+                    bail_if!(preload, HstsError::DuplicateDirective);
+                    bail_if!(val.is_some(), HstsError::InvalidSyntax);
+                    preload = true;
+                }
+                _ => {}
             }
         }
         let max_age = max_age.ok_or(HstsError::MissingMaxAge)?;
