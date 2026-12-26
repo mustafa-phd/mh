@@ -13,7 +13,8 @@ marbhttp_header_secure::compact_items! {
         for m in [Method::Get, Method::Post, Method::Put, Method::Delete, Method::Options, Method::Trace, Method::Patch] { assert_eq!(RequestMethod::from(m), RequestMethod::Other); }
         for m in [Method::Get, Method::Head, Method::Post, Method::Put, Method::Delete, Method::Connect, Method::Options, Method::Trace, Method::Patch] { let cm = CorsMethod::from(m);
             assert_eq!((parse_request_method(m.as_bytes()).unwrap(), Method::try_from(cm).unwrap()), (cm, m)); }
-        assert!(Method::try_from(CorsMethod::Other(b"PROPFIND")).is_err() && is_connection_option(b"keep-alive, x-forwarded-for", b"X-Forwarded-For") && is_protected_forwarding_header(b"X-Forwarded-For"));
+        assert_eq!(Method::try_from(CorsMethod::Other(b"PROPFIND")), Err(marbhttp_header::cors::CorsError::InvalidMethod));
+        assert!(is_connection_option(b"keep-alive, x-forwarded-for", b"X-Forwarded-For") && is_protected_forwarding_header(b"X-Forwarded-For"));
         for h in [b"Forwarded".as_slice(), b"forwarded", b"X-Forwarded-For", b"x-forwarded-for", b"X-Forwarded-Host", b"X-FORWARDED-HOST", b"X-Forwarded-Proto", b"x-forwarded-proto"] {
             assert!(is_protected_forwarding_header(h), "expected protected: {:?}", core::str::from_utf8(h)); } for h in [b"".as_slice(), b"Host", b"Via", b"X-Forwarded-By", b"Connection", b"X-Custom"] {
             assert!(!is_protected_forwarding_header(h), "unexpected protected: {:?}", core::str::from_utf8(h)); } }
@@ -29,8 +30,8 @@ marbhttp_header_secure::compact_items! {
         for (raw, exp) in [(b"identity;q=0".as_slice(), false), (b"*;q=0", false), (b"gzip, *;q=0", false), (b"identity;q=0.001, *;q=0", true)] { assert_eq!(parse_accept_encoding(raw).unwrap().accepts_identity(), exp); }
         let mut merged = parse_accept_encoding(b"gzip, br").unwrap(); merged.merge(parse_accept_encoding(b"zstd, gzip;q=0").unwrap());
         assert!(!merged.gzip() && merged.is_rejected(AcceptEncoding::GZIP) && merged.br() && merged.zstd());
-        for bad in [b"gzip;q=2".as_slice(), b"gzip;q=1.001", b"gzip;q=1.0000", b"gzip;q=0.0000", b"gzip;q=", b"gzip;q=abc", b"gzip;level=5", b"gzip;q = 0.5", b"gzip br", b";q=0.5", b"gzip/br"] {
-            assert!(parse_accept_encoding(bad).is_err(), "expected error for {:?}", core::str::from_utf8(bad)); }
+        for &(bad, err) in &[(b"gzip;q=2".as_slice(), MediaError::InvalidWeight), (b"gzip;q=1.001", MediaError::InvalidWeight), (b"gzip;q=1.0000", MediaError::InvalidWeight), (b"gzip;q=0.0000", MediaError::InvalidWeight), (b"gzip;q=", MediaError::InvalidWeight), (b"gzip;q=abc", MediaError::InvalidWeight), (b"gzip;level=5", MediaError::InvalidWeight), (b"gzip;q = 0.5", MediaError::InvalidWeight), (b"gzip br", MediaError::InvalidAcceptEncoding), (b";q=0.5", MediaError::InvalidAcceptEncoding), (b"gzip/br", MediaError::InvalidAcceptEncoding)] {
+            assert_eq!(parse_accept_encoding(bad), Err(err), "expected error for {:?}", core::str::from_utf8(bad)); }
         assert_eq!((parse_accept_encoding(b"gzip;q=1.5"), parse_accept_encoding(b"gzip br")), (Err(MediaError::InvalidWeight), Err(MediaError::InvalidAcceptEncoding))); }
     #[test] fn content_type_media_type_and_params_iter() { let (plain, html, mp, mut unesc) = (MediaType::parse(b"  text/plain  ").unwrap(), parse_media_type(b"text/html; charset=UTF-8").unwrap(),
             parse_media_type(br#"multipart/form-data; ; boundary="----WebKit;Form=123"; note="a\"b\\c"; CHARSET="utf-8" ; "#).unwrap(), [0u8; 32],); assert_eq!(
@@ -41,9 +42,9 @@ marbhttp_header_secure::compact_items! {
         let mut it = mp.params(); assert_eq!((it.next(), it.next(), it.next(), it.next(), it.next(), parse_media_type(b"application/octet-stream; name=\"\"").unwrap().param(b"name")),
             (Some((b"boundary".as_slice(), b"----WebKit;Form=123".as_slice())), Some((b"note".as_slice(), br#"a\"b\\c"#.as_slice())), Some((b"CHARSET".as_slice(), b"utf-8".as_slice())), None, None, Some(b"".as_slice()))
         ); assert_eq!(mp.param_unescaped(b"NOTE", &mut unesc), Some(b"a\"b\\c".as_slice())); assert_eq!(mp.param_unescaped(b"CHARSET", &mut unesc[..0]), Some(b"utf-8".as_slice()));
-        assert_eq!(unescape_quoted_param(br#"a\"b"#, &mut unesc[..2]), None); assert_eq!(unescape_quoted_param(br#"a\"#, &mut unesc), None); for bad in [b"".as_slice(), b"text", b"text/", b"/html", b"text / html",
-            b"text/html; charset=", b"text/html; charset = utf-8", b"text/html; charset=\"unterminated", b"text/html; charset=\"bad\x00nul\"", b"text/html; charset=\"bad\x7fdel\"", b"text/html; charset=\"bad\\\x00\"",
-            b"text/html; charset=\"trailing\\", b"text/html; a=1 b=2", b"text/html extra", b"text/html; =val",] { assert!(parse_media_type(bad).is_err(), "expected error for {:?}", bad); }
+        assert_eq!(unescape_quoted_param(br#"a\"b"#, &mut unesc[..2]), None); assert_eq!(unescape_quoted_param(br#"a\"#, &mut unesc), None); for &(bad, err) in &[(b"".as_slice(), MediaError::InvalidMediaType), (b"text", MediaError::InvalidMediaType), (b"text/", MediaError::InvalidMediaType), (b"/html", MediaError::InvalidMediaType), (b"text / html", MediaError::InvalidMediaType),
+            (b"text/html; charset=", MediaError::InvalidParameter), (b"text/html; charset = utf-8", MediaError::InvalidParameter), (b"text/html; charset=\"unterminated", MediaError::InvalidParameter), (b"text/html; charset=\"bad\x00nul\"", MediaError::InvalidParameter), (b"text/html; charset=\"bad\x7fdel\"", MediaError::InvalidParameter), (b"text/html; charset=\"bad\\\x00\"", MediaError::InvalidParameter),
+            (b"text/html; charset=\"trailing\\", MediaError::InvalidParameter), (b"text/html; a=1 b=2", MediaError::InvalidParameter), (b"text/html extra", MediaError::InvalidMediaType), (b"text/html; =val", MediaError::InvalidParameter),] { assert_eq!(parse_media_type(bad), Err(err), "expected error for {:?}", bad); }
         assert_eq!((parse_media_type(b"text"), parse_media_type(b"text/html; charset=\"unterminated")), (Err(MediaError::InvalidMediaType), Err(MediaError::InvalidParameter))); }
     #[test] fn uri_path_normalization_and_percent_decoding() { let mut out = [0u8; 256];
         for clean in [b"/".as_slice(), b"/a", b"/api/v1", b"/api/v1/items/42", b"/.well-known/acme-challenge/token-12345", b"/a..b/c.d/..hidden/.env", b"/0123456789abcdef/0123456789abcdef/end"] {
@@ -128,12 +129,11 @@ marbhttp_header_secure::compact_items! {
             assert_eq!((sresp.code, sresp.reason_slice(raw), sresp.count, scons), (code, reason.as_bytes(), nhdr, consumed)); let mut sec_resp = SpanResponse::default();
             let Ok(SecureResponseStatus::Complete(sec)) = span::parse_response_secure(raw, &mut sec_resp, &cfg) else { panic!("expected Complete"); }; assert_eq!((sec_resp.code, sec.consumed), (code, consumed)); }
         for bad in [b"HTTP/1.1 99 Too Short\r\n\r\n".as_slice(), b"HTTP/1.1 abc Bad\r\n\r\n", b"HTTP/1.1 2000 Too Long\r\n\r\n"] { let mut hdrs = [EMPTY_HEADER; 8]; let mut resp = Response::new(&mut hdrs);
-            assert!(resp.parse(bad).is_err()); } }
+            assert_eq!(resp.parse(bad), Err(marbhttp_header::Error::Status)); } }
     #[test] fn uri_short_paths_long_hosts_ipv6_and_ports() { use marbhttp_header::uri::TargetForm; for &(raw, path, query) in &[(b"/".as_slice(), b"/".as_slice(), None), (b"/a", b"/a", None),
             (b"/health", b"/health", None), (b"/a?b=1", b"/a", Some(b"b=1".as_slice())), (b"/a?", b"/a", Some(b"".as_slice())), (b"/?x", b"/", Some(b"x".as_slice())),] { let t = parse_target_bytes(raw).unwrap();
-            assert_eq!((t.form, t.path_slice(raw), t.query_slice(raw)), (TargetForm::Origin, Some(path), query)); } assert!(
-            parse_target_bytes(b"/a\x01b").is_err() && parse_target_bytes(b"/a?b\x7fc").is_err() && parse_target_bytes(b"/v1/items?a\xe61&b=2&empty=&flag").is_err() && parse_target_bytes(b"/evil.com\\@good.com").is_err()
-        ); let t = parse_target_bytes(b"/v1/items?a=1&b=2&e@mpty=&flag").unwrap();
+            assert_eq!((t.form, t.path_slice(raw), t.query_slice(raw)), (TargetForm::Origin, Some(path), query)); }
+        for bad in [b"/a\x01b".as_slice(), b"/a?b\x7fc", b"/v1/items?a\xe61&b=2&empty=&flag", b"/evil.com\\@good.com"] { assert_eq!(parse_target_bytes(bad), Err(SecureError::MalformedRequestTarget)); } let t = parse_target_bytes(b"/v1/items?a=1&b=2&e@mpty=&flag").unwrap();
         assert_eq!((t.path_slice(b"/v1/items?a=1&b=2&e@mpty=&flag"), t.query_slice(b"/v1/items?a=1&b=2&e@mpty=&flag")), (Some(b"/v1/items".as_slice()), Some(b"a=1&b=2&e@mpty=&flag".as_slice())));
         let raw = b"https://api.production.example.com:8443/v1/items?k=v"; let t = parse_target_bytes(raw).unwrap(); assert_eq!(
             (t.form, t.scheme_slice(raw), t.host_slice(raw), t.port(), t.path_slice(raw), t.query_slice(raw)),
@@ -146,7 +146,7 @@ marbhttp_header_secure::compact_items! {
             (TargetForm::Absolute, Some(b"[2001:db8::1]".as_slice()), Some(8080), Some(b"/health".as_slice()), Some(b"check=full".as_slice()))); let raw = b"http://[::1]/"; let t = parse_target_bytes(raw).unwrap();
         assert_eq!((t.host_slice(raw), t.port(), t.path_slice(raw)), (Some(b"[::1]".as_slice()), None, Some(b"/".as_slice())));
         for bad in [b"http://api.production.example.com\x01/v1".as_slice(), b"http://example.com:65536/a", b"http://example.com:80a0/a", b"http://[2001:db8::1/a"] {
-            assert!(parse_target_bytes(bad).is_err(), "expected err for {:?}", core::str::from_utf8(bad)); } }
+            assert_eq!(parse_target_bytes(bad), Err(SecureError::MalformedRequestTarget), "expected err for {:?}", core::str::from_utf8(bad)); } }
     #[test] fn resumable_two_chunk_path_ok_connect_and_underscore_headers() { let cfg = SecureConfig::default(); let raw = b"GET /api/v1/items?page=2 HTTP/1.1\r\nHost: example.com\r\nX-Trace-Id: abcdef123456\r\n\r\n";
         let (mut sreq, mut cur) = (SpanRequest::default(), ParseCursor::new()); assert_eq!(span::parse_request_secure_resume(&raw[..48], &mut sreq, &mut cur, &cfg), Ok(SecureStatus::Partial));
         let Ok(SecureStatus::Complete(out)) = span::parse_request_secure_resume(raw, &mut sreq, &mut cur, &cfg) else { panic!("expected Complete"); };
@@ -156,7 +156,7 @@ marbhttp_header_secure::compact_items! {
         let Ok(SecureStatus::Complete(out)) = span::parse_request_secure_resume(conn, &mut sreq, &mut cur, &cfg) else { panic!("expected Complete"); };
         assert_eq!((sreq.method_slice(conn), sreq.path_slice(conn), out.header_count), (b"CONNECT".as_slice(), b"example.com:443".as_slice(), 1));
         let bad_hdr = b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX_Bad: 1\r\n\r\n"; let (mut sreq, mut cur) = (SpanRequest::default(), ParseCursor::new());
-        assert_eq!(span::parse_request_secure_resume(&bad_hdr[..30], &mut sreq, &mut cur, &cfg), Ok(SecureStatus::Partial)); assert!(span::parse_request_secure_resume(bad_hdr, &mut sreq, &mut cur, &cfg).is_err()); }
+        assert_eq!(span::parse_request_secure_resume(&bad_hdr[..30], &mut sreq, &mut cur, &cfg), Ok(SecureStatus::Partial)); assert_eq!(span::parse_request_secure_resume(bad_hdr, &mut sreq, &mut cur, &cfg), Err(SecureError::UnderscoreInHeaderName)); }
     #[test] fn absolute_target_port_delegation() { let raw = b"https://example.com:8443/api/v1?x=1";
         assert_eq!(span::uri::parse_target(raw, span::Span { off: 0, len: raw.len() as u32 }).unwrap().authority.unwrap().port, Some(8443)); let raw2 = b"http://example.com:80/a";
         assert_eq!(span::uri::parse_target(raw2, span::Span { off: 0, len: raw2.len() as u32 }).unwrap().authority.unwrap().port, Some(80)); }
@@ -168,9 +168,11 @@ marbhttp_header_secure::compact_items! {
             make_uri(&l63_dot_l63, b":8443/ok?x=1"), make_uri(&h253, b""), make_uri(&h253, b"/tail"), make_uri(&h253, b":443/tail"), make_uri(&h254, b""), make_uri(&h254, b"/tail"), make_uri(&h255, b""),
             make_uri(&h255, b"/tail"), make_uri(&h256, b""), make_uri(&h256, b"/tail"), make_uri(&trail_dot_16, b":80/a"), make_uri(b"aaaaaaaaaaaaaaaa..com", b"/a"), make_uri(b"[2001:db8::1]", b":8443/v6?q=1"),
             b"/origin/path?a=1&b=2".to_vec(), b"//double-slash".to_vec(), b"*".to_vec(), b"example.com:443".to_vec(),]; for raw in &cases {
-            assert_eq!(parse_target_bytes(raw), marbhttp_header_secure::uri::parse_target_bytes(raw), "URI parity mismatch on {:?}", core::str::from_utf8(raw)); } assert!(
-            parse_target_bytes(&make_uri(&l64_com, b"/bad")).is_err() && parse_target_bytes(&make_uri(&h256, b"/tail")).is_err() && parse_target_bytes(&make_uri(&h256, b"")).is_err()
-                && parse_target_bytes(&make_uri(&l63, b"/ok")).is_ok()); }
+            assert_eq!(parse_target_bytes(raw), marbhttp_header_secure::uri::parse_target_bytes(raw), "URI parity mismatch on {:?}", core::str::from_utf8(raw)); }
+        assert_eq!(parse_target_bytes(&make_uri(&l64_com, b"/bad")), Err(SecureError::MalformedRequestTarget));
+        assert_eq!(parse_target_bytes(&make_uri(&h256, b"/tail")), Err(SecureError::MalformedRequestTarget));
+        assert_eq!(parse_target_bytes(&make_uri(&h256, b"")), Err(SecureError::MalformedRequestTarget));
+        assert!(parse_target_bytes(&make_uri(&l63, b"/ok")).is_ok()); }
     mod avx2_compaction_guards { use marbhttp_header::lazy::{build_header_index, get_all, get_header, get_header_checked, has_folded_line, index_headers, parse_head};
         use marbhttp_header::media::{parse_media_type, unescape_quoted_param};
         use marbhttp_header::span::{parse_request, parse_request_secure_default, parse_response, parse_response_secure_default, Error, Header, RequestN, ResponseN, SecureError, SecureResponseStatus, SecureStatus};

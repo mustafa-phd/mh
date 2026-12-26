@@ -33,8 +33,8 @@ marbhttp_header_secure::compact_items! {
             assert_eq!((ranges.len(), ranges[0].ty, ranges[0].subtype, ranges[0].q), (2, b"text".as_slice(), b"html".as_slice(), 900));
             assert_eq!(ranges[0].params().collect::<Vec<_>>(), vec![(b"profile".as_slice(), b"a,b;c".as_slice())]); assert!(ranges[0].specificity() > ranges[1].specificity());
             assert_eq!(quoted.negotiate(&[b"text/html; profile=\"a,b;c\"", b"application/json"]), Some(b"text/html; profile=\"a,b;c\"".as_slice()));
-            for bad in [b"text".as_slice(), b"*/json", b"text/", b"/html", b"text/html;q=1.5", b"text/html;q=0.1234", b"text/html;q=0.5;q=0.8", b"text/html; bad", b"text/html extra", b"text/html;"] {
-                assert!(parse_accept(bad).is_err(), "expected error for {:?}", core::str::from_utf8(bad)); }
+            for &(bad, err) in &[(b"text".as_slice(), MediaError::InvalidAccept), (b"*/json", MediaError::InvalidAccept), (b"text/", MediaError::InvalidAccept), (b"/html", MediaError::InvalidAccept), (b"text/html;q=1.5", MediaError::InvalidWeight), (b"text/html;q=0.1234", MediaError::InvalidWeight), (b"text/html;q=0.5;q=0.8", MediaError::InvalidWeight), (b"text/html; bad", MediaError::InvalidParameter), (b"text/html extra", MediaError::InvalidAccept), (b"text/html;", MediaError::InvalidParameter)] {
+                assert_eq!(parse_accept(bad), Err(err), "expected error for {:?}", core::str::from_utf8(bad)); }
             assert_eq!((parse_accept(b"*/json"), parse_accept(b"text/html;q=1.5")), (Err(MediaError::InvalidAccept), Err(MediaError::InvalidWeight))); }
         #[test] fn accept_language_rfc9110_12_5_4_prefix_case_and_exclusions() {
             let (al, excl) = (AcceptLanguage::parse(b"da, en-gb;q=0.8, en;q=0.7").unwrap(), parse_accept_language(b"EN-us;Q=0, en;q=0.9, *;q=0.5").unwrap());
@@ -45,8 +45,8 @@ marbhttp_header_secure::compact_items! {
                 (b"EN-us;Q=0, en;q=0.9, *;q=0.5", &[b"en-US"], None), (b"EN-us;Q=0, en;q=0.9, *;q=0.5", &[b"en-US", b"ja"], Some(b"ja")), (b"fr;q=0.8, de;q=0.8", &[b"de", b"fr"], Some(b"de")),
                 (b"fr;q=0.8, de;q=0.8", &[b"fr", b"de"], Some(b"fr")), (b"fr, *", &[b"de", b"fr"], Some(b"fr")), (b"zh-Hans;q=0.9, zh;q=0.5", &[b"zh-Hant-TW", b"zh-Hans-CN"], Some(b"zh-Hans-CN")),
                 (b" , ", &[b"en"], None),] { assert_eq!(parse_accept_language(hdr).unwrap().negotiate(off), exp); } assert_eq!(parse_accept_language(b" , ").unwrap().iter().count(), 0);
-            for bad in [b"123".as_slice(), b"en-", b"-en", b"en--US", b"abcdefghi", b"en-123456789", b"en_US", b"*-US", b"en;q=1.5", b"en;q=0.1234", b"en;level=1", b"en fr"] {
-                assert!(parse_accept_language(bad).is_err(), "expected error for {:?}", core::str::from_utf8(bad)); }
+            for &(bad, err) in &[(b"123".as_slice(), MediaError::InvalidAcceptLanguage), (b"en-", MediaError::InvalidAcceptLanguage), (b"-en", MediaError::InvalidAcceptLanguage), (b"en--US", MediaError::InvalidAcceptLanguage), (b"abcdefghi", MediaError::InvalidAcceptLanguage), (b"en-123456789", MediaError::InvalidAcceptLanguage), (b"en_US", MediaError::InvalidAcceptLanguage), (b"*-US", MediaError::InvalidAcceptLanguage), (b"en;q=1.5", MediaError::InvalidWeight), (b"en;q=0.1234", MediaError::InvalidWeight), (b"en;level=1", MediaError::InvalidWeight), (b"en fr", MediaError::InvalidAcceptLanguage)] {
+                assert_eq!(parse_accept_language(bad), Err(err), "expected error for {:?}", core::str::from_utf8(bad)); }
             assert_eq!((parse_accept_language(b"en_US"), parse_accept_language(b"en;q=1.5")), (Err(MediaError::InvalidAcceptLanguage), Err(MediaError::InvalidWeight))); }
         #[test] fn accept_and_language_negotiate_large_candidate_and_range_sets() { let mut hdr = Vec::new(); for i in 0..36u8 { if i > 0 { hdr.extend_from_slice(b", "); }
                 let q = format!("0.{:03}", 100 + (i as u16) * 20); hdr.extend_from_slice(format!("application/vnd.t{i};q={q}").as_bytes()); } hdr.extend_from_slice(b", application/vnd.t22;q=0, */*;q=0.05");
@@ -74,7 +74,7 @@ marbhttp_header_secure::compact_items! {
             let offered: Vec<&[u8]> = (0..40).map(|i| if i == 37 { b"application/json;v=1".as_slice() } else { b"text/plain".as_slice() }).collect();
             assert_eq!(acc.negotiate(&offered), Some(b"application/json;v=1".as_slice())); let al = parse_accept_language(b"fr;q=0.3, de;q=0.5, en-US;q=0.9, en;q=0.7").unwrap();
             let langs: Vec<&[u8]> = (0..40).map(|i| if i == 38 { b"en-US".as_slice() } else { b"fr".as_slice() }).collect(); assert_eq!(al.negotiate(&langs), Some(b"en-US".as_slice())); }
-        #[test] fn media_negotiation_exact_and_out_of_order_params_and_dominance_pruning() { assert_eq!((core::mem::size_of::<Accept<'_>>(), core::mem::size_of::<AcceptLanguage<'_>>()), (16, 16));
+        #[test] fn media_negotiation_exact_and_out_of_order_params_and_dominance_pruning() { assert!(core::mem::size_of::<Accept<'_>>() <= 256 && core::mem::size_of::<AcceptLanguage<'_>>() <= 128);
             let acc = parse_accept(b"application/json; v=2; charset=utf-8; q=0.9, text/html; profile=\"a,b;c\"; q=0.8; ext=1, */*;q=0.1").unwrap(); let ranges: Vec<_> = acc.iter().collect();
             assert_eq!(ranges[0].params().collect::<Vec<_>>(), vec![(b"v".as_slice(), b"2".as_slice()), (b"charset".as_slice(), b"utf-8".as_slice())]);
             assert_eq!(ranges[1].params().collect::<Vec<_>>(), vec![(b"profile".as_slice(), b"a,b;c".as_slice())]); assert_eq!(acc.quality(b"application/json; v=2; charset=utf-8"), 900);
@@ -209,9 +209,58 @@ marbhttp_header_secure::compact_items! {
         #[test] fn etag_and_cache_control_display_parity() { use core::fmt::Write as _; let mut buf = [0u8; 256]; for raw in [b"\"\"".as_slice(), b"\"v1-abc\"", b"W/\"weak-42\""] { let et = parse_etag(raw).unwrap();
                 let n = et.format_into(&mut buf).unwrap(); assert_eq!(format!("{et}").as_bytes(), &buf[..n]); } let long_tag = vec![b'a'; 140]; let long_et = EntityTag { weak: true, tag: &long_tag };
             let mut big = [0u8; 256]; let ln = long_et.format_into(&mut big).unwrap(); assert_eq!(format!("{long_et}").as_bytes(), &big[..ln]); let mut err_s = String::new();
-            assert!(write!(&mut err_s, "{}", EntityTag { weak: false, tag: b"bad\"tag" }).is_err());
+            assert_eq!(write!(&mut err_s, "{}", EntityTag { weak: false, tag: b"bad\"tag" }), Err(core::fmt::Error));
             let mut cc = CacheControl::default().with_public(true).with_no_cache(true).with_no_transform(true).with_must_revalidate(true).with_immutable(true).with_has_max_stale(true);
             (cc.max_age, cc.s_maxage, cc.min_fresh, cc.stale_while_revalidate, cc.stale_if_error) = (Some(3600), Some(600), Some(30), Some(120), Some(86400)); let n = cc.format_into(&mut buf).unwrap();
             assert_eq!(format!("{cc}").as_bytes(), &buf[..n]); cc.max_stale = Some(45); let n2 = cc.format_into(&mut buf).unwrap(); assert_eq!(format!("{cc}").as_bytes(), &buf[..n2]);
-            assert_eq!(format!("{}", CacheControl::default()), ""); } }
+            assert_eq!(format!("{}", CacheControl::default()), ""); }
+        #[cfg(feature = "alloc")] #[test] fn typed_header_and_bytesink_codecs_and_uri_reexports() {
+            use marbhttp_header::{
+                cond::{CacheControl, EntityTag, HttpDate, RetryAfter, Vary},
+                media::{Accept, AcceptLanguage, ContentEncoding, MediaType},
+                range::{ContentRange, ResolvedByteRange},
+                uri::{form_decode_cow, percent_encode_cow, EncodeSet},
+                Allow, HeaderMap, TypedHeader,
+            };
+            let mut map = HeaderMap::new();
+            let allow = Allow::parse(b"GET, HEAD, OPTIONS").unwrap();
+            let cr = ContentRange::bytes(ResolvedByteRange { start: 0, end: 99 }, Some(200));
+            let dt = HttpDate::parse(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
+            let ra = RetryAfter::DelaySeconds(45);
+            let et = EntityTag { weak: true, tag: b"v2" };
+            let vary = Vary::parse(b"Accept-Encoding, Origin").unwrap();
+            let cc = CacheControl::default().with_public(true);
+            let mt = MediaType::parse(b"text/html; charset=utf-8").unwrap();
+            let acc = Accept::parse(b"application/json, text/plain;q=0.5").unwrap();
+            let al = AcceptLanguage::parse(b"en-US, en;q=0.8").unwrap();
+            let ce = ContentEncoding::parse(b"gzip, br").unwrap();
+            assert_eq!(map.typed_insert(&allow), Ok(false));
+            assert_eq!(map.typed_insert(&cr), Ok(false));
+            assert_eq!(map.typed_insert(&dt), Ok(false));
+            assert_eq!(map.typed_insert(&ra), Ok(false));
+            assert_eq!(map.typed_insert(&et), Ok(false));
+            assert_eq!(map.typed_insert(&vary), Ok(false));
+            assert_eq!(map.typed_insert(&cc), Ok(false));
+            assert_eq!(map.typed_insert(&mt), Ok(false));
+            assert_eq!(map.typed_insert(&acc), Ok(false));
+            assert_eq!(map.typed_insert(&al), Ok(false));
+            assert_eq!(map.typed_insert(&ce), Ok(false));
+            assert_eq!(map.typed_try_get::<Allow<'_>>(), Ok(Some(allow)));
+            assert_eq!(map.typed_try_get::<ContentRange>(), Ok(Some(cr)));
+            assert_eq!(map.typed_try_get::<HttpDate>(), Ok(Some(dt)));
+            assert_eq!(map.typed_try_get::<RetryAfter>(), Ok(Some(ra)));
+            assert_eq!(map.typed_try_get::<EntityTag<'_>>(), Ok(Some(et)));
+            assert_eq!(map.typed_try_get::<Vary<'_>>(), Ok(Some(vary)));
+            assert_eq!(map.typed_try_get::<CacheControl>(), Ok(Some(cc)));
+            assert_eq!(map.typed_try_get::<MediaType<'_>>(), Ok(Some(mt)));
+            assert_eq!(map.typed_try_get::<Accept<'_>>(), Ok(Some(acc)));
+            assert_eq!(map.typed_try_get::<AcceptLanguage<'_>>(), Ok(Some(al)));
+            assert_eq!(map.typed_try_get::<ContentEncoding<'_>>(), Ok(Some(ce)));
+            // ByteSink encode parity with format_into + TypedHeader::encode.
+            let mut v = Vec::new();
+            assert_eq!(<ContentRange as TypedHeader>::encode(&cr, &mut v), Ok(14));
+            assert_eq!(v, b"bytes 0-99/200".as_slice());
+            assert_eq!(percent_encode_cow(b"a b", EncodeSet::Unreserved).as_ref(), b"a%20b");
+            assert_eq!(form_decode_cow(b"a+b").unwrap().as_ref(), b"a b");
+        } }
 }

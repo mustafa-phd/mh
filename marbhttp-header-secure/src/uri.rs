@@ -216,18 +216,18 @@ compact_items! {
             if crate::is_nonzero16(crate::or16(*chunk16(&r, 0), *chunk16(&r, 16))) { return scan_pchar_16_cold(&s[off..]); }
             off += 32;
         }
-        if !rem.is_empty() {
-            let r = bad_path32(s.last_chunk::<32>().unwrap());
+        if !rem.is_empty() && let Some(tail) = s.last_chunk::<32>() {
+            let r = bad_path32(tail);
             if crate::is_nonzero16(crate::or16(*chunk16(&r, 0), *chunk16(&r, 16))) { return scan_pchar_16_cold(&s[s.len() - 32..]); }
         } true }
     #[doc(hidden)] #[inline(always)] pub fn _origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool { len > 0 && off + len <= buf.len() && buf[off] == b'/' && origin_target_fast(buf, off, len) }
     #[inline(always)] pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
         if len == 1 { return true; } else if buf[off + 1] == b'/' { return false; } let s = &buf[off..off + len];
         if len >= 32 {
-            if len <= 64 {
-                let r0 = bad_path32(s.first_chunk::<32>().unwrap());
+            if len <= 64 && let (Some(f32), Some(l32)) = (s.first_chunk::<32>(), s.last_chunk::<32>()) {
+                let r0 = bad_path32(f32);
                 if crate::is_nonzero16(crate::or16(*chunk16(&r0, 0), *chunk16(&r0, 16))) { return scan_pchar_16_cold(s); }
-                let r1 = bad_path32(s.last_chunk::<32>().unwrap());
+                let r1 = bad_path32(l32);
                 return !crate::is_nonzero16(crate::or16(*chunk16(&r1, 0), *chunk16(&r1, 16))) || scan_pchar_16_cold(&s[len - 32..]); }
             return origin_target_long(s); }
         if len >= 16 { !crate::is_nonzero16(crate::or16(bad_pchar(chunk16(s, 0)), bad_pchar(chunk16(s, len - 16)))) } else { pchar_fast_no_query(buf, off, len) } }
@@ -437,6 +437,142 @@ compact_items! {
     #[doc = "Percent-decodes `input` (RFC 3986 §2.1) using a single-pass SWAR fast path and O(1) hex LUT."] #[inline] pub fn percent_decode<'a, S: ByteSink + ?Sized>(input: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> { match scan_pct_or_nul_swar(input)? { None => Ok(Decoded::Borrowed(input)), Some(p) => Ok(Decoded::Written(percent_decode_slow(input, p, out)?)) } }
     #[doc = "Percent-decodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when no `%` is present."] #[inline] pub fn percent_decode_slice<'a>(input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> { decoded_to_slice(input, buf, percent_decode) }
     #[doc = "Percent-decodes `input`, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when decoded."] #[cfg(feature = "alloc")] #[inline] pub fn percent_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> { decoded_to_cow(input, percent_decode) }
+    /// RFC 3986 character-set bitmask selecting bytes that pass through [`percent_encode`] verbatim.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum EncodeSet {
+        /// RFC 3986 §2.3 unreserved (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+        Unreserved = 1,
+        /// RFC 3986 §3.3 `pchar` without `%` (unreserved + `sub-delims` + `:` + `@`).
+        PathSegment = 2,
+        /// RFC 3986 §3.3 path (`PathSegment` + `/`).
+        Path = 4,
+        /// RFC 3986 §3.4 query (`Path` + `?`).
+        Query = 8,
+        /// RFC 3986 §3.2.1 userinfo (unreserved + `sub-delims` + `:`).
+        Userinfo = 16,
+    }
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const ENCODE_SAFE_LUT: [u8; 256] = {
+        let mut t = [0u8; 256];
+        let mut b = 0usize;
+        while b < 256 {
+            let c = b as u8;
+            let unres = matches!(c, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~');
+            let sub = matches!(c, b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=');
+            let pchar = unres || sub || c == b':' || c == b'@';
+            let path = pchar || c == b'/';
+            let query = path || c == b'?';
+            let userinfo = unres || sub || c == b':';
+            t[b] = (unres as u8) | ((pchar as u8) << 1) | ((path as u8) << 2) | ((query as u8) << 3) | ((userinfo as u8) << 4);
+            b += 1;
+        }
+        t
+    };
+    #[doc = "Returns the exact byte length produced by [`percent_encode`] for `input` under `set`."]
+    #[inline] pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
+        let (mask, mut extra, mut i) = (set as u8, 0usize, 0usize);
+        while i < input.len() {
+            if (ENCODE_SAFE_LUT[input[i] as usize] & mask) == 0 { extra += 2; }
+            i += 1;
+        }
+        input.len().saturating_add(extra)
+    }
+    #[cold] #[inline(never)] fn percent_encode_slow<S: ByteSink + ?Sized>(input: &[u8], mask: u8, first: usize, out: &mut S) -> Result<usize, SinkOverflow> {
+        if out.is_unbounded() { out.reserve(input.len().saturating_add(16)); }
+        write_atomic(out, |o| {
+            let mut run = 0usize;
+            let mut i = first;
+            while i < input.len() {
+                if (ENCODE_SAFE_LUT[input[i] as usize] & mask) == 0 {
+                    if i > run { o.try_extend_from_slice(&input[run..i])?; }
+                    let b = input[i];
+                    o.try_extend_from_slice(&[b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0x0f) as usize]])?;
+                    i += 1;
+                    run = i;
+                } else { i += 1; }
+            }
+            if run < input.len() { o.try_extend_from_slice(&input[run..])?; }
+            Ok(())
+        })
+    }
+    #[doc = "Percent-encodes `input` (RFC 3986 §2.1) using `set`, returning [`Decoded::Borrowed`] zero-copy when all bytes are already safe."]
+    #[inline] pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet, out: &mut S) -> Result<Decoded<'a>, SinkOverflow> {
+        let mask = set as u8;
+        let mut i = 0usize;
+        while i < input.len() {
+            if (ENCODE_SAFE_LUT[input[i] as usize] & mask) == 0 {
+                return Ok(Decoded::Written(percent_encode_slow(input, mask, i, out)?));
+            }
+            i += 1;
+        }
+        Ok(Decoded::Borrowed(input))
+    }
+    #[doc = "Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe."]
+    #[inline] pub fn percent_encode_slice<'a>(input: &'a [u8], set: EncodeSet, buf: &'a mut [u8]) -> Result<&'a [u8], SinkOverflow> {
+        let mut sink = SliceSink::new(buf);
+        match percent_encode(input, set, &mut sink)? { Decoded::Borrowed(s) => Ok(s), Decoded::Written(_) => Ok(sink.into_written()) }
+    }
+    #[doc = "Percent-encodes `input`, returning [`Cow::Borrowed`] zero-copy when all bytes are safe or [`Cow::Owned`] when encoded."]
+    #[cfg(feature = "alloc")] #[inline] pub fn percent_encode_cow(input: &[u8], set: EncodeSet) -> Cow<'_, [u8]> {
+        let mask = set as u8;
+        let mut i = 0usize;
+        while i < input.len() {
+            if (ENCODE_SAFE_LUT[input[i] as usize] & mask) == 0 {
+                let mut out = Vec::with_capacity(input.len().saturating_add(16));
+                let _ = percent_encode_slow(input, mask, i, &mut out);
+                return Cow::Owned(out);
+            }
+            i += 1;
+        }
+        Cow::Borrowed(input)
+    }
+    #[inline(always)] fn scan_form_dirty_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
+        let (mut i, len) = (0usize, input.len());
+        while i + 8 <= len {
+            let w = read_le_u64(input, i);
+            let m = _swar::word_has_mask(w, 0) | _swar::word_has_mask(w, b'%') | _swar::word_has_mask(w, b'+');
+            if m != 0 {
+                let idx = i + (m.trailing_zeros() >> 3) as usize;
+                bail_if!(input[idx] == 0, UriNormalizeError::EmbeddedNul);
+                return Ok(Some(idx));
+            }
+            i += 8;
+        }
+        while i < len {
+            let b = input[i];
+            bail_if!(b == 0, UriNormalizeError::EmbeddedNul);
+            if b == b'%' || b == b'+' { return Ok(Some(i)); }
+            i += 1;
+        }
+        Ok(None)
+    }
+    #[cold] #[inline(never)] fn form_decode_slow<S: ByteSink + ?Sized>(input: &[u8], first: usize, out: &mut S) -> Result<usize, UriNormalizeError> {
+        if out.is_unbounded() { out.reserve(input.len()); }
+        write_atomic(out, |o| {
+            if first > 0 { o.try_extend_from_slice(&input[..first])?; }
+            let (mut i, len) = (first, input.len());
+            while i < len {
+                match input[i] {
+                    b'%' => { o.try_push(decode_pct(input, i)?)?; i += 3; }
+                    b'+' => { o.try_push(b' ')?; i += 1; }
+                    _ => match scan_form_dirty_swar(&input[i..])? {
+                        Some(rel) => { o.try_extend_from_slice(&input[i..i + rel])?; i += rel; }
+                        None => { o.try_extend_from_slice(&input[i..])?; break; }
+                    },
+                }
+            }
+            Ok(())
+        })
+    }
+    #[doc = "Decodes a WHATWG `application/x-www-form-urlencoded` component (`+` -> space, `%XX` -> byte, rejecting NUL), returning [`Decoded::Borrowed`] zero-copy when clean."]
+    #[inline] pub fn form_decode<'a, S: ByteSink + ?Sized>(input: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> {
+        match scan_form_dirty_swar(input)? { None => Ok(Decoded::Borrowed(input)), Some(p) => Ok(Decoded::Written(form_decode_slow(input, p, out)?)) }
+    }
+    #[doc = "Decodes a WHATWG `application/x-www-form-urlencoded` component into `buf`, returning `input` zero-copy when clean."]
+    #[inline] pub fn form_decode_slice<'a>(input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> { decoded_to_slice(input, buf, form_decode) }
+    #[doc = "Decodes a WHATWG `application/x-www-form-urlencoded` component, returning [`Cow::Borrowed`] zero-copy when clean or [`Cow::Owned`] when decoded."]
+    #[cfg(feature = "alloc")] #[inline] pub fn form_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> { decoded_to_cow(input, form_decode) }
     #[cold] #[inline(never)] fn find_dirty_path_deep(path: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
         let (dirty, slashes) = scan_path_swar::<true, true>(path, false)?; if dirty.is_some() { return Ok(dirty); }
         bail_if!(slashes + usize::from(path[0] != b'/') - usize::from(path[path.len() - 1] == b'/') > MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); Ok(None) }

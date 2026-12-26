@@ -51,11 +51,11 @@ compact_items! {
     fn parse_ext_value_impl<'a, const REJECT_TAB: bool, const STOP_DELIM: bool>(raw: &'a [u8], i: &mut usize) -> Result<(&'a [u8], ExtValue<'a>), DispositionError> {
         let ctl = if REJECT_TAB { is_encode_ctl } else { is_ctl_byte };
         let (v0, mut charset_ok) = (*i, true);
-        while *i < raw.len() { let b = raw[*i]; if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) { break; } bail_if!(ctl(b), DispositionError::ControlChar); charset_ok &= TE_TOKEN_CHARS[b as usize]; *i += 1; }
+        while *i < raw.len() { let b = raw[*i]; bail_if!(ctl(b), DispositionError::ControlChar); if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) { break; } charset_ok &= TE_TOKEN_CHARS[b as usize]; *i += 1; }
         ensure!(*i < raw.len() && raw[*i] == b'\'', DispositionError::InvalidExtValue);
         let charset = &raw[v0..*i]; *i += 1;
         let (lang_start, mut lang_ok) = (*i, true);
-        while *i < raw.len() { let b = raw[*i]; if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) { break; } bail_if!(ctl(b), DispositionError::ControlChar); lang_ok &= is_lang_char(b); *i += 1; }
+        while *i < raw.len() { let b = raw[*i]; bail_if!(ctl(b), DispositionError::ControlChar); if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) { break; } lang_ok &= is_lang_char(b); *i += 1; }
         ensure!(*i < raw.len() && raw[*i] == b'\'', DispositionError::InvalidExtValue);
         ensure!(!charset.is_empty() && charset_ok, DispositionError::InvalidCharset);
         let lang = &raw[lang_start..*i];

@@ -407,7 +407,7 @@ def_items! {
     #[cold] #[inline(never)] fn version_and_crlf_slow(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> { let (v, (n, c)) = (parse_http_version(buf, pos)?, consume_eol_scalar_meta(buf, pos + 8)?); Ok((v, n, c)) }
     #[inline(always)] pub(crate) fn version_and_crlf_meta(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> {
         if let Some(c) = buf.get(pos..).and_then(<[u8]>::first_chunk::<10>) {
-            let ver = parse_http_version_u64(u64::from_le_bytes(*c.first_chunk::<8>().unwrap()))?;
+            let ver = parse_http_version_u64(crate::simd::read_le_u64(c, 0))?;
             let nl = u16::from_le_bytes([c[8], c[9]]);
             return if nl == u16::from_le_bytes(*b"\r\n") { Ok((ver, pos + 10, true)) } else if c[8] == b'\n' { Ok((ver, pos + 9, false)) } else { Err(Error::Invalid) };
         } version_and_crlf_slow(buf, pos) }
@@ -688,7 +688,7 @@ def_items! {
             fn $srwh_in(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> {
                 if c.is_fresh() { let u = slice_as_uninit_mut(hs); define_msg_pipeline!(@short_fast_secure_raw $($len)?, b, h, u, g); }
                 let res = (|| {
-                    let (pre, mh, _, _) = prepare_secure_prefix(b, g)?; $( if g.has_response_leniency() { return $len(b, pre, h, slice_as_uninit_mut(hs), Some(c), g, mh); } )?
+                    let (pre, mh) = if c.offset == 0 { let (p, m, _, _) = prepare_secure_prefix(b, g)?; (p, m) } else { let m = g.max_head.min(crate::simd::MAX_TOTAL); (&b[..if b.len() > m { (m + 1).min(crate::simd::MAX_TOTAL) } else { b.len() }], m) }; $( if g.has_response_leniency() { return $len(b, pre, h, slice_as_uninit_mut(hs), Some(c), g, mh); } )?
                     match run_capped_resume(pre, h, c, $rh, |x, o, k| $scr::<true>(x, o, hs, k)) {
                         Ok((n, flags)) => {
                             let (crlf, init) = ((flags & CUR_NON_CRLF) == 0, &hs[..h.count]);

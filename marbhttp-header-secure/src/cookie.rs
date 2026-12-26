@@ -19,7 +19,7 @@ compact_items! {
             EmptyName => "Cookie name was empty."; InvalidName => "Cookie name contained a byte outside RFC 9110 `tchar` (including CTLs, whitespace, `=`, `;`).";
             InvalidValue => "Cookie value violated RFC 6265 §4.1.1 `cookie-value` syntax or contained control bytes."; MissingEquals => "Cookie pair was missing the required `=` separator.";
             InvalidAttribute => "A `Set-Cookie` attribute was malformed, empty, or contained control bytes."; InsecurePrefix => "`Set-Cookie` `__Secure-` or `__Host-` prefix violated RFC 6265bis security invariants.";
-            SameSiteNoneWithoutSecure => "`Set-Cookie` `SameSite=None` requires the `Secure` attribute per RFC 6265bis."; Overflow => "Destination [`ByteSink`] overflowed.";
+            SameSiteNoneWithoutSecure => "`Set-Cookie` `SameSite=None` requires the `Secure` attribute per RFC 6265bis."; PartitionedWithoutSecure => "`Set-Cookie` `Partitioned` requires the `Secure` attribute per CHIPS."; Overflow => "Destination [`ByteSink`] overflowed.";
         } }
     doc_enum! { /// Parsed `SameSite` attribute value from a `Set-Cookie` response header.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SameSite { Strict => "`SameSite=Strict`."; Lax => "`SameSite=Lax`."; None => "`SameSite=None`."; } }
@@ -34,7 +34,7 @@ compact_items! {
     impl_error_display!(CookieError {
         EmptyName => "empty cookie name", InvalidName => "invalid cookie name", InvalidValue => "invalid cookie value",
         MissingEquals => "missing '=' in cookie pair", InvalidAttribute => "invalid Set-Cookie attribute",
-        InsecurePrefix => "cookie prefix violates RFC 6265bis security invariants", SameSiteNoneWithoutSecure => "SameSite=None requires Secure attribute", Overflow => "cookie sink overflow",
+        InsecurePrefix => "cookie prefix violates RFC 6265bis security invariants", SameSiteNoneWithoutSecure => "SameSite=None requires Secure attribute", PartitionedWithoutSecure => "Partitioned requires Secure attribute", Overflow => "cookie sink overflow",
     });
     impl From<SinkOverflow> for CookieError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
     #[inline(always)] fn bad_cookie_octet16(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = b.wrapping_sub(0x21).saturating_sub(0x5d) | u8::from(b == b'"') | u8::from(b == b',') | u8::from(b == b';') | u8::from(b == b'\\'); } r }
@@ -73,11 +73,12 @@ compact_items! {
     impl<'a> SetCookie<'a> {
         #[doc = "Creates a [`SetCookie`] with `name` and `value` and all optional attributes unset."] #[inline] pub const fn new(name: &'a [u8], value: &'a [u8]) -> Self {
             Self { name, value, expires: None, max_age: None, domain: None, path: None, secure: false, http_only: false, same_site: None, partitioned: false } }
-        #[doc = "Validates RFC 6265bis security invariants (`__Secure-`, `__Host-`, and `SameSite=None`)."] #[inline] pub fn validate_security(&self) -> Result<(), CookieError> {
+        #[doc = "Validates RFC 6265bis and CHIPS security invariants (`__Secure-`, `__Host-`, `SameSite=None`, and `Partitioned`)."] #[inline] pub fn validate_security(&self) -> Result<(), CookieError> {
             if self.name.first() == Some(&b'_') {
                 if self.name.len() >= 7 && self.name[..7].eq_ignore_ascii_case(b"__host-") { ensure!(self.secure && self.domain.is_none() && self.path == Some(b"/".as_slice()), CookieError::InsecurePrefix); }
                 else if self.name.len() >= 9 && self.name[..9].eq_ignore_ascii_case(b"__secure-") { ensure!(self.secure, CookieError::InsecurePrefix); } }
-            ensure!(self.same_site != Some(SameSite::None) || self.secure, CookieError::SameSiteNoneWithoutSecure); Ok(()) }
+            ensure!(self.same_site != Some(SameSite::None) || self.secure, CookieError::SameSiteNoneWithoutSecure);
+            ensure!(!self.partitioned || self.secure, CookieError::PartitionedWithoutSecure); Ok(()) }
         #[doc = "Transactionally validates and serializes this [`SetCookie`] into `sink` without heap allocation."] pub fn write_to<S: ByteSink + ?Sized>(&self, sink: &mut S) -> Result<usize, CookieError> {
             ensure!(!self.name.is_empty(), CookieError::EmptyName); ensure!(tchar_name_valid(self.name), CookieError::InvalidName); ensure!(is_valid_cookie_value(self.value), CookieError::InvalidValue);
             for v in [self.expires, self.domain, self.path].into_iter().flatten() { ensure!(is_valid_av_no_semi(v), CookieError::InvalidAttribute); }

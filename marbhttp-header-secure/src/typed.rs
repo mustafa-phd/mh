@@ -1,0 +1,139 @@
+//! Zero-dependency, `no_std`-compatible [`TypedHeader`] bridge for [`crate::HeaderIndex`],
+//! [`crate::HeaderMap`], [`crate::RequestHead`], and [`crate::ResponseHead`].
+
+use crate::{
+    compact_items,
+    content_disposition::{ContentDisposition, DispositionError},
+    cookie::{CookieError, SetCookie},
+    cors::{AccessControlAllowOrigin, CorsError, CorsMethods, Origin},
+    hsts::{HstsError, StrictTransportSecurity},
+    priority::{sfv::SfvError, ExtensiblePriority},
+    ByteSink, KnownHeader, SecureError, SinkOverflow,
+};
+
+compact_items! {
+    /// Canonical header name for a [`TypedHeader`] implementation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum TypedHeaderName {
+        /// One of the 65 pre-indexed [`KnownHeader`] variants (O(1) lookup on [`crate::HeaderIndex`] and [`crate::HeaderMap`]).
+        Known(KnownHeader),
+        /// A custom lowercase ASCII header name (e.g. `b"x-custom"`).
+        Custom(&'static [u8]),
+    }
+
+    impl TypedHeaderName {
+        /// Returns the canonical lowercase ASCII header name bytes.
+        #[inline(always)]
+        pub const fn as_bytes(&self) -> &'static [u8] {
+            match *self {
+                Self::Known(kh) => kh.as_bytes(),
+                Self::Custom(name) => name,
+            }
+        }
+        /// Returns the [`KnownHeader`] variant if this name is pre-indexed.
+        #[inline(always)]
+        pub const fn as_known(&self) -> Option<KnownHeader> {
+            match *self {
+                Self::Known(kh) => Some(kh),
+                Self::Custom(_) => None,
+            }
+        }
+    }
+
+    /// Error returned when encoding and inserting/appending a [`TypedHeader`] into a header container.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum TypedInsertError<E> {
+        /// Encoding the typed header value into a [`ByteSink`] failed.
+        Encode(E),
+        /// Inserting the encoded header into the map failed validation or capacity limits.
+        Header(SecureError),
+    }
+
+    impl<E: core::fmt::Display> core::fmt::Display for TypedInsertError<E> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::Encode(e) => core::fmt::Display::fmt(e, f),
+                Self::Header(e) => core::fmt::Display::fmt(e, f),
+            }
+        }
+    }
+
+    impl<E: core::error::Error + 'static> core::error::Error for TypedInsertError<E> {
+        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+            match self {
+                Self::Encode(e) => Some(e),
+                Self::Header(e) => Some(e),
+            }
+        }
+    }
+
+    /// Strongly-typed HTTP header codec bridging raw wire slices and structured header types.
+    pub trait TypedHeader<'a>: Sized {
+        /// Error returned when decoding a raw header value into `Self`.
+        type DecodeError;
+        /// Error returned when encoding `Self` into a [`ByteSink`].
+        type EncodeError;
+        /// Canonical header name associated with this type.
+        const NAME: TypedHeaderName;
+        /// Decodes a single raw header field value slice into `Self`.
+        fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError>;
+        /// Encodes `self` into `out`, returning the number of bytes written.
+        fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError>;
+    }
+
+    impl<'a> TypedHeader<'a> for StrictTransportSecurity {
+        type DecodeError = HstsError;
+        type EncodeError = SinkOverflow;
+        const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::StrictTransportSecurity);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
+    }
+
+    impl<'a> TypedHeader<'a> for ExtensiblePriority {
+        type DecodeError = SfvError;
+        type EncodeError = SinkOverflow;
+        const NAME: TypedHeaderName = TypedHeaderName::Custom(b"priority");
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value).ok_or(SfvError::InvalidSyntax) }
+        #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(*self, out) }
+    }
+
+    impl<'a> TypedHeader<'a> for SetCookie<'a> {
+        type DecodeError = CookieError;
+        type EncodeError = CookieError;
+        const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::SetCookie);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
+    }
+
+    impl<'a> TypedHeader<'a> for ContentDisposition<'a> {
+        type DecodeError = DispositionError;
+        type EncodeError = DispositionError;
+        const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::ContentDisposition);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
+    }
+
+    impl<'a> TypedHeader<'a> for Origin<'a> {
+        type DecodeError = CorsError;
+        type EncodeError = CorsError;
+        const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::Origin);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { crate::cors::parse_origin(value) }
+        #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
+    }
+
+    impl<'a> TypedHeader<'a> for AccessControlAllowOrigin<'a> {
+        type DecodeError = CorsError;
+        type EncodeError = CorsError;
+        const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::AccessControlAllowOrigin);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { crate::cors::parse_allow_origin(value) }
+        #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
+    }
+
+    impl<'a> TypedHeader<'a> for CorsMethods<'a> {
+        type DecodeError = CorsError;
+        type EncodeError = CorsError;
+        const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::AccessControlAllowMethods);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { crate::cors::parse_allow_methods(value) }
+        #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
+    }
+}

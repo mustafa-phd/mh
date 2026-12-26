@@ -20,17 +20,24 @@ use marbhttp_header_secure::_swar::{eq_ascii_4, eq_ascii_8};
 use marbhttp_header_secure::HEX_LUT;
 pub(crate) use marbhttp_header_secure::TOKEN_MAP;
 pub use marbhttp_header_secure::{
-    auth, canonical_reason, classify_known_header, content_disposition, cookie, cors, encode_http1_request_head, encode_http1_response_head, forwarded, host_valid, is_forbidden_trailer_name, parse_content_length,
-    parse_hsts, sfv, te_chunked, value_control_free, ByteSink, ExtensiblePriority, HeaderIndex, HstsError, Http1EncodeError, IndexedHeaderValuesIter, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink,
-    StrictTransportSecurity,
+    auth, canonical_reason, classify_known_header, content_disposition, cookie, cors, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head, encode_http1_response_head_version,
+    forwarded, host_valid, is_forbidden_trailer_name, parse_content_length, parse_hsts, sfv, te_chunked, value_control_free, ByteSink, ExtensiblePriority, HeaderIndex, HstsError, Http1EncodeError,
+    IndexedHeaderValuesIter, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink, StrictTransportSecurity, TypedHeader, TypedHeaderName, TypedInsertError,
 };
 #[cfg(feature = "alloc")]
 pub use marbhttp_header_secure::{
-    encode_http1_request_head_map, encode_http1_response_head_map, sanitize_hop_by_hop, BoundedVecSink, Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry,
-    RequestHead, ResponseHead, VacantEntry,
+    encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version, sanitize_hop_by_hop, BoundedVecSink, Entry, HeaderKey, HeaderMap,
+    HeaderMapAllValues, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, RequestHead, ResponseHead, VacantEntry,
 };
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwarding_header};
+
+#[cfg(feature = "simd-tier-override")]
+#[doc(hidden)]
+#[inline]
+pub fn __set_simd_tier_cap(mask: u8) -> u8 {
+    simd::set_simd_tier_cap(mask)
+}
 
 macro_rules! def_items { ($($it:item)*) => { $($it)* }; }
 pub(crate) use def_items;
@@ -93,13 +100,18 @@ def_items! {
             i = skip_ows(b, i); if i < b.len() { ensure!(b[i] == b',', err); i += 1; }
         }
         Ok((b, count, saw_star)) }
-    #[inline] pub(crate) fn format_token_list_into<'a>(iter: impl IntoIterator<Item = &'a [u8]>, dst: &mut [u8]) -> Option<usize> {
-        let mut pos = 0usize;
+    #[inline] pub(crate) fn encode_token_list<'a, S: ByteSink + ?Sized>(iter: impl IntoIterator<Item = &'a [u8]>, out: &mut S) -> result::Result<usize, SinkOverflow> {
+        let start = out.len();
+        let mut first = true;
         for tok in iter {
-            if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; }
-            dst.get_mut(pos..pos + tok.len())?.copy_from_slice(tok); pos += tok.len();
+            if !first && out.try_extend_from_slice(b", ").is_err() { out.truncate(start); return Err(SinkOverflow); }
+            if out.try_extend_from_slice(tok).is_err() { out.truncate(start); return Err(SinkOverflow); }
+            first = false;
         }
-        Some(pos) }
+        Ok(out.len() - start) }
+    #[inline] pub(crate) fn format_token_list_into<'a>(iter: impl IntoIterator<Item = &'a [u8]>, dst: &mut [u8]) -> Option<usize> {
+        let mut sink = SliceSink::new(dst);
+        encode_token_list(iter, &mut sink).ok() }
     macro_rules! def_token_list_iter { ($doc:literal, $name:ident) => {
         #[doc = $doc] #[derive(Clone, Debug)] pub struct $name<'a>(crate::TokenListIter<'a>);
         impl<'a> Iterator for $name<'a> { type Item = &'a [u8]; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.next() } }
@@ -121,7 +133,15 @@ def_items! {
         #[doc = "Returns `true` if no methods are listed."] #[inline] pub fn is_empty(&self) -> bool { self.iter().next().is_none() }
         #[doc = "Returns `true` if `method` is listed (case-sensitive per RFC 9110 §9.1)."] #[inline] pub fn contains(&self, method: &[u8]) -> bool { self.iter().any(|m| m == method) }
         #[doc = "Returns `true` if `method` is listed."] #[inline] pub fn contains_method(&self, method: Method) -> bool { self.contains(method.as_bytes()) }
-        #[doc = "Formats this `Allow` header value into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { format_token_list_into(TokenListIter::new(self.raw), dst) }
+        #[doc = "Encodes this `Allow` header value into `out` without allocation."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> result::Result<usize, SinkOverflow> { encode_token_list(TokenListIter::new(self.raw), out) }
+        #[doc = "Formats this `Allow` header value into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { let mut sink = SliceSink::new(dst); self.encode(&mut sink).ok() }
+    }
+    impl<'a> TypedHeader<'a> for Allow<'a> {
+        type DecodeError = Error;
+        type EncodeError = SinkOverflow;
+        const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::Allow);
+        #[inline] fn decode(value: &'a [u8]) -> result::Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> result::Result<usize, Self::EncodeError> { Self::encode(self, out) }
     }
     impl fmt::Display for Allow<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { display_token_list(TokenListIter::new(self.raw), f) } }
     #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty or comma-separated `token` list)."] #[inline] pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> { Ok(Allow { raw: validate_token_list(input, Error::Token)?.0 }) }
@@ -309,6 +329,12 @@ pub mod range {
             dst.get_mut(..n)?.copy_from_slice(&tmp[p..20]);
             Some(n) }
         #[inline(always)] pub(crate) fn write_u64_dec(v: u64, dst: &mut [u8]) -> Option<usize> { write_u64_dec_uninit(v, crate::simd::slice_as_uninit_mut(dst)) }
+        #[inline(always)] pub(crate) fn write_u64_dec_sink<S: crate::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            let mut tmp = [core::mem::MaybeUninit::<u8>::uninit(); 20];
+            let n = write_u64_dec_uninit(v, &mut tmp).ok_or(crate::SinkOverflow)?;
+            // SAFETY: `write_u64_dec_uninit` initialized `tmp[..n]` with ASCII digits.
+            out.try_extend_from_slice(unsafe { crate::simd::assume_init_slice(&tmp, n) })?;
+            Ok(n) }
         impl ContentRange {
             #[doc = "Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`."] #[inline] pub const fn bytes(range: ResolvedByteRange, complete_len: Option<u64>) -> Self { Self::Bytes { start: range.start, end: range.end, complete_len } }
             #[doc = "Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`)."] #[inline] pub const fn unsatisfied(complete_len: u64) -> Self { Self::Unsatisfied { complete_len } }
@@ -332,7 +358,24 @@ pub mod range {
                 }
                 // SAFETY: `buf[..pos]` was fully initialized with pure ASCII literals and decimal digits.
                 Some(unsafe { crate::simd::ascii_str_unchecked(crate::simd::assume_init_slice(buf, pos)) }) }
-            #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."] #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> { self.format_into_uninit(crate::simd::slice_as_uninit_mut(buf)) } }
+            #[doc = "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows."]
+            #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+                let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 72];
+                let s = self.format_into_uninit(&mut buf).ok_or(crate::SinkOverflow)?;
+                out.try_extend_from_slice(s.as_bytes())?;
+                Ok(s.len()) }
+            #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."] #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
+                let mut sink = crate::SliceSink::new(buf);
+                self.encode(&mut sink).ok()?;
+                // SAFETY: `encode` writes only ASCII literals and decimal digits.
+                Some(unsafe { crate::simd::ascii_str_unchecked(sink.into_written()) }) } }
+        impl<'a> crate::TypedHeader<'a> for ContentRange {
+            type DecodeError = RangeError;
+            type EncodeError = crate::SinkOverflow;
+            const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::ContentRange);
+            #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+            #[inline] fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
+        }
         impl fmt::Display for ContentRange { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 72]; f.write_str(self.format_into_uninit(&mut buf).ok_or(fmt::Error)?) } }
         #[doc = "Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation."] #[inline] pub fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str> { ContentRange::bytes(range, complete_len).format_into(buf) }
         #[doc = "Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`."] #[inline] pub fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str> { ContentRange::unsatisfied(complete_len).format_into(buf) }
@@ -482,10 +525,22 @@ pub mod cond {
             let (day4, mon4) = (DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize & 7], MONTHS_4[((self.month - 1) as usize) & 15]);
             let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
             Some([day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M', b'T']) }
+        #[doc = "Encodes this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `out`."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            let arr = self.format_array().ok_or(crate::SinkOverflow)?;
+            out.try_extend_from_slice(&arr)?;
+            Ok(29) }
         #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."] #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-            let arr = self.format_array()?; let out = buf.first_chunk_mut::<29>()?; *out = arr;
-            // SAFETY: `out` contains only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
-            Some(unsafe { crate::simd::ascii_str_unchecked(out) }) } }
+            let mut sink = crate::SliceSink::new(buf);
+            self.encode(&mut sink).ok()?;
+            // SAFETY: `encode` writes only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
+            Some(unsafe { crate::simd::ascii_str_unchecked(sink.into_written()) }) } }
+    impl<'a> crate::TypedHeader<'a> for HttpDate {
+        type DecodeError = CondError;
+        type EncodeError = crate::SinkOverflow;
+        const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::Date);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(*self, out) }
+    }
     impl fmt::Display for HttpDate { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let arr = self.format_array().ok_or(fmt::Error)?;
         // SAFETY: `arr` contains only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
         f.write_str(unsafe { crate::simd::ascii_str_unchecked(&arr) }) } }
@@ -493,11 +548,20 @@ pub mod cond {
     pub enum RetryAfter { #[doc = "Relative delay in non-negative integer seconds (`delay-seconds`)."] DelaySeconds(u64), #[doc = "Absolute retry timestamp (`HTTP-date`)."] Date(HttpDate) }
     impl RetryAfter {
         #[doc = "Parses an RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_retry_after(input) }
+        #[doc = "Encodes this `Retry-After` value into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            match self { Self::DelaySeconds(s) => crate::range::write_u64_dec_sink(s, out), Self::Date(d) => d.encode(out) } }
         #[doc = "Formats this `Retry-After` value into `buf` without allocation, returning `None` if `buf` is too small or an inner [`HttpDate`] is invalid."] #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-            match self { Self::DelaySeconds(s) => { let n = crate::range::write_u64_dec(s, buf)?;
-                // SAFETY: `write_u64_dec` writes only ASCII digits `'0'..='9'` into `buf[..n]`.
-                Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) }) } Self::Date(d) => d.format_into(buf) }
-        } }
+            let mut sink = crate::SliceSink::new(buf);
+            self.encode(&mut sink).ok()?;
+            // SAFETY: `encode` writes only ASCII digits or canonical IMF-fixdate bytes.
+            Some(unsafe { crate::simd::ascii_str_unchecked(sink.into_written()) }) } }
+    impl<'a> crate::TypedHeader<'a> for RetryAfter {
+        type DecodeError = CondError;
+        type EncodeError = crate::SinkOverflow;
+        const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::RetryAfter);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(*self, out) }
+    }
     impl fmt::Display for RetryAfter { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match *self {
         Self::DelaySeconds(s) => { let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 20]; let n = crate::range::write_u64_dec_uninit(s, &mut buf).ok_or(fmt::Error)?;
             // SAFETY: `write_u64_dec_uninit` initialized `buf[..n]` with ASCII digits `'0'..='9'`.
@@ -528,10 +592,25 @@ pub mod cond {
         #[doc = "Parses a single `ETag` value (trimmed of OWS)."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CondError> { parse_etag(input) }
         #[doc = "RFC 9110 §8.8.3.2 strong comparison: both tags must be strong and byte-equal."] #[inline(always)] pub fn strong_eq(&self, other: &Self) -> bool { !self.weak && !other.weak && self.tag == other.tag }
         #[doc = "RFC 9110 §8.8.3.2 weak comparison: opaque-tags are byte-equal regardless of weakness."] #[inline(always)] pub fn weak_eq(&self, other: &Self) -> bool { self.tag == other.tag }
+        #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            if crate::simd::find_etag_stop(self.tag, 0).is_some() { return Err(crate::SinkOverflow); }
+            let start = out.len();
+            let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" };
+            if out.try_extend_from_slice(pfx).is_err() || out.try_extend_from_slice(self.tag).is_err() || out.try_push(b'"').is_err() {
+                out.truncate(start);
+                return Err(crate::SinkOverflow);
+            }
+            Ok(out.len() - start) }
         #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-            if crate::simd::find_etag_stop(self.tag, 0).is_some() { return None; }
-            let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" }; let total = self.tag.len().checked_add(pfx.len() + 1)?;
-            let out = dst.get_mut(..total)?; out[..pfx.len()].copy_from_slice(pfx); out[pfx.len()..total - 1].copy_from_slice(self.tag); out[total - 1] = b'"'; Some(total) } }
+            let mut sink = crate::SliceSink::new(dst);
+            self.encode(&mut sink).ok() } }
+    impl<'a> crate::TypedHeader<'a> for EntityTag<'a> {
+        type DecodeError = CondError;
+        type EncodeError = crate::SinkOverflow;
+        const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::ETag);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
+    }
     impl fmt::Display for EntityTag<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if crate::simd::find_etag_stop(self.tag, 0).is_some() { return Err(fmt::Error); }
         let tag_str = core::str::from_utf8(self.tag).map_err(|_| fmt::Error)?;
@@ -599,8 +678,18 @@ pub mod cond {
         #[doc = "Returns `true` if `Vary` contains `*`."] #[inline(always)] pub const fn is_any(&self) -> bool { matches!(*self, Self::Any) }
         #[doc = "Returns a zero-allocation iterator over listed field-names (empty for [`Vary::Any`])."] #[inline(always)] pub const fn iter(&self) -> VaryIter<'a> { VaryIter(crate::TokenListIter::new(match *self { Self::Any => b"", Self::Fields(b) => b })) }
         #[doc = "Returns `true` if `self` is [`Vary::Any`] or lists `header_name` (ASCII case-insensitive)."] #[inline] pub fn contains(&self, header_name: &[u8]) -> bool { self.is_any() || self.iter().any(|f| crate::simd::eq_ci(f, header_name)) }
+        #[doc = "Encodes this `Vary` header value into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            match *self { Self::Any => { out.try_push(b'*')?; Ok(1) } Self::Fields(b) => crate::encode_token_list(crate::TokenListIter::new(b), out) } }
         #[doc = "Formats this `Vary` header value into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-            match *self { Self::Any => { *dst.first_mut()? = b'*'; Some(1) } Self::Fields(b) => crate::format_token_list_into(crate::TokenListIter::new(b), dst) } }
+            let mut sink = crate::SliceSink::new(dst);
+            self.encode(&mut sink).ok() }
+    }
+    impl<'a> crate::TypedHeader<'a> for Vary<'a> {
+        type DecodeError = CondError;
+        type EncodeError = crate::SinkOverflow;
+        const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::Vary);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
     }
     impl fmt::Display for Vary<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match *self { Self::Any => f.write_str("*"), Self::Fields(b) => crate::display_token_list(crate::TokenListIter::new(b), f) } } }
     #[doc = "Parses an RFC 9110 §12.5.5 `Vary` header value (`*` or comma-separated header field-names)."] #[inline] pub fn parse_vary(input: &[u8]) -> Result<Vary<'_>, CondError> {
@@ -630,7 +719,15 @@ pub mod cond {
                     if let Some(v) = self.max_stale { push_tok!(b"max-stale="); pos += crate::range::write_u64_dec_uninit(v as u64, &mut dst[pos..])?; } else if self.has_max_stale() { push_tok!(b"max-stale"); }
                     for (val, pfx) in [(self.max_age, b"max-age=".as_slice()), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] { if let Some(v) = val { push_tok!(pfx); pos += crate::range::write_u64_dec_uninit(v as u64, &mut dst[pos..])?; } }
                     Some(pos) }
-                #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { self.format_into_uninit(crate::simd::slice_as_uninit_mut(dst)) }
+                #[doc = "Encodes these `Cache-Control` directives into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+                    let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 288];
+                    let n = self.format_into_uninit(&mut buf).ok_or(crate::SinkOverflow)?;
+                    // SAFETY: `format_into_uninit` initialized `buf[..n]` with ASCII directive bytes.
+                    out.try_extend_from_slice(unsafe { crate::simd::assume_init_slice(&buf, n) })?;
+                    Ok(n) }
+                #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
+                    let mut sink = crate::SliceSink::new(dst);
+                    self.encode(&mut sink).ok() }
                 #[doc = "Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`)."] #[inline] pub fn freshness_lifetime(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>) -> Option<u64> {
                     if is_shared && let Some(s) = self.s_maxage { Some(s as u64) } else if let Some(m) = self.max_age { Some(m as u64) } else if let (Some(d), Some(e)) = (date, expires) { Some(e.to_unix_secs().saturating_sub(d.to_unix_secs()).max(0) as u64) } else { None } }
                 #[doc = "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`)."] #[inline] pub fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> { self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64)) }
@@ -642,6 +739,13 @@ pub mod cond {
         "Returns `true` if `immutable` was present.", immutable / with_immutable => CC_IMMUTABLE = 1 << 8, "Returns `true` if `must-understand` was present.", must_understand / with_must_understand => CC_MUST_UNDERSTAND = 1 << 9,
         "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale / with_has_max_stale => CC_MAX_STALE = 1 << 10,
     );
+    impl<'a> crate::TypedHeader<'a> for CacheControl {
+        type DecodeError = CondError;
+        type EncodeError = crate::SinkOverflow;
+        const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::CacheControl);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
+    }
     impl fmt::Display for CacheControl { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 288]; let n = self.format_into_uninit(&mut buf).ok_or(fmt::Error)?;
         // SAFETY: `format_into_uninit` initialized `buf[..n]` with pure ASCII directive names, ", ", "=", and digits.
         f.write_str(unsafe { crate::simd::ascii_str_unchecked(crate::simd::assume_init_slice(&buf, n)) }) } }
@@ -685,11 +789,11 @@ pub mod cond {
 pub mod uri {
     use core::fmt;
     pub use marbhttp_header_secure::uri::{
-        normalize_path as normalize_path_to_sink, normalize_path_slice, parse_authority, parse_authority_bytes, parse_path_and_query, percent_decode as percent_decode_to_sink, percent_decode_slice, Authority, Decoded,
-        HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm, UriNormalizeError,
+        form_decode, form_decode_slice, normalize_path as normalize_path_to_sink, normalize_path_slice, parse_authority, parse_authority_bytes, parse_path_and_query, percent_decode as percent_decode_to_sink,
+        percent_decode_slice, percent_encode, percent_encode_slice, percent_encoded_len, Authority, Decoded, EncodeSet, HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm, UriNormalizeError,
     };
     #[cfg(feature = "alloc")]
-    pub use marbhttp_header_secure::uri::{normalize_path_cow, percent_decode_cow};
+    pub use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, percent_decode_cow, percent_encode_cow};
     use marbhttp_header_secure::{SecureError, SliceSink, Span};
     crate::def_items! {
         #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_origin_fast(ps: &[u8], off: u32, br: bool) -> Result<ParsedTarget, SecureError> {

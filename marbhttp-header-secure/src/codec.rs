@@ -122,16 +122,23 @@ compact_items! {
         #[inline(always)] fn xor4(x: &[u8; 4], y: &[u8; 4]) -> u32 { u32::from_ne_bytes(*x) ^ u32::from_ne_bytes(*y) }
         #[inline(always)] fn xor8(x: &[u8; 8], y: &[u8; 8]) -> u64 { u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y) }
         if len >= 32 {
-            let (la, lb) = (a.last_chunk::<32>().unwrap(), b.last_chunk::<32>().unwrap()); let mut acc = [0u64; 4];
-            for i in 0..4 { acc[i] = xor8(la[i * 8..].first_chunk::<8>().unwrap(), lb[i * 8..].first_chunk::<8>().unwrap()); }
+            let (Some(la), Some(lb)) = (a.last_chunk::<32>(), b.last_chunk::<32>()) else { return false }; let mut acc = [0u64; 4];
+            let ((la8, _), (lb8, _)) = (la.as_chunks::<8>(), lb.as_chunks::<8>());
+            for i in 0..4 { acc[i] = xor8(&la8[i], &lb8[i]); }
             let ((ca, _), (cb, _)) = (a.as_chunks::<32>(), b.as_chunks::<32>());
-            for (x, y) in ca.iter().zip(cb) { for i in 0..4 { acc[i] |= xor8(x[i * 8..].first_chunk::<8>().unwrap(), y[i * 8..].first_chunk::<8>().unwrap()); } }
+            for (x, y) in ca.iter().zip(cb) { let ((x8, _), (y8, _)) = (x.as_chunks::<8>(), y.as_chunks::<8>()); for i in 0..4 { acc[i] |= xor8(&x8[i], &y8[i]); } }
             (acc[0] | acc[1] | acc[2] | acc[3]) == 0
         } else if len >= 8 {
-            let mut d = xor8(a.first_chunk::<8>().unwrap(), b.first_chunk::<8>().unwrap()) | xor8(a.last_chunk::<8>().unwrap(), b.last_chunk::<8>().unwrap());
-            if len > 16 { d |= xor8(a[8..].first_chunk::<8>().unwrap(), b[8..].first_chunk::<8>().unwrap()) | xor8(a[len - 16..].first_chunk::<8>().unwrap(), b[len - 16..].first_chunk::<8>().unwrap()); }
+            let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else { return false };
+            let mut d = xor8(fa, fb) | xor8(la, lb);
+            if len > 16 && let (Some(ma), Some(mb), Some(ra), Some(rb)) = (a[8..].first_chunk::<8>(), b[8..].first_chunk::<8>(), a[len - 16..].first_chunk::<8>(), b[len - 16..].first_chunk::<8>()) {
+                d |= xor8(ma, mb) | xor8(ra, rb);
+            }
             d == 0
-        } else if len >= 4 { (xor4(a.first_chunk::<4>().unwrap(), b.first_chunk::<4>().unwrap()) | xor4(a.last_chunk::<4>().unwrap(), b.last_chunk::<4>().unwrap())) == 0 }
+        } else if len >= 4 {
+            let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else { return false };
+            (xor4(fa, fb) | xor4(la, lb)) == 0
+        }
         else { len == 0 || ((a[0] ^ b[0]) | (a[len >> 1] ^ b[len >> 1]) | (a[len - 1] ^ b[len - 1])) == 0 } }
     #[cold] #[inline(never)] fn copy_long_cold(dst: &mut [u8], src: &[u8]) {
         let len = src.len();
@@ -143,8 +150,8 @@ compact_items! {
             else if len > 0 { (dst[0], dst[len >> 1], dst[len - 1]) = (src[0], src[len >> 1], src[len - 1]); }
         } else if len <= 32 { dst[..16].copy_from_slice(&src[..16]); dst[len - 16..len].copy_from_slice(&src[len - 16..len]); } else { copy_long_cold(dst, src); } }
     #[doc = "Copies `len` bytes from `src[src_off..]` into `dst[dst_off..]` using padded 32-byte chunks when both buffers have 32-byte tail padding."] #[inline(always)] pub fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, len: usize) {
-        if len <= 32 { dst[dst_off..dst_off + 32].copy_from_slice(src[src_off..src_off + 32].first_chunk::<32>().unwrap()); } else if len <= 64 {
-            let (a, b) = (*src[src_off..src_off + 32].first_chunk::<32>().unwrap(), *src[src_off + len - 32..src_off + len].first_chunk::<32>().unwrap());
-            dst[dst_off..dst_off + 32].copy_from_slice(&a); dst[dst_off + len - 32..dst_off + len].copy_from_slice(&b);
+        if len <= 32 { dst[dst_off..dst_off + 32].copy_from_slice(&src[src_off..src_off + 32]); } else if len <= 64 {
+            dst[dst_off..dst_off + 32].copy_from_slice(&src[src_off..src_off + 32]);
+            dst[dst_off + len - 32..dst_off + len].copy_from_slice(&src[src_off + len - 32..src_off + len]);
         } else { copy_long_cold(&mut dst[dst_off..dst_off + len], &src[src_off..src_off + len]); } }
 }

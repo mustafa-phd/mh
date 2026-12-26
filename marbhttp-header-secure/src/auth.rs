@@ -256,7 +256,7 @@ compact_items! {
         } let ((u_rem, mut wi), mut bridge) = (encode_slice_b64(user_id, dst), [0u8; 3]); let mut blen = u_rem.len();
         bridge[..blen].copy_from_slice(u_rem); bridge[blen] = b':'; blen += 1; let take = (3 - blen).min(password.len());
         bridge[blen..blen + take].copy_from_slice(&password[..take]); blen += take;
-        if blen == 3 { encode_b64_3(&bridge, (&mut dst[wi..wi + 4]).try_into().unwrap()); wi += 4; let (p_rem, pw) = encode_slice_b64(&password[take..], &mut dst[wi..]); encode_b64_tail(p_rem, &mut dst[wi + pw..]); }
+        if blen == 3 && let Some(out4) = dst[wi..].first_chunk_mut::<4>() { encode_b64_3(&bridge, out4); wi += 4; let (p_rem, pw) = encode_slice_b64(&password[take..], &mut dst[wi..]); encode_b64_tail(p_rem, &mut dst[wi + pw..]); }
         else { encode_b64_tail(&bridge[..blen], &mut dst[wi..]); } }
     #[cold] #[inline(never)] fn encode_basic_sink<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: &mut S) -> Result<usize, AuthError> {
         let enc_len = (user_id.len() + 1 + password.len()).div_ceil(3) * 4; out.reserve(6 + enc_len); write_atomic(out, |s| {
