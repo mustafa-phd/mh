@@ -914,81 +914,83 @@ where
         on_large(ctx, chained, &compiled)
     }
 }
-macro_rules! pub_fns {
-    ($($name:ident $([$($g:tt)*])? ($($p:ident: $pt:ty),*) -> $ret:ty : $doc:literal => $body:expr;)*) => {
-        $(
-            #[doc = $doc]
-            #[inline]
-            pub fn $name $(<$($g)*>)? ($($p: $pt),*) -> $ret {
-                $body
-            }
-        )*
-    };
+/// Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`].
+#[inline]
+pub fn parse_trailer_header<'a>(value: &'a [u8]) -> R<TrailerAllowlist<'a>> {
+    TrailerAllowlist::from_trailer_header(value)
 }
-pub_fns!(
-    parse_trailer_header['a](value: &'a [u8]) -> R<TrailerAllowlist<'a>> :
-        "Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`]." =>
-        TrailerAllowlist::from_trailer_header(value);
-    framing_from_secure_outcome(o: &SO) -> R<SF> :
-        "Decides secure request body framing from a validated [`SecureOutcome`](marbhttp_header_secure::SecureOutcome)." =>
-        decide_framing(o.content_length, o.is_chunked, SF::NoBody);
-    framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF> :
-        "Decides secure response body framing from Content-Length, chunked flag, status code, and originating [`RequestMethod`]." =>
-        decide_response_framing(cl, ch, st, m);
-    framing_from_secure_response_outcome(o: &SRO, m: RM) -> R<SF> :
-        "Decides secure response body framing from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and originating [`RequestMethod`]." =>
-        framing_from_secure_response(o.content_length, o.is_chunked, o.code, m);
-    framing_from_secure_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: SF, cfg: &SC) -> R<SF> :
-        "Decides secure body framing from header pairs under `cfg`." =>
-        framing_ka_expect_from_secure_pairs(headers, version, None, false, default, cfg.max_body, cfg).map(|(f, _, _)| f);
-    framing_from_secure_request_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, cfg: &SC) -> R<SF> :
-        "Decides secure request body framing from header pairs under `cfg`." =>
-        framing_ka_expect_from_secure_pairs(headers, version, None, true, SF::NoBody, cfg.max_body, cfg).map(|(f, _, _)| f);
-    framing_from_secure_response_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RM, cfg: &SC) -> R<SF> :
-        "Decides secure response body framing from header pairs under `cfg`." =>
-        wrap_response_framing_ka(code, method, cfg.max_body, |lim| {
-            framing_ka_expect_from_secure_pairs(headers, version, Some(code), false, SF::CloseDelimited, lim, cfg).map(|(f, ka, _)| (f, ka))
-        }).map(|(f, _)| f);
-    encode_chunk_end_with_trailers['a, S: ByteSink + ?Sized](trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError> :
-        "Writes the terminating chunk (`0\\r\\n`), RFC 9110 §6.5.1-checked trailer lines, and final `\\r\\n` into `out`." =>
-        encode_chunk_end_with_trailers_config(trailers, &SC::new(), None, out);
-    encode_chunk_end_with_trailers_config['a, S: ByteSink + ?Sized](
-        trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
-        cfg: &SC,
-        allowlist: Option<&[&[u8]]>,
-        out: &mut S
-    ) -> Result<usize, EncodeError> :
-        "Writes the terminating chunk and trailer lines checked against `cfg` (RFC 9110 §6.5.1) and optional `allowlist`." => {
-        let lim = OutboundTrailerLimits::from_config(*cfg);
-        match allowlist {
-            None => marbhttp_body::encode::encode_chunk_end_with_trailers_checked(trailers, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, None)),
-            Some(a) => finish_with_slice_allowlist(
-                out,
-                trailers,
-                a,
-                |out| marbhttp_body::encode::encode_chunk_end(out),
-                |out, it| {
-                    marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| {
-                        check_outbound_trailer(n, tb, name, val, has_us, lim, None)?;
-                        bail_if!(!slice_allowlist_contains(a, name), EncodeError::ForbiddenTrailer);
-                        Ok(())
-                    })
-                },
-                |out, it, compiled| marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, Some(compiled))),
-            ),
-        }
-    };
-    encode_chunk_end_with_compiled_allowlist['a, S: ByteSink + ?Sized](
-        trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
-        cfg: &SC,
-        allowlist: &TrailerAllowlist<'_>,
-        out: &mut S
-    ) -> Result<usize, EncodeError> :
-        "Writes the terminating chunk and trailer lines checked against `cfg` (RFC 9110 §6.5.1) and a precompiled O(1) [`TrailerAllowlist`]." => {
-        let lim = OutboundTrailerLimits::from_config(*cfg);
-        marbhttp_body::encode::encode_chunk_end_with_trailers_checked(trailers, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, Some(allowlist)))
-    };
-);
+
+/// Decides secure request body framing from a validated [`SecureOutcome`](marbhttp_header_secure::SecureOutcome).
+#[inline]
+pub fn framing_from_secure_outcome(o: &SO) -> R<SF> {
+    decide_framing(o.content_length, o.is_chunked, SF::NoBody)
+}
+
+/// Decides secure response body framing from Content-Length, chunked flag, status code, and originating [`RequestMethod`].
+#[inline]
+pub fn framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF> {
+    decide_response_framing(cl, ch, st, m)
+}
+
+/// Decides secure response body framing from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and originating [`RequestMethod`].
+#[inline]
+pub fn framing_from_secure_response_outcome(o: &SRO, m: RM) -> R<SF> {
+    framing_from_secure_response(o.content_length, o.is_chunked, o.code, m)
+}
+
+/// Decides secure body framing from header pairs under `cfg`.
+#[inline]
+pub fn framing_from_secure_headers<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: SF, cfg: &SC) -> R<SF> {
+    framing_ka_expect_from_secure_pairs(headers, version, None, false, default, cfg.max_body, cfg).map(|(f, _, _)| f)
+}
+
+/// Decides secure request body framing from header pairs under `cfg`.
+#[inline]
+pub fn framing_from_secure_request_headers<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, cfg: &SC) -> R<SF> {
+    framing_ka_expect_from_secure_pairs(headers, version, None, true, SF::NoBody, cfg.max_body, cfg).map(|(f, _, _)| f)
+}
+
+/// Decides secure response body framing from header pairs under `cfg`.
+#[inline]
+pub fn framing_from_secure_response_headers<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RM, cfg: &SC) -> R<SF> {
+    wrap_response_framing_ka(code, method, cfg.max_body, |lim| framing_ka_expect_from_secure_pairs(headers, version, Some(code), false, SF::CloseDelimited, lim, cfg).map(|(f, ka, _)| (f, ka))).map(|(f, _)| f)
+}
+
+/// Writes the terminating chunk (`0\r\n`), RFC 9110 §6.5.1-checked trailer lines, and final `\r\n` into `out`.
+#[inline]
+pub fn encode_chunk_end_with_trailers<'a, S: ByteSink + ?Sized>(trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError> {
+    encode_chunk_end_with_trailers_config(trailers, &SC::new(), None, out)
+}
+
+/// Writes the terminating chunk and trailer lines checked against `cfg` (RFC 9110 §6.5.1) and optional `allowlist`.
+#[inline]
+pub fn encode_chunk_end_with_trailers_config<'a, S: ByteSink + ?Sized>(trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, cfg: &SC, allowlist: Option<&[&[u8]]>, out: &mut S) -> Result<usize, EncodeError> {
+    let lim = OutboundTrailerLimits::from_config(*cfg);
+    match allowlist {
+        None => marbhttp_body::encode::encode_chunk_end_with_trailers_checked(trailers, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, None)),
+        Some(a) => finish_with_slice_allowlist(
+            out,
+            trailers,
+            a,
+            |out| marbhttp_body::encode::encode_chunk_end(out),
+            |out, it| {
+                marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| {
+                    check_outbound_trailer(n, tb, name, val, has_us, lim, None)?;
+                    bail_if!(!slice_allowlist_contains(a, name), EncodeError::ForbiddenTrailer);
+                    Ok(())
+                })
+            },
+            |out, it, compiled| marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, Some(compiled))),
+        ),
+    }
+}
+
+/// Writes the terminating chunk and trailer lines checked against `cfg` (RFC 9110 §6.5.1) and a precompiled O(1) [`TrailerAllowlist`].
+#[inline]
+pub fn encode_chunk_end_with_compiled_allowlist<'a, S: ByteSink + ?Sized>(trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, cfg: &SC, allowlist: &TrailerAllowlist<'_>, out: &mut S) -> Result<usize, EncodeError> {
+    let lim = OutboundTrailerLimits::from_config(*cfg);
+    marbhttp_body::encode::encode_chunk_end_with_trailers_checked(trailers, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, Some(allowlist)))
+}
 marbhttp_body::impl_body_policy!(
     SecureBodyConfig,
     SecureBodyError,
