@@ -6,12 +6,12 @@
 use crate::items;
 
 items! {
-    use marbhttp_body::{parse_chunk_size_line, BodyConfig, BodyError};
-    use marbhttp_body_secure::{SecureBodyConfig, SecureClDecoder, Step};
-    use marbhttp_h2::{FrameHeader, FrameType, H2Error, MAX_MAX_FRAME_SIZE};
+    use marbhttp_body::{collect_body_bounded, form::{collect_form_bounded, FormConfig, FormDecoder}, multipart::{collect_multipart_bounded, MultipartConfig, MultipartDecoder}, parse_chunk_size_line, BodyConfig, BodyError, Framing};
+    use marbhttp_body_secure::{collect_secure_body_bounded, parse_trailer_header, CompactSecureChunkedEncoder, Framing as SecureFraming, SecureBodyConfig, SecureClDecoder, Step};
+    use marbhttp_h2::{decode_capsule as h2_decode_capsule, encode_capsule as h2_encode_capsule, CapsuleReader as H2CapsuleReader, FrameHeader, FrameType, H2Config, H2Connection, H2Error, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE};
     use marbhttp_h3::{decode_capsule, decode_prefixed_int, decode_varint, decode_varint_minimal, decode_webtransport_bidi_header, decode_webtransport_uni_header, encode_capsule, encode_close_webtransport_session, encode_drain_webtransport_session, encode_varint, encode_webtransport_bidi_header, encode_webtransport_uni_header, varint_len, Capsule, H3FrameHeader, H3FrameType, UniStreamType, MAX_VARINT};
     use marbhttp_header::{range::{resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange}, span::{Header as SpanHeader, RequestN, Span as HeaderSpan}};
-    use marbhttp_header_secure::{parse_content_length, prefixed_int::{self, PrefixedIntError}, HeaderMap, KnownHeader, SinkOverflow, SliceSink, Span};
+    use marbhttp_header_secure::{parse_content_length, prefixed_int::{self, PrefixedIntError}, ExtensiblePriority, HeaderMap, KnownHeader, SinkOverflow, SliceSink, Span, StrictTransportSecurity, TypedHeader, TypedHeaderName};
     const H2_STREAM_ID_MASK: u32 = 0x7fff_ffff;
     const HEADER_MAX_TOTAL: usize = 1_048_576;
 
@@ -206,6 +206,64 @@ items! {
             assert_eq!(decode_capsule(close_sink.as_slice(), 64), Ok((Capsule::CloseWebTransportSession { error_code: code, message: msg.as_bytes() }, cw)));
         }
     }
+    pub fn check_typed_header_bounds(s: &[u8]) {
+        assert_eq!(StrictTransportSecurity::NAME, TypedHeaderName::Known(KnownHeader::StrictTransportSecurity));
+        assert_eq!(ExtensiblePriority::NAME, TypedHeaderName::Custom(b"priority"));
+        let mut hm = HeaderMap::new();
+        if let Ok(hsts) = StrictTransportSecurity::decode(s) {
+            assert!(hm.typed_insert(&hsts).is_ok());
+            assert_eq!(hm.typed_try_get::<StrictTransportSecurity>(), Ok(Some(hsts)));
+        }
+        if let Ok(prio) = ExtensiblePriority::decode(s) {
+            assert!(prio.urgency <= 7 && hm.typed_insert(&prio).is_ok());
+            assert_eq!(hm.typed_try_get::<ExtensiblePriority>(), Ok(Some(prio)));
+        }
+    }
+    pub fn check_h2_capsule_bounds(s: &[u8]) {
+        if let Ok((cap, c)) = h2_decode_capsule(s, 64) {
+            assert!(c >= 2 && c <= s.len());
+            let mut sbuf = [0u8; 80]; let mut sink = SliceSink::new(&mut sbuf);
+            let w = h2_encode_capsule(&cap, &mut sink).expect("decoded h2 capsule encodes");
+            assert!(w <= c && h2_decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
+        }
+        let mut cr = H2CapsuleReader::new(64);
+        if cr.feed(s, |_| {}).is_ok() { assert!(cr.buffered_len() <= s.len()); }
+    }
+    pub fn check_wave36a_body_and_compact_secure_bounds(s: &[u8]) {
+        if let Ok((col, c)) = collect_body_bounded(Framing::Chunked, s, BodyConfig::default()) {
+            assert!(c <= s.len() && col.body.len() <= s.len());
+        }
+        if let Ok((col, c)) = collect_secure_body_bounded(SecureFraming::Chunked, s, SecureBodyConfig::default()) {
+            assert!(c <= s.len() && col.body.len() <= s.len());
+        }
+        let mut mp = MultipartDecoder::new(b"bnd", MultipartConfig::default()).expect("valid boundary");
+        if let Ok(parts) = collect_multipart_bounded(&mut mp, s, 64) {
+            assert!(parts.iter().map(|p| p.body.len()).sum::<usize>() <= 64);
+        }
+        let mut fd = FormDecoder::new(FormConfig::default());
+        if let Ok(fields) = collect_form_bounded(&mut fd, s, 64) {
+            assert!(fields.iter().map(|f| f.0.len() + f.1.len()).sum::<usize>() <= 64);
+        }
+        let sc = SecureBodyConfig::default();
+        let allowlist = parse_trailer_header(b"X-Digest").expect("valid allowlist");
+        let mut cc = CompactSecureChunkedEncoder::with_policy(sc.with_encode_allowlist(&allowlist));
+        assert!(cc.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut Vec::new()).is_err());
+        let mut ok_out = Vec::new();
+        let mut cc_ok = CompactSecureChunkedEncoder::with_policy(sc.with_encode_allowlist(&allowlist));
+        assert!(cc_ok.write_chunk(s, &mut ok_out).and_then(|_| cc_ok.finish_with_trailers([(b"X-Digest".as_slice(), b"ok".as_slice())], &mut ok_out)).is_ok());
+    }
+    pub fn check_h2_bdp_window_bounds(target_conn: u32, target_stream: u32, max_win: u32) {
+        let mut conn = H2Connection::new(H2Config::new());
+        let mut out = Vec::new();
+        assert!(conn.set_conn_recv_window_target(target_conn, &mut out).is_ok());
+        assert!(conn.set_stream_recv_window_target(target_stream, &mut out).is_ok());
+        let opaque = *b"kanibdp1";
+        out.clear();
+        assert_eq!(conn.send_bdp_ping(100, opaque, &mut out), Ok(17));
+        out.clear();
+        let res = conn.on_bdp_ping_ack(opaque, 200, max_win, &mut out).expect("bdp ack succeeds");
+        if let Some(w) = res { assert!(w <= MAX_WINDOW_SIZE); }
+    }
 
     pub fn run_smoke_checks() {
         for s in [&b""[..], b"0", b"42", b"abc", b"18446744073709551615", b"18446744073709551616"] { check_content_length_bounds(s); }
@@ -234,6 +292,10 @@ items! {
         for s in [&b"data: hi\n\n"[..], b"a=1&b=2", b"bad=%ZZ", b""] { check_sse_and_form_bounds(s); }
         for (n, v) in [(&b"x-test"[..], &b"ok"[..]), (b"Host", b"example.com"), (b"bad name", b"v"), (b"x-ctl", b"a\r\nb")] { check_header_map_bounds(n, v); }
         for s in [&b"\x54\x00"[..], b"\x40\x41\x04", b"\x68\x43\x04\x00\x00\x00\x01", b"\xb8\xae\x00", b"bye", b"\xff\xfe"] { check_webtransport_and_capsule_bounds(s, 7); }
+        for s in [&b"max-age=31536000; includeSubDomains"[..], b"u=1, i", b"bad\r\n", b""] { check_typed_header_bounds(s); }
+        for s in [&b"\x00\x02hi"[..], b"\x05\x00", b"\xff", b""] { check_h2_capsule_bounds(s); }
+        for s in [&b"0\r\n\r\n"[..], b"4\r\nWiki\r\n0\r\n\r\n", b"a=1&b=2", b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--bnd--\r\n", b""] { check_wave36a_body_and_compact_secure_bounds(s); }
+        for (tc, ts, mw) in [(65_535u32, 65_535u32, 131_072u32), (262_144, 131_072, MAX_WINDOW_SIZE), (u32::MAX, u32::MAX, u32::MAX)] { check_h2_bdp_window_bounds(tc, ts, mw); }
     }
 }
 
@@ -290,6 +352,10 @@ pub mod kani_harnesses {
         #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_sse_and_form_bounds() { let (buf, len) = any_buf::<6>(); check_sse_and_form_bounds(&buf[..len]); }
         #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_header_map_bounds() { let ((nb, nl), (vb, vl)) = (any_buf::<6>(), any_buf::<6>()); check_header_map_bounds(&nb[..nl], &vb[..vl]); }
         #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(12))] pub fn kani_webtransport_and_capsule_bounds() { let (buf, len) = any_buf::<8>(); check_webtransport_and_capsule_bounds(&buf[..len], kani::any()); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(12))] pub fn kani_typed_header_bounds() { let (buf, len) = any_buf::<8>(); check_typed_header_bounds(&buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_h2_capsule_bounds() { let (buf, len) = any_buf::<6>(); check_h2_capsule_bounds(&buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_wave36a_body_and_compact_secure_bounds() { let (buf, len) = any_buf::<6>(); check_wave36a_body_and_compact_secure_bounds(&buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(8))] pub fn kani_h2_bdp_window_bounds() { check_h2_bdp_window_bounds(kani::any(), kani::any(), kani::any()); }
     }
 }
 

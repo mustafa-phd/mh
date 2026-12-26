@@ -158,14 +158,14 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 # Enable versioned repository Git hooks once per clone
 # (.githooks/pre-commit runs the structural guardrails above, locked workspace + fuzz metadata,
 #  workspace + tracked `.rs` (`check_rustfmt_tracked`) + fuzz fmt, split no_std `--lib --tests` Clippy
-#  (alloc-free HTTP/1.x, `marbhttp-header --no-default-features --features alloc`, and alloc HTTP/2 & HTTP/3),
+#  (alloc-free HTTP/1.x, `--no-default-features --features alloc` across all 4 HTTP/1.x crates, and alloc HTTP/2 & HTTP/3),
 #  and workspace + optional-feature + HTTP/3 (`std`) + fuzz Clippy;
-#  .githooks/pre-push runs debug workspace tests + doctests, release workspace tests, rfc_conformance,
-#  sec_diff, difffuzz, proto_harness --self-test, warning-free rustdoc, split no_std unit tests + doctests,
-#  --features alloc tests, all 5 x86_64 SIMD tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512),
-#  `scripts/miri_verify.sh --check-targets`, optional Miri (`--quick`), optional tool-gated
-#  `marbhttp-h3 --features tokio-quiche` Clippy (requires `cmake`, `clang`, `perl`, and `go`),
-#  shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check + Clippy)
+#  .githooks/pre-push runs debug workspace tests + parallel per-crate doctests, release `--lib --tests --bins` tests,
+#  rfc_conformance, sec_diff, difffuzz, fuzz_all, proto_harness --self-test, warning-free default + split no_std
+#  and alloc rustdoc checks, split no_std unit tests + parallel doctests, --features alloc tests, all 5 x86_64 SIMD
+#  tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512), `scripts/miri_verify.sh --check-targets`, optional Miri
+#  (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche` Clippy (requires `cmake`, `clang`, `perl`, and
+#  `go`), shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check + Clippy)
 git config core.hooksPath .githooks
 
 # Verify locked Cargo metadata across workspace and fuzz crate
@@ -177,32 +177,34 @@ cargo fmt --all -- --check
 git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
 
-# Run debug workspace tests (libs, tests, bins), doctests, and full release workspace suite
-cargo test --workspace --lib --tests --bins
-cargo test --workspace --doc
-cargo test --release --workspace
+# Run fast debug workspace tests + parallel per-crate doctests, and release workspace suite
+bash scripts/test_debug_fast.sh
+cargo test --release --workspace --lib --tests --bins
 
-# Run RFC conformance, differential fuzzing, smuggling parity, and protocol harness checks
+# Run RFC conformance, differential fuzzing, smuggling parity, deterministic fuzzer, and protocol harness checks
 cargo run --release -p bench --bin rfc_conformance
 cargo run --release -p bench --bin sec_diff
 cargo run --release -p bench --bin difffuzz -- --iters 2000
+cargo run --release -p bench --bin fuzz_all -- --iters 500
 cargo run --release -p bench --bin proto_harness -- --self-test
 
 # Optional: fetch pinned official upstream corpora and run rfc_conformance against them
 bench/verify/fetch_official_corpora.sh --dir /tmp/mh_corpora
 cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora
 
-# Build warning-free rustdoc across the workspace
+# Build warning-free rustdoc across default, no_std, and alloc feature matrices
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 
 # Verify no_std Clippy, unit tests, doctests, and alloc feature (split so H2/H3 `alloc` does not unify onto HTTP/1.x)
 cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
-cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header --lib --tests -- -D warnings
+cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
 cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
 cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
-cargo test --no-default-features --doc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
-cargo test --no-default-features --doc -p marbhttp-h2 -p marbhttp-h3
+bash scripts/test_debug_fast.sh --doc-only --no-default-features
 cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 
 # Verify all 5 x86_64 SIMD tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512)
@@ -215,7 +217,7 @@ RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi
 # Verify Miri target resolution, shell syntax, and offline competitor harness & report tests
 bash scripts/miri_verify.sh --check-targets
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n scripts/miri_verify.sh bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+bash -n scripts/miri_verify.sh scripts/test_debug_fast.sh bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
 bash bench/competitors_ext/test_llhttp_sha256.sh
 bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 bash bench/competitors_ext/test_h2_h3_competitors.sh

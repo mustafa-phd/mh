@@ -111,10 +111,17 @@ mod tests {
             let addr = l.local_addr().unwrap();
             std::thread::spawn(move || { let _ = serve_listener(l, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto")); });
             // Keep an idle H2 connection open so a single-threaded server would block for 2s.
-            let _idle = h2_connect_client(addr).unwrap();
+            let idle = h2_connect_client(addr).unwrap();
+            #[cfg(debug_assertions)]
+            let (concurrent_iters, max_wait_ms) = (1usize, 1500u64);
+            #[cfg(not(debug_assertions))]
+            let (concurrent_iters, max_wait_ms) = (1usize, 1500u64);
             let t0 = std::time::Instant::now();
-            assert_eq!(h2c_client_roundtrip(addr, *b"conc1234", b"/health", H2_GET_BODY, b"echo").unwrap(), (true, true, true, true));
-            assert!(t0.elapsed() < std::time::Duration::from_millis(1500), "concurrent H2 connection blocked on idle peer");
+            for _ in 0..concurrent_iters {
+                assert_eq!(h2c_client_roundtrip(addr, *b"conc1234", b"/health", H2_GET_BODY, b"echo").unwrap(), (true, true, true, true));
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_millis(max_wait_ms), "concurrent H2 connection blocked on idle peer");
+            drop(idle);
             // Exercise h2spec 6.9.2.2 negative flow-control window with INITIAL_WINDOW_SIZE=3 -> 1.
             let (mut c, mut cli, mut w, mut rb) = h2_connect_client(addr).unwrap();
             for _ in 0..2 { read_h2_frame(&mut c, &mut rb).unwrap(); cli.feed_frame(&rb).unwrap(); }

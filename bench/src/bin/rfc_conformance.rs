@@ -187,8 +187,17 @@ items! {
         let (mut enc, mut dec, mut sc, mut wire, mut ok) = (HpackEncoder::new(4096), HpackDecoder::default(), HeaderBlockScratch::new(), Vec::new(), true);
         let mut run_dir = |dir: &Path, prefix: &str, rt: bool| {
             for sf in sorted_paths(dir, |p| p.extension().and_then(|x| x.to_str()) == Some("json")) {
-                let Ok(doc) = fs::read(&sf).map_err(|_| ()).and_then(|b| parse_json_bytes(&b).map_err(|_| ())) else { continue };
-                let Some(cases) = doc.get("cases").and_then(JVal::as_arr) else { continue };
+                let label = format!("{prefix}/{}", fname_str(&sf));
+                let Ok(doc) = fs::read(&sf).map_err(|_| ()).and_then(|b| parse_json_bytes(&b).map_err(|_| ())) else {
+                    if rt { rt_stories += 1; } else { stories += 1; }
+                    r.check(s, &label, false, "unreadable or invalid HPACK JSON");
+                    continue;
+                };
+                let Some(cases) = doc.get("cases").and_then(JVal::as_arr) else {
+                    if rt { rt_stories += 1; } else { stories += 1; }
+                    r.check(s, &label, false, "missing cases array in HPACK JSON");
+                    continue;
+                };
                 if rt { rt_stories += 1; } else { stories += 1; }
                 (enc, dec, ok) = (HpackEncoder::new(4096), HpackDecoder::default(), true);
                 for c in cases {
@@ -198,7 +207,7 @@ items! {
                     if dec.decode_into(w, &mut sc, 1_048_576).is_err() || sc.iter().collect::<Vec<_>>() != exp { ok = false; break; }
                     if rt { rt_cases += 1; } else { cases_ok += 1; }
                 }
-                r.check(s, &format!("{prefix}/{}", fname_str(&sf)), ok, if rt { "HPACK RT mismatch" } else { "HPACK story mismatch" });
+                r.check(s, &label, ok, if rt { "HPACK RT mismatch" } else { "HPACK story mismatch" });
             }
         };
         for d in sorted_paths(root, |p| p.is_dir()) { let n = fname_str(&d); if !matches!(n, ".git" | "raw-data" | "util") { run_dir(&d, n, false); } }
@@ -493,9 +502,25 @@ items! {
     fn run_h3spec_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let (s, Ok(src)) = ("corpora_h3spec", fs::read_to_string(root.join("HTTP3Error.hs"))) else { return 0 };
         let (fw, mut checked) = (|f: &H3Frame<'_>| { let mut w = Vec::new(); encode_h3_frame(f, &mut w).unwrap(); w }, 0usize);
-        for (n, e) in [("illegalHeader1", H3Error::InvalidPseudoHeader), ("illegalHeader2", H3Error::InvalidPseudoHeader), ("illegalHeader3", H3Error::InvalidPseudoHeader), ("illegalHeader4", H3Error::QpackDecompressionFailed), ("illegalHeader5", H3Error::QpackDecompressionFailed), ("illegalHeader6", H3Error::QpackDecompressionFailed), ("illegalHeader7", H3Error::InvalidHuffman)] { if let Some(raw) = extract_hs_bytes(&src, n) { r.check(s, n, H3Connection::new_established(H3Config::new()).feed_request_frame(0, &fw(&H3Frame::Headers { encoded_field_section: &raw }), true) == Err(e), "h3spec header error"); checked += 1; } }
-        if let Some(raw) = extract_hs_bytes(&src, "illegalHeader0") { let mut qsc = QpackScratch::new(); r.check(s, "illegalHeader0_qpack_decode", QpackDecoder::new(4096, 0).decode_field_section(&raw, &mut qsc, 65_536).is_ok() && qsc.iter().collect::<Vec<_>>() == [(&b":method"[..], &b"GET"[..]), (b":scheme", b"https"), (b":path", b"/")], "h3spec illegalHeader0"); checked += 1; }
-        for (n, e) in [("truncatedSettings", H3Error::FrameError), ("greaseThenHttp2Setting", H3Error::SettingsError), ("duplicateLargeSetting", H3Error::SettingsError), ("illegalSettings1", H3Error::SettingsError)] { if let Some(raw) = extract_hs_bytes(&src, n) { r.check(s, n, H3Connection::new_established(H3Config::new()).feed_control_frame(&fw(&H3Frame::Settings { payload: &raw })) == Err(e), "h3spec SETTINGS error"); checked += 1; } }
+        for (n, e) in [("illegalHeader1", H3Error::InvalidPseudoHeader), ("illegalHeader2", H3Error::InvalidPseudoHeader), ("illegalHeader3", H3Error::InvalidPseudoHeader), ("illegalHeader4", H3Error::QpackDecompressionFailed), ("illegalHeader5", H3Error::QpackDecompressionFailed), ("illegalHeader6", H3Error::QpackDecompressionFailed), ("illegalHeader7", H3Error::InvalidHuffman)] {
+            match extract_hs_bytes(&src, n) {
+                Some(raw) => r.check(s, n, H3Connection::new_established(H3Config::new()).feed_request_frame(0, &fw(&H3Frame::Headers { encoded_field_section: &raw }), true) == Err(e), "h3spec header error"),
+                None => r.check(s, n, false, "missing h3spec symbol in HTTP3Error.hs"),
+            }
+            checked += 1;
+        }
+        match extract_hs_bytes(&src, "illegalHeader0") {
+            Some(raw) => { let mut qsc = QpackScratch::new(); r.check(s, "illegalHeader0_qpack_decode", QpackDecoder::new(4096, 0).decode_field_section(&raw, &mut qsc, 65_536).is_ok() && qsc.iter().collect::<Vec<_>>() == [(&b":method"[..], &b"GET"[..]), (b":scheme", b"https"), (b":path", b"/")], "h3spec illegalHeader0"); }
+            None => r.check(s, "illegalHeader0_qpack_decode", false, "missing h3spec symbol in HTTP3Error.hs"),
+        }
+        checked += 1;
+        for (n, e) in [("truncatedSettings", H3Error::FrameError), ("greaseThenHttp2Setting", H3Error::SettingsError), ("duplicateLargeSetting", H3Error::SettingsError), ("illegalSettings1", H3Error::SettingsError)] {
+            match extract_hs_bytes(&src, n) {
+                Some(raw) => r.check(s, n, H3Connection::new_established(H3Config::new()).feed_control_frame(&fw(&H3Frame::Settings { payload: &raw })) == Err(e), "h3spec SETTINGS error"),
+                None => r.check(s, n, false, "missing h3spec symbol in HTTP3Error.hs"),
+            }
+            checked += 1;
+        }
         let (mut h3_ns, mut h3, mut h3_req, mut qsc, sec) = (H3Connection::new_established(H3Config::new()), H3Connection::new_established(H3Config::new()), H3Connection::new_established(H3Config::new()), QpackScratch::new(), SecureConfig::new());
         let (w_set, w_dat, w_hdr, w_cp0, w_pp, big_unk) = (fw(&H3Frame::Settings { payload: &[] }), fw(&H3Frame::Data { payload: b"" }), fw(&H3Frame::Headers { encoded_field_section: b"" }), fw(&H3Frame::CancelPush { push_id: 0 }), fw(&H3Frame::PushPromise { push_id: 0, encoded_field_section: b"" }), vec![0u8; 40_000]);
         let (w_unk, conn_spec_ok) = (fw(&H3Frame::Unknown { frame_type: 0x21, payload: &big_unk }), [(&b"connection"[..], &b"close"[..]), (b"keep-alive", b"timeout=5"), (b"proxy-connection", b"keep-alive"), (b"transfer-encoding", b"chunked"), (b"upgrade", b"websocket"), (b"te", b"gzip")].iter().all(|&e| h3_dec(&get_req_with(e), &mut qsc) && validate_h3_request(&qsc, &sec).is_err()));
@@ -572,7 +597,24 @@ mod tests {
                 ("llhttp/test/request/sample.md", "```http\nGET / HTTP/1.1\nHost: a\n\n```\n```log\noff=25 headers complete method=1 v=1/1\n```\n```http\nGET / HTTP/1.1\nHost: a\nBad Name: 1\n\n```\n```log\noff=25 error code=15 reason=\"Invalid header token\"\n```\n"),
                 ("llhttp/test/response/sample.md", "```http\nHTTP/1.1 200 OK\nContent-Length: 0\n\n```\n```log\noff=36 headers complete status=200 v=1/1\n```\n```http\nHTTP/1.1 200 OK\nBad Name: 1\n\n```\n```log\noff=16 error code=15 reason=\"Invalid header token\"\n```\n"),
                 ("wpt-eventsource/eventsource/resources/sample.event_stream", "data: hello\n\n"),
-                ("h3spec/HTTP3Error.hs", "\nmaxPushIdTrailing = \"\\x05\\x00\"\noverLongFrame = \"\\x07\\xc0\\x00\\x00\\x00\\x40\\x00\\x00\\x00\"\nlargeTableCapacity = \"\\x3f\\xe1\\xc7\\xaf\\xa0\\x25\"\nzeroInsertCountIncrement = \"\\x00\"\n"),
+                ("h3spec/HTTP3Error.hs", concat!(
+                    "\nillegalHeader0 = \"\\x00\\x00\\xd1\\xd7\\xc1\"\n",
+                    "illegalHeader1 = \"\\x00\\x00\\xd1\"\n",
+                    "illegalHeader2 = \"\\x00\\x00\\xd7\"\n",
+                    "illegalHeader3 = \"\\x00\\x00\\xc1\"\n",
+                    "illegalHeader4 = \"\\x01\\x00\"\n",
+                    "illegalHeader5 = \"\\x00\\x00\\xff\\x7f\"\n",
+                    "illegalHeader6 = \"\\x00\\x00\\x80\"\n",
+                    "illegalHeader7 = \"\\x00\\x00\\x50\\x84\\xff\\xff\\xff\\xff\"\n",
+                    "truncatedSettings = \"\\x01\"\n",
+                    "greaseThenHttp2Setting = \"\\x21\\x00\\x02\\x00\"\n",
+                    "duplicateLargeSetting = \"\\x06\\x01\\x06\\x02\"\n",
+                    "illegalSettings1 = \"\\x02\\x00\"\n",
+                    "maxPushIdTrailing = \"\\x05\\x00\"\n",
+                    "overLongFrame = \"\\x07\\xc0\\x00\\x00\\x00\\x40\\x00\\x00\\x00\"\n",
+                    "largeTableCapacity = \"\\x3f\\xe1\\xc7\\xaf\\xa0\\x25\"\n",
+                    "zeroInsertCountIncrement = \"\\x00\"\n",
+                )),
             ] { let p = dir.join(rel); fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(p, body).unwrap(); }
             let (mut qenc, mut es1, mut b1, mut es2, mut b2, mut stream) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             qenc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], &mut b1, Some(&mut es1));
@@ -611,6 +653,24 @@ mod tests {
                 let (accepted, mono_ok) = check_monotonic_secure::<ResponseOracle>(&c.raw);
                 assert!(mono_ok && Some(accepted) == exp, "case #{i}: accepted={accepted} mono_ok={mono_ok}");
             }
+        }
+        #[test] fn corpora_malformed_hpack_json_and_missing_h3spec_symbols_fail_loudly() {
+            let dir = std::env::temp_dir().join(format!("marb_corpora_fail_test_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let hpack_dir = dir.join("hpack");
+            fs::create_dir_all(hpack_dir.join("nghttp2")).unwrap();
+            fs::write(hpack_dir.join("nghttp2/bad.json"), b"{not valid json").unwrap();
+            fs::write(hpack_dir.join("nghttp2/nocases.json"), b"{\"other\":[]}").unwrap();
+            let mut r_hpack = ConformanceReport::default();
+            let hpack_n = run_hpack_test_case_corpus(&mut r_hpack, &hpack_dir);
+            assert!(hpack_n == 2 && r_hpack.has_failures() && r_hpack.failed == 2, "expected 2 HPACK JSON failures, got: {r_hpack:?}");
+            let h3_dir = dir.join("h3spec");
+            fs::create_dir_all(&h3_dir).unwrap();
+            fs::write(h3_dir.join("HTTP3Error.hs"), "\nmaxPushIdTrailing = \"\\x05\\x00\"\n").unwrap();
+            let mut r_h3 = ConformanceReport::default();
+            let h3_n = run_h3spec_corpus(&mut r_h3, &h3_dir);
+            assert!(h3_n > 0 && r_h3.has_failures() && r_h3.failed >= 12, "expected missing h3spec symbol failures, got: {r_h3:?}");
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

@@ -18,17 +18,20 @@ check_lockfile() {
 
 run_step check_lockfile
 run_step cargo test --workspace --lib --tests --bins
-run_step cargo test --workspace --doc
-run_step cargo test --release --workspace
+run_step bash scripts/test_debug_fast.sh --doc-only
+run_step cargo test --release --workspace --lib --tests --bins
 run_step cargo run --release -p bench --bin rfc_conformance
 run_step cargo run --release -p bench --bin sec_diff
 run_step cargo run --release -p bench --bin difffuzz -- --iters 2000
+run_step cargo run --release -p bench --bin fuzz_all -- --iters 500
 run_step cargo run --release -p bench --bin proto_harness -- --self-test
 run_step env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+run_step env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+run_step env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3
+run_step env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 run_step cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 run_step cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
-run_step cargo test --no-default-features --doc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
-run_step cargo test --no-default-features --doc -p marbhttp-h2 -p marbhttp-h3
+run_step bash scripts/test_debug_fast.sh --doc-only --no-default-features
 run_step cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 case "$(uname -m)" in
     x86_64|amd64)
