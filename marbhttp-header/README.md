@@ -1,6 +1,9 @@
 # marbhttp-header
 
-A Rust HTTP/1.x parser.
+A SIMD-accelerated Rust HTTP/1.x head parser. Zero external runtime
+dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89,
+and `#![no_std]` compatible (alloc-free core with `--no-default-features`;
+Cargo features: `default = ["std"]`, `alloc`, `std`).
 
 ## Quickstart
 
@@ -45,22 +48,28 @@ no trailing whitespace before CRLF, no trailer handling).
   depending only on `marbhttp-header-secure`): CL slices + chunked pull/lazy
   decoder, zero-copy, takes `marbhttp_header_secure::Header` spans + the
   original buffer (or generic header pairs), never re-parses headers.
-- `marbhttp-body-secure`: secure body decoder for marbhttp-header
-  ONLY (Secure analogue): CL + chunked + trailer validation
+- `marbhttp-body-secure`: secure HTTP/1.1 body decoder and encoder
+  (`#![forbid(unsafe_code)]`, `no_std` alloc-free core, zero external
+  runtime dependencies; depends only on `marbhttp-body` and
+  `marbhttp-header-secure`): CL + chunked + trailer validation
   from a `SecureOutcome` (requests, via `framing_from_secure_outcome`)
   or `SecureResponseOutcome` (responses, via
   `framing_from_secure_response_outcome`), with trailers carrying
-  Content-Length / Transfer-Encoding / Host rejected.
-- `marbhttp-h2`: zero-dependency, `no_std`, `#![forbid(unsafe_code)]`
-  HTTP/2 (RFC 9113), HPACK (RFC 7541), client/server roles, `1xx`
-  informational responses, Extended CONNECT (RFC 8441), and `h2c`
-  upgrade codec integrated with `marbhttp-header` and
-  `marbhttp-header-secure`.
-- `marbhttp-h3`: zero-dependency, `no_std`, `#![forbid(unsafe_code)]`
-  HTTP/3 (RFC 9114), QPACK (RFC 9204), client/server roles, `1xx`
-  informational responses, Extended CONNECT (RFC 9220), QUIC
-  packet/lifecycle (RFC 9000/9001), and `H3TransportDriver` integrated
-  with `marbhttp-header` and `marbhttp-header-secure`.
+  Content-Length / Transfer-Encoding / Host rejected, plus compact
+  outbound encoders, hardened multipart/form/SSE codecs, and `Body` trait
+  re-exports.
+- `marbhttp-h2`: zero external runtime dependencies (depends only on
+  `marbhttp-header-secure`), `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`
+  HTTP/2 (RFC 9113), HPACK (RFC 7541), RFC 9218 `PriorityScheduler`,
+  client/server roles, `1xx` informational responses, Extended CONNECT
+  (RFC 8441), and `h2c` upgrade codec.
+- `marbhttp-h3`: zero external runtime dependencies by default (depends
+  only on `marbhttp-header-secure`; optional `tokio-quiche` feature for
+  `TokioQuicheTransport`), `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`
+  HTTP/3 (RFC 9114), QPACK (RFC 9204), Server Push, WebTransport /
+  Capsules, client/server roles, `1xx` informational responses, Extended
+  CONNECT (RFC 9220), QUIC packet/lifecycle (RFC 9000/9001), and
+  `H3TransportDriver`.
 
 Two APIs live in this crate, and they are NOT the same parser:
 
@@ -184,8 +193,9 @@ secure mode.
 
 ## Tests
 
-Strict API tests, plus span/lazy/secure/range
-tests authored in `tests/suite.rs`
+Strict API tests, plus span/lazy/secure/range/cond/media/URI/resume
+tests authored across `tests/suite.rs`, `tests/api_and_perf.rs`,
+`tests/content_and_preconditions.rs`, and `tests/parsers_uri_resume.rs`
 (run `cargo test --release -p marbhttp-header` and `cargo test --doc -p marbhttp-header`). Span API correctness is covered by
 differential tests (tight == scalar on method/path/headers,
 truncations, empty names at <64/=64/>64 bytes, CONNECT/Host/
@@ -211,7 +221,7 @@ a replacement for a server that only needs 1-2 headers.
 - **`marbhttp_header::media`**: RFC 9110 §8.3 / §8.4 / §12.5 MIME type, `Content-Encoding`, and `Accept` / `Accept-Encoding` / `Accept-Language` content negotiation (`MediaType`, `Accept`, `AcceptEncoding`, `AcceptLanguage`, `ContentEncoding`, `ContentCoding`, with `.negotiate(...)` and `parse_*` helpers).
 - **`marbhttp_header::uri`**: SIMD-accelerated RFC 9112 §3.2 / RFC 3986 request-target and authority parsers, path normalization, and percent-decoding (`parse_target`, `parse_target_bytes`, `parse_target_with_browser`, `parse_authority`, `parse_authority_bytes`, `parse_path_and_query`, `normalize_path*`, `percent_decode*`, `is_clean_path`).
 - **Connection / proxy & chunk helpers**: `is_hop_by_hop_header`, `is_connection_option`, `is_protected_forwarding_header`, `parse_chunk_size_with_max_ext`, and `span::diagnostic` (`diagnose_request`, `diagnose_request_with_config`, `diagnose_response`, `diagnose_response_with_config` with byte offsets and line/column diagnostics).
-- **Re-exports from `marbhttp-header-secure`**: `auth`, `cookie`, `cors`, `forwarded`, `sfv`, `ExtensiblePriority`, `KnownHeader`, `classify_known_header`, `HeaderIndex`, `ByteSink`, `SliceSink`, `SinkOverflow`, `encode_http1_request_head`, `encode_http1_response_head`, `canonical_reason`, `RequestMethod`, `ResponseFraming`, and (with `alloc` / `std`) `HeaderMap`, `HeaderKey`, `HeaderMapIter`, `HeaderMapValues`, `RequestHead`, `ResponseHead`, `sanitize_hop_by_hop`, `encode_http1_request_head_map`, `encode_http1_response_head_map`.
+- **Re-exports from `marbhttp-header-secure`**: `auth`, `content_disposition`, `cookie`, `cors`, `forwarded`, `sfv`, `parse_hsts`, `StrictTransportSecurity`, `HstsError`, `ExtensiblePriority`, `KnownHeader`, `classify_known_header`, `HeaderIndex`, `IndexedHeaderValuesIter`, `ByteSink`, `SliceSink`, `SinkOverflow`, `encode_http1_request_head`, `encode_http1_response_head`, `canonical_reason`, `RequestMethod`, `ResponseFraming`, `is_hop_by_hop_known`, `is_protected_connection_target`, and (with `alloc` / `std`) `HeaderMap` (including `HeaderMap::with_seed` and `Entry` / `OccupiedEntry` / `VacantEntry`), `HeaderKey`, `HeaderMapIter`, `HeaderMapKeys`, `HeaderMapValues`, `HeaderMapAllValues`, `BoundedVecSink`, `RequestHead`, `ResponseHead`, `sanitize_hop_by_hop`, `encode_http1_request_head_map`, `encode_http1_response_head_map`.
 
 ```rust
 use marbhttp_header::range::{
@@ -382,7 +392,7 @@ One public entry (`span::parse_request` / `parse_request_secure`) dispatches at 
 | SSE4.1 (2007) | Blend/test — not needed for masks | None (SWAR) | Below the SSE4.2 gate | Penryn, Nehalem |
 | SSE4.2 (2008) | Minimum x86 SIMD tier: 16-byte block masks from `PCMPEQB` + `PMOVMSKB`. `PCMPESTRI` range search returns a first index, not a full mask, so it does not fit the block-mask design; SSE4.2 is the gate, as in httparse | SSE4.2 tier | std `sse4.2`, no_std cpuid leaf 1 ECX bit 20 | Nehalem 2008, Westmere 2010, Sandy/Ivy, Haswell+ |
 | AVX (2011) | Float-only 32-byte: no 32-byte integer byte compares (added in AVX2), so no 32-byte tier | SSE4.2 tier | Passes the SSE4.2 gate, fails the AVX2 gate | Sandy Bridge 2011, Ivy Bridge 2012 |
-| AVX2 (2013) | 32-byte integer byte compares, movemask | AVX2 tier | std `avx2`, no_std cpuid + XCR0 YMM | Haswell 2013, Broadwell, Skylake (client), Zen/Zen2/Zen3 |
+| AVX2 (2013) | 32-byte integer byte compares, movemask | AVX2 tier | std `avx2`+`bmi1`+`bmi2`, no_std cpuid leaf 7 EBX bits 3/5/8 + XCR0 YMM | Haswell 2013, Broadwell, Skylake (client), Zen/Zen2/Zen3 |
 | AVX512 F (2016) + BW (2017) + VL (2017) | 64-byte byte masks and 128/256-bit EVEX vector-length ops: F for 512-bit ops, BW for byte/word masks, VL for narrower vector-length AVX-512 ops | AVX512 tier | std `avx512f`+`avx512bw`+`avx512vl` (plus `avx2`+`bmi1`+`bmi2`), no_std cpuid leaf 7 EBX bits 16/30/31 + XCR0 ZMM | Skylake-X 2017, Cascade Lake, Ice Lake, Zen4/Zen5 |
 | AVX512 CD/DQ/VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ/BF16/FP16 | Conflict-detect, double/quad, byte permute, VNNI, bit algorithms, popcount, BF16/FP16 — none needed for colon/CR/LF/bad-byte masks | AVX512 tier (F+BW+VL only) | Not required; not a gate | Ice Lake+, Sapphire Rapids+ |
 | AVX10.1 (2025) | 512-bit version, backward compatible with AVX512 — the AVX512 tier runs unchanged | AVX512 tier | Not detectable on stable Rust; AVX512F/BW/VL detection is the stable path | Diamond Rapids, Panther Lake |

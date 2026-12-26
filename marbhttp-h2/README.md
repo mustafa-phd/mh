@@ -6,8 +6,8 @@ with `marbhttp-header-secure`.
 
 ## Architecture
 
-- `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
-- Zero third-party runtime dependencies, MSRV 1.89
+- `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` (Cargo features: `default = ["std"]`, `alloc`, `std`)
+- Zero third-party runtime dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89
 - **`frame`**: Zero-copy RFC 9113 frame parser/encoder (`parse_frame`,
   `encode_frame`, `encode_settings`, `SettingsIter`, `CLIENT_PREFACE`).
 - **`hpack` & `huffman`**: O(1) indexed HPACK encoder (`HpackEncoder`,
@@ -32,7 +32,13 @@ with `marbhttp-header-secure`.
     `SETTINGS`/`PING` ACKs) and `H2Event::{stream_id, is_end_stream}` helpers.
   - **Extensions (`ALTSVC` RFC 7838, `ORIGIN` RFC 8336, Extensible Priorities RFC 9218)**:
     `Frame::{AltSvc, Origin, PriorityUpdate}`, `H2Event::{AltSvc, Origin}`,
-    `send_altsvc`, `send_origin`, and `send_priority_update` alongside `StreamPriority`.
+    `send_altsvc`, `send_origin`, `send_priority_update`, `StreamPriority`, and
+    the RFC 9218 `PriorityScheduler` (`push`, `remove`, `reprioritize`,
+    `on_stream_blocked`, `on_window_update`, `next_stream`) for urgency-bucketed,
+    incremental round-robin stream scheduling.
+  - **Connection & error inspection**: `ActiveStreams`, `FeedOutcome`, `FeedError`,
+    `StreamErrorContext`, and `BoundedVecSink` (re-exported alongside `ByteSink`
+    and `SliceSink`).
   - **Two-phase graceful `GOAWAY` (RFC 9113 §6.8)**: `begin_graceful_shutdown`
     (emits initial `GOAWAY(2^31 - 1)` + `PING`), `finish_graceful_shutdown`
     (emits final `GOAWAY(last_remote_stream_id)`), and `is_drained()`.
@@ -116,6 +122,12 @@ let (H2Event::InformationalResponse { head: info, .. }, n) = client.feed_frame(&
 let (H2Event::Response { head: resp, end_stream, .. }, _) = client.feed_frame(&s2c[n..]).unwrap() else { unreachable!() };
 assert_eq!((info.status, resp.status, end_stream), (103, 200, false));
 ```
+
+## Tests
+
+Integration suites live in `tests/suite.rs`, `tests/conn.rs`, `tests/hpack.rs`,
+`tests/h2c.rs`, and `tests/sched.rs` (run `cargo test -p marbhttp-h2` and
+`cargo test --no-default-features -p marbhttp-h2`).
 
 ## License
 

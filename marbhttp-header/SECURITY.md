@@ -52,8 +52,9 @@ mislabelled.
 ### NORMAL = `span::parse_request`, syntax-only full parse
 
 Normal parses ALL headers into spans (`marbhttp-header/src/span.rs`).
-Its checklist, each covered by tests in `marbhttp-header/tests/suite.rs`
-(and the differential tests around it):
+Its checklist, each covered by tests in `marbhttp-header/tests/`
+(`suite.rs`, `api_and_perf.rs`, `content_and_preconditions.rs`, and
+`parsers_uri_resume.rs`, plus the differential tests around it):
 
 - Method: any token method (tchar bytes ended by one
   space). The 9-method whitelist (GET POST HEAD PUT
@@ -483,14 +484,14 @@ One public entry (`span::parse_request` / `parse_request_secure`) dispatches at 
 
 | Family / version | Parsing role | Tier | Detection | CPUs / generations |
 |---|---|---|---|---|
-| SSE (1999) | No integer byte compare (`PCMPEQB` came with SSE2) — cannot parse with SIMD | None (SWAR) | Falls through the SSE2 gate to SWAR | Pre-2010, and any SSE-only CPU |
+| SSE (1999) | No integer byte compare (`PCMPEQB` came with SSE2) — cannot parse with SIMD | None (SWAR) | Falls through the SSE4.2 gate to SWAR | Pre-2010, and any SSE-only CPU |
 | SSE2 (2001) | `PCMPEQB` + `PMOVMSKB`, 16-byte blocks: the instruction base of the SSE4.2 tier, but SSE2 alone no longer gates a tier | None (SWAR) | Below the SSE4.2 gate | All x86-64 (2003+), Westmere 2010, Sandy/Ivy |
 | SSE3 (2004) | Horizontal ops — not needed for masks | None (SWAR) | Below the SSE4.2 gate | Prescott, Core 2 |
 | SSSE3 (2006) | `PSHUFB` shuffle, useful for nibble tables — optional, not required for masks | None (SWAR) | Below the SSE4.2 gate | Core 2, Nehalem, Westmere |
 | SSE4.1 (2007) | Blend/test — not needed for masks | None (SWAR) | Below the SSE4.2 gate | Penryn, Nehalem |
 | SSE4.2 (2008) | Minimum x86 SIMD tier: 16-byte block masks from `PCMPEQB` + `PMOVMSKB`. `PCMPESTRI` range search returns a first index, not a full mask, so it does not fit the block-mask design; SSE4.2 is the gate, as in httparse | SSE4.2 tier | std `sse4.2`, no_std cpuid leaf 1 ECX bit 20 | Nehalem 2008, Westmere 2010, Sandy/Ivy, Haswell+ |
 | AVX (2011) | Float-only 32-byte: no 32-byte integer byte compares (added in AVX2), so no 32-byte tier | SSE4.2 tier | Passes the SSE4.2 gate, fails the AVX2 gate | Sandy Bridge 2011, Ivy Bridge 2012 |
-| AVX2 (2013) | 32-byte integer byte compares, movemask | AVX2 tier | std `avx2`, no_std cpuid + XCR0 YMM | Haswell 2013, Broadwell, Skylake (client), Zen/Zen2/Zen3 |
+| AVX2 (2013) | 32-byte integer byte compares, movemask | AVX2 tier | std `avx2`+`bmi1`+`bmi2`, no_std cpuid leaf 7 EBX bits 3/5/8 + XCR0 YMM | Haswell 2013, Broadwell, Skylake (client), Zen/Zen2/Zen3 |
 | AVX512 F (2016) + BW (2017) + VL (2017) | 64-byte byte masks and 128/256-bit EVEX vector-length ops: F for 512-bit ops, BW for byte/word masks, VL for narrower vector-length AVX-512 ops | AVX512 tier | std `avx512f`+`avx512bw`+`avx512vl` (plus `avx2`+`bmi1`+`bmi2`), no_std cpuid leaf 7 EBX bits 16/30/31 + XCR0 ZMM | Skylake-X 2017, Cascade Lake, Ice Lake, Zen4/Zen5 |
 | AVX512 CD/DQ/VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ/BF16/FP16 | Conflict-detect, double/quad, byte permute, VNNI, bit algorithms, popcount, BF16/FP16 — none needed for colon/CR/LF/bad-byte masks | AVX512 tier (F+BW+VL only) | Not required; not a gate | Ice Lake+, Sapphire Rapids+ |
 | AVX10.1 (2025) | 512-bit version, backward compatible with AVX512 — the AVX512 tier runs unchanged | AVX512 tier | Not detectable on stable Rust; AVX512F/BW/VL detection is the stable path | Diamond Rapids, Panther Lake |

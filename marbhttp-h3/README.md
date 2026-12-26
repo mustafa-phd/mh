@@ -12,10 +12,10 @@ Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_co
   - **Server & client roles** (`H3Role::Server` via `H3Connection::new` / `new_established`, and `H3Role::Client` via `H3Connection::new_client` / `new_client_established`, with `H3Config::strict()` and `peer_settings_received()`).
   - **`1xx` informational responses** (`H3Event::InformationalResponse` followed by final `H3Event::Response` on client streams).
   - **Extended CONNECT (RFC 9220) & WebTransport**: opt-in via `H3Config::new().with_enable_connect_protocol(true)` / `with_enable_webtransport(true)`, advertising `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`) and WebTransport settings, unidirectional/bidirectional WebTransport stream headers (`UniStreamType::WebTransport`, `encode_webtransport_uni_header` / `decode_webtransport_uni_header`, `encode_webtransport_bidi_header` / `decode_webtransport_bidi_header`), and session datagrams/capsules (`Capsule`, `CapsuleReader`, `decode_capsule`, `encode_capsule`).
-  - **Server Push (RFC 9114 §4.6)**: `PUSH_PROMISE` / `MAX_PUSH_ID` / `CANCEL_PUSH` frame handling (`H3Event::{PushPromise, MaxPushId, CancelPush}`), push stream validation (`UniStreamType::Push`), and bounded push ID tracking (`BoundedIdSet` + sequential watermark compaction).
+  - **Server Push (RFC 9114 §4.6)**: `PUSH_PROMISE` / `MAX_PUSH_ID` / `CANCEL_PUSH` frame handling (`H3Event::{PushPromise, MaxPushId, CancelPush}`), push stream validation (`UniStreamType::Push`), outbound driver helpers (`send_push_promise`, `send_max_push_id`, `send_cancel_push`, `open_push_stream`, `send_push_data`), and bounded push ID tracking (`BoundedIdSet` + sequential watermark compaction).
   - **Extensible Priorities (RFC 9218), Datagrams (RFC 9297), `ORIGIN` (RFC 9412), & two-phase `GOAWAY` (RFC 9114 §5.2)**: `encode_priority_update` / `stream_priority`, `feed_datagram`, `send_origin` / `encode_origin` (`H3Event::Origin`), and `encode_graceful_goaway_initial` / `encode_graceful_goaway_final`.
   - Strict post-trailer and `content-length` / `max_body` enforcement, QPACK blocked-stream queueing (`poll_unblocked`), and leak-free concurrent stream tracking.
-- **`transport`**: Zero-dependency `QuicTransport` trait and `H3TransportDriver` adapter with bounded unidirectional stream tracking, fragmented frame/instruction reassembly, automatic QPACK decoder-stream flushing, and high-level `send_request` / `send_response` / `send_headers` / `send_data` / `send_data_partial` / `send_trailers` / `send_goaway` / `send_graceful_goaway_initial` / `send_graceful_goaway_final` / `send_priority_update` / `send_origin` / `send_datagram` / `send_capsule` / `open_webtransport_uni_stream` / `open_webtransport_bidi_stream` / `reset_stream` helpers.
+- **`transport`**: Zero-dependency `QuicTransport` trait and `H3TransportDriver` adapter with bounded unidirectional stream tracking, fragmented frame/instruction reassembly, automatic QPACK decoder-stream flushing, and high-level `send_request` / `send_response` / `send_headers` / `send_data` / `send_data_partial` / `send_trailers` / `send_goaway` / `send_graceful_goaway_initial` / `send_graceful_goaway_final` / `send_priority_update` / `send_origin` / `send_max_push_id` / `send_cancel_push` / `send_push_promise` / `open_push_stream` / `send_push_data` / `send_datagram` / `send_capsule` / `open_webtransport_uni_stream` / `send_webtransport_uni_data` / `open_webtransport_bidi_stream` / `send_webtransport_bidi_data` / `close_webtransport_session` / `reset_stream` helpers.
 
 ## Features
 
@@ -118,6 +118,8 @@ Then wrap your `&mut tokio_quiche::quic::QuicheConnection` in `TokioQuicheTransp
 3. Emit requests/responses via `driver.send_request(&mut TokioQuicheTransport::new(qconn), ...)` / `send_response` and flush backpressured writes via `driver.flush_pending(&mut TokioQuicheTransport::new(qconn))`.
 
 ## Verification
+
+Integration suites live in `tests/conn.rs`, `tests/push_wt_capsules.rs`, `tests/qpack.rs`, and `tests/transport.rs`:
 
 ```bash
 cargo test -p marbhttp-h3

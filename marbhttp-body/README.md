@@ -1,11 +1,13 @@
 # marbhttp-body
 
-Body decoder and encoder for `marbhttp-header`. Zero runtime dependencies
-beyond `marbhttp-header-secure`, MSRV 1.89, `no_std`
-when the `std` and `alloc` features are off (the core `no_std` decoders
-and encoders are allocation-free; `std`-gated `BodyReader` uses `Vec`
-for bounded framing spill and captured trailers, and `alloc`-gated
-`CollectedBody` / `collect_body_bounded` allocate bounded buffers).
+Body decoder and encoder for `marbhttp-header`. Zero external runtime
+dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89,
+`#![forbid(unsafe_code)]`, and `#![no_std]` compatible (Cargo features:
+`default = ["std"]`, `alloc`, `std`; the core `no_std` decoders, encoders,
+and `Body` trait combinators are allocation-free; `alloc` enables `BoxBody`,
+`Collect`, `CollectedBody`, `collect_body_bounded`, `BoundedVecSink`, and
+streaming event/form decoders; `std` enables `BodyReader`, `BodyWriter`,
+`MultipartReader`, `MultipartWriter`, `FormReader`, and `SseReader`).
 
 ## Quickstart
 
@@ -104,22 +106,32 @@ yields).
   zero-allocation iterator over a raw trailer block (syntax-level:
   colon, non-empty name, OWS trimming, line and count limits). Secure trailer
   policy lives in `marbhttp-body-secure`, not here.
+- **Composable `body` trait layer (`body` module, re-exported at crate root)**:
+  - `no_std` alloc-free streaming body abstraction: `Body`, `BodyFrame` (`Data` / `Trailers`),
+    `SizeHint`, `Empty`, `Full`, `Limited` (`LimitedError`, `LengthLimitError`),
+    `MapFrame`, `MapErr`, and `Either`.
+  - Under `alloc` / `std`: type-erased `BoxBody`, `Collect`, and `IntoCollectedTrailers`.
 - **Outbound HTTP/1.1 body encoders** (`encode` module, re-exported at crate root):
   - `BodyEncoder` (unified across `NoBody`, `ContentLength`, `Chunked`, and
     `CloseDelimited`, with `write`, `finish`, `finish_with_trailers`, and `reset`),
     `ChunkedEncoder` (`write_chunk`, `finish`, `finish_with_trailers`, `reset`),
-    and `ClEncoder` (`write`, `finish`, `reset`).
+    `ClEncoder` (`write`, `finish`, `reset`), `ResumableTrailerEncoder`, and
+    zero-copy vectored framing (`VectoredChunk`, `VectoredTrailer`,
+    `frame_chunk_vectored`, `frame_final_chunk_vectored`).
   - Stateless helpers `encode_chunk`, `encode_chunk_end`,
     `encode_chunk_end_with_trailers`, and `chunk_encoded_len`.
-  - Generic over `ByteSink` (re-exported alongside `SliceSink` and `SinkOverflow`),
-    supporting both fixed stack buffers (`SliceSink`) in alloc-free `no_std` and
-    `Vec<u8>` when `alloc`/`std` is enabled.
+  - Generic over `ByteSink` (re-exported alongside `SliceSink`, `SinkOverflow`,
+    and `alloc` `BoundedVecSink`), supporting both fixed stack buffers (`SliceSink`)
+    in alloc-free `no_std` and `Vec<u8>` when `alloc`/`std` is enabled.
 - **Streaming `multipart` decoder & encoder** (`multipart` module, re-exported at crate root):
   - Zero-copy, stack-allocated, `no_std` RFC 2046 / RFC 7578 multipart
     decoding and encoding via `MultipartDecoder`, `MultipartEncoder`,
     `MultipartConfig`, `MultipartStep`, `MultipartError`, and optional
     per-field caps/allowlists via `MultipartFieldRules` / `FieldRule`
     (`with_field_rules`, `step_with_rules`).
+  - `std`-gated `MultipartReader` (`std::io::Read` streaming part reader) and
+    `MultipartWriter` / `MultipartPartWriter` (`MultipartWriteError`) for
+    streaming `std::io::Write` multipart encoding.
   - Helpers for boundary validation, `Content-Disposition` parsing, and
     `multipart/byteranges` length calculation: `validate_boundary`,
     `extract_multipart_boundary`, `parse_content_disposition` (`ContentDisposition`),
@@ -128,14 +140,17 @@ yields).
 - **Streaming `form` (`application/x-www-form-urlencoded`) codec** (`form` module, re-exported at crate root):
   - Zero-allocation `no_std` WHATWG URL §5 pull decoder (`FormDecoder`, `FormConfig`,
     `FormStep`, `FormError`), slice iterator (`FormIter`), stateless decoders
-    (`form_decode_into`, `form_decode_slice`), and encoder (`FormEncoder`).
+    (`form_decode_into`, `form_decode_slice`), encoder (`FormEncoder`),
+    `alloc` `FormStreamDecoder` / `collect_form_bounded`, and `std` `FormReader` (`FormReadError`).
 - **Streaming `sse` (`text/event-stream`) codec** (`sse` module, re-exported at crate root):
   - Zero-copy `no_std` WHATWG HTML §9.2 pull decoder (`SseDecoder`, `SseConfig`,
-    `SseStep`, `SseError`) and injection-safe encoder (`SseEncoder`).
+    `SseStep`, `SseError`), injection-safe encoder (`SseEncoder`),
+    `alloc` `SseStreamDecoder`, and `std` `SseReader` (`SseReadError`).
 - **`std::io` adapters & bounded `alloc` collection** (`io` module under `feature = "std"`, `CollectedBody` under `feature = "alloc"`):
   - `BodyReader<R, P, BUF>` (`std::io::Read` + `BufRead` with pipelined-byte preservation,
     `drain`, `trailers`/`take_trailers`, and `into_parts`) and `BodyWriter<W, P>`
-    (`std::io::Write` using vectored chunk framing).
+    (`std::io::Write` using vectored chunk framing, plus `BodyWriter::write_body`
+    to stream any `Body` implementation directly to `W`).
   - `CollectedBody` and `collect_body_bounded` / `BodyDecoder::collect_bounded` for
     bounded one-shot collection of body payload and trailers.
 
@@ -161,11 +176,14 @@ untrusted bodies.
 
 ## Tests
 
-Tests cover: CL exact/short/over-limit, CL pull slices, chunked
-simple/extensions/trailers, in-place chunked decoding, `TrailerIter`
-parity, unified `BodyDecoder` + `reset`, `CloseDelimitedDecoder`,
-byte-by-byte pull matching buffered decode, chunk error variants,
-LF-only and bare-CR rejection, extension over-limit, trailer without
-colon, declared-over-`max_body`, split data across buffers, framing
-from request and response spans, and chunk-size parity with strict
-`parse_chunk_size`.
+Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
+`tests/multipart.rs`, and `tests/sse_form.rs`, covering: `Body` trait
+combinators (`Empty`, `Full`, `Limited`, `MapFrame`, `MapErr`, `Either`,
+`BoxBody`, `Collect`, `BodyWriter::write_body`), CL exact/short/over-limit,
+CL pull slices, chunked simple/extensions/trailers, in-place chunked decoding,
+`TrailerIter` parity, unified `BodyDecoder` + `reset`, `CloseDelimitedDecoder`,
+byte-by-byte pull matching buffered decode, chunk error variants, LF-only and
+bare-CR rejection, extension over-limit, trailer without colon, declared-over-`max_body`,
+split data across buffers, framing from request and response spans, chunk-size
+parity with strict `parse_chunk_size`, multipart (`MultipartReader`/`MultipartWriter`),
+form (`FormReader`), and SSE (`SseReader`).

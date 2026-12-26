@@ -122,6 +122,7 @@ run_miri "marbhttp-header/api_symmetry" --no-default-features -p marbhttp-header
 run_miri "marbhttp-header/content_negotiation_guards" --no-default-features -p marbhttp-header --test content_and_preconditions -- content_negotiation
 
 if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
+    run_miri "marbhttp-header/std_quick" -p marbhttp-header --test content_and_preconditions -- precondition_caching::http_date_system_time_roundtrips
     run_miri "marbhttp-header-secure/consistency" --no-default-features -p marbhttp-header-secure --test suite -- consistency
     run_miri "marbhttp-header-secure/alloc_header_map" --no-default-features --features alloc -p marbhttp-header-secure --test header_map_and_sfv -- header_map
     run_miri "marbhttp-body/body_trait" --no-default-features -p marbhttp-body --test body_trait
@@ -146,27 +147,15 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
 fi
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
-    for filter in \
-        chunk_size_utf8_uninit_bytes_and_uri_suite \
-        fragmented_resume_and_index_headers_validation \
-        fused_secure_headmeta_and_resume_parity \
-        lazy_http_and_uri_matrix_and_helpers \
-        public_api_compat_over64_robustness_and_chunked_resume \
-        range_cond_multi_value_and_rfc_formatter_parity \
-        short_fast_secure_host_forged_count_and_resumable_parity \
-        short_methods_non200_reasons_and_secure_host_port_ipv4_parity \
-        span_header_slice_rejects_inactive_index \
-        span_response_diff_layout_fused_and_iter_lookup \
-        span_uninit_slice_apis_diagnostics_and_config \
-        uri_and_header_index_integration
-    do
-        run_miri "marbhttp-header/suite::$filter" --no-default-features -p marbhttp-header --test suite -- "$filter"
-    done
-    run_miri "marbhttp-header/api_and_perf_parity" --no-default-features -p marbhttp-header --test api_and_perf -- perf_and_api_parity
-    run_miri "marbhttp-header/api_and_perf_guards" --no-default-features -p marbhttp-header --test api_and_perf -- perf_guards
-    run_miri "marbhttp-header/parsers_uri_resume" --no-default-features -p marbhttp-header --test parsers_uri_resume
-    run_miri "marbhttp-header/precondition_caching_guards" --no-default-features -p marbhttp-header --test content_and_preconditions -- precondition_caching
+    # Cover all marbhttp-header no_std, alloc, and std integration suites cleanly,
+    # skipping only the two large-buffer/length-sweep tests that are prohibitively slow under Miri.
+    run_miri "marbhttp-header/no_std" --no-default-features -p marbhttp-header --lib --tests -- \
+        --skip fused_simd_large_head_over_256kib_regression \
+        --skip simd_length_sweep_byte_pairs_and_tier_parity
     run_miri "marbhttp-header/alloc" --no-default-features --features alloc -p marbhttp-header --test suite -- uri_and_header_index_integration
+    run_miri "marbhttp-header/std" -p marbhttp-header --lib --tests -- \
+        --skip fused_simd_large_head_over_256kib_regression \
+        --skip simd_length_sweep_byte_pairs_and_tier_parity
     run_miri "marbhttp-header-secure" --no-default-features -p marbhttp-header-secure --lib --tests
     run_miri "marbhttp-header-secure/alloc" --no-default-features --features alloc -p marbhttp-header-secure --lib --tests
     run_miri "marbhttp-header-secure/std" -p marbhttp-header-secure --lib --tests
