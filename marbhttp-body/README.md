@@ -12,7 +12,8 @@ and `Body` trait combinators are allocation-free; `alloc` enables `BoxBody`,
 `CompressionLevel`, `CodecBody`), and streaming event/form decoders; `std` enables
 `BodyReader`, `BodyWriter`, `BodyStreamReader`, `ReadBody`, `Channel`, `Sender`,
 `CodecReader`, `CodecWriter`, `MultipartReader`, `MultipartWriter`,
-`RandomBoundaryEncoder`, `FormReader`, `FormWriter`, `SseReader`, and `SseWriter`).
+`RandomBoundaryEncoder`, `FormReader`, `FormWriter`, `SseReader`, `SseWriter`,
+`NdjsonReader`, and `NdjsonWriter`).
 
 ## Quickstart
 
@@ -170,7 +171,11 @@ yields).
 - **Streaming `sse` (`text/event-stream`) codec** (`sse` module, re-exported at crate root):
   - Zero-copy `no_std` WHATWG HTML §9.2 pull decoder (`SseDecoder`, `SseConfig`,
     `SseStep`, `SseError`), injection-safe encoder (`SseEncoder`),
-    `alloc` `SseStreamDecoder`, and `std` `SseReader` (`SseReadError`).
+    `alloc` `SseStreamDecoder`, and `std` `SseReader` (`SseReadError`) / `SseWriter` (`SseWriteError`).
+- **Streaming `ndjson` (`application/x-ndjson` & RFC 7464 `application/json-seq`) codec** (`ndjson` module, re-exported at crate root):
+  - Zero-copy, stack-allocated `no_std` pull decoder (`NdjsonDecoder`, `NdjsonConfig`,
+    `NdjsonFormat`, `NdjsonStep`, `NdjsonError`), delimiter-safe encoder (`NdjsonEncoder`,
+    `NdjsonStreamEncoder`), and `std` `NdjsonReader` (`NdjsonReadError`) / `NdjsonWriter` (`NdjsonWriteError`).
 - **`std::io` adapters & bounded `alloc` collection** (`io` module under `feature = "std"`, `CollectedBody` under `feature = "alloc"`):
   - `BodyReader<R, P, BUF>` (`std::io::Read` + `BufRead` with pipelined-byte preservation,
     `drain`, `trailers`/`take_trailers`, and `into_parts`) and `BodyWriter<W, P>`
@@ -202,7 +207,8 @@ untrusted bodies.
 ## Tests
 
 Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
-`tests/multipart.rs`, and `tests/sse_form.rs`, covering: `Body` trait
+`tests/multipart.rs`, `tests/sse_form.rs`, `tests/streaming_codecs.rs`, and
+`tests/wave46b_parity_and_perf.rs`, covering: `Body` trait
 combinators (`Empty`, `Full`, `Limited`, `MapFrame`, `MapErr`, `Either`,
 `BoxBody`, `Collect`, `BodyWriter::write_body`), CL exact/short/over-limit,
 CL pull slices, chunked simple/extensions/trailers, in-place chunked decoding,
@@ -210,5 +216,8 @@ CL pull slices, chunked simple/extensions/trailers, in-place chunked decoding,
 byte-by-byte pull matching buffered decode, chunk error variants, LF-only and
 bare-CR rejection, extension over-limit, trailer without colon, declared-over-`max_body`,
 split data across buffers, framing from request and response spans, chunk-size
-parity with strict `parse_chunk_size`, multipart (`MultipartReader`/`MultipartWriter`),
-form (`FormReader`), and SSE (`SseReader`).
+parity with strict `parse_chunk_size`, multipart (`MultipartReader`/`MultipartWriter`/
+`MultipartBodyBuilder`), form (`FormReader`/`FormWriter`), SSE (`SseReader`/`SseWriter`),
+NDJSON/JSON-seq (`NdjsonReader`/`NdjsonWriter`), and streaming compression codecs
+(`DeflateDecoder`/`ZlibDecoder`/`GzipDecoder`, `DeflateEncoder`/`ZlibEncoder`/`GzipEncoder`,
+`CodecBody`, `CodecReader`, `CodecWriter`, and `DecompressionGuard`).

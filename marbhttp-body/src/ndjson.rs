@@ -9,7 +9,7 @@
 //! assert_eq!(dec.step(sink.as_slice()), Ok(NdjsonStep::Record { data: br#"{"a":1}"#, consumed: 8 }));
 //! ```
 
-use marbhttp_header_secure::{bail_if, binary_http::write_atomic, doc_struct_enum, ByteSink, SinkOverflow};
+use marbhttp_header_secure::{_swar::word_has_mask, bail_if, binary_http::write_atomic, doc_struct_enum, ByteSink, SinkOverflow};
 
 #[doc = "Wire framing format for streaming JSON record codecs."]
 #[repr(u8)]
@@ -52,14 +52,7 @@ type NS<'a> = NdjsonStep<'a>;
 const RS: u8 = 0x1E;
 const LINE_NON_ASCII: u8 = 1;
 const LINE_SAW_RS: u8 = 2;
-const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
-
-#[inline(always)]
-const fn swar_has_byte(w: u64, b: u8) -> bool {
-    let x = w ^ (SWAR_LO * (b as u64));
-    (x.wrapping_sub(SWAR_LO) & !x & SWAR_HI) != 0
-}
 
 #[inline]
 fn scan_line_fused<const CHECK_RS: bool>(bytes: &[u8]) -> (Option<usize>, bool, bool) {
@@ -68,7 +61,7 @@ fn scan_line_fused<const CHECK_RS: bool>(bytes: &[u8]) -> (Option<usize>, bool, 
     let mut saw_rs = false;
     while i + 8 <= bytes.len() {
         let w = u64::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
-        if swar_has_byte(w, b'\n') || (CHECK_RS && swar_has_byte(w, RS)) {
+        if (word_has_mask(w, b'\n') | if CHECK_RS { word_has_mask(w, RS) } else { 0 }) != 0 {
             break;
         }
         non_ascii |= (w & SWAR_HI) != 0;
@@ -94,7 +87,7 @@ fn scan_outbound_fused<const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u
     let mut non_ascii = false;
     while i + 8 <= bytes.len() {
         let w = u64::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
-        if swar_has_byte(w, b'\n') || swar_has_byte(w, b'\r') || (CHECK_RS && swar_has_byte(w, RS)) {
+        if (word_has_mask(w, b'\n') | word_has_mask(w, b'\r') | if CHECK_RS { word_has_mask(w, RS) } else { 0 }) != 0 {
             return (true, non_ascii);
         }
         if TRACK_ASCII {

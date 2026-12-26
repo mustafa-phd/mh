@@ -12,7 +12,8 @@ features: `default = ["std"]`, `alloc`, `std`; alloc-free core when both
 `BodyStreamReader`, `ReadBody`, `Channel`, `Sender`, `StdMonotonicClock`,
 `SecureMultipartReader`, `SecureMultipartField`, `SecureMultipartWriter`,
 `RandomBoundaryEncoder`, `SecureFormReader`, `SecureFormWriter`, `SecureSseReader`,
-and `SecureSseWriter`).
+`SecureSseWriter`, `SecureNdjsonWriter`, and `SecureDecompressionConfig::gzip_reader`/
+`zlib_reader`/`deflate_reader`).
 
 ## Quickstart
 
@@ -144,9 +145,16 @@ models).
     `SecureFormReader` (`FormReadError`) with conservative DoS caps, strict `%XX`,
     NUL rejection, and UTF-8 validation by default.
   - `SecureSseConfig`, `SecureSseDecoder`, `SecureSseEncoder`, `alloc`
-    `SecureSseEventDecoder`, and `std` `SecureSseReader` (`SseReadError`) with
-    conservative line, field, event, comment, and stream limits and CR/LF/NUL
-    injection rejection.
+    `SecureSseEventDecoder`, and `std` `SecureSseReader` (`SseReadError`) /
+    `SecureSseWriter` (`SseWriteError`) with conservative line, field, event,
+    comment, and stream limits and CR/LF/NUL injection rejection.
+- **Hardened `ndjson` & decompression-bomb guards** (`ndjson` and `codec` modules re-exported from `marbhttp-body`, plus crate-root security wrappers):
+  - `SecureNdjsonConfig`, `SecureNdjsonEncoder`, and `std` `SecureNdjsonWriter`
+    with conservative record/count/stream caps, strict UTF-8, and trailing-LF
+    enforcement for NDJSON and RFC 7464 JSON-seq.
+  - `SecureDecompressionConfig` (`wrap`, and `std` `gzip_reader`, `zlib_reader`,
+    `deflate_reader`) enforcing conservative output and expansion-ratio caps
+    around streaming compression codecs.
 - **Secure outbound encoders, `std::io` adapters, & bounded `alloc` collection**:
   - Compact encoders (recommended for default/hot-path usage, `<= 96B` chunked / `<= 104B` body / `<= 192B` resumable trailers): construct directly from `SecureBodyConfig` (`chunked_encoder`, `body_encoder`, `for_response`, `for_request`, `resumable_trailers`, and `std` `body_writer`) or with a borrowed O(1) `TrailerAllowlist` via `SecureAllowlistEncodePolicy` (`CompactSecureChunkedEncoder`, `CompactSecureBodyEncoder`, `CompactSecureBodyWriter` with `write_body`).
   - Owned-allowlist compatibility encoders: `SecureBodyEncoder` (`BodyEncoder`), `SecureChunkedEncoder` (`ChunkedEncoder`), `SecureEncodePolicy`, and `std`-gated `SecureBodyWriter` (`BodyWriter<W, SecureEncodePolicy>`, supporting `write_body`).
@@ -175,7 +183,8 @@ with identical security verdicts.
 ## Tests
 
 Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
-`tests/multipart.rs`, and `tests/sse_form.rs`, covering: `Body` trait
+`tests/multipart.rs`, `tests/sse_form.rs`, `tests/streaming_secure.rs`, and
+`tests/wave46b_timeout_and_parity.rs`, covering: `Body` trait
 integration and `write_body`, secure CL exact/short/over-limit, unified
 `SecureBodyDecoder` + `reset`, in-place secure chunked decoding,
 `SecureTrailerIter` parity, trailer CL/TE/Host rejection, obscured framing
@@ -185,5 +194,8 @@ trailers allowed, End-implies-valid trailers, precedence (extension beats
 trailer, over-limit beats trailer), chunk overflow and strict CRLF, framing
 from request and response outcomes (including `HEAD` / `CONNECT`), compact
 secure encoders, lazy trailer error at End only, lazy finish truncated,
-multipart (`SecureMultipartReader`/`SecureMultipartWriter`), form
-(`SecureFormReader`), and SSE (`SecureSseReader`).
+multipart (`SecureMultipartReader`/`SecureMultipartWriter`/`MultipartBodyBuilder`),
+form (`SecureFormReader`/`SecureFormWriter`), SSE (`SecureSseReader`/`SecureSseWriter`),
+hardened NDJSON (`SecureNdjsonConfig`/`SecureNdjsonEncoder`/`SecureNdjsonWriter`),
+decompression-bomb guards (`SecureDecompressionConfig`), and slow-body timeout
+guards (`BodyTimeoutGuard`/`TimeoutBody`/`SecureTimeoutConfig`).

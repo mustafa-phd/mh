@@ -211,7 +211,7 @@ impl<'a> core::iter::Iterator for FormIter<'a> {
     }
 }
 impl core::iter::FusedIterator for FormIter<'_> {}
-#[inline(always)]
+#[inline]
 fn check_utf8_buf(ubuf: &mut [u8; 4], ulen: &mut u8, mut data: &[u8]) -> bool {
     if *ulen > 0 {
         let (old, take) = (*ulen as usize, (4 - *ulen as usize).min(data.len()));
@@ -542,7 +542,7 @@ fn find_form_unsafe(s: &[u8]) -> usize {
     }
     i
 }
-#[inline(always)]
+#[inline]
 fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], first: usize, reject_nul: bool, require_utf8: bool, other_for_nul: &[u8], out: &mut S) -> Result<(), FE> {
     if first == raw.len() {
         return out.try_extend_from_slice(raw).map_err(FE::from);
@@ -643,7 +643,7 @@ impl FormEncoder {
         }
         FE::SinkOverflow
     }
-    #[inline(always)]
+    #[inline]
     fn field_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, out: &mut S) -> Result<usize, FE> {
         let (need_amp, base) = (self.fields_written > 0, usize::from(self.fields_written > 0) + 1);
         let rem_budget = if CHECK && let Some(cfg) = cfg {
