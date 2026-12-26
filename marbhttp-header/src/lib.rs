@@ -31,9 +31,8 @@ pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwardi
 
 macro_rules! def_items { ($($it:item)*) => { $($it)* }; }
 pub(crate) use def_items;
+pub(crate) use marbhttp_header_secure::ensure;
 def_items! {
-    macro_rules! ensure { ($c:expr, $e:expr) => { if !($c) { return Err($e); } }; }
-    pub(crate) use ensure;
     macro_rules! def_err_enum {
         ($(#[$meta:meta])* $v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => {
             $(#[$meta])* #[non_exhaustive] #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)] $v enum $n { $(#[doc = $m] $k,)* }
@@ -71,43 +70,56 @@ def_items! {
             impl<'a> TryFrom<cors::CorsMethod<'a>> for Method { type Error = cors::CorsError; #[inline] fn try_from(m: cors::CorsMethod<'a>) -> core::result::Result<Self, Self::Error> { match m { $(cors::CorsMethod::$v => Ok(Self::$v),)* cors::CorsMethod::Other(_) => Err(cors::CorsError::InvalidMethod) } } }
         }; }
     def_methods!(Get => "GET", Head => "HEAD", Post => "POST", Put => "PUT", Delete => "DELETE", Connect => "CONNECT", Options => "OPTIONS", Trace => "TRACE", Patch => "PATCH");
-    #[doc = "Parsed zero-allocation RFC 9110 §10.2.1 `Allow` header value (comma-separated HTTP method tokens)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct Allow<'a> { raw: &'a [u8] }
-    #[doc = "Zero-allocation iterator over validated HTTP method tokens in an [`Allow`] header value."] #[derive(Clone, Debug)] pub struct AllowIter<'a> { rest: &'a [u8] }
-    impl<'a> Iterator for AllowIter<'a> {
+    #[derive(Clone, Debug)] pub(crate) struct TokenListIter<'a> { rest: &'a [u8] }
+    impl<'a> TokenListIter<'a> {
+        #[inline(always)] pub(crate) const fn new(raw: &'a [u8]) -> Self { Self { rest: raw } }
+    }
+    impl<'a> Iterator for TokenListIter<'a> {
         type Item = &'a [u8];
         #[inline] fn next(&mut self) -> Option<Self::Item> {
             let (b, s) = (self.rest, skip_ows_sep(self.rest, 0, b',')); if s >= b.len() { self.rest = b""; return None; }
-            let e = simd::scan_token_end(b, s); self.rest = &b[e..]; Some(&b[s..e]) } }
+            let e = simd::scan_token_end(b, s); if e == s { self.rest = b""; return None; }
+            self.rest = &b[e..]; Some(&b[s..e]) } }
+    impl core::iter::FusedIterator for TokenListIter<'_> {}
+    #[inline] pub(crate) fn validate_token_list<E: Copy>(input: &[u8], err: E) -> result::Result<(&[u8], usize, bool), E> {
+        let (b, mut i, mut count, mut saw_star) = (marbhttp_header_secure::trim_ows(input), 0usize, 0usize, false);
+        while i < b.len() {
+            i = skip_ows_sep(b, i, b','); if i >= b.len() { break; }
+            let s = i; i = simd::scan_token_end(b, i); ensure!(i > s, err);
+            count += 1; if i - s == 1 && b[s] == b'*' { saw_star = true; }
+            i = skip_ows(b, i); if i < b.len() { ensure!(b[i] == b',', err); i += 1; }
+        }
+        Ok((b, count, saw_star)) }
+    #[inline] pub(crate) fn format_token_list_into(iter: TokenListIter<'_>, dst: &mut [u8]) -> Option<usize> {
+        let mut pos = 0usize;
+        for tok in iter {
+            if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; }
+            dst.get_mut(pos..pos + tok.len())?.copy_from_slice(tok); pos += tok.len();
+        }
+        Some(pos) }
+    #[inline] pub(crate) fn display_token_list(iter: TokenListIter<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (idx, tok) in iter.enumerate() {
+            if idx > 0 { f.write_str(", ")?; }
+            // SAFETY: `TokenListIter` yields only slices scanned by `scan_token_end`, whose bytes are all 7-bit ASCII `TOKEN_MAP` bytes.
+            f.write_str(unsafe { simd::ascii_str_unchecked(tok) })?;
+        }
+        Ok(()) }
+    #[doc = "Parsed zero-allocation RFC 9110 §10.2.1 `Allow` header value (comma-separated HTTP method tokens)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct Allow<'a> { raw: &'a [u8] }
+    #[doc = "Zero-allocation iterator over validated HTTP method tokens in an [`Allow`] header value."] #[derive(Clone, Debug)] pub struct AllowIter<'a>(TokenListIter<'a>);
+    impl<'a> Iterator for AllowIter<'a> {
+        type Item = &'a [u8];
+        #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.next() } }
     impl core::iter::FusedIterator for AllowIter<'_> {}
     impl<'a> Allow<'a> {
         #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty value is permitted and denotes no allowed methods)."] #[inline] pub fn parse(input: &'a [u8]) -> result::Result<Self, Error> { parse_allow(input) }
-        #[doc = "Returns a zero-allocation iterator over listed method token slices."] #[inline(always)] pub const fn iter(&self) -> AllowIter<'a> { AllowIter { rest: self.raw } }
+        #[doc = "Returns a zero-allocation iterator over listed method token slices."] #[inline(always)] pub const fn iter(&self) -> AllowIter<'a> { AllowIter(TokenListIter::new(self.raw)) }
         #[doc = "Returns `true` if no methods are listed."] #[inline] pub fn is_empty(&self) -> bool { self.iter().next().is_none() }
         #[doc = "Returns `true` if `method` is listed (case-sensitive per RFC 9110 §9.1)."] #[inline] pub fn contains(&self, method: &[u8]) -> bool { self.iter().any(|m| m == method) }
         #[doc = "Returns `true` if `method` is listed."] #[inline] pub fn contains_method(&self, method: Method) -> bool { self.contains(method.as_bytes()) }
-        #[doc = "Formats this `Allow` header value into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-            let mut pos = 0usize;
-            for m in self.iter() {
-                if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; }
-                dst.get_mut(pos..pos + m.len())?.copy_from_slice(m); pos += m.len();
-            }
-            Some(pos) }
+        #[doc = "Formats this `Allow` header value into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { format_token_list_into(TokenListIter::new(self.raw), dst) }
     }
-    impl fmt::Display for Allow<'_> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            for (idx, m) in self.iter().enumerate() {
-                if idx > 0 { f.write_str(", ")?; }
-                f.write_str(str::from_utf8(m).map_err(|_| fmt::Error)?)?;
-            }
-            Ok(()) } }
-    #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty or comma-separated `token` list)."] #[inline] pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> {
-        let (b, mut i) = (marbhttp_header_secure::trim_ows(input), 0usize);
-        while i < b.len() {
-            i = skip_ows_sep(b, i, b','); if i >= b.len() { break; }
-            let s = i; i = simd::scan_token_end(b, i); ensure!(i > s, Error::Token);
-            i = skip_ows(b, i); if i < b.len() { ensure!(b[i] == b',', Error::Token); i += 1; }
-        }
-        Ok(Allow { raw: b }) }
+    impl fmt::Display for Allow<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { display_token_list(TokenListIter::new(self.raw), f) } }
+    #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty or comma-separated `token` list)."] #[inline] pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> { Ok(Allow { raw: validate_token_list(input, Error::Token)?.0 }) }
     #[doc = "Formats a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `dst` without allocation."] #[inline] pub fn format_allow_into(methods: &[Method], dst: &mut [u8]) -> Option<usize> {
         let mut pos = 0usize;
         for &m in methods {
@@ -283,33 +295,53 @@ pub mod range {
         pub enum ContentRange { #[doc = "Satisfied byte range: `bytes <start>-<end>/<complete_len|*>` (`206 Partial Content`)."] Bytes { #[doc = "Inclusive start byte offset."] start: u64, #[doc = "Inclusive end byte offset."] end: u64, #[doc = "Complete representation length, or `None` for `*`."] complete_len: Option<u64> }, #[doc = "Unsatisfied range: `bytes */<complete_len>` (`416 Range Not Satisfiable`)."] Unsatisfied { #[doc = "Complete representation length."] complete_len: u64 } }
         #[doc = "Parsed RFC 9110 §13.1.5 `If-Range` header value (strong entity-tag or HTTP-date)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub enum IfRange<'a> { #[doc = "Strong entity-tag (`\"...\"`)."] EntityTag(&'a [u8]), #[doc = "Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`)."] HttpDate(&'a [u8]) }
-        #[inline(always)] pub(crate) fn write_u64_dec(v: u64, dst: &mut [u8]) -> Option<usize> { marbhttp_header_secure::_swar::write_u64_slice(v, dst) }
+        pub(crate) const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+        #[inline(always)] pub(crate) fn write_u64_dec_uninit(mut v: u64, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
+            if v < 10 { *dst.first_mut()? = core::mem::MaybeUninit::new(b'0' + v as u8); return Some(1); }
+            if v < 100 { let i = (v as usize) * 2; let out = dst.get_mut(..2)?; out[0].write(DEC_PAIRS[i]); out[1].write(DEC_PAIRS[i + 1]); return Some(2); }
+            let mut tmp = [core::mem::MaybeUninit::<u8>::uninit(); 20];
+            let mut p = 20usize;
+            while v >= 100 {
+                let rem = (v % 100) as usize * 2; v /= 100; p -= 2;
+                tmp[p].write(DEC_PAIRS[rem]); tmp[p + 1].write(DEC_PAIRS[rem + 1]);
+            }
+            if v >= 10 { let rem = (v as usize) * 2; p -= 2; tmp[p].write(DEC_PAIRS[rem]); tmp[p + 1].write(DEC_PAIRS[rem + 1]); }
+            else { p -= 1; tmp[p].write(b'0' + v as u8); }
+            let n = 20 - p;
+            dst.get_mut(..n)?.copy_from_slice(&tmp[p..20]);
+            Some(n) }
+        #[inline(always)] pub(crate) fn write_u64_dec(v: u64, dst: &mut [u8]) -> Option<usize> { write_u64_dec_uninit(v, crate::simd::slice_as_uninit_mut(dst)) }
         impl ContentRange {
             #[doc = "Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`."] #[inline] pub const fn bytes(range: ResolvedByteRange, complete_len: Option<u64>) -> Self { Self::Bytes { start: range.start, end: range.end, complete_len } }
             #[doc = "Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`)."] #[inline] pub const fn unsatisfied(complete_len: u64) -> Self { Self::Unsatisfied { complete_len } }
             #[doc = "Parses an RFC 9110 §14.4 `Content-Range` header value."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, RangeError> { parse_content_range(input) }
             #[inline(always)] const fn is_valid(self) -> bool { match self { Self::Bytes { start, end, complete_len: Some(len) } => start <= end && end < len, Self::Bytes { start, end, complete_len: None } => start <= end, Self::Unsatisfied { .. } => true } }
-            #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."] #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
+            #[inline(always)] fn format_into_uninit<'a>(&self, buf: &'a mut [core::mem::MaybeUninit<u8>]) -> Option<&'a str> {
                 if !self.is_valid() { return None; }
                 let mut pos = 0usize;
-                let put = |b: &mut [u8], pos: &mut usize, s: &[u8]| -> Option<()> { b.get_mut(*pos..*pos + s.len())?.copy_from_slice(s); *pos += s.len(); Some(()) };
+                let put = |b: &mut [core::mem::MaybeUninit<u8>], pos: &mut usize, s: &[u8]| -> Option<()> {
+                    let dst = b.get_mut(*pos..*pos + s.len())?;
+                    // SAFETY: `s` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `dst`.
+                    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), dst.as_mut_ptr().cast::<u8>(), s.len()); }
+                    *pos += s.len(); Some(()) };
                 match *self {
                     Self::Bytes { start, end, complete_len } => {
-                        put(buf, &mut pos, b"bytes ")?; pos += write_u64_dec(start, &mut buf[pos..])?;
-                        put(buf, &mut pos, b"-")?; pos += write_u64_dec(end, &mut buf[pos..])?;
-                        put(buf, &mut pos, b"/")?; if let Some(len) = complete_len { pos += write_u64_dec(len, &mut buf[pos..])?; } else { put(buf, &mut pos, b"*")?; }
+                        put(buf, &mut pos, b"bytes ")?; pos += write_u64_dec_uninit(start, &mut buf[pos..])?;
+                        put(buf, &mut pos, b"-")?; pos += write_u64_dec_uninit(end, &mut buf[pos..])?;
+                        put(buf, &mut pos, b"/")?; if let Some(len) = complete_len { pos += write_u64_dec_uninit(len, &mut buf[pos..])?; } else { put(buf, &mut pos, b"*")?; }
                     }
-                    Self::Unsatisfied { complete_len } => { put(buf, &mut pos, b"bytes */")?; pos += write_u64_dec(complete_len, &mut buf[pos..])?; }
+                    Self::Unsatisfied { complete_len } => { put(buf, &mut pos, b"bytes */")?; pos += write_u64_dec_uninit(complete_len, &mut buf[pos..])?; }
                 }
-                // SAFETY: `pos <= buf.len()` and `buf[..pos]` contains only ASCII literals ("bytes ", "-", "/", "*") and decimal digits ('0'..='9').
-                Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..pos]) }) } }
-        impl fmt::Display for ContentRange { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { if !self.is_valid() { return Err(fmt::Error); } match *self { Self::Bytes { start, end, complete_len: Some(len) } => write!(f, "bytes {start}-{end}/{len}"), Self::Bytes { start, end, complete_len: None } => write!(f, "bytes {start}-{end}/*"), Self::Unsatisfied { complete_len } => write!(f, "bytes */{complete_len}") } } }
+                // SAFETY: `buf[..pos]` was fully initialized with pure ASCII literals and decimal digits.
+                Some(unsafe { crate::simd::ascii_str_unchecked(crate::simd::assume_init_slice(buf, pos)) }) }
+            #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."] #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> { self.format_into_uninit(crate::simd::slice_as_uninit_mut(buf)) } }
+        impl fmt::Display for ContentRange { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 72]; f.write_str(self.format_into_uninit(&mut buf).ok_or(fmt::Error)?) } }
         #[doc = "Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation."] #[inline] pub fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str> { ContentRange::bytes(range, complete_len).format_into(buf) }
         #[doc = "Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`."] #[inline] pub fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str> { ContentRange::unsatisfied(complete_len).format_into(buf) }
         impl ByteRangeSpec { #[doc = "Resolves this range spec against `entity_len`, returning `None` if unsatisfiable or inverted."] #[inline] pub const fn resolve(self, entity_len: u64) -> Option<ResolvedByteRange> {
                 if entity_len == 0 { return None; } let last = entity_len - 1;
                 let (start, end) = match self { Self::FromTo(s, e) if s <= e && s < entity_len => (s, if e < last { e } else { last }), Self::From(s) if s < entity_len => (s, last), Self::Suffix(n) if n > 0 => (entity_len.saturating_sub(n), last), _ => return None }; Some(ResolvedByteRange { start, end }) } }
-        use crate::skip_ows;
+        use crate::{ensure, skip_ows};
         #[cold] #[inline(never)] fn parse_digits_slow(b: &[u8], mut i: usize, mut val: u64, need_one: bool) -> Result<(u64, usize), RangeError> {
             let start = i; while i < b.len() { let d = b[i].wrapping_sub(b'0'); if d > 9 { break; } val = val.checked_mul(10).and_then(|v| v.checked_add(d as u64)).ok_or(RangeError::Overflow)?; i += 1; } ensure!(!need_one || i > start, RangeError::InvalidSyntax); Ok((val, i)) }
         #[inline(always)] pub(crate) fn swar_dec4_le(d: u32) -> u64 { let t = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff; (t.wrapping_mul(0x0064_0001) >> 16) as u64 }
@@ -405,6 +437,7 @@ pub mod range {
 /// assert_eq!((cc.public(), cc.max_age, cc.stale_while_revalidate), (true, Some(3600), Some(60)));
 /// ```
 pub mod cond {
+    use crate::ensure;
     use core::fmt;
     use marbhttp_header_secure::trim_ows;
 
@@ -445,15 +478,19 @@ pub mod cond {
         #[cfg(feature = "std")] #[doc = "Converts this [`HttpDate`] to a `std::time::SystemTime`, returning `None` if invalid or out of platform `SystemTime` range."] #[inline] pub fn to_system_time(self) -> Option<std::time::SystemTime> { if !self.is_valid() { return None; } let secs = self.to_unix_secs(); if secs >= 0 { std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs as u64)) } else { std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(secs.unsigned_abs())) } }
         #[doc = "Converts this UTC date/time to signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1)."] #[inline] pub fn to_unix_secs(self) -> i64 { let (era, doe) = civil_era_doe(self.year, self.month, self.day); ((era as i64) * 146_097 + (doe as i64) - 865_565) * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64 }
         #[inline(always)] fn is_valid(self) -> bool { self.year <= 9999 && (1..=12).contains(&self.month) && self.day >= 1 && (self.day <= 28 || self.day <= days_in_month(self.year, self.month)) && self.hour <= 23 && self.minute <= 59 && self.second <= 60 }
-        #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."] #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-            if !self.is_valid() { return None; } let out = buf.first_chunk_mut::<29>()?;
-            #[inline(always)] const fn d2(v: u8) -> [u8; 2] { [b'0' + v / 10, b'0' + v % 10] }
+        #[inline(always)] fn format_array(self) -> Option<[u8; 29]> {
+            if !self.is_valid() { return None; }
+            #[inline(always)] const fn d2(v: u8) -> [u8; 2] { let i = (v as usize) * 2; [crate::range::DEC_PAIRS[i], crate::range::DEC_PAIRS[i + 1]] }
             let (day4, mon4) = (DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize & 7], MONTHS_4[((self.month - 1) as usize) & 15]);
             let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
-            *out = [day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M', b'T'];
+            Some([day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M', b'T']) }
+        #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."] #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
+            let arr = self.format_array()?; let out = buf.first_chunk_mut::<29>()?; *out = arr;
             // SAFETY: `out` contains only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
             Some(unsafe { crate::simd::ascii_str_unchecked(out) }) } }
-    impl fmt::Display for HttpDate { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [0u8; 29]; f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?) } }
+    impl fmt::Display for HttpDate { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let arr = self.format_array().ok_or(fmt::Error)?;
+        // SAFETY: `arr` contains only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
+        f.write_str(unsafe { crate::simd::ascii_str_unchecked(&arr) }) } }
     #[doc = "Parsed RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum RetryAfter { #[doc = "Relative delay in non-negative integer seconds (`delay-seconds`)."] DelaySeconds(u64), #[doc = "Absolute retry timestamp (`HTTP-date`)."] Date(HttpDate) }
     impl RetryAfter {
@@ -463,7 +500,11 @@ pub mod cond {
                 // SAFETY: `write_u64_dec` writes only ASCII digits `'0'..='9'` into `buf[..n]`.
                 Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) }) } Self::Date(d) => d.format_into(buf) }
         } }
-    impl fmt::Display for RetryAfter { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [0u8; 29]; f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?) } }
+    impl fmt::Display for RetryAfter { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match *self {
+        Self::DelaySeconds(s) => { let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 20]; let n = crate::range::write_u64_dec_uninit(s, &mut buf).ok_or(fmt::Error)?;
+            // SAFETY: `write_u64_dec_uninit` initialized `buf[..n]` with ASCII digits `'0'..='9'`.
+            f.write_str(unsafe { crate::simd::ascii_str_unchecked(crate::simd::assume_init_slice(&buf, n)) }) }
+        Self::Date(d) => d.fmt(f) } } }
     #[doc = "Parses an RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."] #[inline] pub fn parse_retry_after(input: &[u8]) -> Result<RetryAfter, CondError> {
         let b = trim_ows(input); ensure!(!b.is_empty(), CondError::InvalidRetryAfter);
         if b[0].is_ascii_digit() { return marbhttp_header_secure::parse_content_length(b).map(RetryAfter::DelaySeconds).ok_or(CondError::InvalidRetryAfter); }
@@ -494,9 +535,22 @@ pub mod cond {
             let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" }; let total = self.tag.len().checked_add(pfx.len() + 1)?;
             let out = dst.get_mut(..total)?; out[..pfx.len()].copy_from_slice(pfx); out[pfx.len()..total - 1].copy_from_slice(self.tag); out[total - 1] = b'"'; Some(total) } }
     impl fmt::Display for EntityTag<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.tag.len() <= 124 { let mut buf = [0u8; 128]; let n = self.format_into(&mut buf).ok_or(fmt::Error)?; return f.write_str(core::str::from_utf8(&buf[..n]).map_err(|_| fmt::Error)?); }
         if crate::simd::find_etag_stop(self.tag, 0).is_some() { return Err(fmt::Error); }
-        f.write_str(if self.weak { "W/\"" } else { "\"" })?; f.write_str(core::str::from_utf8(self.tag).map_err(|_| fmt::Error)?)?; f.write_str("\"") } }
+        let tag_str = core::str::from_utf8(self.tag).map_err(|_| fmt::Error)?;
+        if self.tag.len() <= 124 {
+            let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" }; let total = self.tag.len() + pfx.len() + 1;
+            let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 128];
+            // SAFETY: `total <= 128`, `pfx`, `self.tag` (validated UTF-8 above), and `b'"'` are valid UTF-8 and fill `buf[..total]`.
+            let s = unsafe {
+                let ptr = buf.as_mut_ptr().cast::<u8>();
+                core::ptr::copy_nonoverlapping(pfx.as_ptr(), ptr, pfx.len());
+                core::ptr::copy_nonoverlapping(self.tag.as_ptr(), ptr.add(pfx.len()), self.tag.len());
+                *ptr.add(total - 1) = b'"';
+                core::str::from_utf8_unchecked(crate::simd::assume_init_slice(&buf, total))
+            };
+            return f.write_str(s);
+        }
+        f.write_str(if self.weak { "W/\"" } else { "\"" })?; f.write_str(tag_str)?; f.write_str("\"") } }
     #[inline(always)] fn parse_etag_from(b: &[u8], i: usize) -> Result<(EntityTag<'_>, usize), CondError> {
         let (weak, start) = if i + 3 <= b.len() && b[i] == b'W' && b[i + 1] == b'/' { (true, i + 2) } else { (false, i) };
         ensure!(b.get(start) == Some(&b'"'), CondError::InvalidETag); let pos = crate::simd::find_etag_stop(b, start + 1).ok_or(CondError::InvalidETag)?;
@@ -541,42 +595,23 @@ pub mod cond {
         Ok(PreconditionResult::Proceed) }
     #[doc = "Parsed zero-allocation RFC 9110 §12.5.5 `Vary` header value."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum Vary<'a> { #[doc = "Wildcard `*`: response varies on unenumerated factors."] Any, #[doc = "Validated comma-separated list of HTTP header field-names."] Fields(&'a [u8]) }
-    #[doc = "Zero-allocation iterator over header field-names in a [`Vary`] header value."] #[derive(Clone, Debug)] pub struct VaryIter<'a> { rest: &'a [u8] }
+    #[doc = "Zero-allocation iterator over header field-names in a [`Vary`] header value."] #[derive(Clone, Debug)] pub struct VaryIter<'a>(crate::TokenListIter<'a>);
     impl<'a> Iterator for VaryIter<'a> {
         type Item = &'a [u8];
-        #[inline] fn next(&mut self) -> Option<Self::Item> {
-            let (b, s) = (self.rest, crate::skip_ows_sep(self.rest, 0, b',')); if s >= b.len() { self.rest = b""; return None; }
-            let nc = crate::simd::find_byte_fast(b, s, b',').unwrap_or(b.len()); let mut e = nc; while e > s && matches!(b[e - 1], b' ' | b'\t') { e -= 1; }
-            self.rest = if nc < b.len() { &b[nc + 1..] } else { b"" }; Some(&b[s..e]) } }
+        #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.next() } }
     impl core::iter::FusedIterator for VaryIter<'_> {}
     impl<'a> Vary<'a> {
         #[doc = "Parses an RFC 9110 §12.5.5 `Vary` header value."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CondError> { parse_vary(input) }
         #[doc = "Returns `true` if `Vary` contains `*`."] #[inline(always)] pub const fn is_any(&self) -> bool { matches!(*self, Self::Any) }
-        #[doc = "Returns a zero-allocation iterator over listed field-names (empty for [`Vary::Any`])."] #[inline(always)] pub const fn iter(&self) -> VaryIter<'a> { VaryIter { rest: match *self { Self::Any => b"", Self::Fields(b) => b } } }
+        #[doc = "Returns a zero-allocation iterator over listed field-names (empty for [`Vary::Any`])."] #[inline(always)] pub const fn iter(&self) -> VaryIter<'a> { VaryIter(crate::TokenListIter::new(match *self { Self::Any => b"", Self::Fields(b) => b })) }
         #[doc = "Returns `true` if `self` is [`Vary::Any`] or lists `header_name` (ASCII case-insensitive)."] #[inline] pub fn contains(&self, header_name: &[u8]) -> bool { self.is_any() || self.iter().any(|f| crate::simd::eq_ci(f, header_name)) }
         #[doc = "Formats this `Vary` header value into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-            if self.is_any() { *dst.first_mut()? = b'*'; return Some(1); }
-            let mut pos = 0usize;
-            for field in self.iter() {
-                if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; }
-                dst.get_mut(pos..pos + field.len())?.copy_from_slice(field); pos += field.len();
-            }
-            Some(pos) }
+            match *self { Self::Any => { *dst.first_mut()? = b'*'; Some(1) } Self::Fields(b) => crate::format_token_list_into(crate::TokenListIter::new(b), dst) } }
     }
-    impl fmt::Display for Vary<'_> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            if self.is_any() { return f.write_str("*"); }
-            for (idx, field) in self.iter().enumerate() {
-                if idx > 0 { f.write_str(", ")?; }
-                f.write_str(core::str::from_utf8(field).map_err(|_| fmt::Error)?)?;
-            }
-            Ok(()) } }
+    impl fmt::Display for Vary<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match *self { Self::Any => f.write_str("*"), Self::Fields(b) => crate::display_token_list(crate::TokenListIter::new(b), f) } } }
     #[doc = "Parses an RFC 9110 §12.5.5 `Vary` header value (`*` or comma-separated header field-names)."] #[inline] pub fn parse_vary(input: &[u8]) -> Result<Vary<'_>, CondError> {
-        let (b, mut i, mut saw, mut any) = (trim_ows(input), 0usize, false, false); while i < b.len() {
-            i = crate::skip_ows_sep(b, i, b','); if i >= b.len() { break; }
-            let s = i; i = crate::simd::scan_token_end(b, i); ensure!(i > s, CondError::InvalidVary); saw = true; if i - s == 1 && b[s] == b'*' { any = true; }
-            i = crate::skip_ows(b, i); if i < b.len() { ensure!(b[i] == b',', CondError::InvalidVary); i += 1; }
-        } ensure!(saw, CondError::InvalidVary); Ok(if any { Vary::Any } else { Vary::Fields(b) }) }
+        let (b, count, any) = crate::validate_token_list(input, CondError::InvalidVary)?;
+        ensure!(count > 0, CondError::InvalidVary); Ok(if any { Vary::Any } else { Vary::Fields(b) }) }
     #[doc = "Parses an RFC 9111 §5.1 `Age` delta-seconds header value, clamping overflow to `u32::MAX`."] #[inline] pub fn parse_age(input: &[u8]) -> Result<u32, CondError> { parse_delta_seconds(trim_ows(input)).ok_or(CondError::InvalidAge) }
     #[doc = "Formats an RFC 9111 §5.1 `Age` delta-seconds value into `dst` without allocation."] #[inline] pub fn format_age_into(age: u32, dst: &mut [u8]) -> Option<usize> { crate::range::write_u64_dec(age as u64, dst) }
     #[doc = "Compact, zero-allocation parsed RFC 9111 §5.2 `Cache-Control` directives."] #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -589,13 +624,19 @@ pub mod cond {
                 $(#[doc = $doc] #[inline(always)] pub const fn $fn(self) -> bool { (self.flags & $bit) != 0 }
                 #[doc = "Consuming builder setter for the corresponding `Cache-Control` flag directive."] #[inline(always)] pub const fn $with(mut self, value: bool) -> Self { if value { self.flags |= $bit; } else { self.flags &= !$bit; } self })*
                 #[doc = "Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present)."] #[inline] pub fn merge(&mut self, other: Self) { self.flags |= other.flags; (self.max_age, self.s_maxage, self.min_fresh, self.stale_while_revalidate, self.stale_if_error) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh), other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error)); self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) }; }
-                #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
+                #[inline(always)] fn format_into_uninit(&self, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
                     let mut pos = 0usize;
-                    macro_rules! push_tok { ($tok:expr) => {{ let tok: &[u8] = $tok; if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; } dst.get_mut(pos..pos + tok.len())?.copy_from_slice(tok); pos += tok.len(); }}; }
+                    macro_rules! push_tok { ($tok:expr) => {{ let tok: &[u8] = $tok;
+                        if pos > 0 { let s = dst.get_mut(pos..pos + 2)?; s[0].write(b','); s[1].write(b' '); pos += 2; }
+                        let out = dst.get_mut(pos..pos + tok.len())?;
+                        // SAFETY: `tok` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `out`.
+                        unsafe { core::ptr::copy_nonoverlapping(tok.as_ptr(), out.as_mut_ptr().cast::<u8>(), tok.len()); }
+                        pos += tok.len(); }}; }
                     if self.flags != 0 { for (bit, name) in [(CC_PUBLIC, b"public".as_slice()), (CC_PRIVATE, b"private"), (CC_NO_CACHE, b"no-cache"), (CC_NO_STORE, b"no-store"), (CC_NO_TRANSFORM, b"no-transform"), (CC_ONLY_IF_CACHED, b"only-if-cached"), (CC_MUST_REVALIDATE, b"must-revalidate"), (CC_PROXY_REVALIDATE, b"proxy-revalidate"), (CC_IMMUTABLE, b"immutable"), (CC_MUST_UNDERSTAND, b"must-understand")] { if (self.flags & bit) != 0 { push_tok!(name); } } }
-                    if let Some(v) = self.max_stale { push_tok!(b"max-stale="); pos += crate::range::write_u64_dec(v as u64, &mut dst[pos..])?; } else if self.has_max_stale() { push_tok!(b"max-stale"); }
-                    for (val, pfx) in [(self.max_age, b"max-age=".as_slice()), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] { if let Some(v) = val { push_tok!(pfx); pos += crate::range::write_u64_dec(v as u64, &mut dst[pos..])?; } }
+                    if let Some(v) = self.max_stale { push_tok!(b"max-stale="); pos += crate::range::write_u64_dec_uninit(v as u64, &mut dst[pos..])?; } else if self.has_max_stale() { push_tok!(b"max-stale"); }
+                    for (val, pfx) in [(self.max_age, b"max-age=".as_slice()), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] { if let Some(v) = val { push_tok!(pfx); pos += crate::range::write_u64_dec_uninit(v as u64, &mut dst[pos..])?; } }
                     Some(pos) }
+                #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { self.format_into_uninit(crate::simd::slice_as_uninit_mut(dst)) }
                 #[doc = "Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`)."] #[inline] pub fn freshness_lifetime(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>) -> Option<u64> {
                     if is_shared && let Some(s) = self.s_maxage { Some(s as u64) } else if let Some(m) = self.max_age { Some(m as u64) } else if let (Some(d), Some(e)) = (date, expires) { Some(e.to_unix_secs().saturating_sub(d.to_unix_secs()).max(0) as u64) } else { None } }
                 #[doc = "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`)."] #[inline] pub fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> { self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64)) }
@@ -607,7 +648,9 @@ pub mod cond {
         "Returns `true` if `immutable` was present.", immutable / with_immutable => CC_IMMUTABLE = 1 << 8, "Returns `true` if `must-understand` was present.", must_understand / with_must_understand => CC_MUST_UNDERSTAND = 1 << 9,
         "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale / with_has_max_stale => CC_MAX_STALE = 1 << 10,
     );
-    impl fmt::Display for CacheControl { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [0u8; 288]; let n = self.format_into(&mut buf).ok_or(fmt::Error)?; f.write_str(core::str::from_utf8(&buf[..n]).map_err(|_| fmt::Error)?) } }
+    impl fmt::Display for CacheControl { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 288]; let n = self.format_into_uninit(&mut buf).ok_or(fmt::Error)?;
+        // SAFETY: `format_into_uninit` initialized `buf[..n]` with pure ASCII directive names, ", ", "=", and digits.
+        f.write_str(unsafe { crate::simd::ascii_str_unchecked(crate::simd::assume_init_slice(&buf, n)) }) } }
     #[cold] #[inline(never)] fn parse_delta_seconds_long(b: &[u8]) -> Option<u32> { b.iter().try_fold(0u32, |v, &c| { let d = c.wrapping_sub(b'0'); (d <= 9).then_some(v.saturating_mul(10).saturating_add(d as u32)) }) }
     #[inline(always)] fn parse_delta_seconds(b: &[u8]) -> Option<u32> { if b.is_empty() { None } else if b.len() <= 9 { let mut v = 0u32; for &c in b { let d = c.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u32; } Some(v) } else { parse_delta_seconds_long(b) } }
     #[cold] #[inline(never)] fn parse_cc_quoted(input: &[u8], i: usize) -> Result<(&[u8], usize), CondError> { let end = crate::simd::scan_quoted_string_end(input, i).ok_or(CondError::InvalidCacheControl)?; Ok((&input[i..end], end + 1)) }
@@ -655,9 +698,15 @@ pub mod uri {
     pub use marbhttp_header_secure::uri::{normalize_path_cow, percent_decode_cow};
     use marbhttp_header_secure::{SecureError, SliceSink, Span};
     crate::def_items! {
-        #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_origin_fast(ps: &[u8], off: u32) -> Option<ParsedTarget> { let pq = if ps.len() == 1 { Some(PathAndQuery { path: Span { off, len: 1 }, query: None }) } else if ps[1] == b'/' { None } else { crate::simd::scan_pq_tail_sse2(ps, off) }; pq.map(|pq| ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) }) }
+        #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_origin_fast(ps: &[u8], off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+            let pq = if ps.len() == 1 { PathAndQuery { path: Span { off, len: 1 }, query: None } } else if ps[1] == b'/' { return Err(SecureError::MalformedRequestTarget); } else {
+                let q = crate::simd::scan_pq_origin(ps, br);
+                if q == u32::MAX { return Err(SecureError::MalformedRequestTarget); }
+                marbhttp_header_secure::uri::_make_pq(off, ps.len(), (q != u32::MAX - 1).then_some(q as usize))
+            };
+            Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) }) }
         #[inline(never)] fn parse_target_fallback(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> { marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target) }
-        #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."] #[inline(always)] pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> { #[cfg(target_arch = "x86_64")] if let Some(ps) = span.get(buf) && ps.first() == Some(&b'/') && let Some(t) = parse_origin_fast(ps, span.off) { return Ok(t); } parse_target_fallback(buf, span, allow_browser_target) }
+        #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."] #[inline(always)] pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> { #[cfg(target_arch = "x86_64")] if let Some(ps) = span.get(buf) && ps.first() == Some(&b'/') { return parse_origin_fast(ps, span.off, allow_browser_target); } parse_target_fallback(buf, span, allow_browser_target) }
         #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."] #[inline] pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> { parse_target_with_browser(buf, span, false) }
         #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."] #[inline(always)] pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> { parse_target(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }) }
         crate::def_err_enum!(#[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."] pub enum PathNormError { Empty => "empty URI path", InvalidPath => "invalid URI path", InvalidPercentEncoding => "invalid percent-encoding", EmbeddedNul => "embedded NUL byte in URI path", BufferTooSmall => "output buffer too small for normalized path", PathTraversal => "URI path traversal above root", PathTooDeep => "URI path exceeds maximum normalization depth" });
