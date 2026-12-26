@@ -1,6 +1,6 @@
-//! Zero-dependency, `no_std`-capable HTTP/3 framing (RFC 9114), QPACK (RFC 9204),
-//! and QUIC packet-header / encryption-level state-machine layer (RFC 9000 / RFC 9001)
-//! integrated with `marbhttp-header-secure`.
+//! HTTP/3 framing (RFC 9114), QPACK (RFC 9204), and QUIC packet-header / encryption-level
+//! state-machine layer (RFC 9000 / RFC 9001) with zero external runtime dependencies,
+//! `no_std` support, and integration with `marbhttp-header-secure`.
 //!
 //! Enable the optional `tokio-quiche` feature for QUIC transport integration via `TokioQuicheTransport` and [`H3TransportDriver`].
 //!

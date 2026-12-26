@@ -1,46 +1,13 @@
 //! Regression tests for O(1) connection/transport state tracking, single-pass QPACK encoding/decoding,
 //! SWAR >40B cache equality, >64 unknown SETTINGS, QUIC varint PN bounds, and transactional priority merging.
 
+mod common;
+use common::MockTransport;
 use marbhttp_h3::{
-    encode_h3_frame, encode_h3_settings, validate_h3_request, H3Config, H3Connection, H3Error, H3ErrorCode, H3Frame, H3Priority, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackEncoder,
-    QpackScratch, QuicLifecycle, QuicPacketHeader, QuicTransport, TransportEvent, ZeroRttPolicy, MAX_VARINT,
+    encode_h3_frame, encode_h3_settings, validate_h3_request, H3Config, H3Connection, H3Error, H3Frame, H3Priority, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackEncoder, QpackScratch,
+    QuicLifecycle, QuicPacketHeader, TransportEvent, ZeroRttPolicy, MAX_VARINT,
 };
 use marbhttp_header_secure::{SecureConfig, SliceSink};
-
-#[derive(Default)]
-struct MockTransport {
-    bidi: Vec<(u64, Vec<u8>, bool)>,
-    uni: Vec<(u64, Vec<u8>, bool)>,
-    resets: Vec<(u64, H3ErrorCode)>,
-    stops: Vec<(u64, H3ErrorCode)>,
-}
-
-impl QuicTransport for MockTransport {
-    type Error = ();
-    fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, ()> {
-        self.uni.push((sid, data.to_vec(), false));
-        Ok(data.len())
-    }
-    fn send_uni_stream_fin(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-        self.uni.push((sid, data.to_vec(), fin));
-        Ok(data.len())
-    }
-    fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-        self.bidi.push((sid, data.to_vec(), fin));
-        Ok(data.len())
-    }
-    fn close_connection(&mut self, _code: H3ErrorCode, _reason: &[u8]) -> Result<(), ()> {
-        Ok(())
-    }
-    fn reset_stream(&mut self, sid: u64, code: H3ErrorCode) -> Result<(), ()> {
-        self.resets.push((sid, code));
-        Ok(())
-    }
-    fn stop_sending(&mut self, sid: u64, code: H3ErrorCode) -> Result<(), ()> {
-        self.stops.push((sid, code));
-        Ok(())
-    }
-}
 
 #[test]
 fn qpack_cache_detects_single_byte_diff_beyond_byte_40() {

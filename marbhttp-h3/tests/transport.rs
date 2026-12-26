@@ -820,66 +820,9 @@ fn tokio_quiche_transport_runtime_behavior() {
 
 #[test]
 fn flush_pending_drains_healthy_bidi_and_uni_streams_past_dead_streams() {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum ErrKind {
-        Stream,
-        NonStream,
-    }
-    #[derive(Default)]
-    struct SelectiveErrTransport {
-        stall: bool,
-        fail_bidi: Option<(u64, ErrKind)>,
-        fail_uni: Option<(u64, ErrKind)>,
-        bidi_sent: Vec<(u64, Vec<u8>, bool)>,
-        uni_sent: Vec<(u64, Vec<u8>)>,
-    }
-    impl QuicTransport for SelectiveErrTransport {
-        type Error = ErrKind;
-        fn is_stream_error(&self, err: &ErrKind) -> bool {
-            *err == ErrKind::Stream
-        }
-        fn send_uni_stream(&mut self, id: u64, data: &[u8]) -> Result<usize, ErrKind> {
-            if self.stall {
-                return Ok(0);
-            }
-            if let Some((bad_id, kind)) = self.fail_uni
-                && id == bad_id
-            {
-                return Err(kind);
-            }
-            if !data.is_empty() {
-                self.uni_sent.push((id, data.to_vec()));
-            }
-            Ok(data.len())
-        }
-        fn send_bidi_stream(&mut self, id: u64, data: &[u8], fin: bool) -> Result<usize, ErrKind> {
-            if self.stall {
-                return Ok(0);
-            }
-            if let Some((bad_id, kind)) = self.fail_bidi
-                && id == bad_id
-            {
-                return Err(kind);
-            }
-            if !data.is_empty() || fin {
-                self.bidi_sent.push((id, data.to_vec(), fin));
-            }
-            Ok(data.len())
-        }
-        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ErrKind> {
-            Ok(())
-        }
-        fn reset_stream(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ErrKind> {
-            Ok(())
-        }
-        fn stop_sending(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ErrKind> {
-            Ok(())
-        }
-    }
-
     let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(4);
     let mut drv = H3TransportDriver::new(H3Connection::new_established(cfg));
-    let mut tr = SelectiveErrTransport::default();
+    let mut tr = MockTransport::default();
 
     // Establish WT session on stream 0 so we can also open outbound uni streams (3, 7).
     let mut enc = QpackEncoder::new(0, true);
@@ -896,7 +839,8 @@ fn flush_pending_drains_healthy_bidi_and_uni_streams_past_dead_streams() {
     drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 4, data: &get_req, fin: true }, |_, _| {}).unwrap();
     drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 8, data: &get_req, fin: true }, |_, _| {}).unwrap();
 
-    tr.stall = true;
+    tr.stall_bidi = true;
+    tr.stall_uni = true;
     drv.send_response(&mut tr, 4, &[(b":status", b"200")], Some(b"dead-bidi"), true).unwrap();
     drv.send_response(&mut tr, 8, &[(b":status", b"200")], Some(b"healthy-bidi"), true).unwrap();
     drv.open_webtransport_uni_stream(&mut tr, 3, 0).unwrap();
@@ -905,18 +849,65 @@ fn flush_pending_drains_healthy_bidi_and_uni_streams_past_dead_streams() {
     drv.send_webtransport_uni_data(&mut tr, 7, b"healthy-uni", true).unwrap();
     assert!(drv.has_pending_writes());
 
-    // Unstall, inject persistent NonStream errors on bidi 4 and uni 3.
-    tr.stall = false;
-    tr.fail_bidi = Some((4, ErrKind::NonStream));
-    tr.fail_uni = Some((3, ErrKind::NonStream));
+    // Unstall, inject persistent Conn errors on bidi 4 and uni 3.
+    tr.stall_bidi = false;
+    tr.stall_uni = false;
+    tr.fail_bidi_err = Some((4, common::MockErr::Conn));
+    tr.fail_uni_err = Some((3, common::MockErr::Conn));
 
     // First flush_pending returns the transport error from dead streams, YET healthy bidi 8 and uni 7 MUST drain!
     assert_eq!(drv.flush_pending(&mut tr), Err(H3Error::ConnectionClosed));
-    assert!(tr.bidi_sent.iter().any(|(id, _, fin)| *id == 8 && *fin), "healthy bidi stream 8 must drain despite dead bidi 4");
-    assert!(tr.uni_sent.iter().any(|(id, data)| *id == 7 && data.windows(11).any(|w| w == b"healthy-uni")), "healthy uni stream 7 must drain despite dead uni 3");
+    assert!(tr.bidi.iter().any(|(id, _, fin)| *id == 8 && *fin), "healthy bidi stream 8 must drain despite dead bidi 4");
+    assert!(tr.uni.iter().any(|(id, data)| *id == 7 && data.windows(11).any(|w| w == b"healthy-uni")), "healthy uni stream 7 must drain despite dead uni 3");
 
     // Second flush_pending hits the bounded retry cap (MAX_OUT_ERR_RETRIES = 2) and evicts dead streams 4 and 3.
     assert_eq!(drv.flush_pending(&mut tr), Err(H3Error::ConnectionClosed));
     assert!(!drv.has_pending_writes(), "dead bidi and uni streams must be evicted after bounded retries");
     assert_eq!(drv.flush_pending(&mut tr), Ok(0));
+}
+
+#[test]
+fn p1_partial_fresh_write_followed_by_non_stream_error_queues_unsent_tail() {
+    let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
+    let mut tr = MockTransport { bidi_chunk_limit: Some(4), fail_bidi_after_calls: Some((1, common::MockErr::Conn)), ..Default::default() };
+
+    // First send_bidi_stream call writes 4 bytes; second call fails with non-stream Conn error.
+    let payload = b"hello-partial-write-tail-preservation";
+    assert_eq!(drv.send_response(&mut tr, 0, &[(b":status", b"200")], Some(payload), true), Err(H3Error::ConnectionClosed));
+    assert!(drv.has_pending_writes(), "unsent tail after partial fresh write must be queued for retry");
+    assert!(drv.buffered_stream_bytes() > 0);
+
+    // Recover transport and flush pending writes; stream 0 must deliver the complete, uncorrupted response.
+    tr.fail_bidi_after_calls = None;
+    tr.bidi_chunk_limit = None;
+    drv.flush_pending(&mut tr).unwrap();
+    assert!(!drv.has_pending_writes());
+
+    let (wire, fin) = tr.bidi.iter().filter(|(id, _, _)| *id == 0).fold((Vec::new(), false), |(mut buf, f), (_, d, df)| {
+        buf.extend_from_slice(d);
+        (buf, f || *df)
+    });
+    assert!(fin, "fin must be delivered after flushing queued tail");
+
+    // Feed reassembled wire into a client H3Connection to prove framing integrity.
+    let mut cli = H3Connection::new_client_established(H3Config::new());
+    cli.encode_headers(0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"t.example"), (b":path", b"/")], &mut Vec::new(), None).unwrap();
+    let (mut pos, mut got_status, mut got_body, mut got_fin) = (0usize, 0u16, Vec::new(), false);
+    while pos < wire.len() {
+        let (_, flen) = parse_h3_frame(&wire[pos..], 65_536).unwrap();
+        let (ev, n) = cli.feed_request_frame(0, &wire[pos..pos + flen], fin && pos + flen == wire.len()).unwrap();
+        pos += n;
+        match ev {
+            H3Event::Response { head, fin: ef, .. } => {
+                got_status = head.status;
+                got_fin |= ef;
+            }
+            H3Event::Data { data, fin: ef, .. } => {
+                got_body.extend_from_slice(data);
+                got_fin |= ef;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!((got_status, got_body.as_slice(), got_fin), (200, payload.as_slice(), true));
 }

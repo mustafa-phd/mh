@@ -4,33 +4,39 @@ marbhttp_header_secure::compact_items! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum MockErr { Stream, Conn }
 #[derive(Default, Debug)]
 pub struct MockTransport {
-    pub uni: Vec<(u64, Vec<u8>)>, pub bidi: Vec<(u64, Vec<u8>, bool)>, pub datagrams: Vec<Vec<u8>>, pub resets: Vec<(u64, H3ErrorCode)>, pub stopped: Vec<(u64, H3ErrorCode)>, pub closed: Vec<H3ErrorCode>,
-    pub fail_uni: bool, pub fail_bidi: bool, pub stall_bidi: bool, pub block_fin: bool, pub fin_delivered: bool, pub bidi_calls: usize,
+    pub uni: Vec<(u64, Vec<u8>)>, pub uni_fin: Vec<(u64, Vec<u8>, bool)>, pub bidi: Vec<(u64, Vec<u8>, bool)>, pub datagrams: Vec<Vec<u8>>, pub resets: Vec<(u64, H3ErrorCode)>, pub stopped: Vec<(u64, H3ErrorCode)>, pub closed: Vec<H3ErrorCode>,
+    pub fail_uni: bool, pub fail_bidi: bool, pub stall_uni: bool, pub stall_bidi: bool, pub block_fin: bool, pub fin_delivered: bool, pub bidi_calls: usize,
     pub max_chunk: Option<usize>, pub bidi_chunk_limit: Option<usize>, pub budget: Option<usize>, pub max_dgram: Option<usize>, pub stream_cap: Option<usize>,
-    pub stall_uni_id: Option<u64>, pub fail_bidi_stream_id: Option<u64>,
+    pub stall_uni_id: Option<u64>, pub fail_bidi_stream_id: Option<u64>, pub fail_uni_err: Option<(u64, MockErr)>, pub fail_bidi_err: Option<(u64, MockErr)>, pub fail_bidi_after_calls: Option<(usize, MockErr)>,
 }
 impl MockTransport { fn take_len(&mut self, len: usize, cap: Option<usize>) -> usize { let mut n = cap.map_or(len, |m| len.min(m)); if let Some(b) = &mut self.budget { n = n.min(*b); *b -= n; } n } }
 impl QuicTransport for MockTransport {
     type Error = MockErr;
     fn is_stream_error(&self, err: &MockErr) -> bool { *err == MockErr::Stream }
-    fn send_uni_stream(&mut self, id: u64, data: &[u8]) -> Result<usize, MockErr> {
+    fn send_uni_stream(&mut self, id: u64, data: &[u8]) -> Result<usize, MockErr> { self.send_uni_stream_fin(id, data, false) }
+    fn send_uni_stream_fin(&mut self, id: u64, data: &[u8], fin: bool) -> Result<usize, MockErr> {
         if self.fail_uni { return Err(MockErr::Conn); }
-        if self.stall_uni_id == Some(id) { return Ok(0); }
-        let n = self.take_len(data.len(), self.max_chunk);
+        if let Some((bad, kind)) = self.fail_uni_err && id == bad { return Err(kind); }
+        if self.stall_uni || self.stall_uni_id == Some(id) || self.budget == Some(0) { return Ok(0); }
+        let n = self.take_len(data.len(), self.max_chunk); let sf = fin && n == data.len();
         if n > 0 { self.uni.push((id, data[..n].to_vec())); }
+        if n > 0 || sf { self.uni_fin.push((id, data[..n].to_vec(), sf)); }
         Ok(n)
     }
+    fn send_uni_fin(&mut self, id: u64) -> Result<bool, MockErr> { if self.block_fin || self.budget == Some(0) { return Ok(false); } self.send_uni_stream_fin(id, &[], true)?; Ok(true) }
     fn send_bidi_stream(&mut self, id: u64, data: &[u8], fin: bool) -> Result<usize, MockErr> {
         self.bidi_calls += 1;
         if self.fail_bidi { return Err(MockErr::Conn); }
+        if let Some((after, kind)) = self.fail_bidi_after_calls && self.bidi_calls > after { return Err(kind); }
+        if let Some((bad, kind)) = self.fail_bidi_err && id == bad { return Err(kind); }
         if self.fail_bidi_stream_id == Some(id) { return Err(MockErr::Stream); }
-        if self.stall_bidi { return Ok(0); }
+        if self.stall_bidi || self.budget == Some(0) { return Ok(0); }
         let n = self.take_len(data.len(), self.bidi_chunk_limit.or(self.max_chunk)); let sf = fin && n == data.len();
         if sf { self.fin_delivered = true; }
         if n > 0 || sf { self.bidi.push((id, data[..n].to_vec(), sf)); }
         Ok(n)
     }
-    fn send_bidi_fin(&mut self, id: u64) -> Result<bool, MockErr> { if self.block_fin { return Ok(false); } self.fin_delivered = true; self.send_bidi_stream(id, &[], true)?; Ok(true) }
+    fn send_bidi_fin(&mut self, id: u64) -> Result<bool, MockErr> { if self.block_fin || self.budget == Some(0) { return Ok(false); } self.fin_delivered = true; self.send_bidi_stream(id, &[], true)?; Ok(true) }
     fn stream_capacity(&mut self, _id: u64) -> Option<usize> { self.stream_cap }
     fn send_datagram(&mut self, data: &[u8]) -> Result<usize, MockErr> { self.datagrams.push(data.to_vec()); Ok(data.len()) }
     fn max_datagram_size(&self) -> Option<usize> { self.max_dgram }
