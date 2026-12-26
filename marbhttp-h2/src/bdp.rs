@@ -77,17 +77,11 @@ pub(crate) fn plan_conn_window_update(target: u32, s: ConnWindowSnapshot) -> Con
 }
 #[cold]
 #[inline(never)]
-pub(crate) fn clamp_stream_window_target(desired: u32, base_iws: u32, active_iws: u32, table: &mut StreamTable) -> u32 {
-    let (clamped, pending_delta, mut max_w, mut min_w, mut has_active) = (desired.min(MAX_WINDOW_SIZE), (base_iws as i64) - (active_iws as i64), i64::MIN, i64::MAX, false);
-    let _ = table.try_for_each_mut(|e| {
-        let w = (e.recv_window as i64) + pending_delta;
-        (max_w, min_w, has_active) = (max_w.max(w), min_w.min(w), true);
-        Ok(())
-    });
-    if !has_active {
-        return clamped;
-    }
-    let d = (clamped as i64) - (base_iws as i64);
+pub(crate) fn clamp_stream_window_target(desired: u32, base_iws: u32, active_iws: u32, table: &StreamTable) -> u32 {
+    let clamped = desired.min(MAX_WINDOW_SIZE);
+    let Some((min_raw, max_raw)) = table.window_bounds(true) else { return clamped };
+    let pending_delta = (base_iws as i64) - (active_iws as i64);
+    let (min_w, max_w, d) = ((min_raw as i64) + pending_delta, (max_raw as i64) + pending_delta, (clamped as i64) - (base_iws as i64));
     if d > 0 {
         (base_iws as i64 + d.min((MAX_WINDOW_SIZE as i64 - max_w).max(0))) as u32
     } else if d < 0 {
@@ -103,7 +97,7 @@ pub(crate) struct BdpAckPlan {
 }
 impl BdpAckPlan {
     #[inline]
-    pub(crate) fn compute(bytes: u64, max_window: u32, snap: ConnWindowSnapshot, stream_scale: Option<(u32, u32)>, table: &mut StreamTable) -> Self {
+    pub(crate) fn compute(bytes: u64, max_window: u32, snap: ConnWindowSnapshot, stream_scale: Option<(u32, u32)>, table: &StreamTable) -> Self {
         let cap = max_window.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE);
         let mut conn_target = compute_bdp_target(bytes, snap.current_target, cap);
         let stream_iws = stream_scale.and_then(|(b, a)| {

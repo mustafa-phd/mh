@@ -294,13 +294,27 @@ fn strip_padding(payload: &[u8], padded: bool) -> Result<(&[u8], u8), H2Error> {
     Ok((&rest[..rest.len() - p as usize], p))
 }
 #[inline(always)]
+const fn is_fast_unpadded_stream_flags(raw: RawHeader, ty: u8) -> bool {
+    raw.sid != 0 && (raw.flags & (FrameFlags::PADDED | (ty << 5))) == 0
+}
+#[inline(always)]
+pub(crate) fn fast_unpadded_stream_payload(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Option<(u8, &[u8], usize)> {
+    let (length, ty) = (raw.length(), raw.ty());
+    let len = length as usize;
+    if length <= max_frame_size && len <= rest.len() && ty <= 1 && is_fast_unpadded_stream_flags(raw, ty) {
+        Some((ty, &rest[..len], FRAME_HEADER_LEN + len))
+    } else {
+        None
+    }
+}
+#[inline(always)]
 fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Option<(Frame<'_>, usize)> {
     let (length, ty) = (raw.length(), raw.ty());
     let len = length as usize;
     if length <= max_frame_size && len <= rest.len() {
         let (payload, end) = (&rest[..len], FRAME_HEADER_LEN + len);
         if ty <= 1 {
-            if raw.sid != 0 && (raw.flags & (FrameFlags::PADDED | (ty << 5))) == 0 {
+            if is_fast_unpadded_stream_flags(raw, ty) {
                 if ty == 1 {
                     return Some((
                         Frame::Headers {
