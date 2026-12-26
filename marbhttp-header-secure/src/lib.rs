@@ -204,9 +204,12 @@ pub mod _swar {
     #[doc = "Returns `true` if the 4 bytes at `s[off..off + 4]` ASCII case-insensitively equal `lower4`."] #[inline(always)] pub fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool { super::eq_ascii_4(s, off, lower4) }
     #[doc = "Returns `true` if the 8 bytes at `s[off..off + 8]` ASCII case-insensitively equal `lower8`."] #[inline(always)] pub fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool { super::eq_ascii_8(s, off, lower8) }
     #[doc = "Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`."] #[inline(always)] pub fn validate_token_name(name: &[u8]) -> Option<bool> { if name.is_empty() { None } else { super::tchar_name_valid_no_us(name).ok() } }
+    const P10_CONST: [u64; 20] = [0, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000];
+    static P10: [u64; 20] = P10_CONST;
     #[doc = "Returns the decimal digit count of `n` in O(1) time."] #[inline(always)] pub const fn u64_dec_len(n: u64) -> u64 {
-        const P10: [u64; 20] = [0, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000];
-        let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12; (t + (n >= P10[t]) as usize) as u64 }
+        let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12; (t + (n >= P10_CONST[t]) as usize) as u64 }
+    #[inline(always)] fn u64_dec_len_rt(n: u64) -> usize {
+        let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12; t + (n >= P10[t]) as usize }
     #[doc = "Skips ASCII OWS (`' '` / `'\\t'`) starting at `i`."] #[inline(always)] pub fn skip_ows(s: &[u8], i: usize) -> usize { super::skip_ows(s, i) }
     #[doc = "Splits `s` on the first `delim` byte using SWAR 8-byte scanning."] #[inline(always)] pub fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) { super::split_byte_swar(s, delim) }
     #[doc = "Scans an RFC 9110 quoted-string body starting at `i`, returning the index of the closing `\"`."] #[inline(always)] pub fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> { super::scan_quoted_checked(s, i, super::is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1) }
@@ -224,7 +227,7 @@ pub mod _swar {
         Some(n) }
     #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) }
     #[doc = "Formats `v` as ASCII decimal into `dst`, returning the number of bytes written or `None` if `dst` is too small."] #[inline(always)] pub fn write_u64_slice(v: u64, dst: &mut [u8]) -> Option<usize> {
-        let n = u64_dec_len(v) as usize;
+        let n = u64_dec_len_rt(v);
         super::fmt_u64_back(v, dst.get_mut(..n)?);
         Some(n) }
     #[doc = "Returns `true` when `b` is a forbidden RFC 9110 control byte (`< 0x20` except `\\t`, or `0x7F`)."] #[inline(always)] pub const fn is_ctl_byte(b: u8) -> bool { super::is_ctl_byte(b) }
@@ -270,6 +273,8 @@ compact_items! {
     #[doc = "The RFC 9110 tchar table, used for header-name validation."] pub const TE_TOKEN_CHARS: [bool; 256] = { let (mut t, mut i) = ([false; 256], 0usize); while i < 256 { (t[i], i) = (matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'), i + 1); } t };
     #[doc = "Shared RFC 9110 tchar lookup table alias for sibling crates."] #[doc(hidden)] pub use TE_TOKEN_CHARS as TOKEN_MAP;
     #[doc = "Shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."] #[doc(hidden)] pub const HEX_LUT: [u8; 256] = { let (mut t, mut i) = ([0xFFu8; 256], 0usize); while i < 256 { (t[i], i) = (match i as u8 { b'0'..=b'9' => i as u8 - b'0', b'a'..=b'f' => i as u8 - b'a' + 10, b'A'..=b'F' => i as u8 - b'A' + 10, _ => 0xFF }, i + 1); } t };
+    pub(crate) static TE_TOKEN_CHARS_STATIC: [bool; 256] = TE_TOKEN_CHARS;
+    pub(crate) static HEX_LUT_STATIC: [u8; 256] = HEX_LUT;
     pub(crate) const CF_PCHAR_MASK: u16 = 0x0003; pub(crate) const CF_AUTH_TCHAR: u16 = 1 << 2; pub(crate) const CF_URI_UNRES: u16 = 1 << 3; pub(crate) const CF_AUTH_OWS: u16 = CF_CC_OWS;
     pub(crate) const CF_AUTH_OWS_COMMA: u16 = 1 << 4; pub(crate) const CF_AUTH_T68: u16 = 1 << 5; pub(crate) const CF_COOKIE: u16 = 1 << 6;
     pub(crate) const CF_SFV_KEY: u16 = 1 << 9; pub(crate) const CF_SFV_TOKEN: u16 = 1 << 10; pub(crate) const CF_SFV_B64: u16 = 1 << 11;
@@ -312,8 +317,8 @@ compact_items! {
                     _ => false, }
             } else { if b < self.lo || b > self.hi { return false; } (self.need, self.lo, self.hi) = (self.need - 1, 0x80, 0xBF); true } }
         #[inline(always)] pub const fn is_complete(self) -> bool { self.need == 0 } }
-    pub(crate) const LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0usize); while l <= 16 { let mut i = 0; while i < l { t[l][i] = 0xff; i += 1; } l += 1; } t }; pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
-    #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i } #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) } #[inline(always)] pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize { while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; } i }
+    pub(crate) static LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0usize); while l <= 16 { let mut i = 0; while i < l { t[l][i] = 0xff; i += 1; } l += 1; } t }; pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
+    #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i } #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) } #[inline(always)] pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize { while i < s.len() && TE_TOKEN_CHARS_STATIC[s[i] as usize] { i += 1; } i }
     #[inline(always)] pub(crate) fn walk_quoted_chunks<'a, E: Copy>(raw: &'a [u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), E>) -> Result<(), E> {
         let mut i = 0usize; while i < raw.len() {
             let next = scan_clean_quoted(raw, i); if next > i { on_slice(&raw[i..next])?; }
@@ -415,7 +420,7 @@ compact_items! {
         7 if eq_ascii_4(n, 0, b"upgr") && eq_ascii_4(n, 3, b"rade") => Upgrade, 10 if is_connection_name_10(n, 0) => Connection,
         14 if _swar::is_content_length_14(n) => ContentLength, 14 if n[4] == b'2' && n[5] == b'-' && eq_ascii_4(n, 0, b"http") && eq_ascii_8(n, 6, b"settings") => Http2Settings,
         17 if _swar::is_transfer_encoding_17(n) => TransferEncoding, _ => Other, } }
-    #[cold] #[inline(never)] fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> { let mut has_us = false; for &b in n { ensure!(TE_TOKEN_CHARS[b as usize], SecureError::MalformedHeaderName); has_us |= b == b'_'; } Ok(has_us) }
+    #[cold] #[inline(never)] fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> { let mut has_us = false; for &b in n { ensure!(TE_TOKEN_CHARS_STATIC[b as usize], SecureError::MalformedHeaderName); has_us |= b == b'_'; } Ok(has_us) }
     #[inline(always)] pub(crate) fn name_has_no_us_fast(b: &[u8], no: usize, nl: usize) -> bool {
         if nl == 0 || nl > 32 { return false; }
         if nl <= 8 { no + 8 <= b.len() && _swar::word_has_mask(read_le_u64(b, no) & (u64::MAX >> (64 - 8 * nl)), b'_') == 0 }
@@ -455,7 +460,7 @@ compact_items! {
     #[doc = "Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3."] #[inline(always)] pub fn host_valid(value: &[u8]) -> bool { (!value.is_empty() && !value[value.len() - 1].is_ascii_digit() && host_alpha_fast(value)) || uri::host_valid_impl(value) }
     #[inline] pub(crate) fn te_list_line(value: &[u8]) -> Option<bool> {
         let (mut last, mut cnt) = (b"".as_slice(), 0usize); let ok = !value.is_empty() && value.split(|&b| b == b',').all(|p| {
-            let t = trim_slice_slow(p, 0).0; cnt += usize::from(t.eq_ignore_ascii_case(b"chunked")); last = t; !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) });
+            let t = trim_slice_slow(p, 0).0; cnt += usize::from(t.eq_ignore_ascii_case(b"chunked")); last = t; !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS_STATIC[b as usize]) });
         let last_chunked = last.eq_ignore_ascii_case(b"chunked"); (ok && (cnt == 0 || (cnt == 1 && last_chunked))).then_some(last_chunked) }
     #[doc = "True when `value` is `chunked`, or (with `allow_list`) a tchar token list ending in a single `chunked`."] #[inline] pub fn te_chunked(value: &[u8], allow_list: bool) -> bool { if !allow_list { trim_slice(value, 0).0.eq_ignore_ascii_case(b"chunked") } else { te_list_line(value) == Some(true) } }
     #[inline(always)] pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores: bool) -> Result<(), SecureError> { ensure!(!(strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)), SecureError::UnderscoreInHeaderName); Ok(()) }

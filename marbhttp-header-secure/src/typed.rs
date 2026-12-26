@@ -70,6 +70,18 @@ compact_items! {
     }
 
     /// Strongly-typed HTTP header codec bridging raw wire slices and structured header types.
+    ///
+    /// ```
+    /// use marbhttp_header_secure::{SliceSink, StrictTransportSecurity, TypedHeader};
+    ///
+    /// let hsts = StrictTransportSecurity::decode(b"max-age=31536000; includeSubDomains").unwrap();
+    /// assert_eq!(hsts.max_age, 31_536_000);
+    /// assert!(hsts.include_sub_domains);
+    /// let mut buf = [0u8; 64];
+    /// let mut sink = SliceSink::new(&mut buf);
+    /// TypedHeader::encode(&hsts, &mut sink).unwrap();
+    /// assert_eq!(sink.as_slice(), b"max-age=31536000; includeSubDomains");
+    /// ```
     pub trait TypedHeader<'a>: Sized {
         /// Error returned when decoding a raw header value into `Self`.
         type DecodeError;

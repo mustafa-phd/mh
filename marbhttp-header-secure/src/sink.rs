@@ -5,6 +5,17 @@ use crate::{codec, compact_items};
 compact_items! {
     #[doc = "Error returned when a fixed-capacity [`ByteSink`] cannot accommodate more bytes."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct SinkOverflow;
     /// Zero-cost byte output sink supporting both stack slices ([`SliceSink`]) and growable buffers (`Vec<u8>`).
+    ///
+    /// ```
+    /// use marbhttp_header_secure::{ByteSink, SliceSink};
+    ///
+    /// let mut buf = [0u8; 16];
+    /// let mut sink = SliceSink::new(&mut buf);
+    /// sink.try_extend_from_slice(b"HTTP/1.1").unwrap();
+    /// sink.try_push(b' ').unwrap();
+    /// assert_eq!(sink.as_slice(), b"HTTP/1.1 ");
+    /// assert_eq!(sink.remaining(), 7);
+    /// ```
     pub trait ByteSink {
         #[doc = "Appends a single byte, returning [`SinkOverflow`] if capacity is exhausted."] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow>;
         #[doc = "Appends all bytes from `bytes`, returning [`SinkOverflow`] if capacity is exhausted."] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow>;
@@ -68,4 +79,17 @@ compact_items! {
     #[doc = "Executes `f(out)` transactionally, rolling `out` back to its initial length on error and returning bytes written on success."]
     #[inline(always)] pub fn write_atomic<S: ByteSink + ?Sized, E, F: FnOnce(&mut S) -> Result<(), E>>(out: &mut S, f: F) -> Result<usize, E> {
         let start = out.len(); match f(out) { Ok(()) => Ok(out.len() - start), Err(e) => { out.truncate(start); Err(e) } } }
+    pub(crate) struct DynSinkRef<'a, S: ByteSink + ?Sized>(pub(crate) &'a mut S);
+    impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
+        #[inline(always)] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { self.0.try_push(byte) }
+        #[inline(always)] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { self.0.try_extend_from_slice(bytes) }
+        #[inline(always)] fn len(&self) -> usize { self.0.len() }
+        #[inline(always)] fn truncate(&mut self, len: usize) { self.0.truncate(len) }
+        #[inline(always)] fn is_empty(&self) -> bool { self.0.is_empty() }
+        #[inline(always)] fn reserve(&mut self, additional: usize) { self.0.reserve(additional) }
+        #[inline(always)] fn is_unbounded(&self) -> bool { self.0.is_unbounded() }
+        #[inline(always)] fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> { self.0.try_claim_slice(len) }
+        #[inline(always)] fn claim_is_zero_fill(&self) -> bool { self.0.claim_is_zero_fill() }
+        #[inline(always)] fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> { self.0.try_extend_zeros(count) }
+    }
 }

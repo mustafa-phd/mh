@@ -13,7 +13,7 @@ use crate::{
     sink::write_atomic,
     skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows, unescape_quoted_to_sink,
     uri::{self, Authority},
-    write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, SinkOverflow, Span, StreamCursor, TE_TOKEN_CHARS,
+    write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, SinkOverflow, Span, StreamCursor, TE_TOKEN_CHARS_STATIC,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -154,7 +154,7 @@ compact_items! {
         let p_start = i; i = scan_tchar_end(s, i); ensure!(i > p_start, ForwardedError::InvalidVia);
         let (protocol_name, protocol_version) = if i < s.len() && s[i] == b'/' { let pn = &s[p_start..i]; i += 1; let pv_start = i; i = scan_tchar_end(s, i); ensure!(i > pv_start, ForwardedError::InvalidVia); (Some(pn), &s[pv_start..i]) } else { (None, &s[p_start..i]) };
         let ws_start = i; i = skip_ows(s, i); ensure!(i > ws_start && i < s.len(), ForwardedError::InvalidVia); let (rb_start, mut all_tchar) = (i, true);
-        while i < s.len() { let b = s[i]; if matches!(b, b' ' | b'\t') || (allow_comma && b == b',') { break; } all_tchar &= TE_TOKEN_CHARS[b as usize]; i += 1; }
+        while i < s.len() { let b = s[i]; if matches!(b, b' ' | b'\t') || (allow_comma && b == b',') { break; } all_tchar &= TE_TOKEN_CHARS_STATIC[b as usize]; i += 1; }
         let received_by = &s[rb_start..i]; ensure!(!received_by.is_empty() && (all_tchar || is_valid_host(received_by)), ForwardedError::InvalidVia); i = skip_ows(s, i);
         let comment = if i < s.len() && !(allow_comma && s[i] == b',') { let end = scan_comment(s, i)?; let c = Some(&s[i..end]); i = skip_ows(s, end); c } else { None };
         let hop = ViaHop { protocol_name, protocol_version, received_by, comment };

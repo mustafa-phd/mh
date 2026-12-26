@@ -12,7 +12,7 @@
 
 use crate::{
     bail_if, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_ctl_byte, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, skip_ows, walk_quoted_chunks, ByteSink,
-    SinkOverflow, TE_TOKEN_CHARS,
+    SinkOverflow, TE_TOKEN_CHARS_STATIC,
 };
 use core::fmt;
 
@@ -118,7 +118,7 @@ compact_items! {
         }
         let digit_end = *i;
         let mut all_digits = true;
-        if *i < len && TE_TOKEN_CHARS[input[*i] as usize] {
+        if *i < len && TE_TOKEN_CHARS_STATIC[input[*i] as usize] {
             all_digits = false;
             *i = scan_tchar_end(input, *i + 1);
         }

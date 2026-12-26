@@ -317,7 +317,29 @@ compact_items! {
         if crlf { finish_trailing_crlf(buf, hs, start_idx, crlf_bad, &mut fr)?; } fr.finish(buf, req_method, req_path, ver, if RESP { status } else { None }) }
     #[doc = "Fail-closed response header validator over already-parsed spans."] #[inline] pub fn validate_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> { validate_entry::<false, true>(buf, headers, config, version, None, None, status) }
     #[doc = "Response framing validator over spans already syntax-validated by `marbhttp-header`."] #[inline] pub fn validate_preparsed_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> { validate_entry::<true, true>(buf, headers, config, version, None, None, status) }
-    #[doc = "Fail-closed request header validator over already-parsed spans."] #[inline] pub fn validate_request_headers_strict(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> { validate_entry::<false, false>(buf, headers, config, version, method, path, None) }
+    /// Fail-closed request header validator over already-parsed spans.
+    ///
+    /// ```
+    /// use marbhttp_header_secure::{validate_request_headers_strict, Header, SecureConfig, Span};
+    ///
+    /// let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n";
+    /// let headers = [
+    ///     Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } },
+    ///     Header { name: Span { off: 35, len: 14 }, value: Span { off: 51, len: 1 } },
+    /// ];
+    /// let meta = validate_request_headers_strict(
+    ///     raw,
+    ///     &headers,
+    ///     &SecureConfig::default(),
+    ///     Some(Span { off: 4, len: 1 }),
+    ///     1,
+    ///     Some(Span { off: 0, len: 3 }),
+    /// )
+    /// .unwrap();
+    /// assert_eq!(meta.content_length, Some(5));
+    /// assert_eq!(meta.host.unwrap().as_slice(raw), b"example.com");
+    /// ```
+    #[inline] pub fn validate_request_headers_strict(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> { validate_entry::<false, false>(buf, headers, config, version, method, path, None) }
     #[doc = "Request framing validator over spans already syntax-validated by `marbhttp-header`."] #[inline] pub fn validate_preparsed_request_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> { validate_entry::<true, false>(buf, headers, config, version, method, path, None) }
     #[inline(never)] pub(crate) fn finish_short_secure_headers(buf: &[u8], hdrs: &[Header], host: Option<Span>, code: Option<u16>, g: &SecureConfig) -> Option<SecureMetadata> {
         let (mut cl, mut flags) = (None, 0u32);

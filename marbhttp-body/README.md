@@ -5,9 +5,12 @@ dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89,
 `#![forbid(unsafe_code)]`, and `#![no_std]` compatible (Cargo features:
 `default = ["std"]`, `alloc`, `std`; the core `no_std` decoders, encoders,
 and `Body` trait combinators are allocation-free; `alloc` enables `BoxBody`,
-`Collect`, `CollectedBody`, `collect_body_bounded`, `BoundedVecSink`, and
+`LocalBoxBody`, `SyncBoxBody`, `Collect`, `CollectedBody`, `collect_body_bounded`,
+`collect_multipart_bounded_with_rules`, `MultipartConstraints`, `BoundedVecSink`, and
 streaming event/form decoders; `std` enables `BodyReader`, `BodyWriter`,
-`MultipartReader`, `MultipartWriter`, `FormReader`, and `SseReader`).
+`BodyStreamReader`, `ReadBody`, `Channel`, `Sender`, `MultipartReader`,
+`MultipartWriter`, `RandomBoundaryEncoder`, `FormReader`, `FormWriter`,
+`SseReader`, and `SseWriter`).
 
 ## Quickstart
 
@@ -109,8 +112,12 @@ yields).
 - **Composable `body` trait layer (`body` module, re-exported at crate root)**:
   - `no_std` alloc-free streaming body abstraction: `Body`, `BodyFrame` (`Data` / `Trailers`),
     `SizeHint`, `Empty`, `Full`, `Limited` (`LimitedError`, `LengthLimitError`),
-    `MapFrame`, `MapErr`, and `Either`.
-  - Under `alloc` / `std`: type-erased `BoxBody`, `Collect`, and `IntoCollectedTrailers`.
+    `MapFrame`, `MapErr`, `Either`, `Chain`, `Fuse`, `InspectFrame`, `InspectErr`,
+    `IterBody`, `MergeTrailers`, `WithTrailers`, `BodyFrames`, and `BodyDataIter`.
+  - Under `alloc` / `std`: type-erased `BoxBody`, `LocalBoxBody`, `SyncBoxBody`,
+    `Collect`, and `IntoCollectedTrailers`.
+  - Under `std`: `Channel` / `Sender` (bounded sync mpsc streaming body),
+    `ReadBody` (`std::io::Read` -> `Body`), and `BodyStreamReader` (`Body` -> `std::io::Read`).
 - **Outbound HTTP/1.1 body encoders** (`encode` module, re-exported at crate root):
   - `BodyEncoder` (unified across `NoBody`, `ContentLength`, `Chunked`, and
     `CloseDelimited`, with `write`, `finish`, `finish_with_trailers`, and `reset`),
@@ -128,10 +135,13 @@ yields).
     decoding and encoding via `MultipartDecoder`, `MultipartEncoder`,
     `MultipartConfig`, `MultipartStep`, `MultipartError`, and optional
     per-field caps/allowlists via `MultipartFieldRules` / `FieldRule`
-    (`with_field_rules`, `step_with_rules`).
-  - `std`-gated `MultipartReader` (`std::io::Read` streaming part reader) and
+    (`with_field_rules`, `step_with_rules`) or `alloc`-backed O(1)
+    `MultipartConstraints` (with `with_seed` on `no_std`) and
+    `collect_multipart_bounded_with_rules`.
+  - `std`-gated `MultipartReader` (`std::io::Read` streaming part reader),
     `MultipartWriter` / `MultipartPartWriter` (`MultipartWriteError`) for
-    streaming `std::io::Write` multipart encoding.
+    streaming `std::io::Write` multipart encoding, and `RandomBoundaryEncoder`
+    for CSPRNG-generated multipart boundaries.
   - Helpers for boundary validation, `Content-Disposition` parsing, and
     `multipart/byteranges` length calculation: `validate_boundary`,
     `extract_multipart_boundary`, `parse_content_disposition` (`ContentDisposition`),

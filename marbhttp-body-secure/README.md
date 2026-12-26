@@ -4,12 +4,14 @@ Secure HTTP/1.1 body decoder and encoder. Zero external runtime
 dependencies (depends only on `marbhttp-body` and `marbhttp-header-secure`),
 MSRV 1.89, `#![forbid(unsafe_code)]`, and `#![no_std]` compatible (Cargo
 features: `default = ["std"]`, `alloc`, `std`; alloc-free core when both
-`std` and `alloc` features are off; `alloc` enables `BoxBody`, `Collect`,
-`CollectedBody`, `collect_secure_body_bounded`, `BoundedVecSink`,
+`std` and `alloc` features are off; `alloc` enables `BoxBody`, `LocalBoxBody`,
+`SyncBoxBody`, `Collect`, `CollectedBody`, `collect_secure_body_bounded`,
+`collect_multipart_bounded_with_rules`, `MultipartConstraints`, `BoundedVecSink`,
 `SecureSseEventDecoder`, and `SecureFormStreamDecoder`; `std` enables
 `SecureBodyReader`, `SecureBodyWriter`, `CompactSecureBodyWriter`,
-`SecureMultipartReader`, `SecureMultipartField`, `SecureMultipartWriter`,
-`SecureFormReader`, and `SecureSseReader`).
+`BodyStreamReader`, `ReadBody`, `Channel`, `Sender`, `SecureMultipartReader`,
+`SecureMultipartField`, `SecureMultipartWriter`, `RandomBoundaryEncoder`,
+`SecureFormReader`, `SecureFormWriter`, `SecureSseReader`, and `SecureSseWriter`).
 
 ## Quickstart
 
@@ -114,17 +116,24 @@ models).
   at its first occurrence.
 - **Composable `body` trait layer (re-exported from `marbhttp-body`)**:
   `body` module, `Body`, `BodyFrame`, `SizeHint`, `Empty`, `Full`, `Limited`,
-  `LimitedError`, `LengthLimitError`, `MapFrame`, `MapErr`, `Either`, and
-  (`alloc`/`std`) `BoxBody`, `Collect`, and `IntoCollectedTrailers`.
+  `LimitedError`, `LengthLimitError`, `MapFrame`, `MapErr`, `Either`, `Chain`,
+  `Fuse`, `InspectFrame`, `InspectErr`, `IterBody`, `MergeTrailers`, `WithTrailers`,
+  (`alloc`/`std`) `BoxBody`, `LocalBoxBody`, `SyncBoxBody`, `Collect`, and
+  `IntoCollectedTrailers`, plus (`std`) `Channel`, `Sender`, `ReadBody`, and
+  `BodyStreamReader`.
 - **Hardened streaming `multipart` decoder & encoder** (`multipart` module,
-  with `SecureMultipartConfig`, `SecureMultipartDecoder`, and
-  `SecureMultipartEncoder` re-exported at crate root):
+  with `SecureMultipartConfig`, `SecureMultipartDecoder`,
+  `SecureMultipartEncoder`, `MultipartConstraints`,
+  `collect_multipart_bounded_with_rules`, and `RandomBoundaryEncoder`
+  re-exported at crate root):
   - Delegates to `marbhttp_body::multipart` with secure-by-default part,
     header, and CRLF enforcement, optional per-field caps/allowlists via
-    `MultipartFieldRules` / `FieldRule`, `std`-gated `SecureMultipartReader` /
-    `SecureMultipartField` and `SecureMultipartWriter` / `SecureMultipartPartWriter`
-    (`MultipartWriteError`), and re-exports `ContentDisposition`,
-    `MultipartConfig`, `MultipartError`, `MultipartStep`,
+    `MultipartFieldRules` / `FieldRule` or `alloc`-backed `MultipartConstraints`
+    (with `with_seed` on `no_std`) and `collect_multipart_bounded_with_rules`,
+    `std`-gated `SecureMultipartReader` / `SecureMultipartField`,
+    `SecureMultipartWriter` / `SecureMultipartPartWriter` (`MultipartWriteError`),
+    and CSPRNG `RandomBoundaryEncoder`, plus re-exports `ContentDisposition`,
+    `ContentRange`, `MultipartConfig`, `MultipartError`, `MultipartStep`,
     `extract_multipart_boundary`, `parse_content_disposition`,
     `validate_boundary`, `decode_rfc8187_utf8`, `unescape_quoted_string`,
     `FormPartSpec`, and `byteranges_wire_len`.
