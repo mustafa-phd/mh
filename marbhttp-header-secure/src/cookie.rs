@@ -60,11 +60,12 @@ compact_items! {
     #[doc = "Parses an RFC 6265 §4.2.1 `Cookie` request header value into a zero-copy [`CookieIter`]."] #[inline] pub const fn parse_cookies(header: &[u8]) -> CookieIter<'_> { CookieIter::new(header) }
     #[inline(always)] fn is_valid_av(val: &[u8]) -> bool { !val.is_empty() && is_all_vchar_sp(val) }
     #[inline(always)] const fn swar_bad_av8(w: u64) -> u64 { swar_bad_vchar8(w) | _swar::word_has_mask(w, b';') }
+    #[inline(always)] fn bad_av_no_semi16(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = b.wrapping_sub(0x20).saturating_sub(0x5e) | u8::from(b == b';'); } r }
     #[inline(always)] fn is_valid_av_no_semi(val: &[u8]) -> bool {
-        let l = val.len(); if l == 0 { return false; } let mut i = 0usize;
-        while i + 8 <= l { if swar_bad_av8(read_le_u64(val, i)) != 0 { return false; } i += 8; }
-        if l >= 8 { return swar_bad_av8(read_le_u64(val, l - 8)) == 0; }
-        val[i..].iter().all(|&b| (0x20..=0x7e).contains(&b) && b != b';') }
+        let l = val.len(); if l == 0 { return false; }
+        if l >= 16 { scan_all_16(val, bad_av_no_semi16) }
+        else if l >= 8 { (swar_bad_av8(read_le_u64(val, 0)) | swar_bad_av8(read_le_u64(val, l - 8))) == 0 }
+        else { val.iter().all(|&b| (0x20..=0x7e).contains(&b) && b != b';') } }
     #[inline(always)] fn parse_max_age(val: &[u8]) -> Result<i64, CookieError> {
         let (neg, digits) = val.strip_prefix(b"-").map_or((false, val), |d| (true, d)); ensure!(!digits.is_empty(), CookieError::InvalidAttribute);
         digits.iter().try_fold(0i64, |acc, &b| { let d = b.wrapping_sub(b'0'); ensure!(d <= 9, CookieError::InvalidAttribute); let m = acc.checked_mul(10).ok_or(CookieError::InvalidAttribute)?; (if neg { m.checked_sub(d as i64) } else { m.checked_add(d as i64) }).ok_or(CookieError::InvalidAttribute) }) }
@@ -74,15 +75,28 @@ compact_items! {
         #[doc = "Creates a [`SetCookie`] with `name` and `value` and all optional attributes unset."] #[inline] pub const fn new(name: &'a [u8], value: &'a [u8]) -> Self {
             Self { name, value, expires: None, max_age: None, domain: None, path: None, secure: false, http_only: false, same_site: None, partitioned: false } }
         #[doc = "Validates RFC 6265bis and CHIPS security invariants (`__Secure-`, `__Host-`, `SameSite=None`, and `Partitioned`)."] #[inline] pub fn validate_security(&self) -> Result<(), CookieError> {
-            if self.name.first() == Some(&b'_') {
-                if self.name.len() >= 7 && self.name[..7].eq_ignore_ascii_case(b"__host-") { ensure!(self.secure && self.domain.is_none() && self.path == Some(b"/".as_slice()), CookieError::InsecurePrefix); }
-                else if self.name.len() >= 9 && self.name[..9].eq_ignore_ascii_case(b"__secure-") { ensure!(self.secure, CookieError::InsecurePrefix); } }
+            if self.name.len() >= 7 && self.name[0] == b'_' && self.name[1] == b'_' {
+                if self.name[6] == b'-' && eq_ascii_4(self.name, 2, b"host") { ensure!(self.secure && self.domain.is_none() && self.path == Some(b"/".as_slice()), CookieError::InsecurePrefix); }
+                else if self.name.len() >= 9 && self.name[8] == b'-' && eq_ascii_4(self.name, 2, b"secu") && eq_ascii_4(self.name, 4, b"cure") { ensure!(self.secure, CookieError::InsecurePrefix); } }
             ensure!(self.same_site != Some(SameSite::None) || self.secure, CookieError::SameSiteNoneWithoutSecure);
             ensure!(!self.partitioned || self.secure, CookieError::PartitionedWithoutSecure); Ok(()) }
         #[doc = "Transactionally validates and serializes this [`SetCookie`] into `sink` without heap allocation."] pub fn write_to<S: ByteSink + ?Sized>(&self, sink: &mut S) -> Result<usize, CookieError> {
             ensure!(!self.name.is_empty(), CookieError::EmptyName); ensure!(tchar_name_valid(self.name), CookieError::InvalidName); ensure!(is_valid_cookie_value(self.value), CookieError::InvalidValue);
             for v in [self.expires, self.domain, self.path].into_iter().flatten() { ensure!(is_valid_av_no_semi(v), CookieError::InvalidAttribute); }
-            self.validate_security()?; write_atomic(sink, |s| {
+            self.validate_security()?;
+            if sink.is_unbounded() {
+                let est = self.name.len() + 1 + self.value.len()
+                    + self.expires.map_or(0, |v| 10 + v.len())
+                    + if self.max_age.is_some() { 22 } else { 0 }
+                    + self.domain.map_or(0, |v| 9 + v.len())
+                    + self.path.map_or(0, |v| 7 + v.len())
+                    + if self.secure { 8 } else { 0 }
+                    + if self.http_only { 10 } else { 0 }
+                    + if self.same_site.is_some() { 17 } else { 0 }
+                    + if self.partitioned { 13 } else { 0 };
+                sink.reserve(est);
+            }
+            write_atomic(sink, |s| {
                 s.try_extend_from_slice(self.name)?; s.try_push(b'=')?; s.try_extend_from_slice(self.value)?;
                 if let Some(v) = self.expires { s.try_extend_from_slice(b"; Expires=")?; s.try_extend_from_slice(v)?; }
                 if let Some(ma) = self.max_age { s.try_extend_from_slice(b"; Max-Age=")?; write_i64_sink(ma, s)?; }

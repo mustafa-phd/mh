@@ -115,8 +115,14 @@ compact_items! {
         if (entry >> 8) as usize != len { return None; } let id = (entry & 0xFF) as usize;
         let off = KNOWN_TABLE.offsets[id] as usize;
         eq_known_lower_row(name, &KNOWN_TABLE.buf[off..off + len], len).then_some(KnownHeader::ALL[id]) }
+    pub(crate) const HOP_BY_HOP_KNOWN_MASK: u64 = {
+        let headers = [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te];
+        let (mut mask, mut i) = (0u64, 0usize);
+        while i < headers.len() { let idx = headers[i].index(); assert!(idx < 64); mask |= 1u64 << idx; i += 1; }
+        mask
+    };
     #[doc = "Returns `true` if `header` is one of the standard RFC 9110 §7.6.1 hop-by-hop [`KnownHeader`] variants."] #[inline(always)] pub const fn is_hop_by_hop_known(header: KnownHeader) -> bool {
-        matches!(header, KnownHeader::Connection | KnownHeader::Te | KnownHeader::Trailer | KnownHeader::TransferEncoding | KnownHeader::Upgrade | KnownHeader::ProxyAuthenticate | KnownHeader::ProxyAuthorization)
+        let k = header as u8; k < 64 && ((HOP_BY_HOP_KNOWN_MASK >> k) & 1) != 0
     }
     #[doc = "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Keep-Alive` and `Proxy-Connection`), ASCII case-insensitively."] #[inline] pub fn is_hop_by_hop_header(name: &[u8]) -> bool {
         match classify_known_header(name) { Some(kh) => is_hop_by_hop_known(kh), None => eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection") }

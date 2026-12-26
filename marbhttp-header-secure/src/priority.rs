@@ -329,7 +329,7 @@ pub mod sfv {
                 [p0] => { ensure!(is_valid_key(p0.0), SfvError::InvalidKey); write_param_kv::<false, _>(p0.0, p0.1, out) }
                 [p0, p1] => { ensure!(is_valid_key(p0.0) && is_valid_key(p1.0), SfvError::InvalidKey); emit_dedup_2(*p0, *p1, |_, k, v, o| write_param_kv::<false, _>(k, v, o), out) }
                 [p0, p1, p2] => { ensure!(is_valid_key(p0.0) && is_valid_key(p1.0) && is_valid_key(p2.0), SfvError::InvalidKey); emit_dedup_3(*p0, *p1, *p2, |_, k, v, o| write_param_kv::<false, _>(k, v, o), out) }
-                _ => try_dedup_small(&[], params.iter().map(|&(k, v)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, v)) }), BareItem::Boolean(true), |_, k, v, o| write_param_kv::<false, _>(k, v, o), out),
+                _ => try_dedup_small(&[], params.iter().enumerate().map(|(i, &(k, _))| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, i)) }), 0usize, |_, k, i, o| write_param_kv::<false, _>(k, params[i].1, o), out),
             } }
         #[inline] fn write_parsed_params<S: ByteSink + ?Sized>(params: &Params<'_>, out: &mut S) -> Result<(), SfvError> {
             if params.is_empty() { return Ok(()); }
@@ -439,10 +439,10 @@ pub mod sfv {
         #[doc = "Transactionally serializes an RFC 9651 List of items and/or inner lists into `out`."] pub fn encode_list_members<S: ByteSink + ?Sized>(members: &[MemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> { write_comma_items(members, out, |&m, s| write_member_entry(m, s)) }
         #[doc = "Transactionally serializes an RFC 9651 Dictionary of `(key, bare, params)` entries into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins)."] pub fn encode_dict<S: ByteSink + ?Sized>(entries: &[DictEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
             if out.is_unbounded() && !entries.is_empty() { out.reserve(entries.len() * 12); }
-            write_atomic(out, |s| write_dedup_iter(entries.iter().map(|&(k, bare, params)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, MemberEntry::Item(bare, params))) }), MemberEntry::Item(BareItem::Boolean(true), &[]), write_dict_kv, s)) }
+            write_atomic(out, |s| write_dedup_iter(entries.iter().enumerate().map(|(i, &(k, _, _))| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, i)) }), 0usize, |idx, k, i, o| write_dict_kv(idx, k, MemberEntry::Item(entries[i].1, entries[i].2), o), s)) }
         #[doc = "Transactionally serializes an RFC 9651 Dictionary supporting both items and inner lists into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins)."] pub fn encode_dict_members<S: ByteSink + ?Sized>(entries: &[DictMemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
             if out.is_unbounded() && !entries.is_empty() { out.reserve(entries.len() * 12); }
-            write_atomic(out, |s| write_dedup_iter(entries.iter().map(|&(k, m)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, m)) }), MemberEntry::Item(BareItem::Boolean(true), &[]), write_dict_kv, s)) }
+            write_atomic(out, |s| write_dedup_iter(entries.iter().enumerate().map(|(i, &(k, _))| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, i)) }), 0usize, |idx, k, i, o| write_dict_kv(idx, k, entries[i].1, o), s)) }
     }
 }
 compact_items! {
