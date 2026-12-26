@@ -637,12 +637,27 @@ mod sfv_escape {
             assert_eq!((write_http1_request(m, Some(a), Some(p), None, &reg, &hbuf, &mut tsink), tsink.as_slice().is_empty()), (Err(BinaryHttpError::BufferTooSmall), true));
         }
         #[test] fn content_disposition_raw_and_ext_reject_percent_decoded_ctls() {
-            use marbhttp_header_secure::content_disposition::{_parse_disposition_raw, _parse_ext_value, parse_content_disposition, DispositionError};
+            use marbhttp_header_secure::content_disposition::{_parse_disposition_raw, _parse_disposition_raw_strict, _parse_ext_value, parse_content_disposition, DispositionError};
             for bad_ext in [b"UTF-8''a%00b.txt".as_slice(), b"UTF-8''a%0Db.txt", b"UTF-8''a%0db.txt", b"UTF-8''a%0Ab.txt", b"UTF-8''a%0ab.txt", b"UTF-8''a%01b.txt", b"UTF-8''a%1Fb.txt", b"UTF-8''a%7Fb.txt"] {
                 assert_eq!(_parse_ext_value(bad_ext), Err(DispositionError::ControlChar));
                 let mut hdr = Vec::from(b"attachment; filename*=".as_slice()); hdr.extend_from_slice(bad_ext);
-                assert_eq!((_parse_disposition_raw(&hdr), parse_content_disposition(&hdr)), (Err(DispositionError::ControlChar), Err(DispositionError::ControlChar)));
+                assert_eq!((_parse_disposition_raw(&hdr), _parse_disposition_raw_strict(&hdr), parse_content_disposition(&hdr)), (Err(DispositionError::ControlChar), Err(DispositionError::ControlChar), Err(DispositionError::ControlChar)));
             }
+            for tab_hdr in [
+                b"form-data; name=\"a\tb\"".as_slice(),
+                b"form-data; name=\"a\\\tb\"",
+                b"form-data; name=\"k\"; filename=\"a\tb\"",
+                b"form-data; name=\"k\"; filename=\"a\\\tb\"",
+                b"form-data; name=\"k\"; filename*=UTF-8''a%09b.txt",
+            ] {
+                assert!(_parse_disposition_raw(tab_hdr).is_ok(), "non-strict should accept RFC 9110 HTAB: {tab_hdr:?}");
+                assert!(parse_content_disposition(tab_hdr).is_ok(), "ContentDisposition::parse should accept RFC 9110 HTAB: {tab_hdr:?}");
+                assert_eq!(_parse_disposition_raw_strict(tab_hdr), Err(DispositionError::ControlChar), "strict must reject HTAB: {tab_hdr:?}");
+            }
+            let ows_and_unknown = b"form-data;\t name\t=\t\"field\"\t;\tunknown=\"ok\tval\";\tfilename*=UTF-8''hello%20world.txt\t;\tfilename=\"a.txt\"";
+            let expected = (b"form-data".as_slice(), Some(b"field".as_slice()), Some(b"a.txt".as_slice()), true, Some(b"UTF-8''hello%20world.txt".as_slice()));
+            assert_eq!(_parse_disposition_raw(ows_and_unknown), Ok(expected));
+            assert_eq!(_parse_disposition_raw_strict(ows_and_unknown), Ok(expected));
         }
         #[test] fn sfv_keyed_hash_linear_scaling_on_fnv1a_collisions() {
             use marbhttp_header_secure::sfv::ParamEntry;

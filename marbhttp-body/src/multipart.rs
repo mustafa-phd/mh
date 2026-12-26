@@ -16,7 +16,7 @@ use marbhttp_header_secure::{
     bail_if,
     binary_http::write_atomic,
     compact_items,
-    content_disposition::_parse_disposition_raw,
+    content_disposition::_parse_disposition_raw_strict,
     doc_struct_enum, trim_ows, value_control_free, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS,
 };
 
@@ -200,8 +200,6 @@ compact_items! {
         fn step_inner<'a>(&mut self, buf: &'a [u8], rules: Option<&MultipartFieldRules<'_>>) -> Result<MS<'a>, ME> { match self.state { DecState::Preamble => self.step_preamble(buf), DecState::Headers => self.step_headers(buf, rules), DecState::Body => self.step_body(buf), DecState::AfterNextDelim => { self.begin_part()?; Ok(MS::PartStart { consumed: 0 }) } DecState::CloseEol => self.step_close_eol(buf, 0), DecState::CloseCr => if buf.is_empty() { Ok(MS::Incomplete { consumed: 0 }) } else if buf[0] == b'\n' { (self.state, self.phase_bytes) = (DecState::Done, 0); Ok(MS::Done { consumed: 1 }) } else { Err(ME::MalformedDelimiter) }, DecState::Done => { let next = self.phase_bytes.saturating_add(buf.len()); bail_if!(next > self.config.config().max_epilogue_bytes, ME::EpilogueTooLarge); self.phase_bytes = next; Ok(MS::Done { consumed: buf.len() }) } DecState::Errored => Err(self.latched()) } }
     }
     #[doc = "Zero-copy parsed `Content-Disposition` header value (RFC 6266 / RFC 7578)."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct ContentDisposition<'a> { #[doc = "Disposition type token (e.g., `b\"form-data\"`, `b\"attachment\"`)."] pub disposition_type: &'a [u8], #[doc = "Optional `name` parameter value (unquoted slice)."] pub name: Option<&'a [u8]>, #[doc = "Optional `filename` parameter value (unquoted slice)."] pub filename: Option<&'a [u8]>, #[doc = "Optional raw RFC 5987 `filename*` parameter value (without percent-decoding)."] pub filename_ext: Option<&'a [u8]> }
-    #[inline(always)] fn has_ctl_byte(s: &[u8]) -> bool { s.iter().any(|&b| b < 0x20 || b == 0x7F) }
-    #[inline(always)] fn ext_has_pct_tab(raw: &[u8]) -> bool { raw.windows(3).any(|w| w == b"%09") }
     type ParsedParam<'a> = (&'a [u8], &'a [u8], bool, &'a [u8]);
     #[inline] fn next_param<'a>(rest: &'a [u8], err: ME) -> Result<ParsedParam<'a>, ME> {
         let next_after = |s: &'a [u8]| -> Result<&'a [u8], ME> { let r = trim_ows(s); bail_if!(r.is_empty(), err); Ok(r) };
@@ -301,8 +299,7 @@ compact_items! {
     }
     #[doc = "Parses a `Content-Disposition` header value with zero heap allocations and strict validation."]
     pub fn parse_content_disposition(value: &[u8]) -> Result<ContentDisposition<'_>, ME> {
-        let (disposition_type, name, filename, _, filename_ext) = _parse_disposition_raw(value).map_err(|_| ME::InvalidContentDisposition)?;
-        bail_if!(name.is_some_and(has_ctl_byte) || filename.is_some_and(has_ctl_byte) || filename_ext.is_some_and(ext_has_pct_tab), ME::InvalidContentDisposition);
+        let (disposition_type, name, filename, _, filename_ext) = _parse_disposition_raw_strict(value).map_err(|_| ME::InvalidContentDisposition)?;
         Ok(ContentDisposition { disposition_type, name, filename, filename_ext })
     }
     #[inline(always)] fn is_safe_quoted_param(s: &[u8]) -> bool { s.iter().all(|&b| is_safe_q(b) || b >= 0x80) }
@@ -344,19 +341,17 @@ compact_items! {
                     let mut p = 0usize; while p < fb.len() && is_attr_char(fb[p]) { p += 1; }
                     if p == fb.len() { return b.put(&[b"; filename=\"", fb, b"\"; filename*=UTF-8''", fb]); }
                     b.put(&[b"; filename=\"", &fb[..p]])?;
-                    let (mut ext, mut elen, mut ovf, mut i) = ([0u8; 192], 0usize, usize::MAX, p);
+                    let mut i = p;
                     while i < fb.len() {
-                        let c = fb[i];
+                        let s = i; while i < fb.len() && is_safe_q(fb[i]) { i += 1; }
+                        if i > s { b.push(&fb[s..i])?; }
+                        let Some(&c) = fb.get(i) else { break };
                         bail_if!(is_strict_ctl(c), ME::InvalidField);
-                        b.push(if is_safe_q(c) { &fb[i..i + 1] } else { b"_" })?;
-                        if ovf == usize::MAX {
-                            if is_attr_char(c) { if elen < ext.len() { ext[elen] = c; elen += 1; } else { ovf = i; } }
-                            else if elen + 3 <= ext.len() { (ext[elen], ext[elen + 1], ext[elen + 2]) = (b'%', HEX_UPPER[(c >> 4) as usize], HEX_UPPER[(c & 0xF) as usize]); elen += 3; }
-                            else { ovf = i; }
-                        } i += 1;
+                        b.push(b"_")?; i += 1;
                     }
-                    b.put(&[b"\"; filename*=UTF-8''", &fb[..p], &ext[..elen]])?;
-                    let mut j = ovf; while j < fb.len() {
+                    b.put(&[b"\"; filename*=UTF-8''", &fb[..p]])?;
+                    let mut j = p;
+                    while j < fb.len() {
                         let s = j; while j < fb.len() && is_attr_char(fb[j]) { j += 1; }
                         if j > s { b.push(&fb[s..j])?; }
                         let Some(&c) = fb.get(j) else { break };
