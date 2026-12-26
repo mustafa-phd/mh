@@ -21,14 +21,14 @@ use marbhttp_header_secure::HEX_LUT;
 pub(crate) use marbhttp_header_secure::TOKEN_MAP;
 pub use marbhttp_header_secure::{
     auth, browser_sec, canonical_reason, classify_known_header, content_disposition, cookie, cors, decode_combined, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head,
-    encode_http1_response_head_version, forwarded, host_valid, is_forbidden_trailer_name, parse_content_length, parse_hsts, sfv, te_chunked, value_control_free, websocket, ByteSink, CombinableTypedHeader,
+    encode_http1_response_head_version, forwarded, host_valid, is_forbidden_trailer_name, link, parse_content_length, parse_hsts, sfv, te_chunked, value_control_free, websocket, ByteSink, CombinableTypedHeader,
     ExtensiblePriority, HeaderIndex, HstsError, Http1EncodeError, IndexedHeaderValuesIter, IndexingMode, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink, StrictTransportSecurity, TypedHeader,
     TypedHeaderName, TypedInsertError,
 };
 #[cfg(feature = "alloc")]
 pub use marbhttp_header_secure::{
     encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version, sanitize_hop_by_hop, BoundedVecSink, Entry, Extensions, HeaderKey,
-    HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, RequestHead, ResponseHead, VacantEntry,
+    HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapStrValues, HeaderMapValues, OccupiedEntry, RequestHead, ResponseHead, VacantEntry,
 };
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwarding_header};
@@ -478,7 +478,7 @@ macro_rules! def_strict_msg {
                 #[doc = "Creates a new message backed by `headers`."] #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
                 #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> { $(self.$f = None;)* let ($s, mut sink) = (self, CompatSliceSink(dst));
                     DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None))) }
-                #[inline(always)] fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> { if $fb.len() <= simd::MAX_TOTAL {
+                #[inline(always)] fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> { if !$fc.has_leniency($is_resp) && $fb.len() <= simd::MAX_TOTAL {
                         let mut $fh = <$Head>::default(); match $disp::<RESTORE_ON_ERR>($fb, &mut $fh, out) { Ok((pos, $fa)) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
                             Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); } Err(_) => {} } } self.parse_core_slow($fb, $fc, out) }
                 #[inline(always)] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> { let o = core::mem::take(&mut self.headers); match self.parse_core::<true>(buf, cfg, simd::slice_as_uninit_mut(o)) {
@@ -721,6 +721,23 @@ pub mod range {
         #[doc = "Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`)."]
         HttpDate(&'a [u8]),
     }
+    impl<'a> IfRange<'a> {
+        #[doc = "Parses an RFC 9110 §13.1.5 `If-Range` header value."]
+        #[inline]
+        pub fn parse(input: &'a [u8]) -> Result<Self, RangeError> {
+            parse_if_range(input)
+        }
+        #[doc = "Encodes this `If-Range` value into `out` without allocation."]
+        #[inline]
+        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            let b = match *self {
+                Self::EntityTag(v) | Self::HttpDate(v) => v,
+            };
+            out.try_extend_from_slice(b)?;
+            Ok(b.len())
+        }
+    }
+    crate::impl_typed_header!(IfRange<'a>, RangeError, IfRange);
     pub(crate) use marbhttp_header_secure::_swar::{write_u64_slice as write_u64_dec, write_u64_uninit as write_u64_dec_uninit, DEC_PAIRS};
     #[inline(always)]
     pub(crate) fn write_u64_dec_sink<S: crate::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, crate::SinkOverflow> {
@@ -800,11 +817,74 @@ pub mod range {
         rest: &'a [u8],
         done: bool,
     }
+    #[inline(always)]
+    fn parse_one_fast(b: &[u8]) -> Option<(ByteRangeSpec, Option<usize>)> {
+        let (len, mut i) = (b.len(), 0usize);
+        if len == 0 {
+            return None;
+        }
+        macro_rules! scan_u {
+            ($v:ident) => {{
+                let (s, lim) = (i, len.min(i + 18));
+                while i < lim {
+                    let d = b[i].wrapping_sub(b'0');
+                    if d > 9 {
+                        break;
+                    }
+                    $v = $v * 10 + d as u64;
+                    i += 1;
+                }
+                if i == lim && i < len && b[i].is_ascii_digit() {
+                    return None;
+                }
+                i > s
+            }};
+        }
+        let (mut a, mut z) = (0u64, 0u64);
+        let spec = if b[0] == b'-' {
+            i = 1;
+            if !scan_u!(z) {
+                return None;
+            }
+            ByteRangeSpec::Suffix(z)
+        } else {
+            if !scan_u!(a) || i >= len || b[i] != b'-' {
+                return None;
+            }
+            i += 1;
+            if scan_u!(z) {
+                if a > z {
+                    return None;
+                }
+                ByteRangeSpec::FromTo(a, z)
+            } else {
+                ByteRangeSpec::From(a)
+            }
+        };
+        if i == len {
+            return Some((spec, None));
+        }
+        if b[i] != b',' {
+            return None;
+        }
+        i = skip_ows(b, i + 1);
+        Some((spec, Some(i)))
+    }
     impl Iterator for ByteRangeIter<'_> {
         type Item = Result<ByteRangeSpec, RangeError>;
         #[inline(always)]
         fn next(&mut self) -> Option<Self::Item> {
-            (!self.done).then(|| {
+            if self.done {
+                return None;
+            }
+            if let Some((spec, next)) = parse_one_fast(self.rest) {
+                match next {
+                    None => (self.done, self.rest) = (true, b""),
+                    Some(ni) => self.rest = &self.rest[ni..],
+                }
+                return Some(Ok(spec));
+            }
+            Some(
                 parse_one_at(self.rest, 0)
                     .map(|(spec, next)| {
                         match next {
@@ -813,8 +893,8 @@ pub mod range {
                         }
                         spec
                     })
-                    .inspect_err(|_| self.done = true)
-            })
+                    .inspect_err(|_| self.done = true),
+            )
         }
     }
     impl core::iter::FusedIterator for ByteRangeIter<'_> {}
@@ -929,16 +1009,16 @@ pub mod range {
     #[inline(always)]
     pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
         if input.len() >= 8 && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") {
-            if input.len() < 20 {
-                return match parse_byte_ranges_short(input, out) {
-                    Some(n) => Ok(n),
-                    None => parse_byte_ranges_slow(input, 0, 0, out),
+            #[cfg(target_arch = "x86_64")]
+            if input.len() >= 20 {
+                return match crate::simd::parse_byte_ranges_fast_x86(input, out) {
+                    Ok(n) => Ok(n),
+                    Err((at, cnt)) => parse_byte_ranges_slow(input, at, cnt, out),
                 };
             }
-            #[cfg(target_arch = "x86_64")]
-            return match crate::simd::parse_byte_ranges_fast_x86(input, out) {
-                Ok(n) => Ok(n),
-                Err((at, cnt)) => parse_byte_ranges_slow(input, at, cnt, out),
+            return match parse_byte_ranges_short(input, out) {
+                Some(n) => Ok(n),
+                None => parse_byte_ranges_slow(input, 0, 0, out),
             };
         }
         parse_byte_ranges_slow(input, 0, 0, out)
@@ -1370,17 +1450,18 @@ pub mod cond {
         #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `out` without allocation, returning `Err(SinkOverflow)` if `out` overflows or `self.tag` contains invalid `etagc` bytes."]
         #[inline]
         pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-            let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" };
-            let total = self.tag.len() + pfx.len() + 1;
-            if total <= 128 {
-                let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 128];
-                let n = self.format_into_uninit(&mut buf).ok_or(crate::SinkOverflow)?;
-                // SAFETY: `format_into_uninit` initialized `buf[..n]`.
-                out.try_extend_from_slice(unsafe { crate::simd::assume_init_slice(&buf, n) })?;
-                return Ok(n);
-            }
             if crate::simd::find_etag_stop(self.tag, 0).is_some() {
                 return Err(crate::SinkOverflow);
+            }
+            let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" };
+            let total = self.tag.len().checked_add(pfx.len() + 1).ok_or(crate::SinkOverflow)?;
+            if !out.claim_is_zero_fill()
+                && let Some(dst) = out.try_claim_slice(total)
+            {
+                dst[..pfx.len()].copy_from_slice(pfx);
+                dst[pfx.len()..pfx.len() + self.tag.len()].copy_from_slice(self.tag);
+                dst[total - 1] = b'"';
+                return Ok(total);
             }
             if out.is_unbounded() {
                 out.reserve(total);
@@ -1401,12 +1482,6 @@ pub mod cond {
     crate::impl_typed_header!(EntityTag<'a>, CondError, ETag);
     impl fmt::Display for EntityTag<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            if self.tag.len() <= 124 {
-                let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 128];
-                let n = self.format_into_uninit(&mut buf).ok_or(fmt::Error)?;
-                // SAFETY: `format_into_uninit` initialized `buf[..n]`.
-                return f.write_str(core::str::from_utf8(unsafe { crate::simd::assume_init_slice(&buf, n) }).map_err(|_| fmt::Error)?);
-            }
             if crate::simd::find_etag_stop(self.tag, 0).is_some() {
                 return Err(fmt::Error);
             }
@@ -1690,12 +1765,13 @@ pub mod cond {
                 #[doc = "Consuming builder setter for the corresponding `Cache-Control` flag directive."] #[inline(always)] pub const fn $with(mut self, value: bool) -> Self { if value { self.flags |= $bit; } else { self.flags &= !$bit; } self })*
                 #[doc = "Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present)."] #[inline] pub fn merge(&mut self, other: Self) { self.flags |= other.flags; (self.max_age, self.s_maxage, self.min_fresh, self.stale_while_revalidate, self.stale_if_error) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh), other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error)); self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) }; }
                 #[inline(always)] fn write_directives<E>(&self, mut push: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> { let mut first = true;
-                    let mut sep = |p: &mut dyn FnMut(&[u8]) -> Result<(), E>| -> Result<(), E> { if !first { p(b", ")?; } first = false; Ok(()) }; if self.flags != 0 {
+                    macro_rules! emit_sep { () => { if !first { push(b", ")?; } first = false; }; }
+                    if self.flags != 0 {
                         for (bit, name) in [(CC_PUBLIC, b"public".as_slice()), (CC_PRIVATE, b"private"), (CC_NO_CACHE, b"no-cache"), (CC_NO_STORE, b"no-store"), (CC_NO_TRANSFORM, b"no-transform"), (CC_ONLY_IF_CACHED, b"only-if-cached"), (CC_MUST_REVALIDATE, b"must-revalidate"), (CC_PROXY_REVALIDATE, b"proxy-revalidate"), (CC_IMMUTABLE, b"immutable"), (CC_MUST_UNDERSTAND, b"must-understand")] {
-                            if (self.flags & bit) != 0 { sep(&mut push)?; push(name)?; } } } let mut tmp = [0u8; 20];
-                    if let Some(v) = self.max_stale { sep(&mut push)?; push(b"max-stale=")?; if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) { push(&tmp[..n])?; } } else if self.has_max_stale() { sep(&mut push)?; push(b"max-stale")?; }
+                            if (self.flags & bit) != 0 { emit_sep!(); push(name)?; } } } let mut tmp = [0u8; 20];
+                    if let Some(v) = self.max_stale { emit_sep!(); push(b"max-stale=")?; if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) { push(&tmp[..n])?; } } else if self.has_max_stale() { emit_sep!(); push(b"max-stale")?; }
                     for (val, pfx) in [(self.max_age, b"max-age=".as_slice()), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] {
-                        if let Some(v) = val { sep(&mut push)?; push(pfx)?; if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) { push(&tmp[..n])?; } } } Ok(()) }
+                        if let Some(v) = val { emit_sep!(); push(pfx)?; if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) { push(&tmp[..n])?; } } } Ok(()) }
                 #[doc = "Encodes these `Cache-Control` directives into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> { let s = out.len(); if self.write_directives(|x| out.try_extend_from_slice(x)).is_err() { out.truncate(s); return Err(crate::SinkOverflow); } Ok(out.len() - s) }
                 #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { self.encode(&mut crate::SliceSink::new(dst)).ok() }
                 #[doc = "Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`)."] #[inline] pub fn freshness_lifetime(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>) -> Option<u64> {
@@ -1718,7 +1794,8 @@ pub mod cond {
     }
     impl fmt::Display for CacheControl {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            self.write_directives(|s| f.write_str(core::str::from_utf8(s).map_err(|_| fmt::Error)?))
+            // SAFETY: `write_directives` emits only static ASCII directive tokens, `", "`, and ASCII decimal digits.
+            self.write_directives(|s| f.write_str(unsafe { crate::simd::ascii_str_unchecked(s) }))
         }
     }
     #[cold]

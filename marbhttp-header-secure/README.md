@@ -79,7 +79,8 @@ its spans to it.)
   `Credentials`, `AuthScheme`, `AuthPayload`, `BasicCredentials`,
   `Challenge`, `ChallengeIter`, `AuthParam`, `AuthParamIter`, `AuthError`).
 - **`cors`**: Zero-copy, allocation-free RFC 6454 / Fetch `Origin` and
-  `Access-Control-*` CORS header parsers and `ByteSink` encoders
+  `Access-Control-*` CORS header parsers, policy evaluator (`CorsPolicy`,
+  `CorsDecision::apply_to_headers`), and `ByteSink` encoders
   (`parse_origin`, `parse_request_method`, `parse_request_headers`,
   `parse_allow_origin`, `parse_allow_credentials`, `parse_allow_methods`,
   `parse_allow_headers`, `parse_expose_headers`, `parse_max_age`,
@@ -94,13 +95,19 @@ its spans to it.)
   `parse_x_forwarded_host`, `parse_x_forwarded_proto`, `ViaIter`, `ViaHop`,
   `append_forwarded`, `append_x_forwarded_for`, `encode_x_forwarded_host`,
   `encode_x_forwarded_proto`, `append_via`, `ForwardedError`).
+- **`link`**: Zero-copy, allocation-free RFC 8288 `Link` header parser,
+  iterator, `rel` lookup, and `ByteSink` encoder (`Link`, `LinkValue`,
+  `LinkParam`, `LinkIter`, `LinkParamsIter`, `parse_link`, `encode_link_value`,
+  `LinkError`).
 - **`content_disposition`**: Zero-copy, allocation-free RFC 6266 / RFC 8187
   `Content-Disposition` parser, `filename*` extended-value decoder, and
   `ByteSink` encoder (`ContentDisposition`, `DispositionType`, `ExtValue`,
   `parse_content_disposition`, `DispositionError`).
 - **`cookie`**: Zero-copy, allocation-free RFC 6265 `Cookie` and `Set-Cookie`
-  header parsers and encoders (`CookieIter`, `SetCookie`, `SetCookie::parse`,
-  `SetCookie::parse_strict`, `SameSite`, `parse_set_cookie`, `CookieError`).
+  header parsers, fluent `const fn` builders (`SetCookie::with_*`,
+  `SetCookie::removal`), and encoders (`Cookie`, `CookieIter`, `encode_cookies`,
+  `SetCookie`, `SetCookie::parse`, `SetCookie::parse_strict`, `SameSite`,
+  `parse_set_cookie`, `CookieError`).
 - **`uri`**: Zero-copy, allocation-free RFC 9112 §3.2 request-target and
   RFC 3986 authority parser, query iterator, path normalizer, and
   percent-decoder (`parse_target`, `parse_target_bytes`,

@@ -1,9 +1,11 @@
 //! Zero-dependency, `no_std`-compatible [`TypedHeader`] bridge for [`crate::HeaderIndex`], `HeaderMap`, `RequestHead`, and `ResponseHead`.
 
 use crate::{
+    auth::{parse_authorization, AuthError, Credentials},
     content_disposition::{ContentDisposition, DispositionError},
-    cookie::{CookieError, SetCookie},
-    cors::{AccessControlAllowOrigin, CorsError, CorsMethods, Origin},
+    cookie::{Cookie, CookieError, SetCookie},
+    cors::{AccessControlAllowOrigin, CorsError, CorsHeaderList, CorsMethod, CorsMethods, CorsRequestHeaders, Origin},
+    forwarded::{ForwardedElement, ForwardedError, ViaHop},
     hsts::{HstsError, StrictTransportSecurity},
     priority::{sfv::SfvError, ExtensiblePriority},
     websocket::{SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, WebSocketError},
@@ -114,11 +116,18 @@ macro_rules! impl_typed_headers { ($($ty:ty => ($name:expr, $de:ty, $ee:ty, $dec
 impl_typed_headers! {
     StrictTransportSecurity => (TypedHeaderName::Known(KnownHeader::StrictTransportSecurity), HstsError, SinkOverflow, Self::parse, Self::encode);
     ExtensiblePriority => (TypedHeaderName::Custom(b"priority"), SfvError, SinkOverflow, |v| Self::parse(v).ok_or(SfvError::InvalidSyntax), |s: &Self, o| Self::encode(*s, o));
+    Credentials<'a> => (TypedHeaderName::Known(KnownHeader::Authorization), AuthError, AuthError, parse_authorization, Self::encode);
+    Cookie<'a> => (TypedHeaderName::Known(KnownHeader::Cookie), CookieError, CookieError, Self::parse, Self::encode);
     SetCookie<'a> => (TypedHeaderName::Known(KnownHeader::SetCookie), CookieError, CookieError, Self::parse, Self::encode);
     ContentDisposition<'a> => (TypedHeaderName::Known(KnownHeader::ContentDisposition), DispositionError, DispositionError, Self::parse, Self::encode);
     Origin<'a> => (TypedHeaderName::Known(KnownHeader::Origin), CorsError, CorsError, crate::cors::parse_origin, Self::encode);
     AccessControlAllowOrigin<'a> => (TypedHeaderName::Known(KnownHeader::AccessControlAllowOrigin), CorsError, CorsError, crate::cors::parse_allow_origin, Self::encode);
+    CorsMethod<'a> => (TypedHeaderName::Known(KnownHeader::AccessControlRequestMethod), CorsError, CorsError, crate::cors::parse_request_method, Self::encode);
     CorsMethods<'a> => (TypedHeaderName::Known(KnownHeader::AccessControlAllowMethods), CorsError, CorsError, crate::cors::parse_allow_methods, Self::encode);
+    CorsRequestHeaders<'a> => (TypedHeaderName::Known(KnownHeader::AccessControlRequestHeaders), CorsError, CorsError, crate::cors::parse_request_headers, Self::encode);
+    CorsHeaderList<'a> => (TypedHeaderName::Known(KnownHeader::AccessControlAllowHeaders), CorsError, CorsError, crate::cors::parse_allow_headers, Self::encode);
+    ForwardedElement<'a> => (TypedHeaderName::Known(KnownHeader::Forwarded), ForwardedError, ForwardedError, Self::parse, Self::encode);
+    ViaHop<'a> => (TypedHeaderName::Known(KnownHeader::Via), ForwardedError, ForwardedError, Self::parse, Self::encode);
     Upgrade<'a> => (TypedHeaderName::Known(KnownHeader::Upgrade), WebSocketError, SinkOverflow, Self::parse, Self::encode);
     SecWebSocketKey => (TypedHeaderName::Known(KnownHeader::SecWebSocketKey), WebSocketError, SinkOverflow, Self::parse, Self::encode);
     SecWebSocketAccept => (TypedHeaderName::Known(KnownHeader::SecWebSocketAccept), WebSocketError, SinkOverflow, Self::parse, Self::encode);

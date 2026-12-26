@@ -54,6 +54,7 @@ mod http1_encode;
 #[doc(hidden)]
 pub mod huffman;
 mod known_header;
+pub mod link;
 mod priority;
 pub mod range;
 mod sink;
@@ -69,7 +70,9 @@ pub use extensions::Extensions;
 #[cfg(feature = "alloc")]
 pub use head::{sanitize_hop_by_hop, RequestHead, ResponseHead};
 #[cfg(feature = "alloc")]
-pub use header_map::{Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, VacantEntry};
+pub use header_map::{
+    Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapStrValues, HeaderMapValues, OccupiedEntry, VacantEntry,
+};
 pub use hsts::{parse_hsts, HstsError, StrictTransportSecurity};
 pub(crate) use http1_encode::http1_status_prefix;
 pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head, encode_http1_response_head_version, Http1EncodeError};

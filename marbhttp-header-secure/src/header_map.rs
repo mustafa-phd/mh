@@ -696,10 +696,25 @@ impl HeaderMap {
         let head = self.head_for(key);
         (head != SLOT_NONE).then(|| self.entries[head as usize].value.as_slice(&self.buf))
     }
+    #[doc = "Returns the first value associated with `key` decoded as UTF-8, or `None` if `key` is absent."]
+    #[inline]
+    pub fn get_str<K: HeaderKey>(&self, key: K) -> Option<Result<&str, core::str::Utf8Error>> {
+        self.get(key).map(core::str::from_utf8)
+    }
     #[doc = "Returns an iterator over all values associated with `key` in insertion order."]
     #[inline]
     pub fn get_all<K: HeaderKey>(&self, key: K) -> HeaderMapValues<'_> {
         HeaderMapValues { map: self, cur: self.head_for(key) }
+    }
+    #[doc = "Returns an iterator over all values associated with `key` decoded as UTF-8 in insertion order."]
+    #[inline]
+    pub fn get_all_str<K: HeaderKey>(&self, key: K) -> HeaderMapStrValues<'_> {
+        HeaderMapStrValues(self.get_all(key))
+    }
+    #[doc = "Returns the number of distinct header names (ASCII case-insensitively) currently stored in this map in O(1) time."]
+    #[inline(always)]
+    pub const fn keys_len(&self) -> usize {
+        (self.known_mask[0].count_ones() + self.known_mask[1].count_ones()) as usize + self.custom_table.len
     }
     #[doc = "Returns an iterator over all `(name, value)` pairs in insertion order, preserving original name casing."]
     #[inline]
@@ -1480,6 +1495,54 @@ impl<'a> Iterator for HeaderMapValues<'a> {
     }
 }
 impl core::iter::FusedIterator for HeaderMapValues<'_> {}
+#[doc = "Iterator over all UTF-8 decoded values associated with a header key in a [`HeaderMap`]."]
+#[derive(Clone, Debug)]
+pub struct HeaderMapStrValues<'a>(HeaderMapValues<'a>);
+impl<'a> Iterator for HeaderMapStrValues<'a> {
+    type Item = Result<&'a str, core::str::Utf8Error>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(core::str::from_utf8)
+    }
+}
+impl core::iter::FusedIterator for HeaderMapStrValues<'_> {}
+impl PartialEq for HeaderMap {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len || self.keys_len() != other.keys_len() || self.known_mask != other.known_mask {
+            return false;
+        }
+        for (word_idx, &word) in self.known_mask.iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let ki = (word_idx << 6) + bit;
+                let a = HeaderMapValues { map: self, cur: self.known.as_ref().map_or(SLOT_NONE, |k| k[ki].0) };
+                let b = HeaderMapValues { map: other, cur: other.known.as_ref().map_or(SLOT_NONE, |k| k[ki].0) };
+                if !a.eq(b) {
+                    return false;
+                }
+            }
+        }
+        if self.custom_table.len != 0 {
+            for &ch in &self.custom_chains {
+                if ch.0 != SLOT_NONE {
+                    let name = self.entries[ch.0 as usize].name.as_slice(&self.buf);
+                    let Some(oslot) = other.find_custom_slot(name) else {
+                        return false;
+                    };
+                    let a = HeaderMapValues { map: self, cur: ch.0 };
+                    let b = HeaderMapValues { map: other, cur: other.custom_chains[oslot].0 };
+                    if !a.eq(b) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+impl Eq for HeaderMap {}
 impl<'a> Iterator for HeaderMapKeys<'a> {
     type Item = &'a [u8];
     #[inline]

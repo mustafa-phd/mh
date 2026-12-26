@@ -25,6 +25,11 @@ doc_enum! { /// Parsed `SameSite` attribute value from a `Set-Cookie` response h
 #[doc = "Zero-copy iterator over RFC 6265 §4.2.1 `Cookie` request header `(name, value)` pairs."]
 #[derive(Clone, Debug)]
 pub struct CookieIter<'a>(StreamCursor<'a>);
+#[doc = "Validated zero-copy RFC 6265 §4.2.1 `Cookie` request header value."]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cookie<'a> {
+    raw: &'a [u8],
+}
 #[doc = "Zero-copy parsed RFC 6265 §4.1.1 `Set-Cookie` response header."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetCookie<'a> {
@@ -135,6 +140,73 @@ impl core::iter::FusedIterator for CookieIter<'_> {}
 pub const fn parse_cookies(header: &[u8]) -> CookieIter<'_> {
     CookieIter::new(header)
 }
+impl<'a> Cookie<'a> {
+    #[doc = "Parses and validates an RFC 6265 §4.2.1 `Cookie` request header value."]
+    #[inline]
+    pub fn parse(input: &'a [u8]) -> Result<Self, CookieError> {
+        let s = trim_ows(input);
+        ensure!(!s.is_empty(), CookieError::EmptyName);
+        let mut count = 0usize;
+        for res in parse_cookies(s) {
+            res?;
+            count += 1;
+        }
+        ensure!(count > 0, CookieError::EmptyName);
+        Ok(Self { raw: s })
+    }
+    #[doc = "Returns a zero-copy iterator over all validated `(name, value)` cookie pairs."]
+    #[inline(always)]
+    pub const fn iter(&self) -> CookieIter<'a> {
+        CookieIter::new(self.raw)
+    }
+    #[doc = "Looks up the first cookie value matching `name` (case-sensitive per RFC 6265)."]
+    #[inline]
+    pub fn get(&self, name: &[u8]) -> Option<&'a [u8]> {
+        for res in self.iter() {
+            if let Ok((k, v)) = res
+                && k == name
+            {
+                return Some(v);
+            }
+        }
+        None
+    }
+    #[doc = "Returns the underlying validated raw `Cookie` header slice."]
+    #[inline(always)]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.raw
+    }
+    #[doc = "Transactionally encodes this `Cookie` header value into `out`."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CookieError> {
+        write_atomic(out, |s| {
+            s.try_extend_from_slice(self.raw)?;
+            Ok(())
+        })
+    }
+}
+#[doc = "Transactionally validates and encodes `(name, value)` pairs as an RFC 6265 §4.2.1 `Cookie` request header (`a=1; b=2`)."]
+#[inline]
+pub fn encode_cookies<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, CookieError> {
+    ensure!(!pairs.is_empty(), CookieError::EmptyName);
+    if out.is_unbounded() {
+        out.reserve(pairs.iter().map(|(k, v)| k.len() + v.len() + 3).sum());
+    }
+    write_atomic(out, |s| {
+        for (idx, &(name, value)) in pairs.iter().enumerate() {
+            ensure!(!name.is_empty(), CookieError::EmptyName);
+            ensure!(tchar_name_valid(name), CookieError::InvalidName);
+            ensure!(is_valid_cookie_value(value), CookieError::InvalidValue);
+            if idx > 0 {
+                s.try_extend_from_slice(b"; ")?;
+            }
+            s.try_extend_from_slice(name)?;
+            s.try_push(b'=')?;
+            s.try_extend_from_slice(value)?;
+        }
+        Ok(())
+    })
+}
 #[inline(always)]
 fn is_valid_av(val: &[u8]) -> bool {
     !val.is_empty() && is_all_vchar_sp(val)
@@ -191,6 +263,59 @@ impl<'a> SetCookie<'a> {
     #[inline]
     pub const fn new(name: &'a [u8], value: &'a [u8]) -> Self {
         Self { name, value, expires: None, max_age: None, domain: None, path: None, secure: false, http_only: false, same_site: None, partitioned: false }
+    }
+    #[doc = "Creates a cookie-removal [`SetCookie`] with empty value, `Max-Age=0`, and epoch `Expires` (`Thu, 01 Jan 1970 00:00:00 GMT`)."]
+    #[inline]
+    pub const fn removal(name: &'a [u8]) -> Self {
+        Self::new(name, b"").with_max_age(0).with_expires(b"Thu, 01 Jan 1970 00:00:00 GMT")
+    }
+    #[doc = "Sets the `Expires` attribute."]
+    #[inline(always)]
+    pub const fn with_expires(mut self, expires: &'a [u8]) -> Self {
+        self.expires = Some(expires);
+        self
+    }
+    #[doc = "Sets the `Max-Age` attribute in seconds."]
+    #[inline(always)]
+    pub const fn with_max_age(mut self, max_age: i64) -> Self {
+        self.max_age = Some(max_age);
+        self
+    }
+    #[doc = "Sets the `Domain` attribute."]
+    #[inline(always)]
+    pub const fn with_domain(mut self, domain: &'a [u8]) -> Self {
+        self.domain = Some(domain);
+        self
+    }
+    #[doc = "Sets the `Path` attribute."]
+    #[inline(always)]
+    pub const fn with_path(mut self, path: &'a [u8]) -> Self {
+        self.path = Some(path);
+        self
+    }
+    #[doc = "Sets the `Secure` attribute."]
+    #[inline(always)]
+    pub const fn with_secure(mut self, secure: bool) -> Self {
+        self.secure = secure;
+        self
+    }
+    #[doc = "Sets the `HttpOnly` attribute."]
+    #[inline(always)]
+    pub const fn with_http_only(mut self, http_only: bool) -> Self {
+        self.http_only = http_only;
+        self
+    }
+    #[doc = "Sets the `SameSite` attribute."]
+    #[inline(always)]
+    pub const fn with_same_site(mut self, same_site: SameSite) -> Self {
+        self.same_site = Some(same_site);
+        self
+    }
+    #[doc = "Sets the `Partitioned` (CHIPS) attribute."]
+    #[inline(always)]
+    pub const fn with_partitioned(mut self, partitioned: bool) -> Self {
+        self.partitioned = partitioned;
+        self
     }
     #[doc = "Validates RFC 6265bis and CHIPS security invariants (`__Secure-`, `__Host-`, `SameSite=None`, and `Partitioned`)."]
     #[inline]

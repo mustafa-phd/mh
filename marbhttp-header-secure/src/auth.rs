@@ -990,6 +990,18 @@ pub fn encode_challenge_params<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, par
         Ok(())
     })
 }
+impl Credentials<'_> {
+    #[doc = "Transactionally serializes these parsed [`Credentials`] into `out`."]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
+        let (scheme, payload) = match *self {
+            Self::Basic(tok) => (AuthScheme::Basic, AuthPayload::Token68(tok)),
+            Self::Bearer(tok) => (AuthScheme::Bearer, AuthPayload::Token68(tok)),
+            Self::Digest(iter) => (AuthScheme::Digest, AuthPayload::Params(iter)),
+            Self::Other { scheme, payload } => (AuthScheme::Other(scheme), payload),
+        };
+        Challenge { scheme, payload }.encode(out)
+    }
+}
 impl Challenge<'_> {
     #[doc = "Transactionally serializes this parsed [`Challenge`] into `out` without double-escaping quoted parameter values."]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {

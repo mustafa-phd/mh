@@ -1333,3 +1333,119 @@ mod perf_cliffs {
         }
     }
 }
+
+mod wave_46a_header_tests {
+    use marbhttp_header::cond::{CacheControl, EntityTag};
+    use marbhttp_header::media::{Accept, AcceptLanguage, ContentEncoding, MediaType};
+    use marbhttp_header::range::{parse_byte_ranges_into, parse_range_header, ByteRangeSpec};
+    use marbhttp_header::span::{parse_request_with_config, Request, SpanConfig};
+    use marbhttp_header::uri::parse_target_bytes;
+    use marbhttp_header::{parse_headers, ParserConfig, SliceSink, Status, EMPTY_HEADER};
+
+    #[test]
+    fn accept_sizes_chunked_negotiation_and_codec_format_parity() {
+        // Shrunk Accept and AcceptLanguage stack sizes
+        assert!(core::mem::size_of::<Accept<'_>>() <= 128);
+        assert!(core::mem::size_of::<AcceptLanguage<'_>>() <= 80);
+
+        // >8 ranges still parse & negotiate cleanly via fallback scan
+        let many_accept = Accept::parse(b"a/1;q=0.1, a/2;q=0.2, a/3;q=0.3, a/4;q=0.4, a/5;q=0.5, a/6;q=0.6, a/7;q=0.7, a/8;q=0.8, a/9;q=0.9, application/json;q=1.0").unwrap();
+        assert_eq!(many_accept.iter().count(), 10);
+        let offered: Vec<&[u8]> = (0..40).map(|i| if i == 37 { b"application/json".as_slice() } else { b"text/plain".as_slice() }).collect();
+        // >32 offered exercises negotiate_core_chunked
+        assert_eq!(many_accept.negotiate(&offered), Some(b"application/json".as_slice()));
+
+        let many_lang = AcceptLanguage::parse(b"aa;q=0.1, bb;q=0.2, cc;q=0.3, dd;q=0.4, ee;q=0.5, ff;q=0.6, gg;q=0.7, hh;q=0.8, en-US;q=0.95").unwrap();
+        assert_eq!(many_lang.iter().count(), 9);
+        assert_eq!(many_lang.negotiate(&[b"fr", b"en-US", b"de"]), Some(b"en-US".as_slice()));
+
+        // Direct encoding / Display parity for MediaType, EntityTag, CacheControl, ContentEncoding
+        let mut buf = [0u8; 128];
+        let mut sink = SliceSink::new(&mut buf);
+        MediaType::APPLICATION_JSON.encode(&mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b"application/json");
+        assert_eq!(MediaType::APPLICATION_JSON.to_string(), "application/json");
+
+        let etag = EntityTag::parse(br#"W/"v42-etag""#).unwrap();
+        let mut esink = SliceSink::new(&mut buf);
+        etag.encode(&mut esink).unwrap();
+        assert_eq!(esink.as_slice(), br#"W/"v42-etag""#);
+        assert_eq!(etag.to_string(), r#"W/"v42-etag""#);
+
+        let cc = CacheControl::parse(b"public, max-age=300, stale-while-revalidate=60").unwrap();
+        let mut csink = SliceSink::new(&mut buf);
+        cc.encode(&mut csink).unwrap();
+        assert_eq!(csink.as_slice(), b"public, max-age=300, stale-while-revalidate=60");
+        assert_eq!(cc.to_string(), "public, max-age=300, stale-while-revalidate=60");
+
+        let ce = ContentEncoding::parse(b"gzip, br").unwrap();
+        let mut cesink = SliceSink::new(&mut buf);
+        ce.encode(&mut cesink).unwrap();
+        assert_eq!(cesink.as_slice(), b"gzip, br");
+        assert_eq!(ce.to_string(), "gzip, br");
+    }
+
+    #[test]
+    fn lenient_single_pass_compat_error_non_clobber_and_uri_percent_prefix() {
+        // Lenient SpanConfig & ParserConfig
+        let raw_space = b"GET  /hello  HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut sreq = Request::default();
+        let scfg = SpanConfig::new().with_allow_multiple_spaces_in_request_line_delimiters(true);
+        assert_eq!(parse_request_with_config(raw_space, &mut sreq, &scfg), Ok(raw_space.len()));
+        assert_eq!(sreq.path.as_slice(raw_space), b"/hello");
+
+        let mut hdrs = [EMPTY_HEADER; 8];
+        let mut creq = marbhttp_header::Request::new(&mut hdrs);
+        let pcfg = ParserConfig::default().with_allow_multiple_spaces_in_request_line_delimiters(true);
+        assert_eq!(pcfg.parse_request(&mut creq, raw_space), Ok(Status::Complete(raw_space.len())));
+        assert_eq!(creq.path, Some("/hello"));
+
+        // Compat parse_headers error does not clobber untouched tail slots
+        let sentinel = marbhttp_header::Header { name: "SENTINEL", value: b"KEEP" };
+        let mut ch = [sentinel; 8];
+        let bad = b"Host: example.com\r\nX-Good: ok\r\nBad Name: oops\r\n\r\n";
+        assert!(parse_headers(bad, &mut ch).is_err());
+        assert_eq!((ch[7].name, ch[7].value), ("SENTINEL", b"KEEP".as_slice()));
+
+        // Percent-encoded origin URIs across 8..=64B (both with '?' before and after '%20')
+        for raw in [
+            b"/a%20b?x=1".as_slice(),
+            b"/hello?q=a%20b",
+            b"/0123456789abcdef/path%2Fseg?k=v",
+            b"/0123456789abcdef?k=val%20encoded",
+            b"/0123456789abcdef/0123456789abcdef/seg%201?q=2",
+            b"/0123456789abcdef/0123456789abcdef?q=val%2012345",
+        ] {
+            let t = parse_target_bytes(raw).expect("valid percent-encoded origin URI");
+            assert!(t.path_and_query.unwrap().query.is_some());
+        }
+
+        // ByteRangeIter fast path parity with parse_byte_ranges_into
+        let hdr = b"bytes=0-10, 20-30, -50, 100-";
+        let iter_res: Vec<_> = parse_range_header(hdr).unwrap().collect::<Result<_, _>>().unwrap();
+        let mut arr = [ByteRangeSpec::From(0); 8];
+        let n = parse_byte_ranges_into(hdr, &mut arr).unwrap();
+        assert_eq!(iter_res, arr[..n]);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn if_range_typed_header_and_link_reexport() {
+        use marbhttp_header::range::IfRange;
+        use marbhttp_header::{HeaderMap, HeaderMapStrValues, KnownHeader};
+
+        let mut map = HeaderMap::new();
+        let ir_etag = IfRange::parse(br#""abc123""#).unwrap();
+        map.typed_insert(&ir_etag).unwrap();
+        assert_eq!(map.typed_get::<IfRange<'_>>().unwrap().unwrap(), ir_etag);
+
+        let ir_date = IfRange::parse(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
+        map.typed_insert(&ir_date).unwrap();
+        assert_eq!(map.typed_get::<IfRange<'_>>().unwrap().unwrap(), ir_date);
+
+        let link = marbhttp_header::link::parse_link(b"</p2>; rel=next").unwrap();
+        map.typed_insert(&link).unwrap();
+        let vals: HeaderMapStrValues<'_> = map.get_all_str(KnownHeader::Link);
+        assert_eq!(vals.collect::<Vec<_>>(), vec![Ok("</p2>; rel=next")]);
+    }
+}
