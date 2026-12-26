@@ -5,7 +5,7 @@ compact_items! {
     use marbhttp_header_secure::{binary_http::{copy_short_inline, encode_string_prefixed, eq_bytes_swar, fast_hash_pair, fast_hash_slice, is_sensitive_header, IntMap}, huffman as shared_huff, ByteSink, SliceSink};
     use crate::{error::H3Error, frame::{H3FrameHeader, H3FrameType}, qpack::{drain_decoder_stream, encode_encoder_instruction, encode_encoder_instruction_into, encode_prefixed_int_into, encode_required_insert_count, static_lookup, IndexingMode, QpackDecoderInstruction, QpackDynamicTable, QpackEncoderInstruction, QPACK_ENTRY_OVERHEAD, QPACK_STATIC_TABLE}};
     const DEFAULT_MAX_TRACKED_SECTIONS: usize = 256; const MAX_TRACKED_SECTIONS_PER_STREAM: usize = 4; const INLINE_SECTION_REFS: usize = 8; const WARM_MAX_HEADERS: usize = 64;
-    const LIT_CACHE_SLOTS: usize = 32; const LIT_CACHE_NAME_MAX: usize = 20; const LIT_CACHE_VAL_MAX: usize = 40; const LIT_CACHE_WIRE_MAX: usize = 64;
+    const LIT_CACHE_SLOTS: usize = 16; const LIT_CACHE_NAME_MAX: usize = 20; const LIT_CACHE_VAL_MAX: usize = 40; const LIT_CACHE_WIRE_MAX: usize = 64;
     const LIT_SAFE_REG_BIT: u32 = 1u32 << 31; const LIT_SAFE_TRL_BIT: u32 = 1u32 << 30;
     const ENC_SEC_SLOTS: usize = 2; const ENC_SEC_HDR_MAX: usize = 12; const ENC_SEC_WIRE_MAX: usize = 256; const SEC_KV_USABLE: usize = 512; const SEC_KV_BYTES: usize = SEC_KV_USABLE; const STAGE_BUF_LEN: usize = 512; const STAGE_FLUSH_LIM: usize = 448;
     const PREFIX_RESERVE: usize = 24;
@@ -31,13 +31,13 @@ compact_items! {
         #[inline(always)] fn truncate(&mut self, len: usize) { self.0.truncate(len) }
         #[inline(always)] fn reserve(&mut self, additional: usize) { self.0.reserve(additional) }
     }
-    struct StageBuf { stack: [u8; STAGE_BUF_LEN], pos: usize, spilled: Vec<u8> }
-    impl StageBuf {
-        #[inline(always)] fn new(reserve: usize) -> Self { Self { stack: [0u8; STAGE_BUF_LEN], pos: reserve, spilled: Vec::new() } }
+    struct StageBuf<const N: usize = 256> { stack: [u8; N], pos: usize, spilled: Vec<u8> }
+    impl<const N: usize> StageBuf<N> {
+        #[inline(always)] fn new(reserve: usize) -> Self { Self { stack: [0u8; N], pos: reserve, spilled: Vec::new() } }
         #[cold] #[inline(never)] fn spill(&mut self, extra: usize) { self.spilled.reserve(self.pos + extra); self.spilled.extend_from_slice(&self.stack[..self.pos]); }
         #[inline(always)] fn payload_from(&self, start: usize) -> &[u8] { if self.spilled.is_empty() { &self.stack[start..self.pos] } else { &self.spilled[start..] } }
     }
-    impl ByteSink for StageBuf {
+    impl<const N: usize> ByteSink for StageBuf<N> {
         #[inline(always)] fn len(&self) -> usize { if self.spilled.is_empty() { self.pos } else { self.spilled.len() } }
         #[inline(always)] fn try_push(&mut self, b: u8) -> Result<(), marbhttp_header_secure::SinkOverflow> { if self.spilled.is_empty() && self.pos < self.stack.len() { self.stack[self.pos] = b; self.pos += 1; } else { if self.spilled.is_empty() { self.spill(64); } self.spilled.push(b); } Ok(()) }
         #[inline(always)] fn try_extend_from_slice(&mut self, s: &[u8]) -> Result<(), marbhttp_header_secure::SinkOverflow> { if self.spilled.is_empty() && self.pos + s.len() <= self.stack.len() { self.stack[self.pos..self.pos + s.len()].copy_from_slice(s); self.pos += s.len(); } else { if self.spilled.is_empty() { self.spill(s.len()); } self.spilled.extend_from_slice(s); } Ok(()) }
@@ -83,7 +83,7 @@ compact_items! {
     }
     #[inline(always)] fn lit_slot_idx(tag_len: u32, name: &[u8], value: &[u8]) -> usize {
         let h = tag_len ^ ((name[0] as u32) << 12) ^ ((name[name.len() >> 1] as u32) << 16) ^ ((name[name.len() - 1] as u32) << 20) ^ ((value[0] as u32) << 24) ^ ((value[value.len() >> 1] as u32) << 5);
-        (h.wrapping_mul(0x9e37_79b1) >> 27) as usize
+        (h.wrapping_mul(0x9e37_79b1) >> 28) as usize
     }
     enum LitProbe<'a> { Hit(&'a LitSlot), Miss(Option<(u32, usize)>) }
     #[inline(always)] fn probe_lit_slot<'a>(slots: &'a [LitSlot; LIT_CACHE_SLOTS], name: &[u8], value: &[u8], raw_mode: IndexingMode, use_huff: bool) -> LitProbe<'a> {
@@ -113,13 +113,13 @@ compact_items! {
     #[inline(always)] fn prepend_headers_prefix(buf: &mut [u8], payload_start: usize, len: usize) -> usize { if len <= 63 { (buf[payload_start - 2], buf[payload_start - 1]) = (0x01, len as u8); payload_start - 2 } else { let b = ((len as u16) | 0x4000).to_be_bytes(); (buf[payload_start - 3], buf[payload_start - 2], buf[payload_start - 1]) = (0x01, b[0], b[1]); payload_start - 3 } }
     #[inline] fn write_framed_via_stack(hdr_buf: Option<&mut Vec<u8>>, push_meta: Option<(u64, usize)>, out: &mut dyn ByteSink, mut encode: impl FnMut(&mut dyn ByteSink) -> Result<usize, H3Error>) -> Result<usize, H3Error> {
         if let Some((push_id, max_payload)) = push_meta {
-            let mut stage = StageBuf::new(0);
             if let Some(hb) = hdr_buf { hb.clear(); encode(hb)?; bail_if!(crate::varint::varint_len(push_id).ok_or(H3Error::VarIntOverflow)?.saturating_add(hb.len()) > max_payload, H3Error::FrameTooLarge); return crate::frame::encode_h3_frame(&crate::frame::H3Frame::PushPromise { push_id, encoded_field_section: hb }, out); }
+            let mut stage = StageBuf::<256>::new(0);
             encode(&mut stage)?; let payload = stage.payload_from(0);
             bail_if!(crate::varint::varint_len(push_id).ok_or(H3Error::VarIntOverflow)?.saturating_add(payload.len()) > max_payload, H3Error::FrameTooLarge);
             return crate::frame::encode_h3_frame(&crate::frame::H3Frame::PushPromise { push_id, encoded_field_section: payload }, out);
         }
-        let mut stage = StageBuf::new(3);
+        let mut stage = StageBuf::<256>::new(3);
         let n = encode(&mut stage)?;
         if stage.spilled.is_empty() && n <= 16_383 {
             let start = prepend_headers_prefix(&mut stage.stack, 3, n);
@@ -227,8 +227,7 @@ impl QpackEncoder {
             let mut spilled = Vec::<u8>::new();
             let mut sec_refs: Option<SectionRef> = None;
             let mut push_ref = |abs: u64| { if stream_id.is_some() { sec_refs.get_or_insert_with(|| SectionRef::new(0)).push(abs); } };
-            if self.lit_cache.is_none() { let _ = self.alloc_lit_cache(); }
-            let Some(cache) = self.lit_cache.as_deref_mut() else { unreachable!() };
+            let cache = self.lit_cache.get_or_insert_with(|| Box::new(EncodeLitCache::new()));
             let (buf, mut pos) = (&mut cache.stage, PREFIX_RESERVE);
             for &p in plans {
                 let val = p & VAL_MASK;
@@ -472,7 +471,7 @@ impl QpackEncoder {
             const STATIC_BIT: u64 = 1u64 << 60; const VAL_MASK: u64 = (1u64 << 59) - 1;
             let (base, use_huff) = (self.dynamic.insert_count(), self.use_huffman);
             let (mut sim_size, mut sim_dropped, mut sim_ic) = (self.dynamic.size(), self.dynamic.dropped_count(), base);
-            let (mut body, mut enc_stage) = (StageBuf::new(PREFIX_RESERVE), StageBuf::new(0));
+            let (mut body, mut enc_stage) = (StageBuf::<256>::new(PREFIX_RESERVE), StageBuf::<128>::new(0));
             let (mut stack_muts, mut stack_muts_len, mut heap_muts) = ([DynMut::None; 16], 0usize, Vec::<DynMut<'a>>::new());
             let mut push_mut = |m: DynMut<'a>| { if stack_muts_len < 16 { stack_muts[stack_muts_len] = m; stack_muts_len += 1; } else { heap_muts.push(m); } };
             let mut sec_refs: Option<SectionRef> = None;

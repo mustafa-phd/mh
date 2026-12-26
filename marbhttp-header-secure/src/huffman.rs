@@ -1,4 +1,4 @@
-//! Shared RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman encoder and 13-bit 2-symbol decoder.
+//! Shared RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman encoder and 12-bit 2-symbol decoder.
 
 use crate::{bail_if, compact_items, doc_enum, impl_error_display, pub_consts, sink::write_atomic, ByteSink, SinkOverflow};
 #[cfg(feature = "alloc")]
@@ -53,9 +53,8 @@ compact_items! {
         }}; }
     impl_error_display!(HuffmanError { InvalidCode => "invalid Huffman code or padding", OutputTooLarge => "Huffman decoded output exceeded maximum length" });
     static HUFFMAN_ENC: [u64; 256] = { let (mut t, mut i) = ([0u64; 256], 0); while i < 256 { (t[i], i) = (((HUFFMAN_CODES[i] as u64) << 8) | (HUFFMAN_LENS[i] as u64), i + 1); } t };
-    const FAST_BITS: u32 = 13; const FAST_SINGLE_MAX_BITS: u32 = 12; const FAST_SIZE: usize = 1 << FAST_BITS; const FAST_MASK: usize = FAST_SIZE - 1; const FAST_SHIFT: u32 = 64 - FAST_BITS;
-    const CC_SHIFT: u32 = 12; const CC_NOT_LOWER_TCHAR: u32 = crate::CF_CC_NOT_LOWER_TCHAR as u32;
-    const CC_OWS: u32 = crate::CF_CC_OWS as u32; const CC_NOT_PCHAR: u32 = crate::CF_CC_NOT_PCHAR as u32; const CC_SLOW_ALL: u32 = CC_NOT_LOWER_TCHAR | CC_NOT_PCHAR;
+    const FAST_BITS: u32 = 12; const FAST_SINGLE_MAX_BITS: u32 = 11; const FAST_SIZE: usize = 1 << FAST_BITS; const FAST_MASK: usize = FAST_SIZE - 1; const FAST_SHIFT: u32 = 64 - FAST_BITS;
+    const CC_SHIFT: u32 = 12; const CC_OWS: u32 = crate::CF_CC_OWS as u32;
     const CC_TO_FLAGS: [u8; 32] = {
         let (mut t, mut i) = ([0u8; 32], 0); while i < 32 {
             let (not_lt, has_us, has_ows, not_pc, clean_v) = ((i & 1) != 0, (i & 2) != 0, (i & 4) != 0, (i & 8) != 0, (i & 16) != 0);
@@ -126,7 +125,7 @@ compact_items! {
                 bail_if!((len as u32) > avail, HuffmanError::InvalidCode);
                 let sym = TABLES.slow_syms[(TABLES.base_off[i] as usize) + (code - TABLES.first_code[i]) as usize];
                 bail_if!(sym == 256, HuffmanError::InvalidCode); let b = sym as u8;
-                return Ok((b, len as u32, CC_SLOW_ALL | if b == b'\t' { CC_OWS } else { 0 })); } }
+                return Ok((b, len as u32, (crate::CHAR_FLAGS[b as usize] & 0xF000) as u32)); } }
         } Err(HuffmanError::InvalidCode) }
     struct BitReader<'a> { bits: u64, avail: u32, rem: &'a [u8] }
     impl<'a> BitReader<'a> {

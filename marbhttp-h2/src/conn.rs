@@ -2899,7 +2899,7 @@ impl H2Connection {
                 }
             }
             Frame::Unknown { header, .. } => self.record_control_frame().map(|()| H2Event::Ignored { frame_type: header.frame_type, stream_id: header.stream_id }),
-            Frame::Headers { .. } | Frame::Data { .. } => unreachable!(),
+            Frame::Headers { .. } | Frame::Data { .. } => Err(H2Error::ProtocolError),
         }
     }
     #[cold]

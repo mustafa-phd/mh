@@ -37,6 +37,8 @@ macro_rules! define_known_headers {
             }
             /// Returns the compact `0..65` table index for this header.
             #[inline(always)] pub const fn index(self) -> usize { self as usize }
+            /// Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1.
+            #[inline(always)] pub const fn is_forbidden_trailer(self) -> bool { crate::validate::is_forbidden_trailer_known(self) }
         }
         impl core::fmt::Display for KnownHeader { #[inline] fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) } }
         impl AsRef<str> for KnownHeader { #[inline(always)] fn as_ref(&self) -> &str { self.as_str() } }

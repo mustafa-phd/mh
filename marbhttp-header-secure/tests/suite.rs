@@ -1561,5 +1561,116 @@ mod validate_and_auth_perf {
             encode_http1_response_head_map_version(0, 204, resp.headers(), &cfg, &mut out).unwrap();
             assert!(out.starts_with(b"HTTP/1.0 204 No Content\r\n"));
         }
+
+        #[test]
+        fn known_header_forbidden_trailer_mask_matches_byte_validator() {
+            use marbhttp_header_secure::{
+                KnownHeader, is_forbidden_trailer_known, is_forbidden_trailer_name,
+            };
+            for kh in KnownHeader::ALL {
+                let expected = is_forbidden_trailer_name(kh.as_bytes());
+                assert_eq!(
+                    kh.is_forbidden_trailer(),
+                    expected,
+                    "KnownHeader::is_forbidden_trailer mismatch for {:?}",
+                    kh
+                );
+                assert_eq!(
+                    is_forbidden_trailer_known(kh),
+                    expected,
+                    "is_forbidden_trailer_known mismatch for {:?}",
+                    kh
+                );
+            }
+            assert!(KnownHeader::Host.is_forbidden_trailer());
+            assert!(KnownHeader::ContentLength.is_forbidden_trailer());
+            assert!(KnownHeader::TransferEncoding.is_forbidden_trailer());
+            assert!(KnownHeader::Authorization.is_forbidden_trailer());
+            assert!(KnownHeader::ContentType.is_forbidden_trailer());
+            assert!(KnownHeader::Trailer.is_forbidden_trailer());
+            assert!(!KnownHeader::ETag.is_forbidden_trailer());
+            assert!(!KnownHeader::UserAgent.is_forbidden_trailer());
+            assert!(!KnownHeader::ContentDisposition.is_forbidden_trailer());
+        }
+
+        #[cfg(feature = "alloc")]
+        #[test]
+        fn ext_value_batched_utf8_chunk_boundaries_and_errors() {
+            use marbhttp_header_secure::content_disposition::{DispositionError, ExtValue};
+            // Prefix with `%61` so decoding enters the 64-byte `pct` batch buffer and
+            // 2/3/4-byte UTF-8 sequences genuinely straddle the 64-byte chunk boundary.
+            for prefix_len in 59..=65 {
+                let prefix = "a".repeat(prefix_len);
+                for (pct, ch) in [("%C3%A9", "é"), ("%E2%82%AC", "€"), ("%F0%9F%98%80", "😀")] {
+                    let val = format!("%61{prefix}{pct}tail");
+                    let ext = ExtValue { charset: b"UTF-8", language: None, value: val.as_bytes() };
+                    let mut out = Vec::new();
+                    let n = ext.decode(&mut out).unwrap();
+                    let expected = format!("a{prefix}{ch}tail").into_bytes();
+                    assert_eq!(n, expected.len());
+                    assert_eq!(out, expected);
+                }
+            }
+
+            // Truncated UTF-8 sequence at EOF right at/past the 64-byte boundary.
+            for prefix_len in [0, 61, 62, 63] {
+                let prefix = "b".repeat(prefix_len);
+                let val = format!("%62{prefix}%E2%82");
+                let ext = ExtValue { charset: b"UTF-8", language: None, value: val.as_bytes() };
+                let mut out = Vec::new();
+                assert_eq!(ext.decode(&mut out), Err(DispositionError::InvalidUtf8));
+                assert!(out.is_empty());
+            }
+
+            // Invalid UTF-8 continuation split across the 64-byte boundary.
+            let val = format!("%63{}%E2%82%28tail", "c".repeat(62));
+            let ext = ExtValue { charset: b"UTF-8", language: None, value: val.as_bytes() };
+            let mut out = Vec::new();
+            assert_eq!(ext.decode(&mut out), Err(DispositionError::InvalidUtf8));
+            assert!(out.is_empty());
+
+            // Control bytes rejected even past the first 64-byte batch (and atomic rollback).
+            for ctl in ["%00", "%0D", "%0A", "%7F"] {
+                let val = format!("%64{}{ctl}x", "d".repeat(65));
+                let ext = ExtValue { charset: b"UTF-8", language: None, value: val.as_bytes() };
+                let mut out = Vec::new();
+                assert_eq!(ext.decode(&mut out), Err(DispositionError::ControlChar));
+                assert!(out.is_empty());
+            }
+
+            // Non-UTF-8 charset (ISO-8859-1) spanning >64 bytes decodes raw bytes without UTF-8 validation.
+            let val = format!("%65{}%E9%FF", "e".repeat(65));
+            let ext = ExtValue { charset: b"ISO-8859-1", language: None, value: val.as_bytes() };
+            let mut out = Vec::new();
+            ext.decode(&mut out).unwrap();
+            let mut expected = vec![b'e'; 66];
+            expected.extend_from_slice(&[0xE9, 0xFF]);
+            assert_eq!(out, expected);
+        }
+
+        #[test]
+        fn extensible_priority_merge_ignores_out_of_range_and_wrong_type() {
+            use marbhttp_header_secure::ExtensiblePriority;
+            let mut p = ExtensiblePriority { urgency: 1, incremental: true };
+            // Out-of-range urgency and wrong-type incremental must be ignored per RFC 9218 §4.
+            assert!(p.merge(b"u=99").is_some());
+            assert_eq!(p, ExtensiblePriority { urgency: 1, incremental: true });
+            assert!(p.merge(b"u=-1").is_some());
+            assert_eq!(p, ExtensiblePriority { urgency: 1, incremental: true });
+            assert!(p.merge(b"i=123").is_some());
+            assert_eq!(p, ExtensiblePriority { urgency: 1, incremental: true });
+            assert!(p.merge(b"u=\"bad\", i=42").is_some());
+            assert_eq!(p, ExtensiblePriority { urgency: 1, incremental: true });
+
+            // Mixed valid + invalid members: valid member applies, invalid member is ignored.
+            assert!(p.merge(b"u=5, i=123").is_some());
+            assert_eq!(p, ExtensiblePriority { urgency: 5, incremental: true });
+            assert!(p.merge(b"u=99, i=?0").is_some());
+            assert_eq!(p, ExtensiblePriority { urgency: 5, incremental: false });
+
+            // Malformed SFV still returns None and leaves p unchanged.
+            assert!(p.merge(b"u==1").is_none());
+            assert_eq!(p, ExtensiblePriority { urgency: 5, incremental: false });
+        }
     }
 }
