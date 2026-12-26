@@ -276,6 +276,8 @@ mod push_wt {
         let (mut sdrv, mut str_tr) = (H3TransportDriver::new(H3Connection::new_established(wt_cfg)), MockTransport::default());
         let wt_connect = mk_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example.com"), (b":path", b"/echo")]);
         sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &wt_connect, fin: false }, |_, _| {}).unwrap();
+        assert_eq!((sdrv.connection().is_webtransport_session(0), sdrv.connection().active_webtransport_session_count()), (false, 0));
+        sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], None, false).unwrap();
         assert_eq!((sdrv.connection().is_webtransport_session(0), sdrv.connection().active_webtransport_session_count()), (true, 1));
         assert_eq!(sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 4, data: &wt_connect, fin: false }, |_, _| {}), Err(H3Error::MaxConcurrentStreamsExceeded));
         let (mut wt_uni, mut rx_uni) = (Vec::new(), Vec::new()); encode_webtransport_uni_header(0, &mut wt_uni).unwrap(); wt_uni.extend_from_slice(b"wt-uni-msg");
@@ -430,6 +432,7 @@ mod wt_robustness {
         let mut tr = MockTransport::default();
         let wt_connect = mk_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example.com"), (b":path", b"/echo")]);
         sdrv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &wt_connect, fin: false }, |_, _| {}).unwrap();
+        sdrv.send_response(&mut tr, 0, &[(b":status", b"200")], None, false).unwrap();
         assert!(sdrv.connection().is_webtransport_session(0));
 
         // Case A: peer opens WT bidi stream 4 with header + payload + fin=true in a single event (handle_wt_bidi_open_cold).
@@ -1099,5 +1102,333 @@ mod wt_capsules_parity {
         assert_eq!(c2.connection().webtransport_bidi_session(4), None);
         c2.open_webtransport_bidi_stream(&mut ct2, 65 * 4, 0).unwrap();
         assert_eq!(c2.connection().webtransport_bidi_session(65 * 4), Some(0));
+    }
+}
+
+mod security_dos_and_uni_isolation {
+    use crate::common::MockTransport;
+    use crate::frame::mk_frame;
+    use marbhttp_h3::*;
+
+    fn mk_headers_frame(hdrs: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut blk = Vec::new();
+        QpackEncoder::new(0, false).encode_field_section(hdrs, &mut blk, None);
+        mk_frame(&H3Frame::Headers { encoded_field_section: &blk })
+    }
+
+    #[test]
+    fn aggregate_capsule_buffered_bytes_enforced_tracked_and_drained() {
+        let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(4).with_max_total_buffered_bytes(1024);
+        let mut drv = H3TransportDriver::new(H3Connection::new_established(cfg));
+        let mut tr = MockTransport::default();
+
+        let wt_req = mk_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"cap.example"), (b":path", b"/wt")]);
+
+        // Open 3 concurrent WebTransport sessions on streams 0, 4, 8.
+        for sid in [0u64, 4, 8] {
+            drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: sid, data: &wt_req, fin: false }, |_, _| {}).unwrap();
+            drv.send_response(&mut tr, sid, &[(b":status", b"200")], None, false).unwrap();
+        }
+        assert_eq!(drv.connection().capsule_buffered_bytes(), 0);
+        assert_eq!(drv.buffered_stream_bytes(), 0);
+
+        // Build a partial capsule: capsule type = 0x00 (Datagram), length = 500 (2-byte varint), plus 400 payload bytes.
+        let mut partial_cap = Vec::new();
+        encode_varint_vec(0x00, &mut partial_cap).unwrap();
+        encode_varint_vec(500, &mut partial_cap).unwrap();
+        partial_cap.extend_from_slice(&[0xaa; 400]);
+        let partial_data_frame = mk_frame(&H3Frame::Data { payload: &partial_cap });
+
+        // Stream 0 buffers 400 capsule bytes (< 1024).
+        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &partial_data_frame, fin: false }, |_, _| {}).unwrap();
+        assert_eq!(drv.connection().capsule_buffered_bytes(), 400);
+        assert_eq!(drv.buffered_stream_bytes(), 400);
+
+        // Stream 4 buffers another 400 capsule bytes (aggregate = 800 <= 1024).
+        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 4, data: &partial_data_frame, fin: false }, |_, _| {}).unwrap();
+        assert_eq!(drv.connection().capsule_buffered_bytes(), 800);
+        assert_eq!(drv.buffered_stream_bytes(), 800);
+
+        // Stream 8 tries to buffer another 400 capsule bytes (would exceed 1024) -> FrameTooLarge!
+        // Note: FrameTooLarge on a bidi stream is connection-fatal (not stream-scoped) OR returned directly.
+        let res = drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 8, data: &partial_data_frame, fin: false }, |_, _| {});
+        assert_eq!(res, Err(H3Error::FrameTooLarge));
+        assert!(drv.connection().capsule_buffered_bytes() <= 1024);
+
+        // Complete stream 0's capsule (remaining 100 bytes) -> stream 0 capsule drains (-400).
+        let rest_frame = mk_frame(&H3Frame::Data { payload: &[0xbb; 100] });
+        let mut saw_cap = false;
+        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &rest_frame, fin: false }, |ev, _| {
+            if let H3Event::Capsule { stream_id: 0, capsule: Capsule::Datagram { payload } } = ev {
+                assert_eq!(payload.len(), 500);
+                saw_cap = true;
+            }
+        })
+        .unwrap();
+        assert!(saw_cap);
+        assert_eq!(drv.connection().capsule_buffered_bytes(), 400);
+        assert_eq!(drv.buffered_stream_bytes(), 400);
+
+        // Reset stream 4 -> its partial capsule reader is removed and capsule_buffered_bytes drops to 0.
+        drv.process_event(&mut tr, TransportEvent::BidiStreamReset { stream_id: 4, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}).unwrap();
+        assert_eq!(drv.connection().capsule_buffered_bytes(), 0);
+        assert_eq!(drv.buffered_stream_bytes(), 0);
+    }
+
+    #[test]
+    fn server_wt_session_promotion_on_2xx_and_rejection_cleanup_both_encoders() {
+        let wt_req = mk_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/sess")]);
+
+        // Test both static-only (encode_headers_fused_static) and dynamic QPACK (encode_headers) paths.
+        for dyn_cap in [0usize, 4096usize] {
+            let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(1).with_qpack_max_table_capacity(dyn_cap);
+            let mut srv = H3Connection::new_established(cfg);
+            let mut out = Vec::new();
+            let mut enc_inst = Vec::new();
+
+            // 1. Incoming CONNECT is pending (NOT yet active), and counts against max_sessions=1.
+            srv.feed_request_frame(0, &wt_req, false).unwrap();
+            assert!(!srv.is_webtransport_session(0));
+            assert_eq!(srv.active_webtransport_session_count(), 0);
+            assert!(srv.is_extended_connect_stream(0));
+            assert_eq!(srv.feed_request_frame(4, &wt_req, false), Err(H3Error::MaxConcurrentStreamsExceeded));
+
+            // 2. Interim 103 does NOT prematurely promote or clear pending state.
+            srv.encode_headers(0, &[(b":status", b"103")], &mut out, Some(&mut enc_inst)).unwrap();
+            assert!(!srv.is_webtransport_session(0));
+            assert!(srv.is_extended_connect_stream(0));
+
+            // 3. Reject with 403 -> clears pending session, clears extended CONNECT flag, removes capsule reader, frees slot.
+            out.clear();
+            srv.encode_headers(0, &[(b":status", b"403")], &mut out, Some(&mut enc_inst)).unwrap();
+            assert!(!srv.is_webtransport_session(0));
+            assert_eq!(srv.active_webtransport_session_count(), 0);
+            assert!(!srv.is_extended_connect_stream(0));
+            assert_eq!(srv.capsule_buffered_bytes(), 0);
+
+            // 4. Subsequent session on stream 8 now fits in the freed slot and promotes on 200 OK.
+            srv.feed_request_frame(8, &wt_req, false).unwrap();
+            assert!(!srv.is_webtransport_session(8));
+            out.clear();
+            srv.encode_headers(8, &[(b":status", b"200")], &mut out, Some(&mut enc_inst)).unwrap();
+            assert!(srv.is_webtransport_session(8));
+            assert_eq!(srv.active_webtransport_session_count(), 1);
+            assert!(srv.is_extended_connect_stream(8));
+        }
+    }
+
+    #[test]
+    fn webtransport_id_varint_single_bind_initiator_and_collision_guards() {
+        let cfg = H3Config::new()
+            .with_enable_connect_protocol(true)
+            .with_enable_h3_datagram(true)
+            .with_enable_webtransport(true)
+            .with_webtransport_max_sessions(4)
+            .with_qpack_max_table_capacity(4096)
+            .with_qpack_blocked_streams(4);
+        let mut srv = H3Connection::new_established(cfg);
+
+        // 1. register_webtransport_session rejects session_id > MAX_VARINT.
+        let over_varint = 1u64 << 62;
+        assert_eq!(srv.register_webtransport_session(over_varint), Err(H3Error::IdError));
+        srv.register_webtransport_session(0).unwrap();
+
+        // 2. bind_webtransport_uni_stream rejects > MAX_VARINT, wrong initiator, and duplicate bind.
+        assert_eq!(srv.bind_webtransport_uni_stream(over_varint | 2, &[0x00]), Err(H3Error::IdError));
+        assert_eq!(srv.bind_webtransport_uni_stream(3, &[0x00]), Err(H3Error::IdError)); // server-initiated uni on server
+        srv.bind_webtransport_uni_stream(6, &[0x00]).unwrap();
+        assert_eq!(srv.bind_webtransport_uni_stream(6, &[0x00]), Err(H3Error::IdError)); // duplicate bind!
+
+        // 3. feed_webtransport_bidi_header rejects > MAX_VARINT, wrong initiator, duplicate bind,
+        //    and collisions with active request, blocked stream, active WT session, and pending WT session.
+        let wt_bidi_hdr = [0x40, 0x41, 0x00];
+        assert_eq!(srv.feed_webtransport_bidi_header(over_varint, &wt_bidi_hdr), Err(H3Error::IdError));
+        assert_eq!(srv.feed_webtransport_bidi_header(1, &wt_bidi_hdr), Err(H3Error::IdError)); // server-initiated bidi on server
+        assert_eq!(srv.feed_webtransport_bidi_header(0, &wt_bidi_hdr), Err(H3Error::IdError)); // collides with active WT session 0
+
+        // Active HTTP request stream 4 -> collision rejected.
+        let req = mk_headers_frame(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/")]);
+        srv.feed_request_frame(4, &req, false).unwrap();
+        assert_eq!(srv.feed_webtransport_bidi_header(4, &wt_bidi_hdr), Err(H3Error::IdError));
+
+        // Pending server WT session on stream 8 -> collision rejected.
+        let wt_req = mk_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/wt")]);
+        srv.feed_request_frame(8, &wt_req, false).unwrap();
+        assert_eq!(srv.feed_webtransport_bidi_header(8, &wt_bidi_hdr), Err(H3Error::IdError));
+
+        // Blocked QPACK stream 12 -> collision rejected.
+        let blocked_hdr = mk_frame(&H3Frame::Headers { encoded_field_section: &[0x02, 0x00, 0x80] });
+        assert_eq!(srv.feed_request_frame(12, &blocked_hdr, false).unwrap().0, H3Event::HeadersBlocked { stream_id: 12 });
+        assert_eq!(srv.feed_webtransport_bidi_header(12, &wt_bidi_hdr), Err(H3Error::IdError));
+
+        // Valid WT bidi stream 16 binds once, then duplicate bind fails with IdError.
+        assert_eq!(srv.feed_webtransport_bidi_header(16, &wt_bidi_hdr).unwrap(), (0, 3));
+        assert_eq!(srv.feed_webtransport_bidi_header(16, &wt_bidi_hdr), Err(H3Error::IdError));
+
+        // Client role rejects client-initiated bidi stream (4) as peer-opened WT bidi.
+        let mut cli = H3Connection::new_client_established(cfg);
+        cli.register_webtransport_session(0).unwrap();
+        assert_eq!(cli.feed_webtransport_bidi_header(4, &wt_bidi_hdr), Err(H3Error::IdError));
+        assert_eq!(cli.feed_webtransport_bidi_header(1, &wt_bidi_hdr).unwrap(), (0, 3));
+    }
+
+    #[test]
+    fn wt_session_stream_stopped_closes_session_and_aborts_all_children() {
+        let wt_cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(4);
+
+        // Case A: StreamStopped on direct send (send_capsule) on session stream 0.
+        {
+            let mut sdrv = H3TransportDriver::new(H3Connection::new_established(wt_cfg));
+            let mut tr = MockTransport::default();
+            let wt_req = mk_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/a")]);
+            sdrv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &wt_req, fin: false }, |_, _| {}).unwrap();
+            sdrv.send_response(&mut tr, 0, &[(b":status", b"200")], None, false).unwrap();
+
+            // Bind peer uni (6), local uni (7, with queued outbound bytes), peer bidi (4), local bidi (1).
+            let mut uni_hdr = Vec::new();
+            encode_webtransport_uni_header(0, &mut uni_hdr).unwrap();
+            sdrv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 6, data: &uni_hdr, fin: false }, |_, _| {}).unwrap();
+            let mut bidi_hdr = Vec::new();
+            encode_webtransport_bidi_header(0, &mut bidi_hdr).unwrap();
+            sdrv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 4, data: &bidi_hdr, fin: false }, |_, _| {}).unwrap();
+            sdrv.open_webtransport_bidi_stream(&mut tr, 1, 0).unwrap();
+            tr.stall_uni_id = Some(7);
+            sdrv.open_webtransport_uni_stream(&mut tr, 7, 0).unwrap();
+            sdrv.send_webtransport_uni_data(&mut tr, 7, b"queued-uni-payload", false).unwrap();
+            assert!(sdrv.has_pending_writes());
+
+            // Inject StreamStopped on session stream 0 during direct send_capsule.
+            tr.fail_bidi_stream_id = Some(0);
+            assert_eq!(sdrv.send_capsule(&mut tr, 0, &Capsule::DrainWebTransportSession, false), Err(H3Error::StreamStopped));
+            assert!(!sdrv.connection().is_webtransport_session(0));
+            assert_eq!(sdrv.connection().active_webtransport_session_count(), 0);
+            assert!(!sdrv.has_pending_writes(), "queued outbound uni child data must be purged");
+
+            let wt_gone = H3ErrorCode::from_u64(0x170d7b68);
+            assert!(tr.stopped.contains(&(6, wt_gone)), "peer uni child 6 must receive STOP_SENDING(WT_SESSION_GONE)");
+            assert!(tr.resets.contains(&(7, wt_gone)), "local uni child 7 must receive RESET_STREAM(WT_SESSION_GONE)");
+            assert!(tr.resets.contains(&(4, wt_gone)) && tr.stopped.contains(&(4, wt_gone)), "peer bidi child 4 must be reset+stopped");
+            assert!(tr.resets.contains(&(1, wt_gone)) && tr.stopped.contains(&(1, wt_gone)), "local bidi child 1 must be reset+stopped");
+        }
+
+        // Case B: StreamStopped during flush_pending on session stream 0.
+        {
+            let mut sdrv = H3TransportDriver::new(H3Connection::new_established(wt_cfg));
+            let mut tr = MockTransport::default();
+            let wt_req = mk_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/b")]);
+            sdrv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &wt_req, fin: false }, |_, _| {}).unwrap();
+            sdrv.send_response(&mut tr, 0, &[(b":status", b"200")], None, false).unwrap();
+
+            // Queue outbound data on session 0 and on local uni child 7.
+            let mut bidi_hdr = Vec::new();
+            encode_webtransport_bidi_header(0, &mut bidi_hdr).unwrap();
+            sdrv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 4, data: &bidi_hdr, fin: false }, |_, _| {}).unwrap();
+            tr.stall_uni_id = Some(7);
+            sdrv.open_webtransport_uni_stream(&mut tr, 7, 0).unwrap();
+            sdrv.send_webtransport_uni_data(&mut tr, 7, b"pending-uni", false).unwrap();
+            tr.budget = Some(1);
+            sdrv.send_capsule(&mut tr, 0, &Capsule::DrainWebTransportSession, false).unwrap();
+            assert!(sdrv.has_pending_writes());
+
+            // Unstall bidi and inject StreamStopped on session 0 during flush_pending.
+            tr.budget = None;
+            tr.fail_bidi_stream_id = Some(0);
+            assert_eq!(sdrv.flush_pending(&mut tr), Err(H3Error::StreamStopped));
+            assert!(!sdrv.connection().is_webtransport_session(0));
+            assert!(!sdrv.has_pending_writes());
+
+            let wt_gone = H3ErrorCode::from_u64(0x170d7b68);
+            assert!(tr.resets.contains(&(7, wt_gone)));
+            assert!(tr.resets.contains(&(4, wt_gone)) && tr.stopped.contains(&(4, wt_gone)));
+        }
+    }
+
+    #[test]
+    fn push_stream_errors_isolated_and_trailing_critical_bytes_ignored() {
+        let cfg = H3Config::new().with_max_uni_streams(4).with_max_body(8).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
+        let mut cdrv = H3TransportDriver::new(H3Connection::new_client_established(cfg));
+        let mut tr = MockTransport::default();
+        cdrv.open_local_control_stream(&mut tr, 2).unwrap();
+        cdrv.set_local_qpack_encoder_stream(6);
+        cdrv.set_local_qpack_decoder_stream(10);
+        cdrv.send_max_push_id(&mut tr, 10).unwrap();
+
+        // Seed a dynamic table entry on the peer QPACK encoder stream (3) so push stream 7
+        // references dynamic state (RIC=1) and emits a QPACK StreamCancellation on failure.
+        let mut srv_enc = QpackEncoder::new(4096, false);
+        let mut enc_inst = Vec::new();
+        srv_enc.set_max_table_capacity(4096, Some(&mut enc_inst));
+        srv_enc.set_max_blocked_streams(4);
+        let mut dyn_bad_fs = Vec::new();
+        srv_enc.encode_field_section_for_stream(7, &[(b"x-no-status", b"dyn-val")], &mut dyn_bad_fs, Some(&mut enc_inst));
+        let mut enc_uni = Vec::new();
+        UniStreamType::QpackEncoder.encode(&mut enc_uni).unwrap();
+        enc_uni.extend_from_slice(&enc_inst);
+        cdrv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 3, data: &enc_uni, fin: false }, |_, _| {}).unwrap();
+
+        // 1. Push stream 7 fails H3Frame::Headers validation (missing :status) -> isolated, STOP_SENDING sent,
+        //    QPACK StreamCancellation flushed, push_streams cleared, trailing 0x00/0x02/0x03 chunks ignored!
+        let mut bad_push_hdr = Vec::new();
+        UniStreamType::Push.encode(&mut bad_push_hdr).unwrap();
+        encode_varint_vec(0, &mut bad_push_hdr).unwrap();
+        bad_push_hdr.extend_from_slice(&mk_frame(&H3Frame::Headers { encoded_field_section: &dyn_bad_fs }));
+        assert_eq!(cdrv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 7, data: &bad_push_hdr, fin: false }, |_, _| {}), Err(H3Error::InvalidPseudoHeader));
+        assert!(tr.closed.is_empty(), "stream-scoped push error must NOT close connection");
+        assert!(tr.stopped.iter().any(|&(sid, _)| sid == 7), "failed push stream 7 must send STOP_SENDING");
+        assert!(tr.uni.iter().any(|(sid, bytes)| *sid == 10 && !bytes.is_empty()), "QPACK decoder stream must flush StreamCancellation");
+        // Trailing chunks starting with 0x00 (Control), 0x02 (QpackEncoder), 0x03 (QpackDecoder) must be ignored safely!
+        for b in [0x00u8, 0x02, 0x03] {
+            cdrv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 7, data: &[b, 0x01, 0x02], fin: false }, |_, _| {}).unwrap();
+        }
+        cdrv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 7, data: &[0x00], fin: true }, |_, _| {}).unwrap();
+
+        // 2. Push stream 11 fails H3Frame::Data (BodyTooLarge > 8) -> isolated, STOP_SENDING sent, trailing 0x00 ignored.
+        let mut push11 = Vec::new();
+        UniStreamType::Push.encode(&mut push11).unwrap();
+        encode_varint_vec(1, &mut push11).unwrap();
+        push11.extend_from_slice(&mk_headers_frame(&[(b":status", b"200")]));
+        push11.extend_from_slice(&mk_frame(&H3Frame::Data { payload: b"0123456789" })); // 10 > max_body(8)
+        assert_eq!(cdrv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 11, data: &push11, fin: false }, |_, _| {}), Err(H3Error::BodyTooLarge));
+        assert!(tr.closed.is_empty());
+        assert!(tr.stopped.iter().any(|&(sid, _)| sid == 11));
+        cdrv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 11, data: &[0x00, 0x02, 0x03], fin: true }, |_, _| {}).unwrap();
+
+        // 3. QPACK-unblocked push stream 15 fails validation -> isolated, STOP_SENDING sent, trailing 0x00 ignored.
+        enc_inst.clear();
+        let mut blocked_bad_fs = Vec::new();
+        // Missing :status, references a new dynamic table entry (RIC=2) not yet delivered on stream 3.
+        srv_enc.encode_field_section_for_stream(15, &[(b"x-dyn-bad", b"no-status-blocked")], &mut blocked_bad_fs, Some(&mut enc_inst));
+        let mut push15 = Vec::new();
+        UniStreamType::Push.encode(&mut push15).unwrap();
+        encode_varint_vec(2, &mut push15).unwrap();
+        push15.extend_from_slice(&mk_frame(&H3Frame::Headers { encoded_field_section: &blocked_bad_fs }));
+        cdrv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 15, data: &push15, fin: false }, |_, _| {}).unwrap();
+        assert_eq!(cdrv.connection().qpack().blocked_stream_count(), 1);
+
+        cdrv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 3, data: &enc_inst, fin: false }, |_, _| {}).unwrap();
+        assert!(tr.stopped.iter().any(|&(sid, _)| sid == 15), "QPACK-unblocked push error must send STOP_SENDING");
+        cdrv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 15, data: &[0x00, 0x02, 0x03], fin: true }, |_, _| {}).unwrap();
+    }
+
+    #[test]
+    fn direct_feed_push_frame_aborts_push_stream_on_data_errors() {
+        let cfg = H3Config::new().with_max_body(4);
+        let mut cli = H3Connection::new_client_established(cfg);
+        cli.encode_max_push_id(10, &mut Vec::new()).unwrap();
+
+        // Case 1: BodyTooLarge removes push stream 7 from push_streams.
+        cli.bind_push_stream(7, &[0x00]).unwrap();
+        cli.feed_push_frame(7, &mk_headers_frame(&[(b":status", b"200")]), false).unwrap();
+        let too_big = mk_frame(&H3Frame::Data { payload: b"12345" });
+        assert_eq!(cli.feed_push_frame(7, &too_big, false), Err(H3Error::BodyTooLarge));
+        // Subsequent frame on stream 7 fails with IdError because stream 7 was removed from push_streams.
+        assert_eq!(cli.feed_push_frame(7, &mk_frame(&H3Frame::Data { payload: b"a" }), true), Err(H3Error::IdError));
+
+        // Case 2: ContentLengthMismatch removes push stream 11 from push_streams.
+        cli.bind_push_stream(11, &[0x01]).unwrap();
+        cli.feed_push_frame(11, &mk_headers_frame(&[(b":status", b"200"), (b"content-length", b"3")]), false).unwrap();
+        let short_fin = mk_frame(&H3Frame::Data { payload: b"ab" });
+        assert_eq!(cli.feed_push_frame(11, &short_fin, true), Err(H3Error::ContentLengthMismatch));
+        assert_eq!(cli.feed_push_frame(11, &mk_frame(&H3Frame::Data { payload: b"c" }), true), Err(H3Error::IdError));
     }
 }

@@ -1321,6 +1321,8 @@ mod validation_guards {
 
         // 3. Valid WT session closed via fast-fin DATA frame must clean up WT session!
         srv_wt.feed_request_frame(4, &hdr_frame, false).unwrap();
+        assert_eq!(srv_wt.active_webtransport_session_count(), 0);
+        srv_wt.encode_headers(4, &[(b":status", b"200")], &mut Vec::new(), None).unwrap();
         assert_eq!(srv_wt.active_webtransport_session_count(), 1);
         let mut data_frame = Vec::new();
         encode_h3_frame(&H3Frame::Data { payload: b"bye" }, &mut data_frame).unwrap();
@@ -1538,11 +1540,13 @@ mod robustness_guards {
         let explicit_zero = H3Config::new().with_enable_webtransport(true).with_webtransport_max_sessions(0);
         assert_eq!(explicit_zero.webtransport_max_sessions, 0);
 
-        // Server configured with ONLY .with_enable_webtransport(true) accepts a WebTransport CONNECT session.
+        // Server configured with ONLY .with_enable_webtransport(true) accepts a WebTransport CONNECT session on 200 OK.
         let mut server = H3Connection::new_established(H3Config::new().with_enable_webtransport(true));
         let wt_connect = encode_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example.com"), (b":path", b"/echo")]);
         let (ev, _) = server.feed_request_frame(0, &wt_connect, false).unwrap();
         assert!(matches!(ev, H3Event::RequestHeaders { stream_id: 0, fin: false, .. }));
+        assert!(!server.is_webtransport_session(0));
+        server.encode_headers(0, &[(b":status", b"200")], &mut Vec::new(), None).unwrap();
         assert!(server.is_webtransport_session(0));
     }
 
@@ -1554,6 +1558,7 @@ mod robustness_guards {
         // Establish WebTransport session on stream 0.
         let wt_connect = encode_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example.com"), (b":path", b"/echo")]);
         drv.process_event(&mut tx, TransportEvent::BidiStreamData { stream_id: 0, data: &wt_connect, fin: false }, &mut ignore_ev).unwrap();
+        drv.send_response(&mut tx, 0, &[(b":status", b"200")], None, false).unwrap();
         assert!(drv.connection().is_webtransport_session(0));
 
         // Case A: Client opens WT bidi stream 4 with payload AND fin=true in the very first chunk.
