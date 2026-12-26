@@ -1,3 +1,6 @@
+#[path = "../../marbhttp-body/tests/common/form_driver.rs"]
+mod form_driver;
+
 use marbhttp_body_secure::form::{FormError, FormStep, SecureFormConfig, SecureFormDecoder, SecureFormEncoder};
 use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseError, SseStep};
 use marbhttp_body_secure::SliceSink;
@@ -15,10 +18,12 @@ compact_items! {
         assert_eq!((enc.field(b"k\x00", b"v", &mut sink), enc.field(b"k", b"\xff", &mut sink)), (Err(FormError::NullByte), Err(FormError::InvalidUtf8)));
         enc.field(b"user", b"alice bob", &mut sink).unwrap(); enc.field(b"role", b"admin", &mut sink).unwrap();
         assert_eq!((enc.field(b"extra", b"1", &mut sink), sink.as_slice()), (Err(FormError::TooManyFields), b"user=alice+bob&role=admin".as_slice()));
-        let (mut dec2, mut pos, mut pairs, mut n, mut v) = (SecureFormDecoder::new(SecureFormConfig::new()), 0, Vec::new(), Vec::new(), Vec::new());
-        while pos < sink.as_slice().len() { match dec2.step(&sink.as_slice()[pos..]).unwrap() { FormStep::Name { data, consumed } => { n.extend_from_slice(data); pos += consumed; } FormStep::Value { data, consumed } => { v.extend_from_slice(data); pos += consumed; } FormStep::FieldEnd { consumed } => { pairs.push((core::mem::take(&mut n), core::mem::take(&mut v))); pos += consumed; } FormStep::End { .. } | FormStep::Incomplete { .. } => break } }
-        loop { match dec2.finish().unwrap() { FormStep::FieldEnd { .. } => pairs.push((core::mem::take(&mut n), core::mem::take(&mut v))), FormStep::End { .. } => break, _ => {} } }
-        assert_eq!(pairs, vec![(b"user".to_vec(), b"alice bob".to_vec()), (b"role".to_vec(), b"admin".to_vec())]);
+        let mut dec2 = SecureFormDecoder::new(SecureFormConfig::new());
+        assert_eq!(dec2.field_count(), 0);
+        let pairs = form_driver::drive_form_chunked(&mut dec2, sink.as_slice(), usize::MAX).unwrap();
+        assert_eq!((pairs, dec2.field_count()), (vec![(b"user".to_vec(), b"alice bob".to_vec()), (b"role".to_vec(), b"admin".to_vec())], 2));
+        dec2.reset();
+        assert_eq!(dec2.field_count(), 0);
     }
 
     #[test] fn secure_sse_decoder_and_encoder_enforce_hardened_policy() {

@@ -537,7 +537,7 @@ compact_items! {
         else if hn.len() == 12 && hn.eq_ignore_ascii_case(b"content-type") && part_ct.is_none() { *part_ct = Some(hv.to_vec()); }
         headers.push((hn.to_vec(), hv.to_vec())); Ok(())
     }
-    #[cfg(feature = "alloc")] #[doc = "Owned multipart part collected by [`collect_multipart_bounded`] or [`MultipartReader::collect_all`]."]
+    #[cfg(feature = "alloc")] #[doc = "Owned multipart part collected by [`collect_multipart_bounded`] or `MultipartReader::collect_all`."]
     #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
     pub struct CollectedPart { #[doc = "Parsed `Content-Disposition` `name` parameter (unescaped if quoted), if present."] pub name: Option<alloc::vec::Vec<u8>>, #[doc = "Resolved `Content-Disposition` filename (`filename*` UTF-8 preferred over unescaped `filename`), if present."] pub filename: Option<alloc::vec::Vec<u8>>, #[doc = "Part `Content-Type` header value, if present."] pub content_type: Option<alloc::vec::Vec<u8>>, #[doc = "All validated part headers `(name, value)` in wire order."] pub headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>, #[doc = "Part payload bytes."] pub body: alloc::vec::Vec<u8> }
     #[cfg(feature = "alloc")] macro_rules! impl_part_utf8_accessors { () => {

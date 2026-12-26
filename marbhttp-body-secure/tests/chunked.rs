@@ -670,5 +670,31 @@ mod secure_chunked_trailer_and_hash_guards {
             let n2 = SecureAllowlistEncodePolicy::finish_body_with_allowed_trailers(&mut be, [(b"X-Shared".as_slice(), b"2".as_slice())], &runtime_allow, &mut sink2).unwrap();
             assert_eq!(&sink2.as_slice()[..n2], b"0\r\nX-Shared: 2\r\n\r\n");
         }
+
+        #[test] fn secure_body_decoder_interleaved_max_body_no_bypass_or_underflow() {
+            use marbhttp_body_secure::{DrainStep, Framing, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, Step};
+            let (chunk, mut dec) = (b"10\r\n0123456789abcdef\r\n", SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new().with_max_body(48)).unwrap());
+            let wire = [chunk.repeat(4), b"0\r\n\r\n".to_vec()].concat();
+            let Step::Data { consumed: c1, .. } = dec.step(&wire).unwrap() else { panic!() };
+            let Step::Data { consumed: c2, .. } = dec.step_with_trailers(&wire[c1..], |_| {}).unwrap() else { panic!() };
+            let Step::Data { consumed: c3, .. } = dec.step(&wire[c1 + c2..]).unwrap() else { panic!() };
+            assert_eq!((dec.total_decoded(), dec.step(&wire[c1 + c2 + c3..])), (48, Err(SecureBodyError::BodyTooLarge)));
+            assert!(dec.is_errored() && dec.finish_eof() == Err(SecureBodyError::BodyTooLarge));
+            dec.reset(Framing::Chunked).unwrap();
+            assert_eq!(dec.drain(&wire, chunk.len()).unwrap(), DrainStep::LimitExceeded { consumed: chunk.len() });
+            let Step::Data { consumed: a, .. } = dec.step(&wire[chunk.len()..]).unwrap() else { panic!() };
+            let Step::Data { consumed: b, .. } = dec.step(&wire[chunk.len() + a..]).unwrap() else { panic!() };
+            assert_eq!((dec.total_decoded(), dec.step(&wire[chunk.len() + a + b..])), (48, Err(SecureBodyError::BodyTooLarge)));
+        }
+
+        #[test] fn max_custom_allowlist_boundary_enforced() {
+            use marbhttp_body_secure::{EncodeError, TrailerAllowlist, MAX_CUSTOM_ALLOWLIST};
+            assert_eq!(MAX_CUSTOM_ALLOWLIST, 16);
+            let names: Vec<Vec<u8>> = (0..=MAX_CUSTOM_ALLOWLIST).map(|i| format!("X-Max-{i:02}").into_bytes()).collect();
+            let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+            let ok = TrailerAllowlist::try_from_slice(&refs[..MAX_CUSTOM_ALLOWLIST]).unwrap();
+            assert!(ok.contains(refs[0]) && ok.contains(refs[MAX_CUSTOM_ALLOWLIST - 1]) && !ok.contains(refs[MAX_CUSTOM_ALLOWLIST]));
+            assert_eq!(TrailerAllowlist::try_from_slice(&refs), Err(EncodeError::ForbiddenTrailer));
+        }
     }
 }

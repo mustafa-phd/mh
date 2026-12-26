@@ -1103,5 +1103,66 @@ mod chunked_trailer_and_hash_guards {
             assert!(out_large.starts_with(b"0\r\nX-Big: ") && out_large.ends_with(b"\r\n\r\n"));
             assert_eq!((BodyWriter::new(&mut sink_large, BodyEncoder::new(Framing::Chunked)).finish_with_trailers([(b"X-Big".as_slice(), big_val.as_slice()), (b"X-Bad\r\n".as_slice(), b"x".as_slice())]).unwrap_err().kind(), sink_large.is_empty()), (ErrorKind::InvalidInput, true));
         }
+
+        #[test] fn response_framing_conversion_parity() {
+            use marbhttp_body::Framing as F;
+            use marbhttp_header_secure::ResponseFraming as RF;
+            let to_f: fn(RF) -> F = From::from;
+            let to_rf: fn(F) -> RF = From::from;
+            for (rf, f) in [(RF::NoBody, F::NoBody), (RF::ContentLength(0), F::ContentLength(0)), (RF::ContentLength(42), F::ContentLength(42)), (RF::Chunked, F::Chunked), (RF::CloseDelimited, F::CloseDelimited)] {
+                assert_eq!((to_f(rf), to_rf(f)), (f, rf));
+            }
+        }
+
+        #[test] fn body_decoder_interleaved_step_trailers_drain_max_body_no_bypass_or_underflow() {
+            use marbhttp_body::{BodyDecoder, DrainStep, Framing, Step};
+            let (chunk, mut dec) = (b"10\r\n0123456789abcdef\r\n", BodyDecoder::new(Framing::Chunked, BodyConfig::new().with_max_body(48)).unwrap());
+            let wire = [chunk.repeat(4), b"0\r\n\r\n".to_vec()].concat();
+            let Step::Data { data: d1, consumed: c1 } = dec.step(&wire).unwrap() else { panic!("expected Data") };
+            assert_eq!((d1.len(), dec.total_decoded()), (16, 16));
+            let Step::Data { data: d2, consumed: c2 } = dec.step_with_trailers(&wire[c1..], |_| {}).unwrap() else { panic!("expected Data") };
+            assert_eq!((d2.len(), dec.total_decoded()), (16, 32));
+            let Step::Data { data: d3, consumed: c3 } = dec.step(&wire[c1 + c2..]).unwrap() else { panic!("expected Data") };
+            assert_eq!((d3.len(), dec.total_decoded()), (16, 48));
+            assert_eq!((dec.step(&wire[c1 + c2 + c3..]), dec.is_errored(), dec.total_decoded()), (Err(BodyError::BodyTooLarge), true, 48));
+            assert_eq!((dec.step(&wire[c1 + c2 + c3..]), dec.finish_eof()), (Err(BodyError::BodyTooLarge), Err(BodyError::BodyTooLarge)));
+            dec.reset(Framing::Chunked).unwrap();
+            assert!(!dec.is_errored() && dec.total_decoded() == 0);
+            assert_eq!((dec.drain(&wire, chunk.len()).unwrap(), dec.total_decoded()), (DrainStep::LimitExceeded { consumed: chunk.len() }, 16));
+            let Step::Data { consumed: a, .. } = dec.step(&wire[chunk.len()..]).unwrap() else { panic!() };
+            let Step::Data { consumed: b, .. } = dec.step(&wire[chunk.len() + a..]).unwrap() else { panic!() };
+            assert_eq!((dec.total_decoded(), dec.step(&wire[chunk.len() + a + b..])), (48, Err(BodyError::BodyTooLarge)));
+        }
+
+        #[test] fn chunked_ext_cache_varying_sizes_and_trailer_line_cap() {
+            use marbhttp_body::{ChunkedDecoder, Step};
+            let wire = b"10;ext=1\r\n0123456789abcdef\r\n10\r\nfedcba9876543210\r\n5\r\nhello\r\n0\r\nX-Ok: yes\r\n\r\n";
+            for step_sz in [1, 3, 7, 19, wire.len()] {
+                let (mut dec, mut off, mut out, mut end) = (ChunkedDecoder::new(BodyConfig::new()), 0usize, Vec::new(), step_sz.min(wire.len()));
+                loop {
+                    match dec.step(&wire[off..end]).unwrap() {
+                        Step::Data { data, consumed } => { out.extend_from_slice(data); off += consumed; }
+                        Step::End { consumed, .. } => { off += consumed; break; }
+                        Step::Incomplete { consumed } => { off += consumed; assert!(end < wire.len()); end = (end + step_sz).min(wire.len()); }
+                    }
+                    end = end.max(off);
+                }
+                assert_eq!((off, out.as_slice()), (wire.len(), b"0123456789abcdeffedcba9876543210hello".as_slice()));
+            }
+            let bad = [b"0\r\nX-Big: ".as_slice(), &[b'a'; 1024], b"\r\n\r\n"].concat();
+            assert_eq!(ChunkedDecoder::new(BodyConfig::new().with_max_trailer_line(64)).step(&bad), Err(BodyError::MalformedTrailer));
+        }
+
+        #[test] fn body_decoder_needs_eof_false_after_error_and_eof() {
+            use marbhttp_body::{BodyDecoder, Framing};
+            let mut dec = BodyDecoder::new(Framing::CloseDelimited, BodyConfig::new().with_max_body(4)).unwrap();
+            assert!(dec.needs_eof() && !dec.is_errored());
+            assert_eq!(dec.step(b"12345"), Err(BodyError::BodyTooLarge));
+            assert!(dec.is_errored() && !dec.needs_eof());
+            dec.reset(Framing::CloseDelimited).unwrap();
+            assert!(dec.needs_eof() && !dec.is_errored());
+            dec.finish_eof().unwrap();
+            assert!(!dec.needs_eof() && dec.is_done());
+        }
     }
 }
