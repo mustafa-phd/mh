@@ -30,6 +30,7 @@ compact_items! {
     impl MultipartPolicy for SecureMultipartConfig {
         #[inline(always)] fn config(&self) -> MultipartConfig { self.inner.with_strict_crlf(true) }
         #[inline(always)] fn normalize(mut self) -> Self { self.inner = self.inner.with_strict_crlf(true); self }
+        #[inline(always)] fn max_header_name(&self) -> usize { self.max_header_name }
         #[inline(always)] fn check_header(&self, name: &[u8], _value: &[u8], has_us: bool) -> Result<(), MultipartError> { check_part_policy(name, has_us, true, self.strict_no_underscores, self.max_header_name) }
     }
     #[doc = "Policy-enforcing streaming multipart decoder backed by [`MultipartDecoder`]."] pub type SecureMultipartDecoder = MultipartDecoder<SecureMultipartConfig>;

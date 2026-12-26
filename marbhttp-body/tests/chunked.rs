@@ -1122,5 +1122,60 @@ mod chunked_trailer_and_hash_guards {
             let mut r_cap = BodyReader::<_, _, 16>::new(Cursor::new(huge_trailer), BodyDecoder::new(Framing::Chunked, BodyConfig::new().with_max_trailer_line(64)).unwrap());
             assert_eq!(r_cap.read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
         }
+
+        #[test] fn in_place_chunked_fast_paths_extensions_long_hex_and_zero_chunk() {
+            use marbhttp_body::{decode_chunked_in_place, InPlaceChunkedDecoder, InPlaceStep};
+            let cfg = BodyConfig::new().with_max_body(256 * 1024).with_max_extension(64);
+            let payload_64k = vec![b'A'; 0x10000];
+            let mut wire = Vec::new();
+            wire.extend_from_slice(b"5;a=1\r\nhello\r\n");
+            wire.extend_from_slice(b"10000;k=v\r\n");
+            wire.extend_from_slice(&payload_64k);
+            wire.extend_from_slice(b"\r\n0\r\n\r\n");
+            let mut buf_one = wire.clone();
+            let d = decode_chunked_in_place(&mut buf_one, &cfg).unwrap();
+            assert_eq!((d.decoded_len, d.consumed, d.trailers_start, d.trailers_end), (5 + 0x10000, wire.len(), wire.len() - 2, wire.len() - 2));
+            assert_eq!(&buf_one[..5], b"hello");
+            assert_eq!(&buf_one[5..5 + 0x10000], payload_64k.as_slice());
+
+            // Streaming in-place step with trailers after 0\r\n.
+            let mut wire_trl = b"5;ext=ok\r\nworld\r\n0\r\nX-Trl: 1\r\n\r\n".to_vec();
+            let mut dec = InPlaceChunkedDecoder::new(cfg);
+            let step = dec.step(&mut wire_trl).unwrap();
+            assert!(matches!(step, InPlaceStep::End { written: 5, consumed, .. } if consumed == wire_trl.len()));
+            assert_eq!(&wire_trl[..5], b"world");
+        }
+
+        #[cfg(feature = "std")] #[test] fn body_writer_finish_with_trailers_atomicity_empty_small_and_large() {
+            use marbhttp_body::{BodyEncoder, BodyWriter, Framing};
+            use std::io::{ErrorKind, Write};
+            // Empty trailers fast path.
+            let mut w_empty = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
+            w_empty.write_all(b"hi").unwrap();
+            let out_empty = w_empty.finish_with_trailers(core::iter::empty::<(&[u8], &[u8])>()).unwrap();
+            assert_eq!(out_empty, b"2\r\nhi\r\n0\r\n\r\n");
+
+            // Small trailers (<= 256B stack path) + rollback on invalid trailer.
+            let mut w_small = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
+            w_small.write_all(b"ok").unwrap();
+            let out_small = w_small.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())]).unwrap();
+            assert_eq!(out_small, b"2\r\nok\r\n0\r\nX-A: 1\r\n\r\n");
+
+            let mut sink_small = Vec::new();
+            let err_small = BodyWriter::new(&mut sink_small, BodyEncoder::new(Framing::Chunked)).finish_with_trailers([(b"X-Good".as_slice(), b"1".as_slice()), (b"Bad Name".as_slice(), b"2".as_slice())]).unwrap_err();
+            assert_eq!(err_small.kind(), ErrorKind::InvalidInput);
+            assert!(sink_small.is_empty(), "0 bytes must reach inner sink on small trailer validation error");
+
+            // Large trailers (> 2048B heap path) + rollback on invalid trailing header.
+            let big_val = vec![b'v'; 2500];
+            let w_large = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
+            let out_large = w_large.finish_with_trailers([(b"X-Big".as_slice(), big_val.as_slice())]).unwrap();
+            assert!(out_large.starts_with(b"0\r\nX-Big: ") && out_large.ends_with(b"\r\n\r\n"));
+
+            let mut sink_large = Vec::new();
+            let err_large = BodyWriter::new(&mut sink_large, BodyEncoder::new(Framing::Chunked)).finish_with_trailers([(b"X-Big".as_slice(), big_val.as_slice()), (b"X-Bad\r\n".as_slice(), b"x".as_slice())]).unwrap_err();
+            assert_eq!(err_large.kind(), ErrorKind::InvalidInput);
+            assert!(sink_large.is_empty(), "0 bytes must reach inner sink on >2048B trailer validation error");
+        }
     }
 }

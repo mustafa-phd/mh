@@ -10,9 +10,14 @@
 //! assert_eq!(dec.step(sink.as_slice()), Ok(FormStep::Name { data: b"q", consumed: 1 }));
 //! ```
 
-use marbhttp_header_secure::{_swar::word_has_mask, bail_if, binary_http::write_atomic, compact_items, doc_struct_enum, ByteSink, SinkOverflow, SliceSink, HEX_LUT};
+use marbhttp_header_secure::{
+    _swar::{word_has_mask, HEX_UPPER},
+    bail_if,
+    binary_http::write_atomic,
+    compact_items, doc_struct_enum, ByteSink, SinkOverflow, SliceSink, HEX_LUT,
+};
 
-use crate::{find_byte_simd, find_simd_32_16, find_simd_swar, HEX_UPPER};
+use crate::{find_byte_simd, find_simd_32_16, find_simd_swar};
 
 compact_items! {
     const FORM_LUT: [u8; 256] = { let (mut t, mut i) = ([2u8; 256], 0usize); while i < 256 { let b = i as u8; t[i] = match b { 0x00 | b'&' | b'+' | b'%' => 0, b'=' => 1, _ => 2 } | if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') { 4 } else { 0 }; i += 1; } t };
@@ -36,8 +41,33 @@ compact_items! {
     type FE = FormError; type FS<'a> = FormStep<'a>;
     impl From<SinkOverflow> for FE { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::SinkOverflow } }
     #[doc = "Decodes one `application/x-www-form-urlencoded` field component (`+` -> `0x20`, `%XX` via O(1) LUT) into `out`, returning bytes written."]
-    pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_percent: bool) -> Result<usize, FE> { let (mut i, mut written) = (0usize, 0usize); while i < raw.len() { let start = i; i += find_simd_swar(&raw[i..], |b| (b == b'+') | (b == b'%'), |w| word_has_mask(w, b'+') | word_has_mask(w, b'%')); while i < raw.len() && raw[i] != b'+' && raw[i] != b'%' { i += 1; } if i > start { out.try_extend_from_slice(&raw[start..i])?; written += i - start; }
-        if i >= raw.len() { break; } let b = if raw[i] == b'+' { i += 1; b' ' } else if i + 2 < raw.len() && HEX_LUT[raw[i + 1] as usize] != 0xFF && HEX_LUT[raw[i + 2] as usize] != 0xFF { let v = (HEX_LUT[raw[i + 1] as usize] << 4) | HEX_LUT[raw[i + 2] as usize]; i += 3; v } else { bail_if!(strict_percent, FE::InvalidPercentEncoding); i += 1; b'%' }; out.try_push(b)?; written += 1; } Ok(written) }
+    pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_percent: bool) -> Result<usize, FE> {
+        let mut i = find_simd_swar(raw, |b| (b == b'+') | (b == b'%'), |w| word_has_mask(w, b'+') | word_has_mask(w, b'%'));
+        while i < raw.len() && raw[i] != b'+' && raw[i] != b'%' { i += 1; }
+        if i == raw.len() { out.try_extend_from_slice(raw)?; return Ok(raw.len()); }
+        let (mut written, mut buf, mut w) = (0usize, [0u8; 64], 0usize);
+        if i > 0 { if i <= buf.len() { buf[..i].copy_from_slice(&raw[..i]); w = i; } else { out.try_extend_from_slice(&raw[..i])?; written = i; } }
+        while i < raw.len() {
+            let b = raw[i];
+            if b == b'+' || b == b'%' {
+                if w == buf.len() { out.try_extend_from_slice(&buf)?; written += w; w = 0; }
+                let dec = if b == b'+' { i += 1; b' ' } else if i + 2 < raw.len() {
+                    let (hi, lo) = (HEX_LUT[raw[i + 1] as usize], HEX_LUT[raw[i + 2] as usize]);
+                    if (hi | lo) != 0xFF { i += 3; (hi << 4) | lo } else { bail_if!(strict_percent, FE::InvalidPercentEncoding); i += 1; b'%' }
+                } else { bail_if!(strict_percent, FE::InvalidPercentEncoding); i += 1; b'%' };
+                buf[w] = dec; w += 1;
+            } else {
+                let start = i;
+                if raw.len() - i >= 8 { i += find_simd_swar(&raw[i..], |c| (c == b'+') | (c == b'%'), |word| word_has_mask(word, b'+') | word_has_mask(word, b'%')); }
+                while i < raw.len() && raw[i] != b'+' && raw[i] != b'%' { i += 1; }
+                let run = i - start;
+                if w + run <= buf.len() { buf[w..w + run].copy_from_slice(&raw[start..i]); w += run; }
+                else { if w > 0 { out.try_extend_from_slice(&buf[..w])?; written += w; w = 0; } out.try_extend_from_slice(&raw[start..i])?; written += run; }
+            }
+        }
+        if w > 0 { out.try_extend_from_slice(&buf[..w])?; written += w; }
+        Ok(written)
+    }
     #[doc = "Decodes one `application/x-www-form-urlencoded` field component into `buf`, returning the decoded subslice."] #[inline] pub fn form_decode_slice<'b>(raw: &[u8], buf: &'b mut [u8], strict_percent: bool) -> Result<&'b [u8], FE> { let n = form_decode_into(raw, &mut SliceSink::new(buf), strict_percent)?; Ok(&buf[..n]) }
     #[doc = "Zero-allocation iterator over a complete `application/x-www-form-urlencoded` slice yielding raw `(name, value)` pairs per WHATWG URL Standard §5.1."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct FormIter<'a> { rem: &'a [u8] }
     impl<'a> FormIter<'a> { #[doc = "Creates a new iterator over raw form bytes `raw`."] #[inline(always)] pub const fn new(raw: &'a [u8]) -> Self { Self { rem: raw } } }
@@ -107,11 +137,19 @@ compact_items! {
                 cfg.max_total_bytes.saturating_sub(self.wire_written)
             } else { u64::MAX };
             let ((reject_nul, require_utf8), (nf, vf)) = (cfg.map_or((false, false), |c| (c.reject_nul, c.require_utf8)), (find_form_unsafe(name), find_form_unsafe(value)));
+            if nf == name.len() && vf == value.len() {
+                let total = base.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).ok_or(FE::SinkOverflow)?;
+                bail_if!(CHECK && (total as u64) > rem_budget, FE::TotalBytesTooLarge);
+                if let Some(dst) = out.try_claim_slice(total) {
+                    let mut p = 0; if need_amp { dst[0] = b'&'; p = 1; }
+                    dst[p..p + name.len()].copy_from_slice(name); p += name.len(); dst[p] = b'='; dst[p + 1..total].copy_from_slice(value);
+                    (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(total as u64));
+                    return Ok(total);
+                }
+            }
             let n = write_atomic(out, |out| -> Result<(), FE> {
                 if nf == name.len() && vf == value.len() {
                     let total = base + name.len() + value.len();
-                    bail_if!(CHECK && (total as u64) > rem_budget, FE::TotalBytesTooLarge);
-                    if let Some(dst) = out.try_claim_slice(total) { let mut p = 0; if need_amp { dst[0] = b'&'; p = 1; } dst[p..p + name.len()].copy_from_slice(name); p += name.len(); dst[p] = b'='; dst[p + 1..total].copy_from_slice(value); return Ok(()); }
                     out.reserve(total); if need_amp { out.try_push(b'&')?; } out.try_extend_from_slice(name)?; out.try_push(b'=')?; out.try_extend_from_slice(value)?; return Ok(());
                 }
                 let start = out.len();

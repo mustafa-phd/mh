@@ -336,5 +336,29 @@ mod secure_multipart_guards {
             assert_eq!(f2.bytes().unwrap().as_slice(), b"streamed-bytes".as_slice());
             assert!(mr.next_field().unwrap().is_none());
         }
+
+        #[test] fn secure_multipart_max_header_name_overscan_cap_full_and_split() {
+            use crate::mp_common::drive_secure_dec;
+            use marbhttp_body_secure::SecureMultipartDecoder;
+            // Default SecureMultipartConfig caps header names at 256 bytes.
+            // Feed a 4 KiB header name without ':' or CRLF and verify immediate ForbiddenHeader rejection.
+            let bnd = b"capbnd";
+            let mut wire = Vec::from(&b"--capbnd\r\n"[..]);
+            wire.extend(core::iter::repeat_n(b'a', 4096));
+            let mut dec = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
+            assert_eq!(drive_secure_dec(&mut dec, &wire, usize::MAX), Err(MultipartError::ForbiddenHeader));
+
+            // Split-buffer streaming should also reject as soon as >256 name bytes are seen.
+            let mut dec_split = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
+            assert_eq!(drive_secure_dec(&mut dec_split, &wire, 64), Err(MultipartError::ForbiddenHeader));
+
+            // Exact 256-byte header name is accepted when within line limit.
+            let mut ok_wire = Vec::from(&b"--capbnd\r\n"[..]);
+            ok_wire.extend(core::iter::repeat_n(b'x', 256));
+            ok_wire.extend_from_slice(b": ok\r\n\r\nbody\r\n--capbnd--\r\n");
+            let mut dec_ok = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
+            let parts = drive_secure_dec(&mut dec_ok, &ok_wire, usize::MAX).unwrap();
+            assert_eq!((parts.len(), parts[0].1.as_slice()), (1, b"body".as_slice()));
+        }
     }
 }

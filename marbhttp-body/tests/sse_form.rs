@@ -339,5 +339,54 @@ mod sse_form_relocated_and_api_coverage {
             let iter_fields: Vec<_> = FormReader::<_, _, 5>::new(Cursor::new(wire.as_slice()), FormDecoder::new(FormConfig::new())).collect::<Result<Vec<_>, _>>().unwrap();
             assert_eq!(iter_fields, all);
         }
+
+        #[test] fn sse_encode_event_atomicity_and_form_batched_decode_dense_escapes() {
+            use marbhttp_body::form::{form_decode_into, FormEncoder, FormError};
+            use marbhttp_body::sse::{SseEncoder, SseError, SseEvent};
+            use marbhttp_body::SliceSink;
+
+            // SseEncoder::encode_event writes 0 bytes on InvalidField or SinkOverflow.
+            let mut buf = [0u8; 64];
+            let mut sink = SliceSink::new(&mut buf);
+            let mut enc = SseEncoder::new();
+            let bad_ev = SseEvent { event: Some(b"good"), id: Some(b"bad\nid"), retry: Some(100), comment: None, data: b"payload" };
+            assert_eq!(enc.encode_event(&bad_ev, &mut sink), Err(SseError::InvalidField));
+            assert!(sink.as_slice().is_empty());
+            let mut tiny = [0u8; 8];
+            let mut tiny_sink = SliceSink::new(&mut tiny);
+            let ovf_ev = SseEvent { event: Some(b"msg"), id: Some(b"1"), retry: Some(50), comment: None, data: b"hello\nworld" };
+            assert_eq!(enc.encode_event(&ovf_ev, &mut tiny_sink), Err(SseError::SinkOverflow));
+            assert!(tiny_sink.as_slice().is_empty());
+
+            // FormEncoder all-safe fast path + separator handling.
+            let mut fbuf = [0u8; 64];
+            let mut fsink = SliceSink::new(&mut fbuf);
+            let mut fenc = FormEncoder::new();
+            fenc.field(b"alpha", b"123_456-7.8*", &mut fsink).unwrap();
+            fenc.field(b"beta", b"ok", &mut fsink).unwrap();
+            assert_eq!(fsink.as_slice(), b"alpha=123_456-7.8*&beta=ok");
+
+            // Dense percent-encoded UTF-8 (>64B to exercise stack buffer flushes) + mixed literal/+/%XX.
+            let dense_in = b"%E2%82%AC".repeat(30); // 30 Euro signs -> 90 decoded bytes
+            let mut out = [0u8; 128];
+            let mut osink = SliceSink::new(&mut out);
+            form_decode_into(&dense_in, &mut osink, true).unwrap();
+            assert_eq!(osink.as_slice(), "€".repeat(30).as_bytes());
+
+            let mixed_in = b"abc+def%20ghi+jkl%2Fmno%3Dpqr+stu";
+            let mut mout = [0u8; 64];
+            let mut msink = SliceSink::new(&mut mout);
+            form_decode_into(mixed_in, &mut msink, true).unwrap();
+            assert_eq!(msink.as_slice(), b"abc def ghi jkl/mno=pqr stu");
+
+            // Strict vs non-strict malformed escapes.
+            for bad in [b"%ZZ".as_slice(), b"a%2".as_slice(), b"a%".as_slice()] {
+                let mut bout = [0u8; 16];
+                assert_eq!(form_decode_into(bad, &mut SliceSink::new(&mut bout), true), Err(FormError::InvalidPercentEncoding));
+                let mut lsink = SliceSink::new(&mut bout);
+                form_decode_into(bad, &mut lsink, false).unwrap();
+                assert_eq!(lsink.as_slice(), bad);
+            }
+        }
     }
 }
