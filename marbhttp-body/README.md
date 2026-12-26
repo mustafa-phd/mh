@@ -6,11 +6,13 @@ dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89,
 `default = ["std"]`, `alloc`, `std`; the core `no_std` decoders, encoders,
 and `Body` trait combinators are allocation-free; `alloc` enables `BoxBody`,
 `LocalBoxBody`, `SyncBoxBody`, `Collect`, `CollectedBody`, `collect_body_bounded`,
-`collect_multipart_bounded_with_rules`, `MultipartConstraints`, `BoundedVecSink`, and
-streaming event/form decoders; `std` enables `BodyReader`, `BodyWriter`,
-`BodyStreamReader`, `ReadBody`, `Channel`, `Sender`, `MultipartReader`,
-`MultipartWriter`, `RandomBoundaryEncoder`, `FormReader`, `FormWriter`,
-`SseReader`, and `SseWriter`).
+`collect_multipart_bounded_with_rules`, `MultipartConstraints`, `MultipartBodyBuilder`,
+`MultipartBody`, `BoundedVecSink`, streaming compression codecs (`DeflateDecoder`,
+`ZlibDecoder`, `GzipDecoder`, `DeflateEncoder`, `ZlibEncoder`, `GzipEncoder`,
+`CompressionLevel`, `CodecBody`), and streaming event/form decoders; `std` enables
+`BodyReader`, `BodyWriter`, `BodyStreamReader`, `ReadBody`, `Channel`, `Sender`,
+`CodecReader`, `CodecWriter`, `MultipartReader`, `MultipartWriter`,
+`RandomBoundaryEncoder`, `FormReader`, `FormWriter`, `SseReader`, and `SseWriter`).
 
 ## Quickstart
 
@@ -138,6 +140,10 @@ yields).
     (`with_field_rules`, `step_with_rules`) or `alloc`-backed O(1)
     `MultipartConstraints` (with `with_seed` on `no_std`) and
     `collect_multipart_bounded_with_rules`.
+  - `alloc`-gated `MultipartBodyBuilder` and `MultipartBody`: pull-based streaming
+    multipart `Body` builder supporting both `multipart/form-data` (`field`, `file`,
+    `file_utf8`, `stream_part`, `stream_part_utf8`) and `multipart/byteranges`
+    (`byterange_bytes`, `byterange_stream`) with exact `SizeHint` when part sizes are known.
   - `std`-gated `MultipartReader` (`std::io::Read` streaming part reader),
     `MultipartWriter` / `MultipartPartWriter` (`MultipartWriteError`) for
     streaming `std::io::Write` multipart encoding, and `RandomBoundaryEncoder`
@@ -147,6 +153,15 @@ yields).
     `extract_multipart_boundary`, `parse_content_disposition` (`ContentDisposition`),
     `decode_rfc8187_utf8`, `unescape_quoted_string`, `FormPartSpec`, and
     `byteranges_wire_len`.
+- **Streaming compression & decompression codecs** (`codec` module):
+  - `no_std` `StreamCodec`, `CodecProgress`, `CodecError`, `IdentityCodec`,
+    `DecompressionGuard` / `DecompressionGuardConfig` / `BoundedDecoder`,
+    `crc32_update`, and `adler32_update`.
+  - `alloc`-gated zero-dependency RFC 1951/1950/1952 streaming decoders
+    (`DeflateDecoder`, `ZlibDecoder`, `GzipDecoder`), streaming encoders
+    (`DeflateEncoder`, `ZlibEncoder`, `GzipEncoder`, `CompressionLevel`),
+    and streaming `Body` adapter (`CodecBody`).
+  - `std`-gated `CodecReader` (`std::io::Read`) and `CodecWriter` (`std::io::Write`).
 - **Streaming `form` (`application/x-www-form-urlencoded`) codec** (`form` module, re-exported at crate root):
   - Zero-allocation `no_std` WHATWG URL §5 pull decoder (`FormDecoder`, `FormConfig`,
     `FormStep`, `FormError`), slice iterator (`FormIter`), stateless decoders

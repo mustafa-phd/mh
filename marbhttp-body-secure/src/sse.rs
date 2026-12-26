@@ -115,7 +115,7 @@ impl SecureSseEncoder {
     #[doc = "Writes a `retry: <millis>\\n` line after validating limits."]
     pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SseError> {
         let n = marbhttp_header_secure::_swar::u64_dec_len(millis) as usize;
-        self.write_checked_field(7 + n, |e| e.retry(millis, out))
+        self.write_checked_field(7 + n, |e| e.retry_with_len(millis, n, out))
     }
     #[doc = "Writes a `: <text>\\n` comment line after validating limits and rejecting CR/LF/NUL."]
     pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SseError> {

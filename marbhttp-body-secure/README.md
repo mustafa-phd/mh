@@ -6,12 +6,13 @@ MSRV 1.89, `#![forbid(unsafe_code)]`, and `#![no_std]` compatible (Cargo
 features: `default = ["std"]`, `alloc`, `std`; alloc-free core when both
 `std` and `alloc` features are off; `alloc` enables `BoxBody`, `LocalBoxBody`,
 `SyncBoxBody`, `Collect`, `CollectedBody`, `collect_secure_body_bounded`,
-`collect_multipart_bounded_with_rules`, `MultipartConstraints`, `BoundedVecSink`,
-`SecureSseEventDecoder`, and `SecureFormStreamDecoder`; `std` enables
-`SecureBodyReader`, `SecureBodyWriter`, `CompactSecureBodyWriter`,
-`BodyStreamReader`, `ReadBody`, `Channel`, `Sender`, `SecureMultipartReader`,
-`SecureMultipartField`, `SecureMultipartWriter`, `RandomBoundaryEncoder`,
-`SecureFormReader`, `SecureFormWriter`, `SecureSseReader`, and `SecureSseWriter`).
+`collect_multipart_bounded_with_rules`, `MultipartConstraints`, `MultipartBodyBuilder`,
+`MultipartBody`, `BoundedVecSink`, `SecureSseEventDecoder`, and `SecureFormStreamDecoder`;
+`std` enables `SecureBodyReader`, `SecureBodyWriter`, `CompactSecureBodyWriter`,
+`BodyStreamReader`, `ReadBody`, `Channel`, `Sender`, `StdMonotonicClock`,
+`SecureMultipartReader`, `SecureMultipartField`, `SecureMultipartWriter`,
+`RandomBoundaryEncoder`, `SecureFormReader`, `SecureFormWriter`, `SecureSseReader`,
+and `SecureSseWriter`).
 
 ## Quickstart
 
@@ -152,6 +153,9 @@ models).
   - Inbound O(1) `TrailerAllowlist` (`parse_trailer_header`, `SecureAllowlistConfig`, `validate_trailers_with_allowlist`).
   - `std`-gated `SecureBodyReader` (`BodyReader<R, SecureBodyConfig, BUF>`), plus `BodyReader` / `BodyWriter` re-exports.
   - `alloc`-gated `CollectedBody`, `collect_secure_body_bounded`, `BoundedVecSink`, and `SecureSseEventDecoder`.
+- **Slow-body / trickle-read timeout guards** (`timeout` module, re-exported at crate root):
+  - `no_std`, zero-allocation `BodyClock`, `BodyTimeoutConfig` (idle timeout, total deadline, minimum throughput with grace period), `BodyTimeoutError`, `BodyTimeoutGuard`, `TimeoutBody`, `TimeoutBodyError`, and `SecureTimeoutConfig` (`SecureBodyConfig::with_timeout`).
+  - `std`-gated `StdMonotonicClock` (`TimeoutBody::with_std_clock`, `SecureTimeoutConfig::wrap_body_std`).
 
 ## Defaults (`SecureBodyConfig`)
 

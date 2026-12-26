@@ -10,7 +10,7 @@
 //! ```
 
 use marbhttp_header_secure::{
-    _swar::{u64_dec_len, word_has_mask, write_u64_slice},
+    _swar::{u64_dec_len, word_has_mask},
     bail_if,
     binary_http::write_atomic,
     doc_struct_enum, parse_content_length, ByteSink, SinkOverflow,
@@ -125,24 +125,22 @@ impl SseDecoder {
         self.total_bytes = next;
         Ok(())
     }
-    #[doc = "Advances SSE decoding on `buf`, yielding the next [`SseStep`] and exact wire bytes consumed."]
-    #[inline]
-    pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<SS<'a>, SE> {
+    #[inline(always)]
+    fn prepare_start(&mut self, buf: &[u8]) -> Result<Option<usize>, SE> {
         if matches!(self.state, SseState::Errored) {
             return Err(self.latched());
         }
         let mut pos = 0usize;
         if matches!(self.state, SseState::Start) {
             if buf.is_empty() {
-                return Ok(SS::Incomplete { consumed: 0 });
+                return Ok(None);
             } else if buf[0] == 0xEF {
                 if buf.len() < 3 {
-                    return Ok(if buf.len() == 2 && buf[1] != 0xBB {
+                    if buf.len() == 2 && buf[1] != 0xBB {
                         self.state = SseState::Line;
-                        self.step_lines(buf, 0)?
-                    } else {
-                        SS::Incomplete { consumed: 0 }
-                    });
+                        return Ok(Some(0));
+                    }
+                    return Ok(None);
                 } else if buf[1] == 0xBB && buf[2] == 0xBF {
                     self.charge_stream(3)?;
                     pos = 3;
@@ -150,6 +148,14 @@ impl SseDecoder {
             }
             self.state = SseState::Line;
         }
+        Ok(Some(pos))
+    }
+    #[doc = "Advances SSE decoding on `buf`, yielding the next [`SseStep`] and exact wire bytes consumed."]
+    #[inline]
+    pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<SS<'a>, SE> {
+        let Some(pos) = self.prepare_start(buf)? else {
+            return Ok(SS::Incomplete { consumed: 0 });
+        };
         self.step_lines(buf, pos)
     }
     #[inline]
@@ -340,6 +346,25 @@ impl<'a> SseEvent<'a> {
     }
 }
 #[inline(always)]
+fn fmt_u64_back(mut v: u64, dst: &mut [u8]) {
+    let mut p = dst.len();
+    while p > 0 {
+        p -= 1;
+        dst[p] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+}
+#[cold]
+#[inline(never)]
+fn write_retry_line_fallback<S: ByteSink + ?Sized>(millis: u64, n: usize, out: &mut S) -> Result<(), SE> {
+    let mut tmp = [0u8; 28];
+    tmp[..7].copy_from_slice(b"retry: ");
+    fmt_u64_back(millis, &mut tmp[7..7 + n]);
+    tmp[7 + n] = b'\n';
+    out.try_extend_from_slice(&tmp[..8 + n])?;
+    Ok(())
+}
+#[inline(always)]
 fn write_prefixed_line<S: ByteSink + ?Sized>(prefix: &[u8], val: &[u8], out: &mut S) -> Result<(), SE> {
     let total = prefix.len().checked_add(val.len()).and_then(|n| n.checked_add(1)).ok_or(SE::SinkOverflow)?;
     if !out.claim_is_zero_fill()
@@ -428,7 +453,7 @@ impl SseEncoder {
         Ok(self.record(n))
     }
     #[inline(always)]
-    fn write_event_headers<S: ByteSink + ?Sized>(ev: &SseEvent<'_>, retry_digits: &[u8], out: &mut S) -> Result<(), SE> {
+    fn write_event_headers<S: ByteSink + ?Sized>(ev: &SseEvent<'_>, retry_len: usize, out: &mut S) -> Result<(), SE> {
         if let Some(t) = ev.comment {
             if t.is_empty() {
                 out.try_extend_from_slice(b":\n")?;
@@ -442,14 +467,14 @@ impl SseEncoder {
         if let Some(id) = ev.id {
             write_prefixed_line(b"id: ", id, out)?;
         }
-        if ev.retry.is_some() {
-            write_prefixed_line(b"retry: ", retry_digits, out)?;
+        if let Some(ms) = ev.retry {
+            write_retry_line_fallback(ms, retry_len, out)?;
         }
         Ok(())
     }
     #[inline(always)]
     fn encode_event_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, cfg: Option<&SseConfig>, mut fields: usize, mut ev_bytes: usize, mut c_bytes: usize, out: &mut S) -> Result<usize, SE> {
-        let (base_wire, mut wire, mut base_len, mut rtmp) = (self.wire_written, 0usize, 0usize, [0u8; 20]);
+        let (base_wire, mut wire, mut base_len) = (self.wire_written, 0usize, 0usize);
         macro_rules! check_field {
             ($ll:expr) => {
                 if CHECK && let Some(c) = cfg {
@@ -496,7 +521,7 @@ impl SseEncoder {
             base_len = base_len.checked_add(5).and_then(|n| n.checked_add(id.len())).ok_or(SE::SinkOverflow)?;
         }
         let rn = if let Some(ms) = ev.retry {
-            let r = write_u64_slice(ms, &mut rtmp).unwrap_or(0);
+            let r = u64_dec_len(ms) as usize;
             check_field!(7usize + r);
             base_len = base_len.checked_add(8 + r).ok_or(SE::SinkOverflow)?;
             r
@@ -543,8 +568,13 @@ impl SseEncoder {
                 if let Some(id) = ev.id {
                     put_line!(b"id: ", id);
                 }
-                if ev.retry.is_some() {
-                    put_line!(b"retry: ", &rtmp[..rn]);
+                if let Some(ms) = ev.retry {
+                    dst[p..p + 7].copy_from_slice(b"retry: ");
+                    p += 7;
+                    fmt_u64_back(ms, &mut dst[p..p + rn]);
+                    p += rn;
+                    dst[p] = b'\n';
+                    p += 1;
                 }
                 if ev.data.is_empty() {
                     dst[p..p + 6].copy_from_slice(b"data:\n");
@@ -557,7 +587,7 @@ impl SseEncoder {
             }
             let n = write_atomic(out, |out| -> Result<(), SE> {
                 out.reserve(total);
-                Self::write_event_headers(ev, &rtmp[..rn], out)?;
+                Self::write_event_headers(ev, rn, out)?;
                 if ev.data.is_empty() {
                     out.try_extend_from_slice(b"data:\n\n")?;
                 } else {
@@ -571,7 +601,7 @@ impl SseEncoder {
         }
         let n = write_atomic(out, |out| -> Result<(), SE> {
             out.reserve(base_len.saturating_add(ev.data.len()).saturating_add(24));
-            Self::write_event_headers(ev, &rtmp[..rn], out)?;
+            Self::write_event_headers(ev, rn, out)?;
             Self::write_data_raw::<CHECK, _>(base_wire, ev.data, first_eol, cfg, (&mut fields, &mut ev_bytes, &mut wire), out)?;
             if CHECK && let Some(c) = cfg {
                 wire = wire.saturating_add(1);
@@ -609,38 +639,22 @@ impl SseEncoder {
     }
     #[doc(hidden)]
     #[inline]
-    pub fn write_retry_digits<S: ByteSink + ?Sized>(&mut self, digits: &[u8], out: &mut S) -> Result<usize, SE> {
-        let mut tmp = [0u8; 28];
-        let n = digits.len().min(20);
-        tmp[..7].copy_from_slice(b"retry: ");
-        tmp[7..7 + n].copy_from_slice(&digits[..n]);
-        tmp[7 + n] = b'\n';
-        out.try_extend_from_slice(&tmp[..8 + n])?;
+    pub fn retry_with_len<S: ByteSink + ?Sized>(&mut self, millis: u64, n: usize, out: &mut S) -> Result<usize, SE> {
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(8 + n)
+        {
+            dst[..7].copy_from_slice(b"retry: ");
+            fmt_u64_back(millis, &mut dst[7..7 + n]);
+            dst[7 + n] = b'\n';
+            return Ok(self.record(8 + n));
+        }
+        write_retry_line_fallback(millis, n, out)?;
         Ok(self.record(8 + n))
     }
     #[doc = "Writes a `retry: <millis>\\n` line."]
     #[inline]
     pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE> {
-        let n = u64_dec_len(millis) as usize;
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(8 + n)
-        {
-            dst[..7].copy_from_slice(b"retry: ");
-            let (mut v, mut p) = (millis, 7 + n);
-            while p > 7 {
-                p -= 1;
-                dst[p] = b'0' + (v % 10) as u8;
-                v /= 10;
-            }
-            dst[7 + n] = b'\n';
-            return Ok(self.record(8 + n));
-        }
-        let mut tmp = [0u8; 28];
-        tmp[..7].copy_from_slice(b"retry: ");
-        let d = write_u64_slice(millis, &mut tmp[7..27]).unwrap_or(0);
-        tmp[7 + d] = b'\n';
-        out.try_extend_from_slice(&tmp[..8 + d])?;
-        Ok(self.record(8 + d))
+        self.retry_with_len(millis, u64_dec_len(millis) as usize, out)
     }
     #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."]
     #[inline]
@@ -884,35 +898,37 @@ impl SseEventDecoder {
     }
     #[inline]
     fn step_until_dispatch(&mut self, buf: &[u8]) -> Result<(bool, usize), SE> {
-        let mut pos = 0usize;
+        let Some(mut pos) = self.decoder.prepare_start(buf)? else {
+            return Ok((false, 0));
+        };
         loop {
-            match self.decoder.step(&buf[pos..])? {
+            match self.decoder.step_lines(buf, pos)? {
                 SS::Data { data, consumed } => {
                     if self.has_data {
                         self.data.push(b'\n');
                     }
                     self.data.extend_from_slice(data);
                     self.has_data = true;
-                    pos += consumed;
+                    pos = consumed;
                 }
                 SS::EventType { event, consumed } => {
                     self.event_type.clear();
                     self.event_type.extend_from_slice(event);
-                    pos += consumed;
+                    pos = consumed;
                 }
                 SS::Id { id, consumed } => {
                     self.pending_id.clear();
                     self.pending_id.extend_from_slice(id);
                     self.has_pending_id = true;
-                    pos += consumed;
+                    pos = consumed;
                 }
                 SS::Retry { millis, consumed } => {
                     (self.retry, self.event_retry) = (Some(millis), Some(millis));
-                    pos += consumed;
+                    pos = consumed;
                 }
-                SS::Comment { consumed, .. } => pos += consumed,
+                SS::Comment { consumed, .. } => pos = consumed,
                 SS::Dispatch { consumed } => {
-                    pos += consumed;
+                    pos = consumed;
                     if self.has_pending_id {
                         core::mem::swap(&mut self.last_event_id, &mut self.pending_id);
                         self.pending_id.clear();
@@ -926,7 +942,7 @@ impl SseEventDecoder {
                     self.has_data = false;
                     return Ok((true, pos));
                 }
-                SS::Incomplete { consumed } => return Ok((false, pos + consumed)),
+                SS::Incomplete { consumed } => return Ok((false, consumed)),
             }
         }
     }

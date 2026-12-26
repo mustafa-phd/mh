@@ -14,7 +14,7 @@ pub use marbhttp_body::multipart::{
     MultipartError, MultipartFieldRules, MultipartPolicy, MultipartRuleMatcher, MultipartStep, MultipartStreamDecoder, MultipartStreamEncoder, MAX_BOUNDARY_LEN,
 };
 #[cfg(feature = "alloc")]
-pub use marbhttp_body::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartConstraints};
+pub use marbhttp_body::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartBody, MultipartBodyBuilder, MultipartConstraints};
 use marbhttp_body::multipart::{MultipartDecoder, MultipartEncoder};
 #[cfg(feature = "std")]
 pub use marbhttp_body::multipart::{MultipartField, MultipartPartWriter, MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};

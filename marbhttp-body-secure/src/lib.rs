@@ -20,6 +20,7 @@ extern crate alloc;
 pub mod form;
 pub mod multipart;
 pub mod sse;
+pub mod timeout;
 #[cfg(feature = "alloc")]
 pub use crate::form::collect_form_bounded;
 #[cfg(feature = "std")]
@@ -35,6 +36,9 @@ pub use crate::sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseStr
 pub use crate::sse::{SecureSseEventDecoder, SseStreamDecoder};
 #[cfg(feature = "std")]
 pub use crate::sse::{SecureSseReader, SecureSseWriter, SseReadError, SseWriteError};
+#[cfg(feature = "std")]
+pub use crate::timeout::StdMonotonicClock;
+pub use crate::timeout::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard, SecureTimeoutConfig, TimeoutBody, TimeoutBodyError};
 pub use marbhttp_body::{
     body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, ndjson, outbound_request_framing, outbound_response_framing, Body, BodyDataIter, BodyFrame,
     BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, DecodedChunked, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair, IterBody,
@@ -800,6 +804,17 @@ impl marbhttp_body::EncodePolicy for SecureEncodePolicy {
     }
 }
 impl_default!(SecureAllowlistEncodePolicy<'_> => Self::new(SC::new(), None); SecureEncodePolicy => Self::new(SC::new()); ChunkedEncoder => Self::new(););
+#[cold]
+#[inline(never)]
+fn validate_large_allowlist(allowlist: &[&[u8]]) -> Result<(), EncodeError> {
+    TrailerAllowlist::try_from_slice(allowlist).map(|_| ())
+}
+#[cold]
+#[inline(never)]
+fn finish_with_large_allowlist<C, I>(ctx: C, chained: I, allowlist: &[&[u8]], on_large: impl FnOnce(C, I, &TrailerAllowlist<'_>) -> Result<usize, EncodeError>) -> Result<usize, EncodeError> {
+    let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
+    on_large(ctx, chained, &compiled)
+}
 #[inline]
 fn finish_with_slice_allowlist<'a, C, I>(
     ctx: C, trailers: I, allowlist: &[&[u8]], on_empty: impl FnOnce(C) -> Result<usize, EncodeError>,
@@ -812,7 +827,7 @@ where
     let mut iter = trailers.into_iter();
     let Some(first) = iter.next() else {
         if allowlist.len() > MAX_CUSTOM_ALLOWLIST {
-            TrailerAllowlist::try_from_slice(allowlist)?;
+            validate_large_allowlist(allowlist)?;
         }
         return on_empty(ctx);
     };
@@ -820,8 +835,7 @@ where
     if allowlist.len() <= MAX_CUSTOM_ALLOWLIST {
         on_small(ctx, chained)
     } else {
-        let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
-        on_large(ctx, chained, &compiled)
+        finish_with_large_allowlist(ctx, chained, allowlist, on_large)
     }
 }
 macro_rules! pub_fns { ($($name:ident $([$($g:tt)*])? ($($p:ident: $pt:ty),*) -> $ret:ty : $doc:literal => $body:expr;)*) => { $(#[doc = $doc] #[inline] pub fn $name $(<$($g)*>)? ($($p: $pt),*) -> $ret { $body })* }; }

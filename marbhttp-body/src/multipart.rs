@@ -1581,41 +1581,6 @@ fn push_escaped_quoted<S: ByteSink + ?Sized>(s: &[u8], b: &mut BatchSink<'_, S>)
     }
     Ok(())
 }
-#[inline]
-fn write_escaped_to_slice(s: &[u8], mut clean: usize, dst: &mut [u8]) -> usize {
-    let (mut i, mut p) = (0, 0);
-    loop {
-        if clean > 0 {
-            dst[p..p + clean].copy_from_slice(&s[i..i + clean]);
-            p += clean;
-            i += clean;
-        }
-        if i >= s.len() {
-            return p;
-        }
-        dst[p] = b'\\';
-        dst[p + 1] = s[i];
-        p += 2;
-        i += 1;
-        clean = scan_clean_quoted(&s[i..]);
-    }
-}
-#[inline]
-fn write_escaped_to_sink<S: ByteSink + ?Sized>(s: &[u8], mut clean: usize, out: &mut S) -> Result<(), ME> {
-    let mut i = 0;
-    loop {
-        if clean > 0 {
-            out.try_extend_from_slice(&s[i..i + clean])?;
-            i += clean;
-        }
-        if i >= s.len() {
-            return Ok(());
-        }
-        out.try_extend_from_slice(&[b'\\', s[i]])?;
-        i += 1;
-        clean = scan_clean_quoted(&s[i..]);
-    }
-}
 #[doc = "Metadata for one `multipart/form-data` part used to compute exact wire `Content-Length` via [`MultipartEncoder::form_data_wire_len`]."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormPartSpec<'a> {
@@ -1725,20 +1690,6 @@ fn write_segments<S: ByteSink + ?Sized>(out: &mut S, segs: &[&[u8]]) -> Result<u
         }
         Ok(())
     })
-}
-#[inline]
-fn write_claimed_or_atomic<S: ByteSink + ?Sized>(out: &mut S, total: usize, on_slice: impl FnOnce(&mut [u8]), on_sink: impl FnOnce(&mut S) -> Result<(), ME>) -> Result<usize, ME> {
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
-        on_slice(dst);
-        Ok(total)
-    } else {
-        write_atomic(out, |o| {
-            o.reserve(total);
-            on_sink(o)
-        })
-    }
 }
 #[inline(always)]
 fn copy_at(dst: &mut [u8], p: &mut usize, s: &[u8]) {
@@ -1941,6 +1892,42 @@ impl MultipartEncoder {
         let n = write_segments(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"", fn_pre, fn_val, fn_suf, ct_pre, ct_val, b"\r\n\r\n"])?;
         self.commit_part(n)
     }
+    #[inline]
+    fn write_utf8_filename_params<S: ByteSink + ?Sized>(fb: &[u8], pref: usize, b: &mut BatchSink<'_, S>) -> Result<(), ME> {
+        if pref == fb.len() {
+            return b.put(&[b"; filename=\"", fb, b"\"; filename*=UTF-8''", fb]);
+        }
+        b.put(&[b"; filename=\"", &fb[..pref]])?;
+        let mut i = pref;
+        while i < fb.len() {
+            let s = i;
+            while i < fb.len() && is_safe_q(fb[i]) {
+                i += 1;
+            }
+            if i > s {
+                b.push(&fb[s..i])?;
+            }
+            let Some(&c) = fb.get(i) else { break };
+            bail_if!(is_strict_ctl(c), ME::InvalidField);
+            b.push(b"_")?;
+            i += 1;
+        }
+        b.put(&[b"\"; filename*=UTF-8''", &fb[..pref]])?;
+        let mut j = pref;
+        while j < fb.len() {
+            let s = j;
+            while j < fb.len() && is_attr_char(fb[j]) {
+                j += 1;
+            }
+            if j > s {
+                b.push(&fb[s..j])?;
+            }
+            let Some(&c) = fb.get(j) else { break };
+            b.push(&[b'%', HEX_UPPER[(c >> 4) as usize], HEX_UPPER[(c & 0xF) as usize]])?;
+            j += 1;
+        }
+        Ok(())
+    }
     #[doc(hidden)]
     #[inline]
     pub fn start_form_part_utf8_checked<'a, S: ByteSink + ?Sized>(
@@ -1948,172 +1935,42 @@ impl MultipartEncoder {
         check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut extra = extra_headers.into_iter();
-        if let Some(first) = extra.next() {
-            return self.emit_form_part(content_type, core::iter::once(first).chain(extra), out, check, |b| {
-                bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
-                b.put(&[name, b"\""])?;
-                if let Some(fb) = filename_utf8.map(str::as_bytes) {
-                    let mut p = 0usize;
-                    while p < fb.len() && is_attr_char(fb[p]) {
-                        p += 1;
-                    }
-                    if p == fb.len() {
-                        return b.put(&[b"; filename=\"", fb, b"\"; filename*=UTF-8''", fb]);
-                    }
-                    b.put(&[b"; filename=\"", &fb[..p]])?;
-                    let mut i = p;
-                    while i < fb.len() {
-                        let s = i;
-                        while i < fb.len() && is_safe_q(fb[i]) {
-                            i += 1;
-                        }
-                        if i > s {
-                            b.push(&fb[s..i])?;
-                        }
-                        let Some(&c) = fb.get(i) else { break };
-                        bail_if!(is_strict_ctl(c), ME::InvalidField);
-                        b.push(b"_")?;
-                        i += 1;
-                    }
-                    b.put(&[b"\"; filename*=UTF-8''", &fb[..p]])?;
-                    let mut j = p;
-                    while j < fb.len() {
-                        let s = j;
-                        while j < fb.len() && is_attr_char(fb[j]) {
-                            j += 1;
-                        }
-                        if j > s {
-                            b.push(&fb[s..j])?;
-                        }
-                        let Some(&c) = fb.get(j) else { break };
-                        b.push(&[b'%', HEX_UPPER[(c >> 4) as usize], HEX_UPPER[(c & 0xF) as usize]])?;
-                        j += 1;
-                    }
-                }
-                Ok(())
-            });
-        }
-        bail_if!(self.is_finished(), ME::AlreadyFinished);
-        bail_if!(!is_safe_quoted_param(name) || content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
-        let (pre, bnd) = (self.delim_prefix(), self.boundary());
-        let (ct_pre, ct_val) = match content_type {
-            Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
-            None => (b"".as_slice(), b"".as_slice()),
-        };
-        let n = match filename_utf8.map(str::as_bytes) {
-            None => write_segments(out, &[pre, bnd, b"\r\nContent-Disposition: form-data; name=\"", name, b"\"", ct_pre, ct_val, b"\r\n\r\n"])?,
-            Some(fb) => {
+        let first_extra = extra.next();
+        if first_extra.is_none() {
+            if let Some(fb) = filename_utf8.map(str::as_bytes) {
                 let mut pref = 0usize;
                 while pref < fb.len() && is_attr_char(fb[pref]) {
                     pref += 1;
                 }
                 if pref == fb.len() {
-                    write_segments(out, &[pre, bnd, b"\r\nContent-Disposition: form-data; name=\"", name, b"\"; filename=\"", fb, b"\"; filename*=UTF-8''", fb, ct_pre, ct_val, b"\r\n\r\n"])?
-                } else if fb.len() <= 128 {
-                    let (mut ascii_buf, mut ext_buf, mut ext_len) = ([0u8; 128], [0u8; 384], pref);
-                    ascii_buf[..pref].copy_from_slice(&fb[..pref]);
-                    ext_buf[..pref].copy_from_slice(&fb[..pref]);
-                    for (idx, &c) in fb[pref..].iter().enumerate() {
-                        bail_if!(is_strict_ctl(c), ME::InvalidField);
-                        ascii_buf[pref + idx] = if is_safe_q(c) { c } else { b'_' };
-                        if is_attr_char(c) {
-                            ext_buf[ext_len] = c;
-                            ext_len += 1;
-                        } else {
-                            (ext_buf[ext_len], ext_buf[ext_len + 1], ext_buf[ext_len + 2]) = (b'%', HEX_UPPER[(c >> 4) as usize], HEX_UPPER[(c & 0xF) as usize]);
-                            ext_len += 3;
-                        }
-                    }
-                    write_segments(
+                    bail_if!(self.is_finished(), ME::AlreadyFinished);
+                    bail_if!(!is_safe_quoted_param(name) || content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
+                    let (ct_pre, ct_val) = match content_type {
+                        Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
+                        None => (b"".as_slice(), b"".as_slice()),
+                    };
+                    let n = write_segments(
                         out,
-                        &[pre, bnd, b"\r\nContent-Disposition: form-data; name=\"", name, b"\"; filename=\"", &ascii_buf[..fb.len()], b"\"; filename*=UTF-8''", &ext_buf[..ext_len], ct_pre, ct_val, b"\r\n\r\n"],
-                    )?
-                } else {
-                    let mut ext_len = fb.len();
-                    for &c in &fb[pref..] {
-                        bail_if!(is_strict_ctl(c), ME::InvalidField);
-                        if !is_attr_char(c) {
-                            ext_len = ext_len.saturating_add(2);
-                        }
-                    }
-                    let total = (pre.len() + bnd.len() + 77).saturating_add(name.len()).saturating_add(fb.len()).saturating_add(ext_len).saturating_add(content_type.map_or(0, |ct| 16usize.saturating_add(ct.len())));
-                    write_claimed_or_atomic(
-                        out,
-                        total,
-                        |dst| {
-                            let mut p = 0;
-                            for s in [pre, bnd, b"\r\nContent-Disposition: form-data; name=\"", name, b"\"; filename=\"", &fb[..pref]] {
-                                copy_at(dst, &mut p, s);
-                            }
-                            for &c in &fb[pref..] {
-                                dst[p] = if is_safe_q(c) { c } else { b'_' };
-                                p += 1;
-                            }
-                            for s in [b"\"; filename*=UTF-8''".as_slice(), &fb[..pref]] {
-                                copy_at(dst, &mut p, s);
-                            }
-                            for &c in &fb[pref..] {
-                                if is_attr_char(c) {
-                                    dst[p] = c;
-                                    p += 1;
-                                } else {
-                                    copy_at(dst, &mut p, &[b'%', HEX_UPPER[(c >> 4) as usize], HEX_UPPER[(c & 0xF) as usize]]);
-                                }
-                            }
-                            for s in [ct_pre, ct_val, b"\r\n\r\n"] {
-                                if !s.is_empty() {
-                                    copy_at(dst, &mut p, s);
-                                }
-                            }
-                        },
-                        |o| {
-                            for s in [pre, bnd, b"\r\nContent-Disposition: form-data; name=\"", name, b"\"; filename=\"", &fb[..pref]] {
-                                o.try_extend_from_slice(s)?;
-                            }
-                            let mut i = pref;
-                            while i < fb.len() {
-                                let s = i;
-                                while i < fb.len() && is_safe_q(fb[i]) {
-                                    i += 1;
-                                }
-                                if i > s {
-                                    o.try_extend_from_slice(&fb[s..i])?;
-                                }
-                                if i < fb.len() {
-                                    o.try_push(b'_')?;
-                                    i += 1;
-                                }
-                            }
-                            for s in [b"\"; filename*=UTF-8''".as_slice(), &fb[..pref]] {
-                                o.try_extend_from_slice(s)?;
-                            }
-                            let mut j = pref;
-                            while j < fb.len() {
-                                let s = j;
-                                while j < fb.len() && is_attr_char(fb[j]) {
-                                    j += 1;
-                                }
-                                if j > s {
-                                    o.try_extend_from_slice(&fb[s..j])?;
-                                }
-                                if j < fb.len() {
-                                    let c = fb[j];
-                                    o.try_extend_from_slice(&[b'%', HEX_UPPER[(c >> 4) as usize], HEX_UPPER[(c & 0xF) as usize]])?;
-                                    j += 1;
-                                }
-                            }
-                            for s in [ct_pre, ct_val, b"\r\n\r\n"] {
-                                if !s.is_empty() {
-                                    o.try_extend_from_slice(s)?;
-                                }
-                            }
-                            Ok(())
-                        },
-                    )?
+                        &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"; filename=\"", fb, b"\"; filename*=UTF-8''", fb, ct_pre, ct_val, b"\r\n\r\n"],
+                    )?;
+                    return self.commit_part(n);
                 }
+            } else {
+                return self.start_form_part_checked(name, None, content_type, core::iter::empty(), out, check);
             }
-        };
-        self.commit_part(n)
+        }
+        self.emit_form_part(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
+            bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
+            b.put(&[name, b"\""])?;
+            if let Some(fb) = filename_utf8.map(str::as_bytes) {
+                let mut pref = 0usize;
+                while pref < fb.len() && is_attr_char(fb[pref]) {
+                    pref += 1;
+                }
+                Self::write_utf8_filename_params(fb, pref, b)?;
+            }
+            Ok(())
+        })
     }
     #[doc = "Starts a new generic multipart part with validated `headers`, returning wire bytes written."]
     pub fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, ME> {
@@ -2187,79 +2044,20 @@ impl MultipartEncoder {
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut extra = extra_headers.into_iter();
-        if let Some(first) = extra.next() {
-            return self.emit_form_part(content_type, core::iter::once(first).chain(extra), out, check, |b| {
-                push_escaped_quoted(name, b)?;
-                b.push(b"\"")?;
-                if let Some(f) = filename {
-                    b.push(b"; filename=\"")?;
-                    push_escaped_quoted(f, b)?;
-                    b.push(b"\"")?;
-                }
-                Ok(())
-            });
+        let first_extra = extra.next();
+        if first_extra.is_none() && scan_clean_quoted(name) == name.len() && filename.is_none_or(|f| scan_clean_quoted(f) == f.len()) {
+            return self.start_form_part_checked(name, filename, content_type, core::iter::empty(), out, check);
         }
-        bail_if!(self.is_finished(), ME::AlreadyFinished);
-        bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
-        let n_clean = scan_clean_quoted(name);
-        let n_len = if n_clean == name.len() { name.len() } else { escaped_quoted_len(name).ok_or(ME::InvalidField)? };
-        let fn_info = match filename {
-            Some(f) => {
-                let fc = scan_clean_quoted(f);
-                Some((f, fc, if fc == f.len() { f.len() } else { escaped_quoted_len(f).ok_or(ME::InvalidField)? }))
+        self.emit_form_part(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
+            push_escaped_quoted(name, b)?;
+            b.push(b"\"")?;
+            if let Some(f) = filename {
+                b.push(b"; filename=\"")?;
+                push_escaped_quoted(f, b)?;
+                b.push(b"\"")?;
             }
-            None => None,
-        };
-        let (pre, bnd) = (self.delim_prefix(), self.boundary());
-        let (ct_pre, ct_val) = match content_type {
-            Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
-            None => (b"".as_slice(), b"".as_slice()),
-        };
-        let total =
-            (pre.len() + bnd.len() + 45).saturating_add(n_len).saturating_add(fn_info.map_or(0, |(_, _, fl)| 13usize.saturating_add(fl))).saturating_add(content_type.map_or(0, |ct| 16usize.saturating_add(ct.len())));
-        let n = write_claimed_or_atomic(
-            out,
-            total,
-            |dst| {
-                let mut p = 0;
-                for s in [pre, bnd, b"\r\nContent-Disposition: form-data; name=\""] {
-                    copy_at(dst, &mut p, s);
-                }
-                p += write_escaped_to_slice(name, n_clean, &mut dst[p..]);
-                dst[p] = b'"';
-                p += 1;
-                if let Some((f, fc, _)) = fn_info {
-                    copy_at(dst, &mut p, b"; filename=\"");
-                    p += write_escaped_to_slice(f, fc, &mut dst[p..]);
-                    dst[p] = b'"';
-                    p += 1;
-                }
-                for s in [ct_pre, ct_val, b"\r\n\r\n"] {
-                    if !s.is_empty() {
-                        copy_at(dst, &mut p, s);
-                    }
-                }
-            },
-            |o| {
-                for s in [pre, bnd, b"\r\nContent-Disposition: form-data; name=\""] {
-                    o.try_extend_from_slice(s)?;
-                }
-                write_escaped_to_sink(name, n_clean, o)?;
-                o.try_push(b'"')?;
-                if let Some((f, fc, _)) = fn_info {
-                    o.try_extend_from_slice(b"; filename=\"")?;
-                    write_escaped_to_sink(f, fc, o)?;
-                    o.try_push(b'"')?;
-                }
-                for s in [ct_pre, ct_val, b"\r\n\r\n"] {
-                    if !s.is_empty() {
-                        o.try_extend_from_slice(s)?;
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        self.commit_part(n)
+            Ok(())
+        })
     }
     #[doc = "Starts a `multipart/form-data` part, safely backslash-escaping `\"` and `\\` in `name` and `filename` while rejecting control characters."]
     pub fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(
@@ -3239,3 +3037,354 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> std::io::Write for MultipartP
         self.writer.writer.flush()
     }
 }
+
+#[cfg(feature = "alloc")]
+mod body_builder {
+    use alloc::boxed::Box;
+    use alloc::collections::VecDeque;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use core::fmt;
+
+    use super::{MultipartEncoder, MultipartError as ME};
+    use crate::body::{Body, BodyFrame};
+    use crate::SizeHint;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MultipartKind {
+        FormData,
+        ByteRanges,
+    }
+
+    trait ErasedPartBody<E> {
+        fn next_data(&mut self) -> Result<Option<Vec<u8>>, E>;
+    }
+
+    struct PartBodyAdapter<B>(B);
+
+    impl<B, E> ErasedPartBody<E> for PartBodyAdapter<B>
+    where
+        B: Body<Error = E>,
+        B::Data: Into<Vec<u8>>,
+    {
+        fn next_data(&mut self) -> Result<Option<Vec<u8>>, E> {
+            loop {
+                match self.0.next_frame()? {
+                    Some(BodyFrame::Data(d)) => {
+                        let v: Vec<u8> = d.into();
+                        if !v.is_empty() {
+                            return Ok(Some(v));
+                        }
+                    }
+                    Some(BodyFrame::Trailers(_)) => continue,
+                    None => return Ok(None),
+                }
+            }
+        }
+    }
+
+    enum PartPayload<E> {
+        Bytes(Vec<u8>),
+        Stream(Box<dyn ErasedPartBody<E>>),
+    }
+
+    struct QueuedPart<E> {
+        header: Vec<u8>,
+        payload: PartPayload<E>,
+    }
+
+    fn format_content_type(encoder: &MultipartEncoder, kind: MultipartKind) -> String {
+        let prefix = match kind {
+            MultipartKind::FormData => b"multipart/form-data; boundary=".as_slice(),
+            MultipartKind::ByteRanges => b"multipart/byteranges; boundary=".as_slice(),
+        };
+        let b = encoder.boundary();
+        let needs_q = super::boundary_needs_quotes(b);
+        let mut out = Vec::with_capacity(prefix.len() + b.len() + if needs_q { 2 } else { 0 });
+        out.extend_from_slice(prefix);
+        if needs_q {
+            out.push(b'"');
+            out.extend_from_slice(b);
+            out.push(b'"');
+        } else {
+            out.extend_from_slice(b);
+        }
+        String::from_utf8(out).unwrap_or_default()
+    }
+
+    #[inline]
+    fn add_hint(lower: &mut u64, upper: &mut Option<u64>, hint: SizeHint) {
+        *lower = lower.saturating_add(hint.lower());
+        *upper = match (*upper, hint.upper()) {
+            (Some(a), Some(b)) => a.checked_add(b),
+            _ => None,
+        };
+    }
+
+    /// Pull-based streaming multipart [`Body`] builder supporting both `multipart/form-data` and `multipart/byteranges`.
+    ///
+    /// Computes an exact [`SizeHint`] whenever all parts have known sizes (including in-memory fields/files and sized streaming parts).
+    pub struct MultipartBodyBuilder<E = core::convert::Infallible> {
+        encoder: MultipartEncoder,
+        kind: MultipartKind,
+        parts: VecDeque<QueuedPart<E>>,
+        lower: u64,
+        upper: Option<u64>,
+    }
+
+    impl<E> fmt::Debug for MultipartBodyBuilder<E> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("MultipartBodyBuilder").field("boundary", &self.encoder.boundary()).field("kind", &self.kind).field("parts", &self.parts.len()).field("lower", &self.lower).field("upper", &self.upper).finish()
+        }
+    }
+
+    impl<E> MultipartBodyBuilder<E> {
+        /// Creates a new `multipart/form-data` body builder after validating `boundary` per RFC 2046.
+        #[inline]
+        pub fn new(boundary: &[u8]) -> Result<Self, ME> {
+            Ok(Self { encoder: MultipartEncoder::new(boundary)?, kind: MultipartKind::FormData, parts: VecDeque::new(), lower: 0, upper: Some(0) })
+        }
+
+        /// Creates a new `multipart/form-data` body builder with a 60-character lowercase hex boundary derived from 30 caller-supplied CSPRNG bytes.
+        #[inline]
+        pub const fn from_random_bytes(bytes: [u8; 30]) -> Self {
+            Self { encoder: MultipartEncoder::from_random_bytes(bytes), kind: MultipartKind::FormData, parts: VecDeque::new(), lower: 0, upper: Some(0) }
+        }
+
+        /// Creates a new `multipart/form-data` body builder with a random 60-character lowercase hex boundary.
+        #[cfg(feature = "std")]
+        #[inline]
+        pub fn with_random_boundary() -> Self {
+            Self { encoder: MultipartEncoder::with_random_boundary(), kind: MultipartKind::FormData, parts: VecDeque::new(), lower: 0, upper: Some(0) }
+        }
+
+        /// Creates a new `multipart/byteranges` body builder after validating `boundary` per RFC 2046.
+        #[inline]
+        pub fn byteranges(boundary: &[u8]) -> Result<Self, ME> {
+            Ok(Self { encoder: MultipartEncoder::new(boundary)?, kind: MultipartKind::ByteRanges, parts: VecDeque::new(), lower: 0, upper: Some(0) })
+        }
+
+        /// Creates a new `multipart/byteranges` body builder with a 60-character lowercase hex boundary derived from 30 caller-supplied CSPRNG bytes.
+        #[inline]
+        pub const fn byteranges_from_random_bytes(bytes: [u8; 30]) -> Self {
+            Self { encoder: MultipartEncoder::from_random_bytes(bytes), kind: MultipartKind::ByteRanges, parts: VecDeque::new(), lower: 0, upper: Some(0) }
+        }
+
+        /// Creates a new `multipart/byteranges` body builder with a random 60-character lowercase hex boundary.
+        #[cfg(feature = "std")]
+        #[inline]
+        pub fn byteranges_with_random_boundary() -> Self {
+            Self { encoder: MultipartEncoder::with_random_boundary(), kind: MultipartKind::ByteRanges, parts: VecDeque::new(), lower: 0, upper: Some(0) }
+        }
+
+        /// Returns the validated boundary bytes.
+        #[inline(always)]
+        pub fn boundary(&self) -> &[u8] {
+            self.encoder.boundary()
+        }
+
+        /// Returns the formatted `Content-Type` header value (`multipart/form-data; boundary=...` or `multipart/byteranges; boundary=...`).
+        #[inline]
+        pub fn content_type(&self) -> String {
+            format_content_type(&self.encoder, self.kind)
+        }
+
+        /// Adds an in-memory `multipart/form-data` field part (`name` and `value`).
+        pub fn field(mut self, name: &[u8], value: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            let mut header = Vec::new();
+            self.encoder.start_form_part(name, None, None, [], &mut header)?;
+            let data = value.into();
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((header.len() + data.len()) as u64));
+            self.parts.push_back(QueuedPart { header, payload: PartPayload::Bytes(data) });
+            Ok(self)
+        }
+
+        /// Adds an in-memory `multipart/form-data` file part with ASCII `filename` and optional `content_type`.
+        pub fn file(mut self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            let mut header = Vec::new();
+            self.encoder.start_form_part(name, Some(filename), content_type, [], &mut header)?;
+            let data = data.into();
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((header.len() + data.len()) as u64));
+            self.parts.push_back(QueuedPart { header, payload: PartPayload::Bytes(data) });
+            Ok(self)
+        }
+
+        /// Adds an in-memory `multipart/form-data` file part with RFC 8187 UTF-8 `filename*` and optional `content_type`.
+        pub fn file_utf8(mut self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            let mut header = Vec::new();
+            self.encoder.start_form_part_utf8(name, Some(filename_utf8), content_type, [], &mut header)?;
+            let data = data.into();
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((header.len() + data.len()) as u64));
+            self.parts.push_back(QueuedPart { header, payload: PartPayload::Bytes(data) });
+            Ok(self)
+        }
+
+        /// Adds a pull-based streaming `multipart/form-data` part backed by any [`Body`].
+        pub fn stream_part<B>(mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, body: B) -> Result<Self, ME>
+        where
+            B: Body<Error = E> + 'static,
+            B::Data: Into<Vec<u8>>,
+        {
+            let mut header = Vec::new();
+            self.encoder.start_form_part(name, filename, content_type, [], &mut header)?;
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(header.len() as u64));
+            add_hint(&mut self.lower, &mut self.upper, body.size_hint());
+            self.parts.push_back(QueuedPart { header, payload: PartPayload::Stream(Box::new(PartBodyAdapter(body))) });
+            Ok(self)
+        }
+
+        /// Adds a pull-based streaming `multipart/form-data` part with RFC 8187 UTF-8 `filename*` backed by any [`Body`].
+        pub fn stream_part_utf8<B>(mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, body: B) -> Result<Self, ME>
+        where
+            B: Body<Error = E> + 'static,
+            B::Data: Into<Vec<u8>>,
+        {
+            let mut header = Vec::new();
+            self.encoder.start_form_part_utf8(name, filename_utf8, content_type, [], &mut header)?;
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(header.len() as u64));
+            add_hint(&mut self.lower, &mut self.upper, body.size_hint());
+            self.parts.push_back(QueuedPart { header, payload: PartPayload::Stream(Box::new(PartBodyAdapter(body))) });
+            Ok(self)
+        }
+
+        /// Adds an in-memory `multipart/byteranges` part with `Content-Type` and `Content-Range: bytes start-end/total`.
+        pub fn byterange_bytes(mut self, content_type: &[u8], start: u64, end: u64, total: u64, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            let mut header = Vec::new();
+            self.encoder.start_byterange_part(content_type, start, end, total, &mut header)?;
+            let data = data.into();
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((header.len() + data.len()) as u64));
+            self.parts.push_back(QueuedPart { header, payload: PartPayload::Bytes(data) });
+            Ok(self)
+        }
+
+        /// Adds a pull-based streaming `multipart/byteranges` part backed by any [`Body`].
+        pub fn byterange_stream<B>(mut self, content_type: &[u8], start: u64, end: u64, total: u64, body: B) -> Result<Self, ME>
+        where
+            B: Body<Error = E> + 'static,
+            B::Data: Into<Vec<u8>>,
+        {
+            let mut header = Vec::new();
+            self.encoder.start_byterange_part(content_type, start, end, total, &mut header)?;
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(header.len() as u64));
+            add_hint(&mut self.lower, &mut self.upper, body.size_hint());
+            self.parts.push_back(QueuedPart { header, payload: PartPayload::Stream(Box::new(PartBodyAdapter(body))) });
+            Ok(self)
+        }
+
+        /// Finalizes the builder into a pull-based streaming [`MultipartBody`] implementing [`Body`].
+        pub fn build(mut self) -> Result<MultipartBody<E>, ME> {
+            let mut closing = Vec::new();
+            self.encoder.finish(&mut closing)?;
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(closing.len() as u64));
+            Ok(MultipartBody { encoder: self.encoder, kind: self.kind, parts: self.parts, active_payload: None, closing: Some(closing), remaining_lower: self.lower, remaining_upper: self.upper, done: false })
+        }
+    }
+
+    /// Pull-based streaming multipart [`Body`] produced by [`MultipartBodyBuilder::build`].
+    pub struct MultipartBody<E = core::convert::Infallible> {
+        encoder: MultipartEncoder,
+        kind: MultipartKind,
+        parts: VecDeque<QueuedPart<E>>,
+        active_payload: Option<PartPayload<E>>,
+        closing: Option<Vec<u8>>,
+        remaining_lower: u64,
+        remaining_upper: Option<u64>,
+        done: bool,
+    }
+
+    impl<E> fmt::Debug for MultipartBody<E> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("MultipartBody").field("boundary", &self.encoder.boundary()).field("kind", &self.kind).field("queued_parts", &self.parts.len()).field("done", &self.done).finish()
+        }
+    }
+
+    impl<E> MultipartBody<E> {
+        /// Returns the validated boundary bytes.
+        #[inline(always)]
+        pub fn boundary(&self) -> &[u8] {
+            self.encoder.boundary()
+        }
+
+        /// Returns the formatted `Content-Type` header value (`multipart/form-data; boundary=...` or `multipart/byteranges; boundary=...`).
+        #[inline]
+        pub fn content_type(&self) -> String {
+            format_content_type(&self.encoder, self.kind)
+        }
+
+        #[inline(always)]
+        fn consume_hint(&mut self, n: usize) {
+            let n = n as u64;
+            self.remaining_lower = self.remaining_lower.saturating_sub(n);
+            if let Some(u) = self.remaining_upper {
+                self.remaining_upper = Some(u.saturating_sub(n));
+            }
+        }
+    }
+
+    impl<E> Body for MultipartBody<E> {
+        type Data = Vec<u8>;
+        type Trailers = ();
+        type Error = E;
+
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            if self.done {
+                return Ok(None);
+            }
+            loop {
+                if let Some(mut active) = self.active_payload.take() {
+                    match &mut active {
+                        PartPayload::Bytes(data) => {
+                            let v = core::mem::take(data);
+                            if !v.is_empty() {
+                                self.consume_hint(v.len());
+                                return Ok(Some(BodyFrame::Data(v)));
+                            }
+                            continue;
+                        }
+                        PartPayload::Stream(stream) => match stream.next_data() {
+                            Ok(Some(chunk)) => {
+                                self.consume_hint(chunk.len());
+                                self.active_payload = Some(active);
+                                return Ok(Some(BodyFrame::Data(chunk)));
+                            }
+                            Ok(None) => continue,
+                            Err(e) => {
+                                self.done = true;
+                                return Err(e);
+                            }
+                        },
+                    }
+                }
+                if let Some(part) = self.parts.pop_front() {
+                    self.active_payload = Some(part.payload);
+                    self.consume_hint(part.header.len());
+                    return Ok(Some(BodyFrame::Data(part.header)));
+                }
+                if let Some(closing) = self.closing.take() {
+                    self.consume_hint(closing.len());
+                    self.done = true;
+                    return Ok(Some(BodyFrame::Data(closing)));
+                }
+                self.done = true;
+                return Ok(None);
+            }
+        }
+
+        #[inline(always)]
+        fn is_end_stream(&self) -> bool {
+            self.done
+        }
+
+        #[inline(always)]
+        fn size_hint(&self) -> SizeHint {
+            if self.done {
+                SizeHint::with_exact(0)
+            } else {
+                SizeHint::new(self.remaining_lower, self.remaining_upper)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+pub use body_builder::{MultipartBody, MultipartBodyBuilder};
