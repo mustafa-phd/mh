@@ -34,18 +34,18 @@ pub use crate::sse::{SecureSseEventDecoder, SseStreamDecoder};
 #[cfg(feature = "std")]
 pub use crate::sse::{SecureSseReader, SseReadError};
 pub use marbhttp_body::{
-    body, chunk_encoded_len, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, Body, BodyFrame, BodyPolicy, ByteSink, ClEncoder,
-    DecodedChunked, DrainStep, Either, Empty, EncodeError, Framing, Full, InPlaceDecoded, InPlaceStep, IntoHeaderPair, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, RequestMethod, ResumableTrailerEncoder,
-    SinkOverflow, SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer,
+    body, chunk_encoded_len, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, Body, BodyDataIter, BodyFrame, BodyFrames, BodyPolicy,
+    ByteSink, Chain, ClEncoder, DecodedChunked, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair, IterBody, LengthLimitError, Limited,
+    LimitedError, MapErr, MapFrame, MergeTrailers, RequestMethod, ResumableTrailerEncoder, SinkOverflow, SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer, WithTrailers,
 };
 #[cfg(feature = "alloc")]
-pub use marbhttp_body::{collect_body_bounded, BoundedVecSink, BoxBody, Collect, CollectedBody, IntoCollectedTrailers};
+pub use marbhttp_body::{collect_body_bounded, BoundedVecSink, BoxBody, Collect, CollectedBody, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
 use marbhttp_body::{
     decide_framing, decide_response_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, find_colon_swar,
     scan_standalone_trailers_fast, scan_trailer_line_checked, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name, wrap_response_framing_ka, BodyError as BE, FramingAccum,
 };
 #[cfg(feature = "std")]
-pub use marbhttp_body::{BodyReader, BodyWriter};
+pub use marbhttp_body::{BodyReader, BodyStreamReader, BodyWriter, Channel, ReadBody, Sender};
 pub use marbhttp_header_secure::KnownHeader;
 use marbhttp_header_secure::{
     bail_if, classify_known_header, compact_items, host_valid, impl_default, is_forbidden_trailer_name as is_forbidden_trailer_fast, matches_obfuscated_header as matches_obfuscated, trim_ows, value_control_free,

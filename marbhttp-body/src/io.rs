@@ -21,6 +21,10 @@ use crate::{
 compact_items! {
     #[doc = "Owned `(name, value)` HTTP trailer pair captured by [`BodyReader`]."] pub type OwnedTrailer = (std::vec::Vec<u8>, std::vec::Vec<u8>);
     #[inline] fn to_io_err<E: core::error::Error + Send + Sync + 'static>(kind: ErrorKind, e: E) -> io::Error { io::Error::new(kind, e) }
+    #[inline] fn body_err_to_io<E: core::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
+        let boxed: std::boxed::Box<dyn core::error::Error + Send + Sync> = std::boxed::Box::new(e);
+        match boxed.downcast::<io::Error>() { Ok(io_err) => *io_err, Err(other) => io::Error::other(other) }
+    }
     #[inline] fn read_no_intr<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> { loop { match r.read(dst) { Err(e) if e.kind() == ErrorKind::Interrupted => continue, res => return res } } }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(crate) enum Refill { Read, Eof, Exhausted }
     #[derive(Debug)] pub(crate) struct SpillBuf<const BUF: usize> { buf: [u8; BUF], pos: usize, filled: usize, scratch: std::vec::Vec<u8>, scratch_pos: usize, scratch_filled: usize }
@@ -378,10 +382,7 @@ compact_items! {
                 let frame = match body.next_frame() {
                     Ok(Some(f)) => f,
                     Ok(None) => break,
-                    Err(e) => {
-                        let boxed: std::boxed::Box<dyn core::error::Error + Send + Sync> = std::boxed::Box::new(e);
-                        return Err(match boxed.downcast::<io::Error>() { Ok(io_err) => *io_err, Err(other) => io::Error::other(other) });
-                    }
+                    Err(e) => return Err(body_err_to_io(e)),
                 };
                 match frame {
                     BodyFrame::Data(d) => {
@@ -411,4 +412,125 @@ compact_items! {
             Ok(buf.len())
         }
         #[inline] fn flush(&mut self) -> io::Result<()> { self.inner.flush() } }
+
+    #[doc = "Streaming [`Body`] adapter wrapping any [`std::io::Read`] with bounded `BUF`-byte chunk reads and optional exact [`SizeHint`]."]
+    #[derive(Debug)] pub struct ReadBody<R, const BUF: usize = 8192> { inner: R, remaining: Option<u64>, eof: bool }
+    impl<R, const BUF: usize> ReadBody<R, BUF> {
+        #[doc = "Wraps `inner` into a streaming [`Body`] with unbounded [`SizeHint`]."] #[inline(always)] pub const fn new(inner: R) -> Self { Self { inner, remaining: None, eof: false } }
+        #[doc = "Wraps `inner` into a streaming [`Body`] capped at `len` bytes with an exact [`SizeHint`]."] #[inline(always)] pub const fn with_exact_len(inner: R, len: u64) -> Self { Self { inner, remaining: Some(len), eof: len == 0 } }
+        #[doc = "Returns a shared reference to the underlying reader."] #[inline(always)] pub const fn get_ref(&self) -> &R { &self.inner }
+        #[doc = "Returns a mutable reference to the underlying reader."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut R { &mut self.inner }
+        #[doc = "Unwraps and returns the underlying reader."] #[inline(always)] pub fn into_inner(self) -> R { self.inner }
+    }
+    impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
+        type Data = std::vec::Vec<u8>; type Trailers = (); type Error = io::Error;
+        fn next_frame(&mut self) -> io::Result<Option<BodyFrame<Self::Data, Self::Trailers>>> {
+            if self.eof { return Ok(None); }
+            let cap = BUF.max(1);
+            let max_read = match self.remaining {
+                Some(0) => { self.eof = true; return Ok(None); }
+                Some(rem) => rem.min(cap as u64) as usize,
+                None => cap,
+            };
+            let mut buf = std::vec![0u8; max_read];
+            let n = read_no_intr(&mut self.inner, &mut buf)?;
+            if n == 0 {
+                self.eof = true;
+                if self.remaining.is_some() { self.remaining = Some(0); }
+                return Ok(None);
+            }
+            buf.truncate(n);
+            if let Some(rem) = &mut self.remaining {
+                *rem = rem.saturating_sub(n as u64);
+                if *rem == 0 { self.eof = true; }
+            }
+            Ok(Some(BodyFrame::Data(buf)))
+        }
+        #[inline(always)] fn is_end_stream(&self) -> bool { self.eof }
+        #[inline(always)] fn size_hint(&self) -> SizeHint {
+            if self.eof { SizeHint::with_exact(0) } else if let Some(rem) = self.remaining { SizeHint::with_exact(rem) } else { SizeHint::default() }
+        }
+    }
+
+    #[doc = "Streaming [`std::io::Read`] and [`std::io::BufRead`] adapter over any [`Body`] in O(1) extra memory, capturing trailers for post-EOF inspection."]
+    #[derive(Debug)] pub struct BodyStreamReader<B: Body> { inner: B, chunk: Option<B::Data>, pos: usize, eof: bool, trailers: std::vec::Vec<OwnedTrailer> }
+    impl<B: Body> BodyStreamReader<B> {
+        #[doc = "Wraps `inner` into a streaming [`std::io::Read`] / [`std::io::BufRead`] consumer."] #[inline(always)] pub const fn new(inner: B) -> Self { Self { inner, chunk: None, pos: 0, eof: false, trailers: std::vec::Vec::new() } }
+        #[doc = "Returns a shared reference to the underlying [`Body`]."] #[inline(always)] pub const fn get_ref(&self) -> &B { &self.inner }
+        #[doc = "Returns a mutable reference to the underlying [`Body`]."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut B { &mut self.inner }
+        #[doc = "Unwraps and returns the underlying [`Body`]."] #[inline(always)] pub fn into_inner(self) -> B { self.inner }
+        #[doc = "Returns HTTP trailer `(name, value)` pairs captured during streaming."] #[inline(always)] pub fn trailers(&self) -> &[OwnedTrailer] { &self.trailers }
+        #[doc = "Takes and returns all HTTP trailer `(name, value)` pairs captured so far."] #[inline] pub fn take_trailers(&mut self) -> std::vec::Vec<OwnedTrailer> { core::mem::take(&mut self.trailers) }
+    }
+    impl<B: Body> BufRead for BodyStreamReader<B> where B::Trailers: IntoCollectedTrailers, B::Error: core::error::Error + Send + Sync + 'static {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.chunk.as_ref().is_some_and(|d| self.pos >= d.as_ref().len()) { self.chunk = None; self.pos = 0; }
+            while self.chunk.is_none() && !self.eof {
+                match self.inner.next_frame().map_err(body_err_to_io)? {
+                    Some(BodyFrame::Data(d)) => if !d.as_ref().is_empty() { self.chunk = Some(d); self.pos = 0; },
+                    Some(BodyFrame::Trailers(t)) => t.extend_trailers(&mut self.trailers),
+                    None => self.eof = true,
+                }
+            }
+            Ok(self.chunk.as_ref().map_or(&[], |d| &d.as_ref()[self.pos..]))
+        }
+        #[inline] fn consume(&mut self, amt: usize) {
+            if let Some(ref data) = self.chunk {
+                let len = data.as_ref().len();
+                self.pos = self.pos.saturating_add(amt).min(len);
+                if self.pos >= len { self.chunk = None; self.pos = 0; }
+            }
+        }
+    }
+    impl<B: Body> Read for BodyStreamReader<B> where B::Trailers: IntoCollectedTrailers, B::Error: core::error::Error + Send + Sync + 'static {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if out.is_empty() { return Ok(0); }
+            let buf = self.fill_buf()?;
+            if buf.is_empty() { return Ok(0); }
+            let n = buf.len().min(out.len());
+            out[..n].copy_from_slice(&buf[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    #[doc = "Bounded push-based producer handle paired with a [`Channel`] body."]
+    #[derive(Debug)] pub struct Sender<D = std::vec::Vec<u8>, T = std::vec::Vec<OwnedTrailer>, E = io::Error> { tx: std::sync::mpsc::SyncSender<Result<BodyFrame<D, T>, E>> }
+    impl<D, T, E> Clone for Sender<D, T, E> { #[inline] fn clone(&self) -> Self { Self { tx: self.tx.clone() } } }
+    impl<D, T, E> Sender<D, T, E> {
+        #[doc = "Sends a data frame into the bounded channel, blocking when the channel buffer is full."]
+        #[inline] pub fn send_data(&self, data: D) -> Result<(), std::sync::mpsc::SendError<()>> { self.tx.send(Ok(BodyFrame::Data(data))).map_err(|_| std::sync::mpsc::SendError(())) }
+        #[doc = "Attempts to send a data frame without blocking, returning `TrySendError::Full(())` under backpressure."]
+        #[inline] pub fn try_send_data(&self, data: D) -> Result<(), std::sync::mpsc::TrySendError<()>> {
+            self.tx.try_send(Ok(BodyFrame::Data(data))).map_err(|e| match e { std::sync::mpsc::TrySendError::Full(_) => std::sync::mpsc::TrySendError::Full(()), std::sync::mpsc::TrySendError::Disconnected(_) => std::sync::mpsc::TrySendError::Disconnected(()) })
+        }
+        #[doc = "Sends a trailer frame into the bounded channel, blocking when the channel buffer is full."]
+        #[inline] pub fn send_trailers(&self, trailers: T) -> Result<(), std::sync::mpsc::SendError<()>> { self.tx.send(Ok(BodyFrame::Trailers(trailers))).map_err(|_| std::sync::mpsc::SendError(())) }
+        #[doc = "Attempts to send a trailer frame without blocking, returning `TrySendError::Full(())` under backpressure."]
+        #[inline] pub fn try_send_trailers(&self, trailers: T) -> Result<(), std::sync::mpsc::TrySendError<()>> {
+            self.tx.try_send(Ok(BodyFrame::Trailers(trailers))).map_err(|e| match e { std::sync::mpsc::TrySendError::Full(_) => std::sync::mpsc::TrySendError::Full(()), std::sync::mpsc::TrySendError::Disconnected(_) => std::sync::mpsc::TrySendError::Disconnected(()) })
+        }
+        #[doc = "Aborts the stream with `err` in order after previously queued frames and drops this sender."]
+        #[inline] pub fn abort(self, err: E) -> Result<(), std::sync::mpsc::SendError<()>> { self.tx.send(Err(err)).map_err(|_| std::sync::mpsc::SendError(())) }
+    }
+
+    #[doc = "Bounded push-based streaming [`Body`] backed by [`std::sync::mpsc::sync_channel`]."]
+    #[derive(Debug)] pub struct Channel<D = std::vec::Vec<u8>, T = std::vec::Vec<OwnedTrailer>, E = io::Error> { rx: std::sync::mpsc::Receiver<Result<BodyFrame<D, T>, E>>, closed: bool }
+    impl<D, T, E> Channel<D, T, E> {
+        #[doc = "Creates a bounded `(Sender, Channel)` pair buffering at most `bound` in-flight frames."]
+        #[inline] pub fn new(bound: usize) -> (Sender<D, T, E>, Self) { let (tx, rx) = std::sync::mpsc::sync_channel(bound); (Sender { tx }, Self { rx, closed: false }) }
+    }
+    impl<D: AsRef<[u8]>, T, E> Body for Channel<D, T, E> {
+        type Data = D; type Trailers = T; type Error = E;
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            if self.closed { return Ok(None); }
+            match self.rx.recv() {
+                Ok(Ok(frame)) => Ok(Some(frame)),
+                Ok(Err(e)) => { self.closed = true; Err(e) }
+                Err(_) => { self.closed = true; Ok(None) }
+            }
+        }
+        #[inline(always)] fn is_end_stream(&self) -> bool { self.closed }
+        #[inline(always)] fn size_hint(&self) -> SizeHint { if self.closed { SizeHint::with_exact(0) } else { SizeHint::default() } }
+    }
 }

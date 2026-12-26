@@ -260,4 +260,265 @@ compact_items! {
         assert_eq!(cw3.get_ref().writes.load(Ordering::Relaxed), 1);
         assert_eq!(cw3.finish().unwrap().buf, b"exact");
     }
+
+    #[test]
+    fn no_std_combinators_with_trailers_iter_chain_fuse_inspect_and_dyn() {
+        use marbhttp_body::{BodyDataIter, BodyFrames, Chain, Fuse, InspectErr, InspectFrame, IterBody, MergeTrailers, WithTrailers};
+
+        // 1. WithTrailers appends trailers to Full and Empty without re-polling inner after EOF.
+        let trl_slice: TrailerSlice<'_> = &[(b"X-Sig", b"v1")];
+        let mut wt: WithTrailers<Full<&'static [u8]>, TrailerSlice<'_>> = Full::new(b"hello".as_slice()).with_trailers(trl_slice);
+        assert!(!wt.is_end_stream() && wt.size_hint() == SizeHint::with_exact(5));
+        assert_eq!(wt.next_frame(), Ok(Some(BodyFrame::Data(b"hello".as_slice()))));
+        assert!(!wt.is_end_stream(), "WithTrailers must report is_end_stream == false while trailers remain");
+        assert_eq!(wt.next_frame(), Ok(Some(BodyFrame::Trailers(trl_slice))));
+        assert!(wt.is_end_stream() && wt.size_hint() == SizeHint::with_exact(0) && wt.next_frame() == Ok(None));
+
+        let mut wt_empty = Empty::<&'static [u8], ()>::new().with_trailers(trl_slice);
+        assert!(!wt_empty.is_end_stream());
+        assert_eq!(wt_empty.next_frame(), Ok(Some(BodyFrame::Trailers(trl_slice))));
+        assert!(wt_empty.is_end_stream() && wt_empty.next_frame() == Ok(None));
+
+        // Custom no_std MergeTrailers merging inner trailers + appended trailers into one frame.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct TrlTag(u8);
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct PairTrl(u8, u8);
+        impl MergeTrailers for TrlTag {
+            type Output = PairTrl;
+            fn merge_trailers(self, extra: Self) -> PairTrl { PairTrl(self.0, extra.0) }
+            fn from_extra(extra: Self) -> PairTrl { PairTrl(0, extra.0) }
+            fn into_output(self) -> Option<PairTrl> { Some(PairTrl(self.0, 0)) }
+        }
+        let inner_iter = IterBody::new([Ok::<_, ()>(BodyFrame::Data(b"a".as_slice())), Ok(BodyFrame::Trailers(TrlTag(1)))].into_iter());
+        let mut merged = inner_iter.with_trailers(TrlTag(2));
+        assert_eq!(merged.next_frame(), Ok(Some(BodyFrame::Data(b"a".as_slice()))));
+        assert_eq!(merged.next_frame(), Ok(Some(BodyFrame::Trailers(PairTrl(1, 2)))));
+        assert_eq!(merged.next_frame(), Ok(None));
+
+        // 2. IterBody + BodyFrames + BodyDataIter.
+        let src = [Ok::<_, &'static str>(BodyFrame::Data(b"ab".as_slice())), Ok(BodyFrame::Trailers(trl_slice)), Ok(BodyFrame::Data(b"cd".as_slice())), Err("io")];
+        let mut frames_it: BodyFrames<_> = IterBody::new(src.into_iter()).into_frames();
+        assert_eq!(frames_it.next(), Some(Ok(BodyFrame::Data(b"ab".as_slice()))));
+        assert_eq!(frames_it.next(), Some(Ok(BodyFrame::Trailers(trl_slice))));
+        assert_eq!(frames_it.next(), Some(Ok(BodyFrame::Data(b"cd".as_slice()))));
+        assert_eq!(frames_it.next(), Some(Err("io")));
+        assert_eq!(frames_it.next(), None);
+
+        let mut data_it: BodyDataIter<_> = IterBody::new(src.into_iter()).into_data_iter();
+        assert_eq!(data_it.next(), Some(Ok(b"ab".as_slice())));
+        assert_eq!(data_it.next(), Some(Ok(b"cd".as_slice())));
+        assert_eq!(data_it.next(), Some(Err("io")));
+        assert_eq!(data_it.next(), None);
+
+        // 3. Chain concatenates frames and adds SizeHint safely (including upper overflow).
+        let mut chained: Chain<Full<&'static [u8]>, Full<&'static [u8]>> = Full::new(b"foo".as_slice()).chain(Full::new(b"bar".as_slice()));
+        assert_eq!(chained.size_hint(), SizeHint::with_exact(6));
+        assert_eq!(chained.next_frame(), Ok(Some(BodyFrame::Data(b"foo".as_slice()))));
+        assert_eq!(chained.size_hint(), SizeHint::with_exact(3));
+        assert_eq!(chained.next_frame(), Ok(Some(BodyFrame::Data(b"bar".as_slice()))));
+        assert!(chained.is_end_stream() && chained.next_frame() == Ok(None));
+
+        struct HugeHintBody;
+        impl Body for HugeHintBody {
+            type Data = &'static [u8]; type Trailers = (); type Error = ();
+            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> { Ok(None) }
+            fn size_hint(&self) -> SizeHint { SizeHint::with_exact(u64::MAX) }
+        }
+        let overflow_chain = HugeHintBody.chain(HugeHintBody);
+        assert_eq!(overflow_chain.size_hint(), SizeHint::new(u64::MAX, None));
+
+        // 4. Fuse stops polling inner after Ok(None).
+        struct FlakyAfterEof { polls: usize }
+        impl Body for FlakyAfterEof {
+            type Data = &'static [u8]; type Trailers = (); type Error = &'static str;
+            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+                self.polls += 1;
+                match self.polls { 1 => Ok(Some(BodyFrame::Data(b"x"))), 2 => Ok(None), _ => Err("polled after eof") }
+            }
+        }
+        let mut fused: Fuse<FlakyAfterEof> = FlakyAfterEof { polls: 0 }.fuse();
+        assert_eq!(fused.next_frame(), Ok(Some(BodyFrame::Data(b"x".as_slice()))));
+        assert_eq!(fused.next_frame(), Ok(None));
+        assert!(fused.is_end_stream() && fused.size_hint() == SizeHint::with_exact(0));
+        assert_eq!(fused.next_frame(), Ok(None));
+        assert_eq!(fused.get_ref().polls, 2);
+
+        // 5. InspectFrame and InspectErr.
+        let mut seen_bytes = 0usize;
+        let mut insp: InspectFrame<_, _> = Full::new(b"1234".as_slice()).inspect_frame(|f| if let Some(d) = f.data_ref() { seen_bytes += d.len(); });
+        assert_eq!(insp.next_frame(), Ok(Some(BodyFrame::Data(b"1234".as_slice()))));
+        assert_eq!(insp.next_frame(), Ok(None));
+        assert_eq!(seen_bytes, 4);
+
+        let mut seen_err = 0u32;
+        let mut insp_err: InspectErr<_, _> = IterBody::new([Err::<BodyFrame<&'static [u8], ()>, u32>(7)].into_iter()).inspect_err(|&e| seen_err = e);
+        assert_eq!(insp_err.next_frame(), Err(7));
+        assert_eq!(seen_err, 7);
+
+        // 6. Body remains 100% dyn-compatible.
+        let mut concrete = Full::new(b"dyn".as_slice());
+        let dyn_body: &mut dyn Body<Data = &'static [u8], Trailers = (), Error = core::convert::Infallible> = &mut concrete;
+        assert_eq!(dyn_body.size_hint(), SizeHint::with_exact(3));
+        assert_eq!(dyn_body.next_frame(), Ok(Some(BodyFrame::Data(b"dyn".as_slice()))));
+        assert!(dyn_body.is_end_stream());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn alloc_local_and_sync_box_body_and_with_trailers_merge() {
+        extern crate alloc;
+        use alloc::rc::Rc;
+        use marbhttp_body::{IterBody, LocalBoxBody, SyncBoxBody};
+
+        // !Send body holding Rc<Vec<u8>> erased into LocalBoxBody.
+        struct RcBody(Option<Rc<alloc::vec::Vec<u8>>>);
+        impl Body for RcBody {
+            type Data = alloc::vec::Vec<u8>; type Trailers = (); type Error = &'static str;
+            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> { Ok(self.0.take().map(|rc| BodyFrame::Data((*rc).clone()))) }
+            fn is_end_stream(&self) -> bool { self.0.is_none() }
+            fn size_hint(&self) -> SizeHint { SizeHint::with_exact(self.0.as_ref().map_or(0, |v| v.len() as u64)) }
+        }
+        let local: LocalBoxBody<alloc::vec::Vec<u8>, (), &'static str> = RcBody(Some(Rc::new(b"local-rc".to_vec()))).boxed_local();
+        assert_eq!(local.size_hint(), SizeHint::with_exact(8));
+        let col_local = local.collect().collect().unwrap();
+        assert_eq!(col_local.body.as_slice(), b"local-rc");
+
+        // SyncBoxBody satisfies Send + Sync.
+        fn assert_send_sync<T: Send + Sync>(_: &T) {}
+        let sync_box: SyncBoxBody<&'static [u8], (), &'static str> = Full::new(b"sync-box".as_slice()).map_err(|never| match never {}).boxed_sync();
+        assert_send_sync(&sync_box);
+        assert_eq!(sync_box.size_hint(), SizeHint::with_exact(8));
+        let col_sync = sync_box.collect().collect().unwrap();
+        assert_eq!(col_sync.body.as_slice(), b"sync-box");
+
+        // WithTrailers merges Vec<OwnedTrailer> inner trailers with appended trailers into ONE frame.
+        let inner_trls = alloc::vec![(b"X-Inner".to_vec(), b"1".to_vec())];
+        let extra_trls = alloc::vec![(b"X-Extra".to_vec(), b"2".to_vec())];
+        let mut merged = IterBody::new([Ok::<_, ()>(BodyFrame::Data(b"body".as_slice())), Ok(BodyFrame::Trailers(inner_trls))].into_iter()).with_trailers(extra_trls);
+        assert_eq!(merged.next_frame(), Ok(Some(BodyFrame::Data(b"body".as_slice()))));
+        assert_eq!(
+            merged.next_frame(),
+            Ok(Some(BodyFrame::Trailers(alloc::vec![(b"X-Inner".to_vec(), b"1".to_vec()), (b"X-Extra".to_vec(), b"2".to_vec())])))
+        );
+        assert_eq!(merged.next_frame(), Ok(None));
+
+        // WithTrailers merging Vec<OwnedTrailer> with borrowed slice trailers.
+        let slice_extra: &[(&[u8], &[u8])] = &[(b"X-Slice", b"3")];
+        let col_merged = IterBody::new([Ok::<_, ()>(BodyFrame::Data(b"hi".as_slice())), Ok(BodyFrame::Trailers(alloc::vec![(b"X-A".to_vec(), b"1".to_vec())]))].into_iter())
+            .with_trailers(slice_extra)
+            .collect()
+            .collect()
+            .unwrap();
+        assert_eq!(col_merged.body.as_slice(), b"hi");
+        assert_eq!(col_merged.trailers.as_slice(), [(b"X-A".to_vec(), b"1".to_vec()), (b"X-Slice".to_vec(), b"3".to_vec())].as_slice());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_read_body_with_trailers_into_body_writer() {
+        use marbhttp_body::{decode_chunked_with_trailers, BodyConfig, BodyEncoder, BodyWriter, Framing, ReadBody, TrailerIter};
+        use std::io::Cursor;
+
+        // ReadBody with small 4-byte chunks + WithTrailers -> BodyWriter::write_body -> valid chunked wire + trailers.
+        let rb = ReadBody::<_, 4>::with_exact_len(Cursor::new(b"hello world".as_slice()), 11);
+        assert_eq!(rb.size_hint(), SizeHint::with_exact(11));
+        let trailers: &[(&[u8], &[u8])] = &[(b"X-Digest", b"sha256"), (b"X-End", b"ok")];
+        let wire = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)).write_body(rb.with_trailers(trailers)).unwrap();
+        let mut decoded = Vec::new();
+        let dec = decode_chunked_with_trailers(&wire, &BodyConfig::new(), |c| decoded.extend_from_slice(c)).unwrap();
+        let trls: Vec<_> = TrailerIter::new(dec.trailers, BodyConfig::new()).map(|r| r.unwrap()).collect();
+        assert_eq!(decoded.as_slice(), b"hello world");
+        assert_eq!(trls.len(), 2);
+        assert_eq!((trls[0].name, trls[0].value, trls[1].name, trls[1].value), (b"X-Digest".as_slice(), b"sha256".as_slice(), b"X-End".as_slice(), b"ok".as_slice()));
+
+        // ReadBody unbounded + exact-len cap + zero-len fast path.
+        let mut rb_cap = ReadBody::<_, 3>::with_exact_len(Cursor::new(b"abcdef".as_slice()), 4);
+        assert_eq!(rb_cap.next_frame().unwrap(), Some(BodyFrame::Data(b"abc".to_vec())));
+        assert_eq!(rb_cap.size_hint(), SizeHint::with_exact(1));
+        assert_eq!(rb_cap.next_frame().unwrap(), Some(BodyFrame::Data(b"d".to_vec())));
+        assert!(rb_cap.is_end_stream() && rb_cap.next_frame().unwrap().is_none());
+
+        let mut rb_zero = ReadBody::<_, 8>::with_exact_len(Cursor::new(b"unused".as_slice()), 0);
+        assert!(rb_zero.is_end_stream() && rb_zero.size_hint() == SizeHint::with_exact(0) && rb_zero.next_frame().unwrap().is_none());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_body_stream_reader_streams_limited_body_reader_and_captures_trailers() {
+        use marbhttp_body::{BodyConfig, BodyDecoder, BodyReader, BodyStreamReader, Framing};
+        use std::io::{BufRead, Cursor, Read};
+
+        let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: ok\r\nX-Two: 2\r\n\r\n";
+        let reader = BodyReader::<_, _, 16>::new(Cursor::new(&wire[..]), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+        let mut stream_reader: BodyStreamReader<_> = reader.limited(32).into_reader();
+
+        // Incremental 3-byte Read + BufRead without whole-body buffering.
+        let mut out = Vec::new();
+        let mut small = [0u8; 3];
+        let first = stream_reader.read(&mut small).unwrap();
+        out.extend_from_slice(&small[..first]);
+        loop {
+            let chunk = stream_reader.fill_buf().unwrap();
+            if chunk.is_empty() { break; }
+            let n = chunk.len().min(4);
+            out.extend_from_slice(&chunk[..n]);
+            stream_reader.consume(n);
+        }
+        assert_eq!(out.as_slice(), b"hello world");
+        assert_eq!(stream_reader.trailers(), [(b"X-Check".to_vec(), b"ok".to_vec()), (b"X-Two".to_vec(), b"2".to_vec())].as_slice());
+        assert_eq!(stream_reader.take_trailers().len(), 2);
+        assert!(stream_reader.trailers().is_empty());
+
+        // LimitedError::LimitExceeded propagates cleanly as std::io::Error.
+        let reader_over = BodyReader::<_, _, 16>::new(Cursor::new(&wire[..]), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+        let mut limited_reader = reader_over.limited(4).into_reader();
+        let mut sink = Vec::new();
+        let err = limited_reader.read_to_end(&mut sink).unwrap_err();
+        let inner = err.get_ref().and_then(|e| e.downcast_ref::<LimitedError<std::io::Error>>());
+        assert!(matches!(inner, Some(LimitedError::LimitExceeded(LengthLimitError { limit: 4 }))));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_channel_and_sender_backpressure_ordering_and_abort() {
+        use marbhttp_body::{Channel, Sender};
+        use std::io::{self, ErrorKind};
+        use std::sync::mpsc::TrySendError;
+
+        // 1. Bounded backpressure with try_send_data.
+        let (tx, mut ch): (Sender, Channel) = Channel::new(2);
+        assert!(tx.try_send_data(b"1".to_vec()).is_ok());
+        assert!(tx.try_send_data(b"2".to_vec()).is_ok());
+        assert_eq!(tx.try_send_data(b"3".to_vec()), Err(TrySendError::Full(())));
+        assert_eq!(ch.next_frame().unwrap(), Some(BodyFrame::Data(b"1".to_vec())));
+        assert!(tx.try_send_data(b"3".to_vec()).is_ok());
+        drop(tx);
+        assert_eq!(ch.next_frame().unwrap(), Some(BodyFrame::Data(b"2".to_vec())));
+        assert_eq!(ch.next_frame().unwrap(), Some(BodyFrame::Data(b"3".to_vec())));
+        assert_eq!(ch.next_frame().unwrap(), None);
+        assert!(ch.is_end_stream() && ch.size_hint() == SizeHint::with_exact(0));
+
+        // 2. Cross-thread streaming of data frames + trailers in order.
+        let (tx2, ch2): (Sender, Channel) = Channel::new(2);
+        let producer = std::thread::spawn(move || {
+            tx2.send_data(b"chunk-1-".to_vec()).unwrap();
+            tx2.send_data(b"chunk-2-".to_vec()).unwrap();
+            tx2.send_data(b"chunk-3".to_vec()).unwrap();
+            tx2.send_trailers(vec![(b"X-Done".to_vec(), b"yes".to_vec())]).unwrap();
+        });
+        let collected = ch2.collect().collect().unwrap();
+        producer.join().unwrap();
+        assert_eq!(collected.body.as_slice(), b"chunk-1-chunk-2-chunk-3");
+        assert_eq!(collected.trailers.as_slice(), [(b"X-Done".to_vec(), b"yes".to_vec())].as_slice());
+
+        // 3. Explicit abort error delivered in order after queued frames.
+        let (tx3, mut ch3): (Sender, Channel) = Channel::new(4);
+        tx3.send_data(b"before-abort".to_vec()).unwrap();
+        tx3.abort(io::Error::new(ErrorKind::BrokenPipe, "upstream reset")).unwrap();
+        assert_eq!(ch3.next_frame().unwrap(), Some(BodyFrame::Data(b"before-abort".to_vec())));
+        let abort_err = ch3.next_frame().unwrap_err();
+        assert_eq!(abort_err.kind(), ErrorKind::BrokenPipe);
+        assert!(ch3.is_end_stream() && ch3.next_frame().unwrap().is_none());
+    }
 }

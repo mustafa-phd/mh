@@ -30,9 +30,11 @@ use marbhttp_header_secure::{
     bail_if, classify_known_header, compact_items, doc_struct, doc_struct_enum, parse_content_length, trim_ows, Header as SpanHeader, KnownHeader, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS,
 };
 
-pub use crate::body::{Body, BodyFrame, Either, Empty, Full, LengthLimitError, Limited, LimitedError, MapErr, MapFrame};
+pub use crate::body::{
+    Body, BodyDataIter, BodyFrame, BodyFrames, Chain, Either, Empty, Full, Fuse, InspectErr, InspectFrame, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, WithTrailers,
+};
 #[cfg(feature = "alloc")]
-pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers};
+pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
 pub use crate::encode::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, encode_chunk_end_with_trailers, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyEncoder, ChunkedEncoder,
     ClEncoder, EncodeError, EncodePolicy, ResumableTrailerEncoder, VectoredChunk, VectoredTrailer,
@@ -43,7 +45,7 @@ pub use crate::form::{form_decode_into, form_decode_slice, FormConfig, FormDecod
 #[cfg(feature = "std")]
 pub use crate::form::{FormReadError, FormReader};
 #[cfg(feature = "std")]
-pub use crate::io::{BodyReader, BodyWriter};
+pub use crate::io::{BodyReader, BodyStreamReader, BodyWriter, Channel, ReadBody, Sender};
 pub use crate::multipart::{
     byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, FieldRule, FormPartSpec, MultipartConfig,
     MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartStep, MultipartStreamEncoder,
