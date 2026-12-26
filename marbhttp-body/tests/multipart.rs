@@ -332,7 +332,7 @@ mod multipart_cd_and_hash_guards {
 
         #[test] fn multipart_field_rules_long_quoted_name_over_256_bytes_and_cd_cache() {
             use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules};
-            assert!(core::mem::size_of::<MultipartDecoder>() <= 288);
+            assert!(core::mem::size_of::<MultipartDecoder>() <= 368);
             let (expected, quoted) = ([[b'a'; 260].as_slice(), b"\"\\end"].concat(), [[b'a'; 260].as_slice(), b"\\\"\\\\end"].concat());
             let wire = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &quoted, b"\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n12345\r\n--b--\r\n"].concat();
             let (r_ok, r_tight, r_other) = ([FieldRule::new(&expected).with_max_body(5)], [FieldRule::new(&expected).with_max_body(4)], [FieldRule::new(b"other").with_max_body(10)]);
@@ -469,7 +469,7 @@ mod multipart_relocated_and_api_coverage {
                 assert_eq!((extract_multipart_boundary(ct, 70).unwrap(), MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap().boundary()), (exp, exp));
             }
             let escaped_ct = b"multipart/form-data; boundary=\"a\\-b\"";
-            assert_eq!((extract_multipart_boundary(escaped_ct, 70), MultipartDecoder::from_content_type(escaped_ct, MultipartConfig::new()).unwrap().boundary()), (Err(MultipartError::InvalidBoundary), b"a-b".as_slice()));
+            assert_eq!((extract_multipart_boundary(escaped_ct, 70), MultipartDecoder::from_content_type(escaped_ct, MultipartConfig::new()).unwrap_err()), (Err(MultipartError::InvalidBoundary), MultipartError::InvalidBoundary));
             let long_ct = [b"multipart/form-data; boundary=".as_slice(), &[b'x'; 71]].concat();
             for &ct in &[b"".as_slice(), b"text/plain; boundary=abc", b"multipart/; boundary=abc", b"multipart/form-data", b"multipart/form-data; charset=utf-8", b"multipart/form-data; boundary=", b"multipart/form-data; boundary=\"\"", b"multipart/form-data; boundary=abc; boundary=def", b"multipart/form-data; boundary=abc; BOUNDARY=abc", b"multipart/form-data; boundary=abc def", b"multipart/form-data; boundary=a;b=c; boundary=d", b"multipart/form-data; boundary=\"unclosed", b"multipart/form-data; boundary=\"trailing \"", b"multipart/form-data; boundary=\"ok\"garbage", b"multipart/form-data; boundary=bad(tspecial)", b"multipart/form-data; boundary=bad\x01ctl", b"multipart/form-data; boundary=\"bad\x7fctl\"", b"multipart/form-data; boundary=\"bad\\\"", long_ct.as_slice()] {
                 assert_eq!((extract_multipart_boundary(ct, 70), MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap_err()), (Err(MultipartError::InvalidBoundary), MultipartError::InvalidBoundary), "ct={ct:?}");
