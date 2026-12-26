@@ -872,13 +872,9 @@ mod suite {
         fconn.lifecycle_mut().on_connection_close(&ConnectionCloseFrame::Application { error_code: 0, reason: b"" }); assert_eq!(fconn.finish_request_stream(0), Err(H3Error::ConnectionClosed));
         let (mut pfdrv, mut pftr) = drv_tr(srv_cfg(H3Config::new().with_max_frame_payload_size(40))); assert!(pfdrv.send_response(&mut pftr, 0, &[(b":status", b"200")], Some(&[b'p'; 35]), true).is_ok());
         assert!(pfdrv.send_response(&mut pftr, 4, &[(b":status", b"200")], Some(&[b'p'; 41]), true).is_ok()); }
-    #[test] fn cycle20_transport_hol_flushed_count_phase_and_quic_lifecycle() { struct StreamErrTr { stopped_sid: u64, stall: bool, bidi: Vec<(u64, Vec<u8>, bool)> } impl QuicTransport for StreamErrTr { type Error = bool;
-        fn send_uni_stream(&mut self, _: u64, d: &[u8]) -> Result<usize, bool> { Ok(d.len()) } fn send_bidi_stream(&mut self, id: u64, d: &[u8], fin: bool) -> Result<usize, bool> { if id == self.stopped_sid { return Err(true);
-        } else if self.stall { return Ok(0); } self.bidi.push((id, d.to_vec(), fin)); Ok(d.len()) } fn send_datagram(&mut self, d: &[u8]) -> Result<usize, bool> { Ok(d.len()) }
-        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), bool> { Ok(()) } fn reset_stream(&mut self, _: u64, _: H3ErrorCode) -> Result<(), bool> { Ok(()) }
-        fn stop_sending(&mut self, _: u64, _: H3ErrorCode) -> Result<(), bool> { Ok(()) } fn is_stream_error(&self, e: &bool) -> bool { *e } }
-        let (mut hdrv, mut htr) = (H3TransportDriver::new(srv()), StreamErrTr { stopped_sid: 99, stall: true, bidi: Vec::new() }); hdrv.send_response(&mut htr, 0, &[(b":status", b"200")], Some(b"s0"), true).unwrap();
-        hdrv.send_response(&mut htr, 4, &[(b":status", b"200")], Some(b"s4"), true).unwrap(); (htr.stall, htr.stopped_sid) = (false, 0);
+    #[test] fn cycle20_transport_hol_flushed_count_phase_and_quic_lifecycle() {
+        let (mut hdrv, mut htr) = (H3TransportDriver::new(srv()), MockTransport { stall_bidi: true, ..Default::default() }); hdrv.send_response(&mut htr, 0, &[(b":status", b"200")], Some(b"s0"), true).unwrap();
+        hdrv.send_response(&mut htr, 4, &[(b":status", b"200")], Some(b"s4"), true).unwrap(); (htr.stall_bidi, htr.fail_bidi_stream_id) = (false, Some(0));
         assert!(hdrv.flush_pending(&mut htr) == Err(H3Error::StreamStopped) && !hdrv.has_pending_writes() && htr.bidi.iter().any(|(sid, _, fin)| *sid == 4 && *fin));
         let (mut pdrv, mut ptr) = (H3TransportDriver::new(srv()), MockTransport { stall_bidi: true, ..Default::default() }); pdrv.send_response(&mut ptr, 0, &[(b":status", b"200")], Some(b"first"), false).unwrap();
         let queued = pdrv.buffered_stream_bytes(); ptr.stall_bidi = false; let total = pdrv.send_data(&mut ptr, 0, b"second", true).unwrap(); assert_eq!(total, queued + mk_data(b"second").len());
@@ -1874,5 +1870,112 @@ mod api_parity {
             H3Error::HeaderSecurity(SecureError::DuplicateHost),
         ]);
         assert_eq!(set.len(), 5);
+    }
+
+    #[test]
+    fn p1_rejected_request_headers_do_not_advance_goaway_or_leak_method() {
+        // 1. Content-Length > max_body on a POST request (non-fast-path via dynamic QPACK or fin=true CL>0).
+        let mut srv = H3Connection::new_established(H3Config::new().with_max_body(8));
+        let mut enc = QpackEncoder::new(0, true);
+        let mut fs_big = Vec::new();
+        enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/big"), (b"content-length", b"100")], &mut fs_big, None);
+        let mut frame_big = Vec::new();
+        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs_big }, &mut frame_big).unwrap();
+        assert_eq!(srv.feed_request_frame(0, &frame_big, false), Err(H3Error::BodyTooLarge));
+        assert_eq!(srv.next_goaway_stream_id(), 0, "rejected request must not advance next_goaway_stream_id");
+        assert_eq!(srv.active_stream_count(), 0);
+
+        // 2. Content-Length > 0 with fin=true on HEAD/POST fails finish_body before committing metadata.
+        let mut fs_cl_fin = Vec::new();
+        enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/fin"), (b"content-length", b"4")], &mut fs_cl_fin, None);
+        let mut frame_cl_fin = Vec::new();
+        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs_cl_fin }, &mut frame_cl_fin).unwrap();
+        assert_eq!(srv.feed_request_frame(4, &frame_cl_fin, true), Err(H3Error::ContentLengthMismatch));
+        assert_eq!(srv.next_goaway_stream_id(), 0);
+        assert_eq!(srv.active_stream_count(), 0);
+
+        // 3. WebTransport CONNECT exceeding max_sessions does not advance next_goaway_stream_id.
+        let wt_cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(1);
+        let mut srv_wt = H3Connection::new_established(wt_cfg);
+        let mut sw = Vec::new();
+        encode_h3_settings(
+            &[
+                H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
+                H3Setting { id: H3SettingId::H3Datagram, value: 1 },
+                H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
+                H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 1 },
+            ],
+            &mut sw,
+        )
+        .unwrap();
+        srv_wt.feed_control_frame(&sw).unwrap();
+        let mut fs_wt = Vec::new();
+        enc.encode_field_section(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")], &mut fs_wt, None);
+        let mut frame_wt = Vec::new();
+        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs_wt }, &mut frame_wt).unwrap();
+        srv_wt.feed_request_frame(0, &frame_wt, false).unwrap();
+        assert_eq!(srv_wt.next_goaway_stream_id(), 4);
+        assert_eq!(srv_wt.feed_request_frame(4, &frame_wt, false), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(srv_wt.next_goaway_stream_id(), 4, "rejected WT CONNECT must not advance next_goaway_stream_id");
+    }
+
+    #[test]
+    fn p1_qpack_unblocked_error_and_inline_push_promise_error_cleanup() {
+        // 1. QPACK-unblocked validation error cleans up pending WT client extension state.
+        let wt_cfg = H3Config::new()
+            .with_enable_connect_protocol(true)
+            .with_enable_h3_datagram(true)
+            .with_enable_webtransport(true)
+            .with_webtransport_max_sessions(4)
+            .with_qpack_max_table_capacity(4096)
+            .with_qpack_blocked_streams(4);
+        let mut cli = H3Connection::new_client_established(wt_cfg);
+        let mut sw = Vec::new();
+        encode_h3_settings(
+            &[
+                H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
+                H3Setting { id: H3SettingId::H3Datagram, value: 1 },
+                H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
+                H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 4 },
+            ],
+            &mut sw,
+        )
+        .unwrap();
+        cli.feed_control_frame(&sw).unwrap();
+        cli.encode_headers(0, &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")], &mut Vec::new(), None).unwrap();
+        // Server encodes a 200 response with forbidden content-length (invalid for CONNECT 2xx) referencing a dynamic entry.
+        let mut srv_enc = QpackEncoder::new(4096, true);
+        let (mut enc_inst, mut bad_resp_fs) = (Vec::new(), Vec::new());
+        srv_enc.encode_field_section_for_stream(0, &[(b":status", b"200"), (b"content-length", b"5"), (b"x-dyn-trigger", b"abc")], &mut bad_resp_fs, Some(&mut enc_inst));
+        let mut bad_resp_frame = Vec::new();
+        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &bad_resp_fs }, &mut bad_resp_frame).unwrap();
+        let (ev, _) = cli.feed_request_frame(0, &bad_resp_frame, false).unwrap();
+        assert!(matches!(ev, H3Event::HeadersBlocked { stream_id: 0, .. }));
+        // Deliver QPACK encoder stream -> unblocks stream 0 -> validation fails -> ext state must be cleaned up!
+        cli.feed_qpack_encoder_stream(&enc_inst).unwrap();
+        assert!(cli.poll_unblocked().unwrap().is_err());
+        cli.encode_goaway(0, &mut Vec::new()).unwrap();
+        assert!(cli.is_drained(), "failed QPACK-unblocked response must clean up wt_pending_client_sessions");
+
+        // 2. Inline PUSH_PROMISE validation failure cleans up active request stream state.
+        let mut cli2 = H3Connection::new_client_established(H3Config::new());
+        cli2.feed_control_frame(&sw).unwrap();
+        cli2.encode_max_push_id(10, &mut Vec::new()).unwrap();
+        cli2.encode_headers(0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"p.example"), (b":path", b"/")], &mut Vec::new(), None).unwrap();
+        // First send valid 103 informational headers so stream 0 is active in StreamRegistry.
+        let mut enc0 = QpackEncoder::new(0, true);
+        let mut fs_103 = Vec::new();
+        enc0.encode_field_section(&[(b":status", b"103")], &mut fs_103, None);
+        let mut f_103 = Vec::new();
+        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs_103 }, &mut f_103).unwrap();
+        cli2.feed_request_frame(0, &f_103, false).unwrap();
+        assert_eq!(cli2.active_stream_count(), 1);
+        // Now send an invalid inline PUSH_PROMISE (unsafe method POST).
+        let mut fs_pp = Vec::new();
+        enc0.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"p.example"), (b":path", b"/push")], &mut fs_pp, None);
+        let mut f_pp = Vec::new();
+        encode_h3_frame(&H3Frame::PushPromise { push_id: 0, encoded_field_section: &fs_pp }, &mut f_pp).unwrap();
+        assert!(cli2.feed_request_frame(0, &f_pp, false).is_err());
+        assert_eq!(cli2.active_stream_count(), 0, "inline PUSH_PROMISE failure must clean up active stream state");
     }
 }

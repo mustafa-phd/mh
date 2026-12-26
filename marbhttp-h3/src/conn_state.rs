@@ -5,13 +5,6 @@ compact_items! {
     use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList};
     use crate::{conn::{H3Role, PeerSettings}, error::H3Error, frame::{CapsuleReader, H3Priority, H3Setting}, qpack::{QpackDecoder, QpackDecoderInstruction}, quic::EncryptionLevel, validate::RequestMethod};
 
-    #[derive(Clone, Debug, Default)] pub(crate) struct BoundedPushIdSet(BoundedIdSet);
-    impl BoundedPushIdSet {
-        #[inline] pub(crate) fn contains(&self, id: u64) -> bool { self.0.contains(id) }
-        #[inline] pub(crate) fn len(&self) -> usize { self.0.len() }
-        #[inline] pub(crate) fn insert(&mut self, id: u64, cap: usize) { self.0.insert_monotonic(id, cap.max(1)); }
-    }
-
     pub(crate) const PUSH_HDRS_RECV: u8 = 1;
     pub(crate) const PUSH_AWAIT_FINAL: u8 = 2;
     pub(crate) const PUSH_TRAILERS_RECV: u8 = 4;
@@ -51,9 +44,9 @@ compact_items! {
         pub(crate) peer_max_push_id: Option<u64>,
         pub(crate) local_max_push_id: Option<u64>,
         pub(crate) max_received_push_id_plus1: u64,
-        pub(crate) promised_pushes: BoundedPushIdSet,
-        pub(crate) cancelled_pushes: BoundedPushIdSet,
-        pub(crate) opened_push_ids: BoundedPushIdSet,
+        pub(crate) promised_pushes: BoundedIdSet,
+        pub(crate) cancelled_pushes: BoundedIdSet,
+        pub(crate) opened_push_ids: BoundedIdSet,
         pub(crate) push_streams: IntMap<PushStreamState>,
         pub(crate) push_id_to_stream: IntMap<u64>,
         pub(crate) cancelled_push_stream: Option<u64>,
@@ -201,7 +194,7 @@ compact_items! {
             let mask = self.active_mask;
             if (mask & (1u32 << base)) != 0 && self.fast_ids[base] == id { return Some(base); }
             if (self.slow_flags & SLOW_DISPLACED) != 0 {
-                let probe_bits = 0x0eu32.rotate_left(base as u32);
+                let probe_bits = 0x0000_000eu32.rotate_left(base as u32);
                 if (mask & probe_bits) != 0 {
                     for d in 1..PROBE_LEN { let i = (base + d) & (FAST_STREAMS - 1); if (mask & (1u32 << i)) != 0 && self.fast_ids[i] == id { return Some(i); } }
                 }
