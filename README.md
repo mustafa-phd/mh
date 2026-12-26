@@ -177,7 +177,7 @@ cargo fmt --all -- --check
 git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
 
-# Run fast debug workspace tests + parallel per-crate doctests, and release workspace suite
+# Run primary fast debug test entry point (workspace --lib --tests --bins + parallel per-crate doctests, <3s warm; shared by .githooks/pre-push and bench/verify/run_security_verify.sh) and release workspace suite
 bash scripts/test_debug_fast.sh
 cargo test --release --workspace --lib --tests --bins
 
