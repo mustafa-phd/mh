@@ -138,14 +138,6 @@ macro_rules! impl_head_map_methods {
 }
 
 compact_items! {
-    #[inline] fn te_has_trailers(headers: &HeaderMap) -> bool {
-        for v in headers.get_all(KnownHeader::Te) {
-            for part in v.split(|&b| b == b',') {
-                if eq_ascii_ci_fast(trim_ows(part), b"trailers") { return true; }
-            }
-        }
-        false
-    }
     #[inline(never)] fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
         let mut extra_known: u128 = 0;
         let (mut stack_buf, mut stack_len) = ([0u8; 256], 0usize);
@@ -211,13 +203,21 @@ compact_items! {
             if (other_hop & (1u64 << KnownHeader::TransferEncoding.index())) != 0 { removed |= headers.remove_known_no_compact(KnownHeader::TransferEncoding); }
             if (other_hop & (1u64 << KnownHeader::Upgrade.index())) != 0 { removed |= headers.remove_known_no_compact(KnownHeader::Upgrade); }
             if (other_hop & (1u64 << KnownHeader::Te.index())) != 0 {
-                let mut te_it = headers.get_all(KnownHeader::Te);
-                let already_clean = keep_te_trailers && te_it.next().is_some_and(|v| v == b"trailers") && te_it.next().is_none();
-                if !already_clean {
-                    if keep_te_trailers && te_has_trailers(headers) {
-                        let _ = headers.insert(KnownHeader::Te, b"trailers");
-                    } else {
-                        removed |= headers.remove_known_no_compact(KnownHeader::Te);
+                if !keep_te_trailers {
+                    removed |= headers.remove_known_no_compact(KnownHeader::Te);
+                } else {
+                    let (mut count, mut exact_clean, mut has_trailers) = (0usize, false, false);
+                    for v in headers.get_all(KnownHeader::Te) {
+                        count += 1;
+                        if count == 1 && v == b"trailers" { exact_clean = true; has_trailers = true; }
+                        else {
+                            exact_clean = false;
+                            if !has_trailers && v.split(|&b| b == b',').any(|p| eq_ascii_ci_fast(trim_ows(p), b"trailers")) { has_trailers = true; }
+                        }
+                    }
+                    if !exact_clean {
+                        if has_trailers { let _ = headers.insert(KnownHeader::Te, b"trailers"); }
+                        else { removed |= headers.remove_known_no_compact(KnownHeader::Te); }
                     }
                 }
             }

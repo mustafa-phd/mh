@@ -82,6 +82,23 @@ compact_items! {
         fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError>;
     }
 
+    /// Extension of [`TypedHeader`] for headers whose multiple wire field lines can be combined per RFC 9110 §5.3.
+    pub trait CombinableTypedHeader<'a>: TypedHeader<'a> {
+        /// Combines a subsequent raw wire field value into `self` in header order.
+        fn combine_value(&mut self, value: &'a [u8]) -> Result<(), Self::DecodeError>;
+    }
+
+    /// Decodes and combines all raw header field values yielded by `values` into a single [`CombinableTypedHeader`].
+    #[inline]
+    pub fn decode_combined<'a, H: CombinableTypedHeader<'a>>(mut values: impl Iterator<Item = &'a [u8]>) -> Option<Result<H, H::DecodeError>> {
+        let first = values.next()?;
+        let mut acc = match H::decode(first) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+        for next in values {
+            if let Err(e) = acc.combine_value(next) { return Some(Err(e)); }
+        }
+        Some(Ok(acc))
+    }
+
     impl<'a> TypedHeader<'a> for StrictTransportSecurity {
         type DecodeError = HstsError;
         type EncodeError = SinkOverflow;
@@ -96,6 +113,10 @@ compact_items! {
         const NAME: TypedHeaderName = TypedHeaderName::Custom(b"priority");
         #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value).ok_or(SfvError::InvalidSyntax) }
         #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(*self, out) }
+    }
+
+    impl<'a> CombinableTypedHeader<'a> for ExtensiblePriority {
+        #[inline] fn combine_value(&mut self, value: &'a [u8]) -> Result<(), Self::DecodeError> { self.merge(value).ok_or(SfvError::InvalidSyntax) }
     }
 
     impl<'a> TypedHeader<'a> for SetCookie<'a> {

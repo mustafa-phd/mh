@@ -380,6 +380,10 @@ compact_items! {
         #[inline] pub fn typed_try_get<'a, H: crate::TypedHeader<'a>>(&'a self) -> Result<Option<H>, H::DecodeError> { self.typed_get().transpose() }
         #[doc = "Returns an iterator decoding all values for [`crate::TypedHeader`] `H` in insertion order."]
         #[inline] pub fn typed_get_all<'a, H: crate::TypedHeader<'a> + 'a>(&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a { self.get_all(H::NAME).map(H::decode) }
+        #[doc = "Decodes and combines all values for [`crate::CombinableTypedHeader`] `H` in insertion order."]
+        #[inline] pub fn typed_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&'a self) -> Option<Result<H, H::DecodeError>> { crate::decode_combined(self.get_all(H::NAME)) }
+        #[doc = "Decodes and combines all values for [`crate::CombinableTypedHeader`] `H`, returning `Ok(None)` if absent."]
+        #[inline] pub fn typed_try_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&'a self) -> Result<Option<H>, H::DecodeError> { self.typed_get_combined().transpose() }
         #[inline] fn mutate_typed<'a, H: crate::TypedHeader<'a>>(&mut self, value: &H, replace: bool) -> Result<bool, crate::TypedInsertError<H::EncodeError>> {
             let (known, raw_name) = (H::NAME.known(), H::NAME.as_bytes());
             let mut has_us = false;
