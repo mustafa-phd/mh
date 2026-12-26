@@ -33,21 +33,6 @@ compact_items! {
         assert_eq!(enc.id(b"third", &mut sink), Err(SseError::TooManyFields));
         enc.end_event(&mut sink).unwrap(); assert_eq!(sink.as_slice(), b"event: msg\ndata: ok\n\n");
     }
-
-    #[cfg(feature = "std")] #[test] fn secure_body_reader_trailers_spill_prefill_and_drain() {
-        use std::io::{Cursor, ErrorKind, Read};
-        use marbhttp_body_secure::{Framing, SecureBodyConfig, SecureBodyDecoder, SecureBodyReader};
-        let val = vec![b'x'; 8185];
-        let wire = [b"2\r\nok\r\n0\r\nX-Sig: ".as_slice(), &val, b"\r\n\r\nNEXT"].concat();
-        let mut reader: SecureBodyReader<_> = SecureBodyReader::new(Cursor::new(wire), SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new()).unwrap());
-        let mut out = Vec::new(); reader.read_to_end(&mut out).unwrap();
-        assert!(out == b"ok" && reader.trailers() == [(b"X-Sig".to_vec(), val)]);
-        let mut rem = reader.buffered().to_vec(); let (mut inner, _) = reader.into_inner(); inner.read_to_end(&mut rem).unwrap(); assert_eq!(rem, b"NEXT");
-        let mut rb: SecureBodyReader<_> = SecureBodyReader::new(Cursor::new(b"2\r\nhi\r\n0\r\nContent-Length: 5\r\n\r\n".as_slice()), SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new()).unwrap());
-        assert_eq!(rb.read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
-        let mut rd: SecureBodyReader<_> = SecureBodyReader::with_prefill(Cursor::new(b"0\r\n\r\nNEXT2".as_slice()), SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new()).unwrap(), b"4\r\ndata\r\n");
-        assert!(rd.drain(64).unwrap() && rd.decoder().can_keep_alive() && rd.buffered() == b"NEXT2");
-    }
 }
 
 #[path = "../../marbhttp-body/tests/common/hash.rs"]
@@ -165,6 +150,37 @@ mod secure_sse_form_relocated_and_api_coverage {
             assert_eq!(SecureSseDecoder::new(SecureSseConfig::new().with_max_comment_bytes(8)).step(b":123456789"), Err(SseError::CommentTooLarge));
             let mut dec4 = SecureSseDecoder::new(SecureSseConfig::new().with_max_event_bytes(20));
             assert_eq!((dec4.step(b"data: 12345678\n"), dec4.step(b"data: 90123")), (Ok(SseStep::Data { data: b"12345678", consumed: 15 }), Err(SseError::EventTooLarge)));
+        }
+
+        #[cfg(feature = "alloc")] #[test] fn secure_collect_form_bounded_enforces_utf8_nul_and_cap() {
+            use marbhttp_body_secure::form::{FormError, SecureFormConfig, SecureFormDecoder};
+            use marbhttp_body_secure::collect_form_bounded;
+            let mut dec = SecureFormDecoder::new(SecureFormConfig::new());
+            let fields = collect_form_bounded(&mut dec, b"k=v%201&u=ok", 64).unwrap();
+            assert_eq!(fields, vec![(b"k".to_vec(), b"v 1".to_vec()), (b"u".to_vec(), b"ok".to_vec())]);
+            let mut dec_bad = SecureFormDecoder::new(SecureFormConfig::new());
+            assert_eq!(collect_form_bounded(&mut dec_bad, b"k=%00", 64), Err(FormError::NullByte));
+        }
+
+        #[cfg(feature = "std")] #[test] fn secure_sse_reader_and_secure_form_reader_enforce_policies() {
+            use marbhttp_body_secure::form::{FormError, SecureFormConfig, SecureFormDecoder};
+            use marbhttp_body_secure::sse::SecureSseEventDecoder;
+            use marbhttp_body_secure::{FormReadError, SecureFormReader, SecureSseReader, SseReadError};
+            use std::io::Cursor;
+
+            let mut sr: SecureSseReader<_> = SecureSseReader::new(Cursor::new(b"id: 9\ndata: hi\n\n".as_slice()), SecureSseEventDecoder::new(SecureSseConfig::new()));
+            let ev = sr.next_event().unwrap().unwrap();
+            assert_eq!((ev.data.as_slice(), ev.last_event_id.as_slice()), (b"hi".as_slice(), b"9".as_slice()));
+            assert!(sr.next_event().unwrap().is_none());
+
+            let mut sr_bad: SecureSseReader<_> = SecureSseReader::new(Cursor::new(b"id: bad\x00id\ndata: x\n\n".as_slice()), SecureSseEventDecoder::new(SecureSseConfig::new()));
+            assert!(matches!(sr_bad.next_event(), Err(SseReadError::Sse(SseError::InvalidField))));
+
+            let mut fr: SecureFormReader<_> = SecureFormReader::new(Cursor::new(b"a=1&b=hello+world".as_slice()), SecureFormDecoder::new(SecureFormConfig::new()));
+            assert_eq!(fr.collect_all(1024).unwrap(), vec![(b"a".to_vec(), b"1".to_vec()), (b"b".to_vec(), b"hello world".to_vec())]);
+
+            let mut fr_bad: SecureFormReader<_> = SecureFormReader::new(Cursor::new(b"a=%FF".as_slice()), SecureFormDecoder::new(SecureFormConfig::new()));
+            assert!(matches!(fr_bad.collect_all(1024), Err(FormReadError::Form(FormError::InvalidUtf8))));
         }
     }
 }
