@@ -109,4 +109,13 @@ compact_items! {
             assert_eq!(ch.collect().collect().unwrap().body.as_slice(), b"chan");
         }
     }
+
+    #[cfg(feature = "alloc")] #[test] fn bounded_vec_sink_reexport() {
+        use marbhttp_body_secure::BoundedVecSink;
+        use marbhttp_header_secure::ByteSink;
+        let mut buf = Vec::new();
+        let mut sink = BoundedVecSink::new(&mut buf, 16);
+        sink.try_extend_from_slice(b"secure").unwrap();
+        assert_eq!(sink.as_slice(), b"secure");
+    }
 }

@@ -134,8 +134,15 @@ compact_items! {
 
         let mut left: Either<Full<&[u8]>, Empty<&[u8], ()>> = Either::Left(Full::new(b"left".as_slice()));
         let mut right: Either<Full<&[u8]>, Empty<&[u8], ()>> = Either::Right(Empty::new());
+        assert!(left.is_left() && !left.is_right() && right.is_right() && !right.is_left());
         assert_eq!((left.size_hint(), left.next_frame(), left.is_end_stream()), (SizeHint::with_exact(4), Ok(Some(BodyFrame::Data(b"left".as_slice()))), true));
         assert_eq!((right.size_hint(), right.next_frame(), right.is_end_stream()), (SizeHint::with_exact(0), Ok(None), true));
+
+        let lim_err: LimitedError<marbhttp_body::BodyError> = LimitedError::LimitExceeded(LengthLimitError { limit: 12 });
+        let inner_err: LimitedError<marbhttp_body::BodyError> = LimitedError::Inner(marbhttp_body::BodyError::Incomplete);
+        assert!(core::error::Error::source(&lim_err).and_then(|e| e.downcast_ref::<LengthLimitError>()) == Some(&LengthLimitError { limit: 12 }));
+        assert!(core::error::Error::source(&inner_err).and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>()) == Some(&marbhttp_body::BodyError::Incomplete));
+        assert!(!format!("{lim_err}").is_empty() && !format!("{inner_err}").is_empty() && format!("{lim_err}") != format!("{lim_err:?}") && format!("{inner_err}") != format!("{inner_err:?}"));
     }
 
     #[cfg(feature = "alloc")] #[test] fn box_body_type_erasure_and_collect() {
@@ -204,7 +211,7 @@ compact_items! {
         }
         let mut r = BodyReader::<_, _, 64>::new(PanicOnRead, BodyDecoder::new(Framing::ContentLength(100), BodyConfig::new()).unwrap());
         let err = r.collect_bounded(50).unwrap_err();
-        assert!(matches!(err, LimitedError::LimitExceeded(_)));
+        assert!(matches!(err, LimitedError::LimitExceeded(LengthLimitError { limit: 50 })));
 
         // 2. BodyReader::read coalesces multiple already-buffered small chunks into one read() call.
         let chunked = b"2\r\nab\r\n2\r\ncd\r\n2\r\nef\r\n0\r\n\r\n";
@@ -520,5 +527,95 @@ compact_items! {
         let abort_err = ch3.next_frame().unwrap_err();
         assert_eq!(abort_err.kind(), ErrorKind::BrokenPipe);
         assert!(ch3.is_end_stream() && ch3.next_frame().unwrap().is_none());
+    }
+
+    #[cfg(feature = "alloc")] #[test] fn bounded_vec_sink_reexport() {
+        use marbhttp_body::BoundedVecSink;
+        use marbhttp_header_secure::ByteSink;
+        let mut buf = Vec::new();
+        let mut sink = BoundedVecSink::new(&mut buf, 8);
+        sink.try_extend_from_slice(b"body").unwrap();
+        assert_eq!(sink.as_slice(), b"body");
+    }
+
+    #[cfg(feature = "std")] #[test] fn body_reader_collect_bounded_direct_read_syncs_decoder_on_errors_and_eof() {
+        use marbhttp_body::{BodyConfig, BodyDecoder, BodyReader, Framing};
+        use std::io::{self, ErrorKind, Read};
+
+        struct ScriptedReader { steps: std::collections::VecDeque<io::Result<Vec<u8>>> }
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(step) = self.steps.pop_front() else { return Ok(0); };
+                match step {
+                    Ok(chunk) => {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        if n < chunk.len() { self.steps.push_front(Ok(chunk[n..].to_vec())); }
+                        Ok(n)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+
+        // 1. Partial 4B read then WouldBlock on ContentLength(10) with pipelined follow-up request:
+        // decoder counters must advance by 4 so retrying does not over-read into pipelined bytes.
+        let mut r_wb = BodyReader::<_, _, 64>::new(
+            ScriptedReader { steps: std::collections::VecDeque::from([Ok(b"0123".to_vec()), Err(io::Error::new(ErrorKind::WouldBlock, "wait")), Ok(b"456789GET /next HTTP/1.1\r\n".to_vec())]) },
+            BodyDecoder::new(Framing::ContentLength(10), BodyConfig::new()).unwrap(),
+        );
+        let err_wb = r_wb.collect_bounded(64).unwrap_err();
+        assert!(matches!(err_wb, LimitedError::Inner(ref e) if e.kind() == ErrorKind::WouldBlock));
+        assert_eq!((r_wb.decoder().remaining(), r_wb.decoder().total_decoded(), r_wb.decoder().wire_read()), (Some(6), 4, 4));
+        let rest = r_wb.collect_bounded(64).unwrap();
+        assert_eq!((rest.body.as_slice(), r_wb.decoder().remaining(), r_wb.decoder().total_decoded(), r_wb.decoder().wire_read()), (b"456789".as_slice(), Some(0), 10, 10));
+        let mut pipelined = r_wb.remaining_wire().to_vec();
+        let (mut inner, _) = r_wb.into_inner();
+        inner.read_to_end(&mut pipelined).unwrap();
+        assert_eq!(pipelined, b"GET /next HTTP/1.1\r\n");
+
+        // 2. Partial read then non-transient ConnectionReset: decoder reflects exact bytes read.
+        let mut r_rst = BodyReader::<_, _, 64>::new(
+            ScriptedReader { steps: std::collections::VecDeque::from([Ok(b"abcd".to_vec()), Err(io::Error::new(ErrorKind::ConnectionReset, "reset"))]) },
+            BodyDecoder::new(Framing::ContentLength(10), BodyConfig::new()).unwrap(),
+        );
+        let err_rst = r_rst.collect_bounded(64).unwrap_err();
+        assert!(matches!(err_rst, LimitedError::Inner(ref e) if e.kind() == ErrorKind::ConnectionReset));
+        assert_eq!((r_rst.decoder().remaining(), r_rst.decoder().total_decoded(), r_rst.decoder().wire_read()), (Some(6), 4, 4));
+
+        // 3. Premature EOF after 4B on ContentLength(10): decoder reflects exact bytes read and InvalidData(BodyError::Incomplete).
+        let mut r_eof = BodyReader::<_, _, 64>::new(
+            ScriptedReader { steps: std::collections::VecDeque::from([Ok(b"wxyz".to_vec())]) },
+            BodyDecoder::new(Framing::ContentLength(10), BodyConfig::new()).unwrap(),
+        );
+        let err_eof = r_eof.collect_bounded(64).unwrap_err();
+        assert!(matches!(err_eof, LimitedError::Inner(ref e) if e.kind() == ErrorKind::InvalidData && e.get_ref().and_then(|s| s.downcast_ref::<marbhttp_body::BodyError>()) == Some(&marbhttp_body::BodyError::Incomplete)));
+        assert_eq!((r_eof.decoder().remaining(), r_eof.decoder().total_decoded(), r_eof.decoder().wire_read(), r_eof.decoder().is_errored()), (Some(0), 4, 4, true));
+    }
+
+    #[cfg(feature = "std")] #[test] fn body_writer_write_body_no_body_close_delimited_and_empty_final_chunk() {
+        use marbhttp_body::{BodyEncoder, BodyWriter, Framing};
+        use std::io::ErrorKind;
+
+        let no_body_ok = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::NoBody)).write_body(Empty::<&[u8], ()>::new()).unwrap();
+        assert!(no_body_ok.is_empty());
+        let no_body_err = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::NoBody)).write_body(Full::new(b"x".as_slice())).unwrap_err();
+        assert_eq!(no_body_err.kind(), ErrorKind::InvalidInput);
+
+        let close_wire = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::CloseDelimited)).write_body(Full::new(b"eof-stream".as_slice())).unwrap();
+        assert_eq!(close_wire, b"eof-stream");
+
+        struct EmptyFinalDataBody { yielded: bool }
+        impl Body for EmptyFinalDataBody {
+            type Data = &'static [u8]; type Trailers = (); type Error = core::convert::Infallible;
+            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+                if self.yielded { return Ok(None); }
+                self.yielded = true;
+                Ok(Some(BodyFrame::Data(b"")))
+            }
+            fn is_end_stream(&self) -> bool { self.yielded }
+        }
+        let chunked_empty_final = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)).write_body(EmptyFinalDataBody { yielded: false }).unwrap();
+        assert_eq!(chunked_empty_final, b"0\r\n\r\n");
     }
 }

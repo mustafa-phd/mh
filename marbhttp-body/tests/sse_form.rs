@@ -1,29 +1,16 @@
+#[path = "common/form_driver.rs"]
+mod form_driver;
+
 mod form_codec {
-    use marbhttp_body::form::{form_decode_into, form_decode_slice, FormConfig, FormDecoder, FormEncoder, FormError, FormIter, FormStep};
+    use super::form_driver::{drive_form_chunked, Fields};
+    use marbhttp_body::form::{form_decode_into, form_decode_slice, FormConfig, FormDecoder, FormEncoder, FormError, FormIter};
     use marbhttp_body::SliceSink;
     use marbhttp_header_secure::compact_items;
 
     compact_items! {
-        type Fields = Vec<(Vec<u8>, Vec<u8>)>;
         pub(super) fn decode_all_chunked(input: &[u8], chunk_size: usize, cfg: FormConfig) -> Result<Fields, FormError> {
-            let (mut dec, mut fields, mut name, mut val, mut pos) = (FormDecoder::new(cfg), Vec::new(), Vec::new(), Vec::new(), 0usize);
-            while pos < input.len() {
-                let (end, mut cur) = ((pos + chunk_size).min(input.len()), pos);
-                while cur < end { match dec.step(&input[cur..end])? {
-                    FormStep::Name { data, consumed } => { name.extend_from_slice(data); cur += consumed; }
-                    FormStep::Value { data, consumed } => { val.extend_from_slice(data); cur += consumed; }
-                    FormStep::FieldEnd { consumed } => { fields.push((core::mem::take(&mut name), core::mem::take(&mut val))); cur += consumed; }
-                    FormStep::End { .. } => break,
-                    FormStep::Incomplete { consumed } => { cur += consumed; assert_eq!(cur, end, "Incomplete must consume to end of chunk"); break; }
-                } }
-                pos = end;
-            }
-            loop { match dec.finish()? {
-                FormStep::Name { data, .. } => name.extend_from_slice(data), FormStep::Value { data, .. } => val.extend_from_slice(data),
-                FormStep::FieldEnd { .. } => fields.push((core::mem::take(&mut name), core::mem::take(&mut val))),
-                FormStep::End { .. } => break, FormStep::Incomplete { .. } => panic!("unexpected Incomplete from finish"),
-            } }
-            assert!(dec.is_done()); Ok(fields)
+            let mut dec = FormDecoder::new(cfg);
+            drive_form_chunked(&mut dec, input, chunk_size)
         }
 
         #[test] fn form_decoder_whatwg_segments_plus_and_split_percent_across_1byte_chunks() {
@@ -453,6 +440,96 @@ mod sse_form_relocated_and_api_coverage {
                     }
                 }
                 assert!(got_nul);
+            }
+        }
+
+        #[test] fn form_decoder_error_precedence_size_before_content_and_field_count() {
+            use marbhttp_body::form::{FormConfig, FormDecoder, FormStep};
+
+            let run_two = |cfg: FormConfig, a: &[u8], b: &[u8]| -> Result<(), FormError> {
+                let mut dec = FormDecoder::new(cfg);
+                for chunk in [a, b] {
+                    let mut cur = 0;
+                    while cur < chunk.len() {
+                        match dec.step(&chunk[cur..])? {
+                            FormStep::Name { consumed, .. } | FormStep::Value { consumed, .. } | FormStep::FieldEnd { consumed } => cur += consumed,
+                            FormStep::Incomplete { consumed } => { assert_eq!(cur + consumed, chunk.len()); break; }
+                            FormStep::End { .. } => break,
+                        }
+                    }
+                }
+                loop { if matches!(dec.finish()?, FormStep::End { .. }) { break; } }
+                Ok(())
+            };
+
+            // ValueTooLong must precede NullByte and InvalidUtf8 regardless of chunk boundaries.
+            let cfg_val_nul = FormConfig::new().with_max_value_bytes(1).with_reject_nul(true);
+            assert_eq!(decode_all_chunked(b"a=x%00", 6, cfg_val_nul), Err(FormError::ValueTooLong));
+            assert_eq!(decode_all_chunked(b"a=x%00", 1, cfg_val_nul), Err(FormError::ValueTooLong));
+            assert_eq!(run_two(cfg_val_nul, b"a=x%0", b"0"), Err(FormError::ValueTooLong));
+            assert_eq!(decode_all_chunked(b"a=x\x00", 4, cfg_val_nul), Err(FormError::ValueTooLong));
+            assert_eq!(decode_all_chunked(b"a=x\x00", 1, cfg_val_nul), Err(FormError::ValueTooLong));
+
+            let cfg_val_utf8 = FormConfig::new().with_max_value_bytes(1).with_require_utf8(true);
+            assert_eq!(decode_all_chunked(b"a=x%FF", 6, cfg_val_utf8), Err(FormError::ValueTooLong));
+            assert_eq!(run_two(cfg_val_utf8, b"a=x%F", b"F"), Err(FormError::ValueTooLong));
+
+            // NameTooLong must precede NullByte and InvalidUtf8 regardless of chunk boundaries.
+            let cfg_name_nul = FormConfig::new().with_max_name_bytes(1).with_reject_nul(true);
+            assert_eq!(decode_all_chunked(b"a%00=1", 6, cfg_name_nul), Err(FormError::NameTooLong));
+            assert_eq!(run_two(cfg_name_nul, b"a%0", b"0=1"), Err(FormError::NameTooLong));
+            assert_eq!(decode_all_chunked(b"a\x00=1", 4, cfg_name_nul), Err(FormError::NameTooLong));
+
+            let cfg_name_utf8 = FormConfig::new().with_max_name_bytes(1).with_require_utf8(true);
+            assert_eq!(decode_all_chunked(b"a%FF=1", 6, cfg_name_utf8), Err(FormError::NameTooLong));
+            assert_eq!(run_two(cfg_name_utf8, b"a%F", b"F=1"), Err(FormError::NameTooLong));
+
+            // FormDecoder::field_count tracks completed fields and resets cleanly.
+            let mut dec = FormDecoder::new(FormConfig::new());
+            assert_eq!(dec.field_count(), 0);
+            let fields = super::form_driver::drive_form_chunked(&mut dec, b"k1=v1&k2=v2&k3=v3", 4).unwrap();
+            assert_eq!((fields.len(), dec.field_count()), (3, 3));
+            dec.reset();
+            assert_eq!(dec.field_count(), 0);
+        }
+
+        #[test] fn sse_and_form_error_display_and_read_error_source() {
+            for e in [SseError::LineTooLong, SseError::TooManyFields, SseError::EventTooLarge, SseError::CommentTooLarge, SseError::StreamTooLarge, SseError::InvalidField, SseError::SinkOverflow] {
+                assert!(!format!("{e}").is_empty() && format!("{e}") != format!("{e:?}"));
+            }
+            for e in [FormError::TooManyFields, FormError::NameTooLong, FormError::ValueTooLong, FormError::TotalBytesTooLarge, FormError::InvalidPercentEncoding, FormError::NullByte, FormError::InvalidUtf8, FormError::SinkOverflow] {
+                assert!(!format!("{e}").is_empty() && format!("{e}") != format!("{e:?}"));
+            }
+            #[cfg(feature = "std")] {
+                use core::error::Error as _;
+                use marbhttp_body::form::{FormConfig, FormDecoder, FormReadError, FormReader};
+                use marbhttp_body::sse::{SseEventDecoder, SseReadError, SseReader};
+                use std::io::{self, Cursor, ErrorKind, Read};
+
+                struct FailReader;
+                impl Read for FailReader {
+                    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { Err(io::Error::new(ErrorKind::ConnectionAborted, "aborted")) }
+                }
+
+                let mut fr_bad = FormReader::<_, _, 16>::new(Cursor::new(b"a=%ZZ".as_slice()), FormDecoder::new(FormConfig::new()));
+                let fe = fr_bad.collect_all(64).unwrap_err();
+                assert!(matches!(fe, FormReadError::Form(FormError::InvalidPercentEncoding)));
+                assert!(fe.source().and_then(|e| e.downcast_ref::<FormError>()) == Some(&FormError::InvalidPercentEncoding) && !format!("{fe}").is_empty());
+
+                let mut fr_io = FormReader::<_, _, 16>::new(FailReader, FormDecoder::new(FormConfig::new()));
+                let fio = fr_io.collect_all(64).unwrap_err();
+                assert!(matches!(fio, FormReadError::Io(ref e) if e.kind() == ErrorKind::ConnectionAborted));
+                assert!(fio.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::ConnectionAborted) && !format!("{fio}").is_empty());
+
+                let mut sr_bad = SseReader::<_, _, 16>::new(Cursor::new(b"id: a\x00b\n\n".as_slice()), SseEventDecoder::new(SseConfig::new()));
+                let se = sr_bad.next_event().unwrap_err();
+                assert!(matches!(se, SseReadError::Sse(SseError::InvalidField)));
+                assert!(se.source().and_then(|e| e.downcast_ref::<SseError>()) == Some(&SseError::InvalidField) && !format!("{se}").is_empty());
+
+                let mut sr_io = SseReader::<_, _, 16>::new(FailReader, SseEventDecoder::new(SseConfig::new()));
+                let sio = sr_io.next_event().unwrap_err();
+                assert!(matches!(sio, SseReadError::Io(ref e) if e.kind() == ErrorKind::ConnectionAborted));
+                assert!(sio.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::ConnectionAborted) && !format!("{sio}").is_empty());
             }
         }
     }

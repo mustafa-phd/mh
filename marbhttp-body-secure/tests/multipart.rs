@@ -75,7 +75,7 @@ mod p1_secure_guards {
     use super::mp_common;
     use marbhttp_body::multipart::{MultipartError, MultipartStep};
     use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
-    use marbhttp_body_secure::{DrainStep, Framing, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SliceSink, Step};
+    use marbhttp_body_secure::SliceSink;
     use marbhttp_header_secure::compact_items;
     use mp_common::drive_secure_multipart;
 
@@ -83,21 +83,6 @@ mod p1_secure_guards {
         struct NonCloneHeaders<'a> { items: &'a [(&'a [u8], &'a [u8])], idx: usize }
         impl<'a> Iterator for NonCloneHeaders<'a> { type Item = (&'a [u8], &'a [u8]); fn next(&mut self) -> Option<Self::Item> { let item = *self.items.get(self.idx)?; self.idx += 1; Some(item) } }
         fn decode_secure_multipart_split(wire: &[u8], bnd: &[u8], cfg: SecureMultipartConfig, step_size: usize) -> Result<Vec<mp_common::DecodedPart>, MultipartError> { drive_secure_multipart(bnd, wire, cfg, step_size) }
-
-        #[test] fn secure_body_decoder_interleaved_max_body_no_bypass_or_underflow() {
-            let (chunk, mut dec) = (b"10\r\n0123456789abcdef\r\n", SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new().with_max_body(48)).unwrap());
-            let wire = [chunk.repeat(4), b"0\r\n\r\n".to_vec()].concat();
-            let Step::Data { consumed: c1, .. } = dec.step(&wire).unwrap() else { panic!() };
-            let Step::Data { consumed: c2, .. } = dec.step_with_trailers(&wire[c1..], |_| {}).unwrap() else { panic!() };
-            let Step::Data { consumed: c3, .. } = dec.step(&wire[c1 + c2..]).unwrap() else { panic!() };
-            assert_eq!((dec.total_decoded(), dec.step(&wire[c1 + c2 + c3..])), (48, Err(SecureBodyError::BodyTooLarge)));
-            assert!(dec.is_errored() && dec.finish_eof() == Err(SecureBodyError::BodyTooLarge));
-            dec.reset(Framing::Chunked).unwrap();
-            assert_eq!(dec.drain(&wire, chunk.len()).unwrap(), DrainStep::LimitExceeded { consumed: chunk.len() });
-            let Step::Data { consumed: a, .. } = dec.step(&wire[chunk.len()..]).unwrap() else { panic!() };
-            let Step::Data { consumed: b, .. } = dec.step(&wire[chunk.len() + a..]).unwrap() else { panic!() };
-            assert_eq!((dec.total_decoded(), dec.step(&wire[chunk.len() + a + b..])), (48, Err(SecureBodyError::BodyTooLarge)));
-        }
 
         #[test] fn secure_multipart_decoder_split_buffer_policy_and_latch_reset() {
             let (strict, relaxed) = (SecureMultipartConfig::new(), SecureMultipartConfig::new().with_strict_no_underscores(false));
@@ -183,14 +168,6 @@ mod secure_multipart_guards {
             assert!(tiny_reader.next_field().unwrap().is_none());
             let mut bad_tiny: SecureMultipartReader<_, 4> = SecureMultipartDecoder::new(b"sec-rdr", cfg).unwrap().into_reader(Cursor::new(bad_wire.as_slice()));
             assert!(matches!(bad_tiny.next_field(), Err(MultipartReadError::Multipart(MultipartError::ForbiddenHeader))));
-        }
-
-        #[cfg(feature = "alloc")] #[test] fn bounded_vec_sink_reexport() {
-            use marbhttp_body_secure::BoundedVecSink;
-            use marbhttp_header_secure::ByteSink;
-            let mut buf = Vec::new();
-            let mut sink = BoundedVecSink::new(&mut buf, 16);
-            sink.try_extend_from_slice(b"secure").unwrap(); assert_eq!(sink.as_slice(), b"secure");
         }
 
         #[test] fn secure_multipart_from_content_type_and_utf8_encoder_roundtrip() {

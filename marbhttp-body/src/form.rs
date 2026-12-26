@@ -93,9 +93,11 @@ compact_items! {
         #[inline(always)] fn emit<'a>(&mut self, data: &'a [u8], consumed: usize, is_name: bool) -> Result<FS<'a>, FE> { if let Err(e) = Self::validate_chunk::<false, true>(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, data, is_name) { return Err(self.fail(e)); } Ok(if is_name { FS::Name { data, consumed } } else { FS::Value { data, consumed } }) }
         #[inline(always)] fn emit_scratch<'a>(&'a mut self, w: usize, consumed: usize, is_name: bool) -> Result<FS<'a>, FE> { if let Err(e) = Self::validate_chunk::<true, true>(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w], is_name) { return Err(self.fail(e)); } let data = &self.scratch[..w]; Ok(if is_name { FS::Name { data, consumed } } else { FS::Value { data, consumed } }) }
         #[inline(always)] fn emit_scratch_checked<'a>(&'a mut self, w: usize, consumed: usize, is_name: bool, has_nul: bool, has_non_ascii: bool) -> Result<FS<'a>, FE> {
+            let next = self.cur_len.saturating_add(w);
+            if next > if is_name { self.config.max_name_bytes } else { self.config.max_value_bytes } { return Err(self.fail(if is_name { FE::NameTooLong } else { FE::ValueTooLong })); }
             if has_nul && self.config.reject_nul { return Err(self.fail(FE::NullByte)); }
-            let res = if has_non_ascii || self.utf8_len != 0 { Self::validate_chunk::<false, true>(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w], is_name) } else { Self::validate_chunk::<false, false>(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w], is_name) };
-            if let Err(e) = res { return Err(self.fail(e)); }
+            if (has_non_ascii || self.utf8_len != 0) && self.config.require_utf8 && w != 0 && !check_utf8_buf(&mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w]) { return Err(self.fail(FE::InvalidUtf8)); }
+            self.cur_len = next;
             let data = &self.scratch[..w]; Ok(if is_name { FS::Name { data, consumed } } else { FS::Value { data, consumed } })
         }
         #[inline(always)] fn flush_carry<'a>(&'a mut self, consumed: usize, is_name: bool) -> Result<FS<'a>, FE> { let n = self.carry_len as usize; self.scratch[..n].copy_from_slice(&self.carry[..n]); self.carry_len = 0; self.emit_scratch(n, consumed, is_name) }
@@ -110,7 +112,12 @@ compact_items! {
                 if self.carry_len > 0 { let b = buf[pos]; if HEX_LUT[b as usize] == 0xFF { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) }; } self.charge_wire(1)?; pos += 1; if self.carry_len == 1 { (self.carry[1], self.carry_len) = (b, 2); continue; } (self.scratch[0], self.carry_len) = ((HEX_LUT[self.carry[1] as usize] << 4) | HEX_LUT[b as usize], 0); return self.emit_scratch(1, pos, is_name); }
                 let (b, min_cls) = (buf[pos], if is_name { 2u8 } else { 1u8 });
                 if b == b'&' || (is_name && b == b'=') { if self.config.require_utf8 && self.utf8_len != 0 { return Err(self.fail(FE::InvalidUtf8)); } self.charge_wire(1)?; pos += 1; (self.cur_len, self.utf8_len) = (0, 0); if b == b'&' { self.state = FormState::Between; return Ok(FS::FieldEnd { consumed: pos }); } self.state = FormState::Value; continue; }
-                if b == 0 { if self.config.reject_nul { return Err(self.fail(FE::NullByte)); } self.charge_wire(1)?; pos += 1; return self.emit(&buf[pos - 1..pos], pos, is_name); }
+                if b == 0 {
+                    self.charge_wire(1)?; pos += 1;
+                    let data = &buf[pos - 1..pos];
+                    if let Err(e) = Self::validate_chunk::<true, true>(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, data, is_name) { return Err(self.fail(e)); }
+                    return Ok(if is_name { FS::Name { data, consumed: pos } } else { FS::Value { data, consumed: pos } });
+                }
                 if (form_cls(b) & 3) >= min_cls { let start = pos; pos += if is_name { find_simd_swar(&buf[pos..], |c| (c == 0) | (c == b'&') | (c == b'+') | (c == b'%') | (c == b'='), |w| word_has_mask(w, 0) | word_has_mask(w, b'&') | word_has_mask(w, b'+') | word_has_mask(w, b'%') | word_has_mask(w, b'=')) } else { find_simd_swar(&buf[pos..], |c| (c == 0) | (c == b'&') | (c == b'+') | (c == b'%'), |w| word_has_mask(w, 0) | word_has_mask(w, b'&') | word_has_mask(w, b'+') | word_has_mask(w, b'%')) }; while pos < buf.len() && (form_cls(buf[pos]) & 3) >= min_cls { pos += 1; } self.charge_wire(pos - start)?; return self.emit(&buf[start..pos], pos, is_name); }
                 let (mut w, esc_start, mut has_nul, mut hi_bits) = (0usize, pos, false, 0u8);
                 while pos < buf.len() && w < self.scratch.len() {

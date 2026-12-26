@@ -192,6 +192,32 @@ compact_items! {
                 if !slice.is_empty() { match self.decoder.drain(slice, rem).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? { DrainStep::Done { consumed } => { self.advance(consumed); return Ok(true); } DrainStep::LimitExceeded { consumed } => { self.advance(consumed); return Ok(false); } DrainStep::Incomplete { consumed } => { self.advance(consumed); rem -= consumed; if rem == 0 { return Ok(false); } } } }
                 if rem == 0 { return Ok(false); }
                 if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(self.decoder.is_done()); } } }
+        fn read_cl_direct_into(&mut self, dst: &mut std::vec::Vec<u8>) -> io::Result<()> {
+            let mut direct = self.decoder.direct_read_limit();
+            while direct > 0 {
+                let (step, base) = (direct.min(64 * 1024), dst.len());
+                dst.resize(base + step, 0);
+                let mut got = 0usize;
+                while got < step {
+                    match read_no_intr(&mut self.inner, &mut dst[base + got..base + step]) {
+                        Ok(0) => {
+                            dst.truncate(base + got);
+                            self.decoder.advance_direct(got);
+                            return self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e));
+                        }
+                        Ok(n) => got += n,
+                        Err(e) => {
+                            dst.truncate(base + got);
+                            self.decoder.advance_direct(got);
+                            return Err(e);
+                        }
+                    }
+                }
+                self.decoder.advance_direct(got);
+                direct = self.decoder.direct_read_limit();
+            }
+            Ok(())
+        }
         #[doc = "Collects all remaining payload bytes and validated trailers into a [`CollectedBody`], enforcing a hard `max_bytes` limit while preserving pipelined bytes in [`Self::buffered`]."]
         pub fn collect_bounded(&mut self, max_bytes: u64) -> Result<CollectedBody, LimitedError<io::Error>> {
             let hint = self.size_hint();
@@ -213,24 +239,8 @@ compact_items! {
                     }
                 }
                 if self.buf.is_empty_stack() {
-                    let mut direct = self.decoder.direct_read_limit();
-                    while direct > 0 {
-                        if (direct as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
-                        let (step, base) = (direct.min(64 * 1024), out.body.len());
-                        out.body.resize(base + step, 0);
-                        let mut got = 0usize;
-                        while got < step {
-                            let n = read_no_intr(&mut self.inner, &mut out.body[base + got..base + step]).map_err(LimitedError::Inner)?;
-                            if n == 0 {
-                                out.body.truncate(base + got);
-                                self.decoder.advance_direct(got);
-                                self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
-                                return Ok(out);
-                            }
-                            got += n;
-                        }
-                        self.decoder.advance_direct(got); remaining -= got as u64; direct = self.decoder.direct_read_limit();
-                    }
+                    if self.decoder.remaining().unwrap_or(0) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+                    self.read_cl_direct_into(&mut out.body).map_err(LimitedError::Inner)?;
                     return Ok(out);
                 }
             }
@@ -271,20 +281,7 @@ compact_items! {
                     if !chunk.is_empty() { let n = chunk.len(); buf.extend_from_slice(chunk); self.consume(n); }
                 }
                 if self.buf.is_empty_stack() {
-                    let mut direct = self.decoder.direct_read_limit();
-                    while direct > 0 {
-                        let (step, base) = (direct.min(64 * 1024), buf.len());
-                        buf.resize(base + step, 0);
-                        let mut got = 0usize;
-                        while got < step {
-                            match read_no_intr(&mut self.inner, &mut buf[base + got..base + step]) {
-                                Ok(0) => { buf.truncate(base + got); self.decoder.advance_direct(got); self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(buf.len() - start); }
-                                Ok(n) => got += n,
-                                Err(e) => { buf.truncate(base + got); self.decoder.advance_direct(got); return Err(e); }
-                            }
-                        }
-                        self.decoder.advance_direct(got); direct = self.decoder.direct_read_limit();
-                    }
+                    self.read_cl_direct_into(buf)?;
                     return Ok(buf.len() - start);
                 }
             }
