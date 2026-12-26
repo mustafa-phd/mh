@@ -1,6 +1,6 @@
 use marbhttp_header_secure::{
     auth::{decode_basic_into, encode_basic, encode_bearer, encode_challenge, encode_challenge_token68, is_valid_token68, parse_authorization, parse_challenges, AuthError, AuthPayload, AuthScheme, Credentials},
-    classify_known_header, compact_items,
+    classify_known_header,
     cors::{
         encode_allow_credentials, encode_allow_methods, encode_header_names, encode_max_age, parse_allow_credentials, parse_allow_headers, parse_allow_methods, parse_allow_origin, parse_expose_headers, parse_max_age,
         parse_origin, parse_request_headers, parse_request_method, AccessControlAllowOrigin, CorsError, CorsHeaderList, CorsMethod, CorsMethods, KnownHeaderMask, Origin,
@@ -13,363 +13,705 @@ use marbhttp_header_secure::{
     ByteSink, Header, HeaderIndex, KnownHeader, SliceSink, Span,
 };
 
-compact_items! {
-    #[test] fn known_header_x_forwarded_host_and_65_variants() {
-        assert_eq!(KnownHeader::COUNT, 70);
-        assert_eq!(core::mem::size_of::<HeaderIndex>(), 80);
-        for raw in [b"X-Forwarded-Host".as_slice(), b"x-forwarded-host", b"X-FORWARDED-HOST"] { assert_eq!(classify_known_header(raw), Some(KnownHeader::XForwardedHost)); }
-        for kh in KnownHeader::ALL { assert_eq!(classify_known_header(kh.as_bytes()), Some(kh)); }
-        let (mut raw, mut hdrs) = (Vec::new(), Vec::new());
-        for kh in [KnownHeader::Host, KnownHeader::XForwardedHost, KnownHeader::XForwardedHost, KnownHeader::XForwardedProto, KnownHeader::XForwardedProto] {
-            let no = raw.len() as u32; raw.extend_from_slice(kh.as_bytes()); let vo = raw.len() as u32; raw.extend_from_slice(b"v");
-            hdrs.push(Header { name: Span { off: no, len: kh.as_bytes().len() as u32 }, value: Span { off: vo, len: 1 } });
+#[test]
+fn known_header_x_forwarded_host_and_65_variants() {
+    assert_eq!(KnownHeader::COUNT, 70);
+    assert_eq!(core::mem::size_of::<HeaderIndex>(), 80);
+    for raw in [b"X-Forwarded-Host".as_slice(), b"x-forwarded-host", b"X-FORWARDED-HOST"] {
+        assert_eq!(classify_known_header(raw), Some(KnownHeader::XForwardedHost));
+    }
+    for kh in KnownHeader::ALL {
+        assert_eq!(classify_known_header(kh.as_bytes()), Some(kh));
+    }
+    let (mut raw, mut hdrs) = (Vec::new(), Vec::new());
+    for kh in [KnownHeader::Host, KnownHeader::XForwardedHost, KnownHeader::XForwardedHost, KnownHeader::XForwardedProto, KnownHeader::XForwardedProto] {
+        let no = raw.len() as u32;
+        raw.extend_from_slice(kh.as_bytes());
+        let vo = raw.len() as u32;
+        raw.extend_from_slice(b"v");
+        hdrs.push(Header { name: Span { off: no, len: kh.as_bytes().len() as u32 }, value: Span { off: vo, len: 1 } });
+    }
+    let idx = HeaderIndex::from_headers(&raw, &hdrs);
+    assert!(
+        idx.contains(KnownHeader::Host)
+            && !idx.has_multiple(KnownHeader::Host)
+            && idx.contains(KnownHeader::XForwardedHost)
+            && idx.has_multiple(KnownHeader::XForwardedHost)
+            && idx.contains(KnownHeader::XForwardedProto)
+            && idx.has_multiple(KnownHeader::XForwardedProto)
+            && idx.get_all(KnownHeader::XForwardedHost, &raw, &hdrs).count() == 2
+            && idx.get_all(KnownHeader::XForwardedProto, &raw, &hdrs).count() == 2
+    );
+}
+#[test]
+fn cors_origin_and_all_access_control_headers() {
+    for &(raw, exp) in &[
+        (b"null".as_slice(), Origin::Null),
+        (b" \tnull \t", Origin::Null),
+        (b"https://example.com", Origin::Tuple { scheme: b"https", host: b"example.com", host_kind: HostKind::RegName, port: None }),
+        (b"http://localhost:8080", Origin::Tuple { scheme: b"http", host: b"localhost", host_kind: HostKind::RegName, port: Some(8080) }),
+        (b"https://[::1]:8443", Origin::Tuple { scheme: b"https", host: b"[::1]", host_kind: HostKind::Ipv6, port: Some(8443) }),
+        (b"http://127.0.0.1:80", Origin::Tuple { scheme: b"http", host: b"127.0.0.1", host_kind: HostKind::Ipv4, port: Some(80) }),
+    ] {
+        assert_eq!(parse_origin(raw).unwrap(), exp);
+    }
+    for &(bad, err) in &[
+        (b"".as_slice(), CorsError::Empty),
+        (b"   ", CorsError::Empty),
+        (b"NULL", CorsError::InvalidOrigin),
+        (b"Null", CorsError::InvalidOrigin),
+        (b"https://user@example.com", CorsError::InvalidOrigin),
+        (b"https://example.com/", CorsError::InvalidOrigin),
+        (b"https://example.com/path", CorsError::InvalidOrigin),
+        (b"https://example.com?q=1", CorsError::InvalidOrigin),
+        (b"https://example.com#frag", CorsError::InvalidOrigin),
+        (b"https://example.com:", CorsError::InvalidOrigin),
+        (b"https://[::1]:", CorsError::InvalidOrigin),
+        (b"https://example.com:99999", CorsError::InvalidOrigin),
+        (b"https://example.com\r\n", CorsError::InvalidOrigin),
+        (b"1http://example.com", CorsError::InvalidOrigin),
+    ] {
+        assert_eq!(parse_origin(bad), Err(err), "bad={bad:?}");
+    }
+    let (acao, mut buf, mut tiny) = (parse_allow_origin(b"https://app.example.com:8443").unwrap(), [0u8; 64], [0u8; 8]);
+    let (mut sink, mut tsink) = (SliceSink::new(&mut buf), SliceSink::new(&mut tiny));
+    acao.encode(&mut sink).unwrap();
+    assert_eq!(
+        (parse_allow_origin(b"*").unwrap(), parse_allow_origin(b"null").unwrap(), sink.as_slice(), acao.encode(&mut tsink), tsink.as_slice(), parse_allow_credentials(b"true"), parse_allow_credentials(b" true ")),
+        (AccessControlAllowOrigin::Any, AccessControlAllowOrigin::Null, b"https://app.example.com:8443".as_slice(), Err(CorsError::Overflow), b"".as_slice(), Ok(true), Ok(true))
+    );
+    for &(bad, err) in
+        &[(b"True".as_slice(), CorsError::InvalidCredentials), (b"TRUE", CorsError::InvalidCredentials), (b"false", CorsError::InvalidCredentials), (b"1", CorsError::InvalidCredentials), (b"", CorsError::Empty)]
+    {
+        assert_eq!(parse_allow_credentials(bad), Err(err));
+    }
+    sink.clear();
+    assert_eq!((encode_allow_credentials(false, &mut sink), encode_allow_credentials(true, &mut sink), sink.as_slice()), (Err(CorsError::InvalidCredentials), Ok(4), b"true".as_slice()));
+    for &(raw, exp) in &[
+        (b"0".as_slice(), Ok(0)),
+        (b" 86400 ", Ok(86400)),
+        (b"18446744073709551615", Ok(u64::MAX)),
+        (b"18446744073709551616", Err(CorsError::Overflow)),
+        (b"-1", Err(CorsError::InvalidMaxAge)),
+        (b"", Err(CorsError::Empty)),
+    ] {
+        assert_eq!(parse_max_age(raw), exp);
+    }
+    sink.clear();
+    encode_max_age(86400, &mut sink).unwrap();
+    assert_eq!(
+        (sink.as_slice(), parse_request_method(b"POST").unwrap(), parse_request_method(b"PROPFIND").unwrap(), parse_request_method(b"GET POST"), parse_request_method(b""), parse_allow_methods(b"*").unwrap()),
+        (b"86400".as_slice(), CorsMethod::Post, CorsMethod::Other(b"PROPFIND"), Err(CorsError::InvalidMethod), Err(CorsError::Empty), CorsMethods::Any)
+    );
+    let acam = parse_allow_methods(b"GET, POST, PATCH, PURGE").unwrap();
+    assert!(acam.allows(CorsMethod::Get) && acam.allows(CorsMethod::Patch) && acam.allows(CorsMethod::Other(b"PURGE")) && !acam.allows(CorsMethod::Delete) && !acam.allows(CorsMethod::Other(b"MKCOL")));
+    sink.clear();
+    acam.encode(&mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"GET, POST, PATCH, PURGE");
+    sink.clear();
+    encode_allow_methods(&[CorsMethod::Get, CorsMethod::Options], &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"GET, OPTIONS");
+    let (req_h, exp_h) = (parse_request_headers(b"Authorization, Content-Type, X-Forwarded-Host, X-Custom-Token").unwrap(), parse_expose_headers(b"ETag, X-Request-Id").unwrap());
+    assert!(
+        req_h.contains_known(KnownHeader::Authorization)
+            && req_h.contains_known(KnownHeader::ContentType)
+            && req_h.contains_known(KnownHeader::XForwardedHost)
+            && req_h.has_custom()
+            && req_h.contains(b"x-custom-token")
+            && !req_h.contains(b"x-other")
+            && req_h.iter().count() == 4
+            && parse_allow_headers(b"*").unwrap() == CorsHeaderList::Any
+            && exp_h.allows_known(KnownHeader::ETag)
+            && exp_h.allows(b"x-request-id")
+            && !exp_h.allows(b"set-cookie")
+            && parse_request_headers(b"X-Bad\r\nName") == Err(CorsError::InvalidHeaderName)
+            && parse_request_headers(b"X-A, , X-B") == Err(CorsError::InvalidHeaderName)
+    );
+    sink.clear();
+    exp_h.encode(&mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"ETag, X-Request-Id");
+    sink.clear();
+    encode_header_names(&[b"Content-Type", b"X-Trace"], &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"Content-Type, X-Trace");
+}
+#[test]
+fn forwarded_xff_proto_host_and_via() {
+    let elems: Vec<_> =
+        parse_forwarded(br#"for=192.0.2.60;proto=http;by=203.0.113.43, for="[2001:db8:cafe::17]:4711";by="_hidden:_p1";host="example.com:8443";proto=https;ext="a\"b\\c""#).collect::<Result<_, _>>().unwrap();
+    assert_eq!(
+        (elems.len(), elems[0].for_node, elems[0].by, elems[0].proto, elems[1].for_node, elems[1].by, elems[1].host, elems[1].proto, elems[1].extensions()),
+        (
+            2,
+            Some(Node { id: NodeId::Ipv4(b"192.0.2.60"), port: None }),
+            Some(Node { id: NodeId::Ipv4(b"203.0.113.43"), port: None }),
+            Some(b"http".as_slice()),
+            Some(Node { id: NodeId::Ipv6(b"2001:db8:cafe::17"), port: Some(NodePort::Numeric(4711)) }),
+            Some(Node { id: NodeId::Obfuscated(b"_hidden"), port: Some(NodePort::Obfuscated(b"_p1")) }),
+            Some(b"example.com:8443".as_slice()),
+            Some(b"https".as_slice()),
+            &[(b"ext".as_slice(), br#"a\"b\\c"#.as_slice())][..]
+        )
+    );
+    let mut hop = ForwardedElement::empty();
+    hop.for_node = Some(Node { id: NodeId::Ipv6(b"::1"), port: Some(NodePort::Numeric(443)) });
+    hop.host = Some(b"api.example.com:8443");
+    hop.proto = Some(b"https");
+    let mut buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut buf);
+    append_forwarded(Some(b"for=192.0.2.1"), &hop, &mut sink).unwrap();
+    let reparsed: Vec<_> = parse_forwarded(sink.as_slice()).collect::<Result<_, _>>().unwrap();
+    assert_eq!((sink.as_slice(), reparsed.len(), reparsed[1].for_node), (br#"for=192.0.2.1, for="[::1]:443";host="api.example.com:8443";proto=https"#.as_slice(), 2, hop.for_node));
+    for &(bad, err) in &[
+        (b"".as_slice(), ForwardedError::Empty),
+        (b"for=192.0.2.1;for=192.0.2.2", ForwardedError::InvalidSyntax),
+        (b"for=\"unclosed", ForwardedError::InvalidSyntax),
+        (b"for=192.0.2.1\r\n", ForwardedError::InvalidSyntax),
+        (b"for=not-an-ip", ForwardedError::InvalidNode),
+        (b"host=example.com:", ForwardedError::InvalidSyntax),
+        (b"proto=1bad", ForwardedError::InvalidProto),
+        (b"a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8;i=9", ForwardedError::TooManyExtensions),
+    ] {
+        assert_eq!(parse_forwarded(bad).find_map(Result::err), Some(err), "bad={bad:?}");
+    }
+    let xff = b"203.0.113.195, 2001:db8::1, 150.172.238.178";
+    for (i, exp) in [(0, Some(b"150.172.238.178".as_slice())), (1, Some(b"2001:db8::1")), (2, Some(b"203.0.113.195")), (3, None)] {
+        assert_eq!(resolve_x_forwarded_for_client(xff, i).unwrap(), exp);
+    }
+    assert_eq!(parse_x_forwarded_for(b"192.0.2.1, bogus").find_map(Result::err), Some(ForwardedError::InvalidNode));
+    sink.clear();
+    append_x_forwarded_for(Some(b"192.0.2.1"), b"2001:db8::2", &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"192.0.2.1, 2001:db8::2");
+    assert_eq!(
+        (parse_x_forwarded_proto(b" https ").unwrap(), parse_x_forwarded_proto(b"9bad"), parse_x_forwarded_host(b"edge.example.com:8443").unwrap().port(), parse_x_forwarded_host(b"edge.example.com:")),
+        (b"https".as_slice(), Err(ForwardedError::InvalidProto), Some(8443), Err(ForwardedError::InvalidHost))
+    );
+    sink.clear();
+    encode_x_forwarded_proto(b"https", &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"https");
+    sink.clear();
+    encode_x_forwarded_host(b"[::1]:8443", &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"[::1]:8443");
+    let hops: Vec<_> = parse_via(b"1.0 fred, 1.1 p.example.net:8080 (Apache/1.1 (nested, comma)), HTTP/2 edge1").collect::<Result<_, _>>().unwrap();
+    assert_eq!(
+        (hops.len(), hops[0], hops[1].comment, hops[2]),
+        (
+            3,
+            ViaHop { protocol_name: None, protocol_version: b"1.0", received_by: b"fred", comment: None },
+            Some(b"(Apache/1.1 (nested, comma))".as_slice()),
+            ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None }
+        )
+    );
+    sink.clear();
+    append_via(Some(b"1.1 proxy1"), &hops[2], &mut sink).unwrap();
+    assert!(
+        sink.as_slice() == b"1.1 proxy1, HTTP/2 edge1"
+            && parse_via(b"1.1 proxy (unclosed").find_map(Result::err) == Some(ForwardedError::InvalidVia)
+            && parse_via(b"1.1").find_map(Result::err) == Some(ForwardedError::InvalidVia)
+    );
+    let (mut state, mut fbuf) = (0x1234_5678_9abc_def0u64, [0u8; 64]);
+    for iter in 0..512 {
+        let len = (iter % 64) + 1;
+        for b in &mut fbuf[..len] {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (state >> 56) as u8;
         }
-        let idx = HeaderIndex::from_headers(&raw, &hdrs);
-        assert!(idx.contains(KnownHeader::Host) && !idx.has_multiple(KnownHeader::Host) && idx.contains(KnownHeader::XForwardedHost) && idx.has_multiple(KnownHeader::XForwardedHost) && idx.contains(KnownHeader::XForwardedProto) && idx.has_multiple(KnownHeader::XForwardedProto) && idx.get_all(KnownHeader::XForwardedHost, &raw, &hdrs).count() == 2 && idx.get_all(KnownHeader::XForwardedProto, &raw, &hdrs).count() == 2);
+        let _ = (parse_forwarded(&fbuf[..len]).take(32).count(), parse_via(&fbuf[..len]).take(32).count());
     }
-    #[test] fn cors_origin_and_all_access_control_headers() {
-        for &(raw, exp) in &[(b"null".as_slice(), Origin::Null), (b" \tnull \t", Origin::Null), (b"https://example.com", Origin::Tuple { scheme: b"https", host: b"example.com", host_kind: HostKind::RegName, port: None }), (b"http://localhost:8080", Origin::Tuple { scheme: b"http", host: b"localhost", host_kind: HostKind::RegName, port: Some(8080) }), (b"https://[::1]:8443", Origin::Tuple { scheme: b"https", host: b"[::1]", host_kind: HostKind::Ipv6, port: Some(8443) }), (b"http://127.0.0.1:80", Origin::Tuple { scheme: b"http", host: b"127.0.0.1", host_kind: HostKind::Ipv4, port: Some(80) })] { assert_eq!(parse_origin(raw).unwrap(), exp); }
-        for &(bad, err) in &[(b"".as_slice(), CorsError::Empty), (b"   ", CorsError::Empty), (b"NULL", CorsError::InvalidOrigin), (b"Null", CorsError::InvalidOrigin), (b"https://user@example.com", CorsError::InvalidOrigin), (b"https://example.com/", CorsError::InvalidOrigin), (b"https://example.com/path", CorsError::InvalidOrigin), (b"https://example.com?q=1", CorsError::InvalidOrigin), (b"https://example.com#frag", CorsError::InvalidOrigin), (b"https://example.com:", CorsError::InvalidOrigin), (b"https://[::1]:", CorsError::InvalidOrigin), (b"https://example.com:99999", CorsError::InvalidOrigin), (b"https://example.com\r\n", CorsError::InvalidOrigin), (b"1http://example.com", CorsError::InvalidOrigin)] { assert_eq!(parse_origin(bad), Err(err), "bad={bad:?}"); }
-        let (acao, mut buf, mut tiny) = (parse_allow_origin(b"https://app.example.com:8443").unwrap(), [0u8; 64], [0u8; 8]);
-        let (mut sink, mut tsink) = (SliceSink::new(&mut buf), SliceSink::new(&mut tiny));
-        acao.encode(&mut sink).unwrap();
-        assert_eq!((parse_allow_origin(b"*").unwrap(), parse_allow_origin(b"null").unwrap(), sink.as_slice(), acao.encode(&mut tsink), tsink.as_slice(), parse_allow_credentials(b"true"), parse_allow_credentials(b" true ")), (AccessControlAllowOrigin::Any, AccessControlAllowOrigin::Null, b"https://app.example.com:8443".as_slice(), Err(CorsError::Overflow), b"".as_slice(), Ok(true), Ok(true)));
-        for &(bad, err) in &[(b"True".as_slice(), CorsError::InvalidCredentials), (b"TRUE", CorsError::InvalidCredentials), (b"false", CorsError::InvalidCredentials), (b"1", CorsError::InvalidCredentials), (b"", CorsError::Empty)] { assert_eq!(parse_allow_credentials(bad), Err(err)); }
-        sink.clear(); assert_eq!((encode_allow_credentials(false, &mut sink), encode_allow_credentials(true, &mut sink), sink.as_slice()), (Err(CorsError::InvalidCredentials), Ok(4), b"true".as_slice()));
-        for &(raw, exp) in &[(b"0".as_slice(), Ok(0)), (b" 86400 ", Ok(86400)), (b"18446744073709551615", Ok(u64::MAX)), (b"18446744073709551616", Err(CorsError::Overflow)), (b"-1", Err(CorsError::InvalidMaxAge)), (b"", Err(CorsError::Empty))] { assert_eq!(parse_max_age(raw), exp); }
-        sink.clear(); encode_max_age(86400, &mut sink).unwrap();
-        assert_eq!((sink.as_slice(), parse_request_method(b"POST").unwrap(), parse_request_method(b"PROPFIND").unwrap(), parse_request_method(b"GET POST"), parse_request_method(b""), parse_allow_methods(b"*").unwrap()), (b"86400".as_slice(), CorsMethod::Post, CorsMethod::Other(b"PROPFIND"), Err(CorsError::InvalidMethod), Err(CorsError::Empty), CorsMethods::Any));
-        let acam = parse_allow_methods(b"GET, POST, PATCH, PURGE").unwrap();
-        assert!(acam.allows(CorsMethod::Get) && acam.allows(CorsMethod::Patch) && acam.allows(CorsMethod::Other(b"PURGE")) && !acam.allows(CorsMethod::Delete) && !acam.allows(CorsMethod::Other(b"MKCOL")));
-        sink.clear(); acam.encode(&mut sink).unwrap(); assert_eq!(sink.as_slice(), b"GET, POST, PATCH, PURGE");
-        sink.clear(); encode_allow_methods(&[CorsMethod::Get, CorsMethod::Options], &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"GET, OPTIONS");
-        let (req_h, exp_h) = (parse_request_headers(b"Authorization, Content-Type, X-Forwarded-Host, X-Custom-Token").unwrap(), parse_expose_headers(b"ETag, X-Request-Id").unwrap());
-        assert!(req_h.contains_known(KnownHeader::Authorization) && req_h.contains_known(KnownHeader::ContentType) && req_h.contains_known(KnownHeader::XForwardedHost) && req_h.has_custom() && req_h.contains(b"x-custom-token") && !req_h.contains(b"x-other") && req_h.iter().count() == 4 && parse_allow_headers(b"*").unwrap() == CorsHeaderList::Any && exp_h.allows_known(KnownHeader::ETag) && exp_h.allows(b"x-request-id") && !exp_h.allows(b"set-cookie") && parse_request_headers(b"X-Bad\r\nName") == Err(CorsError::InvalidHeaderName) && parse_request_headers(b"X-A, , X-B") == Err(CorsError::InvalidHeaderName));
-        sink.clear(); exp_h.encode(&mut sink).unwrap(); assert_eq!(sink.as_slice(), b"ETag, X-Request-Id");
-        sink.clear(); encode_header_names(&[b"Content-Type", b"X-Trace"], &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"Content-Type, X-Trace");
+    for ok_ip in [b"::".as_slice(), b"::1", b"2001:db8::", b"::ffff:192.0.2.1", b"1:2:3:4:5:6:192.0.2.1", b"1:2:3:4:5:6:7:8", b"[::1]", b"[2001:db8::1]"] {
+        assert_eq!(resolve_x_forwarded_for_client(ok_ip, 0), Ok(Some(ok_ip)));
     }
-    #[test] fn forwarded_xff_proto_host_and_via() {
-        let elems: Vec<_> = parse_forwarded(br#"for=192.0.2.60;proto=http;by=203.0.113.43, for="[2001:db8:cafe::17]:4711";by="_hidden:_p1";host="example.com:8443";proto=https;ext="a\"b\\c""#).collect::<Result<_, _>>().unwrap();
-        assert_eq!((elems.len(), elems[0].for_node, elems[0].by, elems[0].proto, elems[1].for_node, elems[1].by, elems[1].host, elems[1].proto, elems[1].extensions()), (2, Some(Node { id: NodeId::Ipv4(b"192.0.2.60"), port: None }), Some(Node { id: NodeId::Ipv4(b"203.0.113.43"), port: None }), Some(b"http".as_slice()), Some(Node { id: NodeId::Ipv6(b"2001:db8:cafe::17"), port: Some(NodePort::Numeric(4711)) }), Some(Node { id: NodeId::Obfuscated(b"_hidden"), port: Some(NodePort::Obfuscated(b"_p1")) }), Some(b"example.com:8443".as_slice()), Some(b"https".as_slice()), &[(b"ext".as_slice(), br#"a\"b\\c"#.as_slice())][..]));
-        let mut hop = ForwardedElement::empty(); hop.for_node = Some(Node { id: NodeId::Ipv6(b"::1"), port: Some(NodePort::Numeric(443)) }); hop.host = Some(b"api.example.com:8443"); hop.proto = Some(b"https");
-        let mut buf = [0u8; 128]; let mut sink = SliceSink::new(&mut buf);
-        append_forwarded(Some(b"for=192.0.2.1"), &hop, &mut sink).unwrap();
-        let reparsed: Vec<_> = parse_forwarded(sink.as_slice()).collect::<Result<_, _>>().unwrap();
-        assert_eq!((sink.as_slice(), reparsed.len(), reparsed[1].for_node), (br#"for=192.0.2.1, for="[::1]:443";host="api.example.com:8443";proto=https"#.as_slice(), 2, hop.for_node));
-        for &(bad, err) in &[(b"".as_slice(), ForwardedError::Empty), (b"for=192.0.2.1;for=192.0.2.2", ForwardedError::InvalidSyntax), (b"for=\"unclosed", ForwardedError::InvalidSyntax), (b"for=192.0.2.1\r\n", ForwardedError::InvalidSyntax), (b"for=not-an-ip", ForwardedError::InvalidNode), (b"host=example.com:", ForwardedError::InvalidSyntax), (b"proto=1bad", ForwardedError::InvalidProto), (b"a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8;i=9", ForwardedError::TooManyExtensions)] { assert_eq!(parse_forwarded(bad).find_map(Result::err), Some(err), "bad={bad:?}"); }
-        let xff = b"203.0.113.195, 2001:db8::1, 150.172.238.178";
-        for (i, exp) in [(0, Some(b"150.172.238.178".as_slice())), (1, Some(b"2001:db8::1")), (2, Some(b"203.0.113.195")), (3, None)] { assert_eq!(resolve_x_forwarded_for_client(xff, i).unwrap(), exp); }
-        assert_eq!(parse_x_forwarded_for(b"192.0.2.1, bogus").find_map(Result::err), Some(ForwardedError::InvalidNode));
-        sink.clear(); append_x_forwarded_for(Some(b"192.0.2.1"), b"2001:db8::2", &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"192.0.2.1, 2001:db8::2");
-        assert_eq!((parse_x_forwarded_proto(b" https ").unwrap(), parse_x_forwarded_proto(b"9bad"), parse_x_forwarded_host(b"edge.example.com:8443").unwrap().port(), parse_x_forwarded_host(b"edge.example.com:")), (b"https".as_slice(), Err(ForwardedError::InvalidProto), Some(8443), Err(ForwardedError::InvalidHost)));
-        sink.clear(); encode_x_forwarded_proto(b"https", &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"https");
-        sink.clear(); encode_x_forwarded_host(b"[::1]:8443", &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"[::1]:8443");
-        let hops: Vec<_> = parse_via(b"1.0 fred, 1.1 p.example.net:8080 (Apache/1.1 (nested, comma)), HTTP/2 edge1").collect::<Result<_, _>>().unwrap();
-        assert_eq!((hops.len(), hops[0], hops[1].comment, hops[2]), (3, ViaHop { protocol_name: None, protocol_version: b"1.0", received_by: b"fred", comment: None }, Some(b"(Apache/1.1 (nested, comma))".as_slice()), ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None }));
-        sink.clear(); append_via(Some(b"1.1 proxy1"), &hops[2], &mut sink).unwrap(); assert!(sink.as_slice() == b"1.1 proxy1, HTTP/2 edge1" && parse_via(b"1.1 proxy (unclosed").find_map(Result::err) == Some(ForwardedError::InvalidVia) && parse_via(b"1.1").find_map(Result::err) == Some(ForwardedError::InvalidVia));
-        let (mut state, mut fbuf) = (0x1234_5678_9abc_def0u64, [0u8; 64]);
-        for iter in 0..512 { let len = (iter % 64) + 1; for b in &mut fbuf[..len] { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *b = (state >> 56) as u8; } let _ = (parse_forwarded(&fbuf[..len]).take(32).count(), parse_via(&fbuf[..len]).take(32).count()); }
-        for ok_ip in [b"::".as_slice(), b"::1", b"2001:db8::", b"::ffff:192.0.2.1", b"1:2:3:4:5:6:192.0.2.1", b"1:2:3:4:5:6:7:8", b"[::1]", b"[2001:db8::1]"] { assert_eq!(resolve_x_forwarded_for_client(ok_ip, 0), Ok(Some(ok_ip))); }
-        for bad_ip in [b":".as_slice(), b":::", b"::1:", b":1::", b"1::2::3", b"1:2:3:4:5:6:7:8:9", b"1:2:3:4:5:6:7:192.0.2.1", b"::1:2:3:4:5:6:192.0.2.1", b"12345::1", b"1:2:3:4:5:6:7:8::", b"::.1.2.3", b"[::1", b"::1]", b"192.0.2.01", b"1::g"] { assert_eq!(resolve_x_forwarded_for_client(bad_ip, 0), Err(ForwardedError::InvalidNode), "bad_ip={bad_ip:?}"); }
-        assert_eq!((resolve_x_forwarded_for_client(b"bogus, 192.0.2.1", 0), resolve_x_forwarded_for_client(b"   ", 0)), (Err(ForwardedError::InvalidNode), Err(ForwardedError::Empty)));
-        for bad_xff in [b", 192.0.2.1".as_slice(), b"192.0.2.1,", b"192.0.2.1, , 10.0.0.1"] { assert_eq!(resolve_x_forwarded_for_client(bad_xff, 0), Err(ForwardedError::InvalidNode)); }
-        let (fwd_q, via_esc): (Vec<_>, Vec<_>) = (parse_forwarded(br#"FoR=192.0.2.1;By=10.0.0.1;HoSt=example.com;PrOtO=https;ext="a,b", for=10.0.0.2"#).collect::<Result<_, _>>().unwrap(), parse_via(br#"1.1 p1 (a \(b\), (c, d)), HTTP/2 p2"#).collect::<Result<_, _>>().unwrap());
-        assert_eq!((fwd_q.len(), fwd_q[0].extensions(), via_esc.len(), via_esc[0].comment), (2, &[(b"ext".as_slice(), b"a,b".as_slice())][..], 2, Some(br#"(a \(b\), (c, d))"#.as_slice())));
-        for &(bad_fwd, err) in &[(b"for=192.0.2.1, ".as_slice(), ForwardedError::Empty), (b", for=192.0.2.1", ForwardedError::Empty), (b"for=192.0.2.1, , for=10.0.0.1", ForwardedError::Empty), (b"for=192.0.2.1; , for=10.0.0.1", ForwardedError::InvalidSyntax), (b"for=192.0.2.1;ext=\"a\x01b\"", ForwardedError::InvalidSyntax)] { assert_eq!(parse_forwarded(bad_fwd).find_map(Result::err), Some(err), "bad_fwd={bad_fwd:?}"); }
-        for bad_via in [b"1.1 p1, ".as_slice(), b", 1.1 p1", b"1.1 p1, , 1.1 p2", b"1.1 p1 (ok) extra", b"1.1 p1 )", b"1.1 p1 ((((((((()))))))))"] { assert_eq!(parse_via(bad_via).find_map(Result::err), Some(if bad_via.contains(&b',') { ForwardedError::Empty } else { ForwardedError::InvalidVia }), "bad_via={bad_via:?}"); }
-        let mut tiny = [0u8; 4]; let mut tsink = SliceSink::new(&mut tiny);
-        assert_eq!((hop.encode(&mut tsink), tsink.is_empty(), append_x_forwarded_for(None, b"192.0.2.1", &mut tsink), append_via(None, &hops[2], &mut tsink)), (Err(ForwardedError::Overflow), true, Err(ForwardedError::Overflow), Err(ForwardedError::Overflow)));
-        assert_eq!((parse_origin(b"HTTPS://example.com").unwrap(), parse_origin(b"app+v1://host:1234").unwrap()), (Origin::Tuple { scheme: b"HTTPS", host: b"example.com", host_kind: HostKind::RegName, port: None }, Origin::Tuple { scheme: b"app+v1", host: b"host", host_kind: HostKind::RegName, port: Some(1234) }));
-        let wide = parse_request_headers(b"Accept, Origin, Host, Authorization, Content-Type, X-Trace-Id, Cache-Control").unwrap();
-        assert!(parse_origin(b"https://") == Err(CorsError::InvalidOrigin) && parse_origin(b"http://") == Err(CorsError::InvalidOrigin) && parse_allow_origin(b"https://") == Err(CorsError::InvalidOrigin) && parse_allow_origin(b"http://") == Err(CorsError::InvalidOrigin) && parse_allow_methods(b"GET, POST, BAD METHOD") == Err(CorsError::InvalidMethod) && parse_allow_methods(b"GET, ") == Err(CorsError::InvalidMethod) && parse_request_headers(b"Accept, Content-Type, Bad Header") == Err(CorsError::InvalidHeaderName) && parse_allow_headers(b"Authorization, X-Custom-1, ") == Err(CorsError::InvalidHeaderName) && wide.iter().count() == 7 && wide.contains_known(KnownHeader::CacheControl) && wide.contains(b"x-trace-id"));
+    for bad_ip in [
+        b":".as_slice(),
+        b":::",
+        b"::1:",
+        b":1::",
+        b"1::2::3",
+        b"1:2:3:4:5:6:7:8:9",
+        b"1:2:3:4:5:6:7:192.0.2.1",
+        b"::1:2:3:4:5:6:192.0.2.1",
+        b"12345::1",
+        b"1:2:3:4:5:6:7:8::",
+        b"::.1.2.3",
+        b"[::1",
+        b"::1]",
+        b"192.0.2.01",
+        b"1::g",
+    ] {
+        assert_eq!(resolve_x_forwarded_for_client(bad_ip, 0), Err(ForwardedError::InvalidNode), "bad_ip={bad_ip:?}");
     }
-    #[test] fn auth_credentials_basic_ct_and_challenges() {
-        for &(raw, exp) in &[(b"basic".as_slice(), AuthScheme::Basic), (b"BEARER", AuthScheme::Bearer), (b"DiGeSt", AuthScheme::Digest), (b"HOBA", AuthScheme::Other(b"HOBA"))] { assert_eq!(AuthScheme::parse(raw).unwrap(), exp); }
-        assert_eq!((AuthScheme::parse(b""), AuthScheme::parse(b"bad scheme"), parse_authorization(b"\"bad\" tok")), (Err(AuthError::InvalidScheme), Err(AuthError::InvalidScheme), Err(AuthError::InvalidScheme)));
-        let (mut wire, mut dec) = ([0u8; 128], [0u8; 128]);
-        for &(user, pass) in &[(b"Aladdin".as_slice(), b"open sesame".as_slice()), (b"alice", b""), (b"bob", b"p:a:s:s"), (b"", b"secret")] {
-            let mut sink = SliceSink::new(&mut wire); encode_basic(user, pass, &mut sink).unwrap();
-            let creds = parse_authorization(sink.as_slice()).unwrap(); let dbg = format!("{creds:?}");
-            assert!(dbg.contains("<redacted>") && !dbg.contains("open sesame") && !dbg.contains("secret") && !dbg.contains("QWxh"));
-            let Credentials::Basic(b64) = creds else { panic!("expected Basic") };
-            let pair = decode_basic_into(b64, &mut dec).unwrap(); let pdbg = format!("{pair:?}");
-            assert!((pair.user_id, pair.password) == (user, pass) && pdbg.contains("<redacted>") && !pdbg.contains("Aladdin") && !pdbg.contains("secret"));
-        }
-        for &(b64, err) in &[(b"abc".as_slice(), AuthError::InvalidBase64), (b"AB==", AuthError::InvalidBase64), (b"AAB=", AuthError::InvalidBase64), (b"A=AA", AuthError::InvalidBase64), (b"YWJj", AuthError::MissingColon), (b"YToA", AuthError::InvalidControlByte)] { assert_eq!(decode_basic_into(b64, &mut dec), Err(err)); }
-        assert_eq!((encode_basic(b"a:b", b"c", &mut SliceSink::new(&mut wire)), encode_basic(b"a", b"b\r\nc", &mut SliceSink::new(&mut wire))), (Err(AuthError::InvalidSyntax), Err(AuthError::InvalidControlByte)));
-        let (mut sink, mut tiny) = (SliceSink::new(&mut wire), [0u8; 4]); encode_bearer(b"eyJhbGciOiJIUzI1NiJ9.payload.sig==", &mut sink).unwrap();
-        let (bcred, mut tsink) = (parse_authorization(sink.as_slice()).unwrap(), SliceSink::new(&mut tiny));
-        assert!(matches!(bcred, Credentials::Bearer(b"eyJhbGciOiJIUzI1NiJ9.payload.sig==")) && !format!("{bcred:?}").contains("eyJhbGci") && encode_bearer(b"abcdef", &mut tsink) == Err(AuthError::BufferTooSmall) && tsink.as_slice().is_empty());
-        let Credentials::Digest(iter) = parse_authorization(br#"Digest username="Mufasa", realm="http-auth@example.org", qop=auth"#).unwrap() else { panic!("expected Digest") };
-        let params: Vec<_> = iter.collect::<Result<_, _>>().unwrap();
-        assert_eq!((params.len(), (params[0].name, params[0].value, params[0].quoted), (params[2].name, params[2].value, params[2].quoted)), (3, (b"username".as_slice(), b"Mufasa".as_slice(), true), (b"qop".as_slice(), b"auth".as_slice(), false)));
-        assert!(parse_authorization(b"Digest bad_param") == Err(AuthError::InvalidParam) && parse_authorization(b"Basic abc\r\n") == Err(AuthError::InvalidControlByte) && is_valid_token68(b"abc-_~+/==") && !is_valid_token68(b"a=b"));
-        let chs: Vec<_> = parse_challenges(br#"Newauth realm="apps", type=1, title="Login to \"apps\"", Basic realm="simple", Negotiate YII=, Custom"#).collect::<Result<_, _>>().unwrap();
-        let AuthPayload::Params(p0) = chs[0].payload else { panic!("expected params") };
-        assert_eq!((chs.len(), chs[0].scheme, p0.collect::<Result<Vec<_>, _>>().unwrap().len(), chs[1].scheme, chs[2].scheme, chs[3].scheme), (4, AuthScheme::Other(b"Newauth"), 3, AuthScheme::Basic, AuthScheme::Other(b"Negotiate"), AuthScheme::Other(b"Custom")));
-        assert!(matches!(chs[2].payload, AuthPayload::Token68(b"YII=")) && matches!(chs[3].payload, AuthPayload::Empty));
-        sink.clear(); encode_challenge(AuthScheme::Basic, &[(b"realm", br#"api "v1""#), (b"charset", b"UTF-8")], &mut sink).unwrap();
-        assert_eq!((sink.as_slice(), parse_challenges(sink.as_slice()).collect::<Result<Vec<_>, _>>().unwrap().len()), (br#"Basic realm="api \"v1\"", charset="UTF-8""#.as_slice(), 1));
-        sink.clear(); encode_challenge_token68(AuthScheme::Other(b"Negotiate"), b"YII=", &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"Negotiate YII=");
+    assert_eq!((resolve_x_forwarded_for_client(b"bogus, 192.0.2.1", 0), resolve_x_forwarded_for_client(b"   ", 0)), (Err(ForwardedError::InvalidNode), Err(ForwardedError::Empty)));
+    for bad_xff in [b", 192.0.2.1".as_slice(), b"192.0.2.1,", b"192.0.2.1, , 10.0.0.1"] {
+        assert_eq!(resolve_x_forwarded_for_client(bad_xff, 0), Err(ForwardedError::InvalidNode));
     }
-    #[test] fn auth_simd_token68_and_chunked_basic_boundaries() {
-        for b in 0u8..=255 { let valid = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/'); let (mut head, mut tail) = ([b'a'; 20], [b'a'; 20]); (head[3], tail[18]) = (b, b); assert_eq!((is_valid_token68(&[b'a', b, b'z']), is_valid_token68(&head), is_valid_token68(&tail)), (valid, valid, valid), "b={b:#x}"); }
-        for len in 1..=48 { let mut tok = vec![b'A'; len]; assert!(is_valid_token68(&tok)); tok.push(b'='); assert!(is_valid_token68(&tok)); tok.push(b'='); assert!(is_valid_token68(&tok)); }
-        assert!(!is_valid_token68(b"") && !is_valid_token68(b"=") && !is_valid_token68(b"===") && !is_valid_token68(b"aaaaaaaaaaaaaaaa=a"));
-        for &(raw, exp) in &[(b"Bearer tok\x01".as_slice(), Err(AuthError::InvalidControlByte)), (b"Basic tok\x01", Err(AuthError::InvalidControlByte)), (b"Bearer bad tok", Err(AuthError::InvalidToken68)), (b"Basic\tabc", Err(AuthError::InvalidSyntax)), (b"Basic\tabc\x01", Err(AuthError::InvalidControlByte)), (b"bEaReR   abc.def-123==", Ok(Credentials::Bearer(b"abc.def-123=="))), (b"bAsIc   QWxhZGRpbjpvcGVuIHNlc2FtZQ==", Ok(Credentials::Basic(b"QWxhZGRpbjpvcGVuIHNlc2FtZQ==")))] { assert_eq!(parse_authorization(raw), exp); }
-        let mut tmp = [0u8; 64];
-        assert_eq!((encode_bearer(b"tok\x01", &mut SliceSink::new(&mut tmp)), encode_bearer(b"bad tok", &mut SliceSink::new(&mut tmp)), encode_challenge_token68(AuthScheme::Bearer, b"tok\x01", &mut SliceSink::new(&mut tmp)), encode_basic(b"u:s\x01", b"p", &mut SliceSink::new(&mut tmp))), (Err(AuthError::InvalidControlByte), Err(AuthError::InvalidToken68), Err(AuthError::InvalidControlByte), Err(AuthError::InvalidSyntax)));
-        let (mut wire, mut dec) = ([0u8; 512], [0u8; 512]);
-        for ulen in [0usize, 1, 2, 3, 7, 11, 12, 13, 25, 48, 70] {
-            for plen in [0usize, 1, 2, 3, 11, 12, 13, 35, 60, 110] {
-                let (user, pass): (Vec<u8>, Vec<u8>) = ((0..ulen).map(|i| b'a' + (i % 26) as u8).collect(), (0..plen).map(|i| b'0' + (i % 10) as u8).collect());
-                let mut sink = SliceSink::new(&mut wire); let n = encode_basic(&user, &pass, &mut sink).unwrap(); assert_eq!(n, sink.as_slice().len());
-                let Credentials::Basic(b64) = parse_authorization(sink.as_slice()).unwrap() else { panic!("expected Basic") };
-                let pair = decode_basic_into(b64, &mut dec).unwrap(); assert_eq!((pair.user_id, pair.password), (user.as_slice(), pass.as_slice()));
-                #[cfg(feature = "alloc")] { let mut vsink = Vec::new(); assert_eq!((encode_basic(&user, &pass, &mut vsink).unwrap(), vsink.as_slice()), (n, sink.as_slice())); }
+    let (fwd_q, via_esc): (Vec<_>, Vec<_>) = (
+        parse_forwarded(br#"FoR=192.0.2.1;By=10.0.0.1;HoSt=example.com;PrOtO=https;ext="a,b", for=10.0.0.2"#).collect::<Result<_, _>>().unwrap(),
+        parse_via(br#"1.1 p1 (a \(b\), (c, d)), HTTP/2 p2"#).collect::<Result<_, _>>().unwrap(),
+    );
+    assert_eq!((fwd_q.len(), fwd_q[0].extensions(), via_esc.len(), via_esc[0].comment), (2, &[(b"ext".as_slice(), b"a,b".as_slice())][..], 2, Some(br#"(a \(b\), (c, d))"#.as_slice())));
+    for &(bad_fwd, err) in &[
+        (b"for=192.0.2.1, ".as_slice(), ForwardedError::Empty),
+        (b", for=192.0.2.1", ForwardedError::Empty),
+        (b"for=192.0.2.1, , for=10.0.0.1", ForwardedError::Empty),
+        (b"for=192.0.2.1; , for=10.0.0.1", ForwardedError::InvalidSyntax),
+        (b"for=192.0.2.1;ext=\"a\x01b\"", ForwardedError::InvalidSyntax),
+    ] {
+        assert_eq!(parse_forwarded(bad_fwd).find_map(Result::err), Some(err), "bad_fwd={bad_fwd:?}");
+    }
+    for bad_via in [b"1.1 p1, ".as_slice(), b", 1.1 p1", b"1.1 p1, , 1.1 p2", b"1.1 p1 (ok) extra", b"1.1 p1 )", b"1.1 p1 ((((((((()))))))))"] {
+        assert_eq!(parse_via(bad_via).find_map(Result::err), Some(if bad_via.contains(&b',') { ForwardedError::Empty } else { ForwardedError::InvalidVia }), "bad_via={bad_via:?}");
+    }
+    let mut tiny = [0u8; 4];
+    let mut tsink = SliceSink::new(&mut tiny);
+    assert_eq!(
+        (hop.encode(&mut tsink), tsink.is_empty(), append_x_forwarded_for(None, b"192.0.2.1", &mut tsink), append_via(None, &hops[2], &mut tsink)),
+        (Err(ForwardedError::Overflow), true, Err(ForwardedError::Overflow), Err(ForwardedError::Overflow))
+    );
+    assert_eq!(
+        (parse_origin(b"HTTPS://example.com").unwrap(), parse_origin(b"app+v1://host:1234").unwrap()),
+        (Origin::Tuple { scheme: b"HTTPS", host: b"example.com", host_kind: HostKind::RegName, port: None }, Origin::Tuple { scheme: b"app+v1", host: b"host", host_kind: HostKind::RegName, port: Some(1234) })
+    );
+    let wide = parse_request_headers(b"Accept, Origin, Host, Authorization, Content-Type, X-Trace-Id, Cache-Control").unwrap();
+    assert!(
+        parse_origin(b"https://") == Err(CorsError::InvalidOrigin)
+            && parse_origin(b"http://") == Err(CorsError::InvalidOrigin)
+            && parse_allow_origin(b"https://") == Err(CorsError::InvalidOrigin)
+            && parse_allow_origin(b"http://") == Err(CorsError::InvalidOrigin)
+            && parse_allow_methods(b"GET, POST, BAD METHOD") == Err(CorsError::InvalidMethod)
+            && parse_allow_methods(b"GET, ") == Err(CorsError::InvalidMethod)
+            && parse_request_headers(b"Accept, Content-Type, Bad Header") == Err(CorsError::InvalidHeaderName)
+            && parse_allow_headers(b"Authorization, X-Custom-1, ") == Err(CorsError::InvalidHeaderName)
+            && wide.iter().count() == 7
+            && wide.contains_known(KnownHeader::CacheControl)
+            && wide.contains(b"x-trace-id")
+    );
+}
+#[test]
+fn auth_credentials_basic_ct_and_challenges() {
+    for &(raw, exp) in &[(b"basic".as_slice(), AuthScheme::Basic), (b"BEARER", AuthScheme::Bearer), (b"DiGeSt", AuthScheme::Digest), (b"HOBA", AuthScheme::Other(b"HOBA"))] {
+        assert_eq!(AuthScheme::parse(raw).unwrap(), exp);
+    }
+    assert_eq!((AuthScheme::parse(b""), AuthScheme::parse(b"bad scheme"), parse_authorization(b"\"bad\" tok")), (Err(AuthError::InvalidScheme), Err(AuthError::InvalidScheme), Err(AuthError::InvalidScheme)));
+    let (mut wire, mut dec) = ([0u8; 128], [0u8; 128]);
+    for &(user, pass) in &[(b"Aladdin".as_slice(), b"open sesame".as_slice()), (b"alice", b""), (b"bob", b"p:a:s:s"), (b"", b"secret")] {
+        let mut sink = SliceSink::new(&mut wire);
+        encode_basic(user, pass, &mut sink).unwrap();
+        let creds = parse_authorization(sink.as_slice()).unwrap();
+        let dbg = format!("{creds:?}");
+        assert!(dbg.contains("<redacted>") && !dbg.contains("open sesame") && !dbg.contains("secret") && !dbg.contains("QWxh"));
+        let Credentials::Basic(b64) = creds else { panic!("expected Basic") };
+        let pair = decode_basic_into(b64, &mut dec).unwrap();
+        let pdbg = format!("{pair:?}");
+        assert!((pair.user_id, pair.password) == (user, pass) && pdbg.contains("<redacted>") && !pdbg.contains("Aladdin") && !pdbg.contains("secret"));
+    }
+    for &(b64, err) in &[
+        (b"abc".as_slice(), AuthError::InvalidBase64),
+        (b"AB==", AuthError::InvalidBase64),
+        (b"AAB=", AuthError::InvalidBase64),
+        (b"A=AA", AuthError::InvalidBase64),
+        (b"YWJj", AuthError::MissingColon),
+        (b"YToA", AuthError::InvalidControlByte),
+    ] {
+        assert_eq!(decode_basic_into(b64, &mut dec), Err(err));
+    }
+    assert_eq!((encode_basic(b"a:b", b"c", &mut SliceSink::new(&mut wire)), encode_basic(b"a", b"b\r\nc", &mut SliceSink::new(&mut wire))), (Err(AuthError::InvalidSyntax), Err(AuthError::InvalidControlByte)));
+    let (mut sink, mut tiny) = (SliceSink::new(&mut wire), [0u8; 4]);
+    encode_bearer(b"eyJhbGciOiJIUzI1NiJ9.payload.sig==", &mut sink).unwrap();
+    let (bcred, mut tsink) = (parse_authorization(sink.as_slice()).unwrap(), SliceSink::new(&mut tiny));
+    assert!(
+        matches!(bcred, Credentials::Bearer(b"eyJhbGciOiJIUzI1NiJ9.payload.sig=="))
+            && !format!("{bcred:?}").contains("eyJhbGci")
+            && encode_bearer(b"abcdef", &mut tsink) == Err(AuthError::BufferTooSmall)
+            && tsink.as_slice().is_empty()
+    );
+    let Credentials::Digest(iter) = parse_authorization(br#"Digest username="Mufasa", realm="http-auth@example.org", qop=auth"#).unwrap() else { panic!("expected Digest") };
+    let params: Vec<_> = iter.collect::<Result<_, _>>().unwrap();
+    assert_eq!(
+        (params.len(), (params[0].name, params[0].value, params[0].quoted), (params[2].name, params[2].value, params[2].quoted)),
+        (3, (b"username".as_slice(), b"Mufasa".as_slice(), true), (b"qop".as_slice(), b"auth".as_slice(), false))
+    );
+    assert!(
+        parse_authorization(b"Digest bad_param") == Err(AuthError::InvalidParam)
+            && parse_authorization(b"Basic abc\r\n") == Err(AuthError::InvalidControlByte)
+            && is_valid_token68(b"abc-_~+/==")
+            && !is_valid_token68(b"a=b")
+    );
+    let chs: Vec<_> = parse_challenges(br#"Newauth realm="apps", type=1, title="Login to \"apps\"", Basic realm="simple", Negotiate YII=, Custom"#).collect::<Result<_, _>>().unwrap();
+    let AuthPayload::Params(p0) = chs[0].payload else { panic!("expected params") };
+    assert_eq!(
+        (chs.len(), chs[0].scheme, p0.collect::<Result<Vec<_>, _>>().unwrap().len(), chs[1].scheme, chs[2].scheme, chs[3].scheme),
+        (4, AuthScheme::Other(b"Newauth"), 3, AuthScheme::Basic, AuthScheme::Other(b"Negotiate"), AuthScheme::Other(b"Custom"))
+    );
+    assert!(matches!(chs[2].payload, AuthPayload::Token68(b"YII=")) && matches!(chs[3].payload, AuthPayload::Empty));
+    sink.clear();
+    encode_challenge(AuthScheme::Basic, &[(b"realm", br#"api "v1""#), (b"charset", b"UTF-8")], &mut sink).unwrap();
+    assert_eq!((sink.as_slice(), parse_challenges(sink.as_slice()).collect::<Result<Vec<_>, _>>().unwrap().len()), (br#"Basic realm="api \"v1\"", charset="UTF-8""#.as_slice(), 1));
+    sink.clear();
+    encode_challenge_token68(AuthScheme::Other(b"Negotiate"), b"YII=", &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"Negotiate YII=");
+}
+#[test]
+fn auth_simd_token68_and_chunked_basic_boundaries() {
+    for b in 0u8..=255 {
+        let valid = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/');
+        let (mut head, mut tail) = ([b'a'; 20], [b'a'; 20]);
+        (head[3], tail[18]) = (b, b);
+        assert_eq!((is_valid_token68(&[b'a', b, b'z']), is_valid_token68(&head), is_valid_token68(&tail)), (valid, valid, valid), "b={b:#x}");
+    }
+    for len in 1..=48 {
+        let mut tok = vec![b'A'; len];
+        assert!(is_valid_token68(&tok));
+        tok.push(b'=');
+        assert!(is_valid_token68(&tok));
+        tok.push(b'=');
+        assert!(is_valid_token68(&tok));
+    }
+    assert!(!is_valid_token68(b"") && !is_valid_token68(b"=") && !is_valid_token68(b"===") && !is_valid_token68(b"aaaaaaaaaaaaaaaa=a"));
+    for &(raw, exp) in &[
+        (b"Bearer tok\x01".as_slice(), Err(AuthError::InvalidControlByte)),
+        (b"Basic tok\x01", Err(AuthError::InvalidControlByte)),
+        (b"Bearer bad tok", Err(AuthError::InvalidToken68)),
+        (b"Basic\tabc", Err(AuthError::InvalidSyntax)),
+        (b"Basic\tabc\x01", Err(AuthError::InvalidControlByte)),
+        (b"bEaReR   abc.def-123==", Ok(Credentials::Bearer(b"abc.def-123=="))),
+        (b"bAsIc   QWxhZGRpbjpvcGVuIHNlc2FtZQ==", Ok(Credentials::Basic(b"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="))),
+    ] {
+        assert_eq!(parse_authorization(raw), exp);
+    }
+    let mut tmp = [0u8; 64];
+    assert_eq!(
+        (
+            encode_bearer(b"tok\x01", &mut SliceSink::new(&mut tmp)),
+            encode_bearer(b"bad tok", &mut SliceSink::new(&mut tmp)),
+            encode_challenge_token68(AuthScheme::Bearer, b"tok\x01", &mut SliceSink::new(&mut tmp)),
+            encode_basic(b"u:s\x01", b"p", &mut SliceSink::new(&mut tmp))
+        ),
+        (Err(AuthError::InvalidControlByte), Err(AuthError::InvalidToken68), Err(AuthError::InvalidControlByte), Err(AuthError::InvalidSyntax))
+    );
+    let (mut wire, mut dec) = ([0u8; 512], [0u8; 512]);
+    for ulen in [0usize, 1, 2, 3, 7, 11, 12, 13, 25, 48, 70] {
+        for plen in [0usize, 1, 2, 3, 11, 12, 13, 35, 60, 110] {
+            let (user, pass): (Vec<u8>, Vec<u8>) = ((0..ulen).map(|i| b'a' + (i % 26) as u8).collect(), (0..plen).map(|i| b'0' + (i % 10) as u8).collect());
+            let mut sink = SliceSink::new(&mut wire);
+            let n = encode_basic(&user, &pass, &mut sink).unwrap();
+            assert_eq!(n, sink.as_slice().len());
+            let Credentials::Basic(b64) = parse_authorization(sink.as_slice()).unwrap() else { panic!("expected Basic") };
+            let pair = decode_basic_into(b64, &mut dec).unwrap();
+            assert_eq!((pair.user_id, pair.password), (user.as_slice(), pass.as_slice()));
+            #[cfg(feature = "alloc")]
+            {
+                let mut vsink = Vec::new();
+                assert_eq!((encode_basic(&user, &pass, &mut vsink).unwrap(), vsink.as_slice()), (n, sink.as_slice()));
             }
         }
-        dec[..16].fill(0xAA); assert_eq!(decode_basic_into(b"YWJj", &mut dec), Err(AuthError::MissingColon)); assert_eq!(&dec[..3], &[0, 0, 0]);
     }
-    #[test] fn proxy_header_appenders_reject_malformed_existing() {
-        let (mut hop, via_hop, mut buf) = (ForwardedElement::empty(), ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None }, [0u8; 128]); hop.for_node = Some(Node { id: NodeId::Ipv4(b"10.0.0.1"), port: None });
-        for &(bad, err) in &[(b"for=\"unclosed".as_slice(), ForwardedError::InvalidSyntax), (b"for=192.0.2.1,", ForwardedError::Empty), (b"for=192.0.2.1\r\n", ForwardedError::InvalidSyntax), (b"for=not-an-ip", ForwardedError::InvalidNode), (b"for=1.1.1.1;for=2.2.2.2", ForwardedError::InvalidSyntax), (b"for=192.0.2.1;ext=\"a\x00b\"", ForwardedError::InvalidSyntax)] { let mut sink = SliceSink::new(&mut buf); sink.try_extend_from_slice(b"keep").unwrap(); assert_eq!((append_forwarded(Some(bad), &hop, &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice())); }
-        for &(bad, err) in &[(b"bogus".as_slice(), ForwardedError::InvalidNode), (b"192.0.2.1,", ForwardedError::Empty), (b"192.0.2.1, bogus", ForwardedError::InvalidNode), (b"\"unclosed", ForwardedError::InvalidNode), (b"192.0.2.1\r\n", ForwardedError::InvalidNode), (b"192.0.2.1, , 10.0.0.2", ForwardedError::InvalidNode)] { let mut sink = SliceSink::new(&mut buf); sink.try_extend_from_slice(b"keep").unwrap(); assert_eq!((append_x_forwarded_for(Some(bad), b"10.0.0.1", &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice())); }
-        for &(bad, err) in &[(b"1.1 proxy (unclosed".as_slice(), ForwardedError::InvalidVia), (b"1.1 proxy,", ForwardedError::Empty), (b"1.1", ForwardedError::InvalidVia), (b"1.1 proxy\r\n", ForwardedError::InvalidVia), (b"1.1 proxy (ok) extra", ForwardedError::InvalidVia)] { let mut sink = SliceSink::new(&mut buf); sink.try_extend_from_slice(b"keep").unwrap(); assert_eq!((append_via(Some(bad), &via_hop, &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice())); }
+    dec[..16].fill(0xAA);
+    assert_eq!(decode_basic_into(b"YWJj", &mut dec), Err(AuthError::MissingColon));
+    assert_eq!(&dec[..3], &[0, 0, 0]);
+}
+#[test]
+fn proxy_header_appenders_reject_malformed_existing() {
+    let (mut hop, via_hop, mut buf) = (ForwardedElement::empty(), ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None }, [0u8; 128]);
+    hop.for_node = Some(Node { id: NodeId::Ipv4(b"10.0.0.1"), port: None });
+    for &(bad, err) in &[
+        (b"for=\"unclosed".as_slice(), ForwardedError::InvalidSyntax),
+        (b"for=192.0.2.1,", ForwardedError::Empty),
+        (b"for=192.0.2.1\r\n", ForwardedError::InvalidSyntax),
+        (b"for=not-an-ip", ForwardedError::InvalidNode),
+        (b"for=1.1.1.1;for=2.2.2.2", ForwardedError::InvalidSyntax),
+        (b"for=192.0.2.1;ext=\"a\x00b\"", ForwardedError::InvalidSyntax),
+    ] {
         let mut sink = SliceSink::new(&mut buf);
-        append_forwarded(Some(b" \t "), &hop, &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"for=10.0.0.1");
-        sink.clear(); append_x_forwarded_for(Some(b"   "), b"10.0.0.1", &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"10.0.0.1");
-        sink.clear(); append_via(Some(b" \t "), &via_hop, &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"HTTP/2 edge1");
+        sink.try_extend_from_slice(b"keep").unwrap();
+        assert_eq!((append_forwarded(Some(bad), &hop, &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice()));
     }
-    #[test] fn cors_method_bit_known_header_mask_bits_u64_and_known_mask() {
-        let std_methods = [CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch];
-        for (i, m) in std_methods.iter().enumerate() { assert_eq!(m.bit(), 1u16 << i); }
-        assert_eq!(CorsMethod::Other(b"PURGE").bit(), 0);
-
-        let mut mask = KnownHeaderMask::EMPTY;
-        assert_eq!(mask.bits_u64(), 0);
-        mask.insert(KnownHeader::Host);
-        mask.insert(KnownHeader::Authorization);
-        assert_eq!(mask.bits_u64(), (1u64 << KnownHeader::Host.index()) | (1u64 << KnownHeader::Authorization.index()));
-
-        let mut hi_only = KnownHeaderMask::EMPTY;
-        hi_only.insert(KnownHeader::XForwardedProto);
-        assert_eq!(hi_only.bits_u64(), 0);
-        assert_eq!(hi_only.bits(), 1u128 << KnownHeader::XForwardedProto.index());
-
-        let parsed = parse_request_headers(b"Host, Authorization, X-Forwarded-Proto, X-Custom").unwrap();
-        let km = parsed.known_mask();
-        assert!(km.contains(KnownHeader::Host) && km.contains(KnownHeader::Authorization) && km.contains(KnownHeader::XForwardedProto) && !km.contains(KnownHeader::Cookie));
-        assert_eq!(km.bits_u64(), (1u64 << KnownHeader::Host.index()) | (1u64 << KnownHeader::Authorization.index()));
-    }
-    #[test] fn decode_basic_into_zeroes_output_on_error() {
-        let mut out = [0xAAu8; 32];
-        assert_eq!(decode_basic_into(b"dXNlcjpwYXNzBw==", &mut out), Err(AuthError::InvalidControlByte));
-        assert!(out[..10].iter().all(|&b| b == 0));
-        let mut out2 = [0xBBu8; 32];
-        assert_eq!(decode_basic_into(b"bm9jb2xvbg==", &mut out2), Err(AuthError::MissingColon));
-        assert!(out2[..7].iter().all(|&b| b == 0));
-        let mut out3 = [0u8; 32];
-        let creds = decode_basic_into(b"QWxhZGRpbjpvcGVuIHNlc2FtZQ==", &mut out3).unwrap();
-        assert_eq!((creds.user_id, creds.password), (b"Aladdin".as_slice(), b"open sesame".as_slice()));
-    }
-    #[test] fn challenge_iter_lazy_ctl_and_precedence() {
-        let mut it = parse_challenges(b"Basic realm=\"ok\", Bearer error=\"bad\x01\"");
-        assert!(it.next().unwrap().is_ok());
-        assert_eq!((it.next(), it.next()), (Some(Err(AuthError::InvalidControlByte)), None));
-    }
-    #[test] fn forwarded_uppercase_and_mixed_case_unknown() {
-        for raw in [b"for=UNKNOWN".as_slice(), b"for=Unknown", b"for=uNkNoWn", b"for=\"UNKNOWN\""] {
-            let el = parse_forwarded(raw).next().unwrap().unwrap();
-            assert_eq!((el.for_node.unwrap().id, el.for_node.unwrap().port), (NodeId::Unknown, None), "raw={raw:?}");
-        }
-        let with_port = parse_forwarded(b"by=\"UNKNOWN:8080\";for=\"Unknown:_obf\";proto=https;host=example.com").next().unwrap().unwrap();
-        assert_eq!((with_port.by.unwrap().id, with_port.by.unwrap().port, with_port.for_node.unwrap().id, with_port.for_node.unwrap().port), (NodeId::Unknown, Some(NodePort::Numeric(8080)), NodeId::Unknown, Some(NodePort::Obfuscated(b"_obf"))));
-        let mut buf = [0u8; 128]; let mut sink = SliceSink::new(&mut buf);
-        with_port.encode(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"by=\"unknown:8080\";for=\"unknown:_obf\";host=example.com;proto=https");
-    }
-    #[test] fn rsplit_byte_swar_no_adjacent_borrow_false_split() {
-        for bad in [b"192.0.2.1,-10.0.0.1".as_slice(), b"192.0.2.10,-10.0.0.1", b"192.0.2.100,-10.0.0.1", b"203.0.113.195, 70.41.3.18,-10.0.0.1", b"1.1.1.1,-2.2.2.2, 3.3.3.3", b"12.34.56.78,-9.8.7.6", b"123.45.67.89,-1.2.3.4", b"10.0.0.1, 10.0.0.2,-10.0.0.3"] {
-            assert_eq!((resolve_x_forwarded_for_client(bad, 0), resolve_x_forwarded_for_client(bad, 1)), (Err(ForwardedError::InvalidNode), Err(ForwardedError::InvalidNode)));
-        }
-        for (skip, exp) in [(0, Some(b"150.172.238.178".as_slice())), (1, Some(b"70.41.3.18")), (2, Some(b"203.0.113.195")), (3, None)] {
-            assert_eq!(resolve_x_forwarded_for_client(b"203.0.113.195, 70.41.3.18, 150.172.238.178", skip), Ok(exp));
-        }
-    }
-    #[test] fn forwarded_xff_via_swar_and_round_trip() {
-        use marbhttp_header_secure::SliceSink;
-        let xff = b"203.0.113.195, 2001:db8::1, [2001:db8:85a3::8a2e:370:7334], 70.41.3.18, ::1";
-        assert_eq!((parse_x_forwarded_for(xff).map(Result::unwrap).collect::<Vec<_>>(), resolve_x_forwarded_for_client(b"192.0.2.1,-bad-ip", 0)), (vec![b"203.0.113.195".as_slice(), b"2001:db8::1", b"[2001:db8:85a3::8a2e:370:7334]", b"70.41.3.18", b"::1"], Err(ForwardedError::InvalidNode)));
-        for (i, exp) in [(0, Some(b"::1".as_slice())), (2, Some(b"[2001:db8:85a3::8a2e:370:7334]")), (4, Some(b"203.0.113.195")), (5, None)] { assert_eq!(resolve_x_forwarded_for_client(xff, i).unwrap(), exp); }
-        let mut el = ForwardedElement::empty(); el.for_node = Some(Node { id: NodeId::Ipv6(b"2001:db8::1"), port: Some(NodePort::Numeric(4711)) }); el.by = Some(Node { id: NodeId::Obfuscated(b"_edge-01"), port: None }); el.host = Some(b"api.example.com:8443"); el.proto = Some(b"https");
-        el.push_extension(b"x-trace", b"prefix_01234567\"quoted\\slash_89abcdef").unwrap();
-        let (mut raw_buf, mut raw_out) = ([0u8; 256], [0u8; 256]);
-        let mut buf = SliceSink::new(&mut raw_buf); el.encode(&mut buf).unwrap();
-        let parsed = parse_forwarded(buf.as_slice()).next().unwrap().unwrap();
-        assert_eq!((parsed.for_node, parsed.by, parsed.host, parsed.proto), (el.for_node, el.by, el.host, el.proto));
-        let hop = ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"[::1]:8080", comment: Some(b"(edge (v2))") };
-        let mut out = SliceSink::new(&mut raw_out);
-        assert_eq!((append_forwarded(Some(b"for=192.0.2.1;x=\"\x80\""), &el, &mut out), out.is_empty(), append_via(Some(b"1.1 proxy (\x80)"), &hop, &mut out), out.is_empty()), (Err(ForwardedError::InvalidSyntax), true, Err(ForwardedError::InvalidVia), true));
-        append_via(Some(b"1.1 edge-a.example.com:8080, 1.1 pseudonym_01"), &hop, &mut out).unwrap();
-        let via_hops: Vec<_> = parse_via(out.as_slice()).map(Result::unwrap).collect(); assert_eq!((via_hops.len(), via_hops[2]), (3, hop));
-    }
-    #[test] fn websocket_rfc6455_codecs_and_typed_headers() {
-        use marbhttp_header_secure::websocket::{
-            SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, UpgradeProtocol, WebSocketError,
-        };
-        // 5 new Sec-WebSocket-* known headers classified case-insensitively in O(1).
-        for (raw, expected) in [
-            (b"Sec-WebSocket-Key".as_slice(), KnownHeader::SecWebSocketKey),
-            (b"sec-websocket-accept", KnownHeader::SecWebSocketAccept),
-            (b"SEC-WEBSOCKET-VERSION", KnownHeader::SecWebSocketVersion),
-            (b"Sec-WebSocket-Protocol", KnownHeader::SecWebSocketProtocol),
-            (b"sec-websocket-extensions", KnownHeader::SecWebSocketExtensions),
-        ] {
-            assert_eq!(classify_known_header(raw), Some(expected));
-        }
-
-        // RFC 6455 Section 1.2 canonical test vector.
-        let key = SecWebSocketKey::parse(b"dGhlIHNhbXBsZSBub25jZQ==").unwrap();
-        let accept = SecWebSocketAccept::from(key);
-        assert_eq!(accept.as_bytes(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
-        assert_eq!(SecWebSocketAccept::parse(accept.as_bytes()), Ok(accept));
-        assert_eq!(SecWebSocketKey::from_nonce(*b"the sample nonce"), key);
-
-        // Key validation edge cases: length, non-Base64, missing padding, non-canonical trailing bits, CTLs.
-        assert_eq!(SecWebSocketKey::parse(b""), Err(WebSocketError::Empty));
-        for bad in [
-            b"dGhlIHNhbXBsZSBub25jZQ=".as_slice(),
-            b"dGhlIHNhbXBsZSBub25jZQ===",
-            b"dGhlIHNhbXBsZSBub25jZQ=A",
-            b"dGhlIHNhbXBsZSBub25jZR==", // trailing bits != 0 ('R' = 17, 17 & 0x0f != 0)
-            b"dGhlIHNhbXBsZSBub25jZ!== ",
-        ] {
-            assert_eq!(SecWebSocketKey::parse(bad), Err(WebSocketError::InvalidKey), "bad key {bad:?}");
-        }
-        assert_eq!(SecWebSocketKey::parse(b"dGhl\r\nNhbXBsZSBub25jZQ=="), Err(WebSocketError::InvalidControlByte));
-        // Accept validation edge cases.
-        assert_eq!(SecWebSocketAccept::parse(b""), Err(WebSocketError::Empty));
-        for bad in [
-            b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo".as_slice(),
-            b"s3pPLMBiTxaQ9kYGzzhZRbK+xOp=", // trailing bits != 0 ('p' = 41, 41 & 3 != 0)
-            b"s3pPLMBiTxaQ9kYGzzhZRbK+xO==",
-        ] {
-            assert_eq!(SecWebSocketAccept::parse(bad), Err(WebSocketError::InvalidAccept), "bad accept {bad:?}");
-        }
-        assert_eq!(SecWebSocketAccept::parse(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo\n"), Err(WebSocketError::InvalidControlByte));
-
-        // Upgrade header.
-        let up = Upgrade::parse(b"h2c, HTTP/2.0, WebSocket").unwrap();
-        assert!(up.contains_websocket());
-        let protos: Vec<_> = up.iter().collect();
-        assert_eq!(
-            protos,
-            vec![
-                UpgradeProtocol { name: b"h2c", version: None },
-                UpgradeProtocol { name: b"HTTP", version: Some(b"2.0") },
-                UpgradeProtocol { name: b"WebSocket", version: None },
-            ]
-        );
-        assert!(Upgrade::websocket().contains_websocket());
-        assert!(!Upgrade::parse(b"h2c").unwrap().contains_websocket());
-        assert_eq!(Upgrade::parse(b"   "), Err(WebSocketError::Empty));
-        for bad in [b"HTTP/".as_slice(), b"/2.0", b"HTTP/2/3", b"ws\r\n", b","] {
-            assert!(Upgrade::parse(bad).is_err(), "bad upgrade {bad:?}");
-        }
-
-        // Sec-WebSocket-Version.
-        assert_eq!(SecWebSocketVersion::parse(b" 13 "), Ok(SecWebSocketVersion::V13));
-        assert_eq!(SecWebSocketVersion::V13.as_bytes(), b"13");
-        for bad in [b"12".as_slice(), b"14", b"13, 8"] {
-            assert_eq!(SecWebSocketVersion::parse(bad), Err(WebSocketError::InvalidVersion));
-        }
-        assert_eq!(SecWebSocketVersion::parse(b"13\r\n"), Err(WebSocketError::InvalidControlByte));
-        assert_eq!(SecWebSocketVersion::parse(b""), Err(WebSocketError::Empty));
-
-        // Sec-WebSocket-Protocol + negotiate.
-        let sp = SecWebSocketProtocol::parse(b"graphql-ws, chat, superchat").unwrap();
-        assert_eq!(sp.negotiate(&[b"mqtt", b"chat", b"graphql-ws"]), Some(b"graphql-ws".as_slice()));
-        assert_eq!(sp.negotiate(&[b"mqtt", b"superchat"]), Some(b"superchat".as_slice()));
-        assert_eq!(sp.negotiate(&[b"mqtt"]), None);
-        assert_eq!(SecWebSocketProtocol::single(b"chat").unwrap().as_bytes(), b"chat");
-        assert_eq!(SecWebSocketProtocol::single(b"bad proto"), Err(WebSocketError::InvalidSubprotocol));
-        assert_eq!(SecWebSocketProtocol::parse(b"a, , b").unwrap().iter().collect::<Vec<_>>(), vec![b"a".as_slice(), b"b"]);
-        assert_eq!(SecWebSocketProtocol::parse(b"a, bad proto, b"), Err(WebSocketError::InvalidSubprotocol));
-
-        // Sec-WebSocket-Extensions (token + quoted-string params).
-        let exts = SecWebSocketExtensions::parse(br#"permessage-deflate; client_max_window_bits; server_max_window_bits="12", x-custom; key="a\"b""#).unwrap();
-        let ext_vec: Vec<_> = exts.iter().collect();
-        assert_eq!(ext_vec.len(), 2);
-        assert_eq!(ext_vec[0].name, b"permessage-deflate");
-        let p0: Vec<_> = ext_vec[0].params().collect();
-        assert_eq!(p0.len(), 2);
-        assert_eq!((p0[0].name, p0[0].value, p0[0].quoted), (b"client_max_window_bits".as_slice(), None, false));
-        assert_eq!((p0[1].name, p0[1].value, p0[1].quoted), (b"server_max_window_bits".as_slice(), Some(b"12".as_slice()), true));
-        assert_eq!(ext_vec[1].name, b"x-custom");
-        assert_eq!(SecWebSocketExtensions::parse(b"permessage-deflate; bad=\"unterminated"), Err(WebSocketError::InvalidExtension));
-
-        // Encode into SliceSink + transactional overflow check.
-        let mut buf = [0u8; 64];
+    for &(bad, err) in &[
+        (b"bogus".as_slice(), ForwardedError::InvalidNode),
+        (b"192.0.2.1,", ForwardedError::Empty),
+        (b"192.0.2.1, bogus", ForwardedError::InvalidNode),
+        (b"\"unclosed", ForwardedError::InvalidNode),
+        (b"192.0.2.1\r\n", ForwardedError::InvalidNode),
+        (b"192.0.2.1, , 10.0.0.2", ForwardedError::InvalidNode),
+    ] {
         let mut sink = SliceSink::new(&mut buf);
-        accept.encode(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
-        let mut tiny = [0u8; 4];
-        let mut tsink = SliceSink::new(&mut tiny);
-        assert_eq!(accept.encode(&mut tsink), Err(marbhttp_header_secure::SinkOverflow));
-        assert!(tsink.is_empty());
+        sink.try_extend_from_slice(b"keep").unwrap();
+        assert_eq!((append_x_forwarded_for(Some(bad), b"10.0.0.1", &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice()));
+    }
+    for &(bad, err) in &[
+        (b"1.1 proxy (unclosed".as_slice(), ForwardedError::InvalidVia),
+        (b"1.1 proxy,", ForwardedError::Empty),
+        (b"1.1", ForwardedError::InvalidVia),
+        (b"1.1 proxy\r\n", ForwardedError::InvalidVia),
+        (b"1.1 proxy (ok) extra", ForwardedError::InvalidVia),
+    ] {
+        let mut sink = SliceSink::new(&mut buf);
+        sink.try_extend_from_slice(b"keep").unwrap();
+        assert_eq!((append_via(Some(bad), &via_hop, &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice()));
+    }
+    let mut sink = SliceSink::new(&mut buf);
+    append_forwarded(Some(b" \t "), &hop, &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"for=10.0.0.1");
+    sink.clear();
+    append_x_forwarded_for(Some(b"   "), b"10.0.0.1", &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"10.0.0.1");
+    sink.clear();
+    append_via(Some(b" \t "), &via_hop, &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"HTTP/2 edge1");
+}
+#[test]
+fn cors_method_bit_known_header_mask_bits_u64_and_known_mask() {
+    let std_methods = [CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch];
+    for (i, m) in std_methods.iter().enumerate() {
+        assert_eq!(m.bit(), 1u16 << i);
+    }
+    assert_eq!(CorsMethod::Other(b"PURGE").bit(), 0);
 
-        // TypedHeader round-trip via HeaderIndex, HeaderMap, RequestHead, ResponseHead.
-        let raw_req = b"Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, superchat\r\nSec-WebSocket-Extensions: permessage-deflate\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
-        let sp_of = |needle: &[u8]| {
-            let off = raw_req.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
-            Span { off, len: needle.len() as u32 }
-        };
-        let hdrs = [
-            Header { name: sp_of(b"Upgrade"), value: sp_of(b"websocket") },
-            Header { name: sp_of(b"Sec-WebSocket-Key"), value: sp_of(b"dGhlIHNhbXBsZSBub25jZQ==") },
-            Header { name: sp_of(b"Sec-WebSocket-Version"), value: sp_of(b"13") },
-            Header { name: sp_of(b"Sec-WebSocket-Protocol"), value: sp_of(b"chat, superchat") },
-            Header { name: sp_of(b"Sec-WebSocket-Extensions"), value: sp_of(b"permessage-deflate") },
-            Header { name: sp_of(b"Sec-WebSocket-Accept"), value: sp_of(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") },
-        ];
-        let idx = HeaderIndex::from_headers(raw_req, &hdrs);
-        assert!(idx.typed_get::<Upgrade<'_>>(raw_req, &hdrs).unwrap().unwrap().contains_websocket());
-        assert_eq!(idx.typed_get::<SecWebSocketKey>(raw_req, &hdrs).unwrap(), Ok(key));
-        assert_eq!(idx.typed_get::<SecWebSocketVersion>(raw_req, &hdrs).unwrap(), Ok(SecWebSocketVersion::V13));
-        assert_eq!(idx.typed_get::<SecWebSocketAccept>(raw_req, &hdrs).unwrap(), Ok(accept));
-        assert_eq!(idx.typed_get::<SecWebSocketProtocol<'_>>(raw_req, &hdrs).unwrap().unwrap().negotiate(&[b"chat"]), Some(b"chat".as_slice()));
-        assert_eq!(idx.typed_get::<SecWebSocketExtensions<'_>>(raw_req, &hdrs).unwrap().unwrap().iter().count(), 1);
+    let mut mask = KnownHeaderMask::EMPTY;
+    assert_eq!(mask.bits_u64(), 0);
+    mask.insert(KnownHeader::Host);
+    mask.insert(KnownHeader::Authorization);
+    assert_eq!(mask.bits_u64(), (1u64 << KnownHeader::Host.index()) | (1u64 << KnownHeader::Authorization.index()));
 
-        #[cfg(feature = "alloc")]
-        {
-            use marbhttp_header_secure::{RequestHead, ResponseHead};
-            let req = RequestHead::new(b"GET", b"/chat")
-                .unwrap()
-                .header(KnownHeader::Host, b"server.example.com")
-                .unwrap()
-                .header(KnownHeader::Connection, b"Upgrade")
-                .unwrap()
-                .typed_header(&Upgrade::websocket())
-                .unwrap()
-                .typed_header(&key)
-                .unwrap()
-                .typed_header(&SecWebSocketVersion::V13)
-                .unwrap()
-                .typed_header(&SecWebSocketProtocol::single(b"chat").unwrap())
-                .unwrap();
-            assert_eq!(req.headers().typed_get::<SecWebSocketKey>().unwrap(), Ok(key));
-            let resp = ResponseHead::new(101)
-                .unwrap()
-                .header(KnownHeader::Connection, b"Upgrade")
-                .unwrap()
-                .typed_header(&Upgrade::websocket())
-                .unwrap()
-                .typed_header(&SecWebSocketAccept::from(key))
-                .unwrap()
-                .typed_header(&SecWebSocketProtocol::single(b"chat").unwrap())
-                .unwrap();
-            assert_eq!(resp.headers().typed_get::<SecWebSocketAccept>().unwrap(), Ok(accept));
-        }
+    let mut hi_only = KnownHeaderMask::EMPTY;
+    hi_only.insert(KnownHeader::XForwardedProto);
+    assert_eq!(hi_only.bits_u64(), 0);
+    assert_eq!(hi_only.bits(), 1u128 << KnownHeader::XForwardedProto.index());
+
+    let parsed = parse_request_headers(b"Host, Authorization, X-Forwarded-Proto, X-Custom").unwrap();
+    let km = parsed.known_mask();
+    assert!(km.contains(KnownHeader::Host) && km.contains(KnownHeader::Authorization) && km.contains(KnownHeader::XForwardedProto) && !km.contains(KnownHeader::Cookie));
+    assert_eq!(km.bits_u64(), (1u64 << KnownHeader::Host.index()) | (1u64 << KnownHeader::Authorization.index()));
+}
+#[test]
+fn decode_basic_into_zeroes_output_on_error() {
+    let mut out = [0xAAu8; 32];
+    assert_eq!(decode_basic_into(b"dXNlcjpwYXNzBw==", &mut out), Err(AuthError::InvalidControlByte));
+    assert!(out[..10].iter().all(|&b| b == 0));
+    let mut out2 = [0xBBu8; 32];
+    assert_eq!(decode_basic_into(b"bm9jb2xvbg==", &mut out2), Err(AuthError::MissingColon));
+    assert!(out2[..7].iter().all(|&b| b == 0));
+    let mut out3 = [0u8; 32];
+    let creds = decode_basic_into(b"QWxhZGRpbjpvcGVuIHNlc2FtZQ==", &mut out3).unwrap();
+    assert_eq!((creds.user_id, creds.password), (b"Aladdin".as_slice(), b"open sesame".as_slice()));
+}
+#[test]
+fn challenge_iter_lazy_ctl_and_precedence() {
+    let mut it = parse_challenges(b"Basic realm=\"ok\", Bearer error=\"bad\x01\"");
+    assert!(it.next().unwrap().is_ok());
+    assert_eq!((it.next(), it.next()), (Some(Err(AuthError::InvalidControlByte)), None));
+}
+#[test]
+fn forwarded_uppercase_and_mixed_case_unknown() {
+    for raw in [b"for=UNKNOWN".as_slice(), b"for=Unknown", b"for=uNkNoWn", b"for=\"UNKNOWN\""] {
+        let el = parse_forwarded(raw).next().unwrap().unwrap();
+        assert_eq!((el.for_node.unwrap().id, el.for_node.unwrap().port), (NodeId::Unknown, None), "raw={raw:?}");
+    }
+    let with_port = parse_forwarded(b"by=\"UNKNOWN:8080\";for=\"Unknown:_obf\";proto=https;host=example.com").next().unwrap().unwrap();
+    assert_eq!(
+        (with_port.by.unwrap().id, with_port.by.unwrap().port, with_port.for_node.unwrap().id, with_port.for_node.unwrap().port),
+        (NodeId::Unknown, Some(NodePort::Numeric(8080)), NodeId::Unknown, Some(NodePort::Obfuscated(b"_obf")))
+    );
+    let mut buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut buf);
+    with_port.encode(&mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"by=\"unknown:8080\";for=\"unknown:_obf\";host=example.com;proto=https");
+}
+#[test]
+fn rsplit_byte_swar_no_adjacent_borrow_false_split() {
+    for bad in [
+        b"192.0.2.1,-10.0.0.1".as_slice(),
+        b"192.0.2.10,-10.0.0.1",
+        b"192.0.2.100,-10.0.0.1",
+        b"203.0.113.195, 70.41.3.18,-10.0.0.1",
+        b"1.1.1.1,-2.2.2.2, 3.3.3.3",
+        b"12.34.56.78,-9.8.7.6",
+        b"123.45.67.89,-1.2.3.4",
+        b"10.0.0.1, 10.0.0.2,-10.0.0.3",
+    ] {
+        assert_eq!((resolve_x_forwarded_for_client(bad, 0), resolve_x_forwarded_for_client(bad, 1)), (Err(ForwardedError::InvalidNode), Err(ForwardedError::InvalidNode)));
+    }
+    for (skip, exp) in [(0, Some(b"150.172.238.178".as_slice())), (1, Some(b"70.41.3.18")), (2, Some(b"203.0.113.195")), (3, None)] {
+        assert_eq!(resolve_x_forwarded_for_client(b"203.0.113.195, 70.41.3.18, 150.172.238.178", skip), Ok(exp));
+    }
+}
+#[test]
+fn forwarded_xff_via_swar_and_round_trip() {
+    use marbhttp_header_secure::SliceSink;
+    let xff = b"203.0.113.195, 2001:db8::1, [2001:db8:85a3::8a2e:370:7334], 70.41.3.18, ::1";
+    assert_eq!(
+        (parse_x_forwarded_for(xff).map(Result::unwrap).collect::<Vec<_>>(), resolve_x_forwarded_for_client(b"192.0.2.1,-bad-ip", 0)),
+        (vec![b"203.0.113.195".as_slice(), b"2001:db8::1", b"[2001:db8:85a3::8a2e:370:7334]", b"70.41.3.18", b"::1"], Err(ForwardedError::InvalidNode))
+    );
+    for (i, exp) in [(0, Some(b"::1".as_slice())), (2, Some(b"[2001:db8:85a3::8a2e:370:7334]")), (4, Some(b"203.0.113.195")), (5, None)] {
+        assert_eq!(resolve_x_forwarded_for_client(xff, i).unwrap(), exp);
+    }
+    let mut el = ForwardedElement::empty();
+    el.for_node = Some(Node { id: NodeId::Ipv6(b"2001:db8::1"), port: Some(NodePort::Numeric(4711)) });
+    el.by = Some(Node { id: NodeId::Obfuscated(b"_edge-01"), port: None });
+    el.host = Some(b"api.example.com:8443");
+    el.proto = Some(b"https");
+    el.push_extension(b"x-trace", b"prefix_01234567\"quoted\\slash_89abcdef").unwrap();
+    let (mut raw_buf, mut raw_out) = ([0u8; 256], [0u8; 256]);
+    let mut buf = SliceSink::new(&mut raw_buf);
+    el.encode(&mut buf).unwrap();
+    let parsed = parse_forwarded(buf.as_slice()).next().unwrap().unwrap();
+    assert_eq!((parsed.for_node, parsed.by, parsed.host, parsed.proto), (el.for_node, el.by, el.host, el.proto));
+    let hop = ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"[::1]:8080", comment: Some(b"(edge (v2))") };
+    let mut out = SliceSink::new(&mut raw_out);
+    assert_eq!(
+        (append_forwarded(Some(b"for=192.0.2.1;x=\"\x80\""), &el, &mut out), out.is_empty(), append_via(Some(b"1.1 proxy (\x80)"), &hop, &mut out), out.is_empty()),
+        (Err(ForwardedError::InvalidSyntax), true, Err(ForwardedError::InvalidVia), true)
+    );
+    append_via(Some(b"1.1 edge-a.example.com:8080, 1.1 pseudonym_01"), &hop, &mut out).unwrap();
+    let via_hops: Vec<_> = parse_via(out.as_slice()).map(Result::unwrap).collect();
+    assert_eq!((via_hops.len(), via_hops[2]), (3, hop));
+}
+#[test]
+fn websocket_rfc6455_codecs_and_typed_headers() {
+    use marbhttp_header_secure::websocket::{SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, UpgradeProtocol, WebSocketError};
+    // 5 new Sec-WebSocket-* known headers classified case-insensitively in O(1).
+    for (raw, expected) in [
+        (b"Sec-WebSocket-Key".as_slice(), KnownHeader::SecWebSocketKey),
+        (b"sec-websocket-accept", KnownHeader::SecWebSocketAccept),
+        (b"SEC-WEBSOCKET-VERSION", KnownHeader::SecWebSocketVersion),
+        (b"Sec-WebSocket-Protocol", KnownHeader::SecWebSocketProtocol),
+        (b"sec-websocket-extensions", KnownHeader::SecWebSocketExtensions),
+    ] {
+        assert_eq!(classify_known_header(raw), Some(expected));
+    }
+
+    // RFC 6455 Section 1.2 canonical test vector.
+    let key = SecWebSocketKey::parse(b"dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+    let accept = SecWebSocketAccept::from(key);
+    assert_eq!(accept.as_bytes(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    assert_eq!(SecWebSocketAccept::parse(accept.as_bytes()), Ok(accept));
+    assert_eq!(SecWebSocketKey::from_nonce(*b"the sample nonce"), key);
+
+    // Key validation edge cases: length, non-Base64, missing padding, non-canonical trailing bits, CTLs.
+    assert_eq!(SecWebSocketKey::parse(b""), Err(WebSocketError::Empty));
+    for bad in [
+        b"dGhlIHNhbXBsZSBub25jZQ=".as_slice(),
+        b"dGhlIHNhbXBsZSBub25jZQ===",
+        b"dGhlIHNhbXBsZSBub25jZQ=A",
+        b"dGhlIHNhbXBsZSBub25jZR==", // trailing bits != 0 ('R' = 17, 17 & 0x0f != 0)
+        b"dGhlIHNhbXBsZSBub25jZ!== ",
+    ] {
+        assert_eq!(SecWebSocketKey::parse(bad), Err(WebSocketError::InvalidKey), "bad key {bad:?}");
+    }
+    assert_eq!(SecWebSocketKey::parse(b"dGhl\r\nNhbXBsZSBub25jZQ=="), Err(WebSocketError::InvalidControlByte));
+    // Accept validation edge cases.
+    assert_eq!(SecWebSocketAccept::parse(b""), Err(WebSocketError::Empty));
+    for bad in [
+        b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo".as_slice(),
+        b"s3pPLMBiTxaQ9kYGzzhZRbK+xOp=", // trailing bits != 0 ('p' = 41, 41 & 3 != 0)
+        b"s3pPLMBiTxaQ9kYGzzhZRbK+xO==",
+    ] {
+        assert_eq!(SecWebSocketAccept::parse(bad), Err(WebSocketError::InvalidAccept), "bad accept {bad:?}");
+    }
+    assert_eq!(SecWebSocketAccept::parse(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo\n"), Err(WebSocketError::InvalidControlByte));
+
+    // Upgrade header.
+    let up = Upgrade::parse(b"h2c, HTTP/2.0, WebSocket").unwrap();
+    assert!(up.contains_websocket());
+    let protos: Vec<_> = up.iter().collect();
+    assert_eq!(protos, vec![UpgradeProtocol { name: b"h2c", version: None }, UpgradeProtocol { name: b"HTTP", version: Some(b"2.0") }, UpgradeProtocol { name: b"WebSocket", version: None },]);
+    assert!(Upgrade::websocket().contains_websocket());
+    assert!(!Upgrade::parse(b"h2c").unwrap().contains_websocket());
+    assert_eq!(Upgrade::parse(b"   "), Err(WebSocketError::Empty));
+    for bad in [b"HTTP/".as_slice(), b"/2.0", b"HTTP/2/3", b"ws\r\n", b","] {
+        assert!(Upgrade::parse(bad).is_err(), "bad upgrade {bad:?}");
+    }
+
+    // Sec-WebSocket-Version.
+    assert_eq!(SecWebSocketVersion::parse(b" 13 "), Ok(SecWebSocketVersion::V13));
+    assert_eq!(SecWebSocketVersion::V13.as_bytes(), b"13");
+    for bad in [b"12".as_slice(), b"14", b"13, 8"] {
+        assert_eq!(SecWebSocketVersion::parse(bad), Err(WebSocketError::InvalidVersion));
+    }
+    assert_eq!(SecWebSocketVersion::parse(b"13\r\n"), Err(WebSocketError::InvalidControlByte));
+    assert_eq!(SecWebSocketVersion::parse(b""), Err(WebSocketError::Empty));
+
+    // Sec-WebSocket-Protocol + negotiate.
+    let sp = SecWebSocketProtocol::parse(b"graphql-ws, chat, superchat").unwrap();
+    assert_eq!(sp.negotiate(&[b"mqtt", b"chat", b"graphql-ws"]), Some(b"graphql-ws".as_slice()));
+    assert_eq!(sp.negotiate(&[b"mqtt", b"superchat"]), Some(b"superchat".as_slice()));
+    assert_eq!(sp.negotiate(&[b"mqtt"]), None);
+    assert_eq!(SecWebSocketProtocol::single(b"chat").unwrap().as_bytes(), b"chat");
+    assert_eq!(SecWebSocketProtocol::single(b"bad proto"), Err(WebSocketError::InvalidSubprotocol));
+    assert_eq!(SecWebSocketProtocol::parse(b"a, , b").unwrap().iter().collect::<Vec<_>>(), vec![b"a".as_slice(), b"b"]);
+    assert_eq!(SecWebSocketProtocol::parse(b"a, bad proto, b"), Err(WebSocketError::InvalidSubprotocol));
+
+    // Sec-WebSocket-Extensions (token + quoted-string params).
+    let exts = SecWebSocketExtensions::parse(br#"permessage-deflate; client_max_window_bits; server_max_window_bits="12", x-custom; key="a\"b""#).unwrap();
+    let ext_vec: Vec<_> = exts.iter().collect();
+    assert_eq!(ext_vec.len(), 2);
+    assert_eq!(ext_vec[0].name, b"permessage-deflate");
+    let p0: Vec<_> = ext_vec[0].params().collect();
+    assert_eq!(p0.len(), 2);
+    assert_eq!((p0[0].name, p0[0].value, p0[0].quoted), (b"client_max_window_bits".as_slice(), None, false));
+    assert_eq!((p0[1].name, p0[1].value, p0[1].quoted), (b"server_max_window_bits".as_slice(), Some(b"12".as_slice()), true));
+    assert_eq!(ext_vec[1].name, b"x-custom");
+    assert_eq!(SecWebSocketExtensions::parse(b"permessage-deflate; bad=\"unterminated"), Err(WebSocketError::InvalidExtension));
+
+    // Encode into SliceSink + transactional overflow check.
+    let mut buf = [0u8; 64];
+    let mut sink = SliceSink::new(&mut buf);
+    accept.encode(&mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    let mut tiny = [0u8; 4];
+    let mut tsink = SliceSink::new(&mut tiny);
+    assert_eq!(accept.encode(&mut tsink), Err(marbhttp_header_secure::SinkOverflow));
+    assert!(tsink.is_empty());
+
+    // TypedHeader round-trip via HeaderIndex, HeaderMap, RequestHead, ResponseHead.
+    let raw_req = b"Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, superchat\r\nSec-WebSocket-Extensions: permessage-deflate\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+    let sp_of = |needle: &[u8]| {
+        let off = raw_req.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
+        Span { off, len: needle.len() as u32 }
+    };
+    let hdrs = [
+        Header { name: sp_of(b"Upgrade"), value: sp_of(b"websocket") },
+        Header { name: sp_of(b"Sec-WebSocket-Key"), value: sp_of(b"dGhlIHNhbXBsZSBub25jZQ==") },
+        Header { name: sp_of(b"Sec-WebSocket-Version"), value: sp_of(b"13") },
+        Header { name: sp_of(b"Sec-WebSocket-Protocol"), value: sp_of(b"chat, superchat") },
+        Header { name: sp_of(b"Sec-WebSocket-Extensions"), value: sp_of(b"permessage-deflate") },
+        Header { name: sp_of(b"Sec-WebSocket-Accept"), value: sp_of(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") },
+    ];
+    let idx = HeaderIndex::from_headers(raw_req, &hdrs);
+    assert!(idx.typed_get::<Upgrade<'_>>(raw_req, &hdrs).unwrap().unwrap().contains_websocket());
+    assert_eq!(idx.typed_get::<SecWebSocketKey>(raw_req, &hdrs).unwrap(), Ok(key));
+    assert_eq!(idx.typed_get::<SecWebSocketVersion>(raw_req, &hdrs).unwrap(), Ok(SecWebSocketVersion::V13));
+    assert_eq!(idx.typed_get::<SecWebSocketAccept>(raw_req, &hdrs).unwrap(), Ok(accept));
+    assert_eq!(idx.typed_get::<SecWebSocketProtocol<'_>>(raw_req, &hdrs).unwrap().unwrap().negotiate(&[b"chat"]), Some(b"chat".as_slice()));
+    assert_eq!(idx.typed_get::<SecWebSocketExtensions<'_>>(raw_req, &hdrs).unwrap().unwrap().iter().count(), 1);
+
+    #[cfg(feature = "alloc")]
+    {
+        use marbhttp_header_secure::{RequestHead, ResponseHead};
+        let req = RequestHead::new(b"GET", b"/chat")
+            .unwrap()
+            .header(KnownHeader::Host, b"server.example.com")
+            .unwrap()
+            .header(KnownHeader::Connection, b"Upgrade")
+            .unwrap()
+            .typed_header(&Upgrade::websocket())
+            .unwrap()
+            .typed_header(&key)
+            .unwrap()
+            .typed_header(&SecWebSocketVersion::V13)
+            .unwrap()
+            .typed_header(&SecWebSocketProtocol::single(b"chat").unwrap())
+            .unwrap();
+        assert_eq!(req.headers().typed_get::<SecWebSocketKey>().unwrap(), Ok(key));
+        let resp = ResponseHead::new(101)
+            .unwrap()
+            .header(KnownHeader::Connection, b"Upgrade")
+            .unwrap()
+            .typed_header(&Upgrade::websocket())
+            .unwrap()
+            .typed_header(&SecWebSocketAccept::from(key))
+            .unwrap()
+            .typed_header(&SecWebSocketProtocol::single(b"chat").unwrap())
+            .unwrap();
+        assert_eq!(resp.headers().typed_get::<SecWebSocketAccept>().unwrap(), Ok(accept));
     }
 }
