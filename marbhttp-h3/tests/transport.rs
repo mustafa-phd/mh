@@ -80,7 +80,7 @@ marbhttp_header_secure::compact_items! {
     let (mut enc, mut s, mut out) = (QpackEncoder::new(0, true), srv(), Vec::new());
     s.feed_control_frame(&mk_settings(&[])).unwrap(); s.feed_control_frame(&mk_frame(&H3Frame::MaxPushId { push_id: 10 })).unwrap();
     s.feed_request_frame(0, &mk_req(b"GET", b"push.example", b"/"), false).unwrap();
-    for bad in [b"POST".as_slice(), b"PUT", b"DELETE", b"OPTIONS", b"CONNECT"] { out.clear(); assert!(s.encode_push_promise(0, 0, &req4(bad, b"push.example", b"/pushed"), &mut out, None).is_err()); }
+    for bad in [b"POST".as_slice(), b"PUT", b"DELETE", b"OPTIONS", b"CONNECT"] { out.clear(); assert_eq!(s.encode_push_promise(0, 0, &req4(bad, b"push.example", b"/pushed"), &mut out, None), Err(H3Error::InvalidPseudoHeader)); }
     out.clear(); assert_eq!(s.encode_push_promise(0, 0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"push.example"), (b":path", b"/pushed"), (b"content-length", b"42")], &mut out, None), Err(H3Error::HeaderSecurity(SecureError::UnexpectedBody)));
     out.clear(); assert!(s.encode_push_promise(0, 0, &req4(b"GET", b"push.example", b"/pushed"), &mut out, None).is_ok());
     let (mut c, mut tmp, mut bad_fs, mut cl_fs) = (cli(), Vec::new(), Vec::new(), Vec::new());
@@ -482,10 +482,15 @@ marbhttp_header_secure::compact_items! {
 #[test] fn invalid_response_headers_with_priority_do_not_mutate_stream_priority() {
     let (mut drv, mut tr) = drv_tr(srv());
     let initial = H3Priority { urgency: 5, incremental: false }; drv.set_stream_priority(0, initial);
-    assert!(drv.send_response(&mut tr, 0, &[(b":status", b"200"), (b"priority", b"u=1, i"), (b"connection", b"keep-alive")], None, true).is_err());
+    assert_eq!(drv.send_response(&mut tr, 0, &[(b":status", b"200"), (b"priority", b"u=1, i"), (b"connection", b"keep-alive")], None, true), Err(H3Error::ForbiddenHeader));
     assert_eq!(drv.connection().stream_priority(0), initial);
-    assert!(drv.send_response_with_modes(&mut tr, 0, &[(b":status", b"200", IndexingMode::Indexed), (b"priority", b"u=0, i", IndexingMode::WithoutIndexing), (b"transfer-encoding", b"chunked", IndexingMode::Indexed)], None, true).is_err());
+    assert_eq!(drv.send_response_with_modes(&mut tr, 0, &[(b":status", b"200", IndexingMode::Indexed), (b"priority", b"u=0, i", IndexingMode::WithoutIndexing), (b"transfer-encoding", b"chunked", IndexingMode::Indexed)], None, true), Err(H3Error::ForbiddenHeader));
     assert_eq!(drv.connection().stream_priority(0), initial);
+    // Bug 4 regression: ConnectionClosed at 0 bytes sent must also restore prior stream priority.
+    tr.fail_bidi = true;
+    assert_eq!(drv.send_response(&mut tr, 0, &[(b":status", b"200"), (b"priority", b"u=0, i")], None, true), Err(H3Error::ConnectionClosed));
+    assert_eq!(drv.connection().stream_priority(0), initial);
+    tr.fail_bidi = false;
     drv.send_response(&mut tr, 0, &[(b":status", b"200"), (b"priority", b"u=1, i")], None, false).unwrap();
     assert_eq!(drv.connection().stream_priority(0), H3Priority { urgency: 1, incremental: true });
 }
@@ -616,5 +621,252 @@ marbhttp_header_secure::compact_items! {
     { TokioQuicheTransport::new(&mut pair.client).reset_stream(2, H3ErrorCode::NoError).unwrap(); }
     pair.exchange();
     { assert_eq!(TokioQuicheTransport::new(&mut pair.server).poll_readable(&mut sdrv, &mut scratch, |_, _| {}), Err(H3Error::ClosedCriticalStream)); }
+}
+
+#[test] fn invalid_connection_close_and_push_promise_fin_regressions() {
+    // Direct test for H3Error::InvalidConnectionClose (scope, error code, and ConnectionCloseFrame::decode trigger).
+    assert_eq!(
+        (H3Error::InvalidConnectionClose.scope(), H3Error::InvalidConnectionClose.h3_error_code()),
+        (H3ErrorScope::Connection, H3ErrorCode::GeneralProtocolError)
+    );
+    assert_eq!(parse_connection_close(&[0x1b, 0x00, 0x00]), Err(H3Error::InvalidConnectionClose));
+    assert_eq!(parse_connection_close(&[0x1d, 0x00, 0x00]).unwrap().0, ConnectionCloseFrame::Application { error_code: 0, reason: b"" });
+
+    // Bug 1 regression: PUSH_PROMISE with FIN=true before final response HEADERS (direct + after 1xx + QPACK-unblocked).
+    let promised = req4(b"GET", b"push.example", b"/asset.js");
+    let mut enc0 = QpackEncoder::new(0, true);
+    let mut pp_fs = Vec::new();
+    enc0.encode_field_section(&promised, &mut pp_fs, None);
+    let pp_wire = mk_frame(&H3Frame::PushPromise { push_id: 0, encoded_field_section: &pp_fs });
+
+    let mut cli1 = cli();
+    cli1.feed_control_frame(&mk_settings(&[])).unwrap();
+    cli1.encode_max_push_id(4, &mut Vec::new()).unwrap();
+    assert_eq!(cli1.feed_response_frame(0, &pp_wire, true), Err(H3Error::FrameUnexpected));
+
+    // Also after 103 Early Hints informational response, PushPromise with FIN=true must fail.
+    let mut cli2 = cli();
+    cli2.feed_control_frame(&mk_settings(&[])).unwrap();
+    cli2.encode_max_push_id(4, &mut Vec::new()).unwrap();
+    cli2.feed_response_frame(0, &mk_hdrs(&[(b":status", b"103")]), false).unwrap();
+    assert_eq!(cli2.feed_response_frame(0, &pp_wire, true), Err(H3Error::FrameUnexpected));
+
+    // QPACK-blocked PushPromise unblocked with fin=true must also return FrameUnexpected.
+    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
+    let mut cli3 = cli_cfg(cfg);
+    cli3.feed_control_frame(&mk_settings(&[])).unwrap();
+    cli3.encode_max_push_id(4, &mut Vec::new()).unwrap();
+    let mut dyn_enc = QpackEncoder::new(4096, true);
+    dyn_enc.set_max_blocked_streams(4);
+    let mut enc_stream = Vec::new();
+    let mut dyn_pp_fs = Vec::new();
+    dyn_enc.set_max_table_capacity(4096, Some(&mut enc_stream));
+    cli3.feed_qpack_encoder_stream(&enc_stream).unwrap();
+    enc_stream.clear();
+    let dyn_promised = [
+        (b":method".as_slice(), b"GET".as_slice()),
+        (b":scheme", b"https"),
+        (b":authority", b"push-dyn.example"),
+        (b":path", b"/style.css"),
+        (b"x-push-dyn", b"v1"),
+    ];
+    dyn_enc.encode_field_section_for_stream(0, &dyn_promised, &mut dyn_pp_fs, Some(&mut enc_stream));
+    let dyn_pp_wire = mk_frame(&H3Frame::PushPromise { push_id: 1, encoded_field_section: &dyn_pp_fs });
+    assert_eq!(cli3.feed_response_frame(0, &dyn_pp_wire, true).unwrap().0, H3Event::HeadersBlocked { stream_id: 0 });
+    cli3.feed_qpack_encoder_stream(&enc_stream).unwrap();
+    assert_eq!(cli3.poll_unblocked(), Some(Err(H3Error::FrameUnexpected)));
+}
+
+#[cfg(feature = "tokio-quiche")]
+#[test] fn tokio_quiche_loopback_dynamic_qpack_wt_partial_stop_sending_alpn_0rtt() {
+    use marbhttp_h3::{QuicTransport, TokioQuicheTransport};
+    use quiche_loopback::{make_client_config, make_client_config_with_alpn, make_server_config, make_server_config_with_alpn, QuicheLoopback};
+
+    // 1. Non-h3 ALPN rejection.
+    {
+        let mut ccfg = make_client_config_with_alpn(&[b"hq-interop"], false);
+        let mut scfg = make_server_config_with_alpn(&[b"hq-interop"], false);
+        let mut pair = QuicheLoopback::with_configs(&mut ccfg, &mut scfg, None);
+        pair.handshake();
+        let mut cdrv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
+        assert_eq!(TokioQuicheTransport::new(&mut pair.client).sync_lifecycle(&mut cdrv), Err(H3Error::InvalidAlpn));
+    }
+
+    // 2. Dynamic QPACK + WebTransport + send_data_partial + peer STOP_SENDING over real quiche loopback.
+    {
+        let cfg = H3Config::new()
+            .with_qpack_max_table_capacity(4096)
+            .with_qpack_blocked_streams(4)
+            .with_enable_connect_protocol(true)
+            .with_enable_h3_datagram(true)
+            .with_enable_webtransport(true)
+            .with_webtransport_max_sessions(4);
+        let mut pair = QuicheLoopback::new(false);
+        pair.handshake();
+        let (mut cdrv, mut sdrv, mut scratch) = (
+            H3TransportDriver::new(H3Connection::new_client(cfg)),
+            H3TransportDriver::new(H3Connection::new(cfg)),
+            [0u8; 4096],
+        );
+        {
+            let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+            ctr.sync_lifecycle(&mut cdrv).unwrap();
+            cdrv.open_local_control_stream(&mut ctr, 2).unwrap();
+            cdrv.set_local_qpack_encoder_stream(6);
+            cdrv.set_local_qpack_decoder_stream(10);
+        }
+        {
+            let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+            str_tr.sync_lifecycle(&mut sdrv).unwrap();
+            sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
+            sdrv.set_local_qpack_encoder_stream(7);
+            sdrv.set_local_qpack_decoder_stream(11);
+        }
+        pair.exchange();
+        { TokioQuicheTransport::new(&mut pair.server).poll_readable(&mut sdrv, &mut scratch, |_, _| {}).unwrap(); }
+        { TokioQuicheTransport::new(&mut pair.client).poll_readable(&mut cdrv, &mut scratch, |_, _| {}).unwrap(); }
+
+        // Dynamic QPACK request + send_data_partial response on stream 0.
+        let dyn_req = [
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme", b"https"),
+            (b":authority", b"dyn.loopback"),
+            (b":path", b"/items"),
+            (b"x-custom-dyn", b"dynamic-table-value-12345"),
+        ];
+        { let mut ctr = TokioQuicheTransport::new(&mut pair.client); cdrv.send_request(&mut ctr, 0, &dyn_req, None, true).unwrap(); }
+        pair.exchange();
+        let mut got_req = false;
+        {
+            let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+            str_tr.poll_readable(&mut sdrv, &mut scratch, |ev, _| {
+                if let H3Event::RequestHeaders { stream_id: 0, .. } = ev { got_req = true; }
+            }).unwrap();
+            assert!(got_req);
+            sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], None, false).unwrap();
+            let (consumed, _) = sdrv.send_data_partial(&mut str_tr, 0, b"partial-payload", true).unwrap();
+            assert_eq!(consumed, b"partial-payload".len());
+        }
+        pair.exchange();
+        let mut got_body = Vec::new();
+        {
+            TokioQuicheTransport::new(&mut pair.client).poll_readable(&mut cdrv, &mut scratch, |ev, _| {
+                if let H3Event::Data { stream_id: 0, data, .. } = ev { got_body.extend_from_slice(data); }
+            }).unwrap();
+        }
+        assert_eq!(got_body, b"partial-payload");
+
+        // WebTransport session on stream 4 + bidi WT stream 8.
+        let wt_req = [
+            (b":method".as_slice(), b"CONNECT".as_slice()),
+            (b":protocol", b"webtransport"),
+            (b":scheme", b"https"),
+            (b":authority", b"wt.loopback"),
+            (b":path", b"/wt"),
+        ];
+        { let mut ctr = TokioQuicheTransport::new(&mut pair.client); cdrv.send_request(&mut ctr, 4, &wt_req, None, false).unwrap(); }
+        pair.exchange();
+        {
+            let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+            str_tr.poll_readable(&mut sdrv, &mut scratch, |_, _| {}).unwrap();
+            sdrv.send_response(&mut str_tr, 4, &[(b":status", b"200")], None, false).unwrap();
+        }
+        pair.exchange();
+        { TokioQuicheTransport::new(&mut pair.client).poll_readable(&mut cdrv, &mut scratch, |_, _| {}).unwrap(); }
+        assert!(sdrv.connection().is_webtransport_session(4) && cdrv.connection().is_webtransport_session(4));
+        {
+            let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+            cdrv.open_webtransport_bidi_stream(&mut ctr, 8, 4).unwrap();
+            cdrv.send_webtransport_bidi_data(&mut ctr, 8, b"wt-hello", true).unwrap();
+        }
+        pair.exchange();
+        let mut got_wt = Vec::new();
+        {
+            TokioQuicheTransport::new(&mut pair.server).poll_readable(&mut sdrv, &mut scratch, |ev, _| {
+                if let H3Event::WebTransportBidiData { stream_id: 8, session_id: 4, data, .. } = ev {
+                    got_wt.extend_from_slice(data);
+                }
+            }).unwrap();
+        }
+        assert_eq!(got_wt, b"wt-hello");
+
+        // Bug 3 regression: Peer STOP_SENDING on bidi stream 12 surfaces BidiStreamStopSending via TokioQuicheTransport.
+        { let mut ctr = TokioQuicheTransport::new(&mut pair.client); cdrv.send_request(&mut ctr, 12, &req4(b"GET", b"stop.loopback", b"/s"), None, true).unwrap(); }
+        pair.exchange();
+        {
+            let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+            str_tr.poll_readable(&mut sdrv, &mut scratch, |_, _| {}).unwrap();
+            sdrv.send_response(&mut str_tr, 12, &[(b":status", b"200")], Some(b"chunk1"), false).unwrap();
+        }
+        pair.exchange();
+        {
+            let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+            ctr.poll_readable(&mut cdrv, &mut scratch, |_, _| {}).unwrap();
+            cdrv.stop_sending_bidi_stream(&mut ctr, 12, H3ErrorCode::RequestCancelled).unwrap();
+        }
+        pair.exchange();
+        {
+            let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+            // Writing to stream 12 hits quiche::Error::StreamStopped(RequestCancelled), recorded in stopped_streams.
+            let _ = sdrv.send_data(&mut str_tr, 12, b"chunk2", true);
+            let mut saw_stop = None;
+            str_tr.poll_stopped(&mut sdrv, |ev, _| {
+                if let H3Event::StreamStopSending { stream_id: 12, error_code } = ev {
+                    saw_stop = Some(error_code);
+                }
+            }).unwrap();
+            assert_eq!(saw_stop, Some(H3ErrorCode::RequestCancelled));
+        }
+    }
+
+    // 3. 0-RTT POST rejection under ZeroRttPolicy::RejectNonIdempotent.
+    {
+        let mut scfg = make_server_config(true);
+        let mut ccfg1 = make_client_config(true);
+        let mut pair1 = QuicheLoopback::with_configs(&mut ccfg1, &mut scfg, None);
+        pair1.handshake();
+        pair1.exchange();
+        if let Some(session) = pair1.client.session() {
+            let mut ccfg2 = make_client_config(true);
+            let mut pair2 = QuicheLoopback::with_configs(&mut ccfg2, &mut scfg, Some(session));
+            let mut cdrv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
+            let mut sdrv = H3TransportDriver::new(H3Connection::new(H3Config::new().with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent)));
+            {
+                {
+                    let mut ctr = TokioQuicheTransport::new(&mut pair2.client);
+                    ctr.sync_lifecycle(&mut cdrv).unwrap();
+                }
+                if pair2.client.is_in_early_data() {
+                    let mut post_wire = Vec::new();
+                    let post_hdrs = req4(b"POST", b"0rtt.loopback", b"/mutate");
+                    let mut enc = QpackEncoder::new(0, true);
+                    let mut fs = Vec::new();
+                    enc.encode_field_section(&post_hdrs, &mut fs, None);
+                    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut post_wire).unwrap();
+                    let _ = TokioQuicheTransport::new(&mut pair2.client).send_bidi_stream(0, &post_wire, true);
+                    pair2.pump_c2s();
+                    let mut str_tr = TokioQuicheTransport::new(&mut pair2.server);
+                    let _ = str_tr.sync_lifecycle(&mut sdrv);
+                    let mut scratch = [0u8; 4096];
+                    if sdrv.connection().lifecycle().level() == EncryptionLevel::ZeroRtt {
+                        let res = str_tr.poll_readable(&mut sdrv, &mut scratch, |_, _| {});
+                        assert_eq!(res, Err(H3Error::ZeroRttReplayRejected));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Verify RAII TempPemGuard left zero marbhttp_h3_test_*.pem files in temp_dir.
+    let leaked: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with("marbhttp_h3_test_") && s.ends_with(".pem")
+        })
+        .collect();
+    assert!(leaked.is_empty(), "leaked temp PEM files: {leaked:?}");
 }
 }

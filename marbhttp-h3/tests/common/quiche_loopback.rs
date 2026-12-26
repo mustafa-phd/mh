@@ -1,7 +1,8 @@
 //! Deterministic in-memory `quiche` client + server loopback harness for `TokioQuicheTransport` tests.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_quiche::buf_factory::BufFactory;
 use tokio_quiche::quic::QuicheConnection;
 use tokio_quiche::quiche;
@@ -28,22 +29,35 @@ XFXy4npjKsRRiFelcurHfJRg9IcEVMUzA7EPP0gJX/SumsRPX9VjFAW1
 -----END PRIVATE KEY-----
 ";
 
-fn test_cert_paths() -> &'static (String, String) {
-    static PATHS: OnceLock<(String, String)> = OnceLock::new();
-    PATHS.get_or_init(|| {
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
-        let cert = dir.join(format!("marbhttp_h3_test_cert_{pid}.pem"));
-        let key = dir.join(format!("marbhttp_h3_test_key_{pid}.pem"));
-        std::fs::write(&cert, TEST_CERT_PEM).unwrap();
-        std::fs::write(&key, TEST_KEY_PEM).unwrap();
-        (cert.to_string_lossy().into_owned(), key.to_string_lossy().into_owned())
-    })
+struct TempPemGuard {
+    cert: PathBuf,
+    key: PathBuf,
 }
 
-pub fn make_client_config(enable_early_data: bool) -> quiche::Config {
+impl TempPemGuard {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let cert = dir.join(format!("marbhttp_h3_test_cert_{pid}_{seq}.pem"));
+        let key = dir.join(format!("marbhttp_h3_test_key_{pid}_{seq}.pem"));
+        std::fs::write(&cert, TEST_CERT_PEM).unwrap();
+        std::fs::write(&key, TEST_KEY_PEM).unwrap();
+        Self { cert, key }
+    }
+}
+
+impl Drop for TempPemGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.cert);
+        let _ = std::fs::remove_file(&self.key);
+    }
+}
+
+pub fn make_client_config_with_alpn(alpn: &[&[u8]], enable_early_data: bool) -> quiche::Config {
     let mut cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
-    cfg.set_application_protos(&[b"h3"]).unwrap();
+    cfg.set_application_protos(alpn).unwrap();
     cfg.verify_peer(false);
     cfg.enable_dgram(true, 32, 32);
     cfg.set_initial_max_data(10_000_000);
@@ -58,12 +72,20 @@ pub fn make_client_config(enable_early_data: bool) -> quiche::Config {
     cfg
 }
 
-pub fn make_server_config(enable_early_data: bool) -> quiche::Config {
-    let (cert_path, key_path) = test_cert_paths();
-    let mut cfg = make_client_config(enable_early_data);
-    cfg.load_cert_chain_from_pem_file(cert_path).unwrap();
-    cfg.load_priv_key_from_pem_file(key_path).unwrap();
+pub fn make_client_config(enable_early_data: bool) -> quiche::Config {
+    make_client_config_with_alpn(&[b"h3"], enable_early_data)
+}
+
+pub fn make_server_config_with_alpn(alpn: &[&[u8]], enable_early_data: bool) -> quiche::Config {
+    let pem = TempPemGuard::new();
+    let mut cfg = make_client_config_with_alpn(alpn, enable_early_data);
+    cfg.load_cert_chain_from_pem_file(&pem.cert.to_string_lossy()).unwrap();
+    cfg.load_priv_key_from_pem_file(&pem.key.to_string_lossy()).unwrap();
     cfg
+}
+
+pub fn make_server_config(enable_early_data: bool) -> quiche::Config {
+    make_server_config_with_alpn(&[b"h3"], enable_early_data)
 }
 
 pub struct QuicheLoopback {

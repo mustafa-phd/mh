@@ -25,6 +25,70 @@ compact_items! {
 
     #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedPushMeta { pub(crate) push_id: u64, pub(crate) fin: bool, pub(crate) is_trailers: bool }
 
+    doc_struct! {
+        /// Compact O(1) per-session WebTransport draft-15 flow-control credit state.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct WtFlowControlState {
+            "Local advertised maximum cumulative inbound session data bytes." => pub local_max_data: u64,
+            "Cumulative inbound session data bytes received so far." => pub local_data_recv: u64,
+            "Peer advertised maximum cumulative outbound session data bytes." => pub peer_max_data: u64,
+            "Cumulative outbound session data bytes sent so far." => pub peer_data_sent: u64,
+            "Local advertised maximum cumulative peer-initiated bidirectional streams." => pub local_max_streams_bidi: u64,
+            "Cumulative peer-initiated bidirectional streams opened so far." => pub local_streams_bidi_recv: u64,
+            "Peer advertised maximum cumulative locally initiated bidirectional streams." => pub peer_max_streams_bidi: u64,
+            "Cumulative locally initiated bidirectional streams opened so far." => pub peer_streams_bidi_sent: u64,
+            "Local advertised maximum cumulative peer-initiated unidirectional streams." => pub local_max_streams_uni: u64,
+            "Cumulative peer-initiated unidirectional streams opened so far." => pub local_streams_uni_recv: u64,
+            "Peer advertised maximum cumulative locally initiated unidirectional streams." => pub peer_max_streams_uni: u64,
+            "Cumulative locally initiated unidirectional streams opened so far." => pub peer_streams_uni_sent: u64,
+            "Whether inbound draft-15 session flow-control limits are enforced." => pub enforced_local: bool,
+            "Whether outbound draft-15 session flow-control limits are enforced." => pub enforced_peer: bool
+        }
+    }
+    impl WtFlowControlState {
+        #[inline] pub(crate) const fn from_limits(local_max_data: u64, local_max_streams_bidi: u64, local_max_streams_uni: u64, peer_max_data: u64, peer_max_streams_bidi: u64, peer_max_streams_uni: u64) -> Self {
+            let enforced_local = local_max_data > 0 || local_max_streams_bidi > 0 || local_max_streams_uni > 0;
+            let enforced_peer = peer_max_data > 0 || peer_max_streams_bidi > 0 || peer_max_streams_uni > 0;
+            Self { local_max_data, local_data_recv: 0, peer_max_data, peer_data_sent: 0, local_max_streams_bidi, local_streams_bidi_recv: 0, peer_max_streams_bidi, peer_streams_bidi_sent: 0, local_max_streams_uni, local_streams_uni_recv: 0, peer_max_streams_uni, peer_streams_uni_sent: 0, enforced_local, enforced_peer }
+        }
+        #[inline] pub(crate) fn check_and_add_local_data(&mut self, len: usize) -> Result<(), H3Error> {
+            if !self.enforced_local { return Ok(()); }
+            let next = self.local_data_recv.checked_add(len as u64).ok_or(H3Error::FrameTooLarge)?;
+            bail_if!(next > self.local_max_data, H3Error::FrameTooLarge);
+            self.local_data_recv = next; Ok(())
+        }
+        #[inline] pub(crate) fn check_and_add_peer_data(&mut self, len: usize) -> Result<(), H3Error> {
+            if !self.enforced_peer { return Ok(()); }
+            let next = self.peer_data_sent.checked_add(len as u64).ok_or(H3Error::FrameTooLarge)?;
+            bail_if!(next > self.peer_max_data, H3Error::FrameTooLarge);
+            self.peer_data_sent = next; Ok(())
+        }
+        #[inline] pub(crate) fn check_and_inc_local_bidi(&mut self) -> Result<(), H3Error> {
+            if !self.enforced_local { return Ok(()); }
+            let next = self.local_streams_bidi_recv.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?;
+            bail_if!(next > self.local_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded);
+            self.local_streams_bidi_recv = next; Ok(())
+        }
+        #[inline] pub(crate) fn check_and_inc_local_uni(&mut self) -> Result<(), H3Error> {
+            if !self.enforced_local { return Ok(()); }
+            let next = self.local_streams_uni_recv.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?;
+            bail_if!(next > self.local_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded);
+            self.local_streams_uni_recv = next; Ok(())
+        }
+        #[inline] pub(crate) fn check_and_inc_peer_bidi(&mut self) -> Result<(), H3Error> {
+            if !self.enforced_peer { return Ok(()); }
+            let next = self.peer_streams_bidi_sent.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?;
+            bail_if!(next > self.peer_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded);
+            self.peer_streams_bidi_sent = next; Ok(())
+        }
+        #[inline] pub(crate) fn check_and_inc_peer_uni(&mut self) -> Result<(), H3Error> {
+            if !self.enforced_peer { return Ok(()); }
+            let next = self.peer_streams_uni_sent.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?;
+            bail_if!(next > self.peer_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded);
+            self.peer_streams_uni_sent = next; Ok(())
+        }
+    }
+
     #[derive(Clone, Debug, Default)] pub(crate) struct ExtConnState {
         pub(crate) zero_rtt_peer_settings: Option<PeerSettings>,
         pub(crate) peer_max_push_id: Option<u64>,
@@ -43,6 +107,8 @@ compact_items! {
         pub(crate) wt_pending_server_sessions: IntSet,
         pub(crate) ext_connect_pending: IntSet,
         pub(crate) wt_draining_sessions: IntSet,
+        pub(crate) wt_closed_sessions: BoundedIdSet,
+        pub(crate) wt_flow_control: IntMap<WtFlowControlState>,
         pub(crate) capsule_readers: IntMap<CapsuleReader>,
         pub(crate) capsule_buffered_bytes: usize,
         pub(crate) wt_uni_streams: IntMap<u64>,
@@ -70,7 +136,7 @@ compact_items! {
             }
         }
         #[inline] pub(crate) fn close_wt_session(&mut self, session_id: u64, in_fin_bit: u64, out_fin_bit: u64, max_aborted: usize) {
-            self.wt_sessions.remove(session_id); self.wt_pending_client_sessions.remove(session_id); self.wt_pending_server_sessions.remove(session_id); self.wt_draining_sessions.remove(session_id); self.remove_capsule_reader(session_id);
+            self.wt_sessions.remove(session_id); self.wt_pending_client_sessions.remove(session_id); self.wt_pending_server_sessions.remove(session_id); self.wt_draining_sessions.remove(session_id); self.wt_flow_control.remove(session_id); self.remove_capsule_reader(session_id);
             if let Some(mut children) = self.wt_session_children.remove(session_id) {
                 let (wt_uni, wt_out_uni, wt_bidi, aborted) = (&mut self.wt_uni_streams, &mut self.wt_out_uni_streams, &mut self.wt_bidi_streams, &mut self.wt_aborted_children);
                 children.for_each_mut(|cid, _| {
