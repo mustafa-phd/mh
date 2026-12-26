@@ -25,9 +25,11 @@ pub use crate::form::collect_form_bounded;
 #[cfg(feature = "std")]
 pub use crate::form::{FormReadError, SecureFormReader};
 pub use crate::form::{FormStreamDecoder, SecureFormConfig, SecureFormDecoder, SecureFormEncoder};
-pub use crate::multipart::{MultipartStreamEncoder, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
+#[cfg(feature = "alloc")]
+pub use crate::multipart::{collect_multipart_bounded_with_rules, MultipartConstraints};
+pub use crate::multipart::{ContentRange, MultipartRuleMatcher, MultipartStreamEncoder, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
 #[cfg(feature = "std")]
-pub use crate::multipart::{MultipartWriteError, SecureMultipartField, SecureMultipartPartWriter, SecureMultipartReader, SecureMultipartWriter};
+pub use crate::multipart::{MultipartWriteError, RandomBoundaryEncoder, SecureMultipartField, SecureMultipartPartWriter, SecureMultipartReader, SecureMultipartWriter};
 pub use crate::sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder};
 #[cfg(feature = "alloc")]
 pub use crate::sse::{SecureSseEventDecoder, SseStreamDecoder};

@@ -276,5 +276,99 @@ mod secure_multipart_guards {
             let parts = drive_secure_dec(&mut dec_ok, &ok_wire, usize::MAX).unwrap();
             assert_eq!((parts.len(), parts[0].1.as_slice()), (1, b"body".as_slice()));
         }
+
+        #[test] fn secure_random_bytes_boundary_and_from_content_type_roundtrip() {
+            use marbhttp_body_secure::multipart::{SecureMultipartDecoder, SecureMultipartEncoder};
+            use marbhttp_body_secure::SliceSink;
+            let cfg = SecureMultipartConfig::new();
+            let mut enc = SecureMultipartEncoder::from_random_bytes([0x5a; 30], cfg);
+            assert_eq!(enc.boundary(), b"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a".as_slice());
+            let mut ct_buf = [0u8; 128];
+            let mut ct_sink = SliceSink::new(&mut ct_buf);
+            enc.write_content_type(&mut ct_sink).unwrap();
+            let mut wire = [0u8; 512];
+            let mut ws = SliceSink::new(&mut wire);
+            enc.start_form_part(b"f", None, None, [], &mut ws).unwrap();
+            enc.write_body(b"ok", &mut ws).unwrap();
+            enc.finish(&mut ws).unwrap();
+            let mut dec = SecureMultipartDecoder::from_content_type(ct_sink.as_slice(), cfg).unwrap();
+            assert_eq!(dec.boundary(), enc.boundary());
+            let parts = crate::mp_common::drive_secure_dec(&mut dec, ws.as_slice(), 11).unwrap();
+            assert_eq!((parts.len(), parts[0].1.as_slice()), (1, b"ok".as_slice()));
+        }
+
+        #[cfg(feature = "alloc")] #[test] fn secure_constraints_collect_with_rules_and_content_range() {
+            use marbhttp_body_secure::multipart::{collect_multipart_bounded_with_rules, ContentRange, MultipartConstraints};
+            let cfg = SecureMultipartConfig::new();
+            let mut wire = Vec::new();
+            let mut enc = SecureMultipartEncoder::from_random_bytes([0xab; 30], cfg);
+            enc.start_form_part(b"doc", Some(b"f.txt"), Some(b"text/plain"), [], &mut wire).unwrap();
+            enc.write_body(b"12345", &mut wire).unwrap();
+            enc.finish(&mut wire).unwrap();
+
+            let ok_rules = MultipartConstraints::allowlist_with_seed(99).with_field_limit("doc", 5);
+            let parts = collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(enc.boundary(), cfg).unwrap(), &wire, 64, &ok_rules).unwrap();
+            assert_eq!((parts.len(), parts[0].name_str(), parts[0].body.as_slice()), (1, Some("doc"), b"12345".as_slice()));
+
+            let tight = MultipartConstraints::allowlist_with_seed(99).with_field_limit("doc", 4);
+            assert_eq!(collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(enc.boundary(), cfg).unwrap(), &wire, 64, &tight), Err(MultipartError::PartBodyTooLarge));
+
+            let deny = MultipartConstraints::allowlist_with_seed(99).allow_field("other");
+            assert_eq!(collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(enc.boundary(), cfg).unwrap(), &wire, 64, &deny), Err(MultipartError::FieldNotAllowed));
+
+            // Content-Range round-trip and rejection under SecureMultipartDecoder.
+            let mut rwire = Vec::new();
+            let mut renc = SecureMultipartEncoder::from_random_bytes([0xcd; 30], cfg);
+            renc.start_byterange_part(b"application/octet-stream", 2, 5, 20, &mut rwire).unwrap();
+            renc.write_body(b"wxyz", &mut rwire).unwrap();
+            renc.finish(&mut rwire).unwrap();
+            let rparts = SecureMultipartDecoder::new(renc.boundary(), cfg).unwrap().collect_bounded(&rwire, 64).unwrap();
+            assert_eq!(rparts[0].content_range, Some(ContentRange::Bytes { start: 2, end: 5, complete_len: Some(20) }));
+
+            let bad_range = b"--sr\r\nContent-Range: bytes 9-2/10\r\n\r\na\r\n--sr--\r\n";
+            assert_eq!(SecureMultipartDecoder::new(b"sr", cfg).unwrap().collect_bounded(bad_range, 64), Err(MultipartError::InvalidRange));
+        }
+
+        #[cfg(feature = "std")] #[test] fn secure_random_boundary_writer_and_reader_constraints() {
+            use marbhttp_body_secure::multipart::{ContentRange, MultipartConstraints, MultipartReadError, SecureMultipartReader, SecureMultipartWriter};
+            use std::io::{Cursor, Write};
+
+            let cfg = SecureMultipartConfig::new();
+            let se1 = SecureMultipartEncoder::with_random_boundary(cfg);
+            let se2 = SecureMultipartEncoder::with_random_boundary(cfg);
+            assert_eq!((se1.boundary().len(), se2.boundary().len()), (60, 60));
+            assert_ne!(se1.boundary(), se2.boundary());
+
+            let mut sw = SecureMultipartWriter::with_random_boundary(Vec::new());
+            let ct = sw.content_type();
+            assert!(ct.starts_with("multipart/form-data; boundary=") && ct.len() == 90 && !ct.contains('"'));
+            sw.write_form_field(b"allowed", b"ok").unwrap();
+            sw.write_form_field(b"extra", b"blocked").unwrap();
+            let wire = sw.finish().unwrap();
+
+            let constraints = MultipartConstraints::allowlist().with_field_limit("allowed", 2);
+            let mut sr = SecureMultipartReader::<_, 64>::from_content_type(Cursor::new(wire.clone()), ct.as_bytes(), cfg).unwrap().with_constraints(constraints);
+            let mut f1 = sr.next_field().unwrap().unwrap();
+            assert_eq!(f1.name_str(), Some("allowed"));
+            assert_eq!(f1.text().unwrap(), "ok");
+            assert!(matches!(sr.next_field(), Err(MultipartReadError::Multipart(MultipartError::FieldNotAllowed))));
+
+            let both = MultipartConstraints::allowlist().with_field_limit("allowed", 2).with_field_limit("extra", 7);
+            let mut sr_all = SecureMultipartReader::<_, 64>::from_content_type(Cursor::new(wire), ct.as_bytes(), cfg).unwrap().with_constraints(both);
+            let parts = sr_all.collect_all(64).unwrap();
+            assert_eq!((parts.len(), parts[1].name_str(), parts[1].body.as_slice()), (2, Some("extra"), b"blocked".as_slice()));
+
+            // SecureMultipartWriter byteranges + SecureMultipartReader Content-Range.
+            let mut brw = SecureMultipartWriter::with_random_boundary(Vec::new());
+            let bnd = brw.boundary().to_vec();
+            {
+                let mut part = brw.start_byterange_part(b"text/plain", 0, 3, 10).unwrap();
+                part.write_all(b"abcd").unwrap();
+            }
+            let bwire = brw.finish().unwrap();
+            let mut brr = SecureMultipartReader::<_, 64>::from_boundary(Cursor::new(bwire), &bnd, cfg).unwrap();
+            let f = brr.next_field().unwrap().unwrap();
+            assert_eq!(f.content_range(), Some(ContentRange::Bytes { start: 0, end: 3, complete_len: Some(10) }));
+        }
     }
 }

@@ -47,11 +47,13 @@ pub use crate::form::{FormReadError, FormReader};
 #[cfg(feature = "std")]
 pub use crate::io::{BodyReader, BodyStreamReader, BodyWriter, Channel, ReadBody, Sender};
 pub use crate::multipart::{
-    byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, FieldRule, FormPartSpec, MultipartConfig,
-    MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartStep, MultipartStreamEncoder,
+    byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, ContentRange, FieldRule, FormPartSpec, MultipartConfig,
+    MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartRuleMatcher, MultipartStep, MultipartStreamEncoder,
 };
+#[cfg(feature = "alloc")]
+pub use crate::multipart::{collect_multipart_bounded_with_rules, MultipartConstraints};
 #[cfg(feature = "std")]
-pub use crate::multipart::{MultipartPartWriter, MultipartWriteError, MultipartWriter};
+pub use crate::multipart::{MultipartPartWriter, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};
 #[cfg(feature = "alloc")]
 pub use crate::sse::SseStreamDecoder;
 pub use crate::sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseStep};

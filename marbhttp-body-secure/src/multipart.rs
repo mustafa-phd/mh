@@ -10,14 +10,14 @@
 //! ```
 
 pub use marbhttp_body::multipart::{
-    byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, FieldRule, FormPartSpec, MultipartConfig,
-    MultipartError, MultipartFieldRules, MultipartPolicy, MultipartStep, MultipartStreamDecoder, MultipartStreamEncoder, MAX_BOUNDARY_LEN,
+    byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, ContentRange, FieldRule, FormPartSpec, MultipartConfig,
+    MultipartError, MultipartFieldRules, MultipartPolicy, MultipartRuleMatcher, MultipartStep, MultipartStreamDecoder, MultipartStreamEncoder, MAX_BOUNDARY_LEN,
 };
 #[cfg(feature = "alloc")]
-pub use marbhttp_body::multipart::{collect_multipart_bounded, CollectedPart};
+pub use marbhttp_body::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartConstraints};
 use marbhttp_body::multipart::{MultipartDecoder, MultipartEncoder};
 #[cfg(feature = "std")]
-pub use marbhttp_body::multipart::{MultipartField, MultipartPartWriter, MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter};
+pub use marbhttp_body::multipart::{MultipartField, MultipartPartWriter, MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};
 use marbhttp_header_secure::{bail_if, compact_items, ByteSink};
 
 compact_items! {
@@ -37,6 +37,8 @@ compact_items! {
     #[doc = "Policy-enforcing streaming multipart encoder delegating to [`MultipartEncoder`]."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureMultipartEncoder { inner: MultipartEncoder, strict_no_underscores: bool, max_header_name: usize }
     impl SecureMultipartEncoder {
         #[doc = "Creates a new hardened multipart encoder for `boundary` and `config`."] pub fn new(boundary: &[u8], config: SecureMultipartConfig) -> Result<Self, MultipartError> { validate_boundary(boundary, config.inner.max_boundary_len)?; Ok(Self { inner: MultipartEncoder::new(boundary)?, strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name }) }
+        #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex RFC 2046 boundary derived from 30 caller-supplied CSPRNG bytes."] #[inline] pub const fn from_random_bytes(bytes: [u8; 30], config: SecureMultipartConfig) -> Self { Self { inner: MultipartEncoder::from_random_bytes(bytes), strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name } }
+        #[cfg(feature = "std")] #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex boundary drawn from the OS CSPRNG via four independent `RandomState` draws."] #[inline] pub fn with_random_boundary(config: SecureMultipartConfig) -> Self { Self { inner: MultipartEncoder::with_random_boundary(), strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name } }
         #[inline(always)] fn policy(&self) -> impl FnMut(&[u8], bool, bool) -> Result<(), MultipartError> + use<> { let (u, m) = (self.strict_no_underscores, self.max_header_name); move |n, has_us, ok| check_part_policy(n, has_us, ok, u, m) }
         crate::delegate_methods!(inner => const boundary(&self) -> &[u8] : "Returns the validated boundary bytes."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; const is_finished(&self) -> bool : "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`."; const content_type_len(&self) -> usize : "Returns the exact byte length of the formatted `multipart/form-data; boundary=...` header value."; mut reset(&mut self) -> () : "Resets the encoder for reuse with the same boundary and policy.";);
         #[doc = "Writes the `multipart/form-data; boundary=...` `Content-Type` header value into `out`."] #[inline] pub fn write_content_type<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, MultipartError> { self.inner.write_content_type(out) }
@@ -104,6 +106,14 @@ impl MultipartStreamEncoder for SecureMultipartEncoder {
     #[inline]
     fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, MultipartError> {
         self.inner.finish(out)
+    }
+}
+
+#[cfg(feature = "std")]
+impl RandomBoundaryEncoder for SecureMultipartEncoder {
+    #[inline]
+    fn from_random_bytes_default(bytes: [u8; 30]) -> Self {
+        SecureMultipartEncoder::from_random_bytes(bytes, SecureMultipartConfig::new())
     }
 }
 
