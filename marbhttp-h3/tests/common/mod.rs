@@ -1,11 +1,11 @@
-use marbhttp_h3::{H3ErrorCode, QuicTransport};
+use marbhttp_h3::{encode_h3_frame, encode_h3_settings, H3ErrorCode, H3Frame, H3Setting, QpackEncoder, QuicTransport, UniStreamType};
 
 marbhttp_header_secure::compact_items! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum MockErr { Stream, Conn }
 #[derive(Default, Debug)]
 pub struct MockTransport {
     pub uni: Vec<(u64, Vec<u8>)>, pub uni_fin: Vec<(u64, Vec<u8>, bool)>, pub bidi: Vec<(u64, Vec<u8>, bool)>, pub datagrams: Vec<Vec<u8>>, pub resets: Vec<(u64, H3ErrorCode)>, pub stopped: Vec<(u64, H3ErrorCode)>, pub closed: Vec<H3ErrorCode>,
-    pub fail_uni: bool, pub fail_bidi: bool, pub stall_uni: bool, pub stall_bidi: bool, pub block_fin: bool, pub fin_delivered: bool, pub bidi_calls: usize,
+    pub fail_uni: bool, pub fail_bidi: bool, pub stall_uni: bool, pub stall_bidi: bool, pub block_fin: bool, pub fin_delivered: bool, pub legacy_uni_fallback: bool, pub bidi_calls: usize,
     pub max_chunk: Option<usize>, pub bidi_chunk_limit: Option<usize>, pub budget: Option<usize>, pub max_dgram: Option<usize>, pub stream_cap: Option<usize>,
     pub stall_uni_id: Option<u64>, pub fail_bidi_stream_id: Option<u64>, pub fail_uni_err: Option<(u64, MockErr)>, pub fail_bidi_err: Option<(u64, MockErr)>, pub fail_bidi_after_calls: Option<(usize, MockErr)>,
 }
@@ -18,12 +18,21 @@ impl QuicTransport for MockTransport {
         if self.fail_uni { return Err(MockErr::Conn); }
         if let Some((bad, kind)) = self.fail_uni_err && id == bad { return Err(kind); }
         if self.stall_uni || self.stall_uni_id == Some(id) || self.budget == Some(0) { return Ok(0); }
-        let n = self.take_len(data.len(), self.max_chunk); let sf = fin && n == data.len();
+        let n = self.take_len(data.len(), self.max_chunk); let sf = !self.legacy_uni_fallback && fin && n == data.len();
         if n > 0 { self.uni.push((id, data[..n].to_vec())); }
         if n > 0 || sf { self.uni_fin.push((id, data[..n].to_vec(), sf)); }
         Ok(n)
     }
-    fn send_uni_fin(&mut self, id: u64) -> Result<bool, MockErr> { if self.block_fin || self.budget == Some(0) { return Ok(false); } self.send_uni_stream_fin(id, &[], true)?; Ok(true) }
+    fn send_uni_fin(&mut self, id: u64) -> Result<bool, MockErr> {
+        if self.legacy_uni_fallback {
+            return self.send_uni_stream_fin(id, &[], true).map(|_| true);
+        }
+        if self.block_fin || self.budget == Some(0) {
+            return Ok(false);
+        }
+        self.send_uni_stream_fin(id, &[], true)?;
+        Ok(true)
+    }
     fn send_bidi_stream(&mut self, id: u64, data: &[u8], fin: bool) -> Result<usize, MockErr> {
         self.bidi_calls += 1;
         if self.fail_bidi { return Err(MockErr::Conn); }
@@ -44,4 +53,10 @@ impl QuicTransport for MockTransport {
     fn reset_stream(&mut self, id: u64, code: H3ErrorCode) -> Result<(), MockErr> { self.resets.push((id, code)); Ok(()) }
     fn stop_sending(&mut self, id: u64, code: H3ErrorCode) -> Result<(), MockErr> { self.stopped.push((id, code)); Ok(()) }
 }
+pub fn bidi_stream(bidi: &[(u64, Vec<u8>, bool)], id: u64) -> (Vec<u8>, bool) { bidi.iter().filter(|(s, _, _)| *s == id).fold((Vec::new(), false), |(mut o, f), (_, b, fin)| { o.extend_from_slice(b); (o, f || *fin) }) }
+pub fn mk_frame(f: &H3Frame<'_>) -> Vec<u8> { let mut o = Vec::new(); encode_h3_frame(f, &mut o).unwrap(); o }
+pub fn mk_hdrs(headers: &[(&[u8], &[u8])]) -> Vec<u8> { let (mut e, mut fs, mut o) = (QpackEncoder::new(0, true), Vec::new(), Vec::new()); e.encode_field_section(headers, &mut fs, None); encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut o).unwrap(); o }
+pub fn mk_settings(s: &[H3Setting]) -> Vec<u8> { let mut o = Vec::new(); encode_h3_settings(s, &mut o).unwrap(); o }
+pub fn mk_uni(ty: UniStreamType, payload: &[u8]) -> Vec<u8> { let mut o = Vec::new(); ty.encode(&mut o).unwrap(); o.extend_from_slice(payload); o }
+pub fn uni_bytes(uni: &[(u64, Vec<u8>)], id: u64) -> Vec<u8> { uni.iter().filter(|(s, _)| *s == id).flat_map(|(_, b)| b.iter().copied()).collect() }
 }

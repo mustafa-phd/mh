@@ -279,7 +279,7 @@ compact_items! {
                 let res = st.push_body(data_len).and_then(|()| st.finish_body());
                 if (self.slow_flags & SLOW_PRIOS) != 0 { self.priorities.mark_inactive(id); }
                 if (self.slow_flags & SLOW_METHODS) != 0 {
-                    if self.request_methods.get(id) == RequestMethod::Connect { self.clear_request_method(id); }
+                    if res.is_err() || self.request_methods.get(id) == RequestMethod::Connect { self.clear_request_method(id); }
                     else { self.request_methods.mark_inactive(id); }
                 }
                 return Some(res);

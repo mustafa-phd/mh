@@ -1,20 +1,13 @@
-#[path = "common/bidi.rs"]
-mod bidi;
 mod common;
-#[path = "common/frame.rs"]
-mod frame;
-#[path = "common/settings.rs"]
-mod settings;
-#[path = "common/uni.rs"]
-mod uni;
+#[cfg(feature = "tokio-quiche")]
+#[path = "common/quiche_loopback.rs"]
+mod quiche_loopback;
 
-use common::MockTransport;
+use common::{bidi_stream, mk_hdrs, mk_settings, mk_uni, uni_bytes, MockTransport};
 use marbhttp_h3::*;
-use settings::mk_settings;
-use uni::mk_uni;
 
 fn mk_frame(f: H3Frame<'_>) -> Vec<u8> {
-    frame::mk_frame(&f)
+    common::mk_frame(&f)
 }
 
 #[test]
@@ -408,7 +401,7 @@ fn p1_webtransport_zero_max_sessions_pending_cap_and_large_capsule() {
     let cap = Capsule::CloseWebTransportSession { error_code: 7, message: &payload };
     drv.send_capsule(&mut tr, 0, &cap, false).unwrap();
     drv.send_capsule(&mut tr, 0, &cap, true).unwrap();
-    let (wire, fin) = bidi::bidi_stream(&tr.bidi, 0);
+    let (wire, fin) = bidi_stream(&tr.bidi, 0);
     assert!(fin);
     let (f1, n1) = parse_h3_frame(&wire, 4096).unwrap();
     let H3Frame::Data { payload: p1 } = f1 else { panic!("expected DATA frame") };
@@ -757,65 +750,278 @@ fn p2_stop_sending_preserves_readable_half_for_early_error_response() {
 
 #[cfg(feature = "tokio-quiche")]
 #[test]
-fn tokio_quiche_transport_runtime_behavior() {
+fn tokio_quiche_loopback_handshake_streams_datagrams_and_close() {
     use marbhttp_h3::{QuicTransport, TokioQuicheTransport};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use tokio_quiche::quiche;
+    use quiche_loopback::QuicheLoopback;
 
-    let mut qcfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
-    qcfg.set_application_protos(&[b"h3"]).unwrap();
-    qcfg.verify_peer(false);
-    qcfg.enable_dgram(true, 16, 16);
-    qcfg.set_initial_max_data(10_000_000);
-    qcfg.set_initial_max_stream_data_bidi_local(1_000_000);
-    qcfg.set_initial_max_stream_data_bidi_remote(1_000_000);
-    qcfg.set_initial_max_stream_data_uni(1_000_000);
-    qcfg.set_initial_max_streams_bidi(16);
-    qcfg.set_initial_max_streams_uni(16);
+    let mut pair = QuicheLoopback::new(false);
+    let h3_cfg = H3Config::new().with_enable_h3_datagram(true).with_enable_connect_protocol(true).with_enable_webtransport(true).with_webtransport_max_sessions(4);
+    let mut cdrv = H3TransportDriver::new(H3Connection::new_client(h3_cfg));
+    let mut sdrv = H3TransportDriver::new(H3Connection::new(h3_cfg));
+    let mut scratch = [0u8; 4096];
 
-    let scid = quiche::ConnectionId::from_ref(&[0xab; 8]);
-    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44330);
-    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44331);
-    let mut qconn = quiche::connect_with_buffer_factory::<tokio_quiche::buf_factory::BufFactory>(Some("example.com"), &scid, local, peer, &mut qcfg).unwrap();
+    // Pre-handshake checks: Debug, accessors, stream error classification, empty scratch rejection
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        let dbg = format!("{ctr:?}");
+        assert!(dbg.contains("TokioQuicheTransport") && dbg.contains("is_established"));
+        assert!(!ctr.connection().is_established());
+        assert!(!ctr.connection_mut().is_closed());
+        assert!(ctr.is_stream_error(&tokio_quiche::quiche::Error::StreamStopped(0)));
+        assert!(ctr.is_stream_error(&tokio_quiche::quiche::Error::StreamReset(0)));
+        assert!(ctr.is_stream_error(&tokio_quiche::quiche::Error::InvalidStreamState(0)));
+        assert!(!ctr.is_stream_error(&tokio_quiche::quiche::Error::Done));
+        assert_eq!(ctr.poll_datagrams(&mut cdrv, &mut [], |_, _| {}), Err(H3Error::BufferTooSmall));
+        assert_eq!(ctr.poll_readable(&mut cdrv, &mut [], |_, _| {}), Err(H3Error::BufferTooSmall));
+    }
 
-    let mut drv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
-    let mut tr = TokioQuicheTransport::new(&mut qconn);
+    // Complete real TLS 1.3 handshake in memory & sync_lifecycle on both peers
+    pair.handshake();
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        ctr.sync_lifecycle(&mut cdrv).unwrap();
+        assert!(cdrv.connection().lifecycle().alpn_h3_negotiated());
+        assert!(cdrv.connection().lifecycle().handshake_confirmed());
+        assert!(ctr.max_datagram_size().is_some());
+    }
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        str_tr.sync_lifecycle(&mut sdrv).unwrap();
+        assert!(sdrv.connection().lifecycle().alpn_h3_negotiated());
+        assert!(sdrv.connection().lifecycle().handshake_confirmed());
+    }
 
-    // Debug + connection accessors
-    let dbg = format!("{tr:?}");
-    assert!(dbg.contains("TokioQuicheTransport") && dbg.contains("is_established"));
-    assert!(!tr.connection().is_established());
-    assert!(!tr.connection_mut().is_closed());
+    // 1. Non-empty send_uni_stream (Control + SETTINGS) and poll_readable delivery
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        assert!(cdrv.open_local_control_stream(&mut ctr, 2).unwrap() > 0);
+    }
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        assert!(sdrv.open_local_control_stream(&mut str_tr, 3).unwrap() > 0);
+    }
+    pair.exchange();
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        str_tr.poll_readable(&mut sdrv, &mut scratch, |_, _| {}).unwrap();
+        assert!(sdrv.connection().h3_datagram_enabled());
+    }
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        ctr.poll_readable(&mut cdrv, &mut scratch, |_, _| {}).unwrap();
+        assert!(cdrv.connection().h3_datagram_enabled());
+    }
 
-    // Stream error classification
-    assert!(tr.is_stream_error(&quiche::Error::StreamStopped(0)));
-    assert!(tr.is_stream_error(&quiche::Error::StreamReset(0)));
-    assert!(tr.is_stream_error(&quiche::Error::InvalidStreamState(0)));
-    assert!(!tr.is_stream_error(&quiche::Error::Done));
+    // 2. Non-empty send_bidi_stream + send_bidi_fin + poll_readable roundtrip
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        let req = [(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"loop.example"), (b":path", b"/echo")];
+        assert!(cdrv.send_request(&mut ctr, 0, &req, Some(b"hello-quiche"), false).unwrap() > 0);
+        assert!(ctr.stream_capacity(0).is_some());
+        assert_eq!(ctr.send_bidi_fin(0), Ok(true));
+    }
+    pair.exchange();
+    let (mut got_req_path, mut got_req_body, mut got_req_fin) = (Vec::new(), Vec::new(), false);
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        str_tr
+            .poll_readable(&mut sdrv, &mut scratch, |ev, c| match ev {
+                H3Event::RequestHeaders { stream_id: 0, head, fin, .. } => {
+                    got_req_path = head.path(c.header_scratch()).unwrap().to_vec();
+                    got_req_fin |= fin;
+                }
+                H3Event::Data { stream_id: 0, data, fin } => {
+                    got_req_body.extend_from_slice(data);
+                    got_req_fin |= fin;
+                }
+                _ => {}
+            })
+            .unwrap();
+        assert_eq!((got_req_path.as_slice(), got_req_body.as_slice(), got_req_fin), (b"/echo".as_slice(), b"hello-quiche".as_slice(), true));
+        assert!(sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], Some(b"pong"), true).unwrap() > 0);
+    }
+    pair.exchange();
+    let (mut got_status, mut got_resp_body) = (0u16, Vec::new());
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        ctr.poll_readable(&mut cdrv, &mut scratch, |ev, _| match ev {
+            H3Event::Response { stream_id: 0, head, .. } => got_status = head.status,
+            H3Event::Data { stream_id: 0, data, .. } => got_resp_body.extend_from_slice(data),
+            _ => {}
+        })
+        .unwrap();
+        assert_eq!((got_status, got_resp_body.as_slice()), (200, b"pong".as_slice()));
+    }
 
-    // Empty scratch buffer rejected with BufferTooSmall
-    assert_eq!(tr.poll_datagrams(&mut drv, &mut [], |_, _| {}), Err(H3Error::BufferTooSmall));
-    assert_eq!(tr.poll_readable(&mut drv, &mut [], |_, _| {}), Err(H3Error::BufferTooSmall));
+    // 3. Non-empty send_uni_stream_fin & send_uni_fin on unknown uni streams (GREASE 0x21)
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        assert!(ctr.send_uni_stream_fin(6, &[0x21, 0xaa, 0xbb], true).unwrap() == 3);
+        assert!(ctr.send_uni_stream(10, &[0x21, 0xcc]).unwrap() == 2);
+        assert_eq!(ctr.send_uni_fin(10), Ok(true));
+    }
+    pair.exchange();
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        str_tr.poll_readable(&mut sdrv, &mut scratch, |_, _| {}).unwrap();
+        assert_eq!(sdrv.tracked_uni_stream_count(), 0);
+    }
 
-    // Non-empty scratch poll & lifecycle sync before handshake
-    let mut scratch = [0u8; 2048];
-    tr.sync_lifecycle(&mut drv).unwrap();
-    tr.poll_datagrams(&mut drv, &mut scratch, |_, _| {}).unwrap();
-    tr.poll_readable(&mut drv, &mut scratch, |_, _| {}).unwrap();
-    assert!(!drv.connection().lifecycle().is_closed());
+    // 4. send_datagram + poll_datagrams (BufferTooShort then Ok(len))
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        assert!(cdrv.send_datagram(&mut ctr, 0, b"too-big-for-1b").unwrap() > 0);
+    }
+    pair.exchange();
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        let mut tiny = [0u8; 1];
+        assert_eq!(str_tr.poll_datagrams(&mut sdrv, &mut tiny, |_, _| {}), Err(H3Error::BufferTooSmall));
+    }
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        assert!(cdrv.send_datagram(&mut ctr, 0, b"dgram-payload").unwrap() > 0);
+    }
+    pair.exchange();
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        let mut got_dg = Vec::new();
+        str_tr
+            .poll_datagrams(&mut sdrv, &mut scratch, |ev, _| {
+                if let H3Event::Datagram { stream_id: 0, payload } = ev {
+                    got_dg = payload.to_vec();
+                }
+            })
+            .unwrap();
+        assert_eq!(got_dg, b"dgram-payload");
+    }
 
-    // QuicTransport trait methods on pre-handshake connection
-    assert_eq!(tr.send_bidi_stream(0, &[], false), Ok(0));
-    assert_eq!(tr.send_uni_stream(2, &[]), Ok(0));
-    assert_eq!(tr.reset_stream(0, H3ErrorCode::RequestCancelled), Ok(()));
-    assert_eq!(tr.stop_sending(0, H3ErrorCode::RequestCancelled), Ok(()));
-    let _ = tr.max_datagram_size();
-    let _ = tr.stream_capacity(0);
+    // 5. poll_readable: StreamReset, StreamStopped, and single-stream error isolation
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        let req = [(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"loop.example"), (b":path", b"/rst")];
+        // Stream 4: server will stop_sending -> client sees StreamStopped
+        cdrv.send_request(&mut ctr, 4, &req, None, false).unwrap();
+        // Stream 16: client will reset_stream -> server sees StreamReset via poll_readable
+        cdrv.send_request(&mut ctr, 16, &req, None, false).unwrap();
+        // Stream 8: malformed request (missing :scheme) -> server isolates stream error without failing sibling stream 12
+        let bad_hdr = mk_hdrs(&[(b":method", b"GET"), (b":authority", b"loop.example"), (b":path", b"/bad")]);
+        ctr.send_bidi_stream(8, &bad_hdr, true).unwrap();
+        // Stream 12: healthy sibling request
+        cdrv.send_request(&mut ctr, 12, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"loop.example"), (b":path", b"/ok")], None, true).unwrap();
+    }
+    pair.exchange();
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        let mut saw_12 = false;
+        str_tr
+            .poll_readable(&mut sdrv, &mut scratch, |ev, _| {
+                if matches!(ev, H3Event::RequestHeaders { stream_id: 12, .. }) {
+                    saw_12 = true;
+                }
+            })
+            .unwrap();
+        assert!(saw_12, "healthy sibling stream 12 must succeed despite malformed stream 8");
+        // Server stops reading on stream 4 -> client observes StreamStopped on write
+        str_tr.stop_sending(4, H3ErrorCode::RequestCancelled).unwrap();
+    }
+    pair.exchange();
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        assert_eq!(cdrv.send_data(&mut ctr, 4, b"after-stop", false), Err(H3Error::StreamStopped));
+        // Client resets stream 16 -> server observes StreamReset via poll_readable
+        ctr.reset_stream(16, H3ErrorCode::RequestCancelled).unwrap();
+    }
+    pair.exchange();
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        let mut saw_reset = false;
+        str_tr
+            .poll_readable(&mut sdrv, &mut scratch, |ev, _| {
+                if matches!(ev, H3Event::StreamReset { stream_id: 16, .. }) {
+                    saw_reset = true;
+                }
+            })
+            .unwrap();
+        assert!(saw_reset, "server must observe StreamReset on stream 16");
+    }
 
-    // Closing connection via QuicTransport and syncing lifecycle closes driver cleanly
-    tr.close_connection(H3ErrorCode::NoError, b"done").unwrap();
-    tr.sync_lifecycle(&mut drv).unwrap();
-    assert!(drv.connection().lifecycle().is_closed());
+    // 6. close_connection -> peer_error close propagation via sync_lifecycle
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        ctr.close_connection(H3ErrorCode::NoError, b"bye").unwrap();
+    }
+    pair.exchange();
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        str_tr.sync_lifecycle(&mut sdrv).unwrap();
+        assert!(sdrv.connection().lifecycle().is_closed());
+    }
+}
+
+#[cfg(feature = "tokio-quiche")]
+#[test]
+fn tokio_quiche_loopback_zero_rtt_early_data_and_disabled_rejection() {
+    use marbhttp_h3::{QuicTransport, TokioQuicheTransport};
+    use quiche_loopback::{make_client_config, make_server_config, QuicheLoopback};
+
+    // Initial connection with early data enabled to obtain a TLS 1.3 session ticket.
+    let mut ccfg = make_client_config(true);
+    let mut scfg = make_server_config(true);
+    let mut seed = QuicheLoopback::with_configs(&mut ccfg, &mut scfg, None);
+    seed.handshake();
+    let ticket = seed.client.session().expect("session ticket must be issued").to_vec();
+
+    let get_req_wire = mk_hdrs(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"0rtt.example"), (b":path", b"/early")]);
+
+    // Case A: Server enables ZeroRttPolicy::RejectNonIdempotent -> sync_lifecycle accepts 0-RTT and delivers safe GET.
+    {
+        let mut pair = QuicheLoopback::with_configs(&mut ccfg, &mut scfg, Some(&ticket));
+        assert!(pair.pump_c2s() > 0, "client must emit Initial ClientHello");
+        assert!(pair.client.is_in_early_data(), "client must enter 0-RTT early data with session ticket");
+        {
+            let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+            assert_eq!(ctr.send_bidi_stream(0, &get_req_wire, true), Ok(get_req_wire.len()));
+        }
+        // Pump 0-RTT packet from client->server (handshake NOT yet complete on server).
+        assert!(pair.pump_c2s() > 0);
+        let mut sdrv = H3TransportDriver::new(H3Connection::new(H3Config::new().with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent)));
+        let mut scratch = [0u8; 2048];
+        let mut saw_0rtt_get = false;
+        {
+            let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+            str_tr
+                .poll_readable(&mut sdrv, &mut scratch, |ev, _| {
+                    if matches!(ev, H3Event::RequestHeaders { stream_id: 0, level: EncryptionLevel::ZeroRtt, .. }) {
+                        saw_0rtt_get = true;
+                    }
+                })
+                .unwrap();
+        }
+        assert!(sdrv.connection().lifecycle().zero_rtt_accepted());
+        assert!(saw_0rtt_get, "safe GET on 0-RTT must be delivered under RejectNonIdempotent");
+    }
+
+    // Case B: Server configures ZeroRttPolicy::Disabled -> poll_readable rejects early-data bidi stream without closing connection.
+    {
+        let mut pair = QuicheLoopback::with_configs(&mut ccfg, &mut scfg, Some(&ticket));
+        assert!(pair.pump_c2s() > 0);
+        assert!(pair.client.is_in_early_data());
+        {
+            let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+            assert_eq!(ctr.send_bidi_stream(0, &get_req_wire, true), Ok(get_req_wire.len()));
+        }
+        assert!(pair.pump_c2s() > 0);
+        let mut sdrv = H3TransportDriver::new(H3Connection::new(H3Config::new().with_zero_rtt_policy(ZeroRttPolicy::Disabled)));
+        let mut scratch = [0u8; 2048];
+        let mut delivered = 0usize;
+        {
+            let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+            str_tr.poll_readable(&mut sdrv, &mut scratch, |_, _| delivered += 1).unwrap();
+        }
+        assert_eq!(delivered, 0, "0-RTT request must be rejected when ZeroRttPolicy::Disabled");
+        assert!(!sdrv.connection().lifecycle().is_closed());
+    }
 }
 
 #[test]
@@ -910,4 +1116,117 @@ fn p1_partial_fresh_write_followed_by_non_stream_error_queues_unsent_tail() {
         }
     }
     assert_eq!((got_status, got_body.as_slice(), got_fin), (200, payload.as_slice(), true));
+}
+
+#[test]
+fn invalid_response_headers_with_priority_do_not_mutate_stream_priority() {
+    let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
+    let mut tr = MockTransport::default();
+    let initial = H3Priority { urgency: 5, incremental: false };
+    drv.set_stream_priority(0, initial);
+
+    let bad_resp: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"priority", b"u=1, i"), (b"connection", b"keep-alive")];
+    assert!(drv.send_response(&mut tr, 0, bad_resp, None, true).is_err());
+    assert_eq!(drv.connection().stream_priority(0), initial);
+
+    let bad_resp_modes: &[(&[u8], &[u8], IndexingMode)] =
+        &[(b":status", b"200", IndexingMode::Indexed), (b"priority", b"u=0, i", IndexingMode::WithoutIndexing), (b"transfer-encoding", b"chunked", IndexingMode::Indexed)];
+    assert!(drv.send_response_with_modes(&mut tr, 0, bad_resp_modes, None, true).is_err());
+    assert_eq!(drv.connection().stream_priority(0), initial);
+
+    let good_resp: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"priority", b"u=1, i")];
+    drv.send_response(&mut tr, 0, good_resp, None, false).unwrap();
+    assert_eq!(drv.connection().stream_priority(0), H3Priority { urgency: 1, incremental: true });
+}
+
+#[test]
+fn stream_registry_slow_displaced_and_method_table_lru_and_out_stream_bounded_id_set() {
+    let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_max_concurrent_streams(128)));
+    let mut tr = MockTransport::default();
+    let req_wire = mk_hdrs(&[(b":method", b"HEAD"), (b":scheme", b"https"), (b":authority", b"lru.example"), (b":path", b"/check")]);
+    let resp: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-length", b"1024")];
+
+    for i in 0..220u64 {
+        let sid = i * 4;
+        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: sid, data: &req_wire, fin: true }, |_, _| {}).unwrap();
+        drv.send_response(&mut tr, sid, resp, None, true).unwrap();
+        assert_eq!(drv.send_response(&mut tr, sid, resp, None, true), Err(H3Error::FrameUnexpected));
+    }
+    assert_eq!(drv.connection().active_stream_count(), 0);
+}
+
+#[test]
+fn out_stream_table_server_wt_bidi_no_collision_after_client_finish() {
+    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(4);
+    let mut drv = H3TransportDriver::new(H3Connection::new_established(cfg));
+    let mut tr = MockTransport::default();
+
+    // Establish WebTransport session on client stream 12.
+    let wt_req = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")]);
+    drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 12, data: &wt_req, fin: false }, |_, _| {}).unwrap();
+    drv.send_response(&mut tr, 12, &[(b":status", b"200")], None, false).unwrap();
+
+    // Finish client bidi streams 0, 4, 8 (4*k).
+    let get_req = mk_hdrs(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/")]);
+    for k in 0..3u64 {
+        let csid = k * 4;
+        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: csid, data: &get_req, fin: true }, |_, _| {}).unwrap();
+        drv.send_response(&mut tr, csid, &[(b":status", b"200")], Some(b"ok"), true).unwrap();
+    }
+
+    // Open server-initiated WebTransport bidi streams 1, 5, 9 (4*k + 1) -> must NOT collide with finished 4*k!
+    for k in 0..3u64 {
+        let ssid = k * 4 + 1;
+        drv.open_webtransport_bidi_stream(&mut tr, ssid, 12).unwrap();
+        drv.send_webtransport_bidi_data(&mut tr, ssid, b"wt-srv", true).unwrap();
+    }
+
+    // Resetting server WT stream 1 must NOT evict finished client stream 0 from OutStreamTable.
+    drv.reset_stream(&mut tr, 1, H3ErrorCode::RequestCancelled).unwrap();
+    assert_eq!(drv.send_response(&mut tr, 0, &[(b":status", b"200")], None, true), Err(H3Error::FrameUnexpected));
+}
+
+#[test]
+fn driver_goaway_modes_and_local_stream_getters() {
+    let mut sdrv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
+    let mut cdrv = H3TransportDriver::new(H3Connection::new_client_established(H3Config::new()));
+    let (mut str_tr, mut ctr) = (MockTransport::default(), MockTransport::default());
+
+    assert_eq!((sdrv.local_control_stream_id(), sdrv.local_qpack_encoder_stream_id(), sdrv.local_qpack_decoder_stream_id()), (None, None, None));
+    sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
+    sdrv.set_local_qpack_encoder_stream(7);
+    sdrv.set_local_qpack_decoder_stream(11);
+    assert_eq!((sdrv.local_control_stream_id(), sdrv.local_qpack_encoder_stream_id(), sdrv.local_qpack_decoder_stream_id()), (Some(3), Some(7), Some(11)));
+
+    // send_graceful_goaway_initial + send_graceful_goaway_final
+    let req = mk_hdrs(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"goaway.example"), (b":path", b"/")]);
+    sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req, fin: true }, |_, _| {}).unwrap();
+    sdrv.send_graceful_goaway_initial(&mut str_tr).unwrap();
+    sdrv.send_graceful_goaway_final(&mut str_tr).unwrap();
+
+    let ctrl_wire = uni_bytes(&str_tr.uni, 3);
+    let mut goaway_ids = Vec::new();
+    cdrv.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 3, data: &ctrl_wire, fin: false }, |ev, _| {
+        if let H3Event::GoAway { id } = ev {
+            goaway_ids.push(id);
+        }
+    })
+    .unwrap();
+    assert_eq!(goaway_ids, vec![MAX_CLIENT_BIDI_STREAM_ID, 4]);
+
+    // send_headers_with_modes + send_trailers_with_modes roundtrip
+    let hdr_modes: &[(&[u8], &[u8], IndexingMode)] = &[(b":status", b"200", IndexingMode::Indexed), (b"x-secret", b"v", IndexingMode::NeverIndexed)];
+    let trl_modes: &[(&[u8], &[u8], IndexingMode)] = &[(b"x-trl", b"done", IndexingMode::WithoutIndexing)];
+    sdrv.send_headers_with_modes(&mut str_tr, 0, hdr_modes, false).unwrap();
+    sdrv.send_trailers_with_modes(&mut str_tr, 0, trl_modes).unwrap();
+    let (resp_wire, resp_fin) = bidi_stream(&str_tr.bidi, 0);
+    assert!(resp_fin);
+    let (mut saw_resp, mut saw_trl) = (false, false);
+    cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 0, data: &resp_wire, fin: resp_fin }, |ev, _| match ev {
+        H3Event::Response { stream_id: 0, head, .. } if head.status == 200 => saw_resp = true,
+        H3Event::Trailers { stream_id: 0 } => saw_trl = true,
+        _ => {}
+    })
+    .unwrap();
+    assert!(saw_resp && saw_trl);
 }
