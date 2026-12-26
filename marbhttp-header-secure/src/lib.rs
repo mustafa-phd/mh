@@ -74,7 +74,10 @@ pub use sink::BoundedVecSink;
 pub use sink::{ByteSink, SinkOverflow, SliceSink};
 pub use typed::{TypedHeader, TypedHeaderName, TypedInsertError};
 pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
-pub use validate::{is_forbidden_trailer_name, validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, FramingState};
+pub use validate::{
+    is_forbidden_trailer_known, is_forbidden_trailer_name, validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers,
+    FramingState,
+};
 #[doc(hidden)]
 pub use validate::{matches_obfuscated_header, OBF_CONN, OBF_FRAMING, OBF_TRAILER};
 

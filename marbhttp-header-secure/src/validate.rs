@@ -388,6 +388,25 @@ compact_items! {
     #[cold] #[inline(never)] fn is_forbidden_trailer_match(name: &[u8]) -> bool {
         let mut h = 0u8; for &b in name { if b != b'-' { h = (h ^ b.to_ascii_lowercase()).wrapping_mul(131); } }
         let idx = OBF_IDX[h as usize] as usize; idx < FORBIDDEN_COUNT && FORBIDDEN_TRAILERS.entry(idx).0.eq_ignore_ascii_case(name) }
+    #[inline(always)] const fn bytes_eq_const(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() { return false; }
+        let mut i = 0; while i < a.len() { if a[i] != b[i] { return false; } i += 1; } true }
+    const FORBIDDEN_TRAILER_KNOWN_MASK: u128 = {
+        assert!(crate::KnownHeader::COUNT <= 128);
+        let (mut mask, mut i) = (0u128, 0usize);
+        while i < crate::KnownHeader::COUNT {
+            let (name, mut j) = (crate::KnownHeader::ALL[i].as_bytes(), 0usize);
+            while j < FORBIDDEN_COUNT {
+                if bytes_eq_const(name, FORBIDDEN_TRAILERS_DATA[j].0) { mask |= 1u128 << i; break; }
+                j += 1;
+            }
+            i += 1;
+        }
+        mask
+    };
+    /// Returns `true` if `header` is one of the RFC 9110 §6.5.1 forbidden HTTP trailer field names in O(1) via a compile-time bitmask.
+    #[inline(always)] pub const fn is_forbidden_trailer_known(header: crate::KnownHeader) -> bool {
+        ((FORBIDDEN_TRAILER_KNOWN_MASK >> (header as u8)) & 1) != 0 }
     /// Returns `true` if `name` (ASCII case-insensitively) is one of the 41 RFC 9110 §6.5.1 forbidden HTTP trailer field names, using an O(1) first/last/length bitmask prefilter.
     #[inline(always)] pub fn is_forbidden_trailer_name(name: &[u8]) -> bool {
         let len = name.len();

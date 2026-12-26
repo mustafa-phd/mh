@@ -842,12 +842,9 @@ impl StreamQueues {
     }
     #[inline(always)]
     fn ensure_inner(&mut self, table: &mut StreamTable) -> &mut [UrgencyBuckets<u32>; 2] {
-        if self.inner.is_none() {
-            return self.materialize_inner(table);
-        }
-        match self.inner.as_deref_mut() {
-            Some(inner) => inner,
-            None => unreachable!(),
+        match self.inner {
+            Some(ref mut inner) => inner,
+            None => self.materialize_inner(table),
         }
     }
     #[inline(always)]

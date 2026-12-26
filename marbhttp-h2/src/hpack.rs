@@ -6,9 +6,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub use marbhttp_header_secure::binary_http::IndexingMode;
 use marbhttp_header_secure::{
     binary_http::{
-        copy_short_inline, copy_short_padded, encode_string_prefixed, eq_bytes_swar, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_sensitive_header, is_valid_strict_header_name,
-        is_valid_strict_header_value, is_valid_strict_pchar, BinaryRequestHead, DynamicArena, FieldBlock, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS,
-        FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
+        copy_padded_32, copy_short_inline, copy_short_padded, encode_string_prefixed, eq_bytes_swar, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_sensitive_header, is_valid_strict_header_name,
+        is_valid_strict_header_value, is_valid_strict_pchar, pack_prov, read_u32_ne, read_u64_ne, BinaryRequestHead, DynamicArena, FieldBlock, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD,
+        FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
     },
     host_valid,
     huffman::{huffman_decode_into_slice_checked, HuffmanError, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE},
@@ -124,22 +124,6 @@ const RK_OTHER: u8 = 6;
 const SENSITIVE_STATIC_MASK: u64 = (1u64 << 23) | (1u64 << 32) | (1u64 << 49) | (1u64 << 55);
 const VOLATILE_STATIC_MASK: u64 = (1u64 << 21) | (1u64 << 33) | (1u64 << 34) | (1u64 << 36) | (1u64 << 40) | (1u64 << 41) | (1u64 << 44) | (1u64 << 46) | (1u64 << 53);
 #[inline(always)]
-fn read_u32_ne(s: &[u8]) -> u32 {
-    if let Some(&b) = s.first_chunk::<4>() {
-        u32::from_ne_bytes(b)
-    } else {
-        0
-    }
-}
-#[inline(always)]
-fn read_u64_ne(s: &[u8]) -> u64 {
-    if let Some(&b) = s.first_chunk::<8>() {
-        u64::from_ne_bytes(b)
-    } else {
-        0
-    }
-}
-#[inline(always)]
 fn push_wire_fast(wire: &[u8; ENC_SEC_WIRE_MAX], wlen: usize, out: &mut Vec<u8>) {
     let (start, avail) = (out.len(), out.capacity() - out.len());
     if wlen <= 16 && avail >= 16 {
@@ -166,14 +150,6 @@ fn quick_wire_sig(block: &[u8], dyn_gen: u64) -> u64 {
     };
     let h = (w0 ^ w1.rotate_left(17) ^ (wm << 23) ^ ((len as u64) << 48) ^ dyn_gen).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^ (h >> 32)
-}
-#[inline(always)]
-fn copy_padded_32(dst: &mut [u8], src: &[u8], len: usize) {
-    let mut i = 0usize;
-    while i < len {
-        dst[i..i + 32].copy_from_slice(&src[i..i + 32]);
-        i += 32;
-    }
 }
 #[inline(always)]
 fn copy_hdrs_fast(dst: &mut [SpanHeader; 24], src: &[SpanHeader; 16], len: usize) {
@@ -463,10 +439,6 @@ fn record_priority_span(prio_val: &mut Span, val_span: Span) {
     if prio_val.off == u32::MAX {
         *prio_val = val_span;
     }
-}
-#[inline(always)]
-const fn pack_prov(flags: u8) -> u64 {
-    ((flags & 0x0F) as u64).wrapping_mul(0x0000_2000_4000_8001) & 0x0001_0001_0001_0001
 }
 #[inline(always)]
 fn classify_lit_name(nb: &[u8], clean_n: bool) -> (u8, u8, bool) {
@@ -1056,12 +1028,9 @@ impl HpackDecoder {
     }
     #[inline(always)]
     fn get_or_alloc_cache(slot: &mut Option<Box<DecCache>>) -> &mut DecCache {
-        if slot.is_none() {
-            return Self::alloc_cache(slot);
-        }
-        match slot.as_deref_mut() {
+        match slot {
             Some(c) => c,
-            None => unreachable!(),
+            None => Self::alloc_cache(slot),
         }
     }
     #[cold]
@@ -1516,7 +1485,7 @@ impl HpackDecoder {
                 self.decode_indexed_nonzero(index, &mut list_size, max_list, scratch)?;
                 continue;
             }
-            let Some((index, next_pos, mode)) = decode_lit_prefix(block, pos)? else { unreachable!() };
+            let Some((index, next_pos, mode)) = decode_lit_prefix(block, pos)? else { return Err(H2Error::InvalidDynamicTableSizeUpdate) };
             pos = next_pos;
             let rem_budget = max_list.saturating_sub(list_size);
             ensure!(rem_budget >= HPACK_ENTRY_OVERHEAD, H2Error::HeaderListTooLarge);

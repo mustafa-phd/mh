@@ -2,7 +2,7 @@
 
 use crate::{
     _swar, bail_if, compact_items, doc_enum, ensure, impl_error_display, is_ctl_byte, read_le_u64, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, swar_bad_alnum8, swar_bad_vchar8,
-    unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, Utf8ByteStepper, HEX_LUT, TE_TOKEN_CHARS,
+    unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS,
 };
 
 compact_items! {
@@ -70,34 +70,43 @@ compact_items! {
             let is_utf8 = self.charset.eq_ignore_ascii_case(b"utf-8");
             if out.is_unbounded() { out.reserve(self.value.len()); }
             write_atomic(out, |o| {
-                let (val, mut i, mut utf8) = (self.value, 0usize, Utf8ByteStepper::new());
+                let (val, mut i, mut pct, mut pn) = (self.value, 0usize, [0u8; 64], 0usize);
                 while i < val.len() {
-                    if !is_utf8 || utf8.is_complete() {
+                    if pn == 0 {
                         let start = i;
                         while i + 8 <= val.len() { let w = read_le_u64(val, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'%'); if m != 0 { i += (m.trailing_zeros() >> 3) as usize; break; } i += 8; }
                         while i < val.len() && (0x20..=0x7e).contains(&val[i]) && val[i] != b'%' { i += 1; }
                         if i > start { o.try_extend_from_slice(&val[start..i])?; }
                         if i == val.len() { break; }
                     }
-                    let (mut pct, mut pn) = ([0u8; 32], 0usize);
-                    while i < val.len() {
+                    while i < val.len() && pn < pct.len() {
                         let b = if val[i] == b'%' {
                             ensure!(i + 2 < val.len(), DispositionError::InvalidPercentEncoding);
                             let (hi, lo) = (HEX_LUT[val[i + 1] as usize], HEX_LUT[val[i + 2] as usize]);
                             ensure!(hi != 0xFF && lo != 0xFF, DispositionError::InvalidPercentEncoding);
                             i += 3; (hi << 4) | lo
                         } else {
-                            if (!is_utf8 || utf8.is_complete()) && (0x20..=0x7e).contains(&val[i]) { break; }
-                            let c = val[i]; i += 1; c
+                            let c = val[i];
+                            if !is_utf8 && (0x20..=0x7e).contains(&c) { break; }
+                            i += 1; c
                         };
                         bail_if!(is_ctl_byte(b), DispositionError::ControlChar);
-                        if is_utf8 { ensure!(utf8.push(b), DispositionError::InvalidUtf8); }
                         pct[pn] = b; pn += 1;
-                        if pn == 32 { o.try_extend_from_slice(&pct)?; pn = 0; }
                     }
-                    if pn > 0 { o.try_extend_from_slice(&pct[..pn])?; }
+                    if is_utf8 {
+                        match core::str::from_utf8(&pct[..pn]) {
+                            Ok(_) => { o.try_extend_from_slice(&pct[..pn])?; pn = 0; }
+                            Err(e) => {
+                                ensure!(e.error_len().is_none() && i < val.len(), DispositionError::InvalidUtf8);
+                                let valid = e.valid_up_to();
+                                if valid > 0 { o.try_extend_from_slice(&pct[..valid])?; }
+                                pct.copy_within(valid..pn, 0);
+                                pn -= valid;
+                            }
+                        }
+                    } else if pn > 0 { o.try_extend_from_slice(&pct[..pn])?; pn = 0; }
                 }
-                ensure!(!is_utf8 || utf8.is_complete(), DispositionError::InvalidUtf8); Ok(()) }) } }
+                Ok(()) }) } }
     #[doc = "Parsed RFC 6266 `Content-Disposition` header value."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct ContentDisposition<'a> { #[doc = "Disposition type (`inline`, `attachment`, `form-data`, or custom token)."] pub kind: DispositionType<'a>, #[doc = "Optional `name` parameter value (raw slice; may contain `\\` escapes when `name_quoted` is `true`)."] pub name: Option<&'a [u8]>, #[doc = "Whether `name` was encoded as an HTTP quoted-string."] pub name_quoted: bool, #[doc = "Optional `filename` parameter value (raw slice; may contain `\\` escapes when `filename_quoted` is `true`)."] pub filename: Option<&'a [u8]>, #[doc = "Whether `filename` was encoded as an HTTP quoted-string."] pub filename_quoted: bool, #[doc = "Optional RFC 8187 `filename*` extended parameter."] pub filename_ext: Option<ExtValue<'a>> }
     type ParsedDispositionInner<'a> = (&'a [u8], Option<&'a [u8]>, bool, Option<&'a [u8]>, bool, Option<(&'a [u8], ExtValue<'a>)>);

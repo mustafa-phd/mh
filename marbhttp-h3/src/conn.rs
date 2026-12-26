@@ -409,8 +409,19 @@ compact_items! {
         }
         #[inline] fn cleanup_stream_on_err(&mut self, sid: u64) { if self.streams.has_blocked(sid) { self.reset_request_stream(sid); } else { self.remove_stream(sid); self.streams.clear_request_method(sid); } }
         #[cold] #[inline(never)] fn check_outbound_headers_slow<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(&self, stream_id: u64, (is_trailers, is_client_req, allow_ext_connect, allow_wt_connect, track_prio): (bool, bool, bool, bool, bool), headers: I) -> Result<OutboundChecked<'a>, H3Error> {
-            let cfg = &self.config.header_security;
-            if is_trailers { validate_outbound_trailers(headers, cfg).map_err(map_bin_err)?; return Ok(OutboundChecked { method: None, expected_body: None, is_info: false, is_2xx: false, is_get_or_head: false, protocol: None, has_capsule_hdr: false, merged_prio: None }); }
+            let (cfg, peer_max, mut total_size) = (&self.config.header_security, self.peer_settings.max_field_section_size, 0u64);
+            let mut size_exceeded = false;
+            let mut headers = headers.inspect(|&(k, v)| {
+                total_size = total_size.saturating_add((k.len() as u64).saturating_add(v.len() as u64).saturating_add(32));
+                if peer_max.is_some_and(|limit| total_size > limit) { size_exceeded = true; }
+            });
+            if is_trailers {
+                let res = validate_outbound_trailers(&mut headers, cfg).map_err(map_bin_err);
+                for _ in headers {}
+                bail_if!(size_exceeded, H3Error::FieldSectionTooLarge);
+                res?;
+                return Ok(OutboundChecked { method: None, expected_body: None, is_info: false, is_2xx: false, is_get_or_head: false, protocol: None, has_capsule_hdr: false, merged_prio: None });
+            }
             if is_client_req {
                 let mut iter = headers.peekable();
                 let (mut method, mut scheme, mut authority, mut path, mut protocol, mut has_host, mut has_capsule_hdr) = (None, None, None, None, None, false, false);
@@ -420,79 +431,59 @@ compact_items! {
                         b":method" if method.is_none() => method = Some(v), b":scheme" if scheme.is_none() => scheme = Some(v),
                         b":authority" if authority.is_none() => authority = Some(v), b":path" if path.is_none() => path = Some(v),
                         b":protocol" if (allow_ext_connect || allow_wt_connect) && protocol.is_none() => protocol = Some(v),
-                        _ => return Err(H3Error::InvalidPseudoHeader),
+                        _ => { for _ in iter {} bail_if!(size_exceeded, H3Error::FieldSectionTooLarge); return Err(H3Error::InvalidPseudoHeader); }
                     }
                 }
-                let method = method.ok_or(H3Error::InvalidPseudoHeader)?;
-                let cl = if let Some(proto) = protocol {
-                    bail_if!(proto.len() > cfg.max_value || 7 > cfg.max_value || cfg.max_headers < 5, H3Error::HeaderSecurity(SecureError::TooLarge));
-                    bail_if!(method != b"CONNECT" || authority.is_none() || proto.is_empty() || !proto.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) || (!allow_ext_connect && proto != b"webtransport"), H3Error::InvalidPseudoHeader);
-                    let ext_cfg = cfg.with_max_headers(cfg.max_headers - 1);
-                    let cl = validate_outbound_request(b"GET", scheme, authority, path, iter.inspect(|&(k, v)| if k == b"capsule-protocol" && crate::qpack::is_capsule_protocol_true(v) { has_capsule_hdr = true; }), &ext_cfg).map_err(map_bin_err)?;
-                    bail_if!(cl.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody)); cl
-                } else {
-                    let cl = validate_outbound_request(method, scheme, authority, path, iter.inspect(|&(k, v)| { if k == b"host" { has_host = true; } else if k == b"capsule-protocol" && crate::qpack::is_capsule_protocol_true(v) { has_capsule_hdr = true; } }), cfg).map_err(map_bin_err)?;
-                    if cfg.require_authority_or_host && method != b"CONNECT" && authority.is_none() && !has_host && let Some(s) = scheme && (s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https")) && !(method == b"OPTIONS" && path == Some(b"*".as_slice())) {
-                        return Err(H3Error::HeaderSecurity(SecureError::MissingHost));
+                let Some(method) = method else { for _ in iter {} bail_if!(size_exceeded, H3Error::FieldSectionTooLarge); return Err(H3Error::InvalidPseudoHeader); };
+                let cl_res = if let Some(proto) = protocol {
+                    if proto.len() > cfg.max_value || 7 > cfg.max_value || cfg.max_headers < 5 { Err(H3Error::HeaderSecurity(SecureError::TooLarge)) }
+                    else if method != b"CONNECT" || authority.is_none() || proto.is_empty() || !proto.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) || (!allow_ext_connect && proto != b"webtransport") { Err(H3Error::InvalidPseudoHeader) }
+                    else {
+                        let ext_cfg = cfg.with_max_headers(cfg.max_headers - 1);
+                        validate_outbound_request(b"GET", scheme, authority, path, (&mut iter).inspect(|&(k, v)| if k == b"capsule-protocol" && crate::qpack::is_capsule_protocol_true(v) { has_capsule_hdr = true; }), &ext_cfg)
+                            .map_err(map_bin_err)
+                            .and_then(|cl| if cl.is_some() { Err(H3Error::HeaderSecurity(SecureError::UnexpectedBody)) } else { Ok(cl) })
                     }
-                    cl
+                } else {
+                    validate_outbound_request(method, scheme, authority, path, (&mut iter).inspect(|&(k, v)| { if k == b"host" { has_host = true; } else if k == b"capsule-protocol" && crate::qpack::is_capsule_protocol_true(v) { has_capsule_hdr = true; } }), cfg)
+                        .map_err(map_bin_err)
+                        .and_then(|cl| {
+                            if cfg.require_authority_or_host && method != b"CONNECT" && authority.is_none() && !has_host && let Some(s) = scheme && (s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https")) && !(method == b"OPTIONS" && path == Some(b"*".as_slice())) {
+                                return Err(H3Error::HeaderSecurity(SecureError::MissingHost));
+                            }
+                            Ok(cl)
+                        })
                 };
+                for _ in iter {}
+                bail_if!(size_exceeded, H3Error::FieldSectionTooLarge);
+                let cl = cl_res?;
                 let (m, is_get_or_head) = match method { b"GET" => (RequestMethod::Other, true), b"HEAD" => (RequestMethod::Head, true), b"CONNECT" => (RequestMethod::Connect, false), _ => (RequestMethod::Other, false) };
                 Ok(OutboundChecked { method: Some(m), expected_body: cl, is_info: false, is_2xx: false, is_get_or_head, protocol, has_capsule_hdr, merged_prio: None })
             } else {
-                let mut iter = headers;
-                let Some((n0, v0)) = iter.next() else { return Err(H3Error::InvalidPseudoHeader); };
-                bail_if!(n0 != b":status", H3Error::InvalidPseudoHeader);
+                let Some((n0, v0)) = headers.next() else { bail_if!(size_exceeded, H3Error::FieldSectionTooLarge); return Err(H3Error::InvalidPseudoHeader); };
+                if n0 != b":status" { for _ in headers {} bail_if!(size_exceeded, H3Error::FieldSectionTooLarge); return Err(H3Error::InvalidPseudoHeader); }
                 let status = match parse_status(v0) {
                     Some(c) if 3 <= cfg.max_value => c,
-                    _ => { validate_outbound_trailers(core::iter::once((b"x".as_slice(), v0)), cfg).map_err(map_bin_err)?; return Err(H3Error::InvalidPseudoHeader); }
+                    _ => { for _ in headers {} bail_if!(size_exceeded, H3Error::FieldSectionTooLarge); validate_outbound_trailers(core::iter::once((b"x".as_slice(), v0)), cfg).map_err(map_bin_err)?; return Err(H3Error::InvalidPseudoHeader); }
                 };
                 let (mut prio, mut prio_updated) = (None::<H3Priority>, false);
                 let base_prio = if track_prio { self.streams.stream_priority(stream_id) } else { H3Priority::DEFAULT };
-                let cl = validate_outbound_response(status, iter.inspect(|&(k, v)| {
+                let cl_res = validate_outbound_response(status, (&mut headers).inspect(|&(k, v)| {
                     if track_prio && k == b"priority" {
                         let p = prio.get_or_insert(base_prio);
-                        if Self::merge_response_priority(p, v) { prio_updated = true; }
+                        if p.merge(v).is_some() { prio_updated = true; }
                     }
-                }), cfg).map_err(map_bin_err)?;
+                }), cfg).map_err(map_bin_err);
+                for _ in headers {}
+                bail_if!(size_exceeded, H3Error::FieldSectionTooLarge);
+                let cl = cl_res?;
                 let req_m = self.streams.request_method(stream_id);
                 bail_if!(req_m == RequestMethod::Connect && (200..300).contains(&status) && cl.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
                 Ok(OutboundChecked { method: None, expected_body: expected_response_body_len(status, cl, req_m), is_info: (100..200).contains(&status), is_2xx: (200..300).contains(&status), is_get_or_head: false, protocol: None, has_capsule_hdr: false, merged_prio: if prio_updated { prio } else { None } })
             }
         }
-        #[inline] fn merge_response_priority(base: &mut H3Priority, input: &[u8]) -> bool {
-            if matches!(input, [] | [b'i'] | [b'u', b'=', b'0'..=b'7'] | [b'u', b'=', b'0'..=b'7', b',', b' ', b'i'] | [b'u', b'=', b'0'..=b'7', b',', b'i'] | [b'i', b',', b' ', b'u', b'=', b'0'..=b'7'] | [b'i', b',', b'u', b'=', b'0'..=b'7'] | [b'i', b'=', b'?', b'0' | b'1'] | [b'u', b'=', b'0'..=b'7', b',', b' ', b'i', b'=', b'?', b'0' | b'1']) {
-                return base.merge(input).is_some();
-            }
-            Self::merge_response_priority_slow(base, input)
-        }
-        #[cold] #[inline(never)] fn merge_response_priority_slow(base: &mut H3Priority, input: &[u8]) -> bool {
-            let mut next = *base;
-            for entry in marbhttp_header_secure::sfv::parse_dict(input) {
-                let Ok((key, member)) = entry else { return false; };
-                if let marbhttp_header_secure::sfv::ListMember::Item(marbhttp_header_secure::sfv::Item { bare, .. }) = member {
-                    match (key, bare) {
-                        (b"u", marbhttp_header_secure::sfv::BareItem::Integer(n)) if (0..=7).contains(&n) => next.urgency = n as u8,
-                        (b"i", marbhttp_header_secure::sfv::BareItem::Boolean(b)) => next.incremental = b,
-                        _ => {}
-                    }
-                }
-            }
-            *base = next;
-            true
-        }
         #[inline] fn make_outbound_val<'a, 'c>(cfg: &'c SecureConfig, peer_max: Option<u64>, req_m: RequestMethod, base_prio: H3Priority, hdr_len: usize, (is_trailers, is_client_req, track_prio): (bool, bool, bool), (body_len, fin, check_body): (usize, bool, bool)) -> OutboundVal<'a, 'c> {
             OutboundVal { hdr_len, is_trailers, is_client_req, track_prio, body_len, fin, check_body, peer_max, cfg, req_m, base_prio, total_size: 0, count: 0, max_name: 0, max_val: 0, path_len: 0, cl: None, in_reg: is_trailers, status: None, method: None, is_get_or_head: false, scheme: false, auth: None, host: None, has_path: false, has_priority: false, prio: None, prio_updated: false, ok: true }
-        }
-        #[inline] fn check_peer_field_section_size<'a>(&self, headers: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Result<(), H3Error> {
-            if let Some(limit) = self.peer_settings.max_field_section_size {
-                let mut total = 0u64;
-                for (k, v) in headers {
-                    total = total.saturating_add((k.len() as u64).saturating_add(v.len() as u64).saturating_add(32));
-                    bail_if!(total > limit, H3Error::FieldSectionTooLarge);
-                }
-            }
-            Ok(())
         }
         #[inline] fn finish_outbound_headers(&mut self, stream_id: u64, checked: OutboundChecked<'_>, (is_trailers, body_len, fin): (bool, usize, bool), encode: impl FnOnce(&mut QpackEncoder, &mut Vec<u8>) -> Result<usize, H3Error>) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
             if !is_trailers { if checked.is_info { bail_if!(fin || body_len > 0, H3Error::FrameUnexpected); } else if let Some(exp) = checked.expected_body { let b = body_len as u64; bail_if!(b > exp || (fin && b != exp), H3Error::ContentLengthMismatch); } }
@@ -503,7 +494,6 @@ compact_items! {
             Ok((written, checked.expected_body, checked.is_info, checked.merged_prio))
         }
         #[cold] #[inline(never)] fn encode_headers_fallback_cold<S: ByteSink + ?Sized>(&mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (is_trailers, is_client_req, body_len, fin, track_prio): (bool, bool, usize, bool, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
-            self.check_peer_field_section_size(headers.iter().copied())?;
             let checked = self.check_outbound_headers_slow(stream_id, (is_trailers, is_client_req, self.peer_settings.enable_connect_protocol, self.peer_enable_webtransport(), track_prio), headers.iter().copied())?;
             self.finish_outbound_headers(stream_id, checked, (is_trailers, body_len, fin), |enc, buf| enc.encode_framed_headers(stream_id, headers, buf, out, encoder_stream_out))
         }
@@ -537,7 +527,6 @@ compact_items! {
                 if val.step(k, v, false, false)? == OutboundStep::AbortFastPath { break; }
             }
             if val.ok && let Some((_, checked)) = val.finish()? { return Ok(checked); }
-            self.check_peer_field_section_size(headers.clone())?;
             self.check_outbound_headers_slow(stream_id, (is_trailers, is_client_req, allow_ext_connect, allow_wt_connect, track_prio), headers)
         }
         #[doc = "Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`]."] pub fn encode_local_control_stream<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H3Error> {
@@ -855,7 +844,7 @@ compact_items! {
                 self.has_priority = true;
                 if self.track_prio {
                     let p = self.prio.get_or_insert(self.base_prio);
-                    if H3Connection::merge_response_priority(p, v) { self.prio_updated = true; }
+                    if p.merge(v).is_some() { self.prio_updated = true; }
                 }
                 return Ok(OutboundStep::Continue(0));
             }

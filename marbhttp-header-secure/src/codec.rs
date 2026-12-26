@@ -168,4 +168,21 @@ compact_items! {
             dst[dst_off..dst_off + 32].copy_from_slice(&src[src_off..src_off + 32]);
             dst[dst_off + len - 32..dst_off + len].copy_from_slice(&src[src_off + len - 32..src_off + len]);
         } else { copy_long_cold(&mut dst[dst_off..dst_off + len], &src[src_off..src_off + len]); } }
+    #[doc = "Reads a native-endian `u32` from the start of `s`, returning `0` if `s.len() < 4`."] #[doc(hidden)] #[inline(always)] pub fn read_u32_ne(s: &[u8]) -> u32 {
+        s.first_chunk::<4>().map_or(0, |&b| u32::from_ne_bytes(b)) }
+    #[doc = "Reads a native-endian `u64` from the start of `s`, returning `0` if `s.len() < 8`."] #[doc(hidden)] #[inline(always)] pub fn read_u64_ne(s: &[u8]) -> u64 {
+        s.first_chunk::<8>().map_or(0, |&b| u64::from_ne_bytes(b)) }
+    #[doc = "Fast non-cryptographic 64-bit wire signature for HPACK/QPACK section cache admission."] #[doc(hidden)] #[inline(always)] pub fn wire_sig64(b: &[u8]) -> u64 {
+        let len = b.len();
+        let (w0, w1, wm) = if len >= 8 { (read_u64_ne(b), read_u64_ne(&b[len - 8..]), read_u32_ne(&b[len >> 1..]) as u64) }
+            else if len >= 4 { (read_u32_ne(b) as u64, read_u32_ne(&b[len - 4..]) as u64, b[len >> 1] as u64) }
+            else if len > 0 { (b[0] as u64, b[len - 1] as u64, b[len >> 1] as u64) } else { (0, 0, 0) };
+        let h = (w0 ^ w1.rotate_left(17) ^ (wm << 23) ^ ((len as u64) << 48)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h ^ (h >> 32)) | 1 }
+    #[doc = "Copies `len` bytes from `src` into `dst` in 32-byte padded strides."] #[doc(hidden)] #[inline(always)] pub fn copy_padded_32(dst: &mut [u8], src: &[u8], len: usize) {
+        let mut i = 0usize; while i < len { dst[i..i + 32].copy_from_slice(&src[i..i + 32]); i += 32; } }
+    #[doc = "Expands a 4-bit header provenance mask into 4 16-bit lane bits at bit 0 of each lane."] #[doc(hidden)] #[inline(always)] pub const fn pack_prov(flags: u8) -> u64 {
+        ((flags & 0x0F) as u64).wrapping_mul(0x0000_2000_4000_8001) & 0x0001_0001_0001_0001 }
+    #[doc = "Unpacks a 4x16-bit provenance word into [`crate::binary_http::ValidationProvenance`]."] #[doc(hidden)] #[inline(always)] pub const fn unpack_prov16(prov: u64) -> crate::binary_http::ValidationProvenance {
+        crate::binary_http::ValidationProvenance { valid_name: prov & 0xffff, valid_value: (prov >> 16) & 0xffff, non_forbidden: (prov >> 32) & 0xffff, valid_pchar: prov >> 48 } }
 }

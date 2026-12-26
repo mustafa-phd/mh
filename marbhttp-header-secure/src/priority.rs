@@ -473,23 +473,23 @@ compact_items! {
     impl ExtensiblePriority {
         #[doc = "Default RFC 9218 priority (`urgency = 3`, `incremental = false`)."] pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
         #[doc = "Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`."] #[inline(always)] pub const fn new(urgency: u8, incremental: bool) -> Self { Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental } }
-        #[cold] #[inline(never)] fn parse_into_slow(&mut self, input: &[u8]) -> Option<()> {
+        #[cold] #[inline(never)] fn parse_into_slow<const MERGE: bool>(&mut self, input: &[u8]) -> Option<()> {
             for entry in sfv::parse_dict(input) {
                 let (key, member) = entry.ok()?;
-                if key == b"u" { self.urgency = match member { sfv::ListMember::Item(sfv::Item { bare: sfv::BareItem::Integer(n), .. }) if (0..=7).contains(&n) => n as u8, _ => Self::DEFAULT.urgency }; }
-                else if key == b"i" { self.incremental = match member { sfv::ListMember::Item(sfv::Item { bare: sfv::BareItem::Boolean(b), .. }) => b, _ => Self::DEFAULT.incremental }; }
+                if key == b"u" { match member { sfv::ListMember::Item(sfv::Item { bare: sfv::BareItem::Integer(n), .. }) if (0..=7).contains(&n) => self.urgency = n as u8, _ if !MERGE => self.urgency = Self::DEFAULT.urgency, _ => {} } }
+                else if key == b"i" { match member { sfv::ListMember::Item(sfv::Item { bare: sfv::BareItem::Boolean(b), .. }) => self.incremental = b, _ if !MERGE => self.incremental = Self::DEFAULT.incremental, _ => {} } }
             } Some(()) }
-        #[inline(always)] fn parse_into(&mut self, input: &[u8]) -> Option<()> {
+        #[inline(always)] fn parse_into<const MERGE: bool>(&mut self, input: &[u8]) -> Option<()> {
             match input {
                 [] => Some(()), [b'i'] => { self.incremental = true; Some(()) } [b'u', b'=', d @ b'0'..=b'7'] => { self.urgency = d - b'0'; Some(()) }
                 [b'u', b'=', d @ b'0'..=b'7', b',', b' ', b'i'] | [b'u', b'=', d @ b'0'..=b'7', b',', b'i']
                 | [b'i', b',', b' ', b'u', b'=', d @ b'0'..=b'7'] | [b'i', b',', b'u', b'=', d @ b'0'..=b'7'] => { (self.urgency, self.incremental) = (d - b'0', true); Some(()) }
                 [b'i', b'=', b'?', b @ (b'0' | b'1')] => { self.incremental = *b == b'1'; Some(()) }
                 [b'u', b'=', d @ b'0'..=b'7', b',', b' ', b'i', b'=', b'?', b @ (b'0' | b'1')] => { (self.urgency, self.incremental) = (d - b'0', *b == b'1'); Some(()) }
-                _ => self.parse_into_slow(input), } }
-        #[doc = "Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload) in a single O(n) pass."] #[inline] pub fn parse(input: &[u8]) -> Option<Self> { let mut out = Self::DEFAULT; out.parse_into(input)?; Some(out) }
-        #[doc = "Merges an additional RFC 9218 `Priority` header or `PRIORITY_UPDATE` payload into `self` in place, returning `None` without modifying `self` if `input` is malformed."] #[inline] pub fn merge(&mut self, input: &[u8]) -> Option<()> { let mut next = *self; next.parse_into(input)?; *self = next; Some(()) }
-        #[doc = "Parses multiple `Priority` header field values in order per RFC 9110 §5.3 / RFC 9651 §4.2."] #[inline] pub fn parse_headers<'a, I: IntoIterator<Item = &'a [u8]>>(values: I) -> Option<Self> { let mut out = Self::DEFAULT; for v in values { out.parse_into(v)?; } Some(out) }
+                _ => self.parse_into_slow::<MERGE>(input), } }
+        #[doc = "Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload) in a single O(n) pass."] #[inline] pub fn parse(input: &[u8]) -> Option<Self> { let mut out = Self::DEFAULT; out.parse_into::<false>(input)?; Some(out) }
+        #[doc = "Merges an additional RFC 9218 `Priority` header or `PRIORITY_UPDATE` payload into `self` in place, returning `None` without modifying `self` if `input` is malformed."] #[inline] pub fn merge(&mut self, input: &[u8]) -> Option<()> { let mut next = *self; next.parse_into::<true>(input)?; *self = next; Some(()) }
+        #[doc = "Parses multiple `Priority` header field values in order per RFC 9110 §5.3 / RFC 9651 §4.2."] #[inline] pub fn parse_headers<'a, I: IntoIterator<Item = &'a [u8]>>(values: I) -> Option<Self> { let mut out = Self::DEFAULT; for v in values { out.parse_into::<false>(v)?; } Some(out) }
         #[doc = "Parses multiple `Priority` header field values in order, falling back to [`Self::DEFAULT`] if any value is malformed."] #[inline] pub fn parse_headers_or_default<'a, I: IntoIterator<Item = &'a [u8]>>(values: I) -> Self { Self::parse_headers(values).unwrap_or_default() }
         #[doc = "Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`."] #[inline] pub fn try_parse(input: &[u8]) -> Option<Self> { Self::parse(input) }
         #[doc = "Parses an RFC 9218 §4 priority value, falling back to [`Self::DEFAULT`] if `input` is malformed."] #[inline] pub fn parse_or_default(input: &[u8]) -> Self { Self::parse(input).unwrap_or_default() }
