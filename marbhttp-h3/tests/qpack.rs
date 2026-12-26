@@ -954,5 +954,55 @@ mod qpack_security {
         dec_sh.feed_encoder_stream(&es_sh).unwrap();
         assert_eq!(dec_sh.dynamic_table().capacity(), 0);
     }
+
+    #[test] fn qpack_literal_name_caches_and_inline_section_ack_fast_path() {
+        // 1. Literal-name cache hit/miss across Huffman & plain modes, preserving NeverIndexed (N=1) and capsule-protocol.
+        for use_huff in [true, false] {
+            let (mut enc, mut dec, mut sc) = (QpackEncoder::new(0, use_huff), QpackDecoder::new(0, 0), QpackScratch::new());
+            for i in 0..8u32 {
+                let v1 = format!("req-id-{i:04}");
+                let v2 = format!("trace-{i:04}-xyz");
+                let hdrs = [
+                    (b":method".as_slice(), b"GET".as_slice(), IndexingMode::default()),
+                    (b":scheme", b"https", IndexingMode::default()),
+                    (b":authority", b"cache.example", IndexingMode::default()),
+                    (b":path", b"/items", IndexingMode::default()),
+                    (b"x-request-id", v1.as_bytes(), IndexingMode::default()),
+                    (b"x-trace-token", v2.as_bytes(), IndexingMode::NeverIndexed),
+                    (b"capsule-protocol", b"?1", IndexingMode::default()),
+                ];
+                let mut wire = Vec::new();
+                enc.encode_field_section_with_modes(&hdrs, &mut wire, None);
+                // Verify NeverIndexed bit (0x10 on literal-with-literal-name 0x20..0x3f) is present for x-trace-token.
+                assert!(wire.iter().any(|&b| (b & 0xf0) == 0x30), "expected N=1 literal-name representation");
+                dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                let got: Vec<(&[u8], &[u8])> = sc.iter().collect();
+                assert_eq!(got.len(), hdrs.len());
+                assert_eq!(got[4], (b"x-request-id".as_slice(), v1.as_bytes()));
+                assert_eq!(got[5], (b"x-trace-token".as_slice(), v2.as_bytes()));
+                assert_eq!(got[6], (b"capsule-protocol".as_slice(), b"?1".as_slice()));
+            }
+        }
+
+        // 2. Inline single-stream section ref slot + 1-byte SectionAck fast path, then multi-stream spill.
+        let mut enc = QpackEncoder::new(4096, true);
+        enc.set_max_blocked_streams(16);
+        let (mut fs, mut es) = (Vec::new(), Vec::new());
+        // Single-stream inline path (stream 4 -> 1-byte SectionAck = 0x84).
+        enc.encode_field_section_for_stream(4, &[(b"x-inline-a", b"val-a")], &mut fs, Some(&mut es));
+        assert_eq!((enc.unacked_section_count(), enc.known_received_count()), (1, 0));
+        assert_eq!(enc.feed_decoder_stream(&[0x80 | 4]).unwrap(), 1);
+        assert_eq!((enc.unacked_section_count(), enc.known_received_count(), enc.potentially_blocked_stream_count()), (0, 1, 0));
+        // Multi-stream spill (streams 8 and 12 unacked simultaneously), then 1-byte SectionAck for both.
+        fs.clear();
+        enc.encode_field_section_for_stream(8, &[(b"x-inline-b", b"val-b")], &mut fs, Some(&mut es));
+        fs.clear();
+        enc.encode_field_section_for_stream(12, &[(b"x-inline-c", b"val-c")], &mut fs, Some(&mut es));
+        assert_eq!(enc.unacked_section_count(), 2);
+        assert_eq!(enc.feed_decoder_stream(&[0x80 | 8, 0x80 | 12]).unwrap(), 2);
+        assert_eq!((enc.unacked_section_count(), enc.known_received_count(), enc.potentially_blocked_stream_count()), (0, 3, 0));
+        // Spurious SectionAck on empty state must still fail with QpackDecoderStreamError.
+        assert_eq!(enc.feed_decoder_stream(&[0x80 | 4]), Err(H3Error::QpackDecoderStreamError));
+    }
     }
 }

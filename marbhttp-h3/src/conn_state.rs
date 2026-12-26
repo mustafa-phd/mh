@@ -102,6 +102,7 @@ compact_items! {
         pub(crate) cancelled_push_stream: Option<u64>,
         pub(crate) blocked_push_meta: IntMap<VecDeque<BlockedPushMeta>>,
         pub(crate) push_priorities: PriorityTable,
+        pub(crate) push_methods: MethodTable,
         pub(crate) wt_sessions: IntSet,
         pub(crate) wt_pending_client_sessions: IntSet,
         pub(crate) wt_pending_server_sessions: IntSet,
@@ -197,7 +198,7 @@ compact_items! {
         }
     }
     pub(crate) type PriorityTable = InactiveLruTable<H3Priority>;
-    type MethodTable = InactiveLruTable<RequestMethod>;
+    pub(crate) type MethodTable = InactiveLruTable<RequestMethod>;
 
     const FAST_STREAMS: usize = 32; const PROBE_LEN: usize = 4;
     const SLOW_STREAMS: u8 = 1; const SLOW_BLOCKED: u8 = 2; const SLOW_PRIOS: u8 = 4; const SLOW_DISPLACED: u8 = 8; const SLOW_METHODS: u8 = 16;
@@ -253,8 +254,8 @@ compact_items! {
         #[inline(always)] pub(crate) fn has_blocked(&self, id: u64) -> bool { (self.slow_flags & SLOW_BLOCKED) != 0 && self.blocked_meta.contains_key(id) }
         #[inline] pub(crate) fn blocked_queue(&self, id: u64) -> Option<&VecDeque<BlockedStreamMeta>> { self.blocked_meta.get(id).map(|b| &b.queue) }
         #[inline] pub(crate) fn request_method(&self, id: u64) -> RequestMethod { if (self.slow_flags & SLOW_METHODS) == 0 { RequestMethod::Other } else { self.request_methods.get_or(id, RequestMethod::Other) } }
-        #[inline] pub(crate) fn stream_priority(&self, id: u64) -> H3Priority { self.priorities.get_or(id, H3Priority::DEFAULT) }
-        #[inline] pub(crate) fn clear_priority(&mut self, id: u64) { self.priorities.remove(id); if self.priorities.is_empty() { self.slow_flags &= !SLOW_PRIOS; } }
+        #[inline] pub(crate) fn stream_priority(&self, id: u64) -> H3Priority { if (self.slow_flags & SLOW_PRIOS) == 0 { H3Priority::DEFAULT } else { self.priorities.get_or(id, H3Priority::DEFAULT) } }
+        #[inline] pub(crate) fn clear_priority(&mut self, id: u64) { if (self.slow_flags & SLOW_PRIOS) != 0 { self.priorities.remove(id); if self.priorities.is_empty() { self.slow_flags &= !SLOW_PRIOS; } } }
         #[inline] pub(crate) fn register_request_method(&mut self, id: u64, method: RequestMethod, cap: usize) {
             if method == RequestMethod::Other { return; }
             let is_active = self.has_active(id);
