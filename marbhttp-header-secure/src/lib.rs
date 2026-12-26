@@ -31,9 +31,6 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
-#[doc(hidden)]
-#[macro_export]
-macro_rules! compact_items { ($($i:item)*) => { $($i)* }; }
 
 #[cfg(feature = "alloc")]
 mod arena;
