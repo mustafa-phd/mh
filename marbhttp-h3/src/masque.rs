@@ -19,7 +19,8 @@ use crate::{
 use alloc::string::String;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use marbhttp_header_secure::{
-    _swar::{write_u64_slice, HEX_UPPER},
+    _swar::write_u64_slice,
+    uri::{percent_encode_cow, EncodeSet},
     ByteSink,
 };
 
@@ -148,6 +149,13 @@ pub struct IpAddressRangeIter<'a> {
 }
 
 #[inline]
+const fn ip_to_u128_bits(addr: IpAddr) -> (u128, u8) {
+    match addr {
+        IpAddr::V4(v4) => (u32::from_be_bytes(v4.octets()) as u128, 32),
+        IpAddr::V6(v6) => (u128::from_be_bytes(v6.octets()), 128),
+    }
+}
+#[inline]
 const fn has_nonzero_host_bits(ip: u128, bits: u8, prefix_len: u8) -> bool {
     if prefix_len >= bits {
         false
@@ -162,10 +170,7 @@ const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: boo
     if !allow_zero_prefix && prefix_len == 0 {
         return Err(H3Error::CapsuleError);
     }
-    let (ip, bits) = match addr {
-        IpAddr::V4(v4) => (u32::from_be_bytes(v4.octets()) as u128, 32u8),
-        IpAddr::V6(v6) => (u128::from_be_bytes(v6.octets()), 128u8),
-    };
+    let (ip, bits) = ip_to_u128_bits(addr);
     if prefix_len > bits || has_nonzero_host_bits(ip, bits, prefix_len) {
         Err(H3Error::CapsuleError)
     } else {
@@ -209,12 +214,17 @@ fn decode_route_entry(buf: &[u8]) -> Option<(IpAddressRange, &[u8])> {
     let (&ip_protocol, rest) = rest.split_first()?;
     Some((IpAddressRange { start, end, ip_protocol }, rest))
 }
+#[inline]
+fn next_addr_entry(buf: &mut &[u8]) -> Option<(u64, IpAddr, u8)> {
+    let (request_id, addr, prefix_len, rest) = decode_addr_entry(buf)?;
+    *buf = rest;
+    Some((request_id, addr, prefix_len))
+}
 impl Iterator for AssignedAddressIter<'_> {
     type Item = AssignedAddress;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (request_id, addr, prefix_len, rest) = decode_addr_entry(self.buf)?;
-        self.buf = rest;
+        let (request_id, addr, prefix_len) = next_addr_entry(&mut self.buf)?;
         Some(AssignedAddress { request_id, addr, prefix_len })
     }
 }
@@ -222,8 +232,7 @@ impl Iterator for RequestedAddressIter<'_> {
     type Item = RequestedAddress;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (request_id, addr, prefix_len, rest) = decode_addr_entry(self.buf)?;
-        self.buf = rest;
+        let (request_id, addr, prefix_len) = next_addr_entry(&mut self.buf)?;
         Some(RequestedAddress { request_id, addr, prefix_len })
     }
 }
@@ -237,14 +246,13 @@ impl Iterator for IpAddressRangeIter<'_> {
     }
 }
 #[inline]
-fn check_route_range(r: IpAddressRange) -> Result<(), H3Error> {
-    let (s, e) = match (r.start, r.end) {
-        (IpAddr::V4(sv), IpAddr::V4(ev)) => (u32::from_be_bytes(sv.octets()) as u128, u32::from_be_bytes(ev.octets()) as u128),
-        (IpAddr::V6(sv), IpAddr::V6(ev)) => (u128::from_be_bytes(sv.octets()), u128::from_be_bytes(ev.octets())),
-        _ => return Err(H3Error::CapsuleError),
-    };
-    bail_if!(s > e, H3Error::CapsuleError);
-    Ok(())
+const fn check_route_range(r: IpAddressRange) -> Result<(), H3Error> {
+    let ((s, sb), (e, eb)) = (ip_to_u128_bits(r.start), ip_to_u128_bits(r.end));
+    if sb != eb || s > e {
+        Err(H3Error::CapsuleError)
+    } else {
+        Ok(())
+    }
 }
 fn validate_entries(mut buf: &[u8], mut step: impl FnMut(&[u8]) -> Result<&[u8], H3Error>) -> Result<(), H3Error> {
     let mut count = 0usize;
@@ -306,21 +314,18 @@ fn encode_addr_capsule_iter<S: ByteSink + ?Sized, I: ExactSizeIterator<Item = (u
         encode_varint_into(capsule_type, out)?;
         encode_varint_into(payload_len, out)?;
         for (req_id, addr, prefix_len) in entries {
-            let mut entry = [0u8; 26];
-            let mut sink = marbhttp_header_secure::SliceSink::new(&mut entry);
-            encode_varint_into(req_id, &mut sink)?;
+            encode_varint_into(req_id, out)?;
             match addr {
                 IpAddr::V4(v4) => {
-                    sink.try_push(4)?;
-                    sink.try_extend_from_slice(&v4.octets())?;
+                    out.try_push(4)?;
+                    out.try_extend_from_slice(&v4.octets())?;
                 }
                 IpAddr::V6(v6) => {
-                    sink.try_push(6)?;
-                    sink.try_extend_from_slice(&v6.octets())?;
+                    out.try_push(6)?;
+                    out.try_extend_from_slice(&v6.octets())?;
                 }
             }
-            sink.try_push(prefix_len)?;
-            out.try_extend_from_slice(sink.as_slice())?;
+            out.try_push(prefix_len)?;
         }
         Ok(())
     })
@@ -347,20 +352,16 @@ pub fn encode_route_advertisement<S: ByteSink + ?Sized>(ranges: &[IpAddressRange
         for &r in ranges {
             match (r.start, r.end) {
                 (IpAddr::V4(sv), IpAddr::V4(ev)) => {
-                    let mut e = [0u8; 10];
-                    e[0] = 4;
-                    e[1..5].copy_from_slice(&sv.octets());
-                    e[5..9].copy_from_slice(&ev.octets());
-                    e[9] = r.ip_protocol;
-                    out.try_extend_from_slice(&e)?;
+                    out.try_push(4)?;
+                    out.try_extend_from_slice(&sv.octets())?;
+                    out.try_extend_from_slice(&ev.octets())?;
+                    out.try_push(r.ip_protocol)?;
                 }
                 (IpAddr::V6(sv), IpAddr::V6(ev)) => {
-                    let mut e = [0u8; 34];
-                    e[0] = 6;
-                    e[1..17].copy_from_slice(&sv.octets());
-                    e[17..33].copy_from_slice(&ev.octets());
-                    e[33] = r.ip_protocol;
-                    out.try_extend_from_slice(&e)?;
+                    out.try_push(6)?;
+                    out.try_extend_from_slice(&sv.octets())?;
+                    out.try_extend_from_slice(&ev.octets())?;
+                    out.try_push(r.ip_protocol)?;
                 }
                 _ => return Err(H3Error::CapsuleError),
             }
@@ -397,15 +398,8 @@ pub fn expand_connect_udp_template(template: &str, target_host: &str, target_por
                 let rel_end = bytes[start..].iter().position(|&b| b == b'}').ok_or(H3Error::InvalidPseudoHeader)?;
                 match &template[start..start + rel_end] {
                     "target_host" => {
-                        for b in host.bytes() {
-                            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-                                out.push(b as char);
-                            } else {
-                                out.push('%');
-                                out.push(HEX_UPPER[(b >> 4) as usize] as char);
-                                out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
-                            }
-                        }
+                        let encoded = percent_encode_cow(host.as_bytes(), EncodeSet::Unreserved);
+                        out.push_str(core::str::from_utf8(&encoded).map_err(|_| H3Error::InvalidPseudoHeader)?);
                         saw_host = true;
                     }
                     "target_port" => {

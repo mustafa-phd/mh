@@ -1072,7 +1072,7 @@ pub mod validate {
 }
 
 pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
-pub use conn_state::WtFlowControlState;
+pub use conn_state::{H3PriorityScheduler, WtFlowControlState};
 pub use error::{h3_error_to_wt, wt_error_to_h3, H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode, WT_ERROR_FIRST, WT_ERROR_LAST};
 pub use frame::*;
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};

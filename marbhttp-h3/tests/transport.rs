@@ -1426,3 +1426,35 @@ fn stream_registry_over_32_concurrent_streams_and_prompt_displaced_drain() {
     }
     assert_eq!(conn.active_stream_count(), 0);
 }
+
+#[test]
+fn driver_send_and_receive_extension_frames_control_and_request() {
+    let ext_ty = 0x4242u64;
+    let mut cdrv = H3TransportDriver::with_seed(H3Connection::new_client_with_seed_established(H3Config::new(), 0xaa), 0xaa);
+    let mut sdrv = H3TransportDriver::with_seed(H3Connection::with_seed_established(H3Config::new(), 0xbb), 0xbb);
+    let (mut ctr, mut str_tr) = (crate::common::MockTransport::default(), crate::common::MockTransport::default());
+
+    sdrv.connection_mut().register_extension_frame_type(ext_ty).unwrap();
+    cdrv.open_local_control_stream(&mut ctr, 2).unwrap();
+    cdrv.send_control_extension_frame(&mut ctr, ext_ty, b"ctrl-ext").unwrap();
+    let ctrl_wire = crate::common::uni_bytes(&ctr.uni, 2);
+    let mut ctrl_seen = Vec::new();
+    sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 2, data: &ctrl_wire, fin: false }, |ev, _| {
+        if let H3Event::ExtensionFrame { frame_type, stream_id, payload } = ev {
+            ctrl_seen.push((frame_type, stream_id, payload.to_vec()));
+        }
+    })
+    .unwrap();
+    assert_eq!(ctrl_seen, vec![(ext_ty, 2, b"ctrl-ext".to_vec())]);
+
+    cdrv.send_extension_frame(&mut ctr, 0, ext_ty, b"req-ext", false).unwrap();
+    let req_wire = crate::common::bidi_stream(&ctr.bidi, 0).0;
+    let mut req_seen = Vec::new();
+    sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_wire, fin: false }, |ev, _| {
+        if let H3Event::ExtensionFrame { frame_type, stream_id, payload } = ev {
+            req_seen.push((frame_type, stream_id, payload.to_vec()));
+        }
+    })
+    .unwrap();
+    assert_eq!(req_seen, vec![(ext_ty, 0, b"req-ext".to_vec())]);
+}

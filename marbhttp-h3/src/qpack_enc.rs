@@ -21,11 +21,11 @@ const DEFAULT_MAX_TRACKED_SECTIONS: usize = 256;
 const MAX_TRACKED_SECTIONS_PER_STREAM: usize = 4;
 const INLINE_SECTION_REFS: usize = 8;
 const WARM_MAX_HEADERS: usize = 64;
-const LIT_CACHE_SLOTS: usize = 64;
+const LIT_CACHE_SLOTS: usize = 32;
 const LIT_CACHE_NAME_MAX: usize = 20;
 const LIT_CACHE_VAL_MAX: usize = 40;
 const LIT_CACHE_WIRE_MAX: usize = 64;
-const LIT_NAME_SLOTS: usize = 32;
+const LIT_NAME_SLOTS: usize = 16;
 const LIT_NAME_MAX: usize = 24;
 const LIT_NAME_WIRE_MAX: usize = 28;
 const LIT_SAFE_REG_BIT: u32 = 1u32 << 31;
@@ -480,12 +480,12 @@ fn kv_matches(kv: &SecKv, headers: &[(&[u8], &[u8])]) -> bool {
 #[inline(always)]
 fn lit_slot_idx(tag_len: u32, name: &[u8], value: &[u8]) -> usize {
     ((tag_len ^ ((name[0] as u32) << 12) ^ ((name[name.len() >> 1] as u32) << 16) ^ ((name[name.len() - 1] as u32) << 20) ^ ((value[0] as u32) << 24) ^ ((value[value.len() >> 1] as u32) << 5)).wrapping_mul(0x9e37_79b1)
-        >> 26) as usize
+        >> 27) as usize
 }
 #[inline(always)]
 fn lit_name_idx(name: &[u8]) -> usize {
     let nl = name.len();
-    (((nl as u32) ^ ((name[0] as u32) << 8) ^ ((name[nl >> 1] as u32) << 16) ^ ((name[nl - 1] as u32) << 24)).wrapping_mul(0x9e37_79b1) >> 27) as usize
+    (((nl as u32) ^ ((name[0] as u32) << 8) ^ ((name[nl >> 1] as u32) << 16) ^ ((name[nl - 1] as u32) << 24)).wrapping_mul(0x9e37_79b1) >> 28) as usize
 }
 #[inline(always)]
 fn lit_name_tag(nl: usize, never: bool, use_huff: bool) -> u16 {
@@ -2085,7 +2085,6 @@ impl QpackEncoder {
                 let prev = hdr_buf.len();
                 pos = Self::encode_static_uncached(&mut buf, pos, hdr_buf, (name, value, IndexingMode::Indexed), use_huff)?;
                 if !spilled && hdr_buf.len() != prev {
-                    hdr_buf.drain(..3);
                     spilled = true;
                 }
             }
@@ -2100,7 +2099,7 @@ impl QpackEncoder {
                 if pos > 0 {
                     hdr_buf.extend_from_slice(&buf[..pos]);
                 }
-                crate::frame::encode_h3_frame(&crate::frame::H3Frame::Headers { encoded_field_section: hdr_buf }, out)?
+                crate::frame::encode_h3_frame(&crate::frame::H3Frame::Headers { encoded_field_section: &hdr_buf[3..] }, out)?
             };
             if self.needs_capacity_announcement()
                 && self.dynamic.capacity() == 0
@@ -2150,7 +2149,6 @@ impl QpackEncoder {
                         return Ok(None);
                     };
                     if stage_lit_hit(buf, &mut pos, s, hdr_buf)? && !spilled {
-                        hdr_buf.drain(..3);
                         spilled = true;
                     }
                     continue;
@@ -2164,7 +2162,6 @@ impl QpackEncoder {
             let prev = hdr_buf.len();
             pos = Self::encode_static_miss(buf, pos, (slots, lit_admit, name_slots), hdr_buf, (name, value, IndexingMode::Indexed), use_huff, cache_key.map(|(t, i)| (t, i, extra_flags)))?;
             if !spilled && hdr_buf.len() != prev {
-                hdr_buf.drain(..3);
                 spilled = true;
             }
         }
@@ -2183,7 +2180,7 @@ impl QpackEncoder {
             if pos > 0 {
                 hdr_buf.extend_from_slice(&buf[..pos]);
             }
-            crate::frame::encode_h3_frame(&crate::frame::H3Frame::Headers { encoded_field_section: hdr_buf }, out)?
+            crate::frame::encode_h3_frame(&crate::frame::H3Frame::Headers { encoded_field_section: &hdr_buf[3..] }, out)?
         };
         if self.needs_capacity_announcement()
             && self.dynamic.capacity() == 0

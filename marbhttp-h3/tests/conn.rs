@@ -3456,4 +3456,155 @@ mod api_parity {
         assert_eq!(drv.open_push_stream(&mut tr, u64::MAX, 0), Err(H3Error::IdError));
         assert_eq!(drv.send_response(&mut tr, MAX_VARINT + 1, &resp_hdrs, None, true), Err(H3Error::IdError));
     }
+
+    #[test]
+    fn h3_connection_inline_size_guard() {
+        const MAX_H3_CONN_BYTES: usize = 2048;
+        const _: () = assert!(core::mem::size_of::<H3Connection>() <= MAX_H3_CONN_BYTES);
+        assert!(core::mem::size_of::<H3Connection>() <= MAX_H3_CONN_BYTES);
+    }
+
+    #[test]
+    fn public_sans_io_priority_scheduler_rfc9218_ordering_blocking_and_reprioritize() {
+        let mut sched = H3PriorityScheduler::with_seed(0x9e37_79b9);
+        assert!(sched.is_empty() && sched.active_len() == 0 && sched.peek_next().is_none());
+
+        // Stream 0 (client-initiated bidi stream 0) is supported alongside higher IDs.
+        sched.push(0, H3Priority { urgency: 3, incremental: false });
+        sched.push(4, H3Priority { urgency: 1, incremental: false });
+        sched.push(8, H3Priority { urgency: 1, incremental: false });
+        sched.push(12, H3Priority { urgency: 0, incremental: true });
+        sched.push(16, H3Priority { urgency: 0, incremental: true });
+        assert_eq!((sched.len(), sched.active_len(), sched.contains(0), sched.contains(99)), (5, 5, true, false));
+
+        // Urgency 0 incremental streams round-robin cleanly without removing them.
+        assert_eq!(sched.peek_next().map(|(id, _)| id), Some(12));
+        assert_eq!(sched.next_stream().map(|(id, _)| id), Some(12));
+        assert_eq!(sched.next_stream().map(|(id, _)| id), Some(16));
+        assert_eq!(sched.next_stream().map(|(id, _)| id), Some(12));
+
+        // Block both urgency-0 streams -> urgency-1 non-incremental FIFO (stream 4 stays head until blocked/removed).
+        sched.on_stream_blocked(12);
+        sched.on_stream_blocked(12);
+        sched.on_stream_blocked(16);
+        assert_eq!((sched.len(), sched.active_len()), (5, 3));
+        assert_eq!(sched.next_stream().map(|(id, _)| id), Some(4));
+        assert_eq!(sched.next_stream().map(|(id, _)| id), Some(4));
+
+        // Reprioritize stream 0 to urgency 0 -> immediately preempts stream 4.
+        sched.reprioritize(0, H3Priority { urgency: 0, incremental: false });
+        assert_eq!(sched.next_stream().map(|(id, _)| id), Some(0));
+
+        // Unblock stream 12 -> joins urgency 0 behind stream 0 (remove 0 to observe 12).
+        sched.on_stream_writable(12);
+        sched.on_stream_writable(12);
+        assert!(sched.remove(0));
+        assert!(!sched.remove(0));
+        assert_eq!(sched.next_stream().map(|(id, _)| id), Some(12));
+
+        // push_from_connection pulls the RFC 9218 priority stored on H3Connection.
+        let mut srv = H3Connection::new_established(H3Config::new());
+        srv.feed_control_frame(&mk_settings(&[])).unwrap();
+        srv.feed_control_frame(&mk_frame(&H3Frame::PriorityUpdateRequest { element_id: 20, priority_field_value: b"u=0, i" })).unwrap();
+        sched.remove(12);
+        sched.remove(16);
+        sched.push_from_connection(20, &srv);
+        assert_eq!(sched.next_stream(), Some((20, H3Priority { urgency: 0, incremental: true })));
+
+        // Clear resets all state and frees slots cleanly for reuse.
+        sched.clear();
+        assert!(sched.is_empty() && sched.active_len() == 0);
+        sched.push(0, H3Priority::DEFAULT);
+        assert_eq!(sched.next_stream(), Some((0, H3Priority::DEFAULT)));
+    }
+
+    #[test]
+    fn opt_in_extension_frames_control_request_push_and_reserved_rejection() {
+        let ext_ty = 0x1337u64;
+        let payload = b"custom-ext-payload";
+        let mut srv = H3Connection::new_established(H3Config::new());
+        let mut cli = H3Connection::new_client_established(H3Config::new());
+
+        // Built-in H3 and reserved HTTP/2 frame types cannot be registered or encoded as extension frames.
+        for forbidden in [0x00u64, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0c, 0x0d, 0x0f_0700, 0x0f_0701, MAX_VARINT + 1] {
+            assert!(srv.register_extension_frame_type(forbidden).is_err());
+            assert!(cli.encode_extension_frame(forbidden, payload, &mut Vec::new()).is_err());
+        }
+
+        // Encode an opt-in extension frame.
+        let mut ext_wire = Vec::new();
+        let written = cli.encode_extension_frame(ext_ty, payload, &mut ext_wire).unwrap();
+        assert_eq!(written, ext_wire.len());
+
+        // Default behavior when unregistered: safely ignored (RFC 9114 §9).
+        srv.feed_control_frame(&mk_settings(&[])).unwrap();
+        assert_eq!(srv.feed_control_frame(&ext_wire).unwrap().0, H3Event::Ignored { frame_type: ext_ty, stream_id: 2 });
+        assert_eq!(srv.feed_request_frame(0, &ext_wire, false).unwrap().0, H3Event::Ignored { frame_type: ext_ty, stream_id: 0 });
+
+        // Register extension frame type -> delivered as H3Event::ExtensionFrame on Control and Request streams.
+        srv.register_extension_frame_type(ext_ty).unwrap();
+        assert!(srv.is_extension_frame_type_registered(ext_ty));
+        assert_eq!(srv.feed_control_frame(&ext_wire).unwrap().0, H3Event::ExtensionFrame { frame_type: ext_ty, stream_id: 2, payload });
+        assert_eq!(srv.feed_request_frame(0, &ext_wire, false).unwrap().0, H3Event::ExtensionFrame { frame_type: ext_ty, stream_id: 0, payload });
+
+        // Reserved HTTP/2 frame types are still strictly rejected even with extension frames registered.
+        assert_eq!(srv.feed_control_frame(&[0x02, 0x00]), Err(H3Error::FrameUnexpected));
+
+        // Unregister reverts back to H3Event::Ignored.
+        srv.unregister_extension_frame_type(ext_ty);
+        assert!(!srv.is_extension_frame_type_registered(ext_ty));
+        assert_eq!(srv.feed_control_frame(&ext_wire).unwrap().0, H3Event::Ignored { frame_type: ext_ty, stream_id: 2 });
+
+        // Also works on Push streams (client side).
+        cli.feed_control_frame(&mk_settings(&[])).unwrap();
+        let mut max_push_wire = Vec::new();
+        cli.encode_max_push_id(4, &mut max_push_wire).unwrap();
+        srv.feed_control_frame(&max_push_wire).unwrap();
+        let mut pp = Vec::new();
+        srv.encode_push_promise(0, 0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/p")], &mut pp, None).unwrap();
+        cli.feed_request_frame(0, &pp, false).unwrap();
+        let mut push_open = Vec::new();
+        UniStreamType::Push.encode(&mut push_open).unwrap();
+        cli.open_uni_stream(3, &push_open).unwrap();
+        let mut pid_buf = Vec::new();
+        encode_varint_vec(0, &mut pid_buf).unwrap();
+        cli.bind_push_stream(3, &pid_buf).unwrap();
+        cli.register_extension_frame_type(ext_ty).unwrap();
+        assert_eq!(cli.feed_push_frame(3, &ext_wire, false).unwrap().0, H3Event::ExtensionFrame { frame_type: ext_ty, stream_id: 3, payload });
+    }
+
+    #[test]
+    fn typed_request_and_response_head_zero_alloc_stack_and_overflow_paths() {
+        let mut cli = H3Connection::new_client_established(H3Config::new());
+        let mut srv = H3Connection::new_established(H3Config::new());
+
+        // Common path (<= 32 headers, <= 512 bytes of lowercased names) with mixed-case names.
+        let mut req_head = RequestHead::new(b"GET", b"/stack-path").unwrap();
+        req_head.headers_mut().append(b"X-Custom-One", b"val1").unwrap();
+        req_head.headers_mut().append(b"Accept-Encoding", b"gzip").unwrap();
+        let mut req_wire = Vec::new();
+        cli.encode_request_head(0, &req_head, b"https", Some(b"typed.example"), &mut req_wire, None).unwrap();
+        let (ev, _) = srv.feed_request_frame(0, &req_wire, true).unwrap();
+        let H3Event::RequestHeaders { head, .. } = ev else { panic!("expected RequestHeaders") };
+        assert_eq!(head.path(srv.header_scratch()), Some(b"/stack-path".as_slice()));
+        let req_hm = srv.header_scratch().to_header_map().unwrap();
+        assert_eq!(req_hm.get(b"x-custom-one"), Some(b"val1".as_slice()));
+        assert_eq!(req_hm.get(b"accept-encoding"), Some(b"gzip".as_slice()));
+
+        // Overflow path (> 32 headers AND > 512 bytes of lowercased names).
+        let mut resp_head = ResponseHead::new(200).unwrap();
+        for i in 0..40u32 {
+            let name = format!("X-Overflow-Header-Name-Padding-{i:02}");
+            let val = format!("v-{i:02}");
+            resp_head.headers_mut().append(name.as_bytes(), val.as_bytes()).unwrap();
+        }
+        let mut resp_wire = Vec::new();
+        srv.encode_response_head(0, &resp_head, &mut resp_wire, None).unwrap();
+        let (ev2, _) = cli.feed_request_frame(0, &resp_wire, true).unwrap();
+        let H3Event::Response { head: rhead, .. } = ev2 else { panic!("expected Response") };
+        assert_eq!(rhead.status, 200);
+        let resp_hm = cli.header_scratch().to_header_map().unwrap();
+        assert_eq!(resp_hm.get(b"x-overflow-header-name-padding-00"), Some(b"v-00".as_slice()));
+        assert_eq!(resp_hm.get(b"x-overflow-header-name-padding-39"), Some(b"v-39".as_slice()));
+    }
 }
