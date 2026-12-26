@@ -6,13 +6,14 @@ with `marbhttp-header-secure`.
 
 ## Architecture
 
-- `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` (Cargo features: `default = ["std"]`, `alloc`, `std`)
+- `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` (Cargo features: `default = ["std"]`, `std`; `alloc` is always enabled in `no_std` mode)
 - Zero third-party runtime dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89
 - **`frame`**: Zero-copy RFC 9113 frame parser/encoder (`parse_frame`,
   `encode_frame`, `encode_settings`, `SettingsIter`, `CLIENT_PREFACE`).
 - **`hpack` & `huffman`**: O(1) indexed HPACK encoder (`HpackEncoder`,
-  `IndexingMode`), flat-arena `HeaderBlockScratch` decoder (`HpackDecoder`),
-  and 13-bit 2-symbol static Huffman codec (`huffman_encode` / `huffman_decode`).
+  `IndexingMode`, `encode_int` / `encode_int_into`), flat-arena `HeaderBlockScratch`
+  decoder (`HpackDecoder`), and 13-bit 2-symbol static Huffman codec (`huffman_encode` /
+  `huffman_encode_into` / `huffman_decode`).
 - **`validate`**: Strict `marbhttp-header-secure`-aligned HTTP/2 request,
   response, and trailer validation (`validate_h2_request`, `validate_h2_response`,
   `validate_h2_trailers`) and HTTP/1.1 wire translation (`write_http1`,
@@ -43,13 +44,14 @@ with `marbhttp-header-secure`.
     `set_extension_frame_type`, `RemoteExtensionSettings`, `StreamPriority`,
     RFC 9297 HTTP Capsules (`Capsule`/`H2Capsule`, `CapsuleReader`/`H2CapsuleReader`,
     `decode_capsule`, `encode_capsule`, `send_capsule`), and
-    the RFC 9218 `PriorityScheduler` (`PriorityScheduler::with_seed`, `push`, `remove`,
-    `reprioritize`, `on_stream_blocked`, `on_window_update`, `next_stream`) for
-    urgency-bucketed, incremental round-robin stream scheduling.
+    the RFC 9218 `PriorityScheduler` (`H2PriorityScheduler`, `PriorityScheduler::with_seed`,
+    `push`, `remove`, `reprioritize`, `on_stream_blocked`, `on_window_update`,
+    `next_stream`) for urgency-bucketed, incremental round-robin stream scheduling.
   - **Lifecycle hardening, BDP auto-tuning, & `no_std` HashDoS seeding**:
-    `H2Connection::with_seed` / `new_client_with_seed` (propagating CSPRNG seeds into
-    HPACK tables, stream maps, cold queues, and deterministic connection-age jitter),
-    server `PING` strike limits (`max_ping_strikes`, `H2Error::PingStrikeLimitExceeded`),
+    `H2Connection::with_seed` / `new_client_with_seed` / `with_role_and_seed` /
+    `from_h2c_upgrade_with_seed` (propagating CSPRNG seeds into HPACK tables,
+    stream maps, cold queues, and deterministic connection-age jitter),
+    server `PING` strike limits (`keep_alive_max_ping_strikes`, `H2Error::PingStrikeLimitExceeded`),
     connection rotation (`max_connection_age_us`, `max_connection_age_jitter_pct`,
     `max_connection_age_grace_us`, `max_connection_idle_us`, `H2Error::ConnectionAgeGraceExpired`),
     keep-alive probes (`keep_alive_interval_us`, `keep_alive_timeout_us`), and
@@ -75,10 +77,12 @@ with `marbhttp-header-secure`.
   - Receive window replenishment (`replenish_recv_window`), `CONTINUATION` /
     Rapid Reset (CVE-2023-44487) / control-frame & empty-`DATA` flood guards,
     and leak-free rejected-stream handling.
-- **`h2c`**: Cleartext `h2c` prior-knowledge detection (`detect_cleartext_protocol`)
-  and hardened HTTP/1.1 `Upgrade: h2c` handling (`H2Connection::from_h2c_upgrade`)
-  that rejects body-bearing upgrades (CWE-444) and safely translates
-  absolute-form targets without promoting query strings into `:path`.
+- **`h2c`**: Cleartext `h2c` prior-knowledge detection (`detect_cleartext_protocol`),
+  `ByteSink`-generic `decode_base64url_no_pad_into` / `decode_http2_settings_into`,
+  and hardened HTTP/1.1 `Upgrade: h2c` handling (`H2Connection::from_h2c_upgrade`,
+  `H2Connection::from_h2c_upgrade_with_seed`) that rejects body-bearing upgrades
+  (CWE-444) and safely translates absolute-form targets without promoting query
+  strings into `:path`.
 
 ## Quickstart
 

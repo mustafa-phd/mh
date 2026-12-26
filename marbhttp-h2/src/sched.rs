@@ -343,7 +343,14 @@ pub(crate) const FLAG_READY_LINKED: u16 = 1 << 7;
 const FLAG_HAS_OUT_CL: u16 = 1 << 8;
 const FLAG_EXT_CONNECT: u16 = 1 << 9;
 const FLAG_PUSHED: u16 = 1 << 10;
-const LINKED_FLAGS: [u16; 2] = [FLAG_WRITABLE_LINKED, FLAG_READY_LINKED];
+#[inline(always)]
+const fn linked_flag(q: usize) -> u16 {
+    if q == QUEUE_WRITABLE {
+        FLAG_WRITABLE_LINKED
+    } else {
+        FLAG_READY_LINKED
+    }
+}
 #[inline(always)]
 const fn pack_method(m: RequestMethod) -> u16 {
     match m {
@@ -445,7 +452,7 @@ impl StreamEntry {
     }
     #[inline(always)]
     pub(crate) const fn is_linked(&self, q: usize) -> bool {
-        (self.flags & LINKED_FLAGS[q]) != 0
+        (self.flags & linked_flag(q)) != 0
     }
     #[inline(always)]
     pub(crate) const fn headers_received(&self) -> bool {
@@ -1028,21 +1035,21 @@ impl StreamQueues {
     #[inline(always)]
     fn link_slot<const Q: usize>(&mut self, table: &mut StreamTable, slot: u32, u: usize) {
         let inner = self.ensure_inner(table);
-        if (table.get_slot(slot).flags & LINKED_FLAGS[Q]) != 0 {
+        if (table.get_slot(slot).flags & linked_flag(Q)) != 0 {
             return;
         }
         let l = inner[Q].link_tail(u, slot, table, Self::slot_link_mut::<Q>);
         let e = table.get_slot_mut(slot);
-        (e.links[Q], e.flags) = (l, e.flags | LINKED_FLAGS[Q]);
+        (e.links[Q], e.flags) = (l, e.flags | linked_flag(Q));
     }
     #[inline(always)]
     fn unlink_slot<const Q: usize>(&mut self, table: &mut StreamTable, slot: u32, u: usize) {
         let e = table.get_slot_mut(slot);
-        if (e.flags & LINKED_FLAGS[Q]) == 0 {
+        if (e.flags & linked_flag(Q)) == 0 {
             return;
         }
         let link = core::mem::replace(&mut e.links[Q], IntrusiveLink::EMPTY);
-        e.flags &= !LINKED_FLAGS[Q];
+        e.flags &= !linked_flag(Q);
         if let Some(inner) = self.inner.as_deref_mut() {
             inner[Q].unlink_links(u, link, table, Self::slot_link_mut::<Q>);
         }
