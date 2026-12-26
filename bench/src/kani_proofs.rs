@@ -9,7 +9,7 @@ items! {
     use marbhttp_body::{collect_body_bounded, form::{collect_form_bounded, FormConfig, FormDecoder}, multipart::{collect_multipart_bounded, MultipartConfig, MultipartDecoder}, parse_chunk_size_line, BodyConfig, BodyError, Framing};
     use marbhttp_body_secure::{collect_secure_body_bounded, parse_trailer_header, CompactSecureChunkedEncoder, Framing as SecureFraming, SecureBodyConfig, SecureClDecoder, Step};
     use marbhttp_h2::{decode_capsule as h2_decode_capsule, encode_capsule as h2_encode_capsule, CapsuleReader as H2CapsuleReader, FrameHeader, FrameType, H2Config, H2Connection, H2Error, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE};
-    use marbhttp_h3::{decode_capsule, decode_prefixed_int, decode_varint, decode_varint_minimal, decode_webtransport_bidi_header, decode_webtransport_uni_header, encode_capsule, encode_close_webtransport_session, encode_drain_webtransport_session, encode_varint, encode_webtransport_bidi_header, encode_webtransport_uni_header, varint_len, Capsule, H3FrameHeader, H3FrameType, UniStreamType, MAX_VARINT};
+    use marbhttp_h3::{decode_capsule, decode_prefixed_int, decode_varint, decode_varint_minimal, decode_webtransport_bidi_header, decode_webtransport_capsule, decode_webtransport_uni_header, encode_capsule, encode_close_webtransport_session, encode_drain_webtransport_session, encode_varint, encode_webtransport_bidi_header, encode_webtransport_uni_header, varint_len, Capsule, H3FrameHeader, H3FrameType, UniStreamType, MAX_VARINT};
     use marbhttp_header::{range::{resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange}, span::{Header as SpanHeader, RequestN, Span as HeaderSpan}};
     use marbhttp_header_secure::{parse_content_length, prefixed_int::{self, PrefixedIntError}, ExtensiblePriority, HeaderMap, KnownHeader, SinkOverflow, SliceSink, Span, StrictTransportSecurity, TypedHeader, TypedHeaderName};
     const H2_STREAM_ID_MASK: u32 = 0x7fff_ffff;
@@ -199,11 +199,11 @@ items! {
         }
         let mut dbuf = [0u8; 8]; let mut drain_sink = SliceSink::new(&mut dbuf);
         let dw = encode_drain_webtransport_session(&mut drain_sink).expect("drain capsule encodes");
-        assert_eq!(decode_capsule(drain_sink.as_slice(), 64), Ok((Capsule::DrainWebTransportSession, dw)));
+        assert_eq!(decode_webtransport_capsule(drain_sink.as_slice(), 64), Ok((Capsule::DrainWebTransportSession, dw)));
         if let Ok(msg) = core::str::from_utf8(s) && msg.len() <= 32 {
             let mut cbuf = [0u8; 64]; let mut close_sink = SliceSink::new(&mut cbuf);
             let cw = encode_close_webtransport_session(code, msg.as_bytes(), &mut close_sink).expect("close capsule encodes");
-            assert_eq!(decode_capsule(close_sink.as_slice(), 64), Ok((Capsule::CloseWebTransportSession { error_code: code, message: msg.as_bytes() }, cw)));
+            assert_eq!(decode_webtransport_capsule(close_sink.as_slice(), 64), Ok((Capsule::CloseWebTransportSession { error_code: code, message: msg.as_bytes() }, cw)));
         }
     }
     pub fn check_typed_header_bounds(s: &[u8]) {
@@ -349,7 +349,7 @@ items! {
                 let mut cbuf = [0u8; 32];
                 let mut sink = SliceSink::new(&mut cbuf);
                 let w = encode_capsule(&cap, &mut sink).expect("wt d15 capsule encodes");
-                assert_eq!(decode_capsule(sink.as_slice(), 64), Ok((cap, w)));
+                assert_eq!(decode_webtransport_capsule(sink.as_slice(), 64), Ok((cap, w)));
             }
         }
     }
