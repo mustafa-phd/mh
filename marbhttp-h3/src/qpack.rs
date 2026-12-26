@@ -482,7 +482,7 @@ impl QpackDecoder {
                         let Some((hdr, wlen, dtotal, fl, pbits)) = Self::decode_literal_miss(None, &tail[pos..], &mut fast.buf, buf_len)? else { break; };
                         fast.headers[hdr_i] = hdr; buf_len += dtotal; sec_bytes += (hdr.name.len + hdr.value.len) as usize; prov |= pbits << hdr_i;
                         let kind = ((fl >> KIND_SHIFT) & 0x07) as u8;
-                        acc.push_field::<true>(&mut fast.req, hdr_i, kind, hdr.name.len, hdr.value, ((fl & HF_VAL as u16) != 0, (fl & HF_HOST) != 0, (fl & HF_PATH_OK) != 0, false));
+                        acc.push_field::<false>(&mut fast.req, hdr_i, kind, hdr.name.len, hdr.value, ((fl & HF_VAL as u16) != 0, (fl & HF_HOST) != 0, (fl & HF_PATH_OK) != 0, false));
                         hdr_i += 1; pos += wlen;
                     } else if (b & 0x70) == 0x40 && (b & 0x0f) < 0x0f {
                         let idx = (b & 0x0f) as usize; let idx_u64 = idx as u64; bail_if!(idx_u64.wrapping_sub(valid_lo) >= valid_span, H3Error::QpackDecompressionFailed);
@@ -500,7 +500,7 @@ impl QpackDecoder {
                         fast.headers[hdr_i] = SpanHeader { name: Span { off: buf_len as u32, len: nl as u32 }, value: vspan };
                         prov |= pbits << hdr_i; buf_len += nl + vlen; sec_bytes += nl + vlen;
                         let eff_kind = if name_safe && dyn_kind == SM_KIND_REG { SM_KIND_REG } else { SM_KIND_OTHER_PSEUDO };
-                        acc.push_field::<true>(&mut fast.req, hdr_i, eff_kind, nl as u32, vspan, ((vflags & HF_VAL as u16) != 0, false, false, false));
+                        acc.push_field::<false>(&mut fast.req, hdr_i, eff_kind, nl as u32, vspan, ((vflags & HF_VAL as u16) != 0, false, false, false));
                         hdr_i += 1; pos += 1 + v_end;
                     } else { break; }
                 }

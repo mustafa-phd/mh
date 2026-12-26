@@ -5,6 +5,8 @@ mod common;
 mod frame;
 #[path = "common/hdrs.rs"]
 mod hdrs;
+#[path = "domains/qpack_security.rs"]
+mod qpack_security;
 #[path = "common/settings.rs"]
 mod settings;
 #[path = "common/uni.rs"]
@@ -157,12 +159,12 @@ mod perf_guards {
         let (mut cli, mut mpi) = (H3Connection::new_client_established(cfg), Vec::new()); cli.encode_max_push_id(10, &mut mpi).unwrap();
         for (sid, pid) in [(3u64, 0u8), (7, 1)] { cli.bind_push_stream(sid, &[pid]).unwrap(); }
         assert_eq!(cli.bind_push_stream(11, &[0x02]), Err(H3Error::MaxConcurrentStreamsExceeded));
-        for i in 0..64u64 { srv.feed_webtransport_bidi_header(i * 4, &[0x40, 0x41, 0x00]).unwrap(); }
-        assert_eq!(srv.feed_webtransport_bidi_header(64 * 4, &[0x40, 0x41, 0x00]), Err(H3Error::MaxConcurrentStreamsExceeded));
+        for i in 1..=64u64 { srv.feed_webtransport_bidi_header(i * 4, &[0x40, 0x41, 0x00]).unwrap(); }
+        assert_eq!(srv.feed_webtransport_bidi_header(65 * 4, &[0x40, 0x41, 0x00]), Err(H3Error::MaxConcurrentStreamsExceeded));
         let (mut drv, mut tr) = (H3TransportDriver::new(H3Connection::new_established(cfg)), MemTransport::default());
         drv.connection_mut().register_webtransport_session(0).unwrap();
-        for i in 0..64u64 { drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: i * 4, data: &[0x40], fin: false }, |_, _| {}).unwrap(); }
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 64 * 4, data: &[0x40], fin: false }, |_, _| {}), Err(H3Error::MaxConcurrentStreamsExceeded));
+        for i in 1..=64u64 { drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: i * 4, data: &[0x40], fin: false }, |_, _| {}).unwrap(); }
+        assert_eq!(drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 65 * 4, data: &[0x40], fin: false }, |_, _| {}), Err(H3Error::MaxConcurrentStreamsExceeded));
     }
 
     #[test] fn single_pass_validate_h3_trailers_edge_cases() {
