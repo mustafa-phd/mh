@@ -5,36 +5,22 @@ compact_items! {
     use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList};
     use crate::{conn::{H3Role, PeerSettings}, error::H3Error, frame::{CapsuleReader, H3Priority, H3Setting}, qpack::{QpackDecoder, QpackDecoderInstruction}, quic::EncryptionLevel, validate::RequestMethod};
 
-    pub(crate) const PUSH_HDRS_RECV: u8 = 1;
-    pub(crate) const PUSH_AWAIT_FINAL: u8 = 2;
-    pub(crate) const PUSH_TRAILERS_RECV: u8 = 4;
-    pub(crate) const PUSH_TRAILERS_PEND: u8 = 8;
-    pub(crate) const PUSH_HAS_CL: u8 = 16;
+    pub(crate) const PUSH_TRAILERS_RECV: u8 = ST_TRAILERS_RECV;
+    pub(crate) const PUSH_TRAILERS_PEND: u8 = ST_TRAILERS_PEND;
+    pub(crate) const PUSH_AWAIT_FINAL: u8 = ST_AWAIT_FINAL;
+    pub(crate) const PUSH_HDRS_RECV: u8 = 128;
 
-    #[derive(Clone, Copy, Debug)] pub(crate) struct PushStreamState { pub(crate) push_id: u64, pub(crate) body_remaining: u64, pub(crate) informational_count: u32, pub(crate) flags: u8 }
+    #[derive(Clone, Copy, Debug)] pub(crate) struct PushStreamState { pub(crate) push_id: u64, pub(crate) req: RequestStreamState }
     const _: () = assert!(core::mem::size_of::<PushStreamState>() == 24);
     impl PushStreamState {
-        #[inline(always)] pub(crate) const fn new(push_id: u64, max_body: u64) -> Self { Self { push_id, body_remaining: max_body, informational_count: 0, flags: 0 } }
-        #[inline(always)] pub(crate) const fn headers_received(&self) -> bool { (self.flags & PUSH_HDRS_RECV) != 0 }
-        #[inline(always)] pub(crate) const fn awaiting_final_response(&self) -> bool { (self.flags & PUSH_AWAIT_FINAL) != 0 }
-        #[inline(always)] pub(crate) const fn trailers_received(&self) -> bool { (self.flags & PUSH_TRAILERS_RECV) != 0 }
-        #[inline(always)] pub(crate) const fn trailers_pending(&self) -> bool { (self.flags & PUSH_TRAILERS_PEND) != 0 }
-        #[inline(always)] pub(crate) fn set_body(&mut self, expected: Option<u64>, max_body: u64) -> Result<(), H3Error> {
-            match expected {
-                Some(cl) if cl > max_body => return Err(H3Error::BodyTooLarge),
-                Some(cl) => { self.body_remaining = cl; self.flags |= PUSH_HAS_CL; }
-                None => { self.body_remaining = max_body; self.flags &= !PUSH_HAS_CL; }
-            }
-            Ok(())
-        }
-        #[inline(always)] pub(crate) fn push_body(&mut self, len: usize) -> Result<(), H3Error> {
-            let n = len as u64;
-            bail_if!(n > self.body_remaining, if (self.flags & PUSH_HAS_CL) != 0 { H3Error::ContentLengthMismatch } else { H3Error::BodyTooLarge });
-            self.body_remaining -= n; Ok(())
-        }
-        #[inline(always)] pub(crate) const fn finish_body(&self) -> Result<(), H3Error> {
-            if (self.flags & PUSH_HAS_CL) != 0 && self.body_remaining != 0 { Err(H3Error::ContentLengthMismatch) } else { Ok(()) }
-        }
+        #[inline(always)] pub(crate) const fn new(push_id: u64, max_body: u64, flags: u8) -> Self { Self { push_id, req: RequestStreamState { body_remaining: max_body, informational_count: 0, flags } } }
+        #[inline(always)] pub(crate) const fn headers_received(&self) -> bool { (self.req.flags & PUSH_HDRS_RECV) != 0 }
+        #[inline(always)] pub(crate) const fn awaiting_final_response(&self) -> bool { (self.req.flags & PUSH_AWAIT_FINAL) != 0 }
+        #[inline(always)] pub(crate) const fn trailers_received(&self) -> bool { (self.req.flags & PUSH_TRAILERS_RECV) != 0 }
+        #[inline(always)] pub(crate) const fn trailers_pending(&self) -> bool { (self.req.flags & PUSH_TRAILERS_PEND) != 0 }
+        #[inline(always)] pub(crate) fn set_body(&mut self, expected: Option<u64>, max_body: u64) -> Result<(), H3Error> { self.req = RequestStreamState::new(expected, max_body, self.req.flags, self.req.informational_count)?; Ok(()) }
+        #[inline(always)] pub(crate) fn push_body(&mut self, len: usize) -> Result<(), H3Error> { self.req.push_body(len) }
+        #[inline(always)] pub(crate) const fn finish_body(&self) -> Result<(), H3Error> { self.req.finish_body() }
     }
 
     #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedPushMeta { pub(crate) push_id: u64, pub(crate) fin: bool, pub(crate) is_trailers: bool }
@@ -127,38 +113,25 @@ compact_items! {
     #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedStreamMeta { pub(crate) fin: bool, pub(crate) level: EncryptionLevel, pub(crate) kind: BlockedKind }
     #[derive(Clone, Debug, Default)] struct BlockedMetaQueue { queue: VecDeque<BlockedStreamMeta>, counted_unstarted: bool }
 
-    #[derive(Clone, Copy, Debug)] struct PriorityEntry { prio: H3Priority, in_inactive: bool, link: IntrusiveLink<u64> }
-    #[derive(Clone, Debug, Default)] pub(crate) struct PriorityTable { entries: IntMap<PriorityEntry>, inactive: IntrusiveList<u64> }
-    impl PriorityTable {
-        #[inline] fn link_mut(m: &mut IntMap<PriorityEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> { m.get_mut(k).map(|e| &mut e.link) }
+    #[derive(Clone, Copy, Debug)] struct InactiveEntry<T> { val: T, in_inactive: bool, link: IntrusiveLink<u64> }
+    #[derive(Clone, Debug)] pub(crate) struct InactiveLruTable<T> { entries: IntMap<InactiveEntry<T>>, inactive: IntrusiveList<u64> }
+    impl<T> Default for InactiveLruTable<T> { #[inline] fn default() -> Self { Self { entries: IntMap::new(), inactive: IntrusiveList::EMPTY } } }
+    impl<T: Copy> InactiveLruTable<T> {
+        #[inline] fn link_mut(m: &mut IntMap<InactiveEntry<T>>, k: u64) -> Option<&mut IntrusiveLink<u64>> { m.get_mut(k).map(|e| &mut e.link) }
         #[inline] pub(crate) fn is_empty(&self) -> bool { self.entries.is_empty() }
-        #[inline] pub(crate) fn get(&self, id: u64) -> H3Priority { self.entries.get(id).map_or(H3Priority::DEFAULT, |e| e.prio) }
+        #[inline] pub(crate) fn get_or(&self, id: u64, default: T) -> T { self.entries.get(id).map_or(default, |e| e.val) }
         #[cold] #[inline(never)] pub(crate) fn mark_inactive(&mut self, id: u64) { let old_tail = self.inactive.tail_link(); let Some(e) = self.entries.get_mut(id) else { return }; if e.in_inactive { return; } (e.in_inactive, e.link) = (true, IntrusiveLink { prev: old_tail, next: None }); let _ = self.inactive.link_tail(id, &mut self.entries, Self::link_mut); }
         #[cold] #[inline(never)] pub(crate) fn mark_active(&mut self, id: u64) { if let Some(link) = (!self.entries.is_empty()).then(|| self.entries.get_mut(id).and_then(|e| e.in_inactive.then(|| { e.in_inactive = false; core::mem::replace(&mut e.link, IntrusiveLink::EMPTY) }))).flatten() { self.inactive.unlink_links(link, &mut self.entries, Self::link_mut); } }
         #[inline] pub(crate) fn remove(&mut self, id: u64) { if !self.entries.is_empty() && let Some(e) = self.entries.remove(id) && e.in_inactive { self.inactive.unlink_links(e.link, &mut self.entries, Self::link_mut); } }
-        #[inline] pub(crate) fn record(&mut self, id: u64, prio: H3Priority, override_existing: bool, is_active: bool, cap: usize) {
-            if let Some(e) = self.entries.get_mut(id) { if override_existing { e.prio = prio; } return; }
+        #[inline] pub(crate) fn record(&mut self, id: u64, val: T, override_existing: bool, is_active: bool, cap: usize) {
+            if let Some(e) = self.entries.get_mut(id) { if override_existing { e.val = val; } return; }
             if self.entries.len() >= cap { let Some(evict_id) = self.inactive.head() else { return }; self.remove(evict_id); }
-            self.entries.insert(id, PriorityEntry { prio, in_inactive: false, link: IntrusiveLink::EMPTY }); if !is_active { self.mark_inactive(id); }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)] struct MethodEntry { method: RequestMethod, in_inactive: bool, link: IntrusiveLink<u64> }
-    #[derive(Clone, Debug, Default)] struct MethodTable { entries: IntMap<MethodEntry>, inactive: IntrusiveList<u64> }
-    impl MethodTable {
-        #[inline] fn link_mut(m: &mut IntMap<MethodEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> { m.get_mut(k).map(|e| &mut e.link) }
-        #[inline] fn is_empty(&self) -> bool { self.entries.is_empty() }
-        #[inline] fn get(&self, id: u64) -> RequestMethod { self.entries.get(id).map_or(RequestMethod::Other, |e| e.method) }
-        #[cold] #[inline(never)] fn mark_inactive(&mut self, id: u64) { let old_tail = self.inactive.tail_link(); let Some(e) = self.entries.get_mut(id) else { return }; if e.in_inactive { return; } (e.in_inactive, e.link) = (true, IntrusiveLink { prev: old_tail, next: None }); let _ = self.inactive.link_tail(id, &mut self.entries, Self::link_mut); }
-        #[cold] #[inline(never)] fn mark_active(&mut self, id: u64) { if let Some(link) = (!self.entries.is_empty()).then(|| self.entries.get_mut(id).and_then(|e| e.in_inactive.then(|| { e.in_inactive = false; core::mem::replace(&mut e.link, IntrusiveLink::EMPTY) }))).flatten() { self.inactive.unlink_links(link, &mut self.entries, Self::link_mut); } }
-        #[inline] fn remove(&mut self, id: u64) { if !self.entries.is_empty() && let Some(e) = self.entries.remove(id) && e.in_inactive { self.inactive.unlink_links(e.link, &mut self.entries, Self::link_mut); } }
-        #[inline] fn record(&mut self, id: u64, method: RequestMethod, is_active: bool, cap: usize) {
-            if let Some(e) = self.entries.get_mut(id) { e.method = method; return; }
-            if self.entries.len() >= cap { let Some(evict_id) = self.inactive.head() else { return }; self.remove(evict_id); }
-            self.entries.insert(id, MethodEntry { method, in_inactive: false, link: IntrusiveLink::EMPTY });
+            self.entries.insert(id, InactiveEntry { val, in_inactive: false, link: IntrusiveLink::EMPTY });
             if !is_active { self.mark_inactive(id); }
         }
     }
+    pub(crate) type PriorityTable = InactiveLruTable<H3Priority>;
+    type MethodTable = InactiveLruTable<RequestMethod>;
 
     const FAST_STREAMS: usize = 32; const PROBE_LEN: usize = 4;
     const SLOW_STREAMS: u8 = 1; const SLOW_BLOCKED: u8 = 2; const SLOW_PRIOS: u8 = 4; const SLOW_DISPLACED: u8 = 8; const SLOW_METHODS: u8 = 16;
@@ -213,13 +186,13 @@ compact_items! {
         #[inline(always)] pub(crate) fn has_active(&self, id: u64) -> bool { self.find_slot(id).is_some() || ((self.slow_flags & SLOW_STREAMS) != 0 && self.streams.contains_key(id)) }
         #[inline(always)] pub(crate) fn has_blocked(&self, id: u64) -> bool { (self.slow_flags & SLOW_BLOCKED) != 0 && self.blocked_meta.contains_key(id) }
         #[inline] pub(crate) fn blocked_queue(&self, id: u64) -> Option<&VecDeque<BlockedStreamMeta>> { self.blocked_meta.get(id).map(|b| &b.queue) }
-        #[inline] pub(crate) fn request_method(&self, id: u64) -> RequestMethod { if (self.slow_flags & SLOW_METHODS) == 0 { RequestMethod::Other } else { self.request_methods.get(id) } }
-        #[inline] pub(crate) fn stream_priority(&self, id: u64) -> H3Priority { self.priorities.get(id) }
+        #[inline] pub(crate) fn request_method(&self, id: u64) -> RequestMethod { if (self.slow_flags & SLOW_METHODS) == 0 { RequestMethod::Other } else { self.request_methods.get_or(id, RequestMethod::Other) } }
+        #[inline] pub(crate) fn stream_priority(&self, id: u64) -> H3Priority { self.priorities.get_or(id, H3Priority::DEFAULT) }
         #[inline] pub(crate) fn clear_priority(&mut self, id: u64) { self.priorities.remove(id); if self.priorities.is_empty() { self.slow_flags &= !SLOW_PRIOS; } }
         #[inline] pub(crate) fn register_request_method(&mut self, id: u64, method: RequestMethod, cap: usize) {
             if method == RequestMethod::Other { return; }
             let is_active = self.has_active(id);
-            self.request_methods.record(id, method, is_active, cap);
+            self.request_methods.record(id, method, true, is_active, cap);
             if !self.request_methods.is_empty() { self.slow_flags |= SLOW_METHODS; }
         }
         #[inline] pub(crate) fn clear_request_method(&mut self, id: u64) { if (self.slow_flags & SLOW_METHODS) != 0 { self.request_methods.remove(id); if self.request_methods.is_empty() { self.slow_flags &= !SLOW_METHODS; } } }
@@ -262,7 +235,7 @@ compact_items! {
         }
         #[inline(always)] fn release_stream_meta(&mut self, id: u64, role: H3Role, qpack_blocked: bool) {
             if (self.slow_flags & SLOW_METHODS) != 0 {
-                if role == H3Role::Client || self.request_methods.get(id) == RequestMethod::Connect { self.clear_request_method(id); }
+                if role == H3Role::Client || self.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { self.clear_request_method(id); }
                 else { self.request_methods.mark_inactive(id); }
             }
             if (self.slow_flags & SLOW_PRIOS) != 0 {
@@ -279,7 +252,7 @@ compact_items! {
                 let res = st.push_body(data_len).and_then(|()| st.finish_body());
                 if (self.slow_flags & SLOW_PRIOS) != 0 { self.priorities.mark_inactive(id); }
                 if (self.slow_flags & SLOW_METHODS) != 0 {
-                    if res.is_err() || self.request_methods.get(id) == RequestMethod::Connect { self.clear_request_method(id); }
+                    if res.is_err() || self.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { self.clear_request_method(id); }
                     else { self.request_methods.mark_inactive(id); }
                 }
                 return Some(res);
