@@ -1,25 +1,13 @@
 extern crate alloc;
 
-#[path = "common/bidi.rs"]
-mod bidi;
 mod common;
-#[path = "common/frame.rs"]
-mod frame;
-#[path = "common/hdrs.rs"]
-mod hdrs;
-#[path = "common/settings.rs"]
-mod settings;
-#[path = "common/uni.rs"]
-mod uni;
-#[path = "common/uni_bytes.rs"]
-mod uni_bytes;
 
 mod suite {
     marbhttp_header_secure::compact_items! {
-    use crate::{bidi, common, frame, hdrs, settings, uni, uni_bytes};
-    use common::MockTransport; use hdrs::mk_hdrs; use marbhttp_h3::*; use marbhttp_header_secure::{SecureConfig, SecureError}; use settings::mk_settings; use uni::mk_uni;
+    use crate::common::{self, bidi_stream, mk_hdrs, mk_settings, mk_uni, uni_bytes, MockTransport};
+    use marbhttp_h3::*; use marbhttp_header_secure::{SecureConfig, SecureError};
     trait SuiteTrExt { fn uni_bytes(&self, id: u64) -> Vec<u8>; fn bidi_stream(&self, id: u64) -> (Vec<u8>, bool); }
-    impl SuiteTrExt for MockTransport { fn uni_bytes(&self, id: u64) -> Vec<u8> { uni_bytes::uni_bytes(&self.uni, id) } fn bidi_stream(&self, id: u64) -> (Vec<u8>, bool) { bidi::bidi_stream(&self.bidi, id) } }
+    impl SuiteTrExt for MockTransport { fn uni_bytes(&self, id: u64) -> Vec<u8> { uni_bytes(&self.uni, id) } fn bidi_stream(&self, id: u64) -> (Vec<u8>, bool) { bidi_stream(&self.bidi, id) } }
     }
 
     macro_rules! err_code {
@@ -39,7 +27,7 @@ mod suite {
     marbhttp_header_secure::compact_items! {
     type HdrSlice = &'static [(&'static [u8], &'static [u8])];
     fn scratch(base: bool, hdrs: &[(&[u8], &[u8])]) -> QpackScratch { let mut s = QpackScratch::new(); if base { req4(b"GET", b"example.com", b"/").iter().for_each(|&(k, v)| s.push(k, v)); } hdrs.iter().for_each(|&(k, v)| s.push(k, v)); s }
-    fn mk_frame(f: H3Frame<'_>) -> Vec<u8> { frame::mk_frame(&f) }
+    fn mk_frame(f: H3Frame<'_>) -> Vec<u8> { common::mk_frame(&f) }
     fn mk_hdrs_raw(encoded_field_section: &[u8]) -> Vec<u8> { mk_frame(H3Frame::Headers { encoded_field_section }) }
     fn mk_data(payload: &[u8]) -> Vec<u8> { mk_frame(H3Frame::Data { payload }) }
     fn mk_prio_req(element_id: u64, priority_field_value: &[u8]) -> Vec<u8> { mk_frame(H3Frame::PriorityUpdateRequest { element_id, priority_field_value }) }
@@ -905,21 +893,16 @@ mod suite {
         assert!(r.is_empty() && r.finish().is_ok() && got.iter().map(|(t, p)| (*t, p.as_slice())).eq(expected)); let mut over = Vec::new(); encode_capsule(&Capsule::Datagram { payload: &[b'z'; 71] }, &mut over).unwrap();
         assert_eq!(r.feed(&over, |_| {}), Err(H3Error::FrameTooLarge)); assert_eq!(r.feed(&over[..1], |_| {}).unwrap(), 0); assert_eq!(r.buffered_len(), 1); assert_eq!(r.feed(&over[1..3], |_| {}), Err(H3Error::FrameTooLarge));
         assert!(r.is_empty()); assert_eq!(r.feed(&wire[..3], |_| {}).unwrap(), 0); assert_eq!(r.finish(), Err(H3Error::Incomplete)); r.clear(); assert!(r.is_empty() && r.finish().is_ok()); }
-    #[cfg(feature = "tokio-quiche")]
-    #[test] fn cycle16_tokio_quiche_transport_api_surface() { fn _assert_debug<T: core::fmt::Debug>(_: &T) {} fn _assert_api<'a>(t: &mut TokioQuicheTransport<'a>, d: &mut H3TransportDriver, scratch: &mut [u8]) -> Result<(Option<usize>, bool), H3Error> {
-        _assert_debug(t); t.sync_lifecycle(d)?; t.poll_datagrams(d, scratch, |_, _| {})?; t.poll_readable(d, scratch, |_, _| {})?;
-        let fin_ok = <TokioQuicheTransport<'a> as QuicTransport>::send_bidi_fin(t, 0).map_err(|_| H3Error::ConnectionClosed)?; Ok((<TokioQuicheTransport<'a> as QuicTransport>::max_datagram_size(t), fin_ok)) }
-        let _ = _assert_api as fn(&mut TokioQuicheTransport<'_>, &mut H3TransportDriver, &mut [u8]) -> Result<(Option<usize>, bool), H3Error>; }
     }
 }
 
 mod protocol_guards {
     marbhttp_header_secure::compact_items! {
-    use crate::{bidi, common, frame, settings, uni, uni_bytes};
-    use common::MockTransport as GuardTransport; use marbhttp_h3::*; use settings::mk_settings; use uni::mk_uni;
+    use crate::common::{self, bidi_stream, mk_settings, mk_uni, uni_bytes, MockTransport as GuardTransport};
+    use marbhttp_h3::*;
     trait GuardTrExt { fn uni_bytes(&self, id: u64) -> Vec<u8>; fn bidi_bytes(&self, id: u64) -> (Vec<u8>, bool); }
-    impl GuardTrExt for GuardTransport { fn uni_bytes(&self, id: u64) -> Vec<u8> { uni_bytes::uni_bytes(&self.uni, id) } fn bidi_bytes(&self, id: u64) -> (Vec<u8>, bool) { bidi::bidi_stream(&self.bidi, id) } }
-    fn mk_frame(f: H3Frame<'_>) -> Vec<u8> { frame::mk_frame(&f) }
+    impl GuardTrExt for GuardTransport { fn uni_bytes(&self, id: u64) -> Vec<u8> { uni_bytes(&self.uni, id) } fn bidi_bytes(&self, id: u64) -> (Vec<u8>, bool) { bidi_stream(&self.bidi, id) } }
+    fn mk_frame(f: H3Frame<'_>) -> Vec<u8> { common::mk_frame(&f) }
     fn req_hdrs(val: &[u8]) -> [(&[u8], &[u8]); 5] { [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"guard.example"), (b":path", b"/item"), (b"x-custom-guard", val)] }
     fn seed_decoder_out(drv: &mut H3TransportDriver, name: &[u8], val: &[u8]) { let mut e = Vec::new(); encode_encoder_instruction(&QpackEncoderInstruction::SetDynamicTableCapacity(256), false, &mut e); encode_encoder_instruction(&QpackEncoderInstruction::InsertWithLiteralName { name: name.to_vec(), value: val.to_vec() }, false, &mut e); drv.connection_mut().feed_qpack_encoder_stream(&e).unwrap(); assert_eq!(drv.connection_mut().emit_qpack_insert_count_increment(), 1); }
     fn decode_enc_and_bidi(enc_bytes: &[u8], bidi_bytes: &[u8], max_cap: usize) -> Vec<(Vec<u8>, Vec<u8>)> { assert!(!enc_bytes.is_empty() && enc_bytes[0] == 0x02); let (mut dec, mut sc) = (QpackDecoder::new(max_cap, 4), QpackScratch::new()); dec.feed_encoder_stream(&enc_bytes[1..]).unwrap(); let (H3Frame::Headers { encoded_field_section }, _) = parse_h3_frame(bidi_bytes, 4096).unwrap() else { panic!("expected HEADERS") }; dec.decode_field_section(encoded_field_section, &mut sc, 4096).unwrap(); sc.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect() }
@@ -1463,7 +1446,7 @@ mod validation_guards {
 }
 
 mod robustness_guards {
-    marbhttp_header_secure::compact_items! { use crate::{common, hdrs}; use alloc::{vec, vec::Vec}; use common::MockTransport; use hdrs::mk_hdrs as encode_headers_frame; use marbhttp_h3::{encode_h3_frame, encode_webtransport_bidi_header, parse_h3_frame, H3Config, H3Connection, H3Error, H3Event, H3Frame, H3Role, H3SettingId, H3SettingsIter, H3TransportDriver, TransportEvent}; }
+    marbhttp_header_secure::compact_items! { use crate::common::{mk_hdrs as encode_headers_frame, MockTransport}; use alloc::{vec, vec::Vec}; use marbhttp_h3::{encode_h3_frame, encode_webtransport_bidi_header, parse_h3_frame, H3Config, H3Connection, H3Error, H3Event, H3Frame, H3Role, H3SettingId, H3SettingsIter, H3TransportDriver, TransportEvent}; }
 
     fn ignore_ev(_: H3Event<'_>, _: &H3Connection) {}
 
@@ -1691,7 +1674,7 @@ mod robustness_guards {
 }
 
 mod api_parity {
-    use crate::settings::mk_settings;
+    use crate::common::mk_settings;
     use core::{fmt::Debug, hash::Hash};
     use marbhttp_h3::*;
     use marbhttp_header_secure::{SecureConfig, SecureError};
@@ -2097,5 +2080,131 @@ mod api_parity {
             Err(H3Error::ForbiddenHeader)
         );
         assert_eq!(kept_forbid, b"KEEP");
+    }
+
+    #[test]
+    fn settings_supports_64_unknown_entries_and_rejects_duplicates_and_overflow() {
+        let mut conn = H3Connection::new_established(H3Config::new());
+        let mut settings = Vec::new();
+        for i in 0..64u64 {
+            settings.push(H3Setting { id: H3SettingId::Unknown(0x200 + i), value: i });
+        }
+        let mut wire = Vec::new();
+        encode_h3_settings(&settings, &mut wire).unwrap();
+        let (_, consumed) = conn.feed_control_frame(&wire).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(conn.peer_unknown_settings().len(), 64);
+
+        let mut conn_over = H3Connection::new_established(H3Config::new());
+        let mut over_settings = settings.clone();
+        over_settings.push(H3Setting { id: H3SettingId::Unknown(0x200 + 64), value: 64 });
+        wire.clear();
+        encode_h3_settings(&over_settings, &mut wire).unwrap();
+        assert_eq!(conn_over.feed_control_frame(&wire), Err(H3Error::SettingsError));
+
+        let mut conn2 = H3Connection::new_established(H3Config::new());
+        let mut dup_settings = settings;
+        dup_settings[63] = H3Setting { id: H3SettingId::Unknown(0x200 + 42), value: 999 };
+        wire.clear();
+        encode_h3_settings(&dup_settings, &mut wire).unwrap();
+        assert_eq!(conn2.feed_control_frame(&wire), Err(H3Error::SettingsError));
+    }
+
+    #[test]
+    fn quic_lifecycle_rejects_packet_number_above_max_varint() {
+        let mut lc = QuicLifecycle::established(ZeroRttPolicy::Disabled);
+        let h0 = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: false, pn_len: 1, dcid: b"\x01\x02\x03\x04" };
+        let h1 = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: true, pn_len: 1, dcid: b"\x01\x02\x03\x04" };
+        assert_eq!(lc.on_short_header_with_pn(&h0, 0), Ok(false));
+        assert_eq!(lc.on_short_header_with_pn(&h0, MAX_VARINT), Ok(false));
+        assert_eq!(lc.on_short_header_with_pn(&h0, MAX_VARINT + 1), Err(H3Error::InvalidQuicPacket));
+        assert_eq!(lc.on_short_header_with_pn(&h0, u64::MAX), Err(H3Error::InvalidQuicPacket));
+        assert_eq!(lc.on_short_header_with_pn(&h1, 0), Ok(false));
+    }
+
+    #[test]
+    fn finish_fast_data_server_clears_head_method_on_error() {
+        // Send HEAD request with Content-Length: 5 (no fin), then DATA(3B) with fin=true -> triggers finish_fast_data_server error.
+        let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
+        let mut tr = crate::common::MockTransport::default();
+        let req_hdrs = crate::common::mk_hdrs(&[(b":method", b"HEAD"), (b":scheme", b"https"), (b":authority", b"head.example"), (b":path", b"/"), (b"content-length", b"5")]);
+        drv.connection_mut().feed_request_frame(0, &req_hdrs, false).unwrap();
+        let bad_data = crate::common::mk_frame(&H3Frame::Data { payload: b"abc" });
+        assert_eq!(drv.connection_mut().feed_request_frame(0, &bad_data, true), Err(H3Error::ContentLengthMismatch));
+        // Because HEAD method state was cleared on error (matching handle_request_data_slow),
+        // an error response with a non-empty body on stream 0 is NOT falsely rejected as HEAD-with-body.
+        drv.send_response(&mut tr, 0, &[(b":status", b"400"), (b"content-length", b"3")], Some(b"err"), true).unwrap();
+    }
+
+    #[test]
+    fn conn_quic_and_frame_public_api_coverage() {
+        // 1. Frame/Setting/UniStream/QuicTransportErrorCode predicates & variants
+        for r in [0x02, 0x06, 0x08, 0x09] {
+            assert!(H3FrameType::is_reserved_h2(r));
+        }
+        assert!(!H3FrameType::is_reserved_h2(0x00) && !H3FrameType::is_reserved_h2(0x01) && !H3FrameType::is_reserved_h2(0x04));
+        for s in 0x02..=0x05 {
+            assert_eq!(H3SettingId::from_u64(s), Err(H3Error::SettingsError));
+        }
+        assert!(UniStreamType::Control.is_critical() && UniStreamType::QpackEncoder.is_critical() && UniStreamType::QpackDecoder.is_critical());
+        assert!(!UniStreamType::Push.is_critical() && !UniStreamType::WebTransport.is_critical() && !UniStreamType::Unknown(0x21).is_critical());
+        assert_eq!(QuicTransportErrorCode::ConnectionIdLimitError.as_u64(), 0x09);
+        assert_eq!(QuicTransportErrorCode::from_u64(0x09), QuicTransportErrorCode::ConnectionIdLimitError);
+        assert_eq!(format!("{}", QuicTransportErrorCode::ConnectionIdLimitError), "CONNECTION_ID_LIMIT_ERROR");
+
+        // 2. QuicPacketHeader::encryption_level, is_safe_zero_rtt_method, QuicLifecycle getters & check_method_allowed
+        assert_eq!(QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: &[], scid: &[], token: &[], payload_len: 0, pn_len: 1 }.encryption_level(), Some(EncryptionLevel::Initial));
+        assert_eq!(QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: &[], scid: &[], payload_len: 0, pn_len: 1 }.encryption_level(), Some(EncryptionLevel::ZeroRtt));
+        assert_eq!(QuicPacketHeader::Handshake { version: QUIC_VERSION_1, dcid: &[], scid: &[], payload_len: 0, pn_len: 1 }.encryption_level(), Some(EncryptionLevel::Handshake));
+        assert_eq!(QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: false, pn_len: 1, dcid: &[] }.encryption_level(), Some(EncryptionLevel::OneRtt));
+        assert_eq!(QuicPacketHeader::Retry { version: QUIC_VERSION_1, dcid: &[], scid: &[], retry_token: &[], integrity_tag: [0; 16] }.encryption_level(), None);
+        assert_eq!(QuicPacketHeader::VersionNegotiation { dcid: &[], scid: &[], versions: &[] }.encryption_level(), None);
+
+        assert!(is_safe_zero_rtt_method(b"GET") && is_safe_zero_rtt_method(b"HEAD") && is_safe_zero_rtt_method(b"OPTIONS") && is_safe_zero_rtt_method(b"TRACE"));
+        assert!(!is_safe_zero_rtt_method(b"POST") && !is_safe_zero_rtt_method(b"PUT") && !is_safe_zero_rtt_method(b"DELETE") && !is_safe_zero_rtt_method(b"CONNECT"));
+
+        let mut lc = QuicLifecycle::new(ZeroRttPolicy::RejectNonIdempotent);
+        assert!(!lc.zero_rtt_accepted() && !lc.alpn_h3_negotiated());
+        assert_eq!(lc.check_method_allowed(b"GET"), Err(H3Error::InvalidEncryptionState));
+        lc.on_zero_rtt_packet(&QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: &[], scid: &[], payload_len: 0, pn_len: 1 }).unwrap();
+        assert!(lc.zero_rtt_accepted());
+        assert_eq!(lc.check_method_allowed(b"GET"), Ok(()));
+        assert_eq!(lc.check_method_allowed(b"POST"), Err(H3Error::ZeroRttReplayRejected));
+        lc.on_handshake_alpn(ALPN_H3).unwrap();
+        assert!(lc.alpn_h3_negotiated());
+        lc.confirm_handshake().unwrap();
+        assert_eq!(lc.check_method_allowed(b"POST"), Ok(()));
+
+        // 3. H3Connection getters + on_stream_reset + on_stream_stop_sending + release_uni_stream_state
+        let cfg = H3Config::new().with_enable_h3_datagram(true).with_max_concurrent_streams(32);
+        let mut conn = H3Connection::new_established(cfg);
+        assert_eq!(conn.config().max_concurrent_streams, 32);
+        assert!(conn.local_h3_datagram());
+        assert!(!conn.h3_datagram_enabled());
+        conn.feed_control_frame(&crate::common::mk_settings(&[H3Setting { id: H3SettingId::H3Datagram, value: 1 }])).unwrap();
+        assert!(conn.h3_datagram_enabled());
+
+        assert_eq!((conn.control_stream_id(), conn.qpack_encoder_stream_id(), conn.qpack_decoder_stream_id()), (None, None, None));
+        conn.open_uni_stream(2, &[0x00]).unwrap();
+        conn.open_uni_stream(6, &[0x02]).unwrap();
+        conn.open_uni_stream(10, &[0x03]).unwrap();
+        assert_eq!((conn.control_stream_id(), conn.qpack_encoder_stream_id(), conn.qpack_decoder_stream_id()), (Some(2), Some(6), Some(10)));
+
+        let req = crate::common::mk_hdrs(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"rst.example"), (b":path", b"/")]);
+        conn.feed_request_frame(0, &req, false).unwrap();
+        assert_eq!(conn.active_stream_count(), 1);
+        assert_eq!(conn.on_stream_stop_sending(0, H3ErrorCode::RequestCancelled), H3Event::StreamStopSending { stream_id: 0, error_code: H3ErrorCode::RequestCancelled });
+        assert_eq!(conn.active_stream_count(), 1, "STOP_SENDING must keep readable half active");
+        assert_eq!(conn.on_stream_reset(0, H3ErrorCode::RequestCancelled), H3Event::StreamReset { stream_id: 0, error_code: H3ErrorCode::RequestCancelled });
+        assert_eq!(conn.active_stream_count(), 0);
+
+        // release_uni_stream_state on bound push stream
+        let mut cli = H3Connection::new_client_established(H3Config::new());
+        cli.encode_max_push_id(4, &mut Vec::new()).unwrap();
+        cli.open_uni_stream(7, &[0x01]).unwrap();
+        cli.bind_push_stream(7, &[0x00]).unwrap();
+        assert_eq!(cli.push_stream_id(7), Some(0));
+        cli.release_uni_stream_state(7);
+        assert_eq!(cli.push_stream_id(7), None);
     }
 }

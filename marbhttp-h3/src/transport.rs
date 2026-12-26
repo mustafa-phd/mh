@@ -19,19 +19,22 @@ compact_items! {
     #[derive(Clone, Debug, Default)] struct OutStreamTable { active: IntMap<ActiveOutEntry>, active_order: IntrusiveList<u64>, finished: BoundedIdSet }
     impl OutStreamTable {
         #[inline(always)] fn active_link_mut(m: &mut IntMap<ActiveOutEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> { m.get_mut(k).map(|e| &mut e.link) }
-        #[inline(always)] fn get(&self, sid: u64) -> OutStreamState { if !self.active.is_empty() && let Some(e) = self.active.get(sid) { return e.state; } else if self.finished.contains(sid >> 2) { return OutStreamState::FINISHED; } OutStreamState::default() }
-        #[inline(always)] fn contains(&self, sid: u64) -> bool { (!self.active.is_empty() && self.active.contains_key(sid)) || self.finished.contains(sid >> 2) }
+        #[inline(always)] fn get(&self, sid: u64) -> OutStreamState { if !self.active.is_empty() && let Some(e) = self.active.get(sid) { return e.state; } else if (sid & 0x03) == 0x00 && self.finished.contains(sid >> 2) { return OutStreamState::FINISHED; } OutStreamState::default() }
+        #[inline(always)] fn contains(&self, sid: u64) -> bool { (!self.active.is_empty() && self.active.contains_key(sid)) || ((sid & 0x03) == 0x00 && self.finished.contains(sid >> 2)) }
         #[inline(always)] fn update_sent_body(&mut self, sid: u64, next_sent: u64) -> bool { if !self.active.is_empty() && let Some(e) = self.active.get_mut(sid) { e.state.sent_body = next_sent; true } else { false } }
-        #[inline] fn remove(&mut self, sid: u64) { if !self.active.is_empty() && let Some(e) = self.active.remove(sid) { self.active_order.unlink_links(e.link, &mut self.active, Self::active_link_mut); } self.finished.remove(sid >> 2); }
+        #[inline] fn remove(&mut self, sid: u64) {
+            if !self.active.is_empty() && let Some(e) = self.active.remove(sid) { self.active_order.unlink_links(e.link, &mut self.active, Self::active_link_mut); }
+            if (sid & 0x03) == 0x00 { self.finished.remove(sid >> 2); }
+        }
         #[cfg(feature = "tokio-quiche")] fn clear(&mut self) { self.active.clear(); self.active_order = IntrusiveList::EMPTY; self.finished.clear(); }
         #[inline] fn evict_one_active(&mut self) -> bool { let Some(old) = self.active_order.head() else { return false; }; if let Some(e) = self.active.remove(old) { self.active_order.unlink_links(e.link, &mut self.active, Self::active_link_mut); } true }
         #[inline] fn record(&mut self, sid: u64, st: OutStreamState, cap: usize) {
             if st.phase() == OUT_PHASE_FINISHED {
                 if !self.active.is_empty() && let Some(e) = self.active.remove(sid) { self.active_order.unlink_links(e.link, &mut self.active, Self::active_link_mut); }
-                if cap > 0 { self.finished.insert_monotonic(sid >> 2, cap); }
+                if cap > 0 && (sid & 0x03) == 0x00 { self.finished.insert_monotonic(sid >> 2, cap); }
             } else {
                 if !self.active.is_empty() && let Some(e) = self.active.get_mut(sid) { e.state = st; return; }
-                self.finished.remove(sid >> 2);
+                if (sid & 0x03) == 0x00 { self.finished.remove(sid >> 2); }
                 if cap == 0 { return; }
                 if self.active.len() >= cap { let _ = self.evict_one_active(); }
                 let old_tail = self.active_order.tail_link(); self.active.insert(sid, ActiveOutEntry { state: st, link: IntrusiveLink { prev: old_tail, next: None } }); let _ = self.active_order.link_tail(sid, &mut self.active, Self::active_link_mut);
