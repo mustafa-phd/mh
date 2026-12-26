@@ -50,14 +50,16 @@ pub mod sfv {
         #[inline(always)] fn skip_ows(s: &[u8], i: &mut usize) { *i = crate::skip_ows(s, *i); }
         #[inline(always)] const fn swar_bad_key8(w: u64) -> u64 { (w | (swar_out8(w, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-') & !_swar::word_has_mask(w, b'_'))) & 0x8080_8080_8080_8080 }
         #[inline(always)] fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/'); } r }
-        #[inline(always)] fn scan_key_end(s: &[u8], start: usize) -> Option<usize> {
-            let &b0 = s.get(start)?; if !(b0.is_ascii_lowercase() || b0 == b'*') { return None; } let mut i = start + 1;
+        #[inline(always)] fn scan_key_tail(s: &[u8], mut i: usize) -> usize {
             while i + 8 <= s.len() { let m = swar_bad_key8(read_le_u64(s, i)); if m != 0 { i += (m.trailing_zeros() >> 3) as usize; break; } i += 8; }
-            while let Some(&b) = s.get(i) { if (CHAR_FLAGS[b as usize] & CF_SFV_KEY) != 0 { i += 1; } else { break; } } Some(i) }
-        #[inline(always)] fn scan_token_end(s: &[u8], start: usize) -> Option<usize> {
-            let &b0 = s.get(start)?; if !(b0.is_ascii_alphabetic() || b0 == b'*') { return None; } let mut i = start + 1;
+            while let Some(&b) = s.get(i) { if (CHAR_FLAGS[b as usize] & CF_SFV_KEY) != 0 { i += 1; } else { break; } } i }
+        #[inline(always)] fn scan_token_tail(s: &[u8], mut i: usize) -> usize {
             while i + 8 <= s.len() { let m = swar_bad_alnum8(read_le_u64(s, i)); if m != 0 { i += (m.trailing_zeros() >> 3) as usize; break; } i += 8; }
-            while let Some(&c) = s.get(i) { if (CHAR_FLAGS[c as usize] & CF_SFV_TOKEN) != 0 { i += 1; } else { break; } } Some(i) }
+            while let Some(&c) = s.get(i) { if (CHAR_FLAGS[c as usize] & CF_SFV_TOKEN) != 0 { i += 1; } else { break; } } i }
+        #[inline(always)] fn scan_key_end(s: &[u8], start: usize) -> Option<usize> {
+            let &b0 = s.get(start)?; (b0.is_ascii_lowercase() || b0 == b'*').then(|| scan_key_tail(s, start + 1)) }
+        #[inline(always)] fn scan_token_end(s: &[u8], start: usize) -> Option<usize> {
+            let &b0 = s.get(start)?; (b0.is_ascii_alphabetic() || b0 == b'*').then(|| scan_token_tail(s, start + 1)) }
         #[inline(always)] fn is_valid_key(k: &[u8]) -> bool { scan_key_end(k, 0) == Some(k.len()) }
         #[inline] fn is_valid_sfv_base64(b: &[u8]) -> bool {
             if b.is_empty() { return true; } let Some(pad) = b64_pad_len(b) else { return false };
@@ -113,11 +115,7 @@ pub mod sfv {
             } let inner = &s[inner_start..*i]; *i += 1; Ok(InnerList { inner, params: parse_params_opt(s, i)? }) }
         #[inline] fn parse_member<'a>(s: &'a [u8], i: &mut usize) -> Result<ListMember<'a>, SfvError> {
             if s.get(*i) == Some(&b'(') { Ok(ListMember::InnerList(parse_inner_list(s, i)?)) } else { let bare = parse_bare_item(s, i)?; Ok(ListMember::Item(Item { bare, params: parse_params_opt(s, i)? })) } }
-        #[inline(always)] fn parse_key_trusted<'a>(s: &'a [u8], i: &mut usize) -> &'a [u8] {
-            let start = *i; let mut j = start + 1;
-            while j + 8 <= s.len() { let m = swar_bad_key8(read_le_u64(s, j)); if m != 0 { j += (m.trailing_zeros() >> 3) as usize; break; } j += 8; }
-            while j < s.len() && (CHAR_FLAGS[s[j] as usize] & CF_SFV_KEY) != 0 { j += 1; }
-            *i = j; &s[start..j] }
+        #[inline(always)] fn parse_key_trusted<'a>(s: &'a [u8], i: &mut usize) -> &'a [u8] { let start = *i; *i = scan_key_tail(s, start + 1); &s[start..*i] }
         #[inline] fn parse_int_or_dec_trusted<'a>(s: &'a [u8], i: &mut usize, allow_dec: bool) -> BareItem<'a> {
             let neg = s[*i] == b'-'; if neg { *i += 1; } let mut val = 0i64;
             while *i < s.len() { let d = s[*i].wrapping_sub(b'0'); if d > 9 { break; } (val, *i) = (val * 10 + d as i64, *i + 1); }
@@ -134,10 +132,7 @@ pub mod sfv {
                 b':' => { *i += 1; let (out, _) = split_byte_swar(&s[*i..], b':'); *i += out.len() + 1; BareItem::ByteSequence(out) }
                 b'@' => { *i += 1; let BareItem::Integer(n) = parse_int_or_dec_trusted(s, i, false) else { return BareItem::Date(0); }; BareItem::Date(n) }
                 b'%' => { *i += 2; let (out, _) = split_byte_swar(&s[*i..], b'"'); *i += out.len() + 1; BareItem::DisplayString(out) }
-                _ => { let start = *i; let mut j = start + 1;
-                    while j + 8 <= s.len() { let m = swar_bad_alnum8(read_le_u64(s, j)); if m != 0 { j += (m.trailing_zeros() >> 3) as usize; break; } j += 8; }
-                    while j < s.len() && (CHAR_FLAGS[s[j] as usize] & CF_SFV_TOKEN) != 0 { j += 1; }
-                    *i = j; BareItem::Token(&s[start..j]) } } }
+                _ => { let start = *i; *i = scan_token_tail(s, start + 1); BareItem::Token(&s[start..*i]) } } }
         #[inline] fn parse_params_opt_trusted<'a>(s: &'a [u8], i: &mut usize) -> Params<'a> {
             if s.get(*i) != Some(&b';') { return Params::EMPTY; }
             let start = *i; while s.get(*i) == Some(&b';') { *i += 1; skip_sp(s, i); parse_key_trusted(s, i); if s.get(*i) == Some(&b'=') { *i += 1; let _ = parse_bare_item_trusted(s, i); } } Params(&s[start..*i]) }
@@ -230,24 +225,7 @@ pub mod sfv {
                 [p0] => { ensure!(is_valid_key(p0.0), SfvError::InvalidKey); write_param_kv::<false, _>(p0.0, p0.1, out) }
                 [p0, p1] => { ensure!(is_valid_key(p0.0) && is_valid_key(p1.0), SfvError::InvalidKey); write_params_2::<false, _>(*p0, *p1, out) }
                 [p0, p1, p2] => { ensure!(is_valid_key(p0.0) && is_valid_key(p1.0) && is_valid_key(p2.0), SfvError::InvalidKey); write_params_3::<false, _>(*p0, *p1, *p2, out) }
-                _ if params.len() <= 32 => {
-                    const STACK_SEED: u64 = 0x517c_c1b7_2722_0a95;
-                    let (mut order, mut tab, mut len) = ([0u16; 32], [0u8; 64], 0usize);
-                    for (i, &(k, _)) in params.iter().enumerate() {
-                        ensure!(is_valid_key(k), SfvError::InvalidKey);
-                        let mut s = hash_key(k, STACK_SEED) & 63;
-                        loop {
-                            let e = tab[s];
-                            if e == 0 { order[len] = i as u16; tab[s] = (len + 1) as u8; len += 1; break; }
-                            let idx = (e - 1) as usize;
-                            if params[order[idx] as usize].0 == k { order[idx] = i as u16; break; }
-                            s = (s + 1) & 63;
-                        }
-                    }
-                    for &i in &order[..len] { let (k, v) = params[i as usize]; write_param_kv::<false, _>(k, v, out)?; }
-                    Ok(())
-                }
-                _ => write_params_iter::<false, _>(params.iter().map(|&(k, v)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, v)) }), out),
+                _ => try_dedup_params::<false, _>(&[], params.iter().map(|&(k, v)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, v)) }), out),
             } }
         #[inline] fn write_parsed_params<S: ByteSink + ?Sized>(params: Params<'_>, out: &mut S) -> Result<(), SfvError> {
             if params.is_empty() { return Ok(()); }

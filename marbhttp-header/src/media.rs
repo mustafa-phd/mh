@@ -76,26 +76,12 @@ def_items! {
         let mut q = if first == b'1' { 1000u16 } else { 0u16 };
         if i < len && b[i] == b'.' {
             i += 1;
-            if i < len {
-                let d0 = b[i].wrapping_sub(b'0');
-                if d0 <= 9 {
-                    if VALIDATE { ensure!(first == b'0' || d0 == 0, MediaError::InvalidWeight); }
-                    q += (d0 as u16) * 100; i += 1;
-                    if i < len {
-                        let d1 = b[i].wrapping_sub(b'0');
-                        if d1 <= 9 {
-                            if VALIDATE { ensure!(first == b'0' || d1 == 0, MediaError::InvalidWeight); }
-                            q += (d1 as u16) * 10; i += 1;
-                            if i < len {
-                                let d2 = b[i].wrapping_sub(b'0');
-                                if d2 <= 9 {
-                                    if VALIDATE { ensure!(first == b'0' || d2 == 0, MediaError::InvalidWeight); }
-                                    q += d2 as u16; i += 1;
-                                }
-                            }
-                        }
-                    }
-                }
+            for mul in [100u16, 10, 1] {
+                if i >= len { break; }
+                let d = b[i].wrapping_sub(b'0');
+                if d > 9 { break; }
+                if VALIDATE { ensure!(first == b'0' || d == 0, MediaError::InvalidWeight); }
+                q += (d as u16) * mul; i += 1;
             }
             if VALIDATE { ensure!(i == len || !b[i].is_ascii_digit(), MediaError::InvalidWeight); }
         } Ok((q, i)) }
@@ -119,18 +105,16 @@ def_items! {
             bs = next; } }
     #[doc = "Zero-copy parsed RFC 9110 §8.3.1 `Content-Type` media-type (`type/subtype *(; param)`)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct MediaType<'a> { #[doc = "Top-level media type token (e.g. `b\"text\"`, `b\"application\"`, `b\"multipart\"`)."] pub ty: &'a [u8], #[doc = "Media subtype token (e.g. `b\"html\"`, `b\"json\"`, `b\"form-data\"`)."] pub subtype: &'a [u8], params: &'a [u8], charset_sp: (u32, u32), boundary_sp: (u32, u32) }
+    macro_rules! def_media_consts { ($($c:ident => ($t:literal, $s:literal)),* $(,)?) => {
+        impl MediaType<'_> { $(#[doc = concat!("`", $t, "/", $s, "`")] pub const $c: MediaType<'static> = MediaType::new($t.as_bytes(), $s.as_bytes());)* }
+        $(#[doc = concat!("`", $t, "/", $s, "` media type constant.")] pub const $c: MediaType<'static> = MediaType::$c;)*
+    }; }
+    def_media_consts!(
+        TEXT_PLAIN => ("text", "plain"), TEXT_HTML => ("text", "html"), TEXT_CSS => ("text", "css"), TEXT_EVENT_STREAM => ("text", "event-stream"),
+        APPLICATION_JSON => ("application", "json"), APPLICATION_OCTET_STREAM => ("application", "octet-stream"), APPLICATION_FORM_URLENCODED => ("application", "x-www-form-urlencoded"),
+        MULTIPART_FORM_DATA => ("multipart", "form-data"), APPLICATION_JAVASCRIPT => ("application", "javascript"), IMAGE_PNG => ("image", "png"), IMAGE_SVG => ("image", "svg+xml"),
+    );
     impl<'a> MediaType<'a> {
-        #[doc = "`text/plain`"] pub const TEXT_PLAIN: MediaType<'static> = MediaType::new(b"text", b"plain");
-        #[doc = "`text/html`"] pub const TEXT_HTML: MediaType<'static> = MediaType::new(b"text", b"html");
-        #[doc = "`text/css`"] pub const TEXT_CSS: MediaType<'static> = MediaType::new(b"text", b"css");
-        #[doc = "`text/event-stream`"] pub const TEXT_EVENT_STREAM: MediaType<'static> = MediaType::new(b"text", b"event-stream");
-        #[doc = "`application/json`"] pub const APPLICATION_JSON: MediaType<'static> = MediaType::new(b"application", b"json");
-        #[doc = "`application/octet-stream`"] pub const APPLICATION_OCTET_STREAM: MediaType<'static> = MediaType::new(b"application", b"octet-stream");
-        #[doc = "`application/x-www-form-urlencoded`"] pub const APPLICATION_FORM_URLENCODED: MediaType<'static> = MediaType::new(b"application", b"x-www-form-urlencoded");
-        #[doc = "`multipart/form-data`"] pub const MULTIPART_FORM_DATA: MediaType<'static> = MediaType::new(b"multipart", b"form-data");
-        #[doc = "`application/javascript`"] pub const APPLICATION_JAVASCRIPT: MediaType<'static> = MediaType::new(b"application", b"javascript");
-        #[doc = "`image/png`"] pub const IMAGE_PNG: MediaType<'static> = MediaType::new(b"image", b"png");
-        #[doc = "`image/svg+xml`"] pub const IMAGE_SVG: MediaType<'static> = MediaType::new(b"image", b"svg+xml");
         #[doc = "Constructs a parameter-free [`MediaType`] from `ty` and `subtype` token slices."] #[inline(always)] pub const fn new(ty: &'a [u8], subtype: &'a [u8]) -> Self { Self { ty, subtype, params: b"", charset_sp: (u32::MAX, 0), boundary_sp: (u32::MAX, 0) } }
         #[doc = "Parses an RFC 9110 §8.3.1 `Content-Type` header value."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, MediaError> { parse_media_type(input) }
         #[doc = "Returns a zero-copy iterator over all `(name, value)` parameters in this media-type (surrounding `\"` stripped; raw `quoted-pair` escapes preserved)."] #[inline(always)] pub const fn params(&self) -> MediaParamsIter<'a> { MediaParamsIter { rest: self.params } }
@@ -174,17 +158,6 @@ def_items! {
                 if is_tok { f.write_str(vs)?; } else { f.write_str("\"")?; f.write_str(vs)?; f.write_str("\"")?; }
             }
             Ok(()) } }
-    #[doc = "`text/plain` media type constant."] pub const TEXT_PLAIN: MediaType<'static> = MediaType::TEXT_PLAIN;
-    #[doc = "`text/html` media type constant."] pub const TEXT_HTML: MediaType<'static> = MediaType::TEXT_HTML;
-    #[doc = "`text/css` media type constant."] pub const TEXT_CSS: MediaType<'static> = MediaType::TEXT_CSS;
-    #[doc = "`text/event-stream` media type constant."] pub const TEXT_EVENT_STREAM: MediaType<'static> = MediaType::TEXT_EVENT_STREAM;
-    #[doc = "`application/json` media type constant."] pub const APPLICATION_JSON: MediaType<'static> = MediaType::APPLICATION_JSON;
-    #[doc = "`application/octet-stream` media type constant."] pub const APPLICATION_OCTET_STREAM: MediaType<'static> = MediaType::APPLICATION_OCTET_STREAM;
-    #[doc = "`application/x-www-form-urlencoded` media type constant."] pub const APPLICATION_FORM_URLENCODED: MediaType<'static> = MediaType::APPLICATION_FORM_URLENCODED;
-    #[doc = "`multipart/form-data` media type constant."] pub const MULTIPART_FORM_DATA: MediaType<'static> = MediaType::MULTIPART_FORM_DATA;
-    #[doc = "`application/javascript` media type constant."] pub const APPLICATION_JAVASCRIPT: MediaType<'static> = MediaType::APPLICATION_JAVASCRIPT;
-    #[doc = "`image/png` media type constant."] pub const IMAGE_PNG: MediaType<'static> = MediaType::IMAGE_PNG;
-    #[doc = "`image/svg+xml` media type constant."] pub const IMAGE_SVG: MediaType<'static> = MediaType::IMAGE_SVG;
     #[inline(always)] fn scan_one_param(b: &[u8], mut i: usize) -> Result<(usize, usize, usize, usize), MediaError> {
         let (len, ns) = (b.len(), i); i = crate::simd::scan_token_end(b, i);
         let ne = i; ensure!(ne > ns && i + 1 < len && b[i] == b'=', MediaError::InvalidParameter); i += 1;
@@ -212,9 +185,7 @@ def_items! {
             i = skip_ows(b, i); if i >= len { break; } ensure!(b[i] == b';', MediaError::InvalidParameter); i = skip_ows(b, i + 1);
             if i < len && b[i] != b';' {
                 let ns = i;
-                let ne = crate::simd::scan_token_end(b, ns); ensure!(ne > ns && ne + 1 < len && b[ne] == b'=', MediaError::InvalidParameter);
-                let (vs, ve, ni) = if b[ne + 1] == b'"' { let end = crate::simd::scan_quoted_string_end(b, ne + 2).ok_or(MediaError::InvalidParameter)?; (ne + 2, end, end + 1) }
-                else { let e = crate::simd::scan_token_end(b, ne + 1); ensure!(e > ne + 1, MediaError::InvalidParameter); (ne + 1, e, e) };
+                let (ne, vs, ve, ni) = scan_one_param(b, ns)?;
                 if EXTRACT_META {
                     let (k, sp) = (&b[ns..ne], ((vs - params_start) as u32, (ve - vs) as u32));
                     if charset_sp.0 == u32::MAX && k.len() == 7 && eq_ascii_4(k, 0, b"char") && eq_ascii_4(k, 3, b"rset") { charset_sp = sp; }
@@ -322,29 +293,18 @@ def_items! {
             pick_best(chunk, os, ss, &mut best, &mut bsc);
         }
         best }
+    #[inline(always)] fn score_media_inner<const HAS_PARAMS: bool>(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], scores: &mut [(u32, u16)], rsp: u32, rq: u16, new_q: u16) {
+        macro_rules! run { ($pred:expr) => { for (c, sc) in cands.iter().zip(scores.iter_mut()) { if !is_dominated(*sc, rsp, rq) && ($pred)(c) && (!HAS_PARAMS || mr.matches_params(c.params)) { *sc = (rsp, new_q); } } }; }
+        match mr.specificity >> 8 {
+            0 => if !HAS_PARAMS { for sc in scores.iter_mut() { if !is_dominated(*sc, rsp, rq) { *sc = (rsp, new_q); } } } else { run!(|_: &MediaCand<'_>| true); }
+            1 => { let (tl, t0) = (mr.ty.len(), mr.ty[0] | 0x20); run!(|c: &MediaCand<'_>| c.ty.len() == tl && (c.ty[0] | 0x20) == t0 && crate::simd::eq_ci(mr.ty, c.ty)); }
+            _ => { let (sl, s0) = (mr.subtype.len(), mr.subtype[0] | 0x20); run!(|c: &MediaCand<'_>| c.subtype.len() == sl && (c.subtype[0] | 0x20) == s0 && crate::simd::eq_ci(mr.subtype, c.subtype) && crate::simd::eq_ci(mr.ty, c.ty)); }
+        } }
     #[inline(always)] fn score_media_range(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], scores: &mut [(u32, u16)]) {
         let (rsp, rq) = (mr.specificity as u32 + 1, mr.q);
         let new_q = if rq == 0 { u16::MAX } else { rq };
-        match (mr.specificity >> 8, mr.params.is_empty()) {
-            (0, true) => { for sc in scores.iter_mut() { if !is_dominated(*sc, rsp, rq) { *sc = (rsp, new_q); } } }
-            (0, false) => { for (c, sc) in cands.iter().zip(scores.iter_mut()) { if !is_dominated(*sc, rsp, rq) && mr.matches_params(c.params) { *sc = (rsp, new_q); } } }
-            (1, true) => {
-                let (tl, t0) = (mr.ty.len(), mr.ty[0] | 0x20);
-                for (c, sc) in cands.iter().zip(scores.iter_mut()) { if !is_dominated(*sc, rsp, rq) && c.ty.len() == tl && (c.ty[0] | 0x20) == t0 && crate::simd::eq_ci(mr.ty, c.ty) { *sc = (rsp, new_q); } }
-            }
-            (1, false) => {
-                let (tl, t0) = (mr.ty.len(), mr.ty[0] | 0x20);
-                for (c, sc) in cands.iter().zip(scores.iter_mut()) { if !is_dominated(*sc, rsp, rq) && c.ty.len() == tl && (c.ty[0] | 0x20) == t0 && crate::simd::eq_ci(mr.ty, c.ty) && mr.matches_params(c.params) { *sc = (rsp, new_q); } }
-            }
-            (_, true) => {
-                let (sl, s0) = (mr.subtype.len(), mr.subtype[0] | 0x20);
-                for (c, sc) in cands.iter().zip(scores.iter_mut()) { if !is_dominated(*sc, rsp, rq) && c.subtype.len() == sl && (c.subtype[0] | 0x20) == s0 && crate::simd::eq_ci(mr.subtype, c.subtype) && crate::simd::eq_ci(mr.ty, c.ty) { *sc = (rsp, new_q); } }
-            }
-            (_, false) => {
-                let (sl, s0) = (mr.subtype.len(), mr.subtype[0] | 0x20);
-                for (c, sc) in cands.iter().zip(scores.iter_mut()) { if !is_dominated(*sc, rsp, rq) && c.subtype.len() == sl && (c.subtype[0] | 0x20) == s0 && crate::simd::eq_ci(mr.subtype, c.subtype) && crate::simd::eq_ci(mr.ty, c.ty) && mr.matches_params(c.params) { *sc = (rsp, new_q); } }
-            }
-        } }
+        if mr.params.is_empty() { score_media_inner::<false>(mr, cands, scores, rsp, rq, new_q); }
+        else { score_media_inner::<true>(mr, cands, scores, rsp, rq, new_q); } }
     #[inline(always)] fn score_lang_range(lr: &LanguageRange<'_>, cands: &[&[u8]], scores: &mut [(u32, u16)]) {
         let rq = lr.q; let new_q = if rq == 0 { u16::MAX } else { rq };
         if lr.tag == b"*" { for sc in scores.iter_mut() { if !is_dominated(*sc, 1, rq) { *sc = (1, new_q); } } }
@@ -399,11 +359,7 @@ def_items! {
         "Validated zero-copy RFC 9110 §12.5.4 `Accept-Language` header value.", "Zero-copy iterator over validated [`LanguageRange`] entries in an [`AcceptLanguage`] header.", "Parses and validates an RFC 9110 §12.5.4 `Accept-Language` header value.", "Returns a zero-copy iterator over parsed [`LanguageRange`] items.",
         "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for BCP 47 `tag`.", "Selects the highest-ranked language tag from `offered` per RFC 9110 §12.5.4 (`q`, then prefix specificity, then `offered` order).", "Parses and validates an RFC 9110 §12.5.4 `Accept-Language` header value in O(N) time and O(1) stack space.");
     #[doc = "Parsed zero-allocation RFC 9110 §8.4 `Content-Encoding` header value (comma-separated content-coding tokens)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct ContentEncoding<'a> { raw: &'a [u8] }
-    #[doc = "Zero-allocation iterator over validated content-coding tokens in a [`ContentEncoding`] header value."] #[derive(Clone, Debug)] pub struct ContentEncodingIter<'a>(TokenListIter<'a>);
-    impl<'a> Iterator for ContentEncodingIter<'a> {
-        type Item = &'a [u8];
-        #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.next() } }
-    impl core::iter::FusedIterator for ContentEncodingIter<'_> {}
+    crate::def_token_list_iter!("Zero-allocation iterator over validated content-coding tokens in a [`ContentEncoding`] header value.", ContentEncodingIter);
     impl<'a> ContentEncoding<'a> {
         #[doc = "Parses an RFC 9110 §8.4 `Content-Encoding` header value."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, MediaError> { parse_content_encoding(input) }
         #[doc = "Returns a zero-allocation iterator over listed content-coding token slices in wire order."] #[inline(always)] pub const fn iter(&self) -> ContentEncodingIter<'a> { ContentEncodingIter(TokenListIter::new(self.raw)) }
@@ -416,12 +372,5 @@ def_items! {
         let (raw, count, _) = validate_token_list(input, MediaError::InvalidContentEncoding)?;
         ensure!(count > 0, MediaError::InvalidContentEncoding);
         Ok(ContentEncoding { raw }) }
-    #[doc = "Formats a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `dst` without allocation."] #[inline] pub fn format_content_encoding_into(codings: &[ContentCoding], dst: &mut [u8]) -> Option<usize> {
-        let mut pos = 0usize;
-        for &c in codings {
-            let b = c.as_str().as_bytes();
-            if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; }
-            dst.get_mut(pos..pos + b.len())?.copy_from_slice(b); pos += b.len();
-        }
-        Some(pos) }
+    #[doc = "Formats a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `dst` without allocation."] #[inline] pub fn format_content_encoding_into(codings: &[ContentCoding], dst: &mut [u8]) -> Option<usize> { format_token_list_into(codings.iter().map(|c| c.as_str().as_bytes()), dst) }
 }
