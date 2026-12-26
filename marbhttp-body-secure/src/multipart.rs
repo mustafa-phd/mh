@@ -18,68 +18,290 @@ pub use marbhttp_body::multipart::{collect_multipart_bounded, collect_multipart_
 use marbhttp_body::multipart::{MultipartDecoder, MultipartEncoder};
 #[cfg(feature = "std")]
 pub use marbhttp_body::multipart::{MultipartField, MultipartPartWriter, MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};
-use marbhttp_header_secure::{bail_if, compact_items, ByteSink};
+use marbhttp_header_secure::{bail_if, ByteSink};
 
-compact_items! {
-    #[doc = "Hardened streaming multipart decoding configuration enforcing strict CRLF and conservative DoS caps."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct SecureMultipartConfig { #[doc = "Underlying multipart decoder limits (`strict_crlf` is always `true`)."] pub inner: MultipartConfig, #[doc = "Reject underscores `_` in part header names (default: `true`)."] pub strict_no_underscores: bool, #[doc = "Maximum byte length of a single part header name (default: `256`)."] pub max_header_name: usize }
-    impl SecureMultipartConfig {
-        #[doc = "Creates a new hardened configuration with conservative caps and strict CRLF enforcement."] #[inline(always)] pub const fn new() -> Self { Self { inner: MultipartConfig::new().with_max_parts(256).with_max_part_headers(32).with_max_part_header_line(4096).with_max_header_bytes_per_part(8192).with_max_total_header_bytes(32 * 1024).with_max_part_body(16 * 1024 * 1024).with_max_total_body(32 * 1024 * 1024).with_max_preamble_bytes(1024).with_max_epilogue_bytes(1024).with_strict_crlf(true), strict_no_underscores: true, max_header_name: 256 } }
-        #[doc = "Sets the underlying [`MultipartConfig`] limits while keeping `strict_crlf = true`."] #[inline(always)] pub const fn with_limits(mut self, limits: MultipartConfig) -> Self { (self.inner = limits.with_strict_crlf(true), self).1 } #[doc = "Configures whether underscores `_` are rejected in part header names."] #[inline(always)] pub const fn with_strict_no_underscores(mut self, strict: bool) -> Self { (self.strict_no_underscores = strict, self).1 } #[doc = "Configures the maximum byte length of a single part header name."] #[inline(always)] pub const fn with_max_header_name(mut self, max_header_name: usize) -> Self { (self.max_header_name = max_header_name, self).1 }
-        crate::delegate_inner_builders!(
-            with_max_parts(usize) : "Configures the maximum number of parts in a multipart stream.";
-            with_max_part_headers(usize) : "Configures the maximum number of header lines per part.";
-            with_max_part_header_line(usize) : "Configures the maximum byte length of a single part header line excluding line terminator.";
-            with_max_header_bytes_per_part(usize) : "Configures the maximum cumulative header bytes per part.";
-            with_max_total_header_bytes(usize) : "Configures the maximum cumulative header bytes across all parts.";
-            with_max_part_body(u64) : "Configures the maximum payload bytes for a single part.";
-            with_max_total_body(u64) : "Configures the maximum cumulative payload bytes across all parts.";
-            with_max_preamble_bytes(usize) : "Configures the maximum ignored preamble bytes before the first boundary.";
-            with_max_epilogue_bytes(usize) : "Configures the maximum ignored epilogue bytes after the closing boundary.";
-            with_max_boundary_len(usize) : "Configures the maximum accepted boundary byte length, clamped to RFC 2046 limit 70.";
-        ); }
-    impl Default for SecureMultipartConfig { #[inline(always)] fn default() -> Self { Self::new() } }
-    #[inline(always)] fn check_part_policy(name: &[u8], has_us: bool, ctl_ok: bool, strict_us: bool, max_name: usize) -> Result<(), MultipartError> { bail_if!(name.len() > max_name || !ctl_ok || (has_us && (strict_us || crate::matches_obfuscated(name, crate::OBF_FRAMING))), MultipartError::ForbiddenHeader); Ok(()) }
-    impl MultipartPolicy for SecureMultipartConfig {
-        #[inline(always)] fn config(&self) -> MultipartConfig { self.inner.with_strict_crlf(true) }
-        #[inline(always)] fn normalize(mut self) -> Self { self.inner = self.inner.with_strict_crlf(true); self }
-        #[inline(always)] fn max_header_name(&self) -> usize { self.max_header_name }
-        #[inline(always)] fn check_header(&self, name: &[u8], _value: &[u8], has_us: bool) -> Result<(), MultipartError> { check_part_policy(name, has_us, true, self.strict_no_underscores, self.max_header_name) }
-    }
-    #[doc = "Policy-enforcing streaming multipart decoder backed by [`MultipartDecoder`]."] pub type SecureMultipartDecoder = MultipartDecoder<SecureMultipartConfig>;
-    #[doc = "Policy-enforcing streaming multipart encoder delegating to [`MultipartEncoder`]."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureMultipartEncoder { inner: MultipartEncoder, strict_no_underscores: bool, max_header_name: usize, max_boundary_len: usize }
-    impl SecureMultipartEncoder {
-        #[doc = "Creates a new hardened multipart encoder for `boundary` and `config`."] pub fn new(boundary: &[u8], config: SecureMultipartConfig) -> Result<Self, MultipartError> { Ok(Self { inner: MultipartEncoder::new_with_max_len(boundary, config.inner.max_boundary_len)?, strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name, max_boundary_len: config.inner.max_boundary_len }) }
-        #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex RFC 2046 boundary derived from 30 caller-supplied CSPRNG bytes."] #[inline] pub const fn from_random_bytes(bytes: [u8; 30], config: SecureMultipartConfig) -> Self { Self { inner: MultipartEncoder::from_random_bytes(bytes), strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name, max_boundary_len: config.inner.max_boundary_len } }
-        #[cfg(feature = "std")] #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex boundary derived from `std::collections::hash_map::RandomState` (per-thread OS-seeded 128-bit SipHash entropy). For full 240-bit CSPRNG entropy, use [`Self::from_random_bytes`]."] #[inline] pub fn with_random_boundary(config: SecureMultipartConfig) -> Self { Self { inner: MultipartEncoder::with_random_boundary(), strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name, max_boundary_len: config.inner.max_boundary_len } }
-        #[inline] fn check_boundary(&self) -> Result<(), MultipartError> { validate_boundary(self.inner.boundary(), self.max_boundary_len) }
-        #[inline(always)] fn policy(&self) -> impl FnMut(&[u8], bool, bool) -> Result<(), MultipartError> + use<> { let (u, m) = (self.strict_no_underscores, self.max_header_name); move |n, has_us, ok| check_part_policy(n, has_us, ok, u, m) }
-        crate::delegate_methods!(inner => const boundary(&self) -> &[u8] : "Returns the validated boundary bytes."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; const is_finished(&self) -> bool : "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`."; const content_type_len(&self) -> usize : "Returns the exact byte length of the formatted `multipart/form-data; boundary=...` header value."; mut reset(&mut self) -> () : "Resets the encoder for reuse with the same boundary and policy.";);
-        #[doc = "Writes the `multipart/form-data; boundary=...` `Content-Type` header value into `out`."] #[inline] pub fn write_content_type<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, MultipartError> { self.check_boundary()?; self.inner.write_content_type(out) }
-        #[doc = "Starts a generic multipart part after validating every header against the security policy."] pub fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> { self.check_boundary()?; let p = self.policy(); self.inner.start_part_checked(headers, out, p) }
-        #[doc = "Starts a `multipart/form-data` part after validating any extra headers against the security policy."] pub fn start_form_part<'a, S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> { self.check_boundary()?; let p = self.policy(); self.inner.start_form_part_checked(name, filename, content_type, extra_headers, out, p) }
-        #[doc = "Starts a `multipart/form-data` part, safely escaping `\"` and `\\` in `name` and `filename`, after validating any extra headers against the security policy."] pub fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> { self.check_boundary()?; let p = self.policy(); self.inner.start_form_part_escaped_checked(name, filename, content_type, extra_headers, out, p) }
-        #[doc = "Starts a `multipart/form-data` part emitting an RFC 8187 `filename*=UTF-8''...` parameter after validating any extra headers against the security policy."] pub fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(&mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> { self.check_boundary()?; let p = self.policy(); self.inner.start_form_part_utf8_checked(name, filename_utf8, content_type, extra_headers, out, p) }
-        #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range`."] #[inline] pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, MultipartError> { self.check_boundary()?; self.inner.start_byterange_part(content_type, start, end, total, out) }
-        #[doc = "Writes part payload bytes directly into `out`."] #[inline] pub fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, MultipartError> { self.inner.write_body(data, out) } #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`."] #[inline] pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, MultipartError> { self.check_boundary()?; self.inner.finish(out) }
-        #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/form-data` payload."] #[inline(always)] pub const fn form_data_wire_len(boundary: &[u8], parts: &[FormPartSpec<'_>]) -> Option<u64> { MultipartEncoder::form_data_wire_len(boundary, parts) } #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/byteranges` response."] #[inline(always)] pub const fn byteranges_wire_len(boundary: &[u8], content_type: &[u8], total: u64, ranges: &[(u64, u64)]) -> Option<u64> { MultipartEncoder::byteranges_wire_len(boundary, content_type, total, ranges) }
-        #[cfg(feature = "std")] #[doc = "Wraps `writer` and this policy-enforcing encoder in a streaming [`SecureMultipartWriter`]."] #[inline(always)] pub const fn into_writer<W>(self, writer: W) -> SecureMultipartWriter<W> { MultipartWriter::from_encoder(writer, self) } }
-    impl MultipartStreamEncoder for SecureMultipartEncoder {
-        #[inline(always)] fn boundary(&self) -> &[u8] { self.inner.boundary() }
-        #[inline(always)] fn wire_written(&self) -> u64 { self.inner.wire_written() }
-        #[inline(always)] fn is_finished(&self) -> bool { self.inner.is_finished() }
-        #[inline(always)] fn content_type_len(&self) -> usize { self.inner.content_type_len() }
-        #[inline] fn write_content_type<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, MultipartError> { SecureMultipartEncoder::write_content_type(self, out) }
-        #[inline] fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> { SecureMultipartEncoder::start_part(self, headers, out) }
-        #[inline] fn start_form_part<'a, S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> { SecureMultipartEncoder::start_form_part(self, name, filename, content_type, extra_headers, out) }
-        #[inline] fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> { SecureMultipartEncoder::start_form_part_escaped(self, name, filename, content_type, extra_headers, out) }
-        #[inline] fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(&mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> { SecureMultipartEncoder::start_form_part_utf8(self, name, filename_utf8, content_type, extra_headers, out) }
-        #[inline] fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, MultipartError> { SecureMultipartEncoder::start_byterange_part(self, content_type, start, end, total, out) }
-        #[inline] fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, MultipartError> { self.inner.write_body(data, out) }
-        #[inline] fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, MultipartError> { SecureMultipartEncoder::finish(self, out) }
-    }
-    #[cfg(feature = "std")] impl RandomBoundaryEncoder for SecureMultipartEncoder { #[inline] fn from_random_bytes_default(bytes: [u8; 30]) -> Self { Self::from_random_bytes(bytes, SecureMultipartConfig::new()) } }
-    #[cfg(feature = "std")] #[doc = "Streaming multipart field reader backed by [`SecureMultipartDecoder`]."] pub type SecureMultipartReader<R, const BUF: usize = 4096> = MultipartReader<R, SecureMultipartDecoder, BUF>;
-    #[cfg(feature = "std")] #[doc = "Streaming handle to one multipart part yielded by [`SecureMultipartReader::next_field`]."] pub type SecureMultipartField<'a, R, const BUF: usize = 4096> = MultipartField<'a, R, SecureMultipartDecoder, BUF>;
-    #[cfg(feature = "std")] #[doc = "Streaming `std::io::Write` multipart writer backed by [`SecureMultipartEncoder`]."] pub type SecureMultipartWriter<W> = MultipartWriter<W, SecureMultipartEncoder>;
-    #[cfg(feature = "std")] #[doc = "Streaming `std::io::Write` handle to an active multipart part yielded by [`SecureMultipartWriter`]."] pub type SecureMultipartPartWriter<'a, W> = MultipartPartWriter<'a, W, SecureMultipartEncoder>;
+#[doc = "Hardened streaming multipart decoding configuration enforcing strict CRLF and conservative DoS caps."]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SecureMultipartConfig {
+    #[doc = "Underlying multipart decoder limits (`strict_crlf` is always `true`)."]
+    pub inner: MultipartConfig,
+    #[doc = "Reject underscores `_` in part header names (default: `true`)."]
+    pub strict_no_underscores: bool,
+    #[doc = "Maximum byte length of a single part header name (default: `256`)."]
+    pub max_header_name: usize,
 }
+impl SecureMultipartConfig {
+    #[doc = "Creates a new hardened configuration with conservative caps and strict CRLF enforcement."]
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self {
+            inner: MultipartConfig::new()
+                .with_max_parts(256)
+                .with_max_part_headers(32)
+                .with_max_part_header_line(4096)
+                .with_max_header_bytes_per_part(8192)
+                .with_max_total_header_bytes(32 * 1024)
+                .with_max_part_body(16 * 1024 * 1024)
+                .with_max_total_body(32 * 1024 * 1024)
+                .with_max_preamble_bytes(1024)
+                .with_max_epilogue_bytes(1024)
+                .with_strict_crlf(true),
+            strict_no_underscores: true,
+            max_header_name: 256,
+        }
+    }
+    #[doc = "Sets the underlying [`MultipartConfig`] limits while keeping `strict_crlf = true`."]
+    #[inline(always)]
+    pub const fn with_limits(mut self, limits: MultipartConfig) -> Self {
+        self.inner = limits.with_strict_crlf(true);
+        self
+    }
+    #[doc = "Configures whether underscores `_` are rejected in part header names."]
+    #[inline(always)]
+    pub const fn with_strict_no_underscores(mut self, strict: bool) -> Self {
+        self.strict_no_underscores = strict;
+        self
+    }
+    #[doc = "Configures the maximum byte length of a single part header name."]
+    #[inline(always)]
+    pub const fn with_max_header_name(mut self, max_header_name: usize) -> Self {
+        self.max_header_name = max_header_name;
+        self
+    }
+    crate::delegate_inner_builders!(
+        with_max_parts(usize) : "Configures the maximum number of parts in a multipart stream.";
+        with_max_part_headers(usize) : "Configures the maximum number of header lines per part.";
+        with_max_part_header_line(usize) : "Configures the maximum byte length of a single part header line excluding line terminator.";
+        with_max_header_bytes_per_part(usize) : "Configures the maximum cumulative header bytes per part.";
+        with_max_total_header_bytes(usize) : "Configures the maximum cumulative header bytes across all parts.";
+        with_max_part_body(u64) : "Configures the maximum payload bytes for a single part.";
+        with_max_total_body(u64) : "Configures the maximum cumulative payload bytes across all parts.";
+        with_max_preamble_bytes(usize) : "Configures the maximum ignored preamble bytes before the first boundary.";
+        with_max_epilogue_bytes(usize) : "Configures the maximum ignored epilogue bytes after the closing boundary.";
+        with_max_boundary_len(usize) : "Configures the maximum accepted boundary byte length, clamped to RFC 2046 limit 70.";
+    );
+}
+impl Default for SecureMultipartConfig {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+#[inline(always)]
+fn check_part_policy(name: &[u8], has_us: bool, ctl_ok: bool, strict_us: bool, max_name: usize) -> Result<(), MultipartError> {
+    bail_if!(name.len() > max_name || !ctl_ok || (has_us && (strict_us || crate::matches_obfuscated(name, crate::OBF_FRAMING))), MultipartError::ForbiddenHeader);
+    Ok(())
+}
+impl MultipartPolicy for SecureMultipartConfig {
+    #[inline(always)]
+    fn config(&self) -> MultipartConfig {
+        self.inner.with_strict_crlf(true)
+    }
+    #[inline(always)]
+    fn normalize(mut self) -> Self {
+        self.inner = self.inner.with_strict_crlf(true);
+        self
+    }
+    #[inline(always)]
+    fn max_header_name(&self) -> usize {
+        self.max_header_name
+    }
+    #[inline(always)]
+    fn check_header(&self, name: &[u8], _value: &[u8], has_us: bool) -> Result<(), MultipartError> {
+        check_part_policy(name, has_us, true, self.strict_no_underscores, self.max_header_name)
+    }
+}
+#[doc = "Policy-enforcing streaming multipart decoder backed by [`MultipartDecoder`]."]
+pub type SecureMultipartDecoder = MultipartDecoder<SecureMultipartConfig>;
+#[doc = "Policy-enforcing streaming multipart encoder delegating to [`MultipartEncoder`]."]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecureMultipartEncoder {
+    inner: MultipartEncoder,
+    strict_no_underscores: bool,
+    max_header_name: usize,
+    max_boundary_len: usize,
+}
+impl SecureMultipartEncoder {
+    #[doc = "Creates a new hardened multipart encoder for `boundary` and `config`."]
+    pub fn new(boundary: &[u8], config: SecureMultipartConfig) -> Result<Self, MultipartError> {
+        Ok(Self {
+            inner: MultipartEncoder::new_with_max_len(boundary, config.inner.max_boundary_len)?,
+            strict_no_underscores: config.strict_no_underscores,
+            max_header_name: config.max_header_name,
+            max_boundary_len: config.inner.max_boundary_len,
+        })
+    }
+    #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex RFC 2046 boundary derived from 30 caller-supplied CSPRNG bytes."]
+    #[inline]
+    pub const fn from_random_bytes(bytes: [u8; 30], config: SecureMultipartConfig) -> Self {
+        Self { inner: MultipartEncoder::from_random_bytes(bytes), strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name, max_boundary_len: config.inner.max_boundary_len }
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex boundary derived from `std::collections::hash_map::RandomState` (per-thread OS-seeded 128-bit SipHash entropy). For full 240-bit CSPRNG entropy, use [`Self::from_random_bytes`]."]
+    #[inline]
+    pub fn with_random_boundary(config: SecureMultipartConfig) -> Self {
+        Self { inner: MultipartEncoder::with_random_boundary(), strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name, max_boundary_len: config.inner.max_boundary_len }
+    }
+    #[inline]
+    fn check_boundary(&self) -> Result<(), MultipartError> {
+        validate_boundary(self.inner.boundary(), self.max_boundary_len)
+    }
+    #[inline(always)]
+    fn policy(&self) -> impl FnMut(&[u8], bool, bool) -> Result<(), MultipartError> + use<> {
+        let (u, m) = (self.strict_no_underscores, self.max_header_name);
+        move |n, has_us, ok| check_part_policy(n, has_us, ok, u, m)
+    }
+    crate::delegate_methods!(
+        inner =>
+        const boundary(&self) -> &[u8] : "Returns the validated boundary bytes.";
+        const wire_written(&self) -> u64 : "Returns total wire bytes written so far.";
+        const is_finished(&self) -> bool : "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`.";
+        const content_type_len(&self) -> usize : "Returns the exact byte length of the formatted `multipart/form-data; boundary=...` header value.";
+        mut reset(&mut self) -> () : "Resets the encoder for reuse with the same boundary and policy.";
+    );
+    #[doc = "Writes the `multipart/form-data; boundary=...` `Content-Type` header value into `out`."]
+    #[inline]
+    pub fn write_content_type<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, MultipartError> {
+        self.check_boundary()?;
+        self.inner.write_content_type(out)
+    }
+    #[doc = "Starts a generic multipart part after validating every header against the security policy."]
+    pub fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> {
+        self.check_boundary()?;
+        let p = self.policy();
+        self.inner.start_part_checked(headers, out, p)
+    }
+    #[doc = "Starts a `multipart/form-data` part after validating any extra headers against the security policy."]
+    pub fn start_form_part<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+    ) -> Result<usize, MultipartError> {
+        self.check_boundary()?;
+        let p = self.policy();
+        self.inner.start_form_part_checked(name, filename, content_type, extra_headers, out, p)
+    }
+    #[doc = "Starts a `multipart/form-data` part, safely escaping `\"` and `\\` in `name` and `filename`, after validating any extra headers against the security policy."]
+    pub fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+    ) -> Result<usize, MultipartError> {
+        self.check_boundary()?;
+        let p = self.policy();
+        self.inner.start_form_part_escaped_checked(name, filename, content_type, extra_headers, out, p)
+    }
+    #[doc = "Starts a `multipart/form-data` part emitting an RFC 8187 `filename*=UTF-8''...` parameter after validating any extra headers against the security policy."]
+    pub fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+    ) -> Result<usize, MultipartError> {
+        self.check_boundary()?;
+        let p = self.policy();
+        self.inner.start_form_part_utf8_checked(name, filename_utf8, content_type, extra_headers, out, p)
+    }
+    #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range`."]
+    #[inline]
+    pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, MultipartError> {
+        self.check_boundary()?;
+        self.inner.start_byterange_part(content_type, start, end, total, out)
+    }
+    #[doc = "Writes part payload bytes directly into `out`."]
+    #[inline]
+    pub fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, MultipartError> {
+        self.inner.write_body(data, out)
+    }
+    #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`."]
+    #[inline]
+    pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, MultipartError> {
+        self.check_boundary()?;
+        self.inner.finish(out)
+    }
+    #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/form-data` payload."]
+    #[inline(always)]
+    pub const fn form_data_wire_len(boundary: &[u8], parts: &[FormPartSpec<'_>]) -> Option<u64> {
+        MultipartEncoder::form_data_wire_len(boundary, parts)
+    }
+    #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/byteranges` response."]
+    #[inline(always)]
+    pub const fn byteranges_wire_len(boundary: &[u8], content_type: &[u8], total: u64, ranges: &[(u64, u64)]) -> Option<u64> {
+        MultipartEncoder::byteranges_wire_len(boundary, content_type, total, ranges)
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Wraps `writer` and this policy-enforcing encoder in a streaming [`SecureMultipartWriter`]."]
+    #[inline(always)]
+    pub const fn into_writer<W>(self, writer: W) -> SecureMultipartWriter<W> {
+        MultipartWriter::from_encoder(writer, self)
+    }
+}
+impl MultipartStreamEncoder for SecureMultipartEncoder {
+    #[inline(always)]
+    fn boundary(&self) -> &[u8] {
+        self.inner.boundary()
+    }
+    #[inline(always)]
+    fn wire_written(&self) -> u64 {
+        self.inner.wire_written()
+    }
+    #[inline(always)]
+    fn is_finished(&self) -> bool {
+        self.inner.is_finished()
+    }
+    #[inline(always)]
+    fn content_type_len(&self) -> usize {
+        self.inner.content_type_len()
+    }
+    #[inline]
+    fn write_content_type<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, MultipartError> {
+        SecureMultipartEncoder::write_content_type(self, out)
+    }
+    #[inline]
+    fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> {
+        SecureMultipartEncoder::start_part(self, headers, out)
+    }
+    #[inline]
+    fn start_form_part<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+    ) -> Result<usize, MultipartError> {
+        SecureMultipartEncoder::start_form_part(self, name, filename, content_type, extra_headers, out)
+    }
+    #[inline]
+    fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+    ) -> Result<usize, MultipartError> {
+        SecureMultipartEncoder::start_form_part_escaped(self, name, filename, content_type, extra_headers, out)
+    }
+    #[inline]
+    fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+    ) -> Result<usize, MultipartError> {
+        SecureMultipartEncoder::start_form_part_utf8(self, name, filename_utf8, content_type, extra_headers, out)
+    }
+    #[inline]
+    fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, MultipartError> {
+        SecureMultipartEncoder::start_byterange_part(self, content_type, start, end, total, out)
+    }
+    #[inline]
+    fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, MultipartError> {
+        self.inner.write_body(data, out)
+    }
+    #[inline]
+    fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, MultipartError> {
+        SecureMultipartEncoder::finish(self, out)
+    }
+}
+#[cfg(feature = "std")]
+impl RandomBoundaryEncoder for SecureMultipartEncoder {
+    #[inline]
+    fn from_random_bytes_default(bytes: [u8; 30]) -> Self {
+        Self::from_random_bytes(bytes, SecureMultipartConfig::new())
+    }
+}
+#[cfg(feature = "std")]
+#[doc = "Streaming multipart field reader backed by [`SecureMultipartDecoder`]."]
+pub type SecureMultipartReader<R, const BUF: usize = 4096> = MultipartReader<R, SecureMultipartDecoder, BUF>;
+#[cfg(feature = "std")]
+#[doc = "Streaming handle to one multipart part yielded by [`SecureMultipartReader::next_field`]."]
+pub type SecureMultipartField<'a, R, const BUF: usize = 4096> = MultipartField<'a, R, SecureMultipartDecoder, BUF>;
+#[cfg(feature = "std")]
+#[doc = "Streaming `std::io::Write` multipart writer backed by [`SecureMultipartEncoder`]."]
+pub type SecureMultipartWriter<W> = MultipartWriter<W, SecureMultipartEncoder>;
+#[cfg(feature = "std")]
+#[doc = "Streaming `std::io::Write` handle to an active multipart part yielded by [`SecureMultipartWriter`]."]
+pub type SecureMultipartPartWriter<'a, W> = MultipartPartWriter<'a, W, SecureMultipartEncoder>;
