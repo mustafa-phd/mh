@@ -123,17 +123,50 @@ run_miri "marbhttp-header/content_negotiation_guards" --no-default-features -p m
 
 if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header-secure/consistency" --no-default-features -p marbhttp-header-secure --test suite -- consistency
+    run_miri "marbhttp-header-secure/alloc_header_map" --no-default-features --features alloc -p marbhttp-header-secure --test header_map_and_sfv -- header_map
     run_miri "marbhttp-body/body_trait" --no-default-features -p marbhttp-body --test body_trait
+    run_miri "marbhttp-body/chunked_quick" --no-default-features -p marbhttp-body --test chunked -- wave25b_guards::chunked_long_hex_varied_sizes_and_split_reads
+    run_miri "marbhttp-body/multipart_quick" --no-default-features -p marbhttp-body --test multipart -- form_data_roundtrip_and_arbitrary_splits
+    run_miri "marbhttp-body/std_body_trait" -p marbhttp-body --test body_trait
     run_miri "marbhttp-body-secure/body_trait" --no-default-features -p marbhttp-body-secure --test body_trait
+    run_miri "marbhttp-body-secure/chunked_quick" --no-default-features -p marbhttp-body-secure --test chunked -- rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting
+    run_miri "marbhttp-body-secure/multipart_quick" --no-default-features -p marbhttp-body-secure --test multipart -- secure_multipart_encoder_policy_and_roundtrip
+    run_miri "marbhttp-body-secure/std_body_trait" -p marbhttp-body-secure --test body_trait
     run_miri "marbhttp-h2/sched" --no-default-features -p marbhttp-h2 --test sched
+    run_miri "marbhttp-h3/o1_and_qpack_refactor" --no-default-features -p marbhttp-h3 --test o1_and_qpack_refactor
 fi
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
+    for filter in \
+        chunk_size_utf8_uninit_bytes_and_uri_suite \
+        fragmented_resume_and_index_headers_validation \
+        fused_secure_headmeta_and_resume_parity \
+        lazy_http_and_uri_matrix_and_helpers \
+        public_api_compat_over64_robustness_and_chunked_resume \
+        range_cond_multi_value_and_rfc_formatter_parity \
+        short_fast_secure_host_forged_count_and_resumable_parity \
+        short_methods_non200_reasons_and_secure_host_port_ipv4_parity \
+        span_header_slice_rejects_inactive_index \
+        span_response_diff_layout_fused_and_iter_lookup \
+        span_uninit_slice_apis_diagnostics_and_config \
+        uri_and_header_index_integration
+    do
+        run_miri "marbhttp-header/suite::$filter" --no-default-features -p marbhttp-header --test suite -- "$filter"
+    done
+    run_miri "marbhttp-header/api_and_perf_parity" --no-default-features -p marbhttp-header --test api_and_perf -- perf_and_api_parity
+    run_miri "marbhttp-header/api_and_perf_guards" --no-default-features -p marbhttp-header --test api_and_perf -- perf_guards
     run_miri "marbhttp-header/parsers_uri_resume" --no-default-features -p marbhttp-header --test parsers_uri_resume
     run_miri "marbhttp-header/precondition_caching_guards" --no-default-features -p marbhttp-header --test content_and_preconditions -- precondition_caching
+    run_miri "marbhttp-header/alloc" --no-default-features --features alloc -p marbhttp-header --test suite -- uri_and_header_index_integration
     run_miri "marbhttp-header-secure" --no-default-features -p marbhttp-header-secure --lib --tests
+    run_miri "marbhttp-header-secure/alloc" --no-default-features --features alloc -p marbhttp-header-secure --lib --tests
+    run_miri "marbhttp-header-secure/std" -p marbhttp-header-secure --lib --tests
     run_miri "marbhttp-body" --no-default-features -p marbhttp-body --lib --tests
+    run_miri "marbhttp-body/alloc" --no-default-features --features alloc -p marbhttp-body --lib --tests
+    run_miri "marbhttp-body/std" -p marbhttp-body --lib --tests
     run_miri "marbhttp-body-secure" --no-default-features -p marbhttp-body-secure --lib --tests
+    run_miri "marbhttp-body-secure/alloc" --no-default-features --features alloc -p marbhttp-body-secure --lib --tests
+    run_miri "marbhttp-body-secure/std" -p marbhttp-body-secure --lib --tests
     run_miri "marbhttp-h2" --no-default-features -p marbhttp-h2 --lib --tests
     run_miri "marbhttp-h3" --no-default-features -p marbhttp-h3 --lib --tests
 fi

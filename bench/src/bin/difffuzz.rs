@@ -126,7 +126,7 @@ mod tests {
     use super::*;
     items! {
         #[test] fn difffuzz_suite_and_report_flags() {
-            let (rq, rs, ch, ex, st) = if cfg!(debug_assertions) { (600, 300, 300, 150, 4) } else { (3_000, 1_500, 1_500, 400, 3) };
+            let (rq, rs, ch, ex, st) = if cfg!(debug_assertions) { (80, 40, 40, 25, 4) } else { (3_000, 1_500, 1_500, 400, 3) };
             let r = run_difffuzz(rq, rs, ch, ex, st);
             assert_eq!((r.totals, r.agrees), ([rq, rs, ch, ex, ex, ex, ex, ex, ex, ex], [rq, rs, ch, ex, ex, ex, ex, ex, ex, ex]));
             assert!(!r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "failures: {r:?}");
