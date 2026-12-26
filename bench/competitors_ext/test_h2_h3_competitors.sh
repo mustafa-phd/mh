@@ -368,4 +368,184 @@ if ! grep -q $'^h2\thpack-decode-req\tntex-h2\t128\t95.000\t' "${mock_dir}/resul
 fi
 pass "build_and_run_c_h2_h3 and build_and_run_rust_h2_h3 complete cleanly in mocked HTTP/2 mode"
 
+# Test 6: run_h2_h3.sh must surface Rust compiler failures instead of silently skipping them
+if grep -q '"build_failed"' "${SCRIPT_DIR}/run_h2_h3.sh"; then
+    fail "run_h2_h3.sh must not silently swallow standalone Rust build failures behind skipped:build_failed"
+fi
+
+cat > "${mock_dir}/bin/cargo_compile_err" <<'EOF'
+#!/usr/bin/env bash
+cat >&2 <<'ERR'
+error[E0308]: mismatched types
+ --> src/main.rs:47:78
+error: could not compile `ntex-h2-bench` (bin "ntex-h2-bench") due to 1 previous error
+ERR
+exit 101
+EOF
+chmod +x "${mock_dir}/bin/cargo_compile_err"
+
+cat > "${mock_dir}/bin/cargo_offline_miss" <<'EOF'
+#!/usr/bin/env bash
+cat >&2 <<'ERR'
+error: no matching package named `bytes` found
+location searched: crates.io index
+note: offline mode (via `--offline`) can sometimes cause surprising resolution failures
+ERR
+exit 101
+EOF
+chmod +x "${mock_dir}/bin/cargo_offline_miss"
+
+mkdir -p "${mock_dir}/bin_err" "${mock_dir}/bin_miss"
+ln -sf "${mock_dir}/bin/cargo_compile_err" "${mock_dir}/bin_err/cargo"
+ln -sf "${mock_dir}/bin/cargo_offline_miss" "${mock_dir}/bin_miss/cargo"
+
+assert_cmd_fails "build_and_run_rust_h2_h3 must fail on compiler error in online mode" bash -c '
+    set -euo pipefail
+    source "'"${SCRIPT_DIR}"'/run_h2_h3.sh"
+    SRC_DIR="'"${mock_dir}"'/src"
+    BUILD_DIR="'"${mock_dir}"'/build"
+    PAYLOAD_DIR="'"${mock_dir}"'/payloads"
+    OFFLINE=0
+    PATH="'"${mock_dir}"'/bin_err:${PATH}" build_and_run_rust_h2_h3 "ntex-h2" "h2" "'"${mock_dir}"'/results/err_online.tsv"
+'
+if [[ "${LAST_ERR_OUT}" != *"[error] ntex-h2: standalone Rust build failed"* ]]; then
+    fail "online Rust compile failure did not emit clear [error] diagnostic: ${LAST_ERR_OUT}"
+fi
+if [[ -f "${mock_dir}/results/err_online.tsv" ]]; then
+    fail "online Rust compile failure must not emit a silent skip TSV"
+fi
+
+assert_cmd_fails "build_and_run_rust_h2_h3 must fail on compiler error even in --offline mode" bash -c '
+    set -euo pipefail
+    source "'"${SCRIPT_DIR}"'/run_h2_h3.sh"
+    SRC_DIR="'"${mock_dir}"'/src"
+    BUILD_DIR="'"${mock_dir}"'/build"
+    PAYLOAD_DIR="'"${mock_dir}"'/payloads"
+    OFFLINE=1
+    PATH="'"${mock_dir}"'/bin_err:${PATH}" build_and_run_rust_h2_h3 "ntex-h2" "h2" "'"${mock_dir}"'/results/err_offline.tsv"
+'
+if [[ "${LAST_ERR_OUT}" != *"[error] ntex-h2: standalone Rust build failed"* ]]; then
+    fail "offline Rust compile failure did not emit clear [error] diagnostic: ${LAST_ERR_OUT}"
+fi
+if [[ -f "${mock_dir}/results/err_offline.tsv" ]]; then
+    fail "offline Rust compile failure must not be misclassified as skipped:offline_cache_missing"
+fi
+
+(
+    set -euo pipefail
+    SRC_DIR="${mock_dir}/src"
+    BUILD_DIR="${mock_dir}/build"
+    PAYLOAD_DIR="${mock_dir}/payloads"
+    OFFLINE=1
+    PATH="${mock_dir}/bin_miss:${PATH}" build_and_run_rust_h2_h3 "ntex-h2" "h2" "${mock_dir}/results/offline_miss.tsv" 2>/dev/null
+)
+if ! grep -q $'^h2\thpack-decode-req\tntex-h2\t0\t0.000\t0.0000\t0.0000\tskipped:offline_cache_missing$' "${mock_dir}/results/offline_miss.tsv"; then
+    fail "offline missing Cargo cache should still emit skipped:offline_cache_missing"
+fi
+pass "build_and_run_rust_h2_h3 surfaces compiler errors in online/offline modes while preserving offline cache skips"
+
+# Test 7: Offline rustc type-check of quiche and hyperium-h3 harnesses against real bench/src/timing.rs
+if command -v rustc >/dev/null 2>&1; then
+    qdir="${tmp_dir}/check_quiche"
+    mkdir -p "${qdir}/src/h3"
+    cp "${SCRIPT_DIR}/quiche/src/main.rs" "${qdir}/src/main.rs"
+    cp "${SCRIPT_DIR}/../src/timing.rs" "${qdir}/src/timing.rs"
+    cat > "${qdir}/octets.rs" <<'RS'
+#[derive(Clone, Debug, PartialEq, Eq)] pub struct BufferTooShortError;
+pub struct Octets<'a>(&'a [u8]);
+impl<'a> Octets<'a> {
+    pub fn with_slice(b: &'a [u8]) -> Self { Self(b) }
+    pub fn cap(&self) -> usize { self.0.len() }
+    pub fn off(&self) -> usize { 0 }
+    pub fn get_varint(&mut self) -> Result<u64, BufferTooShortError> { Ok(0) }
+    pub fn get_bytes(&mut self, _n: usize) -> Result<Octets<'a>, BufferTooShortError> { Ok(Octets(&[])) }
+    pub fn len(&self) -> usize { self.0.len() }
+}
+impl AsRef<[u8]> for Octets<'_> { fn as_ref(&self) -> &[u8] { self.0 } }
+RS
+    cat > "${qdir}/src/h3/frame.rs" <<'RS'
+pub const DATA_FRAME_TYPE_ID: u64 = 0x0;
+pub const HEADERS_FRAME_TYPE_ID: u64 = 0x1;
+pub const CANCEL_PUSH_FRAME_TYPE_ID: u64 = 0x3;
+pub const SETTINGS_FRAME_TYPE_ID: u64 = 0x4;
+pub const PUSH_PROMISE_FRAME_TYPE_ID: u64 = 0x5;
+pub const GOAWAY_FRAME_TYPE_ID: u64 = 0x7;
+pub const MAX_PUSH_FRAME_TYPE_ID: u64 = 0xd;
+pub enum Frame { Data { payload: Vec<u8> }, Headers { header_block: Vec<u8> }, Other }
+impl Frame { pub fn from_bytes(_ty: u64, _len: u64, _b: &[u8]) -> super::Result<Self> { Ok(Self::Other) } }
+RS
+    cat > "${qdir}/src/h3/qpack.rs" <<'RS'
+pub struct Decoder;
+impl Decoder {
+    pub fn new() -> Self { Self }
+    pub fn decode(&mut self, _b: &[u8], _max: u64) -> super::Result<Vec<super::Header>> { Ok(Vec::new()) }
+}
+pub struct Encoder;
+impl Encoder {
+    pub fn new() -> Self { Self }
+    pub fn encode<T: super::NameValue>(&mut self, _h: &[T], _out: &mut [u8]) -> super::Result<usize> { Ok(0) }
+}
+RS
+    cat > "${qdir}/src/quic_hdr.rs" <<'RS'
+pub struct Header { pub version: u32, pub dcid: Vec<u8>, pub scid: Vec<u8> }
+impl Header { pub fn from_slice(_b: &mut [u8], _dcid_len: usize) -> Result<Self, ()> { Ok(Self { version: 1, dcid: Vec::new(), scid: Vec::new() }) } }
+RS
+    rustc --edition 2021 --crate-name octets --crate-type lib -A warnings "${qdir}/octets.rs" -o "${qdir}/liboctets.rlib"
+    rustc --edition 2021 --crate-name quiche_bench --crate-type bin --emit=metadata -A warnings \
+        --extern "octets=${qdir}/liboctets.rlib" "${qdir}/src/main.rs" -o "${qdir}/quiche_bench.rmeta"
+    pass "quiche/src/main.rs type-checks cleanly against bench/src/timing.rs"
+
+    hdir="${tmp_dir}/check_hyperium_h3"
+    mkdir -p "${hdir}/src/proto"
+    cp "${SCRIPT_DIR}/hyperium-h3/src/main.rs" "${hdir}/src/main.rs"
+    cp "${SCRIPT_DIR}/../src/timing.rs" "${hdir}/src/timing.rs"
+    cat > "${hdir}/bytes.rs" <<'RS'
+pub trait Buf { fn remaining(&self) -> usize; fn has_remaining(&self) -> bool { self.remaining() > 0 } fn advance(&mut self, cnt: usize); }
+pub trait BufMut {}
+#[derive(Clone)] pub struct Bytes(Vec<u8>);
+impl Bytes { pub fn copy_from_slice(s: &[u8]) -> Self { Self(s.to_vec()) } }
+impl Buf for Bytes { fn remaining(&self) -> usize { self.0.len() } fn advance(&mut self, _cnt: usize) {} }
+impl<T: AsRef<[u8]>> Buf for std::io::Cursor<T> { fn remaining(&self) -> usize { 0 } fn advance(&mut self, _cnt: usize) {} }
+impl BufMut for Vec<u8> {}
+RS
+    cat > "${hdir}/src/proto/coding.rs" <<'RS'
+use bytes::{Buf, BufMut};
+pub struct UnexpectedEnd;
+pub trait Decode: Sized { fn decode<B: Buf>(buf: &mut B) -> Result<Self, UnexpectedEnd>; }
+pub trait Encode { fn encode<B: BufMut>(&self, buf: &mut B); }
+RS
+    cat > "${hdir}/src/proto/varint.rs" <<'RS'
+use super::coding::{Decode, Encode, UnexpectedEnd};
+use bytes::{Buf, BufMut};
+#[derive(Copy, Clone)] pub struct VarInt(u64);
+impl VarInt {
+    pub fn from_u64(v: u64) -> Result<Self, ()> { Ok(Self(v)) }
+    pub fn into_inner(self) -> u64 { self.0 }
+}
+impl Decode for VarInt { fn decode<B: Buf>(_buf: &mut B) -> Result<Self, UnexpectedEnd> { Ok(Self(0)) } }
+impl Encode for VarInt { fn encode<B: BufMut>(&self, _buf: &mut B) {} }
+RS
+    cat > "${hdir}/src/proto/frame.rs" <<'RS'
+use bytes::Buf;
+pub struct PayloadLen(pub u64);
+pub enum FrameError { UnknownFrame { ty: u64, len: u64 }, Other }
+pub enum Frame<T> { Data(T), Headers(Vec<u8>), Other }
+impl Frame<PayloadLen> { pub fn decode<B: Buf>(_buf: &mut B) -> Result<Self, FrameError> { Ok(Self::Other) } }
+RS
+    : > "${hdir}/src/proto/push.rs"
+    : > "${hdir}/src/proto/stream.rs"
+    cat > "${hdir}/src/qpack.rs" <<'RS'
+use bytes::Buf;
+pub struct HeaderField { pub name: Vec<u8>, pub value: Vec<u8> }
+impl HeaderField { pub fn new(n: &[u8], v: &[u8]) -> Self { Self { name: n.to_vec(), value: v.to_vec() } } }
+pub struct Decoded { pub fields: Vec<HeaderField> }
+pub fn decode_stateless<R: Buf>(_r: &mut R, _max: u64) -> Result<Decoded, ()> { Ok(Decoded { fields: Vec::new() }) }
+pub fn encode_stateless<W: bytes::BufMut>(_w: &mut W, _h: &[HeaderField]) -> Result<(), ()> { Ok(()) }
+RS
+    rustc --edition 2021 --crate-name bytes --crate-type lib -A warnings "${hdir}/bytes.rs" -o "${hdir}/libbytes.rlib"
+    rustc --edition 2021 --crate-name hyperium_h3_bench --crate-type bin --emit=metadata -A warnings \
+        --extern "bytes=${hdir}/libbytes.rlib" "${hdir}/src/main.rs" -o "${hdir}/hyperium_h3_bench.rmeta"
+    pass "hyperium-h3/src/main.rs type-checks cleanly against bench/src/timing.rs"
+fi
+
 echo "All ${pass_count} H2/H3 competitor offline tests passed."
