@@ -231,3 +231,59 @@ fn o1_lazy_next_writable_stream_at_1024_streams_and_window_updates() {
     conn.feed_frame(&wire).unwrap();
     assert_eq!(conn.next_writable_stream(), Some(3));
 }
+
+#[test]
+fn priority_scheduler_unblocked_burst_gt16_and_freelist_slot_reuse() {
+    let cfg = H2Config::new().with_require_preface(false).with_max_concurrent_streams(256);
+    let mut conn = H2Connection::new(cfg);
+    let mut enc = HpackEncoder::default();
+    let mut sched = PriorityScheduler::new();
+
+    // Open 80 streams and shrink peer initial window to 0 so all 80 become flow-control blocked.
+    for i in 0..80u32 {
+        let sid = i * 2 + 1;
+        open_get_stream(&mut conn, &mut enc, sid, true);
+        let prio = StreamPriority::new((i % 8) as u8, false);
+        conn.set_stream_priority(sid, prio);
+        sched.push(sid, prio);
+    }
+    let mut wire = Vec::new();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut wire).unwrap();
+    conn.feed_frame(&wire).unwrap();
+    assert_eq!(sched.next_stream(&conn, false), None);
+
+    // Send a burst of 40 WINDOW_UPDATE frames (>16, exercising O(1) unblocked_log handoff).
+    let mut expected_unblocked = Vec::new();
+    for i in 0..40u32 {
+        let sid = (i * 2) * 2 + 1; // 1, 5, 9, ..., 157
+        let wu = enc_frame(&Frame::WindowUpdate { stream_id: sid, increment: 1024 });
+        conn.feed_frame(&wu).unwrap();
+        expected_unblocked.push(sid);
+    }
+    let mut popped = Vec::new();
+    let mut last_u = 0u8;
+    while let Some(sid) = sched.next_stream(&conn, false) {
+        let u = conn.stream_priority(sid).urgency;
+        assert!(u >= last_u, "must dispatch in non-decreasing urgency order");
+        last_u = u;
+        popped.push(sid);
+    }
+    assert_eq!(popped.len(), expected_unblocked.len());
+    popped.sort_unstable();
+    assert_eq!(popped, expected_unblocked);
+
+    // Close half the active streams out of order, then open 32 more to exercise free-list slab reuse.
+    for i in (0..40u32).rev() {
+        let sid = i * 4 + 1;
+        conn.close_local(sid);
+        assert_eq!(conn.stream_state(sid), StreamState::Closed);
+    }
+    assert_eq!(conn.active_stream_count(), 40);
+    for i in 0..32u32 {
+        let sid = 161 + i * 2;
+        open_get_stream(&mut conn, &mut enc, sid, true);
+        assert_eq!(conn.stream_state(sid), StreamState::HalfClosedRemote);
+    }
+    assert_eq!(conn.active_stream_count(), 72);
+    assert_eq!(conn.active_streams().count(), 72);
+}
