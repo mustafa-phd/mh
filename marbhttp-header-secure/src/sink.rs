@@ -35,6 +35,24 @@ compact_items! {
         #[inline(always)] fn len(&self) -> usize { self.pos }
         #[inline(always)] fn truncate(&mut self, len: usize) { if len < self.pos { self.pos = len; } } }
     #[cfg(feature = "alloc")]
+    #[doc = "Bounded growable [`ByteSink`] wrapping a `&mut Vec<u8>` with a hard `limit` in bytes."] #[derive(Debug)] pub struct BoundedVecSink<'a> { buf: &'a mut alloc::vec::Vec<u8>, limit: usize }
+    #[cfg(feature = "alloc")]
+    impl<'a> BoundedVecSink<'a> {
+        #[doc = "Wraps `buf` as a [`BoundedVecSink`] capped at `limit` total bytes."] #[inline(always)] pub fn new(buf: &'a mut alloc::vec::Vec<u8>, limit: usize) -> Self { Self { buf, limit } }
+        #[doc = "Returns the current bytes in the backing buffer."] #[inline(always)] pub fn as_slice(&self) -> &[u8] { self.buf.as_slice() }
+        #[doc = "Returns the configured byte limit."] #[inline(always)] pub const fn limit(&self) -> usize { self.limit }
+        #[doc = "Returns the remaining writable capacity before reaching `limit`."] #[inline(always)] pub fn remaining(&self) -> usize { self.limit.saturating_sub(self.buf.len()) }
+        #[doc = "Clears the backing buffer while retaining its allocation."] #[inline(always)] pub fn clear(&mut self) { self.buf.clear(); } }
+    #[cfg(feature = "alloc")]
+    impl ByteSink for BoundedVecSink<'_> {
+        #[inline(always)] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { if self.buf.len() >= self.limit { return Err(SinkOverflow); } self.buf.push(byte); Ok(()) }
+        #[inline(always)] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { if self.buf.len().saturating_add(bytes.len()) > self.limit { return Err(SinkOverflow); } self.buf.extend_from_slice(bytes); Ok(()) }
+        #[inline(always)] fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> { let end = self.buf.len().checked_add(count).filter(|&e| e <= self.limit).ok_or(SinkOverflow)?; self.buf.resize(end, 0); Ok(()) }
+        #[inline(always)] fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> { let s = self.buf.len(); let e = s.checked_add(len).filter(|&e| e <= self.limit)?; self.buf.try_reserve(len).ok()?; self.buf.resize(e, 0); Some(&mut self.buf[s..e]) }
+        #[inline(always)] fn reserve(&mut self, additional: usize) { self.buf.reserve(additional.min(self.limit.saturating_sub(self.buf.len()))); }
+        #[inline(always)] fn len(&self) -> usize { self.buf.len() }
+        #[inline(always)] fn truncate(&mut self, len: usize) { self.buf.truncate(len); } }
+    #[cfg(feature = "alloc")]
     impl ByteSink for alloc::vec::Vec<u8> {
         #[inline(always)] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { self.push(byte); Ok(()) }
         #[inline(always)] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { self.extend_from_slice(bytes); Ok(()) }

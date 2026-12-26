@@ -213,6 +213,14 @@ int main(int argc, char **argv) {
         memset(&ectx, 0, sizeof(ectx));
         rc = bench_run_loaded_payloads(payloads, count, "h3-encode", NULL, "h3", "ls-qpack", init_enc_ctx, warm_enc_ctx, bind_enc_payload, encode_once, cleanup_enc_ctx, &ectx);
     }
+    if (rc == 0) {
+        /* ls-qpack is a QPACK codec library with no HTTP/3 request validator or connection state machine. */
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(payloads[i].kind, "h3-validate") == 0 || strcmp(payloads[i].kind, "h3-conn") == 0) {
+                bench_emit_skipped("h3", payloads[i].name, "ls-qpack", payloads[i].wire_bytes, "qpack_codec_only");
+            }
+        }
+    }
     bench_free_payloads(payloads, count);
     return rc;
 }

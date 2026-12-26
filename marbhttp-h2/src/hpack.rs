@@ -6,9 +6,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub use marbhttp_header_secure::binary_http::IndexingMode;
 use marbhttp_header_secure::{
     binary_http::{
-        copy_short_padded, encode_string_prefixed_vec, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_sensitive_header, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar,
-        BinaryRequestHead, DynamicArena, FieldBlock, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN,
-        PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
+        copy_short_padded, encode_string_prefixed_vec, eq_bytes_swar, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_sensitive_header, is_valid_strict_header_name, is_valid_strict_header_value,
+        is_valid_strict_pchar, BinaryRequestHead, DynamicArena, FieldBlock, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD,
+        PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
     },
     host_valid,
     huffman::{huffman_decode_into_slice_checked, huffman_encode_into_slice, HuffmanError, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE},
@@ -175,34 +175,6 @@ fn diff_le44(a: &[u8; 44], b: &[u8], n: usize) -> u64 {
     }
 }
 #[inline(always)]
-fn eq_bytes_eq_len(a: &[u8], b: &[u8]) -> bool {
-    let n = a.len();
-    if n >= 32 {
-        let (la, lb) = (a.last_chunk::<32>().unwrap(), b.last_chunk::<32>().unwrap());
-        let mut acc = [0u64; 4];
-        for i in 0..4 {
-            acc[i] = xor8(la[i * 8..].first_chunk::<8>().unwrap(), lb[i * 8..].first_chunk::<8>().unwrap());
-        }
-        let ((ca, _), (cb, _)) = (a.as_chunks::<32>(), b.as_chunks::<32>());
-        for (x, y) in ca.iter().zip(cb) {
-            for i in 0..4 {
-                acc[i] |= xor8(x[i * 8..].first_chunk::<8>().unwrap(), y[i * 8..].first_chunk::<8>().unwrap());
-            }
-        }
-        (acc[0] | acc[1] | acc[2] | acc[3]) == 0
-    } else if n >= 8 {
-        let mut d = xor8(a.first_chunk::<8>().unwrap(), b.first_chunk::<8>().unwrap()) | xor8(a.last_chunk::<8>().unwrap(), b.last_chunk::<8>().unwrap());
-        if n > 16 {
-            d |= xor8(a[8..].first_chunk::<8>().unwrap(), b[8..].first_chunk::<8>().unwrap()) | xor8(a[n - 16..].first_chunk::<8>().unwrap(), b[n - 16..].first_chunk::<8>().unwrap());
-        }
-        d == 0
-    } else if n >= 4 {
-        (xor4(a.first_chunk::<4>().unwrap(), b.first_chunk::<4>().unwrap()) | xor4(a.last_chunk::<4>().unwrap(), b.last_chunk::<4>().unwrap())) == 0
-    } else {
-        n == 0 || ((a[0] ^ b[0]) | (a[n >> 1] ^ b[n >> 1]) | (a[n - 1] ^ b[n - 1])) == 0
-    }
-}
-#[inline(always)]
 fn push_wire_fast(wire: &[u8; ENC_SEC_WIRE_MAX], wlen: usize, out: &mut Vec<u8>) {
     let (start, avail) = (out.len(), out.capacity() - out.len());
     if wlen <= 16 && avail >= 16 {
@@ -239,17 +211,11 @@ fn copy_short_inline(dst: &mut [u8], src: &[u8]) {
 }
 #[inline(always)]
 fn huff_slot_idx(s: &[u8]) -> usize {
-    let n = s.len();
-    let w =
-        if n >= 4 { u32::from_ne_bytes(*s.first_chunk::<4>().unwrap()) ^ u32::from_ne_bytes(*s.last_chunk::<4>().unwrap()).rotate_left(13) } else { (s[0] as u32) | ((s[n >> 1] as u32) << 8) | ((s[n - 1] as u32) << 16) };
-    (((w ^ ((n as u32) << 24)).wrapping_mul(0x9E37_79B1)) >> 27) as usize
+    (fast_hash_slice(s) as usize) & (HUFF_DEC_CACHE_SLOTS - 1)
 }
 #[inline(always)]
 fn field_slot_idx(s: &[u8]) -> usize {
-    let n = s.len();
-    let w =
-        if n >= 4 { u32::from_ne_bytes(*s.first_chunk::<4>().unwrap()) ^ u32::from_ne_bytes(*s.last_chunk::<4>().unwrap()).rotate_left(13) } else { (s[0] as u32) | ((s[n >> 1] as u32) << 8) | ((s[n - 1] as u32) << 16) };
-    (((w ^ ((n as u32) << 24)).wrapping_mul(0x9E37_79B1)) >> 26) as usize
+    (fast_hash_slice(s) as usize) & (FIELD_CACHE_SLOTS - 1)
 }
 #[inline(always)]
 fn quick_wire_sig(block: &[u8], dyn_gen: u64) -> u64 {
@@ -300,10 +266,6 @@ fn is_vchar_sp_inline(v: &[u8]) -> bool {
     } else {
         v.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0
     }
-}
-#[inline(always)]
-fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && eq_bytes_eq_len(a, b)
 }
 #[inline(always)]
 fn copy_padded_32(dst: &mut [u8], src: &[u8], len: usize) {
@@ -523,7 +485,7 @@ fn find_static_pseudo(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
     match name.len() {
         5 if name == b":path" => Some(if value == b"/" {
             (4, true)
-        } else if eq_bytes(value, b"/index.html") {
+        } else if eq_bytes_swar(value, b"/index.html") {
             (5, true)
         } else {
             (4, false)
@@ -555,7 +517,7 @@ fn find_static_pseudo(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
             }),
             _ => None,
         },
-        10 if eq_bytes(name, b":authority") => Some((1, value.is_empty())),
+        10 if eq_bytes_swar(name, b":authority") => Some((1, value.is_empty())),
         _ => None,
     }
 }
@@ -567,9 +529,9 @@ fn find_static_non_pseudo_exact(name: &[u8], value: &[u8]) -> Option<u8> {
             return None;
         }
         let idx = STATIC_NAME_HASH[static_name_slot(name)] as usize;
-        return (idx != 0 && idx != 16 && eq_bytes(STATIC_TABLE[idx - 1].0, name)).then_some(0x80 | (idx as u8));
+        return (idx != 0 && idx != 16 && eq_bytes_swar(STATIC_TABLE[idx - 1].0, name)).then_some(0x80 | (idx as u8));
     }
-    (value.len() == 13 && name.len() == 15 && eq_bytes(value, b"gzip, deflate") && eq_bytes(name, b"accept-encoding")).then_some(0x80 | 16)
+    (value.len() == 13 && name.len() == 15 && eq_bytes_swar(value, b"gzip, deflate") && eq_bytes_swar(name, b"accept-encoding")).then_some(0x80 | 16)
 }
 #[inline(always)]
 fn find_static_exact_warm(name: &[u8], value: &[u8]) -> Option<u8> {
@@ -596,7 +558,7 @@ fn find_static(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
         return find_static_pseudo(name, value);
     }
     let idx = STATIC_NAME_HASH[static_name_slot(name)] as usize;
-    (idx != 0 && eq_bytes(STATIC_TABLE[idx - 1].0, name)).then(|| (idx, if idx == 16 { eq_bytes(value, b"gzip, deflate") } else { value.is_empty() }))
+    (idx != 0 && eq_bytes_swar(STATIC_TABLE[idx - 1].0, name)).then(|| (idx, if idx == 16 { eq_bytes_swar(value, b"gzip, deflate") } else { value.is_empty() }))
 }
 #[inline(always)]
 const fn static_span_header(m: u32) -> SpanHeader {
@@ -690,7 +652,7 @@ fn push_str_staged<const N: usize>(stage: &mut [u8; N], pos: &mut usize, out: &m
                 && let Some(hc) = huff_cache
             {
                 let slot = &mut hc[huff_slot_idx(s)];
-                if (slot.in_len as usize) == slen && eq_bytes_eq_len(&slot.input[..slen], s) {
+                if (slot.in_len as usize) == slen && eq_bytes_swar(&slot.input[..slen], s) {
                     let wl = slot.wire_len as usize;
                     copy_short_inline(&mut stage[p..p + wl], &slot.wire[..wl]);
                     *pos = p + wl;
@@ -1184,7 +1146,7 @@ impl HpackDecoder {
                     None => Self::alloc_cache(cache),
                 };
                 let slot = &mut dc.huff[huff_slot_idx(raw)];
-                if (slot.raw_len as usize) == rl && eq_bytes_eq_len(&slot.raw[..rl], raw) {
+                if (slot.raw_len as usize) == rl && eq_bytes_swar(&slot.raw[..rl], raw) {
                     let dl = slot.dec_len as usize;
                     if pos + dl > FIELD_BLOCK_INLINE_BUF {
                         return Ok(None);
@@ -1261,7 +1223,7 @@ impl HpackDecoder {
                 };
                 let fidx = field_slot_idx(field_wire);
                 let slot = &dc.fields[fidx];
-                if (slot.wire_len as usize) == fw_len && eq_bytes_eq_len(&slot.wire[..fw_len], field_wire) {
+                if (slot.wire_len as usize) == fw_len && eq_bytes_swar(&slot.wire[..fw_len], field_wire) {
                     let total = slot.total as usize;
                     if bpos + total > FIELD_BLOCK_INLINE_BUF {
                         return Ok(None);
@@ -1368,7 +1330,7 @@ impl HpackDecoder {
                         | ((u16::from_ne_bytes([scratch.static_indices[4], scratch.static_indices[5]]) ^ u16::from_ne_bytes([block[4], block[5]])) as u32))
                         == 0
                 } else {
-                    eq_bytes_eq_len(&scratch.static_indices[..len], block)
+                    eq_bytes_swar(&scratch.static_indices[..len], block)
                 }
             {
                 return Ok(());
@@ -1480,7 +1442,7 @@ impl HpackDecoder {
             && let Some(cache) = self.cache.as_deref()
         {
             let slot = &cache.blocks[0];
-            if (((slot.wire_len as usize) ^ len) | (((slot.dyn_gen ^ self.dyn_gen) & slot.dyn_gen_mask) as usize)) == 0 && max_list >= (slot.list_size as usize) && eq_bytes_eq_len(&slot.wire[..len], block) {
+            if (((slot.wire_len as usize) ^ len) | (((slot.dyn_gen ^ self.dyn_gen) & slot.dyn_gen_mask) as usize)) == 0 && max_list >= (slot.list_size as usize) && eq_bytes_swar(&slot.wire[..len], block) {
                 if scratch.block_stamp != slot.stamp {
                     Self::copy_block_slot(slot, scratch);
                 }
@@ -1993,7 +1955,7 @@ impl HpackEncoder {
                 if rel < count {
                     let off = entries[head.wrapping_add(rel) & emask].off as usize;
                     let e = &buf[off..off + nl + vl];
-                    if eq_bytes_eq_len(&e[nl..], value) && eq_bytes_eq_len(&e[..nl], name) {
+                    if eq_bytes_swar(&e[nl..], value) && eq_bytes_swar(&e[..nl], name) {
                         return Some(STATIC_TABLE.len() + 1 + (inserted.wrapping_sub(s.tag)) as usize);
                     }
                 }
@@ -2018,7 +1980,7 @@ impl HpackEncoder {
                 let rel = s.tag.wrapping_sub(1).wrapping_sub(dropped) as usize;
                 if rel < count {
                     let e = entries[head.wrapping_add(rel) & emask];
-                    if e.meta == 0 && (e.name_len as usize) == name.len() && eq_bytes_eq_len(&buf[e.off as usize..e.off as usize + name.len()], name) {
+                    if e.meta == 0 && (e.name_len as usize) == name.len() && eq_bytes_swar(&buf[e.off as usize..e.off as usize + name.len()], name) {
                         return Some(STATIC_TABLE.len() + 1 + (inserted.wrapping_sub(s.tag)) as usize);
                     }
                 }

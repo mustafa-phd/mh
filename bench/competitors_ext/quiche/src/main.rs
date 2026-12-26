@@ -41,6 +41,8 @@ fn main() {
         if matches!(p.kind.as_str(), "h3" | "h3-encode") && p.init.is_some() { timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_dynamic_table"); continue; }
         match (p.kind.as_str(), p.name.as_str()) {
             ("h3", _) => { let mut dec = h3::qpack::Decoder::new(); timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_qpack_once(&mut dec, black_box(&p.raw), p.expected_count)); }
+            ("h3-validate", _) => timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_standalone_h3_validator"),
+            ("h3-conn", _) => timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_standalone_h3_conn"),
             ("h3-encode", _) => { let (hs, mut enc, mut out): (Vec<_>, _, _) = (timing::parse_kv_headers(&p.raw).into_iter().map(|(k, v)| h3::Header::new(k, v)).collect(), h3::qpack::Encoder::new(), vec![0u8; 4096]); timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || enc.encode(black_box(&hs), &mut out).unwrap_or(0)); }
             ("h3-frame", "marb-h3-frame-data-large") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_h3_frames_once(black_box(&p.raw), p.expected_count)),
             ("h3-frame", "h3_frame_header_decode") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_h3_frame_header_once(black_box(&p.raw))),
