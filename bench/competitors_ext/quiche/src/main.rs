@@ -10,7 +10,9 @@ mod h3 {
     impl NameValue for Header { fn name(&self) -> &[u8] { &self.0 } fn value(&self) -> &[u8] { &self.1 } }
     pub mod frame; pub mod qpack;
 }
-mod quic_hdr; mod timing;
+mod h3_harness;
+mod quic_hdr;
+mod timing;
 use h3::NameValue;
 
 fn decode_qpack_once(dec: &mut h3::qpack::Decoder, buf: &[u8], exp: usize) -> usize { dec.decode(buf, 65_536).ok().filter(|h| h.len() == exp).map_or(0, |h| h.iter().map(|x| x.name().len() + x.value().len()).sum()) }
@@ -38,28 +40,75 @@ fn decode_h3_frames_once(buf: &[u8], exp: usize) -> usize {
 }
 fn main() {
     for p in &timing::init_ext_bench("quiche-bench") {
-        if matches!(p.kind.as_str(), "h3" | "h3-encode") && p.init.is_some() { timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_dynamic_table"); continue; }
+        if h3_harness::skip_dynamic_h3(p, "quiche", "no_dynamic_table") {
+            continue;
+        }
         match (p.kind.as_str(), p.name.as_str()) {
-            ("h3", _) => { let mut dec = h3::qpack::Decoder::new(); timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_qpack_once(&mut dec, black_box(&p.raw), p.expected_count)); }
+            ("h3", _) => {
+                let mut dec = h3::qpack::Decoder::new();
+                timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || {
+                    decode_qpack_once(&mut dec, black_box(&p.raw), p.expected_count)
+                });
+            }
             ("h3-varied", _) => {
-                let items = timing::unpack_varied_payloads(&p.raw); let wb = items.first().map_or(p.wire_bytes, |b| b.len());
-                if p.init.is_some() { timing::print_tsv_skipped("h3", &p.name, "quiche", wb, "no_dynamic_table"); }
-                else { let mut dec = h3::qpack::Decoder::new(); timing::run_ext_varied_row("h3", &p.name, "quiche", items.len(), wb, |i| decode_qpack_once(&mut dec, black_box(items[i]), p.expected_count)); }
+                let mut dec = h3::qpack::Decoder::new();
+                h3_harness::run_h3_varied_decode(p, "quiche", "no_dynamic_table", |buf, exp| {
+                    decode_qpack_once(&mut dec, buf, exp)
+                });
             }
-            ("h3-validate", _) => timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_standalone_h3_validator"),
-            ("h3-conn", _) => timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_standalone_h3_conn"),
-            ("h3-conn-varied", _) => { let items = timing::unpack_varied_payloads(&p.raw); timing::print_tsv_skipped("h3", &p.name, "quiche", items.first().map_or(p.wire_bytes, |b| b.len()), "no_standalone_h3_conn"); }
-            ("h3-encode", _) => { let (hs, mut enc, mut out): (Vec<_>, _, _) = (timing::parse_kv_headers(&p.raw).into_iter().map(|(k, v)| h3::Header::new(k, v)).collect(), h3::qpack::Encoder::new(), vec![0u8; 4096]); timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || enc.encode(black_box(&hs), &mut out).unwrap_or(0)); }
+            ("h3-validate", _) => {
+                timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_standalone_h3_validator")
+            }
+            ("h3-conn", _) => {
+                timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_standalone_h3_conn")
+            }
+            ("h3-conn-varied", _) => h3_harness::skip_h3_conn_varied(p, "quiche"),
+            ("h3-encode", _) => {
+                let (hs, mut enc, mut out): (Vec<_>, _, _) = (
+                    timing::parse_kv_headers(&p.raw)
+                        .into_iter()
+                        .map(|(k, v)| h3::Header::new(k, v))
+                        .collect(),
+                    h3::qpack::Encoder::new(),
+                    vec![0u8; 4096],
+                );
+                timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || {
+                    enc.encode(black_box(&hs), &mut out).unwrap_or(0)
+                });
+            }
             ("h3-encode-varied", _) => {
-                let items = timing::unpack_varied_payloads(&p.raw); let wb = items.first().map_or(p.wire_bytes, |b| b.len());
-                if p.init.is_some() { timing::print_tsv_skipped("h3", &p.name, "quiche", wb, "no_dynamic_table"); }
-                else { let (batches, mut enc, mut out): (Vec<Vec<_>>, _, _) = (items.iter().map(|b| timing::parse_kv_headers(b).into_iter().map(|(k, v)| h3::Header::new(k, v)).collect()).collect(), h3::qpack::Encoder::new(), vec![0u8; 4096]); timing::run_ext_varied_row("h3", &p.name, "quiche", batches.len(), wb, |i| enc.encode(black_box(batches[i].as_slice()), &mut out).unwrap_or(0)); }
+                let (mut enc, mut out) = (h3::qpack::Encoder::new(), vec![0u8; 4096]);
+                h3_harness::run_h3_varied_encode(p, "quiche", "no_dynamic_table", h3::Header::new, |hs| {
+                    enc.encode(hs, &mut out).unwrap_or(0)
+                });
             }
-            ("h3-frame", "marb-h3-frame-data-large") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_h3_frames_once(black_box(&p.raw), p.expected_count)),
-            ("h3-frame", "h3_frame_header_decode") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_h3_frame_header_once(black_box(&p.raw))),
-            ("quic", "quic_varint_decode") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_quic_varint_once(black_box(&p.raw), p.expected_count)),
-            ("quic", "quic_initial_header_decode") => { let mut s = p.raw.clone(); timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_quic_header_once(black_box(&mut s), 0)); }
-            ("quic", "quic_short_header_decode") => { let mut s = p.raw.clone(); timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_quic_header_once(black_box(&mut s), 8)); }
+            ("h3-frame", "marb-h3-frame-data-large") => {
+                timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || {
+                    decode_h3_frames_once(black_box(&p.raw), p.expected_count)
+                })
+            }
+            ("h3-frame", "h3_frame_header_decode") => {
+                timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || {
+                    decode_h3_frame_header_once(black_box(&p.raw))
+                })
+            }
+            ("quic", "quic_varint_decode") => {
+                timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || {
+                    decode_quic_varint_once(black_box(&p.raw), p.expected_count)
+                })
+            }
+            ("quic", "quic_initial_header_decode") => {
+                let mut s = p.raw.clone();
+                timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || {
+                    decode_quic_header_once(black_box(&mut s), 0)
+                });
+            }
+            ("quic", "quic_short_header_decode") => {
+                let mut s = p.raw.clone();
+                timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || {
+                    decode_quic_header_once(black_box(&mut s), 8)
+                });
+            }
             _ => {}
         }
     }

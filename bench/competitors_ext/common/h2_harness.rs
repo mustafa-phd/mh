@@ -66,25 +66,34 @@ macro_rules! define_h2_harness {
                 }
                 if pos != self.wire.len() || frames != self.expected_frames || !self.open_streams.is_empty() { 0 } else { pos + acc }
             }
-            fn step(&mut self) -> usize {
-                if self.iters >= self.reset_iters { (self.dec, self.iters, self.next_sid, self.last_sid, self.conn_window) = (hpack::Decoder::new(4096), 0, 1, 0, 65_535); self.open_streams.clear(); }
+            fn prepare_iter(&mut self) -> u32 {
+                if self.iters >= self.reset_iters {
+                    (self.dec, self.iters, self.next_sid, self.last_sid, self.conn_window) =
+                        (hpack::Decoder::new(4096), 0, 1, 0, 65_535);
+                    self.open_streams.clear();
+                }
                 let base = self.next_sid;
-                for &(off, slot) in &self.stream_slots { self.wire[off..off + 4].copy_from_slice(&((base + slot * 2) & 0x7fff_ffff).to_be_bytes()); }
                 (self.next_sid, self.iters) = (self.next_sid + self.sid_stride, self.iters + 1);
+                base
+            }
+            fn step(&mut self) -> usize {
+                let base = self.prepare_iter();
+                for &(off, slot) in &self.stream_slots {
+                    self.wire[off..off + 4].copy_from_slice(&((base + slot * 2) & 0x7fff_ffff).to_be_bytes());
+                }
                 self.process_wire()
             }
             fn step_wire(&mut self, src: &[u8]) -> usize {
-                if self.iters >= self.reset_iters { (self.dec, self.iters, self.next_sid, self.last_sid, self.conn_window) = (hpack::Decoder::new(4096), 0, 1, 0, 65_535); self.open_streams.clear(); }
+                let base = self.prepare_iter();
                 self.wire.clear();
                 self.wire.extend_from_slice(src);
-                let sid_bytes = (self.next_sid & 0x7fff_ffff).to_be_bytes();
+                let sid_bytes = (base & 0x7fff_ffff).to_be_bytes();
                 let mut pos = 0usize;
                 while pos + 9 <= self.wire.len() {
                     let fl = u24_be(&self.wire[pos..]);
                     self.wire[pos + 5..pos + 9].copy_from_slice(&sid_bytes);
                     pos += 9 + fl;
                 }
-                (self.next_sid, self.iters) = (self.next_sid + self.sid_stride, self.iters + 1);
                 self.process_wire()
             }
         }
