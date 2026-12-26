@@ -532,5 +532,39 @@ mod sse_form_relocated_and_api_coverage {
                 assert!(sio.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::ConnectionAborted) && !format!("{sio}").is_empty());
             }
         }
+
+        #[test] fn form_encoder_overflow_precedence_and_bitmask_parity() {
+            use marbhttp_body::form::{FormConfig, FormEncoder, FormError};
+            use marbhttp_header_secure::SliceSink;
+
+            // NullByte > InvalidUtf8 > TotalBytesTooLarge even when sink overflows.
+            let cfg = FormConfig::new().with_max_total_bytes(4).with_reject_nul(true).with_require_utf8(true);
+            let mut tiny = [0u8; 2];
+            let mut enc = FormEncoder::new();
+            assert_eq!(enc.field_checked(b"\xff\x00long", b"val", &cfg, &mut SliceSink::new(&mut tiny)), Err(FormError::NullByte));
+            assert_eq!(enc.field_checked(b"key", b"\xff\x00long", &cfg, &mut SliceSink::new(&mut tiny)), Err(FormError::NullByte));
+            assert_eq!(enc.field_checked(b"\xfflong", b"val", &cfg, &mut SliceSink::new(&mut tiny)), Err(FormError::InvalidUtf8));
+            assert_eq!(enc.field_checked(b"key", b"\xfflong", &cfg, &mut SliceSink::new(&mut tiny)), Err(FormError::InvalidUtf8));
+            assert_eq!(enc.field_checked(b"longkey", b"val", &cfg, &mut SliceSink::new(&mut tiny)), Err(FormError::TotalBytesTooLarge));
+            assert_eq!(enc.field_checked(b"a", b"b", &cfg, &mut SliceSink::new(&mut tiny)), Err(FormError::SinkOverflow));
+
+            // Verify FORM_SAFE_MASK matches WHATWG application/x-www-form-urlencoded safe set for all 0..=255.
+            for b in 0u8..=255 {
+                let mut out = [0u8; 16];
+                let mut sink = SliceSink::new(&mut out);
+                let mut e = FormEncoder::new();
+                e.field(b"k", &[b], &mut sink).unwrap();
+                let val = &sink.as_slice()[2..];
+                let expected_safe = b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_');
+                if expected_safe {
+                    assert_eq!(val, &[b], "byte {b:#x} should be unescaped");
+                } else if b == b' ' {
+                    assert_eq!(val, b"+");
+                } else {
+                    assert_eq!(val.len(), 3, "byte {b:#x} should be percent-encoded");
+                    assert_eq!(val[0], b'%');
+                }
+            }
+        }
     }
 }

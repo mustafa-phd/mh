@@ -65,9 +65,11 @@ compact_items! {
         Ok((&raw[v0..*i], ExtValue { charset, language: (!lang.is_empty()).then_some(lang), value: &raw[val_start..*i] })) }
     #[doc = "Parses and validates an RFC 8187 extended parameter value (`charset'lang'value`)."] #[doc(hidden)] #[inline] pub fn _parse_ext_value(raw: &[u8]) -> Result<ExtValue<'_>, DispositionError> { parse_ext_value_impl::<false, false>(raw, &mut 0).map(|(_, ev)| ev) }
     impl<'a> ExtValue<'a> {
-        #[doc = "Percent-decodes this RFC 8187 value into `out`, validating UTF-8 when `charset` is `UTF-8`."]
-        pub fn decode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
-            let is_utf8 = self.charset.eq_ignore_ascii_case(b"utf-8");
+        #[doc = "Internal parameterized RFC 8187 percent-decoder supporting optional inline UTF-8 validation and strict HTAB rejection."]
+        #[doc(hidden)]
+        pub fn _decode_with<const VALIDATE_UTF8: bool, const REJECT_TAB: bool, S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
+            let is_utf8 = VALIDATE_UTF8 && self.charset.eq_ignore_ascii_case(b"utf-8");
+            let bad_ctl = if REJECT_TAB { is_encode_ctl } else { is_ctl_byte };
             if out.is_unbounded() { out.reserve(self.value.len()); }
             write_atomic(out, |o| {
                 let (val, mut i, mut utf8) = (self.value, 0usize, crate::Utf8ByteStepper::new());
@@ -85,12 +87,15 @@ compact_items! {
                         ensure!(hi != 0xFF && lo != 0xFF, DispositionError::InvalidPercentEncoding);
                         i += 3; (hi << 4) | lo
                     } else { let c = val[i]; i += 1; c };
-                    bail_if!(is_ctl_byte(b), DispositionError::ControlChar);
+                    bail_if!(bad_ctl(b), DispositionError::ControlChar);
                     if is_utf8 { ensure!(utf8.push(b), DispositionError::InvalidUtf8); }
                     o.try_push(b)?;
                 }
                 if is_utf8 { ensure!(utf8.is_complete(), DispositionError::InvalidUtf8); }
-                Ok(()) }) } }
+                Ok(()) }) }
+        #[doc = "Percent-decodes this RFC 8187 value into `out`, validating UTF-8 when `charset` is `UTF-8`."]
+        #[inline]
+        pub fn decode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> { self._decode_with::<true, false, S>(out) } }
     #[doc = "Parsed RFC 6266 `Content-Disposition` header value."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct ContentDisposition<'a> { #[doc = "Disposition type (`inline`, `attachment`, `form-data`, or custom token)."] pub kind: DispositionType<'a>, #[doc = "Optional `name` parameter value (raw slice; may contain `\\` escapes when `name_quoted` is `true`)."] pub name: Option<&'a [u8]>, #[doc = "Whether `name` was encoded as an HTTP quoted-string."] pub name_quoted: bool, #[doc = "Optional `filename` parameter value (raw slice; may contain `\\` escapes when `filename_quoted` is `true`)."] pub filename: Option<&'a [u8]>, #[doc = "Whether `filename` was encoded as an HTTP quoted-string."] pub filename_quoted: bool, #[doc = "Optional RFC 8187 `filename*` extended parameter."] pub filename_ext: Option<ExtValue<'a>> }
     type ParsedDispositionInner<'a> = (&'a [u8], Option<&'a [u8]>, bool, Option<&'a [u8]>, bool, Option<(&'a [u8], ExtValue<'a>)>);

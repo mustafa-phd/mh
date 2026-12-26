@@ -42,6 +42,7 @@ compact_items! {
     }
 
     /// Error returned when encoding and inserting/appending a [`TypedHeader`] into a header container.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum TypedInsertError<E> {
         /// Encoding the typed header value into a [`ByteSink`] failed.

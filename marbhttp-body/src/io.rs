@@ -225,38 +225,52 @@ compact_items! {
                 Err(e) => Err(e),
             }
         }
-        #[doc = "Collects all remaining payload bytes and validated trailers into a [`CollectedBody`], enforcing a hard `max_bytes` limit while preserving pipelined bytes in [`Self::buffered`]."]
-        pub fn collect_bounded(&mut self, max_bytes: u64) -> Result<CollectedBody, LimitedError<io::Error>> {
-            let hint = self.size_hint();
-            if hint.lower > max_bytes { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
-            let (mut out, mut remaining) = (CollectedBody { body: std::vec::Vec::with_capacity(hint.lower.min(max_bytes).min(64 * 1024) as usize), trailers: std::vec::Vec::new() }, max_bytes);
+        fn read_into_bounded<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64) -> Result<(), LimitedError<io::Error>> {
+            let mut remaining = max_bytes;
             if self.data_pos < self.data_end {
                 let chunk = self.data_window();
                 let n = chunk.len();
-                if (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
-                out.body.extend_from_slice(chunk); remaining -= n as u64; self.clear_window();
+                if CHECK && (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+                dst.extend_from_slice(chunk);
+                if CHECK { remaining -= n as u64; }
+                self.clear_window();
             }
-            if self.decoder.is_cl_kind() && !self.decoder.is_done() {
+            if self.decoder.is_done() { return Ok(()); }
+            if self.decoder.is_cl_kind() {
                 if !self.buf.is_empty() {
                     let chunk = self.fill_buf().map_err(LimitedError::Inner)?;
                     if !chunk.is_empty() {
                         let n = chunk.len();
-                        if (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
-                        out.body.extend_from_slice(chunk); remaining -= n as u64; self.consume(n);
+                        if CHECK && (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+                        dst.extend_from_slice(chunk);
+                        if CHECK { remaining -= n as u64; }
+                        self.consume(n);
                     }
                 }
                 if self.buf.is_empty() {
-                    if self.decoder.remaining().unwrap_or(0) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
-                    self.read_cl_direct_into(&mut out.body).map_err(LimitedError::Inner)?;
-                    return Ok(out);
+                    if CHECK && self.decoder.remaining().unwrap_or(0) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+                    return self.read_cl_direct_into(dst).map_err(LimitedError::Inner);
                 }
             }
             loop {
-                let chunk = self.fill_buf().map_err(LimitedError::Inner)?; if chunk.is_empty() { break; }
-                let n = chunk.len(); if (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
-                out.body.extend_from_slice(chunk); remaining -= n as u64; self.consume(n);
+                let chunk = self.fill_buf().map_err(LimitedError::Inner)?;
+                if chunk.is_empty() { break; }
+                let n = chunk.len();
+                if CHECK && (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+                dst.extend_from_slice(chunk);
+                if CHECK { remaining -= n as u64; }
+                self.consume(n);
             }
-            if !self.trailers.is_empty() { out.trailers = self.take_trailers(); } Ok(out)
+            Ok(())
+        }
+        #[doc = "Collects all remaining payload bytes and validated trailers into a [`CollectedBody`], enforcing a hard `max_bytes` limit while preserving pipelined bytes in [`Self::buffered`]."]
+        pub fn collect_bounded(&mut self, max_bytes: u64) -> Result<CollectedBody, LimitedError<io::Error>> {
+            let hint = self.size_hint();
+            if hint.lower > max_bytes { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+            let mut out = CollectedBody { body: std::vec::Vec::with_capacity(hint.lower.min(max_bytes).min(64 * 1024) as usize), trailers: std::vec::Vec::new() };
+            self.read_into_bounded::<true>(&mut out.body, max_bytes)?;
+            if !self.trailers.is_empty() { out.trailers = self.take_trailers(); }
+            Ok(out)
         }
     }
     impl<R: Read, P: BodyPolicy, const BUF: usize> Read for BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
@@ -278,25 +292,13 @@ compact_items! {
         }
         fn read_to_end(&mut self, buf: &mut std::vec::Vec<u8>) -> io::Result<usize> {
             let start = buf.len();
-            if self.data_pos < self.data_end { buf.extend_from_slice(self.data_window()); self.clear_window(); }
-            if self.decoder.is_done() { return Ok(buf.len() - start); }
             let hint = self.size_hint().lower.min(64 * 1024) as usize;
             if hint > 0 { buf.reserve(hint); }
-            if self.decoder.is_cl_kind() && !self.decoder.is_done() {
-                if !self.buf.is_empty() {
-                    let chunk = self.fill_buf()?;
-                    if !chunk.is_empty() { let n = chunk.len(); buf.extend_from_slice(chunk); self.consume(n); }
-                }
-                if self.buf.is_empty() {
-                    self.read_cl_direct_into(buf)?;
-                    return Ok(buf.len() - start);
-                }
+            match self.read_into_bounded::<false>(buf, u64::MAX) {
+                Ok(()) => Ok(buf.len() - start),
+                Err(LimitedError::Inner(e)) => Err(e),
+                Err(LimitedError::LimitExceeded(_)) => Ok(buf.len() - start),
             }
-            loop {
-                let chunk = self.fill_buf()?; if chunk.is_empty() { break; }
-                let n = chunk.len(); buf.extend_from_slice(chunk); self.consume(n);
-            }
-            Ok(buf.len() - start)
         }
     }
     impl<R: Read, P: BodyPolicy, const BUF: usize> BufRead for BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {

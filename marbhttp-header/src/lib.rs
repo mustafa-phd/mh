@@ -349,28 +349,11 @@ pub mod range {
         pub enum ByteRangeSpec { #[doc = "Closed inclusive range `start-end`."] FromTo(u64, u64), #[doc = "Open-ended range `start-`."] From(u64), #[doc = "Suffix-length range `-suffix`."] Suffix(u64) }
         #[doc = "Parsed RFC 9110 §13.1.5 `If-Range` header value (strong entity-tag or HTTP-date)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub enum IfRange<'a> { #[doc = "Strong entity-tag (`\"...\"`)."] EntityTag(&'a [u8]), #[doc = "Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`)."] HttpDate(&'a [u8]) }
-        pub(crate) use marbhttp_header_secure::_swar::DEC_PAIRS;
-        #[inline(always)] pub(crate) fn write_u64_dec_uninit(mut v: u64, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
-            if v < 10 { *dst.first_mut()? = core::mem::MaybeUninit::new(b'0' + v as u8); return Some(1); }
-            if v < 100 { let i = (v as usize) * 2; let out = dst.get_mut(..2)?; out[0].write(DEC_PAIRS[i]); out[1].write(DEC_PAIRS[i + 1]); return Some(2); }
-            let mut tmp = [core::mem::MaybeUninit::<u8>::uninit(); 20];
-            let mut p = 20usize;
-            while v >= 100 {
-                let rem = (v % 100) as usize * 2; v /= 100; p -= 2;
-                tmp[p].write(DEC_PAIRS[rem]); tmp[p + 1].write(DEC_PAIRS[rem + 1]);
-            }
-            if v >= 10 { let rem = (v as usize) * 2; p -= 2; tmp[p].write(DEC_PAIRS[rem]); tmp[p + 1].write(DEC_PAIRS[rem + 1]); }
-            else { p -= 1; tmp[p].write(b'0' + v as u8); }
-            let n = 20 - p;
-            dst.get_mut(..n)?.copy_from_slice(&tmp[p..20]);
-            Some(n) }
-        #[inline(always)] pub(crate) fn write_u64_dec(v: u64, dst: &mut [u8]) -> Option<usize> { write_u64_dec_uninit(v, crate::simd::slice_as_uninit_mut(dst)) }
+        pub(crate) use marbhttp_header_secure::_swar::{write_u64_slice as write_u64_dec, write_u64_uninit as write_u64_dec_uninit, DEC_PAIRS};
         #[inline(always)] pub(crate) fn write_u64_dec_sink<S: crate::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-            let mut tmp = [core::mem::MaybeUninit::<u8>::uninit(); 20];
-            let n = write_u64_dec_uninit(v, &mut tmp).ok_or(crate::SinkOverflow)?;
-            // SAFETY: `write_u64_dec_uninit` initialized `tmp[..n]` with ASCII digits.
-            out.try_extend_from_slice(unsafe { crate::simd::assume_init_slice(&tmp, n) })?;
-            Ok(n) }
+            let before = out.len();
+            marbhttp_header_secure::_swar::write_u64_sink(v, out)?;
+            Ok(out.len() - before) }
         impl ByteRangeSpec { #[doc = "Resolves this range spec against `entity_len`, returning `None` if unsatisfiable or inverted."] #[inline] pub const fn resolve(self, entity_len: u64) -> Option<ResolvedByteRange> {
                 if entity_len == 0 { return None; } let last = entity_len - 1;
                 let (start, end) = match self { Self::FromTo(s, e) if s <= e && s < entity_len => (s, if e < last { e } else { last }), Self::From(s) if s < entity_len => (s, last), Self::Suffix(n) if n > 0 => (entity_len.saturating_sub(n), last), _ => return None }; Some(ResolvedByteRange { start, end }) } }

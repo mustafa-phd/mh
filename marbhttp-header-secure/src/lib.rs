@@ -163,7 +163,9 @@ pub mod _swar {
     pub(crate) const LOWER: u64 = 0x2020_2020_2020_2020; const H8: u64 = 0x8080_8080_8080_8080;
     static INTMAP_SEED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static INTMAP_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    #[inline(always)] pub(crate) const fn splitmix64(mut x: u64) -> u64 { x = x.wrapping_add(0x9e37_79b9_7f4a_7c15); x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9); x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); x ^ (x >> 31) }
+    #[doc = "Applies the SplitMix64 mixing finalizer (without the golden-ratio increment)."] #[inline(always)] pub const fn splitmix64_mix(mut x: u64) -> u64 { x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9); x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); x ^ (x >> 31) }
+    #[doc = "Applies one SplitMix64 step (golden-ratio increment followed by [`splitmix64_mix`])."] #[inline(always)] pub const fn splitmix64(x: u64) -> u64 { splitmix64_mix(x.wrapping_add(0x9e37_79b9_7f4a_7c15)) }
+    #[doc = "Computes a fast 64-bit keyed hash over `bytes` (16-byte stride, optionally ASCII-lowercased when `LOWER_CASE` is `true`)."] #[inline(always)] pub fn hash_bytes_wy<const LOWER_CASE: bool>(bytes: &[u8], seed: u64) -> u64 { super::hash_bytes_wy::<LOWER_CASE>(bytes, seed) }
     #[doc = "Returns a fresh per-instance randomized hash seed for open-addressed tables.\n\nWith the `std` feature enabled, initial entropy is drawn from `std::collections::hash_map::RandomState`. In `no_std` builds, the fallback mixes stack and static addresses with a per-call atomic counter via `splitmix64`; `no_std` deployments without ASLR handling untrusted input should pass a CSPRNG-derived seed explicitly via `HeaderMap::with_seed` (or the corresponding `with_seed` map/set constructor)."]
     #[doc(hidden)] #[cold] #[inline(never)] pub fn next_intmap_seed() -> u64 {
         use core::sync::atomic::Ordering;
@@ -209,6 +211,17 @@ pub mod _swar {
     #[doc = "Splits `s` on the first `delim` byte using SWAR 8-byte scanning."] #[inline(always)] pub fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) { super::split_byte_swar(s, delim) }
     #[doc = "Scans an RFC 9110 quoted-string body starting at `i`, returning the index of the closing `\"`."] #[inline(always)] pub fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> { super::scan_quoted_checked(s, i, super::is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1) }
     #[doc = "200-byte two-digit ASCII decimal lookup table (`00`..`99`)."] pub const DEC_PAIRS: &[u8; 200] = super::DEC_PAIRS;
+    #[doc = "Formats `v` as ASCII decimal into an uninitialized slice `dst` without `unsafe`, returning bytes written or `None` if `dst` is too small."] #[inline(always)] pub fn write_u64_uninit(mut v: u64, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
+        if v < 10 { dst.first_mut()?.write(b'0' + v as u8); return Some(1); }
+        if v < 100 { let i = (v as usize) * 2; let out = dst.get_mut(..2)?; out[0].write(DEC_PAIRS[i]); out[1].write(DEC_PAIRS[i + 1]); return Some(2); }
+        let mut tmp = [core::mem::MaybeUninit::<u8>::uninit(); 20];
+        let mut p = 20usize;
+        while v >= 100 { let rem = (v % 100) as usize * 2; v /= 100; p -= 2; tmp[p].write(DEC_PAIRS[rem]); tmp[p + 1].write(DEC_PAIRS[rem + 1]); }
+        if v >= 10 { let rem = (v as usize) * 2; p -= 2; tmp[p].write(DEC_PAIRS[rem]); tmp[p + 1].write(DEC_PAIRS[rem + 1]); }
+        else { p -= 1; tmp[p].write(b'0' + v as u8); }
+        let n = 20 - p;
+        dst.get_mut(..n)?.copy_from_slice(&tmp[p..20]);
+        Some(n) }
     #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) }
     #[doc = "Formats `v` as ASCII decimal into `dst`, returning the number of bytes written or `None` if `dst` is too small."] #[inline(always)] pub fn write_u64_slice(v: u64, dst: &mut [u8]) -> Option<usize> {
         let n = u64_dec_len(v) as usize;

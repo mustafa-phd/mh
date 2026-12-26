@@ -1084,5 +1084,98 @@ mod multipart_relocated_and_api_coverage {
             assert!(mw_rand.content_type().is_empty());
             assert!(matches!(mw_rand.finish(), Err(MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
         }
+
+        #[test] fn wave41a_multipart_constraints_hash_reexports_rfc8187_tab_and_utf8_filenames() {
+            use marbhttp_body::multipart::{decode_rfc8187_utf8, MultipartEncoder, MultipartError};
+            use marbhttp_header_secure::{ContentRange, ResolvedByteRange};
+
+            // Hash on ResolvedByteRange and ContentRange.
+            fn hash_val<T: core::hash::Hash>(v: &T) -> u64 {
+                #[cfg(feature = "std")] {
+                    use core::hash::Hasher;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    v.hash(&mut h);
+                    h.finish()
+                }
+                #[cfg(not(feature = "std"))] {
+                    let _ = v;
+                    0
+                }
+            }
+            let rbr = ResolvedByteRange { start: 0, end: 9 };
+            assert_eq!(hash_val(&rbr), hash_val(&ResolvedByteRange { start: 0, end: 9 }));
+            let cr = ContentRange::Bytes { start: 0, end: 9, complete_len: Some(100) };
+            assert_eq!(hash_val(&cr), hash_val(&ContentRange::Bytes { start: 0, end: 9, complete_len: Some(100) }));
+
+            // RFC 8187 \t rejection (single-pass).
+            let mut dec_buf = [0u8; 64];
+            assert_eq!(decode_rfc8187_utf8(b"UTF-8''a%09b.txt", &mut dec_buf), Err(MultipartError::InvalidContentDisposition));
+            assert_eq!(decode_rfc8187_utf8(b"UTF-8''caf%C3%A9.txt", &mut dec_buf), Ok("café.txt"));
+
+            // Short (<= 128 B) and long (> 128 B) non-ASCII multipart filenames + ctl rejection.
+            let short_utf8 = "résumé_日本語_2026.pdf";
+            assert!(short_utf8.len() <= 128);
+            let long_utf8 = format!("{}_日本語.bin", "ä".repeat(70));
+            assert!(long_utf8.len() > 128);
+            for name in [short_utf8, long_utf8.as_str()] {
+                let mut enc = MultipartEncoder::new(b"utf8-bnd").unwrap();
+                let mut wire = [0u8; 2048];
+                let mut sink = SliceSink::new(&mut wire);
+                enc.start_form_part_utf8(b"file", Some(name), Some(b"application/octet-stream"), [], &mut sink).unwrap();
+                enc.write_body(b"payload", &mut sink).unwrap();
+                enc.finish(&mut sink).unwrap();
+                #[cfg(feature = "alloc")] {
+                    use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder};
+                    let mut dec = MultipartDecoder::new(b"utf8-bnd", MultipartConfig::new()).unwrap();
+                    let parts = marbhttp_body::collect_multipart_bounded(&mut dec, sink.as_slice(), 1024).unwrap();
+                    assert_eq!(parts.len(), 1);
+                    assert_eq!(parts[0].filename_str(), Some(name));
+                    assert_eq!(parts[0].body.as_slice(), b"payload");
+                    let _: marbhttp_body::CollectedPart = parts[0].clone();
+                    assert_eq!(hash_val(&parts[0]), hash_val(&parts[0].clone()));
+                }
+            }
+            let mut enc_ctl = MultipartEncoder::new(b"utf8-bnd").unwrap();
+            let mut wire_ctl = [0u8; 256];
+            assert_eq!(enc_ctl.start_form_part_utf8(b"f", Some("bad\tname"), None, [], &mut SliceSink::new(&mut wire_ctl)), Err(MultipartError::InvalidField));
+
+            #[cfg(feature = "alloc")] {
+                use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartConstraints, MultipartDecoder, MultipartFieldRules};
+                // Empty, duplicate overwrite, and multi-field pre-sized construction.
+                let empty = MultipartConstraints::from_field_rules_with_seed(MultipartFieldRules::new(&[]), 42);
+                assert!(empty.is_empty() && !empty.is_allowlist_only());
+                let rules = [
+                    FieldRule::new(b"a").with_max_body(10),
+                    FieldRule::new(b"b").with_max_body(20),
+                    FieldRule::new(b"a").with_max_body(30),
+                    FieldRule::new(b"c"),
+                    FieldRule::new(b"d").with_max_body(40),
+                    FieldRule::new(b"e").with_max_body(50),
+                    FieldRule::new(b"f").with_max_body(60),
+                ];
+                let c1 = MultipartConstraints::from_field_rules(MultipartFieldRules::allowlist(&rules));
+                let c2 = MultipartConstraints::from_field_rules_with_seed(MultipartFieldRules::allowlist(&rules), 99);
+                assert_eq!(c1, c2);
+                assert_eq!((c1.len(), c1.is_allowlist_only(), c1.max_body_for(b"a"), c1.max_body_for(b"c"), c1.max_body_for(b"f")), (6, true, Some(Some(30)), Some(None), Some(Some(60))));
+
+                // collect_multipart_bounded rejects %09 in filename*.
+                let bad_wire = b"--bnd\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8''a%09b\r\n\r\nhi\r\n--bnd--\r\n";
+                let mut dec = MultipartDecoder::new(b"bnd", MultipartConfig::new()).unwrap();
+                assert_eq!(marbhttp_body::collect_multipart_bounded(&mut dec, bad_wire, 64), Err(MultipartError::InvalidContentDisposition));
+            }
+            #[cfg(feature = "std")] {
+                use marbhttp_body::multipart::MultipartConfig;
+                use std::io::Cursor;
+                let mut enc = MultipartEncoder::new(b"root-bnd").unwrap();
+                let mut wire = Vec::new();
+                enc.start_form_part(b"k", None, None, [], &mut wire).unwrap();
+                enc.write_body(b"v", &mut wire).unwrap();
+                enc.finish(&mut wire).unwrap();
+                let mut reader: marbhttp_body::MultipartReader<_> = marbhttp_body::MultipartReader::from_boundary(Cursor::new(wire), b"root-bnd", MultipartConfig::new()).unwrap();
+                let field_res: Result<Option<marbhttp_body::MultipartField<'_, _>>, marbhttp_body::MultipartReadError> = reader.next_field();
+                let mut field = field_res.unwrap().unwrap();
+                assert_eq!(field.text().unwrap(), "v");
+            }
+        }
     }
 }
