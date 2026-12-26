@@ -78,17 +78,16 @@ compact_items! {
         for &(s, e) in &extra_spans { headers.remove(&extra_buf[s..e]); }
     }
 
-    #[inline(always)] fn valid_target(target: &[u8]) -> bool { !target.is_empty() && !target.iter().any(|&b| b <= 0x20 || b == 0x7f) }
-
     #[doc = "Owned HTTP/1.1 request head builder backed by [`HeaderMap`]."]
     #[derive(Clone, Debug)]
     pub struct RequestHead { method: Vec<u8>, target: Vec<u8>, headers: HeaderMap }
     impl RequestHead {
-        #[doc = "Creates a new HTTP/1.1 request head after validating `method` and `target`."]
+        #[doc = "Creates a new HTTP/1.1 request head after validating `method` and `target` strictly against RFC 9112."]
         #[inline] pub fn new(method: impl AsRef<[u8]>, target: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-            let (m, t) = (method.as_ref(), target.as_ref());
-            validate_method_slice(m, &SecureConfig::new())?;
-            ensure!(valid_target(t), SecureError::MalformedRequestTarget);
+            let (m, t, cfg) = (method.as_ref(), target.as_ref(), SecureConfig::new());
+            validate_method_slice(m, &cfg)?;
+            let tlen = u32::try_from(t.len()).map_err(|_| SecureError::TargetTooLarge)?;
+            crate::uri::validate_target(t, m, crate::Span { off: 0, len: tlen }, None, cfg.max_target, cfg.allow_browser_target)?;
             Ok(Self { method: m.to_vec(), target: t.to_vec(), headers: HeaderMap::new() })
         }
         #[doc = "Inserts or replaces a header entry on this request head."]

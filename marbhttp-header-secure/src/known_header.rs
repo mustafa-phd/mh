@@ -57,14 +57,15 @@ compact_items! {
     const INDEX_OVERFLOW: u8 = 0xFE;
     const PHF_EMPTY: u16 = 0xFFFF;
     const PHF_MUL: u32 = 0x9e37_88b5;
-    #[doc = "Stack-allocated, `Copy`, allocation-free O(1) index for standard [`KnownHeader`] values."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct HeaderIndex { slots: [u8; KnownHeader::COUNT], multi: u128 }
+    #[doc = "Stack-allocated, `Copy`, allocation-free O(1) index for standard [`KnownHeader`] values."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct HeaderIndex { multi_lo: u64, slots: [u8; KnownHeader::COUNT], multi_hi: u8 }
+    const _: () = { assert!(KnownHeader::COUNT <= 72); assert!(core::mem::size_of::<HeaderIndex>() == 80); };
     impl_default!(HeaderIndex => Self::empty());
     #[doc = "Zero-allocation iterator yielding all header value slices matching a [`KnownHeader`] via [`HeaderIndex`]."] #[derive(Clone, Debug)] pub struct IndexedHeaderValuesIter<'a> { buf: &'a [u8], headers: &'a [Header], pos: usize, target: &'static [u8], scan_rest: bool, first_direct: bool }
     #[inline(always)] const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
         let k = (len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24); (k.wrapping_mul(PHF_MUL) >> 24) as usize
     }
     struct KnownTable { phf: [u16; 256], rows: [[u8; 32]; KnownHeader::COUNT] }
-    const KNOWN_TABLE: KnownTable = {
+    static KNOWN_TABLE: KnownTable = {
         let (mut phf, mut rows, mut id) = ([PHF_EMPTY; 256], [[0u8; 32]; KnownHeader::COUNT], 0usize); while id < KnownHeader::COUNT {
             let b = KnownHeader::NAMES[id].as_bytes(); let len = b.len(); assert!(len >= 2 && len <= 32);
             let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]); assert!(phf[slot] == PHF_EMPTY); phf[slot] = (id as u16) | ((len as u16) << 8);
@@ -79,23 +80,25 @@ compact_items! {
             else { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, 8) & eq_known_lower8(a, row, 16) & eq_known_lower8(a, row, len - 8) }
         } else if len >= 4 { eq_known_lower4(a, row, 0) & eq_known_lower4(a, row, len - 4) }
         else { ((a[0] | 0x20) == row[0]) & ((a[1] | 0x20) == row[1]) & ((a[len - 1] | 0x20) == row[len - 1]) } }
-    #[doc = "Classifies an HTTP header name into a [`KnownHeader`] in O(1) time (ASCII case-insensitive)."] #[inline] pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
+    #[doc = "Classifies an HTTP header name into a [`KnownHeader`] in O(1) time (ASCII case-insensitive)."] #[inline(always)] pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
         let len = name.len(); if !(2..=32).contains(&len) { return None; } let tail2 = u16::from_le_bytes(name[len - 2..].try_into().unwrap()) | 0x2020;
         let k = (len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16); let entry = KNOWN_TABLE.phf[(k.wrapping_mul(PHF_MUL) >> 24) as usize];
         if (entry >> 8) as usize != len { return None; } let id = (entry & 0xFF) as usize;
         eq_known_lower_row(name, &KNOWN_TABLE.rows[id], len).then_some(KnownHeader::ALL[id]) }
     impl HeaderIndex {
-        #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."] #[inline] pub const fn empty() -> Self { Self { slots: [INDEX_EMPTY; KnownHeader::COUNT], multi: 0 } }
+        #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."] #[inline] pub const fn empty() -> Self { Self { multi_lo: 0, slots: [INDEX_EMPTY; KnownHeader::COUNT], multi_hi: 0 } }
         #[doc = "Records a [`KnownHeader`] occurrence at slot `slot_idx`."] #[doc(hidden)] #[inline(always)] pub fn record_slot(&mut self, header: KnownHeader, slot_idx: usize) {
             let k = header.index();
-            if self.slots[k] == INDEX_EMPTY { self.slots[k] = if slot_idx < INDEX_OVERFLOW as usize { slot_idx as u8 } else { INDEX_OVERFLOW }; } else { self.multi |= 1u128 << k; }
+            if self.slots[k] == INDEX_EMPTY { self.slots[k] = if slot_idx < INDEX_OVERFLOW as usize { slot_idx as u8 } else { INDEX_OVERFLOW }; }
+            else if k < 64 { self.multi_lo |= 1u64 << k; } else { self.multi_hi |= 1u8 << (k - 64); }
         }
         #[doc = "Builds a [`HeaderIndex`] in a single O(N) pass over parsed [`Header`] spans referencing `buf`."] #[inline] pub fn from_headers(buf: &[u8], headers: &[Header]) -> Self {
             let mut idx = Self::empty();
             for (i, h) in headers.iter().enumerate() { if let Some(name) = h.name.get(buf).filter(|_| h.value.get(buf).is_some()) && let Some(kh) = classify_known_header(name) { idx.record_slot(kh, i); } }
             idx }
         #[doc = "Returns `true` in O(1) if `header` was observed at least once."] #[inline(always)] pub const fn contains(&self, header: KnownHeader) -> bool { self.slots[header as usize] != INDEX_EMPTY }
-        #[doc = "Returns `true` in O(1) if `header` was observed two or more times."] #[inline(always)] pub const fn has_multiple(&self, header: KnownHeader) -> bool { (self.multi & (1u128 << (header as u8))) != 0 }
+        #[doc = "Returns `true` in O(1) if `header` was observed two or more times."] #[inline(always)] pub const fn has_multiple(&self, header: KnownHeader) -> bool {
+            let k = header as u8; if k < 64 { (self.multi_lo & (1u64 << k)) != 0 } else { (self.multi_hi & (1u8 << (k - 64))) != 0 } }
         #[doc = "Returns the first value [`Span`] for `header` in O(1) (or scanning from slot 254 on overflow)."] #[inline] pub fn get_span(&self, header: KnownHeader, buf: &[u8], headers: &[Header]) -> Option<Span> {
             let slot = self.slots[header.index()]; if slot == INDEX_EMPTY { return None; }
             if slot < INDEX_OVERFLOW { let h = headers.get(slot as usize)?; return h.value.get(buf).map(|_| h.value); } let target = header.as_bytes();

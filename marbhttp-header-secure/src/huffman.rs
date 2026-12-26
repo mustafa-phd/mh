@@ -52,7 +52,7 @@ compact_items! {
             if acc_bits > 0 { let ($tail, $tb) = ((acc_bits as usize).div_ceil(8), ((acc << (64 - acc_bits)) | (u64::MAX >> acc_bits)).to_be_bytes()); $emit_tail }
         }}; }
     impl_error_display!(HuffmanError { InvalidCode => "invalid Huffman code or padding", OutputTooLarge => "Huffman decoded output exceeded maximum length" });
-    const HUFFMAN_ENC: [u64; 256] = { let (mut t, mut i) = ([0u64; 256], 0); while i < 256 { (t[i], i) = (((HUFFMAN_CODES[i] as u64) << 8) | (HUFFMAN_LENS[i] as u64), i + 1); } t };
+    static HUFFMAN_ENC: [u64; 256] = { let (mut t, mut i) = ([0u64; 256], 0); while i < 256 { (t[i], i) = (((HUFFMAN_CODES[i] as u64) << 8) | (HUFFMAN_LENS[i] as u64), i + 1); } t };
     const FAST_BITS: u32 = 13; const FAST_SINGLE_MAX_BITS: u32 = 12; const FAST_SIZE: usize = 1 << FAST_BITS; const FAST_MASK: usize = FAST_SIZE - 1; const FAST_SHIFT: u32 = 64 - FAST_BITS;
     const CC_SHIFT: u32 = 12; const CC_NOT_LOWER_TCHAR: u32 = crate::CF_CC_NOT_LOWER_TCHAR as u32;
     const CC_OWS: u32 = crate::CF_CC_OWS as u32; const CC_NOT_PCHAR: u32 = crate::CF_CC_NOT_PCHAR as u32; const CC_SLOW_ALL: u32 = CC_NOT_LOWER_TCHAR | CC_NOT_PCHAR;
@@ -63,7 +63,7 @@ compact_items! {
             i += 1;
         } t };
     struct HuffmanTables { fast: [u32; FAST_SIZE], first_code: [u32; 31], end_code: [u32; 31], base_off: [u16; 31], slow_syms: [u16; 257] }
-    const fn byte_char_class_u32(b: u8) -> u32 { (crate::CHAR_FLAGS[b as usize] & 0xF000) as u32 }
+    const fn byte_char_class_u32(b: u8) -> u32 { (crate::CHAR_FLAGS_CONST[b as usize] & 0xF000) as u32 }
     const fn build_tables() -> HuffmanTables {
         let (mut one, mut kraft, mut counts, mut first_code, mut end_code, mut sym) = ([(0u8, 0u8); FAST_SIZE], 0u64, [0u16; 31], [u32::MAX; 31], [0u32; 31], 0usize);
         while sym < 257 {

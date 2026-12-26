@@ -147,7 +147,17 @@ pub mod _swar {
             #[cfg(feature = "std")] let entropy = { use core::hash::{BuildHasher, Hasher}; let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_u64(entropy); entropy ^ h.finish() };
             let _ = INTMAP_SEED.compare_exchange(0, splitmix64(entropy) | 1, Ordering::Relaxed, Ordering::Relaxed);
         } splitmix64(INTMAP_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)) | 1 }
+    #[doc = "Lowercase ASCII hexadecimal digit lookup table."] pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    #[doc = "Uppercase ASCII hexadecimal digit lookup table."] pub const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     #[doc = "Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."] #[inline(always)] pub const fn word_has_mask(w: u64, c: u8) -> u64 { let z = w ^ (c as u64 * 0x0101_0101_0101_0101); z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8 }
+    #[doc = "Finds the first occurrence of `needle` in `s` using 8-byte SWAR scanning."] #[inline(always)] pub fn find_byte_swar(s: &[u8], needle: u8) -> Option<usize> {
+        let mut i = 0usize; while i + 8 <= s.len() { let m = word_has_mask(read_le_u64(s, i), needle); if m != 0 { return Some(i + (m.trailing_zeros() >> 3) as usize); } i += 8; }
+        while i < s.len() { if s[i] == needle { return Some(i); } i += 1; } None }
+    #[doc = "Finds the first occurrence of `needle` in `s` at or after `start` using 8-byte SWAR scanning."] #[inline(always)] pub fn find_byte_from_swar(s: &[u8], start: usize, needle: u8) -> Option<usize> { find_byte_swar(s.get(start..)?, needle).map(|p| start + p) }
+    #[doc = "Finds the first `':'` byte in `s` at or after `start` using 8-byte SWAR scanning."] #[inline(always)] pub fn find_colon_swar(s: &[u8], start: usize) -> Option<usize> { find_byte_from_swar(s, start, b':') }
+    #[doc = "Finds the first `'\\r'` or `'\\n'` byte in `s` at or after `start` using 8-byte SWAR scanning."] #[inline(always)] pub fn find_eol_swar(s: &[u8], mut i: usize) -> Option<usize> {
+        while i + 8 <= s.len() { let w = read_le_u64(s, i); let m = word_has_mask(w, b'\r') | word_has_mask(w, b'\n'); if m != 0 { return Some(i + (m.trailing_zeros() >> 3) as usize); } i += 8; }
+        while i < s.len() { if s[i] == b'\r' || s[i] == b'\n' { return Some(i); } i += 1; } None }
     #[doc = "Returns `true` when `n` is ASCII case-insensitively `\"content-length\"`."] #[inline(always)] pub fn is_content_length_14(n: &[u8]) -> bool { n.len() == 14 && (read_le_u64(n, 0) | 0x0020_2020_2020_2020) == CL.0 && (read_le_u64(n, 6) | 0x2020_2020_2020_0020) == CL.1 }
     #[doc = "Returns `true` when `n` is ASCII case-insensitively `\"transfer-encoding\"`."] #[inline(always)] pub fn is_transfer_encoding_17(n: &[u8]) -> bool { n.len() == 17 && n[8] == b'-' && (read_le_u64(n, 0) | LOWER) == TE.0 && (read_le_u64(n, 9) | LOWER) == TE.1 }
     #[doc = "Returns `true` when lowercase 4-byte little-endian `w4_lower` equals `\"host\"`."] #[inline(always)] pub const fn is_host_w4(w4_lower: u32) -> bool { w4_lower == u32::from_le_bytes(*b"host") }
@@ -203,13 +213,13 @@ compact_items! {
     #[inline(always)] pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool { eq_ascii_4(s, off, b"host") }
     #[inline(always)] pub(crate) fn is_connection_name_10(s: &[u8], off: usize) -> bool { eq_ascii_8(s, off, b"connecti") && (read_le_u16(s, off + 8) | 0x2020) == u16::from_le_bytes(*b"on") }
     #[doc = "The RFC 9110 tchar table, used for header-name validation."] pub const TE_TOKEN_CHARS: [bool; 256] = { let (mut t, mut i) = ([false; 256], 0usize); while i < 256 { (t[i], i) = (matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'), i + 1); } t };
-    #[doc = "Shared RFC 9110 tchar lookup table alias for sibling crates."] #[doc(hidden)] pub const TOKEN_MAP: [bool; 256] = TE_TOKEN_CHARS;
+    #[doc = "Shared RFC 9110 tchar lookup table alias for sibling crates."] #[doc(hidden)] pub use TE_TOKEN_CHARS as TOKEN_MAP;
     #[doc = "Shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."] #[doc(hidden)] pub const HEX_LUT: [u8; 256] = { let (mut t, mut i) = ([0xFFu8; 256], 0usize); while i < 256 { (t[i], i) = (match i as u8 { b'0'..=b'9' => i as u8 - b'0', b'a'..=b'f' => i as u8 - b'a' + 10, b'A'..=b'F' => i as u8 - b'A' + 10, _ => 0xFF }, i + 1); } t };
-    pub(crate) const CF_PCHAR_MASK: u16 = 0x0003; pub(crate) const CF_AUTH_TCHAR: u16 = 1 << 2; pub(crate) const CF_AUTH_OWS: u16 = 1 << 3;
+    pub(crate) const CF_PCHAR_MASK: u16 = 0x0003; pub(crate) const CF_AUTH_TCHAR: u16 = 1 << 2; pub(crate) const CF_AUTH_OWS: u16 = CF_CC_OWS;
     pub(crate) const CF_AUTH_OWS_COMMA: u16 = 1 << 4; pub(crate) const CF_AUTH_T68: u16 = 1 << 5; pub(crate) const CF_COOKIE: u16 = 1 << 6;
     pub(crate) const CF_SFV_KEY: u16 = 1 << 9; pub(crate) const CF_SFV_TOKEN: u16 = 1 << 10; pub(crate) const CF_SFV_B64: u16 = 1 << 11;
     pub(crate) const CF_CC_NOT_LOWER_TCHAR: u16 = 1 << 12; pub(crate) const CF_CC_UNDERSCORE: u16 = 1 << 13; pub(crate) const CF_CC_OWS: u16 = 1 << 14; pub(crate) const CF_CC_NOT_PCHAR: u16 = 1 << 15;
-    pub(crate) const CHAR_FLAGS: [u16; 256] = {
+    pub(crate) const CHAR_FLAGS_CONST: [u16; 256] = {
         let (mut t, mut i) = ([0u16; 256], 0usize); while i < 256 {
             let b = i as u8;
             let pchar: u16 = match b { b'%' => 3, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' => 1, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'[' | b']' => 2, _ => 0 };
@@ -218,7 +228,7 @@ compact_items! {
             let not_lt = !tchar || b.is_ascii_uppercase();
             let mut f = pchar;
             if tchar { f |= CF_AUTH_TCHAR; }
-            if ows { f |= CF_AUTH_OWS | CF_AUTH_OWS_COMMA | CF_CC_OWS; } else if b == b',' { f |= CF_AUTH_OWS_COMMA; }
+            if ows { f |= CF_AUTH_OWS_COMMA | CF_CC_OWS; } else if b == b',' { f |= CF_AUTH_OWS_COMMA; }
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/') { f |= CF_AUTH_T68; }
             if matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E) { f |= CF_COOKIE; }
             if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*') { f |= CF_SFV_KEY; }
@@ -229,6 +239,7 @@ compact_items! {
             if pchar != 1 { f |= CF_CC_NOT_PCHAR; }
             (t[i], i) = (f, i + 1);
         } t };
+    pub(crate) static CHAR_FLAGS: [u16; 256] = CHAR_FLAGS_CONST;
     #[derive(Clone, Copy, Debug)] pub(crate) struct Utf8ByteStepper { need: u8, lo: u8, hi: u8 }
     impl Utf8ByteStepper {
         #[inline(always)] pub const fn new() -> Self { Self { need: 0, lo: 0x80, hi: 0xBF } }
@@ -286,8 +297,7 @@ compact_items! {
             if self.done { return None; } else if !self.started { self.started = true; self.rest = trim_ows(self.rest); if self.rest.is_empty() { self.done = true; return empty_err.map(Err); } }
             match f(self.rest) { Ok((v, nx)) => { match nx { Some(r) => self.rest = r, None => self.done = true } Some(Ok(v)) } Err(e) => { self.done = true; Some(Err(e)) } } } }
     #[inline(always)] pub(crate) fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
-        let mut i = 0usize; while i + 8 <= s.len() { let m = _swar::word_has_mask(read_le_u64(s, i), delim); if m != 0 { let p = i + (m.trailing_zeros() >> 3) as usize; return (&s[..p], Some(&s[p + 1..])); } i += 8; }
-        while i < s.len() { if s[i] == delim { return (&s[..i], Some(&s[i + 1..])); } i += 1; } (s, None) }
+        match _swar::find_byte_swar(s, delim) { Some(p) => (&s[..p], Some(&s[p + 1..])), None => (s, None) } }
     #[inline(always)] pub(crate) const fn is_ctl_byte(b: u8) -> bool { (b < 0x20 && b != b'\t') || b == 0x7f }
     #[inline(always)] pub(crate) const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 { const B: u64 = 0x0101_0101_0101_0101; !((w | 0x8080_8080_8080_8080).wrapping_sub(lo as u64 * B)) | w.wrapping_add((127 - hi) as u64 * B) }
     #[inline(always)] pub(crate) const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 { const B: u32 = 0x0101_0101; !((w | 0x8080_8080).wrapping_sub(lo as u32 * B)) | w.wrapping_add((127 - hi) as u32 * B) }
