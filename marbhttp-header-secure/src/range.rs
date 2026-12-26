@@ -25,7 +25,7 @@ compact_items! {
         TooManyOverlaps => "too many overlapping byte ranges"
     });
     /// Inclusive `[start, end]` byte range resolved against an entity length.
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ResolvedByteRange {
         /// Inclusive start byte offset.
         pub start: u64,
@@ -41,7 +41,7 @@ compact_items! {
         #[inline] pub const fn content_range(self, complete_len: Option<u64>) -> ContentRange { ContentRange::bytes(self, complete_len) }
     }
     /// RFC 9110 §14.4 `Content-Range` header value for `206 Partial Content` or `416 Range Not Satisfiable`.
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
     pub enum ContentRange {
         /// Satisfied byte range: `bytes <start>-<end>/<complete_len|*>` (`206 Partial Content`).
         Bytes {
@@ -58,10 +58,6 @@ compact_items! {
             complete_len: u64,
         },
     }
-    #[inline(always)] fn write_u64_into(v: u64, buf: &mut [u8], pos: &mut usize) -> Option<()> {
-        let n = crate::_swar::write_u64_slice(v, buf.get_mut(*pos..)?)?;
-        *pos += n;
-        Some(()) }
     #[inline(always)] fn write_lit(buf: &mut [u8], pos: &mut usize, lit: &[u8]) -> Option<()> {
         buf.get_mut(*pos..*pos + lit.len())?.copy_from_slice(lit);
         *pos += lit.len();
@@ -90,15 +86,15 @@ compact_items! {
             match *self {
                 Self::Bytes { start, end, complete_len } => {
                     write_lit(buf, &mut pos, b"bytes ")?;
-                    write_u64_into(start, buf, &mut pos)?;
+                    pos += crate::_swar::write_u64_slice(start, buf.get_mut(pos..)?)?;
                     write_lit(buf, &mut pos, b"-")?;
-                    write_u64_into(end, buf, &mut pos)?;
+                    pos += crate::_swar::write_u64_slice(end, buf.get_mut(pos..)?)?;
                     write_lit(buf, &mut pos, b"/")?;
-                    if let Some(len) = complete_len { write_u64_into(len, buf, &mut pos)?; } else { write_lit(buf, &mut pos, b"*")?; }
+                    if let Some(len) = complete_len { pos += crate::_swar::write_u64_slice(len, buf.get_mut(pos..)?)?; } else { write_lit(buf, &mut pos, b"*")?; }
                 }
                 Self::Unsatisfied { complete_len } => {
                     write_lit(buf, &mut pos, b"bytes */")?;
-                    write_u64_into(complete_len, buf, &mut pos)?;
+                    pos += crate::_swar::write_u64_slice(complete_len, buf.get_mut(pos..)?)?;
                 }
             }
             Some(pos) }

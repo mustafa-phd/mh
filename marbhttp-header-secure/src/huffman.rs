@@ -117,7 +117,7 @@ compact_items! {
         sym = 0; while sym < 257 { let (code, bits) = (HUFFMAN_CODES[sym], HUFFMAN_LENS[sym]); if (bits as usize) >= SLOW_MIN_BITS { let si = (bits as usize) - SLOW_MIN_BITS; slow_syms[(base_off[si] as usize) + (code - first_code[si]) as usize] = sym as u16; } sym += 1; }
         HuffmanTables { fast, first_code, end_code, base_off, slow_syms } }
     static TABLES: HuffmanTables = build_tables();
-    #[doc = "Returns the exact byte length of `input` when RFC 7541/9204 Huffman-encoded."] #[inline] pub fn huffman_encoded_len(input: &[u8]) -> usize { (input.iter().map(|&b| HUFFMAN_LENS[b as usize] as usize).sum::<usize>() + 7) >> 3 }
+    #[doc = "Returns the exact byte length of `input` when RFC 7541/9204 Huffman-encoded."] #[inline] pub fn huffman_encoded_len(input: &[u8]) -> usize { (input.iter().map(|&b| (HUFFMAN_ENC[b as usize] & 0xff) as usize).sum::<usize>() + 7) >> 3 }
     #[inline(always)] pub(crate) fn huffman_encode_into_slice_padded(input: &[u8], dst: &mut [u8], max_out: usize) -> Option<usize> {
         let mut rem_dst = dst.get_mut(..max_out + 8)?; encode_bits_bf64_padded!(input,
             (b8, adv) => { *rem_dst.first_chunk_mut::<8>()? = b8; rem_dst = &mut rem_dst[adv..]; },

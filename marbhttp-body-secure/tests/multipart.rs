@@ -393,5 +393,35 @@ mod secure_multipart_guards {
             assert!(tight_w.content_type().is_empty());
             assert!(matches!(tight_w.finish(), Err(marbhttp_body_secure::multipart::MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
         }
+
+        #[test] fn secure_multipart_config_delegated_builders_and_root_reexport() {
+            let cfg = SecureMultipartConfig::new()
+                .with_max_parts(12)
+                .with_max_part_headers(8)
+                .with_max_part_header_line(512)
+                .with_max_header_bytes_per_part(1024)
+                .with_max_total_header_bytes(4096)
+                .with_max_part_body(8192)
+                .with_max_total_body(16384)
+                .with_max_preamble_bytes(128)
+                .with_max_epilogue_bytes(64)
+                .with_max_boundary_len(40);
+            assert_eq!(cfg.inner.max_parts, 12);
+            assert_eq!(cfg.inner.max_part_headers, 8);
+            assert_eq!(cfg.inner.max_part_header_line, 512);
+            assert_eq!(cfg.inner.max_header_bytes_per_part, 1024);
+            assert_eq!(cfg.inner.max_total_header_bytes, 4096);
+            assert_eq!(cfg.inner.max_part_body, 8192);
+            assert_eq!(cfg.inner.max_total_body, 16384);
+            assert_eq!(cfg.inner.max_preamble_bytes, 128);
+            assert_eq!(cfg.inner.max_epilogue_bytes, 64);
+            assert_eq!(cfg.inner.max_boundary_len, 40);
+            assert!(cfg.inner.strict_crlf);
+
+            #[cfg(feature = "std")] {
+                let err: marbhttp_body_secure::MultipartReadError = MultipartError::InvalidBoundary.into();
+                assert!(matches!(err, marbhttp_body_secure::MultipartReadError::Multipart(MultipartError::InvalidBoundary)));
+            }
+        }
     }
 }

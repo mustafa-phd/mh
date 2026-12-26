@@ -56,9 +56,9 @@ pub use crate::multipart::{
     MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartRuleMatcher, MultipartStep, MultipartStreamEncoder,
 };
 #[cfg(feature = "alloc")]
-pub use crate::multipart::{collect_multipart_bounded_with_rules, MultipartConstraints};
+pub use crate::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartConstraints};
 #[cfg(feature = "std")]
-pub use crate::multipart::{MultipartPartWriter, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};
+pub use crate::multipart::{MultipartField, MultipartPartWriter, MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};
 pub use crate::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonError, NdjsonFormat, NdjsonStep};
 #[cfg(feature = "std")]
 pub use crate::ndjson::{NdjsonReadError, NdjsonReader, NdjsonWriteError, NdjsonWriter};
@@ -916,22 +916,20 @@ compact_items! {
         #[cfg(feature = "std")] #[inline(always)] pub(crate) fn step_non_chunked<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> { if self.kind() == BD_NO_BODY { Ok(Step::End { trailers: &[], consumed: 0 }) } else { self.step_fixed(buf) } }
         #[cfg(feature = "std")] #[inline(always)] pub(crate) fn direct_read_limit(&self) -> usize { match self.core.state { PS::Fixed | PS::Data => usize::try_from(self.core.remaining).unwrap_or(usize::MAX), _ => 0 } }
         #[cfg(feature = "std")] #[inline(always)] pub(crate) fn advance_direct(&mut self, n: usize) { let n64 = n as u64; (self.core.remaining, self.core.total, self.core.read) = (self.core.remaining - n64, self.core.total + n64, self.core.read + n64); if self.core.remaining == 0 { match self.kind() { BD_CL => self.core.state = PS::Done, BD_CHUNKED => self.core.state = PS::DataCrlf, _ => {} } } }
-        #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."] #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
-            if self.core.state == PS::SizeCached { if let Some((data, consumed)) = self.core.step_fast_cached(buf, self.config.max_body()) { return Ok(Step::Data { data, consumed }); } }
+        #[inline(always)] fn step_fast<'a>(&mut self, buf: &'a [u8]) -> Option<Step<'a>> {
+            if self.core.state == PS::SizeCached { if let Some((data, consumed)) = self.core.step_fast_cached(buf, self.config.max_body()) { return Some(Step::Data { data, consumed }); } }
             else if self.core.state == PS::Fixed {
                 let n = buf.len() as u64;
-                if n == 0 { return Ok(if (self.core.remaining | ((self.core.flags & 0x10) as u64)) == 0 { self.core.state = PS::Done; Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } }); }
-                if n <= self.core.remaining { (self.core.remaining, self.core.total) = (self.core.remaining - n, self.core.total + n); return Ok(Step::Data { data: buf, consumed: buf.len() }); }
+                if n == 0 { return Some(if (self.core.remaining | ((self.core.flags & 0x10) as u64)) == 0 { self.core.state = PS::Done; Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } }); }
+                if n <= self.core.remaining { (self.core.remaining, self.core.total) = (self.core.remaining - n, self.core.total + n); return Some(Step::Data { data: buf, consumed: buf.len() }); }
             }
+            None }
+        #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."] #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
+            if let Some(s) = self.step_fast(buf) { return Ok(s); }
             self.step_slow_cold(buf) }
         #[cold] #[inline(never)] fn step_with_trailers_slow_cold<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], on_trailer: F) -> Result<Step<'a>, P::Error> { if self.core.state == PS::Done { return Ok(Step::End { trailers: &[], consumed: 0 }); } match self.kind() { BD_CHUNKED => if self.core.state == PS::Trailers { self.core.pull_trailers_inner::<true, P, F>(&self.config, buf, 0, on_trailer) } else { self.core.step_slow_inner::<true, P, F>(buf, &self.config, on_trailer) }, BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }), _ => self.step_fixed(buf) } }
         #[doc = "Advances decoding on `buf`, delivering complete chunked trailer lines incrementally to `on_trailer` with constant memory."] #[inline(always)] pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], on_trailer: F) -> Result<Step<'a>, P::Error> {
-            if self.core.state == PS::SizeCached { if let Some((data, consumed)) = self.core.step_fast_cached(buf, self.config.max_body()) { return Ok(Step::Data { data, consumed }); } }
-            else if self.core.state == PS::Fixed {
-                let n = buf.len() as u64;
-                if n == 0 { return Ok(if (self.core.remaining | ((self.core.flags & 0x10) as u64)) == 0 { self.core.state = PS::Done; Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } }); }
-                if n <= self.core.remaining { (self.core.remaining, self.core.total) = (self.core.remaining - n, self.core.total + n); return Ok(Step::Data { data: buf, consumed: buf.len() }); }
-            }
+            if let Some(s) = self.step_fast(buf) { return Ok(s); }
             self.step_with_trailers_slow_cold(buf, on_trailer) }
         #[doc = "Verifies end-of-stream state on connection EOF (or completes a close-delimited body)."] #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> { match self.kind() { BD_NO_BODY => Ok(()), BD_CHUNKED => self.core.finish_eof::<P>(), BD_CLOSE => { bail_if!(self.core.is_errored(), self.core.latched_error::<P>()); (self.core.remaining, self.core.state) = (0, PS::Done); Ok(()) } _ => { bail_if!(self.core.is_errored(), self.core.latched_error::<P>()); if self.core.remaining == 0 { Ok(()) } else { self.core.remaining = 0; Err(self.core.latch_if_needed::<P>(P::Error::from(BE::Incomplete))) } } } }
         #[doc = "Returns `true` when the connection can safely be kept alive (reused) based on body state."] #[inline(always)] pub fn can_keep_alive(&self) -> bool { (self.core.flags & BD_NO_KEEP_ALIVE) == 0 && !self.is_errored() && self.kind() != BD_CLOSE && self.is_done() }

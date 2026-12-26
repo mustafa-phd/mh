@@ -696,5 +696,23 @@ mod secure_chunked_trailer_and_hash_guards {
             assert!(ok.contains(refs[0]) && ok.contains(refs[MAX_CUSTOM_ALLOWLIST - 1]) && !ok.contains(refs[MAX_CUSTOM_ALLOWLIST]));
             assert_eq!(TrailerAllowlist::try_from_slice(&refs), Err(EncodeError::ForbiddenTrailer));
         }
+
+        #[test] fn secure_trailer_single_pass_underscore_and_malformed_precedence() {
+            use marbhttp_body_secure::{validate_trailers, SecureBodyConfig, SecureBodyError};
+            let cfg = SecureBodyConfig::new();
+            // Framing header (including underscore-obfuscated) takes precedence over underscore and malformed.
+            assert_eq!(validate_trailers(b"Content_Length: 1\r\n", &cfg), Err(SecureBodyError::TrailerFramingHeader));
+            // Underscore takes precedence over malformed name when strict_no_underscores is enabled.
+            assert_eq!(validate_trailers(b"X_Custom: 1\r\n", &cfg), Err(SecureBodyError::TrailerUnderscore));
+            assert_eq!(validate_trailers(b"X_Bad Name: 1\r\n", &cfg), Err(SecureBodyError::TrailerUnderscore));
+            assert_eq!(validate_trailers(b"Bad Name_X: 1\r\n", &cfg), Err(SecureBodyError::TrailerUnderscore));
+            // Malformed name without underscore -> TrailerMalformedName.
+            assert_eq!(validate_trailers(b"Bad Name: 1\r\n", &cfg), Err(SecureBodyError::TrailerMalformedName));
+            // When strict_no_underscores = false, valid underscore passes while malformed underscore fails with TrailerMalformedName.
+            let allow_us = cfg.with_strict_no_underscores(false);
+            assert_eq!(validate_trailers(b"X_Custom: 1\r\n", &allow_us), Ok(()));
+            assert_eq!(validate_trailers(b"X_Bad Name: 1\r\n", &allow_us), Err(SecureBodyError::TrailerMalformedName));
+            assert_eq!(validate_trailers(b"Bad Name_X: 1\r\n", &allow_us), Err(SecureBodyError::TrailerMalformedName));
+        }
     }
 }
