@@ -1182,3 +1182,45 @@ fn set_stream_recv_window_size_handles_negative_window_and_pending_settings_incr
     assert!(out.is_empty());
     assert_eq!(srv4.stream_recv_window(1), Some(MAX_WINDOW_SIZE as i64));
 }
+
+#[test]
+fn single_pass_outbound_validation_edge_cases() {
+    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true));
+    let mut wire = Vec::new();
+    // Digits in header names, `host`, `te: trailers`, and query strings all validate in one pass.
+    let sid1 = cli
+        .send_request(
+            &[
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":authority", b"api.example.com"),
+                (b":path", b"/v2/search?q=hello&page=1"),
+                (b"host", b"api.example.com"),
+                (b"te", b"trailers"),
+                (b"x-req-id-2", b"req-98765"),
+            ],
+            true,
+            &mut wire,
+        )
+        .unwrap();
+    let (ev, _) = srv.feed_frame(&wire).unwrap();
+    assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid1));
+
+    // Standard CONNECT request.
+    wire.clear();
+    let sid2 = cli.send_request(&[(b":method", b"CONNECT"), (b":authority", b"tunnel.example.com:443")], false, &mut wire).unwrap();
+    assert!(matches!(srv.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid2));
+
+    // Reject invalid te value and uppercase header name without writing to `wire`.
+    wire.clear();
+    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/"), (b"te", b"gzip")], true, &mut wire), Err(H2Error::ForbiddenHeader));
+    assert!(wire.is_empty());
+    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/"), (b"X-Bad", b"1")], true, &mut wire), Err(H2Error::InvalidHeaderName));
+    assert!(wire.is_empty());
+
+    // Response with digits in header names and valid status.
+    wire.clear();
+    srv.send_response(sid1, &[(b":status", b"200"), (b"x-trace-2", b"ok"), (b"content-length", b"0")], true, &mut wire).unwrap();
+    assert!(matches!(cli.feed_frame(&wire).unwrap().0, H2Event::Response { stream_id, .. } if stream_id == sid1));
+}

@@ -615,3 +615,57 @@ fn single_pass_outbound_framing_atomicity_varied_and_slicesink() {
         other => panic!("unexpected event after rollback: {other:?}"),
     }
 }
+
+#[test]
+fn encode_into_slice_overflow_is_strictly_transactional() {
+    let mut enc = HpackEncoder::default();
+    let mut dec = HpackDecoder::default();
+    let mut scratch = HeaderBlockScratch::new();
+    let headers: &[(&[u8], &[u8])] = &[
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"tx.example.com"),
+        (b":path", b"/v1/items?page=2"),
+        (b"x-custom-alpha", b"first-indexable-value"),
+        (b"x-custom-beta", b"second-indexable-value-that-overflows-slice"),
+    ];
+    let mut full = Vec::new();
+    enc.encode_into(headers, &mut full);
+    dec.decode_into(&full, &mut scratch, 65_536).unwrap();
+    assert_eq!(scratch.len(), headers.len());
+
+    // Now encode a fresh block with new indexable headers into a slice that overflows mid-block.
+    let next_headers: &[(&[u8], &[u8])] = &[
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"tx.example.com"),
+        (b":path", b"/v2/overflow-check"),
+        (b"x-new-indexable-1", b"should-not-commit-on-overflow"),
+        (b"x-new-indexable-2", b"second-header-triggers-mid-block-overflow"),
+    ];
+    let (len_before, size_before) = (enc.dynamic_table().len(), enc.dynamic_table().size());
+    let mut small = [0u8; 24];
+    assert_eq!(enc.encode_into_slice(next_headers, &mut small), None);
+    // Dynamic table must be completely unchanged after overflow.
+    assert_eq!((enc.dynamic_table().len(), enc.dynamic_table().size()), (len_before, size_before));
+
+    // A subsequent encode_into must emit wire bytes that decode cleanly with the peer decoder.
+    let mut retry_wire = Vec::new();
+    enc.encode_into(next_headers, &mut retry_wire);
+    dec.decode_into(&retry_wire, &mut scratch, 65_536).unwrap();
+    assert_eq!(scratch.len(), next_headers.len());
+    for (i, &(k, v)) in next_headers.iter().enumerate() {
+        assert_eq!(scratch.get(i), Some((k, v)));
+    }
+
+    // Exact-fit tight buffer on encode_into_slice must succeed and commit dynamic table state.
+    let tight_headers: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tx.example.com"), (b":path", b"/exact-fit"), (b"x-tight-fit", b"value-commits")];
+    let mut probe_enc = enc.clone();
+    let mut expected_wire = Vec::new();
+    probe_enc.encode_into(tight_headers, &mut expected_wire);
+    let mut exact = vec![0u8; expected_wire.len()];
+    assert_eq!(enc.encode_into_slice(tight_headers, &mut exact), Some(expected_wire.len()));
+    assert_eq!(exact, expected_wire);
+    dec.decode_into(&exact, &mut scratch, 65_536).unwrap();
+    assert_eq!(scratch.get(4), Some((b"x-tight-fit".as_slice(), b"value-commits".as_slice())));
+}
