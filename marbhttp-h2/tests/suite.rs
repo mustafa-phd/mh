@@ -1145,13 +1145,15 @@ fn p1_security_o1_and_competitor_parity() {
     let req_hop = format!("GET /items HTTP/1.1\r\nHost: secure.example:443\r\nConnection: Upgrade, HTTP2-Settings, X-Hop-A, x-hop-b\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings_b64}\r\nX-Hop-A: secret\r\nX-Hop-B: drop-me\r\nX-Keep: yes\r\n\r\n");
     let (conn_hop, head_hop, _) = H2Connection::from_h2c_upgrade(H2Config::new(), req_hop.as_bytes()).unwrap();
     assert!(
-        head_hop.scheme(conn_hop.header_scratch()) == Some(b"https".as_slice())
+        head_hop.scheme(conn_hop.header_scratch()) == Some(b"http".as_slice())
             && conn_hop.header_scratch().iter().any(|(k, v)| k == b"x-keep" && v == b"yes")
             && !conn_hop.header_scratch().iter().any(|(k, _)| k == b"x-hop-a" || k == b"x-hop-b")
     );
-    let req_abs = format!("GET https://api.example/v1 HTTP/1.1\r\nHost: api.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings_b64}\r\n\r\n");
-    let (conn_abs, head_abs, _) = H2Connection::from_h2c_upgrade(H2Config::new(), req_abs.as_bytes()).unwrap();
-    assert_eq!((head_abs.scheme(conn_abs.header_scratch()), head_abs.path(conn_abs.header_scratch())), (Some(b"https".as_slice()), Some(b"/v1".as_slice())));
+    let req_abs_https = format!("GET https://api.example/v1 HTTP/1.1\r\nHost: api.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings_b64}\r\n\r\n");
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), req_abs_https.as_bytes()).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    let req_abs_http = format!("GET http://api.example/v1 HTTP/1.1\r\nHost: api.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings_b64}\r\n\r\n");
+    let (conn_abs, head_abs, _) = H2Connection::from_h2c_upgrade(H2Config::new(), req_abs_http.as_bytes()).unwrap();
+    assert_eq!((head_abs.scheme(conn_abs.header_scratch()), head_abs.path(conn_abs.header_scratch())), (Some(b"http".as_slice()), Some(b"/v1".as_slice())));
     assert!(
         (H2Error::Incomplete.scope(), H2Error::BufferTooSmall.scope()) == (ErrorScope::Local, ErrorScope::Local)
             && H2Error::Incomplete.is_local_error()

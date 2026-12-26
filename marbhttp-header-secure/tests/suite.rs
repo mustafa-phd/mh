@@ -1672,5 +1672,88 @@ mod validate_and_auth_perf {
             assert!(p.merge(b"u==1").is_none());
             assert_eq!(p, ExtensiblePriority { urgency: 5, incremental: false });
         }
+
+        #[test]
+        fn shared_varint_capsule_and_fast_hash_8byte_dispersion() {
+            use marbhttp_header_secure::{
+                binary_http::fast_hash_slice,
+                capsule::{decode_raw_capsule, encode_raw_capsule_header, encode_raw_capsule_parts, CapsuleCodecError, CAPSULE_TYPE_DATAGRAM},
+                varint::{decode_varint, encode_varint, varint_len, VarIntError, MAX_VARINT},
+                SliceSink,
+            };
+
+            // 1. VarInt boundary round-trips (1, 2, 4, 8 byte encodings) + overflow & incomplete errors.
+            for &(v, expected_len) in &[
+                (0u64, 1usize),
+                (63, 1),
+                (64, 2),
+                (16_383, 2),
+                (16_384, 4),
+                (1_073_741_823, 4),
+                (1_073_741_824, 8),
+                (MAX_VARINT, 8),
+            ] {
+                assert_eq!(varint_len(v), Some(expected_len));
+                let mut buf = [0u8; 8];
+                let n = encode_varint(v, &mut buf).unwrap();
+                assert_eq!(n, expected_len);
+                let (dec, consumed) = decode_varint(&buf[..n]).unwrap();
+                assert_eq!((dec, consumed), (v, expected_len));
+                if n > 1 {
+                    assert_eq!(decode_varint(&buf[..n - 1]), Err(VarIntError::Incomplete));
+                }
+            }
+            assert_eq!(varint_len(MAX_VARINT + 1), None);
+            let mut buf = [0u8; 8];
+            assert_eq!(encode_varint(MAX_VARINT + 1, &mut buf), Err(VarIntError::Overflow));
+            assert_eq!(decode_varint(&[]), Err(VarIntError::Incomplete));
+
+            // 2. Shared RFC 9297 raw capsule encode/decode + RawCapsuleReader streaming & limits.
+            let mut hdr = [0u8; 16];
+            let hlen = encode_raw_capsule_header(CAPSULE_TYPE_DATAGRAM, 5, &mut hdr).unwrap();
+            assert_eq!(&hdr[..hlen], &[0x00, 0x05]);
+            let mut wire_buf = [0u8; 32];
+            let mut sink = SliceSink::new(&mut wire_buf);
+            let total = encode_raw_capsule_parts(0x1234, b"", b"hello", &mut sink).unwrap();
+            let wire = sink.as_slice();
+            assert_eq!(total, wire.len());
+            let (ty, payload, consumed) = decode_raw_capsule(wire, 64).unwrap();
+            assert_eq!((ty, payload, consumed), (0x1234, b"hello".as_slice(), wire.len()));
+            assert_eq!(decode_raw_capsule(wire, 4), Err(CapsuleCodecError::TooLarge));
+
+            #[cfg(feature = "alloc")]
+            {
+                use marbhttp_header_secure::capsule::RawCapsuleReader;
+                let mut rdr = RawCapsuleReader::new(64);
+                let mut got = Vec::new();
+                for &b in wire {
+                    rdr.feed(&[b], |e| e, |t, p| {
+                        got.push((t, p.to_vec()));
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                rdr.finish().unwrap();
+                assert_eq!(got, vec![(0x1234, b"hello".to_vec())]);
+
+                let mut trunc = RawCapsuleReader::new(64);
+                trunc.feed(&wire[..wire.len() - 1], |e| e, |_, _| Ok(())).unwrap();
+                assert_eq!(trunc.finish(), Err(CapsuleCodecError::Incomplete));
+            }
+
+            // 3. 8-byte fast_hash_slice must not self-cancel to 0.
+            let mut hashes = std::collections::HashSet::new();
+            for i in 0..32u8 {
+                let s = format!("x-hdr-{i:02}");
+                assert_eq!(s.len(), 8);
+                let h = fast_hash_slice(s.as_bytes());
+                assert_ne!(h, 0, "8-byte slice {s} hashed to 0");
+                hashes.insert(h);
+            }
+            assert_eq!(hashes.len(), 32, "expected 32 distinct hashes for 32 distinct 8-byte strings");
+            assert_ne!(fast_hash_slice(b"location"), 0);
+            assert_ne!(fast_hash_slice(b"if-match"), 0);
+            assert_ne!(fast_hash_slice(b"location"), fast_hash_slice(b"if-match"));
+        }
     }
 }

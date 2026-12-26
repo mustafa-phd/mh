@@ -622,41 +622,14 @@ pub fn encode_settings(settings: &[Setting], out: &mut (impl ByteSink + ?Sized))
     encode_settings_with(settings, out, |s| s.validate())
 }
 
-/// RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`).
-pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
-const MAX_CAPSULE_VARINT: u64 = (1u64 << 62) - 1;
+pub use marbhttp_header_secure::capsule::CAPSULE_TYPE_DATAGRAM;
 
-#[inline]
-fn decode_capsule_varint(buf: &[u8]) -> Result<(u64, usize), H2Error> {
-    let &b0 = buf.first().ok_or(H2Error::Incomplete)?;
-    let len = 1usize << (b0 >> 6);
-    ensure!(buf.len() >= len, H2Error::Incomplete);
-    let mut v = (b0 & 0x3F) as u64;
-    for &b in &buf[1..len] {
-        v = (v << 8) | (b as u64);
-    }
-    Ok((v, len))
-}
-
-#[inline]
-fn encode_capsule_varint(v: u64, dst: &mut [u8]) -> Result<usize, H2Error> {
-    ensure!(v <= MAX_CAPSULE_VARINT, H2Error::FrameSizeError);
-    if v < (1 << 6) {
-        ensure!(!dst.is_empty(), H2Error::BufferTooSmall);
-        dst[0] = v as u8;
-        Ok(1)
-    } else if v < (1 << 14) {
-        ensure!(dst.len() >= 2, H2Error::BufferTooSmall);
-        dst[..2].copy_from_slice(&((v as u16) | 0x4000).to_be_bytes());
-        Ok(2)
-    } else if v < (1 << 30) {
-        ensure!(dst.len() >= 4, H2Error::BufferTooSmall);
-        dst[..4].copy_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
-        Ok(4)
-    } else {
-        ensure!(dst.len() >= 8, H2Error::BufferTooSmall);
-        dst[..8].copy_from_slice(&(v | 0xC000_0000_0000_0000).to_be_bytes());
-        Ok(8)
+#[inline(always)]
+const fn map_capsule_err(e: marbhttp_header_secure::capsule::CapsuleCodecError) -> H2Error {
+    match e {
+        marbhttp_header_secure::capsule::CapsuleCodecError::Incomplete => H2Error::Incomplete,
+        marbhttp_header_secure::capsule::CapsuleCodecError::BufferTooSmall => H2Error::BufferTooSmall,
+        _ => H2Error::CapsuleError,
     }
 }
 
@@ -705,131 +678,56 @@ const fn make_capsule(capsule_type: u64, value: &[u8]) -> Capsule<'_> {
 #[doc = "Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`."]
 #[inline]
 pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H2Error> {
-    let (ty, n1) = decode_capsule_varint(buf)?;
-    let (length, n2) = decode_capsule_varint(&buf[n1..])?;
-    let plen = usize::try_from(length).map_err(|_| H2Error::FrameSizeError)?;
-    ensure!(plen <= max_capsule_len, H2Error::FrameSizeError);
-    let hdr_len = n1 + n2;
-    let total = hdr_len.checked_add(plen).ok_or(H2Error::FrameSizeError)?;
-    ensure!(buf.len() >= total, H2Error::Incomplete);
-    Ok((make_capsule(ty, &buf[hdr_len..total]), total))
+    let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?;
+    Ok((make_capsule(ty, value), total))
 }
 
 #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."]
 #[inline]
 pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H2Error> {
-    let (ty, payload) = (capsule.capsule_type(), capsule.payload());
-    let mut hdr = [0u8; 16];
-    let n1 = encode_capsule_varint(ty, &mut hdr)?;
-    let n2 = encode_capsule_varint(payload.len() as u64, &mut hdr[n1..])?;
-    write_atomic(out, |out| -> Result<(), H2Error> {
-        out.try_extend_from_slice(&hdr[..n1 + n2])?;
-        if !payload.is_empty() {
-            out.try_extend_from_slice(payload)?;
-        }
-        Ok(())
-    })
+    marbhttp_header_secure::capsule::encode_raw_capsule_parts(capsule.capsule_type(), &[], capsule.payload(), out).map_err(map_capsule_err)
 }
 
 #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental HTTP/2 `DATA` slices."]
 #[derive(Clone, Debug)]
 pub struct CapsuleReader {
-    max_capsule_len: usize,
-    hdr_buf: [u8; 16],
-    hdr_len: u8,
-    parsed: Option<(u64, usize)>,
-    payload: alloc::vec::Vec<u8>,
+    inner: marbhttp_header_secure::capsule::RawCapsuleReader,
 }
 
 impl CapsuleReader {
     #[doc = "Creates a new [`CapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload."]
     #[inline]
     pub const fn new(max_capsule_len: usize) -> Self {
-        Self { max_capsule_len, hdr_buf: [0; 16], hdr_len: 0, parsed: None, payload: alloc::vec::Vec::new() }
+        Self { inner: marbhttp_header_secure::capsule::RawCapsuleReader::new(max_capsule_len) }
     }
     pub_getters! {
-        #[inline] const max_capsule_len(&self) -> usize => self.max_capsule_len, "Returns the configured maximum capsule payload length in bytes.";
-        #[inline] const is_empty(&self) -> bool => self.hdr_len == 0 && self.parsed.is_none(), "Returns `true` if no partial capsule header or payload bytes are currently buffered.";
-        #[inline] buffered_len(&self) -> usize => self.hdr_len as usize + self.payload.len(), "Returns the number of partial capsule bytes currently buffered awaiting completion.";
+        #[inline] const max_capsule_len(&self) -> usize => self.inner.max_capsule_len(), "Returns the configured maximum capsule payload length in bytes.";
+        #[inline] const is_empty(&self) -> bool => self.inner.is_empty(), "Returns `true` if no partial capsule header or payload bytes are currently buffered.";
+        #[inline] buffered_len(&self) -> usize => self.inner.buffered_len(), "Returns the number of partial capsule bytes currently buffered awaiting completion.";
     }
-    #[doc = "Verifies that no truncated trailing capsule bytes remain at stream end (`END_STREAM`)."]
+    #[doc = "Verifies that no truncated trailing capsule bytes remain at stream end (`END_STREAM`), returning stream-scoped [`H2Error::CapsuleError`] if truncated."]
     #[inline]
     pub const fn finish(&self) -> Result<(), H2Error> {
-        if self.is_empty() {
+        if self.inner.is_empty() {
             Ok(())
         } else {
-            Err(H2Error::Incomplete)
+            Err(H2Error::CapsuleError)
         }
     }
     #[doc = "Resets all buffered partial capsule state."]
     #[inline]
     pub fn clear(&mut self) {
-        (self.hdr_len, self.parsed) = (0, None);
-        self.payload.clear();
+        self.inner.clear();
     }
     #[inline]
     pub(crate) fn set_max_capsule_len(&mut self, max_capsule_len: usize) {
-        self.max_capsule_len = max_capsule_len;
+        self.inner.set_max_capsule_len(max_capsule_len);
     }
     #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete [`Capsule`] and returning the count decoded."]
-    pub fn feed(&mut self, mut chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H2Error> {
-        let mut count = 0usize;
-        while !chunk.is_empty() {
-            if let Some((ty, plen)) = self.parsed {
-                ensure!(plen <= self.max_capsule_len, H2Error::FrameSizeError);
-                let take = (plen - self.payload.len()).min(chunk.len());
-                self.payload.extend_from_slice(&chunk[..take]);
-                chunk = &chunk[take..];
-                if self.payload.len() == plen {
-                    self.parsed = None;
-                    on_capsule(make_capsule(ty, &self.payload));
-                    self.payload.clear();
-                    count += 1;
-                }
-                continue;
-            }
-            let (ty, length) = if self.hdr_len == 0 {
-                let Ok((ty, n1)) = decode_capsule_varint(chunk) else {
-                    self.hdr_buf[..chunk.len()].copy_from_slice(chunk);
-                    self.hdr_len = chunk.len() as u8;
-                    break;
-                };
-                let Ok((length, n2)) = decode_capsule_varint(&chunk[n1..]) else {
-                    self.hdr_buf[..chunk.len()].copy_from_slice(chunk);
-                    self.hdr_len = chunk.len() as u8;
-                    break;
-                };
-                chunk = &chunk[n1 + n2..];
-                (ty, length)
-            } else {
-                let (prev, take) = (self.hdr_len as usize, (16 - self.hdr_len as usize).min(chunk.len()));
-                self.hdr_buf[prev..prev + take].copy_from_slice(&chunk[..take]);
-                let avail = prev + take;
-                let Ok((ty, n1)) = decode_capsule_varint(&self.hdr_buf[..avail]) else {
-                    self.hdr_len = avail as u8;
-                    break;
-                };
-                let Ok((length, n2)) = decode_capsule_varint(&self.hdr_buf[n1..avail]) else {
-                    self.hdr_len = avail as u8;
-                    break;
-                };
-                chunk = &chunk[n1 + n2 - prev..];
-                self.hdr_len = 0;
-                (ty, length)
-            };
-            let plen = usize::try_from(length).map_err(|_| H2Error::FrameSizeError)?;
-            ensure!(plen <= self.max_capsule_len, H2Error::FrameSizeError);
-            if chunk.len() >= plen {
-                on_capsule(make_capsule(ty, &chunk[..plen]));
-                count += 1;
-                chunk = &chunk[plen..];
-            } else {
-                self.payload.clear();
-                self.payload.extend_from_slice(chunk);
-                self.parsed = Some((ty, plen));
-                break;
-            }
-        }
-        Ok(count)
+    pub fn feed(&mut self, chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H2Error> {
+        self.inner.feed(chunk, map_capsule_err, |ty, payload| {
+            on_capsule(make_capsule(ty, payload));
+            Ok(())
+        })
     }
 }

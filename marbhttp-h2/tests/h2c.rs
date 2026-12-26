@@ -325,10 +325,41 @@ fn h2c_root_target_malformed_upgrade_headers_and_scheme_rules() {
     let te_vals: Vec<&[u8]> = conn_m.header_scratch().iter().filter(|(n, _)| *n == b"te").map(|(_, v)| v).collect();
     assert_eq!(te_vals, vec![b"trailers".as_slice()]);
 
-    // Scheme inference: :443 port infers https; absolute-form https:// infers https and normalizes path to "/".
+    // RFC 7540 §3.2: cleartext h2c MUST always use `http` (even on :443) and reject `https://` absolute-form.
     let (conn_443, head_443, _) = H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "secure.example:443", "AAMAAABk", "")).unwrap();
-    assert_eq!(head_443.scheme(conn_443.header_scratch()), Some(b"https".as_slice()));
+    assert_eq!(head_443.scheme(conn_443.header_scratch()), Some(b"http".as_slice()));
     let abs_https = b"GET https://secure.example/ HTTP/1.1\r\nHost: secure.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
-    let (conn_abs, head_abs, _) = H2Connection::from_h2c_upgrade(H2Config::new(), abs_https).unwrap();
-    assert_eq!((head_abs.scheme(conn_abs.header_scratch()), head_abs.path(conn_abs.header_scratch())), (Some(b"https".as_slice()), Some(b"/".as_slice())));
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), abs_https).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    let abs_http = b"GET http://plain.example/ HTTP/1.1\r\nHost: plain.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    let (conn_abs, head_abs, _) = H2Connection::from_h2c_upgrade(H2Config::new(), abs_http).unwrap();
+    assert_eq!((head_abs.scheme(conn_abs.header_scratch()), head_abs.path(conn_abs.header_scratch())), (Some(b"http".as_slice()), Some(b"/".as_slice())));
+}
+
+#[test]
+fn h2c_cleartext_scheme_spoofing_rejected_and_prevalidation() {
+    // RFC 7540 §3.2: mixed-case https:// MUST be rejected on cleartext h2c, and non-HTTP schemes fail target validation.
+    for req in [
+        b"GET HTTPS://secure.example/secret HTTP/1.1\r\nHost: secure.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n".as_slice(),
+        b"GET Https://secure.example:443/ HTTP/1.1\r\nHost: secure.example:443\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
+    ] {
+        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), req).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    }
+    let ftp_req = b"GET ftp://files.example/a HTTP/1.1\r\nHost: files.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), ftp_req).unwrap_err(), H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+
+    // Cleartext :443 (both hostname and IPv6 literal) MUST still emit `:scheme = http`.
+    for host in ["secure.example:443", "[::1]:443"] {
+        let (conn, head, _) = H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", host, "AAMAAABk", "")).unwrap();
+        assert_eq!(head.scheme(conn.header_scratch()), Some(b"http".as_slice()));
+        assert_eq!(head.authority(conn.header_scratch()), Some(host.as_bytes()));
+    }
+
+    // Mixed-case HTTP:// absolute-form succeeds and normalizes `:scheme` to lowercase `http`.
+    let abs_upper_http = b"GET HTTP://plain.example/api?v=1 HTTP/1.1\r\nHost: plain.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    let (conn_up, head_up, _) = H2Connection::from_h2c_upgrade(H2Config::new(), abs_upper_http).unwrap();
+    assert_eq!(head_up.scheme(conn_up.header_scratch()), Some(b"http".as_slice()));
+    assert_eq!(head_up.path(conn_up.header_scratch()), Some(b"/api?v=1".as_slice()));
+
+    // Invalid HTTP2-Settings payload rejected cleanly during pre-parse before allocating H2Connection.
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", "!!!invalid!!!", "")).unwrap_err(), H2Error::InvalidH2cUpgrade);
 }
