@@ -282,6 +282,9 @@ mod secure_multipart_guards {
             use marbhttp_body_secure::SliceSink;
             let cfg = SecureMultipartConfig::new();
             let mut enc = SecureMultipartEncoder::from_random_bytes([0x5a; 30], cfg);
+            let short_cfg = cfg.with_limits(cfg.inner.with_max_boundary_len(59));
+            let short_enc = SecureMultipartEncoder::from_random_bytes([0x5a; 30], short_cfg);
+            assert_eq!(short_enc.write_content_type(&mut SliceSink::new(&mut [0u8; 128])), Err(MultipartError::InvalidBoundary));
             assert_eq!(enc.boundary(), b"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a".as_slice());
             let mut ct_buf = [0u8; 128];
             let mut ct_sink = SliceSink::new(&mut ct_buf);
@@ -336,6 +339,9 @@ mod secure_multipart_guards {
             let cfg = SecureMultipartConfig::new();
             let se1 = SecureMultipartEncoder::with_random_boundary(cfg);
             let se2 = SecureMultipartEncoder::with_random_boundary(cfg);
+            let short_cfg = cfg.with_limits(cfg.inner.with_max_boundary_len(59));
+            let short_enc = SecureMultipartEncoder::with_random_boundary(short_cfg);
+            assert_eq!(short_enc.write_content_type(&mut Vec::new()), Err(MultipartError::InvalidBoundary));
             assert_eq!((se1.boundary().len(), se2.boundary().len()), (60, 60));
             assert_ne!(se1.boundary(), se2.boundary());
 

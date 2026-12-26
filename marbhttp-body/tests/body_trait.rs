@@ -120,6 +120,13 @@ compact_items! {
         assert_eq!(lim.next_frame(), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 3 })));
         assert_eq!(lim.get_ref().polls, 1, "Limited must stay latched and not re-poll inner after LimitExceeded");
         assert!(!lim.is_end_stream());
+
+        // Finite single-chunk body whose inner becomes exhausted when its oversized frame is rejected.
+        let mut lim_full = Limited::new(Full::new(b"12345".as_slice()), 3);
+        assert_eq!(lim_full.next_frame(), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 3 })));
+        assert!(lim_full.get_ref().is_end_stream());
+        assert!(!lim_full.is_end_stream(), "Limited must not report is_end_stream() after LimitExceeded");
+        assert_eq!(lim_full.next_frame(), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 3 })));
     }
 
     #[test] fn body_combinators_map_err_and_either_no_std() {
@@ -215,6 +222,8 @@ compact_items! {
         let mut r = BodyReader::<_, _, 64>::new(PanicOnRead, BodyDecoder::new(Framing::ContentLength(100), BodyConfig::new()).unwrap());
         let err = r.collect_bounded(50).unwrap_err();
         assert!(matches!(err, LimitedError::LimitExceeded(LengthLimitError { limit: 50 })));
+        // BodyReader::drain also rejects oversized Content-Length BEFORE reading.
+        assert!(!r.drain(50).unwrap());
 
         // 2. BodyReader::read coalesces multiple already-buffered small chunks into one read() call.
         let chunked = b"2\r\nab\r\n2\r\ncd\r\n2\r\nef\r\n0\r\n\r\n";
@@ -323,10 +332,13 @@ compact_items! {
 
         // 3. Chain concatenates frames and adds SizeHint safely (including upper overflow).
         let mut chained: Chain<Full<&'static [u8]>, Full<&'static [u8]>> = Full::new(b"foo".as_slice()).chain(Full::new(b"bar".as_slice()));
+        assert_eq!((chained.first_ref().size_hint(), chained.second_ref().size_hint()), (SizeHint::with_exact(3), SizeHint::with_exact(3)));
+        *chained.first_mut() = Full::new(b"FOO".as_slice());
+        *chained.second_mut() = Full::new(b"BAR".as_slice());
         assert_eq!(chained.size_hint(), SizeHint::with_exact(6));
-        assert_eq!(chained.next_frame(), Ok(Some(BodyFrame::Data(b"foo".as_slice()))));
+        assert_eq!(chained.next_frame(), Ok(Some(BodyFrame::Data(b"FOO".as_slice()))));
         assert_eq!(chained.size_hint(), SizeHint::with_exact(3));
-        assert_eq!(chained.next_frame(), Ok(Some(BodyFrame::Data(b"bar".as_slice()))));
+        assert_eq!(chained.next_frame(), Ok(Some(BodyFrame::Data(b"BAR".as_slice()))));
         assert!(chained.is_end_stream() && chained.next_frame() == Ok(None));
 
         struct HugeHintBody;
@@ -514,18 +526,22 @@ compact_items! {
         use std::io::{self, ErrorKind};
         use std::sync::mpsc::TrySendError;
 
-        // 1. Bounded backpressure with try_send_data.
+        // 1. Bounded backpressure with try_send_data and try_send_trailers.
         let (tx, mut ch): (Sender, Channel) = Channel::new(2);
         assert!(tx.try_send_data(b"1".to_vec()).is_ok());
-        assert!(tx.try_send_data(b"2".to_vec()).is_ok());
+        assert!(tx.try_send_trailers(vec![(b"X-T".to_vec(), b"1".to_vec())]).is_ok());
         assert_eq!(tx.try_send_data(b"3".to_vec()), Err(TrySendError::Full(())));
+        assert_eq!(tx.try_send_trailers(vec![(b"X-T2".to_vec(), b"2".to_vec())]), Err(TrySendError::Full(())));
         assert_eq!(ch.next_frame().unwrap(), Some(BodyFrame::Data(b"1".to_vec())));
         assert!(tx.try_send_data(b"3".to_vec()).is_ok());
         drop(tx);
-        assert_eq!(ch.next_frame().unwrap(), Some(BodyFrame::Data(b"2".to_vec())));
+        assert_eq!(ch.next_frame().unwrap(), Some(BodyFrame::Trailers(vec![(b"X-T".to_vec(), b"1".to_vec())])));
         assert_eq!(ch.next_frame().unwrap(), Some(BodyFrame::Data(b"3".to_vec())));
         assert_eq!(ch.next_frame().unwrap(), None);
         assert!(ch.is_end_stream() && ch.size_hint() == SizeHint::with_exact(0));
+        let (tx_disc, ch_disc): (Sender, Channel) = Channel::new(1);
+        drop(ch_disc);
+        assert_eq!(tx_disc.try_send_trailers(vec![(b"X-D".to_vec(), b"0".to_vec())]), Err(TrySendError::Disconnected(())));
 
         // 2. Cross-thread streaming of data frames + trailers in order.
         let (tx2, ch2): (Sender, Channel) = Channel::new(2);

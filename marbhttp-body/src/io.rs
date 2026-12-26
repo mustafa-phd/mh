@@ -21,7 +21,7 @@ use crate::{
 compact_items! {
     #[doc = "Owned `(name, value)` HTTP trailer pair captured by [`BodyReader`]."] pub type OwnedTrailer = (std::vec::Vec<u8>, std::vec::Vec<u8>);
     #[inline] fn to_io_err<E: core::error::Error + Send + Sync + 'static>(kind: ErrorKind, e: E) -> io::Error { io::Error::new(kind, e) }
-    #[inline] fn body_err_to_io<E: core::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
+    #[cold] #[inline(never)] fn body_err_to_io<E: core::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
         let boxed: std::boxed::Box<dyn core::error::Error + Send + Sync> = std::boxed::Box::new(e);
         match boxed.downcast::<io::Error>() { Ok(io_err) => *io_err, Err(other) => io::Error::other(other) }
     }
@@ -206,6 +206,7 @@ compact_items! {
         #[doc = "Drains unread body bytes within `max_wire_bytes` for HTTP/1.1 keep-alive reuse, returning `Ok(true)` if the body finished cleanly (preserving pipelined bytes in [`Self::buffered`]) or `Ok(false)` on close-delimited, errored, or over-budget bodies."]
         pub fn drain(&mut self, max_wire_bytes: usize) -> io::Result<bool> {
             self.clear_window(); if self.decoder.is_done() { return Ok(true); } else if self.decoder.is_errored() || self.decoder.needs_eof() { return Ok(false); }
+            if self.decoder.is_cl_kind() && self.decoder.remaining().unwrap_or(0) > max_wire_bytes as u64 { return Ok(false); }
             let mut rem = max_wire_bytes; loop {
                 let slice = self.buf.buffered();
                 if !slice.is_empty() { match self.decoder.drain(slice, rem).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? { DrainStep::Done { consumed } => { self.advance(consumed); return Ok(true); } DrainStep::LimitExceeded { consumed } => { self.advance(consumed); return Ok(false); } DrainStep::Incomplete { consumed } => { self.advance(consumed); rem -= consumed; if rem == 0 { return Ok(false); } } } }

@@ -567,6 +567,7 @@ compact_items! {
         if is_zero_chunk_end(rem) { let end = buf.len() - rem.len() + 5; return Some(if CHK && overhead_exceeded(end as u64, dec) { Err(E::from(BE::OverheadTooLarge)) } else { Ok(on_empty(end)) }); }
         (rem.len() >= 3 && starts_with_crlf(&rem[1..])).then(|| on_trl(buf, buf.len() - rem.len() + 3, dec)) }
     #[cold] #[inline(never)] fn decode_chunked_slow<'a, const CHK: bool, Out, E: From<BE>>(buf: &'a [u8], mut rem: &'a [u8], (mb, me, mut rem_max, mut rem_ext_total, st, no_limit): (u64, usize, u64, usize, bool, bool), mut on_data: impl FnMut(&'a [u8]), mut on_empty: impl FnMut(usize) -> Out, mut on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, E>) -> Result<Out, E> {
+        if !no_limit && let Some(res) = decode_chunked_fast_loop::<CHK, true, Out, E>(buf, &mut rem, (mb, me, &mut rem_max, &mut rem_ext_total, st), &mut on_data, &mut on_empty, &mut on_trl) { return res; }
         loop {
             if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) { return Err(E::from(BE::OverheadTooLarge)); }
             if let Some(res) = finish_zero_chunk::<CHK, Out, E>(buf, rem, mb - rem_max, &mut on_empty, &mut on_trl) { return res; }
@@ -578,43 +579,53 @@ compact_items! {
             let (data, after_data) = rem.split_at(sz as usize); on_data(data);
             if starts_with_crlf(after_data) { rem = &after_data[2..]; } else { match consume_crlf_slow(after_data, st) { Ok(next) => rem = next, Err(true) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)), Err(false) => return Err(E::from(BE::MissingChunkTerminator)) } } } }
     #[inline(always)] fn hdr_xor(s: &[u8], o: usize, ch: u64) -> u64 { match s.get(o..).and_then(|t| t.first_chunk::<8>()) { Some(c) => u64::from_le_bytes(*c) ^ ch, None => u64::MAX } }
+    #[inline(always)] fn decode_chunked_fast_loop<'a, const CHK: bool, const BOUNDED: bool, Out, E: From<BE>>(buf: &'a [u8], rem_ref: &mut &'a [u8], (mb, me, rem_max_ref, rem_ext_ref, st): (u64, usize, &mut u64, &mut usize, bool), on_data: &mut impl FnMut(&'a [u8]), on_empty: &mut impl FnMut(usize) -> Out, on_trl: &mut impl FnMut(&'a [u8], usize, u64) -> Result<Out, E>) -> Option<Result<Out, E>> {
+        let (mut rem, mut rem_max, mut rem_ext_total) = (*rem_ref, *rem_max_ref, *rem_ext_ref);
+        loop {
+            if let Some((sz_raw, hdr, n_hex_raw, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext_total)) {
+                let (n_hex, sz) = (n_hex_raw & 7, sz_raw & 0xFFFF); let (end, step_cur) = (hdr + sz, hdr + sz + 2);
+                if step_cur > rem.len() || !starts_with_crlf(&rem[end..]) || (BOUNDED && (sz as u64) > rem_max) { break; }
+                if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) { return Some(Err(E::from(BE::OverheadTooLarge))); }
+                rem_ext_total -= ext_used; let (u_hdr, step) = (n_hex + 2, n_hex + sz + 4);
+                if (1..=4).contains(&n_hex) && sz >= 4 && (!CHK || (sz >= 16 && (mb - rem_max) >= (((buf.len() - rem.len()) as u64) >> 2))) && let Some(h8) = rem.first_chunk::<8>() {
+                    let h = (u64::from_le_bytes(*h8) & ((1u64 << (n_hex * 8)) - 1)) | ((CRLF_U16 as u64) << (n_hex * 8));
+                    let (cmask, ch) = (u64::MAX >> ((6 - u_hdr) * 8), (CRLF_U16 as u64) | (h << 16));
+                    rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[end..];
+                    if rem.len() >= step + 2 && (hdr_xor(rem, 0, ch) & cmask) == 0 {
+                        let (p0, step4, step8, o1, o2, o3, mut n_batch) = (u_hdr + 2, step * 4, step * 8, step, step * 2, step * 3, 0u64);
+                        let mut batch = if BOUNDED {
+                            let cap = (rem_max / (sz as u64)).saturating_mul(step as u64).saturating_add(2);
+                            &rem[..rem.len().min(usize::try_from(cap).unwrap_or(usize::MAX))]
+                        } else { rem };
+                        macro_rules! xor4 { ($s:expr) => { (hdr_xor($s, 0, ch) | hdr_xor($s, o1, ch)) | (hdr_xor($s, o2, ch) | hdr_xor($s, o3, ch)) }; }
+                        macro_rules! emit4 { ($s:expr) => { on_data(&$s[p0..o1]); on_data(&$s[o1 + p0..o2]); on_data(&$s[o2 + p0..o3]); on_data(&$s[o3 + p0..step4]); }; }
+                        while batch.len() >= step8 + 2 { let (s0, s1) = batch[..step8].split_at(step4); if ((xor4!(s0) | xor4!(s1)) & cmask) != 0 { break; } n_batch += 8; emit4!(s0); emit4!(s1); batch = &batch[step8..]; }
+                        if batch.len() >= step4 + 2 { let s0 = &batch[..step4]; if (xor4!(s0) & cmask) == 0 { n_batch += 4; emit4!(s0); batch = &batch[step4..]; } }
+                        if batch.len() >= o2 + 2 { let s0 = &batch[..o2]; if ((hdr_xor(s0, 0, ch) | hdr_xor(s0, step, ch)) & cmask) == 0 { n_batch += 2; on_data(&s0[p0..step]); on_data(&s0[step + p0..o2]); batch = &batch[o2..]; } }
+                        while batch.len() >= step + 2 { let s0 = &batch[..step]; if (hdr_xor(s0, 0, ch) & cmask) != 0 { break; } n_batch += 1; on_data(&s0[p0..step]); batch = &batch[step..]; }
+                        rem = if BOUNDED { &rem[(n_batch as usize) * step..] } else { batch };
+                        rem_max -= n_batch * (sz as u64);
+                    }
+                    if is_crlf_zero_end(rem) { let end = buf.len() - rem.len() + 7; if CHK && overhead_exceeded(end as u64, mb - rem_max) { return Some(Err(E::from(BE::OverheadTooLarge))); } return Some(Ok(on_empty(end))); }
+                    if rem.first_chunk::<5>() == Some(b"\r\n0\r\n") { return Some(on_trl(buf, buf.len() - rem.len() + 5, mb - rem_max)); }
+                    if starts_with_crlf(rem) { rem = &rem[2..]; } else { match consume_crlf_slow(rem, st) { Ok(next) => rem = next, Err(true) => return Some(Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max))), Err(false) => return Some(Err(E::from(BE::MissingChunkTerminator))) } }
+                } else { rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[step_cur..]; }
+            } else if maybe_long_chunk_hdr(rem) && let Some((sz_u64, hdr, ext_used)) = parse_chunk_hdr_long(rem, me.min(rem_ext_total)) {
+                if rem.len() - hdr < 2 || sz_u64 > (rem.len() - hdr - 2) as u64 || (BOUNDED && sz_u64 > rem_max) { break; }
+                let sz_u = sz_u64 as usize; let (end, step_cur) = (hdr + sz_u, hdr + sz_u + 2);
+                if !starts_with_crlf(&rem[end..]) { break; }
+                if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) { return Some(Err(E::from(BE::OverheadTooLarge))); }
+                rem_ext_total -= ext_used; rem_max -= sz_u64; on_data(&rem[hdr..end]); rem = &rem[step_cur..];
+            } else { break; }
+        }
+        (*rem_ref, *rem_max_ref, *rem_ext_ref) = (rem, rem_max, rem_ext_total);
+        finish_zero_chunk::<CHK, Out, E>(buf, rem, mb - rem_max, on_empty, on_trl)
+    }
     #[inline(always)] fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(buf: &'a [u8], (mb, me, mut rem_ext_total, st): (u64, usize, usize, bool), mut on_data: impl FnMut(&'a [u8]), mut on_empty: impl FnMut(usize) -> Out, mut on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, E>) -> Result<Out, E> {
         let (mut rem, mut rem_max, no_limit) = (buf, mb, (buf.len() as u64) <= mb);
-        if no_limit {
-            loop {
-                if let Some((sz_raw, hdr, n_hex_raw, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext_total)) {
-                    let (n_hex, sz) = (n_hex_raw & 7, sz_raw & 0xFFFF); let (end, step_cur) = (hdr + sz, hdr + sz + 2);
-                    if step_cur > rem.len() || !starts_with_crlf(&rem[end..]) { break; }
-                    if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) { return Err(E::from(BE::OverheadTooLarge)); }
-                    rem_ext_total -= ext_used; let (u_hdr, step) = (n_hex + 2, n_hex + sz + 4);
-                    if (1..=4).contains(&n_hex) && sz >= 4 && (!CHK || (sz >= 16 && (mb - rem_max) >= (((buf.len() - rem.len()) as u64) >> 2))) && let Some(h8) = rem.first_chunk::<8>() {
-                        let h = (u64::from_le_bytes(*h8) & ((1u64 << (n_hex * 8)) - 1)) | ((CRLF_U16 as u64) << (n_hex * 8));
-                        let (cmask, ch) = (u64::MAX >> ((6 - u_hdr) * 8), (CRLF_U16 as u64) | (h << 16));
-                        rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[end..];
-                        if rem.len() >= step + 2 && (hdr_xor(rem, 0, ch) & cmask) == 0 {
-                            let (p0, step4, step8, o1, o2, o3, mut n_batch) = (u_hdr + 2, step * 4, step * 8, step, step * 2, step * 3, 0u64);
-                            macro_rules! xor4 { ($s:expr) => { (hdr_xor($s, 0, ch) | hdr_xor($s, o1, ch)) | (hdr_xor($s, o2, ch) | hdr_xor($s, o3, ch)) }; }
-                            macro_rules! emit4 { ($s:expr) => { on_data(&$s[p0..o1]); on_data(&$s[o1 + p0..o2]); on_data(&$s[o2 + p0..o3]); on_data(&$s[o3 + p0..step4]); }; }
-                            while rem.len() >= step8 + 2 { let (s0, s1) = rem[..step8].split_at(step4); if ((xor4!(s0) | xor4!(s1)) & cmask) != 0 { break; } n_batch += 8; emit4!(s0); emit4!(s1); rem = &rem[step8..]; }
-                            if rem.len() >= step4 + 2 { let s0 = &rem[..step4]; if (xor4!(s0) & cmask) == 0 { n_batch += 4; emit4!(s0); rem = &rem[step4..]; } }
-                            if rem.len() >= o2 + 2 { let s0 = &rem[..o2]; if ((hdr_xor(s0, 0, ch) | hdr_xor(s0, step, ch)) & cmask) == 0 { n_batch += 2; on_data(&s0[p0..step]); on_data(&s0[step + p0..o2]); rem = &rem[o2..]; } }
-                            while rem.len() >= step + 2 { let s0 = &rem[..step]; if (hdr_xor(s0, 0, ch) & cmask) != 0 { break; } n_batch += 1; on_data(&s0[p0..step]); rem = &rem[step..]; }
-                            rem_max -= n_batch * (sz as u64);
-                        }
-                        if is_crlf_zero_end(rem) { let end = buf.len() - rem.len() + 7; bail_if!(CHK && overhead_exceeded(end as u64, mb - rem_max), E::from(BE::OverheadTooLarge)); return Ok(on_empty(end)); }
-                        if rem.first_chunk::<5>() == Some(b"\r\n0\r\n") { return on_trl(buf, buf.len() - rem.len() + 5, mb - rem_max); }
-                        if starts_with_crlf(rem) { rem = &rem[2..]; } else { match consume_crlf_slow(rem, st) { Ok(next) => rem = next, Err(true) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)), Err(false) => return Err(E::from(BE::MissingChunkTerminator)) } }
-                    } else { rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[step_cur..]; }
-                } else if maybe_long_chunk_hdr(rem) && let Some((sz_u64, hdr, ext_used)) = parse_chunk_hdr_long(rem, me.min(rem_ext_total)) {
-                    if rem.len() - hdr < 2 || sz_u64 > (rem.len() - hdr - 2) as u64 { break; }
-                    let sz_u = sz_u64 as usize; let (end, step_cur) = (hdr + sz_u, hdr + sz_u + 2);
-                    if !starts_with_crlf(&rem[end..]) { break; }
-                    if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) { return Err(E::from(BE::OverheadTooLarge)); }
-                    rem_ext_total -= ext_used; rem_max -= sz_u64; on_data(&rem[hdr..end]); rem = &rem[step_cur..];
-                } else { break; }
-            }
-            if let Some(res) = finish_zero_chunk::<CHK, Out, E>(buf, rem, mb - rem_max, &mut on_empty, &mut on_trl) { return res; }
-        } decode_chunked_slow::<CHK, Out, E>(buf, rem, (mb, me, rem_max, rem_ext_total, st, no_limit), on_data, on_empty, on_trl) }
+        if no_limit && let Some(res) = decode_chunked_fast_loop::<CHK, false, Out, E>(buf, &mut rem, (mb, me, &mut rem_max, &mut rem_ext_total, st), &mut on_data, &mut on_empty, &mut on_trl) { return res; }
+        decode_chunked_slow::<CHK, Out, E>(buf, rem, (mb, me, rem_max, rem_ext_total, st, no_limit), on_data, on_empty, on_trl)
+    }
     #[inline(never)] fn decode_chunked_driver_checked<'a, Out, E: From<BE>>(buf: &'a [u8], cfg: (u64, usize, usize, bool), on_data: impl FnMut(&'a [u8]), on_empty: impl FnMut(usize) -> Out, on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, E>) -> Result<Out, E> { decode_chunked_driver::<true, Out, E>(buf, cfg, on_data, on_empty, on_trl) }
     #[inline(always)] fn dispatch_chunked<'a, Out, P: BodyPolicy>(buf: &'a [u8], policy: &P, on_data: impl FnMut(&'a [u8]), on_empty: impl FnMut(usize) -> Out, on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, P::Error>) -> Result<Out, P::Error> {
         let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
@@ -909,9 +920,7 @@ compact_items! {
             if self.core.state == PS::SizeCached { if let Some((data, consumed)) = self.core.step_fast_cached(buf, self.config.max_body()) { return Ok(Step::Data { data, consumed }); } }
             else if self.core.state == PS::Fixed {
                 let n = buf.len() as u64;
-                if n == 0 {
-                    return Ok(if (self.core.remaining | ((self.core.flags & 0x10) as u64)) == 0 { self.core.state = PS::Done; Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } });
-                }
+                if n == 0 { return Ok(if (self.core.remaining | ((self.core.flags & 0x10) as u64)) == 0 { self.core.state = PS::Done; Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } }); }
                 if n <= self.core.remaining { (self.core.remaining, self.core.total) = (self.core.remaining - n, self.core.total + n); return Ok(Step::Data { data: buf, consumed: buf.len() }); }
             }
             self.step_slow_cold(buf) }
@@ -920,9 +929,7 @@ compact_items! {
             if self.core.state == PS::SizeCached { if let Some((data, consumed)) = self.core.step_fast_cached(buf, self.config.max_body()) { return Ok(Step::Data { data, consumed }); } }
             else if self.core.state == PS::Fixed {
                 let n = buf.len() as u64;
-                if n == 0 {
-                    return Ok(if (self.core.remaining | ((self.core.flags & 0x10) as u64)) == 0 { self.core.state = PS::Done; Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } });
-                }
+                if n == 0 { return Ok(if (self.core.remaining | ((self.core.flags & 0x10) as u64)) == 0 { self.core.state = PS::Done; Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } }); }
                 if n <= self.core.remaining { (self.core.remaining, self.core.total) = (self.core.remaining - n, self.core.total + n); return Ok(Step::Data { data: buf, consumed: buf.len() }); }
             }
             self.step_with_trailers_slow_cold(buf, on_trailer) }
@@ -933,6 +940,14 @@ compact_items! {
             if self.is_errored() || self.kind() == BD_CLOSE { return Ok(DrainStep::LimitExceeded { consumed: 0 }); } else if self.is_done() { return Ok(DrainStep::Done { consumed: 0 }); }
             let (limit, mut pos) = (buf.len().min(max_wire_bytes), 0usize);
             if self.kind() == BD_CL { let take = self.core.remaining.min(limit as u64) as usize; (self.core.remaining, self.core.total) = (self.core.remaining - take as u64, self.core.total + take as u64); return Ok(if self.core.remaining == 0 { self.core.state = PS::Done; DrainStep::Done { consumed: take } } else if take >= max_wire_bytes || buf.len() > max_wire_bytes { DrainStep::LimitExceeded { consumed: take } } else { DrainStep::Incomplete { consumed: take } }); }
+            if self.core.state == PS::Size && self.core.total == 0 && self.core.read == 0 && limit >= 5 {
+                let mut decoded = 0u64;
+                match decode_chunked_with_policy(&buf[..limit], &self.config, |c| decoded += c.len() as u64) {
+                    Ok(consumed) => { (self.core.remaining, self.core.total, self.core.read, self.core.trailer_cursor, self.core.trailer_count, self.core.budget_bytes, self.core.state) = (0, decoded, consumed as u64, 0, 0, 0, PS::Done); return Ok(DrainStep::Done { consumed }); }
+                    Err(e) if P::encode_error(&e) == P::encode_error(&P::Error::from(BE::Incomplete)) => {}
+                    Err(e) => return Err(self.core.latch_if_needed::<P>(e)),
+                }
+            }
             loop { match self.core.step_with_trailers(&buf[pos..limit], &self.config, |_| {})? { Step::End { consumed, .. } => return Ok(DrainStep::Done { consumed: pos + consumed }), Step::Data { consumed, .. } if consumed != 0 => pos += consumed, Step::Data { consumed, .. } | Step::Incomplete { consumed } => { pos += consumed; return Ok(if pos >= max_wire_bytes || buf.len() > max_wire_bytes { DrainStep::LimitExceeded { consumed: pos } } else { DrainStep::Incomplete { consumed: pos } }); } } } }
         #[cfg(feature = "alloc")] #[doc = "Collects the entire remaining body and validated trailers from `buf` into a bounded [`CollectedBody`] respecting `max_body` and trailer limits, returning `(collected, consumed)`."]
         pub fn collect_bounded(&mut self, buf: &[u8]) -> Result<(CollectedBody, usize), P::Error> {
