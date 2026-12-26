@@ -259,30 +259,10 @@ static void bind_conn_payload(void *vctx, const unsigned char *buf, size_t len, 
     reset_h2o_conn(ctx);
 }
 
-static size_t decode_conn_once(void *vctx) {
-    H2oConnCtx *ctx = (H2oConnCtx *)vctx;
-    if (!ctx->work_buf) {
-        return 0;
-    }
-    size_t reset_limit = ctx->max_iters_before_reset ? ctx->max_iters_before_reset : 256;
-    if (ctx->iters_since_reset >= reset_limit) {
-        reset_h2o_conn(ctx);
-    }
-    uint32_t base_sid = ctx->next_stream_id;
-    for (size_t i = 0; i < ctx->num_stream_frames; i++) {
-        uint32_t sid = base_sid + ctx->stream_slots[i] * 2;
-        size_t off = ctx->stream_offsets[i];
-        ctx->work_buf[off] = (uint8_t)((sid >> 24) & 0x7f);
-        ctx->work_buf[off + 1] = (uint8_t)((sid >> 16) & 0xff);
-        ctx->work_buf[off + 2] = (uint8_t)((sid >> 8) & 0xff);
-        ctx->work_buf[off + 3] = (uint8_t)(sid & 0xff);
-    }
-    ctx->next_stream_id += ctx->stream_stride;
-    ctx->iters_since_reset++;
-
+static size_t process_conn_wire(H2oConnCtx *ctx, const uint8_t *buf, size_t len) {
     h2o_mem_clear_pool(&ctx->pool);
-    const uint8_t *p = ctx->work_buf;
-    size_t rem = ctx->len;
+    const uint8_t *p = buf;
+    size_t rem = len;
     size_t acc = 0;
     size_t frames = 0;
     while (rem > 0) {
@@ -350,7 +330,30 @@ static size_t decode_conn_once(void *vctx) {
     if ((ctx->expected_frames != 0 && frames != ctx->expected_frames) || ctx->num_open_streams != 0) {
         return 0;
     }
-    return ctx->len + acc;
+    return len + acc;
+}
+
+static size_t decode_conn_once(void *vctx) {
+    H2oConnCtx *ctx = (H2oConnCtx *)vctx;
+    if (!ctx->work_buf) {
+        return 0;
+    }
+    size_t reset_limit = ctx->max_iters_before_reset ? ctx->max_iters_before_reset : 256;
+    if (ctx->iters_since_reset >= reset_limit) {
+        reset_h2o_conn(ctx);
+    }
+    uint32_t base_sid = ctx->next_stream_id;
+    for (size_t i = 0; i < ctx->num_stream_frames; i++) {
+        uint32_t sid = base_sid + ctx->stream_slots[i] * 2;
+        size_t off = ctx->stream_offsets[i];
+        ctx->work_buf[off] = (uint8_t)((sid >> 24) & 0x7f);
+        ctx->work_buf[off + 1] = (uint8_t)((sid >> 16) & 0xff);
+        ctx->work_buf[off + 2] = (uint8_t)((sid >> 8) & 0xff);
+        ctx->work_buf[off + 3] = (uint8_t)(sid & 0xff);
+    }
+    ctx->next_stream_id += ctx->stream_stride;
+    ctx->iters_since_reset++;
+    return process_conn_wire(ctx, ctx->work_buf, ctx->len);
 }
 
 static void cleanup_conn_ctx(void *vctx) {
@@ -359,6 +362,55 @@ static void cleanup_conn_ctx(void *vctx) {
     ctx->work_buf = NULL;
     h2o_hpack_dispose_header_table(&ctx->table);
     h2o_mem_clear_pool(&ctx->pool);
+}
+
+typedef struct {
+    H2oHpackCtx inner;
+    BenchVariedBatch batch;
+    size_t idx;
+} H2oVariedDecCtx;
+
+static size_t decode_varied_once(void *vctx) {
+    H2oVariedDecCtx *v = (H2oVariedDecCtx *)vctx;
+    const BenchVariedItem *it = &v->batch.items[v->idx];
+    v->idx = (v->idx + 1) % v->batch.count;
+    v->inner.buf = it->buf;
+    v->inner.len = it->len;
+    return decode_once(&v->inner);
+}
+
+typedef struct {
+    H2oConnCtx inner;
+    BenchVariedBatch batch;
+    size_t idx;
+} H2oVariedConnCtx;
+
+static size_t decode_conn_varied_once(void *vctx) {
+    H2oVariedConnCtx *v = (H2oVariedConnCtx *)vctx;
+    H2oConnCtx *ctx = &v->inner;
+    if (!ctx->work_buf) {
+        return 0;
+    }
+    size_t reset_limit = ctx->max_iters_before_reset ? ctx->max_iters_before_reset : 256;
+    if (ctx->iters_since_reset >= reset_limit) {
+        reset_h2o_conn(ctx);
+    }
+    const BenchVariedItem *it = &v->batch.items[v->idx];
+    v->idx = (v->idx + 1) % v->batch.count;
+    memcpy(ctx->work_buf, it->buf, it->len);
+    uint32_t sid = ctx->next_stream_id;
+    size_t pos = 0;
+    while (pos + 9 <= it->len) {
+        size_t flen = ((size_t)ctx->work_buf[pos] << 16) | ((size_t)ctx->work_buf[pos + 1] << 8) | (size_t)ctx->work_buf[pos + 2];
+        ctx->work_buf[pos + 5] = (uint8_t)((sid >> 24) & 0x7f);
+        ctx->work_buf[pos + 6] = (uint8_t)((sid >> 16) & 0xff);
+        ctx->work_buf[pos + 7] = (uint8_t)((sid >> 8) & 0xff);
+        ctx->work_buf[pos + 8] = (uint8_t)(sid & 0xff);
+        pos += 9 + flen;
+    }
+    ctx->next_stream_id += 2;
+    ctx->iters_since_reset++;
+    return process_conn_wire(ctx, ctx->work_buf, it->len);
 }
 
 int main(int argc, char **argv) {
@@ -407,6 +459,57 @@ int main(int argc, char **argv) {
         memset(&sctx, 0, sizeof(sctx));
         sctx.max_iters_before_reset = 64;
         rc = bench_run_named_payload_loaded(payloads, count, "h2-conn", "h2_stress_multistream", "h2", "h2o", init_conn_ctx, bind_conn_payload, decode_conn_once, cleanup_conn_ctx, &sctx);
+    }
+    for (size_t i = 0; rc == 0 && i < count; i++) {
+        const BenchPayload *p = &payloads[i];
+        if (strcmp(p->kind, "h2-varied") == 0) {
+            H2oVariedDecCtx vctx;
+            memset(&vctx, 0, sizeof(vctx));
+            if (bench_unpack_varied(p->buf, p->wire_bytes, &vctx.batch) != 0 || init_ctx(&vctx.inner) != 0) { rc = 1; break; }
+            if (p->init_buf && p->init_bytes > 0) {
+                bind_payload(&vctx.inner, p->init_buf, p->init_bytes, 0);
+                if (decode_once(&vctx.inner) == 0) {
+                    fprintf(stderr, "WARM FAIL [h2o] on %s\n", p->name); cleanup_ctx(&vctx.inner); rc = 1; break;
+                }
+            }
+            vctx.inner.expected_count = p->expected_count;
+            for (size_t k = 0; k < vctx.batch.count; k++) {
+                if (decode_varied_once(&vctx) == 0) {
+                    fprintf(stderr, "PARITY FAIL [h2o] on %s[%zu]\n", p->name, k); cleanup_ctx(&vctx.inner); rc = 1; break;
+                }
+            }
+            if (rc == 0) {
+                vctx.idx = 0;
+                bench_run_timing_varied("h2", p->name, "h2o", vctx.batch.items[0].len, decode_varied_once, &vctx);
+                cleanup_ctx(&vctx.inner);
+            }
+        } else if (strcmp(p->kind, "h2-encode-varied") == 0) {
+            BenchVariedBatch batch;
+            size_t wb = bench_unpack_varied(p->buf, p->wire_bytes, &batch) == 0 ? batch.items[0].len : p->wire_bytes;
+            bench_emit_skipped("h2", p->name, "h2o", wb, "framed_request_only");
+        } else if (strcmp(p->kind, "h2-conn-varied") == 0) {
+            H2oVariedConnCtx vctx;
+            memset(&vctx, 0, sizeof(vctx));
+            vctx.inner.max_iters_before_reset = 256;
+            vctx.inner.expected_frames = p->expected_count;
+            if (bench_unpack_varied(p->buf, p->wire_bytes, &vctx.batch) != 0 || init_conn_ctx(&vctx.inner) != 0) { rc = 1; break; }
+            size_t max_len = 0;
+            for (size_t k = 0; k < vctx.batch.count; k++) {
+                if (vctx.batch.items[k].len > max_len) max_len = vctx.batch.items[k].len;
+            }
+            vctx.inner.work_buf = (uint8_t *)malloc(max_len);
+            if (!vctx.inner.work_buf) { cleanup_conn_ctx(&vctx.inner); rc = 1; break; }
+            for (size_t k = 0; k < vctx.batch.count; k++) {
+                if (decode_conn_varied_once(&vctx) == 0) {
+                    fprintf(stderr, "PARITY FAIL [h2o] on %s[%zu]\n", p->name, k); cleanup_conn_ctx(&vctx.inner); rc = 1; break;
+                }
+            }
+            if (rc == 0) {
+                vctx.idx = 0;
+                bench_run_timing_varied("h2", p->name, "h2o", vctx.batch.items[0].len, decode_conn_varied_once, &vctx);
+                cleanup_conn_ctx(&vctx.inner);
+            }
+        }
     }
     bench_free_payloads(payloads, count);
     return rc;

@@ -91,6 +91,13 @@ fi
 if ! grep -q 'hpack_validate' "${SCRIPT_DIR}/nghttp2/bench.c"; then
     fail "nghttp2/bench.c must benchmark hpack_validate"
 fi
+for harness in nghttp2/bench.c ls-hpack/bench.c h2o/bench.c common/h2_harness.rs; do
+    if ! grep -q 'h2-varied' "${SCRIPT_DIR}/${harness}" || \
+       ! grep -q 'h2-encode-varied' "${SCRIPT_DIR}/${harness}" || \
+       ! grep -q 'h2-conn-varied' "${SCRIPT_DIR}/${harness}"; then
+        fail "H2 harness ${harness} must cover h2-varied, h2-encode-varied, and h2-conn-varied payloads"
+    fi
+done
 for harness in nghttp3/bench.c ls-qpack/bench.c quiche/src/main.rs hyperium-h3/src/main.rs h2o-h3/bench.c; do
     if ! grep -q 'h3-encode' "${SCRIPT_DIR}/${harness}" || \
        ! grep -q 'h3-varied' "${SCRIPT_DIR}/${harness}" || \
@@ -145,8 +152,11 @@ for harness in quiche/src/main.rs quinn/src/main.rs quicly/bench.c ngtcp2/bench.
         fail "QUIC harness ${harness} must benchmark quic_initial_header_decode and quic_short_header_decode"
     fi
 done
-if ! grep -q 'lsqpack_enc_decoder_in' "${SCRIPT_DIR}/ls-qpack/bench.c" || ! grep -q 'LSQPACK_ENC_OPT_IX_AGGR' "${SCRIPT_DIR}/ls-qpack/bench.c"; then
-    fail "ls-qpack/bench.c must enable aggressive dynamic indexing and acknowledge warmup stream via lsqpack_enc_decoder_in"
+if ! grep -q 'lsqpack_enc_decoder_in' "${SCRIPT_DIR}/ls-qpack/bench.c" || ! grep -q 'LSQPACK_ENC_OPT_STAGE_2' "${SCRIPT_DIR}/ls-qpack/bench.c"; then
+    fail "ls-qpack/bench.c must enable LSQPACK_ENC_OPT_STAGE_2 dynamic indexing and acknowledge warmup stream via lsqpack_enc_decoder_in"
+fi
+if grep -q 'LSQPACK_ENC_OPT_IX_AGGR' "${SCRIPT_DIR}/ls-qpack/bench.c"; then
+    fail "ls-qpack/bench.c must not force LSQPACK_ENC_OPT_IX_AGGR (bypasses history filter and distorts varied dynamic encoding)"
 fi
 if ! grep -q 'cid_encryptor' "${SCRIPT_DIR}/quicly/bench.c" || ! grep -q 'encrypted.len != 8' "${SCRIPT_DIR}/quicly/bench.c"; then
     fail "quicly/bench.c must wire cid_encryptor and assert 8-byte DCID decoding"
@@ -221,8 +231,13 @@ pass "hyperium-h2 copies and invokes upstream frame payload decoders"
 # Test 2a3: h2bench exports hpack_dyn_eviction, hpack_validate & frame_header_encode; h3bench exports qpack_req_secure_raw & h3-validate
 if ! grep -q '"hpack_dyn_eviction"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
    ! grep -q '"hpack_validate"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
-   ! grep -q '"frame_header_encode"' "${SCRIPT_DIR}/../src/bin/h2bench.rs"; then
-    fail "h2bench.rs must export hpack_dyn_eviction, hpack_validate, and frame_header_encode"
+   ! grep -q '"frame_header_encode"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
+   ! grep -q '"hpack_varied_decode_lit"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
+   ! grep -q '"hpack_varied_decode_dyn"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
+   ! grep -q '"hpack_varied_encode_lit"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
+   ! grep -q '"hpack_varied_encode_dyn"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
+   ! grep -q '"e2e_h2_conn_varied"' "${SCRIPT_DIR}/../src/bin/h2bench.rs"; then
+    fail "h2bench.rs must export hpack_dyn_eviction, hpack_validate, frame_header_encode, and all 5 varied H2 payloads"
 fi
 if ! grep -q '"qpack_req_secure_raw"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
    ! grep -q '"marb-h3-qpack-req-secure"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
@@ -555,6 +570,68 @@ RS
     rustc --edition 2021 --crate-name hyperium_h3_bench --crate-type bin --emit=metadata -A warnings \
         --extern "bytes=${hdir}/libbytes.rlib" "${hdir}/src/main.rs" -o "${hdir}/hyperium_h3_bench.rmeta"
     pass "hyperium-h3/src/main.rs type-checks cleanly against bench/src/timing.rs"
+
+    h2dir="${tmp_dir}/check_h2_harness"
+    mkdir -p "${h2dir}/src"
+    cp "${SCRIPT_DIR}/common/h2_harness.rs" "${h2dir}/src/h2_harness.rs"
+    cp "${SCRIPT_DIR}/../src/timing.rs" "${h2dir}/src/timing.rs"
+    for mode in cursor_cf bytes; do
+        cb_ret="()"
+        [[ "${mode}" == "cursor_cf" ]] && cb_ret="std::ops::ControlFlow<()>"
+        cat > "${h2dir}/src/main_${mode}.rs" <<RS
+#[macro_use]
+mod h2_harness;
+mod timing;
+#[derive(Clone)] pub struct MockBytes(Vec<u8>);
+impl MockBytes {
+    pub fn copy_from_slice(s: &[u8]) -> Self { Self(s.to_vec()) }
+    pub fn len(&self) -> usize { self.0.len() }
+    pub fn slice(&self, r: std::ops::Range<usize>) -> Self { Self(self.0[r].to_vec()) }
+}
+impl std::ops::Deref for MockBytes { type Target = [u8]; fn deref(&self) -> &[u8] { &self.0 } }
+pub struct MockBytesMut(Vec<u8>);
+impl MockBytesMut {
+    pub fn with_capacity(n: usize) -> Self { Self(Vec::with_capacity(n)) }
+    pub fn clear(&mut self) { self.0.clear(); }
+    pub fn extend_from_slice(&mut self, s: &[u8]) { self.0.extend_from_slice(s); }
+    pub fn len(&self) -> usize { self.0.len() }
+}
+impl std::ops::Index<usize> for MockBytesMut { type Output = u8; fn index(&self, i: usize) -> &u8 { &self.0[i] } }
+#[derive(Clone)] pub struct MockStr(String);
+impl MockStr { pub fn as_str(&self) -> &str { &self.0 } pub fn len(&self) -> usize { self.0.len() } }
+pub struct MockHead;
+impl MockHead {
+    pub fn parse(_b: &[u8]) -> Self { Self }
+    pub fn stream_id(&self) -> u32 { 1 }
+    pub fn flag(&self) -> u8 { 0 }
+    pub fn encode(&self, _len: usize, dst: &mut MockBytesMut) { dst.extend_from_slice(&[0u8; 9]); }
+}
+pub struct MockPseudo { pub method: Option<()>, pub scheme: Option<()>, pub authority: Option<()>, pub path: Option<()>, pub status: Option<()>, pub protocol: Option<()> }
+pub mod hpack {
+    use super::{MockBytes, MockBytesMut, MockStr};
+    #[derive(Clone)] pub enum Header<T = MockStr> { Field { name: T, value: MockStr }, Authority(MockStr), Method(MockStr), Scheme(MockStr), Path(MockStr), Protocol(MockStr), Status(u16) }
+    pub struct Decoder;
+    impl Decoder {
+        pub fn new(_s: usize) -> Self { Self }
+        pub fn decode<B, F>(&mut self, _b: &mut B, _f: F) -> Result<(), ()> where F: FnMut(Header<MockStr>) -> ${cb_ret} { Ok(()) }
+    }
+    pub struct Encoder;
+    impl Encoder {
+        pub fn new(_a: usize, _b: usize) -> Self { Self }
+        pub fn encode<I: IntoIterator<Item = Header<Option<MockStr>>>>(&mut self, _i: I, dst: &mut MockBytesMut) { dst.extend_from_slice(&[1]); }
+    }
+}
+define_h2_harness! {
+    parser: "mock-h2", bytes: MockBytes, bytes_mut: MockBytesMut, header_name: MockStr, head_parse: MockHead::parse, decode_mode: ${mode},
+    new_header: |_k, _v| Ok::<_, ()>(hpack::Header::Field { name: MockStr(String::new()), value: MockStr(String::new()) }),
+    load_frame: |_fh, _ps, _pb, fl| Some(fl),
+    validate_hpack: |_vd, _vr, _vs| Some((MockPseudo { method: Some(()), scheme: Some(()), authority: None, path: Some(()), status: None, protocol: None }, Vec::<u8>::new())),
+}
+RS
+        rustc --edition 2021 --crate-name "mock_h2_${mode}" --crate-type bin --emit=metadata -A warnings \
+            "${h2dir}/src/main_${mode}.rs" -o "${h2dir}/mock_h2_${mode}.rmeta"
+    done
+    pass "common/h2_harness.rs type-checks cleanly in cursor_cf and bytes modes against bench/src/timing.rs"
 fi
 
 echo "All ${pass_count} H2/H3 competitor offline tests passed."
