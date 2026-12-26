@@ -361,7 +361,7 @@ mod header_map {
             (rare[100], rare[700], rare[1500]) = (0x00, 0xff, 0x01);
             huffman_encode(&rare, &mut rare_enc); huffman_decode(&rare_enc, &mut rare_out, rare.len()).unwrap(); assert_eq!(rare_out, rare);
             let (mut bad_enc, mut atomic) = (encoded.clone(), Vec::from(&b"KEEP"[..])); bad_enc.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
-            assert!(huffman_decode(&bad_enc, &mut atomic, large.len() + 64).is_err() && atomic == b"KEEP");
+            assert_eq!((huffman_decode(&bad_enc, &mut atomic, large.len() + 64), atomic.as_slice()), (Err(HuffmanError::InvalidCode), b"KEEP".as_slice()));
         }
         #[test] fn header_map_entry_or_insert_with() {
             use marbhttp_header_secure::Entry;
@@ -690,9 +690,9 @@ mod sfv_escape {
             assert!(encoded.contains(";k1a05=999999") && !encoded.contains(";k1a05=10;") && encoded.bytes().filter(|&b| b == b';').count() == 256);
         }
         #[test] fn sfv_swar_rejects_htab() {
-            for bad in [b"\t42".as_slice(), b"42\t", b"\"\t\"", b"1;\tk=1", b"1;k=\t1", b"1;k=1\t"] { assert!(parse_item(bad).is_err(), "sfv_item={bad:?}"); }
-            for bad in [b"\t".as_slice(), b"\t1, 2", b"1, 2\t", b"(1\t2)", b"(\t1)", b"(1\t)"] { assert!(parse_list(bad).any(|r| r.is_err()), "sfv_list={bad:?}"); }
-            for bad in [b"\t".as_slice(), b"\tu=1", b"u=1\t", b"a=(1\t2)", b"u=1;\ti"] { assert!(parse_dict(bad).any(|r| r.is_err()), "sfv_dict={bad:?}"); }
+            for &(bad, err) in &[(b"\t42".as_slice(), SfvError::InvalidSyntax), (b"42\t", SfvError::InvalidSyntax), (b"\"\t\"", SfvError::InvalidSyntax), (b"1;\tk=1", SfvError::InvalidKey), (b"1;k=\t1", SfvError::InvalidSyntax), (b"1;k=1\t", SfvError::InvalidSyntax)] { assert_eq!(parse_item(bad), Err(err), "sfv_item={bad:?}"); }
+            for bad in [b"\t".as_slice(), b"\t1, 2", b"1, 2\t", b"(1\t2)", b"(\t1)", b"(1\t)"] { assert_eq!(parse_list(bad).find_map(Result::err), Some(SfvError::InvalidSyntax), "sfv_list={bad:?}"); }
+            for &(bad, err) in &[(b"\t".as_slice(), SfvError::InvalidKey), (b"\tu=1", SfvError::InvalidKey), (b"u=1\t", SfvError::InvalidSyntax), (b"a=(1\t2)", SfvError::InvalidSyntax), (b"u=1;\ti", SfvError::InvalidKey)] { assert_eq!(parse_dict(bad).find_map(Result::err), Some(err), "sfv_dict={bad:?}"); }
             let mut out = [0u8; 32];
             assert_eq!(encode_item(BareItem::String(b"a\tb"), &[], &mut SliceSink::new(&mut out)), Err(SfvError::InvalidValue));
         }
@@ -716,10 +716,10 @@ mod sfv_escape {
                 assert_eq!(parse_item(wire).unwrap().bare, BareItem::ByteSequence(b64));
                 for pos in 0..b64.iter().take_while(|&&c| c != b'=').count() {
                     let mut bad = wire_buf; bad[1 + pos] = b'!';
-                    assert!(parse_item(&bad[..b64_len + 2]).is_err(), "n={n} pos={pos}");
+                    assert_eq!(parse_item(&bad[..b64_len + 2]), Err(SfvError::InvalidSyntax), "n={n} pos={pos}");
                 }
             }
-            assert!(parse_item(b":AB==:").is_err() && parse_item(b":AAB=:").is_err() && parse_item(b":AA=A:").is_err());
+            assert_eq!((parse_item(b":AB==:"), parse_item(b":AAB=:"), parse_item(b":AA=A:")), (Err(SfvError::InvalidSyntax), Err(SfvError::InvalidSyntax), Err(SfvError::InvalidSyntax)));
             for esc_pos in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32] {
                 let suffix = b"mid\\tail_0123456789abcdef";
                 let mut plain_buf = [b'a'; 64];
@@ -855,7 +855,7 @@ mod sfv_escape {
             assert!(!sink.is_empty() && sink.len() < mid.len());
             let mut tiny = [0u8; 16];
             let mut tsink = SliceSink::new(&mut tiny);
-            assert!(encode_string_prefixed(&mid, 7, 0x80, 0, true, &mut tsink).is_err() && tsink.is_empty());
+            assert_eq!((encode_string_prefixed(&mid, 7, 0x80, 0, true, &mut tsink), tsink.is_empty()), (Err(marbhttp_header_secure::SinkOverflow), true));
         }
         #[cfg(feature = "alloc")] #[test] fn perf_track4_sanitize_hop_by_hop_and_header_map_rollback() {
             use marbhttp_header_secure::{sanitize_hop_by_hop, Header, HeaderMap, KnownHeader, Span};
@@ -896,7 +896,7 @@ mod sfv_escape {
                 Header { name: Span { off: 0, len: 4 }, value: Span { off: 4, len: 11 } },
                 Header { name: Span { off: 15, len: 8 }, value: Span { off: 23, len: 1 } },
             ];
-            assert!(map.extend_from_headers(raw, &hdrs).is_err());
+            assert_eq!(map.extend_from_headers(raw, &hdrs), Err(marbhttp_header_secure::SecureError::MalformedHeaderName));
             assert!(map.is_empty() && map.get(KnownHeader::Host).is_none());
             assert!(core::mem::size_of::<HeaderMap>() <= 200);
         }
@@ -945,6 +945,25 @@ mod sfv_escape {
             encode_params(&params_6, &mut sfv_out).unwrap();
             assert_eq!(sfv_out, b";k1=1;k2=20;k3=3;k4=4;k5");
             assert_eq!(encode_params(&[(b"a", BareItem::Integer(1)), (b"b", BareItem::Integer(2)), (b"c", BareItem::Integer(3)), (b"BAD", BareItem::Integer(4))], &mut Vec::new()), Err(SfvError::InvalidKey));
+            // RFC 9651 duplicate dictionary keys: last-write-wins in encode_dict & encode_dict_members
+            let mut d_out = Vec::new();
+            marbhttp_header_secure::sfv::encode_dict(&[(b"a", BareItem::Integer(1), &[]), (b"b", BareItem::Integer(2), &[]), (b"a", BareItem::Integer(3), &[(b"x", BareItem::Boolean(true))])], &mut d_out).unwrap();
+            assert_eq!(d_out, b"a=3;x, b=2");
+            d_out.clear();
+            encode_dict_members(&[(b"k1", MemberEntry::Item(BareItem::Integer(1), &[])), (b"k2", MemberEntry::Item(BareItem::Boolean(true), &[])), (b"k1", MemberEntry::InnerList(&[(BareItem::Token(b"v"), &[])], &[]))], &mut d_out).unwrap();
+            assert_eq!(d_out, b"k1=(v), k2");
+            // ContentDisposition: ControlChar on HTAB in ext-value charset/lang + InvalidType, InvalidQuotedString, InvalidCharset
+            assert_eq!(marbhttp_header_secure::content_disposition::_parse_disposition_raw_strict(b"attachment; filename*=UTF-8\t''a"), Err(DispositionError::ControlChar));
+            assert_eq!(marbhttp_header_secure::content_disposition::_parse_disposition_raw_strict(b"attachment; filename*=UTF-8'en\t'a"), Err(DispositionError::ControlChar));
+            assert_eq!(parse_content_disposition(b"; filename=a"), Err(DispositionError::InvalidType));
+            assert_eq!(parse_content_disposition(b"attachment; filename=\"unclosed"), Err(DispositionError::InvalidQuotedString));
+            assert_eq!(parse_content_disposition(b"attachment; filename*=''abc"), Err(DispositionError::InvalidCharset));
+            // Framing::StreamDelimited & IndexingMode::{WithoutIndexing, NeverIndexed}
+            use marbhttp_header_secure::binary_http::{expected_response_body_len, response_framing, Framing, IndexingMode, RequestMethod};
+            assert_eq!(response_framing(200, None, RequestMethod::Other), Framing::StreamDelimited);
+            assert_eq!(expected_response_body_len(200, None, RequestMethod::Other), None);
+            assert_ne!(IndexingMode::WithoutIndexing, IndexingMode::NeverIndexed);
+            assert_ne!(IndexingMode::Indexed, IndexingMode::WithoutIndexing);
         }
     }
 }

@@ -43,10 +43,9 @@ compact_items! {
     impl FieldBlock {
         #[doc = "Creates an empty [`FieldBlock`] with zero heap allocations."] #[inline] pub const fn new() -> Self {
             Self { inline: None, inline_buf_len: 0, heap_buf: Vec::new(), inline_hdr_len: 0, heap_headers: Vec::new(), inline_prov_packed: 0, static_name_mask: 0, static_val_mask: 0, non_forbidden_mask: 0, pchar_val_mask: 0, never_indexed_mask: 0, never_indexed_extra: Vec::new(), last_clean_val: CLEAN_SPAN_NONE } }
-        #[cold] #[inline(never)] fn alloc_inline(&mut self) -> &mut InlineSlab {
-            self.inline.insert(Box::new(InlineSlab { buf: [0u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], headers: [Header { name: Span { off: 0, len: 0 }, value: Span { off: 0, len: 0 } }; FIELD_BLOCK_INLINE_HDRS] })) }
-        #[inline(always)] fn ensure_inline(&mut self) -> &mut InlineSlab {
-            if self.inline.is_some() { self.inline.as_deref_mut().unwrap() } else { self.alloc_inline() } }
+        #[cold] #[inline(never)] fn new_inline_slab() -> Box<InlineSlab> {
+            Box::new(InlineSlab { buf: [0u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], headers: [Header { name: Span { off: 0, len: 0 }, value: Span { off: 0, len: 0 } }; FIELD_BLOCK_INLINE_HDRS] }) }
+        #[inline(always)] fn ensure_inline(&mut self) -> &mut InlineSlab { self.inline.get_or_insert_with(Self::new_inline_slab) }
         #[doc = "Clears stored bytes, headers, and provenance masks while retaining any heap capacity."] #[inline] pub fn clear(&mut self) {
             let had_hi = self.inline_hdr_len > 16 || !self.heap_headers.is_empty();
             (self.inline_buf_len, self.inline_hdr_len, self.inline_prov_packed, self.never_indexed_mask, self.last_clean_val) = (0, 0, 0, 0, CLEAN_SPAN_NONE);
@@ -90,8 +89,7 @@ compact_items! {
         #[cold] #[inline(never)] fn push_packed_pair_slow(&mut self, pair: &[u8], name_len: usize, flags: u8) { let (vl, s) = (pair.len() - name_len, self.append_bytes(pair).off); self.push_span_header_flags(Header { name: Span { off: s, len: name_len as u32 }, value: Span { off: s + name_len as u32, len: vl as u32 } }, flags); }
         #[doc = "Returns mutable references to inline storage when neither buffer nor header list has spilled to heap."] #[inline(always)] pub fn inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
             if (self.heap_buf.len() | self.heap_headers.len()) != 0 { return None; }
-            if self.inline.is_none() { let _ = self.alloc_inline(); }
-            let slab = self.inline.as_deref_mut().unwrap();
+            let slab = self.inline.get_or_insert_with(Self::new_inline_slab);
             Some(FieldBlockInlineParts { buf: &mut slab.buf, buf_len: &mut self.inline_buf_len, headers: &mut slab.headers, hdr_len: &mut self.inline_hdr_len, prov_packed: &mut self.inline_prov_packed }) }
         #[doc = "Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer for an indexed header (never `never_indexed`)."] #[inline(always)] pub fn push_packed_pair_indexed(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) { self.push_packed_pair_padded(src_padded, src_off, len, name_len, flags & 0x0F); }
         #[doc = "Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer using branchless [`copy_short_padded`]."] #[inline(always)] pub fn push_packed_pair_padded(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
@@ -222,7 +220,7 @@ compact_items! {
     #[derive(Clone, Debug, Default)] pub(crate) struct KeyTable { pub(crate) keys: Vec<u64>, pub(crate) len: usize, pub(crate) seed: u64 }
     impl KeyTable {
         #[inline(always)] pub(crate) const fn new() -> Self { Self { keys: Vec::new(), len: 0, seed: 0 } }
-        #[inline(always)] const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), len: 0, seed: crate::_swar::splitmix64(seed) | 1 } }
+        #[inline(always)] pub(crate) const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), len: 0, seed: crate::_swar::splitmix64(seed) | 1 } }
         #[inline(always)] pub(crate) fn ensure_seed(&mut self) -> u64 { if self.seed == 0 { self.seed = crate::_swar::next_intmap_seed(); } self.seed }
         #[inline(always)] pub(crate) fn find_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> { if self.keys.is_empty() { return None; } let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1)); loop { let k = self.keys[i]; if k == key && eq(i) { return Some(i); } else if k == INTMAP_EMPTY { return None; } i = (i + 1) & mask; } }
         #[inline(always)] fn find(&self, key: u64) -> Option<usize> { self.find_by(key, |_| true) }
@@ -242,7 +240,7 @@ compact_items! {
     impl<V> Default for IntMap<V> { #[inline] fn default() -> Self { Self::new() } }
     impl<V> IntMap<V> {
         #[doc = "Creates an empty, lazily allocated [`IntMap`] (zero heap allocation until first insert; keyed per instance on first allocation)."] #[inline(always)] pub const fn new() -> Self { Self { table: KeyTable::new(), vals: Vec::new(), max_val: None } }
-        #[doc = "Creates an empty, lazily allocated [`IntMap`] with an explicit deterministic `seed`."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), vals: Vec::new(), max_val: None } }
+        #[doc = "Creates an empty, lazily allocated [`IntMap`] with an explicit deterministic `seed`. In `#![no_std]` builds without OS entropy, supply a CSPRNG seed via this constructor when keys are attacker-controlled."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), vals: Vec::new(), max_val: None } }
         impl_key_table_meta!();
         #[doc = "Clears all entries while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) { if self.table.len > 0 { for (k, v) in self.table.keys.iter_mut().zip(&mut self.vals) { if *k != INTMAP_EMPTY { (*k, *v) = (INTMAP_EMPTY, None); } } (self.max_val, self.table.len) = (None, 0); } }
         #[cold] #[inline(never)] fn get_max(&self) -> Option<&V> { self.max_val.as_deref() } #[cold] #[inline(never)] fn get_mut_max(&mut self) -> Option<&mut V> { self.max_val.as_deref_mut() }
@@ -260,9 +258,13 @@ compact_items! {
             if key == INTMAP_EMPTY { return self.insert_max(value); } let (i, existed) = self.find_or_prepare_slot(key);
             if existed { return self.vals[i].replace(value); } (self.table.keys[i], self.vals[i], self.table.len) = (key, Some(value), self.table.len + 1); None }
         #[doc = "Returns a mutable reference to the entry for `key`, inserting `f()` if absent."] #[inline] pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: u64, f: F) -> &mut V {
-            if key == INTMAP_EMPTY { if self.max_val.is_none() { (self.max_val, self.table.len) = (Some(Box::new(f())), self.table.len + 1); } return self.max_val.as_deref_mut().unwrap(); }
+            if key == INTMAP_EMPTY {
+                let len = &mut self.table.len;
+                return self.max_val.get_or_insert_with(|| { *len += 1; Box::new(f()) });
+            }
             let (i, existed) = self.find_or_prepare_slot(key);
-            if !existed { (self.table.keys[i], self.vals[i], self.table.len) = (key, Some(f()), self.table.len + 1); } self.vals[i].as_mut().unwrap() }
+            if !existed { self.table.keys[i] = key; self.table.len += 1; return self.vals[i].insert(f()); }
+            self.vals[i].get_or_insert_with(f) }
         #[doc = "Removes `key` using backward-shift deletion (zero tombstones), returning its value if present."] #[inline] pub fn remove(&mut self, key: u64) -> Option<V> {
             if key == INTMAP_EMPTY { return self.remove_max(); } let i = self.table.find(key)?; let (removed, vals) = (self.vals[i].take(), &mut self.vals);
             self.table.delete_at(i, |dst, src| vals[dst] = vals[src].take()); removed }
@@ -274,7 +276,7 @@ compact_items! {
     #[derive(Clone, Debug, Default)] pub struct IntSet { table: KeyTable, has_max: bool }
     impl IntSet {
         #[doc = "Creates an empty [`IntSet`]."] #[inline(always)] pub const fn new() -> Self { Self { table: KeyTable::new(), has_max: false } }
-        #[doc = "Creates an empty [`IntSet`] with an explicit deterministic `seed`."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), has_max: false } }
+        #[doc = "Creates an empty [`IntSet`] with an explicit deterministic `seed`. In `#![no_std]` builds without OS entropy, supply a CSPRNG seed via this constructor when keys are attacker-controlled."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), has_max: false } }
         impl_key_table_meta!();
         #[doc = "Clears all keys while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) { if self.table.len > 0 { self.table.keys.fill(INTMAP_EMPTY); (self.has_max, self.table.len) = (false, 0); } }
         #[doc = "Returns `true` if `key` is in this set."] #[inline(always)] pub fn contains(&self, key: u64) -> bool { if self.table.len == 0 { false } else if key == INTMAP_EMPTY { self.has_max } else { self.table.find(key).is_some() } }

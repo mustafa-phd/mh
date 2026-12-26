@@ -124,25 +124,39 @@ def_items! {
         #[doc = "Returns the raw `charset` parameter value, if present."] #[inline(always)] pub fn charset(&self) -> Option<&'a [u8]> { self.cached_param(self.charset_sp) }
         #[doc = "Returns the raw `boundary` parameter value, if present."] #[inline(always)] pub fn boundary(&self) -> Option<&'a [u8]> { self.cached_param(self.boundary_sp) }
         #[doc = "Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive)."] #[inline] pub fn is_type(&self, ty: &[u8], subtype: &[u8]) -> bool { crate::simd::eq_ci(self.ty, ty) && crate::simd::eq_ci(self.subtype, subtype) }
-        #[doc = "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-            let mut pos = 0usize;
-            dst.get_mut(..self.ty.len())?.copy_from_slice(self.ty); pos += self.ty.len();
-            *dst.get_mut(pos)? = b'/'; pos += 1;
-            dst.get_mut(pos..pos + self.subtype.len())?.copy_from_slice(self.subtype); pos += self.subtype.len();
-            for (k, v) in self.params() {
-                dst.get_mut(pos..pos + 2)?.copy_from_slice(b"; "); pos += 2;
-                dst.get_mut(pos..pos + k.len())?.copy_from_slice(k); pos += k.len();
-                *dst.get_mut(pos)? = b'='; pos += 1;
-                let is_tok = !v.is_empty() && crate::simd::scan_token_end(v, 0) == v.len();
-                if is_tok {
-                    dst.get_mut(pos..pos + v.len())?.copy_from_slice(v); pos += v.len();
-                } else {
-                    *dst.get_mut(pos)? = b'"'; pos += 1;
-                    dst.get_mut(pos..pos + v.len())?.copy_from_slice(v); pos += v.len();
-                    *dst.get_mut(pos)? = b'"'; pos += 1;
+        #[doc = "Encodes this `MediaType` (including parameters) into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            let start = out.len();
+            let res = (|| -> Result<(), crate::SinkOverflow> {
+                out.try_extend_from_slice(self.ty)?;
+                out.try_push(b'/')?;
+                out.try_extend_from_slice(self.subtype)?;
+                for (k, v) in self.params() {
+                    out.try_extend_from_slice(b"; ")?;
+                    out.try_extend_from_slice(k)?;
+                    out.try_push(b'=')?;
+                    let is_tok = !v.is_empty() && crate::simd::scan_token_end(v, 0) == v.len();
+                    if is_tok {
+                        out.try_extend_from_slice(v)?;
+                    } else {
+                        out.try_push(b'"')?;
+                        out.try_extend_from_slice(v)?;
+                        out.try_push(b'"')?;
+                    }
                 }
-            }
-            Some(pos) }
+                Ok(())
+            })();
+            if res.is_err() { out.truncate(start); return Err(crate::SinkOverflow); }
+            Ok(out.len() - start) }
+        #[doc = "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
+            let mut sink = crate::SliceSink::new(dst);
+            self.encode(&mut sink).ok() }
+    }
+    impl<'a> crate::TypedHeader<'a> for MediaType<'a> {
+        type DecodeError = MediaError;
+        type EncodeError = crate::SinkOverflow;
+        const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::ContentType);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
     }
     impl fmt::Display for MediaType<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -236,14 +250,44 @@ def_items! {
             };
             if ca != cb { return false; }
         } }
+    #[inline(always)] fn hash_bytes_ci(b: &[u8]) -> usize {
+        let mut h = 0x517c_c1b7_2722_0a95u64 ^ (b.len() as u64);
+        for &c in b { h = (h ^ ((c | 0x20) as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15); }
+        (h ^ (h >> 32)) as usize }
+    #[inline(always)] fn hash_media_ci(ty: &[u8], sub: &[u8]) -> usize {
+        let mut h = 0x517c_c1b7_2722_0a95u64 ^ ((ty.len() as u64) << 16) ^ (sub.len() as u64);
+        for &c in ty { h = (h ^ ((c | 0x20) as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15); }
+        h ^= 0xff;
+        for &c in sub { h = (h ^ ((c | 0x20) as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15); }
+        (h ^ (h >> 32)) as usize }
     #[cold] #[inline(never)] fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
-        let (mut cached, mut cn, mut cand_it) = ([([].as_slice(), [].as_slice()); 8], 0usize, MediaParamsIter { rest: cand_params });
-        while cn < cached.len() { if let Some(kv) = cand_it.next() { cached[cn] = kv; cn += 1; } else { break; } }
-        let tail = cand_it.rest;
+        const CAP: usize = 32; const TAB: usize = 64; const MASK: usize = TAB - 1;
+        let (mut entries, mut tab, mut cn, cand_it) = ([([].as_slice(), [].as_slice()); CAP], [0u8; TAB], 0usize, MediaParamsIter { rest: cand_params });
+        let mut tail = b"".as_slice();
+        for (ck, cv) in cand_it {
+            let mut s = hash_bytes_ci(ck) & MASK;
+            let mut exists = false;
+            loop {
+                let e = tab[s];
+                if e == 0 { break; }
+                if crate::simd::eq_ci(entries[(e - 1) as usize].0, ck) { exists = true; break; }
+                s = (s + 1) & MASK;
+            }
+            if !exists {
+                if cn == CAP { tail = cand_params; break; }
+                entries[cn] = (ck, cv); tab[s] = (cn + 1) as u8; cn += 1;
+            }
+        }
         (MediaParamsIter { rest: range_params }).all(|(k, v)| {
-            if let Some(&(_, ov)) = cached[..cn].iter().find(|&&(ck, _)| crate::simd::eq_ci(ck, k)) { param_val_eq(ov, v) }
-            else if !tail.is_empty() { (MediaParamsIter { rest: tail }).find(|&(ck, _)| crate::simd::eq_ci(ck, k)).is_some_and(|(_, ov)| param_val_eq(ov, v)) }
-            else { false }
+            let mut s = hash_bytes_ci(k) & MASK;
+            loop {
+                let e = tab[s];
+                if e == 0 { break; }
+                let (ck, ov) = entries[(e - 1) as usize];
+                if crate::simd::eq_ci(ck, k) { return param_val_eq(ov, v); }
+                s = (s + 1) & MASK;
+            }
+            !tail.is_empty() && (MediaParamsIter { rest: tail }).find(|&(ck, _)| crate::simd::eq_ci(ck, k)).is_some_and(|(_, ov)| param_val_eq(ov, v))
         }) }
     impl<'a> MediaRange<'a> {
         #[doc = "Returns a zero-copy iterator over media-range parameters preceding `;q=`."] #[inline(always)] pub const fn params(&self) -> MediaParamsIter<'a> { MediaParamsIter { rest: self.params } }
@@ -266,7 +310,19 @@ def_items! {
                 if sc > *bsc { (*bsc, *best) = (sc, Some(chunk[idx as usize])); }
             }
         } }
-    #[inline] fn negotiate_core<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(offered: &[&'b [u8]], mut ranges_iter: I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut score_range: impl FnMut(&R, &[P], &mut [(u32, u16)])) -> Option<&'b [u8]> {
+    struct CandBuckets { head: [u8; 64], next: [u8; 32], indexed: bool }
+    impl CandBuckets {
+        #[inline(always)] const fn empty() -> Self { Self { head: [0xFF; 64], next: [0xFF; 32], indexed: false } }
+        #[inline(always)] fn build_media(cands: &[MediaCand<'_>]) -> Self {
+            if cands.len() < 4 { return Self::empty(); }
+            let mut b = Self { head: [0xFF; 64], next: [0xFF; 32], indexed: true };
+            for (i, c) in cands.iter().enumerate() {
+                let slot = hash_media_ci(c.ty, c.subtype) & 63;
+                b.next[i] = b.head[slot];
+                b.head[slot] = i as u8;
+            }
+            b } }
+    #[inline] fn negotiate_core<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(offered: &[&'b [u8]], mut ranges_iter: I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut build_idx: impl FnMut(&[P]) -> CandBuckets, mut score_range: impl FnMut(&R, &[P], &CandBuckets, &mut [(u32, u16)])) -> Option<&'b [u8]> {
         if offered.is_empty() { return None; }
         let mut parsed = [const { MaybeUninit::<P>::uninit() }; 32];
         let mut orig = [const { MaybeUninit::<u8>::uninit() }; 32];
@@ -276,7 +332,8 @@ def_items! {
             let n = parse_chunk(offered, &mut parse, &mut parsed, &mut orig, &mut scores); if n == 0 { return None; }
             // SAFETY: `parse_chunk` initialized the first `n <= 32` elements of `parsed`, `orig`, and `scores`.
             let (ps, os, ss) = unsafe { (crate::simd::assume_init_slice(&parsed, n), crate::simd::assume_init_slice(&orig, n), crate::simd::assume_init_slice_mut(&mut scores, n)) };
-            for item in ranges_iter { score_range(&item, ps, ss); }
+            let idx = build_idx(ps);
+            for item in ranges_iter { score_range(&item, ps, &idx, ss); }
             pick_best(offered, os, ss, &mut best, &mut bsc); return best;
         }
         let mut cached = [const { MaybeUninit::<R>::uninit() }; 64]; let mut cached_len = 0usize;
@@ -288,24 +345,33 @@ def_items! {
             let n = parse_chunk(chunk, &mut parse, &mut parsed, &mut orig, &mut scores); if n == 0 { continue; }
             // SAFETY: `parse_chunk` initialized the first `n <= 32` elements of `parsed`, `orig`, and `scores`.
             let (ps, os, ss) = unsafe { (crate::simd::assume_init_slice(&parsed, n), crate::simd::assume_init_slice(&orig, n), crate::simd::assume_init_slice_mut(&mut scores, n)) };
-            for item in cached_slice { score_range(item, ps, ss); }
-            if has_tail { for item in ranges_iter.clone() { score_range(&item, ps, ss); } }
+            let idx = build_idx(ps);
+            for item in cached_slice { score_range(item, ps, &idx, ss); }
+            if has_tail { for item in ranges_iter.clone() { score_range(&item, ps, &idx, ss); } }
             pick_best(chunk, os, ss, &mut best, &mut bsc);
         }
         best }
-    #[inline(always)] fn score_media_inner<const HAS_PARAMS: bool>(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], scores: &mut [(u32, u16)], rsp: u32, rq: u16, new_q: u16) {
+    #[inline(always)] fn score_media_inner<const HAS_PARAMS: bool>(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], buckets: &CandBuckets, scores: &mut [(u32, u16)], rsp: u32, rq: u16, new_q: u16) {
         macro_rules! run { ($pred:expr) => { for (c, sc) in cands.iter().zip(scores.iter_mut()) { if !is_dominated(*sc, rsp, rq) && ($pred)(c) && (!HAS_PARAMS || mr.matches_params(c.params)) { *sc = (rsp, new_q); } } }; }
         match mr.specificity >> 8 {
             0 => if !HAS_PARAMS { for sc in scores.iter_mut() { if !is_dominated(*sc, rsp, rq) { *sc = (rsp, new_q); } } } else { run!(|_: &MediaCand<'_>| true); }
             1 => { let (tl, t0) = (mr.ty.len(), mr.ty[0] | 0x20); run!(|c: &MediaCand<'_>| c.ty.len() == tl && (c.ty[0] | 0x20) == t0 && crate::simd::eq_ci(mr.ty, c.ty)); }
-            _ => { let (sl, s0) = (mr.subtype.len(), mr.subtype[0] | 0x20); run!(|c: &MediaCand<'_>| c.subtype.len() == sl && (c.subtype[0] | 0x20) == s0 && crate::simd::eq_ci(mr.subtype, c.subtype) && crate::simd::eq_ci(mr.ty, c.ty)); }
+            _ => if buckets.indexed {
+                let mut cur = buckets.head[hash_media_ci(mr.ty, mr.subtype) & 63];
+                let (tl, sl) = (mr.ty.len(), mr.subtype.len());
+                while cur != 0xFF {
+                    let i = cur as usize; cur = buckets.next[i];
+                    let (c, sc) = (&cands[i], &mut scores[i]);
+                    if !is_dominated(*sc, rsp, rq) && c.subtype.len() == sl && c.ty.len() == tl && crate::simd::eq_ci(mr.subtype, c.subtype) && crate::simd::eq_ci(mr.ty, c.ty) && (!HAS_PARAMS || mr.matches_params(c.params)) { *sc = (rsp, new_q); }
+                }
+            } else { let (sl, s0) = (mr.subtype.len(), mr.subtype[0] | 0x20); run!(|c: &MediaCand<'_>| c.subtype.len() == sl && (c.subtype[0] | 0x20) == s0 && crate::simd::eq_ci(mr.subtype, c.subtype) && crate::simd::eq_ci(mr.ty, c.ty)); }
         } }
-    #[inline(always)] fn score_media_range(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], scores: &mut [(u32, u16)]) {
+    #[inline(always)] fn score_media_range(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], buckets: &CandBuckets, scores: &mut [(u32, u16)]) {
         let (rsp, rq) = (mr.specificity as u32 + 1, mr.q);
         let new_q = if rq == 0 { u16::MAX } else { rq };
-        if mr.params.is_empty() { score_media_inner::<false>(mr, cands, scores, rsp, rq, new_q); }
-        else { score_media_inner::<true>(mr, cands, scores, rsp, rq, new_q); } }
-    #[inline(always)] fn score_lang_range(lr: &LanguageRange<'_>, cands: &[&[u8]], scores: &mut [(u32, u16)]) {
+        if mr.params.is_empty() { score_media_inner::<false>(mr, cands, buckets, scores, rsp, rq, new_q); }
+        else { score_media_inner::<true>(mr, cands, buckets, scores, rsp, rq, new_q); } }
+    #[inline(always)] fn score_lang_range(lr: &LanguageRange<'_>, cands: &[&[u8]], _buckets: &CandBuckets, scores: &mut [(u32, u16)]) {
         let rq = lr.q; let new_q = if rq == 0 { u16::MAX } else { rq };
         if lr.tag == b"*" { for sc in scores.iter_mut() { if !is_dominated(*sc, 1, rq) { *sc = (1, new_q); } } }
         else {
@@ -314,32 +380,78 @@ def_items! {
                 if !is_dominated(*sc, rsp, rq) && t.len() >= rlen && (t[0] | 0x20) == r0 && (t.len() == rlen || t[rlen] == b'-') && crate::simd::eq_ci(&t[..rlen], lr.tag) { *sc = (rsp, new_q); }
             }
         } }
+    const INLINE_RANGES: usize = 8;
+    #[derive(Copy, Clone, Debug)] struct MediaRangeSpan { ty_off: u32, ty_len: u16, sub_len: u16, params_off: u32, params_len: u16, q: u16, specificity: u16 }
+    impl MediaRangeSpan {
+        const EMPTY: Self = Self { ty_off: 0, ty_len: 0, sub_len: 0, params_off: 0, params_len: 0, q: 0, specificity: 0 };
+        #[inline(always)] fn from_range(base: usize, r: &MediaRange<'_>) -> Option<Self> {
+            let ty_off = u32::try_from(r.ty.as_ptr() as usize - base).ok()?;
+            let ty_len = u16::try_from(r.ty.len()).ok()?;
+            let sub_len = u16::try_from(r.subtype.len()).ok()?;
+            let params_off = if r.params.is_empty() { 0 } else { u32::try_from(r.params.as_ptr() as usize - base).ok()? };
+            let params_len = u16::try_from(r.params.len()).ok()?;
+            Some(Self { ty_off, ty_len, sub_len, params_off, params_len, q: r.q, specificity: r.specificity }) }
+        #[inline(always)] fn resolve<'a>(&self, raw: &'a [u8]) -> MediaRange<'a> {
+            let to = self.ty_off as usize; let tl = self.ty_len as usize; let so = to + tl + 1;
+            let po = self.params_off as usize; let pl = self.params_len as usize;
+            MediaRange { ty: &raw[to..to + tl], subtype: &raw[so..so + self.sub_len as usize], q: self.q, params: if pl == 0 { b"" } else { &raw[po..po + pl] }, specificity: self.specificity } } }
+    #[derive(Copy, Clone, Debug)] struct LangRangeSpan { tag_off: u32, tag_len: u16, q: u16 }
+    impl LangRangeSpan {
+        const EMPTY: Self = Self { tag_off: 0, tag_len: 0, q: 0 };
+        #[inline(always)] fn from_range(base: usize, r: &LanguageRange<'_>) -> Option<Self> {
+            Some(Self { tag_off: u32::try_from(r.tag.as_ptr() as usize - base).ok()?, tag_len: u16::try_from(r.tag.len()).ok()?, q: r.q }) }
+        #[inline(always)] fn resolve<'a>(&self, raw: &'a [u8]) -> LanguageRange<'a> {
+            let o = self.tag_off as usize; LanguageRange { tag: &raw[o..o + self.tag_len as usize], q: self.q } } }
     macro_rules! def_negotiated_header {
-        ($ty:ident, $iter:ident, $item:ident, $parse_fn:ident, $scan:ident, $parse_cand:expr, $range_meta:expr, $matches_one:expr, $score_range:expr, $tdoc:literal, $idoc:literal, $pdoc:literal, $itdoc:literal, $qdoc:literal, $ndoc:literal, $pfdoc:literal) => {
-            #[doc = $idoc] #[derive(Clone, Debug)] pub struct $iter<'a> { rest: &'a [u8] }
+        ($ty:ident, $iter:ident, $item:ident, $span:ident, $parse_fn:ident, $scan:ident, $parse_cand:expr, $build_idx:expr, $range_meta:expr, $matches_one:expr, $score_range:expr, $tdoc:literal, $idoc:literal, $pdoc:literal, $itdoc:literal, $qdoc:literal, $ndoc:literal, $pfdoc:literal) => {
+            #[doc = $idoc] #[derive(Clone, Debug)] pub struct $iter<'a> { raw: &'a [u8], spans: [$span; INLINE_RANGES], idx: u8, cached_len: u8, tail_rest: &'a [u8] }
             impl<'a> Iterator for $iter<'a> {
                 type Item = $item<'a>;
                 #[inline(always)] fn next(&mut self) -> Option<Self::Item> {
-                    let b = self.rest;
-                    let mut i = usize::from(!b.is_empty() && b[0] == b' ');
+                    if self.idx < self.cached_len { let sp = self.spans[self.idx as usize]; self.idx += 1; return Some(sp.resolve(self.raw)); }
+                    let b = self.tail_rest;
+                    if b.is_empty() { return None; }
+                    let mut i = usize::from(b[0] == b' ');
                     if i < b.len() && (b[i] <= b' ' || b[i] == b',') { i = skip_ows_sep(b, i, b','); }
-                    if i >= b.len() { self.rest = b""; return None; }
-                    let Ok((it, ni)) = $scan::<false>(b, i) else { self.rest = b""; return None; }; self.rest = &b[ni..]; Some(it) } }
+                    if i >= b.len() { self.tail_rest = b""; return None; }
+                    let Ok((it, ni)) = $scan::<false>(b, i) else { self.tail_rest = b""; return None; }; self.tail_rest = &b[ni..]; Some(it) } }
             impl core::iter::FusedIterator for $iter<'_> {}
-            #[doc = $tdoc] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct $ty<'a> { raw: &'a [u8] }
+            #[doc = $tdoc] #[derive(Copy, Clone, Debug)] pub struct $ty<'a> { raw: &'a [u8], spans: [$span; INLINE_RANGES], cached_len: u8, tail_off: usize }
+            impl PartialEq for $ty<'_> { #[inline(always)] fn eq(&self, other: &Self) -> bool { self.raw == other.raw } }
+            impl Eq for $ty<'_> {}
             impl<'a> $ty<'a> {
                 #[doc = $pdoc] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, MediaError> { $parse_fn(input) }
-                #[doc = $itdoc] #[inline(always)] pub const fn iter(&self) -> $iter<'a> { $iter { rest: self.raw } }
+                #[doc = $itdoc] #[inline(always)] pub const fn iter(&self) -> $iter<'a> { $iter { raw: self.raw, spans: self.spans, idx: 0, cached_len: self.cached_len, tail_rest: if self.tail_off < self.raw.len() { self.raw.split_at(self.tail_off).1 } else { b"" } } }
                 #[doc = $qdoc] #[inline] pub fn quality(&self, cand: &[u8]) -> u16 {
                     let Some(p) = ($parse_cand)(cand) else { return 0; }; let mut sc = (0u32, 0u16);
                     for r in self.iter() { let (rsp, rq) = ($range_meta)(&r); if !is_dominated(sc, rsp, rq) && ($matches_one)(&r, &p) { sc = (rsp, if rq == 0 { u16::MAX } else { rq }); } }
                     if sc.0 == 0 || sc.1 == u16::MAX { 0 } else { sc.1 } }
-                #[doc = $ndoc] #[inline] pub fn negotiate<'b>(&self, offered: &[&'b [u8]]) -> Option<&'b [u8]> { negotiate_core(offered, self.iter(), $parse_cand, $score_range) } }
-            #[doc = $pfdoc] pub fn $parse_fn(input: &[u8]) -> Result<$ty<'_>, MediaError> { let (len, mut i) = (input.len(), 0usize); while i < len { i = skip_ows_sep(input, i, b','); if i >= len { break; } (_, i) = $scan::<true>(input, i)?; } Ok($ty { raw: input }) }
+                #[doc = $ndoc] #[inline] pub fn negotiate<'b>(&self, offered: &[&'b [u8]]) -> Option<&'b [u8]> { negotiate_core(offered, self.iter(), $parse_cand, $build_idx, $score_range) } }
+            #[doc = $pfdoc] pub fn $parse_fn(input: &[u8]) -> Result<$ty<'_>, MediaError> {
+                let (len, mut i, base) = (input.len(), 0usize, input.as_ptr() as usize);
+                let (mut spans, mut cached_len, mut tail_off) = ([$span::EMPTY; INLINE_RANGES], 0u8, len);
+                while i < len {
+                    i = skip_ows_sep(input, i, b','); if i >= len { break; }
+                    let start = i; let (item, ni) = $scan::<true>(input, i)?;
+                    if tail_off == len {
+                        if (cached_len as usize) < INLINE_RANGES && let Some(sp) = $span::from_range(base, &item) {
+                            spans[cached_len as usize] = sp; cached_len += 1;
+                        } else { tail_off = start; }
+                    }
+                    i = ni;
+                }
+                Ok($ty { raw: input, spans, cached_len, tail_off }) }
         }; }
-    def_negotiated_header!(Accept, AcceptIter, MediaRange, parse_accept, scan_media_range, parse_media_cand, |mr: &MediaRange<'_>| (mr.specificity as u32 + 1, mr.q), |mr: &MediaRange<'_>, mt: &MediaCand<'_>| mr.matches_cand(mt), score_media_range,
+    def_negotiated_header!(Accept, AcceptIter, MediaRange, MediaRangeSpan, parse_accept, scan_media_range, parse_media_cand, CandBuckets::build_media, |mr: &MediaRange<'_>| (mr.specificity as u32 + 1, mr.q), |mr: &MediaRange<'_>, mt: &MediaCand<'_>| mr.matches_cand(mt), score_media_range,
         "Validated zero-copy RFC 9110 §12.5.1 `Accept` header value.", "Zero-copy iterator over validated [`MediaRange`] entries in an [`Accept`] header.", "Parses and validates an RFC 9110 §12.5.1 `Accept` header value.", "Returns a zero-copy iterator over parsed [`MediaRange`] items.",
         "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for `media_type`.", "Selects the highest-ranked media type from `offered` per RFC 9110 §12.5.1 (`q`, then specificity, then `offered` order).", "Parses and validates an RFC 9110 §12.5.1 `Accept` header value in O(N) time and O(1) stack space.");
+    impl<'a> crate::TypedHeader<'a> for Accept<'a> {
+        type DecodeError = MediaError;
+        type EncodeError = crate::SinkOverflow;
+        const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::Accept);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { out.try_extend_from_slice(self.raw)?; Ok(self.raw.len()) }
+    }
     #[inline] fn scan_lang_tag(b: &[u8], mut i: usize) -> Option<usize> {
         let (len, start) = (b.len(), i); if i >= len { return None; } else if b[i] == b'*' { return Some(i + 1); }
         while i < len && b[i].is_ascii_alphabetic() { i += 1; } if i == start || i - start > 8 { return None; }
@@ -355,9 +467,16 @@ def_items! {
     #[inline(always)] fn valid_offered_lang(tag: &[u8]) -> Option<&[u8]> { let t = trim_ows_fast(tag); (!t.is_empty() && t != b"*" && scan_lang_tag(t, 0) == Some(t.len())).then_some(t) }
     #[doc = "Single zero-copy language-range item from an RFC 9110 §12.5.4 `Accept-Language` header."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct LanguageRange<'a> { #[doc = "BCP 47 language-range tag or `b\"*\"`."] pub tag: &'a [u8], #[doc = "Fixed-point quality weight in `0..=1000`."] pub q: u16 }
-    def_negotiated_header!(AcceptLanguage, AcceptLanguageIter, LanguageRange, parse_accept_language, scan_lang_range, valid_offered_lang, |lr: &LanguageRange<'_>| (if lr.tag == b"*" { 1 } else { lr.tag.len().min(u32::MAX as usize - 1) as u32 + 1 }, lr.q), |lr: &LanguageRange<'_>, t: &&[u8]| lang_matches(lr.tag, t), score_lang_range,
+    def_negotiated_header!(AcceptLanguage, AcceptLanguageIter, LanguageRange, LangRangeSpan, parse_accept_language, scan_lang_range, valid_offered_lang, |_: &[&[u8]]| CandBuckets::empty(), |lr: &LanguageRange<'_>| (if lr.tag == b"*" { 1 } else { lr.tag.len().min(u32::MAX as usize - 1) as u32 + 1 }, lr.q), |lr: &LanguageRange<'_>, t: &&[u8]| lang_matches(lr.tag, t), score_lang_range,
         "Validated zero-copy RFC 9110 §12.5.4 `Accept-Language` header value.", "Zero-copy iterator over validated [`LanguageRange`] entries in an [`AcceptLanguage`] header.", "Parses and validates an RFC 9110 §12.5.4 `Accept-Language` header value.", "Returns a zero-copy iterator over parsed [`LanguageRange`] items.",
         "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for BCP 47 `tag`.", "Selects the highest-ranked language tag from `offered` per RFC 9110 §12.5.4 (`q`, then prefix specificity, then `offered` order).", "Parses and validates an RFC 9110 §12.5.4 `Accept-Language` header value in O(N) time and O(1) stack space.");
+    impl<'a> crate::TypedHeader<'a> for AcceptLanguage<'a> {
+        type DecodeError = MediaError;
+        type EncodeError = crate::SinkOverflow;
+        const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::AcceptLanguage);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { out.try_extend_from_slice(self.raw)?; Ok(self.raw.len()) }
+    }
     #[doc = "Parsed zero-allocation RFC 9110 §8.4 `Content-Encoding` header value (comma-separated content-coding tokens)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct ContentEncoding<'a> { raw: &'a [u8] }
     crate::def_token_list_iter!("Zero-allocation iterator over validated content-coding tokens in a [`ContentEncoding`] header value.", ContentEncodingIter);
     impl<'a> ContentEncoding<'a> {
@@ -365,7 +484,15 @@ def_items! {
         #[doc = "Returns a zero-allocation iterator over listed content-coding token slices in wire order."] #[inline(always)] pub const fn iter(&self) -> ContentEncodingIter<'a> { ContentEncodingIter(TokenListIter::new(self.raw)) }
         #[doc = "Returns `true` if `coding` is listed (ASCII case-insensitive)."] #[inline] pub fn contains(&self, coding: &[u8]) -> bool { self.iter().any(|c| crate::simd::eq_ci(c, coding)) }
         #[doc = "Returns `true` if `coding` is listed (treating `x-gzip` as an alias for `gzip`)."] #[inline] pub fn contains_coding(&self, coding: ContentCoding) -> bool { self.iter().any(|c| classify_coding(c) == coding as u8) }
-        #[doc = "Formats this `Content-Encoding` header value into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { format_token_list_into(TokenListIter::new(self.raw), dst) }
+        #[doc = "Encodes this `Content-Encoding` header value into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> { crate::encode_token_list(TokenListIter::new(self.raw), out) }
+        #[doc = "Formats this `Content-Encoding` header value into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { let mut sink = crate::SliceSink::new(dst); self.encode(&mut sink).ok() }
+    }
+    impl<'a> crate::TypedHeader<'a> for ContentEncoding<'a> {
+        type DecodeError = MediaError;
+        type EncodeError = crate::SinkOverflow;
+        const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::ContentEncoding);
+        #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
+        #[inline] fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(self, out) }
     }
     impl fmt::Display for ContentEncoding<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { display_token_list(TokenListIter::new(self.raw), f) } }
     #[doc = "Parses an RFC 9110 §8.4 `Content-Encoding` header value (non-empty comma-separated `token` list)."] #[inline] pub fn parse_content_encoding(input: &[u8]) -> Result<ContentEncoding<'_>, MediaError> {

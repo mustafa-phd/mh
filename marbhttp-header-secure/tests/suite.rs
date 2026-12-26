@@ -851,9 +851,9 @@ mod consistency {
             assert_eq!(sink.as_slice(), b"for=192.0.2.1;\tproto=https,\tfor=198.51.100.1;ext=\"a\tb\", for=10.0.0.1");
             sink.clear(); append_x_forwarded_for(Some(b"192.0.2.1,\t198.51.100.1"), b"10.0.0.1", &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"192.0.2.1,\t198.51.100.1, 10.0.0.1");
             sink.clear(); append_via(Some(b"1.1\tproxy1,\t1.1\tproxy2 (a\tb)"), &via_hop, &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"1.1\tproxy1,\t1.1\tproxy2 (a\tb), HTTP/2 edge1");
-            for bad in [b"for=192.0.2.1\r\n".as_slice(), b"for=192.0.2.1;ext=\"a\x00b\"", b"for=192.0.2.1;ext=\"a\x7fb\"", b"for=192.0.2.1;ext=\"a\x80b\"", b"for=192.0.2.1;ext=\"a\xffb\""] { let mut s = SliceSink::new(&mut buf); assert!(append_forwarded(Some(bad), &hop, &mut s).is_err() && s.as_slice().is_empty()); }
-            for bad in [b"192.0.2.1\r\n".as_slice(), b"192.0.2.1\x00", b"192.0.2.1\x7f", b"192.0.2.1\x80"] { let mut s = SliceSink::new(&mut buf); assert!(append_x_forwarded_for(Some(bad), b"10.0.0.1", &mut s).is_err() && s.as_slice().is_empty()); }
-            for bad in [b"1.1 proxy1\r\n".as_slice(), b"1.1 proxy1 (a\x00b)", b"1.1 proxy1 (a\x7fb)", b"1.1 proxy1 (a\x80b)", b"1.1 proxy1 (a\xffb)"] { let mut s = SliceSink::new(&mut buf); assert!(append_via(Some(bad), &via_hop, &mut s).is_err() && s.as_slice().is_empty()); }
+            for bad in [b"for=192.0.2.1\r\n".as_slice(), b"for=192.0.2.1;ext=\"a\x00b\"", b"for=192.0.2.1;ext=\"a\x7fb\"", b"for=192.0.2.1;ext=\"a\x80b\"", b"for=192.0.2.1;ext=\"a\xffb\""] { let mut s = SliceSink::new(&mut buf); assert_eq!((append_forwarded(Some(bad), &hop, &mut s), s.as_slice().is_empty()), (Err(marbhttp_header_secure::forwarded::ForwardedError::InvalidSyntax), true)); }
+            for bad in [b"192.0.2.1\r\n".as_slice(), b"192.0.2.1\x00", b"192.0.2.1\x7f", b"192.0.2.1\x80"] { let mut s = SliceSink::new(&mut buf); assert_eq!((append_x_forwarded_for(Some(bad), b"10.0.0.1", &mut s), s.as_slice().is_empty()), (Err(marbhttp_header_secure::forwarded::ForwardedError::InvalidNode), true)); }
+            for bad in [b"1.1 proxy1\r\n".as_slice(), b"1.1 proxy1 (a\x00b)", b"1.1 proxy1 (a\x7fb)", b"1.1 proxy1 (a\x80b)", b"1.1 proxy1 (a\xffb)"] { let mut s = SliceSink::new(&mut buf); assert_eq!((append_via(Some(bad), &via_hop, &mut s), s.as_slice().is_empty()), (Err(marbhttp_header_secure::forwarded::ForwardedError::InvalidVia), true)); }
             let _ = &mut hop;
         }
         #[test] fn challenge_iter_comma_only_and_empty_yield_empty_error() {
@@ -1148,7 +1148,7 @@ mod security_and_api_parity {
 
         let mut small = [0u8; 10];
         let mut sink = SliceSink::new(&mut small);
-        assert!(h.encode(&mut sink).is_err());
+        assert_eq!(h.encode(&mut sink), Err(marbhttp_header_secure::SinkOverflow));
         assert_eq!(sink.len(), 0);
 
         // Error cases
@@ -1285,8 +1285,15 @@ mod validate_and_auth_perf {
                 let mut bad = b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX-Test: abcdXefgh\r\n\r\n".to_vec();
                 let x_pos = bad.windows(9).position(|w| w == b"abcdXefgh").unwrap() + 4; bad[x_pos] = bad_byte;
                 let hs = [Header { name: Span { off: 18, len: 4 }, value: Span { off: 24, len: 11 } }, Header { name: Span { off: 37, len: 6 }, value: Span { off: 45, len: 9 } }];
-                assert!(validate_request_headers_strict(&bad, &hs, &cfg, Some(Span { off: 4, len: 3 }), 1, Some(Span { off: 0, len: 3 })).is_err());
+                assert_eq!(validate_request_headers_strict(&bad, &hs, &cfg, Some(Span { off: 4, len: 3 }), 1, Some(Span { off: 0, len: 3 })), Err(SecureError::MalformedHeaderValue));
             }
+            // FramingState::crlf_ok tracks bare LF vs strict CRLF
+            let mut fs_ok = FramingState::new(&cfg);
+            assert!(fs_ok.crlf_ok());
+            fs_ok.record_crlf(true);
+            assert!(fs_ok.crlf_ok());
+            fs_ok.record_crlf(false);
+            assert!(!fs_ok.crlf_ok());
         }
         #[test] fn insight_ad60d4d4_robustness_guards() {
             use marbhttp_header_secure::{cookie::{parse_set_cookie, parse_set_cookie_strict, CookieError, SetCookie}, forwarded::{parse_x_forwarded_host, ForwardedError}};
@@ -1408,7 +1415,7 @@ mod validate_and_auth_perf {
             assert_eq!(usink.as_slice(), b"x\"y\\z");
 
             // name_quoted: true rejects unescaped quote and control bytes
-            for bad_name in [b"a\"b".as_slice(), b"a\rb".as_slice(), b"a\\".as_slice()] {
+            for &(bad_name, err) in &[(b"a\"b".as_slice(), marbhttp_header_secure::content_disposition::DispositionError::InvalidQuotedString), (b"a\rb", marbhttp_header_secure::content_disposition::DispositionError::ControlChar), (b"a\\", marbhttp_header_secure::content_disposition::DispositionError::InvalidQuotedString)] {
                 let bad = ContentDisposition {
                     kind: DispositionType::FormData,
                     name: Some(bad_name),
@@ -1418,7 +1425,7 @@ mod validate_and_auth_perf {
                     filename_ext: None,
                 };
                 let mut sink_err = SliceSink::new(&mut out2);
-                assert!(bad.encode(&mut sink_err).is_err());
+                assert_eq!(bad.encode(&mut sink_err), Err(err));
             }
 
             // Hash derives on SecureConfig, DispositionType, ExtValue, ContentDisposition
@@ -1436,6 +1443,123 @@ mod validate_and_auth_perf {
             let ext = ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"a%20b" };
             assert_eq!(hash_of(&ext), hash_of(&ext));
             assert_eq!(hash_of(&cd), hash_of(&parse_content_disposition(raw).unwrap()));
+        }
+
+        #[cfg(feature = "alloc")]
+        #[test]
+        fn typed_header_bridge_proxy_mutators_and_http10_encoding() {
+            use marbhttp_header_secure::{
+                content_disposition::{ContentDisposition, DispositionType},
+                cookie::SetCookie,
+                cors::{AccessControlAllowOrigin, Origin},
+                encode_http1_request_head_map_version, encode_http1_request_head_version, encode_http1_response_head_map_version, encode_http1_response_head_version,
+                ByteSink, ExtensiblePriority, Header, HeaderIndex, HeaderMap, Http1EncodeError, KnownHeader, ParseError, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, Span,
+                StrictTransportSecurity, TypedHeader, TypedHeaderName, TypedInsertError,
+            };
+
+            // Custom TypedHeader implementation using TypedHeaderName::Custom.
+            #[derive(Debug, PartialEq, Eq)]
+            struct XTraceId<'a>(&'a [u8]);
+            impl<'a> TypedHeader<'a> for XTraceId<'a> {
+                type DecodeError = SecureError;
+                type EncodeError = SinkOverflow;
+                const NAME: TypedHeaderName = TypedHeaderName::Custom(b"x-trace-id");
+                fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
+                    if value.is_empty() { Err(SecureError::Parse(ParseError::Invalid)) } else { Ok(Self(value)) }
+                }
+                fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
+                    out.try_extend_from_slice(self.0)?;
+                    Ok(self.0.len())
+                }
+            }
+
+            // HeaderMap typed accessors (Known + Custom + multi-value).
+            let mut map = HeaderMap::new();
+            let hsts = StrictTransportSecurity { max_age: 31_536_000, include_sub_domains: true, preload: false };
+            assert_eq!(map.typed_insert(&hsts), Ok(false));
+            assert_eq!(map.typed_insert(&hsts), Ok(true));
+            assert_eq!(map.typed_get::<StrictTransportSecurity>(), Some(Ok(hsts)));
+            assert_eq!(map.typed_try_get::<StrictTransportSecurity>(), Ok(Some(hsts)));
+            assert_eq!(map.typed_try_get::<ExtensiblePriority>(), Ok(None));
+            let prio = ExtensiblePriority { urgency: 1, incremental: true };
+            assert_eq!(map.typed_insert(&prio), Ok(false));
+            assert_eq!(map.typed_get::<ExtensiblePriority>(), Some(Ok(prio)));
+            assert_eq!(map.typed_insert(&XTraceId(b"abc-123")), Ok(false));
+            assert_eq!(map.typed_get::<XTraceId<'_>>(), Some(Ok(XTraceId(b"abc-123"))));
+            let c1 = SetCookie::parse(b"a=1; Secure").unwrap();
+            let c2 = SetCookie::parse(b"b=2; HttpOnly").unwrap();
+            assert_eq!(map.typed_append(&c1), Ok(()));
+            assert_eq!(map.typed_append(&c2), Ok(()));
+            let cookies: Vec<_> = map.typed_get_all::<SetCookie<'_>>().collect();
+            assert_eq!(cookies, vec![Ok(c1), Ok(c2)]);
+            let bad_origin = Origin::Tuple { scheme: b"https", host: b"bad\r\nhost", port: None, host_kind: marbhttp_header_secure::uri::HostKind::RegName };
+            assert!(matches!(map.typed_insert(&bad_origin), Err(TypedInsertError::Encode(_))));
+
+            // HeaderIndex typed accessors (Known + Custom).
+            let raw_buf = b"strict-transport-securitymax-age=600x-trace-idtrace-99set-cookiek=1set-cookiek=2";
+            let hdrs = [
+                Header { name: Span { off: 0, len: 25 }, value: Span { off: 25, len: 11 } },
+                Header { name: Span { off: 36, len: 10 }, value: Span { off: 46, len: 8 } },
+                Header { name: Span { off: 54, len: 10 }, value: Span { off: 64, len: 3 } },
+                Header { name: Span { off: 67, len: 10 }, value: Span { off: 77, len: 3 } },
+            ];
+            let idx = HeaderIndex::from_headers(raw_buf, &hdrs);
+            assert_eq!(idx.typed_try_get::<StrictTransportSecurity>(raw_buf, &hdrs), Ok(Some(StrictTransportSecurity { max_age: 600, include_sub_domains: false, preload: false })));
+            assert_eq!(idx.typed_try_get::<XTraceId<'_>>(raw_buf, &hdrs), Ok(Some(XTraceId(b"trace-99"))));
+            assert_eq!(idx.typed_get_all::<SetCookie<'_>>(raw_buf, &hdrs).count(), 2);
+
+            // RequestHead / ResponseHead builders, proxy mutators (atomic on error), typed_header, and HTTP/1.0 + 1.1 encoding.
+            let cfg = SecureConfig::new().with_max_headers(8);
+            let mut req = RequestHead::new_with_config(b"GET", b"/v1/items", &cfg).unwrap();
+            assert_eq!(req.version(), 1);
+            assert_eq!(req.set_version(0), Ok(()));
+            assert_eq!(req.version(), 0);
+            assert_eq!(req.set_version(2), Err(SecureError::Parse(ParseError::Invalid)));
+            assert_eq!(req.version(), 0);
+            assert_eq!(req.set_method(b"POST", &cfg), Ok(()));
+            assert_eq!(req.set_method(b"BAD METHOD", &cfg), Err(SecureError::UnknownMethod));
+            assert_eq!(req.method(), b"POST");
+            assert_eq!(req.set_target(b"/v2/items?x=1", &cfg), Ok(()));
+            assert_eq!(req.set_target(b"/bad\r\npath", &cfg), Err(SecureError::MalformedRequestTarget));
+            assert_eq!(req.target(), b"/v2/items?x=1");
+            req = req.header(KnownHeader::Host, b"api.example.com").unwrap().typed_header(&XTraceId(b"t1")).unwrap().append_typed_header(&XTraceId(b"t2")).unwrap();
+            let mut wire = Vec::new();
+            req.encode_http1(&cfg, &mut wire).unwrap();
+            assert!(wire.starts_with(b"POST /v2/items?x=1 HTTP/1.0\r\n"));
+
+            // from_parsed round-trip for RequestHead and ResponseHead.
+            let parsed_raw = b"GET/okhostexample.comcontent-typetext/plain";
+            let req_hdrs = [Header { name: Span { off: 6, len: 4 }, value: Span { off: 10, len: 11 } }];
+            let resp_hdrs = [Header { name: Span { off: 21, len: 12 }, value: Span { off: 33, len: 10 } }];
+            let req_from = RequestHead::from_parsed(parsed_raw, Span { off: 0, len: 3 }, Span { off: 3, len: 3 }, 0, &req_hdrs, &cfg).unwrap();
+            assert_eq!((req_from.method(), req_from.target(), req_from.version()), (b"GET".as_slice(), b"/ok".as_slice(), 0));
+            let mut resp = ResponseHead::from_parsed(parsed_raw, 0, 200, &resp_hdrs).unwrap();
+            assert_eq!((resp.status(), resp.version()), (200, 0));
+            assert_eq!(resp.set_status(201), Ok(()));
+            assert_eq!(resp.set_status(99), Err(SecureError::Parse(ParseError::Invalid)));
+            assert_eq!(resp.status(), 201);
+            let cd = ContentDisposition { kind: DispositionType::Inline, name: None, name_quoted: false, filename: Some(b"a.txt"), filename_quoted: false, filename_ext: None };
+            resp = resp.typed_header(&AccessControlAllowOrigin::Any).unwrap().typed_header(&cd).unwrap().with_version(0).unwrap();
+            let mut rwire = Vec::new();
+            resp.encode_http1(&cfg, &mut rwire).unwrap();
+            assert!(rwire.starts_with(b"HTTP/1.0 201 Created\r\n"));
+
+            // Low-level version-parameterized encoders (HTTP/1.0, HTTP/1.1, invalid version).
+            let mut out = Vec::new();
+            encode_http1_request_head_version(b"GET", b"/", 0, &[(b"host", b"example.com")], &cfg, &mut out).unwrap();
+            assert_eq!(out, b"GET / HTTP/1.0\r\nhost: example.com\r\n\r\n");
+            out.clear();
+            assert_eq!(encode_http1_request_head_version(b"GET", b"/", 2, &[(b"host", b"example.com")], &cfg, &mut out), Err(Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid))));
+            assert!(out.is_empty());
+            encode_http1_response_head_version(0, 200, &[], &cfg, &mut out).unwrap();
+            assert_eq!(out, b"HTTP/1.0 200 OK\r\n\r\n");
+            out.clear();
+            assert_eq!(encode_http1_response_head_version(9, 200, &[], &cfg, &mut out), Err(Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid))));
+            encode_http1_request_head_map_version(b"GET", b"/", 0, req_from.headers(), &cfg, &mut out).unwrap();
+            assert_eq!(out, b"GET / HTTP/1.0\r\nhost: example.com\r\n\r\n");
+            out.clear();
+            encode_http1_response_head_map_version(0, 204, resp.headers(), &cfg, &mut out).unwrap();
+            assert!(out.starts_with(b"HTTP/1.0 204 No Content\r\n"));
         }
     }
 }

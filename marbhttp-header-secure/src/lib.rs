@@ -42,6 +42,7 @@ pub mod huffman;
 mod known_header;
 mod priority;
 mod sink;
+mod typed;
 mod types;
 pub mod uri;
 mod validate;
@@ -53,14 +54,15 @@ pub use head::{sanitize_hop_by_hop, RequestHead, ResponseHead};
 #[cfg(feature = "alloc")]
 pub use header_map::{Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, VacantEntry};
 pub use hsts::{parse_hsts, HstsError, StrictTransportSecurity};
-pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_response_head, Http1EncodeError};
+pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head, encode_http1_response_head_version, Http1EncodeError};
 #[cfg(feature = "alloc")]
-pub use http1_encode::{encode_http1_request_head_map, encode_http1_response_head_map};
+pub use http1_encode::{encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version};
 pub use known_header::{classify_known_header, is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 pub use priority::{sfv, ExtensiblePriority};
 #[cfg(feature = "alloc")]
 pub use sink::BoundedVecSink;
 pub use sink::{ByteSink, SinkOverflow, SliceSink};
+pub use typed::{TypedHeader, TypedHeaderName, TypedInsertError};
 pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
 pub use validate::{is_forbidden_trailer_name, validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, FramingState};
 #[doc(hidden)]
@@ -142,11 +144,12 @@ pub mod _swar {
     #[inline(always)] pub(crate) const fn splitmix64(mut x: u64) -> u64 { x = x.wrapping_add(0x9e37_79b9_7f4a_7c15); x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9); x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); x ^ (x >> 31) }
     #[doc = "Returns a fresh per-instance randomized hash seed for open-addressed tables."] #[doc(hidden)] #[cold] #[inline(never)] pub fn next_intmap_seed() -> u64 {
         use core::sync::atomic::Ordering; let prev = INTMAP_SEED.load(Ordering::Relaxed);
+        let addr_mix = ((&prev as *const u64 as usize) as u64).rotate_left(17) ^ ((&INTMAP_SEED as *const _ as usize) as u64).rotate_left(31) ^ ((next_intmap_seed as *const () as usize) as u64);
         if prev == 0 {
-            let entropy = 0x243f_6a88_85a3_08d3u64 ^ ((&prev as *const u64 as usize) as u64);
+            let entropy = 0x243f_6a88_85a3_08d3u64 ^ splitmix64(addr_mix);
             #[cfg(feature = "std")] let entropy = { use core::hash::{BuildHasher, Hasher}; let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_u64(entropy); entropy ^ h.finish() };
             let _ = INTMAP_SEED.compare_exchange(0, splitmix64(entropy) | 1, Ordering::Relaxed, Ordering::Relaxed);
-        } splitmix64(INTMAP_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)) | 1 }
+        } splitmix64(INTMAP_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed) ^ splitmix64(addr_mix)) | 1 }
     #[doc = "Lowercase ASCII hexadecimal digit lookup table."] pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
     #[doc = "Uppercase ASCII hexadecimal digit lookup table."] pub const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     #[doc = "Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."] #[inline(always)] pub const fn word_has_mask(w: u64, c: u8) -> u64 { let z = w ^ (c as u64 * 0x0101_0101_0101_0101); z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8 }
@@ -191,9 +194,9 @@ pub mod _swar {
     #[doc = "Returns `true` if HTTP status `code` never carries a message body (`1xx`, `204`, `304`)."] #[inline(always)] pub const fn no_body_status(code: u16) -> bool { super::types::no_body_status(code) } }
 }
 compact_items! {
-    #[inline(always)] pub(crate) fn read_le_u16(s: &[u8], off: usize) -> u16 { u16::from_le_bytes(s[off..off + 2].try_into().unwrap()) }
-    #[inline(always)] pub(crate) fn read_le_u32(s: &[u8], off: usize) -> u32 { u32::from_le_bytes(s[off..off + 4].try_into().unwrap()) } #[inline(always)] pub(crate) fn read_le_u64(s: &[u8], off: usize) -> u64 { u64::from_le_bytes(s[off..off + 8].try_into().unwrap()) }
-    #[inline(always)] pub(crate) fn chunk16(s: &[u8], off: usize) -> &[u8; 16] { s[off..off + 16].try_into().unwrap() } #[inline(always)] pub(crate) fn is_nonzero16(a: [u8; 16]) -> bool { u128::from_ne_bytes(a) != 0 }
+    #[inline(always)] pub(crate) fn read_le_u16(s: &[u8], off: usize) -> u16 { s.get(off..).and_then(<[u8]>::first_chunk::<2>).map_or(0, |&c| u16::from_le_bytes(c)) }
+    #[inline(always)] pub(crate) fn read_le_u32(s: &[u8], off: usize) -> u32 { s.get(off..).and_then(<[u8]>::first_chunk::<4>).map_or(0, |&c| u32::from_le_bytes(c)) } #[inline(always)] pub(crate) fn read_le_u64(s: &[u8], off: usize) -> u64 { s.get(off..).and_then(<[u8]>::first_chunk::<8>).map_or(0, |&c| u64::from_le_bytes(c)) }
+    #[inline(always)] pub(crate) fn chunk16(s: &[u8], off: usize) -> &[u8; 16] { s.get(off..).and_then(<[u8]>::first_chunk::<16>).unwrap_or(&[0u8; 16]) } #[inline(always)] pub(crate) fn is_nonzero16(a: [u8; 16]) -> bool { u128::from_ne_bytes(a) != 0 }
     #[inline(always)] pub(crate) fn or16(a: [u8; 16], b: [u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = a[i] | b[i]; } r }
     #[inline(always)] pub(crate) fn masked_nonzero16(a: [u8; 16], len: usize) -> bool { let (mask, mut r) = (LEN_MASK[len], [0u8; 16]); for i in 0..16 { r[i] = a[i] & mask[i]; } is_nonzero16(r) }
     #[inline(always)] pub(crate) fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool { (read_le_u32(s, off) | 0x2020_2020) == u32::from_le_bytes(*lower4) } #[inline(always)] pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool { s.len() == 7 && eq_ascii_4(s, 0, a) && eq_ascii_4(s, 3, b) }
@@ -402,7 +405,7 @@ compact_items! {
         let l = value.len(); if l >= 32 {
             let (mut acc, (chunks, _)) = ([0u8; 32], value.as_chunks::<32>());
             for ch in chunks { for i in 0..32 { acc[i] |= ch[i].wrapping_sub(0x20).saturating_sub(0x5e); } }
-            let tail: &[u8; 32] = value[l - 32..].try_into().unwrap(); for i in 0..32 { acc[i] |= tail[i].wrapping_sub(0x20).saturating_sub(0x5e); }
+            if let Some(tail) = value.last_chunk::<32>() { for i in 0..32 { acc[i] |= tail[i].wrapping_sub(0x20).saturating_sub(0x5e); } }
             !is_nonzero16(or16(*chunk16(&acc, 0), *chunk16(&acc, 16)))
         } else if l >= 16 { !is_nonzero16(or16(bad_val_fast(chunk16(value, 0)), bad_val_fast(chunk16(value, l - 16)))) }
         else if l >= 8 { (swar_bad_vchar8(read_le_u64(value, 0)) | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0 }

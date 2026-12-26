@@ -33,7 +33,7 @@ macro_rules! define_known_headers {
             }
             /// Returns the canonical lowercase HTTP header name as a `&'static str`.
             #[inline(always)] pub const fn as_str(self) -> &'static str {
-                match core::str::from_utf8(self.as_bytes()) { Ok(s) => s, Err(_) => unreachable!() }
+                match core::str::from_utf8(self.as_bytes()) { Ok(s) => s, Err(_) => "" }
             }
             /// Returns the compact `0..65` table index for this header.
             #[inline(always)] pub const fn index(self) -> usize { self as usize }
@@ -90,12 +90,14 @@ compact_items! {
         KnownTable { phf, offsets, buf }
     };
     #[inline(always)] fn eq_known_lower8(a: &[u8], b: &[u8], off: usize) -> bool {
-        let bw = u64::from_ne_bytes(b[off..off + 8].try_into().unwrap());
-        (u64::from_ne_bytes(a[off..off + 8].try_into().unwrap()) | ((bw & 0x4040_4040_4040_4040) >> 1)) == bw
+        let (Some(&ac), Some(&bc)) = (a.get(off..).and_then(<[u8]>::first_chunk::<8>), b.get(off..).and_then(<[u8]>::first_chunk::<8>)) else { return false };
+        let bw = u64::from_ne_bytes(bc);
+        (u64::from_ne_bytes(ac) | ((bw & 0x4040_4040_4040_4040) >> 1)) == bw
     }
     #[inline(always)] fn eq_known_lower4(a: &[u8], b: &[u8], off: usize) -> bool {
-        let bw = u32::from_ne_bytes(b[off..off + 4].try_into().unwrap());
-        (u32::from_ne_bytes(a[off..off + 4].try_into().unwrap()) | ((bw & 0x4040_4040) >> 1)) == bw
+        let (Some(&ac), Some(&bc)) = (a.get(off..).and_then(<[u8]>::first_chunk::<4>), b.get(off..).and_then(<[u8]>::first_chunk::<4>)) else { return false };
+        let bw = u32::from_ne_bytes(bc);
+        (u32::from_ne_bytes(ac) | ((bw & 0x4040_4040) >> 1)) == bw
     }
     #[inline(always)] fn eq_known_lower_row(a: &[u8], row: &[u8], len: usize) -> bool {
         if len >= 8 {
@@ -105,7 +107,7 @@ compact_items! {
         } else if len >= 4 { eq_known_lower4(a, row, 0) & eq_known_lower4(a, row, len - 4) }
         else { ((a[0] | 0x20) == row[0]) & ((a[1] | 0x20) == row[1]) & ((a[len - 1] | 0x20) == row[len - 1]) } }
     #[doc = "Classifies an HTTP header name into a [`KnownHeader`] in O(1) time (ASCII case-insensitive)."] #[inline(always)] pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
-        let len = name.len(); if !(2..=32).contains(&len) { return None; } let tail2 = u16::from_le_bytes(name[len - 2..].try_into().unwrap()) | 0x2020;
+        let len = name.len(); if !(2..=32).contains(&len) { return None; } let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
         let k = (len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16); let entry = KNOWN_TABLE.phf[(k.wrapping_mul(PHF_MUL) >> 24) as usize];
         if (entry >> 8) as usize != len { return None; } let id = (entry & 0xFF) as usize;
         let off = KNOWN_TABLE.offsets[id] as usize;
@@ -151,7 +153,27 @@ compact_items! {
         #[doc = "Returns a zero-allocation iterator over all value byte slices matching `header`."] #[inline] pub fn get_all<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &'a [Header]) -> IndexedHeaderValuesIter<'a> {
             let (slot, target) = (self.slots[header.index()], header.as_bytes());
             let (pos, scan_rest, first_direct) = if slot == INDEX_EMPTY { (headers.len(), false, false) } else if slot < INDEX_OVERFLOW { (slot as usize, self.has_multiple(header), true) } else { ((INDEX_OVERFLOW as usize).min(headers.len()), true, false) };
-            IndexedHeaderValuesIter { buf, headers, pos, target, scan_rest, first_direct } } }
+            IndexedHeaderValuesIter { buf, headers, pos, target, scan_rest, first_direct } }
+        #[doc = "Looks up and decodes the first [`crate::TypedHeader`] occurrence from `headers` referencing `buf`."]
+        #[inline] pub fn typed_get<'a, H: crate::TypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Option<Result<H, H::DecodeError>> {
+            let raw = match H::NAME {
+                crate::TypedHeaderName::Known(kh) => self.get(kh, buf, headers)?,
+                crate::TypedHeaderName::Custom(target) => headers.iter().find_map(|h| header_matches_target(h, buf, target))?,
+            };
+            Some(H::decode(raw))
+        }
+        #[doc = "Looks up and decodes the first [`crate::TypedHeader`] occurrence, returning `Ok(None)` if absent."]
+        #[inline] pub fn typed_try_get<'a, H: crate::TypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Result<Option<H>, H::DecodeError> {
+            self.typed_get(buf, headers).transpose()
+        }
+        #[doc = "Returns a zero-allocation iterator decoding all [`crate::TypedHeader`] occurrences in `headers` referencing `buf`."]
+        #[inline] pub fn typed_get_all<'a, H: crate::TypedHeader<'a> + 'a>(&self, buf: &'a [u8], headers: &'a [Header]) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a {
+            let iter = match H::NAME {
+                crate::TypedHeaderName::Known(kh) => self.get_all(kh, buf, headers),
+                crate::TypedHeaderName::Custom(target) => IndexedHeaderValuesIter { buf, headers, pos: 0, target, scan_rest: true, first_direct: false },
+            };
+            iter.map(H::decode)
+        } }
     impl<'a> Iterator for IndexedHeaderValuesIter<'a> {
         type Item = &'a [u8];
         #[inline] fn next(&mut self) -> Option<Self::Item> {

@@ -21,8 +21,9 @@
 //! ```
 
 use crate::{
-    canonical_reason, classify_known_header, compact_items, encode_http1_request_head_map, encode_http1_response_head_map, ensure, eq_ascii_ci_fast, is_hop_by_hop_known,
-    known_header::is_protected_connection_target_known, trim_ows, validate::validate_method_slice, ByteSink, HeaderKey, HeaderMap, Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError,
+    canonical_reason, classify_known_header, compact_items, encode_http1_request_head_map_version, encode_http1_response_head_map_version, ensure, eq_ascii_ci_fast, is_hop_by_hop_known,
+    known_header::is_protected_connection_target_known, trim_ows, validate::validate_method_slice, ByteSink, Header, HeaderKey, HeaderMap, Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError, Span,
+    TypedHeader, TypedInsertError,
 };
 use alloc::vec::Vec;
 
@@ -38,6 +39,36 @@ macro_rules! impl_head_map_methods {
         #[inline]
         pub fn append_header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
             self.headers.append(name, value)?;
+            Ok(self)
+        }
+        #[doc = concat!("Encodes and inserts or replaces a [`TypedHeader`] on this ", $kind, " head.")]
+        #[inline]
+        pub fn typed_header<'a, H: TypedHeader<'a>>(mut self, value: &H) -> Result<Self, TypedInsertError<H::EncodeError>> {
+            self.headers.typed_insert(value)?;
+            Ok(self)
+        }
+        #[doc = concat!("Encodes and appends a [`TypedHeader`] to this ", $kind, " head without removing existing values.")]
+        #[inline]
+        pub fn append_typed_header<'a, H: TypedHeader<'a>>(mut self, value: &H) -> Result<Self, TypedInsertError<H::EncodeError>> {
+            self.headers.typed_append(value)?;
+            Ok(self)
+        }
+        #[doc = "Returns the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1)."]
+        #[inline(always)]
+        pub const fn version(&self) -> u8 {
+            self.version
+        }
+        #[doc = "Sets the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1) atomically."]
+        #[inline]
+        pub fn set_version(&mut self, version: u8) -> Result<(), SecureError> {
+            ensure!(version <= 1, SecureError::Parse(ParseError::Invalid));
+            self.version = version;
+            Ok(())
+        }
+        #[doc = "Builder variant of [`Self::set_version`] (`0` for HTTP/1.0, `1` for HTTP/1.1)."]
+        #[inline]
+        pub fn with_version(mut self, version: u8) -> Result<Self, SecureError> {
+            self.set_version(version)?;
             Ok(self)
         }
         #[doc = "Replaces the underlying [`HeaderMap`]."]
@@ -145,42 +176,86 @@ compact_items! {
         if removed { headers.maybe_compact(); }
     }
 
-    #[doc = "Owned HTTP/1.1 request head builder backed by [`HeaderMap`]."]
+    #[doc = "Owned HTTP/1.x request head builder backed by [`HeaderMap`]."]
     #[derive(Clone, Debug)]
-    pub struct RequestHead { method: Vec<u8>, target: Vec<u8>, headers: HeaderMap }
+    pub struct RequestHead { method: Vec<u8>, target: Vec<u8>, version: u8, headers: HeaderMap }
     impl RequestHead {
-        #[doc = "Creates a new HTTP/1.1 request head after validating `method` and `target` strictly against RFC 9112."]
+        #[inline] fn validate_req_target(method: &[u8], target: &[u8], cfg: &SecureConfig) -> Result<(), SecureError> {
+            let tlen = u32::try_from(target.len()).map_err(|_| SecureError::TargetTooLarge)?;
+            crate::uri::validate_target(target, method, Span { off: 0, len: tlen }, None, cfg.max_target, cfg.allow_browser_target)
+        }
+        #[doc = "Creates a new HTTP/1.1 request head after validating `method` and `target` strictly against default [`SecureConfig`]."]
         #[inline] pub fn new(method: impl AsRef<[u8]>, target: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-            let (m, t, cfg) = (method.as_ref(), target.as_ref(), SecureConfig::new());
-            validate_method_slice(m, &cfg)?;
-            let tlen = u32::try_from(t.len()).map_err(|_| SecureError::TargetTooLarge)?;
-            crate::uri::validate_target(t, m, crate::Span { off: 0, len: tlen }, None, cfg.max_target, cfg.allow_browser_target)?;
-            Ok(Self { method: m.to_vec(), target: t.to_vec(), headers: HeaderMap::new() })
+            Self::new_with_config(method, target, &SecureConfig::new())
+        }
+        #[doc = "Creates a new HTTP/1.1 request head after validating `method` and `target` against `cfg`."]
+        #[inline] pub fn new_with_config(method: impl AsRef<[u8]>, target: impl AsRef<[u8]>, cfg: &SecureConfig) -> Result<Self, SecureError> {
+            let (m, t) = (method.as_ref(), target.as_ref());
+            validate_method_slice(m, cfg)?;
+            Self::validate_req_target(m, t, cfg)?;
+            Ok(Self { method: m.to_vec(), target: t.to_vec(), version: 1, headers: HeaderMap::new() })
+        }
+        #[doc = "Constructs an owned [`RequestHead`] from parsed wire spans referencing `raw`."]
+        #[inline] pub fn from_parsed(raw: &[u8], method: Span, target: Span, version: u8, headers: &[Header], cfg: &SecureConfig) -> Result<Self, SecureError> {
+            ensure!(version <= 1, SecureError::Parse(ParseError::Invalid));
+            let m = method.get(raw).ok_or(SecureError::Parse(ParseError::Invalid))?;
+            let t = target.get(raw).ok_or(SecureError::Parse(ParseError::Invalid))?;
+            validate_method_slice(m, cfg)?;
+            Self::validate_req_target(m, t, cfg)?;
+            let map = HeaderMap::from_headers(raw, headers)?;
+            Ok(Self { method: m.to_vec(), target: t.to_vec(), version, headers: map })
         }
         impl_head_map_methods!("request");
         #[doc = "Returns the request method bytes."] #[inline(always)] pub fn method(&self) -> &[u8] { &self.method }
         #[doc = "Returns the request target bytes."] #[inline(always)] pub fn target(&self) -> &[u8] { &self.target }
-        #[doc = "Validates against `cfg` and encodes this HTTP/1.1 request head into `out` atomically."]
+        #[doc = "Atomically validates and updates the request method against `cfg` and the current target."]
+        #[inline] pub fn set_method(&mut self, method: impl AsRef<[u8]>, cfg: &SecureConfig) -> Result<(), SecureError> {
+            let m = method.as_ref();
+            validate_method_slice(m, cfg)?;
+            Self::validate_req_target(m, &self.target, cfg)?;
+            self.method.clear(); self.method.extend_from_slice(m);
+            Ok(())
+        }
+        #[doc = "Atomically validates and updates the request target against `cfg` and the current method."]
+        #[inline] pub fn set_target(&mut self, target: impl AsRef<[u8]>, cfg: &SecureConfig) -> Result<(), SecureError> {
+            let t = target.as_ref();
+            Self::validate_req_target(&self.method, t, cfg)?;
+            self.target.clear(); self.target.extend_from_slice(t);
+            Ok(())
+        }
+        #[doc = "Validates against `cfg` and encodes this HTTP/1.x request head into `out` atomically."]
         #[inline] pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
-            encode_http1_request_head_map(&self.method, &self.target, &self.headers, cfg, out)
+            encode_http1_request_head_map_version(&self.method, &self.target, self.version, &self.headers, cfg, out)
         }
     }
 
-    #[doc = "Owned HTTP/1.1 response head builder backed by [`HeaderMap`]."]
+    #[doc = "Owned HTTP/1.x response head builder backed by [`HeaderMap`]."]
     #[derive(Clone, Debug)]
-    pub struct ResponseHead { status: u16, headers: HeaderMap }
+    pub struct ResponseHead { status: u16, version: u8, headers: HeaderMap }
     impl ResponseHead {
         #[doc = "Creates a new HTTP/1.1 response head after validating `status` is in `100..=599`."]
         #[inline] pub fn new(status: u16) -> Result<Self, SecureError> {
             ensure!((100..=599).contains(&status), SecureError::Parse(ParseError::Invalid));
-            Ok(Self { status, headers: HeaderMap::new() })
+            Ok(Self { status, version: 1, headers: HeaderMap::new() })
+        }
+        #[doc = "Constructs an owned [`ResponseHead`] from parsed status, version, and header spans referencing `raw`."]
+        #[inline] pub fn from_parsed(raw: &[u8], version: u8, status: u16, headers: &[Header]) -> Result<Self, SecureError> {
+            ensure!(version <= 1 && (100..=599).contains(&status), SecureError::Parse(ParseError::Invalid));
+            let map = HeaderMap::from_headers(raw, headers)?;
+            Ok(Self { status, version, headers: map })
         }
         impl_head_map_methods!("response");
         #[doc = "Returns the numeric HTTP status code (`100..=599`)."] #[inline(always)] pub const fn status(&self) -> u16 { self.status }
+        #[doc = "Atomically validates and updates the numeric HTTP status code (`100..=599`)."]
+        #[inline] pub fn set_status(&mut self, status: u16) -> Result<(), SecureError> {
+            ensure!((100..=599).contains(&status), SecureError::Parse(ParseError::Invalid));
+            self.status = status;
+            Ok(())
+        }
         #[doc = "Returns the canonical RFC 9110 reason phrase for [`Self::status`]."] #[inline(always)] pub const fn reason(&self) -> &'static str { canonical_reason(self.status) }
-        #[doc = "Validates against `cfg` and encodes this HTTP/1.1 response head into `out` atomically."]
+        #[doc = "Validates against `cfg` and encodes this HTTP/1.x response head into `out` atomically."]
         #[inline] pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
-            encode_http1_response_head_map(self.status, &self.headers, cfg, out)
+            encode_http1_response_head_map_version(self.version, self.status, &self.headers, cfg, out)
         }
     }
 }

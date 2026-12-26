@@ -567,7 +567,7 @@ marbhttp_header_secure::compact_items! {
             assert_hdrs_eq(raw, r.headers, sreq.headers_slice()); check_req_sec_parity(raw, &cfg, false); }
         assert_eq!(span::parse_request_secure(b"GET / HTTP/1.1\r\nHost: a\r\nUser-Agent: x\r\n\r\n", &mut RequestN::<16>::default(), &mk_sec_cfg(|c| c.max_name = 6)), Err(SE::TooLarge));
         for bad in [&b"GET / HTTP/1.1\r\nHost: a\r\nX-Bad Name: 1\r\n\r\n"[..], b"GET / HTTP/1.1\r\nHost: a\r\nX-Bad(1): 1\r\n\r\n", b"HTTP/1.1 200 OK\r\nX-Bad/1: 1\r\n\r\n"] { if bad.starts_with(b"HTTP/") {
-                assert!(resp(bad).is_err() && Response::new(&mut [EMPTY_HEADER; 16]).parse(bad).is_err()); } else { assert!(req(bad).is_err()); } } for &raw in &[&b"HTTP/1.1 200 OK\r\n\r\n"[..],
+                assert_eq!(resp(bad), Err(SErr::Invalid)); assert_eq!(Response::new(&mut [EMPTY_HEADER; 16]).parse(bad), Err(marbhttp_header::Error::HeaderName)); } else { assert_eq!(req(bad), Err(SErr::Invalid)); } } for &raw in &[&b"HTTP/1.1 200 OK\r\n\r\n"[..],
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n\r\n", b"HTTP/1.1 204 No Content\r\nX-Request-Id: 42\r\nConnection: close\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nX-A-B-C: 1\r\n\r\n",] { assert!(raw.len() <= 76);
             let (mut sresp, mut hs, mut span_hs, mut sh) = (ResponseN::<16>::default(), [EMPTY_HEADER; 16], [SHeader::default(); 16], ResponseHead::default());
@@ -618,8 +618,8 @@ marbhttp_header_secure::compact_items! {
             (&b"bytes=0-0,1-9,10-99,100-999,1000-9999"[..], &[ByteRangeSpec::FromTo(0, 0), ByteRangeSpec::FromTo(1, 9), ByteRangeSpec::FromTo(10, 99), ByteRangeSpec::FromTo(100, 999), ByteRangeSpec::FromTo(1000, 9999)][..]),
             (b"bytes=10000-12345678, 0-18446744073709551615, 999999999-, -500", &[ByteRangeSpec::FromTo(10_000, 12_345_678), ByteRangeSpec::FromTo(0, u64::MAX), ByteRangeSpec::From(999_999_999), ByteRangeSpec::Suffix(500)]),
             (b"  \tBYTES= 0-1 , \t 2-3\t , -10 , -0 \t ", &[ByteRangeSpec::FromTo(0, 1), ByteRangeSpec::FromTo(2, 3), ByteRangeSpec::Suffix(10), ByteRangeSpec::Suffix(0)]),] {
-            let n = parse_byte_ranges_into(raw, &mut specs).unwrap(); assert_eq!(&specs[..n], exp); } for bad in [&b"bytes=18446744073709551616-"[..], b"bytes=0-18446744073709551616", b"bytes=-18446744073709551616",
-            b"bytes=10-5", b"bytes=-", b"bytes=", b"bytes=0-1,", b"bytes=,0-1", b"bytes=0-1,,2-3", b"bytes=0 -1", b"bytes=0- 1", b"items=0-1",] { assert!(parse_byte_ranges_into(bad, &mut specs).is_err()); }
+            let n = parse_byte_ranges_into(raw, &mut specs).unwrap(); assert_eq!(&specs[..n], exp); } for (bad, err) in [(&b"bytes=18446744073709551616-"[..], RangeError::Overflow), (b"bytes=0-18446744073709551616", RangeError::Overflow), (b"bytes=-18446744073709551616", RangeError::Overflow),
+            (b"bytes=10-5", RangeError::InvalidBounds), (b"bytes=-", RangeError::InvalidSyntax), (b"bytes=", RangeError::Empty), (b"bytes=0-1,", RangeError::InvalidSyntax), (b"bytes=,0-1", RangeError::InvalidSyntax), (b"bytes=0-1,,2-3", RangeError::InvalidSyntax), (b"bytes=0 -1", RangeError::InvalidSyntax), (b"bytes=0- 1", RangeError::InvalidSyntax), (b"items=0-1", RangeError::InvalidUnit),] { assert_eq!(parse_byte_ranges_into(bad, &mut specs), Err(err)); }
         assert_eq!(parse_byte_ranges_into(b"bytes=0-1,2-3,4-5", &mut [ByteRangeSpec::Suffix(0); 2]), Err(RangeError::TooManyRanges)); let (mut r_sorted, mut r_many, mut out) = (
             [ResolvedByteRange { start: 0, end: 10 }, ResolvedByteRange { start: 11, end: 20 }, ResolvedByteRange { start: 30, end: 40 }],
             (0u64..24).rev().map(|i| ResolvedByteRange { start: i * 10, end: i * 10 + 9 }).collect::<Vec<_>>(), [0u8; 64],); assert_eq!(
@@ -634,7 +634,7 @@ marbhttp_header_secure::compact_items! {
             (b"bytes 0-1/", RangeError::InvalidSyntax), (b"bytes 0-1/18446744073709551616", RangeError::Overflow),] { assert_eq!(parse_content_range(bad), Err(err)); } for cr in [
             ContentRange::Bytes { start: 10, end: 5, complete_len: None }, ContentRange::Bytes { start: 10, end: 5, complete_len: Some(100) }, ContentRange::Bytes { start: 0, end: 100, complete_len: Some(100) },
             ContentRange::Bytes { start: 0, end: 101, complete_len: Some(100) }, ContentRange::Bytes { start: 0, end: 0, complete_len: Some(0) },] {
-            assert!(cr.format_into(&mut out).is_none() && write!(&mut String::new(), "{cr}").is_err()); } assert_eq!(format_content_range(ResolvedByteRange { start: 5, end: 4 }, Some(10), &mut out), None);
+            assert!(cr.format_into(&mut out).is_none() && write!(&mut String::new(), "{cr}") == Err(core::fmt::Error)); } assert_eq!(format_content_range(ResolvedByteRange { start: 5, end: 4 }, Some(10), &mut out), None);
         assert_eq!(format_content_range(ResolvedByteRange { start: 0, end: 10 }, Some(10), &mut out), None);
         assert_eq!(ContentRange::Bytes { start: 0, end: 0, complete_len: Some(1) }.format_into(&mut out), Some("bytes 0-0/1"));
         assert_eq!(ContentRange::Bytes { start: 0, end: 0, complete_len: None }.format_into(&mut out), Some("bytes 0-0/*"));
@@ -642,8 +642,8 @@ marbhttp_header_secure::compact_items! {
             (b" \t\"\"\t ", IfRange::EntityTag(b"\"\"")), (b"Wed, 21 Oct 2015 07:28:00 GMT", IfRange::HttpDate(b"Wed, 21 Oct 2015 07:28:00 GMT")),
             (b"Sunday, 06-Nov-94 08:49:37 GMT", IfRange::HttpDate(b"Sunday, 06-Nov-94 08:49:37 GMT")), (b"Sun Nov  6 08:49:37 1994", IfRange::HttpDate(b"Sun Nov  6 08:49:37 1994")),] {
             assert_eq!(parse_if_range(raw), Ok(exp)); }
-        for bad in [&b""[..], b"   ", b"W/\"weak\"", b"w/\"weak\"", b"\"unclosed", b"\"inner\"quote\"", b"\"ctl\x01\"", b"not a date", b"2015-10-21", b"Wed, 32 Oct 2015 07:28:00 GMT", b"Wed, 21 Foo 2015 07:28:00 GMT"] {
-            assert!(parse_if_range(bad).is_err()); }
+        for &(bad, err) in &[(&b""[..], RangeError::Empty), (b"   ", RangeError::Empty), (b"W/\"weak\"", RangeError::InvalidSyntax), (b"w/\"weak\"", RangeError::InvalidSyntax), (b"\"unclosed", RangeError::InvalidSyntax), (b"\"inner\"quote\"", RangeError::InvalidSyntax), (b"\"ctl\x01\"", RangeError::InvalidSyntax), (b"not a date", RangeError::InvalidSyntax), (b"2015-10-21", RangeError::InvalidSyntax), (b"Wed, 32 Oct 2015 07:28:00 GMT", RangeError::InvalidSyntax), (b"Wed, 21 Foo 2015 07:28:00 GMT", RangeError::InvalidSyntax)] {
+            assert_eq!(parse_if_range(bad), Err(err)); }
         let (raw_mv, mut sresp, exp_mv) = (b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nContent-Type: text/plain\r\nset-cookie: b=2\r\nX-Pad: 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\r\nSET-COOKIE: c=3\r\n\r\n", SResponse::default(), vec![&b"a=1"[..], &b"b=2"[..], &b"c=3"[..]]);
         span::parse_response(raw_mv, &mut sresp).unwrap(); assert_eq!((sresp.get_all(raw_mv, b"Set-Cookie").collect::<Vec<_>>(), sresp.headers_all(raw_mv, b"set-cookie").rev().collect::<Vec<_>>(),
                 get_headers_in(sresp.headers_slice(), raw_mv, b"SET-COOKIE").collect::<Vec<_>>(), sresp.get_all(raw_mv, b"X-Missing").count()),
@@ -680,7 +680,7 @@ marbhttp_header_secure::compact_items! {
         assert_eq!((y9999.format_into(&mut dbuf), parse_http_date(b"Fri, 31 Dec 9999 23:59:59 GMT").unwrap()), (Some("Fri, 31 Dec 9999 23:59:59 GMT"), y9999)); for (year, month, day, hour, minute, second) in [
             (10_000, 1, 1, 0, 0, 0), (u16::MAX, 1, 1, 0, 0, 0), (2024, 0, 1, 0, 0, 0), (2024, 13, 1, 0, 0, 0), (2024, 1, 0, 0, 0, 0), (2024, 1, 32, 0, 0, 0), (2023, 2, 29, 0, 0, 0), (1900, 2, 29, 0, 0, 0),
             (2024, 2, 30, 0, 0, 0), (2024, 4, 31, 0, 0, 0), (2024, 1, 1, 24, 0, 0), (2024, 1, 1, 0, 60, 0), (2024, 1, 1, 0, 0, 61), (2024, 1, 1, 255, 255, 255),] {
-            let d = HttpDate { year, month, day, hour, minute, second }; assert!(d.format_into(&mut dbuf).is_none() && write!(&mut String::new(), "{d}").is_err()); }
+            let d = HttpDate { year, month, day, hour, minute, second }; assert!(d.format_into(&mut dbuf).is_none() && write!(&mut String::new(), "{d}") == Err(core::fmt::Error)); }
         assert_eq!(HttpDate { year: 2024, month: 2, day: 29, hour: 23, minute: 59, second: 60 }.format_into(&mut dbuf), Some("Thu, 29 Feb 2024 23:59:60 GMT"));
         const NON_DIGITS: [u8; 8] = [0x00, 0x20, 0x2F, 0x3A, 0x4A, 0x7F, 0x80, 0xFF]; for (base, positions, skip_pos8_sp) in [
             (&b"Sun, 06 Nov 1994 08:49:37 GMT"[..], &[5usize, 6, 12, 13, 14, 15, 17, 18, 20, 21, 23, 24][..], false), (b"Sunday, 06-Nov-94 08:49:37 GMT", &[8, 9, 15, 16, 18, 19, 21, 22, 24, 25], false),
@@ -694,7 +694,8 @@ marbhttp_header_secure::compact_items! {
             for &pos in &[0usize, 3, 7, 8, 15, 16, 23, 31, 32, 47] { let mut raw = vec![b'a'; pos + 4]; raw[0] = b'"'; *raw.last_mut().unwrap() = b'"'; raw[pos + 1] = bad;
                 assert_eq!(parse_etag(&raw), Err(CondError::InvalidETag)); } }
         assert_eq!((parse_etag_list(b" , \"a\" , W/\"b\", \"c\" ").collect::<Result<Vec<_>, _>>().unwrap().len(), parse_etag_list(b"").count(), parse_etag_list(b" , , \t , ").count()), (3, 0, 0));
-        assert!(parse_etag_list(b"\"a\" \"b\"").collect::<Result<Vec<_>, _>>().is_err() && parse_etag_list(b"\"a\" junk").collect::<Result<Vec<_>, _>>().is_err());
+        assert_eq!(parse_etag_list(b"\"a\" \"b\"").collect::<Result<Vec<_>, _>>(), Err(CondError::InvalidETag));
+        assert_eq!(parse_etag_list(b"\"a\" junk").collect::<Result<Vec<_>, _>>(), Err(CondError::InvalidETag));
         for (hdr, cur, exp_m, exp_nm) in [(&b"*"[..], Some(&s1), true, false), (b"*", None, false, true), (b"W/\"abc\"", Some(&s1), false, false), (b"\"xyz\"", Some(&s1), false, true)] {
             assert_eq!((if_match(hdr, cur), if_none_match(hdr, cur)), (Ok(exp_m), Ok(exp_nm))); } assert_eq!((if_match(b"W/\"abc\", \"abc\"", Some(&s1)), if_match(b"\"abc\"", Some(&w1))), (Ok(true), Ok(false)));
         let cc = parse_cache_control(b"public, max-age=3600, s-maxage=\"7200\", no-cache=\"Set-Cookie, Authorization\", stale-while-revalidate=60, stale-if-error=300, max-stale, min-fresh=10, immutable, must-revalidate, proxy-revalidate, no-transform, must-understand, ext-flag, ext-val=\"a\\\"b\"").unwrap();
@@ -741,7 +742,7 @@ marbhttp_header_secure::compact_items! {
             (b"http://example.com:/x".as_slice(), b"example.com".as_slice(), b"/x".as_slice(), None), (b"http://example.com:?q=1", b"example.com", b"", Some(b"q=1".as_slice())),
             (b"http://[::1]:/x", b"[::1]", b"/x", None), (b"http://[2001:0db8:85a3::1]:/x", b"[2001:0db8:85a3::1]", b"/x", None),] { let t = fast_uri::parse_target_bytes(raw).unwrap();
             assert_eq!((t.host_slice(raw), t.port(), t.path_slice(raw), t.query_slice(raw), Ok(t)), (Some(host), None, Some(path), query, ref_uri::parse_target_bytes(raw))); }
-        for &bad_auth in &[b"example.com:".as_slice(), b"[::1]:"] { assert!(fast_uri::parse_target_bytes(bad_auth).is_err() && fast_uri::parse_target_bytes(bad_auth) == ref_uri::parse_target_bytes(bad_auth)); }
+        for &bad_auth in &[b"example.com:".as_slice(), b"[::1]:"] { assert_eq!(fast_uri::parse_target_bytes(bad_auth), Err(SE::MalformedRequestTarget)); assert_eq!(fast_uri::parse_target_bytes(bad_auth), ref_uri::parse_target_bytes(bad_auth)); }
         let oob = Span { off: 10, len: 5 }; assert_eq!((fast_uri::parse_target(b"short", oob), fast_uri::parse_authority(b"short", oob), fast_uri::parse_path_and_query(b"short", oob)),
             (ref_uri::parse_target(b"short", oob), ref_uri::parse_authority(b"short", oob), ref_uri::parse_path_and_query(b"short", oob))); }
     #[test] fn secure_resume_chunk_boundary_every_offset_parity() { let strict = SecureConfig::default(); let lax_us = SecureConfig::default().with_strict_no_underscores(false);
@@ -803,4 +804,48 @@ marbhttp_header_secure::compact_items! {
         let mut h70 = Vec::from(b"GET /many HTTP/1.1\r\nHost: api.example.com\r\n".as_slice()); for i in 0..68 { h70.extend_from_slice(format!("X-H-{i:02}: v{i}\r\n").as_bytes()); } h70.extend_from_slice(b"\r\n");
         let cfg70 = mk_sec_cfg(|c| c.max_headers = 80); let mut req70 = RequestN::<80>::default();
         let Ok(SecureStatus::Complete(out70)) = span::parse_request_secure(&h70, &mut req70, &cfg70) else { panic!("expected Complete for 70 headers") }; assert_eq!(out70.header_count, 69); }
+    #[cfg(feature = "simd-tier-override")]
+    #[test] fn simd_tier_differential_parity_scalar_sse42_avx2() {
+        struct TierGuard(u8);
+        impl TierGuard { fn set(mask: u8) -> Self { Self(marbhttp_header::__set_simd_tier_cap(mask)) } }
+        impl Drop for TierGuard { fn drop(&mut self) { marbhttp_header::__set_simd_tier_cap(self.0); } }
+        let reqs: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"POST /api/v1/items?a=1&b=2 HTTP/1.1\r\nHost: api.example.com:8443\r\nUser-Agent: marb-tier-test/1.0\r\nAccept: text/html, application/json;q=0.9, */*;q=0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 123\r\nX-Trace-Id: 0123456789abcdef0123456789abcdef\r\nConnection: keep-alive\r\n\r\n",
+            b"GET /bad\x01path HTTP/1.1\r\nHost: ex.com\r\n\r\n",
+            b"GET /ok HTTP/1.1\r\nHost: ex.com\r\nX_Under: 1\r\n\r\n",
+            b"GET /ok HTTP/1.1\r\nHost: ex.com\nAccept: */*\r\n\r\n",
+            b"GET /short HTTP/1.1\r\nHost: ex.com\r\n",
+        ];
+        let resps: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\nETag: \"abc123\"\r\nServer: marbhttp/1.0\r\nX-Extra: 0123456789abcdefghijklmnopqrstuvwxyz\r\n\r\n",
+            b"HTTP/1.1 999 Bad\r\n\r\n",
+        ];
+        let cfg = SecureConfig::default();
+        let run_req = |raw: &[u8]| {
+            let (mut r1, mut r2, mut r3, mut cur) = (SRequest::default(), SRequest::default(), SRequest::default(), ParseCursor::new());
+            let fast = span::parse_request(raw, &mut r1);
+            let sec = span::parse_request_secure(raw, &mut r2, &cfg);
+            let res = span::parse_request_secure_resume(raw, &mut r3, &mut cur, &cfg);
+            let lz = lazy::parse_head(raw).map(|(h, n)| (n, lazy::get_header(raw, &h, b"host")));
+            (fast, r1.count, sec, res, lz)
+        };
+        let run_resp = |raw: &[u8]| {
+            let (mut r1, mut r2) = (SResponse::default(), SResponse::default());
+            (span::parse_response(raw, &mut r1), r1.count, span::parse_response_secure(raw, &mut r2, &cfg))
+        };
+        let mut base_reqs = Vec::new();
+        let mut base_resps = Vec::new();
+        {
+            let _g = TierGuard::set(0); // scalar
+            for &r in reqs { base_reqs.push(run_req(r)); }
+            for &r in resps { base_resps.push(run_resp(r)); }
+        }
+        for cap in [1u8, 3u8, 7u8] {
+            let _g = TierGuard::set(cap);
+            for (i, &r) in reqs.iter().enumerate() { assert_eq!(run_req(r), base_reqs[i], "req parity mismatch at tier cap={cap} idx={i}"); }
+            for (i, &r) in resps.iter().enumerate() { assert_eq!(run_resp(r), base_resps[i], "resp parity mismatch at tier cap={cap} idx={i}"); }
+        }
+    }
 }

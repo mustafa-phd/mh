@@ -26,6 +26,7 @@ compact_items! {
     impl HeaderKey for KnownHeader { #[inline(always)] fn as_bytes(&self) -> &[u8] { KnownHeader::as_bytes(*self) } #[inline(always)] fn known(&self) -> Option<KnownHeader> { Some(*self) } }
     impl HeaderKey for &KnownHeader { #[inline(always)] fn as_bytes(&self) -> &[u8] { KnownHeader::as_bytes(**self) } #[inline(always)] fn known(&self) -> Option<KnownHeader> { Some(**self) } }
     impl HeaderKey for &[u8] { #[inline(always)] fn as_bytes(&self) -> &[u8] { self } } impl HeaderKey for &str { #[inline(always)] fn as_bytes(&self) -> &[u8] { str::as_bytes(self) } } impl<const N: usize> HeaderKey for &[u8; N] { #[inline(always)] fn as_bytes(&self) -> &[u8] { self.as_slice() } }
+    impl HeaderKey for crate::TypedHeaderName { #[inline(always)] fn as_bytes(&self) -> &[u8] { crate::TypedHeaderName::as_bytes(self) } #[inline(always)] fn known(&self) -> Option<KnownHeader> { self.as_known() } }
     #[inline(always)] fn hash_name_ci(name: &[u8], seed: u64) -> u64 {
         let h = crate::hash_bytes_wy::<true>(name, seed); if h == INTMAP_EMPTY { 0 } else { h } }
     #[derive(Clone, Copy, Debug)] struct Slot { name: Span, value: Span, order: IntrusiveLink<u32>, next_same: u32 }
@@ -63,7 +64,8 @@ compact_items! {
     #[doc = "A view into a vacant entry in a [`HeaderMap`]."] #[derive(Debug)] pub struct VacantEntry<'a, K> { map: &'a mut HeaderMap, key: K }
     type ValidatedHdr<'a> = (&'a [u8], &'a [u8], Option<KnownHeader>, bool);
     impl HeaderMap {
-        #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap."] #[inline] pub const fn new() -> Self { Self { buf: Vec::new(), entries: Vec::new(), order: IntrusiveList::EMPTY, free_head: SLOT_NONE, len: 0, wire_bytes: 0, known: None, known_mask: [0; 2], custom_table: KeyTable::new(), custom_chains: Vec::new(), may_have_underscore: false, contiguous: true, sec_mask: 0, max_name_len: 0, max_val_len: 0 } }
+        #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap. In `#![no_std]` builds without OS entropy, use [`Self::with_seed`] with a CSPRNG seed when custom header names are attacker-controlled."] #[inline] pub const fn new() -> Self { Self { buf: Vec::new(), entries: Vec::new(), order: IntrusiveList::EMPTY, free_head: SLOT_NONE, len: 0, wire_bytes: 0, known: None, known_mask: [0; 2], custom_table: KeyTable::new(), custom_chains: Vec::new(), may_have_underscore: false, contiguous: true, sec_mask: 0, max_name_len: 0, max_val_len: 0 } }
+        #[doc = "Creates an empty [`HeaderMap`] with an explicit custom-key hash `seed`. In `#![no_std]` builds without OS entropy, supply a CSPRNG seed via this constructor when custom header names are attacker-controlled."] #[inline] pub const fn with_seed(seed: u64) -> Self { Self { buf: Vec::new(), entries: Vec::new(), order: IntrusiveList::EMPTY, free_head: SLOT_NONE, len: 0, wire_bytes: 0, known: None, known_mask: [0; 2], custom_table: KeyTable::with_seed(seed), custom_chains: Vec::new(), may_have_underscore: false, contiguous: true, sec_mask: 0, max_name_len: 0, max_val_len: 0 } }
         #[doc = "Creates an empty [`HeaderMap`] pre-allocated for at least `capacity` header entries."] #[inline] pub fn with_capacity(capacity: usize) -> Self { let mut m = Self::new(); m.entries.reserve(capacity); m.buf.reserve(capacity.saturating_mul(32)); m }
         #[inline(always)] const fn known_has(&self, idx: usize) -> bool { (self.known_mask[idx >> 6] & (1u64 << (idx & 63))) != 0 }
         #[inline(always)] fn known_set(&mut self, idx: usize) { self.known_mask[idx >> 6] |= 1u64 << (idx & 63); }
@@ -87,8 +89,7 @@ compact_items! {
         #[cold] #[inline(never)] fn rollback_extend(&mut self, snap: ExtendSnap) {
             if snap.len == 0 { self.clear(); return; }
             if self.len == snap.len { return; }
-            let old_tail = snap.order.tail().unwrap();
-            let mut cur = self.order.tail().unwrap();
+            let (Some(old_tail), Some(mut cur)) = (snap.order.tail(), self.order.tail()) else { self.clear(); return; };
             while cur != old_tail {
                 let prev = self.entries[cur as usize].order.prev;
                 if (cur as usize) < snap.entries_len {
@@ -130,7 +131,7 @@ compact_items! {
                 self.buf.reserve(total_bytes);
                 self.entries.reserve(headers.len());
                 let (mut max_n, mut max_v, mut wire, mut has_us, mut sec_mask) = (0u32, 0u32, 0usize, false, 0u8);
-                let res: Result<(), SecureError> = headers.iter().enumerate().try_for_each(|(i, h)| {
+                let res: Result<(), SecureError> = headers.iter().try_for_each(|h| {
                     let (n, v, known, us) = Self::validate_hdr_span(buf, h)?;
                     has_us |= us;
                     let noff = self.buf.len() as u32; self.buf.extend_from_slice(n);
@@ -139,19 +140,14 @@ compact_items! {
                     if nl > max_n { max_n = nl; }
                     if vl > max_v { max_v = vl; }
                     wire += n.len() + v.len() + 4;
-                    let idx = i as u32;
-                    let prev = if idx == 0 { ORDER_NONE } else { idx - 1 };
-                    let next = if i + 1 < headers.len() { idx + 1 } else { ORDER_NONE };
                     let (loc, existed, known_id) = if let Some(kh) = known {
                         let ki = kh.index(); let (l, ex) = self.register_known(ki, &mut sec_mask); (l, ex, ki as u8)
                     } else {
                         let (slot, ex) = insert_custom_key(&mut self.custom_table, &mut self.custom_chains, n, &self.entries, &self.buf);
                         (EntryLoc::Custom(slot), ex, KNOWN_NONE)
                     };
-                    self.entries.push(Slot { name: Span { off: noff, len: nl }, value: Span { off: voff, len: vl }, order: IntrusiveLink { prev, next }, next_same: Slot::pack_next(SLOT_NONE, !existed, known_id) });
+                    Self::push_contiguous_slot(&mut self.entries, &mut self.known, &mut self.custom_chains, loc, (Span { off: noff, len: nl }, Span { off: voff, len: vl }), (headers.len(), existed, known_id));
                     self.len += 1;
-                    let tail = self.chain_mut(loc).1;
-                    self.link_into_chain(loc, idx, tail, !existed);
                     Ok(())
                 });
                 if res.is_err() { self.clear(); return res; }
@@ -223,6 +219,13 @@ compact_items! {
                 (EntryLoc::Custom(slot), ex, KNOWN_NONE)
             }; let (head, tail) = *self.chain_mut(loc); if replace && existed { self.unlink_chain(head); }
             let is_head = replace || !existed; let idx = self.alloc_entry(name, value, is_head, known_id); self.link_into_chain(loc, idx, tail, is_head); (existed, idx) }
+        #[inline(always)] fn push_contiguous_slot(entries: &mut Vec<Slot>, known: &mut Option<Box<[(u32, u32); KnownHeader::COUNT]>>, custom_chains: &mut [(u32, u32)], loc: EntryLoc, (name, value): (Span, Span), (total_len, existed, known_id): (usize, bool, u8)) {
+            let idx = entries.len() as u32;
+            let prev = if idx == 0 { ORDER_NONE } else { idx - 1 };
+            let next = if (idx as usize) + 1 < total_len { idx + 1 } else { ORDER_NONE };
+            entries.push(Slot { name, value, order: IntrusiveLink { prev, next }, next_same: Slot::pack_next(SLOT_NONE, !existed, known_id) });
+            let chain = match loc { EntryLoc::Known(kh) => &mut known.get_or_insert_with(|| Box::new([(SLOT_NONE, SLOT_NONE); KnownHeader::COUNT]))[kh.index()], EntryLoc::Custom(s) => &mut custom_chains[s] };
+            if !existed { *chain = (idx, idx); } else { entries[chain.1 as usize].set_next_same(idx); chain.1 = idx; } }
         #[cold] #[inline(never)] fn compact_tracking(&mut self, track_custom_head: Option<u32>) -> Option<usize> {
             let live = self.wire_bytes.saturating_sub(self.len * 4);
             let (mut new_buf, mut new_entries) = (Vec::with_capacity(live), Vec::<Slot>::with_capacity(self.len));
@@ -236,9 +239,6 @@ compact_items! {
                 let (ns, vs) = (Span { off: noff, len: n.len() as u32 }, Span { off: voff, len: v.len() as u32 });
                 if ns.len > max_n { max_n = ns.len; }
                 if vs.len > max_v { max_v = vs.len; }
-                let idx = new_entries.len() as u32;
-                let prev = if idx == 0 { ORDER_NONE } else { idx - 1 };
-                let next = if (idx as usize) + 1 < self.len { idx + 1 } else { ORDER_NONE };
                 let kid_u8 = e.known_id();
                 let (loc, existed) = if (kid_u8 as usize) < KnownHeader::COUNT { self.register_known(kid_u8 as usize, &mut sec_mask) } else {
                     has_us |= n.contains(&b'_');
@@ -246,9 +246,7 @@ compact_items! {
                     if track_custom_head == Some(cur) { tracked = Some(slot); }
                     (EntryLoc::Custom(slot), ex)
                 };
-                new_entries.push(Slot { name: ns, value: vs, order: IntrusiveLink { prev, next }, next_same: Slot::pack_next(SLOT_NONE, !existed, kid_u8) });
-                let tail = self.chain_mut(loc).1;
-                if !existed { *self.chain_mut(loc) = (idx, idx); } else { new_entries[tail as usize].set_next_same(idx); self.chain_mut(loc).1 = idx; }
+                Self::push_contiguous_slot(&mut new_entries, &mut self.known, &mut self.custom_chains, loc, (ns, vs), (self.len, existed, kid_u8));
                 cur = e.order.next;
             }
             let new_order = if new_entries.is_empty() { IntrusiveList::EMPTY } else { IntrusiveList::from_raw(0, (new_entries.len() - 1) as u32) };
@@ -271,6 +269,24 @@ compact_items! {
             Ok(res) }
         #[doc = "Inserts `(name, value)`, replacing any existing entries for `name`.\n\nReturns `Ok(true)` if one or more previous entries were replaced, `Ok(false)` if newly inserted, or `Err` without mutating the map on invalid input."] #[inline] pub fn insert<K: HeaderKey>(&mut self, name: K, value: impl AsRef<[u8]>) -> Result<bool, SecureError> { Ok(self.mutate(name, value.as_ref(), true)?.0) }
         #[doc = "Appends `(name, value)` without removing existing entries for `name`.\n\nReturns `Err` without mutating the map on invalid input."] #[inline] pub fn append<K: HeaderKey>(&mut self, name: K, value: impl AsRef<[u8]>) -> Result<(), SecureError> { self.mutate(name, value.as_ref(), false)?; Ok(()) }
+        #[doc = "Looks up and decodes the first [`crate::TypedHeader`] value stored in this map."]
+        #[inline] pub fn typed_get<'a, H: crate::TypedHeader<'a>>(&'a self) -> Option<Result<H, H::DecodeError>> { self.get(H::NAME).map(H::decode) }
+        #[doc = "Looks up and decodes the first [`crate::TypedHeader`] value, returning `Ok(None)` if absent."]
+        #[inline] pub fn typed_try_get<'a, H: crate::TypedHeader<'a>>(&'a self) -> Result<Option<H>, H::DecodeError> { self.typed_get().transpose() }
+        #[doc = "Returns an iterator decoding all values for [`crate::TypedHeader`] `H` in insertion order."]
+        #[inline] pub fn typed_get_all<'a, H: crate::TypedHeader<'a> + 'a>(&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a { self.get_all(H::NAME).map(H::decode) }
+        #[doc = "Encodes `value` and inserts it under `H::NAME`, replacing any existing values."]
+        #[inline] pub fn typed_insert<'a, H: crate::TypedHeader<'a>>(&mut self, value: &H) -> Result<bool, crate::TypedInsertError<H::EncodeError>> {
+            let mut buf = Vec::new();
+            value.encode(&mut buf).map_err(crate::TypedInsertError::Encode)?;
+            self.insert(H::NAME, &buf).map_err(crate::TypedInsertError::Header)
+        }
+        #[doc = "Encodes `value` and appends it under `H::NAME` without removing existing values."]
+        #[inline] pub fn typed_append<'a, H: crate::TypedHeader<'a>>(&mut self, value: &H) -> Result<(), crate::TypedInsertError<H::EncodeError>> {
+            let mut buf = Vec::new();
+            value.encode(&mut buf).map_err(crate::TypedInsertError::Encode)?;
+            self.append(H::NAME, &buf).map_err(crate::TypedInsertError::Header)
+        }
         #[inline] fn remove_loc_inner<const COMPACT: bool>(&mut self, loc: EntryLoc) -> bool {
             let head = match loc {
                 EntryLoc::Known(kh) => {
