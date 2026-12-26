@@ -10,7 +10,7 @@
 //! ```
 
 use marbhttp_header_secure::{
-    _swar::{word_has_mask, write_u64_slice},
+    _swar::{u64_dec_len, word_has_mask, write_u64_slice},
     bail_if,
     binary_http::write_atomic,
     compact_items, doc_struct_enum, parse_content_length, ByteSink, SinkOverflow,
@@ -54,6 +54,11 @@ compact_items! {
         #[inline] fn step_lines<'a>(&mut self, buf: &'a [u8], mut pos: usize) -> Result<SS<'a>, SE> { loop {
             if self.skip_lf { if pos >= buf.len() { return Ok(SS::Incomplete { consumed: pos }); } self.skip_lf = false; if buf[pos] == b'\n' { self.charge_stream(1)?; pos += 1; } }
             if pos >= buf.len() { return Ok(SS::Incomplete { consumed: pos }); } let rem = &buf[pos..]; if self.line_scanned > rem.len() { self.line_scanned = 0; }
+            if self.line_scanned == 0 {
+                let b0 = rem[0];
+                if b0 == b'\n' { self.charge_stream(1)?; pos += 1; (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0); return Ok(SS::Dispatch { consumed: pos }); }
+                if b0 == b'\r' { let term = if rem.len() >= 2 { 1 + usize::from(rem[1] == b'\n') } else { self.skip_lf = true; 1 }; self.charge_stream(term)?; pos += term; (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0); return Ok(SS::Dispatch { consumed: pos }); }
+            }
             let scan_lim = rem.len().min(self.config.max_line_bytes.saturating_add(1));
             let eol = match find_eol_simd(&rem[self.line_scanned..scan_lim]) {
                 Some(rel) => { let e = self.line_scanned + rel; self.line_scanned = 0; e }
@@ -68,7 +73,6 @@ compact_items! {
             if eol > self.config.max_line_bytes { return Err(self.fail(SE::LineTooLong)); }
             let (line, term) = (&rem[..eol], if rem[eol] == b'\r' { if eol + 1 < rem.len() { 1 + usize::from(rem[eol + 1] == b'\n') } else { self.skip_lf = true; 1 } } else { 1 });
             self.charge_stream(eol + term)?; pos += eol + term;
-            if line.is_empty() { (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0); return Ok(SS::Dispatch { consumed: pos }); }
             if line[0] == b':' { let c = &line[1..]; let nc = self.comment_bytes.saturating_add(c.len()); if nc > self.config.max_comment_bytes { return Err(self.fail(SE::CommentTooLarge)); } self.comment_bytes = nc; return Ok(SS::Comment { comment: c, consumed: pos }); }
             if self.event_fields >= self.config.max_fields_per_event { return Err(self.fail(SE::TooManyFields)); }
             let nev = self.event_bytes.saturating_add(line.len()); if nev > self.config.max_event_bytes { return Err(self.fail(SE::EventTooLarge)); } (self.event_fields, self.event_bytes) = (self.event_fields + 1, nev);
@@ -110,8 +114,9 @@ compact_items! {
         #[inline] fn record(&mut self, n: usize) -> usize { self.wire_written = self.wire_written.saturating_add(n as u64); n }
         #[inline] fn write_single_unchecked<S: ByteSink + ?Sized>(&mut self, prefix: &[u8], val: &[u8], out: &mut S) -> Result<usize, SE> { let n = write_atomic(out, |out| write_prefixed_line(prefix, val, out))?; Ok(self.record(n)) }
         #[inline] fn write_single<S: ByteSink + ?Sized>(&mut self, prefix: &[u8], val: &[u8], out: &mut S) -> Result<usize, SE> { bail_if!(has_cr_lf_or_nul(val), SE::InvalidField); self.write_single_unchecked(prefix, val, out) }
-        #[inline(always)] fn write_data_raw<const CHECK: bool, S: ByteSink + ?Sized>(wire_written: u64, data: &[u8], cfg: Option<&SseConfig>, fields: &mut usize, ev_bytes: &mut usize, wire: &mut usize, out: &mut S) -> Result<(), SE> {
-            let (mut rem, mut eol) = (data, find_eol_simd(data));
+        #[inline(always)] fn write_data_raw<const CHECK: bool, S: ByteSink + ?Sized>(wire_written: u64, data: &[u8], first_eol: Option<usize>, cfg: Option<&SseConfig>, counters: (&mut usize, &mut usize, &mut usize), out: &mut S) -> Result<(), SE> {
+            let (fields, ev_bytes, wire) = counters;
+            let (mut rem, mut eol) = (data, first_eol);
             if eol.is_some() { out.reserve(data.len().saturating_add(16)); }
             loop {
                 let seg = eol.map_or(rem, |i| &rem[..i]);
@@ -130,7 +135,7 @@ compact_items! {
         }
         #[inline(always)] fn data_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, data: &[u8], cfg: Option<&SseConfig>, event_fields: &mut usize, event_bytes: &mut usize, out: &mut S) -> Result<usize, SE> {
             let (mut fields, mut ev_bytes, mut wire) = (*event_fields, *event_bytes, 0usize);
-            let n = write_atomic(out, |out| Self::write_data_raw::<CHECK, _>(self.wire_written, data, cfg, &mut fields, &mut ev_bytes, &mut wire, out))?;
+            let n = write_atomic(out, |out| Self::write_data_raw::<CHECK, _>(self.wire_written, data, find_eol_simd(data), cfg, (&mut fields, &mut ev_bytes, &mut wire), out))?;
             if CHECK { (*event_fields, *event_bytes) = (fields, ev_bytes); } Ok(self.record(n)) }
         #[inline(always)] fn write_event_headers<S: ByteSink + ?Sized>(ev: &SseEvent<'_>, retry_digits: &[u8], out: &mut S) -> Result<(), SE> {
             if let Some(text) = ev.comment { if text.is_empty() { out.try_extend_from_slice(b":\n")?; } else { out.try_extend_from_slice(b": ")?; out.try_extend_from_slice(text)?; out.try_push(b'\n')?; } }
@@ -184,7 +189,7 @@ compact_items! {
             let n = write_atomic(out, |out| -> Result<(), SE> {
                 out.reserve(base_len.saturating_add(ev.data.len()).saturating_add(24));
                 Self::write_event_headers(ev, &rtmp[..rn], out)?;
-                Self::write_data_raw::<CHECK, _>(base_wire, ev.data, cfg, &mut fields, &mut ev_bytes, &mut wire, out)?;
+                Self::write_data_raw::<CHECK, _>(base_wire, ev.data, first_eol, cfg, (&mut fields, &mut ev_bytes, &mut wire), out)?;
                 if CHECK && let Some(c) = cfg { wire = wire.saturating_add(1); bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge); }
                 out.try_push(b'\n')?; Ok(())
             })?;
@@ -195,7 +200,17 @@ compact_items! {
         #[doc = "Writes a `data:` payload, safely splitting multi-line input on `\\r\\n`, `\\n`, and `\\r` across separate `data:` lines."] pub fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SE> { let (mut f, mut b) = (0, 0); self.data_inner::<false, _>(data, None, &mut f, &mut b, out) }
         #[doc = "Writes an `event: <type>\\n` line, rejecting CR, LF, and NUL injection."] #[inline] pub fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SE> { self.write_single(b"event: ", event_type, out) } #[doc = "Writes an `id: <id>\\n` line, rejecting CR, LF, and NUL injection."] #[inline] pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE> { self.write_single(b"id: ", id, out) }
         #[doc(hidden)] #[inline] pub fn write_retry_digits<S: ByteSink + ?Sized>(&mut self, digits: &[u8], out: &mut S) -> Result<usize, SE> { let mut tmp = [0u8; 28]; let n = digits.len().min(20); tmp[..7].copy_from_slice(b"retry: "); tmp[7..7 + n].copy_from_slice(&digits[..n]); tmp[7 + n] = b'\n'; out.try_extend_from_slice(&tmp[..8 + n])?; Ok(self.record(8 + n)) }
-        #[doc = "Writes a `retry: <millis>\\n` line."] #[inline] pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE> { let mut tmp = [0u8; 28]; tmp[..7].copy_from_slice(b"retry: "); let n = write_u64_slice(millis, &mut tmp[7..27]).unwrap_or(0); tmp[7 + n] = b'\n'; out.try_extend_from_slice(&tmp[..8 + n])?; Ok(self.record(8 + n)) } #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."] #[inline] pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> { if text.is_empty() { self.keep_alive(out) } else { self.write_single(b": ", text, out) } }
+        #[doc = "Writes a `retry: <millis>\\n` line."] #[inline] pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE> {
+            let n = u64_dec_len(millis) as usize;
+            if !out.claim_is_zero_fill() && let Some(dst) = out.try_claim_slice(8 + n) {
+                dst[..7].copy_from_slice(b"retry: ");
+                let (mut v, mut p) = (millis, 7 + n);
+                while p > 7 { p -= 1; dst[p] = b'0' + (v % 10) as u8; v /= 10; }
+                dst[7 + n] = b'\n';
+                return Ok(self.record(8 + n));
+            }
+            let mut tmp = [0u8; 28]; tmp[..7].copy_from_slice(b"retry: "); let d = write_u64_slice(millis, &mut tmp[7..27]).unwrap_or(0); tmp[7 + d] = b'\n'; out.try_extend_from_slice(&tmp[..8 + d])?; Ok(self.record(8 + d))
+        } #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."] #[inline] pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> { if text.is_empty() { self.keep_alive(out) } else { self.write_single(b": ", text, out) } }
         #[doc = "Writes a keep-alive ping comment (`:\\n`)."] #[inline] pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { out.try_extend_from_slice(b":\n")?; Ok(self.record(2)) } #[doc = "Writes the blank event-dispatch line (`\\n`)."] #[inline] pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { out.try_push(b'\n')?; Ok(self.record(1)) }
         #[doc = "Atomically encodes a complete structured [`SseEvent`] (optional comment, event, id, retry, multi-line data, and terminating blank line) into `out`."]
         #[inline] pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> { self.encode_event_inner::<false, _>(ev, None, 0, 0, 0, out) }

@@ -128,7 +128,7 @@ compact_items! {
                 None => Ok(None),
             }
         }
-        #[inline(always)] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
+        #[inline(always)] fn is_end_stream(&self) -> bool { !self.exceeded && self.inner.is_end_stream() }
         #[inline(always)] fn size_hint(&self) -> SizeHint { let h = self.inner.size_hint(); SizeHint::new(h.lower.min(self.remaining), Some(h.upper.map_or(self.remaining, |u| u.min(self.remaining)))) }
     }
 
@@ -142,7 +142,7 @@ compact_items! {
         type Data = D2; type Trailers = T2; type Error = B::Error;
         #[inline] fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> { self.inner.next_frame().map(|opt| opt.map(&mut self.f)) }
         #[inline(always)] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
-        #[inline(always)] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
+        #[inline(always)] fn size_hint(&self) -> SizeHint { if self.inner.is_end_stream() { SizeHint::with_exact(0) } else { SizeHint::default() } }
     }
 
     #[doc = "Streaming [`Body`] combinator applying a mapping closure `F` to any yielded error."]

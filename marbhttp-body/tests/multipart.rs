@@ -851,6 +851,37 @@ mod multipart_relocated_and_api_coverage {
             assert_eq!(esc_parts[0].name_str(), Some(long_unescaped.as_str()));
             let esc_tight = MultipartConstraints::allowlist().with_field_limit(&long_unescaped, 4);
             assert_eq!(MultipartDecoder::new(b"esc", MultipartConfig::new()).unwrap().collect_bounded_with_rules(&esc_wire, 64, &esc_tight), Err(MultipartError::PartBodyTooLarge));
+
+            // Direct coverage of set_allowlist_only, from_field_rules, add_field, with_field_rule, and step_with_constraints.
+            use marbhttp_body::multipart::MultipartStep;
+            let mut dyn_rules = MultipartConstraints::from_field_rules(borrowed);
+            assert!(dyn_rules.is_allowlist_only() && dyn_rules.len() == 2);
+            dyn_rules.set_allowlist_only(false);
+            assert!(!dyn_rules.is_allowlist_only());
+            dyn_rules.add_field(b"extra", Some(3));
+            let dyn_rules = dyn_rules.with_field_rule(FieldRule::new(b"meta").with_max_body(4));
+            assert_eq!((dyn_rules.max_body_for(b"extra"), dyn_rules.max_body_for(b"meta")), (Some(Some(3)), Some(Some(4))));
+            let mut step_dec = MultipartDecoder::new(b"rule-bnd", MultipartConfig::new()).unwrap();
+            let (mut pos, mut body_bytes) = (0usize, 0usize);
+            loop {
+                match step_dec.step_with_constraints(&wire[pos..], &dyn_rules).unwrap() {
+                    MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } => pos += consumed,
+                    MultipartStep::Body { data, consumed } => { body_bytes += data.len(); pos += consumed; }
+                    MultipartStep::Done { consumed } => { pos += consumed; break; }
+                    MultipartStep::Incomplete { .. } => panic!("unexpected incomplete"),
+                }
+            }
+            assert_eq!((pos, body_bytes), (wire.len(), 14));
+            let mut step_deny = MultipartDecoder::new(b"rule-bnd", MultipartConfig::new()).unwrap();
+            let mut p2 = 0usize;
+            let deny_err = loop {
+                match step_deny.step_with_constraints(&wire[p2..], &partial) {
+                    Ok(MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed }) => p2 += consumed,
+                    Ok(MultipartStep::Done { .. } | MultipartStep::Incomplete { .. }) => panic!("expected FieldNotAllowed"),
+                    Err(e) => break e,
+                }
+            };
+            assert_eq!(deny_err, MultipartError::FieldNotAllowed);
         }
 
         #[cfg(feature = "alloc")] #[test] fn content_range_single_pass_decode_and_rejection() {
@@ -946,6 +977,41 @@ mod multipart_relocated_and_api_coverage {
             let dup_range = b"--rb\r\nContent-Range: bytes 0-1/5\r\nContent-Range: bytes 2-3/5\r\n\r\nab\r\n--rb--\r\n";
             let mut rr_bad = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(dup_range.as_slice()), b"rb", MultipartConfig::new()).unwrap();
             assert!(matches!(rr_bad.next_field(), Err(MultipartReadError::Multipart(MultipartError::InvalidRange))));
+        }
+
+        #[test] fn multipart_encoder_cached_quoting_preserved_across_reset() {
+            let (mut enc, mut b1, mut b2) = (MultipartEncoder::new(b"b+nd:1").unwrap(), [0u8; 64], [0u8; 64]);
+            let (mut s1, mut s2) = (SliceSink::new(&mut b1), SliceSink::new(&mut b2));
+            let n1 = enc.write_content_type(&mut s1).unwrap();
+            enc.start_form_part(b"f", None, None, [], &mut SliceSink::new(&mut [0u8; 128])).unwrap();
+            enc.finish(&mut SliceSink::new(&mut [0u8; 64])).unwrap();
+            assert!(enc.is_finished());
+            enc.reset();
+            assert!(!enc.is_finished());
+            let n2 = enc.write_content_type(&mut s2).unwrap();
+            assert_eq!((n1, n2, enc.content_type_len(), s1.as_slice(), s2.as_slice()), (38, 38, 38, b"multipart/form-data; boundary=\"b+nd:1\"".as_slice(), b"multipart/form-data; boundary=\"b+nd:1\"".as_slice()));
+        }
+
+        #[cfg(feature = "std")] #[test] fn multipart_writer_write_form_field_coalesces_writes() {
+            use marbhttp_body::multipart::{MultipartReader, MultipartWriter};
+            use std::io::{self, Cursor, Write};
+            struct CountingWriter { out: Vec<u8>, writes: usize }
+            impl Write for CountingWriter {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.writes += 1; self.out.extend_from_slice(buf); Ok(buf.len()) }
+                fn flush(&mut self) -> io::Result<()> { Ok(()) }
+            }
+            let mut mw = MultipartWriter::new(CountingWriter { out: Vec::new(), writes: 0 }, b"coal-bnd").unwrap();
+            for i in 0..10u8 {
+                let k = format!("k{i}");
+                let v = format!("val_{i}");
+                mw.write_form_field(k.as_bytes(), v.as_bytes()).unwrap();
+            }
+            let cw = mw.finish().unwrap();
+            assert_eq!(cw.writes, 11);
+            let mut mr = MultipartReader::<_, _, 128>::from_boundary(Cursor::new(cw.out), b"coal-bnd", MultipartConfig::new()).unwrap();
+            let parts = mr.collect_all(1024).unwrap();
+            assert_eq!(parts.len(), 10);
+            for (i, p) in parts.iter().enumerate() { assert_eq!((p.name_str(), p.body_str().unwrap()), (Some(format!("k{i}").as_str()), format!("val_{i}").as_str())); }
         }
     }
 }

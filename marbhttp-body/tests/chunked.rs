@@ -1164,5 +1164,46 @@ mod chunked_trailer_and_hash_guards {
             dec.finish_eof().unwrap();
             assert!(!dec.needs_eof() && dec.is_done());
         }
+
+        #[test] fn tight_max_body_chunked_batch_clamping_drain_and_pull_trailers() {
+            use marbhttp_body::{decode_chunked_with, BodyDecoder, ChunkedDecoder, DrainStep, Framing, Step};
+            // 16 identical 16-byte chunks = 256 body bytes + pipelined trailing bytes.
+            let chunk = b"10\r\n0123456789abcdef\r\n";
+            let mut wire = Vec::new();
+            for _ in 0..16 { wire.extend_from_slice(chunk); }
+            let body_end = wire.len() + 5;
+            wire.extend_from_slice(b"0\r\n\r\nGET /next HTTP/1.1\r\n");
+
+            let mut out = Vec::new();
+            assert_eq!(decode_chunked_with(&wire, &BodyConfig::new().with_max_body(256), |d| out.extend_from_slice(d)), Ok(body_end));
+            assert_eq!(out.len(), 256);
+            for limit in [255u64, 128, 16, 15, 0] {
+                assert_eq!(decode_chunked_with(&wire, &BodyConfig::new().with_max_body(limit), |_| {}), Err(BodyError::BodyTooLarge), "limit={limit}");
+            }
+            // Long chunk header under tight max_body.
+            let long_hdr = b"0000000010\r\n0123456789abcdef\r\n0\r\n\r\n";
+            assert_eq!(decode_chunked_with(long_hdr, &BodyConfig::new().with_max_body(16), |_| {}), Ok(long_hdr.len()));
+            assert_eq!(decode_chunked_with(long_hdr, &BodyConfig::new().with_max_body(15), |_| {}), Err(BodyError::BodyTooLarge));
+
+            // BodyDecoder::drain eager fast path: complete with pipelined bytes, incomplete, error, limit.
+            let mut bd = BodyDecoder::new(Framing::Chunked, BodyConfig::new().with_max_body(256)).unwrap();
+            assert_eq!(bd.drain(&wire, 1024), Ok(DrainStep::Done { consumed: body_end }));
+            assert!(bd.is_done() && bd.total_decoded() == 256);
+            bd.reset(Framing::Chunked).unwrap();
+            assert_eq!(bd.drain(&wire[..body_end - 2], 1024), Ok(DrainStep::Incomplete { consumed: body_end - 2 }));
+            assert_eq!(bd.drain(b"\r\n", 1024), Ok(DrainStep::Done { consumed: 2 }));
+            bd.reset(Framing::Chunked).unwrap();
+            assert_eq!(bd.drain(b"5\r\nhelloXX", 64), Err(BodyError::MissingChunkTerminator));
+            assert!(bd.is_errored());
+            bd.reset(Framing::Chunked).unwrap();
+            assert!(matches!(bd.drain(&wire, 20), Ok(DrainStep::LimitExceeded { .. })));
+
+            // Pull decoder: DataCrlf -> 0\r\n<trailers>\r\n across split boundary.
+            let mut cd = ChunkedDecoder::new(BodyConfig::new());
+            assert_eq!(cd.step(b"5\r\nhello"), Ok(Step::Data { data: b"hello", consumed: 8 }));
+            let trl_tail = b"\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\nNEXT";
+            assert_eq!(cd.step(trl_tail), Ok(Step::End { trailers: b"X-A: 1\r\nX-B: 2\r\n", consumed: trl_tail.len() - 4 }));
+            assert!(cd.is_done());
+        }
     }
 }

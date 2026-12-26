@@ -281,7 +281,9 @@ mod secure_multipart_guards {
             use marbhttp_body_secure::multipart::{SecureMultipartDecoder, SecureMultipartEncoder};
             use marbhttp_body_secure::SliceSink;
             let cfg = SecureMultipartConfig::new();
-            let mut enc = SecureMultipartEncoder::from_random_bytes([0x5a; 30], cfg);
+            let mut enc = SecureMultipartEncoder::from_random_bytes([0x5a; 30], cfg).unwrap();
+            let short_cfg = cfg.with_limits(cfg.inner.with_max_boundary_len(59));
+            assert_eq!(SecureMultipartEncoder::from_random_bytes([0x5a; 30], short_cfg), Err(MultipartError::InvalidBoundary));
             assert_eq!(enc.boundary(), b"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a".as_slice());
             let mut ct_buf = [0u8; 128];
             let mut ct_sink = SliceSink::new(&mut ct_buf);
@@ -301,7 +303,7 @@ mod secure_multipart_guards {
             use marbhttp_body_secure::multipart::{collect_multipart_bounded_with_rules, ContentRange, MultipartConstraints};
             let cfg = SecureMultipartConfig::new();
             let mut wire = Vec::new();
-            let mut enc = SecureMultipartEncoder::from_random_bytes([0xab; 30], cfg);
+            let mut enc = SecureMultipartEncoder::from_random_bytes([0xab; 30], cfg).unwrap();
             enc.start_form_part(b"doc", Some(b"f.txt"), Some(b"text/plain"), [], &mut wire).unwrap();
             enc.write_body(b"12345", &mut wire).unwrap();
             enc.finish(&mut wire).unwrap();
@@ -318,7 +320,7 @@ mod secure_multipart_guards {
 
             // Content-Range round-trip and rejection under SecureMultipartDecoder.
             let mut rwire = Vec::new();
-            let mut renc = SecureMultipartEncoder::from_random_bytes([0xcd; 30], cfg);
+            let mut renc = SecureMultipartEncoder::from_random_bytes([0xcd; 30], cfg).unwrap();
             renc.start_byterange_part(b"application/octet-stream", 2, 5, 20, &mut rwire).unwrap();
             renc.write_body(b"wxyz", &mut rwire).unwrap();
             renc.finish(&mut rwire).unwrap();
@@ -334,8 +336,10 @@ mod secure_multipart_guards {
             use std::io::{Cursor, Write};
 
             let cfg = SecureMultipartConfig::new();
-            let se1 = SecureMultipartEncoder::with_random_boundary(cfg);
-            let se2 = SecureMultipartEncoder::with_random_boundary(cfg);
+            let se1 = SecureMultipartEncoder::with_random_boundary(cfg).unwrap();
+            let se2 = SecureMultipartEncoder::with_random_boundary(cfg).unwrap();
+            let short_cfg = cfg.with_limits(cfg.inner.with_max_boundary_len(59));
+            assert_eq!(SecureMultipartEncoder::with_random_boundary(short_cfg), Err(MultipartError::InvalidBoundary));
             assert_eq!((se1.boundary().len(), se2.boundary().len()), (60, 60));
             assert_ne!(se1.boundary(), se2.boundary());
 
