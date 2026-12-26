@@ -9,7 +9,7 @@ use crate::{
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
     binary_http::{write_atomic, OutboundHeaderValidator, OutboundMode, RequestMethod},
-    ByteSink, SecureConfig, SecureError,
+    ByteSink, HeaderMap, SecureConfig, SecureError,
 };
 #[derive(Clone, Debug)]
 pub(crate) struct OutboundEncoder {
@@ -20,6 +20,22 @@ pub(crate) struct OutboundEncoder {
 pub(crate) enum OutboundHeaders<'a> {
     Pairs(&'a [(&'a [u8], &'a [u8])]),
     Modes(&'a [(&'a [u8], &'a [u8], IndexingMode)]),
+    Head { prefix: &'a [(&'a [u8], &'a [u8])], headers: &'a HeaderMap, skip_host: bool },
+}
+#[inline(always)]
+pub(crate) fn with_lowered_name<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    if !name.iter().any(u8::is_ascii_uppercase) {
+        return f(name);
+    }
+    if name.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (d, &b) in buf.iter_mut().zip(name) {
+            *d = b.to_ascii_lowercase();
+        }
+        return f(&buf[..name.len()]);
+    }
+    let lower: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
+    f(&lower)
 }
 #[derive(Clone, Copy)]
 pub(crate) enum H2OutboundKind {

@@ -354,3 +354,68 @@ fn h2c_cleartext_scheme_spoofing_rejected_and_prevalidation() {
     // Invalid HTTP2-Settings payload rejected cleanly during pre-parse before allocating H2Connection.
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", "!!!invalid!!!", "")).unwrap_err(), H2Error::InvalidH2cUpgrade);
 }
+
+#[test]
+fn h2c_upgrade_into_reuses_connection_cleans_on_error_and_handles_hops_and_spill() {
+    let mut conn = H2Connection::new(H2Config::new());
+
+    // 1. First pooled upgrade with extension setting + custom priority.
+    let ext_settings = encode_settings_b64(&[(SettingId::MaxConcurrentStreams.as_u16(), 42), (0xF001, 77)]);
+    let req1 = root_upgrade_req("GET", "one.example", &ext_settings, "Priority: u=1, i\r\nX-First: alpha\r\n");
+    let (h1, n1) = conn.from_h2c_upgrade_into(H2Config::new(), &req1).unwrap();
+    assert_eq!((n1, h1.authority(conn.header_scratch()), h1.path(conn.header_scratch())), (req1.len(), Some(b"one.example".as_slice()), Some(b"/".as_slice())));
+    assert_eq!((conn.active_stream_count(), conn.last_remote_stream_id(), conn.next_writable_stream()), (1, 1, Some(1)));
+    assert_eq!((conn.remote_max_concurrent_streams(), conn.remote_extension_setting(0xF001)), (Some(42), Some(77)));
+    assert_eq!(conn.stream_priority(1), marbhttp_h2::StreamPriority::new(1, true));
+
+    // 2. Repeated pooled upgrade resets previous state (old headers, extension settings, priority).
+    let req2 = b"HEAD /v2/status HTTP/1.1\r\nHost: two.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Second: beta\r\n\r\n";
+    let (h2, n2) = conn.from_h2c_upgrade_into(H2Config::new(), req2).unwrap();
+    assert_eq!(
+        (n2, h2.method(conn.header_scratch()), h2.authority(conn.header_scratch()), h2.path(conn.header_scratch())),
+        (req2.len(), b"HEAD".as_slice(), Some(b"two.example".as_slice()), Some(b"/v2/status".as_slice()))
+    );
+    assert_eq!((conn.remote_max_concurrent_streams(), conn.remote_extension_setting(0xF001)), (Some(100), None));
+    assert_eq!(conn.stream_priority(1), marbhttp_h2::StreamPriority::DEFAULT);
+    assert!(conn.header_scratch().iter().all(|(k, _)| k != b"x-first"));
+    assert!(conn.header_scratch().iter().any(|(k, v)| k == b"x-second" && v == b"beta"));
+
+    // 3. Precheck and mid-parse errors leave `conn` cleanly reset (0 streams, empty scratch, no stale ext settings).
+    for (cfg, bad_req, expected) in [
+        (H2Config::new().with_allow_h2c_upgrade(false), req2.as_slice(), H2Error::H2cUpgradeDisabled),
+        (H2Config::new().with_role(H2Role::Client), req2.as_slice(), H2Error::ProtocolError),
+        (H2Config::new().with_max_concurrent_streams(0), req2.as_slice(), H2Error::MaxConcurrentStreamsExceeded),
+        (H2Config::new(), b"GET https://spoof.example/ HTTP/1.1\r\nHost: spoof.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n".as_slice(), H2Error::InvalidH2cUpgrade),
+        (H2Config::new(), &root_upgrade_req("GET", "bad.example", "!!!bad!!!", "X-Leak: should-clear\r\n"), H2Error::InvalidH2cUpgrade),
+    ] {
+        // Seed live state before each error to verify cleanup.
+        assert!(conn.from_h2c_upgrade_into(H2Config::new(), &req1).is_ok());
+        assert_eq!(conn.from_h2c_upgrade_into(cfg, bad_req).unwrap_err(), expected);
+        assert_eq!((conn.active_stream_count(), conn.last_remote_stream_id(), conn.header_scratch().len()), (0, 0, 0));
+        assert_eq!((conn.next_writable_stream(), conn.remote_extension_setting(0xF001)), (None, None));
+    }
+
+    // 4. Custom Connection hop-by-hop stripping (including stripping `Priority`) + `TE: trailers` preservation.
+    let hop_req = b"GET /hop HTTP/1.1\r\nHost: hop.example\r\nConnection: Upgrade, HTTP2-Settings, X-Drop, Priority\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Drop: secret\r\nPriority: u=0, i\r\nTE: trailers\r\nX-Keep: ok\r\n\r\n";
+    let (h_hop, _) = conn.from_h2c_upgrade_into(H2Config::new(), hop_req).unwrap();
+    assert_eq!(h_hop.path(conn.header_scratch()), Some(b"/hop".as_slice()));
+    assert_eq!(conn.stream_priority(1), marbhttp_h2::StreamPriority::DEFAULT);
+    assert!(conn.header_scratch().iter().all(|(k, _)| k != b"x-drop" && k != b"priority"));
+    assert!(conn.header_scratch().iter().any(|(k, v)| k == b"te" && v == b"trailers"));
+    assert!(conn.header_scratch().iter().any(|(k, v)| k == b"x-keep" && v == b"ok"));
+
+    // 5. Header spill (> 24 headers and > 512 B buffer) via both `from_h2c_upgrade` and `from_h2c_upgrade_into`.
+    let mut big_extra = String::new();
+    for i in 0..26 {
+        big_extra.push_str(&format!("X-Spill-{i:02}: {:024}\r\n", i));
+    }
+    let spill_req = root_upgrade_req("GET", "spill.example", "AAMAAABk", &big_extra);
+    let (c_new, h_new, n_new) = H2Connection::from_h2c_upgrade(H2Config::new(), &spill_req).unwrap();
+    let (h_into, n_into) = conn.from_h2c_upgrade_into(H2Config::new(), &spill_req).unwrap();
+    assert_eq!((n_new, n_into, h_new.header_count, h_into.header_count), (spill_req.len(), spill_req.len(), 30, 30));
+    assert_eq!(c_new.header_scratch().iter().collect::<Vec<_>>(), conn.header_scratch().iter().collect::<Vec<_>>());
+
+    // Subsequent small upgrade on the previously spilled `conn` succeeds cleanly.
+    let (h_after, _) = conn.from_h2c_upgrade_into(H2Config::new(), req2).unwrap();
+    assert_eq!((h_after.header_count, h_after.path(conn.header_scratch())), (5, Some(b"/v2/status".as_slice())));
+}
