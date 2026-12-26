@@ -8,18 +8,20 @@ MODE="full"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/miri_verify.sh [--quick | --full]
+Usage: scripts/miri_verify.sh [--quick | --full | --check-targets]
 
 Runs Miri undefined-behavior verification across the marbhttp workspace crates.
 Never silently discards errors and fails if any Miri invocation executes 0 tests.
 
 Options:
-  --quick   Run expanded scalar/SWAR coverage in marbhttp-header plus representative
-            no_std integration suites across the unsafe-free crates (used by pre-push).
-  --full    Run expanded scalar/SWAR coverage in marbhttp-header plus full no_std
-            test suites across all 5 unsafe-free library crates (default).
+  --quick          Run expanded scalar/SWAR coverage in marbhttp-header plus representative
+                   no_std integration suites across the unsafe-free crates (used by pre-push).
+  --full           Run expanded scalar/SWAR coverage in marbhttp-header plus full no_std
+                   test suites across all 5 unsafe-free library crates (default).
+  --check-targets  Validate that every quick and full Miri target resolves and matches at least
+                   one test using stable `cargo test --list` (no nightly/Miri required).
   -h, --help
-            Show this help message and exit.
+                   Show this help message and exit.
 EOF
 }
 
@@ -31,6 +33,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --full)
             MODE="full"
+            shift
+            ;;
+        --check-targets)
+            MODE="check-targets"
             shift
             ;;
         -h|--help)
@@ -45,14 +51,16 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if ! rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
-    printf '[miri] ERROR: nightly toolchain is not installed (run: rustup toolchain install nightly --component miri rust-src)\n' >&2
-    exit 1
-fi
+if [ "$MODE" != "check-targets" ]; then
+    if ! rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
+        printf '[miri] ERROR: nightly toolchain is not installed (run: rustup toolchain install nightly --component miri rust-src)\n' >&2
+        exit 1
+    fi
 
-if ! cargo +nightly miri --version >/dev/null 2>&1; then
-    printf '[miri] ERROR: cargo-miri is not installed for nightly (run: rustup component add --toolchain nightly miri rust-src)\n' >&2
-    exit 1
+    if ! cargo +nightly miri --version >/dev/null 2>&1; then
+        printf '[miri] ERROR: cargo-miri is not installed for nightly (run: rustup component add --toolchain nightly miri rust-src)\n' >&2
+        exit 1
+    fi
 fi
 
 TOTAL_PASSED=0
@@ -60,6 +68,31 @@ TOTAL_PASSED=0
 run_miri() {
     label="$1"
     shift
+    if [ "$MODE" = "check-targets" ]; then
+        has_sep=0
+        for arg in "$@"; do
+            if [ "$arg" = "--" ]; then
+                has_sep=1
+                break
+            fi
+        done
+        if [ "$has_sep" -eq 1 ]; then
+            list_args=("$@" --list)
+        else
+            list_args=("$@" -- --list)
+        fi
+        printf '[miri] check-targets %s: cargo test %s\n' "$label" "${list_args[*]}"
+        out="$(cargo test "${list_args[@]}")"
+        matched="$(printf '%s\n' "$out" | grep -cE ': test$' || true)"
+        if [ "$matched" -le 0 ]; then
+            printf '[miri] ERROR: %s matched 0 tests; refusing hollow target\n' "$label" >&2
+            exit 1
+        fi
+        printf '[miri] check-targets %s: %d test(s) matched\n' "$label" "$matched"
+        TOTAL_PASSED=$((TOTAL_PASSED + matched))
+        return
+    fi
+
     printf '[miri] %s: cargo +nightly miri test %s\n' "$label" "$*"
     out="$(cargo +nightly miri test "$@")"
     printf '%s\n' "$out"
@@ -85,17 +118,19 @@ do
     run_miri "marbhttp-header/suite::$filter" --no-default-features -p marbhttp-header --test suite -- "$filter"
 done
 
-run_miri "marbhttp-header/api_symmetry" --no-default-features -p marbhttp-header --test api_symmetry
-run_miri "marbhttp-header/content_negotiation_guards" --no-default-features -p marbhttp-header --test content_negotiation_guards
+run_miri "marbhttp-header/api_symmetry" --no-default-features -p marbhttp-header --test api_and_perf -- api_symmetry
+run_miri "marbhttp-header/content_negotiation_guards" --no-default-features -p marbhttp-header --test content_and_preconditions -- content_negotiation
 
-if [ "$MODE" = "quick" ]; then
-    run_miri "marbhttp-header-secure/consistency" --no-default-features -p marbhttp-header-secure --test consistency
+if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
+    run_miri "marbhttp-header-secure/consistency" --no-default-features -p marbhttp-header-secure --test suite -- consistency
     run_miri "marbhttp-body/body_trait" --no-default-features -p marbhttp-body --test body_trait
     run_miri "marbhttp-body-secure/body_trait" --no-default-features -p marbhttp-body-secure --test body_trait
     run_miri "marbhttp-h2/sched" --no-default-features -p marbhttp-h2 --test sched
-else
+fi
+
+if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header/parsers_uri_resume" --no-default-features -p marbhttp-header --test parsers_uri_resume
-    run_miri "marbhttp-header/precondition_caching_guards" --no-default-features -p marbhttp-header --test precondition_caching_guards
+    run_miri "marbhttp-header/precondition_caching_guards" --no-default-features -p marbhttp-header --test content_and_preconditions -- precondition_caching
     run_miri "marbhttp-header-secure" --no-default-features -p marbhttp-header-secure --lib --tests
     run_miri "marbhttp-body" --no-default-features -p marbhttp-body --lib --tests
     run_miri "marbhttp-body-secure" --no-default-features -p marbhttp-body-secure --lib --tests
@@ -103,4 +138,8 @@ else
     run_miri "marbhttp-h3" --no-default-features -p marbhttp-h3 --lib --tests
 fi
 
-printf '[miri] OK: %d test(s) passed under Miri (mode=%s).\n' "$TOTAL_PASSED" "$MODE"
+if [ "$MODE" = "check-targets" ]; then
+    printf '[miri] OK: %d test(s) matched across all Miri targets (mode=check-targets).\n' "$TOTAL_PASSED"
+else
+    printf '[miri] OK: %d test(s) passed under Miri (mode=%s).\n' "$TOTAL_PASSED" "$MODE"
+fi

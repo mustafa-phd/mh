@@ -15,8 +15,8 @@ High-performance, zero-dependency HTTP/1.x, HTTP/2, and HTTP/3 parsing, security
 | `marbhttp-header-secure` | Standalone secure HTTP/1.x head validation (framing, `Host`, request-target, `tchar`, limits), zero-copy `uri`, `cookie` (`CookieIter`/`SetCookie`), `content_disposition` (`ContentDisposition`, RFC 6266/8187), `HeaderMap` + `HeaderMap::entry` (`alloc`/`std`), `auth`, `cors`, `forwarded`, `sfv`/`ExtensiblePriority`, and `KnownHeader`/`HeaderIndex`, plus shared `ByteSink`/`SliceSink` and binary HTTP codec primitives. Zero dependencies. |
 | `marbhttp-body` | Standalone, zero-third-party-dependency (depends only on `marbhttp-header-secure`), zero-copy `BodyDecoder` for Content-Length, chunked (with cumulative extension/trailer budgets), and close-delimited bodies, plus `multipart` (`MultipartDecoder`/`MultipartEncoder`/`MultipartFieldRules`/`ContentDisposition`), `form` (`FormDecoder`/`FormEncoder`), `sse` (`SseDecoder`/`SseEncoder`), outbound `BodyEncoder`/`ChunkedEncoder`/`ClEncoder`, `alloc` `CollectedBody`, and `std` `BodyReader`/`BodyWriter`. |
 | `marbhttp-body-secure` | Secure Content-Length, chunked, and trailer body decoder/encoder (`SecureBodyDecoder`/`SecureBodyEncoder`, `TrailerAllowlist`) driven by `marbhttp-header-secure` outcomes, plus `SecureMultipartDecoder`/`SecureMultipartEncoder` (with `MultipartFieldRules`), `SecureFormDecoder`/`SecureFormEncoder`, `SecureSseDecoder`/`SecureSseEncoder`, `alloc` `CollectedBody`, and `std` `SecureBodyReader`/`SecureBodyWriter`. |
-| `marbhttp-h2` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/2 (RFC 9113) `H2Connection` & HPACK (`HpackDecoder`/`HpackEncoder`, RFC 7541), client/server roles, `1xx` informational responses, Extended CONNECT (RFC 8441), `ALTSVC` (RFC 7838), `ORIGIN` (RFC 8336), `PRIORITY_UPDATE` (RFC 9218), `feed_frame_into`, two-phase `GOAWAY`, `ErrorScope`, `ByteSink`/`SliceSink`, and `h2c` upgrade codec. |
-| `marbhttp-h3` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114) `H3Connection`, QPACK (`QpackDecoder`/`QpackEncoder`, RFC 9204), Server Push (`PUSH_PROMISE`/`MAX_PUSH_ID`/`CANCEL_PUSH`), `PRIORITY_UPDATE` (RFC 9218), Extended CONNECT (RFC 9220), Datagrams & Capsules (RFC 9297), WebTransport, `ORIGIN` (RFC 9412), QUIC packet/lifecycle (RFC 9000/9001), `ByteSink`/`SliceSink`, and `QuicTransport` / `H3TransportDriver` (optional `tokio-quiche` feature for `TokioQuicheTransport`). |
+| `marbhttp-h2` | Zero external runtime dependencies (depends only on `marbhttp-header-secure`), `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/2 (RFC 9113) `H2Connection` & HPACK (`HpackDecoder`/`HpackEncoder`, RFC 7541), client/server roles, `1xx` informational responses, Extended CONNECT (RFC 8441), `ALTSVC` (RFC 7838), `ORIGIN` (RFC 8336), `PRIORITY_UPDATE` (RFC 9218), `feed_frame_into`, two-phase `GOAWAY`, `ErrorScope`, `ByteSink`/`SliceSink`, and `h2c` upgrade codec. |
+| `marbhttp-h3` | Zero external runtime dependencies (depends only on `marbhttp-header-secure`), `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114) `H3Connection`, QPACK (`QpackDecoder`/`QpackEncoder`, RFC 9204), Server Push (`PUSH_PROMISE`/`MAX_PUSH_ID`/`CANCEL_PUSH`), `PRIORITY_UPDATE` (RFC 9218), Extended CONNECT (RFC 9220), Datagrams & Capsules (RFC 9297), WebTransport, `ORIGIN` (RFC 9412), QUIC packet/lifecycle (RFC 9000/9001), `ByteSink`/`SliceSink`, and `QuicTransport` / `H3TransportDriver` (optional `tokio-quiche` feature for `TokioQuicheTransport`). |
 | `bench` | Workspace benchmark harnesses, RFC conformance (`rfc_conformance`, with optional official upstream corpora via `bench/verify/fetch_official_corpora.sh`), differential fuzzers (`difffuzz`, `sec_diff`), protocol harness (`proto_harness`), security verification runner (`bench/verify/run_security_verify.sh`), and competitor comparisons (not a published library crate). |
 
 See [SECURITY.md](SECURITY.md) for the workspace security architecture and each crate's `README.md` for API details and security contracts.
@@ -132,7 +132,7 @@ assert_eq!((data, fin), (b"hello".as_slice(), true));
 | **Drop-in strict `httparse`-style API** | `marbhttp-header` | `Request::parse`, `Response::parse`, `ParserConfig::parse_request` | Familiar `&str`/`&[u8]` `Header` slices and `Status::Partial` semantics. |
 | **HTTP `Range` / `Content-Range` / `If-Range` parsing** | `marbhttp-header` | `range::parse_byte_ranges_into`, `range::resolve_byte_ranges_coalesced`, `range::parse_content_range`, `range::parse_if_range` | Zero-allocation `no_std` RFC 9110 §13.1.5 / §14.1.2 / §14.4 range parsers & formatters. |
 | **HTTP/2 server & client, HPACK, `1xx`, RFC 7838/8336/8441/9218, `h2c`** | `marbhttp-h2` | `H2Connection::new` / `new_client`, `feed_frame_into`, `send_request` / `send_response`, `send_altsvc`, `send_origin`, `send_priority_update`, `begin_graceful_shutdown` / `finish_graceful_shutdown`, `H2Error::scope`, `ByteSink` / `SliceSink` | `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`, RFC 9113 / 7541 / 7838 / 8336 / 8441 / 9218 codec + DoS guards + `marbhttp-header-secure` validation. |
-| **HTTP/3 server & client, QPACK, Server Push, WebTransport, RFC 9218/9220/9297/9412, QUIC driver** | `marbhttp-h3` | `H3Connection::new_established` / `new_client_established`, `H3Config::strict`, `H3TransportDriver`, `QuicTransport`, `send_origin`, `encode_priority_update`, `encode_graceful_goaway_initial`, `encode_h3_datagram`, `ByteSink` / `SliceSink` | `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`, RFC 9000 / 9114 / 9204 / 9218 / 9220 / 9297 / 9412 codec + Server Push + WebTransport + zero-dep transport adapter. |
+| **HTTP/3 server & client, QPACK, Server Push, WebTransport, RFC 9218/9220/9297/9412, QUIC driver** | `marbhttp-h3` | `H3Connection::new_established` / `new_client_established`, `H3Config::strict`, `H3TransportDriver`, `QuicTransport`, `send_origin`, `encode_priority_update`, `encode_graceful_goaway_initial`, `encode_h3_datagram`, `ByteSink` / `SliceSink` | `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`, RFC 9000 / 9114 / 9204 / 9218 / 9220 / 9297 / 9412 codec + Server Push + WebTransport + `marbhttp-header-secure` validation + zero-dep transport adapter. |
 
 ## Runnable Examples
 
@@ -157,20 +157,24 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 ```bash
 # Enable versioned repository Git hooks once per clone
 # (.githooks/pre-commit runs the structural guardrails above, locked workspace + fuzz metadata,
-#  workspace + fuzz fmt, split no_std Clippy (alloc-free HTTP/1.x + alloc HTTP/2 & HTTP/3),
-#  and workspace + optional-feature + HTTP/3 + fuzz Clippy;
+#  workspace + tracked `.rs` (`check_rustfmt_tracked`) + fuzz fmt, split no_std `--lib --tests` Clippy
+#  (alloc-free HTTP/1.x, `marbhttp-header --no-default-features --features alloc`, and alloc HTTP/2 & HTTP/3),
+#  and workspace + optional-feature + HTTP/3 (`std`) + fuzz Clippy;
 #  .githooks/pre-push runs debug workspace tests + doctests, release workspace tests, rfc_conformance,
 #  sec_diff, difffuzz, proto_harness --self-test, warning-free rustdoc, split no_std unit tests + doctests,
 #  --features alloc tests, all 5 x86_64 SIMD tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512),
-#  optional Miri, shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check)
+#  `scripts/miri_verify.sh --check-targets`, optional Miri (`--quick`), optional tool-gated
+#  `marbhttp-h3 --features tokio-quiche` Clippy (requires `cmake`, `clang`, `perl`, and `go`),
+#  shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check + Clippy)
 git config core.hooksPath .githooks
 
 # Verify locked Cargo metadata across workspace and fuzz crate
 cargo metadata --locked --format-version 1 >/dev/null
 cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 
-# Verify rustfmt formatting across all workspace crates and fuzz targets
+# Verify rustfmt formatting across all workspace crates, tracked `.rs` files, and fuzz targets
 cargo fmt --all -- --check
+git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
 
 # Run debug workspace tests (libs, tests, bins), doctests, and full release workspace suite
@@ -192,8 +196,9 @@ cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corp
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 # Verify no_std Clippy, unit tests, doctests, and alloc feature (split so H2/H3 `alloc` does not unify onto HTTP/1.x)
-cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib -- -D warnings
-cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib -- -D warnings
+cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
+cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header --lib --tests -- -D warnings
+cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
 cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features --doc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
@@ -207,9 +212,10 @@ RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp
 RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-avx2-nobmi
 RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
 
-# Verify shell syntax and run offline competitor harness & report tests
+# Verify Miri target resolution, shell syntax, and offline competitor harness & report tests
+bash scripts/miri_verify.sh --check-targets
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+bash -n scripts/miri_verify.sh bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
 bash bench/competitors_ext/test_llhttp_sha256.sh
 bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 bash bench/competitors_ext/test_h2_h3_competitors.sh
@@ -221,6 +227,9 @@ cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-
 cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
+
+# Optional tool-gated HTTP/3 tokio-quiche Clippy (run by .githooks/pre-push when cmake, clang, perl, and go are installed)
+cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
 
 # Optional nightly sanitizers & Miri (requires nightly toolchain + miri/rust-src components)
 ASAN_OPTIONS=detect_leaks=0 RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo +nightly test --workspace
