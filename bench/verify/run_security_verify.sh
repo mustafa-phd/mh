@@ -6,6 +6,7 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 
 ITERS=5000
 FUZZ_SECS=10
@@ -174,11 +175,11 @@ record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests pass
 case "$(uname -m)" in
     x86_64|amd64)
         printf '  [run] x86_64 SIMD tier tests (scalar, x86-64-v2, x86-64-v3, avx2-nobmi, avx512)\n'
-        RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-scalar
-        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v2
-        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v3
-        RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-avx2-nobmi
-        RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
+        RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-scalar"
+        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-v2"
+        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-v3"
+        RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-avx2-nobmi"
+        RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx2" cargo check -p marbhttp-header --all-targets --target-dir "${TARGET_DIR}/simd-avx512"
         record_result "Core" "x86_64 SIMD tiers" "PASS" "scalar, x86-64-v2, x86-64-v3, avx2-nobmi tests + avx512 check passed"
         ;;
 esac
@@ -258,8 +259,8 @@ else
 fi
 
 if command -v valgrind >/dev/null 2>&1; then
-    echo "  [run] valgrind --error-exitcode=1 --leak-check=full ./target/release/proto_harness --self-test"
-    valgrind --error-exitcode=1 --leak-check=full ./target/release/proto_harness --self-test
+    echo "  [run] valgrind --error-exitcode=1 --leak-check=full ${TARGET_DIR}/release/proto_harness --self-test"
+    valgrind --error-exitcode=1 --leak-check=full "${TARGET_DIR}/release/proto_harness" --self-test
     record_result "Fuzz/Sanitizers" "Valgrind" "PASS" "proto_harness --self-test (0 leaks, 0 errors)"
 else
     echo "  [SKIP: install apt install valgrind] Valgrind not installed."
@@ -321,7 +322,7 @@ fi
 if [ -n "$H2SPEC_BIN" ]; then
     cargo build --release -p bench --bin proto_harness >/dev/null
     H2_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18082)"
-    ./target/release/proto_harness --h2-tcp-server "127.0.0.1:${H2_PORT}" >/dev/null 2>&1 &
+    "${TARGET_DIR}/release/proto_harness" --h2-tcp-server "127.0.0.1:${H2_PORT}" >/dev/null 2>&1 &
     H2_SRV_PID=$!
     sleep 0.3
     printf '  [run] h2spec against proto_harness --h2-tcp-server 127.0.0.1:%s\n' "$H2_PORT"
@@ -347,9 +348,9 @@ if [ "$SHOW_INVENTORY" -eq 1 ]; then
     detect_external_tool "RFC/Conformance" "h3i" "h3i" "H3I_DIR" "cargo install h3i"
     detect_external_tool "RFC/Conformance" "hpack-test-case" "hpack-test-case" "HPACK_TEST_CASE_DIR" "git clone https://github.com/http2jp/hpack-test-case (RFC 7541 vectors also in rfc_conformance)"
     detect_external_tool "RFC/Conformance" "structured-field-tests" "structured-field-tests" "STRUCTURED_FIELD_TESTS_DIR" "git clone https://github.com/httpwg/structured-field-tests (RFC 9651 vectors also in rfc_conformance)"
-    if [ -d "$ROOT_DIR/target/competitors-h2-h3-cache/src/ls-qpack" ]; then
-        echo "  [DETECTED] ls-qpack cached in target/competitors-h2-h3-cache/src/ls-qpack (not executed)"
-        record_result "RFC/Conformance" "ls-qpack" "DETECTED" "cached in target/competitors-h2-h3-cache/src/ls-qpack (not executed)"
+    if [ -d "${TARGET_DIR}/competitors-h2-h3-cache/src/ls-qpack" ]; then
+        echo "  [DETECTED] ls-qpack cached in ${TARGET_DIR}/competitors-h2-h3-cache/src/ls-qpack (not executed)"
+        record_result "RFC/Conformance" "ls-qpack" "DETECTED" "cached in ${TARGET_DIR}/competitors-h2-h3-cache/src/ls-qpack (not executed)"
     else
         detect_external_tool "RFC/Conformance" "ls-qpack" "ls-qpack" "LS_QPACK_DIR" "bench/competitors_ext/run_h2_h3.sh --only ls-qpack"
     fi

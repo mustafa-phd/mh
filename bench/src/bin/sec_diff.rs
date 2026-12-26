@@ -18,14 +18,15 @@ items! {
     const HMAP_SAMPLE: &[u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\nX-A: 2\r\n\r\n";
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct SecDiffReport { totals: [usize; 12], fails: [usize; 17] }
     impl DiffReport for SecDiffReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
-    fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid: &[&[u8]], r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
-        let (mut tm, mut cm) = (0, 0);
+    fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid: &[&[u8]], trunc_stride: usize, r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
+        let (mut tm, mut cm, mut trunc_n) = (0, 0, 0);
         let chk_f = |buf: &[u8], ctx: &str, fail: &mut usize| if let Err(e) = M::verify_framing_parity(buf) { record_capped(fail, 5, || format!("{}-FRAMING-{ctx} {e}", M::TAG)); };
         let chk_sec = |buf: &[u8], info: Option<(usize, usize, usize, u16)>, sp_ok: bool, ctx: &str, fail: &mut usize| if let Some((c, hc, oc, _)) = info {
             if c > buf.len() || hc > 64 || oc > 64 { record_capped(fail, 5, || format!("SECURE-{}-OOB {ctx} len={} c={c} hc={hc} oc={oc}", M::TAG, buf.len())); }
             if !sp_ok { record_capped(fail, 5, || format!("SECURE-{}-MONOTONIC {ctx} secure accepted but normal rejected", M::TAG)); }
         };
-        for len in 0..=sample.len() {
+        for len in (0..sample.len()).step_by(trunc_stride).chain(std::iter::once(sample.len())) {
+            trunc_n += 1;
             let (buf, sp) = (&sample[..len], M::parse_span(&sample[..len]));
             check_strict_and_ntex::<M>(buf, &format!("TRUNC trunc={len}"), 5, &mut tm, &mut r.fails[2]);
             assert!(sp.as_ref().is_ok_and(|s| s.consumed <= len && s.headers.len() <= 64) || sp.is_err());
@@ -47,22 +48,26 @@ items! {
             if let Err(e) = M::verify_resume(buf, i) { record_capped(&mut r.fails[8], usize::MAX, || format!("FAST-{}-RESUME-DIFF {i} {e}", M::TAG)); }
             chk_f(buf, &format!("VALID {i}"), &mut r.fails[13]);
         }
-        (sample.len() + 1, tm, hand.len(), cm)
+        (trunc_n, tm, hand.len(), cm)
     }
-    fn sweep_oracle(sample: &[u8], cases: &[&[u8]], tag: &str, f: fn(&[u8]) -> Result<(), String>, fail: &mut usize) -> usize {
-        (0..=sample.len()).for_each(|len| if let Err(e) = f(&sample[..len]) { record_capped(fail, 5, || format!("{tag}-TRUNC len={len} {e}")); });
+    fn sweep_oracle(sample: &[u8], cases: &[&[u8]], trunc_stride: usize, tag: &str, f: fn(&[u8]) -> Result<(), String>, fail: &mut usize) -> usize {
+        let mut trunc_n = 0;
+        (0..sample.len()).step_by(trunc_stride).chain(std::iter::once(sample.len())).for_each(|len| { trunc_n += 1; if let Err(e) = f(&sample[..len]) { record_capped(fail, 5, || format!("{tag}-TRUNC len={len} {e}")); } });
         cases.iter().enumerate().for_each(|(i, c)| if let Err(e) = f(c) { record_capped(fail, usize::MAX, || format!("{tag}-CASE {i} {e}")); });
-        sample.len() + 1
+        trunc_n
     }
-    fn sweep_verdict(sample: &[u8], cases: &[(&[u8], bool)], tag: &str, vtag: &str, f: fn(&[u8]) -> Result<(), String>, ok_fn: impl Fn(&[u8]) -> bool, fail: &mut usize) -> usize {
-        (0..=sample.len()).for_each(|len| if let Err(e) = f(&sample[..len]) { record_capped(fail, 5, || format!("{tag}-TRUNC len={len} {e}")); });
+    fn sweep_verdict(sample: &[u8], cases: &[(&[u8], bool)], trunc_stride: usize, (tag, vtag): (&str, &str), f: fn(&[u8]) -> Result<(), String>, ok_fn: impl Fn(&[u8]) -> bool, fail: &mut usize) -> usize {
+        let mut trunc_n = 0;
+        (0..sample.len()).step_by(trunc_stride).chain(std::iter::once(sample.len())).for_each(|len| { trunc_n += 1; if let Err(e) = f(&sample[..len]) { record_capped(fail, 5, || format!("{tag}-TRUNC len={len} {e}")); } });
         for (i, &(buf, exp)) in cases.iter().enumerate() {
             if let Err(e) = f(buf) { record_capped(fail, usize::MAX, || format!("{tag}-CASE {i} {e}")); }
             let ok = ok_fn(buf); if ok != exp { record_capped(fail, usize::MAX, || format!("{vtag} CASE {i} expected={exp} got={ok}")); }
         }
-        sample.len() + 1
+        trunc_n
     }
-    fn run_sec_diff() -> SecDiffReport {
+    fn run_sec_diff() -> SecDiffReport { run_sec_diff_with_stride(1) }
+    fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
+        let trunc_stride = trunc_stride.max(1);
         let req_c: &[(&[u8], bool)] = &[
             (b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", true), (b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", false), (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", false),
             (b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", false), (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n", false), (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n", false),
@@ -97,12 +102,12 @@ items! {
         h3_c.extend_from_slice(h3_res); h3_c.extend_from_slice(h3_smug);
         let hmap_c: &[&[u8]] = &[b"", b"GET / HTTP/1.1\r\nHost: a\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n", b"bad\x00: val\nX-Ok: 1", b"X-Ctl: a\x7fb\nX-Good: ok"];
         let (h, mut r, sec_cfg) = (bench::REQ_B430, SecDiffReport::default(), SecureConfig::new());
-        (r.totals[0], r.fails[0], r.totals[3], r.fails[3]) = sweep_msg::<RequestOracle>(h, req_c, &[h, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"], &mut r);
-        (r.totals[1], r.fails[1], r.totals[4], r.fails[4]) = sweep_msg::<ResponseOracle>(RESP_SAMPLE, resp_c, &[RESP_SAMPLE, b"HTTP/1.1 204 No Content\r\n\r\n", b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"], &mut r);
+        (r.totals[0], r.fails[0], r.totals[3], r.fails[3]) = sweep_msg::<RequestOracle>(h, req_c, &[h, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"], trunc_stride, &mut r);
+        (r.totals[1], r.fails[1], r.totals[4], r.fails[4]) = sweep_msg::<ResponseOracle>(RESP_SAMPLE, resp_c, &[RESP_SAMPLE, b"HTTP/1.1 204 No Content\r\n\r\n", b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"], trunc_stride, &mut r);
         println!("strict-req-truncations total={} mismatches={}\nreq-hand-cases mismatches={}/{}\nstrict-resp-truncations total={} mismatches={}\nresp-hand-cases mismatches={}/{}", r.totals[0], r.fails[0], r.fails[3], r.totals[3], r.totals[1], r.fails[1], r.fails[4], r.totals[4]);
-        r.totals[2] = sweep_verdict(CHUNKED_SAMPLE, chk_c, "CHUNKED", "SECURE-CHUNKED-VERDICT", verify_chunked_parity, |b| decode_secure_chunked_with_trailers(b, &SecureBodyConfig::default(), |_| {}).is_ok(), &mut r.fails[9]);
-        r.totals[10] = sweep_verdict(URI_SAMPLE, uri_c, "URI", "SECURE-URI-VERDICT", verify_uri_invariants, |b| parse_target_bytes(b).is_ok(), &mut r.fails[15]);
-        for (ti, fi, sample, cases, tag, f) in [(5usize, 10usize, RANGE_SAMPLE, &rng_c[..], "RANGE", verify_range_parity as fn(&[u8]) -> Result<(), String>), (6, 11, H2_SAMPLE, &h2_c[..], "H2", verify_h2_invariants), (7, 12, H3_SAMPLE, &h3_c[..], "H3", verify_h3_invariants), (8, 13, BODY_SAMPLE, body_c, "BODY-FRAME", verify_body_framing_parity), (9, 14, COND_SAMPLE, &cond_c[..], "COND", verify_cond_invariants), (11, 16, HMAP_SAMPLE, hmap_c, "HMAP", verify_header_map_invariants)] { r.totals[ti] = sweep_oracle(sample, cases, tag, f, &mut r.fails[fi]); }
+        r.totals[2] = sweep_verdict(CHUNKED_SAMPLE, chk_c, trunc_stride, ("CHUNKED", "SECURE-CHUNKED-VERDICT"), verify_chunked_parity, |b| decode_secure_chunked_with_trailers(b, &SecureBodyConfig::default(), |_| {}).is_ok(), &mut r.fails[9]);
+        r.totals[10] = sweep_verdict(URI_SAMPLE, uri_c, trunc_stride, ("URI", "SECURE-URI-VERDICT"), verify_uri_invariants, |b| parse_target_bytes(b).is_ok(), &mut r.fails[15]);
+        for (ti, fi, sample, cases, tag, f) in [(5usize, 10usize, RANGE_SAMPLE, &rng_c[..], "RANGE", verify_range_parity as fn(&[u8]) -> Result<(), String>), (6, 11, H2_SAMPLE, &h2_c[..], "H2", verify_h2_invariants), (7, 12, H3_SAMPLE, &h3_c[..], "H3", verify_h3_invariants), (8, 13, BODY_SAMPLE, body_c, "BODY-FRAME", verify_body_framing_parity), (9, 14, COND_SAMPLE, &cond_c[..], "COND", verify_cond_invariants), (11, 16, HMAP_SAMPLE, hmap_c, "HMAP", verify_header_map_invariants)] { r.totals[ti] = sweep_oracle(sample, cases, trunc_stride, tag, f, &mut r.fails[fi]); }
         let (mut h2d, mut h2s, mut h3d, mut h3s) = (HpackDecoder::default(), HeaderBlockScratch::new(), QpackDecoder::new(4096, 0), QpackScratch::new());
         for (i, &blk) in h2_smug.iter().enumerate() { if h2d.decode_into(blk, &mut h2s, 65_536).is_ok() && validate_h2_request(&h2s, &sec_cfg).is_ok() { record_capped(&mut r.fails[11], usize::MAX, || format!("H2-SMUG-ACCEPTED CASE {i}")); } }
         for (i, &raw) in h3_res.iter().enumerate() { if parse_h3_frame(raw, 65_536).is_ok() { record_capped(&mut r.fails[12], usize::MAX, || format!("H3-RESERVED-FRAME-ACCEPTED CASE {i}")); } }
@@ -117,8 +122,10 @@ mod tests {
     use super::*;
     items! {
         #[test] fn sec_diff_suite_and_report_flags() {
-            let r = run_sec_diff();
-            assert_eq!(r.totals, [bench::REQ_B430.len() + 1, RESP_SAMPLE.len() + 1, CHUNKED_SAMPLE.len() + 1, 45, 16, RANGE_SAMPLE.len() + 1, H2_SAMPLE.len() + 1, H3_SAMPLE.len() + 1, BODY_SAMPLE.len() + 1, COND_SAMPLE.len() + 1, URI_SAMPLE.len() + 1, HMAP_SAMPLE.len() + 1]);
+            let stride = if cfg!(debug_assertions) { 8 } else { 1 };
+            let tc = |s: &[u8]| (0..s.len()).step_by(stride).count() + 1;
+            let r = run_sec_diff_with_stride(stride);
+            assert_eq!(r.totals, [tc(bench::REQ_B430), tc(RESP_SAMPLE), tc(CHUNKED_SAMPLE), 45, 16, tc(RANGE_SAMPLE), tc(H2_SAMPLE), tc(H3_SAMPLE), tc(BODY_SAMPLE), tc(COND_SAMPLE), tc(URI_SAMPLE), tc(HMAP_SAMPLE)]);
             assert!(!r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "failures: {r:?}");
             let clean = SecDiffReport { totals: [431, 200, 50, 18, 12, 34, 16, 9, 35, 30, 46, 53], fails: [0; 17] };
             assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);
