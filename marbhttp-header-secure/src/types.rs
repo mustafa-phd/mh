@@ -1,6 +1,6 @@
 //! Core public data types, configuration, framing metadata, and error enums for `marbhttp-header-secure`.
 
-use crate::{binary_http::RequestMethod, compact_items, doc_enum, doc_struct, impl_default, pub_consts, uri};
+use crate::{binary_http::RequestMethod, doc_enum, doc_struct, impl_default, pub_consts, uri};
 
 macro_rules! define_secure_config { ($($field:ident: $ty:ty = $def:expr, $with:ident => $doc:literal;)*) => {
     #[doc = "Tunable fail-closed configuration for secure HTTP/1.x head validation."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct SecureConfig { $(#[doc = $doc] pub $field: $ty,)* }

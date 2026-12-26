@@ -6,7 +6,7 @@ use crate::{
     bail_if,
     binary_http::ValidationProvenance,
     codec::{copy_short_inline, copy_short_padded, pack_prov, split_prefixed_string, unpack_prov16, StringCodecError, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD},
-    compact_items, huffman, impl_default, Header, Span,
+    huffman, impl_default, Header, Span,
 };
 
 compact_items! {
@@ -25,21 +25,13 @@ compact_items! {
     const _: () = assert!(core::mem::size_of::<FieldBlock>() <= 200);
     impl Clone for FieldBlock {
         fn clone(&self) -> Self {
-            let need_buf = self.heap_buf.is_empty() && self.inline_buf_len > 0;
-            let need_hdr = self.heap_headers.is_empty() && self.inline_hdr_len > 0;
+            let (need_buf, need_hdr) = (self.heap_buf.is_empty() && self.inline_buf_len > 0, self.heap_headers.is_empty() && self.inline_hdr_len > 0);
             let inline = if let Some(src) = self.inline.as_deref() && (need_buf || need_hdr) {
-                let mut dst = Box::new(InlineSlab { buf: [0u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], headers: [Header { name: Span { off: 0, len: 0 }, value: Span { off: 0, len: 0 } }; FIELD_BLOCK_INLINE_HDRS] });
+                let mut dst = Self::new_inline_slab();
                 if need_buf { dst.buf[..self.inline_buf_len].copy_from_slice(&src.buf[..self.inline_buf_len]); }
-                if need_hdr { dst.headers[..self.inline_hdr_len].copy_from_slice(&src.headers[..self.inline_hdr_len]); }
-                Some(dst)
+                if need_hdr { dst.headers[..self.inline_hdr_len].copy_from_slice(&src.headers[..self.inline_hdr_len]); } Some(dst)
             } else { None };
-            Self {
-                inline, inline_buf_len: if need_buf { self.inline_buf_len } else { 0 }, heap_buf: self.heap_buf.clone(),
-                inline_hdr_len: if need_hdr { self.inline_hdr_len } else { 0 }, heap_headers: self.heap_headers.clone(),
-                inline_prov_packed: self.inline_prov_packed, static_name_mask: self.static_name_mask, static_val_mask: self.static_val_mask,
-                non_forbidden_mask: self.non_forbidden_mask, pchar_val_mask: self.pchar_val_mask, never_indexed_mask: self.never_indexed_mask,
-                never_indexed_extra: self.never_indexed_extra.clone(), last_clean_val: self.last_clean_val,
-            } } }
+            Self { inline, inline_buf_len: if need_buf { self.inline_buf_len } else { 0 }, heap_buf: self.heap_buf.clone(), inline_hdr_len: if need_hdr { self.inline_hdr_len } else { 0 }, heap_headers: self.heap_headers.clone(), inline_prov_packed: self.inline_prov_packed, static_name_mask: self.static_name_mask, static_val_mask: self.static_val_mask, non_forbidden_mask: self.non_forbidden_mask, pchar_val_mask: self.pchar_val_mask, never_indexed_mask: self.never_indexed_mask, never_indexed_extra: self.never_indexed_extra.clone(), last_clean_val: self.last_clean_val } } }
     impl FieldBlock {
         #[doc = "Creates an empty [`FieldBlock`] with zero heap allocations."] #[inline] pub const fn new() -> Self {
             Self { inline: None, inline_buf_len: 0, heap_buf: Vec::new(), inline_hdr_len: 0, heap_headers: Vec::new(), inline_prov_packed: 0, static_name_mask: 0, static_val_mask: 0, non_forbidden_mask: 0, pchar_val_mask: 0, never_indexed_mask: 0, never_indexed_extra: Vec::new(), last_clean_val: CLEAN_SPAN_NONE } }
@@ -107,18 +99,13 @@ compact_items! {
             let ns = self.append_bytes(name); if self.heap_buf.is_empty() { if let Some(s) = self.inline.as_deref_mut() { s.buf[ns.as_range()].make_ascii_lowercase(); } } else { self.heap_buf[ns.as_range()].make_ascii_lowercase(); }
             let hdr = Header { name: ns, value: self.append_bytes(value) }; self.push_span_header(hdr, false, false, false); hdr }
         #[doc = "Appends `(name.to_ascii_lowercase(), value)` directly into the backing buffer."] #[inline] pub fn push_lower_name(&mut self, name: &[u8], value: &[u8]) -> Header {
-            let (nl, vl, i, start) = (name.len(), value.len(), self.inline_hdr_len, self.inline_buf_len);
-            let total = nl + vl;
+            let (nl, vl, i, start) = (name.len(), value.len(), self.inline_hdr_len, self.inline_buf_len); let total = nl + vl;
             if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + total <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
-                let slab = self.ensure_inline();
-                for (d, &s) in slab.buf[start..start + nl].iter_mut().zip(name) { *d = s.to_ascii_lowercase(); }
+                let slab = self.ensure_inline(); for (d, &s) in slab.buf[start..start + nl].iter_mut().zip(name) { *d = s.to_ascii_lowercase(); }
                 copy_short_inline(&mut slab.buf[start + nl..start + total], value);
                 let hdr = Header { name: Span { off: start as u32, len: nl as u32 }, value: Span { off: (start + nl) as u32, len: vl as u32 } };
-                slab.headers[i] = hdr;
-                self.finish_inline_pair(start + total, i, 0);
-                return hdr;
-            }
-            self.push_lower_name_slow(name, value) }
+                slab.headers[i] = hdr; self.finish_inline_pair(start + total, i, 0); return hdr;
+            } self.push_lower_name_slow(name, value) }
         #[inline(always)] fn decode_huffman_inline_at(&mut self, raw: &[u8], start: usize, max_add: usize) -> Result<(Span, u8), StringCodecError> {
             let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
             let (n, flags) = huffman::huffman_decode_slice_capped(raw, &mut self.ensure_inline().buf[start..], cap)?;
@@ -174,18 +161,10 @@ compact_items! {
         #[inline] fn evict_entries_to(&mut self, limit: usize) { let (entries, mut head, mut count, mut size, mut dropped) = (self.entries.as_slice(), self.head, self.count, self.size, self.dropped); let mask = entries.len().wrapping_sub(1); while size > limit && count > 0 { let old = entries[head]; (head, count, size, dropped) = (head.wrapping_add(1) & mask, count - 1, size - old.size(), dropped + 1); } (self.head, self.count, self.size, self.dropped) = (head, count, size, dropped); }
         /// Evicts oldest entries until `self.size <= limit`, resetting the arena write cursor if empty.
         #[inline] pub fn evict_to(&mut self, limit: usize) { self.evict_entries_to(limit); if self.count == 0 { (self.data_len, self.head) = (0, 0); } }
-        /// Fallibly validates oldest-to-newest entries via `can_evict(abs_idx, &meta)` before committing eviction to `limit`.
-        #[inline] pub fn try_evict_to<E>(&mut self, limit: usize, mut can_evict: impl FnMut(u64, &M) -> Result<bool, E>) -> Result<bool, E> {
-            let (entries, mut head, mut count, mut size, mut dropped) = (self.entries.as_slice(), self.head, self.count, self.size, self.dropped);
-            let mask = entries.len().wrapping_sub(1);
-            while size > limit && count > 0 {
-                let old = entries[head];
-                if !can_evict(dropped, &old.meta)? { return Ok(false); }
-                (head, count, size, dropped) = (head.wrapping_add(1) & mask, count - 1, size - old.size(), dropped + 1);
-            }
-            (self.head, self.count, self.size, self.dropped) = (head, count, size, dropped);
-            if self.count == 0 { (self.data_len, self.head) = (0, 0); }
-            Ok(true) }
+        #[doc = "Fallibly validates oldest-to-newest entries via `can_evict(abs_idx, &meta)` before committing eviction to `limit`."] #[inline] pub fn try_evict_to<E>(&mut self, limit: usize, mut can_evict: impl FnMut(u64, &M) -> Result<bool, E>) -> Result<bool, E> {
+            let (entries, mut head, mut count, mut size, mut dropped) = (self.entries.as_slice(), self.head, self.count, self.size, self.dropped); let mask = entries.len().wrapping_sub(1);
+            while size > limit && count > 0 { let old = entries[head]; if !can_evict(dropped, &old.meta)? { return Ok(false); } (head, count, size, dropped) = (head.wrapping_add(1) & mask, count - 1, size - old.size(), dropped + 1); }
+            (self.head, self.count, self.size, self.dropped) = (head, count, size, dropped); if self.count == 0 { (self.data_len, self.head) = (0, 0); } Ok(true) }
         #[inline] fn push_entry(&mut self, off: u32, name_len: usize, val_len: usize, entry_size: usize, meta: M) -> u64 {
             if self.count == self.entries.len() { self.grow_entries(); } let slot = self.head.wrapping_add(self.count) & (self.entries.len() - 1);
             self.entries[slot] = ArenaEntry { off, name_len: name_len as u32, val_len: val_len as u32, meta };
@@ -271,24 +250,16 @@ compact_items! {
             if key == INTMAP_EMPTY { return self.insert_max(value); } let (i, existed) = self.find_or_prepare_slot(key);
             if existed { return self.vals[i].replace(value); } (self.table.keys[i], self.vals[i], self.table.len) = (key, Some(value), self.table.len + 1); None }
         #[doc = "Returns a mutable reference to the entry for `key`, inserting `f()` if absent."] #[inline] pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: u64, f: F) -> &mut V {
-            if key == INTMAP_EMPTY {
-                let len = &mut self.table.len;
-                return self.max_val.get_or_insert_with(|| { *len += 1; Box::new(f()) });
-            }
-            let (i, existed) = self.find_or_prepare_slot(key);
-            if !existed { self.table.keys[i] = key; self.table.len += 1; return self.vals[i].insert(f()); }
-            self.vals[i].get_or_insert_with(f) }
+            if key == INTMAP_EMPTY { let len = &mut self.table.len; return self.max_val.get_or_insert_with(|| { *len += 1; Box::new(f()) }); }
+            let (i, existed) = self.find_or_prepare_slot(key); if !existed { (self.table.keys[i], self.table.len) = (key, self.table.len + 1); return self.vals[i].insert(f()); } self.vals[i].get_or_insert_with(f) }
         #[doc = "Removes `key` using backward-shift deletion (zero tombstones), returning its value if present."] #[inline] pub fn remove(&mut self, key: u64) -> Option<V> {
             if key == INTMAP_EMPTY { return self.remove_max(); } let i = self.table.find(key)?; let (removed, vals) = (self.vals[i].take(), &mut self.vals);
             self.table.delete_at(i, |dst, src| vals[dst] = vals[src].take()); removed }
         #[doc = "Visits every `(key, &mut value)` entry in arbitrary order."] #[inline] pub fn for_each_mut(&mut self, mut f: impl FnMut(u64, &mut V)) { let _ = self.try_for_each_mut::<core::convert::Infallible>(|k, v| { f(k, v); Ok(()) }); }
         #[doc = "Fallibly visits every `(key, &mut value)` entry in arbitrary order."] #[inline] pub fn try_for_each_mut<E>(&mut self, mut f: impl FnMut(u64, &mut V) -> Result<(), E>) -> Result<(), E> {
-            if self.table.len == 0 { return Ok(()); }
-            let has_max = self.max_val.is_some();
+            if self.table.len == 0 { return Ok(()); } let has_max = self.max_val.is_some();
             if let Some(v) = self.max_val.as_deref_mut() { f(INTMAP_EMPTY, v)?; }
-            if self.table.len > usize::from(has_max) {
-                for (&k, v) in self.table.keys.iter().zip(&mut self.vals) { if k != INTMAP_EMPTY && let Some(val) = v.as_mut() { f(k, val)?; } }
-            } Ok(()) } }
+            if self.table.len > usize::from(has_max) { for (&k, v) in self.table.keys.iter().zip(&mut self.vals) { if k != INTMAP_EMPTY && let Some(val) = v.as_mut() { f(k, val)?; } } } Ok(()) } }
     /// Lazily allocated O(1) open-addressed integer set keyed by `u64`.
     #[derive(Clone, Debug, Default)] pub struct IntSet { table: KeyTable, has_max: bool }
     impl IntSet {
@@ -315,34 +286,16 @@ compact_items! {
         #[doc = "Returns the exclusive monotonic watermark below which all IDs are compacted."] #[inline(always)] pub const fn contiguous_below(&self) -> u64 { self.contiguous_below }
         #[doc = "Returns `true` if `id` is present in this set (either below the watermark or explicitly stored)."] #[inline(always)] pub fn contains(&self, id: u64) -> bool { id < self.contiguous_below || self.set.contains(id) }
         #[doc = "Clears all tracked IDs and resets the monotonic watermark while retaining allocated capacity."] #[inline] pub fn clear(&mut self) { self.contiguous_below = 0; self.queue.clear(); self.set.clear(); }
-        #[doc = "Removes an explicitly stored `id` above the watermark in O(1), returning `true` if it was present."] #[inline] pub fn remove(&mut self, id: u64) -> bool {
-            let removed = self.set.remove(id);
-            if removed {
-                if self.set.is_empty() { self.queue.clear(); }
-                else { while self.queue.front().is_some_and(|&f| !self.set.contains(f)) { self.queue.pop_front(); } }
-            }
-            removed }
-        #[doc = "Retains only explicitly stored IDs matching `keep`, keeping the FIFO eviction queue synchronized."] #[inline] pub fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) {
-            self.queue.retain(|&id| if !self.set.contains(id) { false } else if keep(id) { true } else { self.set.remove(id); false }); }
+        #[inline(always)] fn trim_queue(&mut self) { if self.set.is_empty() { self.queue.clear(); } else { while self.queue.front().is_some_and(|&f| !self.set.contains(f)) { self.queue.pop_front(); } } }
+        #[doc = "Removes an explicitly stored `id` above the watermark in O(1), returning `true` if it was present."] #[inline] pub fn remove(&mut self, id: u64) -> bool { let r = self.set.remove(id); if r { self.trim_queue(); } r }
+        #[doc = "Retains only explicitly stored IDs matching `keep`, keeping the FIFO eviction queue synchronized."] #[inline] pub fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) { self.queue.retain(|&id| if !self.set.contains(id) { false } else if keep(id) { true } else { self.set.remove(id); false }); }
         #[doc = "Inserts `id` with O(1) FIFO eviction when `len >= cap`, returning `true` if `id` was newly added."] #[inline] pub fn insert(&mut self, id: u64, cap: usize) -> bool {
-            if cap == 0 || id < self.contiguous_below || !self.set.insert(id) { return false; }
-            self.queue.push_back(id);
-            while self.set.len() > cap {
-                if let Some(old) = self.queue.pop_front() { self.set.remove(old); } else { break; }
-            }
-            if self.queue.len() > cap.max(16).saturating_mul(2) { self.queue.retain(|&x| self.set.contains(x)); }
-            true }
+            if cap == 0 || id < self.contiguous_below || !self.set.insert(id) { return false; } self.queue.push_back(id);
+            while self.set.len() > cap { if let Some(old) = self.queue.pop_front() { self.set.remove(old); } else { break; } }
+            if self.queue.len() > cap.max(16).saturating_mul(2) { self.queue.retain(|&x| self.set.contains(x)); } true }
         #[doc = "Inserts `id` with O(1) sequential `contiguous_below` watermark compaction and bounded FIFO tracking for out-of-order IDs above the watermark."] #[inline] pub fn insert_monotonic(&mut self, id: u64, cap: usize) -> bool {
             if id < self.contiguous_below { return false; }
-            if id == self.contiguous_below && id < u64::MAX {
-                self.contiguous_below += 1;
-                if !self.set.is_empty() {
-                    while self.contiguous_below < u64::MAX && self.set.remove(self.contiguous_below) { self.contiguous_below += 1; }
-                    if self.set.is_empty() { self.queue.clear(); }
-                    else { while self.queue.front().is_some_and(|&f| !self.set.contains(f)) { self.queue.pop_front(); } }
-                }
-                return true;
-            }
+            if id == self.contiguous_below && id < u64::MAX { self.contiguous_below += 1; if !self.set.is_empty() { while self.contiguous_below < u64::MAX && self.set.remove(self.contiguous_below) { self.contiguous_below += 1; } self.trim_queue(); } return true; }
             self.insert(id, cap) } }
     /// Key/link handle representation for zero-overhead intrusive doubly-linked lists (`u32` uses `u32::MAX` sentinel; `u64` uses `Option<u64>`).
     pub trait IntrusiveKey: Copy + Eq { #[doc = "Stored link handle type."] type Link: Copy + Eq + core::fmt::Debug; #[doc = "Empty link sentinel."] const NONE: Self::Link; #[doc = "Wraps a key into a non-empty link handle."] fn to_link(self) -> Self::Link; #[doc = "Unwraps a link handle, returning `None` if empty."] fn from_link(link: Self::Link) -> Option<Self>; }
