@@ -445,7 +445,7 @@ fn parse_frame_slow_raw<'a>(raw: RawHeader, rest: &'a [u8], max_frame_size: u32,
             ensure!(id != 0 && ((id & 1) == 0) == push, H2Error::InvalidStreamId);
             Frame::PriorityUpdate { push, prioritized_element_id: id, priority_field_value: &payload[4..] }
         }
-        FrameType::Unknown(_) => Frame::Unknown { header: FrameHeader { length, frame_type: FrameType::from_u8(ty), flags, stream_id: sid }, payload },
+        FrameType::Unknown(t) => Frame::Unknown { header: FrameHeader { length, frame_type: FrameType::Unknown(t), flags, stream_id: sid }, payload },
     };
     Ok((frame, end))
 }

@@ -26,8 +26,9 @@ H2_PAYLOAD_ORDER = [
 H3_PAYLOAD_ORDER = [
     "marb-h3-qpack-req-secure", "qpack_req_secure_raw", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn",
     "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate",
+    "qpack_varied_decode_lit", "qpack_varied_decode_dyn", "qpack_varied_encode_lit", "qpack_varied_encode_dyn",
     "marb-h3-frame-data-large", "h3_frame_header_decode",
-    "quic_varint_decode", "quic_initial_header_decode", "quic_short_header_decode", "e2e_h3_conn", "h3_stress_multistream",
+    "quic_varint_decode", "quic_initial_header_decode", "quic_short_header_decode", "e2e_h3_conn", "e2e_h3_conn_varied", "h3_stress_multistream",
 ]
 
 HEAD_PARSER_ORDER = [

@@ -135,8 +135,6 @@ static size_t decode_h3_frames_once(void *vctx) {
 }
 
 typedef struct {
-    h2o_qpack_encoder_t *enc;
-    h2o_mem_pool_t pool;
     h2o_iovec_t method;
     const h2o_url_scheme_t *scheme;
     h2o_iovec_t authority;
@@ -145,8 +143,14 @@ typedef struct {
     h2o_iovec_t raw_names[32];
     h2o_header_t headers[32];
     size_t num_headers;
-    int use_dyn;
     int valid;
+} H2oQpackEncItem;
+
+typedef struct {
+    h2o_qpack_encoder_t *enc;
+    h2o_mem_pool_t pool;
+    H2oQpackEncItem item;
+    int use_dyn;
 } H2oQpackEncCtx;
 
 static int init_qpack_enc_ctx(void *vctx) {
@@ -164,51 +168,54 @@ static int ensure_h2o_qpack_enc(H2oQpackEncCtx *ctx) {
     return ctx->enc ? 0 : 1;
 }
 
-static void bind_qpack_enc_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
-    H2oQpackEncCtx *ctx = (H2oQpackEncCtx *)vctx;
+static void parse_qpack_enc_item(const unsigned char *buf, size_t len, size_t expected_count, H2oQpackEncItem *item) {
     BenchKvHeader kvs[32];
     size_t n = bench_parse_kv_headers(buf, len, kvs, 32);
-    ctx->valid = 0;
-    ctx->method = h2o_iovec_init(NULL, 0);
-    ctx->scheme = &H2O_URL_SCHEME_HTTPS;
-    ctx->authority = h2o_iovec_init(NULL, 0);
-    ctx->path = h2o_iovec_init(NULL, 0);
-    ctx->protocol = h2o_iovec_init(NULL, 0);
-    ctx->num_headers = 0;
+    item->valid = 0;
+    item->method = h2o_iovec_init(NULL, 0);
+    item->scheme = &H2O_URL_SCHEME_HTTPS;
+    item->authority = h2o_iovec_init(NULL, 0);
+    item->path = h2o_iovec_init(NULL, 0);
+    item->protocol = h2o_iovec_init(NULL, 0);
+    item->num_headers = 0;
     if (n == 0 || (expected_count != 0 && n != expected_count)) {
         return;
     }
     for (size_t i = 0; i < n; i++) {
         if (kvs[i].name_len == 7 && memcmp(kvs[i].name, ":method", 7) == 0) {
-            ctx->method = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
+            item->method = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
         } else if (kvs[i].name_len == 7 && memcmp(kvs[i].name, ":scheme", 7) == 0) {
-            ctx->scheme = (kvs[i].value_len == 4 && memcmp(kvs[i].value, "http", 4) == 0) ? &H2O_URL_SCHEME_HTTP : &H2O_URL_SCHEME_HTTPS;
+            item->scheme = (kvs[i].value_len == 4 && memcmp(kvs[i].value, "http", 4) == 0) ? &H2O_URL_SCHEME_HTTP : &H2O_URL_SCHEME_HTTPS;
         } else if (kvs[i].name_len == 10 && memcmp(kvs[i].name, ":authority", 10) == 0) {
-            ctx->authority = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
+            item->authority = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
         } else if (kvs[i].name_len == 5 && memcmp(kvs[i].name, ":path", 5) == 0) {
-            ctx->path = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
+            item->path = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
         } else if (kvs[i].name_len == 9 && memcmp(kvs[i].name, ":protocol", 9) == 0) {
-            ctx->protocol = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
-        } else if (ctx->num_headers < 32) {
-            size_t idx = ctx->num_headers++;
+            item->protocol = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
+        } else if (item->num_headers < 32) {
+            size_t idx = item->num_headers++;
             const h2o_token_t *tok = h2o_lookup_token(kvs[i].name, kvs[i].name_len);
             if (tok) {
-                ctx->headers[idx].name = (h2o_iovec_t *)&tok->buf;
+                item->headers[idx].name = (h2o_iovec_t *)&tok->buf;
             } else {
-                ctx->raw_names[idx] = h2o_iovec_init(kvs[i].name, kvs[i].name_len);
-                ctx->headers[idx].name = &ctx->raw_names[idx];
+                item->raw_names[idx] = h2o_iovec_init(kvs[i].name, kvs[i].name_len);
+                item->headers[idx].name = &item->raw_names[idx];
             }
-            ctx->headers[idx].value = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
-            ctx->headers[idx].orig_name = NULL;
-            ctx->headers[idx].flags = (h2o_header_flags_t){0};
+            item->headers[idx].value = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
+            item->headers[idx].orig_name = NULL;
+            item->headers[idx].flags = (h2o_header_flags_t){0};
         }
     }
-    ctx->valid = (ctx->method.base != NULL && ctx->path.base != NULL);
+    item->valid = (item->method.base != NULL && item->path.base != NULL);
 }
 
-static size_t encode_qpack_once(void *vctx) {
+static void bind_qpack_enc_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
     H2oQpackEncCtx *ctx = (H2oQpackEncCtx *)vctx;
-    if (!ctx->valid || ensure_h2o_qpack_enc(ctx) != 0) {
+    parse_qpack_enc_item(buf, len, expected_count, &ctx->item);
+}
+
+static size_t encode_qpack_item_once(H2oQpackEncCtx *ctx, const H2oQpackEncItem *item) {
+    if (!item->valid || ensure_h2o_qpack_enc(ctx) != 0) {
         return 0;
     }
     h2o_mem_clear_pool(&ctx->pool);
@@ -218,8 +225,8 @@ static size_t encode_qpack_once(void *vctx) {
     memset(&stats, 0, sizeof(stats));
     h2o_iovec_t out = h2o_qpack_flatten_request(
         ctx->enc, &ctx->pool, 0, ctx->use_dyn ? &enc_buf : NULL,
-        ctx->method, ctx->scheme, ctx->authority, ctx->path, ctx->protocol,
-        ctx->headers, ctx->num_headers, datagram_flow_id, &stats
+        item->method, item->scheme, item->authority, item->path, item->protocol,
+        item->headers, item->num_headers, datagram_flow_id, &stats
     );
     if (out.len == 0) {
         return 0;
@@ -231,6 +238,11 @@ static size_t encode_qpack_once(void *vctx) {
         (void)h2o_qpack_encoder_handle_input(ctx->enc, &p, section_ack + sizeof(section_ack), &err_desc);
     }
     return out.len;
+}
+
+static size_t encode_qpack_once(void *vctx) {
+    H2oQpackEncCtx *ctx = (H2oQpackEncCtx *)vctx;
+    return encode_qpack_item_once(ctx, &ctx->item);
 }
 
 static int warm_qpack_enc_ctx(void *vctx, const unsigned char *buf, size_t len) {
@@ -250,6 +262,20 @@ static void cleanup_qpack_enc_ctx(void *vctx) {
         ctx->enc = NULL;
     }
     h2o_mem_clear_pool(&ctx->pool);
+}
+
+typedef struct {
+    H2oQpackEncCtx inner;
+    H2oQpackEncItem items[BENCH_MAX_VARIED];
+    size_t count;
+    size_t idx;
+} H2oQpackVariedEncCtx;
+
+static size_t encode_qpack_varied_once(void *vctx) {
+    H2oQpackVariedEncCtx *v = (H2oQpackVariedEncCtx *)vctx;
+    size_t i = v->idx;
+    v->idx = (i + 1) % v->count;
+    return encode_qpack_item_once(&v->inner, &v->items[i]);
 }
 
 int main(int argc, char **argv) {
@@ -295,6 +321,38 @@ int main(int argc, char **argv) {
         H2oH3FrameCtx hctx;
         memset(&hctx, 0, sizeof(hctx));
         rc = bench_run_named_payload_loaded(payloads, count, "h3-frame", "h3_frame_header_decode", "h3", "h2o-h3", NULL, bind_h3_frame_payload, decode_h3_frame_header_once, NULL, &hctx);
+    }
+    for (size_t i = 0; rc == 0 && i < count; i++) {
+        const BenchPayload *p = &payloads[i];
+        if (strcmp(p->kind, "h3-encode-varied") == 0) {
+            H2oQpackVariedEncCtx vctx;
+            memset(&vctx, 0, sizeof(vctx));
+            BenchVariedBatch batch;
+            if (bench_unpack_varied(p->buf, p->wire_bytes, &batch) != 0 || init_qpack_enc_ctx(&vctx.inner) != 0) { rc = 1; break; }
+            if (p->init_buf && p->init_bytes > 0 && warm_qpack_enc_ctx(&vctx.inner, p->init_buf, p->init_bytes) != 0) {
+                fprintf(stderr, "WARM FAIL [h2o-h3] on %s\n", p->name); cleanup_qpack_enc_ctx(&vctx.inner); rc = 1; break;
+            }
+            vctx.count = batch.count;
+            for (size_t k = 0; k < batch.count; k++) {
+                parse_qpack_enc_item(batch.items[k].buf, batch.items[k].len, p->expected_count, &vctx.items[k]);
+                if (encode_qpack_varied_once(&vctx) == 0) {
+                    fprintf(stderr, "PARITY FAIL [h2o-h3] on %s[%zu]\n", p->name, k); cleanup_qpack_enc_ctx(&vctx.inner); rc = 1; break;
+                }
+            }
+            if (rc == 0) {
+                vctx.idx = 0;
+                bench_run_timing_varied("h3", p->name, "h2o-h3", batch.items[0].len, encode_qpack_varied_once, &vctx);
+                cleanup_qpack_enc_ctx(&vctx.inner);
+            }
+        } else if (strcmp(p->kind, "h3-varied") == 0) {
+            BenchVariedBatch batch;
+            size_t wb = bench_unpack_varied(p->buf, p->wire_bytes, &batch) == 0 ? batch.items[0].len : p->wire_bytes;
+            bench_emit_skipped("h3", p->name, "h2o-h3", wb, "validated_request_only");
+        } else if (strcmp(p->kind, "h3-conn-varied") == 0) {
+            BenchVariedBatch batch;
+            size_t wb = bench_unpack_varied(p->buf, p->wire_bytes, &batch) == 0 ? batch.items[0].len : p->wire_bytes;
+            bench_emit_skipped("h3", p->name, "h2o-h3", wb, "no_standalone_h3_conn");
+        }
     }
     bench_free_payloads(payloads, count);
     return rc;

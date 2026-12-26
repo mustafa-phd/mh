@@ -22,22 +22,22 @@ compact_items! {
     #[inline(always)] const fn is_attr_char(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') }
     #[inline(always)] const fn is_lang_char(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'-' }
     #[inline(always)] const fn is_encode_ctl(b: u8) -> bool { b < 0x20 || b == 0x7f }
-    fn validate_ext_val<const REJECT_TAB: bool>(val: &[u8]) -> Result<(), DispositionError> {
+    fn scan_ext_val<const REJECT_TAB: bool, const STOP_DELIM: bool>(raw: &[u8], i: &mut usize) -> Result<(), DispositionError> {
         let ctl = if REJECT_TAB { is_encode_ctl } else { is_ctl_byte };
-        let mut j = 0usize;
-        while j < val.len() {
-            while j + 8 <= val.len() { let m = swar_bad_alnum8(read_le_u64(val, j)); if m != 0 { j += (m.trailing_zeros() >> 3) as usize; break; } j += 8; }
-            if j == val.len() { break; }
-            let b = val[j];
+        while *i < raw.len() {
+            while *i + 8 <= raw.len() { let m = swar_bad_alnum8(read_le_u64(raw, *i)); if m != 0 { *i += (m.trailing_zeros() >> 3) as usize; break; } *i += 8; }
+            if *i == raw.len() { break; }
+            let b = raw[*i];
+            if STOP_DELIM && matches!(b, b';' | b' ' | b'\t') { break; }
             if b == b'%' {
-                ensure!(j + 2 < val.len(), DispositionError::InvalidPercentEncoding);
-                let (h0, h1) = (val[j + 1], val[j + 2]);
+                let Some(&[h0, h1]) = raw.get(*i + 1..*i + 3) else { return Err(DispositionError::InvalidPercentEncoding); };
+                bail_if!(STOP_DELIM && (matches!(h0, b';' | b' ' | b'\t') || matches!(h1, b';' | b' ' | b'\t')), DispositionError::InvalidPercentEncoding);
                 bail_if!(ctl(h0) || ctl(h1), DispositionError::ControlChar);
                 let (hi, lo) = (HEX_LUT[h0 as usize], HEX_LUT[h1 as usize]);
                 ensure!(hi != 0xFF && lo != 0xFF, DispositionError::InvalidPercentEncoding);
                 bail_if!(ctl((hi << 4) | lo), DispositionError::ControlChar);
-                j += 3;
-            } else { bail_if!(ctl(b), DispositionError::ControlChar); ensure!(is_attr_char(b), DispositionError::InvalidExtValue); j += 1; }
+                *i += 3;
+            } else { bail_if!(ctl(b), DispositionError::ControlChar); ensure!(is_attr_char(b), DispositionError::InvalidExtValue); *i += 1; }
         }
         Ok(()) }
     fn validate_ext_parts(charset: &[u8], lang: &[u8], val: &[u8]) -> Result<(), DispositionError> {
@@ -47,50 +47,23 @@ compact_items! {
         let mut lang_ok = lang.is_empty() || (lang[0] != b'-' && lang[lang.len() - 1] != b'-');
         for &b in lang { bail_if!(is_encode_ctl(b), DispositionError::ControlChar); lang_ok &= is_lang_char(b); }
         ensure!(lang_ok, DispositionError::InvalidExtValue);
-        validate_ext_val::<true>(val) }
-    fn parse_ext_value(raw: &[u8]) -> Result<ExtValue<'_>, DispositionError> {
-        let (mut i, mut charset_ok) = (0usize, true);
-        while i < raw.len() && raw[i] != b'\'' { let b = raw[i]; bail_if!(is_ctl_byte(b), DispositionError::ControlChar); charset_ok &= TE_TOKEN_CHARS[b as usize]; i += 1; }
-        ensure!(i < raw.len(), DispositionError::InvalidExtValue);
-        let charset = &raw[..i];
-        let (lang_start, mut lang_ok) = (i + 1, true); i = lang_start;
-        while i < raw.len() && raw[i] != b'\'' { let b = raw[i]; bail_if!(is_ctl_byte(b), DispositionError::ControlChar); lang_ok &= is_lang_char(b); i += 1; }
-        ensure!(i < raw.len(), DispositionError::InvalidExtValue);
-        ensure!(!charset.is_empty() && charset_ok, DispositionError::InvalidCharset);
-        let (lang, val) = (&raw[lang_start..i], &raw[i + 1..]);
-        ensure!(lang.is_empty() || (lang_ok && lang[0] != b'-' && lang[lang.len() - 1] != b'-'), DispositionError::InvalidExtValue);
-        validate_ext_val::<false>(val)?;
-        Ok(ExtValue { charset, language: (!lang.is_empty()).then_some(lang), value: val }) }
-    fn parse_ext_value_inline<'a, const REJECT_TAB: bool>(raw: &'a [u8], i: &mut usize) -> Result<(&'a [u8], ExtValue<'a>), DispositionError> {
+        scan_ext_val::<true, false>(val, &mut 0) }
+    fn parse_ext_value_impl<'a, const REJECT_TAB: bool, const STOP_DELIM: bool>(raw: &'a [u8], i: &mut usize) -> Result<(&'a [u8], ExtValue<'a>), DispositionError> {
         let ctl = if REJECT_TAB { is_encode_ctl } else { is_ctl_byte };
         let (v0, mut charset_ok) = (*i, true);
-        while *i < raw.len() { let b = raw[*i]; if b == b'\'' || b == b';' || matches!(b, b' ' | b'\t') { break; } bail_if!(ctl(b), DispositionError::ControlChar); charset_ok &= TE_TOKEN_CHARS[b as usize]; *i += 1; }
+        while *i < raw.len() { let b = raw[*i]; if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) { break; } bail_if!(ctl(b), DispositionError::ControlChar); charset_ok &= TE_TOKEN_CHARS[b as usize]; *i += 1; }
         ensure!(*i < raw.len() && raw[*i] == b'\'', DispositionError::InvalidExtValue);
         let charset = &raw[v0..*i]; *i += 1;
         let (lang_start, mut lang_ok) = (*i, true);
-        while *i < raw.len() { let b = raw[*i]; if b == b'\'' || b == b';' || matches!(b, b' ' | b'\t') { break; } bail_if!(ctl(b), DispositionError::ControlChar); lang_ok &= is_lang_char(b); *i += 1; }
+        while *i < raw.len() { let b = raw[*i]; if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) { break; } bail_if!(ctl(b), DispositionError::ControlChar); lang_ok &= is_lang_char(b); *i += 1; }
         ensure!(*i < raw.len() && raw[*i] == b'\'', DispositionError::InvalidExtValue);
         ensure!(!charset.is_empty() && charset_ok, DispositionError::InvalidCharset);
         let lang = &raw[lang_start..*i];
         ensure!(lang.is_empty() || (lang_ok && lang[0] != b'-' && lang[lang.len() - 1] != b'-'), DispositionError::InvalidExtValue);
         *i += 1; let val_start = *i;
-        while *i < raw.len() {
-            while *i + 8 <= raw.len() { let m = swar_bad_alnum8(read_le_u64(raw, *i)); if m != 0 { *i += (m.trailing_zeros() >> 3) as usize; break; } *i += 8; }
-            if *i == raw.len() { break; }
-            let b = raw[*i];
-            if b == b';' || matches!(b, b' ' | b'\t') { break; }
-            if b == b'%' {
-                let Some(&[h0, h1]) = raw.get(*i + 1..*i + 3) else { return Err(DispositionError::InvalidPercentEncoding); };
-                bail_if!(matches!(h0, b';' | b' ' | b'\t') || matches!(h1, b';' | b' ' | b'\t'), DispositionError::InvalidPercentEncoding);
-                bail_if!(ctl(h0) || ctl(h1), DispositionError::ControlChar);
-                let (hi, lo) = (HEX_LUT[h0 as usize], HEX_LUT[h1 as usize]);
-                ensure!(hi != 0xFF && lo != 0xFF, DispositionError::InvalidPercentEncoding);
-                bail_if!(ctl((hi << 4) | lo), DispositionError::ControlChar);
-                *i += 3;
-            } else { bail_if!(ctl(b), DispositionError::ControlChar); ensure!(is_attr_char(b), DispositionError::InvalidExtValue); *i += 1; }
-        }
+        scan_ext_val::<REJECT_TAB, STOP_DELIM>(raw, i)?;
         Ok((&raw[v0..*i], ExtValue { charset, language: (!lang.is_empty()).then_some(lang), value: &raw[val_start..*i] })) }
-    #[doc = "Parses and validates an RFC 8187 extended parameter value (`charset'lang'value`)."] #[doc(hidden)] #[inline] pub fn _parse_ext_value(raw: &[u8]) -> Result<ExtValue<'_>, DispositionError> { parse_ext_value(raw) }
+    #[doc = "Parses and validates an RFC 8187 extended parameter value (`charset'lang'value`)."] #[doc(hidden)] #[inline] pub fn _parse_ext_value(raw: &[u8]) -> Result<ExtValue<'_>, DispositionError> { parse_ext_value_impl::<false, false>(raw, &mut 0).map(|(_, ev)| ev) }
     impl<'a> ExtValue<'a> {
         #[doc = "Percent-decodes this RFC 8187 value into `out`, validating UTF-8 when `charset` is `UTF-8`."]
         pub fn decode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
@@ -141,7 +114,7 @@ compact_items! {
             if is_ext && raw[i] != b'"' {
                 bail_if!(raw[i] == b';', DispositionError::InvalidParameter);
                 ensure!(filename_ext.is_none(), DispositionError::DuplicateParameter);
-                filename_ext = Some(parse_ext_value_inline::<REJECT_TAB>(raw, &mut i)?);
+                filename_ext = Some(parse_ext_value_impl::<REJECT_TAB, true>(raw, &mut i)?);
                 continue;
             }
             let (is_fn, is_name) = if is_ext { (false, false) } else { (pname.eq_ignore_ascii_case(b"filename"), pname.eq_ignore_ascii_case(b"name")) };

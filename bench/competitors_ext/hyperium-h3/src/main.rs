@@ -41,9 +41,20 @@ fn main() {
         if matches!(p.kind.as_str(), "h3" | "h3-encode") && p.init.is_some() { timing::print_tsv_skipped("h3", &p.name, "hyperium-h3", p.wire_bytes, "stateless_only"); continue; }
         match (p.kind.as_str(), p.name.as_str()) {
             ("h3", _) => timing::run_ext_row("h3", &p.name, "hyperium-h3", p.wire_bytes, || decode_qpack_stateless(black_box(&p.raw), p.expected_count)),
+            ("h3-varied", _) => {
+                let items = timing::unpack_varied_payloads(&p.raw); let wb = items.first().map_or(p.wire_bytes, |b| b.len());
+                if p.init.is_some() { timing::print_tsv_skipped("h3", &p.name, "hyperium-h3", wb, "stateless_only"); }
+                else { timing::run_ext_varied_row("h3", &p.name, "hyperium-h3", wb, &items, |b| decode_qpack_stateless(black_box(b), p.expected_count)); }
+            }
             ("h3-validate", _) => timing::print_tsv_skipped("h3", &p.name, "hyperium-h3", p.wire_bytes, "no_standalone_h3_validator"),
             ("h3-conn", _) => timing::print_tsv_skipped("h3", &p.name, "hyperium-h3", p.wire_bytes, "no_standalone_h3_conn"),
+            ("h3-conn-varied", _) => { let items = timing::unpack_varied_payloads(&p.raw); timing::print_tsv_skipped("h3", &p.name, "hyperium-h3", items.first().map_or(p.wire_bytes, |b| b.len()), "no_standalone_h3_conn"); }
             ("h3-encode", _) => { let (hs, mut out): (Vec<_>, _) = (timing::parse_kv_headers(&p.raw).into_iter().map(|(k, v)| qpack::HeaderField::new(k, v)).collect(), Vec::with_capacity(4096)); timing::run_ext_row("h3", &p.name, "hyperium-h3", p.wire_bytes, || encode_qpack_stateless(black_box(&hs), &mut out)); }
+            ("h3-encode-varied", _) => {
+                let items = timing::unpack_varied_payloads(&p.raw); let wb = items.first().map_or(p.wire_bytes, |b| b.len());
+                if p.init.is_some() { timing::print_tsv_skipped("h3", &p.name, "hyperium-h3", wb, "stateless_only"); }
+                else { let (batches, mut out): (Vec<Vec<_>>, _) = (items.iter().map(|b| timing::parse_kv_headers(b).into_iter().map(|(k, v)| qpack::HeaderField::new(k, v)).collect()).collect(), Vec::with_capacity(4096)); timing::run_ext_varied_row("h3", &p.name, "hyperium-h3", wb, &batches, |hs| encode_qpack_stateless(black_box(hs), &mut out)); }
+            }
             ("h3-frame", "marb-h3-frame-data-large") => { let b = Bytes::copy_from_slice(&p.raw); timing::run_ext_row("h3", &p.name, "hyperium-h3", p.wire_bytes, || decode_h3_frames_once(black_box(&b), p.expected_count)); }
             ("h3-frame", "h3_frame_header_decode") => timing::run_ext_row("h3", &p.name, "hyperium-h3", p.wire_bytes, || decode_h3_frame_header_once(black_box(&p.raw))),
             ("quic", "quic_varint_decode") => timing::run_ext_row("h3", &p.name, "hyperium-h3", p.wire_bytes, || decode_quic_varint_once(black_box(&p.raw), p.expected_count)),

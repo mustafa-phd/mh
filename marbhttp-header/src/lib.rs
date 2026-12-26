@@ -93,13 +93,19 @@ def_items! {
             i = skip_ows(b, i); if i < b.len() { ensure!(b[i] == b',', err); i += 1; }
         }
         Ok((b, count, saw_star)) }
-    #[inline] pub(crate) fn format_token_list_into(iter: TokenListIter<'_>, dst: &mut [u8]) -> Option<usize> {
+    #[inline] pub(crate) fn format_token_list_into<'a>(iter: impl IntoIterator<Item = &'a [u8]>, dst: &mut [u8]) -> Option<usize> {
         let mut pos = 0usize;
         for tok in iter {
             if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; }
             dst.get_mut(pos..pos + tok.len())?.copy_from_slice(tok); pos += tok.len();
         }
         Some(pos) }
+    macro_rules! def_token_list_iter { ($doc:literal, $name:ident) => {
+        #[doc = $doc] #[derive(Clone, Debug)] pub struct $name<'a>(crate::TokenListIter<'a>);
+        impl<'a> Iterator for $name<'a> { type Item = &'a [u8]; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.next() } }
+        impl core::iter::FusedIterator for $name<'_> {}
+    }; }
+    pub(crate) use def_token_list_iter;
     #[inline] pub(crate) fn display_token_list(iter: TokenListIter<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (idx, tok) in iter.enumerate() {
             if idx > 0 { f.write_str(", ")?; }
@@ -108,11 +114,7 @@ def_items! {
         }
         Ok(()) }
     #[doc = "Parsed zero-allocation RFC 9110 §10.2.1 `Allow` header value (comma-separated HTTP method tokens)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct Allow<'a> { raw: &'a [u8] }
-    #[doc = "Zero-allocation iterator over validated HTTP method tokens in an [`Allow`] header value."] #[derive(Clone, Debug)] pub struct AllowIter<'a>(TokenListIter<'a>);
-    impl<'a> Iterator for AllowIter<'a> {
-        type Item = &'a [u8];
-        #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.next() } }
-    impl core::iter::FusedIterator for AllowIter<'_> {}
+    def_token_list_iter!("Zero-allocation iterator over validated HTTP method tokens in an [`Allow`] header value.", AllowIter);
     impl<'a> Allow<'a> {
         #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty value is permitted and denotes no allowed methods)."] #[inline] pub fn parse(input: &'a [u8]) -> result::Result<Self, Error> { parse_allow(input) }
         #[doc = "Returns a zero-allocation iterator over listed method token slices."] #[inline(always)] pub const fn iter(&self) -> AllowIter<'a> { AllowIter(TokenListIter::new(self.raw)) }
@@ -123,14 +125,7 @@ def_items! {
     }
     impl fmt::Display for Allow<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { display_token_list(TokenListIter::new(self.raw), f) } }
     #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty or comma-separated `token` list)."] #[inline] pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> { Ok(Allow { raw: validate_token_list(input, Error::Token)?.0 }) }
-    #[doc = "Formats a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `dst` without allocation."] #[inline] pub fn format_allow_into(methods: &[Method], dst: &mut [u8]) -> Option<usize> {
-        let mut pos = 0usize;
-        for &m in methods {
-            let b = m.as_bytes();
-            if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; }
-            dst.get_mut(pos..pos + b.len())?.copy_from_slice(b); pos += b.len();
-        }
-        Some(pos) }
+    #[doc = "Formats a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `dst` without allocation."] #[inline] pub fn format_allow_into(methods: &[Method], dst: &mut [u8]) -> Option<usize> { format_token_list_into(methods.iter().map(|m| m.as_bytes()), dst) }
     #[doc = "Validated RFC 9110 HTTP status code (`100..=599`)."] #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct StatusCode(u16);
     macro_rules! def_status_consts {
         ($($c:ident = $v:literal => $doc:literal),* $(,)?) => {
@@ -598,11 +593,7 @@ pub mod cond {
         Ok(PreconditionResult::Proceed) }
     #[doc = "Parsed zero-allocation RFC 9110 §12.5.5 `Vary` header value."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum Vary<'a> { #[doc = "Wildcard `*`: response varies on unenumerated factors."] Any, #[doc = "Validated comma-separated list of HTTP header field-names."] Fields(&'a [u8]) }
-    #[doc = "Zero-allocation iterator over header field-names in a [`Vary`] header value."] #[derive(Clone, Debug)] pub struct VaryIter<'a>(crate::TokenListIter<'a>);
-    impl<'a> Iterator for VaryIter<'a> {
-        type Item = &'a [u8];
-        #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.next() } }
-    impl core::iter::FusedIterator for VaryIter<'_> {}
+    crate::def_token_list_iter!("Zero-allocation iterator over header field-names in a [`Vary`] header value.", VaryIter);
     impl<'a> Vary<'a> {
         #[doc = "Parses an RFC 9110 §12.5.5 `Vary` header value."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CondError> { parse_vary(input) }
         #[doc = "Returns `true` if `Vary` contains `*`."] #[inline(always)] pub const fn is_any(&self) -> bool { matches!(*self, Self::Any) }

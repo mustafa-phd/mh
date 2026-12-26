@@ -88,35 +88,13 @@ compact_items! {
     impl<R: Read, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
         fn refill(&mut self) -> io::Result<bool> {
             let cap = self.spill_cap();
-            match self.buf.refill(&mut self.inner, cap)? {
-                Refill::Read => Ok(true),
-                Refill::Eof => Ok(false),
-                Refill::Exhausted => Err(io::Error::new(ErrorKind::InvalidData, "body framing buffer exhausted")),
-            }
+            match self.buf.refill(&mut self.inner, cap)? { Refill::Read => Ok(true), Refill::Eof => Ok(false), Refill::Exhausted => Err(io::Error::new(ErrorKind::InvalidData, "body framing buffer exhausted")) }
         }
-        fn fill_window(&mut self) -> io::Result<bool> {
-            if self.decoder.is_done() { return Ok(false); }
-            if self.decoder.is_chunked_kind() {
-                loop {
-                    let (base_ptr, slice) = self.buf.base_and_slice();
-                    if !slice.is_empty() {
-                        let trailers = &mut self.trailers;
-                        match self.decoder.step_chunked_with_trailers(slice, |t| trailers.push((t.name.to_vec(), t.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
-                            Step::Data { data, consumed } => { let off = data.as_ptr() as usize - base_ptr; (self.data_pos, self.data_end) = (off, off + data.len()); self.advance(consumed); return Ok(true); }
-                            Step::End { consumed, .. } => { self.advance(consumed); return Ok(false); }
-                            Step::Incomplete { consumed } => { self.advance(consumed); if self.buffered().is_empty() { continue; } }
-                        }
-                    }
-                    if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(false); }
-                }
-            }
-            self.fill_window_non_chunked()
-        }
-        #[inline(never)] fn fill_window_non_chunked(&mut self) -> io::Result<bool> {
+        #[inline(always)] fn fill_window_with(&mut self, mut step_fn: impl for<'a> FnMut(&mut BodyDecoder<P>, &'a [u8], &mut std::vec::Vec<OwnedTrailer>) -> Result<Step<'a>, P::Error>) -> io::Result<bool> {
             loop {
                 let (base_ptr, slice) = self.buf.base_and_slice();
                 if !slice.is_empty() {
-                    match self.decoder.step_non_chunked(slice).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
+                    match step_fn(&mut self.decoder, slice, &mut self.trailers).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
                         Step::Data { data, consumed } => { let off = data.as_ptr() as usize - base_ptr; (self.data_pos, self.data_end) = (off, off + data.len()); self.advance(consumed); return Ok(true); }
                         Step::End { consumed, .. } => { self.advance(consumed); return Ok(false); }
                         Step::Incomplete { consumed } => { self.advance(consumed); if self.buffered().is_empty() { continue; } }
@@ -125,6 +103,12 @@ compact_items! {
                 if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(false); }
             }
         }
+        fn fill_window(&mut self) -> io::Result<bool> {
+            if self.decoder.is_done() { return Ok(false); }
+            if self.decoder.is_chunked_kind() { return self.fill_window_with(|d, s, t| d.step_chunked_with_trailers(s, |tr| t.push((tr.name.to_vec(), tr.value.to_vec())))); }
+            self.fill_window_non_chunked()
+        }
+        #[inline(never)] fn fill_window_non_chunked(&mut self) -> io::Result<bool> { self.fill_window_with(|d, s, _| d.step_non_chunked(s)) }
         #[doc = "Drains unread body bytes within `max_wire_bytes` for HTTP/1.1 keep-alive reuse, returning `Ok(true)` if the body finished cleanly (preserving pipelined bytes in [`Self::buffered`]) or `Ok(false)` on close-delimited, errored, or over-budget bodies."]
         pub fn drain(&mut self, max_wire_bytes: usize) -> io::Result<bool> {
             self.clear_window(); if self.decoder.is_done() { return Ok(true); } else if self.decoder.is_errored() || self.decoder.needs_eof() { return Ok(false); }
@@ -132,7 +116,18 @@ compact_items! {
                 let slice = self.buf.buffered();
                 if !slice.is_empty() { match self.decoder.drain(slice, rem).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? { DrainStep::Done { consumed } => { self.advance(consumed); return Ok(true); } DrainStep::LimitExceeded { consumed } => { self.advance(consumed); return Ok(false); } DrainStep::Incomplete { consumed } => { self.advance(consumed); rem -= consumed; if rem == 0 { return Ok(false); } } } }
                 if rem == 0 { return Ok(false); }
-                if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(self.decoder.is_done()); } } } }
+                if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(self.decoder.is_done()); } } }
+        #[doc = "Collects all remaining payload bytes and validated trailers into a [`CollectedBody`], enforcing a hard `max_bytes` limit while preserving pipelined bytes in [`Self::buffered`]."]
+        pub fn collect_bounded(&mut self, max_bytes: u64) -> Result<CollectedBody, LimitedError<io::Error>> {
+            let (mut out, mut remaining) = (CollectedBody { body: std::vec::Vec::with_capacity((self.size_hint().lower as usize).min(max_bytes.min(64 * 1024) as usize)), trailers: std::vec::Vec::new() }, max_bytes);
+            loop {
+                let chunk = self.fill_buf().map_err(LimitedError::Inner)?; if chunk.is_empty() { break; }
+                let n = chunk.len(); if (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+                out.body.extend_from_slice(chunk); remaining -= n as u64; self.consume(n);
+            }
+            if !self.trailers.is_empty() { out.trailers = self.take_trailers(); } Ok(out)
+        }
+    }
     impl<R: Read, P: BodyPolicy, const BUF: usize> Read for BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
         fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
             if out.is_empty() { return Ok(0); }
@@ -145,48 +140,16 @@ compact_items! {
     impl<R: Read, P: BodyPolicy, const BUF: usize> BufRead for BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
         fn fill_buf(&mut self) -> io::Result<&[u8]> { if self.data_pos == self.data_end && !self.fill_window()? { return Ok(&[]); } Ok(self.data_window()) }
         #[inline] fn consume(&mut self, amt: usize) { self.data_pos = self.data_pos.saturating_add(amt).min(self.data_end); if self.data_pos == self.data_end { self.clear_window(); } } }
-    impl<R: Read, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
-        #[doc = "Collects all remaining payload bytes and validated trailers into a [`CollectedBody`], enforcing a hard `max_bytes` limit while preserving pipelined bytes in [`Self::buffered`]."]
-        pub fn collect_bounded(&mut self, max_bytes: u64) -> Result<CollectedBody, LimitedError<io::Error>> {
-            let cap = (self.size_hint().lower as usize).min(max_bytes.min(64 * 1024) as usize);
-            let mut out = CollectedBody { body: std::vec::Vec::with_capacity(cap), trailers: std::vec::Vec::new() };
-            let mut remaining = max_bytes;
-            loop {
-                let chunk = self.fill_buf().map_err(LimitedError::Inner)?;
-                if chunk.is_empty() { break; }
-                let n = chunk.len();
-                if (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
-                out.body.extend_from_slice(chunk);
-                remaining -= n as u64;
-                self.consume(n);
-            }
-            if !self.trailers.is_empty() { out.trailers = self.take_trailers(); }
-            Ok(out)
-        }
-    }
     impl<R: Read, P: BodyPolicy, const BUF: usize> Body for BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
-        type Data = std::vec::Vec<u8>;
-        type Trailers = std::vec::Vec<OwnedTrailer>;
-        type Error = io::Error;
+        type Data = std::vec::Vec<u8>; type Trailers = std::vec::Vec<OwnedTrailer>; type Error = io::Error;
         fn next_frame(&mut self) -> io::Result<Option<BodyFrame<Self::Data, Self::Trailers>>> {
             let chunk = self.fill_buf()?;
-            if !chunk.is_empty() {
-                let data = chunk.to_vec();
-                let n = data.len();
-                self.consume(n);
-                return Ok(Some(BodyFrame::Data(data)));
-            }
-            if !self.trailers.is_empty() {
-                return Ok(Some(BodyFrame::Trailers(self.take_trailers())));
-            }
+            if !chunk.is_empty() { let data = chunk.to_vec(); let n = data.len(); self.consume(n); return Ok(Some(BodyFrame::Data(data))); }
+            if !self.trailers.is_empty() { return Ok(Some(BodyFrame::Trailers(self.take_trailers()))); }
             Ok(None)
         }
         #[inline] fn is_end_stream(&self) -> bool { self.decoder.is_done() && self.data_pos == self.data_end && self.trailers.is_empty() }
-        #[inline] fn size_hint(&self) -> SizeHint {
-            let buffered = (self.data_end - self.data_pos) as u64;
-            let h = self.decoder.size_hint();
-            SizeHint::new(h.lower.saturating_add(buffered), h.upper.map(|u| u.saturating_add(buffered)))
-        }
+        #[inline] fn size_hint(&self) -> SizeHint { let (buffered, h) = ((self.data_end - self.data_pos) as u64, self.decoder.size_hint()); SizeHint::new(h.lower.saturating_add(buffered), h.upper.map(|u| u.saturating_add(buffered))) }
     }
     #[doc = "Streaming `std::io::Write` adapter over any [`BodyEncoder`] using zero-copy vectored chunk framing."]
     #[derive(Debug)] pub struct BodyWriter<W, P = ()> { inner: W, encoder: BodyEncoder<P> }
