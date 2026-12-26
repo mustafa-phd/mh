@@ -262,8 +262,7 @@ pub mod frame {
         }
         #[doc = "Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`, leaving non-`DATAGRAM` protocol extensions as [`Capsule::Unknown`]."] #[inline] pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> { let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?; Ok((make_capsule(ty, value), total)) }
         #[doc = "Decodes a single HTTP Capsule on a WebTransport session stream, parsing WebTransport session and flow-control capsules and rejecting HTTP/2-only WebTransport capsule IDs."] #[inline] pub fn decode_webtransport_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> { let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?; Ok((make_wt_capsule(ty, value)?, total)) }
-        #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."] #[inline] pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> {
-            let mut varint_buf = [0u8; 8];
+        #[inline] pub(crate) fn capsule_wire_parts<'a>(capsule: &Capsule<'a>, varint_buf: &mut [u8; 8]) -> Result<(u64, usize, &'a [u8]), H3Error> {
             let (ty, prefix_len, payload) = match *capsule {
                 Capsule::CloseWebTransportSession { error_code, message } => {
                     bail_if!(message.len() > MAX_WEBTRANSPORT_CLOSE_MSG_LEN || core::str::from_utf8(message).is_err(), H3Error::FrameError);
@@ -271,11 +270,17 @@ pub mod frame {
                     (CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION, 4usize, message)
                 }
                 Capsule::WtMaxData { max_data: v } | Capsule::WtMaxStreamsBidi { max_streams: v } | Capsule::WtMaxStreamsUni { max_streams: v } | Capsule::WtDataBlocked { limit: v } | Capsule::WtStreamsBlockedBidi { limit: v } | Capsule::WtStreamsBlockedUni { limit: v } => {
-                    let n = encode_varint(v, &mut varint_buf)?;
+                    let n = encode_varint(v, varint_buf)?;
                     (capsule.capsule_type(), n, &[][..])
                 }
                 _ => (capsule.capsule_type(), 0usize, capsule.payload()),
             };
+            bail_if!(ty > MAX_VARINT, H3Error::VarIntOverflow);
+            Ok((ty, prefix_len, payload))
+        }
+        #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."] #[inline] pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> {
+            let mut varint_buf = [0u8; 8];
+            let (ty, prefix_len, payload) = capsule_wire_parts(capsule, &mut varint_buf)?;
             marbhttp_header_secure::capsule::encode_raw_capsule_parts(ty, &varint_buf[..prefix_len], payload, out).map_err(map_capsule_err)
         }
         #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental `H3Event::Data` slices."] #[derive(Clone, Debug)] pub struct CapsuleReader { inner: marbhttp_header_secure::capsule::RawCapsuleReader }

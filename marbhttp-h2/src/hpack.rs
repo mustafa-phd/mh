@@ -2091,58 +2091,47 @@ impl HpackEncoder {
         }
     }
     #[inline]
-    pub(crate) fn encode_prevalidated_direct(&mut self, headers: crate::outbound::OutboundHeaders<'_>, skip_prefix: usize, out: &mut Vec<u8>) {
+    pub(crate) fn encode_validated_deferred<'a>(
+        &self, headers: crate::outbound::OutboundHeaders<'a>, skip_prefix: usize, val: &mut crate::outbound::H2OutboundValidator<'a>, out: &mut Vec<u8>,
+    ) -> Result<TxPendingLog<'a>, H2Error> {
         self.peek_pending_size_updates(out);
+        let (allow_insert, mut log) = (self.dynamic.max_size() > 0, TxPendingLog::new(self.dynamic.size()));
         match headers {
             crate::outbound::OutboundHeaders::Pairs(h) => {
                 out.reserve(h.len().saturating_sub(skip_prefix));
-                let _ = self.encode_iter_direct(h[skip_prefix..].iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), out);
-            }
-            crate::outbound::OutboundHeaders::Modes(h) => {
-                out.reserve(h.len());
-                let _ = self.encode_iter_direct(h.iter().copied(), out);
-            }
-            crate::outbound::OutboundHeaders::Head { prefix, headers, skip_host } => {
-                out.reserve(prefix.len() + headers.len());
-                let _ = self.encode_iter_direct(prefix.iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), out);
-                for (name, value) in headers.iter().filter(|&(n, _)| !(skip_host && n.eq_ignore_ascii_case(b"host"))) {
-                    crate::outbound::with_lowered_name(name, |ln| {
-                        let _ = self.encode_iter_direct(core::iter::once((ln, value, IndexingMode::Indexed)), out);
-                    });
+                for &(n, v) in &h[skip_prefix..] {
+                    val.push(n, v)?;
+                    let _ = self.encode_one_deferred(n, v, IndexingMode::Indexed, allow_insert, &mut log, out);
                 }
             }
-        }
-    }
-    #[inline]
-    pub(crate) fn encode_prevalidated_deferred<'a>(&self, headers: crate::outbound::OutboundHeaders<'a>, skip_prefix: usize, out: &mut Vec<u8>) -> TxPendingLog<'a> {
-        self.peek_pending_size_updates(out);
-        match headers {
-            crate::outbound::OutboundHeaders::Pairs(h) => {
-                out.reserve(h.len().saturating_sub(skip_prefix));
-                self.encode_iter_deferred(h[skip_prefix..].iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), out).map_or_else(|_| TxPendingLog::new(self.dynamic.size()), |(_, log)| log)
-            }
             crate::outbound::OutboundHeaders::Modes(h) => {
-                out.reserve(h.len());
-                self.encode_iter_deferred(h.iter().copied(), out).map_or_else(|_| TxPendingLog::new(self.dynamic.size()), |(_, log)| log)
+                out.reserve(h.len().saturating_sub(skip_prefix));
+                for &(n, v, mode) in &h[skip_prefix..] {
+                    val.push(n, v)?;
+                    let _ = self.encode_one_deferred(n, v, mode, allow_insert, &mut log, out);
+                }
             }
             crate::outbound::OutboundHeaders::Head { prefix, headers, skip_host } => {
                 out.reserve(prefix.len() + headers.len());
-                let (allow_insert, mut log) = (self.dynamic.max_size() > 0, TxPendingLog::new(self.dynamic.size()));
                 for &(n, v) in prefix {
+                    val.push(n, v)?;
                     let _ = self.encode_one_deferred(n, v, IndexingMode::Indexed, allow_insert, &mut log, out);
                 }
                 for (name, value) in headers.iter().filter(|&(n, _)| !(skip_host && n.eq_ignore_ascii_case(b"host"))) {
                     if !name.iter().any(u8::is_ascii_uppercase) {
+                        val.push(name, value)?;
                         let _ = self.encode_one_deferred(name, value, IndexingMode::Indexed, allow_insert, &mut log, out);
                     } else {
-                        crate::outbound::with_lowered_name(name, |ln| {
+                        crate::outbound::with_lowered_name(name, |ln| -> Result<(), H2Error> {
+                            val.push(ln, value)?;
                             let _ = self.encode_header_core(ln, value, IndexingMode::WithoutIndexing, false, Some(&log), out);
-                        });
+                            Ok(())
+                        })?;
                     }
                 }
-                log
             }
         }
+        Ok(log)
     }
     #[inline(always)]
     fn for_each_rehash_entry(dynamic: &DynamicTable, rev: bool, mut f: impl FnMut(u32, u32, u32, &[u8], &[u8], u8)) {

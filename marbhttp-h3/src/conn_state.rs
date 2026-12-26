@@ -1,7 +1,7 @@
 //! Cohesive internal state registries for [`crate::conn::H3Connection`]: [`PriorityTable`] and [`StreamRegistry`].
 
 compact_items! {
-    use alloc::{collections::VecDeque, vec::Vec};
+    use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
     use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList};
     use crate::{conn::{H3Role, PeerSettings}, error::H3Error, frame::{CapsuleReader, H3Priority, H3Setting}, qpack::{QpackDecoder, QpackDecoderInstruction}, quic::EncryptionLevel, validate::RequestMethod};
 
@@ -65,15 +65,17 @@ compact_items! {
         #[doc = "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active."] #[inline] pub const fn is_peer_streams_uni_enforced(&self) -> bool { (self.peer_mask & WT_FC_UNI) != 0 }
         #[inline] pub(crate) fn enable_local(&mut self, bit: u8) { self.local_mask |= bit; self.enforced_local = true; }
         #[inline] pub(crate) fn enable_peer(&mut self, bit: u8) { self.peer_mask |= bit; self.enforced_peer = true; }
-        #[inline] pub(crate) fn check_and_add_local_data(&mut self, len: usize) -> Result<(), H3Error> { if !self.is_local_data_enforced() { return Ok(()); } let next = self.local_data_recv.checked_add(len as u64).ok_or(H3Error::BodyTooLarge)?; bail_if!(next > self.local_max_data, H3Error::BodyTooLarge); self.local_data_recv = next; Ok(()) }
-        #[inline] pub(crate) fn check_peer_data(&self, len: usize) -> Result<(), H3Error> { if !self.is_peer_data_enforced() { return Ok(()); } let next = self.peer_data_sent.checked_add(len as u64).ok_or(H3Error::BodyTooLarge)?; bail_if!(next > self.peer_max_data, H3Error::BodyTooLarge); Ok(()) }
-        #[inline] pub(crate) fn check_and_add_peer_data(&mut self, len: usize) -> Result<(), H3Error> { self.check_peer_data(len)?; if self.is_peer_data_enforced() { self.peer_data_sent += len as u64; } Ok(()) }
-        #[inline] pub(crate) fn check_and_inc_local_bidi(&mut self) -> Result<(), H3Error> { if !self.is_local_streams_bidi_enforced() { return Ok(()); } let next = self.local_streams_bidi_recv.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?; bail_if!(next > self.local_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded); self.local_streams_bidi_recv = next; Ok(()) }
-        #[inline] pub(crate) fn check_and_inc_local_uni(&mut self) -> Result<(), H3Error> { if !self.is_local_streams_uni_enforced() { return Ok(()); } let next = self.local_streams_uni_recv.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?; bail_if!(next > self.local_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded); self.local_streams_uni_recv = next; Ok(()) }
-        #[inline] pub(crate) fn check_peer_bidi(&self) -> Result<(), H3Error> { if !self.is_peer_streams_bidi_enforced() { return Ok(()); } let next = self.peer_streams_bidi_sent.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?; bail_if!(next > self.peer_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded); Ok(()) }
-        #[inline] pub(crate) fn check_and_inc_peer_bidi(&mut self) -> Result<(), H3Error> { self.check_peer_bidi()?; if self.is_peer_streams_bidi_enforced() { self.peer_streams_bidi_sent += 1; } Ok(()) }
-        #[inline] pub(crate) fn check_peer_uni(&self) -> Result<(), H3Error> { if !self.is_peer_streams_uni_enforced() { return Ok(()); } let next = self.peer_streams_uni_sent.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?; bail_if!(next > self.peer_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded); Ok(()) }
-        #[inline] pub(crate) fn check_and_inc_peer_uni(&mut self) -> Result<(), H3Error> { self.check_peer_uni()?; if self.is_peer_streams_uni_enforced() { self.peer_streams_uni_sent += 1; } Ok(()) }
+        #[inline(always)] fn check_limit(enforced: bool, cur: u64, add: u64, max: u64, err: H3Error) -> Result<u64, H3Error> { if !enforced { return Ok(cur); } let next = cur.checked_add(add).ok_or(err)?; bail_if!(next > max, err); Ok(next) }
+        #[inline(always)] fn check_and_add(enforced: bool, cur: &mut u64, add: u64, max: u64, err: H3Error) -> Result<(), H3Error> { *cur = Self::check_limit(enforced, *cur, add, max, err)?; Ok(()) }
+        #[inline] pub(crate) fn check_and_add_local_data(&mut self, len: usize) -> Result<(), H3Error> { Self::check_and_add(self.is_local_data_enforced(), &mut self.local_data_recv, len as u64, self.local_max_data, H3Error::BodyTooLarge) }
+        #[inline] pub(crate) fn check_peer_data(&self, len: usize) -> Result<(), H3Error> { Self::check_limit(self.is_peer_data_enforced(), self.peer_data_sent, len as u64, self.peer_max_data, H3Error::BodyTooLarge).map(|_| ()) }
+        #[inline] pub(crate) fn check_and_add_peer_data(&mut self, len: usize) -> Result<(), H3Error> { Self::check_and_add(self.is_peer_data_enforced(), &mut self.peer_data_sent, len as u64, self.peer_max_data, H3Error::BodyTooLarge) }
+        #[inline] pub(crate) fn check_and_inc_local_bidi(&mut self) -> Result<(), H3Error> { Self::check_and_add(self.is_local_streams_bidi_enforced(), &mut self.local_streams_bidi_recv, 1, self.local_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded) }
+        #[inline] pub(crate) fn check_and_inc_local_uni(&mut self) -> Result<(), H3Error> { Self::check_and_add(self.is_local_streams_uni_enforced(), &mut self.local_streams_uni_recv, 1, self.local_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded) }
+        #[inline] pub(crate) fn check_peer_bidi(&self) -> Result<(), H3Error> { Self::check_limit(self.is_peer_streams_bidi_enforced(), self.peer_streams_bidi_sent, 1, self.peer_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded).map(|_| ()) }
+        #[inline] pub(crate) fn check_and_inc_peer_bidi(&mut self) -> Result<(), H3Error> { Self::check_and_add(self.is_peer_streams_bidi_enforced(), &mut self.peer_streams_bidi_sent, 1, self.peer_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded) }
+        #[inline] pub(crate) fn check_peer_uni(&self) -> Result<(), H3Error> { Self::check_limit(self.is_peer_streams_uni_enforced(), self.peer_streams_uni_sent, 1, self.peer_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded).map(|_| ()) }
+        #[inline] pub(crate) fn check_and_inc_peer_uni(&mut self) -> Result<(), H3Error> { Self::check_and_add(self.is_peer_streams_uni_enforced(), &mut self.peer_streams_uni_sent, 1, self.peer_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded) }
     }
 
     #[derive(Clone, Debug, Default)] pub(crate) struct ExtConnState {
@@ -191,27 +193,33 @@ compact_items! {
     const SLOW_STREAMS: u8 = 1; const SLOW_BLOCKED: u8 = 2; const SLOW_PRIOS: u8 = 4; const SLOW_DISPLACED: u8 = 8; const SLOW_METHODS: u8 = 16;
     const EMPTY_REQ_STATE: RequestStreamState = RequestStreamState { body_remaining: 0, informational_count: 0, flags: 0 };
 
+    #[derive(Clone, Debug, Default)] struct SlowStreamMaps {
+        streams: IntMap<RequestStreamState>,
+        blocked_meta: IntMap<BlockedMetaQueue>,
+        priorities: PriorityTable,
+        request_methods: MethodTable,
+    }
+
     #[repr(C)] #[derive(Clone, Debug)] pub(crate) struct StreamRegistry {
         active_mask: u32,
         slow_flags: u8,
         fast_ids: [u64; FAST_STREAMS],
         fast_states: [RequestStreamState; FAST_STREAMS],
-        streams: IntMap<RequestStreamState>,
-        blocked_meta: IntMap<BlockedMetaQueue>,
-        priorities: PriorityTable,
-        request_methods: MethodTable,
+        slow: Option<Box<SlowStreamMaps>>,
         blocked_unstarted: usize,
     }
     impl Default for StreamRegistry {
         #[inline] fn default() -> Self {
-            Self { active_mask: 0, slow_flags: 0, fast_ids: [0; FAST_STREAMS], fast_states: [EMPTY_REQ_STATE; FAST_STREAMS], streams: IntMap::new(), request_methods: MethodTable::default(), blocked_meta: IntMap::new(), blocked_unstarted: 0, priorities: PriorityTable::default() }
+            Self { active_mask: 0, slow_flags: 0, fast_ids: [0; FAST_STREAMS], fast_states: [EMPTY_REQ_STATE; FAST_STREAMS], slow: None, blocked_unstarted: 0 }
         }
     }
     impl StreamRegistry {
         #[inline] pub(crate) fn new() -> Self { Self::default() }
+        #[cold] #[inline(never)] fn alloc_slow(&mut self) -> &mut SlowStreamMaps { self.slow.insert(Box::new(SlowStreamMaps::default())) }
+        #[inline(always)] fn slow_mut(&mut self) -> &mut SlowStreamMaps { match self.slow { Some(ref mut s) => s, None => self.alloc_slow() } }
         #[inline(always)] pub(crate) fn active_count(&self) -> usize {
             let fast = self.active_mask.count_ones() as usize;
-            if (self.slow_flags & SLOW_STREAMS) == 0 { fast } else { self.streams.len() + fast }
+            if (self.slow_flags & SLOW_STREAMS) == 0 { fast } else { self.slow.as_deref().map_or(0, |s| s.streams.len()) + fast }
         }
         #[inline(always)] pub(crate) const fn is_idle(&self) -> bool { self.active_mask == 0 && (self.slow_flags & (SLOW_STREAMS | SLOW_BLOCKED)) == 0 }
         #[inline(always)] pub(crate) const fn blocked_unstarted_count(&self) -> usize { self.blocked_unstarted }
@@ -234,26 +242,29 @@ compact_items! {
             for d in 1..PROBE_LEN { let i = (base + d) & (FAST_STREAMS - 1); if (mask & (1u32 << i)) == 0 { return Some(i); } }
             None
         }
-        #[inline] fn insert_overflow(&mut self, id: u64, state: RequestStreamState) { self.streams.insert(id, state); self.slow_flags |= SLOW_STREAMS; }
-        #[inline(always)] pub(crate) fn get(&self, id: u64) -> Option<&RequestStreamState> { if let Some(i) = self.find_slot(id) { Some(&self.fast_states[i]) } else if (self.slow_flags & SLOW_STREAMS) == 0 { None } else { self.streams.get(id) } }
-        #[inline(always)] pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut RequestStreamState> { if let Some(i) = self.find_slot(id) { Some(&mut self.fast_states[i]) } else if (self.slow_flags & SLOW_STREAMS) == 0 { None } else { self.streams.get_mut(id) } }
-        #[inline(always)] pub(crate) fn has_active(&self, id: u64) -> bool { self.find_slot(id).is_some() || ((self.slow_flags & SLOW_STREAMS) != 0 && self.streams.contains_key(id)) }
-        #[inline(always)] pub(crate) fn has_blocked(&self, id: u64) -> bool { (self.slow_flags & SLOW_BLOCKED) != 0 && self.blocked_meta.contains_key(id) }
-        #[inline] pub(crate) fn blocked_queue(&self, id: u64) -> Option<&VecDeque<BlockedStreamMeta>> { self.blocked_meta.get(id).map(|b| &b.queue) }
-        #[inline] pub(crate) fn request_method(&self, id: u64) -> RequestMethod { if (self.slow_flags & SLOW_METHODS) == 0 { RequestMethod::Other } else { self.request_methods.get_or(id, RequestMethod::Other) } }
-        #[inline] pub(crate) fn stream_priority(&self, id: u64) -> H3Priority { if (self.slow_flags & SLOW_PRIOS) == 0 { H3Priority::DEFAULT } else { self.priorities.get_or(id, H3Priority::DEFAULT) } }
-        #[inline] pub(crate) fn clear_priority(&mut self, id: u64) { if (self.slow_flags & SLOW_PRIOS) != 0 { self.priorities.remove(id); if self.priorities.is_empty() { self.slow_flags &= !SLOW_PRIOS; } } }
+        #[inline] fn insert_overflow(&mut self, id: u64, state: RequestStreamState) { self.slow_mut().streams.insert(id, state); self.slow_flags |= SLOW_STREAMS; }
+        #[inline(always)] pub(crate) fn get(&self, id: u64) -> Option<&RequestStreamState> { if let Some(i) = self.find_slot(id) { Some(&self.fast_states[i]) } else if (self.slow_flags & SLOW_STREAMS) == 0 { None } else { self.slow.as_deref().and_then(|s| s.streams.get(id)) } }
+        #[inline(always)] pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut RequestStreamState> { if let Some(i) = self.find_slot(id) { Some(&mut self.fast_states[i]) } else if (self.slow_flags & SLOW_STREAMS) == 0 { None } else { self.slow.as_deref_mut().and_then(|s| s.streams.get_mut(id)) } }
+        #[inline(always)] pub(crate) fn has_active(&self, id: u64) -> bool { self.find_slot(id).is_some() || ((self.slow_flags & SLOW_STREAMS) != 0 && self.slow.as_deref().is_some_and(|s| s.streams.contains_key(id))) }
+        #[inline(always)] pub(crate) fn has_blocked(&self, id: u64) -> bool { (self.slow_flags & SLOW_BLOCKED) != 0 && self.slow.as_deref().is_some_and(|s| s.blocked_meta.contains_key(id)) }
+        #[inline] pub(crate) fn blocked_queue(&self, id: u64) -> Option<&VecDeque<BlockedStreamMeta>> { self.slow.as_deref().and_then(|s| s.blocked_meta.get(id)).map(|b| &b.queue) }
+        #[inline] pub(crate) fn request_method(&self, id: u64) -> RequestMethod { if (self.slow_flags & SLOW_METHODS) == 0 { RequestMethod::Other } else { self.slow.as_deref().map_or(RequestMethod::Other, |s| s.request_methods.get_or(id, RequestMethod::Other)) } }
+        #[inline] pub(crate) fn stream_priority(&self, id: u64) -> H3Priority { if (self.slow_flags & SLOW_PRIOS) == 0 { H3Priority::DEFAULT } else { self.slow.as_deref().map_or(H3Priority::DEFAULT, |s| s.priorities.get_or(id, H3Priority::DEFAULT)) } }
+        #[inline] pub(crate) fn clear_priority(&mut self, id: u64) { if (self.slow_flags & SLOW_PRIOS) != 0 && let Some(s) = self.slow.as_deref_mut() { s.priorities.remove(id); if s.priorities.is_empty() { self.slow_flags &= !SLOW_PRIOS; } } }
         #[inline] pub(crate) fn register_request_method(&mut self, id: u64, method: RequestMethod, cap: usize) {
             if method == RequestMethod::Other { return; }
             let is_active = self.has_active(id);
-            self.request_methods.record(id, method, true, is_active, cap);
-            if !self.request_methods.is_empty() { self.slow_flags |= SLOW_METHODS; }
+            let s = self.slow_mut();
+            s.request_methods.record(id, method, true, is_active, cap);
+            if !s.request_methods.is_empty() { self.slow_flags |= SLOW_METHODS; }
         }
-        #[inline] pub(crate) fn clear_request_method(&mut self, id: u64) { if (self.slow_flags & SLOW_METHODS) != 0 { self.request_methods.remove(id); if self.request_methods.is_empty() { self.slow_flags &= !SLOW_METHODS; } } }
-        #[inline] pub(crate) fn record_priority(&mut self, id: u64, prio: H3Priority, override_existing: bool, cap: usize, qpack_blocked: bool) { let is_active = self.has_active(id) || qpack_blocked; self.priorities.record(id, prio, override_existing, is_active, cap); if !self.priorities.is_empty() { self.slow_flags |= SLOW_PRIOS; } }
+        #[inline] pub(crate) fn clear_request_method(&mut self, id: u64) { if (self.slow_flags & SLOW_METHODS) != 0 && let Some(s) = self.slow.as_deref_mut() { s.request_methods.remove(id); if s.request_methods.is_empty() { self.slow_flags &= !SLOW_METHODS; } } }
+        #[inline] pub(crate) fn record_priority(&mut self, id: u64, prio: H3Priority, override_existing: bool, cap: usize, qpack_blocked: bool) { let is_active = self.has_active(id) || qpack_blocked; let s = self.slow_mut(); s.priorities.record(id, prio, override_existing, is_active, cap); if !s.priorities.is_empty() { self.slow_flags |= SLOW_PRIOS; } }
         #[inline(always)] fn mark_meta_active(&mut self, id: u64) {
-            if (self.slow_flags & SLOW_PRIOS) != 0 { self.priorities.mark_active(id); }
-            if (self.slow_flags & SLOW_METHODS) != 0 { self.request_methods.mark_active(id); }
+            if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) != 0 && let Some(s) = self.slow.as_deref_mut() {
+                if (self.slow_flags & SLOW_PRIOS) != 0 { s.priorities.mark_active(id); }
+                if (self.slow_flags & SLOW_METHODS) != 0 { s.request_methods.mark_active(id); }
+            }
         }
         #[inline(always)] pub(crate) fn insert_new(&mut self, id: u64, state: RequestStreamState) {
             let base = Self::slot_idx(id);
@@ -278,24 +289,27 @@ compact_items! {
             self.active_mask |= bit; self.fast_ids[base] = id; self.fast_states[base] = state; self.mark_meta_active(id); Some(Ok(()))
         }
         #[inline] pub(crate) fn insert(&mut self, id: u64, state: RequestStreamState) {
-            if !self.has_active(id) && (self.slow_flags & SLOW_BLOCKED) != 0 && let Some(bm) = self.blocked_meta.get_mut(id) && bm.counted_unstarted { bm.counted_unstarted = false; self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); };
+            if !self.has_active(id) && (self.slow_flags & SLOW_BLOCKED) != 0 && let Some(bm) = self.slow.as_deref_mut().and_then(|s| s.blocked_meta.get_mut(id)) && bm.counted_unstarted { bm.counted_unstarted = false; self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); };
             let base = Self::slot_idx(id);
             if let Some(i) = self.find_slot(id) { self.fast_states[i] = state; }
-            else if ((self.slow_flags & SLOW_STREAMS) == 0 || !self.streams.contains_key(id)) && let Some(i) = self.find_free_slot(base) { self.active_mask |= 1u32 << i; self.fast_ids[i] = id; self.fast_states[i] = state; if i != base { self.slow_flags |= SLOW_DISPLACED; } }
+            else if ((self.slow_flags & SLOW_STREAMS) == 0 || !self.slow.as_deref().is_some_and(|s| s.streams.contains_key(id))) && let Some(i) = self.find_free_slot(base) { self.active_mask |= 1u32 << i; self.fast_ids[i] = id; self.fast_states[i] = state; if i != base { self.slow_flags |= SLOW_DISPLACED; } }
             else { self.insert_overflow(id, state); };
             self.mark_meta_active(id);
         }
         #[inline(always)] fn release_stream_meta(&mut self, id: u64, role: H3Role, qpack_blocked: bool) {
-            if (self.slow_flags & SLOW_METHODS) != 0 { if role == H3Role::Client || self.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { self.clear_request_method(id); } else { self.request_methods.mark_inactive(id); } }
-            if (self.slow_flags & SLOW_PRIOS) != 0 { if role == H3Role::Client { self.priorities.remove(id); if self.priorities.is_empty() { self.slow_flags &= !SLOW_PRIOS; } } else if !qpack_blocked { self.priorities.mark_inactive(id); } }
+            if (self.slow_flags & (SLOW_METHODS | SLOW_PRIOS)) == 0 { return; }
+            let Some(s) = self.slow.as_deref_mut() else { return; };
+            if (self.slow_flags & SLOW_METHODS) != 0 { if role == H3Role::Client || s.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { s.request_methods.remove(id); if s.request_methods.is_empty() { self.slow_flags &= !SLOW_METHODS; } } else { s.request_methods.mark_inactive(id); } }
+            if (self.slow_flags & SLOW_PRIOS) != 0 { if role == H3Role::Client { s.priorities.remove(id); if s.priorities.is_empty() { self.slow_flags &= !SLOW_PRIOS; } } else if !qpack_blocked { s.priorities.mark_inactive(id); } }
         }
         #[inline(never)] fn finish_overflow_data_server(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
-            let mut st = *self.streams.get(id)?;
+            let s = self.slow.as_deref_mut()?;
+            let mut st = *s.streams.get(id)?;
             if (st.flags & (ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED)) != 0 { return None; }
-            self.streams.remove(id); if self.streams.is_empty() { self.slow_flags &= !SLOW_STREAMS; }
+            s.streams.remove(id); if s.streams.is_empty() { self.slow_flags &= !SLOW_STREAMS; }
             let res = st.push_body(data_len).and_then(|()| st.finish_body());
-            if (self.slow_flags & SLOW_PRIOS) != 0 { self.priorities.mark_inactive(id); }
-            if (self.slow_flags & SLOW_METHODS) != 0 { if res.is_err() || self.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { self.clear_request_method(id); } else { self.request_methods.mark_inactive(id); } }
+            if (self.slow_flags & SLOW_PRIOS) != 0 { s.priorities.mark_inactive(id); }
+            if (self.slow_flags & SLOW_METHODS) != 0 { if res.is_err() || s.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { s.request_methods.remove(id); if s.request_methods.is_empty() { self.slow_flags &= !SLOW_METHODS; } } else { s.request_methods.mark_inactive(id); } }
             Some(res)
         }
         #[inline(always)] pub(crate) fn finish_fast_data_server(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
@@ -304,8 +318,10 @@ compact_items! {
                 if (st.flags & (ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED)) != 0 { return None; }
                 self.active_mask &= !(1u32 << i); if self.active_mask == 0 { self.slow_flags &= !SLOW_DISPLACED; }
                 let res = st.push_body(data_len).and_then(|()| st.finish_body());
-                if (self.slow_flags & SLOW_PRIOS) != 0 { self.priorities.mark_inactive(id); }
-                if (self.slow_flags & SLOW_METHODS) != 0 { if res.is_err() || self.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { self.clear_request_method(id); } else { self.request_methods.mark_inactive(id); } }
+                if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) != 0 && let Some(s) = self.slow.as_deref_mut() {
+                    if (self.slow_flags & SLOW_PRIOS) != 0 { s.priorities.mark_inactive(id); }
+                    if (self.slow_flags & SLOW_METHODS) != 0 { if res.is_err() || s.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { s.request_methods.remove(id); if s.request_methods.is_empty() { self.slow_flags &= !SLOW_METHODS; } } else { s.request_methods.mark_inactive(id); } }
+                }
                 return Some(res);
             }
             if (self.slow_flags & SLOW_STREAMS) != 0 { return self.finish_overflow_data_server(id, data_len); }
@@ -317,13 +333,13 @@ compact_items! {
                 if self.active_mask == 0 { self.slow_flags &= !SLOW_DISPLACED; }
                 Some(self.fast_states[i])
             } else if (self.slow_flags & SLOW_STREAMS) == 0 { None }
-            else { let r = self.streams.remove(id); if self.streams.is_empty() { self.slow_flags &= !SLOW_STREAMS; } r };
+            else { self.slow.as_deref_mut().and_then(|s| { let r = s.streams.remove(id); if s.streams.is_empty() { self.slow_flags &= !SLOW_STREAMS; } r }) };
             self.release_stream_meta(id, role, qpack_blocked); removed
         }
-        #[inline] pub(crate) fn push_blocked(&mut self, id: u64, meta: BlockedStreamMeta) { if let Some(bm) = self.blocked_meta.get_mut(id) { bm.queue.push_back(meta); return; } let counted_unstarted = self.get(id).is_none(); if counted_unstarted { self.blocked_unstarted += 1; } let mut queue = VecDeque::new(); queue.push_back(meta); self.blocked_meta.insert(id, BlockedMetaQueue { queue, counted_unstarted }); self.slow_flags |= SLOW_BLOCKED; self.mark_meta_active(id); }
-        #[inline] pub(crate) fn remove_blocked(&mut self, id: u64, qpack_blocked: bool) { if (self.slow_flags & SLOW_BLOCKED) != 0 && let Some(bm) = self.blocked_meta.remove(id) { if self.blocked_meta.is_empty() { self.slow_flags &= !SLOW_BLOCKED; }; if bm.counted_unstarted { self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); }; if (self.slow_flags & SLOW_PRIOS) != 0 && self.get(id).is_none() && !qpack_blocked { self.priorities.mark_inactive(id); } } }
-        #[inline] pub(crate) fn pop_blocked(&mut self, id: u64, qpack_blocked: bool) -> Option<BlockedStreamMeta> { let (meta, empty) = { let bm = self.blocked_meta.get_mut(id)?; (bm.queue.pop_front(), bm.queue.is_empty()) }; if empty { self.remove_blocked(id, qpack_blocked); } meta }
-        #[inline] pub(crate) fn finish_stream(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Result<(), H3Error> { if let Some(bm) = self.blocked_meta.get_mut(id) && let Some(last) = bm.queue.back_mut() { last.fin = true; return Ok(()); } else if let Some(entry) = self.remove(id, role, qpack_blocked) { bail_if!((entry.flags & ST_AWAIT_FINAL) != 0, H3Error::FrameUnexpected); entry.finish_body()?; } Ok(()) }
+        #[inline] pub(crate) fn push_blocked(&mut self, id: u64, meta: BlockedStreamMeta) { if let Some(bm) = self.slow.as_deref_mut().and_then(|s| s.blocked_meta.get_mut(id)) { bm.queue.push_back(meta); return; } let counted_unstarted = self.get(id).is_none(); if counted_unstarted { self.blocked_unstarted += 1; } let mut queue = VecDeque::new(); queue.push_back(meta); self.slow_mut().blocked_meta.insert(id, BlockedMetaQueue { queue, counted_unstarted }); self.slow_flags |= SLOW_BLOCKED; self.mark_meta_active(id); }
+        #[inline] pub(crate) fn remove_blocked(&mut self, id: u64, qpack_blocked: bool) { if (self.slow_flags & SLOW_BLOCKED) != 0 && let Some(bm) = self.slow.as_deref_mut().and_then(|s| { let bm = s.blocked_meta.remove(id); if s.blocked_meta.is_empty() { self.slow_flags &= !SLOW_BLOCKED; } bm }) { if bm.counted_unstarted { self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); }; if (self.slow_flags & SLOW_PRIOS) != 0 && self.get(id).is_none() && !qpack_blocked && let Some(s) = self.slow.as_deref_mut() { s.priorities.mark_inactive(id); } } }
+        #[inline] pub(crate) fn pop_blocked(&mut self, id: u64, qpack_blocked: bool) -> Option<BlockedStreamMeta> { let (meta, empty) = { let bm = self.slow.as_deref_mut()?.blocked_meta.get_mut(id)?; (bm.queue.pop_front(), bm.queue.is_empty()) }; if empty { self.remove_blocked(id, qpack_blocked); } meta }
+        #[inline] pub(crate) fn finish_stream(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Result<(), H3Error> { if (self.slow_flags & SLOW_BLOCKED) != 0 && let Some(bm) = self.slow.as_deref_mut().and_then(|s| s.blocked_meta.get_mut(id)) && let Some(last) = bm.queue.back_mut() { last.fin = true; return Ok(()); } else if let Some(entry) = self.remove(id, role, qpack_blocked) { bail_if!((entry.flags & ST_AWAIT_FINAL) != 0, H3Error::FrameUnexpected); entry.finish_body()?; } Ok(()) }
         #[inline] pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut Vec<u8>, max_decoder_buf: usize) -> bool { let cancelled = qpack.cancel_stream(id); self.remove(id, role, false); self.clear_request_method(id); self.clear_priority(id); self.remove_blocked(id, false); if cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0 { crate::conn::push_decoder_inst_bounded(QpackDecoderInstruction::StreamCancellation(id), decoder_out, max_decoder_buf); return true; } false }
     }
 }
