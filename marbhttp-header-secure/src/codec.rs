@@ -56,9 +56,24 @@ compact_items! {
     impl From<prefixed_int::PrefixedIntError> for StringCodecError { #[inline(always)] fn from(e: prefixed_int::PrefixedIntError) -> Self { match e { prefixed_int::PrefixedIntError::Incomplete => Self::Incomplete, prefixed_int::PrefixedIntError::Overflow => Self::IntegerOverflow } } }
     impl From<huffman::HuffmanError> for StringCodecError { #[inline(always)] fn from(e: huffman::HuffmanError) -> Self { match e { huffman::HuffmanError::InvalidCode => Self::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => Self::TooLarge } } }
     impl_error_display!(StringCodecError { Incomplete => "incomplete prefixed string", IntegerOverflow => "prefixed string integer overflow", TooLarge => "prefixed string exceeds maximum length", InvalidHuffman => "invalid Huffman string encoding" });
+    #[inline(never)] fn try_huff_stack_mid<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut S) -> Result<bool, SinkOverflow> {
+        let mut buf = [0u8; 520]; try_huff_buf(input, &mut buf, prefix_bits, max_1b, prefix_h, out) }
     #[cold] #[inline(never)] fn encode_string_prefixed_long_huff<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, out: &mut S) -> Result<bool, SinkOverflow> {
         let max_huff = input.len() - 1; let max_int_len = prefixed_int::encoded_len(max_huff as u64, prefix_bits); if max_int_len == 0 { return Err(SinkOverflow); }
-        let start = out.len(); if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n)) {
+        let start = out.len();
+        if !out.is_unbounded() {
+            if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| n.checked_add(8)).and_then(|n| out.try_claim_slice(n)) {
+                if let Some(hlen) = huffman::huffman_encode_into_slice_padded(input, &mut dst[max_int_len..], max_huff) {
+                    let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
+                    prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut dst[..int_len]))?;
+                    if int_len < max_int_len { dst.copy_within(max_int_len..max_int_len + hlen, int_len); }
+                    out.truncate(start + int_len + hlen); return Ok(true);
+                } out.truncate(start); return Ok(false);
+            }
+        } else if input.len() <= 504 {
+            return try_huff_stack_mid(input, prefix_bits, ((1u16 << prefix_bits) - 1) as usize, first_byte_prefix | h_bit_mask, out);
+        }
+        if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n)) {
             if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut dst[max_int_len..]) {
                 let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
                 prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut dst[..int_len]))?;

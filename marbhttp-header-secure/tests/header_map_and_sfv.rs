@@ -696,5 +696,142 @@ mod sfv_escape {
             assert_eq!(enc_with(128, |s| auth_unescape_quoted(long_quoted, s)).as_slice(), b"0123456789abcdef\"middle-0123456789abcdef\\tail-0123456789");
             assert_eq!(enc_with(128, |s| fwd_unescape_quoted(long_quoted, s)).as_slice(), b"0123456789abcdef\"middle-0123456789abcdef\\tail-0123456789");
         }
+        #[test] fn perf_track1_chunked_te_fast_path_and_smuggling_guards() {
+            use marbhttp_header_secure::{binary_http::verify_http1_request_head, validate_preparsed_response_headers, Header, SecureConfig, SecureError, Span};
+            let cfg = SecureConfig::default();
+            let req_ok = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let out = verify_http1_request_head(req_ok, &cfg).unwrap();
+            assert_eq!((out.is_chunked, out.header_count), (true, 2));
+            // HTTP/1.0 chunked rejected
+            assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.0\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::MalformedTransferEncoding));
+            // CL + TE and TE + CL smuggling rejected
+            assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::ContentLengthAndTransferEncoding));
+            assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", &cfg), Err(SecureError::ContentLengthAndTransferEncoding));
+            // Duplicate TE: chunked rejected
+            assert_eq!(verify_http1_request_head(b"POST /up HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg), Err(SecureError::DuplicateTransferEncoding));
+            // Response chunked fast path & forbidden statuses (1xx, 204, 304)
+            let resp_buf = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let hdrs = [Header { name: Span { off: 17, len: 17 }, value: Span { off: 36, len: 7 } }];
+            assert!(validate_preparsed_response_headers(resp_buf, &hdrs, &cfg, 1, Some(200)).unwrap().is_chunked);
+            for code in [100u16, 204, 304] {
+                assert_eq!(validate_preparsed_response_headers(resp_buf, &hdrs, &cfg, 1, Some(code)), Err(SecureError::UnexpectedBody), "code={code}");
+            }
+        }
+        #[test] fn perf_track2_huffman_13bit_vchar_and_mid_codec_string() {
+            use marbhttp_header_secure::{binary_http::encode_string_prefixed, huffman::{huffman_decode_into_slice_checked, huffman_encode_into_slice, HUFF_FLAG_CLEAN_VALUE}};
+            // 5 printable 13-bit VCHARs must take fast table and preserve HUFF_FLAG_CLEAN_VALUE
+            for &sym in b"$@[]~" {
+                let inp = [b'a', sym, b'z'];
+                let mut enc = [0u8; 16];
+                let n = huffman_encode_into_slice(&inp, &mut enc).unwrap();
+                let mut dec = [0u8; 16];
+                let (dn, flags) = huffman_decode_into_slice_checked(&enc[..n], &mut dec).unwrap();
+                assert_eq!((&dec[..dn], (flags & HUFF_FLAG_CLEAN_VALUE) != 0), (inp.as_slice(), true), "sym={sym:#x}");
+            }
+            // NUL (0x00) is 13-bit non-VCHAR and must clear HUFF_FLAG_CLEAN_VALUE
+            let mut enc_nul = [0u8; 16];
+            let n = huffman_encode_into_slice(b"a\x00z", &mut enc_nul).unwrap();
+            let mut dec_nul = [0u8; 16];
+            let (_, flags) = huffman_decode_into_slice_checked(&enc_nul[..n], &mut dec_nul).unwrap();
+            assert_eq!(flags & HUFF_FLAG_CLEAN_VALUE, 0);
+            // Mid-size string (128..=512B) round-trip and overflow rollback
+            let mid = [b'e'; 300];
+            let mut out = [0u8; 512];
+            let mut sink = SliceSink::new(&mut out);
+            encode_string_prefixed(&mid, 7, 0x80, 0, true, &mut sink).unwrap();
+            assert!(!sink.is_empty() && sink.len() < mid.len());
+            let mut tiny = [0u8; 16];
+            let mut tsink = SliceSink::new(&mut tiny);
+            assert!(encode_string_prefixed(&mid, 7, 0x80, 0, true, &mut tsink).is_err() && tsink.is_empty());
+        }
+        #[cfg(feature = "alloc")] #[test] fn perf_track4_sanitize_hop_by_hop_and_header_map_rollback() {
+            use marbhttp_header_secure::{sanitize_hop_by_hop, Header, HeaderMap, KnownHeader, Span};
+            // Single Connection: keep-alive / close fast paths + clean TE: trailers preserving contiguous
+            for conn in [b"keep-alive".as_slice(), b"close", b"KEEP-ALIVE"] {
+                let mut h = HeaderMap::new();
+                h.append(b"host", b"example.com").unwrap();
+                h.append(b"connection", conn).unwrap();
+                h.append(b"te", b"trailers").unwrap();
+                h.append(b"proxy-authorization", b"Basic abc").unwrap();
+                sanitize_hop_by_hop(&mut h, true);
+                assert_eq!(h.get(KnownHeader::Connection), None);
+                assert_eq!(h.get(KnownHeader::ProxyAuthorization), None);
+                assert_eq!(h.get(KnownHeader::Te), Some(b"trailers".as_slice()));
+                assert_eq!(h.get(KnownHeader::Host), Some(b"example.com".as_slice()));
+            }
+            // Stack-spill (> 16 nominated headers and > 256B) + protected headers preserved
+            let mut h = HeaderMap::new();
+            h.append(b"host", b"example.com").unwrap();
+            h.append(b"authorization", b"Bearer tok").unwrap();
+            let mut conn_val = String::from("host, authorization");
+            for i in 0..20 {
+                let name = format!("x-custom-hop-header-{i:02}-padding");
+                h.append(name.as_bytes(), b"v").unwrap();
+                conn_val.push_str(", ");
+                conn_val.push_str(&name);
+            }
+            h.append(b"connection", conn_val.as_bytes()).unwrap();
+            sanitize_hop_by_hop(&mut h, true);
+            assert_eq!(h.get(KnownHeader::Host), Some(b"example.com".as_slice()));
+            assert_eq!(h.get(KnownHeader::Authorization), Some(b"Bearer tok".as_slice()));
+            assert_eq!(h.get(b"x-custom-hop-header-00-padding"), None);
+            assert_eq!(h.get(b"x-custom-hop-header-19-padding"), None);
+            // HeaderMap empty-map fast-path rollback on error leaves map empty
+            let mut map = HeaderMap::new();
+            let raw = b"hostexample.combad\x00namev";
+            let hdrs = [
+                Header { name: Span { off: 0, len: 4 }, value: Span { off: 4, len: 11 } },
+                Header { name: Span { off: 15, len: 8 }, value: Span { off: 23, len: 1 } },
+            ];
+            assert!(map.extend_from_headers(raw, &hdrs).is_err());
+            assert!(map.is_empty() && map.get(KnownHeader::Host).is_none());
+            assert!(core::mem::size_of::<HeaderMap>() <= 200);
+        }
+        #[cfg(feature = "alloc")] #[test] fn perf_track6_forwarded_cd_and_sfv_edge_cases() {
+            use marbhttp_header_secure::{
+                content_disposition::{parse_content_disposition, ContentDisposition, DispositionError, ExtValue},
+                forwarded::{append_forwarded, ForwardedElement, ForwardedError, Node, NodeId},
+                sfv::{encode_params, ParamEntry},
+            };
+            let mut hop = ForwardedElement::empty();
+            hop.for_node = Some(Node { id: NodeId::Ipv4(b"10.0.0.1"), port: None });
+            // append_forwarded error-equivalence with parse_forwarded
+            for (bad, expected) in [
+                (b"for=1.2.3.4,".as_slice(), ForwardedError::Empty),
+                (b"for=1.2.3.4, , for=5.6.7.8", ForwardedError::Empty),
+                (b"for=1.2.3.4;for=5.6.7.8", ForwardedError::InvalidSyntax),
+                (b"host=bad host", ForwardedError::InvalidSyntax),
+                (b"proto=1bad", ForwardedError::InvalidProto),
+                (b"a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8;i=9", ForwardedError::TooManyExtensions),
+            ] {
+                let mut out = Vec::new();
+                assert_eq!(append_forwarded(Some(bad), &hop, &mut out), Err(expected), "bad={bad:?}");
+                assert!(out.is_empty());
+            }
+            // ContentDisposition single-pass filename* error precedence + >32B batched percent-decoding
+            assert_eq!(parse_content_disposition(b"attachment; filename*=; a=1"), Err(DispositionError::InvalidParameter));
+            assert_eq!(parse_content_disposition(b"attachment; filename*=UTF-8''a; filename*=UTF-8''b"), Err(DispositionError::DuplicateParameter));
+            assert_eq!(parse_content_disposition(b"attachment; filename*=UTF-8''a%2; b=1"), Err(DispositionError::InvalidPercentEncoding));
+            assert_eq!(parse_content_disposition(b"attachment; filename*=UTF-8''a%\x01; b=1"), Err(DispositionError::InvalidPercentEncoding));
+            let many_pct = b"%C3%A9".repeat(25); // 50 decoded bytes (> 32B batch buffer)
+            let ext = ExtValue { charset: b"UTF-8", language: None, value: &many_pct };
+            let mut dec = Vec::new();
+            ext.decode(&mut dec).unwrap();
+            assert_eq!(dec, "é".repeat(25).as_bytes());
+            let cd = ContentDisposition::parse(b"attachment; filename=\"a.txt\"; filename*=UTF-8'en'b%20c.txt").unwrap();
+            let mut enc = Vec::new();
+            cd.encode(&mut enc).unwrap();
+            assert_eq!(enc, b"attachment; filename=\"a.txt\"; filename*=UTF-8'en'b%20c.txt");
+            // SFV write_params 4..=32 direct slice dedup + invalid key rejection
+            let params_6: [ParamEntry<'_>; 6] = [
+                (b"k1", BareItem::Integer(1)), (b"k2", BareItem::Integer(2)),
+                (b"k3", BareItem::Integer(3)), (b"k4", BareItem::Integer(4)),
+                (b"k2", BareItem::Integer(20)), (b"k5", BareItem::Boolean(true)),
+            ];
+            let mut sfv_out = Vec::new();
+            encode_params(&params_6, &mut sfv_out).unwrap();
+            assert_eq!(sfv_out, b";k1=1;k2=20;k3=3;k4=4;k5");
+            assert_eq!(encode_params(&[(b"a", BareItem::Integer(1)), (b"b", BareItem::Integer(2)), (b"c", BareItem::Integer(3)), (b"BAD", BareItem::Integer(4))], &mut Vec::new()), Err(SfvError::InvalidKey));
+        }
     }
 }
