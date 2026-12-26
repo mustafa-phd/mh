@@ -175,4 +175,18 @@ compact_items! {
             }
         }
     }
+
+    pub fn check_split<D, Err: Debug>(dec: &mut D, wire: &[u8], step_sz: usize, mut step_fn: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, Err>, wire_read: impl Fn(&D) -> u64, is_done: impl Fn(&D) -> bool) -> Vec<u8> {
+        let (mut pos, mut end, mut out) = (0usize, step_sz.min(wire.len()), Vec::new());
+        while !is_done(dec) {
+            match step_fn(dec, &wire[pos..end]).unwrap() {
+                Step::Data { data, consumed } => { out.extend_from_slice(data); pos += consumed; }
+                Step::End { consumed, .. } => { pos += consumed; assert_eq!(wire_read(dec), pos as u64); break; }
+                Step::Incomplete { consumed } => { pos += consumed; end = (end + step_sz).min(wire.len()); }
+            }
+            assert_eq!(wire_read(dec), pos as u64);
+            if pos == end { end = (end + step_sz).min(wire.len()); }
+        }
+        assert!(is_done(dec)); out
+    }
 }
