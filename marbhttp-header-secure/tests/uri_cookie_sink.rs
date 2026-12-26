@@ -399,5 +399,72 @@ mod uri_rfc_guards {
             ids.clear();
             assert_eq!((ids.contiguous_below(), ids.len(), ids.contains(0), ids.contains(u64::MAX)), (0, 0, false, false));
         }
+        #[test] fn uri_normalize_path_overlap_and_deep_boundaries() {
+            use marbhttp_header_secure::uri::{normalize_path, Decoded, UriNormalizeError};
+            // Lengths 7..=17 clean paths (exercise 8..15 overlapping 2x8B SWAR path and 16B chunk boundary)
+            for len in 7..=17 {
+                let mut p = vec![b'a'; len];
+                p[0] = b'/';
+                let mut out = [0u8; 64];
+                let mut sink = SliceSink::new(&mut out);
+                let res = normalize_path(&p, &mut sink).unwrap();
+                assert_eq!(res, Decoded::Borrowed(p.as_slice()), "clean len={len}");
+            }
+            // /.hidden at lengths 8..=16 (dot not a dot-segment)
+            for len in 8..=16 {
+                let mut p = vec![b'x'; len];
+                p[0] = b'/'; p[1] = b'.';
+                let mut out = [0u8; 64];
+                let mut sink = SliceSink::new(&mut out);
+                assert_eq!(normalize_path(&p, &mut sink).unwrap(), Decoded::Borrowed(p.as_slice()), "hidden len={len}");
+            }
+            // Dirty bytes placed at every position across 8..=16 overlap boundary
+            for len in 8..=16 {
+                for pos in 1..len {
+                    // Literal NUL -> EmbeddedNul
+                    let mut p = vec![b'a'; len];
+                    p[0] = b'/'; p[pos] = 0x00;
+                    let mut out = [0u8; 64];
+                    assert_eq!(normalize_path(&p, &mut SliceSink::new(&mut out)), Err(UriNormalizeError::EmbeddedNul), "nul len={len} pos={pos}");
+                    // Double slash -> collapsed
+                    if pos + 1 < len {
+                        let mut p = vec![b'a'; len];
+                        p[0] = b'/'; p[pos] = b'/'; p[pos + 1] = b'/';
+                        let mut out = [0u8; 64];
+                        let mut sink = SliceSink::new(&mut out);
+                        assert_eq!(normalize_path(&p, &mut sink).unwrap(), Decoded::Written(len - if pos == 1 { 2 } else { 1 }), "double slash len={len} pos={pos}");
+                    }
+                    // Dot-segment "/." at end or "/./" -> normalized
+                    if pos + 2 < len {
+                        let mut p = vec![b'a'; len];
+                        p[0] = b'/'; p[pos] = b'/'; p[pos + 1] = b'.'; p[pos + 2] = b'/';
+                        let mut out = [0u8; 64];
+                        let mut sink = SliceSink::new(&mut out);
+                        assert!(matches!(normalize_path(&p, &mut sink).unwrap(), Decoded::Written(_)), "dotseg len={len} pos={pos}");
+                    }
+                    // Percent-encoded %41 -> 'A' and %00 -> EmbeddedNul
+                    if pos + 2 < len {
+                        let mut p = vec![b'a'; len];
+                        p[0] = b'/'; p[pos] = b'%'; p[pos + 1] = b'4'; p[pos + 2] = b'1';
+                        let mut out = [0u8; 64];
+                        let mut sink = SliceSink::new(&mut out);
+                        normalize_path(&p, &mut sink).unwrap();
+                        assert!(sink.as_slice().contains(&b'A'), "pct len={len} pos={pos}");
+                        p[pos + 1] = b'0'; p[pos + 2] = b'0';
+                        assert_eq!(normalize_path(&p, &mut SliceSink::new(&mut out)), Err(UriNormalizeError::EmbeddedNul), "pct nul len={len} pos={pos}");
+                    }
+                }
+            }
+            // Deep-path boundaries: 510, 511, 512 bytes (255, 256, 257 segments)
+            let p255: Vec<u8> = b"/a".repeat(255); // len 510, 255 segments -> OK
+            let p256: Vec<u8> = b"/a".repeat(256); // len 512, 256 segments -> OK
+            let p257: Vec<u8> = b"/a".repeat(257); // len 514, 257 segments -> PathTooDeep
+            let mut p511 = b"/a".repeat(255); p511.push(b'b'); // len 511 -> OK
+            let mut out = vec![0u8; 1024];
+            assert_eq!(normalize_path(&p255, &mut SliceSink::new(&mut out)).unwrap(), Decoded::Borrowed(p255.as_slice()));
+            assert_eq!(normalize_path(&p511, &mut SliceSink::new(&mut out)).unwrap(), Decoded::Borrowed(p511.as_slice()));
+            assert_eq!(normalize_path(&p256, &mut SliceSink::new(&mut out)).unwrap(), Decoded::Borrowed(p256.as_slice()));
+            assert_eq!(normalize_path(&p257, &mut SliceSink::new(&mut out)), Err(UriNormalizeError::PathTooDeep));
+        }
     }
 }

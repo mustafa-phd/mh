@@ -1143,7 +1143,7 @@ fn wave_13b_shared_helpers_and_huffman_checked() {
         (b"application/json; charset=utf-8", true, false),
         (b" leading-space", false, false),
         (b"trailing-space ", false, false),
-        (b"slow-tilde~here", false, false),
+        (b"slow-tilde~here", true, true),
     ] {
         let (mut enc_buf, mut dec) = ([0u8; 128], [0u8; 128]);
         let mut enc_sink = SliceSink::new(&mut enc_buf);
@@ -1170,8 +1170,8 @@ fn fused_huffman_flags_swar_pchar_priority_and_padded_arena() {
         (b"a\tb", HUFF_FLAG_HAS_OWS),
         (b"/v1/orders?limit=50&currency=USD", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR),
         (b"/v1/%20ok", HUFF_FLAG_CLEAN_VALUE),
-        (b"/v1/[a]", 0),
-        (b"a~b", 0),
+        (b"/v1/[a]", HUFF_FLAG_CLEAN_VALUE),
+        (b"a~b", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
         (b"a\x01b", 0),
     ] {
         let (mut enc_buf, mut dec) = ([0u8; 128], [0u8; 128]);
@@ -2895,7 +2895,7 @@ mod validate_and_auth_perf {
                 let elen = huffman_encode_into_slice(&plain, &mut enc).unwrap();
                 let mut out = vec![0u8; plain.len()];
                 let (n, fl) = huffman_decode_into_slice_checked(&enc[..elen], &mut out).unwrap();
-                assert_eq!((n, &out[..n], fl & HUFF_FLAG_CLEAN_VALUE), (plain.len(), plain.as_slice(), 0));
+                assert_eq!((n, &out[..n], fl & HUFF_FLAG_CLEAN_VALUE), (plain.len(), plain.as_slice(), HUFF_FLAG_CLEAN_VALUE));
                 let mut tiny = vec![0u8; plain.len() - 1];
                 assert_eq!(huffman_decode_into_slice_checked(&enc[..elen], &mut tiny), Err(HuffmanError::OutputTooLarge));
             }

@@ -46,7 +46,7 @@ compact_items! {
                 let (e0, e1, e2, e3) = (HUFFMAN_ENC[q[0] as usize], HUFFMAN_ENC[q[1] as usize], HUFFMAN_ENC[q[2] as usize], HUFFMAN_ENC[q[3] as usize]);
                 let (l0, l1, l2, l3) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32, (e2 & 0xff) as u32, (e3 & 0xff) as u32);
                 let (l01, c01, l23, c23) = (l0 + l1, ((e0 >> 8) << l1) | (e1 >> 8), l2 + l3, ((e2 >> 8) << l3) | (e3 >> 8));
-                if l01 + l23 < 64 { push_bits!((c01 << l23) | c23, l01 + l23); } else { for b in q { let e = HUFFMAN_ENC[b as usize]; push_bits!(e >> 8, (e & 0xff) as u32); } }
+                if l01 + l23 < 64 { push_bits!((c01 << l23) | c23, l01 + l23); } else { push_bits!(c01, l01); push_bits!(c23, l23); }
             }
             for &b in rem { let e = HUFFMAN_ENC[b as usize]; push_bits!(e >> 8, (e & 0xff) as u32); }
             if acc_bits > 0 { let ($tail, $tb) = ((acc_bits as usize).div_ceil(8), ((acc << (64 - acc_bits)) | (u64::MAX >> acc_bits)).to_be_bytes()); $emit_tail }
@@ -78,8 +78,9 @@ compact_items! {
             if b >= SLOW_MIN_BITS {
                 let si = b - SLOW_MIN_BITS;
                 (first_code[si], end_code[si]) = (if code < first_code[si] { code } else { first_code[si] }, if code + 1 > end_code[si] { code + 1 } else { end_code[si] });
-            } else {
-                assert!(sym >= 0x20 && sym <= 0x7e); let (start, span, mut i) = ((code as usize) << (FAST_BITS - bits as u32), 1usize << (FAST_BITS - bits as u32), 0);
+            }
+            if (bits as u32) <= FAST_BITS && sym >= 0x20 && sym <= 0x7e {
+                let (start, span, mut i) = ((code as usize) << (FAST_BITS - bits as u32), 1usize << (FAST_BITS - bits as u32), 0);
                 while i < span { assert!(one[start + i].1 == 0); (one[start + i], i) = ((sym as u8, bits), i + 1); }
             }
             sym += 1;
@@ -95,7 +96,7 @@ compact_items! {
         sym = 0; while sym < 257 { let (code, bits) = (HUFFMAN_CODES[sym], HUFFMAN_LENS[sym]); if (bits as usize) >= SLOW_MIN_BITS { let si = (bits as usize) - SLOW_MIN_BITS; slow_syms[(base_off[si] as usize) + (code - first_code[si]) as usize] = sym as u16; } sym += 1; }
         HuffmanTables { fast, first_code, end_code, base_off, slow_syms } }
     static TABLES: HuffmanTables = build_tables();
-    #[doc = "Returns the exact byte length of `input` when RFC 7541/9204 Huffman-encoded."] #[inline] pub fn huffman_encoded_len(input: &[u8]) -> usize { (input.iter().map(|&b| (HUFFMAN_ENC[b as usize] & 0xff) as usize).sum::<usize>() + 7) >> 3 }
+    #[doc = "Returns the exact byte length of `input` when RFC 7541/9204 Huffman-encoded."] #[inline] pub fn huffman_encoded_len(input: &[u8]) -> usize { (input.iter().map(|&b| HUFFMAN_LENS[b as usize] as usize).sum::<usize>() + 7) >> 3 }
     #[inline(always)] pub(crate) fn huffman_encode_into_slice_padded(input: &[u8], dst: &mut [u8], max_out: usize) -> Option<usize> {
         let mut rem_dst = dst.get_mut(..max_out + 8)?; encode_bits_bf64!(input,
             (b8, do_flush) => { *rem_dst.first_chunk_mut::<8>()? = b8; rem_dst = &mut rem_dst[do_flush << 3..]; },
@@ -174,7 +175,7 @@ compact_items! {
         }}; }
         macro_rules! emit_slow { () => {{
             if has_more!() && st.br.avail < 30 { refill_res!(); } let (sym, s, cc) = decode_slow(st.br.bits, st.br.avail)?;
-            cc_acc |= cc; all_vchar = false;
+            cc_acc |= cc; all_vchar &= (0x20..=0x7e).contains(&sym);
             bail_if!(out.is_empty(), HuffmanError::OutputTooLarge); out[0] = sym; (out, st.br.bits, st.br.avail) = (&mut out[1..], st.br.bits << s, st.br.avail - s);
         }}; } loop {
             while let Some(dst4) = out.first_chunk_mut::<4>() {

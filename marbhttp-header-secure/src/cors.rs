@@ -61,20 +61,20 @@ compact_items! {
             let parsed = uri::parse_authority_no_empty_port(auth).ok_or(CorsError::InvalidOrigin)?;
             Ok(Self::Tuple { scheme, host: parsed.host_slice(auth), host_kind: parsed.kind(), port: parsed.port() }) }
         #[doc = "Parses an RFC 6454 / Fetch `Origin` header value (`null` or `scheme://host[:port]`)."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); if s == b"null" { Ok(Self::Null) } else { Self::parse_tuple_trimmed(s) } }
-        #[doc = "Transactionally serializes this [`Origin`] into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-            write_atomic(out, |s| match *self {
-                Self::Null => Ok(s.try_extend_from_slice(b"null")?),
-                Self::Tuple { scheme, host, port, .. } => {
-                    ensure!(uri::scheme_valid(scheme), CorsError::InvalidOrigin);
-                    let a = uri::parse_authority_no_empty_port(host).ok_or(CorsError::InvalidOrigin)?;
-                    ensure!(a.host_slice(host).len() == host.len() && a.port().is_none(), CorsError::InvalidOrigin);
-                    s.try_extend_from_slice(scheme)?; s.try_extend_from_slice(b"://")?; s.try_extend_from_slice(host)?;
-                    if let Some(p) = port { s.try_push(b':')?; write_u64_sink(p as u64, s)?; } Ok(()) }
-            }) } }
+        #[inline(always)] fn write_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), CorsError> { match *self {
+            Self::Null => Ok(s.try_extend_from_slice(b"null")?),
+            Self::Tuple { scheme, host, port, .. } => {
+                ensure!(uri::scheme_valid(scheme), CorsError::InvalidOrigin);
+                let a = uri::parse_authority_no_empty_port(host).ok_or(CorsError::InvalidOrigin)?;
+                ensure!(a.host_slice(host).len() == host.len() && a.port().is_none(), CorsError::InvalidOrigin);
+                s.try_extend_from_slice(scheme)?; s.try_extend_from_slice(b"://")?; s.try_extend_from_slice(host)?;
+                if let Some(p) = port { s.try_push(b':')?; write_u64_sink(p as u64, s)?; } Ok(()) }
+        } }
+        #[doc = "Transactionally serializes this [`Origin`] into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> { write_atomic(out, |s| self.write_into(s)) } }
     #[doc = "Parses an RFC 6454 / Fetch `Origin` header value."] #[inline] pub fn parse_origin(input: &[u8]) -> Result<Origin<'_>, CorsError> { Origin::parse(input) }
     impl<'a> AccessControlAllowOrigin<'a> {
         #[doc = "Parses an `Access-Control-Allow-Origin` header value (`*`, `null`, or exact origin tuple)."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); if s == b"*" { Ok(Self::Any) } else if s == b"null" { Ok(Self::Null) } else { Ok(Self::Origin(Origin::parse_tuple_trimmed(s)?)) } }
-        #[doc = "Transactionally serializes this `Access-Control-Allow-Origin` value into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> { write_atomic(out, |s| match *self { Self::Any => Ok(s.try_push(b'*')?), Self::Null => Ok(s.try_extend_from_slice(b"null")?), Self::Origin(orig) => { orig.encode(s)?; Ok(()) } }) }
+        #[doc = "Transactionally serializes this `Access-Control-Allow-Origin` value into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> { write_atomic(out, |s| match *self { Self::Any => Ok(s.try_push(b'*')?), Self::Null => Ok(s.try_extend_from_slice(b"null")?), Self::Origin(orig) => orig.write_into(s) }) }
     }
     #[doc = "Parses an `Access-Control-Allow-Origin` header value."] #[inline] pub fn parse_allow_origin(input: &[u8]) -> Result<AccessControlAllowOrigin<'_>, CorsError> { AccessControlAllowOrigin::parse(input) }
     #[doc = "Parses `Access-Control-Allow-Credentials`, accepting only strict case-sensitive `true`."] #[inline] pub fn parse_allow_credentials(input: &[u8]) -> Result<bool, CorsError> { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); ensure!(s == b"true", CorsError::InvalidCredentials); Ok(true) }

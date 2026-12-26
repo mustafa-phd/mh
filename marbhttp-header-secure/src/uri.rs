@@ -398,24 +398,35 @@ compact_items! {
         bail_if!((hi | lo) == 0xFF, UriNormalizeError::InvalidPercentEncoding); let d = (hi << 4) | lo; bail_if!(d == 0, UriNormalizeError::EmbeddedNul); Ok(d) }
     #[inline(always)] fn is_dot_segment_at(p: &[u8], d: usize) -> bool { match p.get(d + 1) { None | Some(b'/') => true, Some(b'.') => matches!(p.get(d + 2), None | Some(b'/')), _ => false } }
     #[inline(always)] fn path_bad_pct_nul16(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = 1u8.saturating_sub(b) | 1u8.saturating_sub(b ^ b'%'); } r }
-    #[inline(always)] fn scan_path_chunk16<const NORM: bool>(path: &[u8], off: usize, c: &[u8; 16], prev_sl: bool, slashes: &mut usize) -> Result<(Option<usize>, bool), UriNormalizeError> {
+    #[inline(always)] fn scan_path_chunk16<const NORM: bool, const COUNT_SL: bool>(path: &[u8], off: usize, c: &[u8; 16], prev_sl: bool, slashes: &mut usize) -> Result<(Option<usize>, bool), UriNormalizeError> {
         let zp = path_bad_pct_nul16(c);
         if !NORM { if !crate::is_nonzero16(zp) { return Ok((None, false)); } bail_if!(byte_mask_16(c, 0) != 0, UriNormalizeError::EmbeddedNul); return Ok((Some(off + byte_mask_16(c, b'%').trailing_zeros() as usize), false)); }
-        let (sm, dm) = (byte_mask_16(c, b'/'), byte_mask_16(c, b'.')); *slashes += sm.count_ones() as usize; let aft = (sm << 1) | u16::from(prev_sl); let (dd, mut da) = (aft & sm, aft & dm);
+        let (sm, dm) = (byte_mask_16(c, b'/'), byte_mask_16(c, b'.')); if COUNT_SL { *slashes += sm.count_ones() as usize; } let aft = (sm << 1) | u16::from(prev_sl); let (dd, mut da) = (aft & sm, aft & dm);
         if !crate::is_nonzero16(zp) && (dd | da) == 0 { return Ok((None, (sm >> 15) != 0)); } bail_if!(byte_mask_16(c, 0) != 0, UriNormalizeError::EmbeddedNul);
         let pm = byte_mask_16(c, b'%'); let mut dirty = if pm != 0 { off + pm.trailing_zeros() as usize } else { usize::MAX }; if dd != 0 { dirty = dirty.min(off + dd.trailing_zeros() as usize); }
         while da != 0 { let at = off + da.trailing_zeros() as usize; if at >= dirty { break; } else if is_dot_segment_at(path, at) { dirty = at; break; } da &= da - 1; }
         Ok(((dirty != usize::MAX).then_some(dirty), (sm >> 15) != 0)) }
-    #[inline(always)] fn scan_path_swar<const NORM: bool>(path: &[u8], mut prev_sl: bool) -> Result<(Option<usize>, usize), UriNormalizeError> {
+    #[inline(always)] fn scan_path_swar<const NORM: bool, const COUNT_SL: bool>(path: &[u8], mut prev_sl: bool) -> Result<(Option<usize>, usize), UriNormalizeError> {
         let (len, mut slashes) = (path.len(), 0usize); if len >= 16 {
             let ((chunks, rem), mut i) = (path.as_chunks::<16>(), 0usize);
-            for c in chunks { let (d, ns) = scan_path_chunk16::<NORM>(path, i, c, prev_sl, &mut slashes)?; if d.is_some() { return Ok((d, slashes)); } (prev_sl, i) = (ns, i + 16); }
-            if !rem.is_empty() { let (tail, mut rem_sl) = (len - 16, 0usize); let d = scan_path_chunk16::<NORM>(path, tail, chunk16(path, tail), if tail == 0 { prev_sl } else { path[tail - 1] == b'/' }, &mut rem_sl)?.0; if NORM && d.is_none() { slashes += (byte_mask_16(chunk16(path, tail), b'/') >> (i - tail)).count_ones() as usize; } return Ok((d, slashes)); }
+            for c in chunks { let (d, ns) = scan_path_chunk16::<NORM, COUNT_SL>(path, i, c, prev_sl, &mut slashes)?; if d.is_some() { return Ok((d, slashes)); } (prev_sl, i) = (ns, i + 16); }
+            if !rem.is_empty() { let (tail, mut rem_sl) = (len - 16, 0usize); let d = scan_path_chunk16::<NORM, false>(path, tail, chunk16(path, tail), if tail == 0 { prev_sl } else { path[tail - 1] == b'/' }, &mut rem_sl)?.0; if NORM && COUNT_SL && d.is_none() { slashes += (byte_mask_16(chunk16(path, tail), b'/') >> (i - tail)).count_ones() as usize; } return Ok((d, slashes)); }
             return Ok((None, slashes));
-        } for (i, &b) in path.iter().enumerate() {
+        }
+        if !COUNT_SL && !prev_sl && len >= 8 {
+            let (w0, w1) = (read_le_u64(path, 0), read_le_u64(path, len - 8));
+            let mut m = _swar::word_has_mask(w0, 0) | _swar::word_has_mask(w0, b'%') | _swar::word_has_mask(w1, 0) | _swar::word_has_mask(w1, b'%');
+            if NORM {
+                let (s0, d0) = (_swar::word_has_mask(w0, b'/'), _swar::word_has_mask(w0, b'.'));
+                let (s1, d1) = (_swar::word_has_mask(w1, b'/'), _swar::word_has_mask(w1, b'.'));
+                m |= ((s0 << 8) & (s0 | d0)) | ((s1 << 8) & (s1 | d1));
+            }
+            if m == 0 { return Ok((None, 0)); }
+        }
+        for (i, &b) in path.iter().enumerate() {
             bail_if!(b == 0, UriNormalizeError::EmbeddedNul); if b == b'%' { return Ok((Some(i), slashes)); }
             if NORM { if b == b'/' { if prev_sl { return Ok((Some(i), slashes)); } (prev_sl, slashes) = (true, slashes + 1); } else { if prev_sl && b == b'.' && is_dot_segment_at(path, i) { return Ok((Some(i), slashes)); } prev_sl = false; } } } Ok((None, slashes)) }
-    #[inline(always)] fn scan_pct_or_nul_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> { Ok(scan_path_swar::<false>(input, false)?.0) }
+    #[inline(always)] fn scan_pct_or_nul_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> { Ok(scan_path_swar::<false, false>(input, false)?.0) }
     #[cold] #[inline(never)] fn percent_decode_slow<S: ByteSink + ?Sized>(input: &[u8], first_pct: usize, out: &mut S) -> Result<usize, UriNormalizeError> {
         out.reserve(input.len()); write_atomic(out, |o| {
             if first_pct > 0 { o.try_extend_from_slice(&input[..first_pct])?; } let (mut i, len) = (first_pct, input.len()); while i < len {
@@ -426,10 +437,13 @@ compact_items! {
     #[doc = "Percent-decodes `input` (RFC 3986 §2.1) using a single-pass SWAR fast path and O(1) hex LUT."] #[inline] pub fn percent_decode<'a, S: ByteSink + ?Sized>(input: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> { match scan_pct_or_nul_swar(input)? { None => Ok(Decoded::Borrowed(input)), Some(p) => Ok(Decoded::Written(percent_decode_slow(input, p, out)?)) } }
     #[doc = "Percent-decodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when no `%` is present."] #[inline] pub fn percent_decode_slice<'a>(input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> { decoded_to_slice(input, buf, percent_decode) }
     #[doc = "Percent-decodes `input`, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when decoded."] #[cfg(feature = "alloc")] #[inline] pub fn percent_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> { decoded_to_cow(input, percent_decode) }
+    #[cold] #[inline(never)] fn find_dirty_path_deep(path: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
+        let (dirty, slashes) = scan_path_swar::<true, true>(path, false)?; if dirty.is_some() { return Ok(dirty); }
+        bail_if!(slashes + usize::from(path[0] != b'/') - usize::from(path[path.len() - 1] == b'/') > MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); Ok(None) }
     #[inline(always)] fn find_dirty_path_swar(path: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
         if path.is_empty() { return Ok(None); } bail_if!(path[0] == 0, UriNormalizeError::EmbeddedNul); if path[0] == b'.' && is_dot_segment_at(path, 0) { return Ok(Some(0)); }
-        let (dirty, slashes) = scan_path_swar::<true>(path, false)?; if dirty.is_some() { return Ok(dirty); }
-        if path.len() >= MAX_NORMALIZE_DEPTH * 2 - 1 { bail_if!(slashes + usize::from(path[0] != b'/') - usize::from(path[path.len() - 1] == b'/') > MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep); } Ok(None) }
+        if path.len() >= MAX_NORMALIZE_DEPTH * 2 - 1 { return find_dirty_path_deep(path); }
+        Ok(scan_path_swar::<true, false>(path, false)?.0) }
     #[inline(always)] fn next_decoded_byte(path: &[u8], i: &mut usize) -> Result<Option<u8>, UriNormalizeError> { let Some(&b) = path.get(*i) else { return Ok(None) }; bail_if!(b == 0, UriNormalizeError::EmbeddedNul); if b == b'%' { let d = decode_pct(path, *i)?; *i += 3; return Ok(Some(d)); } *i += 1; Ok(Some(b)) }
     #[inline(always)] fn scan_seg_delim_swar(path: &[u8], mut i: usize) -> Result<usize, UriNormalizeError> {
         while i + 8 <= path.len() { let w = read_le_u64(path, i); let m = _swar::word_has_mask(w, 0) | _swar::word_has_mask(w, b'/') | _swar::word_has_mask(w, b'%'); if m != 0 { let idx = i + (m.trailing_zeros() >> 3) as usize; bail_if!(path[idx] == 0, UriNormalizeError::EmbeddedNul); return Ok(idx); } i += 8; }
@@ -505,7 +519,7 @@ compact_items! {
                 return normalize_resume_deep_loop(path, &seg_starts, i, &buf[..len as usize], o);
             } Ok(()) }) }
     #[doc = "Normalizes an RFC 3986 URI path with percent-decoding and §5.2.4 dot-segment resolution."] #[inline] pub fn normalize_path<'a, S: ByteSink + ?Sized>(path: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> { match find_dirty_path_swar(path)? { None => Ok(Decoded::Borrowed(path)), Some(dirty) => Ok(Decoded::Written(normalize_path_slow(path, dirty, out)?)) } }
-    #[doc = "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."] #[doc(hidden)] #[inline] pub fn _is_clean_path(path: &[u8]) -> bool { !path.is_empty() && path[0] == b'/' && matches!(scan_path_swar::<true>(path, false), Ok((None, _))) }
+    #[doc = "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."] #[doc(hidden)] #[inline] pub fn _is_clean_path(path: &[u8]) -> bool { !path.is_empty() && path[0] == b'/' && matches!(scan_path_swar::<true, false>(path, false), Ok((None, _))) }
     #[doc = "Normalizes an RFC 3986 URI path into a caller-supplied stack slice `buf`, returning `path` zero-copy on the fast path."] #[inline] pub fn normalize_path_slice<'a>(path: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> { decoded_to_slice(path, buf, normalize_path) }
     #[doc = "Normalizes an RFC 3986 URI path, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when rewritten."] #[cfg(feature = "alloc")] #[inline] pub fn normalize_path_cow(path: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> { decoded_to_cow(path, normalize_path) }
     #[inline] pub(crate) fn parse_authority_no_empty_port(s: &[u8]) -> Option<Authority> { (!s.is_empty() && s.last() != Some(&b':')).then(|| parse_authority_bytes(s).ok()).flatten() }

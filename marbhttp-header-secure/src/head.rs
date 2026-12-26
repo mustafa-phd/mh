@@ -78,49 +78,71 @@ compact_items! {
         }
         false
     }
-    #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.\n\nRemoves `Connection` plus non-protected field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection` tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`)."]
-    pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
+    #[inline(never)] fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
         let mut extra_known: u128 = 0;
-        let mut extra_buf: Vec<u8> = Vec::new();
-        let mut extra_spans: Vec<(usize, usize)> = Vec::new();
-        if headers.contains_key(KnownHeader::Connection) {
-            for val in headers.get_all(KnownHeader::Connection) {
-                for raw in val.split(|&b| b == b',') {
-                    let tok = trim_ows(raw);
-                    if tok.is_empty() { continue; }
-                    if let Some(kh) = classify_known_header(tok) {
-                        if !is_hop_by_hop_known(kh) && !is_protected_connection_target_known(kh) {
-                            extra_known |= 1u128 << kh.index();
-                        }
-                    } else if !eq_ascii_ci_fast(tok, b"close") && !eq_ascii_ci_fast(tok, b"keep-alive") && !eq_ascii_ci_fast(tok, b"proxy-connection") {
-                        let start = extra_buf.len();
-                        extra_buf.extend_from_slice(tok);
-                        extra_spans.push((start, extra_buf.len()));
+        let (mut stack_buf, mut stack_len) = ([0u8; 256], 0usize);
+        let (mut stack_spans, mut stack_count) = ([(0u16, 0u16); 16], 0usize);
+        let (mut spill_buf, mut spill_spans): (Vec<u8>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+        for val in headers.get_all(KnownHeader::Connection) {
+            for raw in val.split(|&b| b == b',') {
+                let tok = trim_ows(raw);
+                if tok.is_empty() { continue; }
+                if let Some(kh) = classify_known_header(tok) {
+                    if !is_hop_by_hop_known(kh) && !is_protected_connection_target_known(kh) {
+                        extra_known |= 1u128 << kh.index();
+                    }
+                } else if !eq_ascii_ci_fast(tok, b"close") && !eq_ascii_ci_fast(tok, b"keep-alive") && !eq_ascii_ci_fast(tok, b"proxy-connection") {
+                    if stack_count < 16 && stack_len + tok.len() <= 256 {
+                        stack_buf[stack_len..stack_len + tok.len()].copy_from_slice(tok);
+                        stack_spans[stack_count] = (stack_len as u16, (stack_len + tok.len()) as u16);
+                        stack_len += tok.len();
+                        stack_count += 1;
+                    } else {
+                        let start = spill_buf.len();
+                        spill_buf.extend_from_slice(tok);
+                        spill_spans.push((start, spill_buf.len()));
                     }
                 }
             }
         }
-        headers.remove(KnownHeader::Connection);
-        headers.remove(b"keep-alive");
-        headers.remove(b"proxy-connection");
-        headers.remove(KnownHeader::ProxyAuthenticate);
-        headers.remove(KnownHeader::ProxyAuthorization);
-        headers.remove(KnownHeader::Trailer);
-        headers.remove(KnownHeader::TransferEncoding);
-        headers.remove(KnownHeader::Upgrade);
-        if headers.contains_key(KnownHeader::Te) {
-            if keep_te_trailers && te_has_trailers(headers) {
-                let _ = headers.insert(KnownHeader::Te, b"trailers");
-            } else {
-                headers.remove(KnownHeader::Te);
-            }
-        }
+        let mut removed = false;
         while extra_known != 0 {
             let idx = extra_known.trailing_zeros() as usize;
             extra_known &= extra_known - 1;
-            if idx < KnownHeader::COUNT { headers.remove(KnownHeader::ALL[idx]); }
+            if idx < KnownHeader::COUNT { removed |= headers.remove_known_no_compact(KnownHeader::ALL[idx]); }
         }
-        for &(s, e) in &extra_spans { headers.remove(&extra_buf[s..e]); }
+        for &(s, e) in &stack_spans[..stack_count] { removed |= headers.remove_custom_no_compact(&stack_buf[s as usize..e as usize]); }
+        for &(s, e) in &spill_spans { removed |= headers.remove_custom_no_compact(&spill_buf[s..e]); }
+        removed
+    }
+    #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.\n\nRemoves `Connection` plus non-protected field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection` tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`)."]
+    pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
+        let mut removed = false;
+        let mut conn_it = headers.get_all(KnownHeader::Connection);
+        if let Some(first) = conn_it.next() {
+            let fast_only = conn_it.next().is_none() && { let t = trim_ows(first); eq_ascii_ci_fast(t, b"keep-alive") || eq_ascii_ci_fast(t, b"close") };
+            if !fast_only { removed |= remove_connection_nominated(headers); }
+            removed |= headers.remove_known_no_compact(KnownHeader::Connection);
+        }
+        removed |= headers.remove_custom_no_compact(b"keep-alive");
+        removed |= headers.remove_custom_no_compact(b"proxy-connection");
+        removed |= headers.remove_known_no_compact(KnownHeader::ProxyAuthenticate);
+        removed |= headers.remove_known_no_compact(KnownHeader::ProxyAuthorization);
+        removed |= headers.remove_known_no_compact(KnownHeader::Trailer);
+        removed |= headers.remove_known_no_compact(KnownHeader::TransferEncoding);
+        removed |= headers.remove_known_no_compact(KnownHeader::Upgrade);
+        if headers.contains_key(KnownHeader::Te) {
+            let mut te_it = headers.get_all(KnownHeader::Te);
+            let already_clean = keep_te_trailers && te_it.next().is_some_and(|v| v == b"trailers") && te_it.next().is_none();
+            if !already_clean {
+                if keep_te_trailers && te_has_trailers(headers) {
+                    let _ = headers.insert(KnownHeader::Te, b"trailers");
+                } else {
+                    removed |= headers.remove_known_no_compact(KnownHeader::Te);
+                }
+            }
+        }
+        if removed { headers.maybe_compact(); }
     }
 
     #[doc = "Owned HTTP/1.1 request head builder backed by [`HeaderMap`]."]
