@@ -264,6 +264,95 @@ items! {
         let res = conn.on_bdp_ping_ack(opaque, 200, max_win, &mut out).expect("bdp ack succeeds");
         if let Some(w) = res { assert!(w <= MAX_WINDOW_SIZE); }
     }
+    pub fn check_body_combinators_and_multipart_bounds(s: &[u8], seed_byte: u8) {
+        use marbhttp_body::{Body as _, Full};
+        use marbhttp_body_secure::multipart::{collect_multipart_bounded_with_rules, ContentRange, MultipartConstraints, MultipartError, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
+        let (a, b) = s.split_at(s.len() / 2);
+        let trls: &[(&[u8], &[u8])] = &[(b"X-Kani", b"1")];
+        let mut seen = 0usize;
+        let frames: Vec<_> = Full::new(a).chain(Full::new(b)).with_trailers(trls).fuse().inspect_frame(|_| seen += 1).into_frames().collect::<Result<_, _>>().expect("infallible combinators");
+        assert!(seen == frames.len() && seen >= 1);
+        let data: Vec<u8> = Full::new(a).chain(Full::new(b)).with_trailers(trls).into_data_iter().flat_map(|r| r.expect("infallible data").iter().copied()).collect();
+        assert_eq!(data.as_slice(), s);
+        let mcfg = SecureMultipartConfig::new();
+        let mut menc = SecureMultipartEncoder::from_random_bytes([seed_byte; 30], mcfg);
+        let mut wire = Vec::new();
+        menc.start_form_part(b"doc", None, None, [], &mut wire).expect("start part");
+        menc.write_body(s, &mut wire).expect("write body");
+        menc.finish(&mut wire).expect("finish");
+        let ok_rules = MultipartConstraints::allowlist_with_seed(7).with_field_limit("doc", s.len() as u64);
+        let parts = collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(menc.boundary(), mcfg).expect("dec"), &wire, 64, &ok_rules).expect("ok rules");
+        assert_eq!((parts.len(), parts[0].body.as_slice()), (1, s));
+        let deny = MultipartConstraints::allowlist_with_seed(7).allow_field("other");
+        assert_eq!(collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(menc.boundary(), mcfg).expect("dec"), &wire, 64, &deny), Err(MultipartError::FieldNotAllowed));
+        if !s.is_empty() {
+            let mut renc = SecureMultipartEncoder::from_random_bytes([seed_byte; 30], mcfg);
+            let mut rwire = Vec::new();
+            let end = (s.len() - 1) as u64;
+            renc.start_byterange_part(b"application/octet-stream", 0, end, s.len() as u64, &mut rwire).expect("start range");
+            renc.write_body(s, &mut rwire).expect("write range");
+            renc.finish(&mut rwire).expect("finish range");
+            let rparts = SecureMultipartDecoder::new(renc.boundary(), mcfg).expect("rdec").collect_bounded(&rwire, 64).expect("rcollect");
+            assert_eq!(rparts[0].content_range, Some(ContentRange::Bytes { start: 0, end, complete_len: Some(s.len() as u64) }));
+        }
+    }
+    pub fn check_h2_ping_strikes_and_extensions_bounds(ext_id: u16, ext_val: u32, ext_ty: u8, payload: &[u8]) {
+        use marbhttp_h2::{encode_frame, Frame, H2Event, Setting, SettingId};
+        let (mut srv, mut cli, mut wire) = (H2Connection::new(H2Config::new().with_require_preface(false)), H2Connection::new_client(H2Config::new().with_require_preface(false)), Vec::new());
+        if !matches!(SettingId::from_u16(ext_id), SettingId::Unknown(_)) {
+            assert_eq!(srv.send_local_settings_with_extensions(&[Setting { id: SettingId::from_u16(ext_id), value: ext_val }], &mut wire), Err(H2Error::ProtocolError));
+        } else {
+            srv.send_local_settings_with_extensions(&[Setting { id: SettingId::Unknown(ext_id), value: ext_val }], &mut wire).expect("ext settings");
+            assert_eq!(cli.feed_frame(&wire).expect("feed ext settings").0, H2Event::Settings { ack: false });
+            assert_eq!(cli.remote_extension_setting(ext_id), Some(ext_val));
+        }
+        let is_reserved = ext_ty <= 0x09 || matches!(ext_ty, 0x0a | 0x0c | 0x10 | 0x11);
+        if is_reserved {
+            assert_eq!(srv.register_extension_frame_type(ext_ty), Err(H2Error::ProtocolError));
+        } else {
+            wire.clear();
+            cli.send_extension_frame(ext_ty, 0, 1, payload, &mut wire).expect("send ext");
+            srv.register_extension_frame_type(ext_ty).expect("reg ext");
+            assert_eq!(srv.feed_frame(&wire).expect("feed ext").0, H2Event::ExtensionFrame { frame_type: ext_ty, flags: 0, stream_id: 1, payload });
+            srv.unregister_extension_frame_type(ext_ty);
+            assert_eq!(srv.feed_frame(&wire).expect("feed unreg").0, H2Event::Ignored { frame_type: FrameType::Unknown(ext_ty), stream_id: 1 });
+        }
+        let mut psrv = H2Connection::new(H2Config::new().with_require_preface(false).with_keep_alive_min_ping_interval_us(1000).with_keep_alive_max_ping_strikes(0).with_keep_alive_permit_without_stream(true));
+        let mut pf = Vec::new();
+        encode_frame(&Frame::Ping { ack: false, opaque_data: [1; 8] }, &mut pf).expect("ping enc");
+        psrv.record_activity(10_000);
+        psrv.feed_frame(&pf).expect("ping 1");
+        psrv.record_activity(10_100);
+        assert_eq!(psrv.feed_frame(&pf), Err(H2Error::PingStrikeLimitExceeded));
+    }
+    pub fn check_h3_masque_and_wt_draft15_bounds(s: &[u8], limit: u64) {
+        use marbhttp_h3::masque::{decode_h3_masque_datagram, decode_ip_capsule_raw, decode_masque_datagram, encode_h3_masque_datagram, encode_masque_datagram, CAPSULE_TYPE_ADDRESS_ASSIGN, CAPSULE_TYPE_ADDRESS_REQUEST, CAPSULE_TYPE_ROUTE_ADVERTISEMENT};
+        if let Ok((cid, pl)) = decode_masque_datagram(s) {
+            let mut buf = [0u8; 32];
+            let mut sink = SliceSink::new(&mut buf);
+            if encode_masque_datagram(cid, pl, &mut sink).is_ok() {
+                assert_eq!(decode_masque_datagram(sink.as_slice()), Ok((cid, pl)));
+            }
+        }
+        if let Ok((sid, cid, pl)) = decode_h3_masque_datagram(s) {
+            let mut buf = [0u8; 32];
+            let mut sink = SliceSink::new(&mut buf);
+            if encode_h3_masque_datagram(sid, cid, pl, &mut sink).is_ok() {
+                assert_eq!(decode_h3_masque_datagram(sink.as_slice()), Ok((sid, cid, pl)));
+            }
+        }
+        for cty in [CAPSULE_TYPE_ADDRESS_ASSIGN, CAPSULE_TYPE_ADDRESS_REQUEST, CAPSULE_TYPE_ROUTE_ADVERTISEMENT] {
+            let _ = decode_ip_capsule_raw(cty, s);
+        }
+        if limit <= MAX_VARINT {
+            for cap in [Capsule::WtMaxData { max_data: limit }, Capsule::WtMaxStreamsBidi { max_streams: limit }, Capsule::WtMaxStreamsUni { max_streams: limit }, Capsule::WtDataBlocked { limit }, Capsule::WtStreamsBlockedBidi { limit }, Capsule::WtStreamsBlockedUni { limit }] {
+                let mut cbuf = [0u8; 32];
+                let mut sink = SliceSink::new(&mut cbuf);
+                let w = encode_capsule(&cap, &mut sink).expect("wt d15 capsule encodes");
+                assert_eq!(decode_capsule(sink.as_slice(), 64), Ok((cap, w)));
+            }
+        }
+    }
 
     pub fn run_smoke_checks() {
         for s in [&b""[..], b"0", b"42", b"abc", b"18446744073709551615", b"18446744073709551616"] { check_content_length_bounds(s); }
@@ -296,6 +385,9 @@ items! {
         for s in [&b"\x00\x02hi"[..], b"\x05\x00", b"\xff", b""] { check_h2_capsule_bounds(s); }
         for s in [&b"0\r\n\r\n"[..], b"4\r\nWiki\r\n0\r\n\r\n", b"a=1&b=2", b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--bnd--\r\n", b""] { check_wave36a_body_and_compact_secure_bounds(s); }
         for (tc, ts, mw) in [(65_535u32, 65_535u32, 131_072u32), (262_144, 131_072, MAX_WINDOW_SIZE), (u32::MAX, u32::MAX, u32::MAX)] { check_h2_bdp_window_bounds(tc, ts, mw); }
+        for s in [&b""[..], b"a", b"hello"] { check_body_combinators_and_multipart_bounds(s, 0x5a); }
+        for (id, ty) in [(0x0001u16, 0x04u8), (0x4d44, 0x4d), (0x9001, 0x7f)] { check_h2_ping_strikes_and_extensions_bounds(id, 42, ty, b"ext"); }
+        for (s, lim) in [(&b"\x00hi"[..], 0u64), (b"\x00\x00ok", 64), (b"\x40\x40x", MAX_VARINT), (b"\x00\x04\x0a\x00\x00\x01\x20", MAX_VARINT + 1)] { check_h3_masque_and_wt_draft15_bounds(s, lim); }
     }
 }
 
@@ -307,7 +399,7 @@ mod kani {
     macro_rules! impl_arb_zero {
         ($($t:ty),+ $(,)?) => { $(impl Arbitrary for $t { fn any() -> Self { 0 } })+ };
     }
-    impl_arb_zero!(u8, u32, u64, usize);
+    impl_arb_zero!(u8, u16, u32, u64, usize);
     impl<const N: usize> Arbitrary for [u8; N] {
         fn any() -> Self {
             [0u8; N]
@@ -356,6 +448,9 @@ pub mod kani_harnesses {
         #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_h2_capsule_bounds() { let (buf, len) = any_buf::<6>(); check_h2_capsule_bounds(&buf[..len]); }
         #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_wave36a_body_and_compact_secure_bounds() { let (buf, len) = any_buf::<6>(); check_wave36a_body_and_compact_secure_bounds(&buf[..len]); }
         #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(8))] pub fn kani_h2_bdp_window_bounds() { check_h2_bdp_window_bounds(kani::any(), kani::any(), kani::any()); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_body_combinators_and_multipart_bounds() { let (buf, len) = any_buf::<6>(); check_body_combinators_and_multipart_bounds(&buf[..len], kani::any()); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(8))] pub fn kani_h2_ping_strikes_and_extensions_bounds() { let (buf, len) = any_buf::<4>(); check_h2_ping_strikes_and_extensions_bounds(kani::any(), kani::any(), kani::any(), &buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_h3_masque_and_wt_draft15_bounds() { let (buf, len) = any_buf::<8>(); check_h3_masque_and_wt_draft15_bounds(&buf[..len], kani::any()); }
     }
 }
 
