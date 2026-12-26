@@ -23,10 +23,7 @@ use crate::SizeHint;
 compact_items! {
     #[doc = "One streaming HTTP body frame: either payload [`Self::Data`] or trailing headers [`Self::Trailers`]."]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum BodyFrame<D, T = ()> {
-        #[doc = "Payload data chunk."] Data(D),
-        #[doc = "Trailing HTTP header block."] Trailers(T),
-    }
+    pub enum BodyFrame<D, T = ()> { #[doc = "Payload data chunk."] Data(D), #[doc = "Trailing HTTP header block."] Trailers(T) }
 
     impl<D, T> BodyFrame<D, T> {
         #[doc = "Creates a [`Self::Data`] frame."] #[inline(always)] pub const fn data(buf: D) -> Self { Self::Data(buf) }
@@ -39,8 +36,7 @@ compact_items! {
         #[doc = "Unwraps the trailers, or returns `Err(self)` if this frame is data."] #[inline(always)] pub fn into_trailers(self) -> Result<T, Self> { match self { Self::Trailers(t) => Ok(t), other => Err(other) } }
     }
 
-    #[doc = "Result returned by [`Body::next_frame`]."]
-    pub type NextFrame<D, T, E> = Result<Option<BodyFrame<D, T>>, E>;
+    #[doc = "Result returned by [`Body::next_frame`]."] pub type NextFrame<D, T, E> = Result<Option<BodyFrame<D, T>>, E>;
     type EmptyMarker<D, T, E> = PhantomData<fn() -> (D, T, E)>;
 
     #[doc = "Zero-overhead synchronous streaming HTTP body trait yielding [`BodyFrame`] items and [`SizeHint`] bounds."]
@@ -48,212 +44,108 @@ compact_items! {
         #[doc = "Payload chunk type yielded by [`BodyFrame::Data`]."] type Data: AsRef<[u8]>;
         #[doc = "Trailer block type yielded by [`BodyFrame::Trailers`]."] type Trailers;
         #[doc = "Error type returned if reading the next frame fails."] type Error;
-
-        #[doc = "Pulls the next [`BodyFrame`] from this body, returning `Ok(None)` when exhausted."]
-        fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error>;
-
-        #[doc = "Returns `true` when the body is known to yield no more frames."]
-        #[inline] fn is_end_stream(&self) -> bool { false }
-
-        #[doc = "Returns remaining payload size bounds (`lower`..=`upper`)."]
-        #[inline] fn size_hint(&self) -> SizeHint { SizeHint::default() }
-
-        #[doc = "Wraps this body in a [`Limited`] combinator rejecting payloads exceeding `limit` bytes."]
-        #[inline(always)] fn limited(self, limit: u64) -> Limited<Self> where Self: Sized { Limited::new(self, limit) }
-
-        #[doc = "Wraps this body in a [`MapFrame`] combinator transforming each yielded [`BodyFrame`]."]
-        #[inline(always)] fn map_frame<F, D2, T2>(self, f: F) -> MapFrame<Self, F> where Self: Sized, D2: AsRef<[u8]>, F: FnMut(BodyFrame<Self::Data, Self::Trailers>) -> BodyFrame<D2, T2> { MapFrame::new(self, f) }
-
-        #[cfg(feature = "alloc")]
-        #[doc = "Wraps this body in a [`Collect`] combinator that gathers all data and trailers into a [`CollectedBody`]."]
-        #[inline(always)] fn collect(self) -> Collect<Self> where Self: Sized, Self::Trailers: IntoCollectedTrailers { Collect::new(self) }
+        #[doc = "Pulls the next [`BodyFrame`] from this body, returning `Ok(None)` when exhausted."] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error>;
+        #[doc = "Returns `true` when the body is known to yield no more frames."] #[inline] fn is_end_stream(&self) -> bool { false }
+        #[doc = "Returns remaining payload size bounds (`lower`..=`upper`)."] #[inline] fn size_hint(&self) -> SizeHint { SizeHint::default() }
+        #[doc = "Wraps this body in a [`Limited`] combinator rejecting payloads exceeding `limit` bytes."] #[inline(always)] fn limited(self, limit: u64) -> Limited<Self> where Self: Sized { Limited::new(self, limit) }
+        #[doc = "Wraps this body in a [`MapFrame`] combinator transforming each yielded [`BodyFrame`]."] #[inline(always)] fn map_frame<F, D2, T2>(self, f: F) -> MapFrame<Self, F> where Self: Sized, D2: AsRef<[u8]>, F: FnMut(BodyFrame<Self::Data, Self::Trailers>) -> BodyFrame<D2, T2> { MapFrame::new(self, f) }
+        #[cfg(feature = "alloc")] #[doc = "Wraps this body in a [`Collect`] combinator that gathers all data and trailers into a [`CollectedBody`]."] #[inline(always)] fn collect(self) -> Collect<Self> where Self: Sized, Self::Trailers: IntoCollectedTrailers { Collect::new(self) }
     }
 
     impl<B: Body + ?Sized> Body for &mut B {
-        type Data = B::Data;
-        type Trailers = B::Trailers;
-        type Error = B::Error;
+        type Data = B::Data; type Trailers = B::Trailers; type Error = B::Error;
         #[inline(always)] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> { (**self).next_frame() }
         #[inline(always)] fn is_end_stream(&self) -> bool { (**self).is_end_stream() }
         #[inline(always)] fn size_hint(&self) -> SizeHint { (**self).size_hint() }
     }
 
     #[doc = "A [`Body`] that is always empty and yields no frames."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct Empty<D = &'static [u8], T = (), E = Infallible> { _marker: EmptyMarker<D, T, E> }
-
-    impl<D, T, E> Empty<D, T, E> {
-        #[doc = "Creates a new empty body."] #[inline(always)] pub const fn new() -> Self { Self { _marker: PhantomData } }
-    }
-
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Empty<D = &'static [u8], T = (), E = Infallible> { _marker: EmptyMarker<D, T, E> }
+    impl<D, T, E> Empty<D, T, E> { #[doc = "Creates a new empty body."] #[inline(always)] pub const fn new() -> Self { Self { _marker: PhantomData } } }
     impl<D, T, E> Default for Empty<D, T, E> { #[inline(always)] fn default() -> Self { Self::new() } }
-
     impl<D: AsRef<[u8]>, T, E> Body for Empty<D, T, E> {
-        type Data = D;
-        type Trailers = T;
-        type Error = E;
+        type Data = D; type Trailers = T; type Error = E;
         #[inline(always)] fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> { Ok(None) }
         #[inline(always)] fn is_end_stream(&self) -> bool { true }
         #[inline(always)] fn size_hint(&self) -> SizeHint { SizeHint::with_exact(0) }
     }
 
     #[doc = "A [`Body`] consisting of a single complete payload chunk."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct Full<D, T = (), E = Infallible> { data: Option<D>, _marker: PhantomData<fn() -> (T, E)> }
-
-    impl<D: AsRef<[u8]>> Full<D, (), Infallible> {
-        #[doc = "Creates a new single-chunk body (empty input yields no frames)."]
-        #[inline(always)] pub fn new(data: D) -> Self { Self { data: (!data.as_ref().is_empty()).then_some(data), _marker: PhantomData } }
-    }
-
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Full<D, T = (), E = Infallible> { data: Option<D>, _marker: PhantomData<fn() -> (T, E)> }
+    impl<D: AsRef<[u8]>> Full<D, (), Infallible> { #[doc = "Creates a new single-chunk body (empty input yields no frames)."] #[inline(always)] pub fn new(data: D) -> Self { Self { data: (!data.as_ref().is_empty()).then_some(data), _marker: PhantomData } } }
     impl<D: AsRef<[u8]>, T, E> Default for Full<D, T, E> { #[inline(always)] fn default() -> Self { Self { data: None, _marker: PhantomData } } }
-
     impl<D: AsRef<[u8]>, T, E> Body for Full<D, T, E> {
-        type Data = D;
-        type Trailers = T;
-        type Error = E;
+        type Data = D; type Trailers = T; type Error = E;
         #[inline(always)] fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> { Ok(self.data.take().map(BodyFrame::Data)) }
         #[inline(always)] fn is_end_stream(&self) -> bool { self.data.is_none() }
         #[inline(always)] fn size_hint(&self) -> SizeHint { SizeHint::with_exact(self.data.as_ref().map_or(0, |d| d.as_ref().len() as u64)) }
     }
 
     #[doc = "Error returned when a [`Limited`] body exceeds its configured maximum byte limit."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct LengthLimitError { #[doc = "Configured maximum payload byte limit that was exceeded."] pub limit: u64 }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct LengthLimitError { #[doc = "Configured maximum payload byte limit that was exceeded."] pub limit: u64 }
     impl fmt::Display for LengthLimitError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "body length limit exceeded (max {} bytes)", self.limit) } }
     impl core::error::Error for LengthLimitError {}
 
     #[doc = "Error returned by [`Limited`]: either an inner body error or a [`LengthLimitError`]."]
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum LimitedError<E> {
-        #[doc = "Error produced by the wrapped inner [`Body`]."] Inner(E),
-        #[doc = "Body payload exceeded the configured byte limit."] LimitExceeded(LengthLimitError),
-    }
+    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum LimitedError<E> { #[doc = "Error produced by the wrapped inner [`Body`]."] Inner(E), #[doc = "Body payload exceeded the configured byte limit."] LimitExceeded(LengthLimitError) }
+    impl<E: fmt::Display> fmt::Display for LimitedError<E> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { Self::Inner(e) => fmt::Display::fmt(e, f), Self::LimitExceeded(e) => fmt::Display::fmt(e, f) } } }
+    impl<E: core::error::Error + 'static> core::error::Error for LimitedError<E> { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::Inner(e) => Some(e), Self::LimitExceeded(e) => Some(e) } } }
 
-    impl<E: fmt::Display> fmt::Display for LimitedError<E> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self { Self::Inner(e) => fmt::Display::fmt(e, f), Self::LimitExceeded(e) => fmt::Display::fmt(e, f) }
-        }
-    }
-    impl<E: core::error::Error + 'static> core::error::Error for LimitedError<E> {
-        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::Inner(e) => Some(e), Self::LimitExceeded(e) => Some(e) } }
-    }
+    macro_rules! impl_inner_accessors { () => {
+        #[doc = "Returns a shared reference to the inner body."] #[inline(always)] pub const fn get_ref(&self) -> &B { &self.inner }
+        #[doc = "Returns a mutable reference to the inner body."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut B { &mut self.inner }
+        #[doc = "Unwraps and returns the inner body."] #[inline(always)] pub fn into_inner(self) -> B { self.inner }
+    }; }
 
     #[doc = "Streaming [`Body`] combinator enforcing a hard upper bound on cumulative payload bytes."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct Limited<B> { inner: B, limit: u64, remaining: u64 }
-
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Limited<B> { inner: B, limit: u64, remaining: u64 }
     impl<B> Limited<B> {
         #[doc = "Wraps `inner` with a maximum payload byte budget of `limit`."] #[inline(always)] pub const fn new(inner: B, limit: u64) -> Self { Self { inner, limit, remaining: limit } }
         #[doc = "Returns the configured maximum byte limit."] #[inline(always)] pub const fn limit(&self) -> u64 { self.limit }
         #[doc = "Returns remaining allowed payload bytes."] #[inline(always)] pub const fn remaining(&self) -> u64 { self.remaining }
-        #[doc = "Returns a shared reference to the inner body."] #[inline(always)] pub const fn get_ref(&self) -> &B { &self.inner }
-        #[doc = "Returns a mutable reference to the inner body."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut B { &mut self.inner }
-        #[doc = "Unwraps and returns the inner body."] #[inline(always)] pub fn into_inner(self) -> B { self.inner }
+        impl_inner_accessors!();
     }
-
     impl<B: Body> Body for Limited<B> {
-        type Data = B::Data;
-        type Trailers = B::Trailers;
-        type Error = LimitedError<B::Error>;
-
-        #[inline]
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+        type Data = B::Data; type Trailers = B::Trailers; type Error = LimitedError<B::Error>;
+        #[inline] fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
             match self.inner.next_frame().map_err(LimitedError::Inner)? {
-                Some(BodyFrame::Data(d)) => {
-                    let len = d.as_ref().len() as u64;
-                    if len > self.remaining {
-                        return Err(LimitedError::LimitExceeded(LengthLimitError { limit: self.limit }));
-                    }
-                    self.remaining -= len;
-                    Ok(Some(BodyFrame::Data(d)))
-                }
+                Some(BodyFrame::Data(d)) => { let len = d.as_ref().len() as u64; if len > self.remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: self.limit })); } self.remaining -= len; Ok(Some(BodyFrame::Data(d))) }
                 Some(BodyFrame::Trailers(t)) => Ok(Some(BodyFrame::Trailers(t))),
                 None => Ok(None),
             }
         }
-
         #[inline(always)] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
-
-        #[inline(always)]
-        fn size_hint(&self) -> SizeHint {
-            let h = self.inner.size_hint();
-            let upper = h.upper.map_or(self.remaining, |u| u.min(self.remaining));
-            SizeHint::new(h.lower.min(self.remaining), Some(upper))
-        }
+        #[inline(always)] fn size_hint(&self) -> SizeHint { let h = self.inner.size_hint(); SizeHint::new(h.lower.min(self.remaining), Some(h.upper.map_or(self.remaining, |u| u.min(self.remaining)))) }
     }
 
     #[doc = "Streaming [`Body`] combinator applying a mapping closure `F` to every yielded [`BodyFrame`]."]
-    #[derive(Clone, Copy, Debug)]
-    pub struct MapFrame<B, F> { inner: B, f: F }
-
+    #[derive(Clone, Copy, Debug)] pub struct MapFrame<B, F> { inner: B, f: F }
     impl<B, F> MapFrame<B, F> {
         #[doc = "Creates a new [`MapFrame`] combinator over `inner` and mapping function `f`."] #[inline(always)] pub const fn new(inner: B, f: F) -> Self { Self { inner, f } }
-        #[doc = "Returns a shared reference to the inner body."] #[inline(always)] pub const fn get_ref(&self) -> &B { &self.inner }
-        #[doc = "Returns a mutable reference to the inner body."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut B { &mut self.inner }
-        #[doc = "Unwraps and returns the inner body."] #[inline(always)] pub fn into_inner(self) -> B { self.inner }
+        impl_inner_accessors!();
     }
-
-    impl<B, F, D2, T2> Body for MapFrame<B, F>
-    where
-        B: Body,
-        D2: AsRef<[u8]>,
-        F: FnMut(BodyFrame<B::Data, B::Trailers>) -> BodyFrame<D2, T2>,
-    {
-        type Data = D2;
-        type Trailers = T2;
-        type Error = B::Error;
+    impl<B: Body, F: FnMut(BodyFrame<B::Data, B::Trailers>) -> BodyFrame<D2, T2>, D2: AsRef<[u8]>, T2> Body for MapFrame<B, F> {
+        type Data = D2; type Trailers = T2; type Error = B::Error;
         #[inline] fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> { self.inner.next_frame().map(|opt| opt.map(&mut self.f)) }
         #[inline(always)] fn is_end_stream(&self) -> bool { self.inner.is_end_stream() }
         #[inline(always)] fn size_hint(&self) -> SizeHint { self.inner.size_hint() }
     }
 
-    #[cfg(feature = "alloc")]
-    #[doc = "Conversion trait for appending [`Body::Trailers`] frames into a [`CollectedBody`]."]
-    pub trait IntoCollectedTrailers {
-        #[doc = "Appends all trailers from `self` into `out`."]
-        fn extend_trailers(self, out: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>);
-    }
+    #[cfg(feature = "alloc")] #[doc = "Conversion trait for appending [`Body::Trailers`] frames into a [`CollectedBody`]."]
+    pub trait IntoCollectedTrailers { #[doc = "Appends all trailers from `self` into `out`."] fn extend_trailers(self, out: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>); }
+    #[cfg(feature = "alloc")] impl IntoCollectedTrailers for () { #[inline(always)] fn extend_trailers(self, _: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>) {} }
+    #[cfg(feature = "alloc")] impl IntoCollectedTrailers for alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> { #[inline] fn extend_trailers(mut self, out: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>) { if out.is_empty() { *out = self; } else { out.append(&mut self); } } }
+    #[cfg(feature = "alloc")] impl IntoCollectedTrailers for &[(&[u8], &[u8])] { #[inline] fn extend_trailers(self, out: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>) { out.reserve(self.len()); for &(k, v) in self { out.push((k.to_vec(), v.to_vec())); } } }
 
-    #[cfg(feature = "alloc")]
-    impl IntoCollectedTrailers for () {
-        #[inline(always)] fn extend_trailers(self, _: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>) {}
-    }
-
-    #[cfg(feature = "alloc")]
-    impl IntoCollectedTrailers for alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> {
-        #[inline] fn extend_trailers(mut self, out: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>) {
-            if out.is_empty() { *out = self; } else { out.append(&mut self); }
-        }
-    }
-
-    #[cfg(feature = "alloc")]
-    impl IntoCollectedTrailers for &[(&[u8], &[u8])] {
-        #[inline] fn extend_trailers(self, out: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>) {
-            out.reserve(self.len());
-            for &(k, v) in self { out.push((k.to_vec(), v.to_vec())); }
-        }
-    }
-
-    #[cfg(feature = "alloc")]
-    #[doc = "Streaming [`Body`] combinator collecting all data frames and trailers into a [`CollectedBody`]."]
-    #[derive(Clone, Debug)]
-    pub struct Collect<B> { inner: B }
-
-    #[cfg(feature = "alloc")]
-    impl<B: Body> Collect<B> where B::Trailers: IntoCollectedTrailers {
+    #[cfg(feature = "alloc")] #[doc = "Streaming [`Body`] combinator collecting all data frames and trailers into a [`CollectedBody`]."]
+    #[derive(Clone, Debug)] pub struct Collect<B> { inner: B }
+    #[cfg(feature = "alloc")] impl<B: Body> Collect<B> where B::Trailers: IntoCollectedTrailers {
         #[doc = "Creates a new [`Collect`] combinator over `inner`."] #[inline(always)] pub const fn new(inner: B) -> Self { Self { inner } }
         #[doc = "Drives the inner [`Body`] to completion and returns the [`CollectedBody`] containing all payload bytes and trailers."]
         pub fn collect(mut self) -> Result<CollectedBody, B::Error> {
-            let cap = (self.inner.size_hint().lower as usize).min(64 * 1024);
-            let mut out = CollectedBody { body: alloc::vec::Vec::with_capacity(cap), trailers: alloc::vec::Vec::new() };
-            while let Some(frame) = self.inner.next_frame()? {
-                match frame {
-                    BodyFrame::Data(d) => out.body.extend_from_slice(d.as_ref()),
-                    BodyFrame::Trailers(t) => t.extend_trailers(&mut out.trailers),
-                }
-            }
+            let mut out = CollectedBody { body: alloc::vec::Vec::with_capacity((self.inner.size_hint().lower as usize).min(64 * 1024)), trailers: alloc::vec::Vec::new() };
+            while let Some(frame) = self.inner.next_frame()? { match frame { BodyFrame::Data(d) => out.body.extend_from_slice(d.as_ref()), BodyFrame::Trailers(t) => t.extend_trailers(&mut out.trailers) } }
             Ok(out)
         }
     }

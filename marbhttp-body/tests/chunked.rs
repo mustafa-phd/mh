@@ -788,159 +788,66 @@ mod chunked_expect_vectored_and_io_ergonomics {
 }
 
 mod chunked_trailer_drain_and_io_guards {
-    use marbhttp_body::{decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailers, BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, DrainStep, Framing, InPlaceChunkedDecoder, Step, TrailerIter};
+    use marbhttp_body::{decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailers, BodyConfig, BodyDecoder, BodyError, DrainStep, Framing, InPlaceChunkedDecoder, TrailerIter};
+    use marbhttp_header_secure::compact_items;
 
-    #[test]
-    fn truncated_malformed_trailers_rejected_across_decoders() {
-        let cfg = BodyConfig::new();
-        for bad in [&b"0\r\nfoo\r"[..], b"0\r\n:bar\r", b"0\r\nfoo\n"] {
-            assert_eq!(decode_chunked_with(bad, &cfg, |_| {}), Err(BodyError::MalformedTrailer));
-            assert_eq!(decode_chunked_with_trailers(bad, &cfg, |_| {}), Err(BodyError::MalformedTrailer));
-            let mut copy = bad.to_vec();
-            assert_eq!(decode_chunked_in_place(&mut copy, &cfg), Err(BodyError::MalformedTrailer));
-            for split in [1usize, 3, bad.len()] {
-                let mut d = ChunkedDecoder::new(cfg);
-                let (mut cur, mut avail, mut got_err) = (0usize, split.min(bad.len()), None);
-                loop {
-                    match d.step(&bad[cur..avail]) {
-                        Ok(Step::Incomplete { consumed }) => {
-                            cur += consumed;
-                            if avail >= bad.len() {
-                                break;
-                            }
-                            avail = (avail + split).min(bad.len());
-                        }
-                        Err(e) => {
-                            got_err = Some(e);
-                            break;
-                        }
-                        Ok(other) => panic!("unexpected step {other:?}"),
-                    }
-                    avail = avail.max(cur);
-                }
-                assert_eq!(got_err, Some(BodyError::MalformedTrailer));
+    compact_items! {
+        #[test] fn truncated_malformed_trailers_rejected_across_decoders() {
+            let cfg = BodyConfig::new();
+            for bad in [&b"0\r\nfoo\r"[..], b"0\r\n:bar\r", b"0\r\nfoo\n"] {
+                assert_eq!((decode_chunked_with(bad, &cfg, |_| {}), decode_chunked_with_trailers(bad, &cfg, |_| {}), decode_chunked_in_place(&mut bad.to_vec(), &cfg)), (Err(BodyError::MalformedTrailer), Err(BodyError::MalformedTrailer), Err(BodyError::MalformedTrailer)));
+                for split in [1usize, 3, bad.len()] { assert_eq!(crate::common::drive_ch(bad, cfg, split), Err(BodyError::MalformedTrailer)); }
+                assert_eq!(InPlaceChunkedDecoder::new(cfg).step(&mut bad.to_vec()), Err(BodyError::MalformedTrailer));
             }
-            let mut ip = InPlaceChunkedDecoder::new(cfg);
-            let mut buf = bad.to_vec();
-            assert_eq!(ip.step(&mut buf), Err(BodyError::MalformedTrailer));
+            assert_eq!((decode_chunked_with(b"0\r\n:bar", &cfg, |_| {}), decode_chunked_with(b"0\r\nfoo", &cfg, |_| {})), (Err(BodyError::Incomplete), Err(BodyError::Incomplete)));
         }
-        // Incomplete trailer without CR/LF remains Incomplete
-        assert_eq!(decode_chunked_with(b"0\r\n:bar", &cfg, |_| {}), Err(BodyError::Incomplete));
-        assert_eq!(decode_chunked_with(b"0\r\nfoo", &cfg, |_| {}), Err(BodyError::Incomplete));
-    }
 
-    #[test]
-    fn varied_size_chunked_and_cl_drain_o1_semantics() {
-        let cfg = BodyConfig::new();
-        let mut wire = Vec::new();
-        let mut expected = Vec::new();
-        for sz in [1usize, 13, 255, 7, 1024, 33, 512, 3, 4096, 17] {
-            wire.extend_from_slice(format!("{sz:x}\r\n").as_bytes());
-            let chunk = vec![(sz as u8).wrapping_mul(31); sz];
-            wire.extend_from_slice(&chunk);
-            expected.extend_from_slice(&chunk);
-            wire.extend_from_slice(b"\r\n");
-        }
-        wire.extend_from_slice(b"0\r\n\r\n");
-
-        let mut out = Vec::new();
-        assert_eq!(decode_chunked_with(&wire, &cfg, |d| out.extend_from_slice(d)), Ok(wire.len()));
-        assert_eq!(out, expected);
-
-        for split in [17usize, 64, 1024, wire.len()] {
-            let mut d = BodyDecoder::new(Framing::Chunked, cfg).unwrap();
-            let (mut cur, mut avail, mut acc) = (0usize, split.min(wire.len()), Vec::new());
-            loop {
-                match d.step(&wire[cur..avail]).unwrap() {
-                    Step::Data { data, consumed } => {
-                        acc.extend_from_slice(data);
-                        cur += consumed;
-                    }
-                    Step::End { consumed, .. } => {
-                        cur += consumed;
-                        break;
-                    }
-                    Step::Incomplete { consumed } => {
-                        cur += consumed;
-                        avail = (avail + split).min(wire.len());
-                    }
-                }
-                avail = avail.max(cur);
+        #[test] fn varied_size_chunked_and_cl_drain_o1_semantics() {
+            let (cfg, mut wire, mut expected, mut out) = (BodyConfig::new(), Vec::new(), Vec::new(), Vec::new());
+            for sz in [1usize, 13, 255, 7, 1024, 33, 512, 3, 4096, 17] {
+                let chunk = vec![(sz as u8).wrapping_mul(31); sz];
+                wire.extend_from_slice(format!("{sz:x}\r\n").as_bytes()); wire.extend_from_slice(&chunk); expected.extend_from_slice(&chunk); wire.extend_from_slice(b"\r\n");
             }
-            assert_eq!((cur, acc), (wire.len(), expected.clone()));
+            wire.extend_from_slice(b"0\r\n\r\n");
+            assert_eq!((decode_chunked_with(&wire, &cfg, |d| out.extend_from_slice(d)), out.as_slice()), (Ok(wire.len()), expected.as_slice()));
+            for split in [17usize, 64, 1024, wire.len()] { assert_eq!(crate::common::drive_uni(&mut BodyDecoder::new(Framing::Chunked, cfg).unwrap(), &wire, split, false).unwrap().0, expected); }
+            let mut cl = BodyDecoder::new(Framing::ContentLength(10), cfg).unwrap();
+            assert_eq!((cl.drain(b"0123456789EXTRA", 6), cl.size_hint().exact()), (Ok(DrainStep::LimitExceeded { consumed: 6 }), Some(4)));
+            assert_eq!((cl.drain(b"67", 10), cl.drain(b"89NEXT", 10), cl.is_done()), (Ok(DrainStep::Incomplete { consumed: 2 }), Ok(DrainStep::Done { consumed: 2 }), true));
         }
 
-        // Content-Length O(1) drain: Done, Incomplete, LimitExceeded
-        let mut cl = BodyDecoder::new(Framing::ContentLength(10), cfg).unwrap();
-        assert_eq!(cl.drain(b"0123456789EXTRA", 6), Ok(DrainStep::LimitExceeded { consumed: 6 }));
-        assert_eq!(cl.size_hint().exact(), Some(4));
-        assert_eq!(cl.drain(b"67", 10), Ok(DrainStep::Incomplete { consumed: 2 }));
-        assert_eq!(cl.drain(b"89NEXT", 10), Ok(DrainStep::Done { consumed: 2 }));
-        assert!(cl.is_done());
-    }
-
-    #[test]
-    fn htab_trailer_values_accepted_by_trailer_iter() {
-        let raw = format!("X-Tab: a\t{}\tb\r\n", "x".repeat(64));
-        let mut trls = Vec::new();
-        for t in TrailerIter::new(raw.as_bytes(), BodyConfig::new()) {
-            let t = t.unwrap();
-            trls.push((t.name.to_vec(), t.value.to_vec()));
+        #[test] fn htab_trailer_values_accepted_by_trailer_iter() {
+            let raw = format!("X-Tab: a\t{}\tb\r\n", "x".repeat(64));
+            let trls: Vec<_> = TrailerIter::new(raw.as_bytes(), BodyConfig::new()).map(|t| { let t = t.unwrap(); (t.name.to_vec(), t.value.to_vec()) }).collect();
+            assert!(trls.len() == 1 && trls[0].0 == b"X-Tab" && trls[0].1.contains(&b'\t'));
         }
-        assert_eq!(trls.len(), 1);
-        assert_eq!(trls[0].0, b"X-Tab");
-        assert!(trls[0].1.contains(&b'\t'));
-    }
 
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn collect_body_bounded_cl_chunked_and_close() {
-        use marbhttp_body::collect_body_bounded;
-        let cfg = BodyConfig::new().with_max_body(16);
-        let (c, n) = collect_body_bounded(Framing::Chunked, b"5\r\nhello\r\n0\r\nX-A: 1\r\n\r\nNEXT", cfg).unwrap();
-        assert_eq!((c.body.as_slice(), n, c.trailers.len()), (b"hello".as_slice(), 23, 1));
-        assert_eq!(c.trailers[0], (b"X-A".to_vec(), b"1".to_vec()));
+        #[cfg(feature = "alloc")] #[test] fn collect_body_bounded_cl_chunked_and_close() {
+            use marbhttp_body::collect_body_bounded;
+            let cfg = BodyConfig::new().with_max_body(16);
+            let (c, n) = collect_body_bounded(Framing::Chunked, b"5\r\nhello\r\n0\r\nX-A: 1\r\n\r\nNEXT", cfg).unwrap();
+            assert_eq!((c.body.as_slice(), n, c.trailers.as_slice()), (b"hello".as_slice(), 23, &[(b"X-A".to_vec(), b"1".to_vec())][..]));
+            let (c2, n2) = collect_body_bounded(Framing::CloseDelimited, b"eof-body", cfg).unwrap();
+            assert_eq!((c2.body.as_slice(), n2), (b"eof-body".as_slice(), 8));
+            assert_eq!(collect_body_bounded(Framing::ContentLength(20), b"12345678901234567890", cfg), Err(BodyError::BodyTooLarge));
+        }
 
-        let (c2, n2) = collect_body_bounded(Framing::CloseDelimited, b"eof-body", cfg).unwrap();
-        assert_eq!((c2.body.as_slice(), n2), (b"eof-body".as_slice(), 8));
-
-        assert_eq!(collect_body_bounded(Framing::ContentLength(20), b"12345678901234567890", cfg), Err(BodyError::BodyTooLarge));
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn body_reader_bufread_and_keep_alive_into_parts() {
-        use marbhttp_body::{BodyEncoder, BodyReader, BodyWriter};
-        use std::io::{BufRead, Cursor, Write};
-
-        let wire = b"6\r\nline1\n\r\n6\r\nline2\n\r\n0\r\nX-T: ok\r\n\r\nGET /next HTTP/1.1\r\n";
-        let mut r = BodyReader::<_, _, 4096>::new(Cursor::new(&wire[..]), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
-        let mut l1 = String::new();
-        let mut l2 = String::new();
-        assert_eq!(r.read_line(&mut l1).unwrap(), 6);
-        assert_eq!(r.read_line(&mut l2).unwrap(), 6);
-        assert_eq!((l1.as_str(), l2.as_str()), ("line1\n", "line2\n"));
-        let mut eof = String::new();
-        assert_eq!(r.read_line(&mut eof).unwrap(), 0);
-        assert_eq!(r.trailers(), &[(b"X-T".to_vec(), b"ok".to_vec())]);
-        assert_eq!(r.remaining_wire(), b"GET /next HTTP/1.1\r\n");
-        let (_inner, dec, rem, trls) = r.into_parts();
-        assert!(dec.is_done());
-        assert_eq!(rem, b"GET /next HTTP/1.1\r\n");
-        assert_eq!(trls, vec![(b"X-T".to_vec(), b"ok".to_vec())]);
-
-        let mut w = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
-        w.write_all(b"hi").unwrap();
-        assert_eq!(w.encoder_mut().total_payload(), 2);
-        assert!(!w.get_ref().is_empty());
-        assert_eq!(w.get_mut().len(), 7);
-        let out = w.finish().unwrap();
-        assert_eq!(out, b"2\r\nhi\r\n0\r\n\r\n");
-
-        // BodyReader::get_mut and BodyReader::decoder_mut
-        let mut r_mut = BodyReader::<_, _, 32>::new(Cursor::new(b"hello".as_slice()), BodyDecoder::new(Framing::ContentLength(5), BodyConfig::new()).unwrap());
-        assert_eq!(r_mut.get_mut().position(), 0);
-        assert_eq!(r_mut.decoder_mut().framing(), Framing::ContentLength(5));
+        #[cfg(feature = "std")] #[test] fn body_reader_bufread_and_keep_alive_into_parts() {
+            use marbhttp_body::{BodyEncoder, BodyReader, BodyWriter};
+            use std::io::{BufRead, Cursor, Write};
+            let wire = b"6\r\nline1\n\r\n6\r\nline2\n\r\n0\r\nX-T: ok\r\n\r\nGET /next HTTP/1.1\r\n";
+            let mut r = BodyReader::<_, _, 4096>::new(Cursor::new(&wire[..]), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+            let (mut l1, mut l2, mut eof) = (String::new(), String::new(), String::new());
+            assert_eq!((r.read_line(&mut l1).unwrap(), r.read_line(&mut l2).unwrap(), l1.as_str(), l2.as_str(), r.read_line(&mut eof).unwrap()), (6, 6, "line1\n", "line2\n", 0));
+            assert_eq!((r.trailers(), r.remaining_wire()), (&[(b"X-T".to_vec(), b"ok".to_vec())][..], b"GET /next HTTP/1.1\r\n".as_slice()));
+            let (_inner, dec, rem, trls) = r.into_parts();
+            assert!(dec.is_done() && rem == b"GET /next HTTP/1.1\r\n" && trls == vec![(b"X-T".to_vec(), b"ok".to_vec())]);
+            let mut w = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
+            w.write_all(b"hi").unwrap();
+            assert!(w.encoder_mut().total_payload() == 2 && !w.get_ref().is_empty() && w.get_mut().len() == 7 && w.finish().unwrap() == b"2\r\nhi\r\n0\r\n\r\n");
+            let mut r_mut = BodyReader::<_, _, 32>::new(Cursor::new(b"hello".as_slice()), BodyDecoder::new(Framing::ContentLength(5), BodyConfig::new()).unwrap());
+            assert_eq!((r_mut.get_mut().position(), r_mut.decoder_mut().framing()), (0, Framing::ContentLength(5)));
+        }
     }
 }
 
@@ -953,120 +860,55 @@ mod chunked_long_hex_overhead_and_short_trailer_guards {
 
     compact_items! {
         #[test] fn chunked_long_hex_varied_sizes_and_split_reads() {
-            let big = vec![b'x'; 0x10005];
-            let mut wire = Vec::new();
-            wire.extend_from_slice(b"10005;ext=1\r\n");
-            wire.extend_from_slice(&big);
-            wire.extend_from_slice(b"\r\n0000000000000005\r\nhello\r\n");
-            let varied: &[usize] = &[1, 3, 7, 13, 29, 64, 17, 513, 9, 4097, 2];
-            let mut expected = big.clone();
-            expected.extend_from_slice(b"hello");
-            for (i, &sz) in varied.iter().enumerate() {
+            let (big, mut wire) = (vec![b'x'; 0x10005], Vec::new());
+            wire.extend_from_slice(b"10005;ext=1\r\n"); wire.extend_from_slice(&big); wire.extend_from_slice(b"\r\n0000000000000005\r\nhello\r\n");
+            let mut expected = big.clone(); expected.extend_from_slice(b"hello");
+            for (i, &sz) in [1usize, 3, 7, 13, 29, 64, 17, 513, 9, 4097, 2].iter().enumerate() {
                 let chunk: Vec<u8> = (0..sz).map(|j| b'a' + ((i + j) % 26) as u8).collect();
-                let ext = if i % 3 == 0 { ";k=v" } else { "" };
-                wire.extend_from_slice(format!("{sz:x}{ext}\r\n").as_bytes());
-                wire.extend_from_slice(&chunk);
-                wire.extend_from_slice(b"\r\n");
-                expected.extend_from_slice(&chunk);
+                wire.extend_from_slice(format!("{sz:x}{}\r\n", if i % 3 == 0 { ";k=v" } else { "" }).as_bytes()); wire.extend_from_slice(&chunk); wire.extend_from_slice(b"\r\n"); expected.extend_from_slice(&chunk);
             }
             wire.extend_from_slice(b"0\r\n\r\n");
-
-            let cfg = BodyConfig::new().with_max_body(1 << 20);
-            let mut eager = Vec::new();
-            let consumed = decode_chunked_with(&wire, &cfg, |d| eager.extend_from_slice(d)).unwrap();
-            assert_eq!((consumed, eager.as_slice()), (wire.len(), expected.as_slice()));
-
-            let steps: Vec<usize> = if cfg!(debug_assertions) { vec![64, 1024, 4096, wire.len()] } else { vec![1, 7, 64, 1024, 4096, wire.len()] };
-            for step_sz in steps {
-                let (mut dec, mut bdec, mut pos, mut end, mut out, mut bout) = (
-                    ChunkedDecoder::new(cfg),
-                    BodyDecoder::new(Framing::Chunked, cfg).unwrap(),
-                    0usize,
-                    step_sz.min(wire.len()),
-                    Vec::new(),
-                    Vec::new(),
-                );
-                while !dec.is_done() {
-                    match dec.step(&wire[pos..end]).unwrap() {
+            let (cfg, mut eager) = (BodyConfig::new().with_max_body(1 << 20), Vec::new());
+            assert_eq!((decode_chunked_with(&wire, &cfg, |d| eager.extend_from_slice(d)).unwrap(), eager.as_slice()), (wire.len(), expected.as_slice()));
+            fn check_split<D>(dec: &mut D, wire: &[u8], step_sz: usize, mut step_fn: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, BodyError>, wire_read: impl Fn(&D) -> u64, is_done: impl Fn(&D) -> bool) -> Vec<u8> {
+                let (mut pos, mut end, mut out) = (0usize, step_sz.min(wire.len()), Vec::new());
+                while !is_done(dec) {
+                    match step_fn(dec, &wire[pos..end]).unwrap() {
                         Step::Data { data, consumed } => { out.extend_from_slice(data); pos += consumed; }
-                        Step::End { consumed, .. } => { pos += consumed; assert_eq!(dec.wire_read(), pos as u64); break; }
+                        Step::End { consumed, .. } => { pos += consumed; assert_eq!(wire_read(dec), pos as u64); break; }
                         Step::Incomplete { consumed } => { pos += consumed; end = (end + step_sz).min(wire.len()); }
                     }
-                    assert_eq!(dec.wire_read(), pos as u64);
+                    assert_eq!(wire_read(dec), pos as u64);
                     if pos == end { end = (end + step_sz).min(wire.len()); }
                 }
-                assert!(dec.is_done());
-                assert_eq!(dec.finish_eof(), Ok(()));
-                assert_eq!(out, expected, "ChunkedDecoder mismatch at step_sz={step_sz}");
-
-                let (mut bpos, mut bend) = (0usize, step_sz.min(wire.len()));
-                while !bdec.is_done() {
-                    match bdec.step(&wire[bpos..bend]).unwrap() {
-                        Step::Data { data, consumed } => { bout.extend_from_slice(data); bpos += consumed; }
-                        Step::End { consumed, .. } => { bpos += consumed; assert_eq!(bdec.wire_read(), bpos as u64); break; }
-                        Step::Incomplete { consumed } => { bpos += consumed; bend = (bend + step_sz).min(wire.len()); }
-                    }
-                    assert_eq!(bdec.wire_read(), bpos as u64);
-                    if bpos == bend { bend = (bend + step_sz).min(wire.len()); }
-                }
-                assert!(bdec.is_done());
-                assert_eq!(bdec.finish_eof(), Ok(()));
-                assert_eq!(bout, expected, "BodyDecoder mismatch at step_sz={step_sz}");
+                assert!(is_done(dec)); out
             }
-
-            assert_eq!(decode_chunked_with(b"10000000000000000\r\n", &cfg, |_| {}), Err(BodyError::ChunkSizeOverflow));
-            assert_eq!(decode_chunked_with(b"ffffffffffffffff\r\n", &cfg, |_| {}), Err(BodyError::BodyTooLarge));
+            let steps: &[usize] = if cfg!(debug_assertions) { &[64, 1024, 4096, wire.len()] } else { &[1, 7, 64, 1024, 4096, wire.len()] };
+            for &step_sz in steps {
+                let (mut dec, mut bdec) = (ChunkedDecoder::new(cfg), BodyDecoder::new(Framing::Chunked, cfg).unwrap());
+                let out = check_split(&mut dec, &wire, step_sz, ChunkedDecoder::step, ChunkedDecoder::wire_read, ChunkedDecoder::is_done);
+                assert_eq!((dec.finish_eof(), out.as_slice()), (Ok(()), expected.as_slice()), "ChunkedDecoder mismatch at step_sz={step_sz}");
+                let bout = check_split(&mut bdec, &wire, step_sz, BodyDecoder::step, BodyDecoder::wire_read, BodyDecoder::is_done);
+                assert_eq!((bdec.finish_eof(), bout.as_slice()), (Ok(()), expected.as_slice()), "BodyDecoder mismatch at step_sz={step_sz}");
+            }
+            assert_eq!((decode_chunked_with(b"10000000000000000\r\n", &cfg, |_| {}), decode_chunked_with(b"ffffffffffffffff\r\n", &cfg, |_| {})), (Err(BodyError::ChunkSizeOverflow), Err(BodyError::BodyTooLarge)));
         }
 
         #[test] fn chunked_pull_enforces_overhead_limit_on_extensions() {
             let cfg = BodyConfig::new().with_max_extension(2048).with_max_total_ext_bytes(200_000).with_max_body(1 << 20);
-            let mut wire = Vec::new();
-            let ext = format!("1;a={}\r\nx\r\n", "b".repeat(1000));
-            for _ in 0..120 { wire.extend_from_slice(ext.as_bytes()); }
-            wire.extend_from_slice(b"0\r\n\r\n");
-
-            let mut dec = ChunkedDecoder::new(cfg);
-            let mut pos = 0usize;
-            let mut err = None;
-            while pos < wire.len() {
-                match dec.step(&wire[pos..]) {
-                    Ok(Step::Data { consumed, .. }) => pos += consumed,
-                    Ok(Step::End { .. } | Step::Incomplete { .. }) => break,
-                    Err(e) => { err = Some(e); break; }
-                }
-            }
-            assert_eq!(err, Some(BodyError::OverheadTooLarge));
-
+            let wire = [format!("1;a={}\r\nx\r\n", "b".repeat(1000)).repeat(120).into_bytes(), b"0\r\n\r\n".to_vec()].concat();
+            assert_eq!(crate::common::drive_ch(&wire, cfg, wire.len()), Err(BodyError::OverheadTooLarge));
             let mut bdec = BodyDecoder::new(Framing::Chunked, cfg).unwrap();
-            let mut bpos = 0usize;
-            let mut berr = None;
-            while bpos < wire.len() {
-                match bdec.step(&wire[bpos..]) {
-                    Ok(Step::Data { consumed, .. }) => bpos += consumed,
-                    Ok(Step::End { .. } | Step::Incomplete { .. }) => break,
-                    Err(e) => { berr = Some(e); break; }
-                }
-            }
-            assert_eq!(berr, Some(BodyError::OverheadTooLarge));
+            assert_eq!(crate::common::drive_uni(&mut bdec, &wire, wire.len(), false), Err(BodyError::OverheadTooLarge));
             assert!(bdec.is_errored());
         }
 
         #[test] fn short_trailer_lines_under_32_bytes_and_ctl_validation() {
-            let short_trls = b"a: 1\r\nx-b: 2\r\nx-16-byte-hdr: val\r\nx-32-byte-trailer-header-name: ok-value\r\n";
-            let cfg = BodyConfig::new();
+            let (short_trls, cfg) = (b"a: 1\r\nx-b: 2\r\nx-16-byte-hdr: val\r\nx-32-byte-trailer-header-name: ok-value\r\n", BodyConfig::new());
             let items: Vec<_> = TrailerIter::new(short_trls, cfg).map(|r| { let t = r.unwrap(); (t.name, t.value) }).collect();
-            assert_eq!(items, vec![
-                (b"a".as_slice(), b"1".as_slice()),
-                (b"x-b".as_slice(), b"2".as_slice()),
-                (b"x-16-byte-hdr".as_slice(), b"val".as_slice()),
-                (b"x-32-byte-trailer-header-name".as_slice(), b"ok-value".as_slice()),
-            ]);
-            let mut chunked = b"4\r\ndata\r\n0\r\n".to_vec();
-            chunked.extend_from_slice(short_trls);
-            chunked.extend_from_slice(b"\r\n");
-            let mut trls = Vec::new();
-            let mut dec = ChunkedDecoder::new(cfg);
-            let mut pos = 0;
+            assert_eq!(items, vec![(b"a".as_slice(), b"1".as_slice()), (b"x-b", b"2"), (b"x-16-byte-hdr", b"val"), (b"x-32-byte-trailer-header-name", b"ok-value")]);
+            let chunked = [b"4\r\ndata\r\n0\r\n".as_slice(), short_trls, b"\r\n"].concat();
+            let (mut trls, mut dec, mut pos) = (Vec::new(), ChunkedDecoder::new(cfg), 0);
             loop {
                 match dec.step_with_trailers(&chunked[pos..], |t| trls.push((t.name.to_vec(), t.value.to_vec()))).unwrap() {
                     Step::Data { consumed, .. } | Step::Incomplete { consumed } => pos += consumed,
@@ -1074,86 +916,40 @@ mod chunked_long_hex_overhead_and_short_trailer_guards {
                 }
             }
             assert_eq!((pos, trls.len()), (chunked.len(), 4));
-            assert!(TrailerIter::new(b": 1\r\n", cfg).any(|r| r == Err(BodyError::MalformedTrailer)));
-            assert!(TrailerIter::new(b"no-colon\r\n", cfg).any(|r| r == Err(BodyError::MalformedTrailer)));
+            assert!(TrailerIter::new(b": 1\r\n", cfg).any(|r| r == Err(BodyError::MalformedTrailer)) && TrailerIter::new(b"no-colon\r\n", cfg).any(|r| r == Err(BodyError::MalformedTrailer)));
         }
 
         #[test] fn core_framing_encoding_and_policy_api_coverage() {
-            // encode_chunk_end
-            let mut end_buf = [0u8; 8];
+            let (mut end_buf, mut tiny_end) = ([0u8; 8], [0u8; 4]);
             let mut end_sink = SliceSink::new(&mut end_buf);
-            assert_eq!(encode_chunk_end(&mut end_sink), Ok(5));
-            assert_eq!(end_sink.as_slice(), b"0\r\n\r\n");
-            let mut tiny_end = [0u8; 4];
-            assert_eq!(encode_chunk_end(&mut SliceSink::new(&mut tiny_end)), Err(EncodeError::SinkOverflow));
-
-            // VectoredChunk::new_final & VectoredTrailer::write_partial
-            let mut vf = VectoredChunk::new_final(b"hello");
-            assert!(vf.is_final());
-            assert_eq!(vf.wire_len(), 15);
-            let mut full_vf = [0u8; 15];
-            assert_eq!(vf.write_into(&mut full_vf), Some(15));
-            assert_eq!(&full_vf, b"5\r\nhello\r\n0\r\n\r\n");
-            vf.advance(5);
-            assert_eq!(vf.wire_len(), 10);
-            vf.advance(10);
-            assert!(vf.is_empty());
-
+            assert_eq!((encode_chunk_end(&mut end_sink), end_sink.as_slice(), encode_chunk_end(&mut SliceSink::new(&mut tiny_end))), (Ok(5), b"0\r\n\r\n".as_slice(), Err(EncodeError::SinkOverflow)));
+            let (mut vf, mut full_vf) = (VectoredChunk::new_final(b"hello"), [0u8; 15]);
+            assert!(vf.is_final() && vf.wire_len() == 15 && vf.write_into(&mut full_vf) == Some(15) && &full_vf == b"5\r\nhello\r\n0\r\n\r\n");
+            vf.advance(5); assert_eq!(vf.wire_len(), 10); vf.advance(10); assert!(vf.is_empty());
             let trailers = [(b"X-T".as_slice(), b"val".as_slice())];
-            let mut rte = marbhttp_body::ResumableTrailerEncoder::new(&trailers);
-            let mut vt = rte.next_vectored().unwrap().unwrap();
-            let mut collected = Vec::new();
-            let mut part_buf = [0u8; 4];
-            while !vt.is_empty() {
-                let mut ps = SliceSink::new(&mut part_buf);
-                let n = vt.write_partial(&mut ps);
-                assert!(n > 0);
-                collected.extend_from_slice(ps.as_slice());
-            }
+            let (mut vt, mut collected, mut part_buf) = (marbhttp_body::ResumableTrailerEncoder::new(&trailers).next_vectored().unwrap().unwrap(), Vec::new(), [0u8; 4]);
+            while !vt.is_empty() { let mut ps = SliceSink::new(&mut part_buf); assert!(vt.write_partial(&mut ps) > 0); collected.extend_from_slice(ps.as_slice()); }
             assert_eq!(collected, b"0\r\nX-T: val\r\n\r\n");
-
-            // InPlaceDecoded::trailers_range
             let mut ip_buf = *b"3\r\nabc\r\n0\r\nX-R: 1\r\n\r\n";
             let ip = decode_chunked_in_place(&mut ip_buf, &BodyConfig::new()).unwrap();
             assert_eq!(&ip_buf[ip.trailers_range()], b"X-R: 1\r\n");
-
-            // BodyDecoder::with_expect_100_continue
             let d100 = BodyDecoder::new(Framing::ContentLength(4), BodyConfig::new()).unwrap().with_expect_100_continue(true);
             assert!(d100.expects_100_continue() && d100.needs_100_continue());
             let d_no100 = d100.with_expect_100_continue(false);
             assert!(!d_no100.expects_100_continue() && !d_no100.needs_100_continue());
-
-            // Custom EncodePolicy for BodyEncoder::for_response_with_policy, for_request_with_policy, ChunkedEncoder::set_policy
-            #[derive(Clone, Copy)]
-            struct DenyAllPolicy(bool);
-            impl EncodePolicy for DenyAllPolicy {
-                fn check_trailer(&self, _count: usize, _total_bytes: usize, _name: &[u8], _value: &[u8], _has_us: bool) -> Result<(), EncodeError> {
-                    if self.0 { Err(EncodeError::ForbiddenTrailer) } else { Ok(()) }
-                }
-            }
-            let mut enc_resp = BodyEncoder::for_response_with_policy(1, 200, RequestMethod::Other, None, DenyAllPolicy(true)).unwrap();
-            assert_eq!(enc_resp.framing(), Framing::Chunked);
+            #[derive(Clone, Copy)] struct DenyAllPolicy(bool);
+            impl EncodePolicy for DenyAllPolicy { fn check_trailer(&self, _: usize, _: usize, _: &[u8], _: &[u8], _: bool) -> Result<(), EncodeError> { if self.0 { Err(EncodeError::ForbiddenTrailer) } else { Ok(()) } } }
             let mut ebuf = [0u8; 64];
-            assert_eq!(enc_resp.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Err(EncodeError::ForbiddenTrailer));
-
+            let mut enc_resp = BodyEncoder::for_response_with_policy(1, 200, RequestMethod::Other, None, DenyAllPolicy(true)).unwrap();
+            assert_eq!((enc_resp.framing(), enc_resp.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf))), (Framing::Chunked, Err(EncodeError::ForbiddenTrailer)));
             let mut enc_req = BodyEncoder::for_request_with_policy(1, None, true, DenyAllPolicy(false)).unwrap();
-            assert_eq!(enc_req.framing(), Framing::Chunked);
-            assert_eq!(enc_req.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Ok(13));
-
+            assert_eq!((enc_req.framing(), enc_req.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf))), (Framing::Chunked, Ok(13)));
             let mut ce = ChunkedEncoder::with_policy(DenyAllPolicy(true));
             assert_eq!(ce.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Err(EncodeError::ForbiddenTrailer));
-            let mut ce_allow = ce.set_policy(DenyAllPolicy(false));
-            assert_eq!(ce_allow.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Ok(13));
-
-            // decode_cl_with_policy & decode_chunked_with_trailer_cb_policy
+            assert_eq!(ce.set_policy(DenyAllPolicy(false)).finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Ok(13));
             let cfg = BodyConfig::new().with_max_body(16);
-            assert_eq!(decode_cl_with_policy(b"hello!", 5, &cfg), Ok(b"hello".as_slice()));
-            assert_eq!(decode_cl_with_policy(b"hi", 5, &cfg), Err(BodyError::Incomplete));
-            assert_eq!(decode_cl_with_policy(b"x", 17, &cfg), Err(BodyError::BodyTooLarge));
-
-            let mut body_out = Vec::new();
-            let mut trl_out = Vec::new();
-            let w = b"2\r\nhi\r\n0\r\nX-P: ok\r\n\r\n";
+            assert_eq!((decode_cl_with_policy(b"hello!", 5, &cfg), decode_cl_with_policy(b"hi", 5, &cfg), decode_cl_with_policy(b"x", 17, &cfg)), (Ok(b"hello".as_slice()), Err(BodyError::Incomplete), Err(BodyError::BodyTooLarge)));
+            let (mut body_out, mut trl_out, w) = (Vec::new(), Vec::new(), b"2\r\nhi\r\n0\r\nX-P: ok\r\n\r\n");
             assert_eq!(decode_chunked_with_trailer_cb_policy(w, &cfg, |d| body_out.extend_from_slice(d), |t: Trailer<'_>| trl_out.push((t.name.to_vec(), t.value.to_vec()))), Ok(w.len()));
             assert_eq!((body_out.as_slice(), trl_out.as_slice()), (b"hi".as_slice(), [(b"X-P".to_vec(), b"ok".to_vec())].as_slice()));
         }
@@ -1166,226 +962,103 @@ mod hash_util;
 mod chunked_trailer_and_hash_guards {
     use super::hash_util::assert_hash_eq;
     use marbhttp_body::{decode_chunked_with_trailers, BodyConfig, BodyError, DecodedChunked, DrainStep, EncodeError, InPlaceDecoded, InPlaceStep, SizeHint, Step, Trailer, TrailerIter};
+    use marbhttp_header_secure::compact_items;
 
-    #[test]
-    fn avx2_trailer_straddle_boundaries_16_to_68_bytes() {
-        let cfg = BodyConfig::new();
-        crate::common::assert_avx2_trailer_straddle(cfg, b"\r\n", BodyError::MalformedTrailer, &[(b"NoColonLine", BodyError::MalformedTrailer)], |_| {}, |_, _| {});
-        // HTAB at straddle positions is valid RFC 9110
-        for val_len in 8..=68 {
-            for tab_pos in [0, 15, 16, 31, 32, 33, 47, 48, 63, 64] {
-                if tab_pos < val_len {
-                    let mut tv = vec![b'v'; val_len];
-                    tv[tab_pos] = b'\t';
-                    let twire = [b"0\r\nX-Tab: ".as_slice(), &tv, b"\r\n\r\n"].concat();
-                    let tdec = decode_chunked_with_trailers(&twire, &cfg, |_| {}).unwrap();
-                    assert_eq!(TrailerIter::new(tdec.trailers, cfg).collect::<Result<Vec<_>, _>>().unwrap().len(), 1);
+    compact_items! {
+        #[test] fn avx2_trailer_straddle_boundaries_16_to_68_bytes() {
+            let cfg = BodyConfig::new();
+            crate::common::assert_avx2_trailer_straddle(cfg, b"\r\n", BodyError::MalformedTrailer, &[(b"NoColonLine", BodyError::MalformedTrailer)], |_| {}, |_, _| {});
+            for val_len in 8..=68 {
+                for tab_pos in [0, 15, 16, 31, 32, 33, 47, 48, 63, 64] {
+                    if tab_pos < val_len {
+                        let mut tv = vec![b'v'; val_len]; tv[tab_pos] = b'\t';
+                        let tw = [b"0\r\nX-Tab: ".as_slice(), &tv, b"\r\n\r\n"].concat();
+                        let tdec = decode_chunked_with_trailers(&tw, &cfg, |_| {}).unwrap();
+                        assert_eq!(TrailerIter::new(tdec.trailers, cfg).collect::<Result<Vec<_>, _>>().unwrap().len(), 1);
+                    }
                 }
             }
         }
-    }
 
-    #[test]
-    fn core_body_types_implement_hash_eq_clone_debug() {
-        assert_hash_eq(BodyError::BodyTooLarge);
-        assert_hash_eq(EncodeError::InvalidTrailerName);
-        assert_hash_eq(BodyConfig::new());
-        assert_hash_eq(SizeHint::with_exact(42));
-        assert_hash_eq(Step::Data { data: b"hi", consumed: 2 });
-        assert_hash_eq(DrainStep::Done { consumed: 5 });
-        assert_hash_eq(InPlaceStep::End { written: 0, trailers_start: 0, trailers_end: 0, consumed: 5 });
-        assert_hash_eq(DecodedChunked { consumed: 5, trailers: b"" });
-        assert_hash_eq(Trailer { name: b"X-A", value: b"1" });
-        assert_hash_eq(InPlaceDecoded { decoded_len: 0, trailers_start: 0, trailers_end: 0, consumed: 5 });
-    }
-
-    #[test]
-    fn body_decoder_fixed_eof_drain_and_long_hdr_guard_regressions() {
-        use marbhttp_body::{decode_chunked_with, BodyDecoder, BodyEncoder, ChunkedDecoder, ChunkedEncoder, Framing, SliceSink};
-
-        let cfg = BodyConfig::new();
-        // Solution 1: BodyDecoder::step empty-buffer PS::Fixed EOF without cold path
-        let mut cl = BodyDecoder::new(Framing::ContentLength(5), cfg).unwrap();
-        assert_eq!(cl.step(b""), Ok(Step::Incomplete { consumed: 0 }));
-        assert_eq!(cl.step(b"hello"), Ok(Step::Data { data: b"hello", consumed: 5 }));
-        assert_eq!(cl.step(b""), Ok(Step::End { trailers: b"", consumed: 0 }));
-        assert!(cl.is_done());
-
-        let mut close = BodyDecoder::new(Framing::CloseDelimited, cfg).unwrap();
-        assert_eq!(close.step(b"hello"), Ok(Step::Data { data: b"hello", consumed: 5 }));
-        assert_eq!(close.step(b""), Ok(Step::Incomplete { consumed: 0 }));
-        assert!(!close.is_done());
-        close.finish_eof().unwrap();
-        assert_eq!(close.step(b""), Ok(Step::End { trailers: b"", consumed: 0 }));
-
-        // CloseDelimited with max_body == 0 returns Incomplete on empty buffer
-        let mut close0 = BodyDecoder::new(Framing::CloseDelimited, cfg.with_max_body(0)).unwrap();
-        assert_eq!(close0.step(b""), Ok(Step::Incomplete { consumed: 0 }));
-        assert_eq!(close0.step(b"x"), Err(BodyError::BodyTooLarge));
-
-        // BodyDecoder::drain direct chunked loop
-        let mut wire = Vec::new();
-        for _ in 0..8 {
-            wire.extend_from_slice(b"4\r\nabcd\r\n");
+        #[test] fn core_body_types_implement_hash_eq_clone_debug() {
+            assert_hash_eq(BodyError::BodyTooLarge); assert_hash_eq(EncodeError::InvalidTrailerName); assert_hash_eq(BodyConfig::new()); assert_hash_eq(SizeHint::with_exact(42));
+            assert_hash_eq(Step::Data { data: b"hi", consumed: 2 }); assert_hash_eq(DrainStep::Done { consumed: 5 });
+            assert_hash_eq(InPlaceStep::End { written: 0, trailers_start: 0, trailers_end: 0, consumed: 5 });
+            assert_hash_eq(DecodedChunked { consumed: 5, trailers: b"" }); assert_hash_eq(Trailer { name: b"X-A", value: b"1" });
+            assert_hash_eq(InPlaceDecoded { decoded_len: 0, trailers_start: 0, trailers_end: 0, consumed: 5 });
         }
-        wire.extend_from_slice(b"0\r\nX-Check: ok\r\n\r\n");
-        let mut bd = BodyDecoder::new(Framing::Chunked, cfg).unwrap();
-        assert_eq!(bd.drain(&wire, wire.len()), Ok(DrainStep::Done { consumed: wire.len() }));
-        assert!(bd.is_done());
 
-        // Solution 2: <8B chunks, 0\r\n\r\n, 00000\r\n\r\n, 00001\r\nA\r\n, 5+ hex digits (>=64 KiB) with/without ext, 1..7B splits
-        for (input, expected) in [
-            (b"0\r\n\r\n".as_slice(), b"".as_slice()),
-            (b"00000\r\n\r\n".as_slice(), b"".as_slice()),
-            (b"00001\r\nA\r\n0\r\n\r\n".as_slice(), b"A".as_slice()),
-            (b"1\r\nx\r\n0\r\nX-T: 1\r\n\r\n".as_slice(), b"x".as_slice()),
-        ] {
-            let mut got = Vec::new();
-            assert_eq!(decode_chunked_with(input, &cfg, |d| got.extend_from_slice(d)), Ok(input.len()));
-            assert_eq!(got.as_slice(), expected);
-            for split in 1..=7 {
-                let mut dec = ChunkedDecoder::new(cfg);
-                let (mut cur, mut out) = (0usize, Vec::new());
-                while cur < input.len() {
-                    let end = (cur + split).min(input.len());
-                    match dec.step(&input[cur..end]).unwrap() {
-                        Step::Data { data, consumed } => {
-                            out.extend_from_slice(data);
-                            cur += consumed;
-                        }
-                        Step::End { consumed, .. } => {
-                            cur += consumed;
-                            break;
-                        }
-                        Step::Incomplete { consumed } => {
-                            if consumed == 0 {
-                                break;
-                            }
-                            cur += consumed;
-                        }
-                    }
-                }
-                if !dec.is_done() {
-                    while !dec.is_done() {
-                        match dec.step(&input[cur..]).unwrap() {
-                            Step::Data { data, consumed } => {
-                                out.extend_from_slice(data);
-                                cur += consumed;
-                            }
-                            Step::End { consumed, .. } => {
-                                cur += consumed;
-                                break;
-                            }
-                            Step::Incomplete { consumed } => cur += consumed,
-                        }
-                    }
-                }
-                assert_eq!((cur, out.as_slice()), (input.len(), expected));
+        #[test] fn body_decoder_fixed_eof_drain_and_long_hdr_guard_regressions() {
+            use marbhttp_body::{decode_chunked_with, BodyDecoder, BodyEncoder, ChunkedEncoder, Framing, SliceSink};
+            let cfg = BodyConfig::new();
+            let mut cl = BodyDecoder::new(Framing::ContentLength(5), cfg).unwrap();
+            assert_eq!((cl.step(b""), cl.step(b"hello"), cl.step(b""), cl.is_done()), (Ok(Step::Incomplete { consumed: 0 }), Ok(Step::Data { data: b"hello", consumed: 5 }), Ok(Step::End { trailers: b"", consumed: 0 }), true));
+            let mut close = BodyDecoder::new(Framing::CloseDelimited, cfg).unwrap();
+            assert_eq!((close.step(b"hello"), close.step(b""), close.is_done()), (Ok(Step::Data { data: b"hello", consumed: 5 }), Ok(Step::Incomplete { consumed: 0 }), false));
+            close.finish_eof().unwrap();
+            assert_eq!(close.step(b""), Ok(Step::End { trailers: b"", consumed: 0 }));
+            let mut close0 = BodyDecoder::new(Framing::CloseDelimited, cfg.with_max_body(0)).unwrap();
+            assert_eq!((close0.step(b""), close0.step(b"x")), (Ok(Step::Incomplete { consumed: 0 }), Err(BodyError::BodyTooLarge)));
+            let wire = [b"4\r\nabcd\r\n".repeat(8), b"0\r\nX-Check: ok\r\n\r\n".to_vec()].concat();
+            let mut bd = BodyDecoder::new(Framing::Chunked, cfg).unwrap();
+            assert_eq!((bd.drain(&wire, wire.len()), bd.is_done()), (Ok(DrainStep::Done { consumed: wire.len() }), true));
+            for (input, expected) in [(b"0\r\n\r\n".as_slice(), b"".as_slice()), (b"00000\r\n\r\n", b""), (b"00001\r\nA\r\n0\r\n\r\n", b"A"), (b"1\r\nx\r\n0\r\nX-T: 1\r\n\r\n", b"x")] {
+                let mut got = Vec::new();
+                assert_eq!((decode_chunked_with(input, &cfg, |d| got.extend_from_slice(d)), got.as_slice()), (Ok(input.len()), expected));
+                for split in 1..=7 { assert_eq!(crate::common::drive_ch(input, cfg, split).unwrap().0.as_slice(), expected); }
             }
-        }
-        // 5-digit hex chunk (>= 64 KiB) with and without simple extension
-        for hdr in [b"10000\r\n".as_slice(), b"10000;k=v\r\n".as_slice()] {
-            let payload = vec![b'z'; 0x10000];
-            let mut w = Vec::with_capacity(hdr.len() + payload.len() + 7);
-            w.extend_from_slice(hdr);
-            w.extend_from_slice(&payload);
-            w.extend_from_slice(b"\r\n0\r\n\r\n");
-            let mut out = Vec::new();
-            assert_eq!(decode_chunked_with(&w, &cfg, |d| out.extend_from_slice(d)), Ok(w.len()));
-            assert_eq!(out.len(), 0x10000);
-            let mut dec = ChunkedDecoder::new(cfg);
-            let mut pos = 0;
-            let mut pull_len = 0;
-            loop {
-                match dec.step(&w[pos..]).unwrap() {
-                    Step::Data { data, consumed } => {
-                        pull_len += data.len();
-                        pos += consumed;
-                    }
-                    Step::End { consumed, .. } => {
-                        pos += consumed;
-                        break;
-                    }
-                    Step::Incomplete { consumed } => pos += consumed,
+            for hdr in [b"10000\r\n".as_slice(), b"10000;k=v\r\n".as_slice()] {
+                let w = [hdr, &vec![b'z'; 0x10000], b"\r\n0\r\n\r\n"].concat();
+                let mut out = Vec::new();
+                assert_eq!((decode_chunked_with(&w, &cfg, |d| out.extend_from_slice(d)), out.len()), (Ok(w.len()), 0x10000));
+                assert_eq!(crate::common::drive_ch(&w, cfg, w.len()).unwrap().0.len(), 0x10000);
+            }
+            for name_len in 15..=29 {
+                let name = vec![b'A'; name_len];
+                let line = [name.as_slice(), b":1\r\n"].concat();
+                if line.len() <= 31 {
+                    let wire = [b"0\r\n".as_slice(), &line, b"\r\n"].concat();
+                    let dec = decode_chunked_with_trailers(&wire, &cfg, |_| {}).unwrap();
+                    assert_eq!(TrailerIter::new(dec.trailers, cfg).collect::<Result<Vec<_>, _>>().unwrap(), vec![Trailer { name: name.as_slice(), value: b"1" }]);
                 }
             }
-            assert_eq!((pos, pull_len), (w.len(), 0x10000));
+            assert_eq!(decode_chunked_with_trailers(b"0\r\nX-VeryLongNameNoC\r\nA: b\r\n\r\n", &cfg, |_| {}), Err(BodyError::MalformedTrailer));
+            let (mut ce, mut be, mut out) = (ChunkedEncoder::new(), BodyEncoder::new(Framing::ContentLength(3)), [0u8; 16]);
+            let (_a, _c): (&(), &()) = (ce.policy_ref(), be.policy_ref());
+            let (_b, _d): (&mut (), &mut ()) = (ce.policy_mut(), be.policy_mut());
+            assert_eq!(be.write(b"abc", &mut SliceSink::new(&mut out)), Ok(3));
+            assert_eq!(be.finish(&mut SliceSink::new(&mut out)), Ok(0));
+            be.reset(Framing::Chunked); assert!(!be.is_finished() && be.framing() == Framing::Chunked);
         }
 
-        // Solution 3: 16..31B short trailer lines with 15..29B names (CHECK_CTL=false)
-        for name_len in 15..=29 {
-            let name = vec![b'A'; name_len];
-            let line = [name.as_slice(), b":1\r\n"].concat();
-            if line.len() <= 31 {
-                let w = [b"0\r\n".as_slice(), &line, b"\r\n"].concat();
-                let dec = decode_chunked_with_trailers(&w, &cfg, |_| {}).unwrap();
-                let trls: Vec<_> = TrailerIter::new(dec.trailers, cfg).collect::<Result<_, _>>().unwrap();
-                assert_eq!(trls, vec![Trailer { name: name.as_slice(), value: b"1" }]);
-            }
+        #[cfg(feature = "alloc")] #[test] fn body_decoder_collect_bounded_all_framings() {
+            use marbhttp_body::{BodyDecoder, Framing};
+            let cfg = BodyConfig::new();
+            let (c, n) = BodyDecoder::new(Framing::NoBody, cfg).unwrap().collect_bounded(b"extra").unwrap();
+            assert_eq!((c.body.as_slice(), c.trailers.len(), n), (b"".as_slice(), 0, 0));
+            assert_eq!(BodyDecoder::new(Framing::ContentLength(5), cfg).unwrap().collect_bounded(b"hi"), Err(BodyError::Incomplete));
+            let (c, n) = BodyDecoder::new(Framing::ContentLength(5), cfg).unwrap().collect_bounded(b"helloXYZ").unwrap();
+            assert_eq!((c.body.as_slice(), n), (b"hello".as_slice(), 5));
+            let mut close = BodyDecoder::new(Framing::CloseDelimited, cfg).unwrap();
+            let (c, n) = close.collect_bounded(b"world").unwrap();
+            assert_eq!((c.body.as_slice(), n, close.is_done()), (b"world".as_slice(), 5, true));
+            let w = b"2\r\nhi\r\n0\r\nContent-Signature: ok\r\n\r\n";
+            let (c, n) = BodyDecoder::new(Framing::Chunked, cfg).unwrap().collect_bounded(w).unwrap();
+            assert_eq!((c.body.as_slice(), c.trailers.as_slice(), n), (b"hi".as_slice(), [(b"Content-Signature".to_vec(), b"ok".to_vec())].as_slice(), w.len()));
         }
-        // Colon on subsequent line after EOL must still be rejected as malformed
-        assert_eq!(decode_chunked_with_trailers(b"0\r\nX-VeryLongNameNoC\r\nA: b\r\n\r\n", &cfg, |_| {}), Err(BodyError::MalformedTrailer));
 
-        // Solution 6: policy_ref / policy_mut on ChunkedEncoder and BodyEncoder + reset preserves policy
-        let mut ce = ChunkedEncoder::new();
-        let _: &() = ce.policy_ref();
-        let _: &mut () = ce.policy_mut();
-        let mut be = BodyEncoder::new(Framing::ContentLength(3));
-        let _: &() = be.policy_ref();
-        let _: &mut () = be.policy_mut();
-        let mut out = [0u8; 16];
-        assert_eq!(be.write(b"abc", &mut SliceSink::new(&mut out)), Ok(3));
-        assert_eq!(be.finish(&mut SliceSink::new(&mut out)), Ok(0));
-        be.reset(Framing::Chunked);
-        assert!(!be.is_finished() && be.framing() == Framing::Chunked);
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn body_decoder_collect_bounded_all_framings() {
-        use marbhttp_body::{BodyDecoder, Framing};
-        let cfg = BodyConfig::new();
-
-        let mut nb = BodyDecoder::new(Framing::NoBody, cfg).unwrap();
-        let (c, n) = nb.collect_bounded(b"extra").unwrap();
-        assert_eq!((c.body.as_slice(), c.trailers.len(), n), (b"".as_slice(), 0, 0));
-
-        let mut cl = BodyDecoder::new(Framing::ContentLength(5), cfg).unwrap();
-        assert_eq!(cl.collect_bounded(b"hi"), Err(BodyError::Incomplete));
-        let mut cl2 = BodyDecoder::new(Framing::ContentLength(5), cfg).unwrap();
-        let (c, n) = cl2.collect_bounded(b"helloXYZ").unwrap();
-        assert_eq!((c.body.as_slice(), n), (b"hello".as_slice(), 5));
-
-        let mut close = BodyDecoder::new(Framing::CloseDelimited, cfg).unwrap();
-        let (c, n) = close.collect_bounded(b"world").unwrap();
-        assert_eq!((c.body.as_slice(), n, close.is_done()), (b"world".as_slice(), 5, true));
-
-        let mut ch = BodyDecoder::new(Framing::Chunked, cfg).unwrap();
-        let w = b"2\r\nhi\r\n0\r\nContent-Signature: ok\r\n\r\n";
-        let (c, n) = ch.collect_bounded(w).unwrap();
-        assert_eq!((c.body.as_slice(), c.trailers.as_slice(), n), (b"hi".as_slice(), [(b"Content-Signature".to_vec(), b"ok".to_vec())].as_slice(), w.len()));
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn body_reader_fill_window_chunked_and_non_chunked() {
-        use marbhttp_body::{BodyDecoder, BodyReader, Framing};
-        use std::io::{BufRead, Cursor, Read};
-        let cfg = BodyConfig::new();
-
-        let w = b"5\r\nhello\r\n0\r\nX-Checksum-SHA256: ok\r\n\r\nNEXT";
-        let mut r = BodyReader::<_, _, 16>::new(Cursor::new(w.as_slice()), BodyDecoder::new(Framing::Chunked, cfg).unwrap());
-        let mut body = Vec::new();
-        r.read_to_end(&mut body).unwrap();
-        assert_eq!((body.as_slice(), r.trailers(), r.buffered()), (b"hello".as_slice(), [(b"X-Checksum-SHA256".to_vec(), b"ok".to_vec())].as_slice(), b"NEXT".as_slice()));
-
-        let mut r_cl = BodyReader::<_, _, 8>::new(Cursor::new(b"abcdefNEXT".as_slice()), BodyDecoder::new(Framing::ContentLength(6), cfg).unwrap());
-        let mut cl_body = Vec::new();
-        while !r_cl.fill_buf().unwrap().is_empty() {
-            let chunk = r_cl.fill_buf().unwrap().to_vec();
-            cl_body.extend_from_slice(&chunk);
-            r_cl.consume(chunk.len());
+        #[cfg(feature = "std")] #[test] fn body_reader_fill_window_chunked_and_non_chunked() {
+            use marbhttp_body::{BodyDecoder, BodyReader, Framing};
+            use std::io::{BufRead, Cursor, Read};
+            let cfg = BodyConfig::new();
+            let w = b"5\r\nhello\r\n0\r\nX-Checksum-SHA256: ok\r\n\r\nNEXT";
+            let mut r = BodyReader::<_, _, 16>::new(Cursor::new(w.as_slice()), BodyDecoder::new(Framing::Chunked, cfg).unwrap());
+            let mut body = Vec::new(); r.read_to_end(&mut body).unwrap();
+            assert_eq!((body.as_slice(), r.trailers(), r.buffered()), (b"hello".as_slice(), [(b"X-Checksum-SHA256".to_vec(), b"ok".to_vec())].as_slice(), b"NEXT".as_slice()));
+            let mut r_cl = BodyReader::<_, _, 8>::new(Cursor::new(b"abcdefNEXT".as_slice()), BodyDecoder::new(Framing::ContentLength(6), cfg).unwrap());
+            let mut cl_body = Vec::new();
+            while !r_cl.fill_buf().unwrap().is_empty() { let chunk = r_cl.fill_buf().unwrap().to_vec(); cl_body.extend_from_slice(&chunk); r_cl.consume(chunk.len()); }
+            assert_eq!((cl_body.as_slice(), r_cl.buffered()), (b"abcdef".as_slice(), b"NE".as_slice()));
         }
-        assert_eq!((cl_body.as_slice(), r_cl.buffered()), (b"abcdef".as_slice(), b"NE".as_slice()));
     }
 }

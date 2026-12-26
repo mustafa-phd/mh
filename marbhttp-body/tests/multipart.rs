@@ -291,357 +291,158 @@ mod multipart_cd_and_hash_guards {
     use marbhttp_body::multipart::{MultipartDecoder, MultipartEncoder};
     #[cfg(feature = "alloc")]
     use marbhttp_body::SliceSink;
+    use marbhttp_header_secure::compact_items;
 
-    #[test]
-    fn content_disposition_strict_ctl_rejection_and_unescape_name() {
-        // Reject ALL control bytes (< 0x20 || == 0x7F, including \t, NUL, CR, LF) in name, filename, filename*
-        for ctl in [0x00u8, 0x01, 0x09, 0x0A, 0x0D, 0x1F, 0x7F] {
-            let name_raw = [b"form-data; name=\"a".as_slice(), &[ctl], b"b\""].concat();
-            let name_esc = [b"form-data; name=\"a\\".as_slice(), &[ctl], b"b\""].concat();
-            let fn_raw = [b"form-data; name=\"k\"; filename=\"a".as_slice(), &[ctl], b"b\""].concat();
-            let fn_esc = [b"form-data; name=\"k\"; filename=\"a\\".as_slice(), &[ctl], b"b\""].concat();
-            let ext_hdr = format!("form-data; name=\"k\"; filename*=UTF-8''a%{ctl:02X}b");
-            let ext_val = format!("UTF-8''a%{ctl:02X}b");
-
-            assert_eq!(parse_content_disposition(&name_raw), Err(MultipartError::InvalidContentDisposition), "name raw {ctl:#x}");
-            assert_eq!(parse_content_disposition(&name_esc), Err(MultipartError::InvalidContentDisposition), "name esc {ctl:#x}");
-            assert_eq!(parse_content_disposition(&fn_raw), Err(MultipartError::InvalidContentDisposition), "fn raw {ctl:#x}");
-            assert_eq!(parse_content_disposition(&fn_esc), Err(MultipartError::InvalidContentDisposition), "fn esc {ctl:#x}");
-            assert_eq!(parse_content_disposition(ext_hdr.as_bytes()), Err(MultipartError::InvalidContentDisposition), "ext hdr {ctl:#x}");
+    compact_items! {
+        #[test] fn content_disposition_strict_ctl_rejection_and_unescape_name() {
             let mut buf = [0u8; 32];
-            assert_eq!(decode_rfc8187_utf8(ext_val.as_bytes(), &mut buf), Err(MultipartError::InvalidContentDisposition), "ext dec {ctl:#x}");
-        }
-
-        // Consistent language-tag & charset validation
-        for bad_ext in [b"UTF-8'-en'a.txt".as_slice(), b"UTF-8'en-'a.txt", b"UTF-8'en_US'a.txt", b"''a.txt", b"ISO-8859-1''a.txt"] {
-            let mut buf = [0u8; 32];
-            assert_eq!(decode_rfc8187_utf8(bad_ext, &mut buf), Err(MultipartError::InvalidContentDisposition));
-        }
-
-        // ContentDisposition::unescape_name
-        let cd = parse_content_disposition(br#"form-data; name="a\"b\\c"; filename="f\"1.txt""#).unwrap();
-        let mut buf = [0u8; 32];
-        assert_eq!(cd.unescape_name(&mut buf).unwrap(), Some(br#"a"b\c"#.as_slice()));
-        assert_eq!(cd.unescape_filename(&mut buf).unwrap(), Some(br#"f"1.txt"#.as_slice()));
-        let mut tiny = [0u8; 2];
-        assert_eq!(cd.unescape_name(&mut tiny), Err(MultipartError::SinkOverflow));
-        assert_eq!(parse_content_disposition(b"attachment").unwrap().unescape_name(&mut buf), Ok(None));
-
-        // Hash derives
-        assert_hash_eq(MultipartError::InvalidContentDisposition);
-        assert_hash_eq(MultipartConfig::new());
-        assert_hash_eq(MultipartStep::PartStart { consumed: 4 });
-        assert_hash_eq(FieldRule::new(b"a").with_max_body(10));
-        assert_hash_eq(MultipartFieldRules::allowlist(&[FieldRule::new(b"a")]));
-        assert_hash_eq(ContentDisposition { disposition_type: b"form-data", name: Some(b"a"), filename: None, filename_ext: None });
-        assert_hash_eq(FormPartSpec::new(b"a", 5));
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn collect_multipart_bounded_decodes_parts_and_enforces_cap() {
-        let mut wire = [0u8; 1024];
-        let mut enc = MultipartEncoder::new(b"bnd26b").unwrap();
-        let mut sink = SliceSink::new(&mut wire);
-        enc.start_form_part_escaped(b"meta\"1", None, Some(b"text/plain"), [(b"X-Tag".as_slice(), b"v1".as_slice())], &mut sink).unwrap();
-        enc.write_body(b"hello", &mut sink).unwrap();
-        enc.start_form_part_utf8(b"upload", Some("résumé.pdf"), Some(b"application/pdf"), [], &mut sink).unwrap();
-        enc.write_body(b"%PDF-1.7", &mut sink).unwrap();
-        enc.finish(&mut sink).unwrap();
-        let bytes = sink.as_slice();
-
-        let mut dec = MultipartDecoder::new(b"bnd26b", MultipartConfig::new()).unwrap();
-        let parts = dec.collect_bounded(bytes, 13).unwrap();
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].name_str(), Some("meta\"1"));
-        assert_eq!(parts[0].filename_str(), None);
-        assert_eq!(parts[0].content_type_str(), Some("text/plain"));
-        assert_eq!(parts[0].body_str().unwrap(), "hello");
-        assert_eq!(parts[1].name_str(), Some("upload"));
-        assert_eq!(parts[1].filename_str(), Some("résumé.pdf"));
-        assert_eq!(parts[1].content_type_str(), Some("application/pdf"));
-        assert_eq!(parts[1].body, b"%PDF-1.7");
-        assert_hash_eq(parts[0].clone());
-
-        // 1 byte over total budget fails with TotalBodyTooLarge
-        let mut dec2 = MultipartDecoder::new(b"bnd26b", MultipartConfig::new()).unwrap();
-        assert_eq!(dec2.collect_bounded(bytes, 12), Err(MultipartError::TotalBodyTooLarge));
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn multipart_reader_streaming_read_early_drop_drain_and_collect_all() {
-        use marbhttp_body::multipart::{MultipartReadError, MultipartReader};
-        use std::io::{Cursor, Read};
-
-        let mut wire = [0u8; 1024];
-        let mut enc = MultipartEncoder::new(b"stream-bnd").unwrap();
-        let mut sink = SliceSink::new(&mut wire);
-        enc.start_form_part(b"skip_me", None, Some(b"text/plain"), [], &mut sink).unwrap();
-        enc.write_body(b"0123456789abcdef", &mut sink).unwrap();
-        enc.start_form_part_utf8(b"file", Some("café.txt"), Some(b"text/plain; charset=utf-8"), [], &mut sink).unwrap();
-        enc.write_body(b"hello streaming world!", &mut sink).unwrap();
-        enc.start_form_part(b"final", None, None, [], &mut sink).unwrap();
-        enc.write_body(b"done", &mut sink).unwrap();
-        enc.finish(&mut sink).unwrap();
-        let data = sink.as_slice().to_vec();
-
-        // Streaming next_field with early drop auto-drain + tiny std::io::Read + next_chunk + text()
-        let mut reader = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(data.clone()), b"stream-bnd", MultipartConfig::new()).unwrap();
-        {
-            let mut f1 = reader.next_field().unwrap().unwrap();
-            assert_eq!(f1.name_str(), Some("skip_me"));
-            let mut first3 = [0u8; 3];
-            f1.read_exact(&mut first3).unwrap();
-            assert_eq!(&first3, b"012");
-            // Drop f1 early without reading the remaining 13 bytes!
-        }
-        {
-            let mut f2 = reader.next_field().unwrap().unwrap();
-            assert_eq!(f2.name_str(), Some("file"));
-            assert_eq!(f2.filename_str(), Some("café.txt"));
-            assert_eq!(f2.content_type_str(), Some("text/plain; charset=utf-8"));
-            let mut out = Vec::new();
-            let mut tiny = [0u8; 4];
-            loop {
-                let n = f2.read(&mut tiny).unwrap();
-                if n == 0 {
-                    break;
-                }
-                out.extend_from_slice(&tiny[..n]);
+            for ctl in [0x00u8, 0x01, 0x09, 0x0A, 0x0D, 0x1F, 0x7F] {
+                let (name_raw, name_esc) = ([b"form-data; name=\"a".as_slice(), &[ctl], b"b\""].concat(), [b"form-data; name=\"a\\".as_slice(), &[ctl], b"b\""].concat());
+                let (fn_raw, fn_esc) = ([b"form-data; name=\"k\"; filename=\"a".as_slice(), &[ctl], b"b\""].concat(), [b"form-data; name=\"k\"; filename=\"a\\".as_slice(), &[ctl], b"b\""].concat());
+                let (ext_hdr, ext_val) = (format!("form-data; name=\"k\"; filename*=UTF-8''a%{ctl:02X}b"), format!("UTF-8''a%{ctl:02X}b"));
+                for raw in [&name_raw[..], &name_esc[..], &fn_raw[..], &fn_esc[..], ext_hdr.as_bytes()] { assert_eq!(parse_content_disposition(raw), Err(MultipartError::InvalidContentDisposition), "ctl {ctl:#x}"); }
+                assert_eq!(decode_rfc8187_utf8(ext_val.as_bytes(), &mut buf), Err(MultipartError::InvalidContentDisposition), "ext dec {ctl:#x}");
             }
-            assert_eq!(out, b"hello streaming world!");
-            assert!(f2.is_finished());
+            for bad_ext in [b"UTF-8'-en'a.txt".as_slice(), b"UTF-8'en-'a.txt", b"UTF-8'en_US'a.txt", b"''a.txt", b"ISO-8859-1''a.txt"] { assert_eq!(decode_rfc8187_utf8(bad_ext, &mut buf), Err(MultipartError::InvalidContentDisposition)); }
+            let cd = parse_content_disposition(br#"form-data; name="a\"b\\c"; filename="f\"1.txt""#).unwrap();
+            assert_eq!(cd.unescape_name(&mut buf).unwrap(), Some(br#"a"b\c"#.as_slice()));
+            assert_eq!(cd.unescape_filename(&mut buf).unwrap(), Some(br#"f"1.txt"#.as_slice()));
+            let mut tiny = [0u8; 2];
+            assert_eq!((cd.unescape_name(&mut tiny), parse_content_disposition(b"attachment").unwrap().unescape_name(&mut buf)), (Err(MultipartError::SinkOverflow), Ok(None)));
+            assert_hash_eq(MultipartError::InvalidContentDisposition); assert_hash_eq(MultipartConfig::new()); assert_hash_eq(MultipartStep::PartStart { consumed: 4 });
+            assert_hash_eq(FieldRule::new(b"a").with_max_body(10)); assert_hash_eq(MultipartFieldRules::allowlist(&[FieldRule::new(b"a")]));
+            assert_hash_eq(ContentDisposition { disposition_type: b"form-data", name: Some(b"a"), filename: None, filename_ext: None }); assert_hash_eq(FormPartSpec::new(b"a", 5));
         }
-        {
-            let mut f3 = reader.next_field().unwrap().unwrap();
-            assert_eq!(f3.name_str(), Some("final"));
-            assert_eq!(f3.text().unwrap(), "done");
+
+        #[cfg(feature = "alloc")] #[test] fn collect_multipart_bounded_decodes_parts_and_enforces_cap() {
+            let (mut wire, mut enc) = ([0u8; 1024], MultipartEncoder::new(b"bnd26b").unwrap());
+            let mut sink = SliceSink::new(&mut wire);
+            enc.start_form_part_escaped(b"meta\"1", None, Some(b"text/plain"), [(b"X-Tag".as_slice(), b"v1".as_slice())], &mut sink).unwrap(); enc.write_body(b"hello", &mut sink).unwrap();
+            enc.start_form_part_utf8(b"upload", Some("résumé.pdf"), Some(b"application/pdf"), [], &mut sink).unwrap(); enc.write_body(b"%PDF-1.7", &mut sink).unwrap();
+            enc.finish(&mut sink).unwrap();
+            let bytes = sink.as_slice();
+            let parts = MultipartDecoder::new(b"bnd26b", MultipartConfig::new()).unwrap().collect_bounded(bytes, 13).unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!((parts[0].name_str(), parts[0].filename_str(), parts[0].content_type_str(), parts[0].body_str().unwrap()), (Some("meta\"1"), None, Some("text/plain"), "hello"));
+            assert_eq!((parts[1].name_str(), parts[1].filename_str(), parts[1].content_type_str(), parts[1].body.as_slice()), (Some("upload"), Some("résumé.pdf"), Some("application/pdf"), b"%PDF-1.7".as_slice()));
+            assert_hash_eq(parts[0].clone());
+            assert_eq!(MultipartDecoder::new(b"bnd26b", MultipartConfig::new()).unwrap().collect_bounded(bytes, 12), Err(MultipartError::TotalBodyTooLarge));
         }
-        assert!(reader.next_field().unwrap().is_none());
-        assert!(reader.is_done());
 
-        // collect_all enforces total byte budget
-        let mut r2 = MultipartReader::<_, _, 64>::from_content_type(Cursor::new(data.clone()), b"multipart/form-data; boundary=stream-bnd", MultipartConfig::new()).unwrap();
-        let all = r2.collect_all(1024).unwrap();
-        assert_eq!(all.len(), 3);
-        assert_eq!(all[0].body, b"0123456789abcdef");
-        assert_eq!(all[1].body, b"hello streaming world!");
-        assert_eq!(all[2].body, b"done");
-
-        let mut r3 = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(data), b"stream-bnd", MultipartConfig::new()).unwrap();
-        assert!(matches!(r3.collect_all(10), Err(MultipartReadError::Multipart(MultipartError::TotalBodyTooLarge))));
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn multipart_reader_tiny_buf_handles_preamble_headers_drain_and_closing() {
-        use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartReader};
-        use std::io::{Cursor, Read};
-
-        let bnd = b"----TinyBufBoundary1234567890";
-        let wire = [
-            b"some-preamble-before-boundary\r\n--".as_slice(),
-            bnd,
-            b"\r\nContent-Disposition: form-data; name=\"skip\"\r\nX-Long-Header: 0123456789abcdef0123456789abcdef\r\n\r\nignored-body-bytes-0123456789\r\n--",
-            bnd,
-            b"\r\nContent-Disposition: form-data; name=\"keep\"; filename=\"f.txt\"\r\nContent-Type: text/plain\r\n\r\nhello-from-tiny-buf!\r\n--",
-            bnd,
-            b"--\r\n",
-        ]
-        .concat();
-
-        fn run_with_buf<const BUF: usize>(wire: &[u8], bnd: &[u8]) {
-            let mut reader = MultipartReader::<_, _, BUF>::new(Cursor::new(wire), MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap());
-            {
-                let mut f1 = reader.next_field().unwrap().unwrap();
-                assert_eq!(f1.name_str(), Some("skip"));
-                let mut head = [0u8; 4];
-                f1.read_exact(&mut head).unwrap();
-                assert_eq!(&head, b"igno");
-            }
+        #[cfg(feature = "std")] #[test] fn multipart_reader_streaming_read_early_drop_drain_and_collect_all() {
+            use marbhttp_body::multipart::{MultipartReadError, MultipartReader};
+            use std::io::{Cursor, Read};
+            let (mut wire, mut enc) = ([0u8; 1024], MultipartEncoder::new(b"stream-bnd").unwrap());
+            let mut sink = SliceSink::new(&mut wire);
+            enc.start_form_part(b"skip_me", None, Some(b"text/plain"), [], &mut sink).unwrap(); enc.write_body(b"0123456789abcdef", &mut sink).unwrap();
+            enc.start_form_part_utf8(b"file", Some("café.txt"), Some(b"text/plain; charset=utf-8"), [], &mut sink).unwrap(); enc.write_body(b"hello streaming world!", &mut sink).unwrap();
+            enc.start_form_part(b"final", None, None, [], &mut sink).unwrap(); enc.write_body(b"done", &mut sink).unwrap();
+            enc.finish(&mut sink).unwrap();
+            let data = sink.as_slice().to_vec();
+            let mut reader = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(data.clone()), b"stream-bnd", MultipartConfig::new()).unwrap();
+            { let mut f1 = reader.next_field().unwrap().unwrap(); assert_eq!(f1.name_str(), Some("skip_me")); let mut first3 = [0u8; 3]; f1.read_exact(&mut first3).unwrap(); assert_eq!(&first3, b"012"); }
             {
                 let mut f2 = reader.next_field().unwrap().unwrap();
-                assert_eq!(f2.name_str(), Some("keep"));
-                assert_eq!(f2.filename_str(), Some("f.txt"));
-                assert_eq!(f2.content_type_str(), Some("text/plain"));
-                assert_eq!(f2.text().unwrap(), "hello-from-tiny-buf!");
+                assert_eq!((f2.name_str(), f2.filename_str(), f2.content_type_str()), (Some("file"), Some("café.txt"), Some("text/plain; charset=utf-8")));
+                let (mut out, mut tiny) = (Vec::new(), [0u8; 4]);
+                loop { let n = f2.read(&mut tiny).unwrap(); if n == 0 { break; } out.extend_from_slice(&tiny[..n]); }
+                assert!(out == b"hello streaming world!" && f2.is_finished());
             }
+            { let mut f3 = reader.next_field().unwrap().unwrap(); assert_eq!(f3.name_str(), Some("final")); assert_eq!(f3.text().unwrap(), "done"); }
+            assert!(reader.next_field().unwrap().is_none() && reader.is_done());
+            let all = MultipartReader::<_, _, 64>::from_content_type(Cursor::new(data.clone()), b"multipart/form-data; boundary=stream-bnd", MultipartConfig::new()).unwrap().collect_all(1024).unwrap();
+            assert_eq!((all.len(), all[0].body.as_slice(), all[1].body.as_slice(), all[2].body.as_slice()), (3, b"0123456789abcdef".as_slice(), b"hello streaming world!".as_slice(), b"done".as_slice()));
+            let mut r3 = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(data), b"stream-bnd", MultipartConfig::new()).unwrap();
+            assert!(matches!(r3.collect_all(10), Err(MultipartReadError::Multipart(MultipartError::TotalBodyTooLarge))));
+        }
+
+        #[cfg(feature = "std")] #[test] fn multipart_reader_tiny_buf_handles_preamble_headers_drain_and_closing() {
+            use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartReader};
+            use std::io::{Cursor, Read};
+            let bnd = b"----TinyBufBoundary1234567890";
+            let wire = [b"some-preamble-before-boundary\r\n--".as_slice(), bnd, b"\r\nContent-Disposition: form-data; name=\"skip\"\r\nX-Long-Header: 0123456789abcdef0123456789abcdef\r\n\r\nignored-body-bytes-0123456789\r\n--", bnd, b"\r\nContent-Disposition: form-data; name=\"keep\"; filename=\"f.txt\"\r\nContent-Type: text/plain\r\n\r\nhello-from-tiny-buf!\r\n--", bnd, b"--\r\n"].concat();
+            fn run_with_buf<const BUF: usize>(wire: &[u8], bnd: &[u8]) {
+                let mut reader = MultipartReader::<_, _, BUF>::new(Cursor::new(wire), MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap());
+                { let mut f1 = reader.next_field().unwrap().unwrap(); assert_eq!(f1.name_str(), Some("skip")); let mut head = [0u8; 4]; f1.read_exact(&mut head).unwrap(); assert_eq!(&head, b"igno"); }
+                { let mut f2 = reader.next_field().unwrap().unwrap(); assert_eq!((f2.name_str(), f2.filename_str(), f2.content_type_str()), (Some("keep"), Some("f.txt"), Some("text/plain"))); assert_eq!(f2.text().unwrap(), "hello-from-tiny-buf!"); }
+                assert!(reader.next_field().unwrap().is_none() && reader.is_done());
+            }
+            run_with_buf::<1>(&wire, bnd); run_with_buf::<4>(&wire, bnd); run_with_buf::<8>(&wire, bnd); run_with_buf::<16>(&wire, bnd);
+        }
+
+        #[test] fn multipart_field_rules_long_quoted_name_over_256_bytes_and_cd_cache() {
+            use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules};
+            assert!(core::mem::size_of::<MultipartDecoder>() <= 288);
+            let (expected, quoted) = ([[b'a'; 260].as_slice(), b"\"\\end"].concat(), [[b'a'; 260].as_slice(), b"\\\"\\\\end"].concat());
+            let wire = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &quoted, b"\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n12345\r\n--b--\r\n"].concat();
+            let (r_ok, r_tight, r_other) = ([FieldRule::new(&expected).with_max_body(5)], [FieldRule::new(&expected).with_max_body(4)], [FieldRule::new(b"other").with_max_body(10)]);
+            assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_ok)).unwrap().len(), 1);
+            assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_tight)), Err(MultipartError::PartBodyTooLarge));
+            assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_other)), Err(MultipartError::FieldNotAllowed));
+            for (bad_esc, expected_err) in [(b'\\', MultipartError::InvalidContentDisposition), (b'\t', MultipartError::InvalidContentDisposition), (0x07, MultipartError::MalformedHeader), (0x7f, MultipartError::MalformedHeader)] {
+                let mut bad_q = vec![b'a'; 260];
+                if bad_esc == b'\\' { bad_q.push(b'\\'); } else { bad_q.extend_from_slice(&[b'\\', bad_esc]); }
+                let bad_wire = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &bad_q, b"\"\r\n\r\nhi\r\n--b--\r\n"].concat();
+                assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &bad_wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_ok)), Err(expected_err));
+                assert_eq!(parse_content_disposition(&[b"form-data; name=\"".as_slice(), &bad_q, b"\""].concat()), Err(MultipartError::InvalidContentDisposition));
+            }
+            #[cfg(feature = "alloc")] {
+                static STATIC_RULES: [FieldRule<'static>; 1] = [FieldRule::new(b"k").with_max_body(10)];
+                let wire_simple = b"--b\r\nContent-Disposition: form-data; name=\"k\"; filename=\"f.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n";
+                let parts = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap().with_field_rules(MultipartFieldRules::allowlist(&STATIC_RULES)).collect_bounded(wire_simple, 64).unwrap();
+                assert_eq!((parts.len(), parts[0].name_str(), parts[0].filename_str(), parts[0].content_type_str(), parts[0].body.as_slice()), (1, Some("k"), Some("f.txt"), Some("text/plain"), b"hello".as_slice()));
+            }
+        }
+
+        #[test] fn rfc8187_single_pass_pct09_ctl_and_multipart_encoder_compact_size() {
+            assert!(core::mem::size_of::<marbhttp_body::multipart::MultipartEncoder>() <= 104);
+            let (mut buf, mut small) = ([0u8; 64], [0u8; 4]);
+            for bad in [b"UTF-8''a%09b.txt".as_slice(), b"utf-8'en'a%09b.txt", b"UTF-8''a\tb.txt", b"UTF-8''%00", b"UTF-8''%0a", b"UTF-8''%0d", b"UTF-8''%1f", b"UTF-8''%7f", b"UTF-8''%7F", b"UTF-8''bad%2", b"UTF-8''bad%GG", b"UTF-8''%C3%28", b"UTF-8'-en'ok.txt", b"UTF-8'en-'ok.txt", b"UTF-8'en_US'ok.txt", b"UTF-8'en", b"ISO-8859-1''ok.txt", b"UTF-8''bad space.txt"] {
+                assert_eq!(decode_rfc8187_utf8(bad, &mut buf), Err(MultipartError::InvalidContentDisposition), "expected reject for {bad:?}");
+            }
+            assert_eq!(parse_content_disposition(b"form-data; name=\"k\"; filename*=UTF-8''a%09b.txt"), Err(MultipartError::InvalidContentDisposition));
+            assert_eq!(decode_rfc8187_utf8(b"UTF-8''", &mut buf), Ok(""));
+            assert_eq!(decode_rfc8187_utf8(b"utf-8'en-US'hello%20caf%c3%a9.txt", &mut buf), Ok("hello café.txt"));
+            assert_eq!(decode_rfc8187_utf8(b"UTF-8''hello", &mut small), Err(MultipartError::SinkOverflow));
+            assert_eq!(decode_rfc8187_utf8(b"UTF-8''abcd%20", &mut small), Err(MultipartError::SinkOverflow));
+        }
+
+        #[cfg(feature = "std")] #[test] fn multipart_reader_oversized_spill_headers_rejected_and_valid_spill_accepted() {
+            use marbhttp_body::multipart::{MultipartReadError, MultipartReader};
+            use std::io::Cursor;
+            let cfg = MultipartConfig::new().with_max_part_header_line(256).with_max_header_bytes_per_part(512);
+            let ok_wire = [b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\nX-Long: ".as_slice(), &[b'a'; 140], b"\r\n\r\nbody\r\n--b--\r\n"].concat();
+            let mut reader = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(ok_wire), b"b", cfg).unwrap();
+            { let mut field = reader.next_field().unwrap().unwrap(); assert_eq!(field.name_str(), Some("f")); assert_eq!(field.bytes().unwrap(), b"body"); }
             assert!(reader.next_field().unwrap().is_none());
-            assert!(reader.is_done());
+            let bad_wire = [b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\nX-Long: ".as_slice(), &vec![b'z'; 300], b"\r\n\r\nbody\r\n--b--\r\n"].concat();
+            let err = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(bad_wire), b"b", cfg).unwrap().next_field().unwrap_err();
+            let err_dyn: &dyn core::error::Error = &err;
+            assert!(matches!(err, MultipartReadError::Multipart(MultipartError::HeaderLineTooLong)) && !err_dyn.to_string().is_empty());
         }
 
-        run_with_buf::<1>(&wire, bnd);
-        run_with_buf::<4>(&wire, bnd);
-        run_with_buf::<8>(&wire, bnd);
-        run_with_buf::<16>(&wire, bnd);
-    }
-
-    #[test]
-    fn multipart_field_rules_long_quoted_name_over_256_bytes_and_cd_cache() {
-        use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules};
-
-        assert!(core::mem::size_of::<MultipartDecoder>() <= 288);
-
-        let mut expected = Vec::with_capacity(300);
-        expected.extend_from_slice(&[b'a'; 260]);
-        expected.extend_from_slice(b"\"\\end");
-        let mut quoted = Vec::with_capacity(310);
-        quoted.extend_from_slice(&[b'a'; 260]);
-        quoted.extend_from_slice(b"\\\"\\\\end");
-
-        let wire = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &quoted, b"\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n12345\r\n--b--\r\n"].concat();
-
-        let r_ok = [FieldRule::new(&expected).with_max_body(5)];
-        assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_ok)).unwrap().len(), 1);
-
-        // Over-limit on matching >256B quoted name must trigger PartBodyTooLarge
-        let r_tight = [FieldRule::new(&expected).with_max_body(4)];
-        assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_tight)), Err(MultipartError::PartBodyTooLarge));
-
-        // Non-matching allowlist rejects unknown >256B quoted name
-        let r_other = [FieldRule::new(b"other").with_max_body(10)];
-        assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_other)), Err(MultipartError::FieldNotAllowed));
-
-        // Malformed >256B escaped field name: unclosed escape and escaped HTAB reach CD rules -> InvalidContentDisposition;
-        // raw CTL/DEL in header value are rejected earlier at header validation -> MalformedHeader.
-        for (bad_esc, expected_err) in
-            [(b'\\', MultipartError::InvalidContentDisposition), (b'\t', MultipartError::InvalidContentDisposition), (0x07, MultipartError::MalformedHeader), (0x7f, MultipartError::MalformedHeader)]
-        {
-            let mut bad_q = vec![b'a'; 260];
-            if bad_esc == b'\\' {
-                bad_q.push(b'\\');
-            } else {
-                bad_q.extend_from_slice(&[b'\\', bad_esc]);
-            }
-            let bad_wire = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &bad_q, b"\"\r\n\r\nhi\r\n--b--\r\n"].concat();
-            assert_eq!(crate::mp_common::drive_multipart_with_rules(b"b", &bad_wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&r_ok)), Err(expected_err));
-            let bad_cd = [b"form-data; name=\"".as_slice(), &bad_q, b"\""].concat();
-            assert_eq!(parse_content_disposition(&bad_cd), Err(MultipartError::InvalidContentDisposition));
+        #[cfg(feature = "alloc")] #[test] fn bounded_vec_sink_reexport() {
+            use marbhttp_body::BoundedVecSink;
+            use marbhttp_header_secure::ByteSink;
+            let mut buf = Vec::new();
+            let mut sink = BoundedVecSink::new(&mut buf, 8);
+            sink.try_extend_from_slice(b"body").unwrap(); assert_eq!(sink.as_slice(), b"body");
         }
 
-        #[cfg(feature = "alloc")]
-        {
-            // Verify single-pass Content-Disposition cache works seamlessly with collect_bounded
-            static STATIC_RULES: [FieldRule<'static>; 1] = [FieldRule::new(b"k").with_max_body(10)];
-            let static_rules = MultipartFieldRules::allowlist(&STATIC_RULES);
-            let wire_simple = b"--b\r\nContent-Disposition: form-data; name=\"k\"; filename=\"f.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n";
-            let mut dec4 = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap().with_field_rules(static_rules);
-            let parts = dec4.collect_bounded(wire_simple, 64).unwrap();
-            assert_eq!(parts.len(), 1);
-            assert_eq!(parts[0].name_str(), Some("k"));
-            assert_eq!(parts[0].filename_str(), Some("f.txt"));
-            assert_eq!(parts[0].content_type_str(), Some("text/plain"));
-            assert_eq!(parts[0].body, b"hello");
+        #[test] fn content_disposition_bidirectional_try_from_bridges() {
+            use marbhttp_header_secure::content_disposition as hs_cd;
+            let raw = br#"form-data; name="field\"1"; filename="a\"b.txt""#;
+            let sec_cd = hs_cd::parse_content_disposition(raw).unwrap();
+            let body_cd = marbhttp_body::ContentDisposition::try_from(sec_cd).unwrap();
+            assert_eq!((body_cd.disposition_type, body_cd.name, body_cd.filename, body_cd.filename_ext, body_cd.name.unwrap().as_ptr()), (b"form-data".as_slice(), sec_cd.name, sec_cd.filename, None, sec_cd.name.unwrap().as_ptr()));
+            let sec_rt = hs_cd::ContentDisposition::try_from(body_cd).unwrap();
+            assert_eq!((sec_rt.kind, sec_rt.name, sec_rt.name_quoted, sec_rt.filename, sec_rt.filename_quoted, sec_rt.filename_ext), (hs_cd::DispositionType::FormData, body_cd.name, true, body_cd.filename, true, None));
+            let body_ext = parse_content_disposition(br#"form-data; name="field\"1"; filename="a\"b.txt"; filename*=UTF-8'en'hello%20world.txt"#).unwrap();
+            let sec_from_body = hs_cd::ContentDisposition::try_from(body_ext).unwrap();
+            assert_eq!((sec_from_body.kind, sec_from_body.filename_ext), (hs_cd::DispositionType::FormData, Some(hs_cd::ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"hello%20world.txt" })));
+            assert_eq!(marbhttp_body::ContentDisposition::try_from(sec_from_body), Err(MultipartError::InvalidContentDisposition));
+            assert!(hs_cd::ContentDisposition::try_from(marbhttp_body::ContentDisposition { disposition_type: b"form-data", name: Some(b"f"), filename: None, filename_ext: Some(b"not-valid-ext") }).is_err());
         }
-    }
-
-    #[test]
-    fn rfc8187_single_pass_pct09_ctl_and_multipart_encoder_compact_size() {
-        assert!(core::mem::size_of::<marbhttp_body::multipart::MultipartEncoder>() <= 104);
-        let mut buf = [0u8; 64];
-        for bad in [
-            b"UTF-8''a%09b.txt".as_slice(),
-            b"utf-8'en'a%09b.txt",
-            b"UTF-8''a\tb.txt",
-            b"UTF-8''%00",
-            b"UTF-8''%0a",
-            b"UTF-8''%0d",
-            b"UTF-8''%1f",
-            b"UTF-8''%7f",
-            b"UTF-8''%7F",
-            b"UTF-8''bad%2",
-            b"UTF-8''bad%GG",
-            b"UTF-8''%C3%28",
-            b"UTF-8'-en'ok.txt",
-            b"UTF-8'en-'ok.txt",
-            b"UTF-8'en_US'ok.txt",
-            b"UTF-8'en",
-            b"ISO-8859-1''ok.txt",
-            b"UTF-8''bad space.txt",
-        ] {
-            assert_eq!(decode_rfc8187_utf8(bad, &mut buf), Err(MultipartError::InvalidContentDisposition), "expected reject for {bad:?}");
-        }
-        assert_eq!(parse_content_disposition(b"form-data; name=\"k\"; filename*=UTF-8''a%09b.txt"), Err(MultipartError::InvalidContentDisposition));
-        assert_eq!(decode_rfc8187_utf8(b"UTF-8''", &mut buf), Ok(""));
-        assert_eq!(decode_rfc8187_utf8(b"utf-8'en-US'hello%20caf%c3%a9.txt", &mut buf), Ok("hello café.txt"));
-        let mut small = [0u8; 4];
-        assert_eq!(decode_rfc8187_utf8(b"UTF-8''hello", &mut small), Err(MultipartError::SinkOverflow));
-        assert_eq!(decode_rfc8187_utf8(b"UTF-8''abcd%20", &mut small), Err(MultipartError::SinkOverflow));
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn multipart_reader_oversized_spill_headers_rejected_and_valid_spill_accepted() {
-        use marbhttp_body::multipart::{MultipartReadError, MultipartReader};
-        use std::io::Cursor;
-
-        // Valid header larger than stack BUF (64B) but within max_part_header_line (256B) succeeds via SpillBuf.
-        let cfg = MultipartConfig::new().with_max_part_header_line(256).with_max_header_bytes_per_part(512);
-        let ok_val = vec![b'a'; 140];
-        let ok_wire = [b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\nX-Long: ".as_slice(), &ok_val, b"\r\n\r\nbody\r\n--b--\r\n"].concat();
-        let mut reader = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(ok_wire), b"b", cfg).unwrap();
-        let mut field = reader.next_field().unwrap().unwrap();
-        assert_eq!(field.name_str(), Some("f"));
-        assert_eq!(field.bytes().unwrap(), b"body");
-        assert!(reader.next_field().unwrap().is_none());
-
-        // Oversized header exceeding max_part_header_line while spilling past BUF (64B) fails with HeaderLineTooLong.
-        let bad_val = vec![b'z'; 300];
-        let bad_wire = [b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\nX-Long: ".as_slice(), &bad_val, b"\r\n\r\nbody\r\n--b--\r\n"].concat();
-        let mut reader2 = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(bad_wire), b"b", cfg).unwrap();
-        let err = reader2.next_field().unwrap_err();
-        assert!(matches!(err, MultipartReadError::Multipart(MultipartError::HeaderLineTooLong)));
-        let err_dyn: &dyn core::error::Error = &err;
-        assert!(!err_dyn.to_string().is_empty());
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn bounded_vec_sink_reexport() {
-        use marbhttp_body::BoundedVecSink;
-        use marbhttp_header_secure::ByteSink;
-        let mut buf = Vec::new();
-        let mut sink = BoundedVecSink::new(&mut buf, 8);
-        sink.try_extend_from_slice(b"body").unwrap();
-        assert_eq!(sink.as_slice(), b"body");
-    }
-
-    #[test]
-    fn content_disposition_bidirectional_try_from_bridges() {
-        use marbhttp_header_secure::content_disposition as hs_cd;
-
-        // Secure -> Body -> Secure zero-copy round-trip (without filename*)
-        let raw = br#"form-data; name="field\"1"; filename="a\"b.txt""#;
-        let sec_cd = hs_cd::parse_content_disposition(raw).unwrap();
-        let body_cd = marbhttp_body::ContentDisposition::try_from(sec_cd).unwrap();
-        assert_eq!(body_cd.disposition_type, b"form-data");
-        assert_eq!(body_cd.name, sec_cd.name);
-        assert_eq!(body_cd.filename, sec_cd.filename);
-        assert_eq!(body_cd.filename_ext, None);
-        assert_eq!(body_cd.name.unwrap().as_ptr(), sec_cd.name.unwrap().as_ptr());
-
-        let sec_roundtrip = hs_cd::ContentDisposition::try_from(body_cd).unwrap();
-        assert_eq!(sec_roundtrip.kind, hs_cd::DispositionType::FormData);
-        assert_eq!(sec_roundtrip.name, body_cd.name);
-        assert!(sec_roundtrip.name_quoted);
-        assert_eq!(sec_roundtrip.filename, body_cd.filename);
-        assert!(sec_roundtrip.filename_quoted);
-        assert_eq!(sec_roundtrip.filename_ext, None);
-
-        // Body -> Secure with filename* parses ExtValue zero-copy
-        let raw_ext = br#"form-data; name="field\"1"; filename="a\"b.txt"; filename*=UTF-8'en'hello%20world.txt"#;
-        let body_ext = parse_content_disposition(raw_ext).unwrap();
-        let sec_from_body = hs_cd::ContentDisposition::try_from(body_ext).unwrap();
-        assert_eq!(sec_from_body.kind, hs_cd::DispositionType::FormData);
-        assert_eq!(sec_from_body.filename_ext, Some(hs_cd::ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"hello%20world.txt" }));
-
-        // Secure -> Body rejects split ExtValue (cannot be represented as a single raw slice without unsafe)
-        assert_eq!(marbhttp_body::ContentDisposition::try_from(sec_from_body), Err(MultipartError::InvalidContentDisposition));
-
-        // Body -> Secure rejects malformed filename_ext
-        let bad_body = marbhttp_body::ContentDisposition { disposition_type: b"form-data", name: Some(b"f"), filename: None, filename_ext: Some(b"not-valid-ext") };
-        assert!(hs_cd::ContentDisposition::try_from(bad_body).is_err());
     }
 }
 
@@ -653,407 +454,196 @@ mod multipart_relocated_and_api_coverage {
     use super::test_sink::TestSink;
     use marbhttp_body::multipart::{
         decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, FieldRule, FormPartSpec, MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartError,
-        MultipartFieldRules, MultipartStep,
+        MultipartFieldRules,
     };
     use marbhttp_body::SliceSink;
+    use marbhttp_header_secure::compact_items;
 
-    #[test]
-    fn extract_multipart_boundary_and_from_content_type_matrix() {
-        for &(ct, exp) in &[
-            (b"multipart/form-data; boundary=abc123".as_slice(), b"abc123".as_slice()),
-            (b"MULTIPART/FORM-DATA; BOUNDARY=\"quoted-bnd\"", b"quoted-bnd"),
-            (b"multipart/mixed; charset=utf-8; boundary=\"a-b_c\"; foo=bar", b"a-b_c"),
-            (b"multipart/byteranges; boundary=\"----WebKitFormBoundary'()+_,-./:=?\"", b"----WebKitFormBoundary'()+_,-./:=?"),
-            (b"multipart/form-data; boundary=\"a b\"", b"a b"),
-            (b"multipart/form-data;\t boundary=\"x\"", b"x"),
-        ] {
-            assert_eq!((extract_multipart_boundary(ct, 70).unwrap(), MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap().boundary()), (exp, exp));
+    compact_items! {
+        #[test] fn extract_multipart_boundary_and_from_content_type_matrix() {
+            for &(ct, exp) in &[(b"multipart/form-data; boundary=abc123".as_slice(), b"abc123".as_slice()), (b"MULTIPART/FORM-DATA; BOUNDARY=\"quoted-bnd\"", b"quoted-bnd"), (b"multipart/mixed; charset=utf-8; boundary=\"a-b_c\"; foo=bar", b"a-b_c"), (b"multipart/byteranges; boundary=\"----WebKitFormBoundary'()+_,-./:=?\"", b"----WebKitFormBoundary'()+_,-./:=?"), (b"multipart/form-data; boundary=\"a b\"", b"a b"), (b"multipart/form-data;\t boundary=\"x\"", b"x")] {
+                assert_eq!((extract_multipart_boundary(ct, 70).unwrap(), MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap().boundary()), (exp, exp));
+            }
+            let escaped_ct = b"multipart/form-data; boundary=\"a\\-b\"";
+            assert_eq!((extract_multipart_boundary(escaped_ct, 70), MultipartDecoder::from_content_type(escaped_ct, MultipartConfig::new()).unwrap().boundary()), (Err(MultipartError::InvalidBoundary), b"a-b".as_slice()));
+            let long_ct = [b"multipart/form-data; boundary=".as_slice(), &[b'x'; 71]].concat();
+            for &ct in &[b"".as_slice(), b"text/plain; boundary=abc", b"multipart/; boundary=abc", b"multipart/form-data", b"multipart/form-data; charset=utf-8", b"multipart/form-data; boundary=", b"multipart/form-data; boundary=\"\"", b"multipart/form-data; boundary=abc; boundary=def", b"multipart/form-data; boundary=abc; BOUNDARY=abc", b"multipart/form-data; boundary=abc def", b"multipart/form-data; boundary=a;b=c; boundary=d", b"multipart/form-data; boundary=\"unclosed", b"multipart/form-data; boundary=\"trailing \"", b"multipart/form-data; boundary=\"ok\"garbage", b"multipart/form-data; boundary=bad(tspecial)", b"multipart/form-data; boundary=bad\x01ctl", b"multipart/form-data; boundary=\"bad\x7fctl\"", b"multipart/form-data; boundary=\"bad\\\"", long_ct.as_slice()] {
+                assert_eq!((extract_multipart_boundary(ct, 70), MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap_err()), (Err(MultipartError::InvalidBoundary), MultipartError::InvalidBoundary), "ct={ct:?}");
+            }
+            assert_eq!(extract_multipart_boundary(b"multipart/form-data; boundary=abcd", 3), Err(MultipartError::InvalidBoundary));
         }
-        let escaped_ct = b"multipart/form-data; boundary=\"a\\-b\"";
-        assert_eq!((extract_multipart_boundary(escaped_ct, 70), MultipartDecoder::from_content_type(escaped_ct, MultipartConfig::new()).unwrap().boundary()), (Err(MultipartError::InvalidBoundary), b"a-b".as_slice()));
-        let long_ct = [b"multipart/form-data; boundary=".as_slice(), &[b'x'; 71]].concat();
-        for &ct in &[
-            b"".as_slice(),
-            b"text/plain; boundary=abc",
-            b"multipart/; boundary=abc",
-            b"multipart/form-data",
-            b"multipart/form-data; charset=utf-8",
-            b"multipart/form-data; boundary=",
-            b"multipart/form-data; boundary=\"\"",
-            b"multipart/form-data; boundary=abc; boundary=def",
-            b"multipart/form-data; boundary=abc; BOUNDARY=abc",
-            b"multipart/form-data; boundary=abc def",
-            b"multipart/form-data; boundary=a;b=c; boundary=d",
-            b"multipart/form-data; boundary=\"unclosed",
-            b"multipart/form-data; boundary=\"trailing \"",
-            b"multipart/form-data; boundary=\"ok\"garbage",
-            b"multipart/form-data; boundary=bad(tspecial)",
-            b"multipart/form-data; boundary=bad\x01ctl",
-            b"multipart/form-data; boundary=\"bad\x7fctl\"",
-            b"multipart/form-data; boundary=\"bad\\\"",
-            long_ct.as_slice(),
-        ] {
-            assert_eq!(
-                (extract_multipart_boundary(ct, 70), MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap_err()),
-                (Err(MultipartError::InvalidBoundary), MultipartError::InvalidBoundary),
-                "ct={ct:?}"
-            );
-        }
-        assert_eq!(extract_multipart_boundary(b"multipart/form-data; boundary=abcd", 3), Err(MultipartError::InvalidBoundary));
-    }
 
-    #[test]
-    fn rfc8187_and_quoted_filename_decoding_and_precedence() {
-        let (mut out, mut small) = ([0u8; 128], [0u8; 4]);
-        assert_eq!(decode_rfc8187_utf8(b"UTF-8''caf%C3%A9%20%F0%9F%93%84.pdf", &mut out).unwrap(), "café 📄.pdf");
-        assert_eq!(decode_rfc8187_utf8(b"utf-8'en-US'hello%20world.txt", &mut out).unwrap(), "hello world.txt");
-        for bad in [b"ISO-8859-1''%A3.txt".as_slice(), b"UTF-8'no-second-quote", b"UTF-8''bad%2", b"UTF-8''bad%ZZ.txt", b"UTF-8''%FF%FE.bin", b"UTF-8''bad space.txt"] {
-            assert_eq!(decode_rfc8187_utf8(bad, &mut out), Err(MultipartError::InvalidContentDisposition));
+        #[test] fn rfc8187_and_quoted_filename_decoding_and_precedence() {
+            let (mut out, mut small) = ([0u8; 128], [0u8; 4]);
+            assert_eq!(decode_rfc8187_utf8(b"UTF-8''caf%C3%A9%20%F0%9F%93%84.pdf", &mut out).unwrap(), "café 📄.pdf");
+            assert_eq!(decode_rfc8187_utf8(b"utf-8'en-US'hello%20world.txt", &mut out).unwrap(), "hello world.txt");
+            for bad in [b"ISO-8859-1''%A3.txt".as_slice(), b"UTF-8'no-second-quote", b"UTF-8''bad%2", b"UTF-8''bad%ZZ.txt", b"UTF-8''%FF%FE.bin", b"UTF-8''bad space.txt"] { assert_eq!(decode_rfc8187_utf8(bad, &mut out), Err(MultipartError::InvalidContentDisposition)); }
+            assert_eq!((decode_rfc8187_utf8(b"UTF-8''abcdef", &mut small), unescape_quoted_string(br#"a\"b\\c"#, &mut out).unwrap()), (Err(MultipartError::SinkOverflow), br#"a"b\c"#.as_slice()));
+            assert_eq!((unescape_quoted_string(b"dangling\\", &mut out), unescape_quoted_string(b"abcdef", &mut small)), (Err(MultipartError::InvalidContentDisposition), Err(MultipartError::SinkOverflow)));
+            let cd_both = parse_content_disposition(br#"form-data; name="doc"; filename="fallback\"name.txt"; filename*=UTF-8''%E2%9C%93.txt"#).unwrap();
+            assert_eq!(cd_both.decode_filename_ext(&mut out).unwrap(), Some("✓.txt"));
+            assert_eq!(cd_both.unescape_filename(&mut out).unwrap(), Some(br#"fallback"name.txt"#.as_slice()));
+            assert_eq!(cd_both.resolved_filename(&mut out).unwrap(), Some("✓.txt"));
+            let cd_only = parse_content_disposition(br#"form-data; name="doc"; filename="a\"b.txt""#).unwrap();
+            assert_eq!(cd_only.decode_filename_ext(&mut out), Ok(None));
+            assert_eq!(cd_only.resolved_filename(&mut out).unwrap(), Some(r#"a"b.txt"#));
+            assert_eq!(parse_content_disposition(b"form-data; name=\"field\"").unwrap().resolved_filename(&mut out), Ok(None));
         }
-        assert_eq!(decode_rfc8187_utf8(b"UTF-8''abcdef", &mut small), Err(MultipartError::SinkOverflow));
-        assert_eq!(unescape_quoted_string(br#"a\"b\\c"#, &mut out).unwrap(), br#"a"b\c"#);
-        assert_eq!(unescape_quoted_string(b"dangling\\", &mut out), Err(MultipartError::InvalidContentDisposition));
-        assert_eq!(unescape_quoted_string(b"abcdef", &mut small), Err(MultipartError::SinkOverflow));
-        let cd_both = parse_content_disposition(br#"form-data; name="doc"; filename="fallback\"name.txt"; filename*=UTF-8''%E2%9C%93.txt"#).unwrap();
-        assert_eq!(cd_both.decode_filename_ext(&mut out).unwrap(), Some("✓.txt"));
-        assert_eq!(cd_both.unescape_filename(&mut out).unwrap(), Some(br#"fallback"name.txt"#.as_slice()));
-        assert_eq!(cd_both.resolved_filename(&mut out).unwrap(), Some("✓.txt"));
-        let cd_only_fn = parse_content_disposition(br#"form-data; name="doc"; filename="a\"b.txt""#).unwrap();
-        assert_eq!(cd_only_fn.decode_filename_ext(&mut out), Ok(None));
-        assert_eq!(cd_only_fn.resolved_filename(&mut out).unwrap(), Some(r#"a"b.txt"#));
-        assert_eq!(parse_content_disposition(b"form-data; name=\"field\"").unwrap().resolved_filename(&mut out), Ok(None));
-    }
 
-    #[test]
-    fn start_form_part_utf8_roundtrip_and_ctl_rollback() {
-        let ct = b"multipart/form-data; boundary=\"mp-utf8-bnd\"";
-        let (mut wire_buf, mut enc) = ([0u8; 1024], MultipartEncoder::new(extract_multipart_boundary(ct, 70).unwrap()).unwrap());
-        let mut sink = SliceSink::new(&mut wire_buf);
-        for bad in ["bad\r\n.txt", "bad\x00.txt"] {
-            assert_eq!(enc.start_form_part_utf8(b"f", Some(bad), None, [], &mut sink), Err(MultipartError::InvalidField));
+        #[test] fn start_form_part_utf8_roundtrip_and_ctl_rollback() {
+            let ct = b"multipart/form-data; boundary=\"mp-utf8-bnd\"";
+            let (mut wire_buf, mut enc) = ([0u8; 1024], MultipartEncoder::new(extract_multipart_boundary(ct, 70).unwrap()).unwrap());
+            let mut sink = SliceSink::new(&mut wire_buf);
+            for bad in ["bad\r\n.txt", "bad\x00.txt"] { assert_eq!(enc.start_form_part_utf8(b"f", Some(bad), None, [], &mut sink), Err(MultipartError::InvalidField)); }
+            assert_eq!((sink.as_slice().len(), enc.wire_written()), (0, 0));
+            let orig_name = "résumé \"2026\" 日本語.pdf";
+            enc.start_form_part_utf8(b"upload", Some(orig_name), Some(b"application/pdf"), [], &mut sink).unwrap(); enc.write_body(b"%PDF-1.7", &mut sink).unwrap(); enc.finish(&mut sink).unwrap();
+            let mut dec = MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap();
+            let parts = drive_multipart_dec(&mut dec, sink.as_slice(), usize::MAX, |n, v, _| (n.to_vec(), v.to_vec())).unwrap();
+            assert!(dec.is_done() && parts[0].1 == b"%PDF-1.7");
+            let cd_val = parts[0].0.iter().find(|(n, _)| n.eq_ignore_ascii_case(b"Content-Disposition")).unwrap().1.as_slice();
+            let (cd, mut resolved) = (parse_content_disposition(cd_val).unwrap(), [0u8; 128]);
+            assert!(cd.name == Some(b"upload".as_slice()) && cd.filename.is_some() && cd.filename_ext.is_some() && cd.resolved_filename(&mut resolved).unwrap() == Some(orig_name));
         }
-        assert_eq!((sink.as_slice().len(), enc.wire_written()), (0, 0));
-        let orig_name = "résumé \"2026\" 日本語.pdf";
-        enc.start_form_part_utf8(b"upload", Some(orig_name), Some(b"application/pdf"), [], &mut sink).unwrap();
-        enc.write_body(b"%PDF-1.7", &mut sink).unwrap();
-        enc.finish(&mut sink).unwrap();
-        let (wire, mut dec, mut cur, mut cd_val, mut body) = (sink.as_slice(), MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap(), 0, Vec::new(), Vec::new());
-        loop {
-            match dec.step(&wire[cur..]).unwrap() {
-                MultipartStep::PartStart { consumed } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } => cur += consumed,
-                MultipartStep::Header { name, value, consumed } => {
-                    if name.eq_ignore_ascii_case(b"Content-Disposition") {
-                        cd_val = value.to_vec();
-                    }
-                    cur += consumed;
-                }
-                MultipartStep::Body { data, consumed } => {
-                    body.extend_from_slice(data);
-                    cur += consumed;
-                }
-                MultipartStep::Done { consumed } => {
-                    cur += consumed;
-                    break;
-                }
-                MultipartStep::Incomplete { .. } => panic!("unexpected incomplete"),
+
+        #[test] fn multipart_kmp_fallback_adversarial_boundaries_strict_and_lenient() {
+            for (boundary, strict) in [([b'a'; 69].into_iter().chain(*b"b").collect::<Vec<u8>>(), true), ([b'a'; 68].into_iter().chain(*b"--").collect::<Vec<u8>>(), true), ([b'a'; 69].into_iter().chain(*b"b").collect::<Vec<u8>>(), false)] {
+                let mut payload = Vec::with_capacity(16384);
+                for _ in 0..200 { payload.extend_from_slice(b"\r\n--"); payload.extend(core::iter::repeat_n(b'a', 68)); payload.push(b'x'); }
+                let (mut wire, mut enc) = (TestSink::default(), MultipartEncoder::new(&boundary).unwrap());
+                enc.start_form_part(b"f", None, None, [], &mut wire).unwrap(); enc.write_body(&payload, &mut wire).unwrap(); enc.finish(&mut wire).unwrap();
+                let (wire, cfg) = (wire.0, MultipartConfig::new().with_strict_crlf(strict));
+                for step_sz in [37usize, 512, wire.len()] { let parts = drive_multipart(&boundary, &wire, cfg, step_sz, |_, _, _| ()).unwrap(); assert_eq!((parts.len(), parts[0].1.as_slice()), (1, payload.as_slice())); }
             }
         }
-        assert_eq!((cur, body.as_slice()), (wire.len(), b"%PDF-1.7".as_slice()));
-        let (cd, mut resolved) = (parse_content_disposition(&cd_val).unwrap(), [0u8; 128]);
-        assert!(cd.name == Some(b"upload".as_slice()) && cd.filename.is_some() && cd.filename_ext.is_some() && cd.resolved_filename(&mut resolved).unwrap() == Some(orig_name));
-    }
 
-    #[test]
-    fn multipart_kmp_fallback_adversarial_boundaries_strict_and_lenient() {
-        for (boundary, strict) in
-            [([b'a'; 69].into_iter().chain(*b"b").collect::<Vec<u8>>(), true), ([b'a'; 68].into_iter().chain(*b"--").collect::<Vec<u8>>(), true), ([b'a'; 69].into_iter().chain(*b"b").collect::<Vec<u8>>(), false)]
-        {
-            let mut payload = Vec::with_capacity(16384);
-            for _ in 0..200 {
-                payload.extend_from_slice(b"\r\n--");
-                payload.extend(core::iter::repeat_n(b'a', 68));
-                payload.push(b'x');
-            }
+        #[test] fn multipart_rules_and_encoder_ergonomics() {
+            let (bnd, mut ct) = (b"b+nd:1", TestSink::default());
+            let mut enc = MultipartEncoder::new(bnd).unwrap();
+            assert_eq!((enc.write_content_type(&mut ct).unwrap(), ct.0.as_slice()), (enc.content_type_len(), b"multipart/form-data; boundary=\"b+nd:1\"".as_slice()));
+            let specs = [FormPartSpec::new(b"meta\"1", 5), FormPartSpec::new(b"file\\a", 7).with_filename(b"a\"b\\c.txt").with_content_type(b"text/plain")];
+            let expected_wire_len = MultipartEncoder::form_data_wire_len(bnd, &specs).unwrap();
             let mut wire = TestSink::default();
-            let mut enc = MultipartEncoder::new(&boundary).unwrap();
-            enc.start_form_part(b"f", None, None, [], &mut wire).unwrap();
-            enc.write_body(&payload, &mut wire).unwrap();
+            enc.start_form_part_escaped(b"meta\"1", None, None, [], &mut wire).unwrap(); enc.write_body(b"hello", &mut wire).unwrap();
+            enc.start_form_part_escaped(b"file\\a", Some(b"a\"b\\c.txt"), Some(b"text/plain"), [], &mut wire).unwrap(); enc.write_body(b"1234567", &mut wire).unwrap();
             enc.finish(&mut wire).unwrap();
             let wire = wire.0;
+            assert_eq!(wire.len() as u64, expected_wire_len);
+            static RULES_SLICE: &[FieldRule<'static>] = &[FieldRule::new(b"meta\"1").with_max_body(5), FieldRule::new(b"file\\a").with_max_body(10)];
+            let rules = MultipartFieldRules::new(RULES_SLICE).with_allowlist_only(true);
+            assert!(rules.allowlist_only);
+            let mut dec = MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap().with_field_rules(rules);
+            let parts = drive_multipart_dec(&mut dec, &wire, usize::MAX, |n, v, _| (n.to_vec(), v.to_vec())).unwrap();
+            let filenames: Vec<_> = parts.iter().flat_map(|(hs, _)| hs.iter()).filter(|(n, _)| n.eq_ignore_ascii_case(b"content-disposition")).filter_map(|(_, v)| parse_content_disposition(v).unwrap().unescape_filename(&mut [0u8; 64]).unwrap().map(|f| f.to_vec())).collect();
+            assert_eq!(filenames, vec![b"a\"b\\c.txt".to_vec()]);
+            static ONLY_ONE: &[FieldRule<'static>] = &[FieldRule::new(b"meta\"1")];
+            dec.reset(); dec.set_field_rules(Some(MultipartFieldRules::new(ONLY_ONE).with_allowlist_only(true)));
+            assert_eq!(drive_multipart_dec(&mut dec, &wire, usize::MAX, |_, _, _| ()), Err(MultipartError::FieldNotAllowed));
+            dec.reset(); dec.set_field_rules(Some(MultipartFieldRules::new(ONLY_ONE).with_allowlist_only(false)));
+            assert_eq!(drive_multipart_dec(&mut dec, &wire, usize::MAX, |_, _, _| ()).unwrap().len(), 2);
+            dec.reset(); dec.set_field_rules(None);
+            assert_eq!(drive_multipart_dec(&mut dec, &wire, usize::MAX, |_, _, _| ()).unwrap().len(), 2);
+            let tight = [FieldRule::new(b"meta\"1").with_max_body(4), FieldRule::new(b"file\\a")];
+            assert_eq!(drive_multipart_with_rules(bnd, &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(&tight)), Err(MultipartError::PartBodyTooLarge));
+            assert_eq!(drive_multipart_with_rules(bnd, &wire, MultipartConfig::new(), &MultipartFieldRules::allowlist(ONLY_ONE)), Err(MultipartError::FieldNotAllowed));
+        }
 
-            let cfg = MultipartConfig::new().with_strict_crlf(strict);
-            for step_sz in [37usize, 512, wire.len()] {
-                let parts = drive_multipart(&boundary, &wire, cfg, step_sz, |_, _, _| ()).unwrap();
-                assert_eq!(parts.len(), 1);
-                assert_eq!(parts[0].1, payload);
+        #[test] fn multipart_inline_ctl_and_encoder_utf8_guards() {
+            for bad_cd in [b"form-data; name=\"a\tb\"".as_slice(), b"form-data; name=\"a\x01b\"", b"form-data; name=\"a\x7fb\"", b"form-data; name=\"a\\\x00b\""] { assert_eq!(parse_content_disposition(bad_cd), Err(MultipartError::InvalidContentDisposition)); }
+            assert_eq!((extract_multipart_boundary(b"multipart/form-data; boundary=\"a\x01b\"", 70), extract_multipart_boundary(b"multipart/form-data; x=\"\x7f\"; boundary=abc", 70), extract_multipart_boundary(b"multipart/form-data; x=\"ok\t1\"; boundary=abc", 70)), (Err(MultipartError::InvalidBoundary), Err(MultipartError::InvalidBoundary), Ok(b"abc".as_slice())));
+            let (mut menc, mut mbuf) = (MultipartEncoder::new(b"bnd").unwrap(), [0u8; 512]);
+            let mut msink = SliceSink::new(&mut mbuf);
+            menc.start_form_part_utf8(b"file1", Some("caf\u{e9}.txt"), Some(b"text/plain"), [], &mut msink).unwrap();
+            let out = core::str::from_utf8(msink.as_slice()).unwrap();
+            assert!(out.contains("name=\"file1\"") && out.contains("filename=\"caf__.txt\"; filename*=UTF-8''caf%C3%A9.txt"));
+            for bad in ["bad\0name.txt", "bad\tname.txt", "bad\rname.txt", "bad\nname.txt", "bad\x7fname.txt"] {
+                let (mut e, mut b, mut e2, mut b2) = (MultipartEncoder::new(b"bnd").unwrap(), [0u8; 256], MultipartEncoder::new(b"bnd").unwrap(), [0u8; 256]);
+                assert_eq!(e.start_form_part_utf8(b"f", Some(bad), None, [], &mut SliceSink::new(&mut b)), Err(MultipartError::InvalidField));
+                assert_eq!(e2.start_form_part(b"f", Some(bad.as_bytes()), None, [], &mut SliceSink::new(&mut b2)), Err(MultipartError::InvalidField));
             }
         }
-    }
 
-    #[test]
-    fn multipart_rules_and_encoder_ergonomics() {
-        let bnd = b"b+nd:1"; // contains ':' (non-tchar -> must be quoted!)
-        let mut enc = MultipartEncoder::new(bnd).unwrap();
-        let mut ct = TestSink::default();
-        let ct_len = enc.write_content_type(&mut ct).unwrap();
-        assert_eq!(ct_len, enc.content_type_len());
-        assert_eq!(ct.0, b"multipart/form-data; boundary=\"b+nd:1\"");
-
-        let specs = [FormPartSpec::new(b"meta\"1", 5), FormPartSpec::new(b"file\\a", 7).with_filename(b"a\"b\\c.txt").with_content_type(b"text/plain")];
-        let expected_wire_len = MultipartEncoder::form_data_wire_len(bnd, &specs).unwrap();
-        let mut wire = TestSink::default();
-        enc.start_form_part_escaped(b"meta\"1", None, None, [], &mut wire).unwrap();
-        enc.write_body(b"hello", &mut wire).unwrap();
-        enc.start_form_part_escaped(b"file\\a", Some(b"a\"b\\c.txt"), Some(b"text/plain"), [], &mut wire).unwrap();
-        enc.write_body(b"1234567", &mut wire).unwrap();
-        enc.finish(&mut wire).unwrap();
-        let wire = wire.0;
-        assert_eq!(wire.len() as u64, expected_wire_len);
-
-        // Per-field rules: allowlist + per-field max_body via with_field_rules and set_field_rules
-        static RULES_SLICE: &[FieldRule<'static>] = &[FieldRule::new(b"meta\"1").with_max_body(5), FieldRule::new(b"file\\a").with_max_body(10)];
-        let rules = MultipartFieldRules::new(RULES_SLICE).with_allowlist_only(true);
-        assert!(rules.allowlist_only);
-        let mut dec = MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap().with_field_rules(rules);
-        let parts = drive_multipart_dec(&mut dec, &wire, usize::MAX, |n, v, _| (n.to_vec(), v.to_vec())).unwrap();
-        let filenames: Vec<_> = parts
-            .iter()
-            .flat_map(|(hs, _)| hs.iter())
-            .filter(|(n, _)| n.eq_ignore_ascii_case(b"content-disposition"))
-            .filter_map(|(_, v)| parse_content_disposition(v).unwrap().unescape_filename(&mut [0u8; 64]).unwrap().map(|f| f.to_vec()))
-            .collect();
-        assert_eq!(filenames, vec![b"a\"b\\c.txt".to_vec()]);
-
-        // set_field_rules replaces or clears rules on a reused decoder
-        static ONLY_ONE: &[FieldRule<'static>] = &[FieldRule::new(b"meta\"1")];
-        dec.reset();
-        dec.set_field_rules(Some(MultipartFieldRules::new(ONLY_ONE).with_allowlist_only(true)));
-        assert_eq!(drive_multipart_dec(&mut dec, &wire, usize::MAX, |_, _, _| ()), Err(MultipartError::FieldNotAllowed));
-        dec.reset();
-        dec.set_field_rules(Some(MultipartFieldRules::new(ONLY_ONE).with_allowlist_only(false)));
-        assert_eq!(drive_multipart_dec(&mut dec, &wire, usize::MAX, |_, _, _| ()).unwrap().len(), 2);
-        dec.reset();
-        dec.set_field_rules(None);
-        assert_eq!(drive_multipart_dec(&mut dec, &wire, usize::MAX, |_, _, _| ()).unwrap().len(), 2);
-
-        // Per-field size limit exceeded
-        let tight = [FieldRule::new(b"meta\"1").with_max_body(4), FieldRule::new(b"file\\a")];
-        let tight_rules = MultipartFieldRules::allowlist(&tight);
-        assert_eq!(drive_multipart_with_rules(bnd, &wire, MultipartConfig::new(), &tight_rules), Err(MultipartError::PartBodyTooLarge));
-
-        // Unlisted field rejected with FieldNotAllowed
-        let only_rules = MultipartFieldRules::allowlist(ONLY_ONE);
-        assert_eq!(drive_multipart_with_rules(bnd, &wire, MultipartConfig::new(), &only_rules), Err(MultipartError::FieldNotAllowed));
-    }
-
-    #[test]
-    fn multipart_inline_ctl_and_encoder_utf8_guards() {
-        assert_eq!(parse_content_disposition(b"form-data; name=\"a\tb\""), Err(MultipartError::InvalidContentDisposition));
-        assert_eq!(parse_content_disposition(b"form-data; name=\"a\x01b\""), Err(MultipartError::InvalidContentDisposition));
-        assert_eq!(parse_content_disposition(b"form-data; name=\"a\x7fb\""), Err(MultipartError::InvalidContentDisposition));
-        assert_eq!(parse_content_disposition(b"form-data; name=\"a\\\x00b\""), Err(MultipartError::InvalidContentDisposition));
-        assert_eq!(extract_multipart_boundary(b"multipart/form-data; boundary=\"a\x01b\"", 70), Err(MultipartError::InvalidBoundary));
-        assert_eq!(extract_multipart_boundary(b"multipart/form-data; x=\"\x7f\"; boundary=abc", 70), Err(MultipartError::InvalidBoundary));
-        assert_eq!(extract_multipart_boundary(b"multipart/form-data; x=\"ok\t1\"; boundary=abc", 70), Ok(b"abc".as_slice()));
-
-        let mut menc = MultipartEncoder::new(b"bnd").unwrap();
-        let mut mbuf = [0u8; 512];
-        let mut msink = SliceSink::new(&mut mbuf);
-        menc.start_form_part_utf8(b"file1", Some("caf\u{e9}.txt"), Some(b"text/plain"), [], &mut msink).unwrap();
-        let out = core::str::from_utf8(msink.as_slice()).unwrap();
-        assert!(out.contains("name=\"file1\""));
-        assert!(out.contains("filename=\"caf__.txt\"; filename*=UTF-8''caf%C3%A9.txt"));
-
-        for bad in ["bad\0name.txt", "bad\tname.txt", "bad\rname.txt", "bad\nname.txt", "bad\x7fname.txt"] {
-            let mut e = MultipartEncoder::new(b"bnd").unwrap();
-            let mut b = [0u8; 256];
-            let mut s = SliceSink::new(&mut b);
-            assert_eq!(e.start_form_part_utf8(b"f", Some(bad), None, [], &mut s), Err(MultipartError::InvalidField));
-            let mut e2 = MultipartEncoder::new(b"bnd").unwrap();
-            let mut b2 = [0u8; 256];
-            let mut s2 = SliceSink::new(&mut b2);
-            assert_eq!(e2.start_form_part(b"f", Some(bad.as_bytes()), None, [], &mut s2), Err(MultipartError::InvalidField));
+        #[test] fn multipart_large_crlf_json_and_adversarial_near_matches() {
+            let bnd = b"----WebKitFormBoundary7MA4YWxkTrZu0gW";
+            let (mut json_body, adv_body) = (Vec::with_capacity(65_536), b"\r\n------WebKitFormBoundary7MA4YWxkTrZu0gX".repeat(800));
+            for i in 0..2000 { json_body.extend_from_slice(format!("{{\"id\":{i},\"ok\":true}}\r\n").as_bytes()); }
+            let wire = [b"--".as_slice(), bnd, b"\r\nContent-Disposition: form-data; name=\"j\"\r\n\r\n", &json_body, b"\r\n--", bnd, b"\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n", &adv_body, b"\r\n--", bnd, b"--\r\n"].concat();
+            let cfg = MultipartConfig::new().with_max_part_body(1 << 20).with_max_total_body(1 << 21);
+            for step_sz in [64, 4096, wire.len()] { let parts = drive_multipart(bnd, &wire, cfg, step_sz, |_, _, _| ()).unwrap(); assert_eq!((parts.len(), parts[0].1.as_slice(), parts[1].1.as_slice()), (2, json_body.as_slice(), adv_body.as_slice())); }
         }
-    }
 
-    #[test]
-    fn multipart_large_crlf_json_and_adversarial_near_matches() {
-        let bnd = b"----WebKitFormBoundary7MA4YWxkTrZu0gW";
-        let mut json_body = Vec::with_capacity(65_536);
-        for i in 0..2000 {
-            json_body.extend_from_slice(format!("{{\"id\":{i},\"ok\":true}}\r\n").as_bytes());
+        #[test] fn multipart_encoder_byterange_invalid_range_error() {
+            let (mut enc, mut buf) = (MultipartEncoder::new(b"rng").unwrap(), [0u8; 256]);
+            let mut sink = SliceSink::new(&mut buf);
+            for (s, e, t) in [(10, 5, 20), (0, 20, 20), (5, 5, 5)] { assert_eq!(enc.start_byterange_part(b"text/plain", s, e, t, &mut sink), Err(MultipartError::InvalidRange)); }
+            assert!(sink.as_slice().is_empty() && !format!("{}", MultipartError::InvalidRange).is_empty());
         }
-        let mut adv_body = Vec::with_capacity(32_768);
-        for _ in 0..800 {
-            adv_body.extend_from_slice(b"\r\n------WebKitFormBoundary7MA4YWxkTrZu0gX");
+
+        #[cfg(feature = "alloc")] #[test] fn collect_multipart_bounded_enforces_total_body_and_epilogue_limits() {
+            use marbhttp_body::multipart::collect_multipart_bounded;
+            let wire = b"--b\r\nContent-Disposition: form-data; name=\"p1\"\r\nContent-Type: text/plain\r\n\r\n123456\r\n--b\r\nContent-Disposition: form-data; name=\"p2\"\r\n\r\n789012\r\n--b--\r\nshort";
+            let mut dec = MultipartDecoder::new(b"b", MultipartConfig::new().with_max_part_body(100).with_max_epilogue_bytes(16)).unwrap();
+            let parts = collect_multipart_bounded(&mut dec, wire, 12).unwrap();
+            assert_eq!((parts.len(), parts[0].name_str(), parts[0].content_type_str(), parts[0].body.as_slice(), parts[1].name_str(), parts[1].body.as_slice()), (2, Some("p1"), Some("text/plain"), b"123456".as_slice(), Some("p2"), b"789012".as_slice()));
+            assert_eq!(collect_multipart_bounded(&mut MultipartDecoder::new(b"b", MultipartConfig::new().with_max_part_body(100)).unwrap(), wire, 10), Err(MultipartError::TotalBodyTooLarge));
+            let big_epi = [b"--b\r\nContent-Disposition: form-data; name=\"p1\"\r\n\r\nhi\r\n--b--\r\n".as_slice(), &[b'e'; 200]].concat();
+            assert_eq!(collect_multipart_bounded(&mut MultipartDecoder::new(b"b", MultipartConfig::new().with_max_epilogue_bytes(16)).unwrap(), &big_epi, 100), Err(MultipartError::EpilogueTooLarge));
         }
-        let wire =
-            [b"--".as_slice(), bnd, b"\r\nContent-Disposition: form-data; name=\"j\"\r\n\r\n", &json_body, b"\r\n--", bnd, b"\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n", &adv_body, b"\r\n--", bnd, b"--\r\n"]
-                .concat();
-        let cfg = MultipartConfig::new().with_max_part_body(1 << 20).with_max_total_body(1 << 21);
-        for step_sz in [64, 4096, wire.len()] {
-            let parts = drive_multipart(bnd, &wire, cfg, step_sz, |_, _, _| ()).unwrap();
-            assert_eq!(parts.len(), 2);
-            assert_eq!(parts[0].1, json_body);
-            assert_eq!(parts[1].1, adv_body);
+
+        #[cfg(feature = "std")] #[test] fn multipart_reader_collect_all_total_body_epilogue_io_and_field_apis() {
+            use core::error::Error as _;
+            use marbhttp_body::multipart::{MultipartReadError, MultipartReader};
+            use std::io::{self, Cursor, ErrorKind, Read};
+            let (two_parts, cfg) = (b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\r\n\r\n123456\r\n--b\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n789012\r\n--b--\r\n", MultipartConfig::new().with_max_part_body(100));
+            assert!(matches!(MultipartReader::<_, _, 64>::from_boundary(Cursor::new(two_parts.as_slice()), b"b", cfg).unwrap().collect_all(10), Err(MultipartReadError::Multipart(MultipartError::TotalBodyTooLarge))));
+            assert!(matches!(MultipartReader::<_, _, 64>::from_boundary(Cursor::new(two_parts.as_slice()), b"b", MultipartConfig::new().with_max_part_body(4)).unwrap().collect_all(100), Err(MultipartReadError::Multipart(MultipartError::PartBodyTooLarge))));
+            let (epi_wire, epi_cfg) = ([b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--b--\r\n".as_slice(), &[b'E'; 200]].concat(), MultipartConfig::new().with_max_epilogue_bytes(16));
+            assert!(matches!(MultipartReader::<_, _, 512>::from_boundary(Cursor::new(epi_wire.as_slice()), b"b", epi_cfg).unwrap().collect_all(100), Err(MultipartReadError::Multipart(MultipartError::EpilogueTooLarge))));
+            assert!(matches!(MultipartReader::<_, _, 16>::from_boundary(Cursor::new(epi_wire.as_slice()), b"b", epi_cfg).unwrap().collect_all(100), Err(MultipartReadError::Multipart(MultipartError::EpilogueTooLarge))));
+            let collected = MultipartReader::<_, _, 16>::from_boundary(Cursor::new(b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--b--\r\n0123456789abcdef".as_slice()), b"b", epi_cfg).unwrap().collect_all(100).unwrap();
+            assert_eq!((collected.len(), collected[0].body.as_slice()), (1, b"hi".as_slice()));
+            let piped = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: application/json\r\n\r\n{\"ok\":1}\r\n--b--\r\nPIPELINED";
+            let mut r_stream = MultipartReader::<_, _, 256>::from_boundary(Cursor::new(piped.as_slice()), b"b", cfg).unwrap();
+            assert_eq!(r_stream.decoder_mut().boundary(), b"b");
+            { let mut f = r_stream.next_field().unwrap().unwrap(); assert_eq!(f.content_type(), Some(b"application/json".as_slice())); assert!(matches!(f.bytes_bounded(4), Err(MultipartReadError::Multipart(MultipartError::PartBodyTooLarge)))); }
+            let mut r_stream2 = MultipartReader::<_, _, 256>::from_boundary(Cursor::new(piped.as_slice()), b"b", cfg).unwrap();
+            { let mut f = r_stream2.next_field().unwrap().unwrap(); assert_eq!(f.content_type(), Some(b"application/json".as_slice())); assert_eq!(f.bytes_bounded(8).unwrap(), b"{\"ok\":1}"); }
+            assert!(r_stream2.next_field().unwrap().is_none() && r_stream2.remaining_buffered() == b"PIPELINED");
+            #[derive(Debug)] struct BrokenReader;
+            impl Read for BrokenReader { fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> { Err(io::Error::new(ErrorKind::BrokenPipe, "pipe broken")) } }
+            let io_err = MultipartReader::<_, _, 64>::from_boundary(BrokenReader, b"b", cfg).unwrap().next_field().unwrap_err();
+            match &io_err { MultipartReadError::Io(e) => assert_eq!(e.kind(), ErrorKind::BrokenPipe), other => panic!("expected MultipartReadError::Io, got {other:?}") }
+            assert!(io_err.source().is_some() && io_err.to_string().contains("pipe broken"));
         }
-    }
 
-    #[test]
-    fn multipart_encoder_byterange_invalid_range_error() {
-        let mut enc = MultipartEncoder::new(b"rng").unwrap();
-        let mut buf = [0u8; 256];
-        let mut sink = SliceSink::new(&mut buf);
-        assert_eq!(enc.start_byterange_part(b"text/plain", 10, 5, 20, &mut sink), Err(MultipartError::InvalidRange));
-        assert_eq!(enc.start_byterange_part(b"text/plain", 0, 20, 20, &mut sink), Err(MultipartError::InvalidRange));
-        assert_eq!(enc.start_byterange_part(b"text/plain", 5, 5, 5, &mut sink), Err(MultipartError::InvalidRange));
-        assert_eq!(sink.as_slice().len(), 0);
-        assert!(!format!("{}", MultipartError::InvalidRange).is_empty());
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn collect_multipart_bounded_enforces_total_body_and_epilogue_limits() {
-        use marbhttp_body::multipart::collect_multipart_bounded;
-
-        let wire = b"--b\r\nContent-Disposition: form-data; name=\"p1\"\r\nContent-Type: text/plain\r\n\r\n123456\r\n--b\r\nContent-Disposition: form-data; name=\"p2\"\r\n\r\n789012\r\n--b--\r\nshort";
-        let mut dec = MultipartDecoder::new(b"b", MultipartConfig::new().with_max_part_body(100).with_max_epilogue_bytes(16)).unwrap();
-        let parts = collect_multipart_bounded(&mut dec, wire, 12).unwrap();
-        assert_eq!(parts.len(), 2);
-        assert_eq!((parts[0].name_str(), parts[0].content_type_str(), parts[0].body.as_slice()), (Some("p1"), Some("text/plain"), b"123456".as_slice()));
-        assert_eq!((parts[1].name_str(), parts[1].body.as_slice()), (Some("p2"), b"789012".as_slice()));
-
-        // Cumulative body exceeds max_total_bytes -> TotalBodyTooLarge
-        let mut dec_tot = MultipartDecoder::new(b"b", MultipartConfig::new().with_max_part_body(100)).unwrap();
-        assert_eq!(collect_multipart_bounded(&mut dec_tot, wire, 10), Err(MultipartError::TotalBodyTooLarge));
-
-        // Oversized epilogue -> EpilogueTooLarge
-        let big_epi = [b"--b\r\nContent-Disposition: form-data; name=\"p1\"\r\n\r\nhi\r\n--b--\r\n".as_slice(), &[b'e'; 200]].concat();
-        let mut dec_epi = MultipartDecoder::new(b"b", MultipartConfig::new().with_max_epilogue_bytes(16)).unwrap();
-        assert_eq!(collect_multipart_bounded(&mut dec_epi, &big_epi, 100), Err(MultipartError::EpilogueTooLarge));
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn multipart_reader_collect_all_total_body_epilogue_io_and_field_apis() {
-        use core::error::Error as _;
-        use marbhttp_body::multipart::{MultipartReadError, MultipartReader};
-        use std::io::{self, Cursor, ErrorKind, Read};
-
-        // Bug 1 regression: two 6-byte parts exceed max_total_bytes=10 under max_part_body=100 -> TotalBodyTooLarge
-        let two_parts = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\r\n\r\n123456\r\n--b\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n789012\r\n--b--\r\n";
-        let cfg = MultipartConfig::new().with_max_part_body(100);
-        let mut r_tot = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(two_parts.as_slice()), b"b", cfg).unwrap();
-        assert!(matches!(r_tot.collect_all(10), Err(MultipartReadError::Multipart(MultipartError::TotalBodyTooLarge))));
-
-        // Single part exceeding decoder max_part_body still returns PartBodyTooLarge
-        let mut r_part = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(two_parts.as_slice()), b"b", MultipartConfig::new().with_max_part_body(4)).unwrap();
-        assert!(matches!(r_part.collect_all(100), Err(MultipartReadError::Multipart(MultipartError::PartBodyTooLarge))));
-
-        // Bug 2 regression: 200-byte epilogue under max_epilogue_bytes(16) -> EpilogueTooLarge (both large and tiny BUF)
-        let epi_wire = [b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--b--\r\n".as_slice(), &[b'E'; 200]].concat();
-        let epi_cfg = MultipartConfig::new().with_max_epilogue_bytes(16);
-        let mut r_epi_big = MultipartReader::<_, _, 512>::from_boundary(Cursor::new(epi_wire.as_slice()), b"b", epi_cfg).unwrap();
-        assert!(matches!(r_epi_big.collect_all(100), Err(MultipartReadError::Multipart(MultipartError::EpilogueTooLarge))));
-        let mut r_epi_small = MultipartReader::<_, _, 16>::from_boundary(Cursor::new(epi_wire.as_slice()), b"b", epi_cfg).unwrap();
-        assert!(matches!(r_epi_small.collect_all(100), Err(MultipartReadError::Multipart(MultipartError::EpilogueTooLarge))));
-
-        // Valid epilogue within max_epilogue_bytes succeeds
-        let ok_epi = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--b--\r\n0123456789abcdef";
-        let mut r_ok_epi = MultipartReader::<_, _, 16>::from_boundary(Cursor::new(ok_epi.as_slice()), b"b", epi_cfg).unwrap();
-        let collected = r_ok_epi.collect_all(100).unwrap();
-        assert_eq!(collected.len(), 1);
-        assert_eq!(collected[0].body, b"hi");
-
-        // Streaming next_field preserves pipelined/trailing bytes in remaining_buffered(), plus decoder_mut, content_type, bytes_bounded
-        let piped = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: application/json\r\n\r\n{\"ok\":1}\r\n--b--\r\nPIPELINED";
-        let mut r_stream = MultipartReader::<_, _, 256>::from_boundary(Cursor::new(piped.as_slice()), b"b", cfg).unwrap();
-        assert_eq!(r_stream.decoder_mut().boundary(), b"b");
-        {
-            let mut f = r_stream.next_field().unwrap().unwrap();
-            assert_eq!(f.content_type(), Some(b"application/json".as_slice()));
-            assert!(matches!(f.bytes_bounded(4), Err(MultipartReadError::Multipart(MultipartError::PartBodyTooLarge))));
-        }
-        let mut r_stream2 = MultipartReader::<_, _, 256>::from_boundary(Cursor::new(piped.as_slice()), b"b", cfg).unwrap();
-        {
-            let mut f = r_stream2.next_field().unwrap().unwrap();
-            assert_eq!(f.content_type(), Some(b"application/json".as_slice()));
-            assert_eq!(f.bytes_bounded(8).unwrap(), b"{\"ok\":1}");
-        }
-        assert!(r_stream2.next_field().unwrap().is_none());
-        assert_eq!(r_stream2.remaining_buffered(), b"PIPELINED");
-
-        // MultipartReadError::Io from failing Read
-        #[derive(Debug)]
-        struct BrokenReader;
-        impl Read for BrokenReader {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::new(ErrorKind::BrokenPipe, "pipe broken"))
+        #[test] fn start_form_part_utf8_run_batched_long_overflow_quotes_ctl_and_rollback() {
+            let (mut out, mut dec_buf, mut enc, tail) = ([0u8; 2048], [0u8; 512], MultipartEncoder::new(b"utf8-batch-bnd").unwrap(), "a".repeat(64));
+            let long_tail_name = format!("é_{tail}.txt");
+            let mut sink = SliceSink::new(&mut out);
+            enc.start_form_part_utf8(b"f1", Some(&long_tail_name), Some(b"text/plain"), [], &mut sink).unwrap();
+            let wire1 = core::str::from_utf8(sink.as_slice()).unwrap();
+            assert!(wire1.contains(&format!("filename=\"___{tail}.txt\"; filename*=UTF-8''%C3%A9_{tail}.txt")));
+            let cd1 = parse_content_disposition(&wire1.lines().find(|l| l.starts_with("Content-Disposition: ")).unwrap().as_bytes()[21..]).unwrap();
+            assert_eq!(cd1.resolved_filename(&mut dec_buf).unwrap(), Some(long_tail_name.as_str()));
+            let (big_utf8, mut out2, mut enc2) = (format!("{}\"q\"\\s {}", "🚀".repeat(25), "z".repeat(64)), [0u8; 2048], MultipartEncoder::new(b"utf8-batch-bnd").unwrap());
+            let mut sink2 = SliceSink::new(&mut out2);
+            enc2.start_form_part_utf8(b"f2", Some(&big_utf8), None, [], &mut sink2).unwrap();
+            let cd2 = parse_content_disposition(&core::str::from_utf8(sink2.as_slice()).unwrap().lines().find(|l| l.starts_with("Content-Disposition: ")).unwrap().as_bytes()[21..]).unwrap();
+            assert!(cd2.filename_ext.unwrap().len() > 300 && cd2.filename == Some(format!("{}_q__s {}", "_".repeat(100), "z".repeat(64)).as_bytes()) && cd2.resolved_filename(&mut dec_buf).unwrap() == Some(big_utf8.as_str()));
+            let (mut out3, mut enc3) = ([0u8; 512], MultipartEncoder::new(b"bnd").unwrap());
+            let mut sink3 = SliceSink::new(&mut out3);
+            for bad in [format!("é_{}\x00.txt", "a".repeat(40)), format!("é_{}\t.txt", "a".repeat(40)), format!("é_{}\r\n.txt", "a".repeat(40)), format!("é_{}\x7f.txt", "a".repeat(40))] {
+                assert_eq!((enc3.start_form_part_utf8(b"f", Some(&bad), None, [], &mut sink3), sink3.as_slice().len(), enc3.wire_written()), (Err(MultipartError::InvalidField), 0, 0));
             }
+            for cap in [64usize, 120, 200] {
+                let (mut small, mut enc4) = (vec![0u8; cap], MultipartEncoder::new(b"bnd").unwrap());
+                let mut ss = SliceSink::new(&mut small);
+                use marbhttp_body::ByteSink as _;
+                ss.try_extend_from_slice(b"PRE:").unwrap();
+                assert_eq!((enc4.start_form_part_utf8(b"f", Some(&big_utf8), None, [], &mut ss), ss.as_slice(), enc4.wire_written()), (Err(MultipartError::SinkOverflow), b"PRE:".as_slice(), 0));
+            }
+            let ok_cd = parse_content_disposition(b"form-data;\t name\t=\t\"field\"\t;\tother=\"ok\tval\";\tfilename*=UTF-8''a%20b.txt\t").unwrap();
+            assert_eq!((ok_cd.name, ok_cd.filename_ext), (Some(b"field".as_slice()), Some(b"UTF-8''a%20b.txt".as_slice())));
         }
-        let mut r_io = MultipartReader::<_, _, 64>::from_boundary(BrokenReader, b"b", cfg).unwrap();
-        let io_err = r_io.next_field().unwrap_err();
-        match &io_err {
-            MultipartReadError::Io(e) => assert_eq!(e.kind(), ErrorKind::BrokenPipe),
-            other => panic!("expected MultipartReadError::Io, got {other:?}"),
-        }
-        assert!(io_err.source().is_some());
-        assert!(io_err.to_string().contains("pipe broken"));
-    }
-
-    #[test]
-    fn start_form_part_utf8_run_batched_long_overflow_quotes_ctl_and_rollback() {
-        let mut out = [0u8; 2048];
-        let mut enc = MultipartEncoder::new(b"utf8-batch-bnd").unwrap();
-
-        // 1. UTF-8 prefix + long ASCII tail (exercises batched is_safe_q and is_attr_char runs)
-        let tail = "a".repeat(64);
-        let long_tail_name = format!("é_{tail}.txt");
-        let mut sink = SliceSink::new(&mut out);
-        enc.start_form_part_utf8(b"f1", Some(&long_tail_name), Some(b"text/plain"), [], &mut sink).unwrap();
-        let wire1 = core::str::from_utf8(sink.as_slice()).unwrap();
-        assert!(wire1.contains(&format!("filename=\"___{tail}.txt\"; filename*=UTF-8''%C3%A9_{tail}.txt")));
-        let cd_line1 = wire1.lines().find(|l| l.starts_with("Content-Disposition: ")).unwrap();
-        let cd1 = parse_content_disposition(&cd_line1.as_bytes()[21..]).unwrap();
-        let mut dec_buf = [0u8; 512];
-        assert_eq!(cd1.resolved_filename(&mut dec_buf).unwrap(), Some(long_tail_name.as_str()));
-
-        // 2. >192-byte percent-encoded UTF-8 filename with quotes, backslashes, spaces, and ASCII tail
-        let big_utf8 = format!("{}\"q\"\\s {}", "🚀".repeat(25), "z".repeat(64));
-        let mut out2 = [0u8; 2048];
-        let mut sink2 = SliceSink::new(&mut out2);
-        let mut enc2 = MultipartEncoder::new(b"utf8-batch-bnd").unwrap();
-        enc2.start_form_part_utf8(b"f2", Some(&big_utf8), None, [], &mut sink2).unwrap();
-        let wire2 = core::str::from_utf8(sink2.as_slice()).unwrap();
-        let cd_line2 = wire2.lines().find(|l| l.starts_with("Content-Disposition: ")).unwrap();
-        let cd2 = parse_content_disposition(&cd_line2.as_bytes()[21..]).unwrap();
-        assert!(cd2.filename_ext.unwrap().len() > 300);
-        let expected_fallback = format!("{}_q__s {}", "_".repeat(100), "z".repeat(64));
-        assert_eq!(cd2.filename, Some(expected_fallback.as_bytes()));
-        assert_eq!(cd2.resolved_filename(&mut dec_buf).unwrap(), Some(big_utf8.as_str()));
-
-        // 3. Control-byte rejection after ASCII/UTF-8 runs rolls back sink and counters atomically
-        let mut out3 = [0u8; 512];
-        let mut sink3 = SliceSink::new(&mut out3);
-        let mut enc3 = MultipartEncoder::new(b"bnd").unwrap();
-        for bad in [format!("é_{}\x00.txt", "a".repeat(40)), format!("é_{}\t.txt", "a".repeat(40)), format!("é_{}\r\n.txt", "a".repeat(40)), format!("é_{}\x7f.txt", "a".repeat(40))] {
-            assert_eq!(enc3.start_form_part_utf8(b"f", Some(&bad), None, [], &mut sink3), Err(MultipartError::InvalidField));
-            assert_eq!((sink3.as_slice().len(), enc3.wire_written()), (0, 0));
-        }
-
-        // 4. SinkOverflow during fallback or filename* streaming rolls back sink atomically
-        for cap in [64usize, 120, 200] {
-            let mut small = vec![0u8; cap];
-            let mut ss = SliceSink::new(&mut small);
-            use marbhttp_body::ByteSink as _;
-            ss.try_extend_from_slice(b"PRE:").unwrap();
-            let mut enc4 = MultipartEncoder::new(b"bnd").unwrap();
-            assert_eq!(enc4.start_form_part_utf8(b"f", Some(&big_utf8), None, [], &mut ss), Err(MultipartError::SinkOverflow));
-            assert_eq!((ss.as_slice(), enc4.wire_written()), (b"PRE:".as_slice(), 0));
-        }
-
-        // 5. parse_content_disposition accepts OWS tabs & tabs inside unknown quoted params while rejecting strict tabs
-        let ok_cd = parse_content_disposition(b"form-data;\t name\t=\t\"field\"\t;\tother=\"ok\tval\";\tfilename*=UTF-8''a%20b.txt\t").unwrap();
-        assert_eq!((ok_cd.name, ok_cd.filename_ext), (Some(b"field".as_slice()), Some(b"UTF-8''a%20b.txt".as_slice())));
     }
 }
