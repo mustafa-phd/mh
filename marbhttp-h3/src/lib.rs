@@ -125,13 +125,14 @@ pub mod varint {
             else if v <= MAX_VARINT { *out.first_chunk_mut::<8>().ok_or(H3Error::BufferTooSmall)? = (v | 0xc000_0000_0000_0000).to_be_bytes(); Ok(8) }
             else { Err(H3Error::VarIntOverflow) }
         }
-        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`]."] #[inline(always)] pub fn encode_varint_vec<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, H3Error> {
+        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`]."] #[inline(always)] pub fn encode_varint_into<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, H3Error> {
             if v <= MAX_VARINT_1B { out.try_push(v as u8)?; return Ok(1); }
             if v > MAX_VARINT { return Err(H3Error::VarIntOverflow); }
             if v <= MAX_VARINT_2B { out.try_extend_from_slice(&((v as u16) | 0x4000).to_be_bytes())?; Ok(2) }
             else if v <= MAX_VARINT_4B { out.try_extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes())?; Ok(4) }
             else { out.try_extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes())?; Ok(8) }
         }
+        #[doc = "Alias for [`encode_varint_into`] accepting any [`ByteSink`]."] #[inline(always)] pub fn encode_varint_vec<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, H3Error> { encode_varint_into(v, out) }
     }
 }
 
@@ -306,7 +307,7 @@ pub mod validate {
 
 compact_items! {
     pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings}; pub use error::{H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode}; pub use frame::*; pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
-    pub use marbhttp_header_secure::{ByteSink, ExtensiblePriority, Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span}; pub use qpack::*; pub use quic::*; #[cfg(feature = "tokio-quiche")] pub use transport::TokioQuicheTransport;
+    pub use marbhttp_header_secure::{BoundedVecSink, ByteSink, ExtensiblePriority, Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span}; pub use qpack::*; pub use quic::*; #[cfg(feature = "tokio-quiche")] pub use transport::TokioQuicheTransport;
     pub use transport::{H3TransportDriver, QuicTransport, TransportEvent}; pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod}; pub use varint::*;
     #[doc = "Alias for [`Framing`] for cross-crate disambiguation with `marbhttp-body::Framing`."] pub type H3Framing = Framing;
 }

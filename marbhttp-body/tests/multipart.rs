@@ -592,5 +592,55 @@ mod multipart_cd_and_hash_guards {
         let mut reader2 = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(bad_wire), b"b", cfg).unwrap();
         let err = reader2.next_field().unwrap_err();
         assert!(matches!(err, MultipartReadError::Multipart(MultipartError::HeaderLineTooLong)));
+        let err_dyn: &dyn core::error::Error = &err;
+        assert!(!err_dyn.to_string().is_empty());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bounded_vec_sink_reexport() {
+        use marbhttp_body::BoundedVecSink;
+        use marbhttp_header_secure::ByteSink;
+        let mut buf = Vec::new();
+        let mut sink = BoundedVecSink::new(&mut buf, 8);
+        sink.try_extend_from_slice(b"body").unwrap();
+        assert_eq!(sink.as_slice(), b"body");
+    }
+
+    #[test]
+    fn content_disposition_bidirectional_try_from_bridges() {
+        use marbhttp_header_secure::content_disposition as hs_cd;
+
+        // Secure -> Body -> Secure zero-copy round-trip (without filename*)
+        let raw = br#"form-data; name="field\"1"; filename="a\"b.txt""#;
+        let sec_cd = hs_cd::parse_content_disposition(raw).unwrap();
+        let body_cd = marbhttp_body::ContentDisposition::try_from(sec_cd).unwrap();
+        assert_eq!(body_cd.disposition_type, b"form-data");
+        assert_eq!(body_cd.name, sec_cd.name);
+        assert_eq!(body_cd.filename, sec_cd.filename);
+        assert_eq!(body_cd.filename_ext, None);
+        assert_eq!(body_cd.name.unwrap().as_ptr(), sec_cd.name.unwrap().as_ptr());
+
+        let sec_roundtrip = hs_cd::ContentDisposition::try_from(body_cd).unwrap();
+        assert_eq!(sec_roundtrip.kind, hs_cd::DispositionType::FormData);
+        assert_eq!(sec_roundtrip.name, body_cd.name);
+        assert!(sec_roundtrip.name_quoted);
+        assert_eq!(sec_roundtrip.filename, body_cd.filename);
+        assert!(sec_roundtrip.filename_quoted);
+        assert_eq!(sec_roundtrip.filename_ext, None);
+
+        // Body -> Secure with filename* parses ExtValue zero-copy
+        let raw_ext = br#"form-data; name="field\"1"; filename="a\"b.txt"; filename*=UTF-8'en'hello%20world.txt"#;
+        let body_ext = parse_content_disposition(raw_ext).unwrap();
+        let sec_from_body = hs_cd::ContentDisposition::try_from(body_ext).unwrap();
+        assert_eq!(sec_from_body.kind, hs_cd::DispositionType::FormData);
+        assert_eq!(sec_from_body.filename_ext, Some(hs_cd::ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"hello%20world.txt" }));
+
+        // Secure -> Body rejects split ExtValue (cannot be represented as a single raw slice without unsafe)
+        assert_eq!(marbhttp_body::ContentDisposition::try_from(sec_from_body), Err(MultipartError::InvalidContentDisposition));
+
+        // Body -> Secure rejects malformed filename_ext
+        let bad_body = marbhttp_body::ContentDisposition { disposition_type: b"form-data", name: Some(b"f"), filename: None, filename_ext: Some(b"not-valid-ext") };
+        assert!(hs_cd::ContentDisposition::try_from(bad_body).is_err());
     }
 }

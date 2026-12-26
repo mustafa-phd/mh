@@ -1978,4 +1978,124 @@ mod api_parity {
         assert!(cli2.feed_request_frame(0, &f_pp, false).is_err());
         assert_eq!(cli2.active_stream_count(), 0, "inline PUSH_PROMISE failure must clean up active stream state");
     }
+
+    #[test]
+    fn h3_api_harmonization_and_early_abort_fused_qpack() {
+        use core::hash::{Hash, Hasher};
+        use marbhttp_h3::{encode_varint_into, encode_varint_vec, BoundedVecSink, SliceSink};
+        use std::collections::hash_map::DefaultHasher;
+
+        // 1. H3Config derives Hash and BoundedVecSink is re-exported
+        fn hash_of<T: Hash>(v: &T) -> u64 {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        }
+        assert_eq!(hash_of(&H3Config::new()), hash_of(&H3Config::new()));
+        assert_ne!(hash_of(&H3Config::new()), hash_of(&H3Config::new().with_enable_h3_datagram(true)));
+
+        // 2. encode_varint_into canonical ByteSink API and encode_varint_vec alias
+        let mut sbuf = [0u8; 8];
+        let mut slice_sink = SliceSink::new(&mut sbuf);
+        let n = encode_varint_into(16384, &mut slice_sink).unwrap();
+        assert_eq!(n, 4);
+        let mut bvs_buf = Vec::new();
+        let mut bvs = BoundedVecSink::new(&mut bvs_buf, 8);
+        assert_eq!(encode_varint_into(16384, &mut bvs).unwrap(), 4);
+        let mut vec_out = Vec::new();
+        assert_eq!(encode_varint_vec(16384, &mut vec_out).unwrap(), 4);
+        assert_eq!(slice_sink.as_slice(), bvs.as_slice());
+        assert_eq!(bvs.as_slice(), vec_out.as_slice());
+        assert_eq!(encode_varint_into(1u64 << 62, &mut vec_out), Err(H3Error::VarIntOverflow));
+        let mut tiny_buf = Vec::new();
+        let mut tiny = BoundedVecSink::new(&mut tiny_buf, 2);
+        assert_eq!(encode_varint_into(16384, &mut tiny), Err(H3Error::BufferTooSmall));
+
+        // 3. All 8 remote_* aliases match peer_* getters
+        let mut srv = H3Connection::new_established(H3Config::new().with_max_field_section_size(8192));
+        let mut sw = Vec::new();
+        encode_h3_settings(
+            &[
+                H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 4096 },
+                H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
+                H3Setting { id: H3SettingId::H3Datagram, value: 1 },
+                H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
+                H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 7 },
+                H3Setting { id: H3SettingId::Unknown(0x21), value: 99 },
+            ],
+            &mut sw,
+        )
+        .unwrap();
+        srv.feed_control_frame(&sw).unwrap();
+        let mut mp = Vec::new();
+        encode_h3_frame(&H3Frame::MaxPushId { push_id: 12 }, &mut mp).unwrap();
+        srv.feed_control_frame(&mp).unwrap();
+
+        assert_eq!(srv.remote_settings(), srv.peer_settings());
+        assert_eq!(srv.remote_enable_connect_protocol(), srv.peer_enable_connect_protocol());
+        assert_eq!(srv.remote_h3_datagram(), srv.peer_h3_datagram());
+        assert_eq!(srv.remote_enable_webtransport(), srv.peer_enable_webtransport());
+        assert_eq!(srv.remote_webtransport_max_sessions(), srv.peer_webtransport_max_sessions());
+        assert_eq!(srv.remote_max_push_id(), srv.peer_max_push_id());
+        assert_eq!(srv.remote_unknown_settings(), srv.peer_unknown_settings());
+        assert_eq!(srv.remote_setting(0x21), srv.peer_setting(0x21));
+        assert_eq!(srv.remote_setting(0x21), Some(99));
+        assert_eq!(srv.remote_max_push_id(), Some(12));
+
+        // 4. Early-abort fused QPACK: CONNECT / Extended CONNECT succeed via fallback and enforce peer max_field_section_size
+        let wt_cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(4);
+        let mut cli = H3Connection::new_client_established(wt_cfg);
+        let mut peer_sw = Vec::new();
+        encode_h3_settings(
+            &[
+                H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 300 },
+                H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
+                H3Setting { id: H3SettingId::H3Datagram, value: 1 },
+                H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
+                H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 4 },
+            ],
+            &mut peer_sw,
+        )
+        .unwrap();
+        cli.feed_control_frame(&peer_sw).unwrap();
+
+        // Standard CONNECT fits within 300 bytes -> succeeds via fallback
+        let mut out = Vec::new();
+        cli.encode_headers(0, &[(b":method", b"CONNECT"), (b":authority", b"tunnel.example:443")], &mut out, None).unwrap();
+        assert!(!out.is_empty());
+
+        // Extended CONNECT fits within 300 bytes -> succeeds via fallback
+        out.clear();
+        cli.encode_headers(4, &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")], &mut out, None).unwrap();
+        assert!(!out.is_empty());
+
+        // CONNECT exceeding peer SETTINGS_MAX_FIELD_SECTION_SIZE (300) must fail with FieldSectionTooLarge on static-only fused path
+        let big_val = vec![b'v'; 250];
+        let mut kept = b"KEEP".to_vec();
+        assert_eq!(cli.encode_headers(8, &[(b":method", b"CONNECT"), (b":authority", b"tunnel.example:443"), (b"x-pad", &big_val)], &mut kept, None,), Err(H3Error::FieldSectionTooLarge));
+        assert_eq!(kept, b"KEEP", "failed early-abort fallback must not mutate output sink");
+
+        // Same enforcement on dynamic-table path (non-fused)
+        let mut cli_dyn = H3Connection::new_client_established(wt_cfg);
+        let mut peer_sw_dyn = Vec::new();
+        encode_h3_settings(
+            &[H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 }, H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 200 }, H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 }],
+            &mut peer_sw_dyn,
+        )
+        .unwrap();
+        cli_dyn.feed_control_frame(&peer_sw_dyn).unwrap();
+        let mut enc_inst = Vec::new();
+        let mut kept_dyn = b"KEEP".to_vec();
+        assert_eq!(cli_dyn.encode_headers(0, &[(b":method", b"CONNECT"), (b":authority", b"tunnel.example:443"), (b"x-pad", &big_val)], &mut kept_dyn, Some(&mut enc_inst),), Err(H3Error::FieldSectionTooLarge));
+        assert_eq!(kept_dyn, b"KEEP");
+        assert!(enc_inst.is_empty());
+
+        // Forbidden header during fused static encode aborts cleanly without mutating sink
+        let mut kept_forbid = b"KEEP".to_vec();
+        assert_eq!(
+            cli.encode_headers(12, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/"), (b"connection", b"keep-alive"),], &mut kept_forbid, None,),
+            Err(H3Error::ForbiddenHeader)
+        );
+        assert_eq!(kept_forbid, b"KEEP");
+    }
 }
