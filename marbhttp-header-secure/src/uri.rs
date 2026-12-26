@@ -112,12 +112,14 @@ compact_items! {
         } else { return host_fast_long(s); }; !s[ls].is_ascii_digit() }
     /// Splits a trailing `:port` (when `value` ends in an ASCII digit), returning `(host, port)`.
     #[doc(hidden)] #[inline] pub fn _split_digit_end_port(value: &[u8]) -> Option<(&[u8], Option<u16>)> {
-        let (l, mut i, b, mut col) = (value.len(), value.len() - 1, value.len().saturating_sub(6), None);
-        while i > b { i -= 1; let c = value[i]; if c == b':' { col = Some(i); break; }
-        if c.wrapping_sub(b'0') > 9 { break; } } match col {
-            Some(0) => None,
-            Some(c) => { let mut p = 0u32; for &ch in &value[c + 1..l] { p = p * 10 + (ch - b'0') as u32; } (p <= 65_535).then_some((&value[..c], Some(p as u16))) }
-            None => Some((value, None)), } }
+        let (mut i, b) = (value.len() - 1, value.len().saturating_sub(6));
+        let (mut p, mut mul) = ((value[i] - b'0') as u32, 10u32);
+        while i > b {
+            i -= 1; let c = value[i];
+            if c == b':' { return (i != 0 && p <= 65_535).then_some((&value[..i], Some(p as u16))); }
+            let d = c.wrapping_sub(b'0'); if d > 9 { break; }
+            p += (d as u32) * mul; mul *= 10;
+        } Some((value, None)) }
     #[cold] #[inline(never)] fn validate_host_slow(hp_orig: &[u8]) -> Option<HostKind> {
         if hp_orig.is_empty() || hp_orig.len() > 255 { return None; } let has_trailing_dot = hp_orig.len() > 1 && hp_orig.ends_with(b".");
         let hp = if has_trailing_dot { &hp_orig[..hp_orig.len() - 1] } else { hp_orig };
@@ -146,11 +148,10 @@ compact_items! {
         match split_host_fast(value) { Ok((h, p, true)) => Some((h.len(), p, HostKind::Ipv4)), Ok((h, p, false)) if host_fast_ok(h) => Some((h.len(), p, HostKind::RegName)), Ok(_) => host_valid_slow(value), Err(true) => parse_ipv6_authority(value), Err(false) => None } }
     #[inline(always)] fn ipv4_and_port_fast(v: &[u8]) -> bool {
         (7..=21).contains(&v.len()) && scan_ipv4_end(v, 0).is_some_and(|i| i == v.len() || (v[i] == b':' && parse_port_u16(&v[i + 1..]).is_some())) }
-    #[cold] #[inline(never)] fn host_valid_other(value: &[u8]) -> bool { parse_host_parts(value).is_some() }
     #[inline(never)] pub(crate) fn host_valid_impl(value: &[u8]) -> bool {
         let l = value.len(); if l == 0 || l > 261 { return false; }
         if value[0].is_ascii_digit() && value[l - 1].is_ascii_digit() && ipv4_and_port_fast(value) { return true; }
-        host_valid_other(value) }
+        parse_host_parts(value).is_some() }
     #[inline(always)] fn pchar_step(pq: &[u8], i: usize, br: bool) -> usize { match CHAR_FLAGS[pq[i] as usize] & CF_PCHAR_MASK { 1 => 1, 2 if br => 1, 3 if hex2_ok(pq, i) => 3, _ => 0 } }
     #[cold] #[inline(never)] fn pchar_scalar_scan<const FIND_Q: bool>(pq: &[u8], br: bool, mut q: Option<usize>, base: usize) -> Option<Option<usize>> {
         let mut i = 0; while i < pq.len() { let s = pchar_step(pq, i, br); if s == 0 { return None; } else if FIND_Q && q.is_none() && pq[i] == b'?' { q = Some(base + i); } i += s; } Some(q) }

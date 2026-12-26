@@ -1,9 +1,10 @@
 //! HTTP/1.x security validation, incremental framing state machine, and trusted/strict header scanners.
 
 use crate::{
-    _swar, bad_alnum, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, compact_items, ensure, eq_ascii_4, eq_ascii_7, has_us_le16, host_valid, is_all_vchar_sp, is_connection_name_10,
-    is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes,
-    tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us_mask16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE,
+    _swar, bad_alnum, bad_alnum_mask16, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, compact_items, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast, has_us_le16, host_valid,
+    is_all_vchar_sp, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64,
+    reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us_mask16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError,
+    SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE,
 };
 
 compact_items! {
@@ -192,8 +193,6 @@ compact_items! {
         }
         let ok = if TRUSTED { name_has_no_us_fast(buf, no, nl) } else { !is_nonzero16(or16(bad_alnum(chunk16(n, 0)), bad_alnum(chunk16(n, nl - 16)))) };
         ok.then_some(flags) }
-    #[inline(always)] fn bad_alpha_dash_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
-        let mut o = [0u8; 16]; for i in 0..16 { let b = c[i]; o[i] = u8::from(((b | 0x20).wrapping_sub(b'a') >= 26) & (b != b'-')) & mask[i]; } o }
     #[cold] #[inline(never)] fn scan_fast_sec_other<const RESP: bool>(buf: &[u8], (no, nl, vo, ve): (usize, usize, usize, usize), b0: u8, max_cl: u64, flags: u32) -> Option<(u32, u64)> {
         if nl == 14 { let b0 = b0 | 0x20; if b0 == b'c' { return ((flags & (FS_CL | FS_TE)) == 0 && _swar::is_content_length_14(&buf[no..no + 14])).then(|| parse_cl_fast(&buf[vo..ve], max_cl).map(|v| (flags | FS_CL, v))).flatten(); } else if !RESP && b0 == b'h' { return None; } }
         else if (nl == 6 && !RESP && (b0 | 0x20) == b'e') || (nl == 7 && (b0 | 0x20) == b'u') { return None; } Some((flags, 0)) }
@@ -215,7 +214,7 @@ compact_items! {
             crlf_diff |= (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
             if nm1 < 16 {
                 if no > lim16 { return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc)); } let c = chunk16(buf, no); let mask = &LEN_MASK[nl];
-                name_acc = or16(name_acc, if TRUSTED { us_mask16(c, mask) } else { bad_alpha_dash_mask16(c, mask) });
+                name_acc = or16(name_acc, if TRUSTED { us_mask16(c, mask) } else { bad_alnum_mask16(c, mask) });
                 if ((sec_len_bits >> nl) & 1) != 0 && ((sec_hash_bits >> ((nl as u32) ^ ((c[0] & 31) as u32))) & 1) != 0 {
                     if !RESP && nl == 4 { if is_host_name_4(buf, no) { if (flags & FS_HOST) != 0 { return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc)); } (flags, host_p) = (flags | FS_HOST, (vo as u64) | ((vl as u64) << 32)); } }
                     else if nl == 10 { if is_connection_name_10(buf, no) { let b = match_conn_fast(&buf[vo..ve]); if b == 0 { return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc)); } flags |= b; } }
@@ -385,9 +384,25 @@ compact_items! {
             while j < s.len() { if s[j] != b'-' { h = (h ^ s[j]).wrapping_mul(131); } j += 1; }
             assert!(idx[h as usize] == 0xFF, "obfuscated forbidden trailer hash collision"); (idx[h as usize], i) = (i as u8, i + 1);
         } idx };
-    #[cold] #[inline(never)] fn is_forbidden_trailer_match(name: &[u8]) -> bool {
-        let mut h = 0u8; for &b in name { if b != b'-' { h = (h ^ b.to_ascii_lowercase()).wrapping_mul(131); } }
-        let idx = OBF_IDX[h as usize] as usize; idx < FORBIDDEN_COUNT && FORBIDDEN_TRAILERS.entry(idx).0.eq_ignore_ascii_case(name) }
+    #[inline(always)] const fn trailer_phf_key(s: &[u8]) -> u32 {
+        (s.len() as u32) | (((s[0] | 0x20) as u32) << 6) | (((s[1] | 0x20) as u32) << 14) | (((s[s.len() - 1] | 0x20) as u32) << 22) }
+    const TRAILER_PHF_PAIR: (u32, [u8; 128]) = {
+        let mut mul = 0x9e37_79b1u32;
+        loop {
+            let (mut tbl, mut i, mut ok) = ([0xFFu8; 128], 0usize, true);
+            while i < FORBIDDEN_COUNT {
+                let slot = (trailer_phf_key(FORBIDDEN_TRAILERS_DATA[i].0).wrapping_mul(mul) >> 25) as usize;
+                if tbl[slot] != 0xFF { ok = false; break; }
+                tbl[slot] = i as u8; i += 1;
+            }
+            if ok { break (mul, tbl); }
+            mul = mul.wrapping_add(2);
+        } };
+    const TRAILER_PHF_MUL: u32 = TRAILER_PHF_PAIR.0;
+    static TRAILER_PHF: [u8; 128] = TRAILER_PHF_PAIR.1;
+    #[inline(always)] fn is_forbidden_trailer_match(name: &[u8]) -> bool {
+        let idx = TRAILER_PHF[(trailer_phf_key(name).wrapping_mul(TRAILER_PHF_MUL) >> 25) as usize] as usize;
+        idx < FORBIDDEN_COUNT && eq_ascii_ci_fast(FORBIDDEN_TRAILERS.entry(idx).0, name) }
     #[inline(always)] const fn bytes_eq_const(a: &[u8], b: &[u8]) -> bool {
         if a.len() != b.len() { return false; }
         let mut i = 0; while i < a.len() { if a[i] != b[i] { return false; } i += 1; } true }
@@ -410,7 +425,7 @@ compact_items! {
     /// Returns `true` if `name` (ASCII case-insensitively) is one of the 41 RFC 9110 §6.5.1 forbidden HTTP trailer field names, using an O(1) first/last/length bitmask prefilter.
     #[inline(always)] pub fn is_forbidden_trailer_name(name: &[u8]) -> bool {
         let len = name.len();
-        len != 0 && len < 32 && (((FORBIDDEN_LEN_MASKS.0[(name[0] & 0x1F) as usize] & FORBIDDEN_LEN_MASKS.1[(name[len - 1] & 0x1F) as usize]) >> len) & 1) != 0 && is_forbidden_trailer_match(name) }
+        (2..32).contains(&len) && (((FORBIDDEN_LEN_MASKS.0[(name[0] & 0x1F) as usize] & FORBIDDEN_LEN_MASKS.1[(name[len - 1] & 0x1F) as usize]) >> len) & 1) != 0 && is_forbidden_trailer_match(name) }
     /// O(1) perfect-hash lookup checking if an underscore-containing `name` matches any forbidden target in `kind` after stripping `_` and `-`.
     #[doc(hidden)] #[cold] #[inline(never)] pub fn matches_obfuscated_header(name: &[u8], kind: u8) -> bool {
         let (mut buf, mut len, mut h) = ([0u8; 24], 0usize, 0u8); for &b in name {

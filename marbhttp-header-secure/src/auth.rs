@@ -295,10 +295,12 @@ compact_items! {
         let sb = scheme.as_bytes(); write_atomic(out, |s| { s.try_extend_from_slice(sb)?; body(s) }) }
     /// Transactionally encodes an RFC 9110 `WWW-Authenticate` / `Proxy-Authenticate` challenge with `auth-param` pairs.
     pub fn encode_challenge<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, AuthError> {
+        if out.is_unbounded() { out.reserve(scheme.as_bytes().len() + params.iter().map(|&(k, v)| k.len() + v.len() + 5).sum::<usize>()); }
         write_challenge(scheme, out, |s| { for (i, &(k, v)) in params.iter().enumerate() {
             ensure!(is_tchar(k), AuthError::InvalidParam); s.try_extend_from_slice(if i == 0 { b" " } else { b", " })?; s.try_extend_from_slice(k)?; s.try_push(b'=')?;
             write_quoted_escaped(v, is_ctl_byte, AuthError::InvalidControlByte, s)?; } Ok(()) }) }
     #[doc = "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload."] #[inline] pub fn encode_challenge_token68<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, token68: &[u8], out: &mut S) -> Result<usize, AuthError> {
+        if out.is_unbounded() { out.reserve(scheme.as_bytes().len() + 1 + token68.len()); }
         write_challenge(scheme, out, |s| { if !is_valid_token68(token68) { return Err(ctl_or(token68, AuthError::InvalidToken68)); } s.try_push(b' ')?; Ok(s.try_extend_from_slice(token68)?) }) }
     #[inline] fn write_auth_param<const VALIDATE: bool, S: ByteSink + ?Sized>(p: AuthParam<'_>, first: bool, out: &mut S) -> Result<(), AuthError> {
         if VALIDATE { ensure!(is_tchar(p.name), AuthError::InvalidParam); }
@@ -314,11 +316,15 @@ compact_items! {
     impl AuthParam<'_> { #[doc = "Writes this parameter's logical value into `out`, unescaping RFC 9110 `quoted-pair` sequences when `self.quoted` is `true`."] #[inline] pub fn unescape_value<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
         if self.quoted { unescape_quoted(self.value, out) } else { write_atomic(out, |s| { ensure!(is_tchar(self.value), AuthError::InvalidParam); Ok(s.try_extend_from_slice(self.value)?) }) } } }
     #[doc = "Transactionally encodes an RFC 9110 challenge from parsed [`AuthParam`] entries without double-escaping quoted values."] pub fn encode_challenge_params<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut S) -> Result<usize, AuthError> {
+        if out.is_unbounded() { out.reserve(scheme.as_bytes().len() + params.iter().map(|p| p.name.len() + p.value.len() + 3 + 2 * usize::from(p.quoted)).sum::<usize>()); }
         write_challenge(scheme, out, |s| { for (i, &p) in params.iter().enumerate() { write_auth_param::<true, _>(p, i == 0, s)?; } Ok(()) }) }
     impl Challenge<'_> { #[doc = "Transactionally serializes this parsed [`Challenge`] into `out` without double-escaping quoted parameter values."] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
         match self.payload {
             AuthPayload::Empty => write_challenge(self.scheme, out, |_| Ok(())),
             AuthPayload::Token68(tok) => encode_challenge_token68(self.scheme, tok, out),
-            AuthPayload::Params(iter) => write_challenge(self.scheme, out, |s| { for (i, p) in iter.enumerate() { write_auth_param::<false, _>(p?, i == 0, s)?; } Ok(()) }),
+            AuthPayload::Params(iter) => {
+                if out.is_unbounded() { out.reserve(self.scheme.as_bytes().len() + 1 + iter.base.len()); }
+                write_challenge(self.scheme, out, |s| { for (i, p) in iter.enumerate() { write_auth_param::<false, _>(p?, i == 0, s)?; } Ok(()) })
+            }
         } } }
 }

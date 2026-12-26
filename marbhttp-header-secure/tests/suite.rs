@@ -1856,5 +1856,125 @@ mod validate_and_auth_perf {
             assert_eq!(sink.as_slice(), b"bytes 0-99/200");
             assert_eq!(<ContentRange as TypedHeader>::decode(b"bytes 10-5/200"), Err(RangeError::InvalidBounds));
         }
+
+        #[test]
+        fn perf_hot_path_regression_guards() {
+            use marbhttp_header_secure::content_disposition::{DispositionError, _parse_ext_value};
+            use marbhttp_header_secure::{
+                is_forbidden_trailer_name, sfv, validate_request_headers_strict, ContentRange, Header, ResolvedByteRange, SecureConfig, SinkOverflow, SliceSink, Span, StrictTransportSecurity,
+            };
+            // 1. Digit-bearing header names on fast path + forbidden trailer PHF edge cases
+            let raw = b"Host: api.example.com\r\nX-Amz-Cf-Id-2: abc123\r\nX-Http2-Stream-Id: 42\r\nSec-Ch-Ua-2: \"Chromium\";v=\"120\"\r\n\r\n";
+            let hdrs = [
+                Header { name: Span { off: 0, len: 4 }, value: Span { off: 6, len: 15 } },
+                Header { name: Span { off: 23, len: 13 }, value: Span { off: 38, len: 6 } },
+                Header { name: Span { off: 46, len: 17 }, value: Span { off: 65, len: 2 } },
+                Header { name: Span { off: 69, len: 11 }, value: Span { off: 82, len: 18 } },
+            ];
+            let s = validate_request_headers_strict(raw, &hdrs, &SecureConfig::default(), None, 1, None).unwrap();
+            assert!(s.host.is_some());
+            assert!(is_forbidden_trailer_name(b"Te"));
+            assert!(is_forbidden_trailer_name(b"CONTENT-LENGTH"));
+            assert!(!is_forbidden_trailer_name(b"t"));
+            assert!(!is_forbidden_trailer_name(b"te2"));
+            assert!(!is_forbidden_trailer_name(b"x-trailer-digest"));
+
+            // 2. ExtValue single-pass UTF-8 boundaries (no 64B buffer / no from_utf8)
+            let long_pct = b"utf-8''a%20b%20c%20d%20e%20f%20g%20h%20i%20j%20k%20l%20m%20n%20o%20p%20q%20r%20s%20t%20u%20v%20w%20x%20y%20z%20%E2%82%AC%E6%97%A5%E6%9C%AC%E8%AA%9E.pdf";
+            let ev = _parse_ext_value(long_pct).unwrap();
+            let mut dec = [0u8; 128];
+            let mut dsink = SliceSink::new(&mut dec);
+            let n = ev.decode(&mut dsink).unwrap();
+            assert!(core::str::from_utf8(&dec[..n]).unwrap().ends_with("€日本語.pdf"));
+            // Truncated UTF-8 sequence before ASCII and at end
+            let trunc_mid = _parse_ext_value(b"utf-8''%E2%82abc").unwrap();
+            let mut d2 = SliceSink::new(&mut dec);
+            assert_eq!(trunc_mid.decode(&mut d2), Err(DispositionError::InvalidUtf8));
+            let trunc_end = _parse_ext_value(b"utf-8''abc%E2%82").unwrap();
+            let mut d3 = SliceSink::new(&mut dec);
+            assert_eq!(trunc_end.decode(&mut d3), Err(DispositionError::InvalidUtf8));
+            // Non-UTF-8 charset allows raw high bytes
+            let iso = _parse_ext_value(b"iso-8859-1''%E9.txt").unwrap();
+            let mut d4 = SliceSink::new(&mut dec);
+            let n4 = iso.decode(&mut d4).unwrap();
+            assert_eq!(&dec[..n4], &[0xE9, b'.', b't', b'x', b't']);
+
+            // 3. ContentRange & HSTS exact-fit vs 1-byte-short SliceSink
+            let cr = ContentRange::bytes(ResolvedByteRange { start: 0, end: 1023 }, Some(2048));
+            let mut exact = [0u8; 17];
+            let mut s_exact = SliceSink::new(&mut exact);
+            assert_eq!(cr.encode(&mut s_exact), Ok(17));
+            assert_eq!(s_exact.as_slice(), b"bytes 0-1023/2048");
+            let mut short = [0u8; 16];
+            let mut s_short = SliceSink::new(&mut short);
+            assert_eq!(cr.encode(&mut s_short), Err(SinkOverflow));
+            let hsts = StrictTransportSecurity { max_age: 31_536_000, include_sub_domains: true, preload: true };
+            let mut hbuf = [0u8; 44];
+            let mut hs = SliceSink::new(&mut hbuf);
+            assert_eq!(hsts.encode(&mut hs), Ok(44));
+            assert_eq!(hs.as_slice(), b"max-age=31536000; includeSubDomains; preload");
+
+            // 4. SFV dict member dedup (>8 and >32 entries)
+            let keys: [&[u8]; 36] = [
+                b"k00", b"k01", b"k02", b"k03", b"k04", b"k05", b"k06", b"k07", b"k08", b"k09", b"k10", b"k11", b"k12", b"k13", b"k14", b"k15", b"k16", b"k17", b"k18", b"k19", b"k20", b"k21", b"k22", b"k23",
+                b"k24", b"k25", b"k26", b"k27", b"k28", b"k29", b"k30", b"k31", b"k32", b"k33", b"k00", b"k15",
+            ];
+            let entries: [(&[u8], sfv::MemberEntry<'_>); 36] = core::array::from_fn(|i| (keys[i], sfv::MemberEntry::Item(sfv::BareItem::Integer(i as i64), &[])));
+            let mut sbuf = [0u8; 512];
+            let mut ssink = SliceSink::new(&mut sbuf);
+            let sn = sfv::encode_dict_members(&entries, &mut ssink).unwrap();
+            let sout = core::str::from_utf8(&sbuf[..sn]).unwrap();
+            assert!(sout.contains("k00=34"));
+            assert!(sout.contains("k15=35"));
+            assert!(!sout.contains("k00=0"));
+
+            // 5. binary_http short 1..=3B header names + 0/1/2/40 cookies
+            #[cfg(feature = "alloc")]
+            {
+                use marbhttp_header_secure::binary_http::{write_http1_request, OutboundHeaderValidator, OutboundMode};
+                use marbhttp_header_secure::RequestHead;
+                let cfg = SecureConfig::default();
+                let mut v = OutboundHeaderValidator::new(OutboundMode::Request);
+                v.push_regular(b"x", b"1", false, false, &cfg).unwrap();
+                v.push_regular(b"te", b"trailers", false, false, &cfg).unwrap();
+                v.push_regular(b"age", b"10", false, false, &cfg).unwrap();
+                v.push_regular(b"via", b"1.1 proxy", false, false, &cfg).unwrap();
+
+                let run_req = |pairs: &[(&[u8], &[u8])]| -> String {
+                    let mut buf = Vec::new();
+                    let push = |b: &mut Vec<u8>, s: &[u8]| -> Span {
+                        let off = b.len() as u32;
+                        b.extend_from_slice(s);
+                        Span { off, len: s.len() as u32 }
+                    };
+                    let m = push(&mut buf, b"GET");
+                    let a = push(&mut buf, b"example.com");
+                    let p = push(&mut buf, b"/");
+                    let hdrs: Vec<Header> = pairs.iter().map(|&(k, val)| Header { name: push(&mut buf, k), value: push(&mut buf, val) }).collect();
+                    let mut out = Vec::new();
+                    write_http1_request(m, Some(a), Some(p), None, &hdrs, &buf, &mut out).unwrap();
+                    String::from_utf8(out).unwrap()
+                };
+                assert!(run_req(&[(b"accept", b"*/*")]).starts_with("GET / HTTP/1.1\r\n"));
+                assert!(run_req(&[(b"cookie", b"a=1")]).contains("cookie: a=1\r\n"));
+                assert!(run_req(&[(b"cookie", b"a=1"), (b"cookie", b"b=2")]).contains("cookie: a=1; b=2\r\n"));
+                let many_cookies: Vec<(&[u8], &[u8])> = (0..40).map(|_| (b"cookie".as_slice(), b"k=v".as_slice())).collect();
+                assert_eq!(run_req(&many_cookies).matches("k=v").count(), 40);
+
+                // 6. RequestHead inline (<=16B method, <=64B target) vs heap transitions
+                let mut cfg_custom = cfg;
+                cfg_custom.allow_any_method = true;
+                let mut head = RequestHead::new(b"GET", b"/api/v1/users").unwrap();
+                assert_eq!((head.method(), head.target()), (b"GET".as_slice(), b"/api/v1/users".as_slice()));
+                let long_method = b"CUSTOM-LONG-HTTP-METHOD-NAME";
+                let long_target = b"/api/v1/organizations/1234567890/projects/abcdefghijklmnopqrstuvwxyz/items?page=1";
+                head.set_method(long_method, &cfg_custom).unwrap();
+                head.set_target(long_target, &cfg_custom).unwrap();
+                assert_eq!((head.method(), head.target()), (long_method.as_slice(), long_target.as_slice()));
+                head.set_method(b"POST", &cfg_custom).unwrap();
+                head.set_target(b"/short", &cfg_custom).unwrap();
+                assert_eq!((head.method(), head.target()), (b"POST".as_slice(), b"/short".as_slice()));
+            }
+        }
     }
 }

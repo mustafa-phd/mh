@@ -12,7 +12,7 @@
 
 use crate::{
     bail_if, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_ctl_byte, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, skip_ows, walk_quoted_chunks, ByteSink,
-    SinkOverflow, SliceSink, TE_TOKEN_CHARS,
+    SinkOverflow, TE_TOKEN_CHARS,
 };
 use core::fmt;
 
@@ -55,17 +55,28 @@ compact_items! {
         #[inline(always)] pub const fn with_preload(mut self, value: bool) -> Self { self.preload = value; self }
         #[doc = "Parses an RFC 6797 `Strict-Transport-Security` header value."]
         #[inline] pub fn parse(input: &[u8]) -> Result<Self, HstsError> { parse_hsts(input) }
+        #[inline(always)] const fn encoded_len(&self) -> usize {
+            8 + crate::_swar::u64_dec_len(self.max_age) as usize + if self.include_sub_domains { 19 } else { 0 } + if self.preload { 9 } else { 0 }
+        }
+        #[inline(always)] fn write_into_slice(&self, dst: &mut [u8]) -> Option<usize> {
+            let n = self.encoded_len();
+            let dst = dst.get_mut(..n)?;
+            dst[..8].copy_from_slice(b"max-age=");
+            let mut pos = 8 + crate::_swar::write_u64_slice(self.max_age, &mut dst[8..])?;
+            if self.include_sub_domains { dst[pos..pos + 19].copy_from_slice(b"; includeSubDomains"); pos += 19; }
+            if self.preload { dst[pos..pos + 9].copy_from_slice(b"; preload"); pos += 9; }
+            Some(pos)
+        }
         #[doc = "Formats this HSTS header value into `dst` without allocation, returning `None` if `dst` is too small."]
-        #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { let mut sink = SliceSink::new(dst); self.encode(&mut sink).ok() }
+        #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { self.write_into_slice(dst) }
         #[doc = "Encodes this HSTS header value into `out` atomically (truncating `out` on overflow)."]
         #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+            let n = self.encoded_len();
+            if let Some(dst) = out.try_claim_slice(n) { return self.write_into_slice(dst).ok_or(SinkOverflow); }
             let mut buf = [0u8; 64];
-            buf[..8].copy_from_slice(b"max-age=");
-            let mut n = 8 + crate::_swar::write_u64_slice(self.max_age, &mut buf[8..]).ok_or(SinkOverflow)?;
-            if self.include_sub_domains { buf[n..n + 19].copy_from_slice(b"; includeSubDomains"); n += 19; }
-            if self.preload { buf[n..n + 9].copy_from_slice(b"; preload"); n += 9; }
-            out.try_extend_from_slice(&buf[..n])?;
-            Ok(n)
+            let written = self.write_into_slice(&mut buf).ok_or(SinkOverflow)?;
+            out.try_extend_from_slice(&buf[..written])?;
+            Ok(written)
         }
     }
 

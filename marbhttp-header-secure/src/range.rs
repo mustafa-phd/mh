@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::{compact_items, doc_enum, ensure, eq_ascii_4, fmt_u64_back, impl_error_display, read_le_u64, trim_ows, ByteSink, KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName};
+use crate::{compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, read_le_u64, trim_ows, ByteSink, KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName};
 
 compact_items! {
     doc_enum! { /// Errors returned when parsing or resolving an HTTP `Range`, `Content-Range`, or `If-Range` header.
@@ -59,10 +59,7 @@ compact_items! {
         },
     }
     #[inline(always)] fn write_u64_into(v: u64, buf: &mut [u8], pos: &mut usize) -> Option<()> {
-        let mut tmp = [0u8; 20];
-        let start = fmt_u64_back(v, &mut tmp);
-        let n = 20 - start;
-        buf.get_mut(*pos..*pos + n)?.copy_from_slice(&tmp[start..]);
+        let n = crate::_swar::write_u64_slice(v, buf.get_mut(*pos..)?)?;
         *pos += n;
         Some(()) }
     #[inline(always)] fn write_lit(buf: &mut [u8], pos: &mut usize, lit: &[u8]) -> Option<()> {
@@ -82,7 +79,12 @@ compact_items! {
                 Self::Bytes { start, end, complete_len: None } => start <= end,
                 Self::Unsatisfied { .. } => true,
             } }
-        #[inline(always)] fn write_into_buf<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
+        #[inline(always)] const fn encoded_len(self) -> usize {
+            match self {
+                Self::Bytes { start, end, complete_len } => 8 + crate::_swar::u64_dec_len(start) as usize + crate::_swar::u64_dec_len(end) as usize + match complete_len { Some(len) => crate::_swar::u64_dec_len(len) as usize, None => 1 },
+                Self::Unsatisfied { complete_len } => 8 + crate::_swar::u64_dec_len(complete_len) as usize,
+            } }
+        #[inline(always)] fn write_into_bytes(&self, buf: &mut [u8]) -> Option<usize> {
             if !self.is_valid() { return None; }
             let mut pos = 0usize;
             match *self {
@@ -99,15 +101,18 @@ compact_items! {
                     write_u64_into(complete_len, buf, &mut pos)?;
                 }
             }
-            core::str::from_utf8(&buf[..pos]).ok() }
+            Some(pos) }
         /// Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows.
         #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+            if !self.is_valid() { return Err(SinkOverflow); }
+            let n = self.encoded_len();
+            if let Some(dst) = out.try_claim_slice(n) { return self.write_into_bytes(dst).ok_or(SinkOverflow); }
             let mut buf = [0u8; 72];
-            let s = self.write_into_buf(&mut buf).ok_or(SinkOverflow)?;
-            out.try_extend_from_slice(s.as_bytes())?;
-            Ok(s.len()) }
+            let written = self.write_into_bytes(&mut buf).ok_or(SinkOverflow)?;
+            out.try_extend_from_slice(&buf[..written])?;
+            Ok(written) }
         /// Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small.
-        #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> { self.write_into_buf(buf) }
+        #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> { let n = self.write_into_bytes(buf)?; core::str::from_utf8(&buf[..n]).ok() }
     }
     impl<'a> TypedHeader<'a> for ContentRange {
         type DecodeError = RangeError;
@@ -119,7 +124,7 @@ compact_items! {
     impl fmt::Display for ContentRange {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let mut buf = [0u8; 72];
-            f.write_str(self.write_into_buf(&mut buf).ok_or(fmt::Error)?) }
+            f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?) }
     }
     /// Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation.
     #[inline] pub fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str> { ContentRange::bytes(range, complete_len).format_into(buf) }

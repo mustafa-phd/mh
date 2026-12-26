@@ -175,16 +175,10 @@ compact_items! {
         for &(s, e) in &spill_spans { removed |= headers.remove_custom_no_compact(&spill_buf[s..e]); }
         removed
     }
-    const HOP_BY_HOP_KNOWN_MASK: u64 = {
-        let headers = [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te];
-        let (mut mask, mut i) = (0u64, 0usize);
-        while i < headers.len() { let idx = headers[i].index(); assert!(idx < 64); mask |= 1u64 << idx; i += 1; }
-        mask
-    };
     const CONN_BIT: u64 = 1u64 << KnownHeader::Connection.index();
     #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.\n\nRemoves `Connection` plus non-protected field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection` tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`)."]
     pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
-        let hop_hit = headers.known_mask()[0] & HOP_BY_HOP_KNOWN_MASK;
+        let hop_hit = headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK;
         if hop_hit == 0 && !headers.has_custom() { return; }
         let mut removed = false;
         if (hop_hit & CONN_BIT) != 0 {
@@ -229,9 +223,25 @@ compact_items! {
         if removed { headers.maybe_compact(); }
     }
 
+    #[derive(Clone, Debug)]
+    enum SmallBytes<const N: usize> { Inline { buf: [u8; N], len: u8 }, Heap(Vec<u8>) }
+    impl<const N: usize> SmallBytes<N> {
+        #[inline(always)] fn from_slice(s: &[u8]) -> Self {
+            if s.len() <= N { let mut buf = [0u8; N]; buf[..s.len()].copy_from_slice(s); Self::Inline { buf, len: s.len() as u8 } }
+            else { Self::Heap(s.to_vec()) }
+        }
+        #[inline(always)] fn from_vec(v: Vec<u8>) -> Self { if v.len() <= N { Self::from_slice(&v) } else { Self::Heap(v) } }
+        #[inline(always)] fn as_slice(&self) -> &[u8] { match self { Self::Inline { buf, len } => &buf[..*len as usize], Self::Heap(v) => v } }
+        #[inline(always)] fn set(&mut self, s: &[u8]) {
+            if s.len() <= N { let mut buf = [0u8; N]; buf[..s.len()].copy_from_slice(s); *self = Self::Inline { buf, len: s.len() as u8 }; }
+            else if let Self::Heap(v) = self { v.clear(); v.extend_from_slice(s); }
+            else { *self = Self::Heap(s.to_vec()); }
+        }
+    }
+
     #[doc = "Owned HTTP/1.x request head builder backed by [`HeaderMap`] and lazily boxed [`Extensions`]."]
     #[derive(Clone, Debug)]
-    pub struct RequestHead { method: Vec<u8>, target: Vec<u8>, version: u8, headers: HeaderMap, extensions: Extensions }
+    pub struct RequestHead { method: SmallBytes<16>, target: SmallBytes<64>, version: u8, headers: HeaderMap, extensions: Extensions }
     impl RequestHead {
         #[inline] fn validate_req_target(method: &[u8], target: &[u8], cfg: &SecureConfig) -> Result<(), SecureError> {
             let tlen = u32::try_from(target.len()).map_err(|_| SecureError::TargetTooLarge)?;
@@ -246,7 +256,7 @@ compact_items! {
             let (m, t) = (method.as_ref(), target.as_ref());
             validate_method_slice(m, cfg)?;
             Self::validate_req_target(m, t, cfg)?;
-            Ok(Self { method: m.to_vec(), target: t.to_vec(), version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
+            Ok(Self { method: SmallBytes::from_slice(m), target: SmallBytes::from_slice(t), version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
         }
         #[doc = "Creates a new HTTP/1.1 request head from `method` and a validated [`UriBuilder`]."]
         #[inline] pub fn with_uri_builder(method: impl AsRef<[u8]>, builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<Self, SecureError> {
@@ -254,7 +264,7 @@ compact_items! {
             validate_method_slice(m, cfg)?;
             let target = builder.build_vec().map_err(|_| SecureError::MalformedRequestTarget)?;
             Self::validate_req_target(m, &target, cfg)?;
-            Ok(Self { method: m.to_vec(), target, version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
+            Ok(Self { method: SmallBytes::from_slice(m), target: SmallBytes::from_vec(target), version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
         }
         #[doc = "Constructs an owned [`RequestHead`] from parsed wire spans referencing `raw`."]
         #[inline] pub fn from_parsed(raw: &[u8], method: Span, target: Span, version: u8, headers: &[Header], cfg: &SecureConfig) -> Result<Self, SecureError> {
@@ -264,40 +274,41 @@ compact_items! {
             validate_method_slice(m, cfg)?;
             Self::validate_req_target(m, t, cfg)?;
             let map = HeaderMap::from_headers(raw, headers)?;
-            Ok(Self { method: m.to_vec(), target: t.to_vec(), version, headers: map, extensions: Extensions::new() })
+            Ok(Self { method: SmallBytes::from_slice(m), target: SmallBytes::from_slice(t), version, headers: map, extensions: Extensions::new() })
         }
         impl_head_map_methods!("request");
-        #[doc = "Returns the request method bytes."] #[inline(always)] pub fn method(&self) -> &[u8] { &self.method }
-        #[doc = "Returns the request target bytes."] #[inline(always)] pub fn target(&self) -> &[u8] { &self.target }
+        #[doc = "Returns the request method bytes."] #[inline(always)] pub fn method(&self) -> &[u8] { self.method.as_slice() }
+        #[doc = "Returns the request target bytes."] #[inline(always)] pub fn target(&self) -> &[u8] { self.target.as_slice() }
         #[doc = "Atomically validates and updates the request method against `cfg` and the current target."]
         #[inline] pub fn set_method(&mut self, method: impl AsRef<[u8]>, cfg: &SecureConfig) -> Result<(), SecureError> {
             let m = method.as_ref();
             validate_method_slice(m, cfg)?;
-            Self::validate_req_target(m, &self.target, cfg)?;
-            self.method.clear(); self.method.extend_from_slice(m);
+            Self::validate_req_target(m, self.target.as_slice(), cfg)?;
+            self.method.set(m);
             Ok(())
         }
         #[doc = "Atomically validates and updates the request target against `cfg` and the current method."]
         #[inline] pub fn set_target(&mut self, target: impl AsRef<[u8]>, cfg: &SecureConfig) -> Result<(), SecureError> {
             let t = target.as_ref();
-            Self::validate_req_target(&self.method, t, cfg)?;
-            self.target.clear(); self.target.extend_from_slice(t);
+            Self::validate_req_target(self.method.as_slice(), t, cfg)?;
+            self.target.set(t);
             Ok(())
         }
         #[doc = "Atomically formats `builder`, validates the resulting target against `cfg`, and updates this request head's target."]
         #[inline] pub fn set_target_from_builder(&mut self, builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<(), SecureError> {
             let t = builder.build_vec().map_err(|_| SecureError::MalformedRequestTarget)?;
-            Self::validate_req_target(&self.method, &t, cfg)?;
-            self.target = t;
+            Self::validate_req_target(self.method.as_slice(), &t, cfg)?;
+            self.target = SmallBytes::from_vec(t);
             Ok(())
         }
         #[doc = "Resolves an RFC 3986 §5.2 redirect `location` against the current request target, validates it against `cfg`, and updates this request head's target atomically."]
         pub fn resolve_redirect_target(&mut self, location: &[u8], cfg: &SecureConfig) -> Result<(), SecureError> {
-            let resolved = if self.target.first() == Some(&b'/') {
+            let cur_target = self.target.as_slice();
+            let resolved = if cur_target.first() == Some(&b'/') {
                 const SYNTH: &[u8] = b"http://localhost";
-                let mut synth_base = Vec::with_capacity(SYNTH.len() + self.target.len());
+                let mut synth_base = Vec::with_capacity(SYNTH.len() + cur_target.len());
                 synth_base.extend_from_slice(SYNTH);
-                synth_base.extend_from_slice(&self.target);
+                synth_base.extend_from_slice(cur_target);
                 let full = resolve_reference_vec(&synth_base, location).map_err(|_| SecureError::MalformedRequestTarget)?;
                 if let Some(rel) = full.strip_prefix(SYNTH) {
                     if rel.is_empty() { b"/".to_vec() } else { rel.to_vec() }
@@ -305,15 +316,15 @@ compact_items! {
                     full
                 }
             } else {
-                resolve_reference_vec(&self.target, location).map_err(|_| SecureError::MalformedRequestTarget)?
+                resolve_reference_vec(cur_target, location).map_err(|_| SecureError::MalformedRequestTarget)?
             };
-            Self::validate_req_target(&self.method, &resolved, cfg)?;
-            self.target = resolved;
+            Self::validate_req_target(self.method.as_slice(), &resolved, cfg)?;
+            self.target = SmallBytes::from_vec(resolved);
             Ok(())
         }
         #[doc = "Validates against `cfg` and encodes this HTTP/1.x request head into `out` atomically."]
         #[inline] pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
-            encode_http1_request_head_map_version(&self.method, &self.target, self.version, &self.headers, cfg, out)
+            encode_http1_request_head_map_version(self.method.as_slice(), self.target.as_slice(), self.version, &self.headers, cfg, out)
         }
     }
 
