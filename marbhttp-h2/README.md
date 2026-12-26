@@ -1,8 +1,8 @@
 # marbhttp-h2
 
-Zero-dependency, `no_std`-capable (`alloc`) HTTP/2 (RFC 9113), HPACK (RFC 7541),
-and Extended CONNECT (RFC 8441) codec integrated with `marbhttp-header` and
-`marbhttp-header-secure`.
+`no_std`-capable (`alloc`) HTTP/2 (RFC 9113), HPACK (RFC 7541), and Extended
+CONNECT (RFC 8441) codec with zero external runtime dependencies, integrated
+with `marbhttp-header-secure`.
 
 ## Architecture
 

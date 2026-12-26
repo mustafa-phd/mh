@@ -1,4 +1,4 @@
-//! Zero-dependency, `no_std`-capable HTTP/2 (RFC 9113) & HPACK (RFC 7541) codec integrated with `marbhttp-header-secure`.
+//! HTTP/2 (RFC 9113) & HPACK (RFC 7541) codec with zero external runtime dependencies, `no_std`-capable and integrated with `marbhttp-header-secure`.
 //!
 //! ```
 //! use marbhttp_h2::{encode_frame, Frame, H2Config, H2Connection, H2Event, HpackEncoder, CLIENT_PREFACE};
@@ -23,22 +23,6 @@ extern crate alloc;
 extern crate marbhttp_header_secure;
 
 macro_rules! wire_enum {
-    ($(#[$ed:meta])* pub enum $name:ident (u8, $from:ident, $as:ident, $udoc:literal) { $($var:ident = $val:literal $(=> $disp:literal)?, $doc:literal;)* }) => {
-        $(#[$ed])* #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $doc] $var = $val,)* #[doc = $udoc] Unknown(u8) = u8::MAX }
-        impl $name {
-            const LUT: [Self; 256] = {
-                let mut t = [Self::Unknown(0); 256];
-                let mut i = 0usize;
-                while i < 256 { t[i] = match i as u8 { $($val => Self::$var,)* other => Self::Unknown(other) }; i += 1; }
-                t
-            };
-            /// Converts a raw wire identifier into this enum.
-            #[inline(always)] pub const fn $from(v: u8) -> Self { Self::LUT[v as usize] }
-            /// Returns the raw wire identifier.
-            #[inline(always)] pub const fn $as(self) -> u8 { match self { $(Self::$var => $val,)* Self::Unknown(v) => v } }
-        }
-        wire_enum!(@disp $name { $($var $(=> $disp)?,)* });
-    };
     ($(#[$ed:meta])* pub enum $name:ident ($repr:ty, $from:ident, $as:ident, $udoc:literal) { $($var:ident = $val:literal $(=> $disp:literal)?, $doc:literal;)* }) => {
         $(#[$ed])* #[repr($repr)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $doc] $var = $val,)* #[doc = $udoc] Unknown($repr) = <$repr>::MAX }
         impl $name {

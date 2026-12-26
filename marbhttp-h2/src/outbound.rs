@@ -3,16 +3,13 @@
 use crate::{
     error::H2Error,
     frame::{encode_frame, Frame},
-    hpack::{HpackEncoder, IndexingMode, HPACK_ENTRY_OVERHEAD},
+    hpack::{HpackEncoder, IndexingMode},
     validate::map_err,
 };
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
-    binary_http::{
-        has_non_empty_port, is_forbidden_regular, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, parse_cl_checked, parse_status, path_valid, scheme_valid, validate_name,
-        validate_outbound_trailers as sec_validate_trailers, validate_value, write_atomic, RequestMethod,
-    },
-    host_valid, validate_method, ByteSink, SecureConfig, SecureError, Span, TE_TOKEN_CHARS,
+    binary_http::{write_atomic, OutboundHeaderValidator, OutboundMode, RequestMethod},
+    ByteSink, SecureConfig, SecureError,
 };
 #[derive(Clone, Debug)]
 pub(crate) struct OutboundEncoder {
@@ -24,155 +21,102 @@ pub(crate) enum OutboundHeaders<'a> {
     Pairs(&'a [(&'a [u8], &'a [u8])]),
     Modes(&'a [(&'a [u8], &'a [u8], IndexingMode)]),
 }
-#[inline(always)]
-fn entry_list_bytes(n: &[u8], v: &[u8]) -> usize {
-    n.len().saturating_add(v.len()).saturating_add(HPACK_ENTRY_OVERHEAD)
+#[derive(Clone, Copy)]
+pub(crate) enum H2OutboundKind {
+    Request { allow_connect_proto: bool },
+    Response { informational: bool, is_connect: bool },
+    Trailers,
 }
-#[inline(always)]
-fn validate_outbound_regular<'a>(
-    iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, pseudo_count: usize, mut total: usize, forbid_cl: bool, authority: Option<&[u8]>, cfg: &SecureConfig,
-) -> Result<(bool, Option<u64>, usize), H2Error> {
-    let (mut count, mut has_host, mut cl_val) = (pseudo_count, false, None::<u64>);
-    for (name, value) in iter {
-        count += 1;
-        ensure!(count <= cfg.max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
-        ensure!(name.first() != Some(&b':'), H2Error::InvalidPseudoHeader);
-        if name.len() > cfg.max_name || !is_valid_strict_header_name(name) {
-            validate_name(name, cfg).map_err(map_err)?;
-        }
-        ensure!(!is_forbidden_regular(name, value), H2Error::ForbiddenHeader);
-        match (name.len(), name[0]) {
-            (4, b'h') if name == b"host" => {
-                if value.len() > cfg.max_value || !is_valid_strict_header_value(value) {
-                    validate_value(value, cfg).map_err(map_err)?;
+#[derive(Clone, Copy)]
+pub(crate) struct H2OutboundMeta {
+    pub(crate) method: RequestMethod,
+    pub(crate) status: u16,
+    pub(crate) content_length: Option<u64>,
+}
+pub(crate) struct H2OutboundValidator<'a> {
+    inner: OutboundHeaderValidator<'a>,
+    kind: H2OutboundKind,
+    cfg: SecureConfig,
+    max_list: Option<u32>,
+    seen_regular: bool,
+    has_auth_or_host: bool,
+    scheme_is_http: bool,
+    resp_lt_300: bool,
+}
+impl<'a> H2OutboundValidator<'a> {
+    #[inline]
+    pub(crate) fn new(kind: H2OutboundKind, max_list: Option<u32>, cfg: &SecureConfig) -> Self {
+        let mut eff_cfg = *cfg;
+        let mode = match kind {
+            H2OutboundKind::Request { allow_connect_proto } => {
+                eff_cfg.allow_extended_connect = allow_connect_proto;
+                OutboundMode::Request
+            }
+            H2OutboundKind::Response { .. } => OutboundMode::Response,
+            H2OutboundKind::Trailers => OutboundMode::Trailers,
+        };
+        Self { inner: OutboundHeaderValidator::new(mode), kind, cfg: eff_cfg, max_list, seen_regular: false, has_auth_or_host: false, scheme_is_http: false, resp_lt_300: false }
+    }
+    #[inline(always)]
+    pub(crate) fn push(&mut self, name: &[u8], value: &'a [u8]) -> Result<(), H2Error> {
+        if name.first() == Some(&b':') {
+            if let H2OutboundKind::Request { allow_connect_proto } = self.kind {
+                if !self.seen_regular && name == b":protocol" && !allow_connect_proto {
+                    return Err(H2Error::ProtocolError);
                 }
-                ensure!(!has_host, H2Error::HeaderSecurity(SecureError::DuplicateHost));
-                if authority != Some(value) {
-                    ensure!(host_valid(value), H2Error::HeaderSecurity(SecureError::MalformedHost));
-                    if let Some(a) = authority {
-                        ensure!(a.eq_ignore_ascii_case(value), H2Error::HeaderSecurity(SecureError::HostAuthorityMismatch));
-                    }
-                }
-                has_host = true;
-            }
-            (14, b'c') if name == b"content-length" => {
-                parse_cl_checked(value, &mut cl_val, cfg).map_err(map_err)?;
-                ensure!(!forbid_cl, H2Error::HeaderSecurity(SecureError::UnexpectedBody));
-            }
-            _ => {
-                if value.len() > cfg.max_value || !is_valid_strict_header_value(value) {
-                    validate_value(value, cfg).map_err(map_err)?;
+                if name == b":authority" {
+                    self.has_auth_or_host = true;
+                } else if name == b":scheme" {
+                    self.scheme_is_http = value.eq_ignore_ascii_case(b"http") || value.eq_ignore_ascii_case(b"https");
                 }
             }
-        }
-        total = total.saturating_add(entry_list_bytes(name, value));
-    }
-    Ok((has_host, cl_val, total))
-}
-#[inline]
-pub(crate) fn validate_outbound_request<'a>(
-    iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, allow_connect_proto: bool, max_list: Option<u32>, cfg: &SecureConfig,
-) -> Result<(RequestMethod, Option<u64>, usize), H2Error> {
-    let ([mut method, mut scheme, mut authority, mut path, mut protocol], mut pseudo_count, mut total) = ([None::<&[u8]>; 5], 0usize, 0usize);
-    let mut iter = iter.peekable();
-    while let Some(&(n, _)) = iter.peek() {
-        if n.first() != Some(&b':') {
-            break;
-        }
-        let (n, v) = iter.next().unwrap();
-        pseudo_count += 1;
-        total = total.saturating_add(entry_list_bytes(n, v));
-        match n {
-            b":method" if method.is_none() => method = Some(v),
-            b":scheme" if scheme.is_none() => scheme = Some(v),
-            b":authority" if authority.is_none() => authority = Some(v),
-            b":path" if path.is_none() => path = Some(v),
-            b":protocol" => {
-                ensure!(allow_connect_proto, H2Error::ProtocolError);
-                ensure!(v.len() <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
-                ensure!(protocol.is_none() && !v.is_empty() && v.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), H2Error::InvalidPseudoHeader);
-                protocol = Some(v);
+            self.inner.push(name, value, &self.cfg).map_err(map_err)?;
+            if let H2OutboundKind::Response { informational, .. } = self.kind {
+                let first = value.first().copied().unwrap_or(0);
+                ensure!(informational == (first == b'1'), H2Error::InvalidPseudoHeader);
+                self.resp_lt_300 = first < b'3';
             }
-            _ => return Err(H2Error::InvalidPseudoHeader),
+            Ok(())
+        } else {
+            self.seen_regular = true;
+            if name == b"host" {
+                self.has_auth_or_host = true;
+            }
+            self.inner.push_regular(name, value, false, false, &self.cfg).map_err(map_err)?;
+            if let H2OutboundKind::Response { is_connect: true, .. } = self.kind
+                && self.resp_lt_300
+                && name == b"content-length"
+            {
+                return Err(H2Error::HeaderSecurity(SecureError::UnexpectedBody));
+            }
+            Ok(())
         }
     }
-    let m = method.ok_or(H2Error::InvalidPseudoHeader)?;
-    if !matches!(m, b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" | b"CONNECT" | b"TRACE") || m.len() > cfg.max_value {
-        validate_value(m, cfg).map_err(map_err)?;
-        validate_method(m, Span { off: 0, len: m.len() as u32 }, cfg).map_err(H2Error::HeaderSecurity)?;
-    }
-    if let Some(s) = scheme
-        && ((s != b"https" && s != b"http") || s.len() > cfg.max_value)
-    {
-        validate_value(s, cfg).map_err(map_err)?;
-        ensure!(scheme_valid(s), H2Error::InvalidPseudoHeader);
-    }
-    if let Some(a) = authority {
-        ensure!(a.len() <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
-        if !host_valid(a) {
-            validate_value(a, cfg).map_err(map_err)?;
-            return Err(H2Error::HeaderSecurity(SecureError::MalformedHost));
+    #[inline]
+    pub(crate) fn finish(&self) -> Result<H2OutboundMeta, H2Error> {
+        let summary = self.inner.finish(&self.cfg).map_err(map_err)?;
+        match self.kind {
+            H2OutboundKind::Request { .. } => {
+                let method = summary.method.unwrap_or(RequestMethod::Other);
+                if method != RequestMethod::Connect && self.cfg.require_authority_or_host && !self.has_auth_or_host && self.scheme_is_http {
+                    return Err(H2Error::HeaderSecurity(SecureError::MissingHost));
+                }
+                ensure!(self.max_list.is_none_or(|lim| summary.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
+                Ok(H2OutboundMeta { method, status: 0, content_length: summary.content_length })
+            }
+            H2OutboundKind::Response { informational, is_connect } => {
+                let status = summary.status.unwrap_or(0);
+                ensure!(if informational { status < 200 } else { status >= 200 }, H2Error::InvalidPseudoHeader);
+                ensure!(!(is_connect && status < 300 && summary.content_length.is_some()), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
+                ensure!(self.max_list.is_none_or(|lim| summary.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
+                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: summary.content_length })
+            }
+            H2OutboundKind::Trailers => {
+                ensure!(self.max_list.is_none_or(|lim| summary.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
+                Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None })
+            }
         }
     }
-    if let Some(p) = path {
-        ensure!(p.len() <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
-    }
-    ensure!(pseudo_count <= cfg.max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
-    let is_connect = m == b"CONNECT";
-    if protocol.is_some() {
-        ensure!(is_connect && scheme.is_some() && authority.is_some() && path.is_some(), H2Error::InvalidPseudoHeader);
-        path_valid(path.unwrap(), b"GET", cfg).map_err(map_err)?;
-    } else if is_connect {
-        let a = authority.ok_or(H2Error::InvalidPseudoHeader)?;
-        ensure!(scheme.is_none() && path.is_none(), H2Error::InvalidPseudoHeader);
-        ensure!(has_non_empty_port(a), H2Error::HeaderSecurity(SecureError::MalformedHost));
-    } else {
-        let _ = scheme.ok_or(H2Error::InvalidPseudoHeader)?;
-        let p = path.ok_or(H2Error::InvalidPseudoHeader)?;
-        if p.is_empty() || p.len() > cfg.max_target || p[0] != b'/' || p.get(1) == Some(&b'/') || (p.len() > 1 && !is_valid_strict_pchar(&p[1..])) {
-            path_valid(p, m, cfg).map_err(map_err)?;
-        }
-    }
-    let (has_host, content_length, total) = validate_outbound_regular(iter, pseudo_count, total, is_connect, authority, cfg)?;
-    if !is_connect
-        && cfg.require_authority_or_host
-        && authority.is_none()
-        && !has_host
-        && let Some(s) = scheme
-    {
-        ensure!(!(s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https")), H2Error::HeaderSecurity(SecureError::MissingHost));
-    }
-    ensure!(max_list.is_none_or(|lim| total <= lim as usize), H2Error::HeaderListTooLarge);
-    Ok((RequestMethod::from_bytes(m), content_length, total))
-}
-#[inline]
-pub(crate) fn validate_outbound_response<'a>(
-    mut iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, informational: bool, is_connect: bool, max_list: Option<u32>, cfg: &SecureConfig,
-) -> Result<(u16, Option<u64>, usize), H2Error> {
-    let Some((n0, v0)) = iter.next() else { return Err(H2Error::InvalidPseudoHeader) };
-    ensure!(n0 == b":status", H2Error::InvalidPseudoHeader);
-    let Some(status) = parse_status(v0) else {
-        validate_value(v0, cfg).map_err(map_err)?;
-        return Err(H2Error::InvalidPseudoHeader);
-    };
-    ensure!(if informational { status < 200 } else { status >= 200 }, H2Error::InvalidPseudoHeader);
-    ensure!(1 <= cfg.max_headers && 3 <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
-    let (_, content_length, total) = validate_outbound_regular(iter, 1, entry_list_bytes(n0, v0), status < 200 || status == 204 || (is_connect && status < 300), None, cfg)?;
-    ensure!(max_list.is_none_or(|lim| total <= lim as usize), H2Error::HeaderListTooLarge);
-    Ok((status, content_length, total))
-}
-#[inline]
-pub(crate) fn validate_outbound_trailers<'a>(iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, max_list: Option<u32>, cfg: &SecureConfig) -> Result<usize, H2Error> {
-    let mut total = 0usize;
-    sec_validate_trailers(
-        iter.inspect(|&(n, v)| {
-            total = total.saturating_add(entry_list_bytes(n, v));
-        }),
-        cfg,
-    )
-    .map_err(map_err)?;
-    ensure!(max_list.is_none_or(|lim| total <= lim as usize), H2Error::HeaderListTooLarge);
-    Ok(total)
 }
 #[inline]
 pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {

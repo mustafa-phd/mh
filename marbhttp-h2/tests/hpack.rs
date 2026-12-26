@@ -669,3 +669,31 @@ fn encode_into_slice_overflow_is_strictly_transactional() {
     dec.decode_into(&exact, &mut scratch, 65_536).unwrap();
     assert_eq!(scratch.get(4), Some((b"x-tight-fit".as_slice(), b"value-commits".as_slice())));
 }
+
+#[test]
+fn encode_into_slice_and_encode_into_huffman_parity_for_len_ge_127() {
+    let long_name_127 = vec![b'a'; 127];
+    let long_val_127 = vec![b'e'; 127];
+    let long_name_200: Vec<u8> = b"x-huffman-long-header-name-".iter().copied().cycle().take(200).collect();
+    let long_val_300: Vec<u8> = b"https://example.com/assets/static/chunk-0123456789/".iter().copied().cycle().take(300).collect();
+    let headers: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cdn.example.com"), (b":path", b"/long-huffman"), (&long_name_127, &long_val_127), (&long_name_200, &long_val_300)];
+
+    for table_size in [0usize, 4096] {
+        let (mut enc_vec, mut enc_slice) = (HpackEncoder::new(table_size), HpackEncoder::new(table_size));
+        let mut vec_out = Vec::new();
+        enc_vec.encode_into(headers, &mut vec_out);
+
+        let mut slice_buf = vec![0u8; vec_out.len() + 64];
+        let written = enc_slice.encode_into_slice(headers, &mut slice_buf).expect("buffer large enough");
+        assert_eq!(&slice_buf[..written], vec_out.as_slice(), "Huffman parity mismatch for table_size={table_size}");
+        // Verify Huffman compression actually engaged (wire output is strictly smaller than raw name+value bytes).
+        assert!(written < long_name_127.len() + long_val_127.len() + long_name_200.len() + long_val_300.len());
+
+        // Round-trip decode to confirm validity.
+        let (mut dec, mut scratch) = (HpackDecoder::default(), HeaderBlockScratch::new());
+        dec.decode_into(&slice_buf[..written], &mut scratch, 65_536).unwrap();
+        assert_eq!(scratch.len(), headers.len());
+        assert_eq!(scratch.get(4), Some((long_name_127.as_slice(), long_val_127.as_slice())));
+        assert_eq!(scratch.get(5), Some((long_name_200.as_slice(), long_val_300.as_slice())));
+    }
+}
