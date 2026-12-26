@@ -130,7 +130,7 @@ def_items! {
     impl<'a> Allow<'a> {
         #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty value is permitted and denotes no allowed methods)."] #[inline] pub fn parse(input: &'a [u8]) -> result::Result<Self, Error> { parse_allow(input) }
         #[doc = "Returns a zero-allocation iterator over listed method token slices."] #[inline(always)] pub const fn iter(&self) -> AllowIter<'a> { AllowIter(TokenListIter::new(self.raw)) }
-        #[doc = "Returns `true` if no methods are listed."] #[inline] pub fn is_empty(&self) -> bool { self.iter().next().is_none() }
+        #[doc = "Returns `true` if no methods are listed."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.raw.is_empty() }
         #[doc = "Returns `true` if `method` is listed (case-sensitive per RFC 9110 §9.1)."] #[inline] pub fn contains(&self, method: &[u8]) -> bool { self.iter().any(|m| m == method) }
         #[doc = "Returns `true` if `method` is listed."] #[inline] pub fn contains_method(&self, method: Method) -> bool { self.contains(method.as_bytes()) }
         #[doc = "Encodes this `Allow` header value into `out` without allocation."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> result::Result<usize, SinkOverflow> { encode_token_list(TokenListIter::new(self.raw), out) }
@@ -144,7 +144,7 @@ def_items! {
         #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> result::Result<usize, Self::EncodeError> { Self::encode(self, out) }
     }
     impl fmt::Display for Allow<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { display_token_list(TokenListIter::new(self.raw), f) } }
-    #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty or comma-separated `token` list)."] #[inline] pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> { Ok(Allow { raw: validate_token_list(input, Error::Token)?.0 }) }
+    #[doc = "Parses an RFC 9110 §10.2.1 `Allow` header value (empty or comma-separated `token` list)."] #[inline] pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> { let (raw, count, _) = validate_token_list(input, Error::Token)?; Ok(Allow { raw: if count == 0 { b"" } else { raw } }) }
     #[doc = "Formats a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `dst` without allocation."] #[inline] pub fn format_allow_into(methods: &[Method], dst: &mut [u8]) -> Option<usize> { format_token_list_into(methods.iter().map(|m| m.as_bytes()), dst) }
     #[doc = "Validated RFC 9110 HTTP status code (`100..=599`)."] #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct StatusCode(u16);
     macro_rules! def_status_consts {
@@ -206,35 +206,39 @@ def_items! {
         ignore_invalid_headers_in_requests / with_ignore_invalid_headers_in_requests / invalid_headers_in_requests_are_ignored,
     );
     macro_rules! def_strict_msg {
-        ($doc:literal, $ty:ident, $Head:ty, $disp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), $is_resp:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
+        ($doc:literal, $ty:ident, $Head:ty, $disp:ident, $is_resp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
             #[doc = $doc] #[derive(Debug, Eq, PartialEq)] pub struct $ty<'headers, 'buf> { $(#[doc = $fdoc] pub $f: Option<$ft>,)* #[doc = "Slice of parsed headers referencing `buf`."] pub headers: &'headers mut [Header<'buf>] }
             impl<'h, 'b> $ty<'h, 'b> {
                 #[doc = "Creates a new message backed by `headers`."] #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
                 #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> {
                     $(self.$f = None;)* let ($s, mut sink) = (self, CompatSliceSink(dst));
                     DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None))) }
-                #[inline(always)] fn parse_core(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> {
+                #[inline(always)] fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> {
                     if $fb.len() <= simd::MAX_TOTAL {
-                        let mut $fh = <$Head>::default(); match ($disp)($fb, &mut $fh, out) {
+                        let mut $fh = <$Head>::default(); match $disp::<RESTORE_ON_ERR>($fb, &mut $fh, out) {
                             Ok((pos, $fa)) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
                             Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); } Err(_) => {} }
                     } self.parse_core_slow($fb, $fc, out) }
                 #[inline(always)] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> {
-                    let o = core::mem::take(&mut self.headers); match self.parse_core(buf, cfg, simd::slice_as_uninit_mut(o)) {
+                    let o = core::mem::take(&mut self.headers); match self.parse_core::<true>(buf, cfg, simd::slice_as_uninit_mut(o)) {
                         // SAFETY: `parse_core` guarantees `c <= o.len()`.
                         Ok(Status::Complete((pos, c))) => { self.headers = unsafe { o.get_unchecked_mut(..c) }; Ok(Status::Complete(pos)) }
                         r => { self.headers = o; r.map(|_| Status::Partial) } } }
                 #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                    match self.parse_core(buf, cfg, h)? {
+                    match self.parse_core::<false>(buf, cfg, h)? {
                         // SAFETY: `c <= h.len()` elements were initialized by `parse_core`.
                         Status::Complete((pos, c)) => { self.headers = unsafe { simd::assume_init_slice_mut(h, c) }; Ok(Status::Complete(pos)) }
                         Status::Partial => Ok(Status::Partial), } }
                 #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."] #[inline] pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_cfg(buf, &span::SpanConfig::new()) }
                 #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."] #[inline] pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) }
             } }; }
+    #[inline(always)] fn dispatch_req_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span::RequestHead, o: &mut [MaybeUninit<Header<'b>>]) -> result::Result<(usize, bool), span::Error> {
+        simd::dispatch_parse_compat::<RESTORE_ON_ERR>(b, h, o).map(|p| (p, true)) }
+    #[inline(always)] fn dispatch_resp_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span::ResponseHead, o: &mut [MaybeUninit<Header<'b>>]) -> result::Result<(usize, bool), span::Error> {
+        simd::dispatch_parse_response_compat_ascii::<RESTORE_ON_ERR>(b, h, o) }
     def_strict_msg!(
-        "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, |b, h, o| simd::dispatch_parse_out::<simd::CompatOut>(b, h, o).map(|p| (p, true)),
-        ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8), false,
+        "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, dispatch_req_compat, false,
+        ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8),
         |r, b, _c, h, _ascii| {
             // SAFETY: `$disp` validated `h.method` and `h.path` as in-bounds ASCII spans within `b`.
             (r.method, r.path, r.version) = (Some(unsafe { simd::span_str_unchecked(b, h.method) }), Some(unsafe { simd::span_str_unchecked(b, h.path) }), Some(h.version));
@@ -242,8 +246,8 @@ def_items! {
         |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v)); p })
     );
     def_strict_msg!(
-        "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, simd::dispatch_parse_response_out_ascii::<simd::CompatOut>,
-        ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str), true,
+        "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, dispatch_resp_compat, true,
+        ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str),
         |r, b, c, h, ascii| {
             let mut sl = h.reason.as_slice(b);
             if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = sl.strip_prefix(b" ") { sl = rest; } }
@@ -259,7 +263,7 @@ def_items! {
     #[cold] #[inline(never)] fn parse_headers_slow<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
         let mut sink = CompatSliceSink(simd::slice_as_uninit_mut(dst)); match DiagOutcome::into_compat(scalar_headers(src, (0, 0), &mut sink, &span::SpanConfig::new(), false, None))? { Status::Complete((pos, count)) => Ok(Status::Complete((pos, &dst[..count]))), Status::Partial => Ok(Status::Partial) } }
     #[doc = "Parses an HTTP/1.x header block (or chunked trailer block) into `dst` using SIMD acceleration."] #[inline] pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
-        if src.len() <= simd::MAX_TOTAL { match simd::dispatch_parse_headers_out::<simd::CompatOut>(src, simd::slice_as_uninit_mut(dst)) { Ok((pos, count)) => return Ok(Status::Complete((pos, &dst[..count]))), Err(span::Error::Incomplete) => return Ok(Status::Partial), Err(span::Error::Invalid | span::Error::TooManyHeaders) => {} } }
+        if src.len() <= simd::MAX_TOTAL { match simd::dispatch_parse_headers_compat(src, simd::slice_as_uninit_mut(dst)) { Ok((pos, count)) => return Ok(Status::Complete((pos, &dst[..count]))), Err(span::Error::Incomplete) => return Ok(Status::Partial), Err(span::Error::Invalid | span::Error::TooManyHeaders) => {} } }
         parse_headers_slow(src, dst) }
     #[inline(never)] fn validate_chunk_ext(s: &[u8], mut i: usize, max_ext: Option<usize>) -> result::Result<Option<usize>, InvalidChunkSize> {
         let total = s.len(); if i >= total { return Ok(None); } else if matches!(s[i], b'\r' | b'\n') { return Ok(Some(i)); }
@@ -313,7 +317,7 @@ pub mod range {
         pub enum ContentRange { #[doc = "Satisfied byte range: `bytes <start>-<end>/<complete_len|*>` (`206 Partial Content`)."] Bytes { #[doc = "Inclusive start byte offset."] start: u64, #[doc = "Inclusive end byte offset."] end: u64, #[doc = "Complete representation length, or `None` for `*`."] complete_len: Option<u64> }, #[doc = "Unsatisfied range: `bytes */<complete_len>` (`416 Range Not Satisfiable`)."] Unsatisfied { #[doc = "Complete representation length."] complete_len: u64 } }
         #[doc = "Parsed RFC 9110 §13.1.5 `If-Range` header value (strong entity-tag or HTTP-date)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub enum IfRange<'a> { #[doc = "Strong entity-tag (`\"...\"`)."] EntityTag(&'a [u8]), #[doc = "Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`)."] HttpDate(&'a [u8]) }
-        pub(crate) const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+        pub(crate) use marbhttp_header_secure::_swar::DEC_PAIRS;
         #[inline(always)] pub(crate) fn write_u64_dec_uninit(mut v: u64, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
             if v < 10 { *dst.first_mut()? = core::mem::MaybeUninit::new(b'0' + v as u8); return Some(1); }
             if v < 100 { let i = (v as usize) * 2; let out = dst.get_mut(..2)?; out[0].write(DEC_PAIRS[i]); out[1].write(DEC_PAIRS[i + 1]); return Some(2); }
@@ -488,12 +492,12 @@ pub mod cond {
     pub struct HttpDate {
         #[doc = "Four-digit Gregorian year (`0000`..=`9999`)."] pub year: u16, #[doc = "Month of year (`1`..=`12`)."] pub month: u8, #[doc = "Day of month (`1`..=`31`)."] pub day: u8,
         #[doc = "Hour of day (`0`..=`23`)."] pub hour: u8, #[doc = "Minute of hour (`0`..=`59`)."] pub minute: u8, #[doc = "Second of minute (`0`..=`60`, allowing leap second `60` per RFC 9110)."] pub second: u8, }
-    const DAYS_4: [[u8; 4]; 8] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,", *b"Sun,"];
-    const MONTHS_4: [[u8; 4]; 16] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec ", *b"Jan ", *b"Jan ", *b"Jan ", *b"Jan "];
-    #[inline(always)] const fn day_hash(b0: u8, b1: u8) -> usize { ((b0 as usize) ^ ((b1 as usize) << 1)) & 15 }
-    #[inline(always)] const fn month_hash(b1: u8, b2: u8) -> usize { ((b1 as usize).wrapping_mul(17).wrapping_add(b2 as usize)) & 31 }
-    const DAY_LUT: [u32; 16] = { let (mut lut, mut i) = ([0u32; 16], 0usize); while i < 7 { let (b0, b1, b2) = (DAYS_4[i][0], DAYS_4[i][1], DAYS_4[i][2]); let h = day_hash(b0, b1); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000; i += 1; } lut };
-    const MONTH_LUT: [u32; 32] = { let (mut lut, mut i) = ([0u32; 32], 0usize); while i < 12 { let (b0, b1, b2) = (MONTHS_4[i][0], MONTHS_4[i][1], MONTHS_4[i][2]); let h = month_hash(b1, b2); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24); i += 1; } lut };
+    const DAYS_4: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
+    const MONTHS_4: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
+    #[inline(always)] const fn day_hash(b0: u8, b1: u8) -> usize { ((b0 as usize).wrapping_add((b1 as usize).wrapping_mul(14)) >> 1) & 7 }
+    #[inline(always)] const fn month_hash(b1: u8, b2: u8) -> usize { (((b1 as usize) << 1).wrapping_add((b2 as usize).wrapping_mul(11)) >> 1) & 15 }
+    const DAY_LUT: [u32; 8] = { let (mut lut, mut i) = ([0u32; 8], 0usize); while i < 7 { let (b0, b1, b2) = (DAYS_4[i][0], DAYS_4[i][1], DAYS_4[i][2]); let h = day_hash(b0, b1); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000; i += 1; } lut };
+    const MONTH_LUT: [u32; 16] = { let (mut lut, mut i) = ([0u32; 16], 0usize); while i < 12 { let (b0, b1, b2) = (MONTHS_4[i][0], MONTHS_4[i][1], MONTHS_4[i][2]); let h = month_hash(b1, b2); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24); i += 1; } lut };
     #[inline(always)] fn is_day3(b: &[u8]) -> bool { DAY_LUT[day_hash(b[0], b[1])] == ((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | 0x0100_0000) }
     #[inline(always)] fn dec2(b: &[u8]) -> Option<u8> { let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0')); (d0 <= 9 && d1 <= 9).then(|| d0 * 10 + d1) }
     #[inline(always)] fn dec4(b: &[u8]) -> Option<u16> { let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]).wrapping_sub(0x3030_3030); (((w | w.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0) == 0).then(|| crate::range::swar_dec4_le(w) as u16) }
@@ -522,7 +526,7 @@ pub mod cond {
         #[inline(always)] fn format_array(self) -> Option<[u8; 29]> {
             if !self.is_valid() { return None; }
             #[inline(always)] const fn d2(v: u8) -> [u8; 2] { let i = (v as usize) * 2; [crate::range::DEC_PAIRS[i], crate::range::DEC_PAIRS[i + 1]] }
-            let (day4, mon4) = (DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize & 7], MONTHS_4[((self.month - 1) as usize) & 15]);
+            let (day4, mon4) = (DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize], MONTHS_4[((self.month - 1) as usize).min(11)]);
             let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
             Some([day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M', b'T']) }
         #[doc = "Encodes this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `out`."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
@@ -594,13 +598,28 @@ pub mod cond {
         #[doc = "RFC 9110 §8.8.3.2 weak comparison: opaque-tags are byte-equal regardless of weakness."] #[inline(always)] pub fn weak_eq(&self, other: &Self) -> bool { self.tag == other.tag }
         #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
             if crate::simd::find_etag_stop(self.tag, 0).is_some() { return Err(crate::SinkOverflow); }
-            let start = out.len();
             let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" };
+            let total = self.tag.len() + pfx.len() + 1;
+            if total <= 128 {
+                let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 128];
+                // SAFETY: `total <= 128`; `pfx`, `self.tag`, and `b'"'` initialize `buf[..total]`.
+                let slice = unsafe {
+                    let ptr = buf.as_mut_ptr().cast::<u8>();
+                    core::ptr::copy_nonoverlapping(pfx.as_ptr(), ptr, pfx.len());
+                    core::ptr::copy_nonoverlapping(self.tag.as_ptr(), ptr.add(pfx.len()), self.tag.len());
+                    *ptr.add(total - 1) = b'"';
+                    crate::simd::assume_init_slice(&buf, total)
+                };
+                out.try_extend_from_slice(slice)?;
+                return Ok(total);
+            }
+            if out.is_unbounded() { out.reserve(total); }
+            let start = out.len();
             if out.try_extend_from_slice(pfx).is_err() || out.try_extend_from_slice(self.tag).is_err() || out.try_push(b'"').is_err() {
                 out.truncate(start);
                 return Err(crate::SinkOverflow);
             }
-            Ok(out.len() - start) }
+            Ok(total) }
         #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
             let mut sink = crate::SliceSink::new(dst);
             self.encode(&mut sink).ok() } }

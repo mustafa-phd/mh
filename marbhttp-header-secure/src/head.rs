@@ -146,32 +146,45 @@ compact_items! {
         for &(s, e) in &spill_spans { removed |= headers.remove_custom_no_compact(&spill_buf[s..e]); }
         removed
     }
+    const HOP_BY_HOP_KNOWN_MASK: [u64; 2] = {
+        let headers = [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te];
+        let (mut mask, mut i) = ([0u64; 2], 0usize);
+        while i < headers.len() { let idx = headers[i].index(); mask[idx >> 6] |= 1u64 << (idx & 63); i += 1; }
+        mask
+    };
     #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.\n\nRemoves `Connection` plus non-protected field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection` tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`)."]
     pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
+        let km = headers.known_mask();
+        let hop_hit = (km[0] & HOP_BY_HOP_KNOWN_MASK[0]) | (km[1] & HOP_BY_HOP_KNOWN_MASK[1]);
+        if hop_hit == 0 && !headers.has_custom() { return; }
         let mut removed = false;
-        let mut conn_it = headers.get_all(KnownHeader::Connection);
-        if let Some(first) = conn_it.next() {
-            let fast_only = conn_it.next().is_none() && { let t = trim_ows(first); eq_ascii_ci_fast(t, b"keep-alive") || eq_ascii_ci_fast(t, b"close") };
-            if !fast_only { removed |= remove_connection_nominated(headers); }
-            removed |= headers.remove_known_no_compact(KnownHeader::Connection);
-        }
-        removed |= headers.remove_custom_no_compact(b"keep-alive");
-        removed |= headers.remove_custom_no_compact(b"proxy-connection");
-        removed |= headers.remove_known_no_compact(KnownHeader::ProxyAuthenticate);
-        removed |= headers.remove_known_no_compact(KnownHeader::ProxyAuthorization);
-        removed |= headers.remove_known_no_compact(KnownHeader::Trailer);
-        removed |= headers.remove_known_no_compact(KnownHeader::TransferEncoding);
-        removed |= headers.remove_known_no_compact(KnownHeader::Upgrade);
-        if headers.contains_key(KnownHeader::Te) {
-            let mut te_it = headers.get_all(KnownHeader::Te);
-            let already_clean = keep_te_trailers && te_it.next().is_some_and(|v| v == b"trailers") && te_it.next().is_none();
-            if !already_clean {
-                if keep_te_trailers && te_has_trailers(headers) {
-                    let _ = headers.insert(KnownHeader::Te, b"trailers");
-                } else {
-                    removed |= headers.remove_known_no_compact(KnownHeader::Te);
+        if hop_hit != 0 {
+            let mut conn_it = headers.get_all(KnownHeader::Connection);
+            if let Some(first) = conn_it.next() {
+                let fast_only = conn_it.next().is_none() && { let t = trim_ows(first); eq_ascii_ci_fast(t, b"keep-alive") || eq_ascii_ci_fast(t, b"close") };
+                if !fast_only { removed |= remove_connection_nominated(headers); }
+                removed |= headers.remove_known_no_compact(KnownHeader::Connection);
+            }
+            removed |= headers.remove_known_no_compact(KnownHeader::ProxyAuthenticate);
+            removed |= headers.remove_known_no_compact(KnownHeader::ProxyAuthorization);
+            removed |= headers.remove_known_no_compact(KnownHeader::Trailer);
+            removed |= headers.remove_known_no_compact(KnownHeader::TransferEncoding);
+            removed |= headers.remove_known_no_compact(KnownHeader::Upgrade);
+            if headers.contains_key(KnownHeader::Te) {
+                let mut te_it = headers.get_all(KnownHeader::Te);
+                let already_clean = keep_te_trailers && te_it.next().is_some_and(|v| v == b"trailers") && te_it.next().is_none();
+                if !already_clean {
+                    if keep_te_trailers && te_has_trailers(headers) {
+                        let _ = headers.insert(KnownHeader::Te, b"trailers");
+                    } else {
+                        removed |= headers.remove_known_no_compact(KnownHeader::Te);
+                    }
                 }
             }
+        }
+        if headers.has_custom() {
+            removed |= headers.remove_custom_no_compact(b"keep-alive");
+            if headers.has_custom() { removed |= headers.remove_custom_no_compact(b"proxy-connection"); }
         }
         if removed { headers.maybe_compact(); }
     }

@@ -408,6 +408,31 @@ compact_items! {
                 OutboundMode::Trailers => Err(BinaryHttpError::InvalidPseudoHeader),
             }
         }
+        #[inline(always)] fn push_req_method(&mut self, value: &'a [u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+            self.header_count += 1; bail_if!(self.header_count > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
+            self.total_list_size = self.total_list_size.saturating_add(7 + 32).saturating_add(value.len());
+            validate_pseudo_method(value, cfg)?; self.method = Some(value); Ok(())
+        }
+        #[inline(always)] fn push_req_scheme(&mut self, value: &'a [u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+            self.header_count += 1; bail_if!(self.header_count > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
+            self.total_list_size = self.total_list_size.saturating_add(7 + 32).saturating_add(value.len());
+            validate_pseudo_scheme(value, cfg)?; self.scheme = Some(value); Ok(())
+        }
+        #[inline(always)] fn push_req_authority(&mut self, value: &'a [u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+            self.header_count += 1; bail_if!(self.header_count > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
+            self.total_list_size = self.total_list_size.saturating_add(10 + 32).saturating_add(value.len());
+            validate_pseudo_authority(value, cfg)?; self.authority = Some(value); Ok(())
+        }
+        #[inline(always)] fn push_req_path(&mut self, value: &'a [u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+            self.header_count += 1; bail_if!(self.header_count > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
+            self.total_list_size = self.total_list_size.saturating_add(5 + 32).saturating_add(value.len());
+            bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); self.path = Some(value); Ok(())
+        }
+        #[inline(always)] fn push_resp_status_u16(&mut self, status: u16, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+            self.header_count += 1; bail_if!(self.header_count > cfg.max_headers || 3 > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
+            self.total_list_size = self.total_list_size.saturating_add(7 + 3 + 32);
+            self.status = Some(status); Ok(())
+        }
         /// Feeds one regular or trailer `(name, value)` header without requiring `value` to borrow for `'a`.
         #[inline] pub fn push_regular(&mut self, name: &[u8], value: &[u8], safe_reg: bool, safe_trl: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
             self.header_count += 1;
@@ -518,18 +543,17 @@ compact_items! {
     /// Validates an outbound HTTP/2 or HTTP/3 request header block in a single pass.
     pub fn validate_outbound_request<'a>(method: &[u8], scheme: Option<&[u8]>, authority: Option<&[u8]>, path: Option<&[u8]>, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, cfg: &SecureConfig) -> Result<Option<u64>, BinaryHttpError> {
         let mut v = OutboundHeaderValidator::new(OutboundMode::Request);
-        v.push(b":method", method, cfg)?;
-        if let Some(s) = scheme { v.push(b":scheme", s, cfg)?; }
-        if let Some(a) = authority { v.push(b":authority", a, cfg)?; }
-        if let Some(p) = path { v.push(b":path", p, cfg)?; }
+        v.push_req_method(method, cfg)?;
+        if let Some(s) = scheme { v.push_req_scheme(s, cfg)?; }
+        if let Some(a) = authority { v.push_req_authority(a, cfg)?; }
+        if let Some(p) = path { v.push_req_path(p, cfg)?; }
         for (n, val) in headers { v.push_regular(n, val, false, false, cfg)?; }
         Ok(v.finish(cfg)?.content_length) }
     /// Validates an outbound HTTP/2 or HTTP/3 response header block in a single pass.
     pub fn validate_outbound_response<'a>(status: u16, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, cfg: &SecureConfig) -> Result<Option<u64>, BinaryHttpError> {
         bail_if!(!(100..=599).contains(&status) || status == 101, BinaryHttpError::InvalidPseudoHeader);
-        let st = [b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8];
         let mut v = OutboundHeaderValidator::new(OutboundMode::Response);
-        v.push(b":status", &st, cfg)?;
+        v.push_resp_status_u16(status, cfg)?;
         for (n, val) in headers { v.push_regular(n, val, false, false, cfg)?; }
         Ok(v.finish(cfg)?.content_length) }
     /// Validates an outbound HTTP/2 or HTTP/3 trailing header block in a single pass.
@@ -563,7 +587,14 @@ compact_items! {
         }
         let mut meta = H1BlockMeta { exact_total: 0, emitted_count: 0, content_length: None, host_span: None, expect_100: false };
         write_atomic(out, |o| {
-            for s in prefix { o.try_extend_from_slice(s)?; }
+            let (mut stage, mut spos) = ([0u8; 512], 0usize);
+            macro_rules! flush_stage { () => { if spos > 0 { o.try_extend_from_slice(&stage[..spos])?; spos = 0; } }; }
+            macro_rules! stage_slice { ($sl:expr) => {{
+                let sl: &[u8] = $sl;
+                if sl.len() <= stage.len() - spos { stage[spos..spos + sl.len()].copy_from_slice(sl); spos += sl.len(); }
+                else { flush_stage!(); if sl.len() <= stage.len() { stage[..sl.len()].copy_from_slice(sl); spos = sl.len(); } else { o.try_extend_from_slice(sl)?; } }
+            }}; }
+            for s in prefix { stage_slice!(s); }
             let (mut nc_total, mut cookies, mut cookie_vlen, mut cookie_overflow_idx, mut hosts, mut cl_val, mut host_pos, mut expect_100) = (prefix_len, 0usize, 0usize, usize::MAX, 0usize, None::<u64>, None::<(usize, usize)>, false);
             let mut cookie_stack = [Span::default(); 32];
             for (idx, h) in headers.iter().enumerate() {
@@ -592,7 +623,22 @@ compact_items! {
                     let step = name.len().checked_add(val.len()).and_then(|n| n.checked_add(4)).ok_or(BinaryHttpError::BufferTooSmall)?;
                     nc_total = nc_total.checked_add(step).ok_or(BinaryHttpError::BufferTooSmall)?;
                     if let Some(c) = cfg { bail_if!(nc_total.saturating_add(2) > c.max_head, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); }
-                    o.try_extend_from_slice(name)?; o.try_extend_from_slice(b": ")?; o.try_extend_from_slice(val)?; o.try_extend_from_slice(b"\r\n")?;
+                    if step <= stage.len() - spos {
+                        stage[spos..spos + name.len()].copy_from_slice(name); spos += name.len();
+                        stage[spos] = b':'; stage[spos + 1] = b' '; spos += 2;
+                        stage[spos..spos + val.len()].copy_from_slice(val); spos += val.len();
+                        stage[spos] = b'\r'; stage[spos + 1] = b'\n'; spos += 2;
+                    } else {
+                        flush_stage!();
+                        if step <= stage.len() {
+                            stage[..name.len()].copy_from_slice(name); spos = name.len();
+                            stage[spos] = b':'; stage[spos + 1] = b' '; spos += 2;
+                            stage[spos..spos + val.len()].copy_from_slice(val); spos += val.len();
+                            stage[spos] = b'\r'; stage[spos + 1] = b'\n'; spos += 2;
+                        } else {
+                            o.try_extend_from_slice(name)?; o.try_extend_from_slice(b": ")?; o.try_extend_from_slice(val)?; o.try_extend_from_slice(b"\r\n")?;
+                        }
+                    }
                 }
             }
             bail_if!(expect_host.is_some() && hosts == 0, BinaryHttpError::HeaderSecurity(SecureError::MissingHost));
@@ -602,15 +648,16 @@ compact_items! {
             let emitted_count = headers.len() + usize::from(synth_host.is_some()) - cookies.saturating_sub(1);
             if let Some(c) = cfg { bail_if!(emitted_count > c.max_headers || exact_total > c.max_head || (cookies > 1 && joined_cookie_val > c.max_value), BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); }
             if cookies > 0 {
-                o.try_extend_from_slice(b"cookie: ")?;
+                stage_slice!(b"cookie: ");
                 let stack_n = cookies.min(32);
                 for (i, sp) in cookie_stack[..stack_n].iter().enumerate() {
-                    if i != 0 { o.try_extend_from_slice(b"; ")?; }
-                    o.try_extend_from_slice(sp.as_slice(buf))?;
+                    if i != 0 { stage_slice!(b"; "); }
+                    stage_slice!(sp.as_slice(buf));
                 }
-                if cookie_overflow_idx != usize::MAX { write_cookie_overflow(headers, buf, cookie_overflow_idx, o)?; }
-                o.try_extend_from_slice(b"\r\n\r\n")?;
-            } else { o.try_extend_from_slice(b"\r\n")?; }
+                if cookie_overflow_idx != usize::MAX { flush_stage!(); write_cookie_overflow(headers, buf, cookie_overflow_idx, o)?; }
+                stage_slice!(b"\r\n\r\n");
+            } else { stage_slice!(b"\r\n"); }
+            if spos > 0 { o.try_extend_from_slice(&stage[..spos])?; }
             let host_span = synth_host.or_else(|| host_pos.map(|(off, len)| Span { off: off as u32, len: len as u32 }));
             meta = H1BlockMeta { exact_total, emitted_count, content_length: cl_val, host_span, expect_100 };
             Ok(())

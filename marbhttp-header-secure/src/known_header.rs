@@ -76,9 +76,9 @@ compact_items! {
     #[inline(always)] const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
         let k = (len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24); (k.wrapping_mul(PHF_MUL) >> 24) as usize
     }
-    struct KnownTable { phf: [u16; 256], offsets: [u16; KnownHeader::COUNT], buf: [u8; KNOWN_PACKED_LEN + 8] }
+    struct KnownTable { phf: [u16; 256], offsets: [u16; KnownHeader::COUNT], buf: [u8; KNOWN_PACKED_LEN] }
     const KNOWN_TABLE: &KnownTable = &{
-        let (mut phf, mut offsets, mut buf, mut off, mut id) = ([PHF_EMPTY; 256], [0u16; KnownHeader::COUNT], [0u8; KNOWN_PACKED_LEN + 8], 0usize, 0usize);
+        let (mut phf, mut offsets, mut buf, mut off, mut id) = ([PHF_EMPTY; 256], [0u16; KnownHeader::COUNT], [0u8; KNOWN_PACKED_LEN], 0usize, 0usize);
         while id < KnownHeader::COUNT {
             let b = RAW_KNOWN_NAMES[id].as_bytes(); let len = b.len(); assert!(len >= 2 && len <= 32);
             let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]); assert!(phf[slot] == PHF_EMPTY); phf[slot] = (id as u16) | ((len as u16) << 8);
@@ -128,7 +128,7 @@ compact_items! {
         classify_known_header(name).is_some_and(is_protected_connection_target_known)
     }
     #[inline(always)] fn header_matches_target<'a>(h: &Header, buf: &'a [u8], target: &[u8]) -> Option<&'a [u8]> {
-        (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| n.eq_ignore_ascii_case(target))).then(|| h.value.get(buf)).flatten()
+        (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| eq_ascii_ci_fast(n, target))).then(|| h.value.get(buf)).flatten()
     }
     impl HeaderIndex {
         #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."] #[inline] pub const fn empty() -> Self { Self { multi_lo: 0, slots: [INDEX_EMPTY; KnownHeader::COUNT], multi_hi: 0 } }
@@ -149,7 +149,12 @@ compact_items! {
             if slot < INDEX_OVERFLOW { let h = headers.get(slot as usize)?; return h.value.get(buf).map(|_| h.value); } let target = header.as_bytes();
             headers.get(INDEX_OVERFLOW as usize..)?.iter().find_map(|h| header_matches_target(h, buf, target).map(|_| h.value))
         }
-        #[doc = "Returns the first value byte slice for `header` in O(1) (or scanning from slot 254 on overflow)."] #[inline] pub fn get<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &[Header]) -> Option<&'a [u8]> { self.get_span(header, buf, headers).and_then(|s| s.get(buf)) }
+        #[doc = "Returns the first value byte slice for `header` in O(1) (or scanning from slot 254 on overflow)."] #[inline] pub fn get<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &[Header]) -> Option<&'a [u8]> {
+            let slot = self.slots[header.index()]; if slot == INDEX_EMPTY { return None; }
+            if slot < INDEX_OVERFLOW { return headers.get(slot as usize)?.value.get(buf); }
+            let target = header.as_bytes();
+            headers.get(INDEX_OVERFLOW as usize..)?.iter().find_map(|h| header_matches_target(h, buf, target))
+        }
         #[doc = "Returns a zero-allocation iterator over all value byte slices matching `header`."] #[inline] pub fn get_all<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &'a [Header]) -> IndexedHeaderValuesIter<'a> {
             let (slot, target) = (self.slots[header.index()], header.as_bytes());
             let (pos, scan_rest, first_direct) = if slot == INDEX_EMPTY { (headers.len(), false, false) } else if slot < INDEX_OVERFLOW { (slot as usize, self.has_multiple(header), true) } else { ((INDEX_OVERFLOW as usize).min(headers.len()), true, false) };

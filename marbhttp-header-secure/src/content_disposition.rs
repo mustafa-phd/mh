@@ -110,14 +110,18 @@ compact_items! {
             i = skip_ows(raw, i); if i >= raw.len() { break; } ensure!(raw[i] == b';', DispositionError::InvalidParameter); i = skip_ows(raw, i + 1);
             let p0 = i; i = scan_tchar_end(raw, i); let pname = &raw[p0..i]; ensure!(!pname.is_empty(), DispositionError::InvalidParameter);
             i = skip_ows(raw, i); ensure!(i < raw.len() && raw[i] == b'=', DispositionError::InvalidParameter); i = skip_ows(raw, i + 1); ensure!(i < raw.len(), DispositionError::InvalidParameter);
-            let is_ext = pname.eq_ignore_ascii_case(b"filename*");
+            let (is_ext, is_fn, is_name) = match (pname.len(), pname[0] | 0x20) {
+                (9, b'f') if crate::eq_ascii_ci_fast(pname, b"filename*") => (true, false, false),
+                (8, b'f') if crate::eq_ascii_ci_fast(pname, b"filename") => (false, true, false),
+                (4, b'n') if crate::eq_ascii_ci_fast(pname, b"name") => (false, false, true),
+                _ => (false, false, false),
+            };
             if is_ext && raw[i] != b'"' {
                 bail_if!(raw[i] == b';', DispositionError::InvalidParameter);
                 ensure!(filename_ext.is_none(), DispositionError::DuplicateParameter);
                 filename_ext = Some(parse_ext_value_impl::<REJECT_TAB, true>(raw, &mut i)?);
                 continue;
             }
-            let (is_fn, is_name) = if is_ext { (false, false) } else { (pname.eq_ignore_ascii_case(b"filename"), pname.eq_ignore_ascii_case(b"name")) };
             let (val, quoted) = if raw[i] == b'"' {
                 let ctl = if REJECT_TAB && (is_fn || is_name) { is_encode_ctl } else { is_ctl_byte };
                 let (v, nx, _) = scan_quoted_checked(raw, i + 1, ctl, DispositionError::ControlChar, DispositionError::InvalidQuotedString)?;
@@ -144,7 +148,12 @@ compact_items! {
         #[doc = "Parses a `Content-Disposition` header value per RFC 6266 and RFC 8187."]
         pub fn parse(raw: &'a [u8]) -> Result<Self, DispositionError> {
             let (raw_kind, name, name_quoted, filename, filename_quoted, ext) = parse_disposition_inner::<false>(raw)?;
-            let kind = match raw_kind { t if t.eq_ignore_ascii_case(b"inline") => DispositionType::Inline, t if t.eq_ignore_ascii_case(b"attachment") => DispositionType::Attachment, t if t.eq_ignore_ascii_case(b"form-data") => DispositionType::FormData, t => DispositionType::Other(t) };
+            let kind = match (raw_kind.len(), raw_kind[0] | 0x20) {
+                (6, b'i') if crate::eq_ascii_ci_fast(raw_kind, b"inline") => DispositionType::Inline,
+                (10, b'a') if crate::eq_ascii_ci_fast(raw_kind, b"attachment") => DispositionType::Attachment,
+                (9, b'f') if crate::eq_ascii_ci_fast(raw_kind, b"form-data") => DispositionType::FormData,
+                _ => DispositionType::Other(raw_kind),
+            };
             Ok(Self { kind, name, name_quoted, filename, filename_quoted, filename_ext: ext.map(|(_, e)| e) }) }
         #[doc = "Writes the unescaped `name` parameter into `out`, returning `Ok(None)` if absent."]
         pub fn unescape_name<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<Option<usize>, DispositionError> { unescape_param(self.name, self.name_quoted, out) }

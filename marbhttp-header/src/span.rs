@@ -573,17 +573,17 @@ def_items! {
     macro_rules! define_msg_pipeline {
         (@short_fast , $b:ident, $o:ident) => {
             #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) {
-                let (prev, (r, _)) = ($o.count.min($o.headers.len()), crate::simd::parse_request_short_fast::<false, crate::simd::SpanOut>($b, slice_as_uninit_mut(&mut $o.headers)));
+                let (prev, (r, _)) = ($o.count.min($o.headers.len()), crate::simd::parse_request_short_fast::<false>($b, slice_as_uninit_mut(&mut $o.headers)));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 { let (cnt, mlen) = (((r >> 24) & 0xff) as usize, ((r >> 17) & 7) as u32); ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: mlen }, Span { off: mlen + 1, len: ((r >> 8) & 0xff) as u32 }, ((r >> 16) & 1) as u8, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok((r & 0xff) as usize); }
                 clear_tail_if(&mut $o.headers, prev, r as usize); }
         }; (@short_fast $len:ident, $b:ident, $o:ident) => {
             #[cfg(target_arch = "x86_64")] if (16..=76).contains(&$b.len()) {
-                let (prev, r) = ($o.count.min($o.headers.len()), crate::simd::parse_response_short_fast::<false, crate::simd::SpanOut>($b, slice_as_uninit_mut(&mut $o.headers)));
+                let (prev, r) = ($o.count.min($o.headers.len()), crate::simd::parse_response_short_fast::<false>($b, slice_as_uninit_mut(&mut $o.headers)));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 { let cnt = ((r >> 8) & 0xff) as usize; ($o.version, $o.code, $o.reason, $o.count) = (((r >> 26) & 1) as u8, ((r >> 16) & 0x3ff) as u16, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 }, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok((r & 0xff) as usize); }
                 clear_tail_if(&mut $o.headers, prev, r as usize); }
         }; (@short_fast_sec_core , $b:ident, $hs:expr, $g:ident, |$cnt:ident, $st:ident, $m:ident, $p:ident, $ver:ident| $on_ok:expr, |$w:ident| $on_fail:expr) => {
             #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() && $g.max_target >= 15 {
-                let hs_u = $hs; let (r, hp) = crate::simd::parse_request_short_fast::<true, crate::simd::SpanOut>($b, hs_u);
+                let hs_u = $hs; let (r, hp) = crate::simd::parse_request_short_fast::<true>($b, hs_u);
                 if (r & crate::simd::SHORT_OK_BIT) != 0 {
                     let (pos, plen, $ver, mlen, $cnt, hok, has_sec, host) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as u32, ((r >> 16) & 1) as u8, ((r >> 17) & 7) as u32, ((r >> 24) & 0xff) as usize, ((r >> 32) & 1) != 0, ((r >> 33) & 1) != 0, (hp != 0).then(|| Span { off: hp as u32, len: (hp >> 32) as u32 }));
                     if $cnt <= $g.max_headers && ($ver == 0 || hp != 0) && (hok || host.is_none_or(|hs_sp| host_valid_short_slow($b, hs_sp))) {
@@ -599,7 +599,7 @@ def_items! {
             }
         }; (@short_fast_sec_core $len:ident, $b:ident, $hs:expr, $g:ident, |$cnt:ident, $st:ident, $code:ident, $reason:ident, $ver:ident| $on_ok:expr, |$w:ident| $on_fail:expr) => {
             #[cfg(target_arch = "x86_64")] if (16..=76).contains(&$b.len()) && !$g.has_response_leniency() && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() {
-                let hs_u = $hs; let r = crate::simd::parse_response_short_fast::<true, crate::simd::SpanOut>($b, hs_u);
+                let hs_u = $hs; let r = crate::simd::parse_response_short_fast::<true>($b, hs_u);
                 if (r & crate::simd::SHORT_OK_BIT) != 0 {
                     let (pos, $cnt, $code, $ver, $reason, has_sec) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as usize, ((r >> 16) & 0x3ff) as u16, ((r >> 26) & 1) as u8, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 }, ((r >> 41) & 1) != 0);
                     if $cnt <= $g.max_headers {

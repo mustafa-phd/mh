@@ -11,7 +11,7 @@
 
 use crate::{
     arena::{find_empty_slot, IntrusiveLink, IntrusiveList, KeyTable, INTMAP_EMPTY},
-    classify_known_header, compact_items, ensure, impl_default, tchar_name_valid_no_us, value_control_free, Header, KnownHeader, ParseError, SecureError, Span,
+    classify_known_header, compact_items, ensure, eq_ascii_ci_fast, impl_default, tchar_name_valid_no_us, value_control_free, Header, KnownHeader, ParseError, SecureError, Span,
 };
 use alloc::{boxed::Box, vec, vec::Vec};
 compact_items! {
@@ -39,13 +39,14 @@ compact_items! {
     }
     const _: () = { assert!(KnownHeader::COUNT < KNOWN_NONE as usize); assert!(core::mem::size_of::<Slot>() == 28); };
     #[derive(Clone, Copy, Debug)] enum EntryLoc { Known(KnownHeader), Custom(usize) }
+    #[derive(Clone, Copy, Debug)] enum VacantLoc { Known(KnownHeader), Custom(u64, Option<usize>) }
     #[derive(Clone, Copy)] struct ExtendSnap { buf_len: usize, entries_len: usize, order: IntrusiveList<u32>, free_head: u32, len: usize, wire_bytes: usize, may_have_underscore: bool, contiguous: bool, sec_mask: u8, max_name_len: u32, max_val_len: u32 }
     #[cold] #[inline(never)] fn grow_custom(table: &mut KeyTable, chains: &mut Vec<(u32, u32)>) {
         let mut next_chains = vec![(SLOT_NONE, SLOT_NONE); (table.keys.len() * 2).max(16)];
         table.rehash_keys(|old_i, new_i| next_chains[new_i] = chains[old_i]); *chains = next_chains; }
     #[inline] fn insert_custom_key(table: &mut KeyTable, chains: &mut Vec<(u32, u32)>, name: &[u8], entries: &[Slot], buf: &[u8]) -> (usize, bool) {
         let h = hash_name_ci(name, table.ensure_seed());
-        let (slot, ex) = match table.probe_insert_by(h, |s| entries[chains[s].0 as usize].name.as_slice(buf).eq_ignore_ascii_case(name)) {
+        let (slot, ex) = match table.probe_insert_by(h, |s| eq_ascii_ci_fast(entries[chains[s].0 as usize].name.as_slice(buf), name)) {
             Some(found) => found, None => { grow_custom(table, chains); (find_empty_slot(&table.keys, table.seed, h), false) } };
         if !ex { (table.keys[slot], table.len) = (h, table.len + 1); } (slot, ex) }
     #[doc = "Mutable, alloc-backed HTTP header container with O(1) [`KnownHeader`] slot indexing and DoS-resistant custom-key hashing.\n\nPreserves original header name casing and insertion order while performing ASCII case-insensitive key matching. All mutations validate names (`tchar`) and values (`value_control_free`) before modifying the map.\n\n# `no_std` Seeding\n\nUnder `std`, custom-header hashing is seeded automatically from `std::collections::hash_map::RandomState`. In `no_std` builds without ASLR handling untrusted input, construct the map with [`HeaderMap::with_seed`] using a CSPRNG-derived seed to prevent hash-flooding DoS."]
@@ -61,7 +62,7 @@ compact_items! {
     #[doc = "Insertion-order iterator yielding all value byte slices from a [`HeaderMap`]."] #[derive(Clone, Debug)] pub struct HeaderMapAllValues<'a> { map: &'a HeaderMap, cur: u32, rem: usize }
     #[doc = "A view into a single entry in a [`HeaderMap`], which may be either occupied or vacant."] #[derive(Debug)] pub enum Entry<'a, K> { #[doc = "An occupied entry."] Occupied(OccupiedEntry<'a>), #[doc = "A vacant entry."] Vacant(VacantEntry<'a, K>) }
     #[doc = "A view into an occupied entry in a [`HeaderMap`]."] #[derive(Debug)] pub struct OccupiedEntry<'a> { map: &'a mut HeaderMap, loc: EntryLoc }
-    #[doc = "A view into a vacant entry in a [`HeaderMap`]."] #[derive(Debug)] pub struct VacantEntry<'a, K> { map: &'a mut HeaderMap, key: K }
+    #[doc = "A view into a vacant entry in a [`HeaderMap`]."] #[derive(Debug)] pub struct VacantEntry<'a, K> { map: &'a mut HeaderMap, key: K, loc: VacantLoc }
     type ValidatedHdr<'a> = (&'a [u8], &'a [u8], Option<KnownHeader>, bool);
     impl HeaderMap {
         #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap."] #[inline] pub const fn new() -> Self { Self { buf: Vec::new(), entries: Vec::new(), order: IntrusiveList::EMPTY, free_head: SLOT_NONE, len: 0, wire_bytes: 0, known: None, known_mask: [0; 2], custom_table: KeyTable::new(), custom_chains: Vec::new(), may_have_underscore: false, contiguous: true, sec_mask: 0, max_name_len: 0, max_val_len: 0 } }
@@ -169,6 +170,8 @@ compact_items! {
         #[inline(always)] pub(crate) const fn may_have_underscore(&self) -> bool { self.may_have_underscore }
         #[inline(always)] pub(crate) const fn wire_bytes(&self) -> usize { self.wire_bytes }
         #[inline(always)] pub(crate) const fn sec_mask(&self) -> u8 { self.sec_mask }
+        #[inline(always)] pub(crate) const fn known_mask(&self) -> [u64; 2] { self.known_mask }
+        #[inline(always)] pub(crate) const fn has_custom(&self) -> bool { self.custom_table.len != 0 }
         #[inline(always)] pub(crate) const fn max_name_len(&self) -> usize { self.max_name_len as usize }
         #[inline(always)] pub(crate) const fn max_val_len(&self) -> usize { self.max_val_len as usize }
         #[inline(always)] pub(crate) fn for_each_known_entry<'a>(&'a self, kh: KnownHeader, mut f: impl FnMut(&'a [u8], &'a [u8]) -> bool) -> bool {
@@ -182,7 +185,7 @@ compact_items! {
             (self.order, self.free_head, self.len, self.wire_bytes, self.may_have_underscore, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) = (IntrusiveList::EMPTY, SLOT_NONE, 0, 0, false, true, 0, 0, 0); self.entries.clear(); self.buf.clear(); }
         #[inline(always)] fn find_custom_slot(&self, name: &[u8]) -> Option<usize> {
             if self.custom_table.len == 0 { return None; }
-            self.custom_table.find_by(hash_name_ci(name, self.custom_table.seed), |slot| self.entries[self.custom_chains[slot].0 as usize].name.as_slice(&self.buf).eq_ignore_ascii_case(name)) }
+            self.custom_table.find_by(hash_name_ci(name, self.custom_table.seed), |slot| eq_ascii_ci_fast(self.entries[self.custom_chains[slot].0 as usize].name.as_slice(&self.buf), name)) }
         #[inline(always)] fn head_for<K: HeaderKey>(&self, key: K) -> u32 { if let Some(kh) = key.known() { self.known_head(kh.index()) } else { self.find_custom_slot(key.as_bytes()).map_or(SLOT_NONE, |s| self.custom_chains[s].0) } }
         #[doc = "Returns `true` if at least one entry exists for `key` (ASCII case-insensitive)."] #[inline] pub fn contains_key<K: HeaderKey>(&self, key: K) -> bool { self.head_for(key) != SLOT_NONE }
         #[doc = "Returns the first value associated with `key` in insertion order, if present."] #[inline] pub fn get<K: HeaderKey>(&self, key: K) -> Option<&[u8]> { let head = self.head_for(key); (head != SLOT_NONE).then(|| self.entries[head as usize].value.as_slice(&self.buf)) }
@@ -191,9 +194,22 @@ compact_items! {
         #[doc = "Returns an iterator over distinct header names in first-insertion order."] #[inline] pub fn keys(&self) -> HeaderMapKeys<'_> { HeaderMapKeys { map: self, cur: self.order.head().unwrap_or(ORDER_NONE) } }
         #[doc = "Returns an iterator over all header values in insertion order."] #[inline] pub fn values(&self) -> HeaderMapAllValues<'_> { HeaderMapAllValues { map: self, cur: self.order.head().unwrap_or(ORDER_NONE), rem: self.len } }
         #[doc = "Gets the given key's corresponding entry in the map for in-place manipulation."] #[inline] pub fn entry<K: HeaderKey>(&mut self, key: K) -> Entry<'_, K> {
-            if let Some(kh) = key.known() { if self.known_head(kh.index()) != SLOT_NONE { return Entry::Occupied(OccupiedEntry { map: self, loc: EntryLoc::Known(kh) }); } }
-            else if let Some(slot) = self.find_custom_slot(key.as_bytes()) { return Entry::Occupied(OccupiedEntry { map: self, loc: EntryLoc::Custom(slot) }); }
-            Entry::Vacant(VacantEntry { map: self, key }) }
+            if let Some(kh) = key.known() {
+                if self.known_head(kh.index()) != SLOT_NONE { return Entry::Occupied(OccupiedEntry { map: self, loc: EntryLoc::Known(kh) }); }
+                return Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Known(kh) });
+            }
+            let name = key.as_bytes();
+            if self.custom_table.len == 0 {
+                let h = if self.custom_table.seed != 0 { hash_name_ci(name, self.custom_table.seed) } else { 0 };
+                let slot = (!self.custom_table.keys.is_empty()).then(|| find_empty_slot(&self.custom_table.keys, self.custom_table.seed, h));
+                return Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Custom(h, slot) });
+            }
+            let h = hash_name_ci(name, self.custom_table.seed);
+            match self.custom_table.probe_insert_by(h, |s| eq_ascii_ci_fast(self.entries[self.custom_chains[s].0 as usize].name.as_slice(&self.buf), name)) {
+                Some((slot, true)) => Entry::Occupied(OccupiedEntry { map: self, loc: EntryLoc::Custom(slot) }),
+                Some((slot, false)) => Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Custom(h, Some(slot)) }),
+                None => Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Custom(h, None) }),
+            } }
         #[inline] fn unlink_chain(&mut self, mut cur: u32) {
             self.contiguous = false;
             while cur != SLOT_NONE {
@@ -334,8 +350,33 @@ compact_items! {
         #[doc = "Removes all values associated with this entry from the map."] #[inline] pub fn remove(self) -> bool { self.map.remove_loc(self.loc) } }
     impl<'a, K: HeaderKey> VacantEntry<'a, K> {
         #[doc = "Returns a reference to the key that would be inserted."] #[inline] pub const fn key(&self) -> &K { &self.key }
-        #[inline] fn insert_and_get(self, value: &[u8]) -> Result<&'a [u8], SecureError> { let (_, idx) = self.map.mutate(self.key, value, false)?; Ok(self.map.entries[idx as usize].value.as_slice(&self.map.buf)) }
-        #[doc = "Inserts `(key, value)` into the map, validating both name and value."] #[inline] pub fn insert(self, value: impl AsRef<[u8]>) -> Result<(), SecureError> { self.map.mutate(self.key, value.as_ref(), false)?; Ok(()) } }
+        #[inline] fn insert_inner(self, value: &[u8]) -> Result<(&'a HeaderMap, u32), SecureError> {
+            let (raw_name, mut has_us) = (self.key.as_bytes(), false);
+            if matches!(self.loc, VacantLoc::Custom(..)) { ensure!(!raw_name.is_empty(), SecureError::MalformedHeaderName); has_us = tchar_name_valid_no_us(raw_name)?; }
+            ensure!(value_control_free(value), SecureError::MalformedHeaderValue);
+            let mut compacted = false;
+            if self.map.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_none_or(|n| n > u32::MAX as usize) { self.map.compact(); compacted = true; }
+            ensure!(self.map.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge);
+            ensure!(self.map.free_head != SLOT_NONE || self.map.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
+            self.map.may_have_underscore |= has_us;
+            let (loc, known_id) = match self.loc {
+                VacantLoc::Known(kh) => { let ki = kh.index(); let mut sm = self.map.sec_mask; let (l, _) = self.map.register_known(ki, &mut sm); self.map.sec_mask = sm; (l, ki as u8) }
+                VacantLoc::Custom(h, Some(slot)) if !compacted => { (self.map.custom_table.keys[slot], self.map.custom_table.len) = (h, self.map.custom_table.len + 1); (EntryLoc::Custom(slot), KNOWN_NONE) }
+                VacantLoc::Custom(h, _) => {
+                    let h = if self.map.custom_table.seed != 0 && h != 0 { h } else { hash_name_ci(raw_name, self.map.custom_table.ensure_seed()) };
+                    let slot = if !compacted && !self.map.custom_table.keys.is_empty() && (self.map.custom_table.len + 1) * 4 <= self.map.custom_table.keys.len() * 3 {
+                        find_empty_slot(&self.map.custom_table.keys, self.map.custom_table.seed, h)
+                    } else { grow_custom(&mut self.map.custom_table, &mut self.map.custom_chains); find_empty_slot(&self.map.custom_table.keys, self.map.custom_table.seed, h) };
+                    (self.map.custom_table.keys[slot], self.map.custom_table.len) = (h, self.map.custom_table.len + 1);
+                    (EntryLoc::Custom(slot), KNOWN_NONE)
+                }
+            };
+            let idx = self.map.alloc_entry(raw_name, value, true, known_id);
+            *self.map.chain_mut(loc) = (idx, idx);
+            Ok((&*self.map, idx))
+        }
+        #[inline] fn insert_and_get(self, value: &[u8]) -> Result<&'a [u8], SecureError> { let (map, idx) = self.insert_inner(value)?; Ok(map.entries[idx as usize].value.as_slice(&map.buf)) }
+        #[doc = "Inserts `(key, value)` into the map, validating both name and value."] #[inline] pub fn insert(self, value: impl AsRef<[u8]>) -> Result<(), SecureError> { self.insert_inner(value.as_ref())?; Ok(()) } }
     macro_rules! impl_order_iter { ($ty:ident, $item:ty, |$e:ident, $buf:ident| $proj:expr) => {
         impl<'a> Iterator for $ty<'a> { type Item = $item; #[inline] fn next(&mut self) -> Option<Self::Item> { if self.cur == ORDER_NONE { return None; } let ($e, $buf) = (self.map.entries[self.cur as usize], &self.map.buf); (self.cur, self.rem) = ($e.order.next, self.rem - 1); Some($proj) } #[inline(always)] fn size_hint(&self) -> (usize, Option<usize>) { (self.rem, Some(self.rem)) } }
         impl ExactSizeIterator for $ty<'_> { #[inline(always)] fn len(&self) -> usize { self.rem } } impl core::iter::FusedIterator for $ty<'_> {}
