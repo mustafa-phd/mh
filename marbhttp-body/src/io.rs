@@ -95,15 +95,36 @@ compact_items! {
             }
         }
         fn fill_window(&mut self) -> io::Result<bool> {
-            if self.decoder.is_done() { return Ok(false); } loop {
+            if self.decoder.is_done() { return Ok(false); }
+            if self.decoder.is_chunked_kind() {
+                loop {
+                    let (base_ptr, slice) = self.buf.base_and_slice();
+                    if !slice.is_empty() {
+                        let trailers = &mut self.trailers;
+                        match self.decoder.step_chunked_with_trailers(slice, |t| trailers.push((t.name.to_vec(), t.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
+                            Step::Data { data, consumed } => { let off = data.as_ptr() as usize - base_ptr; (self.data_pos, self.data_end) = (off, off + data.len()); self.advance(consumed); return Ok(true); }
+                            Step::End { consumed, .. } => { self.advance(consumed); return Ok(false); }
+                            Step::Incomplete { consumed } => { self.advance(consumed); if self.buffered().is_empty() { continue; } }
+                        }
+                    }
+                    if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(false); }
+                }
+            }
+            self.fill_window_non_chunked()
+        }
+        #[inline(never)] fn fill_window_non_chunked(&mut self) -> io::Result<bool> {
+            loop {
                 let (base_ptr, slice) = self.buf.base_and_slice();
                 if !slice.is_empty() {
-                    let trailers = &mut self.trailers;
-                    match self.decoder.step_with_trailers(slice, |t| trailers.push((t.name.to_vec(), t.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
+                    match self.decoder.step_non_chunked(slice).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
                         Step::Data { data, consumed } => { let off = data.as_ptr() as usize - base_ptr; (self.data_pos, self.data_end) = (off, off + data.len()); self.advance(consumed); return Ok(true); }
-                        Step::End { consumed, .. } => { self.advance(consumed); return Ok(false); } Step::Incomplete { consumed } => { self.advance(consumed); if self.buffered().is_empty() { continue; } } }
+                        Step::End { consumed, .. } => { self.advance(consumed); return Ok(false); }
+                        Step::Incomplete { consumed } => { self.advance(consumed); if self.buffered().is_empty() { continue; } }
+                    }
                 }
-                if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(false); } } }
+                if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(false); }
+            }
+        }
         #[doc = "Drains unread body bytes within `max_wire_bytes` for HTTP/1.1 keep-alive reuse, returning `Ok(true)` if the body finished cleanly (preserving pipelined bytes in [`Self::buffered`]) or `Ok(false)` on close-delimited, errored, or over-budget bodies."]
         pub fn drain(&mut self, max_wire_bytes: usize) -> io::Result<bool> {
             self.clear_window(); if self.decoder.is_done() { return Ok(true); } else if self.decoder.is_errored() || self.decoder.needs_eof() { return Ok(false); }

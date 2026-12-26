@@ -1198,4 +1198,194 @@ mod chunked_trailer_and_hash_guards {
         assert_hash_eq(Trailer { name: b"X-A", value: b"1" });
         assert_hash_eq(InPlaceDecoded { decoded_len: 0, trailers_start: 0, trailers_end: 0, consumed: 5 });
     }
+
+    #[test]
+    fn body_decoder_fixed_eof_drain_and_long_hdr_guard_regressions() {
+        use marbhttp_body::{decode_chunked_with, BodyDecoder, BodyEncoder, ChunkedDecoder, ChunkedEncoder, Framing, SliceSink};
+
+        let cfg = BodyConfig::new();
+        // Solution 1: BodyDecoder::step empty-buffer PS::Fixed EOF without cold path
+        let mut cl = BodyDecoder::new(Framing::ContentLength(5), cfg).unwrap();
+        assert_eq!(cl.step(b""), Ok(Step::Incomplete { consumed: 0 }));
+        assert_eq!(cl.step(b"hello"), Ok(Step::Data { data: b"hello", consumed: 5 }));
+        assert_eq!(cl.step(b""), Ok(Step::End { trailers: b"", consumed: 0 }));
+        assert!(cl.is_done());
+
+        let mut close = BodyDecoder::new(Framing::CloseDelimited, cfg).unwrap();
+        assert_eq!(close.step(b"hello"), Ok(Step::Data { data: b"hello", consumed: 5 }));
+        assert_eq!(close.step(b""), Ok(Step::Incomplete { consumed: 0 }));
+        assert!(!close.is_done());
+        close.finish_eof().unwrap();
+        assert_eq!(close.step(b""), Ok(Step::End { trailers: b"", consumed: 0 }));
+
+        // CloseDelimited with max_body == 0 returns Incomplete on empty buffer
+        let mut close0 = BodyDecoder::new(Framing::CloseDelimited, cfg.with_max_body(0)).unwrap();
+        assert_eq!(close0.step(b""), Ok(Step::Incomplete { consumed: 0 }));
+        assert_eq!(close0.step(b"x"), Err(BodyError::BodyTooLarge));
+
+        // BodyDecoder::drain direct chunked loop
+        let mut wire = Vec::new();
+        for _ in 0..8 {
+            wire.extend_from_slice(b"4\r\nabcd\r\n");
+        }
+        wire.extend_from_slice(b"0\r\nX-Check: ok\r\n\r\n");
+        let mut bd = BodyDecoder::new(Framing::Chunked, cfg).unwrap();
+        assert_eq!(bd.drain(&wire, wire.len()), Ok(DrainStep::Done { consumed: wire.len() }));
+        assert!(bd.is_done());
+
+        // Solution 2: <8B chunks, 0\r\n\r\n, 00000\r\n\r\n, 00001\r\nA\r\n, 5+ hex digits (>=64 KiB) with/without ext, 1..7B splits
+        for (input, expected) in [
+            (b"0\r\n\r\n".as_slice(), b"".as_slice()),
+            (b"00000\r\n\r\n".as_slice(), b"".as_slice()),
+            (b"00001\r\nA\r\n0\r\n\r\n".as_slice(), b"A".as_slice()),
+            (b"1\r\nx\r\n0\r\nX-T: 1\r\n\r\n".as_slice(), b"x".as_slice()),
+        ] {
+            let mut got = Vec::new();
+            assert_eq!(decode_chunked_with(input, &cfg, |d| got.extend_from_slice(d)), Ok(input.len()));
+            assert_eq!(got.as_slice(), expected);
+            for split in 1..=7 {
+                let mut dec = ChunkedDecoder::new(cfg);
+                let (mut cur, mut out) = (0usize, Vec::new());
+                while cur < input.len() {
+                    let end = (cur + split).min(input.len());
+                    match dec.step(&input[cur..end]).unwrap() {
+                        Step::Data { data, consumed } => {
+                            out.extend_from_slice(data);
+                            cur += consumed;
+                        }
+                        Step::End { consumed, .. } => {
+                            cur += consumed;
+                            break;
+                        }
+                        Step::Incomplete { consumed } => {
+                            if consumed == 0 {
+                                break;
+                            }
+                            cur += consumed;
+                        }
+                    }
+                }
+                if !dec.is_done() {
+                    while !dec.is_done() {
+                        match dec.step(&input[cur..]).unwrap() {
+                            Step::Data { data, consumed } => {
+                                out.extend_from_slice(data);
+                                cur += consumed;
+                            }
+                            Step::End { consumed, .. } => {
+                                cur += consumed;
+                                break;
+                            }
+                            Step::Incomplete { consumed } => cur += consumed,
+                        }
+                    }
+                }
+                assert_eq!((cur, out.as_slice()), (input.len(), expected));
+            }
+        }
+        // 5-digit hex chunk (>= 64 KiB) with and without simple extension
+        for hdr in [b"10000\r\n".as_slice(), b"10000;k=v\r\n".as_slice()] {
+            let payload = vec![b'z'; 0x10000];
+            let mut w = Vec::with_capacity(hdr.len() + payload.len() + 7);
+            w.extend_from_slice(hdr);
+            w.extend_from_slice(&payload);
+            w.extend_from_slice(b"\r\n0\r\n\r\n");
+            let mut out = Vec::new();
+            assert_eq!(decode_chunked_with(&w, &cfg, |d| out.extend_from_slice(d)), Ok(w.len()));
+            assert_eq!(out.len(), 0x10000);
+            let mut dec = ChunkedDecoder::new(cfg);
+            let mut pos = 0;
+            let mut pull_len = 0;
+            loop {
+                match dec.step(&w[pos..]).unwrap() {
+                    Step::Data { data, consumed } => {
+                        pull_len += data.len();
+                        pos += consumed;
+                    }
+                    Step::End { consumed, .. } => {
+                        pos += consumed;
+                        break;
+                    }
+                    Step::Incomplete { consumed } => pos += consumed,
+                }
+            }
+            assert_eq!((pos, pull_len), (w.len(), 0x10000));
+        }
+
+        // Solution 3: 16..31B short trailer lines with 15..29B names (CHECK_CTL=false)
+        for name_len in 15..=29 {
+            let name = vec![b'A'; name_len];
+            let line = [name.as_slice(), b":1\r\n"].concat();
+            if line.len() <= 31 {
+                let w = [b"0\r\n".as_slice(), &line, b"\r\n"].concat();
+                let dec = decode_chunked_with_trailers(&w, &cfg, |_| {}).unwrap();
+                let trls: Vec<_> = TrailerIter::new(dec.trailers, cfg).collect::<Result<_, _>>().unwrap();
+                assert_eq!(trls, vec![Trailer { name: name.as_slice(), value: b"1" }]);
+            }
+        }
+        // Colon on subsequent line after EOL must still be rejected as malformed
+        assert_eq!(decode_chunked_with_trailers(b"0\r\nX-VeryLongNameNoC\r\nA: b\r\n\r\n", &cfg, |_| {}), Err(BodyError::MalformedTrailer));
+
+        // Solution 6: policy_ref / policy_mut on ChunkedEncoder and BodyEncoder + reset preserves policy
+        let mut ce = ChunkedEncoder::new();
+        let _: &() = ce.policy_ref();
+        let _: &mut () = ce.policy_mut();
+        let mut be = BodyEncoder::new(Framing::ContentLength(3));
+        let _: &() = be.policy_ref();
+        let _: &mut () = be.policy_mut();
+        let mut out = [0u8; 16];
+        assert_eq!(be.write(b"abc", &mut SliceSink::new(&mut out)), Ok(3));
+        assert_eq!(be.finish(&mut SliceSink::new(&mut out)), Ok(0));
+        be.reset(Framing::Chunked);
+        assert!(!be.is_finished() && be.framing() == Framing::Chunked);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn body_decoder_collect_bounded_all_framings() {
+        use marbhttp_body::{BodyDecoder, Framing};
+        let cfg = BodyConfig::new();
+
+        let mut nb = BodyDecoder::new(Framing::NoBody, cfg).unwrap();
+        let (c, n) = nb.collect_bounded(b"extra").unwrap();
+        assert_eq!((c.body.as_slice(), c.trailers.len(), n), (b"".as_slice(), 0, 0));
+
+        let mut cl = BodyDecoder::new(Framing::ContentLength(5), cfg).unwrap();
+        assert_eq!(cl.collect_bounded(b"hi"), Err(BodyError::Incomplete));
+        let mut cl2 = BodyDecoder::new(Framing::ContentLength(5), cfg).unwrap();
+        let (c, n) = cl2.collect_bounded(b"helloXYZ").unwrap();
+        assert_eq!((c.body.as_slice(), n), (b"hello".as_slice(), 5));
+
+        let mut close = BodyDecoder::new(Framing::CloseDelimited, cfg).unwrap();
+        let (c, n) = close.collect_bounded(b"world").unwrap();
+        assert_eq!((c.body.as_slice(), n, close.is_done()), (b"world".as_slice(), 5, true));
+
+        let mut ch = BodyDecoder::new(Framing::Chunked, cfg).unwrap();
+        let w = b"2\r\nhi\r\n0\r\nContent-Signature: ok\r\n\r\n";
+        let (c, n) = ch.collect_bounded(w).unwrap();
+        assert_eq!((c.body.as_slice(), c.trailers.as_slice(), n), (b"hi".as_slice(), [(b"Content-Signature".to_vec(), b"ok".to_vec())].as_slice(), w.len()));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn body_reader_fill_window_chunked_and_non_chunked() {
+        use marbhttp_body::{BodyDecoder, BodyReader, Framing};
+        use std::io::{BufRead, Cursor, Read};
+        let cfg = BodyConfig::new();
+
+        let w = b"5\r\nhello\r\n0\r\nX-Checksum-SHA256: ok\r\n\r\nNEXT";
+        let mut r = BodyReader::<_, _, 16>::new(Cursor::new(w.as_slice()), BodyDecoder::new(Framing::Chunked, cfg).unwrap());
+        let mut body = Vec::new();
+        r.read_to_end(&mut body).unwrap();
+        assert_eq!((body.as_slice(), r.trailers(), r.buffered()), (b"hello".as_slice(), [(b"X-Checksum-SHA256".to_vec(), b"ok".to_vec())].as_slice(), b"NEXT".as_slice()));
+
+        let mut r_cl = BodyReader::<_, _, 8>::new(Cursor::new(b"abcdefNEXT".as_slice()), BodyDecoder::new(Framing::ContentLength(6), cfg).unwrap());
+        let mut cl_body = Vec::new();
+        while !r_cl.fill_buf().unwrap().is_empty() {
+            let chunk = r_cl.fill_buf().unwrap().to_vec();
+            cl_body.extend_from_slice(&chunk);
+            r_cl.consume(chunk.len());
+        }
+        assert_eq!((cl_body.as_slice(), r_cl.buffered()), (b"abcdef".as_slice(), b"NE".as_slice()));
+    }
 }
