@@ -52,17 +52,11 @@ def_items! {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize); ensure!(hs <= he && he <= buf.len(), Error::Invalid);
         if hs == he { return Ok((HeaderIndex::empty(), &[])); }
         let term = if he + 1 < buf.len() && buf[he] == b'\r' && buf[he + 1] == b'\n' { 2 } else if he < buf.len() && buf[he] == b'\n' { 1 } else { 0 };
-        if term != 0 {
-            if let Some(res) = crate::simd::index_headers_simd(buf, hs, he + term, out) {
-                let (idx, cnt) = res?;
-                return Ok((idx, &out[..cnt]));
-            }
-            let (mut idx, end) = (HeaderIndex::empty(), he + term);
-            let (consumed, cnt) = crate::simd::dispatch_parse_headers(&buf[hs..end], crate::simd::slice_as_uninit_mut(out)).map_err(|e| if e == Error::TooManyHeaders { e } else { Error::Invalid })?;
-            ensure!(consumed == end - hs, Error::Invalid);
-            for (slot, h) in out[..cnt].iter_mut().enumerate() { h.name.off += hs as u32; h.value.off += hs as u32; if let Some(kh) = classify_known_header(h.name.as_slice(buf)) { idx.record_slot(kh, slot); } }
+        if term != 0 && let Some(res) = crate::simd::index_headers_simd(buf, hs, he + term, out) {
+            let (idx, cnt) = res?;
             return Ok((idx, &out[..cnt]));
-        } index_headers_swar(&buf[..he], hs, out) }
+        }
+        index_headers_swar(&buf[..he], hs, out) }
     impl LazyHead {
         crate::impl_req_target_methods!();
         #[doc = "Builds a stack-allocated [`HeaderIndex`] over this lazy head's header block."] #[inline] pub fn header_index(&self, buf: &[u8]) -> HeaderIndex { build_header_index(buf, self) }
