@@ -1000,4 +1000,60 @@ mod multipart_relocated_and_api_coverage {
         assert!(io_err.source().is_some());
         assert!(io_err.to_string().contains("pipe broken"));
     }
+
+    #[test]
+    fn start_form_part_utf8_run_batched_long_overflow_quotes_ctl_and_rollback() {
+        let mut out = [0u8; 2048];
+        let mut enc = MultipartEncoder::new(b"utf8-batch-bnd").unwrap();
+
+        // 1. UTF-8 prefix + long ASCII tail (exercises batched is_safe_q and is_attr_char runs)
+        let tail = "a".repeat(64);
+        let long_tail_name = format!("é_{tail}.txt");
+        let mut sink = SliceSink::new(&mut out);
+        enc.start_form_part_utf8(b"f1", Some(&long_tail_name), Some(b"text/plain"), [], &mut sink).unwrap();
+        let wire1 = core::str::from_utf8(sink.as_slice()).unwrap();
+        assert!(wire1.contains(&format!("filename=\"___{tail}.txt\"; filename*=UTF-8''%C3%A9_{tail}.txt")));
+        let cd_line1 = wire1.lines().find(|l| l.starts_with("Content-Disposition: ")).unwrap();
+        let cd1 = parse_content_disposition(&cd_line1.as_bytes()[21..]).unwrap();
+        let mut dec_buf = [0u8; 512];
+        assert_eq!(cd1.resolved_filename(&mut dec_buf).unwrap(), Some(long_tail_name.as_str()));
+
+        // 2. >192-byte percent-encoded UTF-8 filename with quotes, backslashes, spaces, and ASCII tail
+        let big_utf8 = format!("{}\"q\"\\s {}", "🚀".repeat(25), "z".repeat(64));
+        let mut out2 = [0u8; 2048];
+        let mut sink2 = SliceSink::new(&mut out2);
+        let mut enc2 = MultipartEncoder::new(b"utf8-batch-bnd").unwrap();
+        enc2.start_form_part_utf8(b"f2", Some(&big_utf8), None, [], &mut sink2).unwrap();
+        let wire2 = core::str::from_utf8(sink2.as_slice()).unwrap();
+        let cd_line2 = wire2.lines().find(|l| l.starts_with("Content-Disposition: ")).unwrap();
+        let cd2 = parse_content_disposition(&cd_line2.as_bytes()[21..]).unwrap();
+        assert!(cd2.filename_ext.unwrap().len() > 300);
+        let expected_fallback = format!("{}_q__s {}", "_".repeat(100), "z".repeat(64));
+        assert_eq!(cd2.filename, Some(expected_fallback.as_bytes()));
+        assert_eq!(cd2.resolved_filename(&mut dec_buf).unwrap(), Some(big_utf8.as_str()));
+
+        // 3. Control-byte rejection after ASCII/UTF-8 runs rolls back sink and counters atomically
+        let mut out3 = [0u8; 512];
+        let mut sink3 = SliceSink::new(&mut out3);
+        let mut enc3 = MultipartEncoder::new(b"bnd").unwrap();
+        for bad in [format!("é_{}\x00.txt", "a".repeat(40)), format!("é_{}\t.txt", "a".repeat(40)), format!("é_{}\r\n.txt", "a".repeat(40)), format!("é_{}\x7f.txt", "a".repeat(40))] {
+            assert_eq!(enc3.start_form_part_utf8(b"f", Some(&bad), None, [], &mut sink3), Err(MultipartError::InvalidField));
+            assert_eq!((sink3.as_slice().len(), enc3.wire_written()), (0, 0));
+        }
+
+        // 4. SinkOverflow during fallback or filename* streaming rolls back sink atomically
+        for cap in [64usize, 120, 200] {
+            let mut small = vec![0u8; cap];
+            let mut ss = SliceSink::new(&mut small);
+            use marbhttp_body::ByteSink as _;
+            ss.try_extend_from_slice(b"PRE:").unwrap();
+            let mut enc4 = MultipartEncoder::new(b"bnd").unwrap();
+            assert_eq!(enc4.start_form_part_utf8(b"f", Some(&big_utf8), None, [], &mut ss), Err(MultipartError::SinkOverflow));
+            assert_eq!((ss.as_slice(), enc4.wire_written()), (b"PRE:".as_slice(), 0));
+        }
+
+        // 5. parse_content_disposition accepts OWS tabs & tabs inside unknown quoted params while rejecting strict tabs
+        let ok_cd = parse_content_disposition(b"form-data;\t name\t=\t\"field\"\t;\tother=\"ok\tval\";\tfilename*=UTF-8''a%20b.txt\t").unwrap();
+        assert_eq!((ok_cd.name, ok_cd.filename_ext), (Some(b"field".as_slice()), Some(b"UTF-8''a%20b.txt".as_slice())));
+    }
 }

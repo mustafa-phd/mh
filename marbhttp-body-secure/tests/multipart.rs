@@ -381,5 +381,24 @@ mod secure_multipart_guards {
             let mut sink = SliceSink::new(&mut buf);
             assert_eq!(enc2.start_form_part_utf8(b"f", Some(bad), None, [], &mut sink), Err(MultipartError::InvalidField));
         }
+
+        // Long >192B percent-encoded UTF-8 filename + SinkOverflow rollback via SecureMultipartEncoder
+        let long_utf8 = format!("{}\"q\"\\{}", "€".repeat(30), "x".repeat(48));
+        let mut big_buf = [0u8; 2048];
+        let mut big_sink = SliceSink::new(&mut big_buf);
+        let mut enc_utf8 = SecureMultipartEncoder::new(b"sec-u8", SecureMultipartConfig::new()).unwrap();
+        enc_utf8.start_form_part_utf8(b"doc", Some(&long_utf8), Some(b"text/plain"), [], &mut big_sink).unwrap();
+        enc_utf8.write_body(b"ok", &mut big_sink).unwrap();
+        enc_utf8.finish(&mut big_sink).unwrap();
+        let mut dec_u8 = SecureMultipartDecoder::new(b"sec-u8", SecureMultipartConfig::new()).unwrap();
+        let parts_u8 = drive_secure_dec(&mut dec_u8, big_sink.as_slice(), usize::MAX).unwrap();
+        let cd_u8 = parts_u8[0].0.iter().find(|(n, _)| n.eq_ignore_ascii_case(b"Content-Disposition")).unwrap().1.as_slice();
+        assert_eq!(parse_content_disposition(cd_u8).unwrap().resolved_filename(&mut [0u8; 256]).unwrap(), Some(long_utf8.as_str()));
+
+        let mut tiny_buf = [0u8; 96];
+        let mut tiny_sink = SliceSink::new(&mut tiny_buf);
+        let mut enc_ovf = SecureMultipartEncoder::new(b"sec-u8", SecureMultipartConfig::new()).unwrap();
+        assert_eq!(enc_ovf.start_form_part_utf8(b"doc", Some(&long_utf8), None, [], &mut tiny_sink), Err(MultipartError::SinkOverflow));
+        assert_eq!((tiny_sink.as_slice().len(), enc_ovf.wire_written()), (0, 0));
     }
 }
