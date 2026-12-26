@@ -164,6 +164,86 @@ mod content_negotiation {
             let langs: Vec<&[u8]> = (0..40).map(|i| if i == 38 { b"en-US".as_slice() } else { b"fr".as_slice() }).collect();
             assert_eq!(al.negotiate(&langs), Some(b"en-US".as_slice()));
         }
+
+        #[test] fn media_negotiation_exact_and_out_of_order_params_and_dominance_pruning() {
+            assert_eq!((core::mem::size_of::<Accept<'_>>(), core::mem::size_of::<AcceptLanguage<'_>>()), (16, 16));
+
+            let acc = parse_accept(b"application/json; v=2; charset=utf-8; q=0.9, text/html; profile=\"a,b;c\"; q=0.8; ext=1, */*;q=0.1").unwrap();
+            let ranges: Vec<_> = acc.iter().collect();
+            assert_eq!(ranges[0].params().collect::<Vec<_>>(), vec![(b"v".as_slice(), b"2".as_slice()), (b"charset".as_slice(), b"utf-8".as_slice())]);
+            assert_eq!(ranges[1].params().collect::<Vec<_>>(), vec![(b"profile".as_slice(), b"a,b;c".as_slice())]);
+            assert_eq!(acc.quality(b"application/json; v=2; charset=utf-8"), 900);
+            assert_eq!(acc.quality(b"application/json; charset=utf-8; v=2"), 900);
+            assert_eq!(acc.quality(b"application/json; CHARSET=utf-8; V=2; extra=1"), 900);
+            assert_eq!(acc.quality(b"application/json; v=2; charset=UTF-8"), 100);
+            assert_eq!(acc.quality(b"application/json; v=2"), 100);
+            assert_eq!(acc.negotiate(&[b"application/json; v=2", b"application/json; charset=utf-8; v=2"]), Some(b"application/json; charset=utf-8; v=2".as_slice()));
+            assert_eq!(acc.negotiate(&[b"text/plain", b"text/html; profile=\"a,b;c\""]), Some(b"text/html; profile=\"a,b;c\"".as_slice()));
+
+            for &(hdr, cand, exp_q) in &[
+                (b"text/html;q=0, text/html;q=0.9".as_slice(), b"text/html".as_slice(), 0u16),
+                (b"text/html;q=0.9, text/html;q=0", b"text/html", 0),
+                (b"text/html;q=0, text/html;v=1;q=0.9", b"text/html;v=1", 900),
+                (b"text/html;v=1;q=0.9, text/html;q=0", b"text/html;v=1", 900),
+                (b"text/html;q=0.3, text/html;q=0.8, text/html;q=0.5", b"text/html", 800),
+                (b"*/*;q=0, text/*;q=0.4, text/html;q=0.7", b"text/html", 700),
+                (b"text/html;q=0.7, text/*;q=0, */*;q=0", b"text/html", 700),
+            ] {
+                let a = parse_accept(hdr).unwrap();
+                assert_eq!(a.quality(cand), exp_q, "hdr={:?}", core::str::from_utf8(hdr));
+                assert_eq!(a.negotiate(&[cand]), (exp_q > 0).then_some(cand));
+            }
+
+            for &(hdr, tag, exp_q) in &[
+                (b"en-US;q=0, en-US;q=0.9".as_slice(), b"en-US".as_slice(), 0u16),
+                (b"en-US;q=0.9, en-US;q=0", b"en-US", 0),
+                (b"en;q=0, en-US;q=0.8", b"en-US", 800),
+                (b"en-US;q=0.8, en;q=0", b"en-US", 800),
+                (b"*;q=0, en;q=0.5", b"en-GB", 500),
+                (b"en;q=0.4, en;q=0.9, en;q=0.6", b"en-GB", 900),
+            ] {
+                let l = parse_accept_language(hdr).unwrap();
+                assert_eq!(l.quality(tag), exp_q, "hdr={:?}", core::str::from_utf8(hdr));
+                assert_eq!(l.negotiate(&[tag]), (exp_q > 0).then_some(tag));
+            }
+        }
+
+        #[test] fn media_negotiation_chunked_over_32_offered_and_over_64_ranges_with_invalids() {
+            let mut acc_hdr = Vec::new();
+            for i in 0..70u8 {
+                if i > 0 { acc_hdr.extend_from_slice(b", "); }
+                let q = if i == 67 { "0.95" } else { "0.2" };
+                acc_hdr.extend_from_slice(format!("application/vnd.r{i};v=1;q={q}").as_bytes());
+            }
+            let acc = parse_accept(&acc_hdr).unwrap();
+            let mut owned: Vec<Vec<u8>> = (0..48u8).map(|i| match i {
+                5 | 35 => b"invalid-media-type".to_vec(),
+                41 => b"application/vnd.r67;v=1".to_vec(),
+                _ => format!("application/vnd.r{i};v=1").into_bytes(),
+            }).collect();
+            owned.push(b"application/vnd.r67; v=1".to_vec());
+            let offered: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+            assert_eq!(acc.negotiate(&offered), Some(b"application/vnd.r67;v=1".as_slice()));
+            assert_eq!(acc.negotiate(&[b"bad", b"also-bad"]), None);
+
+            let mut lang_hdr = Vec::new();
+            for i in 0..70u8 {
+                if i > 0 { lang_hdr.extend_from_slice(b", "); }
+                let (c1, c2) = ((b'a' + (i / 26)) as char, (b'a' + (i % 26)) as char);
+                let q = if i == 68 { "0.95" } else { "0.2" };
+                lang_hdr.extend_from_slice(format!("{c1}{c2}-US;q={q}").as_bytes());
+            }
+            let al = parse_accept_language(&lang_hdr).unwrap();
+            let lowned: Vec<Vec<u8>> = (0..48u8).map(|i| match i {
+                4 | 36 => b"bad_tag".to_vec(),
+                10 => b"*".to_vec(),
+                43 => b"cq-US".to_vec(),
+                _ => format!("{}{}-US", (b'a' + (i / 26)) as char, (b'a' + (i % 26)) as char).into_bytes(),
+            }).collect();
+            let loffered: Vec<&[u8]> = lowned.iter().map(Vec::as_slice).collect();
+            assert_eq!(al.negotiate(&loffered), Some(b"cq-US".as_slice()));
+            assert_eq!(al.negotiate(&[b"*", b"bad_tag"]), None);
+        }
     }
 }
 
