@@ -106,6 +106,8 @@ pub mod error {
         ContentLengthMismatch => ProtocolError, Stream, "HTTP/2 DATA length does not match content-length", "Received `DATA` length does not match `content-length`."; BodyTooLarge => ProtocolError, Stream, "HTTP/2 message body exceeds configured maximum size", "Request or response body or `content-length` exceeded configured maximum size."; BufferTooSmall => InternalError, Local, "destination buffer too small", "Destination buffer is too small for encoding.";
         H2cUpgradeDisabled => ProtocolError, Connection, "h2c HTTP/1.1 upgrade is disabled", "`h2c` HTTP/1.1 upgrade is disabled by [`crate::H2Config::allow_h2c_upgrade`]."; InvalidH2cUpgrade => ProtocolError, Connection, "invalid h2c HTTP/1.1 upgrade request", "Invalid HTTP/1.1 `Upgrade: h2c` request or `HTTP2-Settings` header."; SettingsTimeout => SettingsTimeout, Connection, "HTTP/2 SETTINGS ACK timeout", "Peer failed to acknowledge local `SETTINGS` within configured timeout.";
         KeepAliveTimeout => NoError, Connection, "HTTP/2 keep-alive PING ACK timeout", "Peer failed to acknowledge keep-alive `PING` within configured timeout.";
+        PingStrikeLimitExceeded => EnhanceYourCalm, Connection, "HTTP/2 peer PING strike limit exceeded", "Peer exceeded configured server `PING` strike limit.";
+        ConnectionAgeGraceExpired => NoError, Connection, "HTTP/2 max connection age grace period expired", "Active streams did not drain before `max_connection_age_grace_us` expired.";
         CapsuleError => ProtocolError, Stream, "HTTP/2 capsule protocol error", "Malformed or unexpected RFC 9297 HTTP Capsule on an Extended CONNECT stream.";
     }
 }
@@ -173,7 +175,7 @@ pub mod validate {
         Ok(())
     }
 }
-pub use conn::{h2c, ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
+pub use conn::{h2c, ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
 pub use frame::{
     decode_capsule, encode_capsule, encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Capsule, CapsuleReader, Frame, FrameFlags, FrameHeader, FrameType, OriginIter, PrioritySpec, Setting,
