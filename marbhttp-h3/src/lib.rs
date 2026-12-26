@@ -165,8 +165,8 @@ pub mod frame {
             "RFC 9114 §6.2.2 Push unidirectional stream type identifier (`0x01`)." => UNI_STREAM_PUSH: u64 = 0x01; "WebTransport over HTTP/3 unidirectional stream type identifier (`0x54`)." => UNI_STREAM_WEBTRANSPORT: u64 = 0x54; "WebTransport over HTTP/3 bidirectional stream signal identifier (`0x41`)." => BIDI_STREAM_WEBTRANSPORT: u64 = 0x41; "WebTransport over HTTP/3 `WT_SESSION_GONE` (`0x170d7b68`) stream error code." => WT_SESSION_GONE: u64 = 0x170d7b68;
             "RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`)." => CAPSULE_TYPE_DATAGRAM: u64 = 0x00; "WebTransport `CLOSE_WEBTRANSPORT_SESSION` capsule type identifier (`0x2843`)." => CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION: u64 = 0x2843; "WebTransport `DRAIN_WEBTRANSPORT_SESSION` capsule type identifier (`0x78ae`)." => CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION: u64 = 0x78ae; "WebTransport draft-15 `WT_MAX_DATA` capsule type identifier (`0x190b4d3d`)." => CAPSULE_TYPE_WT_MAX_DATA: u64 = 0x190b_4d3d; "WebTransport draft-15 `WT_MAX_STREAMS` (bidi) capsule type identifier (`0x190b4d3f`)." => CAPSULE_TYPE_WT_MAX_STREAMS_BIDI: u64 = 0x190b_4d3f; "WebTransport draft-15 `WT_MAX_STREAMS` (uni) capsule type identifier (`0x190b4d40`)." => CAPSULE_TYPE_WT_MAX_STREAMS_UNI: u64 = 0x190b_4d40; "WebTransport draft-15 `WT_DATA_BLOCKED` capsule type identifier (`0x190b4d41`)." => CAPSULE_TYPE_WT_DATA_BLOCKED: u64 = 0x190b_4d41; "WebTransport draft-15 `WT_STREAMS_BLOCKED` (bidi) capsule type identifier (`0x190b4d43`)." => CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI: u64 = 0x190b_4d43; "WebTransport draft-15 `WT_STREAMS_BLOCKED` (uni) capsule type identifier (`0x190b4d44`)." => CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI: u64 = 0x190b_4d44; "Maximum UTF-8 error message length in a `CLOSE_WEBTRANSPORT_SESSION` capsule (`1024` bytes)." => MAX_WEBTRANSPORT_CLOSE_MSG_LEN: usize = 1024;
         }
-        const CAPSULE_TYPE_WT_MAX_STREAM_DATA_H2: u64 = 0x190b_4d3e;
-        const CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED_H2: u64 = 0x190b_4d42;
+        pub(crate) const CAPSULE_TYPE_WT_MAX_STREAM_DATA_H2: u64 = 0x190b_4d3e;
+        pub(crate) const CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED_H2: u64 = 0x190b_4d42;
         doc_enum! {
             /// RFC 9297 §3.2 HTTP Capsule borrowing its payload slice directly from the stream `DATA` buffer.
             #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum Capsule<'a> {
@@ -234,6 +234,8 @@ pub mod frame {
             #[doc = "Encodes this unidirectional stream type VarInt into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, H3Error> { encode_varint_vec(self.as_u64(), out) }
         }
         #[doc = "Decodes an RFC 9297 §2.1 HTTP/3 Datagram (`Quarter Stream ID` VarInt + payload), returning `(client_bidi_stream_id, payload)`."] #[inline] pub fn decode_h3_datagram(buf: &[u8]) -> Result<(u64, &[u8]), H3Error> { let (q, n) = decode_varint(buf).map_err(|_| H3Error::FrameError)?; Ok((q.checked_mul(4).filter(|&s| s <= MAX_VARINT).ok_or(H3Error::IdError)?, &buf[n..])) }
+        #[doc = "Computes the maximum HTTP/3 datagram payload size in bytes for a given QUIC `DATAGRAM` frame limit and client-initiated bidirectional `stream_id`, accounting for the Quarter Stream ID VarInt header."]
+        #[inline] pub const fn h3_max_datagram_payload_size(max_quic_datagram: usize, stream_id: u64) -> Option<usize> { if (stream_id & 0x03) != 0 || stream_id > MAX_VARINT { return None; } let Some(q_len) = varint_len(stream_id >> 2) else { return None; }; max_quic_datagram.checked_sub(q_len) }
         #[doc = "Encodes an RFC 9297 §2.1 HTTP/3 Datagram (`Quarter Stream ID` VarInt + `payload`) for a client-initiated bidirectional `stream_id`."] #[inline] pub fn encode_h3_datagram<S: ByteSink + ?Sized>(stream_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> { bail_if!((stream_id & 0x03) != 0 || stream_id > MAX_VARINT, H3Error::IdError); crate::write_atomic(out, |out| { encode_varint_vec(stream_id >> 2, out)?; out.try_extend_from_slice(payload)?; Ok(()) }) }
         #[inline] fn encode_wt_stream_hdr<S: ByteSink + ?Sized>(prefix: u64, session_id: u64, out: &mut S) -> Result<usize, H3Error> { bail_if!((session_id & 0x03) != 0 || session_id > MAX_VARINT, H3Error::IdError); crate::write_atomic(out, |out| { encode_varint_vec(prefix, out)?; encode_varint_vec(session_id, out)?; Ok(()) }) }
         #[inline] fn decode_wt_stream_hdr(buf: &[u8], expected: u64, mismatch_err: H3Error) -> Result<(u64, usize), H3Error> { let (ty, n1) = decode_varint(buf)?; bail_if!(ty != expected, mismatch_err); let (session_id, n2) = decode_varint(&buf[n1..])?; bail_if!((session_id & 0x03) != 0, H3Error::IdError); Ok((session_id, n1 + n2)) }
@@ -247,7 +249,8 @@ pub mod frame {
             #[doc = "Returns `true` if this capsule has an unrecognized type."] #[inline] pub const fn is_unknown(&self) -> bool { matches!(self, Self::Unknown { .. }) }
         }
         #[inline] fn decode_capsule_varint(value: &[u8]) -> Result<u64, H3Error> { decode_varint(value).ok().filter(|&(_, n)| n == value.len()).map(|(v, _)| v).ok_or(H3Error::CapsuleError) }
-        #[inline] fn make_capsule(capsule_type: u64, value: &[u8]) -> Result<Capsule<'_>, H3Error> { match capsule_type { CAPSULE_TYPE_DATAGRAM => Ok(Capsule::Datagram { payload: value }), CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION => decode_close_webtransport_session(value).map(|(error_code, message)| Capsule::CloseWebTransportSession { error_code, message }), CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION => { bail_if!(!value.is_empty(), H3Error::FrameError); Ok(Capsule::DrainWebTransportSession) } CAPSULE_TYPE_WT_MAX_DATA => Ok(Capsule::WtMaxData { max_data: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_MAX_STREAMS_BIDI => Ok(Capsule::WtMaxStreamsBidi { max_streams: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_MAX_STREAMS_UNI => Ok(Capsule::WtMaxStreamsUni { max_streams: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_DATA_BLOCKED => Ok(Capsule::WtDataBlocked { limit: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI => Ok(Capsule::WtStreamsBlockedBidi { limit: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI => Ok(Capsule::WtStreamsBlockedUni { limit: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_MAX_STREAM_DATA_H2 | CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED_H2 => Err(H3Error::CapsuleError), _ => Ok(Capsule::Unknown { capsule_type, value }) } }
+        #[inline] fn make_capsule(capsule_type: u64, value: &[u8]) -> Capsule<'_> { if capsule_type == CAPSULE_TYPE_DATAGRAM { Capsule::Datagram { payload: value } } else { Capsule::Unknown { capsule_type, value } } }
+        #[inline] fn make_wt_capsule(capsule_type: u64, value: &[u8]) -> Result<Capsule<'_>, H3Error> { match capsule_type { CAPSULE_TYPE_DATAGRAM => Ok(Capsule::Datagram { payload: value }), CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION => decode_close_webtransport_session(value).map(|(error_code, message)| Capsule::CloseWebTransportSession { error_code, message }), CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION => { bail_if!(!value.is_empty(), H3Error::FrameError); Ok(Capsule::DrainWebTransportSession) } CAPSULE_TYPE_WT_MAX_DATA => Ok(Capsule::WtMaxData { max_data: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_MAX_STREAMS_BIDI => Ok(Capsule::WtMaxStreamsBidi { max_streams: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_MAX_STREAMS_UNI => Ok(Capsule::WtMaxStreamsUni { max_streams: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_DATA_BLOCKED => Ok(Capsule::WtDataBlocked { limit: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI => Ok(Capsule::WtStreamsBlockedBidi { limit: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI => Ok(Capsule::WtStreamsBlockedUni { limit: decode_capsule_varint(value)? }), CAPSULE_TYPE_WT_MAX_STREAM_DATA_H2 | CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED_H2 => Err(H3Error::CapsuleError), _ => Ok(Capsule::Unknown { capsule_type, value }) } }
         #[inline(always)] const fn map_capsule_err(e: marbhttp_header_secure::capsule::CapsuleCodecError) -> H3Error {
             match e {
                 marbhttp_header_secure::capsule::CapsuleCodecError::Incomplete => H3Error::Incomplete,
@@ -257,7 +260,8 @@ pub mod frame {
                 _ => H3Error::FrameError,
             }
         }
-        #[doc = "Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`."] #[inline] pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> { let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?; Ok((make_capsule(ty, value)?, total)) }
+        #[doc = "Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`, leaving non-`DATAGRAM` protocol extensions as [`Capsule::Unknown`]."] #[inline] pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> { let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?; Ok((make_capsule(ty, value), total)) }
+        #[doc = "Decodes a single HTTP Capsule on a WebTransport session stream, parsing WebTransport session and flow-control capsules and rejecting HTTP/2-only WebTransport capsule IDs."] #[inline] pub fn decode_webtransport_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> { let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?; Ok((make_wt_capsule(ty, value)?, total)) }
         #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."] #[inline] pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> {
             let mut varint_buf = [0u8; 8];
             let (ty, prefix_len, payload) = match *capsule {
@@ -270,7 +274,6 @@ pub mod frame {
                     let n = encode_varint(v, &mut varint_buf)?;
                     (capsule.capsule_type(), n, &[][..])
                 }
-                Capsule::Unknown { capsule_type: CAPSULE_TYPE_WT_MAX_STREAM_DATA_H2 | CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED_H2, .. } => return Err(H3Error::CapsuleError),
                 _ => (capsule.capsule_type(), 0usize, capsule.payload()),
             };
             marbhttp_header_secure::capsule::encode_raw_capsule_parts(ty, &varint_buf[..prefix_len], payload, out).map_err(map_capsule_err)
@@ -282,8 +285,11 @@ pub mod frame {
             #[doc = "Returns the number of partial capsule bytes currently buffered awaiting completion."] #[inline] pub fn buffered_len(&self) -> usize { self.inner.buffered_len() }
             #[doc = "Resets all buffered partial capsule state."] #[inline] pub fn clear(&mut self) { self.inner.clear(); }
             #[inline] pub(crate) fn set_max_capsule_len(&mut self, max_capsule_len: usize) { self.inner.set_max_capsule_len(max_capsule_len); }
-            #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete [`Capsule`] and returning the count decoded."] pub fn feed(&mut self, chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H3Error> {
-                self.inner.feed(chunk, map_capsule_err, |ty, payload| { on_capsule(make_capsule(ty, payload)?); Ok(()) })
+            #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete generic RFC 9297 [`Capsule`] and returning the count decoded."] pub fn feed(&mut self, chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H3Error> {
+                self.inner.feed(chunk, map_capsule_err, |ty, payload| { on_capsule(make_capsule(ty, payload)); Ok(()) })
+            }
+            #[doc = "Feeds an incremental WebTransport session `DATA` slice, parsing WebTransport session and flow-control capsules and rejecting HTTP/2-only WebTransport capsule IDs."] pub fn feed_webtransport(&mut self, chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H3Error> {
+                self.inner.feed(chunk, map_capsule_err, |ty, payload| { on_capsule(make_wt_capsule(ty, payload)?); Ok(()) })
             }
         }
     }
@@ -318,7 +324,7 @@ pub mod validate {
 
 compact_items! {
     pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings}; pub use conn_state::WtFlowControlState; pub use error::{h3_error_to_wt, wt_error_to_h3, H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode, WT_ERROR_FIRST, WT_ERROR_LAST}; pub use frame::*; pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
-    pub use marbhttp_header_secure::{BoundedVecSink, ByteSink, ExtensiblePriority, Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span}; pub use masque::*; pub use qpack::*; pub use quic::*; #[cfg(feature = "tokio-quiche")] pub use transport::TokioQuicheTransport;
+    pub use marbhttp_header_secure::{BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span}; pub use masque::*; pub use qpack::*; pub use quic::*; #[cfg(feature = "tokio-quiche")] pub use transport::TokioQuicheTransport;
     pub use transport::{H3TransportDriver, QuicTransport, TransportEvent}; pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod}; pub use varint::*;
     #[doc = "Alias for [`Framing`] for cross-crate disambiguation with `marbhttp-body::Framing`."] pub type H3Framing = Framing;
 }
