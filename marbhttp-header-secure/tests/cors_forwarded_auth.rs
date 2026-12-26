@@ -196,18 +196,21 @@ compact_items! {
             assert_eq!(resolve_x_forwarded_for_client(b"203.0.113.195, 70.41.3.18, 150.172.238.178", skip), Ok(exp));
         }
     }
-    #[cfg(feature = "alloc")] #[test] fn forwarded_xff_via_swar_and_round_trip() {
+    #[test] fn forwarded_xff_via_swar_and_round_trip() {
+        use marbhttp_header_secure::SliceSink;
         let xff = b"203.0.113.195, 2001:db8::1, [2001:db8:85a3::8a2e:370:7334], 70.41.3.18, ::1";
         assert_eq!((parse_x_forwarded_for(xff).map(Result::unwrap).collect::<Vec<_>>(), resolve_x_forwarded_for_client(b"192.0.2.1,-bad-ip", 0)), (vec![b"203.0.113.195".as_slice(), b"2001:db8::1", b"[2001:db8:85a3::8a2e:370:7334]", b"70.41.3.18", b"::1"], Err(ForwardedError::InvalidNode)));
         for (i, exp) in [(0, Some(b"::1".as_slice())), (2, Some(b"[2001:db8:85a3::8a2e:370:7334]")), (4, Some(b"203.0.113.195")), (5, None)] { assert_eq!(resolve_x_forwarded_for_client(xff, i).unwrap(), exp); }
         let mut el = ForwardedElement::empty(); el.for_node = Some(Node { id: NodeId::Ipv6(b"2001:db8::1"), port: Some(NodePort::Numeric(4711)) }); el.by = Some(Node { id: NodeId::Obfuscated(b"_edge-01"), port: None }); el.host = Some(b"api.example.com:8443"); el.proto = Some(b"https");
         el.push_extension(b"x-trace", b"prefix_01234567\"quoted\\slash_89abcdef").unwrap();
-        let (mut buf, mut out) = (Vec::new(), Vec::new()); el.encode(&mut buf).unwrap();
-        let parsed = parse_forwarded(&buf).next().unwrap().unwrap();
+        let (mut raw_buf, mut raw_out) = ([0u8; 256], [0u8; 256]);
+        let mut buf = SliceSink::new(&mut raw_buf); el.encode(&mut buf).unwrap();
+        let parsed = parse_forwarded(buf.as_slice()).next().unwrap().unwrap();
         assert_eq!((parsed.for_node, parsed.by, parsed.host, parsed.proto), (el.for_node, el.by, el.host, el.proto));
         let hop = ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"[::1]:8080", comment: Some(b"(edge (v2))") };
+        let mut out = SliceSink::new(&mut raw_out);
         assert_eq!((append_forwarded(Some(b"for=192.0.2.1;x=\"\x80\""), &el, &mut out), out.is_empty(), append_via(Some(b"1.1 proxy (\x80)"), &hop, &mut out), out.is_empty()), (Err(ForwardedError::InvalidSyntax), true, Err(ForwardedError::InvalidVia), true));
         append_via(Some(b"1.1 edge-a.example.com:8080, 1.1 pseudonym_01"), &hop, &mut out).unwrap();
-        let via_hops: Vec<_> = parse_via(&out).map(Result::unwrap).collect(); assert_eq!((via_hops.len(), via_hops[2]), (3, hop));
+        let via_hops: Vec<_> = parse_via(out.as_slice()).map(Result::unwrap).collect(); assert_eq!((via_hops.len(), via_hops[2]), (3, hop));
     }
 }

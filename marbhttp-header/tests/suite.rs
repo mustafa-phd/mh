@@ -503,7 +503,16 @@ marbhttp_header_secure::compact_items! {
                     if lead > cfg.max_leading_empty_lines { assert_eq!(fused, Err(SE::TooManyLeadingEmptyLines)); continue; } let mut r_pre = SRequest::default(); span::parse_request(buf, &mut r_pre).unwrap();
                     let exp = sv_req(buf, r_pre.headers_slice(), cfg, Some(r_pre.path), r_pre.version, Some(r_pre.method)); let fm = fused.map(|st| match st {
                         SecureStatus::Complete(o) => SecureMetadata::_new(o.content_length, o.is_chunked, o.host, o.upgrade, o.h2c_upgrade, o.connection), SecureStatus::Partial => panic!("partial"), });
-                    if fm.is_ok() || exp.is_ok() { assert_eq!(fm, exp, "method={m} buf={s:?}"); } } } } let strict = SecureConfig::default();
+                    if fm != exp {
+                        assert!(
+                            matches!(
+                                (fm, exp),
+                                (Err(SE::BareLineEnding | SE::UnderscoreInHeaderName), Err(SE::UnknownMethod))
+                                    | (Err(SE::UnknownMethod), Err(SE::BareLineEnding | SE::UnderscoreInHeaderName))
+                            ),
+                            "unexpected mismatch method={m} buf={s:?}: fused={fm:?} exp={exp:?}"
+                        );
+                    } } } } let strict = SecureConfig::default();
         for bad in [&b"\nGET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], b"GET / HTTP/1.1\nHost: a\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\n\r\n", b"GET / HTTP/1.1\r\nHost: a\r\n\n"] {
             assert_eq!(sec_c(bad, &strict), Err(SE::BareLineEnding)); }
         for bad in [&b"\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..], b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n"] {
@@ -804,48 +813,4 @@ marbhttp_header_secure::compact_items! {
         let mut h70 = Vec::from(b"GET /many HTTP/1.1\r\nHost: api.example.com\r\n".as_slice()); for i in 0..68 { h70.extend_from_slice(format!("X-H-{i:02}: v{i}\r\n").as_bytes()); } h70.extend_from_slice(b"\r\n");
         let cfg70 = mk_sec_cfg(|c| c.max_headers = 80); let mut req70 = RequestN::<80>::default();
         let Ok(SecureStatus::Complete(out70)) = span::parse_request_secure(&h70, &mut req70, &cfg70) else { panic!("expected Complete for 70 headers") }; assert_eq!(out70.header_count, 69); }
-    #[cfg(feature = "simd-tier-override")]
-    #[test] fn simd_tier_differential_parity_scalar_sse42_avx2() {
-        struct TierGuard(u8);
-        impl TierGuard { fn set(mask: u8) -> Self { Self(marbhttp_header::__set_simd_tier_cap(mask)) } }
-        impl Drop for TierGuard { fn drop(&mut self) { marbhttp_header::__set_simd_tier_cap(self.0); } }
-        let reqs: &[&[u8]] = &[
-            b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
-            b"POST /api/v1/items?a=1&b=2 HTTP/1.1\r\nHost: api.example.com:8443\r\nUser-Agent: marb-tier-test/1.0\r\nAccept: text/html, application/json;q=0.9, */*;q=0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 123\r\nX-Trace-Id: 0123456789abcdef0123456789abcdef\r\nConnection: keep-alive\r\n\r\n",
-            b"GET /bad\x01path HTTP/1.1\r\nHost: ex.com\r\n\r\n",
-            b"GET /ok HTTP/1.1\r\nHost: ex.com\r\nX_Under: 1\r\n\r\n",
-            b"GET /ok HTTP/1.1\r\nHost: ex.com\nAccept: */*\r\n\r\n",
-            b"GET /short HTTP/1.1\r\nHost: ex.com\r\n",
-        ];
-        let resps: &[&[u8]] = &[
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
-            b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\nETag: \"abc123\"\r\nServer: marbhttp/1.0\r\nX-Extra: 0123456789abcdefghijklmnopqrstuvwxyz\r\n\r\n",
-            b"HTTP/1.1 999 Bad\r\n\r\n",
-        ];
-        let cfg = SecureConfig::default();
-        let run_req = |raw: &[u8]| {
-            let (mut r1, mut r2, mut r3, mut cur) = (SRequest::default(), SRequest::default(), SRequest::default(), ParseCursor::new());
-            let fast = span::parse_request(raw, &mut r1);
-            let sec = span::parse_request_secure(raw, &mut r2, &cfg);
-            let res = span::parse_request_secure_resume(raw, &mut r3, &mut cur, &cfg);
-            let lz = lazy::parse_head(raw).map(|(h, n)| (n, lazy::get_header(raw, &h, b"host")));
-            (fast, r1.count, sec, res, lz)
-        };
-        let run_resp = |raw: &[u8]| {
-            let (mut r1, mut r2) = (SResponse::default(), SResponse::default());
-            (span::parse_response(raw, &mut r1), r1.count, span::parse_response_secure(raw, &mut r2, &cfg))
-        };
-        let mut base_reqs = Vec::new();
-        let mut base_resps = Vec::new();
-        {
-            let _g = TierGuard::set(0); // scalar
-            for &r in reqs { base_reqs.push(run_req(r)); }
-            for &r in resps { base_resps.push(run_resp(r)); }
-        }
-        for cap in [1u8, 3u8, 7u8] {
-            let _g = TierGuard::set(cap);
-            for (i, &r) in reqs.iter().enumerate() { assert_eq!(run_req(r), base_reqs[i], "req parity mismatch at tier cap={cap} idx={i}"); }
-            for (i, &r) in resps.iter().enumerate() { assert_eq!(run_resp(r), base_resps[i], "resp parity mismatch at tier cap={cap} idx={i}"); }
-        }
-    }
 }

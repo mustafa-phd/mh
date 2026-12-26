@@ -910,12 +910,15 @@ mod consistency {
     }
 }
 
-#[cfg(feature = "alloc")]
 mod security_and_api_parity {
     use marbhttp_header_secure::{
         content_disposition::{ContentDisposition, DispositionError, DispositionType, ExtValue},
-        encode_http1_request_head, encode_http1_request_head_map, encode_http1_response_head, encode_http1_response_head_map, parse_hsts, sanitize_hop_by_hop, ByteSink, HeaderMap, HstsError, Http1EncodeError,
-        KnownHeader, ParseError, RequestHead, ResponseHead, SecureConfig, SecureError, SliceSink, StrictTransportSecurity,
+        parse_hsts, ByteSink, HstsError, SliceSink, StrictTransportSecurity,
+    };
+    #[cfg(feature = "alloc")]
+    use marbhttp_header_secure::{
+        encode_http1_request_head, encode_http1_request_head_map, encode_http1_response_head, encode_http1_response_head_map, sanitize_hop_by_hop, HeaderMap, Http1EncodeError, KnownHeader, ParseError, RequestHead,
+        ResponseHead, SecureConfig, SecureError,
     };
 
     #[test]
@@ -924,7 +927,9 @@ mod security_and_api_parity {
         ctl_bytes.push(0x7F);
 
         for &b in &ctl_bytes {
-            let mut out = b"PREFIX:".to_vec();
+            let mut raw_buf = [0u8; 256];
+            let mut out = SliceSink::new(&mut raw_buf);
+            out.push_slice(b"PREFIX:").unwrap();
             let start = out.len();
 
             // 1. DispositionType::Other
@@ -1009,11 +1014,13 @@ mod security_and_api_parity {
             filename_quoted: true,
             filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"report%202026.pdf" }),
         };
-        let mut out = Vec::new();
+        let mut raw_buf = [0u8; 256];
+        let mut out = SliceSink::new(&mut raw_buf);
         let n = valid.encode(&mut out).unwrap();
-        assert_eq!(&out[..n], b"attachment; name=\"upload\"; filename=\"report 2026.pdf\"; filename*=UTF-8'en'report%202026.pdf");
+        assert_eq!(&out.as_slice()[..n], b"attachment; name=\"upload\"; filename=\"report 2026.pdf\"; filename*=UTF-8'en'report%202026.pdf");
     }
 
+    #[cfg(feature = "alloc")]
     #[test]
     fn single_pass_http1_slice_encode_parity_and_rollback() {
         let cfg = SecureConfig::new();
@@ -1063,6 +1070,7 @@ mod security_and_api_parity {
         assert_eq!(pre_r, b"KEEP");
     }
 
+    #[cfg(feature = "alloc")]
     #[test]
     fn request_response_head_builders_and_hop_by_hop_sanitization() {
         let cfg = SecureConfig::new();
@@ -1754,6 +1762,99 @@ mod validate_and_auth_perf {
             assert_ne!(fast_hash_slice(b"location"), 0);
             assert_ne!(fast_hash_slice(b"if-match"), 0);
             assert_ne!(fast_hash_slice(b"location"), fast_hash_slice(b"if-match"));
+        }
+
+        #[test]
+        fn priority_staged_merge_unescape_arena_bhttp_and_nostd_content_range() {
+            use marbhttp_header_secure::{
+                auth::unescape_quoted as auth_unescape,
+                binary_http::{
+                    expected_response_body_len, response_framing, Framing, RequestMethod,
+                },
+                forwarded::unescape_quoted as fwd_unescape,
+                range::{
+                    format_content_range, format_unsatisfied_content_range, parse_content_range,
+                    ContentRange, RangeError, ResolvedByteRange,
+                },
+                ExtensiblePriority, SliceSink, TypedHeader,
+            };
+
+            // 1. ExtensiblePriority::merge staged RFC 9651 duplicate parameter semantics:
+            // duplicate `u=99` (out-of-range) / `u=bad_token` (wrong type) supersedes earlier `u=1`
+            // without corrupting prior `p.urgency`; syntax error leaves `p` untouched.
+            let mut p = ExtensiblePriority::new(2, true);
+            assert_eq!(p.merge(b"u=1, u=99"), Some(()));
+            assert_eq!(p, ExtensiblePriority::new(2, true));
+            assert_eq!(p.merge(b"u=0, i=?0, u=5"), Some(()));
+            assert_eq!(p, ExtensiblePriority::new(5, false));
+            assert_eq!(p.merge(b"u=1, u=wrong_type"), Some(()));
+            assert_eq!(p, ExtensiblePriority::new(5, false));
+            assert_eq!(p.merge(b"u=1, =bad"), None);
+            assert_eq!(p, ExtensiblePriority::new(5, false));
+
+            // 2. auth::unescape_quoted & forwarded::unescape_quoted direct tests
+            let mut ubuf = [0u8; 32];
+            {
+                let mut s = SliceSink::new(&mut ubuf);
+                assert_eq!(auth_unescape(b"plain", &mut s), Ok(5));
+                assert_eq!(s.as_slice(), b"plain");
+            }
+            {
+                let mut s = SliceSink::new(&mut ubuf);
+                assert_eq!(auth_unescape(b"a\\\"b\\\\c", &mut s), Ok(5));
+                assert_eq!(s.as_slice(), b"a\"b\\c");
+            }
+            assert!(auth_unescape(b"dangling\\", &mut SliceSink::new(&mut ubuf)).is_err());
+            assert!(auth_unescape(b"toolong", &mut SliceSink::new(&mut ubuf[..3])).is_err());
+            {
+                let mut s = SliceSink::new(&mut ubuf);
+                assert_eq!(fwd_unescape(b"plain", &mut s), Ok(5));
+                assert_eq!(s.as_slice(), b"plain");
+            }
+            {
+                let mut s = SliceSink::new(&mut ubuf);
+                assert_eq!(fwd_unescape(b"x\\\"y\\\\z", &mut s), Ok(5));
+                assert_eq!(s.as_slice(), b"x\"y\\z");
+            }
+            assert!(fwd_unescape(b"dangling\\", &mut SliceSink::new(&mut ubuf)).is_err());
+            assert!(fwd_unescape(b"toolong", &mut SliceSink::new(&mut ubuf[..3])).is_err());
+
+            // 3. FieldBlock (arena.rs) direct push / get / clear / provenance flags (alloc)
+            #[cfg(feature = "alloc")]
+            {
+                let mut fb = marbhttp_header_secure::binary_http::FieldBlock::new();
+                assert!(fb.is_empty());
+                fb.push(b"host", b"example.com");
+                fb.push_with_flags(b"authorization", b"Bearer tok", true, false, true);
+                assert_eq!(fb.len(), 2);
+                assert_eq!(fb.get(0), Some((b"host".as_slice(), b"example.com".as_slice())));
+                assert_eq!(fb.get(1), Some((b"authorization".as_slice(), b"Bearer tok".as_slice())));
+                assert_eq!(fb.get(2), None);
+                assert!(!fb.is_never_indexed(0));
+                assert!(fb.is_never_indexed(1));
+                fb.clear();
+                assert!(fb.is_empty());
+            }
+
+            // 4. binary_http framing accessors
+            assert_eq!(response_framing(204, Some(10), RequestMethod::Other), Framing::NoBody);
+            assert_eq!(response_framing(200, Some(10), RequestMethod::Head), Framing::NoBody);
+            assert_eq!(response_framing(200, Some(10), RequestMethod::Connect), Framing::NoBody);
+            assert_eq!(response_framing(200, Some(10), RequestMethod::Other), Framing::ContentLength(10));
+            assert_eq!(expected_response_body_len(200, Some(10), RequestMethod::Other), Some(10));
+            assert_eq!(expected_response_body_len(304, Some(10), RequestMethod::Other), Some(0));
+            assert_eq!(expected_response_body_len(200, Some(10), RequestMethod::Head), Some(0));
+
+            // 5. Moved ContentRange & TypedHeader in marbhttp-header-secure (no_std)
+            let cr = parse_content_range(b"bytes 0-99/200").unwrap();
+            assert_eq!(cr, ContentRange::bytes(ResolvedByteRange { start: 0, end: 99 }, Some(200)));
+            let mut out = [0u8; 64];
+            assert_eq!(format_content_range(ResolvedByteRange { start: 0, end: 99 }, Some(200), &mut out), Some("bytes 0-99/200"));
+            assert_eq!(format_unsatisfied_content_range(200, &mut out), Some("bytes */200"));
+            let mut sink = SliceSink::new(&mut out);
+            assert_eq!(<ContentRange as TypedHeader>::encode(&cr, &mut sink), Ok(14));
+            assert_eq!(sink.as_slice(), b"bytes 0-99/200");
+            assert_eq!(<ContentRange as TypedHeader>::decode(b"bytes 10-5/200"), Err(RangeError::InvalidBounds));
         }
     }
 }

@@ -474,11 +474,20 @@ compact_items! {
         #[doc = "Default RFC 9218 priority (`urgency = 3`, `incremental = false`)."] pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
         #[doc = "Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`."] #[inline(always)] pub const fn new(urgency: u8, incremental: bool) -> Self { Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental } }
         #[cold] #[inline(never)] fn parse_into_slow<const MERGE: bool>(&mut self, input: &[u8]) -> Option<()> {
+            let (mut seen_u, mut val_u, mut seen_i, mut val_i) = (false, None, false, None);
             for entry in sfv::parse_dict(input) {
                 let (key, member) = entry.ok()?;
-                if key == b"u" { match member { sfv::ListMember::Item(sfv::Item { bare: sfv::BareItem::Integer(n), .. }) if (0..=7).contains(&n) => self.urgency = n as u8, _ if !MERGE => self.urgency = Self::DEFAULT.urgency, _ => {} } }
-                else if key == b"i" { match member { sfv::ListMember::Item(sfv::Item { bare: sfv::BareItem::Boolean(b), .. }) => self.incremental = b, _ if !MERGE => self.incremental = Self::DEFAULT.incremental, _ => {} } }
-            } Some(()) }
+                if key == b"u" {
+                    seen_u = true;
+                    val_u = match member { sfv::ListMember::Item(sfv::Item { bare: sfv::BareItem::Integer(n), .. }) if (0..=7).contains(&n) => Some(n as u8), _ => None };
+                } else if key == b"i" {
+                    seen_i = true;
+                    val_i = match member { sfv::ListMember::Item(sfv::Item { bare: sfv::BareItem::Boolean(b), .. }) => Some(b), _ => None };
+                }
+            }
+            if seen_u { match val_u { Some(u) => self.urgency = u, None if !MERGE => self.urgency = Self::DEFAULT.urgency, None => {} } }
+            if seen_i { match val_i { Some(b) => self.incremental = b, None if !MERGE => self.incremental = Self::DEFAULT.incremental, None => {} } }
+            Some(()) }
         #[inline(always)] fn parse_into<const MERGE: bool>(&mut self, input: &[u8]) -> Option<()> {
             match input {
                 [] => Some(()), [b'i'] => { self.incremental = true; Some(()) } [b'u', b'=', d @ b'0'..=b'7'] => { self.urgency = d - b'0'; Some(()) }

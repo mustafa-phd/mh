@@ -24,7 +24,10 @@ def_items! {
     #[doc = "Returns `true` if the raw header block contains an obsolete folded (`obs-fold`) line or invalid bounds."] pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool { crate::simd::has_folded_line_simd(buf, head.headers_start as usize, head.headers_end as usize) }
     #[doc = "Finds the first header matching `name` (ASCII case-insensitive) without validating other headers."] #[inline(always)] pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize); if hs >= he || he > buf.len() { return None; }
-        crate::simd::first_line_match_fast::<true>(buf, hs, he, name).or_else(|| crate::simd::get_header_slow::<true>(buf, hs, he, name)).map(|(sp, _)| sp) }
+        if let Some((sp, _)) = crate::simd::first_line_match_fast::<true>(buf, hs, he, name) { return Some(sp); }
+        #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), not(feature = "simd-tier-override")))]
+        if he - hs < 96 && !name.is_empty() && buf.len() >= 16 { return crate::simd::get_header_sse2_fast::<true>(buf, hs, he, name).map(|(sp, _)| sp); }
+        crate::simd::get_header_slow::<true>(buf, hs, he, name).map(|(sp, _)| sp) }
     #[doc = "Validates every header in the block with SIMD/SWAR syntax checks and returns the first match for `name`."] pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Option<Span>, Error> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize); ensure!(hs <= he && he <= buf.len(), Error::Invalid);
         if hs == he { Ok(None) } else { crate::simd::checked_lookup(buf, hs, he, name) } }
@@ -43,7 +46,7 @@ def_items! {
         let (pos, end) = if hs < he && he <= buf.len() && !name.iter().any(|&b| matches!(b, b':' | b'\r' | b'\n')) { (hs, he) } else { (0, 0) };
         let pre = if name.is_empty() { (0, 0, 0, 0) } else { crate::simd::name_pre(name) };
         LazyHeaderValuesIter { buf, pos, end, name, pre } }
-    #[doc = "Scans a [`LazyHead`] header block in a single pass and builds a stack-allocated [`HeaderIndex`]."] pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex { crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize) }
+    #[doc = "Scans a [`LazyHead`] header block in a single pass and builds a stack-allocated [`HeaderIndex`]."] #[inline] pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex { crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize) }
     #[cold] #[inline(never)] fn index_headers_swar<'h>(sl: &[u8], hs: usize, out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> {
         let (mut idx, mut slot) = (HeaderIndex::empty(), 0usize);
         crate::simd::for_each_checked_header_swar(sl, hs, |name, value| { ensure!(slot < out.len(), Error::TooManyHeaders); out[slot] = Header { name, value }; if let Some(kh) = classify_known_header(name.as_slice(sl)) { idx.record_slot(kh, slot); } slot += 1; Ok(()) })?;

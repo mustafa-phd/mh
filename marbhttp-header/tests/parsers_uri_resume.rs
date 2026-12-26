@@ -251,5 +251,71 @@ marbhttp_header_secure::compact_items! {
                 b"/0123456789abcdef/0123456789abcdef/a[0]={x}|<y>^`\"\\", b"/short?a=[1]&b={2}", b"/bad%", b"/bad%2", b"/bad%2G", b"/0123456789abcdef/bad%GG/tail", b"/0123456789abcdef/has space",
                 b"/0123456789abcdef/has\x7fdel", b"/0123456789abcdef/has\x80hi",]; for &raw in cases { let span = Span { off: 0, len: raw.len() as u32 };
                 assert_eq!(parse_target_bytes(raw), marbhttp_header_secure::uri::parse_target_bytes(raw), "strict mismatch on {raw:?}");
-                assert_eq!(parse_target_with_browser(raw, span, true), marbhttp_header_secure::uri::parse_target_with_browser(raw, span, true), "browser mismatch on {raw:?}"); } } }
+                assert_eq!(parse_target_with_browser(raw, span, true), marbhttp_header_secure::uri::parse_target_with_browser(raw, span, true), "browser mismatch on {raw:?}"); } }
+        #[test] fn resume_eager_avx2_long_names_over_64_headers_and_uri_sse2_boundaries() {
+            use marbhttp_header::span::{
+                parse_request_secure, parse_request_secure_resume, parse_response_secure,
+                parse_response_secure_resume, ParseCursor, SecureConfig,
+            };
+            use marbhttp_header::uri::parse_target_bytes;
+            let cfg = SecureConfig::default().with_max_headers(80);
+            // >80B request with 64B+ header name (CUR_LONG_NAME) and >64 headers (overflowing sec_mask u64)
+            let mut req_raw = b"POST /api/v2/items?limit=50 HTTP/1.1\r\nHost: api.example.com\r\n".to_vec();
+            req_raw.extend(core::iter::repeat_n(b'x', 70));
+            req_raw.extend_from_slice(b": long-name-val\r\n");
+            for i in 0..66u32 {
+                req_raw.extend_from_slice(format!("X-H-{i:02}: val-{i:02}\r\n").as_bytes());
+            }
+            req_raw.extend_from_slice(b"Content-Length: 42\r\n\r\n");
+            assert!(req_raw.len() > 80);
+            let mut single_req = RequestN::<80>::default();
+            let exp_req = parse_request_secure(&req_raw, &mut single_req, &cfg);
+            let Ok(SecureStatus::Complete(exp_out)) = exp_req else { panic!("expected complete: {exp_req:?}") };
+            assert_eq!((exp_out.content_length, exp_out.header_count), (Some(42), 69));
+            // Fresh cursor (>80B eager AVX2 path)
+            let (mut r_fresh, mut c_fresh) = (RequestN::<80>::default(), ParseCursor::new());
+            assert_eq!(parse_request_secure_resume(&req_raw, &mut r_fresh, &mut c_fresh, &cfg), exp_req);
+            // Multi-chunk splits across request line, long header name, and >64 headers
+            for split in [10usize, 32, 64, 96, 150, req_raw.len() - 10] {
+                let (mut r_s, mut c_s) = (RequestN::<80>::default(), ParseCursor::new());
+                let res = match parse_request_secure_resume(&req_raw[..split], &mut r_s, &mut c_s, &cfg) {
+                    Ok(SecureStatus::Partial) => parse_request_secure_resume(&req_raw, &mut r_s, &mut c_s, &cfg),
+                    other => other,
+                };
+                assert_eq!(res, exp_req, "req split={split}");
+            }
+            // >76B response with >64 headers
+            let mut resp_raw = b"HTTP/1.1 200 OK\r\nServer: marb/1.0\r\n".to_vec();
+            for i in 0..66u32 {
+                resp_raw.extend_from_slice(format!("X-R-{i:02}: v-{i:02}\r\n").as_bytes());
+            }
+            resp_raw.extend_from_slice(b"Content-Length: 99\r\n\r\n");
+            assert!(resp_raw.len() > 76);
+            let mut single_resp = ResponseN::<80>::default();
+            let exp_resp = parse_response_secure(&resp_raw, &mut single_resp, &cfg);
+            let (mut rf, mut cf) = (ResponseN::<80>::default(), ParseCursor::new());
+            assert_eq!(parse_response_secure_resume(&resp_raw, &mut rf, &mut cf, &cfg), exp_resp);
+            for split in [12usize, 32, 76, 128, resp_raw.len() - 8] {
+                let (mut rs, mut cs) = (ResponseN::<80>::default(), ParseCursor::new());
+                let res = match parse_response_secure_resume(&resp_raw[..split], &mut rs, &mut cs, &cfg) {
+                    Ok(SecureResponseStatus::Partial) => parse_response_secure_resume(&resp_raw, &mut rs, &mut cs, &cfg),
+                    other => other,
+                };
+                assert_eq!(res, exp_resp, "resp split={split}");
+            }
+            // URI origin SSE2 boundaries: 16, 31, 32, 48, 64, 65B
+            for len in [16usize, 31, 32, 48, 64, 65] {
+                let mut p = vec![b'/'];
+                p.extend(core::iter::repeat_n(b'a', len - 1));
+                assert_eq!(parse_target_bytes(&p), marbhttp_header_secure::uri::parse_target_bytes(&p), "len={len}");
+                for qpos in [1usize, len / 2, len - 1] {
+                    let mut pq = p.clone();
+                    pq[qpos] = b'?';
+                    assert_eq!(parse_target_bytes(&pq), marbhttp_header_secure::uri::parse_target_bytes(&pq), "len={len} qpos={qpos}");
+                    let mut bad = p.clone();
+                    bad[qpos] = b' ';
+                    assert_eq!(parse_target_bytes(&bad), Err(SecureError::MalformedRequestTarget), "len={len} bad={qpos}");
+                }
+            }
+        } }
 }

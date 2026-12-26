@@ -1,5 +1,5 @@
 //! Zero-dependency, `no_std`-compatible [`TypedHeader`] bridge for [`crate::HeaderIndex`],
-//! [`crate::HeaderMap`], [`crate::RequestHead`], and [`crate::ResponseHead`].
+//! `HeaderMap`, `RequestHead`, and `ResponseHead`.
 
 use crate::{
     compact_items,
@@ -15,7 +15,7 @@ compact_items! {
     /// Canonical header name for a [`TypedHeader`] implementation.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum TypedHeaderName {
-        /// One of the 65 pre-indexed [`KnownHeader`] variants (O(1) lookup on [`crate::HeaderIndex`] and [`crate::HeaderMap`]).
+        /// One of the 65 pre-indexed [`KnownHeader`] variants (O(1) lookup on [`crate::HeaderIndex`] and `HeaderMap`).
         Known(KnownHeader),
         /// A custom lowercase ASCII header name (e.g. `b"x-custom"`).
         Custom(&'static [u8]),
