@@ -176,7 +176,7 @@ def_items! {
         ignore_invalid_headers_in_requests / with_ignore_invalid_headers_in_requests / invalid_headers_in_requests_are_ignored,
     );
     macro_rules! def_strict_msg {
-        ($doc:literal, $ty:ident, $Head:ty, $disp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), $is_resp:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
+        ($doc:literal, $ty:ident, $Head:ty, $disp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), $is_resp:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
             #[doc = $doc] #[derive(Debug, Eq, PartialEq)] pub struct $ty<'headers, 'buf> { $(#[doc = $fdoc] pub $f: Option<$ft>,)* #[doc = "Slice of parsed headers referencing `buf`."] pub headers: &'headers mut [Header<'buf>] }
             impl<'h, 'b> $ty<'h, 'b> {
                 #[doc = "Creates a new message backed by `headers`."] #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
@@ -186,7 +186,7 @@ def_items! {
                 #[inline(always)] fn parse_core(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> {
                     if $fb.len() <= simd::MAX_TOTAL {
                         let mut $fh = <$Head>::default(); match ($disp)($fb, &mut $fh, out) {
-                            Ok(pos) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
+                            Ok((pos, $fa)) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
                             Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); } Err(_) => {} }
                     } self.parse_core_slow($fb, $fc, out) }
                 #[inline(always)] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> {
@@ -203,18 +203,24 @@ def_items! {
                 #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."] #[inline] pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) }
             } }; }
     def_strict_msg!(
-        "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, simd::dispatch_parse_out::<simd::CompatOut>,
+        "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, |b, h, o| simd::dispatch_parse_out::<simd::CompatOut>(b, h, o).map(|p| (p, true)),
         ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8), false,
-        |r, b, _c, h| {
+        |r, b, _c, h, _ascii| {
             // SAFETY: `$disp` validated `h.method` and `h.path` as in-bounds ASCII spans within `b`.
             (r.method, r.path, r.version) = (Some(unsafe { simd::span_str_unchecked(b, h.method) }), Some(unsafe { simd::span_str_unchecked(b, h.path) }), Some(h.version));
         },
         |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v)); p })
     );
     def_strict_msg!(
-        "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, simd::dispatch_parse_response_out::<simd::CompatOut>,
+        "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, simd::dispatch_parse_response_out_ascii::<simd::CompatOut>,
         ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str), true,
-        |r, b, c, h| { let mut sl = h.reason.as_slice(b); if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = sl.strip_prefix(b" ") { sl = rest; } } (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(simd::ascii_or_empty(sl))); },
+        |r, b, c, h, ascii| {
+            let mut sl = h.reason.as_slice(b);
+            if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = sl.strip_prefix(b" ") { sl = rest; } }
+            // SAFETY: `ascii` is `true` only when SIMD scanning proved every byte of `h.reason` is in `0x20..=0x7e`; stripping leading ASCII spaces preserves ASCII validity.
+            let reason = if ascii { unsafe { simd::ascii_str_unchecked(sl) } } else { simd::ascii_or_empty(sl) };
+            (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason));
+        },
         |r, b, c| scalar_resp_line(b, c.allow_multiple_spaces_in_response_status_delimiters, false, false).map(|(v, co, rs, p)| { (r.version, r.code, r.reason) = (Some(v), Some(co), Some(simd::ascii_or_empty(rs.as_slice(b)))); p })
     );
     #[doc = "A single parsed HTTP header name and raw value slice."] #[derive(Copy, Clone, Eq, PartialEq)] pub struct Header<'a> { #[doc = "Validated ASCII header field name."] pub name: &'a str, #[doc = "Trimmed raw header field value bytes."] pub value: &'a [u8] }
@@ -310,9 +316,15 @@ pub mod range {
         #[inline(always)] pub(crate) fn swar_dec8_le(d: u64) -> u64 { let t = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff_00ff_00ff; let q = (t.wrapping_mul(0x0064_0001) >> 16) & 0x0000_ffff_0000_ffff; q.wrapping_mul(0x0000_2710_0000_0001) >> 32 }
         #[inline(always)] fn parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
             let (len, start, mut val, lim) = (b.len(), i, 0u64, b.len().min(i + 18)); while i + 8 <= lim {
-                let w = crate::simd::read_le_u64(b, i);
-                if (((w ^ 0x3030_3030_3030_3030).wrapping_add(0x7676_7676_7676_7676) | (w ^ 0x3030_3030_3030_3030)) & 0x8080_8080_8080_8080) != 0 { break; }
-                val = val * 100_000_000 + swar_dec8_le(w & 0x0f0f_0f0f_0f0f_0f0f); i += 8;
+                let d = crate::simd::read_le_u64(b, i) ^ 0x3030_3030_3030_3030;
+                let non_dig = (d.wrapping_add(0x7676_7676_7676_7676) | d) & 0x8080_8080_8080_8080;
+                if non_dig != 0 {
+                    let n = (non_dig.trailing_zeros() as usize) >> 3;
+                    if n == 0 { return if i == start { Err(RangeError::InvalidSyntax) } else { Ok((val, i)) }; }
+                    if val == 0 { return Ok((swar_dec8_le(d << ((8 - n) << 3)), i + n)); }
+                    break;
+                }
+                val = val * 100_000_000 + swar_dec8_le(d); i += 8;
             } while i < lim { let d = b[i].wrapping_sub(b'0'); if d > 9 { break; } val = val * 10 + d as u64; i += 1; }
             if i == lim && i < len && b[i].is_ascii_digit() { return parse_digits_slow(b, i, val, false); }
             ensure!(i > start, RangeError::InvalidSyntax); Ok((val, i)) }

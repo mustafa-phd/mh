@@ -665,4 +665,76 @@ def_items! {
             check_resp(raw, cfg, exp);
         }
     }
+
+    #[test] fn short_methods_non200_reasons_and_secure_host_port_ipv4_parity() {
+        let strict = SecureConfig::default();
+        for m in ["DELETE", "OPTIONS", "PATCH", "TRACE"] {
+            for pad_len in [0usize, 1, 2, 3, 4, 8, 16, 24] {
+                let path = format!("/p{}", "a".repeat(pad_len));
+                let raw = format!("{m} {path} HTTP/1.1\r\nHost: ex.com\r\n\r\n");
+                let b = raw.as_bytes();
+                let (mut sreq, mut hs, mut rres) = (SRequest::default(), [EMPTY_HEADER; 8], SRequest::default());
+                let n = span::parse_request(b, &mut sreq).unwrap();
+                let mut creq = Request::new(&mut hs);
+                assert_eq!(creq.parse(b), Ok(Status::Complete(n)));
+                assert_eq!((creq.method, creq.path, sreq.method_slice(b), sreq.path_slice(b)), (Some(m), Some(path.as_str()), m.as_bytes(), path.as_bytes()));
+                assert_eq!(span::parse_request_resume(b, &mut rres, &mut ParseCursor::new()), Ok(n));
+                check_req_sec_parity(b, &strict, true);
+            }
+        }
+        // CONNECT must not be mis-accepted as origin-form by short-fast; authority-form CONNECT must succeed.
+        for conn in [b"CONNECT /bad HTTP/1.1\r\nHost: ex.com\r\n\r\n".as_slice(), b"CONNECT ex.com:443 HTTP/1.1\r\nHost: ex.com:443\r\n\r\n"] {
+            check_req_sec_parity(conn, &strict, true);
+            let mut r_res = SRequest::default();
+            let mut cur = ParseCursor::new();
+            let single = span::parse_request_secure(conn, &mut SRequest::default(), &strict);
+            assert_eq!(span::parse_request_secure_resume(conn, &mut r_res, &mut cur, &strict), single);
+        }
+        // Non-200 responses: ASCII, empty, >31B, tab, obs-text (non-ASCII), and multi-space leniency.
+        let long_reason = "R".repeat(48);
+        let long_resp = format!("HTTP/1.1 503 {long_reason}\r\nContent-Length: 0\r\n\r\n");
+        let obs_resp = b"HTTP/1.1 418 Caf\xe9\r\nContent-Length: 0\r\n\r\n";
+        for &(raw, exp_code, exp_compat_reason) in &[
+            (b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".as_slice(), 404u16, "Not Found"),
+            (b"HTTP/1.1 204 \r\n\r\n".as_slice(), 204, ""),
+            (b"HTTP/1.1 204\r\n\r\n".as_slice(), 204, ""),
+            (long_resp.as_bytes(), 503, long_reason.as_str()),
+            (b"HTTP/1.1 200 O\tK\r\nContent-Length: 0\r\n\r\n".as_slice(), 200, "O\tK"),
+            (obs_resp.as_slice(), 418, ""),
+        ] {
+            let (mut sresp, mut rhs, mut rres) = (SResponse::default(), [EMPTY_HEADER; 8], SResponse::default());
+            let n = span::parse_response(raw, &mut sresp).unwrap();
+            let mut cresp = Response::new(&mut rhs);
+            assert_eq!(cresp.parse(raw), Ok(Status::Complete(n)));
+            assert_eq!((cresp.code, cresp.reason, sresp.code), (Some(exp_code), Some(exp_compat_reason), exp_code));
+            assert_eq!(span::parse_response_resume(raw, &mut rres, &mut ParseCursor::new()), Ok(n));
+            for split in 1..raw.len() {
+                let (mut inc, mut cur) = (SResponse::default(), ParseCursor::new());
+                assert_eq!(span::parse_response_resume(&raw[..split], &mut inc, &mut cur), Err(SErr::Incomplete));
+                assert_eq!(span::parse_response_resume(raw, &mut inc, &mut cur), Ok(n));
+                assert_eq!((inc.code, inc.reason), (sresp.code, sresp.reason));
+            }
+        }
+        let multi_sp = b"HTTP/1.1  200  OK\r\nContent-Length: 0\r\n\r\n";
+        let mut lax_sp = SecureConfig::default(); lax_sp.allow_multiple_spaces_in_response_status_delimiters = true;
+        assert!(matches!(span::parse_response_secure(multi_sp, &mut SResponse::default(), &lax_sp), Ok(SecureResponseStatus::Complete(_))));
+        // Secure Host: host:port, IPv4, IPv4:port, trailing dot, and invalid ports/IPv4.
+        for host in [
+            "example.com:8080", "127.0.0.1", "127.0.0.1:8090", "example.com.", "example.com:0", "example.com:65535",
+            "example.com:65536", "example.com:abc", "example.com:", "example.com::80", "01.2.3.4", "256.1.1.1", "127.0.0.1.",
+        ] {
+            let short = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let long = format!("GET /api/v1/resource/items?page=1 HTTP/1.1\r\nHost: {host}\r\nUser-Agent: test-agent/1.0\r\nAccept: */*\r\n\r\n");
+            check_req_sec_parity(short.as_bytes(), &strict, true);
+            check_req_sec_parity(long.as_bytes(), &strict, true);
+        }
+        // >64 headers exercises sec_ok fallback cleanly.
+        let mut h70 = Vec::from(b"GET /many HTTP/1.1\r\nHost: api.example.com\r\n".as_slice());
+        for i in 0..68 { h70.extend_from_slice(format!("X-H-{i:02}: v{i}\r\n").as_bytes()); }
+        h70.extend_from_slice(b"\r\n");
+        let cfg70 = mk_sec_cfg(|c| c.max_headers = 80);
+        let mut req70 = RequestN::<80>::default();
+        let Ok(SecureStatus::Complete(out70)) = span::parse_request_secure(&h70, &mut req70, &cfg70) else { panic!("expected Complete for 70 headers") };
+        assert_eq!(out70.header_count, 69);
+    }
 }
