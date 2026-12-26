@@ -31,71 +31,30 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
-#[cfg(feature = "alloc")]
-mod arena;
-pub mod auth;
-#[doc(hidden)]
-pub mod binary_http;
-pub mod browser_sec;
-mod codec;
-pub mod content_disposition;
-pub mod cookie;
-pub mod cors;
-#[cfg(feature = "alloc")]
-mod extensions;
-pub mod forwarded;
-#[cfg(feature = "alloc")]
-mod head;
-#[cfg(feature = "alloc")]
-mod header_map;
-mod hsts;
-mod http1_encode;
-#[doc(hidden)]
-pub mod huffman;
-mod known_header;
-mod priority;
-pub mod range;
-mod sink;
-mod typed;
-mod types;
-pub mod uri;
-mod validate;
-pub mod websocket;
-
-pub use binary_http::RequestMethod;
-pub use codec::{capsule, prefixed_int, varint, IndexingMode};
-#[cfg(feature = "alloc")]
-pub use extensions::Extensions;
-#[cfg(feature = "alloc")]
-pub use head::{sanitize_hop_by_hop, RequestHead, ResponseHead};
-#[cfg(feature = "alloc")]
-pub use header_map::{Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, VacantEntry};
-pub use hsts::{parse_hsts, HstsError, StrictTransportSecurity};
-pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head, encode_http1_response_head_version, Http1EncodeError};
-#[cfg(feature = "alloc")]
-pub use http1_encode::{encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version};
-pub use known_header::{classify_known_header, is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
-pub use priority::{sfv, ExtensiblePriority};
-pub use range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
-#[cfg(feature = "alloc")]
-pub use sink::BoundedVecSink;
-pub use sink::{ByteSink, SinkOverflow, SliceSink};
-pub use typed::{decode_combined, CombinableTypedHeader, TypedHeader, TypedHeaderName, TypedInsertError};
-pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
-pub use validate::{
-    is_forbidden_trailer_known, is_forbidden_trailer_name, validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers,
-    FramingState,
-};
-#[doc(hidden)]
-pub use validate::{matches_obfuscated_header, OBF_CONN, OBF_FRAMING, OBF_TRAILER};
-
-pub(crate) use http1_encode::http1_status_prefix;
-pub(crate) use types::{is_connect_2xx, is_no_body_response};
-use validate::NameKind;
-
 #[doc(hidden)]
 #[macro_export]
 macro_rules! compact_items { ($($i:item)*) => { $($i)* }; }
+compact_items! {
+    #[cfg(feature = "alloc")] mod arena; pub mod auth; #[doc(hidden)] pub mod binary_http; pub mod browser_sec; mod codec; pub mod content_disposition; pub mod cookie; pub mod cors; #[cfg(feature = "alloc")] mod extensions; pub mod forwarded; #[cfg(feature = "alloc")] mod head; #[cfg(feature = "alloc")] mod header_map; mod hsts; mod http1_encode; #[doc(hidden)] pub mod huffman; mod known_header; mod priority; pub mod range; mod sink; mod typed; mod types; pub mod uri; mod validate; pub mod websocket;
+    pub use binary_http::RequestMethod; pub use codec::{capsule, prefixed_int, varint, IndexingMode};
+    #[cfg(feature = "alloc")] pub use extensions::Extensions; #[cfg(feature = "alloc")] pub use head::{sanitize_hop_by_hop, RequestHead, ResponseHead};
+    #[cfg(feature = "alloc")] pub use header_map::{Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, VacantEntry};
+    pub use hsts::{parse_hsts, HstsError, StrictTransportSecurity}; pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head, encode_http1_response_head_version, Http1EncodeError};
+    #[cfg(feature = "alloc")] pub use http1_encode::{encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version};
+    pub use known_header::{classify_known_header, is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
+    pub use priority::{sfv, ExtensiblePriority}; pub use range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
+    #[cfg(feature = "alloc")] pub use sink::BoundedVecSink; pub use sink::{ByteSink, SinkOverflow, SliceSink};
+    pub use typed::{decode_combined, CombinableTypedHeader, TypedHeader, TypedHeaderName, TypedInsertError}; pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
+    pub use validate::{is_forbidden_trailer_known, is_forbidden_trailer_name, validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, FramingState};
+    #[doc(hidden)] pub use validate::{matches_obfuscated_header, OBF_CONN, OBF_FRAMING, OBF_TRAILER};
+    pub(crate) use http1_encode::http1_status_prefix; pub(crate) use types::{is_connect_2xx, is_no_body_response}; use validate::NameKind;
+    macro_rules! impl_error_display { ($ty:ty { $($var:ident => $msg:literal),+ $(,)? }) => { impl core::fmt::Display for $ty { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { $(Self::$var => $msg,)+ }) } } impl core::error::Error for $ty {} }; }
+    pub(crate) use impl_error_display;
+    macro_rules! doc_err_enum {
+        ($(#[$m:meta])* pub enum $name:ident { $($var:ident => $doc:literal, $msg:literal;)+ }) => { $(#[$m])* pub enum $name { $(#[doc = $doc] $var,)+ } crate::impl_error_display!($name { $($var => $msg),+ }); };
+        ($(#[$m:meta])* pub enum $name:ident { $($var:ident => $doc:literal;)+ }) => { $(#[$m])* pub enum $name { $(#[doc = $doc] $var,)+ } crate::impl_error_display!($name { $($var => $doc),+ }); }; }
+    pub(crate) use doc_err_enum;
+}
 #[doc(hidden)]
 #[macro_export]
 macro_rules! ensure {
@@ -118,30 +77,23 @@ macro_rules! bail_if {
 #[macro_export]
 macro_rules! doc_struct {
     ($(#[$m:meta])* pub struct $name:ident { $($f:ident: $t:ty => $d:literal;)* }) => { $(#[$m])* pub struct $name { $(#[doc = $d] pub $f: $t,)* } };
-    ($(#[$meta:meta])* pub struct $name:ident { $($fdoc:literal => $fvis:vis $f:ident: $ft:ty),* $(,)? }) => { $(#[$meta])* pub struct $name { $(#[doc = $fdoc] $fvis $f: $ft,)* } }; }
+    ($(#[$meta:meta])* pub struct $name:ident { $($fdoc:literal => $fvis:vis $f:ident: $ft:ty),* $(,)? }) => { $(#[$meta])* pub struct $name { $(#[doc = $fdoc] $fvis $f: $ft,)* } };
+}
 #[doc(hidden)]
 #[macro_export]
 macro_rules! doc_enum {
     ($(#[$m:meta])* pub enum $name:ident { $($v:ident $(($($t:ty),*))? => $d:literal;)* }) => { $(#[$m])* pub enum $name { $(#[doc = $d] $v $(($($t),*))?,)* } };
-    ($(#[$meta:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($vdoc:literal => $(#[$vmeta:meta])* $var:ident $({ $($fdoc:literal => $f:ident: $ft:ty),* $(,)? })? $(($($tt:ty),*))?;)* }) => {
-        $(#[$meta])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $(#[$vmeta])* $var $({ $(#[doc = $fdoc] $f: $ft,)* })? $(($($tt,)*))?,)* } }; }
+    ($(#[$meta:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($vdoc:literal => $(#[$vmeta:meta])* $var:ident $({ $($fdoc:literal => $f:ident: $ft:ty),* $(,)? })? $(($($tt:ty),*))?;)* }) => { $(#[$meta])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $(#[$vmeta])* $var $({ $(#[doc = $fdoc] $f: $ft,)* })? $(($($tt,)*))?,)* } };
+}
 #[doc(hidden)]
 #[macro_export]
 macro_rules! pub_consts { ($($doc:literal => $name:ident: $ty:ty = $val:expr;)*) => { $(#[doc = $doc] pub const $name: $ty = $val;)* }; }
 #[doc(hidden)]
 #[macro_export]
-macro_rules! impl_default {
-    ($ty:ty => $expr:expr) => { impl Default for $ty { #[inline] fn default() -> Self { $expr } } };
-    ($($ty:ty => $expr:expr;)+) => { $(impl Default for $ty { #[inline] fn default() -> Self { $expr } })+ }; }
-macro_rules! impl_error_display { ($ty:ty { $($var:ident => $msg:literal),+ $(,)? }) => {
-    impl core::fmt::Display for $ty { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { $(Self::$var => $msg,)+ }) } }
-    impl core::error::Error for $ty {} }; }
-pub(crate) use impl_error_display;
+macro_rules! impl_default { ($ty:ty => $expr:expr) => { impl Default for $ty { #[inline] fn default() -> Self { $expr } } }; ($($ty:ty => $expr:expr;)+) => { $(impl Default for $ty { #[inline] fn default() -> Self { $expr } })+ }; }
 #[doc(hidden)]
 #[macro_export]
-macro_rules! doc_struct_enum {
-    ($(#[$m:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($var:ident => $vdoc:literal { $($field:ident: $ty:ty => $fdoc:literal,)* })* }) => {
-        $(#[$m])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $var { $(#[doc = $fdoc] $field: $ty,)* },)* } }; }
+macro_rules! doc_struct_enum { ($(#[$m:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($var:ident => $vdoc:literal { $($field:ident: $ty:ty => $fdoc:literal,)* })* }) => { $(#[$m])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $var { $(#[doc = $fdoc] $field: $ty,)* },)* } }; }
 #[doc(hidden)]
 #[macro_export]
 macro_rules! pub_getters {
@@ -150,7 +102,8 @@ macro_rules! pub_getters {
     ($(#[$a:meta])* $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => { #[doc = $doc] $(#[$a])* pub fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body } $crate::pub_getters!($($rest)*); };
     ($($doc:literal => $vis:vis fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)+) => { $(#[doc = $doc] #[inline] $vis fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })+ };
     ($($doc:literal => $vis:vis const fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)+) => { $(#[doc = $doc] #[inline] $vis const fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })+ };
-    ($($doc:literal => $vis:vis fn $name:ident(&mut $this:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? { $($body:tt)* };)+) => { $(#[doc = $doc] #[inline] $vis fn $name(&mut $this $(, $arg: $aty)*) $(-> $ret)? { $($body)* })+ }; }
+    ($($doc:literal => $vis:vis fn $name:ident(&mut $this:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? { $($body:tt)* };)+) => { $(#[doc = $doc] #[inline] $vis fn $name(&mut $this $(, $arg: $aty)*) $(-> $ret)? { $($body)* })+ };
+}
 
 /// Canonical internal SWAR helpers shared across workspace crates.
 #[doc(hidden)]
@@ -169,18 +122,15 @@ pub mod _swar {
     #[doc = "Returns a fresh per-instance randomized hash seed for open-addressed tables.\n\nWith the `std` feature enabled, initial entropy is drawn from `std::collections::hash_map::RandomState`. In `no_std` builds, the fallback mixes stack and static addresses with a per-call atomic counter via `splitmix64`; `no_std` deployments without ASLR handling untrusted input should pass a CSPRNG-derived seed explicitly via `HeaderMap::with_seed` (or the corresponding `with_seed` map/set constructor)."]
     #[doc(hidden)] #[cold] #[inline(never)] pub fn next_intmap_seed() -> u64 {
         use core::sync::atomic::Ordering;
-        let call_ctr = INTMAP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let prev = INTMAP_SEED.load(Ordering::Relaxed);
-        let stack_addr = (&prev as *const u64 as usize) as u64;
-        let static_addr = (&INTMAP_SEED as *const core::sync::atomic::AtomicU64 as usize) as u64;
+        let (call_ctr, prev) = (INTMAP_COUNTER.fetch_add(1, Ordering::Relaxed), INTMAP_SEED.load(Ordering::Relaxed));
+        let (stack_addr, static_addr) = ((&prev as *const u64 as usize) as u64, (&INTMAP_SEED as *const core::sync::atomic::AtomicU64 as usize) as u64);
         if prev == 0 {
             let entropy = splitmix64(0x243f_6a88_85a3_08d3u64 ^ stack_addr) ^ splitmix64(static_addr.rotate_left(17) ^ call_ctr);
             #[cfg(feature = "std")] let entropy = { use core::hash::{BuildHasher, Hasher}; let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_u64(entropy); entropy ^ h.finish() };
             let _ = INTMAP_SEED.compare_exchange(0, splitmix64(entropy) | 1, Ordering::Relaxed, Ordering::Relaxed);
         }
         let state = INTMAP_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-        splitmix64(state ^ splitmix64(call_ctr ^ stack_addr.rotate_left(23) ^ static_addr.rotate_right(11))) | 1
-    }
+        splitmix64(state ^ splitmix64(call_ctr ^ stack_addr.rotate_left(23) ^ static_addr.rotate_right(11))) | 1 }
     #[doc = "Lowercase ASCII hexadecimal digit lookup table."] pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
     #[doc = "Uppercase ASCII hexadecimal digit lookup table."] pub const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     #[doc = "Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."] #[inline(always)] pub const fn word_has_mask(w: u64, c: u8) -> u64 { let z = w ^ (c as u64 * 0x0101_0101_0101_0101); z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8 }
@@ -206,30 +156,21 @@ pub mod _swar {
     #[doc = "Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`."] #[inline(always)] pub fn validate_token_name(name: &[u8]) -> Option<bool> { if name.is_empty() { None } else { super::tchar_name_valid_no_us(name).ok() } }
     const P10_CONST: [u64; 20] = [0, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000];
     static P10: [u64; 20] = P10_CONST;
-    #[doc = "Returns the decimal digit count of `n` in O(1) time."] #[inline(always)] pub const fn u64_dec_len(n: u64) -> u64 {
-        let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12; (t + (n >= P10_CONST[t]) as usize) as u64 }
-    #[inline(always)] fn u64_dec_len_rt(n: u64) -> usize {
-        let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12; t + (n >= P10[t]) as usize }
+    #[doc = "Returns the decimal digit count of `n` in O(1) time."] #[inline(always)] pub const fn u64_dec_len(n: u64) -> u64 { let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12; (t + (n >= P10_CONST[t]) as usize) as u64 }
+    #[inline(always)] fn u64_dec_len_rt(n: u64) -> usize { let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12; t + (n >= P10[t]) as usize }
     #[doc = "Skips ASCII OWS (`' '` / `'\\t'`) starting at `i`."] #[inline(always)] pub fn skip_ows(s: &[u8], i: usize) -> usize { super::skip_ows(s, i) }
     #[doc = "Splits `s` on the first `delim` byte using SWAR 8-byte scanning."] #[inline(always)] pub fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) { super::split_byte_swar(s, delim) }
     #[doc = "Scans an RFC 9110 quoted-string body starting at `i`, returning the index of the closing `\"`."] #[inline(always)] pub fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> { super::scan_quoted_checked(s, i, super::is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1) }
     #[doc = "200-byte two-digit ASCII decimal lookup table (`00`..`99`)."] pub const DEC_PAIRS: &[u8; 200] = super::DEC_PAIRS;
     #[doc = "Formats `v` as ASCII decimal into an uninitialized slice `dst` without `unsafe`, returning bytes written or `None` if `dst` is too small."] #[inline(always)] pub fn write_u64_uninit(mut v: u64, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
         if v < 10 { dst.first_mut()?.write(b'0' + v as u8); return Some(1); }
-        if v < 100 { let i = (v as usize) * 2; let out = dst.get_mut(..2)?; out[0].write(DEC_PAIRS[i]); out[1].write(DEC_PAIRS[i + 1]); return Some(2); }
-        let mut tmp = [core::mem::MaybeUninit::<u8>::uninit(); 20];
-        let mut p = 20usize;
+        if v < 100 { let (i, out) = ((v as usize) * 2, dst.get_mut(..2)?); out[0].write(DEC_PAIRS[i]); out[1].write(DEC_PAIRS[i + 1]); return Some(2); }
+        let (mut tmp, mut p) = ([core::mem::MaybeUninit::<u8>::uninit(); 20], 20usize);
         while v >= 100 { let rem = (v % 100) as usize * 2; v /= 100; p -= 2; tmp[p].write(DEC_PAIRS[rem]); tmp[p + 1].write(DEC_PAIRS[rem + 1]); }
-        if v >= 10 { let rem = (v as usize) * 2; p -= 2; tmp[p].write(DEC_PAIRS[rem]); tmp[p + 1].write(DEC_PAIRS[rem + 1]); }
-        else { p -= 1; tmp[p].write(b'0' + v as u8); }
-        let n = 20 - p;
-        dst.get_mut(..n)?.copy_from_slice(&tmp[p..20]);
-        Some(n) }
+        if v >= 10 { let rem = (v as usize) * 2; p -= 2; tmp[p].write(DEC_PAIRS[rem]); tmp[p + 1].write(DEC_PAIRS[rem + 1]); } else { p -= 1; tmp[p].write(b'0' + v as u8); }
+        let n = 20 - p; dst.get_mut(..n)?.copy_from_slice(&tmp[p..20]); Some(n) }
     #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) }
-    #[doc = "Formats `v` as ASCII decimal into `dst`, returning the number of bytes written or `None` if `dst` is too small."] #[inline(always)] pub fn write_u64_slice(v: u64, dst: &mut [u8]) -> Option<usize> {
-        let n = u64_dec_len_rt(v);
-        super::fmt_u64_back(v, dst.get_mut(..n)?);
-        Some(n) }
+    #[doc = "Formats `v` as ASCII decimal into `dst`, returning the number of bytes written or `None` if `dst` is too small."] #[inline(always)] pub fn write_u64_slice(v: u64, dst: &mut [u8]) -> Option<usize> { let n = u64_dec_len_rt(v); super::fmt_u64_back(v, dst.get_mut(..n)?); Some(n) }
     #[doc = "Returns `true` when `b` is a forbidden RFC 9110 control byte (`< 0x20` except `\\t`, or `0x7F`)."] #[inline(always)] pub const fn is_ctl_byte(b: u8) -> bool { super::is_ctl_byte(b) }
     #[doc = "Returns `true` when `b` is a valid HTTP/1.x field-value byte (strict RFC 9110 or relaxed non-NUL/CR/LF)."] #[inline(always)] pub const fn is_val_byte(b: u8, relaxed: bool) -> bool { if relaxed { b != 0 && b != b'\r' && b != b'\n' } else { !super::is_ctl_byte(b) } }
     #[doc = "Walks RFC 9110 quoted-string body bytes unescaping quoted-pairs, calling `f` for each decoded byte."] #[inline(always)] pub fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> { super::walk_quoted_chunks(raw, bad, ctl_err, syn_err, |chunk| { for &b in chunk { f(b)?; } Ok(()) }) }
@@ -252,22 +193,10 @@ compact_items! {
     #[inline(always)] pub(crate) const fn eq_ascii_lower_const<const N: usize>(a: &[u8], lower: &[u8; N]) -> bool {
         if a.len() != N { return false; } let mut i = 0; while i < N { let (c, l) = (a[i], lower[i]); if l >= b'a' && l <= b'z' { if (c | 0x20) != l { return false; } } else if c != l { return false; } i += 1; } true }
     #[inline(always)] pub(crate) fn eq_ascii_ci_fast(a: &[u8], b: &[u8]) -> bool {
-        let len = a.len(); if len != b.len() { return false; } let mut i = 0usize; while i + 8 <= len {
-            let (wa, wb) = (read_le_u64(a, i), read_le_u64(b, i)); let diff = wa ^ wb;
-            if diff != 0 {
-                if (diff & !0x2020_2020_2020_2020) != 0 { return false; }
-                let lc = wa | 0x2020_2020_2020_2020; let lo = lc & 0x7f7f_7f7f_7f7f_7f7f;
-                if ((diff << 2) & !((!lc) & (lo + 0x1f1f_1f1f_1f1f_1f1f) & !(lo + 0x0505_0505_0505_0505) & 0x8080_8080_8080_8080)) != 0 { return false; }
-            } i += 8;
-        } while i < len { if !a[i].eq_ignore_ascii_case(&b[i]) { return false; } i += 1; } true }
-    #[inline(always)] pub(crate) fn is_standard_method(m: &[u8]) -> bool {
-        match m.len() {
-            3 => m == b"GET" || m == b"PUT",
-            4 => matches!(read_le_u32(m, 0), w if w == u32::from_le_bytes(*b"POST") || w == u32::from_le_bytes(*b"HEAD")),
-            5 => m == b"PATCH" || m == b"TRACE",
-            6 => m == b"DELETE",
-            7 => m == b"OPTIONS" || m == b"CONNECT",
-            _ => false, } }
+        let len = a.len(); if len != b.len() { return false; } let mut i = 0usize;
+        while i + 8 <= len { let (wa, wb) = (read_le_u64(a, i), read_le_u64(b, i)); let diff = wa ^ wb; if diff != 0 { if (diff & !0x2020_2020_2020_2020) != 0 { return false; } let lc = wa | 0x2020_2020_2020_2020; let lo = lc & 0x7f7f_7f7f_7f7f_7f7f; if ((diff << 2) & !((!lc) & (lo + 0x1f1f_1f1f_1f1f_1f1f) & !(lo + 0x0505_0505_0505_0505) & 0x8080_8080_8080_8080)) != 0 { return false; } } i += 8; }
+        while i < len { if !a[i].eq_ignore_ascii_case(&b[i]) { return false; } i += 1; } true }
+    #[inline(always)] pub(crate) fn is_standard_method(m: &[u8]) -> bool { match m.len() { 3 => m == b"GET" || m == b"PUT", 4 => matches!(read_le_u32(m, 0), w if w == u32::from_le_bytes(*b"POST") || w == u32::from_le_bytes(*b"HEAD")), 5 => m == b"PATCH" || m == b"TRACE", 6 => m == b"DELETE", 7 => m == b"OPTIONS" || m == b"CONNECT", _ => false } }
     #[inline(always)] pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool { eq_ascii_4(s, off, b"host") }
     #[inline(always)] pub(crate) fn is_connection_name_10(s: &[u8], off: usize) -> bool { eq_ascii_8(s, off, b"connecti") && (read_le_u16(s, off + 8) | 0x2020) == u16::from_le_bytes(*b"on") }
     #[doc = "The RFC 9110 tchar table, used for header-name validation."] pub const TE_TOKEN_CHARS: [bool; 256] = { let (mut t, mut i) = ([false; 256], 0usize); while i < 256 { (t[i], i) = (matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'), i + 1); } t };
@@ -283,22 +212,17 @@ compact_items! {
         let (mut t, mut i) = ([0u16; 256], 0usize); while i < 256 {
             let b = i as u8;
             let pchar: u16 = match b { b'%' => 3, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' => 1, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'[' | b']' => 2, _ => 0 };
-            let ows = matches!(b, b' ' | b'\t');
-            let tchar = TE_TOKEN_CHARS[i];
-            let not_lt = !tchar || b.is_ascii_uppercase();
-            let mut f = pchar;
+            let (ows, tchar) = (matches!(b, b' ' | b'\t'), TE_TOKEN_CHARS[i]); let mut f = pchar;
             if tchar { f |= CF_AUTH_TCHAR; }
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') { f |= CF_URI_UNRES; }
+            if !tchar || b.is_ascii_uppercase() { f |= CF_CC_NOT_LOWER_TCHAR; }
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') { f |= CF_URI_UNRES | CF_AUTH_T68; } else if matches!(b, b'+' | b'/') { f |= CF_AUTH_T68; }
             if ows { f |= CF_AUTH_OWS_COMMA | CF_CC_OWS; } else if b == b',' { f |= CF_AUTH_OWS_COMMA; }
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/') { f |= CF_AUTH_T68; }
             if matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E) { f |= CF_COOKIE; }
             if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*') { f |= CF_SFV_KEY; }
             if tchar || matches!(b, b':' | b'/') { f |= CF_SFV_TOKEN; }
             if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/') { f |= CF_SFV_B64; }
-            if not_lt { f |= CF_CC_NOT_LOWER_TCHAR; }
             if b == b'_' { f |= CF_CC_UNDERSCORE; }
-            if pchar != 1 { f |= CF_CC_NOT_PCHAR; }
-            (t[i], i) = (f, i + 1);
+            if pchar != 1 { f |= CF_CC_NOT_PCHAR; } (t[i], i) = (f, i + 1);
         } t };
     pub(crate) static CHAR_FLAGS: [u16; 256] = CHAR_FLAGS_CONST;
     #[derive(Clone, Copy, Debug)] pub(crate) struct Utf8ByteStepper { need: u8, lo: u8, hi: u8 }
@@ -306,92 +230,45 @@ compact_items! {
         #[inline(always)] pub const fn new() -> Self { Self { need: 0, lo: 0x80, hi: 0xBF } }
         #[inline(always)] pub fn push(&mut self, b: u8) -> bool {
             if self.need == 0 {
-                match b {
-                    0x00..=0x7F => true, 0xC2..=0xDF => { (self.need, self.lo, self.hi) = (1, 0x80, 0xBF); true }
-                    0xE0 => { (self.need, self.lo, self.hi) = (2, 0xA0, 0xBF); true }
-                    0xE1..=0xEC | 0xEE..=0xEF => { (self.need, self.lo, self.hi) = (2, 0x80, 0xBF); true }
-                    0xED => { (self.need, self.lo, self.hi) = (2, 0x80, 0x9F); true }
-                    0xF0 => { (self.need, self.lo, self.hi) = (3, 0x90, 0xBF); true }
-                    0xF1..=0xF3 => { (self.need, self.lo, self.hi) = (3, 0x80, 0xBF); true }
-                    0xF4 => { (self.need, self.lo, self.hi) = (3, 0x80, 0x8F); true }
-                    _ => false, }
+                let Some((n, lo, hi)) = (match b { 0x00..=0x7F => return true, 0xC2..=0xDF => Some((1, 0x80, 0xBF)), 0xE0 => Some((2, 0xA0, 0xBF)), 0xE1..=0xEC | 0xEE..=0xEF => Some((2, 0x80, 0xBF)), 0xED => Some((2, 0x80, 0x9F)), 0xF0 => Some((3, 0x90, 0xBF)), 0xF1..=0xF3 => Some((3, 0x80, 0xBF)), 0xF4 => Some((3, 0x80, 0x8F)), _ => None }) else { return false };
+                (self.need, self.lo, self.hi) = (n, lo, hi); true
             } else { if b < self.lo || b > self.hi { return false; } (self.need, self.lo, self.hi) = (self.need - 1, 0x80, 0xBF); true } }
         #[inline(always)] pub const fn is_complete(self) -> bool { self.need == 0 } }
     pub(crate) static LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0usize); while l <= 16 { let mut i = 0; while i < l { t[l][i] = 0xff; i += 1; } l += 1; } t }; pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
     #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i } #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) } #[inline(always)] pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize { while i < s.len() && TE_TOKEN_CHARS_STATIC[s[i] as usize] { i += 1; } i }
     #[inline(always)] pub(crate) fn walk_quoted_chunks<'a, E: Copy>(raw: &'a [u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), E>) -> Result<(), E> {
-        let mut i = 0usize; while i < raw.len() {
-            let next = scan_clean_quoted(raw, i); if next > i { on_slice(&raw[i..next])?; }
-            if next == raw.len() { break; } let b = raw[next];
-            if b == b'\\' { let &c = raw.get(next + 1).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); on_slice(&raw[next + 1..next + 2])?; i = next + 2; }
-            else if b == b'"' { return Err(syn_err); }
-            else { bail_if!(bad(b), ctl_err); on_slice(&raw[next..next + 1])?; i = next + 1; }
-        } Ok(()) }
-    #[inline(always)] pub(crate) fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<usize, E> {
-        if out.is_unbounded() { out.reserve(raw.len()); }
-        sink::write_atomic(out, |s| walk_quoted_chunks(raw, bad, ctl_err, syn_err, |seg| Ok(s.try_extend_from_slice(seg)?))) }
+        let mut i = 0usize; while i < raw.len() { let next = scan_clean_quoted(raw, i); if next > i { on_slice(&raw[i..next])?; }
+        if next == raw.len() { break; } let b = raw[next]; if b == b'\\' { let &c = raw.get(next + 1).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); on_slice(&raw[next + 1..next + 2])?; i = next + 2; } else if b == b'"' { return Err(syn_err); } else { bail_if!(bad(b), ctl_err); on_slice(&raw[next..next + 1])?; i = next + 1; } } Ok(()) }
+    #[inline(always)] pub(crate) fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<usize, E> { if out.is_unbounded() { out.reserve(raw.len()); } sink::write_atomic(out, |s| walk_quoted_chunks(raw, bad, ctl_err, syn_err, |seg| Ok(s.try_extend_from_slice(seg)?))) }
     pub(crate) const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
-    #[inline(always)] pub(crate) fn fmt_u64_back(mut u: u64, buf: &mut [u8]) -> usize {
-        let mut i = buf.len();
-        while u >= 100 { let rem = (u % 100) as usize * 2; u /= 100; i -= 2; buf[i] = DEC_PAIRS[rem]; buf[i + 1] = DEC_PAIRS[rem + 1]; }
-        if u >= 10 { let rem = (u as usize) * 2; i -= 2; buf[i] = DEC_PAIRS[rem]; buf[i + 1] = DEC_PAIRS[rem + 1]; } else { i -= 1; buf[i] = b'0' + u as u8; }
-        i }
-    #[inline(always)] fn write_dec_sink<S: ByteSink + ?Sized>(u: u64, neg: bool, out: &mut S) -> Result<(), SinkOverflow> {
-        let mut buf = [0u8; 21]; let mut i = fmt_u64_back(u, &mut buf);
-        if neg { i -= 1; buf[i] = b'-'; } out.try_extend_from_slice(&buf[i..]) }
+    #[inline(always)] pub(crate) fn fmt_u64_back(mut u: u64, buf: &mut [u8]) -> usize { let mut i = buf.len(); while u >= 100 { let rem = (u % 100) as usize * 2; u /= 100; i -= 2; (buf[i], buf[i + 1]) = (DEC_PAIRS[rem], DEC_PAIRS[rem + 1]); }
+    if u >= 10 { let rem = (u as usize) * 2; i -= 2; (buf[i], buf[i + 1]) = (DEC_PAIRS[rem], DEC_PAIRS[rem + 1]); } else { i -= 1; buf[i] = b'0' + u as u8; } i }
+    #[inline(always)] fn write_dec_sink<S: ByteSink + ?Sized>(u: u64, neg: bool, out: &mut S) -> Result<(), SinkOverflow> { let mut buf = [0u8; 21]; let mut i = fmt_u64_back(u, &mut buf); if neg { i -= 1; buf[i] = b'-'; } out.try_extend_from_slice(&buf[i..]) }
     #[inline(always)] pub(crate) fn write_u64_sink<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), SinkOverflow> { write_dec_sink(v, false, out) } #[inline(always)] pub(crate) fn write_i64_sink<S: ByteSink + ?Sized>(v: i64, out: &mut S) -> Result<(), SinkOverflow> { write_dec_sink(v.unsigned_abs(), v < 0, out) }
     #[inline(always)] pub(crate) fn byte_mask_16(c: &[u8; 16], target: u8) -> u16 { let mut m = 0u16; for (i, &b) in c.iter().enumerate() { m |= u16::from(b == target) << i; } m }
-    #[inline(always)] pub(crate) fn scan_all_16(s: &[u8], f: impl Fn(&[u8; 16]) -> [u8; 16]) -> bool {
-        let ((chunks, rem), mut acc) = (s.as_chunks::<16>(), [0u8; 16]); for c in chunks { acc = or16(acc, f(c)); }
-        if !rem.is_empty() { acc = or16(acc, f(chunk16(s, s.len() - 16))); } !is_nonzero16(acc) }
-    #[inline(always)] pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize {
-        while i + 8 <= s.len() { let w = read_le_u64(s, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\'); if m != 0 { return i + (m.trailing_zeros() >> 3) as usize; } i += 8; }
-        while i < s.len() { let b = s[i]; if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' { break; } i += 1; } i }
-    #[inline(always)] pub(crate) fn scan_quoted_checked<E: Copy>(s: &[u8], start: usize, bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E) -> Result<(&[u8], usize, bool), E> {
-        let (mut i, mut esc) = (start, false); loop {
-            i = scan_clean_quoted(s, i); let &b = s.get(i).ok_or(syn_err)?;
-            if b == b'"' { return Ok((&s[start..i], i + 1, esc)); } else if b == b'\\' { let &c = s.get(i + 1).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); (esc, i) = (true, i + 2); } else { bail_if!(bad(b), ctl_err); i += 1; } } }
+    #[inline(always)] pub(crate) fn scan_all_16(s: &[u8], f: impl Fn(&[u8; 16]) -> [u8; 16]) -> bool { let ((chunks, rem), mut acc) = (s.as_chunks::<16>(), [0u8; 16]); for c in chunks { acc = or16(acc, f(c)); }
+    if !rem.is_empty() { acc = or16(acc, f(chunk16(s, s.len() - 16))); } !is_nonzero16(acc) }
+    #[inline(always)] pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize { while i + 8 <= s.len() { let w = read_le_u64(s, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\'); if m != 0 { return i + (m.trailing_zeros() >> 3) as usize; } i += 8; } while i < s.len() { let b = s[i]; if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' { break; } i += 1; } i }
+    #[inline(always)] pub(crate) fn scan_quoted_checked<E: Copy>(s: &[u8], start: usize, bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E) -> Result<(&[u8], usize, bool), E> { let (mut i, mut esc) = (start, false); loop { i = scan_clean_quoted(s, i); let &b = s.get(i).ok_or(syn_err)?; if b == b'"' { return Ok((&s[start..i], i + 1, esc)); } else if b == b'\\' { let &c = s.get(i + 1).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); (esc, i) = (true, i + 2); } else { bail_if!(bad(b), ctl_err); i += 1; } } }
     #[inline(always)] pub(crate) const fn wymix(a: u64, b: u64) -> u64 { let r = (a as u128).wrapping_mul(b as u128); (r as u64) ^ ((r >> 64) as u64) }
     #[inline(always)] pub(crate) fn hash_bytes_wy<const LOWER_CASE: bool>(bytes: &[u8], seed: u64) -> u64 {
         const K0: u64 = 0xa076_1d64_78bd_642f; const K1: u64 = 0xe703_7ed1_a0b4_28db;
-        let mask64 = if LOWER_CASE { _swar::LOWER } else { 0 };
-        let mask32 = if LOWER_CASE { 0x2020_2020u32 } else { 0 };
-        let mask8 = if LOWER_CASE { 0x20u8 } else { 0 };
-        let (len, mut h) = (bytes.len(), seed ^ K0);
+        let (mask64, mask32, mask8, len, mut h) = (if LOWER_CASE { _swar::LOWER } else { 0 }, if LOWER_CASE { 0x2020_2020u32 } else { 0 }, if LOWER_CASE { 0x20u8 } else { 0 }, bytes.len(), seed ^ K0);
         let (a, b) = if len >= 8 {
             if len <= 16 { (read_le_u64(bytes, 0) | mask64, read_le_u64(bytes, len - 8) | mask64) }
-            else {
-                let mut i = 0;
-                while i + 16 <= len { h = wymix((read_le_u64(bytes, i) | mask64) ^ h, (read_le_u64(bytes, i + 8) | mask64) ^ K1); i += 16; }
-                (read_le_u64(bytes, len - 16) | mask64, read_le_u64(bytes, len - 8) | mask64)
-            }
+            else { let mut i = 0; while i + 16 <= len { h = wymix((read_le_u64(bytes, i) | mask64) ^ h, (read_le_u64(bytes, i + 8) | mask64) ^ K1); i += 16; } (read_le_u64(bytes, len - 16) | mask64, read_le_u64(bytes, len - 8) | mask64) }
         } else if len >= 4 { ((read_le_u32(bytes, 0) | mask32) as u64, (read_le_u32(bytes, len - 4) | mask32) as u64) }
-        else if len > 0 { ((((bytes[0] | mask8) as u64) << 16) | (((bytes[len >> 1] | mask8) as u64) << 8) | ((bytes[len - 1] | mask8) as u64), 0) }
-        else { (0, 0) };
+        else if len > 0 { ((((bytes[0] | mask8) as u64) << 16) | (((bytes[len >> 1] | mask8) as u64) << 8) | ((bytes[len - 1] | mask8) as u64), 0) } else { (0, 0) };
         wymix(wymix(a ^ h, b ^ K1) ^ (len as u64).wrapping_mul(K0), K0 ^ seed) }
     #[inline] pub(crate) fn parse_u64_decimal<E: Copy>(b: &[u8], bad_digit: E, overflow: E) -> Result<u64, E> {
-        ensure!(!b.is_empty(), bad_digit);
-        if b.len() <= 19 { return parse_cl_le19(b).ok_or(bad_digit); }
-        let mut v = 0u64;
-        for &c in b {
-            let d = c.wrapping_sub(b'0');
-            ensure!(d <= 9, bad_digit);
-            v = v.checked_mul(10).and_then(|x| x.checked_add(d as u64)).ok_or(overflow)?;
-        }
-        Ok(v) }
+        ensure!(!b.is_empty(), bad_digit); if b.len() <= 19 { return parse_cl_le19(b).ok_or(bad_digit); }
+        let mut v = 0u64; for &c in b { let d = c.wrapping_sub(b'0'); ensure!(d <= 9, bad_digit); v = v.checked_mul(10).and_then(|x| x.checked_add(d as u64)).ok_or(overflow)?; } Ok(v) }
     #[inline(always)] pub(crate) fn write_raw_quoted<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(val: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<(), E> {
-        out.try_push(b'"')?; let mut i = 0usize; while i < val.len() {
-            let next = scan_clean_quoted(val, i); if next > i { out.try_extend_from_slice(&val[i..next])?; }
-            if next == val.len() { break; } let b = val[next];
-            if b == b'\\' { let &c = val.get(next + 1).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); out.try_extend_from_slice(&val[next..next + 2])?; i = next + 2; }
-            else if b == b'"' { return Err(syn_err); }
-            else { bail_if!(bad(b), ctl_err); out.try_push(b)?; i = next + 1; }
-        } Ok(out.try_push(b'"')?) }
+        out.try_push(b'"')?; let mut i = 0usize; while i < val.len() { let next = scan_clean_quoted(val, i); if next > i { out.try_extend_from_slice(&val[i..next])?; }
+        if next == val.len() { break; } let b = val[next]; if b == b'\\' { let &c = val.get(next + 1).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); out.try_extend_from_slice(&val[next..next + 2])?; i = next + 2; } else if b == b'"' { return Err(syn_err); } else { bail_if!(bad(b), ctl_err); out.try_push(b)?; i = next + 1; } } Ok(out.try_push(b'"')?) }
     #[inline(always)] pub(crate) fn write_quoted_escaped<S: ByteSink + ?Sized, E: From<SinkOverflow>>(val: &[u8], bad: impl Fn(u8) -> bool, err: E, out: &mut S) -> Result<(), E> {
-        out.try_push(b'"')?; let mut i = 0usize; while i < val.len() {
-            let next = scan_clean_quoted(val, i); if next > i { out.try_extend_from_slice(&val[i..next])?; }
-            if next == val.len() { break; } let b = val[next]; bail_if!(bad(b), err); if b == b'"' || b == b'\\' { out.try_extend_from_slice(&[b'\\', b])?; } else { out.try_push(b)?; } i = next + 1;
-        } Ok(out.try_push(b'"')?) }
+        out.try_push(b'"')?; let mut i = 0usize; while i < val.len() { let next = scan_clean_quoted(val, i); if next > i { out.try_extend_from_slice(&val[i..next])?; }
+        if next == val.len() { break; } let b = val[next]; bail_if!(bad(b), err); if b == b'"' || b == b'\\' { out.try_extend_from_slice(&[b'\\', b])?; } else { out.try_push(b)?; } i = next + 1; } Ok(out.try_push(b'"')?) }
     #[inline(always)] pub(crate) fn find_byte_from(s: &[u8], i: usize, delim: u8) -> usize { i + split_byte_swar(&s[i..], delim).0.len() }
     #[derive(Clone, Debug)] pub(crate) struct StreamCursor<'a> { pub rest: &'a [u8], pub started: bool, pub done: bool }
     impl<'a> StreamCursor<'a> {
@@ -446,17 +323,10 @@ compact_items! {
         let (a, b) = (sl[0], sl[sl.len() - 1]); if (a == b' ') | (a == b'\t') | (b == b' ') | (b == b'\t') { return trim_slice_slow(sl, off); } (sl, off) }
     #[inline(always)] pub(crate) fn host_alpha_fast(v: &[u8]) -> bool {
         let l = v.len(); if !(8..=31).contains(&l) || v[0] == b'.' || v[l - 1] == b'.' { return false; }
-        if l <= 16 {
-            let (w0, w1, bad) = (read_le_u64(v, 0), read_le_u64(v, l - 8), |w: u64| (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'-', b'.'))) & 0x8080_8080_8080_8080);
-            if (bad(w0) | bad(w1)) != 0 { return false; } let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'));
-            return ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) == 0 && !(l == 16 && v[7] == b'.' && v[8] == b'.');
-        } let (c0, c0s, c1, c1s, mut bad) = (chunk16(v, 0), chunk16(v, 1), chunk16(v, l - 16), chunk16(v, l - 17), [0u8; 16]);
-        for i in 0..16 {
-            let (a, b) = (c0[i], c1[i]);
-            bad[i] = (a | 0x20).wrapping_sub(b'a').saturating_sub(25).min(a.wrapping_sub(b'-').saturating_sub(1))
-                | (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(1))
-                | u8::from((a == b'.') & (c0s[i] == b'.')) | u8::from((b == b'.') & (c1s[i] == b'.'));
-        } !is_nonzero16(bad) }
+        if l <= 16 { let (w0, w1, bad) = (read_le_u64(v, 0), read_le_u64(v, l - 8), |w: u64| (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'-', b'.'))) & 0x8080_8080_8080_8080); if (bad(w0) | bad(w1)) != 0 { return false; } let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.')); return ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) == 0 && !(l == 16 && v[7] == b'.' && v[8] == b'.'); }
+        let (c0, c0s, c1, c1s, mut bad) = (chunk16(v, 0), chunk16(v, 1), chunk16(v, l - 16), chunk16(v, l - 17), [0u8; 16]);
+        for i in 0..16 { let (a, b) = (c0[i], c1[i]); bad[i] = (a | 0x20).wrapping_sub(b'a').saturating_sub(25).min(a.wrapping_sub(b'-').saturating_sub(1)) | (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(1)) | u8::from((a == b'.') & (c0s[i] == b'.')) | u8::from((b == b'.') & (c1s[i] == b'.')); }
+        !is_nonzero16(bad) }
     #[doc = "Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3."] #[inline(always)] pub fn host_valid(value: &[u8]) -> bool { (!value.is_empty() && !value[value.len() - 1].is_ascii_digit() && host_alpha_fast(value)) || uri::host_valid_impl(value) }
     #[inline] pub(crate) fn te_list_line(value: &[u8]) -> Option<bool> {
         let (mut last, mut cnt) = (b"".as_slice(), 0usize); let ok = !value.is_empty() && value.split(|&b| b == b',').all(|p| {
