@@ -151,3 +151,78 @@ fn h2_capsule_aliases_seeded_scheduler_and_head_helpers() {
     assert_eq!((rh.status, end_stream, c1 + c2), (200, true, resp_len));
     assert!(cli.header_scratch().iter().any(|(k, v)| k == b"content-type" && v == b"text/plain"));
 }
+
+#[test]
+fn api_symmetry_bytesink_and_seeded_constructors() {
+    use marbhttp_h2::{
+        decode_base64url_no_pad_into, decode_http2_settings_into, decode_int, encode_int, encode_int_into, ByteSink, H2Config, H2Connection, H2Error, H2PriorityScheduler, H2Role, SinkOverflow, SliceSink, StreamPriority,
+        MIN_MAX_FRAME_SIZE,
+    };
+
+    // encode_int_into matches encode_int and enforces SliceSink capacity
+    let mut vec_out = Vec::new();
+    encode_int(1337, 5, 0x20, &mut vec_out);
+    let mut buf = [0u8; 8];
+    let mut sink = SliceSink::new(&mut buf);
+    encode_int_into(1337, 5, 0x20, &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), vec_out.as_slice());
+    assert_eq!(decode_int(sink.as_slice(), 5).unwrap(), (1337, vec_out.len()));
+    let mut tiny = [0u8; 1];
+    assert_eq!(encode_int_into(1337, 5, 0x20, &mut SliceSink::new(&mut tiny)), Err(SinkOverflow));
+
+    // decode_base64url_no_pad_into: SliceSink fast path, rollback on overflow/invalid, and custom ByteSink fallback
+    let mut b64_buf = [0u8; 16];
+    let mut b64_sink = SliceSink::new(&mut b64_buf);
+    b64_sink.try_extend_from_slice(b"pre:").unwrap();
+    let n = decode_base64url_no_pad_into(b"aGVsbG8", &mut b64_sink).unwrap();
+    assert_eq!((n, b64_sink.as_slice()), (5, b"pre:hello".as_slice()));
+    assert_eq!(decode_base64url_no_pad_into(b"!!!!", &mut b64_sink), Err(H2Error::InvalidH2cUpgrade));
+    assert_eq!(b64_sink.as_slice(), b"pre:hello");
+    let mut small = [0u8; 4];
+    let mut small_sink = SliceSink::new(&mut small);
+    assert_eq!(decode_base64url_no_pad_into(b"aGVsbG8", &mut small_sink), Err(H2Error::BufferTooSmall));
+    assert!(small_sink.is_empty());
+
+    struct NoClaimSink(Vec<u8>);
+    impl ByteSink for NoClaimSink {
+        fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+            self.0.push(byte);
+            Ok(())
+        }
+        fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn truncate(&mut self, len: usize) {
+            self.0.truncate(len);
+        }
+    }
+    let mut custom = NoClaimSink(Vec::new());
+    assert_eq!(decode_base64url_no_pad_into(b"aGVsbG8", &mut custom).unwrap(), 5);
+    assert_eq!(custom.0.as_slice(), b"hello");
+
+    // decode_http2_settings_into: valid + overflow rollback
+    let mut sbuf = [0u8; 16];
+    let mut ssink = SliceSink::new(&mut sbuf);
+    ssink.try_push(0xAA).unwrap();
+    let sn = decode_http2_settings_into(b"AAMAAABk", MIN_MAX_FRAME_SIZE, &mut ssink).unwrap();
+    assert_eq!((sn, &ssink.as_slice()[..1], &ssink.as_slice()[1..]), (6, [0xAA].as_slice(), &[0, 3, 0, 0, 0, 100][..]));
+    let mut stiny = [0u8; 4];
+    let mut stiny_sink = SliceSink::new(&mut stiny);
+    assert_eq!(decode_http2_settings_into(b"AAMAAABk", MIN_MAX_FRAME_SIZE, &mut stiny_sink), Err(H2Error::BufferTooSmall));
+    assert!(stiny_sink.is_empty());
+
+    // H2PriorityScheduler alias & seeded constructors
+    let mut sched = H2PriorityScheduler::with_seed(0xCAFE_BABE);
+    sched.push(1, StreamPriority { urgency: 2, incremental: false });
+    assert!(!sched.is_empty());
+
+    let cli = H2Connection::with_role_and_seed(H2Config::new(), H2Role::Client, 0x1234_5678);
+    assert_eq!(cli.role(), H2Role::Client);
+    let upgrade_req = b"GET /seeded HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    let (conn, head, consumed) = H2Connection::from_h2c_upgrade_with_seed(H2Config::new(), upgrade_req, 0x9988_7766).unwrap();
+    assert_eq!((consumed, head.path(conn.header_scratch())), (upgrade_req.len(), Some(b"/seeded".as_slice())));
+}

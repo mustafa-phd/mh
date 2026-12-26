@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use marbhttp_header_secure::{
     _swar,
     binary_http::{copy_short_inline, http1_target_to_path, is_valid_strict_pchar, path_valid, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS},
-    host_valid, matches_obfuscated_header, trim_ows, validate_method, value_control_free, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS,
+    host_valid, matches_obfuscated_header, trim_ows, validate_method, value_control_free, ByteSink, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS,
 };
 
 /// Standard HTTP/1.1 `101 Switching Protocols` response for accepted `h2c` upgrades (RFC 7540 §3.2).
@@ -42,7 +42,7 @@ fn b64_dec(b: u8) -> u8 {
 }
 
 #[doc = "Fast, zero-allocation cleartext protocol detector (RFC 9113 §3.4)."]
-#[inline(always)]
+#[inline]
 pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
     if let Some(head) = buf.first_chunk::<24>() {
         if head[0] == b'P' {
@@ -73,7 +73,7 @@ pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
     CleartextProtocol::Http1
 }
 
-#[inline(always)]
+#[inline]
 fn decode_base64url_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, H2Error> {
     let (mut w, (chunks, tail)) = (0usize, input.as_chunks::<4>());
     for &[c0, c1, c2, c3] in chunks {
@@ -102,12 +102,44 @@ fn b64url_decoded_len(n: usize) -> Result<usize, H2Error> {
     ensure!(r != 1, H2Error::InvalidH2cUpgrade);
     Ok((n / 4) * 3 + r.saturating_sub(1))
 }
-#[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written."]
-pub fn decode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> Result<usize, H2Error> {
-    let (dl, sl) = (b64url_decoded_len(input.len())?, out.len());
-    out.resize(sl + dl, 0);
-    decode_base64url_into_slice(input, &mut out[sl..]).inspect_err(|_| out.truncate(sl))?;
+#[cold]
+#[inline(never)]
+fn decode_base64url_into_sink_chunks<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), H2Error> {
+    let (chunks, tail) = input.as_chunks::<4>();
+    for &[c0, c1, c2, c3] in chunks {
+        let (a, b, c, d) = (b64_dec(c0), b64_dec(c1), b64_dec(c2), b64_dec(c3));
+        ensure!((a | b | c | d) != 0xFF, H2Error::InvalidH2cUpgrade);
+        out.try_extend_from_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d])?;
+    }
+    match tail {
+        [c0, c1] => {
+            let (a, b) = (b64_dec(*c0), b64_dec(*c1));
+            ensure!((a | b) != 0xFF && (b & 0x0F) == 0, H2Error::InvalidH2cUpgrade);
+            out.try_push((a << 2) | (b >> 4))?;
+        }
+        [c0, c1, c2] => {
+            let (a, b, c) = (b64_dec(*c0), b64_dec(*c1), b64_dec(*c2));
+            ensure!((a | b | c) != 0xFF && (c & 0x03) == 0, H2Error::InvalidH2cUpgrade);
+            out.try_extend_from_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2)])?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+#[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
+pub fn decode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, H2Error> {
+    let (dl, start) = (b64url_decoded_len(input.len())?, out.len());
+    if let Some(dst) = out.try_claim_slice(dl) {
+        decode_base64url_into_slice(input, dst).inspect_err(|_| out.truncate(start))?;
+        return Ok(dl);
+    }
+    decode_base64url_into_sink_chunks(input, out).inspect_err(|_| out.truncate(start))?;
     Ok(dl)
+}
+#[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written."]
+#[inline]
+pub fn decode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> Result<usize, H2Error> {
+    decode_base64url_no_pad_into(input, out)
 }
 #[inline(always)]
 fn decode_b64url_setting8(&[c0, c1, c2, c3, c4, c5, c6, c7]: &[u8; 8]) -> Option<[u8; 6]> {
@@ -117,7 +149,7 @@ fn decode_b64url_setting8(&[c0, c1, c2, c3, c4, c5, c6, c7]: &[u8; 8]) -> Option
     }
     Some([(a0 << 2) | (a1 >> 4), (a1 << 4) | (a2 >> 2), (a2 << 6) | a3, (a4 << 2) | (a5 >> 4), (a5 << 4) | (a6 >> 2), (a6 << 6) | a7])
 }
-#[inline(always)]
+#[inline]
 fn for_each_http2_setting(input: &[u8], max_frame_size: u32, max_bytes: usize, mut on_setting: impl FnMut(Setting, [u8; 6]) -> Result<(), H2Error>) -> Result<(), H2Error> {
     let dl = b64url_decoded_len(input.len())?;
     ensure!(dl <= max_bytes, H2Error::ControlFrameLimitExceeded);
@@ -130,16 +162,23 @@ fn for_each_http2_setting(input: &[u8], max_frame_size: u32, max_bytes: usize, m
     }
     Ok(())
 }
-#[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1)."]
-pub fn decode_http2_settings(input: &[u8], max_frame_size: u32, out: &mut Vec<u8>) -> Result<(), H2Error> {
-    out.clear();
+#[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], returning bytes written and rolling back `out` on error."]
+pub fn decode_http2_settings_into<S: ByteSink + ?Sized>(input: &[u8], max_frame_size: u32, out: &mut S) -> Result<usize, H2Error> {
+    let start = out.len();
     for_each_http2_setting(input, max_frame_size, usize::MAX, |_, b| {
-        out.extend_from_slice(&b);
+        out.try_extend_from_slice(&b)?;
         Ok(())
     })
-    .inspect_err(|_| out.clear())
+    .inspect_err(|_| out.truncate(start))?;
+    Ok(out.len() - start)
 }
-#[inline(always)]
+#[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1)."]
+#[inline]
+pub fn decode_http2_settings(input: &[u8], max_frame_size: u32, out: &mut Vec<u8>) -> Result<(), H2Error> {
+    out.clear();
+    decode_http2_settings_into(input, max_frame_size, out).map(|_| ())
+}
+#[inline]
 pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, eff_enc_hts: usize, mut on_ext: impl FnMut(u16, u32)) -> Result<RemoteSettingsState, H2Error> {
     let mut st = RemoteSettingsState::default_initial();
     for_each_http2_setting(input, max_frame_size, MAX_H2C_SETTINGS_BYTES, |s, _| {
@@ -253,7 +292,7 @@ fn malformed_h2c_no_colon_err(buf: &[u8], pos: usize, truncated: bool) -> H2Erro
         None => eof_err(truncated),
     }
 }
-#[inline(always)]
+#[inline]
 fn scan_h2c_value(buf: &[u8], colon: usize, truncated: bool) -> Result<(usize, usize, usize), H2Error> {
     let mut vs = colon + 1;
     if vs < buf.len() && buf[vs] == b' ' {
@@ -395,7 +434,7 @@ struct H2cSpillCtx<'a> {
     max_header_list_size: usize,
 }
 
-#[inline(always)]
+#[inline]
 pub(crate) fn precheck_h2c_upgrade<'a>(config: &H2Config, raw: &'a [u8]) -> Result<H2cPreLine<'a>, H2Error> {
     ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
     ensure!(config.role == H2Role::Server, H2Error::ProtocolError);

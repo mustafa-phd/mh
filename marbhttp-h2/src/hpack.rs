@@ -49,7 +49,7 @@ const STATIC_ARENA_LEN: usize = {
     }
     s
 };
-const STATIC_PACKED_BUF: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = {
+const STATIC_PACKED_BYTES: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = {
     let (mut buf, mut off, mut i) = ([0u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD], 0usize, 0usize);
     while i < STATIC_RAW.len() {
         let ((k, v), mut j, mut m) = (STATIC_RAW[i], 0usize, 0usize);
@@ -66,7 +66,8 @@ const STATIC_PACKED_BUF: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = {
     }
     buf
 };
-const STATIC_META_U32: [u32; 64] = {
+static STATIC_PACKED_BUF: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = STATIC_PACKED_BYTES;
+static STATIC_META_U32: [u32; 64] = {
     let (mut m, mut off, mut i) = ([0u32; 64], 0usize, 1usize);
     while i <= STATIC_RAW.len() {
         let (k, v) = STATIC_RAW[i - 1];
@@ -89,11 +90,12 @@ const STATIC_META_U32: [u32; 64] = {
 };
 /// All 61 RFC 7541 Appendix A static table entries (1-based index `i` maps to `STATIC_TABLE[i - 1]`).
 pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
-    let (mut t, mut i) = ([(&[] as &[u8], &[] as &[u8]); 61], 0usize);
+    let (mut t, mut off, mut i) = ([(&[] as &[u8], &[] as &[u8]); 61], 0usize, 0usize);
     while i < 61 {
-        let m = STATIC_META_U32[i + 1];
-        let (off, nl, tot) = ((m & 0xFFF) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 18) & 0x3F) as usize);
-        t[i] = (STATIC_PACKED_BUF.split_at(off).1.split_at(nl).0, STATIC_PACKED_BUF.split_at(off + nl).1.split_at(tot - nl).0);
+        let (k, v) = STATIC_RAW[i];
+        let (nl, vl) = (k.len(), v.len());
+        t[i] = (STATIC_PACKED_BYTES.split_at(off).1.split_at(nl).0, STATIC_PACKED_BYTES.split_at(off + nl).1.split_at(vl).0);
+        off += nl + vl;
         i += 1;
     }
     t
@@ -372,7 +374,7 @@ static STATIC_NAME_HASH: [u8; 128] = {
     }
     t
 };
-#[inline(always)]
+#[inline]
 fn find_static_pseudo(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
     match name.len() {
         5 if name == b":path" => Some(if value == b"/" {
@@ -430,7 +432,7 @@ fn find_static(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
     (idx != 0 && eq_bytes_swar(static_name_at(idx), name)).then(|| (idx, if idx == 16 { eq_bytes_swar(value, b"gzip, deflate") } else { value.is_empty() }))
 }
 #[inline(always)]
-const fn static_entry_meta(index: usize) -> (usize, usize, usize, u8, u8) {
+fn static_entry_meta(index: usize) -> (usize, usize, usize, u8, u8) {
     let m = STATIC_META_U32[index];
     ((m & 0xFFF) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 18) & 0x3F) as usize, (m >> 24) as u8, ((m >> 28) & 7) as u8)
 }
@@ -499,10 +501,15 @@ pub fn decode_int(buf: &[u8], prefix_bits: u8) -> Result<(usize, usize), H2Error
     })?;
     Ok((usize::try_from(v).map_err(|_| H2Error::IntegerOverflow)?, n))
 }
+#[doc = "Encodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8` and high-bit `prefix_mask` into any [`ByteSink`]."]
+#[inline]
+pub fn encode_int_into<S: ByteSink + ?Sized>(value: usize, prefix_bits: u8, prefix_mask: u8, out: &mut S) -> Result<(), SinkOverflow> {
+    prefixed_int::encode_into(value as u64, prefix_bits, prefix_mask, out)
+}
 #[doc = "Encodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8` and high-bit `prefix_mask`."]
-#[inline(always)]
+#[inline]
 pub fn encode_int(value: usize, prefix_bits: u8, prefix_mask: u8, out: &mut Vec<u8>) {
-    prefixed_int::encode(value as u64, prefix_bits, prefix_mask, out);
+    let _ = encode_int_into(value, prefix_bits, prefix_mask, out);
 }
 #[inline(always)]
 const fn pack_lit_meta(name_prov: u8, rk: u8, v_ok: bool, p_ok: bool, is_prio: bool) -> u8 {
@@ -701,7 +708,7 @@ impl<'a> TxPendingLog<'a> {
         }
         self.spill_index = Some(ix);
     }
-    #[inline(always)]
+    #[inline]
     fn find_exact(&self, name: &[u8], value: &[u8]) -> Option<usize> {
         if self.len == self.live_start || (self.name_bloom & tx_name_bit(name)) == 0 {
             return None;
@@ -737,7 +744,7 @@ impl<'a> TxPendingLog<'a> {
         }
         None
     }
-    #[inline(always)]
+    #[inline]
     fn find_name(&self, name: &[u8]) -> Option<usize> {
         if self.len == self.live_start || (self.name_bloom & tx_name_bit(name)) == 0 {
             return None;
@@ -1306,7 +1313,7 @@ impl HpackDecoder {
         let seed = if hash_seed != 0 { (hash_seed ^ (hash_seed >> 32)) as u32 | 1 } else { next_seed32() };
         slot.insert(Box::new(DecCache { block: EMPTY_BLOCK_SLOT, last_replace_gen: u64::MAX, last_replace_key: 0, seed }))
     }
-    #[inline(always)]
+    #[inline]
     fn replay_block_inserts(dynamic: &mut DynamicTable, dyn_priority_count: &mut u16, slot: &BlockSlot) -> bool {
         let (max_sz, mut mask) = (dynamic.max_size(), slot.ins_mask);
         if max_sz == 0 {
@@ -2116,7 +2123,7 @@ impl HpackEncoder {
             (dyn_gen, if (flags & 2) != 0 { u64::MAX } else { 0 }, tail_name_hash, wire.len() as u16, prefix_wire_len as u16, tail_wire_end, (headers.len() as u16) | ((flags as u16) << 8));
         sec.wire[..wire.len()].copy_from_slice(wire);
     }
-    #[inline(always)]
+    #[inline]
     fn maybe_cache_enc_sec(&mut self, headers: &[(&[u8], &[u8])], flags: u8, wire: &[u8], prefix_wire_len: usize) {
         if headers.len().wrapping_sub(1) < ENC_SEC_HDR_MAX && wire.len() <= ENC_SEC_WIRE_MAX {
             let sig = quick_headers_sig(headers, flags);
@@ -2167,7 +2174,7 @@ impl HpackEncoder {
         }
         Ok((false, None))
     }
-    #[inline(always)]
+    #[inline]
     fn encode_header_core<S: ByteSink + ?Sized>(
         &self, name: &[u8], value: &[u8], mode: IndexingMode, allow_insert: bool, tx: Option<&TxPendingLog<'_>>, out: &mut S,
     ) -> Result<(bool, Option<PendingDynInsert>, Option<u32>), SinkOverflow> {

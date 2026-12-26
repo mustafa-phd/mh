@@ -182,8 +182,8 @@ pub use frame::{
     decode_capsule, encode_capsule, encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Capsule, CapsuleReader, Frame, FrameFlags, FrameHeader, FrameType, OriginIter, PrioritySpec, Setting,
     SettingId, SettingsIter, StreamPriority, CAPSULE_TYPE_DATAGRAM, CLIENT_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
 };
-pub use h2c::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
-pub use hpack::{decode_int, encode_int, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
+pub use h2c::{decode_base64url_no_pad, decode_base64url_no_pad_into, decode_http2_settings, decode_http2_settings_into, detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
+pub use hpack::{decode_int, encode_int, encode_int_into, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
 pub use marbhttp_header_secure::{is_forbidden_trailer_name, BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span};
 pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, validate_h2_trailers_allowlist, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
@@ -194,6 +194,7 @@ pub_aliases! {
     "Alias for [`Framing`] for cross-crate disambiguation with `marbhttp-body::Framing`." => H2Framing = Framing;
     "Alias for [`Frame`] matching `marbhttp-h3::H3Frame`." => H2Frame<'a> = Frame<'a>; "Alias for [`FrameHeader`] matching `marbhttp-h3::H3FrameHeader`." => H2FrameHeader = FrameHeader;
     "Alias for [`FrameType`] matching `marbhttp-h3::H3FrameType`." => H2FrameType = FrameType; "Alias for [`StreamPriority`] matching `marbhttp-h3::H3Priority`." => H2Priority = StreamPriority;
+    "Alias for [`PriorityScheduler`] matching `marbhttp-h3::H3PriorityScheduler`." => H2PriorityScheduler = PriorityScheduler;
     "Alias for [`Setting`] matching `marbhttp-h3::H3Setting`." => H2Setting = Setting; "Alias for [`SettingId`] matching `marbhttp-h3::H3SettingId`." => H2SettingId = SettingId;
     "Alias for [`SettingsIter`] matching `marbhttp-h3::H3SettingsIter`." => H2SettingsIter<'a> = SettingsIter<'a>; "Alias for [`OriginIter`] matching `marbhttp-h3::H3OriginIter`." => H2OriginIter<'a> = OriginIter<'a>;
     "Alias for [`Capsule`] matching `marbhttp-h3::H3Capsule`." => H2Capsule<'a> = Capsule<'a>; "Alias for [`CapsuleReader`] matching `marbhttp-h3::H3CapsuleReader`." => H2CapsuleReader = CapsuleReader;
