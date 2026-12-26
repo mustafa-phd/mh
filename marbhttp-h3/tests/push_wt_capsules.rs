@@ -1172,5 +1172,65 @@ mod security_dos_and_uni_isolation {
         feed_bidi_ok(&mut sdrv, &mut str_tr, 0, &crate::common::bidi_stream(&ctr.bidi, 0).0[c0_before..], true).unwrap();
         assert_eq!(sdrv.connection().webtransport_flow_control(0), None);
     }
+
+    #[test] fn server_push_head_allows_content_length_without_body_and_rejects_body_conn_and_driver() {
+        let (mut cdrv, mut sdrv, mut ctr, mut str_tr) = (
+            H3TransportDriver::new(H3Connection::new_client_established(H3Config::new())),
+            H3TransportDriver::new(H3Connection::new_established(H3Config::new())),
+            crate::common::MockTransport::default(),
+            crate::common::MockTransport::default(),
+        );
+        cdrv.open_local_control_stream(&mut ctr, 2).unwrap();
+        sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
+        sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 2, data: &crate::common::uni_bytes(&ctr.uni, 2), fin: false }, |_, _| {}).unwrap();
+        cdrv.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 3, data: &crate::common::uni_bytes(&str_tr.uni, 3), fin: false }, |_, _| {}).unwrap();
+        let ctrl_before = crate::common::uni_bytes(&ctr.uni, 2).len();
+        cdrv.send_max_push_id(&mut ctr, 8).unwrap();
+        sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 2, data: &crate::common::uni_bytes(&ctr.uni, 2)[ctrl_before..], fin: false }, |_, _| {}).unwrap();
+
+        // 1. Promised HEAD with Content-Length: 123 and no body succeeds on both server and client drivers.
+        let head_promise = [(b":method".as_slice(), b"HEAD".as_slice()), (b":scheme", b"https"), (b":authority", b"cdn.example"), (b":path", b"/meta")];
+        sdrv.send_push_promise(&mut str_tr, 0, 0, &head_promise).unwrap();
+        let mut saw_pp = false;
+        cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 0, data: &crate::common::bidi_stream(&str_tr.bidi, 0).0, fin: false }, |ev, conn| {
+            if let H3Event::PushPromise { push_id: 0, head, .. } = ev {
+                assert_eq!(head.method(conn.header_scratch()), b"HEAD");
+                saw_pp = true;
+            }
+        }).unwrap();
+        assert!(saw_pp);
+
+        sdrv.open_push_stream(&mut str_tr, 7, 0).unwrap();
+        // Outbound server must reject non-empty body on promised HEAD even with Content-Length: 123.
+        assert_eq!(
+            sdrv.send_push_response(&mut str_tr, 7, &[(b":status", b"200"), (b"content-length", b"123")], Some(b"x"), true),
+            Err(H3Error::ContentLengthMismatch)
+        );
+        // Outbound server allows Content-Length: 123 with no body and fin = true.
+        sdrv.send_push_response(&mut str_tr, 7, &[(b":status", b"200"), (b"content-length", b"123")], None, true).unwrap();
+        let mut got_push_hdrs = None;
+        cdrv.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 7, data: &crate::common::uni_bytes(&str_tr.uni, 7), fin: true }, |ev, _| {
+            if let H3Event::PushHeaders { stream_id: 7, push_id: 0, head, fin } = ev {
+                got_push_hdrs = Some((head.status, head.content_length, fin));
+            }
+        }).unwrap();
+        assert_eq!(got_push_hdrs, Some((200, Some(123), true)));
+
+        // 2. Client must reject non-empty PushData on a promised HEAD push stream.
+        let s0_before = crate::common::bidi_stream(&str_tr.bidi, 0).0.len();
+        sdrv.send_push_promise(&mut str_tr, 0, 1, &head_promise).unwrap();
+        cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 0, data: &crate::common::bidi_stream(&str_tr.bidi, 0).0[s0_before..], fin: false }, |_, _| {}).unwrap();
+        let mut raw_push = Vec::new();
+        UniStreamType::Push.encode(&mut raw_push).unwrap();
+        encode_varint_vec(1, &mut raw_push).unwrap();
+        let mut enc_hdrs = Vec::new();
+        QpackEncoder::new(0, true).encode_field_section(&[(b":status", b"200"), (b"content-length", b"123")], &mut enc_hdrs, None);
+        raw_push.extend_from_slice(&crate::common::mk_frame(&H3Frame::Headers { encoded_field_section: &enc_hdrs }));
+        raw_push.extend_from_slice(&crate::common::mk_frame(&H3Frame::Data { payload: b"boom" }));
+        assert_eq!(
+            cdrv.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 11, data: &raw_push, fin: true }, |_, _| {}),
+            Err(H3Error::ContentLengthMismatch)
+        );
+    }
     }
 }

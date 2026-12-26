@@ -1636,5 +1636,32 @@ mod api_parity {
         assert!(H3FrameType::is_grease(first_grease_in_range) && first_grease_in_range <= WT_ERROR_LAST);
         assert_eq!(h3_error_to_wt(H3ErrorCode::from_u64(first_grease_in_range)), None);
     }
+
+    #[test] fn max_varint_stream_id_sentinel_rejected_everywhere() {
+        let mut cli = H3Connection::new_client_established(H3Config::new());
+        let mut srv = H3Connection::new_established(H3Config::new());
+        // u64::MAX == NO_ID has low bits 0b11 (client-received uni); must be rejected and not corrupt control_stream_id.
+        assert_eq!(cli.open_uni_stream(u64::MAX, &[0x00]), Err(H3Error::IdError));
+        assert_eq!(cli.control_stream_id(), None);
+        assert_eq!(cli.bind_push_stream(u64::MAX, &[0x00]), Err(H3Error::IdError));
+        assert_eq!(cli.feed_push_frame(u64::MAX, &[0x00, 0x00], true), Err(H3Error::IdError));
+        assert_eq!(srv.open_uni_stream(u64::MAX - 1, &[0x00]), Err(H3Error::IdError));
+        assert_eq!(srv.control_stream_id(), None);
+        // Client-bidi stream IDs above MAX_VARINT (low bits 0b00): MAX_VARINT + 1 and u64::MAX - 3.
+        let req_hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")];
+        let resp_hdrs = [(b":status".as_slice(), b"200".as_slice())];
+        for bad_bidi in [MAX_VARINT + 1, u64::MAX - 3] {
+            assert_eq!(srv.feed_request_frame(bad_bidi, &[0x01, 0x00], true), Err(H3Error::IdError));
+            assert_eq!(srv.feed_request_data_chunk(bad_bidi, b"", true), Err(H3Error::IdError));
+            assert_eq!(srv.finish_request_stream(bad_bidi), Err(H3Error::IdError));
+            assert_eq!(cli.encode_headers(bad_bidi, &req_hdrs, &mut Vec::new(), None), Err(H3Error::IdError));
+            assert_eq!(srv.encode_headers(bad_bidi, &resp_hdrs, &mut Vec::new(), None), Err(H3Error::IdError));
+            assert_eq!(srv.encode_push_promise(bad_bidi, 0, &req_hdrs, &mut Vec::new(), None), Err(H3Error::IdError));
+        }
+        assert_eq!(srv.encode_push_headers(u64::MAX, &resp_hdrs, &mut Vec::new(), None), Err(H3Error::IdError));
+        let (mut drv, mut tr) = drv_tr(srv);
+        assert_eq!(drv.open_push_stream(&mut tr, u64::MAX, 0), Err(H3Error::IdError));
+        assert_eq!(drv.send_response(&mut tr, MAX_VARINT + 1, &resp_hdrs, None, true), Err(H3Error::IdError));
+    }
     }
 }
