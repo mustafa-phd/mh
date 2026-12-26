@@ -1458,3 +1458,97 @@ fn driver_send_and_receive_extension_frames_control_and_request() {
     .unwrap();
     assert_eq!(req_seen, vec![(ext_ty, 0, b"req-ext".to_vec())]);
 }
+
+#[test]
+fn stopped_qpack_decoder_stream_closes_connection_with_closed_critical_stream() {
+    let mk_dyn_setup = |sid: u64| {
+        let mut enc = QpackEncoder::new(4096, true);
+        enc.set_max_blocked_streams(4);
+        let (mut enc_stream, mut hdrs_wire) = (Vec::new(), Vec::new());
+        let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"crit.example"), (b":path", b"/item"), (b"x-custom-crit", b"value-1")];
+        enc.encode_field_section_for_stream(sid, hdrs, &mut hdrs_wire, Some(&mut enc_stream));
+        (mk_uni(UniStreamType::QpackEncoder, &enc_stream), mk_hdrs_raw(&hdrs_wire))
+    };
+    let setup_drv = || {
+        let mut drv = H3TransportDriver::new(srv_cfg(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4)));
+        let tr = crate::common::MockTransport::default();
+        drv.set_local_qpack_decoder_stream(11);
+        (drv, tr)
+    };
+
+    // 1. Direct write failure on process_event(BidiStreamData) with stream error -> ClosedCriticalStream + close_connection once.
+    {
+        let (mut drv, mut tr) = setup_drv();
+        let (enc_uni, req_frame) = mk_dyn_setup(0);
+        feed_uni_ok(&mut drv, &mut tr, 6, &enc_uni, false).unwrap();
+        tr.fail_uni_err = Some((11, MockErr::Stream));
+        let err = drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_frame, fin: true }, |_, _| {});
+        assert_eq!(err, Err(H3Error::ClosedCriticalStream));
+        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
+    }
+
+    // 2. Connection-level write failure on process_event(BidiStreamData) -> ConnectionClosed without calling close_connection.
+    {
+        let (mut drv, mut tr) = setup_drv();
+        let (enc_uni, req_frame) = mk_dyn_setup(0);
+        feed_uni_ok(&mut drv, &mut tr, 6, &enc_uni, false).unwrap();
+        tr.fail_uni_err = Some((11, MockErr::Conn));
+        let err = drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_frame, fin: true }, |_, _| {});
+        assert_eq!(err, Err(H3Error::ConnectionClosed));
+        assert!(tr.closed.is_empty());
+    }
+
+    // 3. process_event(BidiStreamReset) triggers StreamCancellation on decoder stream -> ClosedCriticalStream + close_connection ONCE.
+    {
+        let (mut drv, mut tr) = setup_drv();
+        let (_enc_uni, req_frame) = mk_dyn_setup(0);
+        feed_bidi_ok(&mut drv, &mut tr, 0, &req_frame, false).unwrap();
+        tr.fail_uni_err = Some((11, MockErr::Stream));
+        let err = drv.process_event(&mut tr, TransportEvent::BidiStreamReset { stream_id: 0, error_code: H3ErrorCode::RequestCancelled }, |_, _| {});
+        assert_eq!(err, Err(H3Error::ClosedCriticalStream));
+        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
+    }
+
+    // 4. reset_stream triggers StreamCancellation on decoder stream -> ClosedCriticalStream + close_connection once.
+    {
+        let (mut drv, mut tr) = setup_drv();
+        let (_enc_uni, req_frame) = mk_dyn_setup(0);
+        feed_bidi_ok(&mut drv, &mut tr, 0, &req_frame, false).unwrap();
+        tr.fail_uni_err = Some((11, MockErr::Stream));
+        let err = drv.reset_stream(&mut tr, 0, H3ErrorCode::RequestCancelled);
+        assert_eq!(err, Err(H3Error::ClosedCriticalStream));
+        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
+    }
+
+    // 5. stop_sending_bidi_stream triggers StreamCancellation on decoder stream -> ClosedCriticalStream + close_connection once.
+    {
+        let (mut drv, mut tr) = setup_drv();
+        let (_enc_uni, req_frame) = mk_dyn_setup(0);
+        feed_bidi_ok(&mut drv, &mut tr, 0, &req_frame, false).unwrap();
+        tr.fail_uni_err = Some((11, MockErr::Stream));
+        let err = drv.stop_sending_bidi_stream(&mut tr, 0, H3ErrorCode::RequestCancelled);
+        assert_eq!(err, Err(H3Error::ClosedCriticalStream));
+        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
+    }
+
+    // 6. Queued pending_decoder_out flushed via flush_pending when decoder stream is stopped -> ClosedCriticalStream + close_connection once.
+    {
+        let (mut drv, mut tr) = setup_drv();
+        let (enc_uni, req_frame) = mk_dyn_setup(0);
+        feed_uni_ok(&mut drv, &mut tr, 6, &enc_uni, false).unwrap();
+        tr.stall_uni_id = Some(11);
+        feed_bidi_ok(&mut drv, &mut tr, 0, &req_frame, true).unwrap();
+        tr.stall_uni_id = None;
+        tr.fail_uni_err = Some((11, MockErr::Stream));
+        let err = drv.flush_pending(&mut tr);
+        assert_eq!(err, Err(H3Error::ClosedCriticalStream));
+        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
+    }
+}
+
+#[test]
+fn h3_transport_driver_inline_size_is_bounded() {
+    const MAX_DRIVER_BYTES: usize = 3072;
+    const _: () = assert!(core::mem::size_of::<H3TransportDriver>() <= MAX_DRIVER_BYTES);
+    assert!(core::mem::size_of::<H3TransportDriver>() <= MAX_DRIVER_BYTES);
+}

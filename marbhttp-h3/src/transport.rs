@@ -1566,9 +1566,9 @@ impl H3TransportDriver {
                         off += a;
                         total += a;
                     }
-                    Err(_) => {
+                    Err(e) => {
                         self.conn.consume_decoder_stream_bytes(off);
-                        return Err(H3Error::ConnectionClosed);
+                        return Err(if transport.is_stream_error(&e) { H3Error::ClosedCriticalStream } else { H3Error::ConnectionClosed });
                     }
                 }
             }
@@ -1590,7 +1590,15 @@ impl H3TransportDriver {
         if self.local_qpack_decoder_stream_id.is_none() {
             return Ok(());
         }
-        self.flush_decoder_out_inner(transport).map(|_| ())
+        match self.flush_decoder_out_inner(transport) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                if e == H3Error::ClosedCriticalStream {
+                    let _ = transport.close_connection(H3ErrorCode::ClosedCriticalStream, &[]);
+                }
+                Err(e)
+            }
+        }
     }
     fn drain_buffered<F: FnMut(&[u8]) -> (usize, Option<H3Error>)>(buf: &mut CursorBuf, data: &[u8], max_buf: usize, mut drain: F) -> Result<(), H3Error> {
         if buf.is_empty() {
@@ -2245,7 +2253,8 @@ impl H3TransportDriver {
                 self.clear_bidi_driver_state(stream_id);
                 let ev = self.conn.on_stream_reset(stream_id, error_code);
                 on_event(ev, &self.conn);
-                self.flush_decoder_out(transport)
+                self.maybe_flush_aborted_wt_children(transport);
+                return self.flush_decoder_out(transport);
             }
             TransportEvent::BidiStreamStopSending { stream_id, error_code } => {
                 bail_if!(stream_id > MAX_VARINT, H3Error::IdError);
