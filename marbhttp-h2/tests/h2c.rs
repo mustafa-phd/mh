@@ -101,7 +101,12 @@ fn h2c_upgrade_accepts_and_strips_custom_hop_by_hop_headers() {
         let mut req = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade, HTTP2-Settings, ".to_vec();
         req.extend_from_slice(bad_token);
         req.extend_from_slice(b"\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n");
-        assert!(H2Connection::from_h2c_upgrade(H2Config::new(), &req).is_err(), "expected rejection for Connection: {}", String::from_utf8_lossy(bad_token));
+        assert_eq!(
+            H2Connection::from_h2c_upgrade(H2Config::new(), &req).unwrap_err(),
+            H2Error::HeaderSecurity(SecureError::ConnectionListsFramingHeader),
+            "expected rejection for Connection: {}",
+            String::from_utf8_lossy(bad_token)
+        );
     }
 }
 
@@ -130,8 +135,8 @@ fn frame_type_lut_single_parse_feed_into_and_h2c_max_target_zero_parity() {
     let cfg = H2Config::new().with_header_security(SecureConfig::new().with_max_target(0));
     let fast_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
     let slow_req = b"OPTIONS / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
-    assert!(H2Connection::from_h2c_upgrade(cfg, fast_req).is_err());
-    assert!(H2Connection::from_h2c_upgrade(cfg, slow_req).is_err());
+    assert_eq!(H2Connection::from_h2c_upgrade(cfg, fast_req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TargetTooLarge));
+    assert_eq!(H2Connection::from_h2c_upgrade(cfg, slow_req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TargetTooLarge));
 
     // Valid h2c upgrade must make stream 1 immediately visible to next_writable_stream() in O(1).
     let (h2c_conn, _, _) = H2Connection::from_h2c_upgrade(H2Config::new(), fast_req).unwrap();
@@ -289,19 +294,19 @@ fn h2c_root_target_method_preservation_and_role_gating() {
 #[test]
 fn h2c_root_target_malformed_upgrade_headers_and_scheme_rules() {
     // Missing Upgrade, forbidden Upgrade: h2, missing Connection tokens, missing HTTP2-Settings, HTTP/1.0, chunked TE.
-    let invalid_h2c: &[&[u8]] = &[
-        b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
-        b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
-        b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c, h2\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
-        b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
-        b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
-        b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\r\n",
-        b"GET / HTTP/1.0\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
-        b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nTransfer-Encoding: chunked\r\n\r\n",
-        b"GET / HTTP/1.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
+    let invalid_h2c: &[(&[u8], H2Error)] = &[
+        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
+        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
+        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c, h2\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
+        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
+        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
+        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\r\n", H2Error::InvalidH2cUpgrade),
+        (b"GET / HTTP/1.0\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
+        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nTransfer-Encoding: chunked\r\n\r\n", H2Error::InvalidH2cUpgrade),
+        (b"GET / HTTP/1.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::HeaderSecurity(SecureError::MissingHost)),
     ];
-    for raw in invalid_h2c {
-        assert!(H2Connection::from_h2c_upgrade(H2Config::new(), raw).is_err(), "expected error for {}", String::from_utf8_lossy(raw));
+    for &(raw, expected) in invalid_h2c {
+        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), raw).unwrap_err(), expected, "expected {expected:?} for {}", String::from_utf8_lossy(raw));
     }
 
     // Malformed host, duplicate host, bare LF, and incomplete request.

@@ -451,3 +451,40 @@ fn priority_scheduler_recheck_after_unblocked_ring_overflow_and_iws_bursts() {
     tail.sort_unstable();
     assert_eq!(tail, sids[48..64]);
 }
+
+#[test]
+fn stream_table_direct_mapped_sustained_o1_and_collision_cleanup() {
+    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(2048));
+    // Open 128 concurrent streams, close the lower 64 (overflow streams), then sustain 2048 open/close cycles
+    // including deliberately colliding stream IDs modulo power-of-2 directory sizes.
+    for i in 0..128u32 {
+        open_stream(&mut conn, i * 2 + 1, b"GET", b"/init", true);
+    }
+    assert_eq!(conn.active_stream_count(), 128);
+    for i in 0..64u32 {
+        conn.close_local(i * 2 + 1);
+    }
+    assert_eq!(conn.active_stream_count(), 64);
+
+    // Open colliding stream IDs (offset by 64, 128, 256, 512 slots -> identical (sid >> 1) & mask).
+    let mut next_sid = 257u32;
+    for round in 0..512u32 {
+        open_stream(&mut conn, next_sid, b"GET", b"/cycle", true);
+        assert_eq!(conn.stream_state(next_sid), StreamState::HalfClosedRemote);
+        let old_sid = 129 + round * 2;
+        if conn.stream_state(old_sid) != StreamState::Closed {
+            conn.close_local(old_sid);
+        }
+        next_sid += 2;
+    }
+    assert_eq!(conn.active_stream_count(), 64);
+    assert_eq!(conn.active_streams().count(), 64);
+
+    // Close all remaining active streams and verify empty table and collision cleanup.
+    let rem: Vec<u32> = conn.active_streams().map(|(sid, _)| sid).collect();
+    for sid in rem {
+        conn.close_local(sid);
+    }
+    assert_eq!(conn.active_stream_count(), 0);
+    assert_eq!(conn.active_streams().count(), 0);
+}

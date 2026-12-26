@@ -48,12 +48,17 @@ impl RawHeader {
 }
 #[inline(always)]
 pub(crate) fn decode_raw_header(hdr: &[u8; FRAME_HEADER_LEN]) -> RawHeader {
-    RawHeader { w0: u32::from_be_bytes(*hdr.first_chunk::<4>().unwrap()), flags: hdr[4], sid: u32::from_be_bytes(*hdr.last_chunk::<4>().unwrap()) & STREAM_ID_MASK }
+    let (mut a, mut b) = ([0u8; 4], [0u8; 4]);
+    a.copy_from_slice(&hdr[..4]);
+    b.copy_from_slice(&hdr[5..9]);
+    RawHeader { w0: u32::from_be_bytes(a), flags: hdr[4], sid: u32::from_be_bytes(b) & STREAM_ID_MASK }
 }
 #[inline(always)]
-const fn setting_ok_12(p: &[u8; 12]) -> bool {
-    let (a, b) = (u32::from_le_bytes(*p.first_chunk::<4>().unwrap()), u32::from_le_bytes([p[6], p[7], p[8], p[9]]));
-    ((a.wrapping_sub(0x0000_0300) | b.wrapping_sub(0x0000_0300)) & 0x0080_FEFF) == 0
+fn setting_ok_12(p: &[u8]) -> bool {
+    let (mut a, mut b) = ([0u8; 4], [0u8; 4]);
+    a.copy_from_slice(&p[..4]);
+    b.copy_from_slice(&p[6..10]);
+    ((u32::from_le_bytes(a).wrapping_sub(0x0000_0300) | u32::from_le_bytes(b).wrapping_sub(0x0000_0300)) & 0x0080_FEFF) == 0
 }
 #[inline(always)]
 const fn be_u32(b: &[u8]) -> u32 {
@@ -330,10 +335,12 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
                 }
                 return Some((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
             }
-        } else if raw.w0 == 0x0000_0c04 && (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || setting_ok_12(payload.first_chunk::<12>().unwrap())) {
+        } else if raw.w0 == 0x0000_0c04 && (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || setting_ok_12(payload)) {
             return Some((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
         } else if raw.w0 == 0x0000_0408 {
-            let inc = u32::from_be_bytes(*payload.first_chunk::<4>().unwrap()) & STREAM_ID_MASK;
+            let mut c = [0u8; 4];
+            c.copy_from_slice(payload);
+            let inc = u32::from_be_bytes(c) & STREAM_ID_MASK;
             if inc != 0 {
                 return Some((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
             }
@@ -477,8 +484,10 @@ fn write_hdr(len: usize, frame_type: FrameType, flags: u8, stream_id: u32, out: 
 }
 #[inline(always)]
 fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body: &[u8; N], out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    FrameHeader { length: N as u32, frame_type, flags, stream_id: sid }.encode(&mut hdr)?;
     let mut buf = [0u8; 17];
-    FrameHeader { length: N as u32, frame_type, flags, stream_id: sid }.encode(buf.first_chunk_mut::<FRAME_HEADER_LEN>().unwrap())?;
+    buf[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
     buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + N].copy_from_slice(body);
     out.try_extend_from_slice(&buf[..FRAME_HEADER_LEN + N])?;
     Ok(())
@@ -611,4 +620,216 @@ pub(crate) fn encode_settings_unchecked(settings: &[Setting], out: &mut (impl By
 #[doc = "Encodes a slice of [`Setting`] parameters into a `SETTINGS` frame on any [`ByteSink`]."]
 pub fn encode_settings(settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
     encode_settings_with(settings, out, |s| s.validate())
+}
+
+/// RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`).
+pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
+const MAX_CAPSULE_VARINT: u64 = (1u64 << 62) - 1;
+
+#[inline]
+fn decode_capsule_varint(buf: &[u8]) -> Result<(u64, usize), H2Error> {
+    let &b0 = buf.first().ok_or(H2Error::Incomplete)?;
+    let len = 1usize << (b0 >> 6);
+    ensure!(buf.len() >= len, H2Error::Incomplete);
+    let mut v = (b0 & 0x3F) as u64;
+    for &b in &buf[1..len] {
+        v = (v << 8) | (b as u64);
+    }
+    Ok((v, len))
+}
+
+#[inline]
+fn encode_capsule_varint(v: u64, dst: &mut [u8]) -> Result<usize, H2Error> {
+    ensure!(v <= MAX_CAPSULE_VARINT, H2Error::FrameSizeError);
+    if v < (1 << 6) {
+        ensure!(!dst.is_empty(), H2Error::BufferTooSmall);
+        dst[0] = v as u8;
+        Ok(1)
+    } else if v < (1 << 14) {
+        ensure!(dst.len() >= 2, H2Error::BufferTooSmall);
+        dst[..2].copy_from_slice(&((v as u16) | 0x4000).to_be_bytes());
+        Ok(2)
+    } else if v < (1 << 30) {
+        ensure!(dst.len() >= 4, H2Error::BufferTooSmall);
+        dst[..4].copy_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
+        Ok(4)
+    } else {
+        ensure!(dst.len() >= 8, H2Error::BufferTooSmall);
+        dst[..8].copy_from_slice(&(v | 0xC000_0000_0000_0000).to_be_bytes());
+        Ok(8)
+    }
+}
+
+doc_struct_enum! {
+    /// RFC 9297 §3.2 HTTP Capsule borrowing its payload slice directly from the stream `DATA` buffer.
+    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Capsule<'a> {
+        Datagram => "RFC 9297 §3.5 `DATAGRAM` (`0x00`) capsule carrying an HTTP Datagram payload." { payload: &'a [u8] => "HTTP Datagram payload bytes.", }
+        Unknown => "Unknown or extension capsule type (RFC 9297 §3.2: endpoints skip; intermediaries may forward)." { capsule_type: u64 => "Raw capsule type VarInt identifier.", value: &'a [u8] => "Raw capsule value bytes.", }
+    }
+}
+
+impl<'a> Capsule<'a> {
+    #[doc = "Returns the wire VarInt capsule type identifier."]
+    #[inline]
+    pub const fn capsule_type(&self) -> u64 {
+        match *self {
+            Self::Datagram { .. } => CAPSULE_TYPE_DATAGRAM,
+            Self::Unknown { capsule_type, .. } => capsule_type,
+        }
+    }
+    #[doc = "Returns the borrowed capsule value/payload slice."]
+    #[inline]
+    pub const fn payload(&self) -> &'a [u8] {
+        match *self {
+            Self::Datagram { payload } => payload,
+            Self::Unknown { value, .. } => value,
+        }
+    }
+    #[doc = "Returns `true` if this capsule has an unrecognized type."]
+    #[inline]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
+    }
+}
+
+#[inline]
+const fn make_capsule(capsule_type: u64, value: &[u8]) -> Capsule<'_> {
+    if capsule_type == CAPSULE_TYPE_DATAGRAM {
+        Capsule::Datagram { payload: value }
+    } else {
+        Capsule::Unknown { capsule_type, value }
+    }
+}
+
+#[doc = "Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`."]
+#[inline]
+pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H2Error> {
+    let (ty, n1) = decode_capsule_varint(buf)?;
+    let (length, n2) = decode_capsule_varint(&buf[n1..])?;
+    let plen = usize::try_from(length).map_err(|_| H2Error::FrameSizeError)?;
+    ensure!(plen <= max_capsule_len, H2Error::FrameSizeError);
+    let hdr_len = n1 + n2;
+    let total = hdr_len.checked_add(plen).ok_or(H2Error::FrameSizeError)?;
+    ensure!(buf.len() >= total, H2Error::Incomplete);
+    Ok((make_capsule(ty, &buf[hdr_len..total]), total))
+}
+
+#[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."]
+#[inline]
+pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H2Error> {
+    let (ty, payload) = (capsule.capsule_type(), capsule.payload());
+    let mut hdr = [0u8; 16];
+    let n1 = encode_capsule_varint(ty, &mut hdr)?;
+    let n2 = encode_capsule_varint(payload.len() as u64, &mut hdr[n1..])?;
+    write_atomic(out, |out| -> Result<(), H2Error> {
+        out.try_extend_from_slice(&hdr[..n1 + n2])?;
+        if !payload.is_empty() {
+            out.try_extend_from_slice(payload)?;
+        }
+        Ok(())
+    })
+}
+
+#[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental HTTP/2 `DATA` slices."]
+#[derive(Clone, Debug)]
+pub struct CapsuleReader {
+    max_capsule_len: usize,
+    hdr_buf: [u8; 16],
+    hdr_len: u8,
+    parsed: Option<(u64, usize)>,
+    payload: alloc::vec::Vec<u8>,
+}
+
+impl CapsuleReader {
+    #[doc = "Creates a new [`CapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload."]
+    #[inline]
+    pub const fn new(max_capsule_len: usize) -> Self {
+        Self { max_capsule_len, hdr_buf: [0; 16], hdr_len: 0, parsed: None, payload: alloc::vec::Vec::new() }
+    }
+    pub_getters! {
+        #[inline] const max_capsule_len(&self) -> usize => self.max_capsule_len, "Returns the configured maximum capsule payload length in bytes.";
+        #[inline] const is_empty(&self) -> bool => self.hdr_len == 0 && self.parsed.is_none(), "Returns `true` if no partial capsule header or payload bytes are currently buffered.";
+        #[inline] buffered_len(&self) -> usize => self.hdr_len as usize + self.payload.len(), "Returns the number of partial capsule bytes currently buffered awaiting completion.";
+    }
+    #[doc = "Verifies that no truncated trailing capsule bytes remain at stream end (`END_STREAM`)."]
+    #[inline]
+    pub const fn finish(&self) -> Result<(), H2Error> {
+        if self.is_empty() {
+            Ok(())
+        } else {
+            Err(H2Error::Incomplete)
+        }
+    }
+    #[doc = "Resets all buffered partial capsule state."]
+    #[inline]
+    pub fn clear(&mut self) {
+        (self.hdr_len, self.parsed) = (0, None);
+        self.payload.clear();
+    }
+    #[inline]
+    pub(crate) fn set_max_capsule_len(&mut self, max_capsule_len: usize) {
+        self.max_capsule_len = max_capsule_len;
+    }
+    #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete [`Capsule`] and returning the count decoded."]
+    pub fn feed(&mut self, mut chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H2Error> {
+        let mut count = 0usize;
+        while !chunk.is_empty() {
+            if let Some((ty, plen)) = self.parsed {
+                ensure!(plen <= self.max_capsule_len, H2Error::FrameSizeError);
+                let take = (plen - self.payload.len()).min(chunk.len());
+                self.payload.extend_from_slice(&chunk[..take]);
+                chunk = &chunk[take..];
+                if self.payload.len() == plen {
+                    self.parsed = None;
+                    on_capsule(make_capsule(ty, &self.payload));
+                    self.payload.clear();
+                    count += 1;
+                }
+                continue;
+            }
+            let (ty, length) = if self.hdr_len == 0 {
+                let Ok((ty, n1)) = decode_capsule_varint(chunk) else {
+                    self.hdr_buf[..chunk.len()].copy_from_slice(chunk);
+                    self.hdr_len = chunk.len() as u8;
+                    break;
+                };
+                let Ok((length, n2)) = decode_capsule_varint(&chunk[n1..]) else {
+                    self.hdr_buf[..chunk.len()].copy_from_slice(chunk);
+                    self.hdr_len = chunk.len() as u8;
+                    break;
+                };
+                chunk = &chunk[n1 + n2..];
+                (ty, length)
+            } else {
+                let (prev, take) = (self.hdr_len as usize, (16 - self.hdr_len as usize).min(chunk.len()));
+                self.hdr_buf[prev..prev + take].copy_from_slice(&chunk[..take]);
+                let avail = prev + take;
+                let Ok((ty, n1)) = decode_capsule_varint(&self.hdr_buf[..avail]) else {
+                    self.hdr_len = avail as u8;
+                    break;
+                };
+                let Ok((length, n2)) = decode_capsule_varint(&self.hdr_buf[n1..avail]) else {
+                    self.hdr_len = avail as u8;
+                    break;
+                };
+                chunk = &chunk[n1 + n2 - prev..];
+                self.hdr_len = 0;
+                (ty, length)
+            };
+            let plen = usize::try_from(length).map_err(|_| H2Error::FrameSizeError)?;
+            ensure!(plen <= self.max_capsule_len, H2Error::FrameSizeError);
+            if chunk.len() >= plen {
+                on_capsule(make_capsule(ty, &chunk[..plen]));
+                count += 1;
+                chunk = &chunk[plen..];
+            } else {
+                self.payload.clear();
+                self.payload.extend_from_slice(chunk);
+                self.parsed = Some((ty, plen));
+                break;
+            }
+        }
+        Ok(count)
+    }
 }

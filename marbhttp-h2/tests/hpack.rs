@@ -87,22 +87,28 @@ fn fast_req_cache_fast_path_and_fallback_parity() {
     enc_b.encode_into(bad_auth, &mut bb2);
     for b in [&bb1, &bb2] {
         dec_b.decode_into(b, &mut sc, 65_536).unwrap();
-        assert!(validate_h2_request(&sc, &cfg).is_err());
+        assert_eq!(validate_h2_request(&sc, &cfg), Err(H2Error::HeaderSecurity(SecureError::MalformedHost)));
     }
-    let invalid_cases: &[&[(&[u8], &[u8])]] = &[
-        &[(b":method", b"GET"), (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b"x-a", b"1"), (b":path", b"/")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"//evil")],
-        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"content-length", b"1"), (b"content-length", b"1")],
-        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"content-length", b"abc")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"host", b"b.com")],
+    type HdrList<'a> = &'a [(&'a [u8], &'a [u8])];
+    let invalid_cases: &[(HdrList<'_>, H2Error)] = &[
+        (&[(b":method", b"GET"), (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/")], H2Error::InvalidPseudoHeader),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b"x-a", b"1"), (b":path", b"/")], H2Error::InvalidPseudoHeader),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"//evil")], H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)),
+        (&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"content-length", b"1"), (b"content-length", b"1")], H2Error::HeaderSecurity(SecureError::DuplicateContentLength)),
+        (&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"content-length", b"abc")], H2Error::HeaderSecurity(SecureError::MalformedContentLength)),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"host", b"b.com")], H2Error::HeaderSecurity(SecureError::HostAuthorityMismatch)),
     ];
-    for case in invalid_cases {
-        assert!(validate_h2_request(&decode_req(&encode_req(case, false)), &cfg).is_err());
+    for &(case, exp) in invalid_cases {
+        assert_eq!(validate_h2_request(&decode_req(&encode_req(case, false)), &cfg), Err(exp));
     }
     let sc_std = decode_req(&encode_req(std_hdrs, false));
-    for tight in [SecureConfig::new().with_max_headers(5), SecureConfig::new().with_max_name(8), SecureConfig::new().with_max_target(4), SecureConfig::new().with_max_content_length(64)] {
-        assert!(validate_h2_request(&sc_std, &tight).is_err());
+    for (tight, exp) in [
+        (SecureConfig::new().with_max_headers(5), H2Error::HeaderSecurity(SecureError::TooLarge)),
+        (SecureConfig::new().with_max_name(8), H2Error::HeaderSecurity(SecureError::TooLarge)),
+        (SecureConfig::new().with_max_target(4), H2Error::HeaderSecurity(SecureError::TargetTooLarge)),
+        (SecureConfig::new().with_max_content_length(64), H2Error::HeaderSecurity(SecureError::ContentLengthTooLarge)),
+    ] {
+        assert_eq!(validate_h2_request(&sc_std, &tight), Err(exp));
     }
     let mut many: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/many")];
     many.resize(20, (b"x-h", b"v"));
@@ -133,7 +139,7 @@ fn single_pass_trailer_validation_enforces_all_rfc_and_config_rules() {
     sc_bad.push_raw(b"x-ok", b"bad\r\nval").unwrap();
     assert_eq!(validate_h2_trailers(&sc_bad, &cfg), Err(H2Error::InvalidHeaderValue));
     for tight in [SecureConfig::new().with_max_headers(1), SecureConfig::new().with_max_name(4), SecureConfig::new().with_max_value(4)] {
-        assert!(validate_h2_trailers(&ok_tr, &tight).is_err());
+        assert_eq!(validate_h2_trailers(&ok_tr, &tight), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
     }
 }
 
@@ -172,15 +178,17 @@ fn hpack_encoder_auto_upgrades_sensitive_headers_directly_to_never_indexed() {
 #[test]
 fn huffman_authority_underscore_with_injection_is_rejected() {
     let cfg = SecureConfig::new();
-    for &auth in &[b"evil_host\r\nX-Injected: 1".as_slice(), b"evil_host\0.example.com", b"user@evil_host"] {
+    for &(auth, exp) in
+        &[(b"evil_host\r\nX-Injected: 1".as_slice(), H2Error::InvalidHeaderValue), (b"evil_host\0.example.com", H2Error::InvalidHeaderValue), (b"user@evil_host", H2Error::HeaderSecurity(SecureError::MalformedHost))]
+    {
         for indexed in [false, true] {
             let (block, mut dec, mut sc, mut conn) = (build_huffman_authority_block(auth, indexed), HpackDecoder::default(), HeaderBlockScratch::new(), H2Connection::new(H2Config::new().with_require_preface(false)));
             for _ in 0..2 {
                 dec.decode_into(&block, &mut sc, 65_536).unwrap();
-                assert!(validate_h2_request(&sc, &cfg).is_err());
+                assert_eq!(validate_h2_request(&sc, &cfg), Err(exp));
             }
             for sid in [1u32, 3u32] {
-                assert!(conn.feed_frame(&hdr_f(sid, true, true, &block)).is_err());
+                assert_eq!(conn.feed_frame(&hdr_f(sid, true, true, &block)), Err(exp));
             }
         }
     }
@@ -238,7 +246,7 @@ fn hpack_huffman_cache_hits_collisions_never_indexed_and_fast_host() {
     let bad_blk = enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"bad host!"), (b":path", b"/")], 0);
     for _ in 0..2 {
         dec.decode_into(&bad_blk, &mut scratch, 65_536).unwrap();
-        assert!(validate_h2_request(&scratch, &cfg).is_err());
+        assert_eq!(validate_h2_request(&scratch, &cfg), Err(H2Error::HeaderSecurity(SecureError::MalformedHost)));
     }
 }
 
@@ -289,7 +297,7 @@ fn compact_huff_cache_and_dyn_decode_eviction_preserve_validation_provenance() {
     raw_enc.encode_into(bad, &mut b2);
     for b in [&b1, &b2] {
         raw_dec.decode_into(b, &mut sc, 65_536).unwrap();
-        assert!(validate_h2_request(&sc, &sec).is_err());
+        assert_eq!(validate_h2_request(&sc, &sec), Err(H2Error::HeaderSecurity(SecureError::MalformedHost)));
     }
 }
 
@@ -321,7 +329,7 @@ fn p0_hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks()
     let smuggle_pairs: Vec<(&[u8], &[u8])> = smuggle_owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
     let smuggle_wire = enc_headers(&smuggle_pairs, 0);
     dec.decode_into(&smuggle_wire, &mut scratch, 65_536).unwrap();
-    assert!(validate_h2_request(&scratch, &cfg).is_err(), "forbidden header at index 17 must be rejected even after >16 -> static fast path");
+    assert_eq!(validate_h2_request(&scratch, &cfg), Err(H2Error::ForbiddenHeader), "forbidden header at index 17 must be rejected even after >16 -> static fast path");
 
     // 4. Repeat with CRLF injection in header value at index 18.
     dec.decode_into(&benign_wire, &mut scratch, 65_536).unwrap();
@@ -331,7 +339,7 @@ fn p0_hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks()
     let crlf_pairs: Vec<(&[u8], &[u8])> = crlf_owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
     let crlf_wire = enc_headers(&crlf_pairs, 0);
     dec.decode_into(&crlf_wire, &mut scratch, 65_536).unwrap();
-    assert!(validate_h2_request(&scratch, &cfg).is_err(), "CRLF header value at index 18 must be rejected");
+    assert_eq!(validate_h2_request(&scratch, &cfg), Err(H2Error::InvalidHeaderValue), "CRLF header value at index 18 must be rejected");
 }
 
 #[test]
@@ -511,7 +519,7 @@ fn hpack_decode_mixed_wide_24_headers_and_never_indexed_parity() {
     let mut bad_wire = Vec::new();
     enc.encode_headers_with_modes(&bad_wide, &mut bad_wire);
     dec.decode_into(&bad_wire, &mut scratch, 65_536).unwrap();
-    assert!(validate_h2_request(&scratch, &sec_cfg).is_err());
+    assert_eq!(validate_h2_request(&scratch, &sec_cfg), Err(H2Error::ForbiddenHeader));
 }
 
 #[test]
@@ -757,4 +765,41 @@ fn hpack_multi_seed_hash_dispersion_and_growth_beyond_init_cap() {
         dec.decode_into(&wire2, &mut scratch, 131_072).unwrap();
         assert_eq!(scratch.iter().collect::<Vec<_>>(), pairs, "trial {trial} warm decode mismatch");
     }
+}
+
+#[test]
+fn dynamic_priority_header_insert_decode_and_eviction_restores_fast_path() {
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut enc = HpackEncoder::new(512);
+    let mut blk = Vec::new();
+
+    // 1. Insert `priority: u=1, i` into the dynamic table and decode on stream 1.
+    let req_prio: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/p1"), (b"priority", b"u=1, i")];
+    enc.encode_into(req_prio, &mut blk);
+    srv.feed_frame(&hdr_f(1, true, true, &blk)).unwrap();
+    assert_eq!(srv.stream_priority(1), marbhttp_h2::StreamPriority::new(1, true));
+
+    // 2. Second request references `priority: u=1, i` via dynamic index (inline fast decode path).
+    blk.clear();
+    let req_prio2: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/p2"), (b"priority", b"u=1, i")];
+    enc.encode_into(req_prio2, &mut blk);
+    srv.feed_frame(&hdr_f(3, true, true, &blk)).unwrap();
+    assert_eq!(srv.stream_priority(3), marbhttp_h2::StreamPriority::new(1, true));
+
+    // 3. Evict `priority` from the dynamic table by churning larger entries, then verify subsequent requests use default priority cleanly.
+    for i in 0..12u32 {
+        blk.clear();
+        let val = format!("eviction-padding-value-{i:04}-0123456789abcdef0123456789abcdef");
+        let req = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/evict"), (b"x-evict", val.as_bytes())];
+        enc.encode_into(&req, &mut blk);
+        let sid = 5 + i * 2;
+        srv.feed_frame(&hdr_f(sid, true, true, &blk)).unwrap();
+        assert_eq!(srv.stream_priority(sid), marbhttp_h2::StreamPriority::DEFAULT);
+    }
+
+    // 4. Re-insert a different `priority: u=5` and verify accurate tracking after eviction cycle.
+    blk.clear();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/p3"), (b"priority", b"u=5")], &mut blk);
+    srv.feed_frame(&hdr_f(29, true, true, &blk)).unwrap();
+    assert_eq!(srv.stream_priority(29), marbhttp_h2::StreamPriority::new(5, false));
 }
