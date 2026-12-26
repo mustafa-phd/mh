@@ -9,7 +9,76 @@ use crate::{
     validate::RequestMethod,
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList};
+use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, UrgencyBuckets};
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DecoderOutBuf {
+    buf: Vec<u8>,
+    head: usize,
+}
+impl DecoderOutBuf {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self { buf: Vec::new(), head: 0 }
+    }
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len() - self.head
+    }
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head >= self.buf.len()
+    }
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf[self.head..]
+    }
+    #[inline]
+    pub(crate) fn compact_for(&mut self, extra: usize, max_buf: usize) {
+        if self.head > 0 && self.buf.len().saturating_add(extra) > max_buf {
+            let rem = self.buf.len() - self.head;
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(rem);
+            self.head = 0;
+        }
+    }
+    #[inline]
+    pub(crate) fn extend_from_slice(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+    #[inline]
+    pub(crate) fn vec_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+    #[inline]
+    pub(crate) fn take_vec(&mut self) -> Vec<u8> {
+        let head = self.head;
+        self.head = 0;
+        if head == 0 {
+            core::mem::take(&mut self.buf)
+        } else {
+            let out = self.buf[head..].to_vec();
+            self.buf.clear();
+            out
+        }
+    }
+    #[inline]
+    pub(crate) fn consume(&mut self, n: usize) {
+        let rem = self.len();
+        if n >= rem {
+            self.buf.clear();
+            self.head = 0;
+        } else if n > 0 {
+            self.head += n;
+            if self.head >= 4096 && self.head.saturating_mul(2) >= self.buf.len() {
+                let left = self.buf.len() - self.head;
+                self.buf.copy_within(self.head.., 0);
+                self.buf.truncate(left);
+                self.head = 0;
+            }
+        }
+    }
+}
 
 pub(crate) const PUSH_TRAILERS_RECV: u8 = ST_TRAILERS_RECV;
 pub(crate) const PUSH_TRAILERS_PEND: u8 = ST_TRAILERS_PEND;
@@ -61,6 +130,30 @@ pub(crate) struct BlockedPushMeta {
     pub(crate) push_id: u64,
     pub(crate) fin: bool,
     pub(crate) is_trailers: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WtFcMetric {
+    Data,
+    Bidi,
+    Uni,
+}
+impl WtFcMetric {
+    #[inline(always)]
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Data => WT_FC_DATA,
+            Self::Bidi => WT_FC_BIDI,
+            Self::Uni => WT_FC_UNI,
+        }
+    }
+    #[inline(always)]
+    const fn err(self, is_local: bool) -> H3Error {
+        match (self, is_local) {
+            (Self::Data, _) => H3Error::BodyTooLarge,
+            (Self::Bidi | Self::Uni, true) => H3Error::RequestRejected,
+            (Self::Bidi | Self::Uni, false) => H3Error::MaxConcurrentStreamsExceeded,
+        }
+    }
 }
 pub(crate) const WT_FC_DATA: u8 = 1;
 pub(crate) const WT_FC_BIDI: u8 = 2;
@@ -156,16 +249,6 @@ impl WtFlowControlState {
     pub const fn is_peer_streams_uni_enforced(&self) -> bool {
         (self.peer_mask & WT_FC_UNI) != 0
     }
-    #[inline]
-    pub(crate) fn enable_local(&mut self, bit: u8) {
-        self.local_mask |= bit;
-        self.enforced_local = true;
-    }
-    #[inline]
-    pub(crate) fn enable_peer(&mut self, bit: u8) {
-        self.peer_mask |= bit;
-        self.enforced_peer = true;
-    }
     #[inline(always)]
     fn check_limit(enforced: bool, cur: u64, add: u64, max: u64, err: H3Error) -> Result<u64, H3Error> {
         if !enforced {
@@ -175,46 +258,55 @@ impl WtFlowControlState {
         bail_if!(next > max, err);
         Ok(next)
     }
-    #[inline(always)]
-    fn check_and_add(enforced: bool, cur: &mut u64, add: u64, max: u64, err: H3Error) -> Result<(), H3Error> {
-        *cur = Self::check_limit(enforced, *cur, add, max, err)?;
+    #[inline]
+    pub(crate) fn update_limit(&mut self, is_local: bool, metric: WtFcMetric, val: u64) {
+        let bit = metric.bit();
+        if is_local {
+            match metric {
+                WtFcMetric::Data => self.local_max_data = self.local_max_data.max(val),
+                WtFcMetric::Bidi => self.local_max_streams_bidi = self.local_max_streams_bidi.max(val),
+                WtFcMetric::Uni => self.local_max_streams_uni = self.local_max_streams_uni.max(val),
+            }
+            self.local_mask |= bit;
+            self.enforced_local = true;
+        } else {
+            match metric {
+                WtFcMetric::Data => self.peer_max_data = self.peer_max_data.max(val),
+                WtFcMetric::Bidi => self.peer_max_streams_bidi = self.peer_max_streams_bidi.max(val),
+                WtFcMetric::Uni => self.peer_max_streams_uni = self.peer_max_streams_uni.max(val),
+            }
+            self.peer_mask |= bit;
+            self.enforced_peer = true;
+        }
+    }
+    #[inline]
+    pub(crate) fn check(&self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
+        let mask = if is_local { self.local_mask } else { self.peer_mask };
+        let enforced = (mask & metric.bit()) != 0;
+        let (cur, max) = match (is_local, metric) {
+            (true, WtFcMetric::Data) => (self.local_data_recv, self.local_max_data),
+            (true, WtFcMetric::Bidi) => (self.local_streams_bidi_recv, self.local_max_streams_bidi),
+            (true, WtFcMetric::Uni) => (self.local_streams_uni_recv, self.local_max_streams_uni),
+            (false, WtFcMetric::Data) => (self.peer_data_sent, self.peer_max_data),
+            (false, WtFcMetric::Bidi) => (self.peer_streams_bidi_sent, self.peer_max_streams_bidi),
+            (false, WtFcMetric::Uni) => (self.peer_streams_uni_sent, self.peer_max_streams_uni),
+        };
+        Self::check_limit(enforced, cur, add, max, metric.err(is_local)).map(|_| ())
+    }
+    #[inline]
+    pub(crate) fn check_and_add(&mut self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
+        let mask = if is_local { self.local_mask } else { self.peer_mask };
+        let enforced = (mask & metric.bit()) != 0;
+        let (cur, max) = match (is_local, metric) {
+            (true, WtFcMetric::Data) => (&mut self.local_data_recv, self.local_max_data),
+            (true, WtFcMetric::Bidi) => (&mut self.local_streams_bidi_recv, self.local_max_streams_bidi),
+            (true, WtFcMetric::Uni) => (&mut self.local_streams_uni_recv, self.local_max_streams_uni),
+            (false, WtFcMetric::Data) => (&mut self.peer_data_sent, self.peer_max_data),
+            (false, WtFcMetric::Bidi) => (&mut self.peer_streams_bidi_sent, self.peer_max_streams_bidi),
+            (false, WtFcMetric::Uni) => (&mut self.peer_streams_uni_sent, self.peer_max_streams_uni),
+        };
+        *cur = Self::check_limit(enforced, *cur, add, max, metric.err(is_local))?;
         Ok(())
-    }
-    #[inline]
-    pub(crate) fn check_and_add_local_data(&mut self, len: usize) -> Result<(), H3Error> {
-        Self::check_and_add(self.is_local_data_enforced(), &mut self.local_data_recv, len as u64, self.local_max_data, H3Error::BodyTooLarge)
-    }
-    #[inline]
-    pub(crate) fn check_peer_data(&self, len: usize) -> Result<(), H3Error> {
-        Self::check_limit(self.is_peer_data_enforced(), self.peer_data_sent, len as u64, self.peer_max_data, H3Error::BodyTooLarge).map(|_| ())
-    }
-    #[inline]
-    pub(crate) fn check_and_add_peer_data(&mut self, len: usize) -> Result<(), H3Error> {
-        Self::check_and_add(self.is_peer_data_enforced(), &mut self.peer_data_sent, len as u64, self.peer_max_data, H3Error::BodyTooLarge)
-    }
-    #[inline]
-    pub(crate) fn check_and_inc_local_bidi(&mut self) -> Result<(), H3Error> {
-        Self::check_and_add(self.is_local_streams_bidi_enforced(), &mut self.local_streams_bidi_recv, 1, self.local_max_streams_bidi, H3Error::RequestRejected)
-    }
-    #[inline]
-    pub(crate) fn check_and_inc_local_uni(&mut self) -> Result<(), H3Error> {
-        Self::check_and_add(self.is_local_streams_uni_enforced(), &mut self.local_streams_uni_recv, 1, self.local_max_streams_uni, H3Error::RequestRejected)
-    }
-    #[inline]
-    pub(crate) fn check_peer_bidi(&self) -> Result<(), H3Error> {
-        Self::check_limit(self.is_peer_streams_bidi_enforced(), self.peer_streams_bidi_sent, 1, self.peer_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded).map(|_| ())
-    }
-    #[inline]
-    pub(crate) fn check_and_inc_peer_bidi(&mut self) -> Result<(), H3Error> {
-        Self::check_and_add(self.is_peer_streams_bidi_enforced(), &mut self.peer_streams_bidi_sent, 1, self.peer_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded)
-    }
-    #[inline]
-    pub(crate) fn check_peer_uni(&self) -> Result<(), H3Error> {
-        Self::check_limit(self.is_peer_streams_uni_enforced(), self.peer_streams_uni_sent, 1, self.peer_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded).map(|_| ())
-    }
-    #[inline]
-    pub(crate) fn check_and_inc_peer_uni(&mut self) -> Result<(), H3Error> {
-        Self::check_and_add(self.is_peer_streams_uni_enforced(), &mut self.peer_streams_uni_sent, 1, self.peer_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded)
     }
 }
 
@@ -249,6 +341,7 @@ pub(crate) struct ExtConnState {
     pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>,
     pub(crate) custom_settings: Vec<H3Setting>,
     pub(crate) unknown_peer_settings: Vec<H3Setting>,
+    pub(crate) extension_frame_types: IntSet,
     hash_seed: u64,
 }
 impl Default for ExtConnState {
@@ -291,6 +384,7 @@ impl ExtConnState {
             wt_aborted_children: Vec::new(),
             custom_settings: Vec::new(),
             unknown_peer_settings: Vec::new(),
+            extension_frame_types: IntSet::with_seed(seed),
             hash_seed: seed,
         }
     }
@@ -535,6 +629,19 @@ const SLOW_DISPLACED: u8 = 8;
 const SLOW_METHODS: u8 = 16;
 const EMPTY_REQ_STATE: RequestStreamState = RequestStreamState { body_remaining: 0, informational_count: 0, flags: 0 };
 
+#[derive(Clone, Debug)]
+struct FastStreamSlots {
+    ids: [u64; FAST_STREAMS],
+    states: [RequestStreamState; FAST_STREAMS],
+}
+impl FastStreamSlots {
+    #[cold]
+    #[inline(never)]
+    fn alloc_boxed() -> Box<Self> {
+        Box::new(Self { ids: [0; FAST_STREAMS], states: [EMPTY_REQ_STATE; FAST_STREAMS] })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct SlowStreamMaps {
     streams: IntMap<RequestStreamState>,
@@ -556,8 +663,7 @@ pub(crate) struct StreamRegistry {
     active_mask: u32,
     slow_flags: u8,
     displaced_count: u8,
-    fast_ids: [u64; FAST_STREAMS],
-    fast_states: [RequestStreamState; FAST_STREAMS],
+    fast: Option<Box<FastStreamSlots>>,
     slow: Option<Box<SlowStreamMaps>>,
     blocked_unstarted: usize,
     hash_seed: u64,
@@ -570,8 +676,12 @@ impl Default for StreamRegistry {
 }
 impl StreamRegistry {
     #[inline]
-    pub(crate) fn with_seed(seed: u64) -> Self {
-        Self { active_mask: 0, slow_flags: 0, displaced_count: 0, fast_ids: [0; FAST_STREAMS], fast_states: [EMPTY_REQ_STATE; FAST_STREAMS], slow: None, blocked_unstarted: 0, hash_seed: seed }
+    pub(crate) const fn with_seed(seed: u64) -> Self {
+        Self { active_mask: 0, slow_flags: 0, displaced_count: 0, fast: None, slow: None, blocked_unstarted: 0, hash_seed: seed }
+    }
+    #[inline(always)]
+    fn fast_mut(&mut self) -> &mut FastStreamSlots {
+        self.fast.get_or_insert_with(FastStreamSlots::alloc_boxed)
     }
     #[cold]
     #[inline(never)]
@@ -609,14 +719,19 @@ impl StreamRegistry {
     }
     #[inline(always)]
     fn find_slot(&self, id: u64) -> Option<usize> {
-        let (base, mask) = (Self::slot_idx(id), self.active_mask);
-        if (mask & (1u32 << base)) != 0 && self.fast_ids[base] == id {
+        let mask = self.active_mask;
+        if mask == 0 {
+            return None;
+        }
+        let fast = self.fast.as_deref()?;
+        let base = Self::slot_idx(id);
+        if (mask & (1u32 << base)) != 0 && fast.ids[base] == id {
             return Some(base);
         }
-        if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & 0x0000_000eu32.rotate_left(base as u32)) != 0 {
+        if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & 0x0eu32.rotate_left(base as u32)) != 0 {
             for d in 1..PROBE_LEN {
                 let i = (base + d) & (FAST_STREAMS - 1);
-                if (mask & (1u32 << i)) != 0 && self.fast_ids[i] == id {
+                if (mask & (1u32 << i)) != 0 && fast.ids[i] == id {
                     return Some(i);
                 }
             }
@@ -645,7 +760,7 @@ impl StreamRegistry {
     #[inline(always)]
     pub(crate) fn get(&self, id: u64) -> Option<&RequestStreamState> {
         if let Some(i) = self.find_slot(id) {
-            Some(&self.fast_states[i])
+            self.fast.as_deref().map(|f| &f.states[i])
         } else if (self.slow_flags & SLOW_STREAMS) == 0 {
             None
         } else {
@@ -655,7 +770,7 @@ impl StreamRegistry {
     #[inline(always)]
     pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut RequestStreamState> {
         if let Some(i) = self.find_slot(id) {
-            Some(&mut self.fast_states[i])
+            self.fast.as_deref_mut().map(|f| &mut f.states[i])
         } else if (self.slow_flags & SLOW_STREAMS) == 0 {
             None
         } else {
@@ -761,8 +876,9 @@ impl StreamRegistry {
         let base = Self::slot_idx(id);
         if let Some(i) = self.find_free_slot(base) {
             self.active_mask |= 1u32 << i;
-            self.fast_ids[i] = id;
-            self.fast_states[i] = state;
+            let fast = self.fast_mut();
+            fast.ids[i] = id;
+            fast.states[i] = state;
             if i != base {
                 self.displaced_count += 1;
                 self.slow_flags |= SLOW_DISPLACED;
@@ -801,8 +917,9 @@ impl StreamRegistry {
                     Err(e) => return Some(Err(e)),
                 };
                 self.active_mask |= bit;
-                self.fast_ids[base] = id;
-                self.fast_states[base] = state;
+                let fast = self.fast_mut();
+                fast.ids[base] = id;
+                fast.states[base] = state;
                 return Some(Ok(()));
             }
         }
@@ -820,13 +937,14 @@ impl StreamRegistry {
         };
         let base = Self::slot_idx(id);
         if let Some(i) = self.find_slot(id) {
-            self.fast_states[i] = state;
+            self.fast_mut().states[i] = state;
         } else if ((self.slow_flags & SLOW_STREAMS) == 0 || !self.slow.as_deref().is_some_and(|s| s.streams.contains_key(id)))
             && let Some(i) = self.find_free_slot(base)
         {
             self.active_mask |= 1u32 << i;
-            self.fast_ids[i] = id;
-            self.fast_states[i] = state;
+            let fast = self.fast_mut();
+            fast.ids[i] = id;
+            fast.states[i] = state;
             if i != base {
                 self.displaced_count += 1;
                 self.slow_flags |= SLOW_DISPLACED;
@@ -901,7 +1019,7 @@ impl StreamRegistry {
     #[inline(never)]
     fn finish_fast_data_server_slow(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
         if let Some(i) = self.find_slot(id) {
-            let st = self.fast_states[i];
+            let st = self.fast.as_deref()?.states[i];
             if (st.flags & (ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED)) != 0 {
                 return None;
             }
@@ -929,9 +1047,13 @@ impl StreamRegistry {
     #[inline(always)]
     pub(crate) fn finish_fast_data_server(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
         if self.slow_flags == 0 {
-            let (base, bit) = (Self::slot_idx(id), 1u32 << Self::slot_idx(id));
-            if (self.active_mask & bit) != 0 && self.fast_ids[base] == id {
-                let st = self.fast_states[base];
+            let base = Self::slot_idx(id);
+            let bit = 1u32 << base;
+            if (self.active_mask & bit) != 0
+                && let Some(fast) = self.fast.as_deref()
+                && fast.ids[base] == id
+            {
+                let st = fast.states[base];
                 if (st.flags & (ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED)) != 0 {
                     return None;
                 }
@@ -946,7 +1068,7 @@ impl StreamRegistry {
     pub(crate) fn remove(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> {
         let removed = if let Some(i) = self.find_slot(id) {
             self.clear_fast_slot(i, id);
-            Some(self.fast_states[i])
+            self.fast.as_deref().map(|f| f.states[i])
         } else if (self.slow_flags & SLOW_STREAMS) == 0 {
             None
         } else {
@@ -1026,7 +1148,7 @@ impl StreamRegistry {
         Ok(())
     }
     #[inline]
-    pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut Vec<u8>, max_decoder_buf: usize) -> bool {
+    pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut DecoderOutBuf, max_decoder_buf: usize) -> bool {
         let cancelled = qpack.cancel_stream(id);
         self.remove(id, role, false);
         self.clear_request_method(id);
@@ -1037,5 +1159,203 @@ impl StreamRegistry {
             return true;
         }
         false
+    }
+}
+
+const SCHED_SLOT_NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct SchedNode {
+    sid: u64,
+    link: IntrusiveLink<u32>,
+    urgency: u8,
+    incremental: bool,
+    blocked: bool,
+}
+
+/// Sans-IO O(1) RFC 9218 §9 HTTP/3 priority scheduler backed by a reusable slab and intrusive urgency buckets (`0..=7`).
+///
+/// Non-incremental streams (`incremental == false`) are scheduled FIFO within their urgency bucket, while incremental
+/// streams (`incremental == true`) rotate round-robin on each [`Self::next_stream`] selection.
+///
+/// ```
+/// use marbhttp_h3::{H3Priority, H3PriorityScheduler};
+/// let mut sched = H3PriorityScheduler::with_seed(0x9e37_79b9);
+/// sched.push(0, H3Priority { urgency: 5, incremental: false });
+/// sched.push(4, H3Priority { urgency: 1, incremental: true });
+/// sched.push(8, H3Priority { urgency: 1, incremental: true });
+/// assert_eq!(sched.next_stream(), Some((4, H3Priority { urgency: 1, incremental: true })));
+/// assert_eq!(sched.next_stream(), Some((8, H3Priority { urgency: 1, incremental: true })));
+/// assert_eq!(sched.next_stream(), Some((4, H3Priority { urgency: 1, incremental: true })));
+/// ```
+#[derive(Clone, Debug)]
+pub struct H3PriorityScheduler {
+    nodes: Vec<SchedNode>,
+    free_head: u32,
+    buckets: UrgencyBuckets<u32>,
+    blocked_count: usize,
+    index: IntMap<u32>,
+}
+
+impl Default for H3PriorityScheduler {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl H3PriorityScheduler {
+    #[doc = "Creates an empty [`H3PriorityScheduler`] using the default HashDoS seed."]
+    #[inline]
+    pub fn new() -> Self {
+        Self::with_seed(crate::default_hash_seed())
+    }
+    #[doc = "Creates an empty [`H3PriorityScheduler`] with a caller-supplied 64-bit hash seed for `no_std` collision resistance."]
+    #[inline]
+    pub const fn with_seed(seed: u64) -> Self {
+        Self { nodes: Vec::new(), free_head: SCHED_SLOT_NONE, buckets: UrgencyBuckets::EMPTY, blocked_count: 0, index: IntMap::with_seed(seed) }
+    }
+    #[doc = "Returns `true` if no streams are currently tracked (active or blocked)."]
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+    #[doc = "Returns the total number of tracked streams (active plus blocked)."]
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+    #[doc = "Returns the number of currently active (non-blocked) schedulable streams."]
+    #[inline(always)]
+    pub fn active_len(&self) -> usize {
+        self.index.len().saturating_sub(self.blocked_count)
+    }
+    #[doc = "Returns `true` if `stream_id` is currently tracked by this scheduler."]
+    #[inline(always)]
+    pub fn contains(&self, stream_id: u64) -> bool {
+        self.index.contains_key(stream_id)
+    }
+    #[inline(always)]
+    fn link_tail(&mut self, slot: u32, u: usize) {
+        self.buckets.push_back(u, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+    }
+    #[inline(always)]
+    fn unlink_node(&mut self, slot: u32, u: usize) {
+        self.buckets.unlink(u, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+    }
+    #[doc = "Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries."]
+    #[inline]
+    pub fn push(&mut self, stream_id: u64, priority: H3Priority) {
+        let u = priority.urgency.min(7);
+        if let Some(&slot) = self.index.get(stream_id) {
+            let n = &mut self.nodes[slot as usize];
+            n.incremental = priority.incremental;
+            if n.blocked {
+                n.urgency = u;
+                return;
+            }
+            let old_u = n.urgency;
+            if old_u != u {
+                n.urgency = u;
+                self.unlink_node(slot, old_u as usize);
+                self.link_tail(slot, u as usize);
+            }
+            return;
+        }
+        let node = SchedNode { sid: stream_id, link: IntrusiveLink::EMPTY, urgency: u, incremental: priority.incremental, blocked: false };
+        let slot = if self.free_head != SCHED_SLOT_NONE {
+            let s = self.free_head;
+            self.free_head = self.nodes[s as usize].link.next;
+            self.nodes[s as usize] = node;
+            s
+        } else {
+            let s = self.nodes.len() as u32;
+            self.nodes.push(node);
+            s
+        };
+        self.index.insert(stream_id, slot);
+        self.link_tail(slot, u as usize);
+    }
+    #[doc = "Queues or reprioritizes `stream_id` using its current RFC 9218 priority from `conn`."]
+    #[inline]
+    pub fn push_from_connection(&mut self, stream_id: u64, conn: &crate::conn::H3Connection) {
+        self.push(stream_id, conn.stream_priority(stream_id));
+    }
+    #[doc = "Updates `stream_id`'s bucket when its RFC 9218 [`H3Priority`] changes in O(1)."]
+    #[inline]
+    pub fn reprioritize(&mut self, stream_id: u64, priority: H3Priority) {
+        self.push(stream_id, priority);
+    }
+    #[doc = "Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse, returning `true` if present."]
+    #[inline]
+    pub fn remove(&mut self, stream_id: u64) -> bool {
+        let Some(slot) = self.index.remove(stream_id) else {
+            return false;
+        };
+        let n = &mut self.nodes[slot as usize];
+        if n.blocked {
+            n.blocked = false;
+            self.blocked_count = self.blocked_count.saturating_sub(1);
+        } else {
+            let u = n.urgency as usize;
+            self.unlink_node(slot, u);
+        }
+        self.nodes[slot as usize].link.next = self.free_head;
+        self.free_head = slot;
+        true
+    }
+    #[doc = "Unlinks flow-control-blocked `stream_id` from active urgency queues in O(1) until [`Self::on_stream_writable`] is called."]
+    #[inline]
+    pub fn on_stream_blocked(&mut self, stream_id: u64) {
+        let Some(&slot) = self.index.get(stream_id) else {
+            return;
+        };
+        if !self.nodes[slot as usize].blocked {
+            let u = self.nodes[slot as usize].urgency as usize;
+            self.unlink_node(slot, u);
+            self.nodes[slot as usize].blocked = true;
+            self.blocked_count += 1;
+        }
+    }
+    #[doc = "Re-links a previously blocked `stream_id` into its urgency queue in O(1) when QUIC stream capacity becomes available."]
+    #[inline]
+    pub fn on_stream_writable(&mut self, stream_id: u64) {
+        let Some(&slot) = self.index.get(stream_id) else {
+            return;
+        };
+        if self.nodes[slot as usize].blocked {
+            let u = self.nodes[slot as usize].urgency as usize;
+            self.nodes[slot as usize].blocked = false;
+            self.blocked_count = self.blocked_count.saturating_sub(1);
+            self.link_tail(slot, u);
+        }
+    }
+    #[doc = "Peeks the highest-urgency active `(stream_id, H3Priority)` without rotating incremental buckets."]
+    #[inline]
+    pub fn peek_next(&self) -> Option<(u64, H3Priority)> {
+        let slot = self.buckets.peek_highest()?;
+        let n = &self.nodes[slot as usize];
+        Some((n.sid, H3Priority { urgency: n.urgency, incremental: n.incremental }))
+    }
+    #[doc = "Selects the next active `(stream_id, H3Priority)` in O(1), rotating incremental streams round-robin and keeping non-incremental streams FIFO."]
+    #[inline]
+    pub fn next_stream(&mut self) -> Option<(u64, H3Priority)> {
+        let u = self.buckets.highest_urgency()?;
+        let slot = self.buckets.head(u)?;
+        let n = self.nodes[slot as usize];
+        if n.incremental && self.buckets.tail(u) != Some(slot) {
+            self.unlink_node(slot, u);
+            self.link_tail(slot, u);
+        }
+        Some((n.sid, H3Priority { urgency: n.urgency, incremental: n.incremental }))
+    }
+    #[doc = "Removes all tracked streams while retaining allocated slab capacity."]
+    #[inline]
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.free_head = SCHED_SLOT_NONE;
+        self.buckets = UrgencyBuckets::EMPTY;
+        self.blocked_count = 0;
+        self.index.clear();
     }
 }

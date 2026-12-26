@@ -1385,13 +1385,13 @@ impl RicTracker {
     }
 }
 
-const FIELD_SLOTS: usize = 64;
+const FIELD_SLOTS: usize = 32;
 const FIELD_WIRE_MAX: usize = 48;
 const FIELD_DEC_MAX: usize = 64;
 const SEC_CACHE_SLOTS: usize = 2;
 const SEC_WIRE_MAX: usize = 256;
 const SEC_DEC_MAX: usize = 384;
-const DEC_NAME_SLOTS: usize = 32;
+const DEC_NAME_SLOTS: usize = 16;
 const DEC_NAME_WIRE_MAX: usize = 24;
 const DEC_NAME_DEC_MAX: usize = 32;
 const HF_HOST: u16 = 1 << 6;
@@ -1495,13 +1495,13 @@ fn read_u64_ne(b: &[u8], off: usize) -> u64 {
 }
 #[inline(always)]
 fn field_slot_idx(f8: u64) -> usize {
-    (f8.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+    (f8.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize
 }
 #[inline(always)]
 fn dec_name_idx(wire: &[u8]) -> usize {
     let n = wire.len();
     let h = (n as u32) ^ ((wire[0] as u32) << 8) ^ ((wire[n >> 1] as u32) << 16) ^ ((wire[n - 1] as u32) << 24);
-    (h.wrapping_mul(0x9e37_79b1) >> 27) as usize
+    (h.wrapping_mul(0x9e37_79b1) >> 28) as usize
 }
 const PROV_EXPAND: [u64; 16] = {
     let (mut t, mut i) = ([0u64; 16], 0usize);
