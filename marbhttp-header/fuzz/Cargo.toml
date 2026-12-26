@@ -14,6 +14,9 @@ libfuzzer-sys = "0.4"
 [dependencies.bench]
 path = "../../bench"
 
+[dependencies.marbhttp-body-secure]
+path = "../../marbhttp-body-secure"
+
 [workspace]
 members = ["."]
 

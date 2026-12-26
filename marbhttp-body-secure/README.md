@@ -1,12 +1,15 @@
 # marbhttp-body-secure
 
-Secure HTTP/1.1 body decoder and encoder. Zero runtime
-dependencies beyond `marbhttp-body` and `marbhttp-header-secure`,
-MSRV 1.89, `#![forbid(unsafe_code)]`, and `no_std` (alloc-free when both
-`std` and `alloc` features are off; `alloc` enables `CollectedBody`,
-`collect_secure_body_bounded`, and `SecureSseEventDecoder`; `std` enables
-`SecureBodyReader`, `SecureBodyWriter`, `SecureMultipartReader`, and
-`SecureMultipartField`).
+Secure HTTP/1.1 body decoder and encoder. Zero external runtime
+dependencies (depends only on `marbhttp-body` and `marbhttp-header-secure`),
+MSRV 1.89, `#![forbid(unsafe_code)]`, and `#![no_std]` compatible (Cargo
+features: `default = ["std"]`, `alloc`, `std`; alloc-free core when both
+`std` and `alloc` features are off; `alloc` enables `BoxBody`, `Collect`,
+`CollectedBody`, `collect_secure_body_bounded`, `BoundedVecSink`,
+`SecureSseEventDecoder`, and `SecureFormStreamDecoder`; `std` enables
+`SecureBodyReader`, `SecureBodyWriter`, `CompactSecureBodyWriter`,
+`SecureMultipartReader`, `SecureMultipartField`, `SecureMultipartWriter`,
+`SecureFormReader`, and `SecureSseReader`).
 
 ## Quickstart
 
@@ -109,27 +112,37 @@ models).
   7.1.2 (only framing/routing/request-modifier/auth headers
   are forbidden in trailers); a framing trailer is rejected
   at its first occurrence.
+- **Composable `body` trait layer (re-exported from `marbhttp-body`)**:
+  `body` module, `Body`, `BodyFrame`, `SizeHint`, `Empty`, `Full`, `Limited`,
+  `LimitedError`, `LengthLimitError`, `MapFrame`, `MapErr`, `Either`, and
+  (`alloc`/`std`) `BoxBody`, `Collect`, and `IntoCollectedTrailers`.
 - **Hardened streaming `multipart` decoder & encoder** (`multipart` module,
   with `SecureMultipartConfig`, `SecureMultipartDecoder`, and
   `SecureMultipartEncoder` re-exported at crate root):
   - Delegates to `marbhttp_body::multipart` with secure-by-default part,
     header, and CRLF enforcement, optional per-field caps/allowlists via
-    `MultipartFieldRules` / `FieldRule`, and re-exports `ContentDisposition`,
+    `MultipartFieldRules` / `FieldRule`, `std`-gated `SecureMultipartReader` /
+    `SecureMultipartField` and `SecureMultipartWriter` / `SecureMultipartPartWriter`
+    (`MultipartWriteError`), and re-exports `ContentDisposition`,
     `MultipartConfig`, `MultipartError`, `MultipartStep`,
     `extract_multipart_boundary`, `parse_content_disposition`,
     `validate_boundary`, `decode_rfc8187_utf8`, `unescape_quoted_string`,
     `FormPartSpec`, and `byteranges_wire_len`.
 - **Hardened `form` & `sse` codecs** (`form` and `sse` modules, re-exported at crate root):
-  - `SecureFormConfig`, `SecureFormDecoder`, `SecureFormEncoder` (conservative DoS caps,
-    strict `%XX`, NUL rejection, and UTF-8 validation by default).
-  - `SecureSseConfig`, `SecureSseDecoder`, `SecureSseEncoder` (conservative line,
-    field, event, comment, and stream limits with CR/LF/NUL injection rejection).
+  - `SecureFormConfig`, `SecureFormDecoder`, `SecureFormEncoder`, `alloc`
+    `SecureFormStreamDecoder` / `collect_secure_form_bounded`, and `std`
+    `SecureFormReader` (`FormReadError`) with conservative DoS caps, strict `%XX`,
+    NUL rejection, and UTF-8 validation by default.
+  - `SecureSseConfig`, `SecureSseDecoder`, `SecureSseEncoder`, `alloc`
+    `SecureSseEventDecoder`, and `std` `SecureSseReader` (`SseReadError`) with
+    conservative line, field, event, comment, and stream limits and CR/LF/NUL
+    injection rejection.
 - **Secure outbound encoders, `std::io` adapters, & bounded `alloc` collection**:
-  - Compact encoders (recommended for default/hot-path usage, `<= 96B` chunked / `<= 104B` body / `<= 192B` resumable trailers): construct directly from `SecureBodyConfig` (`chunked_encoder`, `body_encoder`, `for_response`, `for_request`, `resumable_trailers`, and `std` `body_writer`) or with a borrowed O(1) `TrailerAllowlist` via `SecureAllowlistEncodePolicy` (`CompactSecureChunkedEncoder`, `CompactSecureBodyEncoder`, `CompactSecureBodyWriter`).
-  - Owned-allowlist compatibility encoders: `SecureBodyEncoder` (`BodyEncoder`), `SecureChunkedEncoder` (`ChunkedEncoder`), `SecureEncodePolicy`, and `std`-gated `SecureBodyWriter` (`BodyWriter<W, SecureEncodePolicy>`).
+  - Compact encoders (recommended for default/hot-path usage, `<= 96B` chunked / `<= 104B` body / `<= 192B` resumable trailers): construct directly from `SecureBodyConfig` (`chunked_encoder`, `body_encoder`, `for_response`, `for_request`, `resumable_trailers`, and `std` `body_writer`) or with a borrowed O(1) `TrailerAllowlist` via `SecureAllowlistEncodePolicy` (`CompactSecureChunkedEncoder`, `CompactSecureBodyEncoder`, `CompactSecureBodyWriter` with `write_body`).
+  - Owned-allowlist compatibility encoders: `SecureBodyEncoder` (`BodyEncoder`), `SecureChunkedEncoder` (`ChunkedEncoder`), `SecureEncodePolicy`, and `std`-gated `SecureBodyWriter` (`BodyWriter<W, SecureEncodePolicy>`, supporting `write_body`).
   - Inbound O(1) `TrailerAllowlist` (`parse_trailer_header`, `SecureAllowlistConfig`, `validate_trailers_with_allowlist`).
-  - `std`-gated `SecureBodyReader` (`BodyReader<R, SecureBodyConfig, BUF>`).
-  - `alloc`-gated `CollectedBody`, `collect_secure_body_bounded`, and `SecureSseEventDecoder`.
+  - `std`-gated `SecureBodyReader` (`BodyReader<R, SecureBodyConfig, BUF>`), plus `BodyReader` / `BodyWriter` re-exports.
+  - `alloc`-gated `CollectedBody`, `collect_secure_body_bounded`, `BoundedVecSink`, and `SecureSseEventDecoder`.
 
 ## Defaults (`SecureBodyConfig`)
 
@@ -148,12 +161,16 @@ with identical security verdicts.
 
 ## Tests
 
-Tests cover: secure CL exact/short/over-limit, unified `SecureBodyDecoder`
-+ `reset`, in-place secure chunked decoding, `SecureTrailerIter` parity,
-trailer CL/TE/Host rejection, obscured framing rejection under both models
-and in lenient mode, underscore strict vs lenient, trailer tchar/value
-control, trailer folding rejection, duplicate non-framing trailers allowed,
-End-implies-valid trailers, precedence (extension beats trailer, over-limit
-beats trailer), chunk overflow and strict CRLF, framing from request and
-response outcomes (including `HEAD` / `CONNECT`), lazy trailer error at
-End only, and lazy finish truncated.
+Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
+`tests/multipart.rs`, and `tests/sse_form.rs`, covering: `Body` trait
+integration and `write_body`, secure CL exact/short/over-limit, unified
+`SecureBodyDecoder` + `reset`, in-place secure chunked decoding,
+`SecureTrailerIter` parity, trailer CL/TE/Host rejection, obscured framing
+rejection under both models and in lenient mode, underscore strict vs lenient,
+trailer tchar/value control, trailer folding rejection, duplicate non-framing
+trailers allowed, End-implies-valid trailers, precedence (extension beats
+trailer, over-limit beats trailer), chunk overflow and strict CRLF, framing
+from request and response outcomes (including `HEAD` / `CONNECT`), compact
+secure encoders, lazy trailer error at End only, lazy finish truncated,
+multipart (`SecureMultipartReader`/`SecureMultipartWriter`), form
+(`SecureFormReader`), and SSE (`SecureSseReader`).

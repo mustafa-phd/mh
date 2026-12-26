@@ -109,18 +109,29 @@ its spans to it.)
   `normalize_path_cow`, `percent_decode`, `percent_decode_slice`,
   `percent_decode_cow`, `ParsedTarget`, `TargetForm`, `Authority`,
   `HostKind`, `PathAndQuery`, `QueryIter`, `Decoded`, `UriNormalizeError`).
+- **`hsts` (re-exported at crate root)**: Zero-allocation RFC 6797
+  `Strict-Transport-Security` parser and encoder (`parse_hsts`,
+  `StrictTransportSecurity`, `HstsError`).
 - **Outbound HTTP/1.1 head encoding (`http1_encode`, re-exported at crate root)**:
   validated HTTP/1.1 request and response head encoders targeting any
   `ByteSink` (`encode_http1_request_head`, `encode_http1_response_head`,
   `canonical_reason`, `Http1EncodeError`, plus `encode_http1_request_head_map`
   and `encode_http1_response_head_map` under `alloc`/`std`).
+- **Owned heads & hop-by-hop sanitization (`head`, `alloc`/`std`, re-exported at crate root)**:
+  `RequestHead`, `ResponseHead`, and RFC 9110 §7.6.1 `sanitize_hop_by_hop`
+  (also available as `HeaderMap::sanitize_hop_by_hop`, `RequestHead::sanitize_hop_by_hop`,
+  and `ResponseHead::sanitize_hop_by_hop`).
 - **`HeaderMap` & `Entry` API (`alloc`/`std`, re-exported at crate root)**:
-  case-insensitive, validated header multimap (`HeaderMap`, `HeaderKey`,
-  `HeaderMap::entry`, `Entry`, `OccupiedEntry`, `VacantEntry`,
+  case-insensitive, validated header multimap (`HeaderMap`, `HeaderMap::with_seed`,
+  `HeaderKey`, `HeaderMap::entry`, `Entry`, `OccupiedEntry`, `VacantEntry`,
   `HeaderMapIter`, `HeaderMapKeys`, `HeaderMapValues`, `HeaderMapAllValues`).
+  Under `std`, custom-header hashing is seeded from `RandomState`; on `no_std`
+  targets without ASLR handling untrusted input, construct with
+  `HeaderMap::with_seed` using a CSPRNG-derived seed to prevent hash-flooding DoS.
 - **O(1) known-header classification & indexing (`known_header`, re-exported at crate root)**:
-  `KnownHeader`, `classify_known_header`, `HeaderIndex`, and
-  `IndexedHeaderValuesIter`.
+  `KnownHeader`, `classify_known_header`, `HeaderIndex`,
+  `IndexedHeaderValuesIter`, `is_hop_by_hop_header`, `is_hop_by_hop_known`,
+  `is_protected_connection_target`, and `is_protected_forwarding_header`.
 - **RFC 9218 Extensible Priority & RFC 9651 Structured Field Values (`priority` / `sfv`, re-exported at crate root)**:
   `ExtensiblePriority` and the `sfv` module (`parse_item`, `ListIter`,
   `DictIter`, `InnerList`, `Item`, `BareItem`, `Params`, `ParamsIter`,
@@ -128,9 +139,10 @@ its spans to it.)
   `encode_params`, `unescape_string`, `SfvError`).
 - **HPACK / QPACK prefixed integers (`prefixed_int`, re-exported at crate root)**:
   RFC 7541 §5.1 / RFC 9204 §4.1.1 integer encoding and decoding helpers.
-- **`ByteSink` & `SliceSink` (`sink`, re-exported at crate root)**:
+- **`ByteSink`, `SliceSink`, & `BoundedVecSink` (`sink`, re-exported at crate root)**:
   zero-copy output abstraction shared across `marbhttp-body`, `marbhttp-h2`,
-  and `marbhttp-h3`, with `SliceSink` for fixed buffers and `impl ByteSink for Vec<u8>`
+  and `marbhttp-h3`, with `SliceSink` for fixed buffers, `BoundedVecSink`
+  for capped heap growth, and `impl ByteSink for Vec<u8>`
   (including safe `try_claim_slice` under `alloc`/`std`).
 
 ## Security contract
@@ -163,8 +175,11 @@ decode, or validate the body: that is `marbhttp-body-secure`.
 
 ## Tests
 
-Tests cover: duplicates, duplicate TE, CL+TE, TE policy, Host rules, obscured
-names, tchar, value control, malformed CL/Host, metadata,
-response rules, forged version, limits, CONNECT, and the
-Connection-header vector (legal tokens like keep-alive pass;
-only framing-header nominations are rejected).
+Integration suites live in `tests/suite.rs`, `tests/compact_framing_validator.rs`,
+`tests/cors_forwarded_auth.rs`, `tests/header_map_and_sfv.rs`, and
+`tests/uri_cookie_sink.rs`, covering: duplicates, duplicate TE, CL+TE, TE policy,
+Host rules, obscured names, tchar, value control, malformed CL/Host, metadata,
+response rules, forged version, limits, CONNECT, the Connection-header vector
+(legal tokens like keep-alive pass; only framing-header nominations are rejected),
+HSTS, `HeaderMap` / `HeaderMap::with_seed`, `sanitize_hop_by_hop`, SFV, CORS,
+`Forwarded`, auth, cookies, and URI normalization.
