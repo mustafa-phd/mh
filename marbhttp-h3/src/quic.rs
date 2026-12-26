@@ -1,4 +1,13 @@
 //! RFC 9000 / RFC 9001 QUIC packet header codecs, `StatelessReset`, `CONNECTION_CLOSE`, and encryption-level lifecycle state machine.
+//!
+//! ```
+//! use marbhttp_h3::quic::{encode_quic_packet_header, parse_quic_packet_header, QuicPacketHeader};
+//! let hdr = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: true, pn_len: 2, dcid: b"\x01\x02\x03\x04" };
+//! let mut buf = Vec::new();
+//! encode_quic_packet_header(&hdr, &mut buf).unwrap();
+//! let (parsed, n) = parse_quic_packet_header(&buf, 4).unwrap();
+//! assert_eq!((parsed, n), (hdr, buf.len()));
+//! ```
 
 compact_items! {
     use marbhttp_header_secure::ByteSink; use crate::{error::H3Error, varint::{decode_varint, encode_varint, encode_varint_vec, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B}};

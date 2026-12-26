@@ -1,4 +1,16 @@
 //! RFC 9113 HTTP/2 connection and stream state machine with security hardening, O(1) stream lookup, `h2c` upgrade, RFC 9218 priority scheduling, and body-length enforcement.
+//!
+//! ```
+//! use marbhttp_h2::{H2Config, H2Connection, H2Event};
+//! let mut client = H2Connection::new_client_with_seed(H2Config::new(), 0x1234_5678);
+//! let mut server = H2Connection::with_seed(H2Config::new(), 0x8765_4321);
+//! let mut wire = Vec::new();
+//! client.write_client_preface(&mut wire).unwrap();
+//! let sid = client.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], true, &mut wire).unwrap();
+//! let pos = server.feed_preface(&wire).unwrap();
+//! let (H2Event::RequestHeaders { stream_id, end_stream, .. }, _) = server.feed_frame(&wire[pos..]).unwrap() else { unreachable!() };
+//! assert_eq!((stream_id, end_stream), (sid, true));
+//! ```
 
 use crate::{
     error::{ErrorCode, H2Error, StreamErrorContext},

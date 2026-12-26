@@ -1,5 +1,22 @@
 //! QUIC transport integration layer (`QuicTransport`, `H3TransportDriver`, and optional `TokioQuicheTransport`)
 //! with invariant-preserving buffer accounting, RFC 9218 O(1) priority scheduling, and backpressure retention.
+//!
+//! ```
+//! use marbhttp_h3::{H3Config, H3Connection, H3ErrorCode, H3TransportDriver, QuicTransport};
+//! #[derive(Default)]
+//! struct DummyTransport(Vec<(u64, Vec<u8>)>);
+//! impl QuicTransport for DummyTransport {
+//!     type Error = ();
+//!     fn send_uni_stream(&mut self, id: u64, data: &[u8]) -> Result<usize, ()> { self.0.push((id, data.to_vec())); Ok(data.len()) }
+//!     fn send_bidi_stream(&mut self, _: u64, data: &[u8], _: bool) -> Result<usize, ()> { Ok(data.len()) }
+//!     fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> { Ok(()) }
+//! }
+//! let mut drv = H3TransportDriver::with_seed(H3Connection::with_seed_established(H3Config::new(), 0x55), 0x55);
+//! let mut tr = DummyTransport::default();
+//! drv.open_local_control_stream(&mut tr, 3).unwrap();
+//! assert_eq!(drv.local_control_stream_id(), Some(3));
+//! assert_eq!(tr.0.len(), 1);
+//! ```
 
 compact_items! {
     use alloc::{boxed::Box, vec::Vec};
@@ -18,6 +35,7 @@ compact_items! {
     #[derive(Clone, Copy, Debug, Default)] struct ActiveOutEntry { state: OutStreamState, link: IntrusiveLink<u64> }
     #[derive(Clone, Debug, Default)] struct OutStreamTable { active: IntMap<ActiveOutEntry>, active_order: IntrusiveList<u64>, finished: BoundedIdSet }
     impl OutStreamTable {
+        #[inline] const fn with_seed(seed: u64) -> Self { Self { active: IntMap::with_seed(seed), active_order: IntrusiveList::EMPTY, finished: BoundedIdSet::with_seed(seed) } }
         #[inline(always)] fn active_link_mut(m: &mut IntMap<ActiveOutEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> { m.get_mut(k).map(|e| &mut e.link) }
         #[inline(always)] fn get(&self, sid: u64) -> OutStreamState { if !self.active.is_empty() && let Some(e) = self.active.get(sid) { return e.state; } else if (sid & 0x03) == 0x00 && self.finished.contains(sid >> 2) { return OutStreamState::FINISHED; } OutStreamState::default() }
         #[inline(always)] fn contains(&self, sid: u64) -> bool { (!self.active.is_empty() && self.active.contains_key(sid)) || ((sid & 0x03) == 0x00 && self.finished.contains(sid >> 2)) }
@@ -61,6 +79,7 @@ compact_items! {
     #[derive(Clone, Debug, Default)] struct PendingOutEntry { buf: CursorBuf, fin: bool, in_prio_queue: bool, queued_urgency: u8, err_retries: u8, link: IntrusiveLink<u64> }
     #[derive(Clone, Debug, Default)] struct BidiInTable { streams: IntMap<BidiStreamState>, unstarted: usize, total_bytes: usize }
     impl BidiInTable {
+        #[inline] const fn with_seed(seed: u64) -> Self { Self { streams: IntMap::with_seed(seed), unstarted: 0, total_bytes: 0 } }
         #[inline] const fn unstarted_count(&self) -> usize { self.unstarted } #[inline] const fn total_bytes(&self) -> usize { self.total_bytes } #[inline] fn contains(&self, sid: u64) -> bool { self.streams.contains_key(sid) }
         #[inline] fn insert(&mut self, sid: u64, mut st: BidiStreamState, is_active: bool) { st.counted_unstarted = !is_active; if !is_active { self.unstarted += 1; } self.total_bytes = self.total_bytes.saturating_add(st.buf.len()); if let Some(prev) = self.streams.insert(sid, st) { if prev.counted_unstarted { self.unstarted = self.unstarted.saturating_sub(1); } self.total_bytes = self.total_bytes.saturating_sub(prev.buf.len()); } }
         #[inline] fn remove(&mut self, sid: u64) -> Option<BidiStreamState> { let prev = self.streams.remove(sid)?; if prev.counted_unstarted { self.unstarted = self.unstarted.saturating_sub(1); } self.total_bytes = self.total_bytes.saturating_sub(prev.buf.len()); Some(prev) }
@@ -68,6 +87,7 @@ compact_items! {
     #[inline] fn accum_prefix<const N: usize>(prev: ([u8; N], u8), data: &[u8]) -> ([u8; N], usize, usize) { let (mut hdr, prev_len) = (prev.0, prev.1 as usize); let take = data.len().min(N - prev_len); hdr[prev_len..prev_len + take].copy_from_slice(&data[..take]); (hdr, prev_len, prev_len + take) }
     #[derive(Clone, Debug, Default)] struct OutStreamQueue { entries: IntMap<PendingOutEntry>, prio: UrgencyBuckets<u64>, stalled_buf: Vec<(u8, u64)>, total_bytes: usize }
     impl OutStreamQueue {
+        #[inline] fn with_seed(seed: u64) -> Self { Self { entries: IntMap::with_seed(seed), prio: UrgencyBuckets::default(), stalled_buf: Vec::new(), total_bytes: 0 } }
         #[inline(always)] fn link_mut(m: &mut IntMap<PendingOutEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> { m.get_mut(k).map(|e| &mut e.link) }
         #[inline] fn is_empty(&self) -> bool { self.entries.is_empty() } #[inline] fn len(&self) -> usize { self.entries.len() } #[inline] const fn total_bytes(&self) -> usize { self.total_bytes } #[inline] fn contains(&self, sid: u64) -> bool { self.entries.contains_key(sid) } #[inline] fn has_queued_fin(&self, sid: u64) -> bool { self.entries.get(sid).is_some_and(|e| e.fin) }
         #[inline] fn insert_entry(&mut self, sid: u64, entry: PendingOutEntry) { self.total_bytes = self.total_bytes.saturating_add(entry.buf.len()); if let Some(prev) = self.entries.insert(sid, entry) { self.total_bytes = self.total_bytes.saturating_sub(prev.buf.len()); if prev.in_prio_queue { self.prio.unlink_links(prev.queued_urgency as usize, prev.link, &mut self.entries, Self::link_mut); } } }
@@ -172,6 +192,14 @@ compact_items! {
         qpack_enc_buf: CursorBuf, qpack_dec_buf: CursorBuf, pending_encoder_out: CursorBuf, pending_decoder_out: CursorBuf, tx_enc_buf: Vec<u8>, unblocked_buf: Vec<u64>,
     }
     impl ExtTransportState {
+        #[cold] #[inline(never)] fn with_seed(seed: u64) -> Self {
+            Self {
+                pending_push_ids: IntMap::with_seed(seed), push_bufs: IntMap::with_seed(seed), in_push_bytes: 0, pending_wt_uni: IntMap::with_seed(seed), pending_wt_bidi: IntMap::with_seed(seed),
+                out_uni: OutStreamQueue::with_seed(seed), out_push_state: IntMap::with_seed(seed), out_push_by_id: IntMap::with_seed(seed), out_wt_uni: IntMap::with_seed(seed),
+                aborted_wt_uni: IntSet::with_seed(seed), aborted_wt_bidi: IntSet::with_seed(seed),
+                qpack_enc_buf: CursorBuf::default(), qpack_dec_buf: CursorBuf::default(), pending_encoder_out: CursorBuf::default(), pending_decoder_out: CursorBuf::default(), tx_enc_buf: Vec::new(), unblocked_buf: Vec::new(),
+            }
+        }
         #[inline] fn insert_push_buf(&mut self, sid: u64, pbuf: PushInBuf) { self.in_push_bytes = self.in_push_bytes.saturating_add(pbuf.buf.len()); if let Some(p) = self.push_bufs.insert(sid, pbuf) { self.in_push_bytes = self.in_push_bytes.saturating_sub(p.buf.len()); } }
         #[inline] fn take_push_buf(&mut self, sid: u64) -> Option<PushInBuf> { let b = self.push_bufs.remove(sid)?; self.in_push_bytes = self.in_push_bytes.saturating_sub(b.buf.len()); Some(b) }
     }
@@ -186,11 +214,12 @@ compact_items! {
         pending_control_out: CursorBuf,
         tx_wire_buf: Vec<u8>,
         local_control_stream_id: Option<u64>, local_qpack_encoder_stream_id: Option<u64>, local_qpack_encoder_opened: bool,
-        local_qpack_decoder_stream_id: Option<u64>, local_qpack_decoder_opened: bool, ext: Option<Box<ExtTransportState>>,
+        local_qpack_decoder_stream_id: Option<u64>, local_qpack_decoder_opened: bool, ext: Option<Box<ExtTransportState>>, hash_seed: u64,
     }
 
     impl H3TransportDriver {
-        #[doc = "Wraps an [`H3Connection`] in a transport driver."] pub fn new(conn: H3Connection) -> Self { Self { conn, unknown_uni_streams: IntSet::new(), pending_uni_types: IntMap::new(), control_buf: CursorBuf::default(), bidi_in: BidiInTable::default(), bidi_out: OutStreamQueue::default(), bidi_out_state: OutStreamTable::default(), pending_control_out: CursorBuf::default(), tx_wire_buf: Vec::new(), local_control_stream_id: None, local_qpack_encoder_stream_id: None, local_qpack_encoder_opened: false, local_qpack_decoder_stream_id: None, local_qpack_decoder_opened: false, ext: None } }
+        #[doc = "Wraps an [`H3Connection`] in a transport driver, inheriting its hash seed."] pub fn new(conn: H3Connection) -> Self { let seed = conn.hash_seed(); Self::with_seed(conn, seed) }
+        #[doc = "Wraps an [`H3Connection`] in a transport driver with an explicit `no_std` hash `seed` for HashDoS resistance across all internal stream maps and sets."] pub fn with_seed(conn: H3Connection, seed: u64) -> Self { Self { conn, unknown_uni_streams: IntSet::with_seed(seed), pending_uni_types: IntMap::with_seed(seed), control_buf: CursorBuf::default(), bidi_in: BidiInTable::with_seed(seed), bidi_out: OutStreamQueue::with_seed(seed), bidi_out_state: OutStreamTable::with_seed(seed), pending_control_out: CursorBuf::default(), tx_wire_buf: Vec::new(), local_control_stream_id: None, local_qpack_encoder_stream_id: None, local_qpack_encoder_opened: false, local_qpack_decoder_stream_id: None, local_qpack_decoder_opened: false, ext: None, hash_seed: seed } }
         pub_getters! { "Returns a shared reference to the underlying [`H3Connection`]." => pub const fn connection(&self) -> &H3Connection { &self.conn }; "Returns the configured local Control stream ID, if set." => pub const fn local_control_stream_id(&self) -> Option<u64> { self.local_control_stream_id }; "Returns the configured local QPACK encoder stream ID, if set." => pub const fn local_qpack_encoder_stream_id(&self) -> Option<u64> { self.local_qpack_encoder_stream_id }; "Returns the configured local QPACK decoder stream ID, if set." => pub const fn local_qpack_decoder_stream_id(&self) -> Option<u64> { self.local_qpack_decoder_stream_id }; }
         pub_getters! { "Returns the aggregate bytes currently buffered across all inbound and outbound bidirectional streams, partial HTTP/3 capsules, and queued outbound push / WebTransport unidirectional streams." => pub fn buffered_stream_bytes(&self) -> usize { self.bidi_in.total_bytes().saturating_add(self.bidi_out.total_bytes()).saturating_add(self.conn.capsule_buffered_bytes()).saturating_add(self.ext.as_deref().map_or(0, |e| e.out_uni.total_bytes().saturating_add(e.in_push_bytes))) }; "Returns the number of currently tracked non-critical/pending unidirectional streams." => pub fn tracked_uni_stream_count(&self) -> usize { self.unknown_uni_streams.len() + self.pending_uni_types.len() + self.ext.as_deref().map_or(0, |e| e.pending_push_ids.len() + e.push_bufs.len() + e.pending_wt_uni.len()) }; "Returns `true` if any outbound control, QPACK, bidirectional, push, or WebTransport stream bytes are queued awaiting QUIC flow control." => pub fn has_pending_writes(&self) -> bool { !self.pending_control_out.is_empty() || (self.local_qpack_decoder_stream_id.is_some() && self.conn.has_decoder_stream_bytes()) || !self.bidi_out.is_empty() || self.ext.as_deref().is_some_and(|e| !e.out_uni.is_empty() || !e.pending_encoder_out.is_empty() || !e.tx_enc_buf.is_empty() || !e.pending_decoder_out.is_empty()) }; }
         #[inline] fn max_frame_buf(&self) -> usize { self.conn.config().max_frame_payload_size.saturating_add(FRAME_HEADER_OVERHEAD) } #[inline] fn max_total_stream_buf(&self) -> usize { self.conn.config().max_total_buffered_bytes } #[inline] fn max_qpack_buf(&self) -> usize { self.conn.config().qpack_max_table_capacity.max(4096).saturating_mul(2).saturating_add(FRAME_HEADER_OVERHEAD).min(self.max_total_stream_buf()) }
@@ -201,7 +230,7 @@ compact_items! {
         #[cold] #[inline(never)] fn purge_wt_out_uni_for_session(&mut self, session_id: u64) { if let Some(e) = self.ext.as_deref_mut() && !e.out_wt_uni.is_empty() { self.conn.for_each_wt_session_child(session_id, |cid| { if (cid & 0x02) != 0 && e.out_wt_uni.remove(cid).is_some() { e.out_uni.remove(cid); } }); } }
         #[inline] fn clear_bidi_driver_state(&mut self, stream_id: u64) { self.bidi_in.remove(stream_id); self.bidi_out.remove(stream_id); self.bidi_out_state.remove(stream_id); if let Some(e) = self.ext.as_deref_mut() { e.pending_wt_bidi.remove(stream_id); e.aborted_wt_bidi.remove(stream_id); } }
         #[doc = "Releases buffered bytes and connection state for a reset bidirectional request stream."] #[inline] pub fn reset_bidi_stream(&mut self, stream_id: u64) { self.clear_bidi_driver_state(stream_id); if self.conn.is_webtransport_session(stream_id) { self.purge_wt_out_uni_for_session(stream_id); } self.conn.reset_request_stream(stream_id); }
-        #[cold] #[inline(never)] fn ext_mut(&mut self) -> &mut ExtTransportState { self.ext.get_or_insert_with(|| Box::new(ExtTransportState::default())) }
+        #[cold] #[inline(never)] fn ext_mut(&mut self) -> &mut ExtTransportState { let seed = self.hash_seed; self.ext.get_or_insert_with(|| Box::new(ExtTransportState::with_seed(seed))) }
         #[inline] fn release_uni_stream(&mut self, sid: u64) { self.unknown_uni_streams.remove(sid); self.pending_uni_types.remove(sid); if let Some(e) = self.ext.as_deref_mut() { e.pending_push_ids.remove(sid); e.take_push_buf(sid); e.pending_wt_uni.remove(sid); e.aborted_wt_uni.remove(sid); } self.conn.release_uni_stream_state(sid); }
         #[inline(always)] fn maybe_flush_aborted_wt_children<T: QuicTransport>(&mut self, transport: &mut T) { if self.conn.has_aborted_wt_children() { self.flush_aborted_wt_children(transport); } }
         #[cold] #[inline(never)] fn flush_aborted_wt_children<T: QuicTransport>(&mut self, transport: &mut T) {

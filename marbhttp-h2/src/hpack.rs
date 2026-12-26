@@ -1,4 +1,12 @@
 //! RFC 7541 HPACK header compression encoder, decoder, static table, and dynamic table backed by `marbhttp-header-secure`.
+//!
+//! ```
+//! use marbhttp_h2::hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder};
+//! let (mut enc, mut dec, mut sc, mut block) = (HpackEncoder::new(4096), HpackDecoder::new(4096), HeaderBlockScratch::new(), Vec::new());
+//! enc.encode_into(&[(b":method", b"GET"), (b":path", b"/hello")], &mut block);
+//! dec.decode_into(&block, &mut sc, 8192).unwrap();
+//! assert_eq!(sc.iter().collect::<Vec<_>>(), vec![(b":method".as_slice(), b"GET".as_slice()), (b":path".as_slice(), b"/hello".as_slice())]);
+//! ```
 
 use crate::{error::H2Error, sched::next_seed32};
 use alloc::{boxed::Box, vec::Vec};
@@ -2042,21 +2050,6 @@ impl HpackEncoder {
         }
     }
     #[inline(always)]
-    fn encode_iter_direct<'a, S: ByteSink + ?Sized>(&mut self, iter: impl Iterator<Item = (&'a [u8], &'a [u8], IndexingMode)>, out: &mut S) -> Result<bool, SinkOverflow> {
-        let allow_insert = self.dynamic.max_size() > 0;
-        let mut all_indexed = true;
-        for (n, v, mode) in iter {
-            let (indexed, ins, miss_fp) = self.encode_header_core(n, v, mode, allow_insert, None, out)?;
-            all_indexed &= indexed;
-            if let Some((hn_opt, he_opt, static_idx)) = ins {
-                self.commit_insert(n, v, hn_opt, he_opt, static_idx);
-            } else if let Some(fp) = miss_fp {
-                self.last_dyn_name_miss_fp = fp;
-            }
-        }
-        Ok(all_indexed)
-    }
-    #[inline(always)]
     fn encode_one_deferred<'a, S: ByteSink + ?Sized>(&self, n: &'a [u8], v: &'a [u8], mode: IndexingMode, allow_insert: bool, log: &mut TxPendingLog<'a>, out: &mut S) -> Result<bool, SinkOverflow> {
         let (indexed, ins, miss_fp) = self.encode_header_core(n, v, mode, allow_insert, Some(log), out)?;
         if let Some((hn_opt, he_opt, static_idx)) = ins {
@@ -2070,25 +2063,32 @@ impl HpackEncoder {
         Ok(indexed)
     }
     #[inline(always)]
-    fn encode_iter_deferred<'a, S: ByteSink + ?Sized>(&self, iter: impl Iterator<Item = (&'a [u8], &'a [u8], IndexingMode)>, out: &mut S) -> Result<(bool, TxPendingLog<'a>), SinkOverflow> {
-        let (allow_insert, mut all_indexed, mut log) = (self.dynamic.max_size() > 0, true, TxPendingLog::new(self.dynamic.size()));
-        for (n, v, mode) in iter {
-            all_indexed &= self.encode_one_deferred(n, v, mode, allow_insert, &mut log, out)?;
-        }
-        Ok((all_indexed, log))
-    }
-    #[inline(always)]
-    fn encode_pairs_core<S: ByteSink + ?Sized, const TRANSACTIONAL: bool>(&mut self, headers: &[(&[u8], &[u8])], out: &mut S) -> Result<bool, SinkOverflow> {
-        let iter = headers.iter().map(|&(n, v)| (n, v, IndexingMode::Indexed));
+    fn encode_iter_core<'a, S: ByteSink + ?Sized, const TRANSACTIONAL: bool>(&mut self, iter: impl Iterator<Item = (&'a [u8], &'a [u8], IndexingMode)>, out: &mut S) -> Result<bool, SinkOverflow> {
+        let (allow_insert, mut all_indexed) = (self.dynamic.max_size() > 0, true);
         if TRANSACTIONAL {
-            let (all_indexed, log) = self.encode_iter_deferred(iter, out)?;
+            let mut log = TxPendingLog::new(self.dynamic.size());
+            for (n, v, mode) in iter {
+                all_indexed &= self.encode_one_deferred(n, v, mode, allow_insert, &mut log, out)?;
+            }
             if log.len > 0 || log.cleared_real || log.pending_miss_fp.is_some() {
                 self.commit_tx_log(&log);
             }
-            Ok(all_indexed)
         } else {
-            self.encode_iter_direct(iter, out)
+            for (n, v, mode) in iter {
+                let (indexed, ins, miss_fp) = self.encode_header_core(n, v, mode, allow_insert, None, out)?;
+                all_indexed &= indexed;
+                if let Some((hn_opt, he_opt, static_idx)) = ins {
+                    self.commit_insert(n, v, hn_opt, he_opt, static_idx);
+                } else if let Some(fp) = miss_fp {
+                    self.last_dyn_name_miss_fp = fp;
+                }
+            }
         }
+        Ok(all_indexed)
+    }
+    #[inline(always)]
+    fn encode_pairs_core<S: ByteSink + ?Sized, const TRANSACTIONAL: bool>(&mut self, headers: &[(&[u8], &[u8])], out: &mut S) -> Result<bool, SinkOverflow> {
+        self.encode_iter_core::<_, TRANSACTIONAL>(headers.iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), out)
     }
     #[inline]
     pub(crate) fn encode_validated_deferred<'a>(
@@ -2353,19 +2353,19 @@ impl HpackEncoder {
         {
             push_wire_fast(&sec.wire, sec.prefix_wire_len as usize, out);
             let (lk, lv) = headers[n - 1];
-            let _ = self.encode_iter_direct(core::iter::once((lk, lv, IndexingMode::Indexed)), out);
+            let _ = self.encode_iter_core::<_, false>(core::iter::once((lk, lv, IndexingMode::Indexed)), out);
             return;
         }
         let (start, start_gen) = (out.len(), self.dyn_gen);
         out.reserve(n.saturating_mul(2));
         let prefix_wlen = if n >= 2 {
-            let _ = self.encode_iter_direct(headers[..n - 1].iter().map(|&(k, v)| (k, v, IndexingMode::Indexed)), out);
+            let _ = self.encode_pairs_core::<_, false>(&headers[..n - 1], out);
             let pw = out.len() - start;
             let (lk, lv) = headers[n - 1];
-            let _ = self.encode_iter_direct(core::iter::once((lk, lv, IndexingMode::Indexed)), out);
+            let _ = self.encode_iter_core::<_, false>(core::iter::once((lk, lv, IndexingMode::Indexed)), out);
             pw
         } else {
-            let _ = self.encode_iter_direct(headers.iter().map(|&(k, v)| (k, v, IndexingMode::Indexed)), out);
+            let _ = self.encode_pairs_core::<_, false>(headers, out);
             0
         };
         if flags <= 1 || (flags == 2 && self.dyn_gen == start_gen) {
@@ -2443,19 +2443,10 @@ impl HpackEncoder {
             return Err(e);
         }
         out.reserve(headers.len());
-        if out.is_unbounded() {
-            let _ = self.encode_iter_direct(headers.iter().copied(), out);
-        } else {
-            let (_, log) = match self.encode_iter_deferred(headers.iter().copied(), out) {
-                Ok(v) => v,
-                Err(e) => {
-                    out.truncate(start);
-                    return Err(e);
-                }
-            };
-            if log.len > 0 || log.cleared_real || log.pending_miss_fp.is_some() {
-                self.commit_tx_log(&log);
-            }
+        let res = if out.is_unbounded() { self.encode_iter_core::<_, false>(headers.iter().copied(), out) } else { self.encode_iter_core::<_, true>(headers.iter().copied(), out) };
+        if let Err(e) = res {
+            out.truncate(start);
+            return Err(e);
         }
         self.commit_pending_size_updates();
         Ok(out.len() - start)

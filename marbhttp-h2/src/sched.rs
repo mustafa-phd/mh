@@ -54,7 +54,17 @@ struct SchedNode {
     urgency: u8,
     blocked: bool,
 }
-#[doc = "Bounded O(1) writable-only RFC 9218 §9 priority scheduler using a reusable slab, intrusive urgency buckets (`0..=7`), and O(1) blocked-stream unlinking."]
+/// Bounded O(1) writable-only RFC 9218 §9 priority scheduler using a reusable slab, intrusive urgency buckets (`0..=7`), and O(1) blocked-stream unlinking.
+///
+/// ```
+/// use marbhttp_h2::{H2Config, H2Connection, PriorityScheduler, StreamPriority};
+/// let mut sched = PriorityScheduler::with_seed(0x9e37_79b9);
+/// sched.push(1, StreamPriority { urgency: 5, incremental: false });
+/// sched.push(3, StreamPriority { urgency: 1, incremental: true });
+/// let conn = H2Connection::new(H2Config::new());
+/// assert!(!sched.is_empty());
+/// assert!(sched.next_stream(&conn, false).is_none());
+/// ```
 #[derive(Clone, Debug)]
 pub struct PriorityScheduler {
     nodes: Vec<SchedNode>,

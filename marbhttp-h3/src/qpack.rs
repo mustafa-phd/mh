@@ -1,4 +1,12 @@
 //! RFC 9204 QPACK header compression codec (static/dynamic tables, blocked-stream wakeup, instructions, and [`QpackScratch`]).
+//!
+//! ```
+//! use marbhttp_h3::qpack::{QpackDecoder, QpackEncoder, QpackScratch};
+//! let (mut enc, mut dec, mut sc, mut fs) = (QpackEncoder::with_seed(0, true, 0x42), QpackDecoder::with_seed(0, 0, 0x42), QpackScratch::new(), Vec::new());
+//! enc.encode_field_section(&[(b":method", b"GET"), (b":path", b"/ok")], &mut fs, None);
+//! assert_eq!(dec.decode_field_section(&fs, &mut sc, 8192).unwrap(), 0);
+//! assert_eq!(sc.iter().collect::<Vec<_>>(), vec![(b":method".as_slice(), b"GET".as_slice()), (b":path".as_slice(), b"/ok".as_slice())]);
+//! ```
 
 compact_items! {
     use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
@@ -132,6 +140,7 @@ impl QpackDynamicTable {
         pub_getters! { "Retrieves an entry by absolute index (`dropped_count <= abs_idx < insert_count`)." => pub fn get_absolute(&self, abs_idx: u64) -> Option<(&[u8], &[u8])> { self.arena.get_absolute(abs_idx) }; "Retrieves an entry by encoder-stream relative index (`abs = insert_count - rel - 1`)." => pub fn get_encoder_relative(&self, rel_idx: u64) -> Option<(&[u8], &[u8])> { self.get_absolute(self.insert_count().checked_sub(rel_idx.checked_add(1)?)?) }; "Retrieves an entry by field-section relative index (`abs = base - rel - 1`)." => pub fn get_relative(&self, base: u64, rel_idx: u64) -> Option<(&[u8], &[u8])> { self.get_absolute(base.checked_sub(rel_idx.checked_add(1)?)?) }; "Retrieves an entry by field-section post-base index (`abs = base + post_idx`, `< ric`)." => pub fn get_post_base(&self, base: u64, post_idx: u64, required_insert_count: u64) -> Option<(&[u8], &[u8])> { base.checked_add(post_idx).filter(|&a| a < required_insert_count).and_then(|a| self.get_absolute(a)) }; }
         #[doc = "Creates a new [`QpackDynamicTable`] with `max_capacity` (zero heap allocations until first insert)."] #[inline] pub const fn new(max_capacity: usize) -> Self { Self::with_seed(max_capacity, 0) }
         #[doc = "Creates a new [`QpackDynamicTable`] with `max_capacity` and an explicit hash `seed` for HashDoS resistance."] #[inline] pub const fn with_seed(max_capacity: usize, seed: u64) -> Self { Self { arena: DynamicArena::new(max_capacity), indices: None, max_capacity, total_refs: 0, hash_seed: seed, sig: DYN_SIG_SEED ^ (seed as u128) } }
+        #[inline(always)] pub(crate) const fn hash_seed(&self) -> u64 { self.hash_seed }
         #[inline] fn new_decoder(max_capacity: usize, seed: u64) -> Self { let mut arena = DynamicArena::new(max_capacity); arena.set_capacity(0); let mut s = Self { arena, indices: None, max_capacity, total_refs: 0, hash_seed: seed, sig: DYN_SIG_SEED ^ (seed as u128) }; s.mix_sig(0, max_capacity as u64); s }
         #[inline(always)] const fn seed_idx(&self, h: u64) -> usize { if self.hash_seed == 0 { h as usize } else { (h ^ self.hash_seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize } }
         #[cold] #[inline(never)] fn new_indices_box() -> Box<(TwoWayIndex, TwoWayIndex)> { Box::new((TwoWayIndex::new(DYN_INDEX_SETS), TwoWayIndex::new(DYN_INDEX_SETS))) }
@@ -327,7 +336,7 @@ compact_items! {
     #[derive(Clone, Debug)] struct BlockedSection { required_insert_count: u64, wait_ric: u64, base: u64, block: Vec<u8>, max_field_section_size: usize }
     #[derive(Clone, Debug)] struct BlockedStreamState { sections: VecDeque<BlockedSection>, wait_ric: u64, link: IntrusiveLink<u64> }
     #[derive(Clone, Debug)] struct DecoderBlockedState { blocked_by_stream: IntMap<BlockedStreamState>, waiters_by_ric: IntMap<IntrusiveList<u64>>, ready_list: IntrusiveList<u64>, enc_name_buf: Vec<u8>, enc_val_buf: Vec<u8> }
-    impl DecoderBlockedState { #[cold] #[inline(never)] fn new() -> Self { Self { blocked_by_stream: IntMap::new(), waiters_by_ric: IntMap::new(), ready_list: IntrusiveList::EMPTY, enc_name_buf: Vec::new(), enc_val_buf: Vec::new() } } }
+    impl DecoderBlockedState { #[cold] #[inline(never)] fn with_seed(seed: u64) -> Self { Self { blocked_by_stream: IntMap::with_seed(seed), waiters_by_ric: IntMap::with_seed(seed), ready_list: IntrusiveList::EMPTY, enc_name_buf: Vec::new(), enc_val_buf: Vec::new() } } }
     const MAX_BLOCKED_SECTIONS_PER_STREAM: usize = 8; const DEFAULT_MAX_BLOCKED_BYTES_PER_STREAM: usize = 65_536; const MAX_DEFAULT_BLOCKED_BYTES: usize = 4 * 1024 * 1024;
     #[doc = "RFC 9204 QPACK decoder with dynamic table (starting at capacity 0), O(1) blocked-stream wakeup, and bomb guards."]
     #[derive(Clone, Debug)] pub struct QpackDecoder {
@@ -345,7 +354,7 @@ impl QpackDecoder {
         #[doc = "Creates a new [`QpackDecoder`] with `max_table_capacity` (initial active capacity `0`) and `max_blocked_streams`."] pub fn new(max_table_capacity: usize, max_blocked_streams: u64) -> Self { Self::with_seed(max_table_capacity, max_blocked_streams, 0) }
         #[doc = "Creates a new [`QpackDecoder`] with an explicit hash `seed` for HashDoS resistance."] pub fn with_seed(max_table_capacity: usize, max_blocked_streams: u64, seed: u64) -> Self { let max_blocked_bytes = usize::try_from(max_blocked_streams).unwrap_or(usize::MAX).saturating_mul(DEFAULT_MAX_BLOCKED_BYTES_PER_STREAM).min(MAX_DEFAULT_BLOCKED_BYTES); Self { dynamic: QpackDynamicTable::new_decoder(max_table_capacity, seed), max_blocked_streams, max_blocked_bytes, blocked_bytes: 0, total_blocked_sections: 0, blocked_stream_count: 0, ready_count: 0, acknowledged_insert_count: 0, lit_decode_seen: false, cold: None, field_cache: None } }
         #[doc = "Overrides the maximum total buffered bytes permitted across all QPACK-blocked streams."] #[inline] pub const fn with_max_blocked_bytes(mut self, max_blocked_bytes: usize) -> Self { self.max_blocked_bytes = max_blocked_bytes; self }
-        #[cold] #[inline(never)] fn alloc_cold(&mut self) -> &mut DecoderBlockedState { self.cold.insert(Box::new(DecoderBlockedState::new())) }
+        #[cold] #[inline(never)] fn alloc_cold(&mut self) -> &mut DecoderBlockedState { let seed = self.dynamic.hash_seed(); self.cold.insert(Box::new(DecoderBlockedState::with_seed(seed))) }
         #[inline(always)] fn cold_mut(&mut self) -> &mut DecoderBlockedState { match self.cold { Some(ref mut c) => c, None => self.alloc_cold() } }
         #[inline(always)] pub(crate) fn note_section_acknowledged(&mut self, ric: u64) { if ric > self.acknowledged_insert_count { self.acknowledged_insert_count = ric; } }
         #[doc = "Emits an RFC 9204 §4.4.3 `InsertCountIncrement` instruction into `out` if unacknowledged inserts exist."] #[inline] pub fn emit_insert_count_increment(&mut self, out: &mut Vec<u8>) -> u64 { let ic = self.dynamic.insert_count(); if ic > self.acknowledged_insert_count { let inc = ic - self.acknowledged_insert_count; encode_decoder_instruction(QpackDecoderInstruction::InsertCountIncrement(inc), out); self.acknowledged_insert_count = ic; inc } else { 0 } }

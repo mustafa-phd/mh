@@ -1,4 +1,12 @@
 //! RFC 9113 HTTP/2 connection preface, zero-copy frame parser/encoder, and RFC 9218 priority parser.
+//!
+//! ```
+//! use marbhttp_h2::frame::{encode_frame, parse_frame, Frame, MIN_MAX_FRAME_SIZE};
+//! let mut wire = Vec::new();
+//! encode_frame(&Frame::Data { stream_id: 1, end_stream: true, data: b"hi", pad_len: 0 }, &mut wire).unwrap();
+//! let (Frame::Data { stream_id, end_stream, data, pad_len }, n) = parse_frame(&wire, MIN_MAX_FRAME_SIZE).unwrap() else { unreachable!() };
+//! assert_eq!((stream_id, end_stream, data, pad_len, n), (1, true, b"hi".as_slice(), 0, wire.len()));
+//! ```
 
 use crate::error::{ErrorCode, H2Error};
 use marbhttp_header_secure::{binary_http::write_atomic, ByteSink, ExtensiblePriority};

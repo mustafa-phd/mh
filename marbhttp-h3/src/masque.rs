@@ -1,9 +1,21 @@
 //! RFC 9298 (CONNECT-UDP) and RFC 9484 (CONNECT-IP) MASQUE datagram codecs,
 //! bounded zero-copy IP-proxying capsule codecs, and URI-template request helpers.
+//!
+//! ```
+//! use marbhttp_h3::masque::{decode_h3_masque_datagram, encode_h3_masque_datagram, expand_connect_udp_template, MASQUE_CONTEXT_ID_ZERO};
+//! let path = expand_connect_udp_template("/.well-known/masque/udp/{target_host}/{target_port}/", "192.0.2.1", 443).unwrap();
+//! assert_eq!(path, "/.well-known/masque/udp/192.0.2.1/443/");
+//! let mut wire = Vec::new();
+//! encode_h3_masque_datagram(0, MASQUE_CONTEXT_ID_ZERO, b"ping", &mut wire).unwrap();
+//! assert_eq!(decode_h3_masque_datagram(&wire).unwrap(), (0, 0, b"ping".as_slice()));
+//! ```
 
 use alloc::string::String;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use marbhttp_header_secure::ByteSink;
+use marbhttp_header_secure::{
+    _swar::{write_u64_slice, HEX_UPPER},
+    ByteSink,
+};
 
 use crate::{
     error::H3Error,
@@ -431,31 +443,23 @@ const fn is_rfc6570_unreserved(b: u8) -> bool {
 }
 
 fn push_percent_encoded(out: &mut String, input: &str) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in input.bytes() {
         if is_rfc6570_unreserved(b) {
             out.push(b as char);
         } else {
             out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
         }
     }
 }
 
-fn push_u16_decimal(out: &mut String, mut v: u16) {
+fn push_u16_decimal(out: &mut String, v: u16) {
     let mut digits = [0u8; 5];
-    let mut i = digits.len();
-    loop {
-        i -= 1;
-        digits[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
+    if let Some(n) = write_u64_slice(v as u64, &mut digits) {
+        for &d in &digits[..n] {
+            out.push(d as char);
         }
-    }
-    for &d in &digits[i..] {
-        out.push(d as char);
     }
 }
 

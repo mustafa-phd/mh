@@ -324,12 +324,19 @@ pub mod validate {
         pub use inner::{validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead};
         #[doc = "Validates a decoded HTTP/3 request field section per RFC 9114 §4.3.1 & `marbhttp-header-secure`."] #[inline(always)] pub fn validate_h3_request(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H3RequestHead, crate::error::H3Error> { if let Some((h, _)) = sc.try_fast_request(cfg) { return Ok(H3RequestHead::from(h)); } inner::validate_with_priority_slow(sc, cfg).map(|(h, _)| h) }
         #[inline(always)] pub(crate) fn validate_h3_request_with_priority(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(H3RequestHead, Option<marbhttp_header_secure::Span>), crate::error::H3Error> { if let Some((h, _)) = sc.try_fast_request(cfg) { return Ok((H3RequestHead::from(h), None)); } inner::validate_with_priority_slow(sc, cfg) }
+        #[doc = "Validates a decoded HTTP/3 trailing header block and enforces an explicit RFC 9110 §6.5.1 `Trailer` field-name allowlist."] pub fn validate_h3_trailers_allowlist(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig, allowed_names: &[&[u8]]) -> Result<(), crate::error::H3Error> {
+            validate_h3_trailers(sc, cfg)?;
+            for (name, _) in sc.iter() { ensure!(allowed_names.iter().any(|a| a.eq_ignore_ascii_case(name)), crate::error::H3Error::ForbiddenHeader); }
+            Ok(())
+        }
     }
 }
 
 compact_items! {
     pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings}; pub use conn_state::WtFlowControlState; pub use error::{h3_error_to_wt, wt_error_to_h3, H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode, WT_ERROR_FIRST, WT_ERROR_LAST}; pub use frame::*; pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
-    pub use marbhttp_header_secure::{BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span}; pub use masque::*; pub use qpack::*; pub use quic::*; #[cfg(feature = "tokio-quiche")] pub use transport::TokioQuicheTransport;
-    pub use transport::{H3TransportDriver, QuicTransport, TransportEvent}; pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod}; pub use varint::*;
+    pub use marbhttp_header_secure::{is_forbidden_trailer_name, BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span}; pub use masque::*; pub use qpack::*; pub use quic::*; #[cfg(feature = "tokio-quiche")] pub use transport::TokioQuicheTransport;
+    pub use transport::{H3TransportDriver, QuicTransport, TransportEvent}; pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, validate_h3_trailers_allowlist, Framing, H3RequestHead, H3ResponseHead, RequestMethod}; pub use varint::*;
     #[doc = "Alias for [`Framing`] for cross-crate disambiguation with `marbhttp-body::Framing`."] pub type H3Framing = Framing;
+    #[doc = "Alias for [`Capsule`] matching `marbhttp-h2::H2Capsule`."] pub type H3Capsule<'a> = Capsule<'a>;
+    #[doc = "Alias for [`CapsuleReader`] matching `marbhttp-h2::H2CapsuleReader`."] pub type H3CapsuleReader = CapsuleReader;
 }

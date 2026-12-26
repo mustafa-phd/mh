@@ -30,12 +30,23 @@ with `marbhttp-header-secure`.
     `SliceSink` for fixed-buffer encoding), with automatic `CONTINUATION` splitting
     when header blocks exceed `max_frame_size`, plus `feed_frame_into` (auto-emitting
     `SETTINGS`/`PING` ACKs) and `H2Event::{stream_id, is_end_stream}` helpers.
-  - **Extensions (`ALTSVC` RFC 7838, `ORIGIN` RFC 8336, Extensible Priorities RFC 9218)**:
-    `Frame::{AltSvc, Origin, PriorityUpdate}`, `H2Event::{AltSvc, Origin}`,
-    `send_altsvc`, `send_origin`, `send_priority_update`, `StreamPriority`, and
-    the RFC 9218 `PriorityScheduler` (`push`, `remove`, `reprioritize`,
-    `on_stream_blocked`, `on_window_update`, `next_stream`) for urgency-bucketed,
-    incremental round-robin stream scheduling.
+  - **Extensions (`ALTSVC` RFC 7838, `ORIGIN` RFC 8336, Extensible Priorities RFC 9218, Custom Frames/Settings, & RFC 9297 Capsules)**:
+    `Frame::{AltSvc, Origin, PriorityUpdate}`, `H2Event::{AltSvc, Origin, ExtensionFrame, Capsule}`,
+    `send_altsvc`, `send_origin`, `send_priority_update`, `send_extension_frame`,
+    `set_extension_frame_type`, `RemoteExtensionSettings`, `StreamPriority`,
+    RFC 9297 HTTP Capsules (`Capsule`/`H2Capsule`, `CapsuleReader`/`H2CapsuleReader`,
+    `decode_capsule`, `encode_capsule`, `send_capsule`), and
+    the RFC 9218 `PriorityScheduler` (`PriorityScheduler::with_seed`, `push`, `remove`,
+    `reprioritize`, `on_stream_blocked`, `on_window_update`, `next_stream`) for
+    urgency-bucketed, incremental round-robin stream scheduling.
+  - **Lifecycle hardening, BDP auto-tuning, & `no_std` HashDoS seeding**:
+    `H2Connection::with_seed` / `new_client_with_seed` (propagating CSPRNG seeds into
+    HPACK tables, stream maps, cold queues, and deterministic connection-age jitter),
+    server `PING` strike limits (`max_ping_strikes`, `H2Error::PingStrikeLimitExceeded`),
+    connection rotation (`max_connection_age_us`, `max_connection_age_jitter_pct`,
+    `max_connection_age_grace_us`, `max_connection_idle_us`, `H2Error::ConnectionAgeGraceExpired`),
+    keep-alive probes (`keep_alive_interval_us`, `keep_alive_timeout_us`), and
+    PING-RTT BDP auto-tuning (`send_bdp_ping`, `on_bdp_ping_ack`).
   - **Connection & error inspection**: `ActiveStreams`, `FeedOutcome`, `FeedError`,
     `StreamErrorContext`, and `BoundedVecSink` (re-exported alongside `ByteSink`
     and `SliceSink`).
@@ -125,9 +136,10 @@ assert_eq!((info.status, resp.status, end_stream), (103, 200, false));
 
 ## Tests
 
-Integration suites live in `tests/suite.rs`, `tests/conn.rs`, `tests/hpack.rs`,
-`tests/h2c.rs`, and `tests/sched.rs` (run `cargo test -p marbhttp-h2` and
-`cargo test --no-default-features -p marbhttp-h2`).
+Integration suites live in `tests/api_gaps.rs`, `tests/capsule.rs`,
+`tests/conn.rs`, `tests/extensions.rs`, `tests/h2c.rs`, `tests/hpack.rs`,
+`tests/lifecycle.rs`, `tests/sched.rs`, and `tests/suite.rs` (run
+`cargo test -p marbhttp-h2` and `cargo test --no-default-features -p marbhttp-h2`).
 
 ## License
 

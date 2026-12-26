@@ -235,6 +235,7 @@ impl H2Connection {
             self.active_stream_count(),
             self.local_goaway_last_stream_id == GOAWAY_NONE,
         );
+        let explicit_seed = self.streams.hash_seed();
         let c = self.cold_mut();
         let has_pending_settings = !c.pending_local_settings.is_empty();
         let t = c.timers_mut();
@@ -253,7 +254,14 @@ impl H2Connection {
                     age_us
                 } else {
                     let max_j = ((age_us as u128) * (jitter_pct as u128)) / 100;
-                    let seed = next_seed32();
+                    let seed = if explicit_seed != 0 {
+                        let mut x = explicit_seed ^ 0x9E37_79B9_7F4A_7C15;
+                        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                        (x ^ (x >> 31)) as u32
+                    } else {
+                        next_seed32()
+                    };
                     let off = if max_j == 0 { 0 } else { (((seed & 0x7FFF_FFFF) as u128) % (max_j + 1)) as u64 };
                     if (seed & 0x8000_0000) != 0 {
                         age_us.saturating_sub(off)
@@ -392,7 +400,15 @@ impl H2Connection {
         self.commit_conn_window_update(plan);
         Ok(w)
     }
-    #[doc = "Sends a `PING` probe to start a PING-RTT BDP measurement window at `now_us`."]
+    /// Sends a `PING` probe to start a PING-RTT BDP measurement window at `now_us`.
+    ///
+    /// ```
+    /// use marbhttp_h2::{H2Config, H2Connection};
+    /// let mut conn = H2Connection::new(H2Config::new());
+    /// let mut wire = Vec::new();
+    /// assert_eq!(conn.send_bdp_ping(1_000, *b"bdp00001", &mut wire).unwrap(), 17);
+    /// assert_eq!(conn.on_bdp_ping_ack(*b"bdp00001", 6_000, 1_048_576, &mut wire).unwrap(), None);
+    /// ```
     pub fn send_bdp_ping(&mut self, now_us: u64, opaque_data: [u8; 8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         let now = self.note_now_us(now_us);
         let w = self.send_ping(opaque_data, false, out)?;

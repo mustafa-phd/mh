@@ -1,9 +1,19 @@
 //! RFC 9114 HTTP/3 connection and stream state machine integrating [`QuicLifecycle`],
 //! QPACK, `marbhttp-header-secure`, RFC 9218 priorities, body-length enforcement, and [`transport`].
+//!
+//! ```
+//! use marbhttp_h3::{H3Config, H3Connection, H3Event};
+//! let mut client = H3Connection::new_client_with_seed_established(H3Config::new(), 0x1111_2222);
+//! let mut server = H3Connection::with_seed_established(H3Config::new(), 0x3333_4444);
+//! let mut wire = Vec::new();
+//! client.encode_headers(0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], &mut wire, None).unwrap();
+//! let (H3Event::RequestHeaders { stream_id, fin, .. }, _) = server.feed_request_frame(0, &wire, true).unwrap() else { unreachable!() };
+//! assert_eq!((stream_id, fin), (0, true));
+//! ```
 
 compact_items! {
     use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-    use marbhttp_header_secure::{binary_http::{expected_response_body_len, is_forbidden_regular, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, parse_status, validate_outbound_request, validate_outbound_response, validate_outbound_trailers, IntSet}, host_valid, is_forbidden_trailer_name, parse_content_length, ByteSink, SecureConfig, SecureError, SliceSink, TE_TOKEN_CHARS};
+    use marbhttp_header_secure::{binary_http::{expected_response_body_len, is_forbidden_regular, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, parse_status, IntSet, OutboundHeaderValidator, OutboundMode}, host_valid, is_forbidden_trailer_name, parse_content_length, ByteSink, SecureConfig, SecureError, SliceSink};
     use crate::{conn_state::{BlockedKind, BlockedPushMeta, BlockedStreamMeta, ExtConnState, PushStreamState, RequestStreamState, StreamRegistry, WtFlowControlState, PUSH_AWAIT_FINAL, PUSH_HDRS_RECV, PUSH_TRAILERS_PEND, PUSH_TRAILERS_RECV, ST_AWAIT_FINAL, ST_CONNECT, ST_EXT_CONNECT, ST_TRAILERS_PEND, ST_TRAILERS_RECV, ST_WT_CLOSED}, error::{H3Error, H3ErrorCode}, frame::{decode_h3_datagram, decode_webtransport_bidi_header, encode_h3_frame, encode_h3_origin, encode_h3_settings, parse_h3_frame, parse_h3_request_frame, Capsule, CapsuleReader, H3Frame, H3FrameType, H3OriginIter, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType}, qpack::{encode_decoder_instruction_into, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY}, qpack_enc::{OutboundMeta, OutboundStep, OutboundValidator}, quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy}, validate::{map_bin_err, validate_h3_request, validate_h3_request_with_priority, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod}, varint::{decode_varint, encode_varint_vec, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT}};
     pub use crate::transport;
     doc_enum! { /// Endpoint role of an [`H3Connection`] (RFC 9114 §3).
@@ -154,7 +164,7 @@ compact_items! {
             let allow_ext_connect = config.enable_connect_protocol || config.enable_webtransport || config.webtransport_max_sessions > 0 || config.wt_enabled || config.wt_max_sessions > 0;
             let fast_flags = if config.role == H3Role::Server && config.qpack_blocked_streams == 0 && config.max_concurrent_streams > 0 { FAST_CFG_SERVER } else { 0 };
             let qpack = QpackDecoder::with_seed(config.qpack_max_table_capacity, config.qpack_blocked_streams, seed); let max_bb = qpack.max_blocked_bytes().min(config.max_total_buffered_bytes); let qpack = qpack.with_max_blocked_bytes(max_bb);
-            Self { fast_flags, effective_header_sec: config.header_security.with_allow_extended_connect(allow_ext_connect), qpack, encoder, scratch: QpackScratch::new(), decoder_stream_out: Vec::new(), hdr_enc_buf: Vec::new(), lifecycle, config, control_stream_id: NO_ID, qpack_encoder_stream_id: NO_ID, qpack_decoder_stream_id: NO_ID, remote_settings_received: false, peer_settings: PeerSettings::default(), peer_goaway_id: NO_ID, local_goaway_id: NO_ID, max_received_stream_id_plus1: 0, control_frame_streak: 0, streams: StreamRegistry::new(), ext: None }
+            Self { fast_flags, effective_header_sec: config.header_security.with_allow_extended_connect(allow_ext_connect), qpack, encoder, scratch: QpackScratch::new(), decoder_stream_out: Vec::new(), hdr_enc_buf: Vec::new(), lifecycle, config, control_stream_id: NO_ID, qpack_encoder_stream_id: NO_ID, qpack_decoder_stream_id: NO_ID, remote_settings_received: false, peer_settings: PeerSettings::default(), peer_goaway_id: NO_ID, local_goaway_id: NO_ID, max_received_stream_id_plus1: 0, control_frame_streak: 0, streams: StreamRegistry::with_seed(seed), ext: None }
         }
         #[doc = "Creates a new [`H3Connection`] starting at [`EncryptionLevel::Initial`]."] pub fn new(config: H3Config) -> Self { Self::with_lifecycle(config, QuicLifecycle::new(config.zero_rtt_policy), 0) } #[doc = "Creates a new [`H3Connection`] whose QUIC handshake is already confirmed at `1-RTT`."] #[inline] pub fn new_established(config: H3Config) -> Self { Self::with_lifecycle(config, QuicLifecycle::established(config.zero_rtt_policy), 0) }
         #[doc = "Creates a new [`H3Connection`] with an explicit QPACK hash `seed` starting at [`EncryptionLevel::Initial`]."] pub fn with_seed(config: H3Config, seed: u64) -> Self { Self::with_lifecycle(config, QuicLifecycle::new(config.zero_rtt_policy), seed) } #[doc = "Creates a new `1-RTT` established [`H3Connection`] with an explicit QPACK hash `seed`."] #[inline] pub fn with_seed_established(config: H3Config, seed: u64) -> Self { Self::with_lifecycle(config, QuicLifecycle::established(config.zero_rtt_policy), seed) }
@@ -167,7 +177,7 @@ compact_items! {
             "Returns peer-advertised [`PeerSettings`]." => pub const fn peer_settings(&self) -> PeerSettings { self.peer_settings }; "Alias for [`Self::peer_settings`] matching `marbhttp-h2`'s `remote_*` naming." => pub const fn remote_settings(&self) -> PeerSettings { self.peer_settings }; "Returns `true` if the local endpoint advertises RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL`." => pub const fn local_enable_connect_protocol(&self) -> bool { self.config.enable_connect_protocol }; "Returns `true` if the peer advertised RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`." => pub const fn peer_enable_connect_protocol(&self) -> bool { self.peer_settings.enable_connect_protocol }; "Alias for [`Self::peer_enable_connect_protocol`] matching `marbhttp-h2`'s `remote_*` naming." => pub const fn remote_enable_connect_protocol(&self) -> bool { self.peer_enable_connect_protocol() };
             "Returns `true` if the local endpoint advertises RFC 9297 `SETTINGS_H3_DATAGRAM`." => pub const fn local_h3_datagram(&self) -> bool { self.config.enable_h3_datagram }; "Returns `true` if the peer advertised RFC 9297 `SETTINGS_H3_DATAGRAM = 1`." => pub const fn peer_h3_datagram(&self) -> bool { self.peer_settings.h3_datagram }; "Alias for [`Self::peer_h3_datagram`] matching `marbhttp-h2`'s `remote_*` naming." => pub const fn remote_h3_datagram(&self) -> bool { self.peer_h3_datagram() }; "Returns `true` if RFC 9297 HTTP/3 Datagrams are negotiated by both endpoints." => pub const fn h3_datagram_enabled(&self) -> bool { self.config.enable_h3_datagram && self.peer_settings.h3_datagram };
             "Returns `true` if the local endpoint advertises WebTransport (legacy or draft-15)." => pub const fn local_enable_webtransport(&self) -> bool { self.config.enable_webtransport || self.config.webtransport_max_sessions > 0 || self.config.wt_enabled || self.config.wt_max_sessions > 0 }; "Returns `true` if the peer advertised WebTransport (legacy or draft-15)." => pub const fn peer_enable_webtransport(&self) -> bool { self.peer_settings.enable_webtransport || self.peer_settings.webtransport_max_sessions > 0 || self.peer_settings.wt_enabled || self.peer_settings.wt_max_sessions > 0 }; "Alias for [`Self::peer_enable_webtransport`] matching `marbhttp-h2`'s `remote_*` naming." => pub const fn remote_enable_webtransport(&self) -> bool { self.peer_enable_webtransport() }; "Returns the local `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` value." => pub const fn local_webtransport_max_sessions(&self) -> u64 { self.config.webtransport_max_sessions }; "Returns the peer `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` value." => pub const fn peer_webtransport_max_sessions(&self) -> u64 { self.peer_settings.webtransport_max_sessions }; "Alias for [`Self::peer_webtransport_max_sessions`] matching `marbhttp-h2`'s `remote_*` naming." => pub const fn remote_webtransport_max_sessions(&self) -> u64 { self.peer_webtransport_max_sessions() }; "Returns `true` if WebTransport over HTTP/3 is negotiated by both endpoints." => pub const fn webtransport_enabled(&self) -> bool { self.local_enable_webtransport() && self.peer_enable_webtransport() };
-            "Returns the local draft-15 `SETTINGS_WT_MAX_SESSIONS` value." => pub const fn local_wt_max_sessions(&self) -> u64 { self.config.wt_max_sessions }; "Returns the peer draft-15 `SETTINGS_WT_MAX_SESSIONS` value." => pub const fn peer_wt_max_sessions(&self) -> u64 { self.peer_settings.wt_max_sessions }; "Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` value." => pub const fn local_wt_initial_max_data(&self) -> u64 { self.config.wt_initial_max_data }; "Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` value." => pub const fn peer_wt_initial_max_data(&self) -> u64 { self.peer_settings.wt_initial_max_data }; "Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` value." => pub const fn local_wt_initial_max_streams_uni(&self) -> u64 { self.config.wt_initial_max_streams_uni }; "Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` value." => pub const fn peer_wt_initial_max_streams_uni(&self) -> u64 { self.peer_settings.wt_initial_max_streams_uni }; "Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` value." => pub const fn local_wt_initial_max_streams_bidi(&self) -> u64 { self.config.wt_initial_max_streams_bidi }; "Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` value." => pub const fn peer_wt_initial_max_streams_bidi(&self) -> u64 { self.peer_settings.wt_initial_max_streams_bidi };
+            "Returns the local draft-15 `SETTINGS_WT_MAX_SESSIONS` value." => pub const fn local_wt_max_sessions(&self) -> u64 { self.config.wt_max_sessions }; "Returns the peer draft-15 `SETTINGS_WT_MAX_SESSIONS` value." => pub const fn peer_wt_max_sessions(&self) -> u64 { self.peer_settings.wt_max_sessions }; "Alias for [`Self::peer_wt_max_sessions`] matching `marbhttp-h2`'s `remote_*` naming." => pub const fn remote_wt_max_sessions(&self) -> u64 { self.peer_wt_max_sessions() }; "Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` value." => pub const fn local_wt_initial_max_data(&self) -> u64 { self.config.wt_initial_max_data }; "Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` value." => pub const fn peer_wt_initial_max_data(&self) -> u64 { self.peer_settings.wt_initial_max_data }; "Alias for [`Self::peer_wt_initial_max_data`] matching `marbhttp-h2`'s `remote_*` naming." => pub const fn remote_wt_initial_max_data(&self) -> u64 { self.peer_wt_initial_max_data() }; "Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` value." => pub const fn local_wt_initial_max_streams_uni(&self) -> u64 { self.config.wt_initial_max_streams_uni }; "Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` value." => pub const fn peer_wt_initial_max_streams_uni(&self) -> u64 { self.peer_settings.wt_initial_max_streams_uni }; "Alias for [`Self::peer_wt_initial_max_streams_uni`] matching `marbhttp-h2`'s `remote_*` naming." => pub const fn remote_wt_initial_max_streams_uni(&self) -> u64 { self.peer_wt_initial_max_streams_uni() }; "Returns the local draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` value." => pub const fn local_wt_initial_max_streams_bidi(&self) -> u64 { self.config.wt_initial_max_streams_bidi }; "Returns the peer draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` value." => pub const fn peer_wt_initial_max_streams_bidi(&self) -> u64 { self.peer_settings.wt_initial_max_streams_bidi }; "Alias for [`Self::peer_wt_initial_max_streams_bidi`] matching `marbhttp-h2`'s `remote_*` naming." => pub const fn remote_wt_initial_max_streams_bidi(&self) -> u64 { self.peer_wt_initial_max_streams_bidi() };
             "Returns `true` if the peer's initial `SETTINGS` frame has been received." => pub const fn remote_settings_received(&self) -> bool { self.remote_settings_received }; "Alias for [`Self::remote_settings_received`] matching `marbhttp-h2`'s `H2Connection::peer_settings_received`." => pub const fn peer_settings_received(&self) -> bool { self.remote_settings_received }; "Returns the registered peer Control stream ID, if opened." => pub const fn control_stream_id(&self) -> Option<u64> { id_opt(self.control_stream_id) }; "Returns the registered peer QPACK encoder stream ID, if opened." => pub const fn qpack_encoder_stream_id(&self) -> Option<u64> { id_opt(self.qpack_encoder_stream_id) }; "Returns the registered peer QPACK decoder stream ID, if opened." => pub const fn qpack_decoder_stream_id(&self) -> Option<u64> { id_opt(self.qpack_decoder_stream_id) };
             "Returns the last `GOAWAY` ID received from the peer, if any." => pub const fn peer_goaway_id(&self) -> Option<u64> { id_opt(self.peer_goaway_id) }; "Alias for [`Self::peer_goaway_id`] matching `marbhttp-h2` naming." => pub const fn remote_goaway_id(&self) -> Option<u64> { id_opt(self.peer_goaway_id) }; "Returns the last `GOAWAY` ID sent by this endpoint, if any." => pub const fn local_goaway_id(&self) -> Option<u64> { id_opt(self.local_goaway_id) }; "Returns `true` if the underlying QUIC connection is closed." => pub const fn is_closed(&self) -> bool { self.lifecycle.is_closed() }; "Returns the highest client-initiated bidirectional stream ID accepted so far, if any." => pub const fn max_received_stream_id(&self) -> Option<u64> { self.max_received_stream_id_plus1.checked_sub(1) };
             "Computes the RFC 9114 §5.2 Phase-2 `GOAWAY` stream ID (`0` if no requests received, else `max_received_stream_id + 4`)." => pub const fn next_goaway_stream_id(&self) -> u64 { match self.max_received_stream_id_plus1 { 0 => 0, n if n > MAX_CLIENT_BIDI_STREAM_ID => MAX_CLIENT_BIDI_STREAM_ID, n => n + 3 } }; "Returns the reusable [`QpackScratch`] containing the most recently decoded header block." => pub const fn header_scratch(&self) -> &QpackScratch { &self.scratch };
@@ -243,7 +253,8 @@ compact_items! {
         }
 
         #[inline] fn remove_stream(&mut self, id: u64) -> Option<RequestStreamState> { let r = self.streams.remove(id, self.config.role, self.qpack.is_stream_blocked(id)); if self.ext.is_some() { self.cleanup_ext_stream_cold(id); } r }
-        #[cold] #[inline(never)] fn ext_mut(&mut self) -> &mut ExtConnState { self.fast_flags |= FAST_HAS_EXT; self.ext.get_or_insert_with(|| Box::new(ExtConnState::default())) }
+        #[inline(always)] pub(crate) const fn hash_seed(&self) -> u64 { self.qpack.dynamic_table().hash_seed() }
+        #[cold] #[inline(never)] fn ext_mut(&mut self) -> &mut ExtConnState { self.fast_flags |= FAST_HAS_EXT; let seed = self.hash_seed(); self.ext.get_or_insert_with(|| Box::new(ExtConnState::with_seed(seed))) }
         #[cold] #[inline(never)] fn cleanup_ext_stream_cold(&mut self, id: u64) { let max_ab = self.metadata_cap().saturating_mul(2); if let Some(ext) = self.ext.as_deref_mut() { ext.close_wt_session(id, WT_BIDI_IN_FIN, WT_BIDI_OUT_FIN, max_ab); ext.wt_closed_sessions.remove(id >> 2); ext.ext_connect_pending.remove(id); ext.remove_capsule_reader(id); if let Some(v) = ext.wt_bidi_streams.remove(id) { ext.remove_wt_child(v & MAX_VARINT, id); } } }
         #[inline] fn is_wt_protocol(proto: &[u8]) -> bool { proto == b"webtransport" || proto == b"webtransport-h3" }
         #[inline] fn is_capsule_protocol(proto: &[u8], has_capsule_hdr: bool) -> bool { has_capsule_hdr || Self::is_wt_protocol(proto) || proto == b"connect-udp" || proto == b"connect-ip" }
@@ -484,77 +495,45 @@ compact_items! {
         }
         #[inline] fn cleanup_stream_on_err(&mut self, sid: u64) { if self.streams.has_blocked(sid) { self.reset_request_stream(sid); } else { self.remove_stream(sid); self.streams.clear_request_method(sid); } }
         #[cold] #[inline(never)] fn check_outbound_headers_slow<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(&self, stream_id: u64, (is_trailers, is_client_req, allow_ext_connect, allow_wt_connect, track_prio): (bool, bool, bool, bool, bool), headers: I) -> Result<OutboundChecked<'a>, H3Error> {
-            let (cfg, peer_max, mut total_size) = (&self.config.header_security, self.peer_settings.max_field_section_size, 0u64);
-            let mut size_exceeded = false;
-            let mut headers = headers.inspect(|&(k, v)| {
+            let (cfg, peer_max, mut total_size, mut size_exceeded) = (&self.config.header_security, self.peer_settings.max_field_section_size, 0u64, false);
+            let eff_cfg = if is_client_req { cfg.with_allow_extended_connect(allow_ext_connect || allow_wt_connect) } else { *cfg };
+            let mode = if is_trailers { OutboundMode::Trailers } else if is_client_req { OutboundMode::Request } else { OutboundMode::Response };
+            let mut val = OutboundHeaderValidator::new(mode);
+            let (mut first_err, mut method_raw, mut protocol, mut has_capsule_hdr) = (None::<H3Error>, None::<&'a [u8]>, None::<&'a [u8]>, false);
+            let (mut prio, mut prio_updated, base_prio) = (None::<H3Priority>, false, if !is_trailers && !is_client_req && track_prio { self.streams.stream_priority(stream_id) } else { H3Priority::DEFAULT });
+            for (k, v) in headers {
                 total_size = total_size.saturating_add((k.len() as u64).saturating_add(v.len() as u64).saturating_add(32));
                 if peer_max.is_some_and(|limit| total_size > limit) { size_exceeded = true; }
-            });
+                if first_err.is_some() { continue; }
+                if let Err(e) = val.push(k, v, &eff_cfg).map_err(map_bin_err) { first_err = Some(e); continue; }
+                if is_client_req {
+                    match k {
+                        b":method" => method_raw = Some(v),
+                        b":protocol" => {
+                            if !allow_ext_connect && !Self::is_wt_protocol(v) { first_err = Some(H3Error::InvalidPseudoHeader); continue; }
+                            protocol = Some(v);
+                        }
+                        b"capsule-protocol" if crate::qpack::is_capsule_protocol_true(v) => has_capsule_hdr = true,
+                        _ => {}
+                    }
+                } else if !is_trailers && track_prio && k == b"priority" {
+                    let p = prio.get_or_insert(base_prio);
+                    if p.merge(v).is_some() { prio_updated = true; }
+                }
+            }
+            bail_if!(size_exceeded, H3Error::FieldSectionTooLarge);
+            if let Some(e) = first_err { return Err(e); }
+            let summary = val.finish(&eff_cfg).map_err(map_bin_err)?;
             if is_trailers {
-                let res = validate_outbound_trailers(&mut headers, cfg).map_err(map_bin_err);
-                for _ in headers {}
-                bail_if!(size_exceeded, H3Error::FieldSectionTooLarge);
-                res?;
                 return Ok(OutboundChecked { method: None, expected_body: None, is_info: false, is_2xx: false, is_get_or_head: false, protocol: None, has_capsule_hdr: false, merged_prio: None });
             }
             if is_client_req {
-                let mut iter = headers.peekable();
-                let (mut method, mut scheme, mut authority, mut path, mut protocol, mut has_host, mut has_capsule_hdr) = (None, None, None, None, None, false, false);
-                while let Some(&(k, v)) = iter.peek() {
-                    if k.first() != Some(&b':') { break; } iter.next();
-                    match k {
-                        b":method" if method.is_none() => method = Some(v), b":scheme" if scheme.is_none() => scheme = Some(v),
-                        b":authority" if authority.is_none() => authority = Some(v), b":path" if path.is_none() => path = Some(v),
-                        b":protocol" if (allow_ext_connect || allow_wt_connect) && protocol.is_none() => protocol = Some(v),
-                        _ => { for _ in iter {} bail_if!(size_exceeded, H3Error::FieldSectionTooLarge); return Err(H3Error::InvalidPseudoHeader); }
-                    }
-                }
-                let Some(method) = method else { for _ in iter {} bail_if!(size_exceeded, H3Error::FieldSectionTooLarge); return Err(H3Error::InvalidPseudoHeader); };
-                let cl_res = if let Some(proto) = protocol {
-                    if proto.len() > cfg.max_value || 7 > cfg.max_value || cfg.max_headers < 5 { Err(H3Error::HeaderSecurity(SecureError::TooLarge)) }
-                    else if method != b"CONNECT" || authority.is_none() || proto.is_empty() || !proto.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) || (!allow_ext_connect && !Self::is_wt_protocol(proto)) { Err(H3Error::InvalidPseudoHeader) }
-                    else {
-                        let ext_cfg = cfg.with_max_headers(cfg.max_headers - 1);
-                        validate_outbound_request(b"GET", scheme, authority, path, (&mut iter).inspect(|&(k, v)| if k == b"capsule-protocol" && crate::qpack::is_capsule_protocol_true(v) { has_capsule_hdr = true; }), &ext_cfg)
-                            .map_err(map_bin_err)
-                            .and_then(|cl| if cl.is_some() { Err(H3Error::HeaderSecurity(SecureError::UnexpectedBody)) } else { Ok(cl) })
-                    }
-                } else {
-                    validate_outbound_request(method, scheme, authority, path, (&mut iter).inspect(|&(k, v)| { if k == b"host" { has_host = true; } else if k == b"capsule-protocol" && crate::qpack::is_capsule_protocol_true(v) { has_capsule_hdr = true; } }), cfg)
-                        .map_err(map_bin_err)
-                        .and_then(|cl| {
-                            if cfg.require_authority_or_host && method != b"CONNECT" && authority.is_none() && !has_host && let Some(s) = scheme && (s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https")) && !(method == b"OPTIONS" && path == Some(b"*".as_slice())) {
-                                return Err(H3Error::HeaderSecurity(SecureError::MissingHost));
-                            }
-                            Ok(cl)
-                        })
-                };
-                for _ in iter {}
-                bail_if!(size_exceeded, H3Error::FieldSectionTooLarge);
-                let cl = cl_res?;
-                let (m, is_get_or_head) = match method { b"GET" => (RequestMethod::Other, true), b"HEAD" => (RequestMethod::Head, true), b"CONNECT" => (RequestMethod::Connect, false), _ => (RequestMethod::Other, false) };
-                Ok(OutboundChecked { method: Some(m), expected_body: cl, is_info: false, is_2xx: false, is_get_or_head, protocol, has_capsule_hdr, merged_prio: None })
+                let is_get_or_head = matches!(method_raw, Some(b"GET" | b"HEAD"));
+                Ok(OutboundChecked { method: summary.method, expected_body: summary.content_length, is_info: false, is_2xx: false, is_get_or_head, protocol, has_capsule_hdr, merged_prio: None })
             } else {
-                let Some((n0, v0)) = headers.next() else { bail_if!(size_exceeded, H3Error::FieldSectionTooLarge); return Err(H3Error::InvalidPseudoHeader); };
-                if n0 != b":status" { for _ in headers {} bail_if!(size_exceeded, H3Error::FieldSectionTooLarge); return Err(H3Error::InvalidPseudoHeader); }
-                let status = match parse_status(v0) {
-                    Some(c) if 3 <= cfg.max_value => c,
-                    _ => { for _ in headers {} bail_if!(size_exceeded, H3Error::FieldSectionTooLarge); validate_outbound_trailers(core::iter::once((b"x".as_slice(), v0)), cfg).map_err(map_bin_err)?; return Err(H3Error::InvalidPseudoHeader); }
-                };
-                let (mut prio, mut prio_updated) = (None::<H3Priority>, false);
-                let base_prio = if track_prio { self.streams.stream_priority(stream_id) } else { H3Priority::DEFAULT };
-                let cl_res = validate_outbound_response(status, (&mut headers).inspect(|&(k, v)| {
-                    if track_prio && k == b"priority" {
-                        let p = prio.get_or_insert(base_prio);
-                        if p.merge(v).is_some() { prio_updated = true; }
-                    }
-                }), cfg).map_err(map_bin_err);
-                for _ in headers {}
-                bail_if!(size_exceeded, H3Error::FieldSectionTooLarge);
-                let cl = cl_res?;
-                let req_m = self.streams.request_method(stream_id);
-                bail_if!(req_m == RequestMethod::Connect && (200..300).contains(&status) && cl.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
-                Ok(OutboundChecked { method: None, expected_body: expected_response_body_len(status, cl, req_m), is_info: (100..200).contains(&status), is_2xx: (200..300).contains(&status), is_get_or_head: false, protocol: None, has_capsule_hdr: false, merged_prio: if prio_updated { prio } else { None } })
+                let (status, req_m) = (summary.status.unwrap_or(0), self.streams.request_method(stream_id));
+                bail_if!(req_m == RequestMethod::Connect && (200..300).contains(&status) && summary.content_length.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
+                Ok(OutboundChecked { method: None, expected_body: expected_response_body_len(status, summary.content_length, req_m), is_info: (100..200).contains(&status), is_2xx: (200..300).contains(&status), is_get_or_head: false, protocol: None, has_capsule_hdr: false, merged_prio: if prio_updated { prio } else { None } })
             }
         }
         #[inline] fn make_outbound_val<'a, 'c>(cfg: &'c SecureConfig, peer_max: Option<u64>, req_m: RequestMethod, base_prio: H3Priority, hdr_len: usize, (is_trailers, is_client_req, track_prio): (bool, bool, bool), (body_len, fin, check_body): (usize, bool, bool)) -> OutboundVal<'a, 'c> {
@@ -660,7 +639,7 @@ compact_items! {
             }; Ok((event, consumed))
         }
         fn parse_and_apply_settings(&mut self, payload: &[u8]) -> Result<PeerSettings, H3Error> {
-            let (mut seen, mut out, mut unk_vec, mut unk_seen) = (0u16, PeerSettings::default(), Vec::<H3Setting>::new(), IntSet::new());
+            let (mut seen, mut out, mut unk_vec, mut unk_seen) = (0u16, PeerSettings::default(), Vec::<H3Setting>::new(), IntSet::with_seed(self.hash_seed()));
             for item in H3SettingsIter::new(payload) {
                 let s = item?;
                 let bit = match s.id {

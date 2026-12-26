@@ -90,3 +90,64 @@ fn split_push_promise_with_continuation_hpack_sync() {
     assert_eq!(outcome.event, H2Event::PushPromiseCancelled { stream_id: sid, promised_stream_id: 2 });
     assert_eq!(parse_frame(&reply, MIN_MAX_FRAME_SIZE).unwrap().0, Frame::RstStream { stream_id: 2, error_code: ErrorCode::Cancel });
 }
+
+#[test]
+fn h2_capsule_aliases_seeded_scheduler_and_head_helpers() {
+    use marbhttp_h2::{decode_capsule, encode_capsule, ByteSink, H2Capsule, H2CapsuleReader, PriorityScheduler, RequestHead, ResponseHead, SliceSink, StreamPriority};
+
+    // Dual-stack H2Capsule / H2CapsuleReader aliases
+    let cap: H2Capsule<'_> = H2Capsule::Datagram { payload: b"dgram" };
+    let mut cbuf = [0u8; 32];
+    let clen = encode_capsule(&cap, &mut SliceSink::new(&mut cbuf)).unwrap();
+    let (decoded, consumed) = decode_capsule(&cbuf[..clen], 64).unwrap();
+    assert_eq!((decoded, consumed), (cap, clen));
+    let mut reader = H2CapsuleReader::new(64);
+    let mut seen = Vec::new();
+    reader.feed(&cbuf[..clen], |c| seen.push(c.payload().to_vec())).unwrap();
+    assert_eq!(seen, vec![b"dgram".to_vec()]);
+
+    // PriorityScheduler::with_seed
+    let mut sched = PriorityScheduler::with_seed(0xA5A5_5A5A);
+    sched.push(1, StreamPriority { urgency: 4, incremental: false });
+    sched.push(3, StreamPriority { urgency: 1, incremental: true });
+    assert!(!sched.is_empty());
+
+    // H2Connection::with_seed + send_request_head / send_response_head into fixed SliceSink (zero sink allocs)
+    let mut cli = H2Connection::new_client_with_seed(H2Config::new().with_require_preface(false), 0x1122_3344_5566_7788);
+    let mut srv = H2Connection::with_seed(H2Config::new().with_require_preface(false), 0x8877_6655_4433_2211);
+
+    let mut req_head = RequestHead::new(b"GET", b"/v1/ping").unwrap();
+    req_head.headers_mut().insert(b"Host", b"ignored.example").unwrap();
+    req_head.headers_mut().insert(b"X-Trace-Id", b"abc-123").unwrap();
+    req_head.headers_mut().insert(b"accept", b"application/json").unwrap();
+
+    let mut req_buf = [0u8; 512];
+    let mut req_sink = SliceSink::new(&mut req_buf);
+    let sid = cli.send_request_head(&req_head, b"https", Some(b"api.example.com"), true, &mut req_sink).unwrap();
+    let req_len = req_sink.len();
+    let (H2Event::RequestHeaders { stream_id, head, end_stream }, n) = srv.feed_frame(&req_buf[..req_len]).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!((stream_id, end_stream, n), (sid, true, req_len));
+    assert_eq!(head.authority(srv.header_scratch()), Some(b"api.example.com".as_slice()));
+    let got_hdrs: Vec<_> = srv.header_scratch().iter().collect();
+    assert!(got_hdrs.contains(&(b"x-trace-id".as_slice(), b"abc-123".as_slice())));
+    assert!(got_hdrs.contains(&(b"accept".as_slice(), b"application/json".as_slice())));
+    assert!(!got_hdrs.iter().any(|(k, _)| *k == b"host"));
+
+    // Informational 103 + Final 200 ResponseHead via SliceSink
+    let mut info_head = ResponseHead::new(103).unwrap();
+    info_head.headers_mut().insert(b"Link", b"</app.js>; rel=preload").unwrap();
+    let mut resp_head = ResponseHead::new(200).unwrap();
+    resp_head.headers_mut().insert(b"Content-Type", b"text/plain").unwrap();
+
+    let mut resp_buf = [0u8; 512];
+    let mut resp_sink = SliceSink::new(&mut resp_buf);
+    let n1 = srv.send_response_head(sid, &info_head, false, &mut resp_sink).unwrap();
+    let n2 = srv.send_response_head(sid, &resp_head, true, &mut resp_sink).unwrap();
+    let resp_len = resp_sink.len();
+    assert_eq!(n1 + n2, resp_len);
+    let (H2Event::InformationalResponse { head: ih, .. }, c1) = cli.feed_frame(&resp_buf[..resp_len]).unwrap() else { panic!("expected InformationalResponse") };
+    assert_eq!(ih.status, 103);
+    let (H2Event::Response { head: rh, end_stream, .. }, c2) = cli.feed_frame(&resp_buf[c1..resp_len]).unwrap() else { panic!("expected Response") };
+    assert_eq!((rh.status, end_stream, c1 + c2), (200, true, resp_len));
+    assert!(cli.header_scratch().iter().any(|(k, v)| k == b"content-type" && v == b"text/plain"));
+}
