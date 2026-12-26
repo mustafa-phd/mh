@@ -328,20 +328,21 @@ mod uri_rfc_guards {
                 assert_eq!(parse_target_bytes(bad), Err(SecureError::MalformedRequestTarget));
             }
         }
-        #[cfg(feature = "alloc")] #[test] fn uri_swar_simd_query_normalize_and_ipv6_boundaries() {
-            use marbhttp_header_secure::{uri::{normalize_path, parse_authority, Decoded, QueryIter, UriNormalizeError}, Span};
+        #[test] fn uri_swar_simd_query_normalize_and_ipv6_boundaries() {
+            use marbhttp_header_secure::{uri::{normalize_path, parse_authority, Decoded, QueryIter, UriNormalizeError}, ByteSink, SliceSink, Span};
             for klen in [0usize, 1, 7, 8, 9, 15, 16, 17] {
                 let mut q = vec![b'k'; klen]; q.push(b'='); q.extend_from_slice(b"val=with=eq&next_key_12345678=v2&flag");
                 let pairs: Vec<_> = QueryIter::new(&q).collect();
                 assert_eq!((pairs.len(), pairs[0].0.len(), pairs[0].1, pairs[1], pairs[2]), (3, klen, b"val=with=eq".as_slice(), (b"next_key_12345678".as_slice(), b"v2".as_slice()), (b"flag".as_slice(), b"".as_slice())));
             }
-            let mut out = Vec::new();
+            let mut raw_out = [0u8; 256];
+            let mut out = SliceSink::new(&mut raw_out);
             assert_eq!(normalize_path(b"/api/v2/organizations/acme/projects/web/builds", &mut out).unwrap(), Decoded::Borrowed(b"/api/v2/organizations/acme/projects/web/builds"));
             for &(input, expected) in &[
                 (b"/a/.hidden/..".as_slice(), b"/a/".as_slice()), (b"/api/v2/organizations/acme/projects/web/builds/12345/logs%202026/latest", b"/api/v2/organizations/acme/projects/web/builds/12345/logs 2026/latest"),
                 (b"/api/v2/organizations/acme/projects/web/builds/12345/../67890/./output//summary", b"/api/v2/organizations/acme/projects/web/builds/67890/output/summary"), (b"/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/../final", b"/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/final"),
-            ] { out.clear(); assert!(matches!(normalize_path(input, &mut out).unwrap(), Decoded::Written(n) if n == expected.len()) && out == expected); }
-            out.clear(); out.extend_from_slice(b"KEEP");
+            ] { let mut out = SliceSink::new(&mut raw_out); assert!(matches!(normalize_path(input, &mut out).unwrap(), Decoded::Written(n) if n == expected.len()) && out.as_slice() == expected); }
+            let mut out = SliceSink::new(&mut raw_out); out.push_slice(b"KEEP").unwrap();
             assert_eq!((normalize_path(b"/a/b/../../../etc/passwd", &mut out), out.as_slice()), (Err(UriNormalizeError::PathTraversal), b"KEEP".as_slice()));
             assert_eq!((normalize_path(b"/a/b/c\x00d", &mut out), out.as_slice()), (Err(UriNormalizeError::EmbeddedNul), b"KEEP".as_slice()));
             for ok in [b"[::1]:443".as_slice(), b"[2001:db8::1]:8080", b"[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:443", b"[::ffff:192.0.2.128]:8443", b"[fe80::1ff:fe23:4567:890a]"] { assert!(parse_authority(ok, Span { off: 0, len: ok.len() as u32 }).is_ok()); }

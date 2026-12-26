@@ -285,6 +285,18 @@ compact_items! {
         else { match _scan_regname_prefix_swar(ps, a_start) { Some(h) => (h, HostKind::RegName), None => (parse_ipv4_prefix_fast(ps, a_start)?, HostKind::Ipv4) } };
         let end = a_start + host_len;
         let (port, a_end) = match ps.get(end) { None | Some(b'/' | b'?') => (None, end), Some(b':') => _parse_port_tail(ps, end + 1, true)?, _ => return None }; Some((host_len, port, kind, a_end)) }
+    #[doc = "Internal fast path for non-origin HTTP request targets (absolute-form, authority-form, asterisk-form)."]
+    #[doc(hidden)] #[inline(always)] pub fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+        let len = ps.len();
+        if let Some(ss) = fast_http_scheme_len(ps) {
+            let a_start = ss + 3;
+            if let Some((host_len, port, kind, p)) = parse_abs_host_fast(ps, a_start) {
+                let pq = if p == len { None } else { Some(match scan_pq_fast(ps, p, len - p, base_off + p as u32) { Some(pq) => pq, None => parse_pq_slow(ps, p, len - p, base_off + p as u32, br)? }) };
+                return Ok(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: base_off, len: ss as u32 }), authority: Some(Authority { host: Span { off: base_off + a_start as u32, len: host_len as u32 }, port, kind }), path_and_query: pq });
+            }
+            return parse_abs_after_scheme::<false>(ps, ss, base_off, br);
+        }
+        parse_target_other(ps, base_off, br) }
     #[inline(always)] fn parse_target_fast_entry(_buf: &[u8], span: Span, ps: &[u8], br: bool) -> Result<ParsedTarget, SecureError> {
         let len = ps.len(); if len == 0 { return Err(SecureError::MalformedRequestTarget); }
         if ps[0] == b'/' {
@@ -293,15 +305,7 @@ compact_items! {
             let pq = match scan_pq_fast(ps, 0, len, span.off) { Some(pq) => pq, None => parse_pq_slow(ps, 0, len, span.off, br)? };
             return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
         }
-        if let Some(ss) = fast_http_scheme_len(ps) {
-            let a_start = ss + 3;
-            if let Some((host_len, port, kind, p)) = parse_abs_host_fast(ps, a_start) {
-                let pq = if p == len { None } else { Some(match scan_pq_fast(ps, p, len - p, span.off + p as u32) { Some(pq) => pq, None => parse_pq_slow(ps, p, len - p, span.off + p as u32, br)? }) };
-                return Ok(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: span.off, len: ss as u32 }), authority: Some(Authority { host: Span { off: span.off + a_start as u32, len: host_len as u32 }, port, kind }), path_and_query: pq });
-            }
-            return parse_abs_after_scheme::<false>(ps, ss, span.off, br);
-        }
-        parse_target_other(ps, span.off, br) }
+        _parse_target_non_origin(ps, span.off, br) }
     #[cold] #[inline(never)] fn parse_abs_host_fallback(ps: &[u8], a_start: usize) -> Result<(usize, Option<u16>, HostKind, usize), SecureError> {
         if ps.get(a_start) == Some(&b'[') { return Err(SecureError::MalformedRequestTarget); } let end = a_start + find_auth_end_swar(&ps[a_start..]);
         let (hl, p, k) = parse_host_parts(&ps[a_start..end]).ok_or(SecureError::MalformedRequestTarget)?; Ok((hl, p, k, end)) }

@@ -28,7 +28,7 @@ compact_items! {
             Empty => "CORS header value was empty."; InvalidOrigin => "`Origin` header value violated RFC 6454 / Fetch syntax.";
             InvalidMethod => "CORS method token was empty or contained non-`tchar` bytes."; InvalidHeaderName => "CORS header name was empty or contained non-`tchar` bytes.";
             InvalidCredentials => "`Access-Control-Allow-Credentials` value was not exact case-sensitive `true`."; InvalidMaxAge => "`Access-Control-Max-Age` value was not a valid non-negative decimal integer.";
-            Overflow => "Numeric value overflowed `u64` or destination [`ByteSink`] overflowed."; InvalidSyntax => "CORS header value contained invalid syntax or control bytes.";
+            Overflow => "Numeric value overflowed `u64` or destination [`ByteSink`] overflowed.";
         } }
     #[doc = "Parsed RFC 6454 / Fetch `Origin` header value."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Origin<'a> {
         #[doc = "Serialized opaque origin (`null`)."] Null,
@@ -49,7 +49,7 @@ compact_items! {
     #[doc = "Parsed `Access-Control-Request-Headers` (or non-wildcard CORS header list)."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct CorsRequestHeaders<'a> { raw: &'a [u8], known: KnownHeaderMask, has_custom: bool }
     #[doc = "Parsed `Access-Control-Allow-Headers` or `Access-Control-Expose-Headers` value."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CorsHeaderList<'a> { #[doc = "Wildcard `*`."] Any, #[doc = "Validated comma-separated header-name list."] List(CorsRequestHeaders<'a>) }
     #[doc = "Zero-copy iterator over validated `tchar` header names in a CORS header list."] #[derive(Clone, Debug)] pub struct CorsHeaderIter<'a> { rest: &'a [u8] }
-    impl_error_display!(CorsError { Empty => "empty CORS header value", InvalidOrigin => "invalid Origin header value", InvalidMethod => "invalid CORS method token", InvalidHeaderName => "invalid CORS header name", InvalidCredentials => "invalid Access-Control-Allow-Credentials value", InvalidMaxAge => "invalid Access-Control-Max-Age value", Overflow => "CORS numeric or buffer overflow", InvalidSyntax => "invalid CORS header syntax" });
+    impl_error_display!(CorsError { Empty => "empty CORS header value", InvalidOrigin => "invalid Origin header value", InvalidMethod => "invalid CORS method token", InvalidHeaderName => "invalid CORS header name", InvalidCredentials => "invalid Access-Control-Allow-Credentials value", InvalidMaxAge => "invalid Access-Control-Max-Age value", Overflow => "CORS numeric or buffer overflow" });
     impl From<SinkOverflow> for CorsError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
     #[inline(always)] fn next_comma_tok<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> { while !rest.is_empty() { let (p, nx) = split_byte_swar(rest, b','); *rest = nx.unwrap_or(b""); let t = trim_ows(p); if !t.is_empty() { return Some(t); } } None }
     #[inline(always)] fn parse_comma_list<'a>(mut rest: &'a [u8], mut on_tok: impl FnMut(&'a [u8]) -> Result<(), CorsError>) -> Result<(), CorsError> { loop { let (p, nx) = split_byte_swar(rest, b','); on_tok(trim_ows(p))?; match nx { Some(r) => rest = r, None => return Ok(()) } } }

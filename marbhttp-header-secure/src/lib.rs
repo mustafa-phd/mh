@@ -51,6 +51,7 @@ mod http1_encode;
 pub mod huffman;
 mod known_header;
 mod priority;
+pub mod range;
 mod sink;
 mod typed;
 mod types;
@@ -69,6 +70,7 @@ pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1
 pub use http1_encode::{encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version};
 pub use known_header::{classify_known_header, is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 pub use priority::{sfv, ExtensiblePriority};
+pub use range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
 #[cfg(feature = "alloc")]
 pub use sink::BoundedVecSink;
 pub use sink::{ByteSink, SinkOverflow, SliceSink};
@@ -216,7 +218,8 @@ pub mod _swar {
     #[doc = "Validates short HTTP/1.x fast-path security headers (`Connection`, `Content-Length`) via the canonical framing validator."] #[inline] pub fn finish_short_secure_headers(buf: &[u8], hdrs: &[super::Header], host: Option<super::Span>, code: Option<u16>, g: &super::SecureConfig) -> Option<super::SecureMetadata> { super::validate::finish_short_secure_headers(buf, hdrs, host, code, g) }
     #[doc = "Returns `true` if `m` is one of the 9 standard RFC 9110 / RFC 5789 HTTP methods."] #[inline(always)] pub fn is_standard_method(m: &[u8]) -> bool { super::is_standard_method(m) }
     #[doc = "Validates a comma-separated `Transfer-Encoding` list, returning `Some(ends_with_chunked)`."] #[inline] pub fn te_list_line(value: &[u8]) -> Option<bool> { super::te_list_line(value) }
-    #[doc = "Returns `true` if HTTP status `code` never carries a message body (`1xx`, `204`, `304`)."] #[inline(always)] pub const fn no_body_status(code: u16) -> bool { super::types::no_body_status(code) } }
+    #[doc = "Returns `true` if HTTP status `code` never carries a message body (`1xx`, `204`, `304`)."] #[inline(always)] pub const fn no_body_status(code: u16) -> bool { super::types::no_body_status(code) }
+    #[doc = "Shared 256-entry character classification bitflags table (low 2 bits encode RFC 3986 pchar class)."] pub const CHAR_FLAGS_CONST: [u16; 256] = super::CHAR_FLAGS_CONST; }
 }
 compact_items! {
     #[inline(always)] pub(crate) fn read_le_u16(s: &[u8], off: usize) -> u16 { s.get(off..).and_then(<[u8]>::first_chunk::<2>).map_or(0, |&c| u16::from_le_bytes(c)) }

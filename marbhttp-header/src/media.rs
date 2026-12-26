@@ -124,7 +124,33 @@ def_items! {
         #[doc = "Returns the raw `charset` parameter value, if present."] #[inline(always)] pub fn charset(&self) -> Option<&'a [u8]> { self.cached_param(self.charset_sp) }
         #[doc = "Returns the raw `boundary` parameter value, if present."] #[inline(always)] pub fn boundary(&self) -> Option<&'a [u8]> { self.cached_param(self.boundary_sp) }
         #[doc = "Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive)."] #[inline] pub fn is_type(&self, ty: &[u8], subtype: &[u8]) -> bool { crate::simd::eq_ci(self.ty, ty) && crate::simd::eq_ci(self.subtype, subtype) }
-        #[doc = "Encodes this `MediaType` (including parameters) into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        #[inline(always)] fn write_bytes_uninit(dst: &mut [core::mem::MaybeUninit<u8>], pos: &mut usize, src: &[u8]) -> Option<()> {
+            let out = dst.get_mut(*pos..*pos + src.len())?;
+            // SAFETY: `src` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `out`.
+            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), src.len()); }
+            *pos += src.len();
+            Some(()) }
+        #[inline(always)] fn format_into_uninit(&self, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
+            let mut pos = 0usize;
+            Self::write_bytes_uninit(dst, &mut pos, self.ty)?;
+            Self::write_bytes_uninit(dst, &mut pos, b"/")?;
+            Self::write_bytes_uninit(dst, &mut pos, self.subtype)?;
+            if self.params.is_empty() { return Some(pos); }
+            for (k, v) in self.params() {
+                Self::write_bytes_uninit(dst, &mut pos, b"; ")?;
+                Self::write_bytes_uninit(dst, &mut pos, k)?;
+                Self::write_bytes_uninit(dst, &mut pos, b"=")?;
+                let is_tok = !v.is_empty() && crate::simd::scan_token_end(v, 0) == v.len();
+                if is_tok {
+                    Self::write_bytes_uninit(dst, &mut pos, v)?;
+                } else {
+                    Self::write_bytes_uninit(dst, &mut pos, b"\"")?;
+                    Self::write_bytes_uninit(dst, &mut pos, v)?;
+                    Self::write_bytes_uninit(dst, &mut pos, b"\"")?;
+                }
+            }
+            Some(pos) }
+        #[cold] #[inline(never)] fn encode_slow<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
             let start = out.len();
             let res = (|| -> Result<(), crate::SinkOverflow> {
                 out.try_extend_from_slice(self.ty)?;
@@ -147,9 +173,16 @@ def_items! {
             })();
             if res.is_err() { out.truncate(start); return Err(crate::SinkOverflow); }
             Ok(out.len() - start) }
+        #[doc = "Encodes this `MediaType` (including parameters) into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+            if let Some(n) = self.format_into_uninit(&mut buf) {
+                // SAFETY: `format_into_uninit` initialized `buf[..n]`.
+                out.try_extend_from_slice(unsafe { crate::simd::assume_init_slice(&buf, n) })?;
+                return Ok(n);
+            }
+            self.encode_slow(out) }
         #[doc = "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-            let mut sink = crate::SliceSink::new(dst);
-            self.encode(&mut sink).ok() }
+            self.format_into_uninit(crate::simd::slice_as_uninit_mut(dst)) }
     }
     impl<'a> crate::TypedHeader<'a> for MediaType<'a> {
         type DecodeError = MediaError;
@@ -160,6 +193,12 @@ def_items! {
     }
     impl fmt::Display for MediaType<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+            if let Some(n) = self.format_into_uninit(&mut buf) {
+                // SAFETY: `format_into_uninit` initialized `buf[..n]`.
+                let slice = unsafe { crate::simd::assume_init_slice(&buf, n) };
+                return f.write_str(core::str::from_utf8(slice).map_err(|_| fmt::Error)?);
+            }
             f.write_str(core::str::from_utf8(self.ty).map_err(|_| fmt::Error)?)?;
             f.write_str("/")?;
             f.write_str(core::str::from_utf8(self.subtype).map_err(|_| fmt::Error)?)?;
@@ -404,24 +443,30 @@ def_items! {
             let o = self.tag_off as usize; LanguageRange { tag: &raw[o..o + self.tag_len as usize], q: self.q } } }
     macro_rules! def_negotiated_header {
         ($ty:ident, $iter:ident, $item:ident, $span:ident, $parse_fn:ident, $scan:ident, $parse_cand:expr, $build_idx:expr, $range_meta:expr, $matches_one:expr, $score_range:expr, $tdoc:literal, $idoc:literal, $pdoc:literal, $itdoc:literal, $qdoc:literal, $ndoc:literal, $pfdoc:literal) => {
-            #[doc = $idoc] #[derive(Clone, Debug)] pub struct $iter<'a> { raw: &'a [u8], spans: [$span; INLINE_RANGES], idx: u8, cached_len: u8, tail_rest: &'a [u8] }
+            #[doc = $idoc] #[derive(Clone, Debug)] pub struct $iter<'a> { hdr: &'a $ty<'a>, idx: u8, tail_off: usize }
             impl<'a> Iterator for $iter<'a> {
                 type Item = $item<'a>;
                 #[inline(always)] fn next(&mut self) -> Option<Self::Item> {
-                    if self.idx < self.cached_len { let sp = self.spans[self.idx as usize]; self.idx += 1; return Some(sp.resolve(self.raw)); }
-                    let b = self.tail_rest;
-                    if b.is_empty() { return None; }
+                    if self.idx < self.hdr.cached_len {
+                        let sp = self.hdr.spans[self.idx as usize];
+                        self.idx += 1;
+                        return Some(sp.resolve(self.hdr.raw));
+                    }
+                    if self.tail_off >= self.hdr.raw.len() { return None; }
+                    let b = &self.hdr.raw[self.tail_off..];
                     let mut i = usize::from(b[0] == b' ');
                     if i < b.len() && (b[i] <= b' ' || b[i] == b',') { i = skip_ows_sep(b, i, b','); }
-                    if i >= b.len() { self.tail_rest = b""; return None; }
-                    let Ok((it, ni)) = $scan::<false>(b, i) else { self.tail_rest = b""; return None; }; self.tail_rest = &b[ni..]; Some(it) } }
+                    if i >= b.len() { self.tail_off = self.hdr.raw.len(); return None; }
+                    let Ok((it, ni)) = $scan::<false>(b, i) else { self.tail_off = self.hdr.raw.len(); return None; };
+                    self.tail_off += ni;
+                    Some(it) } }
             impl core::iter::FusedIterator for $iter<'_> {}
             #[doc = $tdoc] #[derive(Copy, Clone, Debug)] pub struct $ty<'a> { raw: &'a [u8], spans: [$span; INLINE_RANGES], cached_len: u8, tail_off: usize }
             impl PartialEq for $ty<'_> { #[inline(always)] fn eq(&self, other: &Self) -> bool { self.raw == other.raw } }
             impl Eq for $ty<'_> {}
             impl<'a> $ty<'a> {
                 #[doc = $pdoc] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, MediaError> { $parse_fn(input) }
-                #[doc = $itdoc] #[inline(always)] pub const fn iter(&self) -> $iter<'a> { $iter { raw: self.raw, spans: self.spans, idx: 0, cached_len: self.cached_len, tail_rest: if self.tail_off < self.raw.len() { self.raw.split_at(self.tail_off).1 } else { b"" } } }
+                #[doc = $itdoc] #[inline(always)] pub const fn iter(&self) -> $iter<'_> { $iter { hdr: self, idx: 0, tail_off: self.tail_off } }
                 #[doc = $qdoc] #[inline] pub fn quality(&self, cand: &[u8]) -> u16 {
                     let Some(p) = ($parse_cand)(cand) else { return 0; }; let mut sc = (0u32, 0u16);
                     for r in self.iter() { let (rsp, rq) = ($range_meta)(&r); if !is_dominated(sc, rsp, rq) && ($matches_one)(&r, &p) { sc = (rsp, if rq == 0 { u16::MAX } else { rq }); } }

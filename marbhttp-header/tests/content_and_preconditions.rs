@@ -214,6 +214,49 @@ marbhttp_header_secure::compact_items! {
             (cc.max_age, cc.s_maxage, cc.min_fresh, cc.stale_while_revalidate, cc.stale_if_error) = (Some(3600), Some(600), Some(30), Some(120), Some(86400)); let n = cc.format_into(&mut buf).unwrap();
             assert_eq!(format!("{cc}").as_bytes(), &buf[..n]); cc.max_stale = Some(45); let n2 = cc.format_into(&mut buf).unwrap(); assert_eq!(format!("{cc}").as_bytes(), &buf[..n2]);
             assert_eq!(format!("{}", CacheControl::default()), ""); }
+        #[test] fn typed_header_nostd_slicesink_negotiated_iter_size_and_range_boundaries() {
+            use marbhttp_header::{
+                cond::{CacheControl, EntityTag, HttpDate, RetryAfter, Vary},
+                media::{Accept, AcceptIter, AcceptLanguage, AcceptLanguageIter, MediaType},
+                range::{parse_range_header, ByteRangeSpec, ContentRange, RangeError, ResolvedByteRange},
+                Allow, SliceSink, TypedHeader,
+            };
+            assert!(core::mem::size_of::<AcceptIter<'_>>() <= 32);
+            assert!(core::mem::size_of::<AcceptLanguageIter<'_>>() <= 32);
+            let mut buf = [0u8; 128];
+            let cr = ContentRange::bytes(ResolvedByteRange { start: 0, end: 99 }, Some(200));
+            let mut sink = SliceSink::new(&mut buf);
+            assert_eq!(<ContentRange as TypedHeader>::encode(&cr, &mut sink), Ok(14));
+            assert_eq!(sink.as_slice(), b"bytes 0-99/200");
+            for (name, val) in [
+                ("allow", { let a = Allow::parse(b"GET, HEAD, OPTIONS").unwrap(); let mut s = SliceSink::new(&mut buf); <Allow<'_> as TypedHeader>::encode(&a, &mut s).unwrap(); s.as_slice().to_vec() }),
+                ("vary", { let v = Vary::parse(b"Accept-Encoding, Origin").unwrap(); let mut s = SliceSink::new(&mut buf); <Vary<'_> as TypedHeader>::encode(&v, &mut s).unwrap(); s.as_slice().to_vec() }),
+                ("mt", { let m = MediaType::parse(b"text/html; charset=utf-8").unwrap(); let mut s = SliceSink::new(&mut buf); <MediaType<'_> as TypedHeader>::encode(&m, &mut s).unwrap(); s.as_slice().to_vec() }),
+                ("cc", { let c = CacheControl::default().with_public(true); let mut s = SliceSink::new(&mut buf); <CacheControl as TypedHeader>::encode(&c, &mut s).unwrap(); s.as_slice().to_vec() }),
+                ("et", { let e = EntityTag { weak: true, tag: b"v2" }; let mut s = SliceSink::new(&mut buf); <EntityTag<'_> as TypedHeader>::encode(&e, &mut s).unwrap(); s.as_slice().to_vec() }),
+                ("dt", { let d = HttpDate::parse(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap(); let mut s = SliceSink::new(&mut buf); <HttpDate as TypedHeader>::encode(&d, &mut s).unwrap(); s.as_slice().to_vec() }),
+                ("ra", { let r = RetryAfter::DelaySeconds(45); let mut s = SliceSink::new(&mut buf); <RetryAfter as TypedHeader>::encode(&r, &mut s).unwrap(); s.as_slice().to_vec() }),
+            ] {
+                assert!(!val.is_empty(), "empty encoded {name}");
+            }
+            let acc = Accept::parse(b"application/json, text/plain;q=0.5").unwrap();
+            assert_eq!(acc.iter().count(), 2);
+            let al = AcceptLanguage::parse(b"en-US, en;q=0.8").unwrap();
+            assert_eq!(al.iter().count(), 2);
+            // Range boundary lengths: 19, 20, 25, 31, 32B + 20-digit overflow
+            for &(raw, exp) in &[
+                (b"bytes=0-12345678901".as_slice(), Ok(ByteRangeSpec::FromTo(0, 12345678901))), // 19B
+                (b"bytes=0-123456789012".as_slice(), Ok(ByteRangeSpec::FromTo(0, 123456789012))), // 20B
+                (b"bytes=0-12345678901234567".as_slice(), Ok(ByteRangeSpec::FromTo(0, 12345678901234567))), // 25B
+                (b"bytes=0-18446744073709551615   ".as_slice(), Ok(ByteRangeSpec::FromTo(0, u64::MAX))), // 31B
+                (b"bytes=0-18446744073709551615    ".as_slice(), Ok(ByteRangeSpec::FromTo(0, u64::MAX))), // 32B
+                (b"bytes=18446744073709551616-99999".as_slice(), Err(RangeError::Overflow)), // 20-digit u64 overflow
+                (b"bytes=0-18446744073709551616".as_slice(), Err(RangeError::Overflow)),
+            ] {
+                let got = parse_range_header(raw).and_then(|mut it| it.next().unwrap());
+                assert_eq!(got, exp, "range={:?}", core::str::from_utf8(raw));
+            }
+        }
         #[cfg(feature = "alloc")] #[test] fn typed_header_and_bytesink_codecs_and_uri_reexports() {
             use marbhttp_header::{
                 cond::{CacheControl, EntityTag, HttpDate, RetryAfter, Vary},

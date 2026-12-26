@@ -916,11 +916,12 @@ mod sfv_escape {
             assert!(map.is_empty() && map.get(KnownHeader::Host).is_none());
             assert!(core::mem::size_of::<HeaderMap>() <= 200);
         }
-        #[cfg(feature = "alloc")] #[test] fn perf_track6_forwarded_cd_and_sfv_edge_cases() {
+        #[test] fn perf_track6_forwarded_cd_and_sfv_edge_cases() {
             use marbhttp_header_secure::{
                 content_disposition::{parse_content_disposition, ContentDisposition, DispositionError, ExtValue},
                 forwarded::{append_forwarded, ForwardedElement, ForwardedError, Node, NodeId},
                 sfv::{encode_params, ParamEntry},
+                SliceSink,
             };
             let mut hop = ForwardedElement::empty();
             hop.for_node = Some(Node { id: NodeId::Ipv4(b"10.0.0.1"), port: None });
@@ -933,7 +934,8 @@ mod sfv_escape {
                 (b"proto=1bad", ForwardedError::InvalidProto),
                 (b"a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8;i=9", ForwardedError::TooManyExtensions),
             ] {
-                let mut out = Vec::new();
+                let mut buf = [0u8; 128];
+                let mut out = SliceSink::new(&mut buf);
                 assert_eq!(append_forwarded(Some(bad), &hop, &mut out), Err(expected), "bad={bad:?}");
                 assert!(out.is_empty());
             }
@@ -944,30 +946,35 @@ mod sfv_escape {
             assert_eq!(parse_content_disposition(b"attachment; filename*=UTF-8''a%\x01; b=1"), Err(DispositionError::InvalidPercentEncoding));
             let many_pct = b"%C3%A9".repeat(25); // 50 decoded bytes (> 32B batch buffer)
             let ext = ExtValue { charset: b"UTF-8", language: None, value: &many_pct };
-            let mut dec = Vec::new();
+            let mut dec_buf = [0u8; 128];
+            let mut dec = SliceSink::new(&mut dec_buf);
             ext.decode(&mut dec).unwrap();
-            assert_eq!(dec, "é".repeat(25).as_bytes());
+            assert_eq!(dec.as_slice(), "é".repeat(25).as_bytes());
             let cd = ContentDisposition::parse(b"attachment; filename=\"a.txt\"; filename*=UTF-8'en'b%20c.txt").unwrap();
-            let mut enc = Vec::new();
+            let mut enc_buf = [0u8; 128];
+            let mut enc = SliceSink::new(&mut enc_buf);
             cd.encode(&mut enc).unwrap();
-            assert_eq!(enc, b"attachment; filename=\"a.txt\"; filename*=UTF-8'en'b%20c.txt");
+            assert_eq!(enc.as_slice(), b"attachment; filename=\"a.txt\"; filename*=UTF-8'en'b%20c.txt");
             // SFV write_params 4..=32 direct slice dedup + invalid key rejection
             let params_6: [ParamEntry<'_>; 6] = [
                 (b"k1", BareItem::Integer(1)), (b"k2", BareItem::Integer(2)),
                 (b"k3", BareItem::Integer(3)), (b"k4", BareItem::Integer(4)),
                 (b"k2", BareItem::Integer(20)), (b"k5", BareItem::Boolean(true)),
             ];
-            let mut sfv_out = Vec::new();
+            let mut sfv_buf = [0u8; 128];
+            let mut sfv_out = SliceSink::new(&mut sfv_buf);
             encode_params(&params_6, &mut sfv_out).unwrap();
-            assert_eq!(sfv_out, b";k1=1;k2=20;k3=3;k4=4;k5");
-            assert_eq!(encode_params(&[(b"a", BareItem::Integer(1)), (b"b", BareItem::Integer(2)), (b"c", BareItem::Integer(3)), (b"BAD", BareItem::Integer(4))], &mut Vec::new()), Err(SfvError::InvalidKey));
+            assert_eq!(sfv_out.as_slice(), b";k1=1;k2=20;k3=3;k4=4;k5");
+            let mut bad_buf = [0u8; 64];
+            assert_eq!(encode_params(&[(b"a", BareItem::Integer(1)), (b"b", BareItem::Integer(2)), (b"c", BareItem::Integer(3)), (b"BAD", BareItem::Integer(4))], &mut SliceSink::new(&mut bad_buf)), Err(SfvError::InvalidKey));
             // RFC 9651 duplicate dictionary keys: last-write-wins in encode_dict & encode_dict_members
-            let mut d_out = Vec::new();
+            let mut d_buf = [0u8; 128];
+            let mut d_out = SliceSink::new(&mut d_buf);
             marbhttp_header_secure::sfv::encode_dict(&[(b"a", BareItem::Integer(1), &[]), (b"b", BareItem::Integer(2), &[]), (b"a", BareItem::Integer(3), &[(b"x", BareItem::Boolean(true))])], &mut d_out).unwrap();
-            assert_eq!(d_out, b"a=3;x, b=2");
-            d_out.clear();
+            assert_eq!(d_out.as_slice(), b"a=3;x, b=2");
+            let mut d_out = SliceSink::new(&mut d_buf);
             encode_dict_members(&[(b"k1", MemberEntry::Item(BareItem::Integer(1), &[])), (b"k2", MemberEntry::Item(BareItem::Boolean(true), &[])), (b"k1", MemberEntry::InnerList(&[(BareItem::Token(b"v"), &[])], &[]))], &mut d_out).unwrap();
-            assert_eq!(d_out, b"k1=(v), k2");
+            assert_eq!(d_out.as_slice(), b"k1=(v), k2");
             // ContentDisposition: ControlChar on HTAB in ext-value charset/lang + InvalidType, InvalidQuotedString, InvalidCharset
             assert_eq!(marbhttp_header_secure::content_disposition::_parse_disposition_raw_strict(b"attachment; filename*=UTF-8\t''a"), Err(DispositionError::ControlChar));
             assert_eq!(marbhttp_header_secure::content_disposition::_parse_disposition_raw_strict(b"attachment; filename*=UTF-8'en\t'a"), Err(DispositionError::ControlChar));

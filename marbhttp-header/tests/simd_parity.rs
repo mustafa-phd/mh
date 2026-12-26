@@ -1,0 +1,244 @@
+#![cfg(feature = "simd-tier-override")]
+
+use marbhttp_header::{
+    lazy, range,
+    span::{self, KnownHeader, ParseCursor, RequestN, ResponseN, SecureConfig, SecureResponseStatus, SecureStatus},
+    uri, Request, Response, Status as CompatStatus, EMPTY_HEADER,
+};
+use std::sync::Mutex;
+
+static TIER_LOCK: Mutex<()> = Mutex::new(());
+
+struct TierGuard {
+    prev: u8,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl TierGuard {
+    fn set(mask: u8) -> Self {
+        let lock = TIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = marbhttp_header::__set_simd_tier_cap(mask);
+        Self { prev, _lock: lock }
+    }
+}
+
+impl Drop for TierGuard {
+    fn drop(&mut self) {
+        marbhttp_header::__set_simd_tier_cap(self.prev);
+    }
+}
+
+fn build_request_corpus() -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = vec![
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec(),
+        b"POST /api/v1/items?a=1&b=2 HTTP/1.1\r\nHost: api.example.com:8443\r\nUser-Agent: marb-tier-test/1.0\r\nAccept: text/html, application/json;q=0.9, */*;q=0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 123\r\nX-Trace-Id: 0123456789abcdef0123456789abcdef\r\nConnection: keep-alive\r\n\r\n".to_vec(),
+        b"GET /bad\x01path HTTP/1.1\r\nHost: ex.com\r\n\r\n".to_vec(),
+        b"GET /ok HTTP/1.1\r\nHost: ex.com\r\nX_Under: 1\r\n\r\n".to_vec(),
+        b"GET /ok HTTP/1.1\r\nHost: ex.com\nAccept: */*\r\n\r\n".to_vec(),
+        b"GET /short HTTP/1.1\r\nHost: ex.com\r\n".to_vec(),
+        b"GET /badhdr HTTP/1.1\r\nHost: ex.com\r\nBad Name: val\r\n\r\n".to_vec(),
+        b"GET /badval HTTP/1.1\r\nHost: ex.com\r\nX-A: a\x00b\r\n\r\n".to_vec(),
+    ];
+    for pad in [0usize, 1, 7, 15, 16, 31, 32, 47, 48, 63, 64, 79, 80, 95, 96, 127, 128, 192] {
+        let mut req = b"GET /p HTTP/1.1\r\nHost: ex.com\r\nX-Pad: ".to_vec();
+        req.extend(core::iter::repeat_n(b'a', pad));
+        req.extend_from_slice(b"\r\nX-End: ok\r\n\r\n");
+        out.push(req);
+    }
+    let mut long_name = b"GET /long-name HTTP/1.1\r\nHost: ex.com\r\n".to_vec();
+    long_name.extend(core::iter::repeat_n(b'x', 72));
+    long_name.extend_from_slice(b": value\r\nContent-Length: 0\r\n\r\n");
+    out.push(long_name);
+    let mut long_path = b"GET /".to_vec();
+    long_path.extend(core::iter::repeat_n(b'p', 80));
+    long_path.extend_from_slice(b"?q=1 HTTP/1.1\r\nHost: ex.com\r\n\r\n");
+    out.push(long_path);
+    let mut many = b"GET /many HTTP/1.1\r\nHost: ex.com\r\n".to_vec();
+    for i in 0..70u32 {
+        many.extend_from_slice(format!("X-H-{i:02}: val-{i:02}\r\n").as_bytes());
+    }
+    many.extend_from_slice(b"\r\n");
+    out.push(many);
+    out
+}
+
+fn build_response_corpus() -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = vec![
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\nETag: \"abc123\"\r\nServer: marbhttp/1.0\r\nX-Extra: 0123456789abcdefghijklmnopqrstuvwxyz\r\n\r\n".to_vec(),
+        b"HTTP/1.1 999 Bad\r\n\r\n".to_vec(),
+        b"HTTP/1.1 200 OK\r\nX_Under: 1\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_vec(),
+    ];
+    for pad in [0usize, 15, 31, 47, 63, 76, 95, 127, 160] {
+        let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Pad: ".to_vec();
+        resp.extend(core::iter::repeat_n(b'z', pad));
+        resp.extend_from_slice(b"\r\n\r\n");
+        out.push(resp);
+    }
+    out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ReqSnapshot {
+    compat: Result<CompatStatus<usize>, marbhttp_header::Error>,
+    compat_hdrs: Vec<(Vec<u8>, Vec<u8>)>,
+    span_fast: Result<usize, span::Error>,
+    span_count: usize,
+    sec: Result<SecureStatus, span::SecureError>,
+    sec_resume_full: Result<SecureStatus, span::SecureError>,
+    sec_resume_split: Result<SecureStatus, span::SecureError>,
+    lazy_host: Result<(usize, Option<span::Span>), span::Error>,
+    lazy_index: Result<(Option<span::Span>, Option<span::Span>, Option<span::Span>), span::Error>,
+}
+
+fn eval_req(raw: &[u8], cfg: &SecureConfig) -> ReqSnapshot {
+    let mut compat_buf = [EMPTY_HEADER; 80];
+    let mut compat_req = Request::new(&mut compat_buf);
+    let compat = compat_req.parse(raw);
+    let compat_hdrs = if compat.is_ok() { compat_req.headers.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect() } else { Vec::new() };
+
+    let mut r1 = RequestN::<80>::default();
+    let span_fast = span::parse_request(raw, &mut r1);
+    let span_count = r1.count;
+
+    let mut r2 = RequestN::<80>::default();
+    let sec = span::parse_request_secure(raw, &mut r2, cfg);
+
+    let mut r3 = RequestN::<80>::default();
+    let mut cur3 = ParseCursor::new();
+    let sec_resume_full = span::parse_request_secure_resume(raw, &mut r3, &mut cur3, cfg);
+
+    let mut r4 = RequestN::<80>::default();
+    let mut cur4 = ParseCursor::new();
+    let mid = raw.len() / 2;
+    let sec_resume_split = match span::parse_request_secure_resume(&raw[..mid], &mut r4, &mut cur4, cfg) {
+        Ok(SecureStatus::Partial) => span::parse_request_secure_resume(raw, &mut r4, &mut cur4, cfg),
+        other => other,
+    };
+
+    let lazy_host = lazy::parse_head(raw).map(|(h, n)| (n, lazy::get_header(raw, &h, b"host")));
+    let lazy_index = lazy::parse_head(raw).map(|(h, _)| {
+        let idx = lazy::build_header_index(raw, &h);
+        let hdrs = r1.headers_slice();
+        (idx.get_span(KnownHeader::Host, raw, hdrs), idx.get_span(KnownHeader::ContentLength, raw, hdrs), idx.get_span(KnownHeader::ContentType, raw, hdrs))
+    });
+
+    ReqSnapshot { compat, compat_hdrs, span_fast, span_count, sec, sec_resume_full, sec_resume_split, lazy_host, lazy_index }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RespSnapshot {
+    compat: Result<CompatStatus<usize>, marbhttp_header::Error>,
+    compat_hdrs: Vec<(Vec<u8>, Vec<u8>)>,
+    span_fast: Result<usize, span::Error>,
+    span_count: usize,
+    sec: Result<SecureResponseStatus, span::SecureError>,
+    sec_resume_full: Result<SecureResponseStatus, span::SecureError>,
+    sec_resume_split: Result<SecureResponseStatus, span::SecureError>,
+}
+
+fn eval_resp(raw: &[u8], cfg: &SecureConfig) -> RespSnapshot {
+    let mut compat_buf = [EMPTY_HEADER; 80];
+    let mut compat_resp = Response::new(&mut compat_buf);
+    let compat = compat_resp.parse(raw);
+    let compat_hdrs = if compat.is_ok() { compat_resp.headers.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect() } else { Vec::new() };
+
+    let mut r1 = ResponseN::<80>::default();
+    let span_fast = span::parse_response(raw, &mut r1);
+    let span_count = r1.count;
+
+    let mut r2 = ResponseN::<80>::default();
+    let sec = span::parse_response_secure(raw, &mut r2, cfg);
+
+    let mut r3 = ResponseN::<80>::default();
+    let mut cur3 = ParseCursor::new();
+    let sec_resume_full = span::parse_response_secure_resume(raw, &mut r3, &mut cur3, cfg);
+
+    let mut r4 = ResponseN::<80>::default();
+    let mut cur4 = ParseCursor::new();
+    let mid = raw.len() / 2;
+    let sec_resume_split = match span::parse_response_secure_resume(&raw[..mid], &mut r4, &mut cur4, cfg) {
+        Ok(SecureResponseStatus::Partial) => span::parse_response_secure_resume(raw, &mut r4, &mut cur4, cfg),
+        other => other,
+    };
+
+    RespSnapshot { compat, compat_hdrs, span_fast, span_count, sec, sec_resume_full, sec_resume_split }
+}
+
+#[test]
+fn simd_tier_differential_parity_all_apis() {
+    let reqs = build_request_corpus();
+    let resps = build_response_corpus();
+    let cfg = SecureConfig::default().with_max_headers(80);
+
+    let base_reqs: Vec<ReqSnapshot>;
+    let base_resps: Vec<RespSnapshot>;
+    {
+        let _g = TierGuard::set(0); // scalar
+        base_reqs = reqs.iter().map(|r| eval_req(r, &cfg)).collect();
+        base_resps = resps.iter().map(|r| eval_resp(r, &cfg)).collect();
+    }
+
+    for cap in [1u8, 3u8, 7u8] {
+        let _g = TierGuard::set(cap);
+        for (i, r) in reqs.iter().enumerate() {
+            assert_eq!(eval_req(r, &cfg), base_reqs[i], "req parity mismatch at tier cap={cap} idx={i} len={}", r.len());
+        }
+        for (i, r) in resps.iter().enumerate() {
+            assert_eq!(eval_resp(r, &cfg), base_resps[i], "resp parity mismatch at tier cap={cap} idx={i} len={}", r.len());
+        }
+    }
+}
+
+#[test]
+fn simd_tier_parity_uri_and_range_boundaries() {
+    let mut targets: Vec<Vec<u8>> = Vec::new();
+    for len in [1usize, 8, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 80] {
+        let mut p = vec![b'/'];
+        p.extend(core::iter::repeat_n(b'a', len.saturating_sub(1)));
+        targets.push(p.clone());
+        if len >= 4 {
+            let mut pq = p.clone();
+            let qpos = len / 2;
+            pq[qpos] = b'?';
+            targets.push(pq);
+            let mut bad = p;
+            bad[qpos] = b' ';
+            targets.push(bad);
+        }
+    }
+
+    let ranges: &[&[u8]] = &[
+        b"bytes=0-499",
+        b"bytes=0-12345678901",
+        b"bytes=0-123456789012",
+        b"bytes=0-12345678901234567",
+        b"bytes=0-12345678901234567890123",
+        b"bytes=0-123456789012345678901234",
+        b"bytes=0-9, 10-19, 20-29, 30-39, 40-49",
+        b"bytes=-500",
+        b"bytes=100-",
+        b"bytes=99999999999999999999-100",
+    ];
+
+    let base_targets: Vec<_>;
+    let base_ranges: Vec<_>;
+    {
+        let _g = TierGuard::set(0);
+        base_targets = targets.iter().map(|t| uri::parse_target_bytes(t)).collect();
+        base_ranges = ranges.iter().map(|r| range::parse_range_header(r).and_then(|it| it.collect::<Result<Vec<_>, _>>())).collect();
+    }
+
+    for cap in [1u8, 3u8, 7u8] {
+        let _g = TierGuard::set(cap);
+        for (i, t) in targets.iter().enumerate() {
+            assert_eq!(uri::parse_target_bytes(t), base_targets[i], "uri parity mismatch at cap={cap} idx={i} len={}", t.len());
+        }
+        for (i, r) in ranges.iter().enumerate() {
+            let got = range::parse_range_header(r).and_then(|it| it.collect::<Result<Vec<_>, _>>());
+            assert_eq!(got, base_ranges[i], "range parity mismatch at cap={cap} idx={i}");
+        }
+    }
+}
