@@ -419,3 +419,32 @@ fn h2c_upgrade_into_reuses_connection_cleans_on_error_and_handles_hops_and_spill
     let (h_after, _) = conn.from_h2c_upgrade_into(H2Config::new(), req2).unwrap();
     assert_eq!((h_after.header_count, h_after.path(conn.header_scratch())), (5, Some(b"/v2/status".as_slice())));
 }
+
+#[test]
+fn h2c_upgrade_into_preserves_explicit_hash_seed() {
+    let cfg = H2Config::new().with_max_connection_age_us(10_000_000).with_max_connection_age_jitter_pct(25);
+    let req = root_upgrade_req("GET", "seed.example", "AAMAAABk", "");
+    let bad_req = b"GET https://bad.example/ HTTP/1.1\r\nHost: bad.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+
+    // Two connections with the same explicit seed must retain identical deterministic jitter
+    // after both successful and failed `from_h2c_upgrade_into` resets.
+    let mut c1 = H2Connection::with_seed(cfg, 0xCAFE_BABE_1234_5678);
+    let mut c2 = H2Connection::with_seed(cfg, 0xCAFE_BABE_1234_5678);
+    assert!(c1.from_h2c_upgrade_into(cfg, bad_req).is_err());
+    c1.from_h2c_upgrade_into(cfg, &req).unwrap();
+    c2.from_h2c_upgrade_into(cfg, &req).unwrap();
+    c1.record_activity(1_000_000);
+    c2.record_activity(1_000_000);
+    let t1 = c1.next_timeout_us().unwrap();
+    let t2 = c2.next_timeout_us().unwrap();
+    assert_eq!(t1, t2, "from_h2c_upgrade_into must preserve explicit HashDoS seed");
+
+    let mut distinct = std::collections::BTreeSet::new();
+    for seed in [1u64, 2, 3, 4, 5, 0xDEAD_BEEF, 0xCAFE_BABE_1234_5678] {
+        let mut c = H2Connection::with_seed(cfg, seed);
+        c.from_h2c_upgrade_into(cfg, &req).unwrap();
+        c.record_activity(1_000_000);
+        distinct.insert(c.next_timeout_us().unwrap());
+    }
+    assert!(distinct.len() >= 4, "distinct explicit seeds must remain distinct after from_h2c_upgrade_into");
+}

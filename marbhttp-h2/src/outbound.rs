@@ -11,6 +11,7 @@ use marbhttp_header_secure::{
     binary_http::{write_atomic, OutboundHeaderValidator, OutboundMode, RequestMethod},
     ByteSink, HeaderMap, SecureConfig, SecureError,
 };
+
 #[derive(Clone, Debug)]
 pub(crate) struct OutboundEncoder {
     pub(crate) hpack: HpackEncoder,
@@ -22,6 +23,20 @@ pub(crate) enum OutboundHeaders<'a> {
     Modes(&'a [(&'a [u8], &'a [u8], IndexingMode)]),
     Head { prefix: &'a [(&'a [u8], &'a [u8])], headers: &'a HeaderMap, skip_host: bool },
 }
+#[derive(Clone, Copy)]
+pub(crate) enum H2OutboundKind {
+    Request { allow_connect_proto: bool },
+    Response { informational: bool, is_connect: bool },
+    Trailers,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct H2OutboundMeta {
+    pub(crate) method: RequestMethod,
+    pub(crate) status: u16,
+    pub(crate) content_length: Option<u64>,
+    pub(crate) is_ext_connect: bool,
+}
+
 #[inline(always)]
 pub(crate) fn with_lowered_name<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     if !name.iter().any(u8::is_ascii_uppercase) {
@@ -37,30 +52,20 @@ pub(crate) fn with_lowered_name<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R
     let lower: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
     f(&lower)
 }
-#[derive(Clone, Copy)]
-pub(crate) enum H2OutboundKind {
-    Request { allow_connect_proto: bool },
-    Response { informational: bool, is_connect: bool },
-    Trailers,
-}
-#[derive(Clone, Copy)]
-pub(crate) struct H2OutboundMeta {
-    pub(crate) method: RequestMethod,
-    pub(crate) status: u16,
-    pub(crate) content_length: Option<u64>,
-    pub(crate) is_ext_connect: bool,
-}
+
 pub(crate) struct H2OutboundValidator<'a> {
     inner: OutboundHeaderValidator<'a>,
     kind: H2OutboundKind,
     cfg: SecureConfig,
     max_list: Option<u32>,
-    seen_regular: bool,
-    has_auth_or_host: bool,
-    scheme_is_http: bool,
-    resp_lt_300: bool,
-    has_protocol: bool,
+    flags: u8,
 }
+const OVF_SEEN_REG: u8 = 1 << 0;
+const OVF_AUTH_OR_HOST: u8 = 1 << 1;
+const OVF_SCHEME_HTTP: u8 = 1 << 2;
+const OVF_RESP_LT_300: u8 = 1 << 3;
+const OVF_HAS_PROTO: u8 = 1 << 4;
+
 impl<'a> H2OutboundValidator<'a> {
     #[inline]
     pub(crate) fn new(kind: H2OutboundKind, max_list: Option<u32>, cfg: &SecureConfig) -> Self {
@@ -73,70 +78,60 @@ impl<'a> H2OutboundValidator<'a> {
             H2OutboundKind::Response { .. } => OutboundMode::Response,
             H2OutboundKind::Trailers => OutboundMode::Trailers,
         };
-        Self { inner: OutboundHeaderValidator::new(mode), kind, cfg: eff_cfg, max_list, seen_regular: false, has_auth_or_host: false, scheme_is_http: false, resp_lt_300: false, has_protocol: false }
+        Self { inner: OutboundHeaderValidator::new(mode), kind, cfg: eff_cfg, max_list, flags: 0 }
     }
     #[inline(always)]
     pub(crate) fn push(&mut self, name: &[u8], value: &'a [u8]) -> Result<(), H2Error> {
         if name.first() == Some(&b':') {
             if let H2OutboundKind::Request { allow_connect_proto } = self.kind {
-                if !self.seen_regular && name == b":protocol" {
+                if (self.flags & OVF_SEEN_REG) == 0 && name == b":protocol" {
                     ensure!(allow_connect_proto, H2Error::ProtocolError);
-                    self.has_protocol = true;
-                }
-                if name == b":authority" {
-                    self.has_auth_or_host = true;
-                } else if name == b":scheme" {
-                    self.scheme_is_http = value.eq_ignore_ascii_case(b"http") || value.eq_ignore_ascii_case(b"https");
+                    self.flags |= OVF_HAS_PROTO;
+                } else if name == b":authority" {
+                    self.flags |= OVF_AUTH_OR_HOST;
+                } else if name == b":scheme" && (value.eq_ignore_ascii_case(b"http") || value.eq_ignore_ascii_case(b"https")) {
+                    self.flags |= OVF_SCHEME_HTTP;
                 }
             }
             self.inner.push(name, value, &self.cfg).map_err(map_err)?;
             if let H2OutboundKind::Response { informational, .. } = self.kind {
                 let first = value.first().copied().unwrap_or(0);
                 ensure!(informational == (first == b'1'), H2Error::InvalidPseudoHeader);
-                self.resp_lt_300 = first < b'3';
+                if first < b'3' {
+                    self.flags |= OVF_RESP_LT_300;
+                }
             }
-            Ok(())
-        } else {
-            self.seen_regular = true;
-            if name == b"host" {
-                self.has_auth_or_host = true;
-            }
-            self.inner.push_regular(name, value, false, false, &self.cfg).map_err(map_err)?;
-            if let H2OutboundKind::Response { is_connect: true, .. } = self.kind
-                && self.resp_lt_300
-                && name == b"content-length"
-            {
-                return Err(H2Error::HeaderSecurity(SecureError::UnexpectedBody));
-            }
-            Ok(())
+            return Ok(());
         }
+        self.flags |= OVF_SEEN_REG | if name == b"host" { OVF_AUTH_OR_HOST } else { 0 };
+        self.inner.push_regular(name, value, false, false, &self.cfg).map_err(map_err)?;
+        ensure!(!(matches!(self.kind, H2OutboundKind::Response { is_connect: true, .. }) && (self.flags & OVF_RESP_LT_300) != 0 && name == b"content-length"), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
+        Ok(())
     }
     #[inline]
     pub(crate) fn finish(&self) -> Result<H2OutboundMeta, H2Error> {
-        let summary = self.inner.finish(&self.cfg).map_err(map_err)?;
+        let s = self.inner.finish(&self.cfg).map_err(map_err)?;
+        ensure!(self.max_list.is_none_or(|lim| s.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
         match self.kind {
             H2OutboundKind::Request { .. } => {
-                let method = summary.method.unwrap_or(RequestMethod::Other);
-                if method != RequestMethod::Connect && self.cfg.require_authority_or_host && !self.has_auth_or_host && self.scheme_is_http {
-                    return Err(H2Error::HeaderSecurity(SecureError::MissingHost));
-                }
-                ensure!(self.max_list.is_none_or(|lim| summary.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
-                Ok(H2OutboundMeta { method, status: 0, content_length: summary.content_length, is_ext_connect: method == RequestMethod::Connect && self.has_protocol })
+                let method = s.method.unwrap_or(RequestMethod::Other);
+                ensure!(
+                    !(method != RequestMethod::Connect && self.cfg.require_authority_or_host && (self.flags & OVF_AUTH_OR_HOST) == 0 && (self.flags & OVF_SCHEME_HTTP) != 0),
+                    H2Error::HeaderSecurity(SecureError::MissingHost)
+                );
+                Ok(H2OutboundMeta { method, status: 0, content_length: s.content_length, is_ext_connect: method == RequestMethod::Connect && (self.flags & OVF_HAS_PROTO) != 0 })
             }
             H2OutboundKind::Response { informational, is_connect } => {
-                let status = summary.status.unwrap_or(0);
+                let status = s.status.unwrap_or(0);
                 ensure!(if informational { status < 200 } else { status >= 200 }, H2Error::InvalidPseudoHeader);
-                ensure!(!(is_connect && status < 300 && summary.content_length.is_some()), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
-                ensure!(self.max_list.is_none_or(|lim| summary.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
-                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: summary.content_length, is_ext_connect: false })
+                ensure!(!(is_connect && status < 300 && s.content_length.is_some()), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
+                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: s.content_length, is_ext_connect: false })
             }
-            H2OutboundKind::Trailers => {
-                ensure!(self.max_list.is_none_or(|lim| summary.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
-                Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false })
-            }
+            H2OutboundKind::Trailers => Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false }),
         }
     }
 }
+
 #[inline]
 pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
     let max_f = max_frame_size as usize;

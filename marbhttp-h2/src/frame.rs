@@ -9,7 +9,99 @@
 //! ```
 
 use crate::error::{ErrorCode, H2Error};
-use marbhttp_header_secure::{binary_http::write_atomic, ByteSink, ExtensiblePriority};
+use marbhttp_header_secure::{binary_http::write_atomic, capsule, ByteSink, ExtensiblePriority};
+
+pub_consts! {
+    "RFC 9113 §3.4 client connection preface (24 bytes)." => CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    "Length of an HTTP/2 frame header in bytes." => FRAME_HEADER_LEN: usize = 9;
+    "Minimum allowed `SETTINGS_MAX_FRAME_SIZE` (RFC 9113 §6.5.2)." => MIN_MAX_FRAME_SIZE: u32 = 16_384;
+    "Maximum allowed `SETTINGS_MAX_FRAME_SIZE` (`2^24 - 1`, RFC 9113 §6.5.2)." => MAX_MAX_FRAME_SIZE: u32 = 16_777_215;
+    "Maximum allowed HTTP/2 flow-control window size (`2^31 - 1`)." => MAX_WINDOW_SIZE: u32 = 0x7FFF_FFFF;
+    "Default initial flow-control window size (RFC 9113 §6.5.2)." => DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535;
+}
+
+wire_enum! {
+    /// HTTP/2 frame type identifiers (RFC 9113 §6, RFC 9218 §7.1).
+    pub enum FrameType(u8, from_u8, as_u8, "Unknown extension frame type.") {
+        Data = 0x0, "`0x0`: `DATA` frame."; Headers = 0x1, "`0x1`: `HEADERS` frame."; Priority = 0x2, "`0x2`: `PRIORITY` frame.";
+        RstStream = 0x3, "`0x3`: `RST_STREAM` frame."; Settings = 0x4, "`0x4`: `SETTINGS` frame."; PushPromise = 0x5, "`0x5`: `PUSH_PROMISE` frame.";
+        Ping = 0x6, "`0x6`: `PING` frame."; GoAway = 0x7, "`0x7`: `GOAWAY` frame."; WindowUpdate = 0x8, "`0x8`: `WINDOW_UPDATE` frame.";
+        Continuation = 0x9, "`0x9`: `CONTINUATION` frame."; AltSvc = 0x0a, "`0x0a`: `ALTSVC` frame (RFC 7838)."; Origin = 0x0c, "`0x0c`: `ORIGIN` frame (RFC 8336).";
+        PriorityUpdate = 0x10, "`0x10`: `PRIORITY_UPDATE` request stream (RFC 9218).";
+        PriorityUpdatePush = 0x11, "`0x11`: `PRIORITY_UPDATE` push stream (RFC 9218).";
+    }
+}
+
+/// Standard HTTP/2 frame flag bitmasks (RFC 9113 §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FrameFlags;
+impl FrameFlags {
+    pub_consts! {
+        "`0x01`: `END_STREAM` on `DATA` and `HEADERS`." => END_STREAM: u8 = 0x01;
+        "`0x01`: `ACK` on `SETTINGS` and `PING`." => ACK: u8 = 0x01;
+        "`0x04`: `END_HEADERS` on `HEADERS`, `PUSH_PROMISE`, and `CONTINUATION`." => END_HEADERS: u8 = 0x04;
+        "`0x08`: `PADDED` on `DATA`, `HEADERS`, and `PUSH_PROMISE`." => PADDED: u8 = 0x08;
+        "`0x20`: `PRIORITY` on `HEADERS`." => PRIORITY: u8 = 0x20;
+    }
+}
+
+doc_struct! {
+    /// Decoded 9-byte HTTP/2 frame header (RFC 9113 §4.1).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct FrameHeader { length: u32 => "24-bit payload length (`0..=16_777_215`)."; frame_type: FrameType => "Frame type."; flags: u8 => "Raw 8-bit frame flags."; stream_id: u32 => "31-bit stream identifier (reserved MSB masked out)."; }
+}
+doc_struct! {
+    /// Stream priority fields carried by `PRIORITY` and `HEADERS` frames (RFC 9113 §6.3).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct PrioritySpec { exclusive: bool => "Exclusive stream dependency flag."; dependency: u32 => "31-bit stream dependency identifier."; weight: u8 => "Raw weight byte (`weight + 1` in `1..=256`)."; }
+}
+/// Parsed RFC 9218 §4 Extensible Priority parameters (`u` urgency and `i` incremental), unified on [`ExtensiblePriority`].
+pub type StreamPriority = ExtensiblePriority;
+
+wire_enum! {
+    /// HTTP/2 `SETTINGS` parameter identifiers (RFC 9113 §6.5.2, RFC 8441 §3, RFC 9218 §5).
+    pub enum SettingId(u16, from_u16, as_u16, "Unknown extension setting identifier (ignored per RFC 9113 §6.5.2).") {
+        HeaderTableSize = 0x1, "`0x1`: `SETTINGS_HEADER_TABLE_SIZE`."; EnablePush = 0x2, "`0x2`: `SETTINGS_ENABLE_PUSH`.";
+        MaxConcurrentStreams = 0x3, "`0x3`: `SETTINGS_MAX_CONCURRENT_STREAMS`."; InitialWindowSize = 0x4, "`0x4`: `SETTINGS_INITIAL_WINDOW_SIZE`.";
+        MaxFrameSize = 0x5, "`0x5`: `SETTINGS_MAX_FRAME_SIZE`."; MaxHeaderListSize = 0x6, "`0x6`: `SETTINGS_MAX_HEADER_LIST_SIZE`.";
+        EnableConnectProtocol = 0x8, "`0x8`: `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441)."; NoRfc7540Priorities = 0x9, "`0x9`: `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218).";
+    }
+}
+doc_struct! {
+    /// A single decoded `SETTINGS` key-value pair.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Setting { id: SettingId => "Setting parameter identifier."; value: u32 => "32-bit setting value."; }
+}
+doc_struct_enum! {
+    /// Zero-copy typed representation of an HTTP/2 frame (RFC 9113 §6).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Frame<'a> {
+        Data => "`DATA` frame (`0x0`)." { stream_id: u32 => "Non-zero stream ID.", end_stream: bool => "`END_STREAM` flag.", data: &'a [u8] => "Application payload (unpadded).", pad_len: u8 => "Padding length (0 when unpadded).", }
+        Headers => "`HEADERS` frame (`0x1`)." { stream_id: u32 => "Non-zero stream ID.", end_stream: bool => "`END_STREAM` flag.", end_headers: bool => "`END_HEADERS` flag.", priority: Option<PrioritySpec> => "Optional priority spec.", header_block: &'a [u8] => "HPACK field block fragment.", pad_len: u8 => "Padding length (0 when unpadded).", }
+        Priority => "`PRIORITY` frame (`0x2`)." { stream_id: u32 => "Non-zero stream ID.", priority: PrioritySpec => "Priority spec.", }
+        RstStream => "`RST_STREAM` frame (`0x3`)." { stream_id: u32 => "Non-zero stream ID.", error_code: ErrorCode => "Termination error code.", }
+        Settings => "`SETTINGS` frame (`0x4`)." { ack: bool => "`ACK` flag.", payload: &'a [u8] => "Raw payload bytes.", }
+        PushPromise => "`PUSH_PROMISE` frame (`0x5`)." { stream_id: u32 => "Non-zero associated stream ID.", end_headers: bool => "`END_HEADERS` flag.", promised_stream_id: u32 => "Non-zero even promised stream ID.", header_block: &'a [u8] => "HPACK field block fragment.", pad_len: u8 => "Padding length (0 when unpadded).", }
+        Ping => "`PING` frame (`0x6`)." { ack: bool => "`ACK` flag.", opaque_data: [u8; 8] => "8-byte opaque payload.", }
+        GoAway => "`GOAWAY` frame (`0x7`)." { last_stream_id: u32 => "Highest stream ID sender might have processed.", error_code: ErrorCode => "Shutdown error code.", debug_data: &'a [u8] => "Optional opaque debug data.", }
+        WindowUpdate => "`WINDOW_UPDATE` frame (`0x8`)." { increment: u32 => "Non-zero 31-bit increment (`1..=2^31 - 1`).", stream_id: u32 => "Stream ID (`0` for connection).", }
+        Continuation => "`CONTINUATION` frame (`0x9`)." { stream_id: u32 => "Non-zero stream ID.", end_headers: bool => "`END_HEADERS` flag.", header_block: &'a [u8] => "HPACK field block fragment.", }
+        AltSvc => "`ALTSVC` frame (`0x0a`, RFC 7838)." { stream_id: u32 => "Target stream ID (`0` when `origin` is non-empty).", origin: &'a [u8] => "ASCII origin (non-empty only when `stream_id == 0`).", field_value: &'a [u8] => "Alt-Svc field value.", }
+        Origin => "`ORIGIN` frame (`0x0c`, RFC 8336; iterate with [`OriginIter`])." { payload: &'a [u8] => "Raw 16-bit length-prefixed ASCII origin entries.", }
+        PriorityUpdate => "`PRIORITY_UPDATE` frame (`0x10`/`0x11`, RFC 9218)." { push: bool => "`true` for push (`0x11`), `false` for request (`0x10`).", prioritized_element_id: u32 => "Non-zero 31-bit prioritized ID.", priority_field_value: &'a [u8] => "Structured Fields priority value.", }
+        Unknown => "Unknown extension frame (ignored per RFC 9113 §4.1)." { header: FrameHeader => "Raw frame header.", payload: &'a [u8] => "Raw frame payload.", }
+    }
+}
+doc_struct_enum! {
+    /// RFC 9297 §3.2 HTTP Capsule borrowing its payload slice directly from the stream `DATA` buffer.
+    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Capsule<'a> {
+        Datagram => "RFC 9297 §3.5 `DATAGRAM` (`0x00`) capsule carrying an HTTP Datagram payload." { payload: &'a [u8] => "HTTP Datagram payload bytes.", }
+        Unknown => "Unknown or extension capsule type (RFC 9297 §3.2: endpoints skip; intermediaries may forward)." { capsule_type: u64 => "Raw capsule type VarInt identifier.", value: &'a [u8] => "Raw capsule value bytes.", }
+    }
+}
+
+pub use capsule::CAPSULE_TYPE_DATAGRAM;
 
 macro_rules! flag_if {
     ($c:expr, $f:expr) => {
@@ -25,19 +117,12 @@ macro_rules! check_sid {
         ensure!($s != 0 && $s <= STREAM_ID_MASK, H2Error::InvalidStreamId);
     };
 }
-
-pub_consts! {
-    "RFC 9113 §3.4 client connection preface (24 bytes)." => CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    "Length of an HTTP/2 frame header in bytes." => FRAME_HEADER_LEN: usize = 9;
-    "Minimum allowed `SETTINGS_MAX_FRAME_SIZE` (RFC 9113 §6.5.2)." => MIN_MAX_FRAME_SIZE: u32 = 16_384;
-    "Maximum allowed `SETTINGS_MAX_FRAME_SIZE` (`2^24 - 1`, RFC 9113 §6.5.2)." => MAX_MAX_FRAME_SIZE: u32 = 16_777_215;
-    "Maximum allowed HTTP/2 flow-control window size (`2^31 - 1`)." => MAX_WINDOW_SIZE: u32 = 0x7FFF_FFFF;
-    "Default initial flow-control window size (RFC 9113 §6.5.2)." => DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535;
-}
+macro_rules! flag_predicates { ($($name:ident => $flag:expr, $doc:literal;)*) => { $(#[doc = $doc] #[inline(always)] pub const fn $name(&self) -> bool { (self.flags & $flag) != 0 })* }; }
 
 pub(crate) const STREAM_ID_MASK: u32 = 0x7FFF_FFFF;
 const STREAM_FRAME_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 9);
 const CONN_FRAME_MASK: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 16) | (1 << 17);
+
 #[derive(Clone, Copy)]
 pub(crate) struct RawHeader {
     pub(crate) w0: u32,
@@ -90,39 +175,6 @@ pub fn write_client_preface(out: &mut (impl ByteSink + ?Sized)) -> Result<usize,
     Ok(CLIENT_PREFACE.len())
 }
 
-wire_enum! {
-    /// HTTP/2 frame type identifiers (RFC 9113 §6, RFC 9218 §7.1).
-    pub enum FrameType(u8, from_u8, as_u8, "Unknown extension frame type.") {
-        Data = 0x0, "`0x0`: `DATA` frame."; Headers = 0x1, "`0x1`: `HEADERS` frame."; Priority = 0x2, "`0x2`: `PRIORITY` frame.";
-        RstStream = 0x3, "`0x3`: `RST_STREAM` frame."; Settings = 0x4, "`0x4`: `SETTINGS` frame."; PushPromise = 0x5, "`0x5`: `PUSH_PROMISE` frame.";
-        Ping = 0x6, "`0x6`: `PING` frame."; GoAway = 0x7, "`0x7`: `GOAWAY` frame."; WindowUpdate = 0x8, "`0x8`: `WINDOW_UPDATE` frame.";
-        Continuation = 0x9, "`0x9`: `CONTINUATION` frame."; AltSvc = 0x0a, "`0x0a`: `ALTSVC` frame (RFC 7838)."; Origin = 0x0c, "`0x0c`: `ORIGIN` frame (RFC 8336).";
-        PriorityUpdate = 0x10, "`0x10`: `PRIORITY_UPDATE` request stream (RFC 9218).";
-        PriorityUpdatePush = 0x11, "`0x11`: `PRIORITY_UPDATE` push stream (RFC 9218).";
-    }
-}
-
-/// Standard HTTP/2 frame flag bitmasks (RFC 9113 §6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FrameFlags;
-impl FrameFlags {
-    pub_consts! {
-        "`0x01`: `END_STREAM` on `DATA` and `HEADERS`." => END_STREAM: u8 = 0x01;
-        "`0x01`: `ACK` on `SETTINGS` and `PING`." => ACK: u8 = 0x01;
-        "`0x04`: `END_HEADERS` on `HEADERS`, `PUSH_PROMISE`, and `CONTINUATION`." => END_HEADERS: u8 = 0x04;
-        "`0x08`: `PADDED` on `DATA`, `HEADERS`, and `PUSH_PROMISE`." => PADDED: u8 = 0x08;
-        "`0x20`: `PRIORITY` on `HEADERS`." => PRIORITY: u8 = 0x20;
-    }
-}
-
-doc_struct! {
-    /// Decoded 9-byte HTTP/2 frame header (RFC 9113 §4.1).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct FrameHeader { length: u32 => "24-bit payload length (`0..=16_777_215`)."; frame_type: FrameType => "Frame type."; flags: u8 => "Raw 8-bit frame flags."; stream_id: u32 => "31-bit stream identifier (reserved MSB masked out)."; }
-}
-
-macro_rules! flag_predicates { ($($name:ident => $flag:expr, $doc:literal;)*) => { $(#[doc = $doc] #[inline(always)] pub const fn $name(&self) -> bool { (self.flags & $flag) != 0 })* }; }
-
 #[cold]
 #[inline(never)]
 fn encode_header_err(length: u32) -> H2Error {
@@ -132,7 +184,6 @@ fn encode_header_err(length: u32) -> H2Error {
         H2Error::InvalidStreamId
     }
 }
-
 impl FrameHeader {
     #[doc = "Decodes a 9-byte HTTP/2 frame header from the start of `buf`."]
     #[inline(always)]
@@ -148,7 +199,9 @@ impl FrameHeader {
         }
         let w = ((self.length << 8) | (self.frame_type.as_u8() as u32)).to_be_bytes();
         let s = self.stream_id.to_be_bytes();
-        *dst = [w[0], w[1], w[2], w[3], self.flags, s[0], s[1], s[2], s[3]];
+        dst[0..4].copy_from_slice(&w);
+        dst[4] = self.flags;
+        dst[5..9].copy_from_slice(&s);
         Ok(())
     }
     #[doc = "Appends the encoded 9-byte frame header to any [`ByteSink`]."]
@@ -164,21 +217,11 @@ impl FrameHeader {
     pub fn encode_to_vec(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
         self.encode_into(out)
     }
-
     flag_predicates! {
         is_end_stream => FrameFlags::END_STREAM, "Returns `true` if `END_STREAM` is set."; is_ack => FrameFlags::ACK, "Returns `true` if `ACK` is set.";
         is_end_headers => FrameFlags::END_HEADERS, "Returns `true` if `END_HEADERS` is set."; is_padded => FrameFlags::PADDED, "Returns `true` if `PADDED` is set."; is_priority => FrameFlags::PRIORITY, "Returns `true` if `PRIORITY` is set.";
     }
 }
-
-doc_struct! {
-    /// Stream priority fields carried by `PRIORITY` and `HEADERS` frames (RFC 9113 §6.3).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct PrioritySpec { exclusive: bool => "Exclusive stream dependency flag."; dependency: u32 => "31-bit stream dependency identifier."; weight: u8 => "Raw weight byte (`weight + 1` in `1..=256`)."; }
-}
-/// Parsed RFC 9218 §4 Extensible Priority parameters (`u` urgency and `i` incremental), unified on [`ExtensiblePriority`].
-pub type StreamPriority = ExtensiblePriority;
-
 impl PrioritySpec {
     #[inline]
     fn decode(buf: &[u8]) -> Result<Self, H2Error> {
@@ -193,28 +236,6 @@ impl PrioritySpec {
         Ok([d[0], d[1], d[2], d[3], self.weight])
     }
 }
-
-wire_enum! {
-    /// HTTP/2 `SETTINGS` parameter identifiers (RFC 9113 §6.5.2, RFC 8441 §3, RFC 9218 §5).
-    pub enum SettingId(u16, from_u16, as_u16, "Unknown extension setting identifier (ignored per RFC 9113 §6.5.2).") {
-        HeaderTableSize = 0x1, "`0x1`: `SETTINGS_HEADER_TABLE_SIZE`."; EnablePush = 0x2, "`0x2`: `SETTINGS_ENABLE_PUSH`.";
-        MaxConcurrentStreams = 0x3, "`0x3`: `SETTINGS_MAX_CONCURRENT_STREAMS`."; InitialWindowSize = 0x4, "`0x4`: `SETTINGS_INITIAL_WINDOW_SIZE`.";
-        MaxFrameSize = 0x5, "`0x5`: `SETTINGS_MAX_FRAME_SIZE`."; MaxHeaderListSize = 0x6, "`0x6`: `SETTINGS_MAX_HEADER_LIST_SIZE`.";
-        EnableConnectProtocol = 0x8, "`0x8`: `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441)."; NoRfc7540Priorities = 0x9, "`0x9`: `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218).";
-    }
-}
-
-doc_struct! {
-    /// A single decoded `SETTINGS` key-value pair.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct Setting { id: SettingId => "Setting parameter identifier."; value: u32 => "32-bit setting value."; }
-}
-
-#[doc = "Zero-copy iterator over validated 6-byte entries in a `SETTINGS` frame payload."]
-#[derive(Clone, Copy, Debug)]
-pub struct SettingsIter<'a> {
-    payload: &'a [u8],
-}
 impl Setting {
     #[doc = "Validates this setting's value according to RFC 9113 §6.5.2, RFC 8441 §3, and RFC 9218 §5."]
     #[inline]
@@ -226,6 +247,11 @@ impl Setting {
             _ => Ok(()),
         }
     }
+}
+#[doc = "Zero-copy iterator over validated 6-byte entries in a `SETTINGS` frame payload."]
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsIter<'a> {
+    payload: &'a [u8],
 }
 impl<'a> SettingsIter<'a> {
     #[doc = "Creates an iterator over a validated `SETTINGS` payload (length must be a multiple of 6)."]
@@ -276,27 +302,6 @@ impl<'a> Iterator for OriginIter<'a> {
     }
 }
 
-doc_struct_enum! {
-    /// Zero-copy typed representation of an HTTP/2 frame (RFC 9113 §6).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum Frame<'a> {
-        Data => "`DATA` frame (`0x0`)." { stream_id: u32 => "Non-zero stream ID.", end_stream: bool => "`END_STREAM` flag.", data: &'a [u8] => "Application payload (unpadded).", pad_len: u8 => "Padding length (0 when unpadded).", }
-        Headers => "`HEADERS` frame (`0x1`)." { stream_id: u32 => "Non-zero stream ID.", end_stream: bool => "`END_STREAM` flag.", end_headers: bool => "`END_HEADERS` flag.", priority: Option<PrioritySpec> => "Optional priority spec.", header_block: &'a [u8] => "HPACK field block fragment.", pad_len: u8 => "Padding length (0 when unpadded).", }
-        Priority => "`PRIORITY` frame (`0x2`)." { stream_id: u32 => "Non-zero stream ID.", priority: PrioritySpec => "Priority spec.", }
-        RstStream => "`RST_STREAM` frame (`0x3`)." { stream_id: u32 => "Non-zero stream ID.", error_code: ErrorCode => "Termination error code.", }
-        Settings => "`SETTINGS` frame (`0x4`)." { ack: bool => "`ACK` flag.", payload: &'a [u8] => "Raw payload bytes.", }
-        PushPromise => "`PUSH_PROMISE` frame (`0x5`)." { stream_id: u32 => "Non-zero associated stream ID.", end_headers: bool => "`END_HEADERS` flag.", promised_stream_id: u32 => "Non-zero even promised stream ID.", header_block: &'a [u8] => "HPACK field block fragment.", pad_len: u8 => "Padding length (0 when unpadded).", }
-        Ping => "`PING` frame (`0x6`)." { ack: bool => "`ACK` flag.", opaque_data: [u8; 8] => "8-byte opaque payload.", }
-        GoAway => "`GOAWAY` frame (`0x7`)." { last_stream_id: u32 => "Highest stream ID sender might have processed.", error_code: ErrorCode => "Shutdown error code.", debug_data: &'a [u8] => "Optional opaque debug data.", }
-        WindowUpdate => "`WINDOW_UPDATE` frame (`0x8`)." { increment: u32 => "Non-zero 31-bit increment (`1..=2^31 - 1`).", stream_id: u32 => "Stream ID (`0` for connection).", }
-        Continuation => "`CONTINUATION` frame (`0x9`)." { stream_id: u32 => "Non-zero stream ID.", end_headers: bool => "`END_HEADERS` flag.", header_block: &'a [u8] => "HPACK field block fragment.", }
-        AltSvc => "`ALTSVC` frame (`0x0a`, RFC 7838)." { stream_id: u32 => "Target stream ID (`0` when `origin` is non-empty).", origin: &'a [u8] => "ASCII origin (non-empty only when `stream_id == 0`).", field_value: &'a [u8] => "Alt-Svc field value.", }
-        Origin => "`ORIGIN` frame (`0x0c`, RFC 8336; iterate with [`OriginIter`])." { payload: &'a [u8] => "Raw 16-bit length-prefixed ASCII origin entries.", }
-        PriorityUpdate => "`PRIORITY_UPDATE` frame (`0x10`/`0x11`, RFC 9218)." { push: bool => "`true` for push (`0x11`), `false` for request (`0x10`).", prioritized_element_id: u32 => "Non-zero 31-bit prioritized ID.", priority_field_value: &'a [u8] => "Structured Fields priority value.", }
-        Unknown => "Unknown extension frame (ignored per RFC 9113 §4.1)." { header: FrameHeader => "Raw frame header.", payload: &'a [u8] => "Raw frame payload.", }
-    }
-}
-
 #[inline]
 fn strip_padding(payload: &[u8], padded: bool) -> Result<(&[u8], u8), H2Error> {
     if !padded {
@@ -328,8 +333,8 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
         let (payload, end) = (&rest[..len], FRAME_HEADER_LEN + len);
         if ty <= 1 {
             if is_fast_unpadded_stream_flags(raw, ty) {
-                if ty == 1 {
-                    return Some((
+                return Some((
+                    if ty == 1 {
                         Frame::Headers {
                             stream_id: raw.sid,
                             end_stream: (raw.flags & FrameFlags::END_STREAM) != 0,
@@ -337,20 +342,17 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
                             priority: None,
                             header_block: payload,
                             pad_len: 0,
-                        },
-                        end,
-                    ));
-                }
-                return Some((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
+                        }
+                    } else {
+                        Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }
+                    },
+                    end,
+                ));
             }
         } else {
             match raw.w0 {
-                0x0000_0004 if (raw.flags & FrameFlags::ACK) != 0 && raw.sid == 0 => {
-                    return Some((Frame::Settings { ack: true, payload }, FRAME_HEADER_LEN));
-                }
-                0x0000_0c04 if (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || setting_ok_12(payload)) => {
-                    return Some((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
-                }
+                0x0000_0004 if (raw.flags & FrameFlags::ACK) != 0 && raw.sid == 0 => return Some((Frame::Settings { ack: true, payload }, FRAME_HEADER_LEN)),
+                0x0000_0c04 if (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || setting_ok_12(payload)) => return Some((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12)),
                 0x0000_0408 => {
                     let inc = be_u32(payload) & STREAM_ID_MASK;
                     if inc != 0 {
@@ -362,9 +364,7 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
                     opaque_data.copy_from_slice(payload);
                     return Some((Frame::Ping { ack: (raw.flags & FrameFlags::ACK) != 0, opaque_data }, FRAME_HEADER_LEN + 8));
                 }
-                0x0000_0403 if raw.sid != 0 => {
-                    return Some((Frame::RstStream { stream_id: raw.sid, error_code: ErrorCode::from_u32(be_u32(payload)) }, FRAME_HEADER_LEN + 4));
-                }
+                0x0000_0403 if raw.sid != 0 => return Some((Frame::RstStream { stream_id: raw.sid, error_code: ErrorCode::from_u32(be_u32(payload)) }, FRAME_HEADER_LEN + 4)),
                 _ => {}
             }
         }
@@ -501,10 +501,6 @@ fn validate_settings_payload(ack: bool, payload: &[u8], validate_entries: bool) 
     }
     Ok(())
 }
-#[inline]
-fn write_hdr(len: usize, frame_type: FrameType, flags: u8, stream_id: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
-    FrameHeader { length: u32::try_from(len).map_err(|_| H2Error::FrameSizeError)?, frame_type, flags, stream_id }.encode_into(out)
-}
 #[inline(always)]
 fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body: &[u8; N], out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
     let mut hdr = [0u8; FRAME_HEADER_LEN];
@@ -613,7 +609,7 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Re
             let plen = 2usize.checked_add(origin.len()).and_then(|n| n.checked_add(field_value.len())).ok_or(H2Error::FrameSizeError)?;
             ensure!(plen <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
             out.reserve(FRAME_HEADER_LEN + plen);
-            write_hdr(plen, FrameType::AltSvc, 0, stream_id, out)?;
+            FrameHeader { length: plen as u32, frame_type: FrameType::AltSvc, flags: 0, stream_id }.encode_into(out)?;
             out.try_extend_from_slice(&olen.to_be_bytes())?;
             if !origin.is_empty() {
                 out.try_extend_from_slice(origin)?;
@@ -674,26 +670,14 @@ pub fn encode_settings(settings: &[Setting], out: &mut (impl ByteSink + ?Sized))
     encode_settings_with(settings, out, |s| s.validate())
 }
 
-pub use marbhttp_header_secure::capsule::CAPSULE_TYPE_DATAGRAM;
-
 #[inline(always)]
-const fn map_capsule_err(e: marbhttp_header_secure::capsule::CapsuleCodecError) -> H2Error {
+const fn map_capsule_err(e: capsule::CapsuleCodecError) -> H2Error {
     match e {
-        marbhttp_header_secure::capsule::CapsuleCodecError::Incomplete => H2Error::Incomplete,
-        marbhttp_header_secure::capsule::CapsuleCodecError::BufferTooSmall => H2Error::BufferTooSmall,
+        capsule::CapsuleCodecError::Incomplete => H2Error::Incomplete,
+        capsule::CapsuleCodecError::BufferTooSmall => H2Error::BufferTooSmall,
         _ => H2Error::CapsuleError,
     }
 }
-
-doc_struct_enum! {
-    /// RFC 9297 §3.2 HTTP Capsule borrowing its payload slice directly from the stream `DATA` buffer.
-    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum Capsule<'a> {
-        Datagram => "RFC 9297 §3.5 `DATAGRAM` (`0x00`) capsule carrying an HTTP Datagram payload." { payload: &'a [u8] => "HTTP Datagram payload bytes.", }
-        Unknown => "Unknown or extension capsule type (RFC 9297 §3.2: endpoints skip; intermediaries may forward)." { capsule_type: u64 => "Raw capsule type VarInt identifier.", value: &'a [u8] => "Raw capsule value bytes.", }
-    }
-}
-
 impl<'a> Capsule<'a> {
     #[doc = "Returns the wire VarInt capsule type identifier."]
     #[inline]
@@ -717,7 +701,6 @@ impl<'a> Capsule<'a> {
         matches!(self, Self::Unknown { .. })
     }
 }
-
 #[inline]
 const fn make_capsule(capsule_type: u64, value: &[u8]) -> Capsule<'_> {
     if capsule_type == CAPSULE_TYPE_DATAGRAM {
@@ -726,31 +709,27 @@ const fn make_capsule(capsule_type: u64, value: &[u8]) -> Capsule<'_> {
         Capsule::Unknown { capsule_type, value }
     }
 }
-
 #[doc = "Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`."]
 #[inline]
 pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H2Error> {
-    let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?;
+    let (ty, value, total) = capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?;
     Ok((make_capsule(ty, value), total))
 }
-
 #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."]
 #[inline]
 pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H2Error> {
-    marbhttp_header_secure::capsule::encode_raw_capsule_parts(capsule.capsule_type(), &[], capsule.payload(), out).map_err(map_capsule_err)
+    capsule::encode_raw_capsule_parts(capsule.capsule_type(), &[], capsule.payload(), out).map_err(map_capsule_err)
 }
-
 #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental HTTP/2 `DATA` slices."]
 #[derive(Clone, Debug)]
 pub struct CapsuleReader {
-    inner: marbhttp_header_secure::capsule::RawCapsuleReader,
+    inner: capsule::RawCapsuleReader,
 }
-
 impl CapsuleReader {
     #[doc = "Creates a new [`CapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload."]
     #[inline]
     pub const fn new(max_capsule_len: usize) -> Self {
-        Self { inner: marbhttp_header_secure::capsule::RawCapsuleReader::new(max_capsule_len) }
+        Self { inner: capsule::RawCapsuleReader::new(max_capsule_len) }
     }
     pub_getters! {
         #[inline] const max_capsule_len(&self) -> usize => self.inner.max_capsule_len(), "Returns the configured maximum capsule payload length in bytes.";
