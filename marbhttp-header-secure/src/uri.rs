@@ -251,7 +251,7 @@ compact_items! {
         } while i < s.len() { if s[i] == b'/' || s[i] == b'?' { return i; } i += 1; } s.len() }
     #[inline(always)] fn check_dots_mask(mut dm: u16, off: usize, mut last_ls: usize) -> Option<usize> {
         while dm != 0 { let dp = off + dm.trailing_zeros() as usize; if dp - last_ls > 63 { return None; } last_ls = dp + 1; dm &= dm - 1; } Some(last_ls) }
-    #[cold] #[inline(never)] fn scan_regname_long(rest: &[u8]) -> Option<usize> {
+    #[inline(never)] fn scan_regname_long(rest: &[u8]) -> Option<usize> {
         let (mut i, mut prev_dot, mut last_ls, max_end) = (0usize, false, 0usize, rest.len().min(255)); while i + 16 <= max_end {
             let c = chunk16(rest, i); let (bh, dm) = (nonzero_mask_16(bad_host(c)), byte_mask_16(c, b'.')); if bh == 0 {
                 if (prev_dot && (dm & 1) != 0) || (dm & (dm >> 1)) != 0 { return None; }
@@ -277,7 +277,7 @@ compact_items! {
     #[inline(always)] pub(crate) fn fast_http_scheme_len(ps: &[u8]) -> Option<usize> {
         if ps.len() >= 8 { let w = read_le_u64(ps, 0); if (w | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"https://") { Some(5) } else if ((w & 0x00FF_FFFF_FFFF_FFFF) | 0x0000_0000_2020_2020) == u64::from_le_bytes(*b"http://\0") { Some(4) } else { None } }
         else if ps.len() == 7 && ps.eq_ignore_ascii_case(b"http://") { Some(4) } else { None } }
-    #[cold] #[inline(never)] fn parse_ipv4_prefix_fast(ps: &[u8], a_start: usize) -> Option<usize> {
+    #[inline] fn parse_ipv4_prefix_fast(ps: &[u8], a_start: usize) -> Option<usize> {
         scan_ipv4_end(ps, a_start).filter(|&i| i == ps.len() || matches!(ps[i], b':' | b'/' | b'?')).map(|i| i - a_start) }
     #[inline(always)] fn parse_abs_host_fast(ps: &[u8], a_start: usize) -> Option<(usize, Option<u16>, HostKind, usize)> {
         let len = ps.len(); if a_start >= len { return None; }
@@ -309,27 +309,26 @@ compact_items! {
     #[cold] #[inline(never)] fn parse_abs_host_fallback(ps: &[u8], a_start: usize) -> Result<(usize, Option<u16>, HostKind, usize), SecureError> {
         if ps.get(a_start) == Some(&b'[') { return Err(SecureError::MalformedRequestTarget); } let end = a_start + find_auth_end_swar(&ps[a_start..]);
         let (hl, p, k) = parse_host_parts(&ps[a_start..end]).ok_or(SecureError::MalformedRequestTarget)?; Ok((hl, p, k, end)) }
-    #[cold] #[inline(never)] fn parse_abs_after_scheme<const TRY_FAST: bool>(ps: &[u8], ss: usize, base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+    #[inline] fn parse_abs_after_scheme<const TRY_FAST: bool>(ps: &[u8], ss: usize, base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
         let a_start = ss + 3;
         let (host_len, port, kind, a_end) = if TRY_FAST { match parse_abs_host_fast(ps, a_start) { Some(fast) => fast, None => parse_abs_host_fallback(ps, a_start)? } } else { parse_abs_host_fallback(ps, a_start)? };
         let pq = (a_end < ps.len()).then(|| parse_pq_inner(ps, a_end, ps.len() - a_end, base_off + a_end as u32, br)).transpose()?;
         Ok(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: base_off, len: ss as u32 }), authority: Some(Authority { host: Span { off: base_off + a_start as u32, len: host_len as u32 }, port, kind }), path_and_query: pq }) }
-    #[cold] #[inline(never)] fn parse_authority_split(ps: &[u8], col: usize, base_off: u32) -> Result<ParsedTarget, SecureError> {
+    #[inline] fn parse_authority_split(ps: &[u8], col: usize, base_off: u32) -> Result<ParsedTarget, SecureError> {
         let (hp, pp, bad) = (&ps[..col], &ps[col + 1..], SecureError::MalformedRequestTarget); let port = parse_port_opt(pp).flatten().ok_or(bad)?;
         let kind = if hp.is_empty() || hp.len() > 255 { return Err(bad); } else if hp[hp.len() - 1].is_ascii_digit() && _fast_canonical_ipv4(hp) { HostKind::Ipv4 } else if host_fast_ok(hp) { HostKind::RegName } else { validate_host_slow(hp).ok_or(bad)? };
         Ok(ParsedTarget { form: TargetForm::Authority, scheme: None, authority: Some(Authority { host: Span { off: base_off, len: col as u32 }, port: Some(port), kind }), path_and_query: None }) }
-    #[cold] #[inline(never)] fn parse_target_other(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+    #[inline] fn parse_target_other(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
         let bad = SecureError::MalformedRequestTarget;
         if ps == b"*" { return Ok(ParsedTarget { form: TargetForm::Asterisk, scheme: None, authority: None, path_and_query: None }); }
         if ps[0] == b'[' { let (host_len, port, kind) = parse_ipv6_authority(ps).ok_or(bad)?; ensure!(port.is_some(), bad); return Ok(ParsedTarget { form: TargetForm::Authority, scheme: None, authority: Some(Authority { host: Span { off: base_off, len: host_len as u32 }, port, kind }), path_and_query: None }); }
         let col = ps.iter().position(|&b| b == b':').ok_or(bad)?; if ps.get(col..col + 3) != Some(b"://") { return parse_authority_split(ps, col, base_off); }
         ensure!(scheme_valid(&ps[..col]), bad); parse_abs_after_scheme::<true>(ps, col, base_off, br) }
-    #[inline(always)] fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
-        match fast_http_scheme_len(ps) { Some(ss) => parse_abs_after_scheme::<true>(ps, ss, base_off, br), None => parse_target_other(ps, base_off, br) } }
+    #[inline(always)] fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> { _parse_target_non_origin(ps, base_off, br) }
     #[inline(always)] pub(crate) fn validate_target(buf: &[u8], m: &[u8], p: Span, hs: Option<Span>, max_t: usize, br: bool) -> Result<(), SecureError> {
         let ps = span_bytes(buf, p)?; ensure!(!ps.is_empty(), SecureError::MalformedRequestTarget); ensure!(ps.len() <= max_t, SecureError::TargetTooLarge);
         if ps[0] != b'/' { return validate_target_non_origin(buf, m, ps, hs, br); } ensure!(m != b"CONNECT" && origin_target_valid(buf, p.off as usize, ps.len(), br), SecureError::MalformedRequestTarget); Ok(()) }
-    #[cold] #[inline(never)] pub(crate) fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Option<Span>, br: bool) -> Result<(), SecureError> {
+    #[inline] pub(crate) fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Option<Span>, br: bool) -> Result<(), SecureError> {
         let bad = SecureError::MalformedRequestTarget; let parsed = parse_target_non_origin(ps, 0, br)?; match parsed.form {
             TargetForm::Asterisk => ensure!(m == b"OPTIONS", bad),
             TargetForm::Absolute => { ensure!(m != b"CONNECT", bad); if let Some(h) = hs { let auth = parsed.authority.ok_or(bad)?; ensure!(authority_matches(auth.host_slice(ps), auth.port, span_bytes(buf, h)?, parsed.scheme.map_or(b"".as_slice(), |s| s.as_slice(ps))), SecureError::HostAuthorityMismatch); } }

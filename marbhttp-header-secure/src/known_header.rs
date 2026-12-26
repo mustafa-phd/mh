@@ -181,6 +181,18 @@ compact_items! {
                 crate::TypedHeaderName::Custom(target) => IndexedHeaderValuesIter { buf, headers, pos: 0, target, scan_rest: true, first_direct: false },
             };
             iter.map(H::decode)
+        }
+        #[doc = "Decodes and combines all occurrences of [`crate::CombinableTypedHeader`] `H` in wire order."]
+        #[inline] pub fn typed_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Option<Result<H, H::DecodeError>> {
+            let iter = match H::NAME {
+                crate::TypedHeaderName::Known(kh) => self.get_all(kh, buf, headers),
+                crate::TypedHeaderName::Custom(target) => IndexedHeaderValuesIter { buf, headers, pos: 0, target, scan_rest: true, first_direct: false },
+            };
+            crate::decode_combined(iter)
+        }
+        #[doc = "Decodes and combines all occurrences of [`crate::CombinableTypedHeader`] `H`, returning `Ok(None)` if absent."]
+        #[inline] pub fn typed_try_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&self, buf: &'a [u8], headers: &'a [Header]) -> Result<Option<H>, H::DecodeError> {
+            self.typed_get_combined(buf, headers).transpose()
         } }
     impl<'a> Iterator for IndexedHeaderValuesIter<'a> {
         type Item = &'a [u8];

@@ -36,6 +36,7 @@ mod arena;
 pub mod auth;
 #[doc(hidden)]
 pub mod binary_http;
+pub mod browser_sec;
 mod codec;
 pub mod content_disposition;
 pub mod cookie;
@@ -79,7 +80,7 @@ pub use range::{format_content_range, format_unsatisfied_content_range, parse_co
 #[cfg(feature = "alloc")]
 pub use sink::BoundedVecSink;
 pub use sink::{ByteSink, SinkOverflow, SliceSink};
-pub use typed::{TypedHeader, TypedHeaderName, TypedInsertError};
+pub use typed::{decode_combined, CombinableTypedHeader, TypedHeader, TypedHeaderName, TypedInsertError};
 pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
 pub use validate::{
     is_forbidden_trailer_known, is_forbidden_trailer_name, validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers,

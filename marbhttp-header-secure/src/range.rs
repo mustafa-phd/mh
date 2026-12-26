@@ -135,11 +135,13 @@ compact_items! {
         }
         ensure!(!need_one || i > start, RangeError::InvalidSyntax);
         Ok((val, i)) }
-    #[inline(always)] fn swar_dec8_le(d: u64) -> u64 {
+    /// SWAR 8-digit little-endian decimal decoder (internal shared helper).
+    #[doc(hidden)] #[inline(always)] pub const fn _swar_dec8_le(d: u64) -> u64 {
         let t = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff_00ff_00ff;
         let q = (t.wrapping_mul(0x0064_0001) >> 16) & 0x0000_ffff_0000_ffff;
         q.wrapping_mul(0x0000_2710_0000_0001) >> 32 }
-    #[inline(always)] fn parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
+    /// Parses a base-10 `u64` starting at `b[i]` with SWAR acceleration (internal shared helper).
+    #[doc(hidden)] #[inline(always)] pub fn _parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
         let (len, start, mut val, lim) = (b.len(), i, 0u64, b.len().min(i + 18));
         while i + 8 <= lim {
             let d = read_le_u64(b, i) ^ 0x3030_3030_3030_3030;
@@ -147,10 +149,10 @@ compact_items! {
             if non_dig != 0 {
                 let n = (non_dig.trailing_zeros() as usize) >> 3;
                 if n == 0 { return if i == start { Err(RangeError::InvalidSyntax) } else { Ok((val, i)) }; }
-                if val == 0 { return Ok((swar_dec8_le(d << ((8 - n) << 3)), i + n)); }
+                if val == 0 { return Ok((_swar_dec8_le(d << ((8 - n) << 3)), i + n)); }
                 break;
             }
-            val = val * 100_000_000 + swar_dec8_le(d);
+            val = val * 100_000_000 + _swar_dec8_le(d);
             i += 8;
         }
         while i < lim {
@@ -162,6 +164,7 @@ compact_items! {
         if i == lim && i < len && b[i].is_ascii_digit() { return parse_digits_slow(b, i, val, false); }
         ensure!(i > start, RangeError::InvalidSyntax);
         Ok((val, i)) }
+    #[inline(always)] fn parse_digits(b: &[u8], i: usize) -> Result<(u64, usize), RangeError> { _parse_digits(b, i) }
     #[inline(always)] fn is_bytes_unit(p: &[u8]) -> bool { eq_ascii_4(p, 0, b"byte") && (p[4] | 0x20) == b's' }
     /// Parses an RFC 9110 §14.4 `Content-Range` header value (`bytes start-end/len|*` or `bytes */len`).
     #[inline] pub fn parse_content_range(input: &[u8]) -> Result<ContentRange, RangeError> {
