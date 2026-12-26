@@ -21,13 +21,13 @@ use marbhttp_header_secure::HEX_LUT;
 pub(crate) use marbhttp_header_secure::TOKEN_MAP;
 pub use marbhttp_header_secure::{
     auth, canonical_reason, classify_known_header, content_disposition, cookie, cors, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head, encode_http1_response_head_version,
-    forwarded, host_valid, is_forbidden_trailer_name, parse_content_length, parse_hsts, sfv, te_chunked, value_control_free, ByteSink, ExtensiblePriority, HeaderIndex, HstsError, Http1EncodeError,
-    IndexedHeaderValuesIter, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink, StrictTransportSecurity, TypedHeader, TypedHeaderName, TypedInsertError,
+    forwarded, host_valid, is_forbidden_trailer_name, parse_content_length, parse_hsts, sfv, te_chunked, value_control_free, websocket, ByteSink, ExtensiblePriority, HeaderIndex, HstsError, Http1EncodeError,
+    IndexedHeaderValuesIter, IndexingMode, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink, StrictTransportSecurity, TypedHeader, TypedHeaderName, TypedInsertError,
 };
 #[cfg(feature = "alloc")]
 pub use marbhttp_header_secure::{
-    encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version, sanitize_hop_by_hop, BoundedVecSink, Entry, HeaderKey, HeaderMap,
-    HeaderMapAllValues, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, RequestHead, ResponseHead, VacantEntry,
+    encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version, sanitize_hop_by_hop, BoundedVecSink, Entry, Extensions, HeaderKey,
+    HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapValues, OccupiedEntry, RequestHead, ResponseHead, VacantEntry,
 };
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwarding_header};
@@ -798,10 +798,11 @@ pub mod uri {
     use core::fmt;
     pub use marbhttp_header_secure::uri::{
         form_decode, form_decode_slice, normalize_path as normalize_path_to_sink, normalize_path_slice, parse_authority, parse_authority_bytes, parse_path_and_query, percent_decode as percent_decode_to_sink,
-        percent_decode_slice, percent_encode, percent_encode_slice, percent_encoded_len, Authority, Decoded, EncodeSet, HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm, UriNormalizeError,
+        percent_decode_slice, percent_encode, percent_encode_slice, percent_encoded_len, resolve_parsed_reference, resolve_reference, resolve_reference_into, resolve_reference_slice, Authority, Decoded, EncodeSet,
+        HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm, UriBuildError, UriBuilder, UriNormalizeError, UriResolveError,
     };
     #[cfg(feature = "alloc")]
-    pub use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, percent_decode_cow, percent_encode_cow};
+    pub use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, percent_decode_cow, percent_encode_cow, resolve_reference_vec};
     use marbhttp_header_secure::{SecureError, SliceSink, Span};
     crate::def_items! {
         #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_origin_fast(ps: &[u8], off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
