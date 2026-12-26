@@ -373,23 +373,28 @@ pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<Secur
 #[inline(always)]
 const fn swar_lower_name8(w: u64) -> bool {
     (w & 0x8080_8080_8080_8080) == 0
-        && (((w.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !w.wrapping_add(0x0505_0505_0505_0505)) | !(w ^ 0x2d2d_2d2d_2d2d_2d2d).wrapping_add(0x7f7f_7f7f_7f7f_7f7f)) & 0x8080_8080_8080_8080) == 0x8080_8080_8080_8080
+        && (((w.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !w.wrapping_add(0x0505_0505_0505_0505))
+            | (w.wrapping_add(0x5050_5050_5050_5050) & !w.wrapping_add(0x4646_4646_4646_4646))
+            | !(w ^ 0x2d2d_2d2d_2d2d_2d2d).wrapping_add(0x7f7f_7f7f_7f7f_7f7f))
+            & 0x8080_8080_8080_8080)
+            == 0x8080_8080_8080_8080
 }
 #[inline(always)]
 const fn swar_lower_name4(w: u32) -> bool {
-    (w & 0x8080_8080) == 0 && (((w.wrapping_add(0x1f1f_1f1f) & !w.wrapping_add(0x0505_0505)) | !(w ^ 0x2d2d_2d2d).wrapping_add(0x7f7f_7f7f)) & 0x8080_8080) == 0x8080_8080
+    (w & 0x8080_8080) == 0
+        && (((w.wrapping_add(0x1f1f_1f1f) & !w.wrapping_add(0x0505_0505)) | (w.wrapping_add(0x5050_5050) & !w.wrapping_add(0x4646_4646)) | !(w ^ 0x2d2d_2d2d).wrapping_add(0x7f7f_7f7f)) & 0x8080_8080) == 0x8080_8080
 }
 #[inline(always)]
 fn bad_lower_name16(c: &[u8; 16]) -> bool {
     let mut acc = 0u8;
     for &b in c {
-        acc |= b.wrapping_sub(b'a').saturating_sub(25).min(b ^ b'-');
+        acc |= b.wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-');
     }
     acc != 0
 }
 #[inline(always)]
 const fn is_lower_alpha_dash(b: u8) -> bool {
-    b.wrapping_sub(b'a') <= 25 || b == b'-'
+    b.wrapping_sub(b'a') <= 25 || b.wrapping_sub(b'0') <= 9 || b == b'-'
 }
 #[inline(always)]
 fn lower_name_fast_ok(name: &[u8]) -> bool {
@@ -437,12 +442,13 @@ pub fn is_valid_strict_pchar(value: &[u8]) -> bool {
 #[cold]
 #[inline(never)]
 fn validate_name_slow(name: &[u8], strict_no_underscores: Option<bool>) -> Result<(), BinaryHttpError> {
-    let acc = name.iter().fold(0u16, |a, &b| a | (CHAR_FLAGS[b as usize] & (CF_CC_NOT_LOWER_TCHAR | CF_CC_UNDERSCORE)));
-    if acc == 0 {
-        return Ok(());
+    let mut has_us = false;
+    for &b in name {
+        let f = CHAR_FLAGS[b as usize];
+        bail_if!((f & CF_CC_NOT_LOWER_TCHAR) != 0, BinaryHttpError::InvalidHeaderName);
+        has_us |= (f & CF_CC_UNDERSCORE) != 0;
     }
-    bail_if!((acc & CF_CC_NOT_LOWER_TCHAR) != 0, BinaryHttpError::InvalidHeaderName);
-    if let Some(strict) = strict_no_underscores {
+    if has_us && let Some(strict) = strict_no_underscores {
         reject_if_forbidden_underscore(name, strict).map_err(BinaryHttpError::HeaderSecurity)?;
     }
     Ok(())

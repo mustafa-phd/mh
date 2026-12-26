@@ -122,7 +122,6 @@ pub fn get_all<'a, 'n>(buf: &'a [u8], head: &LazyHead, name: &'n [u8]) -> LazyHe
 pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex {
     crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize)
 }
-#[cold]
 #[inline(never)]
 fn index_headers_swar<'h>(sl: &[u8], hs: usize, out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> {
     let (mut idx, mut slot) = (HeaderIndex::empty(), 0usize);
@@ -144,16 +143,7 @@ pub fn index_headers<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header]) -> 
     if hs == he {
         return Ok((HeaderIndex::empty(), &[]));
     }
-    let term = if he + 1 < buf.len() && buf[he] == b'\r' && buf[he + 1] == b'\n' {
-        2
-    } else if he < buf.len() && buf[he] == b'\n' {
-        1
-    } else {
-        0
-    };
-    if term != 0
-        && let Some(res) = crate::simd::index_headers_simd(buf, hs, he + term, out)
-    {
+    if let Some(res) = crate::simd::index_headers_simd(buf, hs, he, out) {
         let (idx, cnt) = res?;
         return Ok((idx, &out[..cnt]));
     }

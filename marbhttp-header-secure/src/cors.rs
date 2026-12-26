@@ -666,6 +666,71 @@ crate::doc_err_enum! { /// Reason a CORS actual or preflight request was rejecte
         HeaderNotAllowed => "One or more requested headers are not permitted by the policy.", "requested header not allowed by CORS policy";
     }
 }
+#[inline(always)]
+const fn hash_ci_const(s: &[u8]) -> u64 {
+    let (mut h, mut i) = (0x517c_c1b7_2722_0a95u64 ^ (s.len() as u64), 0usize);
+    while i < s.len() {
+        h = (h ^ ((s[i] | 0x20) as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        i += 1;
+    }
+    h ^ (h >> 32)
+}
+#[inline(always)]
+const fn bloom_bits_ci(s: &[u8]) -> u64 {
+    let h = hash_ci_const(s);
+    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
+}
+#[cold]
+#[inline(never)]
+fn check_custom_headers_indexed(parsed_hdrs: &CorsRequestHeaders<'_>, allowed_headers: &[&[u8]], bloom: u64) -> Result<(), CorsRejectReason> {
+    const TAB: usize = 64;
+    const MASK: usize = TAB - 1;
+    let mut tab = [0u16; TAB];
+    let mut overflow = false;
+    for (i, &a) in allowed_headers.iter().enumerate() {
+        if classify_known_header(a).is_some() {
+            continue;
+        }
+        if i >= u16::MAX as usize {
+            overflow = true;
+            break;
+        }
+        let mut slot = (hash_ci_const(a) as usize) & MASK;
+        let mut probed = 0usize;
+        while tab[slot] != 0 && probed < TAB {
+            slot = (slot + 1) & MASK;
+            probed += 1;
+        }
+        if probed == TAB {
+            overflow = true;
+            break;
+        }
+        tab[slot] = (i + 1) as u16;
+    }
+    for h in parsed_hdrs.iter() {
+        if classify_known_header(h).is_some() {
+            continue;
+        }
+        ensure!((bloom & bloom_bits_ci(h)) == bloom_bits_ci(h), CorsRejectReason::HeaderNotAllowed);
+        if !overflow {
+            let mut slot = (hash_ci_const(h) as usize) & MASK;
+            let mut found = false;
+            let mut probed = 0usize;
+            while tab[slot] != 0 && probed < TAB {
+                if h.eq_ignore_ascii_case(allowed_headers[(tab[slot] - 1) as usize]) {
+                    found = true;
+                    break;
+                }
+                slot = (slot + 1) & MASK;
+                probed += 1;
+            }
+            ensure!(found, CorsRejectReason::HeaderNotAllowed);
+        } else {
+            ensure!(allowed_headers.iter().any(|a| h.eq_ignore_ascii_case(a)), CorsRejectReason::HeaderNotAllowed);
+        }
+    }
+    Ok(())
+}
 #[doc = "Response header directives produced by [`CorsPolicy::evaluate_actual`] or [`CorsPolicy::evaluate_preflight`]."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CorsDecision<'a> {
@@ -679,6 +744,84 @@ pub struct CorsDecision<'a> {
     pub allow_methods: CorsMethodMask,
     #[doc = "Optional `Access-Control-Max-Age` in seconds (populated for preflight decisions)."]
     pub max_age: Option<u64>,
+    #[doc = "Explicitly allowed request headers for `Access-Control-Allow-Headers` (populated for preflight decisions)."]
+    pub allow_headers: &'a [&'a [u8]],
+    #[doc = "Whether to emit `Access-Control-Allow-Headers: *` (populated for preflight decisions)."]
+    pub allow_any_header: bool,
+    #[doc = "Response headers to emit in `Access-Control-Expose-Headers` (populated for actual response decisions)."]
+    pub expose_headers: &'a [&'a [u8]],
+    #[doc = "Whether `Vary` must include `Access-Control-Request-Method` (populated for preflight decisions)."]
+    pub vary_request_method: bool,
+    #[doc = "Whether `Vary` must include `Access-Control-Request-Headers` (populated for preflight decisions)."]
+    pub vary_request_headers: bool,
+}
+impl CorsDecision<'_> {
+    #[doc = "Writes all CORS response headers (`Access-Control-*` and `Vary`) represented by this decision into `headers`."]
+    #[cfg(feature = "alloc")]
+    pub fn apply_to_headers(&self, headers: &mut crate::HeaderMap) -> Result<(), crate::SecureError> {
+        let mut buf = alloc::vec::Vec::new();
+        self.allow_origin.encode(&mut buf).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
+        headers.insert(KnownHeader::AccessControlAllowOrigin, &buf)?;
+        if self.allow_credentials {
+            headers.insert(KnownHeader::AccessControlAllowCredentials, b"true")?;
+        }
+        if !self.allow_methods.is_empty() {
+            buf.clear();
+            let mut first = true;
+            for (bit, name) in [
+                (CorsMethod::Get.bit(), b"GET".as_slice()),
+                (CorsMethod::Head.bit(), b"HEAD"),
+                (CorsMethod::Post.bit(), b"POST"),
+                (CorsMethod::Put.bit(), b"PUT"),
+                (CorsMethod::Delete.bit(), b"DELETE"),
+                (CorsMethod::Connect.bit(), b"CONNECT"),
+                (CorsMethod::Options.bit(), b"OPTIONS"),
+                (CorsMethod::Trace.bit(), b"TRACE"),
+                (CorsMethod::Patch.bit(), b"PATCH"),
+            ] {
+                if (self.allow_methods.bits() & bit) != 0 {
+                    if !first {
+                        buf.extend_from_slice(b", ");
+                    }
+                    first = false;
+                    buf.extend_from_slice(name);
+                }
+            }
+            headers.insert(KnownHeader::AccessControlAllowMethods, &buf)?;
+        }
+        if self.allow_any_header {
+            headers.insert(KnownHeader::AccessControlAllowHeaders, b"*")?;
+        } else if !self.allow_headers.is_empty() {
+            buf.clear();
+            encode_header_names(self.allow_headers, &mut buf).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
+            headers.insert(KnownHeader::AccessControlAllowHeaders, &buf)?;
+        }
+        if !self.expose_headers.is_empty() {
+            buf.clear();
+            encode_header_names(self.expose_headers, &mut buf).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
+            headers.insert(KnownHeader::AccessControlExposeHeaders, &buf)?;
+        }
+        if let Some(age) = self.max_age {
+            buf.clear();
+            encode_max_age(age, &mut buf).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
+            headers.insert(KnownHeader::AccessControlMaxAge, &buf)?;
+        }
+        if self.vary_origin || self.vary_request_method || self.vary_request_headers {
+            buf.clear();
+            let mut first = true;
+            for (flag, name) in [(self.vary_origin, b"Origin".as_slice()), (self.vary_request_method, b"Access-Control-Request-Method"), (self.vary_request_headers, b"Access-Control-Request-Headers")] {
+                if flag {
+                    if !first {
+                        buf.extend_from_slice(b", ");
+                    }
+                    first = false;
+                    buf.extend_from_slice(name);
+                }
+            }
+            headers.append(KnownHeader::Vary, &buf)?;
+        }
+        Ok(())
+    }
 }
 #[doc = "Zero-allocation Fetch-compliant CORS policy evaluator for actual and preflight requests."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -686,7 +829,9 @@ pub struct CorsPolicy<'a> {
     allowed_origins: CorsAllowedOrigins<'a>,
     allowed_methods: CorsMethodMask,
     allowed_headers: &'a [&'a [u8]],
+    expose_headers: &'a [&'a [u8]],
     allowed_known: KnownHeaderMask,
+    allowed_custom_bloom: u64,
     allowed_has_custom: bool,
     allow_any_header: bool,
     allow_credentials: bool,
@@ -700,7 +845,9 @@ impl<'a> CorsPolicy<'a> {
             allowed_origins,
             allowed_methods: CorsMethodMask(CorsMethod::Get.bit() | CorsMethod::Head.bit() | CorsMethod::Post.bit()),
             allowed_headers: &[],
+            expose_headers: &[],
             allowed_known: KnownHeaderMask::EMPTY,
+            allowed_custom_bloom: 0,
             allowed_has_custom: false,
             allow_any_header: false,
             allow_credentials: false,
@@ -717,18 +864,29 @@ impl<'a> CorsPolicy<'a> {
     #[inline]
     pub const fn with_headers(mut self, headers: &'a [&'a [u8]]) -> Self {
         let mut known_bits = 0u128;
+        let mut custom_bloom = 0u64;
         let mut has_custom = false;
         let mut i = 0usize;
         while i < headers.len() {
             match crate::known_header::classify_known_header_const(headers[i]) {
                 Some(kh) => known_bits |= 1u128 << kh.index(),
-                None => has_custom = true,
+                None => {
+                    has_custom = true;
+                    custom_bloom |= bloom_bits_ci(headers[i]);
+                }
             }
             i += 1;
         }
         self.allowed_headers = headers;
         self.allowed_known = KnownHeaderMask(known_bits);
+        self.allowed_custom_bloom = custom_bloom;
         self.allowed_has_custom = has_custom;
+        self
+    }
+    #[doc = "Sets the list of response header names to expose via `Access-Control-Expose-Headers`."]
+    #[inline]
+    pub const fn with_expose_headers(mut self, headers: &'a [&'a [u8]]) -> Self {
+        self.expose_headers = headers;
         self
     }
     #[doc = "Permits any valid requested header (ignored when credentials are enabled unless explicit headers are listed)."]
@@ -771,19 +929,37 @@ impl<'a> CorsPolicy<'a> {
     }
     #[doc = "Evaluates an actual (non-preflight) CORS request given its `Origin` header value."]
     #[inline]
-    pub fn evaluate_actual<'b>(&self, origin: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason> {
+    pub fn evaluate_actual<'b>(&self, origin: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason>
+    where
+        'a: 'b,
+    {
         let (allow_origin, vary_origin) = self.resolve_origin(origin)?;
-        Ok(CorsDecision { allow_origin, allow_credentials: self.allow_credentials, vary_origin, allow_methods: CorsMethodMask::EMPTY, max_age: None })
+        Ok(CorsDecision {
+            allow_origin,
+            allow_credentials: self.allow_credentials,
+            vary_origin,
+            allow_methods: CorsMethodMask::EMPTY,
+            max_age: None,
+            allow_headers: &[],
+            allow_any_header: false,
+            expose_headers: self.expose_headers,
+            vary_request_method: false,
+            vary_request_headers: false,
+        })
     }
     #[doc = "Evaluates a CORS `OPTIONS` preflight request given its `Origin`, `Access-Control-Request-Method`, and optional `Access-Control-Request-Headers`."]
     #[inline]
-    pub fn evaluate_preflight<'b>(&self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason> {
+    pub fn evaluate_preflight<'b>(&self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason>
+    where
+        'a: 'b,
+    {
         let (allow_origin, vary_origin) = self.resolve_origin(origin)?;
         let method = CorsMethod::parse(req_method.ok_or(CorsRejectReason::MissingRequestMethod)?).map_err(|_| CorsRejectReason::InvalidRequestMethod)?;
         ensure!(self.allowed_methods.contains(method), CorsRejectReason::MethodNotAllowed);
+        let emit_any_header = self.allow_any_header && !self.allow_credentials;
         if let Some(raw_hdrs) = req_headers {
             let parsed_hdrs = CorsRequestHeaders::parse(raw_hdrs).map_err(|_| CorsRejectReason::InvalidRequestHeaders)?;
-            if self.allow_any_header && !self.allow_credentials {
+            if emit_any_header {
                 if parsed_hdrs.contains_known(KnownHeader::Authorization) && !self.allowed_known.contains(KnownHeader::Authorization) {
                     return Err(CorsRejectReason::HeaderNotAllowed);
                 }
@@ -791,14 +967,30 @@ impl<'a> CorsPolicy<'a> {
                 ensure!((parsed_hdrs.known_mask().bits() & !self.allowed_known.bits()) == 0, CorsRejectReason::HeaderNotAllowed);
                 if parsed_hdrs.has_custom() {
                     ensure!(self.allowed_has_custom, CorsRejectReason::HeaderNotAllowed);
-                    for h in parsed_hdrs.iter() {
-                        if classify_known_header(h).is_none() {
-                            ensure!(self.allowed_headers.iter().any(|a| h.eq_ignore_ascii_case(a)), CorsRejectReason::HeaderNotAllowed);
+                    if self.allowed_headers.len() > 8 {
+                        check_custom_headers_indexed(&parsed_hdrs, self.allowed_headers, self.allowed_custom_bloom)?;
+                    } else {
+                        for h in parsed_hdrs.iter() {
+                            if classify_known_header(h).is_none() {
+                                ensure!((self.allowed_custom_bloom & bloom_bits_ci(h)) == bloom_bits_ci(h), CorsRejectReason::HeaderNotAllowed);
+                                ensure!(self.allowed_headers.iter().any(|a| h.eq_ignore_ascii_case(a)), CorsRejectReason::HeaderNotAllowed);
+                            }
                         }
                     }
                 }
             }
         }
-        Ok(CorsDecision { allow_origin, allow_credentials: self.allow_credentials, vary_origin, allow_methods: self.allowed_methods, max_age: self.max_age })
+        Ok(CorsDecision {
+            allow_origin,
+            allow_credentials: self.allow_credentials,
+            vary_origin,
+            allow_methods: self.allowed_methods,
+            max_age: self.max_age,
+            allow_headers: if emit_any_header { &[] } else { self.allowed_headers },
+            allow_any_header: emit_any_header,
+            expose_headers: &[],
+            vary_request_method: true,
+            vary_request_headers: true,
+        })
     }
 }

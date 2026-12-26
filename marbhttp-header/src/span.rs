@@ -323,6 +323,7 @@ macro_rules! define_span_config { ($($fdoc:literal, $f:ident / $s:ident),*; $edo
                 #[doc = "Builder setter for `allow_relaxed_header_values`."] #[inline(always)] pub const fn $es(mut self, v: bool) -> Self { self.$e = v; self }
                 #[inline(always)] const fn has_resp_hdr_flags(&self) -> bool { self.allow_spaces_after_header_name_in_responses || self.allow_obsolete_multiline_headers_in_responses || self.ignore_invalid_headers_in_responses }
                 #[inline(always)] const fn has_header_body_leniency(&self, r: bool) -> bool { self.allow_relaxed_header_values || if r { self.has_resp_hdr_flags() } else { self.ignore_invalid_headers_in_requests } }
+                #[inline(always)] pub(crate) const fn has_leniency(&self, r: bool) -> bool { self.allow_space_before_first_header_name || self.has_header_body_leniency(r) || if r { self.allow_multiple_spaces_in_response_status_delimiters } else { self.allow_multiple_spaces_in_request_line_delimiters } }
                 #[inline(always)] const fn ignores_invalid_headers(&self, r: bool) -> bool { if r { self.ignore_invalid_headers_in_responses } else { self.ignore_invalid_headers_in_requests } }
                 #[inline(always)] const fn from_secure_response(c: &SecureConfig) -> Self { Self::new().with_allow_spaces_after_header_name_in_responses(c.allow_spaces_after_header_name_in_responses).with_allow_multiple_spaces_in_response_status_delimiters(c.allow_multiple_spaces_in_response_status_delimiters).with_allow_relaxed_header_values(c.allow_relaxed_header_values) }
             } impl From<&crate::ParserConfig> for SpanConfig { #[inline] fn from(c: &crate::ParserConfig) -> Self { Self { $($f: c.$f,)* $e: false } } } }; }
@@ -683,7 +684,7 @@ fn parse_msg_cfg<H: Copy + Default>(
 }
 macro_rules! try_fast_cfg {
     ($b:expr, $c:expr, $cfg:expr, $is_resp:expr, $on_err:expr, |$cap:ident| $call:expr, |$ok:ident| $post:expr) => {
-        if $c.is_none() {
+        if $c.is_none() && !$cfg.has_leniency($is_resp) {
             let $cap = capped_head($b);
             match $call {
                 Ok($ok) => {
@@ -1595,8 +1596,9 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident) => {
                     match $swh(b, h, hs, g) { Ok($St::Complete(out)) => return Ok($St::Complete(out)), Ok($St::Partial) => {} Err(e) => { $rh(h); *c = ParseCursor::default(); return Err(e); } } } let res = (|| {
                     let (pre, mh) = if c.offset == 0 { let (p, m, _, _) = prepare_secure_prefix(b, g)?; (p, m) } else { let m = g.max_head.min(crate::simd::MAX_TOTAL); (&b[..if b.len() > m { (m + 1).min(crate::simd::MAX_TOTAL) } else { b.len() }], m) }; $( if g.has_response_leniency() { return $len(b, pre, h, slice_as_uninit_mut(hs), Some(c), g, mh); } )?
                     match run_capped_resume(pre, h, c, $rh, |x, o, k| $scr::<true>(x, o, hs, k)) { Ok((n, flags, sec_mask)) => { let (crlf, init) = ((flags & CUR_NON_CRLF) == 0, &hs[..h.count]);
-                            let (us_idx, sec_ok, km) = (if (flags & CUR_US) == 0 { init.len() } else { 0 }, (flags & (CUR_US | CUR_LONG_NAME)) == 0 && init.len() <= 64, if (flags & CUR_KNOWN_METHOD) != 0 { HeadMeta::METHOD_GET } else { HeadMeta::METHOD_UNKNOWN });
-                            let packed = crate::simd::pack_fused(n, us_idx, (flags & CUR_PATH_OK) != 0, HeadMeta::new(km, crlf, 0)) | if sec_ok { crate::simd::FUSED_SEC_MASK_BIT } else { 0 }; $sraw_slow(b, pre, h, init, (packed, sec_mask), mh, g) }
+                            let (us_idx, sec_ok, km) = (if (flags & CUR_US) == 0 { init.len() } else { 0 }, (flags & (CUR_US | CUR_LONG_NAME)) == 0 && init.len() <= 64, if (flags & (CUR_KNOWN_METHOD | CUR_PATH_OK)) == (CUR_KNOWN_METHOD | CUR_PATH_OK) { HeadMeta::METHOD_GET } else { HeadMeta::METHOD_UNKNOWN });
+                            let packed = crate::simd::pack_fused(n, us_idx, (flags & CUR_PATH_OK) != 0, HeadMeta::new(km, crlf, 0)) | if sec_ok { crate::simd::FUSED_SEC_MASK_BIT } else { 0 };
+                            define_msg_pipeline!(@secure_req_fast $($len)?, b, pre, h, init, packed, sec_mask, mh, g); $sraw_slow(b, pre, h, init, (packed, sec_mask), mh, g) }
                         Err(e) => map_secure_err(e, b.len(), mh, $St::Partial), } })(); if res.is_err() { $rh(h); *c = ParseCursor::default(); } res }
             #[doc = "Incrementally parses and security-validates an HTTP/1.x message head into `h` and `hs` without rescanning completed lines."] pub fn $srwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> { $srwh_in(b, h, hs, c, g) }
             #[doc = "Incrementally parses and security-validates an HTTP/1.x message head into inline storage `o` without rescanning completed lines."] pub fn $sres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> { let mut h = o.head(); let r = $srwh_in(b, &mut h, &mut o.headers, c, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }

@@ -13,7 +13,7 @@
 //! assert_eq!((mt.ty, mt.subtype, mt.boundary(), mt.charset()), (b"multipart".as_slice(), b"form-data".as_slice(), Some(b"----abc;123".as_slice()), Some(b"utf-8".as_slice())));
 //! ```
 
-use crate::{def_err_enum, display_token_list, ensure, format_token_list_into, skip_ows, skip_ows_sep, validate_token_list, TokenListIter};
+use crate::{def_err_enum, ensure, format_token_list_into, skip_ows, skip_ows_sep, validate_token_list, TokenListIter};
 use core::{fmt, mem::MaybeUninit};
 use marbhttp_header_secure::{
     _swar::{eq_ascii_4, eq_ascii_8, find_byte_from_swar, find_byte_swar},
@@ -345,6 +345,17 @@ impl<'a> MediaType<'a> {
     #[doc = "Encodes this `MediaType` (including parameters) into `out` without allocation."]
     #[inline]
     pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        if self.params.is_empty() {
+            let total = self.ty.len() + 1 + self.subtype.len();
+            if !out.claim_is_zero_fill()
+                && let Some(dst) = out.try_claim_slice(total)
+            {
+                dst[..self.ty.len()].copy_from_slice(self.ty);
+                dst[self.ty.len()] = b'/';
+                dst[self.ty.len() + 1..].copy_from_slice(self.subtype);
+                return Ok(total);
+            }
+        }
         let s = out.len();
         if self.write_to(|x| out.try_extend_from_slice(x)).is_err() {
             out.truncate(s);
@@ -361,7 +372,26 @@ impl<'a> MediaType<'a> {
 crate::impl_typed_header!(MediaType<'a>, MediaError, ContentType);
 impl fmt::Display for MediaType<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write_to(|s| f.write_str(core::str::from_utf8(s).map_err(|_| fmt::Error)?))
+        f.write_str(core::str::from_utf8(self.ty).map_err(|_| fmt::Error)?)?;
+        f.write_str("/")?;
+        f.write_str(core::str::from_utf8(self.subtype).map_err(|_| fmt::Error)?)?;
+        if self.params.is_empty() {
+            return Ok(());
+        }
+        for (k, v) in self.params() {
+            f.write_str("; ")?;
+            f.write_str(core::str::from_utf8(k).map_err(|_| fmt::Error)?)?;
+            f.write_str("=")?;
+            let vs = core::str::from_utf8(v).map_err(|_| fmt::Error)?;
+            if !v.is_empty() && crate::simd::scan_token_end(v, 0) == v.len() {
+                f.write_str(vs)?;
+            } else {
+                f.write_str("\"")?;
+                f.write_str(vs)?;
+                f.write_str("\"")?;
+            }
+        }
+        Ok(())
     }
 }
 #[inline(always)]
@@ -823,29 +853,13 @@ def_offered_set!(
     valid_offered_lang,
     CandBuckets::build_lang
 );
-#[inline]
-fn negotiate_core<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(
+#[cold]
+#[inline(never)]
+fn negotiate_core_chunked<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(
     offered: &[&'b [u8]], mut ranges_iter: I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut build_idx: impl FnMut(&[P]) -> CandBuckets, mut score_range: impl FnMut(&R, &[P], &CandBuckets, &mut [(u32, u16)]),
 ) -> Option<&'b [u8]> {
-    if offered.is_empty() {
-        return None;
-    }
     let (mut parsed, mut orig, mut scores, mut best, mut bsc) =
         ([const { MaybeUninit::<P>::uninit() }; 32], [const { MaybeUninit::<u8>::uninit() }; 32], [const { MaybeUninit::<(u32, u16)>::uninit() }; 32], None, (0u16, 0u32));
-    if offered.len() <= 32 {
-        let n = parse_chunk(offered, &mut parse, &mut parsed, &mut orig, &mut scores);
-        if n == 0 {
-            return None;
-        }
-        // SAFETY: `parse_chunk` initialized the first `n <= 32` elements of `parsed`, `orig`, and `scores`.
-        let (ps, os, ss) = unsafe { (crate::simd::assume_init_slice(&parsed, n), crate::simd::assume_init_slice(&orig, n), crate::simd::assume_init_slice_mut(&mut scores, n)) };
-        let idx = build_idx(ps);
-        for item in ranges_iter {
-            score_range(&item, ps, &idx, ss);
-        }
-        pick_best(offered, os, ss, &mut best, &mut bsc);
-        return best;
-    }
     let (mut cached, mut cached_len) = ([const { MaybeUninit::<R>::uninit() }; 64], 0usize);
     while cached_len < cached.len() {
         if let Some(r) = ranges_iter.next() {
@@ -876,6 +890,31 @@ fn negotiate_core<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(
         }
         pick_best(chunk, os, ss, &mut best, &mut bsc);
     }
+    best
+}
+#[inline]
+fn negotiate_core<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(
+    offered: &[&'b [u8]], ranges_iter: I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut build_idx: impl FnMut(&[P]) -> CandBuckets, mut score_range: impl FnMut(&R, &[P], &CandBuckets, &mut [(u32, u16)]),
+) -> Option<&'b [u8]> {
+    if offered.is_empty() {
+        return None;
+    }
+    if offered.len() > 32 {
+        return negotiate_core_chunked(offered, ranges_iter, parse, build_idx, score_range);
+    }
+    let (mut parsed, mut orig, mut scores, mut best, mut bsc) =
+        ([const { MaybeUninit::<P>::uninit() }; 32], [const { MaybeUninit::<u8>::uninit() }; 32], [const { MaybeUninit::<(u32, u16)>::uninit() }; 32], None, (0u16, 0u32));
+    let n = parse_chunk(offered, &mut parse, &mut parsed, &mut orig, &mut scores);
+    if n == 0 {
+        return None;
+    }
+    // SAFETY: `parse_chunk` initialized the first `n <= 32` elements of `parsed`, `orig`, and `scores`.
+    let (ps, os, ss) = unsafe { (crate::simd::assume_init_slice(&parsed, n), crate::simd::assume_init_slice(&orig, n), crate::simd::assume_init_slice_mut(&mut scores, n)) };
+    let idx = build_idx(ps);
+    for item in ranges_iter {
+        score_range(&item, ps, &idx, ss);
+    }
+    pick_best(offered, os, ss, &mut best, &mut bsc);
     best
 }
 #[inline(always)]
@@ -971,23 +1010,23 @@ fn score_lang_range(lr: &LanguageRange<'_>, cands: &[&[u8]], buckets: &CandBucke
 }
 #[derive(Copy, Clone, Debug)]
 struct MediaRangeSpan {
-    ty_off: u32,
-    ty_len: u16,
-    sub_len: u16,
-    params_off: u32,
+    ty_off: u16,
+    params_off: u16,
     params_len: u16,
     q: u16,
     specificity: u16,
+    ty_len: u8,
+    sub_len: u8,
 }
 impl MediaRangeSpan {
-    const EMPTY: Self = Self { ty_off: 0, ty_len: 0, sub_len: 0, params_off: 0, params_len: 0, q: 0, specificity: 0 };
+    const EMPTY: Self = Self { ty_off: 0, params_off: 0, params_len: 0, q: 0, specificity: 0, ty_len: 0, sub_len: 0 };
     #[inline(always)]
     fn from_range(base: usize, r: &MediaRange<'_>) -> Option<Self> {
         Some(Self {
-            ty_off: u32::try_from(r.ty.as_ptr() as usize - base).ok()?,
-            ty_len: u16::try_from(r.ty.len()).ok()?,
-            sub_len: u16::try_from(r.subtype.len()).ok()?,
-            params_off: if r.params.is_empty() { 0 } else { u32::try_from(r.params.as_ptr() as usize - base).ok()? },
+            ty_off: u16::try_from(r.ty.as_ptr() as usize - base).ok()?,
+            ty_len: u8::try_from(r.ty.len()).ok()?,
+            sub_len: u8::try_from(r.subtype.len()).ok()?,
+            params_off: if r.params.is_empty() { 0 } else { u16::try_from(r.params.as_ptr() as usize - base).ok()? },
             params_len: u16::try_from(r.params.len()).ok()?,
             q: r.q,
             specificity: r.specificity,
@@ -1002,15 +1041,15 @@ impl MediaRangeSpan {
 }
 #[derive(Copy, Clone, Debug)]
 struct LangRangeSpan {
-    tag_off: u32,
-    tag_len: u16,
+    tag_off: u16,
     q: u16,
+    tag_len: u8,
 }
 impl LangRangeSpan {
-    const EMPTY: Self = Self { tag_off: 0, tag_len: 0, q: 0 };
+    const EMPTY: Self = Self { tag_off: 0, q: 0, tag_len: 0 };
     #[inline(always)]
     fn from_range(base: usize, r: &LanguageRange<'_>) -> Option<Self> {
-        Some(Self { tag_off: u32::try_from(r.tag.as_ptr() as usize - base).ok()?, tag_len: u16::try_from(r.tag.len()).ok()?, q: r.q })
+        Some(Self { tag_off: u16::try_from(r.tag.as_ptr() as usize - base).ok()?, tag_len: u8::try_from(r.tag.len()).ok()?, q: r.q })
     }
     #[inline(always)]
     fn resolve<'a>(&self, raw: &'a [u8]) -> LanguageRange<'a> {
@@ -1163,7 +1202,7 @@ def_negotiated_header!(
     AcceptIter,
     MediaRange,
     MediaRangeSpan,
-    11,
+    8,
     OfferedMedia,
     Accept,
     parse_accept,
@@ -1254,7 +1293,7 @@ def_negotiated_header!(
     AcceptLanguageIter,
     LanguageRange,
     LangRangeSpan,
-    12,
+    8,
     OfferedLanguages,
     AcceptLanguage,
     parse_accept_language,
@@ -1302,18 +1341,18 @@ impl<'a> ContentEncoding<'a> {
     #[doc = "Encodes this `Content-Encoding` header value into `out` without allocation."]
     #[inline]
     pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-        crate::encode_token_list(TokenListIter::new(self.raw), out)
+        crate::encode_raw_token_list(self.raw, out)
     }
     #[doc = "Formats this `Content-Encoding` header value into `dst` without allocation, returning `None` if `dst` is too small."]
     #[inline]
     pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        self.encode(&mut crate::SliceSink::new(dst)).ok()
+        crate::format_raw_token_list_uninit(self.raw, crate::simd::slice_as_uninit_mut(dst))
     }
 }
 crate::impl_typed_header!(ContentEncoding<'a>, MediaError, ContentEncoding);
 impl fmt::Display for ContentEncoding<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        display_token_list(TokenListIter::new(self.raw), f)
+        crate::display_raw_token_list(self.raw, f)
     }
 }
 #[doc = "Parses an RFC 9110 §8.4 `Content-Encoding` header value (non-empty comma-separated `token` list)."]
