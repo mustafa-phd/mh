@@ -21,7 +21,9 @@ items! {
             _ => Err("unknown_mode"),
         }
     }
-    fn run_server(addr: &str, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> { let l = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?; eprintln!("[proto_harness] {tag} listening on {}", l.local_addr().map_err(|e| e.to_string())?); for inc in l.incoming() { handle(inc.map_err(|e| format!("accept error: {e}"))?); } Ok(()) }
+    const H2_GET_BODY: &[u8] = b"ok-marbhttp-h2";
+    fn serve_listener(l: TcpListener, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> { eprintln!("[proto_harness] {tag} listening on {}", l.local_addr().map_err(|e| e.to_string())?); for inc in l.incoming() { let stream = inc.map_err(|e| format!("accept error: {e}"))?; std::thread::spawn(move || handle(stream)); } Ok(()) }
+    fn run_server(addr: &str, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> { serve_listener(TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?, tag, handle) }
     fn emit_qlog_trace(path: &Path) -> Result<usize, String> {
         if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p).map_err(|e| format!("create_dir_all: {e}"))?; }
         let (mut vb, mut blk, mut dec, mut sc) = ([0u8; 8], Vec::new(), QpackDecoder::new(0, 0), QpackScratch::new());
@@ -80,7 +82,7 @@ items! {
             ProtoCmd::SelfTest => run_res(run_self_test().map_err(|e| format!("FAIL: {e}"))),
             ProtoCmd::Stdin(m) => { let mut b = Vec::new(); if std::io::stdin().read_to_end(&mut b).is_err() { return ExitCode::FAILURE; } run_stdin_bytes(&m, &b) }
             ProtoCmd::TcpServer(a) => run_res(run_server(&a, "h1", serve_h1_conn)),
-            ProtoCmd::H2TcpServer(a) => run_res(run_server(&a, "h2c", |s| serve_h2_conn(s, b"ok", b"proto"))),
+            ProtoCmd::H2TcpServer(a) => run_res(run_server(&a, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto"))),
             ProtoCmd::EmitQlog(p) => run_res(emit_qlog_trace(&p).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {}", p.display()))),
             ProtoCmd::DumpGrammarSeeds(d) => run_res(dump_grammar_seeds(&d).map(|n| println!("proto_harness: wrote {n} grammar seed files to {}", d.display()))),
         }
@@ -100,6 +102,63 @@ mod tests {
         }
         #[test] fn proto_harness_stdin_mode_returns_nonzero_on_invalid_input() {
             for &(m, b, e) in &[("h1", &b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], ExitCode::SUCCESS), ("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", ExitCode::FAILURE), ("uri", b"http://evil.com\\@good.com/", ExitCode::FAILURE), ("range", b"items=0-1", ExitCode::FAILURE), ("chunked", b"ZZ\r\n", ExitCode::FAILURE), ("bogus", b"", ExitCode::from(2))] { assert_eq!(run_stdin_bytes(m, b), e); }
+        }
+        #[test] fn proto_harness_h2_server_concurrent_and_negative_window() {
+            use bench::loopback::{h2_connect_client, h2c_client_roundtrip, read_h2_frame};
+            use marbhttp_h2::{H2Event, Setting, SettingId};
+            use std::io::Write;
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            std::thread::spawn(move || { let _ = serve_listener(l, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto")); });
+            // Keep an idle H2 connection open so a single-threaded server would block for 2s.
+            let _idle = h2_connect_client(addr).unwrap();
+            let t0 = std::time::Instant::now();
+            assert_eq!(h2c_client_roundtrip(addr, *b"conc1234", b"/health", H2_GET_BODY, b"echo").unwrap(), (true, true, true, true));
+            assert!(t0.elapsed() < std::time::Duration::from_millis(1500), "concurrent H2 connection blocked on idle peer");
+            // Exercise h2spec 6.9.2.2 negative flow-control window with INITIAL_WINDOW_SIZE=3 -> 1.
+            let (mut c, mut cli, mut w, mut rb) = h2_connect_client(addr).unwrap();
+            for _ in 0..2 { read_h2_frame(&mut c, &mut rb).unwrap(); cli.feed_frame(&rb).unwrap(); }
+            w.clear();
+            cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 3 }], &mut w).unwrap();
+            let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"localhost"), (b":path", b"/")], true, &mut w).unwrap();
+            c.write_all(&w).unwrap();
+            let (mut body, mut saw_end) = (Vec::new(), false);
+            while body.len() < 3 {
+                read_h2_frame(&mut c, &mut rb).unwrap();
+                if let (H2Event::Data { stream_id, data, end_stream }, _) = cli.feed_frame(&rb).unwrap() {
+                    assert_eq!(stream_id, sid);
+                    assert!(!end_stream, "body must exceed initial window of 3 bytes for h2spec 6.9.2.2");
+                    body.extend_from_slice(data);
+                }
+            }
+            assert_eq!(body, &H2_GET_BODY[..3]);
+            // Shrink INITIAL_WINDOW_SIZE to 1 (stream window becomes -2), then send WINDOW_UPDATE(2) -> 0 and WINDOW_UPDATE(1) -> 1.
+            w.clear();
+            cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 1 }], &mut w).unwrap();
+            cli.send_window_update(sid, 2, &mut w).unwrap();
+            cli.send_window_update(sid, 1, &mut w).unwrap();
+            c.write_all(&w).unwrap();
+            while body.len() < 4 {
+                read_h2_frame(&mut c, &mut rb).unwrap();
+                if let (H2Event::Data { stream_id, data, end_stream }, _) = cli.feed_frame(&rb).unwrap() {
+                    assert_eq!(stream_id, sid);
+                    assert!(!end_stream);
+                    body.extend_from_slice(data);
+                }
+            }
+            assert_eq!(body, &H2_GET_BODY[..4]);
+            w.clear();
+            cli.send_window_update(sid, 64, &mut w).unwrap();
+            c.write_all(&w).unwrap();
+            while !saw_end {
+                read_h2_frame(&mut c, &mut rb).unwrap();
+                if let (H2Event::Data { stream_id, data, end_stream }, _) = cli.feed_frame(&rb).unwrap() {
+                    assert_eq!(stream_id, sid);
+                    body.extend_from_slice(data);
+                    saw_end = end_stream;
+                }
+            }
+            assert_eq!(body, H2_GET_BODY);
         }
     }
 }

@@ -6,23 +6,26 @@
 //!
 //! # Quickstart: End-to-End 1-RTT HTTP/3 Request + `DATA` Verification
 //! ```
+//! # fn main() -> Result<(), marbhttp_h3::H3Error> {
 //! use marbhttp_h3::*;
 //! let mut conn = H3Connection::new_established(H3Config::new());
 //! let mut ctrl = Vec::new();
-//! UniStreamType::Control.encode(&mut ctrl).unwrap();
-//! encode_h3_settings(&[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 65_536 }], &mut ctrl).unwrap();
-//! let (ty, n0) = conn.open_uni_stream(2, &ctrl).unwrap();
+//! UniStreamType::Control.encode(&mut ctrl)?;
+//! encode_h3_settings(&[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 65_536 }], &mut ctrl)?;
+//! let (ty, n0) = conn.open_uni_stream(2, &ctrl)?;
 //! assert_eq!(ty, UniStreamType::Control);
-//! assert!(matches!(conn.feed_control_frame(&ctrl[n0..]).unwrap().0, H3Event::Settings(_)));
+//! assert!(matches!(conn.feed_control_frame(&ctrl[n0..])?.0, H3Event::Settings(_)));
 //!
 //! let (mut enc, mut fs, mut wire) = (QpackEncoder::new(0, true), Vec::new(), Vec::new());
 //! enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/items"), (b"content-length", b"5")], &mut fs, None);
-//! encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut wire).unwrap();
-//! encode_h3_frame(&H3Frame::Data { payload: b"hello" }, &mut wire).unwrap();
-//! let (H3Event::RequestHeaders { stream_id, head, fin, .. }, n1) = conn.feed_request_frame(0, &wire, true).unwrap() else { unreachable!() };
+//! encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut wire)?;
+//! encode_h3_frame(&H3Frame::Data { payload: b"hello" }, &mut wire)?;
+//! let (H3Event::RequestHeaders { stream_id, head, fin, .. }, n1) = conn.feed_request_frame(0, &wire, true)? else { unreachable!() };
 //! assert_eq!((stream_id, fin, head.content_length, head.method(conn.header_scratch())), (0, false, Some(5), b"POST".as_slice()));
-//! let (H3Event::Data { data, fin, .. }, _) = conn.feed_request_frame(0, &wire[n1..], true).unwrap() else { unreachable!() };
+//! let (H3Event::Data { data, fin, .. }, _) = conn.feed_request_frame(0, &wire[n1..], true)? else { unreachable!() };
 //! assert_eq!((data, fin), (b"hello".as_slice(), true));
+//! # Ok(())
+//! # }
 //! ```
 
 #![no_std]
@@ -71,6 +74,14 @@ pub mod error {
             extra: /// `0x0100..=0x01ff`: TLS alert carried as a QUIC CRYPTO_ERROR.
                 CryptoError(u8), c @ 0x0100..=0x01ff => Self::CryptoError((c & 0xff) as u8), Self::CryptoError(alert) => 0x0100 | (alert as u64), Self::CryptoError(alert) => |f: &mut fmt::Formatter<'_>| write!(f, "CRYPTO_ERROR({alert:#x})");
         }
+        pub_consts! {
+            "First HTTP/3 application error code reserved for WebTransport over HTTP/3 (`0x52e4a40fa8db`)." => WT_ERROR_FIRST: u64 = 0x52e4_a40f_a8db;
+            "Last HTTP/3 application error code reserved for WebTransport over HTTP/3 (`0x52e5ac983162`)." => WT_ERROR_LAST: u64 = 0x52e5_ac98_3162;
+        }
+        #[doc = "Maps a 32-bit WebTransport application error code into its HTTP/3 [`H3ErrorCode`] (skipping RFC 9114 GREASE codepoints `0x1f * N + 0x21`)."]
+        #[inline] pub const fn wt_error_to_h3(code: u32) -> H3ErrorCode { let c = code as u64; H3ErrorCode::Unknown(WT_ERROR_FIRST + c + c / 0x1e) }
+        #[doc = "Maps an HTTP/3 [`H3ErrorCode`] back to a 32-bit WebTransport application error code, returning `None` if out of range or a GREASE codepoint."]
+        #[inline] pub const fn h3_error_to_wt(code: H3ErrorCode) -> Option<u32> { let raw = code.as_u64(); if raw < WT_ERROR_FIRST || raw > WT_ERROR_LAST || (raw - 0x21).is_multiple_of(0x1f) { return None; } let shifted = raw - WT_ERROR_FIRST; Some((shifted - shifted / 0x1f) as u32) }
         doc_enum! { /// RFC 9114 / RFC 9204 error scope indicating whether an [`H3Error`] terminates the connection or only a single stream.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum H3ErrorScope { "Connection-level error: endpoint must close the QUIC connection (`CONNECTION_CLOSE`)." => Connection; "Stream-level error: only the affected stream is reset (`RESET_STREAM` / `STOP_SENDING`)." => Stream; "Local or transient operational error (e.g. `Incomplete` input or caller `BufferTooSmall`)." => Local; } }
     }
@@ -191,7 +202,7 @@ pub mod frame {
         impl H3FrameHeader {
             #[cold] #[inline(never)] fn decode_slow(buf: &[u8]) -> Result<(Self, usize), H3Error> { let (raw, n1) = decode_varint(buf)?; let frame_type = H3FrameType::from_u64(raw)?; let (length, n2) = decode_varint(&buf[n1..])?; Ok((Self { frame_type, length }, n1 + n2)) }
             #[cold] #[inline(never)] fn encode_slow<S: ByteSink + ?Sized>(ty: u64, len: u64, out: &mut S) -> Result<usize, H3Error> { let mut tmp = [0u8; 16]; let n1 = encode_varint(ty, &mut tmp)?; let n2 = encode_varint(len, &mut tmp[n1..])?; out.try_extend_from_slice(&tmp[..n1 + n2])?; Ok(n1 + n2) }
-            #[doc = "Decodes an HTTP/3 frame header from `buf`, returning `(H3FrameHeader, bytes_consumed)`."] #[inline(always)] pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> { if buf.len() >= 5 { let first = buf[0]; if first <= 1 { let raw = u32::from_be_bytes(*buf[1..].first_chunk::<4>().unwrap()); let frame_type = if first == 0 { H3FrameType::Data } else { H3FrameType::Headers }; if raw < 0x8000_0000 { if raw < 0x4000_0000 { return Ok((Self { frame_type, length: (raw >> 24) as u64 }, 2)); } return Ok((Self { frame_type, length: ((raw >> 16) & 0x3fff) as u64 }, 3)); } else if raw < 0xc000_0000 { return Ok((Self { frame_type, length: (raw & 0x3fff_ffff) as u64 }, 5)); } } } else if let &[first, b1, ..] = buf && first <= 1 && b1 < 0x80 { let frame_type = if first == 0 { H3FrameType::Data } else { H3FrameType::Headers }; if b1 < 0x40 { return Ok((Self { frame_type, length: b1 as u64 }, 2)); } let &[_, c0, c1, ..] = buf else { return Err(H3Error::Incomplete); }; return Ok((Self { frame_type, length: (u16::from_be_bytes([c0, c1]) & 0x3fff) as u64 }, 3)); } Self::decode_slow(buf) }
+            #[doc = "Decodes an HTTP/3 frame header from `buf`, returning `(H3FrameHeader, bytes_consumed)`."] #[inline(always)] pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> { if let &[first, b1, b2, b3, b4, ..] = buf { if first <= 1 { let raw = u32::from_be_bytes([b1, b2, b3, b4]); let frame_type = if first == 0 { H3FrameType::Data } else { H3FrameType::Headers }; if raw < 0x8000_0000 { if raw < 0x4000_0000 { return Ok((Self { frame_type, length: (raw >> 24) as u64 }, 2)); } return Ok((Self { frame_type, length: ((raw >> 16) & 0x3fff) as u64 }, 3)); } else if raw < 0xc000_0000 { return Ok((Self { frame_type, length: (raw & 0x3fff_ffff) as u64 }, 5)); } } } else if let &[first, b1, ..] = buf && first <= 1 && b1 < 0x80 { let frame_type = if first == 0 { H3FrameType::Data } else { H3FrameType::Headers }; if b1 < 0x40 { return Ok((Self { frame_type, length: b1 as u64 }, 2)); } let &[_, c0, c1, ..] = buf else { return Err(H3Error::Incomplete); }; return Ok((Self { frame_type, length: (u16::from_be_bytes([c0, c1]) & 0x3fff) as u64 }, 3)); } Self::decode_slow(buf) }
             #[doc = "Encodes this frame header into `out`, returning the number of bytes written."] #[inline(always)] pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, H3Error> {
                 let (ty, len) = (match self.frame_type { H3FrameType::Data => 0u64, H3FrameType::Headers => 1u64, other => other.as_u64() }, self.length);
                 if ty <= MAX_VARINT_1B && len <= MAX_VARINT_4B {
@@ -220,9 +231,9 @@ pub mod frame {
             macro_rules! finish_fast { ($pl:expr, $hl:expr, |$p:ident| $frame:expr) => {{ let total = $hl + $pl; if $pl <= max_payload_len && total <= buf.len() { let $p = &buf[$hl..total]; return Ok(($frame, total)); } return Err(if $pl > max_payload_len { H3Error::FrameTooLarge } else { H3Error::Incomplete }); }}; }
             if buf.len() >= 6 {
                 let b0 = buf[0];
-                if b0 == 0 { let w = u32::from_be_bytes(*buf[1..].first_chunk::<4>().unwrap()); let (pl, hl) = decode_len_u32_branchy!(w, 1usize, parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push)); finish_fast!(pl, hl, |payload| H3Frame::Data { payload }); }
-                if b0 < 64 { if b0.wrapping_sub(2) <= 0x0b { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push); } let w = u32::from_be_bytes(*buf[1..].first_chunk::<4>().unwrap()); let (pl, hl) = decode_len_u32_branchy!(w, 1usize, parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push)); finish_fast!(pl, hl, |payload| if b0 == 1 { H3Frame::Headers { encoded_field_section: payload } } else { H3Frame::Unknown { frame_type: b0 as u64, payload } }); }
-                if b0 < 0x80 { let raw = (u16::from_be_bytes(*buf.first_chunk::<2>().unwrap()) & 0x3fff) as u64; if raw <= 0x0d { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push); } let w = u32::from_be_bytes(*buf[2..].first_chunk::<4>().unwrap()); let (pl, hl) = decode_len_u32_branchy!(w, 2usize, parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push)); finish_fast!(pl, hl, |payload| H3Frame::Unknown { frame_type: raw, payload }); }
+                if b0 == 0 { let Some(&c4) = buf[1..].first_chunk::<4>() else { unreachable!() }; let w = u32::from_be_bytes(c4); let (pl, hl) = decode_len_u32_branchy!(w, 1usize, parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push)); finish_fast!(pl, hl, |payload| H3Frame::Data { payload }); }
+                if b0 < 64 { if b0.wrapping_sub(2) <= 0x0b { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push); } let Some(&c4) = buf[1..].first_chunk::<4>() else { unreachable!() }; let w = u32::from_be_bytes(c4); let (pl, hl) = decode_len_u32_branchy!(w, 1usize, parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push)); finish_fast!(pl, hl, |payload| if b0 == 1 { H3Frame::Headers { encoded_field_section: payload } } else { H3Frame::Unknown { frame_type: b0 as u64, payload } }); }
+                if b0 < 0x80 { let raw = (u16::from_be_bytes([b0, buf[1]]) & 0x3fff) as u64; if raw <= 0x0d { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push); } let Some(&c4) = buf[2..].first_chunk::<4>() else { unreachable!() }; let w = u32::from_be_bytes(c4); let (pl, hl) = decode_len_u32_branchy!(w, 2usize, parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push)); finish_fast!(pl, hl, |payload| H3Frame::Unknown { frame_type: raw, payload }); }
             } parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push)
         }
         #[inline(always)] pub(crate) fn parse_h3_request_frame(buf: &[u8], max_payload_len: usize, allow_push: bool) -> Result<(H3Frame<'_>, usize), H3Error> { parse_h3_frame_fast::<true>(buf, max_payload_len, allow_push) }
@@ -306,7 +317,7 @@ pub mod validate {
 }
 
 compact_items! {
-    pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings}; pub use error::{H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode}; pub use frame::*; pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
+    pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings}; pub use error::{h3_error_to_wt, wt_error_to_h3, H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode, WT_ERROR_FIRST, WT_ERROR_LAST}; pub use frame::*; pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
     pub use marbhttp_header_secure::{BoundedVecSink, ByteSink, ExtensiblePriority, Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span}; pub use qpack::*; pub use quic::*; #[cfg(feature = "tokio-quiche")] pub use transport::TokioQuicheTransport;
     pub use transport::{H3TransportDriver, QuicTransport, TransportEvent}; pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod}; pub use varint::*;
     #[doc = "Alias for [`Framing`] for cross-crate disambiguation with `marbhttp-body::Framing`."] pub type H3Framing = Framing;

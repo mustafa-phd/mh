@@ -15,6 +15,16 @@
 //! let m304 = validate_response_headers(r304, &[Header { name: sp(27, 14), value: sp(43, 2) }], &cfg, 1, Some(304)).unwrap();
 //! assert_eq!((m304.content_length, m304.should_keep_alive_response(1, Some(304))), (Some(42), true));
 //! ```
+//!
+//! # `no_std` Hash Seeding
+//!
+//! With the default `std` feature enabled, internal keyed hash tables (such as `HeaderMap`'s
+//! custom-header index) draw initial entropy from `std::collections::hash_map::RandomState`.
+//! In `no_std` builds (`--no-default-features --features alloc`), the fallback mixes stack and
+//! static addresses with a per-call atomic counter. On embedded `no_std` targets without ASLR
+//! that process untrusted input, callers should supply a CSPRNG-derived seed explicitly via
+//! `HeaderMap::with_seed` (or the corresponding `with_seed` map/set constructor) to prevent
+//! hash-flooding DoS.
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -141,15 +151,23 @@ pub mod _swar {
     const CL: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 6)); const TE: (u64, u64) = (pack8(b"transfer-encoding", 0), pack8(b"transfer-encoding", 9));
     pub(crate) const LOWER: u64 = 0x2020_2020_2020_2020; const H8: u64 = 0x8080_8080_8080_8080;
     static INTMAP_SEED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static INTMAP_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     #[inline(always)] pub(crate) const fn splitmix64(mut x: u64) -> u64 { x = x.wrapping_add(0x9e37_79b9_7f4a_7c15); x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9); x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); x ^ (x >> 31) }
-    #[doc = "Returns a fresh per-instance randomized hash seed for open-addressed tables."] #[doc(hidden)] #[cold] #[inline(never)] pub fn next_intmap_seed() -> u64 {
-        use core::sync::atomic::Ordering; let prev = INTMAP_SEED.load(Ordering::Relaxed);
-        let addr_mix = ((&prev as *const u64 as usize) as u64).rotate_left(17) ^ ((&INTMAP_SEED as *const _ as usize) as u64).rotate_left(31) ^ ((next_intmap_seed as *const () as usize) as u64);
+    #[doc = "Returns a fresh per-instance randomized hash seed for open-addressed tables.\n\nWith the `std` feature enabled, initial entropy is drawn from `std::collections::hash_map::RandomState`. In `no_std` builds, the fallback mixes stack and static addresses with a per-call atomic counter via `splitmix64`; `no_std` deployments without ASLR handling untrusted input should pass a CSPRNG-derived seed explicitly via `HeaderMap::with_seed` (or the corresponding `with_seed` map/set constructor)."]
+    #[doc(hidden)] #[cold] #[inline(never)] pub fn next_intmap_seed() -> u64 {
+        use core::sync::atomic::Ordering;
+        let call_ctr = INTMAP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let prev = INTMAP_SEED.load(Ordering::Relaxed);
+        let stack_addr = (&prev as *const u64 as usize) as u64;
+        let static_addr = (&INTMAP_SEED as *const core::sync::atomic::AtomicU64 as usize) as u64;
         if prev == 0 {
-            let entropy = 0x243f_6a88_85a3_08d3u64 ^ splitmix64(addr_mix);
+            let entropy = splitmix64(0x243f_6a88_85a3_08d3u64 ^ stack_addr) ^ splitmix64(static_addr.rotate_left(17) ^ call_ctr);
             #[cfg(feature = "std")] let entropy = { use core::hash::{BuildHasher, Hasher}; let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_u64(entropy); entropy ^ h.finish() };
             let _ = INTMAP_SEED.compare_exchange(0, splitmix64(entropy) | 1, Ordering::Relaxed, Ordering::Relaxed);
-        } splitmix64(INTMAP_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed) ^ splitmix64(addr_mix)) | 1 }
+        }
+        let state = INTMAP_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        splitmix64(state ^ splitmix64(call_ctr ^ stack_addr.rotate_left(23) ^ static_addr.rotate_right(11))) | 1
+    }
     #[doc = "Lowercase ASCII hexadecimal digit lookup table."] pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
     #[doc = "Uppercase ASCII hexadecimal digit lookup table."] pub const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     #[doc = "Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."] #[inline(always)] pub const fn word_has_mask(w: u64, c: u8) -> u64 { let z = w ^ (c as u64 * 0x0101_0101_0101_0101); z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8 }

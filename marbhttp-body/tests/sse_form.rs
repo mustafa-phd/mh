@@ -283,5 +283,110 @@ mod sse_form_relocated_and_api_coverage {
             enc.encode_event(&borrowed, &mut out).unwrap();
             assert_eq!(out.0, b"event: tick\nid: seed-42\nretry: 750\ndata: payload\n\n");
         }
+
+        #[test] fn sse_encoder_retry_digit_bypass_formatting_and_wire_written() {
+            let (mut enc, mut out) = (SseEncoder::new(), TestSink::default());
+            for (ms, expected) in [(0u64, b"retry: 0\n".as_slice()), (1500, b"retry: 1500\n".as_slice()), (u64::MAX, b"retry: 18446744073709551615\n".as_slice())] {
+                let before = out.0.len();
+                let n = enc.retry(ms, &mut out).unwrap();
+                assert_eq!((n, &out.0[before..]), (expected.len(), expected));
+            }
+            assert_eq!(enc.wire_written() as usize, out.0.len());
+        }
+
+        #[cfg(feature = "alloc")] #[test] fn collect_form_bounded_decodes_and_enforces_cap() {
+            use marbhttp_body::form::{collect_form_bounded, FormConfig, FormDecoder, FormError};
+            let mut dec = FormDecoder::new(FormConfig::new());
+            let fields = collect_form_bounded(&mut dec, b"a=1+2&b=hello%20world&empty=", 1024).unwrap();
+            assert_eq!(fields, vec![(b"a".to_vec(), b"1 2".to_vec()), (b"b".to_vec(), b"hello world".to_vec()), (b"empty".to_vec(), b"".to_vec())]);
+            let mut dec2 = FormDecoder::new(FormConfig::new());
+            assert_eq!(collect_form_bounded(&mut dec2, b"key=1234567890", 8), Err(FormError::TotalBytesTooLarge));
+        }
+
+        #[cfg(feature = "std")] #[test] fn sse_reader_streams_reuses_buffers_handles_bom_prefill_and_limits() {
+            use marbhttp_body::sse::{OwnedSseEvent, SseEventDecoder, SseReadError, SseReader};
+            use std::io::Cursor;
+
+            let wire = b"\xEF\xBB\xBFid: 1\nevent: ping\nretry: 500\ndata: line1\ndata: line2\n\ndata: second\n\ndata: trailing_discarded";
+            let mut reader = SseReader::<_, _, 16>::with_prefill(Cursor::new(&wire[10..]), SseEventDecoder::new(SseConfig::new()), &wire[..10]);
+            let mut ev = OwnedSseEvent::default();
+            assert!(reader.next_event_into(&mut ev).unwrap());
+            assert_eq!((ev.event.as_slice(), ev.data.as_slice(), ev.last_event_id.as_slice(), ev.retry), (b"ping".as_slice(), b"line1\nline2".as_slice(), b"1".as_slice(), Some(500)));
+            assert!(reader.next_event_into(&mut ev).unwrap());
+            assert_eq!((ev.event.as_slice(), ev.data.as_slice(), ev.last_event_id.as_slice(), ev.retry), (b"message".as_slice(), b"second".as_slice(), b"1".as_slice(), None));
+            assert!(!reader.next_event_into(&mut ev).unwrap());
+
+            // Iterator interface
+            let events: Vec<_> = SseReader::<_, _, 32>::new(Cursor::new(b"data: a\n\ndata: b\n\n".as_slice()), SseEventDecoder::new(SseConfig::new())).collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!((events[0].data.as_slice(), events[1].data.as_slice()), (b"a".as_slice(), b"b".as_slice()));
+
+            // LineTooLong error when line exceeds configured max_line_bytes
+            let long_line = [b"data: ".as_slice(), &[b'x'; 64], b"\n\n"].concat();
+            let mut r_lim = SseReader::<_, _, 16>::new(Cursor::new(long_line), SseEventDecoder::new(SseConfig::new().with_max_line_bytes(16)));
+            assert!(matches!(r_lim.next_event(), Err(SseReadError::Sse(SseError::LineTooLong))));
+        }
+
+        #[cfg(feature = "std")] #[test] fn form_reader_streams_split_percent_prefill_and_iterator() {
+            use marbhttp_body::form::{FormConfig, FormDecoder, FormReader};
+            use std::io::Cursor;
+
+            let wire = b"name=hello%20world&plus=a+b&tail=%2Fend";
+            let mut reader = FormReader::<_, _, 7>::with_prefill(Cursor::new(&wire[5..]), FormDecoder::new(FormConfig::new()), &wire[..5]);
+            let all = reader.collect_all(1024).unwrap();
+            assert_eq!(all, vec![(b"name".to_vec(), b"hello world".to_vec()), (b"plus".to_vec(), b"a b".to_vec()), (b"tail".to_vec(), b"/end".to_vec())]);
+
+            let iter_fields: Vec<_> = FormReader::<_, _, 5>::new(Cursor::new(wire.as_slice()), FormDecoder::new(FormConfig::new())).collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(iter_fields, all);
+        }
+
+        #[test] fn sse_encode_event_atomicity_and_form_batched_decode_dense_escapes() {
+            use marbhttp_body::form::{form_decode_into, FormEncoder, FormError};
+            use marbhttp_body::sse::{SseEncoder, SseError, SseEvent};
+            use marbhttp_body::SliceSink;
+
+            // SseEncoder::encode_event writes 0 bytes on InvalidField or SinkOverflow.
+            let mut buf = [0u8; 64];
+            let mut sink = SliceSink::new(&mut buf);
+            let mut enc = SseEncoder::new();
+            let bad_ev = SseEvent { event: Some(b"good"), id: Some(b"bad\nid"), retry: Some(100), comment: None, data: b"payload" };
+            assert_eq!(enc.encode_event(&bad_ev, &mut sink), Err(SseError::InvalidField));
+            assert!(sink.as_slice().is_empty());
+            let mut tiny = [0u8; 8];
+            let mut tiny_sink = SliceSink::new(&mut tiny);
+            let ovf_ev = SseEvent { event: Some(b"msg"), id: Some(b"1"), retry: Some(50), comment: None, data: b"hello\nworld" };
+            assert_eq!(enc.encode_event(&ovf_ev, &mut tiny_sink), Err(SseError::SinkOverflow));
+            assert!(tiny_sink.as_slice().is_empty());
+
+            // FormEncoder all-safe fast path + separator handling.
+            let mut fbuf = [0u8; 64];
+            let mut fsink = SliceSink::new(&mut fbuf);
+            let mut fenc = FormEncoder::new();
+            fenc.field(b"alpha", b"123_456-7.8*", &mut fsink).unwrap();
+            fenc.field(b"beta", b"ok", &mut fsink).unwrap();
+            assert_eq!(fsink.as_slice(), b"alpha=123_456-7.8*&beta=ok");
+
+            // Dense percent-encoded UTF-8 (>64B to exercise stack buffer flushes) + mixed literal/+/%XX.
+            let dense_in = b"%E2%82%AC".repeat(30); // 30 Euro signs -> 90 decoded bytes
+            let mut out = [0u8; 128];
+            let mut osink = SliceSink::new(&mut out);
+            form_decode_into(&dense_in, &mut osink, true).unwrap();
+            assert_eq!(osink.as_slice(), "€".repeat(30).as_bytes());
+
+            let mixed_in = b"abc+def%20ghi+jkl%2Fmno%3Dpqr+stu";
+            let mut mout = [0u8; 64];
+            let mut msink = SliceSink::new(&mut mout);
+            form_decode_into(mixed_in, &mut msink, true).unwrap();
+            assert_eq!(msink.as_slice(), b"abc def ghi jkl/mno=pqr stu");
+
+            // Strict vs non-strict malformed escapes.
+            for bad in [b"%ZZ".as_slice(), b"a%2".as_slice(), b"a%".as_slice()] {
+                let mut bout = [0u8; 16];
+                assert_eq!(form_decode_into(bad, &mut SliceSink::new(&mut bout), true), Err(FormError::InvalidPercentEncoding));
+                let mut lsink = SliceSink::new(&mut bout);
+                form_decode_into(bad, &mut lsink, false).unwrap();
+                assert_eq!(lsink.as_slice(), bad);
+            }
+        }
     }
 }

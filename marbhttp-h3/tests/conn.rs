@@ -549,7 +549,7 @@ mod suite {
     #[test] fn wave2_h3_state_leaks_priority_fin_ack_ic_and_stream_tracked_encoder() { let (mut enc, mut dec, mut es, mut blk, mut sc) = (QpackEncoder::new(4096, false), QpackDecoder::new(4096, 4), Vec::new(), Vec::new(), QpackScratch::new());
         enc.encode_field_section(&[(b"x-custom", b"val-long-enough-to-exceed-limit")], &mut blk, Some(&mut es)); dec.feed_encoder_stream(&es).unwrap();
         assert_eq!((dec.acknowledged_insert_count(), dec.decode_field_section(&blk, &mut sc, 16), dec.acknowledged_insert_count()), (0, Err(H3Error::FieldSectionTooLarge), 0));
-        assert_eq!((dec.decode_field_section(&blk, &mut sc, 1024), dec.acknowledged_insert_count()), (Ok(1), 1));
+        assert_eq!((dec.decode_field_section(&blk, &mut sc, 1024), dec.acknowledged_insert_count()), (Ok(1), 0));
         let mut conn = srv_cfg(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4).with_max_concurrent_streams(2)); conn.feed_control_frame(&mk_settings(&[])).unwrap();
         let (mut enc_b, mut es_b, mut blk_dyn, mut blk_trl) = (QpackEncoder::new(4096, false), Vec::new(), Vec::new(), Vec::new());
         enc_b.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"b.example"), (b":path", b"/u"), (b"x-blk", b"1")], &mut blk_dyn, Some(&mut es_b));
@@ -745,7 +745,7 @@ mod suite {
         100]), false).unwrap(); let calls_before_cap = tr.bidi_calls; assert_eq!((drv.send_data(&mut tr, 12, &[b'y'; 100], false), tr.bidi_calls), (Err(H3Error::FrameTooLarge), calls_before_cap)); tr.stall_bidi = false;
         drv.flush_pending(&mut tr).unwrap(); let (mut qenc, mut qes, mut blk) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new());
         qenc.encode_field_section_for_stream(8, &req5(b"GET", b"cancel.example", b"/", b"connection", b"keep-alive"), &mut blk, Some(&mut qes)); feed_uni_ok(&mut drv, &mut tr, 2, &mk_uni(UniStreamType::QpackEncoder, &qes), false).unwrap();
-        tr.uni.clear(); assert!(feed_bidi_ok(&mut drv, &mut tr, 8, &mk_hdrs_raw(&blk), true).unwrap_err().is_stream_error()); assert_eq!(decode_decoder_instruction(&tr.uni_bytes(11)).unwrap().0, QpackDecoderInstruction::SectionAck(8));
+        tr.uni.clear(); assert!(feed_bidi_ok(&mut drv, &mut tr, 8, &mk_hdrs_raw(&blk), true).unwrap_err().is_stream_error()); assert_eq!(decode_decoder_instruction(&tr.uni_bytes(11)).unwrap().0, QpackDecoderInstruction::StreamCancellation(8));
         let mut dg_conn = srv_cfg(H3Config::new().with_enable_h3_datagram(true)); dg_conn.feed_control_frame(&mk_settings(&[setting(H3SettingId::H3Datagram, 1)])).unwrap(); let mut dg_drv = H3TransportDriver::new(dg_conn);
         assert!(dg_drv.send_datagram(&mut tr, 0, &[0u8; 80]) == Err(H3Error::FrameTooLarge) && dg_drv.send_datagram(&mut tr, 0, &[0u8; 16]).is_ok()); }
     #[test] fn cycle19_h3_rfc_validation_priority_push_blocked_fin_dgram_and_frame_len() { let mut s = srv(); s.feed_control_frame(&mk_settings(&[])).unwrap();
@@ -1554,6 +1554,66 @@ mod api_parity {
         assert_eq!((conn.on_stream_reset(0, H3ErrorCode::RequestCancelled), conn.active_stream_count()), (H3Event::StreamReset { stream_id: 0, error_code: H3ErrorCode::RequestCancelled }, 0));
         let mut c = cli(); c.encode_max_push_id(4, &mut Vec::new()).unwrap(); c.open_uni_stream(7, &[0x01]).unwrap(); c.bind_push_stream(7, &[0x00]).unwrap();
         assert_eq!(c.push_stream_id(7), Some(0)); c.release_uni_stream_state(7); assert_eq!(c.push_stream_id(7), None);
+    }
+
+    #[test] fn audit_pillar2_cached_static_guards_deferred_ack_and_wt_cap() {
+        // 1. Cached static request enforces max_concurrent_streams and duplicate stream guards
+        let mut s = srv_cfg(H3Config::new().with_max_concurrent_streams(1));
+        let req_wire = mk_req(b"GET", b"cache-guard.example", b"/");
+        // Warm the static request cache on stream 0 (fin = true so stream 0 finishes)
+        for sid in [0u64, 4] { s.feed_request_frame(sid, &req_wire, true).unwrap(); }
+        // Keep stream 8 open (fin = false) -> reaches max_concurrent_streams == 1
+        s.feed_request_frame(8, &req_wire, false).unwrap();
+        // Second HEADERS on open stream 8 is validated as trailers (rejects pseudo-headers), and stream 12 hits max_concurrent_streams
+        assert_eq!(s.feed_request_frame(12, &req_wire, true), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(s.feed_request_frame(8, &req_wire, false), Err(H3Error::InvalidPseudoHeader));
+
+        // 2. Deferred SectionAck: semantically invalid dynamic request emits ONLY StreamCancellation, not SectionAck
+        let mut s2 = srv_cfg(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4));
+        let (mut qenc, mut qes, mut bad_blk, mut ok_blk) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new());
+        qenc.encode_field_section_for_stream(0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ack.example"), (b":path", b"/bad"), (b"connection", b"keep-alive")], &mut bad_blk, Some(&mut qes));
+        qenc.encode_field_section_for_stream(4, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ack.example"), (b":path", b"/ok"), (b"x-good", b"1")], &mut ok_blk, Some(&mut qes));
+        s2.feed_qpack_encoder_stream(&qes).unwrap();
+        assert_eq!(s2.feed_request_frame(0, &crate::common::mk_hdrs_raw(&bad_blk), true), Err(H3Error::ForbiddenHeader));
+        assert_eq!(s2.qpack().acknowledged_insert_count(), 0);
+        assert!(s2.take_decoder_stream_bytes().is_empty(), "semantically rejected request must not emit SectionAck");
+        s2.reset_request_stream(0);
+        let dec_bytes = s2.take_decoder_stream_bytes();
+        let (inst, consumed) = decode_decoder_instruction(&dec_bytes).unwrap();
+        assert_eq!((inst, consumed), (QpackDecoderInstruction::StreamCancellation(0), dec_bytes.len()));
+        s2.feed_request_frame(4, &crate::common::mk_hdrs_raw(&ok_blk), true).unwrap();
+        assert!(s2.qpack().acknowledged_insert_count() > 0);
+        let ack_bytes = s2.take_decoder_stream_bytes();
+        assert_eq!(decode_decoder_instruction(&ack_bytes).unwrap().0, QpackDecoderInstruction::SectionAck(4));
+
+        // 3. Client WebTransport session cap counts pending + active sessions
+        let wt_cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(1);
+        let mut c = cli_cfg(wt_cfg);
+        c.feed_control_frame(&mk_settings(&[
+            H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
+            H3Setting { id: H3SettingId::H3Datagram, value: 1 },
+            H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
+            H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 4 },
+        ])).unwrap();
+        let wt_req = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")];
+        c.encode_headers(0, &wt_req, &mut Vec::new(), None).unwrap();
+        assert_eq!(c.encode_headers(4, &wt_req, &mut Vec::new(), None), Err(H3Error::MaxConcurrentStreamsExceeded));
+    }
+
+    #[test] fn audit_pillar5_wt_error_code_mapping_and_grease_skip() {
+        assert_eq!((WT_ERROR_FIRST, WT_ERROR_LAST), (0x52e4_a40f_a8db, 0x52e5_ac98_3162));
+        for code in [0u32, 1, 0x1d, 0x1e, 0x1f, 0x20, 0x1000, u32::MAX] {
+            let h3 = wt_error_to_h3(code);
+            let raw = h3.as_u64();
+            assert!((WT_ERROR_FIRST..=WT_ERROR_LAST).contains(&raw) && !H3FrameType::is_grease(raw));
+            assert_eq!(h3_error_to_wt(h3), Some(code));
+        }
+        assert_eq!(h3_error_to_wt(H3ErrorCode::from_u64(WT_ERROR_FIRST - 1)), None);
+        assert_eq!(h3_error_to_wt(H3ErrorCode::from_u64(WT_ERROR_LAST + 1)), None);
+        // Any GREASE value in the WT range must return None
+        let first_grease_in_range = ((WT_ERROR_FIRST - 0x21).div_ceil(0x1f)) * 0x1f + 0x21;
+        assert!(H3FrameType::is_grease(first_grease_in_range) && first_grease_in_range <= WT_ERROR_LAST);
+        assert_eq!(h3_error_to_wt(H3ErrorCode::from_u64(first_grease_in_range)), None);
     }
     }
 }

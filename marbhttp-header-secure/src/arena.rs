@@ -240,7 +240,7 @@ compact_items! {
     impl<V> Default for IntMap<V> { #[inline] fn default() -> Self { Self::new() } }
     impl<V> IntMap<V> {
         #[doc = "Creates an empty, lazily allocated [`IntMap`] (zero heap allocation until first insert; keyed per instance on first allocation)."] #[inline(always)] pub const fn new() -> Self { Self { table: KeyTable::new(), vals: Vec::new(), max_val: None } }
-        #[doc = "Creates an empty, lazily allocated [`IntMap`] with an explicit deterministic `seed`. In `#![no_std]` builds without OS entropy, supply a CSPRNG seed via this constructor when keys are attacker-controlled."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), vals: Vec::new(), max_val: None } }
+        #[doc = "Creates an empty, lazily allocated [`IntMap`] with an explicit hash `seed` (pass a CSPRNG-derived seed on `no_std` targets without ASLR handling untrusted input)."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), vals: Vec::new(), max_val: None } }
         impl_key_table_meta!();
         #[doc = "Clears all entries while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) { if self.table.len > 0 { for (k, v) in self.table.keys.iter_mut().zip(&mut self.vals) { if *k != INTMAP_EMPTY { (*k, *v) = (INTMAP_EMPTY, None); } } (self.max_val, self.table.len) = (None, 0); } }
         #[cold] #[inline(never)] fn get_max(&self) -> Option<&V> { self.max_val.as_deref() } #[cold] #[inline(never)] fn get_mut_max(&mut self) -> Option<&mut V> { self.max_val.as_deref_mut() }
@@ -276,7 +276,7 @@ compact_items! {
     #[derive(Clone, Debug, Default)] pub struct IntSet { table: KeyTable, has_max: bool }
     impl IntSet {
         #[doc = "Creates an empty [`IntSet`]."] #[inline(always)] pub const fn new() -> Self { Self { table: KeyTable::new(), has_max: false } }
-        #[doc = "Creates an empty [`IntSet`] with an explicit deterministic `seed`. In `#![no_std]` builds without OS entropy, supply a CSPRNG seed via this constructor when keys are attacker-controlled."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), has_max: false } }
+        #[doc = "Creates an empty [`IntSet`] with an explicit hash `seed` (pass a CSPRNG-derived seed on `no_std` targets without ASLR handling untrusted input)."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), has_max: false } }
         impl_key_table_meta!();
         #[doc = "Clears all keys while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) { if self.table.len > 0 { self.table.keys.fill(INTMAP_EMPTY); (self.has_max, self.table.len) = (false, 0); } }
         #[doc = "Returns `true` if `key` is in this set."] #[inline(always)] pub fn contains(&self, key: u64) -> bool { if self.table.len == 0 { false } else if key == INTMAP_EMPTY { self.has_max } else { self.table.find(key).is_some() } }
@@ -292,7 +292,7 @@ compact_items! {
     #[derive(Clone, Debug, Default)] pub struct BoundedIdSet { contiguous_below: u64, queue: VecDeque<u64>, set: IntSet }
     impl BoundedIdSet {
         #[doc = "Creates an empty [`BoundedIdSet`]."] #[inline(always)] pub const fn new() -> Self { Self { contiguous_below: 0, queue: VecDeque::new(), set: IntSet::new() } }
-        #[doc = "Creates an empty [`BoundedIdSet`] with an explicit deterministic hash `seed`."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { contiguous_below: 0, queue: VecDeque::new(), set: IntSet::with_seed(seed) } }
+        #[doc = "Creates an empty [`BoundedIdSet`] with an explicit hash `seed` (pass a CSPRNG-derived seed on `no_std` targets without ASLR handling untrusted input)."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { contiguous_below: 0, queue: VecDeque::new(), set: IntSet::with_seed(seed) } }
         #[doc = "Returns the number of explicitly tracked IDs above the contiguous watermark."] #[inline(always)] pub const fn len(&self) -> usize { self.set.len() }
         #[doc = "Returns `true` if no IDs are explicitly tracked above the contiguous watermark."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.set.is_empty() }
         #[doc = "Returns the exclusive monotonic watermark below which all IDs are compacted."] #[inline(always)] pub const fn contiguous_below(&self) -> u64 { self.contiguous_below }

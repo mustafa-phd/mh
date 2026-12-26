@@ -23,4 +23,45 @@ compact_items! {
         let mut bad_reader = SecureBodyReader::<_, 64>::new(Cursor::new(b"2\r\nhi\r\n0\r\nHost: evil.com\r\n\r\n".as_slice()), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::new()).unwrap());
         match bad_reader.collect_bounded(64) { Err(LimitedError::Inner(e)) => assert_eq!(e.kind(), ErrorKind::InvalidData), other => panic!("expected Inner(InvalidData), got {other:?}") }
     }
+
+    #[test] fn secure_crate_reexports_map_err_either_and_box_body() {
+        use marbhttp_body_secure::{Either, MapErr};
+        let mut e: Either<Full<&[u8]>, Empty<&[u8], ()>> = Either::Left(Full::new(b"ok".as_slice()));
+        assert_eq!(e.next_frame(), Ok(Some(BodyFrame::Data(b"ok".as_slice()))));
+        let mut m = MapErr::new(Full::new(b"z".as_slice()), |never| match never {});
+        assert_eq!(m.next_frame(), Ok(Some(BodyFrame::Data(b"z".as_slice()))));
+        #[cfg(feature = "alloc")] {
+            use marbhttp_body_secure::BoxBody;
+            let boxed: BoxBody<&'static [u8], (), &'static str> = Full::new(b"sec".as_slice()).map_err(|never| match never {}).boxed();
+            let col = boxed.collect().collect().unwrap();
+            assert_eq!(col.body.as_slice(), b"sec");
+        }
+    }
+
+    #[cfg(feature = "std")] #[test] fn secure_body_writer_write_body_and_atomic_large_trailer_rollback() {
+        use marbhttp_body_secure::{Framing, SecureAllowlistEncodePolicy, SecureBodyConfig, SecureBodyDecoder, SecureBodyEncoder, SecureBodyReader, TrailerAllowlist};
+        use std::io::{Cursor, ErrorKind, Write};
+
+        let wire = b"4\r\ndata\r\n0\r\nX-Ok: yes\r\n\r\n";
+        let reader = SecureBodyReader::<_, 64>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new()).unwrap());
+        let out_wire = SecureBodyEncoder::new(Framing::Chunked).into_writer(Vec::new()).write_body(reader).unwrap();
+        assert_eq!(out_wire, wire);
+
+        // CompactSecureBodyWriter enforces allowlist during write_body.
+        let allow = TrailerAllowlist::from_slice(&[b"X-Allowed"]);
+        let pol = SecureAllowlistEncodePolicy::with_allowlist(SecureBodyConfig::new(), &allow);
+        let reader_bad = SecureBodyReader::<_, 64>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new()).unwrap());
+        let err = pol.body_writer(Vec::new(), Framing::Chunked).write_body(reader_bad).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        // Atomic >2048B trailer rollback on forbidden trailer.
+        let mut sink = Vec::new();
+        let mut w = SecureBodyEncoder::new(Framing::Chunked).into_writer(&mut sink);
+        w.write_all(b"hi").unwrap();
+        let before = w.encoder().wire_written() as usize;
+        let big = vec![b'a'; 3000];
+        let err2 = w.finish_with_trailers([(b"X-Big".as_slice(), big.as_slice()), (b"Host".as_slice(), b"evil".as_slice())]).unwrap_err();
+        assert_eq!(err2.kind(), ErrorKind::InvalidInput);
+        assert_eq!(sink.len(), before);
+    }
 }

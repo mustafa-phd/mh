@@ -308,5 +308,57 @@ mod secure_multipart_guards {
             let (mut tiny_sink, mut enc_ovf) = (SliceSink::new(&mut tiny_buf), SecureMultipartEncoder::new(b"sec-u8", SecureMultipartConfig::new()).unwrap());
             assert_eq!((enc_ovf.start_form_part_utf8(b"doc", Some(&long_utf8), None, [], &mut tiny_sink), tiny_sink.as_slice().len(), enc_ovf.wire_written()), (Err(MultipartError::SinkOverflow), 0, 0));
         }
+
+        #[cfg(feature = "std")] #[test] fn secure_multipart_writer_roundtrip_and_forbidden_header_policy() {
+            use marbhttp_body_secure::{MultipartWriteError, SecureMultipartReader, SecureMultipartWriter};
+            use std::io::{self, Cursor, Write};
+
+            let mut mw: SecureMultipartWriter<Vec<u8>> = SecureMultipartEncoder::new(b"sec-stream", SecureMultipartConfig::new()).unwrap().into_writer(Vec::new());
+            assert_eq!(mw.content_type(), "multipart/form-data; boundary=sec-stream");
+            // Underscore header rejected by SecureMultipartConfig default policy.
+            let err = mw.start_form_part(b"bad", None, None, [(b"X_Bad".as_slice(), b"1".as_slice())]).unwrap_err();
+            assert!(matches!(err, MultipartWriteError::Multipart(MultipartError::ForbiddenHeader)));
+
+            mw.write_form_field(b"note", b"hello").unwrap();
+            {
+                let mut part = mw.start_form_part(b"file", Some(b"a.bin"), Some(b"application/octet-stream"), [(b"X-Good".as_slice(), b"ok".as_slice())]).unwrap();
+                io::copy(&mut Cursor::new(b"streamed-bytes".as_slice()), &mut part).unwrap();
+                part.flush().unwrap();
+            }
+            let wire = mw.finish().unwrap();
+
+            let mut mr: SecureMultipartReader<_> = SecureMultipartReader::from_boundary(Cursor::new(wire), b"sec-stream", SecureMultipartConfig::new()).unwrap();
+            let mut f1 = mr.next_field().unwrap().unwrap();
+            assert_eq!(f1.name(), Some(b"note".as_slice()));
+            assert_eq!(f1.text().unwrap(), "hello");
+            let mut f2 = mr.next_field().unwrap().unwrap();
+            assert_eq!((f2.name(), f2.filename()), (Some(b"file".as_slice()), Some(b"a.bin".as_slice())));
+            assert_eq!(f2.bytes().unwrap().as_slice(), b"streamed-bytes".as_slice());
+            assert!(mr.next_field().unwrap().is_none());
+        }
+
+        #[test] fn secure_multipart_max_header_name_overscan_cap_full_and_split() {
+            use crate::mp_common::drive_secure_dec;
+            use marbhttp_body_secure::SecureMultipartDecoder;
+            // Default SecureMultipartConfig caps header names at 256 bytes.
+            // Feed a 4 KiB header name without ':' or CRLF and verify immediate ForbiddenHeader rejection.
+            let bnd = b"capbnd";
+            let mut wire = Vec::from(&b"--capbnd\r\n"[..]);
+            wire.extend(core::iter::repeat_n(b'a', 4096));
+            let mut dec = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
+            assert_eq!(drive_secure_dec(&mut dec, &wire, usize::MAX), Err(MultipartError::ForbiddenHeader));
+
+            // Split-buffer streaming should also reject as soon as >256 name bytes are seen.
+            let mut dec_split = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
+            assert_eq!(drive_secure_dec(&mut dec_split, &wire, 64), Err(MultipartError::ForbiddenHeader));
+
+            // Exact 256-byte header name is accepted when within line limit.
+            let mut ok_wire = Vec::from(&b"--capbnd\r\n"[..]);
+            ok_wire.extend(core::iter::repeat_n(b'x', 256));
+            ok_wire.extend_from_slice(b": ok\r\n\r\nbody\r\n--capbnd--\r\n");
+            let mut dec_ok = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
+            let parts = drive_secure_dec(&mut dec_ok, &ok_wire, usize::MAX).unwrap();
+            assert_eq!((parts.len(), parts[0].1.as_slice()), (1, b"body".as_slice()));
+        }
     }
 }

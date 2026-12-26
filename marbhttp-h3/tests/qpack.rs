@@ -913,5 +913,35 @@ mod qpack_security {
         big_dec.feed_encoder_stream(&es2).unwrap(); big_dec.decode_field_section(&fs2, &mut sc, 65_536).unwrap();
         assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs_24);
     }
+
+    #[test] fn audit_over16_mixed_fast_decode_capsule_flag_and_cap_shrink() {
+        let (mut enc, mut dec, mut sc, mut fs, mut es) = (QpackEncoder::new(8192, true), QpackDecoder::new(8192, 8), QpackScratch::new(), Vec::new(), Vec::new());
+        let owned: Vec<(String, String)> = (0..28usize).map(|i| (format!("x-hdr-{i:02}"), format!("val-{i:02}"))).collect();
+        let mut hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"over16.example"), (b":path", b"/many")];
+        for (k, v) in &owned { hdrs.push((k.as_bytes(), v.as_bytes())); }
+        enc.encode_field_section(&hdrs, &mut fs, Some(&mut es));
+        dec.feed_encoder_stream(&es).unwrap();
+        dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
+        assert_eq!((sc.len(), validate_h3_request(&sc, &SecureConfig::new()).unwrap().header_count), (32, 32));
+        // Static-only >16 headers with capsule-protocol: ?1
+        let mut cap_hdrs = hdrs[..20].to_vec();
+        cap_hdrs.push((b"capsule-protocol", b"?1"));
+        let (mut enc0, mut fs0) = (QpackEncoder::new(0, true), Vec::new());
+        enc0.encode_field_section(&cap_hdrs, &mut fs0, None);
+        for _ in 0..3 {
+            dec.decode_field_section(&fs0, &mut sc, 65_536).unwrap();
+            assert!(sc.iter().any(|(k, v)| k == b"capsule-protocol" && v == b"?1") && validate_h3_request(&sc, &SecureConfig::new()).unwrap().header_count == 21);
+        }
+        // Capacity shrink must emit SetDynamicTableCapacity even when 0 mutations occur
+        let (mut enc_sh, mut fs_sh, mut es_sh) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new());
+        enc_sh.encode_field_section(&[(b":method", b"GET"), (b"x-seed", b"1")], &mut fs_sh, Some(&mut es_sh));
+        es_sh.clear(); fs_sh.clear();
+        enc_sh.set_max_table_capacity(0, None);
+        enc_sh.encode_field_section(&[(b":method", b"GET")], &mut fs_sh, Some(&mut es_sh));
+        assert!(!es_sh.is_empty(), "capacity shrink must be announced even with 0 mutations");
+        let mut dec_sh = QpackDecoder::new(4096, 0);
+        dec_sh.feed_encoder_stream(&es_sh).unwrap();
+        assert_eq!(dec_sh.dynamic_table().capacity(), 0);
+    }
     }
 }
