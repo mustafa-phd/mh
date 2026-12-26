@@ -1,21 +1,16 @@
 //! Consolidated connection, framing, flow-control, timer, security, and API-symmetry regression tests.
 
 mod common;
+#[path = "common/frames.rs"]
+mod frames;
 
 use common::{enc_frame, enc_headers, hdr_f};
+use frames::{data_f, rst_f};
 use marbhttp_h2::*;
 use marbhttp_header_secure::{SecureConfig, SecureError};
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
-
-fn data_f(stream_id: u32, end_stream: bool, data: &[u8]) -> Vec<u8> {
-    enc_frame(&Frame::Data { stream_id, end_stream, data, pad_len: 0 })
-}
-
-fn rst_f(stream_id: u32) -> Vec<u8> {
-    enc_frame(&Frame::RstStream { stream_id, error_code: ErrorCode::Cancel })
-}
 
 fn req_frame(stream_id: u32, method: &[u8], path: &[u8], end_stream: bool) -> Vec<u8> {
     let block = enc_headers(&[(b":method", method), (b":scheme", b"https"), (b":authority", b"example.test"), (b":path", path)], 4096);
@@ -1223,4 +1218,34 @@ fn single_pass_outbound_validation_edge_cases() {
     wire.clear();
     srv.send_response(sid1, &[(b":status", b"200"), (b"x-trace-2", b"ok"), (b"content-length", b"0")], true, &mut wire).unwrap();
     assert!(matches!(cli.feed_frame(&wire).unwrap().0, H2Event::Response { stream_id, .. } if stream_id == sid1));
+}
+
+#[test]
+fn outbound_max_value_enforced_on_path_and_status_pseudos() {
+    // 1. send_request with cfg.max_value < cfg.max_target rejects :path > cfg.max_value with HeaderSecurity(TooLarge).
+    let req_sec = SecureConfig::new().with_max_target(64).with_max_value(12);
+    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false).with_header_security(req_sec));
+    let mut wire = b"pre".to_vec();
+    let long_path = b"/0123456789abcdef";
+    assert!(long_path.len() > 12 && long_path.len() <= 64);
+    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", long_path.as_slice())], true, &mut wire), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert_eq!(wire, b"pre");
+    assert_eq!(cli.active_stream_count(), 0);
+    // Boundary: :path of length == cfg.max_value succeeds.
+    wire.clear();
+    let ok_path = b"/0123456789a";
+    assert_eq!(ok_path.len(), 12);
+    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", ok_path.as_slice())], true, &mut wire).unwrap();
+    assert_eq!(sid, 1);
+    assert!(!wire.is_empty());
+
+    // 2. send_response with cfg.max_value < 3 rejects :status with HeaderSecurity(TooLarge).
+    let resp_sec = SecureConfig::new().with_max_value(2).with_allow_any_method(true);
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_header_security(resp_sec));
+    let req = hdr_f(1, true, true, &enc_headers(&[(b":method", b"GO"), (b":scheme", b"ws"), (b":authority", b"a"), (b":path", b"/")], 0));
+    assert!(matches!(srv.feed_frame(&req).unwrap().0, H2Event::RequestHeaders { stream_id: 1, .. }));
+    let mut resp_wire = b"keep".to_vec();
+    assert_eq!(srv.send_response(1, &[(b":status", b"200")], true, &mut resp_wire), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert_eq!(resp_wire, b"keep");
+    assert_eq!(srv.stream_state(1), StreamState::HalfClosedRemote);
 }

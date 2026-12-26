@@ -1922,19 +1922,57 @@ impl HpackEncoder {
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn encode_into_stateless(&self, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>) {
-        self.peek_pending_size_updates(out);
-        for &(n, v) in headers {
-            let _ = self.encode_header_core(n, v, IndexingMode::Indexed, false, None, out);
-        }
+    pub(crate) fn snapshot(&self) -> HpackSnapshot {
+        HpackSnapshot { dynamic: self.dynamic.clone(), exact_slots: self.exact_slots.clone(), name_slots: self.name_slots.clone(), dyn_gen: self.dyn_gen, fast_flags: self.fast_flags }
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn encode_headers_with_modes_stateless(&self, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>) {
+    pub(crate) fn restore(&mut self, snap: HpackSnapshot) {
+        self.dynamic = snap.dynamic;
+        self.exact_slots = snap.exact_slots;
+        self.name_slots = snap.name_slots;
+        self.dyn_gen = snap.dyn_gen;
+        self.fast_flags = snap.fast_flags;
+    }
+    #[inline]
+    pub(crate) fn encode_validated_into<'a, E>(
+        &mut self, headers: crate::outbound::OutboundHeaders<'a>, out: &mut Vec<u8>, mut validate: impl FnMut(&'a [u8], &'a [u8]) -> Result<(), E>,
+    ) -> Result<Option<HpackSnapshot>, E> {
         self.peek_pending_size_updates(out);
-        for &(n, v, m) in headers {
-            let _ = self.encode_header_core(n, v, m, false, None, out);
+        let allow_insert = self.dynamic.max_size() > 0;
+        out.reserve(match headers {
+            crate::outbound::OutboundHeaders::Pairs(h) => h.len(),
+            crate::outbound::OutboundHeaders::Modes(h) => h.len(),
+        });
+        let mut snap: Option<HpackSnapshot> = None;
+        let mut step = |this: &mut Self, n: &'a [u8], v: &'a [u8], mode: IndexingMode| -> Result<(), E> {
+            if let Err(e) = validate(n, v) {
+                if let Some(s) = snap.take() {
+                    this.restore(s);
+                }
+                return Err(e);
+            }
+            if let Ok((_, Some((hn_opt, he_opt, static_idx)))) = this.encode_header_core(n, v, mode, allow_insert, None, out) {
+                if snap.is_none() {
+                    snap = Some(this.snapshot());
+                }
+                this.commit_insert(n, v, hn_opt, he_opt, static_idx);
+            }
+            Ok(())
+        };
+        match headers {
+            crate::outbound::OutboundHeaders::Pairs(h) => {
+                for &(n, v) in h {
+                    step(self, n, v, IndexingMode::Indexed)?;
+                }
+            }
+            crate::outbound::OutboundHeaders::Modes(h) => {
+                for &(n, v, m) in h {
+                    step(self, n, v, m)?;
+                }
+            }
         }
+        Ok(snap)
     }
     #[cold]
     #[inline(never)]
@@ -2080,16 +2118,17 @@ impl HpackEncoder {
         }
     }
     #[inline]
-    pub(crate) fn try_encode_warm_indexed(&self, headers: &[(&[u8], &[u8])], dst: &mut [u8]) -> Option<usize> {
+    pub(crate) fn try_encode_warm_indexed_validated<'a, E>(&self, headers: &[(&'a [u8], &'a [u8])], dst: &mut [u8], mut validate: impl FnMut(&'a [u8], &'a [u8]) -> Result<(), E>) -> Result<Option<usize>, E> {
         if self.pending_min_size.is_some() || self.dynamic.is_empty() || headers.len() > dst.len() {
-            return None;
+            return Ok(None);
         }
         let (buf, seed) = (self.dynamic.arena.buffer(), self.hash_seed);
         for (i, &(n, v)) in headers.iter().enumerate() {
-            let Ok(Ok(b)) = self.find_warm_exact(buf, seed, n, v) else { return None };
+            let Ok(Ok(b)) = self.find_warm_exact(buf, seed, n, v) else { return Ok(None) };
+            validate(n, v)?;
             dst[i] = b;
         }
-        Some(headers.len())
+        Ok(Some(headers.len()))
     }
     #[cold]
     #[inline(never)]
@@ -2211,4 +2250,11 @@ impl HpackEncoder {
         }
         let _ = self.encode_header_core(name, value, IndexingMode::NeverIndexed, false, None, out);
     }
+}
+pub(crate) struct HpackSnapshot {
+    dynamic: DynamicTable,
+    exact_slots: ExactHashIndex,
+    name_slots: DynHashIndex,
+    dyn_gen: u64,
+    fast_flags: u8,
 }
