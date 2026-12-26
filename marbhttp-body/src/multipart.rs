@@ -15,7 +15,7 @@
 use marbhttp_header_secure::_swar::{hash_bytes_wy, next_intmap_seed, splitmix64};
 pub use marbhttp_header_secure::ContentRange;
 use marbhttp_header_secure::{
-    _swar::{is_ctl_byte, scan_quoted_checked, skip_ows, u64_dec_len, walk_quoted_pairs, HEX_LOWER, HEX_UPPER},
+    _swar::{is_ctl_byte, scan_quoted_checked, skip_ows, u64_dec_len, walk_quoted_pairs, word_has_mask, HEX_LOWER, HEX_UPPER},
     bail_if,
     binary_http::write_atomic,
     content_disposition::_parse_disposition_raw_strict,
@@ -879,15 +879,15 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
     pub fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MS<'a>, ME> {
         #[cfg(feature = "alloc")]
         if rules.rules.len() > RULE_INDEX_THRESHOLD {
-            let mut idx_box = self.rule_index.take();
-            if idx_box.as_ref().is_none_or(|idx| !idx.matches_slice(rules.rules)) {
-                idx_box = Some(alloc::boxed::Box::new(RuleIndex::build(rules.rules)));
-            }
+            let idx_box = match self.rule_index.take() {
+                Some(idx) if idx.matches_slice(rules.rules) => idx,
+                _ => alloc::boxed::Box::new(RuleIndex::build(rules.rules)),
+            };
             let res = {
-                let matcher = IndexedFieldRules { rules, index: idx_box.as_deref().unwrap() };
+                let matcher = IndexedFieldRules { rules, index: &idx_box };
                 self.step_inner(buf, Some(&matcher))
             };
-            self.rule_index = idx_box;
+            self.rule_index = Some(idx_box);
             return res.map_err(|e| self.latch(e));
         }
         self.step_inner(buf, Some(rules)).map_err(|e| self.latch(e))
@@ -1214,7 +1214,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             Err(_) => Err(ME::MalformedHeader),
         }
     }
-    #[inline(always)]
+    #[inline]
     fn finish_header<'a, M: MultipartRuleMatcher + ?Sized>(&mut self, buf: &'a [u8], col: usize, eol: usize, after: usize, rules: Option<&M>) -> Result<MS<'a>, ME> {
         let base = self.config.config();
         self.last_cd = CdCache::EMPTY;
@@ -1506,17 +1506,12 @@ pub fn parse_content_disposition(value: &[u8]) -> Result<ContentDisposition<'_>,
     let (disposition_type, name, filename, _, filename_ext) = _parse_disposition_raw_strict(value).map_err(|_| ME::InvalidContentDisposition)?;
     Ok(ContentDisposition { disposition_type, name, filename, filename_ext })
 }
-#[inline(always)]
-fn swar_has(w: u64, splat: u64) -> u64 {
-    let x = w ^ splat;
-    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
-}
 #[inline]
 fn scan_clean_quoted(s: &[u8]) -> usize {
     let mut i = 0;
     while i + 8 <= s.len() {
         let w = u64::from_ne_bytes([s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], s[i + 6], s[i + 7]]);
-        if ((w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080) | swar_has(w, 0x7F7F_7F7F_7F7F_7F7F) | swar_has(w, 0x2222_2222_2222_2222) | swar_has(w, 0x5C5C_5C5C_5C5C_5C5C)) != 0 {
+        if ((w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080) | word_has_mask(w, 0x7F) | word_has_mask(w, b'"') | word_has_mask(w, b'\\')) != 0 {
             break;
         }
         i += 8;

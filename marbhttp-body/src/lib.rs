@@ -1267,7 +1267,6 @@ const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_LT_0E: u64 = 0x0E0E_0E0E_0E0E_0E0E;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
-const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
 const CRLF_U16: u16 = u16::from_le_bytes(*b"\r\n");
 const CRLF2_U32: u32 = u32::from_le_bytes(*b"\r\n\r\n");
 const UNBOUNDED_FRAMING_CFG: BodyConfig = BodyConfig::new().with_max_body(u64::MAX);
@@ -1544,10 +1543,8 @@ pub(crate) fn find_two_bytes_simd(s0: &[u8], b0: u8, s1: &[u8], b1: u8) -> Optio
         }
         base += 32;
     }
-    let (sp0, sp1) = (SWAR_LO.wrapping_mul(b0 as u64), SWAR_LO.wrapping_mul(b1 as u64));
     for (a, b) in s0[base..n].as_chunks::<8>().0.iter().zip(s1[base..n].as_chunks::<8>().0.iter()) {
-        let (x0, x1) = (u64::from_le_bytes(*a) ^ sp0, u64::from_le_bytes(*b) ^ sp1);
-        let m = (x0.wrapping_sub(SWAR_LO) & !x0) & (x1.wrapping_sub(SWAR_LO) & !x1) & SWAR_HI;
+        let m = word_has_mask(u64::from_le_bytes(*a), b0) & word_has_mask(u64::from_le_bytes(*b), b1);
         if m != 0 {
             return Some(base + (m.trailing_zeros() >> 3) as usize);
         }
@@ -1918,7 +1915,7 @@ pub fn scan_bytes_swar<const COLON: bool>(s: &[u8]) -> usize {
             }
             if let Some(c) = r16.as_chunks::<8>().0.first() {
                 let w = u64::from_le_bytes(*c);
-                let m = ((w.wrapping_sub(SWAR_LT_0E) & !w) | ((w ^ SWAR_COLON).wrapping_sub(SWAR_LO) & !(w ^ SWAR_COLON))) & SWAR_HI;
+                let m = (w.wrapping_sub(SWAR_LT_0E) & !w & SWAR_HI) | word_has_mask(w, b':');
                 if m != 0 {
                     break 'find_col base + (m.trailing_zeros() >> 3) as usize;
                 }
@@ -1980,7 +1977,7 @@ fn eol_after(b: &[u8], s: &[u8], er: usize, st: bool) -> R<Option<usize>> {
     }
 }
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn scan_trailer_line_checked<const CHECK_CTL: bool>(buf: &[u8], pos: usize, strict_crlf: bool, max_line: usize) -> R<Option<(usize, usize, usize, bool)>> {
     let Some(s) = buf.get(pos..) else { return Ok(None) };
     let lim_s = &s[..s.len().min(max_line.saturating_add(1))];
@@ -2102,7 +2099,7 @@ impl SizeScanState {
     const fn new() -> Self {
         Self { pos: 0, ext_bytes: 0, sz: 0, phase: SizePhase::Hex, digits: 0 }
     }
-    #[inline(always)]
+    #[inline]
     fn scan_ext<'a>(&mut self, s: &'a [u8], me: usize, st: bool) -> R<(u64, &'a [u8])> {
         let (mut pos, mut ext, mut phase) = (self.pos, self.ext_bytes, self.phase);
         if phase == SizePhase::ExtPreName

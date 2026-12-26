@@ -559,7 +559,7 @@ where
         let cap = self.spill_cap();
         self.buf.refill_state(&mut self.inner, &mut self.eof, cap, |e| e, || io::Error::new(ErrorKind::InvalidData, "body framing buffer exhausted"))
     }
-    #[inline(always)]
+    #[inline]
     fn fill_window_with(&mut self, mut step_fn: impl for<'a> FnMut(&mut BodyDecoder<P>, &'a [u8], &mut std::vec::Vec<OwnedTrailer>) -> Result<Step<'a>, P::Error>) -> io::Result<bool> {
         loop {
             let (base_ptr, slice) = self.buf.base_and_slice();
@@ -601,7 +601,7 @@ where
     fn fill_window_non_chunked(&mut self) -> io::Result<bool> {
         self.fill_window_with(|d, s, _| d.step_non_chunked(s))
     }
-    #[inline(always)]
+    #[inline]
     fn coalesce_chunked(&mut self, mut rem_cap: usize, mut push: impl FnMut(&[u8])) -> io::Result<()> {
         while rem_cap > 0 && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
             let (base_ptr, slice) = self.buf.base_and_slice();

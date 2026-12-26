@@ -125,7 +125,7 @@ impl SseDecoder {
         self.total_bytes = next;
         Ok(())
     }
-    #[inline(always)]
+    #[inline]
     fn prepare_start(&mut self, buf: &[u8]) -> Result<Option<usize>, SE> {
         if matches!(self.state, SseState::Errored) {
             return Err(self.latched());
@@ -413,7 +413,7 @@ impl SseEncoder {
         let n = write_atomic(out, |out| write_prefixed_line(prefix, val, out))?;
         Ok(self.record(n))
     }
-    #[inline(always)]
+    #[inline]
     fn write_data_raw<const CHECK: bool, S: ByteSink + ?Sized>(
         wire_written: u64, data: &[u8], mut eol: Option<usize>, cfg: Option<&SseConfig>, counters: (&mut usize, &mut usize, &mut usize), out: &mut S,
     ) -> Result<(), SE> {
@@ -472,7 +472,7 @@ impl SseEncoder {
         }
         Ok(())
     }
-    #[inline(always)]
+    #[inline]
     fn encode_event_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, cfg: Option<&SseConfig>, mut fields: usize, mut ev_bytes: usize, mut c_bytes: usize, out: &mut S) -> Result<usize, SE> {
         let (base_wire, mut wire, mut base_len) = (self.wire_written, 0usize, 0usize);
         macro_rules! check_field {
