@@ -32,6 +32,7 @@ pub(crate) struct H2OutboundMeta {
     pub(crate) method: RequestMethod,
     pub(crate) status: u16,
     pub(crate) content_length: Option<u64>,
+    pub(crate) is_ext_connect: bool,
 }
 pub(crate) struct H2OutboundValidator<'a> {
     inner: OutboundHeaderValidator<'a>,
@@ -42,6 +43,7 @@ pub(crate) struct H2OutboundValidator<'a> {
     has_auth_or_host: bool,
     scheme_is_http: bool,
     resp_lt_300: bool,
+    has_protocol: bool,
 }
 impl<'a> H2OutboundValidator<'a> {
     #[inline]
@@ -55,14 +57,15 @@ impl<'a> H2OutboundValidator<'a> {
             H2OutboundKind::Response { .. } => OutboundMode::Response,
             H2OutboundKind::Trailers => OutboundMode::Trailers,
         };
-        Self { inner: OutboundHeaderValidator::new(mode), kind, cfg: eff_cfg, max_list, seen_regular: false, has_auth_or_host: false, scheme_is_http: false, resp_lt_300: false }
+        Self { inner: OutboundHeaderValidator::new(mode), kind, cfg: eff_cfg, max_list, seen_regular: false, has_auth_or_host: false, scheme_is_http: false, resp_lt_300: false, has_protocol: false }
     }
     #[inline(always)]
     pub(crate) fn push(&mut self, name: &[u8], value: &'a [u8]) -> Result<(), H2Error> {
         if name.first() == Some(&b':') {
             if let H2OutboundKind::Request { allow_connect_proto } = self.kind {
-                if !self.seen_regular && name == b":protocol" && !allow_connect_proto {
-                    return Err(H2Error::ProtocolError);
+                if !self.seen_regular && name == b":protocol" {
+                    ensure!(allow_connect_proto, H2Error::ProtocolError);
+                    self.has_protocol = true;
                 }
                 if name == b":authority" {
                     self.has_auth_or_host = true;
@@ -102,18 +105,18 @@ impl<'a> H2OutboundValidator<'a> {
                     return Err(H2Error::HeaderSecurity(SecureError::MissingHost));
                 }
                 ensure!(self.max_list.is_none_or(|lim| summary.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
-                Ok(H2OutboundMeta { method, status: 0, content_length: summary.content_length })
+                Ok(H2OutboundMeta { method, status: 0, content_length: summary.content_length, is_ext_connect: method == RequestMethod::Connect && self.has_protocol })
             }
             H2OutboundKind::Response { informational, is_connect } => {
                 let status = summary.status.unwrap_or(0);
                 ensure!(if informational { status < 200 } else { status >= 200 }, H2Error::InvalidPseudoHeader);
                 ensure!(!(is_connect && status < 300 && summary.content_length.is_some()), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
                 ensure!(self.max_list.is_none_or(|lim| summary.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
-                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: summary.content_length })
+                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: summary.content_length, is_ext_connect: false })
             }
             H2OutboundKind::Trailers => {
                 ensure!(self.max_list.is_none_or(|lim| summary.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
-                Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None })
+                Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false })
             }
         }
     }

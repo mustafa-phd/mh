@@ -300,6 +300,7 @@ pub(crate) const FLAG_WRITABLE_LINKED: u16 = 1 << 5;
 pub(crate) const FLAG_DATA_READY: u16 = 1 << 6;
 pub(crate) const FLAG_READY_LINKED: u16 = 1 << 7;
 const FLAG_HAS_OUT_CL: u16 = 1 << 8;
+const FLAG_EXT_CONNECT: u16 = 1 << 9;
 const LINKED_FLAGS: [u16; 2] = [FLAG_WRITABLE_LINKED, FLAG_READY_LINKED];
 #[inline(always)]
 const fn pack_method(m: RequestMethod) -> u16 {
@@ -420,6 +421,18 @@ impl StreamEntry {
         unpack_method(self.flags)
     }
     #[inline(always)]
+    pub(crate) const fn is_ext_connect(&self) -> bool {
+        (self.flags & FLAG_EXT_CONNECT) != 0
+    }
+    #[inline(always)]
+    pub(crate) fn set_ext_connect(&mut self, v: bool) {
+        if v {
+            self.flags |= FLAG_EXT_CONNECT;
+        } else {
+            self.flags &= !FLAG_EXT_CONNECT;
+        }
+    }
+    #[inline(always)]
     pub(crate) fn set_headers_received(&mut self) {
         self.flags |= FLAG_HEADERS_RECV;
     }
@@ -495,17 +508,17 @@ impl StreamEntry {
 pub(crate) struct StreamTable {
     inline: StreamEntry,
     overflow: Vec<StreamEntry>,
+    dir: Vec<u32>,
     index: Option<Box<IntMap<u32>>>,
     active: IntrusiveList<u32>,
     active_links: Vec<IntrusiveLink<u32>>,
     free_head: u32,
     count: u32,
-    dense_base: u32,
 }
 impl StreamTable {
     #[inline(always)]
     pub(crate) const fn new() -> Self {
-        Self { inline: StreamEntry::EMPTY, overflow: Vec::new(), index: None, active: IntrusiveList::EMPTY, active_links: Vec::new(), free_head: SLOT_NONE, count: 0, dense_base: 0 }
+        Self { inline: StreamEntry::EMPTY, overflow: Vec::new(), dir: Vec::new(), index: None, active: IntrusiveList::EMPTY, active_links: Vec::new(), free_head: SLOT_NONE, count: 0 }
     }
     #[inline(always)]
     pub(crate) const fn len(&self) -> usize {
@@ -565,26 +578,30 @@ impl StreamTable {
     }
     #[cold]
     #[inline(never)]
-    fn materialize_index(&mut self) -> &mut IntMap<u32> {
-        let Self { inline, overflow, index, active, active_links, .. } = self;
-        let idx = index.get_or_insert_with(|| Box::new(IntMap::new()));
-        if !active_links.is_empty() {
-            let mut cur = active.head();
-            while let Some(slot) = cur {
-                let e = if slot == 0 { &*inline } else { &overflow[(slot as usize) - INLINE_SLOTS] };
-                cur = u32::from_link(active_links[slot as usize].next);
-                if slot != 0 {
-                    idx.insert(e.sid as u64, slot);
-                }
-            }
-        } else {
-            for (i, e) in overflow.iter().enumerate() {
-                if e.sid != 0 {
-                    idx.insert(e.sid as u64, (INLINE_SLOTS + i) as u32);
+    fn rebuild_dir(&mut self, next_len: usize) {
+        let cap = next_len.next_power_of_two().max(64);
+        let mask = cap - 1;
+        self.dir.clear();
+        self.dir.resize(cap, SLOT_NONE);
+        if let Some(ix) = self.index.as_deref_mut() {
+            ix.clear();
+        }
+        let mut any_collision = false;
+        for (i, e) in self.overflow.iter().enumerate() {
+            if e.sid != 0 {
+                let slot = (INLINE_SLOTS + i) as u32;
+                let di = ((e.sid >> 1) as usize) & mask;
+                if self.dir[di] == SLOT_NONE {
+                    self.dir[di] = slot;
+                } else {
+                    self.index.get_or_insert_with(|| Box::new(IntMap::new())).insert(e.sid as u64, slot);
+                    any_collision = true;
                 }
             }
         }
-        idx
+        if !any_collision {
+            self.index = None;
+        }
     }
     #[cold]
     #[inline(never)]
@@ -596,17 +613,20 @@ impl StreamTable {
         if self.inline.sid == sid {
             return Some(0);
         }
-        if self.index.is_none() {
-            if self.dense_base != 0 && sid >= self.dense_base {
-                let d = sid - self.dense_base;
-                if (d & 1) == 0 {
-                    let idx = (d >> 1) as usize;
-                    return self.overflow.get(idx).and_then(|e| (e.sid == sid).then_some((INLINE_SLOTS + idx) as u32));
+        if !self.dir.is_empty() {
+            let s = self.dir[((sid >> 1) as usize) & (self.dir.len() - 1)];
+            if s != SLOT_NONE {
+                if self.overflow[(s as usize) - INLINE_SLOTS].sid == sid {
+                    return Some(s);
                 }
+            } else if self.index.is_none() {
+                return None;
             }
-            return None;
         }
-        self.lookup_index(sid)
+        if self.index.is_some() {
+            return self.lookup_index(sid);
+        }
+        None
     }
     #[inline(always)]
     pub(crate) fn slot_of(&self, sid: u32) -> Option<u32> {
@@ -662,26 +682,6 @@ impl StreamTable {
     }
     #[inline(always)]
     fn insert_overflow(&mut self, sid: u32, entry: StreamEntry) -> u32 {
-        if self.index.is_none() && self.free_head == SLOT_NONE {
-            let len = self.overflow.len();
-            if len == 0 {
-                self.dense_base = sid;
-            }
-            if (len as u32) < 0x4000_0000 && self.dense_base.wrapping_add((len as u32) << 1) == sid {
-                if len == self.overflow.capacity() {
-                    self.grow_overflow();
-                }
-                let slot = (INLINE_SLOTS + len) as u32;
-                self.overflow.push(entry);
-                self.count += 1;
-                return slot;
-            }
-        }
-        self.insert_overflow_indexed(sid, entry)
-    }
-    #[cold]
-    #[inline(never)]
-    fn insert_overflow_indexed(&mut self, sid: u32, entry: StreamEntry) -> u32 {
         let slot = if self.free_head != SLOT_NONE {
             let s = self.free_head;
             let idx = (s as usize) - INLINE_SLOTS;
@@ -699,10 +699,23 @@ impl StreamTable {
         if !self.active_links.is_empty() {
             self.link_active(slot);
         }
-        let ix = if self.index.is_none() { self.materialize_index() } else { self.index.as_deref_mut().unwrap() };
-        ix.insert(sid as u64, slot);
         self.count += 1;
+        if (self.count as usize) >= self.dir.len() {
+            self.rebuild_dir((self.count as usize) * 4);
+            return slot;
+        }
+        let di = ((sid >> 1) as usize) & (self.dir.len() - 1);
+        if self.dir[di] == SLOT_NONE {
+            self.dir[di] = slot;
+        } else {
+            self.insert_collision_cold(sid, slot);
+        }
         slot
+    }
+    #[cold]
+    #[inline(never)]
+    fn insert_collision_cold(&mut self, sid: u32, slot: u32) {
+        self.index.get_or_insert_with(|| Box::new(IntMap::new())).insert(sid as u64, slot);
     }
     #[cold]
     #[inline(never)]
@@ -739,8 +752,24 @@ impl StreamTable {
         self.overflow[idx].links[0].next = self.free_head;
         self.free_head = slot;
         self.count -= 1;
+        if !self.dir.is_empty() {
+            let di = ((old_sid >> 1) as usize) & (self.dir.len() - 1);
+            if self.dir[di] == slot {
+                self.dir[di] = SLOT_NONE;
+            }
+        }
+        if self.index.is_some() {
+            self.remove_collision_cold(old_sid);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn remove_collision_cold(&mut self, old_sid: u32) {
         if let Some(ix) = self.index.as_deref_mut() {
             ix.remove(old_sid as u64);
+            if ix.is_empty() {
+                self.index = None;
+            }
         }
     }
     #[inline]
@@ -816,7 +845,10 @@ impl StreamQueues {
         if self.inner.is_none() {
             return self.materialize_inner(table);
         }
-        self.inner.as_deref_mut().unwrap()
+        match self.inner.as_deref_mut() {
+            Some(inner) => inner,
+            None => unreachable!(),
+        }
     }
     #[inline(always)]
     pub(crate) fn next<const Q: usize>(&self, table: &StreamTable, conn_send_window: i32) -> Option<u32> {

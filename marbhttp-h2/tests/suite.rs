@@ -2019,7 +2019,7 @@ fn cycle20_wave4_parsing_priority_settings_and_outbound_bugs() {
     h2c_ok.extend_from_slice(b"\xff~aaaaaa\r\n\r\n");
     h2c_del.extend_from_slice(b"\xff\x7faaaaaa\r\n\r\n");
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &h2c_ok).unwrap().1.header_count, 5);
-    assert!(H2Connection::from_h2c_upgrade(H2Config::new(), &h2c_del).is_err());
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &h2c_del).unwrap_err(), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
     let mut cfg0 = H2Config::new();
     cfg0.max_frame_size = 0;
     assert!(H2Connection::from_h2c_upgrade(cfg0, &h2c_ok).is_ok());
@@ -2053,31 +2053,35 @@ fn cycle20_wave4_parsing_priority_settings_and_outbound_bugs() {
         ),
         (Err(H2Error::FrameSizeError), Err(H2Error::FrameSizeError), Err(H2Error::FrameSizeError))
     );
-    let bad_reqs: [&[(&[u8], &[u8])]; 10] = [
-        &[(b":method", b"CONNECT"), (b":authority", b"")],
-        &[(b":method", b"CONNECT"), (b":authority", b"example.com")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"user@example.com"), (b":path", b"/")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"no-slash")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"*")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/a b")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/"), (b"host", b"b.example")],
-        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/"), (b"content-length", b"abc")],
-        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/"), (b"content-length", b"1"), (b"content-length", b"2")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/"), (b"x_bad", b"1")],
+    type HdrList<'a> = &'a [(&'a [u8], &'a [u8])];
+    let bad_reqs: [(HdrList<'_>, H2Error); 10] = [
+        (&[(b":method", b"CONNECT"), (b":authority", b"")], H2Error::HeaderSecurity(SecureError::MalformedHost)),
+        (&[(b":method", b"CONNECT"), (b":authority", b"example.com")], H2Error::HeaderSecurity(SecureError::MalformedHost)),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"user@example.com"), (b":path", b"/")], H2Error::HeaderSecurity(SecureError::MalformedHost)),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"no-slash")], H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"*")], H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/a b")], H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/"), (b"host", b"b.example")], H2Error::HeaderSecurity(SecureError::HostAuthorityMismatch)),
+        (&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/"), (b"content-length", b"abc")], H2Error::HeaderSecurity(SecureError::MalformedContentLength)),
+        (
+            &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/"), (b"content-length", b"1"), (b"content-length", b"2")],
+            H2Error::HeaderSecurity(SecureError::DuplicateContentLength),
+        ),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/"), (b"x_bad", b"1")], H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName)),
     ];
-    for bad_req in bad_reqs {
-        assert!(c.send_request(bad_req, true, &mut w).is_err());
+    for (bad_req, exp) in bad_reqs {
+        assert_eq!(c.send_request(bad_req, true, &mut w), Err(exp));
     }
     assert!(c.send_request(&[(b":method", b"OPTIONS"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"*"), (b"host", b"A.EXAMPLE")], true, &mut w).is_ok());
     let mut s_out = srv();
     s_out.feed_frame(&hdr_f(1, true, true, &std_req(b"GET", b"/r"))).unwrap();
-    for bad_resp in [
-        &[(b":status".as_slice(), b"200".as_slice()), (b"content-length", b"bad")][..],
-        &[(b":status", b"200"), (b"content-length", b"1"), (b"content-length", b"1")],
-        &[(b":status", b"204"), (b"content-length", b"0")],
-        &[(b":status", b"200"), (b"x_bad", b"1")],
+    for (bad_resp, exp) in [
+        (&[(b":status".as_slice(), b"200".as_slice()), (b"content-length", b"bad")][..], H2Error::HeaderSecurity(SecureError::MalformedContentLength)),
+        (&[(b":status", b"200"), (b"content-length", b"1"), (b"content-length", b"1")], H2Error::HeaderSecurity(SecureError::DuplicateContentLength)),
+        (&[(b":status", b"204"), (b"content-length", b"0")], H2Error::HeaderSecurity(SecureError::UnexpectedBody)),
+        (&[(b":status", b"200"), (b"x_bad", b"1")], H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName)),
     ] {
-        assert!(s_out.send_response(1, bad_resp, true, &mut w).is_err());
+        assert_eq!(s_out.send_response(1, bad_resp, true, &mut w), Err(exp));
     }
 }
 #[test]
@@ -2217,23 +2221,35 @@ fn cycle20_wave4b_hpack_hash_fused_validation_and_single_frame_outbound() {
             d2.decode_into(&b, &mut s2, 65_536).unwrap();
             let head = validate_h2_request(&s2, &SecureConfig::default()).unwrap();
             assert_eq!((head.content_length, head.regular_start, head.header_count), (Some(64), 4, 6));
-            for cfg in [SecureConfig::default().with_max_target(4), SecureConfig::default().with_max_name(4), SecureConfig::default().with_max_headers(5), SecureConfig::default().with_max_value(2)] {
-                assert!(validate_h2_request(&s2, &cfg).is_err());
+            for (cfg, exp) in [
+                (SecureConfig::default().with_max_target(4), SecureError::TargetTooLarge),
+                (SecureConfig::default().with_max_name(4), SecureError::TooLarge),
+                (SecureConfig::default().with_max_headers(5), SecureError::TooLarge),
+                (SecureConfig::default().with_max_value(2), SecureError::TooLarge),
+            ] {
+                assert_eq!(validate_h2_request(&s2, &cfg), Err(H2Error::HeaderSecurity(exp)));
             }
         }
     }
-    let bad_cases: &[&[(&[u8], &[u8])]] = &[
-        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"content-length", b"10"), (b"content-length", b"10")],
-        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"content-length", b"10"), (b"content-length", b"20")],
-        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"content-length", b"abc")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"host", b"b.test")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/bad\x7fpath")],
+    type HdrList<'a> = &'a [(&'a [u8], &'a [u8])];
+    let bad_cases: &[(HdrList<'_>, H2Error)] = &[
+        (
+            &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"content-length", b"10"), (b"content-length", b"10")],
+            H2Error::HeaderSecurity(SecureError::DuplicateContentLength),
+        ),
+        (
+            &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"content-length", b"10"), (b"content-length", b"20")],
+            H2Error::HeaderSecurity(SecureError::DuplicateContentLength),
+        ),
+        (&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"content-length", b"abc")], H2Error::HeaderSecurity(SecureError::MalformedContentLength)),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"host", b"b.test")], H2Error::HeaderSecurity(SecureError::HostAuthorityMismatch)),
+        (&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/bad\x7fpath")], H2Error::InvalidHeaderValue),
     ];
-    for req in bad_cases {
+    for &(req, exp) in bad_cases {
         b.clear();
         e2.encode_into(req, &mut b);
         d2.decode_into(&b, &mut s2, 65_536).unwrap();
-        assert!(validate_h2_request(&s2, &SecureConfig::default()).is_err());
+        assert_eq!(validate_h2_request(&s2, &SecureConfig::default()), Err(exp));
     }
     let mut big_req: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"host", b"a.test"), (b"priority", b"u=1, i")];
     big_req.extend_from_slice(&pairs[..14]);
