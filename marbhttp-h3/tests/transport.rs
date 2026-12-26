@@ -535,4 +535,86 @@ marbhttp_header_secure::compact_items! {
     }).unwrap();
     assert!(saw_resp && saw_trl);
 }
+
+#[test] fn audit_pillar5_uni_stream_reset_stopped_and_stop_sending_bidi() {
+    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(4);
+    let (mut drv, mut tr) = drv_tr(srv_cfg(cfg));
+    drv.open_local_control_stream(&mut tr, 3).unwrap();
+    // Peer opens control stream 2 (critical) and an unknown uni stream 6 (non-critical)
+    feed_uni_ok(&mut drv, &mut tr, 2, &mk_uni(UniStreamType::Control, &mk_settings(&[
+        H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
+        H3Setting { id: H3SettingId::H3Datagram, value: 1 },
+        H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
+        H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 4 },
+    ])), false).unwrap();
+    feed_uni_ok(&mut drv, &mut tr, 6, &[0x21, 0xaa], false).unwrap();
+    assert_eq!(drv.tracked_uni_stream_count(), 1);
+    // Resetting non-critical uni stream 6 cleans it up cleanly without closing the connection
+    drv.process_event(&mut tr, TransportEvent::UniStreamReset { stream_id: 6, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}).unwrap();
+    assert_eq!(drv.tracked_uni_stream_count(), 0);
+    assert!(tr.closed.is_empty());
+    // Establish WebTransport session 0, then stall and stop local non-critical uni stream 7
+    let wt_req = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")]);
+    feed_bidi_ok(&mut drv, &mut tr, 0, &wt_req, false).unwrap();
+    drv.send_response(&mut tr, 0, &[(b":status", b"200")], None, false).unwrap();
+    tr.stall_uni = true;
+    drv.open_webtransport_uni_stream(&mut tr, 7, 0).unwrap();
+    assert!(drv.has_pending_writes());
+    drv.process_event(&mut tr, TransportEvent::UniStreamStopped { stream_id: 7, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}).unwrap();
+    assert!(!drv.has_pending_writes());
+    // stop_sending_bidi_stream emits STOP_SENDING without resetting the send side
+    drv.stop_sending_bidi_stream(&mut tr, 4, H3ErrorCode::RequestCancelled).unwrap();
+    assert_eq!(tr.stopped, vec![(4, H3ErrorCode::RequestCancelled)]);
+    assert!(tr.resets.is_empty());
+    // Resetting peer critical control stream 2 must close the connection with ClosedCriticalStream
+    assert_eq!(drv.process_event(&mut tr, TransportEvent::UniStreamReset { stream_id: 2, error_code: H3ErrorCode::NoError }, |_, _| {}), Err(H3Error::ClosedCriticalStream));
+    assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
+}
+
+#[cfg(feature = "tokio-quiche")]
+#[test] fn tokio_quiche_loopback_uni_reset_and_backpressure_isolation() {
+    use marbhttp_h3::{QuicTransport, TokioQuicheTransport}; use quiche_loopback::QuicheLoopback;
+    let mut pair = QuicheLoopback::new(false); pair.handshake();
+    let (mut cdrv, mut sdrv, mut scratch) = (H3TransportDriver::new(H3Connection::new_client(H3Config::new())), H3TransportDriver::new(H3Connection::new(H3Config::new())), [0u8; 4096]);
+    { let mut ctr = TokioQuicheTransport::new(&mut pair.client); ctr.sync_lifecycle(&mut cdrv).unwrap(); cdrv.open_local_control_stream(&mut ctr, 2).unwrap(); }
+    { let mut str_tr = TokioQuicheTransport::new(&mut pair.server); str_tr.sync_lifecycle(&mut sdrv).unwrap(); sdrv.open_local_control_stream(&mut str_tr, 3).unwrap(); }
+    pair.exchange();
+    { TokioQuicheTransport::new(&mut pair.server).poll_readable(&mut sdrv, &mut scratch, |_, _| {}).unwrap(); }
+    { TokioQuicheTransport::new(&mut pair.client).poll_readable(&mut cdrv, &mut scratch, |_, _| {}).unwrap(); }
+    // 1. Open and reset a non-critical GREASE uni stream -> server cleans up cleanly
+    { let mut ctr = TokioQuicheTransport::new(&mut pair.client); ctr.send_uni_stream(6, &[0x21, 0x01]).unwrap(); ctr.reset_stream(6, H3ErrorCode::RequestCancelled).unwrap(); }
+    pair.exchange();
+    { TokioQuicheTransport::new(&mut pair.server).poll_readable(&mut sdrv, &mut scratch, |_, _| {}).unwrap(); }
+    assert_eq!(sdrv.tracked_uni_stream_count(), 0);
+    assert_eq!(sdrv.connection().control_stream_id(), Some(2));
+    // 2. Large response exercising flow-control backpressure & flush_pending
+    { let mut ctr = TokioQuicheTransport::new(&mut pair.client); cdrv.send_request(&mut ctr, 0, &req4(b"GET", b"bp.example", b"/big"), None, true).unwrap(); }
+    pair.exchange();
+    let big_body = vec![0x5Au8; 64 * 1024];
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        str_tr.poll_readable(&mut sdrv, &mut scratch, |_, _| {}).unwrap();
+        sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], Some(&big_body), true).unwrap();
+    }
+    let mut rx_body = Vec::new();
+    let mut rx_fin = false;
+    for _ in 0..64 {
+        pair.exchange();
+        { let mut str_tr = TokioQuicheTransport::new(&mut pair.server); if sdrv.has_pending_writes() { sdrv.flush_pending(&mut str_tr).unwrap(); } }
+        pair.exchange();
+        {
+            TokioQuicheTransport::new(&mut pair.client).poll_readable(&mut cdrv, &mut scratch, |ev, _| match ev {
+                H3Event::Data { stream_id: 0, data, fin } => { rx_body.extend_from_slice(data); if fin { rx_fin = true; } }
+                H3Event::Response { stream_id: 0, fin: true, .. } => { rx_fin = true; }
+                _ => {}
+            }).unwrap();
+        }
+        if rx_fin && !sdrv.has_pending_writes() { break; }
+    }
+    assert!(rx_fin && rx_body == big_body && !sdrv.has_pending_writes());
+    // 3. Resetting client's critical control stream 2 -> server returns ClosedCriticalStream
+    { TokioQuicheTransport::new(&mut pair.client).reset_stream(2, H3ErrorCode::NoError).unwrap(); }
+    pair.exchange();
+    { assert_eq!(TokioQuicheTransport::new(&mut pair.server).poll_readable(&mut sdrv, &mut scratch, |_, _| {}), Err(H3Error::ClosedCriticalStream)); }
+}
 }
