@@ -572,4 +572,62 @@ mod multipart_cd_and_hash_guards {
             assert_eq!(parts[0].body, b"hello");
         }
     }
+
+    #[test]
+    fn rfc8187_single_pass_pct09_ctl_and_multipart_encoder_compact_size() {
+        assert!(core::mem::size_of::<marbhttp_body::multipart::MultipartEncoder>() <= 104);
+        let mut buf = [0u8; 64];
+        for bad in [
+            b"UTF-8''a%09b.txt".as_slice(),
+            b"utf-8'en'a%09b.txt",
+            b"UTF-8''a\tb.txt",
+            b"UTF-8''%00",
+            b"UTF-8''%0a",
+            b"UTF-8''%0d",
+            b"UTF-8''%1f",
+            b"UTF-8''%7f",
+            b"UTF-8''%7F",
+            b"UTF-8''bad%2",
+            b"UTF-8''bad%GG",
+            b"UTF-8''%C3%28",
+            b"UTF-8'-en'ok.txt",
+            b"UTF-8'en-'ok.txt",
+            b"UTF-8'en_US'ok.txt",
+            b"UTF-8'en",
+            b"ISO-8859-1''ok.txt",
+            b"UTF-8''bad space.txt",
+        ] {
+            assert_eq!(decode_rfc8187_utf8(bad, &mut buf), Err(MultipartError::InvalidContentDisposition), "expected reject for {bad:?}");
+        }
+        assert_eq!(parse_content_disposition(b"form-data; name=\"k\"; filename*=UTF-8''a%09b.txt"), Err(MultipartError::InvalidContentDisposition));
+        assert_eq!(decode_rfc8187_utf8(b"UTF-8''", &mut buf), Ok(""));
+        assert_eq!(decode_rfc8187_utf8(b"utf-8'en-US'hello%20caf%c3%a9.txt", &mut buf), Ok("hello café.txt"));
+        let mut small = [0u8; 4];
+        assert_eq!(decode_rfc8187_utf8(b"UTF-8''hello", &mut small), Err(MultipartError::SinkOverflow));
+        assert_eq!(decode_rfc8187_utf8(b"UTF-8''abcd%20", &mut small), Err(MultipartError::SinkOverflow));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn multipart_reader_oversized_spill_headers_rejected_and_valid_spill_accepted() {
+        use marbhttp_body::multipart::{MultipartReadError, MultipartReader};
+        use std::io::Cursor;
+
+        // Valid header larger than stack BUF (64B) but within max_part_header_line (256B) succeeds via SpillBuf.
+        let cfg = MultipartConfig::new().with_max_part_header_line(256).with_max_header_bytes_per_part(512);
+        let ok_val = vec![b'a'; 140];
+        let ok_wire = [b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\nX-Long: ".as_slice(), &ok_val, b"\r\n\r\nbody\r\n--b--\r\n"].concat();
+        let mut reader = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(ok_wire), b"b", cfg).unwrap();
+        let mut field = reader.next_field().unwrap().unwrap();
+        assert_eq!(field.name_str(), Some("f"));
+        assert_eq!(field.bytes().unwrap(), b"body");
+        assert!(reader.next_field().unwrap().is_none());
+
+        // Oversized header exceeding max_part_header_line while spilling past BUF (64B) fails with HeaderLineTooLong.
+        let bad_val = vec![b'z'; 300];
+        let bad_wire = [b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\nX-Long: ".as_slice(), &bad_val, b"\r\n\r\nbody\r\n--b--\r\n"].concat();
+        let mut reader2 = MultipartReader::<_, _, 64>::from_boundary(Cursor::new(bad_wire), b"b", cfg).unwrap();
+        let err = reader2.next_field().unwrap_err();
+        assert!(matches!(err, MultipartReadError::Multipart(MultipartError::HeaderLineTooLong)));
+    }
 }

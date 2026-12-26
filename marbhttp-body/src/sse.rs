@@ -101,20 +101,37 @@ compact_items! {
         #[doc = "Writes a `retry: <millis>\\n` line."] #[inline] pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE> { let mut tmp = [0u8; 20]; let mut s = SliceSink::new(&mut tmp); let _ = write_u64_sink(millis, &mut s); self.write_single(b"retry: ", s.as_slice(), out) } #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."] #[inline] pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> { if text.is_empty() { self.keep_alive(out) } else { self.write_single(b": ", text, out) } }
         #[doc = "Writes a keep-alive ping comment (`:\\n`)."] #[inline] pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { out.try_extend_from_slice(b":\n")?; Ok(self.record(2)) } #[doc = "Writes the blank event-dispatch line (`\\n`)."] #[inline] pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { out.try_push(b'\n')?; Ok(self.record(1)) }
         #[doc = "Atomically encodes a complete structured [`SseEvent`] (optional comment, event, id, retry, multi-line data, and terminating blank line) into `out`."]
-        pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> {
-            let saved = self.wire_written;
-            let res = write_atomic(out, |out| -> Result<(), SE> {
-                if let Some(c) = ev.comment { self.comment(c, out)?; }
-                if let Some(t) = ev.event { self.event(t, out)?; }
-                if let Some(id) = ev.id { self.id(id, out)?; }
-                if let Some(ms) = ev.retry { self.retry(ms, out)?; }
-                self.data(ev.data, out)?;
-                self.end_event(out)?;
-                Ok(())
-            });
-            if res.is_err() { self.wire_written = saved; }
-            res
-        } }
+        #[inline] pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> { encode_event_atomic(self, ev, out) } }
+    #[doc(hidden)] pub trait SseEventTarget: Copy {
+        #[doc = "Writes an optional comment line."] fn write_comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes an event type line."] fn write_event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes an event ID line."] fn write_id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes a retry delay line."] fn write_retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes event data lines."] fn write_data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SE>;
+        #[doc = "Writes the terminating blank line."] fn write_end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE>;
+    }
+    impl SseEventTarget for SseEncoder {
+        #[inline] fn write_comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> { self.comment(text, out) }
+        #[inline] fn write_event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SE> { self.event(event_type, out) }
+        #[inline] fn write_id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE> { self.id(id, out) }
+        #[inline] fn write_retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE> { self.retry(millis, out) }
+        #[inline] fn write_data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SE> { self.data(data, out) }
+        #[inline] fn write_end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { self.end_event(out) }
+    }
+    #[doc(hidden)] #[inline] pub fn encode_event_atomic<E: SseEventTarget, S: ByteSink + ?Sized>(enc: &mut E, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> {
+        let snap = *enc;
+        let res = write_atomic(out, |out| -> Result<(), SE> {
+            if let Some(c) = ev.comment { enc.write_comment(c, out)?; }
+            if let Some(t) = ev.event { enc.write_event(t, out)?; }
+            if let Some(id) = ev.id { enc.write_id(id, out)?; }
+            if let Some(ms) = ev.retry { enc.write_retry(ms, out)?; }
+            enc.write_data(ev.data, out)?;
+            enc.write_end_event(out)?;
+            Ok(())
+        });
+        if res.is_err() { *enc = snap; }
+        res
+    }
     #[cfg(feature = "alloc")]
     #[doc = "Owned WHATWG §9.2 Server-Sent Event assembled by [`SseEventDecoder`]."]
     #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]

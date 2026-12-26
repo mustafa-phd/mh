@@ -12,12 +12,12 @@
 //! ```
 
 use marbhttp_header_secure::{
-    _swar::{u64_dec_len, walk_quoted_pairs},
+    _swar::{is_ctl_byte, scan_quoted_checked, skip_ows, u64_dec_len, walk_quoted_pairs},
     bail_if,
     binary_http::write_atomic,
     compact_items,
-    content_disposition::{_parse_disposition_raw, _parse_ext_value, DispositionError},
-    doc_struct_enum, trim_ows, value_control_free, ByteSink, SinkOverflow, SliceSink, TE_TOKEN_CHARS,
+    content_disposition::_parse_disposition_raw,
+    doc_struct_enum, trim_ows, value_control_free, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS,
 };
 
 use crate::{find_byte_simd, find_two_bytes_simd, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name, HEX_UPPER};
@@ -199,8 +199,8 @@ compact_items! {
     type ParsedParam<'a> = (&'a [u8], &'a [u8], bool, &'a [u8]);
     #[inline] fn next_param<'a>(rest: &'a [u8], err: ME) -> Result<ParsedParam<'a>, ME> {
         let next_after = |s: &'a [u8]| -> Result<&'a [u8], ME> { let r = trim_ows(s); bail_if!(r.is_empty(), err); Ok(r) };
-        let eq = find_byte_simd(rest, b'=').ok_or(err)?; let (param, after_eq) = (trim_ows(&rest[..eq]), trim_ows(&rest[eq + 1..])); bail_if!(validate_token_name(param).is_none() || after_eq.is_empty(), err);
-        if after_eq[0] == b'"' { let (mut i, mut esc) = (1usize, false); while i < after_eq.len() { let b = after_eq[i]; bail_if!((b < 0x20 && b != b'\t') || b == 0x7F, err); if esc { esc = false; } else if b == b'\\' { esc = true; } else if b == b'"' { break; } i += 1; } bail_if!(i >= after_eq.len() || esc, err); let tail = trim_ows(&after_eq[i + 1..]); let next = if tail.is_empty() { b"".as_slice() } else { bail_if!(tail[0] != b';', err); next_after(&tail[1..])? }; Ok((param, &after_eq[1..i], true, next)) }
+        let eq = find_byte_simd(rest, b'=').ok_or(err)?; let (param, after_eq) = (trim_ows(&rest[..eq]), &rest[skip_ows(rest, eq + 1)..]); bail_if!(validate_token_name(param).is_none() || after_eq.is_empty(), err);
+        if after_eq[0] == b'"' { let (inner, nx, _) = scan_quoted_checked(after_eq, 1, is_ctl_byte, err, err)?; let tail = &after_eq[skip_ows(after_eq, nx)..]; let next = if tail.is_empty() { b"".as_slice() } else { bail_if!(tail[0] != b';', err); next_after(&tail[1..])? }; Ok((param, inner, true, next)) }
         else { let s = find_byte_simd(after_eq, b';').unwrap_or(after_eq.len()); let raw = trim_ows(&after_eq[..s]); bail_if!(raw.is_empty(), err); Ok((param, raw, false, if s < after_eq.len() { next_after(&after_eq[s + 1..])? } else { b"".as_slice() })) } }
     fn parse_multipart_ct_boundary(content_type: &[u8]) -> Result<(&[u8], bool), ME> {
         let rest = trim_ows(content_type); let semi = find_byte_simd(rest, b';').ok_or(ME::InvalidBoundary)?; let media = trim_ows(&rest[..semi]); let slash = find_byte_simd(media, b'/').ok_or(ME::InvalidBoundary)?;
@@ -210,18 +210,44 @@ compact_items! {
     #[doc = "Extracts and strictly validates the `boundary` parameter from a `Content-Type: multipart/...` header (zero-copy)."] pub fn extract_multipart_boundary(content_type: &[u8], max_len: usize) -> Result<&[u8], ME> { let (raw, quoted) = parse_multipart_ct_boundary(content_type)?; bail_if!(quoted && raw.contains(&b'\\'), ME::InvalidBoundary); validate_boundary(raw, max_len)?; Ok(raw) }
     #[doc = "Decodes an RFC 8187 `UTF-8'<lang>'<pct-encoded>` parameter value into `buf` with strict percent-escape, control-byte, and UTF-8 validation."]
     pub fn decode_rfc8187_utf8<'b>(ext_value: &[u8], buf: &'b mut [u8]) -> Result<&'b str, ME> {
-        let ext = _parse_ext_value(ext_value).map_err(|_| ME::InvalidContentDisposition)?;
-        bail_if!(!ext.charset.eq_ignore_ascii_case(b"utf-8") || ext_has_pct_tab(ext.value), ME::InvalidContentDisposition);
-        let mut sink = SliceSink::new(buf);
-        let n = ext.decode(&mut sink).map_err(|e| if e == DispositionError::BufferTooSmall { ME::SinkOverflow } else { ME::InvalidContentDisposition })?;
-        let out = &buf[..n];
-        bail_if!(has_ctl_byte(out), ME::InvalidContentDisposition);
-        core::str::from_utf8(out).map_err(|_| ME::InvalidContentDisposition)
+        bail_if!(ext_value.get(5) != Some(&b'\'') || !ext_value[..5].eq_ignore_ascii_case(b"utf-8"), ME::InvalidContentDisposition);
+        let mut i = 6usize;
+        while i < ext_value.len() && ext_value[i] != b'\'' {
+            let b = ext_value[i];
+            bail_if!(!b.is_ascii_alphanumeric() && b != b'-', ME::InvalidContentDisposition);
+            i += 1;
+        }
+        bail_if!(i >= ext_value.len(), ME::InvalidContentDisposition);
+        let lang = &ext_value[6..i];
+        bail_if!(!lang.is_empty() && (lang[0] == b'-' || lang[lang.len() - 1] == b'-'), ME::InvalidContentDisposition);
+        let val = &ext_value[i + 1..];
+        let (mut j, mut w) = (0usize, 0usize);
+        while j < val.len() {
+            let start = j;
+            while j < val.len() && (MP_LUT[val[j] as usize] & MP_ATTR) != 0 { j += 1; }
+            if j > start {
+                let run = j - start;
+                bail_if!(w + run > buf.len(), ME::SinkOverflow);
+                buf[w..w + run].copy_from_slice(&val[start..j]);
+                w += run;
+            }
+            if j == val.len() { break; }
+            bail_if!(val[j] != b'%' || j + 2 >= val.len(), ME::InvalidContentDisposition);
+            let (hi, lo) = (HEX_LUT[val[j + 1] as usize], HEX_LUT[val[j + 2] as usize]);
+            bail_if!(hi == 0xFF || lo == 0xFF, ME::InvalidContentDisposition);
+            let decoded = (hi << 4) | lo;
+            bail_if!(decoded < 0x20 || decoded == 0x7F, ME::InvalidContentDisposition);
+            bail_if!(w >= buf.len(), ME::SinkOverflow);
+            buf[w] = decoded;
+            w += 1;
+            j += 3;
+        }
+        core::str::from_utf8(&buf[..w]).map_err(|_| ME::InvalidContentDisposition)
     }
     #[doc = "Unescapes an RFC 9110 `quoted-string` payload (processing `\\<char>` escapes) into `buf`."]
     pub fn unescape_quoted_string<'b>(raw: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8], ME> {
         let mut w = 0usize;
-        walk_quoted_pairs(raw, |b| (b < 0x20 && b != b'\t') || b == 0x7F, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| { bail_if!(w >= buf.len(), ME::SinkOverflow); buf[w] = c; w += 1; Ok(()) })?;
+        walk_quoted_pairs(raw, is_ctl_byte, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| { bail_if!(w >= buf.len(), ME::SinkOverflow); buf[w] = c; w += 1; Ok(()) })?;
         Ok(&buf[..w])
     }
     impl ContentDisposition<'_> {
@@ -237,7 +263,7 @@ compact_items! {
         Ok(ContentDisposition { disposition_type, name, filename, filename_ext })
     }
     #[inline(always)] fn is_safe_quoted_param(s: &[u8]) -> bool { s.iter().all(|&b| (MP_LUT[b as usize] & MP_SAFE_Q) != 0 || b >= 0x80) }
-    #[inline(always)] const fn is_val_ctl_free_const(s: &[u8]) -> bool { let mut i = 0; while i < s.len() { if (s[i] < 0x20 && s[i] != b'\t') || s[i] == 0x7F { return false; } i += 1; } true }
+    #[inline(always)] const fn is_val_ctl_free_const(s: &[u8]) -> bool { let mut i = 0; while i < s.len() { if is_ctl_byte(s[i]) { return false; } i += 1; } true }
     #[inline] const fn escaped_quoted_len(s: &[u8]) -> Option<usize> { let (mut i, mut n) = (0usize, 0usize); while i < s.len() { let b = s[i]; if b < 0x20 || b == 0x7F { return None; } let add = if b == b'"' || b == b'\\' { 2 } else { 1 }; let Some(next) = n.checked_add(add) else { return None }; (n, i) = (next, i + 1); } Some(n) }
     #[inline] fn push_escaped_quoted<S: ByteSink + ?Sized>(s: &[u8], b: &mut BatchSink<'_, S>) -> Result<(), ME> { let mut i = 0; while i < s.len() { let start = i; while i < s.len() && ((MP_LUT[s[i] as usize] & MP_SAFE_Q) != 0 || s[i] >= 0x80) { i += 1; } if i > start { b.push(&s[start..i])?; }
         if i < s.len() { let c = s[i]; bail_if!(c < 0x20 || c == 0x7F, ME::InvalidField); b.push(&[b'\\', c])?; i += 1; } } Ok(()) }
@@ -253,16 +279,17 @@ compact_items! {
         #[inline] fn push_u64(&mut self, n: u64) -> Result<(), ME> { let mut tmp = [0u8; 20]; let mut s = marbhttp_header_secure::SliceSink::new(&mut tmp); let _ = marbhttp_header_secure::_swar::write_u64_sink(n, &mut s); self.push(s.as_slice()) }
     }
     macro_rules! cadd { ($a:expr $(, $b:expr)*) => {{ let mut v: u64 = $a; $(let Some(n) = v.checked_add($b) else { return None }; v = n;)* v }}; }
-    #[doc = "Stack-allocated, zero-copy streaming multipart encoder targeting any [`ByteSink`]."] #[derive(Clone, Copy)] pub struct MultipartEncoder { boundary: [u8; MAX_BOUNDARY_LEN], boundary_len: u8, parts_started: u64, wire_written: u64, finished: bool, scratch: [u8; 256] }
+    #[doc = "Stack-allocated, zero-copy streaming multipart encoder targeting any [`ByteSink`]."] #[derive(Clone, Copy)] pub struct MultipartEncoder { boundary: [u8; MAX_BOUNDARY_LEN], boundary_len: u8, parts_started: u64, wire_written: u64, finished: bool }
+    const _: () = assert!(core::mem::size_of::<MultipartEncoder>() <= 104);
     impl PartialEq for MultipartEncoder { #[inline] fn eq(&self, o: &Self) -> bool { self.boundary() == o.boundary() && self.parts_started == o.parts_started && self.wire_written == o.wire_written && self.finished == o.finished } }
     impl Eq for MultipartEncoder {}
     impl core::fmt::Debug for MultipartEncoder { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.debug_struct("MultipartEncoder").field("boundary", &self.boundary()).field("parts_started", &self.parts_started).field("wire_written", &self.wire_written).field("finished", &self.finished).finish() } }
     impl MultipartEncoder {
-        #[doc = "Creates a new multipart encoder after validating `boundary` per RFC 2046."] pub fn new(boundary: &[u8]) -> Result<Self, ME> { validate_boundary(boundary, MAX_BOUNDARY_LEN)?; let mut buf = [0u8; MAX_BOUNDARY_LEN]; buf[..boundary.len()].copy_from_slice(boundary); Ok(Self { boundary: buf, boundary_len: boundary.len() as u8, parts_started: 0, wire_written: 0, finished: false, scratch: [0u8; 256] }) }
+        #[doc = "Creates a new multipart encoder after validating `boundary` per RFC 2046."] pub fn new(boundary: &[u8]) -> Result<Self, ME> { validate_boundary(boundary, MAX_BOUNDARY_LEN)?; let mut buf = [0u8; MAX_BOUNDARY_LEN]; buf[..boundary.len()].copy_from_slice(boundary); Ok(Self { boundary: buf, boundary_len: boundary.len() as u8, parts_started: 0, wire_written: 0, finished: false }) }
         #[doc = "Resets the encoder for reuse on a new multipart stream with the same boundary."] #[inline] pub fn reset(&mut self) { (self.parts_started, self.wire_written, self.finished) = (0, 0, false); } #[doc = "Returns the validated boundary bytes."] #[inline(always)] pub const fn boundary(&self) -> &[u8] { self.boundary.split_at(self.boundary_len as usize).0 }
         #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.wire_written } #[doc = "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`."] #[inline(always)] pub const fn is_finished(&self) -> bool { self.finished }
         #[inline] fn write_headers_checked<'a, S: ByteSink + ?Sized>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, b: &mut BatchSink<'_, S>, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<(), ME> { for (n, v) in headers { check(n, validate_token_name(n).ok_or(ME::InvalidField)?, value_control_free(v))?; b.put(&[n, b": ", v, b"\r\n"])?; } Ok(()) }
-        #[inline] fn emit_part<S: ByteSink + ?Sized>(&mut self, out: &mut S, f: impl FnOnce(&mut BatchSink<'_, S>) -> Result<(), ME>) -> Result<usize, ME> { bail_if!(self.finished, ME::AlreadyFinished); let pre: &[u8] = if self.parts_started > 0 { b"\r\n--" } else { b"--" }; let (bnd, scratch) = (&self.boundary[..self.boundary_len as usize], &mut self.scratch); let n = write_atomic(out, |out| -> Result<(), ME> { let mut b = BatchSink::new(out, scratch); b.put(&[pre, bnd, b"\r\n"])?; f(&mut b)?; b.push(b"\r\n")?; b.flush() })?; (self.parts_started, self.wire_written) = (self.parts_started + 1, self.wire_written + n as u64); Ok(n) }
+        #[inline] fn emit_part<S: ByteSink + ?Sized>(&mut self, out: &mut S, f: impl FnOnce(&mut BatchSink<'_, S>) -> Result<(), ME>) -> Result<usize, ME> { bail_if!(self.finished, ME::AlreadyFinished); let pre: &[u8] = if self.parts_started > 0 { b"\r\n--" } else { b"--" }; let (bnd, mut scratch) = (&self.boundary[..self.boundary_len as usize], [0u8; 256]); let n = write_atomic(out, |out| -> Result<(), ME> { let mut b = BatchSink::new(out, &mut scratch); b.put(&[pre, bnd, b"\r\n"])?; f(&mut b)?; b.push(b"\r\n")?; b.flush() })?; (self.parts_started, self.wire_written) = (self.parts_started + 1, self.wire_written + n as u64); Ok(n) }
         #[doc(hidden)] #[inline] pub fn start_part_checked<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<usize, ME> { self.emit_part(out, |b| Self::write_headers_checked(headers, b, check)) }
         #[inline(always)] fn ctl_only(_: &[u8], _: bool, ok: bool) -> Result<(), ME> { ok.then_some(()).ok_or(ME::InvalidField) }
         #[inline] fn emit_form_part<'a, S: ByteSink + ?Sized>(&mut self, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>, write_cd: impl FnOnce(&mut BatchSink<'_, S>) -> Result<(), ME>) -> Result<usize, ME> { let mut has_ct = content_type.is_some(); self.emit_part(out, |b| { bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField); b.push(b"Content-Disposition: form-data; name=\"")?; write_cd(b)?; b.push(b"\r\n")?; if let Some(ct) = content_type { b.put(&[b"Content-Type: ", ct, b"\r\n"])?; } Self::write_headers_checked(extra_headers, b, |n, has_us, ctl_ok| { check(n, has_us, ctl_ok)?; bail_if!(n.eq_ignore_ascii_case(b"content-disposition"), ME::InvalidField); if n.eq_ignore_ascii_case(b"content-type") { bail_if!(has_ct, ME::InvalidField); has_ct = true; } Ok(()) }) }) }

@@ -1098,4 +1098,54 @@ mod secure_chunked_trailer_and_hash_guards {
         assert_eq!(validate_trailers(b"X_First: ok\r\nContent-Length: 5\r\n", &us_cfg), Err(SecureBodyError::TrailerFramingHeader));
         assert_eq!(validate_trailers(b"X_First: bad\x01\r\nX-Second: ok\r\n", &us_cfg), Err(SecureBodyError::TrailerMalformedValue));
     }
+
+    #[test]
+    fn compact_outbound_trailer_policies_size_and_enforcement() {
+        use marbhttp_body_secure::{EncodeError, Framing, ResumableTrailerEncoder, SecureAllowlistEncodePolicy, SliceSink};
+
+        assert!(core::mem::size_of::<SecureBodyConfig>() < 112);
+        assert!(core::mem::size_of::<SecureAllowlistEncodePolicy<'_>>() < 112);
+
+        let cfg = SecureBodyConfig::new().with_max_trailers(2).with_max_trailer_name(16);
+        let mut buf = [0u8; 128];
+
+        // SecureBodyConfig directly as EncodePolicy on marbhttp_body::ChunkedEncoder & BodyEncoder
+        let mut ce = marbhttp_body::ChunkedEncoder::with_policy(cfg);
+        let mut sink = SliceSink::new(&mut buf);
+        assert_eq!(ce.finish_with_trailers([(b"Content-Length".as_slice(), b"5".as_slice())], &mut sink), Err(EncodeError::ForbiddenTrailer));
+        assert_eq!(ce.finish_with_trailers([(b"X_Bad".as_slice(), b"1".as_slice())], &mut sink), Err(EncodeError::ForbiddenTrailer));
+        assert_eq!(ce.finish_with_trailers([(b"X-Too-Long-Trailer-Name".as_slice(), b"1".as_slice())], &mut sink), Err(EncodeError::InvalidTrailerName));
+        assert_eq!(ce.finish_with_trailers([(b"X-Ok".as_slice(), b"1".as_slice())], &mut sink), Ok(14));
+        assert_eq!(sink.as_slice(), b"0\r\nX-Ok: 1\r\n\r\n");
+
+        let mut be = marbhttp_body::BodyEncoder::with_policy(Framing::Chunked, cfg);
+        let mut sink2 = SliceSink::new(&mut buf);
+        be.write(b"hi", &mut sink2).unwrap();
+        assert_eq!(be.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice()), (b"X-B".as_slice(), b"2".as_slice()), (b"X-C".as_slice(), b"3".as_slice())], &mut sink2), Err(EncodeError::ForbiddenTrailer));
+        assert_eq!(be.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut sink2), Ok(13));
+
+        // SecureAllowlistEncodePolicy<'a> with borrowed TrailerAllowlist
+        let allow = TrailerAllowlist::from_slice(&[b"X-Digest"]);
+        let pol = cfg.with_encode_allowlist(&allow);
+        assert_hash_eq(pol);
+        assert_eq!(SecureAllowlistEncodePolicy::default().allowlist, None);
+        assert_eq!(pol, SecureAllowlistEncodePolicy::with_allowlist(cfg, &allow));
+
+        let mut ce2 = pol.chunked_encoder();
+        let mut sink3 = SliceSink::new(&mut buf);
+        assert_eq!(ce2.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut sink3), Err(EncodeError::ForbiddenTrailer));
+        assert_eq!(ce2.finish_with_trailers([(b"x-digest".as_slice(), b"sha256".as_slice())], &mut sink3), Ok(23));
+        assert_eq!(sink3.as_slice(), b"0\r\nx-digest: sha256\r\n\r\n");
+
+        let mut be2 = pol.body_encoder(Framing::Chunked);
+        let mut sink4 = SliceSink::new(&mut buf);
+        assert_eq!(be2.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut sink4), Err(EncodeError::ForbiddenTrailer));
+        assert_eq!(be2.finish_with_trailers([(b"X-Digest".as_slice(), b"ok".as_slice())], &mut sink4), Ok(19));
+
+        let mut rte: ResumableTrailerEncoder<'_, SecureAllowlistEncodePolicy<'_>> = pol.resumable_trailers(&[(b"X-Other", b"1")]);
+        assert_eq!(rte.write_to(&mut buf), Err(EncodeError::ForbiddenTrailer));
+        let mut rte_ok = pol.resumable_trailers(&[(b"X-Digest", b"ok")]);
+        let n = rte_ok.write_to(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"0\r\nX-Digest: ok\r\n\r\n");
+    }
 }
