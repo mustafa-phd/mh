@@ -1,6 +1,3 @@
-#[path = "../../marbhttp-body/tests/common/test_sink.rs"]
-mod test_sink;
-
 #[path = "../../marbhttp-body/tests/common/mod.rs"]
 mod common;
 
@@ -48,7 +45,7 @@ fn policy_precedence_swar_simd_trailers_and_iter() {
         validate_trailers(b"X_Bad;1: v\r\n", &c) => Err(E::TrailerUnderscore); validate_trailers(b"X_Bad;1: v\r\n", &len) => Err(E::TrailerMalformedName);
         drive_ch(lf, ns, 1).unwrap() => (b"hello".to_vec(), lf.len(), b"X-T: v\nX-U: w\n".to_vec());
     );
-    assert!(decode_secure_chunked_with(b"0\r\nX_Custom: v\r\n\r\n", &len, |_| {}).is_ok() && decode_secure_chunked_with(b"0\r\nX-V: ok\t\x80\xff\r\n\r\n", &c, |_| {}).is_ok());
+    eq!(decode_secure_chunked_with(b"0\r\nX_Custom: v\r\n\r\n", &len, |_| {}) => Ok(18); decode_secure_chunked_with(b"0\r\nX-V: ok\t\x80\xff\r\n\r\n", &c, |_| {}) => Ok(17));
     for ctrl in [0x00u8, 0x01, 0x08, 0x0B, 0x1F, 0x7F] {
         for pos in [0usize, 1, 7, 8, 15, 17, 39] {
             let mut raw = [b"X-Swar: ".as_slice(), &[b'a'; 41], b"\r\n"].concat();
@@ -100,7 +97,8 @@ fn rfc9110_6_5_1_forbidden_trailers_and_checked_outbound_encoders() {
     let svf = senc.frame_final_chunk(b"hi").unwrap();
     eq!(
         be.write(b"ok", &mut sink) => Ok(7); be.finish_with_trailers([(b"X-Digest".as_slice(), b"a".as_slice()), (b"Server-Timing".as_slice(), b"b".as_slice())], &mut sink) => Err(EE::ForbiddenTrailer);
-        be.finish_with_allowed_trailers([(b"X-Dyn".as_slice(), b"1".as_slice())], &[b"X-Dyn"], &mut sink) => Ok(15); be.is_finished() => true; drive_ch(sink.as_slice(), strict, 5).unwrap().0 => b"ok".to_vec();
+        be.finish_with_allowed_trailers([(b"X-Dyn".as_slice(), b"1".as_slice())], &[b"X-Dyn"], &mut sink) => Err(EE::ForbiddenTrailer);
+        be.finish_with_allowed_trailers([(b"X-Digest".as_slice(), b"1".as_slice())], &[b"X-Digest"], &mut sink) => Ok(18); be.is_finished() => true; drive_ch(sink.as_slice(), strict, 5).unwrap().0 => b"ok".to_vec();
         svf.slices() => [b"2\r\n".as_slice(), b"hi", b"\r\n0\r\n\r\n"]; svf.is_final() => true; senc.is_finished() => true;
         sbe.framing() => F::Chunked; sbe.frame_chunk(b"a").unwrap().slices() => [b"1\r\n".as_slice(), b"a", b"\r\n"]; sbe.frame_final_chunk(b"b").unwrap().slices() => [b"1\r\n".as_slice(), b"b", b"\r\n0\r\n\r\n"]; sbe.is_finished() => true;
         BodyEncoder::for_response(0, 200, M::Other, None).unwrap().framing() => F::CloseDelimited; BodyEncoder::for_request(0, None, true).map(|e| e.framing()) => Err(EE::InvalidFraming);
@@ -269,7 +267,7 @@ fn secure_chunked_pull_fast_path_datacrlf_terminal_and_overhead_boundaries() {
 }
 
 #[test]
-fn cycle16_wave2_secure_hardening_latching_and_o1_obfuscated_lookup() {
+fn secure_hardening_latching_and_o1_obfuscated_lookup() {
     let (strict, lenient) = (C::new(), C::new().with_strict_no_underscores(false));
     for n in [31usize, 32, 33, 64, 65] {
         let mut wire = b"1\r\na\r\n0\r\n".to_vec();
@@ -356,13 +354,13 @@ fn configurable_max_trailer_name_and_exact_max_trailer_line_crlf() {
         decode_secure_chunked_with(ok8, &small_name, |_| {}) => Ok(ok8.len()); validate_trailers(&ok8[3..ok8.len() - 2], &small_name) => Ok(());
         drive_ch(ok8, small_name, 5).unwrap().1 => ok8.len(); drive_ip(ok8, small_name, 5).unwrap().1 => ok8.len();
         validate_trailers(&bad9[3..bad9.len() - 2], &small_name) => Err(E::TrailerMalformedName); SecureTrailerIter::new(&bad9[3..bad9.len() - 2], small_name).next() => Some(Err(E::TrailerMalformedName));
-        encode_chunk_end_with_trailers_config([(b"X-Name08".as_slice(), b"v".as_slice())], &small_name, None, &mut SliceSink::new(&mut enc_buf)).is_ok() => true;
+        encode_chunk_end_with_trailers_config([(b"X-Name08".as_slice(), b"v".as_slice())], &small_name, None, &mut SliceSink::new(&mut enc_buf)) => Ok(18);
         encode_chunk_end_with_trailers_config([(b"X-Name009".as_slice(), b"v".as_slice())], &small_name, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::InvalidTrailerName);
         ChunkedEncoder::with_config(small_name).finish_with_trailers([(b"X-Name009".as_slice(), b"v".as_slice())], &mut SliceSink::new(&mut enc_buf)) => Err(EE::InvalidTrailerName);
         framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Name08", b"1")], 1, &small_name) => Ok(F::NoBody);
         framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Name009", b"1")], 1, &small_name) => Err(E::FramingConflict);
         decode_secure_chunked_with(&w300, &big_name, |_| {}) => Ok(w300.len()); validate_trailers(&w300[3..w300.len() - 2], &big_name) => Ok(()); drive_ch(&w300, big_name, 17).unwrap().1 => w300.len();
-        encode_chunk_end_with_trailers_config([(n300.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)).is_ok() => true;
+        encode_chunk_end_with_trailers_config([(n300.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)) => Ok(310);
         encode_chunk_end_with_trailers_config([(n301.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::InvalidTrailerName);
         encode_chunk_end_with_trailers_config([(b"X".as_slice(), b"v".as_slice())], &zero_name, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::InvalidTrailerName);
         decode_secure_chunked_with(line35_wire, &C::new().with_max_trailer_line(33), |_| {}) => Ok(line35_wire.len());
@@ -416,7 +414,7 @@ fn secure_no_duplicate_trailer_cb_and_combined_ext_budget() {
 }
 
 #[test]
-fn cycle20_wave1_secure_budgets_o1_allowlist_size_hint_keepalive_and_resumable() {
+fn secure_budgets_o1_allowlist_size_hint_keepalive_and_resumable() {
     let def = C::new();
     let (ext_ok, ext_bad, cfg_ext) = (b"1;abcd\r\na\r\n1;abcd\r\nb\r\n0\r\n\r\n", b"1;abcd\r\na\r\n1;abcd\r\nb\r\n1;abcd\r\nc\r\n0\r\n\r\n", C::new().with_max_extension(8).with_max_total_ext_bytes(10));
     let (trl_ok, trl_bad, cfg_trl) = (b"0\r\nX-A: 12345\r\nX-B: 67890\r\n\r\n", b"0\r\nX-A: 12345\r\nX-B: 67890\r\nX-C: abcde\r\n\r\n", C::new().with_max_trailer_line(32).with_max_total_trailer_bytes(24));
@@ -472,7 +470,7 @@ fn cycle20_wave1_secure_budgets_o1_allowlist_size_hint_keepalive_and_resumable()
 }
 
 #[test]
-fn cycle20_wave4_security_parity_allowlist_overflow_inplace_and_expect100() {
+fn secure_parity_allowlist_overflow_inplace_and_expect100() {
     let (def, lenient) = (C::new(), C::new().with_strict_no_underscores(false));
     for bad in [b"T_E".as_slice(), b"Keep_Alive", b"Proxy_Connection"] {
         eq!(framing_from_secure_request_headers([(bad, b"1".as_slice())], 1, &lenient) => Err(E::FramingConflict); validate_trailers(&[bad, b": 1\r\n"].concat(), &lenient) => Err(E::TrailerFramingHeader));
@@ -633,27 +631,11 @@ fn rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting() {
     );
 }
 
-mod wave9g_secure_ergonomics {
-    use marbhttp_body_secure::multipart::{parse_content_disposition, MultipartError, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
-    use marbhttp_body_secure::{framing_from_secure_request_headers, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SliceSink, Step};
+mod secure_expect_and_io_ergonomics {
+    use marbhttp_body_secure::{framing_from_secure_request_headers, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, Step};
     use marbhttp_header_secure::compact_items;
 
     compact_items! {
-        #[test] fn secure_multipart_from_content_type_and_utf8_encoder_roundtrip() {
-            let (ct, cfg) = (b"multipart/form-data; boundary=\"sec-wave9g-bnd\"", SecureMultipartConfig::new());
-            assert_eq!((SecureMultipartDecoder::from_content_type(b"text/plain; boundary=a", cfg).unwrap_err(), SecureMultipartDecoder::from_content_type(b"multipart/form-data; boundary=a; boundary=b", cfg).unwrap_err()), (MultipartError::InvalidBoundary, MultipartError::InvalidBoundary));
-            let (mut enc, mut buf) = (SecureMultipartEncoder::new(b"sec-wave9g-bnd", cfg).unwrap(), [0u8; 1024]); let mut sink = SliceSink::new(&mut buf);
-            assert_eq!((enc.start_form_part_utf8(b"file", Some("ok.txt"), None, [(b"X_Bad".as_slice(), b"1".as_slice())], &mut sink), sink.as_slice().len()), (Err(MultipartError::ForbiddenHeader), 0));
-            let orig = "secure-café-2026.txt";
-            enc.start_form_part_utf8(b"file", Some(orig), Some(b"text/plain"), [(b"X-Safe".as_slice(), b"yes".as_slice())], &mut sink).unwrap();
-            enc.write_body(b"payload", &mut sink).unwrap(); enc.finish(&mut sink).unwrap();
-            let mut dec = SecureMultipartDecoder::from_content_type(ct, cfg).unwrap(); assert_eq!(dec.boundary(), b"sec-wave9g-bnd");
-            let wire = sink.as_slice();
-            let (parts, cur) = crate::common::drive_mp_step(wire, usize::MAX, |b| dec.step(b), |n, v| (n.to_vec(), v.to_vec())).unwrap();
-            let cd_val = parts[0].0.iter().find(|(n, _)| n.eq_ignore_ascii_case(b"Content-Disposition")).unwrap().1.as_slice();
-            assert_eq!((cur, parts[0].1.as_slice(), parse_content_disposition(cd_val).unwrap().resolved_filename(&mut [0u8; 64]).unwrap()), (wire.len(), b"payload".as_slice(), Some(orig)));
-        }
-
         #[test] fn secure_expect_417_and_keep_alive_reset_latching() {
             let cfg = SecureBodyConfig::new();
             let bad = [(b"Host".as_slice(), b"example.com".as_slice()), (b"Content-Length".as_slice(), b"4".as_slice()), (b"Expect".as_slice(), b"unknown-token".as_slice())];
@@ -686,59 +668,8 @@ mod wave9g_secure_ergonomics {
     }
 }
 
-mod wave16_secure_guards {
-    use super::test_sink::TestSink;
-    use marbhttp_body_secure::{
-        decode_secure_chunked_with,
-        form::{FormError, SecureFormConfig, SecureFormEncoder},
-        multipart::{FieldRule, FormPartSpec, MultipartError, MultipartFieldRules, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder},
-        sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseError, SseStep},
-        validate_trailers, DrainStep, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureTrailerIter,
-    };
-
-    #[test]
-    fn secure_sse_comment_limit_matches_decoder_and_single_pass_data() {
-        let cfg = SecureSseConfig::new().with_max_comment_bytes(5);
-        let mut enc = SecureSseEncoder::new(cfg);
-        let mut wire = TestSink::default();
-        // 4-byte comment -> ": abcd\n" -> decoder strips ":" leaving " abcd" (5 bytes == limit)
-        enc.comment(b"abcd", &mut wire).unwrap();
-        assert_eq!(wire.0, b": abcd\n");
-        let mut dec = SecureSseDecoder::new(cfg);
-        assert_eq!(dec.step(&wire.0), Ok(SseStep::Comment { comment: b" abcd", consumed: 7 }));
-        // Next 1-byte comment exceeds cumulative limit of 5
-        assert_eq!(enc.comment(b"x", &mut wire), Err(SseError::CommentTooLarge));
-
-        // Fresh encoder: 5-byte comment would produce 6 decoder comment bytes -> rejected immediately
-        let mut enc2 = SecureSseEncoder::new(cfg);
-        let mut w2 = TestSink::default();
-        assert_eq!(enc2.comment(b"12345", &mut w2), Err(SseError::CommentTooLarge));
-        assert!(w2.0.is_empty());
-
-        // Single-pass data rollback on TooManyFields
-        let dcfg = SecureSseConfig::new().with_max_fields_per_event(2);
-        let mut denc = SecureSseEncoder::new(dcfg);
-        let mut dw = TestSink::default();
-        assert_eq!(denc.data(b"a\nb\nc", &mut dw), Err(SseError::TooManyFields));
-        assert!(dw.0.is_empty());
-        assert_eq!(denc.wire_written(), 0);
-        denc.data(b"a\r\nb", &mut dw).unwrap();
-        assert_eq!(dw.0, b"data: a\ndata: b\n");
-    }
-
-    #[test]
-    fn secure_form_encoder_single_pass_precedence_and_utf8() {
-        let cfg = SecureFormConfig::new().with_max_total_bytes(8);
-        let mut enc = SecureFormEncoder::new(cfg);
-        let mut out = TestSink::default();
-        // NUL takes precedence over InvalidUtf8 and TotalBytesTooLarge
-        assert_eq!(enc.field(b"a\xff\0", b"1234567890", &mut out), Err(FormError::NullByte));
-        assert_eq!(enc.field(b"a\xff", b"1234567890", &mut out), Err(FormError::InvalidUtf8));
-        assert_eq!(enc.field(b"abcd", b"12345", &mut out), Err(FormError::TotalBytesTooLarge));
-        assert!(out.0.is_empty());
-        enc.field(b"ok", b"12345", &mut out).unwrap();
-        assert_eq!(out.0, b"ok=12345");
-    }
+mod secure_trailer_drain_and_io_guards {
+    use marbhttp_body_secure::{decode_secure_chunked_with, validate_trailers, DrainStep, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureTrailerIter};
 
     #[test]
     fn secure_truncated_malformed_trailers_and_htab_simd() {
@@ -758,29 +689,6 @@ mod wave16_secure_guards {
 
         let bad_ctl = format!("X-Bad: a\t{}\x07b\r\n", "v".repeat(64));
         assert_eq!(validate_trailers(bad_ctl.as_bytes(), &cfg), Err(SecureBodyError::TrailerMalformedValue));
-    }
-
-    #[test]
-    fn secure_multipart_rules_and_encoder_ergonomics() {
-        let bnd = b"sec-bnd-1";
-        let mut enc = SecureMultipartEncoder::new(bnd, SecureMultipartConfig::new()).unwrap();
-        let mut ct = TestSink::default();
-        assert_eq!(enc.write_content_type(&mut ct).unwrap(), enc.content_type_len());
-        assert_eq!(ct.0, b"multipart/form-data; boundary=sec-bnd-1");
-
-        let specs = [FormPartSpec::new(b"doc", 4).with_filename(b"a\"b.txt")];
-        let wire_len = SecureMultipartEncoder::form_data_wire_len(bnd, &specs).unwrap();
-        let mut wire = TestSink::default();
-        enc.start_form_part_escaped(b"doc", Some(b"a\"b.txt"), None, [], &mut wire).unwrap();
-        enc.write_body(b"data", &mut wire).unwrap();
-        enc.finish(&mut wire).unwrap();
-        let wire = wire.0;
-        assert_eq!(wire.len() as u64, wire_len);
-
-        let rules = [FieldRule::new(b"doc").with_max_body(3)];
-        let fr = MultipartFieldRules::allowlist(&rules);
-        let mut dec = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
-        assert_eq!(crate::common::drive_mp_step(&wire, usize::MAX, |b| dec.step_with_rules(b, &fr), |_, _| ()), Err(MultipartError::PartBodyTooLarge));
     }
 
     #[test]
@@ -820,43 +728,7 @@ mod wave16_secure_guards {
     }
 
     #[test]
-    fn wave24b_struct_packing_tight_form_budget_and_slow_trailer_precedence() {
-        use core::mem::size_of;
-        use marbhttp_body_secure::{form::SecureFormDecoder, SliceSink};
-
-        // Struct packing: SecureFormDecoder (-40B), SecureSseDecoder (-40B), SecureMultipartDecoder (-88B)
-        assert_eq!(size_of::<SecureFormDecoder>(), size_of::<marbhttp_body::form::FormDecoder>());
-        assert_eq!(size_of::<SecureSseDecoder>(), size_of::<marbhttp_body::sse::SseDecoder>());
-        assert!(size_of::<SecureMultipartDecoder>() <= size_of::<marbhttp_body::multipart::MultipartDecoder>() + 16);
-
-        const FORM_CFG: SecureFormConfig = SecureFormConfig::new().with_max_fields(12);
-        const FORM_DEC: SecureFormDecoder = SecureFormDecoder::new(FORM_CFG);
-        assert_eq!(FORM_DEC.secure_config(), FORM_CFG);
-        assert_eq!(FORM_DEC.config(), FORM_CFG.inner);
-
-        const SSE_CFG: SecureSseConfig = SecureSseConfig::new().with_max_line_bytes(1024);
-        const SSE_DEC: SecureSseDecoder = SecureSseDecoder::new(SSE_CFG);
-        assert_eq!(SSE_DEC.secure_config(), SSE_CFG);
-        assert_eq!(SSE_DEC.config(), SSE_CFG.inner);
-
-        let mp_cfg = SecureMultipartConfig::new().with_max_header_name(64).with_strict_no_underscores(false);
-        let mp_dec = SecureMultipartDecoder::new(b"b", mp_cfg).unwrap();
-        assert_eq!(mp_dec.secure_config(), mp_cfg);
-        assert_eq!(mp_dec.config(), mp_cfg.inner);
-
-        // Tight-budget FormEncoder valid write and small-sink precedence
-        let fcfg = SecureFormConfig::new().with_max_total_bytes(10);
-        let mut fenc = SecureFormEncoder::new(fcfg);
-        let mut tiny = [0u8; 4];
-        assert_eq!(fenc.field(b"a\xff\0", b"1234567890", &mut SliceSink::new(&mut tiny)), Err(FormError::NullByte));
-        assert_eq!(fenc.field(b"a\xff", b"1234567890", &mut SliceSink::new(&mut tiny)), Err(FormError::InvalidUtf8));
-        assert_eq!(fenc.field(b"a b", b"12345678", &mut SliceSink::new(&mut tiny)), Err(FormError::TotalBytesTooLarge));
-        assert_eq!(fenc.field(b"a b", b"12", &mut SliceSink::new(&mut tiny)), Err(FormError::SinkOverflow));
-        let mut out = TestSink::default();
-        assert_eq!(fenc.field(b"a b", b"123456", &mut out), Ok(10));
-        assert_eq!(out.0, b"a+b=123456");
-
-        // Slow trailer validation error precedence with CTL bytes
+    fn secure_slow_trailer_validation_precedence() {
         let tcfg = SecureBodyConfig::new().with_max_trailer_line(32);
         assert_eq!(validate_trailers(b"Host: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerFramingHeader));
         assert_eq!(validate_trailers(b"X_Bad: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerUnderscore));
@@ -868,12 +740,8 @@ mod wave16_secure_guards {
     }
 }
 
-mod wave25b_secure_guards {
-    use marbhttp_body::multipart::MultipartError;
-    use marbhttp_body::sse::{SseError, SseStep};
-    use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
-    use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseDecoder};
-    use marbhttp_body_secure::{validate_trailers, Framing, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureTrailerIter, SliceSink, Step};
+mod secure_long_hex_overhead_and_short_trailer_guards {
+    use marbhttp_body_secure::{validate_trailers, Framing, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureTrailerIter, Step};
     use marbhttp_header_secure::compact_items;
 
     compact_items! {
@@ -938,44 +806,13 @@ mod wave25b_secure_guards {
             assert_eq!(err, Some(SecureBodyError::OverheadTooLarge));
         }
 
-        #[test] fn secure_sse_limits_on_split_and_buffered_paths() {
-            let mut dec = SecureSseDecoder::new(SecureSseConfig::new().with_max_line_bytes(16));
-            assert_eq!(dec.step(&[b'a'; 10]), Ok(SseStep::Incomplete { consumed: 0 }));
-            assert_eq!(dec.step(&[b'a'; 17]), Err(SseError::LineTooLong));
-
-            let mut dec2 = SecureSseDecoder::new(SecureSseConfig::new().with_max_stream_bytes(20));
-            assert_eq!(dec2.step(b"data: 123456\n"), Ok(SseStep::Data { data: b"123456", consumed: 13 }));
-            assert_eq!(dec2.step(b"data: 789012"), Err(SseError::StreamTooLarge));
-
-            let mut dec3 = SecureSseDecoder::new(SecureSseConfig::new().with_max_comment_bytes(8));
-            assert_eq!(dec3.step(b":123456789"), Err(SseError::CommentTooLarge));
-
-            let mut dec4 = SecureSseDecoder::new(SecureSseConfig::new().with_max_event_bytes(20));
-            assert_eq!(dec4.step(b"data: 12345678\n"), Ok(SseStep::Data { data: b"12345678", consumed: 15 }));
-            assert_eq!(dec4.step(b"data: 90123"), Err(SseError::EventTooLarge));
-        }
-
-        #[test] fn secure_short_trailers_and_multipart_controls() {
+        #[test] fn secure_short_trailers_validation() {
             let cfg = SecureBodyConfig::new();
             let short_trls = b"a: 1\r\nx-b: 2\r\nx-16-byte-hdr: val\r\n";
             assert_eq!(validate_trailers(short_trls, &cfg), Ok(()));
             let count = SecureTrailerIter::new(short_trls, cfg).collect::<Result<Vec<_>, _>>().unwrap().len();
             assert_eq!(count, 3);
             assert_eq!(validate_trailers(b"a: 1\x7f\r\n", &cfg), Err(SecureBodyError::TrailerMalformedValue));
-
-            let bnd = b"----SecBoundary12345";
-            let body = b"{\"k\":\"v\"}\r\n".repeat(4000);
-            let wire = [b"--".as_slice(), bnd, b"\r\nContent-Disposition: form-data; name=\"d\"\r\n\r\n", &body, b"\r\n--", bnd, b"--\r\n"].concat();
-            let mut mdec = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
-            let (parts, _) = crate::common::drive_mp_step(&wire, usize::MAX, |b| mdec.step(b), |_, _| ()).unwrap();
-            assert!(mdec.is_done() && parts[0].1 == body);
-
-            for bad in ["a\0b.txt", "a\tb.txt", "a\rb.txt", "a\nb.txt", "a\x7fb.txt"] {
-                let mut enc = SecureMultipartEncoder::new(b"bnd", SecureMultipartConfig::new()).unwrap();
-                let mut buf = [0u8; 256];
-                let mut sink = SliceSink::new(&mut buf);
-                assert_eq!(enc.start_form_part_utf8(b"f", Some(bad), None, [], &mut sink), Err(MultipartError::InvalidField));
-            }
         }
     }
 }
@@ -1017,8 +854,8 @@ mod secure_chunked_trailer_and_hash_guards {
                 assert_eq!(marbhttp_body::ChunkedDecoder::new(acfg).step(&wire), Err(SecureBodyError::TrailerFramingHeader), "allowlist pull mismatch for {h:?}");
             } else {
                 assert_eq!(validate_trailers(&block, &cfg), Ok(()), "expected allowed for {h:?}");
-                assert!(TrailerAllowlist::from_trailer_header(name).is_ok(), "from_trailer_header mismatch for {h:?}");
-                assert!(marbhttp_body::ChunkedDecoder::new(acfg).step(&wire).is_ok(), "allowlist pull mismatch for {h:?}");
+                assert_eq!(TrailerAllowlist::from_trailer_header(name), Ok(allow), "from_trailer_header mismatch for {h:?}");
+                assert_eq!(marbhttp_body::ChunkedDecoder::new(acfg).step(&wire), Ok(marbhttp_body::Step::End { trailers: &block, consumed: wire.len() }), "allowlist pull mismatch for {h:?}");
             }
         }
         // Non-KnownHeader RFC 9110 §6.5.1 forbidden names remain rejected
@@ -1109,5 +946,98 @@ mod secure_chunked_trailer_and_hash_guards {
         let mut rte_ok = pol.resumable_trailers(&[(b"X-Digest", b"ok")]);
         let n = rte_ok.write_to(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"0\r\nX-Digest: ok\r\n\r\n");
+
+        // SecureBodyConfig::with_optional_encode_allowlist (Some vs None)
+        let opt_some = cfg.with_optional_encode_allowlist(Some(&allow));
+        assert_eq!(opt_some, pol);
+        let opt_none = cfg.with_optional_encode_allowlist(None);
+        assert_eq!(opt_none.allowlist, None);
+        let mut ce_none = opt_none.chunked_encoder();
+        let mut sink5 = SliceSink::new(&mut buf);
+        assert_eq!(ce_none.finish_with_trailers([(b"X-Any".as_slice(), b"1".as_slice())], &mut sink5), Ok(15));
+        assert_eq!(sink5.as_slice(), b"0\r\nX-Any: 1\r\n\r\n");
+    }
+
+    #[test]
+    fn finish_with_allowed_trailers_intersects_policy_and_fails_closed_on_overflow() {
+        use marbhttp_body_secure::{EncodeError, Framing, SecureBodyEncoder, SecureChunkedEncoder, SliceSink};
+
+        const TOO_MANY_17_NAMES: &[&[u8]] = &[b"X-A00", b"X-A01", b"X-A02", b"X-A03", b"X-A04", b"X-A05", b"X-A06", b"X-A07", b"X-A08", b"X-A09", b"X-A10", b"X-A11", b"X-A12", b"X-A13", b"X-A14", b"X-A15", b"X-A16"];
+        static POLICY_ALLOW: &[&[u8]] = &[b"X-Alpha", b"X-Beta"];
+        let mut buf = [0u8; 128];
+
+        // Overflowed policy allowlist must fail closed even when runtime allowlist permits the trailer
+        assert_eq!(
+            SecureChunkedEncoder::new().with_trailer_allowlist(TOO_MANY_17_NAMES).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], &mut SliceSink::new(&mut buf)),
+            Err(EncodeError::ForbiddenTrailer)
+        );
+        assert_eq!(
+            SecureBodyEncoder::new(Framing::Chunked).with_trailer_allowlist(TOO_MANY_17_NAMES).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], &mut SliceSink::new(&mut buf)),
+            Err(EncodeError::ForbiddenTrailer)
+        );
+
+        // Intersection semantics on SecureChunkedEncoder: policy={X-Alpha, X-Beta}, runtime={X-Beta, X-Gamma}
+        let mut ce = SecureChunkedEncoder::new().with_trailer_allowlist(POLICY_ALLOW);
+        assert_eq!(ce.finish_with_allowed_trailers([(b"X-Alpha".as_slice(), b"1".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+        assert_eq!(ce.finish_with_allowed_trailers([(b"X-Gamma".as_slice(), b"1".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+        let mut sink = SliceSink::new(&mut buf);
+        assert_eq!(ce.finish_with_allowed_trailers([(b"X-Beta".as_slice(), b"ok".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut sink), Ok(17));
+        assert_eq!(sink.as_slice(), b"0\r\nX-Beta: ok\r\n\r\n");
+
+        // Intersection semantics on SecureBodyEncoder
+        let mut be = SecureBodyEncoder::new(Framing::Chunked).with_trailer_allowlist(POLICY_ALLOW);
+        assert_eq!(be.finish_with_allowed_trailers([(b"X-Alpha".as_slice(), b"1".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+        assert_eq!(be.finish_with_allowed_trailers([(b"X-Gamma".as_slice(), b"1".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+        let mut sink2 = SliceSink::new(&mut buf);
+        assert_eq!(be.finish_with_allowed_trailers([(b"X-Beta".as_slice(), b"ok".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut sink2), Ok(17));
+        assert_eq!(sink2.as_slice(), b"0\r\nX-Beta: ok\r\n\r\n");
+    }
+
+    #[test]
+    fn extend_from_trailer_header_is_atomic_on_error_and_fails_closed_on_overflow() {
+        // Empty allowlist stays clean on forbidden or malformed later token
+        let mut allow = TrailerAllowlist::empty();
+        assert_eq!(allow.extend_from_trailer_header(b"X-Good, Content-Length"), Err(SecureBodyError::TrailerFramingHeader));
+        assert!(!allow.contains(b"X-Good") && !allow.is_overflowed());
+
+        assert_eq!(allow.extend_from_trailer_header(b"X-Good, Bad Name"), Err(SecureBodyError::TrailerMalformedName));
+        assert!(!allow.contains(b"X-Good") && !allow.is_overflowed());
+
+        // Existing entries are preserved untouched on error
+        allow.extend_from_trailer_header(b"X-Existing").unwrap();
+        assert_eq!(allow.extend_from_trailer_header(b"X-New, Host"), Err(SecureBodyError::TrailerFramingHeader));
+        assert!(allow.contains(b"X-Existing") && !allow.contains(b"X-New") && !allow.is_overflowed());
+
+        // Custom-slot overflow fails closed
+        let overflow_hdr = b"X-01, X-02, X-03, X-04, X-05, X-06, X-07, X-08, X-09, X-10, X-11, X-12, X-13, X-14, X-15, X-16";
+        assert_eq!(allow.extend_from_trailer_header(overflow_hdr), Err(SecureBodyError::MalformedTrailer));
+        assert!(allow.is_overflowed() && !allow.contains(b"X-Existing") && !allow.contains(b"X-01"));
+    }
+
+    #[test]
+    fn secure_encoder_wrappers_cover_all_encode_error_variants() {
+        use marbhttp_body_secure::{EncodeError, Framing, RequestMethod, SecureBodyEncoder, SecureChunkedEncoder, SliceSink};
+
+        let mut tiny = [0u8; 4];
+        let mut buf = [0u8; 64];
+
+        // SinkOverflow
+        let mut ce = SecureChunkedEncoder::new();
+        assert_eq!(ce.write_chunk(b"hello", &mut SliceSink::new(&mut tiny)), Err(EncodeError::SinkOverflow));
+        // InvalidTrailerName & InvalidTrailerValue & ForbiddenTrailer
+        assert_eq!(ce.finish_with_trailers([(b"Bad Name".as_slice(), b"v".as_slice())], &mut SliceSink::new(&mut buf)), Err(EncodeError::InvalidTrailerName));
+        assert_eq!(ce.finish_with_trailers([(b"X-Ok".as_slice(), b"bad\r\n".as_slice())], &mut SliceSink::new(&mut buf)), Err(EncodeError::InvalidTrailerValue));
+        assert_eq!(ce.finish_with_trailers([(b"Host".as_slice(), b"evil".as_slice())], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+        // AlreadyFinished
+        assert_eq!(ce.finish(&mut SliceSink::new(&mut buf)), Ok(5));
+        assert_eq!(ce.write_chunk(b"x", &mut SliceSink::new(&mut buf)), Err(EncodeError::AlreadyFinished));
+
+        // LengthOverflow & IncompleteBody & InvalidFraming via SecureBodyEncoder
+        let mut be = SecureBodyEncoder::new(Framing::ContentLength(4));
+        assert_eq!(be.write(b"12345", &mut SliceSink::new(&mut buf)), Err(EncodeError::LengthOverflow));
+        assert_eq!(be.write(b"12", &mut SliceSink::new(&mut buf)), Ok(2));
+        assert_eq!(be.finish(&mut SliceSink::new(&mut buf)), Err(EncodeError::IncompleteBody));
+        assert_eq!(SecureBodyEncoder::for_response(1, 204, RequestMethod::Other, Some(5)), Err(EncodeError::InvalidFraming));
+        assert_eq!(SecureBodyEncoder::for_request(0, None, true), Err(EncodeError::InvalidFraming));
     }
 }

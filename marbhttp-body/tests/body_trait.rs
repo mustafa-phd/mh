@@ -91,6 +91,42 @@ fn body_empty_full_limited_and_map_frame_no_std_core() {
     assert_hash_eq(BodyFrame::<&[u8], ()>::Data(b"x"));
     assert_hash_eq(Empty::<&[u8], ()>::new());
     assert_hash_eq(Full::new(b"hi".as_slice()));
+
+    // BodyFrame helpers: is_data, is_trailers, data_ref, trailers_ref, into_data, into_trailers
+    let df: BodyFrame<&[u8], TrailerSlice<'_>> = BodyFrame::Data(b"chunk");
+    assert!(df.is_data() && !df.is_trailers());
+    assert_eq!(df.data_ref(), Some(&b"chunk".as_slice()));
+    assert_eq!(df.trailers_ref(), None);
+    assert_eq!(df.into_data(), Ok(b"chunk".as_slice()));
+    assert_eq!(df.into_trailers(), Err(df));
+
+    let tf: BodyFrame<&[u8], TrailerSlice<'_>> = BodyFrame::Trailers(trls);
+    assert!(!tf.is_data() && tf.is_trailers());
+    assert_eq!(tf.data_ref(), None);
+    assert_eq!(tf.trailers_ref(), Some(&trls));
+    assert_eq!(tf.into_trailers(), Ok(trls));
+    assert_eq!(tf.into_data(), Err(tf));
+
+    // Limited::get_mut & MapFrame::get_mut
+    let mut lim_mut = Limited::new(MultiFrameBody { frames: &frames, idx: 0 }, 10);
+    lim_mut.get_mut().idx = 1;
+    assert_eq!(lim_mut.next_frame(), Ok(Some(BodyFrame::Data(b"lo".as_slice()))));
+    let mut map_mut = MapFrame::new(MultiFrameBody { frames: &frames, idx: 0 }, |f| f);
+    map_mut.get_mut().idx = 2;
+    assert_eq!(map_mut.next_frame(), Ok(Some(BodyFrame::Trailers(trls))));
+
+    // LimitedError::Inner propagates inner body errors
+    struct FailingBody;
+    impl Body for FailingBody {
+        type Data = &'static [u8];
+        type Trailers = ();
+        type Error = &'static str;
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            Err("boom")
+        }
+    }
+    let mut lim_err = Limited::new(FailingBody, 16);
+    assert_eq!(lim_err.next_frame(), Err(LimitedError::Inner("boom")));
 }
 
 #[cfg(feature = "alloc")]

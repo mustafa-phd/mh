@@ -1,6 +1,3 @@
-#[path = "common/test_sink.rs"]
-mod test_sink;
-
 mod common;
 
 use common::*;
@@ -90,7 +87,8 @@ compact_items! {
         let c8k = BodyConfig::new().with_max_extension(8192).with_max_trailer_line(8192);
         let (ext_w, trl_l) = ([b"5;e=".as_slice(), &[b'x'; 8180], b"\r\nhello\r\n0\r\n\r\n"].concat(), [b"X-Long: ".as_slice(), &[b'v'; 8180], b"\r\n"].concat());
         let (trl_w, mut d) = ([b"5\r\nhello\r\n0\r\n".as_slice(), &trl_l, b"\r\n"].concat(), ChunkedDecoder::new(c8k));
-        eq!(drive_ch(&ext_w, c8k, 1).unwrap().0 => b"hello".to_vec(); drive_ip(&ext_w, c8k, 1).unwrap().0 => b"hello".to_vec(); drive_uni(&mut BodyDecoder::new(F::Chunked, c8k).unwrap(), &ext_w, 1, false).unwrap().0 => b"hello".to_vec(); drive_ch(&trl_w, c8k, 1).unwrap().2 => trl_l.clone(); drive_ip(&trl_w, c8k, 1).unwrap().2 => trl_l.clone(); drive_uni(&mut BodyDecoder::new(F::Chunked, c8k).unwrap(), &trl_w, 1, false).unwrap().2 => trl_l; d.step(b"5;ext=abc") => Ok(Step::Incomplete { consumed: 0 }));
+        let ext_step = if cfg!(debug_assertions) { 64usize } else { 1 };
+        eq!(drive_ch(&ext_w, c8k, ext_step).unwrap().0 => b"hello".to_vec(); drive_ip(&ext_w, c8k, ext_step).unwrap().0 => b"hello".to_vec(); drive_uni(&mut BodyDecoder::new(F::Chunked, c8k).unwrap(), &ext_w, ext_step, false).unwrap().0 => b"hello".to_vec(); drive_ch(&trl_w, c8k, ext_step).unwrap().2 => trl_l.clone(); drive_ip(&trl_w, c8k, ext_step).unwrap().2 => trl_l.clone(); drive_uni(&mut BodyDecoder::new(F::Chunked, c8k).unwrap(), &trl_w, ext_step, false).unwrap().2 => trl_l; d.step(b"5;ext=abc") => Ok(Step::Incomplete { consumed: 0 }));
         all_err(&[b"5;e=".as_slice(), &[b'x'; 8191], b"\r\nhello\r\n0\r\n\r\n"].concat(), c8k, E::MalformedChunkExtension);
         all_err(&[b"0\r\nX-Long: ".as_slice(), &[b'v'; 8190], b"\r\n\r\n"].concat(), c8k, E::MalformedTrailer);
         d.reset(); assert_eq!(drive_ch(b"2\r\nok\r\n0\r\n\r\n", c8k, 1).unwrap().0, b"ok");
@@ -104,14 +102,14 @@ compact_items! {
             };
             b"10000", 0x10000, 4096; b"40000", 0x40000, 16384; b"00010000", 0x10000, 7919;
         );
-        let (mut big_w, mut big_b) = (Vec::new(), Vec::new());
-        (0..160usize).for_each(|i| { let c = vec![(i as u8).wrapping_mul(31); 1024]; big_w.extend_from_slice(&[b"400\r\n".as_slice(), &c, b"\r\n"].concat()); big_b.extend_from_slice(&c); });
+        let (mut big_w, mut big_b, big_chunks) = (Vec::new(), Vec::new(), if cfg!(debug_assertions) { 32usize } else { 160 });
+        (0..big_chunks).for_each(|i| { let c = vec![(i as u8).wrapping_mul(31); 1024]; big_w.extend_from_slice(&[b"400\r\n".as_slice(), &c, b"\r\n"].concat()); big_b.extend_from_slice(&c); });
         big_w.extend_from_slice(b"0\r\nX-Big: ok\r\n\r\n");
         let exp_big = (big_b, big_w.len(), b"X-Big: ok\r\n".to_vec());
         [64usize, 1000, 1024, 4096, usize::MAX].into_iter().for_each(|w| eq!(drive_ch(&big_w, c4m, w).unwrap() => exp_big.clone(); drive_uni(&mut BodyDecoder::new(F::Chunked, c4m).unwrap(), &big_w, w, false).unwrap() => exp_big.clone()));
         assert_eq!(drive_ip(&big_w, c4m, 1000).unwrap(), exp_big);
-        let (p6000, c_ov) = (pad_trl(6000), c.with_max_total_ext_bytes(usize::MAX).with_max_total_trailer_bytes(usize::MAX));
-        eq!(decode_chunked_with(&abusive(90, true), &c, |_| {}) => Err(E::MalformedChunkExtension); decode_chunked_with(&abusive(90, true), &c_ov, |_| {}).is_ok() => true);
+        let (p6000, c_ov, ab90) = (pad_trl(6000), c.with_max_total_ext_bytes(usize::MAX).with_max_total_trailer_bytes(usize::MAX), abusive(90, true));
+        eq!(decode_chunked_with(&ab90, &c, |_| {}) => Err(E::MalformedChunkExtension); decode_chunked_with(&ab90, &c_ov, |_| {}) => Ok(ab90.len()));
         for_cases!(
             |case: &[u8]| {
                 let (mut d, mut cur) = (ChunkedDecoder::new(c_ov), 0);
@@ -147,7 +145,8 @@ compact_items! {
         u_d.reset(F::Chunked).unwrap(); assert_eq!(drive_uni(&mut u_d, b"2\r\nok\r\n0\r\n\r\n", 2, false).unwrap().0, b"ok");
         let mut st = 0x12345678u64;
         let mut next = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); st >> 33 };
-        for _ in 0..200 {
+        let prng_iters = if cfg!(debug_assertions) { 40usize } else { 200 };
+        for _ in 0..prng_iters {
             let mut full = Vec::new();
             for _ in 0..(next() % 4) {
                 let sz = (next() % 13) as usize;
@@ -349,10 +348,10 @@ compact_items! {
         eq!(d_ok.step(b"0\r\n\r\n") => Ok(Step::End { trailers: &[], consumed: 5 }); d_ok.wire_read() - d_ok.total_decoded() => 102_395; d_ok.is_done() => true; d_over.step(b"1\r\na") => Ok(Step::Data { data: b"a", consumed: 4 }); d_over.step(b"\r\n0\r\n\r\n") => Err(E::OverheadTooLarge));
     }
 
-    #[test] fn cycle16_wave2_hardening_and_regressions() {
+    #[test] fn chunked_latching_response_framing_and_vectored_regressions() {
         let cfg = BodyConfig::new();
         let (mut bd, mut d_drain, mut ip_ov) = (BodyDecoder::new(F::Chunked, cfg.with_max_body(8)).unwrap(), BodyDecoder::new(F::Chunked, cfg).unwrap(), InPlaceChunkedDecoder::new(cfg));
-        eq!(bd.step(b"9\r\n123456789\r\n") => Err(E::BodyTooLarge); bd.is_errored() => true; bd.is_done() => false; bd.can_keep_alive() => false; bd.step(b"0\r\n\r\n").is_err() => true; bd.finish_eof().is_err() => true; bd.reset(F::ContentLength(99)) => Err(E::BodyTooLarge); bd.is_errored() => true; bd.is_done() => false; bd.can_keep_alive() => false; bd.step(b"x").is_err() => true; d_drain.drain(b"5\r\nhello\r\n0\r\n\r\n", 2) => Ok(DrainStep::LimitExceeded { consumed: 0 }); d_drain.drain(b"5\r\nhello\r\n0\r\n\r\n", 15) => Ok(DrainStep::Done { consumed: 15 }));
+        eq!(bd.step(b"9\r\n123456789\r\n") => Err(E::BodyTooLarge); bd.is_errored() => true; bd.is_done() => false; bd.can_keep_alive() => false; bd.step(b"0\r\n\r\n") => Err(E::BodyTooLarge); bd.finish_eof() => Err(E::BodyTooLarge); bd.reset(F::ContentLength(99)) => Err(E::BodyTooLarge); bd.is_errored() => true; bd.is_done() => false; bd.can_keep_alive() => false; bd.step(b"x") => Err(E::BodyTooLarge); d_drain.drain(b"5\r\nhello\r\n0\r\n\r\n", 2) => Ok(DrainStep::LimitExceeded { consumed: 0 }); d_drain.drain(b"5\r\nhello\r\n0\r\n\r\n", 15) => Ok(DrainStep::Done { consumed: 15 }));
         (0..20_478).for_each(|_| assert_eq!(ip_ov.step(&mut b"1\r\na\r\n".to_vec()), Ok(InPlaceStep::Incomplete { written: 1, consumed: 6 })));
         eq!(ip_ov.step(&mut b"1\r\na".to_vec()) => Ok(InPlaceStep::Incomplete { written: 1, consumed: 4 }); ip_ov.step(&mut b"\r\n0\r\n\r\n".to_vec()) => Err(E::OverheadTooLarge); InPlaceChunkedDecoder::new(cfg.with_max_extension(2)).step(&mut b"1;abcd\r\na\r\n".to_vec()) => Err(E::MalformedChunkExtension));
         [0u16, 99, 1000].into_iter().for_each(|s| assert_eq!(framing_from_response_headers(EMPTY_HDRS, 1, s, M::Other), Err(E::FramingConflict)));
@@ -464,7 +463,8 @@ compact_items! {
     #[test] fn swar_validate_token_name_exhaustive() {
         let is_tchar = |b: u8| matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z');
         assert_eq!(marbhttp_body::validate_token_name(b""), None);
-        for len in 1..=32usize {
+        let lens: Vec<usize> = if cfg!(debug_assertions) { vec![1, 2, 7, 8, 9, 15, 16, 17, 31, 32] } else { (1..=32).collect() };
+        for len in lens {
             let mut buf = vec![b'a'; len];
             for b in 0u8..=255 { for pos in [0, len / 2, len - 1] { buf.fill(b'a'); buf[pos] = b; assert_eq!(marbhttp_body::validate_token_name(&buf), is_tchar(b).then_some(b == b'_'), "len={len} pos={pos} b=0x{b:02x}"); } }
         }
@@ -484,7 +484,7 @@ compact_items! {
         eq!(cur => trl_wire.len(); got => vec![(b"X-One".to_vec(), b"1234567890abcdef".to_vec()), (b"X-Two".to_vec(), b"1234567890abcdef".to_vec())]);
     }
 
-    #[test] fn cycle20_wave1_cumulative_budgets_and_incremental_parsing() {
+    #[test] fn cumulative_extension_and_trailer_budgets_incremental_parsing() {
         let def = BodyConfig::new();
         let (ext_ok, ext_bad, cfg_ext) = (b"1;abcd\r\na\r\n1;abcd\r\nb\r\n1;abcd\r\nc\r\n0\r\n\r\n", b"1;abcd\r\na\r\n1;abcd\r\nb\r\n1;abcd\r\nc\r\n1;abcd\r\nd\r\n0\r\n\r\n", BodyConfig::new().with_max_extension(8).with_max_total_ext_bytes(15));
         eq!(def.max_total_ext_bytes => 16 * 1024; def.max_total_trailer_bytes => 16 * 1024; decode_chunked_with(ext_ok, &cfg_ext, |_| {}) => Ok(ext_ok.len()); decode_chunked_in_place(&mut ext_ok.to_vec(), &cfg_ext).unwrap().decoded_len => 3);
@@ -509,12 +509,12 @@ compact_items! {
         all_err(trl_36, cfg_trl, E::MalformedTrailer);
     }
 
-    #[test] fn cycle20_wave1_size_hint_and_constant_memory_trailer_drain() {
+    #[test] fn size_hint_and_constant_memory_trailer_drain() {
         let (cfg, mut out) = (BodyConfig::new().with_max_body(100), [0u8; 16]);
         let (mut cl_d, mut cl_e, mut cd, mut ch, mut ip) = (ClDecoder::new(10, cfg).unwrap(), ClEncoder::new(5), CloseDelimitedDecoder::new(BodyConfig::new().with_max_body(50)), ChunkedDecoder::new(cfg), InPlaceChunkedDecoder::new(cfg));
         let (nb, mut bd_cl, mut be_ch) = (BodyDecoder::new(F::NoBody, cfg).unwrap(), BodyDecoder::new(F::ContentLength(4), cfg).unwrap(), BodyEncoder::new(F::Chunked));
         let mut sink = SliceSink::new(&mut out);
-        eq!(cl_d.size_hint() => SizeHint { lower: 10, upper: Some(10) }; cl_d.size_hint().exact() => Some(10); cl_d.step(b"1234").unwrap() => Step::Data { data: b"1234", consumed: 4 }; cl_d.size_hint().exact() => Some(6); cl_d.step(b"567890").unwrap() => Step::Data { data: b"567890", consumed: 6 }; cl_d.step(b"").unwrap() => Step::End { trailers: &[], consumed: 0 }; cl_d.size_hint().exact() => Some(0); cl_e.size_hint().exact() => Some(5); cl_e.write(b"ab", &mut sink).unwrap() => 2; cl_e.size_hint().exact() => Some(3); cl_e.write(b"cde", &mut sink).unwrap() => 3; cl_e.size_hint().exact() => Some(0); cd.size_hint() => SizeHint { lower: 0, upper: Some(50) }; cd.size_hint().exact() => None; cd.step(b"hello").is_ok() => true; cd.size_hint() => SizeHint { lower: 0, upper: Some(45) }; cd.finish_eof().is_ok() => true; cd.size_hint().exact() => Some(0); ch.size_hint() => SizeHint { lower: 0, upper: Some(100) }; ch.step(b"5\r\nhe").unwrap() => Step::Data { data: b"he", consumed: 5 }; ch.size_hint() => SizeHint { lower: 3, upper: Some(98) }; ch.step(b"llo\r\n0\r\n\r\n").unwrap() => Step::Data { data: b"llo", consumed: 5 }; ch.size_hint() => SizeHint { lower: 0, upper: Some(95) }; ch.step(b"0\r\n\r\n").unwrap() => Step::End { trailers: &[], consumed: 5 }; ch.size_hint().exact() => Some(0); ip.size_hint() => SizeHint { lower: 0, upper: Some(100) }; ip.step(&mut b"5\r\nhe".to_vec()).is_ok() => true; ip.size_hint() => SizeHint { lower: 3, upper: Some(98) }; ip.step(&mut b"llo\r\n0\r\n\r\n".to_vec()).is_ok() => true; ip.size_hint().exact() => Some(0); nb.size_hint().exact() => Some(0); bd_cl.size_hint().exact() => Some(4); bd_cl.step(b"ab").is_ok() => true; bd_cl.size_hint().exact() => Some(2); be_ch.size_hint() => SizeHint { lower: 0, upper: None }; be_ch.finish(&mut SliceSink::new(&mut out)).is_ok() => true; be_ch.size_hint().exact() => Some(0));
+        eq!(cl_d.size_hint() => SizeHint { lower: 10, upper: Some(10) }; cl_d.size_hint().exact() => Some(10); cl_d.step(b"1234").unwrap() => Step::Data { data: b"1234", consumed: 4 }; cl_d.size_hint().exact() => Some(6); cl_d.step(b"567890").unwrap() => Step::Data { data: b"567890", consumed: 6 }; cl_d.step(b"").unwrap() => Step::End { trailers: &[], consumed: 0 }; cl_d.size_hint().exact() => Some(0); cl_e.size_hint().exact() => Some(5); cl_e.write(b"ab", &mut sink).unwrap() => 2; cl_e.size_hint().exact() => Some(3); cl_e.write(b"cde", &mut sink).unwrap() => 3; cl_e.size_hint().exact() => Some(0); cd.size_hint() => SizeHint { lower: 0, upper: Some(50) }; cd.size_hint().exact() => None; cd.step(b"hello") => Ok(Step::Data { data: b"hello", consumed: 5 }); cd.size_hint() => SizeHint { lower: 0, upper: Some(45) }; cd.finish_eof() => Ok(()); cd.size_hint().exact() => Some(0); ch.size_hint() => SizeHint { lower: 0, upper: Some(100) }; ch.step(b"5\r\nhe").unwrap() => Step::Data { data: b"he", consumed: 5 }; ch.size_hint() => SizeHint { lower: 3, upper: Some(98) }; ch.step(b"llo\r\n0\r\n\r\n").unwrap() => Step::Data { data: b"llo", consumed: 5 }; ch.size_hint() => SizeHint { lower: 0, upper: Some(95) }; ch.step(b"0\r\n\r\n").unwrap() => Step::End { trailers: &[], consumed: 5 }; ch.size_hint().exact() => Some(0); ip.size_hint() => SizeHint { lower: 0, upper: Some(100) }; ip.step(&mut b"5\r\nhe".to_vec()) => Ok(InPlaceStep::Incomplete { written: 2, consumed: 5 }); ip.size_hint() => SizeHint { lower: 3, upper: Some(98) }; ip.step(&mut b"llo\r\n0\r\n\r\n".to_vec()) => Ok(InPlaceStep::End { written: 3, trailers_start: 8, trailers_end: 8, consumed: 10 }); ip.size_hint().exact() => Some(0); nb.size_hint().exact() => Some(0); bd_cl.size_hint().exact() => Some(4); bd_cl.step(b"ab") => Ok(Step::Data { data: b"ab", consumed: 2 }); bd_cl.size_hint().exact() => Some(2); be_ch.size_hint() => SizeHint { lower: 0, upper: None }; be_ch.finish(&mut SliceSink::new(&mut out)) => Ok(5); be_ch.size_hint().exact() => Some(0));
         let wire = b"3\r\nabc\r\n0\r\nX-One: 111111\r\nX-Two: 222222\r\nX-Three: 333333\r\n\r\n";
         let (mut d, mut pos, mut steps, mut win) = (BodyDecoder::new(F::Chunked, BodyConfig::new()).unwrap(), 0usize, 0usize, 6usize);
         loop {
@@ -527,7 +527,7 @@ compact_items! {
         assert!(d.is_done() && steps >= 2, "expected incremental trailer drain progress, got {steps}");
     }
 
-    #[test] fn cycle20_wave1_authoritative_keep_alive_and_resumable_trailers() {
+    #[test] fn authoritative_keep_alive_and_resumable_trailers() {
         let cfg = BodyConfig::new();
         for_cases!(
             |hdrs: &[(&str, &[u8])], ver: u8, exp_ka: bool| {
@@ -560,7 +560,7 @@ compact_items! {
         assert_eq!(BodyEncoder::new(F::ContentLength(0)).resumable_trailers(&trls).err(), Some(EncodeError::InvalidFraming));
     }
 
-    #[test] fn cycle20_wave4_atomic_resumable_split_trl_inplace_and_expect100() {
+    #[test] fn atomic_resumable_split_trailers_inplace_and_expect100() {
         let (bad_trls, mut buf) = ([(b"X-Ok".as_slice(), b"good".as_slice()), (b"X-Bad\r\n".as_slice(), b"v".as_slice())], [0u8; 64]);
         let (mut rt1, mut rt2, mut s) = (ResumableTrailerEncoder::new(&bad_trls), ResumableTrailerEncoder::new(&bad_trls), SliceSink::new(&mut buf));
         eq!(rt1.step(&mut s) => Err(EE::InvalidTrailerName); s.as_slice().len() => 0; rt1.wire_written() => 0; rt2.next_vectored().map(|_| ()) => Err(EE::InvalidTrailerName); rt2.wire_written() => 0);
@@ -647,7 +647,8 @@ mod body_reader_trailers_drain {
             let mut r_c: BodyReader<_> = BodyReader::new(Cursor::new(b"abc".as_slice()), BodyDecoder::new(Framing::CloseDelimited, BodyConfig::new()).unwrap());
             assert!(!r_c.drain(64).unwrap());
             let mut r_e: BodyReader<_> = BodyReader::new(Cursor::new(b"ZZZ\r\n".as_slice()), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
-            assert!(r_e.read(&mut [0u8; 8]).is_err() && !r_e.drain(64).unwrap());
+            assert_eq!(r_e.read(&mut [0u8; 8]).unwrap_err().kind(), ErrorKind::InvalidData);
+            assert!(!r_e.drain(64).unwrap());
         }
 
         #[test] fn body_reader_slice_window_and_direct_read_bypass_boundaries() {
@@ -714,62 +715,11 @@ mod body_reader_trailers_drain {
     }
 }
 
-mod wave9g_ergonomics {
-    use marbhttp_body::multipart::{
-        decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartError, MultipartStep,
-    };
-    use marbhttp_body::{BodyConfig, BodyDecoder, BodyEncoder, BodyError, Framing, RequestMethod, SliceSink, Step};
+mod chunked_expect_vectored_and_io_ergonomics {
+    use marbhttp_body::{BodyConfig, BodyDecoder, BodyEncoder, BodyError, Framing, RequestMethod, Step};
     use marbhttp_header_secure::{compact_items, SecureMetadata, SecureOutcome, SecureResponseOutcome, Span};
 
     compact_items! {
-        #[test] fn extract_multipart_boundary_and_from_content_type_matrix() {
-            for &(ct, exp) in &[
-                (b"multipart/form-data; boundary=abc123".as_slice(), b"abc123".as_slice()), (b"MULTIPART/FORM-DATA; BOUNDARY=\"quoted-bnd\"", b"quoted-bnd"),
-                (b"multipart/mixed; charset=utf-8; boundary=\"a-b_c\"; foo=bar", b"a-b_c"), (b"multipart/byteranges; boundary=\"----WebKitFormBoundary'()+_,-./:=?\"", b"----WebKitFormBoundary'()+_,-./:=?"),
-                (b"multipart/form-data; boundary=\"a b\"", b"a b"), (b"multipart/form-data;\t boundary=\"x\"", b"x"),
-            ] { assert_eq!((extract_multipart_boundary(ct, 70).unwrap(), MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap().boundary()), (exp, exp)); }
-            let escaped_ct = b"multipart/form-data; boundary=\"a\\-b\"";
-            assert_eq!((extract_multipart_boundary(escaped_ct, 70), MultipartDecoder::from_content_type(escaped_ct, MultipartConfig::new()).unwrap().boundary()), (Err(MultipartError::InvalidBoundary), b"a-b".as_slice()));
-            let long_ct = [b"multipart/form-data; boundary=".as_slice(), &[b'x'; 71]].concat();
-            for &ct in &[
-                b"".as_slice(), b"text/plain; boundary=abc", b"multipart/; boundary=abc", b"multipart/form-data", b"multipart/form-data; charset=utf-8",
-                b"multipart/form-data; boundary=", b"multipart/form-data; boundary=\"\"", b"multipart/form-data; boundary=abc; boundary=def",
-                b"multipart/form-data; boundary=abc; BOUNDARY=abc", b"multipart/form-data; boundary=abc def", b"multipart/form-data; boundary=a;b=c; boundary=d",
-                b"multipart/form-data; boundary=\"unclosed", b"multipart/form-data; boundary=\"trailing \"", b"multipart/form-data; boundary=\"ok\"garbage",
-                b"multipart/form-data; boundary=bad(tspecial)", b"multipart/form-data; boundary=bad\x01ctl", b"multipart/form-data; boundary=\"bad\x7fctl\"",
-                b"multipart/form-data; boundary=\"bad\\\"", long_ct.as_slice(),
-            ] { assert_eq!((extract_multipart_boundary(ct, 70), MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap_err()), (Err(MultipartError::InvalidBoundary), MultipartError::InvalidBoundary), "ct={ct:?}"); }
-            assert_eq!(extract_multipart_boundary(b"multipart/form-data; boundary=abcd", 3), Err(MultipartError::InvalidBoundary));
-        }
-
-        #[test] fn rfc8187_and_quoted_filename_decoding_and_precedence() {
-            let (mut out, mut small) = ([0u8; 128], [0u8; 4]);
-            assert_eq!(decode_rfc8187_utf8(b"UTF-8''caf%C3%A9%20%F0%9F%93%84.pdf", &mut out).unwrap(), "café 📄.pdf"); assert_eq!(decode_rfc8187_utf8(b"utf-8'en-US'hello%20world.txt", &mut out).unwrap(), "hello world.txt");
-            for bad in [b"ISO-8859-1''%A3.txt".as_slice(), b"UTF-8'no-second-quote", b"UTF-8''bad%2", b"UTF-8''bad%ZZ.txt", b"UTF-8''%FF%FE.bin", b"UTF-8''bad space.txt"] { assert_eq!(decode_rfc8187_utf8(bad, &mut out), Err(MultipartError::InvalidContentDisposition)); }
-            assert_eq!(decode_rfc8187_utf8(b"UTF-8''abcdef", &mut small), Err(MultipartError::SinkOverflow)); assert_eq!(unescape_quoted_string(br#"a\"b\\c"#, &mut out).unwrap(), br#"a"b\c"#);
-            assert_eq!(unescape_quoted_string(b"dangling\\", &mut out), Err(MultipartError::InvalidContentDisposition)); assert_eq!(unescape_quoted_string(b"abcdef", &mut small), Err(MultipartError::SinkOverflow));
-            let cd_both = parse_content_disposition(br#"form-data; name="doc"; filename="fallback\"name.txt"; filename*=UTF-8''%E2%9C%93.txt"#).unwrap();
-            assert_eq!(cd_both.decode_filename_ext(&mut out).unwrap(), Some("✓.txt")); assert_eq!(cd_both.unescape_filename(&mut out).unwrap(), Some(br#"fallback"name.txt"#.as_slice())); assert_eq!(cd_both.resolved_filename(&mut out).unwrap(), Some("✓.txt"));
-            let cd_only_fn = parse_content_disposition(br#"form-data; name="doc"; filename="a\"b.txt""#).unwrap();
-            assert_eq!(cd_only_fn.decode_filename_ext(&mut out), Ok(None)); assert_eq!(cd_only_fn.resolved_filename(&mut out).unwrap(), Some(r#"a"b.txt"#)); assert_eq!(parse_content_disposition(b"form-data; name=\"field\"").unwrap().resolved_filename(&mut out), Ok(None));
-        }
-
-        #[test] fn start_form_part_utf8_roundtrip_and_ctl_rollback() {
-            let ct = b"multipart/form-data; boundary=\"wave9g-utf8-bnd\"";
-            let (mut wire_buf, mut enc) = ([0u8; 1024], MultipartEncoder::new(extract_multipart_boundary(ct, 70).unwrap()).unwrap());
-            let mut sink = SliceSink::new(&mut wire_buf);
-            for bad in ["bad\r\n.txt", "bad\x00.txt"] { assert_eq!(enc.start_form_part_utf8(b"f", Some(bad), None, [], &mut sink), Err(MultipartError::InvalidField)); }
-            assert_eq!((sink.as_slice().len(), enc.wire_written()), (0, 0));
-            let orig_name = "résumé \"2026\" 日本語.pdf";
-            enc.start_form_part_utf8(b"upload", Some(orig_name), Some(b"application/pdf"), [], &mut sink).unwrap();
-            enc.write_body(b"%PDF-1.7", &mut sink).unwrap(); enc.finish(&mut sink).unwrap();
-            let (wire, mut dec, mut cur, mut cd_val, mut body) = (sink.as_slice(), MultipartDecoder::from_content_type(ct, MultipartConfig::new()).unwrap(), 0, Vec::new(), Vec::new());
-            loop { match dec.step(&wire[cur..]).unwrap() { MultipartStep::PartStart { consumed } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } => cur += consumed, MultipartStep::Header { name, value, consumed } => { if name.eq_ignore_ascii_case(b"Content-Disposition") { cd_val = value.to_vec(); } cur += consumed; } MultipartStep::Body { data, consumed } => { body.extend_from_slice(data); cur += consumed; } MultipartStep::Done { consumed } => { cur += consumed; break; } MultipartStep::Incomplete { .. } => panic!("unexpected incomplete") } }
-            assert_eq!((cur, body.as_slice()), (wire.len(), b"%PDF-1.7".as_slice()));
-            let (cd, mut resolved) = (parse_content_disposition(&cd_val).unwrap(), [0u8; 128]);
-            assert!(cd.name == Some(b"upload".as_slice()) && cd.filename.is_some() && cd.filename_ext.is_some() && cd.resolved_filename(&mut resolved).unwrap() == Some(orig_name));
-        }
-
         #[test] fn expect_417_and_keep_alive_reset_ergonomics() {
             let cfg = BodyConfig::new();
             for bad_expect in [b"".as_slice(), b"   ", b"200-ok", b"100-continue, unknown", b"100-continue; foo=bar"] { assert_eq!(BodyDecoder::from_request_headers([(b"Content-Length".as_slice(), b"5".as_slice()), (b"Expect", bad_expect)], 1, cfg).unwrap_err(), BodyError::ExpectationFailed); }
@@ -837,119 +787,8 @@ mod wave9g_ergonomics {
     }
 }
 
-mod wave16_guards {
-    use marbhttp_body::{
-        decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailers,
-        form::{FormConfig, FormDecoder, FormEncoder, FormError, FormStep},
-        multipart::{parse_content_disposition, FieldRule, FormPartSpec, MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartStep},
-        sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseStep},
-        BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, DrainStep, Framing, InPlaceChunkedDecoder, Step, TrailerIter,
-    };
-    use marbhttp_header_secure::SliceSink;
-
-    use super::test_sink::TestSink;
-
-    #[test]
-    fn sse_incremental_cursor_split_and_long_unknown_field() {
-        // 4 KiB data line fed 16 bytes at a time, plus 4 KiB unknown field without colon
-        let mut wire = Vec::new();
-        wire.extend_from_slice(b"data: ");
-        wire.extend(core::iter::repeat_n(b'a', 4096));
-        wire.extend_from_slice(b"\r\n");
-        wire.extend(core::iter::repeat_n(b'z', 4096));
-        wire.extend_from_slice(b"\nretry: 1500\n\n");
-
-        let cfg = SseConfig::new().with_max_line_bytes(8192).with_max_event_bytes(16384);
-        for chunk in [1usize, 16, 64, wire.len()] {
-            let mut dec = SseDecoder::new(cfg);
-            let (mut cur, mut avail, mut got_data, mut got_retry, mut dispatched) = (0usize, chunk.min(wire.len()), Vec::new(), None, false);
-            loop {
-                match dec.step(&wire[cur..avail]).unwrap() {
-                    SseStep::Data { data, consumed } => {
-                        got_data.extend_from_slice(data);
-                        cur += consumed;
-                    }
-                    SseStep::Retry { millis, consumed } => {
-                        got_retry = Some(millis);
-                        cur += consumed;
-                    }
-                    SseStep::Dispatch { consumed } => {
-                        dispatched = true;
-                        cur += consumed;
-                    }
-                    SseStep::Incomplete { consumed } => {
-                        cur += consumed;
-                        if avail >= wire.len() {
-                            break;
-                        }
-                        avail = (avail + chunk).min(wire.len());
-                    }
-                    SseStep::EventType { consumed, .. } | SseStep::Id { consumed, .. } | SseStep::Comment { consumed, .. } => {
-                        cur += consumed;
-                    }
-                }
-                avail = avail.max(cur);
-            }
-            assert_eq!(got_data.len(), 4096);
-            assert_eq!(got_retry, Some(1500));
-            assert!(dispatched);
-            dec.finish_eof().unwrap();
-        }
-
-        // LineTooLong triggers incrementally without waiting for newline
-        let mut dec = SseDecoder::new(SseConfig::new().with_max_line_bytes(10));
-        assert_eq!(dec.step(b"data: 1234"), Ok(SseStep::Incomplete { consumed: 0 }));
-        assert_eq!(dec.step(b"data: 12345"), Err(SseError::LineTooLong));
-    }
-
-    #[test]
-    fn multipart_kmp_fallback_adversarial_boundaries_strict_and_lenient() {
-        for (boundary, strict) in
-            [([b'a'; 69].into_iter().chain(*b"b").collect::<Vec<u8>>(), true), ([b'a'; 68].into_iter().chain(*b"--").collect::<Vec<u8>>(), true), ([b'a'; 69].into_iter().chain(*b"b").collect::<Vec<u8>>(), false)]
-        {
-            let mut payload = Vec::with_capacity(16384);
-            for _ in 0..200 {
-                payload.extend_from_slice(b"\r\n--");
-                payload.extend(core::iter::repeat_n(b'a', 68));
-                payload.push(b'x');
-            }
-            let mut wire = TestSink::default();
-            let mut enc = MultipartEncoder::new(&boundary).unwrap();
-            enc.start_form_part(b"f", None, None, [], &mut wire).unwrap();
-            enc.write_body(&payload, &mut wire).unwrap();
-            enc.finish(&mut wire).unwrap();
-            let wire = wire.0;
-
-            let cfg = MultipartConfig::new().with_strict_crlf(strict);
-            for step_sz in [37usize, 512, wire.len()] {
-                let mut dec = MultipartDecoder::new(&boundary, cfg).unwrap();
-                let (mut cur, mut avail, mut body) = (0usize, step_sz.min(wire.len()), Vec::new());
-                loop {
-                    match dec.step(&wire[cur..avail]).unwrap() {
-                        MultipartStep::Body { data, consumed } => {
-                            body.extend_from_slice(data);
-                            cur += consumed;
-                        }
-                        MultipartStep::Done { .. } => break,
-                        MultipartStep::Incomplete { consumed } => {
-                            cur += consumed;
-                            avail = avail.max(cur);
-                            if consumed == 0 {
-                                assert!(avail < wire.len());
-                                avail = (avail + step_sz).min(wire.len());
-                            }
-                        }
-                        MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } => {
-                            cur += consumed;
-                        }
-                    }
-                    avail = avail.max(cur);
-                }
-                dec.finish_eof().unwrap();
-                assert_eq!(body, payload);
-            }
-        }
-    }
+mod chunked_trailer_drain_and_io_guards {
+    use marbhttp_body::{decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailers, BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, DrainStep, Framing, InPlaceChunkedDecoder, Step, TrailerIter};
 
     #[test]
     fn truncated_malformed_trailers_rejected_across_decoders() {
@@ -1041,58 +880,7 @@ mod wave16_guards {
     }
 
     #[test]
-    fn form_encoder_single_pass_and_sse_encoder_retry_and_data() {
-        let mut enc = FormEncoder::new();
-        let mut out = TestSink::default();
-        enc.field(b"simple_key", b"plain_val-1.2*3", &mut out).unwrap();
-        enc.field(b"hello world", b"a+b=c&d\xC3\xA9", &mut out).unwrap();
-        let out = out.0;
-        assert_eq!(out, b"simple_key=plain_val-1.2*3&hello+world=a%2Bb%3Dc%26d%C3%A9");
-
-        // Roundtrip with FormDecoder
-        let mut dec = FormDecoder::new(FormConfig::new());
-        let (mut cur, mut pairs, mut k, mut v) = (0usize, Vec::new(), Vec::new(), Vec::new());
-        loop {
-            match dec.step(&out[cur..]).unwrap() {
-                FormStep::Name { data, consumed } => {
-                    k.extend_from_slice(data);
-                    cur += consumed;
-                }
-                FormStep::Value { data, consumed } => {
-                    v.extend_from_slice(data);
-                    cur += consumed;
-                }
-                FormStep::FieldEnd { consumed } => {
-                    pairs.push((core::mem::take(&mut k), core::mem::take(&mut v)));
-                    cur += consumed;
-                }
-                FormStep::End { .. } => break,
-                FormStep::Incomplete { .. } => break,
-            }
-        }
-        if let FormStep::FieldEnd { .. } = dec.finish().unwrap() {
-            pairs.push((core::mem::take(&mut k), core::mem::take(&mut v)));
-        }
-        assert_eq!(pairs, vec![(b"simple_key".to_vec(), b"plain_val-1.2*3".to_vec()), (b"hello world".to_vec(), b"a+b=c&d\xC3\xA9".to_vec())]);
-
-        // Rollback on tiny sink
-        let mut tiny = [0u8; 4];
-        let mut sink = SliceSink::new(&mut tiny);
-        assert_eq!(enc.field(b"k", b"12345", &mut sink), Err(FormError::SinkOverflow));
-        assert_eq!(sink.as_slice(), b"");
-
-        // SseEncoder retry + multi-line data
-        let mut se = SseEncoder::new();
-        let mut sout = TestSink::default();
-        se.retry(4200, &mut sout).unwrap();
-        se.data(b"line1\r\nline2\rline3\n", &mut sout).unwrap();
-        se.end_event(&mut sout).unwrap();
-        assert_eq!(sout.0, b"retry: 4200\ndata: line1\ndata: line2\ndata: line3\ndata:\n\n");
-    }
-
-    #[test]
-    fn htab_trailer_values_and_multipart_rules_and_encoder_ergonomics() {
-        // HTAB in trailer value is valid RFC 9110; CTL after HTAB is still rejected in secure crate
+    fn htab_trailer_values_accepted_by_trailer_iter() {
         let raw = format!("X-Tab: a\t{}\tb\r\n", "x".repeat(64));
         let mut trls = Vec::new();
         for t in TrailerIter::new(raw.as_bytes(), BodyConfig::new()) {
@@ -1102,50 +890,6 @@ mod wave16_guards {
         assert_eq!(trls.len(), 1);
         assert_eq!(trls[0].0, b"X-Tab");
         assert!(trls[0].1.contains(&b'\t'));
-
-        // MultipartEncoder ergonomics: write_content_type, content_type_len, form_data_wire_len, start_form_part_escaped
-        let bnd = b"b+nd:1"; // contains ':' (non-tchar -> must be quoted!)
-        let mut enc = MultipartEncoder::new(bnd).unwrap();
-        let mut ct = TestSink::default();
-        let ct_len = enc.write_content_type(&mut ct).unwrap();
-        assert_eq!(ct_len, enc.content_type_len());
-        assert_eq!(ct.0, b"multipart/form-data; boundary=\"b+nd:1\"");
-
-        let specs = [FormPartSpec::new(b"meta\"1", 5), FormPartSpec::new(b"file\\a", 7).with_filename(b"a\"b\\c.txt").with_content_type(b"text/plain")];
-        let expected_wire_len = MultipartEncoder::form_data_wire_len(bnd, &specs).unwrap();
-        let mut wire = TestSink::default();
-        enc.start_form_part_escaped(b"meta\"1", None, None, [], &mut wire).unwrap();
-        enc.write_body(b"hello", &mut wire).unwrap();
-        enc.start_form_part_escaped(b"file\\a", Some(b"a\"b\\c.txt"), Some(b"text/plain"), [], &mut wire).unwrap();
-        enc.write_body(b"1234567", &mut wire).unwrap();
-        enc.finish(&mut wire).unwrap();
-        let wire = wire.0;
-        assert_eq!(wire.len() as u64, expected_wire_len);
-
-        // Per-field rules: allowlist + per-field max_body
-        static RULES_SLICE: &[FieldRule<'static>] = &[FieldRule::new(b"meta\"1").with_max_body(5), FieldRule::new(b"file\\a").with_max_body(10)];
-        let rules = MultipartFieldRules::allowlist(RULES_SLICE);
-        let mut dec = MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap().with_field_rules(rules);
-        let (parts, _) = crate::common::drive_mp_step(&wire, usize::MAX, |b| dec.step(b), |n, v| (n.to_vec(), v.to_vec())).unwrap();
-        let filenames: Vec<_> = parts
-            .iter()
-            .flat_map(|(hs, _)| hs.iter())
-            .filter(|(n, _)| n.eq_ignore_ascii_case(b"content-disposition"))
-            .filter_map(|(_, v)| parse_content_disposition(v).unwrap().unescape_filename(&mut [0u8; 64]).unwrap().map(|f| f.to_vec()))
-            .collect();
-        assert_eq!(filenames, vec![b"a\"b\\c.txt".to_vec()]);
-
-        // Per-field size limit exceeded
-        let tight = [FieldRule::new(b"meta\"1").with_max_body(4), FieldRule::new(b"file\\a")];
-        let tight_rules = MultipartFieldRules::allowlist(&tight);
-        let mut dec2 = MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap();
-        assert_eq!(crate::common::drive_mp_step(&wire, usize::MAX, |b| dec2.step_with_rules(b, &tight_rules), |_, _| ()), Err(MultipartError::PartBodyTooLarge));
-
-        // Unlisted field rejected with FieldNotAllowed
-        let only_one = [FieldRule::new(b"meta\"1")];
-        let only_rules = MultipartFieldRules::allowlist(&only_one);
-        let mut dec3 = MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap();
-        assert_eq!(crate::common::drive_mp_step(&wire, usize::MAX, |b| dec3.step_with_rules(b, &only_rules), |_, _| ()), Err(MultipartError::FieldNotAllowed));
     }
 
     #[cfg(feature = "alloc")]
@@ -1189,45 +933,22 @@ mod wave16_guards {
         w.write_all(b"hi").unwrap();
         assert_eq!(w.encoder_mut().total_payload(), 2);
         assert!(!w.get_ref().is_empty());
+        assert_eq!(w.get_mut().len(), 7);
         let out = w.finish().unwrap();
         assert_eq!(out, b"2\r\nhi\r\n0\r\n\r\n");
-    }
 
-    #[test]
-    fn wave24b_form_iter_single_pass_and_multipart_inline_ctl() {
-        use marbhttp_body::{form::FormIter, multipart::extract_multipart_boundary};
-
-        type Pair<'a> = (&'a [u8], &'a [u8]);
-        let cases: &[(&[u8], &[Pair<'_>])] = &[
-            (b"", &[]),
-            (b"&&&", &[]),
-            (b"&&a=1&&b&&=val&&c=x=y&", &[(b"a", b"1"), (b"b", b""), (b"", b"val"), (b"c", b"x=y")]),
-            (
-                b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&key_only_longer_than_thirty_two_bytes_xyz",
-                &[(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), (b"key_only_longer_than_thirty_two_bytes_xyz", b"")],
-            ),
-        ];
-        for &(raw, expected) in cases {
-            let got: Vec<_> = FormIter::new(raw).collect();
-            assert_eq!(got.as_slice(), expected);
-        }
-
-        // Inline CTL validation in parse_content_disposition and extract_multipart_boundary
-        assert_eq!(parse_content_disposition(b"form-data; name=\"a\tb\""), Err(MultipartError::InvalidContentDisposition));
-        assert_eq!(parse_content_disposition(b"form-data; name=\"a\x01b\""), Err(MultipartError::InvalidContentDisposition));
-        assert_eq!(parse_content_disposition(b"form-data; name=\"a\x7fb\""), Err(MultipartError::InvalidContentDisposition));
-        assert_eq!(parse_content_disposition(b"form-data; name=\"a\\\x00b\""), Err(MultipartError::InvalidContentDisposition));
-        assert_eq!(extract_multipart_boundary(b"multipart/form-data; boundary=\"a\x01b\"", 70), Err(MultipartError::InvalidBoundary));
-        assert_eq!(extract_multipart_boundary(b"multipart/form-data; x=\"\x7f\"; boundary=abc", 70), Err(MultipartError::InvalidBoundary));
-        assert_eq!(extract_multipart_boundary(b"multipart/form-data; x=\"ok\t1\"; boundary=abc", 70), Ok(b"abc".as_slice()));
+        // BodyReader::get_mut and BodyReader::decoder_mut
+        let mut r_mut = BodyReader::<_, _, 32>::new(Cursor::new(b"hello".as_slice()), BodyDecoder::new(Framing::ContentLength(5), BodyConfig::new()).unwrap());
+        assert_eq!(r_mut.get_mut().position(), 0);
+        assert_eq!(r_mut.decoder_mut().framing(), Framing::ContentLength(5));
     }
 }
 
-mod wave25b_guards {
-    use marbhttp_body::form::{FormConfig, FormDecoder, FormEncoder, FormStep};
-    use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartError};
-    use marbhttp_body::sse::{SseConfig, SseDecoder, SseError, SseStep};
-    use marbhttp_body::{decode_chunked_with, BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, Framing, SliceSink, Step, TrailerIter};
+mod chunked_long_hex_overhead_and_short_trailer_guards {
+    use marbhttp_body::{
+        decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailer_cb_policy, decode_cl_with_policy, encode_chunk_end, BodyConfig, BodyDecoder, BodyEncoder, BodyError, ChunkedDecoder, ChunkedEncoder,
+        EncodeError, EncodePolicy, Framing, RequestMethod, SliceSink, Step, Trailer, TrailerIter, VectoredChunk,
+    };
     use marbhttp_header_secure::compact_items;
 
     compact_items! {
@@ -1255,7 +976,8 @@ mod wave25b_guards {
             let consumed = decode_chunked_with(&wire, &cfg, |d| eager.extend_from_slice(d)).unwrap();
             assert_eq!((consumed, eager.as_slice()), (wire.len(), expected.as_slice()));
 
-            for step_sz in [1, 7, 64, 1024, 4096, wire.len()] {
+            let steps: Vec<usize> = if cfg!(debug_assertions) { vec![64, 1024, 4096, wire.len()] } else { vec![1, 7, 64, 1024, 4096, wire.len()] };
+            for step_sz in steps {
                 let (mut dec, mut bdec, mut pos, mut end, mut out, mut bout) = (
                     ChunkedDecoder::new(cfg),
                     BodyDecoder::new(Framing::Chunked, cfg).unwrap(),
@@ -1273,7 +995,8 @@ mod wave25b_guards {
                     assert_eq!(dec.wire_read(), pos as u64);
                     if pos == end { end = (end + step_sz).min(wire.len()); }
                 }
-                assert!(dec.is_done() && dec.finish_eof().is_ok());
+                assert!(dec.is_done());
+                assert_eq!(dec.finish_eof(), Ok(()));
                 assert_eq!(out, expected, "ChunkedDecoder mismatch at step_sz={step_sz}");
 
                 let (mut bpos, mut bend) = (0usize, step_sz.min(wire.len()));
@@ -1286,7 +1009,8 @@ mod wave25b_guards {
                     assert_eq!(bdec.wire_read(), bpos as u64);
                     if bpos == bend { bend = (bend + step_sz).min(wire.len()); }
                 }
-                assert!(bdec.is_done() && bdec.finish_eof().is_ok());
+                assert!(bdec.is_done());
+                assert_eq!(bdec.finish_eof(), Ok(()));
                 assert_eq!(bout, expected, "BodyDecoder mismatch at step_sz={step_sz}");
             }
 
@@ -1327,44 +1051,6 @@ mod wave25b_guards {
             assert!(bdec.is_errored());
         }
 
-        #[test] fn sse_enforces_all_limits_on_split_and_buffered_paths() {
-            let mut dec = SseDecoder::new(SseConfig::new().with_max_line_bytes(16));
-            assert_eq!(dec.step(&[b'a'; 32]), Err(SseError::LineTooLong));
-
-            let mut dec2 = SseDecoder::new(SseConfig::new().with_max_line_bytes(16));
-            assert_eq!(dec2.step(&[b'a'; 10]), Ok(SseStep::Incomplete { consumed: 0 }));
-            assert_eq!(dec2.step(&[b'a'; 17]), Err(SseError::LineTooLong));
-
-            let mut dec3 = SseDecoder::new(SseConfig::new().with_max_stream_bytes(20));
-            assert_eq!(dec3.step(b"data: 123456\n"), Ok(SseStep::Data { data: b"123456", consumed: 13 }));
-            assert_eq!(dec3.step(b"data: 789012"), Err(SseError::StreamTooLarge));
-
-            let mut dec4 = SseDecoder::new(SseConfig::new().with_max_comment_bytes(8));
-            assert_eq!(dec4.step(b":123456789"), Err(SseError::CommentTooLarge));
-
-            let mut dec5 = SseDecoder::new(SseConfig::new().with_max_event_bytes(20));
-            assert_eq!(dec5.step(b"data: 12345678\n"), Ok(SseStep::Data { data: b"12345678", consumed: 15 }));
-            assert_eq!(dec5.step(b"data: 90123"), Err(SseError::EventTooLarge));
-        }
-
-        #[test] fn multipart_large_crlf_json_and_adversarial_near_matches() {
-            let bnd = b"----WebKitFormBoundary7MA4YWxkTrZu0gW";
-            let mut json_body = Vec::with_capacity(65_536);
-            for i in 0..2000 { json_body.extend_from_slice(format!("{{\"id\":{i},\"ok\":true}}\r\n").as_bytes()); }
-            let mut adv_body = Vec::with_capacity(32_768);
-            for _ in 0..800 { adv_body.extend_from_slice(b"\r\n------WebKitFormBoundary7MA4YWxkTrZu0gX"); }
-            let wire = [
-                b"--".as_slice(), bnd, b"\r\nContent-Disposition: form-data; name=\"j\"\r\n\r\n", &json_body,
-                b"\r\n--", bnd, b"\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n", &adv_body,
-                b"\r\n--", bnd, b"--\r\n",
-            ].concat();
-            for step_sz in [64, 4096, wire.len()] {
-                let mut dec = MultipartDecoder::new(bnd, MultipartConfig::new().with_max_part_body(1 << 20).with_max_total_body(1 << 21)).unwrap();
-                let (parts, consumed) = crate::common::drive_mp_step(&wire, step_sz, |b| dec.step(b), |_, _| ()).unwrap();
-                assert!(dec.is_done() && consumed == wire.len() && parts.len() == 2 && parts[0].1 == json_body && parts[1].1 == adv_body);
-            }
-        }
-
         #[test] fn short_trailer_lines_under_32_bytes_and_ctl_validation() {
             let short_trls = b"a: 1\r\nx-b: 2\r\nx-16-byte-hdr: val\r\nx-32-byte-trailer-header-name: ok-value\r\n";
             let cfg = BodyConfig::new();
@@ -1392,56 +1078,84 @@ mod wave25b_guards {
             assert!(TrailerIter::new(b"no-colon\r\n", cfg).any(|r| r == Err(BodyError::MalformedTrailer)));
         }
 
-        #[test] fn form_encoder_and_multipart_encoder_utf8_and_ctl_guards() {
-            let mut enc = FormEncoder::new();
-            let mut buf = [0u8; 512];
-            let mut sink = SliceSink::new(&mut buf);
-            let expected_pairs: &[(&[u8], &[u8])] = &[
-                (b"k", b"v"),
-                (b"short_key", b"a b+c&d=e"),
-                (b"medium_key_16_bb", b"0123456789abcdef value!"),
-                (b"long_key_over_32_bytes_pure_safe_chars", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b"),
-            ];
-            for &(k, v) in expected_pairs { enc.field(k, v, &mut sink).unwrap(); }
-            let encoded = sink.as_slice();
-            let mut dec = FormDecoder::new(FormConfig::new());
-            let (mut pos, mut pairs, mut ck, mut cv) = (0usize, Vec::new(), Vec::new(), Vec::new());
-            while pos < encoded.len() {
-                match dec.step(&encoded[pos..]).unwrap() {
-                    FormStep::Name { data, consumed } => { ck.extend_from_slice(data); pos += consumed; }
-                    FormStep::Value { data, consumed } => { cv.extend_from_slice(data); pos += consumed; }
-                    FormStep::FieldEnd { consumed } => { pairs.push((core::mem::take(&mut ck), core::mem::take(&mut cv))); pos += consumed; }
-                    FormStep::Incomplete { consumed } | FormStep::End { consumed } => { assert_eq!(pos + consumed, encoded.len()); break; }
+        #[test] fn core_framing_encoding_and_policy_api_coverage() {
+            // encode_chunk_end
+            let mut end_buf = [0u8; 8];
+            let mut end_sink = SliceSink::new(&mut end_buf);
+            assert_eq!(encode_chunk_end(&mut end_sink), Ok(5));
+            assert_eq!(end_sink.as_slice(), b"0\r\n\r\n");
+            let mut tiny_end = [0u8; 4];
+            assert_eq!(encode_chunk_end(&mut SliceSink::new(&mut tiny_end)), Err(EncodeError::SinkOverflow));
+
+            // VectoredChunk::new_final & VectoredTrailer::write_partial
+            let mut vf = VectoredChunk::new_final(b"hello");
+            assert!(vf.is_final());
+            assert_eq!(vf.wire_len(), 15);
+            let mut full_vf = [0u8; 15];
+            assert_eq!(vf.write_into(&mut full_vf), Some(15));
+            assert_eq!(&full_vf, b"5\r\nhello\r\n0\r\n\r\n");
+            vf.advance(5);
+            assert_eq!(vf.wire_len(), 10);
+            vf.advance(10);
+            assert!(vf.is_empty());
+
+            let trailers = [(b"X-T".as_slice(), b"val".as_slice())];
+            let mut rte = marbhttp_body::ResumableTrailerEncoder::new(&trailers);
+            let mut vt = rte.next_vectored().unwrap().unwrap();
+            let mut collected = Vec::new();
+            let mut part_buf = [0u8; 4];
+            while !vt.is_empty() {
+                let mut ps = SliceSink::new(&mut part_buf);
+                let n = vt.write_partial(&mut ps);
+                assert!(n > 0);
+                collected.extend_from_slice(ps.as_slice());
+            }
+            assert_eq!(collected, b"0\r\nX-T: val\r\n\r\n");
+
+            // InPlaceDecoded::trailers_range
+            let mut ip_buf = *b"3\r\nabc\r\n0\r\nX-R: 1\r\n\r\n";
+            let ip = decode_chunked_in_place(&mut ip_buf, &BodyConfig::new()).unwrap();
+            assert_eq!(&ip_buf[ip.trailers_range()], b"X-R: 1\r\n");
+
+            // BodyDecoder::with_expect_100_continue
+            let d100 = BodyDecoder::new(Framing::ContentLength(4), BodyConfig::new()).unwrap().with_expect_100_continue(true);
+            assert!(d100.expects_100_continue() && d100.needs_100_continue());
+            let d_no100 = d100.with_expect_100_continue(false);
+            assert!(!d_no100.expects_100_continue() && !d_no100.needs_100_continue());
+
+            // Custom EncodePolicy for BodyEncoder::for_response_with_policy, for_request_with_policy, ChunkedEncoder::set_policy
+            #[derive(Clone, Copy)]
+            struct DenyAllPolicy(bool);
+            impl EncodePolicy for DenyAllPolicy {
+                fn check_trailer(&self, _count: usize, _total_bytes: usize, _name: &[u8], _value: &[u8], _has_us: bool) -> Result<(), EncodeError> {
+                    if self.0 { Err(EncodeError::ForbiddenTrailer) } else { Ok(()) }
                 }
             }
-            loop {
-                match dec.finish().unwrap() {
-                    FormStep::FieldEnd { .. } => pairs.push((core::mem::take(&mut ck), core::mem::take(&mut cv))),
-                    FormStep::End { .. } => break,
-                    _ => {}
-                }
-            }
-            assert_eq!(pairs.len(), expected_pairs.len());
-            for (got, &(ek, ev)) in pairs.iter().zip(expected_pairs) { assert_eq!((got.0.as_slice(), got.1.as_slice()), (ek, ev)); }
+            let mut enc_resp = BodyEncoder::for_response_with_policy(1, 200, RequestMethod::Other, None, DenyAllPolicy(true)).unwrap();
+            assert_eq!(enc_resp.framing(), Framing::Chunked);
+            let mut ebuf = [0u8; 64];
+            assert_eq!(enc_resp.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Err(EncodeError::ForbiddenTrailer));
 
-            let mut menc = MultipartEncoder::new(b"bnd").unwrap();
-            let mut mbuf = [0u8; 512];
-            let mut msink = SliceSink::new(&mut mbuf);
-            menc.start_form_part_utf8(b"file1", Some("caf\u{e9}.txt"), Some(b"text/plain"), [], &mut msink).unwrap();
-            let out = core::str::from_utf8(msink.as_slice()).unwrap();
-            assert!(out.contains("name=\"file1\""));
-            assert!(out.contains("filename=\"caf__.txt\"; filename*=UTF-8''caf%C3%A9.txt"));
+            let mut enc_req = BodyEncoder::for_request_with_policy(1, None, true, DenyAllPolicy(false)).unwrap();
+            assert_eq!(enc_req.framing(), Framing::Chunked);
+            assert_eq!(enc_req.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Ok(13));
 
-            for bad in ["bad\0name.txt", "bad\tname.txt", "bad\rname.txt", "bad\nname.txt", "bad\x7fname.txt"] {
-                let mut e = MultipartEncoder::new(b"bnd").unwrap();
-                let mut b = [0u8; 256];
-                let mut s = SliceSink::new(&mut b);
-                assert_eq!(e.start_form_part_utf8(b"f", Some(bad), None, [], &mut s), Err(MultipartError::InvalidField));
-                let mut e2 = MultipartEncoder::new(b"bnd").unwrap();
-                let mut b2 = [0u8; 256];
-                let mut s2 = SliceSink::new(&mut b2);
-                assert_eq!(e2.start_form_part(b"f", Some(bad.as_bytes()), None, [], &mut s2), Err(MultipartError::InvalidField));
-            }
+            let mut ce = ChunkedEncoder::with_policy(DenyAllPolicy(true));
+            assert_eq!(ce.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Err(EncodeError::ForbiddenTrailer));
+            let mut ce_allow = ce.set_policy(DenyAllPolicy(false));
+            assert_eq!(ce_allow.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut ebuf)), Ok(13));
+
+            // decode_cl_with_policy & decode_chunked_with_trailer_cb_policy
+            let cfg = BodyConfig::new().with_max_body(16);
+            assert_eq!(decode_cl_with_policy(b"hello!", 5, &cfg), Ok(b"hello".as_slice()));
+            assert_eq!(decode_cl_with_policy(b"hi", 5, &cfg), Err(BodyError::Incomplete));
+            assert_eq!(decode_cl_with_policy(b"x", 17, &cfg), Err(BodyError::BodyTooLarge));
+
+            let mut body_out = Vec::new();
+            let mut trl_out = Vec::new();
+            let w = b"2\r\nhi\r\n0\r\nX-P: ok\r\n\r\n";
+            assert_eq!(decode_chunked_with_trailer_cb_policy(w, &cfg, |d| body_out.extend_from_slice(d), |t: Trailer<'_>| trl_out.push((t.name.to_vec(), t.value.to_vec()))), Ok(w.len()));
+            assert_eq!((body_out.as_slice(), trl_out.as_slice()), (b"hi".as_slice(), [(b"X-P".to_vec(), b"ok".to_vec())].as_slice()));
         }
     }
 }

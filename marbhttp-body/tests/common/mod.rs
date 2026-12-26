@@ -128,22 +128,6 @@ compact_items! {
         }
     }
 
-    pub type MpRun<H> = (Vec<(Vec<H>, Vec<u8>)>, usize);
-    pub fn drive_mp_step<H>(wire: &[u8], step_sz: usize, mut step: impl for<'a> FnMut(&'a [u8]) -> Result<multipart::MultipartStep<'a>, multipart::MultipartError>, mut on_hdr: impl FnMut(&[u8], &[u8]) -> H) -> Result<MpRun<H>, multipart::MultipartError> {
-        let (mut cur, mut avail, mut parts, mut hdrs, mut body) = (0usize, step_sz.min(wire.len()), Vec::new(), Vec::new(), Vec::new());
-        loop {
-            match step(&wire[cur..avail])? {
-                multipart::MultipartStep::PartStart { consumed } | multipart::MultipartStep::HeadersEnd { consumed } => cur += consumed,
-                multipart::MultipartStep::Header { name, value, consumed } => { hdrs.push(on_hdr(name, value)); cur += consumed; }
-                multipart::MultipartStep::Body { data, consumed } => { body.extend_from_slice(data); cur += consumed; }
-                multipart::MultipartStep::PartEnd { consumed } => { parts.push((core::mem::take(&mut hdrs), core::mem::take(&mut body))); cur += consumed; }
-                multipart::MultipartStep::Done { consumed } => return Ok((parts, cur + consumed)),
-                multipart::MultipartStep::Incomplete { consumed } => { cur += consumed; assert!(avail < wire.len() || consumed > 0, "unexpected incomplete"); avail = avail.saturating_add(step_sz).min(wire.len()); }
-            }
-            if cur == avail && avail < wire.len() { avail = avail.saturating_add(step_sz).min(wire.len()); }
-        }
-    }
-
     pub fn assert_avx2_trailer_straddle<P: BodyPolicy<Error: Copy + Debug + PartialEq>>(cfg: P, bad_bytes: &[u8], bad_err: P::Error, bad_second_lines: &[(&[u8], P::Error)], mut on_ok_block: impl FnMut(&[u8]), mut on_bad_block: impl FnMut(&[u8], P::Error)) {
         for val_len in 8..=68 {
             let val = vec![b'a'; val_len];

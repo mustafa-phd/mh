@@ -800,6 +800,8 @@ impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartRea
     /// Advances to the next part in the multipart stream, returning `Ok(None)` at the closing boundary.
     ///
     /// Automatically drains any unread body bytes from the previous part before reading the next.
+    /// Stops immediately at the closing `--boundary--` delimiter without draining trailing epilogue
+    /// bytes, preserving any trailing or pipelined bytes in [`Self::remaining_buffered`].
     pub fn next_field(&mut self) -> Result<Option<MultipartField<'_, R, D, BUF>>, MultipartReadError> {
         if self.in_part {
             self.drain_current_part()?;
@@ -846,15 +848,46 @@ impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartRea
     }
 
     /// Collects all remaining parts from the stream into [`CollectedPart`] entries while enforcing
-    /// `max_total_bytes` on cumulative collected payload bytes.
+    /// `max_total_bytes` on cumulative collected payload bytes and draining trailing epilogue bytes
+    /// through the decoder (enforcing `max_epilogue_bytes` like [`collect_multipart_bounded`]).
     pub fn collect_all(&mut self, max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartReadError> {
         let mut parts = alloc::vec::Vec::new();
         let mut total = 0usize;
         while let Some(mut field) = self.next_field()? {
-            let rem = max_total_bytes.saturating_sub(total);
-            let body = field.bytes_bounded(rem)?;
-            total = total.saturating_add(body.len());
+            let mut body = alloc::vec::Vec::new();
+            while let Some(chunk) = field.next_chunk()? {
+                let next = total.saturating_add(chunk.len());
+                if next > max_total_bytes {
+                    return Err(MultipartError::TotalBodyTooLarge.into());
+                }
+                total = next;
+                body.extend_from_slice(chunk);
+            }
             parts.push(CollectedPart { name: field.name.take(), filename: field.filename.take(), content_type: field.content_type.take(), headers: core::mem::take(&mut field.headers), body });
+        }
+        loop {
+            self.buf.maybe_clear_scratch();
+            if self.buf.buffered().is_empty() && !self.refill()? {
+                self.decoder.finish_eof()?;
+                break;
+            }
+            match self.decoder.step(self.buf.buffered())? {
+                MultipartStep::Done { consumed } => {
+                    self.buf.advance(consumed, true);
+                    if consumed == 0 && !self.refill()? {
+                        self.decoder.finish_eof()?;
+                        break;
+                    }
+                }
+                MultipartStep::Incomplete { consumed } => {
+                    self.buf.advance(consumed, true);
+                    if (consumed == 0 || self.buf.buffered().is_empty()) && !self.refill()? {
+                        self.decoder.finish_eof()?;
+                        break;
+                    }
+                }
+                _ => return Err(MultipartError::MalformedDelimiter.into()),
+            }
         }
         Ok(parts)
     }

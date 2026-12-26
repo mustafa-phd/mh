@@ -170,5 +170,115 @@ mod secure_sse_form_guards {
         assert_eq!(dec_reuse.last_event_id(), b"9");
         dec_reuse.reset();
         assert_eq!(dec_reuse.step_into(b"data: 1\ndata: 2\ndata: 3\n\n", &mut ev), Err(SseError::TooManyFields));
+
+        // SecureSseEventDecoder::with_last_event_id and retry()
+        let mut seeded = marbhttp_body_secure::sse::SecureSseEventDecoder::new(SecureSseConfig::new()).with_last_event_id(b"sec-seed").unwrap();
+        assert_eq!(seeded.last_event_id(), b"sec-seed");
+        assert_eq!(seeded.retry(), None);
+        assert_eq!(marbhttp_body_secure::sse::SecureSseEventDecoder::new(SecureSseConfig::new()).with_last_event_id(b"bad\rid").unwrap_err(), SseError::InvalidField);
+        let SseEventStep::Event { event, .. } = seeded.step(b"retry: 1200\ndata: ok\n\n").unwrap() else {
+            panic!("expected event");
+        };
+        assert_eq!(event.last_event_id, b"sec-seed");
+        assert_eq!(event.retry, Some(1200));
+        assert_eq!(seeded.retry(), Some(1200));
+    }
+}
+
+#[path = "../../marbhttp-body/tests/common/test_sink.rs"]
+mod test_sink;
+
+mod secure_sse_form_relocated_and_api_coverage {
+    use super::test_sink::TestSink;
+    use marbhttp_body_secure::form::{FormError, SecureFormConfig, SecureFormDecoder, SecureFormEncoder};
+    use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseError, SseStep};
+    use marbhttp_body_secure::SliceSink;
+
+    #[test]
+    fn secure_sse_comment_limit_matches_decoder_single_pass_data_and_retry() {
+        let cfg = SecureSseConfig::new().with_max_comment_bytes(5);
+        let mut enc = SecureSseEncoder::new(cfg);
+        let mut wire = TestSink::default();
+        enc.comment(b"abcd", &mut wire).unwrap();
+        assert_eq!(wire.0, b": abcd\n");
+        let mut dec = SecureSseDecoder::new(cfg);
+        assert_eq!(dec.step(&wire.0), Ok(SseStep::Comment { comment: b" abcd", consumed: 7 }));
+        assert_eq!(enc.comment(b"x", &mut wire), Err(SseError::CommentTooLarge));
+
+        let mut enc2 = SecureSseEncoder::new(cfg);
+        let mut w2 = TestSink::default();
+        assert_eq!(enc2.comment(b"12345", &mut w2), Err(SseError::CommentTooLarge));
+        assert!(w2.0.is_empty());
+
+        let dcfg = SecureSseConfig::new().with_max_fields_per_event(2);
+        let mut denc = SecureSseEncoder::new(dcfg);
+        let mut dw = TestSink::default();
+        assert_eq!(denc.data(b"a\nb\nc", &mut dw), Err(SseError::TooManyFields));
+        assert!(dw.0.is_empty());
+        assert_eq!(denc.wire_written(), 0);
+        denc.data(b"a\r\nb", &mut dw).unwrap();
+        assert_eq!(dw.0, b"data: a\ndata: b\n");
+
+        // SecureSseEncoder::retry valid + stream limit enforcement
+        let mut renc = SecureSseEncoder::new(SecureSseConfig::new().with_max_stream_bytes(16));
+        let mut rw = TestSink::default();
+        assert_eq!(renc.retry(2500, &mut rw), Ok(12));
+        assert_eq!(rw.0, b"retry: 2500\n");
+        assert_eq!(renc.retry(1000, &mut rw), Err(SseError::StreamTooLarge));
+    }
+
+    #[test]
+    fn secure_form_encoder_single_pass_precedence_utf8_and_struct_packing() {
+        assert_eq!(core::mem::size_of::<SecureFormDecoder>(), core::mem::size_of::<marbhttp_body::form::FormDecoder>());
+        assert_eq!(core::mem::size_of::<SecureSseDecoder>(), core::mem::size_of::<marbhttp_body::sse::SseDecoder>());
+
+        const FORM_CFG: SecureFormConfig = SecureFormConfig::new().with_max_fields(12);
+        const FORM_DEC: SecureFormDecoder = SecureFormDecoder::new(FORM_CFG);
+        assert_eq!(FORM_DEC.secure_config(), FORM_CFG);
+        assert_eq!(FORM_DEC.config(), FORM_CFG.inner);
+
+        const SSE_CFG: SecureSseConfig = SecureSseConfig::new().with_max_line_bytes(1024);
+        const SSE_DEC: SecureSseDecoder = SecureSseDecoder::new(SSE_CFG);
+        assert_eq!(SSE_DEC.secure_config(), SSE_CFG);
+        assert_eq!(SSE_DEC.config(), SSE_CFG.inner);
+
+        let cfg = SecureFormConfig::new().with_max_total_bytes(8);
+        let mut enc = SecureFormEncoder::new(cfg);
+        let mut out = TestSink::default();
+        assert_eq!(enc.field(b"a\xff\0", b"1234567890", &mut out), Err(FormError::NullByte));
+        assert_eq!(enc.field(b"a\xff", b"1234567890", &mut out), Err(FormError::InvalidUtf8));
+        assert_eq!(enc.field(b"abcd", b"12345", &mut out), Err(FormError::TotalBytesTooLarge));
+        assert!(out.0.is_empty());
+        enc.field(b"ok", b"12345", &mut out).unwrap();
+        assert_eq!(out.0, b"ok=12345");
+
+        let fcfg = SecureFormConfig::new().with_max_total_bytes(10);
+        let mut fenc = SecureFormEncoder::new(fcfg);
+        let mut tiny = [0u8; 4];
+        assert_eq!(fenc.field(b"a\xff\0", b"1234567890", &mut SliceSink::new(&mut tiny)), Err(FormError::NullByte));
+        assert_eq!(fenc.field(b"a\xff", b"1234567890", &mut SliceSink::new(&mut tiny)), Err(FormError::InvalidUtf8));
+        assert_eq!(fenc.field(b"a b", b"12345678", &mut SliceSink::new(&mut tiny)), Err(FormError::TotalBytesTooLarge));
+        assert_eq!(fenc.field(b"a b", b"12", &mut SliceSink::new(&mut tiny)), Err(FormError::SinkOverflow));
+        let mut out2 = TestSink::default();
+        assert_eq!(fenc.field(b"a b", b"123456", &mut out2), Ok(10));
+        assert_eq!(out2.0, b"a+b=123456");
+    }
+
+    #[test]
+    fn secure_sse_limits_on_split_and_buffered_paths() {
+        let mut dec = SecureSseDecoder::new(SecureSseConfig::new().with_max_line_bytes(16));
+        assert_eq!(dec.step(&[b'a'; 10]), Ok(SseStep::Incomplete { consumed: 0 }));
+        assert_eq!(dec.step(&[b'a'; 17]), Err(SseError::LineTooLong));
+
+        let mut dec2 = SecureSseDecoder::new(SecureSseConfig::new().with_max_stream_bytes(20));
+        assert_eq!(dec2.step(b"data: 123456\n"), Ok(SseStep::Data { data: b"123456", consumed: 13 }));
+        assert_eq!(dec2.step(b"data: 789012"), Err(SseError::StreamTooLarge));
+
+        let mut dec3 = SecureSseDecoder::new(SecureSseConfig::new().with_max_comment_bytes(8));
+        assert_eq!(dec3.step(b":123456789"), Err(SseError::CommentTooLarge));
+
+        let mut dec4 = SecureSseDecoder::new(SecureSseConfig::new().with_max_event_bytes(20));
+        assert_eq!(dec4.step(b"data: 12345678\n"), Ok(SseStep::Data { data: b"12345678", consumed: 15 }));
+        assert_eq!(dec4.step(b"data: 90123"), Err(SseError::EventTooLarge));
     }
 }
