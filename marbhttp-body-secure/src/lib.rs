@@ -88,32 +88,8 @@ compact_items! {
             if validate_token_name(name).ok_or(SE::FramingConflict)? { bail_if!(cfg.strict_no_underscores || matches_obfuscated(name, OBF_FRAMING), SE::FramingConflict); continue; }
             match classify_known_header(name) { Some(KnownHeader::Host) => { bail_if!(response_status.is_none() && (host_seen || !host_valid(trim_ows(val))), SE::FramingConflict); host_seen = true; } Some(KnownHeader::Expect) if response_status.is_none() => acc.push_expect_value(val), Some(KnownHeader::Connection) => parse_and_validate_connection(val, &mut acc)?, Some(kh @ (KnownHeader::ContentLength | KnownHeader::TransferEncoding)) => acc.push_known_framing(kh, val, version)?, _ => {} }
         } bail_if!(require_host && version == 1 && !host_seen, SE::FramingConflict); Ok(acc.finish_with_keep_alive_and_expect(version, response_status, default)?) }
-    const FORBIDDEN_KNOWN_MASK: u128 = {
-        use KnownHeader as K;
-        const LIST: [K; 36] = [
-            K::Host, K::Connection, K::ContentLength, K::TransferEncoding, K::Upgrade, K::Expect, K::Http2Settings, K::Age, K::Authorization, K::CacheControl, K::ContentEncoding, K::ContentLocation, K::ContentRange,
-            K::ContentType, K::Cookie, K::Date, K::Expires, K::Forwarded, K::IfMatch, K::IfModifiedSince, K::IfNoneMatch, K::IfRange, K::IfUnmodifiedSince, K::Location, K::MaxForwards, K::Pragma, K::ProxyAuthenticate,
-            K::ProxyAuthorization, K::Range, K::RetryAfter, K::SetCookie, K::Te, K::Trailer, K::Vary, K::Via, K::WwwAuthenticate,
-        ];
-        let (mut m, mut i) = (0u128, 0usize);
-        while i < LIST.len() { m |= 1u128 << LIST[i].index(); i += 1; }
-        m
-    };
-    #[inline(always)] fn is_forbidden_non_known_trailer(name: &[u8]) -> bool {
-        match name.len() {
-            7 => (name[0] | 0x20) == b'w' && name.eq_ignore_ascii_case(b"warning"),
-            10 => (name[0] | 0x20) == b'k' && name.eq_ignore_ascii_case(b"keep-alive"),
-            16 => (name[0] | 0x20) == b'p' && name.eq_ignore_ascii_case(b"proxy-connection"),
-            19 => (name[0] | 0x20) == b'a' && name.eq_ignore_ascii_case(b"authentication-info"),
-            25 => (name[0] | 0x20) == b'p' && name.eq_ignore_ascii_case(b"proxy-authentication-info"),
-            _ => false,
-        }
-    }
-    #[inline(always)] fn is_forbidden_trailer_classified(name: &[u8], known: Option<KnownHeader>, has_us: bool) -> bool {
-        match known {
-            Some(kh) => (FORBIDDEN_KNOWN_MASK & (1u128 << kh.index())) != 0,
-            None => is_forbidden_non_known_trailer(name) || (has_us && matches_obfuscated(name, OBF_TRAILER)),
-        }
+    #[inline(always)] fn is_forbidden_trailer_classified(name: &[u8], _known: Option<KnownHeader>, has_us: bool) -> bool {
+        is_forbidden_trailer_fast(name) || (has_us && matches_obfuscated(name, OBF_TRAILER))
     }
     #[inline(always)] fn check_trailer_name_with_allowlist(name: &[u8], allow: &TrailerAllowlist<'_>) -> R<()> {
         let known = classify_known_header(name);

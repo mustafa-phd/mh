@@ -182,5 +182,36 @@ mod secure_sse_form_relocated_and_api_coverage {
             let mut fr_bad: SecureFormReader<_> = SecureFormReader::new(Cursor::new(b"a=%FF".as_slice()), SecureFormDecoder::new(SecureFormConfig::new()));
             assert!(matches!(fr_bad.collect_all(1024), Err(FormReadError::Form(FormError::InvalidUtf8))));
         }
+
+        #[test] fn secure_sse_encode_event_single_atomic_scope_rollback() {
+            use marbhttp_body::sse::SseEvent;
+            use marbhttp_body::SliceSink;
+            let cfg = SecureSseConfig::new().with_max_event_bytes(48).with_max_fields_per_event(4);
+            let mut enc = SecureSseEncoder::new(cfg);
+            let mut buf = [0u8; 128];
+            let mut sink = SliceSink::new(&mut buf);
+
+            // Too many fields (event + id + retry + 2 data lines = 5 > 4): 0 bytes written and encoder remains usable.
+            let too_many = SseEvent { event: Some(b"ev"), id: Some(b"1"), retry: Some(500), comment: None, data: b"a\nb" };
+            assert_eq!(enc.encode_event(&too_many, &mut sink), Err(SseError::TooManyFields));
+            assert!(sink.as_slice().is_empty());
+
+            // EventTooLarge: 0 bytes written.
+            let too_big = SseEvent { event: Some(b"ev"), id: Some(b"1"), retry: None, comment: None, data: b"01234567890123456789012345678901234567890123456789" };
+            assert_eq!(enc.encode_event(&too_big, &mut sink), Err(SseError::EventTooLarge));
+            assert!(sink.as_slice().is_empty());
+
+            // SinkOverflow: 0 bytes written.
+            let mut tiny = [0u8; 6];
+            let mut tiny_sink = SliceSink::new(&mut tiny);
+            let small_ev = SseEvent { event: Some(b"ev"), id: Some(b"1"), retry: Some(10), comment: None, data: b"hi" };
+            assert_eq!(enc.encode_event(&small_ev, &mut tiny_sink), Err(SseError::SinkOverflow));
+            assert!(tiny_sink.as_slice().is_empty());
+
+            // Subsequent valid event succeeds cleanly (event + id + 2 data lines = 4 <= 4).
+            let ok_ev = SseEvent { event: Some(b"ok"), id: Some(b"2"), retry: None, comment: None, data: b"hi\nthere" };
+            enc.encode_event(&ok_ev, &mut sink).unwrap();
+            assert_eq!(sink.as_slice(), b"event: ok\nid: 2\ndata: hi\ndata: there\n\n");
+        }
     }
 }

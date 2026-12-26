@@ -224,8 +224,16 @@ compact_items! {
     impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
         #[doc = "Finalizes the outbound HTTP body (emitting `0\\r\\n\\r\\n` when chunked or verifying `Content-Length`) and returns `inner`."] pub fn finish(mut self) -> io::Result<W> { let mut end = [0u8; 8]; let n = self.encoder.finish(&mut SliceSink::new(&mut end)).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?; if n > 0 { self.inner.write_all(&end[..n])?; } Ok(self.inner) }
         #[doc = "Finalizes a chunked body with validated trailers atomically and returns `inner`."] pub fn finish_with_trailers<'a>(mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> io::Result<W> {
-            let mut sink = StackSpillSink::<2048>::new();
-            self.encoder.finish_with_trailers(trailers, &mut sink).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+            let mut iter = trailers.into_iter();
+            let Some(first) = iter.next() else { return self.finish(); };
+            if iter.size_hint().0 > 4 || first.0.len().saturating_add(first.1.len()) > 200 {
+                let mut buf = std::vec::Vec::new();
+                self.encoder.finish_with_trailers(core::iter::once(first).chain(iter), &mut buf).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+                if !buf.is_empty() { self.inner.write_all(&buf)?; }
+                return Ok(self.inner);
+            }
+            let mut sink = StackSpillSink::<256>::new();
+            self.encoder.finish_with_trailers(core::iter::once(first).chain(iter), &mut sink).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
             let bytes = sink.as_slice();
             if !bytes.is_empty() { self.inner.write_all(bytes)?; }
             Ok(self.inner)
