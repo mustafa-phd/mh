@@ -11,17 +11,9 @@ items! {
     use marbhttp_h2::{FrameHeader, FrameType, H2Error, MAX_MAX_FRAME_SIZE};
     use marbhttp_h3::{decode_capsule, decode_prefixed_int, decode_varint, decode_varint_minimal, decode_webtransport_bidi_header, decode_webtransport_uni_header, encode_capsule, encode_close_webtransport_session, encode_drain_webtransport_session, encode_varint, encode_webtransport_bidi_header, encode_webtransport_uni_header, varint_len, Capsule, H3FrameHeader, H3FrameType, UniStreamType, MAX_VARINT};
     use marbhttp_header::{range::{resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange}, span::{Header as SpanHeader, RequestN, Span as HeaderSpan}};
-    use marbhttp_header_secure::{parse_content_length, prefixed_int::{self, PrefixedIntError}, ByteSink, HeaderMap, KnownHeader, SinkOverflow, Span};
+    use marbhttp_header_secure::{parse_content_length, prefixed_int::{self, PrefixedIntError}, HeaderMap, KnownHeader, SinkOverflow, SliceSink, Span};
     const H2_STREAM_ID_MASK: u32 = 0x7fff_ffff;
     const HEADER_MAX_TOTAL: usize = 1_048_576;
-    struct ArraySink<const N: usize> { buf: [u8; N], len: usize }
-    impl<const N: usize> ArraySink<N> { const fn new() -> Self { Self { buf: [0u8; N], len: 0 } } fn as_slice(&self) -> &[u8] { &self.buf[..self.len] } }
-    impl<const N: usize> ByteSink for ArraySink<N> {
-        fn try_push(&mut self, b: u8) -> Result<(), SinkOverflow> { if self.len >= N { return Err(SinkOverflow); } self.buf[self.len] = b; self.len += 1; Ok(()) }
-        fn try_extend_from_slice(&mut self, bs: &[u8]) -> Result<(), SinkOverflow> { if bs.len() > N - self.len { return Err(SinkOverflow); } let mut i = 0; while i < bs.len() { self.buf[self.len + i] = bs[i]; i += 1; } self.len += bs.len(); Ok(()) }
-        fn len(&self) -> usize { self.len }
-        fn truncate(&mut self, len: usize) { if len < self.len { self.len = len; } }
-    }
 
     pub fn check_content_length_bounds(s: &[u8]) {
         match parse_content_length(s) {
@@ -38,18 +30,18 @@ items! {
         if let Ok(rc) = resolve_byte_ranges(&[spec], rl, &mut res) { assert!(rc <= 1 && (rc == 0 || (rl > 0 && res[0].start <= res[0].end && res[0].end < rl))); }
     }
     pub fn check_prefixed_int_invalid_prefix(buf: &[u8], pb: u8, val1: u64, val2: u64) {
-        let mut sink = ArraySink::<4>::new();
+        let mut sbuf = [0u8; 4]; let mut sink = SliceSink::new(&mut sbuf);
         assert_eq!((prefixed_int::decode(buf, pb), prefixed_int::encoded_len(val1, pb), prefixed_int::encode_into(val2, pb, 0, &mut sink)), (Err(PrefixedIntError::Overflow), 0, Err(SinkOverflow)));
     }
     pub fn check_prefixed_int_decode_bounds(s: &[u8], pb: u8) {
         if let Ok((val, c)) = prefixed_int::decode(s, pb) {
-            assert!(c >= 1 && c <= s.len()); let mut sink = ArraySink::<11>::new(); prefixed_int::encode_into(val, pb, s[0], &mut sink).expect("decoded value always re-encodes");
+            assert!(c >= 1 && c <= s.len()); let mut sbuf = [0u8; 11]; let mut sink = SliceSink::new(&mut sbuf); prefixed_int::encode_into(val, pb, s[0], &mut sink).expect("decoded value always re-encodes");
             let (enc, mask) = (sink.as_slice(), ((1u16 << pb) - 1) as u8);
             assert!(!enc.is_empty() && enc.len() <= c && (enc[0] & !mask) == (s[0] & !mask) && prefixed_int::decode(enc, pb).expect("encoded prefixed int decodes") == (val, enc.len()));
         }
     }
     pub fn check_prefixed_int_encode_roundtrip(val: u64, fp: u8) {
-        let mut sink = ArraySink::<11>::new();
+        let mut sbuf = [0u8; 11]; let mut sink = SliceSink::new(&mut sbuf);
         prefixed_int::encode_into(val, 5, fp, &mut sink).expect("any u64 fits in 11 bytes");
         let enc = sink.as_slice(); assert!(!enc.is_empty() && enc.len() <= 11 && decode_prefixed_int(enc, 5).expect("QPACK prefixed int decodes") == (val, enc.len()));
     }
@@ -70,7 +62,8 @@ items! {
         match span.get(view) { Some(sub) => assert!(end.is_some_and(|e| e <= view.len()) && sub.len() == span.len as usize), None => assert!(end.is_none_or(|e| e > view.len())) }
     }
     pub fn check_h2_frame_header_sink_bounds(raw: &[u8; 9]) {
-        let (hdr, mut small, mut exact) = (FrameHeader::decode(raw).expect("9 bytes always decode"), ArraySink::<8>::new(), ArraySink::<9>::new());
+        let (hdr, mut sb, mut eb) = (FrameHeader::decode(raw).expect("9 bytes always decode"), [0u8; 8], [0u8; 9]);
+        let (mut small, mut exact) = (SliceSink::new(&mut sb), SliceSink::new(&mut eb));
         assert!(hdr.encode_into(&mut small).is_err()); hdr.encode_into(&mut exact).expect("9-byte sink fits FrameHeader");
         assert_eq!((exact.as_slice().len(), FrameHeader::decode(exact.as_slice())), (9, Ok(hdr)));
     }
@@ -85,13 +78,13 @@ items! {
     pub fn check_h3_frame_header_decode_bounds(s: &[u8]) {
         if let Ok((hdr, c)) = H3FrameHeader::decode(s) {
             assert!(c >= 2 && c <= s.len() && hdr.length <= MAX_VARINT && !H3FrameType::is_reserved_h2(hdr.frame_type.as_u64()));
-            let mut sink = ArraySink::<16>::new(); let w = hdr.encode(&mut sink).expect("valid H3 frame header encodes");
+            let mut sbuf = [0u8; 16]; let mut sink = SliceSink::new(&mut sbuf); let w = hdr.encode(&mut sink).expect("valid H3 frame header encodes");
             assert!(w == sink.as_slice().len() && w >= 2 && w <= c && H3FrameHeader::decode(sink.as_slice()).expect("encoded H3 frame header decodes") == (hdr, w));
         }
     }
     pub fn check_h3_uni_stream_type_decode_bounds(s: &[u8]) {
         if let Ok((st, c)) = UniStreamType::decode(s) {
-            assert!(matches!(c, 1 | 2 | 4 | 8) && c <= s.len()); let mut sink = ArraySink::<8>::new(); let w = st.encode(&mut sink).expect("valid UniStreamType encodes");
+            assert!(matches!(c, 1 | 2 | 4 | 8) && c <= s.len()); let mut sbuf = [0u8; 8]; let mut sink = SliceSink::new(&mut sbuf); let w = st.encode(&mut sink).expect("valid UniStreamType encodes");
             assert!(w == sink.as_slice().len() && w <= c && UniStreamType::decode(sink.as_slice()).expect("encoded UniStreamType decodes") == (st, w));
         }
     }
@@ -121,10 +114,10 @@ items! {
         }
     }
     pub fn check_cors_forwarded_auth_bounds(s: &[u8]) {
-        if let Ok(ma) = marbhttp_header_secure::cors::parse_max_age(s) { let mut sink = ArraySink::<24>::new(); assert!(marbhttp_header_secure::cors::encode_max_age(ma, &mut sink).is_ok()); }
+        if let Ok(ma) = marbhttp_header_secure::cors::parse_max_age(s) { let mut sbuf = [0u8; 24]; let mut sink = SliceSink::new(&mut sbuf); assert!(marbhttp_header_secure::cors::encode_max_age(ma, &mut sink).is_ok()); }
         if let Ok(c) = marbhttp_header_secure::cors::parse_allow_credentials(s) { assert!(c); }
         if let Ok(fe) = marbhttp_header_secure::forwarded::ForwardedElement::parse(s) {
-            let mut sink = ArraySink::<32>::new();
+            let mut sbuf = [0u8; 32]; let mut sink = SliceSink::new(&mut sbuf);
             if fe.encode(&mut sink).is_ok() { assert_eq!(marbhttp_header_secure::forwarded::ForwardedElement::parse(sink.as_slice()), Ok(fe)); }
         }
         if let Ok(cred) = marbhttp_header_secure::auth::parse_authorization(s) {
@@ -137,9 +130,9 @@ items! {
         }
     }
     pub fn check_priority_sfv_and_uri_norm_bounds(s: &[u8]) {
-        if let Some(p) = marbhttp_header_secure::ExtensiblePriority::parse(s) { assert!(p.urgency <= 7); let mut sink = ArraySink::<16>::new(); assert!(p.encode(&mut sink).is_ok()); }
+        if let Some(p) = marbhttp_header_secure::ExtensiblePriority::parse(s) { assert!(p.urgency <= 7); let mut sbuf = [0u8; 16]; let mut sink = SliceSink::new(&mut sbuf); assert!(p.encode(&mut sink).is_ok()); }
         if let Ok(it) = marbhttp_header_secure::sfv::parse_item(s) && !matches!(it.bare, marbhttp_header_secure::sfv::BareItem::String(_)) {
-            let mut sink = ArraySink::<32>::new();
+            let mut sbuf = [0u8; 32]; let mut sink = SliceSink::new(&mut sbuf);
             if it.encode(&mut sink).is_ok() { assert_eq!(marbhttp_header_secure::sfv::parse_item(sink.as_slice()).map(|x| x.bare), Ok(it.bare)); }
         }
         let (mut b1, mut b2) = ([0u8; 16], [0u8; 16]);
@@ -162,7 +155,7 @@ items! {
         if let Ok(cd) = marbhttp_body::multipart::parse_content_disposition(s) { assert!(!cd.disposition_type.is_empty()); }
         if let Ok(cd) = marbhttp_header_secure::content_disposition::parse_content_disposition(s) { assert!(!cd.kind.as_bytes().is_empty()); }
         if let Ok((cap, c)) = decode_capsule(s, 64) {
-            assert!(c >= 2 && c <= s.len()); let mut sink = ArraySink::<80>::new(); let w = encode_capsule(&cap, &mut sink).expect("decoded capsule encodes");
+            assert!(c >= 2 && c <= s.len()); let mut sbuf = [0u8; 80]; let mut sink = SliceSink::new(&mut sbuf); let w = encode_capsule(&cap, &mut sink).expect("decoded capsule encodes");
             assert!(w <= c && decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
         }
     }
@@ -194,21 +187,21 @@ items! {
     pub fn check_webtransport_and_capsule_bounds(s: &[u8], code: u32) {
         if let Ok((sid, c)) = decode_webtransport_uni_header(s) {
             assert!(c >= 2 && c <= s.len());
-            let mut sink = ArraySink::<16>::new();
+            let mut sbuf = [0u8; 16]; let mut sink = SliceSink::new(&mut sbuf);
             let w = encode_webtransport_uni_header(sid, &mut sink).expect("decoded wt uni header encodes");
             assert!(w <= c && decode_webtransport_uni_header(sink.as_slice()) == Ok((sid, w)));
         }
         if let Ok((sid, c)) = decode_webtransport_bidi_header(s) {
             assert!(c >= 3 && c <= s.len());
-            let mut sink = ArraySink::<16>::new();
+            let mut sbuf = [0u8; 16]; let mut sink = SliceSink::new(&mut sbuf);
             let w = encode_webtransport_bidi_header(sid, &mut sink).expect("decoded wt bidi header encodes");
             assert!(w <= c && decode_webtransport_bidi_header(sink.as_slice()) == Ok((sid, w)));
         }
-        let mut drain_sink = ArraySink::<8>::new();
+        let mut dbuf = [0u8; 8]; let mut drain_sink = SliceSink::new(&mut dbuf);
         let dw = encode_drain_webtransport_session(&mut drain_sink).expect("drain capsule encodes");
         assert_eq!(decode_capsule(drain_sink.as_slice(), 64), Ok((Capsule::DrainWebTransportSession, dw)));
         if let Ok(msg) = core::str::from_utf8(s) && msg.len() <= 32 {
-            let mut close_sink = ArraySink::<64>::new();
+            let mut cbuf = [0u8; 64]; let mut close_sink = SliceSink::new(&mut cbuf);
             let cw = encode_close_webtransport_session(code, msg.as_bytes(), &mut close_sink).expect("close capsule encodes");
             assert_eq!(decode_capsule(close_sink.as_slice(), 64), Ok((Capsule::CloseWebTransportSession { error_code: code, message: msg.as_bytes() }, cw)));
         }
@@ -249,26 +242,10 @@ mod kani {
     pub trait Arbitrary {
         fn any() -> Self;
     }
-    impl Arbitrary for u8 {
-        fn any() -> Self {
-            0
-        }
+    macro_rules! impl_arb_zero {
+        ($($t:ty),+ $(,)?) => { $(impl Arbitrary for $t { fn any() -> Self { 0 } })+ };
     }
-    impl Arbitrary for u32 {
-        fn any() -> Self {
-            0
-        }
-    }
-    impl Arbitrary for u64 {
-        fn any() -> Self {
-            0
-        }
-    }
-    impl Arbitrary for usize {
-        fn any() -> Self {
-            0
-        }
-    }
+    impl_arb_zero!(u8, u32, u64, usize);
     impl<const N: usize> Arbitrary for [u8; N] {
         fn any() -> Self {
             [0u8; N]

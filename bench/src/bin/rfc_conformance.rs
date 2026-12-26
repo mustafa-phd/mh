@@ -1,7 +1,7 @@
 use bench::items;
 
 items! {
-    use bench::{die_arg, loopback::{h1_exchange, h2_connect_client, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
+    use bench::{die_arg, diff_oracle::{HttpMessageOracle, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_client, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
     use marbhttp_body::{decode_chunked_with_trailers, sse::{SseConfig, SseDecoder, SseStep}, BodyConfig};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, sse::{SecureSseConfig, SecureSseDecoder}, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
@@ -298,7 +298,25 @@ items! {
         match b[*i] { b'r' => out.push(b'\r'), b'n' => out.push(b'\n'), b't' => out.push(b'\t'), b'f' => out.push(0x0c), b'0' => out.push(0), b'\\' | b'"' | b'\'' => out.push(b[*i]), b'x' if *i + 2 < b.len() => if let Ok(v) = u8::from_str_radix(&src[*i + 1..*i + 3], 16) { out.push(v); *i += 2; } else if strict_hex { return false; } else { out.push(b'x'); } o => out.push(o) }
         true
     }
-    fn extract_py_byte_literals(src: &str) -> Vec<Vec<u8>> { let (b, mut i, mut out) = (src.as_bytes(), 0usize, Vec::new()); while i + 2 < b.len() { if b[i] == b'b' && matches!(b[i + 1], b'"' | b'\'') && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) { let (q, mut cur) = (b[i + 1], Vec::new()); i += 2; while i < b.len() && b[i] != q { push_esc(src, b, &mut i, &mut cur, false); i += 1; } if cur.windows(7).any(|w| w == b"HTTP/1.") { out.push(cur); } } i += 1; } out }
+    fn check_monotonic_secure<M: HttpMessageOracle>(raw: &[u8]) -> (bool, bool) {
+        let sec = M::parse_secure_raw(raw);
+        let accepted = sec.is_some();
+        let mono_ok = !accepted || M::secure_monotonic_check(sec.as_ref(), &M::parse_span(raw));
+        (accepted, mono_ok)
+    }
+    fn scan_py_literals(src: &str, allow_u: bool, mut on_lit: impl FnMut(u8, Vec<u8>)) {
+        let (b, mut i) = (src.as_bytes(), 0usize);
+        while i + 2 < b.len() {
+            if (b[i] == b'b' || (allow_u && b[i] == b'u')) && matches!(b[i + 1], b'"' | b'\'') && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+                let (pref, q, mut cur) = (b[i], b[i + 1], Vec::new());
+                i += 2;
+                while i < b.len() && b[i] != q { push_esc(src, b, &mut i, &mut cur, false); i += 1; }
+                on_lit(pref, cur);
+            }
+            i += 1;
+        }
+    }
+    fn extract_py_byte_literals(src: &str) -> Vec<Vec<u8>> { let mut out = Vec::new(); scan_py_literals(src, false, |_, cur| if cur.windows(7).any(|w| w == b"HTTP/1.") { out.push(cur); }); out }
     fn has_rfc9112_head_defect(raw: &[u8]) -> bool {
         let head = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw, |i| &raw[..i + 2]);
         if head.contains(&0) || head.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n') || head.ends_with(b"\r") { return true; }
@@ -339,11 +357,8 @@ items! {
         if vecs.is_empty() { return 0; }
         let (mut mono_ok, mut gt_ok, mut gt_checked) = (true, true, 0usize);
         for (expected, v) in &vecs {
-            let (mut sp, mut sec) = (SpanReq::default(), SpanReq::default());
-            let sp_res = span::parse_request(v, &mut sp);
-            let sec_res = span::parse_request_secure_default(v, &mut sec);
-            let sec_ok = matches!(sec_res, Ok(SecureStatus::Complete(_)));
-            if let Ok(SecureStatus::Complete(o)) = sec_res && !matches!(sp_res, Ok(c) if c == o.consumed && sp.count == o.header_count) { mono_ok = false; }
+            let (sec_ok, ok) = check_monotonic_secure::<RequestOracle>(v);
+            if !ok { mono_ok = false; }
             if let Some(exp) = *expected { gt_checked += 1; if sec_ok != exp { gt_ok = false; } }
         }
         r.check_all("corpora_http_garden", &[
@@ -398,23 +413,9 @@ items! {
             let Ok(md) = fs::read_to_string(&f) else { continue };
             for case in extract_llhttp_cases(&md, is_resp) {
                 n += 1;
-                let accepted = if is_resp {
-                    let (mut sp, mut sec) = (SpanResp::default(), SpanResp::default());
-                    let sr = span::parse_response(&case.raw, &mut sp);
-                    if let Ok(SecureResponseStatus::Complete(o)) = span::parse_response_secure_default(&case.raw, &mut sec) {
-                        sec_ok += 1;
-                        if !matches!(sr, Ok(c) if c == o.consumed && sp.count == o.header_count) { mono_ok = false; }
-                        true
-                    } else { false }
-                } else {
-                    let (mut sp, mut sec) = (SpanReq::default(), SpanReq::default());
-                    let sr = span::parse_request(&case.raw, &mut sp);
-                    if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(&case.raw, &mut sec) {
-                        sec_ok += 1;
-                        if !matches!(sr, Ok(c) if c == o.consumed && sp.count == o.header_count) { mono_ok = false; }
-                        true
-                    } else { false }
-                };
+                let (accepted, ok) = if is_resp { check_monotonic_secure::<ResponseOracle>(&case.raw) } else { check_monotonic_secure::<RequestOracle>(&case.raw) };
+                if accepted { sec_ok += 1; }
+                if !ok { mono_ok = false; }
                 if let Some(exp) = case.expected { gt_checked += 1; if accepted != exp { gt_ok = false; } }
             }
         }
@@ -448,16 +449,11 @@ items! {
         dec.finish_eof().map_err(|_| "fast eof")?; sec.finish_eof().map_err(|_| "sec eof")?; Ok(evs)
     }
     fn extract_wpt_sse_streams(src: &str) -> Vec<Vec<u8>> {
-        let (b, mut i, mut out, mut ws) = (src.as_bytes(), 0usize, Vec::new(), Vec::new());
-        while i + 2 < b.len() {
-            if matches!(b[i], b'b' | b'u') && matches!(b[i + 1], b'"' | b'\'') && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
-                let (is_u, q, mut cur) = (b[i] == b'u', b[i + 1], Vec::new()); i += 2;
-                while i < b.len() && b[i] != q { push_esc(src, b, &mut i, &mut cur, false); i += 1; }
-                if is_u && src.contains("response.writer.write(") && (cur.contains(&b'\n') || cur.contains(&b':') || cur == b"data") { ws.extend_from_slice(&cur); }
-                else if !is_u && cur.contains(&b'\n') && (cur.starts_with(b"data:") || cur.starts_with(b"id:") || cur.starts_with(b"retry:") || cur.starts_with(b"event:")) { out.push(cur); }
-            }
-            i += 1;
-        }
+        let (mut out, mut ws, has_writer) = (Vec::new(), Vec::new(), src.contains("response.writer.write("));
+        scan_py_literals(src, true, |pref, cur| {
+            if pref == b'u' && has_writer && (cur.contains(&b'\n') || cur.contains(&b':') || cur == b"data") { ws.extend_from_slice(&cur); }
+            else if pref == b'b' && cur.contains(&b'\n') && (cur.starts_with(b"data:") || cur.starts_with(b"id:") || cur.starts_with(b"retry:") || cur.starts_with(b"event:")) { out.push(cur); }
+        });
         if !ws.is_empty() { out.push(ws); } out
     }
     fn run_wpt_eventsource_corpus(r: &mut ConformanceReport, root: &Path) -> usize {

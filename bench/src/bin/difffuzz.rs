@@ -2,13 +2,7 @@ use bench::items;
 
 items! {
     use std::process::ExitCode;
-    use bench::{die_arg, diff_oracle::{log_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_header_map_invariants, verify_ntex_two_way, verify_range_parity, verify_uri_invariants, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle}, parse_flags, take_flag_val, DiffReport};
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
-        fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize }
-        fn pick<'a, T>(&mut self, s: &'a [T]) -> &'a T { &s[self.below(s.len())] }
-    }
+    use bench::{die_arg, diff_oracle::{apply_byte_mutation, log_capped, parse_iters_cli as parse_iters, run_http_message_oracle, unpack_seeds, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_header_map_invariants, verify_range_parity, verify_uri_invariants, HttpMessageOracle, HttpOracleFailure, RequestOracle, ResponseOracle, Rng, SEED_CHUNKED, SEED_COND, SEED_HTTP1_REQ, SEED_HTTP1_RESP, SEED_RANGE, SEED_URI}, DiffReport};
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct DiffFuzzReport { totals: [usize; 10], agrees: [usize; 10], fails: [usize; 14] }
     impl DiffReport for DiffFuzzReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
 
@@ -54,7 +48,7 @@ items! {
             6 => match rng.below(3) { 0 => for _ in 0..1 + rng.below(3) { let ft = *rng.pick(&[0x00u64, 0x01, 0x02, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0d, 0x0f0700]); let pl: &[u8] = match ft { 0x00 => b"hello", 0x01 => b"\x00\x00\xd1\xd7\xc1", 0x04 => b"\x06\x40\x40", 0x07 => b"\x04", 0x0f0700 => b"\x00u=1, i", _ => b"" }; push_varint(rng, out, ft); push_varint(rng, out, pl.len() as u64); out.extend_from_slice(pl); }, 1 => { out.extend_from_slice(&[if rng.below(5) == 0 { 0x02 } else { 0x00 }, 0x00, 0xd1, 0xd7, 0xc1]); if rng.below(3) == 0 { out.extend_from_slice(b"\x23x-a\x0bv\r\nX-Smug: 1"); } } _ => out.extend_from_slice(b"\x3f\xe1\x1f\xc0\x07api.com") },
             8 => match rng.below(4) { 0 => for s in [*rng.pick(UP), *rng.pick(UQ)] { out.extend_from_slice(s); }, 1 => for s in [*rng.pick(&[&b"http://"[..], b"https://"]), *rng.pick(UH), *rng.pick(UP), *rng.pick(UQ)] { out.extend_from_slice(s); }, 2 => out.extend_from_slice(rng.pick(UH)), _ => out.push(b'*') },
             7 if rng.below(2) == 0 => out.extend_from_slice(rng.pick(&[&b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n"[..], b"--bnd\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n01234\r\n--bnd--\r\n", b"form-data; name=\"f\"; filename=\"a.txt\"", b"event: msg\ndata: hi\nid: 1\nretry: 500\n\n", b":keepalive\r\ndata: line1\r\ndata: line2\r\n\r\n", b"a=1&b=hello+world%21&c=%20", b"k=%00&bad=%ZZ&u=%ff"])),
-            _ => { let len = rng.below(48); out.extend((0..len).map(|_| rng.next() as u8)); }
+            _ => { let len = rng.below(48); out.extend((0..len).map(|_| rng.next_u64() as u8)); }
         }
     }
     fn mutate_in_place(rng: &mut Rng, v: &mut Vec<u8>, kind: u8) {
@@ -68,14 +62,11 @@ items! {
         const METHODS: &[&[u8]] = &[b"GET", b"POST", b"FOO", b"DELETE", b"HEAD", b"XYZ"];
         let (toks, op) = (match kind { 2 => CT, 3 => RT, 4 | 6 | 7 => BT, 5 => KDT, 8 => UT, _ => HT }, rng.below(7));
         match op {
-            0 if !v.is_empty() => _ = v.remove(rng.below(v.len())),
-            1 if !v.is_empty() => { let i = rng.below(v.len()); v[i] = rng.next() as u8; }
-            2 => { let (m, i) = (toks[rng.below(toks.len())], rng.below(v.len() + 1)); v.splice(i..i, m.iter().copied()); }
-            3 => { let i = rng.below(v.len() + 1); v.insert(i, rng.next() as u8); }
-            4 if kind >= 2 && !v.is_empty() => v.truncate(rng.below(v.len())),
+            0..=3 => apply_byte_mutation(rng, v, toks, op),
+            4 if kind >= 2 => apply_byte_mutation(rng, v, toks, 4),
             5 if kind == 2 => v.extend_from_slice(b"GET /next HTTP/1.1\r\n"),
-            5 if kind >= 3 => v.push(rng.next() as u8),
-            6 if kind >= 4 && !v.is_empty() => { let i = rng.below(v.len()); v[i] ^= 1u8 << (rng.next() & 7); }
+            5 if kind >= 3 => v.push(rng.next_u64() as u8),
+            6 if kind >= 4 => apply_byte_mutation(rng, v, toks, 5),
             4 | 5 if kind < 2 => { let mut ls: Vec<&[u8]> = v.split(|&b| b == b'\n').collect(); if ls.len() > 3 { let idx = 1 + rng.below(ls.len() - 2); if op == 4 { ls.remove(idx); } else { ls.insert(idx, ls[idx]); } *v = ls.join(&b'\n'); } }
             6 if kind == 1 && v.len() >= 12 && v.starts_with(b"HTTP/1.") => v[9..12].copy_from_slice(CODES[rng.below(CODES.len())]),
             6 if kind == 0 => if let Some(sp) = v.iter().position(|&b| b == b' ') { v.splice(..sp, METHODS[rng.below(METHODS.len())].iter().copied()); },
@@ -90,18 +81,14 @@ items! {
         let (mut shown, idx, mut buf) = (0usize, usize::from(M::IS_RESPONSE), Vec::with_capacity(256));
         for it in 0..iters {
             next_fuzz_buf(rng, it, idx as u8, seeds, &mut buf); r.totals[idx] += 1;
-            let ((st, hp, sp, nx), mut ok) = ((M::parse_strict(&buf), M::parse_httparse(&buf), M::parse_span(&buf), M::parse_ntex(&buf)), true);
-            macro_rules! fail { ($fi:expr, $($a:tt)+) => {{ ok = false; log_capped(&mut r.fails[$fi], &mut shown, 5, || format!("{}-{} buf={:?}", M::TAG, format!($($a)+), String::from_utf8_lossy(&buf))); }}; }
-            if st != hp { fail!(idx, "STRICT-DIFF strict={st:?} hp={hp:?}"); }
-            match (&sp, &hp) { (Ok(s), ParseVerdict::Complete(h)) => if let Err(e) = M::span_matches_httparse(s, h) { fail!(idx, "SPAN-DIFF {e}"); }, (Err(_), ParseVerdict::Partial | ParseVerdict::Error(_)) => {} _ => fail!(idx, "SPAN-VERDICT-DIFF span={sp:?} hp={hp:?}") }
-            if let Err(e) = verify_ntex_two_way::<M>(&buf, &st, &nx) { fail!(idx, "NTEX-DIFF {e}"); }
-            if let Ok(s) = &sp {
-                if s.consumed > buf.len() || M::parse_span(&buf[..s.consumed]).as_ref() != Ok(s) { (r.fails[6], ok) = (r.fails[6] + 1, false); }
-                if let Err(e) = M::verify_lazy(&buf, s) { fail!(2, "LAZY-DIFF {e}"); }
-            } else if M::lazy_consumed(&buf).is_some_and(|n| n > buf.len()) { (r.fails[6], ok) = (r.fails[6] + 1, false); }
-            if !M::secure_monotonic_ok(&buf, &sp) { (r.fails[5], ok) = (r.fails[5] + 1, false); }
-            if let Err(e) = M::verify_framing_parity(&buf) { fail!(10, "FRAMING-DIFF {e}"); }
-            if it % stride == 0 && let Err(e) = M::verify_resume(&buf, it) { fail!(3, "RESUME-DIFF {e}"); }
+            let ok = run_http_message_oracle::<M>(&buf, (it % stride == 0).then_some(it), false, |kind, msg| match kind {
+                HttpOracleFailure::PrefixOob => r.fails[6] += 1,
+                HttpOracleFailure::SecureMonotonic => r.fails[5] += 1,
+                other => {
+                    let fi = match other { HttpOracleFailure::Strict | HttpOracleFailure::Span | HttpOracleFailure::Ntex => idx, HttpOracleFailure::Lazy => 2, HttpOracleFailure::Framing => 10, HttpOracleFailure::Resume => 3, _ => unreachable!() };
+                    log_capped(&mut r.fails[fi], &mut shown, 5, || format!("{msg} buf={:?}", String::from_utf8_lossy(&buf)));
+                }
+            });
             r.agrees[idx] += usize::from(ok);
         }
     }
@@ -113,25 +100,15 @@ items! {
         }
     }
     fn run_difffuzz(req_n: usize, resp_n: usize, chk_n: usize, extra_n: usize, stride: usize) -> DiffFuzzReport {
-        let req: &[&[u8]] = &[b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n", b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n", b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html\r\nCookie: name=wookie\r\n\r\n", b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n", b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 7\r\n\r\n", b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a.com\r\nX_Bad: v\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n"];
-        let resp: Vec<&[u8]> = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|HTTP/1.1 100 Continue\r\n\r\n|HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n|HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n".split(|&b| b == b'|').collect();
-        let chk: Vec<&[u8]> = b"0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n".split(|&b| b == b'|').collect();
-        let rng_s: Vec<&[u8]> = b"bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"".split(|&b| b == b'|').collect();
-        let cond_s: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|a=1; b=2|sid=x; Secure; SameSite=None|gzip, br;q=0.8, deflate;q=0|text/plain; charset=utf-8|https://example.com:8443|GET, POST, DELETE|for=192.0.2.60;proto=https|203.0.113.195, 70.41.3.18|1.1 vegur|Basic dXNlcjpwYXNz|Bearer tok.123|Digest realm=\"r\", qop=\"auth\"|u=1, i|\"abc\";k=1".split(|&b| b == b'|').collect();
+        let (req, resp, chk, rng_s, cond_s, uri_s) = (unpack_seeds(SEED_HTTP1_REQ), unpack_seeds(SEED_HTTP1_RESP), unpack_seeds(SEED_CHUNKED), unpack_seeds(SEED_RANGE), unpack_seeds(SEED_COND), unpack_seeds(SEED_URI));
         let h2_s: &[&[u8]] = &[b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello", b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90", b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80", b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x01\x00\x00", b"\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00", b"\x00\x00\x07\x10\x00\x00\x00\x00\x00\x00\x00\x00\x01u=1", b"\x82\x87\x84\x41\x07api.com", b"\x82\x87\x84\x00\x11transfer-encoding\x07chunked", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"];
         let h3_s: &[&[u8]] = &[b"\x00\x05hello", b"\x01\x04\x00\x00\xd1\xd7", b"\x02\x00", b"\x04\x02\x06\x40\x40", b"\x07\x01\x04", b"\x21\x04test", b"\x80\x0f\x07\x00\x04\x00u=0", b"\x00hello-dgram", b"\x00\x00\xd1\xd7\xc1\x5f\x07example", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81", b"\x40\x40\x01\x02\x03\x04\x05\x06\x07\x08\x00\x01", b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40", b"\x54\x00", b"\x40\x41\x00", b"\x68\x43\x04\x00\x00\x00\x00", b"\xb8\xae\x00"];
         let body_s: &[&[u8]] = &[b"", b"hello", b"0123456789abcdef0123456789abcdef", b"\x00\r\n\xffbinary\r\nbody", b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n", b"form-data; name=\"f\"; filename=\"a.txt\"", b"event: ping\ndata: ok\nid: 42\nretry: 1000\n\n", b":hb\r\nevent: update\r\ndata: line1\r\ndata: line2\r\n\r\n", b"a=1&b=hello+world%21&empty=", b"k1=v1&k2=%2F%3F%26&flag"];
-        let uri_s: Vec<&[u8]> = b"/v1/items?a=1&b=2&empty=&flag|/a/b/../c/./d|/%2e%2e/etc/passwd|https://api.example.com:8443/path?k=v|http://[::1]:8080/x|http://evil.com\\@good.com/|example.com:443|[2001:db8::1]:443|127.0.0.1:80|*".split(|&b| b == b'|').collect();
         let hmap_s: &[&[u8]] = &[b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\nX-A: 2\r\n\r\n", b"Host: a.com\r\nContent-Type: text/plain\r\nX-Custom: ok\r\n", b"bad name: v\nX-Ok: 1\nX-Ctl: a\x00b"];
         let (mut rng, mut r) = (Rng(0x9E37_79B9_7F4A_7C15), DiffFuzzReport::default());
-        run_http::<RequestOracle>(&mut rng, req_n, stride, req, &mut r); run_http::<ResponseOracle>(&mut rng, resp_n, stride, &resp, &mut r);
+        run_http::<RequestOracle>(&mut rng, req_n, stride, &req, &mut r); run_http::<ResponseOracle>(&mut rng, resp_n, stride, &resp, &mut r);
         for (n, meta, seeds, f) in [(chk_n, (2, 2, 4, "CHUNKED-DIFF"), &chk[..], verify_chunked_parity as fn(&[u8]) -> Result<(), String>), (extra_n, (3, 3, 7, "RANGE-DIFF"), &rng_s[..], verify_range_parity), (extra_n, (4, 4, 8, "H2-INV-DIFF"), h2_s, verify_h2_invariants), (extra_n, (6, 5, 9, "H3-INV-DIFF"), h3_s, verify_h3_invariants), (extra_n, (7, 6, 10, "BODY-FRAME-DIFF"), body_s, verify_body_framing_parity), (extra_n, (5, 7, 11, "COND-INV-DIFF"), &cond_s[..], verify_cond_invariants), (extra_n, (8, 8, 12, "URI-INV-DIFF"), &uri_s[..], verify_uri_invariants), (extra_n, (0, 9, 13, "HMAP-INV-DIFF"), hmap_s, verify_header_map_invariants)] { run_oracle_loop(&mut rng, n, meta, seeds, f, &mut r); }
         r
-    }
-    fn parse_iters<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<(Option<usize>, bool), String> {
-        let (mut iters, mut help) = (None, false);
-        parse_flags(args, |args, i, fl, inl| match (fl, inl) { ("-h" | "--help", None) => { help = true; Ok(()) } ("--iters", inl) => { let val = take_flag_val(args, i, "--iters", inl)?; iters = Some(val.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--iters expects a positive integer, got '{val}'"))?); Ok(()) } _ => Err(format!("unknown argument '{}'", args[*i])) })?;
-        Ok((iters, help))
     }
     fn main() -> ExitCode {
         let (iters, help) = parse_iters(std::env::args().skip(1)).unwrap_or_else(die_arg);
