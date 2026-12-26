@@ -670,73 +670,51 @@ mod secure_expect_and_io_ergonomics {
 
 mod secure_trailer_drain_and_io_guards {
     use marbhttp_body_secure::{decode_secure_chunked_with, validate_trailers, DrainStep, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureTrailerIter};
+    use marbhttp_header_secure::compact_items;
 
-    #[test]
-    fn secure_truncated_malformed_trailers_and_htab_simd() {
-        let cfg = SecureBodyConfig::new();
-        for bad in [&b"0\r\nfoo\r"[..], b"0\r\n:bar\r"] {
-            assert_eq!(decode_secure_chunked_with(bad, &cfg, |_| {}), Err(SecureBodyError::MalformedTrailer));
-            let mut d = SecureChunkedDecoder::new(cfg);
-            assert_eq!(d.step(bad), Err(SecureBodyError::MalformedTrailer));
+    compact_items! {
+        #[test] fn secure_truncated_malformed_trailers_and_htab_simd() {
+            let cfg = SecureBodyConfig::new();
+            for bad in [&b"0\r\nfoo\r"[..], b"0\r\n:bar\r"] { assert_eq!((decode_secure_chunked_with(bad, &cfg, |_| {}), SecureChunkedDecoder::new(cfg).step(bad)), (Err(SecureBodyError::MalformedTrailer), Err(SecureBodyError::MalformedTrailer))); }
+            let good = format!("X-Good: a\t{}\tb\r\n", "v".repeat(128));
+            assert_eq!(validate_trailers(good.as_bytes(), &cfg), Ok(()));
+            let collected: Vec<_> = SecureTrailerIter::new(good.as_bytes(), cfg).map(|r| r.unwrap()).collect();
+            assert!(collected.len() == 1 && collected[0].name == b"X-Good");
+            assert_eq!(validate_trailers(format!("X-Bad: a\t{}\x07b\r\n", "v".repeat(64)).as_bytes(), &cfg), Err(SecureBodyError::TrailerMalformedValue));
         }
 
-        // Long HTAB-containing trailer value accepted via SIMD, forbidden CTL after HTAB rejected
-        let good = format!("X-Good: a\t{}\tb\r\n", "v".repeat(128));
-        assert_eq!(validate_trailers(good.as_bytes(), &cfg), Ok(()));
-        let collected: Vec<_> = SecureTrailerIter::new(good.as_bytes(), cfg).map(|r| r.unwrap()).collect();
-        assert_eq!(collected.len(), 1);
-        assert_eq!(collected[0].name, b"X-Good");
-
-        let bad_ctl = format!("X-Bad: a\t{}\x07b\r\n", "v".repeat(64));
-        assert_eq!(validate_trailers(bad_ctl.as_bytes(), &cfg), Err(SecureBodyError::TrailerMalformedValue));
-    }
-
-    #[test]
-    fn secure_body_decoder_cl_drain_and_collect_bounded() {
-        let cfg = SecureBodyConfig::new().with_max_body(32);
-        let mut d = SecureBodyDecoder::new(SecureFraming::ContentLength(6), cfg).unwrap();
-        assert_eq!(d.drain(b"abcdef", 4), Ok(DrainStep::LimitExceeded { consumed: 4 }));
-        assert_eq!(d.drain(b"ef", 4), Ok(DrainStep::Done { consumed: 2 }));
-        assert!(d.is_done());
-
-        #[cfg(feature = "alloc")]
-        {
-            use marbhttp_body_secure::collect_secure_body_bounded;
-            let (col, n) = collect_secure_body_bounded(SecureFraming::Chunked, b"3\r\nabc\r\n0\r\nX-Check: 1\r\n\r\n", cfg).unwrap();
-            assert_eq!((col.body.as_slice(), n, col.trailers.len()), (b"abc".as_slice(), 25, 1));
-            // Forbidden trailer rejected by collect_secure_body_bounded
-            assert_eq!(collect_secure_body_bounded(SecureFraming::Chunked, b"0\r\nHost: evil\r\n\r\n", cfg), Err(SecureBodyError::TrailerFramingHeader));
+        #[test] fn secure_body_decoder_cl_drain_and_collect_bounded() {
+            let cfg = SecureBodyConfig::new().with_max_body(32);
+            let mut d = SecureBodyDecoder::new(SecureFraming::ContentLength(6), cfg).unwrap();
+            assert_eq!((d.drain(b"abcdef", 4), d.drain(b"ef", 4), d.is_done()), (Ok(DrainStep::LimitExceeded { consumed: 4 }), Ok(DrainStep::Done { consumed: 2 }), true));
+            #[cfg(feature = "alloc")] {
+                use marbhttp_body_secure::collect_secure_body_bounded;
+                let (col, n) = collect_secure_body_bounded(SecureFraming::Chunked, b"3\r\nabc\r\n0\r\nX-Check: 1\r\n\r\n", cfg).unwrap();
+                assert_eq!((col.body.as_slice(), n, col.trailers.len()), (b"abc".as_slice(), 25, 1));
+                assert_eq!(collect_secure_body_bounded(SecureFraming::Chunked, b"0\r\nHost: evil\r\n\r\n", cfg), Err(SecureBodyError::TrailerFramingHeader));
+            }
         }
-    }
 
-    #[cfg(feature = "std")]
-    #[test]
-    fn secure_body_reader_bufread_and_into_parts() {
-        use marbhttp_body_secure::SecureBodyReader;
-        use std::io::{BufRead, Cursor};
-        let wire = b"4\r\nfoo\n\r\n0\r\n\r\nNEXT";
-        let mut r = SecureBodyReader::<_, 4096>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::new()).unwrap());
-        let mut line = String::new();
-        assert_eq!(r.read_line(&mut line).unwrap(), 4);
-        assert_eq!(line, "foo\n");
-        assert_eq!(r.read_line(&mut line).unwrap(), 0);
-        assert_eq!(r.remaining_wire(), b"NEXT");
-        let (_, dec, rem, trls) = r.into_parts();
-        assert!(dec.is_done());
-        assert_eq!(rem, b"NEXT");
-        assert!(trls.is_empty());
-    }
+        #[cfg(feature = "std")] #[test] fn secure_body_reader_bufread_and_into_parts() {
+            use marbhttp_body_secure::SecureBodyReader;
+            use std::io::{BufRead, Cursor};
+            let mut r = SecureBodyReader::<_, 4096>::new(Cursor::new(&b"4\r\nfoo\n\r\n0\r\n\r\nNEXT"[..]), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::new()).unwrap());
+            let mut line = String::new();
+            assert_eq!((r.read_line(&mut line).unwrap(), line.as_str()), (4, "foo\n"));
+            assert_eq!((r.read_line(&mut line).unwrap(), r.remaining_wire()), (0, b"NEXT".as_slice()));
+            let (_, dec, rem, trls) = r.into_parts();
+            assert!(dec.is_done() && rem == b"NEXT" && trls.is_empty());
+        }
 
-    #[test]
-    fn secure_slow_trailer_validation_precedence() {
-        let tcfg = SecureBodyConfig::new().with_max_trailer_line(32);
-        assert_eq!(validate_trailers(b"Host: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerFramingHeader));
-        assert_eq!(validate_trailers(b"X_Bad: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerUnderscore));
-        assert_eq!(validate_trailers(b"X Bad: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerMalformedName));
-        assert_eq!(validate_trailers(b"X-Ok: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerMalformedValue));
-        assert_eq!(decode_secure_chunked_with(b"0\r\nX-Ok: a\x01", &tcfg, |_| {}), Err(SecureBodyError::Incomplete));
-        assert_eq!(decode_secure_chunked_with(b"0\r\nX-Ok: a\x01\r", &tcfg, |_| {}), Err(SecureBodyError::Incomplete));
-        assert_eq!(decode_secure_chunked_with(b"0\r\nX-Ok: a\x01\rx", &tcfg, |_| {}), Err(SecureBodyError::MalformedTrailer));
+        #[test] fn secure_slow_trailer_validation_precedence() {
+            let tcfg = SecureBodyConfig::new().with_max_trailer_line(32);
+            for (raw, exp) in [(b"Host: a\x01\r\n".as_slice(), SecureBodyError::TrailerFramingHeader), (b"X_Bad: a\x01\r\n", SecureBodyError::TrailerUnderscore), (b"X Bad: a\x01\r\n", SecureBodyError::TrailerMalformedName), (b"X-Ok: a\x01\r\n", SecureBodyError::TrailerMalformedValue)] {
+                assert_eq!(validate_trailers(raw, &tcfg), Err(exp));
+            }
+            for (raw, exp) in [(b"0\r\nX-Ok: a\x01".as_slice(), SecureBodyError::Incomplete), (b"0\r\nX-Ok: a\x01\r", SecureBodyError::Incomplete), (b"0\r\nX-Ok: a\x01\rx", SecureBodyError::MalformedTrailer)] {
+                assert_eq!(decode_secure_chunked_with(raw, &tcfg, |_| {}), Err(exp));
+            }
+        }
     }
 }
 
@@ -746,73 +724,35 @@ mod secure_long_hex_overhead_and_short_trailer_guards {
 
     compact_items! {
         #[test] fn secure_chunked_long_hex_varied_and_overhead_limits() {
-            let big = vec![b'z'; 0x10003];
-            let mut wire = Vec::new();
-            wire.extend_from_slice(b"10003;e=1\r\n");
-            wire.extend_from_slice(&big);
-            wire.extend_from_slice(b"\r\n0000000000000004\r\ntest\r\n0\r\n\r\n");
-            let cfg = SecureBodyConfig::new().with_max_body(1 << 20);
-            let mut eager = Vec::new();
-            let consumed = cfg.with_optional_trailer_allowlist(None).decode_chunked_with(&wire, |d| eager.extend_from_slice(d)).unwrap();
-            assert_eq!((consumed, eager.len()), (wire.len(), big.len() + 4));
-
-            for step_sz in [7, 1024, wire.len()] {
-                let (mut dec, mut bdec, mut pos, mut end, mut out) = (
-                    SecureChunkedDecoder::new(cfg),
-                    SecureBodyDecoder::new(Framing::Chunked, cfg).unwrap(),
-                    0usize,
-                    step_sz.min(wire.len()),
-                    Vec::new(),
-                );
-                while !dec.is_done() {
-                    match dec.step(&wire[pos..end]).unwrap() {
+            let (big, cfg, mut eager) = (vec![b'z'; 0x10003], SecureBodyConfig::new().with_max_body(1 << 20), Vec::new());
+            let wire = [b"10003;e=1\r\n".as_slice(), &big, b"\r\n0000000000000004\r\ntest\r\n0\r\n\r\n"].concat();
+            assert_eq!((cfg.with_optional_trailer_allowlist(None).decode_chunked_with(&wire, |d| eager.extend_from_slice(d)).unwrap(), eager.len()), (wire.len(), big.len() + 4));
+            fn check_split<D>(dec: &mut D, wire: &[u8], step_sz: usize, mut step_fn: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, SecureBodyError>, wire_read: impl Fn(&D) -> u64, is_done: impl Fn(&D) -> bool) -> Vec<u8> {
+                let (mut pos, mut end, mut out) = (0usize, step_sz.min(wire.len()), Vec::new());
+                while !is_done(dec) {
+                    match step_fn(dec, &wire[pos..end]).unwrap() {
                         Step::Data { data, consumed } => { out.extend_from_slice(data); pos += consumed; }
-                        Step::End { consumed, .. } => { assert_eq!(dec.wire_read(), (pos + consumed) as u64); break; }
+                        Step::End { consumed, .. } => { assert_eq!(wire_read(dec), (pos + consumed) as u64); break; }
                         Step::Incomplete { consumed } => { pos += consumed; end = (end + step_sz).min(wire.len()); }
                     }
-                    assert_eq!(dec.wire_read(), pos as u64);
+                    assert_eq!(wire_read(dec), pos as u64);
                     if pos == end { end = (end + step_sz).min(wire.len()); }
                 }
-                assert!(dec.is_done() && out == eager);
-
-                let (mut bpos, mut bend, mut bout) = (0usize, step_sz.min(wire.len()), Vec::new());
-                while !bdec.is_done() {
-                    match bdec.step(&wire[bpos..bend]).unwrap() {
-                        Step::Data { data, consumed } => { bout.extend_from_slice(data); bpos += consumed; }
-                        Step::End { consumed, .. } => { assert_eq!(bdec.wire_read(), (bpos + consumed) as u64); break; }
-                        Step::Incomplete { consumed } => { bpos += consumed; bend = (bend + step_sz).min(wire.len()); }
-                    }
-                    assert_eq!(bdec.wire_read(), bpos as u64);
-                    if bpos == bend { bend = (bend + step_sz).min(wire.len()); }
-                }
-                assert!(bdec.is_done() && bout == eager);
+                assert!(is_done(dec)); out
             }
-
+            for step_sz in [7, 1024, wire.len()] {
+                let (mut dec, mut bdec) = (SecureChunkedDecoder::new(cfg), SecureBodyDecoder::new(Framing::Chunked, cfg).unwrap());
+                assert_eq!(check_split(&mut dec, &wire, step_sz, SecureChunkedDecoder::step, SecureChunkedDecoder::wire_read, SecureChunkedDecoder::is_done), eager);
+                assert_eq!(check_split(&mut bdec, &wire, step_sz, SecureBodyDecoder::step, SecureBodyDecoder::wire_read, SecureBodyDecoder::is_done), eager);
+            }
             let ovh_cfg = SecureBodyConfig::new().with_max_extension(2048).with_max_total_ext_bytes(200_000).with_max_body(1 << 20);
-            let ext = format!("1;a={}\r\nx\r\n", "b".repeat(1000));
-            let mut ovh_wire = Vec::new();
-            for _ in 0..120 { ovh_wire.extend_from_slice(ext.as_bytes()); }
-            ovh_wire.extend_from_slice(b"0\r\n\r\n");
-            let mut dec = SecureChunkedDecoder::new(ovh_cfg);
-            let mut pos = 0;
-            let mut err = None;
-            while pos < ovh_wire.len() {
-                match dec.step(&ovh_wire[pos..]) {
-                    Ok(Step::Data { consumed, .. }) => pos += consumed,
-                    Ok(Step::End { .. } | Step::Incomplete { .. }) => break,
-                    Err(e) => { err = Some(e); break; }
-                }
-            }
-            assert_eq!(err, Some(SecureBodyError::OverheadTooLarge));
+            let ovh_wire = [format!("1;a={}\r\nx\r\n", "b".repeat(1000)).repeat(120).into_bytes(), b"0\r\n\r\n".to_vec()].concat();
+            assert_eq!(crate::common::drive_ch(&ovh_wire, ovh_cfg, ovh_wire.len()), Err(SecureBodyError::OverheadTooLarge));
         }
 
         #[test] fn secure_short_trailers_validation() {
-            let cfg = SecureBodyConfig::new();
-            let short_trls = b"a: 1\r\nx-b: 2\r\nx-16-byte-hdr: val\r\n";
-            assert_eq!(validate_trailers(short_trls, &cfg), Ok(()));
-            let count = SecureTrailerIter::new(short_trls, cfg).collect::<Result<Vec<_>, _>>().unwrap().len();
-            assert_eq!(count, 3);
-            assert_eq!(validate_trailers(b"a: 1\x7f\r\n", &cfg), Err(SecureBodyError::TrailerMalformedValue));
+            let (cfg, short_trls) = (SecureBodyConfig::new(), b"a: 1\r\nx-b: 2\r\nx-16-byte-hdr: val\r\n");
+            assert_eq!((validate_trailers(short_trls, &cfg), SecureTrailerIter::new(short_trls, cfg).collect::<Result<Vec<_>, _>>().unwrap().len(), validate_trailers(b"a: 1\x7f\r\n", &cfg)), (Ok(()), 3, Err(SecureBodyError::TrailerMalformedValue)));
         }
     }
 }
@@ -823,363 +763,182 @@ mod hash_util;
 mod secure_chunked_trailer_and_hash_guards {
     use super::hash_util::assert_hash_eq;
     use marbhttp_body_secure::{validate_trailers, SecureAllowlistConfig, SecureBodyConfig, SecureBodyError, SecureEncodePolicy, TrailerAllowlist};
-    use marbhttp_header_secure::is_forbidden_trailer_name;
+    use marbhttp_header_secure::{compact_items, is_forbidden_trailer_name};
 
-    #[test]
-    fn secure_avx2_trailer_straddle_boundaries_16_to_68_bytes() {
-        let cfg = SecureBodyConfig::new();
-        crate::common::assert_avx2_trailer_straddle(
-            cfg,
-            &[0x00, 0x01, 0x07, 0x1F, 0x7F],
-            SecureBodyError::TrailerMalformedValue,
-            &[(b"Content-Length: 10", SecureBodyError::TrailerFramingHeader), (b"X-Second: bad\x7fval", SecureBodyError::TrailerMalformedValue)],
-            |b| assert_eq!(validate_trailers(b, &cfg), Ok(())),
-            |b, e| assert_eq!(validate_trailers(b, &cfg), Err(e)),
-        );
-    }
+    compact_items! {
+        #[test] fn secure_avx2_trailer_straddle_boundaries_16_to_68_bytes() {
+            let cfg = SecureBodyConfig::new();
+            crate::common::assert_avx2_trailer_straddle(cfg, &[0x00, 0x01, 0x07, 0x1F, 0x7F], SecureBodyError::TrailerMalformedValue, &[(b"Content-Length: 10", SecureBodyError::TrailerFramingHeader), (b"X-Second: bad\x7fval", SecureBodyError::TrailerMalformedValue)], |b| assert_eq!(validate_trailers(b, &cfg), Ok(())), |b, e| assert_eq!(validate_trailers(b, &cfg), Err(e)));
+        }
 
-    #[test]
-    fn forbidden_known_mask_matches_is_forbidden_trailer_name_for_all_known_headers() {
-        let cfg = SecureBodyConfig::new();
-        for h in marbhttp_header_secure::KnownHeader::ALL {
-            let name = h.as_bytes();
-            let expected_forbidden = is_forbidden_trailer_name(name);
-            let block = [name, b": 1\r\n"].concat();
-            let wire = [b"0\r\n".as_slice(), &block, b"\r\n"].concat();
-            let allow = TrailerAllowlist::empty().with_known(h);
-            let acfg = cfg.with_trailer_allowlist(&allow);
-            if expected_forbidden {
-                assert_eq!(validate_trailers(&block, &cfg), Err(SecureBodyError::TrailerFramingHeader), "expected forbidden for {h:?}");
-                assert_eq!(TrailerAllowlist::from_trailer_header(name), Err(SecureBodyError::TrailerFramingHeader), "from_trailer_header mismatch for {h:?}");
-                assert_eq!(marbhttp_body::ChunkedDecoder::new(acfg).step(&wire), Err(SecureBodyError::TrailerFramingHeader), "allowlist pull mismatch for {h:?}");
-            } else {
-                assert_eq!(validate_trailers(&block, &cfg), Ok(()), "expected allowed for {h:?}");
-                assert_eq!(TrailerAllowlist::from_trailer_header(name), Ok(allow), "from_trailer_header mismatch for {h:?}");
-                assert_eq!(marbhttp_body::ChunkedDecoder::new(acfg).step(&wire), Ok(marbhttp_body::Step::End { trailers: &block, consumed: wire.len() }), "allowlist pull mismatch for {h:?}");
+        #[test] fn forbidden_known_mask_matches_is_forbidden_trailer_name_for_all_known_headers() {
+            let cfg = SecureBodyConfig::new();
+            for h in marbhttp_header_secure::KnownHeader::ALL {
+                let (name, block) = (h.as_bytes(), [h.as_bytes(), b": 1\r\n"].concat());
+                let (wire, allow) = ([b"0\r\n".as_slice(), &block, b"\r\n"].concat(), TrailerAllowlist::empty().with_known(h));
+                let acfg = cfg.with_trailer_allowlist(&allow);
+                if is_forbidden_trailer_name(name) {
+                    assert_eq!((validate_trailers(&block, &cfg), TrailerAllowlist::from_trailer_header(name), marbhttp_body::ChunkedDecoder::new(acfg).step(&wire)), (Err(SecureBodyError::TrailerFramingHeader), Err(SecureBodyError::TrailerFramingHeader), Err(SecureBodyError::TrailerFramingHeader)), "forbidden {h:?}");
+                } else {
+                    assert_eq!((validate_trailers(&block, &cfg), TrailerAllowlist::from_trailer_header(name), marbhttp_body::ChunkedDecoder::new(acfg).step(&wire)), (Ok(()), Ok(allow), Ok(marbhttp_body::Step::End { trailers: &block, consumed: wire.len() })), "allowed {h:?}");
+                }
+            }
+            for name in [b"keep-alive".as_slice(), b"proxy-connection", b"warning", b"authentication-info", b"proxy-authentication-info"] {
+                assert!(is_forbidden_trailer_name(name));
+                assert_eq!((validate_trailers(&[name, b": 1\r\n"].concat(), &cfg), TrailerAllowlist::from_trailer_header(name)), (Err(SecureBodyError::TrailerFramingHeader), Err(SecureBodyError::TrailerFramingHeader)));
             }
         }
-        // Non-KnownHeader RFC 9110 §6.5.1 forbidden names remain rejected
-        for name in [b"keep-alive".as_slice(), b"proxy-connection", b"warning", b"authentication-info", b"proxy-authentication-info"] {
-            assert!(is_forbidden_trailer_name(name));
-            assert_eq!(validate_trailers(&[name, b": 1\r\n"].concat(), &cfg), Err(SecureBodyError::TrailerFramingHeader));
-            assert_eq!(TrailerAllowlist::from_trailer_header(name), Err(SecureBodyError::TrailerFramingHeader));
+
+        #[test] fn secure_body_types_implement_hash_eq_clone_debug() {
+            assert_hash_eq(SecureBodyError::TrailerFramingHeader); assert_hash_eq(SecureBodyConfig::new());
+            let allow = TrailerAllowlist::from_slice(&[b"x-digest"]);
+            assert_hash_eq(allow); assert_hash_eq(SecureAllowlistConfig { config: SecureBodyConfig::new(), allowlist: Some(&allow) }); assert_hash_eq(SecureEncodePolicy::new(SecureBodyConfig::new()));
         }
-    }
 
-    #[test]
-    fn secure_body_types_implement_hash_eq_clone_debug() {
-        assert_hash_eq(SecureBodyError::TrailerFramingHeader);
-        assert_hash_eq(SecureBodyConfig::new());
-        let allow = TrailerAllowlist::from_slice(&[b"x-digest"]);
-        assert_hash_eq(allow);
-        assert_hash_eq(SecureAllowlistConfig { config: SecureBodyConfig::new(), allowlist: Some(&allow) });
-        assert_hash_eq(SecureEncodePolicy::new(SecureBodyConfig::new()));
-    }
+        #[test] fn secure_header_cap_uses_max_trailer_line_and_slow_trailer_single_pass() {
+            use marbhttp_body_secure::{framing_from_secure_request_headers, Framing};
+            let (small_cfg, v33, big_cfg, v9000) = (SecureBodyConfig::new().with_max_trailer_line(32), vec![b'a'; 33], SecureBodyConfig::new().with_max_trailer_line(10_000), vec![b'b'; 9000]);
+            assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"example.com".as_slice()), (b"X-Val".as_slice(), v33.as_slice())], 1, &small_cfg), Err(SecureBodyError::FramingConflict));
+            assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"example.com".as_slice()), (b"X-Val".as_slice(), &v33[..32])], 1, &small_cfg), Ok(Framing::NoBody));
+            assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"example.com".as_slice()), (b"X-Big".as_slice(), v9000.as_slice())], 1, &big_cfg), Ok(Framing::NoBody));
+            let us_cfg = SecureBodyConfig::new().with_strict_no_underscores(false);
+            assert_eq!((validate_trailers(b"X_First: ok\r\nX-Second: ok2\r\n", &us_cfg), validate_trailers(b"X_First: ok\r\nContent-Length: 5\r\n", &us_cfg), validate_trailers(b"X_First: bad\x01\r\nX-Second: ok\r\n", &us_cfg)), (Ok(()), Err(SecureBodyError::TrailerFramingHeader), Err(SecureBodyError::TrailerMalformedValue)));
+        }
 
-    #[test]
-    fn secure_header_cap_uses_max_trailer_line_and_slow_trailer_single_pass() {
-        use marbhttp_body_secure::{framing_from_secure_request_headers, Framing};
+        #[test] fn compact_outbound_trailer_policies_size_and_enforcement() {
+            use marbhttp_body_secure::{EncodeError, Framing, ResumableTrailerEncoder, SecureAllowlistEncodePolicy, SliceSink};
+            assert!(core::mem::size_of::<SecureBodyConfig>() < 112 && core::mem::size_of::<SecureAllowlistEncodePolicy<'_>>() < 112);
+            let (cfg, mut buf) = (SecureBodyConfig::new().with_max_trailers(2).with_max_trailer_name(16), [0u8; 128]);
+            let (mut ce, mut sink) = (marbhttp_body::ChunkedEncoder::with_policy(cfg), SliceSink::new(&mut buf));
+            assert_eq!((ce.finish_with_trailers([(b"Content-Length".as_slice(), b"5".as_slice())], &mut sink), ce.finish_with_trailers([(b"X_Bad".as_slice(), b"1".as_slice())], &mut sink), ce.finish_with_trailers([(b"X-Too-Long-Trailer-Name".as_slice(), b"1".as_slice())], &mut sink)), (Err(EncodeError::ForbiddenTrailer), Err(EncodeError::ForbiddenTrailer), Err(EncodeError::InvalidTrailerName)));
+            assert_eq!((ce.finish_with_trailers([(b"X-Ok".as_slice(), b"1".as_slice())], &mut sink), sink.as_slice()), (Ok(14), b"0\r\nX-Ok: 1\r\n\r\n".as_slice()));
+            let (mut be, mut sink2) = (marbhttp_body::BodyEncoder::with_policy(Framing::Chunked, cfg), SliceSink::new(&mut buf));
+            be.write(b"hi", &mut sink2).unwrap();
+            assert_eq!((be.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice()), (b"X-B", b"2"), (b"X-C", b"3")], &mut sink2), be.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut sink2)), (Err(EncodeError::ForbiddenTrailer), Ok(13)));
+            let allow = TrailerAllowlist::from_slice(&[b"X-Digest"]);
+            let pol = cfg.with_encode_allowlist(&allow);
+            assert_hash_eq(pol); assert!(SecureAllowlistEncodePolicy::default().allowlist.is_none() && pol == SecureAllowlistEncodePolicy::with_allowlist(cfg, &allow));
+            let (mut ce2, mut sink3) = (pol.chunked_encoder(), SliceSink::new(&mut buf));
+            assert_eq!((ce2.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut sink3), ce2.finish_with_trailers([(b"x-digest".as_slice(), b"sha256".as_slice())], &mut sink3), sink3.as_slice()), (Err(EncodeError::ForbiddenTrailer), Ok(23), b"0\r\nx-digest: sha256\r\n\r\n".as_slice()));
+            let (mut be2, mut sink4) = (pol.body_encoder(Framing::Chunked), SliceSink::new(&mut buf));
+            assert_eq!((be2.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut sink4), be2.finish_with_trailers([(b"X-Digest".as_slice(), b"ok".as_slice())], &mut sink4)), (Err(EncodeError::ForbiddenTrailer), Ok(19)));
+            let mut rte: ResumableTrailerEncoder<'_, SecureAllowlistEncodePolicy<'_>> = pol.resumable_trailers(&[(b"X-Other", b"1")]);
+            assert_eq!(rte.write_to(&mut buf), Err(EncodeError::ForbiddenTrailer));
+            let n = pol.resumable_trailers(&[(b"X-Digest", b"ok")]).write_to(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"0\r\nX-Digest: ok\r\n\r\n");
+            let (opt_some, opt_none) = (cfg.with_optional_encode_allowlist(Some(&allow)), cfg.with_optional_encode_allowlist(None));
+            assert!(opt_some == pol && opt_none.allowlist.is_none());
+            let (mut ce_none, mut sink5) = (opt_none.chunked_encoder(), SliceSink::new(&mut buf));
+            assert_eq!((ce_none.finish_with_trailers([(b"X-Any".as_slice(), b"1".as_slice())], &mut sink5), sink5.as_slice()), (Ok(15), b"0\r\nX-Any: 1\r\n\r\n".as_slice()));
+        }
 
-        // Custom smaller cap rejects value > max_trailer_line
-        let small_cfg = SecureBodyConfig::new().with_max_trailer_line(32);
-        let v33 = vec![b'a'; 33];
-        assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"example.com".as_slice()), (b"X-Val".as_slice(), v33.as_slice())], 1, &small_cfg), Err(SecureBodyError::FramingConflict));
-        assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"example.com".as_slice()), (b"X-Val".as_slice(), &v33[..32])], 1, &small_cfg), Ok(Framing::NoBody));
+        #[test] fn finish_with_allowed_trailers_intersects_policy_and_fails_closed_on_overflow() {
+            use marbhttp_body_secure::{EncodeError, Framing, SecureBodyEncoder, SecureChunkedEncoder, SliceSink};
+            const TOO_MANY_17_NAMES: &[&[u8]] = &[b"X-A00", b"X-A01", b"X-A02", b"X-A03", b"X-A04", b"X-A05", b"X-A06", b"X-A07", b"X-A08", b"X-A09", b"X-A10", b"X-A11", b"X-A12", b"X-A13", b"X-A14", b"X-A15", b"X-A16"];
+            static POLICY_ALLOW: &[&[u8]] = &[b"X-Alpha", b"X-Beta"];
+            let (mut buf, rt) = ([0u8; 128], &[b"X-Beta".as_slice(), b"X-Gamma".as_slice()]);
+            assert_eq!(SecureChunkedEncoder::new().with_trailer_allowlist(TOO_MANY_17_NAMES).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+            assert_eq!(SecureBodyEncoder::new(Framing::Chunked).with_trailer_allowlist(TOO_MANY_17_NAMES).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+            let mut ce = SecureChunkedEncoder::new().with_trailer_allowlist(POLICY_ALLOW);
+            assert_eq!((ce.finish_with_allowed_trailers([(b"X-Alpha".as_slice(), b"1".as_slice())], rt, &mut SliceSink::new(&mut buf)), ce.finish_with_allowed_trailers([(b"X-Gamma".as_slice(), b"1".as_slice())], rt, &mut SliceSink::new(&mut buf))), (Err(EncodeError::ForbiddenTrailer), Err(EncodeError::ForbiddenTrailer)));
+            let mut sink = SliceSink::new(&mut buf);
+            assert_eq!((ce.finish_with_allowed_trailers([(b"X-Beta".as_slice(), b"ok".as_slice())], rt, &mut sink), sink.as_slice()), (Ok(17), b"0\r\nX-Beta: ok\r\n\r\n".as_slice()));
+            let mut be = SecureBodyEncoder::new(Framing::Chunked).with_trailer_allowlist(POLICY_ALLOW);
+            assert_eq!((be.finish_with_allowed_trailers([(b"X-Alpha".as_slice(), b"1".as_slice())], rt, &mut SliceSink::new(&mut buf)), be.finish_with_allowed_trailers([(b"X-Gamma".as_slice(), b"1".as_slice())], rt, &mut SliceSink::new(&mut buf))), (Err(EncodeError::ForbiddenTrailer), Err(EncodeError::ForbiddenTrailer)));
+            let mut sink2 = SliceSink::new(&mut buf);
+            assert_eq!((be.finish_with_allowed_trailers([(b"X-Beta".as_slice(), b"ok".as_slice())], rt, &mut sink2), sink2.as_slice()), (Ok(17), b"0\r\nX-Beta: ok\r\n\r\n".as_slice()));
+        }
 
-        // Custom larger cap (> 8192) allows value up to max_trailer_line
-        let big_cfg = SecureBodyConfig::new().with_max_trailer_line(10_000);
-        let v9000 = vec![b'b'; 9000];
-        assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"example.com".as_slice()), (b"X-Big".as_slice(), v9000.as_slice())], 1, &big_cfg), Ok(Framing::NoBody));
+        #[test] fn extend_from_trailer_header_is_atomic_on_error_and_fails_closed_on_overflow() {
+            let mut allow = TrailerAllowlist::empty();
+            assert_eq!(allow.extend_from_trailer_header(b"X-Good, Content-Length"), Err(SecureBodyError::TrailerFramingHeader));
+            assert!(!allow.contains(b"X-Good") && !allow.is_overflowed());
+            assert_eq!(allow.extend_from_trailer_header(b"X-Good, Bad Name"), Err(SecureBodyError::TrailerMalformedName));
+            assert!(!allow.contains(b"X-Good") && !allow.is_overflowed());
+            allow.extend_from_trailer_header(b"X-Existing").unwrap();
+            assert_eq!(allow.extend_from_trailer_header(b"X-New, Host"), Err(SecureBodyError::TrailerFramingHeader));
+            assert!(allow.contains(b"X-Existing") && !allow.contains(b"X-New") && !allow.is_overflowed());
+            assert_eq!(allow.extend_from_trailer_header(b"X-01, X-02, X-03, X-04, X-05, X-06, X-07, X-08, X-09, X-10, X-11, X-12, X-13, X-14, X-15, X-16"), Err(SecureBodyError::MalformedTrailer));
+            assert!(allow.is_overflowed() && !allow.contains(b"X-Existing") && !allow.contains(b"X-01"));
+        }
 
-        // Single-pass slow trailer fallback: underscore-allowed line followed by valid and invalid lines
-        let us_cfg = SecureBodyConfig::new().with_strict_no_underscores(false);
-        assert_eq!(validate_trailers(b"X_First: ok\r\nX-Second: ok2\r\n", &us_cfg), Ok(()));
-        assert_eq!(validate_trailers(b"X_First: ok\r\nContent-Length: 5\r\n", &us_cfg), Err(SecureBodyError::TrailerFramingHeader));
-        assert_eq!(validate_trailers(b"X_First: bad\x01\r\nX-Second: ok\r\n", &us_cfg), Err(SecureBodyError::TrailerMalformedValue));
-    }
-
-    #[test]
-    fn compact_outbound_trailer_policies_size_and_enforcement() {
-        use marbhttp_body_secure::{EncodeError, Framing, ResumableTrailerEncoder, SecureAllowlistEncodePolicy, SliceSink};
-
-        assert!(core::mem::size_of::<SecureBodyConfig>() < 112);
-        assert!(core::mem::size_of::<SecureAllowlistEncodePolicy<'_>>() < 112);
-
-        let cfg = SecureBodyConfig::new().with_max_trailers(2).with_max_trailer_name(16);
-        let mut buf = [0u8; 128];
-
-        // SecureBodyConfig directly as EncodePolicy on marbhttp_body::ChunkedEncoder & BodyEncoder
-        let mut ce = marbhttp_body::ChunkedEncoder::with_policy(cfg);
-        let mut sink = SliceSink::new(&mut buf);
-        assert_eq!(ce.finish_with_trailers([(b"Content-Length".as_slice(), b"5".as_slice())], &mut sink), Err(EncodeError::ForbiddenTrailer));
-        assert_eq!(ce.finish_with_trailers([(b"X_Bad".as_slice(), b"1".as_slice())], &mut sink), Err(EncodeError::ForbiddenTrailer));
-        assert_eq!(ce.finish_with_trailers([(b"X-Too-Long-Trailer-Name".as_slice(), b"1".as_slice())], &mut sink), Err(EncodeError::InvalidTrailerName));
-        assert_eq!(ce.finish_with_trailers([(b"X-Ok".as_slice(), b"1".as_slice())], &mut sink), Ok(14));
-        assert_eq!(sink.as_slice(), b"0\r\nX-Ok: 1\r\n\r\n");
-
-        let mut be = marbhttp_body::BodyEncoder::with_policy(Framing::Chunked, cfg);
-        let mut sink2 = SliceSink::new(&mut buf);
-        be.write(b"hi", &mut sink2).unwrap();
-        assert_eq!(be.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice()), (b"X-B".as_slice(), b"2".as_slice()), (b"X-C".as_slice(), b"3".as_slice())], &mut sink2), Err(EncodeError::ForbiddenTrailer));
-        assert_eq!(be.finish_with_trailers([(b"X-A".as_slice(), b"1".as_slice())], &mut sink2), Ok(13));
-
-        // SecureAllowlistEncodePolicy<'a> with borrowed TrailerAllowlist
-        let allow = TrailerAllowlist::from_slice(&[b"X-Digest"]);
-        let pol = cfg.with_encode_allowlist(&allow);
-        assert_hash_eq(pol);
-        assert_eq!(SecureAllowlistEncodePolicy::default().allowlist, None);
-        assert_eq!(pol, SecureAllowlistEncodePolicy::with_allowlist(cfg, &allow));
-
-        let mut ce2 = pol.chunked_encoder();
-        let mut sink3 = SliceSink::new(&mut buf);
-        assert_eq!(ce2.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut sink3), Err(EncodeError::ForbiddenTrailer));
-        assert_eq!(ce2.finish_with_trailers([(b"x-digest".as_slice(), b"sha256".as_slice())], &mut sink3), Ok(23));
-        assert_eq!(sink3.as_slice(), b"0\r\nx-digest: sha256\r\n\r\n");
-
-        let mut be2 = pol.body_encoder(Framing::Chunked);
-        let mut sink4 = SliceSink::new(&mut buf);
-        assert_eq!(be2.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut sink4), Err(EncodeError::ForbiddenTrailer));
-        assert_eq!(be2.finish_with_trailers([(b"X-Digest".as_slice(), b"ok".as_slice())], &mut sink4), Ok(19));
-
-        let mut rte: ResumableTrailerEncoder<'_, SecureAllowlistEncodePolicy<'_>> = pol.resumable_trailers(&[(b"X-Other", b"1")]);
-        assert_eq!(rte.write_to(&mut buf), Err(EncodeError::ForbiddenTrailer));
-        let mut rte_ok = pol.resumable_trailers(&[(b"X-Digest", b"ok")]);
-        let n = rte_ok.write_to(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"0\r\nX-Digest: ok\r\n\r\n");
-
-        // SecureBodyConfig::with_optional_encode_allowlist (Some vs None)
-        let opt_some = cfg.with_optional_encode_allowlist(Some(&allow));
-        assert_eq!(opt_some, pol);
-        let opt_none = cfg.with_optional_encode_allowlist(None);
-        assert_eq!(opt_none.allowlist, None);
-        let mut ce_none = opt_none.chunked_encoder();
-        let mut sink5 = SliceSink::new(&mut buf);
-        assert_eq!(ce_none.finish_with_trailers([(b"X-Any".as_slice(), b"1".as_slice())], &mut sink5), Ok(15));
-        assert_eq!(sink5.as_slice(), b"0\r\nX-Any: 1\r\n\r\n");
-    }
-
-    #[test]
-    fn finish_with_allowed_trailers_intersects_policy_and_fails_closed_on_overflow() {
-        use marbhttp_body_secure::{EncodeError, Framing, SecureBodyEncoder, SecureChunkedEncoder, SliceSink};
-
-        const TOO_MANY_17_NAMES: &[&[u8]] = &[b"X-A00", b"X-A01", b"X-A02", b"X-A03", b"X-A04", b"X-A05", b"X-A06", b"X-A07", b"X-A08", b"X-A09", b"X-A10", b"X-A11", b"X-A12", b"X-A13", b"X-A14", b"X-A15", b"X-A16"];
-        static POLICY_ALLOW: &[&[u8]] = &[b"X-Alpha", b"X-Beta"];
-        let mut buf = [0u8; 128];
-
-        // Overflowed policy allowlist must fail closed even when runtime allowlist permits the trailer
-        assert_eq!(
-            SecureChunkedEncoder::new().with_trailer_allowlist(TOO_MANY_17_NAMES).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], &mut SliceSink::new(&mut buf)),
-            Err(EncodeError::ForbiddenTrailer)
-        );
-        assert_eq!(
-            SecureBodyEncoder::new(Framing::Chunked).with_trailer_allowlist(TOO_MANY_17_NAMES).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], &mut SliceSink::new(&mut buf)),
-            Err(EncodeError::ForbiddenTrailer)
-        );
-
-        // Intersection semantics on SecureChunkedEncoder: policy={X-Alpha, X-Beta}, runtime={X-Beta, X-Gamma}
-        let mut ce = SecureChunkedEncoder::new().with_trailer_allowlist(POLICY_ALLOW);
-        assert_eq!(ce.finish_with_allowed_trailers([(b"X-Alpha".as_slice(), b"1".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
-        assert_eq!(ce.finish_with_allowed_trailers([(b"X-Gamma".as_slice(), b"1".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
-        let mut sink = SliceSink::new(&mut buf);
-        assert_eq!(ce.finish_with_allowed_trailers([(b"X-Beta".as_slice(), b"ok".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut sink), Ok(17));
-        assert_eq!(sink.as_slice(), b"0\r\nX-Beta: ok\r\n\r\n");
-
-        // Intersection semantics on SecureBodyEncoder
-        let mut be = SecureBodyEncoder::new(Framing::Chunked).with_trailer_allowlist(POLICY_ALLOW);
-        assert_eq!(be.finish_with_allowed_trailers([(b"X-Alpha".as_slice(), b"1".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
-        assert_eq!(be.finish_with_allowed_trailers([(b"X-Gamma".as_slice(), b"1".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
-        let mut sink2 = SliceSink::new(&mut buf);
-        assert_eq!(be.finish_with_allowed_trailers([(b"X-Beta".as_slice(), b"ok".as_slice())], &[b"X-Beta", b"X-Gamma"], &mut sink2), Ok(17));
-        assert_eq!(sink2.as_slice(), b"0\r\nX-Beta: ok\r\n\r\n");
-    }
-
-    #[test]
-    fn extend_from_trailer_header_is_atomic_on_error_and_fails_closed_on_overflow() {
-        // Empty allowlist stays clean on forbidden or malformed later token
-        let mut allow = TrailerAllowlist::empty();
-        assert_eq!(allow.extend_from_trailer_header(b"X-Good, Content-Length"), Err(SecureBodyError::TrailerFramingHeader));
-        assert!(!allow.contains(b"X-Good") && !allow.is_overflowed());
-
-        assert_eq!(allow.extend_from_trailer_header(b"X-Good, Bad Name"), Err(SecureBodyError::TrailerMalformedName));
-        assert!(!allow.contains(b"X-Good") && !allow.is_overflowed());
-
-        // Existing entries are preserved untouched on error
-        allow.extend_from_trailer_header(b"X-Existing").unwrap();
-        assert_eq!(allow.extend_from_trailer_header(b"X-New, Host"), Err(SecureBodyError::TrailerFramingHeader));
-        assert!(allow.contains(b"X-Existing") && !allow.contains(b"X-New") && !allow.is_overflowed());
-
-        // Custom-slot overflow fails closed
-        let overflow_hdr = b"X-01, X-02, X-03, X-04, X-05, X-06, X-07, X-08, X-09, X-10, X-11, X-12, X-13, X-14, X-15, X-16";
-        assert_eq!(allow.extend_from_trailer_header(overflow_hdr), Err(SecureBodyError::MalformedTrailer));
-        assert!(allow.is_overflowed() && !allow.contains(b"X-Existing") && !allow.contains(b"X-01"));
-    }
-
-    #[test]
-    fn secure_encoder_wrappers_cover_all_encode_error_variants() {
-        use marbhttp_body_secure::{EncodeError, Framing, RequestMethod, SecureBodyEncoder, SecureChunkedEncoder, SliceSink};
-
-        let mut tiny = [0u8; 4];
-        let mut buf = [0u8; 64];
-
-        // SinkOverflow
-        let mut ce = SecureChunkedEncoder::new();
-        assert_eq!(ce.write_chunk(b"hello", &mut SliceSink::new(&mut tiny)), Err(EncodeError::SinkOverflow));
-        // InvalidTrailerName & InvalidTrailerValue & ForbiddenTrailer
-        assert_eq!(ce.finish_with_trailers([(b"Bad Name".as_slice(), b"v".as_slice())], &mut SliceSink::new(&mut buf)), Err(EncodeError::InvalidTrailerName));
-        assert_eq!(ce.finish_with_trailers([(b"X-Ok".as_slice(), b"bad\r\n".as_slice())], &mut SliceSink::new(&mut buf)), Err(EncodeError::InvalidTrailerValue));
-        assert_eq!(ce.finish_with_trailers([(b"Host".as_slice(), b"evil".as_slice())], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
-        // AlreadyFinished
-        assert_eq!(ce.finish(&mut SliceSink::new(&mut buf)), Ok(5));
-        assert_eq!(ce.write_chunk(b"x", &mut SliceSink::new(&mut buf)), Err(EncodeError::AlreadyFinished));
-
-        // LengthOverflow & IncompleteBody & InvalidFraming via SecureBodyEncoder
-        let mut be = SecureBodyEncoder::new(Framing::ContentLength(4));
-        assert_eq!(be.write(b"12345", &mut SliceSink::new(&mut buf)), Err(EncodeError::LengthOverflow));
-        assert_eq!(be.write(b"12", &mut SliceSink::new(&mut buf)), Ok(2));
-        assert_eq!(be.finish(&mut SliceSink::new(&mut buf)), Err(EncodeError::IncompleteBody));
-        assert_eq!(SecureBodyEncoder::for_response(1, 204, RequestMethod::Other, Some(5)), Err(EncodeError::InvalidFraming));
-        assert_eq!(SecureBodyEncoder::for_request(0, None, true), Err(EncodeError::InvalidFraming));
-    }
-
-    #[test]
-    fn short_trailer_long_names_and_max_trailer_name_cap_regressions() {
-        use marbhttp_body_secure::{decode_secure_chunked_with, validate_trailers, validate_trailers_with_allowlist, SecureBodyConfig, SecureBodyError, SecureChunkedDecoder, SecureTrailerIter, Step, TrailerAllowlist};
-        let cfg = SecureBodyConfig::new();
-        // Solution 3: 16..31B trailer lines with 15..29B names (CHECK_CTL=true)
-        for &(name, ok) in &[(b"Content-Signature".as_slice(), true), (b"X-Checksum-SHA256".as_slice(), true), (b"If-Modified-Since".as_slice(), false)] {
-            let line = [name, b": ok\r\n"].concat();
-            let wire = [b"0\r\n".as_slice(), &line, b"\r\n"].concat();
-            if ok {
-                assert_eq!(validate_trailers(&line, &cfg), Ok(()));
-                assert_eq!(decode_secure_chunked_with(&wire, &cfg, |_| {}), Ok(wire.len()));
-            } else {
-                assert_eq!(validate_trailers(&line, &cfg), Err(SecureBodyError::TrailerFramingHeader));
-                assert_eq!(decode_secure_chunked_with(&wire, &cfg, |_| {}), Err(SecureBodyError::TrailerFramingHeader));
+        #[test] fn secure_encoder_wrappers_cover_all_encode_error_variants() {
+            use marbhttp_body_secure::{EncodeError, Framing, RequestMethod, SecureBodyEncoder, SecureChunkedEncoder, SliceSink};
+            let (mut tiny, mut buf, mut ce) = ([0u8; 4], [0u8; 64], SecureChunkedEncoder::new());
+            assert_eq!(ce.write_chunk(b"hello", &mut SliceSink::new(&mut tiny)), Err(EncodeError::SinkOverflow));
+            for (n, v, e) in [(b"Bad Name".as_slice(), b"v".as_slice(), EncodeError::InvalidTrailerName), (b"X-Ok", b"bad\r\n", EncodeError::InvalidTrailerValue), (b"Host", b"evil", EncodeError::ForbiddenTrailer)] {
+                assert_eq!(ce.finish_with_trailers([(n, v)], &mut SliceSink::new(&mut buf)), Err(e));
             }
+            assert_eq!((ce.finish(&mut SliceSink::new(&mut buf)), ce.write_chunk(b"x", &mut SliceSink::new(&mut buf))), (Ok(5), Err(EncodeError::AlreadyFinished)));
+            let mut be = SecureBodyEncoder::new(Framing::ContentLength(4));
+            assert_eq!((be.write(b"12345", &mut SliceSink::new(&mut buf)), be.write(b"12", &mut SliceSink::new(&mut buf)), be.finish(&mut SliceSink::new(&mut buf))), (Err(EncodeError::LengthOverflow), Ok(2), Err(EncodeError::IncompleteBody)));
+            assert_eq!((SecureBodyEncoder::for_response(1, 204, RequestMethod::Other, Some(5)), SecureBodyEncoder::for_request(0, None, true)), (Err(EncodeError::InvalidFraming), Err(EncodeError::InvalidFraming)));
         }
-        // Underscore at byte 17 and control byte in value still fall back cleanly
-        assert_eq!(validate_trailers(b"X-LongHeaderName_A: ok\r\n", &cfg), Err(SecureBodyError::TrailerUnderscore));
-        assert_eq!(validate_trailers(b"Content-Signature: \x01\r\n", &cfg), Err(SecureBodyError::TrailerMalformedValue));
-        assert_eq!(validate_trailers(b"X-VeryLongNameNoC\r\nA: b\r\n", &cfg), Err(SecureBodyError::MalformedTrailer));
 
-        // Solution 4: oversized trailer names (257B..8000B) return TrailerMalformedName across all entry points
-        let allow = TrailerAllowlist::from_slice(&[b"X-Allowed"]);
-        for name_len in [257usize, 512, 2048, 8000] {
-            let mut line = vec![b'x'; name_len];
-            line.extend_from_slice(b": v\r\n");
-            let wire = [b"0\r\n".as_slice(), &line, b"\r\n"].concat();
-            assert_eq!(validate_trailers(&line, &cfg), Err(SecureBodyError::TrailerMalformedName));
-            assert_eq!(validate_trailers_with_allowlist(&line, &cfg, &allow), Err(SecureBodyError::TrailerMalformedName));
-            assert_eq!(decode_secure_chunked_with(&wire, &cfg, |_| {}), Err(SecureBodyError::TrailerMalformedName));
-            let mut dec = SecureChunkedDecoder::new(cfg);
-            assert_eq!(dec.step(&wire), Err(SecureBodyError::TrailerMalformedName));
-            let fold_res: Result<usize, SecureBodyError> = SecureTrailerIter::new(&line, cfg).try_fold(0usize, |acc, r| r.map(|_| acc + 1));
-            assert_eq!(fold_res, Err(SecureBodyError::TrailerMalformedName));
-        }
-        // Exact max_trailer_name (256B) succeeds
-        let mut exact = vec![b'x'; 256];
-        exact.extend_from_slice(b": ok\r\n");
-        assert_eq!(validate_trailers(&exact, &cfg), Ok(()));
-        // Edge caps: max_trailer_name = 0, usize::MAX, > max_trailer_line
-        let cfg0 = cfg.with_max_trailer_name(0);
-        assert_eq!(validate_trailers(b"X: 1\r\n", &cfg0), Err(SecureBodyError::TrailerMalformedName));
-        let cfg_big = cfg.with_max_trailer_name(usize::MAX).with_max_trailer_line(16);
-        assert_eq!(validate_trailers(b"X-TooLongLineForMaxLine: 1\r\n", &cfg_big), Err(SecureBodyError::MalformedTrailer));
-        assert_eq!(validate_trailers(b"X-NoColon\r\n", &cfg), Err(SecureBodyError::MalformedTrailer));
-        let mut dec_inc = SecureChunkedDecoder::new(cfg);
-        assert_eq!(dec_inc.step(b"0\r\nX-Partial"), Ok(Step::Incomplete { consumed: 3 }));
-    }
-
-    #[test]
-    fn fused_allowlist_classification_precedence_and_non_known_forbidden_parity() {
-        use marbhttp_body_secure::{validate_trailers_with_allowlist, EncodeError, KnownHeader, SecureBodyConfig, SecureBodyError, SliceSink, TrailerAllowlist};
-        use marbhttp_header_secure::{classify_known_header, is_forbidden_trailer_name};
-        let cfg = SecureBodyConfig::new();
-        let non_known_forbidden = [b"Warning".as_slice(), b"Keep-Alive".as_slice(), b"Proxy-Connection".as_slice(), b"Authentication-Info".as_slice(), b"Proxy-Authentication-Info".as_slice()];
-
-        // Verify the exact set difference between all 41 forbidden names and KnownHeader is these 5 names
-        let mut diff_count = 0usize;
-        for name in super::all_forbidden() {
-            assert!(is_forbidden_trailer_name(name));
-            if classify_known_header(name).is_none() {
-                assert!(non_known_forbidden.iter().any(|&k| k.eq_ignore_ascii_case(name)));
-                diff_count += 1;
+        #[test] fn short_trailer_long_names_and_max_trailer_name_cap_regressions() {
+            use marbhttp_body_secure::{decode_secure_chunked_with, validate_trailers, validate_trailers_with_allowlist, SecureBodyConfig, SecureBodyError, SecureChunkedDecoder, SecureTrailerIter, Step, TrailerAllowlist};
+            let cfg = SecureBodyConfig::new();
+            for &(name, ok) in &[(b"Content-Signature".as_slice(), true), (b"X-Checksum-SHA256", true), (b"If-Modified-Since", false)] {
+                let (line, wire) = ([name, b": ok\r\n"].concat(), [b"0\r\n".as_slice(), name, b": ok\r\n\r\n"].concat());
+                if ok { assert_eq!((validate_trailers(&line, &cfg), decode_secure_chunked_with(&wire, &cfg, |_| {})), (Ok(()), Ok(wire.len()))); }
+                else { assert_eq!((validate_trailers(&line, &cfg), decode_secure_chunked_with(&wire, &cfg, |_| {})), (Err(SecureBodyError::TrailerFramingHeader), Err(SecureBodyError::TrailerFramingHeader))); }
             }
-        }
-        assert_eq!(diff_count, 5);
-
-        // TrailerFramingHeader beats TrailerNotAllowed for both KnownHeader and all 5 non-KnownHeader forbidden names,
-        // even when explicitly added to a TrailerAllowlist
-        let allow_empty = TrailerAllowlist::empty();
-        let allow_with_forbidden = TrailerAllowlist::from_slice(&[b"Content-Length", b"Warning", b"Keep-Alive", b"Proxy-Connection", b"Authentication-Info", b"Proxy-Authentication-Info"]);
-        for allow in [&allow_empty, &allow_with_forbidden] {
-            let acfg = cfg.with_trailer_allowlist(allow);
-            for &name in &[b"Content-Length".as_slice(), b"Warning".as_slice(), b"Keep-Alive".as_slice(), b"Proxy-Connection".as_slice(), b"Authentication-Info".as_slice(), b"Proxy-Authentication-Info".as_slice()] {
-                let line = [name, b": 1\r\n"].concat();
+            assert_eq!((validate_trailers(b"X-LongHeaderName_A: ok\r\n", &cfg), validate_trailers(b"Content-Signature: \x01\r\n", &cfg), validate_trailers(b"X-VeryLongNameNoC\r\nA: b\r\n", &cfg)), (Err(SecureBodyError::TrailerUnderscore), Err(SecureBodyError::TrailerMalformedValue), Err(SecureBodyError::MalformedTrailer)));
+            let allow = TrailerAllowlist::from_slice(&[b"X-Allowed"]);
+            for name_len in [257usize, 512, 2048, 8000] {
+                let line = [&vec![b'x'; name_len][..], b": v\r\n"].concat();
                 let wire = [b"0\r\n".as_slice(), &line, b"\r\n"].concat();
-                assert_eq!(validate_trailers_with_allowlist(&line, &cfg, allow), Err(SecureBodyError::TrailerFramingHeader));
-                assert_eq!(acfg.decode_chunked_with(&wire, |_| {}), Err(SecureBodyError::TrailerFramingHeader));
-                assert_eq!(acfg.trailer_iter(&line).next(), Some(Err(SecureBodyError::TrailerFramingHeader)));
-                let mut buf = [0u8; 64];
-                let mut enc = cfg.with_encode_allowlist(allow).chunked_encoder();
-                assert_eq!(enc.finish_with_trailers([(name, b"1".as_slice())], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+                assert_eq!((validate_trailers(&line, &cfg), validate_trailers_with_allowlist(&line, &cfg, &allow), decode_secure_chunked_with(&wire, &cfg, |_| {}), SecureChunkedDecoder::new(cfg).step(&wire)), (Err(SecureBodyError::TrailerMalformedName), Err(SecureBodyError::TrailerMalformedName), Err(SecureBodyError::TrailerMalformedName), Err(SecureBodyError::TrailerMalformedName)));
+                assert_eq!(SecureTrailerIter::new(&line, cfg).try_fold(0usize, |acc, r| r.map(|_| acc + 1)), Err(SecureBodyError::TrailerMalformedName));
             }
+            assert_eq!((validate_trailers(&[&vec![b'x'; 256][..], b": ok\r\n"].concat(), &cfg), validate_trailers(b"X: 1\r\n", &cfg.with_max_trailer_name(0))), (Ok(()), Err(SecureBodyError::TrailerMalformedName)));
+            assert_eq!((validate_trailers(b"X-TooLongLineForMaxLine: 1\r\n", &cfg.with_max_trailer_name(usize::MAX).with_max_trailer_line(16)), validate_trailers(b"X-NoColon\r\n", &cfg), SecureChunkedDecoder::new(cfg).step(b"0\r\nX-Partial")), (Err(SecureBodyError::MalformedTrailer), Err(SecureBodyError::MalformedTrailer), Ok(Step::Incomplete { consumed: 3 })));
         }
 
-        // Content-Language previously collided in FORBIDDEN_LEN_MASKS; allowed cleanly when in allowlist
-        let allow_cl = TrailerAllowlist::empty().with_known(KnownHeader::ContentLanguage);
-        assert_eq!(validate_trailers_with_allowlist(b"Content-Language: en\r\n", &cfg, &allow_cl), Ok(()));
-        assert_eq!(cfg.with_trailer_allowlist(&allow_cl).decode_chunked_with(b"0\r\nContent-Language: en\r\n\r\n", |_| {}), Ok(27));
-        let mut buf = [0u8; 64];
-        let mut enc = cfg.with_encode_allowlist(&allow_cl).chunked_encoder();
-        assert_eq!(enc.finish_with_trailers([(b"Content-Language".as_slice(), b"en".as_slice())], &mut SliceSink::new(&mut buf)), Ok(27));
-    }
+        #[test] fn fused_allowlist_classification_precedence_and_non_known_forbidden_parity() {
+            use marbhttp_body_secure::{validate_trailers_with_allowlist, EncodeError, KnownHeader, SecureBodyConfig, SecureBodyError, SliceSink, TrailerAllowlist};
+            use marbhttp_header_secure::{classify_known_header, is_forbidden_trailer_name};
+            let (cfg, non_known_forbidden) = (SecureBodyConfig::new(), [b"Warning".as_slice(), b"Keep-Alive", b"Proxy-Connection", b"Authentication-Info", b"Proxy-Authentication-Info"]);
+            let mut diff_count = 0usize;
+            for name in super::all_forbidden() {
+                assert!(is_forbidden_trailer_name(name));
+                if classify_known_header(name).is_none() { assert!(non_known_forbidden.iter().any(|&k| k.eq_ignore_ascii_case(name))); diff_count += 1; }
+            }
+            assert_eq!(diff_count, 5);
+            let (allow_empty, allow_with_forbidden) = (TrailerAllowlist::empty(), TrailerAllowlist::from_slice(&[b"Content-Length", b"Warning", b"Keep-Alive", b"Proxy-Connection", b"Authentication-Info", b"Proxy-Authentication-Info"]));
+            for allow in [&allow_empty, &allow_with_forbidden] {
+                let acfg = cfg.with_trailer_allowlist(allow);
+                for &name in &[b"Content-Length".as_slice(), b"Warning", b"Keep-Alive", b"Proxy-Connection", b"Authentication-Info", b"Proxy-Authentication-Info"] {
+                    let (line, wire, mut buf) = ([name, b": 1\r\n"].concat(), [b"0\r\n".as_slice(), name, b": 1\r\n\r\n"].concat(), [0u8; 64]);
+                    assert_eq!((validate_trailers_with_allowlist(&line, &cfg, allow), acfg.decode_chunked_with(&wire, |_| {}), acfg.trailer_iter(&line).next(), cfg.with_encode_allowlist(allow).chunked_encoder().finish_with_trailers([(name, b"1".as_slice())], &mut SliceSink::new(&mut buf))), (Err(SecureBodyError::TrailerFramingHeader), Err(SecureBodyError::TrailerFramingHeader), Some(Err(SecureBodyError::TrailerFramingHeader)), Err(EncodeError::ForbiddenTrailer)));
+                }
+            }
+            let (allow_cl, mut buf) = (TrailerAllowlist::empty().with_known(KnownHeader::ContentLanguage), [0u8; 64]);
+            assert_eq!((validate_trailers_with_allowlist(b"Content-Language: en\r\n", &cfg, &allow_cl), cfg.with_trailer_allowlist(&allow_cl).decode_chunked_with(b"0\r\nContent-Language: en\r\n\r\n", |_| {}), cfg.with_encode_allowlist(&allow_cl).chunked_encoder().finish_with_trailers([(b"Content-Language".as_slice(), b"en".as_slice())], &mut SliceSink::new(&mut buf))), (Ok(()), Ok(27), Ok(27)));
+        }
 
-    #[test]
-    fn compact_secure_encoder_constructor_parity_and_sizes() {
-        #[cfg(feature = "std")]
-        use marbhttp_body_secure::CompactSecureBodyWriter;
-        use marbhttp_body_secure::{CompactSecureBodyEncoder, CompactSecureChunkedEncoder, EncodeError, Framing, RequestMethod, SecureBodyConfig, SliceSink, TrailerAllowlist};
-        let cfg = SecureBodyConfig::new();
-        let allow = TrailerAllowlist::from_slice(&[b"X-Sig"]);
-        let pol = cfg.with_encode_allowlist(&allow);
-
-        assert!(core::mem::size_of::<CompactSecureChunkedEncoder<'_>>() <= 96);
-        assert!(core::mem::size_of::<CompactSecureBodyEncoder<'_>>() <= 104);
-
-        let mut buf = [0u8; 64];
-        // SecureBodyConfig compact constructors
-        let mut ce: marbhttp_body::ChunkedEncoder<SecureBodyConfig> = cfg.chunked_encoder();
-        assert_eq!(ce.finish_with_trailers([(b"X-Any".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut buf)), Ok(15));
-        let mut be = cfg.for_response(1, 200, RequestMethod::Other, None).unwrap();
-        assert_eq!(be.framing(), Framing::Chunked);
-        assert_eq!(be.finish_with_trailers([(b"Host".as_slice(), b"bad".as_slice())], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
-        let req_be = cfg.for_request(1, Some(4), false).unwrap();
-        assert_eq!(req_be.framing(), Framing::ContentLength(4));
-        let trls = [(b"X-Ok".as_slice(), b"1".as_slice())];
-        let mut rt = cfg.resumable_trailers(&trls);
-        assert!(rt.write_to(&mut buf).unwrap() > 0 && rt.is_finished());
-
-        // SecureAllowlistEncodePolicy compact constructors + CompactSecure* aliases
-        let mut ace: CompactSecureChunkedEncoder<'_> = pol.chunked_encoder();
-        assert_eq!(ace.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
-        let mut abe: CompactSecureBodyEncoder<'_> = pol.for_response(1, 200, RequestMethod::Other, None).unwrap();
-        assert_eq!(abe.finish_with_trailers([(b"X-Sig".as_slice(), b"ok".as_slice())], &mut SliceSink::new(&mut buf)), Ok(16));
-        let areq = pol.for_request(1, None, true).unwrap();
-        assert_eq!(areq.framing(), Framing::Chunked);
-
-        #[cfg(feature = "std")]
-        {
-            use std::io::Write;
-            let mut w = cfg.body_writer(Vec::new(), Framing::Chunked);
-            w.write_all(b"hi").unwrap();
-            let out = w.finish_with_trailers([(b"X-Ok".as_slice(), b"1".as_slice())]).unwrap();
-            assert_eq!(out, b"2\r\nhi\r\n0\r\nX-Ok: 1\r\n\r\n");
-
-            let mut aw: CompactSecureBodyWriter<'_, Vec<u8>> = pol.body_writer(Vec::new(), Framing::Chunked);
-            aw.write_all(b"hi").unwrap();
-            let out2 = aw.finish_with_trailers([(b"X-Sig".as_slice(), b"ok".as_slice())]).unwrap();
-            assert_eq!(out2, b"2\r\nhi\r\n0\r\nX-Sig: ok\r\n\r\n");
+        #[test] fn compact_secure_encoder_constructor_parity_and_sizes() {
+            #[cfg(feature = "std")] use marbhttp_body_secure::CompactSecureBodyWriter;
+            use marbhttp_body_secure::{CompactSecureBodyEncoder, CompactSecureChunkedEncoder, EncodeError, Framing, RequestMethod, SecureBodyConfig, SliceSink, TrailerAllowlist};
+            let (cfg, allow, mut buf) = (SecureBodyConfig::new(), TrailerAllowlist::from_slice(&[b"X-Sig"]), [0u8; 64]);
+            let pol = cfg.with_encode_allowlist(&allow);
+            assert!(core::mem::size_of::<CompactSecureChunkedEncoder<'_>>() <= 96 && core::mem::size_of::<CompactSecureBodyEncoder<'_>>() <= 104);
+            let mut ce: marbhttp_body::ChunkedEncoder<SecureBodyConfig> = cfg.chunked_encoder();
+            assert_eq!(ce.finish_with_trailers([(b"X-Any".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut buf)), Ok(15));
+            let mut be = cfg.for_response(1, 200, RequestMethod::Other, None).unwrap();
+            assert_eq!((be.framing(), be.finish_with_trailers([(b"Host".as_slice(), b"bad".as_slice())], &mut SliceSink::new(&mut buf)), cfg.for_request(1, Some(4), false).unwrap().framing()), (Framing::Chunked, Err(EncodeError::ForbiddenTrailer), Framing::ContentLength(4)));
+            let trls = [(b"X-Ok".as_slice(), b"1".as_slice())];
+            let mut rt = cfg.resumable_trailers(&trls);
+            assert!(rt.write_to(&mut buf).unwrap() > 0 && rt.is_finished());
+            let mut ace: CompactSecureChunkedEncoder<'_> = pol.chunked_encoder();
+            let mut abe: CompactSecureBodyEncoder<'_> = pol.for_response(1, 200, RequestMethod::Other, None).unwrap();
+            assert_eq!((ace.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut buf)), abe.finish_with_trailers([(b"X-Sig".as_slice(), b"ok".as_slice())], &mut SliceSink::new(&mut buf)), pol.for_request(1, None, true).unwrap().framing()), (Err(EncodeError::ForbiddenTrailer), Ok(16), Framing::Chunked));
+            #[cfg(feature = "std")] {
+                use std::io::Write;
+                let (mut w, mut aw): (_, CompactSecureBodyWriter<'_, Vec<u8>>) = (cfg.body_writer(Vec::new(), Framing::Chunked), pol.body_writer(Vec::new(), Framing::Chunked));
+                w.write_all(b"hi").unwrap(); aw.write_all(b"hi").unwrap();
+                assert_eq!((w.finish_with_trailers([(b"X-Ok".as_slice(), b"1".as_slice())]).unwrap().as_slice(), aw.finish_with_trailers([(b"X-Sig".as_slice(), b"ok".as_slice())]).unwrap().as_slice()), (b"2\r\nhi\r\n0\r\nX-Ok: 1\r\n\r\n".as_slice(), b"2\r\nhi\r\n0\r\nX-Sig: ok\r\n\r\n".as_slice()));
+            }
         }
     }
 }

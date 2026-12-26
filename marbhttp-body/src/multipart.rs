@@ -372,672 +372,188 @@ compact_items! {
         pub const fn form_data_wire_len(boundary: &[u8], parts: &[FormPartSpec<'_>]) -> Option<u64> { if validate_boundary(boundary, MAX_BOUNDARY_LEN).is_err() { return None; } let (blen, mut wire, mut i) = (boundary.len() as u64, 0u64, 0usize); while i < parts.len() { let p = parts[i]; let Some(nlen) = escaped_quoted_len(p.name) else { return None }; let fn_len = match p.filename { Some(f) => { let Some(fl) = escaped_quoted_len(f) else { return None }; 13u64 + fl as u64 } None => 0 }; let ct_len = match p.content_type { Some(ct) => { if ct.is_empty() || !is_val_ctl_free_const(ct) { return None; } 16u64 + ct.len() as u64 } None => 0 }; wire = cadd!(wire, blen, if i == 0 { 4 } else { 6 }, 41, nlen as u64, fn_len, ct_len, 2, p.body_len); i += 1; } Some(cadd!(wire, blen, if parts.is_empty() { 6 } else { 8 })) }
         #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/byteranges` response."] pub const fn byteranges_wire_len(boundary: &[u8], content_type: &[u8], total: u64, ranges: &[(u64, u64)]) -> Option<u64> { if validate_boundary(boundary, MAX_BOUNDARY_LEN).is_err() || content_type.is_empty() || !is_val_ctl_free_const(content_type) { return None; } let (ct_hdr, blen, total_digits, mut wire, mut i) = (cadd!(16, content_type.len() as u64), boundary.len() as u64, u64_dec_len(total), 0u64, 0usize); while i < ranges.len() { let (start, end) = ranges[i]; if start > end || end >= total { return None; } wire = cadd!(wire, blen, if i == 0 { 4 } else { 6 }, ct_hdr, 27, u64_dec_len(start), u64_dec_len(end), total_digits, end - start, 1); i += 1; } Some(cadd!(wire, blen, if ranges.is_empty() { 6 } else { 8 })) } }
     #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/byteranges` response."] #[inline(always)] pub const fn byteranges_wire_len(boundary: &[u8], content_type: &[u8], total: u64, ranges: &[(u64, u64)]) -> Option<u64> { MultipartEncoder::byteranges_wire_len(boundary, content_type, total, ranges) }
-}
-
-/// Streaming pull-based multipart decoder interface shared by [`MultipartDecoder`]
-/// and policy-enforcing wrappers (such as `SecureMultipartDecoder`).
-pub trait MultipartStreamDecoder {
-    /// Advances decoding on `buf`, returning the next [`MultipartStep`] and bytes consumed.
-    fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, MultipartError>;
-    /// Advances decoding on `buf` while enforcing runtime-scoped `rules`.
-    fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MultipartStep<'a>, MultipartError>;
-    /// Verifies that the multipart stream reached its closing `--boundary--` before EOF.
-    fn finish_eof(&mut self) -> Result<(), MultipartError>;
-    /// Returns `true` once the closing `--boundary--` delimiter has been reached cleanly.
-    fn is_done(&self) -> bool;
-    /// Returns the validated boundary bytes.
-    fn boundary(&self) -> &[u8];
-    /// Returns the number of parts started so far.
-    fn part_count(&self) -> usize;
-    /// Returns cumulative part payload bytes emitted so far.
-    fn total_body_bytes(&self) -> u64;
-    /// Returns the maximum buffered framing/header bytes required before spilling fails.
-    #[doc(hidden)]
-    #[inline(always)]
-    fn max_buffered_bytes(&self) -> usize {
-        MAX_DELIM_LEN + MAX_TRANSPORT_PAD + 8192 + 8
+    #[doc = "Streaming pull-based multipart decoder interface shared by [`MultipartDecoder`] and policy-enforcing wrappers (such as `SecureMultipartDecoder`)."]
+    pub trait MultipartStreamDecoder {
+        #[doc = "Advances decoding on `buf`, returning the next [`MultipartStep`] and bytes consumed."] fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, ME>;
+        #[doc = "Advances decoding on `buf` while enforcing runtime-scoped `rules`."] fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MultipartStep<'a>, ME>;
+        #[doc = "Verifies that the multipart stream reached its closing `--boundary--` before EOF."] fn finish_eof(&mut self) -> Result<(), ME>;
+        #[doc = "Returns `true` once the closing `--boundary--` delimiter has been reached cleanly."] fn is_done(&self) -> bool;
+        #[doc = "Returns the validated boundary bytes."] fn boundary(&self) -> &[u8];
+        #[doc = "Returns the number of parts started so far."] fn part_count(&self) -> usize;
+        #[doc = "Returns cumulative part payload bytes emitted so far."] fn total_body_bytes(&self) -> u64;
+        #[doc(hidden)] #[inline(always)] fn max_buffered_bytes(&self) -> usize { MAX_DELIM_LEN + MAX_TRANSPORT_PAD + 8192 + 8 }
+        #[doc(hidden)] #[inline(always)] fn last_parsed_cd<'a>(&self, _value: &'a [u8]) -> Option<ContentDisposition<'a>> { None }
     }
-    /// Returns the already-parsed [`ContentDisposition`] for the most recently emitted header, if cached.
-    #[doc(hidden)]
-    #[inline(always)]
-    fn last_parsed_cd<'a>(&self, _value: &'a [u8]) -> Option<ContentDisposition<'a>> {
-        None
+    impl<P: MultipartPolicy> MultipartStreamDecoder for MultipartDecoder<P> {
+        #[inline] fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, ME> { MultipartDecoder::step(self, buf) }
+        #[inline] fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MultipartStep<'a>, ME> { MultipartDecoder::step_with_rules(self, buf, rules) }
+        #[inline] fn finish_eof(&mut self) -> Result<(), ME> { MultipartDecoder::finish_eof(self) }
+        #[inline(always)] fn is_done(&self) -> bool { MultipartDecoder::is_done(self) }
+        #[inline(always)] fn boundary(&self) -> &[u8] { MultipartDecoder::boundary(self) }
+        #[inline(always)] fn part_count(&self) -> usize { MultipartDecoder::part_count(self) }
+        #[inline(always)] fn total_body_bytes(&self) -> u64 { MultipartDecoder::total_body_bytes(self) }
+        #[inline(always)] fn max_buffered_bytes(&self) -> usize { self.config.config().max_part_header_line.saturating_add(8).max(MAX_DELIM_LEN + MAX_TRANSPORT_PAD + 8) }
+        #[inline(always)] fn last_parsed_cd<'a>(&self, value: &'a [u8]) -> Option<ContentDisposition<'a>> { self.last_cd.restore(value) }
     }
-}
-
-impl<P: MultipartPolicy> MultipartStreamDecoder for MultipartDecoder<P> {
-    #[inline]
-    fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, MultipartError> {
-        MultipartDecoder::step(self, buf)
+    #[cfg(feature = "alloc")] type OwnedCdFields = (Option<alloc::vec::Vec<u8>>, Option<alloc::vec::Vec<u8>>);
+    #[cfg(feature = "alloc")] fn unescape_owned(raw: Option<&[u8]>, unescape: impl FnOnce(&mut [u8]) -> Result<Option<&[u8]>, ME>) -> Result<Option<alloc::vec::Vec<u8>>, ME> {
+        match raw { Some(r) if find_byte_simd(r, b'\\').is_none() => Ok(Some(r.to_vec())), Some(r) => { let mut buf = alloc::vec![0u8; r.len()]; let n = unescape(&mut buf)?.map_or(0, |s| s.len()); buf.truncate(n); Ok(Some(buf)) } None => Ok(None) }
     }
-
-    #[inline]
-    fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MultipartStep<'a>, MultipartError> {
-        MultipartDecoder::step_with_rules(self, buf, rules)
+    #[cfg(feature = "alloc")] fn resolve_cd_from_parsed(cd: ContentDisposition<'_>) -> Result<OwnedCdFields, ME> {
+        let name = unescape_owned(cd.name, |b| cd.unescape_name(b))?;
+        let filename = if let Some(raw_ext) = cd.filename_ext { let mut buf = alloc::vec![0u8; raw_ext.len()]; let n = decode_rfc8187_utf8(raw_ext, &mut buf)?.len(); buf.truncate(n); Some(buf) } else { unescape_owned(cd.filename, |b| cd.unescape_filename(b))? };
+        Ok((name, filename))
     }
-
-    #[inline]
-    fn finish_eof(&mut self) -> Result<(), MultipartError> {
-        MultipartDecoder::finish_eof(self)
+    #[cfg(feature = "alloc")] fn capture_part_header(part_name: &mut Option<alloc::vec::Vec<u8>>, part_filename: &mut Option<alloc::vec::Vec<u8>>, part_ct: &mut Option<alloc::vec::Vec<u8>>, headers: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>, hn: &[u8], hv: &[u8], cached_cd: Option<ContentDisposition<'_>>) -> Result<(), ME> {
+        if hn.len() == 19 && hn.eq_ignore_ascii_case(b"content-disposition") { (*part_name, *part_filename) = resolve_cd_from_parsed(match cached_cd { Some(cd) => cd, None => parse_content_disposition(hv)? })?; }
+        else if hn.len() == 12 && hn.eq_ignore_ascii_case(b"content-type") && part_ct.is_none() { *part_ct = Some(hv.to_vec()); }
+        headers.push((hn.to_vec(), hv.to_vec())); Ok(())
     }
-
-    #[inline(always)]
-    fn is_done(&self) -> bool {
-        MultipartDecoder::is_done(self)
-    }
-
-    #[inline(always)]
-    fn boundary(&self) -> &[u8] {
-        MultipartDecoder::boundary(self)
-    }
-
-    #[inline(always)]
-    fn part_count(&self) -> usize {
-        MultipartDecoder::part_count(self)
-    }
-
-    #[inline(always)]
-    fn total_body_bytes(&self) -> u64 {
-        MultipartDecoder::total_body_bytes(self)
-    }
-
-    #[inline(always)]
-    fn max_buffered_bytes(&self) -> usize {
-        self.config.config().max_part_header_line.saturating_add(8).max(MAX_DELIM_LEN + MAX_TRANSPORT_PAD + 8)
-    }
-
-    #[inline(always)]
-    fn last_parsed_cd<'a>(&self, value: &'a [u8]) -> Option<ContentDisposition<'a>> {
-        self.last_cd.restore(value)
-    }
-}
-
-#[cfg(feature = "alloc")]
-type OwnedCdFields = (Option<alloc::vec::Vec<u8>>, Option<alloc::vec::Vec<u8>>);
-
-#[cfg(feature = "alloc")]
-fn resolve_cd_from_parsed(cd: ContentDisposition<'_>) -> Result<OwnedCdFields, MultipartError> {
-    let name = match cd.name {
-        Some(raw) if find_byte_simd(raw, b'\\').is_none() => Some(raw.to_vec()),
-        Some(raw) => {
-            let mut buf = alloc::vec![0u8; raw.len()];
-            let n = cd.unescape_name(&mut buf)?.map_or(0, |s| s.len());
-            buf.truncate(n);
-            Some(buf)
-        }
-        None => None,
-    };
-    let filename = if let Some(raw_ext) = cd.filename_ext {
-        let mut buf = alloc::vec![0u8; raw_ext.len()];
-        let n = decode_rfc8187_utf8(raw_ext, &mut buf)?.len();
-        buf.truncate(n);
-        Some(buf)
-    } else {
-        match cd.filename {
-            Some(raw) if find_byte_simd(raw, b'\\').is_none() => Some(raw.to_vec()),
-            Some(raw) => {
-                let mut buf = alloc::vec![0u8; raw.len()];
-                let n = cd.unescape_filename(&mut buf)?.map_or(0, |s| s.len());
-                buf.truncate(n);
-                Some(buf)
-            }
-            None => None,
-        }
-    };
-    Ok((name, filename))
-}
-
-#[cfg(feature = "alloc")]
-fn capture_part_header(
-    part_name: &mut Option<alloc::vec::Vec<u8>>, part_filename: &mut Option<alloc::vec::Vec<u8>>, part_ct: &mut Option<alloc::vec::Vec<u8>>, headers: &mut alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>,
-    hn: &[u8], hv: &[u8], cached_cd: Option<ContentDisposition<'_>>,
-) -> Result<(), MultipartError> {
-    if hn.len() == 19 && hn.eq_ignore_ascii_case(b"content-disposition") {
-        let cd = match cached_cd {
-            Some(cd) => cd,
-            None => parse_content_disposition(hv)?,
-        };
-        let (n, f) = resolve_cd_from_parsed(cd)?;
-        *part_name = n;
-        *part_filename = f;
-    } else if hn.len() == 12 && hn.eq_ignore_ascii_case(b"content-type") && part_ct.is_none() {
-        *part_ct = Some(hv.to_vec());
-    }
-    headers.push((hn.to_vec(), hv.to_vec()));
-    Ok(())
-}
-
-/// Owned multipart part collected by [`collect_multipart_bounded`] or [`MultipartReader::collect_all`].
-#[cfg(feature = "alloc")]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct CollectedPart {
-    /// Parsed `Content-Disposition` `name` parameter (unescaped if quoted), if present.
-    pub name: Option<alloc::vec::Vec<u8>>,
-    /// Resolved `Content-Disposition` filename (`filename*` UTF-8 preferred over unescaped `filename`), if present.
-    pub filename: Option<alloc::vec::Vec<u8>>,
-    /// Part `Content-Type` header value, if present.
-    pub content_type: Option<alloc::vec::Vec<u8>>,
-    /// All validated part headers `(name, value)` in wire order.
-    pub headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>,
-    /// Part payload bytes.
-    pub body: alloc::vec::Vec<u8>,
-}
-
-#[cfg(feature = "alloc")]
-macro_rules! impl_part_utf8_accessors {
-    () => {
-        /// Returns the parsed `Content-Disposition` `name` parameter as UTF-8, if present and valid UTF-8.
-        #[inline]
-        pub fn name_str(&self) -> Option<&str> {
-            self.name.as_deref().and_then(|b| core::str::from_utf8(b).ok())
-        }
-
-        /// Returns the resolved `Content-Disposition` filename as UTF-8, if present and valid UTF-8.
-        #[inline]
-        pub fn filename_str(&self) -> Option<&str> {
-            self.filename.as_deref().and_then(|b| core::str::from_utf8(b).ok())
-        }
-
-        /// Returns the part `Content-Type` header value as UTF-8, if present and valid UTF-8.
-        #[inline]
-        pub fn content_type_str(&self) -> Option<&str> {
-            self.content_type.as_deref().and_then(|b| core::str::from_utf8(b).ok())
-        }
-    };
-}
-
-#[cfg(feature = "alloc")]
-impl CollectedPart {
-    impl_part_utf8_accessors!();
-
-    /// Returns the part payload bytes as a UTF-8 string slice.
-    #[inline]
-    pub fn body_str(&self) -> Result<&str, core::str::Utf8Error> {
-        core::str::from_utf8(&self.body)
-    }
-}
-
-/// Collects all parts from `input` using any [`MultipartStreamDecoder`], enforcing `max_total_bytes`
-/// on cumulative collected payload bytes in addition to all decoder limits.
-#[cfg(feature = "alloc")]
-pub fn collect_multipart_bounded<D: MultipartStreamDecoder>(dec: &mut D, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartError> {
-    let mut parts = alloc::vec::Vec::new();
-    let mut cur: Option<CollectedPart> = None;
-    let mut pos = 0usize;
-    let mut total = 0usize;
-    loop {
-        match dec.step(&input[pos..])? {
-            MultipartStep::PartStart { consumed } => {
-                pos += consumed;
-                cur = Some(CollectedPart::default());
-            }
-            MultipartStep::Header { name, value, consumed } => {
-                if let Some(part) = cur.as_mut() {
-                    let cached = dec.last_parsed_cd(value);
-                    capture_part_header(&mut part.name, &mut part.filename, &mut part.content_type, &mut part.headers, name, value, cached)?;
-                }
-                pos += consumed;
-            }
-            MultipartStep::HeadersEnd { consumed } => {
-                pos += consumed;
-            }
-            MultipartStep::Body { data, consumed } => {
-                let next = total.saturating_add(data.len());
-                bail_if!(next > max_total_bytes, MultipartError::TotalBodyTooLarge);
-                total = next;
-                if let Some(part) = cur.as_mut() {
-                    part.body.extend_from_slice(data);
-                }
-                pos += consumed;
-            }
-            MultipartStep::PartEnd { consumed } => {
-                pos += consumed;
-                if let Some(part) = cur.take() {
-                    parts.push(part);
-                }
-            }
-            MultipartStep::Done { consumed } => {
-                pos += consumed;
-                if consumed == 0 || pos >= input.len() {
-                    break;
-                }
-            }
-            MultipartStep::Incomplete { consumed } => {
-                pos += consumed;
-                if consumed == 0 {
-                    break;
-                }
-            }
-        }
-    }
-    dec.finish_eof()?;
-    Ok(parts)
-}
-
-#[cfg(feature = "alloc")]
-impl<P: MultipartPolicy> MultipartDecoder<P> {
-    /// Collects all parts from `input` into [`CollectedPart`] entries, enforcing `max_total_bytes`
-    /// on cumulative collected payload bytes in addition to all decoder limits.
-    #[inline]
-    pub fn collect_bounded(&mut self, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartError> {
-        collect_multipart_bounded(self, input, max_total_bytes)
-    }
-}
-
-#[cfg(feature = "std")]
-impl<P: MultipartPolicy> MultipartDecoder<P> {
-    /// Wraps this decoder and `reader` into a [`MultipartReader`].
-    #[inline]
-    pub fn into_reader<R, const BUF: usize>(self, reader: R) -> MultipartReader<R, Self, BUF> {
-        MultipartReader::new(reader, self)
-    }
-}
-
-/// Error returned by [`MultipartReader`] and [`MultipartField`].
-#[cfg(feature = "std")]
-#[non_exhaustive]
-#[derive(Debug)]
-pub enum MultipartReadError {
-    /// Underlying I/O error from the reader.
-    Io(std::io::Error),
-    /// Multipart framing, limit, or security policy error from the decoder.
-    Multipart(MultipartError),
-}
-
-#[cfg(feature = "std")]
-impl core::fmt::Display for MultipartReadError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Io(e) => core::fmt::Display::fmt(e, f),
-            Self::Multipart(e) => core::fmt::Display::fmt(e, f),
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-impl core::error::Error for MultipartReadError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            Self::Multipart(e) => Some(e),
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-impl From<std::io::Error> for MultipartReadError {
-    #[inline(always)]
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-#[cfg(feature = "std")]
-impl From<MultipartError> for MultipartReadError {
-    #[inline(always)]
-    fn from(e: MultipartError) -> Self {
-        Self::Multipart(e)
-    }
-}
-
-/// Ergonomic streaming multipart field reader over any [`std::io::Read`] and [`MultipartStreamDecoder`].
-///
-/// Yields one [`MultipartField`] per part via [`Self::next_field`]. If a field is dropped before
-/// its body is completely consumed, the next [`Self::next_field`] call automatically drains the
-/// remainder of the previous part while still enforcing all decoder size and framing limits.
-#[cfg(feature = "std")]
-#[derive(Debug)]
-pub struct MultipartReader<R, D = MultipartDecoder, const BUF: usize = 4096> {
-    reader: R,
-    decoder: D,
-    buf: crate::io::SpillBuf<BUF>,
-    eof: bool,
-    in_part: bool,
-    done: bool,
-}
-
-#[cfg(feature = "std")]
-impl<R, P: MultipartPolicy, const BUF: usize> MultipartReader<R, MultipartDecoder<P>, BUF> {
-    /// Creates a new streaming multipart reader for `boundary` and `config`.
-    #[inline]
-    pub fn from_boundary(reader: R, boundary: &[u8], config: P) -> Result<Self, MultipartError> {
-        Ok(Self::new(reader, MultipartDecoder::new(boundary, config)?))
-    }
-
-    /// Creates a new streaming multipart reader from a `Content-Type: multipart/...` header value.
-    #[inline]
-    pub fn from_content_type(reader: R, content_type: &[u8], config: P) -> Result<Self, MultipartError> {
-        Ok(Self::new(reader, MultipartDecoder::from_content_type(content_type, config)?))
-    }
-}
-
-#[cfg(feature = "std")]
-impl<R, D, const BUF: usize> MultipartReader<R, D, BUF> {
-    /// Wraps `reader` and `decoder` into a streaming multipart field reader.
-    #[inline]
-    pub fn new(reader: R, decoder: D) -> Self {
-        Self { reader, decoder, buf: crate::io::SpillBuf::new(), eof: false, in_part: false, done: false }
-    }
-
-    /// Returns a shared reference to the underlying multipart decoder.
-    #[inline(always)]
-    pub const fn decoder(&self) -> &D {
-        &self.decoder
-    }
-
-    /// Returns a mutable reference to the underlying multipart decoder.
-    #[inline(always)]
-    pub const fn decoder_mut(&mut self) -> &mut D {
-        &mut self.decoder
-    }
-
-    /// Returns `true` once the closing `--boundary--` delimiter has been reached cleanly.
-    #[inline(always)]
-    pub const fn is_done(&self) -> bool {
-        self.done
-    }
-
-    /// Returns any unconsumed bytes remaining in the internal read buffer.
-    #[inline(always)]
-    pub fn remaining_buffered(&self) -> &[u8] {
-        self.buf.buffered()
-    }
-
-    /// Consumes this reader and returns the underlying `R`.
-    #[inline]
-    pub fn into_inner(self) -> R {
-        self.reader
-    }
-}
-
-#[cfg(feature = "std")]
-impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartReader<R, D, BUF> {
-    fn refill(&mut self) -> Result<bool, MultipartReadError> {
-        if self.eof {
-            return Ok(false);
-        }
-        let cap = self.decoder.max_buffered_bytes();
-        match self.buf.refill(&mut self.reader, cap)? {
-            crate::io::Refill::Read => Ok(true),
-            crate::io::Refill::Eof => {
-                self.eof = true;
-                Ok(false)
-            }
-            crate::io::Refill::Exhausted => Err(MultipartError::MalformedDelimiter.into()),
-        }
-    }
-
-    fn drain_current_part(&mut self) -> Result<(), MultipartReadError> {
-        self.buf.maybe_clear_scratch();
-        while self.in_part {
-            match self.decoder.step(self.buf.buffered())? {
-                MultipartStep::Body { consumed, .. } => {
-                    self.buf.advance(consumed, true);
-                }
-                MultipartStep::PartEnd { consumed } => {
-                    self.buf.advance(consumed, true);
-                    self.in_part = false;
-                }
-                MultipartStep::Incomplete { consumed } => {
-                    self.buf.advance(consumed, true);
-                    if (consumed == 0 || self.buf.buffered().is_empty()) && !self.refill()? {
-                        self.decoder.finish_eof()?;
-                        self.in_part = false;
-                        self.done = true;
-                    }
-                }
-                _ => return Err(MultipartError::MalformedDelimiter.into()),
-            }
-        }
-        Ok(())
-    }
-
-    /// Advances to the next part in the multipart stream, returning `Ok(None)` at the closing boundary.
-    ///
-    /// Automatically drains any unread body bytes from the previous part before reading the next.
-    /// Stops immediately at the closing `--boundary--` delimiter without draining trailing epilogue
-    /// bytes, preserving any trailing or pipelined bytes in [`Self::remaining_buffered`].
-    pub fn next_field(&mut self) -> Result<Option<MultipartField<'_, R, D, BUF>>, MultipartReadError> {
-        if self.in_part {
-            self.drain_current_part()?;
-        }
-        self.buf.maybe_clear_scratch();
-        if self.done {
-            return Ok(None);
-        }
-        let mut name: Option<alloc::vec::Vec<u8>> = None;
-        let mut filename: Option<alloc::vec::Vec<u8>> = None;
-        let mut content_type: Option<alloc::vec::Vec<u8>> = None;
-        let mut headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
+    #[cfg(feature = "alloc")] #[doc = "Owned multipart part collected by [`collect_multipart_bounded`] or [`MultipartReader::collect_all`]."]
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct CollectedPart { #[doc = "Parsed `Content-Disposition` `name` parameter (unescaped if quoted), if present."] pub name: Option<alloc::vec::Vec<u8>>, #[doc = "Resolved `Content-Disposition` filename (`filename*` UTF-8 preferred over unescaped `filename`), if present."] pub filename: Option<alloc::vec::Vec<u8>>, #[doc = "Part `Content-Type` header value, if present."] pub content_type: Option<alloc::vec::Vec<u8>>, #[doc = "All validated part headers `(name, value)` in wire order."] pub headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>, #[doc = "Part payload bytes."] pub body: alloc::vec::Vec<u8> }
+    #[cfg(feature = "alloc")] macro_rules! impl_part_utf8_accessors { () => {
+        #[doc = "Returns the parsed `Content-Disposition` `name` parameter as UTF-8, if present and valid UTF-8."] #[inline] pub fn name_str(&self) -> Option<&str> { self.name.as_deref().and_then(|b| core::str::from_utf8(b).ok()) }
+        #[doc = "Returns the resolved `Content-Disposition` filename as UTF-8, if present and valid UTF-8."] #[inline] pub fn filename_str(&self) -> Option<&str> { self.filename.as_deref().and_then(|b| core::str::from_utf8(b).ok()) }
+        #[doc = "Returns the part `Content-Type` header value as UTF-8, if present and valid UTF-8."] #[inline] pub fn content_type_str(&self) -> Option<&str> { self.content_type.as_deref().and_then(|b| core::str::from_utf8(b).ok()) }
+    }; }
+    #[cfg(feature = "alloc")] impl CollectedPart { impl_part_utf8_accessors!(); #[doc = "Returns the part payload bytes as a UTF-8 string slice."] #[inline] pub fn body_str(&self) -> Result<&str, core::str::Utf8Error> { core::str::from_utf8(&self.body) } }
+    #[cfg(feature = "alloc")] #[doc = "Collects all parts from `input` using any [`MultipartStreamDecoder`], enforcing `max_total_bytes` on cumulative collected payload bytes in addition to all decoder limits."]
+    pub fn collect_multipart_bounded<D: MultipartStreamDecoder>(dec: &mut D, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, ME> {
+        let (mut parts, mut cur, mut pos, mut total) = (alloc::vec::Vec::new(), None::<CollectedPart>, 0usize, 0usize);
         loop {
-            match self.decoder.step(self.buf.buffered())? {
-                MultipartStep::PartStart { consumed } => {
-                    self.buf.advance(consumed, true);
-                }
-                MultipartStep::Header { name: hn, value: hv, consumed } => {
-                    let cached = self.decoder.last_parsed_cd(hv);
-                    capture_part_header(&mut name, &mut filename, &mut content_type, &mut headers, hn, hv, cached)?;
-                    self.buf.advance(consumed, true);
-                }
-                MultipartStep::HeadersEnd { consumed } => {
-                    self.buf.advance(consumed, true);
-                    self.in_part = true;
-                    return Ok(Some(MultipartField { reader: self, name, filename, content_type, headers, pending_start: 0, pending_end: 0, finished: false }));
-                }
-                MultipartStep::Done { consumed } => {
-                    self.buf.advance(consumed, true);
-                    self.done = true;
-                    return Ok(None);
-                }
-                MultipartStep::Incomplete { consumed } => {
-                    self.buf.advance(consumed, true);
-                    if (consumed == 0 || self.buf.buffered().is_empty()) && !self.refill()? {
-                        self.decoder.finish_eof()?;
-                        self.done = true;
-                        return Ok(None);
-                    }
-                }
-                _ => return Err(MultipartError::MalformedDelimiter.into()),
+            match dec.step(&input[pos..])? {
+                MS::PartStart { consumed } => { pos += consumed; cur = Some(CollectedPart::default()); }
+                MS::Header { name, value, consumed } => { if let Some(part) = cur.as_mut() { let cached = dec.last_parsed_cd(value); capture_part_header(&mut part.name, &mut part.filename, &mut part.content_type, &mut part.headers, name, value, cached)?; } pos += consumed; }
+                MS::HeadersEnd { consumed } => { pos += consumed; }
+                MS::Body { data, consumed } => { let next = total.saturating_add(data.len()); bail_if!(next > max_total_bytes, ME::TotalBodyTooLarge); total = next; if let Some(part) = cur.as_mut() { part.body.extend_from_slice(data); } pos += consumed; }
+                MS::PartEnd { consumed } => { pos += consumed; if let Some(part) = cur.take() { parts.push(part); } }
+                MS::Done { consumed } => { pos += consumed; if consumed == 0 || pos >= input.len() { break; } }
+                MS::Incomplete { consumed } => { pos += consumed; if consumed == 0 { break; } }
             }
         }
+        dec.finish_eof()?; Ok(parts)
     }
-
-    /// Collects all remaining parts from the stream into [`CollectedPart`] entries while enforcing
-    /// `max_total_bytes` on cumulative collected payload bytes and draining trailing epilogue bytes
-    /// through the decoder (enforcing `max_epilogue_bytes` like [`collect_multipart_bounded`]).
-    pub fn collect_all(&mut self, max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartReadError> {
-        let mut parts = alloc::vec::Vec::new();
-        let mut total = 0usize;
-        while let Some(mut field) = self.next_field()? {
-            let mut body = alloc::vec::Vec::new();
-            while let Some(chunk) = field.next_chunk()? {
-                let next = total.saturating_add(chunk.len());
-                if next > max_total_bytes {
-                    return Err(MultipartError::TotalBodyTooLarge.into());
-                }
-                total = next;
-                body.extend_from_slice(chunk);
-            }
-            parts.push(CollectedPart { name: field.name.take(), filename: field.filename.take(), content_type: field.content_type.take(), headers: core::mem::take(&mut field.headers), body });
+    #[cfg(feature = "alloc")] impl<P: MultipartPolicy> MultipartDecoder<P> { #[doc = "Collects all parts from `input` into [`CollectedPart`] entries, enforcing `max_total_bytes` on cumulative collected payload bytes in addition to all decoder limits."] #[inline] pub fn collect_bounded(&mut self, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, ME> { collect_multipart_bounded(self, input, max_total_bytes) } }
+    #[cfg(feature = "std")] impl<P: MultipartPolicy> MultipartDecoder<P> { #[doc = "Wraps this decoder and `reader` into a [`MultipartReader`]."] #[inline] pub fn into_reader<R, const BUF: usize>(self, reader: R) -> MultipartReader<R, Self, BUF> { MultipartReader::new(reader, self) } }
+    #[cfg(feature = "std")] #[doc = "Error returned by [`MultipartReader`] and [`MultipartField`]."]
+    #[non_exhaustive] #[derive(Debug)] pub enum MultipartReadError { #[doc = "Underlying I/O error from the reader."] Io(std::io::Error), #[doc = "Multipart framing, limit, or security policy error from the decoder."] Multipart(ME) }
+    #[cfg(feature = "std")] impl core::fmt::Display for MultipartReadError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::Io(e) => core::fmt::Display::fmt(e, f), Self::Multipart(e) => core::fmt::Display::fmt(e, f) } } }
+    #[cfg(feature = "std")] impl core::error::Error for MultipartReadError { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::Io(e) => Some(e), Self::Multipart(e) => Some(e) } } }
+    #[cfg(feature = "std")] impl From<std::io::Error> for MultipartReadError { #[inline(always)] fn from(e: std::io::Error) -> Self { Self::Io(e) } }
+    #[cfg(feature = "std")] impl From<ME> for MultipartReadError { #[inline(always)] fn from(e: ME) -> Self { Self::Multipart(e) } }
+    #[cfg(feature = "std")] #[doc = "Ergonomic streaming multipart field reader over any [`std::io::Read`] and [`MultipartStreamDecoder`].\n\nYields one [`MultipartField`] per part via [`Self::next_field`]. If a field is dropped before its body is completely consumed, the next [`Self::next_field`] call automatically drains the remainder of the previous part while still enforcing all decoder size and framing limits."]
+    #[derive(Debug)] pub struct MultipartReader<R, D = MultipartDecoder, const BUF: usize = 4096> { reader: R, decoder: D, buf: crate::io::SpillBuf<BUF>, eof: bool, in_part: bool, done: bool }
+    #[cfg(feature = "std")] impl<R, P: MultipartPolicy, const BUF: usize> MultipartReader<R, MultipartDecoder<P>, BUF> {
+        #[doc = "Creates a new streaming multipart reader for `boundary` and `config`."] #[inline] pub fn from_boundary(reader: R, boundary: &[u8], config: P) -> Result<Self, ME> { Ok(Self::new(reader, MultipartDecoder::new(boundary, config)?)) }
+        #[doc = "Creates a new streaming multipart reader from a `Content-Type: multipart/...` header value."] #[inline] pub fn from_content_type(reader: R, content_type: &[u8], config: P) -> Result<Self, ME> { Ok(Self::new(reader, MultipartDecoder::from_content_type(content_type, config)?)) }
+    }
+    #[cfg(feature = "std")] impl<R, D, const BUF: usize> MultipartReader<R, D, BUF> {
+        #[doc = "Wraps `reader` and `decoder` into a streaming multipart field reader."] #[inline] pub fn new(reader: R, decoder: D) -> Self { Self { reader, decoder, buf: crate::io::SpillBuf::new(), eof: false, in_part: false, done: false } }
+        #[doc = "Returns a shared reference to the underlying multipart decoder."] #[inline(always)] pub const fn decoder(&self) -> &D { &self.decoder } #[doc = "Returns a mutable reference to the underlying multipart decoder."] #[inline(always)] pub const fn decoder_mut(&mut self) -> &mut D { &mut self.decoder }
+        #[doc = "Returns `true` once the closing `--boundary--` delimiter has been reached cleanly."] #[inline(always)] pub const fn is_done(&self) -> bool { self.done } #[doc = "Returns any unconsumed bytes remaining in the internal read buffer."] #[inline(always)] pub fn remaining_buffered(&self) -> &[u8] { self.buf.buffered() }
+        #[doc = "Consumes this reader and returns the underlying `R`."] #[inline] pub fn into_inner(self) -> R { self.reader }
+    }
+    #[cfg(feature = "std")] impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartReader<R, D, BUF> {
+        fn refill(&mut self) -> Result<bool, MultipartReadError> {
+            if self.eof { return Ok(false); }
+            match self.buf.refill(&mut self.reader, self.decoder.max_buffered_bytes())? { crate::io::Refill::Read => Ok(true), crate::io::Refill::Eof => { self.eof = true; Ok(false) } crate::io::Refill::Exhausted => Err(ME::MalformedDelimiter.into()) }
         }
-        loop {
+        fn handle_incomplete(&mut self, consumed: usize) -> Result<bool, MultipartReadError> {
+            self.buf.advance(consumed, true);
+            if (consumed == 0 || self.buf.buffered().is_empty()) && !self.refill()? { self.decoder.finish_eof()?; self.in_part = false; self.done = true; return Ok(true); }
+            Ok(false)
+        }
+        fn drain_current_part(&mut self) -> Result<(), MultipartReadError> {
             self.buf.maybe_clear_scratch();
-            if self.buf.buffered().is_empty() && !self.refill()? {
-                self.decoder.finish_eof()?;
-                break;
+            while self.in_part {
+                match self.decoder.step(self.buf.buffered())? {
+                    MS::Body { consumed, .. } => self.buf.advance(consumed, true),
+                    MS::PartEnd { consumed } => { self.buf.advance(consumed, true); self.in_part = false; }
+                    MS::Incomplete { consumed } => { self.handle_incomplete(consumed)?; }
+                    _ => return Err(ME::MalformedDelimiter.into()),
+                }
             }
-            match self.decoder.step(self.buf.buffered())? {
-                MultipartStep::Done { consumed } => {
-                    self.buf.advance(consumed, true);
-                    if consumed == 0 && !self.refill()? {
-                        self.decoder.finish_eof()?;
-                        break;
-                    }
-                }
-                MultipartStep::Incomplete { consumed } => {
-                    self.buf.advance(consumed, true);
-                    if (consumed == 0 || self.buf.buffered().is_empty()) && !self.refill()? {
-                        self.decoder.finish_eof()?;
-                        break;
-                    }
-                }
-                _ => return Err(MultipartError::MalformedDelimiter.into()),
-            }
+            Ok(())
         }
-        Ok(parts)
-    }
-}
-
-/// Streaming handle to one multipart part yielded by [`MultipartReader::next_field`].
-///
-/// Implements [`std::io::Read`] and provides zero-copy chunk iteration via [`Self::next_chunk`]
-/// as well as bounded collection helpers ([`Self::bytes_bounded`], [`Self::bytes`], [`Self::text`]).
-#[cfg(feature = "std")]
-#[derive(Debug)]
-pub struct MultipartField<'a, R, D = MultipartDecoder, const BUF: usize = 4096> {
-    reader: &'a mut MultipartReader<R, D, BUF>,
-    name: Option<alloc::vec::Vec<u8>>,
-    filename: Option<alloc::vec::Vec<u8>>,
-    content_type: Option<alloc::vec::Vec<u8>>,
-    headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>,
-    pending_start: usize,
-    pending_end: usize,
-    finished: bool,
-}
-
-#[cfg(feature = "std")]
-impl<R, D, const BUF: usize> MultipartField<'_, R, D, BUF> {
-    impl_part_utf8_accessors!();
-
-    /// Returns the parsed `Content-Disposition` `name` parameter bytes, if present.
-    #[inline]
-    pub fn name(&self) -> Option<&[u8]> {
-        self.name.as_deref()
-    }
-
-    /// Returns the resolved `Content-Disposition` filename bytes, if present.
-    #[inline]
-    pub fn filename(&self) -> Option<&[u8]> {
-        self.filename.as_deref()
-    }
-
-    /// Returns the part `Content-Type` header value bytes, if present.
-    #[inline]
-    pub fn content_type(&self) -> Option<&[u8]> {
-        self.content_type.as_deref()
-    }
-
-    /// Returns all validated part headers `(name, value)` in wire order.
-    #[inline]
-    pub fn headers(&self) -> &[(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)] {
-        &self.headers
-    }
-
-    /// Returns `true` once this part's body has been completely consumed.
-    #[inline(always)]
-    pub const fn is_finished(&self) -> bool {
-        self.finished
-    }
-}
-
-#[cfg(feature = "std")]
-impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartField<'_, R, D, BUF> {
-    fn pull_chunk_range(&mut self) -> Result<Option<(usize, usize)>, MultipartReadError> {
-        if self.pending_start < self.pending_end {
-            let range = (self.pending_start, self.pending_end);
-            self.pending_start = self.pending_end;
-            return Ok(Some(range));
-        }
-        self.reader.buf.maybe_clear_scratch();
-        if self.finished {
-            return Ok(None);
-        }
-        loop {
-            let (base_ptr, slice) = self.reader.buf.base_and_slice();
-            match self.reader.decoder.step(slice)? {
-                MultipartStep::Body { data, consumed } => {
-                    let start = data.as_ptr() as usize - base_ptr;
-                    let end = start + data.len();
-                    self.reader.buf.advance(consumed, false);
-                    return Ok(Some((start, end)));
-                }
-                MultipartStep::PartEnd { consumed } => {
-                    self.reader.buf.advance(consumed, true);
-                    self.reader.in_part = false;
-                    self.finished = true;
-                    return Ok(None);
-                }
-                MultipartStep::Incomplete { consumed } => {
-                    self.reader.buf.advance(consumed, true);
-                    if (consumed == 0 || self.reader.buf.buffered().is_empty()) && !self.reader.refill()? {
-                        self.reader.decoder.finish_eof()?;
-                        self.reader.in_part = false;
-                        self.reader.done = true;
-                        self.finished = true;
-                        return Ok(None);
-                    }
-                }
-                _ => return Err(MultipartError::MalformedDelimiter.into()),
-            }
-        }
-    }
-
-    /// Returns the next zero-copy chunk of this part's payload, or `Ok(None)` at end of part.
-    pub fn next_chunk(&mut self) -> Result<Option<&[u8]>, MultipartReadError> {
-        Ok(self.pull_chunk_range()?.map(|(s, e)| self.reader.buf.slice_range(s, e)))
-    }
-
-    /// Collects the remaining bytes of this part's payload up to `max_bytes`.
-    pub fn bytes_bounded(&mut self, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, MultipartReadError> {
-        let mut out = alloc::vec::Vec::new();
-        while let Some(chunk) = self.next_chunk()? {
-            if out.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(MultipartError::PartBodyTooLarge.into());
-            }
-            out.extend_from_slice(chunk);
-        }
-        Ok(out)
-    }
-
-    /// Collects the remaining bytes of this part's payload (subject to decoder part/total limits).
-    #[inline]
-    pub fn bytes(&mut self) -> Result<alloc::vec::Vec<u8>, MultipartReadError> {
-        self.bytes_bounded(usize::MAX)
-    }
-
-    /// Collects the remaining bytes of this part's payload and validates UTF-8.
-    pub fn text(&mut self) -> Result<alloc::string::String, MultipartReadError> {
-        let bytes = self.bytes()?;
-        alloc::string::String::from_utf8(bytes).map_err(|e| MultipartReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
-    }
-}
-
-#[cfg(feature = "std")]
-impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> std::io::Read for MultipartField<'_, R, D, BUF> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        if self.pending_start == self.pending_end {
-            match self.pull_chunk_range() {
-                Ok(Some((s, e))) => {
-                    self.pending_start = s;
-                    self.pending_end = e;
-                }
-                Ok(None) => return Ok(0),
-                Err(MultipartReadError::Io(e)) => return Err(e),
-                Err(MultipartReadError::Multipart(e)) => {
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        #[doc = "Advances to the next part in the multipart stream, returning `Ok(None)` at the closing boundary.\n\nAutomatically drains any unread body bytes from the previous part before reading the next. Stops immediately at the closing `--boundary--` delimiter without draining trailing epilogue bytes, preserving any trailing or pipelined bytes in [`Self::remaining_buffered`]."]
+        pub fn next_field(&mut self) -> Result<Option<MultipartField<'_, R, D, BUF>>, MultipartReadError> {
+            if self.in_part { self.drain_current_part()?; }
+            self.buf.maybe_clear_scratch();
+            if self.done { return Ok(None); }
+            let (mut name, mut filename, mut content_type, mut headers) = (None, None, None, alloc::vec::Vec::new());
+            loop {
+                match self.decoder.step(self.buf.buffered())? {
+                    MS::PartStart { consumed } => self.buf.advance(consumed, true),
+                    MS::Header { name: hn, value: hv, consumed } => { let cached = self.decoder.last_parsed_cd(hv); capture_part_header(&mut name, &mut filename, &mut content_type, &mut headers, hn, hv, cached)?; self.buf.advance(consumed, true); }
+                    MS::HeadersEnd { consumed } => { self.buf.advance(consumed, true); self.in_part = true; return Ok(Some(MultipartField { reader: self, name, filename, content_type, headers, pending_start: 0, pending_end: 0, finished: false })); }
+                    MS::Done { consumed } => { self.buf.advance(consumed, true); self.done = true; return Ok(None); }
+                    MS::Incomplete { consumed } => if self.handle_incomplete(consumed)? { return Ok(None); },
+                    _ => return Err(ME::MalformedDelimiter.into()),
                 }
             }
         }
-        let avail = self.pending_end - self.pending_start;
-        let n = avail.min(out.len());
-        out[..n].copy_from_slice(self.reader.buf.slice_range(self.pending_start, self.pending_start + n));
-        self.pending_start += n;
-        if self.pending_start == self.pending_end {
+        #[doc = "Collects all remaining parts from the stream into [`CollectedPart`] entries while enforcing `max_total_bytes` on cumulative collected payload bytes and draining trailing epilogue bytes through the decoder (enforcing `max_epilogue_bytes` like [`collect_multipart_bounded`])."]
+        pub fn collect_all(&mut self, max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartReadError> {
+            let (mut parts, mut total) = (alloc::vec::Vec::new(), 0usize);
+            while let Some(mut field) = self.next_field()? {
+                let mut body = alloc::vec::Vec::new();
+                while let Some(chunk) = field.next_chunk()? { let next = total.saturating_add(chunk.len()); if next > max_total_bytes { return Err(ME::TotalBodyTooLarge.into()); } total = next; body.extend_from_slice(chunk); }
+                parts.push(CollectedPart { name: field.name.take(), filename: field.filename.take(), content_type: field.content_type.take(), headers: core::mem::take(&mut field.headers), body });
+            }
+            loop {
+                self.buf.maybe_clear_scratch();
+                if self.buf.buffered().is_empty() && !self.refill()? { self.decoder.finish_eof()?; break; }
+                match self.decoder.step(self.buf.buffered())? {
+                    MS::Done { consumed } => { self.buf.advance(consumed, true); if consumed == 0 && !self.refill()? { self.decoder.finish_eof()?; break; } }
+                    MS::Incomplete { consumed } => if self.handle_incomplete(consumed)? { break; },
+                    _ => return Err(ME::MalformedDelimiter.into()),
+                }
+            }
+            Ok(parts)
+        }
+    }
+    #[cfg(feature = "std")] #[doc = "Streaming handle to one multipart part yielded by [`MultipartReader::next_field`].\n\nImplements [`std::io::Read`] and provides zero-copy chunk iteration via [`Self::next_chunk`] as well as bounded collection helpers ([`Self::bytes_bounded`], [`Self::bytes`], [`Self::text`])."]
+    #[derive(Debug)] pub struct MultipartField<'a, R, D = MultipartDecoder, const BUF: usize = 4096> { reader: &'a mut MultipartReader<R, D, BUF>, name: Option<alloc::vec::Vec<u8>>, filename: Option<alloc::vec::Vec<u8>>, content_type: Option<alloc::vec::Vec<u8>>, headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>, pending_start: usize, pending_end: usize, finished: bool }
+    #[cfg(feature = "std")] impl<R, D, const BUF: usize> MultipartField<'_, R, D, BUF> {
+        impl_part_utf8_accessors!();
+        #[doc = "Returns the parsed `Content-Disposition` `name` parameter bytes, if present."] #[inline] pub fn name(&self) -> Option<&[u8]> { self.name.as_deref() }
+        #[doc = "Returns the resolved `Content-Disposition` filename bytes, if present."] #[inline] pub fn filename(&self) -> Option<&[u8]> { self.filename.as_deref() }
+        #[doc = "Returns the part `Content-Type` header value bytes, if present."] #[inline] pub fn content_type(&self) -> Option<&[u8]> { self.content_type.as_deref() }
+        #[doc = "Returns all validated part headers `(name, value)` in wire order."] #[inline] pub fn headers(&self) -> &[(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)] { &self.headers }
+        #[doc = "Returns `true` once this part's body has been completely consumed."] #[inline(always)] pub const fn is_finished(&self) -> bool { self.finished }
+    }
+    #[cfg(feature = "std")] impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartField<'_, R, D, BUF> {
+        fn pull_chunk_range(&mut self) -> Result<Option<(usize, usize)>, MultipartReadError> {
+            if self.pending_start < self.pending_end { let range = (self.pending_start, self.pending_end); self.pending_start = self.pending_end; return Ok(Some(range)); }
             self.reader.buf.maybe_clear_scratch();
+            if self.finished { return Ok(None); }
+            loop {
+                let (base_ptr, slice) = self.reader.buf.base_and_slice();
+                match self.reader.decoder.step(slice)? {
+                    MS::Body { data, consumed } => { let (start, len) = (data.as_ptr() as usize - base_ptr, data.len()); self.reader.buf.advance(consumed, false); return Ok(Some((start, start + len))); }
+                    MS::PartEnd { consumed } => { self.reader.buf.advance(consumed, true); self.reader.in_part = false; self.finished = true; return Ok(None); }
+                    MS::Incomplete { consumed } => if self.reader.handle_incomplete(consumed)? { self.finished = true; return Ok(None); },
+                    _ => return Err(ME::MalformedDelimiter.into()),
+                }
+            }
         }
-        Ok(n)
+        #[doc = "Returns the next zero-copy chunk of this part's payload, or `Ok(None)` at end of part."] pub fn next_chunk(&mut self) -> Result<Option<&[u8]>, MultipartReadError> { Ok(self.pull_chunk_range()?.map(|(s, e)| self.reader.buf.slice_range(s, e))) }
+        #[doc = "Collects the remaining bytes of this part's payload up to `max_bytes`."] pub fn bytes_bounded(&mut self, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, MultipartReadError> { let mut out = alloc::vec::Vec::new(); while let Some(chunk) = self.next_chunk()? { if out.len().saturating_add(chunk.len()) > max_bytes { return Err(ME::PartBodyTooLarge.into()); } out.extend_from_slice(chunk); } Ok(out) }
+        #[doc = "Collects the remaining bytes of this part's payload (subject to decoder part/total limits)."] #[inline] pub fn bytes(&mut self) -> Result<alloc::vec::Vec<u8>, MultipartReadError> { self.bytes_bounded(usize::MAX) }
+        #[doc = "Collects the remaining bytes of this part's payload and validates UTF-8."] pub fn text(&mut self) -> Result<alloc::string::String, MultipartReadError> { alloc::string::String::from_utf8(self.bytes()?).map_err(|e| MultipartReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))) }
+    }
+    #[cfg(feature = "std")] impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> std::io::Read for MultipartField<'_, R, D, BUF> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if out.is_empty() { return Ok(0); }
+            if self.pending_start == self.pending_end {
+                match self.pull_chunk_range() { Ok(Some((s, e))) => (self.pending_start, self.pending_end) = (s, e), Ok(None) => return Ok(0), Err(MultipartReadError::Io(e)) => return Err(e), Err(MultipartReadError::Multipart(e)) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)) }
+            }
+            let n = (self.pending_end - self.pending_start).min(out.len());
+            out[..n].copy_from_slice(self.reader.buf.slice_range(self.pending_start, self.pending_start + n));
+            self.pending_start += n;
+            if self.pending_start == self.pending_end { self.reader.buf.maybe_clear_scratch(); }
+            Ok(n)
+        }
     }
 }
