@@ -48,7 +48,7 @@ compact_items! {
         #[cold] #[inline(never)] fn fail(&mut self, err: SE) -> SE { (self.state, self.latched_err, self.line_scanned) = (SseState::Errored, err._to_u8(), 0); err }
         #[cold] #[inline(never)] fn latched(&self) -> SE { SE::_from_u8(self.latched_err).unwrap_or(SE::InvalidField) }
         #[inline(always)] fn charge_stream(&mut self, n: usize) -> Result<(), SE> { let next = self.total_bytes.saturating_add(n as u64); if next > self.config.max_stream_bytes { return Err(self.fail(SE::StreamTooLarge)); } self.total_bytes = next; Ok(()) }
-        #[doc = "Advances SSE decoding on `buf`, yielding the next [`SseStep`] and exact wire bytes consumed."] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<SS<'a>, SE> {
+        #[doc = "Advances SSE decoding on `buf`, yielding the next [`SseStep`] and exact wire bytes consumed."] #[inline] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<SS<'a>, SE> {
             if matches!(self.state, SseState::Errored) { return Err(self.latched()); } let mut pos = 0usize;
             if matches!(self.state, SseState::Start) { if buf.is_empty() { return Ok(SS::Incomplete { consumed: 0 }); } else if buf[0] == 0xEF { if buf.len() < 3 { return Ok(if buf.len() == 2 && buf[1] != 0xBB { self.state = SseState::Line; self.step_lines(buf, 0)? } else { SS::Incomplete { consumed: 0 } }); } else if buf[1] == 0xBB && buf[2] == 0xBF { self.charge_stream(3)?; pos = 3; } } self.state = SseState::Line; } self.step_lines(buf, pos) }
         #[inline] fn step_lines<'a>(&mut self, buf: &'a [u8], mut pos: usize) -> Result<SS<'a>, SE> { loop {
@@ -72,8 +72,25 @@ compact_items! {
             if line[0] == b':' { let c = &line[1..]; let nc = self.comment_bytes.saturating_add(c.len()); if nc > self.config.max_comment_bytes { return Err(self.fail(SE::CommentTooLarge)); } self.comment_bytes = nc; return Ok(SS::Comment { comment: c, consumed: pos }); }
             if self.event_fields >= self.config.max_fields_per_event { return Err(self.fail(SE::TooManyFields)); }
             let nev = self.event_bytes.saturating_add(line.len()); if nev > self.config.max_event_bytes { return Err(self.fail(SE::EventTooLarge)); } (self.event_fields, self.event_bytes) = (self.event_fields + 1, nev);
-            if line.first_chunk::<5>() == Some(b"data:") { let v = &line[5..]; return Ok(SS::Data { data: v.strip_prefix(b" ").unwrap_or(v), consumed: pos }); } let (field, val) = match line[..line.len().min(6)].iter().position(|&b| b == b':') { Some(c) => (&line[..c], line[c + 1..].strip_prefix(b" ").unwrap_or(&line[c + 1..])), None => (line, b"".as_slice()) };
-            match field { b"data" => return Ok(SS::Data { data: val, consumed: pos }), b"event" => return Ok(SS::EventType { event: val, consumed: pos }), b"id" => return if find_byte_simd(val, 0).is_some() { Err(self.fail(SE::InvalidField)) } else { Ok(SS::Id { id: val, consumed: pos }) }, b"retry" => if let Some(millis) = parse_content_length(val) { return Ok(SS::Retry { millis, consumed: pos }); } _ => {} } } }
+            match line[0] {
+                b'd' => if line.starts_with(b"data") {
+                    if line.len() == 4 { return Ok(SS::Data { data: b"", consumed: pos }); }
+                    if line[4] == b':' { let v = &line[5..]; return Ok(SS::Data { data: v.strip_prefix(b" ").unwrap_or(v), consumed: pos }); }
+                }
+                b'e' => if line.starts_with(b"event") {
+                    if line.len() == 5 { return Ok(SS::EventType { event: b"", consumed: pos }); }
+                    if line[5] == b':' { let v = &line[6..]; return Ok(SS::EventType { event: v.strip_prefix(b" ").unwrap_or(v), consumed: pos }); }
+                }
+                b'i' => if line.starts_with(b"id") {
+                    if line.len() == 2 { return Ok(SS::Id { id: b"", consumed: pos }); }
+                    if line[2] == b':' { let v = &line[3..]; let val = v.strip_prefix(b" ").unwrap_or(v); return if find_byte_simd(val, 0).is_some() { Err(self.fail(SE::InvalidField)) } else { Ok(SS::Id { id: val, consumed: pos }) }; }
+                }
+                b'r' if line.starts_with(b"retry:") => {
+                    let v = &line[6..]; let val = v.strip_prefix(b" ").unwrap_or(v);
+                    if let Some(millis) = parse_content_length(val) { return Ok(SS::Retry { millis, consumed: pos }); }
+                }
+                _ => {}
+            } } }
         #[doc = "Checks end-of-stream state on EOF (per WHATWG §9.2, any incomplete trailing line without a newline is discarded)."] #[inline] pub fn finish_eof(&mut self) -> Result<(), SE> { if matches!(self.state, SseState::Errored) { Err(self.latched()) } else { Ok(()) } }
         #[cfg(feature = "alloc")] #[doc = "Wraps this low-level pull decoder in a WHATWG §9.2 [`SseEventDecoder`] that assembles multi-line events and tracks `Last-Event-ID`."] #[inline] pub fn into_event_decoder(self) -> SseEventDecoder { SseEventDecoder::from_decoder(self) } }
     #[doc = "Zero-allocation structured Server-Sent Event builder for [`SseEncoder::encode_event`]."]
@@ -86,7 +103,7 @@ compact_items! {
         #[doc = "Sets the `retry:` reconnection time in milliseconds."] #[inline(always)] pub const fn with_retry(mut self, millis: u64) -> Self { (self.retry = Some(millis), self).1 }
         #[doc = "Attaches a leading comment line."] #[inline(always)] pub const fn with_comment(mut self, comment: &'a [u8]) -> Self { (self.comment = Some(comment), self).1 }
     }
-    #[inline(always)] fn write_prefixed_line<S: ByteSink + ?Sized>(prefix: &[u8], val: &[u8], out: &mut S) -> Result<(), SE> { let total = prefix.len().checked_add(val.len()).and_then(|n| n.checked_add(1)).ok_or(SE::SinkOverflow)?; if let Some(dst) = out.try_claim_slice(total) { dst[..prefix.len()].copy_from_slice(prefix); dst[prefix.len()..total - 1].copy_from_slice(val); dst[total - 1] = b'\n'; return Ok(()); } out.reserve(total); out.try_extend_from_slice(prefix)?; out.try_extend_from_slice(val)?; out.try_push(b'\n')?; Ok(()) }
+    #[inline(always)] fn write_prefixed_line<S: ByteSink + ?Sized>(prefix: &[u8], val: &[u8], out: &mut S) -> Result<(), SE> { let total = prefix.len().checked_add(val.len()).and_then(|n| n.checked_add(1)).ok_or(SE::SinkOverflow)?; if !out.claim_is_zero_fill() && let Some(dst) = out.try_claim_slice(total) { dst[..prefix.len()].copy_from_slice(prefix); dst[prefix.len()..total - 1].copy_from_slice(val); dst[total - 1] = b'\n'; return Ok(()); } out.reserve(total); out.try_extend_from_slice(prefix)?; out.try_extend_from_slice(val)?; out.try_push(b'\n')?; Ok(()) }
     #[doc = "Stack-allocated, injection-safe Server-Sent Events (`text/event-stream`) encoder targeting any [`ByteSink`]."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct SseEncoder { wire_written: u64 }
     impl SseEncoder {
         #[doc = "Creates a new SSE encoder."] #[inline(always)] pub const fn new() -> Self { Self { wire_written: 0 } } #[doc = "Resets the encoder for a new stream."] #[inline(always)] pub fn reset(&mut self) { self.wire_written = 0; } #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.wire_written }
@@ -118,19 +135,54 @@ compact_items! {
         #[inline(always)] fn encode_event_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, cfg: Option<&SseConfig>, mut fields: usize, mut ev_bytes: usize, mut c_bytes: usize, out: &mut S) -> Result<usize, SE> {
             let (base_wire, mut wire) = (self.wire_written, 0usize);
             macro_rules! check_field { ($line_len:expr) => { if CHECK && let Some(c) = cfg { let ll: usize = $line_len; bail_if!(ll > c.max_line_bytes, SE::LineTooLong); bail_if!(fields >= c.max_fields_per_event, SE::TooManyFields); ev_bytes = ev_bytes.saturating_add(ll); bail_if!(ev_bytes > c.max_event_bytes, SE::EventTooLarge); wire = wire.saturating_add(ll + 1); bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge); fields += 1; } }; }
-            let n = write_atomic(out, |out| -> Result<(), SE> {
-                if let Some(text) = ev.comment {
-                    if text.is_empty() {
-                        if CHECK && let Some(c) = cfg { bail_if!(1 > c.max_line_bytes, SE::LineTooLong); wire = wire.saturating_add(2); bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge); }
-                        out.try_extend_from_slice(b":\n")?;
-                    } else {
-                        if CHECK && let Some(c) = cfg { let (ll, cl) = (2usize.saturating_add(text.len()), 1usize.saturating_add(text.len())); c_bytes = c_bytes.saturating_add(cl); bail_if!(ll > c.max_line_bytes, SE::LineTooLong); bail_if!(c_bytes > c.max_comment_bytes, SE::CommentTooLarge); wire = wire.saturating_add(ll + 1); bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge); }
-                        bail_if!(has_cr_lf_or_nul(text), SE::InvalidField); write_prefixed_line(b": ", text, out)?;
-                    }
+            let mut base_len = 0usize;
+            if let Some(text) = ev.comment {
+                if text.is_empty() {
+                    if CHECK && let Some(c) = cfg { bail_if!(1 > c.max_line_bytes, SE::LineTooLong); wire = wire.saturating_add(2); bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge); }
+                    base_len = base_len.checked_add(2).ok_or(SE::SinkOverflow)?;
+                } else {
+                    if CHECK && let Some(c) = cfg { let (ll, cl) = (2usize.saturating_add(text.len()), 1usize.saturating_add(text.len())); c_bytes = c_bytes.saturating_add(cl); bail_if!(ll > c.max_line_bytes, SE::LineTooLong); bail_if!(c_bytes > c.max_comment_bytes, SE::CommentTooLarge); wire = wire.saturating_add(ll + 1); bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge); }
+                    bail_if!(has_cr_lf_or_nul(text), SE::InvalidField);
+                    base_len = base_len.checked_add(3).and_then(|n| n.checked_add(text.len())).ok_or(SE::SinkOverflow)?;
                 }
-                if let Some(t) = ev.event { check_field!(7usize.saturating_add(t.len())); bail_if!(has_cr_lf_or_nul(t), SE::InvalidField); write_prefixed_line(b"event: ", t, out)?; }
-                if let Some(id) = ev.id { check_field!(4usize.saturating_add(id.len())); bail_if!(has_cr_lf_or_nul(id), SE::InvalidField); write_prefixed_line(b"id: ", id, out)?; }
-                if let Some(ms) = ev.retry { let mut tmp = [0u8; 20]; let rn = write_u64_slice(ms, &mut tmp).unwrap_or(0); check_field!(7usize + rn); write_prefixed_line(b"retry: ", &tmp[..rn], out)?; }
+            }
+            if let Some(t) = ev.event { check_field!(7usize.saturating_add(t.len())); bail_if!(has_cr_lf_or_nul(t), SE::InvalidField); base_len = base_len.checked_add(8).and_then(|n| n.checked_add(t.len())).ok_or(SE::SinkOverflow)?; }
+            if let Some(id) = ev.id { check_field!(4usize.saturating_add(id.len())); bail_if!(has_cr_lf_or_nul(id), SE::InvalidField); base_len = base_len.checked_add(5).and_then(|n| n.checked_add(id.len())).ok_or(SE::SinkOverflow)?; }
+            let mut rtmp = [0u8; 20];
+            let rn = if let Some(ms) = ev.retry { let r = write_u64_slice(ms, &mut rtmp).unwrap_or(0); check_field!(7usize + r); base_len = base_len.checked_add(8 + r).ok_or(SE::SinkOverflow)?; r } else { 0 };
+            let first_eol = find_eol_simd(ev.data);
+            if first_eol.is_none() {
+                let dline = if ev.data.is_empty() { 5 } else { 6usize.checked_add(ev.data.len()).ok_or(SE::SinkOverflow)? };
+                if CHECK && let Some(c) = cfg { bail_if!(dline > c.max_line_bytes, SE::LineTooLong); bail_if!(fields >= c.max_fields_per_event, SE::TooManyFields); bail_if!(ev_bytes.saturating_add(dline) > c.max_event_bytes, SE::EventTooLarge); wire = wire.saturating_add(dline + 2); bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge); }
+                let total = base_len.checked_add(dline + 2).ok_or(SE::SinkOverflow)?;
+                if !out.claim_is_zero_fill() && let Some(dst) = out.try_claim_slice(total) {
+                    let mut p = 0usize;
+                    macro_rules! put_line { ($pre:expr, $val:expr) => {{ let pl = $pre.len(); dst[p..p + pl].copy_from_slice($pre); p += pl; dst[p..p + $val.len()].copy_from_slice($val); p += $val.len(); dst[p] = b'\n'; p += 1; }}; }
+                    if let Some(text) = ev.comment { if text.is_empty() { dst[p..p + 2].copy_from_slice(b":\n"); p += 2; } else { put_line!(b": ", text); } }
+                    if let Some(t) = ev.event { put_line!(b"event: ", t); }
+                    if let Some(id) = ev.id { put_line!(b"id: ", id); }
+                    if ev.retry.is_some() { put_line!(b"retry: ", &rtmp[..rn]); }
+                    if ev.data.is_empty() { dst[p..p + 6].copy_from_slice(b"data:\n"); p += 6; } else { put_line!(b"data: ", ev.data); }
+                    dst[p] = b'\n';
+                    return Ok(self.record(total));
+                }
+                let n = write_atomic(out, |out| -> Result<(), SE> {
+                    out.reserve(total);
+                    if let Some(text) = ev.comment { if text.is_empty() { out.try_extend_from_slice(b":\n")?; } else { out.try_extend_from_slice(b": ")?; out.try_extend_from_slice(text)?; out.try_push(b'\n')?; } }
+                    if let Some(t) = ev.event { out.try_extend_from_slice(b"event: ")?; out.try_extend_from_slice(t)?; out.try_push(b'\n')?; }
+                    if let Some(id) = ev.id { out.try_extend_from_slice(b"id: ")?; out.try_extend_from_slice(id)?; out.try_push(b'\n')?; }
+                    if ev.retry.is_some() { out.try_extend_from_slice(b"retry: ")?; out.try_extend_from_slice(&rtmp[..rn])?; out.try_push(b'\n')?; }
+                    if ev.data.is_empty() { out.try_extend_from_slice(b"data:\n\n")?; } else { out.try_extend_from_slice(b"data: ")?; out.try_extend_from_slice(ev.data)?; out.try_extend_from_slice(b"\n\n")?; }
+                    Ok(())
+                })?;
+                return Ok(self.record(n));
+            }
+            let n = write_atomic(out, |out| -> Result<(), SE> {
+                out.reserve(base_len.saturating_add(ev.data.len()).saturating_add(24));
+                if let Some(text) = ev.comment { if text.is_empty() { out.try_extend_from_slice(b":\n")?; } else { out.try_extend_from_slice(b": ")?; out.try_extend_from_slice(text)?; out.try_push(b'\n')?; } }
+                if let Some(t) = ev.event { out.try_extend_from_slice(b"event: ")?; out.try_extend_from_slice(t)?; out.try_push(b'\n')?; }
+                if let Some(id) = ev.id { out.try_extend_from_slice(b"id: ")?; out.try_extend_from_slice(id)?; out.try_push(b'\n')?; }
+                if ev.retry.is_some() { out.try_extend_from_slice(b"retry: ")?; out.try_extend_from_slice(&rtmp[..rn])?; out.try_push(b'\n')?; }
                 Self::write_data_raw::<CHECK, _>(base_wire, ev.data, cfg, &mut fields, &mut ev_bytes, &mut wire, out)?;
                 if CHECK && let Some(c) = cfg { wire = wire.saturating_add(1); bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge); }
                 out.try_push(b'\n')?; Ok(())
@@ -141,8 +193,8 @@ compact_items! {
         #[doc(hidden)] #[inline] pub fn encode_event_checked<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, cfg: &SseConfig, event_fields: usize, event_bytes: usize, comment_bytes: usize, out: &mut S) -> Result<usize, SE> { self.encode_event_inner::<true, _>(ev, Some(cfg), event_fields, event_bytes, comment_bytes, out) }
         #[doc = "Writes a `data:` payload, safely splitting multi-line input on `\\r\\n`, `\\n`, and `\\r` across separate `data:` lines."] pub fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SE> { let (mut f, mut b) = (0, 0); self.data_inner::<false, _>(data, None, &mut f, &mut b, out) }
         #[doc = "Writes an `event: <type>\\n` line, rejecting CR, LF, and NUL injection."] #[inline] pub fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SE> { self.write_single(b"event: ", event_type, out) } #[doc = "Writes an `id: <id>\\n` line, rejecting CR, LF, and NUL injection."] #[inline] pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE> { self.write_single(b"id: ", id, out) }
-        #[doc(hidden)] #[inline] pub fn write_retry_digits<S: ByteSink + ?Sized>(&mut self, digits: &[u8], out: &mut S) -> Result<usize, SE> { self.write_single_unchecked(b"retry: ", digits, out) }
-        #[doc = "Writes a `retry: <millis>\\n` line."] #[inline] pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE> { let mut tmp = [0u8; 20]; let n = write_u64_slice(millis, &mut tmp).unwrap_or(0); self.write_retry_digits(&tmp[..n], out) } #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."] #[inline] pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> { if text.is_empty() { self.keep_alive(out) } else { self.write_single(b": ", text, out) } }
+        #[doc(hidden)] #[inline] pub fn write_retry_digits<S: ByteSink + ?Sized>(&mut self, digits: &[u8], out: &mut S) -> Result<usize, SE> { let mut tmp = [0u8; 28]; let n = digits.len().min(20); tmp[..7].copy_from_slice(b"retry: "); tmp[7..7 + n].copy_from_slice(&digits[..n]); tmp[7 + n] = b'\n'; out.try_extend_from_slice(&tmp[..8 + n])?; Ok(self.record(8 + n)) }
+        #[doc = "Writes a `retry: <millis>\\n` line."] #[inline] pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SE> { let mut tmp = [0u8; 28]; tmp[..7].copy_from_slice(b"retry: "); let n = write_u64_slice(millis, &mut tmp[7..27]).unwrap_or(0); tmp[7 + n] = b'\n'; out.try_extend_from_slice(&tmp[..8 + n])?; Ok(self.record(8 + n)) } #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."] #[inline] pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> { if text.is_empty() { self.keep_alive(out) } else { self.write_single(b": ", text, out) } }
         #[doc = "Writes a keep-alive ping comment (`:\\n`)."] #[inline] pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { out.try_extend_from_slice(b":\n")?; Ok(self.record(2)) } #[doc = "Writes the blank event-dispatch line (`\\n`)."] #[inline] pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> { out.try_push(b'\n')?; Ok(self.record(1)) }
         #[doc = "Atomically encodes a complete structured [`SseEvent`] (optional comment, event, id, retry, multi-line data, and terminating blank line) into `out`."]
         #[inline] pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> { self.encode_event_inner::<false, _>(ev, None, 0, 0, 0, out) } }
@@ -173,7 +225,7 @@ compact_items! {
         #[doc = "Returns the current persistent `Last-Event-ID` bytes."] #[inline(always)] pub fn last_event_id(&self) -> &[u8] { &self.last_event_id } #[doc = "Returns the most recent valid `retry:` reconnection delay in milliseconds, if any."] #[inline(always)] pub const fn retry(&self) -> Option<u64> { self.retry }
         #[doc = "Returns a shared reference to the underlying [`SseDecoder`]."] #[inline(always)] pub const fn decoder(&self) -> &SseDecoder { &self.decoder } #[doc = "Returns a mutable reference to the underlying [`SseDecoder`]."] #[inline(always)] pub const fn decoder_mut(&mut self) -> &mut SseDecoder { &mut self.decoder }
         #[doc = "Checks end-of-stream state on EOF (per WHATWG §9.2, any incomplete pending event without a blank line is discarded)."] #[inline] pub fn finish_eof(&mut self) -> Result<(), SE> { self.event_type.clear(); self.data.clear(); self.pending_id.clear(); (self.event_retry, self.has_data, self.has_pending_id) = (None, false, false); self.decoder.finish_eof() }
-        fn step_until_dispatch(&mut self, buf: &[u8]) -> Result<(bool, usize), SE> {
+        #[inline] fn step_until_dispatch(&mut self, buf: &[u8]) -> Result<(bool, usize), SE> {
             let mut pos = 0usize;
             loop {
                 match self.decoder.step(&buf[pos..])? {
@@ -196,7 +248,7 @@ compact_items! {
         pub fn step_into(&mut self, buf: &[u8], out: &mut OwnedSseEvent) -> Result<(bool, usize), SE> {
             let (dispatched, consumed) = self.step_until_dispatch(buf)?; if !dispatched { return Ok((false, consumed)); }
             if self.event_type.is_empty() { if out.event.as_slice() != b"message" { out.event.clear(); out.event.extend_from_slice(b"message"); } }
-            else { out.event.clear(); out.event.extend_from_slice(&self.event_type); self.event_type.clear(); }
+            else { core::mem::swap(&mut out.event, &mut self.event_type); self.event_type.clear(); }
             core::mem::swap(&mut out.data, &mut self.data); self.data.clear();
             if out.last_event_id != self.last_event_id { out.last_event_id.clear(); out.last_event_id.extend_from_slice(&self.last_event_id); }
             out.retry = self.event_retry.take(); Ok((true, consumed))

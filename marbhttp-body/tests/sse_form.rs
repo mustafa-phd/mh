@@ -387,6 +387,73 @@ mod sse_form_relocated_and_api_coverage {
                 form_decode_into(bad, &mut lsink, false).unwrap();
                 assert_eq!(lsink.as_slice(), bad);
             }
+
+            // Wave 36a: SSE bare fields, unknown fields, and step_into event_type swap.
+            let wire = b"event\ndata\nid\nretry\nunknown: ignored\nfoo\nevent: custom\ndata: hi\n\n";
+            let mut sdec = SseDecoder::new(SseConfig::new());
+            let mut pos = 0;
+            let mut steps = Vec::new();
+            while pos < wire.len() {
+                let st = sdec.step(&wire[pos..]).unwrap();
+                let c = match st {
+                    SseStep::Data { consumed, .. } | SseStep::EventType { consumed, .. } | SseStep::Id { consumed, .. } | SseStep::Retry { consumed, .. } | SseStep::Comment { consumed, .. } | SseStep::Dispatch { consumed } | SseStep::Incomplete { consumed } => consumed,
+                };
+                steps.push(st);
+                pos += c;
+            }
+            assert!(matches!(steps[0], SseStep::EventType { event: b"", .. }));
+            assert!(matches!(steps[1], SseStep::Data { data: b"", .. }));
+            assert!(matches!(steps[2], SseStep::Id { id: b"", .. }));
+            assert!(matches!(steps[3], SseStep::EventType { event: b"custom", .. }));
+            assert!(matches!(steps[4], SseStep::Data { data: b"hi", .. }));
+            assert!(matches!(steps[5], SseStep::Dispatch { .. }));
+
+            #[cfg(feature = "alloc")] {
+                use marbhttp_body::sse::{OwnedSseEvent, SseEventDecoder};
+                let mut edec = SseEventDecoder::new(SseConfig::new());
+                let mut ev = OwnedSseEvent::default();
+                let (dispatched, consumed) = edec.step_into(b"event: ping\ndata: ok\n\n", &mut ev).unwrap();
+                assert!(dispatched && consumed == 22);
+                assert_eq!((ev.event.as_slice(), ev.data.as_slice()), (b"ping".as_slice(), b"ok".as_slice()));
+                // Second event with default event type clears/reuses ev.event cleanly.
+                let (d2, c2) = edec.step_into(b"data: two\n\n", &mut ev).unwrap();
+                assert!(d2 && c2 == 11);
+                assert_eq!((ev.event.as_slice(), ev.data.as_slice()), (b"message".as_slice(), b"two".as_slice()));
+            }
+
+            // Wave 36a: FormEncoder adjacent unsafe bytes + short safe prefixes + FormDecoder escape coalescing + NUL/UTF-8 check.
+            {
+                use marbhttp_body::form::{FormConfig, FormDecoder, FormStep};
+                let mut fbuf2 = [0u8; 128];
+                let mut fsink2 = SliceSink::new(&mut fbuf2);
+                let mut fenc2 = FormEncoder::new();
+                fenc2.field(b"a b+c", b"x  y+z!@#$%^&*()_short", &mut fsink2).unwrap();
+                let fwire = fsink2.as_slice();
+                assert_eq!(fwire, b"a+b%2Bc=x++y%2Bz%21%40%23%24%25%5E%26*%28%29_short");
+                let mut fdec = FormDecoder::new(FormConfig::new().with_reject_nul(true).with_require_utf8(true));
+                let mut dec_val = Vec::new();
+                let mut fpos = 0;
+                while fpos < fwire.len() {
+                    match fdec.step(&fwire[fpos..]).unwrap() {
+                        FormStep::Name { consumed, .. } | FormStep::FieldEnd { consumed } | FormStep::End { consumed } | FormStep::Incomplete { consumed } => fpos += consumed,
+                        FormStep::Value { data, consumed } => { dec_val.extend_from_slice(data); fpos += consumed; }
+                    }
+                }
+                assert_eq!(dec_val, b"x  y+z!@#$%^&*()_short");
+                // NUL inside percent-encoded escape must still be rejected.
+                let mut fdec_nul = FormDecoder::new(FormConfig::new().with_reject_nul(true));
+                let mut np = 0;
+                let mut got_nul = false;
+                let nul_wire = b"k=abc%00def";
+                while np < nul_wire.len() {
+                    match fdec_nul.step(&nul_wire[np..]) {
+                        Ok(FormStep::Name { consumed, .. } | FormStep::Value { consumed, .. } | FormStep::FieldEnd { consumed } | FormStep::End { consumed } | FormStep::Incomplete { consumed }) => np += consumed,
+                        Err(FormError::NullByte) => { got_nul = true; break; }
+                        Err(e) => panic!("unexpected error: {e:?}"),
+                    }
+                }
+                assert!(got_nul);
+            }
         }
     }
 }

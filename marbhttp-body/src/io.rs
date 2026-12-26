@@ -82,6 +82,20 @@ compact_items! {
         #[inline(always)] pub(crate) fn take_io_err(&mut self) -> Option<io::Error> { self.io_err.take() }
         #[inline] pub(crate) fn finish(mut self) -> io::Result<()> { if let Some(e) = self.io_err.take() { return Err(e); } else if self.pos > 0 { self.inner.write_all(&self.buf[..self.pos])?; } Ok(()) }
     }
+    pub(crate) struct DirectWriteSink<'a, W> { inner: &'a mut W, written: usize, io_err: Option<io::Error> }
+    impl<'a, W: Write> DirectWriteSink<'a, W> {
+        #[inline(always)] pub(crate) fn new(inner: &'a mut W) -> Self { Self { inner, written: 0, io_err: None } }
+        #[inline(always)] pub(crate) fn take_io_err(&mut self) -> Option<io::Error> { self.io_err.take() }
+    }
+    impl<W: Write> ByteSink for DirectWriteSink<'_, W> {
+        #[inline(always)] fn len(&self) -> usize { self.written }
+        #[inline(always)] fn truncate(&mut self, _len: usize) {}
+        #[inline] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { self.try_extend_from_slice(&[byte]) }
+        #[inline] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+            if let Err(e) = self.inner.write_all(bytes) { self.io_err = Some(e); return Err(SinkOverflow); }
+            self.written += bytes.len(); Ok(())
+        }
+    }
     impl<W: Write, const N: usize> ByteSink for StackFlushSink<'_, W, N> {
         #[inline(always)] fn len(&self) -> usize { self.flushed + self.pos }
         #[inline(always)] fn truncate(&mut self, len: usize) { if len >= self.flushed { self.pos = len - self.flushed; } }
@@ -160,7 +174,46 @@ compact_items! {
                 if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(self.decoder.is_done()); } } }
         #[doc = "Collects all remaining payload bytes and validated trailers into a [`CollectedBody`], enforcing a hard `max_bytes` limit while preserving pipelined bytes in [`Self::buffered`]."]
         pub fn collect_bounded(&mut self, max_bytes: u64) -> Result<CollectedBody, LimitedError<io::Error>> {
-            let (mut out, mut remaining) = (CollectedBody { body: std::vec::Vec::with_capacity(self.size_hint().lower.min(max_bytes).min(64 * 1024) as usize), trailers: std::vec::Vec::new() }, max_bytes);
+            let hint = self.size_hint();
+            if hint.lower > max_bytes { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+            let (mut out, mut remaining) = (CollectedBody { body: std::vec::Vec::with_capacity(hint.lower.min(max_bytes).min(64 * 1024) as usize), trailers: std::vec::Vec::new() }, max_bytes);
+            if self.data_pos < self.data_end {
+                let chunk = self.data_window();
+                let n = chunk.len();
+                if (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+                out.body.extend_from_slice(chunk); remaining -= n as u64; self.clear_window();
+            }
+            if self.decoder.is_cl_kind() && !self.decoder.is_done() {
+                if !self.buf.is_empty_stack() {
+                    let chunk = self.fill_buf().map_err(LimitedError::Inner)?;
+                    if !chunk.is_empty() {
+                        let n = chunk.len();
+                        if (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+                        out.body.extend_from_slice(chunk); remaining -= n as u64; self.consume(n);
+                    }
+                }
+                if self.buf.is_empty_stack() {
+                    let mut direct = self.decoder.direct_read_limit();
+                    while direct > 0 {
+                        if (direct as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
+                        let (step, base) = (direct.min(64 * 1024), out.body.len());
+                        out.body.resize(base + step, 0);
+                        let mut got = 0usize;
+                        while got < step {
+                            let n = read_no_intr(&mut self.inner, &mut out.body[base + got..base + step]).map_err(LimitedError::Inner)?;
+                            if n == 0 {
+                                out.body.truncate(base + got);
+                                self.decoder.advance_direct(got);
+                                self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
+                                return Ok(out);
+                            }
+                            got += n;
+                        }
+                        self.decoder.advance_direct(got); remaining -= got as u64; direct = self.decoder.direct_read_limit();
+                    }
+                    return Ok(out);
+                }
+            }
             loop {
                 let chunk = self.fill_buf().map_err(LimitedError::Inner)?; if chunk.is_empty() { break; }
                 let n = chunk.len(); if (n as u64) > remaining { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes })); }
@@ -177,24 +230,83 @@ compact_items! {
                 if self.buf.is_empty_stack() { let direct = self.decoder.direct_read_limit(); if direct > 0 && (out.len() >= BUF || direct <= out.len()) { let cap = out.len().min(direct); let n = read_no_intr(&mut self.inner, &mut out[..cap])?; if n == 0 { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(0); } self.decoder.advance_direct(n); return Ok(n); } }
                 if !self.fill_window()? { return Ok(0); }
             }
-            let rem = self.data_window(); let n = rem.len().min(out.len()); out[..n].copy_from_slice(&rem[..n]); self.data_pos += n; if self.data_pos == self.data_end { self.clear_window(); } Ok(n) } }
+            let rem = self.data_window(); let mut written = rem.len().min(out.len()); out[..written].copy_from_slice(&rem[..written]); self.data_pos += written;
+            if self.data_pos == self.data_end {
+                self.clear_window();
+                if written < out.len() && self.decoder.is_chunked_kind() && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
+                    while written < out.len() && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
+                        let (base_ptr, slice) = self.buf.base_and_slice();
+                        match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
+                            Step::Data { data: more, consumed } => {
+                                let off = more.as_ptr() as usize - base_ptr;
+                                let take = (out.len() - written).min(more.len());
+                                out[written..written + take].copy_from_slice(&more[..take]); written += take;
+                                if take < more.len() { (self.data_pos, self.data_end) = (off + take, off + more.len()); self.advance(consumed); break; }
+                                self.advance(consumed);
+                            }
+                            Step::End { consumed, .. } | Step::Incomplete { consumed } => { self.advance(consumed); break; }
+                        }
+                    }
+                }
+            }
+            Ok(written)
+        }
+        fn read_to_end(&mut self, buf: &mut std::vec::Vec<u8>) -> io::Result<usize> {
+            let start = buf.len();
+            if self.data_pos < self.data_end { buf.extend_from_slice(self.data_window()); self.clear_window(); }
+            if self.decoder.is_done() { return Ok(buf.len() - start); }
+            let hint = self.size_hint().lower.min(64 * 1024) as usize;
+            if hint > 0 { buf.reserve(hint); }
+            if self.decoder.is_cl_kind() && !self.decoder.is_done() {
+                if !self.buf.is_empty_stack() {
+                    let chunk = self.fill_buf()?;
+                    if !chunk.is_empty() { let n = chunk.len(); buf.extend_from_slice(chunk); self.consume(n); }
+                }
+                if self.buf.is_empty_stack() {
+                    let mut direct = self.decoder.direct_read_limit();
+                    while direct > 0 {
+                        let (step, base) = (direct.min(64 * 1024), buf.len());
+                        buf.resize(base + step, 0);
+                        let mut got = 0usize;
+                        while got < step {
+                            match read_no_intr(&mut self.inner, &mut buf[base + got..base + step]) {
+                                Ok(0) => { buf.truncate(base + got); self.decoder.advance_direct(got); self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(buf.len() - start); }
+                                Ok(n) => got += n,
+                                Err(e) => { buf.truncate(base + got); self.decoder.advance_direct(got); return Err(e); }
+                            }
+                        }
+                        self.decoder.advance_direct(got); direct = self.decoder.direct_read_limit();
+                    }
+                    return Ok(buf.len() - start);
+                }
+            }
+            loop {
+                let chunk = self.fill_buf()?; if chunk.is_empty() { break; }
+                let n = chunk.len(); buf.extend_from_slice(chunk); self.consume(n);
+            }
+            Ok(buf.len() - start)
+        }
+    }
     impl<R: Read, P: BodyPolicy, const BUF: usize> BufRead for BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
         fn fill_buf(&mut self) -> io::Result<&[u8]> { if self.data_pos == self.data_end && !self.fill_window()? { return Ok(&[]); } Ok(self.data_window()) }
         #[inline] fn consume(&mut self, amt: usize) { self.data_pos = self.data_pos.saturating_add(amt).min(self.data_end); if self.data_pos == self.data_end { self.clear_window(); } } }
     impl<R: Read, P: BodyPolicy, const BUF: usize> Body for BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
         type Data = std::vec::Vec<u8>; type Trailers = std::vec::Vec<OwnedTrailer>; type Error = io::Error;
         fn next_frame(&mut self) -> io::Result<Option<BodyFrame<Self::Data, Self::Trailers>>> {
-            let mut data = {
+            let chunk_len = {
                 let chunk = self.fill_buf()?;
                 if chunk.is_empty() {
                     if !self.trailers.is_empty() { return Ok(Some(BodyFrame::Trailers(self.take_trailers()))); }
                     return Ok(None);
                 }
-                let d = chunk.to_vec(); let n = d.len(); self.consume(n); d
+                chunk.len()
             };
-            if self.decoder.is_chunked_kind() && data.len() < BUF && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
-                let want = BUF.min(data.len().saturating_add(self.buf.buffered().len()));
-                data.reserve(want.saturating_sub(data.len()));
+            let can_coalesce = self.decoder.is_chunked_kind() && chunk_len < BUF && !self.decoder.is_done() && !self.buf.buffered().is_empty();
+            let cap = if can_coalesce { BUF.min(chunk_len.saturating_add(self.buf.buffered().len())) } else { chunk_len };
+            let mut data = std::vec::Vec::with_capacity(cap);
+            data.extend_from_slice(self.data_window());
+            self.consume(chunk_len);
+            if can_coalesce {
                 while data.len() < BUF && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
                     let (base_ptr, slice) = self.buf.base_and_slice();
                     match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
@@ -238,6 +350,32 @@ compact_items! {
             if !bytes.is_empty() { self.inner.write_all(bytes)?; }
             Ok(self.inner)
         }
+        #[inline] fn write_vectored_frame(&mut self, mut frame: crate::VectoredChunk<'_>) -> io::Result<()> {
+            while !frame.is_empty() {
+                let slices = frame.io_slices();
+                match self.inner.write_vectored(&slices) {
+                    Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write framed body chunk")),
+                    Ok(n) => frame.advance(n),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+        #[inline] fn write_chunked_buf(&mut self, buf: &[u8], is_final: bool) -> io::Result<()> {
+            if buf.len() <= 116 {
+                let mut tmp = [0u8; 128];
+                let n = self.encoder.write_small_chunk(buf, is_final, &mut tmp).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+                return self.inner.write_all(&tmp[..n]);
+            }
+            if buf.len() <= 500 {
+                let mut tmp = [0u8; 512];
+                let n = self.encoder.write_small_chunk(buf, is_final, &mut tmp).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+                return self.inner.write_all(&tmp[..n]);
+            }
+            let frame = (if is_final { self.encoder.frame_final_chunk(buf) } else { self.encoder.frame_chunk(buf) }).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+            self.write_vectored_frame(frame)
+        }
         #[doc = "Streams all data frames from `body` in O(1) extra memory, writes any yielded trailers atomically with the active policy (or finishes cleanly if none), and returns `inner`."]
         pub fn write_body<B>(mut self, mut body: B) -> io::Result<W>
         where
@@ -255,12 +393,32 @@ compact_items! {
                         return Err(match boxed.downcast::<io::Error>() { Ok(io_err) => *io_err, Err(other) => io::Error::other(other) });
                     }
                 };
-                match frame { BodyFrame::Data(d) => self.write_all(d.as_ref())?, BodyFrame::Trailers(t) => t.extend_trailers(&mut trailers) }
+                match frame {
+                    BodyFrame::Data(d) => {
+                        let bytes = d.as_ref();
+                        if trailers.is_empty() && body.is_end_stream() && self.encoder.is_chunked() {
+                            self.write_chunked_buf(bytes, true)?;
+                            return Ok(self.inner);
+                        }
+                        self.write_all(bytes)?;
+                    }
+                    BodyFrame::Trailers(t) => t.extend_trailers(&mut trailers),
+                }
             }
             if trailers.is_empty() { self.finish() } else { self.finish_with_trailers(trailers.iter().map(|(k, v)| (k.as_slice(), v.as_slice()))) }
         }
     }
     impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { if buf.is_empty() { return Ok(0); } let mut frame = self.encoder.frame_chunk(buf).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?; while !frame.is_empty() { let slices = frame.io_slices(); match self.inner.write_vectored(&slices) { Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write framed body chunk")), Ok(n) => frame.advance(n), Err(e) if e.kind() == ErrorKind::Interrupted => continue, Err(e) => return Err(e) } } Ok(buf.len()) }
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() { return Ok(0); }
+            if !self.encoder.is_chunked() {
+                self.encoder.check_raw_write(buf.len()).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+                self.inner.write_all(buf)?;
+                self.encoder.account_raw_write(buf.len());
+                return Ok(buf.len());
+            }
+            self.write_chunked_buf(buf, false)?;
+            Ok(buf.len())
+        }
         #[inline] fn flush(&mut self) -> io::Result<()> { self.inner.flush() } }
 }

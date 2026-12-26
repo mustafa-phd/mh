@@ -442,6 +442,55 @@ mod multipart_cd_and_hash_guards {
             assert_eq!(marbhttp_body::ContentDisposition::try_from(sec_from_body), Err(MultipartError::InvalidContentDisposition));
             assert!(hs_cd::ContentDisposition::try_from(marbhttp_body::ContentDisposition { disposition_type: b"form-data", name: Some(b"f"), filename: None, filename_ext: Some(b"not-valid-ext") }).is_err());
         }
+
+        #[test] fn wave36a_multipart_aligned_boundary_split_and_direct_encoders() {
+            use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartStep};
+            use marbhttp_body::SliceSink;
+
+            // Exercise MultipartEncoder fast paths (empty extra_headers + byterange) on SliceSink (and Vec under alloc).
+            let mut slice_buf = [0u8; 512];
+            let mut ssink = SliceSink::new(&mut slice_buf);
+            let mut enc2 = MultipartEncoder::new(b"w36a").unwrap();
+            enc2.start_form_part(b"f1", Some(b"a.txt"), Some(b"text/plain"), [], &mut ssink).unwrap();
+            enc2.write_body(b"hello", &mut ssink).unwrap();
+            enc2.start_byterange_part(b"application/octet-stream", 0, 3, 10, &mut ssink).unwrap();
+            enc2.write_body(b"1234", &mut ssink).unwrap();
+            enc2.finish(&mut ssink).unwrap();
+            let wire = ssink.as_slice();
+
+            #[cfg(feature = "alloc")] {
+                let mut vec_out = Vec::new();
+                let mut enc = MultipartEncoder::new(b"w36a").unwrap();
+                enc.start_form_part(b"f1", Some(b"a.txt"), Some(b"text/plain"), [], &mut vec_out).unwrap();
+                enc.write_body(b"hello", &mut vec_out).unwrap();
+                enc.start_byterange_part(b"application/octet-stream", 0, 3, 10, &mut vec_out).unwrap();
+                enc.write_body(b"1234", &mut vec_out).unwrap();
+                enc.finish(&mut vec_out).unwrap();
+                assert_eq!(vec_out.as_slice(), wire);
+            }
+
+            // Exercise step_body MP_FLG_AT_DELIM across split boundary suffix (NeedMore -> aligned resume).
+            let mut dec = MultipartDecoder::new(b"w36a", MultipartConfig::new()).unwrap();
+            let mut bodies = Vec::new();
+            let mut cur_body = Vec::new();
+            let mut feed_end = 1usize;
+            let mut pos = 0usize;
+            while !dec.is_done() {
+                match dec.step(&wire[pos..feed_end]).unwrap() {
+                    MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } => pos += consumed,
+                    MultipartStep::Body { data, consumed } => { cur_body.extend_from_slice(data); pos += consumed; }
+                    MultipartStep::PartEnd { consumed } => { bodies.push(core::mem::take(&mut cur_body)); pos += consumed; }
+                    MultipartStep::Done { consumed } => { pos += consumed; }
+                    MultipartStep::Incomplete { consumed } => {
+                        pos += consumed;
+                        assert!(feed_end < wire.len());
+                        feed_end += 1;
+                    }
+                }
+            }
+            dec.finish_eof().unwrap();
+            assert_eq!(bodies, vec![b"hello".to_vec(), b"1234".to_vec()]);
+        }
     }
 }
 
