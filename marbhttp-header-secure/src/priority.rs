@@ -146,25 +146,41 @@ pub mod sfv {
                 let (k, v) = item?; if (entries.len() + 1) * 2 > tab.len() { (tab, mask) = rebuild(&entries, tab.len() * 2); } let mut s = hash_key(k, seed) & mask;
                 loop { let e = tab[s]; if e == 0 { tab[s] = (entries.len() + 1) as u32; entries.push((k, v)); break; } let idx = (e - 1) as usize; if entries[idx].0 == k { entries[idx].1 = v; break; } s = (s + 1) & mask; }
             } for &(k, v) in &entries { write_param_kv(k, v, out)?; } Ok(()) }
-        #[cfg(not(feature = "alloc"))] fn bloom_dedup_params<'a, S: ByteSink + ?Sized, I: Iterator<Item = Result<ParamEntry<'a>, SfvError>>>(mk: impl Fn() -> I, last_for: impl Fn(usize, &'a [u8], BareItem<'a>) -> BareItem<'a>, out: &mut S) -> Result<(), SfvError> {
-            let (seed, mut once, mut dup) = (_swar::next_intmap_seed(), [0u64; 8], [0u64; 8]);
-            for item in mk() { let h = hash_key(item?.0, seed); let (w, b) = ((h >> 6) & 7, 1u64 << (h & 63)); dup[w] |= once[w] & b; once[w] |= b; }
-            for (idx, item) in mk().enumerate() { let (k, v) = item?; let h = hash_key(k, seed);
-                if (dup[(h >> 6) & 7] & (1u64 << (h & 63))) == 0 { write_param_kv(k, v, out)?; }
-                else if !mk().take(idx).any(|p| p.is_ok_and(|(pk, _)| pk == k)) { write_param_kv(k, last_for(idx, k, v), out)?; } } Ok(()) }
-        #[inline] fn try_dedup_params<'a, S: ByteSink + ?Sized>(mut iter: impl Iterator<Item = Result<ParamEntry<'a>, SfvError>>, out: &mut S) -> Result<bool, SfvError> {
+        #[cfg(not(feature = "alloc"))] #[cold] #[inline(never)]
+        fn write_dedup_nostd<'a, S: ByteSink + ?Sized>(init: &[ParamEntry<'a>], first: ParamEntry<'a>, rest: impl Iterator<Item = Result<ParamEntry<'a>, SfvError>>, out: &mut S) -> Result<(), SfvError> {
+            const MAX_NOSTD: usize = 256; const TAB_CAP: usize = 512; const MASK: usize = TAB_CAP - 1;
+            let (seed, mut entries, mut tab, mut len) = (_swar::next_intmap_seed(), [(&[][..], BareItem::Boolean(true)); MAX_NOSTD], [0u16; TAB_CAP], 0usize);
+            for &(k, v) in init {
+                let mut s = hash_key(k, seed) & MASK; while tab[s] != 0 { s = (s + 1) & MASK; }
+                (entries[len], tab[s], len) = ((k, v), (len + 1) as u16, len + 1);
+            }
+            for item in core::iter::once(Ok(first)).chain(rest) {
+                let (k, v) = item?; let mut s = hash_key(k, seed) & MASK; loop {
+                    let e = tab[s]; if e == 0 {
+                        ensure!(len < MAX_NOSTD, SfvError::Overflow);
+                        (entries[len], tab[s], len) = ((k, v), (len + 1) as u16, len + 1); break;
+                    } let idx = (e - 1) as usize; if entries[idx].0 == k { entries[idx].1 = v; break; } s = (s + 1) & MASK; }
+            } for &(k, v) in &entries[..len] { write_param_kv(k, v, out)?; } Ok(()) }
+        #[cold] #[inline(never)] fn try_dedup_params<'a, S: ByteSink + ?Sized>(init: &[ParamEntry<'a>], mut iter: impl Iterator<Item = Result<ParamEntry<'a>, SfvError>>, out: &mut S) -> Result<(), SfvError> {
             const STACK_SEED: u64 = 0x517c_c1b7_2722_0a95;
             let (mut entries, mut tab, mut len) = ([(&[][..], BareItem::Boolean(true)); 32], [0u8; 64], 0usize);
-            #[cfg(feature = "alloc")] let mut spill = None;
+            for &(k, v) in init {
+                let mut s = hash_key(k, STACK_SEED) & 63; loop {
+                    let e = tab[s]; if e == 0 { (entries[len], tab[s], len) = ((k, v), (len + 1) as u8, len + 1); break; }
+                    let idx = (e - 1) as usize; if entries[idx].0 == k { entries[idx].1 = v; break; } s = (s + 1) & 63; } }
+            let mut spill = None;
             for item in &mut iter {
                 let (k, v) = item?; let mut s = hash_key(k, STACK_SEED) & 63; loop {
                     let e = tab[s]; if e == 0 {
-                        if len == 32 { #[cfg(feature = "alloc")] { spill = Some((k, v)); break; } #[cfg(not(feature = "alloc"))] return Ok(false); }
+                        if len == 32 { spill = Some((k, v)); break; }
                         (entries[len], tab[s], len) = ((k, v), (len + 1) as u8, len + 1); break;
                     } let idx = (e - 1) as usize; if entries[idx].0 == k { entries[idx].1 = v; break; } s = (s + 1) & 63; }
-                #[cfg(feature = "alloc")] if spill.is_some() { break; } }
-            #[cfg(feature = "alloc")] if let Some(first) = spill { write_dedup_alloc(&entries, core::iter::once(Ok(first)).chain(iter), out)?; return Ok(true); }
-            for &(k, v) in &entries[..len] { write_param_kv(k, v, out)?; } Ok(true) }
+                if spill.is_some() { break; } }
+            if let Some(first) = spill {
+                #[cfg(feature = "alloc")] return write_dedup_alloc(&entries, core::iter::once(Ok(first)).chain(iter), out);
+                #[cfg(not(feature = "alloc"))] return write_dedup_nostd(&entries, first, iter, out);
+            }
+            for &(k, v) in &entries[..len] { write_param_kv(k, v, out)?; } Ok(()) }
         #[inline(always)] fn write_params_2<S: ByteSink + ?Sized>((k0, v0): ParamEntry<'_>, (k1, v1): ParamEntry<'_>, out: &mut S) -> Result<(), SfvError> {
             if k0 == k1 { write_param_kv(k0, v1, out) } else { write_param_kv(k0, v0, out)?; write_param_kv(k1, v1, out) } }
         #[inline(always)] fn write_params_3<S: ByteSink + ?Sized>((k0, v0): ParamEntry<'_>, (k1, v1): ParamEntry<'_>, (k2, v2): ParamEntry<'_>, out: &mut S) -> Result<(), SfvError> {
@@ -180,10 +196,7 @@ pub mod sfv {
                 &[(k0, v0), (k1, v1), (k2, v2)] => { ensure!(is_valid_key(k0) && is_valid_key(k1) && is_valid_key(k2), SfvError::InvalidKey); return write_params_3((k0, v0), (k1, v1), (k2, v2), out); }
                 _ => {}
             }
-            let mk = || params.iter().map(|&(k, v)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, v)) });
-            if try_dedup_params(mk(), out)? { return Ok(()); }
-            #[cfg(not(feature = "alloc"))] bloom_dedup_params(mk, |idx, k, v| params[idx..].iter().rev().find(|&&(pk, _)| pk == k).map_or(v, |&(_, pv)| pv), out)?;
-            Ok(()) }
+            try_dedup_params(&[], params.iter().map(|&(k, v)| { ensure!(is_valid_key(k), SfvError::InvalidKey); Ok((k, v)) }), out) }
         fn write_parsed_params<S: ByteSink + ?Sized>(params: Params<'_>, out: &mut S) -> Result<(), SfvError> {
             if params.is_empty() { return Ok(()); }
             let mut it = params.iter();
@@ -193,11 +206,9 @@ pub mod sfv {
             let p1 = (k1, as_parsed_bare(v1));
             let Some((k2, v2)) = it.next() else { return write_params_2(p0, p1, out); };
             let p2 = (k2, as_parsed_bare(v2));
-            if it.next().is_none() { return write_params_3(p0, p1, p2, out); }
-            let mk = || params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v))));
-            if try_dedup_params(mk(), out)? { return Ok(()); }
-            #[cfg(not(feature = "alloc"))] bloom_dedup_params(mk, |_, k, _| as_parsed_bare(params.get(k).unwrap_or(BareItem::Boolean(true))), out)?;
-            Ok(()) }
+            let Some((k3, v3)) = it.next() else { return write_params_3(p0, p1, p2, out); };
+            let p3 = (k3, as_parsed_bare(v3));
+            try_dedup_params(&[p0, p1, p2, p3], it.map(|(k, v)| Ok((k, as_parsed_bare(v)))), out) }
         fn write_inner_list_entries<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
             out.try_push(b'(')?; for (idx, &(bare, iparams)) in items.iter().enumerate() { if idx > 0 { out.try_push(b' ')?; } write_bare_item(bare, out)?; write_params(iparams, out)?; }
             out.try_push(b')')?; write_params(params, out) }

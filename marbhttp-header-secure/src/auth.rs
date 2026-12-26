@@ -36,7 +36,11 @@ compact_items! {
     pub enum AuthScheme<'a> { #[doc = "`Basic` (RFC 7617)."] Basic, #[doc = "`Bearer` (RFC 6750)."] Bearer, #[doc = "`Digest` (RFC 7616)."] Digest, #[doc = "Validated custom RFC 9110 `tchar` scheme token."] Other(&'a [u8]) }
     #[doc = "Single parsed RFC 9110 §11.2 `auth-param` (`name=value` or `name=\"value\"`)."] #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct AuthParam<'a> { #[doc = "Parameter name (validated `tchar` token)."] pub name: &'a [u8], #[doc = "Parameter value slice (enclosing quotes stripped when `quoted` is `true`)."] pub value: &'a [u8], #[doc = "Whether the wire value was a quoted-string."] pub quoted: bool }
-    #[doc = "Zero-copy fused iterator over comma-separated RFC 9110 `auth-param` pairs."] #[derive(Clone, Copy, PartialEq, Eq)] pub struct AuthParamIter<'a> { rest: &'a [u8] }
+    const MAX_CACHED_PARAMS: usize = 8;
+    const MAX_SPAN_OFF: usize = 0x7FFF;
+    #[derive(Clone, Copy, PartialEq, Eq)] struct ParamSpan { ns: u16, ne: u16, vs: u16, ve_q: u16 }
+    impl ParamSpan { const EMPTY: Self = Self { ns: 0, ne: 0, vs: 0, ve_q: 0 }; }
+    #[doc = "Zero-copy fused iterator over comma-separated RFC 9110 `auth-param` pairs."] #[derive(Clone, Copy, PartialEq, Eq)] pub struct AuthParamIter<'a> { base: &'a [u8], spans: [ParamSpan; MAX_CACHED_PARAMS], idx: u8, len: u8, overflowed: bool, tail_off: usize }
     #[doc = "Payload accompanying an authentication scheme in credentials or challenges."] #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum AuthPayload<'a> { #[doc = "Scheme only, with no parameters or `token68`."] Empty, #[doc = "Single RFC 9110 `token68` value."] Token68(&'a [u8]), #[doc = "Comma-separated RFC 9110 `auth-param` list."] Params(AuthParamIter<'a>) }
     #[doc = "Parsed `Authorization` or `Proxy-Authorization` credentials (redacted in [`fmt::Debug`])."] #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,19 +67,42 @@ compact_items! {
     #[inline(always)] fn scan_alnum_until16(s: &[u8], i: usize, delim: u8) -> Option<usize> {
         if i + 16 > s.len() { return None; } let c = chunk16(s, i); let m = byte_mask_16(c, delim); if m == 0 { return None; }
         let l = m.trailing_zeros() as usize; (l > 0 && !is_nonzero16(bad_alnum_mask16(c, &LEN_MASK[l]))).then_some(i + l) }
-    #[inline(always)] fn parse_param_val(s: &[u8], vs: usize) -> Result<usize, AuthError> {
-        if *s.get(vs).ok_or(AuthError::InvalidParam)? == b'"' { return scan_quoted_checked(s, vs + 1, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam).map(|(_, nx, _)| nx); }
-        if let Some(end) = scan_alnum_until16(s, vs, b',') { return Ok(end); } let ve = scan_token(s, vs); ensure!(ve > vs, AuthError::InvalidParam); Ok(ve) }
-    #[inline(always)] fn scan_param_name_eq(s: &[u8], i: usize) -> Result<usize, AuthError> {
-        if let Some(eq) = scan_alnum_until16(s, i, b'=') { return Ok(eq); } let ne = scan_token(s, i); ensure!(ne > i, AuthError::InvalidParam);
-        let eq = skip_ows(s, ne); ensure!(s.get(eq) == Some(&b'='), AuthError::InvalidParam); Ok(eq) }
-    #[inline] fn validate_params_fast(s: &[u8]) -> Result<(), AuthError> {
-        let (mut i, len, mut count) = (0usize, s.len(), 0usize); loop {
+    #[inline(always)] fn parse_param_val_span(s: &[u8], vs: usize) -> Result<(usize, usize, bool, usize), AuthError> {
+        if *s.get(vs).ok_or(AuthError::InvalidParam)? == b'"' {
+            let (_, nx, _) = scan_quoted_checked(s, vs + 1, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam)?;
+            return Ok((vs + 1, nx - 1, true, nx));
+        }
+        if let Some(end) = scan_alnum_until16(s, vs, b',') { return Ok((vs, end, false, end)); }
+        let ve = scan_token(s, vs); ensure!(ve > vs, AuthError::InvalidParam); Ok((vs, ve, false, ve)) }
+    #[inline(always)] fn scan_param_name_eq(s: &[u8], i: usize) -> Result<(usize, usize), AuthError> {
+        if let Some(eq) = scan_alnum_until16(s, i, b'=') { return Ok((eq, eq)); } let ne = scan_token(s, i); ensure!(ne > i, AuthError::InvalidParam);
+        let eq = skip_ows(s, ne); ensure!(s.get(eq) == Some(&b'='), AuthError::InvalidParam); Ok((ne, eq)) }
+    struct ParamCache { spans: [ParamSpan; MAX_CACHED_PARAMS], cached: u8, overflowed: bool, tail_off: usize }
+    impl ParamCache {
+        #[inline(always)] const fn new(tail_off: usize) -> Self { Self { spans: [ParamSpan::EMPTY; MAX_CACHED_PARAMS], cached: 0, overflowed: false, tail_off } }
+        #[inline(always)] fn push(&mut self, ns: usize, ne: usize, vs: usize, ve: usize, quoted: bool) {
+            if !self.overflowed {
+                if (self.cached as usize) < MAX_CACHED_PARAMS && ve <= MAX_SPAN_OFF {
+                    self.spans[self.cached as usize] = ParamSpan { ns: ns as u16, ne: ne as u16, vs: vs as u16, ve_q: (ve as u16) | (u16::from(quoted) << 15) };
+                    self.cached += 1;
+                } else { self.overflowed = true; self.tail_off = ns; }
+            } }
+        #[inline(always)] const fn into_iter(self, base: &[u8]) -> AuthParamIter<'_> {
+            let tail = if self.overflowed { self.tail_off } else { base.len() };
+            AuthParamIter::from_cached(base, self.spans, self.cached, self.overflowed, tail) }
+    }
+    #[inline] fn validate_params_fast(s: &[u8]) -> Result<AuthParamIter<'_>, AuthError> {
+        let (mut i, len, mut count, mut cache) = (0usize, s.len(), 0usize, ParamCache::new(s.len()));
+        loop {
             i = skip_oc_opt(s, i); if i == len { break; }
-            let nx = parse_param_val(s, skip_ows_opt(s, scan_param_name_eq(s, i)? + 1))?; count += 1; if nx == len { break; }
+            let ns = i; let (ne, eq) = scan_param_name_eq(s, ns)?;
+            let (vs, ve, quoted, nx) = parse_param_val_span(s, skip_ows_opt(s, eq + 1))?;
+            cache.push(ns, ne, vs, ve, quoted);
+            count += 1; if nx == len { break; }
             if s[nx] == b',' { i = nx + 1 + usize::from(nx + 1 < len && s[nx + 1] == b' '); continue; }
             i = skip_ows(s, nx); if i == len { break; } ensure!(s[i] == b',', AuthError::InvalidParam); i += 1;
-        } ensure!(count > 0, AuthError::InvalidParam); Ok(()) }
+        } ensure!(count > 0, AuthError::InvalidParam);
+        Ok(cache.into_iter(s)) }
     #[inline(always)] fn classify_scheme_tchar(token: &[u8]) -> AuthScheme<'_> { match token.len() {
         5 if eq_ascii_4(token, 0, b"basi") && (token[4] | 0x20) == b'c' => AuthScheme::Basic,
         6 if eq_ascii_4(token, 0, b"bear") && (read_le_u16(token, 4) | 0x2020) == u16::from_le_bytes(*b"er") => AuthScheme::Bearer,
@@ -86,18 +113,28 @@ compact_items! {
             match classify_scheme_tchar(token) { Self::Other(_) => { ensure!(is_tchar(token), AuthError::InvalidScheme); Ok(Self::Other(token)) } known => Ok(known) } }
         #[doc = "Returns the canonical wire bytes for this scheme."] #[inline(always)] pub const fn as_bytes(&self) -> &'a [u8] { match *self { Self::Basic => b"Basic", Self::Bearer => b"Bearer", Self::Digest => b"Digest", Self::Other(s) => s } }
     }
-    impl<'a> AuthParamIter<'a> { #[inline] const fn new(rest: &'a [u8]) -> Self { Self { rest } } }
-    impl<'a> Iterator for AuthParamIter<'a> {
-        type Item = Result<AuthParam<'a>, AuthError>;
-        #[inline(always)] fn next(&mut self) -> Option<Self::Item> {
-            let (s, len) = (self.rest, self.rest.len()); let i = skip_oc_opt(s, usize::from(len > 0 && s[0] == b' '));
-            if i == len { self.rest = b""; return None; }
+    impl<'a> AuthParamIter<'a> {
+        #[inline(always)] const fn from_cached(base: &'a [u8], spans: [ParamSpan; MAX_CACHED_PARAMS], len: u8, overflowed: bool, tail_off: usize) -> Self { Self { base, spans, idx: 0, len, overflowed, tail_off } }
+        #[cold] #[inline(never)] fn next_fallback(&mut self) -> Option<Result<AuthParam<'a>, AuthError>> {
+            let (s, len) = (self.base, self.base.len());
+            let start = self.tail_off; if start >= len { return None; }
+            let i = skip_oc_opt(s, start + usize::from(s[start] == b' '));
+            if i == len { self.tail_off = len; return None; }
             let (ns, eq) = (i, find_byte_from(s, i, b'=')); let mut ne = eq; while ne > ns && (CHAR_FLAGS[s[ne - 1] as usize] & CF_AUTH_OWS) != 0 { ne -= 1; }
             let vs = skip_ows_opt(s, eq + 1);
             let (value, quoted, nx) = if vs < len && s[vs] == b'"' { let (v, nx) = scan_quoted_trusted(s, vs); (v, true, nx) }
             else { let ve = find_byte_from(s, vs, b','); let mut vt = ve; while vt > vs && (CHAR_FLAGS[s[vt - 1] as usize] & CF_AUTH_OWS) != 0 { vt -= 1; } (&s[vs..vt], false, ve) };
             let mut tail = nx; while tail < len && s[tail] != b',' { tail += 1; }
-            self.rest = if tail < len { &s[tail + 1..] } else { b"" }; Some(Ok(AuthParam { name: &s[ns..ne], value, quoted })) } }
+            self.tail_off = if tail < len { tail + 1 } else { len }; Some(Ok(AuthParam { name: &s[ns..ne], value, quoted })) } }
+    impl<'a> Iterator for AuthParamIter<'a> {
+        type Item = Result<AuthParam<'a>, AuthError>;
+        #[inline(always)] fn next(&mut self) -> Option<Self::Item> {
+            if self.idx < self.len {
+                let sp = self.spans[self.idx as usize]; self.idx += 1;
+                return Some(Ok(AuthParam { name: &self.base[sp.ns as usize..sp.ne as usize], value: &self.base[sp.vs as usize..(sp.ve_q & 0x7FFF) as usize], quoted: (sp.ve_q & 0x8000) != 0 }));
+            }
+            if !self.overflowed { return None; }
+            self.next_fallback() } }
     impl core::iter::FusedIterator for AuthParamIter<'_> {}
     #[inline(always)] fn skip_sp(s: &[u8], mut p: usize) -> &[u8] { while p < s.len() && s[p] == b' ' { p += 1; } &s[p..] }
     #[inline(always)] fn parse_token68_fast<'a>(s: &'a [u8], rest: &'a [u8], f: fn(&'a [u8]) -> Credentials<'a>) -> Result<Credentials<'a>, AuthError> { if is_valid_token68(rest) { Ok(f(rest)) } else { Err(ctl_or(s, AuthError::InvalidToken68)) } }
@@ -105,8 +142,8 @@ compact_items! {
         ensure!(value_control_free(s), AuthError::InvalidControlByte); let mut i = 0usize; while i < s.len() && (CHAR_FLAGS[s[i] as usize] & CF_AUTH_OWS) == 0 { i += 1; }
         let scheme = AuthScheme::parse(&s[..i])?; let rest = if i < s.len() { ensure!(s[i] == b' ', AuthError::InvalidSyntax); skip_sp(s, i) } else { b"" }; match scheme {
             AuthScheme::Basic => { ensure!(is_valid_token68(rest), AuthError::InvalidToken68); Ok(Credentials::Basic(rest)) } AuthScheme::Bearer => { ensure!(is_valid_token68(rest), AuthError::InvalidToken68); Ok(Credentials::Bearer(rest)) }
-            AuthScheme::Digest => { ensure!(!rest.is_empty(), AuthError::InvalidParam); validate_params_fast(rest)?; Ok(Credentials::Digest(AuthParamIter::new(rest))) }
-            AuthScheme::Other(raw_scheme) => Ok(Credentials::Other { scheme: raw_scheme, payload: if rest.is_empty() { AuthPayload::Empty } else if is_valid_token68(rest) { AuthPayload::Token68(rest) } else { validate_params_fast(rest)?; AuthPayload::Params(AuthParamIter::new(rest)) } }), } }
+            AuthScheme::Digest => { ensure!(!rest.is_empty(), AuthError::InvalidParam); Ok(Credentials::Digest(validate_params_fast(rest)?)) }
+            AuthScheme::Other(raw_scheme) => Ok(Credentials::Other { scheme: raw_scheme, payload: if rest.is_empty() { AuthPayload::Empty } else if is_valid_token68(rest) { AuthPayload::Token68(rest) } else { AuthPayload::Params(validate_params_fast(rest)?) } }), } }
     /// Parses an RFC 9110 §11.6.2 `Authorization` or `Proxy-Authorization` header value.
     #[inline] pub fn parse_authorization(input: &[u8]) -> Result<Credentials<'_>, AuthError> {
         let s = trim_ows(input); ensure!(!s.is_empty(), AuthError::Empty); let n = s.len(); if n >= 7 && s[6] == b' ' {
@@ -114,7 +151,7 @@ compact_items! {
                 AuthScheme::Bearer => return parse_token68_fast(s, skip_sp(s, 7), Credentials::Bearer),
                 AuthScheme::Digest => {
                     let rest = skip_sp(s, 7); if rest.is_empty() { return Err(ctl_or(s, AuthError::InvalidParam)); }
-                    validate_params_fast(rest).map_err(|e| if e == AuthError::InvalidControlByte { e } else { ctl_or(s, e) })?; return Ok(Credentials::Digest(AuthParamIter::new(rest))); }
+                    let iter = validate_params_fast(rest).map_err(|e| if e == AuthError::InvalidControlByte { e } else { ctl_or(s, e) })?; return Ok(Credentials::Digest(iter)); }
                 _ => {} } }
         if n >= 6 && s[5] == b' ' && matches!(classify_scheme_tchar(&s[..5]), AuthScheme::Basic) { return parse_token68_fast(s, skip_sp(s, 6), Credentials::Basic); }
         parse_authorization_other(s) }
@@ -185,16 +222,20 @@ compact_items! {
             if after_ows == len { (self.rest, self.done) = (b"", true); return Ok(Some(Challenge { scheme, payload: AuthPayload::Empty })); }
             if s[after_ows] == b',' { self.rest = &s[after_ows + 1..]; return Ok(Some(Challenge { scheme, payload: AuthPayload::Empty })); }
             if sp == se || after_ows != sp { return Err(if is_ctl_byte(s[after_ows]) { AuthError::InvalidControlByte } else { AuthError::InvalidSyntax }); }
-            let probe_param = |pos: usize| -> Option<usize> { let vs = skip_ows_opt(s, scan_param_name_eq(s, pos).ok()? + 1); matches!(s.get(vs), Some(&b) if b == b'"' || (CHAR_FLAGS[b as usize] & CF_AUTH_TCHAR) != 0).then_some(vs) };
-            if let Some(mut vs) = probe_param(sp) { loop {
-                let after_p = skip_ows_opt(s, parse_param_val(s, vs)?);
-                let nt = if after_p == len { len } else {
-                    if s[after_p] != b',' { return Err(if is_ctl_byte(s[after_p]) { AuthError::InvalidControlByte } else { AuthError::InvalidSyntax }); }
-                    skip_oc_opt(s, after_p + 1 + usize::from(after_p + 1 < len && s[after_p + 1] == b' ')) };
-                if nt < len && let Some(nvs) = probe_param(nt) { vs = nvs; continue; }
-                (self.rest, self.done) = if nt == len { (b"".as_slice(), true) } else { (&s[nt..], false) };
-                return Ok(Some(Challenge { scheme, payload: AuthPayload::Params(AuthParamIter::new(&s[sp..after_p])) }));
-            } } let mut te = sp; while te < len && (CHAR_FLAGS[s[te] as usize] & CF_AUTH_OWS_COMMA) == 0 { te += 1; }
+            let probe_param = |pos: usize| -> Option<(usize, usize)> { let (ne, eq) = scan_param_name_eq(s, pos).ok()?; let vs = skip_ows_opt(s, eq + 1); matches!(s.get(vs), Some(&b) if b == b'"' || (CHAR_FLAGS[b as usize] & CF_AUTH_TCHAR) != 0).then_some((ne, vs)) };
+            if let Some((mut ne, mut vs)) = probe_param(sp) {
+                let (mut ns, mut cache) = (sp, ParamCache::new(0));
+                loop {
+                    let (v_start, v_end, quoted, nx) = parse_param_val_span(s, vs)?;
+                    cache.push(ns - sp, ne - sp, v_start - sp, v_end - sp, quoted);
+                    let after_p = skip_ows_opt(s, nx);
+                    let nt = if after_p == len { len } else {
+                        if s[after_p] != b',' { return Err(if is_ctl_byte(s[after_p]) { AuthError::InvalidControlByte } else { AuthError::InvalidSyntax }); }
+                        skip_oc_opt(s, after_p + 1 + usize::from(after_p + 1 < len && s[after_p + 1] == b' ')) };
+                    if nt < len && let Some((nne, nvs)) = probe_param(nt) { (ns, ne, vs) = (nt, nne, nvs); continue; }
+                    (self.rest, self.done) = if nt == len { (b"".as_slice(), true) } else { (&s[nt..], false) };
+                    return Ok(Some(Challenge { scheme, payload: AuthPayload::Params(cache.into_iter(&s[sp..after_p])) }));
+                } } let mut te = sp; while te < len && (CHAR_FLAGS[s[te] as usize] & CF_AUTH_OWS_COMMA) == 0 { te += 1; }
             let tok = &s[sp..te]; if !is_valid_token68(tok) { return Err(ctl_or(tok, AuthError::InvalidToken68)); } let after_t = skip_ows(s, te);
             if after_t == len { (self.rest, self.done) = (b"", true); } else if s[after_t] == b',' { self.rest = &s[after_t + 1..]; } else { return Err(if is_ctl_byte(s[after_t]) { AuthError::InvalidControlByte } else { AuthError::InvalidSyntax }); }
             Ok(Some(Challenge { scheme, payload: AuthPayload::Token68(tok) })) } }
