@@ -35,7 +35,7 @@ pub mod h2c {
     use marbhttp_header_secure::{
         _swar,
         binary_http::{copy_short_inline, http1_target_to_path, is_valid_strict_pchar, path_valid, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS},
-        host_valid, matches_obfuscated_header, trim_ows, validate_method, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS,
+        host_valid, matches_obfuscated_header, trim_ows, validate_method, value_control_free, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS,
     };
 
     /// Standard HTTP/1.1 `101 Switching Protocols` response for accepted `h2c` upgrades (RFC 7540 §3.2).
@@ -260,73 +260,41 @@ pub mod h2c {
             Err(SecureError::BareLineEnding.into())
         }
     }
-    #[inline(always)]
-    fn scan_val_crlf(buf: &[u8], mut i: usize, truncated: bool) -> Result<(usize, bool), H2Error> {
-        let mut bad = false;
-        while i < buf.len() {
-            if let Some(ch) = buf[i..].first_chunk::<8>() {
-                let m = _swar::swar_out8(u64::from_le_bytes(*ch), 0x20, 0x7e) & 0x8080_8080_8080_8080;
-                if m == 0 {
-                    i += 8;
-                    continue;
-                }
-                i += (m.trailing_zeros() >> 3) as usize;
+    #[cold]
+    #[inline(never)]
+    fn malformed_h2c_name_err(buf: &[u8], pos: usize, end: usize) -> H2Error {
+        for (i, &b) in buf[pos..end].iter().enumerate() {
+            if b == b'\r' || b == b'\n' {
+                return if b == b'\r' && buf.get(pos + i + 1) == Some(&b'\n') { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding }.into();
             }
-            let b = buf[i];
-            if b == b'\n' {
-                return Err(SecureError::BareLineEnding.into());
-            } else if b == b'\r' {
-                return if i + 1 == buf.len() {
-                    Err(eof_err(truncated))
-                } else if buf[i + 1] == b'\n' {
-                    Ok((i, bad))
-                } else {
-                    Err(SecureError::BareLineEnding.into())
-                };
-            } else if (b < 0x20 && b != b'\t') || b == 0x7f {
-                bad = true;
-            }
-            i += 1;
         }
-        Err(eof_err(truncated))
+        SecureError::MalformedHeaderName.into()
     }
-    #[inline(always)]
-    fn scan_header_name(buf: &[u8], mut cur: usize, truncated: bool) -> Result<(usize, bool), H2Error> {
-        let mut has_us = false;
-        while cur < buf.len() {
-            if let Some(ch) = buf[cur..].first_chunk::<8>() {
-                let w = u64::from_le_bytes(*ch);
-                let bad = _swar::swar_bad_alnum8(w) & !_swar::word_has_mask(w, b'-');
-                if bad == 0 {
-                    cur += 8;
-                    continue;
-                }
-                cur += (bad.trailing_zeros() >> 3) as usize;
-            }
-            let b = buf[cur];
-            if b == b':' {
-                return Ok((cur, has_us));
-            } else if b == b'\r' || b == b'\n' {
-                return Err(if b == b'\r' && buf.get(cur + 1) == Some(&b'\n') { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding }.into());
-            }
-            ensure!(TE_TOKEN_CHARS[b as usize], H2Error::HeaderSecurity(SecureError::MalformedHeaderName));
-            has_us |= b == b'_';
-            cur += 1;
+    #[cold]
+    #[inline(never)]
+    fn malformed_h2c_no_colon_err(buf: &[u8], pos: usize, truncated: bool) -> H2Error {
+        match _swar::find_eol_swar(buf, pos) {
+            Some(i) if buf[i] == b'\r' && buf.get(i + 1) == Some(&b'\n') => SecureError::MalformedHeaderName.into(),
+            Some(_) => SecureError::BareLineEnding.into(),
+            None => eof_err(truncated),
         }
-        Err(eof_err(truncated))
     }
     #[inline(always)]
     fn scan_h2c_header_line(buf: &[u8], pos: usize, truncated: bool) -> Result<(usize, usize, usize, usize, bool), H2Error> {
-        let (cur, has_us) = scan_header_name(buf, pos, truncated)?;
-        ensure!(cur > pos, H2Error::HeaderSecurity(SecureError::MalformedHeaderName));
-        let vs = _swar::skip_ows(buf, cur + 1);
-        let (eol, val_bad) = scan_val_crlf(buf, vs, truncated)?;
-        ensure!(!val_bad, H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
+        let Some(colon) = _swar::find_colon_swar(buf, pos) else {
+            return Err(malformed_h2c_no_colon_err(buf, pos, truncated));
+        };
+        let Some(has_us) = _swar::validate_token_name(&buf[pos..colon]) else {
+            return Err(malformed_h2c_name_err(buf, pos, colon));
+        };
+        let vs = _swar::skip_ows(buf, colon + 1);
+        let eol = find_line_crlf(&buf[vs..], truncated)? + vs;
         let mut ve = eol;
         while ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
             ve -= 1;
         }
-        Ok((cur, vs, ve, eol, has_us))
+        ensure!(value_control_free(&buf[vs..ve]), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
+        Ok((colon, vs, ve, eol, has_us))
     }
     #[inline(always)]
     fn is_conn_upgrade_settings(v: &[u8]) -> bool {
@@ -396,8 +364,9 @@ pub mod h2c {
         pub(crate) priority: crate::frame::StreamPriority,
         pub(crate) settings: RemoteSettingsState,
         pub(crate) ext_settings: Option<Vec<(u16, u32)>>,
-        pub(crate) kept_inline: [(Span, Span, bool); 16],
-        pub(crate) kept_inline_len: usize,
+        pub(crate) kept_inline: [(Span, Span); 12],
+        pub(crate) kept_te_mask: u16,
+        pub(crate) kept_inline_len: u8,
         pub(crate) kept_overflow: Vec<(Span, Span, bool)>,
         pub(crate) kept_bytes: usize,
         pub(crate) total_hdr_count: usize,
@@ -413,7 +382,14 @@ pub mod h2c {
             scratch.push_raw_prefixed(b":authority", b"", pre.host)?.value,
             scratch.push_raw_prefixed(b":path", pre.path_pre, pre.path_tail)?.value,
         );
-        for &(ns, vs, is_te) in pre.kept_inline[..pre.kept_inline_len].iter().chain(pre.kept_overflow.iter()) {
+        for (idx, &(ns, vs)) in pre.kept_inline[..pre.kept_inline_len as usize].iter().enumerate() {
+            if (pre.kept_te_mask & (1u16 << idx)) != 0 {
+                scratch.push_raw_prefixed(b"te", b"", b"trailers")?;
+            } else {
+                scratch.push_raw_lower_name(ns.as_slice(raw), vs.as_slice(raw))?;
+            }
+        }
+        for &(ns, vs, is_te) in &pre.kept_overflow {
             if is_te {
                 scratch.push_raw_prefixed(b"te", b"", b"trailers")?;
             } else {
@@ -451,7 +427,8 @@ pub mod h2c {
         let (mut framing, mut host_pair, mut count, mut kept_bytes, mut pos) = (None::<FramingState>, None::<(Span, Span)>, 0usize, 0usize, line_end + 2);
         let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings, mut priority_val, mut extra_bloom, mut extra_hops) =
             (false, false, false, None::<&'a [u8]>, None::<&'a [u8]>, 0u64, Vec::new());
-        let mut kept_inline = [(Span::default(), Span::default(), false); 16];
+        let mut kept_inline = [(Span::default(), Span::default()); 12];
+        let mut kept_te_mask = 0u16;
         let mut kept_inline_len = 0usize;
         let mut kept_overflow = Vec::new();
         loop {
@@ -529,7 +506,8 @@ pub mod h2c {
                 let (nl, vl) = if is_te_trailers { (2, 8) } else { (name.len(), value.len()) };
                 kept_bytes = kept_bytes.saturating_add(nl + vl);
                 if kept_inline_len < kept_inline.len() {
-                    kept_inline[kept_inline_len] = (ns, val_sp, is_te_trailers);
+                    kept_inline[kept_inline_len] = (ns, val_sp);
+                    kept_te_mask |= u16::from(is_te_trailers) << kept_inline_len;
                     kept_inline_len += 1;
                 } else {
                     kept_overflow.push((ns, val_sp, is_te_trailers));
@@ -583,20 +561,24 @@ pub mod h2c {
         if extra_bloom != 0 {
             kept_bytes = 0;
             let mut w = 0usize;
+            let mut new_te_mask = 0u16;
             for r in 0..kept_inline_len {
-                let item = kept_inline[r];
-                let name = item.0.as_slice(raw);
-                if !item.2 && matches_extra_hop(extra_bloom, &extra_hops, name) {
+                let (ns, vs) = kept_inline[r];
+                let is_te = (kept_te_mask & (1u16 << r)) != 0;
+                let name = ns.as_slice(raw);
+                if !is_te && matches_extra_hop(extra_bloom, &extra_hops, name) {
                     continue;
                 }
-                if !item.2 && prio.is_none() && is_priority_8(name) {
-                    prio = Some(crate::frame::StreamPriority::parse_or_default(item.1.as_slice(raw)));
+                if !is_te && prio.is_none() && is_priority_8(name) {
+                    prio = Some(crate::frame::StreamPriority::parse_or_default(vs.as_slice(raw)));
                 }
-                kept_bytes = kept_bytes.saturating_add(if item.2 { 10 } else { item.0.len as usize + item.1.len as usize });
-                kept_inline[w] = item;
+                kept_bytes = kept_bytes.saturating_add(if is_te { 10 } else { ns.len as usize + vs.len as usize });
+                kept_inline[w] = (ns, vs);
+                new_te_mask |= u16::from(is_te) << w;
                 w += 1;
             }
             kept_inline_len = w;
+            kept_te_mask = new_te_mask;
             kept_overflow.retain(|item| {
                 let name = item.0.as_slice(raw);
                 if !item.2 && matches_extra_hop(extra_bloom, &extra_hops, name) {
@@ -625,7 +607,8 @@ pub mod h2c {
             settings,
             ext_settings,
             kept_inline,
-            kept_inline_len,
+            kept_te_mask,
+            kept_inline_len: kept_inline_len as u8,
             kept_overflow,
             kept_bytes,
             total_hdr_count,
@@ -658,9 +641,9 @@ pub mod h2c {
             }
             let (m_sp, s_sp, a_sp, p_sp) = (put_p!(0, b":method", b"", pre.method), put_p!(1, b":scheme", b"", b"http"), put_p!(2, b":authority", b"", pre.host), put_p!(3, b":path", pre.path_pre, pre.path_tail));
             let mut hi = 4usize;
-            for &(ns, vs, is_te) in &pre.kept_inline[..pre.kept_inline_len] {
+            for (idx, &(ns, vs)) in pre.kept_inline[..pre.kept_inline_len as usize].iter().enumerate() {
                 let no = bp;
-                let (nl, vl) = if is_te {
+                let (nl, vl) = if (pre.kept_te_mask & (1u16 << idx)) != 0 {
                     parts.buf[bp..bp + 10].copy_from_slice(b"tetrailers");
                     bp += 10;
                     (2, 8)
@@ -781,23 +764,11 @@ struct StreamRecvWindow {
     active: u32,
 }
 #[derive(Clone, Debug, Default)]
-struct ColdQueues {
-    pending_priorities: IntMap<StreamPriority>,
-    stream_recv_windows: IntMap<StreamRecvWindow>,
-    capsule_readers: IntMap<CapsuleReader>,
-    capsule_buffered_bytes: usize,
-    pending_eof_capsule_queue: VecDeque<u32>,
-    pending_eof_capsules: IntSet,
-    pending_local_settings: VecDeque<PendingLocalSettings>,
-    local_reset_streams: BoundedIdSet,
-    peer_reset_streams: BoundedIdSet,
-    goaway_aborted_streams: Vec<u32>,
+struct TimerState {
     bdp: BdpState,
     last_now_us: Option<u64>,
     rst_bucket_last_us: Option<u64>,
     rst_refill_rem_us: u64,
-    outbound_pending_min: Option<u32>,
-    outbound_pending_final: Option<u32>,
     settings_deadline_us: Option<u64>,
     keep_alive_next_probe_us: Option<u64>,
     keep_alive_ping_deadline_us: Option<u64>,
@@ -806,9 +777,6 @@ struct ColdQueues {
     last_peer_ping_us: Option<u64>,
     ping_strikes: u32,
     reset_ping_strikes: bool,
-    extension_frame_mask: [u64; 4],
-    remote_ext_settings: IntMap<u32>,
-    remote_ext_setting_ids: Vec<u16>,
     idle_deadline_us: Option<u64>,
     max_age_deadline_us: Option<u64>,
     max_age_grace_deadline_us: Option<u64>,
@@ -817,27 +785,38 @@ struct ColdQueues {
     graceful_shutdown_ping: Option<[u8; 8]>,
     graceful_shutdown_deadline_us: Option<u64>,
     bdp_ping_seq: u64,
-    unblocked_log: VecDeque<(u64, u32)>,
-    pending_reply: Option<PendingReply>,
-    window_epoch: u64,
-    active_conn_recv_window: u32,
-    pending_conn_release: u32,
-    peer_header_table_size: Option<u32>,
-    clean_stream_completions: u8,
-    continuation: Option<Box<ContinuationState>>,
 }
-impl ColdQueues {
+#[derive(Clone, Debug, Default)]
+struct ExtState {
+    extension_frame_mask: [u64; 4],
+    remote_ext_settings: IntMap<u32>,
+    remote_ext_setting_ids: Vec<u16>,
+}
+impl ExtState {
     #[inline]
-    fn record_remote_ext_setting(&mut self, id: u16, value: u32) {
-        if self.remote_ext_settings.contains_key(id as u64) {
-            self.remote_ext_settings.insert(id as u64, value);
-        } else if self.remote_ext_settings.len() < MAX_REMOTE_EXTENSION_SETTINGS {
-            self.remote_ext_settings.insert(id as u64, value);
-            self.remote_ext_setting_ids.push(id);
+    fn with_seed(seed: u64) -> Self {
+        Self { extension_frame_mask: [0; 4], remote_ext_settings: if seed != 0 { IntMap::with_seed(seed) } else { IntMap::new() }, remote_ext_setting_ids: Vec::new() }
+    }
+}
+#[derive(Clone, Debug, Default)]
+struct CapsuleState {
+    capsule_readers: IntMap<CapsuleReader>,
+    capsule_buffered_bytes: usize,
+    pending_eof_capsule_queue: VecDeque<u32>,
+    pending_eof_capsules: IntSet,
+}
+impl CapsuleState {
+    #[inline]
+    fn with_seed(seed: u64) -> Self {
+        Self {
+            capsule_readers: if seed != 0 { IntMap::with_seed(seed) } else { IntMap::new() },
+            capsule_buffered_bytes: 0,
+            pending_eof_capsule_queue: VecDeque::new(),
+            pending_eof_capsules: if seed != 0 { IntSet::with_seed(seed) } else { IntSet::new() },
         }
     }
     #[inline]
-    fn record_pending_eof_capsule(&mut self, sid: u32) {
+    fn record_pending_eof(&mut self, sid: u32) {
         if self.pending_eof_capsules.insert(sid as u64) {
             if self.pending_eof_capsule_queue.len() >= MAX_PENDING_EOF_CAPSULES
                 && let Some(evicted) = self.pending_eof_capsule_queue.pop_front()
@@ -851,7 +830,7 @@ impl ColdQueues {
         }
     }
     #[inline]
-    fn take_pending_eof_capsule(&mut self, sid: u32) -> bool {
+    fn take_pending_eof(&mut self, sid: u32) -> bool {
         if !self.pending_eof_capsules.remove(sid as u64) {
             return false;
         }
@@ -863,6 +842,77 @@ impl ColdQueues {
             }
         }
         true
+    }
+}
+#[derive(Clone, Debug, Default)]
+struct ColdQueues {
+    pending_priorities: IntMap<StreamPriority>,
+    stream_recv_windows: IntMap<StreamRecvWindow>,
+    pending_local_settings: VecDeque<PendingLocalSettings>,
+    local_reset_streams: BoundedIdSet,
+    peer_reset_streams: BoundedIdSet,
+    goaway_aborted_streams: Vec<u32>,
+    outbound_pending_min: Option<u32>,
+    outbound_pending_final: Option<u32>,
+    unblocked_log: VecDeque<(u64, u32)>,
+    pending_reply: Option<PendingReply>,
+    window_epoch: u64,
+    active_conn_recv_window: u32,
+    pending_conn_release: u32,
+    peer_header_table_size: Option<u32>,
+    clean_stream_completions: u8,
+    hash_seed: u64,
+    continuation: Option<Box<ContinuationState>>,
+    timers: Option<Box<TimerState>>,
+    ext: Option<Box<ExtState>>,
+    capsules: Option<Box<CapsuleState>>,
+}
+impl ColdQueues {
+    #[inline]
+    fn new_with_seed(seed: u64) -> Self {
+        if seed == 0 {
+            return Self::default();
+        }
+        Self {
+            pending_priorities: IntMap::with_seed(seed),
+            stream_recv_windows: IntMap::with_seed(seed),
+            local_reset_streams: BoundedIdSet::with_seed(seed),
+            peer_reset_streams: BoundedIdSet::with_seed(seed),
+            hash_seed: seed,
+            ..Self::default()
+        }
+    }
+    #[inline]
+    fn timers_mut(&mut self) -> &mut TimerState {
+        self.timers.get_or_insert_with(|| Box::new(TimerState::default()))
+    }
+    #[inline]
+    fn ext_mut(&mut self) -> &mut ExtState {
+        let seed = self.hash_seed;
+        self.ext.get_or_insert_with(|| Box::new(ExtState::with_seed(seed)))
+    }
+    #[inline]
+    fn capsules_mut(&mut self) -> &mut CapsuleState {
+        let seed = self.hash_seed;
+        self.capsules.get_or_insert_with(|| Box::new(CapsuleState::with_seed(seed)))
+    }
+    #[inline]
+    fn record_remote_ext_setting(&mut self, id: u16, value: u32) {
+        let ext = self.ext_mut();
+        if ext.remote_ext_settings.contains_key(id as u64) {
+            ext.remote_ext_settings.insert(id as u64, value);
+        } else if ext.remote_ext_settings.len() < MAX_REMOTE_EXTENSION_SETTINGS {
+            ext.remote_ext_settings.insert(id as u64, value);
+            ext.remote_ext_setting_ids.push(id);
+        }
+    }
+    #[inline]
+    fn record_pending_eof_capsule(&mut self, sid: u32) {
+        self.capsules_mut().record_pending_eof(sid);
+    }
+    #[inline]
+    fn take_pending_eof_capsule(&mut self, sid: u32) -> bool {
+        self.capsules.as_deref_mut().is_some_and(|cap| cap.take_pending_eof(sid))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1253,6 +1303,7 @@ impl H2Connection {
     pub fn with_seed(config: H2Config, seed: u64) -> Self {
         let mut conn = Self::new(config);
         conn.hpack = HpackDecoder::with_seed(conn.config.header_table_size, seed);
+        conn.streams.set_hash_seed(seed);
         conn
     }
     #[doc = "Creates a new client-role [`H2Connection`]."]
@@ -1287,31 +1338,89 @@ impl H2Connection {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         self.send_request_inner(end_stream, out, OutboundHeaders::Pairs(headers))
     }
+    #[cold]
+    #[inline(never)]
+    fn with_lowered_headers_spill<R>(prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, skip_host: bool, f: impl FnOnce(&[(&[u8], &[u8])]) -> Result<R, H2Error>) -> Result<R, H2Error> {
+        type HeapSpan<'a> = (Option<&'a [u8]>, usize, usize, &'a [u8]);
+        let mut lower_buf = Vec::new();
+        let mut spans: Vec<HeapSpan<'_>> = Vec::with_capacity(headers.len());
+        for (name, value) in headers.iter() {
+            if skip_host && name.eq_ignore_ascii_case(b"host") {
+                continue;
+            }
+            if name.iter().any(u8::is_ascii_uppercase) {
+                let off = lower_buf.len();
+                lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
+                spans.push((None, off, name.len(), value));
+            } else {
+                spans.push((Some(name), 0, 0, value));
+            }
+        }
+        let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(prefix.len() + spans.len());
+        pairs.extend_from_slice(prefix);
+        for &(borrowed, off, len, val) in &spans {
+            pairs.push((borrowed.unwrap_or(&lower_buf[off..off + len]), val));
+        }
+        f(&pairs)
+    }
+    #[inline]
+    fn with_lowered_headers<R>(prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, skip_host: bool, f: impl FnOnce(&[(&[u8], &[u8])]) -> Result<R, H2Error>) -> Result<R, H2Error> {
+        type StackSpan<'a> = (Option<&'a [u8]>, u16, u16, &'a [u8]);
+        const STACK_PAIRS: usize = 32;
+        const STACK_LOWER: usize = 512;
+        let mut lower_buf = [0u8; STACK_LOWER];
+        let mut lower_len = 0usize;
+        let mut refs: [StackSpan<'_>; STACK_PAIRS] = [(None, 0, 0, &[]); STACK_PAIRS];
+        let mut n = prefix.len();
+        if n > STACK_PAIRS {
+            return Self::with_lowered_headers_spill(prefix, headers, skip_host, f);
+        }
+        for (i, &(k, v)) in prefix.iter().enumerate() {
+            refs[i] = (Some(k), 0, 0, v);
+        }
+        for (name, value) in headers.iter() {
+            if skip_host && name.eq_ignore_ascii_case(b"host") {
+                continue;
+            }
+            if n == STACK_PAIRS {
+                return Self::with_lowered_headers_spill(prefix, headers, skip_host, f);
+            }
+            if name.iter().any(u8::is_ascii_uppercase) {
+                if lower_len + name.len() > STACK_LOWER {
+                    return Self::with_lowered_headers_spill(prefix, headers, skip_host, f);
+                }
+                for (i, &b) in name.iter().enumerate() {
+                    lower_buf[lower_len + i] = b.to_ascii_lowercase();
+                }
+                refs[n] = (None, lower_len as u16, name.len() as u16, value);
+                lower_len += name.len();
+            } else {
+                refs[n] = (Some(name), 0, 0, value);
+            }
+            n += 1;
+        }
+        let mut pairs: [(&[u8], &[u8]); STACK_PAIRS] = [(&[], &[]); STACK_PAIRS];
+        for i in 0..n {
+            let (borrowed, off, len, val) = refs[i];
+            pairs[i] = (borrowed.unwrap_or(&lower_buf[off as usize..off as usize + len as usize]), val);
+        }
+        f(&pairs[..n])
+    }
     #[doc = "Encodes a client request from a [`marbhttp_header_secure::RequestHead`] into `out`, returning the allocated odd stream ID."]
     pub fn send_request_head(&mut self, head: &marbhttp_header_secure::RequestHead, scheme: &[u8], authority: Option<&[u8]>, end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         let auth = authority.or_else(|| head.headers().get(b"host"));
-        let mut lower_buf = Vec::new();
-        let mut spans: Vec<(usize, usize, &[u8])> = Vec::with_capacity(head.headers().len());
-        for (name, value) in head.headers().iter() {
-            if authority.is_some() && name.eq_ignore_ascii_case(b"host") {
-                continue;
-            }
-            let off = lower_buf.len();
-            lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
-            spans.push((off, name.len(), value));
-        }
-        let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(4 + spans.len());
-        pairs.push((b":method", head.method()));
-        pairs.push((b":scheme", scheme));
+        let mut pre = [(&[][..], &[][..]); 4];
+        let mut pn = 2usize;
+        pre[0] = (b":method", head.method());
+        pre[1] = (b":scheme", scheme);
         if let Some(a) = auth {
-            pairs.push((b":authority", a));
+            pre[pn] = (b":authority", a);
+            pn += 1;
         }
-        pairs.push((b":path", head.target()));
-        for &(off, len, val) in &spans {
-            pairs.push((&lower_buf[off..off + len], val));
-        }
-        self.send_request_inner(end_stream, out, OutboundHeaders::Pairs(&pairs))
+        pre[pn] = (b":path", head.target());
+        pn += 1;
+        Self::with_lowered_headers(&pre[..pn], head.headers(), authority.is_some(), |pairs| self.send_request_inner(end_stream, out, OutboundHeaders::Pairs(pairs)))
     }
     #[doc = "Encodes a client request with per-header [`IndexingMode`] control into `out`."]
     pub fn send_request_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
@@ -1336,23 +1445,14 @@ impl H2Connection {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         let st = head.status();
         let status_bytes = [b'0' + ((st / 100) as u8), b'0' + (((st / 10) % 10) as u8), b'0' + ((st % 10) as u8)];
-        let mut lower_buf = Vec::new();
-        let mut spans: Vec<(usize, usize, &[u8])> = Vec::with_capacity(head.headers().len());
-        for (name, value) in head.headers().iter() {
-            let off = lower_buf.len();
-            lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
-            spans.push((off, name.len(), value));
-        }
-        let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(1 + spans.len());
-        pairs.push((b":status", &status_bytes));
-        for &(off, len, val) in &spans {
-            pairs.push((&lower_buf[off..off + len], val));
-        }
-        if st < 200 {
-            self.send_informational_response(stream_id, &pairs, out)
-        } else {
-            self.send_response_inner(stream_id, end_stream, out, OutboundHeaders::Pairs(&pairs))
-        }
+        let pre = [(b":status".as_slice(), status_bytes.as_slice())];
+        Self::with_lowered_headers(&pre, head.headers(), false, |pairs| {
+            if st < 200 {
+                self.send_informational_response(stream_id, pairs, out)
+            } else {
+                self.send_response_inner(stream_id, end_stream, out, OutboundHeaders::Pairs(pairs))
+            }
+        })
     }
     #[doc = "Encodes a server final response with per-header [`IndexingMode`] control into `out`."]
     pub fn send_response_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
@@ -1421,12 +1521,13 @@ impl H2Connection {
         ensure!(8usize.saturating_add(debug_data.len()) <= self.remote_max_frame_size as usize, H2Error::FrameSizeError);
         let w = encode_frame(&Frame::GoAway { last_stream_id, error_code, debug_data }, out)?;
         self.local_goaway_last_stream_id = last_stream_id + 1;
-        if let Some(c) = self.cold.as_deref_mut() {
-            (c.idle_deadline_us, c.max_age_deadline_us) = (None, None);
+        let empty = self.streams.is_empty();
+        if let Some(t) = self.timers_mut_existing() {
+            (t.idle_deadline_us, t.max_age_deadline_us) = (None, None);
             if last_stream_id < STREAM_ID_MASK {
-                (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us) = (None, None);
-                if self.streams.is_empty() {
-                    c.max_age_grace_deadline_us = None;
+                (t.graceful_shutdown_ping, t.graceful_shutdown_deadline_us) = (None, None);
+                if empty {
+                    t.max_age_grace_deadline_us = None;
                 }
             }
         }
@@ -1435,19 +1536,24 @@ impl H2Connection {
     #[doc = "Phase 1 of RFC 9113 §6.8 graceful shutdown: sends `GOAWAY(2^31 - 1, NO_ERROR)` + `PING` and arms automatic Phase-2 `GOAWAY` on matching `PING ACK` or fallback timeout."]
     pub fn begin_graceful_shutdown(&mut self, ping_data: [u8; 8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         let prev = self.local_goaway_last_stream_id;
-        let written = write_atomic(out, |out| self.send_goaway(STREAM_ID_MASK, ErrorCode::NoError, &[], out).and_then(|_| self.send_ping(ping_data, false, out)).map(|_| ()))
-            .inspect_err(|_| self.local_goaway_last_stream_id = prev)?;
+        let prev_deadlines = self.timers().map(|t| (t.idle_deadline_us, t.max_age_deadline_us));
+        let written = write_atomic(out, |out| self.send_goaway(STREAM_ID_MASK, ErrorCode::NoError, &[], out).and_then(|_| self.send_ping(ping_data, false, out)).map(|_| ())).inspect_err(|_| {
+            self.local_goaway_last_stream_id = prev;
+            if let (Some((idle_dl, age_dl)), Some(t)) = (prev_deadlines, self.timers_mut_existing()) {
+                (t.idle_deadline_us, t.max_age_deadline_us) = (idle_dl, age_dl);
+            }
+        })?;
         let timeout = self.config.graceful_shutdown_timeout_us;
-        let c = self.cold_mut();
-        c.graceful_shutdown_ping = Some(ping_data);
-        c.graceful_shutdown_deadline_us = if timeout > 0 { c.last_now_us.map(|now| now.saturating_add(timeout)) } else { None };
+        let t = self.timers_mut();
+        t.graceful_shutdown_ping = Some(ping_data);
+        t.graceful_shutdown_deadline_us = if timeout > 0 { t.last_now_us.map(|now| now.saturating_add(timeout)) } else { None };
         Ok(written)
     }
     #[doc = "Phase 2 of RFC 9113 §6.8 graceful shutdown: sends `GOAWAY(last_remote_stream_id, NO_ERROR)`."]
     pub fn finish_graceful_shutdown(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         let w = self.send_goaway(self.last_remote_stream_id, ErrorCode::NoError, &[], out)?;
-        if let Some(c) = self.cold.as_deref_mut() {
-            (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us) = (None, None);
+        if let Some(t) = self.timers_mut_existing() {
+            (t.graceful_shutdown_ping, t.graceful_shutdown_deadline_us) = (None, None);
         }
         Ok(w)
     }
@@ -1549,12 +1655,12 @@ impl H2Connection {
     #[doc = "Returns the earliest active sans-IO timer deadline in microseconds (`SETTINGS ACK`, graceful-shutdown fallback, keep-alive `PING`, or connection rotation), if any."]
     #[inline]
     pub fn next_timeout_us(&self) -> Option<u64> {
-        let c = self.cold.as_deref()?;
-        let ka_probe = if self.keep_alive_probing_enabled() { c.keep_alive_next_probe_us } else { None };
-        let idle = if self.active_stream_count() == 0 && self.local_goaway_last_stream_id == GOAWAY_NONE { c.idle_deadline_us } else { None };
-        let max_age = if self.local_goaway_last_stream_id == GOAWAY_NONE { c.max_age_deadline_us } else { None };
-        let grace = if !self.is_drained() { c.max_age_grace_deadline_us } else { None };
-        [c.settings_deadline_us, c.graceful_shutdown_deadline_us, c.keep_alive_ping_deadline_us, ka_probe, idle, max_age, grace].into_iter().flatten().min()
+        let t = self.timers()?;
+        let ka_probe = if self.keep_alive_probing_enabled() { t.keep_alive_next_probe_us } else { None };
+        let idle = if self.active_stream_count() == 0 && self.local_goaway_last_stream_id == GOAWAY_NONE { t.idle_deadline_us } else { None };
+        let max_age = if self.local_goaway_last_stream_id == GOAWAY_NONE { t.max_age_deadline_us } else { None };
+        let grace = if !self.is_drained() { t.max_age_grace_deadline_us } else { None };
+        [t.settings_deadline_us, t.graceful_shutdown_deadline_us, t.keep_alive_ping_deadline_us, ka_probe, idle, max_age, grace].into_iter().flatten().min()
     }
     #[doc = "Returns a zero-allocation iterator over all currently active `(stream_id, StreamState)` pairs."]
     #[inline]
@@ -1598,49 +1704,52 @@ impl H2Connection {
             c.goaway_aborted_streams.clear();
         }
     }
-    #[doc = "Records peer/transport activity at `now_us`, updating the monotonic clock, refilling the Rapid Reset token bucket, and resetting the idle keep-alive probe deadline when configured."]
+    #[doc = "Records peer/transport activity at `now_us`, updating the monotonic clock, refilling the Rapid Reset token bucket, and resetting the idle keep-alive probe and idle rotation deadlines when configured."]
     #[inline]
     pub fn record_activity(&mut self, now_us: u64) {
-        self.note_now_us(now_us);
-        let interval = self.config.keep_alive_interval_us;
-        if interval > 0 {
-            let c = self.cold_mut();
-            if c.keep_alive_ping_deadline_us.is_none() {
-                c.keep_alive_next_probe_us = Some(now_us.saturating_add(interval));
+        let now = self.note_now_us(now_us);
+        let (interval, is_srv, idle_us, no_goaway, empty) =
+            (self.config.keep_alive_interval_us, self.config.role == H2Role::Server, self.config.max_connection_idle_us, self.local_goaway_last_stream_id == GOAWAY_NONE, self.active_stream_count() == 0);
+        if interval > 0 || (is_srv && idle_us > 0 && empty && no_goaway) {
+            let t = self.timers_mut();
+            if interval > 0 && t.keep_alive_ping_deadline_us.is_none() {
+                t.keep_alive_next_probe_us = Some(now.saturating_add(interval));
+            }
+            if is_srv && idle_us > 0 && empty && no_goaway {
+                t.idle_deadline_us = Some(now.saturating_add(idle_us));
             }
         }
     }
     #[doc = "Drives sans-IO `SETTINGS ACK` timeout, Phase-2 graceful-shutdown fallback, keep-alive `PING` probing/ACK timeout, and server idle/max-age connection rotation at `now_us`, writing any emitted frames into `out`."]
     pub fn poll_timers(&mut self, now_us: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.note_now_us(now_us);
+        let now = self.note_now_us(now_us);
         let (s_to, ka_int, ka_to) = (self.config.settings_ack_timeout_us, self.config.keep_alive_interval_us, self.config.keep_alive_timeout_us);
         if s_to > 0 {
             if self.pending_settings_acks() > 0 {
-                let dl = *self.cold_mut().settings_deadline_us.get_or_insert_with(|| now_us.saturating_add(s_to));
-                ensure!(now_us < dl, H2Error::SettingsTimeout);
-            } else if let Some(c) = self.cold.as_deref_mut() {
-                c.settings_deadline_us = None;
+                let dl = *self.timers_mut().settings_deadline_us.get_or_insert_with(|| now.saturating_add(s_to));
+                ensure!(now < dl, H2Error::SettingsTimeout);
+            } else if let Some(t) = self.timers_mut_existing() {
+                t.settings_deadline_us = None;
             }
         }
-        let ka_ping_dl = self.cold.as_deref().and_then(|c| c.keep_alive_ping_deadline_us);
+        let ka_ping_dl = self.timers().and_then(|t| t.keep_alive_ping_deadline_us);
         if let Some(dl) = ka_ping_dl {
-            ensure!(now_us < dl, H2Error::KeepAliveTimeout);
+            ensure!(now < dl, H2Error::KeepAliveTimeout);
         }
         if self.is_drained() {
-            if let Some(c) = self.cold.as_deref_mut() {
-                c.max_age_grace_deadline_us = None;
+            if let Some(t) = self.timers_mut_existing() {
+                t.max_age_grace_deadline_us = None;
             }
-        } else if let Some(dl) = self.cold.as_deref().and_then(|c| c.max_age_grace_deadline_us) {
-            ensure!(now_us < dl, H2Error::ConnectionAgeGraceExpired);
+        } else if let Some(dl) = self.timers().and_then(|t| t.max_age_grace_deadline_us) {
+            ensure!(now < dl, H2Error::ConnectionAgeGraceExpired);
         }
-        let do_shutdown = self.cold.as_deref().and_then(|c| c.graceful_shutdown_deadline_us).is_some_and(|dl| now_us >= dl);
-        let do_max_age = !do_shutdown && self.local_goaway_last_stream_id == GOAWAY_NONE && self.cold.as_deref().and_then(|c| c.max_age_deadline_us).is_some_and(|dl| now_us >= dl);
-        let do_idle =
-            !do_shutdown && !do_max_age && self.local_goaway_last_stream_id == GOAWAY_NONE && self.active_stream_count() == 0 && self.cold.as_deref().and_then(|c| c.idle_deadline_us).is_some_and(|dl| now_us >= dl);
+        let do_shutdown = self.timers().and_then(|t| t.graceful_shutdown_deadline_us).is_some_and(|dl| now >= dl);
+        let do_max_age = !do_shutdown && self.local_goaway_last_stream_id == GOAWAY_NONE && self.timers().and_then(|t| t.max_age_deadline_us).is_some_and(|dl| now >= dl);
+        let do_idle = !do_shutdown && !do_max_age && self.local_goaway_last_stream_id == GOAWAY_NONE && self.active_stream_count() == 0 && self.timers().and_then(|t| t.idle_deadline_us).is_some_and(|dl| now >= dl);
         let ka_probe = if ka_ping_dl.is_none() && self.keep_alive_probing_enabled() {
-            let probe_at = *self.cold_mut().keep_alive_next_probe_us.get_or_insert_with(|| now_us.saturating_add(ka_int));
-            if now_us >= probe_at {
-                let seq = self.cold.as_deref().map_or(0, |c| c.keep_alive_seq).wrapping_add(1);
+            let probe_at = *self.timers_mut().keep_alive_next_probe_us.get_or_insert_with(|| now.saturating_add(ka_int));
+            if now >= probe_at {
+                let seq = self.timers().map_or(0, |t| t.keep_alive_seq).wrapping_add(1);
                 Some((seq, (0x4B41_0000_0000_0000u64 | (seq & 0x0000_FFFF_FFFF_FFFF)).to_be_bytes()))
             } else {
                 None
@@ -1648,9 +1757,9 @@ impl H2Connection {
         } else {
             if ka_ping_dl.is_none()
                 && ka_int > 0
-                && let Some(c) = self.cold.as_deref_mut()
+                && let Some(t) = self.timers_mut_existing()
             {
-                c.keep_alive_next_probe_us = Some(now_us.saturating_add(ka_int));
+                t.keep_alive_next_probe_us = Some(now.saturating_add(ka_int));
             }
             None
         };
@@ -1658,9 +1767,9 @@ impl H2Connection {
             return Ok(0);
         }
         let prev_goaway = self.local_goaway_last_stream_id;
-        let prev_gs = self.cold.as_deref().map(|c| (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us, c.idle_deadline_us, c.max_age_deadline_us, c.max_age_grace_deadline_us, c.rotation_ping_seq));
+        let prev_gs = self.timers().map(|t| (t.graceful_shutdown_ping, t.graceful_shutdown_deadline_us, t.idle_deadline_us, t.max_age_deadline_us, t.max_age_grace_deadline_us, t.rotation_ping_seq));
         let rot_ping = if do_max_age {
-            let seq = self.cold.as_deref().map_or(0, |c| c.rotation_ping_seq).wrapping_add(1);
+            let seq = self.timers().map_or(0, |t| t.rotation_ping_seq).wrapping_add(1);
             Some((seq, (0x4147_4500_0000_0000u64 | (seq & 0x0000_FFFF_FFFF_FFFF)).to_be_bytes()))
         } else {
             None
@@ -1678,23 +1787,23 @@ impl H2Connection {
         })
         .inspect_err(|_| {
             self.local_goaway_last_stream_id = prev_goaway;
-            if let (Some((ping, dl, idle_dl, age_dl, grace_dl, rot_seq)), Some(c)) = (prev_gs, self.cold.as_deref_mut()) {
-                (c.graceful_shutdown_ping, c.graceful_shutdown_deadline_us, c.idle_deadline_us, c.max_age_deadline_us, c.max_age_grace_deadline_us, c.rotation_ping_seq) = (ping, dl, idle_dl, age_dl, grace_dl, rot_seq);
+            if let (Some((ping, dl, idle_dl, age_dl, grace_dl, rot_seq)), Some(t)) = (prev_gs, self.timers_mut_existing()) {
+                (t.graceful_shutdown_ping, t.graceful_shutdown_deadline_us, t.idle_deadline_us, t.max_age_deadline_us, t.max_age_grace_deadline_us, t.rotation_ping_seq) = (ping, dl, idle_dl, age_dl, grace_dl, rot_seq);
             }
         })?;
         if let Some((seq, _)) = rot_ping {
             let grace = self.config.max_connection_age_grace_us;
-            let c = self.cold_mut();
-            c.rotation_ping_seq = seq;
-            (c.max_age_deadline_us, c.idle_deadline_us) = (None, None);
+            let t = self.timers_mut();
+            t.rotation_ping_seq = seq;
+            (t.max_age_deadline_us, t.idle_deadline_us) = (None, None);
             if grace > 0 {
-                c.max_age_grace_deadline_us = Some(now_us.saturating_add(grace));
+                t.max_age_grace_deadline_us = Some(now.saturating_add(grace));
             }
         }
         if let Some((seq, opaque)) = ka_probe {
-            let c = self.cold_mut();
-            c.keep_alive_seq = seq;
-            (c.keep_alive_opaque, c.keep_alive_ping_deadline_us, c.keep_alive_next_probe_us) = (opaque, (ka_to > 0).then(|| now_us.saturating_add(ka_to)), (ka_to == 0).then(|| now_us.saturating_add(ka_int)));
+            let t = self.timers_mut();
+            t.keep_alive_seq = seq;
+            (t.keep_alive_opaque, t.keep_alive_ping_deadline_us, t.keep_alive_next_probe_us) = (opaque, (ka_to > 0).then(|| now.saturating_add(ka_to)), (ka_to == 0).then(|| now.saturating_add(ka_int)));
         }
         Ok(written)
     }
@@ -1725,13 +1834,15 @@ impl H2Connection {
             if !c.stream_recv_windows.is_empty() {
                 c.stream_recv_windows.remove(sid as u64);
             }
-            if !c.capsule_readers.is_empty()
-                && let Some(r) = c.capsule_readers.remove(sid as u64)
-            {
-                c.capsule_buffered_bytes = c.capsule_buffered_bytes.saturating_sub(r.buffered_len());
-            }
-            if !c.pending_eof_capsules.is_empty() {
-                c.take_pending_eof_capsule(sid);
+            if let Some(cap) = c.capsules.as_deref_mut() {
+                if !cap.capsule_readers.is_empty()
+                    && let Some(r) = cap.capsule_readers.remove(sid as u64)
+                {
+                    cap.capsule_buffered_bytes = cap.capsule_buffered_bytes.saturating_sub(r.buffered_len());
+                }
+                if !cap.pending_eof_capsules.is_empty() {
+                    cap.take_pending_eof(sid);
+                }
             }
         }
     }
@@ -1740,15 +1851,15 @@ impl H2Connection {
     fn on_streams_empty_cold(&mut self) {
         let is_drained = self.is_drained();
         let (is_srv, idle_us, no_goaway) = (self.config.role == H2Role::Server, self.config.max_connection_idle_us, self.local_goaway_last_stream_id == GOAWAY_NONE);
-        if let Some(c) = self.cold.as_deref_mut() {
+        if let Some(t) = self.timers_mut_existing() {
             if is_drained {
-                c.max_age_grace_deadline_us = None;
+                t.max_age_grace_deadline_us = None;
             } else if is_srv
                 && idle_us > 0
                 && no_goaway
-                && let Some(now) = c.last_now_us
+                && let Some(now) = t.last_now_us
             {
-                c.idle_deadline_us = Some(now.saturating_add(idle_us));
+                t.idle_deadline_us = Some(now.saturating_add(idle_us));
             }
         }
     }
@@ -1788,7 +1899,7 @@ impl H2Connection {
         }
     }
     #[inline]
-    fn note_now_us(&mut self, now_us: u64) {
+    fn note_now_us(&mut self, now_us: u64) -> u64 {
         let (s_to, gs_to, is_srv, idle_us, age_us, jitter_pct, active_cnt, no_goaway) = (
             self.config.settings_ack_timeout_us,
             self.config.graceful_shutdown_timeout_us,
@@ -1800,16 +1911,18 @@ impl H2Connection {
             self.local_goaway_last_stream_id == GOAWAY_NONE,
         );
         let c = self.cold_mut();
-        let now = c.last_now_us.map_or(now_us, |p| p.max(now_us));
-        c.last_now_us = Some(now);
-        if s_to > 0 && !c.pending_local_settings.is_empty() && c.settings_deadline_us.is_none() {
-            c.settings_deadline_us = Some(now.saturating_add(s_to));
+        let has_pending_settings = !c.pending_local_settings.is_empty();
+        let t = c.timers_mut();
+        let now = t.last_now_us.map_or(now_us, |p| p.max(now_us));
+        t.last_now_us = Some(now);
+        if s_to > 0 && has_pending_settings && t.settings_deadline_us.is_none() {
+            t.settings_deadline_us = Some(now.saturating_add(s_to));
         }
-        if gs_to > 0 && c.graceful_shutdown_ping.is_some() && c.graceful_shutdown_deadline_us.is_none() {
-            c.graceful_shutdown_deadline_us = Some(now.saturating_add(gs_to));
+        if gs_to > 0 && t.graceful_shutdown_ping.is_some() && t.graceful_shutdown_deadline_us.is_none() {
+            t.graceful_shutdown_deadline_us = Some(now.saturating_add(gs_to));
         }
-        if is_srv && age_us > 0 && !c.max_age_armed {
-            c.max_age_armed = true;
+        if is_srv && age_us > 0 && !t.max_age_armed {
+            t.max_age_armed = true;
             if no_goaway {
                 let dur = if jitter_pct == 0 {
                     age_us
@@ -1823,15 +1936,16 @@ impl H2Connection {
                         age_us.saturating_add(off)
                     }
                 };
-                c.max_age_deadline_us = Some(now.saturating_add(dur));
+                t.max_age_deadline_us = Some(now.saturating_add(dur));
             }
         }
-        if is_srv && idle_us > 0 && active_cnt == 0 && no_goaway && c.idle_deadline_us.is_none() {
-            c.idle_deadline_us = Some(now.saturating_add(idle_us));
+        if is_srv && idle_us > 0 && active_cnt == 0 && no_goaway && t.idle_deadline_us.is_none() {
+            t.idle_deadline_us = Some(now.saturating_add(idle_us));
         }
         if self.rst_stream_count > 0 {
             self.refill_rst_bucket();
         }
+        now
     }
     #[cold]
     #[inline(never)]
@@ -1841,23 +1955,24 @@ impl H2Connection {
             return;
         }
         let Some(c) = self.cold.as_deref_mut() else { return };
-        let Some(now) = c.last_now_us else { return };
-        let Some(last) = c.rst_bucket_last_us else {
-            c.rst_bucket_last_us = Some(now);
+        let Some(t) = c.timers.as_deref_mut() else { return };
+        let Some(now) = t.last_now_us else { return };
+        let Some(last) = t.rst_bucket_last_us else {
+            t.rst_bucket_last_us = Some(now);
             return;
         };
         let elapsed = now.saturating_sub(last);
         if elapsed == 0 {
             return;
         }
-        let total = (elapsed as u128).saturating_mul(cap as u128).saturating_add(c.rst_refill_rem_us as u128);
+        let total = (elapsed as u128).saturating_mul(cap as u128).saturating_add(t.rst_refill_rem_us as u128);
         let refilled = total / (win as u128);
-        c.rst_bucket_last_us = Some(now);
+        t.rst_bucket_last_us = Some(now);
         if refilled >= self.rst_stream_count as u128 {
-            (self.rst_stream_count, c.clean_stream_completions, c.rst_refill_rem_us) = (0, 0, 0);
+            (self.rst_stream_count, c.clean_stream_completions, t.rst_refill_rem_us) = (0, 0, 0);
         } else {
             self.rst_stream_count -= refilled as u32;
-            c.rst_refill_rem_us = (total % (win as u128)) as u64;
+            t.rst_refill_rem_us = (total % (win as u128)) as u64;
         }
     }
     #[cold]
@@ -1867,9 +1982,9 @@ impl H2Connection {
             self.refill_rst_bucket();
         }
         if self.rst_stream_count == 0
-            && let Some(c) = self.cold.as_deref_mut()
+            && let Some(t) = self.timers_mut_existing()
         {
-            (c.rst_bucket_last_us, c.rst_refill_rem_us) = (c.last_now_us, 0);
+            (t.rst_bucket_last_us, t.rst_refill_rem_us) = (t.last_now_us, 0);
         }
         self.rst_stream_count = self.rst_stream_count.saturating_add(1);
         ensure!(self.rst_stream_count <= self.config.max_rst_stream_per_conn, H2Error::RapidResetLimitExceeded);
@@ -1881,16 +1996,30 @@ impl H2Connection {
         let c = self.cold_mut();
         c.pending_local_settings.push_back(pending);
         if s_to > 0
-            && c.settings_deadline_us.is_none()
-            && let Some(now) = c.last_now_us
+            && let Some(t) = c.timers.as_deref_mut()
+            && t.settings_deadline_us.is_none()
+            && let Some(now) = t.last_now_us
         {
-            c.settings_deadline_us = Some(now.saturating_add(s_to));
+            t.settings_deadline_us = Some(now.saturating_add(s_to));
         }
     }
     #[cold]
     #[inline(never)]
     fn cold_mut(&mut self) -> &mut ColdQueues {
-        self.cold.get_or_insert_with(|| Box::new(ColdQueues::default()))
+        let seed = self.streams.hash_seed();
+        self.cold.get_or_insert_with(|| Box::new(ColdQueues::new_with_seed(seed)))
+    }
+    #[inline(always)]
+    fn timers(&self) -> Option<&TimerState> {
+        self.cold.as_deref().and_then(|c| c.timers.as_deref())
+    }
+    #[inline(always)]
+    fn timers_mut_existing(&mut self) -> Option<&mut TimerState> {
+        self.cold.as_deref_mut().and_then(|c| c.timers.as_deref_mut())
+    }
+    #[inline]
+    fn timers_mut(&mut self) -> &mut TimerState {
+        self.cold_mut().timers_mut()
     }
     #[cold]
     #[inline(never)]
@@ -2051,8 +2180,8 @@ impl H2Connection {
                             let mut hdr = [0u8; FRAME_HEADER_LEN];
                             FrameHeader { length: n as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut hdr)?;
                             dst[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-                            if let Some(c) = self.cold.as_deref_mut() {
-                                c.reset_ping_strikes = true;
+                            if let Some(t) = self.timers_mut_existing() {
+                                t.reset_ping_strikes = true;
                             }
                             return Ok((meta, t, FRAME_HEADER_LEN + n));
                         }
@@ -2123,8 +2252,8 @@ impl H2Connection {
                     ob.hpack.commit_tx_log(&log);
                 }
                 ob.hpack.commit_pending_size_updates();
-                if let Some(c) = self.cold.as_deref_mut() {
-                    c.reset_ping_strikes = true;
+                if let Some(t) = self.timers_mut_existing() {
+                    t.reset_ping_strikes = true;
                 }
                 Ok((meta, extra, w))
             }
@@ -2187,8 +2316,8 @@ impl H2Connection {
     fn insert_stream(&mut self, stream_id: u32, init: StreamInit) -> Result<(), H2Error> {
         let e = StreamEntry::new(stream_id, self.active_initial_window_size, self.remote_initial_window_size, if init.method == RequestMethod::Connect { u64::MAX } else { self.config.max_body }, init)?;
         self.queues.insert_stream(&mut self.streams, stream_id, e);
-        if let Some(c) = self.cold.as_deref_mut() {
-            c.idle_deadline_us = None;
+        if let Some(t) = self.timers_mut_existing() {
+            t.idle_deadline_us = None;
         }
         Ok(())
     }
@@ -2355,15 +2484,15 @@ impl H2Connection {
     }
     #[doc = "Sends a `PING` probe to start a PING-RTT BDP measurement window at `now_us`."]
     pub fn send_bdp_ping(&mut self, now_us: u64, opaque_data: [u8; 8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.note_now_us(now_us);
+        let now = self.note_now_us(now_us);
         let w = self.send_ping(opaque_data, false, out)?;
-        self.cold_mut().bdp.start_ping(now_us, opaque_data);
+        self.timers_mut().bdp.start_ping(now, opaque_data);
         Ok(w)
     }
     #[doc = "Transactionally processes a matching `PING ACK` at `now_us` for BDP auto-tuning up to `max_window`."]
     pub fn on_bdp_ping_ack(&mut self, opaque_data: [u8; 8], now_us: u64, max_window: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<u32>, H2Error> {
-        self.note_now_us(now_us);
-        let Some((ping_sent_us, bytes)) = self.cold.as_deref().and_then(|c| c.bdp.match_ack(opaque_data)) else { return Ok(None) };
+        let now = self.note_now_us(now_us);
+        let Some((ping_sent_us, bytes)) = self.timers().and_then(|t| t.bdp.match_ack(opaque_data)) else { return Ok(None) };
         let plan = BdpAckPlan::compute(
             bytes,
             max_window,
@@ -2381,15 +2510,15 @@ impl H2Connection {
         if let Some(st) = plan.stream_iws {
             self.push_pending_local_settings(PendingLocalSettings { initial_window_size: Some((st, st, st)), ..PendingLocalSettings::default() });
         }
-        if let Some(cold) = self.cold.as_mut() {
-            cold.bdp.complete_ack(ping_sent_us, now_us);
+        if let Some(t) = self.timers_mut_existing() {
+            t.bdp.complete_ack(ping_sent_us, now);
         }
         Ok(plan.effective_target())
     }
     #[doc = "Returns the most recent PING-RTT sample in microseconds recorded by [`Self::on_bdp_ping_ack`]."]
     #[inline]
     pub fn last_rtt_us(&self) -> Option<u64> {
-        self.cold.as_deref().and_then(|c| c.bdp.last_rtt_us())
+        self.timers().and_then(|t| t.bdp.last_rtt_us())
     }
     #[doc = "Replenishes the connection (`stream_id == 0`) or stream receive flow-control window."]
     pub fn replenish_recv_window(&mut self, stream_id: u32, increment: u32) -> Result<(), H2Error> {
@@ -2574,8 +2703,8 @@ impl H2Connection {
             }
             Ok(())
         })?;
-        if let Some(c) = self.cold.as_deref_mut() {
-            c.reset_ping_strikes = true;
+        if let Some(t) = self.timers_mut_existing() {
+            t.reset_ping_strikes = true;
         }
         if total > 0 {
             let len = total as i32;
@@ -2667,36 +2796,36 @@ impl H2Connection {
     #[doc = "Returns the most recent value of a peer-advertised extension `SETTINGS` parameter (`SettingId::Unknown(id)`), if stored (capped at 32 distinct IDs)."]
     #[inline]
     pub fn remote_extension_setting(&self, id: u16) -> Option<u32> {
-        self.cold.as_deref().and_then(|c| c.remote_ext_settings.get(id as u64).copied())
+        self.cold.as_deref().and_then(|c| c.ext.as_deref()).and_then(|e| e.remote_ext_settings.get(id as u64).copied())
     }
     #[doc = "Returns a zero-allocation iterator over stored peer extension `(id, value)` `SETTINGS` parameters."]
     #[inline]
     pub fn remote_extension_settings(&self) -> RemoteExtensionSettings<'_> {
-        match self.cold.as_deref() {
-            Some(c) => RemoteExtensionSettings { ids: c.remote_ext_setting_ids.iter(), map: Some(&c.remote_ext_settings) },
+        match self.cold.as_deref().and_then(|c| c.ext.as_deref()) {
+            Some(e) => RemoteExtensionSettings { ids: e.remote_ext_setting_ids.iter(), map: Some(&e.remote_ext_settings) },
             None => RemoteExtensionSettings { ids: [].iter(), map: None },
         }
     }
     #[doc = "Registers an HTTP/2 extension frame type to be delivered as [`H2Event::ExtensionFrame`] instead of [`H2Event::Ignored`]. Rejects core RFC 9113 (`0x00..=0x09`) and built-in handled (`0x0a`, `0x0c`, `0x10`, `0x11`) frame types."]
     pub fn register_extension_frame_type(&mut self, frame_type: u8) -> Result<(), H2Error> {
         ensure!(!is_builtin_frame_type(frame_type), H2Error::ProtocolError);
-        self.cold_mut().extension_frame_mask[(frame_type >> 6) as usize] |= 1u64 << (frame_type & 63);
+        self.cold_mut().ext_mut().extension_frame_mask[(frame_type >> 6) as usize] |= 1u64 << (frame_type & 63);
         Ok(())
     }
     #[doc = "Unregisters a previously registered HTTP/2 extension frame type so future frames revert to [`H2Event::Ignored`]."]
     #[inline]
     pub fn unregister_extension_frame_type(&mut self, frame_type: u8) {
-        if let Some(c) = self.cold.as_deref_mut() {
-            c.extension_frame_mask[(frame_type >> 6) as usize] &= !(1u64 << (frame_type & 63));
+        if let Some(e) = self.cold.as_deref_mut().and_then(|c| c.ext.as_deref_mut()) {
+            e.extension_frame_mask[(frame_type >> 6) as usize] &= !(1u64 << (frame_type & 63));
         }
     }
     #[inline]
     fn is_extension_frame_registered(&self, frame_type: u8) -> bool {
-        self.cold.as_deref().is_some_and(|c| (c.extension_frame_mask[(frame_type >> 6) as usize] & (1u64 << (frame_type & 63))) != 0)
+        self.cold.as_deref().and_then(|c| c.ext.as_deref()).is_some_and(|e| (e.extension_frame_mask[(frame_type >> 6) as usize] & (1u64 << (frame_type & 63))) != 0)
     }
-    #[doc = "Encodes a validated HTTP/2 extension frame into `out`, rejecting core RFC 9113 frame types (`0x00..=0x09`) and enforcing `STREAM_ID_MASK` and `remote_max_frame_size`."]
+    #[doc = "Encodes a validated HTTP/2 extension frame into `out`, rejecting core RFC 9113 (`0x00..=0x09`) and built-in handled (`0x0a`, `0x0c`, `0x10`, `0x11`) frame types and enforcing `STREAM_ID_MASK` and `remote_max_frame_size`."]
     pub fn send_extension_frame(&mut self, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        ensure!(frame_type > 0x09, H2Error::ProtocolError);
+        ensure!(!is_builtin_frame_type(frame_type), H2Error::ProtocolError);
         ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
         ensure!(payload.len() <= self.remote_max_frame_size as usize, H2Error::FrameSizeError);
         encode_frame(&Frame::Unknown { header: FrameHeader { length: payload.len() as u32, frame_type: FrameType::from_u8(frame_type), flags, stream_id }, payload }, out)
@@ -2793,7 +2922,9 @@ impl H2Connection {
         }
         if let Some(c) = self.cold.as_deref_mut() {
             c.pending_local_settings.pop_front();
-            c.settings_deadline_us = c.last_now_us.filter(|_| !c.pending_local_settings.is_empty() && self.config.settings_ack_timeout_us > 0).map(|now| now.saturating_add(self.config.settings_ack_timeout_us));
+            if let Some(t) = c.timers.as_deref_mut() {
+                t.settings_deadline_us = t.last_now_us.filter(|_| !c.pending_local_settings.is_empty() && self.config.settings_ack_timeout_us > 0).map(|now| now.saturating_add(self.config.settings_ack_timeout_us));
+            }
         }
         if let Some(ep) = acked.enable_push {
             self.set_flag(F_LOC_PUSH_DISABLED, !ep);
@@ -2946,7 +3077,7 @@ impl H2Connection {
     #[doc = "Returns total partial RFC 9297 capsule bytes currently buffered across all Extended CONNECT streams."]
     #[inline]
     pub fn capsule_buffered_bytes(&self) -> usize {
-        self.cold.as_deref().map_or(0, |c| c.capsule_buffered_bytes)
+        self.cold.as_deref().and_then(|c| c.capsules.as_deref()).map_or(0, |cap| cap.capsule_buffered_bytes)
     }
     #[doc = "Encodes an RFC 9297 [`Capsule`] directly as `DATA` frame(s) on an active Extended CONNECT `stream_id` with zero intermediate heap allocations."]
     pub fn send_capsule(&mut self, stream_id: u32, capsule: &Capsule<'_>, end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
@@ -2974,9 +3105,9 @@ impl H2Connection {
         let is_active = self.is_extended_connect_stream(stream_id);
         let is_pending_eof = !is_active && self.cold.as_deref_mut().is_some_and(|c| c.take_pending_eof_capsule(stream_id));
         ensure!(is_active || is_pending_eof, H2Error::CapsuleError);
-        let reader = self.cold.as_deref_mut().and_then(|c| {
-            let r = c.capsule_readers.remove(stream_id as u64)?;
-            c.capsule_buffered_bytes = c.capsule_buffered_bytes.saturating_sub(r.buffered_len());
+        let reader = self.cold.as_deref_mut().and_then(|c| c.capsules.as_deref_mut()).and_then(|cap| {
+            let r = cap.capsule_readers.remove(stream_id as u64)?;
+            cap.capsule_buffered_bytes = cap.capsule_buffered_bytes.saturating_sub(r.buffered_len());
             Some(r)
         });
         let max_budget = self.config.max_body.min(1024 * 1024) as usize;
@@ -2999,10 +3130,10 @@ impl H2Connection {
             if reader.buffered_len() > rem_budget {
                 return Err(self.fail_capsule_stream(stream_id));
             }
-            let c = self.cold_mut();
-            c.capsule_buffered_bytes = c.capsule_buffered_bytes.saturating_add(reader.buffered_len());
-            if let Some(prev) = c.capsule_readers.insert(stream_id as u64, reader) {
-                c.capsule_buffered_bytes = c.capsule_buffered_bytes.saturating_sub(prev.buffered_len());
+            let cap = self.cold_mut().capsules_mut();
+            cap.capsule_buffered_bytes = cap.capsule_buffered_bytes.saturating_add(reader.buffered_len());
+            if let Some(prev) = cap.capsule_readers.insert(stream_id as u64, reader) {
+                cap.capsule_buffered_bytes = cap.capsule_buffered_bytes.saturating_sub(prev.buffered_len());
             }
         }
         Ok(())
@@ -3046,7 +3177,7 @@ impl H2Connection {
             0 if length > 0 && raw.sid != 0 && self.streams.get(raw.sid).is_none() && (self.is_goaway_refused(raw.sid) || self.is_locally_reset(raw.sid)) => 13,
             4 if (raw.flags & FrameFlags::ACK) == 0 => 9,
             6 if (raw.flags & FrameFlags::ACK) == 0 => 17,
-            6 if length == 8 && self.cold.as_deref().and_then(|c| c.graceful_shutdown_ping).is_some_and(|p| rest[..8] == p) => 17,
+            6 if length == 8 && self.timers().and_then(|t| t.graceful_shutdown_ping).is_some_and(|p| rest[..8] == p) => 17,
             5 => 13,
             _ => return true,
         };
@@ -3060,16 +3191,16 @@ impl H2Connection {
             return 0;
         }
         match *event {
-            H2Event::Data { data, .. } if !data.is_empty() && !self.cold.as_deref().is_some_and(|c| c.bdp.is_in_flight()) => {
+            H2Event::Data { data, .. } if !data.is_empty() && !self.timers().is_some_and(|t| t.bdp.is_in_flight()) => {
                 let (now, seq) = {
-                    let c = self.cold_mut();
-                    c.bdp_ping_seq = c.bdp_ping_seq.wrapping_add(1);
-                    (c.last_now_us.unwrap_or(0), c.bdp_ping_seq)
+                    let t = self.timers_mut();
+                    t.bdp_ping_seq = t.bdp_ping_seq.wrapping_add(1);
+                    (t.last_now_us.unwrap_or(0), t.bdp_ping_seq)
                 };
                 self.send_bdp_ping(now, (0x4244_5000_0000_0000u64 | (seq & 0x0000_FFFF_FFFF_FFFF)).to_be_bytes(), out).unwrap_or(0)
             }
-            H2Event::Ping { ack: true, opaque_data } if self.cold.as_deref().and_then(|c| c.bdp.match_ack(opaque_data)).is_some() => {
-                let (now, before) = (self.cold.as_deref().and_then(|c| c.last_now_us).unwrap_or(0), out.len());
+            H2Event::Ping { ack: true, opaque_data } if self.timers().and_then(|t| t.bdp.match_ack(opaque_data)).is_some() => {
+                let (now, before) = (self.timers().and_then(|t| t.last_now_us).unwrap_or(0), out.len());
                 if self.on_bdp_ping_ack(opaque_data, now, max_win, out).is_ok() {
                     out.len().saturating_sub(before)
                 } else {
@@ -3132,7 +3263,7 @@ impl H2Connection {
                 let reply = match event {
                     H2Event::Settings { ack: false } => Some(PendingReply::SettingsAck),
                     H2Event::Ping { ack: false, opaque_data } => Some(PendingReply::PingAck(opaque_data)),
-                    H2Event::Ping { ack: true, opaque_data } if self.cold.as_deref().and_then(|c| c.graceful_shutdown_ping) == Some(opaque_data) => {
+                    H2Event::Ping { ack: true, opaque_data } if self.timers().and_then(|t| t.graceful_shutdown_ping) == Some(opaque_data) => {
                         Some(PendingReply::GoAway(self.last_remote_stream_id, ErrorCode::NoError, &[]))
                     }
                     H2Event::PushPromiseCancelled { promised_stream_id, .. } => Some(PendingReply::RstStream(promised_stream_id, ErrorCode::Cancel)),
@@ -3178,31 +3309,34 @@ impl H2Connection {
             Frame::Ping { ack, opaque_data } => {
                 self.record_control_frame()?;
                 if ack {
-                    if let Some(c) = self.cold.as_deref_mut()
-                        && c.keep_alive_ping_deadline_us.is_some()
-                        && c.keep_alive_opaque == opaque_data
+                    let ka_int = self.config.keep_alive_interval_us;
+                    if let Some(t) = self.timers_mut_existing()
+                        && t.keep_alive_ping_deadline_us.is_some()
+                        && t.keep_alive_opaque == opaque_data
                     {
-                        c.keep_alive_ping_deadline_us = None;
-                        if self.config.keep_alive_interval_us > 0 {
-                            c.keep_alive_next_probe_us = c.last_now_us.map(|now| now.saturating_add(self.config.keep_alive_interval_us));
+                        t.keep_alive_ping_deadline_us = None;
+                        if ka_int > 0 {
+                            t.keep_alive_next_probe_us = t.last_now_us.map(|now| now.saturating_add(ka_int));
                         }
                     }
                 } else if self.config.role == H2Role::Server && self.config.keep_alive_min_ping_interval_us > 0 {
                     let min_int = if self.active_stream_count() == 0 && !self.config.keep_alive_permit_without_stream { IDLE_MIN_PING_INTERVAL_US } else { self.config.keep_alive_min_ping_interval_us };
                     let max_strikes = self.config.keep_alive_max_ping_strikes;
-                    if let Some(c) = self.cold.as_deref_mut()
-                        && let Some(now) = c.last_now_us
+                    if let Some(t) = self.timers_mut_existing()
+                        && let Some(now) = t.last_now_us
                     {
-                        if c.reset_ping_strikes {
-                            (c.ping_strikes, c.reset_ping_strikes) = (0, false);
+                        if t.reset_ping_strikes {
+                            (t.ping_strikes, t.reset_ping_strikes) = (0, false);
                         }
-                        if let Some(last) = c.last_peer_ping_us
+                        if let Some(last) = t.last_peer_ping_us
                             && now.saturating_sub(last) < min_int
                         {
-                            c.ping_strikes = c.ping_strikes.saturating_add(1);
-                            ensure!(c.ping_strikes <= max_strikes, H2Error::PingStrikeLimitExceeded);
+                            t.ping_strikes = t.ping_strikes.saturating_add(1);
+                            ensure!(t.ping_strikes <= max_strikes, H2Error::PingStrikeLimitExceeded);
+                        } else {
+                            t.ping_strikes = 0;
                         }
-                        c.last_peer_ping_us = Some(now);
+                        t.last_peer_ping_us = Some(now);
                     }
                 }
                 Ok(H2Event::Ping { ack, opaque_data })
@@ -3389,7 +3523,9 @@ impl H2Connection {
     #[inline(never)]
     fn resolve_request_priority(&mut self, stream_id: u32) -> StreamPriority {
         if let Some(c) = self.cold.as_deref_mut() {
-            c.idle_deadline_us = None;
+            if let Some(t) = c.timers.as_deref_mut() {
+                t.idle_deadline_us = None;
+            }
             if let Some(p) = c.pending_priorities.remove(stream_id as u64) {
                 return p;
             }
@@ -3671,8 +3807,8 @@ impl H2Connection {
             } else if self.control_frame_streak > 0 && data.len() >= 64 {
                 self.control_frame_streak = self.control_frame_streak.saturating_sub((data.len() >> 6) as u32);
             }
-            if let Some(c) = self.cold.as_mut() {
-                c.bdp.record_bytes(data.len());
+            if let Some(t) = self.timers_mut_existing() {
+                t.bdp.record_bytes(data.len());
             }
             return Ok(H2Event::Data { stream_id, data, end_stream });
         }

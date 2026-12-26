@@ -335,14 +335,29 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
                 }
                 return Some((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
             }
-        } else if raw.w0 == 0x0000_0c04 && (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || setting_ok_12(payload)) {
-            return Some((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
-        } else if raw.w0 == 0x0000_0408 {
-            let mut c = [0u8; 4];
-            c.copy_from_slice(payload);
-            let inc = u32::from_be_bytes(c) & STREAM_ID_MASK;
-            if inc != 0 {
-                return Some((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
+        } else {
+            match raw.w0 {
+                0x0000_0004 if (raw.flags & FrameFlags::ACK) != 0 && raw.sid == 0 => {
+                    return Some((Frame::Settings { ack: true, payload }, FRAME_HEADER_LEN));
+                }
+                0x0000_0c04 if (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || setting_ok_12(payload)) => {
+                    return Some((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
+                }
+                0x0000_0408 => {
+                    let inc = be_u32(payload) & STREAM_ID_MASK;
+                    if inc != 0 {
+                        return Some((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
+                    }
+                }
+                0x0000_0806 if raw.sid == 0 => {
+                    let mut opaque_data = [0u8; 8];
+                    opaque_data.copy_from_slice(payload);
+                    return Some((Frame::Ping { ack: (raw.flags & FrameFlags::ACK) != 0, opaque_data }, FRAME_HEADER_LEN + 8));
+                }
+                0x0000_0403 if raw.sid != 0 => {
+                    return Some((Frame::RstStream { stream_id: raw.sid, error_code: ErrorCode::from_u32(be_u32(payload)) }, FRAME_HEADER_LEN + 4));
+                }
+                _ => {}
             }
         }
     }
@@ -497,11 +512,26 @@ fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body:
     let payload_len = prefix.len().checked_add(body.len()).and_then(|n| n.checked_add(if pad_len > 0 { 1 + pad_len as usize } else { 0 })).ok_or(H2Error::FrameSizeError)?;
     ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
     out.reserve(FRAME_HEADER_LEN + payload_len);
-    write_hdr(payload_len, frame_type, flags | flag_if!(pad_len > 0, FrameFlags::PADDED), sid, out)?;
-    if pad_len > 0 {
-        out.try_push(pad_len)?;
-    }
-    if !prefix.is_empty() {
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    FrameHeader { length: payload_len as u32, frame_type, flags: flags | flag_if!(pad_len > 0, FrameFlags::PADDED), stream_id: sid }.encode(&mut hdr)?;
+    if prefix.len() <= 8 {
+        let mut head = [0u8; FRAME_HEADER_LEN + 1 + 8];
+        head[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+        let mut n = FRAME_HEADER_LEN;
+        if pad_len > 0 {
+            head[n] = pad_len;
+            n += 1;
+        }
+        if !prefix.is_empty() {
+            head[n..n + prefix.len()].copy_from_slice(prefix);
+            n += prefix.len();
+        }
+        out.try_extend_from_slice(&head[..n])?;
+    } else {
+        out.try_extend_from_slice(&hdr)?;
+        if pad_len > 0 {
+            out.try_push(pad_len)?;
+        }
         out.try_extend_from_slice(prefix)?;
     }
     out.try_extend_from_slice(body)?;
@@ -602,9 +632,23 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Re
 pub(crate) fn encode_settings_with(settings: &[Setting], out: &mut (impl ByteSink + ?Sized), mut on_setting: impl FnMut(Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
     let payload_len = settings.len().checked_mul(6).ok_or(H2Error::FrameSizeError)?;
     ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
-    out.reserve(FRAME_HEADER_LEN + payload_len);
+    let total = FRAME_HEADER_LEN + payload_len;
+    out.reserve(total);
     write_atomic(out, |out| {
-        write_hdr(payload_len, FrameType::Settings, 0, 0, out)?;
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        FrameHeader { length: payload_len as u32, frame_type: FrameType::Settings, flags: 0, stream_id: 0 }.encode(&mut hdr)?;
+        if let Some(dst) = out.try_claim_slice(total) {
+            dst[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+            let mut off = FRAME_HEADER_LEN;
+            for &s in settings {
+                on_setting(s)?;
+                dst[off..off + 2].copy_from_slice(&s.id.as_u16().to_be_bytes());
+                dst[off + 2..off + 6].copy_from_slice(&s.value.to_be_bytes());
+                off += 6;
+            }
+            return Ok(());
+        }
+        out.try_extend_from_slice(&hdr)?;
         for &s in settings {
             on_setting(s)?;
             let (id, v) = (s.id.as_u16().to_be_bytes(), s.value.to_be_bytes());

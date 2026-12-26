@@ -1735,3 +1735,70 @@ fn trailer_allowlist_accepts_declared_and_rejects_forbidden_or_pseudo() {
     let sc_pseudo = decode_block(&mut enc, &mut dec, &[(b":status", b"200")]);
     assert_eq!(validate_h2_trailers_allowlist(&sc_pseudo, &cfg, &[b":status"]), Err(H2Error::InvalidPseudoHeader));
 }
+
+#[test]
+fn stream_table_retains_small_burst_overflow_and_lowers_mixed_case_and_spill_heads() {
+    use marbhttp_h2::{PriorityScheduler, RequestHead, ResponseHead, StreamPriority};
+
+    // 1. StreamTable retains overflow capacity across <=16 stream bursts, then reclaims after >16 spikes.
+    let mut srv = H2Connection::with_seed(H2Config::new().with_require_preface(false).with_max_concurrent_streams(64), 0xA1B2_C3D4_E5F6_0708);
+    let mut cli = H2Connection::new_client_with_seed(H2Config::new().with_require_preface(false).with_max_concurrent_streams(64), 0x1020_3040_5060_7080);
+    let mut wire = Vec::new();
+    let mut burst_sids = Vec::new();
+    for i in 0..8u32 {
+        wire.clear();
+        let path = format!("/burst/{i}");
+        let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"burst.test"), (b":path", path.as_bytes())], true, &mut wire).unwrap();
+        srv.feed_frame(&wire).unwrap();
+        burst_sids.push(sid);
+    }
+    assert!(srv.has_stream_overflow() && cli.has_stream_overflow());
+    for sid in burst_sids {
+        wire.clear();
+        srv.send_response(sid, &[(b":status", b"200")], true, &mut wire).unwrap();
+        cli.feed_frame(&wire).unwrap();
+    }
+    assert_eq!((srv.active_stream_count(), cli.active_stream_count()), (0, 0));
+    assert!(srv.has_stream_overflow() && cli.has_stream_overflow(), "small <=16 burst overflow should be retained for reuse");
+
+    // 2. Zero-alloc stack path (mixed-case <=32 headers) and cold spill path (>32 mixed-case headers).
+    let mut req = RequestHead::new(b"POST", b"/spill").unwrap().header(b"Host".as_slice(), b"spill.test").unwrap();
+    for i in 0..36u8 {
+        let name = format!("X-Custom-Header-{i:02}");
+        let val = format!("value-{i:02}");
+        req = req.header(name.as_bytes(), val.as_bytes()).unwrap();
+    }
+    wire.clear();
+    let sid = cli.send_request_head(&req, b"https", None, true, &mut wire).unwrap();
+    let H2Event::RequestHeaders { stream_id, head, end_stream: true } = srv.feed_frame(&wire).unwrap().0 else {
+        panic!("expected RequestHeaders");
+    };
+    assert_eq!((stream_id, head.authority(srv.header_scratch()), head.header_count), (sid, Some(b"spill.test".as_slice()), 41));
+    assert_eq!(srv.header_scratch().get(40), Some((b"x-custom-header-35".as_slice(), b"value-35".as_slice())));
+
+    let mut resp = ResponseHead::new(200).unwrap();
+    for i in 0..36u8 {
+        let name = format!("X-Resp-Hdr-{i:02}");
+        let val = format!("rv-{i:02}");
+        resp = resp.header(name.as_bytes(), val.as_bytes()).unwrap();
+    }
+    wire.clear();
+    srv.send_response_head(sid, &resp, true, &mut wire).unwrap();
+    let H2Event::Response { stream_id: rsid, head: rhead, end_stream: true } = cli.feed_frame(&wire).unwrap().0 else {
+        panic!("expected Response");
+    };
+    assert_eq!((rsid, rhead.status, rhead.header_count), (sid, 200, 37));
+    assert_eq!(cli.header_scratch().get(36), Some((b"x-resp-hdr-35".as_slice(), b"rv-35".as_slice())));
+
+    // 3. PriorityScheduler::with_seed schedules streams deterministically.
+    wire.clear();
+    let p1 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.test"), (b":path", b"/low"), (b"priority", b"u=5")], true, &mut wire).unwrap();
+    srv.feed_frame(&wire).unwrap();
+    wire.clear();
+    let p2 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.test"), (b":path", b"/high"), (b"priority", b"u=1, i")], true, &mut wire).unwrap();
+    srv.feed_frame(&wire).unwrap();
+    let mut sched = PriorityScheduler::with_seed(0xDEAD_BEEF_CAFE_BABE);
+    sched.push(p1, StreamPriority::new(5, false));
+    sched.push(p2, StreamPriority::new(1, true));
+    assert_eq!(sched.next_stream(&srv, false), Some(p2));
+}
