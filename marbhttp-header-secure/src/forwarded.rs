@@ -13,7 +13,7 @@ use crate::{
     sink::write_atomic,
     skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows, unescape_quoted_to_sink,
     uri::{self, Authority},
-    validate_quoted_raw, write_quoted_escaped, write_u64_sink, ByteSink, SinkOverflow, Span, StreamCursor, TE_TOKEN_CHARS,
+    write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, SinkOverflow, Span, StreamCursor, TE_TOKEN_CHARS,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -87,7 +87,7 @@ compact_items! {
                     if (self.raw_ext_mask & (1u8 << idx)) != 0 { encode_raw_quoted(v, s)?; } else { encode_param_val(v, s)?; }
                 } ensure!(wrote, ForwardedError::Empty); Ok(())
             }) } }
-    fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> { validate_quoted_raw(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax)?; out.try_push(b'"')?; out.try_extend_from_slice(val)?; Ok(out.try_push(b'"')?) }
+    fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> { write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out) }
     #[doc = "Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation."] pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, ForwardedError> { unescape_quoted_to_sink(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out) }
     fn encode_param_val<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
         if is_tchar(val) { Ok(out.try_extend_from_slice(val)?) } else { write_quoted_escaped(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, out) } }
@@ -98,12 +98,23 @@ compact_items! {
             NodeId::Unknown => out.try_extend_from_slice(b"unknown")?, NodeId::Obfuscated(id) => { ensure!(is_obf(id), ForwardedError::InvalidNode); out.try_extend_from_slice(id)?; }
         } if let Some(p) = node.port { out.try_push(b':')?; match p { NodePort::Numeric(n) => write_u64_sink(n as u64, out)?, NodePort::Obfuscated(o) => { ensure!(is_obf(o), ForwardedError::InvalidNode); out.try_extend_from_slice(o)?; } } }
         if needs_quote { out.try_push(b'"')?; } Ok(()) }
-    #[inline] fn append_with_existing<'a, S: ByteSink + ?Sized, T, I: Iterator<Item = Result<T, ForwardedError>>>(existing: Option<&'a [u8]>, out: &mut S, parse: impl FnOnce(&'a [u8]) -> I, write_new: impl FnOnce(&mut S) -> Result<(), ForwardedError>) -> Result<usize, ForwardedError> {
-        write_atomic(out, |s| { if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) { for el in parse(ex) { el?; } s.try_extend_from_slice(ex)?; s.try_extend_from_slice(b", ")?; } write_new(s) }) }
+    #[inline] fn append_with_existing<'a, S: ByteSink + ?Sized>(existing: Option<&'a [u8]>, out: &mut S, mut step: impl FnMut(&'a [u8]) -> Result<Option<&'a [u8]>, ForwardedError>, write_new: impl FnOnce(&mut S) -> Result<(), ForwardedError>) -> Result<usize, ForwardedError> {
+        write_atomic(out, |s| {
+            if let Some(mut rem) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
+                loop {
+                    let next = step(rem)?;
+                    let consumed = rem.len() - next.map_or(0, <[u8]>::len);
+                    s.try_extend_from_slice(&rem[..consumed])?;
+                    match next { Some(r) => rem = r, None => break }
+                }
+                s.try_extend_from_slice(b", ")?;
+            }
+            write_new(s)
+        }) }
     impl<'a> Iterator for ForwardedIter<'a> { type Item = Result<ForwardedElement<'a>, ForwardedError>; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(Some(ForwardedError::Empty), |r| parse_forwarded_step(r, true)) } }
     impl core::iter::FusedIterator for ForwardedIter<'_> {}
     #[doc = "Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]."] #[inline] pub const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> { ForwardedIter(StreamCursor::new(input)) }
-    #[doc = "Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value."] #[inline] pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> { append_with_existing(existing, out, parse_forwarded, |s| { hop.encode(s)?; Ok(()) }) }
+    #[doc = "Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value."] #[inline] pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> { append_with_existing(existing, out, |r| parse_forwarded_step(r, true).map(|(_, nx)| nx), |s| { hop.encode(s)?; Ok(()) }) }
     #[inline(always)] fn rsplit_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
         let mut i = s.len(); while i >= 8 { i -= 8; let m = _swar::word_has_mask(read_le_u64(s, i).swap_bytes(), delim); if m != 0 { let p = i + 7 - (m.trailing_zeros() >> 3) as usize; return (&s[p + 1..], Some(&s[..p])); } }
         while i > 0 { i -= 1; if s[i] == delim { return (&s[i + 1..], Some(&s[..i])); } } (s, None) }
@@ -118,7 +129,8 @@ compact_items! {
             let (seg, next_rem) = rsplit_byte_swar(rem, b','); let ip = trim_ows(seg); ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode);
             if idx == trusted_proxies { resolved = Some(ip); } idx += 1; match next_rem { Some(r) => rem = r, None => return Ok(resolved) } } }
     #[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."] #[inline] pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
-        let ip = trim_ows(ip); ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode); append_with_existing(existing, out, parse_x_forwarded_for, |s| Ok(s.try_extend_from_slice(ip)?)) }
+        let ip = trim_ows(ip); ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode);
+        append_with_existing(existing, out, |r| { ensure!(!r.is_empty(), ForwardedError::Empty); let (seg, nx) = split_byte_swar(r, b','); ensure!(is_valid_xff_ip(trim_ows(seg)), ForwardedError::InvalidNode); Ok(nx) }, |s| Ok(s.try_extend_from_slice(ip)?)) }
     #[doc = "Parses and validates an `X-Forwarded-Proto` scheme (RFC 3986 scheme syntax)."] #[inline] pub fn parse_x_forwarded_proto(input: &[u8]) -> Result<&[u8], ForwardedError> { let s = trim_ows(input); ensure!(!s.is_empty(), ForwardedError::Empty); ensure!(uri::scheme_valid(s), ForwardedError::InvalidProto); Ok(s) }
     #[doc = "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`."] #[inline] pub fn encode_x_forwarded_proto<S: ByteSink + ?Sized>(proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> { let p = parse_x_forwarded_proto(proto)?; write_atomic(out, |s| Ok(s.try_extend_from_slice(p)?)) }
     #[doc = "Parses and validates an `X-Forwarded-Host` RFC 3986 authority (rejecting empty ports), returning an [`Authority`] whose span offsets are anchored to `input`."] #[inline] pub fn parse_x_forwarded_host(input: &[u8]) -> Result<Authority, ForwardedError> {
@@ -155,5 +167,5 @@ compact_items! {
     impl<'a> Iterator for ViaIter<'a> { type Item = Result<ViaHop<'a>, ForwardedError>; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(Some(ForwardedError::Empty), |r| parse_via_step(r, true)) } }
     impl core::iter::FusedIterator for ViaIter<'_> {}
     #[doc = "Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]."] #[inline] pub const fn parse_via(input: &[u8]) -> ViaIter<'_> { ViaIter(StreamCursor::new(input)) }
-    #[doc = "Transactionally formats or appends a [`ViaHop`] onto an optional existing `Via` value."] #[inline] pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> { append_with_existing(existing, out, parse_via, |s| { hop.encode(s)?; Ok(()) }) }
+    #[doc = "Transactionally formats or appends a [`ViaHop`] onto an optional existing `Via` value."] #[inline] pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> { append_with_existing(existing, out, |r| parse_via_step(r, true).map(|(_, nx)| nx), |s| { hop.encode(s)?; Ok(()) }) }
 }

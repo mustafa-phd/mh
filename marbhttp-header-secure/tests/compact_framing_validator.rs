@@ -403,4 +403,108 @@ mod alloc_tests {
         let rn = encode_http1_response_head_map(200, &resp_map, &cfg, &mut out).unwrap();
         assert_eq!(&out[..rn], b"HTTP/1.1 200 OK\r\nX_Under: 1\r\n\r\n");
     }
+
+    #[test]
+    fn sanitize_hop_by_hop_strips_proxy_auth_and_protects_forwarding_and_framing() {
+        use marbhttp_header_secure::ResponseHead;
+
+        let mut req = RequestHead::new(b"GET", b"/api").unwrap();
+        req.headers_mut().insert(KnownHeader::Host, b"origin.example").unwrap();
+        req.headers_mut().insert(KnownHeader::ContentLength, b"12").unwrap();
+        req.headers_mut().insert(KnownHeader::Authorization, b"Bearer secret").unwrap();
+        req.headers_mut().insert(KnownHeader::Forwarded, b"for=192.0.2.1;proto=https").unwrap();
+        req.headers_mut().insert(KnownHeader::XForwardedFor, b"192.0.2.1").unwrap();
+        req.headers_mut().insert(KnownHeader::XForwardedHost, b"edge.example").unwrap();
+        req.headers_mut().insert(KnownHeader::XForwardedProto, b"https").unwrap();
+        req.headers_mut().insert(KnownHeader::ProxyAuthorization, b"Basic dXNlcjpwYXNz").unwrap();
+        req.headers_mut().insert(KnownHeader::ProxyAuthenticate, b"Basic realm=\"proxy\"").unwrap();
+        req.headers_mut().insert("Keep-Alive", b"timeout=5").unwrap();
+        req.headers_mut().insert("Proxy-Connection", b"keep-alive").unwrap();
+        req.headers_mut().insert("X-Hop-Custom", b"drop-me").unwrap();
+        req.headers_mut().insert("X-Keep-Custom", b"stay").unwrap();
+        req.headers_mut().insert(KnownHeader::Connection, b"keep-alive, X-Hop-Custom, Host, Content-Length, Authorization, Forwarded, X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto").unwrap();
+
+        req.sanitize_hop_by_hop(false);
+
+        // Hop-by-hop + Proxy-Auth* + custom nominated header must be stripped.
+        assert!(!req.headers().contains_key(KnownHeader::Connection));
+        assert!(!req.headers().contains_key("Keep-Alive"));
+        assert!(!req.headers().contains_key("Proxy-Connection"));
+        assert!(!req.headers().contains_key(KnownHeader::ProxyAuthorization));
+        assert!(!req.headers().contains_key(KnownHeader::ProxyAuthenticate));
+        assert!(!req.headers().contains_key("X-Hop-Custom"));
+
+        // Protected framing, auth, and forwarding headers must survive Connection nomination.
+        assert_eq!(req.headers().get(KnownHeader::Host), Some(b"origin.example".as_slice()));
+        assert_eq!(req.headers().get(KnownHeader::ContentLength), Some(b"12".as_slice()));
+        assert_eq!(req.headers().get(KnownHeader::Authorization), Some(b"Bearer secret".as_slice()));
+        assert_eq!(req.headers().get(KnownHeader::Forwarded), Some(b"for=192.0.2.1;proto=https".as_slice()));
+        assert_eq!(req.headers().get(KnownHeader::XForwardedFor), Some(b"192.0.2.1".as_slice()));
+        assert_eq!(req.headers().get(KnownHeader::XForwardedHost), Some(b"edge.example".as_slice()));
+        assert_eq!(req.headers().get(KnownHeader::XForwardedProto), Some(b"https".as_slice()));
+        assert_eq!(req.headers().get("X-Keep-Custom"), Some(b"stay".as_slice()));
+
+        // ResponseHead also unconditionally strips Proxy-Authenticate / Proxy-Authorization.
+        let mut resp = ResponseHead::new(200).unwrap();
+        resp.headers_mut().insert(KnownHeader::ProxyAuthenticate, b"Basic realm=\"corp\"").unwrap();
+        resp.headers_mut().insert(KnownHeader::ProxyAuthorization, b"Basic abc").unwrap();
+        resp.headers_mut().insert(KnownHeader::ContentLength, b"4").unwrap();
+        resp.headers_mut().insert(KnownHeader::Connection, b"Content-Length, X-Resp-Hop").unwrap();
+        resp.headers_mut().insert("X-Resp-Hop", b"bye").unwrap();
+        resp.sanitize_hop_by_hop(false);
+        assert!(!resp.headers().contains_key(KnownHeader::ProxyAuthenticate));
+        assert!(!resp.headers().contains_key(KnownHeader::ProxyAuthorization));
+        assert!(!resp.headers().contains_key(KnownHeader::Connection));
+        assert!(!resp.headers().contains_key("X-Resp-Hop"));
+        assert_eq!(resp.headers().get(KnownHeader::ContentLength), Some(b"4".as_slice()));
+    }
+}
+
+#[test]
+fn hop_by_hop_and_protected_target_predicates_nostd() {
+    use marbhttp_header_secure::{is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header};
+
+    for kh in [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Te, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade] {
+        assert!(is_hop_by_hop_known(kh));
+        assert!(is_hop_by_hop_header(kh.as_bytes()));
+    }
+    assert!(is_hop_by_hop_header(b"Keep-Alive"));
+    assert!(is_hop_by_hop_header(b"Proxy-Connection"));
+    assert!(is_hop_by_hop_header(b"Proxy-Authenticate"));
+    assert!(is_hop_by_hop_header(b"PROXY-AUTHORIZATION"));
+    assert!(!is_hop_by_hop_known(KnownHeader::Host));
+    assert!(!is_hop_by_hop_header(b"Authorization"));
+
+    for name in [b"Forwarded".as_slice(), b"x-forwarded-for", b"X-FORWARDED-HOST", b"X-Forwarded-Proto"] {
+        assert!(is_protected_forwarding_header(name));
+        assert!(is_protected_connection_target(name));
+    }
+    for name in [b"Host".as_slice(), b"Content-Length", b"Authorization"] {
+        assert!(!is_protected_forwarding_header(name));
+        assert!(is_protected_connection_target(name));
+    }
+    assert!(!is_protected_connection_target(b"X-Custom-Hop"));
+    assert!(!is_protected_connection_target(b"Keep-Alive"));
+}
+
+#[test]
+fn swar_canonical_helper_exports() {
+    assert!(_swar::is_standard_method(b"GET"));
+    assert!(_swar::is_standard_method(b"CONNECT"));
+    assert!(_swar::is_standard_method(b"OPTIONS"));
+    assert!(!_swar::is_standard_method(b"get"));
+    assert!(!_swar::is_standard_method(b"PURGE"));
+
+    assert_eq!(_swar::te_list_line(b"gzip, chunked"), Some(true));
+    assert_eq!(_swar::te_list_line(b"chunked"), Some(true));
+    assert_eq!(_swar::te_list_line(b"gzip"), Some(false));
+    assert_eq!(_swar::te_list_line(b"chunked, gzip"), None);
+    assert_eq!(_swar::te_list_line(b""), None);
+
+    assert!(_swar::no_body_status(100));
+    assert!(_swar::no_body_status(199));
+    assert!(_swar::no_body_status(204));
+    assert!(_swar::no_body_status(304));
+    assert!(!_swar::no_body_status(200));
+    assert!(!_swar::no_body_status(404));
 }

@@ -217,7 +217,7 @@ compact_items! {
         #[doc = "Clears all indexed tags while retaining allocation."] #[inline] pub fn clear(&mut self) { self.buckets.fill([0, 0]); }
         #[doc = "Inserts `tag` (non-zero, e.g. `abs_idx + 1`) into the 2-way bucket selected by `hash`."] #[inline(always)] pub fn insert(&mut self, hash: usize, tag: u64) { if self.buckets.is_empty() { self.buckets.resize(self.bucket_count, [0, 0]); } let b = hash & (self.bucket_count - 1); self.buckets[b] = [tag, self.buckets[b][0]]; }
         #[doc = "Returns the 2 candidate tags `[newest, older]` for `hash` (or `[0, 0]` if empty)."] #[inline(always)] pub fn get(&self, hash: usize) -> [u64; 2] { if self.buckets.is_empty() { [0, 0] } else { self.buckets[hash & (self.bucket_count - 1)] } } }
-    #[inline(always)] const fn int_bucket(key: u64, seed: u64, mask: usize) -> usize { let r = ((key ^ seed) as u128).wrapping_mul(seed as u128); (((r as u64) ^ ((r >> 64) as u64)) as usize) & mask }
+    #[inline(always)] const fn int_bucket(key: u64, seed: u64, mask: usize) -> usize { (crate::wymix(key ^ seed, seed) as usize) & mask }
     #[inline(always)] pub(crate) fn find_empty_slot(keys: &[u64], seed: u64, key: u64) -> usize { let (mask, mut i) = (keys.len() - 1, int_bucket(key, seed, keys.len() - 1)); while keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; } i }
     #[derive(Clone, Debug, Default)] pub(crate) struct KeyTable { pub(crate) keys: Vec<u64>, pub(crate) len: usize, pub(crate) seed: u64 }
     impl KeyTable {

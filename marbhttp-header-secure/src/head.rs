@@ -21,10 +21,53 @@
 //! ```
 
 use crate::{
-    canonical_reason, classify_known_header, compact_items, encode_http1_request_head_map, encode_http1_response_head_map, ensure, eq_ascii_ci_fast, trim_ows, validate::validate_method_slice, ByteSink, HeaderKey,
-    HeaderMap, Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError,
+    canonical_reason, classify_known_header, compact_items, encode_http1_request_head_map, encode_http1_response_head_map, ensure, eq_ascii_ci_fast, is_hop_by_hop_known,
+    known_header::is_protected_connection_target_known, trim_ows, validate::validate_method_slice, ByteSink, HeaderKey, HeaderMap, Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError,
 };
 use alloc::vec::Vec;
+
+macro_rules! impl_head_map_methods {
+    ($kind:literal) => {
+        #[doc = concat!("Inserts or replaces a header entry on this ", $kind, " head.")]
+        #[inline]
+        pub fn header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
+            self.headers.insert(name, value)?;
+            Ok(self)
+        }
+        #[doc = concat!("Appends a header entry to this ", $kind, " head without removing existing values.")]
+        #[inline]
+        pub fn append_header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
+            self.headers.append(name, value)?;
+            Ok(self)
+        }
+        #[doc = "Replaces the underlying [`HeaderMap`]."]
+        #[inline]
+        pub fn with_headers(mut self, headers: HeaderMap) -> Self {
+            self.headers = headers;
+            self
+        }
+        #[doc = concat!("Returns a shared reference to the ", $kind, " [`HeaderMap`].")]
+        #[inline(always)]
+        pub const fn headers(&self) -> &HeaderMap {
+            &self.headers
+        }
+        #[doc = concat!("Returns a mutable reference to the ", $kind, " [`HeaderMap`].")]
+        #[inline(always)]
+        pub const fn headers_mut(&mut self) -> &mut HeaderMap {
+            &mut self.headers
+        }
+        #[doc = "Consumes this builder and returns the owned [`HeaderMap`]."]
+        #[inline]
+        pub fn into_headers(self) -> HeaderMap {
+            self.headers
+        }
+        #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers in place."]
+        #[inline]
+        pub fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) {
+            sanitize_hop_by_hop(&mut self.headers, keep_te_trailers);
+        }
+    };
+}
 
 compact_items! {
     #[inline] fn te_has_trailers(headers: &HeaderMap) -> bool {
@@ -35,7 +78,7 @@ compact_items! {
         }
         false
     }
-    #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.\n\nRemoves `Connection` plus all field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`)."]
+    #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.\n\nRemoves `Connection` plus non-protected field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection` tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`)."]
     pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
         let mut extra_known: u128 = 0;
         let mut extra_buf: Vec<u8> = Vec::new();
@@ -46,7 +89,7 @@ compact_items! {
                     let tok = trim_ows(raw);
                     if tok.is_empty() { continue; }
                     if let Some(kh) = classify_known_header(tok) {
-                        if !matches!(kh, KnownHeader::Connection | KnownHeader::Te | KnownHeader::Trailer | KnownHeader::TransferEncoding | KnownHeader::Upgrade) {
+                        if !is_hop_by_hop_known(kh) && !is_protected_connection_target_known(kh) {
                             extra_known |= 1u128 << kh.index();
                         }
                     } else if !eq_ascii_ci_fast(tok, b"close") && !eq_ascii_ci_fast(tok, b"keep-alive") && !eq_ascii_ci_fast(tok, b"proxy-connection") {
@@ -60,6 +103,8 @@ compact_items! {
         headers.remove(KnownHeader::Connection);
         headers.remove(b"keep-alive");
         headers.remove(b"proxy-connection");
+        headers.remove(KnownHeader::ProxyAuthenticate);
+        headers.remove(KnownHeader::ProxyAuthorization);
         headers.remove(KnownHeader::Trailer);
         headers.remove(KnownHeader::TransferEncoding);
         headers.remove(KnownHeader::Upgrade);
@@ -90,24 +135,9 @@ compact_items! {
             crate::uri::validate_target(t, m, crate::Span { off: 0, len: tlen }, None, cfg.max_target, cfg.allow_browser_target)?;
             Ok(Self { method: m.to_vec(), target: t.to_vec(), headers: HeaderMap::new() })
         }
-        #[doc = "Inserts or replaces a header entry on this request head."]
-        #[inline] pub fn header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-            self.headers.insert(name, value)?;
-            Ok(self)
-        }
-        #[doc = "Appends a header entry to this request head without removing existing values."]
-        #[inline] pub fn append_header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-            self.headers.append(name, value)?;
-            Ok(self)
-        }
-        #[doc = "Replaces the underlying [`HeaderMap`]."]
-        #[inline] pub fn with_headers(mut self, headers: HeaderMap) -> Self { self.headers = headers; self }
+        impl_head_map_methods!("request");
         #[doc = "Returns the request method bytes."] #[inline(always)] pub fn method(&self) -> &[u8] { &self.method }
         #[doc = "Returns the request target bytes."] #[inline(always)] pub fn target(&self) -> &[u8] { &self.target }
-        #[doc = "Returns a shared reference to the request [`HeaderMap`]."] #[inline(always)] pub const fn headers(&self) -> &HeaderMap { &self.headers }
-        #[doc = "Returns a mutable reference to the request [`HeaderMap`]."] #[inline(always)] pub const fn headers_mut(&mut self) -> &mut HeaderMap { &mut self.headers }
-        #[doc = "Consumes this builder and returns the owned [`HeaderMap`]."] #[inline] pub fn into_headers(self) -> HeaderMap { self.headers }
-        #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers in place."] #[inline] pub fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) { sanitize_hop_by_hop(&mut self.headers, keep_te_trailers); }
         #[doc = "Validates against `cfg` and encodes this HTTP/1.1 request head into `out` atomically."]
         #[inline] pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
             encode_http1_request_head_map(&self.method, &self.target, &self.headers, cfg, out)
@@ -123,24 +153,9 @@ compact_items! {
             ensure!((100..=599).contains(&status), SecureError::Parse(ParseError::Invalid));
             Ok(Self { status, headers: HeaderMap::new() })
         }
-        #[doc = "Inserts or replaces a header entry on this response head."]
-        #[inline] pub fn header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-            self.headers.insert(name, value)?;
-            Ok(self)
-        }
-        #[doc = "Appends a header entry to this response head without removing existing values."]
-        #[inline] pub fn append_header<K: HeaderKey>(mut self, name: K, value: impl AsRef<[u8]>) -> Result<Self, SecureError> {
-            self.headers.append(name, value)?;
-            Ok(self)
-        }
-        #[doc = "Replaces the underlying [`HeaderMap`]."]
-        #[inline] pub fn with_headers(mut self, headers: HeaderMap) -> Self { self.headers = headers; self }
+        impl_head_map_methods!("response");
         #[doc = "Returns the numeric HTTP status code (`100..=599`)."] #[inline(always)] pub const fn status(&self) -> u16 { self.status }
         #[doc = "Returns the canonical RFC 9110 reason phrase for [`Self::status`]."] #[inline(always)] pub const fn reason(&self) -> &'static str { canonical_reason(self.status) }
-        #[doc = "Returns a shared reference to the response [`HeaderMap`]."] #[inline(always)] pub const fn headers(&self) -> &HeaderMap { &self.headers }
-        #[doc = "Returns a mutable reference to the response [`HeaderMap`]."] #[inline(always)] pub const fn headers_mut(&mut self) -> &mut HeaderMap { &mut self.headers }
-        #[doc = "Consumes this builder and returns the owned [`HeaderMap`]."] #[inline] pub fn into_headers(self) -> HeaderMap { self.headers }
-        #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers in place."] #[inline] pub fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) { sanitize_hop_by_hop(&mut self.headers, keep_te_trailers); }
         #[doc = "Validates against `cfg` and encodes this HTTP/1.1 response head into `out` atomically."]
         #[inline] pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
             encode_http1_response_head_map(self.status, &self.headers, cfg, out)
