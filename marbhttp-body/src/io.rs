@@ -421,7 +421,7 @@ compact_items! {
     #[derive(Debug)] pub struct ReadBody<R, const BUF: usize = 8192> { inner: R, remaining: Option<u64>, scratch: std::vec::Vec<u8>, eof: bool }
     impl<R, const BUF: usize> ReadBody<R, BUF> {
         #[doc = "Wraps `inner` into a streaming [`Body`] with unbounded [`SizeHint`]."] #[inline(always)] pub const fn new(inner: R) -> Self { Self { inner, remaining: None, scratch: std::vec::Vec::new(), eof: false } }
-        #[doc = "Wraps `inner` into a streaming [`Body`] capped at `len` bytes with an exact [`SizeHint`]."] #[inline(always)] pub const fn with_exact_len(inner: R, len: u64) -> Self { Self { inner, remaining: Some(len), scratch: std::vec::Vec::new(), eof: len == 0 } }
+        #[doc = "Wraps `inner` into a streaming [`Body`] enforcing an exact `len`-byte payload with an exact [`SizeHint`] (returning an error on premature EOF or excess trailing bytes)."] #[inline(always)] pub const fn with_exact_len(inner: R, len: u64) -> Self { Self { inner, remaining: Some(len), scratch: std::vec::Vec::new(), eof: false } }
         #[doc = "Returns a shared reference to the underlying reader."] #[inline(always)] pub const fn get_ref(&self) -> &R { &self.inner }
         #[doc = "Returns a mutable reference to the underlying reader."] #[inline(always)] pub const fn get_mut(&mut self) -> &mut R { &mut self.inner }
         #[doc = "Unwraps and returns the underlying reader."] #[inline(always)] pub fn into_inner(self) -> R { self.inner }
@@ -432,7 +432,13 @@ compact_items! {
             if self.eof { return Ok(None); }
             let cap = BUF.max(1);
             let max_read = match self.remaining {
-                Some(0) => { self.eof = true; return Ok(None); }
+                Some(0) => {
+                    let mut probe = [0u8; 1];
+                    let n = read_no_intr(&mut self.inner, &mut probe)?;
+                    self.eof = true;
+                    if n > 0 { return Err(to_io_err(ErrorKind::InvalidData, crate::BodyError::BodyTooLarge)); }
+                    return Ok(None);
+                }
                 Some(rem) => rem.min(cap as u64) as usize,
                 None => cap,
             };
@@ -445,18 +451,15 @@ compact_items! {
             let n = read_no_intr(&mut self.inner, &mut self.scratch[..want])?;
             if n == 0 {
                 self.eof = true;
-                if self.remaining.is_some() {
+                if let Some(rem) = self.remaining {
                     self.remaining = Some(0);
-                    return Err(io::Error::new(ErrorKind::UnexpectedEof, "unexpected EOF before exact body length"));
+                    if rem > 0 { return Err(to_io_err(ErrorKind::UnexpectedEof, crate::BodyError::Incomplete)); }
                 }
                 return Ok(None);
             }
             if let Some(rem) = &mut self.remaining {
                 *rem = rem.saturating_sub(n as u64);
-                if *rem == 0 {
-                    self.eof = true;
-                    if n == self.scratch.len() { return Ok(Some(BodyFrame::Data(core::mem::take(&mut self.scratch)))); }
-                }
+                if *rem == 0 && n == self.scratch.len() { return Ok(Some(BodyFrame::Data(core::mem::take(&mut self.scratch)))); }
             } else if n == want && want < max_read {
                 let next_len = want.saturating_mul(4).min(max_read);
                 let out = self.scratch[..n].to_vec();

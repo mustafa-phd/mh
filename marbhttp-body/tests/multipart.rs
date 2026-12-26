@@ -1013,5 +1013,76 @@ mod multipart_relocated_and_api_coverage {
             assert_eq!(parts.len(), 10);
             for (i, p) in parts.iter().enumerate() { assert_eq!((p.name_str(), p.body_str().unwrap()), (Some(format!("k{i}").as_str()), format!("val_{i}").as_str())); }
         }
+
+        #[cfg(feature = "alloc")] #[test] fn multipart_constraints_full_public_api_coverage() {
+            use marbhttp_body::multipart::{FieldRule, MultipartConstraints, MultipartFieldRules};
+
+            let def = MultipartConstraints::default();
+            assert!(def.is_empty() && !def.is_allowlist_only() && !def.contains(b"x") && def.max_body_for(b"x").is_none());
+
+            let mut c = MultipartConstraints::with_capacity(4, 32).with_allowlist_only(true);
+            assert!(c.is_empty() && c.is_allowlist_only());
+            c.set_allowlist_only(false);
+            assert!(!c.is_allowlist_only());
+            c.add_field(b"doc", Some(1024));
+            assert_eq!((c.len(), c.contains(b"doc"), c.max_body_for(b"doc")), (1, true, Some(Some(1024))));
+            // allow_field does not overwrite an existing per-field cap, whereas add_field does.
+            let mut c = c.allow_field("doc").with_field_rule(FieldRule::new(b"sig").with_max_body(64));
+            assert_eq!((c.max_body_for(b"doc"), c.max_body_for(b"sig")), (Some(Some(1024)), Some(Some(64))));
+            c.add_field(b"doc", Some(512));
+            assert_eq!(c.max_body_for(b"doc"), Some(Some(512)));
+
+            let c_seed = MultipartConstraints::with_seed(0x1234).with_field_limit("doc", 512).with_field_limit("sig", 64);
+            assert_eq!(c, c_seed);
+
+            let c_cap_seed = MultipartConstraints::with_capacity_and_seed(2, 16, 0x5678).with_field_limit("doc", 512).with_field_limit("sig", 64);
+            assert_eq!(c, c_cap_seed);
+
+            let rules = [FieldRule::new(b"doc").with_max_body(512), FieldRule::new(b"sig").with_max_body(64)];
+            let from_rules = MultipartConstraints::from_field_rules(MultipartFieldRules::new(&rules).with_allowlist_only(true));
+            assert!(from_rules.is_allowlist_only() && from_rules.len() == 2 && from_rules.max_body_for(b"doc") == Some(Some(512)));
+        }
+
+        #[cfg(feature = "std")] #[test] fn multipart_writer_validates_random_boundary_before_emitting() {
+            use marbhttp_body::multipart::{MultipartStreamEncoder, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};
+            use marbhttp_header_secure::ByteSink;
+
+            struct BadBoundaryEncoder(&'static [u8]);
+            impl MultipartStreamEncoder for BadBoundaryEncoder {
+                fn boundary(&self) -> &[u8] { self.0 }
+                fn wire_written(&self) -> u64 { 0 }
+                fn is_finished(&self) -> bool { false }
+                fn content_type_len(&self) -> usize { 30 + self.0.len() }
+                fn write_content_type<S: ByteSink + ?Sized>(&self, _: &mut S) -> Result<usize, MultipartError> { Ok(0) }
+                fn start_part<'a, S: ByteSink + ?Sized>(&mut self, _: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, _: &mut S) -> Result<usize, MultipartError> { Ok(0) }
+                fn start_form_part<'a, S: ByteSink + ?Sized>(&mut self, _: &[u8], _: Option<&[u8]>, _: Option<&[u8]>, _: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, _: &mut S) -> Result<usize, MultipartError> { Ok(0) }
+                fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(&mut self, _: &[u8], _: Option<&[u8]>, _: Option<&[u8]>, _: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, _: &mut S) -> Result<usize, MultipartError> { Ok(0) }
+                fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(&mut self, _: &[u8], _: Option<&str>, _: Option<&[u8]>, _: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, _: &mut S) -> Result<usize, MultipartError> { Ok(0) }
+                fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, _: &[u8], _: u64, _: u64, _: u64, _: &mut S) -> Result<usize, MultipartError> { Ok(0) }
+                fn write_body<S: ByteSink + ?Sized>(&mut self, _: &[u8], _: &mut S) -> Result<usize, MultipartError> { Ok(0) }
+                fn finish<S: ByteSink + ?Sized>(&mut self, _: &mut S) -> Result<usize, MultipartError> { Ok(0) }
+            }
+            impl RandomBoundaryEncoder for BadBoundaryEncoder {
+                fn from_random_bytes_default(_: [u8; 30]) -> Self { Self(b"bad\r\nboundary") }
+            }
+
+            let over70: &'static [u8] = &[b'a'; 71];
+            for bad in [b"".as_slice(), over70, b"trailing ", b"bad\r\nboundary", b"bad\"quote"] {
+                let mut mw = MultipartWriter::from_encoder(Vec::new(), BadBoundaryEncoder(bad));
+                let mut ct_buf = Vec::new();
+                assert_eq!(mw.write_content_type(&mut ct_buf), Err(MultipartError::InvalidBoundary));
+                assert!(mw.content_type().is_empty());
+                assert!(matches!(mw.start_part([]), Err(MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
+                assert!(matches!(mw.start_form_part(b"k", None, None, []), Err(MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
+                assert!(matches!(mw.start_form_part_escaped(b"k", None, None, []), Err(MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
+                assert!(matches!(mw.start_form_part_utf8(b"k", None, None, []), Err(MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
+                assert!(matches!(mw.start_byterange_part(b"text/plain", 0, 1, 2), Err(MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
+                assert!(matches!(mw.finish(), Err(MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
+            }
+
+            let mw_rand: MultipartWriter<Vec<u8>, BadBoundaryEncoder> = MultipartWriter::with_random_boundary(Vec::new());
+            assert!(mw_rand.content_type().is_empty());
+            assert!(matches!(mw_rand.finish(), Err(MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
+        }
     }
 }

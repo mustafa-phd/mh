@@ -305,5 +305,30 @@ marbhttp_header_secure::compact_items! {
             assert_eq!(v, b"bytes 0-99/200".as_slice());
             assert_eq!(percent_encode_cow(b"a b", EncodeSet::Unreserved).as_ref(), b"a%20b");
             assert_eq!(form_decode_cow(b"a+b").unwrap().as_ref(), b"a b");
+        }
+        #[test] fn offered_indexed_negotiation_and_combinable_headers() {
+            use marbhttp_header::{
+                cond::CacheControl,
+                decode_combined,
+                media::{Accept, AcceptEncoding, AcceptLanguage, ContentCoding, OfferedLanguages, OfferedMedia},
+            };
+            let offered_m = OfferedMedia::new(&[b"text/html", b"application/json", b"application/xml", b"text/plain", b"image/webp"]);
+            assert_eq!(offered_m.len(), 5);
+            assert!(!offered_m.is_empty());
+            let acc = Accept::parse(b"text/plain;q=0.2, application/json;q=0.9, text/html;q=0.8").unwrap();
+            assert_eq!(acc.negotiate_offered(&offered_m), Some(b"application/json".as_slice()));
+
+            let offered_l = OfferedLanguages::new(&[b"fr-FR", b"de-DE", b"es-ES", b"en-GB", b"en-US", b"ja-JP"]);
+            assert_eq!(offered_l.len(), 6);
+            assert!(!offered_l.is_empty());
+            let al = AcceptLanguage::parse(b"da, en-gb;q=0.8, en;q=0.7, de;q=0.5").unwrap();
+            assert_eq!(al.negotiate_offered(&offered_l), Some(b"en-GB".as_slice()));
+
+            let cc = decode_combined::<CacheControl>([b"public, max-age=60".as_slice(), b"must-revalidate, s-maxage=300"].into_iter()).unwrap().unwrap();
+            assert!(cc.public() && cc.must_revalidate() && cc.max_age == Some(60) && cc.s_maxage == Some(300));
+
+            let ae = decode_combined::<AcceptEncoding>([b"gzip;q=0.5".as_slice(), b"br;q=0.9, deflate;q=0"].into_iter()).unwrap().unwrap();
+            assert!(ae.gzip() && ae.br() && !ae.deflate() && ae.is_rejected(AcceptEncoding::DEFLATE));
+            assert_eq!(ae.negotiate(&[ContentCoding::Gzip, ContentCoding::Br, ContentCoding::Deflate]), Some(ContentCoding::Br));
         } }
 }

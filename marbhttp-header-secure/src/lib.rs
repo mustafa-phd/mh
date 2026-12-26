@@ -36,6 +36,7 @@ mod arena;
 pub mod auth;
 #[doc(hidden)]
 pub mod binary_http;
+pub mod browser_sec;
 mod codec;
 pub mod content_disposition;
 pub mod cookie;
@@ -79,7 +80,7 @@ pub use range::{format_content_range, format_unsatisfied_content_range, parse_co
 #[cfg(feature = "alloc")]
 pub use sink::BoundedVecSink;
 pub use sink::{ByteSink, SinkOverflow, SliceSink};
-pub use typed::{TypedHeader, TypedHeaderName, TypedInsertError};
+pub use typed::{decode_combined, CombinableTypedHeader, TypedHeader, TypedHeaderName, TypedInsertError};
 pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
 pub use validate::{
     is_forbidden_trailer_known, is_forbidden_trailer_name, validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers,
@@ -210,10 +211,8 @@ pub mod _swar {
     #[doc = "200-byte two-digit ASCII decimal lookup table (`00`..`99`)."] pub const DEC_PAIRS: &[u8; 200] = super::DEC_PAIRS;
     #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) }
     #[doc = "Formats `v` as ASCII decimal into `dst`, returning the number of bytes written or `None` if `dst` is too small."] #[inline(always)] pub fn write_u64_slice(v: u64, dst: &mut [u8]) -> Option<usize> {
-        let mut buf = [0u8; 20];
-        let start = super::fmt_u64_back(v, &mut buf);
-        let n = 20 - start;
-        dst.get_mut(..n)?.copy_from_slice(&buf[start..]);
+        let n = u64_dec_len(v) as usize;
+        super::fmt_u64_back(v, dst.get_mut(..n)?);
         Some(n) }
     #[doc = "Returns `true` when `b` is a forbidden RFC 9110 control byte (`< 0x20` except `\\t`, or `0x7F`)."] #[inline(always)] pub const fn is_ctl_byte(b: u8) -> bool { super::is_ctl_byte(b) }
     #[doc = "Returns `true` when `b` is a valid HTTP/1.x field-value byte (strict RFC 9110 or relaxed non-NUL/CR/LF)."] #[inline(always)] pub const fn is_val_byte(b: u8, relaxed: bool) -> bool { if relaxed { b != 0 && b != b'\r' && b != b'\n' } else { !super::is_ctl_byte(b) } }
@@ -311,6 +310,7 @@ compact_items! {
             else { bail_if!(bad(b), ctl_err); on_slice(&raw[next..next + 1])?; i = next + 1; }
         } Ok(()) }
     #[inline(always)] pub(crate) fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<usize, E> {
+        if out.is_unbounded() { out.reserve(raw.len()); }
         sink::write_atomic(out, |s| walk_quoted_chunks(raw, bad, ctl_err, syn_err, |seg| Ok(s.try_extend_from_slice(seg)?))) }
     pub(crate) const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
     #[inline(always)] pub(crate) fn fmt_u64_back(mut u: u64, buf: &mut [u8]) -> usize {

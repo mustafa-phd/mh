@@ -97,6 +97,7 @@ pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
     t
 };
 
+const STATIC_LEN: usize = STATIC_RAW.len();
 const STATIC_FAST_CAP: usize = 6;
 const NO_REQ_TABLE_SIZE_UPDATE: usize = usize::MAX;
 const DYN_META_IS_PRIORITY: u8 = 1 << 7;
@@ -351,8 +352,8 @@ const fn static_name_slot(name: &[u8]) -> usize {
 }
 static STATIC_NAME_HASH: [u8; 128] = {
     let (mut t, mut i) = ([0u8; 128], 14usize);
-    while i < STATIC_TABLE.len() {
-        let s = static_name_slot(STATIC_TABLE[i].0);
+    while i < STATIC_LEN {
+        let s = static_name_slot(STATIC_RAW[i].0);
         assert!(t[s] == 0);
         t[s] = (i + 1) as u8;
         i += 1;
@@ -401,6 +402,12 @@ fn find_static_pseudo(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
     }
 }
 #[inline(always)]
+fn static_name_at(idx: usize) -> &'static [u8] {
+    let m = STATIC_META_U32[idx];
+    let (off, nl) = ((m & 0xFFF) as usize, ((m >> 12) & 0x3F) as usize);
+    &STATIC_PACKED_BUF[off..off + nl]
+}
+#[inline(always)]
 fn find_static(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
     if name.len() < 3 {
         return None;
@@ -408,7 +415,7 @@ fn find_static(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
         return find_static_pseudo(name, value);
     }
     let idx = STATIC_NAME_HASH[static_name_slot(name)] as usize;
-    (idx != 0 && eq_bytes_swar(STATIC_TABLE[idx - 1].0, name)).then(|| (idx, if idx == 16 { eq_bytes_swar(value, b"gzip, deflate") } else { value.is_empty() }))
+    (idx != 0 && eq_bytes_swar(static_name_at(idx), name)).then(|| (idx, if idx == 16 { eq_bytes_swar(value, b"gzip, deflate") } else { value.is_empty() }))
 }
 #[inline(always)]
 const fn static_entry_meta(index: usize) -> (usize, usize, usize, u8, u8) {
@@ -569,7 +576,7 @@ impl<'a> TxPendingLog<'a> {
             i -= 1;
             let p = self.get(i);
             if p.name.len() == name.len() && p.value.len() == value.len() && eq_bytes_swar(p.value, value) && eq_bytes_swar(p.name, name) {
-                return Some(STATIC_TABLE.len() + 1 + (self.len - 1 - i));
+                return Some(STATIC_LEN + 1 + (self.len - 1 - i));
             }
         }
         None
@@ -584,7 +591,7 @@ impl<'a> TxPendingLog<'a> {
             i -= 1;
             let p = self.get(i);
             if p.name.len() == name.len() && eq_bytes_swar(p.name, name) {
-                return Some(STATIC_TABLE.len() + 1 + (self.len - 1 - i));
+                return Some(STATIC_LEN + 1 + (self.len - 1 - i));
             }
         }
         None
@@ -1062,16 +1069,9 @@ impl HpackDecoder {
     #[doc = "Creates a new HPACK decoder with an explicit `no_std` CSPRNG hash seed for HashDoS resistance parity with [`marbhttp_header_secure::HeaderMap::with_seed`]."]
     #[inline]
     pub const fn with_seed(protocol_max_table_size: usize, seed: u64) -> Self {
-        Self {
-            dynamic: DynamicTable::new(protocol_max_table_size),
-            protocol_max_table_size,
-            required_table_size_update: NO_REQ_TABLE_SIZE_UPDATE,
-            dyn_gen: 0,
-            last_dec_sig: 0,
-            hash_seed: seed | 1,
-            dyn_priority_count: 0,
-            cache: None,
-        }
+        let mut s = Self::new(protocol_max_table_size);
+        s.hash_seed = seed | 1;
+        s
     }
     #[inline(always)]
     pub(crate) const fn hash_seed(&self) -> u64 {
@@ -1214,7 +1214,7 @@ impl HpackDecoder {
             let (np, rk, is_p) = classify_lit_name(nb, (nf & HUFF_FLAG_CLEAN_NAME) != 0 || (!n_huff && is_valid_strict_header_name(nb)));
             (nl, np, rk, is_p, false)
         } else {
-            let (padded, off, _, nl, meta) = dynamic.get_entry_padded(index - STATIC_TABLE.len() - 1).ok_or(H2Error::InvalidTableIndex)?;
+            let (padded, off, _, nl, meta) = dynamic.get_entry_padded(index - STATIC_LEN - 1).ok_or(H2Error::InvalidTableIndex)?;
             if bpos + nl > FIELD_BLOCK_INLINE_BUF {
                 return Ok(None);
             }
@@ -1232,7 +1232,7 @@ impl HpackDecoder {
     #[inline(always)]
     fn decode_lit_inline(dynamic: &DynamicTable, block: &[u8], pos: usize, ibuf: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], bpos: usize) -> Result<Option<LitMiss>, H2Error> {
         let Some((index, vpos, mode)) = decode_lit_prefix(block, pos)? else { return Ok(None) };
-        if index.wrapping_sub(1) < STATIC_TABLE.len() {
+        if index.wrapping_sub(1) < STATIC_LEN {
             let (raw_v, next_pos, v_huff) = split_hpack_str_at(block, vpos)?;
             let (o, nlen, _, pf, raw_rk) = static_entry_meta(index);
             if bpos + nlen > FIELD_BLOCK_INLINE_BUF {
@@ -1252,11 +1252,11 @@ impl HpackDecoder {
     }
     #[inline(always)]
     fn decode_indexed_nonzero(&self, index: usize, list_size: &mut usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
-        let (padded, off, total, nlen, meta) = if index <= STATIC_TABLE.len() {
+        let (padded, off, total, nlen, meta) = if index <= STATIC_LEN {
             let (off, nlen, total, pf, _) = static_entry_meta(index);
             (&STATIC_PACKED_BUF[..], off, total, nlen, pf)
         } else {
-            self.dynamic.get_entry_padded(index - STATIC_TABLE.len() - 1).ok_or(H2Error::InvalidTableIndex)?
+            self.dynamic.get_entry_padded(index - STATIC_LEN - 1).ok_or(H2Error::InvalidTableIndex)?
         };
         *list_size = list_size.saturating_add(total + HPACK_ENTRY_OVERHEAD);
         ensure!(*list_size <= max_list, H2Error::HeaderListTooLarge);
@@ -1527,7 +1527,7 @@ impl HpackDecoder {
                                 }
                                 (prev_pos, prev_bpos, prev_prov, prev_rk, prev_max_nl, prev_ni, prev_prio, prev_rd) = (pos, bpos, fm.prov, fm.rk_packed, fm.max_nl, ni_mask as u16, prio_val, reads_dyn);
                                 let idx = (b & 0x7F) as usize;
-                                let (total, nlen, flags, rk) = if idx <= STATIC_TABLE.len() {
+                                let (total, nlen, flags, rk) = if idx <= STATIC_LEN {
                                     let (o, nlen, total, pf, rk) = static_entry_meta(idx);
                                     if bpos + total > FIELD_BLOCK_INLINE_BUF {
                                         return Ok(());
@@ -1536,7 +1536,7 @@ impl HpackDecoder {
                                     (total, nlen, pf, rk)
                                 } else {
                                     reads_dyn = true;
-                                    let dyn_idx = idx - STATIC_TABLE.len() - 1;
+                                    let dyn_idx = idx - STATIC_LEN - 1;
                                     if dyn_idx >= count {
                                         return Err(H2Error::InvalidTableIndex);
                                     }
@@ -1650,7 +1650,7 @@ impl HpackDecoder {
             let rem_budget = max_list.saturating_sub(list_size);
             ensure!(rem_budget >= HPACK_ENTRY_OVERHEAD, H2Error::HeaderListTooLarge);
             let max_kv = rem_budget - HPACK_ENTRY_OVERHEAD;
-            let (name_span, name_prov, name_known, rk, is_prio) = if index != 0 && index <= STATIC_TABLE.len() {
+            let (name_span, name_prov, name_known, rk, is_prio) = if index != 0 && index <= STATIC_LEN {
                 let (o, nl, _, pf, raw_rk) = static_entry_meta(index);
                 ensure!(nl <= max_kv, H2Error::HeaderListTooLarge);
                 (scratch.block.append_bytes_padded(&STATIC_PACKED_BUF, o, nl), pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, if raw_rk == RK_METHOD || raw_rk == RK_SCHEME { RK_OTHER } else { raw_rk }, false)
@@ -1661,7 +1661,7 @@ impl HpackDecoder {
                 let (np, rk, is_p) = classify_lit_name(span.as_slice(scratch.block.buffer()), clean_n);
                 (span, np, clean_n, rk, is_p)
             } else {
-                let (padded, off, _, nlen, meta) = self.dynamic.get_entry_padded(index - STATIC_TABLE.len() - 1).ok_or(H2Error::InvalidTableIndex)?;
+                let (padded, off, _, nlen, meta) = self.dynamic.get_entry_padded(index - STATIC_LEN - 1).ok_or(H2Error::InvalidTableIndex)?;
                 ensure!(nlen <= max_kv, H2Error::HeaderListTooLarge);
                 (scratch.block.append_bytes_padded(padded, off, nlen), meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, (meta >> 4) & 7, (meta & DYN_META_IS_PRIORITY) != 0)
             };
@@ -1723,21 +1723,9 @@ impl HpackEncoder {
     #[doc = "Creates a new HPACK encoder with an explicit `no_std` CSPRNG hash seed for HashDoS resistance parity with [`marbhttp_header_secure::HeaderMap::with_seed`]."]
     #[inline]
     pub const fn with_seed(max_table_size: usize, seed: u64) -> Self {
-        Self {
-            dynamic: DynamicTable::new(max_table_size),
-            exact_slots: ExactHashIndex::new(),
-            name_slots: DynHashIndex::new(),
-            hash_seed: seed | 1,
-            dyn_gen: 0,
-            last_enc_sig: 0,
-            last_dyn_name_miss_fp: 0,
-            use_huffman: true,
-            fast_flags: if max_table_size == 0 { 1 } else { 3 },
-            announced_size: max_table_size,
-            pending_min_size: None,
-            pending_final_size: None,
-            enc_sec: None,
-        }
+        let mut s = Self::new(max_table_size);
+        s.hash_seed = seed | 1;
+        s
     }
     #[inline(always)]
     fn sync_fast_flags(&mut self) {
@@ -1905,7 +1893,7 @@ impl HpackEncoder {
             let nidx = find_static(name, value)
                 .map(|(i, _)| i)
                 .or_else(|| tx.and_then(|t| t.find_name(name)))
-                .or_else(|| (live_real > 0).then(|| self.find_dyn_name(seeded_hash_slice(self.hash_seed, name) as usize, name).filter(|&i| i - STATIC_TABLE.len() - 1 < live_real).map(|i| i + live_pending)).flatten())
+                .or_else(|| (live_real > 0).then(|| self.find_dyn_name(seeded_hash_slice(self.hash_seed, name) as usize, name).filter(|&i| i - STATIC_LEN - 1 < live_real).map(|i| i + live_pending)).flatten())
                 .unwrap_or(0);
             prefixed_int::encode_into(nidx as u64, 4, prefix_mask, out)?;
             if nidx == 0 {
@@ -1934,7 +1922,7 @@ impl HpackEncoder {
                         let hn = static_name_hash(self.hash_seed, idx);
                         let he = mix_val_hash(hn, value) as usize;
                         if let Some(didx) = self.find_dyn_exact_static(self.dynamic.arena.buffer(), he, idx as u8, name.len(), value)
-                            && didx - STATIC_TABLE.len() - 1 < live_real
+                            && didx - STATIC_LEN - 1 < live_real
                         {
                             let idx = didx + live_pending;
                             if idx < 127 {
@@ -1967,7 +1955,7 @@ impl HpackEncoder {
                 if !s && live_real > 0 && !self.exact_slots.slots.is_empty() {
                     let he = mix_val_hash(hn64.unwrap_or_else(|| seeded_hash_slice(self.hash_seed, name)), value) as usize;
                     if let Some(didx) = self.find_dyn_exact(self.dynamic.arena.buffer(), he, name, value)
-                        && didx - STATIC_TABLE.len() - 1 < live_real
+                        && didx - STATIC_LEN - 1 < live_real
                     {
                         let idx = didx + live_pending;
                         if idx < 127 {
@@ -1983,13 +1971,13 @@ impl HpackEncoder {
                     pidx
                 } else if live_real > 0 && !self.name_slots.slots.is_empty() {
                     let hn = hn64.unwrap_or_else(|| seeded_hash_slice(self.hash_seed, name)) as usize;
-                    self.find_dyn_name(hn, name).filter(|&i| i - STATIC_TABLE.len() - 1 < live_real).map_or(0, |i| i + live_pending)
+                    self.find_dyn_name(hn, name).filter(|&i| i - STATIC_LEN - 1 < live_real).map_or(0, |i| i + live_pending)
                 } else {
                     0
                 };
                 let cur_miss_fp = tx.and_then(|t| t.pending_miss_fp).unwrap_or(self.last_dyn_name_miss_fp);
                 let miss_fp = if !s
-                    && name_idx > STATIC_TABLE.len()
+                    && name_idx > STATIC_LEN
                     && let Some(he) = he_opt
                 {
                     let fp = pack_exact_fp(he as u64, name.len(), value.len());
@@ -2069,21 +2057,23 @@ impl HpackEncoder {
         Ok(all_indexed)
     }
     #[inline(always)]
-    fn encode_iter_deferred<'a, S: ByteSink + ?Sized>(&self, iter: impl Iterator<Item = (&'a [u8], &'a [u8], IndexingMode)>, out: &mut S) -> Result<(bool, TxPendingLog<'a>), SinkOverflow> {
-        let allow_insert = self.dynamic.max_size() > 0;
-        let mut all_indexed = true;
-        let mut log = TxPendingLog::new(self.dynamic.size());
-        for (n, v, mode) in iter {
-            let (indexed, ins, miss_fp) = self.encode_header_core(n, v, mode, allow_insert, Some(&log), out)?;
-            all_indexed &= indexed;
-            if let Some((hn_opt, he_opt, static_idx)) = ins {
-                if static_idx == 0 {
-                    log.pending_miss_fp = Some(0);
-                }
-                log.push(&self.dynamic, TxPending { name: n, value: v, hn_opt, he_opt, static_idx, entry_size: n.len().saturating_add(v.len()).saturating_add(HPACK_ENTRY_OVERHEAD) });
-            } else if let Some(fp) = miss_fp {
-                log.pending_miss_fp = Some(fp);
+    fn encode_one_deferred<'a, S: ByteSink + ?Sized>(&self, n: &'a [u8], v: &'a [u8], mode: IndexingMode, allow_insert: bool, log: &mut TxPendingLog<'a>, out: &mut S) -> Result<bool, SinkOverflow> {
+        let (indexed, ins, miss_fp) = self.encode_header_core(n, v, mode, allow_insert, Some(log), out)?;
+        if let Some((hn_opt, he_opt, static_idx)) = ins {
+            if static_idx == 0 {
+                log.pending_miss_fp = Some(0);
             }
+            log.push(&self.dynamic, TxPending { name: n, value: v, hn_opt, he_opt, static_idx, entry_size: n.len().saturating_add(v.len()).saturating_add(HPACK_ENTRY_OVERHEAD) });
+        } else if let Some(fp) = miss_fp {
+            log.pending_miss_fp = Some(fp);
+        }
+        Ok(indexed)
+    }
+    #[inline(always)]
+    fn encode_iter_deferred<'a, S: ByteSink + ?Sized>(&self, iter: impl Iterator<Item = (&'a [u8], &'a [u8], IndexingMode)>, out: &mut S) -> Result<(bool, TxPendingLog<'a>), SinkOverflow> {
+        let (allow_insert, mut all_indexed, mut log) = (self.dynamic.max_size() > 0, true, TxPendingLog::new(self.dynamic.size()));
+        for (n, v, mode) in iter {
+            all_indexed &= self.encode_one_deferred(n, v, mode, allow_insert, &mut log, out)?;
         }
         Ok((all_indexed, log))
     }
@@ -2112,6 +2102,15 @@ impl HpackEncoder {
                 out.reserve(h.len());
                 let _ = self.encode_iter_direct(h.iter().copied(), out);
             }
+            crate::outbound::OutboundHeaders::Head { prefix, headers, skip_host } => {
+                out.reserve(prefix.len() + headers.len());
+                let _ = self.encode_iter_direct(prefix.iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), out);
+                for (name, value) in headers.iter().filter(|&(n, _)| !(skip_host && n.eq_ignore_ascii_case(b"host"))) {
+                    crate::outbound::with_lowered_name(name, |ln| {
+                        let _ = self.encode_iter_direct(core::iter::once((ln, value, IndexingMode::Indexed)), out);
+                    });
+                }
+            }
         }
     }
     #[inline]
@@ -2125,6 +2124,23 @@ impl HpackEncoder {
             crate::outbound::OutboundHeaders::Modes(h) => {
                 out.reserve(h.len());
                 self.encode_iter_deferred(h.iter().copied(), out).map_or_else(|_| TxPendingLog::new(self.dynamic.size()), |(_, log)| log)
+            }
+            crate::outbound::OutboundHeaders::Head { prefix, headers, skip_host } => {
+                out.reserve(prefix.len() + headers.len());
+                let (allow_insert, mut log) = (self.dynamic.max_size() > 0, TxPendingLog::new(self.dynamic.size()));
+                for &(n, v) in prefix {
+                    let _ = self.encode_one_deferred(n, v, IndexingMode::Indexed, allow_insert, &mut log, out);
+                }
+                for (name, value) in headers.iter().filter(|&(n, _)| !(skip_host && n.eq_ignore_ascii_case(b"host"))) {
+                    if !name.iter().any(u8::is_ascii_uppercase) {
+                        let _ = self.encode_one_deferred(name, value, IndexingMode::Indexed, allow_insert, &mut log, out);
+                    } else {
+                        crate::outbound::with_lowered_name(name, |ln| {
+                            let _ = self.encode_header_core(ln, value, IndexingMode::WithoutIndexing, false, Some(&log), out);
+                        });
+                    }
+                }
+                log
             }
         }
     }
@@ -2185,7 +2201,7 @@ impl HpackEncoder {
                 if rel < count {
                     let e = entries[head.wrapping_add(rel) & emask];
                     if entry_match(buf, e.off as usize, e.meta, e.name_len as usize, e.val_len as usize) {
-                        return Some(STATIC_TABLE.len() + 1 + (inserted.wrapping_sub(tag)) as usize);
+                        return Some(STATIC_LEN + 1 + (inserted.wrapping_sub(tag)) as usize);
                     }
                 }
             }

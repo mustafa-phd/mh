@@ -6,18 +6,44 @@ use crate::{
     frame::StreamPriority,
 };
 use alloc::{boxed::Box, vec::Vec};
-use marbhttp_header_secure::binary_http::{next_intmap_seed, IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList, RequestMethod, UrgencyBuckets};
+use marbhttp_header_secure::binary_http::{next_intmap_seed, BodyTracker, IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList, RequestMethod, UrgencyBuckets};
 pub(crate) const SLOT_NONE: u32 = u32::MAX;
 const INLINE_SLOTS: usize = 1;
+const EMPTY_BODY_TRACKER: BodyTracker = match BodyTracker::new(None, u64::MAX) {
+    Ok(t) => t,
+    Err(_) => panic!("BodyTracker::new(None, u64::MAX) is infallible"),
+};
 #[inline]
 pub(crate) fn next_seed32() -> u32 {
     next_intmap_seed() as u32
 }
-#[inline(always)]
-fn rotate_bucket<S>(buckets: &mut UrgencyBuckets<u32>, u: usize, slot: u32, store: &mut S, mut link_of: impl FnMut(&mut S, u32) -> Option<&mut IntrusiveLink<u32>>) {
-    if buckets.tail(u) != Some(slot) {
-        buckets.unlink(u, slot, store, &mut link_of);
-        buckets.push_back(u, slot, store, link_of);
+#[derive(Clone, Copy, Debug)]
+struct BucketQueue(UrgencyBuckets<u32>);
+impl core::ops::Deref for BucketQueue {
+    type Target = UrgencyBuckets<u32>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl core::ops::DerefMut for BucketQueue {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl BucketQueue {
+    const EMPTY: Self = Self(UrgencyBuckets::EMPTY);
+    #[inline(always)]
+    fn move_bucket<S>(&mut self, old_u: usize, new_u: usize, slot: u32, store: &mut S, mut link_of: impl FnMut(&mut S, u32) -> Option<&mut IntrusiveLink<u32>>) {
+        self.0.unlink(old_u, slot, store, &mut link_of);
+        self.0.push_back(new_u, slot, store, link_of);
+    }
+    #[inline(always)]
+    fn rotate<S>(&mut self, u: usize, slot: u32, store: &mut S, link_of: impl FnMut(&mut S, u32) -> Option<&mut IntrusiveLink<u32>>) {
+        if self.0.tail(u) != Some(slot) {
+            self.move_bucket(u, u, slot, store, link_of);
+        }
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -33,7 +59,7 @@ struct SchedNode {
 pub struct PriorityScheduler {
     nodes: Vec<SchedNode>,
     free_head: u32,
-    buckets: UrgencyBuckets<u32>,
+    buckets: BucketQueue,
     blocked: IntrusiveList<u32>,
     pending_recheck: IntrusiveList<u32>,
     recheck_epoch: u64,
@@ -48,35 +74,19 @@ impl Default for PriorityScheduler {
     }
 }
 impl PriorityScheduler {
+    #[inline]
+    const fn new_with_index(index: IntMap<u32>) -> Self {
+        Self { nodes: Vec::new(), free_head: SLOT_NONE, buckets: BucketQueue::EMPTY, blocked: IntrusiveList::EMPTY, pending_recheck: IntrusiveList::EMPTY, recheck_epoch: 0, blocked_count: 0, last_window_epoch: 0, index }
+    }
     #[doc = "Creates an empty [`PriorityScheduler`]."]
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            nodes: Vec::new(),
-            free_head: SLOT_NONE,
-            buckets: UrgencyBuckets::EMPTY,
-            blocked: IntrusiveList::EMPTY,
-            pending_recheck: IntrusiveList::EMPTY,
-            recheck_epoch: 0,
-            blocked_count: 0,
-            last_window_epoch: 0,
-            index: IntMap::new(),
-        }
+        Self::new_with_index(IntMap::new())
     }
     #[doc = "Creates an empty [`PriorityScheduler`] with a caller-supplied 64-bit hash seed for `no_std` collision resistance."]
     #[inline]
     pub const fn with_seed(seed: u64) -> Self {
-        Self {
-            nodes: Vec::new(),
-            free_head: SLOT_NONE,
-            buckets: UrgencyBuckets::EMPTY,
-            blocked: IntrusiveList::EMPTY,
-            pending_recheck: IntrusiveList::EMPTY,
-            recheck_epoch: 0,
-            blocked_count: 0,
-            last_window_epoch: 0,
-            index: IntMap::with_seed(seed),
-        }
+        Self::new_with_index(IntMap::with_seed(seed))
     }
     #[doc = "Returns `true` if no streams are currently queued."]
     #[inline(always)]
@@ -130,9 +140,8 @@ impl PriorityScheduler {
             }
             let old_u = n.urgency;
             if old_u != u {
-                self.unlink_node(slot, old_u as usize);
                 self.nodes[slot as usize].urgency = u;
-                self.link_tail(slot, u as usize);
+                self.buckets.move_bucket(old_u as usize, u as usize, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
             }
             return;
         }
@@ -268,9 +277,8 @@ impl PriorityScheduler {
                 let prio = conn.stream_priority(sid);
                 let nu = prio.urgency.min(7) as usize;
                 if nu != u {
-                    self.unlink_node(c, u);
                     self.nodes[c as usize].urgency = nu as u8;
-                    self.link_tail(c, nu);
+                    self.buckets.move_bucket(u, nu, c, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
                     mask |= 1u8 << nu;
                     if nu < u {
                         jumped = true;
@@ -294,7 +302,7 @@ impl PriorityScheduler {
                 if !requeue_if_incremental {
                     self.drop_node(c, sid, false, u);
                 } else if prio.incremental {
-                    rotate_bucket(&mut self.buckets, u, c, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+                    self.buckets.rotate(u, c, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
                 }
                 return Some(sid);
             }
@@ -307,7 +315,6 @@ impl PriorityScheduler {
 }
 pub(crate) const QUEUE_WRITABLE: usize = 0;
 pub(crate) const QUEUE_READY: usize = 1;
-const FLAG_HAS_CL: u16 = 1 << 0;
 const FLAG_HEADERS_RECV: u16 = 1 << 1;
 const FLAG_LOCAL_HDRS_SENT: u16 = 1 << 2;
 const FLAG_METHOD_SHIFT: u16 = 3;
@@ -339,16 +346,15 @@ pub(crate) struct StreamEntry {
     pub(crate) recv_window: i32,
     pub(crate) send_window: i32,
     pub(crate) pending_release: u32,
-    pub(crate) body_expected: u64,
-    pub(crate) body_received: u64,
+    in_body: BodyTracker,
+    out_body_remaining: u64,
     pub(crate) flags: u16,
     pub(crate) informational_count: u16,
     pub(crate) priority: StreamPriority,
     pub(crate) state: StreamState,
     pub(crate) links: [IntrusiveLink<u32>; 2],
-    pub(crate) out_body_expected: u64,
-    pub(crate) out_body_sent: u64,
 }
+const _: () = assert!(core::mem::size_of::<StreamEntry>() <= 64);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StreamInit {
     pub(crate) state: StreamState,
@@ -365,51 +371,48 @@ impl StreamEntry {
         recv_window: 0,
         send_window: 0,
         pending_release: 0,
+        in_body: EMPTY_BODY_TRACKER,
+        out_body_remaining: 0,
         informational_count: 0,
         links: [IntrusiveLink { prev: 0, next: 0 }; 2],
-        body_expected: 0,
-        body_received: 0,
-        out_body_expected: 0,
-        out_body_sent: 0,
         priority: StreamPriority { urgency: 0, incremental: false },
         state: StreamState::Idle,
         flags: 0,
     };
     #[inline(always)]
-    pub(crate) fn new_fast(sid: u32, recv_window: u32, send_window: u32, init: StreamInit) -> Self {
-        let ((body_expected, has_cl), (out_body_expected, has_out_cl)) = (
-            match init.expected {
-                Some(cl) => (cl, FLAG_HAS_CL),
-                None => (0, 0),
-            },
-            match init.out_expected {
-                Some(cl) => (cl, FLAG_HAS_OUT_CL),
-                None => (0, 0),
-            },
-        );
-        let flags = has_cl | has_out_cl | if init.headers_received { FLAG_HEADERS_RECV } else { 0 } | if init.local_headers_sent { FLAG_LOCAL_HDRS_SENT } else { 0 } | (pack_method(init.method) << FLAG_METHOD_SHIFT);
+    const fn from_parts(sid: u32, recv_window: u32, send_window: u32, in_body: BodyTracker, init: StreamInit) -> Self {
+        let (out_body_remaining, has_out_cl) = match init.out_expected {
+            Some(cl) => (cl, FLAG_HAS_OUT_CL),
+            None => (0, 0),
+        };
+        let flags = has_out_cl | if init.headers_received { FLAG_HEADERS_RECV } else { 0 } | if init.local_headers_sent { FLAG_LOCAL_HDRS_SENT } else { 0 } | (pack_method(init.method) << FLAG_METHOD_SHIFT);
         Self {
             sid,
             recv_window: recv_window as i32,
             send_window: send_window as i32,
             pending_release: 0,
+            in_body,
+            out_body_remaining,
             informational_count: 0,
             links: [IntrusiveLink::EMPTY; 2],
-            body_expected,
-            body_received: 0,
-            out_body_expected,
-            out_body_sent: 0,
             priority: init.priority,
             state: init.state,
             flags,
         }
     }
     #[inline(always)]
+    pub(crate) fn new_fast(sid: u32, recv_window: u32, send_window: u32, max_body: u64, init: StreamInit) -> Self {
+        let eff_max = if init.method == RequestMethod::Connect { u64::MAX } else { max_body };
+        let in_body = match BodyTracker::new(init.expected, eff_max) {
+            Ok(t) => t,
+            Err(_) => EMPTY_BODY_TRACKER,
+        };
+        Self::from_parts(sid, recv_window, send_window, in_body, init)
+    }
+    #[inline(always)]
     pub(crate) fn new(sid: u32, recv_window: u32, send_window: u32, max_body: u64, init: StreamInit) -> Result<Self, H2Error> {
-        if let Some(cl) = init.expected {
-            ensure!(cl <= max_body, H2Error::BodyTooLarge);
-        }
-        Ok(Self::new_fast(sid, recv_window, send_window, init))
+        let eff_max = if init.method == RequestMethod::Connect { u64::MAX } else { max_body };
+        Ok(Self::from_parts(sid, recv_window, send_window, BodyTracker::new(init.expected, eff_max)?, init))
     }
     #[inline(always)]
     pub(crate) const fn is_writable(&self) -> bool {
@@ -441,11 +444,7 @@ impl StreamEntry {
     }
     #[inline(always)]
     pub(crate) fn set_ext_connect(&mut self, v: bool) {
-        if v {
-            self.flags |= FLAG_EXT_CONNECT;
-        } else {
-            self.flags &= !FLAG_EXT_CONNECT;
-        }
+        self.flags = if v { self.flags | FLAG_EXT_CONNECT } else { self.flags & !FLAG_EXT_CONNECT };
     }
     #[inline(always)]
     pub(crate) fn set_headers_received(&mut self) {
@@ -457,65 +456,46 @@ impl StreamEntry {
     }
     #[inline(always)]
     pub(crate) fn set_body_expected(&mut self, expected: Option<u64>, max_body: u64) -> Result<(), H2Error> {
-        match expected {
-            Some(cl) => {
-                ensure!(cl <= max_body, H2Error::BodyTooLarge);
-                (self.body_expected, self.body_received) = (cl, 0);
-                self.flags |= FLAG_HAS_CL;
-            }
-            None => {
-                (self.body_expected, self.body_received) = (0, 0);
-                self.flags &= !FLAG_HAS_CL;
-            }
-        }
+        self.in_body = BodyTracker::new(expected, max_body)?;
         Ok(())
     }
     #[inline(always)]
-    pub(crate) fn push_body(&mut self, len: usize, max_body: u64) -> Result<(), H2Error> {
-        let n = len as u64;
-        if (self.flags & FLAG_HAS_CL) != 0 {
-            ensure!(n <= self.body_expected - self.body_received, H2Error::ContentLengthMismatch);
-        } else {
-            let lim = if self.request_method() == RequestMethod::Connect { u64::MAX } else { max_body };
-            ensure!(n <= lim - self.body_received, H2Error::BodyTooLarge);
-        }
-        self.body_received += n;
-        Ok(())
+    pub(crate) fn push_body(&mut self, len: usize) -> Result<(), H2Error> {
+        self.in_body.push(len).map_err(H2Error::from)
     }
     #[inline(always)]
     pub(crate) const fn finish_body(&self) -> Result<(), H2Error> {
-        ensure!((self.flags & FLAG_HAS_CL) == 0 || self.body_received == self.body_expected, H2Error::ContentLengthMismatch);
-        Ok(())
+        if self.in_body.finish().is_ok() {
+            Ok(())
+        } else {
+            Err(H2Error::ContentLengthMismatch)
+        }
     }
     #[inline(always)]
     pub(crate) fn set_out_body_expected(&mut self, expected: Option<u64>) {
-        match expected {
-            Some(cl) => {
-                (self.out_body_expected, self.out_body_sent) = (cl, 0);
-                self.flags |= FLAG_HAS_OUT_CL;
-            }
-            None => {
-                (self.out_body_expected, self.out_body_sent) = (0, 0);
-                self.flags &= !FLAG_HAS_OUT_CL;
-            }
-        }
+        (self.out_body_remaining, self.flags) = match expected {
+            Some(cl) => (cl, self.flags | FLAG_HAS_OUT_CL),
+            None => (0, self.flags & !FLAG_HAS_OUT_CL),
+        };
     }
     #[inline(always)]
     pub(crate) const fn check_out_body(&self, len: usize, end_stream: bool) -> Result<(), H2Error> {
         if (self.flags & FLAG_HAS_OUT_CL) != 0 {
             let n = len as u64;
-            ensure!(n <= self.out_body_expected - self.out_body_sent, H2Error::ContentLengthMismatch);
-            ensure!(!end_stream || self.out_body_sent + n == self.out_body_expected, H2Error::ContentLengthMismatch);
+            ensure!(n <= self.out_body_remaining, H2Error::ContentLengthMismatch);
+            ensure!(!end_stream || n == self.out_body_remaining, H2Error::ContentLengthMismatch);
         }
         Ok(())
     }
     #[inline(always)]
     pub(crate) fn advance_out_body(&mut self, len: usize) {
-        self.out_body_sent += len as u64;
+        if (self.flags & FLAG_HAS_OUT_CL) != 0 {
+            self.out_body_remaining -= len as u64;
+        }
     }
     #[inline(always)]
     pub(crate) const fn finish_out_body(&self) -> Result<(), H2Error> {
-        ensure!((self.flags & FLAG_HAS_OUT_CL) == 0 || self.out_body_sent == self.out_body_expected, H2Error::ContentLengthMismatch);
+        ensure!((self.flags & FLAG_HAS_OUT_CL) == 0 || self.out_body_remaining == 0, H2Error::ContentLengthMismatch);
         Ok(())
     }
 }
@@ -886,7 +866,7 @@ impl StreamTable {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct StreamQueues {
-    inner: Option<Box<[UrgencyBuckets<u32>; 2]>>,
+    inner: Option<Box<[BucketQueue; 2]>>,
     lazy_u3: bool,
 }
 impl StreamQueues {
@@ -912,9 +892,9 @@ impl StreamQueues {
     }
     #[cold]
     #[inline(never)]
-    fn materialize_inner(&mut self, table: &mut StreamTable) -> &mut [UrgencyBuckets<u32>; 2] {
+    fn materialize_inner(&mut self, table: &mut StreamTable) -> &mut [BucketQueue; 2] {
         self.lazy_u3 = false;
-        let mut buckets = [UrgencyBuckets::EMPTY; 2];
+        let mut buckets = [BucketQueue::EMPTY; 2];
         let mut cur = table.active_head();
         while let Some(slot) = cur {
             cur = table.next_active(slot);
@@ -929,7 +909,7 @@ impl StreamQueues {
         self.inner.insert(Box::new(buckets))
     }
     #[inline(always)]
-    fn ensure_inner(&mut self, table: &mut StreamTable) -> &mut [UrgencyBuckets<u32>; 2] {
+    fn ensure_inner(&mut self, table: &mut StreamTable) -> &mut [BucketQueue; 2] {
         match self.inner {
             Some(ref mut inner) => inner,
             None => self.materialize_inner(table),
@@ -986,12 +966,13 @@ impl StreamQueues {
     }
     #[inline(always)]
     pub(crate) fn insert_request_stream(
-        &mut self, table: &mut StreamTable, sid: u32, (recv_window, send_window): (u32, u32), expected: Option<u64>, (end_stream, method, priority): (bool, RequestMethod, StreamPriority),
+        &mut self, table: &mut StreamTable, sid: u32, (recv_window, send_window): (u32, u32), max_body: u64, expected: Option<u64>, (end_stream, method, priority): (bool, RequestMethod, StreamPriority),
     ) {
         let entry = StreamEntry::new_fast(
             sid,
             recv_window,
             send_window,
+            max_body,
             StreamInit { state: if end_stream { StreamState::HalfClosedRemote } else { StreamState::Open }, expected, out_expected: None, headers_received: true, local_headers_sent: false, method, priority },
         );
         self.insert_stream(table, sid, entry);
@@ -1093,10 +1074,10 @@ impl StreamQueues {
             self.unlink_both_slots(table, slot, u);
         } else {
             if rot_w {
-                rotate_bucket(&mut inner[QUEUE_WRITABLE], u, slot, table, Self::slot_link_mut::<QUEUE_WRITABLE>);
+                inner[QUEUE_WRITABLE].rotate(u, slot, table, Self::slot_link_mut::<QUEUE_WRITABLE>);
             }
             if rot_r {
-                rotate_bucket(&mut inner[QUEUE_READY], u, slot, table, Self::slot_link_mut::<QUEUE_READY>);
+                inner[QUEUE_READY].rotate(u, slot, table, Self::slot_link_mut::<QUEUE_READY>);
             }
         }
     }

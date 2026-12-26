@@ -118,7 +118,7 @@ mod priority_origin {
         let (c_bidi0_all, c_bidi0_fin) = crate::common::bidi_stream(&ctr.bidi, 0); assert!(c_bidi0_fin);
         let (mut reader, mut decoded_caps) = (CapsuleReader::new(1024), Vec::new());
         sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &c_bidi0_all[c_bidi0_before..], fin: true }, |ev, _| if let H3Event::Data { data, .. } = ev {
-            reader.feed(data, |cap| match cap {
+            reader.feed_webtransport(data, |cap| match cap {
                 Capsule::Datagram { payload } => decoded_caps.push((0u64, 0u32, payload.to_vec())),
                 Capsule::DrainWebTransportSession => decoded_caps.push((CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION, 0, Vec::new())),
                 Capsule::CloseWebTransportSession { error_code, message } => decoded_caps.push((CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION, error_code, message.to_vec())),
@@ -295,11 +295,11 @@ mod push_wt {
         assert_eq!((CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION, CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION), (0x2843, 0x78ae));
         let mut wire = Vec::new();
         encode_drain_webtransport_session(&mut wire).unwrap(); encode_close_webtransport_session(42, b"graceful shutdown", &mut wire).unwrap(); encode_capsule(&Capsule::Datagram { payload: b"dg" }, &mut wire).unwrap();
-        let (c0, n0) = decode_capsule(&wire, 2048).unwrap(); let (c1, n1) = decode_capsule(&wire[n0..], 2048).unwrap(); let (c2, n2) = decode_capsule(&wire[n0 + n1..], 2048).unwrap();
+        let (c0, n0) = decode_webtransport_capsule(&wire, 2048).unwrap(); let (c1, n1) = decode_webtransport_capsule(&wire[n0..], 2048).unwrap(); let (c2, n2) = decode_webtransport_capsule(&wire[n0 + n1..], 2048).unwrap();
         assert_eq!((c0, c1, c2, n0 + n1 + n2), (Capsule::DrainWebTransportSession, Capsule::CloseWebTransportSession { error_code: 42, message: b"graceful shutdown" }, Capsule::Datagram { payload: b"dg" }, wire.len()));
         let (mut reader, mut decoded) = (CapsuleReader::new(2048), Vec::new());
         for b in wire.chunks(1) {
-            reader.feed(b, |cap| match cap {
+            reader.feed_webtransport(b, |cap| match cap {
                 Capsule::DrainWebTransportSession => decoded.push((0x78ae, 0u32, Vec::new())),
                 Capsule::CloseWebTransportSession { error_code, message } => decoded.push((0x2843, error_code, message.to_vec())),
                 Capsule::Datagram { payload } => decoded.push((0x00, 0, payload.to_vec())),
@@ -312,7 +312,7 @@ mod push_wt {
         assert_eq!((decode_close_webtransport_session(&[0, 1, 2]), decode_close_webtransport_session(&[0, 0, 0, 1, 0xff, 0xfe])), (Err(H3Error::FrameError), Err(H3Error::FrameError)));
         assert_eq!((encode_close_webtransport_session(1, &[0xff, 0xfe], &mut Vec::new()), encode_close_webtransport_session(1, &[b'a'; MAX_WEBTRANSPORT_CLOSE_MSG_LEN + 1], &mut Vec::new())), (Err(H3Error::FrameError), Err(H3Error::FrameError)));
         let mut bad_drain = Vec::new(); encode_varint_vec(CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION, &mut bad_drain).unwrap(); encode_varint_vec(1, &mut bad_drain).unwrap(); bad_drain.push(0x00);
-        assert_eq!((decode_capsule(&bad_drain, 64), CapsuleReader::new(64).feed(&bad_drain, |_| {})), (Err(H3Error::FrameError), Err(H3Error::FrameError)));
+        assert_eq!((decode_webtransport_capsule(&bad_drain, 64), CapsuleReader::new(64).feed_webtransport(&bad_drain, |_| {})), (Err(H3Error::FrameError), Err(H3Error::FrameError)));
     }
 
     #[test] fn wave26d3_wt_capsule_error_scoping_post_close_and_child_purge() {
@@ -1100,27 +1100,28 @@ mod security_dos_and_uni_isolation {
         }
         let mut pos = 0;
         for exp in &caps {
-            let (got, n) = decode_capsule(&cap_wire[pos..], 1024).unwrap();
+            let (got, n) = decode_webtransport_capsule(&cap_wire[pos..], 1024).unwrap();
             assert_eq!(got, *exp);
             pos += n;
         }
         assert_eq!(pos, cap_wire.len());
-        // Trailing byte inside flow-control capsule payload -> CapsuleError.
+        // Trailing byte inside flow-control capsule payload -> CapsuleError on WT decoder.
         let mut bad_fc = Vec::new();
         encode_varint_vec(CAPSULE_TYPE_WT_MAX_DATA, &mut bad_fc).unwrap();
         encode_varint_vec(2, &mut bad_fc).unwrap();
         bad_fc.extend_from_slice(&[0x01, 0xff]);
-        assert_eq!(decode_capsule(&bad_fc, 64), Err(H3Error::CapsuleError));
-        // H2-only capsules 0x190b4d3e and 0x190b4d42 rejected with CapsuleError on decode & encode.
+        assert_eq!(decode_webtransport_capsule(&bad_fc, 64), Err(H3Error::CapsuleError));
+        // H2-only capsules 0x190b4d3e and 0x190b4d42 rejected with CapsuleError on WT decode,
+        // while generic RFC 9297 decode_capsule/encode_capsule leave them as Capsule::Unknown.
         for h2_id in [0x190b_4d3eu64, 0x190b_4d42] {
             let mut h2_wire = Vec::new();
             encode_varint_vec(h2_id, &mut h2_wire).unwrap();
             encode_varint_vec(0, &mut h2_wire).unwrap();
-            assert_eq!(decode_capsule(&h2_wire, 64), Err(H3Error::CapsuleError));
-            assert_eq!(
-                encode_capsule(&Capsule::Unknown { capsule_type: h2_id, value: b"" }, &mut Vec::new()),
-                Err(H3Error::CapsuleError)
-            );
+            assert_eq!(decode_webtransport_capsule(&h2_wire, 64), Err(H3Error::CapsuleError));
+            assert_eq!(decode_capsule(&h2_wire, 64).unwrap().0, Capsule::Unknown { capsule_type: h2_id, value: b"" });
+            let mut reenc = Vec::new();
+            encode_capsule(&Capsule::Unknown { capsule_type: h2_id, value: b"" }, &mut reenc).unwrap();
+            assert_eq!(reenc, h2_wire);
         }
 
         // 3. End-to-end draft-15 negotiation with `:protocol = webtransport-h3` + flow-control credit enforcement.
@@ -1142,9 +1143,9 @@ mod security_dos_and_uni_isolation {
         // Outbound uni stream limit = 1: first succeeds, second fails with MaxConcurrentStreamsExceeded.
         cdrv.open_webtransport_uni_stream(&mut ctr, 6, 0).unwrap();
         assert_eq!(cdrv.open_webtransport_uni_stream(&mut ctr, 10, 0), Err(H3Error::MaxConcurrentStreamsExceeded));
-        // Outbound data limit = 16: 12 bytes succeed, +8 bytes fail with FrameTooLarge.
+        // Outbound data limit = 16: 12 bytes succeed, +8 bytes fail with stream-scoped BodyTooLarge.
         cdrv.send_webtransport_uni_data(&mut ctr, 6, b"0123456789ab", false).unwrap();
-        assert_eq!(cdrv.send_webtransport_uni_data(&mut ctr, 6, b"overflow", false), Err(H3Error::FrameTooLarge));
+        assert_eq!(cdrv.send_webtransport_uni_data(&mut ctr, 6, b"overflow", false), Err(H3Error::BodyTooLarge));
 
         // Server grants more uni streams (2) and more data (64) via capsules; client receives events & credits grow.
         let s0_before = crate::common::bidi_stream(&str_tr.bidi, 0).0.len();

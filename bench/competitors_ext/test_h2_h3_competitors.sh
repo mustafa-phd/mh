@@ -199,6 +199,9 @@ fi
 if grep -q 'h2o_qpack_flatten_request' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q 'framed_request_only' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
     fail "h2o-h3/bench.c must exclude framed h2o_qpack_flatten_request() from raw h3-encode rows"
 fi
+if grep -qE 'free\s*\([^)]*enc_buf\.entries' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
+    fail "h2o-h3/bench.c must never call free() on pool-allocated enc_buf.entries"
+fi
 if grep -A 4 'encode_hdrs_once(' "${SCRIPT_DIR}/ls-qpack/bench.c" | grep -q 'ensure_lsqpack_enc'; then
     fail "ls-qpack/bench.c must initialize encoder before timing rather than calling ensure_lsqpack_enc inside encode_hdrs_once"
 fi

@@ -95,31 +95,22 @@ compact_items! {
         if out.is_unbounded() { out.reserve(known_total.unwrap_or_else(|| base.saturating_add(256).min(cfg.max_head))); }
         let use_stage = out.claim_is_zero_fill();
         write_atomic(out, |o| {
-            let (mut total, mut fr, mut host_val) = (base, if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) }, None);
-            if use_stage {
-                let (mut stage, mut sp) = ([0u8; 512], 0usize);
-                for s in start_line { write_staged(o, &mut stage, &mut sp, s)?; }
-                for (n, v) in headers {
-                    let step = n.len().checked_add(v.len()).and_then(|s| s.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
-                    total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
-                    ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
-                    validate_one_header::<PREVALIDATED>(n, v, &mut fr, cfg, (is_req, version, may_have_us), &mut host_val)?;
-                    if sp + step <= 512 { write_hdr_to(&mut stage, &mut sp, n, v); }
-                    else { write_staged(o, &mut stage, &mut sp, n)?; write_staged(o, &mut stage, &mut sp, b": ")?; write_staged(o, &mut stage, &mut sp, v)?; write_staged(o, &mut stage, &mut sp, b"\r\n")?; }
-                }
-                write_staged(o, &mut stage, &mut sp, b"\r\n")?;
-                if sp > 0 { o.try_extend_from_slice(&stage[..sp])?; }
-            } else {
-                for s in start_line { o.try_extend_from_slice(s)?; }
-                for (n, v) in headers {
-                    let step = n.len().checked_add(v.len()).and_then(|s| s.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
-                    total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
-                    ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
-                    validate_one_header::<PREVALIDATED>(n, v, &mut fr, cfg, (is_req, version, may_have_us), &mut host_val)?;
-                    o.try_extend_from_slice(n)?; o.try_extend_from_slice(b": ")?; o.try_extend_from_slice(v)?; o.try_extend_from_slice(b"\r\n")?;
-                }
-                o.try_extend_from_slice(b"\r\n")?;
+            let (mut total, mut fr, mut host_val, mut stage, mut sp) = (base, if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) }, None, [0u8; 512], 0usize);
+            let emit = |o: &mut S, stage: &mut [u8; 512], sp: &mut usize, bytes: &[u8]| -> Result<(), Http1EncodeError> {
+                if use_stage { write_staged(o, stage, sp, bytes)?; } else { o.try_extend_from_slice(bytes)?; }
+                Ok(())
+            };
+            for s in start_line { emit(o, &mut stage, &mut sp, s)?; }
+            for (n, v) in headers {
+                let step = n.len().checked_add(v.len()).and_then(|s| s.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+                total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+                ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
+                validate_one_header::<PREVALIDATED>(n, v, &mut fr, cfg, (is_req, version, may_have_us), &mut host_val)?;
+                if use_stage && sp + step <= 512 { write_hdr_to(&mut stage, &mut sp, n, v); }
+                else { emit(o, &mut stage, &mut sp, n)?; emit(o, &mut stage, &mut sp, b": ")?; emit(o, &mut stage, &mut sp, v)?; emit(o, &mut stage, &mut sp, b"\r\n")?; }
             }
+            emit(o, &mut stage, &mut sp, b"\r\n")?;
+            if use_stage && sp > 0 { o.try_extend_from_slice(&stage[..sp])?; }
             finish(&fr, host_val)
         }) }
     #[cfg(feature = "alloc")] type MapSecFast<'a> = (Option<u64>, bool, Option<&'a [u8]>);

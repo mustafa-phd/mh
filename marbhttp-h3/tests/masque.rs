@@ -92,17 +92,17 @@ fn masque_connect_ip_capsules_ipv4_ipv6_roundtrip_and_validation() {
     assert_eq!(encode_route_advertisement(&[IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)), end: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), ip_protocol: 0 }], &mut Vec::new()), Err(H3Error::CapsuleError));
     // - mismatched IP family between start and end
     assert_eq!(encode_route_advertisement(&[IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), end: IpAddr::V6(Ipv6Addr::LOCALHOST), ip_protocol: 0 }], &mut Vec::new()), Err(H3Error::CapsuleError));
-    // - overlapping routes in ROUTE_ADVERTISEMENT
-    assert_eq!(
-        encode_route_advertisement(
-            &[
-                IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), end: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)), ip_protocol: 0 },
-                IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)), end: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20)), ip_protocol: 0 },
-            ],
-            &mut Vec::new()
-        ),
-        Err(H3Error::CapsuleError)
-    );
+    // - overlapping/unsorted/per-protocol routes in ROUTE_ADVERTISEMENT are valid per RFC 9484 §4.7.3
+    let overlapping = [
+        IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)), end: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20)), ip_protocol: 6 },
+        IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), end: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)), ip_protocol: 0 },
+    ];
+    let mut ov_wire = Vec::new();
+    encode_route_advertisement(&overlapping, &mut ov_wire).unwrap();
+    let (ov_cap, _) = decode_capsule(&ov_wire, 1024).unwrap();
+    let Capsule::Unknown { capsule_type: CAPSULE_TYPE_ROUTE_ADVERTISEMENT, value: ov_val } = ov_cap else { panic!("expected ROUTE_ADVERTISEMENT") };
+    let IpCapsule::RouteAdvertisement(it) = decode_ip_capsule_raw(CAPSULE_TYPE_ROUTE_ADVERTISEMENT, ov_val).unwrap() else { panic!("expected RouteAdvertisement") };
+    assert_eq!(it.collect::<Vec<_>>(), overlapping);
     // - entry count > MAX_MASQUE_IP_ENTRIES rejected on decode
     let mut over_wire = Vec::new();
     for _ in 0..=MAX_MASQUE_IP_ENTRIES {

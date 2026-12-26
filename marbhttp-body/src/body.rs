@@ -110,10 +110,11 @@ compact_items! {
         #[doc = "Unwraps and returns the inner body."] #[inline(always)] pub fn into_inner(self) -> B { self.inner }
     }; }
 
+    const LIM_ACTIVE: u8 = 0; const LIM_EOF: u8 = 1; const LIM_EXCEEDED: u8 = 2;
     #[doc = "Streaming [`Body`] combinator enforcing a hard upper bound on cumulative payload bytes."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Limited<B> { inner: B, limit: u64, remaining: u64, exceeded: bool }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Limited<B> { inner: B, limit: u64, remaining: u64, state: u8 }
     impl<B> Limited<B> {
-        #[doc = "Wraps `inner` with a maximum payload byte budget of `limit`."] #[inline(always)] pub const fn new(inner: B, limit: u64) -> Self { Self { inner, limit, remaining: limit, exceeded: false } }
+        #[doc = "Wraps `inner` with a maximum payload byte budget of `limit`."] #[inline(always)] pub const fn new(inner: B, limit: u64) -> Self { Self { inner, limit, remaining: limit, state: LIM_ACTIVE } }
         #[doc = "Returns the configured maximum byte limit."] #[inline(always)] pub const fn limit(&self) -> u64 { self.limit }
         #[doc = "Returns remaining allowed payload bytes."] #[inline(always)] pub const fn remaining(&self) -> u64 { self.remaining }
         impl_inner_accessors!();
@@ -121,15 +122,22 @@ compact_items! {
     impl<B: Body> Body for Limited<B> {
         type Data = B::Data; type Trailers = B::Trailers; type Error = LimitedError<B::Error>;
         #[inline] fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            if self.exceeded { return Err(LimitedError::LimitExceeded(LengthLimitError { limit: self.limit })); }
+            match self.state {
+                LIM_EOF => return Ok(None),
+                LIM_EXCEEDED => return Err(LimitedError::LimitExceeded(LengthLimitError { limit: self.limit })),
+                _ => {}
+            }
             match self.inner.next_frame().map_err(LimitedError::Inner)? {
-                Some(BodyFrame::Data(d)) => { let len = d.as_ref().len() as u64; if len > self.remaining { self.exceeded = true; return Err(LimitedError::LimitExceeded(LengthLimitError { limit: self.limit })); } self.remaining -= len; Ok(Some(BodyFrame::Data(d))) }
+                Some(BodyFrame::Data(d)) => { let len = d.as_ref().len() as u64; if len > self.remaining { self.state = LIM_EXCEEDED; return Err(LimitedError::LimitExceeded(LengthLimitError { limit: self.limit })); } self.remaining -= len; Ok(Some(BodyFrame::Data(d))) }
                 Some(BodyFrame::Trailers(t)) => Ok(Some(BodyFrame::Trailers(t))),
-                None => Ok(None),
+                None => { self.state = LIM_EOF; Ok(None) }
             }
         }
-        #[inline(always)] fn is_end_stream(&self) -> bool { !self.exceeded && self.inner.is_end_stream() }
-        #[inline(always)] fn size_hint(&self) -> SizeHint { let h = self.inner.size_hint(); SizeHint::new(h.lower.min(self.remaining), Some(h.upper.map_or(self.remaining, |u| u.min(self.remaining)))) }
+        #[inline(always)] fn is_end_stream(&self) -> bool { self.state == LIM_EOF || (self.state == LIM_ACTIVE && self.inner.is_end_stream()) }
+        #[inline(always)] fn size_hint(&self) -> SizeHint {
+            if self.state == LIM_EOF { return SizeHint::with_exact(0); }
+            let h = self.inner.size_hint(); SizeHint::new(h.lower.min(self.remaining), Some(h.upper.map_or(self.remaining, |u| u.min(self.remaining))))
+        }
     }
 
     #[doc = "Streaming [`Body`] combinator applying a mapping closure `F` to every yielded [`BodyFrame`]."]

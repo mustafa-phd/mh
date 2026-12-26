@@ -112,7 +112,7 @@ impl ExtensionsInner {
             Some(found) => found,
             None => {
                 self.grow();
-                (find_empty_slot(&self.table.keys, self.table.seed, h), false)
+                (find_empty_slot::<true>(&self.table.keys, self.table.seed, h), false)
             }
         };
         if existed {
@@ -132,7 +132,7 @@ impl ExtensionsInner {
             Some(found) => found,
             None => {
                 self.grow();
-                (find_empty_slot(&self.table.keys, self.table.seed, h), false)
+                (find_empty_slot::<true>(&self.table.keys, self.table.seed, h), false)
             }
         }
     }

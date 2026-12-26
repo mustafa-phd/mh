@@ -67,6 +67,7 @@ compact_items! {
                 ensure!(uri::scheme_valid(scheme), CorsError::InvalidOrigin);
                 let a = uri::parse_authority_no_empty_port(host).ok_or(CorsError::InvalidOrigin)?;
                 ensure!(a.host_slice(host).len() == host.len() && a.port().is_none(), CorsError::InvalidOrigin);
+                if s.is_unbounded() { s.reserve(scheme.len() + 3 + host.len() + if port.is_some() { 6 } else { 0 }); }
                 s.try_extend_from_slice(scheme)?; s.try_extend_from_slice(b"://")?; s.try_extend_from_slice(host)?;
                 if let Some(p) = port { s.try_push(b':')?; write_u64_sink(p as u64, s)?; } Ok(()) }
         } }
@@ -108,9 +109,11 @@ compact_items! {
         #[doc = "Returns `true` if `method` is allowed (O(1) for wildcard and standard methods)."] #[inline] pub fn allows(&self, method: CorsMethod<'_>) -> bool { match *self { Self::Any => true, Self::List { standard, has_custom, .. } => if method.bit() != 0 { standard.contains(method) } else { has_custom && self.iter().any(|m| m == method) } } }
         #[doc = "Returns a zero-copy iterator over the parsed methods (empty for [`Self::Any`])."] #[inline] pub const fn iter(&self) -> CorsMethodIter<'a> { match *self { Self::Any => CorsMethodIter { rest: b"" }, Self::List { raw, .. } => CorsMethodIter { rest: raw } } }
         #[doc = "Transactionally encodes this `Access-Control-Allow-Methods` value into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-            match *self { Self::Any => write_atomic(out, |s| Ok(s.try_push(b'*')?)), Self::List { .. } => write_comma_list(self.iter(), out, |m, s| { bail_if!(matches!(m, CorsMethod::Other(b"*")), CorsError::InvalidMethod); m.encode(s)?; Ok(()) }) } } }
+            match *self { Self::Any => write_atomic(out, |s| Ok(s.try_push(b'*')?)), Self::List { raw, .. } => { if out.is_unbounded() { out.reserve(raw.len()); } write_comma_list(self.iter(), out, |m, s| { bail_if!(matches!(m, CorsMethod::Other(b"*")), CorsError::InvalidMethod); m.encode(s)?; Ok(()) }) } } } }
     #[doc = "Parses an `Access-Control-Allow-Methods` header value."] #[inline] pub fn parse_allow_methods(input: &[u8]) -> Result<CorsMethods<'_>, CorsError> { CorsMethods::parse(input) }
-    #[doc = "Transactionally encodes a slice of [`CorsMethod`] values for `Access-Control-Allow-Methods`."] #[inline] pub fn encode_allow_methods<S: ByteSink + ?Sized>(methods: &[CorsMethod<'_>], out: &mut S) -> Result<usize, CorsError> { write_comma_list(methods, out, |m, s| { bail_if!(matches!(*m, CorsMethod::Other(b"*")) && methods.len() > 1, CorsError::InvalidMethod); m.encode(s)?; Ok(()) }) }
+    #[doc = "Transactionally encodes a slice of [`CorsMethod`] values for `Access-Control-Allow-Methods`."] #[inline] pub fn encode_allow_methods<S: ByteSink + ?Sized>(methods: &[CorsMethod<'_>], out: &mut S) -> Result<usize, CorsError> {
+        if out.is_unbounded() && !methods.is_empty() { out.reserve(methods.iter().map(|m| m.as_bytes().len() + 2).sum()); }
+        write_comma_list(methods, out, |m, s| { bail_if!(matches!(*m, CorsMethod::Other(b"*")) && methods.len() > 1, CorsError::InvalidMethod); m.encode(s)?; Ok(()) }) }
     impl KnownHeaderMask {
         #[doc = "Empty header bitmask."] pub const EMPTY: Self = Self(0);
         #[doc = "Inserts `header` into the bitmask in O(1) time."] #[inline(always)] pub fn insert(&mut self, header: KnownHeader) { self.0 |= 1u128 << header.index(); }
@@ -132,7 +135,7 @@ compact_items! {
         #[doc = "Returns `true` in O(1) if `header` appeared in the list."] #[inline(always)] pub const fn contains_known(&self, header: KnownHeader) -> bool { self.known.contains(header) }
         #[doc = "Returns `true` if `name` (ASCII case-insensitive) appeared in the list (O(1) for known headers)."] #[inline] pub fn contains(&self, name: &[u8]) -> bool { if let Some(kh) = classify_known_header(name) { self.known.contains(kh) } else { self.has_custom && self.iter().any(|h| h.eq_ignore_ascii_case(name)) } }
         #[doc = "Returns a zero-copy iterator over all validated header name tokens."] #[inline] pub const fn iter(&self) -> CorsHeaderIter<'a> { CorsHeaderIter { rest: self.raw } }
-        #[doc = "Transactionally serializes this header list into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> { write_comma_list(self.iter(), out, |h, s| Ok(s.try_extend_from_slice(h)?)) } }
+        #[doc = "Transactionally serializes this header list into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> { if out.is_unbounded() { out.reserve(self.raw.len()); } write_comma_list(self.iter(), out, |h, s| Ok(s.try_extend_from_slice(h)?)) } }
     #[doc = "Parses an `Access-Control-Request-Headers` header value."] #[inline] pub fn parse_request_headers(input: &[u8]) -> Result<CorsRequestHeaders<'_>, CorsError> { CorsRequestHeaders::parse(input) }
     impl<'a> CorsHeaderList<'a> {
         #[doc = "Parses `Access-Control-Allow-Headers` or `Access-Control-Expose-Headers` (`*` or header-name list)."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); if s == b"*" { Ok(Self::Any) } else { Ok(Self::List(CorsRequestHeaders::parse_trimmed(s)?)) } }
@@ -142,5 +145,150 @@ compact_items! {
         #[doc = "Transactionally serializes this header list into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> { write_atomic(out, |s| match *self { Self::Any => Ok(s.try_push(b'*')?), Self::List(ref l) => { l.encode(s)?; Ok(()) } }) } }
     #[doc = "Parses an `Access-Control-Allow-Headers` header value."] #[inline] pub fn parse_allow_headers(input: &[u8]) -> Result<CorsHeaderList<'_>, CorsError> { CorsHeaderList::parse(input) }
     #[doc = "Parses an `Access-Control-Expose-Headers` header value."] #[inline] pub fn parse_expose_headers(input: &[u8]) -> Result<CorsHeaderList<'_>, CorsError> { CorsHeaderList::parse(input) }
-    #[doc = "Transactionally encodes a slice of header names for `Access-Control-Request-Headers`, `Access-Control-Allow-Headers`, or `Access-Control-Expose-Headers`."] #[inline] pub fn encode_header_names<S: ByteSink + ?Sized>(names: &[&[u8]], out: &mut S) -> Result<usize, CorsError> { write_comma_list(names, out, |&name, s| { ensure!(is_tchar(name) && !(name == b"*" && names.len() > 1), CorsError::InvalidHeaderName); Ok(s.try_extend_from_slice(name)?) }) }
+    #[doc = "Transactionally encodes a slice of header names for `Access-Control-Request-Headers`, `Access-Control-Allow-Headers`, or `Access-Control-Expose-Headers`."] #[inline] pub fn encode_header_names<S: ByteSink + ?Sized>(names: &[&[u8]], out: &mut S) -> Result<usize, CorsError> {
+        if out.is_unbounded() && !names.is_empty() { out.reserve(names.iter().map(|n| n.len() + 2).sum()); }
+        write_comma_list(names, out, |&name, s| { ensure!(is_tchar(name) && !(name == b"*" && names.len() > 1), CorsError::InvalidHeaderName); Ok(s.try_extend_from_slice(name)?) }) }
+
+    /// Origin matching rule for [`CorsPolicy`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CorsAllowedOrigins<'a> {
+        /// Allow any valid origin (`Access-Control-Allow-Origin: *`, rejected when credentials are enabled).
+        Any,
+        /// Allow a single exact origin (e.g. `b"https://app.example.com"`).
+        Exact(&'a [u8]),
+        /// Allow any origin present in the provided list.
+        List(&'a [&'a [u8]]),
+    }
+
+    /// Reason a CORS actual or preflight request was rejected by [`CorsPolicy`].
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum CorsRejectReason {
+        /// Request lacked an `Origin` header.
+        MissingOrigin,
+        /// `Origin` header failed RFC 6454 / Fetch validation.
+        InvalidOrigin,
+        /// Request `Origin` is not permitted by the policy.
+        OriginNotAllowed,
+        /// Policy misconfiguration: wildcard `*` origin cannot be combined with `allow_credentials`.
+        WildcardWithCredentials,
+        /// Preflight request lacked `Access-Control-Request-Method`.
+        MissingRequestMethod,
+        /// `Access-Control-Request-Method` was not a valid HTTP method token.
+        InvalidRequestMethod,
+        /// Requested method is not permitted by the policy.
+        MethodNotAllowed,
+        /// `Access-Control-Request-Headers` contained invalid header name syntax.
+        InvalidRequestHeaders,
+        /// One or more requested headers are not permitted by the policy.
+        HeaderNotAllowed,
+    }
+    impl_error_display!(CorsRejectReason {
+        MissingOrigin => "missing Origin header",
+        InvalidOrigin => "invalid Origin header",
+        OriginNotAllowed => "Origin not allowed by CORS policy",
+        WildcardWithCredentials => "wildcard Origin cannot be used with credentials",
+        MissingRequestMethod => "missing Access-Control-Request-Method header",
+        InvalidRequestMethod => "invalid Access-Control-Request-Method header",
+        MethodNotAllowed => "requested method not allowed by CORS policy",
+        InvalidRequestHeaders => "invalid Access-Control-Request-Headers header",
+        HeaderNotAllowed => "requested header not allowed by CORS policy",
+    });
+
+    /// Response header directives produced by [`CorsPolicy::evaluate_actual`] or [`CorsPolicy::evaluate_preflight`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CorsDecision<'a> {
+        /// Value to emit for `Access-Control-Allow-Origin`.
+        pub allow_origin: AccessControlAllowOrigin<'a>,
+        /// Whether to emit `Access-Control-Allow-Credentials: true`.
+        pub allow_credentials: bool,
+        /// Whether `Vary: Origin` must be emitted (always `true` unless `allow_origin` is `Any`).
+        pub vary_origin: bool,
+        /// Allowed methods mask (populated for preflight decisions).
+        pub allow_methods: CorsMethodMask,
+        /// Optional `Access-Control-Max-Age` in seconds (populated for preflight decisions).
+        pub max_age: Option<u64>,
+    }
+
+    /// Zero-allocation Fetch-compliant CORS policy evaluator for actual and preflight requests.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CorsPolicy<'a> {
+        allowed_origins: CorsAllowedOrigins<'a>,
+        allowed_methods: CorsMethodMask,
+        allowed_headers: &'a [&'a [u8]],
+        allow_any_header: bool,
+        allow_credentials: bool,
+        max_age: Option<u64>,
+    }
+
+    impl<'a> CorsPolicy<'a> {
+        /// Creates a restrictive CORS policy for `allowed_origins` permitting `GET`, `HEAD`, and `POST` without credentials.
+        #[inline]
+        pub const fn new(allowed_origins: CorsAllowedOrigins<'a>) -> Self {
+            Self {
+                allowed_origins,
+                allowed_methods: CorsMethodMask(CorsMethod::Get.bit() | CorsMethod::Head.bit() | CorsMethod::Post.bit()),
+                allowed_headers: &[],
+                allow_any_header: false,
+                allow_credentials: false,
+                max_age: None,
+            }
+        }
+        /// Sets the permitted standard HTTP methods bitmask.
+        #[inline] pub const fn with_methods(mut self, methods: CorsMethodMask) -> Self { self.allowed_methods = methods; self }
+        /// Sets the list of permitted request header names (matched ASCII case-insensitively).
+        #[inline] pub const fn with_headers(mut self, headers: &'a [&'a [u8]]) -> Self { self.allowed_headers = headers; self }
+        /// Permits any valid requested header (ignored when credentials are enabled unless explicit headers are listed).
+        #[inline] pub const fn with_allow_any_header(mut self, allow: bool) -> Self { self.allow_any_header = allow; self }
+        /// Enables or disables `Access-Control-Allow-Credentials: true`.
+        #[inline] pub const fn with_credentials(mut self, allow: bool) -> Self { self.allow_credentials = allow; self }
+        /// Sets the preflight `Access-Control-Max-Age` duration in seconds.
+        #[inline] pub const fn with_max_age(mut self, seconds: u64) -> Self { self.max_age = Some(seconds); self }
+
+        #[inline]
+        fn resolve_origin<'b>(&self, origin: Option<&'b [u8]>) -> Result<(AccessControlAllowOrigin<'b>, bool), CorsRejectReason> {
+            let raw = origin.ok_or(CorsRejectReason::MissingOrigin)?;
+            let parsed = Origin::parse(raw).map_err(|_| CorsRejectReason::InvalidOrigin)?;
+            let trimmed = trim_ows(raw);
+            match self.allowed_origins {
+                CorsAllowedOrigins::Any => {
+                    ensure!(!self.allow_credentials, CorsRejectReason::WildcardWithCredentials);
+                    Ok((AccessControlAllowOrigin::Any, false))
+                }
+                CorsAllowedOrigins::Exact(allowed) => {
+                    ensure!(matches!(parsed, Origin::Tuple { .. }) && trimmed.eq_ignore_ascii_case(allowed), CorsRejectReason::OriginNotAllowed);
+                    Ok((AccessControlAllowOrigin::Origin(parsed), true))
+                }
+                CorsAllowedOrigins::List(list) => {
+                    ensure!(matches!(parsed, Origin::Tuple { .. }) && list.iter().any(|a| trimmed.eq_ignore_ascii_case(a)), CorsRejectReason::OriginNotAllowed);
+                    Ok((AccessControlAllowOrigin::Origin(parsed), true))
+                }
+            }
+        }
+
+        /// Evaluates an actual (non-preflight) CORS request given its `Origin` header value.
+        #[inline]
+        pub fn evaluate_actual<'b>(&self, origin: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason> {
+            let (allow_origin, vary_origin) = self.resolve_origin(origin)?;
+            Ok(CorsDecision { allow_origin, allow_credentials: self.allow_credentials, vary_origin, allow_methods: CorsMethodMask::EMPTY, max_age: None })
+        }
+
+        /// Evaluates a CORS `OPTIONS` preflight request given its `Origin`, `Access-Control-Request-Method`, and optional `Access-Control-Request-Headers`.
+        #[inline]
+        pub fn evaluate_preflight<'b>(&self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason> {
+            let (allow_origin, vary_origin) = self.resolve_origin(origin)?;
+            let raw_method = req_method.ok_or(CorsRejectReason::MissingRequestMethod)?;
+            let method = CorsMethod::parse(raw_method).map_err(|_| CorsRejectReason::InvalidRequestMethod)?;
+            ensure!(self.allowed_methods.contains(method), CorsRejectReason::MethodNotAllowed);
+            if let Some(raw_hdrs) = req_headers {
+                let parsed_hdrs = CorsRequestHeaders::parse(raw_hdrs).map_err(|_| CorsRejectReason::InvalidRequestHeaders)?;
+                if !(self.allow_any_header && !self.allow_credentials) {
+                    for h in parsed_hdrs.iter() {
+                        ensure!(self.allowed_headers.iter().any(|a| h.eq_ignore_ascii_case(a)), CorsRejectReason::HeaderNotAllowed);
+                    }
+                }
+            }
+            Ok(CorsDecision { allow_origin, allow_credentials: self.allow_credentials, vary_origin, allow_methods: self.allowed_methods, max_age: self.max_age })
+        }
+    }
 }

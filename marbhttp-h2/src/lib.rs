@@ -115,7 +115,9 @@ pub mod error {
 mod bdp;
 pub mod conn;
 pub mod frame;
+pub mod h2c;
 pub mod hpack;
+mod lifecycle;
 mod outbound;
 mod sched;
 #[doc = "RFC 7541 Appendix B static Huffman codec backed by [`marbhttp_header_secure::huffman`]."]
@@ -175,7 +177,7 @@ pub mod validate {
         Ok(())
     }
 }
-pub use conn::{h2c, ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
+pub use conn::{ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
 pub use frame::{
     decode_capsule, encode_capsule, encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Capsule, CapsuleReader, Frame, FrameFlags, FrameHeader, FrameType, OriginIter, PrioritySpec, Setting,

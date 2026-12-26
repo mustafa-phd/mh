@@ -25,6 +25,10 @@ compact_items! {
 
     #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedPushMeta { pub(crate) push_id: u64, pub(crate) fin: bool, pub(crate) is_trailers: bool }
 
+    pub(crate) const WT_FC_DATA: u8 = 1;
+    pub(crate) const WT_FC_BIDI: u8 = 2;
+    pub(crate) const WT_FC_UNI: u8 = 4;
+
     doc_struct! {
         /// Compact O(1) per-session WebTransport draft-15 flow-control credit state.
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,52 +45,35 @@ compact_items! {
             "Cumulative peer-initiated unidirectional streams opened so far." => pub local_streams_uni_recv: u64,
             "Peer advertised maximum cumulative locally initiated unidirectional streams." => pub peer_max_streams_uni: u64,
             "Cumulative locally initiated unidirectional streams opened so far." => pub peer_streams_uni_sent: u64,
-            "Whether inbound draft-15 session flow-control limits are enforced." => pub enforced_local: bool,
-            "Whether outbound draft-15 session flow-control limits are enforced." => pub enforced_peer: bool
+            "Whether any inbound draft-15 session flow-control limit is enforced." => pub enforced_local: bool,
+            "Whether any outbound draft-15 session flow-control limit is enforced." => pub enforced_peer: bool,
+            "Bitmask of independently enforced inbound limits (data, bidi, uni)." => local_mask: u8,
+            "Bitmask of independently enforced outbound limits (data, bidi, uni)." => peer_mask: u8
         }
     }
     impl WtFlowControlState {
         #[inline] pub(crate) const fn from_limits(local_max_data: u64, local_max_streams_bidi: u64, local_max_streams_uni: u64, peer_max_data: u64, peer_max_streams_bidi: u64, peer_max_streams_uni: u64) -> Self {
-            let enforced_local = local_max_data > 0 || local_max_streams_bidi > 0 || local_max_streams_uni > 0;
-            let enforced_peer = peer_max_data > 0 || peer_max_streams_bidi > 0 || peer_max_streams_uni > 0;
-            Self { local_max_data, local_data_recv: 0, peer_max_data, peer_data_sent: 0, local_max_streams_bidi, local_streams_bidi_recv: 0, peer_max_streams_bidi, peer_streams_bidi_sent: 0, local_max_streams_uni, local_streams_uni_recv: 0, peer_max_streams_uni, peer_streams_uni_sent: 0, enforced_local, enforced_peer }
+            let local_mask = ((local_max_data > 0) as u8) | (((local_max_streams_bidi > 0) as u8) << 1) | (((local_max_streams_uni > 0) as u8) << 2);
+            let peer_mask = ((peer_max_data > 0) as u8) | (((peer_max_streams_bidi > 0) as u8) << 1) | (((peer_max_streams_uni > 0) as u8) << 2);
+            Self { local_max_data, local_data_recv: 0, peer_max_data, peer_data_sent: 0, local_max_streams_bidi, local_streams_bidi_recv: 0, peer_max_streams_bidi, peer_streams_bidi_sent: 0, local_max_streams_uni, local_streams_uni_recv: 0, peer_max_streams_uni, peer_streams_uni_sent: 0, enforced_local: local_mask != 0, enforced_peer: peer_mask != 0, local_mask, peer_mask }
         }
-        #[inline] pub(crate) fn check_and_add_local_data(&mut self, len: usize) -> Result<(), H3Error> {
-            if !self.enforced_local { return Ok(()); }
-            let next = self.local_data_recv.checked_add(len as u64).ok_or(H3Error::FrameTooLarge)?;
-            bail_if!(next > self.local_max_data, H3Error::FrameTooLarge);
-            self.local_data_recv = next; Ok(())
-        }
-        #[inline] pub(crate) fn check_and_add_peer_data(&mut self, len: usize) -> Result<(), H3Error> {
-            if !self.enforced_peer { return Ok(()); }
-            let next = self.peer_data_sent.checked_add(len as u64).ok_or(H3Error::FrameTooLarge)?;
-            bail_if!(next > self.peer_max_data, H3Error::FrameTooLarge);
-            self.peer_data_sent = next; Ok(())
-        }
-        #[inline] pub(crate) fn check_and_inc_local_bidi(&mut self) -> Result<(), H3Error> {
-            if !self.enforced_local { return Ok(()); }
-            let next = self.local_streams_bidi_recv.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?;
-            bail_if!(next > self.local_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded);
-            self.local_streams_bidi_recv = next; Ok(())
-        }
-        #[inline] pub(crate) fn check_and_inc_local_uni(&mut self) -> Result<(), H3Error> {
-            if !self.enforced_local { return Ok(()); }
-            let next = self.local_streams_uni_recv.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?;
-            bail_if!(next > self.local_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded);
-            self.local_streams_uni_recv = next; Ok(())
-        }
-        #[inline] pub(crate) fn check_and_inc_peer_bidi(&mut self) -> Result<(), H3Error> {
-            if !self.enforced_peer { return Ok(()); }
-            let next = self.peer_streams_bidi_sent.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?;
-            bail_if!(next > self.peer_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded);
-            self.peer_streams_bidi_sent = next; Ok(())
-        }
-        #[inline] pub(crate) fn check_and_inc_peer_uni(&mut self) -> Result<(), H3Error> {
-            if !self.enforced_peer { return Ok(()); }
-            let next = self.peer_streams_uni_sent.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?;
-            bail_if!(next > self.peer_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded);
-            self.peer_streams_uni_sent = next; Ok(())
-        }
+        #[doc = "Returns `true` if inbound session `MAX_DATA` enforcement is active."] #[inline] pub const fn is_local_data_enforced(&self) -> bool { (self.local_mask & WT_FC_DATA) != 0 }
+        #[doc = "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active."] #[inline] pub const fn is_local_streams_bidi_enforced(&self) -> bool { (self.local_mask & WT_FC_BIDI) != 0 }
+        #[doc = "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active."] #[inline] pub const fn is_local_streams_uni_enforced(&self) -> bool { (self.local_mask & WT_FC_UNI) != 0 }
+        #[doc = "Returns `true` if outbound session `MAX_DATA` enforcement is active."] #[inline] pub const fn is_peer_data_enforced(&self) -> bool { (self.peer_mask & WT_FC_DATA) != 0 }
+        #[doc = "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active."] #[inline] pub const fn is_peer_streams_bidi_enforced(&self) -> bool { (self.peer_mask & WT_FC_BIDI) != 0 }
+        #[doc = "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active."] #[inline] pub const fn is_peer_streams_uni_enforced(&self) -> bool { (self.peer_mask & WT_FC_UNI) != 0 }
+        #[inline] pub(crate) fn enable_local(&mut self, bit: u8) { self.local_mask |= bit; self.enforced_local = true; }
+        #[inline] pub(crate) fn enable_peer(&mut self, bit: u8) { self.peer_mask |= bit; self.enforced_peer = true; }
+        #[inline] pub(crate) fn check_and_add_local_data(&mut self, len: usize) -> Result<(), H3Error> { if !self.is_local_data_enforced() { return Ok(()); } let next = self.local_data_recv.checked_add(len as u64).ok_or(H3Error::BodyTooLarge)?; bail_if!(next > self.local_max_data, H3Error::BodyTooLarge); self.local_data_recv = next; Ok(()) }
+        #[inline] pub(crate) fn check_peer_data(&self, len: usize) -> Result<(), H3Error> { if !self.is_peer_data_enforced() { return Ok(()); } let next = self.peer_data_sent.checked_add(len as u64).ok_or(H3Error::BodyTooLarge)?; bail_if!(next > self.peer_max_data, H3Error::BodyTooLarge); Ok(()) }
+        #[inline] pub(crate) fn check_and_add_peer_data(&mut self, len: usize) -> Result<(), H3Error> { self.check_peer_data(len)?; if self.is_peer_data_enforced() { self.peer_data_sent += len as u64; } Ok(()) }
+        #[inline] pub(crate) fn check_and_inc_local_bidi(&mut self) -> Result<(), H3Error> { if !self.is_local_streams_bidi_enforced() { return Ok(()); } let next = self.local_streams_bidi_recv.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?; bail_if!(next > self.local_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded); self.local_streams_bidi_recv = next; Ok(()) }
+        #[inline] pub(crate) fn check_and_inc_local_uni(&mut self) -> Result<(), H3Error> { if !self.is_local_streams_uni_enforced() { return Ok(()); } let next = self.local_streams_uni_recv.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?; bail_if!(next > self.local_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded); self.local_streams_uni_recv = next; Ok(()) }
+        #[inline] pub(crate) fn check_peer_bidi(&self) -> Result<(), H3Error> { if !self.is_peer_streams_bidi_enforced() { return Ok(()); } let next = self.peer_streams_bidi_sent.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?; bail_if!(next > self.peer_max_streams_bidi, H3Error::MaxConcurrentStreamsExceeded); Ok(()) }
+        #[inline] pub(crate) fn check_and_inc_peer_bidi(&mut self) -> Result<(), H3Error> { self.check_peer_bidi()?; if self.is_peer_streams_bidi_enforced() { self.peer_streams_bidi_sent += 1; } Ok(()) }
+        #[inline] pub(crate) fn check_peer_uni(&self) -> Result<(), H3Error> { if !self.is_peer_streams_uni_enforced() { return Ok(()); } let next = self.peer_streams_uni_sent.checked_add(1).ok_or(H3Error::MaxConcurrentStreamsExceeded)?; bail_if!(next > self.peer_max_streams_uni, H3Error::MaxConcurrentStreamsExceeded); Ok(()) }
+        #[inline] pub(crate) fn check_and_inc_peer_uni(&mut self) -> Result<(), H3Error> { self.check_peer_uni()?; if self.is_peer_streams_uni_enforced() { self.peer_streams_uni_sent += 1; } Ok(()) }
     }
 
     #[derive(Clone, Debug, Default)] pub(crate) struct ExtConnState {
@@ -247,7 +234,7 @@ compact_items! {
             for d in 1..PROBE_LEN { let i = (base + d) & (FAST_STREAMS - 1); if (mask & (1u32 << i)) == 0 { return Some(i); } }
             None
         }
-        #[cold] #[inline(never)] fn insert_overflow_cold(&mut self, id: u64, state: RequestStreamState) { self.streams.insert(id, state); self.slow_flags |= SLOW_STREAMS; }
+        #[inline] fn insert_overflow(&mut self, id: u64, state: RequestStreamState) { self.streams.insert(id, state); self.slow_flags |= SLOW_STREAMS; }
         #[inline(always)] pub(crate) fn get(&self, id: u64) -> Option<&RequestStreamState> { if let Some(i) = self.find_slot(id) { Some(&self.fast_states[i]) } else if (self.slow_flags & SLOW_STREAMS) == 0 { None } else { self.streams.get(id) } }
         #[inline(always)] pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut RequestStreamState> { if let Some(i) = self.find_slot(id) { Some(&mut self.fast_states[i]) } else if (self.slow_flags & SLOW_STREAMS) == 0 { None } else { self.streams.get_mut(id) } }
         #[inline(always)] pub(crate) fn has_active(&self, id: u64) -> bool { self.find_slot(id).is_some() || ((self.slow_flags & SLOW_STREAMS) != 0 && self.streams.contains_key(id)) }
@@ -273,57 +260,55 @@ compact_items! {
             if let Some(i) = self.find_free_slot(base) {
                 self.active_mask |= 1u32 << i; self.fast_ids[i] = id; self.fast_states[i] = state;
                 if i != base { self.slow_flags |= SLOW_DISPLACED; }
-            } else { self.insert_overflow_cold(id, state); }
+            } else { self.insert_overflow(id, state); }
             self.mark_meta_active(id);
         }
-        /// Fused fast-path check + insert for a brand-new server request stream when no overflow/blocked/displaced state exists.
-        /// Returns `Some(Ok(()))` on fast insert, `Some(Err(e))` on body-size error, or `None` to fall back to the general path.
+        #[inline(never)] fn insert_new_overflow_fast(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
+            if self.active_count() >= max_concurrent || self.has_active(id) { return None; }
+            let state = match RequestStreamState::new(expected_body, max_body, 0, 0) { Ok(s) => s, Err(e) => return Some(Err(e)) };
+            self.insert_new(id, state); Some(Ok(()))
+        }
+        /// Fused fast-path check + insert for a brand-new server request stream (O(1) both within and beyond the 32 inline slots).
         #[inline(always)] pub(crate) fn try_insert_new_fast(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
-            if (self.slow_flags & (SLOW_STREAMS | SLOW_BLOCKED | SLOW_DISPLACED)) != 0 { return None; }
-            let base = Self::slot_idx(id);
-            let bit = 1u32 << base;
+            if (self.slow_flags & SLOW_BLOCKED) != 0 { return None; }
+            if (self.slow_flags & (SLOW_STREAMS | SLOW_DISPLACED)) != 0 { return self.insert_new_overflow_fast(id, max_concurrent, expected_body, max_body); }
+            let (base, bit) = (Self::slot_idx(id), 1u32 << Self::slot_idx(id));
             if (self.active_mask & bit) != 0 || (self.active_mask.count_ones() as usize) >= max_concurrent { return None; }
             let state = match RequestStreamState::new(expected_body, max_body, 0, 0) { Ok(s) => s, Err(e) => return Some(Err(e)) };
-            self.active_mask |= bit;
-            self.fast_ids[base] = id;
-            self.fast_states[base] = state;
-            self.mark_meta_active(id);
-            Some(Ok(()))
+            self.active_mask |= bit; self.fast_ids[base] = id; self.fast_states[base] = state; self.mark_meta_active(id); Some(Ok(()))
         }
         #[inline] pub(crate) fn insert(&mut self, id: u64, state: RequestStreamState) {
             if !self.has_active(id) && (self.slow_flags & SLOW_BLOCKED) != 0 && let Some(bm) = self.blocked_meta.get_mut(id) && bm.counted_unstarted { bm.counted_unstarted = false; self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); };
             let base = Self::slot_idx(id);
             if let Some(i) = self.find_slot(id) { self.fast_states[i] = state; }
-            else if ((self.slow_flags & SLOW_STREAMS) == 0 || !self.streams.contains_key(id)) && let Some(i) = self.find_free_slot(base) {
-                self.active_mask |= 1u32 << i; self.fast_ids[i] = id; self.fast_states[i] = state;
-                if i != base { self.slow_flags |= SLOW_DISPLACED; }
-            } else { self.insert_overflow_cold(id, state); };
+            else if ((self.slow_flags & SLOW_STREAMS) == 0 || !self.streams.contains_key(id)) && let Some(i) = self.find_free_slot(base) { self.active_mask |= 1u32 << i; self.fast_ids[i] = id; self.fast_states[i] = state; if i != base { self.slow_flags |= SLOW_DISPLACED; } }
+            else { self.insert_overflow(id, state); };
             self.mark_meta_active(id);
         }
         #[inline(always)] fn release_stream_meta(&mut self, id: u64, role: H3Role, qpack_blocked: bool) {
-            if (self.slow_flags & SLOW_METHODS) != 0 {
-                if role == H3Role::Client || self.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { self.clear_request_method(id); }
-                else { self.request_methods.mark_inactive(id); }
-            }
-            if (self.slow_flags & SLOW_PRIOS) != 0 {
-                if role == H3Role::Client { self.priorities.remove(id); if self.priorities.is_empty() { self.slow_flags &= !SLOW_PRIOS; } }
-                else if !qpack_blocked { self.priorities.mark_inactive(id); }
-            }
+            if (self.slow_flags & SLOW_METHODS) != 0 { if role == H3Role::Client || self.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { self.clear_request_method(id); } else { self.request_methods.mark_inactive(id); } }
+            if (self.slow_flags & SLOW_PRIOS) != 0 { if role == H3Role::Client { self.priorities.remove(id); if self.priorities.is_empty() { self.slow_flags &= !SLOW_PRIOS; } } else if !qpack_blocked { self.priorities.mark_inactive(id); } }
+        }
+        #[inline(never)] fn finish_overflow_data_server(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
+            let mut st = *self.streams.get(id)?;
+            if (st.flags & (ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED)) != 0 { return None; }
+            self.streams.remove(id); if self.streams.is_empty() { self.slow_flags &= !SLOW_STREAMS; }
+            let res = st.push_body(data_len).and_then(|()| st.finish_body());
+            if (self.slow_flags & SLOW_PRIOS) != 0 { self.priorities.mark_inactive(id); }
+            if (self.slow_flags & SLOW_METHODS) != 0 { if res.is_err() || self.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { self.clear_request_method(id); } else { self.request_methods.mark_inactive(id); } }
+            Some(res)
         }
         #[inline(always)] pub(crate) fn finish_fast_data_server(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
             if let Some(i) = self.find_slot(id) {
                 let st = &mut self.fast_states[i];
                 if (st.flags & (ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED)) != 0 { return None; }
-                self.active_mask &= !(1u32 << i);
-                if self.active_mask == 0 { self.slow_flags &= !SLOW_DISPLACED; }
+                self.active_mask &= !(1u32 << i); if self.active_mask == 0 { self.slow_flags &= !SLOW_DISPLACED; }
                 let res = st.push_body(data_len).and_then(|()| st.finish_body());
                 if (self.slow_flags & SLOW_PRIOS) != 0 { self.priorities.mark_inactive(id); }
-                if (self.slow_flags & SLOW_METHODS) != 0 {
-                    if res.is_err() || self.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { self.clear_request_method(id); }
-                    else { self.request_methods.mark_inactive(id); }
-                }
+                if (self.slow_flags & SLOW_METHODS) != 0 { if res.is_err() || self.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect { self.clear_request_method(id); } else { self.request_methods.mark_inactive(id); } }
                 return Some(res);
             }
+            if (self.slow_flags & SLOW_STREAMS) != 0 { return self.finish_overflow_data_server(id, data_len); }
             None
         }
         #[inline] pub(crate) fn remove(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> {

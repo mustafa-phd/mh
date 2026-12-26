@@ -56,18 +56,18 @@ compact_items! {
         #[inline(always)] fn len(&self) -> usize { self.buf.len() - self.base }
         #[inline(always)] fn truncate(&mut self, len: usize) { self.buf.truncate(self.base.saturating_add(len)); }
     }
-    #[cold] #[inline(never)] fn grow_custom(table: &mut KeyTable, chains: &mut Vec<(u32, u32)>) {
+    #[cold] #[inline(never)] fn grow_custom(table: &mut KeyTable<false>, chains: &mut Vec<(u32, u32)>) {
         let mut next_chains = vec![(SLOT_NONE, SLOT_NONE); (table.keys.len() * 2).max(16)];
         table.rehash_keys(|old_i, new_i| next_chains[new_i] = chains[old_i]); *chains = next_chains; }
-    #[inline] fn insert_custom_key(table: &mut KeyTable, chains: &mut Vec<(u32, u32)>, name: &[u8], entries: &[Slot], buf: &[u8]) -> (usize, bool) {
+    #[inline] fn insert_custom_key(table: &mut KeyTable<false>, chains: &mut Vec<(u32, u32)>, name: &[u8], entries: &[Slot], buf: &[u8]) -> (usize, bool) {
         let h = hash_name_ci(name, table.ensure_seed());
         let (slot, ex) = match table.probe_insert_by(h, |s| eq_ascii_ci_fast(entries[chains[s].0 as usize].name.as_slice(buf), name)) {
-            Some(found) => found, None => { grow_custom(table, chains); (find_empty_slot(&table.keys, table.seed, h), false) } };
+            Some(found) => found, None => { grow_custom(table, chains); (find_empty_slot::<false>(&table.keys, table.seed, h), false) } };
         if !ex { (table.keys[slot], table.len) = (h, table.len + 1); } (slot, ex) }
     #[doc = "Mutable, alloc-backed HTTP header container with O(1) [`KnownHeader`] slot indexing and DoS-resistant custom-key hashing.\n\nPreserves original header name casing and insertion order while performing ASCII case-insensitive key matching. All mutations validate names (`tchar`) and values (`value_control_free`) before modifying the map. Entries marked sensitive are redacted as `\"Sensitive\"` in [`core::fmt::Debug`] output.\n\n# `no_std` Seeding\n\nUnder `std`, custom-header hashing is seeded automatically from `std::collections::hash_map::RandomState`. In `no_std` builds without ASLR handling untrusted input, construct the map with [`HeaderMap::with_seed`] using a CSPRNG-derived seed to prevent hash-flooding DoS."]
     #[derive(Clone)] pub struct HeaderMap {
         buf: Vec<u8>, entries: Vec<Slot>, order: IntrusiveList<u32>, free_head: u32, len: usize, wire_bytes: usize,
-        known: Option<Box<[(u32, u32); KnownHeader::COUNT]>>, known_mask: [u64; 2], custom_table: KeyTable, custom_chains: Vec<(u32, u32)>,
+        known: Option<Box<[(u32, u32); KnownHeader::COUNT]>>, known_mask: [u64; 2], custom_table: KeyTable<false>, custom_chains: Vec<(u32, u32)>,
         may_have_underscore: bool, contiguous: bool, sec_mask: u8, max_name_len: u32, max_val_len: u32, }
     const _: () = { assert!(KnownHeader::COUNT <= 128); assert!(core::mem::size_of::<HeaderMap>() <= 200); };
     impl_default!(HeaderMap => Self::new());
@@ -286,7 +286,7 @@ compact_items! {
             let name = key.as_bytes();
             if self.custom_table.len == 0 {
                 let h = if self.custom_table.seed != 0 { hash_name_ci(name, self.custom_table.seed) } else { 0 };
-                let slot = (!self.custom_table.keys.is_empty()).then(|| find_empty_slot(&self.custom_table.keys, self.custom_table.seed, h));
+                let slot = (!self.custom_table.keys.is_empty()).then(|| find_empty_slot::<false>(&self.custom_table.keys, self.custom_table.seed, h));
                 return Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Custom(h, slot) });
             }
             let h = hash_name_ci(name, self.custom_table.seed);
@@ -320,7 +320,7 @@ compact_items! {
             } else {
                 let (slot, ex) = insert_custom_key(&mut self.custom_table, &mut self.custom_chains, name, &self.entries, &self.buf);
                 (EntryLoc::Custom(slot), ex, KNOWN_NONE)
-            }; let (head, tail) = *self.chain_mut(loc); if replace && existed { self.unlink_chain(head); }
+            }; let tail = if existed { let (head, tail) = *self.chain_mut(loc); if replace { self.unlink_chain(head); } tail } else { SLOT_NONE };
             let is_head = replace || !existed; let idx = self.alloc_entry(name, value, is_head, known_id, sensitive); self.link_into_chain(loc, idx, tail, is_head); (existed, idx) }
         #[inline(always)] fn push_contiguous_slot(entries: &mut Vec<Slot>, known: &mut Option<Box<[(u32, u32); KnownHeader::COUNT]>>, custom_chains: &mut [(u32, u32)], loc: EntryLoc, (name, value): (Span, Span), (total_len, existed, known_id, sensitive): (usize, bool, u8, bool)) {
             let idx = entries.len() as u32;
@@ -364,8 +364,10 @@ compact_items! {
             let (known, raw_name) = (name.known(), name.as_bytes()); let mut has_us = false;
             if known.is_none() { ensure!(!raw_name.is_empty(), SecureError::MalformedHeaderName); has_us = tchar_name_valid_no_us(raw_name)?; }
             ensure!(value_control_free(value), SecureError::MalformedHeaderValue);
-            if self.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_none_or(|n| n > u32::MAX as usize) { self.compact(); }
-            ensure!(self.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge);
+            if self.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_none_or(|n| n > u32::MAX as usize) {
+                self.compact();
+                ensure!(self.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge);
+            }
             ensure!(self.free_head != SLOT_NONE || self.entries.len() < SLOT_NONE as usize, SecureError::TooLarge); self.may_have_underscore |= has_us;
             let res = self.push_validated(known, raw_name, value, replace, sensitive);
             if replace && res.0 { self.maybe_compact(); }
@@ -380,6 +382,10 @@ compact_items! {
         #[inline] pub fn typed_try_get<'a, H: crate::TypedHeader<'a>>(&'a self) -> Result<Option<H>, H::DecodeError> { self.typed_get().transpose() }
         #[doc = "Returns an iterator decoding all values for [`crate::TypedHeader`] `H` in insertion order."]
         #[inline] pub fn typed_get_all<'a, H: crate::TypedHeader<'a> + 'a>(&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a { self.get_all(H::NAME).map(H::decode) }
+        #[doc = "Decodes and combines all values for [`crate::CombinableTypedHeader`] `H` in insertion order."]
+        #[inline] pub fn typed_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&'a self) -> Option<Result<H, H::DecodeError>> { crate::decode_combined(self.get_all(H::NAME)) }
+        #[doc = "Decodes and combines all values for [`crate::CombinableTypedHeader`] `H`, returning `Ok(None)` if absent."]
+        #[inline] pub fn typed_try_get_combined<'a, H: crate::CombinableTypedHeader<'a>>(&'a self) -> Result<Option<H>, H::DecodeError> { self.typed_get_combined().transpose() }
         #[inline] fn mutate_typed<'a, H: crate::TypedHeader<'a>>(&mut self, value: &H, replace: bool) -> Result<bool, crate::TypedInsertError<H::EncodeError>> {
             let (known, raw_name) = (H::NAME.known(), H::NAME.as_bytes());
             let mut has_us = false;
@@ -422,8 +428,7 @@ compact_items! {
                 let (slot, ex) = insert_custom_key(&mut self.custom_table, &mut self.custom_chains, raw_name, &self.entries, &self.buf);
                 (EntryLoc::Custom(slot), ex, KNOWN_NONE)
             };
-            let (head, tail) = *self.chain_mut(loc);
-            if replace && existed { self.unlink_chain(head); }
+            let tail = if existed { let (head, tail) = *self.chain_mut(loc); if replace { self.unlink_chain(head); } tail } else { SLOT_NONE };
             let is_head = replace || !existed;
             let idx = self.alloc_slot_spans(name_span, value_span, is_head, known_id, false);
             self.link_into_chain(loc, idx, tail, is_head);
@@ -474,9 +479,9 @@ compact_items! {
             ensure!(value_control_free(value), SecureError::MalformedHeaderValue);
             if self.map.buf.len().checked_add(value.len()).is_none_or(|n| n > u32::MAX as usize) || (self.map.free_head == SLOT_NONE && self.map.entries.len() >= SLOT_NONE as usize) {
                 let head = self.chain().0; self.compact_preserving_loc(head);
+                ensure!(self.map.buf.len().checked_add(value.len()).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge);
+                ensure!(self.map.free_head != SLOT_NONE || self.map.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
             }
-            ensure!(self.map.buf.len().checked_add(value.len()).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge);
-            ensure!(self.map.free_head != SLOT_NONE || self.map.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
             let (head, tail) = self.chain(); let name_span = self.map.entries[head as usize].name; let known_id = match self.loc { EntryLoc::Known(kh) => kh.index() as u8, EntryLoc::Custom(_) => KNOWN_NONE }; if replace { self.map.unlink_chain(head); }
             let idx = self.map.alloc_slot(name_span, value, replace, known_id, sensitive); self.map.link_into_chain(self.loc, idx, tail, replace);
             if replace && self.map.should_compact() { self.compact_preserving_loc(idx); }
@@ -500,8 +505,10 @@ compact_items! {
             if matches!(self.loc, VacantLoc::Custom(..)) { ensure!(!raw_name.is_empty(), SecureError::MalformedHeaderName); has_us = tchar_name_valid_no_us(raw_name)?; }
             ensure!(value_control_free(value), SecureError::MalformedHeaderValue);
             let mut compacted = false;
-            if self.map.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_none_or(|n| n > u32::MAX as usize) { self.map.compact(); compacted = true; }
-            ensure!(self.map.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge);
+            if self.map.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_none_or(|n| n > u32::MAX as usize) {
+                self.map.compact(); compacted = true;
+                ensure!(self.map.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge);
+            }
             ensure!(self.map.free_head != SLOT_NONE || self.map.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
             self.map.may_have_underscore |= has_us;
             let (loc, known_id) = match self.loc {
@@ -510,8 +517,8 @@ compact_items! {
                 VacantLoc::Custom(h, _) => {
                     let h = if self.map.custom_table.seed != 0 && h != 0 { h } else { hash_name_ci(raw_name, self.map.custom_table.ensure_seed()) };
                     let slot = if !compacted && !self.map.custom_table.keys.is_empty() && (self.map.custom_table.len + 1) * 4 <= self.map.custom_table.keys.len() * 3 {
-                        find_empty_slot(&self.map.custom_table.keys, self.map.custom_table.seed, h)
-                    } else { grow_custom(&mut self.map.custom_table, &mut self.map.custom_chains); find_empty_slot(&self.map.custom_table.keys, self.map.custom_table.seed, h) };
+                        find_empty_slot::<false>(&self.map.custom_table.keys, self.map.custom_table.seed, h)
+                    } else { grow_custom(&mut self.map.custom_table, &mut self.map.custom_chains); find_empty_slot::<false>(&self.map.custom_table.keys, self.map.custom_table.seed, h) };
                     (self.map.custom_table.keys[slot], self.map.custom_table.len) = (h, self.map.custom_table.len + 1);
                     (EntryLoc::Custom(slot), KNOWN_NONE)
                 }
