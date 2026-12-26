@@ -179,7 +179,7 @@ case "$(uname -m)" in
         RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-v2"
         RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-v3"
         RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-avx2-nobmi"
-        RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx2" cargo check -p marbhttp-header --all-targets --target-dir "${TARGET_DIR}/simd-avx512"
+        RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir "${TARGET_DIR}/simd-avx512"
         record_result "Core" "x86_64 SIMD tiers" "PASS" "scalar, x86-64-v2, x86-64-v3, avx2-nobmi tests + avx512 check passed"
         ;;
 esac

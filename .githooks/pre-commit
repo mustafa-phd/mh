@@ -45,7 +45,7 @@ run_step cargo fmt --all -- --check
 run_step check_rustfmt_tracked
 run_step rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
 run_step cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
-run_step cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header --lib --tests -- -D warnings
+run_step cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
 run_step cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
 run_step cargo clippy --no-deps --workspace --all-targets -- -D warnings
 run_step cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings

@@ -15,7 +15,7 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
 
 ## Required Local Verification
 
-Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails—zero forbidden attributes and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus locked workspace + fuzz metadata, workspace + tracked `.rs` (`check_rustfmt_tracked`) + fuzz formatting, split `no_std` `--lib --tests` Clippy across alloc-free HTTP/1.x, `marbhttp-header --no-default-features --features alloc`, and `alloc` HTTP/2 & HTTP/3 crates, and workspace + optional-feature + HTTP/3 (`std`) + fuzz Clippy; `.githooks/pre-push` runs debug workspace tests + doctests, release tests, `rfc_conformance`, `sec_diff`, `difffuzz`, `proto_harness --self-test`, warning-free rustdoc, split `no_std` unit + doc tests, `alloc` tests, all 5 x86_64 SIMD tiers including non-BMI AVX2 and AVX-512, `scripts/miri_verify.sh --check-targets`, optional Miri (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche` Clippy when `cmake`/`clang`/`perl`/`go` are installed, shell syntax checks, offline competitor tests, and locked fuzz fmt + check + Clippy):
+Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails—zero forbidden attributes and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus locked workspace + fuzz metadata, workspace + tracked `.rs` (`check_rustfmt_tracked`) + fuzz formatting, split `no_std` `--lib --tests` Clippy across alloc-free HTTP/1.x, `--no-default-features --features alloc` across all 4 HTTP/1.x crates, and `alloc` HTTP/2 & HTTP/3 crates, and workspace + optional-feature + HTTP/3 (`std`) + fuzz Clippy; `.githooks/pre-push` runs debug workspace tests + parallel per-crate doctests, release `--lib --tests --bins` tests, `rfc_conformance`, `sec_diff`, `difffuzz`, `fuzz_all`, `proto_harness --self-test`, warning-free default + split `no_std` and `alloc` rustdoc checks, split `no_std` unit + parallel doc tests, `alloc` tests, all 5 x86_64 SIMD tiers including non-BMI AVX2 and AVX-512, `scripts/miri_verify.sh --check-targets`, optional Miri (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche` Clippy when `cmake`/`clang`/`perl`/`go` are installed, shell syntax checks, offline competitor tests, and locked fuzz fmt + check + Clippy):
 
 ```bash
 git config core.hooksPath .githooks
@@ -29,30 +29,32 @@ cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format
 cargo fmt --all -- --check
 git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
-cargo test --workspace --lib --tests --bins
-cargo test --workspace --doc
-cargo test --release --workspace
+bash scripts/test_debug_fast.sh
+cargo test --release --workspace --lib --tests --bins
 cargo run --release -p bench --bin rfc_conformance
 cargo run --release -p bench --bin sec_diff
 cargo run --release -p bench --bin difffuzz -- --iters 2000
+cargo run --release -p bench --bin fuzz_all -- --iters 500
 cargo run --release -p bench --bin proto_harness -- --self-test
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
-cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header --lib --tests -- -D warnings
+cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
 cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
 cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
-cargo test --no-default-features --doc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
-cargo test --no-default-features --doc -p marbhttp-h2 -p marbhttp-h3
+bash scripts/test_debug_fast.sh --doc-only --no-default-features
 cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-scalar
 RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v2
 RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v3
 RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-avx2-nobmi
-RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
+RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
 bash scripts/miri_verify.sh --check-targets
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n scripts/miri_verify.sh bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+bash -n scripts/miri_verify.sh scripts/test_debug_fast.sh bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
 bash bench/competitors_ext/test_llhttp_sha256.sh
 bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 bash bench/competitors_ext/test_h2_h3_competitors.sh
