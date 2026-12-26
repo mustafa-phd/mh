@@ -457,3 +457,53 @@ fn stream_table_direct_mapped_sustained_o1_and_collision_cleanup() {
     assert_eq!(conn.active_stream_count(), 0);
     assert_eq!(conn.active_streams().count(), 0);
 }
+
+#[test]
+fn stream_table_seeded_dir_hash_strided_bursts_and_fused_scheduler() {
+    let mut conn = H2Connection::with_seed(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256), 0xA5A5_5A5A_1234_5678);
+    let mut sched = PriorityScheduler::with_seed(0xA5A5_5A5A_1234_5678);
+
+    // Burst 1: 48 strided streams (power-of-two stride that would collide under unseeded `(sid >> 1) & mask`).
+    let mut sids = Vec::new();
+    for i in 0..48u32 {
+        let sid = i * 64 + 1;
+        open_stream(&mut conn, sid, b"GET", b"/strided", true);
+        let prio = StreamPriority::new((i % 8) as u8, (i & 1) == 0);
+        assert!(conn.set_stream_priority(sid, prio));
+        sched.push(sid, prio);
+        sids.push(sid);
+    }
+    assert_eq!(conn.active_stream_count(), 48);
+    assert!(conn.has_stream_overflow());
+
+    // Fused `PriorityScheduler::next_stream` must return streams in ascending urgency order (0..=7).
+    let mut prev_u = 0u8;
+    let mut popped = 0usize;
+    while let Some(sid) = sched.next_stream(&conn, false) {
+        let u = conn.stream_priority(sid).urgency;
+        assert!(u >= prev_u, "urgency decreased: {u} < {prev_u}");
+        prev_u = u;
+        popped += 1;
+    }
+    assert_eq!(popped, 48);
+
+    // Drain Burst 1 -> overflow is retained because capacity <= max_concurrent_streams (256).
+    for sid in sids {
+        conn.close_local(sid);
+    }
+    assert_eq!(conn.active_stream_count(), 0);
+    assert!(conn.has_stream_overflow(), "bounded overflow should be retained across bursts");
+
+    // Burst 2: reuse retained overflow cleanly.
+    for i in 0..32u32 {
+        let sid = 4097 + i * 2;
+        open_stream(&mut conn, sid, b"GET", b"/reuse", true);
+        assert_eq!(conn.stream_state(sid), StreamState::HalfClosedRemote);
+    }
+    assert_eq!(conn.active_stream_count(), 32);
+    for i in 0..32u32 {
+        conn.close_local(4097 + i * 2);
+    }
+    assert_eq!(conn.active_stream_count(), 0);
+    assert!(conn.has_stream_overflow());
+}

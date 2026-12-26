@@ -201,11 +201,15 @@ impl PriorityScheduler {
         }
     }
     #[inline(always)]
-    fn relink_unblocked(&mut self, slot: u32, sid: u32, conn: &H2Connection) {
+    fn relink_unblocked_prio(&mut self, slot: u32, prio: StreamPriority) {
         self.unlink_blocked(slot);
-        let u = conn.stream_priority(sid).urgency.min(7);
+        let u = prio.urgency.min(7);
         self.nodes[slot as usize].urgency = u;
         self.link_tail(slot, u as usize);
+    }
+    #[inline(always)]
+    fn relink_unblocked(&mut self, slot: u32, sid: u32, conn: &H2Connection) {
+        self.relink_unblocked_prio(slot, conn.stream_priority(sid));
     }
     #[inline(always)]
     fn drop_node(&mut self, slot: u32, sid: u32, blocked: bool, u: usize) {
@@ -241,13 +245,16 @@ impl PriorityScheduler {
     fn drain_pending_recheck(&mut self, conn: &H2Connection) {
         while let Some(c) = self.pending_recheck.head() {
             let sid = self.nodes[c as usize].sid;
-            if !matches!(conn.stream_state(sid), StreamState::Open | StreamState::HalfClosedRemote) {
-                self.drop_node(c, sid, true, 0);
-            } else if conn.stream_send_window(sid).is_some_and(|w| w > 0) {
-                self.relink_unblocked(c, sid, conn);
-            } else {
-                self.unlink_blocked(c);
-                self.link_blocked(c);
+            match conn.stream_sched_info(sid) {
+                Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) => {
+                    if send_win > 0 {
+                        self.relink_unblocked_prio(c, prio);
+                    } else {
+                        self.unlink_blocked(c);
+                        self.link_blocked(c);
+                    }
+                }
+                _ => self.drop_node(c, sid, true, 0),
             }
         }
     }
@@ -270,7 +277,15 @@ impl PriorityScheduler {
             let (mut jumped, mut cur, stop) = (false, self.buckets.head(u), self.buckets.tail(u));
             while let Some(c) = cur {
                 let (next, sid, at_stop) = (u32::from_link(self.nodes[c as usize].link.next), self.nodes[c as usize].sid, Some(c) == stop);
-                if !matches!(conn.stream_state(sid), StreamState::Open | StreamState::HalfClosedRemote) {
+                let Some((state, prio, send_win)) = conn.stream_sched_info(sid) else {
+                    self.drop_node(c, sid, false, u);
+                    if at_stop {
+                        break;
+                    }
+                    cur = next;
+                    continue;
+                };
+                if !matches!(state, StreamState::Open | StreamState::HalfClosedRemote) {
                     self.drop_node(c, sid, false, u);
                     if at_stop {
                         break;
@@ -278,7 +293,6 @@ impl PriorityScheduler {
                     cur = next;
                     continue;
                 }
-                let prio = conn.stream_priority(sid);
                 let nu = prio.urgency.min(7) as usize;
                 if nu != u {
                     self.nodes[c as usize].urgency = nu as u8;
@@ -293,7 +307,7 @@ impl PriorityScheduler {
                     cur = next;
                     continue;
                 }
-                if conn.stream_send_window(sid).is_some_and(|w| w <= 0) {
+                if send_win <= 0 {
                     self.unlink_node(c, u);
                     self.link_blocked(c);
                     self.last_window_epoch = epoch;
@@ -328,6 +342,7 @@ pub(crate) const FLAG_DATA_READY: u16 = 1 << 6;
 pub(crate) const FLAG_READY_LINKED: u16 = 1 << 7;
 const FLAG_HAS_OUT_CL: u16 = 1 << 8;
 const FLAG_EXT_CONNECT: u16 = 1 << 9;
+const FLAG_PUSHED: u16 = 1 << 10;
 const LINKED_FLAGS: [u16; 2] = [FLAG_WRITABLE_LINKED, FLAG_READY_LINKED];
 #[inline(always)]
 const fn pack_method(m: RequestMethod) -> u16 {
@@ -453,6 +468,14 @@ impl StreamEntry {
         self.flags = if v { self.flags | FLAG_EXT_CONNECT } else { self.flags & !FLAG_EXT_CONNECT };
     }
     #[inline(always)]
+    pub(crate) const fn is_pushed(&self) -> bool {
+        (self.flags & FLAG_PUSHED) != 0
+    }
+    #[inline(always)]
+    pub(crate) fn set_pushed(&mut self, v: bool) {
+        self.flags = if v { self.flags | FLAG_PUSHED } else { self.flags & !FLAG_PUSHED };
+    }
+    #[inline(always)]
     pub(crate) fn set_headers_received(&mut self) {
         self.flags |= FLAG_HEADERS_RECV;
     }
@@ -514,11 +537,18 @@ struct StreamOverflow {
     active: IntrusiveList<u32>,
     active_links: Vec<IntrusiveLink<u32>>,
     free_head: u32,
+    dir_seed: u32,
+    dir_mask: u32,
 }
 impl StreamOverflow {
     #[inline]
-    fn new() -> Self {
-        Self { entries: Vec::new(), dir: Vec::new(), index: None, active: IntrusiveList::EMPTY, active_links: Vec::new(), free_head: SLOT_NONE }
+    fn new(hash_seed: u64) -> Self {
+        let dir_seed = if hash_seed != 0 { (hash_seed ^ (hash_seed >> 32)) as u32 | 1 } else { next_seed32() | 1 };
+        Self { entries: Vec::new(), dir: Vec::new(), index: None, active: IntrusiveList::EMPTY, active_links: Vec::new(), free_head: SLOT_NONE, dir_seed, dir_mask: 0 }
+    }
+    #[inline(always)]
+    fn dir_index(&self, sid: u32) -> usize {
+        ((((sid >> 1) ^ (sid >> 16)).wrapping_mul(self.dir_seed)) & self.dir_mask) as usize
     }
     #[inline]
     fn reset_retaining_capacity(&mut self) {
@@ -567,7 +597,7 @@ impl StreamOverflow {
     #[inline(never)]
     fn rebuild_dir(&mut self, next_len: usize, hash_seed: u64) {
         let cap = next_len.next_power_of_two().max(64);
-        let mask = cap - 1;
+        self.dir_mask = (cap - 1) as u32;
         self.dir.clear();
         self.dir.resize(cap, SLOT_NONE);
         if let Some(ix) = self.index.as_deref_mut() {
@@ -576,7 +606,7 @@ impl StreamOverflow {
         let mut any_collision = false;
         for (i, e) in self.entries.iter().enumerate() {
             if e.sid != 0 {
-                let (slot, di) = ((INLINE_SLOTS + i) as u32, ((e.sid >> 1) as usize) & mask);
+                let (slot, di) = ((INLINE_SLOTS + i) as u32, self.dir_index(e.sid));
                 if self.dir[di] == SLOT_NONE {
                     self.dir[di] = slot;
                 } else {
@@ -622,12 +652,20 @@ pub(crate) struct StreamTable {
     inline: StreamEntry,
     overflow: Option<Box<StreamOverflow>>,
     count: u32,
+    retain_cap: u32,
     hash_seed: u64,
 }
 impl StreamTable {
     #[inline(always)]
     pub(crate) const fn new() -> Self {
-        Self { inline: StreamEntry::EMPTY, overflow: None, count: 0, hash_seed: 0 }
+        Self { inline: StreamEntry::EMPTY, overflow: None, count: 0, retain_cap: 16, hash_seed: 0 }
+    }
+    #[inline(always)]
+    pub(crate) fn set_retain_cap(&mut self, cap: u32) {
+        self.retain_cap = cap.clamp(16, 4096);
+        if self.count == 0 {
+            self.on_empty_overflow();
+        }
     }
     #[inline(always)]
     pub(crate) fn set_hash_seed(&mut self, seed: u64) {
@@ -675,7 +713,7 @@ impl StreamTable {
         }
         let ov = self.overflow.as_deref()?;
         if !ov.dir.is_empty() {
-            let s = ov.dir[((sid >> 1) as usize) & (ov.dir.len() - 1)];
+            let s = ov.dir[ov.dir_index(sid)];
             if s != SLOT_NONE {
                 if ov.entries[(s as usize) - INLINE_SLOTS].sid == sid {
                     return Some(s);
@@ -726,7 +764,7 @@ impl StreamTable {
         }
         let ov = self.overflow.as_deref()?;
         if !ov.dir.is_empty() {
-            let s = ov.dir[((sid >> 1) as usize) & (ov.dir.len() - 1)];
+            let s = ov.dir[ov.dir_index(sid)];
             if s != SLOT_NONE {
                 let entry = &ov.entries[(s as usize) - INLINE_SLOTS];
                 if entry.sid == sid {
@@ -746,7 +784,7 @@ impl StreamTable {
         }
         let ov = self.overflow.as_deref_mut()?;
         if !ov.dir.is_empty() {
-            let s = ov.dir[((sid >> 1) as usize) & (ov.dir.len() - 1)];
+            let s = ov.dir[ov.dir_index(sid)];
             if s != SLOT_NONE {
                 let idx = (s as usize) - INLINE_SLOTS;
                 if ov.entries[idx].sid == sid {
@@ -791,7 +829,8 @@ impl StreamTable {
     }
     #[inline(never)]
     fn insert_overflow(&mut self, sid: u32, entry: StreamEntry) -> u32 {
-        let ov = self.overflow.get_or_insert_with(|| Box::new(StreamOverflow::new()));
+        let hash_seed = self.hash_seed;
+        let ov = self.overflow.get_or_insert_with(|| Box::new(StreamOverflow::new(hash_seed)));
         let slot = if ov.free_head != SLOT_NONE {
             let s = ov.free_head;
             let idx = (s as usize) - INLINE_SLOTS;
@@ -815,7 +854,7 @@ impl StreamTable {
             ov.rebuild_dir((self.count as usize) * 4, hash_seed);
             return slot;
         }
-        let di = ((sid >> 1) as usize) & (ov.dir.len() - 1);
+        let di = ov.dir_index(sid);
         if ov.dir[di] == SLOT_NONE {
             ov.dir[di] = slot;
         } else {
@@ -826,7 +865,7 @@ impl StreamTable {
     #[inline]
     fn on_empty_overflow(&mut self) {
         if let Some(ov) = self.overflow.as_deref_mut() {
-            if ov.entries.capacity() <= 16 {
+            if ov.entries.capacity() <= self.retain_cap as usize {
                 ov.reset_retaining_capacity();
             } else {
                 self.overflow = None;
@@ -872,7 +911,7 @@ impl StreamTable {
         let old_sid = ov.entries[idx].sid;
         (ov.entries[idx].sid, ov.entries[idx].links[0].next, ov.free_head) = (0, ov.free_head, slot);
         if !ov.dir.is_empty() {
-            let di = ((old_sid >> 1) as usize) & (ov.dir.len() - 1);
+            let di = ov.dir_index(old_sid);
             if ov.dir[di] == slot {
                 ov.dir[di] = SLOT_NONE;
             }

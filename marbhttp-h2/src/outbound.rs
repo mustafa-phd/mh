@@ -26,6 +26,7 @@ pub(crate) enum OutboundHeaders<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum H2OutboundKind {
     Request { allow_connect_proto: bool },
+    PushPromise,
     Response { informational: bool, is_connect: bool },
     Trailers,
 }
@@ -58,13 +59,7 @@ pub(crate) struct H2OutboundValidator<'a> {
     kind: H2OutboundKind,
     cfg: SecureConfig,
     max_list: Option<u32>,
-    flags: u8,
 }
-const OVF_SEEN_REG: u8 = 1 << 0;
-const OVF_AUTH_OR_HOST: u8 = 1 << 1;
-const OVF_SCHEME_HTTP: u8 = 1 << 2;
-const OVF_RESP_LT_300: u8 = 1 << 3;
-const OVF_HAS_PROTO: u8 = 1 << 4;
 
 impl<'a> H2OutboundValidator<'a> {
     #[inline]
@@ -75,51 +70,36 @@ impl<'a> H2OutboundValidator<'a> {
                 eff_cfg.allow_extended_connect = allow_connect_proto;
                 OutboundMode::Request
             }
+            H2OutboundKind::PushPromise => {
+                eff_cfg.allow_extended_connect = false;
+                OutboundMode::Request
+            }
             H2OutboundKind::Response { .. } => OutboundMode::Response,
             H2OutboundKind::Trailers => OutboundMode::Trailers,
         };
-        Self { inner: OutboundHeaderValidator::new(mode), kind, cfg: eff_cfg, max_list, flags: 0 }
+        Self { inner: OutboundHeaderValidator::new(mode), kind, cfg: eff_cfg, max_list }
     }
     #[inline(always)]
     pub(crate) fn push(&mut self, name: &[u8], value: &'a [u8]) -> Result<(), H2Error> {
         if name.first() == Some(&b':') {
-            if let H2OutboundKind::Request { allow_connect_proto } = self.kind {
-                if (self.flags & OVF_SEEN_REG) == 0 && name == b":protocol" {
-                    ensure!(allow_connect_proto, H2Error::ProtocolError);
-                    self.flags |= OVF_HAS_PROTO;
-                } else if name == b":authority" {
-                    self.flags |= OVF_AUTH_OR_HOST;
-                } else if name == b":scheme" && (value.eq_ignore_ascii_case(b"http") || value.eq_ignore_ascii_case(b"https")) {
-                    self.flags |= OVF_SCHEME_HTTP;
-                }
+            match self.kind {
+                H2OutboundKind::Request { allow_connect_proto: false } if name == b":protocol" => return Err(H2Error::ProtocolError),
+                H2OutboundKind::PushPromise if name == b":method" => ensure!(value == b"GET" || value == b"HEAD", H2Error::ProtocolError),
+                _ => {}
             }
-            self.inner.push(name, value, &self.cfg).map_err(map_err)?;
-            if let H2OutboundKind::Response { informational, .. } = self.kind {
-                let first = value.first().copied().unwrap_or(0);
-                ensure!(informational == (first == b'1'), H2Error::InvalidPseudoHeader);
-                if first < b'3' {
-                    self.flags |= OVF_RESP_LT_300;
-                }
-            }
-            return Ok(());
+            return self.inner.push(name, value, &self.cfg).map_err(map_err);
         }
-        self.flags |= OVF_SEEN_REG | if name == b"host" { OVF_AUTH_OR_HOST } else { 0 };
-        self.inner.push_regular(name, value, false, false, &self.cfg).map_err(map_err)?;
-        ensure!(!(matches!(self.kind, H2OutboundKind::Response { is_connect: true, .. }) && (self.flags & OVF_RESP_LT_300) != 0 && name == b"content-length"), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
-        Ok(())
+        self.inner.push_regular(name, value, false, false, &self.cfg).map_err(map_err)
     }
     #[inline]
     pub(crate) fn finish(&self) -> Result<H2OutboundMeta, H2Error> {
         let s = self.inner.finish(&self.cfg).map_err(map_err)?;
         ensure!(self.max_list.is_none_or(|lim| s.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
         match self.kind {
-            H2OutboundKind::Request { .. } => {
-                let method = s.method.unwrap_or(RequestMethod::Other);
-                ensure!(
-                    !(method != RequestMethod::Connect && self.cfg.require_authority_or_host && (self.flags & OVF_AUTH_OR_HOST) == 0 && (self.flags & OVF_SCHEME_HTTP) != 0),
-                    H2Error::HeaderSecurity(SecureError::MissingHost)
-                );
-                Ok(H2OutboundMeta { method, status: 0, content_length: s.content_length, is_ext_connect: method == RequestMethod::Connect && (self.flags & OVF_HAS_PROTO) != 0 })
+            H2OutboundKind::Request { .. } => Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: s.content_length, is_ext_connect: s.is_extended_connect }),
+            H2OutboundKind::PushPromise => {
+                ensure!(s.content_length.is_none(), H2Error::ProtocolError);
+                Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: None, is_ext_connect: false })
             }
             H2OutboundKind::Response { informational, is_connect } => {
                 let status = s.status.unwrap_or(0);
@@ -138,6 +118,22 @@ pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8]
     write_atomic(out, |out| {
         let (first, mut rem) = block.split_at(block.len().min(max_f));
         encode_frame(&Frame::Headers { stream_id, end_stream, end_headers: rem.is_empty(), priority: None, header_block: first, pad_len: 0 }, out)?;
+        while !rem.is_empty() {
+            let (chunk, next) = rem.split_at(rem.len().min(max_f));
+            encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?;
+            rem = next;
+        }
+        Ok(())
+    })
+}
+
+#[inline]
+pub(crate) fn write_push_promise_frames(stream_id: u32, promised_stream_id: u32, block: &[u8], max_frame_size: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    let max_f = max_frame_size as usize;
+    let first_max = max_f.saturating_sub(4);
+    write_atomic(out, |out| {
+        let (first, mut rem) = block.split_at(block.len().min(first_max));
+        encode_frame(&Frame::PushPromise { stream_id, end_headers: rem.is_empty(), promised_stream_id, header_block: first, pad_len: 0 }, out)?;
         while !rem.is_empty() {
             let (chunk, next) = rem.split_at(rem.len().min(max_f));
             encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?;
