@@ -348,6 +348,33 @@ mod avx2_compaction_guards {
             let big = cases[2]; let (head, _) = parse_head(big).unwrap();
             assert_eq!((get_header(big, &head, b"host").unwrap().as_slice(big), get_header(big, &head, b"x-tail").unwrap().as_slice(big), get_header_checked(big, &head, b"X-TAIL").unwrap().unwrap().as_slice(big)), (b"example.com".as_slice(), b"ok".as_slice(), b"ok".as_slice()));
             assert_eq!(get_all(big, &head, b"set-cookie").map(|s| s.as_slice(big)).collect::<Vec<_>>(), vec![b"a=1".as_slice(), b"b=2".as_slice()]);
+            let a_raw = cases[0]; let (ah, _) = parse_head(a_raw).unwrap();
+            assert_eq!(get_header(a_raw, &ah, b"a").unwrap().as_slice(a_raw), b"1");
+            assert_eq!(get_all(a_raw, &ah, b"A").map(|s| s.as_slice(a_raw)).collect::<Vec<_>>(), vec![b"1".as_slice()]);
+            let mut hdr40 = Vec::from(b"GET /api/v1/users HTTP/1.1\r\nHost: api.example.com\r\nX: single\r\n".as_slice());
+            for i in 0..40 { hdr40.extend_from_slice(format!("X-Header-{i:02}: value-{i:02}-padding-padding-padding-padding\r\n").as_bytes()); }
+            hdr40.extend_from_slice(b"Cookie: session=end\r\n\r\n");
+            let (h40, n40) = parse_head(&hdr40).unwrap(); assert_eq!(n40, hdr40.len());
+            assert_eq!(get_header(&hdr40, &h40, b"x").unwrap().as_slice(&hdr40), b"single");
+            assert_eq!(get_header(&hdr40, &h40, b"x-header-00").unwrap().as_slice(&hdr40), b"value-00-padding-padding-padding-padding");
+            assert_eq!(get_header(&hdr40, &h40, b"x-header-39").unwrap().as_slice(&hdr40), b"value-39-padding-padding-padding-padding");
+            assert_eq!(get_header(&hdr40, &h40, b"cookie").unwrap().as_slice(&hdr40), b"session=end");
+            assert_eq!(get_header(&hdr40, &h40, b"X-Missing"), None);
+            for eol in [b"\r\n".as_slice(), b"\n".as_slice()] {
+                let mut long_cookies = Vec::from(b"GET /cookies HTTP/1.1\r\nHost: ex.com\r\n".as_slice());
+                let mut exp = Vec::new();
+                for i in 0..8 {
+                    let val = format!("c{i}={}", "0123456789abcdef".repeat(22));
+                    assert!(val.len() >= 355);
+                    long_cookies.extend_from_slice(b"Cookie: "); long_cookies.extend_from_slice(val.as_bytes()); long_cookies.extend_from_slice(eol);
+                    exp.push(val.into_bytes());
+                }
+                long_cookies.extend_from_slice(b"X-Last: z"); long_cookies.extend_from_slice(eol); long_cookies.extend_from_slice(eol);
+                let (hc, nc) = parse_head(&long_cookies).unwrap(); assert_eq!(nc, long_cookies.len());
+                let got: Vec<Vec<u8>> = get_all(&long_cookies, &hc, b"cookie").map(|s| s.as_slice(&long_cookies).to_vec()).collect();
+                assert_eq!(got, exp);
+                assert_eq!(get_header(&long_cookies, &hc, b"x-last").unwrap().as_slice(&long_cookies), b"z");
+            }
         }
 
         #[test] fn uri_path_helpers_short_and_simd_lengths() {

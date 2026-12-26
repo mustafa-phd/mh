@@ -873,17 +873,31 @@ mod perf_cliffs {
         #[test] fn wave26a1_range_5_to_8_digit_fast_path_and_avx2_64_resumable_lazy_parity() {
             let mut out = [ByteRangeSpec::From(0); 8];
             for &(inp, exp) in &[
-                (b"bytes=10000-99999".as_slice(), [ByteRangeSpec::FromTo(10_000, 99_999)].as_slice()),
+                (b"bytes=0-0".as_slice(), [ByteRangeSpec::FromTo(0, 0)].as_slice()),
+                (b"bytes=1-9", &[ByteRangeSpec::FromTo(1, 9)]),
+                (b"bytes=10000-99999", &[ByteRangeSpec::FromTo(10_000, 99_999)]),
                 (b"bytes=123456-789012", &[ByteRangeSpec::FromTo(123_456, 789_012)]),
                 (b"bytes=10000000-99999999", &[ByteRangeSpec::FromTo(10_000_000, 99_999_999)]),
+                (b"bytes=123456789-987654321", &[ByteRangeSpec::FromTo(123_456_789, 987_654_321)]),
+                (b"bytes=1000000000000-9999999999999", &[ByteRangeSpec::FromTo(1_000_000_000_000, 9_999_999_999_999)]),
+                (b"bytes=123456789012345678-999999999999999999", &[ByteRangeSpec::FromTo(123_456_789_012_345_678, 999_999_999_999_999_999)]),
+                (b"bytes=18446744073709551614-18446744073709551615", &[ByteRangeSpec::FromTo(u64::MAX - 1, u64::MAX)]),
                 (b"bytes=-12345678", &[ByteRangeSpec::Suffix(12_345_678)]),
+                (b"bytes=-123456789012345678", &[ByteRangeSpec::Suffix(123_456_789_012_345_678)]),
                 (b"bytes=99999999-", &[ByteRangeSpec::From(99_999_999)]),
-                (b"bytes=10000-20000, 100000-200000, 10000000-99999999", &[ByteRangeSpec::FromTo(10_000, 20_000), ByteRangeSpec::FromTo(100_000, 200_000), ByteRangeSpec::FromTo(10_000_000, 99_999_999)]),
+                (b"bytes=123456789012345678-", &[ByteRangeSpec::From(123_456_789_012_345_678)]),
+                (b"bytes=10000-20000, 100000-200000, 10000000-99999999, 100000000000-200000000000", &[ByteRangeSpec::FromTo(10_000, 20_000), ByteRangeSpec::FromTo(100_000, 200_000), ByteRangeSpec::FromTo(10_000_000, 99_999_999), ByteRangeSpec::FromTo(100_000_000_000, 200_000_000_000)]),
             ] {
                 let n = parse_byte_ranges_into(inp, &mut out).unwrap();
                 assert_eq!(&out[..n], exp);
+                let iter_res: Vec<ByteRangeSpec> = marbhttp_header::range::parse_range_header(inp).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+                assert_eq!(iter_res.as_slice(), exp);
             }
-            assert!(parse_byte_ranges_into(b"bytes=99999-10000", &mut out).is_err());
+            for bad in [b"bytes=99999-10000".as_slice(), b"bytes=18446744073709551616-18446744073709551617", b"bytes=-18446744073709551616", b"bytes=123456789012345678901-"] {
+                assert!(parse_byte_ranges_into(bad, &mut out).is_err());
+                let it_err = marbhttp_header::range::parse_range_header(bad).and_then(|it| it.collect::<Result<Vec<_>, _>>());
+                assert!(it_err.is_err());
+            }
 
             // > 64B header block exercises 64-byte AVX2 kernels for resumable, checked lookup, and build_header_index
             let mut req = Vec::from(b"GET /api/v2/items HTTP/1.1\r\nHost: api.example.com\r\n".as_slice());
