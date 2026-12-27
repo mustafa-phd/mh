@@ -178,39 +178,32 @@ const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: boo
     }
 }
 #[inline]
+fn decode_ip_addr(ver: u8, buf: &[u8]) -> Option<(IpAddr, &[u8])> {
+    match ver {
+        4 => {
+            let (&o, r) = buf.split_first_chunk::<4>()?;
+            Some((IpAddr::V4(Ipv4Addr::from(o)), r))
+        }
+        6 => {
+            let (&o, r) = buf.split_first_chunk::<16>()?;
+            Some((IpAddr::V6(Ipv6Addr::from(o)), r))
+        }
+        _ => None,
+    }
+}
+#[inline]
 fn decode_addr_entry(buf: &[u8]) -> Option<(u64, IpAddr, u8, &[u8])> {
     let (request_id, n) = decode_varint(buf).ok()?;
     let (&ver, rest) = buf[n..].split_first()?;
-    let (addr, rest) = match ver {
-        4 => {
-            let (&o, r) = rest.split_first_chunk::<4>()?;
-            (IpAddr::V4(Ipv4Addr::from(o)), r)
-        }
-        6 => {
-            let (&o, r) = rest.split_first_chunk::<16>()?;
-            (IpAddr::V6(Ipv6Addr::from(o)), r)
-        }
-        _ => return None,
-    };
+    let (addr, rest) = decode_ip_addr(ver, rest)?;
     let (&prefix_len, rest) = rest.split_first()?;
     Some((request_id, addr, prefix_len, rest))
 }
 #[inline]
 fn decode_route_entry(buf: &[u8]) -> Option<(IpAddressRange, &[u8])> {
     let (&ver, rest) = buf.split_first()?;
-    let (start, end, rest) = match ver {
-        4 => {
-            let (&s, r) = rest.split_first_chunk::<4>()?;
-            let (&e, r) = r.split_first_chunk::<4>()?;
-            (IpAddr::V4(Ipv4Addr::from(s)), IpAddr::V4(Ipv4Addr::from(e)), r)
-        }
-        6 => {
-            let (&s, r) = rest.split_first_chunk::<16>()?;
-            let (&e, r) = r.split_first_chunk::<16>()?;
-            (IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(e)), r)
-        }
-        _ => return None,
-    };
+    let (start, rest) = decode_ip_addr(ver, rest)?;
+    let (end, rest) = decode_ip_addr(ver, rest)?;
     let (&ip_protocol, rest) = rest.split_first()?;
     Some((IpAddressRange { start, end, ip_protocol }, rest))
 }
@@ -301,6 +294,14 @@ pub fn decode_ip_capsule<'a>(capsule: Capsule<'a>) -> Result<IpCapsule<'a>, H3Er
         _ => Err(H3Error::CapsuleError),
     }
 }
+#[inline]
+fn write_ip_octets<S: ByteSink + ?Sized>(addr: IpAddr, out: &mut S) -> Result<(), H3Error> {
+    match addr {
+        IpAddr::V4(v4) => out.try_extend_from_slice(&v4.octets())?,
+        IpAddr::V6(v6) => out.try_extend_from_slice(&v6.octets())?,
+    }
+    Ok(())
+}
 fn encode_addr_capsule_iter<S: ByteSink + ?Sized, I: ExactSizeIterator<Item = (u64, IpAddr, u8)> + Clone>(capsule_type: u64, is_request: bool, entries: I, out: &mut S) -> Result<usize, H3Error> {
     bail_if!(entries.len() > MAX_MASQUE_IP_ENTRIES, H3Error::CapsuleError);
     let mut payload_len = 0u64;
@@ -315,16 +316,8 @@ fn encode_addr_capsule_iter<S: ByteSink + ?Sized, I: ExactSizeIterator<Item = (u
         encode_varint_into(payload_len, out)?;
         for (req_id, addr, prefix_len) in entries {
             encode_varint_into(req_id, out)?;
-            match addr {
-                IpAddr::V4(v4) => {
-                    out.try_push(4)?;
-                    out.try_extend_from_slice(&v4.octets())?;
-                }
-                IpAddr::V6(v6) => {
-                    out.try_push(6)?;
-                    out.try_extend_from_slice(&v6.octets())?;
-                }
-            }
+            out.try_push(if addr.is_ipv4() { 4 } else { 6 })?;
+            write_ip_octets(addr, out)?;
             out.try_push(prefix_len)?;
         }
         Ok(())
@@ -350,19 +343,9 @@ pub fn encode_route_advertisement<S: ByteSink + ?Sized>(ranges: &[IpAddressRange
         encode_varint_into(CAPSULE_TYPE_ROUTE_ADVERTISEMENT, out)?;
         encode_varint_into(payload_len, out)?;
         for &r in ranges {
-            match (r.start, r.end) {
-                (IpAddr::V4(sv), IpAddr::V4(ev)) => {
-                    out.try_push(4)?;
-                    out.try_extend_from_slice(&sv.octets())?;
-                    out.try_extend_from_slice(&ev.octets())?;
-                }
-                (IpAddr::V6(sv), IpAddr::V6(ev)) => {
-                    out.try_push(6)?;
-                    out.try_extend_from_slice(&sv.octets())?;
-                    out.try_extend_from_slice(&ev.octets())?;
-                }
-                _ => return Err(H3Error::CapsuleError),
-            }
+            out.try_push(if r.start.is_ipv4() { 4 } else { 6 })?;
+            write_ip_octets(r.start, out)?;
+            write_ip_octets(r.end, out)?;
             out.try_push(r.ip_protocol)?;
         }
         Ok(())

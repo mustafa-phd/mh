@@ -90,29 +90,27 @@ fn seeded_qpack_and_h3_connection_roundtrip_and_header_map() {
 
 #[test]
 fn masque_rfc9484_address_request_zero_and_route_overlap_and_dot_segments() {
+    let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+    let v6 = |h| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, h));
     // RFC 9484 §4.7.2: request_id == 0 is forbidden in ADDRESS_REQUEST (encode and decode).
-    let zero_req = [RequestedAddress { request_id: 0, addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), prefix_len: 32 }];
+    let zero_req = [RequestedAddress { request_id: 0, addr: v4(10, 0, 0, 1), prefix_len: 32 }];
     let mut out = Vec::new();
     assert_eq!(encode_address_request(&zero_req, &mut out), Err(H3Error::CapsuleError));
-
-    // Wire encoding with request_id = 0, version = 4, addr = 10.0.0.1, prefix = 32
-    let raw_zero = [0x00, 0x04, 10, 0, 0, 1, 32];
-    assert!(matches!(decode_ip_capsule_raw(CAPSULE_TYPE_ADDRESS_REQUEST, &raw_zero), Err(H3Error::CapsuleError)));
+    assert!(matches!(decode_ip_capsule_raw(CAPSULE_TYPE_ADDRESS_REQUEST, &[0x00, 0x04, 10, 0, 0, 1, 32]), Err(H3Error::CapsuleError)));
 
     // RFC 9484 §4.7.3: ROUTE_ADVERTISEMENT allows overlapping, unsorted, and per-protocol ranges (IPv4 & IPv6).
     let ranges = [
-        IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20)), end: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 30)), ip_protocol: 6 },
-        IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), end: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 25)), ip_protocol: 17 },
-        IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), end: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 15)), ip_protocol: 0 },
-        IpAddressRange { start: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10)), end: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x40)), ip_protocol: 58 },
-        IpAddressRange { start: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x01)), end: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x20)), ip_protocol: 6 },
+        IpAddressRange { start: v4(10, 0, 0, 20), end: v4(10, 0, 0, 30), ip_protocol: 6 },
+        IpAddressRange { start: v4(10, 0, 0, 1), end: v4(10, 0, 0, 25), ip_protocol: 17 },
+        IpAddressRange { start: v4(10, 0, 0, 5), end: v4(10, 0, 0, 15), ip_protocol: 0 },
+        IpAddressRange { start: v6(0x10), end: v6(0x40), ip_protocol: 58 },
+        IpAddressRange { start: v6(0x01), end: v6(0x20), ip_protocol: 6 },
     ];
     out.clear();
     encode_route_advertisement(&ranges, &mut out).unwrap();
     let (cap, _) = decode_capsule(&out, 1024).unwrap();
     let IpCapsule::RouteAdvertisement(iter) = decode_ip_capsule(cap).unwrap() else { panic!("expected RouteAdvertisement") };
-    let got_ranges: Vec<_> = iter.collect();
-    assert_eq!(got_ranges, ranges);
+    assert_eq!(iter.collect::<Vec<_>>(), ranges);
 
     // Dot-segment path traversal in connect-udp URI template must be rejected.
     for bad in [
@@ -127,41 +125,21 @@ fn masque_rfc9484_address_request_zero_and_route_overlap_and_dot_segments() {
 
 #[test]
 fn generic_rfc9297_capsule_vs_webtransport_capsule_separation() {
-    // WebTransport capsule IDs (e.g. 0x78ae DRAIN_WEBTRANSPORT_SESSION, 0x190b4d3f H2-only WT)
-    // must remain Capsule::Unknown on generic RFC 9297 decode_capsule / CapsuleReader::feed.
-    let mut drain_wire = Vec::new();
+    // WebTransport capsule IDs (0x78ae DRAIN_WEBTRANSPORT_SESSION, 0x190b4d3f H2-only WT) remain Unknown on generic RFC 9297 APIs.
+    let (mut drain_wire, mut h2_wt_wire) = (Vec::new(), Vec::new());
     encode_capsule(&Capsule::DrainWebTransportSession, &mut drain_wire).unwrap();
-    let (gen_cap, _) = decode_capsule(&drain_wire, 256).unwrap();
-    assert!(matches!(gen_cap, Capsule::Unknown { capsule_type: 0x78ae, value: &[] }));
-    let (wt_cap, _) = decode_webtransport_capsule(&drain_wire, 256).unwrap();
-    assert_eq!(wt_cap, Capsule::DrainWebTransportSession);
+    assert!(matches!(decode_capsule(&drain_wire, 256).unwrap().0, Capsule::Unknown { capsule_type: 0x78ae, value: &[] }));
+    assert_eq!(decode_webtransport_capsule(&drain_wire, 256).unwrap().0, Capsule::DrainWebTransportSession);
 
-    let mut h2_wt_wire = Vec::new();
     encode_varint_vec(0x190b4d3f, &mut h2_wt_wire).unwrap();
     encode_varint_vec(0, &mut h2_wt_wire).unwrap();
     assert!(matches!(decode_capsule(&h2_wt_wire, 256).unwrap().0, Capsule::Unknown { capsule_type: 0x190b4d3f, .. }));
     assert_eq!(decode_webtransport_capsule(&h2_wt_wire, 256), Err(H3Error::CapsuleError));
 
-    // CapsuleReader::feed vs feed_webtransport
-    let mut r1 = CapsuleReader::new(256);
-    let mut seen_unknown = false;
-    r1.feed(&drain_wire, |c| {
-        if matches!(c, Capsule::Unknown { capsule_type: 0x78ae, .. }) {
-            seen_unknown = true;
-        }
-    })
-    .unwrap();
-    assert!(seen_unknown);
-
-    let mut r2 = CapsuleReader::new(256);
-    let mut seen_drain = false;
-    r2.feed_webtransport(&drain_wire, |c| {
-        if c == Capsule::DrainWebTransportSession {
-            seen_drain = true;
-        }
-    })
-    .unwrap();
-    assert!(seen_drain);
+    let (mut r1, mut r2, mut seen_unknown, mut seen_drain) = (CapsuleReader::new(256), CapsuleReader::new(256), false, false);
+    r1.feed(&drain_wire, |c| seen_unknown |= matches!(c, Capsule::Unknown { capsule_type: 0x78ae, .. })).unwrap();
+    r2.feed_webtransport(&drain_wire, |c| seen_drain |= c == Capsule::DrainWebTransportSession).unwrap();
+    assert!(seen_unknown && seen_drain);
 }
 
 #[test]
@@ -382,34 +360,22 @@ fn webtransport_getters_events_and_draft15_flow_control_end_to_end() {
 
     // Verify all legacy and draft-15 WebTransport getters on both client and server.
     let (cc, sc) = (cdrv.connection(), sdrv.connection());
+    let wt_limits = |c: &H3Connection| {
+        (
+            c.local_wt_max_sessions(),
+            c.peer_wt_max_sessions(),
+            c.local_wt_initial_max_data(),
+            c.peer_wt_initial_max_data(),
+            c.local_wt_initial_max_streams_uni(),
+            c.peer_wt_initial_max_streams_uni(),
+            c.local_wt_initial_max_streams_bidi(),
+            c.peer_wt_initial_max_streams_bidi(),
+        )
+    };
     assert!(cc.local_enable_webtransport() && cc.peer_enable_webtransport() && cc.remote_enable_webtransport() && cc.webtransport_enabled());
     assert_eq!((cc.local_webtransport_max_sessions(), cc.peer_webtransport_max_sessions(), cc.remote_webtransport_max_sessions()), (3, 4, 4));
-    assert_eq!(
-        (
-            cc.local_wt_max_sessions(),
-            cc.peer_wt_max_sessions(),
-            cc.local_wt_initial_max_data(),
-            cc.peer_wt_initial_max_data(),
-            cc.local_wt_initial_max_streams_uni(),
-            cc.peer_wt_initial_max_streams_uni(),
-            cc.local_wt_initial_max_streams_bidi(),
-            cc.peer_wt_initial_max_streams_bidi()
-        ),
-        (5, 6, 32, 16, 2, 1, 2, 1)
-    );
-    assert_eq!(
-        (
-            sc.local_wt_max_sessions(),
-            sc.peer_wt_max_sessions(),
-            sc.local_wt_initial_max_data(),
-            sc.peer_wt_initial_max_data(),
-            sc.local_wt_initial_max_streams_uni(),
-            sc.peer_wt_initial_max_streams_uni(),
-            sc.local_wt_initial_max_streams_bidi(),
-            sc.peer_wt_initial_max_streams_bidi()
-        ),
-        (6, 5, 16, 32, 1, 2, 1, 2)
-    );
+    assert_eq!(wt_limits(cc), (5, 6, 32, 16, 2, 1, 2, 1));
+    assert_eq!(wt_limits(sc), (6, 5, 16, 32, 1, 2, 1, 2));
 
     open_wt_session(&mut cdrv, &mut ctr, &mut sdrv, &mut str_tr, 0, b"wt.example", b"/fc");
     assert_eq!((cdrv.connection().active_webtransport_session_count(), sdrv.connection().active_webtransport_session_count(), cdrv.connection().is_webtransport_session_draining(0)), (1, 1, false));

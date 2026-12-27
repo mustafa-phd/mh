@@ -47,6 +47,8 @@ const VAL_WIRE_SETS: usize = 64;
 const VAL_WIRE_WAYS: usize = 4;
 const VAL_WIRE_MAX: usize = 40;
 const VAL_WIRE_ENC_MAX: usize = 42;
+const PLAN_STATIC_BIT: u64 = 1u64 << 60;
+const PLAN_VAL_MASK: u64 = (1u64 << 59) - 1;
 #[inline(always)]
 fn effective_indexing_mode(name: &[u8], req: IndexingMode) -> IndexingMode {
     if is_sensitive_header(name) {
@@ -1544,16 +1546,14 @@ impl QpackEncoder {
     #[cold]
     #[inline(never)]
     fn store_dyn_tpl(&mut self, headers: &[(&[u8], &[u8])], plans: &[u64], var_idx: usize, drain_before: u64) {
-        const STATIC_BIT: u64 = 1u64 << 60;
-        const VAL_MASK: u64 = (1u64 << 59) - 1;
         let (base, mut wire, mut wpos, mut pwl, mut ric, mut min_ref, mut refs, mut rlen) = (self.dynamic.insert_count(), [0u8; 40], 0usize, 0usize, 0u64, u64::MAX, [0u64; ENC_SEC_HDR_MAX], 0usize);
         for (i, &p) in plans.iter().enumerate() {
             if i == var_idx {
                 pwl = wpos;
                 continue;
             }
-            let val = p & VAL_MASK;
-            let (v, pfx) = if (p & STATIC_BIT) != 0 {
+            let val = p & PLAN_VAL_MASK;
+            let (v, pfx) = if (p & PLAN_STATIC_BIT) != 0 {
                 (val, 0xc0u8)
             } else {
                 ric = ric.max(val + 1);
@@ -1913,8 +1913,6 @@ impl QpackEncoder {
     fn emit_warm_planned_with<const BUF_N: usize, const CACHE: bool>(
         &self, framed: bool, stream_id: Option<u64>, headers: &[(&[u8], &[u8])], plans: &[u64], ric: u64, field_section_out: &mut dyn ByteSink,
     ) -> Option<WarmEncRes> {
-        const STATIC_BIT: u64 = 1u64 << 60;
-        const VAL_MASK: u64 = (1u64 << 59) - 1;
         let (enc_ric, mut fast_written, mut cache_info) = (encode_required_insert_count(ric, self.peer_max_table_capacity), None, None);
         if enc_ric < 255 {
             let (mut buf, start, mut ok, mut min_abs, mut ref_rels, mut refs_len) = (
@@ -1936,8 +1934,8 @@ impl QpackEncoder {
             let mut pos = start + 2;
             (buf[start], buf[start + 1]) = (enc_ric as u8, 0);
             for &p in plans {
-                let val = p & VAL_MASK;
-                let (v, pfx) = if (p & STATIC_BIT) != 0 {
+                let val = p & PLAN_VAL_MASK;
+                let (v, pfx) = if (p & PLAN_STATIC_BIT) != 0 {
                     (val, 0xc0u8)
                 } else {
                     let rel = ric - val - 1;
@@ -1985,8 +1983,8 @@ impl QpackEncoder {
                 out.reserve(plans.len() * 2 + 4);
                 emit_ric_and_zero_delta(ric, self.peer_max_table_capacity, out)?;
                 for &p in plans {
-                    let val = p & VAL_MASK;
-                    if (p & STATIC_BIT) != 0 {
+                    let val = p & PLAN_VAL_MASK;
+                    if (p & PLAN_STATIC_BIT) != 0 {
                         emit_indexed_6bit(val, 0xc0, out)?;
                     } else {
                         emit_indexed_6bit(ric - val - 1, 0x80, out)?;
@@ -2003,8 +2001,8 @@ impl QpackEncoder {
             stream_id.filter(|_| ric > 0).map(|sid| {
                 let mut sec = SectionRef::new(ric);
                 for &p in plans {
-                    if (p & STATIC_BIT) == 0 {
-                        sec.push(p & VAL_MASK);
+                    if (p & PLAN_STATIC_BIT) == 0 {
+                        sec.push(p & PLAN_VAL_MASK);
                     }
                 }
                 PendingSectionRefs { stream_id: sid, ric, sec }
@@ -2028,15 +2026,13 @@ impl QpackEncoder {
     fn emit_mixed_warm_inner(
         &mut self, framed: bool, stream_id: Option<u64>, headers: &[(&[u8], &[u8])], plans: &[u64], (mut ric, min_ref, max_abs, can_insert): (u64, u64, u64, bool), field_section_out: &mut dyn ByteSink,
     ) -> Option<Result<usize, H3Error>> {
-        const STATIC_BIT: u64 = 1u64 << 60;
-        const VAL_MASK: u64 = (1u64 << 59) - 1;
         const BUF_N: usize = 160;
         const BODY_START: usize = 8;
         let (base, cap, cur_size, mut buf, mut pos, mut sec) = (self.dynamic.insert_count(), self.dynamic.capacity(), self.dynamic.size(), [0u8; BUF_N], BODY_START, SectionRef::new(0));
         for (i, &p) in plans.iter().enumerate() {
             if p != 0 {
-                let val = p & VAL_MASK;
-                let (v, pfx) = if (p & STATIC_BIT) != 0 {
+                let val = p & PLAN_VAL_MASK;
+                let (v, pfx) = if (p & PLAN_STATIC_BIT) != 0 {
                     (val, 0xc0u8)
                 } else {
                     if stream_id.is_some() {
@@ -2657,8 +2653,6 @@ impl QpackEncoder {
             return Ok(Some(w));
         }
         let (eff_can_insert, eff_max_ref_abs, base, use_huff) = (can_insert && !static_only_path, if static_only_path { 0 } else { max_ref_abs }, self.dynamic.insert_count(), self.use_huffman);
-        const STATIC_BIT: u64 = 1u64 << 60;
-        const VAL_MASK: u64 = (1u64 << 59) - 1;
         let (mut sim_size, mut sim_dropped, mut sim_ic) = (self.dynamic.size(), self.dynamic.dropped_count(), base);
         let (mut body, mut enc_stage, mut stack_muts, mut stack_muts_len, mut heap_muts) = (StageBuf::new(PREFIX_RESERVE), StageBuf::new(0), [DynMut::None; 16], 0usize, Vec::<DynMut<'a>>::new());
         let mut push_mut = |m: DynMut<'a>| {
@@ -2680,8 +2674,8 @@ impl QpackEncoder {
             if let Some(&p) = pp_slice.get(i)
                 && p != 0
             {
-                let val = p & VAL_MASK;
-                if (p & STATIC_BIT) != 0 {
+                let val = p & PLAN_VAL_MASK;
+                if (p & PLAN_STATIC_BIT) != 0 {
                     let _ = emit_indexed_6bit(val, 0xc0, &mut body);
                 } else {
                     let _ = emit_indexed_6bit(base - val - 1, 0x80, &mut body);
