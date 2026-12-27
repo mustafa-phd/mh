@@ -12,6 +12,8 @@ ITERS=5000
 FUZZ_SECS=10
 RUN_FUZZ=1
 SHOW_INVENTORY=0
+CORPORA_DIR="${MH_CORPORA_DIR:-}"
+FETCH_CORPORA=0
 ORACLE_TMP_DIR=""
 H2_SRV_PID=""
 
@@ -39,11 +41,13 @@ not installed locally) are reported. Pass --inventory to also probe optional
 unexecuted external security/fuzzing/formal tools.
 
 Options:
-  --iters <N>       Iteration count for difffuzz/fuzz_all (default: 5000).
-  --fuzz-secs <N>   Max seconds per fuzzer target when installed (default: 10).
-  --skip-fuzz       Skip external fuzzing targets even if installed.
-  --inventory       Also probe and report unexecuted external tool inventory.
-  -h, --help        Show this help message and exit.
+  --iters <N>          Iteration count for difffuzz/fuzz_all (default: 5000).
+  --fuzz-secs <N>      Max seconds per fuzzer target when installed (default: 10).
+  --corpora-dir <dir>  Pass official upstream corpora cache to rfc_conformance (defaults to $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora if present).
+  --fetch-corpora      Fetch/verify pinned official upstream corpora via fetch_official_corpora.sh before running rfc_conformance.
+  --skip-fuzz          Skip external fuzzing targets even if installed.
+  --inventory          Also probe and report unexecuted external tool inventory.
+  -h, --help           Show this help message and exit.
 EOF
 }
 
@@ -69,6 +73,20 @@ while [ "$#" -gt 0 ]; do
             ;;
         --skip-fuzz)
             RUN_FUZZ=0
+            shift
+            ;;
+        --corpora-dir)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "error: --corpora-dir requires a non-empty path" >&2; exit 2; }
+            CORPORA_DIR="$2"
+            shift 2
+            ;;
+        --corpora-dir=*)
+            CORPORA_DIR="${1#--corpora-dir=}"
+            [ -n "$CORPORA_DIR" ] || { echo "error: --corpora-dir cannot be empty" >&2; exit 2; }
+            shift
+            ;;
+        --fetch-corpora)
+            FETCH_CORPORA=1
             shift
             ;;
         --inventory)
@@ -191,9 +209,29 @@ case "$(uname -m)" in
         ;;
 esac
 
-printf '  [run] rfc_conformance (RFC 9110/9111/9112/9113/9114/9651/3986)\n'
-cargo run --release -p bench --bin rfc_conformance
-record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC 9110/9111/9112/9113/9114/9651/3986 suite"
+if [ -z "$CORPORA_DIR" ]; then
+    DEFAULT_CORPORA_DIR="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/mh_corpora"
+    if [ "$FETCH_CORPORA" -eq 1 ] || [ -d "$DEFAULT_CORPORA_DIR" ]; then
+        CORPORA_DIR="$DEFAULT_CORPORA_DIR"
+    fi
+fi
+
+if [ "$FETCH_CORPORA" -eq 1 ]; then
+    printf '  [run] bench/verify/fetch_official_corpora.sh --dir %s\n' "$CORPORA_DIR"
+    bash bench/verify/fetch_official_corpora.sh --dir "$CORPORA_DIR"
+fi
+
+if [ -n "$CORPORA_DIR" ] && [ -d "$CORPORA_DIR" ]; then
+    printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112/9113/9114/9651/3986 + 8 official corpora)\n' "$CORPORA_DIR"
+    cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR"
+    record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC suite + official corpora (${CORPORA_DIR})"
+else
+    printf '  [run] rfc_conformance (RFC 9110/9111/9112/9113/9114/9651/3986)\n'
+    cargo run --release -p bench --bin rfc_conformance
+    record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC 9110/9111/9112/9113/9114/9651/3986 suite"
+    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 8 upstream corpora not cached."
+    record_result "RFC/Conformance" "official corpora (8 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
+fi
 
 printf '  [run] sec_diff (HTTP smuggling & desync differential corpus)\n'
 cargo run --release -p bench --bin sec_diff

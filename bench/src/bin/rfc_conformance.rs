@@ -1,7 +1,7 @@
 use bench::items;
 
 items! {
-    use bench::{die_arg, diff_oracle::{HttpMessageOracle, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_client, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
+    use bench::{die_arg, diff_oracle::{HttpMessageOracle, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
     use marbhttp_body::{decode_chunked_with_trailers, sse::{SseConfig, SseDecoder, SseStep}, BodyConfig};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, sse::{SecureSseConfig, SecureSseDecoder}, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
@@ -151,9 +151,9 @@ items! {
         r.check_map(s, &h1_cases, |&(req, pre, suf)| h1_exchange(h1_addr, req).is_ok_and(|b| b.starts_with(pre) && b.ends_with(suf)), "H1 loopback");
         r.check(s, "h1_loopback_server_clean_exit", h1_srv.join().is_ok(), "H1 server panicked");
         let Ok((h2_addr, h2_srv)) = spawn_h2_loopback(3, b"pong", b"bad_frame") else { return r.check(s, "h2c_bind_loopback", false, "bind H2 failed"); };
-        let (h2_ok, h2_hs) = (h2c_client_roundtrip(h2_addr, *b"rfc9113!", b"/ping", b"pong", b"rfc9113-loopback"), || -> Result<(TcpStream, H2Connection, Vec<u8>, Vec<u8>), String> { let (mut c, mut cli, w, mut rb) = h2_connect_client(h2_addr)?; for _ in 0..2 { read_h2_frame(&mut c, &mut rb)?; cli.feed_frame(&rb).map_err(|e| format!("{e:?}"))?; } Ok((c, cli, w, rb)) });
+        let h2_ok = h2c_client_roundtrip(h2_addr, *b"rfc9113!", b"/ping", b"pong", b"rfc9113-loopback");
         let h2_rst_and_goaway = (|| -> Result<(bool, bool, bool), String> {
-            let ((mut c, mut cli, mut w, mut rb), mut bad_blk) = (h2_hs()?, Vec::new());
+            let ((mut c, mut cli, mut w, mut rb), mut bad_blk) = (h2_connect_and_handshake(h2_addr)?, Vec::new());
             HpackEncoder::new(0).encode_into(&[(b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/"), (b"Host", b"bad")], &mut bad_blk);
             w.clear(); encode_frame(&Frame::Headers { stream_id: 1, end_stream: true, end_headers: true, priority: None, header_block: &bad_blk, pad_len: 0 }, &mut w).map_err(|e| format!("{e:?}"))?;
             c.write_all(&w).map_err(|e| e.to_string())?; read_h2_frame(&mut c, &mut rb)?;
@@ -163,7 +163,7 @@ items! {
             c.write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, b'x']).map_err(|e| e.to_string())?; read_h2_frame(&mut c, &mut rb)?;
             Ok((got_rst, stayed_alive, matches!(cli.feed_frame(&rb), Ok((H2Event::GoAway { error_code: ErrorCode::ProtocolError, .. }, _)))))
         })();
-        let h2_oversize = (|| -> Result<bool, String> { let (mut c, mut cli, _, mut rb) = h2_hs()?; c.write_all(&[0, 0x40, 1, 0, 0, 0, 0, 0, 1]).map_err(|e| e.to_string())?; read_h2_frame(&mut c, &mut rb)?; Ok(matches!(cli.feed_frame(&rb), Ok((H2Event::GoAway { error_code: ErrorCode::FrameSizeError, .. }, _)))) })();
+        let h2_oversize = (|| -> Result<bool, String> { let (mut c, mut cli, _, mut rb) = h2_connect_and_handshake(h2_addr)?; c.write_all(&[0, 0x40, 1, 0, 0, 0, 0, 0, 1]).map_err(|e| e.to_string())?; read_h2_frame(&mut c, &mut rb)?; Ok(matches!(cli.feed_frame(&rb), Ok((H2Event::GoAway { error_code: ErrorCode::FrameSizeError, .. }, _)))) })();
         r.check_all(s, &[
             ("h2c_loopback_preface_and_settings", h2_ok.as_ref().is_ok_and(|x| x.0), "h2c handshake"), ("h2c_loopback_ping_ack", h2_ok.as_ref().is_ok_and(|x| x.1), "h2c PING"),
             ("h2c_loopback_get_headers_data", h2_ok.as_ref().is_ok_and(|x| x.2), "h2c GET"), ("h2c_loopback_post_headers_data_echo", h2_ok.as_ref().is_ok_and(|x| x.3), "h2c POST"),
