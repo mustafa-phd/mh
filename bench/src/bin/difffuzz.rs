@@ -21,6 +21,12 @@ impl DiffReport for DiffFuzzReport {
     }
 }
 
+fn push_all(out: &mut Vec<u8>, parts: &[&[u8]]) {
+    for p in parts {
+        out.extend_from_slice(p);
+    }
+}
+
 fn push_varint(rng: &mut Rng, out: &mut Vec<u8>, v: u64) {
     let nm = rng.below(5) == 0;
     if !nm && v < 64 {
@@ -67,14 +73,10 @@ fn gen_http1(rng: &mut Rng, resp: bool, out: &mut Vec<u8>) {
     ];
     if resp {
         let (eol, &(code, reason)) = (if rng.below(12) == 0 { &b"\n"[..] } else { b"\r\n" }, rng.pick(C));
-        for s in [if rng.below(4) == 0 { &b"HTTP/1.0 "[..] } else { b"HTTP/1.1 " }, code, b" ", reason, eol] {
-            out.extend_from_slice(s);
-        }
+        push_all(out, &[if rng.below(4) == 0 { &b"HTTP/1.0 "[..] } else { b"HTTP/1.1 " }, code, b" ", reason, eol]);
         for _ in 0..rng.below(4) {
             let &(k, v) = rng.pick(SH);
-            for s in [k, b": ", v, eol] {
-                out.extend_from_slice(s);
-            }
+            push_all(out, &[k, b": ", v, eol]);
         }
         out.extend_from_slice(eol);
     } else {
@@ -86,9 +88,7 @@ fn gen_http1(rng: &mut Rng, resp: bool, out: &mut Vec<u8>) {
                 _ => b"\r\n",
             },
         );
-        for s in [*rng.pick(M), sp, *rng.pick(T), sp, *rng.pick(V), eol] {
-            out.extend_from_slice(s);
-        }
+        push_all(out, &[*rng.pick(M), sp, *rng.pick(T), sp, *rng.pick(V), eol]);
         for _ in 0..1 + rng.below(5) {
             let &(k, v) = rng.pick(RH);
             if rng.below(12) == 0 {
@@ -98,9 +98,7 @@ fn gen_http1(rng: &mut Rng, resp: bool, out: &mut Vec<u8>) {
             if rng.below(12) == 0 {
                 out.push(b' ');
             }
-            for s in [&b": "[..], v, eol] {
-                out.extend_from_slice(s);
-            }
+            push_all(out, &[b": ", v, eol]);
         }
         out.extend_from_slice(eol);
         if rng.below(6) == 0 {
@@ -215,16 +213,8 @@ fn gen_structured(rng: &mut Rng, kind: u8, seeds: &[&[u8]], out: &mut Vec<u8>) {
             _ => out.extend_from_slice(b"\x3f\xe1\x1f\xc0\x07api.com"),
         },
         8 => match rng.below(4) {
-            0 => {
-                for s in [*rng.pick(UP), *rng.pick(UQ)] {
-                    out.extend_from_slice(s);
-                }
-            }
-            1 => {
-                for s in [*rng.pick(&[&b"http://"[..], b"https://"]), *rng.pick(UH), *rng.pick(UP), *rng.pick(UQ)] {
-                    out.extend_from_slice(s);
-                }
-            }
+            0 => push_all(out, &[*rng.pick(UP), *rng.pick(UQ)]),
+            1 => push_all(out, &[*rng.pick(&[&b"http://"[..], b"https://"]), *rng.pick(UH), *rng.pick(UP), *rng.pick(UQ)]),
             2 => out.extend_from_slice(rng.pick(UH)),
             _ => out.push(b'*'),
         },

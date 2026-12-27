@@ -30,6 +30,11 @@ use marbhttp_header_secure::{
 };
 const H2_STREAM_ID_MASK: u32 = 0x7fff_ffff;
 const HEADER_MAX_TOTAL: usize = 1_048_576;
+fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> R {
+    let mut buf = [0u8; N];
+    let mut sink = SliceSink::new(&mut buf);
+    f(&mut sink)
+}
 
 fn check_content_length_bounds(s: &[u8]) {
     match parse_content_length(s) {
@@ -61,26 +66,26 @@ fn check_byte_range_resolve_bounds(spec: ByteRangeSpec, rl: u64) {
     }
 }
 fn check_prefixed_int_invalid_prefix(buf: &[u8], pb: u8, val1: u64, val2: u64) {
-    let mut sbuf = [0u8; 4];
-    let mut sink = SliceSink::new(&mut sbuf);
-    assert_eq!((prefixed_int::decode(buf, pb), prefixed_int::encoded_len(val1, pb), prefixed_int::encode_into(val2, pb, 0, &mut sink)), (Err(PrefixedIntError::Overflow), 0, Err(SinkOverflow)));
+    with_sink::<4, _>(|sink| {
+        assert_eq!((prefixed_int::decode(buf, pb), prefixed_int::encoded_len(val1, pb), prefixed_int::encode_into(val2, pb, 0, sink)), (Err(PrefixedIntError::Overflow), 0, Err(SinkOverflow)));
+    });
 }
 fn check_prefixed_int_decode_bounds(s: &[u8], pb: u8) {
     if let Ok((val, c)) = prefixed_int::decode(s, pb) {
         assert!(c >= 1 && c <= s.len());
-        let mut sbuf = [0u8; 11];
-        let mut sink = SliceSink::new(&mut sbuf);
-        prefixed_int::encode_into(val, pb, s[0], &mut sink).expect("decoded value always re-encodes");
-        let (enc, mask) = (sink.as_slice(), ((1u16 << pb) - 1) as u8);
-        assert!(!enc.is_empty() && enc.len() <= c && (enc[0] & !mask) == (s[0] & !mask) && prefixed_int::decode(enc, pb).expect("encoded prefixed int decodes") == (val, enc.len()));
+        with_sink::<11, _>(|sink| {
+            prefixed_int::encode_into(val, pb, s[0], sink).expect("decoded value always re-encodes");
+            let (enc, mask) = (sink.as_slice(), ((1u16 << pb) - 1) as u8);
+            assert!(!enc.is_empty() && enc.len() <= c && (enc[0] & !mask) == (s[0] & !mask) && prefixed_int::decode(enc, pb).expect("encoded prefixed int decodes") == (val, enc.len()));
+        });
     }
 }
 fn check_prefixed_int_encode_roundtrip(val: u64, fp: u8) {
-    let mut sbuf = [0u8; 11];
-    let mut sink = SliceSink::new(&mut sbuf);
-    prefixed_int::encode_into(val, 5, fp, &mut sink).expect("any u64 fits in 11 bytes");
-    let enc = sink.as_slice();
-    assert!(!enc.is_empty() && enc.len() <= 11 && decode_prefixed_int(enc, 5).expect("QPACK prefixed int decodes") == (val, enc.len()));
+    with_sink::<11, _>(|sink| {
+        prefixed_int::encode_into(val, 5, fp, sink).expect("any u64 fits in 11 bytes");
+        let enc = sink.as_slice();
+        assert!(!enc.is_empty() && enc.len() <= 11 && decode_prefixed_int(enc, 5).expect("QPACK prefixed int decodes") == (val, enc.len()));
+    });
 }
 fn check_h2_frame_header_roundtrip(raw: &[u8; 9], sl: usize) {
     let mut out = [0u8; 9];
@@ -130,19 +135,19 @@ fn check_quic_varint_decode_bounds(s: &[u8]) {
 fn check_h3_frame_header_decode_bounds(s: &[u8]) {
     if let Ok((hdr, c)) = H3FrameHeader::decode(s) {
         assert!(c >= 2 && c <= s.len() && hdr.length <= MAX_VARINT && !H3FrameType::is_reserved_h2(hdr.frame_type.as_u64()));
-        let mut sbuf = [0u8; 16];
-        let mut sink = SliceSink::new(&mut sbuf);
-        let w = hdr.encode(&mut sink).expect("valid H3 frame header encodes");
-        assert!(w == sink.as_slice().len() && w >= 2 && w <= c && H3FrameHeader::decode(sink.as_slice()).expect("encoded H3 frame header decodes") == (hdr, w));
+        with_sink::<16, _>(|sink| {
+            let w = hdr.encode(sink).expect("valid H3 frame header encodes");
+            assert!(w == sink.as_slice().len() && w >= 2 && w <= c && H3FrameHeader::decode(sink.as_slice()).expect("encoded H3 frame header decodes") == (hdr, w));
+        });
     }
 }
 fn check_h3_uni_stream_type_decode_bounds(s: &[u8]) {
     if let Ok((st, c)) = UniStreamType::decode(s) {
         assert!(matches!(c, 1 | 2 | 4 | 8) && c <= s.len());
-        let mut sbuf = [0u8; 8];
-        let mut sink = SliceSink::new(&mut sbuf);
-        let w = st.encode(&mut sink).expect("valid UniStreamType encodes");
-        assert!(w == sink.as_slice().len() && w <= c && UniStreamType::decode(sink.as_slice()).expect("encoded UniStreamType decodes") == (st, w));
+        with_sink::<8, _>(|sink| {
+            let w = st.encode(sink).expect("valid UniStreamType encodes");
+            assert!(w == sink.as_slice().len() && w <= c && UniStreamType::decode(sink.as_slice()).expect("encoded UniStreamType decodes") == (st, w));
+        });
     }
 }
 fn check_chunk_size_hex_overflow_boundary(b16: u8) {
@@ -196,19 +201,17 @@ fn check_header_request_slice_checked(view: &[u8], req: &RequestN<2>, idx: usize
 }
 fn check_cors_forwarded_auth_bounds(s: &[u8]) {
     if let Ok(ma) = marbhttp_header_secure::cors::parse_max_age(s) {
-        let mut sbuf = [0u8; 24];
-        let mut sink = SliceSink::new(&mut sbuf);
-        assert!(marbhttp_header_secure::cors::encode_max_age(ma, &mut sink).is_ok());
+        assert!(with_sink::<24, _>(|sink| marbhttp_header_secure::cors::encode_max_age(ma, sink).is_ok()));
     }
     if let Ok(c) = marbhttp_header_secure::cors::parse_allow_credentials(s) {
         assert!(c);
     }
     if let Ok(fe) = marbhttp_header_secure::forwarded::ForwardedElement::parse(s) {
-        let mut sbuf = [0u8; 32];
-        let mut sink = SliceSink::new(&mut sbuf);
-        if fe.encode(&mut sink).is_ok() {
-            assert_eq!(marbhttp_header_secure::forwarded::ForwardedElement::parse(sink.as_slice()), Ok(fe));
-        }
+        with_sink::<32, _>(|sink| {
+            if fe.encode(sink).is_ok() {
+                assert_eq!(marbhttp_header_secure::forwarded::ForwardedElement::parse(sink.as_slice()), Ok(fe));
+            }
+        });
     }
     if let Ok(cred) = marbhttp_header_secure::auth::parse_authorization(s) {
         match cred {
@@ -221,19 +224,16 @@ fn check_cors_forwarded_auth_bounds(s: &[u8]) {
 }
 fn check_priority_sfv_and_uri_norm_bounds(s: &[u8]) {
     if let Some(p) = marbhttp_header_secure::ExtensiblePriority::parse(s) {
-        assert!(p.urgency <= 7);
-        let mut sbuf = [0u8; 16];
-        let mut sink = SliceSink::new(&mut sbuf);
-        assert!(p.encode(&mut sink).is_ok());
+        assert!(p.urgency <= 7 && with_sink::<16, _>(|sink| p.encode(sink).is_ok()));
     }
     if let Ok(it) = marbhttp_header_secure::sfv::parse_item(s)
         && !matches!(it.bare, marbhttp_header_secure::sfv::BareItem::String(_))
     {
-        let mut sbuf = [0u8; 32];
-        let mut sink = SliceSink::new(&mut sbuf);
-        if it.encode(&mut sink).is_ok() {
-            assert_eq!(marbhttp_header_secure::sfv::parse_item(sink.as_slice()).map(|x| x.bare), Ok(it.bare));
-        }
+        with_sink::<32, _>(|sink| {
+            if it.encode(sink).is_ok() {
+                assert_eq!(marbhttp_header_secure::sfv::parse_item(sink.as_slice()).map(|x| x.bare), Ok(it.bare));
+            }
+        });
     }
     let (mut b1, mut b2) = ([0u8; 16], [0u8; 16]);
     let n = s.len().min(16);
@@ -273,10 +273,10 @@ fn check_binary_http_multipart_and_capsule_bounds(s: &[u8], expected: Option<u64
     }
     if let Ok((cap, c)) = decode_capsule(s, 64) {
         assert!(c >= 2 && c <= s.len());
-        let mut sbuf = [0u8; 80];
-        let mut sink = SliceSink::new(&mut sbuf);
-        let w = encode_capsule(&cap, &mut sink).expect("decoded capsule encodes");
-        assert!(w <= c && decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
+        with_sink::<80, _>(|sink| {
+            let w = encode_capsule(&cap, sink).expect("decoded capsule encodes");
+            assert!(w <= c && decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
+        });
     }
 }
 fn check_sse_and_form_bounds(s: &[u8]) {
@@ -330,29 +330,29 @@ fn check_header_map_bounds(name: &[u8], val: &[u8]) {
 fn check_webtransport_and_capsule_bounds(s: &[u8], code: u32) {
     if let Ok((sid, c)) = decode_webtransport_uni_header(s) {
         assert!(c >= 2 && c <= s.len());
-        let mut sbuf = [0u8; 16];
-        let mut sink = SliceSink::new(&mut sbuf);
-        let w = encode_webtransport_uni_header(sid, &mut sink).expect("decoded wt uni header encodes");
-        assert!(w <= c && decode_webtransport_uni_header(sink.as_slice()) == Ok((sid, w)));
+        with_sink::<16, _>(|sink| {
+            let w = encode_webtransport_uni_header(sid, sink).expect("decoded wt uni header encodes");
+            assert!(w <= c && decode_webtransport_uni_header(sink.as_slice()) == Ok((sid, w)));
+        });
     }
     if let Ok((sid, c)) = decode_webtransport_bidi_header(s) {
         assert!(c >= 3 && c <= s.len());
-        let mut sbuf = [0u8; 16];
-        let mut sink = SliceSink::new(&mut sbuf);
-        let w = encode_webtransport_bidi_header(sid, &mut sink).expect("decoded wt bidi header encodes");
-        assert!(w <= c && decode_webtransport_bidi_header(sink.as_slice()) == Ok((sid, w)));
+        with_sink::<16, _>(|sink| {
+            let w = encode_webtransport_bidi_header(sid, sink).expect("decoded wt bidi header encodes");
+            assert!(w <= c && decode_webtransport_bidi_header(sink.as_slice()) == Ok((sid, w)));
+        });
     }
-    let mut dbuf = [0u8; 8];
-    let mut drain_sink = SliceSink::new(&mut dbuf);
-    let dw = encode_drain_webtransport_session(&mut drain_sink).expect("drain capsule encodes");
-    assert_eq!(decode_webtransport_capsule(drain_sink.as_slice(), 64), Ok((Capsule::DrainWebTransportSession, dw)));
+    with_sink::<8, _>(|sink| {
+        let dw = encode_drain_webtransport_session(sink).expect("drain capsule encodes");
+        assert_eq!(decode_webtransport_capsule(sink.as_slice(), 64), Ok((Capsule::DrainWebTransportSession, dw)));
+    });
     if let Ok(msg) = core::str::from_utf8(s)
         && msg.len() <= 32
     {
-        let mut cbuf = [0u8; 64];
-        let mut close_sink = SliceSink::new(&mut cbuf);
-        let cw = encode_close_webtransport_session(code, msg.as_bytes(), &mut close_sink).expect("close capsule encodes");
-        assert_eq!(decode_webtransport_capsule(close_sink.as_slice(), 64), Ok((Capsule::CloseWebTransportSession { error_code: code, message: msg.as_bytes() }, cw)));
+        with_sink::<64, _>(|sink| {
+            let cw = encode_close_webtransport_session(code, msg.as_bytes(), sink).expect("close capsule encodes");
+            assert_eq!(decode_webtransport_capsule(sink.as_slice(), 64), Ok((Capsule::CloseWebTransportSession { error_code: code, message: msg.as_bytes() }, cw)));
+        });
     }
 }
 fn check_typed_header_bounds(s: &[u8], max_age: u64, include_sub_domains: bool, preload: bool) {
@@ -374,10 +374,10 @@ fn check_typed_header_bounds(s: &[u8], max_age: u64, include_sub_domains: bool, 
 fn check_h2_capsule_bounds(s: &[u8]) {
     if let Ok((cap, c)) = h2_decode_capsule(s, 64) {
         assert!(c >= 2 && c <= s.len());
-        let mut sbuf = [0u8; 80];
-        let mut sink = SliceSink::new(&mut sbuf);
-        let w = h2_encode_capsule(&cap, &mut sink).expect("decoded h2 capsule encodes");
-        assert!(w <= c && h2_decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
+        with_sink::<80, _>(|sink| {
+            let w = h2_encode_capsule(&cap, sink).expect("decoded h2 capsule encodes");
+            assert!(w <= c && h2_decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
+        });
     }
     let mut cr = H2CapsuleReader::new(64);
     if cr.feed(s, |_| {}).is_ok() {
@@ -507,60 +507,53 @@ fn check_h3_masque_and_wt_draft15_bounds(s: &[u8], limit: u64, ip_octets: [u8; 4
         decode_h3_masque_datagram, decode_ip_capsule, decode_ip_capsule_raw, decode_masque_datagram, encode_address_assign, encode_address_request, encode_h3_masque_datagram, encode_masque_datagram,
         encode_route_advertisement, AssignedAddress, IpAddressRange, IpCapsule, CAPSULE_TYPE_ADDRESS_ASSIGN, CAPSULE_TYPE_ADDRESS_REQUEST, CAPSULE_TYPE_ROUTE_ADVERTISEMENT,
     };
+    macro_rules! chk_ip_cap_rt {
+        ($n:literal, $enc:expr, $entries:expr, $var:ident, $must_ok:expr) => {
+            with_sink::<$n, _>(|sink| {
+                let res = ($enc)($entries, sink);
+                if $must_ok {
+                    res.expect("symbolic ip capsule encodes");
+                }
+                if res.is_ok() {
+                    let (cap, _) = decode_capsule(sink.as_slice(), $n).expect("ip capsule decodes");
+                    let IpCapsule::$var(rt) = decode_ip_capsule(cap).expect("ip capsule body decodes") else {
+                        panic!(concat!("expected ", stringify!($var)));
+                    };
+                    assert_eq!(rt.collect::<Vec<_>>(), ($entries).as_slice());
+                }
+            })
+        };
+    }
     if let Ok((cid, pl)) = decode_masque_datagram(s) {
-        let mut buf = [0u8; 32];
-        let mut sink = SliceSink::new(&mut buf);
-        if encode_masque_datagram(cid, pl, &mut sink).is_ok() {
-            assert_eq!(decode_masque_datagram(sink.as_slice()), Ok((cid, pl)));
-        }
+        with_sink::<32, _>(|sink| {
+            if encode_masque_datagram(cid, pl, sink).is_ok() {
+                assert_eq!(decode_masque_datagram(sink.as_slice()), Ok((cid, pl)));
+            }
+        });
     }
     if let Ok((sid, cid, pl)) = decode_h3_masque_datagram(s) {
-        let mut buf = [0u8; 32];
-        let mut sink = SliceSink::new(&mut buf);
-        if encode_h3_masque_datagram(sid, cid, pl, &mut sink).is_ok() {
-            assert_eq!(decode_h3_masque_datagram(sink.as_slice()), Ok((sid, cid, pl)));
-        }
+        with_sink::<32, _>(|sink| {
+            if encode_h3_masque_datagram(sid, cid, pl, sink).is_ok() {
+                assert_eq!(decode_h3_masque_datagram(sink.as_slice()), Ok((sid, cid, pl)));
+            }
+        });
     }
     for cty in [CAPSULE_TYPE_ADDRESS_ASSIGN, CAPSULE_TYPE_ADDRESS_REQUEST, CAPSULE_TYPE_ROUTE_ADVERTISEMENT] {
         if let Ok(ip_cap) = decode_ip_capsule_raw(cty, s) {
-            let mut enc_buf = [0u8; 64];
-            let mut sink = SliceSink::new(&mut enc_buf);
             match ip_cap {
                 IpCapsule::AddressAssign(it) => {
                     let entries: Vec<_> = it.collect();
-                    for e in &entries {
-                        assert!(e.prefix_len <= if e.addr.is_ipv4() { 32 } else { 128 });
-                    }
-                    if encode_address_assign(&entries, &mut sink).is_ok() {
-                        let (cap, _) = decode_capsule(sink.as_slice(), 64).expect("re-encoded assign capsule decodes");
-                        let IpCapsule::AddressAssign(rt) = decode_ip_capsule(cap).expect("assign ip capsule decodes") else {
-                            panic!("expected AddressAssign");
-                        };
-                        assert_eq!(rt.collect::<Vec<_>>(), entries);
-                    }
+                    entries.iter().for_each(|e| assert!(e.prefix_len <= if e.addr.is_ipv4() { 32 } else { 128 }));
+                    chk_ip_cap_rt!(64, encode_address_assign, &entries, AddressAssign, false);
                 }
                 IpCapsule::AddressRequest(it) => {
                     let entries: Vec<_> = it.collect();
-                    for e in &entries {
-                        assert!(e.prefix_len <= if e.addr.is_ipv4() { 32 } else { 128 });
-                    }
-                    if encode_address_request(&entries, &mut sink).is_ok() {
-                        let (cap, _) = decode_capsule(sink.as_slice(), 64).expect("re-encoded request capsule decodes");
-                        let IpCapsule::AddressRequest(rt) = decode_ip_capsule(cap).expect("request ip capsule decodes") else {
-                            panic!("expected AddressRequest");
-                        };
-                        assert_eq!(rt.collect::<Vec<_>>(), entries);
-                    }
+                    entries.iter().for_each(|e| assert!(e.prefix_len <= if e.addr.is_ipv4() { 32 } else { 128 }));
+                    chk_ip_cap_rt!(64, encode_address_request, &entries, AddressRequest, false);
                 }
                 IpCapsule::RouteAdvertisement(it) => {
                     let entries: Vec<_> = it.collect();
-                    if encode_route_advertisement(&entries, &mut sink).is_ok() {
-                        let (cap, _) = decode_capsule(sink.as_slice(), 64).expect("re-encoded route capsule decodes");
-                        let IpCapsule::RouteAdvertisement(rt) = decode_ip_capsule(cap).expect("route ip capsule decodes") else {
-                            panic!("expected RouteAdvertisement");
-                        };
-                        assert_eq!(rt.collect::<Vec<_>>(), entries);
-                    }
+                    chk_ip_cap_rt!(64, encode_route_advertisement, &entries, RouteAdvertisement, false);
                 }
             }
         }
@@ -570,26 +563,12 @@ fn check_h3_masque_and_wt_draft15_bounds(s: &[u8], limit: u64, ip_octets: [u8; 4
     let ip_v4 = Ipv4Addr::from(u32::from_be_bytes(ip_octets) & mask);
     if pfx > 0 && ip_v4 != Ipv4Addr::UNSPECIFIED {
         let assigned = [AssignedAddress { request_id: u64::from(ip_octets[0]), addr: IpAddr::V4(ip_v4), prefix_len: pfx }];
-        let mut abuf = [0u8; 32];
-        let mut asink = SliceSink::new(&mut abuf);
-        encode_address_assign(&assigned, &mut asink).expect("symbolic assign encodes");
-        let (acap, _) = decode_capsule(asink.as_slice(), 32).expect("symbolic assign capsule decodes");
-        let IpCapsule::AddressAssign(ait) = decode_ip_capsule(acap).expect("symbolic assign ip decodes") else {
-            panic!("expected AddressAssign");
-        };
-        assert_eq!(ait.collect::<Vec<_>>(), assigned);
+        chk_ip_cap_rt!(32, encode_address_assign, &assigned, AddressAssign, true);
     }
     let end_ip = Ipv4Addr::new(ip_octets[0], ip_octets[1], ip_octets[2], ip_octets[3].max(ip_octets[2]));
     let start_ip = Ipv4Addr::new(ip_octets[0], ip_octets[1], ip_octets[2], ip_octets[3].min(ip_octets[2]));
     let routes = [IpAddressRange { start: IpAddr::V4(start_ip), end: IpAddr::V4(end_ip), ip_protocol: ip_octets[0] }];
-    let mut rbuf = [0u8; 32];
-    let mut rsink = SliceSink::new(&mut rbuf);
-    encode_route_advertisement(&routes, &mut rsink).expect("symbolic route encodes");
-    let (rcap, _) = decode_capsule(rsink.as_slice(), 32).expect("symbolic route capsule decodes");
-    let IpCapsule::RouteAdvertisement(rit) = decode_ip_capsule(rcap).expect("symbolic route ip decodes") else {
-        panic!("expected RouteAdvertisement");
-    };
-    assert_eq!(rit.collect::<Vec<_>>(), routes);
+    chk_ip_cap_rt!(32, encode_route_advertisement, &routes, RouteAdvertisement, true);
     if limit <= MAX_VARINT {
         for cap in [
             Capsule::WtMaxData { max_data: limit },
@@ -599,10 +578,10 @@ fn check_h3_masque_and_wt_draft15_bounds(s: &[u8], limit: u64, ip_octets: [u8; 4
             Capsule::WtStreamsBlockedBidi { limit },
             Capsule::WtStreamsBlockedUni { limit },
         ] {
-            let mut cbuf = [0u8; 32];
-            let mut sink = SliceSink::new(&mut cbuf);
-            let w = encode_capsule(&cap, &mut sink).expect("wt d15 capsule encodes");
-            assert_eq!(decode_webtransport_capsule(sink.as_slice(), 64), Ok((cap, w)));
+            with_sink::<32, _>(|sink| {
+                let w = encode_capsule(&cap, sink).expect("wt d15 capsule encodes");
+                assert_eq!(decode_webtransport_capsule(sink.as_slice(), 64), Ok((cap, w)));
+            });
         }
     }
 }
@@ -632,10 +611,10 @@ fn check_websocket_browser_sec_and_cors_policy_bounds(s: &[u8], nonce: [u8; 16],
         let mut sink = SliceSink::new(&mut sbuf);
         if proto.encode(&mut sink).is_ok() {
             let p2 = websocket::SecWebSocketProtocol::parse(sink.as_slice()).expect("encoded ws proto must re-parse");
-            let mut sbuf2 = [0u8; 64];
-            let mut sink2 = SliceSink::new(&mut sbuf2);
-            p2.encode(&mut sink2).expect("re-encode ws proto");
-            assert_eq!(sink2.as_slice(), sink.as_slice());
+            with_sink::<64, _>(|sink2| {
+                p2.encode(sink2).expect("re-encode ws proto");
+                assert_eq!(sink2.as_slice(), sink.as_slice());
+            });
         }
     }
     if let Ok(site) = browser_sec::SecFetchSite::parse(s) {
@@ -860,17 +839,40 @@ pub mod kani_harnesses {
         kani::assume(len <= N);
         (buf, len)
     }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(10))]
-    pub fn kani_content_length_bounds_and_no_panic() {
-        let (buf, len) = any_buf::<8>();
-        check_content_length_bounds(&buf[..len]);
+    macro_rules! kani_harness {
+        ($name:ident, unwind = $u:literal, buf = $n:literal, |$b:ident| $body:expr) => {
+            #[cfg_attr(kani, kani::proof)]
+            #[cfg_attr(kani, kani::unwind($u))]
+            pub fn $name() {
+                let (buf, len) = any_buf::<$n>();
+                let $b = &buf[..len];
+                $body;
+            }
+        };
+        ($name:ident, buf = $n:literal, |$b:ident| $body:expr) => {
+            #[cfg_attr(kani, kani::proof)]
+            pub fn $name() {
+                let (buf, len) = any_buf::<$n>();
+                let $b = &buf[..len];
+                $body;
+            }
+        };
+        ($name:ident, unwind = $u:literal, $body:expr) => {
+            #[cfg_attr(kani, kani::proof)]
+            #[cfg_attr(kani, kani::unwind($u))]
+            pub fn $name() {
+                $body;
+            }
+        };
+        ($name:ident, $body:expr) => {
+            #[cfg_attr(kani, kani::proof)]
+            pub fn $name() {
+                $body;
+            }
+        };
     }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(22))]
-    pub fn kani_content_length_u64_overflow_boundary() {
-        check_content_length_u64_overflow_boundary(kani::any());
-    }
+    kani_harness!(kani_content_length_bounds_and_no_panic, unwind = 10, buf = 8, |s| check_content_length_bounds(s));
+    kani_harness!(kani_content_length_u64_overflow_boundary, unwind = 22, check_content_length_u64_overflow_boundary(kani::any()));
     #[cfg_attr(kani, kani::proof)]
     pub fn kani_byte_range_resolve_bounds_arbitrary_u64() {
         let (kind, a, b, rl): (u8, u64, u64, u64) = (kani::any(), kani::any(), kani::any(), kani::any());
@@ -884,77 +886,31 @@ pub mod kani_harnesses {
         };
         check_byte_range_resolve_bounds(spec, rl);
     }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(2))]
-    pub fn kani_prefixed_int_invalid_prefix_rejected() {
+    kani_harness!(kani_prefixed_int_invalid_prefix_rejected, unwind = 2, {
         let (buf, pb): ([u8; 2], u8) = (kani::any(), kani::any());
         kani::assume(pb == 0 || pb > 8);
         check_prefixed_int_invalid_prefix(&buf, pb, kani::any(), kani::any());
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(6))]
-    pub fn kani_prefixed_int_decode_bounds_and_roundtrip() {
-        let ((buf, len), pb): (([u8; 4], usize), u8) = (any_buf(), kani::any());
+    });
+    kani_harness!(kani_prefixed_int_decode_bounds_and_roundtrip, unwind = 6, buf = 4, |s| {
+        let pb: u8 = kani::any();
         kani::assume((1..=8).contains(&pb));
-        check_prefixed_int_decode_bounds(&buf[..len], pb);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(12))]
-    pub fn kani_prefixed_int_encode_roundtrip_u64() {
-        check_prefixed_int_encode_roundtrip(kani::any(), kani::any());
-    }
-    #[cfg_attr(kani, kani::proof)]
-    pub fn kani_h2_frame_header_roundtrip() {
+        check_prefixed_int_decode_bounds(s, pb);
+    });
+    kani_harness!(kani_prefixed_int_encode_roundtrip_u64, unwind = 12, check_prefixed_int_encode_roundtrip(kani::any(), kani::any()));
+    kani_harness!(kani_h2_frame_header_roundtrip, {
         let (raw, sl): ([u8; 9], usize) = (kani::any(), kani::any());
         kani::assume(sl < 9);
         check_h2_frame_header_roundtrip(&raw, sl);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    pub fn kani_h2_frame_header_encode_bounds() {
-        check_h2_frame_header_encode_bounds(kani::any(), kani::any(), kani::any(), kani::any());
-    }
-    #[cfg_attr(kani, kani::proof)]
-    pub fn kani_span_get_slice_bounds() {
-        let (buf, len) = any_buf::<16>();
-        check_span_get_slice_bounds(&buf[..len], Span { off: kani::any(), len: kani::any() });
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(12))]
-    pub fn kani_h2_frame_header_encode_into_sink_bounds() {
-        let raw: [u8; 9] = kani::any();
-        check_h2_frame_header_sink_bounds(&raw);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    pub fn kani_quic_varint_decode_bounds_and_roundtrip() {
-        let (buf, len) = any_buf::<8>();
-        check_quic_varint_decode_bounds(&buf[..len]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(18))]
-    pub fn kani_h3_frame_header_decode_and_roundtrip() {
-        let (buf, len) = any_buf::<4>();
-        check_h3_frame_header_decode_bounds(&buf[..len]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(10))]
-    pub fn kani_h3_uni_stream_type_decode_and_roundtrip() {
-        let (buf, len) = any_buf::<8>();
-        check_h3_uni_stream_type_decode_bounds(&buf[..len]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(20))]
-    pub fn kani_chunk_size_hex_overflow_boundary() {
-        check_chunk_size_hex_overflow_boundary(kani::any());
-    }
-    #[cfg_attr(kani, kani::proof)]
-    pub fn kani_secure_cl_decoder_bounds_and_no_panic() {
-        let (buf, len) = any_buf::<8>();
-        check_secure_cl_decoder_bounds(&buf[..len], kani::any());
-    }
-    #[cfg_attr(kani, kani::proof)]
-    pub fn kani_header_span_max_total_no_overflow() {
-        check_header_span_max_total(kani::any(), kani::any());
-    }
+    });
+    kani_harness!(kani_h2_frame_header_encode_bounds, check_h2_frame_header_encode_bounds(kani::any(), kani::any(), kani::any(), kani::any()));
+    kani_harness!(kani_span_get_slice_bounds, buf = 16, |s| check_span_get_slice_bounds(s, Span { off: kani::any(), len: kani::any() }));
+    kani_harness!(kani_h2_frame_header_encode_into_sink_bounds, unwind = 12, check_h2_frame_header_sink_bounds(&kani::any::<[u8; 9]>()));
+    kani_harness!(kani_quic_varint_decode_bounds_and_roundtrip, buf = 8, |s| check_quic_varint_decode_bounds(s));
+    kani_harness!(kani_h3_frame_header_decode_and_roundtrip, unwind = 18, buf = 4, |s| check_h3_frame_header_decode_bounds(s));
+    kani_harness!(kani_h3_uni_stream_type_decode_and_roundtrip, unwind = 10, buf = 8, |s| check_h3_uni_stream_type_decode_bounds(s));
+    kani_harness!(kani_chunk_size_hex_overflow_boundary, unwind = 20, check_chunk_size_hex_overflow_boundary(kani::any()));
+    kani_harness!(kani_secure_cl_decoder_bounds_and_no_panic, buf = 8, |s| check_secure_cl_decoder_bounds(s, kani::any()));
+    kani_harness!(kani_header_span_max_total_no_overflow, check_header_span_max_total(kani::any(), kani::any()));
     #[cfg_attr(kani, kani::proof)]
     pub fn kani_header_span_as_slice_non_panicking() {
         let ((buf, bl), off, len): (([u8; 16], usize), u32, u32) = (any_buf(), kani::any(), kani::any());
@@ -970,101 +926,25 @@ pub mod kani_harnesses {
         }
         check_header_request_slice_checked(&buf[..bl], &req, idx);
     }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(12))]
-    pub fn kani_cors_forwarded_auth_bounds() {
-        let (buf, len) = any_buf::<8>();
-        check_cors_forwarded_auth_bounds(&buf[..len]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(12))]
-    pub fn kani_priority_sfv_and_uri_norm_bounds() {
-        let (buf, len) = any_buf::<8>();
-        check_priority_sfv_and_uri_norm_bounds(&buf[..len]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(10))]
-    pub fn kani_binary_http_multipart_and_capsule_bounds() {
-        let (buf, len) = any_buf::<6>();
-        check_binary_http_multipart_and_capsule_bounds(&buf[..len], Some(kani::any()), kani::any(), kani::any());
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(10))]
-    pub fn kani_sse_and_form_bounds() {
-        let (buf, len) = any_buf::<6>();
-        check_sse_and_form_bounds(&buf[..len]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(10))]
-    pub fn kani_header_map_bounds() {
+    kani_harness!(kani_cors_forwarded_auth_bounds, unwind = 12, buf = 8, |s| check_cors_forwarded_auth_bounds(s));
+    kani_harness!(kani_priority_sfv_and_uri_norm_bounds, unwind = 12, buf = 8, |s| check_priority_sfv_and_uri_norm_bounds(s));
+    kani_harness!(kani_binary_http_multipart_and_capsule_bounds, unwind = 10, buf = 6, |s| check_binary_http_multipart_and_capsule_bounds(s, Some(kani::any()), kani::any(), kani::any()));
+    kani_harness!(kani_sse_and_form_bounds, unwind = 10, buf = 6, |s| check_sse_and_form_bounds(s));
+    kani_harness!(kani_header_map_bounds, unwind = 10, {
         let ((nb, nl), (vb, vl)) = (any_buf::<6>(), any_buf::<6>());
         check_header_map_bounds(&nb[..nl], &vb[..vl]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(12))]
-    pub fn kani_webtransport_and_capsule_bounds() {
-        let (buf, len) = any_buf::<8>();
-        check_webtransport_and_capsule_bounds(&buf[..len], kani::any());
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(20))]
-    pub fn kani_typed_header_bounds() {
-        let (buf, len) = any_buf::<16>();
-        check_typed_header_bounds(&buf[..len], kani::any(), kani::any::<u8>() & 1 != 0, kani::any::<u8>() & 2 != 0);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(10))]
-    pub fn kani_h2_capsule_bounds() {
-        let (buf, len) = any_buf::<6>();
-        check_h2_capsule_bounds(&buf[..len]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(16))]
-    pub fn kani_wave36a_body_and_compact_secure_bounds() {
-        let (buf, len) = any_buf::<12>();
-        check_wave36a_body_and_compact_secure_bounds(&buf[..len]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(10))]
-    pub fn kani_h2_bdp_window_bounds() {
-        check_h2_bdp_window_bounds(kani::any(), kani::any(), kani::any(), kani::any());
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(10))]
-    pub fn kani_body_combinators_and_multipart_bounds() {
-        let (buf, len) = any_buf::<6>();
-        check_body_combinators_and_multipart_bounds(&buf[..len], kani::any());
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(8))]
-    pub fn kani_h2_ping_strikes_and_extensions_bounds() {
-        let (buf, len) = any_buf::<4>();
-        check_h2_ping_strikes_and_extensions_bounds(kani::any(), kani::any(), kani::any(), &buf[..len]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(16))]
-    pub fn kani_h3_masque_and_wt_draft15_bounds() {
-        let (buf, len) = any_buf::<12>();
-        check_h3_masque_and_wt_draft15_bounds(&buf[..len], kani::any(), kani::any(), kani::any());
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(16))]
-    pub fn kani_websocket_browser_sec_and_cors_policy_bounds() {
-        let (buf, len) = any_buf::<12>();
-        check_websocket_browser_sec_and_cors_policy_bounds(&buf[..len], kani::any(), kani::any::<u8>() > 0u8);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(14))]
-    pub fn kani_uri_builder_resolver_and_encoding_bounds() {
-        let (buf, len) = any_buf::<8>();
-        check_uri_builder_resolver_and_encoding_bounds(&buf[..len]);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    #[cfg_attr(kani, kani::unwind(12))]
-    pub fn kani_streaming_codec_and_ndjson_bounds() {
-        let (buf, len) = any_buf::<8>();
-        check_streaming_codec_and_ndjson_bounds(&buf[..len]);
-    }
+    });
+    kani_harness!(kani_webtransport_and_capsule_bounds, unwind = 12, buf = 8, |s| check_webtransport_and_capsule_bounds(s, kani::any()));
+    kani_harness!(kani_typed_header_bounds, unwind = 20, buf = 16, |s| check_typed_header_bounds(s, kani::any(), kani::any::<u8>() & 1 != 0, kani::any::<u8>() & 2 != 0));
+    kani_harness!(kani_h2_capsule_bounds, unwind = 10, buf = 6, |s| check_h2_capsule_bounds(s));
+    kani_harness!(kani_wave36a_body_and_compact_secure_bounds, unwind = 16, buf = 12, |s| check_wave36a_body_and_compact_secure_bounds(s));
+    kani_harness!(kani_h2_bdp_window_bounds, unwind = 10, check_h2_bdp_window_bounds(kani::any(), kani::any(), kani::any(), kani::any()));
+    kani_harness!(kani_body_combinators_and_multipart_bounds, unwind = 10, buf = 6, |s| check_body_combinators_and_multipart_bounds(s, kani::any()));
+    kani_harness!(kani_h2_ping_strikes_and_extensions_bounds, unwind = 8, buf = 4, |s| check_h2_ping_strikes_and_extensions_bounds(kani::any(), kani::any(), kani::any(), s));
+    kani_harness!(kani_h3_masque_and_wt_draft15_bounds, unwind = 16, buf = 12, |s| check_h3_masque_and_wt_draft15_bounds(s, kani::any(), kani::any(), kani::any()));
+    kani_harness!(kani_websocket_browser_sec_and_cors_policy_bounds, unwind = 16, buf = 12, |s| check_websocket_browser_sec_and_cors_policy_bounds(s, kani::any(), kani::any::<u8>() > 0u8));
+    kani_harness!(kani_uri_builder_resolver_and_encoding_bounds, unwind = 14, buf = 8, |s| check_uri_builder_resolver_and_encoding_bounds(s));
+    kani_harness!(kani_streaming_codec_and_ndjson_bounds, unwind = 12, buf = 8, |s| check_streaming_codec_and_ndjson_bounds(s));
 }
 
 #[cfg(test)]
