@@ -551,11 +551,10 @@ impl H2Connection {
             let ok = matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal);
             (ok, if ok { e.pending_release.saturating_add(consumed) } else { 0 }, e.recv_window as i64)
         });
-        let (s_tgt, s_act) = if can_recv {
-            self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| (w.target, w.active))).unwrap_or((self.active_initial_window_size, self.active_initial_window_size))
-        } else {
-            (self.active_initial_window_size, self.active_initial_window_size)
-        };
+        let (s_tgt, s_act) = can_recv
+            .then(|| self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| (w.target, w.active))))
+            .flatten()
+            .unwrap_or((self.active_initial_window_size, self.active_initial_window_size));
         let (s_absorb, rep_s, want_s) = plan_window_release(tot_s, s_act, s_tgt, threshold);
         let emit_s = can_recv && want_s;
         ensure!(!emit_conn || (rep_conn <= MAX_WINDOW_SIZE && (self.conn_recv_window as i64) + (rep_conn as i64) <= MAX_WINDOW_SIZE as i64), H2Error::WindowOverflow);

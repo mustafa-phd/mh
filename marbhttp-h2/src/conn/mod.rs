@@ -577,35 +577,17 @@ impl H2Connection {
         let (config, enc_cap, flags) = Self::normalize_config(config);
         self.hpack.reset_for_upgrade(config.header_table_size);
         self.scratch.clear();
-        self.outbound = None;
         self.streams.reset_for_upgrade(config.max_concurrent_streams);
         self.queues.reset();
-        self.cold = None;
-        self.last_remote_stream_id = 0;
-        self.last_local_stream_id = 0;
-        self.next_local_stream_id = if config.role == H2Role::Client { 1 } else { 2 };
-        self.local_open_streams = 0;
-        self.remote_open_streams = 0;
-        self.conn_recv_window = config.initial_connection_window_size as i32;
-        self.conn_send_window = DEFAULT_INITIAL_WINDOW_SIZE as i32;
-        self.last_data_flow_len = 0;
-        self.last_consumed_frame_len = 0;
-        self.remote_initial_window_size = DEFAULT_INITIAL_WINDOW_SIZE;
-        self.remote_max_frame_size = MIN_MAX_FRAME_SIZE;
-        self.remote_max_header_list_size = 0;
-        self.active_max_frame_size = config.max_frame_size;
-        self.active_max_concurrent_streams = config.max_concurrent_streams;
-        self.active_max_header_list_size = config.max_header_list_size;
-        self.active_initial_window_size = config.initial_window_size;
-        self.remote_header_table_size = DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32;
-        self.remote_max_concurrent_streams = 0;
-        self.local_goaway_last_stream_id = GOAWAY_NONE;
-        self.remote_goaway_last_stream_id = GOAWAY_NONE;
-        self.rst_stream_count = 0;
-        self.control_frame_streak = 0;
-        self.last_stream_error = None;
-        self.flags = flags;
-        self.config = config;
+        (self.outbound, self.cold, self.last_stream_error) = (None, None, None);
+        (self.last_remote_stream_id, self.last_local_stream_id, self.next_local_stream_id) = (0, 0, if config.role == H2Role::Client { 1 } else { 2 });
+        (self.local_open_streams, self.remote_open_streams, self.rst_stream_count, self.control_frame_streak) = (0, 0, 0, 0);
+        (self.conn_recv_window, self.conn_send_window, self.last_data_flow_len, self.last_consumed_frame_len) = (config.initial_connection_window_size as i32, DEFAULT_INITIAL_WINDOW_SIZE as i32, 0, 0);
+        (self.remote_initial_window_size, self.remote_max_frame_size, self.remote_max_header_list_size, self.remote_max_concurrent_streams) = (DEFAULT_INITIAL_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, 0, 0);
+        (self.active_max_frame_size, self.active_max_concurrent_streams, self.active_max_header_list_size, self.active_initial_window_size) =
+            (config.max_frame_size, config.max_concurrent_streams, config.max_header_list_size, config.initial_window_size);
+        (self.remote_header_table_size, self.local_goaway_last_stream_id, self.remote_goaway_last_stream_id) = (DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32, GOAWAY_NONE, GOAWAY_NONE);
+        (self.flags, self.config) = (flags, config);
     }
     /// Creates a new [`H2Connection`] using `config` (defaults to [`H2Role::Server`]).
     #[inline]
@@ -806,14 +788,11 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(super) const fn max_reserved_remote_streams(&self) -> u32 {
-        if self.active_max_concurrent_streams == 0 {
-            0
-        } else if self.active_max_concurrent_streams < 8 {
-            8
-        } else if self.active_max_concurrent_streams > 1_024 {
-            1_024
-        } else {
-            self.active_max_concurrent_streams
+        match self.active_max_concurrent_streams {
+            0 => 0,
+            1..=7 => 8,
+            1_025.. => 1_024,
+            v => v,
         }
     }
     #[inline(always)]
@@ -1134,18 +1113,21 @@ impl H2Connection {
             self.cold = None;
         })
     }
-    /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2).
-    pub fn from_h2c_upgrade(config: H2Config, raw: &[u8]) -> Result<(Self, H2RequestHead, usize), H2Error> {
+    fn from_h2c_upgrade_new(config: H2Config, raw: &[u8], seed: Option<u64>) -> Result<(Self, H2RequestHead, usize), H2Error> {
         let pre = precheck_h2c_upgrade(&config, raw)?;
-        let mut conn = Self::new(config);
+        let mut conn = match seed {
+            Some(s) => Self::with_seed(config, s),
+            None => Self::new(config),
+        };
         let (head, consumed) = conn.finish_h2c_upgrade_prechecked(raw, pre)?;
         Ok((conn, head, consumed))
     }
+    /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2).
+    pub fn from_h2c_upgrade(config: H2Config, raw: &[u8]) -> Result<(Self, H2RequestHead, usize), H2Error> {
+        Self::from_h2c_upgrade_new(config, raw, None)
+    }
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2) with an explicit `no_std` CSPRNG hash seed.
     pub fn from_h2c_upgrade_with_seed(config: H2Config, raw: &[u8], seed: u64) -> Result<(Self, H2RequestHead, usize), H2Error> {
-        let pre = precheck_h2c_upgrade(&config, raw)?;
-        let mut conn = Self::with_seed(config, seed);
-        let (head, consumed) = conn.finish_h2c_upgrade_prechecked(raw, pre)?;
-        Ok((conn, head, consumed))
+        Self::from_h2c_upgrade_new(config, raw, Some(seed))
     }
 }

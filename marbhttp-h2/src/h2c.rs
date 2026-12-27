@@ -208,21 +208,25 @@ impl<'a> ExtraHops<'a> {
     fn new(hash_seed: u64) -> Self {
         Self { bloom: 0, seed: if hash_seed != 0 { hash_seed } else { next_intmap_seed() }, names: Vec::new(), slots: Vec::new() }
     }
+    #[inline]
+    fn insert_slot(&mut self, h: u64, idx: usize) {
+        let mask = self.slots.len() - 1;
+        let fp = ((h >> 32) as u32) | 1;
+        let mut i = (h as usize) & mask;
+        while self.slots[i].0 != 0 {
+            i = (i + 1) & mask;
+        }
+        self.slots[i] = ((idx + 1) as u32, fp);
+    }
     #[cold]
     #[inline(never)]
     fn rehash(&mut self) {
         let cap = (self.names.len().saturating_mul(2)).next_power_of_two().max(32);
         self.slots.clear();
         self.slots.resize(cap, (0, 0));
-        let mask = cap - 1;
-        for (idx, &t) in self.names.iter().enumerate() {
-            let h = _swar::hash_bytes_wy::<true>(t, self.seed);
-            let fp = ((h >> 32) as u32) | 1;
-            let mut i = (h as usize) & mask;
-            while self.slots[i].0 != 0 {
-                i = (i + 1) & mask;
-            }
-            self.slots[i] = ((idx + 1) as u32, fp);
+        for idx in 0..self.names.len() {
+            let h = _swar::hash_bytes_wy::<true>(self.names[idx], self.seed);
+            self.insert_slot(h, idx);
         }
     }
     #[cold]
@@ -240,13 +244,7 @@ impl<'a> ExtraHops<'a> {
             if self.names.len() * 2 >= self.slots.len() {
                 self.rehash();
             } else {
-                let mask = self.slots.len() - 1;
-                let fp = ((h >> 32) as u32) | 1;
-                let mut i = (h as usize) & mask;
-                while self.slots[i].0 != 0 {
-                    i = (i + 1) & mask;
-                }
-                self.slots[i] = ((idx + 1) as u32, fp);
+                self.insert_slot(h, idx);
             }
         } else if self.names.len() > 8 {
             self.rehash();

@@ -263,6 +263,65 @@ pub(super) const fn static_span_header(m: u32) -> SpanHeader {
     SpanHeader { name: Span { off: o, len: nl }, value: Span { off: o + nl, len: t - nl } }
 }
 
+#[inline(always)]
+pub(super) fn pick_evict_slot<const N: usize>(used: &mut u8, next_evict: &mut u8) -> Option<usize> {
+    if *used == 0 {
+        *used = 1;
+        return None;
+    }
+    Some(if (*used as usize) < N {
+        let i = *used as usize;
+        *used += 1;
+        i
+    } else {
+        let mut e = (*next_evict as usize).max(1);
+        if e >= N {
+            e = 1;
+        }
+        *next_evict = if e + 1 < N { (e + 1) as u8 } else { 1 };
+        e
+    })
+}
+
+#[inline(always)]
+pub(super) fn admit_or_init_sig<C, const N: usize>(
+    cache: &mut Option<alloc::boxed::Box<C>>, last_sig: &mut u64, sig: u64, shape_sig: u64, alloc_cache: impl FnOnce(&mut Option<alloc::boxed::Box<C>>) -> &mut C,
+    recent_parts: impl FnOnce(&mut C) -> (&mut [u64; N], &mut u8),
+) -> bool {
+    if let Some(c) = cache.as_deref_mut() {
+        let (recent_sigs, recent_pos) = recent_parts(c);
+        if recent_sigs.iter().any(|&s| s == sig || (shape_sig != 0 && s == shape_sig)) {
+            return true;
+        }
+        let p = *recent_pos as usize;
+        recent_sigs[p] = sig;
+        *recent_pos = ((p + 1) & (N - 1)) as u8;
+        if shape_sig != 0 {
+            let p2 = *recent_pos as usize;
+            recent_sigs[p2] = shape_sig;
+            *recent_pos = ((p2 + 1) & (N - 1)) as u8;
+        }
+        false
+    } else if *last_sig == 0 {
+        *last_sig = sig;
+        false
+    } else if *last_sig == sig || (shape_sig != 0 && *last_sig == shape_sig) {
+        true
+    } else {
+        let prev = *last_sig;
+        let (recent_sigs, recent_pos) = recent_parts(alloc_cache(cache));
+        recent_sigs[0] = prev;
+        recent_sigs[1] = sig;
+        *recent_pos = if shape_sig != 0 {
+            recent_sigs[2] = shape_sig;
+            3
+        } else {
+            2
+        };
+        false
+    }
+}
+
 /// Decodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.
 #[inline]
 pub fn decode_int(buf: &[u8], prefix_bits: u8) -> Result<(usize, usize), H2Error> {

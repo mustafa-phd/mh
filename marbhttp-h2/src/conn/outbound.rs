@@ -72,15 +72,19 @@ impl H2Connection {
         self.send_push_promise_inner(stream_id, out, OutboundHeaders::Modes(headers))
     }
 
+    #[inline]
+    fn open_reserved_local_slot(&mut self, slot: u32) {
+        self.streams.get_slot_mut(slot).state = StreamState::HalfClosedRemote;
+        self.local_open_streams += 1;
+        self.queues.on_reserved_local_opened_slot(&mut self.streams, slot);
+    }
+
     fn send_informational_response_inner(&mut self, stream_id: u32, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
         let (_, _, w) = self.validate_and_write_headers(stream_id, false, H2OutboundKind::Response { informational: true, is_connect: false }, headers, OutboundPrecond::InfoResponse { stream_id }, out)?;
-        if let Some(slot) = self.streams.slot_of(stream_id) {
-            let e = self.streams.get_slot_mut(slot);
-            if e.state == StreamState::ReservedLocal {
-                e.state = StreamState::HalfClosedRemote;
-                self.local_open_streams += 1;
-                self.queues.on_reserved_local_opened_slot(&mut self.streams, slot);
-            }
+        if let Some(slot) = self.streams.slot_of(stream_id)
+            && self.streams.get_slot(slot).state == StreamState::ReservedLocal
+        {
+            self.open_reserved_local_slot(slot);
         }
         Ok(w)
     }
@@ -468,9 +472,7 @@ impl H2Connection {
                 self.remove_stream_slot(slot);
                 self.record_clean_completion();
             } else {
-                e.state = StreamState::HalfClosedRemote;
-                self.local_open_streams += 1;
-                self.queues.on_reserved_local_opened_slot(&mut self.streams, slot);
+                self.open_reserved_local_slot(slot);
             }
         } else if end_stream {
             self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
@@ -484,10 +486,6 @@ impl H2Connection {
         let slot = slot_res?;
         self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
         Ok(w)
-    }
-
-    fn write_data_slice(&mut self, stream_id: u32, slot: u32, slice: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.write_data_parts(stream_id, slot, slice, &[], end_stream, out)
     }
 
     fn write_data_parts(&mut self, stream_id: u32, slot: u32, p0: &[u8], p1: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
@@ -538,13 +536,18 @@ impl H2Connection {
         Ok(written)
     }
 
-    /// Encodes `DATA` frame(s) respecting peer `max_frame_size` and deducting connection & stream send windows.
-    pub fn send_data(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    fn check_send_data_slot(&self, stream_id: u32, len: usize, end_stream: bool) -> Result<u32, H2Error> {
         let slot = self.writable_stream_slot(stream_id, true)?;
         let e = self.streams.get_slot(slot);
-        e.check_out_body(data.len(), end_stream)?;
-        ensure!(data.is_empty() || ((data.len() as i64) <= (self.conn_send_window as i64) && (data.len() as i64) <= (e.send_window as i64)), H2Error::FlowControlError);
-        self.write_data_slice(stream_id, slot, data, end_stream, out)
+        e.check_out_body(len, end_stream)?;
+        ensure!(len == 0 || ((len as i64) <= (self.conn_send_window as i64) && (len as i64) <= (e.send_window as i64)), H2Error::FlowControlError);
+        Ok(slot)
+    }
+
+    /// Encodes `DATA` frame(s) respecting peer `max_frame_size` and deducting connection & stream send windows.
+    pub fn send_data(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        let slot = self.check_send_data_slot(stream_id, data.len(), end_stream)?;
+        self.write_data_parts(stream_id, slot, data, &[], end_stream, out)
     }
 
     /// Encodes as much of `data` as fits in available send windows, returning `(payload_bytes_sent, wire_bytes_written)`.
@@ -554,14 +557,14 @@ impl H2Connection {
         e.check_out_body(data.len(), end_stream)?;
         let send_win = e.send_window;
         if data.is_empty() {
-            return self.write_data_slice(stream_id, slot, &[], end_stream, out).map(|w| (0, w));
+            return self.write_data_parts(stream_id, slot, &[], &[], end_stream, out).map(|w| (0, w));
         }
         let avail = self.conn_send_window.min(send_win).max(0) as usize;
         if avail == 0 {
             return Ok((0, 0));
         }
         let n = data.len().min(avail);
-        Ok((n, self.write_data_slice(stream_id, slot, &data[..n], end_stream && n == data.len(), out)?))
+        Ok((n, self.write_data_parts(stream_id, slot, &data[..n], &[], end_stream && n == data.len(), out)?))
     }
 
     /// Encodes an RFC 9297 [`Capsule`] directly as `DATA` frame(s) on an active Extended CONNECT `stream_id` with zero intermediate heap allocations.
@@ -569,10 +572,8 @@ impl H2Connection {
         ensure!(self.is_extended_connect_stream(stream_id), H2Error::CapsuleError);
         let (payload, mut hdr) = (capsule.payload(), [0u8; 16]);
         let hdr_len = marbhttp_header_secure::capsule::encode_raw_capsule_header(capsule.capsule_type(), payload.len() as u64, &mut hdr).map_err(|_| H2Error::CapsuleError)?;
-        let (total, slot) = (hdr_len.checked_add(payload.len()).ok_or(H2Error::CapsuleError)?, self.writable_stream_slot(stream_id, true)?);
-        let e = self.streams.get_slot(slot);
-        e.check_out_body(total, end_stream)?;
-        ensure!((total as i64) <= (self.conn_send_window as i64) && (total as i64) <= (e.send_window as i64), H2Error::FlowControlError);
+        let total = hdr_len.checked_add(payload.len()).ok_or(H2Error::CapsuleError)?;
+        let slot = self.check_send_data_slot(stream_id, total, end_stream)?;
         self.write_data_parts(stream_id, slot, &hdr[..hdr_len], payload, end_stream, out)
     }
 }

@@ -203,16 +203,7 @@ impl H2Connection {
         (self.active_initial_window_size, self.active_max_concurrent_streams, self.active_max_header_list_size) =
             (new_iws, self.active_max_concurrent_streams.max(DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS), self.active_max_header_list_size.max(65_536));
         if new_iws > old_iws && !self.streams.is_empty() {
-            let d = (new_iws - old_iws) as i64;
-            let _ = self.streams.try_for_each_mut(|e| {
-                e.recv_window = ((e.recv_window as i64) + d).min(MAX_WINDOW_SIZE as i64) as i32;
-                Ok(())
-            });
-            if let Some(c) = self.cold.as_deref_mut() {
-                c.stream_recv_windows.for_each_mut(|_, w| {
-                    w.active = ((w.active as i64) + d).min(MAX_WINDOW_SIZE as i64) as u32;
-                });
-            }
+            self.apply_recv_window_delta((new_iws - old_iws) as i64);
         }
         let iws = self.config.initial_window_size;
         self.push_pending_local_settings(PendingLocalSettings {
@@ -231,6 +222,18 @@ impl H2Connection {
     #[inline]
     pub fn send_local_settings(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_local_settings_with_extensions(&[], out)
+    }
+
+    fn apply_recv_window_delta(&mut self, d: i64) {
+        let _ = self.streams.try_for_each_mut(|e| {
+            e.recv_window = ((e.recv_window as i64) + d).min(MAX_WINDOW_SIZE as i64) as i32;
+            Ok(())
+        });
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.stream_recv_windows.for_each_mut(|_, w| {
+                w.active = ((w.active as i64) + d).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
+            });
+        }
     }
 
     fn max_pending<T: Ord + Default>(&self, f: fn(&PendingLocalSettings) -> Option<T>) -> T {
@@ -323,15 +326,7 @@ impl H2Connection {
             let d = (iws as i64) - (self.active_initial_window_size as i64);
             (self.config.initial_window_size, self.active_initial_window_size) = (iws, iws);
             if d != 0 {
-                let _ = self.streams.try_for_each_mut(|e| {
-                    e.recv_window = ((e.recv_window as i64) + d) as i32;
-                    Ok(())
-                });
-                if let Some(c) = self.cold.as_deref_mut() {
-                    c.stream_recv_windows.for_each_mut(|_, w| {
-                        w.active = ((w.active as i64) + d).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
-                    });
-                }
+                self.apply_recv_window_delta(d);
             }
         }
         Ok(())
@@ -371,12 +366,7 @@ impl H2Connection {
             st.apply_setting(s, eff_enc_hts, is_client)?;
             if s.id == SettingId::InitialWindowSize {
                 let d = (s.value as i64) - orig_iws;
-                if !seen_iws {
-                    (seen_iws, min_delta, max_delta) = (true, d, d);
-                } else {
-                    (min_delta, max_delta) = (min_delta.min(d), max_delta.max(d));
-                }
-                final_delta = d;
+                (seen_iws, min_delta, max_delta, final_delta) = if seen_iws { (true, min_delta.min(d), max_delta.max(d), d) } else { (true, d, d, d) };
             }
         }
         if seen_iws && (min_delta != 0 || max_delta != 0) && !self.streams.is_empty() {
