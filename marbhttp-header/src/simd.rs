@@ -578,13 +578,17 @@ macro_rules! dispatch_sse42 { (@u $call:expr) => {
 #[cfg(target_arch = "x86_64")]
 macro_rules! parse_byte_ranges_x86_body { ($avx2:tt, $input:expr, $out:expr) => {{ use crate::range::{swar_dec4_le, ByteRangeSpec}; let (input, out) = ($input, $out);
             let (len, out_ptr, mut base, mut count) = (input.len(), out.as_mut_ptr(), 6usize, 0usize); if len < 20 { return Err((6, 0)); } const MAX_CHUNK: usize = if $avx2 { 63 } else { 32 }; let bptr = input.as_ptr();
-            macro_rules! range_m { ($v:expr, $mm:ident, $gt:ident, $add:ident, $eq:ident, $s1:ident) => { ($mm($gt($add($v, $s1(80)), $s1(-119))) as u32, $mm($eq($v, $s1(b'-' as i8))) as u32, $mm($eq($v, $s1(b',' as i8))) as u32, $mm($eq($v, $s1(b' ' as i8))) as u32) }; }
-            loop { let (rem, is_last) = ((len - base).min(MAX_CHUNK), len - base <= MAX_CHUNK); let m16 = |v| range_m!(v, _mm_movemask_epi8, _mm_cmpgt_epi8, _mm_add_epi8, _mm_cmpeq_epi8, _mm_set1_epi8);
+            macro_rules! range_m { ($v:expr, $mm:ident, $gt:ident, $add:ident, $eq:ident, $or:ident, $andnot:ident, $s1:ident) => {{
+                let (vd, vc, vs) = ($eq($v, $s1(b'-' as i8)), $eq($v, $s1(b',' as i8)), $eq($v, $s1(b' ' as i8)));
+                let vbad = $andnot($or($or(vd, vc), vs), $gt($add($v, $s1(80)), $s1(-119)));
+                ($mm(vbad) as u32, $mm(vd) as u32, $mm(vc) as u32, $mm(vs) as u32)
+            }}; }
+            loop { let (rem, is_last) = ((len - base).min(MAX_CHUNK), len - base <= MAX_CHUNK); let m16 = |v| range_m!(v, _mm_movemask_epi8, _mm_cmpgt_epi8, _mm_add_epi8, _mm_cmpeq_epi8, _mm_or_si128, _mm_andnot_si128, _mm_set1_epi8);
                 macro_rules! pair_w { ($m:ident, $ld:ident, $w:literal) => {{ let ((a0, b0, c0, s0), (a1, b1, c1, s1), sh) = ($m($ld(bptr.add(base).cast())), $m($ld(bptr.add(base + rem - $w).cast())), rem - $w); (a0 as u64 | ((a1 as u64) << sh), b0 as u64 | ((b1 as u64) << sh), c0 as u64 | ((c1 as u64) << sh), s0 as u64 | ((s1 as u64) << sh)) }}; }
                 macro_rules! tail_w { ($m:ident, $ld:ident, $w:literal) => {{ let ((a, b, c, s), r) = ($m($ld(bptr.add(base + rem - $w).cast())), $w - rem); ((a >> r) as u64, (b >> r) as u64, (c >> r) as u64, (s >> r) as u64) }}; }
-                let (nd, mut dash, comma, space): (u64, u64, u64, u64) = parse_byte_ranges_x86_body!(@masks $avx2, rem, base, m16, range_m, pair_w, tail_w);
+                let (bad, mut dash, comma, space): (u64, u64, u64, u64) = parse_byte_ranges_x86_body!(@masks $avx2, rem, base, m16, range_m, pair_w, tail_w);
                 let (end_bit, vm, mut sep) = if is_last { (rem, !0u64, comma | (1u64 << rem)) } else { if comma == 0 { return Err((base, count)); } let eb = 63 - comma.leading_zeros() as usize; (eb, (1u64 << eb) - 1, comma) };
-                let num_ranges = sep.count_ones() as usize; dash &= vm; if (((nd & !(dash | comma | space)) | (space & !(comma << 1))) & vm) != 0 || dash.count_ones() as usize != num_ranges || count + num_ranges > out.len() { return Err((base, count)); }
+                let num_ranges = sep.count_ones() as usize; dash &= vm; if ((bad | (space & !(comma << 1))) & vm) != 0 || dash.count_ones() as usize != num_ranges || count + num_ranges > out.len() { return Err((base, count)); }
                 let (ptr, mut pos) = (bptr.add(base), 0usize); macro_rules! dec4 { ($o:expr, $n:expr) => { swar_dec4_le(core::ptr::read_unaligned(ptr.add($o).sub(4).cast::<u32>()).to_le() & (0x0f0f_0f0fu32 << ((4 - $n) << 3))) }; } while sep != 0 {
                     let (d1, after) = (dash.trailing_zeros() as usize, sep.trailing_zeros() as usize); dash &= dash - 1; sep &= sep - 1; if d1 < pos || d1 >= after { return Err((base + pos, count)); } let (n1, n2) = (d1 - pos, after - d1 - 1);
                     let spec = if ((n1.wrapping_sub(1)) | (n2.wrapping_sub(1))) < 4 { let (s, e) = (dec4!(d1, n1), dec4!(after, n2)); if s <= e { ByteRangeSpec::FromTo(s, e) } else { return Err((base + pos, count)); } }
@@ -592,7 +596,7 @@ macro_rules! parse_byte_ranges_x86_body { ($avx2:tt, $input:expr, $out:expr) => 
                     else { let (s, e) = (dec_range_u64(ptr.add(d1), n1), dec_range_u64(ptr.add(after), n2)); if s <= e { ByteRangeSpec::FromTo(s, e) } else { return Err((base + pos, count)); } };
                     out_ptr.add(count).write(spec); count += 1; if sep != 0 { pos = after + 1 + (((space >> (after + 1)) & 1) as usize); } }
                 if is_last { return Ok(count); } base += end_bit + 1 + usize::from(base + end_bit + 1 < len && input[base + end_bit + 1] == b' '); if base >= len { return Err((len, count)); } } }};
-        (@masks true, $rem:ident, $base:ident, $m16:ident, $range_m:ident, $pair_w:ident, $tail_w:ident) => {{ let m32 = |v| $range_m!(v, _mm256_movemask_epi8, _mm256_cmpgt_epi8, _mm256_add_epi8, _mm256_cmpeq_epi8, _mm256_set1_epi8); if $rem > 32 { $pair_w!(m32, _mm256_loadu_si256, 32) } else if $base + $rem >= 32 { $tail_w!(m32, _mm256_loadu_si256, 32) } else if $rem > 16 { $pair_w!($m16, _mm_loadu_si128, 16) } else { $tail_w!($m16, _mm_loadu_si128, 16) } }};
+        (@masks true, $rem:ident, $base:ident, $m16:ident, $range_m:ident, $pair_w:ident, $tail_w:ident) => {{ let m32 = |v| $range_m!(v, _mm256_movemask_epi8, _mm256_cmpgt_epi8, _mm256_add_epi8, _mm256_cmpeq_epi8, _mm256_or_si256, _mm256_andnot_si256, _mm256_set1_epi8); if $rem > 32 { $pair_w!(m32, _mm256_loadu_si256, 32) } else if $base + $rem >= 32 { $tail_w!(m32, _mm256_loadu_si256, 32) } else if $rem > 16 { $pair_w!($m16, _mm_loadu_si128, 16) } else { $tail_w!($m16, _mm_loadu_si128, 16) } }};
         (@masks false, $rem:ident, $base:ident, $m16:ident, $range_m:ident, $pair_w:ident, $tail_w:ident) => {{ if $rem > 16 { $pair_w!($m16, _mm_loadu_si128, 16) } else { $tail_w!($m16, _mm_loadu_si128, 16) } }}; }
 def_avx2_fn!(x64 fn parse_byte_ranges_avx2(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> { parse_byte_ranges_x86_body!(true, input, out) });
 #[cfg(target_arch = "x86_64")]
@@ -2769,8 +2773,21 @@ fn parse_origin_slow(s: &[u8], mut i: usize, mut qp: Option<usize>, br: bool) ->
     qp.map_or(u32::MAX - 1, |q| q as u32)
 }
 def_sse42_fn!(x64 fn scan_pq_origin_ssse3(s: &[u8], br: bool) -> u32 {
-        let (len, vq, lo_t, hi_t, m0f, z, mut i, mut qp) = (s.len(), _mm_set1_epi8(b'?' as i8), _mm_loadu_si128(PCHAR_LO_T.as_ptr().cast()), _mm_loadu_si128(TCHAR_B.as_ptr().cast()), _mm_set1_epi8(0x0f), _mm_setzero_si128(), 0usize, None);
+        let (len, vq, lo_t, hi_t, m0f, z) = (s.len(), _mm_set1_epi8(b'?' as i8), _mm_loadu_si128(PCHAR_LO_T.as_ptr().cast()), _mm_loadu_si128(TCHAR_B.as_ptr().cast()), _mm_set1_epi8(0x0f), _mm_setzero_si128());
         let ok = |d| nibble_and_128!(lo_t, hi_t, m0f, d);
+        if len <= 32 {
+            let (d0, d1) = (load16_sse2(s, 0), load16_sse2(s, len - 16));
+            let (b0, b1) = (_mm_cmpeq_epi8(ok(d0), z), _mm_cmpeq_epi8(ok(d1), z));
+            let qm = (_mm_movemask_epi8(_mm_cmpeq_epi8(d0, vq)) as u32) | ((_mm_movemask_epi8(_mm_cmpeq_epi8(d1, vq)) as u32) << (len - 16));
+            if _mm_movemask_epi8(_mm_or_si128(b0, b1)) != 0 {
+                let bm = (_mm_movemask_epi8(b0) as u32) | ((_mm_movemask_epi8(b1) as u32) << (len - 16));
+                let adv = bm.trailing_zeros() as usize;
+                let qp = if adv > 0 { let qpre = qm & ((1u32 << adv) - 1); (qpre != 0).then(|| qpre.trailing_zeros() as usize) } else { None };
+                return parse_origin_slow(s, adv, qp, br);
+            }
+            return if qm != 0 { qm.trailing_zeros() } else { u32::MAX - 1 };
+        }
+        let (mut i, mut qp) = (0usize, None);
         loop { let off = i.min(len - 16); let d = load16_sse2(s, off); let bm = _mm_movemask_epi8(_mm_cmpeq_epi8(ok(d), z)) as u32;
         if bm != 0 { let adv = bm.trailing_zeros() as usize; if qp.is_none() && adv > 0 { let qm = (_mm_movemask_epi8(_mm_cmpeq_epi8(d, vq)) as u32) & ((1u32 << adv) - 1); if qm != 0 { qp = Some(off + qm.trailing_zeros() as usize); } } return parse_origin_slow(s, off + adv, qp, br); }
         if qp.is_none() { let q = _mm_movemask_epi8(_mm_cmpeq_epi8(d, vq)) as u32; if q != 0 { qp = Some(off + q.trailing_zeros() as usize); } }

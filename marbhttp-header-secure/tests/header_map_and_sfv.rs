@@ -1849,13 +1849,16 @@ mod wave_46a_nostd {
         assert_eq!(v0.encode(&mut tsink), Err(LinkError::Overflow));
         assert_eq!(tsink.as_slice(), b"KEEP");
 
-        // Error cases
-        assert_eq!(parse_link(b"   "), Err(LinkError::Empty));
-        assert_eq!(parse_link(b"/no-angle; rel=next"), Err(LinkError::MissingOpenAngle));
-        assert_eq!(parse_link(b"</unclosed"), Err(LinkError::MissingCloseAngle));
-        assert_eq!(parse_link(b"</bad\r\ntarget>"), Err(LinkError::InvalidTarget));
-        assert_eq!(parse_link(b"</ok>; bad param=1"), Err(LinkError::InvalidParameter));
-        assert_eq!(parse_link(b"</ok>; title=\"unterminated"), Err(LinkError::InvalidParameter));
+        for &(bad, err) in &[
+            (b"   ".as_slice(), LinkError::Empty),
+            (b"/no-angle; rel=next", LinkError::MissingOpenAngle),
+            (b"</unclosed", LinkError::MissingCloseAngle),
+            (b"</bad\r\ntarget>", LinkError::InvalidTarget),
+            (b"</ok>; bad param=1", LinkError::InvalidParameter),
+            (b"</ok>; title=\"unterminated", LinkError::InvalidParameter),
+        ] {
+            assert_eq!(parse_link(bad), Err(err));
+        }
     }
 
     #[test]
@@ -1891,12 +1894,9 @@ mod wave_46a_nostd {
         assert_eq!(sink3.as_slice(), b"a=1; b=two; c=three=3");
         let parsed = Cookie::parse(sink3.as_slice()).unwrap();
         assert_eq!(parsed.as_bytes(), b"a=1; b=two; c=three=3");
-        assert_eq!(parsed.get(b"a"), Some(b"1".as_slice()));
-        assert_eq!(parsed.get(b"b"), Some(b"two".as_slice()));
-        assert_eq!(parsed.get(b"c"), Some(b"three=3".as_slice()));
-        assert_eq!(parsed.get(b"c=three"), None);
-        assert_eq!(parsed.get(b""), None);
-        assert_eq!(parsed.get(b"missing"), None);
+        for &(k, exp) in &[(b"a".as_slice(), Some(b"1".as_slice())), (b"b", Some(b"two")), (b"c", Some(b"three=3")), (b"c=three", None), (b"", None), (b"missing", None)] {
+            assert_eq!(parsed.get(k), exp);
+        }
         assert_eq!(parsed.iter().count(), 3);
 
         let mut sink_err = SliceSink::new(&mut buf);
@@ -2148,32 +2148,26 @@ mod wave_46a_parity {
             assert_eq!(s1.as_slice(), s2.as_slice());
         }
 
-        // Cookie
-        let ck = Cookie::parse(b"sid=123; theme=dark").unwrap();
-        map.typed_insert(&ck).unwrap();
-        assert_eq!(map.typed_get::<Cookie<'_>>().unwrap().unwrap(), ck);
+        fn check_roundtrip<'a, T>(map: &'a mut HeaderMap, val: &T)
+        where
+            T: marbhttp_header_secure::TypedHeader<'a> + PartialEq + core::fmt::Debug,
+            T::DecodeError: core::fmt::Debug,
+            T::EncodeError: core::fmt::Debug,
+        {
+            map.typed_insert(val).unwrap();
+            assert_eq!(&map.typed_get::<T>().unwrap().unwrap(), val);
+        }
 
-        // CORS typed headers
-        map.typed_insert(&CorsMethod::Patch).unwrap();
-        assert_eq!(map.typed_get::<CorsMethod<'_>>().unwrap().unwrap(), CorsMethod::Patch);
-
+        // Cookie, CORS, Forwarded & Via typed headers
+        check_roundtrip(&mut map, &Cookie::parse(b"sid=123; theme=dark").unwrap());
+        check_roundtrip(&mut map, &CorsMethod::Patch);
         let crh = CorsRequestHeaders::parse(b"Content-Type, X-Trace").unwrap();
         map.typed_insert(&crh).unwrap();
         let got_crh = map.typed_get::<CorsRequestHeaders<'_>>().unwrap().unwrap();
         assert!(got_crh.contains(b"content-type") && got_crh.contains(b"x-trace"));
-
-        let cah = CorsHeaderList::parse(b"Content-Type, Authorization").unwrap();
-        map.typed_insert(&cah).unwrap();
-        assert_eq!(map.typed_get::<CorsHeaderList<'_>>().unwrap().unwrap(), cah);
-
-        // Forwarded & Via
-        let fwd = ForwardedElement::parse(b"for=192.0.2.60;proto=https;by=203.0.113.43").unwrap();
-        map.typed_insert(&fwd).unwrap();
-        assert_eq!(map.typed_get::<ForwardedElement<'_>>().unwrap().unwrap(), fwd);
-
-        let via = ViaHop::parse(b"1.1 edge-proxy").unwrap();
-        map.typed_insert(&via).unwrap();
-        assert_eq!(map.typed_get::<ViaHop<'_>>().unwrap().unwrap(), via);
+        check_roundtrip(&mut map, &CorsHeaderList::parse(b"Content-Type, Authorization").unwrap());
+        check_roundtrip(&mut map, &ForwardedElement::parse(b"for=192.0.2.60;proto=https;by=203.0.113.43").unwrap());
+        check_roundtrip(&mut map, &ViaHop::parse(b"1.1 edge-proxy").unwrap());
 
         // Digit-bearing lowercase header names in binary_http
         let cfg = SecureConfig::new();

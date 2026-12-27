@@ -2532,95 +2532,34 @@ mod security_and_api_parity {
     fn content_disposition_encode_rejects_all_control_bytes() {
         let mut ctl_bytes: Vec<u8> = (0x00u8..=0x1Fu8).collect();
         ctl_bytes.push(0x7F);
+        fn mk<'a>(kind: DispositionType<'a>, name: Option<&'a [u8]>, filename: Option<&'a [u8]>, filename_quoted: bool, filename_ext: Option<ExtValue<'a>>) -> ContentDisposition<'a> {
+            ContentDisposition { kind, name, name_quoted: false, filename, filename_quoted, filename_ext }
+        }
 
         for &b in &ctl_bytes {
             let mut raw_buf = [0u8; 256];
             let mut out = SliceSink::new(&mut raw_buf);
             out.push_slice(b"PREFIX:").unwrap();
             let start = out.len();
-
-            // 1. DispositionType::Other
-            let dt_bytes = [b'x', b, b'y'];
-            let cd_dt = ContentDisposition { kind: DispositionType::Other(&dt_bytes), name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None };
-            assert_eq!(cd_dt.encode(&mut out), Err(DispositionError::ControlChar), "dt byte 0x{b:02x}");
-            assert_eq!(out.len(), start);
-
-            // 2. name
-            let name_bytes = [b'f', b, b'1'];
-            let cd_name = ContentDisposition { kind: DispositionType::FormData, name: Some(&name_bytes), name_quoted: false, filename: None, filename_quoted: false, filename_ext: None };
-            assert_eq!(cd_name.encode(&mut out), Err(DispositionError::ControlChar), "name byte 0x{b:02x}");
-            assert_eq!(out.len(), start);
-
-            // 3. filename (raw, quoted with space, and escaped backslash)
-            let fn_raw = [b'a', b, b'z'];
-            let cd_fn = ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(&fn_raw), filename_quoted: false, filename_ext: None };
-            assert_eq!(cd_fn.encode(&mut out), Err(DispositionError::ControlChar), "filename byte 0x{b:02x}");
-            assert_eq!(out.len(), start);
-
-            let fn_esc = [b'a', b'\\', b, b'z'];
-            let cd_fn_esc = ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(&fn_esc), filename_quoted: true, filename_ext: None };
-            assert_eq!(cd_fn_esc.encode(&mut out), Err(DispositionError::ControlChar), "filename escaped byte 0x{b:02x}");
-            assert_eq!(out.len(), start);
-
-            // 4. filename* charset, language, raw value, and percent-encoded value
-            let cs_bad = [b'U', b, b'8'];
-            let cd_cs = ContentDisposition {
-                kind: DispositionType::Attachment,
-                name: None,
-                name_quoted: false,
-                filename: None,
-                filename_quoted: false,
-                filename_ext: Some(ExtValue { charset: &cs_bad, language: None, value: b"ok.txt" }),
-            };
-            assert_eq!(cd_cs.encode(&mut out), Err(DispositionError::ControlChar), "ext charset byte 0x{b:02x}");
-            assert_eq!(out.len(), start);
-
-            let lang_bad = [b'e', b, b'n'];
-            let cd_lang = ContentDisposition {
-                kind: DispositionType::Attachment,
-                name: None,
-                name_quoted: false,
-                filename: None,
-                filename_quoted: false,
-                filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(&lang_bad), value: b"ok.txt" }),
-            };
-            assert_eq!(cd_lang.encode(&mut out), Err(DispositionError::ControlChar), "ext lang byte 0x{b:02x}");
-            assert_eq!(out.len(), start);
-
-            let val_raw = [b'a', b, b'b'];
-            let cd_val = ContentDisposition {
-                kind: DispositionType::Attachment,
-                name: None,
-                name_quoted: false,
-                filename: None,
-                filename_quoted: false,
-                filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en"), value: &val_raw }),
-            };
-            assert_eq!(cd_val.encode(&mut out), Err(DispositionError::ControlChar), "ext raw val byte 0x{b:02x}");
-            assert_eq!(out.len(), start);
-
+            let (dt, name, fn_raw, fn_esc, cs, lang, val_raw) = ([b'x', b, b'y'], [b'f', b, b'1'], [b'a', b, b'z'], [b'a', b'\\', b, b'z'], [b'U', b, b'8'], [b'e', b, b'n'], [b'a', b, b'b']);
             let pct_str = format!("file%{b:02X}.txt");
-            let cd_pct = ContentDisposition {
-                kind: DispositionType::Attachment,
-                name: None,
-                name_quoted: false,
-                filename: None,
-                filename_quoted: false,
-                filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: pct_str.as_bytes() }),
-            };
-            assert_eq!(cd_pct.encode(&mut out), Err(DispositionError::ControlChar), "ext pct val byte 0x{b:02x}");
-            assert_eq!(out.len(), start);
+            let cases = [
+                ("dt", mk(DispositionType::Other(&dt), None, None, false, None)),
+                ("name", mk(DispositionType::FormData, Some(&name), None, false, None)),
+                ("filename", mk(DispositionType::Attachment, None, Some(&fn_raw), false, None)),
+                ("filename escaped", mk(DispositionType::Attachment, None, Some(&fn_esc), true, None)),
+                ("ext charset", mk(DispositionType::Attachment, None, None, false, Some(ExtValue { charset: &cs, language: None, value: b"ok.txt" }))),
+                ("ext lang", mk(DispositionType::Attachment, None, None, false, Some(ExtValue { charset: b"UTF-8", language: Some(&lang), value: b"ok.txt" }))),
+                ("ext raw val", mk(DispositionType::Attachment, None, None, false, Some(ExtValue { charset: b"UTF-8", language: Some(b"en"), value: &val_raw }))),
+                ("ext pct val", mk(DispositionType::Attachment, None, None, false, Some(ExtValue { charset: b"UTF-8", language: None, value: pct_str.as_bytes() }))),
+            ];
+            for (label, cd) in cases {
+                assert_eq!(cd.encode(&mut out), Err(DispositionError::ControlChar), "{label} byte 0x{b:02x}");
+                assert_eq!(out.len(), start);
+            }
         }
 
-        // Valid round-trip still works cleanly.
-        let valid = ContentDisposition {
-            kind: DispositionType::Attachment,
-            name: Some(b"upload"),
-            name_quoted: false,
-            filename: Some(b"report 2026.pdf"),
-            filename_quoted: true,
-            filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"report%202026.pdf" }),
-        };
+        let valid = mk(DispositionType::Attachment, Some(b"upload"), Some(b"report 2026.pdf"), true, Some(ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"report%202026.pdf" }));
         let mut raw_buf = [0u8; 256];
         let mut out = SliceSink::new(&mut raw_buf);
         let n = valid.encode(&mut out).unwrap();
@@ -2766,18 +2705,21 @@ mod security_and_api_parity {
         assert_eq!(h.encode(&mut sink), Err(marbhttp_header_secure::SinkOverflow));
         assert_eq!(sink.len(), 0);
 
-        // Error cases
-        assert_eq!(parse_hsts(b""), Err(HstsError::MissingMaxAge));
-        assert_eq!(parse_hsts(b"includeSubDomains; preload"), Err(HstsError::MissingMaxAge));
-        assert_eq!(parse_hsts(b"max-age=10; max-age=20"), Err(HstsError::DuplicateDirective));
-        assert_eq!(parse_hsts(b"max-age=10; includeSubDomains; includeSubDomains"), Err(HstsError::DuplicateDirective));
-        assert_eq!(parse_hsts(b"max-age=10; preload; preload"), Err(HstsError::DuplicateDirective));
-        assert_eq!(parse_hsts(b"max-age=10; includeSubDomains=true"), Err(HstsError::InvalidSyntax));
-        assert_eq!(parse_hsts(b"max-age=10; preload=1"), Err(HstsError::InvalidSyntax));
-        assert_eq!(parse_hsts(b"max-age"), Err(HstsError::InvalidMaxAge));
-        assert_eq!(parse_hsts(b"max-age=-1"), Err(HstsError::InvalidMaxAge));
-        assert_eq!(parse_hsts(b"max-age=99999999999999999999999"), Err(HstsError::InvalidMaxAge));
-        assert_eq!(parse_hsts(b"max-age=\"123"), Err(HstsError::InvalidSyntax));
+        for &(raw, err) in &[
+            (b"".as_slice(), HstsError::MissingMaxAge),
+            (b"includeSubDomains; preload", HstsError::MissingMaxAge),
+            (b"max-age=10; max-age=20", HstsError::DuplicateDirective),
+            (b"max-age=10; includeSubDomains; includeSubDomains", HstsError::DuplicateDirective),
+            (b"max-age=10; preload; preload", HstsError::DuplicateDirective),
+            (b"max-age=10; includeSubDomains=true", HstsError::InvalidSyntax),
+            (b"max-age=10; preload=1", HstsError::InvalidSyntax),
+            (b"max-age", HstsError::InvalidMaxAge),
+            (b"max-age=-1", HstsError::InvalidMaxAge),
+            (b"max-age=99999999999999999999999", HstsError::InvalidMaxAge),
+            (b"max-age=\"123", HstsError::InvalidSyntax),
+        ] {
+            assert_eq!(parse_hsts(raw), Err(err));
+        }
     }
 }
 
@@ -3391,18 +3333,14 @@ mod validate_and_auth_perf {
         use marbhttp_header_secure::{is_forbidden_trailer_known, is_forbidden_trailer_name, KnownHeader};
         for kh in KnownHeader::ALL {
             let expected = is_forbidden_trailer_name(kh.as_bytes());
-            assert_eq!(kh.is_forbidden_trailer(), expected, "KnownHeader::is_forbidden_trailer mismatch for {:?}", kh);
-            assert_eq!(is_forbidden_trailer_known(kh), expected, "is_forbidden_trailer_known mismatch for {:?}", kh);
+            assert_eq!((kh.is_forbidden_trailer(), is_forbidden_trailer_known(kh)), (expected, expected), "mismatch for {:?}", kh);
         }
-        assert!(KnownHeader::Host.is_forbidden_trailer());
-        assert!(KnownHeader::ContentLength.is_forbidden_trailer());
-        assert!(KnownHeader::TransferEncoding.is_forbidden_trailer());
-        assert!(KnownHeader::Authorization.is_forbidden_trailer());
-        assert!(KnownHeader::ContentType.is_forbidden_trailer());
-        assert!(KnownHeader::Trailer.is_forbidden_trailer());
-        assert!(!KnownHeader::ETag.is_forbidden_trailer());
-        assert!(!KnownHeader::UserAgent.is_forbidden_trailer());
-        assert!(!KnownHeader::ContentDisposition.is_forbidden_trailer());
+        for kh in [KnownHeader::Host, KnownHeader::ContentLength, KnownHeader::TransferEncoding, KnownHeader::Authorization, KnownHeader::ContentType, KnownHeader::Trailer] {
+            assert!(kh.is_forbidden_trailer());
+        }
+        for kh in [KnownHeader::ETag, KnownHeader::UserAgent, KnownHeader::ContentDisposition] {
+            assert!(!kh.is_forbidden_trailer());
+        }
     }
 
     #[cfg(feature = "alloc")]
@@ -3464,25 +3402,18 @@ mod validate_and_auth_perf {
     fn extensible_priority_merge_ignores_out_of_range_and_wrong_type() {
         use marbhttp_header_secure::ExtensiblePriority;
         let mut p = ExtensiblePriority { urgency: 1, incremental: true };
-        // Out-of-range urgency and wrong-type incremental must be ignored per RFC 9218 §4.
-        assert!(p.merge(b"u=99").is_some());
-        assert_eq!(p, ExtensiblePriority { urgency: 1, incremental: true });
-        assert!(p.merge(b"u=-1").is_some());
-        assert_eq!(p, ExtensiblePriority { urgency: 1, incremental: true });
-        assert!(p.merge(b"i=123").is_some());
-        assert_eq!(p, ExtensiblePriority { urgency: 1, incremental: true });
-        assert!(p.merge(b"u=\"bad\", i=42").is_some());
-        assert_eq!(p, ExtensiblePriority { urgency: 1, incremental: true });
-
-        // Mixed valid + invalid members: valid member applies, invalid member is ignored.
-        assert!(p.merge(b"u=5, i=123").is_some());
-        assert_eq!(p, ExtensiblePriority { urgency: 5, incremental: true });
-        assert!(p.merge(b"u=99, i=?0").is_some());
-        assert_eq!(p, ExtensiblePriority { urgency: 5, incremental: false });
-
-        // Malformed SFV still returns None and leaves p unchanged.
-        assert!(p.merge(b"u==1").is_none());
-        assert_eq!(p, ExtensiblePriority { urgency: 5, incremental: false });
+        for &(raw, ok, urgency, incremental) in &[
+            (b"u=99".as_slice(), true, 1, true),
+            (b"u=-1", true, 1, true),
+            (b"i=123", true, 1, true),
+            (b"u=\"bad\", i=42", true, 1, true),
+            (b"u=5, i=123", true, 5, true),
+            (b"u=99, i=?0", true, 5, false),
+            (b"u==1", false, 5, false),
+        ] {
+            assert_eq!(p.merge(raw).is_some(), ok);
+            assert_eq!(p, ExtensiblePriority { urgency, incremental });
+        }
     }
 
     #[test]
@@ -3573,42 +3504,27 @@ mod validate_and_auth_perf {
             ExtensiblePriority, SliceSink, TypedHeader,
         };
 
-        // 1. ExtensiblePriority::merge staged RFC 9651 duplicate parameter semantics:
-        // duplicate `u=99` (out-of-range) / `u=bad_token` (wrong type) supersedes earlier `u=1`
-        // without corrupting prior `p.urgency`; syntax error leaves `p` untouched.
         let mut p = ExtensiblePriority::new(2, true);
-        assert_eq!(p.merge(b"u=1, u=99"), Some(()));
-        assert_eq!(p, ExtensiblePriority::new(2, true));
-        assert_eq!(p.merge(b"u=0, i=?0, u=5"), Some(()));
-        assert_eq!(p, ExtensiblePriority::new(5, false));
-        assert_eq!(p.merge(b"u=1, u=wrong_type"), Some(()));
-        assert_eq!(p, ExtensiblePriority::new(5, false));
-        assert_eq!(p.merge(b"u=1, =bad"), None);
-        assert_eq!(p, ExtensiblePriority::new(5, false));
+        for &(raw, ok, exp) in &[
+            (b"u=1, u=99".as_slice(), Some(()), ExtensiblePriority::new(2, true)),
+            (b"u=0, i=?0, u=5", Some(()), ExtensiblePriority::new(5, false)),
+            (b"u=1, u=wrong_type", Some(()), ExtensiblePriority::new(5, false)),
+            (b"u=1, =bad", None, ExtensiblePriority::new(5, false)),
+        ] {
+            assert_eq!((p.merge(raw), p), (ok, exp));
+        }
 
         // 2. auth::unescape_quoted & forwarded::unescape_quoted direct tests
         let mut ubuf = [0u8; 32];
-        {
+        for &(inp, exp) in &[(b"plain".as_slice(), b"plain".as_slice()), (b"a\\\"b\\\\c", b"a\"b\\c")] {
             let mut s = SliceSink::new(&mut ubuf);
-            assert_eq!(auth_unescape(b"plain", &mut s), Ok(5));
-            assert_eq!(s.as_slice(), b"plain");
-        }
-        {
-            let mut s = SliceSink::new(&mut ubuf);
-            assert_eq!(auth_unescape(b"a\\\"b\\\\c", &mut s), Ok(5));
-            assert_eq!(s.as_slice(), b"a\"b\\c");
+            assert_eq!((auth_unescape(inp, &mut s), s.as_slice()), (Ok(exp.len()), exp));
         }
         assert_eq!(auth_unescape(b"dangling\\", &mut SliceSink::new(&mut ubuf)), Err(marbhttp_header_secure::auth::AuthError::InvalidParam));
         assert_eq!(auth_unescape(b"toolong", &mut SliceSink::new(&mut ubuf[..3])), Err(marbhttp_header_secure::auth::AuthError::BufferTooSmall));
-        {
+        for &(inp, exp) in &[(b"plain".as_slice(), b"plain".as_slice()), (b"x\\\"y\\\\z", b"x\"y\\z")] {
             let mut s = SliceSink::new(&mut ubuf);
-            assert_eq!(fwd_unescape(b"plain", &mut s), Ok(5));
-            assert_eq!(s.as_slice(), b"plain");
-        }
-        {
-            let mut s = SliceSink::new(&mut ubuf);
-            assert_eq!(fwd_unescape(b"x\\\"y\\\\z", &mut s), Ok(5));
-            assert_eq!(s.as_slice(), b"x\"y\\z");
+            assert_eq!((fwd_unescape(inp, &mut s), s.as_slice()), (Ok(exp.len()), exp));
         }
         assert_eq!(fwd_unescape(b"dangling\\", &mut SliceSink::new(&mut ubuf)), Err(marbhttp_header_secure::forwarded::ForwardedError::InvalidSyntax));
         assert_eq!(fwd_unescape(b"toolong", &mut SliceSink::new(&mut ubuf[..3])), Err(marbhttp_header_secure::forwarded::ForwardedError::Overflow));
@@ -3620,24 +3536,24 @@ mod validate_and_auth_perf {
             assert!(fb.is_empty());
             fb.push(b"host", b"example.com");
             fb.push_with_flags(b"authorization", b"Bearer tok", true, false, true);
-            assert_eq!(fb.len(), 2);
-            assert_eq!(fb.get(0), Some((b"host".as_slice(), b"example.com".as_slice())));
-            assert_eq!(fb.get(1), Some((b"authorization".as_slice(), b"Bearer tok".as_slice())));
-            assert_eq!(fb.get(2), None);
-            assert!(!fb.is_never_indexed(0));
-            assert!(fb.is_never_indexed(1));
+            assert_eq!(
+                (fb.len(), fb.get(0), fb.get(1), fb.get(2), fb.is_never_indexed(0), fb.is_never_indexed(1)),
+                (2, Some((b"host".as_slice(), b"example.com".as_slice())), Some((b"authorization".as_slice(), b"Bearer tok".as_slice())), None, false, true)
+            );
             fb.clear();
             assert!(fb.is_empty());
         }
 
         // 4. binary_http framing accessors
-        assert_eq!(response_framing(204, Some(10), RequestMethod::Other), Framing::NoBody);
-        assert_eq!(response_framing(200, Some(10), RequestMethod::Head), Framing::NoBody);
-        assert_eq!(response_framing(200, Some(10), RequestMethod::Connect), Framing::NoBody);
-        assert_eq!(response_framing(200, Some(10), RequestMethod::Other), Framing::ContentLength(10));
-        assert_eq!(expected_response_body_len(200, Some(10), RequestMethod::Other), Some(10));
-        assert_eq!(expected_response_body_len(304, Some(10), RequestMethod::Other), Some(0));
-        assert_eq!(expected_response_body_len(200, Some(10), RequestMethod::Head), Some(0));
+        for &(code, meth, fr, exp_len) in &[
+            (204, RequestMethod::Other, Framing::NoBody, Some(0)),
+            (200, RequestMethod::Head, Framing::NoBody, Some(0)),
+            (200, RequestMethod::Connect, Framing::NoBody, None),
+            (200, RequestMethod::Other, Framing::ContentLength(10), Some(10)),
+            (304, RequestMethod::Other, Framing::NoBody, Some(0)),
+        ] {
+            assert_eq!((response_framing(code, Some(10), meth), expected_response_body_len(code, Some(10), meth)), (fr, exp_len));
+        }
 
         // 5. Moved ContentRange & TypedHeader in marbhttp-header-secure (no_std)
         let cr = parse_content_range(b"bytes 0-99/200").unwrap();

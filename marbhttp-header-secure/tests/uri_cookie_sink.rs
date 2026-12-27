@@ -1222,51 +1222,39 @@ mod uri_rfc_guards {
             ByteSink,
         };
 
-        // UriBuilder: all 4 RFC 9110 request-target forms.
+        // UriBuilder: all 4 RFC 9110 request-target forms, IPv6 auto-bracketing, and from_parsed override.
         let mut buf = [0u8; 256];
         let mut sink = SliceSink::new(&mut buf);
-        UriBuilder::new().path(b"/api/v2/items").query(b"page=2&limit=50").write_into(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"/api/v2/items?page=2&limit=50");
-
-        sink.clear();
-        UriBuilder::new().scheme(b"https").host(b"api.example.com").port(8443).path(b"/v1").query(b"a=1").write_into(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"https://api.example.com:8443/v1?a=1");
-
-        // IPv6 auto-bracketing and pre-bracketed passthrough.
-        sink.clear();
-        UriBuilder::new().scheme(b"http").host(b"::1").port(8080).path(b"/health").write_into(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"http://[::1]:8080/health");
-        sink.clear();
-        UriBuilder::new().scheme(b"http").host(b"[2001:db8::1]").path(b"/").write_into(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"http://[2001:db8::1]/");
-
-        // Authority form and Asterisk form.
-        sink.clear();
-        UriBuilder::new().host(b"proxy.example.com").port(443).write_into(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"proxy.example.com:443");
-        sink.clear();
-        UriBuilder::new().host(b"::1").port(443).write_into(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"[::1]:443");
-        sink.clear();
-        UriBuilder::asterisk().write_into(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"*");
-
-        // from_parsed round-trip and component override.
         let raw_abs = b"https://origin.example:443/old/path?k=1";
         let parsed_abs = parse_target_bytes(raw_abs).unwrap();
-        sink.clear();
-        UriBuilder::from_parsed(parsed_abs, raw_abs).path(b"/new/path").clear_port().write_into(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"https://origin.example/new/path?k=1");
+        for (builder, expected) in [
+            (UriBuilder::new().path(b"/api/v2/items").query(b"page=2&limit=50"), b"/api/v2/items?page=2&limit=50".as_slice()),
+            (UriBuilder::new().scheme(b"https").host(b"api.example.com").port(8443).path(b"/v1").query(b"a=1"), b"https://api.example.com:8443/v1?a=1"),
+            (UriBuilder::new().scheme(b"http").host(b"::1").port(8080).path(b"/health"), b"http://[::1]:8080/health"),
+            (UriBuilder::new().scheme(b"http").host(b"[2001:db8::1]").path(b"/"), b"http://[2001:db8::1]/"),
+            (UriBuilder::new().host(b"proxy.example.com").port(443), b"proxy.example.com:443"),
+            (UriBuilder::new().host(b"::1").port(443), b"[::1]:443"),
+            (UriBuilder::asterisk(), b"*"),
+            (UriBuilder::from_parsed(parsed_abs, raw_abs).path(b"/new/path").clear_port(), b"https://origin.example/new/path?k=1"),
+        ] {
+            sink.clear();
+            builder.write_into(&mut sink).unwrap();
+            assert_eq!(sink.as_slice(), expected);
+        }
 
         // Validation errors + transactional rollback.
         sink.clear();
         sink.push_slice(b"KEEP").unwrap();
-        assert_eq!(UriBuilder::new().scheme(b"1bad").host(b"example.com").write_into(&mut sink), Err(UriBuildError::InvalidScheme));
-        assert_eq!(UriBuilder::new().scheme(b"https").host(b"bad host").write_into(&mut sink), Err(UriBuildError::InvalidHost));
-        assert_eq!(UriBuilder::new().path(b"no-leading-slash").write_into(&mut sink), Err(UriBuildError::InvalidPath));
-        assert_eq!(UriBuilder::new().path(b"/bad#frag").write_into(&mut sink), Err(UriBuildError::InvalidControlByte));
-        assert_eq!(UriBuilder::new().path(b"/ok").query(b"a=1#frag").write_into(&mut sink), Err(UriBuildError::InvalidControlByte));
-        assert_eq!(UriBuilder::new().path(b"/ok").query(b"a=1\r\n").write_into(&mut sink), Err(UriBuildError::InvalidControlByte));
+        for (builder, err) in [
+            (UriBuilder::new().scheme(b"1bad").host(b"example.com"), UriBuildError::InvalidScheme),
+            (UriBuilder::new().scheme(b"https").host(b"bad host"), UriBuildError::InvalidHost),
+            (UriBuilder::new().path(b"no-leading-slash"), UriBuildError::InvalidPath),
+            (UriBuilder::new().path(b"/bad#frag"), UriBuildError::InvalidControlByte),
+            (UriBuilder::new().path(b"/ok").query(b"a=1#frag"), UriBuildError::InvalidControlByte),
+            (UriBuilder::new().path(b"/ok").query(b"a=1\r\n"), UriBuildError::InvalidControlByte),
+        ] {
+            assert_eq!(builder.write_into(&mut sink), Err(err));
+        }
         assert_eq!(sink.as_slice(), b"KEEP");
 
         let mut tiny = [0u8; 4];

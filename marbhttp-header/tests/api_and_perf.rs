@@ -1243,11 +1243,15 @@ mod perf_cliffs {
             assert_eq!(s.as_slice(), b"/reexport");
         }
         // From<UriNormalizeError> for PathNormError
-        assert_eq!(PathNormError::from(UriNormalizeError::InvalidPercentEncoding), PathNormError::InvalidPercentEncoding);
-        assert_eq!(PathNormError::from(UriNormalizeError::EmbeddedNul), PathNormError::EmbeddedNul);
-        assert_eq!(PathNormError::from(UriNormalizeError::BufferTooSmall), PathNormError::BufferTooSmall);
-        assert_eq!(PathNormError::from(UriNormalizeError::PathTraversal), PathNormError::PathTraversal);
-        assert_eq!(PathNormError::from(UriNormalizeError::PathTooDeep), PathNormError::PathTooDeep);
+        for (src, dst) in [
+            (UriNormalizeError::InvalidPercentEncoding, PathNormError::InvalidPercentEncoding),
+            (UriNormalizeError::EmbeddedNul, PathNormError::EmbeddedNul),
+            (UriNormalizeError::BufferTooSmall, PathNormError::BufferTooSmall),
+            (UriNormalizeError::PathTraversal, PathNormError::PathTraversal),
+            (UriNormalizeError::PathTooDeep, PathNormError::PathTooDeep),
+        ] {
+            assert_eq!(PathNormError::from(src), dst);
+        }
         // Delegation parity with marbhttp-header-secure
         for name in [
             b"connection".as_slice(),
@@ -1302,29 +1306,20 @@ mod wave_46a_header_tests {
         assert_eq!(many_lang.negotiate(&[b"fr", b"en-US", b"de"]), Some(b"en-US".as_slice()));
 
         // Direct encoding / Display parity for MediaType, EntityTag, CacheControl, ContentEncoding
-        let mut buf = [0u8; 128];
-        let mut sink = SliceSink::new(&mut buf);
-        MediaType::APPLICATION_JSON.encode(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"application/json");
-        assert_eq!(MediaType::APPLICATION_JSON.to_string(), "application/json");
-
-        let etag = EntityTag::parse(br#"W/"v42-etag""#).unwrap();
-        let mut esink = SliceSink::new(&mut buf);
-        etag.encode(&mut esink).unwrap();
-        assert_eq!(esink.as_slice(), br#"W/"v42-etag""#);
-        assert_eq!(etag.to_string(), r#"W/"v42-etag""#);
-
-        let cc = CacheControl::parse(b"public, max-age=300, stale-while-revalidate=60").unwrap();
-        let mut csink = SliceSink::new(&mut buf);
-        cc.encode(&mut csink).unwrap();
-        assert_eq!(csink.as_slice(), b"public, max-age=300, stale-while-revalidate=60");
-        assert_eq!(cc.to_string(), "public, max-age=300, stale-while-revalidate=60");
-
-        let ce = ContentEncoding::parse(b"gzip, br").unwrap();
-        let mut cesink = SliceSink::new(&mut buf);
-        ce.encode(&mut cesink).unwrap();
-        assert_eq!(cesink.as_slice(), b"gzip, br");
-        assert_eq!(ce.to_string(), "gzip, br");
+        let check_fmt = |encode: fn(&mut SliceSink<'_>) -> usize, disp: String, expected: &str| {
+            let mut buf = [0u8; 128];
+            let n = encode(&mut SliceSink::new(&mut buf));
+            assert_eq!(&buf[..n], expected.as_bytes());
+            assert_eq!(disp, expected);
+        };
+        check_fmt(|s| MediaType::APPLICATION_JSON.encode(s).unwrap(), MediaType::APPLICATION_JSON.to_string(), "application/json");
+        check_fmt(|s| EntityTag::parse(br#"W/"v42-etag""#).unwrap().encode(s).unwrap(), EntityTag::parse(br#"W/"v42-etag""#).unwrap().to_string(), r#"W/"v42-etag""#);
+        check_fmt(
+            |s| CacheControl::parse(b"public, max-age=300, stale-while-revalidate=60").unwrap().encode(s).unwrap(),
+            CacheControl::parse(b"public, max-age=300, stale-while-revalidate=60").unwrap().to_string(),
+            "public, max-age=300, stale-while-revalidate=60",
+        );
+        check_fmt(|s| ContentEncoding::parse(b"gzip, br").unwrap().encode(s).unwrap(), ContentEncoding::parse(b"gzip, br").unwrap().to_string(), "gzip, br");
     }
 
     #[test]
