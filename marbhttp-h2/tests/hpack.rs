@@ -1080,3 +1080,29 @@ fn hpack_tx_pending_log_spill_index_exact_name_eviction_and_rollback() {
         }
     }
 }
+
+#[test]
+fn hpack_dynamic_table_hashes_middle_bytes_and_respects_seed() {
+    // Names and values share identical 16-byte prefixes and 16-byte suffixes and differ ONLY in the middle.
+    // Seeded full-slice hashing must differentiate them cleanly across both encoder and decoder caches.
+    let mut enc = HpackEncoder::with_seed(8192, 0x1111_2222_3333_4444);
+    let mut dec = HpackDecoder::with_seed(8192, 0x9999_AAAA_BBBB_CCCC);
+    let mut sc = HeaderBlockScratch::new();
+
+    let mut pairs = Vec::new();
+    for i in 0..32u8 {
+        let name = format!("x-prefix-0123456-mid-{i:02}-suffix-abcdef0123456789");
+        let val = format!("v-prefix-0123456-mid-{i:02}-suffix-abcdef0123456789");
+        pairs.push((name, val));
+    }
+
+    // Encode each distinct header twice (first inserts into dynamic table / warms caches, second hits indexed / DecCache).
+    for pass in 0..2 {
+        for (name, val) in &pairs {
+            let mut blk = Vec::new();
+            enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mid.example"), (b":path", b"/"), (name.as_bytes(), val.as_bytes())], &mut blk);
+            dec.decode_into(&blk, &mut sc, 16_384).unwrap();
+            assert_eq!(sc.get(4), Some((name.as_bytes(), val.as_bytes())), "mismatch on pass {pass} for {name}");
+        }
+    }
+}

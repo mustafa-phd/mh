@@ -1074,7 +1074,7 @@ impl H2Connection {
     #[inline(never)]
     fn finish_h2c_upgrade_prechecked(&mut self, raw: &[u8], pre: H2cPreLine<'_>) -> Result<(H2RequestHead, usize), H2Error> {
         let eff_enc_hts = self.config.encoder_header_table_size.unwrap_or(self.config.header_table_size);
-        let parsed = parse_h2c_upgrade_into_scratch(raw, &self.config, &mut self.scratch, pre)?;
+        let parsed = parse_h2c_upgrade_into_scratch(raw, &self.config, self.hpack.hash_seed(), &mut self.scratch, pre)?;
         let st = decode_h2c_settings_state(parsed.settings_raw, self.active_max_frame_size, eff_enc_hts, |id, val| self.cold_mut().record_remote_ext_setting(id, val))?;
         self.last_remote_stream_id = 1;
         let iws = st.iws;

@@ -20,8 +20,8 @@ pub use marbhttp_header_secure::binary_http::IndexingMode;
 use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
-    _swar::splitmix64_mix,
-    binary_http::{eq_bytes_swar, fast_hash_slice, read_u32_ne, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE},
+    _swar::{hash_bytes_wy, splitmix64_mix},
+    binary_http::{eq_bytes_swar, next_intmap_seed, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE},
     prefixed_int::{self, PrefixedIntError},
     ByteSink, Header as SpanHeader, SinkOverflow, Span,
 };
@@ -120,15 +120,15 @@ pub(super) const RK_PATH: u8 = 4;
 pub(super) const RK_CL: u8 = 5;
 pub(super) const RK_OTHER: u8 = 6;
 
+#[cold]
+#[inline(never)]
+pub(super) fn next_seed64() -> u64 {
+    next_intmap_seed() | 1
+}
+
 #[inline(always)]
 pub(super) fn seeded_hash_slice(seed: u64, s: &[u8]) -> u64 {
-    let mut h = fast_hash_slice(s) ^ seed;
-    if s.len() > 8 {
-        h ^= read_u32_ne(&s[s.len() >> 1..]) as u64;
-    } else if s.len() >= 3 {
-        h ^= (s[s.len() >> 1] as u64) << 24;
-    }
-    splitmix64_mix(h)
+    hash_bytes_wy::<false>(s, seed)
 }
 
 #[inline(always)]
@@ -138,13 +138,7 @@ pub(super) fn static_name_hash(seed: u64, static_idx: usize) -> u64 {
 
 #[inline(always)]
 pub(super) fn mix_val_hash(hn: u64, v: &[u8]) -> u64 {
-    let mut h = hn ^ fast_hash_slice(v).rotate_left(17) ^ ((v.len() as u64) << 40);
-    if v.len() > 8 {
-        h ^= (read_u32_ne(&v[v.len() >> 1..]) as u64) << 16;
-    } else if v.len() >= 3 {
-        h ^= (v[v.len() >> 1] as u64) << 16;
-    }
-    splitmix64_mix(h)
+    hash_bytes_wy::<false>(v, hn)
 }
 
 #[inline(always)]

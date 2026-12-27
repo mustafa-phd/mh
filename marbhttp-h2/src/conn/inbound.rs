@@ -210,22 +210,53 @@ impl H2Connection {
         Ok(w)
     }
 
+    #[inline]
+    fn push_promise_will_cancel(&self, stream_id: u32, promised_stream_id: u32) -> bool {
+        !self.config.enable_push || !self.streams.get(stream_id).is_some_and(|e| matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal)) || self.is_goaway_refused(promised_stream_id)
+    }
+
+    #[inline]
+    fn push_promise_needs_cancel_space(&self, raw: RawHeader, payload: &[u8]) -> bool {
+        if self.config.role != H2Role::Client || self.has_flag(F_LOC_PUSH_DISABLED) || (raw.flags & FrameFlags::END_HEADERS) == 0 {
+            return false;
+        }
+        if !self.config.enable_push || !self.streams.get(raw.sid).is_some_and(|e| matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal)) {
+            return true;
+        }
+        let off = usize::from((raw.flags & FrameFlags::PADDED) != 0);
+        let Some(pid_bytes) = payload.get(off..off + 4) else { return false };
+        let pid = u32::from_be_bytes([pid_bytes[0], pid_bytes[1], pid_bytes[2], pid_bytes[3]]) & crate::frame::STREAM_ID_MASK;
+        self.is_goaway_refused(pid)
+    }
+
     #[cold]
     #[inline(never)]
     fn precheck_reply_capacity_raw(&self, raw: RawHeader, rest: &[u8], out: &mut (impl ByteSink + ?Sized)) -> bool {
-        if out.is_unbounded() || self.has_continuation() || (self.config.require_preface && self.config.role == H2Role::Server && !self.has_flag(F_PREFACE_RECV)) {
+        if out.is_unbounded() || (self.config.require_preface && self.config.role == H2Role::Server && !self.has_flag(F_PREFACE_RECV)) {
             return true;
         }
         let length = raw.length();
         if (length as usize) > rest.len() {
             return true;
         }
+        if let Some(cont) = self.cold.as_deref().and_then(|c| c.continuation.as_deref()) {
+            if raw.ty() == 9
+                && raw.sid == cont.stream_id
+                && (raw.flags & FrameFlags::END_HEADERS) != 0
+                && let HeaderBlockKind::PushPromise { promised_stream_id } = cont.kind
+                && self.push_promise_will_cancel(cont.stream_id, promised_stream_id)
+            {
+                return sink_has_capacity(out, 13);
+            }
+            return true;
+        }
+        let payload = &rest[..length as usize];
         let need = match raw.ty() {
             0 if length > 0 && raw.sid != 0 && self.streams.get(raw.sid).is_none() && (self.is_goaway_refused(raw.sid) || self.is_locally_reset(raw.sid)) => 13,
             4 if (raw.flags & FrameFlags::ACK) == 0 => 9,
             6 if (raw.flags & FrameFlags::ACK) == 0 => 17,
-            6 if length == 8 && self.timers().and_then(|t| t.graceful_shutdown_ping).is_some_and(|p| rest[..8] == p) => 17,
-            5 if !self.config.enable_push => 13,
+            6 if length == 8 && self.timers().and_then(|t| t.graceful_shutdown_ping).is_some_and(|p| payload == p) => 17,
+            5 if self.push_promise_needs_cancel_space(raw, payload) => 13,
             _ => return true,
         };
         sink_has_capacity(out, need)
@@ -410,14 +441,16 @@ impl H2Connection {
             Frame::PriorityUpdate { push, prioritized_element_id, priority_field_value } => {
                 ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
                 self.record_control_frame()?;
-                if !push
-                    && let Some(prio) = StreamPriority::try_parse(priority_field_value)
-                    && !self.set_stream_priority(prioritized_element_id, prio)
-                    && !self.is_known_closed(prioritized_element_id)
-                {
-                    let m = &mut self.cold_mut().pending_priorities;
-                    if m.get(prioritized_element_id as u64).is_some() || m.len() < MAX_PENDING_PRIORITIES {
-                        m.insert(prioritized_element_id as u64, prio);
+                if let Some(prio) = StreamPriority::try_parse(priority_field_value) {
+                    if push {
+                        if self.is_pushed_stream(prioritized_element_id) {
+                            self.set_stream_priority(prioritized_element_id, prio);
+                        }
+                    } else if !self.set_stream_priority(prioritized_element_id, prio) && !self.is_known_closed(prioritized_element_id) {
+                        let m = &mut self.cold_mut().pending_priorities;
+                        if m.get(prioritized_element_id as u64).is_some() || m.len() < MAX_PENDING_PRIORITIES {
+                            m.insert(prioritized_element_id as u64, prio);
+                        }
                     }
                 }
                 Ok(H2Event::PriorityUpdate { push, prioritized_element_id, priority_field_value })
@@ -672,8 +705,7 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     fn finalize_push_promise<'a>(&mut self, stream_id: u32, promised_stream_id: u32) -> Result<H2Event<'a>, H2Error> {
-        let assoc_active = self.streams.get(stream_id).is_some_and(|e| matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal));
-        if !self.config.enable_push || !assoc_active || self.is_goaway_refused(promised_stream_id) {
+        if self.push_promise_will_cancel(stream_id, promised_stream_id) {
             self.record_control_frame()?;
             self.record_local_reset(promised_stream_id);
             return Ok(H2Event::PushPromiseCancelled { stream_id, promised_stream_id });

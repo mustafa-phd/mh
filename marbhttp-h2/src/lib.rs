@@ -172,9 +172,58 @@ pub mod validate {
         }
         inner::validate_req_cold(sc, cfg)
     }
+    #[cold]
+    #[inline(never)]
+    fn check_trailers_allowlist_hashed(sc: &crate::hpack::HeaderBlockScratch, allowed_names: &[&[u8]]) -> Result<(), crate::error::H2Error> {
+        let seed = marbhttp_header_secure::binary_http::next_intmap_seed();
+        let cap = (allowed_names.len().saturating_mul(2)).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut slots = alloc::vec![(0usize, 0u32); cap];
+        for (idx, &a) in allowed_names.iter().enumerate() {
+            let h = marbhttp_header_secure::_swar::hash_bytes_wy::<true>(a, seed);
+            let fp = ((h >> 32) as u32) | 1;
+            let mut i = (h as usize) & mask;
+            loop {
+                if slots[i].0 == 0 {
+                    slots[i] = (idx + 1, fp);
+                    break;
+                }
+                if slots[i].1 == fp && allowed_names[slots[i].0 - 1].eq_ignore_ascii_case(a) {
+                    break;
+                }
+                i = (i + 1) & mask;
+            }
+        }
+        for (name, _) in sc.iter() {
+            let h = marbhttp_header_secure::_swar::hash_bytes_wy::<true>(name, seed);
+            let fp = ((h >> 32) as u32) | 1;
+            let mut i = (h as usize) & mask;
+            let mut found = false;
+            loop {
+                let (tag, sfp) = slots[i];
+                if tag == 0 {
+                    break;
+                }
+                if sfp == fp && allowed_names[tag - 1].eq_ignore_ascii_case(name) {
+                    found = true;
+                    break;
+                }
+                i = (i + 1) & mask;
+            }
+            ensure!(found, crate::error::H2Error::ForbiddenHeader);
+        }
+        Ok(())
+    }
     #[doc = "Validates a decoded HTTP/2 trailing header block and enforces an explicit RFC 9110 §6.5.1 `Trailer` field-name allowlist."]
     pub fn validate_h2_trailers_allowlist(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig, allowed_names: &[&[u8]]) -> Result<(), crate::error::H2Error> {
         validate_h2_trailers(sc, cfg)?;
+        if sc.is_empty() {
+            return Ok(());
+        }
+        ensure!(!allowed_names.is_empty(), crate::error::H2Error::ForbiddenHeader);
+        if allowed_names.len() > 8 && sc.len() > 2 {
+            return check_trailers_allowlist_hashed(sc, allowed_names);
+        }
         for (name, _) in sc.iter() {
             ensure!(allowed_names.iter().any(|a| a.eq_ignore_ascii_case(name)), crate::error::H2Error::ForbiddenHeader);
         }

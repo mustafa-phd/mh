@@ -1,10 +1,10 @@
 //! Integration tests for opt-in RFC 9113 §8.4 HTTP/2 Server Push (`ENABLE_PUSH`, `send_push_promise`, and `H2Event::PushPromise`).
 
-use marbhttp_h2::{encode_frame, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, HpackEncoder, IndexingMode, Setting, SettingId, SliceSink, StreamState};
+use marbhttp_h2::{encode_frame, parse_frame, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, HpackEncoder, IndexingMode, Setting, SettingId, SliceSink, StreamPriority, StreamState};
 
-fn handshake_push_enabled() -> (H2Connection, H2Connection) {
-    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(true).with_enable_push(true));
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(true).with_enable_push(true));
+fn handshake_push_enabled_with(cli_cfg: H2Config, srv_cfg: H2Config) -> (H2Connection, H2Connection) {
+    let mut cli = H2Connection::new_client(cli_cfg.with_require_preface(true).with_enable_push(true));
+    let mut srv = H2Connection::new(srv_cfg.with_require_preface(true).with_enable_push(true));
 
     let (mut c2s, mut s2c) = (Vec::new(), Vec::new());
     cli.write_client_preface(&mut c2s).unwrap();
@@ -33,6 +33,20 @@ fn handshake_push_enabled() -> (H2Connection, H2Connection) {
     assert_eq!(ev, H2Event::Settings { ack: true });
 
     (cli, srv)
+}
+
+fn handshake_push_enabled() -> (H2Connection, H2Connection) {
+    handshake_push_enabled_with(H2Config::new(), H2Config::new())
+}
+
+fn open_get_request(cli: &mut H2Connection, srv: &mut H2Connection, authority: &[u8], path: &[u8]) -> u32 {
+    let mut wire = Vec::new();
+    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", authority), (b":path", path)], true, &mut wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id, .. }, consumed) = srv.feed_frame(&wire).unwrap() else {
+        panic!("expected RequestHeaders");
+    };
+    assert_eq!((stream_id, consumed), (sid, wire.len()));
+    sid
 }
 
 #[test]
@@ -64,12 +78,7 @@ fn server_push_full_e2e_get_head_info_data_trailers() {
     let (mut cli, mut srv) = handshake_push_enabled();
 
     // Client sends GET /
-    let mut c2s = Vec::new();
-    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cdn.example"), (b":path", b"/")], true, &mut c2s).unwrap();
-    let (H2Event::RequestHeaders { stream_id, .. }, _) = srv.feed_frame(&c2s).unwrap() else {
-        panic!("expected RequestHeaders");
-    };
-    assert_eq!(stream_id, sid);
+    let sid = open_get_request(&mut cli, &mut srv, b"cdn.example", b"/");
 
     // Server pushes GET /app.css (promised stream 2) and HEAD /meta (promised stream 4).
     let mut s2c = Vec::new();
@@ -174,9 +183,8 @@ fn server_push_full_e2e_get_head_info_data_trailers() {
 fn server_push_continuation_splitting_and_client_cancel() {
     let (mut cli, mut srv) = handshake_push_enabled();
 
+    let sid = open_get_request(&mut cli, &mut srv, b"big.example", b"/");
     let mut c2s = Vec::new();
-    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"big.example"), (b":path", b"/")], true, &mut c2s).unwrap();
-    srv.feed_frame(&c2s).unwrap();
 
     // Build a large PUSH_PROMISE (> 16 KiB) to force PUSH_PROMISE + CONTINUATION splitting.
     let mut big_hdrs: Vec<(String, String)> = vec![(":method".into(), "GET".into()), (":scheme".into(), "https".into()), (":authority".into(), "big.example".into()), (":path".into(), "/large.js".into())];
@@ -224,9 +232,8 @@ fn server_push_continuation_splitting_and_client_cancel() {
 fn server_push_validation_errors_and_dynamic_disable() {
     let (mut cli, mut srv) = handshake_push_enabled();
 
+    let sid = open_get_request(&mut cli, &mut srv, b"val.example", b"/");
     let mut c2s = Vec::new();
-    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"val.example"), (b":path", b"/")], true, &mut c2s).unwrap();
-    srv.feed_frame(&c2s).unwrap();
 
     // 1. Outbound validation: client role rejected, non-GET/HEAD rejected, content-length rejected, idle/pushed assoc stream rejected.
     let mut wire = Vec::new();
@@ -278,26 +285,11 @@ fn server_push_validation_errors_and_dynamic_disable() {
 fn server_push_directional_and_reserved_stream_concurrency() {
     // Client advertises max_concurrent_streams = 1 (applies only to server-initiated streams).
     // Server advertises max_concurrent_streams = 1 (applies only to client-initiated streams).
-    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(true).with_enable_push(true).with_max_concurrent_streams(1));
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(true).with_enable_push(true).with_max_concurrent_streams(1));
-
-    let (mut c2s, mut s2c) = (Vec::new(), Vec::new());
-    cli.write_client_preface(&mut c2s).unwrap();
-    cli.send_local_settings(&mut c2s).unwrap();
-    srv.send_local_settings(&mut s2c).unwrap();
-
-    let pos = srv.feed_preface(&c2s).unwrap();
-    let mut srv_ack = Vec::new();
-    srv.feed_frame_into(&c2s[pos..], &mut srv_ack).unwrap();
-    let mut cli_ack = Vec::new();
-    cli.feed_frame_into(&s2c, &mut cli_ack).unwrap();
-    cli.feed_frame(&srv_ack).unwrap();
-    srv.feed_frame(&cli_ack).unwrap();
+    let (mut cli, mut srv) = handshake_push_enabled_with(H2Config::new().with_max_concurrent_streams(1), H2Config::new().with_max_concurrent_streams(1));
 
     // Client opens 1 request stream (stream 1). Now client has 1 local-open stream, server has 1 remote-open stream.
-    c2s.clear();
-    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"conc.example"), (b":path", b"/")], true, &mut c2s).unwrap();
-    srv.feed_frame(&c2s).unwrap();
+    let sid = open_get_request(&mut cli, &mut srv, b"conc.example", b"/");
+    let mut s2c = Vec::new();
 
     // Server sends THREE PUSH_PROMISEs (streams 2, 4, and 6). Reserved streams do NOT count against MAX_CONCURRENT_STREAMS.
     s2c.clear();
@@ -361,9 +353,7 @@ fn server_push_directional_and_reserved_stream_concurrency() {
 fn server_push_reserved_state_frame_restrictions() {
     let (mut cli, mut srv) = handshake_push_enabled();
 
-    let mut c2s = Vec::new();
-    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"res.example"), (b":path", b"/")], true, &mut c2s).unwrap();
-    srv.feed_frame(&c2s).unwrap();
+    let sid = open_get_request(&mut cli, &mut srv, b"res.example", b"/");
 
     let mut s2c = Vec::new();
     let pid = srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"res.example"), (b":path", b"/r.css")], &mut s2c).unwrap();
@@ -400,9 +390,7 @@ fn server_push_reserved_state_frame_restrictions() {
 fn server_push_goaway_monotonicity_on_refused_push_promise() {
     let (mut cli, mut srv) = handshake_push_enabled();
 
-    let mut c2s = Vec::new();
-    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"go.example"), (b":path", b"/")], true, &mut c2s).unwrap();
-    srv.feed_frame(&c2s).unwrap();
+    let sid = open_get_request(&mut cli, &mut srv, b"go.example", b"/");
 
     // Server sends PUSH_PROMISE(2); client accepts it (last_remote_stream_id == 2).
     let mut s2c = Vec::new();
@@ -436,9 +424,7 @@ fn server_push_goaway_monotonicity_on_refused_push_promise() {
 fn server_settings_enable_push_zero_does_not_disable_outbound_push() {
     let (mut cli, mut srv) = handshake_push_enabled();
 
-    let mut c2s = Vec::new();
-    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ep.example"), (b":path", b"/")], true, &mut c2s).unwrap();
-    srv.feed_frame(&c2s).unwrap();
+    let sid = open_get_request(&mut cli, &mut srv, b"ep.example", b"/");
 
     // RFC 9113 §6.5.2: Server sends SETTINGS(ENABLE_PUSH = 0) and receives client's ACK.
     let mut s2c = Vec::new();
@@ -456,4 +442,131 @@ fn server_settings_enable_push_zero_does_not_disable_outbound_push() {
     assert_eq!(pid, 2);
     let (ev, _) = cli.feed_frame(&s2c).unwrap();
     assert!(matches!(ev, H2Event::PushPromise { promised_stream_id: 2, .. }));
+}
+
+#[test]
+fn server_push_priority_update_reorders_active_pushed_streams() {
+    let (mut cli, mut srv) = handshake_push_enabled();
+    let sid = open_get_request(&mut cli, &mut srv, b"prio.example", b"/");
+
+    // Server promises pushed streams 2 (/slow.js) and 4 (/critical.css).
+    let mut s2c = Vec::new();
+    let p2 = srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/slow.js")], &mut s2c).unwrap();
+    let p4 = srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/critical.css")], &mut s2c).unwrap();
+    assert_eq!((p2, p4), (2, 4));
+
+    // Client sends push-targeted PRIORITY_UPDATE (frame type 0x11, push: true) for streams 4 (u=0, i) and 2 (u=6).
+    let mut c2s = Vec::new();
+    encode_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: p4, priority_field_value: b"u=0, i" }, &mut c2s).unwrap();
+    let (ev, _) = srv.feed_frame(&c2s).unwrap();
+    assert_eq!(ev, H2Event::PriorityUpdate { push: true, prioritized_element_id: p4, priority_field_value: b"u=0, i" });
+    assert_eq!(srv.stream_priority(p4), StreamPriority::new(0, true));
+
+    c2s.clear();
+    encode_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: p2, priority_field_value: b"u=6" }, &mut c2s).unwrap();
+    let (ev, _) = srv.feed_frame(&c2s).unwrap();
+    assert_eq!(ev, H2Event::PriorityUpdate { push: true, prioritized_element_id: p2, priority_field_value: b"u=6" });
+    assert_eq!(srv.stream_priority(p2), StreamPriority::new(6, false));
+
+    // Open both pushed streams and mark data-ready: stream 4 (u=0) must be scheduled ahead of stream 2 (u=6).
+    s2c.clear();
+    srv.send_response(p2, &[(b":status", b"200")], false, &mut s2c).unwrap();
+    srv.send_response(p4, &[(b":status", b"200")], false, &mut s2c).unwrap();
+    assert!(srv.set_stream_data_ready(p2, true));
+    assert!(srv.set_stream_data_ready(p4, true));
+    assert_eq!(srv.next_writable_stream(), Some(p4));
+
+    // Push-targeted PRIORITY_UPDATE also updates an already-open pushed stream (HalfClosedRemote).
+    c2s.clear();
+    encode_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: p2, priority_field_value: b"u=1, i" }, &mut c2s).unwrap();
+    srv.feed_frame(&c2s).unwrap();
+    assert_eq!(srv.stream_priority(p2), StreamPriority::new(1, true));
+
+    // Push-targeted PRIORITY_UPDATE for an inactive push ID or non-push client stream ID must not alter stream 1.
+    let orig_s1 = srv.stream_priority(sid);
+    c2s.clear();
+    encode_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: 98, priority_field_value: b"u=0" }, &mut c2s).unwrap();
+    let (ev, _) = srv.feed_frame(&c2s).unwrap();
+    assert_eq!(ev, H2Event::PriorityUpdate { push: true, prioritized_element_id: 98, priority_field_value: b"u=0" });
+
+    // Encoding a push-targeted PRIORITY_UPDATE for an odd client stream ID is rejected per RFC 9218 §7.1.
+    c2s.clear();
+    assert_eq!(encode_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: sid, priority_field_value: b"u=0" }, &mut c2s), Err(H2Error::InvalidStreamId));
+    assert_eq!(srv.stream_priority(sid), orig_s1);
+}
+
+#[test]
+fn server_push_reply_capacity_precheck_on_cancelled_push_promise() {
+    let (mut cli, mut srv) = handshake_push_enabled();
+    let sid1 = open_get_request(&mut cli, &mut srv, b"cap.example", b"/1");
+    let sid3 = open_get_request(&mut cli, &mut srv, b"cap.example", b"/3");
+
+    // 1. GOAWAY-refused PUSH_PROMISE with enable_push == true requires 13-byte reply space for RST_STREAM(CANCEL).
+    let mut s2c = Vec::new();
+    let p2 = srv.send_push_promise(sid1, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cap.example"), (b":path", b"/a")], &mut s2c).unwrap();
+    cli.feed_frame(&s2c).unwrap();
+    let mut goaway = Vec::new();
+    cli.send_goaway(p2, ErrorCode::NoError, b"", &mut goaway).unwrap();
+
+    // Server (unaware of GOAWAY) sends PUSH_PROMISE(4).
+    s2c.clear();
+    let p4 = srv.send_push_promise(sid1, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cap.example"), (b":path", b"/b")], &mut s2c).unwrap();
+    assert_eq!(p4, 4);
+
+    // 12-byte SliceSink must fail precheck cleanly with BufferTooSmall and zero state mutation.
+    let mut tiny12 = [0u8; 12];
+    let fe = cli.feed_frame_into(&s2c, &mut SliceSink::new(&mut tiny12)).unwrap_err();
+    assert_eq!((fe.error, fe.consumed, fe.written), (H2Error::BufferTooSmall, 0, 0));
+
+    // Exact 13-byte SliceSink succeeds and emits RST_STREAM(4, CANCEL).
+    let mut exact13 = [0u8; 13];
+    let out = cli.feed_frame_into(&s2c, &mut SliceSink::new(&mut exact13)).unwrap();
+    assert_eq!((out.event, out.consumed, out.written), (H2Event::PushPromiseCancelled { stream_id: sid1, promised_stream_id: p4 }, s2c.len(), 13));
+    let (reply_frame, _) = parse_frame(&exact13, 16_384).unwrap();
+    assert_eq!(reply_frame, Frame::RstStream { stream_id: p4, error_code: ErrorCode::Cancel });
+
+    // 2. Locally-reset associated stream with split PUSH_PROMISE + CONTINUATION also prechecks 13-byte space on final CONTINUATION.
+    let mut rst = Vec::new();
+    cli.send_rst_stream(sid3, ErrorCode::Cancel, &mut rst).unwrap();
+
+    let mut big_hdrs: Vec<(String, String)> = vec![(":method".into(), "GET".into()), (":scheme".into(), "https".into()), (":authority".into(), "cap.example".into()), (":path".into(), "/big-cancel".into())];
+    for i in 0..40 {
+        big_hdrs.push((format!("x-pad-{i:02}"), "v".repeat(500)));
+    }
+    let refs: Vec<(&[u8], &[u8])> = big_hdrs.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+    s2c.clear();
+    let p6 = srv.send_push_promise(sid3, &refs, &mut s2c).unwrap();
+    assert_eq!(p6, 6);
+
+    // First frame (PUSH_PROMISE without END_HEADERS) succeeds even with 0-byte reply sink.
+    let mut zero = [0u8; 0];
+    let out1 = cli.feed_frame_into(&s2c, &mut SliceSink::new(&mut zero)).unwrap();
+    assert_eq!((out1.event, out1.written), (H2Event::ContinuationPending { stream_id: sid3 }, 0));
+
+    // Remaining CONTINUATION frame(s): feed any intermediate ones, then test 12-byte vs 13-byte sink on the final CONTINUATION.
+    let mut pos = out1.consumed;
+    loop {
+        let is_final = {
+            let (f, _) = parse_frame(&s2c[pos..], 16_384).unwrap();
+            matches!(f, Frame::Continuation { end_headers: true, .. })
+        };
+        if is_final {
+            let mut small12 = [0u8; 12];
+            let fe = cli.feed_frame_into(&s2c[pos..], &mut SliceSink::new(&mut small12)).unwrap_err();
+            assert_eq!((fe.error, fe.consumed, fe.written), (H2Error::BufferTooSmall, 0, 0));
+
+            let mut exact_cont = [0u8; 13];
+            let out_f = cli.feed_frame_into(&s2c[pos..], &mut SliceSink::new(&mut exact_cont)).unwrap();
+            assert_eq!((out_f.event, out_f.written), (H2Event::PushPromiseCancelled { stream_id: sid3, promised_stream_id: p6 }, 13));
+            let (rf, _) = parse_frame(&exact_cont, 16_384).unwrap();
+            assert_eq!(rf, Frame::RstStream { stream_id: p6, error_code: ErrorCode::Cancel });
+            pos += out_f.consumed;
+            break;
+        }
+        let mut zero_mid = [0u8; 0];
+        let out_m = cli.feed_frame_into(&s2c[pos..], &mut SliceSink::new(&mut zero_mid)).unwrap();
+        assert_eq!((out_m.event, out_m.written), (H2Event::ContinuationPending { stream_id: sid3 }, 0));
+        pos += out_m.consumed;
+    }
+    assert_eq!(pos, s2c.len());
 }
