@@ -2542,6 +2542,60 @@ fn hdr_xor(s: &[u8], o: usize, ch: u64) -> u64 {
         None => u64::MAX,
     }
 }
+#[derive(Clone, Copy)]
+struct UniformChunkMatcher {
+    ch: u64,
+    cmask: u64,
+    p0: usize,
+    step: usize,
+}
+impl UniformChunkMatcher {
+    #[inline(always)]
+    fn try_new<const CHK: bool>(rem: &[u8], n_hex: usize, sz: usize, consumed: u64, decoded: u64) -> Option<Self> {
+        if (1..=4).contains(&n_hex)
+            && sz >= 4
+            && (!CHK || (sz >= 16 && decoded >= (consumed >> 2)))
+            && let Some(h8) = rem.first_chunk::<8>()
+        {
+            let (u_hdr, step) = (n_hex + 2, n_hex + sz + 4);
+            let h = (u64::from_le_bytes(*h8) & ((1u64 << (n_hex * 8)) - 1)) | ((CRLF_U16 as u64) << (n_hex * 8));
+            Some(Self { ch: (CRLF_U16 as u64) | (h << 16), cmask: u64::MAX >> ((6 - u_hdr) * 8), p0: u_hdr + 2, step })
+        } else {
+            None
+        }
+    }
+    #[inline(always)]
+    fn matches1(&self, s: &[u8]) -> bool {
+        (hdr_xor(s, 0, self.ch) & self.cmask) == 0
+    }
+    #[inline(always)]
+    fn matches2(&self, s: &[u8]) -> bool {
+        ((hdr_xor(s, 0, self.ch) | hdr_xor(s, self.step, self.ch)) & self.cmask) == 0
+    }
+    #[inline(always)]
+    fn xor4(&self, s: &[u8]) -> u64 {
+        let (o1, o2, o3) = (self.step, self.step * 2, self.step * 3);
+        (hdr_xor(s, 0, self.ch) | hdr_xor(s, o1, self.ch)) | (hdr_xor(s, o2, self.ch) | hdr_xor(s, o3, self.ch))
+    }
+    #[inline(always)]
+    fn matches4(&self, s: &[u8]) -> bool {
+        (self.xor4(s) & self.cmask) == 0
+    }
+    #[inline(always)]
+    fn matches8(&self, s0: &[u8], s1: &[u8]) -> bool {
+        ((self.xor4(s0) | self.xor4(s1)) & self.cmask) == 0
+    }
+    #[inline(always)]
+    fn match_crlf_zero_end<const CHK: bool, E: From<BE>>(tail: &[u8], consumed_before_tail: u64, decoded: u64) -> Result<bool, E> {
+        if !is_crlf_zero_end(tail) {
+            return Ok(false);
+        }
+        if CHK && overhead_exceeded(consumed_before_tail + 7, decoded) {
+            return Err(E::from(BE::OverheadTooLarge));
+        }
+        Ok(true)
+    }
+}
 #[cold]
 #[inline(never)]
 fn decode_chunked_slow_shim<'a, F: FnMut(&'a [u8])>(chk: bool, buf: &'a [u8], rem: &'a [u8], cfg: (u64, usize, u64, usize, bool, bool), mut on_data: F) -> Result<SlowChunkEnd, BE> {
@@ -2563,19 +2617,9 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
                 return Err(E::from(BE::OverheadTooLarge));
             }
             rem_ext_total -= ext_used;
-            let (u_hdr, step) = (n_hex + 2, n_hex + sz + 4);
-            if (1..=4).contains(&n_hex)
-                && sz >= 4
-                && (!CHK || (sz >= 16 && (mb - rem_max) >= (((buf.len() - rem.len()) as u64) >> 2)))
-                && let Some(h8) = rem.first_chunk::<8>()
-            {
-                let h = (u64::from_le_bytes(*h8) & ((1u64 << (n_hex * 8)) - 1)) | ((CRLF_U16 as u64) << (n_hex * 8));
-                let (cmask, ch, p0, step4, step8, o1, o2, o3) = (u64::MAX >> ((6 - u_hdr) * 8), (CRLF_U16 as u64) | (h << 16), u_hdr + 2, step * 4, step * 8, step, step * 2, step * 3);
-                macro_rules! xor4 {
-                    ($s:expr) => {
-                        (hdr_xor($s, 0, ch) | hdr_xor($s, o1, ch)) | (hdr_xor($s, o2, ch) | hdr_xor($s, o3, ch))
-                    };
-                }
+            if let Some(m) = UniformChunkMatcher::try_new::<CHK>(rem, n_hex, sz, (buf.len() - rem.len()) as u64, mb - rem_max) {
+                let (p0, step) = (m.p0, m.step);
+                let (step4, step8, o1, o2, o3) = (step * 4, step * 8, step, step * 2, step * 3);
                 macro_rules! emit4 {
                     ($s:expr) => {
                         on_data(&$s[p0..o1]);
@@ -2591,7 +2635,7 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
                 rem = &rem[end..];
                 while rem.len() >= step8 + 2 {
                     let (s0, s1) = rem[..step8].split_at(step4);
-                    if ((xor4!(s0) | xor4!(s1)) & cmask) != 0 {
+                    if !m.matches8(s0, s1) {
                         break;
                     }
                     if CHK {
@@ -2603,7 +2647,7 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
                 }
                 if rem.len() >= step4 + 2 {
                     let s0 = &rem[..step4];
-                    if (xor4!(s0) & cmask) == 0 {
+                    if m.matches4(s0) {
                         if CHK {
                             rem_max -= (sz as u64) * 4;
                         }
@@ -2613,7 +2657,7 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
                 }
                 if rem.len() >= o2 + 2 {
                     let s0 = &rem[..o2];
-                    if ((hdr_xor(s0, 0, ch) | hdr_xor(s0, o1, ch)) & cmask) == 0 {
+                    if m.matches2(s0) {
                         if CHK {
                             rem_max -= (sz as u64) * 2;
                         }
@@ -2624,7 +2668,7 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
                 }
                 while rem.len() >= step + 2 {
                     let s0 = &rem[..step];
-                    if (hdr_xor(s0, 0, ch) & cmask) != 0 {
+                    if !m.matches1(s0) {
                         break;
                     }
                     if CHK {
@@ -2633,15 +2677,12 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
                     on_data(&s0[p0..step]);
                     rem = &rem[step..];
                 }
-                if is_crlf_zero_end(rem) {
-                    let end = buf.len() - rem.len() + 7;
-                    if CHK && overhead_exceeded(end as u64, mb - rem_max) {
-                        return Err(E::from(BE::OverheadTooLarge));
-                    }
-                    return Ok(on_empty(end));
+                let pos = buf.len() - rem.len();
+                if UniformChunkMatcher::match_crlf_zero_end::<CHK, E>(rem, pos as u64, mb - rem_max)? {
+                    return Ok(on_empty(pos + 7));
                 }
                 if rem.first_chunk::<5>() == Some(b"\r\n0\r\n") {
-                    return on_trl(buf, buf.len() - rem.len() + 5, mb - rem_max);
+                    return on_trl(buf, pos + 5, mb - rem_max);
                 }
                 if starts_with_crlf(rem) {
                     rem = &rem[2..];
@@ -3277,7 +3318,7 @@ impl ChunkedPullCore {
         }
         loop {
             let rem = &buf[read..];
-            let mut fast_u: Option<(usize, [u8; 8])> = None;
+            let mut fast_u: Option<UniformChunkMatcher> = None;
             let (sz, ds) = if (ONESHOT || self.state != PS::SizeCont)
                 && let Some((sz, hdr, n_hex, ext)) = parse_chunk_hdr_fast(rem, me.min(rem_ext_total))
             {
@@ -3286,12 +3327,8 @@ impl ChunkedPullCore {
                     if !ONESHOT {
                         self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
                     }
-                } else if (1..=4).contains(&n_hex)
-                    && sz >= 4
-                    && (!CHK || (sz >= 16 && (mb - rem_max) >= ((base + read as u64) >> 2)))
-                    && let Some(h8) = rem.first_chunk::<8>()
-                {
-                    fast_u = Some((n_hex, *h8));
+                } else {
+                    fast_u = UniformChunkMatcher::try_new::<CHK>(rem, n_hex, sz, base + read as u64, mb - rem_max);
                 }
                 (sz as u64, read + hdr)
             } else if (ONESHOT || self.state != PS::SizeCont) && is_zero_chunk_end(rem) {
@@ -3368,17 +3405,13 @@ impl ChunkedPullCore {
                 buf.copy_within(ds..de, w);
             }
             (w, rem_max) = (w + szu, rem_max - sz);
-            if let Some((n_hex, h8)) = fast_u {
-                let (u_hdr, step) = (n_hex + 2, n_hex + szu + 4);
-                let h = (u64::from_le_bytes(h8) & ((1u64 << (n_hex * 8)) - 1)) | ((CRLF_U16 as u64) << (n_hex * 8));
-                let (cmask, ch, p0) = (u64::MAX >> ((6 - u_hdr) * 8), (CRLF_U16 as u64) | (h << 16), u_hdr + 2);
-                while de + step + 2 <= len && sz <= rem_max && (hdr_xor(&buf[de..], 0, ch) & cmask) == 0 {
-                    buf.copy_within(de + p0..de + step, w);
-                    (w, de, rem_max) = (w + szu, de + step, rem_max - sz);
+            if let Some(m) = fast_u {
+                while de + m.step + 2 <= len && sz <= rem_max && m.matches1(&buf[de..]) {
+                    buf.copy_within(de + m.p0..de + m.step, w);
+                    (w, de, rem_max) = (w + szu, de + m.step, rem_max - sz);
                 }
-                if is_crlf_zero_end(&buf[de..]) {
+                if UniformChunkMatcher::match_crlf_zero_end::<CHK, P::Error>(&buf[de..], base + de as u64, mb - rem_max)? {
                     let (ts, end, tot) = (de + 5, de + 7, mb - rem_max);
-                    chk_ovh!(base + end as u64, tot);
                     set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
                     return Ok(InPlaceStep::End { written: w, consumed: end, trailers_start: ts, trailers_end: ts });
                 }
