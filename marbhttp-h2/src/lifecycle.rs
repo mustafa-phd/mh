@@ -110,6 +110,20 @@ fn clamp_stream_window_target(desired: u32, base_iws: u32, active_iws: u32, tabl
 }
 
 #[inline(always)]
+pub(crate) fn validate_window_inc(cur: i32, inc: u32) -> Result<(), H2Error> {
+    ensure!(inc != 0 && inc <= MAX_WINDOW_SIZE && (cur as i64) + (inc as i64) <= MAX_WINDOW_SIZE as i64, H2Error::WindowOverflow);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ConnWindowRelease {
+    active_conn: u32,
+    absorb: u32,
+    rep_conn: u32,
+    emit_conn: bool,
+}
+
+#[inline(always)]
 fn plan_window_release(total: u32, active: u32, target: u32, threshold: u32) -> (u32, u32, bool) {
     let absorb = total.min(active.saturating_sub(target));
     let replenish = total - absorb;
@@ -420,11 +434,15 @@ impl H2Connection {
         self.cold_mut().stream_recv_windows.insert(stream_id as u64, StreamRecvWindow { target: clamped, active: active + inc });
         Ok(written)
     }
+    #[inline(always)]
+    fn unannounced_peer_conn_window(&self, cur_active: u32) -> i64 {
+        (self.conn_recv_window as i64) - ((cur_active as i64) - (DEFAULT_INITIAL_WINDOW_SIZE as i64))
+    }
     #[inline]
     fn plan_conn_window(&self, target: u32) -> (u32, u32) {
         let clamped = target.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE);
         if !self.has_flag(F_CONN_WIN_ANNOUNCED) {
-            let peer_win = (self.conn_recv_window as i64) - ((self.active_conn_recv_window() as i64) - (DEFAULT_INITIAL_WINDOW_SIZE as i64));
+            let peer_win = self.unannounced_peer_conn_window(self.active_conn_recv_window());
             let max_inc = (MAX_WINDOW_SIZE as i64 - peer_win).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
             (clamped, (clamped - DEFAULT_INITIAL_WINDOW_SIZE).min(max_inc))
         } else {
@@ -436,7 +454,7 @@ impl H2Connection {
     fn commit_conn_window_update(&mut self, clamped: u32, increment: u32) {
         let cur_active = self.active_conn_recv_window();
         if !self.has_flag(F_CONN_WIN_ANNOUNCED) {
-            let peer_win = (self.conn_recv_window as i64) - ((cur_active as i64) - (DEFAULT_INITIAL_WINDOW_SIZE as i64));
+            let peer_win = self.unannounced_peer_conn_window(cur_active);
             self.conn_recv_window = (peer_win + (increment as i64)).clamp(i32::MIN as i64, MAX_WINDOW_SIZE as i64) as i32;
             self.cold_mut().active_conn_recv_window = DEFAULT_INITIAL_WINDOW_SIZE + increment;
             self.flags |= F_CONN_WIN_ANNOUNCED;
@@ -545,12 +563,34 @@ impl H2Connection {
     pub fn flush_window_updates(&mut self, stream_id: Option<u32>, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.release_capacity_inner(stream_id.unwrap_or(0), 0, 0, out)
     }
-    pub(crate) fn release_capacity_inner(&mut self, stream_id: u32, consumed: u32, threshold: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    #[inline]
+    fn plan_conn_window_release(&self, consumed: u32, threshold: u32) -> Result<ConnWindowRelease, H2Error> {
         let active_conn = self.active_conn_recv_window();
         let (absorb, rep_conn, emit_conn) = plan_window_release(self.pending_conn_release().saturating_add(consumed), active_conn, self.config.initial_connection_window_size, threshold);
+        if emit_conn {
+            validate_window_inc(self.conn_recv_window, rep_conn)?;
+        }
+        Ok(ConnWindowRelease { active_conn, absorb, rep_conn, emit_conn })
+    }
+    #[inline]
+    fn commit_conn_window_release(&mut self, plan: ConnWindowRelease) {
+        if plan.absorb > 0 {
+            self.cold_mut().active_conn_recv_window = plan.active_conn - plan.absorb;
+        }
+        if plan.emit_conn {
+            self.conn_recv_window += plan.rep_conn as i32;
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.pending_conn_release = 0;
+            }
+        } else if plan.rep_conn > 0 || self.cold.is_some() {
+            self.cold_mut().pending_conn_release = plan.rep_conn;
+        }
+    }
+    pub(crate) fn release_capacity_inner(&mut self, stream_id: u32, consumed: u32, threshold: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        let conn_plan = self.plan_conn_window_release(consumed, threshold)?;
         let (can_recv, tot_s, s_win) = self.streams.get(stream_id).filter(|_| stream_id != 0).map_or((false, 0, 0), |e| {
             let ok = matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal);
-            (ok, if ok { e.pending_release.saturating_add(consumed) } else { 0 }, e.recv_window as i64)
+            (ok, if ok { e.pending_release.saturating_add(consumed) } else { 0 }, e.recv_window)
         });
         let (s_tgt, s_act) = can_recv
             .then(|| self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| (w.target, w.active))))
@@ -558,28 +598,19 @@ impl H2Connection {
             .unwrap_or((self.active_initial_window_size, self.active_initial_window_size));
         let (s_absorb, rep_s, want_s) = plan_window_release(tot_s, s_act, s_tgt, threshold);
         let emit_s = can_recv && want_s;
-        ensure!(!emit_conn || (rep_conn <= MAX_WINDOW_SIZE && (self.conn_recv_window as i64) + (rep_conn as i64) <= MAX_WINDOW_SIZE as i64), H2Error::WindowOverflow);
-        ensure!(!emit_s || (rep_s <= MAX_WINDOW_SIZE && s_win + (rep_s as i64) <= MAX_WINDOW_SIZE as i64), H2Error::WindowOverflow);
+        if emit_s {
+            validate_window_inc(s_win, rep_s)?;
+        }
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
-            if emit_conn {
-                encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: rep_conn }, out)?;
+            if conn_plan.emit_conn {
+                encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: conn_plan.rep_conn }, out)?;
             }
             if emit_s {
                 encode_frame(&Frame::WindowUpdate { stream_id, increment: rep_s }, out)?;
             }
             Ok(())
         })?;
-        if absorb > 0 {
-            self.cold_mut().active_conn_recv_window = active_conn - absorb;
-        }
-        if emit_conn {
-            self.conn_recv_window += rep_conn as i32;
-            if let Some(c) = self.cold.as_deref_mut() {
-                c.pending_conn_release = 0;
-            }
-        } else if rep_conn > 0 || self.cold.is_some() {
-            self.cold_mut().pending_conn_release = rep_conn;
-        }
+        self.commit_conn_window_release(conn_plan);
         if s_absorb > 0
             && let Some(w) = self.cold.as_deref_mut().and_then(|c| c.stream_recv_windows.get_mut(stream_id as u64))
         {
@@ -597,28 +628,16 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     pub(crate) fn emit_rst_and_conn_window_update(&mut self, stream_id: u32, error_code: ErrorCode, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        let active_conn = self.active_conn_recv_window();
-        let (absorb, rep_conn, emit_conn) = plan_window_release(self.pending_conn_release(), active_conn, self.config.initial_connection_window_size, 0);
-        ensure!(!emit_conn || (rep_conn <= MAX_WINDOW_SIZE && (self.conn_recv_window as i64) + (rep_conn as i64) <= MAX_WINDOW_SIZE as i64), H2Error::WindowOverflow);
+        let conn_plan = self.plan_conn_window_release(0, 0)?;
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             encode_frame(&Frame::RstStream { stream_id, error_code }, out)?;
-            if emit_conn {
-                encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: rep_conn }, out)?;
+            if conn_plan.emit_conn {
+                encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: conn_plan.rep_conn }, out)?;
             }
             Ok(())
         })?;
         self.record_local_reset(stream_id);
-        if absorb > 0 {
-            self.cold_mut().active_conn_recv_window = active_conn - absorb;
-        }
-        if emit_conn {
-            self.conn_recv_window += rep_conn as i32;
-            if let Some(c) = self.cold.as_deref_mut() {
-                c.pending_conn_release = 0;
-            }
-        } else if rep_conn > 0 || self.cold.is_some() {
-            self.cold_mut().pending_conn_release = rep_conn;
-        }
+        self.commit_conn_window_release(conn_plan);
         Ok(written)
     }
 }

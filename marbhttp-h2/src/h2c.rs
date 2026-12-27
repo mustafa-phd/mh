@@ -603,15 +603,49 @@ fn push_h2c_heap_pair(buf: &mut Vec<u8>, headers: &mut Vec<SpanHeader>, name: &[
     let no = buf.len();
     ensure!(no.checked_add(total).is_some_and(|e| e <= u32::MAX as usize), H2Error::HeaderListTooLarge);
     buf.reserve(total);
+    buf.extend_from_slice(name);
     if lower_name {
-        buf.extend_from_slice(name);
         buf[no..no + nl].make_ascii_lowercase();
-    } else {
-        buf.extend_from_slice(name);
     }
     buf.extend_from_slice(value);
     headers.push(SpanHeader { name: Span { off: no as u32, len: nl as u32 }, value: Span { off: (no + nl) as u32, len: vl as u32 } });
     Ok(())
+}
+
+#[inline(always)]
+fn check_h2c_header_limits(hi: usize, pseudo_bytes: usize, kept_bytes: usize, max_headers: usize, max_header_list_size: usize) -> Result<(), H2Error> {
+    ensure!(hi <= max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
+    ensure!(pseudo_bytes.saturating_add(kept_bytes).saturating_add(hi * HPACK_ENTRY_OVERHEAD) <= max_header_list_size, H2Error::HeaderListTooLarge);
+    Ok(())
+}
+
+#[inline(always)]
+fn write_h2c_pseudo(buf: &mut [u8], bp: &mut usize, slot: &mut SpanHeader, name: &[u8], pre: &[u8], val: &[u8]) -> Span {
+    let (nl, pl, vl) = (name.len(), pre.len(), val.len());
+    let no = *bp;
+    buf[no..no + nl].copy_from_slice(name);
+    let vo = no + nl;
+    if pl != 0 {
+        buf[vo..vo + pl].copy_from_slice(pre);
+    }
+    copy_short_inline(&mut buf[vo + pl..vo + pl + vl], val);
+    let sp = Span { off: vo as u32, len: (pl + vl) as u32 };
+    *slot = SpanHeader { name: Span { off: no as u32, len: nl as u32 }, value: sp };
+    *bp = vo + pl + vl;
+    sp
+}
+
+#[inline(always)]
+fn write_h2c_pseudos_into_slice(buf: &mut [u8], bp: &mut usize, headers: &mut [SpanHeader], (method, host, path_pre, path_tail): (&[u8], &[u8], &[u8], &[u8]), content_length: Option<u64>, hi: usize) -> H2RequestHead {
+    let m_sp = write_h2c_pseudo(buf, bp, &mut headers[0], b":method", b"", method);
+    let s_no = *bp;
+    let s_sp = Span { off: (s_no + 7) as u32, len: 4 };
+    buf[s_no..s_no + 11].copy_from_slice(b":schemehttp");
+    headers[1] = SpanHeader { name: Span { off: s_no as u32, len: 7 }, value: s_sp };
+    *bp = s_no + 11;
+    let a_sp = write_h2c_pseudo(buf, bp, &mut headers[2], b":authority", b"", host);
+    let p_sp = write_h2c_pseudo(buf, bp, &mut headers[3], b":path", path_pre, path_tail);
+    H2RequestHead { method: m_sp, scheme: Some(s_sp), authority: Some(a_sp), path: Some(p_sp), protocol: None, host: None, content_length, regular_start: 4, header_count: hi }
 }
 
 #[inline]
@@ -622,34 +656,12 @@ fn finalize_h2c_heap(scratch: &mut HeaderBlockScratch, ctx: H2cHeapCtx<'_>) -> R
         (hi, kept_bytes) = compact_extra_hops(buf, headers, hi, eh, &mut prio);
         headers.truncate(hi);
     }
-    ensure!(hi <= ctx.max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
-    ensure!(ctx.pseudo_bytes.saturating_add(kept_bytes).saturating_add(hi * HPACK_ENTRY_OVERHEAD) <= ctx.max_header_list_size, H2Error::HeaderListTooLarge);
-    ensure!(buf.len().checked_add(ctx.pseudo_bytes).is_some_and(|e| e <= u32::MAX as usize), H2Error::HeaderListTooLarge);
-    buf.reserve(ctx.pseudo_bytes);
-    macro_rules! put_p {
-        ($idx:expr, $n:expr, $pre:expr, $val:expr) => {{
-            let no = buf.len();
-            buf.extend_from_slice($n);
-            let vo = buf.len();
-            if !$pre.is_empty() {
-                buf.extend_from_slice($pre);
-            }
-            buf.extend_from_slice($val);
-            let sp = Span { off: vo as u32, len: ($pre.len() + $val.len()) as u32 };
-            headers[$idx] = SpanHeader { name: Span { off: no as u32, len: $n.len() as u32 }, value: sp };
-            sp
-        }};
-    }
-    let m_sp = put_p!(0, b":method", b"", ctx.method);
-    let s_no = buf.len();
-    buf.extend_from_slice(b":schemehttp");
-    let s_sp = Span { off: (s_no + 7) as u32, len: 4 };
-    headers[1] = SpanHeader { name: Span { off: s_no as u32, len: 7 }, value: s_sp };
-    let (a_sp, p_sp) = (put_p!(2, b":authority", b"", ctx.host), put_p!(3, b":path", ctx.path_pre, ctx.path_tail));
-    Ok((
-        H2RequestHead { method: m_sp, scheme: Some(s_sp), authority: Some(a_sp), path: Some(p_sp), protocol: None, host: None, content_length: ctx.content_length, regular_start: 4, header_count: hi },
-        prio.unwrap_or(StreamPriority::DEFAULT),
-    ))
+    check_h2c_header_limits(hi, ctx.pseudo_bytes, kept_bytes, ctx.max_headers, ctx.max_header_list_size)?;
+    let mut bp = buf.len();
+    let end = bp.checked_add(ctx.pseudo_bytes).filter(|&e| e <= u32::MAX as usize).ok_or(H2Error::HeaderListTooLarge)?;
+    buf.resize(end, 0);
+    let head = write_h2c_pseudos_into_slice(buf, &mut bp, headers, (ctx.method, ctx.host, ctx.path_pre, ctx.path_tail), ctx.content_length, hi);
+    Ok((head, prio.unwrap_or(StreamPriority::DEFAULT)))
 }
 
 #[cold]
@@ -837,37 +849,10 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
             if let Some(eh) = extra_hops.as_ref() {
                 (hi, kept_bytes) = compact_extra_hops(parts.buf, parts.headers, hi, eh, &mut prio);
             }
-            ensure!(hi <= cfg.max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
-            ensure!(pseudo_bytes.saturating_add(kept_bytes).saturating_add(hi * HPACK_ENTRY_OVERHEAD) <= config.max_header_list_size, H2Error::HeaderListTooLarge);
-            macro_rules! put_p {
-                ($idx:expr, $n:expr, $pre:expr, $val:expr) => {{
-                    let (nl, pl, vl) = ($n.len(), $pre.len(), $val.len());
-                    parts.buf[bp..bp + nl].copy_from_slice($n);
-                    let vo = bp + nl;
-                    if pl != 0 {
-                        parts.buf[vo..vo + pl].copy_from_slice($pre);
-                    }
-                    copy_short_inline(&mut parts.buf[vo + pl..vo + pl + vl], $val);
-                    let sp = Span { off: vo as u32, len: (pl + vl) as u32 };
-                    parts.headers[$idx] = SpanHeader { name: Span { off: bp as u32, len: nl as u32 }, value: sp };
-                    bp = vo + pl + vl;
-                    sp
-                }};
-            }
-            let m_sp = put_p!(0, b":method", b"", pre.method);
-            let s_sp = Span { off: (bp + 7) as u32, len: 4 };
-            parts.buf[bp..bp + 11].copy_from_slice(b":schemehttp");
-            parts.headers[1] = SpanHeader { name: Span { off: bp as u32, len: 7 }, value: s_sp };
-            bp += 11;
-            let (a_sp, p_sp) = (put_p!(2, b":authority", b"", host), put_p!(3, b":path", path_pre, path_tail));
+            check_h2c_header_limits(hi, pseudo_bytes, kept_bytes, cfg.max_headers, config.max_header_list_size)?;
+            let head = write_h2c_pseudos_into_slice(parts.buf, &mut bp, parts.headers, (pre.method, host, path_pre, path_tail), content_length, hi);
             (*parts.buf_len, *parts.hdr_len) = (bp, hi);
-            return Ok(H2cParsedMeta {
-                head: H2RequestHead { method: m_sp, scheme: Some(s_sp), authority: Some(a_sp), path: Some(p_sp), protocol: None, host: None, content_length, regular_start: 4, header_count: hi },
-                priority: prio.unwrap_or(StreamPriority::DEFAULT),
-                settings_raw,
-                is_head: pre.method == b"HEAD",
-                consumed: pos,
-            });
+            return Ok(H2cParsedMeta { head, priority: prio.unwrap_or(StreamPriority::DEFAULT), settings_raw, is_head: pre.method == b"HEAD", consumed: pos });
         }
         scratch.promote_inline_to_heap(bp, hi, pseudo_bytes, 0);
     }
