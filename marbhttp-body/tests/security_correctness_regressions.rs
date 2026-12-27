@@ -2,6 +2,22 @@ use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartDecoder, Mul
 use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonStep};
 use marbhttp_body::{BodyConfig, BodyDecoder, DrainStep, Framing, Step};
 
+fn drive_mp_rules(dec: &mut MultipartDecoder, wire: &[u8], rules: &MultipartFieldRules<'_>) -> Result<(), MultipartError> {
+    let mut pos = 0;
+    while pos < wire.len() {
+        match dec.step_with_rules(&wire[pos..], rules)? {
+            MultipartStep::Done { .. } => break,
+            MultipartStep::PartStart { consumed }
+            | MultipartStep::Header { consumed, .. }
+            | MultipartStep::HeadersEnd { consumed }
+            | MultipartStep::Body { consumed, .. }
+            | MultipartStep::PartEnd { consumed }
+            | MultipartStep::Incomplete { consumed } => pos += consumed,
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn multipart_rule_cache_aba_in_place_mutation_enforces_updated_policy() {
     let mut rules_arr = [
@@ -19,77 +35,19 @@ fn multipart_rule_cache_aba_in_place_mutation_enforces_updated_policy() {
     let wire = b"--bnd\r\nContent-Disposition: form-data; name=\"target\"\r\n\r\n0123456789abcdef\r\n--bnd--\r\n";
 
     let mut dec = MultipartDecoder::new(b"bnd", MultipartConfig::new()).unwrap();
-    {
-        let rules = MultipartFieldRules::allowlist(&rules_arr);
-        let mut pos = 0;
-        while pos < wire.len() {
-            match dec.step_with_rules(&wire[pos..], &rules).unwrap() {
-                MultipartStep::Done { .. } => break,
-                MultipartStep::PartStart { consumed }
-                | MultipartStep::Header { consumed, .. }
-                | MultipartStep::HeadersEnd { consumed }
-                | MultipartStep::Body { consumed, .. }
-                | MultipartStep::PartEnd { consumed }
-                | MultipartStep::Incomplete { consumed } => pos += consumed,
-            }
-        }
-        dec.finish_eof().unwrap();
-    }
+    drive_mp_rules(&mut dec, wire, &MultipartFieldRules::allowlist(&rules_arr)).unwrap();
+    dec.finish_eof().unwrap();
 
     // Mutate rule set in place at the exact same pointer & length (ABA scenario):
     // tighter max_body on "target" must be enforced, not bypassed by stale cache.
     rules_arr[9] = FieldRule::new(b"target").with_max_body(4);
     dec.reset();
-    {
-        let rules = MultipartFieldRules::allowlist(&rules_arr);
-        let mut pos = 0;
-        let mut got_err = None;
-        while pos < wire.len() {
-            match dec.step_with_rules(&wire[pos..], &rules) {
-                Ok(
-                    MultipartStep::PartStart { consumed }
-                    | MultipartStep::Header { consumed, .. }
-                    | MultipartStep::HeadersEnd { consumed }
-                    | MultipartStep::Body { consumed, .. }
-                    | MultipartStep::PartEnd { consumed }
-                    | MultipartStep::Done { consumed }
-                    | MultipartStep::Incomplete { consumed },
-                ) => pos += consumed,
-                Err(e) => {
-                    got_err = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(got_err, Some(MultipartError::PartBodyTooLarge));
-    }
+    assert_eq!(drive_mp_rules(&mut dec, wire, &MultipartFieldRules::allowlist(&rules_arr)), Err(MultipartError::PartBodyTooLarge));
 
     // Mutate rule set in place again: remove "target" from allowlist -> must return FieldNotAllowed.
     rules_arr[9] = FieldRule::new(b"other");
     dec.reset();
-    {
-        let rules = MultipartFieldRules::allowlist(&rules_arr);
-        let mut pos = 0;
-        let mut got_err = None;
-        while pos < wire.len() {
-            match dec.step_with_rules(&wire[pos..], &rules) {
-                Ok(
-                    MultipartStep::PartStart { consumed }
-                    | MultipartStep::Header { consumed, .. }
-                    | MultipartStep::HeadersEnd { consumed }
-                    | MultipartStep::Body { consumed, .. }
-                    | MultipartStep::PartEnd { consumed }
-                    | MultipartStep::Done { consumed }
-                    | MultipartStep::Incomplete { consumed },
-                ) => pos += consumed,
-                Err(e) => {
-                    got_err = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(got_err, Some(MultipartError::FieldNotAllowed));
-    }
+    assert_eq!(drive_mp_rules(&mut dec, wire, &MultipartFieldRules::allowlist(&rules_arr)), Err(MultipartError::FieldNotAllowed));
 }
 
 #[test]
@@ -200,31 +158,30 @@ mod alloc_regressions {
     use marbhttp_body::multipart::{MultipartBodyBuilder, MultipartConfig, MultipartDecoder, MultipartError};
     use marbhttp_body::{Body, BodyFrame, Full};
 
-    fn encode_all<C: StreamCodec>(mut enc: C, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 256];
-        let mut pos = 0;
+    pub(super) fn decode_all<C: StreamCodec>(mut codec: C, input: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let (mut out, mut buf, mut pos) = (Vec::new(), [0u8; 256], 0usize);
         loop {
-            let p = enc.process(&input[pos..], &mut buf, true).unwrap();
-            pos += p.consumed;
-            out.extend_from_slice(&buf[..p.produced]);
-            if p.finished {
-                break;
-            }
-        }
-        out
-    }
-
-    fn decode_all<C: StreamCodec>(mut dec: C, input: &[u8]) -> Result<Vec<u8>, CodecError> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 256];
-        let mut pos = 0;
-        loop {
-            let p = dec.process(&input[pos..], &mut buf, true)?;
+            let p = codec.process(&input[pos..], &mut buf, true)?;
             pos += p.consumed;
             out.extend_from_slice(&buf[..p.produced]);
             if p.finished {
                 return Ok(out);
+            }
+        }
+    }
+
+    pub(super) fn encode_all<C: StreamCodec>(enc: C, input: &[u8]) -> Vec<u8> {
+        decode_all(enc, input).unwrap()
+    }
+
+    fn drain_body_to_err<B: Body<Data = Vec<u8>, Error = CodecError>>(mut body: B) -> (Vec<u8>, Option<CodecError>) {
+        let mut out = Vec::new();
+        loop {
+            match body.next_frame() {
+                Ok(Some(BodyFrame::Data(d))) => out.extend_from_slice(&d),
+                Ok(Some(BodyFrame::Trailers(_))) => {}
+                Ok(None) => return (out, None),
+                Err(e) => return (out, Some(e)),
             }
         }
     }
@@ -243,42 +200,18 @@ mod alloc_regressions {
 
     #[test]
     fn decoders_zero_byte_output_slice_does_not_latch_unexpected_eof() {
-        let payload = b"0-byte output slice regression test payload";
-        let d_comp = encode_all(DeflateEncoder::new(), payload);
-        let z_comp = encode_all(ZlibEncoder::new(), payload);
-        let g_comp = encode_all(GzipEncoder::new(), payload);
-
-        for (mut dec_kind, comp) in [(0u8, d_comp), (1u8, z_comp), (2u8, g_comp)] {
+        fn check_zero_out<C: StreamCodec>(mut dec: C, comp: &[u8], payload: &[u8]) {
             let mut out = [0u8; 128];
-            match dec_kind {
-                0 => {
-                    let mut dec = DeflateDecoder::new();
-                    let p0 = dec.process(&comp, &mut [], true).unwrap();
-                    assert!(!p0.finished);
-                    let p1 = dec.process(&comp[p0.consumed..], &mut out, true).unwrap();
-                    assert!(p1.finished);
-                    assert_eq!(&out[..p1.produced], payload);
-                }
-                1 => {
-                    let mut dec = ZlibDecoder::new();
-                    let p0 = dec.process(&comp, &mut [], true).unwrap();
-                    assert!(!p0.finished);
-                    let p1 = dec.process(&comp[p0.consumed..], &mut out, true).unwrap();
-                    assert!(p1.finished);
-                    assert_eq!(&out[..p1.produced], payload);
-                }
-                _ => {
-                    dec_kind = 2;
-                    let _ = dec_kind;
-                    let mut dec = GzipDecoder::new();
-                    let p0 = dec.process(&comp, &mut [], true).unwrap();
-                    assert!(!p0.finished);
-                    let p1 = dec.process(&comp[p0.consumed..], &mut out, true).unwrap();
-                    assert!(p1.finished);
-                    assert_eq!(&out[..p1.produced], payload);
-                }
-            }
+            let p0 = dec.process(comp, &mut [], true).unwrap();
+            assert!(!p0.finished);
+            let p1 = dec.process(&comp[p0.consumed..], &mut out, true).unwrap();
+            assert!(p1.finished);
+            assert_eq!(&out[..p1.produced], payload);
         }
+        let payload = b"0-byte output slice regression test payload";
+        check_zero_out(DeflateDecoder::new(), &encode_all(DeflateEncoder::new(), payload), payload);
+        check_zero_out(ZlibDecoder::new(), &encode_all(ZlibEncoder::new(), payload), payload);
+        check_zero_out(GzipDecoder::new(), &encode_all(GzipEncoder::new(), payload), payload);
     }
 
     #[test]
@@ -343,73 +276,17 @@ mod alloc_regressions {
     fn codec_body_rejects_trailing_bytes_and_handles_empty_frames() {
         let mut gz = encode_all(GzipEncoder::new(), b"hello codec body");
         gz.extend_from_slice(b"TRAILING");
-        let mut body = CodecBody::<_, _, 64>::new(Full::new(gz), GzipDecoder::new());
-        let mut got_err = None;
-        loop {
-            match body.next_frame() {
-                Ok(Some(BodyFrame::Data(_))) | Ok(Some(BodyFrame::Trailers(()))) => {}
-                Ok(None) => break,
-                Err(e) => {
-                    got_err = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(got_err, Some(CodecError::InvalidData));
+        assert_eq!(drain_body_to_err(CodecBody::<_, _, 64>::new(Full::new(gz), GzipDecoder::new())).1, Some(CodecError::InvalidData));
 
         // Single-stream ZlibDecoder with trailing bytes in the same frame emits decoded data then rejects trailing bytes.
         let mut z = encode_all(ZlibEncoder::new(), b"hello codec body");
         z.extend_from_slice(b"TRAILING");
-        let mut zbody = CodecBody::<_, _, 64>::new(Full::new(z), ZlibDecoder::new());
-        let mut zcollected = Vec::new();
-        let mut zerr = None;
-        loop {
-            match zbody.next_frame() {
-                Ok(Some(BodyFrame::Data(d))) => zcollected.extend_from_slice(&d),
-                Ok(Some(BodyFrame::Trailers(()))) => {}
-                Ok(None) => break,
-                Err(e) => {
-                    zerr = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(zcollected, b"hello codec body");
-        assert_eq!(zerr, Some(CodecError::InvalidData));
+        assert_eq!(drain_body_to_err(CodecBody::<_, _, 64>::new(Full::new(z), ZlibDecoder::new())), (b"hello codec body".to_vec(), Some(CodecError::InvalidData)));
 
         // Trailing data in a separate subsequent frame must also be rejected.
-        struct TwoFrameBody {
-            frames: [Option<Vec<u8>>; 2],
-            idx: usize,
-        }
-        impl Body for TwoFrameBody {
-            type Data = Vec<u8>;
-            type Trailers = ();
-            type Error = core::convert::Infallible;
-            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-                if self.idx < 2 {
-                    let f = self.frames[self.idx].take().unwrap();
-                    self.idx += 1;
-                    Ok(Some(BodyFrame::Data(f)))
-                } else {
-                    Ok(None)
-                }
-            }
-        }
         let valid_deflate = encode_all(DeflateEncoder::new(), b"part1");
-        let mut body2 = CodecBody::<_, _, 64>::new(TwoFrameBody { frames: [Some(valid_deflate), Some(b"extra".to_vec())], idx: 0 }, DeflateDecoder::new());
-        let mut got_err2 = None;
-        loop {
-            match body2.next_frame() {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(e) => {
-                    got_err2 = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(got_err2, Some(CodecError::InvalidData));
+        let two_frame = marbhttp_body::IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(valid_deflate)), Ok(BodyFrame::Data(b"extra".to_vec()))].into_iter());
+        assert_eq!(drain_body_to_err(CodecBody::<_, _, 64>::new(two_frame, DeflateDecoder::new())).1, Some(CodecError::InvalidData));
     }
 
     #[test]
@@ -481,24 +358,21 @@ mod alloc_regressions {
 mod std_regressions {
     use std::io::{ErrorKind, Read};
 
-    use marbhttp_body::codec::{CodecError, CodecReader, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder};
+    use super::alloc_regressions::encode_all as compress_all;
+    use marbhttp_body::codec::{CodecError, CodecReader, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
     use marbhttp_body::io::BodyReader;
     use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonFormat, NdjsonReader, NdjsonWriter};
     use marbhttp_body::{BodyConfig, BodyDecoder, Framing, LimitedError};
 
-    fn compress_all<C: StreamCodec>(mut enc: C, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 512];
-        let mut pos = 0;
+    fn read_to_err(mut r: impl Read) -> std::io::Error {
+        let mut buf = [0u8; 16];
         loop {
-            let p = enc.process(&input[pos..], &mut buf, true).unwrap();
-            pos += p.consumed;
-            out.extend_from_slice(&buf[..p.produced]);
-            if p.finished {
-                break;
+            match r.read(&mut buf) {
+                Ok(0) => panic!("expected trailing bytes error"),
+                Ok(_) => {}
+                Err(e) => return e,
             }
         }
-        out
     }
 
     #[test]
@@ -509,45 +383,19 @@ mod std_regressions {
 
         // read_to_end
         let mut r1 = CodecReader::<_, _, 4096>::new(std::io::Cursor::new(gz.clone()), GzipDecoder::new());
-        let mut out1 = Vec::new();
-        let err1 = r1.read_to_end(&mut out1).unwrap_err();
+        let err1 = r1.read_to_end(&mut Vec::new()).unwrap_err();
         assert_eq!(err1.kind(), ErrorKind::InvalidData);
         assert_eq!(err1.get_ref().and_then(|e| e.downcast_ref::<CodecError>()), Some(&CodecError::InvalidData));
 
         // read() loop on GzipDecoder with trailing garbage rejects with InvalidData
-        let mut r2 = CodecReader::<_, _, 4096>::new(std::io::Cursor::new(gz), GzipDecoder::new());
-        let mut buf = [0u8; 16];
-        let mut err2 = None;
-        loop {
-            match r2.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) => {
-                    err2 = Some(e);
-                    break;
-                }
-            }
-        }
-        let err2 = err2.expect("expected trailing bytes error");
+        let err2 = read_to_err(CodecReader::<_, _, 4096>::new(std::io::Cursor::new(gz), GzipDecoder::new()));
         assert_eq!(err2.kind(), ErrorKind::InvalidData);
         assert_eq!(err2.get_ref().and_then(|e| e.downcast_ref::<CodecError>()), Some(&CodecError::InvalidData));
 
         // read() loop on ZlibDecoder with small output buffer rejects trailing bytes buffered inside deflate bit_buf
         let mut z_read = compress_all(ZlibEncoder::new(), payload);
         z_read.push(0xAA);
-        let mut rz_read = CodecReader::<_, _, 4096>::new(std::io::Cursor::new(z_read.clone()), ZlibDecoder::new());
-        let mut err_z = None;
-        loop {
-            match rz_read.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) => {
-                    err_z = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(err_z.expect("expected trailing bytes error").kind(), ErrorKind::InvalidData);
+        assert_eq!(read_to_err(CodecReader::<_, _, 4096>::new(std::io::Cursor::new(z_read.clone()), ZlibDecoder::new())).kind(), ErrorKind::InvalidData);
 
         // read() loop on ZlibDecoder with large output buffer yields full payload then rejects trailing bytes on EOF check
         let mut rz_big = CodecReader::<_, _, 4096>::new(std::io::Cursor::new(z_read), ZlibDecoder::new());

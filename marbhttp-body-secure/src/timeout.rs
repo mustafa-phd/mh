@@ -263,14 +263,7 @@ impl BodyTimeoutGuard {
     /// Checks total deadline, idle timeout, and minimum throughput at monotonic timestamp `now` without recording new bytes.
     #[inline]
     pub fn check(&mut self, now: Duration) -> Result<(), BodyTimeoutError> {
-        if let Some(err) = self.latched {
-            return Err(err);
-        }
-        if self.config.is_disabled() {
-            return Ok(());
-        }
-        let total_elapsed = self.check_deadlines(now)?;
-        self.check_throughput(total_elapsed)
+        self.record_progress(0, now)
     }
 
     /// Records `bytes` received at monotonic timestamp `now`, validating total deadline, idle timeout, and minimum throughput.
@@ -398,31 +391,17 @@ where
         if let Some(err) = self.guard.latched_error() {
             return Err(TimeoutBodyError::Timeout(err));
         }
+        let frame = self.inner.next_frame().map_err(TimeoutBodyError::Body)?;
+        let bytes = match frame {
+            Some(BodyFrame::Data(ref data)) => data.as_ref().len(),
+            _ => 0,
+        };
         if self.guard.config.is_disabled() {
-            let frame = self.inner.next_frame().map_err(TimeoutBodyError::Body)?;
-            if let Some(BodyFrame::Data(ref data)) = frame {
-                self.guard.bytes_received = self.guard.bytes_received.saturating_add(data.as_ref().len() as u64);
-            }
-            return Ok(frame);
+            self.guard.bytes_received = self.guard.bytes_received.saturating_add(bytes as u64);
+        } else {
+            self.guard.record_progress(bytes, self.clock.now())?;
         }
-        match self.inner.next_frame() {
-            Ok(Some(BodyFrame::Data(data))) => {
-                let now = self.clock.now();
-                self.guard.record_progress(data.as_ref().len(), now)?;
-                Ok(Some(BodyFrame::Data(data)))
-            }
-            Ok(Some(BodyFrame::Trailers(t))) => {
-                let now = self.clock.now();
-                self.guard.check(now)?;
-                Ok(Some(BodyFrame::Trailers(t)))
-            }
-            Ok(None) => {
-                let now = self.clock.now();
-                self.guard.check(now)?;
-                Ok(None)
-            }
-            Err(e) => Err(TimeoutBodyError::Body(e)),
-        }
+        Ok(frame)
     }
 
     #[inline(always)]

@@ -7,6 +7,60 @@ use marbhttp_body::multipart::{extract_multipart_boundary, ContentDisposition, M
 use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonError, NdjsonFormat, NdjsonStep};
 use marbhttp_body::SliceSink;
 
+fn drive_mp(wire: &[u8], mut step_fn: impl FnMut(&[u8]) -> Result<MultipartStep<'_>, MultipartError>) -> Result<(usize, usize), MultipartError> {
+    let (mut pos, mut parts, mut body_bytes) = (0usize, 0usize, 0usize);
+    while pos < wire.len() {
+        match step_fn(&wire[pos..])? {
+            MultipartStep::PartStart { consumed } => {
+                parts += 1;
+                pos += consumed;
+            }
+            MultipartStep::Body { data, consumed } => {
+                body_bytes += data.len();
+                pos += consumed;
+            }
+            MultipartStep::Done { .. } => break,
+            MultipartStep::Incomplete { consumed } => {
+                pos += consumed;
+                if consumed == 0 {
+                    break;
+                }
+            }
+            MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } => pos += consumed,
+        }
+    }
+    Ok((parts, body_bytes))
+}
+
+#[cfg(feature = "alloc")]
+const G1: &[u8] = &[
+    31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 243, 72, 205, 201, 201, 215, 81, 200, 77, 44, 74, 202, 40, 41, 41, 80, 40, 46, 41, 74, 77, 204, 205, 204, 75, 87, 72, 206, 79, 73, 77, 86, 84, 240, 24, 85, 48, 170, 128,
+    190, 10, 0, 134, 165, 12, 232, 148, 2, 0, 0,
+];
+#[cfg(feature = "alloc")]
+const BOMB: &[u8] = &[
+    31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 237, 193, 1, 1, 0, 0, 0, 128, 144, 254, 175, 238, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 106, 235, 142, 151, 215, 0, 0, 1, 0,
+];
+
+#[cfg(feature = "alloc")]
+fn run_codec_chunked<C: StreamCodec>(codec: &mut C, input: &[u8], in_step: usize, out_step: usize) -> Result<Vec<u8>, CodecError> {
+    let (mut out, mut tmp, mut pos) = (Vec::new(), vec![0u8; out_step], 0usize);
+    loop {
+        let end = (pos + in_step).min(input.len());
+        let is_eof = end == input.len();
+        let p = codec.process(&input[pos..end], &mut tmp, is_eof)?;
+        pos += p.consumed;
+        out.extend_from_slice(&tmp[..p.produced]);
+        if p.finished {
+            return Ok(out);
+        }
+        if p.consumed == 0 && p.produced == 0 && is_eof {
+            return Err(CodecError::UnexpectedEof);
+        }
+    }
+}
+
 #[test]
 fn crc32_and_adler32_reference_vectors() {
     // RFC 1952 / ISO 3309 standard check value for "123456789"
@@ -97,26 +151,7 @@ fn multipart_duplicate_content_disposition_and_lossless_header_into() {
     // Duplicate Content-Disposition within a single part must be rejected.
     let wire = b"--b\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Disposition: form-data; name=\"admin\"\r\n\r\nhi\r\n--b--\r\n";
     let mut dec = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
-    let mut pos = 0;
-    let mut got_err = None;
-    while pos < wire.len() {
-        match dec.step(&wire[pos..]) {
-            Ok(
-                MultipartStep::PartStart { consumed }
-                | MultipartStep::Header { consumed, .. }
-                | MultipartStep::HeadersEnd { consumed }
-                | MultipartStep::Body { consumed, .. }
-                | MultipartStep::PartEnd { consumed }
-                | MultipartStep::Done { consumed },
-            ) => pos += consumed,
-            Ok(MultipartStep::Incomplete { .. }) => break,
-            Err(e) => {
-                got_err = Some(e);
-                break;
-            }
-        }
-    }
-    assert_eq!(got_err, Some(MultipartError::InvalidContentDisposition));
+    assert_eq!(drive_mp(wire, |s| dec.step(s)), Err(MultipartError::InvalidContentDisposition));
 
     // Unified boundary escape rejection
     let ct = b"multipart/form-data; boundary=\"ab\\-cd\"";
@@ -158,22 +193,7 @@ fn multipart_cached_kmp_fallback_across_parts_and_reset() {
     push(&mut wire, &mut w, b"\r\n--aaaaaab--\r\n");
 
     for _round in 0..2 {
-        let mut pos = 0;
-        let mut body_bytes = 0usize;
-        while pos < w {
-            match dec.step(&wire[pos..w]).unwrap() {
-                MultipartStep::Body { data, consumed } => {
-                    body_bytes += data.len();
-                    pos += consumed;
-                }
-                MultipartStep::Done { .. } => {
-                    break;
-                }
-                MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } | MultipartStep::Incomplete { consumed } => {
-                    pos += consumed
-                }
-            }
-        }
+        let (_, body_bytes) = drive_mp(&wire[..w], |s| dec.step(s)).unwrap();
         assert!(dec.is_done());
         assert_eq!(body_bytes, 80 * 11);
         dec.reset();
@@ -185,6 +205,7 @@ mod alloc_tests {
     extern crate alloc;
     use alloc::vec::Vec;
 
+    use super::{drive_mp, run_codec_chunked as decode_chunked, BOMB, G1};
     use marbhttp_body::body::{Body, BodyFrame, Full};
     use marbhttp_body::codec::{BoundedDecoder, CodecBody, CodecError, DecompressionGuardConfig, DeflateDecoder, GzipDecoder, StreamCodec, ZlibDecoder};
     use marbhttp_body::multipart::{collect_multipart_bounded, MultipartConfig, MultipartConstraints, MultipartDecoder, MultipartError};
@@ -192,39 +213,12 @@ mod alloc_tests {
     // Independent Python zlib/gzip reference vectors
     const Z1: &[u8] =
         &[120, 218, 243, 72, 205, 201, 201, 215, 81, 200, 77, 44, 74, 202, 40, 41, 41, 80, 40, 46, 41, 74, 77, 204, 205, 204, 75, 87, 72, 206, 79, 73, 77, 86, 84, 240, 24, 85, 48, 170, 128, 190, 10, 0, 47, 90, 238, 93];
-    const G1: &[u8] = &[
-        31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 243, 72, 205, 201, 201, 215, 81, 200, 77, 44, 74, 202, 40, 41, 41, 80, 40, 46, 41, 74, 77, 204, 205, 204, 75, 87, 72, 206, 79, 73, 77, 86, 84, 240, 24, 85, 48, 170, 128,
-        190, 10, 0, 134, 165, 12, 232, 148, 2, 0, 0,
-    ];
     const RAW2: &[u8] = &[11, 201, 72, 85, 40, 44, 205, 76, 206, 86, 72, 42, 202, 47, 207, 83, 72, 203, 175, 80, 200, 42, 205, 45, 40, 86, 200, 47, 75, 45, 82, 40, 1, 74, 231, 36, 86, 85, 42, 164, 228, 167, 235, 1, 0];
     const DYN_RAW: &[u8] = &[
         237, 205, 75, 14, 194, 32, 24, 4, 224, 189, 167, 248, 157, 53, 38, 214, 183, 156, 195, 157, 49, 6, 133, 210, 106, 203, 143, 64, 125, 180, 241, 238, 114, 10, 87, 221, 205, 100, 50, 249, 6, 212, 26, 178, 16, 112,
         170, 53, 144, 80, 141, 175, 20, 4, 146, 178, 17, 242, 136, 82, 197, 148, 107, 111, 2, 207, 180, 241, 57, 58, 62, 199, 164, 113, 18, 104, 163, 205, 143, 67, 101, 232, 209, 213, 215, 59, 93, 2, 191, 28, 149, 252,
         166, 91, 215, 250, 72, 252, 52, 129, 82, 158, 27, 213, 127, 72, 179, 165, 121, 177, 88, 174, 214, 155, 237, 110, 63, 197, 119, 50, 140, 246, 104, 255, 201, 254, 1,
     ];
-    const BOMB: &[u8] = &[
-        31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 237, 193, 1, 1, 0, 0, 0, 128, 144, 254, 175, 238, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 106, 235, 142, 151, 215, 0, 0, 1, 0,
-    ];
-
-    fn decode_chunked<C: StreamCodec>(codec: &mut C, input: &[u8], in_step: usize, out_step: usize) -> Result<Vec<u8>, CodecError> {
-        let mut out = Vec::new();
-        let mut tmp = alloc::vec![0u8; out_step];
-        let mut pos = 0;
-        loop {
-            let end = (pos + in_step).min(input.len());
-            let is_eof = end == input.len();
-            let p = codec.process(&input[pos..end], &mut tmp, is_eof)?;
-            pos += p.consumed;
-            out.extend_from_slice(&tmp[..p.produced]);
-            if p.finished {
-                return Ok(out);
-            }
-            if p.consumed == 0 && p.produced == 0 && is_eof {
-                return Err(CodecError::UnexpectedEof);
-            }
-        }
-    }
 
     #[test]
     fn deflate_zlib_gzip_stored_fixed_dynamic_and_byte_streaming() {
@@ -312,43 +306,12 @@ mod alloc_tests {
 
         let wire_ok = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &escaped_name, b"\"\r\n\r\n1234\r\n--b--\r\n"].concat();
         let mut dec = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
-        let mut pos = 0;
-        while pos < wire_ok.len() {
-            let step = dec.step_with_constraints(&wire_ok[pos..], &c).unwrap();
-            match step {
-                marbhttp_body::multipart::MultipartStep::Done { .. } => break,
-                marbhttp_body::multipart::MultipartStep::PartStart { consumed }
-                | marbhttp_body::multipart::MultipartStep::Header { consumed, .. }
-                | marbhttp_body::multipart::MultipartStep::HeadersEnd { consumed }
-                | marbhttp_body::multipart::MultipartStep::Body { consumed, .. }
-                | marbhttp_body::multipart::MultipartStep::PartEnd { consumed }
-                | marbhttp_body::multipart::MultipartStep::Incomplete { consumed } => pos += consumed,
-            }
-        }
+        drive_mp(&wire_ok, |s| dec.step_with_constraints(s, &c)).unwrap();
         assert!(dec.is_done());
 
         let wire_too_big = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &escaped_name, b"\"\r\n\r\n12345\r\n--b--\r\n"].concat();
         dec.reset();
-        let mut pos = 0;
-        let mut err = None;
-        while pos < wire_too_big.len() {
-            match dec.step_with_constraints(&wire_too_big[pos..], &c) {
-                Ok(
-                    marbhttp_body::multipart::MultipartStep::PartStart { consumed }
-                    | marbhttp_body::multipart::MultipartStep::Header { consumed, .. }
-                    | marbhttp_body::multipart::MultipartStep::HeadersEnd { consumed }
-                    | marbhttp_body::multipart::MultipartStep::Body { consumed, .. }
-                    | marbhttp_body::multipart::MultipartStep::PartEnd { consumed }
-                    | marbhttp_body::multipart::MultipartStep::Done { consumed },
-                ) => pos += consumed,
-                Ok(marbhttp_body::multipart::MultipartStep::Incomplete { .. }) => break,
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(err, Some(MultipartError::PartBodyTooLarge));
+        assert_eq!(drive_mp(&wire_too_big, |s| dec.step_with_constraints(s, &c)), Err(MultipartError::PartBodyTooLarge));
 
         // collect_multipart_bounded also rejects duplicate Content-Disposition
         let dup = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nx\r\n--b--\r\n";
@@ -483,20 +446,12 @@ mod std_tests {
         }
 
         // CodecReader gzip decompression + bomb rejection
-        const G1: &[u8] = &[
-            31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 243, 72, 205, 201, 201, 215, 81, 200, 77, 44, 74, 202, 40, 41, 41, 80, 40, 46, 41, 74, 77, 204, 205, 204, 75, 87, 72, 206, 79, 73, 77, 86, 84, 240, 24, 85, 48, 170,
-            128, 190, 10, 0, 134, 165, 12, 232, 148, 2, 0, 0,
-        ];
-        const BOMB: &[u8] = &[
-            31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 237, 193, 1, 1, 0, 0, 0, 128, 144, 254, 175, 238, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 106, 235, 142, 151, 215, 0, 0, 1, 0,
-        ];
-        let mut cr: CodecReader<_, _> = CodecReader::new(Cursor::new(G1), BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new()));
+        let mut cr: CodecReader<_, _> = CodecReader::new(Cursor::new(super::G1), BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new()));
         let mut out = Vec::new();
         cr.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"Hello, marbhttp streaming codec! ".repeat(20));
 
-        let mut bomb_r: CodecReader<_, _> = CodecReader::new(Cursor::new(BOMB), BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new().with_max_expansion_ratio(50).with_ratio_grace_bytes(4096)));
+        let mut bomb_r: CodecReader<_, _> = CodecReader::new(Cursor::new(super::BOMB), BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new().with_max_expansion_ratio(50).with_ratio_grace_bytes(4096)));
         let mut bomb_out = Vec::new();
         let bomb_err = bomb_r.read_to_end(&mut bomb_out).unwrap_err();
         assert_eq!(bomb_err.kind(), ErrorKind::InvalidData);
@@ -527,13 +482,9 @@ mod std_tests {
         assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<CodecError>()), Some(&CodecError::InvalidData));
 
         // Multi-member gzip via CodecReader::read_to_end
-        const G1: &[u8] = &[
-            31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 243, 72, 205, 201, 201, 215, 81, 200, 77, 44, 74, 202, 40, 41, 41, 80, 40, 46, 41, 74, 77, 204, 205, 204, 75, 87, 72, 206, 79, 73, 77, 86, 84, 240, 24, 85, 48, 170,
-            128, 190, 10, 0, 134, 165, 12, 232, 148, 2, 0, 0,
-        ];
-        let mut multi = Vec::with_capacity(G1.len() * 2);
-        multi.extend_from_slice(G1);
-        multi.extend_from_slice(G1);
+        let mut multi = Vec::with_capacity(super::G1.len() * 2);
+        multi.extend_from_slice(super::G1);
+        multi.extend_from_slice(super::G1);
         let mut cr: CodecReader<_, _, 64> = CodecReader::new(Cursor::new(multi), BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new()));
         let mut dec_out = Vec::new();
         let n = cr.read_to_end(&mut dec_out).unwrap();
@@ -600,12 +551,8 @@ fn wave44b_gzip_header_dos_multimember_codec_body_trailers_and_multipart_256_rul
     use alloc::vec::Vec;
     use marbhttp_body::body::{Body, BodyFrame, Full, IterBody, WithTrailers};
     use marbhttp_body::codec::{BoundedDecoder, CodecBody, CodecError, DecompressionGuardConfig, DeflateDecoder, GzipDecoder, StreamCodec, ZlibDecoder};
-    use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules, MultipartStep};
+    use marbhttp_body::multipart::{FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules};
 
-    const G1: &[u8] = &[
-        31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 243, 72, 205, 201, 201, 215, 81, 200, 77, 44, 74, 202, 40, 41, 41, 80, 40, 46, 41, 74, 77, 204, 205, 204, 75, 87, 72, 206, 79, 73, 77, 86, 84, 240, 24, 85, 48, 170, 128,
-        190, 10, 0, 134, 165, 12, 232, 148, 2, 0, 0,
-    ];
     // Minimal empty gzip member (0 output bytes)
     const GZ_EMPTY: &[u8] = &[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -622,73 +569,23 @@ fn wave44b_gzip_header_dos_multimember_codec_body_trailers_and_multipart_256_rul
     assert_eq!(gz_cap2.process(&fcomment_dos, &mut out, false), Err(CodecError::InvalidData));
 
     // Empty-member gzip flood cap (no output produced across repeated headers)
-    let mut empty_flood = Vec::new();
-    for _ in 0..20 {
-        empty_flood.extend_from_slice(GZ_EMPTY);
-    }
+    let empty_flood = GZ_EMPTY.repeat(20);
     let mut gz_flood = GzipDecoder::new().with_max_header_bytes(64);
-    let mut fpos = 0;
-    let mut flood_err = None;
-    while fpos < empty_flood.len() {
-        match gz_flood.process(&empty_flood[fpos..], &mut out, false) {
-            Ok(p) => {
-                fpos += p.consumed;
-                if p.consumed == 0 {
-                    break;
-                }
-            }
-            Err(e) => {
-                flood_err = Some(e);
-                break;
-            }
-        }
-    }
-    assert_eq!(flood_err, Some(CodecError::InvalidData));
+    assert_eq!(run_codec_chunked(&mut gz_flood, &empty_flood, empty_flood.len(), 64), Err(CodecError::InvalidData));
 
     // 2. Multi-member gzip (1-byte input splits, 3-byte output splits) + trailing garbage rejection
-    let mut multi = Vec::new();
-    multi.extend_from_slice(G1);
-    multi.extend_from_slice(G1);
+    let multi = [G1, G1].concat();
     let mut gz = GzipDecoder::new();
-    let mut dec = Vec::new();
-    let mut pos = 0;
-    let mut small_out = [0u8; 3];
-    loop {
-        let end = (pos + 1).min(multi.len());
-        let is_eof = end == multi.len();
-        let p = gz.process(&multi[pos..end], &mut small_out, is_eof).unwrap();
-        pos += p.consumed;
-        dec.extend_from_slice(&small_out[..p.produced]);
-        if p.finished {
-            break;
-        }
-    }
+    let dec = run_codec_chunked(&mut gz, &multi, 1, 3).unwrap();
     assert_eq!(dec, b"Hello, marbhttp streaming codec! ".repeat(40));
     // AlreadyFinished after multi-member EOF
-    assert_eq!(gz.process(b"x", &mut small_out, true), Err(CodecError::AlreadyFinished));
+    assert_eq!(gz.process(b"x", &mut [0u8; 3], true), Err(CodecError::AlreadyFinished));
 
     // Trailing non-gzip garbage after valid member must fail with InvalidData
-    let mut bad_tail = G1.to_vec();
-    bad_tail.extend_from_slice(b"junk");
+    let bad_tail = [G1, b"junk"].concat();
     let mut gz_tail = GzipDecoder::new();
-    let mut tpos = 0;
-    let mut tail_err = None;
+    assert_eq!(run_codec_chunked(&mut gz_tail, &bad_tail, bad_tail.len(), 1024), Err(CodecError::InvalidData));
     let mut big_out = [0u8; 1024];
-    loop {
-        match gz_tail.process(&bad_tail[tpos..], &mut big_out, true) {
-            Ok(p) => {
-                tpos += p.consumed;
-                if p.finished {
-                    break;
-                }
-            }
-            Err(e) => {
-                tail_err = Some(e);
-                break;
-            }
-        }
-    }
-    assert_eq!(tail_err, Some(CodecError::InvalidData));
 
     // 3. Previously untested CodecError variants: UnexpectedEof, UnsupportedMethod, AlreadyFinished
     let mut gz_eof = GzipDecoder::new();
@@ -735,46 +632,14 @@ fn wave44b_gzip_header_dos_multimember_codec_body_trailers_and_multipart_256_rul
     let wire = b"--b\r\nContent-Disposition: form-data; name=\"field_000\"\r\n\r\na\r\n--b\r\nContent-Disposition: form-data; name=\"field_255\"\r\n\r\nhello\r\n--b--\r\n";
     let mut mdec = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
     for _ in 0..2 {
-        let mut mpos = 0;
-        let mut parts = 0usize;
-        while mpos < wire.len() {
-            match mdec.step_with_rules(&wire[mpos..], &rules).unwrap() {
-                MultipartStep::PartStart { consumed } => {
-                    parts += 1;
-                    mpos += consumed;
-                }
-                MultipartStep::Done { .. } => break,
-                MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed } | MultipartStep::Incomplete { consumed } => {
-                    mpos += consumed
-                }
-            }
-        }
+        let (parts, _) = drive_mp(wire, |s| mdec.step_with_rules(s, &rules)).unwrap();
         assert!(mdec.is_done());
         assert_eq!(parts, 2);
         mdec.reset();
     }
     // Unlisted field rejected by 256-rule allowlist
     let wire_bad = b"--b\r\nContent-Disposition: form-data; name=\"field_999\"\r\n\r\nx\r\n--b--\r\n";
-    let mut mpos = 0;
-    let mut merr = None;
-    while mpos < wire_bad.len() {
-        match mdec.step_with_rules(&wire_bad[mpos..], &rules) {
-            Ok(
-                MultipartStep::PartStart { consumed }
-                | MultipartStep::Header { consumed, .. }
-                | MultipartStep::HeadersEnd { consumed }
-                | MultipartStep::Body { consumed, .. }
-                | MultipartStep::PartEnd { consumed }
-                | MultipartStep::Done { consumed }
-                | MultipartStep::Incomplete { consumed },
-            ) => mpos += consumed,
-            Err(e) => {
-                merr = Some(e);
-                break;
-            }
-        }
-    }
-    assert_eq!(merr, Some(MultipartError::FieldNotAllowed));
+    assert_eq!(drive_mp(wire_bad, |s| mdec.step_with_rules(s, &rules)), Err(MultipartError::FieldNotAllowed));
 }
 
 #[cfg(feature = "alloc")]
@@ -782,23 +647,19 @@ fn wave44b_gzip_header_dos_multimember_codec_body_trailers_and_multipart_256_rul
 fn dynamic_huffman_roundtrip_stored_fallback_multiblock_and_reset() {
     use marbhttp_body::codec::{CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder};
 
-    fn run_codec<C: StreamCodec>(codec: &mut C, input: &[u8], in_step: usize, out_cap: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut scratch = vec![0u8; out_cap];
-        let mut off = 0;
+    let run_codec = |codec: &mut dyn StreamCodec, input: &[u8], in_step: usize, out_cap: usize| -> Vec<u8> {
+        let (mut out, mut scratch, mut off) = (Vec::new(), vec![0u8; out_cap], 0usize);
         loop {
             let end = (off + in_step).min(input.len());
-            let is_eof = end == input.len();
-            let p = codec.process(&input[off..end], &mut scratch, is_eof).unwrap();
+            let p = codec.process(&input[off..end], &mut scratch, end == input.len()).unwrap();
             off += p.consumed;
             out.extend_from_slice(&scratch[..p.produced]);
             if p.finished {
-                break;
+                return out;
             }
             assert!(p.consumed > 0 || p.produced > 0, "codec stalled");
         }
-        out
-    }
+    };
 
     // 1. Structured JSON (~64 KiB) — exercises Dynamic Huffman emission and high compression ratio
     let mut json = Vec::new();
