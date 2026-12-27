@@ -55,36 +55,44 @@ const LINE_SAW_RS: u8 = 2;
 const LINE_SAW_BOM: u8 = 4;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 
-#[inline]
-fn scan_line_fused<const CHECK_RS: bool>(bytes: &[u8]) -> (Option<usize>, bool, bool) {
-    let mut i = 0usize;
-    let mut non_ascii = false;
-    let mut saw_rs = false;
+#[inline(always)]
+fn word_delim_mask<const CHECK_CR: bool, const CHECK_RS: bool>(w: u64) -> u64 {
+    word_has_mask(w, b'\n') | if CHECK_CR { word_has_mask(w, b'\r') } else { 0 } | if CHECK_RS { word_has_mask(w, RS) } else { 0 }
+}
+
+#[inline(always)]
+fn scan_swar_prefix<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (usize, bool) {
+    let (mut i, mut non_ascii) = (0usize, false);
     let (chunks32, _) = bytes.as_chunks::<32>();
     for ch in chunks32 {
         let w0 = u64::from_ne_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
         let w1 = u64::from_ne_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
         let w2 = u64::from_ne_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]);
         let w3 = u64::from_ne_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]);
-        let m = word_has_mask(w0, b'\n')
-            | word_has_mask(w1, b'\n')
-            | word_has_mask(w2, b'\n')
-            | word_has_mask(w3, b'\n')
-            | if CHECK_RS { word_has_mask(w0, RS) | word_has_mask(w1, RS) | word_has_mask(w2, RS) | word_has_mask(w3, RS) } else { 0 };
-        if m != 0 {
+        if (word_delim_mask::<CHECK_CR, CHECK_RS>(w0) | word_delim_mask::<CHECK_CR, CHECK_RS>(w1) | word_delim_mask::<CHECK_CR, CHECK_RS>(w2) | word_delim_mask::<CHECK_CR, CHECK_RS>(w3)) != 0 {
             break;
         }
-        non_ascii |= ((w0 | w1 | w2 | w3) & SWAR_HI) != 0;
+        if TRACK_ASCII {
+            non_ascii |= ((w0 | w1 | w2 | w3) & SWAR_HI) != 0;
+        }
         i += 32;
     }
     while i + 8 <= bytes.len() {
         let w = u64::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
-        if (word_has_mask(w, b'\n') | if CHECK_RS { word_has_mask(w, RS) } else { 0 }) != 0 {
+        if word_delim_mask::<CHECK_CR, CHECK_RS>(w) != 0 {
             break;
         }
-        non_ascii |= (w & SWAR_HI) != 0;
+        if TRACK_ASCII {
+            non_ascii |= (w & SWAR_HI) != 0;
+        }
         i += 8;
     }
+    (i, non_ascii)
+}
+
+#[inline]
+fn scan_line_fused<const CHECK_RS: bool>(bytes: &[u8]) -> (Option<usize>, bool, bool) {
+    let ((mut i, mut non_ascii), mut saw_rs) = (scan_swar_prefix::<false, CHECK_RS, true>(bytes), false);
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\n' {
@@ -101,41 +109,7 @@ fn scan_line_fused<const CHECK_RS: bool>(bytes: &[u8]) -> (Option<usize>, bool, 
 
 #[inline]
 fn scan_outbound_fused<const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (bool, bool) {
-    let mut i = 0usize;
-    let mut non_ascii = false;
-    let (chunks32, _) = bytes.as_chunks::<32>();
-    for ch in chunks32 {
-        let w0 = u64::from_ne_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
-        let w1 = u64::from_ne_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
-        let w2 = u64::from_ne_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]);
-        let w3 = u64::from_ne_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]);
-        let m = word_has_mask(w0, b'\n')
-            | word_has_mask(w1, b'\n')
-            | word_has_mask(w2, b'\n')
-            | word_has_mask(w3, b'\n')
-            | word_has_mask(w0, b'\r')
-            | word_has_mask(w1, b'\r')
-            | word_has_mask(w2, b'\r')
-            | word_has_mask(w3, b'\r')
-            | if CHECK_RS { word_has_mask(w0, RS) | word_has_mask(w1, RS) | word_has_mask(w2, RS) | word_has_mask(w3, RS) } else { 0 };
-        if m != 0 {
-            return (true, non_ascii);
-        }
-        if TRACK_ASCII {
-            non_ascii |= ((w0 | w1 | w2 | w3) & SWAR_HI) != 0;
-        }
-        i += 32;
-    }
-    while i + 8 <= bytes.len() {
-        let w = u64::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
-        if (word_has_mask(w, b'\n') | word_has_mask(w, b'\r') | if CHECK_RS { word_has_mask(w, RS) } else { 0 }) != 0 {
-            return (true, non_ascii);
-        }
-        if TRACK_ASCII {
-            non_ascii |= (w & SWAR_HI) != 0;
-        }
-        i += 8;
-    }
+    let (mut i, mut non_ascii) = scan_swar_prefix::<true, CHECK_RS, TRACK_ASCII>(bytes);
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\n' || b == b'\r' || (CHECK_RS && b == RS) {

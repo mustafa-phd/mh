@@ -80,70 +80,26 @@ marbhttp_body::define_body_error!(
     }
 );
 
-/// Slow-body and trickle-read protection policy enforcing idle timeouts, total deadlines, and minimum throughput.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BodyTimeoutConfig {
-    /// Maximum time allowed between consecutive progress events with non-zero bytes (default: 15 seconds).
-    pub idle_timeout: Option<Duration>,
-    /// Maximum total wall-clock time allowed for receiving the entire body (default: 60 seconds).
-    pub total_deadline: Option<Duration>,
-    /// Minimum average throughput in bytes per second enforced after `throughput_grace` (`0` disables; default: 1024 B/s).
-    pub min_bytes_per_sec: u64,
-    /// Initial grace period before `min_bytes_per_sec` is enforced (default: 5 seconds).
-    pub throughput_grace: Duration,
-}
+marbhttp_body::define_config_builders!(
+    #[doc = "Slow-body and trickle-read protection policy enforcing idle timeouts, total deadlines, and minimum throughput."]
+    BodyTimeoutConfig {
+        idle_timeout: Option<Duration> = Some(Duration::from_secs(15)) => with_idle_timeout : "Maximum time allowed between consecutive progress events with non-zero bytes (default: 15 seconds).",
+        total_deadline: Option<Duration> = Some(Duration::from_secs(60)) => with_total_deadline : "Maximum total wall-clock time allowed for receiving the entire body (default: 60 seconds).",
+        min_bytes_per_sec: u64 = 1024 => with_min_bytes_per_sec : "Minimum average throughput in bytes per second enforced after `throughput_grace` (`0` disables; default: 1024 B/s).",
+        throughput_grace: Duration = Duration::from_secs(5) => with_throughput_grace : "Initial grace period before `min_bytes_per_sec` is enforced (default: 5 seconds).",
+    }
+);
 
 impl BodyTimeoutConfig {
-    /// Creates a new hardened timeout configuration (15s idle timeout, 60s total deadline, 1024 B/s after 5s grace).
-    #[inline(always)]
-    pub const fn new() -> Self {
-        Self { idle_timeout: Some(Duration::from_secs(15)), total_deadline: Some(Duration::from_secs(60)), min_bytes_per_sec: 1024, throughput_grace: Duration::from_secs(5) }
-    }
-
     /// Creates a configuration with all timeout and throughput checks disabled.
     #[inline(always)]
     pub const fn disabled() -> Self {
         Self { idle_timeout: None, total_deadline: None, min_bytes_per_sec: 0, throughput_grace: Duration::ZERO }
     }
 
-    /// Configures the maximum idle time allowed without receiving body bytes.
-    #[inline(always)]
-    pub const fn with_idle_timeout(mut self, idle_timeout: Option<Duration>) -> Self {
-        self.idle_timeout = idle_timeout;
-        self
-    }
-
-    /// Configures the maximum total wall-clock deadline for receiving the entire body.
-    #[inline(always)]
-    pub const fn with_total_deadline(mut self, total_deadline: Option<Duration>) -> Self {
-        self.total_deadline = total_deadline;
-        self
-    }
-
-    /// Configures the minimum average throughput in bytes per second (`0` disables throughput enforcement).
-    #[inline(always)]
-    pub const fn with_min_bytes_per_sec(mut self, min_bytes_per_sec: u64) -> Self {
-        self.min_bytes_per_sec = min_bytes_per_sec;
-        self
-    }
-
-    /// Configures the initial grace period before `min_bytes_per_sec` is enforced.
-    #[inline(always)]
-    pub const fn with_throughput_grace(mut self, throughput_grace: Duration) -> Self {
-        self.throughput_grace = throughput_grace;
-        self
-    }
-
     #[inline(always)]
     const fn is_disabled(&self) -> bool {
         self.idle_timeout.is_none() && self.total_deadline.is_none() && self.min_bytes_per_sec == 0
-    }
-}
-
-impl Default for BodyTimeoutConfig {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -188,10 +144,7 @@ impl BodyTimeoutGuard {
     /// Resets timestamps, byte counters, and any latched error while preserving configuration.
     #[inline(always)]
     pub fn reset(&mut self) {
-        self.started_at = None;
-        self.last_progress_at = None;
-        self.bytes_received = 0;
-        self.latched = None;
+        *self = Self::new(self.config);
     }
 
     #[cold]
@@ -214,9 +167,6 @@ impl BodyTimeoutGuard {
 
     #[inline]
     fn check_deadlines(&mut self, now: Duration) -> Result<Duration, BodyTimeoutError> {
-        if let Some(err) = self.latched {
-            return Err(err);
-        }
         let started = *self.started_at.get_or_insert(now);
         let last = *self.last_progress_at.get_or_insert(now);
         let total_elapsed = now.saturating_sub(started);
