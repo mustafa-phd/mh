@@ -184,7 +184,23 @@ pub mod varint {
     #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`, returning bytes written."]
     #[inline(always)]
     pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, H3Error> {
-        shared::encode_varint(v, out).map_err(map_varint_err)
+        if v <= MAX_VARINT_2B {
+            if v <= MAX_VARINT_1B {
+                *out.first_mut().ok_or(H3Error::BufferTooSmall)? = v as u8;
+                return Ok(1);
+            }
+            *out.first_chunk_mut::<2>().ok_or(H3Error::BufferTooSmall)? = ((v as u16) | 0x4000).to_be_bytes();
+            return Ok(2);
+        }
+        if v <= MAX_VARINT_4B {
+            *out.first_chunk_mut::<4>().ok_or(H3Error::BufferTooSmall)? = ((v as u32) | 0x8000_0000).to_be_bytes();
+            return Ok(4);
+        }
+        if v <= MAX_VARINT {
+            *out.first_chunk_mut::<8>().ok_or(H3Error::BufferTooSmall)? = (v | 0xc000_0000_0000_0000).to_be_bytes();
+            return Ok(8);
+        }
+        Err(H3Error::VarIntOverflow)
     }
     #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`]."]
     #[inline(always)]

@@ -8,6 +8,9 @@ fn bidi_write_order(tr: &common::MockTransport) -> Vec<u64> {
 fn setup_driver_pair(cfg: marbhttp_h3::H3Config) -> (marbhttp_h3::H3TransportDriver, common::MockTransport, marbhttp_h3::H3TransportDriver, common::MockTransport) {
     wt::setup_driver_pair(cfg, cfg)
 }
+fn wt_cfg(max_sessions: u64) -> marbhttp_h3::H3Config {
+    marbhttp_h3::H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(max_sessions)
+}
 
 mod priority_origin {
     use crate::common::MockTransport;
@@ -1173,13 +1176,7 @@ mod security_dos_and_uni_isolation {
 
     #[test]
     fn webtransport_id_varint_single_bind_initiator_and_collision_guards() {
-        let cfg = H3Config::new()
-            .with_enable_connect_protocol(true)
-            .with_enable_h3_datagram(true)
-            .with_enable_webtransport(true)
-            .with_webtransport_max_sessions(4)
-            .with_qpack_max_table_capacity(4096)
-            .with_qpack_blocked_streams(4);
+        let cfg = crate::wt_cfg(4).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
         let (mut s, over, wt_bidi_hdr) = (srv_cfg(cfg), 1u64 << 62, [0x40, 0x41, 0x00]);
         assert_eq!(s.register_webtransport_session(over), Err(H3Error::IdError));
         s.register_webtransport_session(0).unwrap();
@@ -1392,19 +1389,14 @@ mod security_dos_and_uni_isolation {
 
     #[test]
     fn server_wt_bidi_stream_1_succeeds_after_client_stream_0_finishes() {
-        let (mut cdrv, mut ctr, mut sdrv, mut str_tr) =
-            crate::setup_driver_pair(H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(4));
+        let (mut cdrv, mut ctr, mut sdrv, mut str_tr) = crate::setup_driver_pair(crate::wt_cfg(4));
         cdrv.send_request(&mut ctr, 0, &req4(b"GET", b"wt-collide.example", b"/"), None, true).unwrap();
         let (req0, fin0) = crate::common::bidi_stream(&ctr.bidi, 0);
         feed_bidi_ok(&mut sdrv, &mut str_tr, 0, &req0, fin0).unwrap();
         sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], Some(b"ok"), true).unwrap();
         let (resp0, rfin0) = crate::common::bidi_stream(&str_tr.bidi, 0);
         feed_bidi_ok(&mut cdrv, &mut ctr, 0, &resp0, rfin0).unwrap();
-
-        cdrv.send_request(&mut ctr, 4, &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt-collide.example"), (b":path", b"/wt")], None, false).unwrap();
-        feed_bidi_ok(&mut sdrv, &mut str_tr, 4, &crate::common::bidi_stream(&ctr.bidi, 4).0, false).unwrap();
-        sdrv.send_response(&mut str_tr, 4, &[(b":status", b"200")], None, false).unwrap();
-        feed_bidi_ok(&mut cdrv, &mut ctr, 4, &crate::common::bidi_stream(&str_tr.bidi, 4).0, false).unwrap();
+        crate::wt::open_wt_session(&mut cdrv, &mut ctr, &mut sdrv, &mut str_tr, 4, b"wt-collide.example", b"/wt");
 
         sdrv.open_webtransport_bidi_stream(&mut str_tr, 1, 4).unwrap();
         sdrv.send_webtransport_bidi_data(&mut str_tr, 1, b"server-wt-hello", true).unwrap();
@@ -1420,11 +1412,8 @@ mod security_dos_and_uni_isolation {
 
     #[test]
     fn push_and_wt_public_api_coverage() {
-        let (mut cdrv, mut ctr, mut sdrv, mut str_tr) =
-            crate::setup_driver_pair(H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(4));
-        cdrv.send_request(&mut ctr, 0, &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"drain.example"), (b":path", b"/s")], None, false).unwrap();
-        feed_bidi_ok(&mut sdrv, &mut str_tr, 0, &crate::common::bidi_stream(&ctr.bidi, 0).0, false).unwrap();
-        sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], None, false).unwrap();
+        let (mut cdrv, mut ctr, mut sdrv, mut str_tr) = crate::setup_driver_pair(crate::wt_cfg(4));
+        crate::wt::open_wt_session(&mut cdrv, &mut ctr, &mut sdrv, &mut str_tr, 0, b"drain.example", b"/s");
         assert!(!sdrv.connection().is_webtransport_session_draining(0));
         sdrv.connection_mut().drain_webtransport_session(0);
         assert!(sdrv.connection().is_webtransport_session_draining(0));
