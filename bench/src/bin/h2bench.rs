@@ -312,6 +312,12 @@ fn run_all(r: &mut TableRunner, p: &H2Payloads) {
         let (c, h, n) = H2Connection::from_h2c_upgrade(h2_cfg, black_box(HTTP1_UPGRADE)).unwrap();
         n + h.header_count + c.remote_initial_window_size() as usize
     });
+    let mut h2c_pooled = H2Connection::new(h2_cfg);
+    let _ = h2c_pooled.from_h2c_upgrade_into(h2_cfg, HTTP1_UPGRADE).unwrap();
+    r.run("h2c_upgrade_pooled", "h2c upgrade pooled (from_h2c_upgrade_into)", HTTP1_UPGRADE.len(), 1, || {
+        let (h, n) = h2c_pooled.from_h2c_upgrade_into(h2_cfg, black_box(HTTP1_UPGRADE)).unwrap();
+        n + h.header_count + h2c_pooled.remote_initial_window_size() as usize
+    });
     let (mut dec_vlit, mut dec_vdyn, mut enc_vlit, mut enc_vdyn, mut vidx) = (HpackDecoder::default(), HpackDecoder::default(), HpackEncoder::new(0), HpackEncoder::default(), 0usize);
     hpack_dec(&mut dec_vdyn, &p.varied_dyn_init, &mut scratch);
     enc_vdyn.encode_into(&REQ_HEADERS[..8], &mut enc_buf);
@@ -425,6 +431,7 @@ mod tests {
                 "h2c_detect_preface",
                 "h2c_detect_http1",
                 "h2c_upgrade",
+                "h2c_upgrade_pooled",
                 "hpack_varied_decode_lit",
                 "hpack_varied_decode_dyn",
                 "hpack_varied_encode_lit",

@@ -194,6 +194,7 @@ impl H2Connection {
                 self.record_local_reset(stream_id);
                 Ok(w)
             }
+            PendingReply::RstStreamAndConnWindowUpdate(stream_id, error_code) => self.emit_rst_and_conn_window_update(stream_id, error_code, out),
             PendingReply::GoAway(last_stream_id, error_code, debug_data) => self.send_goaway(last_stream_id, error_code, debug_data, out),
             PendingReply::ConnWindowUpdate => self.release_capacity_inner(0, 0, 0, out),
         }
@@ -252,7 +253,12 @@ impl H2Connection {
         }
         let payload = &rest[..length as usize];
         let need = match raw.ty() {
-            0 if length > 0 && raw.sid != 0 && self.streams.get(raw.sid).is_none() && (self.is_goaway_refused(raw.sid) || self.is_locally_reset(raw.sid)) => 13,
+            0 if length > 0 && raw.sid != 0 => match self.streams.get(raw.sid) {
+                None if self.is_goaway_refused(raw.sid) || self.is_locally_reset(raw.sid) => 13,
+                None if self.is_known_closed(raw.sid) && self.closed_stream_error(raw.sid).is_some_and(|e| e.is_stream_error()) => 26,
+                Some(e) if (length as i32) <= self.conn_recv_window && (e.state == StreamState::HalfClosedRemote || (e.state.has_active_recv_window() && e.headers_received() && (length as i32) > e.recv_window)) => 26,
+                _ => return true,
+            },
             4 if (raw.flags & FrameFlags::ACK) == 0 => 9,
             6 if (raw.flags & FrameFlags::ACK) == 0 => 17,
             6 if length == 8 && self.timers().and_then(|t| t.graceful_shutdown_ping).is_some_and(|p| payload == p) => 17,
@@ -320,7 +326,13 @@ impl H2Connection {
     #[inline(never)]
     fn finish_feed_into_err(&mut self, error: H2Error, consumed: usize, prev_written: usize, out: &mut (impl ByteSink + ?Sized)) -> FeedError {
         let reply = if error.is_stream_error() {
-            self.take_last_stream_error().map(|c| PendingReply::RstStream(c.stream_id, c.error_code))
+            let release = self.pending_conn_release() > 0;
+            match self.take_last_stream_error() {
+                Some(c) if release => Some(PendingReply::RstStreamAndConnWindowUpdate(c.stream_id, c.error_code)),
+                Some(c) => Some(PendingReply::RstStream(c.stream_id, c.error_code)),
+                None if release => Some(PendingReply::ConnWindowUpdate),
+                None => None,
+            }
         } else if error.is_connection_error() && (self.local_goaway_last_stream_id == GOAWAY_NONE || self.last_remote_stream_id < self.local_goaway_last_stream_id) {
             Some(PendingReply::GoAway(self.last_remote_stream_id, error.error_code(), if error == H2Error::PingStrikeLimitExceeded { b"too_many_pings".as_slice() } else { &[] }))
         } else {
@@ -718,8 +730,10 @@ impl H2Connection {
         let method = if method_bytes == b"HEAD" { RequestMethod::Head } else { RequestMethod::Other };
         let prio = if self.cold.is_none() && self.scratch.priority_value().is_none() { StreamPriority::DEFAULT } else { self.resolve_request_priority(promised_stream_id) };
         self.insert_stream(promised_stream_id, StreamInit { state: StreamState::ReservedRemote, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: prio })?;
+        let base_local_iws = self.active_initial_window_size as i32;
         if let Some(e) = self.streams.get_mut(promised_stream_id) {
             e.set_pushed(true);
+            e.send_window = base_local_iws;
         }
         self.cold_mut().reserved_remote_streams = self.cold_mut().reserved_remote_streams.saturating_add(1);
         Ok(H2Event::PushPromise { stream_id, promised_stream_id, head })
@@ -763,7 +777,20 @@ impl H2Connection {
 
     #[inline]
     fn open_reserved_remote_slot(&mut self, slot: u32) {
-        self.streams.get_slot_mut(slot).state = StreamState::HalfClosedLocal;
+        let (local_iws, remote_iws) = (self.active_initial_window_size, self.remote_initial_window_size);
+        let (sid, delta) = {
+            let e = self.streams.get_slot_mut(slot);
+            let delta = (local_iws as i64) - (e.send_window as i64);
+            e.recv_window = ((e.recv_window as i64) + delta).clamp(i32::MIN as i64, MAX_WINDOW_SIZE as i64) as i32;
+            e.send_window = remote_iws as i32;
+            e.state = StreamState::HalfClosedLocal;
+            (e.sid, delta)
+        };
+        if delta != 0
+            && let Some(w) = self.cold.as_deref_mut().and_then(|c| c.stream_recv_windows.get_mut(sid as u64))
+        {
+            w.active = ((w.active as i64) + delta).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
+        }
         self.dec_reserved_remote_stream();
         self.remote_open_streams += 1;
     }

@@ -418,12 +418,6 @@ impl HeaderBlockScratch {
         Ok(self.block.push_prefixed(name, val_prefix, value))
     }
 
-    #[inline]
-    pub(crate) fn push_raw_lower_name(&mut self, name: &[u8], value: &[u8]) -> Result<SpanHeader, H2Error> {
-        self.prep_push_raw(name.len().saturating_add(value.len()))?;
-        Ok(self.block.push_lower_name(name, value))
-    }
-
     #[inline(always)]
     pub(super) fn prepare_inline(&mut self) -> Option<FieldBlockInlineParts<'_>> {
         if self.slow_dirty || self.block.len() > 16 || self.block.inline_parts_mut().is_none() {
@@ -433,9 +427,35 @@ impl HeaderBlockScratch {
     }
 
     #[inline(always)]
-    pub(crate) fn fresh_inline_parts(&mut self) -> Option<FieldBlockInlineParts<'_>> {
+    fn reset_for_fresh_write(&mut self) {
         (self.block_stamp, self.static_len, self.priority_val, self.never_indexed_mask) = (0, 0, SPAN_NONE, 0);
         self.reset_fast_meta();
-        self.block.inline_parts_mut()
+    }
+
+    #[inline(always)]
+    pub(crate) fn begin_h2c_write(&mut self, reserve_buf: usize, reserve_hdrs: usize) -> bool {
+        self.reset_for_fresh_write();
+        if self.block.try_inline_parts_mut().is_some() {
+            true
+        } else {
+            self.block.prepare_heap_with_reserved(reserve_buf, reserve_hdrs, 4);
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
+        self.block.try_inline_parts_mut()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn promote_inline_to_heap(&mut self, buf_len: usize, hdr_len: usize, extra_buf: usize, extra_hdrs: usize) {
+        self.block.promote_inline_to_heap(buf_len, hdr_len, extra_buf, extra_hdrs);
+    }
+
+    #[inline(always)]
+    pub(crate) fn h2c_heap_parts_mut(&mut self) -> (&mut alloc::vec::Vec<u8>, &mut alloc::vec::Vec<SpanHeader>) {
+        self.block.heap_parts_mut()
     }
 }

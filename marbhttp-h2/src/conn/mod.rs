@@ -124,6 +124,14 @@ impl StreamState {
     pub(crate) const fn is_counted_active(self) -> bool {
         matches!(self, Self::Open | Self::HalfClosedRemote | Self::HalfClosedLocal)
     }
+    #[inline(always)]
+    pub(crate) const fn has_active_send_window(self) -> bool {
+        matches!(self, Self::Open | Self::HalfClosedRemote)
+    }
+    #[inline(always)]
+    pub(crate) const fn has_active_recv_window(self) -> bool {
+        matches!(self, Self::Open | Self::HalfClosedLocal)
+    }
 }
 
 doc_struct_enum! {
@@ -272,6 +280,7 @@ pub(crate) struct ColdQueues {
     pub(crate) pending_conn_release: u32,
     pub(super) peer_header_table_size: Option<u32>,
     pub(super) reserved_remote_streams: u32,
+    pub(super) reserved_local_streams: u32,
     pub(crate) clean_stream_completions: u8,
     hash_seed: u64,
     pub(super) continuation: Option<Box<ContinuationState>>,
@@ -791,6 +800,16 @@ impl H2Connection {
         }
     }
     #[inline(always)]
+    pub(super) fn reserved_local_streams(&self) -> u32 {
+        self.cold.as_deref().map_or(0, |c| c.reserved_local_streams)
+    }
+    #[inline(always)]
+    pub(super) fn dec_reserved_local_stream(&mut self) {
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.reserved_local_streams = c.reserved_local_streams.saturating_sub(1);
+        }
+    }
+    #[inline(always)]
     pub(super) const fn max_reserved_remote_streams(&self) -> u32 {
         match self.active_max_concurrent_streams {
             0 => 0,
@@ -807,6 +826,8 @@ impl H2Connection {
             self.dec_open_stream(sid);
         } else if state == StreamState::ReservedRemote {
             self.dec_reserved_remote_stream();
+        } else if state == StreamState::ReservedLocal {
+            self.dec_reserved_local_stream();
         }
         self.queues.remove_slot(&mut self.streams, slot);
         if self.cold.is_some() {

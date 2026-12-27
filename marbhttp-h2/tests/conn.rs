@@ -1186,13 +1186,19 @@ fn rfc9113_auto_reset_ignores_pipelined_data_and_preserves_rst_budget() {
     assert_eq!(srv.feed_frame_into(&data_f(3, true, b"abcd"), &mut out).unwrap().event, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 3 });
     assert_eq!(collect_frames(&out)[0], Frame::WindowUpdate { stream_id: 0, increment: 4 });
 
-    for (bad_wire, want_err, sid, tail) in [
-        (data_f(1, true, b"toolong"), H2Error::ContentLengthMismatch, 1u32, b"z".as_slice()),
-        (hdr_f(5, false, true, &enc_headers(&[(b":method", b"POST"), (b":path", b"/no-scheme")], 0)), H2Error::InvalidPseudoHeader, 5, b"xy"),
+    for (bad_wire, want_err, want_written, sid, tail) in [
+        (data_f(1, true, b"toolong"), H2Error::ContentLengthMismatch, 26usize, 1u32, b"z".as_slice()),
+        (hdr_f(5, false, true, &enc_headers(&[(b":method", b"POST"), (b":path", b"/no-scheme")], 0)), H2Error::InvalidPseudoHeader, 13, 5, b"xy"),
     ] {
         out.clear();
         let fe = srv.feed_frame_into(&bad_wire, &mut out).unwrap_err();
-        assert_eq!((fe.error, fe.written), (want_err, 13));
+        assert_eq!((fe.error, fe.written), (want_err, want_written));
+        if want_written == 26 {
+            let frames = collect_frames(&out);
+            assert_eq!(frames.len(), 2);
+            assert!(matches!(frames[0], Frame::RstStream { stream_id, .. } if stream_id == sid));
+            assert_eq!(frames[1], Frame::WindowUpdate { stream_id: 0, increment: 7 });
+        }
         out.clear();
         assert_eq!(srv.feed_frame_into(&data_f(sid, true, tail), &mut out).unwrap().event, H2Event::Ignored { frame_type: FrameType::Data, stream_id: sid });
     }
@@ -1574,4 +1580,100 @@ fn trailers_allowlist_large_o1_case_insensitive_accept_and_reject() {
     assert_eq!(validate_h2_trailers_allowlist(&sc, &cfg, &[]), Err(H2Error::ForbiddenHeader));
     sc.clear();
     validate_h2_trailers_allowlist(&sc, &cfg, &[]).unwrap();
+}
+
+#[test]
+fn rejected_data_replenishes_conn_window_and_handles_bounded_sink_atomically() {
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_initial_window_size(64));
+    let start_win = srv.conn_recv_window();
+    let get_blk = enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"win.test"), (b":path", b"/")], 0);
+    let post_blk = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"win.test"), (b":path", b"/up")], 0);
+    let post_cl2 = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"win.test"), (b":path", b"/cl"), (b"content-length", b"2")], 0);
+    let mut out = Vec::new();
+
+    // 1) HalfClosedRemote DATA -> RST_STREAM + conn WINDOW_UPDATE, zero net leak.
+    srv.feed_frame_into(&hdr_f(1, true, true, &get_blk), &mut out).unwrap();
+    out.clear();
+    let fe1 = srv.feed_frame_into(&data_f(1, false, b"abcdefghij"), &mut out).unwrap_err();
+    assert_eq!((fe1.error, fe1.written, srv.conn_recv_window()), (H2Error::StreamClosed, 26, start_win));
+    assert_eq!(collect_frames(&out), vec![Frame::RstStream { stream_id: 1, error_code: ErrorCode::StreamClosed }, Frame::WindowUpdate { stream_id: 0, increment: 10 }]);
+
+    // 2) StreamFlowControlError DATA -> RST_STREAM + conn WINDOW_UPDATE, zero net leak.
+    srv.feed_frame_into(&hdr_f(3, false, true, &post_blk), &mut out).unwrap();
+    out.clear();
+    let over_stream = vec![b'x'; 100];
+    let fe2 = srv.feed_frame_into(&data_f(3, false, &over_stream), &mut out).unwrap_err();
+    assert_eq!((fe2.error, fe2.written, srv.conn_recv_window()), (H2Error::StreamFlowControlError, 26, start_win));
+    assert_eq!(collect_frames(&out), vec![Frame::RstStream { stream_id: 3, error_code: ErrorCode::FlowControlError }, Frame::WindowUpdate { stream_id: 0, increment: 100 }]);
+
+    // 3) Peer-reset closed stream DATA -> RST_STREAM + conn WINDOW_UPDATE, zero net leak.
+    srv.feed_frame_into(&hdr_f(5, false, true, &post_blk), &mut out).unwrap();
+    srv.feed_frame_into(&enc_frame(&Frame::RstStream { stream_id: 5, error_code: ErrorCode::Cancel }), &mut out).unwrap();
+    out.clear();
+    let fe3 = srv.feed_frame_into(&data_f(5, false, b"12345"), &mut out).unwrap_err();
+    assert_eq!((fe3.error, fe3.written, srv.conn_recv_window()), (H2Error::StreamClosed, 26, start_win));
+    assert_eq!(collect_frames(&out), vec![Frame::RstStream { stream_id: 5, error_code: ErrorCode::StreamClosed }, Frame::WindowUpdate { stream_id: 0, increment: 5 }]);
+
+    // 4) Bounded sink (< 26B) on prechecked HalfClosedRemote DATA returns BufferTooSmall cleanly.
+    srv.feed_frame_into(&hdr_f(7, true, true, &get_blk), &mut out).unwrap();
+    let mut tiny_buf = [0u8; 20];
+    let mut tiny = SliceSink::new(&mut tiny_buf);
+    let fe4 = srv.feed_frame_into(&data_f(7, false, b"123456"), &mut tiny).unwrap_err();
+    assert_eq!((fe4.error, fe4.consumed, fe4.written, tiny.as_slice().len(), srv.conn_recv_window()), (H2Error::BufferTooSmall, 0, 0, 0, start_win));
+    out.clear();
+    let fe4_ok = srv.feed_frame_into(&data_f(7, false, b"123456"), &mut out).unwrap_err();
+    assert_eq!((fe4_ok.error, fe4_ok.written, srv.conn_recv_window()), (H2Error::StreamClosed, 26, start_win));
+
+    // 5) Bounded sink (< 26B) on body-length mismatch queues RstStreamAndConnWindowUpdate and drains both atomically without duplicating RST_STREAM.
+    srv.feed_frame_into(&hdr_f(9, false, true, &post_cl2), &mut out).unwrap();
+    let mut tiny2_buf = [0u8; 20];
+    let mut tiny2 = SliceSink::new(&mut tiny2_buf);
+    let fe5 = srv.feed_frame_into(&data_f(9, true, b"toolong"), &mut tiny2).unwrap_err();
+    assert_eq!((fe5.error, fe5.written, tiny2.as_slice().len()), (H2Error::ContentLengthMismatch, 0, 0));
+    out.clear();
+    assert_eq!(srv.drain_pending_into(&mut out).unwrap(), 26);
+    assert_eq!(srv.conn_recv_window(), start_win);
+    assert_eq!(collect_frames(&out), vec![Frame::RstStream { stream_id: 9, error_code: ErrorCode::ProtocolError }, Frame::WindowUpdate { stream_id: 0, increment: 7 }]);
+    out.clear();
+    assert_eq!(srv.drain_pending_into(&mut out).unwrap(), 0);
+}
+
+#[test]
+fn settings_initial_window_size_filters_by_active_stream_state() {
+    // Send-window side: HalfClosedLocal stream with high send_window must NOT cause WindowOverflow on remote IWS increase.
+    let mut cli = H2Connection::new(H2Config::new().with_role(H2Role::Client).with_require_preface(false));
+    let mut out = Vec::new();
+    let req = [(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"iws.test"), (b":path", b"/")];
+    let s_open = cli.send_request(&req, false, &mut out).unwrap();
+    let s_hcl = cli.send_request(&req, true, &mut out).unwrap();
+    assert_eq!((cli.stream_state(s_open), cli.stream_state(s_hcl)), (StreamState::Open, StreamState::HalfClosedLocal));
+
+    // Push s_hcl's inactive send_window close to MAX_WINDOW_SIZE via WINDOW_UPDATE.
+    let big_inc = MAX_WINDOW_SIZE - DEFAULT_INITIAL_WINDOW_SIZE - 10;
+    cli.feed_frame(&enc_frame(&Frame::WindowUpdate { stream_id: s_hcl, increment: big_inc })).unwrap();
+    let hcl_win_before = cli.stream_send_window(s_hcl).unwrap();
+
+    // Increasing remote SETTINGS_INITIAL_WINDOW_SIZE by +1000 would overflow s_hcl if unfiltered, but MUST succeed per RFC 9113 §6.9.2.
+    let new_iws = DEFAULT_INITIAL_WINDOW_SIZE + 1000;
+    cli.feed_frame(&enc_raw_settings(&[(SettingId::InitialWindowSize.as_u16(), new_iws)])).unwrap();
+    assert_eq!(cli.stream_send_window(s_open), Some(new_iws as i64));
+    assert_eq!(cli.stream_send_window(s_hcl), Some(hcl_win_before));
+
+    // Receive-window side: HalfClosedRemote stream with high recv_window must NOT cause WindowOverflow on local IWS increase + ACK.
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+    let post_blk = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"iws.test"), (b":path", b"/rx")], 0);
+    let get_blk = enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"iws.test"), (b":path", b"/hcr")], 0);
+    srv.feed_frame(&hdr_f(1, false, true, &post_blk)).unwrap();
+    srv.feed_frame(&hdr_f(3, true, true, &get_blk)).unwrap();
+    assert_eq!((srv.stream_state(1), srv.stream_state(3)), (StreamState::Open, StreamState::HalfClosedRemote));
+
+    // Push stream 3's inactive recv_window near MAX_WINDOW_SIZE.
+    srv.replenish_recv_window(3, big_inc).unwrap();
+    let hcr_win_before = srv.stream_recv_window(3).unwrap();
+
+    out.clear();
+    srv.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: new_iws }], &mut out).unwrap();
+    srv.feed_frame(&settings_ack()).unwrap();
+    assert_eq!(srv.stream_recv_window(1), Some(new_iws as i64));
+    assert_eq!(srv.stream_recv_window(3), Some(hcr_win_before));
 }

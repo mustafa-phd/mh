@@ -278,9 +278,10 @@ fn o_active_iteration_after_10k_open_close_cycles() {
     let (resp_200, mut out, mut survivors) = (enc_headers(&[(b":status", b"200")], 0), Vec::new(), Vec::new());
     for wave in 0..100u32 {
         let mut batch = Vec::with_capacity(100);
-        for _ in 0..100 {
+        for idx in 0..100 {
             out.clear();
-            batch.push(client.send_request(req, true, &mut out).unwrap());
+            let is_survivor = wave % 20 == 0 && idx == 50;
+            batch.push(client.send_request(req, !is_survivor, &mut out).unwrap());
         }
         for (idx, &sid) in batch.iter().enumerate() {
             if wave % 20 == 0 && idx == 50 {

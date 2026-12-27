@@ -952,17 +952,17 @@ impl StreamTable {
     }
     #[inline]
     pub(crate) fn window_bounds(&self, recv: bool) -> Option<(i32, i32)> {
-        let mut cur = self.active_head()?;
-        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
-        loop {
-            let e = self.get_slot(cur);
-            let w = if recv { e.recv_window } else { e.send_window };
-            (lo, hi) = (lo.min(w), hi.max(w));
-            match self.next_active(cur) {
-                Some(n) => cur = n,
-                None => return Some((lo, hi)),
+        let mut cur = self.active_head();
+        let (mut lo, mut hi, mut any) = (i32::MAX, i32::MIN, false);
+        while let Some(slot) = cur {
+            let e = self.get_slot(slot);
+            if if recv { e.state.has_active_recv_window() } else { e.state.has_active_send_window() } {
+                let w = if recv { e.recv_window } else { e.send_window };
+                (lo, hi, any) = (lo.min(w), hi.max(w), true);
             }
+            cur = self.next_active(slot);
         }
+        any.then_some((lo, hi))
     }
     #[inline]
     pub(crate) fn try_for_each_mut(&mut self, mut f: impl FnMut(&mut StreamEntry) -> Result<(), H2Error>) -> Result<(), H2Error> {
@@ -1206,6 +1206,9 @@ impl StreamQueues {
         while let Some(slot) = cur {
             cur = table.next_active(slot);
             let e = table.get_slot_mut(slot);
+            if !e.state.has_active_send_window() {
+                continue;
+            }
             let was = e.is_writable();
             e.send_window = ((e.send_window as i64) + delta) as i32;
             let now = e.is_writable();
