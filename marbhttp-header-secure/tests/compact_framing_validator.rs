@@ -18,18 +18,12 @@ fn hdr_pair(raw: &[u8], n: &[u8], v: &[u8]) -> Header {
 }
 #[test]
 fn static_luts_and_swar_scanners() {
-    assert_eq!(core::mem::size_of::<HeaderIndex>(), 80);
-    assert_eq!(TOKEN_MAP, TE_TOKEN_CHARS);
-    assert_eq!(*_swar::HEX_LOWER, *b"0123456789abcdef");
-    assert_eq!(*_swar::HEX_UPPER, *b"0123456789ABCDEF");
+    assert_eq!((core::mem::size_of::<HeaderIndex>(), TOKEN_MAP, *_swar::HEX_LOWER, *_swar::HEX_UPPER), (80, TE_TOKEN_CHARS, *b"0123456789abcdef", *b"0123456789ABCDEF"));
     let sample = b"0123456789abcdef:value\r\nnext";
-    assert_eq!(_swar::find_byte_swar(sample, b':'), Some(16));
-    assert_eq!(_swar::find_colon_swar(sample, 0), Some(16));
-    assert_eq!(_swar::find_byte_from_swar(sample, 17, b'v'), Some(17));
-    assert_eq!(_swar::find_byte_from_swar(sample, 17, b'z'), None);
-    assert_eq!(_swar::find_eol_swar(sample, 0), Some(22));
-    assert_eq!(_swar::find_eol_swar(b"abcdefg\nrest", 0), Some(7));
-    assert_eq!(_swar::find_eol_swar(b"no-eol-here-at-all", 0), None);
+    assert_eq!((_swar::find_byte_swar(sample, b':'), _swar::find_colon_swar(sample, 0), _swar::find_byte_from_swar(sample, 17, b'v'), _swar::find_byte_from_swar(sample, 17, b'z')), (Some(16), Some(16), Some(17), None));
+    for (inp, exp) in [(sample.as_slice(), Some(22)), (b"abcdefg\nrest".as_slice(), Some(7)), (b"no-eol-here-at-all".as_slice(), None)] {
+        assert_eq!(_swar::find_eol_swar(inp, 0), exp);
+    }
 }
 #[test]
 fn header_index_80b_multi_slot_tracking() {
@@ -204,34 +198,25 @@ fn outbound_header_validator_streaming_matrix() {
     let cfg = SecureConfig::new().with_allow_extended_connect(true);
     // 1. Standard request with pseudo-headers in non-canonical order, priority, capsule-protocol, and provenance flags.
     let mut req = OutboundHeaderValidator::new(OutboundMode::Request);
-    req.push(b":path", b"/stream", &cfg).unwrap();
-    req.push(b":method", b"POST", &cfg).unwrap();
-    req.push(b":scheme", b"https", &cfg).unwrap();
-    req.push(b":authority", b"example.com", &cfg).unwrap();
-    req.push_regular(b"host", b"EXAMPLE.COM", false, false, &cfg).unwrap();
-    req.push_regular(b"content-length", b"42", false, false, &cfg).unwrap();
-    req.push_regular(b"priority", b"u=1, i", true, false, &cfg).unwrap();
-    req.push_regular(b"capsule-protocol", b"?1", true, false, &cfg).unwrap();
-    req.push_regular(b"x-custom", b"ok", true, false, &cfg).unwrap();
+    for (k, v) in [(b":path".as_slice(), b"/stream".as_slice()), (b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com")] {
+        req.push(k, v, &cfg).unwrap();
+    }
+    for (k, v, nf) in [(b"host".as_slice(), b"EXAMPLE.COM".as_slice(), false), (b"content-length", b"42", false), (b"priority", b"u=1, i", true), (b"capsule-protocol", b"?1", true), (b"x-custom", b"ok", true)] {
+        req.push_regular(k, v, nf, false, &cfg).unwrap();
+    }
     let summary = req.finish(&cfg).unwrap();
-    assert_eq!(summary.method, Some(RequestMethod::Other));
-    assert_eq!(summary.status, None);
-    assert_eq!(summary.content_length, Some(42));
-    assert_eq!(summary.header_count, 9);
-    assert!(!summary.is_extended_connect);
-    assert!(summary.has_priority);
-    assert!(summary.has_capsule_protocol);
+    assert_eq!(
+        (summary.method, summary.status, summary.content_length, summary.header_count, summary.is_extended_connect, summary.has_priority, summary.has_capsule_protocol),
+        (Some(RequestMethod::Other), None, Some(42), 9, false, true, true)
+    );
     assert!(summary.total_list_size > 9 * 32);
     // 2. Extended CONNECT
     let mut ext = OutboundHeaderValidator::new(OutboundMode::Request);
-    ext.push(b":method", b"CONNECT", &cfg).unwrap();
-    ext.push(b":protocol", b"websocket", &cfg).unwrap();
-    ext.push(b":scheme", b"https", &cfg).unwrap();
-    ext.push(b":authority", b"ws.example.com", &cfg).unwrap();
-    ext.push(b":path", b"/chat", &cfg).unwrap();
+    for (k, v) in [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example.com"), (b":path", b"/chat")] {
+        ext.push(k, v, &cfg).unwrap();
+    }
     let ext_sum = ext.finish(&cfg).unwrap();
-    assert_eq!(ext_sum.method, Some(RequestMethod::Connect));
-    assert!(ext_sum.is_extended_connect);
+    assert_eq!((ext_sum.method, ext_sum.is_extended_connect), (Some(RequestMethod::Connect), true));
     // 3. Reject pseudo after regular
     let mut bad_order = OutboundHeaderValidator::new(OutboundMode::Request);
     bad_order.push(b":method", b"GET", &cfg).unwrap();
@@ -246,8 +231,7 @@ fn outbound_header_validator_streaming_matrix() {
     trl.push_regular(b"grpc-status", b"0", false, true, &cfg).unwrap();
     assert_eq!(trl.push_regular(b"host", b"a.com", false, false, &cfg), Err(BinaryHttpError::ForbiddenHeader));
     assert_eq!(trl.push(b":status", b"200", &cfg), Err(BinaryHttpError::InvalidPseudoHeader));
-    let tsum = trl.finish(&cfg).unwrap();
-    assert_eq!(tsum.header_count, 3);
+    assert_eq!(trl.finish(&cfg).unwrap().header_count, 3);
 }
 #[cfg(feature = "alloc")]
 mod alloc_tests {
@@ -516,25 +500,25 @@ mod alloc_tests {
 fn hop_by_hop_and_protected_target_predicates_nostd() {
     use marbhttp_header_secure::{is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header};
     for kh in [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Te, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade] {
-        assert!(is_hop_by_hop_known(kh));
-        assert!(is_hop_by_hop_header(kh.as_bytes()));
+        assert!(is_hop_by_hop_known(kh) && is_hop_by_hop_header(kh.as_bytes()));
     }
-    assert!(is_hop_by_hop_header(b"Keep-Alive"));
-    assert!(is_hop_by_hop_header(b"Proxy-Connection"));
-    assert!(is_hop_by_hop_header(b"Proxy-Authenticate"));
-    assert!(is_hop_by_hop_header(b"PROXY-AUTHORIZATION"));
-    assert!(!is_hop_by_hop_known(KnownHeader::Host));
-    assert!(!is_hop_by_hop_header(b"Authorization"));
-    for name in [b"Forwarded".as_slice(), b"x-forwarded-for", b"X-FORWARDED-HOST", b"X-Forwarded-Proto"] {
-        assert!(is_protected_forwarding_header(name));
-        assert!(is_protected_connection_target(name));
+    for name in [b"Keep-Alive".as_slice(), b"Proxy-Connection", b"Proxy-Authenticate", b"PROXY-AUTHORIZATION"] {
+        assert!(is_hop_by_hop_header(name));
     }
-    for name in [b"Host".as_slice(), b"Content-Length", b"Authorization"] {
-        assert!(!is_protected_forwarding_header(name));
-        assert!(is_protected_connection_target(name));
+    assert!(!is_hop_by_hop_known(KnownHeader::Host) && !is_hop_by_hop_header(b"Authorization"));
+    for (name, fwd, conn) in [
+        (b"Forwarded".as_slice(), true, true),
+        (b"x-forwarded-for", true, true),
+        (b"X-FORWARDED-HOST", true, true),
+        (b"X-Forwarded-Proto", true, true),
+        (b"Host", false, true),
+        (b"Content-Length", false, true),
+        (b"Authorization", false, true),
+        (b"X-Custom-Hop", false, false),
+        (b"Keep-Alive", false, false),
+    ] {
+        assert_eq!((is_protected_forwarding_header(name), is_protected_connection_target(name)), (fwd, conn));
     }
-    assert!(!is_protected_connection_target(b"X-Custom-Hop"));
-    assert!(!is_protected_connection_target(b"Keep-Alive"));
 }
 #[test]
 fn swar_canonical_helper_exports() {

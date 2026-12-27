@@ -145,7 +145,15 @@ enum VacantLoc {
 }
 #[inline(always)]
 fn has_ascii_upper(s: &[u8]) -> bool {
-    s.iter().any(u8::is_ascii_uppercase)
+    let (chunks, rem) = s.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_ne_bytes(c);
+        let lo = w & 0x7f7f_7f7f_7f7f_7f7f;
+        if (lo.wrapping_add(0x3f3f_3f3f_3f3f_3f3f) & !lo.wrapping_add(0x2525_2525_2525_2525) & !w & 0x8080_8080_8080_8080) != 0 {
+            return true;
+        }
+    }
+    rem.iter().any(u8::is_ascii_uppercase)
 }
 #[derive(Clone, Copy)]
 struct ExtendSnap {
