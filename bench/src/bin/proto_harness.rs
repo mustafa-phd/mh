@@ -104,7 +104,7 @@ mod tests {
             for &(m, b, e) in &[("h1", &b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], ExitCode::SUCCESS), ("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", ExitCode::FAILURE), ("uri", b"http://evil.com\\@good.com/", ExitCode::FAILURE), ("range", b"items=0-1", ExitCode::FAILURE), ("chunked", b"ZZ\r\n", ExitCode::FAILURE), ("bogus", b"", ExitCode::from(2))] { assert_eq!(run_stdin_bytes(m, b), e); }
         }
         #[test] fn proto_harness_h2_server_concurrent_and_negative_window() {
-            use bench::loopback::{h2_connect_client, h2c_client_roundtrip, read_h2_frame};
+            use bench::loopback::{h2_connect_and_handshake, h2_connect_client, h2c_client_roundtrip, read_h2_frame};
             use marbhttp_h2::{H2Event, Setting, SettingId};
             use std::io::Write;
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -123,8 +123,7 @@ mod tests {
             assert!(t0.elapsed() < std::time::Duration::from_millis(max_wait_ms), "concurrent H2 connection blocked on idle peer");
             drop(idle);
             // Exercise h2spec 6.9.2.2 negative flow-control window with INITIAL_WINDOW_SIZE=3 -> 1.
-            let (mut c, mut cli, mut w, mut rb) = h2_connect_client(addr).unwrap();
-            for _ in 0..2 { read_h2_frame(&mut c, &mut rb).unwrap(); cli.feed_frame(&rb).unwrap(); }
+            let (mut c, mut cli, mut w, mut rb) = h2_connect_and_handshake(addr).unwrap();
             w.clear();
             cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 3 }], &mut w).unwrap();
             let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"localhost"), (b":path", b"/")], true, &mut w).unwrap();

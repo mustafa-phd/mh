@@ -1,145 +1,400 @@
-use bench::items;
+use bench::{
+    die_arg,
+    diff_oracle::{
+        apply_byte_mutation, log_capped, oracle_mode_seeds, parse_iters_cli as parse_iters, run_http_message_oracle, seed_corpus, verify_static_protocol_invariants, HttpMessageOracle, HttpOracleFailure, RequestOracle,
+        ResponseOracle, Rng, ORACLE_MODES,
+    },
+    DiffReport,
+};
+use std::process::ExitCode;
 
-items! {
-    use std::process::ExitCode;
-    use bench::{die_arg, diff_oracle::{apply_byte_mutation, log_capped, parse_iters_cli as parse_iters, run_http_message_oracle, seed_corpus, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_header_map_invariants, verify_range_parity, verify_static_protocol_invariants, verify_uri_invariants, HttpMessageOracle, HttpOracleFailure, RequestOracle, ResponseOracle, Rng, SEED_BODY, SEED_H2, SEED_H3, SEED_HMAP}, DiffReport};
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct DiffFuzzReport { totals: [usize; 10], agrees: [usize; 10], fails: [usize; 14] }
-    impl DiffReport for DiffFuzzReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DiffFuzzReport {
+    totals: [usize; 10],
+    agrees: [usize; 10],
+    fails: [usize; 14],
+}
 
-    fn push_varint(rng: &mut Rng, out: &mut Vec<u8>, v: u64) {
-        let nm = rng.below(5) == 0;
-        if !nm && v < 64 { out.push(v as u8); } else if !nm && v < 16_384 { out.extend_from_slice(&((v as u16) | 0x4000).to_be_bytes()); }
-        else if v < (1u64 << 30) { out.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes()); } else { out.extend_from_slice(&((v & ((1u64 << 62) - 1)) | 0xc000_0000_0000_0000).to_be_bytes()); }
+impl DiffReport for DiffFuzzReport {
+    fn has_failures(&self) -> bool {
+        self.fails.iter().any(|&c| c > 0)
     }
-    fn gen_http1(rng: &mut Rng, resp: bool, out: &mut Vec<u8>) {
-        const M: &[&[u8]] = &[b"GET", b"POST", b"PUT", b"HEAD", b"DELETE", b"OPTIONS", b"CONNECT", b"PATCH", b"FOO"];
-        const T: &[&[u8]] = &[b"/", b"/v1/items?a=1&b=2", b"/a/b/../c%20d", b"http://example.com:8080/x", b"example.com:443", b"*"];
-        const V: &[&[u8]] = &[b"HTTP/1.1", b"HTTP/1.0", b"HTTP/1.1 ", b"HTTP/2.0"];
-        const C: &[(&[u8], &[u8])] = &[(b"100", b"Continue"), (b"101", b"Switching Protocols"), (b"200", b"OK"), (b"204", b"No Content"), (b"304", b"Not Modified"), (b"404", b"Not Found"), (b"503", b"Service Unavailable")];
-        const RH: &[(&[u8], &[u8])] = &[(b"Host", b"example.com"), (b"Content-Length", b"5"), (b"Content-Length", b"0"), (b"Content-Length", b"+5"), (b"Transfer-Encoding", b"chunked"), (b"Transfer-Encoding", b"gzip, chunked"), (b"Transfer-Encoding", b"chunked, identity"), (b"Connection", b"keep-alive"), (b"Connection", b"Upgrade, HTTP2-Settings"), (b"Upgrade", b"h2c"), (b"HTTP2-Settings", b"AAMAAABkAAQCAAAAAAIAAAAA"), (b"Cache-Control", b"max-age=60, no-cache"), (b"Range", b"bytes=0-499"), (b"X-Trace", b"abc-123")];
-        const SH: &[(&[u8], &[u8])] = &[(b"Content-Length", b"0"), (b"Content-Length", b"12"), (b"Transfer-Encoding", b"chunked"), (b"Connection", b"Upgrade"), (b"Upgrade", b"h2c"), (b"ETag", b"\"v1\""), (b"Cache-Control", b"no-store"), (b"X-Id", b"42")];
-        if resp {
-            let (eol, &(code, reason)) = (if rng.below(12) == 0 { &b"\n"[..] } else { b"\r\n" }, rng.pick(C));
-            for s in [if rng.below(4) == 0 { &b"HTTP/1.0 "[..] } else { b"HTTP/1.1 " }, code, b" ", reason, eol] { out.extend_from_slice(s); }
-            for _ in 0..rng.below(4) { let &(k, v) = rng.pick(SH); for s in [k, b": ", v, eol] { out.extend_from_slice(s); } } out.extend_from_slice(eol);
-        } else {
-            let (sp, eol) = (if rng.below(10) == 0 { &b"\t"[..] } else { b" " }, match rng.below(12) { 0 => &b"\n"[..], 1 => b"\r", _ => b"\r\n" });
-            for s in [*rng.pick(M), sp, *rng.pick(T), sp, *rng.pick(V), eol] { out.extend_from_slice(s); }
-            for _ in 0..1 + rng.below(5) { let &(k, v) = rng.pick(RH); if rng.below(12) == 0 { out.push(if rng.below(2) == 0 { b' ' } else { b'\t' }); } out.extend_from_slice(k); if rng.below(12) == 0 { out.push(b' '); } for s in [&b": "[..], v, eol] { out.extend_from_slice(s); } }
-            out.extend_from_slice(eol); if rng.below(6) == 0 { out.extend_from_slice(b"GET /smug HTTP/1.1\r\nHost: b\r\n\r\n"); }
+}
+
+fn push_varint(rng: &mut Rng, out: &mut Vec<u8>, v: u64) {
+    let nm = rng.below(5) == 0;
+    if !nm && v < 64 {
+        out.push(v as u8);
+    } else if !nm && v < 16_384 {
+        out.extend_from_slice(&((v as u16) | 0x4000).to_be_bytes());
+    } else if v < (1u64 << 30) {
+        out.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
+    } else {
+        out.extend_from_slice(&((v & ((1u64 << 62) - 1)) | 0xc000_0000_0000_0000).to_be_bytes());
+    }
+}
+
+fn gen_http1(rng: &mut Rng, resp: bool, out: &mut Vec<u8>) {
+    const M: &[&[u8]] = &[b"GET", b"POST", b"PUT", b"HEAD", b"DELETE", b"OPTIONS", b"CONNECT", b"PATCH", b"FOO"];
+    const T: &[&[u8]] = &[b"/", b"/v1/items?a=1&b=2", b"/a/b/../c%20d", b"http://example.com:8080/x", b"example.com:443", b"*"];
+    const V: &[&[u8]] = &[b"HTTP/1.1", b"HTTP/1.0", b"HTTP/1.1 ", b"HTTP/2.0"];
+    const C: &[(&[u8], &[u8])] = &[(b"100", b"Continue"), (b"101", b"Switching Protocols"), (b"200", b"OK"), (b"204", b"No Content"), (b"304", b"Not Modified"), (b"404", b"Not Found"), (b"503", b"Service Unavailable")];
+    const RH: &[(&[u8], &[u8])] = &[
+        (b"Host", b"example.com"),
+        (b"Content-Length", b"5"),
+        (b"Content-Length", b"0"),
+        (b"Content-Length", b"+5"),
+        (b"Transfer-Encoding", b"chunked"),
+        (b"Transfer-Encoding", b"gzip, chunked"),
+        (b"Transfer-Encoding", b"chunked, identity"),
+        (b"Connection", b"keep-alive"),
+        (b"Connection", b"Upgrade, HTTP2-Settings"),
+        (b"Upgrade", b"h2c"),
+        (b"HTTP2-Settings", b"AAMAAABkAAQCAAAAAAIAAAAA"),
+        (b"Cache-Control", b"max-age=60, no-cache"),
+        (b"Range", b"bytes=0-499"),
+        (b"X-Trace", b"abc-123"),
+    ];
+    const SH: &[(&[u8], &[u8])] = &[
+        (b"Content-Length", b"0"),
+        (b"Content-Length", b"12"),
+        (b"Transfer-Encoding", b"chunked"),
+        (b"Connection", b"Upgrade"),
+        (b"Upgrade", b"h2c"),
+        (b"ETag", b"\"v1\""),
+        (b"Cache-Control", b"no-store"),
+        (b"X-Id", b"42"),
+    ];
+    if resp {
+        let (eol, &(code, reason)) = (if rng.below(12) == 0 { &b"\n"[..] } else { b"\r\n" }, rng.pick(C));
+        for s in [if rng.below(4) == 0 { &b"HTTP/1.0 "[..] } else { b"HTTP/1.1 " }, code, b" ", reason, eol] {
+            out.extend_from_slice(s);
         }
-    }
-    fn gen_structured(rng: &mut Rng, kind: u8, seeds: &[&[u8]], out: &mut Vec<u8>) {
-        const EXTS: &[&[u8]] = &[b"", b";ext=1", b";q=\"a\\\"b\"", b";bad=\"unterm", b" ;sp=1"];
-        const TRLS: &[&[u8]] = &[b"X-Sig: abc\r\n", b"Content-Length: 5\r\n", b"Host: evil.com\r\n", b"X_Under: 1\r\n"];
-        const RP: &[&[u8]] = &[b"0-499", b"500-999", b"-200", b"9000-", b"10-5", b"-0", b"18446744073709551615-"];
-        const UH: &[&[u8]] = &[b"example.com", b"api.example.com:8443", b"[::1]:8080", b"[2001:db8::1]:443", b"127.0.0.1:80", b"example.com:65536", b"evil.com\\@good.com", b"a@b@c.com"];
-        const UP: &[&[u8]] = &[b"/", b"/v1/items", b"/a/b/../c", b"/a/./b/../c", b"/a//b/..", b"/%2e%2e/x", b"/a%20b%2Fc", b"/bad%ZZ", b"/a b", b"/a\x00b"];
-        const UQ: &[&[u8]] = &[b"", b"?a=1&b=2", b"?empty=&flag", b"?k=%2F"];
-        out.clear();
-        match kind {
-            0 | 1 => gen_http1(rng, kind == 1, out),
-            2 => { let eol = if rng.below(10) == 0 { &b"\n"[..] } else { b"\r\n" }; for _ in 0..rng.below(3) { let sz = rng.below(12) + 1; if rng.below(12) == 0 { out.extend_from_slice(b"10000000000000000"); } else { let _ = std::io::Write::write_fmt(out, format_args!("{sz:x}")); } out.extend_from_slice(rng.pick(EXTS)); out.extend_from_slice(eol); out.extend(std::iter::repeat_n(b'x', if rng.below(10) == 0 { sz.saturating_sub(1) } else { sz })); out.extend_from_slice(eol); } out.extend_from_slice(b"0"); out.extend_from_slice(eol); if rng.below(3) == 0 { out.extend_from_slice(rng.pick(TRLS)); } out.extend_from_slice(eol); if rng.below(6) == 0 { out.extend_from_slice(b"GET /next HTTP/1.1\r\n"); } }
-            3 => match rng.below(4) { 0 => { out.extend_from_slice(b"bytes="); for i in 0..1 + rng.below(3) { if i > 0 { out.extend_from_slice(b", "); } out.extend_from_slice(rng.pick(RP)); } } 1 => _ = std::io::Write::write_fmt(out, format_args!("bytes {}-{}/{}", rng.below(500), 500 + rng.below(500), 1000 + rng.below(500))), 2 => _ = std::io::Write::write_fmt(out, format_args!("bytes */{}", 1 + rng.below(10_000))), _ => out.extend_from_slice(if rng.below(2) == 0 { b"\"etag-1\"" } else { b"W/\"etag-1\"" }) },
-            4 => if rng.below(2) == 0 { for _ in 0..1 + rng.below(3) { let (ft, fl, sid) = (*rng.pick(&[0x00u8, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x09, 0x10]), *rng.pick(&[0x00u8, 0x01, 0x04, 0x05, 0x08, 0x20]), *rng.pick(&[0u32, 1, 2, 3, 5])); let pl: &[u8] = match ft { 0x00 => b"hello", 0x01 | 0x09 => b"\x82\x87\x84", 0x04 => b"\x00\x03\x00\x00\x00\x80", 0x06 => b"12345678", 0x08 => b"\x00\x00\x01\x00", 0x10 => b"\x00\x00\x00\x01u=1, i", _ => b"\x00\x00\x00\x00" }; let l = pl.len() as u32; out.extend_from_slice(&[(l >> 16) as u8, (l >> 8) as u8, l as u8, ft, fl]); out.extend_from_slice(&sid.to_be_bytes()); out.extend_from_slice(pl); } }
-            else { if rng.below(4) == 0 { out.extend_from_slice(&[0x3f, 0xe1, 0x1f]); } out.extend_from_slice(&[0x82, 0x87, 0x84]); out.extend_from_slice(rng.pick(&[&b"\x00\x11transfer-encoding\x07chunked"[..], b"\x00\x03x-a\x0bv\r\nX-Smug: 1", b"\x40\x07x-trace\x05dyn-1\xbe", b"\x00\x04Host\x05a.com", b"\x00\x02te\x08trailers"])); },
-            5 => out.extend_from_slice(rng.pick(seeds)),
-            6 => match rng.below(4) {
-                0 => for _ in 0..1 + rng.below(3) {
-                    let ft = *rng.pick(&[0x00u64, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0d, 0x0f0700]);
-                    let pl: &[u8] = match ft { 0x00 => b"hello", 0x01 => b"\x00\x00\xd1\xd7\xc1", 0x03 | 0x0d => b"\x01", 0x04 => b"\x06\x40\x40", 0x05 => b"\x00\x00\x00\xd1\xd7\xc1", 0x07 => b"\x04", 0x0f0700 => b"\x00u=1, i", _ => b"" };
-                    push_varint(rng, out, ft); push_varint(rng, out, pl.len() as u64); out.extend_from_slice(pl);
-                },
-                1 => { out.extend_from_slice(&[if rng.below(5) == 0 { 0x02 } else { 0x00 }, 0x00, 0xd1, 0xd7, 0xc1]); if rng.below(3) == 0 { out.extend_from_slice(b"\x23x-a\x0bv\r\nX-Smug: 1"); } }
-                2 => out.extend_from_slice(rng.pick(&[&b"\x01\x00"[..], b"\x54\x00", b"\x41\x00", b"\xb8\xae\x00", b"\x68\x43\x04\x00\x00\x00\x00"])),
-                _ => out.extend_from_slice(b"\x3f\xe1\x1f\xc0\x07api.com"),
+        for _ in 0..rng.below(4) {
+            let &(k, v) = rng.pick(SH);
+            for s in [k, b": ", v, eol] {
+                out.extend_from_slice(s);
+            }
+        }
+        out.extend_from_slice(eol);
+    } else {
+        let (sp, eol) = (
+            if rng.below(10) == 0 { &b"\t"[..] } else { b" " },
+            match rng.below(12) {
+                0 => &b"\n"[..],
+                1 => b"\r",
+                _ => b"\r\n",
             },
-            8 => match rng.below(4) { 0 => for s in [*rng.pick(UP), *rng.pick(UQ)] { out.extend_from_slice(s); }, 1 => for s in [*rng.pick(&[&b"http://"[..], b"https://"]), *rng.pick(UH), *rng.pick(UP), *rng.pick(UQ)] { out.extend_from_slice(s); }, 2 => out.extend_from_slice(rng.pick(UH)), _ => out.push(b'*') },
-            7 if rng.below(2) == 0 => out.extend_from_slice(rng.pick(&[&b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n"[..], b"--bnd\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n01234\r\n--bnd--\r\n", b"form-data; name=\"f\"; filename=\"a.txt\"", b"event: msg\ndata: hi\nid: 1\nretry: 500\n\n", b":keepalive\r\ndata: line1\r\ndata: line2\r\n\r\n", b"a=1&b=hello+world%21&c=%20", b"k=%00&bad=%ZZ&u=%ff"])),
-            _ => { let len = rng.below(48); out.extend((0..len).map(|_| rng.next_u64() as u8)); }
+        );
+        for s in [*rng.pick(M), sp, *rng.pick(T), sp, *rng.pick(V), eol] {
+            out.extend_from_slice(s);
+        }
+        for _ in 0..1 + rng.below(5) {
+            let &(k, v) = rng.pick(RH);
+            if rng.below(12) == 0 {
+                out.push(if rng.below(2) == 0 { b' ' } else { b'\t' });
+            }
+            out.extend_from_slice(k);
+            if rng.below(12) == 0 {
+                out.push(b' ');
+            }
+            for s in [&b": "[..], v, eol] {
+                out.extend_from_slice(s);
+            }
+        }
+        out.extend_from_slice(eol);
+        if rng.below(6) == 0 {
+            out.extend_from_slice(b"GET /smug HTTP/1.1\r\nHost: b\r\n\r\n");
         }
     }
-    fn mutate_in_place(rng: &mut Rng, v: &mut Vec<u8>, kind: u8) {
-        const HT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b"\x00", b":", b" ", b"\t", b";"];
-        const CT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b";ext=1", b"0\r\n\r\n", b" ", b"\t", b"X-Tr: v\r\n"];
-        const RT: &[&[u8]] = &[b"bytes=", b",", b"-", b"0", b"99999", b" ", b"\t", b"18446744073709551615"];
-        const BT: &[&[u8]] = &[b"\x00", b"\x20", b"\x3f\xe1\x1f", b"\x40\x40", b"\x80", b"\x82", b"\xc0\x00", b"\xff\xff"];
-        const KDT: &[&[u8]] = &[b" GMT", b"W/", b"\"", b", ", b"max-age=60", b"for=", b"Basic ", b"Bearer ", b"u=1, i", b"https://"];
-        const UT: &[&[u8]] = &[b"/", b"\\", b"@", b":", b"?", b"%", b"[::1]", b".."];
-        const CODES: &[&[u8]] = &[b"100", b"200", b"204", b"304", b"400", b"404", b"503"];
-        const METHODS: &[&[u8]] = &[b"GET", b"POST", b"FOO", b"DELETE", b"HEAD", b"XYZ"];
-        let (toks, op) = (match kind { 2 => CT, 3 => RT, 4 | 6 | 7 => BT, 5 => KDT, 8 => UT, _ => HT }, rng.below(7));
-        match op {
-            0..=3 => apply_byte_mutation(rng, v, toks, op),
-            4 if kind >= 2 => apply_byte_mutation(rng, v, toks, 4),
-            5 if kind == 2 => v.extend_from_slice(b"GET /next HTTP/1.1\r\n"),
-            5 if kind >= 3 => v.push(rng.next_u64() as u8),
-            6 if kind >= 4 => apply_byte_mutation(rng, v, toks, 5),
-            4 | 5 if kind < 2 => { let mut ls: Vec<&[u8]> = v.split(|&b| b == b'\n').collect(); if ls.len() > 3 { let idx = 1 + rng.below(ls.len() - 2); if op == 4 { ls.remove(idx); } else { ls.insert(idx, ls[idx]); } *v = ls.join(&b'\n'); } }
-            6 if kind == 1 && v.len() >= 12 && v.starts_with(b"HTTP/1.") => v[9..12].copy_from_slice(CODES[rng.below(CODES.len())]),
-            6 if kind == 0 => if let Some(sp) = v.iter().position(|&b| b == b' ') { v.splice(..sp, METHODS[rng.below(METHODS.len())].iter().copied()); },
-            _ => {}
-        }
-    }
-    fn next_fuzz_buf(rng: &mut Rng, it: usize, kind: u8, seeds: &[&[u8]], buf: &mut Vec<u8>) {
-        if it.is_multiple_of(2) { gen_structured(rng, kind, seeds, buf); } else { buf.clear(); buf.extend_from_slice(seeds[rng.below(seeds.len())]); }
-        (0..if it.is_multiple_of(2) { rng.below(2) } else { 1 + rng.below(3) }).for_each(|_| mutate_in_place(rng, buf, kind));
-    }
-    fn run_http<M: HttpMessageOracle>(rng: &mut Rng, iters: usize, stride: usize, seeds: &[&[u8]], r: &mut DiffFuzzReport) {
-        let (mut shown, idx, mut buf) = (0usize, usize::from(M::IS_RESPONSE), Vec::with_capacity(256));
-        for it in 0..iters {
-            next_fuzz_buf(rng, it, idx as u8, seeds, &mut buf); r.totals[idx] += 1;
-            let ok = run_http_message_oracle::<M>(&buf, (it % stride == 0).then_some(it), false, |kind, msg| match kind {
-                HttpOracleFailure::PrefixOob => r.fails[6] += 1,
-                HttpOracleFailure::SecureMonotonic => r.fails[5] += 1,
-                other => {
-                    let fi = match other { HttpOracleFailure::Strict | HttpOracleFailure::Span | HttpOracleFailure::Ntex => idx, HttpOracleFailure::Lazy => 2, HttpOracleFailure::Framing => 10, HttpOracleFailure::Resume => 3, _ => unreachable!() };
-                    log_capped(&mut r.fails[fi], &mut shown, 5, || format!("{msg} buf={:?}", String::from_utf8_lossy(&buf)));
+}
+
+fn gen_structured(rng: &mut Rng, kind: u8, seeds: &[&[u8]], out: &mut Vec<u8>) {
+    const EXTS: &[&[u8]] = &[b"", b";ext=1", b";q=\"a\\\"b\"", b";bad=\"unterm", b" ;sp=1"];
+    const TRLS: &[&[u8]] = &[b"X-Sig: abc\r\n", b"Content-Length: 5\r\n", b"Host: evil.com\r\n", b"X_Under: 1\r\n"];
+    const RP: &[&[u8]] = &[b"0-499", b"500-999", b"-200", b"9000-", b"10-5", b"-0", b"18446744073709551615-"];
+    const UH: &[&[u8]] = &[b"example.com", b"api.example.com:8443", b"[::1]:8080", b"[2001:db8::1]:443", b"127.0.0.1:80", b"example.com:65536", b"evil.com\\@good.com", b"a@b@c.com"];
+    const UP: &[&[u8]] = &[b"/", b"/v1/items", b"/a/b/../c", b"/a/./b/../c", b"/a//b/..", b"/%2e%2e/x", b"/a%20b%2Fc", b"/bad%ZZ", b"/a b", b"/a\x00b"];
+    const UQ: &[&[u8]] = &[b"", b"?a=1&b=2", b"?empty=&flag", b"?k=%2F"];
+    out.clear();
+    match kind {
+        0 | 1 => gen_http1(rng, kind == 1, out),
+        2 => {
+            let eol = if rng.below(10) == 0 { &b"\n"[..] } else { b"\r\n" };
+            for _ in 0..rng.below(3) {
+                let sz = rng.below(12) + 1;
+                if rng.below(12) == 0 {
+                    out.extend_from_slice(b"10000000000000000");
+                } else {
+                    let _ = std::io::Write::write_fmt(out, format_args!("{sz:x}"));
                 }
-            });
-            r.agrees[idx] += usize::from(ok);
+                out.extend_from_slice(rng.pick(EXTS));
+                out.extend_from_slice(eol);
+                out.extend(std::iter::repeat_n(b'x', if rng.below(10) == 0 { sz.saturating_sub(1) } else { sz }));
+                out.extend_from_slice(eol);
+            }
+            out.extend_from_slice(b"0");
+            out.extend_from_slice(eol);
+            if rng.below(3) == 0 {
+                out.extend_from_slice(rng.pick(TRLS));
+            }
+            out.extend_from_slice(eol);
+            if rng.below(6) == 0 {
+                out.extend_from_slice(b"GET /next HTTP/1.1\r\n");
+            }
+        }
+        3 => match rng.below(4) {
+            0 => {
+                out.extend_from_slice(b"bytes=");
+                for i in 0..1 + rng.below(3) {
+                    if i > 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    out.extend_from_slice(rng.pick(RP));
+                }
+            }
+            1 => _ = std::io::Write::write_fmt(out, format_args!("bytes {}-{}/{}", rng.below(500), 500 + rng.below(500), 1000 + rng.below(500))),
+            2 => _ = std::io::Write::write_fmt(out, format_args!("bytes */{}", 1 + rng.below(10_000))),
+            _ => out.extend_from_slice(if rng.below(2) == 0 { b"\"etag-1\"" } else { b"W/\"etag-1\"" }),
+        },
+        4 => {
+            if rng.below(2) == 0 {
+                for _ in 0..1 + rng.below(3) {
+                    let (ft, fl, sid) = (*rng.pick(&[0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x10]), *rng.pick(&[0x00u8, 0x01, 0x04, 0x05, 0x08, 0x20]), *rng.pick(&[0u32, 1, 2, 3, 5]));
+                    let pl: &[u8] = match ft {
+                        0x00 => b"hello",
+                        0x01 | 0x09 => b"\x82\x87\x84",
+                        0x04 => b"\x00\x03\x00\x00\x00\x80",
+                        0x05 => b"\x00\x00\x00\x02\x82\x87\x84",
+                        0x06 => b"12345678",
+                        0x08 => b"\x00\x00\x01\x00",
+                        0x10 => b"\x00\x00\x00\x01u=1, i",
+                        _ => b"\x00\x00\x00\x00",
+                    };
+                    let l = pl.len() as u32;
+                    out.extend_from_slice(&[(l >> 16) as u8, (l >> 8) as u8, l as u8, ft, fl]);
+                    out.extend_from_slice(&sid.to_be_bytes());
+                    out.extend_from_slice(pl);
+                }
+            } else {
+                if rng.below(4) == 0 {
+                    out.extend_from_slice(&[0x3f, 0xe1, 0x1f]);
+                }
+                out.extend_from_slice(&[0x82, 0x87, 0x84]);
+                out.extend_from_slice(rng.pick(&[&b"\x00\x11transfer-encoding\x07chunked"[..], b"\x00\x03x-a\x0bv\r\nX-Smug: 1", b"\x40\x07x-trace\x05dyn-1\xbe", b"\x00\x04Host\x05a.com", b"\x00\x02te\x08trailers"]));
+            }
+        }
+        5 => out.extend_from_slice(rng.pick(seeds)),
+        6 => match rng.below(4) {
+            0 => {
+                for _ in 0..1 + rng.below(3) {
+                    let ft = *rng.pick(&[0x00u64, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0d, 0x4d, 0x0f0700]);
+                    let pl: &[u8] = match ft {
+                        0x00 => b"hello",
+                        0x01 => b"\x00\x00\xd1\xd7\xc1",
+                        0x03 | 0x0d => b"\x01",
+                        0x04 => b"\x06\x40\x40",
+                        0x05 => b"\x00\x00\x00\xd1\xd7\xc1",
+                        0x07 => b"\x04",
+                        0x4d => b"ext",
+                        0x0f0700 => b"\x00u=1, i",
+                        _ => b"",
+                    };
+                    push_varint(rng, out, ft);
+                    push_varint(rng, out, pl.len() as u64);
+                    out.extend_from_slice(pl);
+                }
+            }
+            1 => {
+                out.extend_from_slice(&[if rng.below(5) == 0 { 0x02 } else { 0x00 }, 0x00, 0xd1, 0xd7, 0xc1]);
+                if rng.below(3) == 0 {
+                    out.extend_from_slice(b"\x23x-a\x0bv\r\nX-Smug: 1");
+                }
+            }
+            2 => out.extend_from_slice(rng.pick(&[&b"\x01\x00"[..], b"\x54\x00", b"\x41\x00", b"\xb8\xae\x00", b"\x68\x43\x04\x00\x00\x00\x00"])),
+            _ => out.extend_from_slice(b"\x3f\xe1\x1f\xc0\x07api.com"),
+        },
+        8 => match rng.below(4) {
+            0 => {
+                for s in [*rng.pick(UP), *rng.pick(UQ)] {
+                    out.extend_from_slice(s);
+                }
+            }
+            1 => {
+                for s in [*rng.pick(&[&b"http://"[..], b"https://"]), *rng.pick(UH), *rng.pick(UP), *rng.pick(UQ)] {
+                    out.extend_from_slice(s);
+                }
+            }
+            2 => out.extend_from_slice(rng.pick(UH)),
+            _ => out.push(b'*'),
+        },
+        7 if rng.below(2) == 0 => out.extend_from_slice(rng.pick(&[
+            &b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n"[..],
+            b"--bnd\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n01234\r\n--bnd--\r\n",
+            b"form-data; name=\"f\"; filename=\"a.txt\"",
+            b"event: msg\ndata: hi\nid: 1\nretry: 500\n\n",
+            b":keepalive\r\ndata: line1\r\ndata: line2\r\n\r\n",
+            b"a=1&b=hello+world%21&c=%20",
+            b"k=%00&bad=%ZZ&u=%ff",
+        ])),
+        _ => {
+            let len = rng.below(48);
+            out.extend((0..len).map(|_| rng.next_u64() as u8));
         }
     }
-    fn run_oracle_loop(rng: &mut Rng, iters: usize, meta: (u8, usize, usize, &str), seeds: &[&[u8]], f: fn(&[u8]) -> Result<(), String>, r: &mut DiffFuzzReport) {
-        let ((kind, tidx, fidx, tag), mut shown, mut buf) = (meta, 0usize, Vec::with_capacity(256));
-        for it in 0..iters {
-            next_fuzz_buf(rng, it, kind, seeds, &mut buf); r.totals[tidx] += 1;
-            match f(&buf) { Ok(()) => r.agrees[tidx] += 1, Err(e) => log_capped(&mut r.fails[fidx], &mut shown, 5, || format!("{tag} {e} buf={buf:?}")) }
+}
+
+fn mutate_in_place(rng: &mut Rng, v: &mut Vec<u8>, kind: u8) {
+    const HT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b"\x00", b":", b" ", b"\t", b";"];
+    const CT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b";ext=1", b"0\r\n\r\n", b" ", b"\t", b"X-Tr: v\r\n"];
+    const RT: &[&[u8]] = &[b"bytes=", b",", b"-", b"0", b"99999", b" ", b"\t", b"18446744073709551615"];
+    const BT: &[&[u8]] = &[b"\x00", b"\x20", b"\x3f\xe1\x1f", b"\x40\x40", b"\x80", b"\x82", b"\xc0\x00", b"\xff\xff"];
+    const KDT: &[&[u8]] = &[b" GMT", b"W/", b"\"", b", ", b"max-age=60", b"for=", b"Basic ", b"Bearer ", b"u=1, i", b"https://"];
+    const UT: &[&[u8]] = &[b"/", b"\\", b"@", b":", b"?", b"%", b"[::1]", b".."];
+    const CODES: &[&[u8]] = &[b"100", b"200", b"204", b"304", b"400", b"404", b"503"];
+    const METHODS: &[&[u8]] = &[b"GET", b"POST", b"FOO", b"DELETE", b"HEAD", b"XYZ"];
+    let (toks, op) = (
+        match kind {
+            2 => CT,
+            3 => RT,
+            4 | 6 | 7 => BT,
+            5 => KDT,
+            8 => UT,
+            _ => HT,
+        },
+        rng.below(7),
+    );
+    match op {
+        0..=3 => apply_byte_mutation(rng, v, toks, op),
+        4 if kind >= 2 => apply_byte_mutation(rng, v, toks, 4),
+        5 if kind == 2 => v.extend_from_slice(b"GET /next HTTP/1.1\r\n"),
+        5 if kind >= 3 => v.push(rng.next_u64() as u8),
+        6 if kind >= 4 => apply_byte_mutation(rng, v, toks, 5),
+        4 | 5 if kind < 2 => {
+            let mut ls: Vec<&[u8]> = v.split(|&b| b == b'\n').collect();
+            if ls.len() > 3 {
+                let idx = 1 + rng.below(ls.len() - 2);
+                if op == 4 {
+                    ls.remove(idx);
+                } else {
+                    ls.insert(idx, ls[idx]);
+                }
+                *v = ls.join(&b'\n');
+            }
+        }
+        6 if kind == 1 && v.len() >= 12 && v.starts_with(b"HTTP/1.") => v[9..12].copy_from_slice(CODES[rng.below(CODES.len())]),
+        6 if kind == 0 => {
+            if let Some(sp) = v.iter().position(|&b| b == b' ') {
+                v.splice(..sp, METHODS[rng.below(METHODS.len())].iter().copied());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn next_fuzz_buf(rng: &mut Rng, it: usize, kind: u8, seeds: &[&[u8]], buf: &mut Vec<u8>) {
+    if it.is_multiple_of(2) {
+        gen_structured(rng, kind, seeds, buf);
+    } else {
+        buf.clear();
+        buf.extend_from_slice(seeds[rng.below(seeds.len())]);
+    }
+    (0..if it.is_multiple_of(2) { rng.below(2) } else { 1 + rng.below(3) }).for_each(|_| mutate_in_place(rng, buf, kind));
+}
+
+fn run_http<M: HttpMessageOracle>(rng: &mut Rng, iters: usize, stride: usize, seeds: &[&[u8]], r: &mut DiffFuzzReport) {
+    let (mut shown, idx, mut buf) = (0usize, usize::from(M::IS_RESPONSE), Vec::with_capacity(256));
+    for it in 0..iters {
+        next_fuzz_buf(rng, it, idx as u8, seeds, &mut buf);
+        r.totals[idx] += 1;
+        let ok = run_http_message_oracle::<M>(&buf, (it % stride == 0).then_some(it), false, |kind, msg| match kind {
+            HttpOracleFailure::PrefixOob => r.fails[6] += 1,
+            HttpOracleFailure::SecureMonotonic => r.fails[5] += 1,
+            other => {
+                let fi = match other {
+                    HttpOracleFailure::Strict | HttpOracleFailure::Span | HttpOracleFailure::Ntex => idx,
+                    HttpOracleFailure::Lazy => 2,
+                    HttpOracleFailure::Framing => 10,
+                    HttpOracleFailure::Resume => 3,
+                    _ => unreachable!(),
+                };
+                log_capped(&mut r.fails[fi], &mut shown, 5, || format!("{msg} buf={:?}", String::from_utf8_lossy(&buf)));
+            }
+        });
+        r.agrees[idx] += usize::from(ok);
+    }
+}
+
+fn run_oracle_loop(rng: &mut Rng, iters: usize, meta: (u8, usize, usize, &str), seeds: &[&[u8]], f: fn(&[u8]) -> Result<(), String>, r: &mut DiffFuzzReport) {
+    let ((kind, tidx, fidx, tag), mut shown, mut buf) = (meta, 0usize, Vec::with_capacity(256));
+    for it in 0..iters {
+        next_fuzz_buf(rng, it, kind, seeds, &mut buf);
+        r.totals[tidx] += 1;
+        match f(&buf) {
+            Ok(()) => r.agrees[tidx] += 1,
+            Err(e) => log_capped(&mut r.fails[fidx], &mut shown, 5, || format!("{tag} {e} buf={buf:?}")),
         }
     }
-    fn run_difffuzz(req_n: usize, resp_n: usize, chk_n: usize, extra_n: usize, stride: usize) -> DiffFuzzReport {
-        let sc = seed_corpus();
-        let (mut rng, mut r) = (Rng(0x9E37_79B9_7F4A_7C15), DiffFuzzReport::default());
-        if let Err(e) = verify_static_protocol_invariants() { log_capped(&mut r.fails[9], &mut 0, 1, || format!("STATIC-PROTO {e}")); }
-        run_http::<RequestOracle>(&mut rng, req_n, stride, &sc.http1_req, &mut r); run_http::<ResponseOracle>(&mut rng, resp_n, stride, &sc.http1_resp, &mut r);
-        for (n, meta, seeds, f) in [(chk_n, (2, 2, 4, "CHUNKED-DIFF"), &sc.chunked[..], verify_chunked_parity as fn(&[u8]) -> Result<(), String>), (extra_n, (3, 3, 7, "RANGE-DIFF"), &sc.range[..], verify_range_parity), (extra_n, (4, 4, 8, "H2-INV-DIFF"), SEED_H2, verify_h2_invariants), (extra_n, (6, 5, 9, "H3-INV-DIFF"), SEED_H3, verify_h3_invariants), (extra_n, (7, 6, 10, "BODY-FRAME-DIFF"), SEED_BODY, verify_body_framing_parity), (extra_n, (5, 7, 11, "COND-INV-DIFF"), &sc.cond[..], verify_cond_invariants), (extra_n, (8, 8, 12, "URI-INV-DIFF"), &sc.uri[..], verify_uri_invariants), (extra_n, (0, 9, 13, "HMAP-INV-DIFF"), SEED_HMAP, verify_header_map_invariants)] { run_oracle_loop(&mut rng, n, meta, seeds, f, &mut r); }
-        r
+}
+
+fn run_difffuzz(req_n: usize, resp_n: usize, chk_n: usize, extra_n: usize, stride: usize) -> DiffFuzzReport {
+    let sc = seed_corpus();
+    let seeds = oracle_mode_seeds(sc);
+    let (mut rng, mut r) = (Rng(0x9E37_79B9_7F4A_7C15), DiffFuzzReport::default());
+    if let Err(e) = verify_static_protocol_invariants() {
+        log_capped(&mut r.fails[9], &mut 0, 1, || format!("STATIC-PROTO {e}"));
     }
-    fn main() -> ExitCode {
-        let (iters, help) = parse_iters(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if help { println!("Usage: difffuzz [--iters <N>]\n\nOptions:\n  --iters <N>    Base fuzz iteration count (default: 10000).\n  -h, --help     Print this help message and exit."); return ExitCode::SUCCESS; }
-        let (req_n, resp_n, chk_n, extra_n) = iters.map_or((10_000, 5_000, 5_000, 2_000), |n| (n, (n / 2).max(1), (n / 2).max(1), n));
-        let r = run_difffuzz(req_n, resp_n, chk_n, extra_n, 5);
-        let (a, t, f) = (r.agrees, r.totals, r.fails);
-        println!("req={}/{} resp={}/{} chunked={}/{} range={}/{} h2={}/{} h3={}/{} body={}/{} cond={}/{} uri={}/{} hmap={}/{} fails={f:?}", a[0], t[0], a[1], t[1], a[2], t[2], a[3], t[3], a[4], t[4], a[5], t[5], a[6], t[6], a[7], t[7], a[8], t[8], a[9], t[9]);
-        r.exit_code()
+    run_http::<RequestOracle>(&mut rng, req_n, stride, seeds[0], &mut r);
+    run_http::<ResponseOracle>(&mut rng, resp_n, stride, seeds[1], &mut r);
+    for (n, mode_idx, meta) in [
+        (chk_n, 3usize, (2u8, 2usize, 4usize, "CHUNKED-DIFF")),
+        (extra_n, 5, (3, 3, 7, "RANGE-DIFF")),
+        (extra_n, 8, (4, 4, 8, "H2-INV-DIFF")),
+        (extra_n, 9, (6, 5, 9, "H3-INV-DIFF")),
+        (extra_n, 4, (7, 6, 10, "BODY-FRAME-DIFF")),
+        (extra_n, 7, (5, 7, 11, "COND-INV-DIFF")),
+        (extra_n, 6, (8, 8, 12, "URI-INV-DIFF")),
+        (extra_n, 2, (0, 9, 13, "HMAP-INV-DIFF")),
+    ] {
+        run_oracle_loop(&mut rng, n, meta, seeds[mode_idx], ORACLE_MODES[mode_idx].verify, &mut r);
     }
+    r
+}
+
+fn main() -> ExitCode {
+    let (iters, help) = parse_iters(std::env::args().skip(1)).unwrap_or_else(die_arg);
+    if help {
+        println!("Usage: difffuzz [--iters <N>]\n\nOptions:\n  --iters <N>    Base fuzz iteration count (default: 10000).\n  -h, --help     Print this help message and exit.");
+        return ExitCode::SUCCESS;
+    }
+    let (req_n, resp_n, chk_n, extra_n) = iters.map_or((10_000, 5_000, 5_000, 2_000), |n| (n, (n / 2).max(1), (n / 2).max(1), n));
+    let r = run_difffuzz(req_n, resp_n, chk_n, extra_n, 5);
+    let (a, t, f) = (r.agrees, r.totals, r.fails);
+    println!(
+        "req={}/{} resp={}/{} chunked={}/{} range={}/{} h2={}/{} h3={}/{} body={}/{} cond={}/{} uri={}/{} hmap={}/{} fails={f:?}",
+        a[0], t[0], a[1], t[1], a[2], t[2], a[3], t[3], a[4], t[4], a[5], t[5], a[6], t[6], a[7], t[7], a[8], t[8], a[9], t[9]
+    );
+    r.exit_code()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    items! {
-        #[test] fn difffuzz_suite_and_report_flags() {
-            let (rq, rs, ch, ex, st) = if cfg!(debug_assertions) { (80, 40, 40, 25, 4) } else { (3_000, 1_500, 1_500, 400, 3) };
-            let r = run_difffuzz(rq, rs, ch, ex, st);
-            assert_eq!((r.totals, r.agrees), ([rq, rs, ch, ex, ex, ex, ex, ex, ex, ex], [rq, rs, ch, ex, ex, ex, ex, ex, ex, ex]));
-            assert!(!r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "failures: {r:?}");
-            let clean = DiffFuzzReport { totals: [10; 10], agrees: [10; 10], fails: [0; 14] };
-            assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);
-            (0..14).for_each(|i| { let mut f = clean; f.fails[i] = 1; assert!(f.has_failures() && f.exit_code() == ExitCode::FAILURE); });
-            assert_eq!((parse_iters(["--help"]).unwrap(), parse_iters(["--iters=50"]).unwrap()), ((None, true), (Some(50), false)));
-            assert!(parse_iters(["--iters=0"]).is_err() && parse_iters(["--bad"]).is_err());
-        }
+
+    #[test]
+    fn difffuzz_suite_and_report_flags() {
+        let (rq, rs, ch, ex, st) = if cfg!(debug_assertions) { (80, 40, 40, 25, 4) } else { (3_000, 1_500, 1_500, 400, 3) };
+        let r = run_difffuzz(rq, rs, ch, ex, st);
+        assert_eq!((r.totals, r.agrees), ([rq, rs, ch, ex, ex, ex, ex, ex, ex, ex], [rq, rs, ch, ex, ex, ex, ex, ex, ex, ex]));
+        assert!(!r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "failures: {r:?}");
+        let clean = DiffFuzzReport { totals: [10; 10], agrees: [10; 10], fails: [0; 14] };
+        assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);
+        (0..14).for_each(|i| {
+            let mut f = clean;
+            f.fails[i] = 1;
+            assert!(f.has_failures() && f.exit_code() == ExitCode::FAILURE);
+        });
+        assert_eq!((parse_iters(["--help"]).unwrap(), parse_iters(["--iters=50"]).unwrap()), ((None, true), (Some(50), false)));
+        assert!(parse_iters(["--iters=0"]).is_err() && parse_iters(["--bad"]).is_err());
     }
 }

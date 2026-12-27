@@ -10,11 +10,11 @@ struct Http1PestParser;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedRequest<'a> {
-    pub method: &'a [u8],
-    pub target: &'a [u8],
-    pub version: u8,
-    pub header_count: usize,
-    pub consumed: usize,
+    method: &'a [u8],
+    target: &'a [u8],
+    version: u8,
+    header_count: usize,
+    consumed: usize,
 }
 #[inline]
 const fn is_target(b: u8) -> bool {
