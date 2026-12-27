@@ -1106,3 +1106,150 @@ fn hpack_dynamic_table_hashes_middle_bytes_and_respects_seed() {
         }
     }
 }
+
+#[test]
+fn hpack_multi_slot_alternating_routes_mid_block_variation_and_long_values() {
+    let sec = SecureConfig::new();
+    let mut enc = HpackEncoder::default();
+    let mut dec = HpackDecoder::default();
+    let mut sc = HeaderBlockScratch::new();
+
+    // 1. Alternating 8 distinct routes through both encoder and decoder caches.
+    let routes: Vec<String> = (0..8).map(|i| format!("/api/v2/service-{i}/items?limit=20")).collect();
+    for pass in 0..4 {
+        for (i, r) in routes.iter().enumerate() {
+            let auth = format!("svc-{i}.example.com");
+            let hdrs: &[(&[u8], &[u8])] =
+                &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", auth.as_bytes()), (b":path", r.as_bytes()), (b"accept", b"application/json"), (b"user-agent", b"marbhttp-h2-test/1.0")];
+            let mut blk = Vec::new();
+            enc.encode_into(hdrs, &mut blk);
+            dec.decode_into(&blk, &mut sc, 16_384).unwrap();
+            let head = validate_h2_request(&sc, &sec).unwrap();
+            assert_eq!((head.header_count, head.path(&sc), head.authority(&sc)), (hdrs.len(), Some(r.as_bytes()), Some(auth.as_bytes())), "pass={pass} route={i}");
+        }
+    }
+
+    // 2. Mid-block :path variation with 48 unique paths must NOT churn dynamic table, while repeated :path IS indexed.
+    let mut enc_p = HpackEncoder::default();
+    let mut dec_p = HpackDecoder::default();
+    let warm: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/seed"), (b"accept", b"application/json"), (b"x-tenant", b"acme")];
+    let mut tmp = Vec::new();
+    for _ in 0..2 {
+        tmp.clear();
+        enc_p.encode_into(warm, &mut tmp);
+        dec_p.decode_into(&tmp, &mut sc, 16_384).unwrap();
+    }
+    let dyn_len_before = enc_p.dynamic_table().len();
+    for i in 0..48u32 {
+        let p = format!("/v1/orders/{i:06}/details?view=compact");
+        let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", p.as_bytes()), (b"accept", b"application/json"), (b"x-tenant", b"acme")];
+        tmp.clear();
+        enc_p.encode_into(hdrs, &mut tmp);
+        dec_p.decode_into(&tmp, &mut sc, 16_384).unwrap();
+        let head = validate_h2_request(&sc, &sec).unwrap();
+        assert_eq!((head.path(&sc), sc.get(4), sc.get(5)), (Some(p.as_bytes()), Some((b"accept".as_slice(), b"application/json".as_slice())), Some((b"x-tenant".as_slice(), b"acme".as_slice()))));
+    }
+    assert_eq!(enc_p.dynamic_table().len(), dyn_len_before, "volatile :path must not churn dynamic table");
+
+    // Repeated :path should be admitted on 2nd hit and indexed on 3rd hit.
+    let hot_path = b"/v1/hot-endpoint/status";
+    let hot_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", hot_path), (b"accept", b"application/json"), (b"x-tenant", b"acme")];
+    let mut lens = [0usize; 3];
+    for slot in &mut lens {
+        tmp.clear();
+        enc_p.encode_into(hot_hdrs, &mut tmp);
+        dec_p.decode_into(&tmp, &mut sc, 16_384).unwrap();
+        assert_eq!(validate_h2_request(&sc, &sec).unwrap().path(&sc), Some(&hot_path[..]));
+        *slot = tmp.len();
+    }
+    assert!(lens[2] < lens[0], "repeated :path must become indexed (wire {} -> {})", lens[0], lens[2]);
+
+    // 3. Long header values (> 44B, e.g. 140B Bearer token + 96B custom header) round-trip cleanly with cache hits & variation.
+    let mut enc_l = HpackEncoder::default();
+    let mut dec_l = HpackDecoder::default();
+    let long_x = "x".repeat(96);
+    for i in 0..8u32 {
+        let jwt = format!("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.{:0>80}.sig{i:02}", i);
+        let hdrs: &[(&[u8], &[u8])] =
+            &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"auth.example.com"), (b":path", b"/v1/token/verify"), (b"authorization", jwt.as_bytes()), (b"x-long-fixed", long_x.as_bytes())];
+        tmp.clear();
+        enc_l.encode_into(hdrs, &mut tmp);
+        dec_l.decode_into(&tmp, &mut sc, 16_384).unwrap();
+        assert_eq!(sc.get(4), Some((b"authorization".as_slice(), jwt.as_bytes())));
+        assert_eq!(sc.get(5), Some((b"x-long-fixed".as_slice(), long_x.as_bytes())));
+        assert!(sc.is_never_indexed(4));
+    }
+}
+
+#[test]
+fn hpack_headermap_title_case_indexes_and_send_response_varied_fast_path() {
+    use marbhttp_header_secure::{RequestHead, ResponseHead, SliceSink};
+
+    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+
+    // Build a Title-Case RequestHead with both static and custom header names.
+    let req_head = RequestHead::new(b"GET", b"/v1/data")
+        .unwrap()
+        .header(b"Accept".as_slice(), b"application/json")
+        .unwrap()
+        .header(b"User-Agent".as_slice(), b"marbhttp-titlecase-client/1.0")
+        .unwrap()
+        .header(b"X-Custom-Tenant".as_slice(), b"tenant-alpha-001")
+        .unwrap()
+        .header(b"X-Correlation-Group".as_slice(), b"group-99887766")
+        .unwrap();
+
+    // Transactional rollback on tiny SliceSink with Title-Case HeaderMap must not corrupt encoder state.
+    let mut tiny = [0u8; 8];
+    assert_eq!(cli.send_request_head(&req_head, b"https", Some(b"tc.example"), true, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
+
+    // Send 2 requests with Title-Case HeaderMap: 2nd wire size must shrink due to dynamic table indexing.
+    let (mut w1, mut w2) = (Vec::new(), Vec::new());
+    let sid1 = cli.send_request_head(&req_head, b"https", Some(b"tc.example"), true, &mut w1).unwrap();
+    let (H2Event::RequestHeaders { stream_id, head, .. }, _) = srv.feed_frame(&w1).unwrap() else { panic!("expected RequestHeaders 1") };
+    assert_eq!((stream_id, head.header_count), (sid1, 8));
+    assert_eq!(srv.header_scratch().get(4), Some((b"accept".as_slice(), b"application/json".as_slice())));
+    assert_eq!(srv.header_scratch().get(6), Some((b"x-custom-tenant".as_slice(), b"tenant-alpha-001".as_slice())));
+
+    let sid2 = cli.send_request_head(&req_head, b"https", Some(b"tc.example"), true, &mut w2).unwrap();
+    let (H2Event::RequestHeaders { stream_id: s2, head: h2, .. }, _) = srv.feed_frame(&w2).unwrap() else { panic!("expected RequestHeaders 2") };
+    assert_eq!((s2, h2.header_count), (sid2, 8));
+    assert!(w2.len() < w1.len() / 2, "Title-Case HeaderMap must use dynamic table indexing ({} -> {})", w1.len(), w2.len());
+
+    // Server responses with Title-Case HeaderMap also index dynamically.
+    let resp_head = ResponseHead::new(200)
+        .unwrap()
+        .header(b"Content-Type".as_slice(), b"application/json; charset=utf-8")
+        .unwrap()
+        .header(b"Cache-Control".as_slice(), b"public, max-age=3600")
+        .unwrap()
+        .header(b"X-Service-Region".as_slice(), b"us-west-2-az1")
+        .unwrap();
+
+    let (mut r1, mut r2) = (Vec::new(), Vec::new());
+    srv.send_response_head(sid1, &resp_head, true, &mut r1).unwrap();
+    let (H2Event::Response { stream_id: rs1, .. }, _) = cli.feed_frame(&r1).unwrap() else { panic!("expected Response 1") };
+    assert_eq!(rs1, sid1);
+
+    srv.send_response_head(sid2, &resp_head, true, &mut r2).unwrap();
+    let (H2Event::Response { stream_id: rs2, .. }, _) = cli.feed_frame(&r2).unwrap() else { panic!("expected Response 2") };
+    assert_eq!(rs2, sid2);
+    assert!(r2.len() < r1.len() / 2, "Title-Case response HeaderMap must index dynamically ({} -> {})", r1.len(), r2.len());
+
+    // send_response with varied etag on warm connection (single-buffer stack-staged path + SliceSink rollback).
+    for i in 0..8u32 {
+        let mut req_w = Vec::new();
+        let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tc.example"), (b":path", b"/v1/etag")], true, &mut req_w).unwrap();
+        let _ = srv.feed_frame(&req_w).unwrap();
+        let etag = format!("\"v1-etag-{i:08x}\"");
+        let resp_hdrs: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-type", b"application/json; charset=utf-8"), (b"etag", etag.as_bytes())];
+        let mut small = [0u8; 8];
+        assert_eq!(srv.send_response(sid, resp_hdrs, true, &mut SliceSink::new(&mut small)), Err(H2Error::BufferTooSmall));
+        let mut buf = [0u8; 256];
+        let mut sink = SliceSink::new(&mut buf);
+        let n = srv.send_response(sid, resp_hdrs, true, &mut sink).unwrap();
+        let (H2Event::Response { stream_id: rsid, end_stream: true, .. }, consumed) = cli.feed_frame(&buf[..n]).unwrap() else { panic!("expected Response") };
+        assert_eq!((rsid, consumed, cli.header_scratch().get(2)), (sid, n, Some((b"etag".as_slice(), etag.as_bytes()))));
+    }
+}

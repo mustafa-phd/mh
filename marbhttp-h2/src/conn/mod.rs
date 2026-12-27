@@ -267,6 +267,7 @@ pub(crate) struct ColdQueues {
     pub(crate) active_conn_recv_window: u32,
     pub(crate) pending_conn_release: u32,
     pub(super) peer_header_table_size: Option<u32>,
+    pub(super) reserved_remote_streams: u32,
     pub(crate) clean_stream_completions: u8,
     hash_seed: u64,
     pub(super) continuation: Option<Box<ContinuationState>>,
@@ -794,11 +795,35 @@ impl H2Connection {
         }
     }
     #[inline(always)]
+    pub(super) fn reserved_remote_streams(&self) -> u32 {
+        self.cold.as_deref().map_or(0, |c| c.reserved_remote_streams)
+    }
+    #[inline(always)]
+    pub(super) fn dec_reserved_remote_stream(&mut self) {
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.reserved_remote_streams = c.reserved_remote_streams.saturating_sub(1);
+        }
+    }
+    #[inline(always)]
+    pub(super) const fn max_reserved_remote_streams(&self) -> u32 {
+        if self.active_max_concurrent_streams == 0 {
+            0
+        } else if self.active_max_concurrent_streams < 8 {
+            8
+        } else if self.active_max_concurrent_streams > 1_024 {
+            1_024
+        } else {
+            self.active_max_concurrent_streams
+        }
+    }
+    #[inline(always)]
     pub(super) fn remove_stream_slot(&mut self, slot: u32) {
         let e = self.streams.get_slot(slot);
-        let (sid, counted) = (e.sid, e.state.is_counted_active());
-        if counted {
+        let (sid, state) = (e.sid, e.state);
+        if state.is_counted_active() {
             self.dec_open_stream(sid);
+        } else if state == StreamState::ReservedRemote {
+            self.dec_reserved_remote_stream();
         }
         self.queues.remove_slot(&mut self.streams, slot);
         if self.cold.is_some() {

@@ -21,8 +21,9 @@ use marbhttp_header_secure::{
 
 const BLOCK_WIRE_MAX: usize = 256;
 const BLOCK_DEC_MAX: usize = 384;
+const DEC_CACHE_SLOTS: usize = 8;
+const DEC_RECENT_SIGS: usize = 8;
 const BF_REQ_VALID: u8 = 1;
-const BF_TAIL_REG: u8 = 2;
 
 static BLOCK_STAMP: AtomicU32 = AtomicU32::new(4);
 
@@ -44,6 +45,35 @@ fn quick_wire_sig(block: &[u8], dyn_gen: u64, seed: u64) -> u64 {
         (0, 0, 0)
     };
     (a ^ b.rotate_left(17) ^ c.rotate_left(37) ^ seed ^ ((len as u64) << 48) ^ dyn_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
+
+#[inline(always)]
+fn quick_shape_sig(block: &[u8], hpos: usize, dyn_gen: u64, seed: u64) -> u64 {
+    let len = block.len();
+    let head = if len >= 2 { (block[0] as u64) | ((block[1] as u64) << 8) } else { block.first().copied().unwrap_or(0) as u64 };
+    let tail = if len >= 4 { read_u32_ne(&block[len - 4..]) as u64 } else { 0 };
+    (head ^ tail.rotate_left(19) ^ ((hpos as u64) << 40) ^ seed ^ dyn_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0x94D0_49BB_1331_11EB)
+}
+
+#[inline(always)]
+fn first_diff_pos(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d = read_u64_ne(&a[i..]) ^ read_u64_ne(&b[i..]);
+        if d != 0 {
+            let bo = if cfg!(target_endian = "little") { d.trailing_zeros() } else { d.leading_zeros() } as usize >> 3;
+            return i + bo;
+        }
+        i += 8;
+    }
+    while i < n {
+        if a[i] != b[i] {
+            return i;
+        }
+        i += 1;
+    }
+    n
 }
 
 #[inline(always)]
@@ -128,12 +158,6 @@ fn classify_lit_value(rk: u8, vb: &[u8], vf: u8, v_huff: bool) -> (bool, bool) {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn classify_lit_value_cold(rk: u8, vb: &[u8], vf: u8, v_huff: bool) -> (bool, bool) {
-    classify_lit_value(rk, vb, vf, v_huff)
-}
-
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 struct BlockSlot {
@@ -141,41 +165,40 @@ struct BlockSlot {
     dyn_gen: u64,
     dyn_gen_mask: u64,
     mut_mask: u64,
+    rk_packed: u64,
+    prov: u64,
     wire_len: u16,
     list_size: u16,
     dec_len: u16,
     max_name_len: u16,
     never_indexed_mask: u16,
     ins_mask: u16,
-    prefix_wire_len: u16,
-    prefix_dec_len: u16,
-    prefix_max_nl: u16,
-    prefix_ni_mask: u16,
     hdr_len: u8,
     flags: u8,
-    prefix_reads_dyn: u8,
-    tail_name_wlen: u8,
-    tail_name_meta: u8,
-    tail_mode: u8,
-    _pad: [u8; 6],
-    prefix_prov: u64,
-    prefix_rk_packed: u64,
-    prefix_prio_val: Span,
-    wire: [u8; BLOCK_WIRE_MAX],
-    prov: u64,
+    tail_vpos: u8,
+    _pad: u8,
     priority_val: Span,
     fast_req: FastReqCache,
-    ins_meta: [u8; 16],
+    hdr_wire_off: [u8; 16],
+    hdr_name_wlen: [u8; 16],
+    hdr_meta: [u8; 16],
+    wire: [u8; BLOCK_WIRE_MAX],
     headers: [SpanHeader; 16],
     dec: [u8; BLOCK_DEC_MAX + FIELD_BLOCK_INLINE_PAD],
 }
 
 #[derive(Clone, Debug)]
 struct DecCache {
-    block: BlockSlot,
+    slots: [BlockSlot; DEC_CACHE_SLOTS],
+    lens: [u16; DEC_CACHE_SLOTS],
+    mru: u8,
+    used: u8,
+    next_evict: u8,
+    recent_pos: u8,
     last_replace_gen: u64,
     last_replace_key: u64,
     seed: u32,
+    recent_sigs: [u64; DEC_RECENT_SIGS],
 }
 
 const EMPTY_BLOCK_SLOT: BlockSlot = BlockSlot {
@@ -183,31 +206,24 @@ const EMPTY_BLOCK_SLOT: BlockSlot = BlockSlot {
     dyn_gen: 0,
     dyn_gen_mask: 0,
     mut_mask: 0,
+    rk_packed: 0,
+    prov: 0,
     wire_len: 0,
     list_size: 0,
     dec_len: 0,
     max_name_len: 0,
     never_indexed_mask: 0,
     ins_mask: 0,
-    prefix_wire_len: 0,
-    prefix_dec_len: 0,
-    prefix_max_nl: 0,
-    prefix_ni_mask: 0,
     hdr_len: 0,
     flags: 0,
-    prefix_reads_dyn: 0,
-    tail_name_wlen: 0,
-    tail_name_meta: 0,
-    tail_mode: 0,
-    _pad: [0; 6],
-    prefix_prov: 0,
-    prefix_rk_packed: 0,
-    prefix_prio_val: SPAN_NONE,
-    wire: [0; BLOCK_WIRE_MAX],
-    prov: 0,
+    tail_vpos: 0,
+    _pad: 0,
     priority_val: SPAN_NONE,
     fast_req: EMPTY_FAST_REQ,
-    ins_meta: [0; 16],
+    hdr_wire_off: [0; 16],
+    hdr_name_wlen: [0; 16],
+    hdr_meta: [0; 16],
+    wire: [0; BLOCK_WIRE_MAX],
     headers: [SpanHeader { name: ZERO_SPAN, value: ZERO_SPAN }; 16],
     dec: [0; BLOCK_DEC_MAX + FIELD_BLOCK_INLINE_PAD],
 };
@@ -273,8 +289,14 @@ impl HpackDecoder {
         self.last_dec_sig = 0;
         self.dyn_priority_count = 0;
         if let Some(c) = self.cache.as_deref_mut() {
-            c.block.wire_len = 0;
-            c.block.prefix_wire_len = 0;
+            c.lens = [0; DEC_CACHE_SLOTS];
+            c.used = 0;
+            c.mru = 0;
+            c.next_evict = 0;
+            c.recent_sigs = [0; DEC_RECENT_SIGS];
+            for s in &mut c.slots {
+                s.wire_len = 0;
+            }
             c.last_replace_gen = u64::MAX;
             c.last_replace_key = 0;
         }
@@ -335,8 +357,10 @@ impl HpackDecoder {
             self.dyn_gen = self.dyn_gen.wrapping_add(1);
             self.required_table_size_update = self.required_table_size_update.min(max_size);
             if let Some(c) = self.cache.as_deref_mut() {
-                c.block.wire_len = 0;
-                c.block.prefix_wire_len = 0;
+                c.lens = [0; DEC_CACHE_SLOTS];
+                for s in &mut c.slots {
+                    s.wire_len = 0;
+                }
             }
         } else if self.required_table_size_update != NO_REQ_TABLE_SIZE_UPDATE {
             self.required_table_size_update = self.required_table_size_update.min(max_size);
@@ -364,7 +388,18 @@ impl HpackDecoder {
     #[inline(never)]
     fn alloc_cache(slot: &mut Option<Box<DecCache>>, hash_seed: u64) -> &mut DecCache {
         let seed = if hash_seed != 0 { (hash_seed ^ (hash_seed >> 32)) as u32 | 1 } else { next_seed32() };
-        slot.insert(Box::new(DecCache { block: EMPTY_BLOCK_SLOT, last_replace_gen: u64::MAX, last_replace_key: 0, seed }))
+        slot.insert(Box::new(DecCache {
+            slots: [EMPTY_BLOCK_SLOT; DEC_CACHE_SLOTS],
+            lens: [0; DEC_CACHE_SLOTS],
+            mru: 0,
+            used: 0,
+            next_evict: 0,
+            recent_pos: 0,
+            last_replace_gen: u64::MAX,
+            last_replace_key: 0,
+            seed,
+            recent_sigs: [0; DEC_RECENT_SIGS],
+        }))
     }
 
     #[inline]
@@ -395,7 +430,7 @@ impl HpackDecoder {
         while surv != 0 {
             let i = surv.trailing_zeros() as usize;
             surv &= surv - 1;
-            let (h, meta) = (slot.headers[i], slot.ins_meta[i]);
+            let (h, meta) = (slot.headers[i], slot.hdr_meta[i]);
             let (off, nl, tot) = (h.name.off as usize, h.name.len as usize, (h.name.len + h.value.len) as usize);
             Self::insert_dyn_packed_tracked(dynamic, dyn_priority_count, &slot.dec[off..off + tot], nl, meta);
         }
@@ -597,10 +632,10 @@ impl HpackDecoder {
 
     #[cold]
     #[inline(never)]
-    fn replay_block_slot(&mut self, rkey: u64) {
+    fn replay_block_slot(&mut self, slot_idx: usize, rkey: u64) {
         let Self { dynamic, cache, dyn_priority_count, dyn_gen, .. } = self;
         let Some(dc) = cache.as_deref_mut() else { return };
-        let evicted = Self::replay_block_inserts(dynamic, dyn_priority_count, &dc.block);
+        let evicted = Self::replay_block_inserts(dynamic, dyn_priority_count, &dc.slots[slot_idx]);
         *dyn_gen = dyn_gen.wrapping_add(1);
         if evicted {
             (dc.last_replace_gen, dc.last_replace_key) = (*dyn_gen, rkey);
@@ -608,64 +643,174 @@ impl HpackDecoder {
     }
 
     #[inline(never)]
-    fn try_decode_prefix_tail(slot: &BlockSlot, block: &[u8], vpos: usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<bool, H2Error> {
+    fn try_decode_varied_at(slot: &BlockSlot, block: &[u8], k: usize, vpos: usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<bool, H2Error> {
+        let (hl, slen, blen) = (slot.hdr_len as usize, slot.wire_len as usize, block.len());
         let (raw_v, next_pos, v_huff) = split_hpack_str_at(block, vpos)?;
-        if next_pos != block.len() {
-            return Ok(false);
+        let is_tail = k + 1 == hl;
+        if is_tail {
+            if next_pos != blen {
+                return Ok(false);
+            }
+        } else {
+            let slot_suf_off = slot.hdr_wire_off[k + 1] as usize;
+            let suf_wlen = slen - slot_suf_off;
+            if blen != next_pos + suf_wlen || (suf_wlen > 0 && !eq_bytes_swar(&slot.wire[slot_suf_off..slen], &block[next_pos..])) {
+                return Ok(false);
+            }
         }
-        let (p_hl, p_dl) = ((slot.hdr_len - 1) as usize, slot.prefix_dec_len as usize);
-        let same_prefix = slot.stamp != 0 && (scratch.block_stamp & !3) == slot.stamp && !scratch.slow_dirty && scratch.block.len() <= 16;
-        let same_tail_name = same_prefix && (scratch.block_stamp & 2) == 0;
+        let old_h = slot.headers[k];
+        let (vstart, old_vlen) = (old_h.value.off as usize, old_h.value.len as usize);
+        let suf_dec_start = vstart + old_vlen;
+        let suf_dec_len = (slot.dec_len as usize) - suf_dec_start;
+        let same_prefix = is_tail && slot.stamp != 0 && (scratch.block_stamp & !3) == slot.stamp && !scratch.slow_dirty && scratch.block.len() <= 16;
         let Some(parts) = scratch.prepare_inline() else { return Ok(false) };
-        let nlen = slot.headers[p_hl].name.len as usize;
-        let vstart = p_dl + nlen;
         if vstart > FIELD_BLOCK_INLINE_BUF {
             return Ok(false);
         }
         if !same_prefix {
             copy_padded_32(parts.buf, &slot.dec, vstart);
-            copy_hdrs_fast(parts.headers, &slot.headers, p_hl);
-        } else if !same_tail_name {
-            copy_short_inline(&mut parts.buf[p_dl..vstart], &slot.dec[p_dl..vstart]);
+            copy_hdrs_fast(parts.headers, &slot.headers, hl);
         }
         let Some((vlen, vf)) = Self::decode_str_inline(raw_v, v_huff, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, parts.buf, vstart)? else { return Ok(false) };
-        let new_bpos = vstart + vlen;
-        let new_hl = p_hl + 1;
-        if new_bpos + new_hl * HPACK_ENTRY_OVERHEAD > max_list {
+        let new_suf_start = vstart + vlen;
+        let new_bpos = new_suf_start + suf_dec_len;
+        if new_bpos > FIELD_BLOCK_INLINE_BUF || new_bpos + hl * HPACK_ENTRY_OVERHEAD > max_list {
             return Ok(false);
         }
-        let tmeta = slot.tail_name_meta;
-        let tail_reg = (slot.flags & BF_TAIL_REG) != 0;
-        let (v_ok, p_ok) = if tail_reg {
-            ((vf & HUFF_FLAG_CLEAN_VALUE) != 0 || (!v_huff && is_valid_strict_header_value(&parts.buf[vstart..new_bpos])), false)
-        } else {
-            classify_lit_value_cold((tmeta >> 4) & 7, &parts.buf[vstart..new_bpos], vf, v_huff)
-        };
-        let meta = (tmeta & !(2 | 8)) | (u8::from(v_ok) << 1) | (u8::from(p_ok) << 3);
-        let val_span = Span { off: vstart as u32, len: vlen as u32 };
-        parts.headers[p_hl] = SpanHeader { name: Span { off: p_dl as u32, len: nlen as u32 }, value: val_span };
-        let prov = slot.prefix_prov | (pack_prov(meta) << p_hl);
-        (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (new_bpos, new_hl, prov);
-        let mut prio_val = slot.prefix_prio_val;
-        if (meta & DYN_META_IS_PRIORITY) != 0 {
-            record_priority_span(&mut prio_val, val_span);
+        if !is_tail && suf_dec_len > 0 {
+            copy_short_inline(&mut parts.buf[new_suf_start..new_bpos], &slot.dec[suf_dec_start..slot.dec_len as usize]);
         }
-        let fast_ok = (slot.flags & (BF_REQ_VALID | BF_TAIL_REG)) == (BF_REQ_VALID | BF_TAIL_REG) && v_ok && new_bpos <= u16::MAX as usize;
+        let val_span = Span { off: vstart as u32, len: vlen as u32 };
+        parts.headers[k].value = val_span;
+        let delta = (vlen as i32) - (old_vlen as i32);
+        if !is_tail && delta != 0 {
+            for h in &mut parts.headers[k + 1..hl] {
+                h.name.off = (h.name.off as i32 + delta) as u32;
+                h.value.off = (h.value.off as i32 + delta) as u32;
+            }
+        }
+        let tmeta = slot.hdr_meta[k];
+        let rk = (tmeta >> 4) & 7;
+        let vb = &parts.buf[vstart..new_suf_start];
+        let (v_ok, p_ok) = if rk == RK_REG { ((vf & HUFF_FLAG_CLEAN_VALUE) != 0 || (!v_huff && is_valid_strict_header_value(vb)), false) } else { classify_lit_value(rk, vb, vf, v_huff) };
+        let meta = (tmeta & !(2 | 8)) | (u8::from(v_ok) << 1) | (u8::from(p_ok) << 3);
+        let prov = (slot.prov & !(0x0001_0001_0001_0001u64 << k)) | (pack_prov(meta) << k);
+        (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (new_bpos, hl, prov);
+        let mut prio_val = slot.priority_val;
+        if (meta & DYN_META_IS_PRIORITY) != 0 {
+            if prio_val.off == u32::MAX || prio_val.off == old_h.value.off {
+                prio_val = val_span;
+            }
+        } else if !is_tail && prio_val.off != u32::MAX && prio_val.off >= suf_dec_start as u32 {
+            prio_val.off = (prio_val.off as i32 + delta) as u32;
+        }
+        let fast_ok = (slot.flags & BF_REQ_VALID) != 0
+            && new_bpos <= u16::MAX as usize
+            && match rk {
+                RK_REG => k >= 4 && v_ok && (tmeta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN)) == (PROV_VALID_NAME | PROV_NON_FORBIDDEN),
+                RK_PATH => p_ok && vb.first() == Some(&b'/') && vb.get(1) != Some(&b'/'),
+                RK_AUTH => p_ok,
+                _ => false,
+            };
         (scratch.block_stamp, scratch.static_len, scratch.priority_val, scratch.never_indexed_mask, scratch.max_name_len) =
-            (slot.stamp | 1, 0, prio_val, (slot.prefix_ni_mask as u32) | (((slot.tail_mode & 1) as u32) << p_hl), slot.prefix_max_nl.max(nlen as u16));
+            (if is_tail { slot.stamp | 1 } else { 0 }, 0, prio_val, slot.never_indexed_mask as u32, slot.max_name_len);
         if fast_ok {
-            if same_tail_name && scratch.fast_req_valid {
+            if same_prefix && scratch.fast_req_valid {
                 scratch.fast_req.dec_len = new_bpos as u16;
             } else {
                 let mut fr = slot.fast_req;
+                if delta != 0 && !is_tail {
+                    let adj = |s: &mut Span| {
+                        if s.off >= suf_dec_start as u32 {
+                            s.off = (s.off as i32 + delta) as u32;
+                        }
+                    };
+                    adj(&mut fr.method);
+                    adj(&mut fr.scheme);
+                    adj(&mut fr.authority);
+                    adj(&mut fr.path);
+                }
+                if rk == RK_PATH {
+                    fr.path = val_span;
+                } else if rk == RK_AUTH {
+                    fr.authority = val_span;
+                }
                 fr.dec_len = new_bpos as u16;
                 (scratch.fast_req, scratch.fast_req_valid, scratch.lazy_flags) = (fr, true, 0);
             }
         } else {
-            let rk = (tmeta >> 4) & 7;
-            (scratch.fast_req_valid, scratch.lazy_rk_packed, scratch.lazy_prov, scratch.lazy_hi_cl, scratch.lazy_flags) = (false, slot.prefix_rk_packed | ((rk as u64) << (p_hl * 4)), prov, u8::MAX, 3);
+            (scratch.fast_req_valid, scratch.lazy_rk_packed, scratch.lazy_prov, scratch.lazy_hi_cl, scratch.lazy_flags) = (false, slot.rk_packed, prov, u8::MAX, 3);
         }
         Ok(true)
+    }
+
+    #[inline(never)]
+    fn try_decode_prefix_mid_suffix(slot: &BlockSlot, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<bool, H2Error> {
+        let (hl, slen, blen) = (slot.hdr_len as usize, slot.wire_len as usize, block.len());
+        let diff_pos = first_diff_pos(&slot.wire[..slen], block);
+        let mut k = 0usize;
+        while k + 1 < hl && (slot.hdr_wire_off[k + 1] as usize) <= diff_pos {
+            k += 1;
+        }
+        let nwlen = slot.hdr_name_wlen[k] as usize;
+        let vpos = (slot.hdr_wire_off[k] as usize) + nwlen;
+        if nwlen == 0 || diff_pos < vpos || vpos >= blen {
+            return Ok(false);
+        }
+        Self::try_decode_varied_at(slot, block, k, vpos, max_list, scratch)
+    }
+
+    #[inline(never)]
+    fn decode_loop_other_slots(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+        let len = block.len();
+        if let Some(cache) = self.cache.as_deref_mut() {
+            let (mru, used) = (cache.mru as usize, cache.used as usize);
+            if used > 1 {
+                for idx in 0..used {
+                    if idx == mru || (cache.lens[idx] as usize) != len {
+                        continue;
+                    }
+                    let slot = &cache.slots[idx];
+                    if ((slot.dyn_gen ^ self.dyn_gen) & slot.dyn_gen_mask) == 0 && max_list >= (slot.list_size as usize) && eq_bytes_swar(&slot.wire[..len], block) {
+                        let (stamp, need_replay) = (slot.stamp, (((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ slot.stamp)) & slot.mut_mask) != 0);
+                        if scratch.block_stamp != stamp {
+                            Self::copy_block_slot(slot, scratch);
+                        }
+                        cache.mru = idx as u8;
+                        if need_replay {
+                            self.replay_block_slot(idx, stamp);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            if self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20 {
+                let (b0, blast) = (block[0], block[len - 1]);
+                for step in 0..used {
+                    let idx = (mru + step) % used;
+                    let slot = &cache.slots[idx];
+                    let slen = cache.lens[idx] as usize;
+                    if slen == 0 || slot.ins_mask != 0 || slot.hdr_len < 2 || ((slot.dyn_gen ^ self.dyn_gen) & slot.dyn_gen_mask) != 0 || (slot.wire[0] != b0 && slot.wire[slen - 1] != blast) {
+                        continue;
+                    }
+                    let tv = slot.tail_vpos as usize;
+                    let res = if tv > 0 && len > tv && eq_bytes_swar(&slot.wire[..tv], &block[..tv]) {
+                        Self::try_decode_varied_at(slot, block, (slot.hdr_len - 1) as usize, tv, max_list, scratch)
+                    } else {
+                        Self::try_decode_prefix_mid_suffix(slot, block, max_list, scratch)
+                    };
+                    match res {
+                        Ok(true) => {
+                            cache.mru = idx as u8;
+                            return Ok(());
+                        }
+                        Ok(false) => {}
+                        Err(e) => return Err(Self::clear_err(scratch, e)),
+                    }
+                }
+            }
+        }
+        self.decode_loop_miss(block, max_list, self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20, scratch)
     }
 
     #[inline(always)]
@@ -674,52 +819,84 @@ impl HpackDecoder {
         if len.wrapping_sub(1) < BLOCK_WIRE_MAX
             && let Some(cache) = self.cache.as_deref()
         {
-            let slot = &cache.block;
+            let mru = cache.mru as usize;
+            let slot = &cache.slots[mru];
             if ((slot.dyn_gen ^ self.dyn_gen) & slot.dyn_gen_mask) == 0 {
                 if (slot.wire_len as usize) == len && max_list >= (slot.list_size as usize) && eq_bytes_swar(&slot.wire[..len], block) {
                     if scratch.block_stamp != slot.stamp {
                         Self::copy_block_slot(slot, scratch);
                     }
                     if (((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ slot.stamp)) & slot.mut_mask) != 0 {
-                        self.replay_block_slot(slot.stamp);
+                        let stamp = slot.stamp;
+                        self.replay_block_slot(mru, stamp);
                     }
                     return Ok(());
                 }
-                let pwl = slot.prefix_wire_len as usize;
-                if pwl > 0 && slot.ins_mask == 0 && len > pwl && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20 {
-                    let nwlen = slot.tail_name_wlen as usize;
-                    let vpos = pwl + nwlen;
-                    if nwlen > 0 && len > vpos && eq_bytes_swar(&slot.wire[..vpos], &block[..vpos]) {
-                        match Self::try_decode_prefix_tail(slot, block, vpos, max_list, scratch) {
-                            Ok(true) => return Ok(()),
-                            Ok(false) => return self.decode_loop_miss(block, max_list, true, true, scratch),
-                            Err(e) => return Err(Self::clear_err(scratch, e)),
-                        }
-                    } else if eq_bytes_swar(&slot.wire[..pwl], &block[..pwl]) {
-                        return self.decode_loop_miss(block, max_list, true, true, scratch);
+                let tv = slot.tail_vpos as usize;
+                if tv > 0 && len > tv && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20 && eq_bytes_swar(&slot.wire[..tv], &block[..tv]) {
+                    match Self::try_decode_varied_at(slot, block, (slot.hdr_len - 1) as usize, tv, max_list, scratch) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(e) => return Err(Self::clear_err(scratch, e)),
                     }
                 }
             }
+            return self.decode_loop_other_slots(block, max_list, scratch);
         }
-        self.decode_loop_miss(block, max_list, len.wrapping_sub(1) < BLOCK_WIRE_MAX && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20, false, scratch)
+        self.decode_loop_miss(block, max_list, len.wrapping_sub(1) < BLOCK_WIRE_MAX && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20, scratch)
     }
 
     #[cold]
     #[inline(never)]
     fn cache_block_slot(
-        cache: &mut Option<Box<DecCache>>, hash_seed: u64, (block, ibuf, ihdrs): (&[u8], &[u8], &[SpanHeader]), (dyn_gen, prov, prio_val, fast_req): (u64, u64, Span, FastReqCache),
-        (reads_dyn, req_valid, max_nl, ni_mask, ins_mask, ins_meta): (bool, bool, u16, u16, u16, [u8; 16]),
-        (p_wlen, p_dlen, p_max_nl, p_ni_mask, p_reads_dyn, p_prov, p_rk_packed, p_prio_val, tail_nwlen, tail_meta, tail_mode): (u16, u16, u16, u16, bool, u64, u64, Span, u8, u8, u8),
+        cache: &mut Option<Box<DecCache>>, hash_seed: u64, (block, ibuf, ihdrs): (&[u8], &[u8], &[SpanHeader]), (dyn_gen, prov, rk_packed, prio_val, fast_req): (u64, u64, u64, Span, FastReqCache),
+        (reads_dyn, req_valid, max_nl, ni_mask, ins_mask): (bool, bool, u16, u16, u16), (hdr_wire_off, hdr_name_wlen, hdr_meta): ([u8; 16], [u8; 16], [u8; 16]),
     ) -> u64 {
         let dc = Self::get_or_alloc_cache(cache, hash_seed);
-        let (stamp, bpos, hpos, s) = (next_block_stamp(dc.seed), ibuf.len(), ihdrs.len(), &mut dc.block);
-        let tail_reg = hpos > 4 && p_wlen > 0 && tail_nwlen > 0 && ((tail_meta >> 4) & 7) == RK_REG && (tail_meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN)) == (PROV_VALID_NAME | PROV_NON_FORBIDDEN);
-        let fl = (u8::from(req_valid) * BF_REQ_VALID) | (u8::from(tail_reg) * BF_TAIL_REG);
-        (s.stamp, s.dyn_gen, s.dyn_gen_mask, s.mut_mask, s.prov, s.priority_val, s.fast_req, s.wire_len, s.dec_len, s.list_size, s.max_name_len, s.never_indexed_mask, s.ins_mask, s.hdr_len, s.flags, s.ins_meta) = (
+        let idx = if (dc.used as usize) < DEC_CACHE_SLOTS {
+            let i = dc.used as usize;
+            dc.used += 1;
+            i
+        } else {
+            let mut e = dc.next_evict as usize;
+            if e == dc.mru as usize {
+                e = (e + 1) & (DEC_CACHE_SLOTS - 1);
+            }
+            dc.next_evict = ((e + 1) & (DEC_CACHE_SLOTS - 1)) as u8;
+            e
+        };
+        let (stamp, bpos, hpos) = (next_block_stamp(dc.seed), ibuf.len(), ihdrs.len());
+        let tail_vpos = if ins_mask == 0 && hpos >= 2 && hdr_name_wlen[hpos - 1] > 0 { hdr_wire_off[hpos - 1].saturating_add(hdr_name_wlen[hpos - 1]) } else { 0 };
+        dc.lens[idx] = block.len() as u16;
+        dc.mru = idx as u8;
+        let s = &mut dc.slots[idx];
+        (
+            s.stamp,
+            s.dyn_gen,
+            s.dyn_gen_mask,
+            s.mut_mask,
+            s.rk_packed,
+            s.prov,
+            s.priority_val,
+            s.fast_req,
+            s.wire_len,
+            s.dec_len,
+            s.list_size,
+            s.max_name_len,
+            s.never_indexed_mask,
+            s.ins_mask,
+            s.hdr_len,
+            s.flags,
+            s.tail_vpos,
+            s.hdr_wire_off,
+            s.hdr_name_wlen,
+            s.hdr_meta,
+        ) = (
             stamp,
             dyn_gen,
             if reads_dyn { u64::MAX } else { 0 },
             if ins_mask != 0 { u64::MAX } else { 0 },
+            rk_packed,
             prov,
             prio_val,
             fast_req,
@@ -730,11 +907,12 @@ impl HpackDecoder {
             ni_mask,
             ins_mask,
             hpos as u8,
-            fl,
-            ins_meta,
+            u8::from(req_valid) * BF_REQ_VALID,
+            tail_vpos,
+            hdr_wire_off,
+            hdr_name_wlen,
+            hdr_meta,
         );
-        (s.prefix_wire_len, s.prefix_dec_len, s.prefix_max_nl, s.prefix_ni_mask, s.prefix_reads_dyn, s.prefix_prov, s.prefix_rk_packed, s.prefix_prio_val, s.tail_name_wlen, s.tail_name_meta, s.tail_mode) =
-            (p_wlen, p_dlen, p_max_nl, p_ni_mask, u8::from(p_reads_dyn), p_prov, p_rk_packed, p_prio_val, tail_nwlen, tail_meta, tail_mode);
         s.headers[..hpos].copy_from_slice(ihdrs);
         s.wire[..block.len()].copy_from_slice(block);
         s.dec[..bpos].copy_from_slice(ibuf);
@@ -742,7 +920,7 @@ impl HpackDecoder {
     }
 
     #[inline(never)]
-    fn decode_loop_miss(&mut self, block: &[u8], max_list: usize, can_cache: bool, prefix_matched: bool, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+    fn decode_loop_miss(&mut self, block: &[u8], max_list: usize, can_cache: bool, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
         let pos = if self.required_table_size_update != NO_REQ_TABLE_SIZE_UPDATE || block.first().is_some_and(|&b| (b & 0xE0) == 0x20) {
             match self.decode_leading_size_updates(block) {
                 Ok(p) => p,
@@ -785,26 +963,9 @@ impl HpackDecoder {
                 scratch.clear();
             }
             if let Some(parts) = scratch.block.inline_parts_mut() {
-                let (ibuf, ihdrs, mut reads_dyn, mut ins_mask, mut ins_meta, mut ni_mask, mut prio_val) = (parts.buf, parts.headers, false, 0u16, [0u8; 16], 0u32, SPAN_NONE);
+                let (ibuf, ihdrs, mut reads_dyn, mut ins_mask, mut ni_mask, mut prio_val) = (parts.buf, parts.headers, false, 0u16, 0u32, SPAN_NONE);
+                let (mut hdr_wire_off, mut hdr_name_wlen, mut hdr_meta, mut prev_pos) = ([0u8; 16], [0u8; 16], [0u8; 16], 0usize);
                 let Self { dynamic, cache, dyn_priority_count, dyn_gen, last_dec_sig, hash_seed, .. } = self;
-                let (mut prefix_hit, mut prefix_stamp) = (false, 0u64);
-                if prefix_matched
-                    && pos == 0
-                    && let Some(dc) = cache.as_deref()
-                {
-                    let slot = &dc.block;
-                    let (pwl, p_hl, p_dl) = (slot.prefix_wire_len as usize, (slot.hdr_len - 1) as usize, slot.prefix_dec_len as usize);
-                    if slot.stamp == 0 || (scratch.block_stamp & !3) != slot.stamp {
-                        copy_padded_32(ibuf, &slot.dec, p_dl);
-                        copy_hdrs_fast(ihdrs, &slot.headers, p_hl);
-                    }
-                    (pos, bpos, hpos, fm.prov, fm.rk_packed, fm.max_nl, ni_mask, prio_val, reads_dyn) =
-                        (pwl, p_dl, p_hl, slot.prefix_prov, slot.prefix_rk_packed, slot.prefix_max_nl, slot.prefix_ni_mask as u32, slot.prefix_prio_val, slot.prefix_reads_dyn != 0);
-                    (prefix_hit, prefix_stamp) = (true, slot.stamp);
-                }
-                let (mut prev_pos, mut prev_bpos, mut prev_prov, mut prev_rk, mut prev_max_nl, mut prev_ni, mut prev_prio, mut prev_rd) =
-                    (pos, bpos, fm.prov, fm.rk_packed, fm.max_nl, ni_mask as u16, prio_val, reads_dyn);
-                let (mut last_lit_meta, mut last_lit_mode, mut last_lit_nwlen) = (0u8, 0u8, 0u8);
                 let res: Result<(), H2Error> = (|| {
                     while pos < block.len() && hpos < max_fast_hdrs {
                         let bx = block[pos];
@@ -816,7 +977,11 @@ impl HpackDecoder {
                                 if b.wrapping_sub(0x81) >= 126 {
                                     break;
                                 }
-                                (prev_pos, prev_bpos, prev_prov, prev_rk, prev_max_nl, prev_ni, prev_prio, prev_rd, last_lit_nwlen) = (pos, bpos, fm.prov, fm.rk_packed, fm.max_nl, ni_mask as u16, prio_val, reads_dyn, 0);
+                                prev_pos = pos;
+                                if hpos < 16 {
+                                    hdr_wire_off[hpos] = pos as u8;
+                                    hdr_name_wlen[hpos] = 0;
+                                }
                                 let idx = (b & 0x7F) as usize;
                                 let (total, nlen, flags, rk) = if idx <= STATIC_LEN {
                                     let (o, nlen, total, pf, rk) = static_entry_meta(idx);
@@ -853,9 +1018,14 @@ impl HpackDecoder {
                             }
                             continue;
                         }
-                        (prev_pos, prev_bpos, prev_prov, prev_rk, prev_max_nl, prev_ni, prev_prio, prev_rd) = (pos, bpos, fm.prov, fm.rk_packed, fm.max_nl, ni_mask as u16, prio_val, reads_dyn);
+                        prev_pos = pos;
                         let Some((next_pos, nlen, total, meta, mode, r_dyn, nwlen)) = Self::decode_lit_inline(dynamic, block, pos, ibuf, bpos)? else { break };
-                        (reads_dyn, last_lit_meta, last_lit_mode, last_lit_nwlen) = (reads_dyn | r_dyn, meta, mode, if mode != 2 { nwlen } else { 0 });
+                        reads_dyn |= r_dyn;
+                        if hpos < 16 {
+                            hdr_wire_off[hpos] = pos as u8;
+                            hdr_name_wlen[hpos] = if mode != 2 { nwlen } else { 0 };
+                            hdr_meta[hpos] = meta;
+                        }
                         let val_span = Span { off: (bpos + nlen) as u32, len: (total - nlen) as u32 };
                         ihdrs[hpos] = SpanHeader { name: Span { off: bpos as u32, len: nlen as u32 }, value: val_span };
                         fm.record(hpos, meta, (meta >> 4) & 7, nlen);
@@ -869,7 +1039,6 @@ impl HpackDecoder {
                         if mode == 2 {
                             if hpos < 16 {
                                 ins_mask |= 1u16 << hpos;
-                                ins_meta[hpos] = meta;
                             }
                             Self::insert_dyn_packed_tracked(dynamic, dyn_priority_count, &ibuf[name_off..bpos], nlen, meta);
                             *dyn_gen = dyn_gen.wrapping_add(1);
@@ -882,35 +1051,60 @@ impl HpackDecoder {
                     return Err(Self::clear_err(scratch, e));
                 }
                 (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (bpos, hpos, fm.prov);
-                (scratch.block_stamp, scratch.static_len, scratch.never_indexed_mask, scratch.priority_val, scratch.max_name_len) = (if prefix_hit { prefix_stamp | 2 } else { 0 }, 0, ni_mask, prio_val, fm.max_nl);
+                (scratch.block_stamp, scratch.static_len, scratch.never_indexed_mask, scratch.priority_val, scratch.max_name_len) = (0, 0, ni_mask, prio_val, fm.max_nl);
                 if pos == block.len() {
                     (scratch.fast_req_valid, scratch.lazy_rk_packed, scratch.lazy_prov, scratch.lazy_hi_cl, scratch.lazy_flags) =
                         (false, fm.rk_packed, fm.prov, fm.hi_cl.map_or(u8::MAX, |c| c as u8), 1 | (u8::from(fm.hi_ok) << 1));
-                    if !prefix_hit && can_cache && hpos <= 16 && bpos <= BLOCK_DEC_MAX && !(reads_dyn && ins_mask != 0) {
+                    if can_cache && hpos <= 16 && bpos <= BLOCK_DEC_MAX && !(reads_dyn && ins_mask != 0) {
                         if *hash_seed == 0 {
                             *hash_seed = next_seed64();
                         }
+                        let dkey = if reads_dyn { *dyn_gen } else { 0 };
                         let sig_slice = if hpos > 1 && prev_pos > 0 { &block[..prev_pos] } else { block };
-                        let sig = quick_wire_sig(sig_slice, if reads_dyn { *dyn_gen } else { 0 }, *hash_seed);
-                        if sig == *last_dec_sig {
+                        let sig = quick_wire_sig(sig_slice, dkey, *hash_seed) | 1;
+                        let shape_sig = if hpos > 1 && ins_mask == 0 { quick_shape_sig(block, hpos, dkey, *hash_seed) | 1 } else { 0 };
+                        let admit = if let Some(dc) = cache.as_deref_mut() {
+                            let hit = dc.recent_sigs.iter().any(|&s| s == sig || (shape_sig != 0 && s == shape_sig));
+                            if !hit {
+                                let p = dc.recent_pos as usize;
+                                dc.recent_sigs[p] = sig;
+                                dc.recent_pos = ((p + 1) & (DEC_RECENT_SIGS - 1)) as u8;
+                                if shape_sig != 0 {
+                                    let p2 = dc.recent_pos as usize;
+                                    dc.recent_sigs[p2] = shape_sig;
+                                    dc.recent_pos = ((p2 + 1) & (DEC_RECENT_SIGS - 1)) as u8;
+                                }
+                            }
+                            hit
+                        } else if *last_dec_sig == 0 {
+                            *last_dec_sig = sig;
+                            false
+                        } else if *last_dec_sig == sig || (shape_sig != 0 && *last_dec_sig == shape_sig) {
+                            true
+                        } else {
+                            let prev = *last_dec_sig;
+                            let dc = Self::alloc_cache(cache, *hash_seed);
+                            dc.recent_sigs[0] = prev;
+                            dc.recent_sigs[1] = sig;
+                            dc.recent_pos = 2;
+                            if shape_sig != 0 {
+                                dc.recent_sigs[2] = shape_sig;
+                                dc.recent_pos = 3;
+                            }
+                            false
+                        };
+                        if admit {
                             let freq = compute_fast_req(&ihdrs[..hpos], &ibuf[..bpos], fm.prov, fm.rk_packed, fm.hi_ok, fm.hi_cl);
                             (scratch.fast_req, scratch.fast_req_valid, scratch.lazy_flags) = (freq.unwrap_or(EMPTY_FAST_REQ), freq.is_some(), 0);
-                            let p_meta = if hpos > 1 && prev_pos > 0 && ins_mask == 0 {
-                                (prev_pos as u16, prev_bpos as u16, prev_max_nl, prev_ni, prev_rd, prev_prov, prev_rk, prev_prio, last_lit_nwlen, last_lit_meta, last_lit_mode)
-                            } else {
-                                (0, 0, 0, 0, false, 0, 0, SPAN_NONE, 0, 0, 0)
-                            };
                             let stamp = Self::cache_block_slot(
                                 cache,
                                 *hash_seed,
                                 (block, &ibuf[..bpos], &ihdrs[..hpos]),
-                                (*dyn_gen, fm.prov, prio_val, scratch.fast_req),
-                                (reads_dyn, freq.is_some(), fm.max_nl, ni_mask as u16, ins_mask, ins_meta),
-                                p_meta,
+                                (*dyn_gen, fm.prov, fm.rk_packed, prio_val, scratch.fast_req),
+                                (reads_dyn, freq.is_some(), fm.max_nl, ni_mask as u16, ins_mask),
+                                (hdr_wire_off, hdr_name_wlen, hdr_meta),
                             );
                             scratch.block_stamp = stamp;
-                        } else {
-                            *last_dec_sig = sig;
                         }
                     }
                     return Ok(());

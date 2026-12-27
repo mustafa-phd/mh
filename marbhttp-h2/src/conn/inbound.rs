@@ -710,6 +710,9 @@ impl H2Connection {
             self.record_local_reset(promised_stream_id);
             return Ok(H2Event::PushPromiseCancelled { stream_id, promised_stream_id });
         }
+        if self.reserved_remote_streams() >= self.max_reserved_remote_streams() {
+            return Err(self.record_stream_error(promised_stream_id, H2Error::MaxConcurrentStreamsExceeded));
+        }
         let head = match validate_req_cold(&self.scratch, &self.config.header_security) {
             Ok(h) => h,
             Err(e) => {
@@ -726,9 +729,7 @@ impl H2Connection {
         if let Some(e) = self.streams.get_mut(promised_stream_id) {
             e.set_pushed(true);
         }
-        if self.control_frame_streak > 0 {
-            self.control_frame_streak = self.control_frame_streak.saturating_sub(2);
-        }
+        self.cold_mut().reserved_remote_streams = self.cold_mut().reserved_remote_streams.saturating_add(1);
         Ok(H2Event::PushPromise { stream_id, promised_stream_id, head })
     }
 
@@ -783,6 +784,7 @@ impl H2Connection {
                 e.informational_count = e.informational_count.saturating_add(1);
                 if (e.informational_count as u32) > max_info {
                     if opened_reserved {
+                        self.dec_reserved_remote_stream();
                         self.remote_open_streams += 1;
                     }
                     self.remove_stream(stream_id);
@@ -790,6 +792,7 @@ impl H2Connection {
                 }
             }
             if opened_reserved {
+                self.dec_reserved_remote_stream();
                 self.remote_open_streams += 1;
             }
             self.record_control_frame()?;
@@ -821,6 +824,7 @@ impl H2Connection {
                     self.record_clean_completion();
                 } else {
                     e.state = StreamState::HalfClosedLocal;
+                    self.dec_reserved_remote_stream();
                     self.remote_open_streams += 1;
                 }
             } else if end_stream {

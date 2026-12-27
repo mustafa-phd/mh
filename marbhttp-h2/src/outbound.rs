@@ -38,27 +38,6 @@ pub(crate) struct H2OutboundMeta {
     pub(crate) is_ext_connect: bool,
 }
 
-#[cold]
-#[inline(never)]
-fn with_lowered_name_slow<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
-    if name.len() <= 256 {
-        let mut buf = [0u8; 256];
-        for (d, &b) in buf.iter_mut().zip(name) {
-            *d = b.to_ascii_lowercase();
-        }
-        return f(&buf[..name.len()]);
-    }
-    let lower: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
-    f(&lower)
-}
-#[inline(always)]
-pub(crate) fn with_lowered_name<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
-    if !name.iter().any(u8::is_ascii_uppercase) {
-        return f(name);
-    }
-    with_lowered_name_slow(name, f)
-}
-
 pub(crate) struct H2OutboundValidator<'a> {
     inner: OutboundHeaderValidator<'a>,
     kind: H2OutboundKind,
