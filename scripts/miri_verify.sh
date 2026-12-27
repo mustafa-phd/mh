@@ -152,8 +152,9 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header-secure/consistency" --no-default-features -p marbhttp-header-secure --test suite -- consistency
     run_miri "marbhttp-header-secure/alloc_header_map" --no-default-features --features alloc -p marbhttp-header-secure --test header_map_and_sfv -- header_map
     run_miri "marbhttp-header-secure/wave46a_quick" --no-default-features --features alloc -p marbhttp-header-secure --test header_map_and_sfv -- \
-        rfc8288_link_parse_iter_find_encode_and_errors \
-        cookie_fluent_builders_removal_and_request_encoder \
+        rfc8288_link_nostd_parse_encode_roundtrip_and_non_ascii_reject \
+        rfc8288_link_typed_header_integration \
+        cookie_nostd_builders_and_get_lookup \
         cors_policy_expose_headers_apply_to_headers_and_large_allowlist \
         core_typed_headers_and_credentials_encode_roundtrips
     run_miri "marbhttp-header-secure/compact_framing" --no-default-features -p marbhttp-header-secure --test compact_framing_validator -- hop_by_hop_and_protected_target_predicates_nostd
