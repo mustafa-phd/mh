@@ -168,45 +168,40 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body/chunked_quick" --no-default-features -p marbhttp-body --test chunked -- chunked_long_hex_overhead_and_short_trailer_guards::chunked_long_hex_varied_sizes_and_split_reads
     run_miri "marbhttp-body/multipart_quick" --no-default-features -p marbhttp-body --test multipart -- form_data_roundtrip_and_arbitrary_splits
     run_miri "marbhttp-body/sse_form_quick" --no-default-features -p marbhttp-body --test sse_form -- \
-        form_decoder_whatwg_segments_plus_and_split_percent_across_1byte_chunks \
-        sse_decoder_bom_line_endings_split_crlf_and_whatwg_rules
+        form_decoder_whatwg_strict_lenient_caps_iter_and_encoder_roundtrip \
+        sse_decoder_encoder_whatwg_limits_atomicity_and_hash_derives
     run_miri "marbhttp-body/streaming_codecs_quick" --no-default-features -p marbhttp-body --test streaming_codecs -- \
-        crc32_and_adler32_reference_vectors \
-        identity_codec_and_decompression_guard_no_std \
-        ndjson_and_json_seq_no_std_streaming
+        crc32_adler32_identity_codec_and_decompression_guard_no_std \
+        ndjson_and_json_seq_no_std_streaming_bom_and_all_errors
+    run_miri "marbhttp-body/streaming_codecs_alloc" --no-default-features --features alloc -p marbhttp-body --test streaming_codecs -- \
+        alloc_tests::deflate_zlib_gzip_reference_vectors_headers_trailing_and_zero_out_slice \
+        alloc_tests::gzip_bombs_header_dos_multimember_and_codec_body_trailers_and_trailing \
+        alloc_tests::multipart_constraints_256_rules_and_body_builder_roundtrips
     run_miri "marbhttp-body/streaming_codecs_std" -p marbhttp-body --test streaming_codecs -- \
-        deflate_zlib_gzip_stored_fixed_dynamic_and_byte_streaming \
-        ndjson_reader_writer_and_codec_reader_roundtrips
+        std_tests::form_sse_and_ndjson_std_reader_writer_roundtrips \
+        std_tests::codec_reader_writer_bombs_stalled_cap_multimember_and_trailing_bytes
     run_miri "marbhttp-body/std_body_trait" -p marbhttp-body --test body_trait
-    run_miri "marbhttp-body/wave46b_alloc_quick" --no-default-features --features alloc -p marbhttp-body --test wave46b_parity_and_perf -- \
-        codec_body_gzip_compress_and_decompress_roundtrip \
-        multipart_body_builder_form_data_exact_size_hint_and_roundtrip \
-        multipart_body_builder_byteranges_and_unknown_size_hint
-    run_miri "marbhttp-body/wave46b_std_quick" -p marbhttp-body --test wave46b_parity_and_perf -- \
-        codec_writer_and_reader_gzip_zlib_roundtrip
     run_miri "marbhttp-body-secure/body_trait" --no-default-features -p marbhttp-body-secure --test body_trait
     run_miri "marbhttp-body-secure/chunked_quick" --no-default-features -p marbhttp-body-secure --test chunked -- rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting
     run_miri "marbhttp-body-secure/multipart_quick" --no-default-features -p marbhttp-body-secure --test multipart -- \
-        secure_multipart_encoder_policy_and_roundtrip \
-        secure_random_bytes_boundary_and_from_content_type_roundtrip
+        secure_multipart_defaults_policies_config_and_encoder_roundtrip \
+        secure_multipart_cd_utf8_rules_random_bytes_and_packing
     run_miri "marbhttp-body-secure/multipart_constraints_alloc" --no-default-features --features alloc -p marbhttp-body-secure --test multipart -- \
-        secure_constraints_collect_with_rules_and_content_range
+        alloc_secure_multipart_collect_constraints_and_content_range
     run_miri "marbhttp-body-secure/multipart_constraints_std" -p marbhttp-body-secure --test multipart -- \
-        secure_random_boundary_writer_and_reader_constraints
+        std_secure_multipart_reader_writer_random_boundary_and_constraints
     run_miri "marbhttp-body-secure/sse_form_quick" --no-default-features -p marbhttp-body-secure --test sse_form -- \
-        secure_form_decoder_and_encoder_enforce_hardened_policy \
-        secure_sse_decoder_and_encoder_enforce_hardened_policy
+        secure_form_decoder_encoder_policy_precedence_and_packing \
+        secure_sse_decoder_encoder_policy_limits_and_atomicity
     run_miri "marbhttp-body-secure/streaming_secure_quick" --no-default-features -p marbhttp-body-secure --test streaming_secure -- \
-        compiled_allowlist_and_small_slice_fast_path \
-        secure_ndjson_config_defaults_and_utf8_enforcement
-    run_miri "marbhttp-body-secure/streaming_secure_std" -p marbhttp-body-secure --test streaming_secure -- \
-        secure_ndjson_reader_writer_and_decompression_config
-    run_miri "marbhttp-body-secure/std_body_trait" -p marbhttp-body-secure --test body_trait
-    run_miri "marbhttp-body-secure/wave46b_timeout_quick" --no-default-features -p marbhttp-body-secure --test wave46b_timeout_and_parity -- \
-        body_timeout_guard_enforces_idle_total_and_throughput_and_latches \
-        timeout_body_wraps_body_with_injectable_clock_in_no_std
-    run_miri "marbhttp-body-secure/wave46b_alloc_quick" --no-default-features --features alloc -p marbhttp-body-secure --test wave46b_timeout_and_parity -- \
+        compiled_allowlist_small_slice_fast_path_and_secure_sse_retry \
+        secure_ndjson_config_defaults_and_utf8_enforcement \
+        body_timeout_guard_and_timeout_body_no_std_and_clock_reads
+    run_miri "marbhttp-body-secure/streaming_secure_alloc" --no-default-features --features alloc -p marbhttp-body-secure --test streaming_secure -- \
         secure_multipart_body_builder_reexport_works
+    run_miri "marbhttp-body-secure/streaming_secure_std" -p marbhttp-body-secure --test streaming_secure -- \
+        std_secure_tests::secure_writers_ndjson_decompression_caps_and_std_timeout_body
+    run_miri "marbhttp-body-secure/std_body_trait" -p marbhttp-body-secure --test body_trait
     run_miri "marbhttp-h2/sched" --no-default-features -p marbhttp-h2 --test sched
     run_miri "marbhttp-h2/conn_quick" --no-default-features -p marbhttp-h2 --test conn -- \
         inbound_2xx_connect_cl_outbound_secure_config_and_bdp_clamp \
