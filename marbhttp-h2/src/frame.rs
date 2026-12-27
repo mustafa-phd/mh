@@ -154,8 +154,10 @@ fn setting_ok_12(p: &[u8]) -> bool {
     ((u32::from_le_bytes(a).wrapping_sub(0x0000_0300) | u32::from_le_bytes(b).wrapping_sub(0x0000_0300)) & 0x0080_FEFF) == 0
 }
 #[inline(always)]
-const fn be_u32(b: &[u8]) -> u32 {
-    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+fn be_u32(b: &[u8]) -> u32 {
+    let mut a = [0u8; 4];
+    a.copy_from_slice(&b[..4]);
+    u32::from_be_bytes(a)
 }
 #[doc = "Verifies the 24-byte RFC 9113 §3.4 HTTP/2 client connection preface."]
 #[inline]
@@ -331,20 +333,20 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
     let len = length as usize;
     if length <= max_frame_size && len <= rest.len() {
         let (payload, end) = (&rest[..len], FRAME_HEADER_LEN + len);
-        if ty <= 1 {
-            if is_fast_unpadded_stream_flags(raw, ty) {
+        if ty == 0 {
+            if raw.sid != 0 && (raw.flags & FrameFlags::PADDED) == 0 {
+                return Some((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
+            }
+        } else if ty == 1 {
+            if raw.sid != 0 && (raw.flags & (FrameFlags::PADDED | FrameFlags::PRIORITY)) == 0 {
                 return Some((
-                    if ty == 1 {
-                        Frame::Headers {
-                            stream_id: raw.sid,
-                            end_stream: (raw.flags & FrameFlags::END_STREAM) != 0,
-                            end_headers: (raw.flags & FrameFlags::END_HEADERS) != 0,
-                            priority: None,
-                            header_block: payload,
-                            pad_len: 0,
-                        }
-                    } else {
-                        Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }
+                    Frame::Headers {
+                        stream_id: raw.sid,
+                        end_stream: (raw.flags & FrameFlags::END_STREAM) != 0,
+                        end_headers: (raw.flags & FrameFlags::END_HEADERS) != 0,
+                        priority: None,
+                        header_block: payload,
+                        pad_len: 0,
                     },
                     end,
                 ));
@@ -359,12 +361,6 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
                         return Some((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
                     }
                 }
-                0x0000_0806 if raw.sid == 0 => {
-                    let mut opaque_data = [0u8; 8];
-                    opaque_data.copy_from_slice(payload);
-                    return Some((Frame::Ping { ack: (raw.flags & FrameFlags::ACK) != 0, opaque_data }, FRAME_HEADER_LEN + 8));
-                }
-                0x0000_0403 if raw.sid != 0 => return Some((Frame::RstStream { stream_id: raw.sid, error_code: ErrorCode::from_u32(be_u32(payload)) }, FRAME_HEADER_LEN + 4)),
                 _ => {}
             }
         }

@@ -109,7 +109,21 @@ define_h2_config! {
 doc_enum! {
     /// RFC 9113 §5.1 HTTP/2 stream lifecycle state.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum StreamState { Idle => "Not opened yet."; Open => "Open in both directions."; HalfClosedRemote => "Remote sent `END_STREAM`."; HalfClosedLocal => "Local sent `END_STREAM`."; Closed => "Closed."; }
+    pub enum StreamState {
+        Idle => "Not opened yet.";
+        ReservedLocal => "Reserved locally via outbound `PUSH_PROMISE` (RFC 9113 §5.1).";
+        ReservedRemote => "Reserved remotely via inbound `PUSH_PROMISE` (RFC 9113 §5.1).";
+        Open => "Open in both directions.";
+        HalfClosedRemote => "Remote sent `END_STREAM`.";
+        HalfClosedLocal => "Local sent `END_STREAM`.";
+        Closed => "Closed.";
+    }
+}
+impl StreamState {
+    #[inline(always)]
+    pub(crate) const fn is_counted_active(self) -> bool {
+        matches!(self, Self::Open | Self::HalfClosedRemote | Self::HalfClosedLocal)
+    }
 }
 
 doc_struct_enum! {
@@ -168,6 +182,8 @@ pub(super) const F_LOC_NO_PRIO_VAL: u16 = 1 << 9;
 pub(super) const F_REM_NO_PRIO_SET: u16 = 1 << 10;
 pub(super) const F_REM_NO_PRIO_VAL: u16 = 1 << 11;
 pub(super) const F_REM_PUSH_DISABLED: u16 = 1 << 12;
+pub(super) const F_HAS_REM_MAX_HDR_LIST: u16 = 1 << 13;
+pub(super) const F_HAS_REM_MAX_CONCURRENT: u16 = 1 << 14;
 pub(crate) const GOAWAY_NONE: u32 = 0;
 
 #[inline(always)]
@@ -467,19 +483,21 @@ pub struct H2Connection {
     pub(crate) last_remote_stream_id: u32,
     pub(super) last_local_stream_id: u32,
     pub(super) next_local_stream_id: u32,
+    pub(super) local_open_streams: u32,
+    pub(super) remote_open_streams: u32,
     pub(crate) conn_recv_window: i32,
     pub(super) conn_send_window: i32,
     pub(super) last_data_flow_len: u32,
     pub(super) last_consumed_frame_len: u32,
     pub(super) remote_initial_window_size: u32,
     pub(super) remote_max_frame_size: u32,
-    pub(super) remote_max_header_list_size: Option<u32>,
+    pub(super) remote_max_header_list_size: u32,
     pub(super) active_max_frame_size: u32,
     pub(super) active_max_concurrent_streams: u32,
     pub(super) active_max_header_list_size: usize,
     pub(crate) active_initial_window_size: u32,
     pub(super) remote_header_table_size: u32,
-    pub(super) remote_max_concurrent_streams: Option<u32>,
+    pub(super) remote_max_concurrent_streams: u32,
     pub(crate) local_goaway_last_stream_id: u32,
     pub(super) remote_goaway_last_stream_id: u32,
     pub(crate) rst_stream_count: u32,
@@ -553,21 +571,40 @@ impl H2Connection {
             | (u16::from(config.role == H2Role::Server) * F_SERVER);
         (config, enc_cap, flags)
     }
-    #[inline]
+    #[inline(never)]
     fn reset_for_upgrade(&mut self, config: H2Config) {
-        let (seed, hpack_seed) = (self.streams.hash_seed(), self.hpack.hash_seed());
-        let mut scratch = core::mem::take(&mut self.scratch);
-        scratch.clear();
-        *self = if seed != 0 {
-            Self::with_seed(config, seed)
-        } else {
-            let mut conn = Self::new(config);
-            if hpack_seed != 0 {
-                conn.hpack = HpackDecoder::with_seed(conn.config.header_table_size, hpack_seed);
-            }
-            conn
-        };
-        self.scratch = scratch;
+        let (config, enc_cap, flags) = Self::normalize_config(config);
+        self.hpack.reset_for_upgrade(config.header_table_size);
+        self.scratch.clear();
+        self.outbound = None;
+        self.streams.reset_for_upgrade(config.max_concurrent_streams);
+        self.queues.reset();
+        self.cold = None;
+        self.last_remote_stream_id = 0;
+        self.last_local_stream_id = 0;
+        self.next_local_stream_id = if config.role == H2Role::Client { 1 } else { 2 };
+        self.local_open_streams = 0;
+        self.remote_open_streams = 0;
+        self.conn_recv_window = config.initial_connection_window_size as i32;
+        self.conn_send_window = DEFAULT_INITIAL_WINDOW_SIZE as i32;
+        self.last_data_flow_len = 0;
+        self.last_consumed_frame_len = 0;
+        self.remote_initial_window_size = DEFAULT_INITIAL_WINDOW_SIZE;
+        self.remote_max_frame_size = MIN_MAX_FRAME_SIZE;
+        self.remote_max_header_list_size = 0;
+        self.active_max_frame_size = config.max_frame_size;
+        self.active_max_concurrent_streams = config.max_concurrent_streams;
+        self.active_max_header_list_size = config.max_header_list_size;
+        self.active_initial_window_size = config.initial_window_size;
+        self.remote_header_table_size = DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32;
+        self.remote_max_concurrent_streams = 0;
+        self.local_goaway_last_stream_id = GOAWAY_NONE;
+        self.remote_goaway_last_stream_id = GOAWAY_NONE;
+        self.rst_stream_count = 0;
+        self.control_frame_streak = 0;
+        self.last_stream_error = None;
+        self.flags = flags;
+        self.config = config;
     }
     /// Creates a new [`H2Connection`] using `config` (defaults to [`H2Role::Server`]).
     #[inline]
@@ -585,19 +622,21 @@ impl H2Connection {
             last_remote_stream_id: 0,
             last_local_stream_id: 0,
             next_local_stream_id: if config.role == H2Role::Client { 1 } else { 2 },
+            local_open_streams: 0,
+            remote_open_streams: 0,
             conn_recv_window: config.initial_connection_window_size as i32,
             conn_send_window: DEFAULT_INITIAL_WINDOW_SIZE as i32,
             last_data_flow_len: 0,
             last_consumed_frame_len: 0,
             remote_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
             remote_max_frame_size: MIN_MAX_FRAME_SIZE,
-            remote_max_header_list_size: None,
+            remote_max_header_list_size: 0,
             active_max_frame_size: config.max_frame_size,
             active_max_concurrent_streams: config.max_concurrent_streams,
             active_max_header_list_size: config.max_header_list_size,
             active_initial_window_size: config.initial_window_size,
             remote_header_table_size: DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32,
-            remote_max_concurrent_streams: None,
+            remote_max_concurrent_streams: 0,
             local_goaway_last_stream_id: GOAWAY_NONE,
             remote_goaway_last_stream_id: GOAWAY_NONE,
             rst_stream_count: 0,
@@ -739,28 +778,41 @@ impl H2Connection {
         }
     }
     #[inline(always)]
+    pub(super) fn inc_open_stream(&mut self, sid: u32) {
+        if self.is_peer_initiated(sid) {
+            self.remote_open_streams += 1;
+        } else {
+            self.local_open_streams += 1;
+        }
+    }
+    #[inline(always)]
+    pub(super) fn dec_open_stream(&mut self, sid: u32) {
+        if self.is_peer_initiated(sid) {
+            self.remote_open_streams -= 1;
+        } else {
+            self.local_open_streams -= 1;
+        }
+    }
+    #[inline(always)]
     pub(super) fn remove_stream_slot(&mut self, slot: u32) {
+        let e = self.streams.get_slot(slot);
+        let (sid, counted) = (e.sid, e.state.is_counted_active());
+        if counted {
+            self.dec_open_stream(sid);
+        }
+        self.queues.remove_slot(&mut self.streams, slot);
         if self.cold.is_some() {
-            let sid = self.streams.get_slot(slot).sid;
-            self.queues.remove_slot(&mut self.streams, slot);
             self.clear_stream_recv_window_cold(sid);
             if self.streams.is_empty() {
                 self.on_streams_empty_cold();
             }
-        } else {
-            self.queues.remove_slot(&mut self.streams, slot);
         }
     }
     #[inline(always)]
     pub(super) fn remove_stream(&mut self, sid: u32) -> bool {
-        let removed = self.queues.remove_stream(&mut self.streams, sid);
-        if removed && self.cold.is_some() {
-            self.clear_stream_recv_window_cold(sid);
-            if self.streams.is_empty() {
-                self.on_streams_empty_cold();
-            }
-        }
-        removed
+        let Some(slot) = self.streams.slot_of(sid) else { return false };
+        self.remove_stream_slot(slot);
+        true
     }
     #[inline]
     pub(super) fn record_clean_completion(&mut self) {
@@ -873,8 +925,8 @@ impl H2Connection {
         remote_settings_received / peer_settings_received: bool => self.has_flag(F_REM_SETTINGS_RECV), "Returns `true` after the peer's initial non-ACK `SETTINGS` frame has been processed.";
         remote_initial_window_size / peer_initial_window_size: u32 => self.remote_initial_window_size, "Returns the peer's advertised `SETTINGS_INITIAL_WINDOW_SIZE`.";
         remote_max_frame_size / peer_max_frame_size: u32 => self.remote_max_frame_size, "Returns the peer's advertised `SETTINGS_MAX_FRAME_SIZE`.";
-        remote_max_header_list_size / peer_max_header_list_size: Option<usize> => match self.remote_max_header_list_size { Some(v) => Some(v as usize), None => None }, "Returns the peer's advertised `SETTINGS_MAX_HEADER_LIST_SIZE`, if any.";
-        remote_max_concurrent_streams / peer_max_concurrent_streams: Option<u32> => self.remote_max_concurrent_streams, "Returns the peer's advertised `SETTINGS_MAX_CONCURRENT_STREAMS`, if any.";
+        remote_max_header_list_size / peer_max_header_list_size: Option<usize> => if self.has_flag(F_HAS_REM_MAX_HDR_LIST) { Some(self.remote_max_header_list_size as usize) } else { None }, "Returns the peer's advertised `SETTINGS_MAX_HEADER_LIST_SIZE`, if any.";
+        remote_max_concurrent_streams / peer_max_concurrent_streams: Option<u32> => if self.has_flag(F_HAS_REM_MAX_CONCURRENT) { Some(self.remote_max_concurrent_streams) } else { None }, "Returns the peer's advertised `SETTINGS_MAX_CONCURRENT_STREAMS`, if any.";
         remote_header_table_size / peer_header_table_size: usize => self.remote_header_table_size as usize, "Returns the effective outbound HPACK dynamic table size (clamped to local cap).";
         peer_enable_push / remote_enable_push: bool => self.has_flag(F_SERVER) && !self.has_flag(F_REM_PUSH_DISABLED), "Returns whether the peer permits RFC 9113 §8.4 Server Push (server role only; defaults to `true` until client sends `SETTINGS_ENABLE_PUSH = 0`).";
         peer_enable_connect_protocol / remote_enable_connect_protocol: bool => self.has_flag(F_REM_EXT_CONNECT), "Returns whether the peer advertised RFC 8441 `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`.";
@@ -981,8 +1033,12 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(super) fn insert_stream(&mut self, stream_id: u32, init: StreamInit) -> Result<(), H2Error> {
+        let counted = init.state.is_counted_active();
         let e = StreamEntry::new(stream_id, self.active_initial_window_size, self.remote_initial_window_size, if init.method == RequestMethod::Connect { u64::MAX } else { self.config.max_body }, init)?;
         self.queues.insert_stream(&mut self.streams, stream_id, e);
+        if counted {
+            self.inc_open_stream(stream_id);
+        }
         if let Some(t) = self.timers_mut_existing() {
             t.idle_deadline_us = None;
         }
@@ -1011,11 +1067,11 @@ impl H2Connection {
     pub(super) fn writable_stream_slot(&self, stream_id: u32, expect_headers_sent: bool) -> Result<u32, H2Error> {
         let slot = self.streams.slot_of(stream_id).ok_or(if self.is_known_closed(stream_id) { H2Error::StreamClosed } else { H2Error::ProtocolError })?;
         let e = self.streams.get_slot(slot);
-        ensure!(matches!(e.state, StreamState::Open | StreamState::HalfClosedRemote), H2Error::StreamClosed);
+        ensure!(matches!(e.state, StreamState::Open | StreamState::HalfClosedRemote | StreamState::ReservedLocal), H2Error::StreamClosed);
         ensure!(e.local_headers_sent() == expect_headers_sent, H2Error::ProtocolError);
         Ok(slot)
     }
-    #[inline]
+    #[inline(never)]
     fn finish_h2c_upgrade_prechecked(&mut self, raw: &[u8], pre: H2cPreLine<'_>) -> Result<(H2RequestHead, usize), H2Error> {
         let eff_enc_hts = self.config.encoder_header_table_size.unwrap_or(self.config.header_table_size);
         let parsed = parse_h2c_upgrade_into_scratch(raw, &self.config, &mut self.scratch, pre)?;
@@ -1024,6 +1080,8 @@ impl H2Connection {
         let iws = st.iws;
         self.commit_remote_settings(st);
         let method = if parsed.is_head { RequestMethod::Head } else { RequestMethod::Other };
+        self.remote_open_streams = 1;
+        self.local_open_streams = 0;
         self.queues.insert_first(
             &mut self.streams,
             StreamEntry::new_fast(
@@ -1037,7 +1095,6 @@ impl H2Connection {
         Ok((parsed.head, parsed.consumed))
     }
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes into an existing pooled [`H2Connection`], reusing its inline header scratch without heap allocation (RFC 7540 §3.2). On error, `self` is left cleanly reset.
-    #[inline]
     pub fn from_h2c_upgrade_into(&mut self, config: H2Config, raw: &[u8]) -> Result<(H2RequestHead, usize), H2Error> {
         let pre = match precheck_h2c_upgrade(&config, raw) {
             Ok(p) => p,
@@ -1053,7 +1110,6 @@ impl H2Connection {
         })
     }
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2).
-    #[inline]
     pub fn from_h2c_upgrade(config: H2Config, raw: &[u8]) -> Result<(Self, H2RequestHead, usize), H2Error> {
         let pre = precheck_h2c_upgrade(&config, raw)?;
         let mut conn = Self::new(config);
@@ -1061,7 +1117,6 @@ impl H2Connection {
         Ok((conn, head, consumed))
     }
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2) with an explicit `no_std` CSPRNG hash seed.
-    #[inline]
     pub fn from_h2c_upgrade_with_seed(config: H2Config, raw: &[u8], seed: u64) -> Result<(Self, H2RequestHead, usize), H2Error> {
         let pre = precheck_h2c_upgrade(&config, raw)?;
         let mut conn = Self::with_seed(config, seed);

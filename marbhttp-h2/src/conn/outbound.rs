@@ -1,6 +1,6 @@
 //! Outbound HTTP/2 frame encoding, transactional HPACK emission, Server Push (`PUSH_PROMISE`), flow-control window deduction, and RFC 9297 capsule emission.
 
-use super::{is_builtin_frame_type, H2Connection, H2Role, StreamState, FLAG_METHOD_MASK, GOAWAY_NONE};
+use super::{is_builtin_frame_type, H2Connection, H2Role, StreamState, FLAG_METHOD_MASK, F_HAS_REM_MAX_HDR_LIST, GOAWAY_NONE};
 use crate::{
     error::{ErrorCode, H2Error},
     frame::{encode_frame, write_client_preface, Capsule, Frame, FrameFlags, FrameHeader, FrameType, StreamPriority, FRAME_HEADER_LEN, MAX_WINDOW_SIZE, STREAM_ID_MASK},
@@ -73,7 +73,16 @@ impl H2Connection {
     }
 
     fn send_informational_response_inner(&mut self, stream_id: u32, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
-        self.validate_and_write_headers(stream_id, false, H2OutboundKind::Response { informational: true, is_connect: false }, headers, OutboundPrecond::InfoResponse { stream_id }, out).map(|(_, _, w)| w)
+        let (_, _, w) = self.validate_and_write_headers(stream_id, false, H2OutboundKind::Response { informational: true, is_connect: false }, headers, OutboundPrecond::InfoResponse { stream_id }, out)?;
+        if let Some(slot) = self.streams.slot_of(stream_id) {
+            let e = self.streams.get_slot_mut(slot);
+            if e.state == StreamState::ReservedLocal {
+                e.state = StreamState::HalfClosedRemote;
+                self.local_open_streams += 1;
+                self.queues.on_reserved_local_opened_slot(&mut self.streams, slot);
+            }
+        }
+        Ok(w)
     }
 
     /// Encodes a server `1xx` informational response into `out`.
@@ -257,13 +266,13 @@ impl H2Connection {
 
     #[inline]
     fn check_outbound_precond(&self, precond: OutboundPrecond, meta: H2OutboundMeta) -> Result<Option<u64>, H2Error> {
+        let max_out = self.remote_max_concurrent_streams().map_or(self.config.max_local_concurrent_streams, |m| m.min(self.config.max_local_concurrent_streams));
         match precond {
             OutboundPrecond::Request { sid, end_stream } => {
                 ensure!(sid <= STREAM_ID_MASK, H2Error::InvalidStreamId);
                 ensure!(self.remote_goaway_last_stream_id == GOAWAY_NONE, H2Error::RefusedStream);
                 ensure!(!(end_stream && meta.content_length.is_some_and(|cl| cl != 0)), H2Error::ContentLengthMismatch);
-                let max_out = self.remote_max_concurrent_streams.map_or(self.config.max_local_concurrent_streams, |m| m.min(self.config.max_local_concurrent_streams));
-                ensure!(self.active_stream_count() < max_out as usize, H2Error::MaxConcurrentStreamsExceeded);
+                ensure!(self.local_open_streams < max_out, H2Error::MaxConcurrentStreamsExceeded);
                 Ok(None)
             }
             OutboundPrecond::PushPromise { assoc_sid, promised_sid } => {
@@ -272,16 +281,21 @@ impl H2Connection {
                 ensure!(self.is_peer_initiated(assoc_sid), H2Error::ProtocolError);
                 let assoc = self.streams.get(assoc_sid).ok_or(if self.is_known_closed(assoc_sid) { H2Error::StreamClosed } else { H2Error::ProtocolError })?;
                 ensure!(matches!(assoc.state, StreamState::Open | StreamState::HalfClosedRemote) && !assoc.is_pushed(), H2Error::ProtocolError);
-                let max_out = self.remote_max_concurrent_streams.map_or(self.config.max_local_concurrent_streams, |m| m.min(self.config.max_local_concurrent_streams));
-                ensure!(self.active_stream_count() < max_out as usize, H2Error::MaxConcurrentStreamsExceeded);
+                ensure!(self.active_stream_count() < self.config.max_local_concurrent_streams as usize, H2Error::MaxConcurrentStreamsExceeded);
                 Ok(None)
             }
             OutboundPrecond::InfoResponse { stream_id } => {
-                self.writable_stream_slot(stream_id, false)?;
+                let slot = self.writable_stream_slot(stream_id, false)?;
+                if self.streams.get_slot(slot).state == StreamState::ReservedLocal {
+                    ensure!(self.local_open_streams < max_out, H2Error::MaxConcurrentStreamsExceeded);
+                }
                 Ok(None)
             }
             OutboundPrecond::FinalResponse { slot_res, end_stream } => {
-                let (_, method) = slot_res?;
+                let (slot, method) = slot_res?;
+                if self.streams.get_slot(slot).state == StreamState::ReservedLocal {
+                    ensure!(self.local_open_streams < max_out, H2Error::MaxConcurrentStreamsExceeded);
+                }
                 let expected = expected_response_body_len(meta.status, meta.content_length, method);
                 ensure!(!(end_stream && expected.is_some_and(|cl| cl != 0)), H2Error::ContentLengthMismatch);
                 Ok(expected)
@@ -300,7 +314,7 @@ impl H2Connection {
     fn validate_and_write_headers(
         &mut self, stream_id: u32, end_stream: bool, kind: H2OutboundKind, headers: OutboundHeaders<'_>, precond: OutboundPrecond, out: &mut (impl ByteSink + ?Sized),
     ) -> Result<(H2OutboundMeta, Option<u64>, usize), H2Error> {
-        let (max_f, max_list, sec_cfg) = (self.remote_max_frame_size, self.remote_max_header_list_size, self.config.header_security);
+        let (max_f, max_list, sec_cfg) = (self.remote_max_frame_size, self.has_flag(F_HAS_REM_MAX_HDR_LIST).then_some(self.remote_max_header_list_size), self.config.header_security);
         let mut val = H2OutboundValidator::new(kind, max_list, &sec_cfg);
         if !matches!(precond, OutboundPrecond::PushPromise { .. })
             && let OutboundHeaders::Pairs(h) = headers
@@ -326,16 +340,13 @@ impl H2Connection {
                         }
                     },
                     Ok(Err(p)) => {
-                        let mut prefix_bytes = [0u8; 64];
-                        let prefix_n = if p <= prefix_bytes.len() {
-                            prefix_bytes[..p].copy_from_slice(&dst[FRAME_HEADER_LEN..FRAME_HEADER_LEN + p]);
-                            p
-                        } else {
-                            val = H2OutboundValidator::new(kind, max_list, &sec_cfg);
-                            0
-                        };
+                        if let Some(ob) = self.outbound.as_deref_mut() {
+                            ob.buf.clear();
+                            ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
+                            ob.buf.extend_from_slice(&dst[FRAME_HEADER_LEN..FRAME_HEADER_LEN + p]);
+                        }
                         out.truncate(start);
-                        return self.validate_and_write_headers_slow((stream_id, end_stream), headers, precond, &prefix_bytes[..prefix_n], &mut val, out);
+                        return self.validate_and_write_headers_slow((stream_id, end_stream), headers, precond, p, &mut val, out);
                     }
                     Err(e) => {
                         out.truncate(start);
@@ -344,22 +355,21 @@ impl H2Connection {
                 }
             }
         }
-        self.validate_and_write_headers_slow((stream_id, end_stream), headers, precond, &[], &mut val, out)
+        self.validate_and_write_headers_slow((stream_id, end_stream), headers, precond, 0, &mut val, out)
     }
 
     #[inline(never)]
     fn validate_and_write_headers_slow<'a>(
-        &mut self, (stream_id, end_stream): (u32, bool), headers: OutboundHeaders<'a>, precond: OutboundPrecond, prefix: &[u8], val: &mut H2OutboundValidator<'a>, out: &mut (impl ByteSink + ?Sized),
+        &mut self, (stream_id, end_stream): (u32, bool), headers: OutboundHeaders<'a>, precond: OutboundPrecond, prefix_len: usize, val: &mut H2OutboundValidator<'a>, out: &mut (impl ByteSink + ?Sized),
     ) -> Result<(H2OutboundMeta, Option<u64>, usize), H2Error> {
         let max_f = self.remote_max_frame_size;
         let (had_outbound, (saved_min, saved_fin)) = (self.outbound.is_some(), self.cold.as_deref().map_or((None, None), |c| (c.outbound_pending_min, c.outbound_pending_final)));
         let ob = self.ensure_outbound();
-        ob.buf.clear();
-        ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
-        if !prefix.is_empty() {
-            ob.buf.extend_from_slice(prefix);
+        if prefix_len == 0 {
+            ob.buf.clear();
+            ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
         }
-        let res = ob.hpack.encode_validated_deferred(headers, prefix.len(), val, &mut ob.buf).and_then(|log| {
+        let res = ob.hpack.encode_validated_deferred(headers, prefix_len, val, &mut ob.buf).and_then(|log| {
             let meta = val.finish()?;
             let extra = self.check_outbound_precond(precond, meta)?;
             let ob = self.ensure_outbound();
@@ -424,7 +434,7 @@ impl H2Connection {
         (self.next_local_stream_id, self.last_local_stream_id) = (pid.saturating_add(2), pid);
         self.insert_stream(
             pid,
-            StreamInit { state: StreamState::HalfClosedRemote, expected: None, out_expected: None, headers_received: true, local_headers_sent: false, method: meta.method, priority: StreamPriority::default() },
+            StreamInit { state: StreamState::ReservedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: false, method: meta.method, priority: StreamPriority::default() },
         )?;
         if let Some(e) = self.streams.get_mut(pid) {
             e.set_pushed(true);
@@ -445,7 +455,16 @@ impl H2Connection {
             e.flags &= !FLAG_METHOD_MASK;
             e.set_ext_connect(false);
         }
-        if end_stream {
+        if e.state == StreamState::ReservedLocal {
+            if end_stream {
+                self.remove_stream_slot(slot);
+                self.record_clean_completion();
+            } else {
+                e.state = StreamState::HalfClosedRemote;
+                self.local_open_streams += 1;
+                self.queues.on_reserved_local_opened_slot(&mut self.streams, slot);
+            }
+        } else if end_stream {
             self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
         }
         Ok(w)

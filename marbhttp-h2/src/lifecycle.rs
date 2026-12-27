@@ -309,14 +309,7 @@ impl H2Connection {
                     age_us
                 } else {
                     let max_j = ((age_us as u128) * (jitter_pct as u128)) / 100;
-                    let seed = if explicit_seed != 0 {
-                        let mut x = explicit_seed ^ 0x9E37_79B9_7F4A_7C15;
-                        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                        (x ^ (x >> 31)) as u32
-                    } else {
-                        next_seed32()
-                    };
+                    let seed = if explicit_seed != 0 { marbhttp_header_secure::_swar::splitmix64_mix(explicit_seed ^ 0x9E37_79B9_7F4A_7C15) as u32 } else { next_seed32() };
                     let off = if max_j == 0 { 0 } else { (((seed & 0x7FFF_FFFF) as u128) % (max_j + 1)) as u64 };
                     if (seed & 0x8000_0000) != 0 {
                         age_us.saturating_sub(off)

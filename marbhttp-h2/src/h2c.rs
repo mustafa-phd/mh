@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use marbhttp_header_secure::{
     _swar,
     binary_http::{copy_short_inline, http1_target_to_path, is_valid_strict_pchar, path_valid, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS},
-    host_valid, matches_obfuscated_header, trim_ows, validate_method, value_control_free, ByteSink, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS,
+    host_valid, matches_obfuscated_header, trim_ows, validate_method, ByteSink, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS,
 };
 
 /// Standard HTTP/1.1 `101 Switching Protocols` response for accepted `h2c` upgrades (RFC 7540 §3.2).
@@ -194,7 +194,7 @@ pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, eff_e
 
 #[inline(always)]
 fn ascii_lower_hash64(s: &[u8]) -> u64 {
-    s.iter().fold(0x517cc1b727220a95u64 ^ (s.len() as u64), |h, &b| h.wrapping_mul(0x100000001b3) ^ ((b | 0x20) as u64))
+    _swar::hash_bytes_wy::<true>(s, 0x517cc1b727220a95)
 }
 #[cold]
 #[inline(never)]
@@ -293,7 +293,7 @@ fn malformed_h2c_no_colon_err(buf: &[u8], pos: usize, truncated: bool) -> H2Erro
     }
 }
 #[inline]
-fn scan_h2c_value(buf: &[u8], colon: usize, truncated: bool) -> Result<(usize, usize, usize), H2Error> {
+fn scan_h2c_value(buf: &[u8], colon: usize, truncated: bool) -> Result<(usize, usize, usize, bool), H2Error> {
     let mut vs = colon + 1;
     if vs < buf.len() && buf[vs] == b' ' {
         vs += 1;
@@ -303,7 +303,46 @@ fn scan_h2c_value(buf: &[u8], colon: usize, truncated: bool) -> Result<(usize, u
     } else if vs < buf.len() && buf[vs] == b'\t' {
         vs = _swar::skip_ows(buf, vs + 1);
     }
-    let eol = find_line_crlf(&buf[vs..], truncated)? + vs;
+    let slice = &buf[vs..];
+    let mut i = 0usize;
+    let mut ctrl_free = true;
+    let eol_rel = loop {
+        while i + 8 <= slice.len() {
+            let mut ch = [0u8; 8];
+            ch.copy_from_slice(&slice[i..i + 8]);
+            let w = u64::from_le_bytes(ch);
+            let lo = w.wrapping_sub(0x2020_2020_2020_2020) & !w;
+            let x = w ^ 0x7F7F_7F7F_7F7F_7F7F;
+            let del = x.wrapping_sub(0x0101_0101_0101_0101) & !x;
+            let m = (lo | del) & 0x8080_8080_8080_8080;
+            if m != 0 {
+                i += (m.trailing_zeros() as usize) >> 3;
+                break;
+            }
+            i += 8;
+        }
+        if i >= slice.len() {
+            return Err(eof_err(truncated));
+        }
+        let b = slice[i];
+        if b == b'\r' {
+            if i + 1 == slice.len() {
+                return Err(eof_err(truncated));
+            } else if slice[i + 1] == b'\n' {
+                break i;
+            } else {
+                return Err(SecureError::BareLineEnding.into());
+            }
+        } else if b == b'\n' {
+            return Err(SecureError::BareLineEnding.into());
+        } else if b == b'\t' || (b >= 0x20 && b != 0x7F) {
+            i += 1;
+        } else {
+            ctrl_free = false;
+            break find_line_crlf(&slice[i + 1..], truncated)? + i + 1;
+        }
+    };
+    let eol = vs + eol_rel;
     let mut ve = eol;
     if ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
         ve -= 1;
@@ -311,7 +350,7 @@ fn scan_h2c_value(buf: &[u8], colon: usize, truncated: bool) -> Result<(usize, u
             ve -= 1;
         }
     }
-    Ok((vs, ve, eol))
+    Ok((vs, ve, eol, ctrl_free))
 }
 #[inline(always)]
 fn is_conn_upgrade_settings(v: &[u8]) -> bool {
@@ -434,7 +473,7 @@ struct H2cSpillCtx<'a> {
     max_header_list_size: usize,
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) fn precheck_h2c_upgrade<'a>(config: &H2Config, raw: &'a [u8]) -> Result<H2cPreLine<'a>, H2Error> {
     ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
     ensure!(config.role == H2Role::Server, H2Error::ProtocolError);
@@ -480,7 +519,26 @@ pub(crate) fn precheck_h2c_upgrade<'a>(config: &H2Config, raw: &'a [u8]) -> Resu
 #[cold]
 #[inline(never)]
 fn finalize_h2c_spill(raw: &[u8], scratch: &mut HeaderBlockScratch, extra_spilled: &[(Span, Span, bool)], ctx: H2cSpillCtx<'_>) -> Result<(H2RequestHead, StreamPriority), H2Error> {
-    let (owned_buf, owned_hdrs) = (scratch.buffer().to_vec(), scratch.headers().get(4..).unwrap_or(&[]).to_vec());
+    let buf_len = scratch.buffer().len();
+    let reg_len = scratch.headers().len().saturating_sub(4);
+    let mut stack_buf = [0u8; FIELD_BLOCK_INLINE_BUF];
+    let mut stack_hdrs = [SpanHeader { name: Span { off: 0, len: 0 }, value: Span { off: 0, len: 0 } }; FIELD_BLOCK_INLINE_HDRS];
+    let (heap_buf, heap_hdrs) = if reg_len == 0 {
+        (Vec::new(), Vec::new())
+    } else if buf_len <= FIELD_BLOCK_INLINE_BUF && reg_len <= FIELD_BLOCK_INLINE_HDRS {
+        stack_buf[..buf_len].copy_from_slice(scratch.buffer());
+        stack_hdrs[..reg_len].copy_from_slice(&scratch.headers()[4..4 + reg_len]);
+        (Vec::new(), Vec::new())
+    } else {
+        (scratch.buffer().to_vec(), scratch.headers()[4..].to_vec())
+    };
+    let (saved_buf, saved_hdrs): (&[u8], &[SpanHeader]) = if reg_len == 0 {
+        (&[], &[])
+    } else if heap_hdrs.is_empty() {
+        (&stack_buf[..buf_len], &stack_hdrs[..reg_len])
+    } else {
+        (&heap_buf, &heap_hdrs)
+    };
     scratch.clear();
     let (mut prio, mut kept_bytes) = (ctx.prio, 0usize);
     let (method, scheme, authority, path) = (
@@ -504,8 +562,8 @@ fn finalize_h2c_spill(raw: &[u8], scratch: &mut HeaderBlockScratch, extra_spille
         }
         Ok(())
     };
-    for h in &owned_hdrs {
-        push_hdr(h.name.as_slice(&owned_buf), h.value.as_slice(&owned_buf), false)?;
+    for h in saved_hdrs {
+        push_hdr(h.name.as_slice(saved_buf), h.value.as_slice(saved_buf), false)?;
     }
     for &(ns, vs, is_te) in extra_spilled {
         if is_te {
@@ -524,7 +582,36 @@ fn finalize_h2c_spill(raw: &[u8], scratch: &mut HeaderBlockScratch, extra_spille
     ))
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
+fn finish_h2c_framing_slow<'a>(
+    framing: &mut Option<alloc::boxed::Box<FramingState>>, cfg: &SecureConfig, raw: &'a [u8], host_pair: Option<(Span, Span)>, pre: &H2cPreLine<'a>,
+) -> Result<(&'a [u8], Option<u64>, bool), H2Error> {
+    let meta = ensure_framing(framing, cfg, raw, host_pair, pre.version).finish(raw, Some(pre.method_sp), Some(pre.path_sp), pre.version, None)?;
+    let h = meta.host.ok_or(H2Error::InvalidH2cUpgrade)?.as_slice(raw);
+    ensure!(pre.version == 1 && !meta.is_chunked && meta.content_length.is_none_or(|cl| cl == 0) && pre.method != b"CONNECT", H2Error::InvalidH2cUpgrade);
+    Ok((h, meta.content_length, false))
+}
+#[cold]
+#[inline(never)]
+fn compact_extra_hops_inline(parts: &mut marbhttp_header_secure::binary_http::FieldBlockInlineParts<'_>, hi: usize, extra_bloom: u64, extra_hops: &[&[u8]], prio: &mut Option<StreamPriority>) -> (usize, usize) {
+    let (mut kept_bytes, mut w) = (0usize, 4usize);
+    for r in 4..hi {
+        let h = parts.headers[r];
+        let name = h.name.as_slice(parts.buf);
+        if matches_extra_hop(extra_bloom, extra_hops, name) {
+            continue;
+        }
+        if prio.is_none() && is_priority_8(name) {
+            *prio = Some(StreamPriority::parse_or_default(h.value.as_slice(parts.buf)));
+        }
+        kept_bytes = kept_bytes.saturating_add(h.name.len as usize + h.value.len as usize);
+        parts.headers[w] = h;
+        w += 1;
+    }
+    (w, kept_bytes)
+}
+#[inline(never)]
 pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Config, scratch: &mut HeaderBlockScratch, pre: H2cPreLine<'a>) -> Result<H2cParsedMeta<'a>, H2Error> {
     let cfg = &config.header_security;
     let (mut framing, mut host_pair, mut count, mut kept_bytes, mut pos) = (None::<alloc::boxed::Box<FramingState>>, None::<(Span, Span)>, 0usize, 0usize, pre.line_end + 2);
@@ -559,23 +646,21 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
         } else {
             false
         };
-        let (vs, ve, eol) = scan_h2c_value(pre.buf, cur, pre.truncated)?;
+        let (vs, ve, eol, ctrl_free) = scan_h2c_value(pre.buf, cur, pre.truncated)?;
         let (ns, val_sp) = (Span { off: pos as u32, len: (cur - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 });
         let (value, mut keep, mut is_te_trailers) = (&raw[vs..ve], true, false);
         ensure!((ns.len as usize) <= cfg.max_name && (val_sp.len as usize) <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
+        ensure!(ctrl_free, H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
         if has_us {
-            ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
             ensure!(!(cfg.strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
             ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header(raw, ns, val_sp, pre.version, true);
         } else {
             match hdr_kind {
                 H2cHdr::Te => {
-                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     keep = value.eq_ignore_ascii_case(b"trailers");
                     is_te_trailers = keep;
                 }
                 H2cHdr::Host => {
-                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     keep = false;
                     if framing.is_none() && host_pair.is_none() {
                         host_pair = Some((ns, val_sp));
@@ -588,7 +673,6 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                     if value.eq_ignore_ascii_case(b"h2c") {
                         has_upgrade_h2c = true;
                     } else {
-                        ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                         parse_upgrade_slow(value, &mut has_upgrade_h2c)?;
                     }
                 }
@@ -597,32 +681,26 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                     if is_conn_upgrade_settings(value) {
                         (has_conn_upgrade, has_conn_settings) = (true, true);
                     } else {
-                        ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                         ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
                         parse_connection_slow(value, &mut has_conn_upgrade, &mut has_conn_settings, &mut extra_bloom, &mut extra_hops);
                     }
                 }
                 H2cHdr::Drop => {
-                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     keep = false;
                 }
                 H2cHdr::Settings => {
-                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     keep = false;
                     ensure!(http2_settings.is_none(), H2Error::InvalidH2cUpgrade);
                     http2_settings = Some(value);
                 }
                 H2cHdr::ContentLength => {
-                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
                 }
                 H2cHdr::TransferEncoding => {
-                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     keep = false;
                     ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
                 }
                 H2cHdr::Keep => {
-                    ensure!(value_control_free(value), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
                     if priority_val.is_none() && is_priority_8(name) {
                         priority_val = Some(value);
                     }
@@ -666,35 +744,17 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
         ensure!(host_valid(h), H2Error::HeaderSecurity(SecureError::MalformedHost));
         (h, None, true)
     } else {
-        let meta = ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).finish(raw, Some(pre.method_sp), Some(pre.path_sp), pre.version, None)?;
-        let h = meta.host.ok_or(H2Error::InvalidH2cUpgrade)?.as_slice(raw);
-        ensure!(pre.version == 1 && !meta.is_chunked && meta.content_length.is_none_or(|cl| cl == 0) && pre.method != b"CONNECT", H2Error::InvalidH2cUpgrade);
-        (h, meta.content_length, false)
+        finish_h2c_framing_slow(&mut framing, cfg, raw, host_pair, &pre)?
     };
     ensure!(has_conn_upgrade && has_conn_settings && has_upgrade_h2c, H2Error::InvalidH2cUpgrade);
     let settings_raw = http2_settings.ok_or(H2Error::InvalidH2cUpgrade)?;
     let (path_pre, path_tail) = if fast_origin { (b"".as_slice(), pre.raw_target) } else { resolve_slow_path(pre.raw_target, pre.method, cfg)? };
     let pseudo_bytes = pre.method.len() + 4 + host.len() + path_pre.len() + path_tail.len() + 29;
     let mut prio = if extra_bloom == 0 { priority_val.map(StreamPriority::parse_or_default) } else { None };
-    if let Some(parts) = inline_opt.take() {
+    if let Some(mut parts) = inline_opt.take() {
         if bp + pseudo_bytes <= FIELD_BLOCK_INLINE_BUF {
             if extra_bloom != 0 {
-                kept_bytes = 0;
-                let mut w = 4usize;
-                for r in 4..hi {
-                    let h = parts.headers[r];
-                    let name = h.name.as_slice(parts.buf);
-                    if matches_extra_hop(extra_bloom, &extra_hops, name) {
-                        continue;
-                    }
-                    if prio.is_none() && is_priority_8(name) {
-                        prio = Some(StreamPriority::parse_or_default(h.value.as_slice(parts.buf)));
-                    }
-                    kept_bytes = kept_bytes.saturating_add(h.name.len as usize + h.value.len as usize);
-                    parts.headers[w] = h;
-                    w += 1;
-                }
-                hi = w;
+                (hi, kept_bytes) = compact_extra_hops_inline(&mut parts, hi, extra_bloom, &extra_hops, &mut prio);
             }
             ensure!(hi <= cfg.max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
             ensure!(pseudo_bytes.saturating_add(kept_bytes).saturating_add(hi * HPACK_ENTRY_OVERHEAD) <= config.max_header_list_size, H2Error::HeaderListTooLarge);

@@ -91,7 +91,7 @@ fn server_push_full_e2e_get_head_info_data_trailers() {
     assert!(srv.is_pushed_stream(pid_get));
     assert!(srv.is_pushed_stream(pid_head));
     assert!(!srv.is_pushed_stream(sid));
-    assert_eq!(srv.stream_state(pid_get), StreamState::HalfClosedRemote);
+    assert_eq!(srv.stream_state(pid_get), StreamState::ReservedLocal);
 
     // Client receives both PUSH_PROMISE events via feed_frame_into (no auto RST_STREAM!).
     let mut cli_out = Vec::new();
@@ -102,7 +102,7 @@ fn server_push_full_e2e_get_head_info_data_trailers() {
     };
     assert_eq!((a1, p1, h1.method(cli.header_scratch()), h1.path(cli.header_scratch())), (sid, 2, b"GET".as_slice(), Some(b"/app.css".as_slice())));
     assert!(cli.is_pushed_stream(2));
-    assert_eq!(cli.stream_state(2), StreamState::HalfClosedLocal);
+    assert_eq!(cli.stream_state(2), StreamState::ReservedRemote);
 
     let out2 = cli.feed_frame_into(&s2c[out1.consumed..], &mut cli_out).unwrap();
     assert_eq!(out2.written, 0);
@@ -131,6 +131,7 @@ fn server_push_full_e2e_get_head_info_data_trailers() {
         panic!("expected 103");
     };
     assert_eq!((s, h.status), (2, 103));
+    assert_eq!(cli.stream_state(2), StreamState::HalfClosedLocal);
     pos += n;
 
     let (H2Event::Response { stream_id: s, head: h, end_stream }, n) = cli.feed_frame(&s2c[pos..]).unwrap() else {
@@ -271,4 +272,188 @@ fn server_push_validation_errors_and_dynamic_disable() {
     bad_pp.clear();
     encode_frame(&Frame::PushPromise { stream_id: sid, end_headers: true, promised_stream_id: 4, header_block: &blk, pad_len: 0 }, &mut bad_pp).unwrap();
     assert_eq!(cli.feed_frame(&bad_pp), Err(H2Error::ProtocolError));
+}
+
+#[test]
+fn server_push_directional_and_reserved_stream_concurrency() {
+    // Client advertises max_concurrent_streams = 1 (applies only to server-initiated streams).
+    // Server advertises max_concurrent_streams = 1 (applies only to client-initiated streams).
+    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(true).with_enable_push(true).with_max_concurrent_streams(1));
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(true).with_enable_push(true).with_max_concurrent_streams(1));
+
+    let (mut c2s, mut s2c) = (Vec::new(), Vec::new());
+    cli.write_client_preface(&mut c2s).unwrap();
+    cli.send_local_settings(&mut c2s).unwrap();
+    srv.send_local_settings(&mut s2c).unwrap();
+
+    let pos = srv.feed_preface(&c2s).unwrap();
+    let mut srv_ack = Vec::new();
+    srv.feed_frame_into(&c2s[pos..], &mut srv_ack).unwrap();
+    let mut cli_ack = Vec::new();
+    cli.feed_frame_into(&s2c, &mut cli_ack).unwrap();
+    cli.feed_frame(&srv_ack).unwrap();
+    srv.feed_frame(&cli_ack).unwrap();
+
+    // Client opens 1 request stream (stream 1). Now client has 1 local-open stream, server has 1 remote-open stream.
+    c2s.clear();
+    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"conc.example"), (b":path", b"/")], true, &mut c2s).unwrap();
+    srv.feed_frame(&c2s).unwrap();
+
+    // Server sends THREE PUSH_PROMISEs (streams 2, 4, and 6). Reserved streams do NOT count against MAX_CONCURRENT_STREAMS.
+    s2c.clear();
+    let p2 = srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"conc.example"), (b":path", b"/a.js")], &mut s2c).unwrap();
+    let p4 = srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"conc.example"), (b":path", b"/b.js")], &mut s2c).unwrap();
+    let p6 = srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"conc.example"), (b":path", b"/c.js")], &mut s2c).unwrap();
+    assert_eq!((p2, p4, p6), (2, 4, 6));
+    assert_eq!(srv.stream_state(p2), StreamState::ReservedLocal);
+    assert_eq!(srv.stream_state(p4), StreamState::ReservedLocal);
+    assert_eq!(srv.stream_state(p6), StreamState::ReservedLocal);
+
+    // Client accepts all three PUSH_PROMISEs despite having 1 local-open stream and max_concurrent_streams=1.
+    let (ev1, n1) = cli.feed_frame(&s2c).unwrap();
+    assert!(matches!(ev1, H2Event::PushPromise { promised_stream_id: 2, .. }));
+    let (ev2, n2) = cli.feed_frame(&s2c[n1..]).unwrap();
+    assert!(matches!(ev2, H2Event::PushPromise { promised_stream_id: 4, .. }));
+    let (ev3, _) = cli.feed_frame(&s2c[n1 + n2..]).unwrap();
+    assert!(matches!(ev3, H2Event::PushPromise { promised_stream_id: 6, .. }));
+    assert_eq!(cli.stream_state(p2), StreamState::ReservedRemote);
+    assert_eq!(cli.stream_state(p4), StreamState::ReservedRemote);
+    assert_eq!(cli.stream_state(p6), StreamState::ReservedRemote);
+
+    // Server opens push stream 2 (transitions ReservedLocal -> HalfClosedRemote, local_open_streams = 1).
+    s2c.clear();
+    srv.send_response(p2, &[(b":status", b"200")], false, &mut s2c).unwrap();
+    assert_eq!(srv.stream_state(p2), StreamState::HalfClosedRemote);
+
+    // Server cannot open push stream 4 while push stream 2 is still open (remote_max_concurrent_streams == 1).
+    let mut blocked = Vec::new();
+    assert_eq!(srv.send_response(p4, &[(b":status", b"200")], false, &mut blocked), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert!(blocked.is_empty());
+
+    // Client receives response HEADERS on stream 2 (ReservedRemote -> HalfClosedLocal, remote_open_streams = 1).
+    let (ev, _) = cli.feed_frame(&s2c).unwrap();
+    assert!(matches!(ev, H2Event::Response { stream_id: 2, end_stream: false, .. }));
+    assert_eq!(cli.stream_state(p2), StreamState::HalfClosedLocal);
+
+    // If a peer illegally sends HEADERS on stream 6 while stream 2 is still open, client refuses stream 6 with MaxConcurrentStreamsExceeded.
+    let mut enc = HpackEncoder::new(4096);
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b":status", b"200")], &mut blk);
+    let mut raw_hdrs = Vec::new();
+    encode_frame(&Frame::Headers { stream_id: p6, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut raw_hdrs).unwrap();
+    assert_eq!(cli.feed_frame(&raw_hdrs), Err(H2Error::MaxConcurrentStreamsExceeded));
+
+    // Once server closes push stream 2, it can open and complete push stream 4.
+    s2c.clear();
+    srv.send_data(p2, b"ok", true, &mut s2c).unwrap();
+    assert_eq!(srv.stream_state(p2), StreamState::Closed);
+    cli.feed_frame(&s2c).unwrap();
+    assert_eq!(cli.stream_state(p2), StreamState::Closed);
+
+    s2c.clear();
+    srv.send_response(p4, &[(b":status", b"200")], true, &mut s2c).unwrap();
+    let (ev, _) = cli.feed_frame(&s2c).unwrap();
+    assert!(matches!(ev, H2Event::Response { stream_id: 4, end_stream: true, .. }));
+    assert_eq!(cli.stream_state(p4), StreamState::Closed);
+}
+
+#[test]
+fn server_push_reserved_state_frame_restrictions() {
+    let (mut cli, mut srv) = handshake_push_enabled();
+
+    let mut c2s = Vec::new();
+    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"res.example"), (b":path", b"/")], true, &mut c2s).unwrap();
+    srv.feed_frame(&c2s).unwrap();
+
+    let mut s2c = Vec::new();
+    let pid = srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"res.example"), (b":path", b"/r.css")], &mut s2c).unwrap();
+    cli.feed_frame(&s2c).unwrap();
+    assert_eq!(srv.stream_state(pid), StreamState::ReservedLocal);
+    assert_eq!(cli.stream_state(pid), StreamState::ReservedRemote);
+
+    // RFC 9113 §5.1: WINDOW_UPDATE from client on ReservedLocal IS allowed on server.
+    let mut wu_c2s = Vec::new();
+    encode_frame(&Frame::WindowUpdate { stream_id: pid, increment: 1024 }, &mut wu_c2s).unwrap();
+    let (ev, _) = srv.feed_frame(&wu_c2s).unwrap();
+    assert_eq!(ev, H2Event::WindowUpdate { stream_id: pid, increment: 1024 });
+
+    // RFC 9113 §5.1: DATA from client on ReservedLocal MUST be a connection-level PROTOCOL_ERROR.
+    let mut bad_data = Vec::new();
+    encode_frame(&Frame::Data { stream_id: pid, end_stream: false, data: b"x", pad_len: 0 }, &mut bad_data).unwrap();
+    assert_eq!(srv.feed_frame(&bad_data), Err(H2Error::ProtocolError));
+
+    // RFC 9113 §5.1: HEADERS from client on ReservedLocal MUST be a connection-level PROTOCOL_ERROR.
+    let mut enc = HpackEncoder::new(4096);
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"res.example"), (b":path", b"/x")], &mut blk);
+    let mut bad_hdrs = Vec::new();
+    encode_frame(&Frame::Headers { stream_id: pid, end_stream: true, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut bad_hdrs).unwrap();
+    assert_eq!(srv.feed_frame(&bad_hdrs), Err(H2Error::ProtocolError));
+
+    // RFC 9113 §5.1: WINDOW_UPDATE from server on ReservedRemote MUST be a connection-level PROTOCOL_ERROR on client.
+    let mut wu_s2c = Vec::new();
+    encode_frame(&Frame::WindowUpdate { stream_id: pid, increment: 1024 }, &mut wu_s2c).unwrap();
+    assert_eq!(cli.feed_frame(&wu_s2c), Err(H2Error::ProtocolError));
+}
+
+#[test]
+fn server_push_goaway_monotonicity_on_refused_push_promise() {
+    let (mut cli, mut srv) = handshake_push_enabled();
+
+    let mut c2s = Vec::new();
+    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"go.example"), (b":path", b"/")], true, &mut c2s).unwrap();
+    srv.feed_frame(&c2s).unwrap();
+
+    // Server sends PUSH_PROMISE(2); client accepts it (last_remote_stream_id == 2).
+    let mut s2c = Vec::new();
+    let p2 = srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"go.example"), (b":path", b"/1.js")], &mut s2c).unwrap();
+    assert_eq!(p2, 2);
+    let (ev, _) = cli.feed_frame(&s2c).unwrap();
+    assert!(matches!(ev, H2Event::PushPromise { promised_stream_id: 2, .. }));
+    assert_eq!(cli.last_remote_stream_id(), 2);
+
+    // Client sends GOAWAY(last_stream_id = 2).
+    let mut goaway_wire = Vec::new();
+    cli.send_goaway(2, ErrorCode::NoError, b"", &mut goaway_wire).unwrap();
+
+    // Before server sees GOAWAY, server sends PUSH_PROMISE(4).
+    s2c.clear();
+    let p4 = srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"go.example"), (b":path", b"/2.js")], &mut s2c).unwrap();
+    assert_eq!(p4, 4);
+
+    // Client refuses PUSH_PROMISE(4) via PushPromiseCancelled AND keeps last_remote_stream_id() == 2 (monotonic).
+    let (ev, _) = cli.feed_frame(&s2c).unwrap();
+    assert_eq!(ev, H2Event::PushPromiseCancelled { stream_id: sid, promised_stream_id: 4 });
+    assert_eq!(cli.last_remote_stream_id(), 2);
+
+    // A subsequent GOAWAY using last_remote_stream_id() must succeed (not fail monotonicity).
+    goaway_wire.clear();
+    cli.send_goaway(cli.last_remote_stream_id(), ErrorCode::NoError, b"bye", &mut goaway_wire).unwrap();
+    assert!(!goaway_wire.is_empty());
+}
+
+#[test]
+fn server_settings_enable_push_zero_does_not_disable_outbound_push() {
+    let (mut cli, mut srv) = handshake_push_enabled();
+
+    let mut c2s = Vec::new();
+    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ep.example"), (b":path", b"/")], true, &mut c2s).unwrap();
+    srv.feed_frame(&c2s).unwrap();
+
+    // RFC 9113 §6.5.2: Server sends SETTINGS(ENABLE_PUSH = 0) and receives client's ACK.
+    let mut s2c = Vec::new();
+    srv.send_settings(&[Setting { id: SettingId::EnablePush, value: 0 }], &mut s2c).unwrap();
+    let mut cli_ack = Vec::new();
+    cli.feed_frame_into(&s2c, &mut cli_ack).unwrap();
+    let (ev, _) = srv.feed_frame(&cli_ack).unwrap();
+    assert_eq!(ev, H2Event::Settings { ack: true });
+
+    // Server's outbound push capability must remain enabled (only client SETTINGS_ENABLE_PUSH controls server push).
+    assert!(srv.local_enable_push());
+    assert!(srv.peer_enable_push());
+    s2c.clear();
+    let pid = srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ep.example"), (b":path", b"/still-works.css")], &mut s2c).unwrap();
+    assert_eq!(pid, 2);
+    let (ev, _) = cli.feed_frame(&s2c).unwrap();
+    assert!(matches!(ev, H2Event::PushPromise { promised_stream_id: 2, .. }));
 }
