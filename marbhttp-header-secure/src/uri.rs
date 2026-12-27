@@ -1078,7 +1078,8 @@ fn parse_abs_host_fallback(ps: &[u8], a_start: usize) -> Result<(usize, Option<u
     let (hl, p, k) = parse_host_parts(&ps[a_start..end]).ok_or(SecureError::MalformedRequestTarget)?;
     Ok((hl, p, k, end))
 }
-#[inline]
+#[cold]
+#[inline(never)]
 fn parse_abs_after_scheme<const TRY_FAST: bool>(ps: &[u8], ss: usize, base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     let a_start = ss + 3;
     let (host_len, port, kind, a_end) = if TRY_FAST {
@@ -1097,7 +1098,8 @@ fn parse_abs_after_scheme<const TRY_FAST: bool>(ps: &[u8], ss: usize, base_off: 
         path_and_query: pq,
     })
 }
-#[inline]
+#[cold]
+#[inline(never)]
 fn parse_authority_split(ps: &[u8], col: usize, base_off: u32) -> Result<ParsedTarget, SecureError> {
     let (hp, pp, bad) = (&ps[..col], &ps[col + 1..], SecureError::MalformedRequestTarget);
     let port = parse_port_opt(pp).flatten().ok_or(bad)?;
@@ -1112,7 +1114,8 @@ fn parse_authority_split(ps: &[u8], col: usize, base_off: u32) -> Result<ParsedT
     };
     Ok(ParsedTarget { form: TargetForm::Authority, scheme: None, authority: Some(Authority { host: Span { off: base_off, len: col as u32 }, port: Some(port), kind }), path_and_query: None })
 }
-#[inline]
+#[cold]
+#[inline(never)]
 fn parse_target_other(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     let bad = SecureError::MalformedRequestTarget;
     if ps == b"*" {
@@ -1145,7 +1148,8 @@ pub(crate) fn validate_target(buf: &[u8], m: &[u8], p: Span, hs: Option<Span>, m
     ensure!(m != b"CONNECT" && origin_target_valid(buf, p.off as usize, ps.len(), br), SecureError::MalformedRequestTarget);
     Ok(())
 }
-#[inline]
+#[cold]
+#[inline(never)]
 pub(crate) fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Option<Span>, br: bool) -> Result<(), SecureError> {
     let bad = SecureError::MalformedRequestTarget;
     let parsed = parse_target_non_origin(ps, 0, br)?;
@@ -1461,7 +1465,7 @@ fn scan_pct_or_nul_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError
 }
 #[cold]
 #[inline(never)]
-fn decode_pct_or_form_slow<const FORM: bool, S: ByteSink + ?Sized>(input: &[u8], first: usize, out: &mut S) -> Result<usize, UriNormalizeError> {
+fn decode_pct_or_form_slow<const FORM: bool>(input: &[u8], first: usize, out: &mut dyn ByteSink) -> Result<usize, UriNormalizeError> {
     if out.is_unbounded() {
         out.reserve(input.len());
     }
@@ -1517,7 +1521,7 @@ fn decoded_to_cow<'a>(input: &'a [u8], f: impl FnOnce(&'a [u8], &mut Vec<u8>) ->
 pub fn percent_decode<'a, S: ByteSink + ?Sized>(input: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> {
     match scan_pct_or_nul_swar(input)? {
         None => Ok(Decoded::Borrowed(input)),
-        Some(p) => Ok(Decoded::Written(decode_pct_or_form_slow::<false, _>(input, p, out)?)),
+        Some(p) => Ok(Decoded::Written(decode_pct_or_form_slow::<false>(input, p, &mut crate::sink::DynSinkRef(out))?)),
     }
 }
 #[doc = "Percent-decodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when no `%` is present."]
@@ -1624,7 +1628,7 @@ pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
 }
 #[cold]
 #[inline(never)]
-fn percent_encode_slow<S: ByteSink + ?Sized>(input: &[u8], set: EncodeSet, first: usize, out: &mut S) -> Result<usize, SinkOverflow> {
+fn percent_encode_slow(input: &[u8], set: EncodeSet, first: usize, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
     if out.is_unbounded() {
         out.reserve(input.len().saturating_add(16));
     }
@@ -1654,7 +1658,7 @@ fn percent_encode_slow<S: ByteSink + ?Sized>(input: &[u8], set: EncodeSet, first
 pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet, out: &mut S) -> Result<Decoded<'a>, SinkOverflow> {
     match find_first_encode_unsafe(input, set) {
         None => Ok(Decoded::Borrowed(input)),
-        Some(i) => Ok(Decoded::Written(percent_encode_slow(input, set, i, out)?)),
+        Some(i) => Ok(Decoded::Written(percent_encode_slow(input, set, i, &mut crate::sink::DynSinkRef(out))?)),
     }
 }
 #[doc = "Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe."]
@@ -1742,7 +1746,7 @@ fn scan_form_dirty_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError
 pub fn form_decode<'a, S: ByteSink + ?Sized>(input: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> {
     match scan_form_dirty_swar(input)? {
         None => Ok(Decoded::Borrowed(input)),
-        Some(p) => Ok(Decoded::Written(decode_pct_or_form_slow::<true, _>(input, p, out)?)),
+        Some(p) => Ok(Decoded::Written(decode_pct_or_form_slow::<true>(input, p, &mut crate::sink::DynSinkRef(out))?)),
     }
 }
 #[doc = "Decodes a WHATWG `application/x-www-form-urlencoded` component into `buf`, returning `input` zero-copy when clean."]
@@ -1815,7 +1819,7 @@ fn scan_seg_delim_swar(path: &[u8], mut i: usize) -> Result<usize, UriNormalizeE
     Ok(path.len())
 }
 #[inline(always)]
-fn begin_segment<const CAP: usize, S: ByteSink + ?Sized>(seg_starts: &mut [u32; CAP], depth: &mut usize, start: usize, out: &mut S) -> Result<bool, UriNormalizeError> {
+fn begin_segment<const CAP: usize>(seg_starts: &mut [u32; CAP], depth: &mut usize, start: usize, out: &mut dyn ByteSink) -> Result<bool, UriNormalizeError> {
     if *depth >= CAP {
         bail_if!(CAP >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
         return Ok(false);
@@ -1828,7 +1832,7 @@ fn begin_segment<const CAP: usize, S: ByteSink + ?Sized>(seg_starts: &mut [u32; 
     Ok(true)
 }
 #[inline(always)]
-fn finish_segment_body<S: ByteSink + ?Sized>(path: &[u8], i: &mut usize, trailing_slash: &mut bool, cur: &mut Option<u8>, o: &mut S) -> Result<(), UriNormalizeError> {
+fn finish_segment_body(path: &[u8], i: &mut usize, trailing_slash: &mut bool, cur: &mut Option<u8>, o: &mut dyn ByteSink) -> Result<(), UriNormalizeError> {
     *trailing_slash = false;
     loop {
         let j = scan_seg_delim_swar(path, *i)?;
@@ -1859,8 +1863,8 @@ fn finish_segment_body<S: ByteSink + ?Sized>(path: &[u8], i: &mut usize, trailin
     }
 }
 #[inline(always)]
-fn normalize_main_loop<const CAP: usize, S: ByteSink + ?Sized>(
-    path: &[u8], seg_starts: &mut [u32; CAP], (depth, start): (&mut usize, usize), i: &mut usize, trailing_slash: &mut bool, mut cur: Option<u8>, o: &mut S,
+fn normalize_main_loop<const CAP: usize>(
+    path: &[u8], seg_starts: &mut [u32; CAP], (depth, start): (&mut usize, usize), i: &mut usize, trailing_slash: &mut bool, mut cur: Option<u8>, o: &mut dyn ByteSink,
 ) -> Result<Option<([u8; 3], u8)>, UriNormalizeError> {
     macro_rules! start_seg {
         ($bytes:expr) => {{
@@ -1916,7 +1920,7 @@ fn normalize_main_loop<const CAP: usize, S: ByteSink + ?Sized>(
 }
 #[cold]
 #[inline(never)]
-fn normalize_resume_deep_prefix<S: ByteSink + ?Sized>(path: &[u8], last_sl: usize, start: usize, mut p: usize, init_segs: &[u32; 64], o: &mut S) -> Result<(), UriNormalizeError> {
+fn normalize_resume_deep_prefix(path: &[u8], last_sl: usize, start: usize, mut p: usize, init_segs: &[u32; 64], o: &mut dyn ByteSink) -> Result<(), UriNormalizeError> {
     let (mut seg_starts, mut depth) = ([0u32; MAX_NORMALIZE_DEPTH], 64usize);
     seg_starts[..64].copy_from_slice(init_segs);
     while p < last_sl {
@@ -1929,24 +1933,24 @@ fn normalize_resume_deep_prefix<S: ByteSink + ?Sized>(path: &[u8], last_sl: usiz
     o.try_extend_from_slice(&path[..last_sl])?;
     let (mut i, mut trailing_slash) = (last_sl + 1, true);
     let cur = next_decoded_byte(path, &mut i)?;
-    let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH, S>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)?;
+    let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)?;
     Ok(())
 }
 #[cold]
 #[inline(never)]
-fn normalize_resume_deep_loop<S: ByteSink + ?Sized>(path: &[u8], init_segs: &[u32; 64], start: usize, mut i: usize, pending: &[u8], o: &mut S) -> Result<(), UriNormalizeError> {
+fn normalize_resume_deep_loop(path: &[u8], init_segs: &[u32; 64], start: usize, mut i: usize, pending: &[u8], o: &mut dyn ByteSink) -> Result<(), UriNormalizeError> {
     let (mut seg_starts, mut depth) = ([0u32; MAX_NORMALIZE_DEPTH], 64usize);
     seg_starts[..64].copy_from_slice(init_segs);
     let _ = begin_segment(&mut seg_starts, &mut depth, start, o)?;
     o.try_extend_from_slice(pending)?;
     let (mut trailing_slash, mut cur) = (false, None);
     finish_segment_body(path, &mut i, &mut trailing_slash, &mut cur, o)?;
-    let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH, S>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)?;
+    let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)?;
     Ok(())
 }
 #[cold]
 #[inline(never)]
-fn normalize_path_slow<S: ByteSink + ?Sized>(path: &[u8], dirty: usize, out: &mut S) -> Result<usize, UriNormalizeError> {
+fn normalize_path_slow(path: &[u8], dirty: usize, out: &mut dyn ByteSink) -> Result<usize, UriNormalizeError> {
     out.reserve(path.len());
     let start = out.len();
     write_atomic(out, |o| {
@@ -1993,7 +1997,7 @@ fn normalize_path_slow<S: ByteSink + ?Sized>(path: &[u8], dirty: usize, out: &mu
             let c = if ls { next_decoded_byte(path, &mut idx)? } else { Some(first) };
             (idx, ls, c)
         };
-        if let Some((buf, len)) = normalize_main_loop::<64, S>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)? {
+        if let Some((buf, len)) = normalize_main_loop::<64>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)? {
             return normalize_resume_deep_loop(path, &seg_starts, start, i, &buf[..len as usize], o);
         }
         Ok(())
@@ -2004,7 +2008,7 @@ fn normalize_path_slow<S: ByteSink + ?Sized>(path: &[u8], dirty: usize, out: &mu
 pub fn normalize_path<'a, S: ByteSink + ?Sized>(path: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> {
     match find_dirty_path_swar(path)? {
         None => Ok(Decoded::Borrowed(path)),
-        Some(dirty) => Ok(Decoded::Written(normalize_path_slow(path, dirty, out)?)),
+        Some(dirty) => Ok(Decoded::Written(normalize_path_slow(path, dirty, &mut crate::sink::DynSinkRef(out))?)),
     }
 }
 #[doc = "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."]
@@ -2049,7 +2053,7 @@ fn has_ctl_or_frag(s: &[u8]) -> bool {
     s.iter().any(|&b| b < 0x20 || b == 0x7F || b == b'#')
 }
 #[inline(always)]
-fn write_opt_port<S: ByteSink + ?Sized>(port: Option<u16>, out: &mut S) -> Result<(), SinkOverflow> {
+fn write_opt_port(port: Option<u16>, out: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
     if let Some(p) = port {
         out.try_push(b':')?;
         crate::write_u64_sink(p as u64, out)?;
@@ -2077,7 +2081,7 @@ fn path_no_query_valid(path: &[u8]) -> bool {
     pchar_fast_no_query(path, 0, len) || pchar_scalar_scan::<true>(path, false, None, 0) == Some(None)
 }
 #[inline]
-fn write_host_validated<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -> Result<(), UriBuildError> {
+fn write_host_validated(host: &[u8], out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
     bail_if!(host.is_empty(), UriBuildError::InvalidHost);
     if host[0] != b'[' && crate::_swar::find_byte_swar(host, b':').is_some() && is_bare_ipv6(host) {
         out.try_push(b'[')?;
@@ -2102,7 +2106,7 @@ fn validate_build_path(path: &[u8]) -> Result<(), UriBuildError> {
     Ok(())
 }
 #[inline]
-fn write_opt_build_query<S: ByteSink + ?Sized>(query: Option<&[u8]>, out: &mut S) -> Result<(), UriBuildError> {
+fn write_opt_build_query(query: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
     if let Some(q) = query {
         if !pchar_valid(q, false) {
             return Err(classify_build_err(q, UriBuildError::InvalidQuery));
@@ -2199,7 +2203,7 @@ impl<'a> UriBuilder<'a> {
         self
     }
     #[inline]
-    fn write_authority_parts<S: ByteSink + ?Sized>(&self, require_port: bool, out: &mut S) -> Result<(), UriBuildError> {
+    fn write_authority_parts(&self, require_port: bool, out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
         let port = if let Some(auth) = self.authority_raw {
             let Some((hl, parsed_port, _)) = parse_host_parts(auth) else {
                 return Err(classify_build_err(auth, UriBuildError::InvalidAuthority));
@@ -2247,8 +2251,8 @@ impl<'a> UriBuilder<'a> {
         }
         n
     }
-    #[doc = "Validates all components and transactionally writes the formatted URI into `out`."]
-    pub fn write_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, UriBuildError> {
+    #[inline(never)]
+    fn write_into_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
         if out.is_unbounded() {
             out.reserve(self.estimated_len());
         }
@@ -2286,6 +2290,11 @@ impl<'a> UriBuilder<'a> {
             s.try_extend_from_slice(path)?;
             write_opt_build_query(self.query, s)
         })
+    }
+    #[doc = "Validates all components and transactionally writes the formatted URI into `out`."]
+    #[inline(always)]
+    pub fn write_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, UriBuildError> {
+        self.write_into_dyn(&mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Validates and formats this URI into a caller-supplied stack slice `dst`."]
     #[inline]
@@ -2368,9 +2377,8 @@ fn has_dot_segment(a: &[u8], b: &[u8]) -> bool {
 }
 #[cold]
 #[inline(never)]
-fn remove_dot_segments_pair_deep(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+fn remove_dot_segments_pair_inner(a: &[u8], b: &[u8], seg_starts: &mut [usize], out: &mut dyn ByteSink) -> Result<bool, UriResolveError> {
     let total = a.len().saturating_add(b.len());
-    let mut seg_starts = [0usize; MAX_NORMALIZE_DEPTH];
     let mut depth = 0usize;
     let has_leading = pair_byte(a, b, 0) == b'/';
     let mut i = usize::from(has_leading);
@@ -2401,7 +2409,10 @@ fn remove_dot_segments_pair_deep(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> 
             trailing_slash = true;
             break;
         }
-        bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriResolveError::PathTooDeep);
+        if depth >= seg_starts.len() {
+            bail_if!(seg_starts.len() >= MAX_NORMALIZE_DEPTH, UriResolveError::PathTooDeep);
+            return Ok(false);
+        }
         seg_starts[depth] = out.len();
         if has_leading || depth > 0 {
             out.try_push(b'/')?;
@@ -2415,61 +2426,19 @@ fn remove_dot_segments_pair_deep(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> 
     if trailing_slash && (depth > 0 || has_leading) {
         out.try_push(b'/')?;
     }
-    Ok(())
+    Ok(true)
 }
 #[cold]
 #[inline(never)]
 fn remove_dot_segments_pair_slow(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
-    let total = a.len().saturating_add(b.len());
     let base_out = out.len();
     let mut seg_starts = [0usize; 32];
-    let mut depth = 0usize;
-    let has_leading = pair_byte(a, b, 0) == b'/';
-    let mut i = usize::from(has_leading);
-    let mut trailing_slash = has_leading && total == 1;
-    while i < total {
-        let start = i;
-        while i < total && pair_byte(a, b, i) != b'/' {
-            i += 1;
-        }
-        let seg_len = i - start;
-        let had_slash = i < total;
-        if had_slash {
-            i += 1;
-        }
-        if seg_len == 1 && pair_byte(a, b, start) == b'.' {
-            trailing_slash = true;
-            continue;
-        }
-        if seg_len == 2 && pair_byte(a, b, start) == b'.' && pair_byte(a, b, start + 1) == b'.' {
-            if depth > 0 {
-                depth -= 1;
-                out.truncate(seg_starts[depth]);
-            }
-            trailing_slash = true;
-            continue;
-        }
-        if seg_len == 0 && !had_slash {
-            trailing_slash = true;
-            break;
-        }
-        if depth >= 32 {
-            out.truncate(base_out);
-            return remove_dot_segments_pair_deep(a, b, out);
-        }
-        seg_starts[depth] = out.len();
-        if has_leading || depth > 0 {
-            out.try_push(b'/')?;
-        }
-        if seg_len > 0 {
-            write_pair_range(a, b, start, start + seg_len, out)?;
-        }
-        depth += 1;
-        trailing_slash = had_slash;
+    if remove_dot_segments_pair_inner(a, b, &mut seg_starts, out)? {
+        return Ok(());
     }
-    if trailing_slash && (depth > 0 || has_leading) {
-        out.try_push(b'/')?;
-    }
+    out.truncate(base_out);
+    let mut deep = [0usize; MAX_NORMALIZE_DEPTH];
+    let _ = remove_dot_segments_pair_inner(a, b, &mut deep, out)?;
     Ok(())
 }
 #[inline]
@@ -2535,6 +2504,7 @@ fn write_scheme_ref(r_scheme: &[u8], after_colon: &[u8], s: &mut dyn ByteSink) -
     }
     write_resolved_pq(after_colon, s)
 }
+#[inline(never)]
 fn resolve_parsed_reference_dyn(base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriResolveError> {
     ensure!(matches!(base.form, TargetForm::Absolute), UriResolveError::InvalidBaseUri);
     let base_scheme = base.scheme_slice(base_buf).ok_or(UriResolveError::InvalidBaseUri)?;
@@ -2581,6 +2551,7 @@ fn resolve_parsed_reference_dyn(base: ParsedTarget, base_buf: &[u8], reference: 
     })
 }
 #[cfg(feature = "alloc")]
+#[inline(never)]
 pub(crate) fn resolve_origin_redirect_into(cur_origin: &[u8], reference: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriResolveError> {
     check_ref_bytes(reference)?;
     let (ref_no_frag, _) = crate::split_byte_swar(reference, b'#');

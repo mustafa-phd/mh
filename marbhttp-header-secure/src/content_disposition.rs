@@ -166,9 +166,8 @@ pub fn _parse_ext_value(raw: &[u8]) -> Result<ExtValue<'_>, DispositionError> {
     parse_ext_value_impl::<false, false>(raw, &mut 0).map(|(_, ev)| ev)
 }
 impl<'a> ExtValue<'a> {
-    #[doc = "Internal parameterized RFC 8187 percent-decoder supporting optional inline UTF-8 validation and strict HTAB rejection."]
-    #[doc(hidden)]
-    pub fn _decode_with<const VALIDATE_UTF8: bool, const REJECT_TAB: bool, S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
+    #[inline(never)]
+    fn decode_with_dyn<const VALIDATE_UTF8: bool, const REJECT_TAB: bool>(&self, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
         let (is_utf8, bad_ctl) = (VALIDATE_UTF8 && self.charset.eq_ignore_ascii_case(b"utf-8"), if REJECT_TAB { is_encode_ctl } else { is_ctl_byte });
         if out.is_unbounded() {
             out.reserve(self.value.len());
@@ -219,6 +218,12 @@ impl<'a> ExtValue<'a> {
             }
             Ok(())
         })
+    }
+    #[doc = "Internal parameterized RFC 8187 percent-decoder supporting optional inline UTF-8 validation and strict HTAB rejection."]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn _decode_with<const VALIDATE_UTF8: bool, const REJECT_TAB: bool, S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
+        self.decode_with_dyn::<VALIDATE_UTF8, REJECT_TAB>(&mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Percent-decodes this RFC 8187 value into `out`, validating UTF-8 when `charset` is `UTF-8`."]
     #[inline]
@@ -323,8 +328,8 @@ pub fn _parse_disposition_raw_strict(raw: &[u8]) -> Result<RawDisposition<'_>, D
     let (kind, name, _, filename, quoted, ext) = parse_disposition_inner::<true>(raw)?;
     Ok((kind, name, filename, quoted, ext.map(|(r, _)| r)))
 }
-#[inline]
-fn unescape_param<S: ByteSink + ?Sized>(val: Option<&[u8]>, quoted: bool, out: &mut S) -> Result<Option<usize>, DispositionError> {
+#[inline(never)]
+fn unescape_param(val: Option<&[u8]>, quoted: bool, out: &mut dyn ByteSink) -> Result<Option<usize>, DispositionError> {
     let Some(raw) = val else {
         return Ok(None);
     };
@@ -335,7 +340,7 @@ fn unescape_param<S: ByteSink + ?Sized>(val: Option<&[u8]>, quoted: bool, out: &
     unescape_quoted_to_sink(raw, is_ctl_byte, DispositionError::ControlChar, DispositionError::InvalidQuotedString, out).map(Some)
 }
 #[inline]
-fn write_quoted_param<S: ByteSink + ?Sized>(prefix: &[u8], val: &[u8], quoted: bool, o: &mut S) -> Result<(), DispositionError> {
+fn write_quoted_param(prefix: &[u8], val: &[u8], quoted: bool, o: &mut dyn ByteSink) -> Result<(), DispositionError> {
     o.try_extend_from_slice(prefix)?;
     if quoted {
         write_raw_quoted(val, is_encode_ctl, DispositionError::ControlChar, DispositionError::InvalidQuotedString, o)
@@ -356,15 +361,17 @@ impl<'a> ContentDisposition<'a> {
         Ok(Self { kind, name, name_quoted, filename, filename_quoted, filename_ext: ext.map(|(_, e)| e) })
     }
     #[doc = "Writes the unescaped `name` parameter into `out`, returning `Ok(None)` if absent."]
+    #[inline(always)]
     pub fn unescape_name<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<Option<usize>, DispositionError> {
-        unescape_param(self.name, self.name_quoted, out)
+        unescape_param(self.name, self.name_quoted, &mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Writes the unescaped `filename` parameter into `out`, returning `Ok(None)` if absent."]
+    #[inline(always)]
     pub fn unescape_filename<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<Option<usize>, DispositionError> {
-        unescape_param(self.filename, self.filename_quoted, out)
+        unescape_param(self.filename, self.filename_quoted, &mut crate::sink::DynSinkRef(out))
     }
-    #[doc = "Validates all fields and encodes this `Content-Disposition` value into `out` atomically, returning bytes written."]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
         if out.is_unbounded() {
             out.reserve(
                 self.kind.as_bytes().len()
@@ -393,6 +400,11 @@ impl<'a> ContentDisposition<'a> {
             }
             Ok(())
         })
+    }
+    #[doc = "Validates all fields and encodes this `Content-Disposition` value into `out` atomically, returning bytes written."]
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 #[doc = "Parses a `Content-Disposition` header value per RFC 6266 and RFC 8187."]

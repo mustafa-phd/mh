@@ -271,8 +271,8 @@ fn is_valid_raw_quoted_inner(value: &[u8]) -> bool {
     }
     true
 }
-#[inline(always)]
-fn write_param<S: ByteSink + ?Sized>(name: &[u8], value: &[u8], out: &mut S) -> Result<(), LinkError> {
+#[inline(never)]
+fn write_param(name: &[u8], value: &[u8], out: &mut dyn ByteSink) -> Result<(), LinkError> {
     ensure!(is_tchar(name), LinkError::InvalidParameter);
     out.try_extend_from_slice(b"; ")?;
     out.try_extend_from_slice(name)?;
@@ -304,8 +304,8 @@ fn write_param<S: ByteSink + ?Sized>(name: &[u8], value: &[u8], out: &mut S) -> 
     }
     Ok(())
 }
-#[inline(always)]
-fn write_raw_quoted_param<S: ByteSink + ?Sized>(name: &[u8], raw_inner: &[u8], out: &mut S) -> Result<(), LinkError> {
+#[inline(never)]
+fn write_raw_quoted_param(name: &[u8], raw_inner: &[u8], out: &mut dyn ByteSink) -> Result<(), LinkError> {
     ensure!(is_tchar(name), LinkError::InvalidParameter);
     if !raw_inner.is_empty() && is_tchar(raw_inner) {
         out.try_extend_from_slice(b"; ")?;
@@ -376,9 +376,8 @@ impl<'a> LinkValue<'a> {
     pub fn hreflang(&self) -> Option<&'a [u8]> {
         self.param(b"hreflang").map(|p| p.value)
     }
-    #[doc = "Transactionally validates and encodes this [`LinkValue`] into `out`."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, LinkError> {
         ensure!(is_valid_target(self.target), LinkError::InvalidTarget);
         if out.is_unbounded() {
             out.reserve(self.target.len() + self.params.len() + 2);
@@ -400,6 +399,11 @@ impl<'a> LinkValue<'a> {
             }
             Ok(())
         })
+    }
+    #[doc = "Transactionally validates and encodes this [`LinkValue`] into `out`."]
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 
@@ -470,9 +474,8 @@ pub fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> {
     Ok(Link { raw: s })
 }
 
-#[doc = "Transactionally validates and encodes a single RFC 8288 `link-value` (`<target>; k=v...`) into `out`."]
-#[inline]
-pub fn encode_link_value<S: ByteSink + ?Sized>(target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> {
+#[inline(never)]
+fn encode_link_value_dyn(target: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, LinkError> {
     ensure!(is_valid_target(target), LinkError::InvalidTarget);
     if out.is_unbounded() {
         let cap = target.len() + 2 + params.iter().map(|(k, v)| k.len() + v.len() + 5).sum::<usize>();
@@ -487,4 +490,9 @@ pub fn encode_link_value<S: ByteSink + ?Sized>(target: &[u8], params: &[(&[u8], 
         }
         Ok(())
     })
+}
+#[doc = "Transactionally validates and encodes a single RFC 8288 `link-value` (`<target>; k=v...`) into `out`."]
+#[inline(always)]
+pub fn encode_link_value<S: ByteSink + ?Sized>(target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> {
+    encode_link_value_dyn(target, params, &mut crate::sink::DynSinkRef(out))
 }

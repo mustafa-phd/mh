@@ -2182,4 +2182,94 @@ mod wave_46a_parity {
         }
         assert_eq!(marbhttp_header_secure::binary_http::validate_name(b"X-Upper-1", &cfg), Err(BinaryHttpError::InvalidHeaderName));
     }
+
+    #[test]
+    fn header_map_outbound_metadata_and_iter_outbound() {
+        use marbhttp_header_secure::{Header, Span};
+
+        // 1. Empty map invariants
+        let mut map = HeaderMap::new();
+        assert_eq!((map._max_name_len(), map._max_value_len(), map._may_have_underscore(), map._all_custom_names_lowercase()), (0, 0, false, true));
+        assert!(map._iter_outbound().next().is_none());
+
+        // 2. Known headers with mixed/upper case do NOT flip _all_custom_names_lowercase, and _iter_outbound emits canonical lowercase
+        map.insert("Host", b"example.com").unwrap();
+        map.insert_sensitive("Authorization", b"Bearer tok").unwrap();
+        assert_eq!((map._max_name_len(), map._max_value_len(), map._may_have_underscore(), map._all_custom_names_lowercase()), (13, 11, false, true));
+
+        // 3. Lowercase custom header preserves _all_custom_names_lowercase == true
+        map.append("x-trace-id", b"0123456789abcdef").unwrap();
+        assert_eq!((map._max_name_len(), map._max_value_len(), map._may_have_underscore(), map._all_custom_names_lowercase()), (13, 16, false, true));
+
+        // 4. Uppercase custom header flips _all_custom_names_lowercase to false; underscore flips _may_have_underscore
+        map.append("X-Custom-Upper", b"val").unwrap();
+        assert!(!map._all_custom_names_lowercase() && !map._may_have_underscore());
+        map.append("x_under", b"1").unwrap();
+        assert!(map._may_have_underscore());
+
+        // Verify _iter_outbound yields (canonical_name_or_raw_custom, value, Option<KnownHeader>, sensitive)
+        let out: Vec<_> = map._iter_outbound().collect();
+        assert_eq!(
+            out,
+            vec![
+                (b"host".as_slice(), b"example.com".as_slice(), Some(KnownHeader::Host), false),
+                (b"authorization", b"Bearer tok", Some(KnownHeader::Authorization), true),
+                (b"x-trace-id", b"0123456789abcdef", None, false),
+                (b"X-Custom-Upper", b"val", None, false),
+                (b"x_under", b"1", None, false),
+            ]
+        );
+
+        // 5. Removing uppercase/underscore headers and triggering compaction resets both flags accurately
+        map.remove("X-Custom-Upper");
+        map.remove("x_under");
+        for i in 0..300u32 {
+            let v = format!("pad-{i:04}");
+            map.insert("x-churn", v.as_bytes()).unwrap();
+        }
+        map.remove("x-churn");
+        assert!(map._all_custom_names_lowercase() && !map._may_have_underscore());
+
+        // 6. VacantEntry tracks uppercase custom names
+        let _ = map.entry("X-Vacant-Upper").or_insert(b"v").unwrap();
+        assert!(!map._all_custom_names_lowercase());
+
+        // 7. clear() resets all outbound metadata
+        map.clear();
+        assert_eq!((map._max_name_len(), map._max_value_len(), map._may_have_underscore(), map._all_custom_names_lowercase()), (0, 0, false, true));
+
+        // 8. extend_from_headers tracks custom uppercase & rolls back cleanly on error
+        let raw = b"Hostexample.comX-Up1bad\x00namev";
+        let ok_hdrs = [Header { name: Span { off: 0, len: 4 }, value: Span { off: 4, len: 11 } }, Header { name: Span { off: 15, len: 4 }, value: Span { off: 19, len: 1 } }];
+        let bad_hdrs = [ok_hdrs[0], ok_hdrs[1], Header { name: Span { off: 20, len: 8 }, value: Span { off: 28, len: 1 } }];
+        assert!(map.extend_from_headers(raw, &bad_hdrs).is_err());
+        assert!(map.is_empty() && map._all_custom_names_lowercase());
+        map.extend_from_headers(raw, &ok_hdrs).unwrap();
+        assert!(!map._all_custom_names_lowercase() && map._max_name_len() == 4 && map._max_value_len() == 11);
+    }
+
+    #[test]
+    fn verify_http1_swar_value_eol_boundaries() {
+        use marbhttp_header_secure::binary_http::verify_http1_request_head;
+        let cfg = SecureConfig::default();
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 64] {
+            let val = vec![b'v'; len];
+            let mut req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: ".to_vec();
+            req.extend_from_slice(&val);
+            req.extend_from_slice(b"\r\n\r\n");
+            let out = verify_http1_request_head(&req, &cfg).unwrap();
+            assert_eq!((out.consumed, out.header_count), (req.len(), 2), "len={len}");
+
+            // Reject CTL byte (0x01 and 0x7F) at start, middle, and end of value
+            if len > 0 {
+                for &bad_b in &[0x01u8, 0x7Fu8, b'\r', b'\n'] {
+                    for pos in [0, len / 2, len - 1] {
+                        let mut bad = req.clone();
+                        bad[43 + pos] = bad_b;
+                        assert!(verify_http1_request_head(&bad, &cfg).is_err(), "len={len} pos={pos} bad_b={bad_b:#x}");
+                    }
+                }
+            }
+        }
+    }
 }

@@ -390,3 +390,64 @@ Connection: keep-alive\r\n\r\n";
         assert_eq!(eval_suite(), base, "avx2/range/percent/lazy parity mismatch at cap={cap}");
     }
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn avx2_fused_secure_request_parity_across_tiers() {
+    let mut big_ok = b"POST /api/v2/items HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 42\r\n".to_vec();
+    for i in 0..70 {
+        big_ok.extend_from_slice(format!("X-Custom-Header-{i:02}: value-{i:02}-padding-0123456789\r\n").as_bytes());
+    }
+    big_ok.extend_from_slice(b"\r\n");
+
+    let mut big_dup_host = big_ok[..big_ok.len() - 2].to_vec();
+    big_dup_host.extend_from_slice(b"Host: evil.example.com\r\n\r\n");
+
+    let mut big_underscore = big_ok[..big_ok.len() - 2].to_vec();
+    big_underscore.extend_from_slice(b"X_Late_Underscore: 1\r\n\r\n");
+
+    let cases: [&[u8]; 9] = [
+        b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: marb/1.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n",
+        b"POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: host\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.com\r\nX_Under: 1\r\n\r\n",
+        &big_ok,
+        &big_dup_host,
+        &big_underscore,
+    ];
+
+    let eval_all = || {
+        cases
+            .iter()
+            .map(|raw| {
+                let mut req = RequestN::<96>::default();
+                match span::parse_request_secure_default(raw, &mut req) {
+                    Ok(SecureStatus::Complete(meta)) => Ok((meta.consumed, req.count, meta.content_length, meta.is_chunked, meta.expect_100_continue, meta.host.map(|s| s.as_slice(raw).to_vec()))),
+                    Ok(SecureStatus::Partial) => panic!("unexpected partial"),
+                    Err(e) => Err(e),
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let base = {
+        let _g = TierGuard::set(0);
+        eval_all()
+    };
+    assert!(base[0].is_ok());
+    assert!(base[1].as_ref().unwrap().3 && base[1].as_ref().unwrap().4);
+    assert_eq!(base[2], Err(span::SecureError::DuplicateHost));
+    assert_eq!(base[3], Err(span::SecureError::ContentLengthAndTransferEncoding));
+    assert_eq!(base[4], Err(span::SecureError::ConnectionListsFramingHeader));
+    assert_eq!(base[5], Err(span::SecureError::UnderscoreInHeaderName));
+    assert_eq!(base[6].as_ref().unwrap().2, Some(42));
+    assert_eq!(base[7], Err(span::SecureError::DuplicateHost));
+    assert_eq!(base[8], Err(span::SecureError::UnderscoreInHeaderName));
+
+    for cap in [1u8, 3u8, 7u8] {
+        let _g = TierGuard::set(cap);
+        assert_eq!(eval_all(), base, "fused secure request parity mismatch at cap={cap}");
+    }
+}

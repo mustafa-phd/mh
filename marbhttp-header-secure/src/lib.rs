@@ -70,6 +70,9 @@ pub use extensions::Extensions;
 #[cfg(feature = "alloc")]
 pub use head::{sanitize_hop_by_hop, RequestHead, ResponseHead};
 #[cfg(feature = "alloc")]
+#[doc(hidden)]
+pub use header_map::HeaderMapOutboundIter;
+#[cfg(feature = "alloc")]
 pub use header_map::{
     Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapStrValues, HeaderMapValues, OccupiedEntry, VacantEntry,
 };
