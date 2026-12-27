@@ -2452,21 +2452,31 @@ fn finish_zero_chunk<'a, const CHK: bool, Out, E: From<BE>>(
     }
     (rem.len() >= 3 && starts_with_crlf(&rem[1..])).then(|| on_trl(buf, buf.len() - rem.len() + 3, dec))
 }
+enum SlowChunkEnd {
+    Empty(usize),
+    Trailers(usize, u64),
+}
+
+#[inline(always)]
+fn noop_trailer(_: Trailer<'_>) {}
+
 #[cold]
 #[inline(never)]
-fn decode_chunked_slow<'a, const CHK: bool, Out, E: From<BE>>(
-    buf: &'a [u8], mut rem: &'a [u8], (mb, me, mut rem_max, mut rem_ext_total, st, no_limit): (u64, usize, u64, usize, bool, bool), mut on_data: impl FnMut(&'a [u8]), mut on_empty: impl FnMut(usize) -> Out,
-    mut on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, E>,
-) -> Result<Out, E> {
-    if !no_limit && let Some(res) = decode_chunked_fast_loop::<CHK, true, Out, E>(buf, &mut rem, (mb, me, &mut rem_max, &mut rem_ext_total, st), &mut on_data, &mut on_empty, &mut on_trl) {
-        return res;
-    }
+fn decode_chunked_slow_core<'a>(
+    chk: bool, buf: &'a [u8], mut rem: &'a [u8], (mb, me, mut rem_max, mut rem_ext_total, st, no_limit): (u64, usize, u64, usize, bool, bool), on_data: &mut dyn FnMut(&'a [u8]),
+) -> Result<SlowChunkEnd, BE> {
+    let inc_err = |read: u64, dec: u64| if chk && overhead_exceeded(read, dec) { BE::OverheadTooLarge } else { BE::Incomplete };
     loop {
-        if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) {
-            return Err(E::from(BE::OverheadTooLarge));
+        let dec = mb - rem_max;
+        if chk && overhead_exceeded((buf.len() - rem.len()) as u64, dec) {
+            return Err(BE::OverheadTooLarge);
         }
-        if let Some(res) = finish_zero_chunk::<CHK, Out, E>(buf, rem, mb - rem_max, &mut on_empty, &mut on_trl) {
-            return res;
+        if is_zero_chunk_end(rem) {
+            let end = buf.len() - rem.len() + 5;
+            return if chk && overhead_exceeded(end as u64, dec) { Err(BE::OverheadTooLarge) } else { Ok(SlowChunkEnd::Empty(end)) };
+        }
+        if rem.len() >= 3 && rem[0] == b'0' && starts_with_crlf(&rem[1..]) {
+            return Ok(SlowChunkEnd::Trailers(buf.len() - rem.len() + 3, dec));
         }
         if let Some((sz, hdr, _, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext_total)) {
             let (end, step) = (hdr + sz, hdr + sz + 2);
@@ -2480,24 +2490,24 @@ fn decode_chunked_slow<'a, const CHK: bool, Out, E: From<BE>>(
         }
         let (sz, after, ext_used) = match parse_chunk_size_slow_ext(rem, me.min(rem_ext_total), st) {
             Ok(v) => v,
-            Err(BE::Incomplete) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)),
-            Err(e) => return Err(E::from(e)),
+            Err(BE::Incomplete) => return Err(inc_err(buf.len() as u64, dec)),
+            Err(e) => return Err(e),
         };
         rem_ext_total = rem_ext_total.saturating_sub(ext_used);
-        bail_if!(sz > rem_max, E::from(BE::BodyTooLarge));
+        bail_if!(sz > rem_max, BE::BodyTooLarge);
         rem = after;
         if sz == 0 {
             if starts_with_crlf(rem) {
                 let end = buf.len() - rem.len() + 2;
-                bail_if!(CHK && overhead_exceeded(end as u64, mb - rem_max), E::from(BE::OverheadTooLarge));
-                return Ok(on_empty(end));
+                bail_if!(chk && overhead_exceeded(end as u64, dec), BE::OverheadTooLarge);
+                return Ok(SlowChunkEnd::Empty(end));
             }
-            return on_trl(buf, buf.len() - rem.len(), mb - rem_max);
+            return Ok(SlowChunkEnd::Trailers(buf.len() - rem.len(), dec));
         }
         rem_max -= sz;
         if sz > rem.len() as u64 {
-            bail_if!(usize::try_from(sz).is_err(), E::from(BE::ChunkSizeOverflow));
-            return Err(incomplete_err::<CHK, E>((buf.len() - rem.len()) as u64, mb - rem_max - sz));
+            bail_if!(usize::try_from(sz).is_err(), BE::ChunkSizeOverflow);
+            return Err(inc_err((buf.len() - rem.len()) as u64, mb - rem_max - sz));
         }
         let (data, after_data) = rem.split_at(sz as usize);
         on_data(data);
@@ -2506,8 +2516,8 @@ fn decode_chunked_slow<'a, const CHK: bool, Out, E: From<BE>>(
         } else {
             match consume_crlf_slow(after_data, st) {
                 Ok(next) => rem = next,
-                Err(true) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)),
-                Err(false) => return Err(E::from(BE::MissingChunkTerminator)),
+                Err(true) => return Err(inc_err(buf.len() as u64, mb - rem_max)),
+                Err(false) => return Err(BE::MissingChunkTerminator),
             }
         }
     }
@@ -2656,6 +2666,11 @@ fn decode_chunked_fast_loop<'a, const CHK: bool, const BOUNDED: bool, Out, E: Fr
     (*rem_ref, *rem_max_ref, *rem_ext_ref) = (rem, rem_max, rem_ext_total);
     finish_zero_chunk::<CHK, Out, E>(buf, rem, mb - rem_max, on_empty, on_trl)
 }
+#[cold]
+#[inline(never)]
+fn decode_chunked_slow_shim<'a, F: FnMut(&'a [u8])>(chk: bool, buf: &'a [u8], rem: &'a [u8], cfg: (u64, usize, u64, usize, bool, bool), mut on_data: F) -> Result<SlowChunkEnd, BE> {
+    decode_chunked_slow_core(chk, buf, rem, cfg, &mut on_data)
+}
 #[inline(always)]
 fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
     buf: &'a [u8], (mb, me, mut rem_ext_total, st): (u64, usize, usize, bool), mut on_data: impl FnMut(&'a [u8]), mut on_empty: impl FnMut(usize) -> Out, mut on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, E>,
@@ -2664,7 +2679,11 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
     if no_limit && let Some(res) = decode_chunked_fast_loop::<CHK, false, Out, E>(buf, &mut rem, (mb, me, &mut rem_max, &mut rem_ext_total, st), &mut on_data, &mut on_empty, &mut on_trl) {
         return res;
     }
-    decode_chunked_slow::<CHK, Out, E>(buf, rem, (mb, me, rem_max, rem_ext_total, st, no_limit), on_data, on_empty, on_trl)
+    match decode_chunked_slow_shim(CHK, buf, rem, (mb, me, rem_max, rem_ext_total, st, no_limit), on_data) {
+        Ok(SlowChunkEnd::Empty(end)) => Ok(on_empty(end)),
+        Ok(SlowChunkEnd::Trailers(pos, dec)) => on_trl(buf, pos, dec),
+        Err(e) => Err(E::from(e)),
+    }
 }
 #[inline(never)]
 fn decode_chunked_driver_checked<'a, Out, E: From<BE>>(
@@ -2812,18 +2831,18 @@ impl ChunkedPullCore {
         {
             return Ok(Step::Data { data, consumed });
         }
-        self.step_slow_inner::<false, P, _>(buf, policy, |_| {})
+        self.step_slow_inner::<false, P, _>(buf, policy, noop_trailer)
     }
     #[inline(always)]
-    fn step_with_trailers<'a, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
+    fn step_with_trailers<'a, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, mut on_trailer: F) -> Result<Step<'a>, P::Error> {
         if self.state == PS::SizeCached
             && let Some((data, consumed)) = self.step_fast_cached(buf, policy.max_body())
         {
             Ok(Step::Data { data, consumed })
         } else if self.state == PS::Trailers {
-            self.pull_trailers_inner::<true, P, F>(policy, buf, 0, on_trailer)
+            self.pull_trailers_inner::<true, P, _>(policy, buf, 0, &mut on_trailer as &mut dyn FnMut(Trailer<'a>))
         } else {
-            self.step_slow_inner::<true, P, F>(buf, policy, on_trailer)
+            self.step_slow_inner::<true, P, _>(buf, policy, &mut on_trailer as &mut dyn FnMut(Trailer<'a>))
         }
     }
     #[inline(never)]
@@ -2925,12 +2944,6 @@ impl ChunkedPullCore {
             Ok(Step::Incomplete { consumed: adv })
         };
         let (mut pos, mut cnt, st, max_content) = (ts.saturating_add(self.trailer_cursor as usize), self.trailer_count as usize, policy.limits().2, policy.trailer_limits().1);
-        if self.remaining == 0 {
-            match if STREAM { policy.scan_trailers_fast_cb(buf, pos, cnt, lim, rem_bytes, &mut on_trailer) } else { policy.scan_trailers_fast(buf, pos, cnt, lim, rem_bytes) } {
-                FastTrailerScan::Complete { end, consumed } => return done_end(self, end, consumed),
-                FastTrailerScan::Partial { pos: np, count: nc, bytes } => (pos, cnt, rem_bytes) = (np, nc, rem_bytes.saturating_sub(bytes)),
-            }
-        }
         if self.remaining != 0 {
             let s = buf.get(pos..).unwrap_or(&[]);
             let lim_s = &s[..s.len().min(max_content.saturating_add(1))];
@@ -2949,10 +2962,6 @@ impl ChunkedPullCore {
                     let col = policy.validate_trailer_with_eol(buf, pos, pos + eol, cnt + 1)?;
                     on_trailer(Trailer { name: &buf[pos..pos + col], value: trim_ows(&buf[pos + col + 1..pos + eol]) });
                     (cnt, pos, rem_bytes, self.remaining) = (cnt + 1, after, rem_bytes - line_len, 0);
-                    match if STREAM { policy.scan_trailers_fast_cb(buf, pos, cnt, lim, rem_bytes, &mut on_trailer) } else { policy.scan_trailers_fast(buf, pos, cnt, lim, rem_bytes) } {
-                        FastTrailerScan::Complete { end, consumed } => return done_end(self, end, consumed),
-                        FastTrailerScan::Partial { pos: np, count: nc, bytes } => (pos, cnt, rem_bytes) = (np, nc, rem_bytes.saturating_sub(bytes)),
-                    }
                 }
                 Err(true) => {
                     bail_if!(eol > max_content || s.len().saturating_add(1) > rem_bytes, P::Error::from(BE::MalformedTrailer));
@@ -2963,7 +2972,11 @@ impl ChunkedPullCore {
                 Err(false) => return Err(P::Error::from(BE::MalformedTrailer)),
             }
         }
-        let (done, next_pos, next_cnt, next_rem_bytes) = scan_trailers(policy, buf, pos, cnt, lim, rem_bytes, &mut on_trailer)?;
+        match if STREAM { policy.scan_trailers_fast_cb(buf, pos, cnt, lim, rem_bytes, &mut on_trailer) } else { policy.scan_trailers_fast(buf, pos, cnt, lim, rem_bytes) } {
+            FastTrailerScan::Complete { end, consumed } => return done_end(self, end, consumed),
+            FastTrailerScan::Partial { pos: np, count: nc, bytes } => (pos, cnt, rem_bytes) = (np, nc, rem_bytes.saturating_sub(bytes)),
+        }
+        let (done, next_pos, next_cnt, next_rem_bytes) = scan_trailers(policy, buf, pos, cnt, lim, rem_bytes, on_trailer)?;
         match done {
             Some((te, consumed)) => done_end(self, te, consumed),
             None => {
@@ -2981,12 +2994,12 @@ impl ChunkedPullCore {
     }
     #[inline]
     fn in_place_step_with<P: BodyPolicy>(&mut self, b: &mut [u8], policy: &P) -> Result<InPlaceStep, P::Error> {
-        let res = self.in_place_step_tx::<false, P, _>(b, policy, |_| {});
+        let res = self.in_place_step_tx::<false, P, _>(b, policy, noop_trailer);
         self.latch_result::<P, _>(res)
     }
     #[inline]
-    fn in_place_step_with_trailers<P: BodyPolicy, F: FnMut(Trailer<'_>)>(&mut self, b: &mut [u8], policy: &P, on_trailer: F) -> Result<InPlaceStep, P::Error> {
-        let res = self.in_place_step_tx::<true, P, F>(b, policy, on_trailer);
+    fn in_place_step_with_trailers<P: BodyPolicy, F: FnMut(Trailer<'_>)>(&mut self, b: &mut [u8], policy: &P, mut on_trailer: F) -> Result<InPlaceStep, P::Error> {
+        let res = self.in_place_step_tx::<true, P, _>(b, policy, &mut on_trailer as &mut dyn FnMut(Trailer<'_>));
         self.latch_result::<P, _>(res)
     }
     #[inline(always)]
@@ -3335,7 +3348,7 @@ impl ChunkedPullCore {
                     return Ok(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds });
                 }
                 if ONESHOT {
-                    let d = trailers_slice_inner::<false, P>(policy, buf, ds, tot, |_| {})?;
+                    let d = trailers_slice_inner::<false, P>(policy, buf, ds, tot, noop_trailer)?;
                     return Ok(InPlaceStep::End { written: w, consumed: d.consumed, trailers_start: ds, trailers_end: ds + d.trailers.len() });
                 }
                 set!(read = base + read as u64, total = tot, trailer_cursor = 0, trailer_count = 0, budget_bytes = 0, remaining = 0, state = PS::Trailers);
@@ -3587,23 +3600,27 @@ pub fn decode_cl_with_policy<'a, P: BodyPolicy>(buf: &'a [u8], cl: u64, policy: 
 #[doc = "Policy-generic buffered chunked decode invoking `f` per chunk slice and returning total consumed bytes."]
 #[inline(always)]
 pub fn decode_chunked_with_policy<P: BodyPolicy, F: FnMut(&[u8])>(buf: &[u8], policy: &P, f: F) -> Result<usize, P::Error> {
-    dispatch_chunked(buf, policy, f, |e| e, |b, pos, tot| trailers_slice_inner::<false, P>(policy, b, pos, tot, |_| {}).map(|d| d.consumed))
+    dispatch_chunked(buf, policy, f, |e| e, |b, pos, tot| trailers_slice_inner::<false, P>(policy, b, pos, tot, noop_trailer).map(|d| d.consumed))
 }
 #[doc = "Policy-generic buffered chunked decode returning total `consumed` bytes and raw `trailers` slice."]
 #[inline(always)]
 pub fn decode_chunked_with_trailers_policy<'a, P: BodyPolicy, F: FnMut(&'a [u8])>(buf: &'a [u8], policy: &P, f: F) -> Result<DecodedChunked<'a>, P::Error> {
-    dispatch_chunked(buf, policy, f, |e| DecodedChunked { consumed: e, trailers: &[] }, |b, pos, tot| trailers_slice_inner::<false, P>(policy, b, pos, tot, |_| {}))
+    dispatch_chunked(buf, policy, f, |e| DecodedChunked { consumed: e, trailers: &[] }, |b, pos, tot| trailers_slice_inner::<false, P>(policy, b, pos, tot, noop_trailer))
 }
 #[doc = "Policy-generic single-pass buffered chunked decode invoking `f` per chunk slice and `on_trailer` per parsed [`Trailer`]."]
 #[inline(always)]
 pub fn decode_chunked_with_trailer_cb_policy<'a, P: BodyPolicy, F: FnMut(&'a [u8]), T: FnMut(Trailer<'a>)>(buf: &'a [u8], policy: &P, f: F, mut on_trailer: T) -> Result<usize, P::Error> {
-    dispatch_chunked(buf, policy, f, |e| e, |b, pos, tot| trailers_slice_inner::<true, P>(policy, b, pos, tot, &mut on_trailer).map(|d| d.consumed))
+    dispatch_chunked(buf, policy, f, |e| e, |b, pos, tot| trailers_slice_inner::<true, P>(policy, b, pos, tot, &mut on_trailer as &mut dyn FnMut(Trailer<'a>)).map(|d| d.consumed))
 }
 #[doc = "Policy-generic one-shot in-place chunked decoder compacting payloads into `&buf[..decoded_len]`."]
 #[inline(always)]
 pub fn decode_chunked_in_place_policy<P: BodyPolicy>(buf: &mut [u8], policy: &P) -> Result<InPlaceDecoded, P::Error> {
     let mut core = ChunkedPullCore::new();
-    match if buf.len() < 102_400 { core.in_place_size_loop::<false, true, false, P, _>(buf, (0, 0), policy, |_| {})? } else { core.in_place_size_loop_checked::<true, false, P, _>(buf, (0, 0), policy, |_| {})? } {
+    match if buf.len() < 102_400 {
+        core.in_place_size_loop::<false, true, false, P, _>(buf, (0, 0), policy, noop_trailer)?
+    } else {
+        core.in_place_size_loop_checked::<true, false, P, _>(buf, (0, 0), policy, noop_trailer)?
+    } {
         InPlaceStep::End { written, consumed, trailers_start, trailers_end } => Ok(InPlaceDecoded { decoded_len: written, consumed, trailers_start, trailers_end }),
         InPlaceStep::Incomplete { .. } => Err(P::Error::from(BE::Incomplete)),
     }
@@ -3891,7 +3908,7 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             return Ok(Step::End { trailers: &[], consumed: 0 });
         }
         match self.kind() {
-            BD_CHUNKED => self.core.step_slow_inner::<false, P, _>(buf, &self.config, |_| {}),
+            BD_CHUNKED => self.core.step_slow_inner::<false, P, _>(buf, &self.config, noop_trailer),
             BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }),
             _ => self.step_fixed(buf),
         }
@@ -3982,16 +3999,16 @@ impl<P: BodyPolicy> BodyDecoder<P> {
     }
     #[cold]
     #[inline(never)]
-    fn step_with_trailers_slow<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], on_trailer: F) -> Result<Step<'a>, P::Error> {
+    fn step_with_trailers_slow<'a>(&mut self, buf: &'a [u8], on_trailer: &mut dyn FnMut(Trailer<'a>)) -> Result<Step<'a>, P::Error> {
         if self.core.state == PS::Done {
             return Ok(Step::End { trailers: &[], consumed: 0 });
         }
         match self.kind() {
             BD_CHUNKED => {
                 if self.core.state == PS::Trailers {
-                    self.core.pull_trailers_inner::<true, P, F>(&self.config, buf, 0, on_trailer)
+                    self.core.pull_trailers_inner::<true, P, _>(&self.config, buf, 0, on_trailer)
                 } else {
-                    self.core.step_slow_inner::<true, P, F>(buf, &self.config, on_trailer)
+                    self.core.step_slow_inner::<true, P, _>(buf, &self.config, on_trailer)
                 }
             }
             BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }),
@@ -4000,11 +4017,11 @@ impl<P: BodyPolicy> BodyDecoder<P> {
     }
     #[doc = "Advances decoding on `buf`, delivering complete chunked trailer lines incrementally to `on_trailer` with constant memory."]
     #[inline(always)]
-    pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], on_trailer: F) -> Result<Step<'a>, P::Error> {
+    pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], mut on_trailer: F) -> Result<Step<'a>, P::Error> {
         if let Some(s) = self.step_fast(buf) {
             return Ok(s);
         }
-        self.step_with_trailers_slow(buf, on_trailer)
+        self.step_with_trailers_slow(buf, &mut on_trailer)
     }
     #[doc = "Verifies end-of-stream state on connection EOF (or completes a close-delimited body)."]
     #[inline(always)]

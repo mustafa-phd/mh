@@ -776,3 +776,91 @@ fn wave44b_gzip_header_dos_multimember_codec_body_trailers_and_multipart_256_rul
     }
     assert_eq!(merr, Some(MultipartError::FieldNotAllowed));
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn dynamic_huffman_roundtrip_stored_fallback_multiblock_and_reset() {
+    use marbhttp_body::codec::{CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder};
+
+    fn run_codec<C: StreamCodec>(codec: &mut C, input: &[u8], in_step: usize, out_cap: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut scratch = vec![0u8; out_cap];
+        let mut off = 0;
+        loop {
+            let end = (off + in_step).min(input.len());
+            let is_eof = end == input.len();
+            let p = codec.process(&input[off..end], &mut scratch, is_eof).unwrap();
+            off += p.consumed;
+            out.extend_from_slice(&scratch[..p.produced]);
+            if p.finished {
+                break;
+            }
+            assert!(p.consumed > 0 || p.produced > 0, "codec stalled");
+        }
+        out
+    }
+
+    // 1. Structured JSON (~64 KiB) — exercises Dynamic Huffman emission and high compression ratio
+    let mut json = Vec::new();
+    for i in 0..800usize {
+        json.extend_from_slice(format!("{{\"id\":{i},\"user\":\"alice_{}\",\"active\":true,\"tags\":[\"http\",\"body\",\"codec\"]}}\n", i % 17).as_bytes());
+    }
+    // 2. Incompressible PRNG (70 KiB) — exercises Stored block fallback across >65535 B boundary
+    let mut rand = Vec::with_capacity(70_000);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..70_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        rand.push((x >> 56) as u8);
+    }
+    // 3. Multi-block compressible payload (150 KiB) — exercises multiple dynamic blocks
+    let mut multi = Vec::with_capacity(150_000);
+    for i in 0..150_000usize {
+        multi.push(b"abcdefghijklmnopqrstuvwxyz0123456789 \n"[(i * 7 + (i >> 6)) % 38]);
+    }
+
+    for level in [CompressionLevel::Fast, CompressionLevel::Default] {
+        let mut d_enc = DeflateEncoder::with_level(level);
+        let mut d_dec = DeflateDecoder::new();
+        let mut z_enc = ZlibEncoder::with_level(level);
+        let mut z_dec = ZlibDecoder::new();
+        let mut g_enc = GzipEncoder::with_level(level);
+        let mut g_dec = GzipDecoder::new();
+
+        for (idx, payload) in [&b""[..], &b"hello"[..], &json[..], &rand[..], &multi[..]].iter().enumerate() {
+            let def = run_codec(&mut d_enc, payload, 4096, 2048);
+            if idx == 2 {
+                // Dynamic Huffman should compress 64 KiB JSON to < 10% of raw size
+                assert!(def.len() < payload.len() / 10, "expected <10% ratio, got {} / {}", def.len(), payload.len());
+            }
+            if idx == 3 {
+                // Stored block fallback should keep incompressible expansion tiny (<1%)
+                assert!(def.len() < payload.len() + 256, "stored fallback expanded too much: {} vs {}", def.len(), payload.len());
+            }
+            let dec_step = if idx <= 1 { 1 } else { 1024 };
+            assert_eq!(run_codec(&mut d_dec, &def, dec_step, 512), *payload);
+            d_enc.reset();
+            d_dec.reset();
+
+            let zl = run_codec(&mut z_enc, payload, 3000, 1500);
+            assert_eq!(run_codec(&mut z_dec, &zl, dec_step, 512), *payload);
+            z_enc.reset();
+            z_dec.reset();
+
+            let gz = run_codec(&mut g_enc, payload, 3000, 1500);
+            assert_eq!(run_codec(&mut g_dec, &gz, dec_step, 512), *payload);
+            g_enc.reset();
+            g_dec.reset();
+        }
+    }
+
+    // 4. Slicing-by-16 CRC32 boundary lengths (0..=64) via GzipEncoder + GzipDecoder
+    for len in 0..=64usize {
+        let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+        let mut g_enc = GzipEncoder::with_level(CompressionLevel::Default);
+        let mut g_dec = GzipDecoder::new();
+        let gz = run_codec(&mut g_enc, &payload, 7, 64);
+        assert_eq!(run_codec(&mut g_dec, &gz, 5, 32), payload);
+    }
+}
