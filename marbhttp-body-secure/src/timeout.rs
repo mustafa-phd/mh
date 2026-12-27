@@ -133,6 +133,11 @@ impl BodyTimeoutConfig {
         self.throughput_grace = throughput_grace;
         self
     }
+
+    #[inline(always)]
+    const fn is_disabled(&self) -> bool {
+        self.idle_timeout.is_none() && self.total_deadline.is_none() && self.min_bytes_per_sec == 0
+    }
 }
 
 impl Default for BodyTimeoutConfig {
@@ -189,10 +194,22 @@ impl BodyTimeoutGuard {
         self.latched = None;
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn fail(&mut self, err: BodyTimeoutError) -> Result<(), BodyTimeoutError> {
         self.latched = Some(err);
         Err(err)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_throughput_u128(&mut self, total_elapsed: Duration) -> Result<(), BodyTimeoutError> {
+        let received_ns = u128::from(self.bytes_received).saturating_mul(1_000_000_000);
+        let required_ns = u128::from(self.config.min_bytes_per_sec).saturating_mul(total_elapsed.as_nanos());
+        if received_ns < required_ns {
+            return self.fail(BodyTimeoutError::ThroughputTooLow);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -206,27 +223,39 @@ impl BodyTimeoutGuard {
         if let Some(limit) = self.config.total_deadline
             && total_elapsed > limit
         {
-            self.latched = Some(BodyTimeoutError::TotalDeadlineExceeded);
-            return Err(BodyTimeoutError::TotalDeadlineExceeded);
+            self.fail(BodyTimeoutError::TotalDeadlineExceeded)?;
         }
         let idle_elapsed = now.saturating_sub(last);
         if let Some(limit) = self.config.idle_timeout
             && idle_elapsed > limit
         {
-            self.latched = Some(BodyTimeoutError::IdleTimeout);
-            return Err(BodyTimeoutError::IdleTimeout);
+            self.fail(BodyTimeoutError::IdleTimeout)?;
         }
         Ok(total_elapsed)
     }
 
     #[inline]
     fn check_throughput(&mut self, total_elapsed: Duration) -> Result<(), BodyTimeoutError> {
-        if self.config.min_bytes_per_sec > 0 && total_elapsed > self.config.throughput_grace {
-            let received_ns = u128::from(self.bytes_received).saturating_mul(1_000_000_000);
-            let required_ns = u128::from(self.config.min_bytes_per_sec).saturating_mul(total_elapsed.as_nanos());
-            if received_ns < required_ns {
-                return self.fail(BodyTimeoutError::ThroughputTooLow);
+        let min_bps = self.config.min_bytes_per_sec;
+        if min_bps > 0 && total_elapsed > self.config.throughput_grace {
+            let secs = total_elapsed.as_secs();
+            let subsec_ns = u64::from(total_elapsed.subsec_nanos());
+            if let Some(req_whole) = min_bps.checked_mul(secs) {
+                if self.bytes_received < req_whole {
+                    return self.fail(BodyTimeoutError::ThroughputTooLow);
+                }
+                let rem_bytes = self.bytes_received - req_whole;
+                if rem_bytes >= min_bps {
+                    return Ok(());
+                }
+                if let (Some(rem_ns), Some(req_frac_ns)) = (rem_bytes.checked_mul(1_000_000_000), min_bps.checked_mul(subsec_ns)) {
+                    if rem_ns < req_frac_ns {
+                        return self.fail(BodyTimeoutError::ThroughputTooLow);
+                    }
+                    return Ok(());
+                }
             }
+            return self.check_throughput_u128(total_elapsed);
         }
         Ok(())
     }
@@ -234,6 +263,12 @@ impl BodyTimeoutGuard {
     /// Checks total deadline, idle timeout, and minimum throughput at monotonic timestamp `now` without recording new bytes.
     #[inline]
     pub fn check(&mut self, now: Duration) -> Result<(), BodyTimeoutError> {
+        if let Some(err) = self.latched {
+            return Err(err);
+        }
+        if self.config.is_disabled() {
+            return Ok(());
+        }
         let total_elapsed = self.check_deadlines(now)?;
         self.check_throughput(total_elapsed)
     }
@@ -244,6 +279,13 @@ impl BodyTimeoutGuard {
     /// expiration are still rejected. Passing `bytes == 0` does not reset the idle timer.
     #[inline]
     pub fn record_progress(&mut self, bytes: usize, now: Duration) -> Result<(), BodyTimeoutError> {
+        if let Some(err) = self.latched {
+            return Err(err);
+        }
+        if self.config.is_disabled() {
+            self.bytes_received = self.bytes_received.saturating_add(bytes as u64);
+            return Ok(());
+        }
         let total_elapsed = self.check_deadlines(now)?;
         if bytes > 0 {
             self.bytes_received = self.bytes_received.saturating_add(bytes as u64);
@@ -353,22 +395,30 @@ where
     type Error = TimeoutBodyError<B::Error>;
 
     fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-        let now = self.clock.now();
-        self.guard.check(now)?;
+        if let Some(err) = self.guard.latched_error() {
+            return Err(TimeoutBodyError::Timeout(err));
+        }
+        if self.guard.config.is_disabled() {
+            let frame = self.inner.next_frame().map_err(TimeoutBodyError::Body)?;
+            if let Some(BodyFrame::Data(ref data)) = frame {
+                self.guard.bytes_received = self.guard.bytes_received.saturating_add(data.as_ref().len() as u64);
+            }
+            return Ok(frame);
+        }
         match self.inner.next_frame() {
             Ok(Some(BodyFrame::Data(data))) => {
-                let after = self.clock.now();
-                self.guard.record_progress(data.as_ref().len(), after)?;
+                let now = self.clock.now();
+                self.guard.record_progress(data.as_ref().len(), now)?;
                 Ok(Some(BodyFrame::Data(data)))
             }
             Ok(Some(BodyFrame::Trailers(t))) => {
-                let after = self.clock.now();
-                self.guard.check(after)?;
+                let now = self.clock.now();
+                self.guard.check(now)?;
                 Ok(Some(BodyFrame::Trailers(t)))
             }
             Ok(None) => {
-                let after = self.clock.now();
-                self.guard.check(after)?;
+                let now = self.clock.now();
+                self.guard.check(now)?;
                 Ok(None)
             }
             Err(e) => Err(TimeoutBodyError::Body(e)),

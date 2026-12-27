@@ -52,6 +52,7 @@ type NS<'a> = NdjsonStep<'a>;
 const RS: u8 = 0x1E;
 const LINE_NON_ASCII: u8 = 1;
 const LINE_SAW_RS: u8 = 2;
+const LINE_SAW_BOM: u8 = 4;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 
 #[inline]
@@ -59,6 +60,23 @@ fn scan_line_fused<const CHECK_RS: bool>(bytes: &[u8]) -> (Option<usize>, bool, 
     let mut i = 0usize;
     let mut non_ascii = false;
     let mut saw_rs = false;
+    let (chunks32, _) = bytes.as_chunks::<32>();
+    for ch in chunks32 {
+        let w0 = u64::from_ne_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        let w1 = u64::from_ne_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
+        let w2 = u64::from_ne_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]);
+        let w3 = u64::from_ne_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]);
+        let m = word_has_mask(w0, b'\n')
+            | word_has_mask(w1, b'\n')
+            | word_has_mask(w2, b'\n')
+            | word_has_mask(w3, b'\n')
+            | if CHECK_RS { word_has_mask(w0, RS) | word_has_mask(w1, RS) | word_has_mask(w2, RS) | word_has_mask(w3, RS) } else { 0 };
+        if m != 0 {
+            break;
+        }
+        non_ascii |= ((w0 | w1 | w2 | w3) & SWAR_HI) != 0;
+        i += 32;
+    }
     while i + 8 <= bytes.len() {
         let w = u64::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
         if (word_has_mask(w, b'\n') | if CHECK_RS { word_has_mask(w, RS) } else { 0 }) != 0 {
@@ -85,6 +103,29 @@ fn scan_line_fused<const CHECK_RS: bool>(bytes: &[u8]) -> (Option<usize>, bool, 
 fn scan_outbound_fused<const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (bool, bool) {
     let mut i = 0usize;
     let mut non_ascii = false;
+    let (chunks32, _) = bytes.as_chunks::<32>();
+    for ch in chunks32 {
+        let w0 = u64::from_ne_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        let w1 = u64::from_ne_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
+        let w2 = u64::from_ne_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]);
+        let w3 = u64::from_ne_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]);
+        let m = word_has_mask(w0, b'\n')
+            | word_has_mask(w1, b'\n')
+            | word_has_mask(w2, b'\n')
+            | word_has_mask(w3, b'\n')
+            | word_has_mask(w0, b'\r')
+            | word_has_mask(w1, b'\r')
+            | word_has_mask(w2, b'\r')
+            | word_has_mask(w3, b'\r')
+            | if CHECK_RS { word_has_mask(w0, RS) | word_has_mask(w1, RS) | word_has_mask(w2, RS) | word_has_mask(w3, RS) } else { 0 };
+        if m != 0 {
+            return (true, non_ascii);
+        }
+        if TRACK_ASCII {
+            non_ascii |= ((w0 | w1 | w2 | w3) & SWAR_HI) != 0;
+        }
+        i += 32;
+    }
     while i + 8 <= bytes.len() {
         let w = u64::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
         if (word_has_mask(w, b'\n') | word_has_mask(w, b'\r') | if CHECK_RS { word_has_mask(w, RS) } else { 0 }) != 0 {
@@ -197,25 +238,17 @@ impl NdjsonDecoder {
         }
         let mut pos = 0usize;
         if matches!(self.state, NdState::Start) {
-            if buf.is_empty() {
-                return Ok(NS::Incomplete { consumed: 0 });
-            }
-            if buf[0] == 0xEF {
-                if buf.len() < 3 {
-                    if buf.len() == 2 && buf[1] != 0xBB {
-                        self.state = NdState::Line;
-                    } else {
-                        return Ok(NS::Incomplete { consumed: 0 });
-                    }
-                } else if buf[1] == 0xBB && buf[2] == 0xBF {
+            match crate::check_utf8_bom(buf) {
+                crate::BomCheck::Incomplete => return Ok(NS::Incomplete { consumed: 0 }),
+                crate::BomCheck::Strip => {
                     self.charge_stream(3)?;
                     pos = 3;
-                    self.state = NdState::Line;
-                } else {
+                    self.line_flags |= LINE_SAW_BOM;
                     self.state = NdState::Line;
                 }
-            } else {
-                self.state = NdState::Line;
+                crate::BomCheck::None => {
+                    self.state = NdState::Line;
+                }
             }
         }
         let (is_seq, max_raw) = (matches!(self.config.format, NdjsonFormat::JsonSeq), self.config.max_record_bytes.saturating_add(1));
@@ -244,6 +277,7 @@ impl NdjsonDecoder {
             };
             let non_ascii = (self.line_flags & LINE_NON_ASCII) != 0 || chunk_non_ascii;
             let saw_rs = (self.line_flags & LINE_SAW_RS) != 0 || chunk_saw_rs;
+            let had_bom = (self.line_flags & LINE_SAW_BOM) != 0;
             let lf = match lf_opt {
                 Some(rel) => {
                     let e = scan_start + rel;
@@ -258,7 +292,7 @@ impl NdjsonDecoder {
                         return Err(self.fail(NE::StreamTooLarge));
                     }
                     self.scanned = rem.len();
-                    self.line_flags = (u8::from(non_ascii) * LINE_NON_ASCII) | (u8::from(saw_rs) * LINE_SAW_RS);
+                    self.line_flags = (u8::from(non_ascii) * LINE_NON_ASCII) | (u8::from(saw_rs) * LINE_SAW_RS) | (u8::from(had_bom) * LINE_SAW_BOM);
                     return Ok(NS::Incomplete { consumed: pos });
                 }
             };
@@ -273,7 +307,7 @@ impl NdjsonDecoder {
                 return Ok(NS::Record { data: payload, consumed: pos });
             }
             let line = if lf > 0 && rem[lf - 1] == b'\r' { &rem[..lf - 1] } else { &rem[..lf] };
-            if line.is_empty() && self.config.skip_empty_lines {
+            if line.is_empty() && self.config.skip_empty_lines && !had_bom {
                 continue;
             }
             self.validate_record_inner(line, non_ascii)?;
