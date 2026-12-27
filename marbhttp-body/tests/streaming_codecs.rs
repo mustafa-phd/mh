@@ -557,16 +557,12 @@ fn wave44b_gzip_header_dos_multimember_codec_body_trailers_and_multipart_256_rul
     const GZ_EMPTY: &[u8] = &[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
 
     // 1. Gzip unbounded FNAME / FCOMMENT DoS cap
-    let mut fname_dos = alloc::vec![0x1F, 0x8B, 0x08, 0x08, 0, 0, 0, 0, 0, 0xFF];
-    fname_dos.extend(core::iter::repeat_n(b'a', 200));
-    let mut gz_cap = GzipDecoder::new().with_max_header_bytes(64);
     let mut out = [0u8; 64];
-    assert_eq!(gz_cap.process(&fname_dos, &mut out, false), Err(CodecError::InvalidData));
-
-    let mut fcomment_dos = alloc::vec![0x1F, 0x8B, 0x08, 0x10, 0, 0, 0, 0, 0, 0xFF];
-    fcomment_dos.extend(core::iter::repeat_n(b'b', 200));
-    let mut gz_cap2 = GzipDecoder::new().with_max_header_bytes(64);
-    assert_eq!(gz_cap2.process(&fcomment_dos, &mut out, false), Err(CodecError::InvalidData));
+    for (flag, fill) in [(0x08u8, b'a'), (0x10, b'b')] {
+        let mut hdr_dos = alloc::vec![0x1F, 0x8B, 0x08, flag, 0, 0, 0, 0, 0, 0xFF];
+        hdr_dos.extend(core::iter::repeat_n(fill, 200));
+        assert_eq!(GzipDecoder::new().with_max_header_bytes(64).process(&hdr_dos, &mut out, false), Err(CodecError::InvalidData));
+    }
 
     // Empty-member gzip flood cap (no output produced across repeated headers)
     let empty_flood = GZ_EMPTY.repeat(20);
@@ -647,19 +643,13 @@ fn wave44b_gzip_header_dos_multimember_codec_body_trailers_and_multipart_256_rul
 fn dynamic_huffman_roundtrip_stored_fallback_multiblock_and_reset() {
     use marbhttp_body::codec::{CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder};
 
-    let run_codec = |codec: &mut dyn StreamCodec, input: &[u8], in_step: usize, out_cap: usize| -> Vec<u8> {
-        let (mut out, mut scratch, mut off) = (Vec::new(), vec![0u8; out_cap], 0usize);
-        loop {
-            let end = (off + in_step).min(input.len());
-            let p = codec.process(&input[off..end], &mut scratch, end == input.len()).unwrap();
-            off += p.consumed;
-            out.extend_from_slice(&scratch[..p.produced]);
-            if p.finished {
-                return out;
-            }
-            assert!(p.consumed > 0 || p.produced > 0, "codec stalled");
-        }
-    };
+    fn roundtrip<E: StreamCodec, D: StreamCodec>(enc: &mut E, dec: &mut D, payload: &[u8], enc_in: usize, enc_out: usize, dec_step: usize) -> Vec<u8> {
+        let comp = run_codec_chunked(enc, payload, enc_in, enc_out).unwrap();
+        assert_eq!(run_codec_chunked(dec, &comp, dec_step, 512).unwrap(), payload);
+        enc.reset();
+        dec.reset();
+        comp
+    }
 
     // 1. Structured JSON (~64 KiB) — exercises Dynamic Huffman emission and high compression ratio
     let mut json = Vec::new();
@@ -682,15 +672,13 @@ fn dynamic_huffman_roundtrip_stored_fallback_multiblock_and_reset() {
     }
 
     for level in [CompressionLevel::Fast, CompressionLevel::Default] {
-        let mut d_enc = DeflateEncoder::with_level(level);
-        let mut d_dec = DeflateDecoder::new();
-        let mut z_enc = ZlibEncoder::with_level(level);
-        let mut z_dec = ZlibDecoder::new();
-        let mut g_enc = GzipEncoder::with_level(level);
-        let mut g_dec = GzipDecoder::new();
+        let (mut d_enc, mut d_dec) = (DeflateEncoder::with_level(level), DeflateDecoder::new());
+        let (mut z_enc, mut z_dec) = (ZlibEncoder::with_level(level), ZlibDecoder::new());
+        let (mut g_enc, mut g_dec) = (GzipEncoder::with_level(level), GzipDecoder::new());
 
         for (idx, payload) in [&b""[..], &b"hello"[..], &json[..], &rand[..], &multi[..]].iter().enumerate() {
-            let def = run_codec(&mut d_enc, payload, 4096, 2048);
+            let dec_step = if idx <= 1 { 1 } else { 1024 };
+            let def = roundtrip(&mut d_enc, &mut d_dec, payload, 4096, 2048, dec_step);
             if idx == 2 {
                 // Dynamic Huffman should compress 64 KiB JSON to < 10% of raw size
                 assert!(def.len() < payload.len() / 10, "expected <10% ratio, got {} / {}", def.len(), payload.len());
@@ -699,29 +687,16 @@ fn dynamic_huffman_roundtrip_stored_fallback_multiblock_and_reset() {
                 // Stored block fallback should keep incompressible expansion tiny (<1%)
                 assert!(def.len() < payload.len() + 256, "stored fallback expanded too much: {} vs {}", def.len(), payload.len());
             }
-            let dec_step = if idx <= 1 { 1 } else { 1024 };
-            assert_eq!(run_codec(&mut d_dec, &def, dec_step, 512), *payload);
-            d_enc.reset();
-            d_dec.reset();
-
-            let zl = run_codec(&mut z_enc, payload, 3000, 1500);
-            assert_eq!(run_codec(&mut z_dec, &zl, dec_step, 512), *payload);
-            z_enc.reset();
-            z_dec.reset();
-
-            let gz = run_codec(&mut g_enc, payload, 3000, 1500);
-            assert_eq!(run_codec(&mut g_dec, &gz, dec_step, 512), *payload);
-            g_enc.reset();
-            g_dec.reset();
+            roundtrip(&mut z_enc, &mut z_dec, payload, 3000, 1500, dec_step);
+            roundtrip(&mut g_enc, &mut g_dec, payload, 3000, 1500, dec_step);
         }
     }
 
     // 4. Slicing-by-16 CRC32 boundary lengths (0..=64) via GzipEncoder + GzipDecoder
     for len in 0..=64usize {
         let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
-        let mut g_enc = GzipEncoder::with_level(CompressionLevel::Default);
-        let mut g_dec = GzipDecoder::new();
-        let gz = run_codec(&mut g_enc, &payload, 7, 64);
-        assert_eq!(run_codec(&mut g_dec, &gz, 5, 32), payload);
+        let (mut g_enc, mut g_dec) = (GzipEncoder::with_level(CompressionLevel::Default), GzipDecoder::new());
+        let gz = run_codec_chunked(&mut g_enc, &payload, 7, 64).unwrap();
+        assert_eq!(run_codec_chunked(&mut g_dec, &gz, 5, 32).unwrap(), payload);
     }
 }

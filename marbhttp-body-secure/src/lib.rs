@@ -924,26 +924,12 @@ impl SecureNdjsonEncoder {
     pub const fn config(&self) -> marbhttp_body::ndjson::NdjsonConfig {
         self.config
     }
-    #[doc = "Resets counters while preserving format and limits."]
-    #[inline(always)]
-    pub fn reset(&mut self) {
-        self.inner.reset();
-    }
-    #[doc = "Returns the encoder's wire format."]
-    #[inline(always)]
-    pub const fn format(&self) -> marbhttp_body::ndjson::NdjsonFormat {
-        self.inner.format()
-    }
-    #[doc = "Returns the number of records written so far."]
-    #[inline(always)]
-    pub const fn records_written(&self) -> usize {
-        self.inner.records_written()
-    }
-    #[doc = "Returns total wire bytes written so far."]
-    #[inline(always)]
-    pub const fn wire_written(&self) -> u64 {
-        self.inner.wire_written()
-    }
+    delegate_methods!(inner =>
+        const format(&self) -> marbhttp_body::ndjson::NdjsonFormat : "Returns the encoder's wire format.";
+        const records_written(&self) -> usize : "Returns the number of records written so far.";
+        const wire_written(&self) -> u64 : "Returns total wire bytes written so far.";
+        mut reset(&mut self) -> () : "Resets counters while preserving format and limits.";
+    );
     #[doc = "Atomically writes one framed record into `out` while enforcing all [`SecureNdjsonConfig`] DoS limits and UTF-8 rules."]
     #[inline]
     pub fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, marbhttp_body::ndjson::NdjsonError> {
