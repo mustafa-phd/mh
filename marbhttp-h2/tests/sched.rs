@@ -1,16 +1,19 @@
 //! Consolidated O(1) priority scheduler, stream-table compaction, and urgency-bucket queue tests.
 
 mod common;
+#[path = "common/settings.rs"]
+mod settings;
 #[path = "common/streams.rs"]
 mod streams;
 
 use common::{enc_frame, enc_headers, hdr_f};
-use marbhttp_h2::{encode_settings, ErrorCode, Frame, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
+use marbhttp_h2::{ErrorCode, Frame, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
+use settings::set_f;
 use streams::open_stream;
 
 #[test]
 fn stream_table_swap_remove_compaction_and_lazy_queue_parity() {
-    let (mut conn, mut out, mut set_frame) = (H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256)), Vec::new(), Vec::new());
+    let (mut conn, mut out) = (H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256)), Vec::new());
     let req = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/x"), (b"content-length", b"4")], 0);
     for i in 0..40u32 {
         let sid = i * 2 + 1;
@@ -30,8 +33,7 @@ fn stream_table_swap_remove_compaction_and_lazy_queue_parity() {
         (conn.active_stream_count(), conn.active_streams().count(), conn.next_writable_stream(), conn.next_ready_writable_stream(), conn.stream_state(51)),
         (32, 32, Some(51), Some(51), StreamState::HalfClosedRemote)
     );
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 32_768 }], &mut set_frame).unwrap();
-    conn.feed_frame(&set_frame).unwrap();
+    conn.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 32_768 }])).unwrap();
     assert_eq!(conn.stream_send_window(51), Some(32_768));
     let mut client = H2Connection::new(H2Config::new().with_role(H2Role::Client).with_require_preface(false));
     let client_req: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/")];
@@ -48,7 +50,7 @@ fn stream_table_swap_remove_compaction_and_lazy_queue_parity() {
 
 #[test]
 fn o1_stream_table_sparse_inline_and_overflow_sweeps() {
-    let (mut cli, mut out, mut sids, mut set_wire) = (H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(64)), Vec::new(), Vec::new(), Vec::new());
+    let (mut cli, mut out, mut sids) = (H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(64)), Vec::new(), Vec::new());
     let req: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"o1.test"), (b":path", b"/")];
     for i in 0..12u32 {
         let sid = cli.send_request(req, false, &mut out).unwrap();
@@ -67,8 +69,7 @@ fn o1_stream_table_sparse_inline_and_overflow_sweeps() {
     let mut expected: Vec<u32> = sids.iter().copied().filter(|id| ![sids[1], sids[3], sids[5]].contains(id)).collect();
     expected.sort_unstable();
     assert_eq!(active, expected);
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 32_768 }], &mut set_wire).unwrap();
-    cli.feed_frame(&set_wire).unwrap();
+    cli.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 32_768 }])).unwrap();
     assert!(expected.iter().all(|&sid| cli.stream_send_window(sid) == Some(32_768)) && cli.next_writable_stream().is_some());
     cli.feed_frame(&enc_frame(&Frame::GoAway { last_stream_id: sids[4], error_code: ErrorCode::NoError, debug_data: b"" })).unwrap();
     let expected_aborted: Vec<u32> = expected.iter().copied().filter(|&id| id > sids[4]).collect();
@@ -79,9 +80,7 @@ fn o1_stream_table_sparse_inline_and_overflow_sweeps() {
 fn priority_scheduler_o1_unlinks_blocked_streams_and_wakes_on_window_update() {
     let mut client = H2Connection::new(H2Config::new().with_role(H2Role::Client).with_max_local_concurrent_streams(2048));
     // Start with remote initial window size = 1 so we can exhaust streams with 1-byte DATA.
-    let mut peer_set = Vec::new();
-    encode_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 2048 }, Setting { id: SettingId::InitialWindowSize, value: 1 }], &mut peer_set).unwrap();
-    client.feed_frame(&peer_set).unwrap();
+    client.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 2048 }, Setting { id: SettingId::InitialWindowSize, value: 1 }])).unwrap();
 
     let mut sched = PriorityScheduler::new();
     let mut out = Vec::new();
@@ -212,15 +211,11 @@ fn o1_lazy_next_writable_stream_at_1024_streams_and_window_updates() {
     assert_eq!(conn.next_writable_stream(), Some(3));
 
     // Peer shrinks SETTINGS_INITIAL_WINDOW_SIZE to 0 -> all streams become blocked.
-    let mut wire = Vec::new();
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut wire).unwrap();
-    conn.feed_frame(&wire).unwrap();
+    conn.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 0 }])).unwrap();
     assert_eq!(conn.next_writable_stream(), None);
 
     // Peer restores SETTINGS_INITIAL_WINDOW_SIZE > 0 -> stream 3 becomes writable again.
-    wire.clear();
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 65_535 }], &mut wire).unwrap();
-    conn.feed_frame(&wire).unwrap();
+    conn.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 65_535 }])).unwrap();
     assert_eq!(conn.next_writable_stream(), Some(3));
 }
 
@@ -238,9 +233,7 @@ fn priority_scheduler_unblocked_burst_gt16_and_freelist_slot_reuse() {
         conn.set_stream_priority(sid, prio);
         sched.push(sid, prio);
     }
-    let mut wire = Vec::new();
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut wire).unwrap();
-    conn.feed_frame(&wire).unwrap();
+    conn.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 0 }])).unwrap();
     assert_eq!(sched.next_stream(&conn, false), None);
 
     // Send a burst of 40 WINDOW_UPDATE frames (>16, exercising O(1) unblocked_log handoff).
@@ -282,9 +275,7 @@ fn priority_scheduler_unblocked_burst_gt16_and_freelist_slot_reuse() {
 #[test]
 fn priority_scheduler_direct_block_unblock_and_clamped_urgency_gt7() {
     let mut conn = H2Connection::new(H2Config::new().with_require_preface(false));
-    let mut peer_set = Vec::new();
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 1 }], &mut peer_set).unwrap();
-    conn.feed_frame(&peer_set).unwrap();
+    conn.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 1 }])).unwrap();
 
     for (sid, path) in [(1, b"/u1".as_slice()), (3, b"/u6"), (5, b"/u8"), (7, b"/u255")] {
         open_stream(&mut conn, sid, b"GET", path, true);
@@ -329,9 +320,7 @@ fn priority_scheduler_direct_block_unblock_and_clamped_urgency_gt7() {
 #[test]
 fn o_active_iteration_after_10k_open_close_cycles() {
     let mut client = H2Connection::new(H2Config::new().with_role(H2Role::Client).with_require_preface(false).with_max_local_concurrent_streams(2048));
-    let mut peer_set = Vec::new();
-    encode_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 2048 }], &mut peer_set).unwrap();
-    client.feed_frame(&peer_set).unwrap();
+    client.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 2048 }])).unwrap();
 
     let req: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"o-active.test"), (b":path", b"/")];
     let resp_200 = enc_headers(&[(b":status", b"200")], 0);
@@ -359,9 +348,7 @@ fn o_active_iteration_after_10k_open_close_cycles() {
     assert_eq!(active, survivors);
 
     // SETTINGS_INITIAL_WINDOW_SIZE shrink + restore must update all 5 survivors cleanly in O(active).
-    let mut wire = Vec::new();
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 12_345 }], &mut wire).unwrap();
-    client.feed_frame(&wire).unwrap();
+    client.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 12_345 }])).unwrap();
     assert!(survivors.iter().all(|&sid| client.stream_send_window(sid) == Some(12_345)));
 
     // GOAWAY must abort only survivors > last_stream_id in O(active).
@@ -384,9 +371,7 @@ fn priority_scheduler_recheck_after_unblocked_ring_overflow_and_iws_bursts() {
         conn.set_stream_priority(sid, prio);
         sched.push(sid, prio);
     }
-    let mut wire = Vec::new();
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut wire).unwrap();
-    conn.feed_frame(&wire).unwrap();
+    conn.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 0 }])).unwrap();
     assert_eq!(sched.next_stream(&conn, false), None);
 
     for &sid in &sids[0..8] {
@@ -396,9 +381,7 @@ fn priority_scheduler_recheck_after_unblocked_ring_overflow_and_iws_bursts() {
         conn.feed_frame(&enc_frame(&Frame::WindowUpdate { stream_id: sid, increment: 512 })).unwrap();
     }
     for val in [4_096u32, 0] {
-        wire.clear();
-        encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: val }], &mut wire).unwrap();
-        conn.feed_frame(&wire).unwrap();
+        conn.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: val }])).unwrap();
     }
     let (mut popped, mut last_u) = (Vec::new(), 0u8);
     while let Some(sid) = sched.next_stream(&conn, false) {
@@ -410,9 +393,7 @@ fn priority_scheduler_recheck_after_unblocked_ring_overflow_and_iws_bursts() {
     popped.sort_unstable();
     assert_eq!(popped, sids[8..48]);
 
-    wire.clear();
-    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 1_024 }], &mut wire).unwrap();
-    conn.feed_frame(&wire).unwrap();
+    conn.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 1_024 }])).unwrap();
     let mut tail = Vec::new();
     while let Some(sid) = sched.next_stream(&conn, false) {
         tail.push(sid);

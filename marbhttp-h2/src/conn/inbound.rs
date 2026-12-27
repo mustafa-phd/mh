@@ -769,31 +769,29 @@ impl H2Connection {
         }
     }
 
+    #[inline]
+    fn open_reserved_remote_slot(&mut self, slot: u32) {
+        self.streams.get_slot_mut(slot).state = StreamState::HalfClosedLocal;
+        self.dec_reserved_remote_stream();
+        self.remote_open_streams += 1;
+    }
+
     #[inline(never)]
     fn finalize_response_block<'a>(&mut self, stream_id: u32, end_stream: bool) -> Result<H2Event<'a>, H2Error> {
         let head = self.fail_stream(stream_id, validate_h2_response(&self.scratch, &self.config.header_security))?;
         if head.status < 200 {
             self.fail_stream(stream_id, if end_stream { Err(H2Error::StreamProtocolError) } else { Ok(()) })?;
             let max_info = self.config.max_informational_responses;
-            let mut opened_reserved = false;
-            if let Some(e) = self.streams.get_mut(stream_id) {
-                if e.state == StreamState::ReservedRemote {
-                    e.state = StreamState::HalfClosedLocal;
-                    opened_reserved = true;
+            if let Some(slot) = self.streams.slot_of(stream_id) {
+                if self.streams.get_slot(slot).state == StreamState::ReservedRemote {
+                    self.open_reserved_remote_slot(slot);
                 }
+                let e = self.streams.get_slot_mut(slot);
                 e.informational_count = e.informational_count.saturating_add(1);
                 if (e.informational_count as u32) > max_info {
-                    if opened_reserved {
-                        self.dec_reserved_remote_stream();
-                        self.remote_open_streams += 1;
-                    }
-                    self.remove_stream(stream_id);
+                    self.remove_stream_slot(slot);
                     return Err(H2Error::ControlFrameLimitExceeded);
                 }
-            }
-            if opened_reserved {
-                self.dec_reserved_remote_stream();
-                self.remote_open_streams += 1;
             }
             self.record_control_frame()?;
             return Ok(H2Event::InformationalResponse { stream_id, head });
@@ -823,17 +821,10 @@ impl H2Connection {
                     self.remove_stream_slot(slot);
                     self.record_clean_completion();
                 } else {
-                    e.state = StreamState::HalfClosedLocal;
-                    self.dec_reserved_remote_stream();
-                    self.remote_open_streams += 1;
+                    self.open_reserved_remote_slot(slot);
                 }
             } else if end_stream {
-                if e.state == StreamState::HalfClosedLocal {
-                    self.remove_stream_slot(slot);
-                    self.record_clean_completion();
-                } else {
-                    e.state = StreamState::HalfClosedRemote;
-                }
+                self.close_stream_side_slot(slot, StreamState::HalfClosedLocal, StreamState::HalfClosedRemote);
             }
         }
         self.control_frame_streak = self.control_frame_streak.saturating_sub(2);
@@ -947,16 +938,10 @@ impl H2Connection {
         ensure!(self.is_known_closed(stream_id) || goaway_refused, H2Error::ProtocolError);
         ensure!(flow_len == 0 || flow_len <= conn_win, H2Error::FlowControlError);
         self.consume_rejected_data(conn_win, flow_len);
-        if goaway_refused {
-            self.record_control_frame()?;
-            return Ok(H2Event::Ignored { frame_type: FrameType::Data, stream_id });
+        if !goaway_refused && let Some(err) = self.closed_stream_error(stream_id) {
+            return Err(err);
         }
-        match self.closed_stream_error(stream_id) {
-            None => {
-                self.record_control_frame()?;
-                Ok(H2Event::Ignored { frame_type: FrameType::Data, stream_id })
-            }
-            Some(err) => Err(err),
-        }
+        self.record_control_frame()?;
+        Ok(H2Event::Ignored { frame_type: FrameType::Data, stream_id })
     }
 }

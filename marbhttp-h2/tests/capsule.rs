@@ -16,43 +16,44 @@ fn setup_ext_connect_pair(srv_cfg: H2Config) -> (H2Connection, H2Connection) {
     (srv, cli)
 }
 
+fn enc_dgram(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_capsule(&Capsule::Datagram { payload }, &mut out).unwrap();
+    out
+}
+
+fn send_recv_data(cli: &mut H2Connection, srv: &mut H2Connection, sid: u32, payload: &[u8], end_stream: bool) -> Vec<u8> {
+    let mut wire = Vec::new();
+    cli.send_data(sid, payload, end_stream, &mut wire).unwrap();
+    let (H2Event::Data { data, end_stream: es, .. }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected Data") };
+    assert_eq!(es, end_stream);
+    data.to_vec()
+}
+
 #[test]
 fn capsule_half_closed_local_eof_complete_and_split() {
     let (mut srv, mut cli) = setup_ext_connect_pair(H2Config::new());
     let sid = open_ext_stream(&mut cli, &mut srv, b"/eof");
-    let mut wire = Vec::new();
-    // Server closes its local write side first -> HalfClosedLocal on server.
-    srv.send_data(sid, b"", true, &mut wire).unwrap();
+    srv.send_data(sid, b"", true, &mut Vec::new()).unwrap();
     assert_eq!(srv.stream_state(sid), StreamState::HalfClosedLocal);
 
-    // Client sends first half of a capsule without END_STREAM, then final half with END_STREAM.
-    let mut cap_bytes = Vec::new();
-    encode_capsule(&Capsule::Datagram { payload: b"split-eof-capsule" }, &mut cap_bytes).unwrap();
+    let cap_bytes = enc_dgram(b"split-eof-capsule");
     let (part1, part2) = cap_bytes.split_at(5);
-    wire.clear();
-    cli.send_data(sid, part1, false, &mut wire).unwrap();
-    let (H2Event::Data { data: d1, end_stream: false, .. }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected part1 Data") };
-    let d1_owned = d1.to_vec();
-    srv.feed_capsule_data(sid, &d1_owned, false, |_, _| panic!("unexpected early capsule")).unwrap();
+    let d1 = send_recv_data(&mut cli, &mut srv, sid, part1, false);
+    srv.feed_capsule_data(sid, &d1, false, |_, _| panic!("unexpected early capsule")).unwrap();
     assert!(srv.capsule_buffered_bytes() > 0);
 
-    wire.clear();
-    cli.send_data(sid, part2, true, &mut wire).unwrap();
-    let (H2Event::Data { data: d2, end_stream: true, .. }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected part2 Data") };
-    let d2_owned = d2.to_vec();
-    // Stream slot is removed immediately for concurrency tracking, yet pending-EOF capsule state is preserved.
+    let d2 = send_recv_data(&mut cli, &mut srv, sid, part2, true);
     assert_eq!((srv.stream_state(sid), srv.active_stream_count()), (StreamState::Closed, 0));
 
     let mut got = Vec::new();
-    srv.feed_capsule_data(sid, &d2_owned, true, |ev, _| {
+    srv.feed_capsule_data(sid, &d2, true, |ev, _| {
         if let H2Event::Capsule { stream_id, capsule } = ev {
             got.push((stream_id, capsule.capsule_type(), capsule.payload().to_vec()));
         }
     })
     .unwrap();
-    assert_eq!(got, vec![(sid, CAPSULE_TYPE_DATAGRAM, b"split-eof-capsule".to_vec())]);
-    assert_eq!(srv.capsule_buffered_bytes(), 0);
-    // Second feed_capsule_data call on that closed stream is rejected.
+    assert_eq!((got, srv.capsule_buffered_bytes()), (vec![(sid, CAPSULE_TYPE_DATAGRAM, b"split-eof-capsule".to_vec())], 0));
     assert_eq!(srv.feed_capsule_data(sid, b"", true, |_, _| {}), Err(H2Error::CapsuleError));
 }
 
@@ -60,90 +61,63 @@ fn capsule_half_closed_local_eof_complete_and_split() {
 fn capsule_half_closed_local_truncated_eof_returns_error_and_zeroes_buffer() {
     let (mut srv, mut cli) = setup_ext_connect_pair(H2Config::new());
     let sid = open_ext_stream(&mut cli, &mut srv, b"/trunc-eof");
-    let mut wire = Vec::new();
-    srv.send_data(sid, b"", true, &mut wire).unwrap();
+    srv.send_data(sid, b"", true, &mut Vec::new()).unwrap();
 
-    let mut cap_bytes = Vec::new();
-    encode_capsule(&Capsule::Datagram { payload: b"truncated-body" }, &mut cap_bytes).unwrap();
-    wire.clear();
-    cli.send_data(sid, &cap_bytes[..cap_bytes.len() - 2], true, &mut wire).unwrap();
-    let (H2Event::Data { data, end_stream: true, .. }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected EOF Data") };
-    let owned = data.to_vec();
+    let cap_bytes = enc_dgram(b"truncated-body");
+    let owned = send_recv_data(&mut cli, &mut srv, sid, &cap_bytes[..cap_bytes.len() - 2], true);
     assert_eq!(srv.feed_capsule_data(sid, &owned, true, |_, _| {}), Err(H2Error::CapsuleError));
-    assert_eq!(srv.capsule_buffered_bytes(), 0);
-    assert_eq!(srv.feed_capsule_data(sid, b"", true, |_, _| {}), Err(H2Error::CapsuleError));
+    assert_eq!((srv.capsule_buffered_bytes(), srv.feed_capsule_data(sid, b"", true, |_, _| {})), (0, Err(H2Error::CapsuleError)));
 }
 
 #[test]
 fn capsule_rst_stream_clears_pending_eof_state_immediately() {
     let (mut srv, mut cli) = setup_ext_connect_pair(H2Config::new());
     let sid = open_ext_stream(&mut cli, &mut srv, b"/rst-eof");
-    let mut wire = Vec::new();
-    srv.send_data(sid, b"", true, &mut wire).unwrap();
+    srv.send_data(sid, b"", true, &mut Vec::new()).unwrap();
 
-    let mut cap_bytes = Vec::new();
-    encode_capsule(&Capsule::Datagram { payload: b"pending-rst" }, &mut cap_bytes).unwrap();
-    wire.clear();
-    cli.send_data(sid, &cap_bytes[..4], false, &mut wire).unwrap();
-    let (H2Event::Data { data: d1, .. }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected Data") };
-    let d1_owned = d1.to_vec();
-    srv.feed_capsule_data(sid, &d1_owned, false, |_, _| {}).unwrap();
+    let cap_bytes = enc_dgram(b"pending-rst");
+    let d1 = send_recv_data(&mut cli, &mut srv, sid, &cap_bytes[..4], false);
+    srv.feed_capsule_data(sid, &d1, false, |_, _| {}).unwrap();
     assert!(srv.capsule_buffered_bytes() > 0);
 
-    wire.clear();
-    cli.send_data(sid, &cap_bytes[4..], true, &mut wire).unwrap();
-    srv.feed_frame(&wire).unwrap();
-    let rst = enc_frame(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel });
-    srv.feed_frame(&rst).unwrap();
-    assert_eq!(srv.capsule_buffered_bytes(), 0);
-    assert_eq!(srv.feed_capsule_data(sid, b"", true, |_, _| {}), Err(H2Error::CapsuleError));
+    let _ = send_recv_data(&mut cli, &mut srv, sid, &cap_bytes[4..], true);
+    srv.feed_frame(&enc_frame(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel })).unwrap();
+    assert_eq!((srv.capsule_buffered_bytes(), srv.feed_capsule_data(sid, b"", true, |_, _| {})), (0, Err(H2Error::CapsuleError)));
 }
 
 #[test]
 fn capsule_varints_4byte_8byte_is_unknown_and_slicesink_rollback() {
-    let cap4 = Capsule::Unknown { capsule_type: 0x0012_3456, value: b"four" };
-    let cap8 = Capsule::Unknown { capsule_type: 0x0001_0000_1234_5678, value: b"eight" };
-    let dgram = Capsule::Datagram { payload: b"dg" };
+    let (cap4, cap8, dgram) = (Capsule::Unknown { capsule_type: 0x0012_3456, value: b"four" }, Capsule::Unknown { capsule_type: 0x0001_0000_1234_5678, value: b"eight" }, Capsule::Datagram { payload: b"dg" });
     assert!(!dgram.is_unknown() && cap4.is_unknown() && cap8.is_unknown());
 
     for cap in [cap4, cap8] {
         let mut wire = Vec::new();
         encode_capsule(&cap, &mut wire).unwrap();
-        let (dec, n) = decode_capsule(&wire, 1024).unwrap();
-        assert_eq!((dec, n), (cap, wire.len()));
-
+        assert_eq!(decode_capsule(&wire, 1024).unwrap(), (cap, wire.len()));
         let mut tiny = [0u8; 3];
         let mut sink = SliceSink::new(&mut tiny);
-        assert_eq!(encode_capsule(&cap, &mut sink), Err(H2Error::BufferTooSmall));
-        assert_eq!(sink.len(), 0);
+        assert_eq!((encode_capsule(&cap, &mut sink), sink.len()), (Err(H2Error::BufferTooSmall), 0));
     }
     assert_eq!(decode_capsule(&[], 1024), Err(H2Error::Incomplete));
     assert_eq!(decode_capsule(&[0x00, 0x05, 1, 2], 1024), Err(H2Error::Incomplete));
     assert_eq!(decode_capsule(&[0x00, 0x05, 1, 2, 3, 4, 5], 4), Err(H2Error::CapsuleError));
-    let invalid_ty = Capsule::Unknown { capsule_type: 1u64 << 62, value: b"" };
-    assert_eq!(encode_capsule(&invalid_ty, &mut Vec::new()), Err(H2Error::CapsuleError));
+    assert_eq!(encode_capsule(&Capsule::Unknown { capsule_type: 1u64 << 62, value: b"" }, &mut Vec::new()), Err(H2Error::CapsuleError));
 }
 
 #[test]
 fn capsule_reader_helpers_and_cross_stream_buffer_cap() {
     let mut reader = CapsuleReader::new(32);
     assert_eq!((reader.max_capsule_len(), reader.buffered_len(), reader.is_empty()), (32, 0, true));
-    let mut cap_wire = Vec::new();
-    encode_capsule(&Capsule::Datagram { payload: b"abcdef" }, &mut cap_wire).unwrap();
+    let cap_wire = enc_dgram(b"abcdef");
     reader.feed(&cap_wire[..3], |_| {}).unwrap();
     assert_eq!((reader.buffered_len(), reader.is_empty()), (1, false));
     reader.clear();
     assert_eq!((reader.buffered_len(), reader.is_empty()), (0, true));
 
-    // Cross-stream buffer cap: max_body = 16 caps total buffered capsule bytes across streams.
     let (mut srv, mut cli) = setup_ext_connect_pair(H2Config::new().with_max_body(16));
-    let s1 = open_ext_stream(&mut cli, &mut srv, b"/c1");
-    let s3 = open_ext_stream(&mut cli, &mut srv, b"/c3");
-    let mut big = Vec::new();
-    encode_capsule(&Capsule::Datagram { payload: &[0x55; 12] }, &mut big).unwrap();
+    let (s1, s3, big) = (open_ext_stream(&mut cli, &mut srv, b"/c1"), open_ext_stream(&mut cli, &mut srv, b"/c3"), enc_dgram(&[0x55; 12]));
     srv.feed_capsule_data(s1, &big[..12], false, |_, _| {}).unwrap();
     assert_eq!(srv.capsule_buffered_bytes(), 10);
-    // Remaining cross-stream budget is 6 bytes, so a 12-byte capsule on stream 3 fails with CapsuleError.
     assert_eq!(srv.feed_capsule_data(s3, &big[..8], false, |_, _| {}), Err(H2Error::CapsuleError));
     assert_eq!(srv.capsule_buffered_bytes(), 10);
 }
@@ -151,13 +125,9 @@ fn capsule_reader_helpers_and_cross_stream_buffer_cap() {
 #[test]
 fn send_capsule_enforces_flow_control_window() {
     let (mut srv, mut cli) = setup_ext_connect_pair(H2Config::new().with_initial_window_size(8));
-    let sid = open_ext_stream(&mut cli, &mut srv, b"/fc");
-    let mut out = Vec::new();
-    let big = Capsule::Datagram { payload: b"0123456789" };
-    assert_eq!(cli.send_capsule(sid, &big, false, &mut out), Err(H2Error::FlowControlError));
+    let (sid, mut out) = (open_ext_stream(&mut cli, &mut srv, b"/fc"), Vec::new());
+    assert_eq!(cli.send_capsule(sid, &Capsule::Datagram { payload: b"0123456789" }, false, &mut out), Err(H2Error::FlowControlError));
     assert!(out.is_empty());
-
-    let small = Capsule::Datagram { payload: b"ok" };
-    cli.send_capsule(sid, &small, true, &mut out).unwrap();
+    cli.send_capsule(sid, &Capsule::Datagram { payload: b"ok" }, true, &mut out).unwrap();
     assert_eq!(cli.stream_state(sid), StreamState::HalfClosedLocal);
 }
