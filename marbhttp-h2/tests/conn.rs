@@ -18,6 +18,18 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use streams::open_stream;
 
+fn get4<'a>(auth: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
+    [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", auth), (b":path", path)]
+}
+
+fn get5<'a>(auth: &'a [u8], path: &'a [u8], k: &'a [u8], v: &'a [u8]) -> [(&'a [u8], &'a [u8]); 5] {
+    [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", auth), (b":path", path), (k, v)]
+}
+
+fn post4<'a>(auth: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
+    [(b":method", b"POST"), (b":scheme", b"https"), (b":authority", auth), (b":path", path)]
+}
+
 fn req_frame(stream_id: u32, method: &[u8], path: &[u8], end_stream: bool) -> Vec<u8> {
     let block = enc_headers(&[(b":method", method), (b":scheme", b"https"), (b":authority", b"example.test"), (b":path", path)], 4096);
     hdr_f(stream_id, end_stream, true, &block)
@@ -196,22 +208,22 @@ fn outbound_validators_enforce_secure_config_caps() {
     let (mut cli, mut out, tl) = (H2Connection::new_client(H2Config::new().with_header_security(cap_cfg)), Vec::new(), H2Error::HeaderSecurity(SecureError::TooLarge));
     let bad_reqs: &[&[(&[u8], &[u8])]] = &[
         &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"x-a", b"1"), (b"x-b", b"2")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"x-long-name", b"1")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"x-a", b"0123456789abcdefg")],
-        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"too-long-authority.example.com"), (b":path", b"/")],
+        &get5(b"a.com", b"/", b"x-long-name", b"1"),
+        &get5(b"a.com", b"/", b"x-a", b"0123456789abcdefg"),
+        &get4(b"too-long-authority.example.com", b"/"),
     ];
     for r in bad_reqs {
         assert_eq!(cli.send_request(r, true, &mut out), Err(tl));
     }
     assert!(out.is_empty());
-    let sid = cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/")], false, &mut out).unwrap();
+    let sid = cli.send_request(&post4(b"a.com", b"/"), false, &mut out).unwrap();
     let bad_tr: &[&[(&[u8], &[u8])]] = &[&[(b"x-a", b"1"), (b"x-b", b"2"), (b"x-c", b"3"), (b"x-d", b"4"), (b"x-e", b"5"), (b"x-f", b"6")], &[(b"x-long-name", b"1")], &[(b"x-a", b"0123456789abcdefg")]];
     for t in bad_tr {
         assert_eq!(cli.send_trailers(sid, t, &mut out), Err(tl));
     }
     assert!(cli.send_trailers(sid, &[(b"x-ok", b"val")], &mut out).is_ok());
     let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_header_security(cap_cfg));
-    srv.feed_frame(&hdr_f(1, true, true, &enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/")], 0))).unwrap();
+    srv.feed_frame(&hdr_f(1, true, true, &enc_headers(&get4(b"a.com", b"/"), 0))).unwrap();
     out.clear();
     assert_eq!(srv.send_informational_response(1, &[(b":status", b"103"), (b"x-long-name", b"1")], &mut out), Err(tl));
     let bad_resp: &[&[(&[u8], &[u8])]] = &[
@@ -881,53 +893,37 @@ fn automated_phase2_goaway_via_fallback_timeout() {
 
 #[test]
 fn outbound_validation_delegation_parity_edge_cases() {
-    // Extended CONNECT (:protocol) + require_authority_or_host + CONNECT 2xx CL + max_header_list_size.
     let mut cli = H2Connection::new_client(H2Config::new().with_header_security(SecureConfig::new().with_require_authority_or_host(true)));
-    let mut srv = H2Connection::new(H2Config::new().with_enable_connect_protocol(true));
-    let mut wire = Vec::new();
-
-    // Server advertises ENABLE_CONNECT_PROTOCOL = 1 to client.
+    let (mut srv, mut wire) = (H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), Vec::new());
     srv.send_local_settings(&mut wire).unwrap();
     cli.feed_frame(&wire).unwrap();
     wire.clear();
 
-    // Missing :authority and host on https request rejected when require_authority_or_host = true.
     assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/no-host")], true, &mut wire), Err(H2Error::HeaderSecurity(SecureError::MissingHost)));
     assert!(wire.is_empty());
 
-    // Host header satisfies require_authority_or_host.
-    let s1 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/with-host"), (b"host", b"api.example.test")], true, &mut wire).unwrap();
-    assert_eq!(s1, 1);
+    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/with-host"), (b"host", b"api.example.test")], true, &mut wire).unwrap(), 1);
     srv.feed_frame(&wire).unwrap();
     wire.clear();
 
-    // Extended CONNECT with :protocol succeeds (no port required) and rejects content-length.
     assert_eq!(
         cli.send_request(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example.test"), (b":path", b"/chat"), (b"content-length", b"0")], false, &mut wire),
         Err(H2Error::HeaderSecurity(SecureError::UnexpectedBody))
     );
-    let s3 = cli
-        .send_request_with_modes(
-            &[
-                (b":method", b"CONNECT", IndexingMode::Indexed),
-                (b":protocol", b"websocket", IndexingMode::Indexed),
-                (b":scheme", b"https", IndexingMode::Indexed),
-                (b":authority", b"ws.example.test", IndexingMode::Indexed),
-                (b":path", b"/chat", IndexingMode::Indexed),
-            ],
-            false,
-            &mut wire,
-        )
-        .unwrap();
-    assert_eq!(s3, 3);
+    let ext_modes = [
+        (b":method".as_slice(), b"CONNECT".as_slice(), IndexingMode::Indexed),
+        (b":protocol", b"websocket", IndexingMode::Indexed),
+        (b":scheme", b"https", IndexingMode::Indexed),
+        (b":authority", b"ws.example.test", IndexingMode::Indexed),
+        (b":path", b"/chat", IndexingMode::Indexed),
+    ];
+    assert_eq!(cli.send_request_with_modes(&ext_modes, false, &mut wire).unwrap(), 3);
     srv.feed_frame(&wire).unwrap();
     wire.clear();
 
-    // 2xx response to CONNECT rejects content-length, accepts clean 200.
     assert_eq!(srv.send_response(3, &[(b":status", b"200"), (b"content-length", b"10")], false, &mut wire), Err(H2Error::HeaderSecurity(SecureError::UnexpectedBody)));
     assert!(srv.send_response(3, &[(b":status", b"200")], false, &mut wire).is_ok());
 
-    // Trailers reject forbidden headers and accept valid trailers.
     wire.clear();
     assert_eq!(srv.send_trailers(1, &[(b"host", b"api.example.test")], &mut wire), Err(H2Error::ForbiddenHeader));
     srv.send_response(1, &[(b":status", b"200")], false, &mut wire).unwrap();
@@ -994,10 +990,7 @@ fn set_stream_recv_window_size_reserves_pending_settings_headroom() {
 
 #[test]
 fn single_pass_outbound_validation_edge_cases() {
-    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true));
-    let mut wire = Vec::new();
-    // Digits in header names, `host`, `te: trailers`, and query strings all validate in one pass.
+    let (mut cli, mut srv, mut wire) = (make_client(), H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true)), Vec::new());
     let sid1 = cli
         .send_request(
             &[
@@ -1013,55 +1006,37 @@ fn single_pass_outbound_validation_edge_cases() {
             &mut wire,
         )
         .unwrap();
-    let (ev, _) = srv.feed_frame(&wire).unwrap();
-    assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid1));
+    assert!(matches!(srv.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid1));
 
-    // Standard CONNECT request.
     wire.clear();
     let sid2 = cli.send_request(&[(b":method", b"CONNECT"), (b":authority", b"tunnel.example.com:443")], false, &mut wire).unwrap();
     assert!(matches!(srv.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid2));
 
-    // Reject invalid te value and uppercase header name without writing to `wire`.
     wire.clear();
-    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/"), (b"te", b"gzip")], true, &mut wire), Err(H2Error::ForbiddenHeader));
-    assert!(wire.is_empty());
-    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/"), (b"X-Bad", b"1")], true, &mut wire), Err(H2Error::InvalidHeaderName));
+    assert_eq!(cli.send_request(&get5(b"api.example.com", b"/", b"te", b"gzip"), true, &mut wire), Err(H2Error::ForbiddenHeader));
+    assert_eq!(cli.send_request(&get5(b"api.example.com", b"/", b"X-Bad", b"1"), true, &mut wire), Err(H2Error::InvalidHeaderName));
     assert!(wire.is_empty());
 
-    // Response with digits in header names and valid status.
-    wire.clear();
     srv.send_response(sid1, &[(b":status", b"200"), (b"x-trace-2", b"ok"), (b"content-length", b"0")], true, &mut wire).unwrap();
     assert!(matches!(cli.feed_frame(&wire).unwrap().0, H2Event::Response { stream_id, .. } if stream_id == sid1));
 }
 
 #[test]
 fn outbound_max_value_enforced_on_path_and_status_pseudos() {
-    // 1. send_request with cfg.max_value < cfg.max_target rejects :path > cfg.max_value with HeaderSecurity(TooLarge).
-    let req_sec = SecureConfig::new().with_max_target(64).with_max_value(12);
-    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false).with_header_security(req_sec));
+    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false).with_header_security(SecureConfig::new().with_max_target(64).with_max_value(12)));
     let mut wire = b"pre".to_vec();
-    let long_path = b"/0123456789abcdef";
-    assert!(long_path.len() > 12 && long_path.len() <= 64);
-    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", long_path.as_slice())], true, &mut wire), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
-    assert_eq!(wire, b"pre");
-    assert_eq!(cli.active_stream_count(), 0);
-    // Boundary: :path of length == cfg.max_value succeeds.
+    assert_eq!(cli.send_request(&get4(b"ex.com", b"/0123456789abcdef"), true, &mut wire), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert_eq!((wire.as_slice(), cli.active_stream_count()), (b"pre".as_slice(), 0));
     wire.clear();
-    let ok_path = b"/0123456789a";
-    assert_eq!(ok_path.len(), 12);
-    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", ok_path.as_slice())], true, &mut wire).unwrap();
-    assert_eq!(sid, 1);
+    assert_eq!(cli.send_request(&get4(b"ex.com", b"/0123456789a"), true, &mut wire).unwrap(), 1);
     assert!(!wire.is_empty());
 
-    // 2. send_response with cfg.max_value < 3 rejects :status with HeaderSecurity(TooLarge).
-    let resp_sec = SecureConfig::new().with_max_value(2).with_allow_any_method(true);
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_header_security(resp_sec));
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_header_security(SecureConfig::new().with_max_value(2).with_allow_any_method(true)));
     let req = hdr_f(1, true, true, &enc_headers(&[(b":method", b"GO"), (b":scheme", b"ws"), (b":authority", b"a"), (b":path", b"/")], 0));
     assert!(matches!(srv.feed_frame(&req).unwrap().0, H2Event::RequestHeaders { stream_id: 1, .. }));
     let mut resp_wire = b"keep".to_vec();
     assert_eq!(srv.send_response(1, &[(b":status", b"200")], true, &mut resp_wire), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
-    assert_eq!(resp_wire, b"keep");
-    assert_eq!(srv.stream_state(1), StreamState::HalfClosedRemote);
+    assert_eq!((resp_wire.as_slice(), srv.stream_state(1)), (b"keep".as_slice(), StreamState::HalfClosedRemote));
 }
 
 #[test]
@@ -1165,19 +1140,11 @@ fn poll_timers_is_transactional_on_concurrent_shutdown_and_keepalive_errors() {
 
 #[test]
 fn zero_alloc_transactional_outbound_rollback_and_prefix_miss_parity() {
-    let mut cli = make_client();
-    let mut srv = make_server();
-    let mut wire = Vec::new();
+    let (mut cli, mut srv, mut wire) = (make_client(), make_server(), Vec::new());
+    let req1 = get5(b"tx.example.com", b"/warm", b"x-shared", b"alpha");
+    assert_eq!(cli.send_request(&req1, true, &mut wire).unwrap(), 1);
+    assert!(matches!(srv.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id: 1, end_stream: true, .. }));
 
-    // 1. Warm the encoder dynamic table with request 1.
-    let req1: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tx.example.com"), (b":path", b"/warm"), (b"x-shared", b"alpha")];
-    let s1 = cli.send_request(req1, true, &mut wire).unwrap();
-    assert_eq!(s1, 1);
-    let (ev, _) = srv.feed_frame(&wire).unwrap();
-    assert!(matches!(ev, H2Event::RequestHeaders { stream_id: 1, end_stream: true, .. }));
-
-    // 2. Request 2 has a warm indexed prefix (first 4 headers hit) followed by literal headers, including duplicate intra-block entry.
-    //    First attempt with a tiny SliceSink must fail with BufferTooSmall WITHOUT mutating HPACK dynamic table or stream ID!
     let req2: &[(&[u8], &[u8])] = &[
         (b":method", b"GET"),
         (b":scheme", b"https"),
@@ -1188,80 +1155,47 @@ fn zero_alloc_transactional_outbound_rollback_and_prefix_miss_parity() {
         (b"x-fresh-b", b"value-b-0987654321"),
     ];
     let mut tiny = [0u8; 16];
-    assert_eq!(cli.send_request(req2, true, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
-    assert_eq!(cli.last_local_stream_id(), 1);
+    assert_eq!((cli.send_request(req2, true, &mut SliceSink::new(&mut tiny)), cli.last_local_stream_id()), (Err(H2Error::BufferTooSmall), 1));
 
-    // 3. Invalid request with warm prefix + forbidden header at the end must fail BEFORE mutating HPACK state.
     let bad_req: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tx.example.com"), (b":path", b"/warm"), (b"x-ok", b"1"), (b"connection", b"keep-alive")];
     wire.clear();
-    assert_eq!(cli.send_request(bad_req, true, &mut wire), Err(H2Error::ForbiddenHeader));
-    assert!(wire.is_empty());
+    assert_eq!((cli.send_request(bad_req, true, &mut wire), wire.is_empty()), (Err(H2Error::ForbiddenHeader), true));
 
-    // 4. Retry request 2 into a real Vec sink: server decoder must stay 100% in sync and decode exact headers!
-    let s2 = cli.send_request(req2, true, &mut wire).unwrap();
-    assert_eq!(s2, 3);
-    let (ev2, _) = srv.feed_frame(&wire).unwrap();
-    assert!(matches!(ev2, H2Event::RequestHeaders { stream_id: 3, end_stream: true, .. }));
+    assert_eq!(cli.send_request(req2, true, &mut wire).unwrap(), 3);
+    assert!(matches!(srv.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id: 3, end_stream: true, .. }));
     assert_eq!(srv.header_scratch().iter().collect::<Vec<_>>(), req2);
 
-    // 5. Request 3 re-uses the newly inserted dynamic entries via bounded SliceSink (succeeding) and stays in sync.
     let mut exact = [0u8; 64];
     let mut sink = SliceSink::new(&mut exact);
-    let s3 = cli.send_request(req2, true, &mut sink).unwrap();
-    assert_eq!(s3, 5);
-    let (ev3, _) = srv.feed_frame(sink.as_slice()).unwrap();
-    assert!(matches!(ev3, H2Event::RequestHeaders { stream_id: 5, end_stream: true, .. }));
+    assert_eq!(cli.send_request(req2, true, &mut sink).unwrap(), 5);
+    assert!(matches!(srv.feed_frame(sink.as_slice()).unwrap().0, H2Event::RequestHeaders { stream_id: 5, end_stream: true, .. }));
     assert_eq!(srv.header_scratch().iter().collect::<Vec<_>>(), req2);
 }
 
 #[test]
 fn rfc9113_auto_reset_ignores_pipelined_data_and_preserves_rst_budget() {
-    // Server with max_concurrent_streams = 1 and tight max_rst_stream_per_conn = 3 (exact budget for 3 auto-resets).
-    let cfg = H2Config::new().with_require_preface(false).with_max_concurrent_streams(1).with_max_rst_stream_per_conn(3);
-    let mut srv = H2Connection::new(cfg);
-    let mut out = Vec::new();
-
-    // Open stream 1 (fills concurrency limit).
+    let (mut srv, mut out) = (H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(1).with_max_rst_stream_per_conn(3)), Vec::new());
     let req_ok = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.test"), (b":path", b"/ok"), (b"content-length", b"4")], 0);
-    let h1 = hdr_f(1, false, true, &req_ok);
-    let r1 = srv.feed_frame_into(&h1, &mut out).unwrap();
-    assert!(matches!(r1.event, H2Event::RequestHeaders { stream_id: 1, .. }));
+    assert!(matches!(srv.feed_frame_into(&hdr_f(1, false, true, &req_ok), &mut out).unwrap().event, H2Event::RequestHeaders { stream_id: 1, .. }));
 
-    // Case A: Stream 3 exceeds max_concurrent_streams -> feed_frame_into emits RST_STREAM(REFUSED_STREAM) and records local reset.
     out.clear();
     let fe3 = srv.feed_frame_into(&hdr_f(3, false, true, &req_ok), &mut out).unwrap_err();
-    assert_eq!(fe3.error, H2Error::MaxConcurrentStreamsExceeded);
-    assert_eq!(fe3.written, 13);
-    assert!(matches!(collect_frames(&out)[0], Frame::RstStream { stream_id: 3, error_code: ErrorCode::RefusedStream }));
+    assert_eq!((fe3.error, fe3.written, collect_frames(&out)[0]), (H2Error::MaxConcurrentStreamsExceeded, 13, Frame::RstStream { stream_id: 3, error_code: ErrorCode::RefusedStream }));
 
-    // Pipelined DATA frames on stream 3 must be IGNORED (not GOAWAY / StreamClosed), releasing conn recv window and NOT burning RST budget!
-    let data3 = enc_frame(&Frame::Data { stream_id: 3, end_stream: true, data: b"abcd", pad_len: 0 });
     out.clear();
-    let d3 = srv.feed_frame_into(&data3, &mut out).unwrap();
-    assert_eq!(d3.event, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 3 });
-    assert!(matches!(collect_frames(&out)[0], Frame::WindowUpdate { stream_id: 0, increment: 4 }));
+    assert_eq!(srv.feed_frame_into(&data_f(3, true, b"abcd"), &mut out).unwrap().event, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 3 });
+    assert_eq!(collect_frames(&out)[0], Frame::WindowUpdate { stream_id: 0, increment: 4 });
 
-    // Case B: Stream 1 receives ContentLengthMismatch -> auto RST_STREAM(PROTOCOL_ERROR); trailing pipelined DATA is ignored.
-    let bad_data1 = enc_frame(&Frame::Data { stream_id: 1, end_stream: true, data: b"toolong", pad_len: 0 });
-    out.clear();
-    let fe1 = srv.feed_frame_into(&bad_data1, &mut out).unwrap_err();
-    assert_eq!(fe1.error, H2Error::ContentLengthMismatch);
-    assert_eq!(fe1.written, 13);
-    let tail1 = enc_frame(&Frame::Data { stream_id: 1, end_stream: true, data: b"z", pad_len: 0 });
-    out.clear();
-    let d1 = srv.feed_frame_into(&tail1, &mut out).unwrap();
-    assert_eq!(d1.event, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 1 });
-
-    // Case C: Stream 5 (now within max_concurrent_streams=1) has InvalidPseudoHeader -> auto RST_STREAM(PROTOCOL_ERROR); pipelined DATA is ignored.
-    let bad_pseudo = enc_headers(&[(b":method", b"POST"), (b":path", b"/no-scheme")], 0);
-    out.clear();
-    let fe5 = srv.feed_frame_into(&hdr_f(5, false, true, &bad_pseudo), &mut out).unwrap_err();
-    assert_eq!(fe5.error, H2Error::InvalidPseudoHeader);
-    assert_eq!(fe5.written, 13);
-    let data5 = enc_frame(&Frame::Data { stream_id: 5, end_stream: true, data: b"xy", pad_len: 0 });
-    out.clear();
-    let d5 = srv.feed_frame_into(&data5, &mut out).unwrap();
-    assert_eq!(d5.event, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 5 });
+    for (bad_wire, want_err, sid, tail) in [
+        (data_f(1, true, b"toolong"), H2Error::ContentLengthMismatch, 1u32, b"z".as_slice()),
+        (hdr_f(5, false, true, &enc_headers(&[(b":method", b"POST"), (b":path", b"/no-scheme")], 0)), H2Error::InvalidPseudoHeader, 5, b"xy"),
+    ] {
+        out.clear();
+        let fe = srv.feed_frame_into(&bad_wire, &mut out).unwrap_err();
+        assert_eq!((fe.error, fe.written), (want_err, 13));
+        out.clear();
+        assert_eq!(srv.feed_frame_into(&data_f(sid, true, tail), &mut out).unwrap().event, H2Event::Ignored { frame_type: FrameType::Data, stream_id: sid });
+    }
 }
 
 #[test]
@@ -1603,35 +1537,20 @@ fn pre_settings_flow_control_large_conn_resize_and_small_stream_iws() {
 
 #[test]
 fn fast_request_path_preserves_rfc9218_priority_across_cache_modes() {
-    let cfg = H2Config::new().with_require_preface(false).with_max_concurrent_streams(64);
-    let mut srv = H2Connection::new(cfg);
-    let mut enc = HpackEncoder::new(4096);
-
-    // 1. Cold inline, 2-hit DecCache exact hit, and dynamic-indexed priority header.
-    let hdrs_u1 = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"prio-fast.example"), (b":path", b"/a"), (b"priority", b"u=1, i")];
-    let mut blk = Vec::new();
-    let mut frame = Vec::new();
+    let (mut srv, mut enc, mut enc_lit, mut blk) = (H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(64)), HpackEncoder::new(4096), HpackEncoder::new(0), Vec::new());
+    let hdrs_u1 = get5(b"prio-fast.example", b"/a", b"priority", b"u=1, i");
     for (idx, sid) in [1u32, 3, 5, 7].into_iter().enumerate() {
         blk.clear();
-        frame.clear();
         enc.encode_into(&hdrs_u1, &mut blk);
-        encode_frame(&Frame::Headers { stream_id: sid, end_stream: true, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut frame).unwrap();
-        let (ev, _) = srv.feed_frame(&frame).unwrap();
-        assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid));
+        assert!(matches!(srv.feed_frame(&hdr_f(sid, true, true, &blk)).unwrap().0, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid));
         assert_eq!(srv.stream_priority(sid), StreamPriority::new(1, true), "failed on iter {idx}");
     }
-
-    // 2. Prefix-tail cached request where only the trailing `priority` literal value changes.
-    let mut enc_lit = HpackEncoder::new(0);
-    let base_hdrs = |prio: &'static [u8]| [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"prio-tail.example"), (b":path", b"/tail"), (b"priority", prio)];
     for (sid, prio_val, expected) in
         [(9u32, b"u=2".as_slice(), StreamPriority::new(2, false)), (11, b"u=2", StreamPriority::new(2, false)), (13, b"u=0, i", StreamPriority::new(0, true)), (15, b"u=6", StreamPriority::new(6, false))]
     {
         blk.clear();
-        frame.clear();
-        enc_lit.encode_into(&base_hdrs(prio_val), &mut blk);
-        encode_frame(&Frame::Headers { stream_id: sid, end_stream: true, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut frame).unwrap();
-        srv.feed_frame(&frame).unwrap();
+        enc_lit.encode_into(&get5(b"prio-tail.example", b"/tail", b"priority", prio_val), &mut blk);
+        srv.feed_frame(&hdr_f(sid, true, true, &blk)).unwrap();
         assert_eq!(srv.stream_priority(sid), expected, "prefix-tail priority mismatch on stream {sid}");
     }
 }

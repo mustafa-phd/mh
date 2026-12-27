@@ -320,6 +320,22 @@ impl H2Connection {
         }
     }
 
+    #[inline(always)]
+    fn mark_ping_strikes_reset(&mut self) {
+        if let Some(tm) = self.timers_mut_existing() {
+            tm.reset_ping_strikes = true;
+        }
+    }
+
+    #[inline(always)]
+    fn write_single_headers_frame(stream_id: u32, end_stream: bool, buf: &mut [u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        FrameHeader { length: (buf.len() - FRAME_HEADER_LEN) as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut hdr)?;
+        buf[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+        out.try_extend_from_slice(buf).map_err(H2Error::from)?;
+        Ok(buf.len())
+    }
+
     #[inline]
     fn validate_and_write_headers(
         &mut self, stream_id: u32, end_stream: bool, kind: H2OutboundKind, headers: OutboundHeaders<'_>, precond: OutboundPrecond, out: &mut (impl ByteSink + ?Sized),
@@ -335,17 +351,12 @@ impl H2Connection {
                 Ok(Ok((plen, dyn_fp, path_fp))) if plen <= max_f as usize => {
                     let meta = val.finish()?;
                     let extra = self.check_outbound_precond(precond, meta)?;
-                    let mut fhdr = [0u8; FRAME_HEADER_LEN];
-                    FrameHeader { length: plen as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut fhdr)?;
-                    stack[..FRAME_HEADER_LEN].copy_from_slice(&fhdr);
-                    out.try_extend_from_slice(&stack[..FRAME_HEADER_LEN + plen]).map_err(H2Error::from)?;
+                    let w = Self::write_single_headers_frame(stream_id, end_stream, &mut stack[..FRAME_HEADER_LEN + plen], out)?;
                     if let Some(ob) = self.outbound.as_deref_mut() {
                         ob.hpack.commit_miss_fps(dyn_fp, path_fp);
                     }
-                    if let Some(tm) = self.timers_mut_existing() {
-                        tm.reset_ping_strikes = true;
-                    }
-                    return Ok((meta, extra, FRAME_HEADER_LEN + plen));
+                    self.mark_ping_strikes_reset();
+                    return Ok((meta, extra, w));
                 }
                 Ok(Ok((plen, _, _))) => {
                     if let Some(ob) = self.outbound.as_deref_mut() {
@@ -389,19 +400,13 @@ impl H2Connection {
             let w = if let OutboundPrecond::PushPromise { assoc_sid, promised_sid } = precond {
                 write_push_promise_frames(assoc_sid, promised_sid, &ob.buf[FRAME_HEADER_LEN..], max_f, out)?
             } else if plen <= max_f as usize {
-                let mut hdr = [0u8; FRAME_HEADER_LEN];
-                FrameHeader { length: plen as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut hdr)?;
-                ob.buf[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-                out.try_extend_from_slice(&ob.buf).map_err(H2Error::from)?;
-                ob.buf.len()
+                Self::write_single_headers_frame(stream_id, end_stream, &mut ob.buf, out)?
             } else {
                 write_header_frames(stream_id, end_stream, &ob.buf[FRAME_HEADER_LEN..], max_f, out)?
             };
             ob.hpack.commit_tx_log(&log);
             ob.hpack.commit_pending_size_updates();
-            if let Some(tm) = self.timers_mut_existing() {
-                tm.reset_ping_strikes = true;
-            }
+            self.mark_ping_strikes_reset();
             Ok((meta, extra, w))
         });
         if res.is_err() {
@@ -511,9 +516,7 @@ impl H2Connection {
             }
             Ok(())
         })?;
-        if let Some(t) = self.timers_mut_existing() {
-            t.reset_ping_strikes = true;
-        }
+        self.mark_ping_strikes_reset();
         if total > 0 {
             let len = total as i32;
             self.conn_send_window -= len;

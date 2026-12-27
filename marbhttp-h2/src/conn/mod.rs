@@ -191,6 +191,15 @@ pub(super) const fn is_builtin_frame_type(frame_type: u8) -> bool {
     matches!(frame_type, 0x00..=0x09 | 0x0a | 0x0c | 0x10 | 0x11)
 }
 
+#[inline]
+fn int_map_with_seed<V>(seed: u64) -> IntMap<V> {
+    if seed != 0 {
+        IntMap::with_seed(seed)
+    } else {
+        IntMap::new()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct ExtState {
     pub(super) extension_frame_mask: [u64; 4],
@@ -200,7 +209,7 @@ pub(super) struct ExtState {
 impl ExtState {
     #[inline]
     fn with_seed(seed: u64) -> Self {
-        Self { extension_frame_mask: [0; 4], remote_ext_settings: if seed != 0 { IntMap::with_seed(seed) } else { IntMap::new() }, remote_ext_setting_ids: Vec::new() }
+        Self { extension_frame_mask: [0; 4], remote_ext_settings: int_map_with_seed(seed), remote_ext_setting_ids: Vec::new() }
     }
 }
 
@@ -214,12 +223,7 @@ pub(super) struct CapsuleState {
 impl CapsuleState {
     #[inline]
     fn with_seed(seed: u64) -> Self {
-        Self {
-            capsule_readers: if seed != 0 { IntMap::with_seed(seed) } else { IntMap::new() },
-            capsule_buffered_bytes: 0,
-            pending_eof_capsule_queue: VecDeque::new(),
-            pending_eof_capsules: if seed != 0 { IntSet::with_seed(seed) } else { IntSet::new() },
-        }
+        Self { capsule_readers: int_map_with_seed(seed), capsule_buffered_bytes: 0, pending_eof_capsule_queue: VecDeque::new(), pending_eof_capsules: if seed != 0 { IntSet::with_seed(seed) } else { IntSet::new() } }
     }
     #[inline]
     fn record_pending_eof(&mut self, sid: u32) {

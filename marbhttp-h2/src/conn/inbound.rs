@@ -307,6 +307,15 @@ impl H2Connection {
         }
     }
 
+    #[inline]
+    fn emit_or_queue_reply(&mut self, reply: PendingReply, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.emit_pending_reply(reply, out).inspect_err(|&e| {
+            if e == H2Error::BufferTooSmall {
+                self.cold_mut().pending_reply = Some(reply);
+            }
+        })
+    }
+
     #[cold]
     #[inline(never)]
     fn finish_feed_into_err(&mut self, error: H2Error, consumed: usize, prev_written: usize, out: &mut (impl ByteSink + ?Sized)) -> FeedError {
@@ -317,17 +326,8 @@ impl H2Connection {
         } else {
             None
         };
-        if let Some(r) = reply {
-            match self.emit_pending_reply(r, out) {
-                Ok(w) => return FeedError { error, consumed, written: prev_written + w },
-                Err(e) => {
-                    if e == H2Error::BufferTooSmall {
-                        self.cold_mut().pending_reply = Some(r);
-                    }
-                }
-            }
-        }
-        FeedError { error, consumed, written: prev_written }
+        let extra = reply.and_then(|r| self.emit_or_queue_reply(r, out).ok()).unwrap_or(0);
+        FeedError { error, consumed, written: prev_written + extra }
     }
 
     /// Transactionally processes a single HTTP/2 frame from `buf` and emits mandatory RFC 9113 replies (`SETTINGS ACK`, `PING ACK`, `RST_STREAM`, `GOAWAY`, ignored `DATA` connection `WINDOW_UPDATE`, and optional automatic BDP probes/updates) atomically into `out`.
@@ -360,15 +360,7 @@ impl H2Connection {
                 };
                 let mut written = prev_w;
                 if let Some(r) = reply {
-                    match self.emit_pending_reply(r, out) {
-                        Ok(w) => written += w,
-                        Err(error) => {
-                            if error == H2Error::BufferTooSmall {
-                                self.cold_mut().pending_reply = Some(r);
-                            }
-                            return Err(FeedError { error, consumed, written });
-                        }
-                    }
+                    written += self.emit_or_queue_reply(r, out).map_err(|error| FeedError { error, consumed, written })?;
                 }
                 if self.config.bdp_max_window_size > self.config.initial_connection_window_size {
                     written += self.auto_bdp_on_event(&event, out);

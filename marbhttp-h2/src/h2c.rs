@@ -142,12 +142,10 @@ pub fn decode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> Result<usize,
     decode_base64url_no_pad_into(input, out)
 }
 #[inline(always)]
-fn decode_b64url_setting8(&[c0, c1, c2, c3, c4, c5, c6, c7]: &[u8; 8]) -> Option<[u8; 6]> {
+fn decode_b64url_setting8(&[c0, c1, c2, c3, c4, c5, c6, c7]: &[u8; 8]) -> Result<[u8; 6], H2Error> {
     let (a0, a1, a2, a3, a4, a5, a6, a7) = (b64_dec(c0), b64_dec(c1), b64_dec(c2), b64_dec(c3), b64_dec(c4), b64_dec(c5), b64_dec(c6), b64_dec(c7));
-    if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) == 0xFF {
-        return None;
-    }
-    Some([(a0 << 2) | (a1 >> 4), (a1 << 4) | (a2 >> 2), (a2 << 6) | a3, (a4 << 2) | (a5 >> 4), (a5 << 4) | (a6 >> 2), (a6 << 6) | a7])
+    ensure!((a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) != 0xFF, H2Error::InvalidH2cUpgrade);
+    Ok([(a0 << 2) | (a1 >> 4), (a1 << 4) | (a2 >> 2), (a2 << 6) | a3, (a4 << 2) | (a5 >> 4), (a5 << 4) | (a6 >> 2), (a6 << 6) | a7])
 }
 #[inline]
 fn for_each_http2_setting(input: &[u8], max_frame_size: u32, max_bytes: usize, mut on_setting: impl FnMut(Setting, [u8; 6]) -> Result<(), H2Error>) -> Result<(), H2Error> {
@@ -155,7 +153,7 @@ fn for_each_http2_setting(input: &[u8], max_frame_size: u32, max_bytes: usize, m
     ensure!(dl <= max_bytes, H2Error::ControlFrameLimitExceeded);
     ensure!(dl <= max_frame_size as usize && dl.is_multiple_of(6), H2Error::FrameSizeError);
     for chunk in input.as_chunks::<8>().0 {
-        let b = decode_b64url_setting8(chunk).ok_or(H2Error::InvalidH2cUpgrade)?;
+        let b = decode_b64url_setting8(chunk)?;
         let s = Setting { id: SettingId::from_u16(u16::from_be_bytes([b[0], b[1]])), value: u32::from_be_bytes([b[2], b[3], b[4], b[5]]) };
         s.validate()?;
         on_setting(s, b)?;
@@ -196,16 +194,16 @@ pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, eff_e
 fn bloom_mask(h: u64) -> u64 {
     (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
 }
-struct ExtraHops<'a> {
+pub(crate) struct CaseInsensitiveNameSet<'a> {
     bloom: u64,
     seed: u64,
     names: Vec<&'a [u8]>,
     slots: Vec<(u32, u32)>,
 }
-impl<'a> ExtraHops<'a> {
+impl<'a> CaseInsensitiveNameSet<'a> {
     #[cold]
     #[inline(never)]
-    fn new(hash_seed: u64) -> Self {
+    pub(crate) fn new(hash_seed: u64) -> Self {
         Self { bloom: 0, seed: if hash_seed != 0 { hash_seed } else { next_intmap_seed() }, names: Vec::new(), slots: Vec::new() }
     }
     #[inline]
@@ -231,7 +229,7 @@ impl<'a> ExtraHops<'a> {
     }
     #[cold]
     #[inline(never)]
-    fn insert(&mut self, token: &'a [u8]) {
+    pub(crate) fn insert(&mut self, token: &'a [u8]) {
         let h = _swar::hash_bytes_wy::<true>(token, self.seed);
         let m = bloom_mask(h);
         if (self.bloom & m) == m && self.contains_hashed(token, h) {
@@ -271,7 +269,7 @@ impl<'a> ExtraHops<'a> {
     }
     #[cold]
     #[inline(never)]
-    fn contains(&self, name: &[u8]) -> bool {
+    pub(crate) fn contains(&self, name: &[u8]) -> bool {
         let h = _swar::hash_bytes_wy::<true>(name, self.seed);
         let m = bloom_mask(h);
         (self.bloom & m) == m && self.contains_hashed(name, h)
@@ -304,14 +302,14 @@ const fn eof_err(truncated: bool) -> H2Error {
 }
 #[cold]
 #[inline(never)]
-fn parse_connection_slow<'a>(value: &'a [u8], has_u: &mut bool, has_s: &mut bool, hash_seed: u64, extra: &mut Option<ExtraHops<'a>>) {
+fn parse_connection_slow<'a>(value: &'a [u8], has_u: &mut bool, has_s: &mut bool, hash_seed: u64, extra: &mut Option<CaseInsensitiveNameSet<'a>>) {
     for t in value.split(|&b| b == b',').map(trim_ows).filter(|t| !t.is_empty()) {
         if t.eq_ignore_ascii_case(b"upgrade") {
             *has_u = true;
         } else if t.eq_ignore_ascii_case(b"http2-settings") {
             *has_s = true;
         } else if !matches!(classify_h2c_hdr(t), H2cHdr::Te | H2cHdr::Upgrade | H2cHdr::Conn | H2cHdr::Settings | H2cHdr::Drop | H2cHdr::TransferEncoding) {
-            extra.get_or_insert_with(|| ExtraHops::new(hash_seed)).insert(t);
+            extra.get_or_insert_with(|| CaseInsensitiveNameSet::new(hash_seed)).insert(t);
         }
     }
 }
@@ -541,7 +539,7 @@ struct H2cSpillCtx<'a> {
     path_pre: &'a [u8],
     path_tail: &'a [u8],
     content_length: Option<u64>,
-    extra_hops: Option<&'a ExtraHops<'a>>,
+    extra_hops: Option<&'a CaseInsensitiveNameSet<'a>>,
     prio: Option<StreamPriority>,
     max_headers: usize,
     max_header_list_size: usize,
@@ -650,7 +648,7 @@ fn finish_h2c_framing_slow<'a>(
 }
 #[cold]
 #[inline(never)]
-fn compact_extra_hops_inline(parts: &mut marbhttp_header_secure::binary_http::FieldBlockInlineParts<'_>, hi: usize, extra_hops: &ExtraHops<'_>, prio: &mut Option<StreamPriority>) -> (usize, usize) {
+fn compact_extra_hops_inline(parts: &mut marbhttp_header_secure::binary_http::FieldBlockInlineParts<'_>, hi: usize, extra_hops: &CaseInsensitiveNameSet<'_>, prio: &mut Option<StreamPriority>) -> (usize, usize) {
     let (mut kept_bytes, mut w) = (0usize, 4usize);
     for r in 4..hi {
         let h = parts.headers[r];
@@ -672,7 +670,8 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
     let cfg = &config.header_security;
     let headers_start = pre.line_end + 2;
     let (mut framing, mut host_pair, mut count, mut kept_bytes, mut pos) = (None::<alloc::boxed::Box<FramingState>>, None::<(Span, Span)>, 0usize, 0usize, headers_start);
-    let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings, mut priority_val, mut extra_hops) = (false, false, false, None::<&'a [u8]>, None::<&'a [u8]>, None::<ExtraHops<'a>>);
+    let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings, mut priority_val, mut extra_hops) =
+        (false, false, false, None::<&'a [u8]>, None::<&'a [u8]>, None::<CaseInsensitiveNameSet<'a>>);
     let (mut bp, mut hi, mut inline_opt) = (0usize, 4usize, scratch.fresh_inline_parts());
     loop {
         if pos >= pre.buf.len() {
