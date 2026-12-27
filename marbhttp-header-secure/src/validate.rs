@@ -355,10 +355,10 @@ impl FramingState {
             self.host_span = hs;
         }
     }
-    #[inline(always)]
+    #[inline(never)]
     fn scan_fused_other<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl, allow_te_list): (u8, u16, u64, bool), (mut cl_val, mut rem, mut fl): (u64, u64, u8)) -> Option<(u64, u64, u8)> {
         let (no, nl_u) = (hdr.name.off as usize, hdr.name.len as usize);
-        let ns = &pre[no..no + nl_u];
+        let ns = pre.get(no..no + nl_u)?;
         if nl_u == 14 && (ns[0] | 0x20) == b'c' {
             if _swar::is_content_length_14(ns) {
                 if (fl & 4) != 0 || (IS_RESP && (code < 200 || code == 204)) {
@@ -388,6 +388,59 @@ impl FramingState {
         }
         Some((cl_val, rem, fl))
     }
+    #[inline(always)]
+    fn scan_fused_sec_hdr<const IS_RESP: bool>(
+        pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl, allow_te): (u8, u16, u64, bool), (mut host_p, mut cl_val, mut rem, mut fl): (u64, u64, u64, u8),
+    ) -> Option<(u64, u64, u64, u8)> {
+        let (no, nl) = (hdr.name.off as usize, hdr.name.len as usize);
+        let ns = pre.get(no..no + nl)?;
+        let hash_bits = if IS_RESP { SEC_HASH_MASK_RESP } else { SEC_HASH_MASK_REQ };
+        if nl == 17 {
+            if (ns[0] | 0x20) == b't' {
+                (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, (ver, code, max_cl, allow_te), (cl_val, rem, fl))?;
+            }
+        } else if ((hash_bits >> ((nl as u32) ^ ((ns[0] & 31) as u32))) & 1) != 0 {
+            if !IS_RESP && nl == 4 {
+                if is_host_name_4(pre, no) {
+                    if (fl & 16) != 0 {
+                        return None;
+                    }
+                    (fl, host_p) = (fl | 16, (hdr.value.off as u64) | ((hdr.value.len as u64) << 32));
+                }
+            } else if nl == 10 {
+                if is_connection_name_10(pre, no) {
+                    let cb = (match_conn_fast(hdr.value.get(pre)?) >> 13) as u8;
+                    if (cb & 3) != 0 {
+                        fl |= cb;
+                    } else {
+                        rem |= 1u64 << idx;
+                    }
+                }
+            } else {
+                (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, (ver, code, max_cl, allow_te), (cl_val, rem, fl))?;
+            }
+        }
+        Some((host_p, cl_val, rem, fl))
+    }
+    #[doc = "Fast masked header framing scan using a precomputed `sec_mask` from the SIMD fused pass (works identically in `std` and `no_std`)."]
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn _scan_fused_masked<const IS_RESP: bool>(pre: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
+        if init.len() > 64 {
+            return None;
+        }
+        let (mut host_p, mut cl_val, mut rem, mut fl) = (0u64, 0u64, 0u64, 0u8);
+        let cfg = (ver, code, g.max_content_length, g.allow_te_list);
+        while sec_mask != 0 {
+            let idx = sec_mask.trailing_zeros() as usize;
+            sec_mask &= sec_mask - 1;
+            if idx >= init.len() {
+                return None;
+            }
+            (host_p, cl_val, rem, fl) = Self::scan_fused_sec_hdr::<IS_RESP>(pre, init[idx], idx, cfg, (host_p, cl_val, rem, fl))?;
+        }
+        ((fl & 12) != 12).then_some((host_p, cl_val, rem, fl))
+    }
     #[doc = "Fast fused header framing scan for SIMD-validated underscore-free headers (works identically in `std` and `no_std`)."]
     #[doc(hidden)]
     #[inline]
@@ -395,51 +448,21 @@ impl FramingState {
         if init.len() > 64 {
             return None;
         }
-        let max_n = g.max_name;
-        let max_v = g.max_value;
-        let check_val = pre.len() > max_v;
-        let check_short_name = max_n < 17;
-        let (plen, len_bits, hash_bits) = (pre.len(), if IS_RESP { SEC_LEN_MASK_RESP } else { SEC_LEN_MASK_REQ }, if IS_RESP { SEC_HASH_MASK_RESP } else { SEC_HASH_MASK_REQ });
+        let (max_n, max_v) = (g.max_name, g.max_value);
+        if max_n < 17 {
+            return None;
+        }
+        if pre.len() > max_v && init.iter().any(|h| (h.value.len as usize) > max_v) {
+            return None;
+        }
+        let len_bits = if IS_RESP { SEC_LEN_MASK_RESP } else { SEC_LEN_MASK_REQ };
         let (mut host_p, mut cl_val, mut rem, mut fl) = (0u64, 0u64, 0u64, 0u8);
-        for (idx, hdr) in init.iter().enumerate() {
+        let cfg = (ver, code, g.max_content_length, g.allow_te_list);
+        for (idx, &hdr) in init.iter().enumerate() {
             let nl = hdr.name.len as usize;
-            if check_val && (hdr.value.len as usize) > max_v {
-                return None;
-            }
             if nl <= 17 {
-                if check_short_name && nl > max_n {
-                    return None;
-                }
                 if ((len_bits >> nl) & 1) != 0 {
-                    let no = hdr.name.off as usize;
-                    if (no as u64 + nl as u64) > plen as u64 {
-                        return None;
-                    }
-                    if nl == 17 {
-                        if (pre[no] | 0x20) == b't' {
-                            (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, *hdr, idx, (ver, code, g.max_content_length, g.allow_te_list), (cl_val, rem, fl))?;
-                        }
-                    } else if ((hash_bits >> ((nl as u32) ^ ((pre[no] & 31) as u32))) & 1) != 0 {
-                        if !IS_RESP && nl == 4 {
-                            if is_host_name_4(pre, no) {
-                                if (fl & 16) != 0 {
-                                    return None;
-                                }
-                                (fl, host_p) = (fl | 16, (hdr.value.off as u64) | ((hdr.value.len as u64) << 32));
-                            }
-                        } else if nl == 10 {
-                            if is_connection_name_10(pre, no) {
-                                let cb = (match_conn_fast(hdr.value.get(pre)?) >> 13) as u8;
-                                if (cb & 3) != 0 {
-                                    fl |= cb;
-                                } else {
-                                    rem |= 1u64 << idx;
-                                }
-                            }
-                        } else {
-                            (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, *hdr, idx, (ver, code, g.max_content_length, g.allow_te_list), (cl_val, rem, fl))?;
-                        }
-                    }
+                    (host_p, cl_val, rem, fl) = Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, cfg, (host_p, cl_val, rem, fl))?;
                 }
             } else if nl > max_n {
                 return None;

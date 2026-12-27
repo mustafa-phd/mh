@@ -517,7 +517,7 @@ fn skip_one_param_trusted(b: &[u8], mut i: usize) -> usize {
         i
     }
 }
-#[inline(always)]
+#[inline]
 fn scan_media_range<const VALIDATE: bool>(b: &[u8], mut i: usize) -> Result<(MediaRange<'_>, usize), MediaError> {
     let (len, ts) = (b.len(), i);
     let slash = if VALIDATE {
@@ -917,7 +917,7 @@ fn negotiate_core<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(
     pick_best(offered, os, ss, &mut best, &mut bsc);
     best
 }
-#[inline(always)]
+#[inline]
 fn score_media_inner<const HAS_PARAMS: bool>(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], buckets: &CandBuckets, scores: &mut [(u32, u16)], rsp: u32, rq: u16, new_q: u16) {
     macro_rules! run {
         ($pred:expr) => {
@@ -978,7 +978,7 @@ fn score_media_range(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], buckets: &Can
         score_media_inner::<true>(mr, cands, buckets, scores, rsp, rq, new_q);
     }
 }
-#[inline(always)]
+#[inline]
 fn score_lang_range(lr: &LanguageRange<'_>, cands: &[&[u8]], buckets: &CandBuckets, scores: &mut [(u32, u16)]) {
     let (rq, new_q) = (lr.q, if lr.q == 0 { u16::MAX } else { lr.q });
     if lr.tag == b"*" {
@@ -1361,6 +1361,21 @@ pub fn parse_content_encoding(input: &[u8]) -> Result<ContentEncoding<'_>, Media
     let (raw, count, _) = validate_token_list(input, MediaError::InvalidContentEncoding)?;
     ensure!(count > 0, MediaError::InvalidContentEncoding);
     Ok(ContentEncoding { raw })
+}
+#[doc = "Encodes a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `out` without allocation."]
+#[inline]
+pub fn encode_content_encoding<S: crate::ByteSink + ?Sized>(codings: &[ContentCoding], out: &mut S) -> Result<usize, crate::SinkOverflow> {
+    let mut written = 0usize;
+    for (idx, c) in codings.iter().enumerate() {
+        if idx > 0 {
+            out.try_extend_from_slice(b", ")?;
+            written += 2;
+        }
+        let b = c.as_str().as_bytes();
+        out.try_extend_from_slice(b)?;
+        written += b.len();
+    }
+    Ok(written)
 }
 #[doc = "Formats a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `dst` without allocation."]
 #[inline]

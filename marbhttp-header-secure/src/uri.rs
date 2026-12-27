@@ -2056,32 +2056,57 @@ fn write_opt_port<S: ByteSink + ?Sized>(port: Option<u16>, out: &mut S) -> Resul
     }
     Ok(())
 }
-#[inline(always)]
+#[cold]
+#[inline(never)]
+fn classify_build_err(s: &[u8], err: UriBuildError) -> UriBuildError {
+    if has_ctl_or_frag(s) {
+        UriBuildError::InvalidControlByte
+    } else {
+        err
+    }
+}
+#[inline]
+fn path_no_query_valid(path: &[u8]) -> bool {
+    let len = path.len();
+    if len == 0 {
+        return true;
+    }
+    if len >= 16 {
+        return pchar_long_scan(path, false) == Some(None);
+    }
+    pchar_fast_no_query(path, 0, len) || pchar_scalar_scan::<true>(path, false, None, 0) == Some(None)
+}
+#[inline]
 fn write_host_validated<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -> Result<(), UriBuildError> {
     bail_if!(host.is_empty(), UriBuildError::InvalidHost);
-    bail_if!(has_ctl_or_frag(host), UriBuildError::InvalidControlByte);
     if is_bare_ipv6(host) {
         out.try_push(b'[')?;
         out.try_extend_from_slice(host)?;
         out.try_push(b']')?;
         return Ok(());
     }
-    let (hl, port, _) = parse_host_parts(host).ok_or(UriBuildError::InvalidHost)?;
-    ensure!(hl == host.len() && port.is_none(), UriBuildError::InvalidHost);
+    let Some((hl, port, _)) = parse_host_parts(host) else {
+        return Err(classify_build_err(host, UriBuildError::InvalidHost));
+    };
+    if hl != host.len() || port.is_some() {
+        return Err(classify_build_err(host, UriBuildError::InvalidHost));
+    }
     out.try_extend_from_slice(host)?;
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn validate_build_path(path: &[u8]) -> Result<(), UriBuildError> {
-    bail_if!(has_ctl_or_frag(path), UriBuildError::InvalidControlByte);
-    ensure!(!path.contains(&b'?') && pchar_valid(path, false), UriBuildError::InvalidPath);
+    if !path_no_query_valid(path) {
+        return Err(classify_build_err(path, UriBuildError::InvalidPath));
+    }
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn write_opt_build_query<S: ByteSink + ?Sized>(query: Option<&[u8]>, out: &mut S) -> Result<(), UriBuildError> {
     if let Some(q) = query {
-        bail_if!(has_ctl_or_frag(q), UriBuildError::InvalidControlByte);
-        ensure!(pchar_valid(q, false), UriBuildError::InvalidQuery);
+        if !pchar_valid(q, false) {
+            return Err(classify_build_err(q, UriBuildError::InvalidQuery));
+        }
         out.try_push(b'?')?;
         out.try_extend_from_slice(q)?;
     }
@@ -2176,8 +2201,9 @@ impl<'a> UriBuilder<'a> {
     #[inline]
     fn write_authority_parts<S: ByteSink + ?Sized>(&self, require_port: bool, out: &mut S) -> Result<(), UriBuildError> {
         let port = if let Some(auth) = self.authority_raw {
-            bail_if!(has_ctl_or_frag(auth), UriBuildError::InvalidControlByte);
-            let (hl, parsed_port, _) = parse_host_parts(auth).ok_or(UriBuildError::InvalidAuthority)?;
+            let Some((hl, parsed_port, _)) = parse_host_parts(auth) else {
+                return Err(classify_build_err(auth, UriBuildError::InvalidAuthority));
+            };
             let p = self.port.or(parsed_port);
             if require_port {
                 ensure!(p.is_some(), UriBuildError::InvalidPort);
@@ -2206,8 +2232,9 @@ impl<'a> UriBuilder<'a> {
                 return Ok(());
             }
             if let Some(scheme) = self.scheme {
-                bail_if!(has_ctl_or_frag(scheme), UriBuildError::InvalidControlByte);
-                ensure!(scheme_valid(scheme), UriBuildError::InvalidScheme);
+                if !scheme_valid(scheme) {
+                    return Err(classify_build_err(scheme, UriBuildError::InvalidScheme));
+                }
                 s.try_extend_from_slice(scheme)?;
                 s.try_extend_from_slice(b"://")?;
                 self.write_authority_parts(false, s)?;

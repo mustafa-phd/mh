@@ -109,13 +109,27 @@ its spans to it.)
   `SetCookie`, `SetCookie::parse`, `SetCookie::parse_strict`, `SameSite`,
   `parse_set_cookie`, `CookieError`).
 - **`uri`**: Zero-copy, allocation-free RFC 9112 §3.2 request-target and
-  RFC 3986 authority parser, query iterator, path normalizer, and
+  RFC 3986 authority parser, `UriBuilder`, query iterator, path normalizer, and
   percent-decoder (`parse_target`, `parse_target_bytes`,
   `parse_target_with_browser`, `parse_authority`, `parse_authority_bytes`,
   `parse_path_and_query`, `normalize_path`, `normalize_path_slice`,
   `normalize_path_cow`, `percent_decode`, `percent_decode_slice`,
-  `percent_decode_cow`, `ParsedTarget`, `TargetForm`, `Authority`,
-  `HostKind`, `PathAndQuery`, `QueryIter`, `Decoded`, `UriNormalizeError`).
+  `percent_decode_cow`, `UriBuilder`, `UriBuildError`, `ParsedTarget`,
+  `TargetForm`, `Authority`, `HostKind`, `PathAndQuery`, `QueryIter`,
+  `Decoded`, `UriNormalizeError`).
+- **`websocket`**: Zero-copy, allocation-free RFC 6455 WebSocket upgrade header
+  parsers and `ByteSink` encoders (`Upgrade`, `UpgradeProtocol`, `UpgradeIter`,
+  `SecWebSocketKey`, `SecWebSocketAccept`, `SecWebSocketVersion`,
+  `SecWebSocketProtocol`, `SecWebSocketExtensions`, `WebSocketError`).
+- **`browser_sec`**: Zero-copy, allocation-free browser security header codecs
+  and W3C Fetch Metadata CSRF evaluator (`SecFetchSite`, `SecFetchMode`,
+  `SecFetchDest`, `SecFetchUser`, `CrossOriginOpenerPolicy`,
+  `CrossOriginEmbedderPolicy`, `CrossOriginResourcePolicy`,
+  `XContentTypeOptions`, `XFrameOptions`, `ReferrerPolicy`,
+  `evaluate_fetch_metadata`, `FetchMetadataDecision`, `BrowserSecError`).
+- **`Extensions` (`alloc`/`std`, re-exported at crate root)**: lightweight
+  type-erased per-request/response extension map (`Extensions::new`, `insert`,
+  `get`, `get_mut`, `remove`, `clear`).
 - **`hsts` (re-exported at crate root)**: Zero-allocation RFC 6797
   `Strict-Transport-Security` parser and encoder (`parse_hsts`,
   `StrictTransportSecurity`, `HstsError`).

@@ -16,7 +16,7 @@ use core::fmt;
 
 use crate::{
     auth::{b64_pad_len, b64_trailing_bits_ok, ct_b64_enc, ct_b64_val},
-    bail_if, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, scan_tchar_end,
+    doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
     skip_ows, trim_ows, value_control_free, ByteSink, SinkOverflow,
 };
@@ -47,9 +47,17 @@ fn skip_ows_comma(s: &[u8], mut i: usize) -> usize {
     }
     i
 }
+#[cold]
+#[inline(never)]
+fn classify_ws_err(s: &[u8], err: WebSocketError) -> WebSocketError {
+    if !value_control_free(s) {
+        WebSocketError::InvalidControlByte
+    } else {
+        err
+    }
+}
 #[inline(always)]
 fn trim_ws_input(input: &[u8]) -> Result<&[u8], WebSocketError> {
-    ensure!(value_control_free(input), WebSocketError::InvalidControlByte);
     let s = trim_ows(input);
     ensure!(!s.is_empty(), WebSocketError::Empty);
     Ok(s)
@@ -63,10 +71,16 @@ fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u
         if i >= s.len() {
             break;
         }
-        i = skip_ows(s, item_end(s, i)?);
+        let end = match item_end(s, i) {
+            Ok(e) => e,
+            Err(e) => return Err(classify_ws_err(s, e)),
+        };
+        i = skip_ows(s, end);
         count += 1;
         if i < s.len() {
-            ensure!(s[i] == b',', err);
+            if s[i] != b',' {
+                return Err(classify_ws_err(s, err));
+            }
             i += 1;
         }
     }
@@ -82,16 +96,20 @@ fn encode_b64_groups(src: &[u8], dst: &mut [u8], groups: usize) {
         g += 1;
     }
 }
-#[inline(always)]
+#[inline]
 fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid_err: WebSocketError) -> Result<[u8; N], WebSocketError> {
     let s = trim_ws_input(input)?;
-    ensure!(s.len() == N && b64_pad_len(s) == Some(expected_pad) && b64_trailing_bits_ok(s, expected_pad), invalid_err);
+    if s.len() != N || b64_pad_len(s) != Some(expected_pad) || !b64_trailing_bits_ok(s, expected_pad) {
+        return Err(classify_ws_err(s, invalid_err));
+    }
     let (mut bad, data_len, mut i) = (0u8, N - expected_pad, 0usize);
     while i < data_len {
         bad |= ct_b64_val(s[i]).1;
         i += 1;
     }
-    bail_if!(bad != 0, invalid_err);
+    if bad != 0 {
+        return Err(classify_ws_err(s, invalid_err));
+    }
     let mut out = [0u8; N];
     out.copy_from_slice(s);
     Ok(out)
@@ -287,7 +305,7 @@ impl SecWebSocketKey {
         Self(out)
     }
 }
-#[inline(always)]
+#[inline]
 fn sha1_compress(state: &mut [u32; 5], block: &[u8; 64]) {
     let (mut w, mut i) = ([0u32; 80], 0usize);
     while i < 16 {
@@ -365,7 +383,10 @@ impl SecWebSocketVersion {
     #[doc = "Parses and validates a `Sec-WebSocket-Version` header value (accepts only `13`)."]
     #[inline]
     pub fn parse(input: &[u8]) -> Result<Self, WebSocketError> {
-        ensure!(trim_ws_input(input)? == b"13", WebSocketError::InvalidVersion);
+        let s = trim_ws_input(input)?;
+        if s != b"13" {
+            return Err(classify_ws_err(s, WebSocketError::InvalidVersion));
+        }
         Ok(Self::V13)
     }
     #[doc = "Returns the numeric version (`13`)."]
@@ -429,9 +450,10 @@ impl<'a> SecWebSocketProtocol<'a> {
     #[doc = "Validates a single subprotocol token (e.g. for server `101 Switching Protocols` responses)."]
     #[inline]
     pub fn single(token: &'a [u8]) -> Result<Self, WebSocketError> {
-        ensure!(value_control_free(token), WebSocketError::InvalidControlByte);
         ensure!(!token.is_empty(), WebSocketError::Empty);
-        ensure!(is_tchar(token), WebSocketError::InvalidSubprotocol);
+        if !is_tchar(token) {
+            return Err(classify_ws_err(token, WebSocketError::InvalidSubprotocol));
+        }
         Ok(Self { raw: token })
     }
     #[doc = "Returns the validated raw wire slice."]
