@@ -34,21 +34,24 @@ impl DiffReport for SecDiffReport {
 
 fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid: &[&[u8]], trunc_stride: usize, r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
     let (mut tm, mut cm, mut trunc_n) = (0, 0, 0);
-    let chk_f = |buf: &[u8], sreq: &M::SpanMsg, sec: &(M::SpanMsg, M::SecRes), ctx: &str, fail: &mut usize| {
-        if let Err(e) = M::verify_framing_parity_parsed(buf, sreq, sec) {
-            record_capped(fail, 5, || format!("{}-FRAMING-{ctx} {e}", M::TAG));
-        }
-    };
-    let chk_sec = |buf: &[u8], info: Option<(usize, usize, usize, u16)>, sp_ok: bool, ctx: &str, fail: &mut usize| {
-        if let Some((c, hc, oc, _)) = info {
-            if c > buf.len() || hc > 64 || oc > 64 {
-                record_capped(fail, 5, || format!("SECURE-{}-OOB {ctx} len={} c={c} hc={hc} oc={oc}", M::TAG, buf.len()));
+    let check_common =
+        |buf: &[u8], sp: &Result<(bench::diff_oracle::MsgSnapshot, M::SpanMsg), marbhttp_header::span::Error>, sec: &(M::SpanMsg, M::SecRes), ctx: &str, r: &mut SecDiffReport| -> Option<(usize, usize, usize, u16)> {
+            let si = M::secure_info(&sec.0, &sec.1);
+            if let Some((c, hc, oc, _)) = si {
+                if c > buf.len() || hc > 64 || oc > 64 {
+                    record_capped(&mut r.fails[6], 5, || format!("SECURE-{}-OOB {ctx} len={} c={c} hc={hc} oc={oc}", M::TAG, buf.len()));
+                }
+                if sp.is_err() {
+                    record_capped(&mut r.fails[6], 5, || format!("SECURE-{}-MONOTONIC {ctx} secure accepted but normal rejected", M::TAG));
+                }
             }
-            if !sp_ok {
-                record_capped(fail, 5, || format!("SECURE-{}-MONOTONIC {ctx} secure accepted but normal rejected", M::TAG));
+            if let Ok((_, msg)) = sp
+                && let Err(e) = M::verify_framing_parity_parsed(buf, msg, sec)
+            {
+                record_capped(&mut r.fails[13], 5, || format!("{}-FRAMING-{ctx} {e}", M::TAG));
             }
-        }
-    };
+            si
+        };
     for len in (0..sample.len()).step_by(trunc_stride).chain(std::iter::once(sample.len())) {
         trunc_n += 1;
         let buf = &sample[..len];
@@ -56,24 +59,17 @@ fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid:
         check_strict_and_ntex::<M>(buf, &format!("TRUNC trunc={len}"), 5, &mut tm, &mut r.fails[2]);
         assert!(sp.as_ref().is_ok_and(|(s, _)| s.consumed <= len && s.headers.len() <= 64) || sp.is_err());
         assert!(M::lazy_consumed(buf).is_none_or(|n| n <= len));
-        chk_sec(buf, M::secure_info(&sec.0, &sec.1), sp.is_ok(), &format!("trunc={len}"), &mut r.fails[6]);
-        if let Ok((_, msg)) = &sp {
-            chk_f(buf, msg, &sec, &format!("TRUNC {len}"), &mut r.fails[13]);
-        }
+        check_common(buf, &sp, &sec, &format!("trunc={len}"), r);
     }
     for (i, &(buf, exp)) in hand.iter().enumerate() {
         check_strict_and_ntex::<M>(buf, &format!("CASE {i}"), usize::MAX, &mut cm, &mut r.fails[2]);
         let (sp, sec) = (M::parse_span_raw(buf), M::parse_secure_raw(buf));
-        let si = M::secure_info(&sec.0, &sec.1);
-        chk_sec(buf, si, sp.is_ok(), &format!("CASE {i}"), &mut r.fails[6]);
+        let si = check_common(buf, &sp, &sec, &format!("CASE {i}"), r);
         if si.is_some() != exp {
             record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VERDICT CASE {i} expected_accept={exp} got={si:?}", M::TAG));
         }
         if let Err(e) = M::verify_resume(buf, i, &sp, &sec) {
             record_capped(&mut r.fails[8], usize::MAX, || format!("{}-CASE-RESUME-DIFF {i} {e}", M::TAG));
-        }
-        if let Ok((_, msg)) = &sp {
-            chk_f(buf, msg, &sec, &format!("CASE {i}"), &mut r.fails[13]);
         }
     }
     for (i, &buf) in valid.iter().enumerate() {
@@ -86,16 +82,11 @@ fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid:
             }
             (a, b) => record_capped(&mut r.fails[5], usize::MAX, || format!("FAST-VS-STRICT-{}-DIFF {i} fast={:?} strict={b:?}", M::TAG, a.as_ref().map(|(s, _)| s))),
         }
-        let si = M::secure_info(&sec.0, &sec.1);
-        chk_sec(buf, si, sp.is_ok(), &format!("VALID {i}"), &mut r.fails[6]);
-        if si.is_none() {
+        if check_common(buf, &sp, &sec, &format!("VALID {i}"), r).is_none() {
             record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VALID-REJECT {i}", M::TAG));
         }
         if let Err(e) = M::verify_resume(buf, i, &sp, &sec) {
             record_capped(&mut r.fails[8], usize::MAX, || format!("FAST-{}-RESUME-DIFF {i} {e}", M::TAG));
-        }
-        if let Ok((_, msg)) = &sp {
-            chk_f(buf, msg, &sec, &format!("VALID {i}"), &mut r.fails[13]);
         }
     }
     (trunc_n, tm, hand.len(), cm)

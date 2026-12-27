@@ -63,213 +63,204 @@ fn score_req(r: Option<ParsedRequest<'_>>) -> usize {
 fn parse_u64_opt(d: Option<&[u8]>) -> Option<u64> {
     d.and_then(|b| std::str::from_utf8(b).ok()?.parse::<u64>().ok())
 }
-fn parse_nom(input: &[u8]) -> Option<ParsedRequest<'_>> {
+mod nom_impl {
+    use super::{is_ipv6, is_not_crlf, is_ows, is_path, is_query, is_reg_host, is_scheme, is_target, is_tchar, is_userinfo, parse_u64_opt, score_req, ParsedRequest};
     use nom::{
         branch::alt,
         bytes::complete::{tag, take_while, take_while1},
-        combinator::value,
-        error::ErrorKind,
+        combinator::{opt, value},
+        error::{Error, ErrorKind},
         multi::fold_many0,
         IResult, Parser as _,
     };
+    use std::hint::black_box;
+
     type E<'a> = (&'a [u8], ErrorKind);
-    fn hdr(i: &[u8]) -> IResult<&[u8], (&[u8], &[u8]), E<'_>> {
-        let (i, (n, _, _, v, _)) = (take_while1(is_tchar), tag(&b":"[..]), take_while(is_ows), take_while(is_not_crlf), tag(&b"\r\n"[..])).parse(i)?;
-        Ok((i, (n, v)))
-    }
-    (|| -> IResult<&[u8], ParsedRequest<'_>, E<'_>> {
-        let (i, (method, _, target, _, version, _)) =
-            (take_while1(is_tchar), tag(&b" "[..]), take_while1(is_target), tag(&b" HTTP/1."[..]), alt((value(0u8, tag(&b"0"[..])), value(1u8, tag(&b"1"[..])))), tag(&b"\r\n"[..])).parse(input)?;
-        let (i, header_count) = fold_many0(
-            hdr,
-            || 0usize,
-            |acc, p| {
-                let _ = black_box(p);
-                acc + 1
-            },
-        )
-        .parse(i)?;
-        let (rest, _) = tag(&b"\r\n"[..]).parse(i)?;
-        Ok((rest, ParsedRequest { method, target, version, header_count, consumed: input.len() - rest.len() }))
-    })()
-    .ok()
-    .map(|(_, p)| p)
-}
-#[inline]
-pub fn bench_nom(input: &[u8]) -> usize {
-    score_req(parse_nom(input))
-}
-#[inline]
-pub fn parse_nom_uri(input: &[u8]) -> usize {
-    use nom::{
-        bytes::complete::{tag, take_while, take_while1},
-        combinator::opt,
-        error::{Error, ErrorKind},
-        IResult, Parser as _,
-    };
-    type Auth<'a> = (&'a [u8], Option<&'a [u8]>);
-    fn auth(i: &[u8]) -> IResult<&[u8], Auth<'_>> {
-        let (i, _) = opt((take_while1(is_userinfo), tag(&b"@"[..]))).parse(i)?;
-        let (i, h) = if i.first() == Some(&b'[') {
-            let (i, (_, h, _)) = (tag(&b"["[..]), take_while1(is_ipv6), tag(&b"]"[..])).parse(i)?;
-            (i, h)
-        } else {
-            take_while1(is_reg_host).parse(i)?
-        };
-        let (i, p) = opt((tag(&b":"[..]), take_while1(|b: u8| b.is_ascii_digit()))).parse(i)?;
-        Ok((i, (h, p.map(|(_, p)| p))))
-    }
-    let eof = |i| if i == b"" { Ok((i, input.len())) } else { Err(nom::Err::Error(Error::new(i, ErrorKind::Eof))) };
-    (|| -> IResult<&[u8], usize> {
-        if input == b"*" {
-            return Ok((&[][..], 1));
+
+    pub(super) fn parse_nom(input: &[u8]) -> Option<ParsedRequest<'_>> {
+        fn hdr(i: &[u8]) -> IResult<&[u8], (&[u8], &[u8]), E<'_>> {
+            let (i, (n, _, _, v, _)) = (take_while1(is_tchar), tag(&b":"[..]), take_while(is_ows), take_while(is_not_crlf), tag(&b"\r\n"[..])).parse(i)?;
+            Ok((i, (n, v)))
         }
-        if input.first() == Some(&b'/') {
-            let (i, pq) = (take_while1(is_path), opt((tag(&b"?"[..]), take_while(is_query)))).parse(input)?;
-            let _ = black_box(pq);
-            return eof(i);
-        }
-        if let Ok((i, (sc, _))) = (take_while1::<_, _, Error<&[u8]>>(is_scheme), tag::<_, _, Error<&[u8]>>(&b"://"[..])).parse(input) {
-            let (i, apq) = (auth, take_while(is_path), opt((tag(&b"?"[..]), take_while(is_query)))).parse(i)?;
-            let _ = black_box((sc, apq));
-            return eof(i);
-        }
-        let (i, a) = auth(input)?;
-        let _ = black_box(a);
-        eof(i)
-    })()
-    .map_or(0, |(_, n)| n)
-}
-#[inline]
-pub fn parse_nom_range(input: &[u8]) -> usize {
-    use nom::{
-        bytes::complete::{tag, take_while, take_while1},
-        combinator::opt,
-        error::{Error, ErrorKind},
-        IResult, Parser as _,
-    };
-    (|| -> IResult<&[u8], usize> {
-        let (mut i, mut count) = (tag(&b"bytes="[..]).parse(input)?.0, 0usize);
-        loop {
-            let (n, (s, _, e)) = (opt(take_while1(|b: u8| b.is_ascii_digit())), tag(&b"-"[..]), opt(take_while1(|b: u8| b.is_ascii_digit()))).parse(i)?;
-            if s.is_none() && e.is_none() {
-                return Err(nom::Err::Error(Error::new(n, ErrorKind::Digit)));
-            }
-            let _ = black_box((parse_u64_opt(s), parse_u64_opt(e)));
-            count += 1;
-            let (n, _) = take_while(is_ows).parse(n)?;
-            if let Ok((a, _)) = tag::<_, _, Error<&[u8]>>(&b","[..]).parse(n) {
-                i = take_while(is_ows).parse(a)?.0;
-            } else if !n.is_empty() {
-                return Err(nom::Err::Error(Error::new(n, ErrorKind::Eof)));
-            } else {
-                break;
-            }
-        }
-        Ok((i, count))
-    })()
-    .map_or(0, |(_, n)| n)
-}
-fn parse_winnow(input: &[u8]) -> Option<ParsedRequest<'_>> {
-    use winnow::{
-        combinator::{alt, repeat},
-        error::EmptyError,
-        token::{literal, take_while},
-        ModalResult, Parser as _,
-    };
-    fn hdr<'a>(i: &mut &'a [u8]) -> ModalResult<(&'a [u8], &'a [u8]), EmptyError> {
-        let (n, _, _, v, _) = (take_while(1.., is_tchar), literal(b":"), take_while(0.., is_ows), take_while(0.., is_not_crlf), literal(b"\r\n")).parse_next(i)?;
-        Ok((n, v))
-    }
-    let mut s = input;
-    (|| -> ModalResult<ParsedRequest<'_>, EmptyError> {
-        let (method, _, target, _, version, _) =
-            (take_while(1.., is_tchar), literal(b" "), take_while(1.., is_target), literal(b" HTTP/1."), alt((literal(b"0").value(0u8), literal(b"1").value(1u8))), literal(b"\r\n")).parse_next(&mut s)?;
-        let header_count: usize = repeat(0.., hdr)
-            .fold(
+        (|| -> IResult<&[u8], ParsedRequest<'_>, E<'_>> {
+            let (i, (method, _, target, _, version, _)) =
+                (take_while1(is_tchar), tag(&b" "[..]), take_while1(is_target), tag(&b" HTTP/1."[..]), alt((value(0u8, tag(&b"0"[..])), value(1u8, tag(&b"1"[..])))), tag(&b"\r\n"[..])).parse(input)?;
+            let (i, header_count) = fold_many0(
+                hdr,
                 || 0usize,
                 |acc, p| {
                     let _ = black_box(p);
                     acc + 1
                 },
             )
-            .parse_next(&mut s)?;
-        let _ = literal(b"\r\n").parse_next(&mut s)?;
-        Ok(ParsedRequest { method, target, version, header_count, consumed: input.len() - s.len() })
-    })()
-    .ok()
-}
-#[inline]
-pub fn bench_winnow(input: &[u8]) -> usize {
-    score_req(parse_winnow(input))
-}
-#[inline]
-pub fn parse_winnow_uri(mut input: &[u8]) -> usize {
-    use winnow::{
-        combinator::opt,
-        error::EmptyError,
-        token::{literal, take_while},
-        Parser as _,
-    };
-    fn auth<'a>(i: &mut &'a [u8]) -> Result<(&'a [u8], Option<&'a [u8]>), EmptyError> {
-        let _ = opt((take_while(1.., is_userinfo), literal(b"@".as_slice()))).parse_next(i)?;
-        let h = if i.first() == Some(&b'[') { (literal(b"[".as_slice()), take_while(1.., is_ipv6), literal(b"]".as_slice())).parse_next(i)?.1 } else { take_while(1.., is_reg_host).parse_next(i)? };
-        let p = opt((literal(b":".as_slice()), take_while(1.., |b: u8| b.is_ascii_digit()))).parse_next(i)?;
-        Ok((h, p.map(|(_, p)| p)))
+            .parse(i)?;
+            let (rest, _) = tag(&b"\r\n"[..]).parse(i)?;
+            Ok((rest, ParsedRequest { method, target, version, header_count, consumed: input.len() - rest.len() }))
+        })()
+        .ok()
+        .map(|(_, p)| p)
     }
-    let (full, eof) = (input.len(), |i: &[u8], full| if i.is_empty() { Ok(full) } else { Err(EmptyError) });
-    (|| -> Result<usize, EmptyError> {
-        if input == b"*" {
-            return Ok(1);
+
+    #[inline]
+    pub fn bench_nom(input: &[u8]) -> usize {
+        score_req(parse_nom(input))
+    }
+
+    #[inline]
+    pub fn parse_nom_uri(input: &[u8]) -> usize {
+        type HostPort<'a> = (&'a [u8], Option<&'a [u8]>);
+        fn auth(i: &[u8]) -> IResult<&[u8], HostPort<'_>> {
+            let (i, _) = opt((take_while1(is_userinfo), tag(&b"@"[..]))).parse(i)?;
+            let (i, h) = if i.first() == Some(&b'[') { (tag(&b"["[..]), take_while1(is_ipv6), tag(&b"]"[..])).parse(i).map(|(r, (_, h, _))| (r, h))? } else { take_while1(is_reg_host).parse(i)? };
+            let (i, p) = opt((tag(&b":"[..]), take_while1(|b: u8| b.is_ascii_digit()))).parse(i)?;
+            Ok((i, (h, p.map(|(_, p)| p))))
         }
-        if input.first() == Some(&b'/') {
-            let pq = (take_while(1.., is_path), opt((literal(b"?".as_slice()), take_while(0.., is_query)))).parse_next(&mut input)?;
-            let _ = black_box(pq);
-            return eof(input, full);
-        }
-        let mut probe = input;
-        if let Ok((sc, _)) = (take_while::<_, _, EmptyError>(1.., is_scheme), literal(b"://".as_slice())).parse_next(&mut probe) {
-            input = probe;
-            let apq = (auth, take_while(0.., is_path), opt((literal(b"?".as_slice()), take_while(0.., is_query)))).parse_next(&mut input)?;
-            let _ = black_box((sc, apq));
-            return eof(input, full);
-        }
-        let _ = black_box(auth(&mut input)?);
-        eof(input, full)
-    })()
-    .unwrap_or(0)
+        let eof = |i| if i == b"" { Ok((i, input.len())) } else { Err(nom::Err::Error(Error::new(i, ErrorKind::Eof))) };
+        (|| -> IResult<&[u8], usize> {
+            if input == b"*" {
+                return Ok((&[][..], 1));
+            }
+            if input.first() == Some(&b'/') {
+                let (i, pq) = (take_while1(is_path), opt((tag(&b"?"[..]), take_while(is_query)))).parse(input)?;
+                let _ = black_box(pq);
+                return eof(i);
+            }
+            if let Ok((i, (sc, _))) = (take_while1::<_, _, Error<&[u8]>>(is_scheme), tag::<_, _, Error<&[u8]>>(&b"://"[..])).parse(input) {
+                let (i, apq) = (auth, take_while(is_path), opt((tag(&b"?"[..]), take_while(is_query)))).parse(i)?;
+                let _ = black_box((sc, apq));
+                return eof(i);
+            }
+            let (i, a) = auth(input)?;
+            let _ = black_box(a);
+            eof(i)
+        })()
+        .map_or(0, |(_, n)| n)
+    }
+
+    #[inline]
+    pub fn parse_nom_range(input: &[u8]) -> usize {
+        (|| -> IResult<&[u8], usize> {
+            let (mut i, mut count) = (tag(&b"bytes="[..]).parse(input)?.0, 0usize);
+            loop {
+                let (n, (s, _, e)) = (opt(take_while1(|b: u8| b.is_ascii_digit())), tag(&b"-"[..]), opt(take_while1(|b: u8| b.is_ascii_digit()))).parse(i)?;
+                if s.is_none() && e.is_none() {
+                    return Err(nom::Err::Error(Error::new(n, ErrorKind::Digit)));
+                }
+                let _ = black_box((parse_u64_opt(s), parse_u64_opt(e)));
+                count += 1;
+                let (n, _) = take_while(is_ows).parse(n)?;
+                if let Ok((a, _)) = tag::<_, _, Error<&[u8]>>(&b","[..]).parse(n) {
+                    i = take_while(is_ows).parse(a)?.0;
+                } else if !n.is_empty() {
+                    return Err(nom::Err::Error(Error::new(n, ErrorKind::Eof)));
+                } else {
+                    break;
+                }
+            }
+            Ok((i, count))
+        })()
+        .map_or(0, |(_, n)| n)
+    }
 }
-#[inline]
-pub fn parse_winnow_range(mut input: &[u8]) -> usize {
+pub use nom_impl::{bench_nom, parse_nom_range, parse_nom_uri};
+
+mod winnow_impl {
+    use super::{is_ipv6, is_not_crlf, is_ows, is_path, is_query, is_reg_host, is_scheme, is_target, is_tchar, is_userinfo, parse_u64_opt, score_req, ParsedRequest};
+    use std::hint::black_box;
     use winnow::{
-        combinator::opt,
+        combinator::{alt, opt, repeat},
         error::EmptyError,
         token::{literal, take_while},
-        Parser as _,
+        ModalResult, Parser as _,
     };
-    (|| -> Result<usize, EmptyError> {
-        literal(b"bytes=".as_slice()).parse_next(&mut input)?;
-        let mut count = 0usize;
-        loop {
-            let (s, _, e) = (opt(take_while(1.., |b: u8| b.is_ascii_digit())), literal(b"-".as_slice()), opt(take_while(1.., |b: u8| b.is_ascii_digit()))).parse_next(&mut input)?;
-            if s.is_none() && e.is_none() {
-                return Err(EmptyError);
-            }
-            let _ = black_box((parse_u64_opt(s), parse_u64_opt(e)));
-            count += 1;
-            take_while(0.., is_ows).parse_next(&mut input)?;
-            if literal::<_, _, EmptyError>(b",".as_slice()).parse_next(&mut input).is_ok() {
-                take_while(0.., is_ows).parse_next(&mut input)?;
-            } else if !input.is_empty() {
-                return Err(EmptyError);
-            } else {
-                break;
-            }
+
+    pub(super) fn parse_winnow(input: &[u8]) -> Option<ParsedRequest<'_>> {
+        fn hdr<'a>(i: &mut &'a [u8]) -> ModalResult<(&'a [u8], &'a [u8]), EmptyError> {
+            let (n, _, _, v, _) = (take_while(1.., is_tchar), literal(b":"), take_while(0.., is_ows), take_while(0.., is_not_crlf), literal(b"\r\n")).parse_next(i)?;
+            Ok((n, v))
         }
-        Ok(count)
-    })()
-    .unwrap_or(0)
+        let mut s = input;
+        (|| -> ModalResult<ParsedRequest<'_>, EmptyError> {
+            let (method, _, target, _, version, _) =
+                (take_while(1.., is_tchar), literal(b" "), take_while(1.., is_target), literal(b" HTTP/1."), alt((literal(b"0").value(0u8), literal(b"1").value(1u8))), literal(b"\r\n")).parse_next(&mut s)?;
+            let header_count: usize = repeat(0.., hdr)
+                .fold(
+                    || 0usize,
+                    |acc, p| {
+                        let _ = black_box(p);
+                        acc + 1
+                    },
+                )
+                .parse_next(&mut s)?;
+            let _ = literal(b"\r\n").parse_next(&mut s)?;
+            Ok(ParsedRequest { method, target, version, header_count, consumed: input.len() - s.len() })
+        })()
+        .ok()
+    }
+
+    #[inline]
+    pub fn bench_winnow(input: &[u8]) -> usize {
+        score_req(parse_winnow(input))
+    }
+
+    #[inline]
+    pub fn parse_winnow_uri(mut input: &[u8]) -> usize {
+        fn auth<'a>(i: &mut &'a [u8]) -> Result<(&'a [u8], Option<&'a [u8]>), EmptyError> {
+            let _ = opt((take_while(1.., is_userinfo), literal(b"@".as_slice()))).parse_next(i)?;
+            let h = if i.first() == Some(&b'[') { (literal(b"[".as_slice()), take_while(1.., is_ipv6), literal(b"]".as_slice())).parse_next(i)?.1 } else { take_while(1.., is_reg_host).parse_next(i)? };
+            let p = opt((literal(b":".as_slice()), take_while(1.., |b: u8| b.is_ascii_digit()))).parse_next(i)?;
+            Ok((h, p.map(|(_, p)| p)))
+        }
+        let (full, eof) = (input.len(), |i: &[u8], full| if i.is_empty() { Ok(full) } else { Err(EmptyError) });
+        (|| -> Result<usize, EmptyError> {
+            if input == b"*" {
+                return Ok(1);
+            }
+            if input.first() == Some(&b'/') {
+                let pq = (take_while(1.., is_path), opt((literal(b"?".as_slice()), take_while(0.., is_query)))).parse_next(&mut input)?;
+                let _ = black_box(pq);
+                return eof(input, full);
+            }
+            let mut probe = input;
+            if let Ok((sc, _)) = (take_while::<_, _, EmptyError>(1.., is_scheme), literal(b"://".as_slice())).parse_next(&mut probe) {
+                input = probe;
+                let apq = (auth, take_while(0.., is_path), opt((literal(b"?".as_slice()), take_while(0.., is_query)))).parse_next(&mut input)?;
+                let _ = black_box((sc, apq));
+                return eof(input, full);
+            }
+            let _ = black_box(auth(&mut input)?);
+            eof(input, full)
+        })()
+        .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn parse_winnow_range(mut input: &[u8]) -> usize {
+        (|| -> Result<usize, EmptyError> {
+            literal(b"bytes=".as_slice()).parse_next(&mut input)?;
+            let mut count = 0usize;
+            loop {
+                let (s, _, e) = (opt(take_while(1.., |b: u8| b.is_ascii_digit())), literal(b"-".as_slice()), opt(take_while(1.., |b: u8| b.is_ascii_digit()))).parse_next(&mut input)?;
+                if s.is_none() && e.is_none() {
+                    return Err(EmptyError);
+                }
+                let _ = black_box((parse_u64_opt(s), parse_u64_opt(e)));
+                count += 1;
+                take_while(0.., is_ows).parse_next(&mut input)?;
+                if literal::<_, _, EmptyError>(b",".as_slice()).parse_next(&mut input).is_ok() {
+                    take_while(0.., is_ows).parse_next(&mut input)?;
+                } else if !input.is_empty() {
+                    return Err(EmptyError);
+                } else {
+                    break;
+                }
+            }
+            Ok(count)
+        })()
+        .unwrap_or(0)
+    }
 }
+pub use winnow_impl::{bench_winnow, parse_winnow_range, parse_winnow_uri};
 fn parse_pest(input: &[u8]) -> Option<ParsedRequest<'_>> {
     let req = Http1PestParser::parse(Rule::request, std::str::from_utf8(input).ok()?).ok()?.next()?;
     let (consumed, mut method, mut target, mut version, mut header_count) = (req.as_span().end(), &b""[..], &b""[..], 0u8, 0usize);
@@ -391,7 +382,7 @@ pub fn chumsky_range_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{nom_impl::parse_nom, winnow_impl::parse_winnow, *};
     use crate::build_http_request_payloads;
 
     #[test]

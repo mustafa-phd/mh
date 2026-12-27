@@ -35,6 +35,14 @@ fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> R {
     let mut sink = SliceSink::new(&mut buf);
     f(&mut sink)
 }
+fn check_sink_rt_len<const N: usize, T: PartialEq + core::fmt::Debug, Ee: core::fmt::Debug, Ed: core::fmt::Debug>(
+    expected: T, max_len: usize, enc: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, Ee>, dec: impl FnOnce(&[u8]) -> Result<(T, usize), Ed>,
+) {
+    with_sink::<N, _>(|sink| {
+        let w = enc(sink).expect("decoded value encodes");
+        assert!(w == sink.as_slice().len() && w <= max_len && dec(sink.as_slice()).expect("encoded value decodes") == (expected, w));
+    });
+}
 
 fn check_content_length_bounds(s: &[u8]) {
     match parse_content_length(s) {
@@ -135,19 +143,13 @@ fn check_quic_varint_decode_bounds(s: &[u8]) {
 fn check_h3_frame_header_decode_bounds(s: &[u8]) {
     if let Ok((hdr, c)) = H3FrameHeader::decode(s) {
         assert!(c >= 2 && c <= s.len() && hdr.length <= MAX_VARINT && !H3FrameType::is_reserved_h2(hdr.frame_type.as_u64()));
-        with_sink::<16, _>(|sink| {
-            let w = hdr.encode(sink).expect("valid H3 frame header encodes");
-            assert!(w == sink.as_slice().len() && w >= 2 && w <= c && H3FrameHeader::decode(sink.as_slice()).expect("encoded H3 frame header decodes") == (hdr, w));
-        });
+        check_sink_rt_len::<16, _, _, _>(hdr, c, |sink| hdr.encode(sink), H3FrameHeader::decode);
     }
 }
 fn check_h3_uni_stream_type_decode_bounds(s: &[u8]) {
     if let Ok((st, c)) = UniStreamType::decode(s) {
         assert!(matches!(c, 1 | 2 | 4 | 8) && c <= s.len());
-        with_sink::<8, _>(|sink| {
-            let w = st.encode(sink).expect("valid UniStreamType encodes");
-            assert!(w == sink.as_slice().len() && w <= c && UniStreamType::decode(sink.as_slice()).expect("encoded UniStreamType decodes") == (st, w));
-        });
+        check_sink_rt_len::<8, _, _, _>(st, c, |sink| st.encode(sink), UniStreamType::decode);
     }
 }
 fn check_chunk_size_hex_overflow_boundary(b16: u8) {
@@ -330,17 +332,11 @@ fn check_header_map_bounds(name: &[u8], val: &[u8]) {
 fn check_webtransport_and_capsule_bounds(s: &[u8], code: u32) {
     if let Ok((sid, c)) = decode_webtransport_uni_header(s) {
         assert!(c >= 2 && c <= s.len());
-        with_sink::<16, _>(|sink| {
-            let w = encode_webtransport_uni_header(sid, sink).expect("decoded wt uni header encodes");
-            assert!(w <= c && decode_webtransport_uni_header(sink.as_slice()) == Ok((sid, w)));
-        });
+        check_sink_rt_len::<16, _, _, _>(sid, c, |sink| encode_webtransport_uni_header(sid, sink), decode_webtransport_uni_header);
     }
     if let Ok((sid, c)) = decode_webtransport_bidi_header(s) {
         assert!(c >= 3 && c <= s.len());
-        with_sink::<16, _>(|sink| {
-            let w = encode_webtransport_bidi_header(sid, sink).expect("decoded wt bidi header encodes");
-            assert!(w <= c && decode_webtransport_bidi_header(sink.as_slice()) == Ok((sid, w)));
-        });
+        check_sink_rt_len::<16, _, _, _>(sid, c, |sink| encode_webtransport_bidi_header(sid, sink), decode_webtransport_bidi_header);
     }
     with_sink::<8, _>(|sink| {
         let dw = encode_drain_webtransport_session(sink).expect("drain capsule encodes");
@@ -587,18 +583,17 @@ fn check_h3_masque_and_wt_draft15_bounds(s: &[u8], limit: u64, ip_octets: [u8; 4
 }
 
 fn check_websocket_browser_sec_and_cors_policy_bounds(s: &[u8], nonce: [u8; 16], is_safe: bool) {
-    let mut sbuf = [0u8; 64];
     let sym_key = websocket::SecWebSocketKey::from_nonce(nonce);
     assert_eq!(websocket::SecWebSocketKey::parse(sym_key.as_bytes()), Ok(sym_key));
     let sym_acc = websocket::SecWebSocketAccept::from_key(sym_key);
     assert_eq!(websocket::SecWebSocketAccept::parse(sym_acc.as_bytes()), Ok(sym_acc));
-    assert_eq!(sym_acc.as_bytes().len(), 28);
-    assert_eq!(sym_acc.as_bytes()[27], b'=');
+    assert_eq!((sym_acc.as_bytes().len(), sym_acc.as_bytes()[27]), (28, b'='));
     if let Ok(up) = websocket::Upgrade::parse(s) {
-        let mut sink = SliceSink::new(&mut sbuf);
-        if up.encode(&mut sink).is_ok() {
-            assert_eq!(websocket::Upgrade::parse(sink.as_slice()), Ok(up));
-        }
+        with_sink::<64, _>(|sink| {
+            if up.encode(sink).is_ok() {
+                assert_eq!(websocket::Upgrade::parse(sink.as_slice()), Ok(up));
+            }
+        });
     }
     if let Ok(key) = websocket::SecWebSocketKey::parse(s) {
         let acc = websocket::SecWebSocketAccept::from_key(key);
@@ -608,59 +603,58 @@ fn check_websocket_browser_sec_and_cors_policy_bounds(s: &[u8], nonce: [u8; 16],
         assert_eq!(ver.as_u8(), 13);
     }
     if let Ok(proto) = websocket::SecWebSocketProtocol::parse(s) {
-        let mut sink = SliceSink::new(&mut sbuf);
-        if proto.encode(&mut sink).is_ok() {
-            let p2 = websocket::SecWebSocketProtocol::parse(sink.as_slice()).expect("encoded ws proto must re-parse");
-            with_sink::<64, _>(|sink2| {
-                p2.encode(sink2).expect("re-encode ws proto");
-                assert_eq!(sink2.as_slice(), sink.as_slice());
-            });
-        }
+        with_sink::<64, _>(|sink| {
+            if proto.encode(sink).is_ok() {
+                let p2 = websocket::SecWebSocketProtocol::parse(sink.as_slice()).expect("encoded ws proto must re-parse");
+                with_sink::<64, _>(|sink2| {
+                    p2.encode(sink2).expect("re-encode ws proto");
+                    assert_eq!(sink2.as_slice(), sink.as_slice());
+                });
+            }
+        });
     }
     if let Ok(site) = browser_sec::SecFetchSite::parse(s) {
-        let mut sink = SliceSink::new(&mut sbuf);
-        assert!(site.encode(&mut sink).is_ok());
-        assert_eq!(browser_sec::SecFetchSite::parse(sink.as_slice()), Ok(site));
+        with_sink::<64, _>(|sink| {
+            assert!(site.encode(sink).is_ok() && browser_sec::SecFetchSite::parse(sink.as_slice()) == Ok(site));
+        });
         let dec = browser_sec::evaluate_fetch_metadata(Some(site), None, None, is_safe);
         if matches!(site, browser_sec::SecFetchSite::SameOrigin | browser_sec::SecFetchSite::SameSite | browser_sec::SecFetchSite::None) {
             assert_eq!(dec, browser_sec::FetchMetadataDecision::Allow);
         }
     }
     if let Ok(rp) = browser_sec::ReferrerPolicy::parse(s) {
-        let mut sink = SliceSink::new(&mut sbuf);
-        assert!(rp.encode(&mut sink).is_ok());
-        assert_eq!(browser_sec::ReferrerPolicy::parse(sink.as_slice()), Ok(rp));
+        with_sink::<64, _>(|sink| {
+            assert!(rp.encode(sink).is_ok() && browser_sec::ReferrerPolicy::parse(sink.as_slice()) == Ok(rp));
+        });
     }
     let bad_cred = cors::CorsPolicy::new(cors::CorsAllowedOrigins::Any).with_credentials(true);
     assert!(bad_cred.evaluate_actual(Some(s)).is_err());
     assert_eq!(bad_cred.evaluate_actual(Some(b"https://a.example")), Err(cors::CorsRejectReason::WildcardWithCredentials));
     let open = cors::CorsPolicy::new(cors::CorsAllowedOrigins::Any);
     if let Ok(dec) = open.evaluate_actual(Some(s)) {
-        assert_eq!(dec.allow_origin, cors::AccessControlAllowOrigin::Any);
-        assert!(!dec.vary_origin && !dec.allow_credentials);
+        assert!(dec.allow_origin == cors::AccessControlAllowOrigin::Any && !dec.vary_origin && !dec.allow_credentials);
     }
 }
 
 fn check_uri_builder_resolver_and_encoding_bounds(s: &[u8]) {
-    let mut pe_buf = [0u8; 48];
-    let n = s.len().min(12);
-    let sub = &s[..n];
-    let mut sink = SliceSink::new(&mut pe_buf);
-    let dec = sec_uri::percent_encode(sub, sec_uri::EncodeSet::Unreserved, &mut sink).expect("3x buffer fits percent_encode");
-    let expected_len = sec_uri::percent_encoded_len(sub, sec_uri::EncodeSet::Unreserved);
-    match dec {
-        sec_uri::Decoded::Borrowed(b) => assert_eq!(b.len(), expected_len),
-        sec_uri::Decoded::Written(w) => assert_eq!(w, expected_len),
-    }
+    let sub = &s[..s.len().min(12)];
+    with_sink::<48, _>(|sink| {
+        let dec = sec_uri::percent_encode(sub, sec_uri::EncodeSet::Unreserved, sink).expect("3x buffer fits percent_encode");
+        let expected_len = sec_uri::percent_encoded_len(sub, sec_uri::EncodeSet::Unreserved);
+        match dec {
+            sec_uri::Decoded::Borrowed(b) => assert_eq!(b.len(), expected_len),
+            sec_uri::Decoded::Written(w) => assert_eq!(w, expected_len),
+        }
+    });
     let mut fd_buf = [0u8; 16];
     if let Ok(fd) = sec_uri::form_decode_slice(sub, &mut fd_buf) {
         assert!(fd.len() <= sub.len() && !fd.contains(&0));
     }
-    let mut ub_buf = [0u8; 64];
-    let mut ub_sink = SliceSink::new(&mut ub_buf);
-    if sec_uri::UriBuilder::new().path(sub).write_into(&mut ub_sink).is_ok() {
-        assert!(sec_uri::parse_target_bytes(ub_sink.as_slice()).is_ok());
-    }
+    with_sink::<64, _>(|sink| {
+        if sec_uri::UriBuilder::new().path(sub).write_into(sink).is_ok() {
+            assert!(sec_uri::parse_target_bytes(sink.as_slice()).is_ok());
+        }
+    });
     let mut res_buf = [0u8; 96];
     if let Ok(resolved) = sec_uri::resolve_reference_slice(b"https://a.example/x/y", sub, &mut res_buf) {
         assert!(sec_uri::parse_target_bytes(resolved).is_ok());
@@ -671,63 +665,40 @@ fn check_streaming_codec_and_ndjson_bounds(s: &[u8]) {
     let (h1, h2) = s.split_at(s.len() / 2);
     assert_eq!(crc32_update(crc32_update(0, h1), h2), crc32_update(0, s));
     assert_eq!(adler32_update(adler32_update(1, h1), h2), adler32_update(1, s));
-    let mut out = [0u8; 16];
-    let n = s.len().min(16);
+    let (mut out, n) = ([0u8; 16], s.len().min(16));
     let sub = &s[..n];
-    let mut id = IdentityCodec::new();
-    let prog = id.process(sub, &mut out, true).expect("identity decode succeeds");
+    let prog = IdentityCodec::new().process(sub, &mut out, true).expect("identity decode succeeds");
     assert_eq!((prog.consumed, prog.produced, &out[..prog.produced]), (n, n, sub));
     let gcfg = DecompressionGuardConfig::new().with_max_output_bytes(32).with_max_expansion_ratio(10).with_ratio_grace_bytes(8);
-    let mut guard = DecompressionGuard::new(gcfg);
-    assert_eq!(guard.record(n, n).is_ok(), (n as u64) <= gcfg.max_output_bytes);
-    let mut bdec = BoundedDecoder::new(IdentityCodec::new(), gcfg);
-    let bprog = bdec.process(sub, &mut out, true).expect("bounded identity decode succeeds");
+    assert_eq!(DecompressionGuard::new(gcfg).record(n, n).is_ok(), (n as u64) <= gcfg.max_output_bytes);
+    let bprog = BoundedDecoder::new(IdentityCodec::new(), gcfg).process(sub, &mut out, true).expect("bounded identity decode succeeds");
     assert_eq!((bprog.consumed, bprog.produced), (n, n));
-    let mut nd = NdjsonDecoder::new(NdjsonConfig::new().with_format(NdjsonFormat::Ndjson).with_max_record_bytes(32).with_max_records(8).with_require_utf8(false).with_skip_empty_lines(true));
-    if let Ok(NdjsonStep::Record { consumed, .. } | NdjsonStep::Incomplete { consumed }) = nd.step(sub) {
+    let ncfg = NdjsonConfig::new().with_format(NdjsonFormat::Ndjson).with_max_record_bytes(32).with_max_records(8).with_require_utf8(false).with_skip_empty_lines(true);
+    if let Ok(NdjsonStep::Record { consumed, .. } | NdjsonStep::Incomplete { consumed }) = NdjsonDecoder::new(ncfg).step(sub) {
         assert!(consumed <= n);
     }
-    let mut snd = SecureNdjsonConfig::new().decoder();
-    if let Ok(NdjsonStep::Record { data, consumed }) = snd.step(sub) {
+    if let Ok(NdjsonStep::Record { data, consumed }) = SecureNdjsonConfig::new().decoder().step(sub) {
         assert!(consumed <= n && core::str::from_utf8(data).is_ok());
     }
     if !sub.is_empty() && !sub.contains(&b'\n') && !sub.contains(&b'\r') && !sub.contains(&0x1e) {
-        let mut enc_buf = [0u8; 32];
-        let mut enc_sink = SliceSink::new(&mut enc_buf);
-        let mut enc = NdjsonEncoder::ndjson();
-        if enc.write_record(sub, &mut enc_sink).is_ok() {
-            let mut rt = NdjsonDecoder::new(NdjsonConfig::new().with_format(NdjsonFormat::Ndjson).with_max_record_bytes(32).with_max_records(4).with_require_utf8(false).with_skip_empty_lines(true));
-            assert_eq!(rt.step(enc_sink.as_slice()), Ok(NdjsonStep::Record { data: sub, consumed: enc_sink.as_slice().len() }));
-        }
+        with_sink::<32, _>(|enc_sink| {
+            if NdjsonEncoder::ndjson().write_record(sub, enc_sink).is_ok() {
+                assert_eq!(NdjsonDecoder::new(ncfg.with_max_records(4)).step(enc_sink.as_slice()), Ok(NdjsonStep::Record { data: sub, consumed: enc_sink.as_slice().len() }));
+            }
+        });
     }
 }
 
 pub fn run_smoke_checks() {
-    for s in [&b""[..], b"0", b"42", b"abc", b"18446744073709551615", b"18446744073709551616"] {
-        check_content_length_bounds(s);
-    }
-    for b in *b"0569a" {
-        check_content_length_u64_overflow_boundary(b);
-    }
-    for (spec, rl) in [(ByteRangeSpec::FromTo(0, 10), 100), (ByteRangeSpec::From(5), 10), (ByteRangeSpec::Suffix(4), 10), (ByteRangeSpec::Suffix(0), 0)] {
-        check_byte_range_resolve_bounds(spec, rl);
-    }
-    for pb in [0u8, 9, 255] {
-        check_prefixed_int_invalid_prefix(b"\x01\x02", pb, 123, 456);
-    }
-    for (s, pb) in [(&b"\x1f\x9a\x0a"[..], 5u8), (b"\x7f\x00", 7), (b"\x05", 4), (b"\xff\xff\xff\xff", 8)] {
-        check_prefixed_int_decode_bounds(s, pb);
-    }
-    for (v, fp) in [(0u64, 0u8), (30, 0xe0), (31, 0x20), (1337, 0x40), (u64::MAX, 0x80)] {
-        check_prefixed_int_encode_roundtrip(v, fp);
-    }
+    [&b""[..], b"0", b"42", b"abc", b"18446744073709551615", b"18446744073709551616"].into_iter().for_each(check_content_length_bounds);
+    (*b"0569a").into_iter().for_each(check_content_length_u64_overflow_boundary);
+    [(ByteRangeSpec::FromTo(0, 10), 100), (ByteRangeSpec::From(5), 10), (ByteRangeSpec::Suffix(4), 10), (ByteRangeSpec::Suffix(0), 0)].into_iter().for_each(|(s, rl)| check_byte_range_resolve_bounds(s, rl));
+    [0u8, 9, 255].into_iter().for_each(|pb| check_prefixed_int_invalid_prefix(b"\x01\x02", pb, 123, 456));
+    [(&b"\x1f\x9a\x0a"[..], 5u8), (b"\x7f\x00", 7), (b"\x05", 4), (b"\xff\xff\xff\xff", 8)].into_iter().for_each(|(s, pb)| check_prefixed_int_decode_bounds(s, pb));
+    [(0u64, 0u8), (30, 0xe0), (31, 0x20), (1337, 0x40), (u64::MAX, 0x80)].into_iter().for_each(|(v, fp)| check_prefixed_int_encode_roundtrip(v, fp));
     let h2_raw = [0, 0, 5, 0, 1, 0, 0, 0, 1];
-    for sl in 0..9 {
-        check_h2_frame_header_roundtrip(&h2_raw, sl);
-    }
-    for (l, sid) in [(0u32, 0u32), (16_384, 1), (MAX_MAX_FRAME_SIZE + 1, 1), (10, H2_STREAM_ID_MASK + 1)] {
-        check_h2_frame_header_encode_bounds(l, sid, 1, 4);
-    }
+    (0..9).for_each(|sl| check_h2_frame_header_roundtrip(&h2_raw, sl));
+    [(0u32, 0u32), (16_384, 1), (MAX_MAX_FRAME_SIZE + 1, 1), (10, H2_STREAM_ID_MASK + 1)].into_iter().for_each(|(l, sid)| check_h2_frame_header_encode_bounds(l, sid, 1, 4));
     for (off, len) in [(0u32, 0u32), (2, 4), (10, 10), (u32::MAX, 1)] {
         check_span_get_slice_bounds(b"0123456789abcdef", Span { off, len });
         check_header_span_max_total(off, len);
@@ -737,72 +708,40 @@ pub fn run_smoke_checks() {
         check_quic_varint_decode_bounds(s);
         check_h3_uni_stream_type_decode_bounds(s);
     }
-    for s in [&b""[..], b"\x00\x05", b"\x01\x04", b"\x02\x00", b"\x04\x00"] {
-        check_h3_frame_header_decode_bounds(s);
-    }
-    for b in *b"0fF;\r" {
-        check_chunk_size_hex_overflow_boundary(b);
-    }
-    for (s, cl) in [(&b"hello"[..], 5u64), (b"hello", 3), (b"", 0), (b"ab", 10)] {
-        check_secure_cl_decoder_bounds(s, cl);
-    }
+    [&b""[..], b"\x00\x05", b"\x01\x04", b"\x02\x00", b"\x04\x00"].into_iter().for_each(check_h3_frame_header_decode_bounds);
+    (*b"0fF;\r").into_iter().for_each(check_chunk_size_hex_overflow_boundary);
+    [(&b"hello"[..], 5u64), (b"hello", 3), (b"", 0), (b"ab", 10)].into_iter().for_each(|(s, cl)| check_secure_cl_decoder_bounds(s, cl));
     check_header_span_as_slice(b"0123456789abcdef", 3, 5);
     let mut req = RequestN::<2> { count: 2, ..Default::default() };
     req.headers[0] = SpanHeader { name: HeaderSpan { off: 0, len: 4 }, value: HeaderSpan { off: 5, len: 3 } };
     req.headers[1] = SpanHeader { name: HeaderSpan { off: 20, len: 4 }, value: HeaderSpan { off: 0, len: 1 } };
-    for idx in 0..3 {
-        check_header_request_slice_checked(b"Host:abc", &req, idx);
-    }
-    for s in [&b"86400"[..], b"true", b"for=192.0.2.60", b"Basic dXNlcjpwYXNz", b"bad\x00"] {
-        check_cors_forwarded_auth_bounds(s);
-    }
-    for s in [&b"u=1, i"[..], b"/a/b/../c", b"bad", b"\"abc\";k=1"] {
-        check_priority_sfv_and_uri_norm_bounds(s);
-    }
-    for s in [&b"\x00\x02hi"[..], b"form-data; name=\"a\"", b"X-Ok", b"bad\r\n"] {
-        check_binary_http_multipart_and_capsule_bounds(s, Some(4), 16, 2);
-    }
-    for s in [&b"data: hi\n\n"[..], b"a=1&b=2", b"bad=%ZZ", b""] {
-        check_sse_and_form_bounds(s);
-    }
-    for (n, v) in [(&b"x-test"[..], &b"ok"[..]), (b"Host", b"example.com"), (b"bad name", b"v"), (b"x-ctl", b"a\r\nb")] {
-        check_header_map_bounds(n, v);
-    }
-    for s in [&b"\x54\x00"[..], b"\x40\x41\x04", b"\x68\x43\x04\x00\x00\x00\x01", b"\xb8\xae\x00", b"bye", b"\xff\xfe"] {
-        check_webtransport_and_capsule_bounds(s, 7);
-    }
-    for s in [&b"max-age=31536000; includeSubDomains"[..], b"u=1, i", b"bad\r\n", b""] {
-        check_typed_header_bounds(s, 31_536_000, true, false);
-    }
-    for s in [&b"\x00\x02hi"[..], b"\x05\x00", b"\xff", b""] {
-        check_h2_capsule_bounds(s);
-    }
-    for s in [&b"0\r\n\r\n"[..], b"4\r\nWiki\r\n0\r\n\r\n", b"a=1&b=2", b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--b--\r\n", b"--b--", b""] {
-        check_wave36a_body_and_compact_secure_bounds(s);
-    }
-    for (tc, ts, mw, nf) in [(65_535u32, 65_535u32, 131_072u32, 0u8), (262_144, 131_072, MAX_WINDOW_SIZE, 3), (u32::MAX, u32::MAX, u32::MAX, 3), (65_535, 65_535, 65_535, 3)] {
-        check_h2_bdp_window_bounds(tc, ts, mw, nf);
-    }
-    for s in [&b""[..], b"a", b"hello"] {
-        check_body_combinators_and_multipart_bounds(s, 0x5a);
-    }
-    for (id, ty) in [(0x0001u16, 0x04u8), (0x4d44, 0x4d), (0x9001, 0x7f)] {
-        check_h2_ping_strikes_and_extensions_bounds(id, 42, ty, b"ext");
-    }
-    for (s, lim) in [(&b"\x00hi"[..], 0u64), (b"\x00\x00ok", 64), (b"\x40\x40x", MAX_VARINT), (b"\x00\x04\x0a\x00\x00\x01\x20", MAX_VARINT + 1)] {
-        check_h3_masque_and_wt_draft15_bounds(s, lim, [192, 0, 2, 7], 24);
-    }
+    (0..3).for_each(|idx| check_header_request_slice_checked(b"Host:abc", &req, idx));
+    [&b"86400"[..], b"true", b"for=192.0.2.60", b"Basic dXNlcjpwYXNz", b"bad\x00"].into_iter().for_each(check_cors_forwarded_auth_bounds);
+    [&b"u=1, i"[..], b"/a/b/../c", b"bad", b"\"abc\";k=1"].into_iter().for_each(check_priority_sfv_and_uri_norm_bounds);
+    [&b"\x00\x02hi"[..], b"form-data; name=\"a\"", b"X-Ok", b"bad\r\n"].into_iter().for_each(|s| check_binary_http_multipart_and_capsule_bounds(s, Some(4), 16, 2));
+    [&b"data: hi\n\n"[..], b"a=1&b=2", b"bad=%ZZ", b""].into_iter().for_each(check_sse_and_form_bounds);
+    [(&b"x-test"[..], &b"ok"[..]), (b"Host", b"example.com"), (b"bad name", b"v"), (b"x-ctl", b"a\r\nb")].into_iter().for_each(|(n, v)| check_header_map_bounds(n, v));
+    [&b"\x54\x00"[..], b"\x40\x41\x04", b"\x68\x43\x04\x00\x00\x00\x01", b"\xb8\xae\x00", b"bye", b"\xff\xfe"].into_iter().for_each(|s| check_webtransport_and_capsule_bounds(s, 7));
+    [&b"max-age=31536000; includeSubDomains"[..], b"u=1, i", b"bad\r\n", b""].into_iter().for_each(|s| check_typed_header_bounds(s, 31_536_000, true, false));
+    [&b"\x00\x02hi"[..], b"\x05\x00", b"\xff", b""].into_iter().for_each(check_h2_capsule_bounds);
+    [&b"0\r\n\r\n"[..], b"4\r\nWiki\r\n0\r\n\r\n", b"a=1&b=2", b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--b--\r\n", b"--b--", b""]
+        .into_iter()
+        .for_each(check_wave36a_body_and_compact_secure_bounds);
+    [(65_535u32, 65_535u32, 131_072u32, 0u8), (262_144, 131_072, MAX_WINDOW_SIZE, 3), (u32::MAX, u32::MAX, u32::MAX, 3), (65_535, 65_535, 65_535, 3)]
+        .into_iter()
+        .for_each(|(tc, ts, mw, nf)| check_h2_bdp_window_bounds(tc, ts, mw, nf));
+    [&b""[..], b"a", b"hello"].into_iter().for_each(|s| check_body_combinators_and_multipart_bounds(s, 0x5a));
+    [(0x0001u16, 0x04u8), (0x4d44, 0x4d), (0x9001, 0x7f)].into_iter().for_each(|(id, ty)| check_h2_ping_strikes_and_extensions_bounds(id, 42, ty, b"ext"));
+    [(&b"\x00hi"[..], 0u64), (b"\x00\x00ok", 64), (b"\x40\x40x", MAX_VARINT), (b"\x00\x04\x0a\x00\x00\x01\x20", MAX_VARINT + 1)]
+        .into_iter()
+        .for_each(|(s, lim)| check_h3_masque_and_wt_draft15_bounds(s, lim, [192, 0, 2, 7], 24));
     let ws_nonce = *b"0123456789abcdef";
     for s in [&b"websocket"[..], b"dGhlIHNhbXBsZSBub25jZQ==", b"13", b"chat, superchat", b"same-origin", b"cross-site", b"strict-origin-when-cross-origin", b"https://app.example.com", b""] {
         check_websocket_browser_sec_and_cors_policy_bounds(s, ws_nonce, true);
         check_websocket_browser_sec_and_cors_policy_bounds(s, ws_nonce, false);
     }
-    for s in [&b"/v1/items"[..], b"../g", b"a+b%2Bc", b"bad%ZZ", b""] {
-        check_uri_builder_resolver_and_encoding_bounds(s);
-    }
-    for s in [&b""[..], b"hello", b"{\"a\":1}\n", b"\x1e{\"b\":2}\n", b"\xff\xfe\n"] {
-        check_streaming_codec_and_ndjson_bounds(s);
-    }
+    [&b"/v1/items"[..], b"../g", b"a+b%2Bc", b"bad%ZZ", b""].into_iter().for_each(check_uri_builder_resolver_and_encoding_bounds);
+    [&b""[..], b"hello", b"{\"a\":1}\n", b"\x1e{\"b\":2}\n", b"\xff\xfe\n"].into_iter().for_each(check_streaming_codec_and_ndjson_bounds);
 }
 
 #[cfg(not(kani))]
