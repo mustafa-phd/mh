@@ -148,67 +148,34 @@ mod content_negotiation {
         }
         assert_eq!((parse_accept_language(b"en_US"), parse_accept_language(b"en;q=1.5")), (Err(MediaError::InvalidAcceptLanguage), Err(MediaError::InvalidWeight)));
     }
+    fn join_hdr(n: u8, mut item: impl FnMut(u8) -> String, tail: &[u8]) -> Vec<u8> {
+        let mut out = (0..n).map(&mut item).collect::<Vec<_>>().join(", ").into_bytes();
+        out.extend_from_slice(tail);
+        out
+    }
     #[test]
     fn accept_and_language_negotiate_large_candidate_and_range_sets() {
-        let mut hdr = Vec::new();
-        for i in 0..36u8 {
-            if i > 0 {
-                hdr.extend_from_slice(b", ");
-            }
-            let q = format!("0.{:03}", 100 + (i as u16) * 20);
-            hdr.extend_from_slice(format!("application/vnd.t{i};q={q}").as_bytes());
-        }
-        hdr.extend_from_slice(b", application/vnd.t22;q=0, */*;q=0.05");
+        let hdr = join_hdr(36, |i| format!("application/vnd.t{i};q=0.{:03}", 100 + (i as u16) * 20), b", application/vnd.t22;q=0, */*;q=0.05");
         let acc = parse_accept(&hdr).unwrap();
         let owned: Vec<Vec<u8>> = (0..24u8).map(|i| format!("application/vnd.t{i}").into_bytes()).collect();
         let offered: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         let expected = offered.iter().copied().max_by_key(|&m| acc.quality(m)).filter(|&m| acc.quality(m) > 0);
-        assert_eq!(acc.negotiate(&offered), expected);
-        assert_eq!(acc.negotiate(&offered), Some(b"application/vnd.t23".as_slice()));
-        assert_eq!(acc.negotiate(&[b"application/vnd.t22"]), None);
-        let mut lhdr = Vec::new();
-        for i in 0..34u8 {
-            if i > 0 {
-                lhdr.extend_from_slice(b", ");
-            }
-            let c1 = (b'a' + (i / 26)) as char;
-            let c2 = (b'a' + (i % 26)) as char;
-            lhdr.extend_from_slice(format!("{c1}{c2}-US;q=0.{:03}", 100 + (i as u16) * 20).as_bytes());
-        }
-        lhdr.extend_from_slice(b", ax-US;q=0, *;q=0.01");
+        assert_eq!((acc.negotiate(&offered), acc.negotiate(&offered), acc.negotiate(&[b"application/vnd.t22"])), (expected, Some(b"application/vnd.t23".as_slice()), None));
+        let lhdr = join_hdr(34, |i| format!("{}{}-US;q=0.{:03}", (b'a' + (i / 26)) as char, (b'a' + (i % 26)) as char, 100 + (i as u16) * 20), b", ax-US;q=0, *;q=0.01");
         let al = parse_accept_language(&lhdr).unwrap();
         let lowned: Vec<Vec<u8>> = (0..24u8).map(|i| format!("{}{}-us", (b'a' + (i / 26)) as char, (b'a' + (i % 26)) as char).into_bytes()).collect();
         let loffered: Vec<&[u8]> = lowned.iter().map(Vec::as_slice).collect();
         let lexpected = loffered.iter().copied().max_by_key(|&t| al.quality(t)).filter(|&t| al.quality(t) > 0);
-        assert_eq!(al.negotiate(&loffered), lexpected);
-        assert_eq!(al.negotiate(&loffered), Some(b"aw-us".as_slice()));
-        assert_eq!(al.negotiate(&[b"ax-US"]), None);
+        assert_eq!((al.negotiate(&loffered), al.negotiate(&loffered), al.negotiate(&[b"ax-US"])), (lexpected, Some(b"aw-us".as_slice()), None));
     }
     #[test]
     fn media_negotiate_multi_candidate_and_overflow_fallback() {
-        let mut accept_hdr = Vec::new();
-        for i in 0..38u32 {
-            if i > 0 {
-                accept_hdr.extend_from_slice(b", ");
-            }
-            accept_hdr.extend_from_slice(format!("application/vnd.x{i}+json;q=0.5").as_bytes());
-        }
-        accept_hdr.extend_from_slice(b", text/html;q=0.9, application/json;q=0.8");
+        let accept_hdr = join_hdr(38, |i| format!("application/vnd.x{i}+json;q=0.5"), b", text/html;q=0.9, application/json;q=0.8");
         let acc = parse_accept(&accept_hdr).unwrap();
-        let offered: &[&[u8]] = &[b"application/xml", b"application/json", b"text/html", b"application/vnd.x5+json"];
-        assert_eq!(acc.negotiate(offered), Some(b"text/html".as_slice()));
+        assert_eq!(acc.negotiate(&[b"application/xml", b"application/json", b"text/html", b"application/vnd.x5+json"]), Some(b"text/html".as_slice()));
         assert_eq!(acc.negotiate(&[b"application/vnd.x37+json", b"application/json"]), Some(b"application/json".as_slice()));
         assert_eq!(acc.negotiate(&[b"application/vnd.x37+json"]), Some(b"application/vnd.x37+json".as_slice()));
-        let mut lang_hdr = Vec::new();
-        for i in 0..38u8 {
-            if i > 0 {
-                lang_hdr.extend_from_slice(b", ");
-            }
-            let (a, b) = (b'a' + (i / 26), b'a' + (i % 26));
-            lang_hdr.extend_from_slice(&[a, b]);
-            lang_hdr.extend_from_slice(b"-latn;q=0.4");
-        }
-        lang_hdr.extend_from_slice(b", en-GB;q=0.95, fr;q=0.8");
+        let lang_hdr = join_hdr(38, |i| format!("{}{}-latn;q=0.4", (b'a' + (i / 26)) as char, (b'a' + (i % 26)) as char), b", en-GB;q=0.95, fr;q=0.8");
         let al = parse_accept_language(&lang_hdr).unwrap();
         assert_eq!(al.negotiate(&[b"de", b"fr", b"en-GB", b"bl-latn"]), Some(b"en-GB".as_slice()));
         assert_eq!(al.negotiate(&[b"de", b"bl-latn", b"fr"]), Some(b"fr".as_slice()));
@@ -274,14 +241,7 @@ mod content_negotiation {
     }
     #[test]
     fn media_negotiation_chunked_over_32_offered_and_over_64_ranges_with_invalids() {
-        let mut acc_hdr = Vec::new();
-        for i in 0..70u8 {
-            if i > 0 {
-                acc_hdr.extend_from_slice(b", ");
-            }
-            let q = if i == 67 { "0.95" } else { "0.2" };
-            acc_hdr.extend_from_slice(format!("application/vnd.r{i};v=1;q={q}").as_bytes());
-        }
+        let acc_hdr = join_hdr(70, |i| format!("application/vnd.r{i};v=1;q={}", if i == 67 { "0.95" } else { "0.2" }), b"");
         let acc = parse_accept(&acc_hdr).unwrap();
         let mut owned: Vec<Vec<u8>> = (0..48u8)
             .map(|i| match i {
@@ -292,17 +252,8 @@ mod content_negotiation {
             .collect();
         owned.push(b"application/vnd.r67; v=1".to_vec());
         let offered: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-        assert_eq!(acc.negotiate(&offered), Some(b"application/vnd.r67;v=1".as_slice()));
-        assert_eq!(acc.negotiate(&[b"bad", b"also-bad"]), None);
-        let mut lang_hdr = Vec::new();
-        for i in 0..70u8 {
-            if i > 0 {
-                lang_hdr.extend_from_slice(b", ");
-            }
-            let (c1, c2) = ((b'a' + (i / 26)) as char, (b'a' + (i % 26)) as char);
-            let q = if i == 68 { "0.95" } else { "0.2" };
-            lang_hdr.extend_from_slice(format!("{c1}{c2}-US;q={q}").as_bytes());
-        }
+        assert_eq!((acc.negotiate(&offered), acc.negotiate(&[b"bad", b"also-bad"])), (Some(b"application/vnd.r67;v=1".as_slice()), None));
+        let lang_hdr = join_hdr(70, |i| format!("{}{}-US;q={}", (b'a' + (i / 26)) as char, (b'a' + (i % 26)) as char, if i == 68 { "0.95" } else { "0.2" }), b"");
         let al = parse_accept_language(&lang_hdr).unwrap();
         let lowned: Vec<Vec<u8>> = (0..48u8)
             .map(|i| match i {
@@ -313,8 +264,7 @@ mod content_negotiation {
             })
             .collect();
         let loffered: Vec<&[u8]> = lowned.iter().map(Vec::as_slice).collect();
-        assert_eq!(al.negotiate(&loffered), Some(b"cq-US".as_slice()));
-        assert_eq!(al.negotiate(&[b"*", b"bad_tag"]), None);
+        assert_eq!((al.negotiate(&loffered), al.negotiate(&[b"*", b"bad_tag"])), (Some(b"cq-US".as_slice()), None));
     }
     #[test]
     fn accept_rfc9110_quoted_pair_unescaping() {
@@ -612,63 +562,24 @@ mod precondition_caching {
             range::{parse_range_header, ByteRangeSpec, ContentRange, RangeError, ResolvedByteRange},
             Allow, SliceSink, TypedHeader,
         };
-        assert!(core::mem::size_of::<AcceptIter<'_>>() <= 32);
-        assert!(core::mem::size_of::<AcceptLanguageIter<'_>>() <= 32);
+        fn assert_enc_nonempty<'a, T: TypedHeader<'a>>(v: &T) {
+            let mut b = [0u8; 128];
+            let mut s = SliceSink::new(&mut b);
+            assert!(v.encode(&mut s).is_ok_and(|n| n > 0 && !s.as_slice().is_empty()));
+        }
+        assert!(core::mem::size_of::<AcceptIter<'_>>() <= 32 && core::mem::size_of::<AcceptLanguageIter<'_>>() <= 32);
         let mut buf = [0u8; 128];
         let cr = ContentRange::bytes(ResolvedByteRange { start: 0, end: 99 }, Some(200));
         let mut sink = SliceSink::new(&mut buf);
-        assert_eq!(<ContentRange as TypedHeader>::encode(&cr, &mut sink), Ok(14));
-        assert_eq!(sink.as_slice(), b"bytes 0-99/200");
-        for (name, val) in [
-            ("allow", {
-                let a = Allow::parse(b"GET, HEAD, OPTIONS").unwrap();
-                let mut s = SliceSink::new(&mut buf);
-                <Allow<'_> as TypedHeader>::encode(&a, &mut s).unwrap();
-                s.as_slice().to_vec()
-            }),
-            ("vary", {
-                let v = Vary::parse(b"Accept-Encoding, Origin").unwrap();
-                let mut s = SliceSink::new(&mut buf);
-                <Vary<'_> as TypedHeader>::encode(&v, &mut s).unwrap();
-                s.as_slice().to_vec()
-            }),
-            ("mt", {
-                let m = MediaType::parse(b"text/html; charset=utf-8").unwrap();
-                let mut s = SliceSink::new(&mut buf);
-                <MediaType<'_> as TypedHeader>::encode(&m, &mut s).unwrap();
-                s.as_slice().to_vec()
-            }),
-            ("cc", {
-                let c = CacheControl::default().with_public(true);
-                let mut s = SliceSink::new(&mut buf);
-                <CacheControl as TypedHeader>::encode(&c, &mut s).unwrap();
-                s.as_slice().to_vec()
-            }),
-            ("et", {
-                let e = EntityTag { weak: true, tag: b"v2" };
-                let mut s = SliceSink::new(&mut buf);
-                <EntityTag<'_> as TypedHeader>::encode(&e, &mut s).unwrap();
-                s.as_slice().to_vec()
-            }),
-            ("dt", {
-                let d = HttpDate::parse(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
-                let mut s = SliceSink::new(&mut buf);
-                <HttpDate as TypedHeader>::encode(&d, &mut s).unwrap();
-                s.as_slice().to_vec()
-            }),
-            ("ra", {
-                let r = RetryAfter::DelaySeconds(45);
-                let mut s = SliceSink::new(&mut buf);
-                <RetryAfter as TypedHeader>::encode(&r, &mut s).unwrap();
-                s.as_slice().to_vec()
-            }),
-        ] {
-            assert!(!val.is_empty(), "empty encoded {name}");
-        }
-        let acc = Accept::parse(b"application/json, text/plain;q=0.5").unwrap();
-        assert_eq!(acc.iter().count(), 2);
-        let al = AcceptLanguage::parse(b"en-US, en;q=0.8").unwrap();
-        assert_eq!(al.iter().count(), 2);
+        assert_eq!((<ContentRange as TypedHeader>::encode(&cr, &mut sink), sink.as_slice()), (Ok(14), b"bytes 0-99/200".as_slice()));
+        assert_enc_nonempty(&Allow::parse(b"GET, HEAD, OPTIONS").unwrap());
+        assert_enc_nonempty(&Vary::parse(b"Accept-Encoding, Origin").unwrap());
+        assert_enc_nonempty(&MediaType::parse(b"text/html; charset=utf-8").unwrap());
+        assert_enc_nonempty(&CacheControl::default().with_public(true));
+        assert_enc_nonempty(&EntityTag { weak: true, tag: b"v2" });
+        assert_enc_nonempty(&HttpDate::parse(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap());
+        assert_enc_nonempty(&RetryAfter::DelaySeconds(45));
+        assert_eq!((Accept::parse(b"application/json, text/plain;q=0.5").unwrap().iter().count(), AcceptLanguage::parse(b"en-US, en;q=0.8").unwrap().iter().count()), (2, 2));
         // Range boundary lengths: 19, 20, 25, 31, 32B + 20-digit overflow
         for &(raw, exp) in &[
             (b"bytes=0-12345678901".as_slice(), Ok(ByteRangeSpec::FromTo(0, 12345678901))),             // 19B
@@ -693,46 +604,31 @@ mod precondition_caching {
             uri::{form_decode_cow, percent_encode_cow, EncodeSet},
             Allow, HeaderMap, TypedHeader,
         };
-        let mut map = HeaderMap::new();
-        let allow = Allow::parse(b"GET, HEAD, OPTIONS").unwrap();
+        fn check_typed<'a, T>(map: &'a mut HeaderMap, v: T)
+        where
+            T: TypedHeader<'a> + PartialEq + core::fmt::Debug,
+            T::DecodeError: PartialEq + core::fmt::Debug,
+            T::EncodeError: PartialEq + core::fmt::Debug,
+        {
+            assert_eq!(map.typed_insert(&v), Ok(false));
+            assert_eq!(map.typed_try_get::<T>(), Ok(Some(v)));
+        }
         let cr = ContentRange::bytes(ResolvedByteRange { start: 0, end: 99 }, Some(200));
-        let dt = HttpDate::parse(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
-        let ra = RetryAfter::DelaySeconds(45);
-        let et = EntityTag { weak: true, tag: b"v2" };
-        let vary = Vary::parse(b"Accept-Encoding, Origin").unwrap();
-        let cc = CacheControl::default().with_public(true);
-        let mt = MediaType::parse(b"text/html; charset=utf-8").unwrap();
-        let acc = Accept::parse(b"application/json, text/plain;q=0.5").unwrap();
-        let al = AcceptLanguage::parse(b"en-US, en;q=0.8").unwrap();
-        let ce = ContentEncoding::parse(b"gzip, br").unwrap();
-        assert_eq!(map.typed_insert(&allow), Ok(false));
-        assert_eq!(map.typed_insert(&cr), Ok(false));
-        assert_eq!(map.typed_insert(&dt), Ok(false));
-        assert_eq!(map.typed_insert(&ra), Ok(false));
-        assert_eq!(map.typed_insert(&et), Ok(false));
-        assert_eq!(map.typed_insert(&vary), Ok(false));
-        assert_eq!(map.typed_insert(&cc), Ok(false));
-        assert_eq!(map.typed_insert(&mt), Ok(false));
-        assert_eq!(map.typed_insert(&acc), Ok(false));
-        assert_eq!(map.typed_insert(&al), Ok(false));
-        assert_eq!(map.typed_insert(&ce), Ok(false));
-        assert_eq!(map.typed_try_get::<Allow<'_>>(), Ok(Some(allow)));
-        assert_eq!(map.typed_try_get::<ContentRange>(), Ok(Some(cr)));
-        assert_eq!(map.typed_try_get::<HttpDate>(), Ok(Some(dt)));
-        assert_eq!(map.typed_try_get::<RetryAfter>(), Ok(Some(ra)));
-        assert_eq!(map.typed_try_get::<EntityTag<'_>>(), Ok(Some(et)));
-        assert_eq!(map.typed_try_get::<Vary<'_>>(), Ok(Some(vary)));
-        assert_eq!(map.typed_try_get::<CacheControl>(), Ok(Some(cc)));
-        assert_eq!(map.typed_try_get::<MediaType<'_>>(), Ok(Some(mt)));
-        assert_eq!(map.typed_try_get::<Accept<'_>>(), Ok(Some(acc)));
-        assert_eq!(map.typed_try_get::<AcceptLanguage<'_>>(), Ok(Some(al)));
-        assert_eq!(map.typed_try_get::<ContentEncoding<'_>>(), Ok(Some(ce)));
+        check_typed(&mut HeaderMap::new(), Allow::parse(b"GET, HEAD, OPTIONS").unwrap());
+        check_typed(&mut HeaderMap::new(), cr);
+        check_typed(&mut HeaderMap::new(), HttpDate::parse(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap());
+        check_typed(&mut HeaderMap::new(), RetryAfter::DelaySeconds(45));
+        check_typed(&mut HeaderMap::new(), EntityTag { weak: true, tag: b"v2" });
+        check_typed(&mut HeaderMap::new(), Vary::parse(b"Accept-Encoding, Origin").unwrap());
+        check_typed(&mut HeaderMap::new(), CacheControl::default().with_public(true));
+        check_typed(&mut HeaderMap::new(), MediaType::parse(b"text/html; charset=utf-8").unwrap());
+        check_typed(&mut HeaderMap::new(), Accept::parse(b"application/json, text/plain;q=0.5").unwrap());
+        check_typed(&mut HeaderMap::new(), AcceptLanguage::parse(b"en-US, en;q=0.8").unwrap());
+        check_typed(&mut HeaderMap::new(), ContentEncoding::parse(b"gzip, br").unwrap());
         // ByteSink encode parity with format_into + TypedHeader::encode.
         let mut v = Vec::new();
-        assert_eq!(<ContentRange as TypedHeader>::encode(&cr, &mut v), Ok(14));
-        assert_eq!(v, b"bytes 0-99/200".as_slice());
-        assert_eq!(percent_encode_cow(b"a b", EncodeSet::Unreserved).as_ref(), b"a%20b");
-        assert_eq!(form_decode_cow(b"a+b").unwrap().as_ref(), b"a b");
+        assert_eq!((<ContentRange as TypedHeader>::encode(&cr, &mut v), v.as_slice()), (Ok(14), b"bytes 0-99/200".as_slice()));
+        assert_eq!((percent_encode_cow(b"a b", EncodeSet::Unreserved).as_ref(), form_decode_cow(b"a+b").unwrap().as_ref()), (b"a%20b".as_slice(), b"a b".as_slice()));
     }
     #[test]
     fn offered_indexed_negotiation_and_combinable_headers() {

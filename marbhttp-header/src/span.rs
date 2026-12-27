@@ -965,39 +965,33 @@ fn scan_leading_empty_lines(buf: &[u8], limit: usize) -> Result<(usize, bool), S
     }
     Ok((pos, all_crlf))
 }
+const M4_GET: u32 = u32::from_le_bytes(*b"GET ");
+const M4_PUT: u32 = u32::from_le_bytes(*b"PUT ");
+const M4_POST: u32 = u32::from_le_bytes(*b"POST");
+const M4_HEAD: u32 = u32::from_le_bytes(*b"HEAD");
+const M4_DELE: u32 = u32::from_le_bytes(*b"DELE");
+const M4_PATC: u32 = u32::from_le_bytes(*b"PATC");
+const M4_TRAC: u32 = u32::from_le_bytes(*b"TRAC");
+const M4_OPTI: u32 = u32::from_le_bytes(*b"OPTI");
+const M4_CONN: u32 = u32::from_le_bytes(*b"CONN");
 #[inline(always)]
 pub(crate) fn match_known_method_u64(w8: u64) -> Option<(usize, usize, u8)> {
-    const GET: u32 = u32::from_le_bytes(*b"GET ");
-    const PUT: u32 = u32::from_le_bytes(*b"PUT ");
-    const POST: u32 = u32::from_le_bytes(*b"POST");
-    const HEAD: u32 = u32::from_le_bytes(*b"HEAD");
-    const DELE: u32 = u32::from_le_bytes(*b"DELE");
-    const PATC: u32 = u32::from_le_bytes(*b"PATC");
-    const TRAC: u32 = u32::from_le_bytes(*b"TRAC");
-    const OPTI: u32 = u32::from_le_bytes(*b"OPTI");
-    const CONN: u32 = u32::from_le_bytes(*b"CONN");
     match w8 as u32 {
-        GET => Some((3, 4, HeadMeta::METHOD_GET)),
-        PUT => Some((3, 4, HeadMeta::METHOD_PUT)),
-        POST if (w8 & 0xFF_FFFF_FFFF) == u64::from_le_bytes(*b"POST \0\0\0") => Some((4, 5, HeadMeta::METHOD_POST)),
-        HEAD if (w8 & 0xFF_FFFF_FFFF) == u64::from_le_bytes(*b"HEAD \0\0\0") => Some((4, 5, HeadMeta::METHOD_HEAD)),
-        DELE if (w8 & 0xFF_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"DELETE \0") => Some((6, 7, HeadMeta::METHOD_DELETE)),
-        PATC if (w8 & 0xFFFF_FFFF_FFFF) == u64::from_le_bytes(*b"PATCH \0\0") => Some((5, 6, HeadMeta::METHOD_PATCH)),
-        TRAC if (w8 & 0xFFFF_FFFF_FFFF) == u64::from_le_bytes(*b"TRACE \0\0") => Some((5, 6, HeadMeta::METHOD_TRACE)),
-        OPTI if w8 == u64::from_le_bytes(*b"OPTIONS ") => Some((7, 8, HeadMeta::METHOD_OPTIONS)),
-        CONN if w8 == u64::from_le_bytes(*b"CONNECT ") => Some((7, 8, HeadMeta::METHOD_CONNECT)),
+        M4_GET => Some((3, 4, HeadMeta::METHOD_GET)),
+        M4_PUT => Some((3, 4, HeadMeta::METHOD_PUT)),
+        M4_POST if (w8 & 0xFF_FFFF_FFFF) == u64::from_le_bytes(*b"POST \0\0\0") => Some((4, 5, HeadMeta::METHOD_POST)),
+        M4_HEAD if (w8 & 0xFF_FFFF_FFFF) == u64::from_le_bytes(*b"HEAD \0\0\0") => Some((4, 5, HeadMeta::METHOD_HEAD)),
+        M4_DELE if (w8 & 0xFF_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"DELETE \0") => Some((6, 7, HeadMeta::METHOD_DELETE)),
+        M4_PATC if (w8 & 0xFFFF_FFFF_FFFF) == u64::from_le_bytes(*b"PATCH \0\0") => Some((5, 6, HeadMeta::METHOD_PATCH)),
+        M4_TRAC if (w8 & 0xFFFF_FFFF_FFFF) == u64::from_le_bytes(*b"TRACE \0\0") => Some((5, 6, HeadMeta::METHOD_TRACE)),
+        M4_OPTI if w8 == u64::from_le_bytes(*b"OPTIONS ") => Some((7, 8, HeadMeta::METHOD_OPTIONS)),
+        M4_CONN if w8 == u64::from_le_bytes(*b"CONNECT ") => Some((7, 8, HeadMeta::METHOD_CONNECT)),
         _ => None,
     }
 }
 #[inline(always)]
 fn match_known_method_from_w4(buf: &[u8], pos: usize, w4: u32) -> Option<(usize, usize, u8)> {
-    const PUT: u32 = u32::from_le_bytes(*b"PUT ");
-    const POST: u32 = u32::from_le_bytes(*b"POST");
-    const HEAD: u32 = u32::from_le_bytes(*b"HEAD");
-    const DELE: u32 = u32::from_le_bytes(*b"DELE");
-    const PATC: u32 = u32::from_le_bytes(*b"PATC");
-    const TRAC: u32 = u32::from_le_bytes(*b"TRAC");
-    if w4 == PUT {
+    if w4 == M4_PUT {
         return Some((3, 4, HeadMeta::METHOD_PUT));
     }
     let rem = buf.len() - pos;
@@ -1005,11 +999,11 @@ fn match_known_method_from_w4(buf: &[u8], pos: usize, w4: u32) -> Option<(usize,
         return match_known_method_u64(crate::simd::read_le_u64(buf, pos));
     }
     match w4 {
-        POST if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_POST)),
-        HEAD if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_HEAD)),
-        PATC if rem >= 6 && buf[pos + 4..pos + 6] == *b"H " => Some((5, 6, HeadMeta::METHOD_PATCH)),
-        TRAC if rem >= 6 && buf[pos + 4..pos + 6] == *b"E " => Some((5, 6, HeadMeta::METHOD_TRACE)),
-        DELE if rem >= 7 && buf[pos + 4..pos + 7] == *b"TE " => Some((6, 7, HeadMeta::METHOD_DELETE)),
+        M4_POST if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_POST)),
+        M4_HEAD if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_HEAD)),
+        M4_PATC if rem >= 6 && buf[pos + 4..pos + 6] == *b"H " => Some((5, 6, HeadMeta::METHOD_PATCH)),
+        M4_TRAC if rem >= 6 && buf[pos + 4..pos + 6] == *b"E " => Some((5, 6, HeadMeta::METHOD_TRACE)),
+        M4_DELE if rem >= 7 && buf[pos + 4..pos + 7] == *b"TE " => Some((6, 7, HeadMeta::METHOD_DELETE)),
         _ => None,
     }
 }

@@ -412,41 +412,48 @@ fn auth_simd_token68_and_chunked_basic_boundaries() {
 fn proxy_header_appenders_reject_malformed_existing() {
     let (mut hop, via_hop, mut buf) = (ForwardedElement::empty(), ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None }, [0u8; 128]);
     hop.for_node = Some(Node { id: NodeId::Ipv4(b"10.0.0.1"), port: None });
-    for &(bad, err) in &[
-        (b"for=\"unclosed".as_slice(), ForwardedError::InvalidSyntax),
-        (b"for=192.0.2.1,", ForwardedError::Empty),
-        (b"for=192.0.2.1\r\n", ForwardedError::InvalidSyntax),
-        (b"for=not-an-ip", ForwardedError::InvalidNode),
-        (b"for=1.1.1.1;for=2.2.2.2", ForwardedError::InvalidSyntax),
-        (b"for=192.0.2.1;ext=\"a\x00b\"", ForwardedError::InvalidSyntax),
-    ] {
-        let mut sink = SliceSink::new(&mut buf);
-        sink.try_extend_from_slice(b"keep").unwrap();
-        assert_eq!((append_forwarded(Some(bad), &hop, &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice()));
+    fn check_err(buf: &mut [u8], cases: &[(&[u8], ForwardedError)], f: impl Fn(&[u8], &mut SliceSink<'_>) -> Result<usize, ForwardedError>) {
+        for &(bad, err) in cases {
+            let mut sink = SliceSink::new(buf);
+            sink.try_extend_from_slice(b"keep").unwrap();
+            assert_eq!((f(bad, &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice()));
+        }
     }
-    for &(bad, err) in &[
-        (b"bogus".as_slice(), ForwardedError::InvalidNode),
-        (b"192.0.2.1,", ForwardedError::Empty),
-        (b"192.0.2.1, bogus", ForwardedError::InvalidNode),
-        (b"\"unclosed", ForwardedError::InvalidNode),
-        (b"192.0.2.1\r\n", ForwardedError::InvalidNode),
-        (b"192.0.2.1, , 10.0.0.2", ForwardedError::InvalidNode),
-    ] {
-        let mut sink = SliceSink::new(&mut buf);
-        sink.try_extend_from_slice(b"keep").unwrap();
-        assert_eq!((append_x_forwarded_for(Some(bad), b"10.0.0.1", &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice()));
-    }
-    for &(bad, err) in &[
-        (b"1.1 proxy (unclosed".as_slice(), ForwardedError::InvalidVia),
-        (b"1.1 proxy,", ForwardedError::Empty),
-        (b"1.1", ForwardedError::InvalidVia),
-        (b"1.1 proxy\r\n", ForwardedError::InvalidVia),
-        (b"1.1 proxy (ok) extra", ForwardedError::InvalidVia),
-    ] {
-        let mut sink = SliceSink::new(&mut buf);
-        sink.try_extend_from_slice(b"keep").unwrap();
-        assert_eq!((append_via(Some(bad), &via_hop, &mut sink), sink.as_slice()), (Err(err), b"keep".as_slice()));
-    }
+    check_err(
+        &mut buf,
+        &[
+            (b"for=\"unclosed", ForwardedError::InvalidSyntax),
+            (b"for=192.0.2.1,", ForwardedError::Empty),
+            (b"for=192.0.2.1\r\n", ForwardedError::InvalidSyntax),
+            (b"for=not-an-ip", ForwardedError::InvalidNode),
+            (b"for=1.1.1.1;for=2.2.2.2", ForwardedError::InvalidSyntax),
+            (b"for=192.0.2.1;ext=\"a\x00b\"", ForwardedError::InvalidSyntax),
+        ],
+        |bad, s| append_forwarded(Some(bad), &hop, s),
+    );
+    check_err(
+        &mut buf,
+        &[
+            (b"bogus", ForwardedError::InvalidNode),
+            (b"192.0.2.1,", ForwardedError::Empty),
+            (b"192.0.2.1, bogus", ForwardedError::InvalidNode),
+            (b"\"unclosed", ForwardedError::InvalidNode),
+            (b"192.0.2.1\r\n", ForwardedError::InvalidNode),
+            (b"192.0.2.1, , 10.0.0.2", ForwardedError::InvalidNode),
+        ],
+        |bad, s| append_x_forwarded_for(Some(bad), b"10.0.0.1", s),
+    );
+    check_err(
+        &mut buf,
+        &[
+            (b"1.1 proxy (unclosed", ForwardedError::InvalidVia),
+            (b"1.1 proxy,", ForwardedError::Empty),
+            (b"1.1", ForwardedError::InvalidVia),
+            (b"1.1 proxy\r\n", ForwardedError::InvalidVia),
+            (b"1.1 proxy (ok) extra", ForwardedError::InvalidVia),
+        ],
+        |bad, s| append_via(Some(bad), &via_hop, s),
+    );
     let mut sink = SliceSink::new(&mut buf);
     append_forwarded(Some(b" \t "), &hop, &mut sink).unwrap();
     assert_eq!(sink.as_slice(), b"for=10.0.0.1");

@@ -1036,82 +1036,56 @@ mod uri_rfc_guards {
     #[test]
     fn uri_normalize_path_overlap_and_deep_boundaries() {
         use marbhttp_header_secure::uri::{normalize_path, Decoded, UriNormalizeError};
+        let mut out = [0u8; 64];
+        let mk_path = |len: usize, fill: u8| {
+            let mut p = vec![fill; len];
+            p[0] = b'/';
+            p
+        };
         // Lengths 7..=17 clean paths (exercise 8..15 overlapping 2x8B SWAR path and 16B chunk boundary)
         for len in 7..=17 {
-            let mut p = vec![b'a'; len];
-            p[0] = b'/';
-            let mut out = [0u8; 64];
-            let mut sink = SliceSink::new(&mut out);
-            let res = normalize_path(&p, &mut sink).unwrap();
-            assert_eq!(res, Decoded::Borrowed(p.as_slice()), "clean len={len}");
+            let p = mk_path(len, b'a');
+            assert_eq!(normalize_path(&p, &mut SliceSink::new(&mut out)).unwrap(), Decoded::Borrowed(p.as_slice()), "clean len={len}");
         }
         // /.hidden at lengths 8..=16 (dot not a dot-segment)
         for len in 8..=16 {
-            let mut p = vec![b'x'; len];
-            p[0] = b'/';
+            let mut p = mk_path(len, b'x');
             p[1] = b'.';
-            let mut out = [0u8; 64];
-            let mut sink = SliceSink::new(&mut out);
-            assert_eq!(normalize_path(&p, &mut sink).unwrap(), Decoded::Borrowed(p.as_slice()), "hidden len={len}");
+            assert_eq!(normalize_path(&p, &mut SliceSink::new(&mut out)).unwrap(), Decoded::Borrowed(p.as_slice()), "hidden len={len}");
         }
         // Dirty bytes placed at every position across 8..=16 overlap boundary
         for len in 8..=16 {
             for pos in 1..len {
-                // Literal NUL -> EmbeddedNul
-                let mut p = vec![b'a'; len];
-                p[0] = b'/';
+                let mut p = mk_path(len, b'a');
                 p[pos] = 0x00;
-                let mut out = [0u8; 64];
                 assert_eq!(normalize_path(&p, &mut SliceSink::new(&mut out)), Err(UriNormalizeError::EmbeddedNul), "nul len={len} pos={pos}");
-                // Double slash -> collapsed
                 if pos + 1 < len {
-                    let mut p = vec![b'a'; len];
-                    p[0] = b'/';
-                    p[pos] = b'/';
-                    p[pos + 1] = b'/';
-                    let mut out = [0u8; 64];
-                    let mut sink = SliceSink::new(&mut out);
-                    assert_eq!(normalize_path(&p, &mut sink).unwrap(), Decoded::Written(len - if pos == 1 { 2 } else { 1 }), "double slash len={len} pos={pos}");
+                    let mut p = mk_path(len, b'a');
+                    (p[pos], p[pos + 1]) = (b'/', b'/');
+                    assert_eq!(normalize_path(&p, &mut SliceSink::new(&mut out)).unwrap(), Decoded::Written(len - if pos == 1 { 2 } else { 1 }), "double slash len={len} pos={pos}");
                 }
-                // Dot-segment "/." at end or "/./" -> normalized
                 if pos + 2 < len {
-                    let mut p = vec![b'a'; len];
-                    p[0] = b'/';
-                    p[pos] = b'/';
-                    p[pos + 1] = b'.';
-                    p[pos + 2] = b'/';
-                    let mut out = [0u8; 64];
-                    let mut sink = SliceSink::new(&mut out);
-                    assert!(matches!(normalize_path(&p, &mut sink).unwrap(), Decoded::Written(_)), "dotseg len={len} pos={pos}");
-                }
-                // Percent-encoded %41 -> 'A' and %00 -> EmbeddedNul
-                if pos + 2 < len {
-                    let mut p = vec![b'a'; len];
-                    p[0] = b'/';
-                    p[pos] = b'%';
-                    p[pos + 1] = b'4';
-                    p[pos + 2] = b'1';
-                    let mut out = [0u8; 64];
+                    let mut p = mk_path(len, b'a');
+                    p[pos..pos + 3].copy_from_slice(b"/./");
+                    assert!(matches!(normalize_path(&p, &mut SliceSink::new(&mut out)).unwrap(), Decoded::Written(_)), "dotseg len={len} pos={pos}");
+                    p[pos..pos + 3].copy_from_slice(b"%41");
                     let mut sink = SliceSink::new(&mut out);
                     normalize_path(&p, &mut sink).unwrap();
                     assert!(sink.as_slice().contains(&b'A'), "pct len={len} pos={pos}");
-                    p[pos + 1] = b'0';
-                    p[pos + 2] = b'0';
+                    p[pos + 1..pos + 3].copy_from_slice(b"00");
                     assert_eq!(normalize_path(&p, &mut SliceSink::new(&mut out)), Err(UriNormalizeError::EmbeddedNul), "pct nul len={len} pos={pos}");
                 }
             }
         }
         // Deep-path boundaries: 510, 511, 512 bytes (255, 256, 257 segments)
-        let p255: Vec<u8> = b"/a".repeat(255); // len 510, 255 segments -> OK
-        let p256: Vec<u8> = b"/a".repeat(256); // len 512, 256 segments -> OK
-        let p257: Vec<u8> = b"/a".repeat(257); // len 514, 257 segments -> PathTooDeep
+        let (p255, p256, p257) = (b"/a".repeat(255), b"/a".repeat(256), b"/a".repeat(257));
         let mut p511 = b"/a".repeat(255);
-        p511.push(b'b'); // len 511 -> OK
-        let mut out = vec![0u8; 1024];
-        assert_eq!(normalize_path(&p255, &mut SliceSink::new(&mut out)).unwrap(), Decoded::Borrowed(p255.as_slice()));
-        assert_eq!(normalize_path(&p511, &mut SliceSink::new(&mut out)).unwrap(), Decoded::Borrowed(p511.as_slice()));
-        assert_eq!(normalize_path(&p256, &mut SliceSink::new(&mut out)).unwrap(), Decoded::Borrowed(p256.as_slice()));
-        assert_eq!(normalize_path(&p257, &mut SliceSink::new(&mut out)), Err(UriNormalizeError::PathTooDeep));
+        p511.push(b'b');
+        let mut big = vec![0u8; 1024];
+        for ok in [&p255, &p511, &p256] {
+            assert_eq!(normalize_path(ok, &mut SliceSink::new(&mut big)).unwrap(), Decoded::Borrowed(ok.as_slice()));
+        }
+        assert_eq!(normalize_path(&p257, &mut SliceSink::new(&mut big)), Err(UriNormalizeError::PathTooDeep));
     }
 
     #[cfg(feature = "alloc")]
@@ -1133,19 +1107,21 @@ mod uri_rfc_guards {
         // Character set differences across all 5 EncodeSet variants.
         let sample = b"a b/c?d:e@f!$&'()*+,;=%\x00\xFF";
         let mut out = Vec::new();
-        assert_eq!(percent_encode(sample, EncodeSet::Unreserved, &mut out), Ok(Decoded::Written(out.len())));
-        assert_eq!(out.len(), percent_encoded_len(sample, EncodeSet::Unreserved));
+        assert_eq!((percent_encode(sample, EncodeSet::Unreserved, &mut out), out.len()), (Ok(Decoded::Written(out.len())), percent_encoded_len(sample, EncodeSet::Unreserved)));
         assert_eq!(out, b"a%20b%2Fc%3Fd%3Ae%40f%21%24%26%27%28%29%2A%2B%2C%3B%3D%25%00%FF");
-        assert_eq!(percent_encode_cow(sample, EncodeSet::PathSegment).as_ref(), b"a%20b%2Fc%3Fd:e@f!$&'()*+,;=%25%00%FF");
-        assert_eq!(percent_encode_cow(sample, EncodeSet::Path).as_ref(), b"a%20b/c%3Fd:e@f!$&'()*+,;=%25%00%FF");
-        assert_eq!(percent_encode_cow(sample, EncodeSet::Query).as_ref(), b"a%20b/c?d:e@f!$&'()*+,;=%25%00%FF");
-        assert_eq!(percent_encode_cow(sample, EncodeSet::Userinfo).as_ref(), b"a%20b%2Fc%3Fd:e%40f!$&'()*+,;=%25%00%FF");
+        for (set, exp) in [
+            (EncodeSet::PathSegment, b"a%20b%2Fc%3Fd:e@f!$&'()*+,;=%25%00%FF".as_slice()),
+            (EncodeSet::Path, b"a%20b/c%3Fd:e@f!$&'()*+,;=%25%00%FF"),
+            (EncodeSet::Query, b"a%20b/c?d:e@f!$&'()*+,;=%25%00%FF"),
+            (EncodeSet::Userinfo, b"a%20b%2Fc%3Fd:e%40f!$&'()*+,;=%25%00%FF"),
+        ] {
+            assert_eq!(percent_encode_cow(sample, set).as_ref(), exp);
+        }
 
         // Overflow rollback on SliceSink.
         let mut tiny = [0u8; 4];
         let mut sink = SliceSink::new(&mut tiny);
-        assert_eq!(percent_encode(b"a b", EncodeSet::Unreserved, &mut sink), Err(SinkOverflow));
-        assert_eq!(sink.as_slice().len(), 0);
+        assert_eq!((percent_encode(b"a b", EncodeSet::Unreserved, &mut sink), sink.as_slice().len()), (Err(SinkOverflow), 0));
 
         // WHATWG form_decode: '+' -> ' ', '%2B' -> '+', zero-copy borrowed when clean, percent_decode keeps '+' literal.
         assert_eq!(form_decode(b"hello_world", &mut SliceSink::new(&mut buf)), Ok(Decoded::Borrowed(b"hello_world".as_slice())));
@@ -1153,29 +1129,19 @@ mod uri_rfc_guards {
         assert_eq!(form_decode_slice(b"a+b%2Bc%20d", &mut buf), Ok(b"a b+c d".as_slice()));
         assert_eq!(form_decode_cow(b"a+b%2Bc+d").unwrap().as_ref(), b"a b+c d");
         assert_eq!(percent_decode_slice(b"a+b%2Bc", &mut buf), Ok(b"a+b+c".as_slice()));
-        assert_eq!(form_decode_slice(b"a%ZZb", &mut buf), Err(UriNormalizeError::InvalidPercentEncoding));
-        assert_eq!(form_decode_slice(b"a%00b", &mut buf), Err(UriNormalizeError::EmbeddedNul));
-        assert_eq!(form_decode_slice(b"a\0b", &mut buf), Err(UriNormalizeError::EmbeddedNul));
+        for &(raw, err) in &[(b"a%ZZb".as_slice(), UriNormalizeError::InvalidPercentEncoding), (b"a%00b", UriNormalizeError::EmbeddedNul), (b"a\0b", UriNormalizeError::EmbeddedNul)] {
+            assert_eq!(form_decode_slice(raw, &mut buf), Err(err));
+        }
         assert_eq!(form_decode_slice(b"a+b+c", &mut tiny), Err(UriNormalizeError::BufferTooSmall));
 
         // SIMD/SWAR boundary lengths (0, 7, 8, 15, 16, 17, 31, 32, 33) across all 5 EncodeSets & rare safe bytes.
-        let sets = [EncodeSet::Unreserved, EncodeSet::PathSegment, EncodeSet::Path, EncodeSet::Query, EncodeSet::Userinfo];
-        for set in sets {
-            let rare_safe: &[u8] = match set {
-                EncodeSet::Unreserved => b"~-._",
-                EncodeSet::PathSegment => b"!$@~",
-                EncodeSet::Path => b"/!$@~",
-                EncodeSet::Query => b"/?!$@~",
-                EncodeSet::Userinfo => b"!$:~",
-            };
+        let mut big = [0u8; 128];
+        for (set, rare_safe) in [(EncodeSet::Unreserved, b"~-._".as_slice()), (EncodeSet::PathSegment, b"!$@~"), (EncodeSet::Path, b"/!$@~"), (EncodeSet::Query, b"/?!$@~"), (EncodeSet::Userinfo, b"!$:~")] {
             for len in [0usize, 7, 8, 15, 16, 17, 31, 32, 33] {
                 let mut clean_in = vec![b'a'; len];
-                for (i, &b) in rare_safe.iter().enumerate() {
-                    if i < len {
-                        clean_in[len - 1 - i] = b;
-                    }
+                for (i, &b) in rare_safe.iter().enumerate().take(len) {
+                    clean_in[len - 1 - i] = b;
                 }
-                let mut big = [0u8; 128];
                 assert_eq!(percent_encode(&clean_in, set, &mut SliceSink::new(&mut big)), Ok(Decoded::Borrowed(clean_in.as_slice())), "set={set:?} len={len}");
                 assert!(matches!(percent_encode_cow(&clean_in, set), std::borrow::Cow::Borrowed(s) if s == clean_in.as_slice()));
                 if len > 0 {
@@ -1183,8 +1149,7 @@ mod uri_rfc_guards {
                         let mut dirty = clean_in.clone();
                         dirty[pos] = b' ';
                         let cow = percent_encode_cow(&dirty, set);
-                        assert!(matches!(cow, std::borrow::Cow::Owned(_)), "set={set:?} len={len} pos={pos}");
-                        assert_eq!(cow.len(), len + 2);
+                        assert!(matches!(cow, std::borrow::Cow::Owned(_)) && cow.len() == len + 2, "set={set:?} len={len} pos={pos}");
                         assert_eq!(percent_decode_slice(cow.as_ref(), &mut big).unwrap(), dirty.as_slice());
                     }
                 }
@@ -1194,26 +1159,24 @@ mod uri_rfc_guards {
         // form_decode SIMD/SWAR boundary lengths & dirty-byte precedence ('%'/'+' before and after NUL).
         for len in [0usize, 7, 8, 15, 16, 17, 31, 32, 33] {
             let clean_in = vec![b'x'; len];
-            let mut big = [0u8; 128];
             assert_eq!(form_decode(&clean_in, &mut SliceSink::new(&mut big)), Ok(Decoded::Borrowed(clean_in.as_slice())));
             if len > 0 {
                 for pos in [0, len / 2, len - 1] {
-                    let mut plus_in = clean_in.clone();
-                    plus_in[pos] = b'+';
-                    let mut expected = clean_in.clone();
-                    expected[pos] = b' ';
+                    let (mut plus_in, mut expected, mut nul_in) = (clean_in.clone(), clean_in.clone(), clean_in.clone());
+                    (plus_in[pos], expected[pos], nul_in[pos]) = (b'+', b' ', 0);
                     assert_eq!(form_decode_slice(&plus_in, &mut big).unwrap(), expected.as_slice());
-                    let mut nul_in = clean_in.clone();
-                    nul_in[pos] = 0;
                     assert_eq!(form_decode_slice(&nul_in, &mut big), Err(UriNormalizeError::EmbeddedNul));
                 }
             }
         }
-        let mut big = [0u8; 128];
-        assert_eq!(form_decode_slice(b"0123456789abcdef%ZZ\0", &mut big), Err(UriNormalizeError::InvalidPercentEncoding));
-        assert_eq!(form_decode_slice(b"0123456789abcdef\0%ZZ", &mut big), Err(UriNormalizeError::EmbeddedNul));
-        assert_eq!(form_decode_slice(b"0123456789abcdef+\0", &mut big), Err(UriNormalizeError::EmbeddedNul));
-        assert_eq!(form_decode_slice(b"0123456789abcdef\0+", &mut big), Err(UriNormalizeError::EmbeddedNul));
+        for &(raw, err) in &[
+            (b"0123456789abcdef%ZZ\0".as_slice(), UriNormalizeError::InvalidPercentEncoding),
+            (b"0123456789abcdef\0%ZZ", UriNormalizeError::EmbeddedNul),
+            (b"0123456789abcdef+\0", UriNormalizeError::EmbeddedNul),
+            (b"0123456789abcdef\0+", UriNormalizeError::EmbeddedNul),
+        ] {
+            assert_eq!(form_decode_slice(raw, &mut big), Err(err));
+        }
     }
     #[test]
     fn uri_builder_and_rfc3986_reference_resolution() {
