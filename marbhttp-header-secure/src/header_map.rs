@@ -143,6 +143,10 @@ enum VacantLoc {
     Known(KnownHeader),
     Custom(u64, Option<usize>),
 }
+#[inline(always)]
+fn has_ascii_upper(s: &[u8]) -> bool {
+    s.iter().any(u8::is_ascii_uppercase)
+}
 #[derive(Clone, Copy)]
 struct ExtendSnap {
     buf_len: usize,
@@ -152,6 +156,7 @@ struct ExtendSnap {
     len: usize,
     wire_bytes: usize,
     may_have_underscore: bool,
+    may_have_custom_uppercase: bool,
     contiguous: bool,
     sec_mask: u8,
     max_name_len: u32,
@@ -242,6 +247,7 @@ pub struct HeaderMap {
     custom_table: KeyTable<false>,
     custom_chains: Vec<(u32, u32)>,
     may_have_underscore: bool,
+    may_have_custom_uppercase: bool,
     contiguous: bool,
     sec_mask: u8,
     max_name_len: u32,
@@ -285,6 +291,14 @@ pub struct HeaderMapFlagsIter<'a> {
 #[doc = "Insertion-order iterator yielding `(name, value, IndexingMode)` tuples from a [`HeaderMap`]."]
 #[derive(Clone, Debug)]
 pub struct HeaderMapIndexingIter<'a> {
+    map: &'a HeaderMap,
+    cur: u32,
+    rem: usize,
+}
+#[doc = "Insertion-order outbound iterator yielding `(name, value, Option<KnownHeader>, sensitive)` tuples where known header names are canonical lowercase."]
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct HeaderMapOutboundIter<'a> {
     map: &'a HeaderMap,
     cur: u32,
     rem: usize,
@@ -353,6 +367,7 @@ impl HeaderMap {
             custom_table: KeyTable::new(),
             custom_chains: Vec::new(),
             may_have_underscore: false,
+            may_have_custom_uppercase: false,
             contiguous: true,
             sec_mask: 0,
             max_name_len: 0,
@@ -374,6 +389,7 @@ impl HeaderMap {
             custom_table: KeyTable::with_seed(seed),
             custom_chains: Vec::new(),
             may_have_underscore: false,
+            may_have_custom_uppercase: false,
             contiguous: true,
             sec_mask: 0,
             max_name_len: 0,
@@ -460,7 +476,7 @@ impl HeaderMap {
     #[inline(never)]
     fn rebuild_tables_from_order(&mut self) {
         self.clear_tables();
-        let (mut cur, mut sec_mask, mut has_us, mut max_n, mut max_v) = (self.order.head().unwrap_or(ORDER_NONE), 0u8, false, 0u32, 0u32);
+        let (mut cur, mut sec_mask, mut has_us, mut has_up, mut max_n, mut max_v) = (self.order.head().unwrap_or(ORDER_NONE), 0u8, false, false, 0u32, 0u32);
         while cur != ORDER_NONE {
             let e = self.entries[cur as usize];
             (max_n, max_v) = (max_n.max(e.name.len), max_v.max(e.value.len));
@@ -470,6 +486,7 @@ impl HeaderMap {
             } else {
                 let n = e.name.as_slice(&self.buf);
                 has_us |= n.contains(&b'_');
+                has_up |= has_ascii_upper(n);
                 let (slot, ex) = insert_custom_key(&mut self.custom_table, &mut self.custom_chains, n, &self.entries, &self.buf);
                 (EntryLoc::Custom(slot), ex)
             };
@@ -478,7 +495,7 @@ impl HeaderMap {
             self.link_into_chain(loc, cur, tail, !existed);
             cur = e.order.next;
         }
-        (self.sec_mask, self.may_have_underscore, self.max_name_len, self.max_val_len) = (sec_mask, has_us, max_n, max_v);
+        (self.sec_mask, self.may_have_underscore, self.may_have_custom_uppercase, self.max_name_len, self.max_val_len) = (sec_mask, has_us, has_up, max_n, max_v);
     }
     #[cold]
     #[inline(never)]
@@ -504,8 +521,8 @@ impl HeaderMap {
         self.entries.truncate(snap.entries_len);
         self.entries[old_tail as usize].order.next = ORDER_NONE;
         self.buf.truncate(snap.buf_len);
-        (self.order, self.free_head, self.len, self.wire_bytes, self.may_have_underscore, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) =
-            (snap.order, snap.free_head, snap.len, snap.wire_bytes, snap.may_have_underscore, snap.contiguous, snap.sec_mask, snap.max_name_len, snap.max_val_len);
+        (self.order, self.free_head, self.len, self.wire_bytes, self.may_have_underscore, self.may_have_custom_uppercase, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) =
+            (snap.order, snap.free_head, snap.len, snap.wire_bytes, snap.may_have_underscore, snap.may_have_custom_uppercase, snap.contiguous, snap.sec_mask, snap.max_name_len, snap.max_val_len);
         self.rebuild_tables_from_order();
     }
     #[doc = "Validates and appends parsed [`Header`] spans referencing `buf` atomically (no mutation on error)."]
@@ -529,11 +546,14 @@ impl HeaderMap {
             ensure!(total_bytes <= u32::MAX as u64, SecureError::TooLarge);
             self.buf.reserve(total_bytes as usize);
             self.entries.reserve(headers.len());
-            let (mut has_us, mut sec_mask) = (false, 0u8);
+            let (mut has_us, mut has_up, mut sec_mask) = (false, false, 0u8);
             let res: Result<(), SecureError> = headers.iter().enumerate().try_for_each(|(i, h)| {
                 let (n, v, known, us) = Self::validate_hdr_span(buf, h)?;
                 let sens = is_sensitive(i);
                 has_us |= us;
+                if known.is_none() {
+                    has_up |= has_ascii_upper(n);
+                }
                 let noff = self.buf.len() as u32;
                 self.buf.extend_from_slice(n);
                 let voff = self.buf.len() as u32;
@@ -562,7 +582,8 @@ impl HeaderMap {
                 return res;
             }
             self.order = IntrusiveList::from_raw(0, (headers.len() - 1) as u32);
-            (self.wire_bytes, self.may_have_underscore, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) = (total_bytes as usize + headers.len() * 4, has_us, true, sec_mask, max_n, max_v);
+            (self.wire_bytes, self.may_have_underscore, self.may_have_custom_uppercase, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) =
+                (total_bytes as usize + headers.len() * 4, has_us, has_up, true, sec_mask, max_n, max_v);
             return Ok(());
         }
         let snap = ExtendSnap {
@@ -573,6 +594,7 @@ impl HeaderMap {
             len: self.len,
             wire_bytes: self.wire_bytes,
             may_have_underscore: self.may_have_underscore,
+            may_have_custom_uppercase: self.may_have_custom_uppercase,
             contiguous: self.contiguous,
             sec_mask: self.sec_mask,
             max_name_len: self.max_name_len,
@@ -584,6 +606,9 @@ impl HeaderMap {
             ensure!(self.buf.len().checked_add(n.len()).and_then(|s| s.checked_add(v.len())).is_some_and(|s| s <= u32::MAX as usize), SecureError::TooLarge);
             ensure!(self.free_head != SLOT_NONE || self.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
             self.may_have_underscore |= us;
+            if known.is_none() {
+                self.may_have_custom_uppercase |= has_ascii_upper(n);
+            }
             self.push_validated(known, n, v, false, is_sensitive(i));
             Ok(())
         });
@@ -630,6 +655,36 @@ impl HeaderMap {
     pub(crate) const fn max_val_len(&self) -> usize {
         self.max_val_len as usize
     }
+    #[doc = "Returns the tracked upper bound on stored header name lengths for outbound fast paths."]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn _max_name_len(&self) -> usize {
+        self.max_name_len as usize
+    }
+    #[doc = "Returns the tracked upper bound on stored header value lengths for outbound fast paths."]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn _max_value_len(&self) -> usize {
+        self.max_val_len as usize
+    }
+    #[doc = "Returns `true` if any custom header name in this map may contain an underscore (`_`)."]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn _may_have_underscore(&self) -> bool {
+        self.may_have_underscore
+    }
+    #[doc = "Returns `true` if all custom (non-[`KnownHeader`]) header names in this map are guaranteed lowercase ASCII."]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn _all_custom_names_lowercase(&self) -> bool {
+        !self.may_have_custom_uppercase
+    }
+    #[doc = "Returns an insertion-order iterator yielding `(name, value, Option<KnownHeader>, sensitive)` where known header names are pre-lowercased."]
+    #[doc(hidden)]
+    #[inline]
+    pub fn _iter_outbound(&self) -> HeaderMapOutboundIter<'_> {
+        HeaderMapOutboundIter { map: self, cur: self.order.head().unwrap_or(ORDER_NONE), rem: self.len }
+    }
     #[inline(always)]
     pub(crate) fn for_each_known_entry<'a>(&'a self, kh: KnownHeader, mut f: impl FnMut(&'a [u8], &'a [u8]) -> bool) -> bool {
         let mut cur = self.known_head(kh.index());
@@ -661,8 +716,8 @@ impl HeaderMap {
             return;
         }
         self.clear_tables();
-        (self.order, self.free_head, self.len, self.wire_bytes, self.may_have_underscore, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) =
-            (IntrusiveList::EMPTY, SLOT_NONE, 0, 0, false, true, 0, 0, 0);
+        (self.order, self.free_head, self.len, self.wire_bytes, self.may_have_underscore, self.may_have_custom_uppercase, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) =
+            (IntrusiveList::EMPTY, SLOT_NONE, 0, 0, false, false, true, 0, 0, 0);
         self.entries.clear();
         self.buf.clear();
     }
@@ -857,6 +912,7 @@ impl HeaderMap {
             self.free_head = SLOT_NONE;
             self.wire_bytes = 0;
             self.may_have_underscore = false;
+            self.may_have_custom_uppercase = false;
             self.contiguous = true;
             self.sec_mask = 0;
             self.max_name_len = 0;
@@ -1018,7 +1074,7 @@ impl HeaderMap {
     fn compact_tracking(&mut self, track_custom_head: Option<u32>) -> Option<usize> {
         let (mut new_buf, mut new_entries) = (Vec::with_capacity(self.wire_bytes.saturating_sub(self.len * 4)), Vec::<Slot>::with_capacity(self.len));
         self.clear_tables();
-        let (mut cur, mut max_n, mut max_v, mut has_us, mut sec_mask, mut tracked) = (self.order.head().unwrap_or(ORDER_NONE), 0u32, 0u32, false, 0u8, None);
+        let (mut cur, mut max_n, mut max_v, mut has_us, mut has_up, mut sec_mask, mut tracked) = (self.order.head().unwrap_or(ORDER_NONE), 0u32, 0u32, false, false, 0u8, None);
         while cur != ORDER_NONE {
             let e = self.entries[cur as usize];
             let (n, v) = (e.name.as_slice(&self.buf), e.value.as_slice(&self.buf));
@@ -1033,6 +1089,7 @@ impl HeaderMap {
                 self.register_known(kid_u8 as usize, &mut sec_mask)
             } else {
                 has_us |= n.contains(&b'_');
+                has_up |= has_ascii_upper(n);
                 let (slot, ex) = insert_custom_key(&mut self.custom_table, &mut self.custom_chains, n, &new_entries, &new_buf);
                 if track_custom_head == Some(cur) {
                     tracked = Some(slot);
@@ -1043,8 +1100,8 @@ impl HeaderMap {
             cur = e.order.next;
         }
         let new_order = if new_entries.is_empty() { IntrusiveList::EMPTY } else { IntrusiveList::from_raw(0, (new_entries.len() - 1) as u32) };
-        (self.buf, self.entries, self.order, self.free_head, self.contiguous, self.may_have_underscore, self.sec_mask, self.max_name_len, self.max_val_len) =
-            (new_buf, new_entries, new_order, SLOT_NONE, true, has_us, sec_mask, max_n, max_v);
+        (self.buf, self.entries, self.order, self.free_head, self.contiguous, self.may_have_underscore, self.may_have_custom_uppercase, self.sec_mask, self.max_name_len, self.max_val_len) =
+            (new_buf, new_entries, new_order, SLOT_NONE, true, has_us, has_up, sec_mask, max_n, max_v);
         tracked
     }
     #[cold]
@@ -1078,6 +1135,9 @@ impl HeaderMap {
         }
         ensure!(self.free_head != SLOT_NONE || self.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
         self.may_have_underscore |= has_us;
+        if known.is_none() {
+            self.may_have_custom_uppercase |= has_ascii_upper(raw_name);
+        }
         let res = self.push_validated(known, raw_name, value, replace, sensitive);
         if replace && res.0 {
             self.maybe_compact();
@@ -1158,6 +1218,9 @@ impl HeaderMap {
                 crate::TypedInsertError::Header(SecureError::TooLarge)
             );
             self.may_have_underscore |= has_us;
+            if known.is_none() {
+                self.may_have_custom_uppercase |= has_ascii_upper(raw_name);
+            }
             let (existed, _) = self.push_validated(known, raw_name, &tail, replace, false);
             if replace && existed {
                 self.maybe_compact();
@@ -1169,6 +1232,9 @@ impl HeaderMap {
             return Err(crate::TypedInsertError::Header(SecureError::TooLarge));
         }
         self.may_have_underscore |= has_us;
+        if known.is_none() {
+            self.may_have_custom_uppercase |= has_ascii_upper(raw_name);
+        }
         let (loc, existed, known_id) = if let Some(kh) = known {
             let ki = kh.index();
             let mut sm = self.sec_mask;
@@ -1234,7 +1300,7 @@ impl HeaderMap {
         if self.len == 0 {
             self.entries.clear();
             self.buf.clear();
-            (self.free_head, self.may_have_underscore, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) = (SLOT_NONE, false, true, 0, 0, 0);
+            (self.free_head, self.may_have_underscore, self.may_have_custom_uppercase, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) = (SLOT_NONE, false, false, true, 0, 0, 0);
         } else if COMPACT {
             self.maybe_compact();
         }
@@ -1410,6 +1476,9 @@ impl<'a, K: HeaderKey> VacantEntry<'a, K> {
         }
         ensure!(self.map.free_head != SLOT_NONE || self.map.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
         self.map.may_have_underscore |= has_us;
+        if matches!(self.loc, VacantLoc::Custom(..)) {
+            self.map.may_have_custom_uppercase |= has_ascii_upper(raw_name);
+        }
         let (loc, known_id) = match self.loc {
             VacantLoc::Known(kh) => {
                 let ki = kh.index();
@@ -1474,6 +1543,16 @@ impl_order_iter!(HeaderMapIndexingIter, (&'a [u8], &'a [u8], crate::codec::Index
     e.value.as_slice(buf),
     if e.is_sensitive() { crate::codec::IndexingMode::NeverIndexed } else { crate::codec::IndexingMode::Indexed }
 ));
+impl_order_iter!(HeaderMapOutboundIter, (&'a [u8], &'a [u8], Option<KnownHeader>, bool), |e, buf| {
+    let kid = e.known_id() as usize;
+    let (name, known) = if kid < KnownHeader::COUNT {
+        let kh = KnownHeader::ALL[kid];
+        (kh.as_bytes(), Some(kh))
+    } else {
+        (e.name.as_slice(buf), None)
+    };
+    (name, e.value.as_slice(buf), known, e.is_sensitive())
+});
 impl_order_iter!(HeaderMapAllValues, &'a [u8], |e, buf| e.value.as_slice(buf));
 impl_order_iter!(HeaderMapDrain, (Vec<u8>, Vec<u8>), |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec()));
 impl Drop for HeaderMapDrain<'_> {

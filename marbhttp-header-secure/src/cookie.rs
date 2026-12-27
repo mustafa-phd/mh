@@ -197,9 +197,8 @@ impl<'a> Cookie<'a> {
         })
     }
 }
-#[doc = "Transactionally validates and encodes `(name, value)` pairs as an RFC 6265 §4.2.1 `Cookie` request header (`a=1; b=2`)."]
-#[inline]
-pub fn encode_cookies<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, CookieError> {
+#[inline(never)]
+fn encode_cookies_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, CookieError> {
     ensure!(!pairs.is_empty(), CookieError::EmptyName);
     if out.is_unbounded() {
         out.reserve(pairs.iter().map(|(k, v)| k.len() + v.len() + 3).sum());
@@ -219,6 +218,11 @@ pub fn encode_cookies<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut 
         Ok(())
     })
 }
+#[doc = "Transactionally validates and encodes `(name, value)` pairs as an RFC 6265 §4.2.1 `Cookie` request header (`a=1; b=2`)."]
+#[inline(always)]
+pub fn encode_cookies<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, CookieError> {
+    encode_cookies_dyn(pairs, &mut crate::sink::DynSinkRef(out))
+}
 #[inline(always)]
 fn is_valid_av(val: &[u8]) -> bool {
     !val.is_empty() && is_all_vchar_sp(val)
@@ -236,7 +240,7 @@ fn bad_av_no_semi16(c: &[u8; 16]) -> [u8; 16] {
     }
     r
 }
-#[inline(always)]
+#[inline(never)]
 fn is_valid_av_no_semi(val: &[u8]) -> bool {
     let l = val.len();
     if l == 0 {
@@ -343,8 +347,8 @@ impl<'a> SetCookie<'a> {
         ensure!(!self.partitioned || self.secure, CookieError::PartitionedWithoutSecure);
         Ok(())
     }
-    #[doc = "Transactionally validates and serializes this [`SetCookie`] into `sink` without heap allocation."]
-    pub fn write_to<S: ByteSink + ?Sized>(&self, sink: &mut S) -> Result<usize, CookieError> {
+    #[inline(never)]
+    fn write_to_dyn(&self, sink: &mut dyn ByteSink) -> Result<usize, CookieError> {
         ensure!(!self.name.is_empty(), CookieError::EmptyName);
         ensure!(tchar_name_valid(self.name), CookieError::InvalidName);
         ensure!(is_valid_cookie_value(self.value), CookieError::InvalidValue);
@@ -405,6 +409,11 @@ impl<'a> SetCookie<'a> {
             }
             Ok(())
         })
+    }
+    #[doc = "Transactionally validates and serializes this [`SetCookie`] into `sink` without heap allocation."]
+    #[inline(always)]
+    pub fn write_to<S: ByteSink + ?Sized>(&self, sink: &mut S) -> Result<usize, CookieError> {
+        self.write_to_dyn(&mut crate::sink::DynSinkRef(sink))
     }
     #[doc = "Alias for [`Self::write_to`]."]
     #[inline]

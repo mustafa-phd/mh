@@ -786,7 +786,7 @@ impl core::iter::FusedIterator for ChallengeIter<'_> {}
 pub const fn parse_challenges(input: &[u8]) -> ChallengeIter<'_> {
     ChallengeIter { rest: input, started: false, done: false }
 }
-#[inline(always)]
+#[inline(never)]
 fn encode_slice_b64<'a>(src: &'a [u8], mut dst: &mut [u8]) -> (&'a [u8], usize) {
     let ((in12, rem12), (out16, _), mut written) = (src.as_chunks::<12>(), dst.as_chunks_mut::<16>(), 0usize);
     for (ic, oc) in in12.iter().zip(out16.iter_mut()) {
@@ -808,7 +808,7 @@ fn encode_b64_tail(rem: &[u8], dst: &mut [u8]) {
         (dst[0], dst[1], dst[2], dst[3]) = (ct_b64_enc(b0 >> 2), ct_b64_enc(((b0 & 3) << 4) | (b1 >> 4)), if rem.len() > 1 { ct_b64_enc((b1 & 0xF) << 2) } else { b'=' }, b'=');
     }
 }
-#[inline(always)]
+#[inline(never)]
 fn encode_basic_into(user_id: &[u8], password: &[u8], dst: &mut [u8]) {
     let total = user_id.len() + 1 + password.len();
     if total <= 60 {
@@ -842,7 +842,7 @@ fn encode_basic_into(user_id: &[u8], password: &[u8], dst: &mut [u8]) {
 }
 #[cold]
 #[inline(never)]
-fn encode_basic_sink<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: &mut S) -> Result<usize, AuthError> {
+fn encode_basic_sink(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
     let enc_len = (user_id.len() + 1 + password.len()).div_ceil(3) * 4;
     out.reserve(6 + enc_len);
     write_atomic(out, |s| {
@@ -897,7 +897,7 @@ pub fn encode_basic<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: 
         encode_basic_into(user_id, password, &mut dst[6..]);
         return Ok(out_len);
     }
-    encode_basic_sink(user_id, password, out)
+    encode_basic_sink(user_id, password, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`)."]
 #[inline]
@@ -919,7 +919,7 @@ pub fn encode_bearer<S: ByteSink + ?Sized>(token: &[u8], out: &mut S) -> Result<
     })
 }
 #[inline]
-fn write_challenge<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, out: &mut S, body: impl FnOnce(&mut S) -> Result<(), AuthError>) -> Result<usize, AuthError> {
+fn write_challenge(scheme: AuthScheme<'_>, out: &mut dyn ByteSink, body: impl FnOnce(&mut dyn ByteSink) -> Result<(), AuthError>) -> Result<usize, AuthError> {
     if let AuthScheme::Other(raw) = scheme {
         ensure!(is_tchar(raw), AuthError::InvalidScheme);
     }
@@ -929,8 +929,8 @@ fn write_challenge<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, out: &mut S, bo
         body(s)
     })
 }
-/// Transactionally encodes an RFC 9110 `WWW-Authenticate` / `Proxy-Authenticate` challenge with `auth-param` pairs.
-pub fn encode_challenge<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, AuthError> {
+#[inline(never)]
+fn encode_challenge_dyn(scheme: AuthScheme<'_>, params: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
     if out.is_unbounded() {
         out.reserve(scheme.as_bytes().len() + params.iter().map(|&(k, v)| k.len() + v.len() + 5).sum::<usize>());
     }
@@ -945,9 +945,13 @@ pub fn encode_challenge<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[
         Ok(())
     })
 }
-#[doc = "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload."]
-#[inline]
-pub fn encode_challenge_token68<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, token68: &[u8], out: &mut S) -> Result<usize, AuthError> {
+/// Transactionally encodes an RFC 9110 `WWW-Authenticate` / `Proxy-Authenticate` challenge with `auth-param` pairs.
+#[inline(always)]
+pub fn encode_challenge<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, AuthError> {
+    encode_challenge_dyn(scheme, params, &mut crate::sink::DynSinkRef(out))
+}
+#[inline(never)]
+fn encode_challenge_token68_dyn(scheme: AuthScheme<'_>, token68: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
     if out.is_unbounded() {
         out.reserve(scheme.as_bytes().len() + 1 + token68.len());
     }
@@ -959,8 +963,13 @@ pub fn encode_challenge_token68<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, to
         Ok(s.try_extend_from_slice(token68)?)
     })
 }
+#[doc = "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload."]
+#[inline(always)]
+pub fn encode_challenge_token68<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, token68: &[u8], out: &mut S) -> Result<usize, AuthError> {
+    encode_challenge_token68_dyn(scheme, token68, &mut crate::sink::DynSinkRef(out))
+}
 #[inline]
-fn write_auth_param<const VALIDATE: bool, S: ByteSink + ?Sized>(p: AuthParam<'_>, first: bool, out: &mut S) -> Result<(), AuthError> {
+fn write_auth_param<const VALIDATE: bool>(p: AuthParam<'_>, first: bool, out: &mut dyn ByteSink) -> Result<(), AuthError> {
     if VALIDATE {
         ensure!(is_tchar(p.name), AuthError::InvalidParam);
     }
@@ -982,9 +991,14 @@ fn write_auth_param<const VALIDATE: bool, S: ByteSink + ?Sized>(p: AuthParam<'_>
         Ok(out.try_extend_from_slice(p.value)?)
     }
 }
-#[doc = "Unescapes a parsed RFC 9110 quoted-string inner slice (`quoted-pair`) into `out` without heap allocation."]
-pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, AuthError> {
+#[inline(never)]
+fn unescape_quoted_dyn(raw: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
     unescape_quoted_to_sink(raw, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam, out)
+}
+#[doc = "Unescapes a parsed RFC 9110 quoted-string inner slice (`quoted-pair`) into `out` without heap allocation."]
+#[inline(always)]
+pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, AuthError> {
+    unescape_quoted_dyn(raw, &mut crate::sink::DynSinkRef(out))
 }
 impl AuthParam<'_> {
     #[doc = "Writes this parameter's logical value into `out`, unescaping RFC 9110 `quoted-pair` sequences when `self.quoted` is `true`."]
@@ -1000,20 +1014,26 @@ impl AuthParam<'_> {
         }
     }
 }
-#[doc = "Transactionally encodes an RFC 9110 challenge from parsed [`AuthParam`] entries without double-escaping quoted values."]
-pub fn encode_challenge_params<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut S) -> Result<usize, AuthError> {
+#[inline(never)]
+fn encode_challenge_params_dyn(scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
     if out.is_unbounded() {
         out.reserve(scheme.as_bytes().len() + params.iter().map(|p| p.name.len() + p.value.len() + 3 + 2 * usize::from(p.quoted)).sum::<usize>());
     }
     write_challenge(scheme, out, |s| {
         for (i, &p) in params.iter().enumerate() {
-            write_auth_param::<true, _>(p, i == 0, s)?;
+            write_auth_param::<true>(p, i == 0, s)?;
         }
         Ok(())
     })
 }
+#[doc = "Transactionally encodes an RFC 9110 challenge from parsed [`AuthParam`] entries without double-escaping quoted values."]
+#[inline(always)]
+pub fn encode_challenge_params<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut S) -> Result<usize, AuthError> {
+    encode_challenge_params_dyn(scheme, params, &mut crate::sink::DynSinkRef(out))
+}
 impl Credentials<'_> {
     #[doc = "Transactionally serializes these parsed [`Credentials`] into `out`."]
+    #[inline(always)]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
         let (scheme, payload) = match *self {
             Self::Basic(tok) => (AuthScheme::Basic, AuthPayload::Token68(tok)),
@@ -1025,22 +1045,27 @@ impl Credentials<'_> {
     }
 }
 impl Challenge<'_> {
-    #[doc = "Transactionally serializes this parsed [`Challenge`] into `out` without double-escaping quoted parameter values."]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, AuthError> {
         match self.payload {
             AuthPayload::Empty => write_challenge(self.scheme, out, |_| Ok(())),
-            AuthPayload::Token68(tok) => encode_challenge_token68(self.scheme, tok, out),
+            AuthPayload::Token68(tok) => encode_challenge_token68_dyn(self.scheme, tok, out),
             AuthPayload::Params(iter) => {
                 if out.is_unbounded() {
                     out.reserve(self.scheme.as_bytes().len() + 1 + iter.base.len());
                 }
                 write_challenge(self.scheme, out, |s| {
                     for (i, p) in iter.enumerate() {
-                        write_auth_param::<false, _>(p?, i == 0, s)?;
+                        write_auth_param::<false>(p?, i == 0, s)?;
                     }
                     Ok(())
                 })
             }
         }
+    }
+    #[doc = "Transactionally serializes this parsed [`Challenge`] into `out` without double-escaping quoted parameter values."]
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }

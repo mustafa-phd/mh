@@ -236,9 +236,10 @@ macro_rules! def_token_list_iter {
 pub(crate) use def_token_list_iter;
 #[inline]
 pub(crate) fn display_raw_token_list(raw: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    // SAFETY: `raw` was validated as ASCII tokens and `", "` separators.
     if is_canonical_token_list(raw) {
-        return f.write_str(unsafe { simd::ascii_str_unchecked(raw) });
+        // SAFETY: `raw` was validated as ASCII tokens and `", "` separators.
+        let s = unsafe { simd::ascii_str_unchecked(raw) };
+        return f.write_str(s);
     }
     display_token_list(TokenListIter::new(raw), f)
 }
