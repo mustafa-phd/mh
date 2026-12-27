@@ -177,6 +177,14 @@ pub fn _parse_port_tail(v: &[u8], i: usize, allow_tail: bool) -> Option<(Option<
     }
 }
 #[inline(always)]
+const fn swar_bad_ipv6_8(w: u64) -> u64 {
+    (w | (swar_out8(w, b'0', b':') & swar_out8(w | _swar::LOWER, b'a', b'f'))) & 0x8080_8080_8080_8080
+}
+#[inline(always)]
+const fn movemask8(m: u64) -> u64 {
+    (m >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56
+}
+#[inline(always)]
 fn bad_ipv6_char(c: &[u8; 16]) -> [u8; 16] {
     let mut r = [0u8; 16];
     for i in 0..16 {
@@ -242,14 +250,15 @@ fn scan_ipv6_masks<const FIND_RB: bool>(v: &[u8], s_off: usize, max_len: usize) 
     }
     (rb, col, bad)
 }
-#[inline(always)]
-fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
-    if s_off + 16 <= v.len() {
-        let ch = chunk16(v, s_off);
-        let bm = nonzero_mask_16(bad_ipv6_char(ch));
+#[inline(never)]
+fn scan_ipv6_short(v: &[u8], s_off: usize) -> Option<usize> {
+    if s_off + 8 <= v.len() {
+        let w = read_le_u64(v, s_off);
+        let bm = swar_bad_ipv6_8(w);
         if bm != 0 {
-            let n = bm.trailing_zeros() as usize;
-            return (n >= 2 && ch[n] == b']' && _ipv6_masks_valid(n, byte_mask_16(ch, b':') as u64, 0)).then_some(s_off + n);
+            let n = (bm.trailing_zeros() >> 3) as usize;
+            let col0 = movemask8(_swar::word_has_mask(w, b':'));
+            return (n >= 2 && v[s_off + n] == b']' && _ipv6_masks_valid(n, col0, 0)).then_some(s_off + n);
         }
     }
     let (rb, col, bad) = scan_ipv6_masks::<true>(v, s_off, 48);
@@ -258,6 +267,25 @@ fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
     }
     let n = rb.trailing_zeros() as usize;
     _ipv6_masks_valid(n, col, bad).then_some(s_off + n)
+}
+#[inline(always)]
+fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
+    if s_off + 16 <= v.len() {
+        let ch = chunk16(v, s_off);
+        let col0 = byte_mask_16(ch, b':') as u64;
+        let bm = nonzero_mask_16(bad_ipv6_char(ch));
+        if bm != 0 {
+            let n = bm.trailing_zeros() as usize;
+            return (n >= 2 && ch[n] == b']' && _ipv6_masks_valid(n, col0, 0)).then_some(s_off + n);
+        }
+        let (rb, col_rest, bad) = scan_ipv6_masks::<true>(v, s_off + 16, 32);
+        if rb == 0 {
+            return None;
+        }
+        let n = 16 + rb.trailing_zeros() as usize;
+        return _ipv6_masks_valid(n, col0 | (col_rest << 16), bad << 16).then_some(s_off + n);
+    }
+    scan_ipv6_short(v, s_off)
 }
 #[cold]
 #[inline(never)]
@@ -385,7 +413,7 @@ fn host_fast_long(s: &[u8]) -> bool {
     }
     !s[ls].is_ascii_digit()
 }
-#[inline(always)]
+#[inline]
 fn host_fast_ok(v: &[u8]) -> bool {
     let s = v.strip_suffix(b".").unwrap_or(v);
     let sl = s.len();
@@ -526,7 +554,7 @@ fn host_valid_slow(v: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
     };
     validate_host_slow(hp_orig).map(|kind| (hp_orig.len(), port, kind))
 }
-#[inline(always)]
+#[inline]
 fn split_host_fast(value: &[u8]) -> Result<(&[u8], Option<u16>, bool), bool> {
     let l = value.len();
     if l == 0 || l > 261 {
@@ -546,7 +574,7 @@ fn split_host_fast(value: &[u8]) -> Result<(&[u8], Option<u16>, bool), bool> {
     }
     Ok((value, None, false))
 }
-#[inline(always)]
+#[inline(never)]
 fn parse_host_parts(value: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
     match split_host_fast(value) {
         Ok((h, p, true)) => Some((h.len(), p, HostKind::Ipv4)),
@@ -790,7 +818,7 @@ fn parse_pq_slow(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) ->
     let q = if len >= 16 { pchar_long_scan(&buf[off..off + len], br) } else { pchar_scalar_scan::<true>(&buf[off..off + len], br, None, 0) }.ok_or(SecureError::MalformedRequestTarget)?;
     Ok(_make_pq(base_off, len, q))
 }
-#[inline(always)]
+#[inline]
 fn parse_pq_inner(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
     if let Some(pq) = scan_pq_fast(buf, off, len, base_off) {
         return Ok(pq);
@@ -899,11 +927,11 @@ fn check_dots_mask(mut dm: u16, off: usize, mut last_ls: usize) -> Option<usize>
     Some(last_ls)
 }
 #[inline(never)]
-fn scan_regname_long(rest: &[u8]) -> Option<usize> {
-    let (mut i, mut prev_dot, mut last_ls, max_end) = (0usize, false, 0usize, rest.len().min(255));
+fn scan_regname_long_from(rest: &[u8], mut i: usize, mut prev_dot: bool, mut last_ls: usize) -> Option<usize> {
+    let max_end = rest.len().min(255);
     while i + 16 <= max_end {
         let c = chunk16(rest, i);
-        let (bh, dm) = (nonzero_mask_16(bad_host(c)), byte_mask_16(c, b'.'));
+        let (dm, bh) = (byte_mask_16(c, b'.'), nonzero_mask_16(bad_host(c)));
         if bh == 0 {
             if (prev_dot && (dm & 1) != 0) || (dm & (dm >> 1)) != 0 {
                 return None;
@@ -953,6 +981,29 @@ fn scan_regname_long(rest: &[u8]) -> Option<usize> {
     }
     (i > 0 && !prev_dot && i - last_ls <= 63 && !rest[last_ls].is_ascii_digit()).then_some(i)
 }
+#[inline(never)]
+fn scan_regname_short(rest: &[u8]) -> Option<usize> {
+    if rest.is_empty() || rest[0] == b'.' {
+        return None;
+    }
+    if rest.len() >= 8 {
+        let w = read_le_u64(rest, 0);
+        let bm = swar_bad_host8(w);
+        if bm != 0 {
+            let h = (bm.trailing_zeros() >> 3) as usize;
+            if h == 0 {
+                return None;
+            }
+            let d = (movemask8(_swar::word_has_mask(w, b'.')) as u16) & ((1u16 << h) - 1);
+            if (d & (d >> 1)) != 0 || ((d >> (h - 1)) & 1) != 0 {
+                return None;
+            }
+            let last_ls = if d != 0 { 16 - d.leading_zeros() as usize } else { 0 };
+            return (!rest[last_ls].is_ascii_digit()).then_some(h);
+        }
+    }
+    scan_regname_long_from(rest, 0, false, 0)
+}
 #[doc = "SIMD/scalar prefix scanner for reg-name hosts starting at `ps[a_start..]`."]
 #[doc(hidden)]
 #[inline(always)]
@@ -976,8 +1027,14 @@ pub fn _scan_regname_prefix_swar(ps: &[u8], a_start: usize) -> Option<usize> {
             let last_ls = if d != 0 { 16 - d.leading_zeros() as usize } else { 0 };
             return (!c[last_ls].is_ascii_digit()).then_some(h);
         }
+        let dm = byte_mask_16(c, b'.');
+        if (dm & (dm >> 1)) != 0 {
+            return None;
+        }
+        let last_ls = if dm != 0 { 16 - dm.leading_zeros() as usize } else { 0 };
+        return scan_regname_long_from(rest, 16, (dm >> 15) != 0, last_ls);
     }
-    scan_regname_long(rest)
+    scan_regname_short(rest)
 }
 #[inline(always)]
 pub(crate) fn fast_http_scheme_len(ps: &[u8]) -> Option<usize> {
@@ -990,13 +1047,11 @@ pub(crate) fn fast_http_scheme_len(ps: &[u8]) -> Option<usize> {
         } else {
             None
         }
-    } else if ps.len() == 7 && ps.eq_ignore_ascii_case(b"http://") {
-        Some(4)
     } else {
         None
     }
 }
-#[inline]
+#[inline(never)]
 fn parse_ipv4_prefix_fast(ps: &[u8], a_start: usize) -> Option<usize> {
     scan_ipv4_end(ps, a_start).filter(|&i| i == ps.len() || matches!(ps[i], b':' | b'/' | b'?')).map(|i| i - a_start)
 }
@@ -1024,7 +1079,7 @@ fn parse_abs_host_fast(ps: &[u8], a_start: usize) -> Option<(usize, Option<u16>,
 }
 #[doc = "Internal fast path for non-origin HTTP request targets (absolute-form, authority-form, asterisk-form)."]
 #[doc(hidden)]
-#[inline(always)]
+#[inline(never)]
 pub fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     let len = ps.len();
     if let Some(ss) = fast_http_scheme_len(ps) {
@@ -1045,11 +1100,11 @@ pub fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<Pa
                 path_and_query: pq,
             });
         }
-        return parse_abs_after_scheme::<false>(ps, ss, base_off, br);
+        return parse_abs_after_scheme(ps, ss, base_off, br);
     }
     parse_target_other(ps, base_off, br)
 }
-#[inline(always)]
+#[inline]
 fn parse_target_fast_entry(_buf: &[u8], span: Span, ps: &[u8], br: bool) -> Result<ParsedTarget, SecureError> {
     let len = ps.len();
     if len == 0 {
@@ -1071,25 +1126,15 @@ fn parse_target_fast_entry(_buf: &[u8], span: Span, ps: &[u8], br: bool) -> Resu
 #[cold]
 #[inline(never)]
 fn parse_abs_host_fallback(ps: &[u8], a_start: usize) -> Result<(usize, Option<u16>, HostKind, usize), SecureError> {
-    if ps.get(a_start) == Some(&b'[') {
-        return Err(SecureError::MalformedRequestTarget);
-    }
     let end = a_start + find_auth_end_swar(&ps[a_start..]);
     let (hl, p, k) = parse_host_parts(&ps[a_start..end]).ok_or(SecureError::MalformedRequestTarget)?;
     Ok((hl, p, k, end))
 }
 #[cold]
 #[inline(never)]
-fn parse_abs_after_scheme<const TRY_FAST: bool>(ps: &[u8], ss: usize, base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+fn parse_abs_after_scheme(ps: &[u8], ss: usize, base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     let a_start = ss + 3;
-    let (host_len, port, kind, a_end) = if TRY_FAST {
-        match parse_abs_host_fast(ps, a_start) {
-            Some(fast) => fast,
-            None => parse_abs_host_fallback(ps, a_start)?,
-        }
-    } else {
-        parse_abs_host_fallback(ps, a_start)?
-    };
+    let (host_len, port, kind, a_end) = parse_abs_host_fallback(ps, a_start)?;
     let pq = (a_end < ps.len()).then(|| parse_pq_inner(ps, a_end, ps.len() - a_end, base_off + a_end as u32, br)).transpose()?;
     Ok(ParsedTarget {
         form: TargetForm::Absolute,
@@ -1131,7 +1176,7 @@ fn parse_target_other(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget
         return parse_authority_split(ps, col, base_off);
     }
     ensure!(scheme_valid(&ps[..col]), bad);
-    parse_abs_after_scheme::<true>(ps, col, base_off, br)
+    parse_abs_after_scheme(ps, col, base_off, br)
 }
 #[inline(always)]
 fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
@@ -1551,8 +1596,19 @@ pub enum EncodeSet {
     Userinfo = 16,
 }
 #[inline(always)]
-const fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
+const fn is_encode_safe_const(b: u8, set: EncodeSet) -> bool {
     let f = crate::CHAR_FLAGS_CONST[b as usize];
+    match set {
+        EncodeSet::Unreserved => (f & crate::CF_URI_UNRES) != 0,
+        EncodeSet::Query => (f & CF_PCHAR_MASK) == 1,
+        EncodeSet::Path => (f & CF_PCHAR_MASK) == 1 && b != b'?',
+        EncodeSet::PathSegment => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/',
+        EncodeSet::Userinfo => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/' && b != b'@',
+    }
+}
+#[inline(always)]
+fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
+    let f = CHAR_FLAGS[b as usize];
     match set {
         EncodeSet::Unreserved => (f & crate::CF_URI_UNRES) != 0,
         EncodeSet::Query => (f & CF_PCHAR_MASK) == 1,
@@ -1619,7 +1675,7 @@ fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
 pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
     let (mut extra, mut i) = (0usize, 0usize);
     while i < input.len() {
-        if !is_encode_safe(input[i], set) {
+        if !is_encode_safe_const(input[i], set) {
             extra += 2;
         }
         i += 1;
@@ -1640,7 +1696,7 @@ fn percent_encode_slow(input: &[u8], set: EncodeSet, first: usize, out: &mut dyn
                     o.try_extend_from_slice(&input[run..i])?;
                 }
                 let b = input[i];
-                o.try_extend_from_slice(&[b'%', _swar::HEX_UPPER[(b >> 4) as usize], _swar::HEX_UPPER[(b & 0x0f) as usize]])?;
+                o.try_extend_from_slice(&[b'%', _swar::HEX_UPPER_STATIC[(b >> 4) as usize], _swar::HEX_UPPER_STATIC[(b & 0x0f) as usize]])?;
                 i += 1;
                 run = i;
             } else {
@@ -2319,20 +2375,148 @@ fn check_ref_bytes(s: &[u8]) -> Result<(), UriResolveError> {
     }
     Ok(())
 }
+#[cold]
+#[inline(never)]
+fn invalid_ref_or_nul(tail: &[u8]) -> UriResolveError {
+    if crate::_swar::find_byte_swar(tail, 0).is_some() {
+        UriResolveError::EmbeddedNul
+    } else {
+        UriResolveError::InvalidReference
+    }
+}
 #[inline(always)]
-fn split_ref_scheme(r: &[u8]) -> Option<(&[u8], &[u8])> {
-    if r.first().is_none_or(|b| !b.is_ascii_alphabetic()) {
-        return None;
-    }
-    for (i, &b) in r.iter().enumerate().skip(1) {
-        if b == b':' {
-            return Some((&r[..i], &r[i + 1..]));
+fn is_ref_path_sep(b: Option<&u8>) -> bool {
+    matches!(b, None | Some(b'/' | b'?' | b'#'))
+}
+#[inline(always)]
+fn is_dot_segment_in_ref(s: &[u8], d: usize) -> bool {
+    (d == 0 || s[d - 1] == b'/') && (is_ref_path_sep(s.get(d + 1)) || (s.get(d + 1) == Some(&b'.') && is_ref_path_sep(s.get(d + 2))))
+}
+type ScannedRefPq<'a> = (&'a [u8], Option<&'a [u8]>, bool);
+#[inline]
+fn scan_ref_pq_single_pass(s: &[u8], mut i: usize) -> Result<ScannedRefPq<'_>, UriResolveError> {
+    let (len, mut query_pos, mut path_has_dot_seg, mut end) = (s.len(), None, false, s.len());
+    while i < len {
+        while i + 8 <= len {
+            let w = read_le_u64(s, i);
+            if _swar_bad_pchar8(w) != 0 {
+                break;
+            }
+            if query_pos.is_none() {
+                let qm = _swar::word_has_mask(w, b'?');
+                if qm != 0 {
+                    query_pos = Some(i + (qm.trailing_zeros() >> 3) as usize);
+                }
+                if !path_has_dot_seg {
+                    let mut dm = _swar::word_has_mask(w, b'.');
+                    let q_lim = query_pos.unwrap_or(usize::MAX);
+                    while dm != 0 {
+                        let pos = i + (dm.trailing_zeros() >> 3) as usize;
+                        if pos >= q_lim {
+                            break;
+                        }
+                        if is_dot_segment_in_ref(s, pos) {
+                            path_has_dot_seg = true;
+                            break;
+                        }
+                        dm &= dm - 1;
+                    }
+                }
+            }
+            i += 8;
         }
-        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
-            return None;
+        if i == len {
+            break;
         }
+        let b = s[i];
+        if b == b'#' {
+            check_ref_bytes(&s[i + 1..])?;
+            end = i;
+            break;
+        }
+        if b == 0 {
+            return Err(UriResolveError::EmbeddedNul);
+        }
+        if b < 0x20 || b == 0x7F {
+            return Err(UriResolveError::InvalidReference);
+        }
+        if b == b'%' {
+            if !hex2_ok(s, i) {
+                return Err(invalid_ref_or_nul(&s[i + 1..]));
+            }
+            i += 3;
+            continue;
+        }
+        if (CHAR_FLAGS[b as usize] & CF_PCHAR_MASK) != 1 {
+            return Err(invalid_ref_or_nul(&s[i + 1..]));
+        }
+        if query_pos.is_none() {
+            if b == b'?' {
+                query_pos = Some(i);
+            } else if b == b'.' && !path_has_dot_seg && is_dot_segment_in_ref(s, i) {
+                path_has_dot_seg = true;
+            }
+        }
+        i += 1;
     }
-    None
+    Ok(match query_pos {
+        Some(q) => (&s[..q], Some(&s[q + 1..end]), path_has_dot_seg),
+        None => (&s[..end], None, path_has_dot_seg),
+    })
+}
+#[inline]
+fn split_ref_head_no_frag(s: &[u8]) -> Result<&[u8], UriResolveError> {
+    let mut i = 0usize;
+    while i + 8 <= s.len() {
+        let w = read_le_u64(s, i);
+        let m = crate::swar_bad_vchar8(w) | _swar::word_has_mask(w, b'#');
+        if m != 0 {
+            i += (m.trailing_zeros() >> 3) as usize;
+            break;
+        }
+        i += 8;
+    }
+    while i < s.len() {
+        let b = s[i];
+        if b == b'#' {
+            check_ref_bytes(&s[i + 1..])?;
+            return Ok(&s[..i]);
+        }
+        bail_if!(b == 0, UriResolveError::EmbeddedNul);
+        bail_if!(b < 0x20 || b == 0x7F, UriResolveError::InvalidReference);
+        i += 1;
+    }
+    Ok(s)
+}
+enum ParsedRef<'a> {
+    Scheme(&'a [u8], &'a [u8]),
+    Network(&'a [u8]),
+    Relative(&'a [u8], Option<&'a [u8]>, bool),
+}
+#[inline]
+fn parse_ref_single_pass(reference: &[u8]) -> Result<ParsedRef<'_>, UriResolveError> {
+    if reference.starts_with(b"//") {
+        let no_frag = split_ref_head_no_frag(reference)?;
+        return Ok(ParsedRef::Network(&no_frag[2..]));
+    }
+    let mut resume = 0usize;
+    if reference.first().is_some_and(u8::is_ascii_alphabetic) {
+        let mut i = 1usize;
+        while i < reference.len() {
+            let b = reference[i];
+            if b == b':' {
+                let no_frag = split_ref_head_no_frag(&reference[i + 1..])?;
+                return Ok(ParsedRef::Scheme(&reference[..i], no_frag));
+            }
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+                break;
+            }
+            i += 1;
+        }
+        resume = i;
+    }
+    let (r_path, r_query, has_dot_seg) = scan_ref_pq_single_pass(reference, resume)?;
+    Ok(ParsedRef::Relative(r_path, r_query, has_dot_seg))
 }
 #[inline(always)]
 fn pair_byte(a: &[u8], b: &[u8], i: usize) -> u8 {
@@ -2353,19 +2537,15 @@ fn write_pair_range<S: ByteSink + ?Sized>(a: &[u8], b: &[u8], start: usize, end:
         out.try_extend_from_slice(&b[..end - a.len()])
     }
 }
-#[inline(always)]
-fn has_dot_segment(a: &[u8], b: &[u8]) -> bool {
-    let total = a.len().saturating_add(b.len());
+#[inline]
+fn slice_has_dot_segment(a: &[u8]) -> bool {
+    if a.is_empty() || crate::_swar::find_byte_swar(a, b'.').is_none() {
+        return false;
+    }
     let mut i = 0usize;
-    while i < total {
-        let ch = pair_byte(a, b, i);
-        if ch == b'.' && (i == 0 || pair_byte(a, b, i - 1) == b'/') {
-            if i + 1 == total || pair_byte(a, b, i + 1) == b'/' {
-                return true;
-            }
-            if pair_byte(a, b, i + 1) == b'.' && (i + 2 == total || pair_byte(a, b, i + 2) == b'/') {
-                return true;
-            }
+    while i < a.len() {
+        if a[i] == b'.' && (i == 0 || a[i - 1] == b'/') && is_dot_segment_at(a, i) {
+            return true;
         }
         i += 1;
     }
@@ -2437,33 +2617,38 @@ fn remove_dot_segments_pair_slow(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> 
     let _ = remove_dot_segments_pair_inner(a, b, &mut deep, out)?;
     Ok(())
 }
+#[cold]
+#[inline(never)]
+fn check_pair_depth(a: &[u8], b: &[u8]) -> Result<(), UriResolveError> {
+    let (total, mut depth) = (a.len().saturating_add(b.len()), 0usize);
+    let mut i = usize::from(pair_byte(a, b, 0) == b'/');
+    while i < total {
+        let start = i;
+        while i < total && pair_byte(a, b, i) != b'/' {
+            i += 1;
+        }
+        let seg_len = i - start;
+        let had_slash = i < total;
+        if had_slash {
+            i += 1;
+        }
+        if seg_len == 0 && !had_slash {
+            break;
+        }
+        bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriResolveError::PathTooDeep);
+        depth += 1;
+    }
+    Ok(())
+}
 #[inline]
-fn remove_dot_segments_pair(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+fn remove_dot_segments_pair(a: &[u8], b: &[u8], b_has_dot_seg: bool, out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     let total = a.len().saturating_add(b.len());
     if total == 0 {
         return Ok(());
     }
-    let has_dot = crate::_swar::find_byte_swar(a, b'.').is_some() || crate::_swar::find_byte_swar(b, b'.').is_some();
-    if !has_dot || !has_dot_segment(a, b) {
+    if !b_has_dot_seg && !slice_has_dot_segment(a) {
         if total >= MAX_NORMALIZE_DEPTH {
-            let mut depth = 0usize;
-            let mut i = usize::from(pair_byte(a, b, 0) == b'/');
-            while i < total {
-                let start = i;
-                while i < total && pair_byte(a, b, i) != b'/' {
-                    i += 1;
-                }
-                let seg_len = i - start;
-                let had_slash = i < total;
-                if had_slash {
-                    i += 1;
-                }
-                if seg_len == 0 && !had_slash {
-                    break;
-                }
-                bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriResolveError::PathTooDeep);
-                depth += 1;
-            }
+            check_pair_depth(a, b)?;
         }
         out.try_extend_from_slice(a)?;
         out.try_extend_from_slice(b)?;
@@ -2473,9 +2658,8 @@ fn remove_dot_segments_pair(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Resul
 }
 #[inline]
 fn write_resolved_pq(pq: &[u8], s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
-    let (r_path, r_query) = crate::split_byte_swar(pq, b'?');
-    ensure!(pchar_valid(r_path, false) && r_query.is_none_or(|q| pchar_valid(q, false)), UriResolveError::InvalidReference);
-    remove_dot_segments_pair(r_path, b"", s)?;
+    let (r_path, r_query, has_dot_seg) = scan_ref_pq_single_pass(pq, 0)?;
+    remove_dot_segments_pair(b"", r_path, has_dot_seg, s)?;
     if let Some(q) = r_query {
         s.try_push(b'?')?;
         s.try_extend_from_slice(q)?;
@@ -2501,9 +2685,7 @@ fn write_scheme_ref(r_scheme: &[u8], after_colon: &[u8], s: &mut dyn ByteSink) -
     write_resolved_pq(after_colon, s)
 }
 #[inline]
-fn write_merged_relative_pq(base_path: &[u8], base_query: Option<&[u8]>, ref_no_frag: &[u8], force_slash: bool, s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
-    let (r_path, r_query) = crate::split_byte_swar(ref_no_frag, b'?');
-    ensure!(pchar_valid(r_path, false) && r_query.is_none_or(|q| pchar_valid(q, false)), UriResolveError::InvalidReference);
+fn write_merged_relative_pq(base_path: &[u8], base_query: Option<&[u8]>, r_path: &[u8], r_query: Option<&[u8]>, r_has_dot_seg: bool, force_slash: bool, s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     if r_path.is_empty() {
         if force_slash && base_path.is_empty() {
             s.try_push(b'/')?;
@@ -2518,14 +2700,14 @@ fn write_merged_relative_pq(base_path: &[u8], base_query: Option<&[u8]>, ref_no_
     }
     let fallback_dir = if force_slash { &b"/"[..] } else { &b""[..] };
     let (a, b) = if r_path[0] == b'/' {
-        (r_path, &b""[..])
+        (&b""[..], r_path)
     } else if base_path.is_empty() {
         (&b"/"[..], r_path)
     } else {
         (base_path.iter().rposition(|&c| c == b'/').map_or(fallback_dir, |pos| &base_path[..=pos]), r_path)
     };
     let path_start = s.len();
-    remove_dot_segments_pair(a, b, s)?;
+    remove_dot_segments_pair(a, b, r_has_dot_seg, s)?;
     if force_slash && s.len() == path_start {
         s.try_push(b'/')?;
     }
@@ -2543,34 +2725,34 @@ fn resolve_parsed_reference_dyn(base: ParsedTarget, base_buf: &[u8], reference: 
     let base_host = base_auth.host_slice(base_buf);
     let base_path = base.path_slice(base_buf).unwrap_or(b"");
     let base_query = base.query_slice(base_buf);
-    check_ref_bytes(reference)?;
-    let (ref_no_frag, _) = crate::split_byte_swar(reference, b'#');
-    write_atomic(out, |s| {
-        if let Some((r_scheme, after_colon)) = split_ref_scheme(ref_no_frag) {
-            return write_scheme_ref(r_scheme, after_colon, s);
+    let parsed_ref = parse_ref_single_pass(reference)?;
+    write_atomic(out, |s| match parsed_ref {
+        ParsedRef::Scheme(r_scheme, after_colon) => write_scheme_ref(r_scheme, after_colon, s),
+        ParsedRef::Network(rest) => {
+            s.try_extend_from_slice(base_scheme)?;
+            s.try_extend_from_slice(b"://")?;
+            write_resolved_auth_pq(rest, s)
         }
-        s.try_extend_from_slice(base_scheme)?;
-        s.try_extend_from_slice(b"://")?;
-        if let Some(rest) = ref_no_frag.strip_prefix(b"//") {
-            return write_resolved_auth_pq(rest, s);
+        ParsedRef::Relative(r_path, r_query, r_has_dot_seg) => {
+            s.try_extend_from_slice(base_scheme)?;
+            s.try_extend_from_slice(b"://")?;
+            s.try_extend_from_slice(base_host)?;
+            write_opt_port(base_auth.port, s)?;
+            write_merged_relative_pq(base_path, base_query, r_path, r_query, r_has_dot_seg, false, s)
         }
-        s.try_extend_from_slice(base_host)?;
-        write_opt_port(base_auth.port, s)?;
-        write_merged_relative_pq(base_path, base_query, ref_no_frag, false, s)
     })
 }
 #[cfg(feature = "alloc")]
 #[inline(never)]
 pub(crate) fn resolve_origin_redirect_into(cur_origin: &[u8], reference: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriResolveError> {
-    check_ref_bytes(reference)?;
-    let (ref_no_frag, _) = crate::split_byte_swar(reference, b'#');
-    write_atomic(out, |s| {
-        if let Some((r_scheme, after_colon)) = split_ref_scheme(ref_no_frag) {
-            return write_scheme_ref(r_scheme, after_colon, s);
+    let parsed_ref = parse_ref_single_pass(reference)?;
+    write_atomic(out, |s| match parsed_ref {
+        ParsedRef::Scheme(r_scheme, after_colon) => write_scheme_ref(r_scheme, after_colon, s),
+        ParsedRef::Network(_) => Err(UriResolveError::InvalidReference),
+        ParsedRef::Relative(r_path, r_query, r_has_dot_seg) => {
+            let (base_path, base_query) = crate::split_byte_swar(cur_origin, b'?');
+            write_merged_relative_pq(base_path, base_query, r_path, r_query, r_has_dot_seg, true, s)
         }
-        bail_if!(ref_no_frag.starts_with(b"//"), UriResolveError::InvalidReference);
-        let (base_path, base_query) = crate::split_byte_swar(cur_origin, b'?');
-        write_merged_relative_pq(base_path, base_query, ref_no_frag, true, s)
     })
 }
 #[doc = "Resolves an RFC 3986 §5.2 URI reference against a pre-parsed absolute [`ParsedTarget`] in a single transactional pass.\n\nStrips any `#fragment` component per RFC 9112 request-target rules, preserves valid `%XX` escapes without double-decoding, and enforces `MAX_NORMALIZE_DEPTH` (`256`)."]

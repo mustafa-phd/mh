@@ -771,9 +771,9 @@ pub struct CorsDecision<'a> {
     #[doc = "Whether `Vary` must include `Access-Control-Request-Headers` (populated for preflight decisions)."]
     pub vary_request_headers: bool,
 }
-const AUTH_HEADER_SLICE: &[&[u8]] = &[b"Authorization"];
+static AUTH_HEADER_SLICE: [&[u8]; 1] = [b"Authorization"];
 #[cfg(feature = "alloc")]
-const VARY_LUT: [&[u8]; 8] = [
+static VARY_LUT: [&[u8]; 8] = [
     b"",
     b"Origin",
     b"Access-Control-Request-Method",
@@ -856,10 +856,10 @@ impl CorsDecision<'_> {
         }
         let mut methods_stack = [0u8; 64];
         let methods_len = if !self.allow_methods.is_empty() {
-            const STD: [CorsMethod<'static>; 9] =
+            static STD: [CorsMethod<'static>; 9] =
                 [CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch];
             let mut sink = crate::SliceSink::new(&mut methods_stack);
-            for m in STD.into_iter().filter(|&m| self.allow_methods.contains(m)) {
+            for m in STD.iter().copied().filter(|&m| self.allow_methods.contains(m)) {
                 if !sink.is_empty() {
                     let _ = sink.try_extend_from_slice(b", ");
                 }
@@ -887,7 +887,7 @@ impl CorsDecision<'_> {
                 [] => {
                     headers.insert(KnownHeader::AccessControlAllowHeaders, b"*")?;
                 }
-                h if h == AUTH_HEADER_SLICE => {
+                h if h == AUTH_HEADER_SLICE.as_slice() => {
                     headers.insert(KnownHeader::AccessControlAllowHeaders, b"*, Authorization")?;
                 }
                 h => insert_formatted_list(headers, KnownHeader::AccessControlAllowHeaders, Some(b"*"), h)?,
@@ -1072,7 +1072,7 @@ impl<'a> CorsPolicy<'a> {
             max_age: self.max_age,
             allow_headers: if emit_any_header {
                 if self.allowed_known.contains(KnownHeader::Authorization) {
-                    AUTH_HEADER_SLICE
+                    &AUTH_HEADER_SLICE
                 } else {
                     &[]
                 }

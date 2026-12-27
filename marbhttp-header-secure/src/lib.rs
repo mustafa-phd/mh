@@ -239,6 +239,7 @@ pub mod _swar {
     pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
     #[doc = "Uppercase ASCII hexadecimal digit lookup table."]
     pub const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    pub(crate) static HEX_UPPER_STATIC: [u8; 16] = *HEX_UPPER;
     #[doc = "Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."]
     #[inline(always)]
     pub const fn word_has_mask(w: u64, c: u8) -> u64 {
@@ -431,8 +432,8 @@ pub mod _swar {
         }
         if v < 100 {
             let (i, out) = ((v as usize) * 2, dst.get_mut(..2)?);
-            out[0].write(DEC_PAIRS[i]);
-            out[1].write(DEC_PAIRS[i + 1]);
+            out[0].write(super::DEC_PAIRS_STATIC[i]);
+            out[1].write(super::DEC_PAIRS_STATIC[i + 1]);
             return Some(2);
         }
         let (mut tmp, mut p) = ([core::mem::MaybeUninit::<u8>::uninit(); 20], 20usize);
@@ -440,14 +441,14 @@ pub mod _swar {
             let rem = (v % 100) as usize * 2;
             v /= 100;
             p -= 2;
-            tmp[p].write(DEC_PAIRS[rem]);
-            tmp[p + 1].write(DEC_PAIRS[rem + 1]);
+            tmp[p].write(super::DEC_PAIRS_STATIC[rem]);
+            tmp[p + 1].write(super::DEC_PAIRS_STATIC[rem + 1]);
         }
         if v >= 10 {
             let rem = (v as usize) * 2;
             p -= 2;
-            tmp[p].write(DEC_PAIRS[rem]);
-            tmp[p + 1].write(DEC_PAIRS[rem + 1]);
+            tmp[p].write(super::DEC_PAIRS_STATIC[rem]);
+            tmp[p + 1].write(super::DEC_PAIRS_STATIC[rem + 1]);
         } else {
             p -= 1;
             tmp[p].write(b'0' + v as u8);
@@ -847,6 +848,15 @@ pub(crate) static LEN_MASK: [[u8; 16]; 17] = {
     t
 };
 pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
+pub(crate) static SEC_FIRST_BYTE_STATIC: [u8; 18] = SEC_FIRST_BYTE;
+#[inline(always)]
+pub(crate) fn maybe_security_header_first_rt(len: usize, first_byte: u8) -> bool {
+    if len > 17 {
+        return false;
+    }
+    let f = first_byte | 0x20;
+    (f == SEC_FIRST_BYTE_STATIC[len]) | ((len == 14) & (f == b'h'))
+}
 #[inline(always)]
 pub(crate) fn is_tchar(s: &[u8]) -> bool {
     !s.is_empty() && tchar_name_valid(s)
@@ -894,6 +904,7 @@ pub(crate) fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkO
 }
 pub(crate) const DEC_PAIRS: &[u8; 200] =
     b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+pub(crate) static DEC_PAIRS_STATIC: [u8; 200] = *DEC_PAIRS;
 #[inline(always)]
 pub(crate) fn fmt_u64_back(mut u: u64, buf: &mut [u8]) -> usize {
     let mut i = buf.len();
@@ -901,12 +912,12 @@ pub(crate) fn fmt_u64_back(mut u: u64, buf: &mut [u8]) -> usize {
         let rem = (u % 100) as usize * 2;
         u /= 100;
         i -= 2;
-        (buf[i], buf[i + 1]) = (DEC_PAIRS[rem], DEC_PAIRS[rem + 1]);
+        (buf[i], buf[i + 1]) = (DEC_PAIRS_STATIC[rem], DEC_PAIRS_STATIC[rem + 1]);
     }
     if u >= 10 {
         let rem = (u as usize) * 2;
         i -= 2;
-        (buf[i], buf[i + 1]) = (DEC_PAIRS[rem], DEC_PAIRS[rem + 1]);
+        (buf[i], buf[i + 1]) = (DEC_PAIRS_STATIC[rem], DEC_PAIRS_STATIC[rem + 1]);
     } else {
         i -= 1;
         buf[i] = b'0' + u as u8;
@@ -1161,7 +1172,7 @@ pub(crate) fn name_has_no_us_fast(b: &[u8], no: usize, nl: usize) -> bool {
 #[inline(always)]
 pub(crate) fn classify_name_trusted(b: &[u8], no: usize, nl: usize) -> (bool, NameKind) {
     if name_has_no_us_fast(b, no, nl) {
-        return (false, if _swar::maybe_security_header_first(nl, b[no]) { classify_name_kind(&b[no..no + nl]) } else { NameKind::Other });
+        return (false, if maybe_security_header_first_rt(nl, b[no]) { classify_name_kind(&b[no..no + nl]) } else { NameKind::Other });
     }
     let n = &b[no..no + nl];
     let us = n.contains(&b'_');
@@ -1177,7 +1188,7 @@ pub(crate) fn classify_name_untrusted(b: &[u8], no: usize, nl: usize) -> Result<
     } else {
         validate_tchar_slow(n)?
     };
-    Ok((us, if us || !_swar::maybe_security_header_first(nl, b[no]) { NameKind::Other } else { classify_name_kind(n) }))
+    Ok((us, if us || !maybe_security_header_first_rt(nl, b[no]) { NameKind::Other } else { classify_name_kind(n) }))
 }
 #[inline(always)]
 pub(crate) fn span_bytes(buf: &[u8], s: Span) -> Result<&[u8], SecureError> {

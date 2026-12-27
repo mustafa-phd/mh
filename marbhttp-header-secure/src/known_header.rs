@@ -79,7 +79,7 @@ struct KnownTable {
     offsets: [u16; KnownHeader::COUNT],
     buf: [u8; KNOWN_PACKED_LEN],
 }
-const KNOWN_TABLE: &KnownTable = &{
+const fn build_known_table() -> KnownTable {
     let (mut phf, mut offsets, mut buf, mut off, mut id) = ([PHF_EMPTY; 256], [0u16; KnownHeader::COUNT], [0u8; KNOWN_PACKED_LEN], 0usize, 0usize);
     while id < KnownHeader::COUNT {
         let b = RAW_KNOWN_NAMES[id].as_bytes();
@@ -97,7 +97,10 @@ const KNOWN_TABLE: &KnownTable = &{
     }
     assert!(off == KNOWN_PACKED_LEN);
     KnownTable { phf, offsets, buf }
-};
+}
+const KNOWN_TABLE: &KnownTable = &build_known_table();
+static KNOWN_TABLE_STATIC: KnownTable = build_known_table();
+static KNOWN_ALL: [KnownHeader; KnownHeader::COUNT] = KnownHeader::ALL;
 #[inline(always)]
 fn eq_known_lower8(a: &[u8], b: &[u8], off: usize) -> bool {
     let (Some(&ac), Some(&bc)) = (a.get(off..).and_then(<[u8]>::first_chunk::<8>), b.get(off..).and_then(<[u8]>::first_chunk::<8>)) else { return false };
@@ -134,13 +137,13 @@ pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
         return None;
     }
     let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
-    let entry = KNOWN_TABLE.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
+    let entry = KNOWN_TABLE_STATIC.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
     if (entry >> 8) as usize != len {
         return None;
     }
     let id = (entry & 0xFF) as usize;
-    let off = KNOWN_TABLE.offsets[id] as usize;
-    eq_known_lower_row(name, &KNOWN_TABLE.buf[off..off + len], len).then_some(KnownHeader::ALL[id])
+    let off = KNOWN_TABLE_STATIC.offsets[id] as usize;
+    eq_known_lower_row(name, &KNOWN_TABLE_STATIC.buf[off..off + len], len).then_some(KNOWN_ALL[id])
 }
 #[inline]
 pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHeader> {
