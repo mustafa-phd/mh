@@ -1546,19 +1546,22 @@ fn extended_connect_capsule_send_feed_and_reset_cleanup() {
     assert_eq!((srv.capsule_buffered_bytes(), srv.is_extended_connect_stream(ext_sid)), (0, false));
 }
 
-#[test]
-fn capsule_multi_frame_send_splits_and_reassembles() {
-    use marbhttp_h2::{Capsule, CAPSULE_TYPE_DATAGRAM};
-
+fn ext_connect_pair() -> (H2Connection, H2Connection) {
     let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true));
     let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
     let mut wire = Vec::new();
     srv.send_local_settings(&mut wire).unwrap();
     cli.feed_frame(&wire).unwrap();
-    let s1 = open_ext_connect(&mut cli, &mut srv, b"/s1");
+    (srv, cli)
+}
 
-    let big_payload = vec![0xABu8; 20_000];
-    wire.clear();
+#[test]
+fn capsule_multi_frame_send_splits_and_reassembles() {
+    use marbhttp_h2::{Capsule, CAPSULE_TYPE_DATAGRAM};
+
+    let (mut srv, mut cli) = ext_connect_pair();
+    let s1 = open_ext_connect(&mut cli, &mut srv, b"/s1");
+    let (big_payload, mut wire) = (vec![0xABu8; 20_000], Vec::new());
     cli.send_capsule(s1, &Capsule::Datagram { payload: &big_payload }, false, &mut wire).unwrap();
     let (mut pos, mut frame_count, mut decoded_caps) = (0, 0usize, Vec::new());
     while pos < wire.len() {
@@ -1585,13 +1588,8 @@ fn capsule_multi_frame_send_splits_and_reassembles() {
 fn capsule_stream_error_isolation_on_oversized_and_truncated() {
     use marbhttp_h2::{encode_capsule, Capsule, CAPSULE_TYPE_DATAGRAM};
 
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true));
-    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
-    let mut wire = Vec::new();
-    srv.send_local_settings(&mut wire).unwrap();
-    cli.feed_frame(&wire).unwrap();
-    let s1 = open_ext_connect(&mut cli, &mut srv, b"/s1");
-    let s3 = open_ext_connect(&mut cli, &mut srv, b"/s3");
+    let (mut srv, mut cli) = ext_connect_pair();
+    let (s1, s3) = (open_ext_connect(&mut cli, &mut srv, b"/s1"), open_ext_connect(&mut cli, &mut srv, b"/s3"));
     assert_eq!((s1, s3), (1, 3));
 
     let mut oversized_hdr = [0u8; 16];
@@ -1930,43 +1928,19 @@ fn fast_request_path_preserves_rfc9218_priority_across_cache_modes() {
 #[test]
 fn trailers_allowlist_large_o1_case_insensitive_accept_and_reject() {
     let cfg = SecureConfig::new();
-    let allowed: [&[u8]; 18] = [
-        b"X-Digest",
-        b"X-Signature",
-        b"X-Trace-00",
-        b"X-Trace-01",
-        b"X-Trace-02",
-        b"X-Trace-03",
-        b"X-Trace-04",
-        b"X-Trace-05",
-        b"X-Trace-06",
-        b"X-Trace-07",
-        b"X-Trace-08",
-        b"X-Trace-09",
-        b"X-Trace-10",
-        b"X-Trace-11",
-        b"X-Trace-12",
-        b"X-Trace-13",
-        b"X-Trace-14",
-        b"X-Trace-15",
-    ];
-    let mut enc = HpackEncoder::new(0);
-    let mut dec = HpackDecoder::new(0);
-    let mut sc = HeaderBlockScratch::new();
-    let mut blk = Vec::new();
+    let mut owned: Vec<String> = vec!["X-Digest".into(), "X-Signature".into()];
+    owned.extend((0..16).map(|i| format!("X-Trace-{i:02}")));
+    let allowed: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+    let (mut enc, mut dec, mut sc, mut blk) = (HpackEncoder::new(0), HpackDecoder::new(0), HeaderBlockScratch::new(), Vec::new());
 
-    // Accepted trailers (> 2 trailers against > 8 allowed names, exercising the seeded O(1) lookup table).
     enc.encode_into(&[(b"x-digest", b"sha256=ok"), (b"x-trace-07", b"t7"), (b"x-trace-15", b"t15"), (b"x-signature", b"sig")], &mut blk);
     dec.decode_into(&blk, &mut sc, 16_384).unwrap();
     validate_h2_trailers_allowlist(&sc, &cfg, &allowed).unwrap();
 
-    // Forbidden trailer not in the allowlist must be rejected with H2Error::ForbiddenHeader.
     blk.clear();
     enc.encode_into(&[(b"x-digest", b"sha256=ok"), (b"x-trace-07", b"t7"), (b"x-not-allowed", b"nope")], &mut blk);
     dec.decode_into(&blk, &mut sc, 16_384).unwrap();
     assert_eq!(validate_h2_trailers_allowlist(&sc, &cfg, &allowed), Err(H2Error::ForbiddenHeader));
-
-    // Empty allowlist rejects any non-empty trailer block, accepts empty block.
     assert_eq!(validate_h2_trailers_allowlist(&sc, &cfg, &[]), Err(H2Error::ForbiddenHeader));
     sc.clear();
     validate_h2_trailers_allowlist(&sc, &cfg, &[]).unwrap();

@@ -322,6 +322,95 @@ pub(super) fn admit_or_init_sig<C, const N: usize>(
     }
 }
 
+pub(super) const CACHE_SLOTS: usize = 8;
+pub(super) const CACHE_RECENT_SIGS: usize = 8;
+
+pub(super) trait CacheSlot: Copy {
+    const EMPTY: Self;
+    fn clear_slot(&mut self);
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SlotCache<T: CacheSlot> {
+    pub(super) used: u8,
+    pub(super) next_evict: u8,
+    pub(super) recent_pos: u8,
+    _pad: u8,
+    pub(super) tags: [u16; CACHE_SLOTS],
+    pub(super) recent_sigs: [u64; CACHE_RECENT_SIGS],
+    pub(super) slot0: T,
+    extra: Option<alloc::boxed::Box<[T; CACHE_SLOTS - 1]>>,
+}
+
+impl<T: CacheSlot> SlotCache<T> {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self { used: 0, next_evict: 0, recent_pos: 0, _pad: 0, tags: [0; CACHE_SLOTS], recent_sigs: [0; CACHE_RECENT_SIGS], slot0: T::EMPTY, extra: None }
+    }
+
+    #[inline(always)]
+    pub(super) fn slot(&self, idx: usize) -> &T {
+        if idx == 0 {
+            &self.slot0
+        } else if let Some(ex) = self.extra.as_deref() {
+            &ex[(idx - 1) & (CACHE_SLOTS - 1)]
+        } else {
+            &self.slot0
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_mut(&mut self, idx: usize) -> &mut T {
+        if idx == 0 {
+            &mut self.slot0
+        } else {
+            let ex = self.extra.get_or_insert_with(|| alloc::boxed::Box::new([T::EMPTY; CACHE_SLOTS - 1]));
+            &mut ex[(idx - 1) & (CACHE_SLOTS - 1)]
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn has_other_tag(&self, want: u16) -> bool {
+        let used = self.used as usize;
+        used > 1 && self.tags[1..used].contains(&want)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn promote_to_slot0(&mut self, idx: usize) {
+        if idx > 0
+            && let Some(ex) = self.extra.as_deref_mut()
+        {
+            core::mem::swap(&mut self.slot0, &mut ex[(idx - 1) & (CACHE_SLOTS - 1)]);
+            self.tags.swap(0, idx);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn evict_slot0(&mut self) {
+        if let Some(dst) = pick_evict_slot::<CACHE_SLOTS>(&mut self.used, &mut self.next_evict) {
+            self.tags[dst] = self.tags[0];
+            let prev = self.slot0;
+            *self.slot_mut(dst) = prev;
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self, reset_meta: bool) {
+        self.tags = [0; CACHE_SLOTS];
+        self.slot0.clear_slot();
+        if let Some(ex) = self.extra.as_deref_mut() {
+            for s in ex.iter_mut() {
+                s.clear_slot();
+            }
+        }
+        if reset_meta {
+            (self.used, self.next_evict, self.recent_pos) = (0, 0, 0);
+            self.recent_sigs = [0; CACHE_RECENT_SIGS];
+        }
+    }
+}
+
 /// Decodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.
 #[inline]
 pub fn decode_int(buf: &[u8], prefix_bits: u8) -> Result<(usize, usize), H2Error> {

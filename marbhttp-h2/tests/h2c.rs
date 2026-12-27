@@ -146,145 +146,113 @@ fn frame_type_lut_single_parse_feed_into_and_h2c_max_target_zero_parity() {
 #[test]
 fn h2c_root_target_max_target_and_max_headers_boundaries() {
     let base_req = root_upgrade_req("GET", "a.b", "AAMAAABk", "");
-    let cfg_t1 = H2Config::new().with_header_security(SecureConfig::new().with_max_target(1));
-    assert!(H2Connection::from_h2c_upgrade(cfg_t1, &base_req).is_ok());
-    assert!(H2Connection::from_h2c_upgrade(cfg_t1, &root_upgrade_req("DELETE", "a.b", "AAMAAABk", "")).is_ok());
+    let del_req = root_upgrade_req("DELETE", "a.b", "AAMAAABk", "");
+    let req_one_extra = root_upgrade_req("GET", "a.b", "AAMAAABk", "X-One: 1\r\n");
     let req_2b = b"GET /a HTTP/1.1\r\nHost: a.b\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    let req_hop = b"GET / HTTP/1.1\r\nHost: a.b\r\nConnection: Upgrade, HTTP2-Settings, X-Drop\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Drop: bye\r\n\r\n";
+
+    let cfg_t1 = H2Config::new().with_header_security(SecureConfig::new().with_max_target(1));
+    for req in [&base_req[..], &del_req[..]] {
+        assert!(H2Connection::from_h2c_upgrade(cfg_t1, req).is_ok());
+    }
     assert_eq!(H2Connection::from_h2c_upgrade(cfg_t1, req_2b).unwrap_err(), H2Error::HeaderSecurity(SecureError::TargetTooLarge));
 
-    let cfg_h4 = H2Config::new().with_header_security(SecureConfig::new().with_max_headers(4));
-    let cfg_h3 = H2Config::new().with_header_security(SecureConfig::new().with_max_headers(3));
-    assert!(H2Connection::from_h2c_upgrade(cfg_h4, &base_req).is_ok());
-    assert_eq!(H2Connection::from_h2c_upgrade(cfg_h3, &base_req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
-    assert!(H2Connection::from_h2c_upgrade(cfg_h4, &root_upgrade_req("DELETE", "a.b", "AAMAAABk", "")).is_ok());
-    assert_eq!(H2Connection::from_h2c_upgrade(cfg_h3, &root_upgrade_req("DELETE", "a.b", "AAMAAABk", "")).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
-
-    let req_one_extra = root_upgrade_req("GET", "a.b", "AAMAAABk", "X-One: 1\r\n");
-    let cfg_h5 = H2Config::new().with_header_security(SecureConfig::new().with_max_headers(5));
-    assert!(H2Connection::from_h2c_upgrade(cfg_h5, &req_one_extra).is_ok());
-    assert_eq!(H2Connection::from_h2c_upgrade(cfg_h4, &req_one_extra).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
-
-    let req_hop = b"GET / HTTP/1.1\r\nHost: a.b\r\nConnection: Upgrade, HTTP2-Settings, X-Drop\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Drop: bye\r\n\r\n";
-    assert!(H2Connection::from_h2c_upgrade(cfg_h5, req_hop).is_ok());
-    assert_eq!(H2Connection::from_h2c_upgrade(cfg_h4, req_hop).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+    for (req, ok_lim) in [(&base_req[..], 4usize), (&del_req[..], 4), (&req_one_extra[..], 5), (&req_hop[..], 5)] {
+        assert!(H2Connection::from_h2c_upgrade(H2Config::new().with_header_security(SecureConfig::new().with_max_headers(ok_lim)), req).is_ok());
+        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_header_security(SecureConfig::new().with_max_headers(ok_lim - 1)), req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+    }
 }
 
 #[test]
 fn h2c_root_target_header_list_size_and_field_limits() {
     let base_req = root_upgrade_req("GET", "a.b", "AAMAAABk", "");
-    let req_one_extra = root_upgrade_req("GET", "a.b", "AAMAAABk", "X-One: 1\r\n");
-    assert!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(168), &base_req).is_ok());
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(167), &base_req).unwrap_err(), H2Error::HeaderListTooLarge);
-
     let del_req = root_upgrade_req("DELETE", "a.b", "AAMAAABk", "");
-    assert!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(171), &del_req).is_ok());
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(170), &del_req).unwrap_err(), H2Error::HeaderListTooLarge);
-    assert!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(206), &req_one_extra).is_ok());
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(205), &req_one_extra).unwrap_err(), H2Error::HeaderListTooLarge);
+    let req_one_extra = root_upgrade_req("GET", "a.b", "AAMAAABk", "X-One: 1\r\n");
+    let req_te = root_upgrade_req("GET", "a.b", "AAMAAABk", "TE: trailers\r\n");
+    for (req, exact_size) in [(&base_req[..], 168usize), (&del_req[..], 171), (&req_one_extra[..], 206), (&req_te[..], 210)] {
+        assert!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(exact_size), req).is_ok());
+        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(exact_size - 1), req).unwrap_err(), H2Error::HeaderListTooLarge);
+    }
 
     for method in ["GET", "DELETE"] {
         let req = root_upgrade_req(method, "a.b", "AAMAAABk", "");
-        let cfg_head = H2Config::new().with_header_security(SecureConfig::new().with_max_head(req.len() - 1));
-        assert_eq!(H2Connection::from_h2c_upgrade(cfg_head, &req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
-        let cfg_name = H2Config::new().with_header_security(SecureConfig::new().with_max_name(13));
-        assert_eq!(H2Connection::from_h2c_upgrade(cfg_name, &req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
-        let cfg_val = H2Config::new().with_header_security(SecureConfig::new().with_max_value(22));
-        assert_eq!(H2Connection::from_h2c_upgrade(cfg_val, &req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+        for sec in [SecureConfig::new().with_max_head(req.len() - 1), SecureConfig::new().with_max_name(13), SecureConfig::new().with_max_value(22)] {
+            assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_header_security(sec), &req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+        }
     }
 
     let req_us = root_upgrade_req("GET", "a.b", "AAMAAABk", "X_Custom: 1\r\n");
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &req_us).unwrap_err(), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
     assert!(H2Connection::from_h2c_upgrade(H2Config::new().with_header_security(SecureConfig::new().with_strict_no_underscores(false)), &req_us).is_ok());
-
-    let req_te = root_upgrade_req("GET", "a.b", "AAMAAABk", "TE: trailers\r\n");
-    assert!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(210), &req_te).is_ok());
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(209), &req_te).unwrap_err(), H2Error::HeaderListTooLarge);
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_header_security(SecureConfig::new().with_max_headers(4)), &req_te).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
 }
 
 #[test]
 fn h2c_root_target_http2_settings_invalid_and_oversized_boundaries() {
-    // Empty HTTP2-Settings (0 settings = 0 bytes) is valid per RFC 7540 §3.2.1.
     let (conn_empty, head_empty, _) = H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", "", "")).unwrap();
     assert_eq!((head_empty.path(conn_empty.header_scratch()), conn_empty.remote_max_concurrent_streams()), (Some(b"/".as_slice()), None));
 
-    // Invalid base64url characters (+, /, =, !, space) and invalid length (len % 4 == 1).
     for bad in ["AAMAAAB=", "AAM+AABk", "AAM/AABk", "AAM!AABk", "A", "AAAAA"] {
         assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", bad, "")).unwrap_err(), H2Error::InvalidH2cUpgrade, "expected InvalidH2cUpgrade for {bad}");
     }
-
-    // Decoded length not a multiple of 6 bytes (e.g., 2, 3, 4, 5 bytes) -> FrameSizeError.
     for bad_len in ["AAA", "AAAA", "AAAAAA", "AAAAAAA"] {
         assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", bad_len, "")).unwrap_err(), H2Error::FrameSizeError, "expected FrameSizeError for {bad_len}");
     }
-
-    // Duplicate HTTP2-Settings header rejected.
     let dup = root_upgrade_req("GET", "ex.com", "AAMAAABk", "HTTP2-Settings: AAMAAABk\r\n");
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &dup).unwrap_err(), H2Error::InvalidH2cUpgrade);
 
-    // Exact 64-setting boundary (384 bytes) succeeds; 65 settings (390 bytes) fails with ControlFrameLimitExceeded.
     let s64 = encode_settings_b64(&vec![(0x3u16, 100u32); 64]);
     let s65 = encode_settings_b64(&vec![(0x3u16, 100u32); 65]);
     let (conn64, _, _) = H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", &s64, "")).unwrap();
     assert_eq!(conn64.remote_max_concurrent_streams(), Some(100));
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", &s65, "")).unwrap_err(), H2Error::ControlFrameLimitExceeded);
 
-    // Invalid setting values inside HTTP2-Settings payload.
-    let bad_push = encode_settings_b64(&[(SettingId::EnablePush.as_u16(), 2)]);
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", &bad_push, "")).unwrap_err(), H2Error::ProtocolError);
-    let bad_iws = encode_settings_b64(&[(SettingId::InitialWindowSize.as_u16(), 0x8000_0000)]);
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", &bad_iws, "")).unwrap_err(), H2Error::FlowControlError);
-    let bad_mfs_lo = encode_settings_b64(&[(SettingId::MaxFrameSize.as_u16(), 16_383)]);
-    let bad_mfs_hi = encode_settings_b64(&[(SettingId::MaxFrameSize.as_u16(), 16_777_216)]);
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", &bad_mfs_lo, "")).unwrap_err(), H2Error::ProtocolError);
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", &bad_mfs_hi, "")).unwrap_err(), H2Error::ProtocolError);
+    for (id, val, expected) in [
+        (SettingId::EnablePush, 2u32, H2Error::ProtocolError),
+        (SettingId::InitialWindowSize, 0x8000_0000, H2Error::FlowControlError),
+        (SettingId::MaxFrameSize, 16_383, H2Error::ProtocolError),
+        (SettingId::MaxFrameSize, 16_777_216, H2Error::ProtocolError),
+    ] {
+        let b64 = encode_settings_b64(&[(id.as_u16(), val)]);
+        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", &b64, "")).unwrap_err(), expected);
+    }
 }
 
 #[test]
 fn h2c_root_target_method_preservation_and_role_gating() {
-    // Preserve standard and custom methods on root target "/".
-    for (method, expected_rm) in [
-        ("GET", RequestMethod::Other),
-        ("HEAD", RequestMethod::Head),
-        ("POST", RequestMethod::Other),
-        ("PUT", RequestMethod::Other),
-        ("DELETE", RequestMethod::Other),
-        ("OPTIONS", RequestMethod::Other),
-        ("PATCH", RequestMethod::Other),
-    ] {
+    for method in ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"] {
         let req = root_upgrade_req(method, "api.example.test", "AAMAAABk", "");
         let (conn, head, consumed) = H2Connection::from_h2c_upgrade(H2Config::new(), &req).unwrap();
-        assert_eq!(consumed, req.len());
-        assert_eq!(head.method(conn.header_scratch()), method.as_bytes());
-        assert_eq!(head.path(conn.header_scratch()), Some(b"/".as_slice()));
-        assert_eq!(head.request_method(conn.header_scratch()), expected_rm);
-        assert_eq!(conn.stream_state(1), StreamState::HalfClosedRemote);
+        let expected_rm = if method == "HEAD" { RequestMethod::Head } else { RequestMethod::Other };
+        assert_eq!(
+            (consumed, head.method(conn.header_scratch()), head.path(conn.header_scratch()), head.request_method(conn.header_scratch()), conn.stream_state(1)),
+            (req.len(), method.as_bytes(), Some(b"/".as_slice()), expected_rm, StreamState::HalfClosedRemote)
+        );
     }
 
-    // OPTIONS * is preserved with :path = "*".
     let opt_star = b"OPTIONS * HTTP/1.1\r\nHost: api.example.test\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
     let (conn_star, head_star, _) = H2Connection::from_h2c_upgrade(H2Config::new(), opt_star).unwrap();
     assert_eq!((head_star.method(conn_star.header_scratch()), head_star.path(conn_star.header_scratch())), (b"OPTIONS".as_slice(), Some(b"*".as_slice())));
 
-    // POST with Content-Length: 0 is accepted; non-zero Content-Length is rejected.
     let (conn_cl0, head_cl0, _) = H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("POST", "api.example.test", "AAMAAABk", "Content-Length: 0\r\n")).unwrap();
     assert_eq!((head_cl0.method(conn_cl0.header_scratch()), head_cl0.content_length), (b"POST".as_slice(), Some(0)));
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("POST", "api.example.test", "AAMAAABk", "Content-Length: 5\r\n")).unwrap_err(), H2Error::InvalidH2cUpgrade);
 
-    // CONNECT cannot upgrade via h2c.
     let connect_req = b"CONNECT tunnel.example.test:443 HTTP/1.1\r\nHost: tunnel.example.test:443\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), connect_req).unwrap_err(), H2Error::InvalidH2cUpgrade);
 
-    // Config gating: allow_h2c_upgrade = false, Client role, and max_concurrent_streams = 0.
     let valid_req = root_upgrade_req("GET", "api.example.test", "AAMAAABk", "");
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_allow_h2c_upgrade(false), &valid_req).unwrap_err(), H2Error::H2cUpgradeDisabled);
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_role(H2Role::Client), &valid_req).unwrap_err(), H2Error::ProtocolError);
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_concurrent_streams(0), &valid_req).unwrap_err(), H2Error::MaxConcurrentStreamsExceeded);
+    for (cfg, exp) in [
+        (H2Config::new().with_allow_h2c_upgrade(false), H2Error::H2cUpgradeDisabled),
+        (H2Config::new().with_role(H2Role::Client), H2Error::ProtocolError),
+        (H2Config::new().with_max_concurrent_streams(0), H2Error::MaxConcurrentStreamsExceeded),
+    ] {
+        assert_eq!(H2Connection::from_h2c_upgrade(cfg, &valid_req).unwrap_err(), exp);
+    }
 }
 
 #[test]
 fn h2c_root_target_malformed_upgrade_headers_and_scheme_rules() {
-    // Missing Upgrade, forbidden Upgrade: h2, missing Connection tokens, missing HTTP2-Settings, HTTP/1.0, chunked TE.
     let invalid_h2c: &[(&[u8], H2Error)] = &[
         (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
         (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
@@ -295,32 +263,23 @@ fn h2c_root_target_malformed_upgrade_headers_and_scheme_rules() {
         (b"GET / HTTP/1.0\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
         (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nTransfer-Encoding: chunked\r\n\r\n", H2Error::InvalidH2cUpgrade),
         (b"GET / HTTP/1.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::HeaderSecurity(SecureError::MissingHost)),
+        (b"GET / HTTP/1.1\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::HeaderSecurity(SecureError::BareLineEnding)),
+        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\n", H2Error::Incomplete),
+        (b"GET https://secure.example/ HTTP/1.1\r\nHost: secure.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
     ];
     for &(raw, expected) in invalid_h2c {
         assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), raw).unwrap_err(), expected, "expected {expected:?} for {}", String::from_utf8_lossy(raw));
     }
-
-    // Malformed host, duplicate host, bare LF, and incomplete request.
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "bad host", "AAMAAABk", "")).unwrap_err(), H2Error::HeaderSecurity(SecureError::MalformedHost));
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "ex.com", "AAMAAABk", "Host: ex.com\r\n")).unwrap_err(), H2Error::HeaderSecurity(SecureError::DuplicateHost));
-    assert_eq!(
-        H2Connection::from_h2c_upgrade(H2Config::new(), b"GET / HTTP/1.1\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n").unwrap_err(),
-        H2Error::HeaderSecurity(SecureError::BareLineEnding)
-    );
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\n").unwrap_err(), H2Error::Incomplete);
 
-    // Multi-token Upgrade with h2c (and no h2) succeeds; TE: gzip is stripped while TE: trailers is kept lowercase.
     let multi_upg = b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: HTTP2-Settings, Upgrade\r\nUpgrade: websocket, h2c\r\nHTTP2-Settings: AAMAAABk\r\nTE: gzip\r\nTE: Trailers\r\n\r\n";
     let (conn_m, head_m, _) = H2Connection::from_h2c_upgrade(H2Config::new(), multi_upg).unwrap();
-    assert_eq!(head_m.scheme(conn_m.header_scratch()), Some(b"http".as_slice()));
     let te_vals: Vec<&[u8]> = conn_m.header_scratch().iter().filter(|(n, _)| *n == b"te").map(|(_, v)| v).collect();
-    assert_eq!(te_vals, vec![b"trailers".as_slice()]);
+    assert_eq!((head_m.scheme(conn_m.header_scratch()), te_vals), (Some(b"http".as_slice()), vec![b"trailers".as_slice()]));
 
-    // RFC 7540 §3.2: cleartext h2c MUST always use `http` (even on :443) and reject `https://` absolute-form.
     let (conn_443, head_443, _) = H2Connection::from_h2c_upgrade(H2Config::new(), &root_upgrade_req("GET", "secure.example:443", "AAMAAABk", "")).unwrap();
     assert_eq!(head_443.scheme(conn_443.header_scratch()), Some(b"http".as_slice()));
-    let abs_https = b"GET https://secure.example/ HTTP/1.1\r\nHost: secure.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), abs_https).unwrap_err(), H2Error::InvalidH2cUpgrade);
     let abs_http = b"GET http://plain.example/ HTTP/1.1\r\nHost: plain.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
     let (conn_abs, head_abs, _) = H2Connection::from_h2c_upgrade(H2Config::new(), abs_http).unwrap();
     assert_eq!((head_abs.scheme(conn_abs.header_scratch()), head_abs.path(conn_abs.header_scratch())), (Some(b"http".as_slice()), Some(b"/".as_slice())));

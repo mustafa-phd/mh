@@ -924,35 +924,21 @@ fn hpack_tx_pending_wraparound_clears_real_table_and_rolls_back_atomically() {
     use marbhttp_h2::{encode_settings, Setting, SettingId};
     use marbhttp_header_secure::SliceSink;
 
-    // Regression test for P0 TxPendingLog desync: when a single transactional header block
-    // evicts all pre-existing real dynamic entries (virt_dropped == dynamic.len()) AND then
-    // evicts one or more pending entries (live_start > 0), commit_tx_log MUST clear the real
-    // table before inserting the surviving pending entries.
     let cfg = H2Config::new().with_require_preface(false).with_header_table_size(256).with_encoder_header_table_size(Some(256));
-    let mut cli = H2Connection::new_client(cfg);
-    let mut srv = H2Connection::new(cfg);
-
-    // Peer advertises 256-byte HPACK dynamic table.
-    let mut settings = Vec::new();
+    let (mut cli, mut srv, mut settings, mut wire) = (H2Connection::new_client(cfg), H2Connection::new(cfg), Vec::new(), Vec::new());
     encode_settings(&[Setting { id: SettingId::HeaderTableSize, value: 256 }], &mut settings).unwrap();
     cli.feed_frame(&settings).unwrap();
 
-    // 1. Seed real dynamic table on both client encoder and server decoder with 2 entries (~100B each).
-    let mut wire = Vec::new();
-    let seed_hdrs = [
-        (b":method".as_slice(), b"GET".as_slice()),
-        (b":scheme", b"https"),
-        (b":authority", b"tx-sync.example"),
-        (b":path", b"/seed"),
-        (b"x-real-one", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        (b"x-real-two", b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-    ];
-    let s1 = cli.send_request(&seed_hdrs, true, &mut wire).unwrap();
-    let (ev, _) = srv.feed_frame(&wire).unwrap();
-    assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == s1));
+    let send_req = |cli: &mut H2Connection, srv: &mut H2Connection, wire: &mut Vec<u8>, hdrs: &[(&[u8], &[u8])]| {
+        wire.clear();
+        let sid = cli.send_request(hdrs, true, wire).unwrap();
+        let (ev, _) = srv.feed_frame(wire).unwrap();
+        assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid));
+    };
 
-    // 2. Build a single request whose inserted entries exceed 256B total, evicting BOTH real entries
-    //    AND the first pending entry (`x-pend-1`), leaving only `x-pend-2` and `x-pend-3` live.
+    let (real1, pend3) = (b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".as_slice(), b"33333333333333333333333333333333333333333333333333333333333333333333333333333333".as_slice());
+    let seed_hdrs =
+        [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"tx-sync.example"), (b":path", b"/seed"), (b"x-real-one", real1), (b"x-real-two", b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")];
     let wrap_hdrs = [
         (b":method".as_slice(), b"GET".as_slice()),
         (b":scheme", b"https"),
@@ -960,85 +946,46 @@ fn hpack_tx_pending_wraparound_clears_real_table_and_rolls_back_atomically() {
         (b":path", b"/wrap"),
         (b"x-pend-1", b"11111111111111111111111111111111111111111111111111111111111111111111111111111111"),
         (b"x-pend-2", b"22222222222222222222222222222222222222222222222222222222222222222222222222222222"),
-        (b"x-pend-3", b"33333333333333333333333333333333333333333333333333333333333333333333333333333333"),
+        (b"x-pend-3", pend3),
     ];
+    let follow_hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"tx-sync.example"), (b":path", b"/follow"), (b"x-real-one", real1), (b"x-pend-3", pend3)];
 
-    // 2a. First attempt with a too-small SliceSink must roll back cleanly without mutating real table.
-    let mut tiny = [0u8; 16];
-    assert_eq!(cli.send_request(&wrap_hdrs, true, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
-
-    // 2b. Verify real entries are still synchronized after rollback by re-sending seed_hdrs.
-    wire.clear();
-    let s3 = cli.send_request(&seed_hdrs, true, &mut wire).unwrap();
-    let (ev, _) = srv.feed_frame(&wire).unwrap();
-    assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == s3));
-    assert_eq!(srv.header_scratch().get(4), Some((b"x-real-one".as_slice(), b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".as_slice())));
-
-    // 2c. Now commit the wraparound block into an ample sink and feed it to the server.
-    wire.clear();
-    let s5 = cli.send_request(&wrap_hdrs, true, &mut wire).unwrap();
-    let (ev, _) = srv.feed_frame(&wire).unwrap();
-    assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == s5));
-    assert_eq!(srv.header_scratch().get(6), Some((b"x-pend-3".as_slice(), b"33333333333333333333333333333333333333333333333333333333333333333333333333333333".as_slice())));
-
-    // 3. Subsequent request reusing `x-real-one` and `x-pend-3` MUST decode identically on the server
-    //    (if the encoder failed to clear real entries, it would emit stale indices and desync/fail).
-    wire.clear();
-    let follow_hdrs = [
-        (b":method".as_slice(), b"GET".as_slice()),
-        (b":scheme", b"https"),
-        (b":authority", b"tx-sync.example"),
-        (b":path", b"/follow"),
-        (b"x-real-one", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        (b"x-pend-3", b"33333333333333333333333333333333333333333333333333333333333333333333333333333333"),
-    ];
-    let s7 = cli.send_request(&follow_hdrs, true, &mut wire).unwrap();
-    let (ev, _) = srv.feed_frame(&wire).unwrap();
-    assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == s7));
-    assert_eq!(srv.header_scratch().get(4), Some((b"x-real-one".as_slice(), b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".as_slice())));
-    assert_eq!(srv.header_scratch().get(5), Some((b"x-pend-3".as_slice(), b"33333333333333333333333333333333333333333333333333333333333333333333333333333333".as_slice())));
+    send_req(&mut cli, &mut srv, &mut wire, &seed_hdrs);
+    assert_eq!(cli.send_request(&wrap_hdrs, true, &mut SliceSink::new(&mut [0u8; 16])), Err(H2Error::BufferTooSmall));
+    send_req(&mut cli, &mut srv, &mut wire, &seed_hdrs);
+    assert_eq!(srv.header_scratch().get(4), Some((b"x-real-one".as_slice(), real1)));
+    send_req(&mut cli, &mut srv, &mut wire, &wrap_hdrs);
+    assert_eq!(srv.header_scratch().get(6), Some((b"x-pend-3".as_slice(), pend3)));
+    send_req(&mut cli, &mut srv, &mut wire, &follow_hdrs);
+    assert_eq!((srv.header_scratch().get(4), srv.header_scratch().get(5)), (Some((b"x-real-one".as_slice(), real1)), Some((b"x-pend-3".as_slice(), pend3))));
 }
 
 #[test]
 fn hpack_encoder_set_use_huffman_invalidates_warm_cache() {
-    let mut enc = HpackEncoder::new(4096);
-    let mut dec = HpackDecoder::new(4096);
-    let mut scratch = HeaderBlockScratch::new();
+    let (mut enc, mut dec, mut scratch) = (HpackEncoder::new(4096), HpackDecoder::new(4096), HeaderBlockScratch::new());
+    let tok = b"Bearer secret-token-value-1234567890".as_slice();
+    let hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"huff-toggle.example"), (b":path", b"/items"), (b"authorization", tok)];
+    let roundtrip = |enc: &mut HpackEncoder, dec: &mut HpackDecoder, sc: &mut HeaderBlockScratch, out: &mut Vec<u8>| {
+        out.clear();
+        enc.encode_into(&hdrs, out);
+        dec.decode_into(out, sc, 16_384).unwrap();
+        assert_eq!(sc.get(4), Some((b"authorization".as_slice(), tok)));
+    };
 
-    // Include a sensitive header (`authorization`) which is never indexed, so its literal value
-    // wire representation directly reflects `use_huffman` even after the dynamic table is warm.
-    let hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"huff-toggle.example"), (b":path", b"/items"), (b"authorization", b"Bearer secret-token-value-1234567890")];
-
-    // Warm up the dynamic table AND `enc_sec` cache with `use_huffman = true`.
-    let mut w_huff = Vec::new();
+    let (mut w_huff, mut w_raw, mut w_huff2) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..4 {
-        w_huff.clear();
-        enc.encode_into(&hdrs, &mut w_huff);
-        dec.decode_into(&w_huff, &mut scratch, 16_384).unwrap();
-        assert_eq!(scratch.get(4), Some((b"authorization".as_slice(), b"Bearer secret-token-value-1234567890".as_slice())));
+        roundtrip(&mut enc, &mut dec, &mut scratch, &mut w_huff);
     }
-
-    // Toggle Huffman OFF on the warm dynamic table: output MUST NOT serve stale Huffman wire bytes.
     enc.set_use_huffman(false);
-    let mut w_raw = Vec::new();
-    enc.encode_into(&hdrs, &mut w_raw);
+    roundtrip(&mut enc, &mut dec, &mut scratch, &mut w_raw);
     assert_ne!(w_raw, w_huff, "set_use_huffman(false) must not return stale cached Huffman bytes");
-    assert!(w_raw.windows(b"Bearer secret-token-value-1234567890".len()).any(|w| w == b"Bearer secret-token-value-1234567890"));
-    dec.decode_into(&w_raw, &mut scratch, 16_384).unwrap();
-    assert_eq!(scratch.get(4), Some((b"authorization".as_slice(), b"Bearer secret-token-value-1234567890".as_slice())));
-
-    // Warm up `enc_sec` with `use_huffman = false`, then toggle Huffman back ON.
+    assert!(w_raw.windows(tok.len()).any(|w| w == tok));
     for _ in 0..3 {
-        w_raw.clear();
-        enc.encode_into(&hdrs, &mut w_raw);
-        dec.decode_into(&w_raw, &mut scratch, 16_384).unwrap();
+        roundtrip(&mut enc, &mut dec, &mut scratch, &mut w_raw);
     }
     enc.set_use_huffman(true);
-    let mut w_huff2 = Vec::new();
-    enc.encode_into(&hdrs, &mut w_huff2);
+    roundtrip(&mut enc, &mut dec, &mut scratch, &mut w_huff2);
     assert_eq!(w_huff2, w_huff, "set_use_huffman(true) must re-enable Huffman encoding");
-    dec.decode_into(&w_huff2, &mut scratch, 16_384).unwrap();
-    assert_eq!(scratch.get(4), Some((b"authorization".as_slice(), b"Bearer secret-token-value-1234567890".as_slice())));
 }
 
 #[test]
