@@ -254,19 +254,24 @@ fn parse_quic_long_slow(buf: &[u8]) -> Result<(QuicPacketHeader<'_>, usize), H3E
         pos + n2,
     ))
 }
+#[cold]
+#[inline(never)]
+fn short_header_err(first: u8, expected_short_dcid_len: usize) -> H3Error {
+    if (first & 0x58) != 0x40 || expected_short_dcid_len > MAX_CID_LEN {
+        H3Error::InvalidQuicPacket
+    } else {
+        H3Error::Incomplete
+    }
+}
 #[doc = "Parses a QUIC Long Header or Short Header packet header from `buf`, returning `(QuicPacketHeader, bytes_consumed)`."]
 #[inline(always)]
 pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> Result<(QuicPacketHeader<'_>, usize), H3Error> {
     let &first = buf.first().ok_or(H3Error::Incomplete)?;
-    if (first & 0x80) == 0 {
-        bail_if!((first & 0x58) != 0x40 || expected_short_dcid_len > MAX_CID_LEN, H3Error::InvalidQuicPacket);
+    if (first & 0xd8) == 0x40 && expected_short_dcid_len <= MAX_CID_LEN && expected_short_dcid_len < buf.len() {
         let hlen = 1 + expected_short_dcid_len;
-        let Some((hdr, _)) = buf.split_at_checked(hlen) else {
-            return Err(H3Error::Incomplete);
-        };
-        return Ok((QuicPacketHeader::ShortOneRtt { spin_bit: (first & 0x20) != 0, key_phase: (first & 0x04) != 0, pn_len: (first & 0x03) + 1, dcid: &hdr[1..] }, hlen));
+        return Ok((QuicPacketHeader::ShortOneRtt { spin_bit: (first & 0x20) != 0, key_phase: (first & 0x04) != 0, pn_len: (first & 0x03) + 1, dcid: &buf[1..hlen] }, hlen));
     }
-    if (first & 0x7c) == 0x40
+    if (first & 0xfc) == 0xc0
         && let Some(c) = buf.first_chunk::<26>()
         && u32::from_be_bytes([c[1], c[2], c[3], c[4]]) == QUIC_VERSION_1
         && c[5] == 8
@@ -278,6 +283,9 @@ pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> R
             QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: &buf[6..14], scid: &buf[15..23], token: &[], payload_len: (u16::from_be_bytes([c[24], c[25]]) & 0x3fff) as u64, pn_len: (first & 0x03) + 1 },
             26,
         ));
+    }
+    if (first & 0x80) == 0 {
+        return Err(short_header_err(first, expected_short_dcid_len));
     }
     parse_quic_long_slow(buf)
 }

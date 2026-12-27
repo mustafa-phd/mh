@@ -1781,6 +1781,20 @@ impl H3Connection {
             }
         }
     }
+    #[inline]
+    fn register_wt_inbound_stream(&mut self, stream_id: u64, session_id: u64, metric: WtFcMetric) -> Result<(), H3Error> {
+        let ext = self.ext_mut();
+        if let Some(fc) = ext.wt_flow_control.get_mut(session_id) {
+            fc.check_and_add(true, metric, 1)?;
+        }
+        if metric == WtFcMetric::Uni {
+            ext.wt_uni_streams.insert(stream_id, session_id);
+        } else {
+            ext.wt_bidi_streams.insert(stream_id, session_id);
+        }
+        ext.add_wt_child(session_id, stream_id);
+        Ok(())
+    }
     #[doc = "Binds a peer-initiated WebTransport unidirectional stream (`0x54`) by decoding its `session_id` VarInt and validating it against active sessions."]
     pub fn bind_webtransport_uni_stream(&mut self, stream_id: u64, buf: &[u8]) -> Result<(u64, usize), H3Error> {
         self.ensure_app_data()?;
@@ -1789,12 +1803,7 @@ impl H3Connection {
         let (session_id, n) = decode_varint(buf)?;
         bail_if!((session_id & 0x03) != 0 || !self.is_webtransport_session(session_id), H3Error::IdError);
         bail_if!(self.ext.as_deref().is_some_and(|e| e.wt_uni_streams.len() >= self.config.max_uni_streams), H3Error::MaxConcurrentStreamsExceeded);
-        let ext = self.ext_mut();
-        if let Some(fc) = ext.wt_flow_control.get_mut(session_id) {
-            fc.check_and_add(true, WtFcMetric::Uni, 1)?;
-        }
-        ext.wt_uni_streams.insert(stream_id, session_id);
-        ext.add_wt_child(session_id, stream_id);
+        self.register_wt_inbound_stream(stream_id, session_id, WtFcMetric::Uni)?;
         Ok((session_id, n))
     }
     #[doc = "Decodes and binds a WebTransport bidirectional stream signal header (`0x41` + `session_id`), validating against active sessions."]
@@ -1814,12 +1823,7 @@ impl H3Connection {
         let (session_id, n) = decode_webtransport_bidi_header(buf)?;
         bail_if!(!self.is_webtransport_session(session_id), H3Error::IdError);
         bail_if!(self.ext.as_deref().is_some_and(|e| e.wt_bidi_streams.len() >= self.metadata_cap()), H3Error::MaxConcurrentStreamsExceeded);
-        let ext = self.ext_mut();
-        if let Some(fc) = ext.wt_flow_control.get_mut(session_id) {
-            fc.check_and_add(true, WtFcMetric::Bidi, 1)?;
-        }
-        ext.wt_bidi_streams.insert(stream_id, session_id);
-        ext.add_wt_child(session_id, stream_id);
+        self.register_wt_inbound_stream(stream_id, session_id, WtFcMetric::Bidi)?;
         Ok((session_id, n))
     }
     #[doc = "Encodes a client `MAX_PUSH_ID` frame into `out`, enforcing monotonic non-decreasing push IDs."]

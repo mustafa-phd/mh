@@ -1699,7 +1699,8 @@ impl RicTracker {
     }
 }
 
-const FIELD_SLOTS: usize = 16;
+const FIELD_SETS: usize = 64;
+const FIELD_WAYS: usize = 4;
 const FIELD_WIRE_MAX: usize = 48;
 const FIELD_DEC_MAX: usize = 64;
 const SEC_CACHE_SLOTS: usize = 2;
@@ -1832,8 +1833,7 @@ impl DynDecCache {
 #[derive(Clone, Debug)]
 struct FieldCache {
     seed: u64,
-    admit_sigs: [u64; FIELD_SLOTS],
-    slots: Box<[FieldSlot; FIELD_SLOTS]>,
+    slots: Box<[[FieldSlot; FIELD_WAYS]; FIELD_SETS]>,
     name_slots: Option<Box<[DecNameSlot; DEC_NAME_SLOTS]>>,
     sections: Option<Box<[SectionSlot; SEC_CACHE_SLOTS]>>,
 }
@@ -1859,7 +1859,7 @@ impl FieldCache {
     #[cold]
     #[inline(never)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self { seed, admit_sigs: [0; FIELD_SLOTS], slots: boxed_array(Self::EMPTY_SLOT), name_slots: None, sections: None })
+        Box::new(Self { seed, slots: boxed_array([Self::EMPTY_SLOT; FIELD_WAYS]), name_slots: None, sections: None })
     }
     #[inline(always)]
     fn sections_mut(&mut self) -> &mut [SectionSlot; SEC_CACHE_SLOTS] {
@@ -1875,8 +1875,37 @@ fn read_u64_ne(b: &[u8], off: usize) -> u64 {
     b.get(off..).map_or(0, shared_read_u64_ne)
 }
 #[inline(always)]
-fn field_slot_idx(seed: u64, f8: u64) -> usize {
-    ((f8 ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize
+fn field_set_idx(seed: u64, f8: u64, l8: u64, wlen: usize) -> usize {
+    (((f8 ^ l8.rotate_left(19) ^ seed ^ (wlen as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize
+}
+#[inline(always)]
+fn literal_wire_len_fast(cur: &[u8]) -> Option<usize> {
+    let b = *cur.first()?;
+    let vpos = if (b & 0x70) == 0x50 {
+        if (b & 0x0f) < 0x0f {
+            1
+        } else {
+            2
+        }
+    } else if (b & 0xf0) == 0x20 {
+        let n0 = (b & 0x07) as usize;
+        if n0 < 7 {
+            1 + n0
+        } else if cur.len() > 1 && cur[1] < 0x80 {
+            9 + (cur[1] as usize)
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let vb = *cur.get(vpos)?;
+    let vl = (vb & 0x7f) as usize;
+    if vl >= 0x7f {
+        return None;
+    }
+    let wlen = vpos + 1 + vl;
+    ((8..=FIELD_WIRE_MAX).contains(&wlen) && wlen <= cur.len()).then_some(wlen)
 }
 #[inline(always)]
 fn dec_name_idx(seed: u64, wire: &[u8]) -> usize {
@@ -3047,28 +3076,29 @@ impl QpackDecoder {
         {
             let wire = &cur[..wlen];
             let (f8, l8) = (read_u64_ne(wire, 0), read_u64_ne(wire, wlen - 8));
-            let sidx = field_slot_idx(c.seed, f8);
-            let fsig = (f8 ^ l8.rotate_left(17) ^ c.seed ^ (wlen as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-            if c.admit_sigs[sidx] != fsig {
-                c.admit_sigs[sidx] = fsig;
+            let set = &mut c.slots[field_set_idx(c.seed, f8, l8, wlen)];
+            let victim = if let Some(i) = set.iter().position(|s| s.wire_len == 0) {
+                i
+            } else if let Some(i) = set.iter().position(|s| (s.flags & FL_HOT) == 0) {
+                i
             } else {
-                let s = &mut c.slots[sidx];
-                if s.wire_len != 0 && (s.flags & FL_HOT) != 0 {
+                for s in set.iter_mut() {
                     s.flags &= !FL_HOT;
-                } else {
-                    (s.first8, s.last8, s.prov_flags, s.flags, s.wire_len, s.name_len, s.val_len, s.dec_len) = (f8, l8, pflags, flags_k, wlen as u8, name_span.len as u8, vlen as u8, dtotal as u8);
-                    if wlen > 16 {
-                        (s.mid[0], s.mid[1]) = (read_u64_ne(wire, 8), read_u64_ne(wire, wlen - 16));
-                        if wlen > 32 {
-                            (s.mid[2], s.mid[3]) = (read_u64_ne(wire, 16), read_u64_ne(wire, wlen - 24));
-                        }
-                    }
-                    let lo = dtotal.min(32);
-                    s.dec_lo[..lo].copy_from_slice(&dst[buf_len..buf_len + lo]);
-                    if dtotal > 32 {
-                        s.dec_hi[..dtotal - 32].copy_from_slice(&dst[buf_len + 32..buf_len + dtotal]);
-                    }
                 }
+                0
+            };
+            let s = &mut set[victim];
+            (s.first8, s.last8, s.prov_flags, s.flags, s.wire_len, s.name_len, s.val_len, s.dec_len) = (f8, l8, pflags, flags_k, wlen as u8, name_span.len as u8, vlen as u8, dtotal as u8);
+            if wlen > 16 {
+                (s.mid[0], s.mid[1]) = (read_u64_ne(wire, 8), read_u64_ne(wire, wlen - 16));
+                if wlen > 32 {
+                    (s.mid[2], s.mid[3]) = (read_u64_ne(wire, 16), read_u64_ne(wire, wlen - 24));
+                }
+            }
+            let lo = dtotal.min(32);
+            s.dec_lo[..lo].copy_from_slice(&dst[buf_len..buf_len + lo]);
+            if dtotal > 32 {
+                s.dec_hi[..dtotal - 32].copy_from_slice(&dst[buf_len + 32..buf_len + dtotal]);
             }
         }
         Ok(Some((SpanHeader { name: name_span, value: Span { off: dec_start as u32, len: vlen as u32 } }, wlen, dtotal, flags_k, pflags)))
@@ -3076,25 +3106,26 @@ impl QpackDecoder {
     #[inline(always)]
     fn decode_literal_cached(mut cache: Option<&mut FieldCache>, cur: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<DecodedLit>, H3Error> {
         if let Some(c) = cache.as_deref_mut()
-            && cur.len() >= 8
+            && let Some(wlen) = literal_wire_len_fast(cur)
         {
-            let f8 = read_u64_ne(cur, 0);
-            let s = &mut c.slots[field_slot_idx(c.seed, f8)];
-            let wlen = s.wire_len as usize;
-            if wlen != 0 && wlen <= cur.len() && ((s.first8 ^ f8) | (s.last8 ^ read_u64_ne(cur, wlen - 8))) == 0 && (wlen <= 16 || Self::wire_mid_eq(&s.mid, &cur[..wlen])) {
-                if (s.flags & FL_HOT) == 0 {
-                    s.flags |= FL_HOT;
+            let (f8, l8) = (read_u64_ne(cur, 0), read_u64_ne(cur, wlen - 8));
+            let set = &mut c.slots[field_set_idx(c.seed, f8, l8, wlen)];
+            for s in set.iter_mut() {
+                if (s.wire_len as usize) == wlen && ((s.first8 ^ f8) | (s.last8 ^ l8)) == 0 && (wlen <= 16 || Self::wire_mid_eq(&s.mid, &cur[..wlen])) {
+                    if (s.flags & FL_HOT) == 0 {
+                        s.flags |= FL_HOT;
+                    }
+                    let (nl, vl, dlen, fl, pflags) = (s.name_len as u32, s.val_len as u32, s.dec_len as usize, s.flags, s.prov_flags);
+                    if buf_len > FIELD_BLOCK_INLINE_BUF - 64 {
+                        return Ok(None);
+                    }
+                    dst[buf_len..buf_len + 32].copy_from_slice(&s.dec_lo);
+                    if dlen > 32 {
+                        dst[buf_len + 32..buf_len + 64].copy_from_slice(&s.dec_hi);
+                    }
+                    let bl = buf_len as u32;
+                    return Ok(Some((SpanHeader { name: Span { off: bl, len: nl }, value: Span { off: bl + nl, len: vl } }, wlen, dlen, fl, pflags)));
                 }
-                let (nl, vl, dlen, fl, pflags) = (s.name_len as u32, s.val_len as u32, s.dec_len as usize, s.flags, s.prov_flags);
-                if buf_len > FIELD_BLOCK_INLINE_BUF - 64 {
-                    return Ok(None);
-                }
-                dst[buf_len..buf_len + 32].copy_from_slice(&s.dec_lo);
-                if dlen > 32 {
-                    dst[buf_len + 32..buf_len + 64].copy_from_slice(&s.dec_hi);
-                }
-                let bl = buf_len as u32;
-                return Ok(Some((SpanHeader { name: Span { off: bl, len: nl }, value: Span { off: bl + nl, len: vl } }, wlen, dlen, fl, pflags)));
             }
         }
         Self::decode_literal_miss(cache, cur, dst, buf_len)

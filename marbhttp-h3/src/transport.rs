@@ -1411,18 +1411,18 @@ impl H3TransportDriver {
     }
     fn flush_pending_inner<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
         let mut total = 0usize;
-        if let Some(id) = id_opt(self.local_control_stream_id)
-            && let Some(e) = self.ext.as_deref_mut()
-            && !e.pending_control_out.is_empty()
-        {
-            total += Self::flush_uni_queue(transport, id, &mut e.pending_control_out)?;
-        }
-        self.queue_tx_enc_buf();
-        if let Some(id) = id_opt(self.local_qpack_encoder_stream_id)
-            && let Some(e) = self.ext.as_deref_mut()
-            && !e.pending_encoder_out.is_empty()
-        {
-            total += Self::flush_uni_queue(transport, id, &mut e.pending_encoder_out)?;
+        for (raw_id, is_enc) in [(self.local_control_stream_id, false), (self.local_qpack_encoder_stream_id, true)] {
+            if is_enc {
+                self.queue_tx_enc_buf();
+            }
+            if let Some(id) = id_opt(raw_id)
+                && let Some(e) = self.ext.as_deref_mut()
+            {
+                let q = if is_enc { &mut e.pending_encoder_out } else { &mut e.pending_control_out };
+                if !q.is_empty() {
+                    total += Self::flush_uni_queue(transport, id, q)?;
+                }
+            }
         }
         if self.local_qpack_decoder_stream_id != NO_ID {
             total += self.flush_decoder_out_inner(transport)?;

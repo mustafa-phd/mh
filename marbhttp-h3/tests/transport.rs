@@ -1344,7 +1344,6 @@ fn webtransport_stream_limit_and_max_data_error_scoping_no_cross_session_dos() {
 #[test]
 fn hashdos_seed_propagation_across_init_lazy_ext_and_teardown() {
     use crate::common::MockTransport;
-    let collect_uni = |uni: &[(u64, Vec<u8>)], id: u64| -> Vec<u8> { uni.iter().filter(|(s, _)| *s == id).flat_map(|(_, b)| b.iter().copied()).collect() };
     // Default constructors and with_seed constructors both operate cleanly across lazy ext init
     // (QPACK encoder/decoder streams, pending decoder out) and stream/session maps.
     let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8);
@@ -1358,30 +1357,26 @@ fn hashdos_seed_propagation_across_init_lazy_ext_and_teardown() {
     sdrv.set_local_qpack_encoder_stream(7);
     sdrv.set_local_qpack_decoder_stream(11);
     // Exchange settings so dynamic table is enabled.
-    let c_ctrl = collect_uni(&ctr.uni, 2);
-    let s_ctrl = collect_uni(&str_tr.uni, 3);
+    let (c_ctrl, s_ctrl) = (uni_bytes(&ctr.uni, 2), uni_bytes(&str_tr.uni, 3));
     feed_uni_ok(&mut sdrv, &mut str_tr, 2, &c_ctrl, false).unwrap();
     feed_uni_ok(&mut cdrv, &mut ctr, 3, &s_ctrl, false).unwrap();
     // Send a request with dynamic headers -> triggers lazy ext init on both encoder & decoder paths.
     cdrv.send_request(&mut ctr, 0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"seed.example"), (b":path", b"/a"), (b"x-seed-test", b"val")], None, true).unwrap();
-    let enc_bytes = collect_uni(&ctr.uni, 6);
+    let enc_bytes = uni_bytes(&ctr.uni, 6);
     assert!(!enc_bytes.is_empty());
     feed_uni_ok(&mut sdrv, &mut str_tr, 6, &enc_bytes, false).unwrap();
-    let req_wire = crate::common::bidi_stream(&ctr.bidi, 0).0;
+    let req_wire = bidi_stream(&ctr.bidi, 0).0;
     let mut got_req = false;
     sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_wire, fin: true }, |ev, _| {
-        if matches!(ev, H3Event::RequestHeaders { stream_id: 0, .. }) {
-            got_req = true;
-        }
+        got_req |= matches!(ev, H3Event::RequestHeaders { stream_id: 0, .. });
     })
     .unwrap();
     assert!(got_req);
-    let dec_bytes = collect_uni(&str_tr.uni, 11);
+    let dec_bytes = uni_bytes(&str_tr.uni, 11);
     assert!(!dec_bytes.is_empty());
     feed_uni_ok(&mut cdrv, &mut ctr, 11, &dec_bytes, false).unwrap();
     // Also verify default-seeded H3Connection::new / QpackEncoder::new / QpackDecoder::new / QpackDynamicTable::new.
-    let mut def_drv = H3TransportDriver::new(H3Connection::new_established(cfg));
-    let mut def_tr = MockTransport::default();
+    let (mut def_drv, mut def_tr) = drv_tr(srv_cfg(cfg));
     feed_uni_ok(&mut def_drv, &mut def_tr, 2, &c_ctrl, false).unwrap();
     feed_uni_ok(&mut def_drv, &mut def_tr, 6, &enc_bytes, false).unwrap();
     feed_bidi_ok(&mut def_drv, &mut def_tr, 0, &req_wire, true).unwrap();
@@ -1389,10 +1384,9 @@ fn hashdos_seed_propagation_across_init_lazy_ext_and_teardown() {
 
 #[test]
 fn stream_registry_over_32_concurrent_streams_and_prompt_displaced_drain() {
-    let mut conn = H3Connection::new_established(H3Config::new().with_max_concurrent_streams(128));
+    let mut conn = srv_cfg(H3Config::new().with_max_concurrent_streams(128));
     let req_hdrs = mk_hdrs(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"scale.example"), (b":path", b"/item"), (b"content-length", b"4")]);
     let body_frame = mk_data(b"abcd");
-    // Open 64 concurrent streams (> 32 fast slots -> spills into slow map and sets SLOW_DISPLACED).
     for i in 0..64u64 {
         let sid = i * 4;
         let (ev, n) = conn.feed_request_frame(sid, &req_hdrs, false).unwrap();
@@ -1400,29 +1394,19 @@ fn stream_registry_over_32_concurrent_streams_and_prompt_displaced_drain() {
         assert!(matches!(ev, H3Event::RequestHeaders { stream_id, fin: false, .. } if stream_id == sid));
     }
     assert_eq!(conn.active_stream_count(), 64);
-    // Finish the 32 displaced streams (0..32) first, leaving 32..64 in the fast slots.
-    for i in 0..32u64 {
-        let sid = i * 4;
-        let (ev, n) = conn.feed_request_frame(sid, &body_frame, true).unwrap();
-        assert_eq!(n, body_frame.len());
-        assert!(matches!(ev, H3Event::Data { stream_id, data: b"abcd", fin: true } if stream_id == sid));
+    for (range, rem) in [(0..32u64, 32usize), (32..64, 0)] {
+        for i in range {
+            let sid = i * 4;
+            let (ev, n) = conn.feed_request_frame(sid, &body_frame, true).unwrap();
+            assert_eq!(n, body_frame.len());
+            assert!(matches!(ev, H3Event::Data { stream_id, data: b"abcd", fin: true } if stream_id == sid));
+        }
+        assert_eq!(conn.active_stream_count(), rem);
     }
-    assert_eq!(conn.active_stream_count(), 32);
-    // Now finish the remaining 32 streams (32..64) and verify all slots drain cleanly to 0.
-    for i in 32..64u64 {
-        let sid = i * 4;
-        let (ev, n) = conn.feed_request_frame(sid, &body_frame, true).unwrap();
-        assert_eq!(n, body_frame.len());
-        assert!(matches!(ev, H3Event::Data { stream_id, data: b"abcd", fin: true } if stream_id == sid));
-    }
-    assert_eq!(conn.active_stream_count(), 0);
-    // Verify subsequent requests reuse fast slots cleanly with no stale state.
     for i in 64..96u64 {
         let sid = i * 4;
-        let (ev, _) = conn.feed_request_frame(sid, &req_hdrs, false).unwrap();
-        assert!(matches!(ev, H3Event::RequestHeaders { stream_id, fin: false, .. } if stream_id == sid));
-        let (ev, _) = conn.feed_request_frame(sid, &body_frame, true).unwrap();
-        assert!(matches!(ev, H3Event::Data { stream_id, data: b"abcd", fin: true } if stream_id == sid));
+        assert!(matches!(conn.feed_request_frame(sid, &req_hdrs, false).unwrap().0, H3Event::RequestHeaders { stream_id, fin: false, .. } if stream_id == sid));
+        assert!(matches!(conn.feed_request_frame(sid, &body_frame, true).unwrap().0, H3Event::Data { stream_id, data: b"abcd", fin: true } if stream_id == sid));
     }
     assert_eq!(conn.active_stream_count(), 0);
 }
@@ -1520,61 +1504,49 @@ fn p1_a4290b52_send_extension_frame_hardening_and_wt_isolation() {
         c.register_extension_frame_type(ext_ty).unwrap();
         drv_tr(c)
     };
-    // 1. Frame type 0x41 rejected on both control and bidi extension frame sends, and unregistered type rejected.
-    {
-        let (mut drv, mut tr) = drv_tr(srv());
-        drv.open_local_control_stream(&mut tr, 3).unwrap();
-        assert_eq!(
-            (drv.send_control_extension_frame(&mut tr, 0x41, b"x"), drv.send_extension_frame(&mut tr, 0, 0x41, b"x", false), drv.send_extension_frame(&mut tr, 0, 0x02, b"x", false)),
-            (Err(H3Error::FrameUnexpected), Err(H3Error::FrameUnexpected), Err(H3Error::FrameUnexpected))
-        );
+    let (mut drv0, mut tr0) = drv_tr(srv());
+    drv0.open_local_control_stream(&mut tr0, 3).unwrap();
+    assert_eq!(
+        (drv0.send_control_extension_frame(&mut tr0, 0x41, b"x"), drv0.send_extension_frame(&mut tr0, 0, 0x41, b"x", false), drv0.send_extension_frame(&mut tr0, 0, 0x02, b"x", false)),
+        (Err(H3Error::FrameUnexpected), Err(H3Error::FrameUnexpected), Err(H3Error::FrameUnexpected))
+    );
+    let (mut drv, mut tr) = mk_ext_drv(H3Config::new(), false);
+    drv.send_response(&mut tr, 0, &[(b":status", b"103")], None, false).unwrap();
+    assert_eq!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"info", true), Err(H3Error::FrameUnexpected));
+    assert!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"info", false).unwrap() > 0);
+    drv.send_response(&mut tr, 0, &[(b":status", b"200"), (b"content-length", b"5")], None, false).unwrap();
+    assert_eq!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"early", true), Err(H3Error::ContentLengthMismatch));
+    drv.send_data(&mut tr, 0, b"hello", false).unwrap();
+    assert!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"done", true).unwrap() > 0);
+    assert_eq!((drv.send_extension_frame(&mut tr, 0, ext_ty, b"late", false), drv.send_data(&mut tr, 0, b"x", false)), (Err(H3Error::FrameUnexpected), Err(H3Error::FrameUnexpected)));
+    drv.send_response(&mut tr, 4, &[(b":status", b"200")], None, false).unwrap();
+    tr.budget = Some(1);
+    assert_eq!((drv.send_data(&mut tr, 4, b"abc", true), drv.send_extension_frame(&mut tr, 4, ext_ty, b"after-qfin", false)), (Ok(1), Err(H3Error::FrameUnexpected)));
+
+    let wt_cfg = H3Config::new().with_enable_webtransport(true);
+    let ((mut cli_drv, mut cli_tr), (mut srv_drv, mut srv_tr)) = (mk_ext_drv(wt_cfg, true), mk_ext_drv(wt_cfg, false));
+    cli_drv.open_local_control_stream(&mut cli_tr, 2).unwrap();
+    srv_drv.open_local_control_stream(&mut srv_tr, 3).unwrap();
+    feed_uni_ok(&mut srv_drv, &mut srv_tr, 2, &cli_tr.uni.pop().unwrap().1, false).unwrap();
+    feed_uni_ok(&mut cli_drv, &mut cli_tr, 3, &srv_tr.uni.pop().unwrap().1, false).unwrap();
+    cli_drv.send_request(&mut cli_tr, 0, &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt")], None, false).unwrap();
+    feed_bidi_ok(&mut srv_drv, &mut srv_tr, 0, &cli_tr.bidi.pop().unwrap().1, false).unwrap();
+    srv_drv.send_response(&mut srv_tr, 0, &[(b":status", b"200")], None, false).unwrap();
+    feed_bidi_ok(&mut cli_drv, &mut cli_tr, 0, &srv_tr.bidi.pop().unwrap().1, false).unwrap();
+    cli_drv.open_webtransport_bidi_stream(&mut cli_tr, 4, 0).unwrap();
+    assert_eq!(cli_drv.send_extension_frame(&mut cli_tr, 4, ext_ty, b"bad", false), Err(H3Error::FrameUnexpected));
+    feed_bidi_ok(&mut srv_drv, &mut srv_tr, 4, &cli_tr.bidi.pop().unwrap().1, false).unwrap();
+    assert_eq!(srv_drv.send_extension_frame(&mut srv_tr, 4, ext_ty, b"bad", false), Err(H3Error::FrameUnexpected));
+    assert!(cli_drv.send_extension_frame(&mut cli_tr, 8, ext_ty, b"ok", false).unwrap() > 0);
+    assert_eq!(cli_drv.open_webtransport_bidi_stream(&mut cli_tr, 8, 0), Err(H3Error::IdError));
+
+    let (mut drv_cap, mut tr_cap) = mk_ext_drv(H3Config::new().with_max_concurrent_streams(1), false);
+    tr_cap.stall_bidi = true;
+    for i in 0u64..64 {
+        assert_eq!(drv_cap.send_extension_frame(&mut tr_cap, i * 4, ext_ty, b"ok", false).unwrap(), 0);
     }
-    // 2. Finished stream, informational+FIN, queued FIN, and Content-Length mismatch rejections.
-    {
-        let (mut drv, mut tr) = mk_ext_drv(H3Config::new(), false);
-        drv.send_response(&mut tr, 0, &[(b":status", b"103")], None, false).unwrap();
-        assert_eq!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"info", true), Err(H3Error::FrameUnexpected));
-        assert!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"info", false).unwrap() > 0);
-        drv.send_response(&mut tr, 0, &[(b":status", b"200"), (b"content-length", b"5")], None, false).unwrap();
-        assert_eq!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"early", true), Err(H3Error::ContentLengthMismatch));
-        drv.send_data(&mut tr, 0, b"hello", false).unwrap();
-        assert!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"done", true).unwrap() > 0);
-        assert_eq!((drv.send_extension_frame(&mut tr, 0, ext_ty, b"late", false), drv.send_data(&mut tr, 0, b"x", false)), (Err(H3Error::FrameUnexpected), Err(H3Error::FrameUnexpected)));
-        drv.send_response(&mut tr, 4, &[(b":status", b"200")], None, false).unwrap();
-        tr.budget = Some(1);
-        assert_eq!(drv.send_data(&mut tr, 4, b"abc", true).unwrap(), 1);
-        assert_eq!(drv.send_extension_frame(&mut tr, 4, ext_ty, b"after-qfin", false), Err(H3Error::FrameUnexpected));
-    }
-    // 3. WebTransport bidirectional stream isolation (both directions).
-    {
-        let wt_cfg = H3Config::new().with_enable_webtransport(true);
-        let ((mut cli_drv, mut cli_tr), (mut srv_drv, mut srv_tr)) = (mk_ext_drv(wt_cfg, true), mk_ext_drv(wt_cfg, false));
-        cli_drv.open_local_control_stream(&mut cli_tr, 2).unwrap();
-        srv_drv.open_local_control_stream(&mut srv_tr, 3).unwrap();
-        feed_uni_ok(&mut srv_drv, &mut srv_tr, 2, &cli_tr.uni.pop().unwrap().1, false).unwrap();
-        feed_uni_ok(&mut cli_drv, &mut cli_tr, 3, &srv_tr.uni.pop().unwrap().1, false).unwrap();
-        cli_drv.send_request(&mut cli_tr, 0, &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt")], None, false).unwrap();
-        feed_bidi_ok(&mut srv_drv, &mut srv_tr, 0, &cli_tr.bidi.pop().unwrap().1, false).unwrap();
-        srv_drv.send_response(&mut srv_tr, 0, &[(b":status", b"200")], None, false).unwrap();
-        feed_bidi_ok(&mut cli_drv, &mut cli_tr, 0, &srv_tr.bidi.pop().unwrap().1, false).unwrap();
-        cli_drv.open_webtransport_bidi_stream(&mut cli_tr, 4, 0).unwrap();
-        assert_eq!(cli_drv.send_extension_frame(&mut cli_tr, 4, ext_ty, b"bad", false), Err(H3Error::FrameUnexpected));
-        feed_bidi_ok(&mut srv_drv, &mut srv_tr, 4, &cli_tr.bidi.pop().unwrap().1, false).unwrap();
-        assert_eq!(srv_drv.send_extension_frame(&mut srv_tr, 4, ext_ty, b"bad", false), Err(H3Error::FrameUnexpected));
-        assert!(cli_drv.send_extension_frame(&mut cli_tr, 8, ext_ty, b"ok", false).unwrap() > 0);
-        assert_eq!(cli_drv.open_webtransport_bidi_stream(&mut cli_tr, 8, 0), Err(H3Error::IdError));
-    }
-    // 4. Metadata cap (64-stream floor) and buffer budget enforcement in send_extension_frame.
-    {
-        let (mut drv, mut tr) = mk_ext_drv(H3Config::new().with_max_concurrent_streams(1), false);
-        tr.stall_bidi = true;
-        for i in 0u64..64 {
-            assert_eq!(drv.send_extension_frame(&mut tr, i * 4, ext_ty, b"ok", false).unwrap(), 0);
-        }
-        assert_eq!(drv.send_extension_frame(&mut tr, 64 * 4, ext_ty, b"ok", false), Err(H3Error::MaxConcurrentStreamsExceeded));
-        assert_eq!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"ok", false).unwrap(), 0);
-        tr.stall_bidi = false;
-        let (mut drv_small, _) = mk_ext_drv(H3Config::new().with_max_total_buffered_bytes(16), false);
-        assert_eq!(drv_small.send_extension_frame(&mut tr, 0, ext_ty, &[b'z'; 64], false), Err(H3Error::FrameTooLarge));
-    }
+    assert_eq!((drv_cap.send_extension_frame(&mut tr_cap, 64 * 4, ext_ty, b"ok", false), drv_cap.send_extension_frame(&mut tr_cap, 0, ext_ty, b"ok", false)), (Err(H3Error::MaxConcurrentStreamsExceeded), Ok(0)));
+    tr_cap.stall_bidi = false;
+    let (mut drv_small, _) = mk_ext_drv(H3Config::new().with_max_total_buffered_bytes(16), false);
+    assert_eq!(drv_small.send_extension_frame(&mut tr_cap, 0, ext_ty, &[b'z'; 64], false), Err(H3Error::FrameTooLarge));
 }
