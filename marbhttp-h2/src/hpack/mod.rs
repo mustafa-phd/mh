@@ -234,7 +234,7 @@ fn find_static_pseudo(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
 }
 
 #[inline(always)]
-fn static_name_at(idx: usize) -> &'static [u8] {
+pub(super) fn static_name_at(idx: usize) -> &'static [u8] {
     let m = STATIC_META_U32[idx];
     let (off, nl) = ((m & 0xFFF) as usize, ((m >> 12) & 0x3F) as usize);
     &STATIC_PACKED_BUF[off..off + nl]

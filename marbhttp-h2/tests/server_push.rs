@@ -570,3 +570,120 @@ fn server_push_reply_capacity_precheck_on_cancelled_push_promise() {
     }
     assert_eq!(pos, s2c.len());
 }
+
+#[test]
+fn server_push_reserved_remote_cap_prevents_client_oom_and_reclaims_capacity() {
+    let (mut cli, mut srv) = handshake_push_enabled_with(H2Config::new().with_max_concurrent_streams(12).with_max_rst_stream_per_conn(64), H2Config::new());
+
+    // Open a single client stream (stream 1).
+    let sid = open_get_request(&mut cli, &mut srv, b"oom.example", b"/");
+    assert_eq!(cli.active_stream_count(), 1);
+
+    // Flood PUSH_PROMISE frames on stream 1 using raw frames (simulating a malicious server).
+    let mut enc = HpackEncoder::new(4096);
+    let mut next_pid = 2u32;
+    for i in 0..12u32 {
+        let path = format!("/asset-{i:03}.js");
+        let mut blk = Vec::new();
+        enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"oom.example"), (b":path", path.as_bytes())], &mut blk);
+        let mut raw = Vec::new();
+        encode_frame(&Frame::PushPromise { stream_id: sid, end_headers: true, promised_stream_id: next_pid, header_block: &blk, pad_len: 0 }, &mut raw).unwrap();
+        let (ev, n) = cli.feed_frame(&raw).unwrap();
+        assert_eq!(n, raw.len());
+        assert!(matches!(ev, H2Event::PushPromise { promised_stream_id, .. } if promised_stream_id == next_pid));
+        next_pid += 2;
+    }
+    assert_eq!(cli.active_stream_count(), 13);
+
+    // 13th..20th PUSH_PROMISE frames must be rejected with stream-scoped MaxConcurrentStreamsExceeded
+    // (emitting RST_STREAM(REFUSED_STREAM)), keeping active_stream_count strictly bounded at 13.
+    for i in 12..20u32 {
+        let path = format!("/asset-{i:03}.js");
+        let mut blk = Vec::new();
+        enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"oom.example"), (b":path", path.as_bytes())], &mut blk);
+        let mut raw = Vec::new();
+        encode_frame(&Frame::PushPromise { stream_id: sid, end_headers: true, promised_stream_id: next_pid, header_block: &blk, pad_len: 0 }, &mut raw).unwrap();
+        let mut reply = Vec::new();
+        let fe = cli.feed_frame_into(&raw, &mut reply).unwrap_err();
+        assert_eq!(fe.error, H2Error::MaxConcurrentStreamsExceeded);
+        assert_eq!(fe.consumed, raw.len());
+        let (rf, _) = parse_frame(&reply, 16_384).unwrap();
+        assert_eq!(rf, Frame::RstStream { stream_id: next_pid, error_code: ErrorCode::RefusedStream });
+        assert_eq!(cli.active_stream_count(), 13);
+        next_pid += 2;
+    }
+
+    // Reclaiming capacity: cancel stream 2 via RST_STREAM and complete stream 4 via final response.
+    let mut rst = Vec::new();
+    cli.send_rst_stream(2, ErrorCode::Cancel, &mut rst).unwrap();
+    assert_eq!(cli.active_stream_count(), 12);
+
+    let mut resp_blk = Vec::new();
+    enc.encode_into(&[(b":status", b"200")], &mut resp_blk);
+    let mut resp_frame = Vec::new();
+    encode_frame(&Frame::Headers { stream_id: 4, end_stream: true, end_headers: true, priority: None, header_block: &resp_blk, pad_len: 0 }, &mut resp_frame).unwrap();
+    let (ev, _) = cli.feed_frame(&resp_frame).unwrap();
+    assert!(matches!(ev, H2Event::Response { stream_id: 4, end_stream: true, .. }));
+    assert_eq!(cli.active_stream_count(), 11);
+
+    // Now 2 more PUSH_PROMISE frames must be accepted again, and the 3rd rejected.
+    for _ in 0..2 {
+        let mut blk = Vec::new();
+        enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"oom.example"), (b":path", b"/reclaimed.js")], &mut blk);
+        let mut raw = Vec::new();
+        encode_frame(&Frame::PushPromise { stream_id: sid, end_headers: true, promised_stream_id: next_pid, header_block: &blk, pad_len: 0 }, &mut raw).unwrap();
+        let (ev, _) = cli.feed_frame(&raw).unwrap();
+        assert!(matches!(ev, H2Event::PushPromise { promised_stream_id, .. } if promised_stream_id == next_pid));
+        next_pid += 2;
+    }
+    assert_eq!(cli.active_stream_count(), 13);
+
+    // Sustained push-promise flood beyond max_rapid_resets escalates to connection-level RapidResetLimitExceeded.
+    let mut escalated = false;
+    for _ in 0..80 {
+        let mut blk = Vec::new();
+        enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"oom.example"), (b":path", b"/flood.js")], &mut blk);
+        let mut raw = Vec::new();
+        encode_frame(&Frame::PushPromise { stream_id: sid, end_headers: true, promised_stream_id: next_pid, header_block: &blk, pad_len: 0 }, &mut raw).unwrap();
+        next_pid += 2;
+        let err = cli.feed_frame(&raw).unwrap_err();
+        if err == H2Error::RapidResetLimitExceeded {
+            escalated = true;
+            break;
+        }
+        assert_eq!(err, H2Error::MaxConcurrentStreamsExceeded);
+    }
+    assert!(escalated, "sustained PUSH_PROMISE flood must escalate to RapidResetLimitExceeded");
+}
+
+#[test]
+fn server_push_interleaved_with_ping_does_not_bypass_control_frame_flood_guard() {
+    let (mut cli, mut srv) = handshake_push_enabled_with(H2Config::new().with_max_concurrent_streams(32).with_max_control_frames(6), H2Config::new());
+
+    let sid = open_get_request(&mut cli, &mut srv, b"flood.example", b"/");
+    let mut enc = HpackEncoder::new(4096);
+    let mut next_pid = 2u32;
+    let mut hit_limit = false;
+
+    // Interleave PUSH_PROMISE and PING frames; PUSH_PROMISE must NOT decrement control_frame_streak.
+    for i in 0..12u8 {
+        let mut blk = Vec::new();
+        enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"flood.example"), (b":path", b"/p")], &mut blk);
+        let mut pp = Vec::new();
+        encode_frame(&Frame::PushPromise { stream_id: sid, end_headers: true, promised_stream_id: next_pid, header_block: &blk, pad_len: 0 }, &mut pp).unwrap();
+        next_pid += 2;
+        cli.feed_frame(&pp).unwrap();
+
+        let mut ping = Vec::new();
+        encode_frame(&Frame::Ping { ack: false, opaque_data: [i; 8] }, &mut ping).unwrap();
+        match cli.feed_frame(&ping) {
+            Ok((H2Event::Ping { ack: false, .. }, _)) => {}
+            Err(H2Error::ControlFrameLimitExceeded) => {
+                hit_limit = true;
+                break;
+            }
+            other => panic!("unexpected ping result: {other:?}"),
+        }
+    }
+    assert!(hit_limit, "interleaving PUSH_PROMISE with PING must not bypass ControlFrameLimitExceeded");
+}

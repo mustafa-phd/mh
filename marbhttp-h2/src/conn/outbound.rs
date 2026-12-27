@@ -324,41 +324,43 @@ impl H2Connection {
         let mut val = H2OutboundValidator::new(kind, max_list, &sec_cfg);
         if !matches!(precond, OutboundPrecond::PushPromise { .. })
             && let OutboundHeaders::Pairs(h) = headers
-            && h.len() <= max_f as usize
             && let Some(ob) = self.outbound.as_ref()
         {
-            let start = out.len();
-            if let Some(dst) = out.try_claim_slice(FRAME_HEADER_LEN + h.len()) {
-                match ob.hpack.try_encode_warm_indexed_validated(h, &mut dst[FRAME_HEADER_LEN..], |n, v| val.push(n, v)) {
-                    Ok(Ok(n)) => match val.finish().and_then(|meta| self.check_outbound_precond(precond, meta).map(|t| (meta, t))) {
-                        Ok((meta, t)) => {
-                            let mut hdr = [0u8; FRAME_HEADER_LEN];
-                            FrameHeader { length: n as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut hdr)?;
-                            dst[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-                            if let Some(tm) = self.timers_mut_existing() {
-                                tm.reset_ping_strikes = true;
-                            }
-                            return Ok((meta, t, FRAME_HEADER_LEN + n));
-                        }
-                        Err(e) => {
-                            out.truncate(start);
-                            return Err(e);
-                        }
-                    },
-                    Ok(Err(p)) => {
-                        if let Some(ob) = self.outbound.as_deref_mut() {
-                            ob.buf.clear();
-                            ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
-                            ob.buf.extend_from_slice(&dst[FRAME_HEADER_LEN..FRAME_HEADER_LEN + p]);
-                        }
-                        out.truncate(start);
-                        return self.validate_and_write_headers_slow((stream_id, end_stream), headers, precond, p, &mut val, out);
+            let mut stack = [0u8; 512];
+            match ob.hpack.try_encode_warm_direct_validated(h, &mut stack[FRAME_HEADER_LEN..], |n, v| val.push(n, v)) {
+                Ok(Ok((plen, dyn_fp, path_fp))) if plen <= max_f as usize => {
+                    let meta = val.finish()?;
+                    let extra = self.check_outbound_precond(precond, meta)?;
+                    let mut fhdr = [0u8; FRAME_HEADER_LEN];
+                    FrameHeader { length: plen as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut fhdr)?;
+                    stack[..FRAME_HEADER_LEN].copy_from_slice(&fhdr);
+                    out.try_extend_from_slice(&stack[..FRAME_HEADER_LEN + plen]).map_err(H2Error::from)?;
+                    if let Some(ob) = self.outbound.as_deref_mut() {
+                        ob.hpack.commit_miss_fps(dyn_fp, path_fp);
                     }
-                    Err(e) => {
-                        out.truncate(start);
-                        return Err(e);
+                    if let Some(tm) = self.timers_mut_existing() {
+                        tm.reset_ping_strikes = true;
                     }
+                    return Ok((meta, extra, FRAME_HEADER_LEN + plen));
                 }
+                Ok(Ok((plen, _, _))) => {
+                    if let Some(ob) = self.outbound.as_deref_mut() {
+                        ob.buf.clear();
+                        ob.buf.extend_from_slice(&stack[..FRAME_HEADER_LEN + plen]);
+                    }
+                    return self.validate_and_write_headers_slow((stream_id, end_stream), headers, precond, h.len(), &mut val, out);
+                }
+                Ok(Err((p, pbytes))) => {
+                    if p > 0
+                        && let Some(ob) = self.outbound.as_deref_mut()
+                    {
+                        ob.buf.clear();
+                        ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
+                        ob.buf.extend_from_slice(&stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pbytes]);
+                    }
+                    return self.validate_and_write_headers_slow((stream_id, end_stream), headers, precond, p, &mut val, out);
+                }
+                Err(e) => return Err(e),
             }
         }
         self.validate_and_write_headers_slow((stream_id, end_stream), headers, precond, 0, &mut val, out)
