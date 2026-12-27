@@ -33,7 +33,7 @@ fn body_err_to_io<E: core::error::Error + Send + Sync + 'static>(e: E) -> io::Er
     }
 }
 #[inline]
-fn read_no_intr<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_no_intr<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> {
     loop {
         match r.read(dst) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,

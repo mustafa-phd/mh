@@ -1804,47 +1804,33 @@ mod inflate {
                     self.cur_pos = 0;
                     self.pull_next_input(false)?;
                 }
-                let p = if self.in_pos < self.pending_in.len() {
-                    let res = self.codec.process(&self.pending_in[self.in_pos..], &mut self.scratch, self.inner_eof);
-                    match res {
-                        Ok(p) => {
-                            self.in_pos += p.consumed;
-                            if self.in_pos >= self.pending_in.len() {
-                                self.pending_in.clear();
-                                self.in_pos = 0;
-                            }
-                            p
-                        }
-                        Err(e) => {
-                            self.done = true;
-                            return Err(e);
-                        }
-                    }
+                let (from_pending, slice) = if self.in_pos < self.pending_in.len() {
+                    (true, &self.pending_in[self.in_pos..])
                 } else if let Some(ref cur) = self.current_in {
-                    let slice = &cur.as_ref()[self.cur_pos..];
-                    match self.codec.process(slice, &mut self.scratch, self.inner_eof) {
-                        Ok(p) => {
-                            self.cur_pos += p.consumed;
-                            if self.cur_pos >= cur.as_ref().len() {
-                                self.current_in = None;
-                                self.cur_pos = 0;
-                            }
-                            p
-                        }
-                        Err(e) => {
-                            self.done = true;
-                            return Err(e);
-                        }
-                    }
+                    (false, &cur.as_ref()[self.cur_pos..])
                 } else {
-                    match self.codec.process(&[], &mut self.scratch, self.inner_eof) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            self.done = true;
-                            return Err(e);
-                        }
+                    (false, &[][..])
+                };
+                let p = match self.codec.process(slice, &mut self.scratch, self.inner_eof) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.done = true;
+                        return Err(e);
                     }
                 };
+                if from_pending {
+                    self.in_pos += p.consumed;
+                    if self.in_pos >= self.pending_in.len() {
+                        self.pending_in.clear();
+                        self.in_pos = 0;
+                    }
+                } else if let Some(ref cur) = self.current_in {
+                    self.cur_pos += p.consumed;
+                    if self.cur_pos >= cur.as_ref().len() {
+                        self.current_in = None;
+                        self.cur_pos = 0;
+                    }
+                }
                 if p.finished {
                     self.codec_done = true;
                 }
@@ -2594,23 +2580,13 @@ mod deflate {
                         tokens[tok_len + 1] = (best_dist - 1) as u16;
                         tok_len += 2;
                         let limit = (pos + best_len).min(end.saturating_sub(2));
-                        if best_len <= max_insert {
-                            let mut p = pos + 1;
-                            while p < limit {
-                                let h = hash3_at(win, p);
-                                prev[p & WIN_MASK] = head[h];
-                                head[h] = (p + 1) as u16;
-                                p += 1;
-                            }
-                        } else {
-                            let mut p = pos + 1;
-                            let cap = (pos + 4).min(limit);
-                            while p < cap {
-                                let h = hash3_at(win, p);
-                                prev[p & WIN_MASK] = head[h];
-                                head[h] = (p + 1) as u16;
-                                p += 1;
-                            }
+                        let cap = if best_len <= max_insert { limit } else { (pos + 4).min(limit) };
+                        let mut p = pos + 1;
+                        while p < cap {
+                            let h = hash3_at(win, p);
+                            prev[p & WIN_MASK] = head[h];
+                            head[h] = (p + 1) as u16;
+                            p += 1;
                         }
                         pos += best_len;
                     } else {
@@ -3152,17 +3128,10 @@ mod std_io {
             }
             if !self.eof {
                 let mut probe = [0u8; 1];
-                loop {
-                    match self.reader.read(&mut probe) {
-                        Ok(0) => {
-                            self.eof = true;
-                            break;
-                        }
-                        Ok(_) => return Err(io::Error::new(ErrorKind::InvalidData, CodecError::InvalidData)),
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
-                    }
+                if crate::io::read_no_intr(&mut self.reader, &mut probe)? > 0 {
+                    return Err(io::Error::new(ErrorKind::InvalidData, CodecError::InvalidData));
                 }
+                self.eof = true;
             }
             Ok(())
         }

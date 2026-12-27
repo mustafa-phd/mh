@@ -54,6 +54,17 @@ fn has_cr_lf_or_nul(s: &[u8]) -> bool {
     }
     false
 }
+#[inline(always)]
+fn split_sse_field<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let rest = line.strip_prefix(name)?;
+    if rest.is_empty() {
+        Some(b"")
+    } else if let Some(val) = rest.strip_prefix(b":") {
+        Some(val.strip_prefix(b" ").unwrap_or(val))
+    } else {
+        None
+    }
+}
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SseState {
@@ -247,38 +258,13 @@ impl SseDecoder {
             }
             (self.event_fields, self.event_bytes) = (self.event_fields + 1, nev);
             match line[0] {
-                b'd' if line.starts_with(b"data") => {
-                    if line.len() == 4 {
-                        return Ok(SS::Data { data: b"", consumed: pos });
-                    } else if line[4] == b':' {
-                        let v = &line[5..];
-                        return Ok(SS::Data { data: v.strip_prefix(b" ").unwrap_or(v), consumed: pos });
-                    }
+                b'd' if let Some(data) = split_sse_field(line, b"data") => return Ok(SS::Data { data, consumed: pos }),
+                b'e' if let Some(event) = split_sse_field(line, b"event") => return Ok(SS::EventType { event, consumed: pos }),
+                b'i' if let Some(val) = split_sse_field(line, b"id") => {
+                    let has_nul = if val.len() < 16 { val.contains(&0) } else { find_byte_simd(val, 0).is_some() };
+                    return if has_nul { Err(self.fail(SE::InvalidField)) } else { Ok(SS::Id { id: val, consumed: pos }) };
                 }
-                b'e' if line.starts_with(b"event") => {
-                    if line.len() == 5 {
-                        return Ok(SS::EventType { event: b"", consumed: pos });
-                    } else if line[5] == b':' {
-                        let v = &line[6..];
-                        return Ok(SS::EventType { event: v.strip_prefix(b" ").unwrap_or(v), consumed: pos });
-                    }
-                }
-                b'i' if line.starts_with(b"id") => {
-                    if line.len() == 2 {
-                        return Ok(SS::Id { id: b"", consumed: pos });
-                    } else if line[2] == b':' {
-                        let v = &line[3..];
-                        let val = v.strip_prefix(b" ").unwrap_or(v);
-                        let has_nul = if val.len() < 16 { val.contains(&0) } else { find_byte_simd(val, 0).is_some() };
-                        return if has_nul { Err(self.fail(SE::InvalidField)) } else { Ok(SS::Id { id: val, consumed: pos }) };
-                    }
-                }
-                b'r' if line.starts_with(b"retry:") => {
-                    let v = &line[6..];
-                    if let Some(millis) = parse_content_length(v.strip_prefix(b" ").unwrap_or(v)) {
-                        return Ok(SS::Retry { millis, consumed: pos });
-                    }
-                }
+                b'r' if let Some(millis) = split_sse_field(line, b"retry").and_then(parse_content_length) => return Ok(SS::Retry { millis, consumed: pos }),
                 _ => {}
             }
         }
