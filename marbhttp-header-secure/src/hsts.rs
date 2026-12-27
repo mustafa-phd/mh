@@ -107,7 +107,7 @@ fn skip_delim(input: &[u8], i: &mut usize) -> Result<(), HstsError> {
 #[inline(never)]
 fn parse_quoted_max_age(raw: &[u8]) -> Result<u64, HstsError> {
     let (mut v, mut any) = (0u64, false);
-    walk_quoted_chunks(raw, is_ctl_byte, HstsError::InvalidSyntax, HstsError::InvalidSyntax, |chunk| {
+    walk_quoted_chunks::<true, _>(raw, is_ctl_byte, HstsError::InvalidSyntax, HstsError::InvalidSyntax, |chunk| {
         for &c in chunk {
             let d = c.wrapping_sub(b'0');
             ensure!(d <= 9, HstsError::InvalidMaxAge);

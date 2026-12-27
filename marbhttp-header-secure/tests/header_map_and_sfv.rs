@@ -633,7 +633,6 @@ mod header_map {
     fn sensitive_headers_redacted_debug_extensions_retain_and_drain() {
         use marbhttp_header_secure::{Entry, Extensions, IndexingMode, RequestHead, ResponseHead};
 
-        // Compact stack-size invariants.
         assert!(core::mem::size_of::<HeaderMap>() <= 200);
         assert_eq!(core::mem::size_of::<Extensions>(), core::mem::size_of::<usize>());
 
@@ -644,15 +643,9 @@ mod header_map {
         map.append_sensitive(KnownHeader::Cookie, b"sid=secret-1").unwrap();
         map.append(KnownHeader::Cookie, b"theme=dark").unwrap();
         map.insert("X-Api-Key", b"raw-key-123").unwrap();
-        assert!(!map.is_sensitive(KnownHeader::Host));
-        assert!(map.is_sensitive(KnownHeader::Authorization));
-        assert!(map.is_sensitive(KnownHeader::Cookie));
-        assert!(!map.is_sensitive("x-api-key"));
-        assert!(map.set_sensitive("X-Api-Key", true));
-        assert!(map.is_sensitive("x-api-key"));
-        assert!(!map.set_sensitive("X-Missing", true));
+        assert!(!map.is_sensitive(KnownHeader::Host) && map.is_sensitive(KnownHeader::Authorization) && map.is_sensitive(KnownHeader::Cookie) && !map.is_sensitive("x-api-key"));
+        assert!(map.set_sensitive("X-Api-Key", true) && map.is_sensitive("x-api-key") && !map.set_sensitive("X-Missing", true));
 
-        // Entry API sensitivity.
         match map.entry("X-Entry-Secret") {
             Entry::Vacant(v) => {
                 v.insert_sensitive(b"entry-secret").unwrap();
@@ -672,13 +665,12 @@ mod header_map {
 
         // Redacted Debug on HeaderMap, RequestHead, ResponseHead.
         let dbg_map = format!("{map:?}");
-        assert!(dbg_map.contains("Sensitive"));
-        assert!(dbg_map.contains("api.example.com"));
-        assert!(dbg_map.contains("theme=dark"));
-        assert!(!dbg_map.contains("super-secret-jwt"));
-        assert!(!dbg_map.contains("sid=secret-1"));
-        assert!(!dbg_map.contains("raw-key-123"));
-        assert!(!dbg_map.contains("entry-secret"));
+        for expected in ["Sensitive", "api.example.com", "theme=dark"] {
+            assert!(dbg_map.contains(expected));
+        }
+        for redacted in ["super-secret-jwt", "sid=secret-1", "raw-key-123", "entry-secret"] {
+            assert!(!dbg_map.contains(redacted));
+        }
 
         let req = RequestHead::new(b"GET", b"/v1")
             .unwrap()
@@ -696,13 +688,10 @@ mod header_map {
         assert!(dbg_resp.contains("Sensitive") && !dbg_resp.contains("secret-cookie"));
 
         // iter_with_flags and iter_with_indexing_modes.
-        let flags: Vec<_> = map.iter_with_flags().collect();
-        assert_eq!(flags.len(), map.len());
-        let modes: Vec<_> = map.iter_with_indexing_modes().collect();
-        assert_eq!(modes.len(), map.len());
+        let (flags, modes): (Vec<_>, Vec<_>) = (map.iter_with_flags().collect(), map.iter_with_indexing_modes().collect());
+        assert_eq!((flags.len(), modes.len()), (map.len(), map.len()));
         for ((n1, v1, sens), (n2, v2, mode)) in flags.iter().zip(modes.iter()) {
-            assert_eq!((n1, v1), (n2, v2));
-            assert_eq!(*mode, if *sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed });
+            assert_eq!((n1, v1, *mode), (n2, v2, if *sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed }));
         }
 
         // from_headers_with_flags + rollback_extend preserves SENSITIVE_BIT.
@@ -719,13 +708,10 @@ mod header_map {
         };
         let (raw_ok, hs_ok) = mk_hdrs(&[(b"Host", b"h.example"), (b"Authorization", b"Bearer s1"), (b"X-Custom-S", b"secret")]);
         let mut m2 = HeaderMap::from_headers_with_flags(&raw_ok, &hs_ok, |i| i >= 1).unwrap();
-        assert!((!m2.is_sensitive(KnownHeader::Host), m2.is_sensitive(KnownHeader::Authorization), m2.is_sensitive("x-custom-s")) == (true, true, true));
+        assert!(!m2.is_sensitive(KnownHeader::Host) && m2.is_sensitive(KnownHeader::Authorization) && m2.is_sensitive("x-custom-s"));
         let (raw_bad, hs_bad) = mk_hdrs(&[(b"X-Ok", b"ok"), (b"Bad Name", b"oops")]);
         assert_eq!(m2.extend_from_headers_with_flags(&raw_bad, &hs_bad, |_| true), Err(SecureError::MalformedHeaderName));
-        assert_eq!(m2.len(), 3);
-        assert!(m2.is_sensitive(KnownHeader::Authorization));
-        assert!(m2.is_sensitive("x-custom-s"));
-        assert!(!m2.contains_key("X-Ok"));
+        assert!(m2.len() == 3 && m2.is_sensitive(KnownHeader::Authorization) && m2.is_sensitive("x-custom-s") && !m2.contains_key("X-Ok"));
 
         // Compaction under churn preserves SENSITIVE_BIT.
         let mut churn = HeaderMap::new();
@@ -737,10 +723,8 @@ mod header_map {
                 churn.remove("X-Temp");
             }
         }
-        assert!(churn.is_sensitive(KnownHeader::Authorization));
-        assert!(churn.is_sensitive("x-secret-keep"));
-        assert!(!format!("{churn:?}").contains("keep-me"));
-        assert!(!format!("{churn:?}").contains("keep-custom"));
+        let dbg_churn = format!("{churn:?}");
+        assert!(churn.is_sensitive(KnownHeader::Authorization) && churn.is_sensitive("x-secret-keep") && !dbg_churn.contains("keep-me") && !dbg_churn.contains("keep-custom"));
 
         // HeaderMap::retain: known + custom + multi-value + sensitive preservation.
         let mut rmap = HeaderMap::new();
@@ -751,19 +735,12 @@ mod header_map {
         rmap.insert("X-Drop", b"bye").unwrap();
         rmap.insert_sensitive("X-Keep", b"secret-keep").unwrap();
         rmap.retain(|name, val| !name.eq_ignore_ascii_case(b"x-drop") && val != b"b=2");
-        assert_eq!(rmap.len(), 4);
-        assert!(!rmap.contains_key("x-drop"));
-        assert_eq!(rmap.get(KnownHeader::Host), Some(b"example.com".as_slice()));
-        let cookies: Vec<_> = rmap.get_all(KnownHeader::Cookie).collect();
-        assert_eq!(cookies, vec![b"a=1".as_slice(), b"c=3"]);
-        assert!(rmap.is_sensitive(KnownHeader::Cookie));
-        assert!(rmap.is_sensitive("x-keep"));
+        assert_eq!((rmap.len(), rmap.contains_key("x-drop"), rmap.get(KnownHeader::Host)), (4, false, Some(b"example.com".as_slice())));
+        assert_eq!(rmap.get_all(KnownHeader::Cookie).collect::<Vec<_>>(), vec![b"a=1".as_slice(), b"c=3"]);
         let dbg_rmap = format!("{rmap:?}");
-        assert!(!dbg_rmap.contains("a=1") && !dbg_rmap.contains("c=3") && !dbg_rmap.contains("secret-keep"));
-        // Retain none.
+        assert!(rmap.is_sensitive(KnownHeader::Cookie) && rmap.is_sensitive("x-keep") && !dbg_rmap.contains("a=1") && !dbg_rmap.contains("c=3") && !dbg_rmap.contains("secret-keep"));
         rmap.retain(|_, _| false);
         assert!(rmap.is_empty() && !rmap.contains_key(KnownHeader::Host));
-        // Capacity reuse after retain.
         rmap.insert(KnownHeader::Host, b"reused.example").unwrap();
         assert_eq!(rmap.get(KnownHeader::Host), Some(b"reused.example".as_slice()));
 
@@ -775,10 +752,7 @@ mod header_map {
         dmap.insert("X-Tail", b"end").unwrap();
         {
             let mut dr = dmap.drain();
-            assert_eq!(dr.len(), 4);
-            assert_eq!(dr.next(), Some((b"host".to_vec(), b"drain.example".to_vec())));
-            assert_eq!(dr.len(), 3);
-            // Drop early without consuming remaining items.
+            assert_eq!((dr.len(), dr.next(), dr.len()), (4, Some((b"host".to_vec(), b"drain.example".to_vec())), 3));
         }
         assert!(dmap.is_empty() && !dmap.contains_key("X-Tail"));
         dmap.insert(KnownHeader::Host, b"after-drain.example").unwrap();
@@ -787,7 +761,6 @@ mod header_map {
         // Extensions: lazily boxed, full CRUD, Clone, Debug, Send + Sync, RequestHead/ResponseHead integration.
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Extensions>();
-
         #[derive(Clone, Debug, PartialEq, Eq)]
         struct TraceId(u64);
         #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -795,36 +768,25 @@ mod header_map {
 
         let mut ext = Extensions::new();
         assert!(ext.is_empty() && !ext.contains::<TraceId>());
-        assert_eq!(ext.insert(TraceId(42)), None);
-        assert_eq!(ext.len(), 1);
-        assert_eq!(ext.get::<TraceId>(), Some(&TraceId(42)));
-        assert_eq!(ext.insert(TraceId(99)), Some(TraceId(42)));
+        assert_eq!((ext.insert(TraceId(42)), ext.len(), ext.get::<TraceId>().cloned(), ext.insert(TraceId(99))), (None, 1, Some(TraceId(42)), Some(TraceId(42))));
         assert_eq!(ext.get_or_insert(Counter(7)), &mut Counter(7));
         assert_eq!(ext.get_or_insert_with(|| b"tag".to_vec()), &mut b"tag".to_vec());
         ext.get_mut::<Counter>().unwrap().0 += 1;
-        assert_eq!(ext.get::<Counter>(), Some(&Counter(8)));
-        assert_eq!(ext.len(), 3);
+        assert_eq!((ext.get::<Counter>(), ext.len()), (Some(&Counter(8)), 3));
 
         let cloned = ext.clone();
-        assert_eq!(cloned.get::<TraceId>(), Some(&TraceId(99)));
-        assert_eq!(cloned.get::<Counter>(), Some(&Counter(8)));
-        assert!(!format!("{cloned:?}").is_empty());
+        assert_eq!((cloned.get::<TraceId>(), cloned.get::<Counter>(), !format!("{cloned:?}").is_empty()), (Some(&TraceId(99)), Some(&Counter(8)), true));
 
         let mut other = Extensions::with_seed(12345);
         other.get_or_insert_default::<Counter>().0 = 55;
         other.insert(true);
         ext.extend(other);
-        assert_eq!(ext.get::<Counter>(), Some(&Counter(55)));
-        assert_eq!(ext.get::<bool>(), Some(&true));
-        assert_eq!(ext.remove::<TraceId>(), Some(TraceId(99)));
-        assert!(!ext.contains::<TraceId>());
+        assert_eq!((ext.get::<Counter>().cloned(), ext.get::<bool>().copied(), ext.remove::<TraceId>(), ext.contains::<TraceId>()), (Some(Counter(55)), Some(true), Some(TraceId(99)), false));
         ext.clear();
         assert!(ext.is_empty());
 
         let req_ext = RequestHead::new(b"GET", b"/ext").unwrap().extension(TraceId(777));
-        assert_eq!(req_ext.extensions().get::<TraceId>(), Some(&TraceId(777)));
-        let req_ext_clone = req_ext.clone();
-        assert_eq!(req_ext_clone.extensions().get::<TraceId>(), Some(&TraceId(777)));
+        assert_eq!((req_ext.extensions().get::<TraceId>(), req_ext.clone().extensions().get::<TraceId>()), (Some(&TraceId(777)), Some(&TraceId(777))));
 
         let mut resp_ext = ResponseHead::new(200).unwrap().with_extensions(cloned);
         assert_eq!(resp_ext.extensions().get::<TraceId>(), Some(&TraceId(99)));
@@ -2024,9 +1986,7 @@ mod wave_46a_parity {
         let mut methods = CorsMethodMask::EMPTY;
         methods.insert(CorsMethod::Get);
         methods.insert(CorsMethod::Post);
-
         let policy = CorsPolicy::new(CorsAllowedOrigins::List(ALLOWED_ORIGINS)).with_methods(methods).with_headers(CUSTOM_HEADERS).with_expose_headers(EXPOSE).with_credentials(true).with_max_age(600);
-
         let origin = Some(b"https://app.example.com".as_slice());
 
         // Actual request: sets ACAO, ACAC, ACEH, Vary: Origin
@@ -2035,47 +1995,43 @@ mod wave_46a_parity {
         let mut h_actual = HeaderMap::new();
         h_actual.insert(KnownHeader::Vary, b"Accept-Encoding").unwrap();
         dec_actual.apply_to_headers(&mut h_actual).unwrap();
-        assert_eq!(h_actual.get(KnownHeader::AccessControlAllowOrigin), Some(b"https://app.example.com".as_slice()));
-        assert_eq!(h_actual.get(KnownHeader::AccessControlAllowCredentials), Some(b"true".as_slice()));
-        assert_eq!(h_actual.get(KnownHeader::AccessControlExposeHeaders), Some(b"X-Request-Id, X-RateLimit-Remaining".as_slice()));
-        let vary_vals: Vec<_> = h_actual.get_all(KnownHeader::Vary).collect();
-        assert_eq!(vary_vals, vec![b"Accept-Encoding".as_slice(), b"Origin".as_slice()]);
+        for (kh, exp) in [
+            (KnownHeader::AccessControlAllowOrigin, b"https://app.example.com".as_slice()),
+            (KnownHeader::AccessControlAllowCredentials, b"true"),
+            (KnownHeader::AccessControlExposeHeaders, b"X-Request-Id, X-RateLimit-Remaining"),
+        ] {
+            assert_eq!(h_actual.get(kh), Some(exp));
+        }
+        assert_eq!(h_actual.get_all(KnownHeader::Vary).collect::<Vec<_>>(), vec![b"Accept-Encoding".as_slice(), b"Origin"]);
 
         // Preflight with >8 custom headers (exercises Bloom + hash table path)
         let dec_pre = policy.evaluate_preflight(origin, Some(b"POST"), Some(b"x-custom-01, X-Custom-12, x-custom-07")).unwrap();
         assert!(dec_pre.vary_origin && dec_pre.vary_request_method && dec_pre.vary_request_headers);
         let mut h_pre = HeaderMap::new();
         dec_pre.apply_to_headers(&mut h_pre).unwrap();
-        assert_eq!(h_pre.get(KnownHeader::AccessControlAllowOrigin), Some(b"https://app.example.com".as_slice()));
-        assert_eq!(h_pre.get(KnownHeader::AccessControlAllowCredentials), Some(b"true".as_slice()));
-        assert_eq!(h_pre.get(KnownHeader::AccessControlAllowMethods), Some(b"GET, POST".as_slice()));
-        assert_eq!(
-            h_pre.get(KnownHeader::AccessControlAllowHeaders),
-            Some(b"X-Custom-01, X-Custom-02, X-Custom-03, X-Custom-04, X-Custom-05, X-Custom-06, X-Custom-07, X-Custom-08, X-Custom-09, X-Custom-10, X-Custom-11, X-Custom-12".as_slice())
-        );
-        assert_eq!(h_pre.get(KnownHeader::AccessControlMaxAge), Some(b"600".as_slice()));
-        assert_eq!(h_pre.get(KnownHeader::Vary), Some(b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers".as_slice()));
-
-        // Preflight rejects unlisted header even with >8 custom headers
+        for (kh, exp) in [
+            (KnownHeader::AccessControlAllowOrigin, b"https://app.example.com".as_slice()),
+            (KnownHeader::AccessControlAllowCredentials, b"true"),
+            (KnownHeader::AccessControlAllowMethods, b"GET, POST"),
+            (KnownHeader::AccessControlAllowHeaders, b"X-Custom-01, X-Custom-02, X-Custom-03, X-Custom-04, X-Custom-05, X-Custom-06, X-Custom-07, X-Custom-08, X-Custom-09, X-Custom-10, X-Custom-11, X-Custom-12"),
+            (KnownHeader::AccessControlMaxAge, b"600"),
+            (KnownHeader::Vary, b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers"),
+        ] {
+            assert_eq!(h_pre.get(kh), Some(exp));
+        }
         assert_eq!(policy.evaluate_preflight(origin, Some(b"POST"), Some(b"x-custom-01, x-not-allowed")), Err(CorsRejectReason::HeaderNotAllowed));
 
-        // Wildcard allow_any_header emits `*`
-        let wild_policy = CorsPolicy::new(CorsAllowedOrigins::Any).with_allow_any_header(true).with_methods(methods);
-        let dec_wild = wild_policy.evaluate_preflight(origin, Some(b"GET"), Some(b"x-custom-01")).unwrap();
-        assert!(dec_wild.allow_any_header);
-        let mut h_wild = HeaderMap::new();
-        dec_wild.apply_to_headers(&mut h_wild).unwrap();
-        assert_eq!(h_wild.get(KnownHeader::AccessControlAllowOrigin), Some(b"*".as_slice()));
-        assert_eq!(h_wild.get(KnownHeader::AccessControlAllowHeaders), Some(b"*".as_slice()));
+        // Wildcard allow_any_header (`*`) and wildcard + explicit Authorization (`*, Authorization`)
+        for (hdrs, req_hdrs, exp_allow) in [(&[][..], b"x-custom-01".as_slice(), b"*".as_slice()), (&[b"Authorization".as_slice()][..], b"Authorization, X-Foo", b"*, Authorization")] {
+            let p = CorsPolicy::new(CorsAllowedOrigins::Any).with_allow_any_header(true).with_headers(hdrs).with_methods(methods);
+            let dec = p.evaluate_preflight(origin, Some(b"GET"), Some(req_hdrs)).unwrap();
+            assert!(dec.allow_any_header);
+            let mut h = HeaderMap::new();
+            dec.apply_to_headers(&mut h).unwrap();
+            assert_eq!((h.get(KnownHeader::AccessControlAllowOrigin), h.get(KnownHeader::AccessControlAllowHeaders)), (Some(b"*".as_slice()), Some(exp_allow)));
+        }
 
-        // Wildcard allow_any_header + explicit Authorization emits `*, Authorization`
-        let wild_auth = CorsPolicy::new(CorsAllowedOrigins::Any).with_allow_any_header(true).with_headers(&[b"Authorization"]).with_methods(methods);
-        let dec_wa = wild_auth.evaluate_preflight(origin, Some(b"GET"), Some(b"Authorization, X-Foo")).unwrap();
-        let mut h_wa = HeaderMap::new();
-        dec_wa.apply_to_headers(&mut h_wa).unwrap();
-        assert_eq!(h_wa.get(KnownHeader::AccessControlAllowHeaders), Some(b"*, Authorization".as_slice()));
-
-        // Transactional apply_to_headers: invalid expose_headers or allow_headers leaves HeaderMap untouched
+        // Transactional apply_to_headers: invalid allow_headers leaves HeaderMap untouched
         let bad_dec = CorsDecision {
             allow_origin: AccessControlAllowOrigin::Any,
             allow_credentials: true,
@@ -2091,8 +2047,7 @@ mod wave_46a_parity {
         let mut h_tx = HeaderMap::new();
         h_tx.insert(KnownHeader::Host, b"keep.example").unwrap();
         let before = h_tx.clone();
-        assert_eq!(bad_dec.apply_to_headers(&mut h_tx), Err(SecureError::MalformedHeaderValue));
-        assert_eq!(h_tx, before);
+        assert_eq!((bad_dec.apply_to_headers(&mut h_tx), &h_tx), (Err(SecureError::MalformedHeaderValue), &before));
     }
 
     #[test]

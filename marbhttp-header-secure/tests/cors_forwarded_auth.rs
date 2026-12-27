@@ -656,24 +656,19 @@ fn websocket_rfc6455_codecs_and_typed_headers() {
     // Sec-WebSocket-Extensions (token + quoted-string params).
     let exts = SecWebSocketExtensions::parse(br#"permessage-deflate; client_max_window_bits; server_max_window_bits="12", x-custom; key="a\"b""#).unwrap();
     let ext_vec: Vec<_> = exts.iter().collect();
-    assert_eq!(ext_vec.len(), 2);
-    assert_eq!(ext_vec[0].name, b"permessage-deflate");
+    assert_eq!((ext_vec.len(), ext_vec[0].name, ext_vec[1].name), (2, b"permessage-deflate".as_slice(), b"x-custom".as_slice()));
     let p0: Vec<_> = ext_vec[0].params().collect();
-    assert_eq!(p0.len(), 2);
-    assert_eq!((p0[0].name, p0[0].value, p0[0].quoted), (b"client_max_window_bits".as_slice(), None, false));
-    assert_eq!((p0[1].name, p0[1].value, p0[1].quoted), (b"server_max_window_bits".as_slice(), Some(b"12".as_slice()), true));
-    assert_eq!(ext_vec[1].name, b"x-custom");
+    assert_eq!(
+        (p0.len(), (p0[0].name, p0[0].value, p0[0].quoted), (p0[1].name, p0[1].value, p0[1].quoted)),
+        (2, (b"client_max_window_bits".as_slice(), None, false), (b"server_max_window_bits".as_slice(), Some(b"12".as_slice()), true))
+    );
     assert_eq!(SecWebSocketExtensions::parse(b"permessage-deflate; bad=\"unterminated"), Err(WebSocketError::InvalidExtension));
 
     // Encode into SliceSink + transactional overflow check.
-    let mut buf = [0u8; 64];
-    let mut sink = SliceSink::new(&mut buf);
+    let (mut buf, mut tiny) = ([0u8; 64], [0u8; 4]);
+    let (mut sink, mut tsink) = (SliceSink::new(&mut buf), SliceSink::new(&mut tiny));
     accept.encode(&mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
-    let mut tiny = [0u8; 4];
-    let mut tsink = SliceSink::new(&mut tiny);
-    assert_eq!(accept.encode(&mut tsink), Err(marbhttp_header_secure::SinkOverflow));
-    assert!(tsink.is_empty());
+    assert_eq!((sink.as_slice(), accept.encode(&mut tsink), tsink.is_empty()), (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".as_slice(), Err(marbhttp_header_secure::SinkOverflow), true));
 
     // TypedHeader round-trip via HeaderIndex, HeaderMap, RequestHead, ResponseHead.
     let raw_req = b"Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, superchat\r\nSec-WebSocket-Extensions: permessage-deflate\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
@@ -682,20 +677,26 @@ fn websocket_rfc6455_codecs_and_typed_headers() {
         Span { off, len: needle.len() as u32 }
     };
     let hdrs = [
-        Header { name: sp_of(b"Upgrade"), value: sp_of(b"websocket") },
-        Header { name: sp_of(b"Sec-WebSocket-Key"), value: sp_of(b"dGhlIHNhbXBsZSBub25jZQ==") },
-        Header { name: sp_of(b"Sec-WebSocket-Version"), value: sp_of(b"13") },
-        Header { name: sp_of(b"Sec-WebSocket-Protocol"), value: sp_of(b"chat, superchat") },
-        Header { name: sp_of(b"Sec-WebSocket-Extensions"), value: sp_of(b"permessage-deflate") },
-        Header { name: sp_of(b"Sec-WebSocket-Accept"), value: sp_of(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") },
-    ];
+        (b"Upgrade".as_slice(), b"websocket".as_slice()),
+        (b"Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+        (b"Sec-WebSocket-Version", b"13"),
+        (b"Sec-WebSocket-Protocol", b"chat, superchat"),
+        (b"Sec-WebSocket-Extensions", b"permessage-deflate"),
+        (b"Sec-WebSocket-Accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+    ]
+    .map(|(n, v)| Header { name: sp_of(n), value: sp_of(v) });
     let idx = HeaderIndex::from_headers(raw_req, &hdrs);
-    assert!(idx.typed_get::<Upgrade<'_>>(raw_req, &hdrs).unwrap().unwrap().contains_websocket());
-    assert_eq!(idx.typed_get::<SecWebSocketKey>(raw_req, &hdrs).unwrap(), Ok(key));
-    assert_eq!(idx.typed_get::<SecWebSocketVersion>(raw_req, &hdrs).unwrap(), Ok(SecWebSocketVersion::V13));
-    assert_eq!(idx.typed_get::<SecWebSocketAccept>(raw_req, &hdrs).unwrap(), Ok(accept));
-    assert_eq!(idx.typed_get::<SecWebSocketProtocol<'_>>(raw_req, &hdrs).unwrap().unwrap().negotiate(&[b"chat"]), Some(b"chat".as_slice()));
-    assert_eq!(idx.typed_get::<SecWebSocketExtensions<'_>>(raw_req, &hdrs).unwrap().unwrap().iter().count(), 1);
+    assert_eq!(
+        (
+            idx.typed_get::<Upgrade<'_>>(raw_req, &hdrs).unwrap().unwrap().contains_websocket(),
+            idx.typed_get::<SecWebSocketKey>(raw_req, &hdrs).unwrap(),
+            idx.typed_get::<SecWebSocketVersion>(raw_req, &hdrs).unwrap(),
+            idx.typed_get::<SecWebSocketAccept>(raw_req, &hdrs).unwrap(),
+            idx.typed_get::<SecWebSocketProtocol<'_>>(raw_req, &hdrs).unwrap().unwrap().negotiate(&[b"chat"]),
+            idx.typed_get::<SecWebSocketExtensions<'_>>(raw_req, &hdrs).unwrap().unwrap().iter().count(),
+        ),
+        (true, Ok(key), Ok(SecWebSocketVersion::V13), Ok(accept), Some(b"chat".as_slice()), 1)
+    );
 
     #[cfg(feature = "alloc")]
     {

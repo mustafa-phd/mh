@@ -8,60 +8,43 @@ mod api_symmetry {
     #[test]
     fn header_secure_root_and_span_reexports_work() {
         let cfg = marbhttp_header::span::SecureConfig::new();
-        assert_eq!(canonical_reason(200), "OK");
-        assert!(host_valid(b"example.com:8080"));
-        assert!(is_forbidden_trailer_name(b"Content-Length"));
-        assert_eq!(parse_content_length(b"42"), Some(42));
-        assert!(te_chunked(b"chunked", false));
-        assert!(value_control_free(b"hello"));
+        assert_eq!((canonical_reason(200), parse_content_length(b"42")), ("OK", Some(42)));
+        assert!(host_valid(b"example.com:8080") && is_forbidden_trailer_name(b"Content-Length") && te_chunked(b"chunked", false) && value_control_free(b"hello"));
         let mut buf = [0u8; 256];
         let mut sink = SliceSink::new(&mut buf);
         let n = encode_http1_request_head(b"GET", b"/ping", &[(b"Host", b"example.com")], &cfg, &mut sink).unwrap();
         assert_eq!(&sink.as_slice()[..n], b"GET /ping HTTP/1.1\r\nHost: example.com\r\n\r\n");
-        let mut rbuf = [0u8; 256];
-        let mut rsink = SliceSink::new(&mut rbuf);
+        let mut rsink = SliceSink::new(&mut buf);
         let rn = encode_http1_response_head(200, &[(b"Content-Length", b"0")], &cfg, &mut rsink).unwrap();
         assert_eq!(&rsink.as_slice()[..rn], b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-        let mut tiny = [0u8; 2];
-        let mut tsink = SliceSink::new(&mut tiny);
+        let mut tsink = SliceSink::new(&mut buf[..2]);
         let _: Result<(), SinkOverflow> = tsink.try_extend_from_slice(b"abc");
         let _: Result<usize, Http1EncodeError> = encode_http1_request_head(b"GET", b"/", &[], &cfg, &mut tsink);
-        let _m: RequestMethod = marbhttp_header::span::RequestMethod::Head;
-        let _f: ResponseFraming = marbhttp_header::span::ResponseFraming::NoBody;
-        let _p = ExtensiblePriority::default();
-        let _c = cookie::parse_cookies(b"a=1").next();
-        let _i = sfv::parse_item(b"42").unwrap();
+        let (_m, _f, _p, _c, _i): (RequestMethod, ResponseFraming, _, _, _) =
+            (marbhttp_header::span::RequestMethod::Head, marbhttp_header::span::ResponseFraming::NoBody, ExtensiblePriority::default(), cookie::parse_cookies(b"a=1").next(), sfv::parse_item(b"42").unwrap());
     }
     #[test]
     fn uri_module_reexports_match_header_secure() {
         let mut out = [0u8; 64];
-        let d: &[u8] = uri::percent_decode_slice(b"hello%20world", &mut out).unwrap();
-        assert_eq!(d, b"hello world");
-        let mut out2 = [0u8; 64];
-        let n: &[u8] = uri::normalize_path_slice(b"/a/b/../c", &mut out2).unwrap();
-        assert_eq!(n, b"/a/c");
+        assert_eq!(uri::percent_decode_slice(b"hello%20world", &mut out).unwrap(), b"hello world");
+        assert_eq!(uri::normalize_path_slice(b"/a/b/../c", &mut out).unwrap(), b"/a/c");
         let _dec: uri::Decoded<'_> = uri::Decoded::Borrowed(b"/ok");
-        let mut sbuf = [0u8; 64];
-        let mut ssink = SliceSink::new(&mut sbuf);
+        let mut ssink = SliceSink::new(&mut out);
         assert_eq!(uri::percent_decode_to_sink(b"hi%21", &mut ssink).unwrap(), uri::Decoded::Written(3));
         assert_eq!(ssink.as_slice(), b"hi!");
-        let mut nbuf = [0u8; 64];
-        let mut nsink = SliceSink::new(&mut nbuf);
+        let mut nsink = SliceSink::new(&mut out);
         assert_eq!(uri::normalize_path_to_sink(b"/a/b/../c", &mut nsink).unwrap(), uri::Decoded::Written(4));
         assert_eq!(nsink.as_slice(), b"/a/c");
-        let err: uri::UriNormalizeError = uri::normalize_path_slice(b"/../secret", &mut out2).unwrap_err();
-        assert_eq!(err, uri::UriNormalizeError::PathTraversal);
+        assert_eq!(uri::normalize_path_slice(b"/../secret", &mut out).unwrap_err(), uri::UriNormalizeError::PathTraversal);
         #[cfg(feature = "alloc")]
         {
-            assert_eq!(uri::percent_decode_cow(b"a%2Fb").unwrap().as_ref(), b"a/b");
-            assert_eq!(uri::normalize_path_cow(b"/x/./y").unwrap().as_ref(), b"/x/y");
+            assert_eq!((uri::percent_decode_cow(b"a%2Fb").unwrap().as_ref(), uri::normalize_path_cow(b"/x/./y").unwrap().as_ref()), (b"a/b".as_slice(), b"/x/y".as_slice()));
             let mut hm = marbhttp_header::HeaderMap::new();
             hm.insert("Host", "example.com").unwrap();
             assert_eq!(hm.get("host"), Some(b"example.com".as_slice()));
-            let cfg = marbhttp_header::span::SecureConfig::new();
             let mut rbuf = [0u8; 128];
             let mut rsink = SliceSink::new(&mut rbuf);
-            let n = marbhttp_header::encode_http1_request_head_map(b"GET", b"/", &hm, &cfg, &mut rsink).unwrap();
+            let n = marbhttp_header::encode_http1_request_head_map(b"GET", b"/", &hm, &marbhttp_header::span::SecureConfig::new(), &mut rsink).unwrap();
             assert_eq!(&rsink.as_slice()[..n], b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
         }
     }
@@ -69,16 +52,14 @@ mod api_symmetry {
     fn method_and_status_code_ergonomics() {
         use core::str::FromStr;
         use marbhttp_header::{Method, StatusCode};
-        assert_eq!(Method::Get.as_ref() as &str, "GET");
-        assert_eq!(<Method as AsRef<[u8]>>::as_ref(&Method::Post), b"POST");
-        assert_eq!(Method::try_from(b"DELETE".as_slice()), Ok(Method::Delete));
-        assert_eq!(Method::try_from("PATCH"), Ok(Method::Patch));
-        assert_eq!(Method::from_str("OPTIONS"), Ok(Method::Options));
-        assert_eq!(Method::try_from("UNKNOWN"), Err(marbhttp_header::Error::Token));
-        assert_eq!(Method::try_from(b"".as_slice()), Err(marbhttp_header::Error::Token));
+        assert_eq!((Method::Get.as_ref() as &str, <Method as AsRef<[u8]>>::as_ref(&Method::Post)), ("GET", b"POST".as_slice()));
+        assert_eq!(
+            (Method::try_from(b"DELETE".as_slice()), Method::try_from("PATCH"), Method::from_str("OPTIONS"), Method::try_from("UNKNOWN"), Method::try_from(b"".as_slice())),
+            (Ok(Method::Delete), Ok(Method::Patch), Ok(Method::Options), Err(marbhttp_header::Error::Token), Err(marbhttp_header::Error::Token))
+        );
         assert!(Method::Get == "GET" && Method::Get == *"GET" && Method::Head == b"HEAD".as_slice() && Method::Put == *b"PUT".as_slice() && Method::Get != "POST");
-        assert_eq!(StatusCode::default(), StatusCode::OK);
-        assert_eq!(u16::from(StatusCode::OK), 200);
+        assert_eq!((StatusCode::default(), u16::from(StatusCode::OK), 200u16), (StatusCode::OK, 200, StatusCode::OK.as_u16()));
+        assert_eq!(200u16, StatusCode::OK);
         for (sc, code) in [
             (StatusCode::CONTINUE, 100u16),
             (StatusCode::SWITCHING_PROTOCOLS, 101),
@@ -105,17 +86,14 @@ mod api_symmetry {
         ] {
             assert_eq!(sc, code);
         }
-        assert_eq!(200u16, StatusCode::OK);
-        assert_eq!(StatusCode::from_bytes(b"404"), Some(StatusCode::NOT_FOUND));
-        assert_eq!(StatusCode::try_from(404u16), Ok(StatusCode::NOT_FOUND));
-        assert_eq!(StatusCode::try_from(b"503".as_slice()), Ok(StatusCode::SERVICE_UNAVAILABLE));
-        assert_eq!(StatusCode::try_from("201"), Ok(StatusCode::CREATED));
-        assert_eq!(StatusCode::from_str("304"), Ok(StatusCode::NOT_MODIFIED));
-        assert_eq!(StatusCode::try_from(99u16), Err(marbhttp_header::Error::Status));
-        assert_eq!(StatusCode::try_from(1000u16), Err(marbhttp_header::Error::Status));
-        assert_eq!(StatusCode::from_bytes(b"20"), None);
-        assert_eq!(StatusCode::from_bytes(b"099"), None);
-        assert_eq!(StatusCode::from_str("abc"), Err(marbhttp_header::Error::Status));
+        assert_eq!(
+            (StatusCode::from_bytes(b"404"), StatusCode::try_from(404u16), StatusCode::try_from(b"503".as_slice()), StatusCode::try_from("201"), StatusCode::from_str("304")),
+            (Some(StatusCode::NOT_FOUND), Ok(StatusCode::NOT_FOUND), Ok(StatusCode::SERVICE_UNAVAILABLE), Ok(StatusCode::CREATED), Ok(StatusCode::NOT_MODIFIED))
+        );
+        assert_eq!(
+            (StatusCode::try_from(99u16), StatusCode::try_from(1000u16), StatusCode::from_bytes(b"20"), StatusCode::from_bytes(b"099"), StatusCode::from_str("abc")),
+            (Err(marbhttp_header::Error::Status), Err(marbhttp_header::Error::Status), None, None, Err(marbhttp_header::Error::Status))
+        );
     }
     #[test]
     fn etag_and_cache_control_format_into_short_and_long() {
@@ -145,20 +123,18 @@ mod api_symmetry {
     #[test]
     fn method_safe_idempotent_and_status_code_predicates() {
         use marbhttp_header::{Method, StatusCode};
-        let safe_methods = [Method::Get, Method::Head, Method::Options, Method::Trace];
-        let unsafe_methods = [Method::Post, Method::Put, Method::Delete, Method::Connect, Method::Patch];
-        for m in safe_methods {
-            assert!(m.is_safe(), "{m:?} should be safe");
-            assert!(m.is_idempotent(), "{m:?} should be idempotent");
-        }
-        for m in unsafe_methods {
-            assert!(!m.is_safe(), "{m:?} should not be safe");
-        }
-        for m in [Method::Put, Method::Delete] {
-            assert!(m.is_idempotent(), "{m:?} should be idempotent");
-        }
-        for m in [Method::Post, Method::Connect, Method::Patch] {
-            assert!(!m.is_idempotent(), "{m:?} should not be idempotent");
+        for (m, safe, idem) in [
+            (Method::Get, true, true),
+            (Method::Head, true, true),
+            (Method::Options, true, true),
+            (Method::Trace, true, true),
+            (Method::Put, false, true),
+            (Method::Delete, false, true),
+            (Method::Post, false, false),
+            (Method::Connect, false, false),
+            (Method::Patch, false, false),
+        ] {
+            assert_eq!((m.is_safe(), m.is_idempotent()), (safe, idem), "{m:?}");
         }
         assert_eq!((StatusCode::from_u16(99), StatusCode::from_u16(600)), (None, None));
         let sc = |c| StatusCode::from_u16(c).unwrap();
@@ -175,38 +151,30 @@ mod api_symmetry {
         };
         let mut buf = [0u8; 64];
         let cr = ContentRange::bytes(ResolvedByteRange { start: 0, end: 12345 }, Some(987654321));
-        assert_eq!(cr.format_into(&mut buf), Some("bytes 0-12345/987654321"));
-        assert_eq!(ContentRange::unsatisfied(42).format_into(&mut buf), Some("bytes */42"));
-        assert_eq!(cr.format_into(&mut [0u8; 5]), None);
-        let dt = HttpDate { year: 2025, month: 12, day: 31, hour: 23, minute: 59, second: 58 };
-        assert_eq!(dt.format_into(&mut buf), Some("Wed, 31 Dec 2025 23:59:58 GMT"));
+        assert_eq!((cr.format_into(&mut buf), ContentRange::unsatisfied(42).format_into(&mut [0u8; 64]), cr.format_into(&mut [0u8; 5])), (Some("bytes 0-12345/987654321"), Some("bytes */42"), None));
+        assert_eq!(HttpDate { year: 2025, month: 12, day: 31, hour: 23, minute: 59, second: 58 }.format_into(&mut buf), Some("Wed, 31 Dec 2025 23:59:58 GMT"));
     }
     #[test]
     fn content_disposition_round_trip_and_crlf_injection_guards() {
         use marbhttp_header_secure::content_disposition::{parse_content_disposition, ContentDisposition, DispositionError, DispositionType, ExtValue};
-        let raw = b"attachment; filename=\"a \\\"quoted\\\" \\\\file.txt\"";
+        let (raw, mut buf, mut ubuf) = (b"attachment; filename=\"a \\\"quoted\\\" \\\\file.txt\"", [0u8; 256], [0u8; 64]);
         let parsed = parse_content_disposition(raw).unwrap();
-        let mut buf = [0u8; 256];
         let mut sink = SliceSink::new(&mut buf);
         parsed.encode(&mut sink).unwrap();
         assert_eq!(sink.as_slice(), raw);
         let reparsed = parse_content_disposition(sink.as_slice()).unwrap();
         assert_eq!(reparsed, parsed);
-        let mut unesc_buf = [0u8; 64];
-        let mut unesc = SliceSink::new(&mut unesc_buf);
+        let mut unesc = SliceSink::new(&mut ubuf);
         reparsed.unescape_filename(&mut unesc).unwrap();
         assert_eq!(unesc.as_slice(), b"a \"quoted\" \\file.txt");
         let manual = ContentDisposition { kind: DispositionType::Attachment, name: Some(b"up\"load"), name_quoted: false, filename: Some(b"a \"b\" \\c.txt"), filename_quoted: false, filename_ext: None };
-        let mut enc_buf = [0u8; 256];
-        let mut enc = SliceSink::new(&mut enc_buf);
+        let mut enc = SliceSink::new(&mut buf);
         manual.encode(&mut enc).unwrap();
-        let p2 = parse_content_disposition(enc.as_slice()).unwrap();
-        let mut u2_buf = [0u8; 64];
-        let mut u2 = SliceSink::new(&mut u2_buf);
-        p2.unescape_filename(&mut u2).unwrap();
+        let mut u2 = SliceSink::new(&mut ubuf);
+        parse_content_disposition(enc.as_slice()).unwrap().unescape_filename(&mut u2).unwrap();
         assert_eq!(u2.as_slice(), b"a \"b\" \\c.txt");
         let base = ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None };
-        let bad_cases: &[(ContentDisposition<'_>, DispositionError)] = &[
+        for (cd, expected) in [
             (ContentDisposition { kind: DispositionType::Other(b"att\r\nX: 1"), ..base }, DispositionError::ControlChar),
             (ContentDisposition { kind: DispositionType::Other(b"bad type"), ..base }, DispositionError::InvalidType),
             (ContentDisposition { name: Some(b"a\r\nX: 1"), ..base }, DispositionError::ControlChar),
@@ -218,43 +186,41 @@ mod api_symmetry {
             (ContentDisposition { filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en\n"), value: b"a.txt" }), ..base }, DispositionError::ControlChar),
             (ContentDisposition { filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%0D%0Ab.txt" }), ..base }, DispositionError::ControlChar),
             (ContentDisposition { filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%00b.txt" }), ..base }, DispositionError::ControlChar),
-        ];
-        for (cd, expected) in bad_cases {
-            let mut out_arr = [0u8; 128];
-            let mut out = SliceSink::new(&mut out_arr);
+        ] {
+            let mut out = SliceSink::new(&mut buf[..128]);
             out.try_extend_from_slice(b"KEEP:").unwrap();
-            assert_eq!(cd.encode(&mut out), Err(*expected));
-            assert_eq!(out.as_slice(), b"KEEP:", "encode must roll back sink atomically on error");
+            assert_eq!((cd.encode(&mut out), out.as_slice()), (Err(expected), b"KEEP:".as_slice()), "encode must roll back sink atomically on error");
         }
     }
     #[test]
     fn public_error_enums_implement_hash() {
         fn assert_hash<T: core::hash::Hash>() {}
-        assert_hash::<marbhttp_header::Error>();
-        assert_hash::<marbhttp_header::InvalidChunkSize>();
-        assert_hash::<marbhttp_header::range::RangeError>();
-        assert_hash::<marbhttp_header::cond::CondError>();
-        assert_hash::<marbhttp_header::uri::PathNormError>();
-        assert_hash::<marbhttp_header::span::Error>();
-        assert_hash::<marbhttp_header::span::diagnostic::SyntaxErrorKind>();
-        assert_hash::<marbhttp_header::span::diagnostic::SyntaxDiagnostic>();
-        assert_hash::<marbhttp_header::media::MediaError>();
-        assert_hash::<marbhttp_header_secure::SecureError>();
-        assert_hash::<marbhttp_header_secure::ParseError>();
-        assert_hash::<marbhttp_header_secure::SinkOverflow>();
-        assert_hash::<marbhttp_header_secure::auth::AuthError>();
-        assert_hash::<marbhttp_header_secure::binary_http::BinaryHttpError>();
-        assert_hash::<marbhttp_header_secure::binary_http::BodyTrackerError>();
-        assert_hash::<marbhttp_header_secure::binary_http::prefixed_int::PrefixedIntError>();
-        assert_hash::<marbhttp_header_secure::binary_http::StringCodecError>();
-        assert_hash::<marbhttp_header_secure::content_disposition::DispositionError>();
-        assert_hash::<marbhttp_header_secure::cookie::CookieError>();
-        assert_hash::<marbhttp_header_secure::cors::CorsError>();
-        assert_hash::<marbhttp_header_secure::forwarded::ForwardedError>();
-        assert_hash::<marbhttp_header_secure::Http1EncodeError>();
-        assert_hash::<marbhttp_header_secure::huffman::HuffmanError>();
-        assert_hash::<marbhttp_header_secure::sfv::SfvError>();
-        assert_hash::<marbhttp_header_secure::uri::UriNormalizeError>();
+        assert_hash::<(
+            marbhttp_header::Error,
+            marbhttp_header::InvalidChunkSize,
+            marbhttp_header::range::RangeError,
+            marbhttp_header::cond::CondError,
+            marbhttp_header::uri::PathNormError,
+            marbhttp_header::span::Error,
+            marbhttp_header::span::diagnostic::SyntaxErrorKind,
+            marbhttp_header::span::diagnostic::SyntaxDiagnostic,
+            marbhttp_header::media::MediaError,
+        )>();
+        assert_hash::<(
+            marbhttp_header_secure::SecureError,
+            marbhttp_header_secure::ParseError,
+            marbhttp_header_secure::SinkOverflow,
+            marbhttp_header_secure::auth::AuthError,
+            marbhttp_header_secure::binary_http::BinaryHttpError,
+            marbhttp_header_secure::binary_http::BodyTrackerError,
+            marbhttp_header_secure::binary_http::prefixed_int::PrefixedIntError,
+            marbhttp_header_secure::binary_http::StringCodecError,
+            marbhttp_header_secure::content_disposition::DispositionError,
+            marbhttp_header_secure::cookie::CookieError,
+            marbhttp_header_secure::cors::CorsError,
+            marbhttp_header_secure::forwarded::ForwardedError,
+        )>();
+        assert_hash::<(marbhttp_header_secure::Http1EncodeError, marbhttp_header_secure::huffman::HuffmanError, marbhttp_header_secure::sfv::SfvError, marbhttp_header_secure::uri::UriNormalizeError)>();
     }
 }
 mod perf_guards {
@@ -314,21 +280,16 @@ mod perf_guards {
     #[test]
     fn secure_fast_path_combined_headers() {
         let mut req = Request::default();
-        let SecureStatus::Complete(o1) = parse_request_secure_default(b"POST /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 1024\r\nExpect: 100-continue\r\nUser-Agent: test/1\r\n\r\n", &mut req).unwrap()
-        else {
-            panic!("expected Complete");
+        let mut parse_ok = |raw: &[u8]| match parse_request_secure_default(raw, &mut req).unwrap() {
+            SecureStatus::Complete(o) => o,
+            SecureStatus::Partial => panic!("expected Complete"),
         };
+        let o1 = parse_ok(b"POST /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 1024\r\nExpect: 100-continue\r\nUser-Agent: test/1\r\n\r\n");
         assert_eq!((o1.content_length, o1.expect_100_continue, o1.is_chunked), (Some(1024), true, false));
         let raw_cu = b"GET /ws HTTP/1.1\r\nHost: ws.example.com\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUser-Agent: test/1\r\n\r\n";
-        let SecureStatus::Complete(o2) = parse_request_secure_default(raw_cu, &mut req).unwrap() else {
-            panic!("expected Complete");
-        };
+        let o2 = parse_ok(raw_cu);
         assert!(o2.connection.has_keep_alive() && o2.connection.has_upgrade() && o2.upgrade.unwrap().as_slice(raw_cu) == b"websocket");
-        let SecureStatus::Complete(o3) =
-            parse_request_secure_default(b"POST /stream HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nUser-Agent: test/1\r\n\r\n", &mut req).unwrap()
-        else {
-            panic!("expected Complete");
-        };
+        let o3 = parse_ok(b"POST /stream HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nUser-Agent: test/1\r\n\r\n");
         assert!(o3.is_chunked && o3.expect_100_continue);
         assert_eq!(
             parse_request_secure_default(b"POST /x HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\nConnection: Host\r\nUser-Agent: test/1\r\n\r\n", &mut req),
@@ -460,84 +421,48 @@ mod perf_and_api_parity {
         // Reference one-shot parse
         let mut ref_req = Request::default();
         assert_eq!(span::parse_request(req, &mut ref_req), Ok(req.len()));
-        // 4-chunk split (including mid-path and mid-header)
         for splits in [[12, 48, 120, req.len()], [25, 95, 190, req.len()], [70, 140, 210, req.len()]] {
-            let mut out = Request::default();
-            let mut cur = ParseCursor::new();
-            let mut completed = None;
-            for &end in &splits {
-                match span::parse_request_resume(&req[..end], &mut out, &mut cur) {
-                    Ok(n) => {
-                        completed = Some(n);
-                        break;
-                    }
-                    Err(span::Error::Incomplete) => {}
-                    Err(e) => panic!("unexpected error: {e:?}"),
-                }
-            }
-            assert_eq!(completed, Some(req.len()));
-            assert_eq!(out.method, ref_req.method);
-            assert_eq!(out.path, ref_req.path);
-            assert_eq!(out.headers_slice(), ref_req.headers_slice());
+            let (mut out, mut cur) = (Request::default(), ParseCursor::new());
+            let completed = splits.iter().find_map(|&end| match span::parse_request_resume(&req[..end], &mut out, &mut cur) {
+                Ok(n) => Some(n),
+                Err(span::Error::Incomplete) => None,
+                Err(e) => panic!("unexpected error: {e:?}"),
+            });
+            assert_eq!((completed, out.method, out.path, out.headers_slice()), (Some(req.len()), ref_req.method, ref_req.path, ref_req.headers_slice()));
         }
-        // Secure fused resume with underscore allowed vs rejected
-        let cfg_allow = SecureConfig::new().with_strict_no_underscores(false);
-        let cfg_reject = SecureConfig::new().with_strict_no_underscores(true);
+        let (cfg_allow, cfg_reject) = (SecureConfig::new().with_strict_no_underscores(false), SecureConfig::new().with_strict_no_underscores(true));
         let mut s_ref_req = Request::default();
-        let s_ref = match span::parse_request_secure(req, &mut s_ref_req, &cfg_allow).unwrap() {
-            SecureStatus::Complete(o) => o,
-            SecureStatus::Partial => panic!("expected complete"),
-        };
-        let mut s_req = Request::default();
-        let mut cur = ParseCursor::new();
-        let mut got = None;
-        for end in (16..=req.len()).step_by(17).chain(core::iter::once(req.len())) {
-            match span::parse_request_secure_resume(&req[..end], &mut s_req, &mut cur, &cfg_allow).unwrap() {
-                SecureStatus::Complete(o) => {
-                    got = Some(o);
-                    break;
-                }
-                SecureStatus::Partial => {}
-            }
-        }
-        let got = got.expect("secure resume should complete");
-        assert_eq!(got.consumed, s_ref.consumed);
-        assert_eq!(got.content_length, s_ref.content_length);
-        assert_eq!(s_req.headers_slice(), s_ref_req.headers_slice());
-        // Reject underscore in secure fused mode
-        let mut r_req = Request::default();
-        let mut r_cur = ParseCursor::new();
-        let mut err = None;
-        for end in [40, 140, req.len()] {
-            if let Err(e) = span::parse_request_secure_resume(&req[..end], &mut r_req, &mut r_cur, &cfg_reject) {
-                err = Some(e);
-                break;
-            }
-        }
-        assert!(err.is_some());
+        let SecureStatus::Complete(s_ref) = span::parse_request_secure(req, &mut s_ref_req, &cfg_allow).unwrap() else { panic!("expected complete") };
+        let (mut s_req, mut cur) = (Request::default(), ParseCursor::new());
+        let got = (16..=req.len())
+            .step_by(17)
+            .chain(core::iter::once(req.len()))
+            .find_map(|end| match span::parse_request_secure_resume(&req[..end], &mut s_req, &mut cur, &cfg_allow).unwrap() {
+                SecureStatus::Complete(o) => Some(o),
+                SecureStatus::Partial => None,
+            })
+            .expect("secure resume should complete");
+        assert_eq!((got.consumed, got.content_length, s_req.headers_slice()), (s_ref.consumed, s_ref.content_length, s_ref_req.headers_slice()));
+        let (mut r_req, mut r_cur) = (Request::default(), ParseCursor::new());
+        assert!([40, 140, req.len()].iter().any(|&end| span::parse_request_secure_resume(&req[..end], &mut r_req, &mut r_cur, &cfg_reject).is_err()));
     }
     #[test]
     fn lazy_index_headers_and_build_header_index_parity() {
         let raw =
             concat!("GET /items HTTP/1.1\r\n", "Host: example.com\r\n", "Accept: application/json\r\n", "Set-Cookie: a=1\r\n", "Set-Cookie: b=2\r\n", "X-Custom: val\r\n", "Content-Length: 12\r\n", "\r\n").as_bytes();
-        let (head, consumed) = parse_head(raw).unwrap();
-        assert_eq!(consumed, raw.len());
-        let mut spans = [Header::default(); 16];
+        let ((head, consumed), mut spans) = (parse_head(raw).unwrap(), [Header::default(); 16]);
         let (idx, active) = index_headers(raw, &head, &mut spans).unwrap();
-        assert_eq!(active.len(), 6);
-        assert_eq!(idx.get(KnownHeader::Host, raw, active), Some(b"example.com".as_slice()));
-        assert_eq!(idx.get(KnownHeader::ContentLength, raw, active), Some(b"12".as_slice()));
-        let cookies: Vec<&[u8]> = idx.get_all(KnownHeader::SetCookie, raw, active).collect();
-        assert_eq!(cookies, vec![b"a=1".as_slice(), b"b=2".as_slice()]);
         let idx2 = build_header_index(raw, &head);
-        assert_eq!(idx.get(KnownHeader::Host, raw, active), idx2.get(KnownHeader::Host, raw, active));
-        assert_eq!(idx.get(KnownHeader::ContentLength, raw, active), idx2.get(KnownHeader::ContentLength, raw, active));
-        assert_eq!(idx, idx2);
+        assert_eq!(
+            (consumed, active.len(), idx.get(KnownHeader::Host, raw, active), idx.get(KnownHeader::ContentLength, raw, active), idx.get_all(KnownHeader::SetCookie, raw, active).collect::<Vec<_>>(), idx),
+            (raw.len(), 6, Some(b"example.com".as_slice()), Some(b"12".as_slice()), vec![b"a=1".as_slice(), b"b=2"], idx2)
+        );
+        assert_eq!((idx.get(KnownHeader::Host, raw, active), idx.get(KnownHeader::ContentLength, raw, active)), (idx2.get(KnownHeader::Host, raw, active), idx2.get(KnownHeader::ContentLength, raw, active)));
     }
     #[test]
     fn non_200_responses_and_long_reason_phrases() {
-        let cases: &[(u16, &[u8])] = &[
-            (100, b"Continue"),
+        for &(code, reason) in &[
+            (100u16, b"Continue".as_slice()),
             (200, b"OK"),
             (201, b"Created"),
             (204, b""),
@@ -548,82 +473,45 @@ mod perf_and_api_parity {
             (500, b"Internal Server Error"),
             (503, b"Service Unavailable"),
             (599, b"A Very Long Custom Reason Phrase Exceeding Thirty Two Bytes Easily"),
-        ];
-        for &(code, reason) in cases {
-            let mut raw = Vec::new();
-            raw.extend_from_slice(format!("HTTP/1.1 {code} ").as_bytes());
-            raw.extend_from_slice(reason);
-            raw.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
-            let mut resp = Response::default();
-            let n = span::parse_response(&raw, &mut resp).unwrap();
-            assert_eq!(n, raw.len());
-            assert_eq!(resp.version, 1);
-            assert_eq!(resp.code, code);
-            assert_eq!(resp.reason.as_slice(&raw), reason);
-            assert_eq!(resp.headers_slice().len(), 1);
-            // Resumable parity
-            let mut rresp = Response::default();
-            let mut cur = ParseCursor::new();
-            assert_eq!(span::parse_response_resume(&raw[..10], &mut rresp, &mut cur), Err(span::Error::Incomplete));
-            assert_eq!(span::parse_response_resume(&raw, &mut rresp, &mut cur), Ok(raw.len()));
+        ] {
+            let raw = [format!("HTTP/1.1 {code} ").as_bytes(), reason, b"\r\nContent-Length: 0\r\n\r\n"].concat();
+            let (mut resp, mut rresp, mut cur) = (Response::default(), Response::default(), ParseCursor::new());
+            assert_eq!(span::parse_response(&raw, &mut resp), Ok(raw.len()));
+            assert_eq!((resp.version, resp.code, resp.reason.as_slice(&raw), resp.headers_slice().len()), (1, code, reason, 1));
+            assert_eq!((span::parse_response_resume(&raw[..10], &mut rresp, &mut cur), span::parse_response_resume(&raw, &mut rresp, &mut cur)), (Err(span::Error::Incomplete), Ok(raw.len())));
             assert_eq!((rresp.code, rresp.reason), (resp.code, resp.reason));
         }
-        // No space before CRLF (empty reason)
-        let raw_no_sp = b"HTTP/1.1 204\r\n\r\n";
-        let mut resp = Response::default();
+        let (raw_no_sp, mut resp) = (b"HTTP/1.1 204\r\n\r\n", Response::default());
         assert_eq!(span::parse_response(raw_no_sp, &mut resp), Ok(raw_no_sp.len()));
         assert_eq!((resp.code, resp.reason.as_slice(raw_no_sp)), (204, b"".as_slice()));
-        // Reject control byte inside long reason phrase (>32B)
-        let bad = b"HTTP/1.1 500 012345678901234567890123456789012345\x07bad\r\n\r\n";
-        assert_eq!(span::parse_response(bad, &mut resp), Err(span::Error::Invalid));
+        assert_eq!(span::parse_response(b"HTTP/1.1 500 012345678901234567890123456789012345\x07bad\r\n\r\n", &mut resp), Err(span::Error::Invalid));
     }
     #[test]
     fn allow_content_encoding_vary_media_type_and_reexports() {
-        // Allow
-        let allow = parse_allow(b"GET, HEAD, POST, OPTIONS").unwrap();
-        assert!(!allow.is_empty());
-        assert!(allow.contains_method(Method::Get));
-        assert!(allow.contains(b"POST"));
-        assert!(!allow.contains(b"get")); // case-sensitive per RFC 9110
         let mut buf = [0u8; 64];
+        let allow = parse_allow(b"GET, HEAD, POST, OPTIONS").unwrap();
+        assert!(!allow.is_empty() && allow.contains_method(Method::Get) && allow.contains(b"POST") && !allow.contains(b"get"));
         let n = allow.format_into(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"GET, HEAD, POST, OPTIONS");
-        assert_eq!(allow.to_string(), "GET, HEAD, POST, OPTIONS");
+        assert_eq!((&buf[..n], allow.to_string().as_str()), (b"GET, HEAD, POST, OPTIONS".as_slice(), "GET, HEAD, POST, OPTIONS"));
         let n2 = format_allow_into(&[Method::Get, Method::Delete], &mut buf).unwrap();
         assert_eq!(&buf[..n2], b"GET, DELETE");
         let empty_allow = Allow::parse(b"").unwrap();
-        assert!(empty_allow.is_empty());
-        assert_eq!(empty_allow.format_into(&mut buf), Some(0));
-        assert_eq!(Allow::parse(b"GET POST"), Err(Error::Token));
-        // ContentEncoding
+        assert!(empty_allow.is_empty() && empty_allow.format_into(&mut buf) == Some(0) && Allow::parse(b"GET POST") == Err(Error::Token));
         let ce = parse_content_encoding(b"x-gzip, br").unwrap();
-        assert!(ce.contains(b"BR"));
-        assert!(ce.contains_coding(ContentCoding::Gzip));
-        assert!(ce.contains_coding(ContentCoding::Br));
-        assert!(!ce.contains_coding(ContentCoding::Zstd));
+        assert!(ce.contains(b"BR") && ce.contains_coding(ContentCoding::Gzip) && ce.contains_coding(ContentCoding::Br) && !ce.contains_coding(ContentCoding::Zstd));
         let n = ce.format_into(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"x-gzip, br");
-        assert_eq!(ce.to_string(), "x-gzip, br");
+        assert_eq!((&buf[..n], ce.to_string().as_str()), (b"x-gzip, br".as_slice(), "x-gzip, br"));
         let n2 = format_content_encoding_into(&[ContentCoding::Zstd, ContentCoding::Gzip], &mut buf).unwrap();
-        assert_eq!(&buf[..n2], b"zstd, gzip");
-        assert_eq!(ContentEncoding::parse(b"  "), Err(MediaError::InvalidContentEncoding));
-        // Vary::format_into & Display
-        let v_any = parse_vary(b" * ").unwrap();
-        assert_eq!(v_any.format_into(&mut buf[..1]), Some(1));
-        assert_eq!(&buf[..1], b"*");
-        assert_eq!(v_any.to_string(), "*");
-        assert!(v_any.format_into(&mut []).is_none());
-        let v_fields = Vary::parse(b"Accept-Encoding,  Origin").unwrap();
+        assert_eq!((&buf[..n2], ContentEncoding::parse(b"  ")), (b"zstd, gzip".as_slice(), Err(MediaError::InvalidContentEncoding)));
+        let (v_any, v_fields) = (parse_vary(b" * ").unwrap(), Vary::parse(b"Accept-Encoding,  Origin").unwrap());
+        assert_eq!((v_any.format_into(&mut buf[..1]), &buf[..1], v_any.to_string().as_str(), v_any.format_into(&mut [])), (Some(1), b"*".as_slice(), "*", None));
         let vn = v_fields.format_into(&mut buf).unwrap();
-        assert_eq!(&buf[..vn], b"Accept-Encoding, Origin");
-        assert_eq!(v_fields.to_string(), "Accept-Encoding, Origin");
-        // MediaType::format_into, Display, and all 11 MIME constants
+        assert_eq!((&buf[..vn], v_fields.to_string().as_str()), (b"Accept-Encoding, Origin".as_slice(), "Accept-Encoding, Origin"));
         let mt = parse_media_type(b"multipart/form-data; boundary=\"----abc;123\"; charset=utf-8").unwrap();
         let mn = mt.format_into(&mut buf).unwrap();
-        assert_eq!(&buf[..mn], b"multipart/form-data; boundary=\"----abc;123\"; charset=utf-8");
-        assert_eq!(mt.to_string(), "multipart/form-data; boundary=\"----abc;123\"; charset=utf-8");
-        assert!(mt.format_into(&mut buf[..5]).is_none());
-        let consts: &[(MediaType<'static>, MediaType<'static>, &str)] = &[
+        assert_eq!((&buf[..mn], mt.to_string().as_str()), (b"multipart/form-data; boundary=\"----abc;123\"; charset=utf-8".as_slice(), "multipart/form-data; boundary=\"----abc;123\"; charset=utf-8"));
+        assert_eq!(mt.format_into(&mut buf[..5]), None);
+        for &(c_mod, c_assoc, expected) in &[
             (TEXT_PLAIN, MediaType::TEXT_PLAIN, "text/plain"),
             (TEXT_HTML, MediaType::TEXT_HTML, "text/html"),
             (TEXT_CSS, MediaType::TEXT_CSS, "text/css"),
@@ -635,16 +523,11 @@ mod perf_and_api_parity {
             (APPLICATION_JAVASCRIPT, MediaType::APPLICATION_JAVASCRIPT, "application/javascript"),
             (IMAGE_PNG, MediaType::IMAGE_PNG, "image/png"),
             (IMAGE_SVG, MediaType::IMAGE_SVG, "image/svg+xml"),
-        ];
-        for &(c_mod, c_assoc, expected) in consts {
-            assert_eq!(c_mod, c_assoc);
-            assert_eq!(c_mod.to_string(), expected);
+        ] {
             let n = c_mod.format_into(&mut buf).unwrap();
-            assert_eq!(&buf[..n], expected.as_bytes());
+            assert_eq!((c_mod, c_mod.to_string().as_str(), &buf[..n]), (c_assoc, expected, expected.as_bytes()));
         }
-        // Re-exported HSTS works from marbhttp_header root
-        let hsts = parse_hsts(b"max-age=60; preload").unwrap();
-        assert_eq!(hsts, StrictTransportSecurity::new(60).with_preload(true));
+        assert_eq!(parse_hsts(b"max-age=60; preload").unwrap(), StrictTransportSecurity::new(60).with_preload(true));
     }
 }
 mod perf_cliffs {

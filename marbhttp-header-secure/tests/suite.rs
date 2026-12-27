@@ -3242,22 +3242,17 @@ mod validate_and_auth_perf {
         // HeaderMap typed accessors (Known + Custom + multi-value).
         let mut map = HeaderMap::new();
         let hsts = StrictTransportSecurity { max_age: 31_536_000, include_sub_domains: true, preload: false };
-        assert_eq!(map.typed_insert(&hsts), Ok(false));
-        assert_eq!(map.typed_insert(&hsts), Ok(true));
-        assert_eq!(map.typed_get::<StrictTransportSecurity>(), Some(Ok(hsts)));
-        assert_eq!(map.typed_try_get::<StrictTransportSecurity>(), Ok(Some(hsts)));
-        assert_eq!(map.typed_try_get::<ExtensiblePriority>(), Ok(None));
+        assert_eq!(
+            (map.typed_insert(&hsts), map.typed_insert(&hsts), map.typed_get::<StrictTransportSecurity>(), map.typed_try_get::<StrictTransportSecurity>(), map.typed_try_get::<ExtensiblePriority>()),
+            (Ok(false), Ok(true), Some(Ok(hsts)), Ok(Some(hsts)), Ok(None))
+        );
         let prio = ExtensiblePriority { urgency: 1, incremental: true };
-        assert_eq!(map.typed_insert(&prio), Ok(false));
-        assert_eq!(map.typed_get::<ExtensiblePriority>(), Some(Ok(prio)));
-        assert_eq!(map.typed_insert(&XTraceId(b"abc-123")), Ok(false));
-        assert_eq!(map.typed_get::<XTraceId<'_>>(), Some(Ok(XTraceId(b"abc-123"))));
-        let c1 = SetCookie::parse(b"a=1; Secure").unwrap();
-        let c2 = SetCookie::parse(b"b=2; HttpOnly").unwrap();
-        assert_eq!(map.typed_append(&c1), Ok(()));
-        assert_eq!(map.typed_append(&c2), Ok(()));
-        let cookies: Vec<_> = map.typed_get_all::<SetCookie<'_>>().collect();
-        assert_eq!(cookies, vec![Ok(c1), Ok(c2)]);
+        assert_eq!(
+            (map.typed_insert(&prio), map.typed_get::<ExtensiblePriority>(), map.typed_insert(&XTraceId(b"abc-123")), map.typed_get::<XTraceId<'_>>()),
+            (Ok(false), Some(Ok(prio)), Ok(false), Some(Ok(XTraceId(b"abc-123"))))
+        );
+        let (c1, c2) = (SetCookie::parse(b"a=1; Secure").unwrap(), SetCookie::parse(b"b=2; HttpOnly").unwrap());
+        assert_eq!((map.typed_append(&c1), map.typed_append(&c2), map.typed_get_all::<SetCookie<'_>>().collect::<Vec<_>>()), (Ok(()), Ok(()), vec![Ok(c1), Ok(c2)]));
         let bad_origin = Origin::Tuple { scheme: b"https", host: b"bad\r\nhost", port: None, host_kind: marbhttp_header_secure::uri::HostKind::RegName };
         assert!(matches!(map.typed_insert(&bad_origin), Err(TypedInsertError::Encode(_))));
 
@@ -3270,24 +3265,17 @@ mod validate_and_auth_perf {
             Header { name: Span { off: 67, len: 10 }, value: Span { off: 77, len: 3 } },
         ];
         let idx = HeaderIndex::from_headers(raw_buf, &hdrs);
-        assert_eq!(idx.typed_try_get::<StrictTransportSecurity>(raw_buf, &hdrs), Ok(Some(StrictTransportSecurity { max_age: 600, include_sub_domains: false, preload: false })));
-        assert_eq!(idx.typed_try_get::<XTraceId<'_>>(raw_buf, &hdrs), Ok(Some(XTraceId(b"trace-99"))));
-        assert_eq!(idx.typed_get_all::<SetCookie<'_>>(raw_buf, &hdrs).count(), 2);
+        assert_eq!(
+            (idx.typed_try_get::<StrictTransportSecurity>(raw_buf, &hdrs), idx.typed_try_get::<XTraceId<'_>>(raw_buf, &hdrs), idx.typed_get_all::<SetCookie<'_>>(raw_buf, &hdrs).count()),
+            (Ok(Some(StrictTransportSecurity { max_age: 600, include_sub_domains: false, preload: false })), Ok(Some(XTraceId(b"trace-99"))), 2)
+        );
 
         // RequestHead / ResponseHead builders, proxy mutators (atomic on error), typed_header, and HTTP/1.0 + 1.1 encoding.
         let cfg = SecureConfig::new().with_max_headers(8);
         let mut req = RequestHead::new_with_config(b"GET", b"/v1/items", &cfg).unwrap();
-        assert_eq!(req.version(), 1);
-        assert_eq!(req.set_version(0), Ok(()));
-        assert_eq!(req.version(), 0);
-        assert_eq!(req.set_version(2), Err(SecureError::Parse(ParseError::Invalid)));
-        assert_eq!(req.version(), 0);
-        assert_eq!(req.set_method(b"POST", &cfg), Ok(()));
-        assert_eq!(req.set_method(b"BAD METHOD", &cfg), Err(SecureError::UnknownMethod));
-        assert_eq!(req.method(), b"POST");
-        assert_eq!(req.set_target(b"/v2/items?x=1", &cfg), Ok(()));
-        assert_eq!(req.set_target(b"/bad\r\npath", &cfg), Err(SecureError::MalformedRequestTarget));
-        assert_eq!(req.target(), b"/v2/items?x=1");
+        assert_eq!((req.version(), req.set_version(0), req.set_version(2), req.version()), (1, Ok(()), Err(SecureError::Parse(ParseError::Invalid)), 0));
+        assert_eq!((req.set_method(b"POST", &cfg), req.set_method(b"BAD METHOD", &cfg), req.method()), (Ok(()), Err(SecureError::UnknownMethod), b"POST".as_slice()));
+        assert_eq!((req.set_target(b"/v2/items?x=1", &cfg), req.set_target(b"/bad\r\npath", &cfg), req.target()), (Ok(()), Err(SecureError::MalformedRequestTarget), b"/v2/items?x=1".as_slice()));
         req = req.header(KnownHeader::Host, b"api.example.com").unwrap().typed_header(&XTraceId(b"t1")).unwrap().append_typed_header(&XTraceId(b"t2")).unwrap();
         let mut wire = Vec::new();
         req.encode_http1(&cfg, &mut wire).unwrap();
@@ -3300,10 +3288,7 @@ mod validate_and_auth_perf {
         let req_from = RequestHead::from_parsed(parsed_raw, Span { off: 0, len: 3 }, Span { off: 3, len: 3 }, 0, &req_hdrs, &cfg).unwrap();
         assert_eq!((req_from.method(), req_from.target(), req_from.version()), (b"GET".as_slice(), b"/ok".as_slice(), 0));
         let mut resp = ResponseHead::from_parsed(parsed_raw, 0, 200, &resp_hdrs).unwrap();
-        assert_eq!((resp.status(), resp.version()), (200, 0));
-        assert_eq!(resp.set_status(201), Ok(()));
-        assert_eq!(resp.set_status(99), Err(SecureError::Parse(ParseError::Invalid)));
-        assert_eq!(resp.status(), 201);
+        assert_eq!((resp.status(), resp.version(), resp.set_status(201), resp.set_status(99), resp.status()), (200, 0, Ok(()), Err(SecureError::Parse(ParseError::Invalid)), 201));
         let cd = ContentDisposition { kind: DispositionType::Inline, name: None, name_quoted: false, filename: Some(b"a.txt"), filename_quoted: false, filename_ext: None };
         resp = resp.typed_header(&AccessControlAllowOrigin::Any).unwrap().typed_header(&cd).unwrap().with_version(0).unwrap();
         let mut rwire = Vec::new();
@@ -3581,46 +3566,28 @@ mod validate_and_auth_perf {
         ];
         let s = validate_request_headers_strict(raw, &hdrs, &SecureConfig::default(), None, 1, None).unwrap();
         assert!(s.host.is_some());
-        assert!(is_forbidden_trailer_name(b"Te"));
-        assert!(is_forbidden_trailer_name(b"CONTENT-LENGTH"));
-        assert!(!is_forbidden_trailer_name(b"t"));
-        assert!(!is_forbidden_trailer_name(b"te2"));
-        assert!(!is_forbidden_trailer_name(b"x-trailer-digest"));
+        for (name, forbidden) in [(b"Te".as_slice(), true), (b"CONTENT-LENGTH", true), (b"t", false), (b"te2", false), (b"x-trailer-digest", false)] {
+            assert_eq!(is_forbidden_trailer_name(name), forbidden);
+        }
 
         // 2. ExtValue single-pass UTF-8 boundaries (no 64B buffer / no from_utf8)
         let long_pct = b"utf-8''a%20b%20c%20d%20e%20f%20g%20h%20i%20j%20k%20l%20m%20n%20o%20p%20q%20r%20s%20t%20u%20v%20w%20x%20y%20z%20%E2%82%AC%E6%97%A5%E6%9C%AC%E8%AA%9E.pdf";
-        let ev = _parse_ext_value(long_pct).unwrap();
         let mut dec = [0u8; 128];
-        let mut dsink = SliceSink::new(&mut dec);
-        let n = ev.decode(&mut dsink).unwrap();
+        let n = _parse_ext_value(long_pct).unwrap().decode(&mut SliceSink::new(&mut dec)).unwrap();
         assert!(core::str::from_utf8(&dec[..n]).unwrap().ends_with("€日本語.pdf"));
-        // Truncated UTF-8 sequence before ASCII and at end
-        let trunc_mid = _parse_ext_value(b"utf-8''%E2%82abc").unwrap();
-        let mut d2 = SliceSink::new(&mut dec);
-        assert_eq!(trunc_mid.decode(&mut d2), Err(DispositionError::InvalidUtf8));
-        let trunc_end = _parse_ext_value(b"utf-8''abc%E2%82").unwrap();
-        let mut d3 = SliceSink::new(&mut dec);
-        assert_eq!(trunc_end.decode(&mut d3), Err(DispositionError::InvalidUtf8));
-        // Non-UTF-8 charset allows raw high bytes
-        let iso = _parse_ext_value(b"iso-8859-1''%E9.txt").unwrap();
-        let mut d4 = SliceSink::new(&mut dec);
-        let n4 = iso.decode(&mut d4).unwrap();
+        for bad in [b"utf-8''%E2%82abc".as_slice(), b"utf-8''abc%E2%82"] {
+            assert_eq!(_parse_ext_value(bad).unwrap().decode(&mut SliceSink::new(&mut dec)), Err(DispositionError::InvalidUtf8));
+        }
+        let n4 = _parse_ext_value(b"iso-8859-1''%E9.txt").unwrap().decode(&mut SliceSink::new(&mut dec)).unwrap();
         assert_eq!(&dec[..n4], &[0xE9, b'.', b't', b'x', b't']);
 
         // 3. ContentRange & HSTS exact-fit vs 1-byte-short SliceSink
         let cr = ContentRange::bytes(ResolvedByteRange { start: 0, end: 1023 }, Some(2048));
-        let mut exact = [0u8; 17];
-        let mut s_exact = SliceSink::new(&mut exact);
-        assert_eq!(cr.encode(&mut s_exact), Ok(17));
-        assert_eq!(s_exact.as_slice(), b"bytes 0-1023/2048");
-        let mut short = [0u8; 16];
-        let mut s_short = SliceSink::new(&mut short);
-        assert_eq!(cr.encode(&mut s_short), Err(SinkOverflow));
+        let (mut exact, mut short, mut hbuf) = ([0u8; 17], [0u8; 16], [0u8; 44]);
+        let (mut s_exact, mut hs) = (SliceSink::new(&mut exact), SliceSink::new(&mut hbuf));
+        assert_eq!((cr.encode(&mut s_exact), s_exact.as_slice(), cr.encode(&mut SliceSink::new(&mut short))), (Ok(17), b"bytes 0-1023/2048".as_slice(), Err(SinkOverflow)));
         let hsts = StrictTransportSecurity { max_age: 31_536_000, include_sub_domains: true, preload: true };
-        let mut hbuf = [0u8; 44];
-        let mut hs = SliceSink::new(&mut hbuf);
-        assert_eq!(hsts.encode(&mut hs), Ok(44));
-        assert_eq!(hs.as_slice(), b"max-age=31536000; includeSubDomains; preload");
+        assert_eq!((hsts.encode(&mut hs), hs.as_slice()), (Ok(44), b"max-age=31536000; includeSubDomains; preload".as_slice()));
 
         // 4. SFV dict member dedup (>8 and >32 entries)
         let keys: [&[u8]; 36] = [

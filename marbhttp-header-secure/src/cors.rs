@@ -859,29 +859,22 @@ impl CorsDecision<'_> {
             const STD: [CorsMethod<'static>; 9] =
                 [CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch];
             let mut sink = crate::SliceSink::new(&mut methods_stack);
-            let mut first = true;
-            for m in STD {
-                if self.allow_methods.contains(m) {
-                    if !first {
-                        let _ = sink.try_extend_from_slice(b", ");
-                    }
-                    first = false;
-                    let _ = sink.try_extend_from_slice(m.as_bytes());
+            for m in STD.into_iter().filter(|&m| self.allow_methods.contains(m)) {
+                if !sink.is_empty() {
+                    let _ = sink.try_extend_from_slice(b", ");
                 }
+                let _ = sink.try_extend_from_slice(m.as_bytes());
             }
             sink.len()
         } else {
             0
         };
         let mut age_stack = [0u8; 24];
-        let age_len = if let Some(age) = self.max_age {
-            let mut sink = crate::SliceSink::new(&mut age_stack);
-            encode_max_age(age, &mut sink).map_err(|_| crate::SecureError::MalformedHeaderValue)?
-        } else {
-            0
+        let age_len = match self.max_age {
+            Some(age) => encode_max_age(age, &mut crate::SliceSink::new(&mut age_stack)).map_err(|_| crate::SecureError::MalformedHeaderValue)?,
+            None => 0,
         };
-        let vary_idx = (self.vary_origin as usize) | ((self.vary_request_method as usize) << 1) | ((self.vary_request_headers as usize) << 2);
-        let vary_slice = VARY_LUT[vary_idx];
+        let vary_slice = VARY_LUT[(self.vary_origin as usize) | ((self.vary_request_method as usize) << 1) | ((self.vary_request_headers as usize) << 2)];
         headers.insert(KnownHeader::AccessControlAllowOrigin, origin_slice)?;
         if self.allow_credentials {
             headers.insert(KnownHeader::AccessControlAllowCredentials, b"true")?;
@@ -890,12 +883,14 @@ impl CorsDecision<'_> {
             headers.insert(KnownHeader::AccessControlAllowMethods, &methods_stack[..methods_len])?;
         }
         if self.allow_any_header {
-            if self.allow_headers.is_empty() {
-                headers.insert(KnownHeader::AccessControlAllowHeaders, b"*")?;
-            } else if self.allow_headers == AUTH_HEADER_SLICE {
-                headers.insert(KnownHeader::AccessControlAllowHeaders, b"*, Authorization")?;
-            } else {
-                insert_formatted_list(headers, KnownHeader::AccessControlAllowHeaders, Some(b"*"), self.allow_headers)?;
+            match self.allow_headers {
+                [] => {
+                    headers.insert(KnownHeader::AccessControlAllowHeaders, b"*")?;
+                }
+                h if h == AUTH_HEADER_SLICE => {
+                    headers.insert(KnownHeader::AccessControlAllowHeaders, b"*, Authorization")?;
+                }
+                h => insert_formatted_list(headers, KnownHeader::AccessControlAllowHeaders, Some(b"*"), h)?,
             }
         } else if !self.allow_headers.is_empty() {
             insert_formatted_list(headers, KnownHeader::AccessControlAllowHeaders, None, self.allow_headers)?;

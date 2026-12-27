@@ -190,7 +190,28 @@ pub mod _swar {
     #[doc = "Computes a fast 64-bit keyed hash over `bytes` (16-byte stride, optionally ASCII-lowercased when `LOWER_CASE` is `true`)."]
     #[inline(always)]
     pub fn hash_bytes_wy<const LOWER_CASE: bool>(bytes: &[u8], seed: u64) -> u64 {
-        super::hash_bytes_wy::<LOWER_CASE>(bytes, seed)
+        const K0: u64 = 0xa076_1d64_78bd_642f;
+        const K1: u64 = 0xe703_7ed1_a0b4_28db;
+        let (mask64, mask32, mask8, len, mut h) = (if LOWER_CASE { LOWER } else { 0 }, if LOWER_CASE { 0x2020_2020u32 } else { 0 }, if LOWER_CASE { 0x20u8 } else { 0 }, bytes.len(), seed ^ K0);
+        let (a, b) = if len >= 8 {
+            if len <= 16 {
+                (read_le_u64(bytes, 0) | mask64, read_le_u64(bytes, len - 8) | mask64)
+            } else {
+                let mut i = 0;
+                while i + 16 <= len {
+                    h = super::wymix((read_le_u64(bytes, i) | mask64) ^ h, (read_le_u64(bytes, i + 8) | mask64) ^ K1);
+                    i += 16;
+                }
+                (read_le_u64(bytes, len - 16) | mask64, read_le_u64(bytes, len - 8) | mask64)
+            }
+        } else if len >= 4 {
+            ((super::read_le_u32(bytes, 0) | mask32) as u64, (super::read_le_u32(bytes, len - 4) | mask32) as u64)
+        } else if len > 0 {
+            ((((bytes[0] | mask8) as u64) << 16) | (((bytes[len >> 1] | mask8) as u64) << 8) | ((bytes[len - 1] | mask8) as u64), 0)
+        } else {
+            (0, 0)
+        };
+        super::wymix(super::wymix(a ^ h, b ^ K1) ^ (len as u64).wrapping_mul(K0), K0 ^ seed)
     }
     #[doc = "Returns a fresh per-instance randomized hash seed for open-addressed tables.\n\nWith the `std` feature enabled, initial entropy is drawn from `std::collections::hash_map::RandomState`. In `no_std` builds, the fallback mixes stack and static addresses with a per-call atomic counter via `splitmix64`; `no_std` deployments without ASLR handling untrusted input should pass a CSPRNG-derived seed explicitly via `HeaderMap::with_seed` (or the corresponding `with_seed` map/set constructor)."]
     #[doc(hidden)]
@@ -303,27 +324,29 @@ pub mod _swar {
     #[doc = "Returns a SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."]
     #[inline(always)]
     pub const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 {
-        super::swar_out8(w, lo, hi)
+        const B: u64 = 0x0101_0101_0101_0101;
+        !((w | H8).wrapping_sub(lo as u64 * B)) | w.wrapping_add((127 - hi) as u64 * B)
     }
     #[doc = "Returns a 4-byte SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."]
     #[inline(always)]
     pub const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 {
-        super::swar_out4(w, lo, hi)
+        const B: u32 = 0x0101_0101;
+        !((w | 0x8080_8080).wrapping_sub(lo as u32 * B)) | w.wrapping_add((127 - hi) as u32 * B)
     }
     #[doc = "Returns a SWAR bitmask with bit 7 set in each byte of `w` that is not ASCII `[A-Za-z0-9-]`."]
     #[inline(always)]
     pub const fn swar_bad_alnum8(w: u64) -> u64 {
-        super::swar_bad_alnum8(w)
+        (w | (swar_out8(w | LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & !word_has_mask(w, b'-'))) & H8
     }
     #[doc = "Returns `true` if the 4 bytes at `s[off..off + 4]` ASCII case-insensitively equal `lower4`."]
     #[inline(always)]
     pub fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool {
-        super::eq_ascii_4(s, off, lower4)
+        (super::read_le_u32(s, off) | 0x2020_2020) == u32::from_le_bytes(*lower4)
     }
     #[doc = "Returns `true` if the 8 bytes at `s[off..off + 8]` ASCII case-insensitively equal `lower8`."]
     #[inline(always)]
     pub fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool {
-        super::eq_ascii_8(s, off, lower8)
+        (read_le_u64(s, off) | LOWER) == pack8(lower8, 0)
     }
     #[doc = "Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`."]
     #[inline(always)]
@@ -370,23 +393,32 @@ pub mod _swar {
     }
     #[doc = "Skips ASCII OWS (`' '` / `'\\t'`) starting at `i`."]
     #[inline(always)]
-    pub fn skip_ows(s: &[u8], i: usize) -> usize {
-        super::skip_ows(s, i)
+    pub fn skip_ows(s: &[u8], mut i: usize) -> usize {
+        while i < s.len() && matches!(s[i], b' ' | b'\t') {
+            i += 1;
+        }
+        i
     }
     #[doc = "Skips ASCII OWS (`' '` / `'\\t'`) and `sep` bytes starting at `i`."]
     #[inline(always)]
-    pub fn skip_ows_sep(s: &[u8], i: usize, sep: u8) -> usize {
-        super::skip_ows_sep(s, i, sep)
+    pub fn skip_ows_sep(s: &[u8], mut i: usize, sep: u8) -> usize {
+        while i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == sep) {
+            i += 1;
+        }
+        i
     }
     #[doc = "Splits `s` on the first `delim` byte using SWAR 8-byte scanning."]
     #[inline(always)]
     pub fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
-        super::split_byte_swar(s, delim)
+        match find_byte_swar(s, delim) {
+            Some(p) => (&s[..p], Some(&s[p + 1..])),
+            None => (s, None),
+        }
     }
     #[doc = "Scans an RFC 9110 quoted-string body starting at `i`, returning the index of the closing `\"`."]
     #[inline(always)]
     pub fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> {
-        super::scan_quoted_checked(s, i, super::is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1)
+        scan_quoted_checked(s, i, is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1)
     }
     #[doc = "200-byte two-digit ASCII decimal lookup table (`00`..`99`)."]
     pub const DEC_PAIRS: &[u8; 200] = super::DEC_PAIRS;
@@ -427,7 +459,7 @@ pub mod _swar {
     #[doc = "Formats `v` as ASCII decimal into `out`."]
     #[inline(always)]
     pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> {
-        super::write_u64_sink(v, out)
+        super::write_dec_sink(v, false, out)
     }
     #[doc = "Formats `v` as ASCII decimal into `dst`, returning the number of bytes written or `None` if `dst` is too small."]
     #[inline(always)]
@@ -439,7 +471,7 @@ pub mod _swar {
     #[doc = "Returns `true` when `b` is a forbidden RFC 9110 control byte (`< 0x20` except `\\t`, or `0x7F`)."]
     #[inline(always)]
     pub const fn is_ctl_byte(b: u8) -> bool {
-        super::is_ctl_byte(b)
+        (b < 0x20 && b != b'\t') || b == 0x7f
     }
     #[doc = "Returns `true` when `b` is a valid HTTP/1.x field-value byte (strict RFC 9110 or relaxed non-NUL/CR/LF)."]
     #[inline(always)]
@@ -447,13 +479,13 @@ pub mod _swar {
         if relaxed {
             b != 0 && b != b'\r' && b != b'\n'
         } else {
-            !super::is_ctl_byte(b)
+            !is_ctl_byte(b)
         }
     }
     #[doc = "Walks RFC 9110 quoted-string body bytes unescaping quoted-pairs, calling `f` for each decoded byte."]
     #[inline(always)]
     pub fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
-        super::walk_quoted_chunks(raw, bad, ctl_err, syn_err, |chunk| {
+        super::walk_quoted_chunks::<true, _>(raw, bad, ctl_err, syn_err, |chunk| {
             for &b in chunk {
                 f(b)?;
             }
@@ -463,7 +495,21 @@ pub mod _swar {
     #[doc = "Scans an RFC 9110 quoted-string body starting at `start` (after opening `\"`), returning `(inner, next_pos, had_escapes)`."]
     #[inline(always)]
     pub fn scan_quoted_checked<E: Copy>(s: &[u8], start: usize, bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E) -> Result<(&[u8], usize, bool), E> {
-        super::scan_quoted_checked(s, start, bad, ctl_err, syn_err)
+        let (mut i, mut esc) = (start, false);
+        loop {
+            i = super::scan_clean_quoted(s, i);
+            let &b = s.get(i).ok_or(syn_err)?;
+            if b == b'"' {
+                return Ok((&s[start..i], i + 1, esc));
+            } else if b == b'\\' {
+                let &c = s.get(i + 1).ok_or(syn_err)?;
+                bail_if!(bad(c), ctl_err);
+                (esc, i) = (true, i + 2);
+            } else {
+                bail_if!(bad(b), ctl_err);
+                i += 1;
+            }
+        }
     }
     #[doc = "ASCII case-insensitive byte-slice equality using 8-byte SWAR."]
     #[inline(always)]
@@ -478,12 +524,32 @@ pub mod _swar {
     #[doc = "Returns `true` if `m` is one of the 9 standard RFC 9110 / RFC 5789 HTTP methods."]
     #[inline(always)]
     pub fn is_standard_method(m: &[u8]) -> bool {
-        super::is_standard_method(m)
+        match m.len() {
+            3 => m == b"GET" || m == b"PUT",
+            4 => matches!(super::read_le_u32(m, 0), w if w == u32::from_le_bytes(*b"POST") || w == u32::from_le_bytes(*b"HEAD")),
+            5 => m == b"PATCH" || m == b"TRACE",
+            6 => m == b"DELETE",
+            7 => m == b"OPTIONS" || m == b"CONNECT",
+            _ => false,
+        }
     }
     #[doc = "Validates a comma-separated `Transfer-Encoding` list, returning `Some(ends_with_chunked)`."]
     #[inline]
     pub fn te_list_line(value: &[u8]) -> Option<bool> {
-        super::te_list_line(value)
+        if value.is_empty() {
+            return None;
+        }
+        let (mut last_chunked, mut cnt) = (false, 0usize);
+        for p in value.split(|&b| b == b',') {
+            let t = super::trim_ows(p);
+            if t.is_empty() || !super::tchar_name_valid(t) {
+                return None;
+            }
+            let is_c = super::eq_ascii_ci_fast(t, b"chunked");
+            cnt += usize::from(is_c);
+            last_chunked = is_c;
+        }
+        (cnt == 0 || (cnt == 1 && last_chunked)).then_some(last_chunked)
     }
     #[doc = "Returns `true` if HTTP status `code` never carries a message body (`1xx`, `204`, `304`)."]
     #[inline(always)]
@@ -493,6 +559,9 @@ pub mod _swar {
     #[doc = "Shared 256-entry character classification bitflags table (low 2 bits encode RFC 3986 pchar class)."]
     pub const CHAR_FLAGS_CONST: [u16; 256] = super::CHAR_FLAGS_CONST;
 }
+pub(crate) use _swar::{
+    eq_ascii_4, eq_ascii_8, hash_bytes_wy, is_ctl_byte, is_standard_method, scan_quoted_checked, skip_ows, skip_ows_sep, split_byte_swar, swar_bad_alnum8, swar_out4, swar_out8, te_list_line, write_u64_sink,
+};
 
 #[inline(always)]
 pub(crate) fn read_le_u16(s: &[u8], off: usize) -> u16 {
@@ -531,16 +600,8 @@ pub(crate) fn masked_nonzero16(a: [u8; 16], len: usize) -> bool {
     is_nonzero16(r)
 }
 #[inline(always)]
-pub(crate) fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool {
-    (read_le_u32(s, off) | 0x2020_2020) == u32::from_le_bytes(*lower4)
-}
-#[inline(always)]
 pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool {
     s.len() == 7 && eq_ascii_4(s, 0, a) && eq_ascii_4(s, 3, b)
-}
-#[inline(always)]
-pub(crate) fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool {
-    (read_le_u64(s, off) | _swar::LOWER) == _swar::pack8(lower8, 0)
 }
 #[inline(always)]
 pub(crate) const fn eq_ascii_lower_const<const N: usize>(a: &[u8], lower: &[u8; N]) -> bool {
@@ -617,17 +678,6 @@ pub(crate) fn eq_ascii_ci_fast(a: &[u8], b: &[u8]) -> bool {
         i += 1;
     }
     true
-}
-#[inline(always)]
-pub(crate) fn is_standard_method(m: &[u8]) -> bool {
-    match m.len() {
-        3 => m == b"GET" || m == b"PUT",
-        4 => matches!(read_le_u32(m, 0), w if w == u32::from_le_bytes(*b"POST") || w == u32::from_le_bytes(*b"HEAD")),
-        5 => m == b"PATCH" || m == b"TRACE",
-        6 => m == b"DELETE",
-        7 => m == b"OPTIONS" || m == b"CONNECT",
-        _ => false,
-    }
 }
 #[inline(always)]
 pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool {
@@ -798,20 +848,6 @@ pub(crate) static LEN_MASK: [[u8; 16]; 17] = {
 };
 pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
 #[inline(always)]
-pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize {
-    while i < s.len() && matches!(s[i], b' ' | b'\t') {
-        i += 1;
-    }
-    i
-}
-#[inline(always)]
-pub(crate) fn skip_ows_sep(s: &[u8], mut i: usize, sep: u8) -> usize {
-    while i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == sep) {
-        i += 1;
-    }
-    i
-}
-#[inline(always)]
 pub(crate) fn is_tchar(s: &[u8]) -> bool {
     !s.is_empty() && tchar_name_valid(s)
 }
@@ -823,7 +859,7 @@ pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize {
     i
 }
 #[inline(always)]
-pub(crate) fn walk_quoted_chunks<'a, E: Copy>(raw: &'a [u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), E>) -> Result<(), E> {
+pub(crate) fn walk_quoted_chunks<'a, const UNESCAPE: bool, E: Copy>(raw: &'a [u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), E>) -> Result<(), E> {
     let mut i = 0usize;
     while i < raw.len() {
         let next = scan_clean_quoted(raw, i);
@@ -837,7 +873,7 @@ pub(crate) fn walk_quoted_chunks<'a, E: Copy>(raw: &'a [u8], bad: impl Fn(u8) ->
         if b == b'\\' {
             let &c = raw.get(next + 1).ok_or(syn_err)?;
             bail_if!(bad(c), ctl_err);
-            on_slice(&raw[next + 1..next + 2])?;
+            on_slice(&raw[next + usize::from(UNESCAPE)..next + 2])?;
             i = next + 2;
         } else if b == b'"' {
             return Err(syn_err);
@@ -854,7 +890,7 @@ pub(crate) fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkO
     if out.is_unbounded() {
         out.reserve(raw.len());
     }
-    sink::write_atomic(out, |s| walk_quoted_chunks(raw, bad, ctl_err, syn_err, |seg| Ok(s.try_extend_from_slice(seg)?)))
+    sink::write_atomic(out, |s| walk_quoted_chunks::<true, _>(raw, bad, ctl_err, syn_err, |seg| Ok(s.try_extend_from_slice(seg)?)))
 }
 pub(crate) const DEC_PAIRS: &[u8; 200] =
     b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
@@ -886,10 +922,6 @@ fn write_dec_sink<S: ByteSink + ?Sized>(u: u64, neg: bool, out: &mut S) -> Resul
         buf[i] = b'-';
     }
     out.try_extend_from_slice(&buf[i..])
-}
-#[inline(always)]
-pub(crate) fn write_u64_sink<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), SinkOverflow> {
-    write_dec_sink(v, false, out)
 }
 #[inline(always)]
 pub(crate) fn write_i64_sink<S: ByteSink + ?Sized>(v: i64, out: &mut S) -> Result<(), SinkOverflow> {
@@ -934,52 +966,9 @@ pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize {
     i
 }
 #[inline(always)]
-pub(crate) fn scan_quoted_checked<E: Copy>(s: &[u8], start: usize, bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E) -> Result<(&[u8], usize, bool), E> {
-    let (mut i, mut esc) = (start, false);
-    loop {
-        i = scan_clean_quoted(s, i);
-        let &b = s.get(i).ok_or(syn_err)?;
-        if b == b'"' {
-            return Ok((&s[start..i], i + 1, esc));
-        } else if b == b'\\' {
-            let &c = s.get(i + 1).ok_or(syn_err)?;
-            bail_if!(bad(c), ctl_err);
-            (esc, i) = (true, i + 2);
-        } else {
-            bail_if!(bad(b), ctl_err);
-            i += 1;
-        }
-    }
-}
-#[inline(always)]
 pub(crate) const fn wymix(a: u64, b: u64) -> u64 {
     let r = (a as u128).wrapping_mul(b as u128);
     (r as u64) ^ ((r >> 64) as u64)
-}
-#[inline(always)]
-pub(crate) fn hash_bytes_wy<const LOWER_CASE: bool>(bytes: &[u8], seed: u64) -> u64 {
-    const K0: u64 = 0xa076_1d64_78bd_642f;
-    const K1: u64 = 0xe703_7ed1_a0b4_28db;
-    let (mask64, mask32, mask8, len, mut h) = (if LOWER_CASE { _swar::LOWER } else { 0 }, if LOWER_CASE { 0x2020_2020u32 } else { 0 }, if LOWER_CASE { 0x20u8 } else { 0 }, bytes.len(), seed ^ K0);
-    let (a, b) = if len >= 8 {
-        if len <= 16 {
-            (read_le_u64(bytes, 0) | mask64, read_le_u64(bytes, len - 8) | mask64)
-        } else {
-            let mut i = 0;
-            while i + 16 <= len {
-                h = wymix((read_le_u64(bytes, i) | mask64) ^ h, (read_le_u64(bytes, i + 8) | mask64) ^ K1);
-                i += 16;
-            }
-            (read_le_u64(bytes, len - 16) | mask64, read_le_u64(bytes, len - 8) | mask64)
-        }
-    } else if len >= 4 {
-        ((read_le_u32(bytes, 0) | mask32) as u64, (read_le_u32(bytes, len - 4) | mask32) as u64)
-    } else if len > 0 {
-        ((((bytes[0] | mask8) as u64) << 16) | (((bytes[len >> 1] | mask8) as u64) << 8) | ((bytes[len - 1] | mask8) as u64), 0)
-    } else {
-        (0, 0)
-    };
-    wymix(wymix(a ^ h, b ^ K1) ^ (len as u64).wrapping_mul(K0), K0 ^ seed)
 }
 #[inline]
 pub(crate) fn parse_u64_decimal<E: Copy>(b: &[u8], bad_digit: E, overflow: E) -> Result<u64, E> {
@@ -998,29 +987,7 @@ pub(crate) fn parse_u64_decimal<E: Copy>(b: &[u8], bad_digit: E, overflow: E) ->
 #[inline(always)]
 pub(crate) fn write_raw_quoted<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(val: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<(), E> {
     out.try_push(b'"')?;
-    let mut i = 0usize;
-    while i < val.len() {
-        let next = scan_clean_quoted(val, i);
-        if next > i {
-            out.try_extend_from_slice(&val[i..next])?;
-        }
-        if next == val.len() {
-            break;
-        }
-        let b = val[next];
-        if b == b'\\' {
-            let &c = val.get(next + 1).ok_or(syn_err)?;
-            bail_if!(bad(c), ctl_err);
-            out.try_extend_from_slice(&val[next..next + 2])?;
-            i = next + 2;
-        } else if b == b'"' {
-            return Err(syn_err);
-        } else {
-            bail_if!(bad(b), ctl_err);
-            out.try_push(b)?;
-            i = next + 1;
-        }
-    }
+    walk_quoted_chunks::<false, _>(val, bad, ctl_err, syn_err, |seg| Ok(out.try_extend_from_slice(seg)?))?;
     Ok(out.try_push(b'"')?)
 }
 #[inline(always)]
@@ -1087,31 +1054,6 @@ impl<'a> StreamCursor<'a> {
             }
         }
     }
-}
-#[inline(always)]
-pub(crate) fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
-    match _swar::find_byte_swar(s, delim) {
-        Some(p) => (&s[..p], Some(&s[p + 1..])),
-        None => (s, None),
-    }
-}
-#[inline(always)]
-pub(crate) const fn is_ctl_byte(b: u8) -> bool {
-    (b < 0x20 && b != b'\t') || b == 0x7f
-}
-#[inline(always)]
-pub(crate) const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 {
-    const B: u64 = 0x0101_0101_0101_0101;
-    !((w | 0x8080_8080_8080_8080).wrapping_sub(lo as u64 * B)) | w.wrapping_add((127 - hi) as u64 * B)
-}
-#[inline(always)]
-pub(crate) const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 {
-    const B: u32 = 0x0101_0101;
-    !((w | 0x8080_8080).wrapping_sub(lo as u32 * B)) | w.wrapping_add((127 - hi) as u32 * B)
-}
-#[inline(always)]
-pub(crate) const fn swar_bad_alnum8(w: u64) -> u64 {
-    (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-'))) & 0x8080_8080_8080_8080
 }
 #[inline(always)]
 const fn swar_bad_alnum4(w: u32) -> u32 {
@@ -1315,23 +1257,6 @@ pub(crate) fn host_alpha_fast(v: &[u8]) -> bool {
 #[inline(always)]
 pub fn host_valid(value: &[u8]) -> bool {
     (!value.is_empty() && !value[value.len() - 1].is_ascii_digit() && host_alpha_fast(value)) || uri::host_valid_impl(value)
-}
-#[inline]
-pub(crate) fn te_list_line(value: &[u8]) -> Option<bool> {
-    if value.is_empty() {
-        return None;
-    }
-    let (mut last_chunked, mut cnt) = (false, 0usize);
-    for p in value.split(|&b| b == b',') {
-        let t = trim_ows(p);
-        if t.is_empty() || !tchar_name_valid(t) {
-            return None;
-        }
-        let is_c = eq_ascii_ci_fast(t, b"chunked");
-        cnt += usize::from(is_c);
-        last_chunked = is_c;
-    }
-    (cnt == 0 || (cnt == 1 && last_chunked)).then_some(last_chunked)
 }
 #[doc = "True when `value` is `chunked`, or (with `allow_list`) a tchar token list ending in a single `chunked`."]
 #[inline]
