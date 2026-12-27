@@ -153,17 +153,6 @@ impl<const BUF: usize> SpillBuf<BUF> {
     }
 }
 #[inline]
-pub(crate) fn run_flush_sink<W: Write, E: From<io::Error> + From<CE>, CE, T>(writer: &mut W, f: impl FnOnce(&mut StackFlushSink<'_, W, 256>) -> Result<T, CE>) -> Result<T, E> {
-    let mut sink = StackFlushSink::<_, 256>::new(writer);
-    let res = f(&mut sink);
-    if let Some(e) = sink.take_io_err() {
-        return Err(e.into());
-    }
-    let val = res?;
-    sink.finish()?;
-    Ok(val)
-}
-#[inline]
 pub(crate) fn run_vec_flush_sink<W: Write, E: From<io::Error> + From<CE>, CE, T>(writer: &mut W, buf: &mut std::vec::Vec<u8>, f: impl FnOnce(&mut VecFlushSink<'_, W>) -> Result<T, CE>) -> Result<T, E> {
     buf.clear();
     let mut sink = VecFlushSink::new(writer, buf);
@@ -256,44 +245,6 @@ impl<W: Write> ByteSink for VecFlushSink<'_, W> {
         Ok(())
     }
 }
-pub(crate) struct StackFlushSink<'a, W, const N: usize> {
-    inner: &'a mut W,
-    buf: [u8; N],
-    pos: usize,
-    flushed: usize,
-    io_err: Option<io::Error>,
-}
-impl<'a, W: Write, const N: usize> StackFlushSink<'a, W, N> {
-    #[inline(always)]
-    pub(crate) fn new(inner: &'a mut W) -> Self {
-        Self { inner, buf: [0u8; N], pos: 0, flushed: 0, io_err: None }
-    }
-    #[inline]
-    pub(crate) fn flush_buf(&mut self) -> Result<(), SinkOverflow> {
-        if self.pos > 0 {
-            if let Err(e) = self.inner.write_all(&self.buf[..self.pos]) {
-                self.io_err = Some(e);
-                return Err(SinkOverflow);
-            }
-            self.flushed += self.pos;
-            self.pos = 0;
-        }
-        Ok(())
-    }
-    #[inline(always)]
-    pub(crate) fn take_io_err(&mut self) -> Option<io::Error> {
-        self.io_err.take()
-    }
-    #[inline]
-    pub(crate) fn finish(mut self) -> io::Result<()> {
-        if let Some(e) = self.io_err.take() {
-            return Err(e);
-        } else if self.pos > 0 {
-            self.inner.write_all(&self.buf[..self.pos])?;
-        }
-        Ok(())
-    }
-}
 pub(crate) struct DirectWriteSink<'a, W> {
     inner: &'a mut W,
     written: usize,
@@ -327,57 +278,6 @@ impl<W: Write> ByteSink for DirectWriteSink<'_, W> {
             return Err(SinkOverflow);
         }
         self.written += bytes.len();
-        Ok(())
-    }
-}
-impl<W: Write, const N: usize> ByteSink for StackFlushSink<'_, W, N> {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.flushed + self.pos
-    }
-    #[inline(always)]
-    fn truncate(&mut self, len: usize) {
-        if len >= self.flushed {
-            self.pos = len - self.flushed;
-        }
-    }
-    #[inline(always)]
-    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
-        if len <= N - self.pos {
-            let s = self.pos;
-            self.pos += len;
-            Some(&mut self.buf[s..self.pos])
-        } else {
-            None
-        }
-    }
-    #[inline]
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        if self.pos == N {
-            self.flush_buf()?;
-        }
-        self.buf[self.pos] = byte;
-        self.pos += 1;
-        Ok(())
-    }
-    #[inline]
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        if bytes.len() <= N - self.pos {
-            self.buf[self.pos..self.pos + bytes.len()].copy_from_slice(bytes);
-            self.pos += bytes.len();
-            return Ok(());
-        }
-        self.flush_buf()?;
-        if bytes.len() <= N {
-            self.buf[..bytes.len()].copy_from_slice(bytes);
-            self.pos = bytes.len();
-            return Ok(());
-        }
-        if let Err(e) = self.inner.write_all(bytes) {
-            self.io_err = Some(e);
-            return Err(SinkOverflow);
-        }
-        self.flushed += bytes.len();
         Ok(())
     }
 }
@@ -669,6 +569,7 @@ where
         if rem == 0 {
             return Ok(());
         }
+        dst.reserve(rem.min(256 * 1024) as usize);
         let (base, res) = (dst.len(), (&mut self.inner).take(rem).read_to_end(dst));
         self.decoder.advance_direct(dst.len() - base);
         match res {
@@ -703,13 +604,17 @@ where
         self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))
     }
     fn read_chunked_into<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64, mut remaining: u64) -> Result<(), LimitedError<io::Error>> {
+        let direct_threshold = (BUF.max(64) as u64).min(4096);
         loop {
             while !self.buf.is_empty() {
-                let slice = self.buf.buffered();
+                let (base_ptr, slice) = self.buf.base_and_slice();
                 match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))? {
                     Step::Data { data, consumed } => {
                         let n = data.len();
                         if CHECK && (n as u64) > remaining {
+                            let off = data.as_ptr() as usize - base_ptr;
+                            (self.data_pos, self.data_end) = (off, off + n);
+                            self.buf.advance(consumed, false);
                             return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
                         }
                         dst.extend_from_slice(data);
@@ -732,8 +637,8 @@ where
             }
             if self.buf.is_empty() {
                 let direct = self.decoder.direct_read_remaining_u64();
-                if direct > 0 {
-                    let cap = if CHECK { direct.min(remaining) } else { direct };
+                let cap = if CHECK { direct.min(remaining) } else { direct };
+                if cap >= direct_threshold {
                     let base = dst.len();
                     let res = (&mut self.inner).take(cap).read_to_end(dst);
                     let got = dst.len() - base;
@@ -753,6 +658,7 @@ where
                             self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
                             return Ok(());
                         }
+                        self.buf = SpillBuf::with_prefill(&probe[..1]);
                         return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
                     }
                     continue;
@@ -788,6 +694,12 @@ where
             return Ok(());
         }
         if self.decoder.is_cl_kind() {
+            if let Some(exact) = self.size_hint().exact() {
+                if CHECK && exact > max_bytes {
+                    return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
+                }
+                dst.reserve(exact.min(256 * 1024) as usize);
+            }
             if !self.buf.is_empty() {
                 let n = {
                     let c = self.fill_buf().map_err(LimitedError::Inner)?;
@@ -809,10 +721,20 @@ where
             }
         } else if self.decoder.needs_eof() {
             while !self.buf.is_empty() {
-                let slice = self.buf.buffered();
+                let (base_ptr, slice) = self.buf.base_and_slice();
                 match self.decoder.step_non_chunked(slice).map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))? {
                     Step::Data { data, consumed } => {
-                        push_chunk!(data);
+                        let n = data.len();
+                        if CHECK && (n as u64) > remaining {
+                            let off = data.as_ptr() as usize - base_ptr;
+                            (self.data_pos, self.data_end) = (off, off + n);
+                            self.buf.advance(consumed, false);
+                            return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
+                        }
+                        dst.extend_from_slice(data);
+                        if CHECK {
+                            remaining -= n as u64;
+                        }
                         self.buf.advance(consumed, true);
                     }
                     Step::End { consumed, .. } => {

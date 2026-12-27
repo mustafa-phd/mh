@@ -1522,6 +1522,32 @@ fn mask16(c: &[u8; 16], f: impl Fn(u8) -> bool) -> u16 {
     }
     m
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BomCheck {
+    None,
+    Incomplete,
+    Strip,
+}
+
+#[inline(always)]
+pub(crate) fn check_utf8_bom(buf: &[u8]) -> BomCheck {
+    if buf.is_empty() {
+        BomCheck::Incomplete
+    } else if buf[0] != 0xEF {
+        BomCheck::None
+    } else if buf.len() < 3 {
+        if buf.len() == 2 && buf[1] != 0xBB {
+            BomCheck::None
+        } else {
+            BomCheck::Incomplete
+        }
+    } else if buf[1] == 0xBB && buf[2] == 0xBF {
+        BomCheck::Strip
+    } else {
+        BomCheck::None
+    }
+}
+
 #[inline(always)]
 pub(crate) fn find_byte_simd(s: &[u8], needle: u8) -> Option<usize> {
     let mut i = find_simd_swar(s, |b| b == needle, |w| word_has_mask(w, needle));
@@ -4033,15 +4059,39 @@ impl<P: BodyPolicy> BodyDecoder<P> {
                 DrainStep::Incomplete { consumed: take }
             });
         }
-        if self.core.state == PS::Size && self.core.total == 0 && self.core.read == 0 && limit >= 5 {
-            let mut decoded = 0u64;
-            match decode_chunked_with_policy(&buf[..limit], &self.config, |c| decoded += c.len() as u64) {
-                Ok(consumed) => {
-                    (self.core.remaining, self.core.total, self.core.read, self.core.trailer_cursor, self.core.trailer_count, self.core.budget_bytes, self.core.state) = (0, decoded, consumed as u64, 0, 0, 0, PS::Done);
-                    return Ok(DrainStep::Done { consumed });
+        if self.core.state == PS::Size {
+            let (mb, me, _) = self.config.limits();
+            let max_ext_total = self.config.total_budgets().0;
+            let mut rem_max = mb.saturating_sub(self.core.total);
+            let mut rem_ext = max_ext_total.saturating_sub(self.core.budget_bytes as usize);
+            while pos < limit {
+                let rem = &buf[pos..limit];
+                if rem.len() >= 5 && rem[0] == b'0' && starts_with_crlf(&rem[1..]) && starts_with_crlf(&rem[3..]) {
+                    let next_read = self.core.read.saturating_add(5);
+                    if overhead_exceeded(next_read, self.core.total) {
+                        return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
+                    }
+                    (self.core.remaining, self.core.read, self.core.trailer_cursor, self.core.trailer_count, self.core.budget_bytes, self.core.state) = (0, next_read, 0, 0, 0, PS::Done);
+                    return Ok(DrainStep::Done { consumed: pos + 5 });
                 }
-                Err(e) if P::encode_error(&e) == P::encode_error(&P::Error::from(BE::Incomplete)) => {}
-                Err(e) => return Err(self.core.latch_if_needed::<P>(e)),
+                let Some((sz, hdr, _, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext)) else { break };
+                let step = hdr + sz + 2;
+                if step > rem.len() || !starts_with_crlf(&rem[hdr + sz..]) || (sz as u64) > rem_max {
+                    break;
+                }
+                let next_read = self.core.read.saturating_add(step as u64);
+                let next_total = self.core.total.saturating_add(sz as u64);
+                if overhead_exceeded(next_read, next_total) {
+                    return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
+                }
+                pos += step;
+                self.core.read = next_read;
+                self.core.total = next_total;
+                rem_max -= sz as u64;
+                if ext_used != 0 {
+                    rem_ext -= ext_used;
+                    self.core.budget_bytes = self.core.budget_bytes.saturating_add(ext_used.min(u32::MAX as usize) as u32);
+                }
             }
         }
         loop {

@@ -132,19 +132,13 @@ impl SseDecoder {
         }
         let mut pos = 0usize;
         if matches!(self.state, SseState::Start) {
-            if buf.is_empty() {
-                return Ok(None);
-            } else if buf[0] == 0xEF {
-                if buf.len() < 3 {
-                    if buf.len() == 2 && buf[1] != 0xBB {
-                        self.state = SseState::Line;
-                        return Ok(Some(0));
-                    }
-                    return Ok(None);
-                } else if buf[1] == 0xBB && buf[2] == 0xBF {
+            match crate::check_utf8_bom(buf) {
+                crate::BomCheck::Incomplete => return Ok(None),
+                crate::BomCheck::Strip => {
                     self.charge_stream(3)?;
                     pos = 3;
                 }
+                crate::BomCheck::None => {}
             }
             self.state = SseState::Line;
         }
@@ -345,21 +339,12 @@ impl<'a> SseEvent<'a> {
         (self.comment = Some(comment), self).1
     }
 }
-#[inline(always)]
-fn fmt_u64_back(mut v: u64, dst: &mut [u8]) {
-    let mut p = dst.len();
-    while p > 0 {
-        p -= 1;
-        dst[p] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-}
 #[cold]
 #[inline(never)]
 fn write_retry_line_fallback<S: ByteSink + ?Sized>(millis: u64, n: usize, out: &mut S) -> Result<(), SE> {
     let mut tmp = [0u8; 28];
     tmp[..7].copy_from_slice(b"retry: ");
-    fmt_u64_back(millis, &mut tmp[7..7 + n]);
+    let _ = marbhttp_header_secure::_swar::write_u64_slice(millis, &mut tmp[7..7 + n]);
     tmp[7 + n] = b'\n';
     out.try_extend_from_slice(&tmp[..8 + n])?;
     Ok(())
@@ -571,7 +556,7 @@ impl SseEncoder {
                 if let Some(ms) = ev.retry {
                     dst[p..p + 7].copy_from_slice(b"retry: ");
                     p += 7;
-                    fmt_u64_back(ms, &mut dst[p..p + rn]);
+                    let _ = marbhttp_header_secure::_swar::write_u64_slice(ms, &mut dst[p..p + rn]);
                     p += rn;
                     dst[p] = b'\n';
                     p += 1;
@@ -644,7 +629,7 @@ impl SseEncoder {
             && let Some(dst) = out.try_claim_slice(8 + n)
         {
             dst[..7].copy_from_slice(b"retry: ");
-            fmt_u64_back(millis, &mut dst[7..7 + n]);
+            let _ = marbhttp_header_secure::_swar::write_u64_slice(millis, &mut dst[7..7 + n]);
             dst[7 + n] = b'\n';
             return Ok(self.record(8 + n));
         }
@@ -1038,13 +1023,14 @@ define_io_codec_error!(#[doc = "Error returned by [`SseWriter`]."] SseWriteError
 pub struct SseWriter<W, E = SseEncoder> {
     writer: W,
     encoder: E,
+    scratch: std::vec::Vec<u8>,
 }
 #[cfg(feature = "std")]
 impl<W, E> SseWriter<W, E> {
     #[doc = "Wraps `writer` and `encoder` into a streaming SSE writer."]
     #[inline(always)]
     pub const fn new(writer: W, encoder: E) -> Self {
-        Self { writer, encoder }
+        Self { writer, encoder, scratch: std::vec::Vec::new() }
     }
     #[doc = "Returns a shared reference to the underlying SSE encoder."]
     #[inline(always)]
@@ -1067,42 +1053,42 @@ impl<W: std::io::Write, E: SseStreamEncoder> SseWriter<W, E> {
     #[doc = "Writes a `data:` payload (splitting multi-line input) to the underlying writer."]
     #[inline]
     pub fn data(&mut self, data: &[u8]) -> Result<usize, SseWriteError> {
-        crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.data(data, s))
+        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.data(data, s))
     }
     #[doc = "Writes an `event: <type>\\n` line to the underlying writer."]
     #[inline]
     pub fn event(&mut self, event_type: &[u8]) -> Result<usize, SseWriteError> {
-        crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.event(event_type, s))
+        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.event(event_type, s))
     }
     #[doc = "Writes an `id: <id>\\n` line to the underlying writer."]
     #[inline]
     pub fn id(&mut self, id: &[u8]) -> Result<usize, SseWriteError> {
-        crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.id(id, s))
+        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.id(id, s))
     }
     #[doc = "Writes a `retry: <millis>\\n` line to the underlying writer."]
     #[inline]
     pub fn retry(&mut self, millis: u64) -> Result<usize, SseWriteError> {
-        crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.retry(millis, s))
+        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.retry(millis, s))
     }
     #[doc = "Writes a `: <text>\\n` comment line to the underlying writer."]
     #[inline]
     pub fn comment(&mut self, text: &[u8]) -> Result<usize, SseWriteError> {
-        crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.comment(text, s))
+        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.comment(text, s))
     }
     #[doc = "Writes a keep-alive ping comment (`:\\n`) to the underlying writer."]
     #[inline]
     pub fn keep_alive(&mut self) -> Result<usize, SseWriteError> {
-        crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.keep_alive(s))
+        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.keep_alive(s))
     }
     #[doc = "Writes the blank event-dispatch line (`\\n`) to the underlying writer."]
     #[inline]
     pub fn end_event(&mut self) -> Result<usize, SseWriteError> {
-        crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.end_event(s))
+        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.end_event(s))
     }
     #[doc = "Atomically encodes and writes a complete structured [`SseEvent`] to the underlying writer."]
     #[inline]
     pub fn encode_event(&mut self, ev: &SseEvent<'_>) -> Result<usize, SseWriteError> {
-        crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.encode_event(ev, s))
+        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.encode_event(ev, s))
     }
     #[doc = "Flushes the underlying writer."]
     #[inline]

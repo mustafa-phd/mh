@@ -118,3 +118,70 @@ fn std_monotonic_clock_timeout_body_passes_fast_body() {
     assert_eq!(body.next_frame().unwrap(), None);
     assert_eq!(body.guard().bytes_received(), 9);
 }
+
+#[test]
+fn timeout_body_clock_reads_disabled_single_per_frame_and_latched() {
+    use core::cell::Cell;
+    use core::time::Duration;
+    use marbhttp_body_secure::{BodyClock, BodyTimeoutError, BodyTimeoutGuard, TimeoutBody};
+
+    struct CountingClock {
+        now: Cell<Duration>,
+        reads: Cell<usize>,
+    }
+    impl BodyClock for &CountingClock {
+        fn now(&self) -> Duration {
+            self.reads.set(self.reads.get() + 1);
+            self.now.get()
+        }
+    }
+
+    struct SliceFrames<'a> {
+        frames: &'a [&'a [u8]],
+        idx: usize,
+    }
+    impl<'a> Body for SliceFrames<'a> {
+        type Data = &'a [u8];
+        type Trailers = ();
+        type Error = core::convert::Infallible;
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            if self.idx < self.frames.len() {
+                let f = self.frames[self.idx];
+                self.idx += 1;
+                Ok(Some(BodyFrame::Data(f)))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    // 1. Disabled config: 0 clock reads!
+    let clk = CountingClock { now: Cell::new(Duration::from_secs(1)), reads: Cell::new(0) };
+    let disabled = BodyTimeoutConfig::new().with_idle_timeout(None).with_total_deadline(None).with_min_bytes_per_sec(0);
+    let mut tb_disabled = TimeoutBody::new(SliceFrames { frames: &[b"abc", b"def"], idx: 0 }, disabled, &clk);
+    assert!(matches!(tb_disabled.next_frame().unwrap(), Some(BodyFrame::Data(b"abc"))));
+    assert!(matches!(tb_disabled.next_frame().unwrap(), Some(BodyFrame::Data(b"def"))));
+    assert_eq!(tb_disabled.next_frame().unwrap(), None);
+    assert_eq!(clk.reads.get(), 0);
+    assert_eq!(tb_disabled.guard().bytes_received(), 6);
+
+    // 2. Active config: 1 clock read per frame (not 2) + 0 reads after latch!
+    let clk2 = CountingClock { now: Cell::new(Duration::from_secs(0)), reads: Cell::new(0) };
+    let active = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(20))).with_min_bytes_per_sec(0);
+    let mut tb = TimeoutBody::new(SliceFrames { frames: &[b"abc", b"def"], idx: 0 }, active, &clk2);
+    assert!(matches!(tb.next_frame().unwrap(), Some(BodyFrame::Data(b"abc"))));
+    assert_eq!(clk2.reads.get(), 1);
+    clk2.now.set(Duration::from_secs(10));
+    assert!(matches!(tb.next_frame(), Err(marbhttp_body_secure::TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout))));
+    let reads_at_latch = clk2.reads.get();
+    assert_eq!(reads_at_latch, 2);
+    // Subsequent call after latch must not read the clock again
+    assert!(matches!(tb.next_frame(), Err(marbhttp_body_secure::TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout))));
+    assert_eq!(clk2.reads.get(), reads_at_latch);
+
+    // 3. Direct guard disabled check
+    let mut g = BodyTimeoutGuard::new(disabled);
+    assert!(g.check(Duration::from_secs(100)).is_ok());
+    assert!(g.record_progress(10, Duration::from_secs(200)).is_ok());
+    assert_eq!(g.bytes_received(), 10);
+}

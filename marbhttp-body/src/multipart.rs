@@ -15,7 +15,7 @@
 use marbhttp_header_secure::_swar::{hash_bytes_wy, next_intmap_seed, splitmix64};
 pub use marbhttp_header_secure::ContentRange;
 use marbhttp_header_secure::{
-    _swar::{is_ctl_byte, scan_quoted_checked, skip_ows, u64_dec_len, walk_quoted_pairs, word_has_mask, HEX_LOWER, HEX_UPPER},
+    _swar::{is_ctl_byte, scan_quoted_checked, skip_ows, u64_dec_len, walk_quoted_pairs, word_has_mask, write_u64_slice, HEX_LOWER, HEX_UPPER},
     bail_if,
     binary_http::write_atomic,
     content_disposition::_parse_disposition_raw_strict,
@@ -446,13 +446,7 @@ impl MultipartRuleMatcher for MultipartConstraints {
     }
     #[inline]
     fn match_escaped_long(&self, raw_name: &[u8], min_len: usize) -> Option<Option<u64>> {
-        let mut unescaped = alloc::vec::Vec::with_capacity(raw_name.len());
-        walk_quoted_pairs(raw_name, is_strict_ctl, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
-            bail_if!(is_strict_ctl(c), ME::InvalidContentDisposition);
-            unescaped.push(c);
-            Ok(())
-        })
-        .ok()?;
+        let unescaped = unescape_param_vec(raw_name).ok()?;
         (unescaped.len() > min_len).then(|| self.max_body_for(&unescaped)).flatten()
     }
     #[inline]
@@ -576,10 +570,26 @@ impl CdCache {
     }
 }
 #[inline]
-fn unescaped_name_eq(raw: &[u8], target: &[u8]) -> Result<bool, ME> {
-    let (mut idx, mut matched) = (0usize, true);
+fn walk_param_strict(raw: &[u8], mut f: impl FnMut(u8) -> Result<(), ME>) -> Result<(), ME> {
     walk_quoted_pairs(raw, is_strict_ctl, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
         bail_if!(is_strict_ctl(c), ME::InvalidContentDisposition);
+        f(c)
+    })
+}
+#[cfg(feature = "alloc")]
+#[inline]
+fn unescape_param_vec(raw: &[u8]) -> Result<alloc::vec::Vec<u8>, ME> {
+    let mut out = alloc::vec::Vec::with_capacity(raw.len());
+    walk_param_strict(raw, |c| {
+        out.push(c);
+        Ok(())
+    })?;
+    Ok(out)
+}
+#[inline]
+fn unescaped_name_eq(raw: &[u8], target: &[u8]) -> Result<bool, ME> {
+    let (mut idx, mut matched) = (0usize, true);
+    walk_param_strict(raw, |c| {
         if matched {
             if idx < target.len() && target[idx] == c {
                 idx += 1;
@@ -606,17 +616,34 @@ const NEEDLE_FLG_ALLOWLIST: u8 = 0x80;
 const RULE_INDEX_THRESHOLD: usize = 8;
 
 #[cfg(feature = "alloc")]
+fn rules_fingerprint(rules: &[FieldRule<'_>], seed: u64) -> u64 {
+    let mut h = splitmix64(seed ^ (rules.len() as u64));
+    for r in rules {
+        let name_h = hash_bytes_wy::<false>(r.name, seed);
+        let mb = match r.max_body {
+            Some(v) => v ^ 0x9E37_79B9_7F4A_7C15,
+            None => 0x517C_C1B7_2722_0A95,
+        };
+        h = splitmix64(h ^ name_h ^ ((r.name.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ mb);
+    }
+    h
+}
+
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 struct RuleIndex {
     rules_ptr: usize,
     rules_len: usize,
     seed: u64,
+    fingerprint: u64,
+    is_static_stored: bool,
     slots: alloc::vec::Vec<u32>,
 }
 #[cfg(feature = "alloc")]
 impl RuleIndex {
-    fn build(rules: &[FieldRule<'_>]) -> Self {
+    fn build(rules: &[FieldRule<'_>], is_static_stored: bool) -> Self {
         let seed = next_intmap_seed() | 1;
+        let fingerprint = if is_static_stored { 0 } else { rules_fingerprint(rules, seed) };
         let cap = (rules.len().saturating_mul(4).saturating_add(2) / 3).next_power_of_two().max(16);
         let mask = cap - 1;
         let mut slots = alloc::vec![CONSTRAINT_EMPTY_SLOT; cap];
@@ -639,11 +666,15 @@ impl RuleIndex {
                 pos = (pos + 1) & mask;
             }
         }
-        Self { rules_ptr: rules.as_ptr() as usize, rules_len: rules.len(), seed, slots }
+        Self { rules_ptr: rules.as_ptr() as usize, rules_len: rules.len(), seed, fingerprint, is_static_stored, slots }
     }
     #[inline(always)]
+    fn matches_static_stored(&self, rules: &[FieldRule<'_>]) -> bool {
+        self.is_static_stored && self.rules_ptr == (rules.as_ptr() as usize) && self.rules_len == rules.len()
+    }
+    #[inline]
     fn matches_slice(&self, rules: &[FieldRule<'_>]) -> bool {
-        self.rules_ptr == (rules.as_ptr() as usize) && self.rules_len == rules.len()
+        !self.is_static_stored && self.rules_len == rules.len() && self.fingerprint == rules_fingerprint(rules, self.seed)
     }
     #[inline]
     fn lookup(&self, rules: &[FieldRule<'_>], name: &[u8]) -> Option<Option<u64>> {
@@ -680,13 +711,7 @@ impl MultipartRuleMatcher for IndexedFieldRules<'_, '_> {
     }
     #[inline]
     fn match_escaped_long(&self, raw_name: &[u8], min_len: usize) -> Option<Option<u64>> {
-        let mut unescaped = alloc::vec::Vec::with_capacity(raw_name.len());
-        walk_quoted_pairs(raw_name, is_strict_ctl, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
-            bail_if!(is_strict_ctl(c), ME::InvalidContentDisposition);
-            unescaped.push(c);
-            Ok(())
-        })
-        .ok()?;
+        let unescaped = unescape_param_vec(raw_name).ok()?;
         (unescaped.len() > min_len).then(|| self.index.lookup(self.rules.rules, &unescaped)).flatten()
     }
 }
@@ -809,6 +834,10 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             self.total_body_bytes,
             self.last_cd,
         ) = (DecState::Preamble, 0, self.flags & (MP_FLG_KMP_READY | MP_FLG_HAS_RULES), 0, 0, 0, 0, HDR_COLON_NONE, base.max_part_body, 0, 0, CdCache::EMPTY);
+        #[cfg(feature = "alloc")]
+        if self.rule_index.as_ref().is_some_and(|idx| !idx.is_static_stored) {
+            self.rule_index = None;
+        }
     }
     #[doc = "Returns the validated boundary bytes."]
     #[inline(always)]
@@ -871,17 +900,21 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
     #[doc = "Advances decoding on `buf`, returning the next [`MultipartStep`] and bytes consumed."]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MS<'a>, ME> {
         match self.stored_field_rules() {
-            Some(rules) => self.step_with_rules(buf, &rules),
+            Some(rules) => self.step_with_rules_inner(buf, &rules, true),
             None => self.step_inner::<MultipartFieldRules<'_>>(buf, None).map_err(|e| self.latch(e)),
         }
     }
     #[doc = "Advances decoding on `buf` while enforcing runtime-scoped `rules` (per-field size limits and optional field allowlist)."]
     pub fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MS<'a>, ME> {
+        self.step_with_rules_inner(buf, rules, false)
+    }
+    #[inline]
+    fn step_with_rules_inner<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>, is_static_stored: bool) -> Result<MS<'a>, ME> {
         #[cfg(feature = "alloc")]
         if rules.rules.len() > RULE_INDEX_THRESHOLD {
             let idx_box = match self.rule_index.take() {
-                Some(idx) if idx.matches_slice(rules.rules) => idx,
-                _ => alloc::boxed::Box::new(RuleIndex::build(rules.rules)),
+                Some(idx) if (is_static_stored && idx.matches_static_stored(rules.rules)) || (!is_static_stored && idx.matches_slice(rules.rules)) => idx,
+                _ => alloc::boxed::Box::new(RuleIndex::build(rules.rules, is_static_stored)),
             };
             let res = {
                 let matcher = IndexedFieldRules { rules, index: &idx_box };
@@ -890,6 +923,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             self.rule_index = Some(idx_box);
             return res.map_err(|e| self.latch(e));
         }
+        let _ = is_static_stored;
         self.step_inner(buf, Some(rules)).map_err(|e| self.latch(e))
     }
     #[cfg(feature = "alloc")]
@@ -1091,8 +1125,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             Some(bs) => {
                 let (mut stack, mut len, mut overflowed) = ([0u8; 256], bs.min(256), bs > 256);
                 stack[..len].copy_from_slice(&raw_name[..len]);
-                walk_quoted_pairs(&raw_name[bs..], is_strict_ctl, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
-                    bail_if!(is_strict_ctl(c), ME::InvalidContentDisposition);
+                walk_param_strict(&raw_name[bs..], |c| {
                     if !overflowed && len < stack.len() {
                         stack[len] = c;
                         len += 1;
@@ -1522,15 +1555,6 @@ fn scan_clean_quoted(s: &[u8]) -> usize {
     i
 }
 #[inline(always)]
-fn fmt_u64_back(mut n: u64, dst: &mut [u8]) {
-    let mut p = dst.len();
-    while p > 0 {
-        p -= 1;
-        dst[p] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-}
-#[inline(always)]
 fn is_safe_quoted_param(s: &[u8]) -> bool {
     scan_clean_quoted(s) == s.len()
 }
@@ -1625,6 +1649,13 @@ impl<'a, S: ByteSink + ?Sized> BatchSink<'a, S> {
     }
     #[inline]
     fn push(&mut self, s: &[u8]) -> Result<(), ME> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        if self.buf.is_empty() {
+            self.out.try_extend_from_slice(s)?;
+            return Ok(());
+        }
         if s.len() <= self.buf.len() - self.pos {
             self.buf[self.pos..self.pos + s.len()].copy_from_slice(s);
             self.pos += s.len();
@@ -1653,28 +1684,28 @@ fn write_segments<S: ByteSink + ?Sized>(out: &mut S, segs: &[&[u8]]) -> Result<u
     for s in segs {
         total = total.saturating_add(s.len());
     }
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
-        let mut p = 0;
-        for s in segs {
-            if !s.is_empty() {
-                dst[p..p + s.len()].copy_from_slice(s);
-                p += s.len();
+    if !out.claim_is_zero_fill() {
+        if let Some(dst) = out.try_claim_slice(total) {
+            let mut p = 0;
+            for s in segs {
+                if !s.is_empty() {
+                    dst[p..p + s.len()].copy_from_slice(s);
+                    p += s.len();
+                }
             }
+            return Ok(total);
         }
-        return Ok(total);
-    }
-    if total <= 256 {
-        let (mut tmp, mut p) = ([0u8; 256], 0);
-        for s in segs {
-            if !s.is_empty() {
-                tmp[p..p + s.len()].copy_from_slice(s);
-                p += s.len();
+        if total <= 256 {
+            let (mut tmp, mut p) = ([0u8; 256], 0);
+            for s in segs {
+                if !s.is_empty() {
+                    tmp[p..p + s.len()].copy_from_slice(s);
+                    p += s.len();
+                }
             }
+            out.try_extend_from_slice(&tmp[..total])?;
+            return Ok(total);
         }
-        out.try_extend_from_slice(&tmp[..total])?;
-        return Ok(total);
     }
     write_atomic(out, |out| -> Result<(), ME> {
         out.reserve(total);
@@ -1813,13 +1844,21 @@ impl MultipartEncoder {
     #[inline]
     fn emit_part<S: ByteSink + ?Sized>(&mut self, out: &mut S, f: impl FnOnce(&mut BatchSink<'_, S>) -> Result<(), ME>) -> Result<usize, ME> {
         bail_if!(self.is_finished(), ME::AlreadyFinished);
-        let (pre, bnd, mut scratch) = (self.delim_prefix(), &self.boundary[..self.boundary_len as usize], [0u8; 256]);
+        let (pre, bnd) = (self.delim_prefix(), &self.boundary[..self.boundary_len as usize]);
         let n = write_atomic(out, |out| -> Result<(), ME> {
-            let mut b = BatchSink::new(out, &mut scratch);
-            b.put(&[pre, bnd, b"\r\n"])?;
-            f(&mut b)?;
-            b.push(b"\r\n")?;
-            b.flush()
+            if out.claim_is_zero_fill() {
+                let mut b = BatchSink::new(out, &mut []);
+                b.put(&[pre, bnd, b"\r\n"])?;
+                f(&mut b)?;
+                b.push(b"\r\n")
+            } else {
+                let mut scratch = [0u8; 256];
+                let mut b = BatchSink::new(out, &mut scratch);
+                b.put(&[pre, bnd, b"\r\n"])?;
+                f(&mut b)?;
+                b.push(b"\r\n")?;
+                b.flush()
+            }
         })?;
         self.commit_part(n)
     }
@@ -1857,6 +1896,21 @@ impl MultipartEncoder {
             })
         })
     }
+    #[inline]
+    fn emit_form_part_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
+        bail_if!(self.is_finished(), ME::AlreadyFinished);
+        bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
+        let (fn_pre, fn_val, fn_suf) = match filename {
+            Some(f) => (b"; filename=\"".as_slice(), f, b"\"".as_slice()),
+            None => (b"".as_slice(), b"".as_slice(), b"".as_slice()),
+        };
+        let (ct_pre, ct_val) = match content_type {
+            Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
+            None => (b"".as_slice(), b"".as_slice()),
+        };
+        let n = write_segments(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"", fn_pre, fn_val, fn_suf, ct_pre, ct_val, b"\r\n\r\n"])?;
+        self.commit_part(n)
+    }
     #[doc(hidden)]
     #[inline]
     pub fn start_form_part_checked<'a, S: ByteSink + ?Sized>(
@@ -1874,18 +1928,8 @@ impl MultipartEncoder {
                 }
             });
         }
-        bail_if!(self.is_finished(), ME::AlreadyFinished);
-        bail_if!(!is_safe_quoted_param(name) || filename.is_some_and(|f| !is_safe_quoted_param(f)) || content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
-        let (fn_pre, fn_val, fn_suf) = match filename {
-            Some(f) => (b"; filename=\"".as_slice(), f, b"\"".as_slice()),
-            None => (b"".as_slice(), b"".as_slice(), b"".as_slice()),
-        };
-        let (ct_pre, ct_val) = match content_type {
-            Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
-            None => (b"".as_slice(), b"".as_slice()),
-        };
-        let n = write_segments(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"", fn_pre, fn_val, fn_suf, ct_pre, ct_val, b"\r\n\r\n"])?;
-        self.commit_part(n)
+        bail_if!(!is_safe_quoted_param(name) || filename.is_some_and(|f| !is_safe_quoted_param(f)), ME::InvalidField);
+        self.emit_form_part_fast(name, filename, content_type, out)
     }
     #[inline]
     fn write_utf8_filename_params<S: ByteSink + ?Sized>(fb: &[u8], pref: usize, b: &mut BatchSink<'_, S>) -> Result<(), ME> {
@@ -1988,17 +2032,14 @@ impl MultipartEncoder {
         bail_if!(self.is_finished(), ME::AlreadyFinished);
         bail_if!(start > end || end >= total, ME::InvalidRange);
         bail_if!(content_type.is_empty() || !value_control_free(content_type), ME::InvalidField);
-        let ((sl, el, tl), mut tail, mut p) = ((u64_dec_len(start) as usize, u64_dec_len(end) as usize, u64_dec_len(total) as usize), [0u8; 66], 0usize);
-        fmt_u64_back(start, &mut tail[p..p + sl]);
-        p += sl;
+        let (mut tail, mut p) = ([0u8; 66], 0usize);
+        p += write_u64_slice(start, &mut tail[p..]).unwrap_or(0);
         tail[p] = b'-';
         p += 1;
-        fmt_u64_back(end, &mut tail[p..p + el]);
-        p += el;
+        p += write_u64_slice(end, &mut tail[p..]).unwrap_or(0);
         tail[p] = b'/';
         p += 1;
-        fmt_u64_back(total, &mut tail[p..p + tl]);
-        p += tl;
+        p += write_u64_slice(total, &mut tail[p..]).unwrap_or(0);
         copy_at(&mut tail, &mut p, b"\r\n\r\n");
         let n = write_segments(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Type: ", content_type, b"\r\nContent-Range: bytes ", &tail[..p]])?;
         self.commit_part(n)
@@ -2040,8 +2081,8 @@ impl MultipartEncoder {
     ) -> Result<usize, ME> {
         let mut extra = extra_headers.into_iter();
         let first_extra = extra.next();
-        if first_extra.is_none() && scan_clean_quoted(name) == name.len() && filename.is_none_or(|f| scan_clean_quoted(f) == f.len()) {
-            return self.start_form_part_checked(name, filename, content_type, core::iter::empty(), out, check);
+        if first_extra.is_none() && is_safe_quoted_param(name) && filename.is_none_or(is_safe_quoted_param) {
+            return self.emit_form_part_fast(name, filename, content_type, out);
         }
         self.emit_form_part(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
             push_escaped_quoted(name, b)?;
@@ -2203,15 +2244,7 @@ type OwnedCdFields = (Option<alloc::vec::Vec<u8>>, Option<alloc::vec::Vec<u8>>);
 fn unescape_owned(raw: Option<&[u8]>, known_no_esc: bool) -> Result<Option<alloc::vec::Vec<u8>>, ME> {
     match raw {
         Some(r) if known_no_esc || find_byte_simd(r, b'\\').is_none() => Ok(Some(r.to_vec())),
-        Some(r) => {
-            let mut buf = alloc::vec::Vec::with_capacity(r.len());
-            walk_quoted_pairs(r, is_strict_ctl, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
-                bail_if!(is_strict_ctl(c), ME::InvalidContentDisposition);
-                buf.push(c);
-                Ok(())
-            })?;
-            Ok(Some(buf))
-        }
+        Some(r) => Ok(Some(unescape_param_vec(r)?)),
         None => Ok(None),
     }
 }
@@ -3078,14 +3111,9 @@ mod body_builder {
         }
     }
 
-    enum PartPayload<E> {
+    enum QueueItem<E> {
         Bytes(Vec<u8>),
         Stream(Box<dyn ErasedPartBody<E>>),
-    }
-
-    struct QueuedPart<E> {
-        header: Vec<u8>,
-        payload: PartPayload<E>,
     }
 
     fn format_content_type(encoder: &MultipartEncoder, kind: MultipartKind) -> String {
@@ -3122,14 +3150,14 @@ mod body_builder {
     pub struct MultipartBodyBuilder<E = core::convert::Infallible> {
         encoder: MultipartEncoder,
         kind: MultipartKind,
-        parts: VecDeque<QueuedPart<E>>,
+        items: VecDeque<QueueItem<E>>,
         lower: u64,
         upper: Option<u64>,
     }
 
     impl<E> fmt::Debug for MultipartBodyBuilder<E> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("MultipartBodyBuilder").field("boundary", &self.encoder.boundary()).field("kind", &self.kind).field("parts", &self.parts.len()).field("lower", &self.lower).field("upper", &self.upper).finish()
+            f.debug_struct("MultipartBodyBuilder").field("boundary", &self.encoder.boundary()).field("kind", &self.kind).field("items", &self.items.len()).field("lower", &self.lower).field("upper", &self.upper).finish()
         }
     }
 
@@ -3137,39 +3165,39 @@ mod body_builder {
         /// Creates a new `multipart/form-data` body builder after validating `boundary` per RFC 2046.
         #[inline]
         pub fn new(boundary: &[u8]) -> Result<Self, ME> {
-            Ok(Self { encoder: MultipartEncoder::new(boundary)?, kind: MultipartKind::FormData, parts: VecDeque::new(), lower: 0, upper: Some(0) })
+            Ok(Self { encoder: MultipartEncoder::new(boundary)?, kind: MultipartKind::FormData, items: VecDeque::new(), lower: 0, upper: Some(0) })
         }
 
         /// Creates a new `multipart/form-data` body builder with a 60-character lowercase hex boundary derived from 30 caller-supplied CSPRNG bytes.
         #[inline]
         pub const fn from_random_bytes(bytes: [u8; 30]) -> Self {
-            Self { encoder: MultipartEncoder::from_random_bytes(bytes), kind: MultipartKind::FormData, parts: VecDeque::new(), lower: 0, upper: Some(0) }
+            Self { encoder: MultipartEncoder::from_random_bytes(bytes), kind: MultipartKind::FormData, items: VecDeque::new(), lower: 0, upper: Some(0) }
         }
 
         /// Creates a new `multipart/form-data` body builder with a random 60-character lowercase hex boundary.
         #[cfg(feature = "std")]
         #[inline]
         pub fn with_random_boundary() -> Self {
-            Self { encoder: MultipartEncoder::with_random_boundary(), kind: MultipartKind::FormData, parts: VecDeque::new(), lower: 0, upper: Some(0) }
+            Self { encoder: MultipartEncoder::with_random_boundary(), kind: MultipartKind::FormData, items: VecDeque::new(), lower: 0, upper: Some(0) }
         }
 
         /// Creates a new `multipart/byteranges` body builder after validating `boundary` per RFC 2046.
         #[inline]
         pub fn byteranges(boundary: &[u8]) -> Result<Self, ME> {
-            Ok(Self { encoder: MultipartEncoder::new(boundary)?, kind: MultipartKind::ByteRanges, parts: VecDeque::new(), lower: 0, upper: Some(0) })
+            Ok(Self { encoder: MultipartEncoder::new(boundary)?, kind: MultipartKind::ByteRanges, items: VecDeque::new(), lower: 0, upper: Some(0) })
         }
 
         /// Creates a new `multipart/byteranges` body builder with a 60-character lowercase hex boundary derived from 30 caller-supplied CSPRNG bytes.
         #[inline]
         pub const fn byteranges_from_random_bytes(bytes: [u8; 30]) -> Self {
-            Self { encoder: MultipartEncoder::from_random_bytes(bytes), kind: MultipartKind::ByteRanges, parts: VecDeque::new(), lower: 0, upper: Some(0) }
+            Self { encoder: MultipartEncoder::from_random_bytes(bytes), kind: MultipartKind::ByteRanges, items: VecDeque::new(), lower: 0, upper: Some(0) }
         }
 
         /// Creates a new `multipart/byteranges` body builder with a random 60-character lowercase hex boundary.
         #[cfg(feature = "std")]
         #[inline]
         pub fn byteranges_with_random_boundary() -> Self {
-            Self { encoder: MultipartEncoder::with_random_boundary(), kind: MultipartKind::ByteRanges, parts: VecDeque::new(), lower: 0, upper: Some(0) }
+            Self { encoder: MultipartEncoder::with_random_boundary(), kind: MultipartKind::ByteRanges, items: VecDeque::new(), lower: 0, upper: Some(0) }
         }
 
         /// Returns the validated boundary bytes.
@@ -3184,33 +3212,75 @@ mod body_builder {
             format_content_type(&self.encoder, self.kind)
         }
 
+        #[inline]
+        fn tail_buf_mut(&mut self) -> &mut Vec<u8> {
+            if !matches!(self.items.back(), Some(QueueItem::Bytes(_))) {
+                self.items.push_back(QueueItem::Bytes(Vec::new()));
+            }
+            match self.items.back_mut() {
+                Some(QueueItem::Bytes(buf)) => buf,
+                _ => unreachable!(),
+            }
+        }
+
+        #[inline]
+        fn push_in_memory(&mut self, data: Vec<u8>, write_hdr: impl FnOnce(&mut MultipartEncoder, &mut Vec<u8>) -> Result<usize, ME>) -> Result<(), ME> {
+            let hdr_len = {
+                if !matches!(self.items.back(), Some(QueueItem::Bytes(_))) {
+                    self.items.push_back(QueueItem::Bytes(Vec::new()));
+                }
+                let Some(QueueItem::Bytes(buf)) = self.items.back_mut() else { unreachable!() };
+                let n = write_hdr(&mut self.encoder, buf)?;
+                buf.extend_from_slice(&data);
+                n
+            };
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((hdr_len + data.len()) as u64));
+            Ok(())
+        }
+
+        #[inline]
+        fn push_stream<B>(&mut self, body: B, write_hdr: impl FnOnce(&mut MultipartEncoder, &mut Vec<u8>) -> Result<usize, ME>) -> Result<(), ME>
+        where
+            B: Body<Error = E> + 'static,
+            B::Data: Into<Vec<u8>>,
+        {
+            let hdr_len = {
+                if !matches!(self.items.back(), Some(QueueItem::Bytes(_))) {
+                    self.items.push_back(QueueItem::Bytes(Vec::new()));
+                }
+                let Some(QueueItem::Bytes(buf)) = self.items.back_mut() else { unreachable!() };
+                write_hdr(&mut self.encoder, buf)?
+            };
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(hdr_len as u64));
+            add_hint(&mut self.lower, &mut self.upper, body.size_hint());
+            self.items.push_back(QueueItem::Stream(Box::new(PartBodyAdapter(body))));
+            Ok(())
+        }
+
         /// Adds an in-memory `multipart/form-data` field part (`name` and `value`).
         pub fn field(mut self, name: &[u8], value: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            let mut header = Vec::new();
-            self.encoder.start_form_part(name, None, None, [], &mut header)?;
-            let data = value.into();
-            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((header.len() + data.len()) as u64));
-            self.parts.push_back(QueuedPart { header, payload: PartPayload::Bytes(data) });
+            if self.kind != MultipartKind::FormData {
+                return Err(ME::InvalidField);
+            }
+            self.push_in_memory(value.into(), |enc, buf| enc.start_form_part(name, None, None, [], buf))?;
             Ok(self)
         }
 
         /// Adds an in-memory `multipart/form-data` file part with ASCII `filename` and optional `content_type`.
         pub fn file(mut self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            let mut header = Vec::new();
-            self.encoder.start_form_part(name, Some(filename), content_type, [], &mut header)?;
-            let data = data.into();
-            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((header.len() + data.len()) as u64));
-            self.parts.push_back(QueuedPart { header, payload: PartPayload::Bytes(data) });
+            if self.kind != MultipartKind::FormData {
+                return Err(ME::InvalidField);
+            }
+            self.push_in_memory(data.into(), |enc, buf| enc.start_form_part(name, Some(filename), content_type, [], buf))?;
             Ok(self)
         }
 
         /// Adds an in-memory `multipart/form-data` file part with RFC 8187 UTF-8 `filename*` and optional `content_type`.
         pub fn file_utf8(mut self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            let mut header = Vec::new();
-            self.encoder.start_form_part_utf8(name, Some(filename_utf8), content_type, [], &mut header)?;
-            let data = data.into();
-            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((header.len() + data.len()) as u64));
-            self.parts.push_back(QueuedPart { header, payload: PartPayload::Bytes(data) });
+            if self.kind != MultipartKind::FormData {
+                return Err(ME::InvalidField);
+            }
+            self.push_in_memory(data.into(), |enc, buf| enc.start_form_part_utf8(name, Some(filename_utf8), content_type, [], buf))?;
             Ok(self)
         }
 
@@ -3220,11 +3290,10 @@ mod body_builder {
             B: Body<Error = E> + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            let mut header = Vec::new();
-            self.encoder.start_form_part(name, filename, content_type, [], &mut header)?;
-            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(header.len() as u64));
-            add_hint(&mut self.lower, &mut self.upper, body.size_hint());
-            self.parts.push_back(QueuedPart { header, payload: PartPayload::Stream(Box::new(PartBodyAdapter(body))) });
+            if self.kind != MultipartKind::FormData {
+                return Err(ME::InvalidField);
+            }
+            self.push_stream(body, |enc, buf| enc.start_form_part(name, filename, content_type, [], buf))?;
             Ok(self)
         }
 
@@ -3234,21 +3303,23 @@ mod body_builder {
             B: Body<Error = E> + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            let mut header = Vec::new();
-            self.encoder.start_form_part_utf8(name, filename_utf8, content_type, [], &mut header)?;
-            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(header.len() as u64));
-            add_hint(&mut self.lower, &mut self.upper, body.size_hint());
-            self.parts.push_back(QueuedPart { header, payload: PartPayload::Stream(Box::new(PartBodyAdapter(body))) });
+            if self.kind != MultipartKind::FormData {
+                return Err(ME::InvalidField);
+            }
+            self.push_stream(body, |enc, buf| enc.start_form_part_utf8(name, filename_utf8, content_type, [], buf))?;
             Ok(self)
         }
 
         /// Adds an in-memory `multipart/byteranges` part with `Content-Type` and `Content-Range: bytes start-end/total`.
         pub fn byterange_bytes(mut self, content_type: &[u8], start: u64, end: u64, total: u64, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            let mut header = Vec::new();
-            self.encoder.start_byterange_part(content_type, start, end, total, &mut header)?;
+            if self.kind != MultipartKind::ByteRanges || start > end || end >= total {
+                return Err(ME::InvalidRange);
+            }
             let data = data.into();
-            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((header.len() + data.len()) as u64));
-            self.parts.push_back(QueuedPart { header, payload: PartPayload::Bytes(data) });
+            if (data.len() as u64) != (end - start + 1) {
+                return Err(ME::InvalidRange);
+            }
+            self.push_in_memory(data, |enc, buf| enc.start_byterange_part(content_type, start, end, total, buf))?;
             Ok(self)
         }
 
@@ -3258,20 +3329,29 @@ mod body_builder {
             B: Body<Error = E> + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            let mut header = Vec::new();
-            self.encoder.start_byterange_part(content_type, start, end, total, &mut header)?;
-            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(header.len() as u64));
-            add_hint(&mut self.lower, &mut self.upper, body.size_hint());
-            self.parts.push_back(QueuedPart { header, payload: PartPayload::Stream(Box::new(PartBodyAdapter(body))) });
+            if self.kind != MultipartKind::ByteRanges || start > end || end >= total {
+                return Err(ME::InvalidRange);
+            }
+            let expected = end - start + 1;
+            let hint = body.size_hint();
+            if hint.lower() > expected || hint.upper().is_some_and(|u| u < expected) {
+                return Err(ME::InvalidRange);
+            }
+            self.push_stream(body, |enc, buf| enc.start_byterange_part(content_type, start, end, total, buf))?;
             Ok(self)
         }
 
         /// Finalizes the builder into a pull-based streaming [`MultipartBody`] implementing [`Body`].
         pub fn build(mut self) -> Result<MultipartBody<E>, ME> {
-            let mut closing = Vec::new();
-            self.encoder.finish(&mut closing)?;
-            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(closing.len() as u64));
-            Ok(MultipartBody { encoder: self.encoder, kind: self.kind, parts: self.parts, active_payload: None, closing: Some(closing), remaining_lower: self.lower, remaining_upper: self.upper, done: false })
+            let close_len = {
+                let mut enc = self.encoder;
+                let buf = self.tail_buf_mut();
+                let n = enc.finish(buf)?;
+                self.encoder = enc;
+                n
+            };
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(close_len as u64));
+            Ok(MultipartBody { encoder: self.encoder, kind: self.kind, items: self.items, remaining_lower: self.lower, remaining_upper: self.upper, done: false })
         }
     }
 
@@ -3279,9 +3359,7 @@ mod body_builder {
     pub struct MultipartBody<E = core::convert::Infallible> {
         encoder: MultipartEncoder,
         kind: MultipartKind,
-        parts: VecDeque<QueuedPart<E>>,
-        active_payload: Option<PartPayload<E>>,
-        closing: Option<Vec<u8>>,
+        items: VecDeque<QueueItem<E>>,
         remaining_lower: u64,
         remaining_upper: Option<u64>,
         done: bool,
@@ -3289,7 +3367,7 @@ mod body_builder {
 
     impl<E> fmt::Debug for MultipartBody<E> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("MultipartBody").field("boundary", &self.encoder.boundary()).field("kind", &self.kind).field("queued_parts", &self.parts.len()).field("done", &self.done).finish()
+            f.debug_struct("MultipartBody").field("boundary", &self.encoder.boundary()).field("kind", &self.kind).field("queued_items", &self.items.len()).field("done", &self.done).finish()
         }
     }
 
@@ -3326,42 +3404,35 @@ mod body_builder {
                 return Ok(None);
             }
             loop {
-                if let Some(mut active) = self.active_payload.take() {
-                    match &mut active {
-                        PartPayload::Bytes(data) => {
-                            let v = core::mem::take(data);
-                            if !v.is_empty() {
-                                self.consume_hint(v.len());
-                                return Ok(Some(BodyFrame::Data(v)));
-                            }
-                            continue;
-                        }
-                        PartPayload::Stream(stream) => match stream.next_data() {
-                            Ok(Some(chunk)) => {
-                                self.consume_hint(chunk.len());
-                                self.active_payload = Some(active);
-                                return Ok(Some(BodyFrame::Data(chunk)));
-                            }
-                            Ok(None) => continue,
-                            Err(e) => {
+                match self.items.front_mut() {
+                    Some(QueueItem::Bytes(_)) => {
+                        let Some(QueueItem::Bytes(v)) = self.items.pop_front() else { unreachable!() };
+                        if !v.is_empty() {
+                            self.consume_hint(v.len());
+                            if self.items.is_empty() {
                                 self.done = true;
-                                return Err(e);
                             }
-                        },
+                            return Ok(Some(BodyFrame::Data(v)));
+                        }
+                    }
+                    Some(QueueItem::Stream(stream)) => match stream.next_data() {
+                        Ok(Some(chunk)) => {
+                            self.consume_hint(chunk.len());
+                            return Ok(Some(BodyFrame::Data(chunk)));
+                        }
+                        Ok(None) => {
+                            self.items.pop_front();
+                        }
+                        Err(e) => {
+                            self.done = true;
+                            return Err(e);
+                        }
+                    },
+                    None => {
+                        self.done = true;
+                        return Ok(None);
                     }
                 }
-                if let Some(part) = self.parts.pop_front() {
-                    self.active_payload = Some(part.payload);
-                    self.consume_hint(part.header.len());
-                    return Ok(Some(BodyFrame::Data(part.header)));
-                }
-                if let Some(closing) = self.closing.take() {
-                    self.consume_hint(closing.len());
-                    self.done = true;
-                    return Ok(Some(BodyFrame::Data(closing)));
-                }
-                self.done = true;
-                return Ok(None);
             }
         }
 

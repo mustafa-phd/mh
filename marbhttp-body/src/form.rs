@@ -837,13 +837,14 @@ define_io_codec_error!(#[doc = "Error returned by [`FormWriter`]."] FormWriteErr
 pub struct FormWriter<W, E = FormEncoder> {
     writer: W,
     encoder: E,
+    scratch: std::vec::Vec<u8>,
 }
 #[cfg(feature = "std")]
 impl<W, E> FormWriter<W, E> {
     #[doc = "Wraps `writer` and `encoder` into a streaming form writer."]
     #[inline(always)]
     pub const fn new(writer: W, encoder: E) -> Self {
-        Self { writer, encoder }
+        Self { writer, encoder, scratch: std::vec::Vec::new() }
     }
     #[doc = "Returns a shared reference to the underlying form encoder."]
     #[inline(always)]
@@ -866,12 +867,12 @@ impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
     #[doc = "Encodes and writes one `(name, value)` pair to the underlying writer, returning wire bytes written."]
     #[inline]
     pub fn field(&mut self, name: &[u8], value: &[u8]) -> Result<usize, FormWriteError> {
-        crate::io::run_flush_sink(&mut self.writer, |s| self.encoder.field(name, value, s))
+        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.field(name, value, s))
     }
     #[doc = "Encodes and writes an iterator of `(name, value)` pairs, returning total wire bytes written."]
     #[inline]
     pub fn fields<'a>(&mut self, iter: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<usize, FormWriteError> {
-        crate::io::run_flush_sink(&mut self.writer, |s| {
+        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| {
             let mut total = 0usize;
             for (n, v) in iter {
                 total = total.saturating_add(self.encoder.field(n, v, s)?);
