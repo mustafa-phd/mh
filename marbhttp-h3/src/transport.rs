@@ -3144,6 +3144,18 @@ impl<'a> TokioQuicheTransport<'a> {
         Ok(())
     }
     #[inline]
+    fn send_stream_raw(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<Option<usize>, Qe> {
+        match self.conn.stream_send(sid, data, fin) {
+            Ok(n) => Ok(Some(n)),
+            Err(Qe::Done | Qe::StreamLimit) => Ok(None),
+            Err(Qe::StreamStopped(code)) => {
+                self.record_stopped(sid, code);
+                Err(Qe::StreamStopped(code))
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[inline]
     fn shutdown_stream(&mut self, sid: u64, dir: Qs, code: H3ErrorCode) -> Result<(), Qe> {
         match self.conn.stream_shutdown(sid, dir, code.as_u64()) {
             Ok(()) | Err(Qe::Done | Qe::InvalidStreamState(_)) => Ok(()),
@@ -3183,27 +3195,11 @@ impl QuicTransport for TokioQuicheTransport<'_> {
         if data.is_empty() && !fin {
             return Ok(0);
         }
-        match self.conn.stream_send(sid, data, fin) {
-            Ok(n) => Ok(n),
-            Err(Qe::Done | Qe::StreamLimit) => Ok(0),
-            Err(Qe::StreamStopped(code)) => {
-                self.record_stopped(sid, code);
-                Err(Qe::StreamStopped(code))
-            }
-            Err(e) => Err(e),
-        }
+        Ok(self.send_stream_raw(sid, data, fin)?.unwrap_or(0))
     }
     #[inline]
     fn send_bidi_fin(&mut self, sid: u64) -> Result<bool, Qe> {
-        match self.conn.stream_send(sid, &[], true) {
-            Ok(_) => Ok(true),
-            Err(Qe::Done | Qe::StreamLimit) => Ok(false),
-            Err(Qe::StreamStopped(code)) => {
-                self.record_stopped(sid, code);
-                Err(Qe::StreamStopped(code))
-            }
-            Err(e) => Err(e),
-        }
+        Ok(self.send_stream_raw(sid, &[], true)?.is_some())
     }
     #[inline]
     fn close_connection(&mut self, code: H3ErrorCode, reason: &[u8]) -> Result<(), Qe> {

@@ -15,7 +15,7 @@ pub use crate::conn_state::H3PriorityScheduler;
 pub use crate::transport;
 use crate::{
     conn_state::{
-        BlockedKind, BlockedPushMeta, BlockedStreamMeta, CursorBuf, ExtConnState, PushStreamState, RequestStreamState, StreamRegistry, WtFcMetric, WtFlowControlState, PUSH_AWAIT_FINAL, PUSH_HDRS_RECV,
+        BlockedKind, BlockedPushMeta, BlockedQueue, BlockedStreamMeta, CursorBuf, ExtConnState, PushStreamState, RequestStreamState, StreamRegistry, WtFcMetric, WtFlowControlState, PUSH_AWAIT_FINAL, PUSH_HDRS_RECV,
         PUSH_TRAILERS_PEND, PUSH_TRAILERS_RECV, ST_AWAIT_FINAL, ST_CONNECT, ST_EXT_CONNECT, ST_TRAILERS_PEND, ST_TRAILERS_RECV, ST_WT_CLOSED,
     },
     error::{H3Error, H3ErrorCode},
@@ -29,7 +29,7 @@ use crate::{
     validate::{map_bin_err, validate_h3_request, validate_h3_request_with_priority, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod},
     varint::{decode_varint, encode_varint_vec, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT},
 };
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
     binary_http::{expected_response_body_len, is_forbidden_regular, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, parse_status, IntSet, OutboundHeaderValidator, OutboundMode},
     host_valid, is_forbidden_trailer_name, parse_content_length, ByteSink, SecureConfig, SecureError, SliceSink,
@@ -2012,10 +2012,7 @@ impl H3Connection {
         let ev = match frame {
             H3Frame::Headers { encoded_field_section } => {
                 let stream_blocked = self.qpack.is_stream_blocked(stream_id);
-                if (stream_blocked && self.ext.as_deref().and_then(|e| e.blocked_push_meta.get(stream_id)).is_some_and(|q| q.back().is_some_and(|m| m.fin) || q.iter().any(|m| m.is_trailers)))
-                    || st.trailers_received()
-                    || st.trailers_pending()
-                {
+                if (stream_blocked && self.ext.as_deref().and_then(|e| e.blocked_push_meta.get(stream_id)).is_some_and(|q| q.closed_or_has_trailers(|m| m.fin))) || st.trailers_received() || st.trailers_pending() {
                     self.abort_push_stream(stream_id, st.push_id, false);
                     return Err(H3Error::FrameUnexpected);
                 }
@@ -2027,7 +2024,7 @@ impl H3Connection {
                         if is_trailers && let Some(p) = ext.push_streams.get_mut(stream_id) {
                             p.req.flags |= PUSH_TRAILERS_PEND;
                         }
-                        ext.blocked_push_meta.get_or_insert_with(stream_id, VecDeque::new).push_back(BlockedPushMeta { push_id: st.push_id, fin: is_last, is_trailers });
+                        ext.blocked_push_meta.get_or_insert_with(stream_id, BlockedQueue::default).push(BlockedPushMeta { push_id: st.push_id, fin: is_last, is_trailers }, is_trailers);
                         return Ok((H3Event::HeadersBlocked { stream_id }, consumed));
                     }
                     Err(e) => {
@@ -2126,7 +2123,7 @@ impl H3Connection {
             return Err(H3Error::FrameUnexpected);
         }
         let stream_blocked = !self.streams.is_idle() && self.streams.has_blocked(stream_id);
-        if stream_blocked && self.streams.blocked_queue(stream_id).is_some_and(|q| q.back().is_some_and(|m| m.fin) || q.iter().any(|m| m.kind == BlockedKind::Trailers)) {
+        if stream_blocked && self.streams.blocked_closed_or_has_trailers(stream_id).unwrap_or(false) {
             self.cleanup_stream_on_err(stream_id);
             return Err(H3Error::FrameUnexpected);
         }
@@ -2442,7 +2439,7 @@ impl H3Connection {
             if skip_host && name.eq_ignore_ascii_case(b"host") {
                 continue;
             }
-            let nr = if name.iter().any(u8::is_ascii_uppercase) {
+            let nr = if Self::has_ascii_upper(name) {
                 let start = lower_buf.len();
                 lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
                 NameRef::Lower(start, lower_buf.len())
@@ -2695,7 +2692,7 @@ impl H3Connection {
             let Some(meta) = self.ext.as_deref_mut().and_then(|e| {
                 let (m, empty) = {
                     let q = e.blocked_push_meta.get_mut(stream_id)?;
-                    (q.pop_front(), q.is_empty())
+                    (q.pop(|m| m.is_trailers), q.is_empty())
                 };
                 if empty {
                     e.blocked_push_meta.remove(stream_id);
@@ -2850,10 +2847,10 @@ impl H3Connection {
     #[cold]
     #[inline(never)]
     fn check_blocked_stream_trailers(&self, stream_id: u64) -> Result<bool, H3Error> {
-        let Some(q) = self.streams.blocked_queue(stream_id) else {
+        let Some(closed_or_trl) = self.streams.blocked_closed_or_has_trailers(stream_id) else {
             return Err(H3Error::FrameUnexpected);
         };
-        bail_if!(q.back().is_some_and(|m| m.fin) || q.iter().any(|m| m.kind == BlockedKind::Trailers) || self.streams.get(stream_id).is_some_and(RequestStreamState::is_connect_tunnel), H3Error::FrameUnexpected);
+        bail_if!(closed_or_trl || self.streams.get(stream_id).is_some_and(RequestStreamState::is_connect_tunnel), H3Error::FrameUnexpected);
         Ok(self.config.role == H3Role::Server || self.streams.get(stream_id).is_some_and(|e| (e.flags & ST_AWAIT_FINAL) == 0))
     }
     #[cold]

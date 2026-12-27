@@ -145,6 +145,41 @@ pub(crate) struct BlockedPushMeta {
     pub(crate) fin: bool,
     pub(crate) is_trailers: bool,
 }
+#[derive(Clone, Debug)]
+pub(crate) struct BlockedQueue<T> {
+    queue: VecDeque<T>,
+    trailers_count: u32,
+}
+impl<T> Default for BlockedQueue<T> {
+    fn default() -> Self {
+        Self { queue: VecDeque::new(), trailers_count: 0 }
+    }
+}
+impl<T> BlockedQueue<T> {
+    #[inline]
+    pub(crate) fn push(&mut self, item: T, is_trailers: bool) {
+        self.trailers_count += u32::from(is_trailers);
+        self.queue.push_back(item);
+    }
+    #[inline]
+    pub(crate) fn pop(&mut self, is_trailers: impl FnOnce(&T) -> bool) -> Option<T> {
+        let item = self.queue.pop_front()?;
+        self.trailers_count -= u32::from(is_trailers(&item));
+        Some(item)
+    }
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+    #[inline]
+    pub(crate) fn back_mut(&mut self) -> Option<&mut T> {
+        self.queue.back_mut()
+    }
+    #[inline]
+    pub(crate) fn closed_or_has_trailers(&self, is_fin: impl FnOnce(&T) -> bool) -> bool {
+        self.trailers_count > 0 || self.queue.back().is_some_and(is_fin)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WtFcMetric {
     Data,
@@ -333,7 +368,7 @@ pub(crate) struct ExtConnState {
     pub(crate) push_streams: IntMap<PushStreamState>,
     pub(crate) push_id_to_stream: IntMap<u64>,
     pub(crate) cancelled_push_stream: Option<u64>,
-    pub(crate) blocked_push_meta: IntMap<VecDeque<BlockedPushMeta>>,
+    pub(crate) blocked_push_meta: IntMap<BlockedQueue<BlockedPushMeta>>,
     pub(crate) push_priorities: PriorityTable,
     pub(crate) push_methods: MethodTable,
     pub(crate) wt_sessions: IntSet,
@@ -533,7 +568,7 @@ pub(crate) struct BlockedStreamMeta {
 }
 #[derive(Clone, Debug, Default)]
 struct BlockedMetaQueue {
-    queue: VecDeque<BlockedStreamMeta>,
+    q: BlockedQueue<BlockedStreamMeta>,
     counted_unstarted: bool,
 }
 
@@ -796,9 +831,13 @@ impl StreamRegistry {
     pub(crate) fn has_blocked(&self, id: u64) -> bool {
         (self.slow_flags & SLOW_BLOCKED) != 0 && self.slow.as_deref().is_some_and(|s| s.blocked_meta.contains_key(id))
     }
-    #[inline]
-    pub(crate) fn blocked_queue(&self, id: u64) -> Option<&VecDeque<BlockedStreamMeta>> {
-        self.slow.as_deref().and_then(|s| s.blocked_meta.get(id)).map(|b| &b.queue)
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn blocked_closed_or_has_trailers(&self, id: u64) -> Option<bool> {
+        if (self.slow_flags & SLOW_BLOCKED) == 0 {
+            return None;
+        }
+        self.slow.as_deref()?.blocked_meta.get(id).map(|b| b.q.closed_or_has_trailers(|m| m.fin))
     }
     #[inline]
     pub(crate) fn request_method(&self, id: u64) -> RequestMethod {
@@ -1096,17 +1135,18 @@ impl StreamRegistry {
     }
     #[inline]
     pub(crate) fn push_blocked(&mut self, id: u64, meta: BlockedStreamMeta) {
+        let is_trl = meta.kind == BlockedKind::Trailers;
         if let Some(bm) = self.slow.as_deref_mut().and_then(|s| s.blocked_meta.get_mut(id)) {
-            bm.queue.push_back(meta);
+            bm.q.push(meta, is_trl);
             return;
         }
         let counted_unstarted = self.get(id).is_none();
         if counted_unstarted {
             self.blocked_unstarted += 1;
         }
-        let mut queue = VecDeque::new();
-        queue.push_back(meta);
-        self.slow_mut().blocked_meta.insert(id, BlockedMetaQueue { queue, counted_unstarted });
+        let mut q = BlockedQueue::default();
+        q.push(meta, is_trl);
+        self.slow_mut().blocked_meta.insert(id, BlockedMetaQueue { q, counted_unstarted });
         self.slow_flags |= SLOW_BLOCKED;
         self.mark_meta_active(id);
     }
@@ -1137,7 +1177,7 @@ impl StreamRegistry {
     pub(crate) fn pop_blocked(&mut self, id: u64, qpack_blocked: bool) -> Option<BlockedStreamMeta> {
         let (meta, empty) = {
             let bm = self.slow.as_deref_mut()?.blocked_meta.get_mut(id)?;
-            (bm.queue.pop_front(), bm.queue.is_empty())
+            (bm.q.pop(|m| m.kind == BlockedKind::Trailers), bm.q.is_empty())
         };
         if empty {
             self.remove_blocked(id, qpack_blocked);
@@ -1148,7 +1188,7 @@ impl StreamRegistry {
     pub(crate) fn finish_stream(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Result<(), H3Error> {
         if (self.slow_flags & SLOW_BLOCKED) != 0
             && let Some(bm) = self.slow.as_deref_mut().and_then(|s| s.blocked_meta.get_mut(id))
-            && let Some(last) = bm.queue.back_mut()
+            && let Some(last) = bm.q.back_mut()
         {
             last.fin = true;
             return Ok(());
