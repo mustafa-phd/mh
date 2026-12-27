@@ -353,25 +353,18 @@ pub fn bench_chumsky_with<'a, P: Parser<'a, &'a [u8], ParsedRequest<'a>, extra::
 pub fn parse_chumsky_usize_with<'a, P: Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> usize {
     p.parse(input).into_output().unwrap_or(0)
 }
+#[inline]
+fn span_len<T>(v: T, span: SimpleSpan) -> usize {
+    let _ = black_box(v);
+    span.end - span.start
+}
 pub fn chumsky_uri_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>> {
     let (userinfo, ipv6, reg_host, port) =
         (cf1!(is_userinfo).then_ignore(just(b'@')), just(b'[').ignore_then(cf1!(is_ipv6)).then_ignore(just(b']')), cf1!(is_reg_host), just(b':').ignore_then(cf1!(|b: u8| b.is_ascii_digit())));
-    let authority = userinfo.or_not().then(ipv6.or(reg_host)).then(port.or_not()).map_with(|v, ex| {
-        let _ = black_box(v);
-        let span: SimpleSpan = ex.span();
-        span.end - span.start
-    });
+    let authority = userinfo.or_not().then(ipv6.or(reg_host)).then(port.or_not()).map_with(|v, ex| span_len(v, ex.span()));
     let (scheme, path, query) = (cf1!(is_scheme), cf0!(is_path), just(b'?').ignore_then(cf0!(is_query)));
-    let abs = scheme.then_ignore(just(b"://")).then(authority).then(path).then(query.or_not()).map_with(|v, ex| {
-        let _ = black_box(v);
-        let span: SimpleSpan = ex.span();
-        span.end - span.start
-    });
-    let origin = just(b'/').ignore_then(path).then(query.or_not()).map_with(|v, ex| {
-        let _ = black_box(v);
-        let span: SimpleSpan = ex.span();
-        span.end - span.start
-    });
+    let abs = scheme.then_ignore(just(b"://")).then(authority).then(path).then(query.or_not()).map_with(|v, ex| span_len(v, ex.span()));
+    let origin = just(b'/').ignore_then(path).then(query.or_not()).map_with(|v, ex| span_len(v, ex.span()));
     abs.or(origin)
         .or(just(b"*").map(|s| {
             let _ = black_box(s);

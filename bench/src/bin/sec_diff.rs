@@ -101,30 +101,29 @@ fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid:
     (trunc_n, tm, hand.len(), cm)
 }
 
-fn sweep_oracle(sample: &[u8], cases: &[&[u8]], trunc_stride: usize, tag: &str, f: fn(&[u8]) -> Result<(), String>, fail: &mut usize) -> usize {
+fn sweep_truncs<T>(sample: &[u8], trunc_stride: usize, tag: &str, f: fn(&[u8]) -> Result<T, String>, fail: &mut usize) -> usize {
     let mut trunc_n = 0;
-    (0..sample.len()).step_by(trunc_stride).chain(std::iter::once(sample.len())).for_each(|len| {
+    for len in (0..sample.len()).step_by(trunc_stride).chain(std::iter::once(sample.len())) {
         trunc_n += 1;
         if let Err(e) = f(&sample[..len]) {
             record_capped(fail, 5, || format!("{tag}-TRUNC len={len} {e}"));
         }
-    });
-    cases.iter().enumerate().for_each(|(i, c)| {
+    }
+    trunc_n
+}
+
+fn sweep_oracle(sample: &[u8], cases: &[&[u8]], trunc_stride: usize, tag: &str, f: fn(&[u8]) -> Result<(), String>, fail: &mut usize) -> usize {
+    let trunc_n = sweep_truncs(sample, trunc_stride, tag, f, fail);
+    for (i, c) in cases.iter().enumerate() {
         if let Err(e) = f(c) {
             record_capped(fail, usize::MAX, || format!("{tag}-CASE {i} {e}"));
         }
-    });
+    }
     trunc_n
 }
 
 fn sweep_verdict(sample: &[u8], cases: &[(&[u8], bool)], trunc_stride: usize, (tag, vtag): (&str, &str), f: fn(&[u8]) -> Result<bool, String>, fail: &mut usize) -> usize {
-    let mut trunc_n = 0;
-    (0..sample.len()).step_by(trunc_stride).chain(std::iter::once(sample.len())).for_each(|len| {
-        trunc_n += 1;
-        if let Err(e) = f(&sample[..len]) {
-            record_capped(fail, 5, || format!("{tag}-TRUNC len={len} {e}"));
-        }
-    });
+    let trunc_n = sweep_truncs(sample, trunc_stride, tag, f, fail);
     for (i, &(buf, exp)) in cases.iter().enumerate() {
         match f(buf) {
             Ok(ok) if ok != exp => record_capped(fail, usize::MAX, || format!("{vtag} CASE {i} expected={exp} got={ok}")),

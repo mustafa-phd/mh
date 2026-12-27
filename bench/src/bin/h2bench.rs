@@ -207,6 +207,20 @@ fn decode_frame_seq(wire: &[u8]) -> usize {
     }
     pos + acc
 }
+fn hpack_dec(dec: &mut HpackDecoder, blk: &[u8], scratch: &mut HeaderBlockScratch) -> usize {
+    dec.decode_into(blk, scratch, 65_536).unwrap();
+    scratch.len()
+}
+fn hpack_enc(enc: &mut HpackEncoder, hdrs: &[(&[u8], &[u8])], buf: &mut Vec<u8>) -> usize {
+    buf.clear();
+    enc.encode_into(hdrs, buf);
+    black_box(buf.as_slice()).len()
+}
+fn next_varied(vidx: &mut usize) -> usize {
+    let i = *vidx & (VARIED_N - 1);
+    *vidx = vidx.wrapping_add(1);
+    i
+}
 fn verify_all(p: &H2Payloads) {
     assert_eq!(FrameHeader::decode(&p.hdr_bytes).unwrap(), p.hdr);
     let (mut pos, mut fk) = (0, 0usize);
@@ -224,27 +238,24 @@ fn verify_all(p: &H2Payloads) {
     assert_eq!((pos, fk), (p.frame_seq_wire.len(), 4));
     let (mut scratch, mut dec_mix, mut dec_lit, mut dec_evict, mut dec_evict_dtsu) =
         (HeaderBlockScratch::new(), HpackDecoder::default(), HpackDecoder::default(), HpackDecoder::new(EVICT_TABLE_SIZE), HpackDecoder::default());
-    dec_mix.decode_into(&p.mixed_init, &mut scratch, 65_536).unwrap();
-    dec_mix.decode_into(&p.mixed_req_block, &mut scratch, 65_536).unwrap();
-    assert_eq!(scratch.len(), MIXED_INDEXED.len() + MIXED_LITERAL.len());
-    dec_lit.decode_into(&p.lit_block, &mut scratch, 65_536).unwrap();
+    hpack_dec(&mut dec_mix, &p.mixed_init, &mut scratch);
+    assert_eq!(hpack_dec(&mut dec_mix, &p.mixed_req_block, &mut scratch), MIXED_INDEXED.len() + MIXED_LITERAL.len());
+    hpack_dec(&mut dec_lit, &p.lit_block, &mut scratch);
     let head = validate_h2_request(&scratch, &SecureConfig::new()).unwrap();
     assert_eq!((head.header_count, head.content_length), (REQ_HEADERS.len(), Some(64)));
-    dec_evict_dtsu.decode_into(&p.evict_init, &mut scratch, 65_536).unwrap();
-    assert_eq!(scratch.len(), REQ_HEADERS.len());
+    assert_eq!(hpack_dec(&mut dec_evict_dtsu, &p.evict_init, &mut scratch), REQ_HEADERS.len());
     for _ in 0..2 {
-        dec_evict.decode_into(&p.evict_block, &mut scratch, 65_536).unwrap();
-        assert_eq!(scratch.len(), REQ_HEADERS.len());
-        dec_evict_dtsu.decode_into(&p.evict_block, &mut scratch, 65_536).unwrap();
-        assert_eq!(scratch.len(), REQ_HEADERS.len());
+        assert_eq!(hpack_dec(&mut dec_evict, &p.evict_block, &mut scratch), REQ_HEADERS.len());
+        assert_eq!(hpack_dec(&mut dec_evict_dtsu, &p.evict_block, &mut scratch), REQ_HEADERS.len());
     }
     let mut dec_vdyn = HpackDecoder::default();
-    dec_vdyn.decode_into(&p.varied_dyn_init, &mut scratch, 65_536).unwrap();
+    hpack_dec(&mut dec_vdyn, &p.varied_dyn_init, &mut scratch);
     for (i, (lb, db)) in p.varied_lit_blocks.iter().zip(&p.varied_dyn_blocks).enumerate() {
-        dec_lit.decode_into(lb, &mut scratch, 65_536).unwrap();
-        assert_eq!(scratch.get(8), Some((b"x-request-id".as_slice(), p.varied_rids[i].as_bytes())));
-        dec_vdyn.decode_into(db, &mut scratch, 65_536).unwrap();
-        assert_eq!(scratch.get(8), Some((b"x-request-id".as_slice(), p.varied_rids[i].as_bytes())));
+        let exp = Some((b"x-request-id".as_slice(), p.varied_rids[i].as_bytes()));
+        hpack_dec(&mut dec_lit, lb, &mut scratch);
+        assert_eq!(scratch.get(8), exp);
+        hpack_dec(&mut dec_vdyn, db, &mut scratch);
+        assert_eq!(scratch.get(8), exp);
     }
     let (bench_cfg, mut conn) = (H2Config::new().with_require_preface(false), H2Connection::new(H2Config::new().with_require_preface(false)));
     let (ev1, n1) = conn.feed_frame(&p.stream_wire).unwrap();
@@ -275,37 +286,20 @@ fn run_all(r: &mut TableRunner, p: &H2Payloads) {
         let out = black_box(out);
         out[0] as usize + out[8] as usize
     });
-    r.run("hpack_static", "hpack decode (6 static indexed)", p.indexed_block.len(), 1, || {
-        dec_static.decode_into(black_box(&p.indexed_block), &mut scratch, 65_536).unwrap();
-        scratch.len()
-    });
+    r.run("hpack_static", "hpack decode (6 static indexed)", p.indexed_block.len(), 1, || hpack_dec(&mut dec_static, black_box(&p.indexed_block), &mut scratch));
     r.run("hpack_literal_huffman", "hpack decode (literal + Huffman)", p.lit_block.len(), 1, || {
-        dec_lit.decode_into(black_box(&p.lit_block), &mut scratch, 65_536).unwrap();
+        hpack_dec(&mut dec_lit, black_box(&p.lit_block), &mut scratch);
         scratch.buffer().len()
     });
-    dec_dyn.decode_into(&p.warm_init, &mut scratch, 65_536).unwrap();
-    r.run("hpack_warm_dyn", "hpack decode (warm dynamic table)", p.dyn_block.len(), 1, || {
-        dec_dyn.decode_into(black_box(&p.dyn_block), &mut scratch, 65_536).unwrap();
-        scratch.len()
-    });
-    r.run("hpack_dyn_eviction", "hpack decode (dynamic table eviction)", p.evict_block.len(), 1, || {
-        dec_evict.decode_into(black_box(&p.evict_block), &mut scratch, 65_536).unwrap();
-        scratch.len()
-    });
+    hpack_dec(&mut dec_dyn, &p.warm_init, &mut scratch);
+    r.run("hpack_warm_dyn", "hpack decode (warm dynamic table)", p.dyn_block.len(), 1, || hpack_dec(&mut dec_dyn, black_box(&p.dyn_block), &mut scratch));
+    r.run("hpack_dyn_eviction", "hpack decode (dynamic table eviction)", p.evict_block.len(), 1, || hpack_dec(&mut dec_evict, black_box(&p.evict_block), &mut scratch));
     let (mut enc_buf, mut enc_lit, mut enc_dyn, sec_cfg, h2_cfg) = (Vec::with_capacity(256), HpackEncoder::new(0), HpackEncoder::default(), SecureConfig::new(), H2Config::new().with_require_preface(false));
-    r.run("hpack_encode_literal_huffman", "hpack encode (literal + Huffman)", p.req_headers_kv.len(), 1, || {
-        enc_buf.clear();
-        enc_lit.encode_into(black_box(REQ_HEADERS), &mut enc_buf);
-        black_box(enc_buf.as_slice()).len()
-    });
+    r.run("hpack_encode_literal_huffman", "hpack encode (literal + Huffman)", p.req_headers_kv.len(), 1, || hpack_enc(&mut enc_lit, black_box(REQ_HEADERS), &mut enc_buf));
     enc_dyn.encode_into(REQ_HEADERS, &mut enc_buf);
-    r.run("hpack_encode_warm_dyn", "hpack encode (warm dynamic table)", p.req_headers_kv.len(), 1, || {
-        enc_buf.clear();
-        enc_dyn.encode_into(black_box(REQ_HEADERS), &mut enc_buf);
-        black_box(enc_buf.as_slice()).len()
-    });
+    r.run("hpack_encode_warm_dyn", "hpack encode (warm dynamic table)", p.req_headers_kv.len(), 1, || hpack_enc(&mut enc_dyn, black_box(REQ_HEADERS), &mut enc_buf));
     r.run("hpack_validate", "hpack + marbhttp-header-secure validate", p.lit_block.len(), 1, || {
-        dec_lit.decode_into(black_box(&p.lit_block), &mut scratch, 65_536).unwrap();
+        hpack_dec(&mut dec_lit, black_box(&p.lit_block), &mut scratch);
         let h = validate_h2_request(&scratch, &sec_cfg).unwrap();
         h.header_count + h.content_length.unwrap_or(0) as usize
     });
@@ -319,44 +313,22 @@ fn run_all(r: &mut TableRunner, p: &H2Payloads) {
         n + h.header_count + c.remote_initial_window_size() as usize
     });
     let (mut dec_vlit, mut dec_vdyn, mut enc_vlit, mut enc_vdyn, mut vidx) = (HpackDecoder::default(), HpackDecoder::default(), HpackEncoder::new(0), HpackEncoder::default(), 0usize);
-    dec_vdyn.decode_into(&p.varied_dyn_init, &mut scratch, 65_536).unwrap();
+    hpack_dec(&mut dec_vdyn, &p.varied_dyn_init, &mut scratch);
     enc_vdyn.encode_into(&REQ_HEADERS[..8], &mut enc_buf);
     let mut varied_hdrs = [REQ_HEADERS[0]; 9];
     varied_hdrs.copy_from_slice(REQ_HEADERS);
-    r.run("hpack_varied_decode_lit", "hpack decode varied (64 x-request-id, lit)", p.varied_lit_blocks[0].len(), 1, || {
-        let blk = &p.varied_lit_blocks[vidx & (VARIED_N - 1)];
-        vidx = vidx.wrapping_add(1);
-        dec_vlit.decode_into(black_box(blk), &mut scratch, 65_536).unwrap();
-        scratch.len()
-    });
-    r.run("hpack_varied_decode_dyn", "hpack decode varied (64 x-request-id, dyn)", p.varied_dyn_blocks[0].len(), 1, || {
-        let blk = &p.varied_dyn_blocks[vidx & (VARIED_N - 1)];
-        vidx = vidx.wrapping_add(1);
-        dec_vdyn.decode_into(black_box(blk), &mut scratch, 65_536).unwrap();
-        scratch.len()
-    });
+    r.run("hpack_varied_decode_lit", "hpack decode varied (64 x-request-id, lit)", p.varied_lit_blocks[0].len(), 1, || hpack_dec(&mut dec_vlit, black_box(&p.varied_lit_blocks[next_varied(&mut vidx)]), &mut scratch));
+    r.run("hpack_varied_decode_dyn", "hpack decode varied (64 x-request-id, dyn)", p.varied_dyn_blocks[0].len(), 1, || hpack_dec(&mut dec_vdyn, black_box(&p.varied_dyn_blocks[next_varied(&mut vidx)]), &mut scratch));
     r.run("hpack_varied_encode_lit", "hpack encode varied (64 x-request-id, lit)", p.varied_hdrs_kv[0].len(), 1, || {
-        let rid = p.varied_rids[vidx & (VARIED_N - 1)].as_bytes();
-        vidx = vidx.wrapping_add(1);
-        varied_hdrs[8] = (b"x-request-id", rid);
-        enc_buf.clear();
-        enc_vlit.encode_into(black_box(&varied_hdrs), &mut enc_buf);
-        black_box(enc_buf.as_slice()).len()
+        varied_hdrs[8] = (b"x-request-id", p.varied_rids[next_varied(&mut vidx)].as_bytes());
+        hpack_enc(&mut enc_vlit, black_box(&varied_hdrs), &mut enc_buf)
     });
     r.run("hpack_varied_encode_dyn", "hpack encode varied (64 x-request-id, dyn)", p.varied_hdrs_kv[0].len(), 1, || {
-        let rid = p.varied_rids[vidx & (VARIED_N - 1)].as_bytes();
-        vidx = vidx.wrapping_add(1);
-        varied_hdrs[8] = (b"x-request-id", rid);
-        enc_buf.clear();
-        enc_vdyn.encode_into(black_box(&varied_hdrs), &mut enc_buf);
-        black_box(enc_buf.as_slice()).len()
+        varied_hdrs[8] = (b"x-request-id", p.varied_rids[next_varied(&mut vidx)].as_bytes());
+        hpack_enc(&mut enc_vdyn, black_box(&varied_hdrs), &mut enc_buf)
     });
     let mut varied_e2e_runner = StressRunner::new(&p.varied_stream_wires[0], h2_cfg, 256, 2);
-    r.run("e2e_h2_conn_varied", "e2e H2Connection varied (64 x-request-id)", p.varied_stream_wires[0].len(), 1, || {
-        let sw = &p.varied_stream_wires[vidx & (VARIED_N - 1)];
-        vidx = vidx.wrapping_add(1);
-        varied_e2e_runner.step_wire(sw)
-    });
+    r.run("e2e_h2_conn_varied", "e2e H2Connection varied (64 x-request-id)", p.varied_stream_wires[0].len(), 1, || varied_e2e_runner.step_wire(&p.varied_stream_wires[next_varied(&mut vidx)]));
 }
 fn export_h2_payloads(dir: &std::path::Path, p: &H2Payloads) -> Result<(), String> {
     let (vlit, vdyn, vkv, vconn) = (pack_varied_payloads(&p.varied_lit_blocks), pack_varied_payloads(&p.varied_dyn_blocks), pack_varied_payloads(&p.varied_hdrs_kv), pack_varied_payloads(&p.varied_stream_wires));
