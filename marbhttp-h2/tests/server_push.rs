@@ -5,6 +5,8 @@ mod common;
 use common::{enc_frame, enc_headers, hdr_f};
 use marbhttp_h2::{encode_frame, parse_frame, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, HpackEncoder, IndexingMode, Setting, SettingId, SliceSink, StreamPriority, StreamState};
 
+const STATUS_200: &[(&[u8], &[u8])] = &[(b":status", b"200")];
+
 fn get_hdrs<'a>(authority: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
     [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", authority), (b":path", path)]
 }
@@ -26,16 +28,13 @@ fn big_push_hdrs(authority: &str, path: &str) -> Vec<(String, String)> {
 fn handshake_push_enabled_with(cli_cfg: H2Config, srv_cfg: H2Config) -> (H2Connection, H2Connection) {
     let mut cli = H2Connection::new_client(cli_cfg.with_require_preface(true).with_enable_push(true));
     let mut srv = H2Connection::new(srv_cfg.with_require_preface(true).with_enable_push(true));
-
     let (mut c2s, mut s2c, mut srv_ack, mut cli_ack) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     cli.write_client_preface(&mut c2s).unwrap();
     cli.send_local_settings(&mut c2s).unwrap();
     srv.send_local_settings(&mut s2c).unwrap();
-
     let pos = srv.feed_preface(&c2s).unwrap();
     assert_eq!(srv.feed_frame_into(&c2s[pos..], &mut srv_ack).unwrap().event, H2Event::Settings { ack: false });
     assert!(srv.peer_enable_push() && srv.local_enable_push());
-
     assert_eq!(cli.feed_frame_into(&s2c, &mut cli_ack).unwrap().event, H2Event::Settings { ack: false });
     assert_eq!(cli.feed_frame(&srv_ack).unwrap().0, H2Event::Settings { ack: true });
     assert!(cli.local_enable_push() && !cli.peer_enable_push());
@@ -50,26 +49,31 @@ fn handshake_push_enabled() -> (H2Connection, H2Connection) {
 fn open_get_request(cli: &mut H2Connection, srv: &mut H2Connection, authority: &[u8], path: &[u8]) -> u32 {
     let mut wire = Vec::new();
     let sid = cli.send_request(&get_hdrs(authority, path), true, &mut wire).unwrap();
-    let (H2Event::RequestHeaders { stream_id, .. }, consumed) = srv.feed_frame(&wire).unwrap() else {
-        panic!("expected RequestHeaders");
-    };
+    let (H2Event::RequestHeaders { stream_id, .. }, consumed) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
     assert_eq!((stream_id, consumed), (sid, wire.len()));
     sid
+}
+
+fn assert_cancelled_push_cap(cli: &mut H2Connection, wire: &[u8], sid: u32, pid: u32) -> usize {
+    let (mut tiny12, mut exact13) = ([0u8; 12], [0u8; 13]);
+    let fe = cli.feed_frame_into(wire, &mut SliceSink::new(&mut tiny12)).unwrap_err();
+    assert_eq!((fe.error, fe.consumed, fe.written), (H2Error::BufferTooSmall, 0, 0));
+    let out = cli.feed_frame_into(wire, &mut SliceSink::new(&mut exact13)).unwrap();
+    assert_eq!((out.event, out.written), (H2Event::PushPromiseCancelled { stream_id: sid, promised_stream_id: pid }, 13));
+    assert_eq!(parse_frame(&exact13, 16_384).unwrap().0, Frame::RstStream { stream_id: pid, error_code: ErrorCode::Cancel });
+    out.consumed
 }
 
 #[test]
 fn server_push_disabled_by_default_for_security() {
     let (mut cli, mut srv, mut wire) = (H2Connection::new_client(H2Config::new()), H2Connection::new(H2Config::new()), Vec::new());
     assert!(!cli.local_enable_push() && !srv.local_enable_push());
-
     cli.send_local_settings(&mut wire).unwrap();
     srv.feed_frame(&wire).unwrap();
     assert!(!srv.peer_enable_push());
-
     wire.clear();
     let sid = cli.send_request(&get_hdrs(b"example.com", b"/"), true, &mut wire).unwrap();
     srv.feed_frame(&wire).unwrap();
-
     wire.clear();
     assert_eq!(srv.send_push_promise(sid, &get_hdrs(b"example.com", b"/style.css"), &mut wire), Err(H2Error::ProtocolError));
     assert!(wire.is_empty());
@@ -79,7 +83,6 @@ fn server_push_disabled_by_default_for_security() {
 fn server_push_full_e2e_get_head_info_data_trailers() {
     let (mut cli, mut srv) = handshake_push_enabled();
     let sid = open_get_request(&mut cli, &mut srv, b"cdn.example", b"/");
-
     let mut s2c = Vec::new();
     let pid_get = srv.send_push_promise(sid, &get_hdrs(b"cdn.example", b"/app.css"), &mut s2c).unwrap();
     let pid_head = srv
@@ -95,23 +98,18 @@ fn server_push_full_e2e_get_head_info_data_trailers() {
             &mut s2c,
         )
         .unwrap();
-    assert_eq!((pid_get, pid_head), (2, 4));
+    assert_eq!((pid_get, pid_head, srv.stream_state(pid_get)), (2, 4, StreamState::ReservedLocal));
     assert!(srv.is_pushed_stream(pid_get) && srv.is_pushed_stream(pid_head) && !srv.is_pushed_stream(sid));
-    assert_eq!(srv.stream_state(pid_get), StreamState::ReservedLocal);
 
-    let mut cli_out = Vec::new();
-    let out1 = cli.feed_frame_into(&s2c, &mut cli_out).unwrap();
-    assert_eq!(out1.written, 0);
-    let H2Event::PushPromise { stream_id: a1, promised_stream_id: p1, head: h1 } = out1.event else { panic!("expected PushPromise 1") };
-    assert_eq!((a1, p1, h1.method(cli.header_scratch()), h1.path(cli.header_scratch())), (sid, 2, b"GET".as_slice(), Some(b"/app.css".as_slice())));
-    assert!(cli.is_pushed_stream(2) && cli.stream_state(2) == StreamState::ReservedRemote);
-
-    let out2 = cli.feed_frame_into(&s2c[out1.consumed..], &mut cli_out).unwrap();
-    assert_eq!(out2.written, 0);
-    let H2Event::PushPromise { stream_id: a2, promised_stream_id: p2, head: h2 } = out2.event else { panic!("expected PushPromise 2") };
-    assert_eq!((a2, p2, h2.method(cli.header_scratch()), h2.path(cli.header_scratch())), (sid, 4, b"HEAD".as_slice(), Some(b"/meta".as_slice())));
-    assert!(cli.is_pushed_stream(4));
-
+    let (mut cli_out, mut off) = (Vec::new(), 0);
+    for (exp_pid, exp_m, exp_p) in [(2u32, b"GET".as_slice(), b"/app.css".as_slice()), (4, b"HEAD", b"/meta")] {
+        let out = cli.feed_frame_into(&s2c[off..], &mut cli_out).unwrap();
+        assert_eq!(out.written, 0);
+        let H2Event::PushPromise { stream_id, promised_stream_id, head } = out.event else { panic!("expected PushPromise") };
+        assert_eq!((stream_id, promised_stream_id, head.method(cli.header_scratch()), head.path(cli.header_scratch())), (sid, exp_pid, exp_m, Some(exp_p)));
+        assert!(cli.is_pushed_stream(exp_pid) && cli.stream_state(exp_pid) == StreamState::ReservedRemote);
+        off += out.consumed;
+    }
     assert_eq!(cli.send_data(pid_get, b"nope", true, &mut Vec::new()), Err(H2Error::StreamClosed));
 
     s2c.clear();
@@ -139,7 +137,7 @@ fn server_push_full_e2e_get_head_info_data_trailers() {
     assert_eq!((s, h.status, end_stream, cli.stream_state(4), pos + n), (4, 200, true, StreamState::Closed, s2c.len()));
 
     s2c.clear();
-    srv.send_response(sid, &[(b":status", b"200")], true, &mut s2c).unwrap();
+    srv.send_response(sid, STATUS_200, true, &mut s2c).unwrap();
     let (H2Event::Response { stream_id: s, end_stream: true, .. }, _) = cli.feed_frame(&s2c).unwrap() else { panic!("expected main response") };
     assert_eq!((s, srv.active_stream_count(), cli.active_stream_count()), (sid, 0, 0));
 }
@@ -174,21 +172,23 @@ fn server_push_continuation_splitting_and_client_cancel() {
 
     let mut c2s = Vec::new();
     cli.send_rst_stream(pid, ErrorCode::Cancel, &mut c2s).unwrap();
-    assert_eq!(cli.stream_state(pid), StreamState::Closed);
     assert_eq!(srv.feed_frame(&c2s).unwrap().0, H2Event::RstStream { stream_id: pid, error_code: ErrorCode::Cancel });
-    assert_eq!(srv.stream_state(pid), StreamState::Closed);
+    assert_eq!((cli.stream_state(pid), srv.stream_state(pid)), (StreamState::Closed, StreamState::Closed));
 }
 
 #[test]
 fn server_push_validation_errors_and_dynamic_disable() {
     let (mut cli, mut srv) = handshake_push_enabled();
     let sid = open_get_request(&mut cli, &mut srv, b"val.example", b"/");
-
     let mut wire = Vec::new();
     assert_eq!(cli.send_push_promise(sid, &get_hdrs(b"val.example", b"/a"), &mut wire), Err(H2Error::ProtocolError));
-    assert_eq!(srv.send_push_promise(sid, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"val.example"), (b":path", b"/a")], &mut wire), Err(H2Error::ProtocolError));
-    assert_eq!(srv.send_push_promise(sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"val.example"), (b":path", b"/a"), (b"content-length", b"0")], &mut wire), Err(H2Error::ProtocolError));
-    assert_eq!(srv.send_push_promise(99, &get_hdrs(b"val.example", b"/a"), &mut wire), Err(H2Error::ProtocolError));
+    for (target_sid, hdrs) in [
+        (sid, &[(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"val.example"), (b":path", b"/a")][..]),
+        (sid, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"val.example"), (b":path", b"/a"), (b"content-length", b"0")]),
+        (99, &get_hdrs(b"val.example", b"/a")),
+    ] {
+        assert_eq!(srv.send_push_promise(target_sid, hdrs, &mut wire), Err(H2Error::ProtocolError));
+    }
     assert!(wire.is_empty());
 
     let mut tiny = [0u8; 8];
@@ -209,8 +209,7 @@ fn server_push_validation_errors_and_dynamic_disable() {
 
     cli.feed_frame(&srv_ack).unwrap();
     assert!(!cli.local_enable_push());
-    let late_pp = pp_frame(&mut enc, sid, 4, &get_hdrs(b"val.example", b"/after-disable"));
-    assert_eq!(cli.feed_frame(&late_pp), Err(H2Error::ProtocolError));
+    assert_eq!(cli.feed_frame(&pp_frame(&mut enc, sid, 4, &get_hdrs(b"val.example", b"/after-disable"))), Err(H2Error::ProtocolError));
 }
 
 #[test]
@@ -218,15 +217,16 @@ fn server_push_directional_and_reserved_stream_concurrency() {
     let (mut cli, mut srv) = handshake_push_enabled_with(H2Config::new().with_max_concurrent_streams(1), H2Config::new().with_max_concurrent_streams(1));
     let sid = open_get_request(&mut cli, &mut srv, b"conc.example", b"/");
     let mut s2c = Vec::new();
-
-    let p2 = srv.send_push_promise(sid, &get_hdrs(b"conc.example", b"/a.js"), &mut s2c).unwrap();
-    let p4 = srv.send_push_promise(sid, &get_hdrs(b"conc.example", b"/b.js"), &mut s2c).unwrap();
-    let p6 = srv.send_push_promise(sid, &get_hdrs(b"conc.example", b"/c.js"), &mut s2c).unwrap();
-    assert_eq!((p2, p4, p6), (2, 4, 6));
-    assert!([p2, p4, p6].iter().all(|&p| srv.stream_state(p) == StreamState::ReservedLocal));
+    let pids = [
+        srv.send_push_promise(sid, &get_hdrs(b"conc.example", b"/a.js"), &mut s2c).unwrap(),
+        srv.send_push_promise(sid, &get_hdrs(b"conc.example", b"/b.js"), &mut s2c).unwrap(),
+        srv.send_push_promise(sid, &get_hdrs(b"conc.example", b"/c.js"), &mut s2c).unwrap(),
+    ];
+    assert_eq!(pids, [2, 4, 6]);
+    assert!(pids.iter().all(|&p| srv.stream_state(p) == StreamState::ReservedLocal));
 
     let mut pos = 0;
-    for expected in [2, 4, 6] {
+    for expected in pids {
         let (ev, n) = cli.feed_frame(&s2c[pos..]).unwrap();
         assert!(matches!(ev, H2Event::PushPromise { promised_stream_id, .. } if promised_stream_id == expected));
         assert_eq!(cli.stream_state(expected), StreamState::ReservedRemote);
@@ -234,28 +234,26 @@ fn server_push_directional_and_reserved_stream_concurrency() {
     }
 
     s2c.clear();
-    srv.send_response(p2, &[(b":status", b"200")], false, &mut s2c).unwrap();
-    assert_eq!(srv.stream_state(p2), StreamState::HalfClosedRemote);
+    srv.send_response(2, STATUS_200, false, &mut s2c).unwrap();
+    assert_eq!(srv.stream_state(2), StreamState::HalfClosedRemote);
 
     let mut blocked = Vec::new();
-    assert_eq!(srv.send_response(p4, &[(b":status", b"200")], false, &mut blocked), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(srv.send_response(4, STATUS_200, false, &mut blocked), Err(H2Error::MaxConcurrentStreamsExceeded));
     assert!(blocked.is_empty());
 
     assert!(matches!(cli.feed_frame(&s2c).unwrap().0, H2Event::Response { stream_id: 2, end_stream: false, .. }));
-    assert_eq!(cli.stream_state(p2), StreamState::HalfClosedLocal);
-
-    let raw_hdrs = hdr_f(p6, false, true, &enc_headers(&[(b":status", b"200")], 4096));
-    assert_eq!(cli.feed_frame(&raw_hdrs), Err(H2Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(cli.stream_state(2), StreamState::HalfClosedLocal);
+    assert_eq!(cli.feed_frame(&hdr_f(6, false, true, &enc_headers(STATUS_200, 4096))), Err(H2Error::MaxConcurrentStreamsExceeded));
 
     s2c.clear();
-    srv.send_data(p2, b"ok", true, &mut s2c).unwrap();
+    srv.send_data(2, b"ok", true, &mut s2c).unwrap();
     cli.feed_frame(&s2c).unwrap();
-    assert_eq!((srv.stream_state(p2), cli.stream_state(p2)), (StreamState::Closed, StreamState::Closed));
+    assert_eq!((srv.stream_state(2), cli.stream_state(2)), (StreamState::Closed, StreamState::Closed));
 
     s2c.clear();
-    srv.send_response(p4, &[(b":status", b"200")], true, &mut s2c).unwrap();
+    srv.send_response(4, STATUS_200, true, &mut s2c).unwrap();
     assert!(matches!(cli.feed_frame(&s2c).unwrap().0, H2Event::Response { stream_id: 4, end_stream: true, .. }));
-    assert_eq!(cli.stream_state(p4), StreamState::Closed);
+    assert_eq!(cli.stream_state(4), StreamState::Closed);
 }
 
 #[test]
@@ -285,7 +283,6 @@ fn server_push_goaway_monotonicity_on_refused_push_promise() {
 
     let mut goaway_wire = Vec::new();
     cli.send_goaway(2, ErrorCode::NoError, b"", &mut goaway_wire).unwrap();
-
     s2c.clear();
     assert_eq!(srv.send_push_promise(sid, &get_hdrs(b"go.example", b"/2.js"), &mut s2c).unwrap(), 4);
     assert_eq!(cli.feed_frame(&s2c).unwrap().0, H2Event::PushPromiseCancelled { stream_id: sid, promised_stream_id: 4 });
@@ -327,8 +324,8 @@ fn server_push_priority_update_reorders_active_pushed_streams() {
     }
 
     s2c.clear();
-    srv.send_response(p2, &[(b":status", b"200")], false, &mut s2c).unwrap();
-    srv.send_response(p4, &[(b":status", b"200")], false, &mut s2c).unwrap();
+    srv.send_response(p2, STATUS_200, false, &mut s2c).unwrap();
+    srv.send_response(p4, STATUS_200, false, &mut s2c).unwrap();
     assert!(srv.set_stream_data_ready(p2, true) && srv.set_stream_data_ready(p4, true));
     assert_eq!(srv.next_writable_stream(), Some(p4));
 
@@ -345,9 +342,7 @@ fn server_push_priority_update_reorders_active_pushed_streams() {
 #[test]
 fn server_push_reply_capacity_precheck_on_cancelled_push_promise() {
     let (mut cli, mut srv) = handshake_push_enabled();
-    let sid1 = open_get_request(&mut cli, &mut srv, b"cap.example", b"/1");
-    let sid3 = open_get_request(&mut cli, &mut srv, b"cap.example", b"/3");
-
+    let (sid1, sid3) = (open_get_request(&mut cli, &mut srv, b"cap.example", b"/1"), open_get_request(&mut cli, &mut srv, b"cap.example", b"/3"));
     let mut s2c = Vec::new();
     let p2 = srv.send_push_promise(sid1, &get_hdrs(b"cap.example", b"/a"), &mut s2c).unwrap();
     cli.feed_frame(&s2c).unwrap();
@@ -355,15 +350,7 @@ fn server_push_reply_capacity_precheck_on_cancelled_push_promise() {
 
     s2c.clear();
     let p4 = srv.send_push_promise(sid1, &get_hdrs(b"cap.example", b"/b"), &mut s2c).unwrap();
-    assert_eq!(p4, 4);
-
-    let (mut tiny12, mut exact13) = ([0u8; 12], [0u8; 13]);
-    let fe = cli.feed_frame_into(&s2c, &mut SliceSink::new(&mut tiny12)).unwrap_err();
-    assert_eq!((fe.error, fe.consumed, fe.written), (H2Error::BufferTooSmall, 0, 0));
-
-    let out = cli.feed_frame_into(&s2c, &mut SliceSink::new(&mut exact13)).unwrap();
-    assert_eq!((out.event, out.consumed, out.written), (H2Event::PushPromiseCancelled { stream_id: sid1, promised_stream_id: p4 }, s2c.len(), 13));
-    assert_eq!(parse_frame(&exact13, 16_384).unwrap().0, Frame::RstStream { stream_id: p4, error_code: ErrorCode::Cancel });
+    assert_eq!((p4, assert_cancelled_push_cap(&mut cli, &s2c, sid1, p4)), (4, s2c.len()));
 
     cli.send_rst_stream(sid3, ErrorCode::Cancel, &mut Vec::new()).unwrap();
     let big_hdrs = big_push_hdrs("cap.example", "/big-cancel");
@@ -372,24 +359,15 @@ fn server_push_reply_capacity_precheck_on_cancelled_push_promise() {
     let p6 = srv.send_push_promise(sid3, &refs, &mut s2c).unwrap();
     assert_eq!(p6, 6);
 
-    let out1 = cli.feed_frame_into(&s2c, &mut SliceSink::new(&mut [])).unwrap();
-    assert_eq!((out1.event, out1.written), (H2Event::ContinuationPending { stream_id: sid3 }, 0));
-
-    let mut pos = out1.consumed;
-    loop {
-        let is_final = matches!(parse_frame(&s2c[pos..], 16_384).unwrap().0, Frame::Continuation { end_headers: true, .. });
-        if is_final {
-            let fe = cli.feed_frame_into(&s2c[pos..], &mut SliceSink::new(&mut tiny12)).unwrap_err();
-            assert_eq!((fe.error, fe.consumed, fe.written), (H2Error::BufferTooSmall, 0, 0));
-            let out_f = cli.feed_frame_into(&s2c[pos..], &mut SliceSink::new(&mut exact13)).unwrap();
-            assert_eq!((out_f.event, out_f.written), (H2Event::PushPromiseCancelled { stream_id: sid3, promised_stream_id: p6 }, 13));
-            assert_eq!(parse_frame(&exact13, 16_384).unwrap().0, Frame::RstStream { stream_id: p6, error_code: ErrorCode::Cancel });
-            pos += out_f.consumed;
-            break;
+    let mut pos = 0;
+    while pos < s2c.len() {
+        if matches!(parse_frame(&s2c[pos..], 16_384).unwrap().0, Frame::Continuation { end_headers: true, .. }) {
+            pos += assert_cancelled_push_cap(&mut cli, &s2c[pos..], sid3, p6);
+        } else {
+            let out_m = cli.feed_frame_into(&s2c[pos..], &mut SliceSink::new(&mut [])).unwrap();
+            assert_eq!((out_m.event, out_m.written), (H2Event::ContinuationPending { stream_id: sid3 }, 0));
+            pos += out_m.consumed;
         }
-        let out_m = cli.feed_frame_into(&s2c[pos..], &mut SliceSink::new(&mut [])).unwrap();
-        assert_eq!((out_m.event, out_m.written), (H2Event::ContinuationPending { stream_id: sid3 }, 0));
-        pos += out_m.consumed;
     }
     assert_eq!(pos, s2c.len());
 }
@@ -402,8 +380,7 @@ fn server_push_reserved_remote_cap_prevents_client_oom_and_reclaims_capacity() {
 
     let (mut enc, mut next_pid) = (HpackEncoder::new(4096), 2u32);
     for i in 0..12u32 {
-        let path = format!("/asset-{i:03}.js");
-        let raw = pp_frame(&mut enc, sid, next_pid, &get_hdrs(b"oom.example", path.as_bytes()));
+        let raw = pp_frame(&mut enc, sid, next_pid, &get_hdrs(b"oom.example", format!("/asset-{i:03}.js").as_bytes()));
         let (ev, n) = cli.feed_frame(&raw).unwrap();
         assert!(n == raw.len() && matches!(ev, H2Event::PushPromise { promised_stream_id, .. } if promised_stream_id == next_pid));
         next_pid += 2;
@@ -411,8 +388,7 @@ fn server_push_reserved_remote_cap_prevents_client_oom_and_reclaims_capacity() {
     assert_eq!(cli.active_stream_count(), 13);
 
     for i in 12..20u32 {
-        let path = format!("/asset-{i:03}.js");
-        let raw = pp_frame(&mut enc, sid, next_pid, &get_hdrs(b"oom.example", path.as_bytes()));
+        let raw = pp_frame(&mut enc, sid, next_pid, &get_hdrs(b"oom.example", format!("/asset-{i:03}.js").as_bytes()));
         let mut reply = Vec::new();
         let fe = cli.feed_frame_into(&raw, &mut reply).unwrap_err();
         assert_eq!((fe.error, fe.consumed, cli.active_stream_count()), (H2Error::MaxConcurrentStreamsExceeded, raw.len(), 13));
@@ -424,7 +400,7 @@ fn server_push_reserved_remote_cap_prevents_client_oom_and_reclaims_capacity() {
     assert_eq!(cli.active_stream_count(), 12);
 
     let mut resp_blk = Vec::new();
-    enc.encode_into(&[(b":status", b"200")], &mut resp_blk);
+    enc.encode_into(STATUS_200, &mut resp_blk);
     assert!(matches!(cli.feed_frame(&hdr_f(4, true, true, &resp_blk)).unwrap().0, H2Event::Response { stream_id: 4, end_stream: true, .. }));
     assert_eq!(cli.active_stream_count(), 11);
 
@@ -447,7 +423,7 @@ fn server_push_reserved_remote_cap_prevents_client_oom_and_reclaims_capacity() {
             err => assert_eq!(err, H2Error::MaxConcurrentStreamsExceeded),
         }
     }
-    assert!(escalated, "sustained PUSH_PROMISE flood must escalate to RapidResetLimitExceeded");
+    assert!(escalated);
 }
 
 #[test]
@@ -455,7 +431,6 @@ fn server_push_interleaved_with_ping_does_not_bypass_control_frame_flood_guard()
     let (mut cli, mut srv) = handshake_push_enabled_with(H2Config::new().with_max_concurrent_streams(32).with_max_control_frames(6), H2Config::new());
     let sid = open_get_request(&mut cli, &mut srv, b"flood.example", b"/");
     let (mut enc, mut next_pid, mut hit_limit) = (HpackEncoder::new(4096), 2u32, false);
-
     for i in 0..12u8 {
         cli.feed_frame(&pp_frame(&mut enc, sid, next_pid, &get_hdrs(b"flood.example", b"/p"))).unwrap();
         next_pid += 2;
@@ -468,5 +443,5 @@ fn server_push_interleaved_with_ping_does_not_bypass_control_frame_flood_guard()
             other => panic!("unexpected ping result: {other:?}"),
         }
     }
-    assert!(hit_limit, "interleaving PUSH_PROMISE with PING must not bypass ControlFrameLimitExceeded");
+    assert!(hit_limit);
 }
