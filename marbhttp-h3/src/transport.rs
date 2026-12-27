@@ -432,8 +432,8 @@ impl OutStreamQueue {
         }
         Ok(total)
     }
-    fn flush_with<const IS_UNI: bool, T: QuicTransport>(
-        &mut self, transport: &mut T, mut get_prio: impl FnMut(u64) -> Option<(u8, bool)>, mut on_fin: impl FnMut(u64), mut on_drop: impl FnMut(u64),
+    fn flush_with<const IS_UNI: bool, T: QuicTransport, C>(
+        &mut self, transport: &mut T, ctx: &mut C, mut get_prio: impl FnMut(&C, u64) -> Option<(u8, bool)>, mut on_fin: impl FnMut(&mut C, u64), mut on_drop: impl FnMut(&mut C, u64),
     ) -> Result<usize, H3Error> {
         if self.entries.is_empty() {
             return Ok(0);
@@ -444,9 +444,9 @@ impl OutStreamQueue {
             let Some(sid) = self.unlink_prio_head(u) else {
                 break;
             };
-            let Some((actual_u_raw, incremental)) = get_prio(sid) else {
+            let Some((actual_u_raw, incremental)) = get_prio(ctx, sid) else {
                 let _ = self.take_entry(sid);
-                on_drop(sid);
+                on_drop(ctx, sid);
                 continue;
             };
             let actual_u = actual_u_raw.min(7) as usize;
@@ -490,13 +490,13 @@ impl OutStreamQueue {
                     } else {
                         let _ = self.take_entry(sid);
                         if had_fin {
-                            on_fin(sid);
+                            on_fin(ctx, sid);
                         }
                     }
                 }
                 Err(e) if e.is_stream_error() => {
                     let _ = self.take_entry(sid);
-                    on_drop(sid);
+                    on_drop(ctx, sid);
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -509,7 +509,7 @@ impl OutStreamQueue {
                         self.stalled_buf.push((u as u8, sid));
                     } else {
                         let _ = self.take_entry(sid);
-                        on_drop(sid);
+                        on_drop(ctx, sid);
                     }
                 }
             }
@@ -527,23 +527,19 @@ impl OutStreamQueue {
         conn.mark_wt_bidi_fin(sid, true);
     }
     fn flush_all_bidi<T: QuicTransport>(&mut self, transport: &mut T, conn: &mut H3Connection, out_state: &mut OutStreamTable) -> Result<usize, H3Error> {
-        let conn_ptr = core::cell::RefCell::new((conn, out_state));
-        self.flush_with::<false, T>(
+        let mut ctx = (conn, out_state);
+        self.flush_with::<false, T, _>(
             transport,
-            |sid| {
-                let p = conn_ptr.borrow().0.stream_priority(sid);
+            &mut ctx,
+            |ctx, sid| {
+                let p = ctx.0.stream_priority(sid);
                 Some((p.urgency, p.incremental))
             },
-            |sid| {
-                let mut g = conn_ptr.borrow_mut();
-                g.0.clear_stream_priority(sid);
-                g.0.mark_wt_bidi_fin(sid, true);
+            |ctx, sid| {
+                ctx.0.clear_stream_priority(sid);
+                ctx.0.mark_wt_bidi_fin(sid, true);
             },
-            |sid| {
-                let mut g = conn_ptr.borrow_mut();
-                let (c, os) = &mut *g;
-                Self::cleanup_failed_bidi(sid, c, os);
-            },
+            |ctx, sid| Self::cleanup_failed_bidi(sid, ctx.0, ctx.1),
         )
     }
 }
@@ -1479,11 +1475,10 @@ impl H3TransportDriver {
     fn flush_ext_uni_out_cold<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
         let seed = self.hash_seed;
         let mut q = core::mem::replace(&mut self.ext_mut().out_uni, OutStreamQueue::with_seed(seed));
-        let this = core::cell::RefCell::new(self);
-        let res = q.flush_with::<true, T>(
+        let res = q.flush_with::<true, T, _>(
             transport,
-            |sid| {
-                let drv = this.borrow();
+            self,
+            |drv, sid| {
                 if let Some(sess) = drv.ext.as_deref().and_then(|e| e.out_wt_uni.get(sid).copied())
                     && !drv.conn.is_webtransport_session(sess)
                 {
@@ -1492,10 +1487,10 @@ impl H3TransportDriver {
                     Some((0, false))
                 }
             },
-            |sid| this.borrow_mut().release_ext_uni_stream(sid, false),
-            |sid| this.borrow_mut().release_ext_uni_stream(sid, true),
+            |drv, sid| drv.release_ext_uni_stream(sid, false),
+            |drv, sid| drv.release_ext_uni_stream(sid, true),
         );
-        this.into_inner().ext_mut().out_uni = q;
+        self.ext_mut().out_uni = q;
         res
     }
     #[cold]
@@ -2199,9 +2194,13 @@ impl H3TransportDriver {
         let res = match event {
             TransportEvent::UniStreamClosed { stream_id } | TransportEvent::UniStreamReset { stream_id, .. } => self.conn.close_uni_stream(stream_id).map(|()| self.release_uni_stream(stream_id)),
             TransportEvent::UniStreamStopped { stream_id, .. } => {
-                bail_if!(stream_id > MAX_VARINT, H3Error::IdError);
-                bail_if!(self.is_local_critical_uni(stream_id), H3Error::ClosedCriticalStream);
-                self.close_non_critical_uni(stream_id)
+                if stream_id > MAX_VARINT {
+                    Err(H3Error::IdError)
+                } else if self.is_local_critical_uni(stream_id) {
+                    Err(H3Error::ClosedCriticalStream)
+                } else {
+                    self.close_non_critical_uni(stream_id)
+                }
             }
             TransportEvent::UniStreamData { stream_id, data, fin } => {
                 err_stream = Some((stream_id, true, fin));

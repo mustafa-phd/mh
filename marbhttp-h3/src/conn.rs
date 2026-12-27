@@ -31,8 +31,9 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
+    _swar::swar_out8,
     binary_http::{expected_response_body_len, is_forbidden_regular, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, parse_status, IntSet, OutboundHeaderValidator, OutboundMode},
-    host_valid, is_forbidden_trailer_name, parse_content_length, ByteSink, SecureConfig, SecureError, SliceSink,
+    host_valid, is_forbidden_trailer_name, parse_content_length, ByteSink, KnownHeader, SecureConfig, SecureError, SliceSink,
 };
 /// Endpoint role of an [`H3Connection`] (RFC 9114 §3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -2347,9 +2348,17 @@ impl H3Connection {
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (is_trailers, body_len, fin, track_prio): (bool, usize, bool, bool), out: &mut S, mut encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         let (is_client_req, req_m, base_prio) = self.prepare_outbound_ctx(stream_id, is_trailers, track_prio)?;
+        if STATIC
+            && let Some((written, checked)) = self.encoder.try_encode_framed_static_cached(headers, out, |meta| {
+                OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true))
+            })?
+        {
+            self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
+            return Ok((written, checked.expected_body, checked.is_info, checked.merged_prio));
+        }
         let mut val = Self::make_outbound_val(&self.config.header_security, self.peer_settings.max_field_section_size, req_m, base_prio, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true));
         let encoded = if STATIC {
-            self.encoder.encode_framed_static_fused(headers, out, encoder_stream_out.as_deref_mut(), &mut val)?
+            self.encoder.encode_framed_static_fused_miss(headers, out, encoder_stream_out.as_deref_mut(), &mut val)?
         } else {
             self.encoder.encode_framed_dyn_fused((stream_id, None), headers, out, encoder_stream_out.as_deref_mut(), &mut val, |_| Ok(()))?
         };
@@ -2380,14 +2389,11 @@ impl H3Connection {
         let (chunks, rem) = b.as_chunks::<8>();
         for &c in chunks {
             let w = u64::from_ne_bytes(c);
-            let lo = w & 0x7F7F_7F7F_7F7F_7F7F;
-            let ge_a = lo.wrapping_add(0x3F3F_3F3F_3F3F_3F3F);
-            let gt_z = lo.wrapping_add(0x2525_2525_2525_2525);
-            if ((ge_a & !gt_z & !w) & 0x8080_8080_8080_8080) != 0 {
+            if (!swar_out8(w & 0x7F7F_7F7F_7F7F_7F7F, b'A', b'Z') & !w & 0x8080_8080_8080_8080) != 0 {
                 return true;
             }
         }
-        rem.iter().any(|&c| c.wrapping_sub(b'A') < 26)
+        rem.iter().any(u8::is_ascii_uppercase)
     }
     #[inline]
     fn encode_header_map_fast<const N: usize, S: ByteSink + ?Sized>(
@@ -2396,11 +2402,11 @@ impl H3Connection {
         let mut stack_pairs: [(&[u8], &[u8]); N] = [(&[], &[]); N];
         let mut n = prefix.len();
         stack_pairs[..n].copy_from_slice(prefix);
-        for (name, value) in headers.iter() {
-            if skip_host && name.len() == 4 && name.eq_ignore_ascii_case(b"host") {
+        for (name, value, known, _) in headers._iter_outbound() {
+            if skip_host && known == Some(KnownHeader::Host) {
                 continue;
             }
-            if Self::has_ascii_upper(name) || n >= N {
+            if (known.is_none() && Self::has_ascii_upper(name)) || n >= N {
                 return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out);
             }
             stack_pairs[n] = (name, value);
@@ -2435,11 +2441,11 @@ impl H3Connection {
         for &(k, v) in prefix {
             entries.push((NameRef::Borrowed(k), v));
         }
-        for (name, value) in headers.iter() {
-            if skip_host && name.eq_ignore_ascii_case(b"host") {
+        for (name, value, known, _) in headers._iter_outbound() {
+            if skip_host && known == Some(KnownHeader::Host) {
                 continue;
             }
-            let nr = if Self::has_ascii_upper(name) {
+            let nr = if known.is_none() && Self::has_ascii_upper(name) {
                 let start = lower_buf.len();
                 lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
                 NameRef::Lower(start, lower_buf.len())
@@ -3264,48 +3270,49 @@ struct OutboundVal<'a, 'c> {
 }
 impl<'a> OutboundVal<'a, '_> {
     #[inline(always)]
-    fn check_body_len(&self, expected_body: Option<u64>, is_info: bool) -> Result<(), H3Error> {
-        if self.check_body {
+    fn check_body_len_raw(check_body: bool, body_len: usize, fin: bool, expected_body: Option<u64>, is_info: bool) -> Result<(), H3Error> {
+        if check_body {
             if is_info {
-                bail_if!(self.fin || self.body_len > 0, H3Error::FrameUnexpected);
+                bail_if!(fin || body_len > 0, H3Error::FrameUnexpected);
             } else if let Some(exp) = expected_body {
-                let b = self.body_len as u64;
-                bail_if!(b > exp || (self.fin && b != exp), H3Error::ContentLengthMismatch);
+                let b = body_len as u64;
+                bail_if!(b > exp || (fin && b != exp), H3Error::ContentLengthMismatch);
             }
         }
         Ok(())
     }
+    #[inline(always)]
+    fn check_body_len(&self, expected_body: Option<u64>, is_info: bool) -> Result<(), H3Error> {
+        Self::check_body_len_raw(self.check_body, self.body_len, self.fin, expected_body, is_info)
+    }
     #[inline]
-    fn finish_response(&self, c: u16, cl_opt: Option<u64>, merged_prio: Option<H3Priority>) -> Result<OutboundChecked<'a>, H3Error> {
-        bail_if!((c < 200 || c == 204 || (self.req_m == RequestMethod::Connect && (200..300).contains(&c))) && cl_opt.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
-        let (is_info, expected_body) = ((100..200).contains(&c), expected_response_body_len(c, cl_opt, self.req_m));
-        self.check_body_len(expected_body, is_info)?;
+    fn finish_response_raw(req_m: RequestMethod, (check_body, body_len, fin): (bool, usize, bool), c: u16, cl_opt: Option<u64>, merged_prio: Option<H3Priority>) -> Result<OutboundChecked<'a>, H3Error> {
+        bail_if!((c < 200 || c == 204 || (req_m == RequestMethod::Connect && (200..300).contains(&c))) && cl_opt.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
+        let (is_info, expected_body) = ((100..200).contains(&c), expected_response_body_len(c, cl_opt, req_m));
+        Self::check_body_len_raw(check_body, body_len, fin, expected_body, is_info)?;
         Ok(OutboundChecked { expected_body, is_info, is_2xx: (200..300).contains(&c), merged_prio, ..OutboundChecked::default() })
     }
-}
-impl<'a> OutboundValidator<'a> for OutboundVal<'a, '_> {
-    type Output = OutboundChecked<'a>;
+    #[inline]
+    fn finish_response(&self, c: u16, cl_opt: Option<u64>, merged_prio: Option<H3Priority>) -> Result<OutboundChecked<'a>, H3Error> {
+        Self::finish_response_raw(self.req_m, (self.check_body, self.body_len, self.fin), c, cl_opt, merged_prio)
+    }
     #[inline(always)]
-    fn check_cached(&self, m: OutboundMeta) -> Result<Option<Self::Output>, H3Error> {
-        if m.is_trailers != self.is_trailers
-            || m.is_client_req != self.is_client_req
-            || (self.track_prio && m.has_priority)
-            || self.hdr_len > self.cfg.max_headers
-            || (m.max_name as usize) > self.cfg.max_name
-            || (m.max_val as usize) > self.cfg.max_value
-        {
+    fn check_cached_raw(
+        m: OutboundMeta, cfg: &SecureConfig, peer_max: Option<u64>, req_m: RequestMethod, hdr_len: usize, (is_trailers, is_client_req, track_prio): (bool, bool, bool), (body_len, fin, check_body): (usize, bool, bool),
+    ) -> Result<Option<OutboundChecked<'a>>, H3Error> {
+        if m.is_trailers != is_trailers || m.is_client_req != is_client_req || (track_prio && m.has_priority) || hdr_len > cfg.max_headers || (m.max_name as usize) > cfg.max_name || (m.max_val as usize) > cfg.max_value {
             return Ok(None);
         }
-        bail_if!(self.peer_max.is_some_and(|limit| m.total_size > limit), H3Error::FieldSectionTooLarge);
-        if self.is_trailers {
+        bail_if!(peer_max.is_some_and(|limit| m.total_size > limit), H3Error::FieldSectionTooLarge);
+        if is_trailers {
             return Ok(Some(OutboundChecked::default()));
         }
-        if self.is_client_req {
-            if (m.path_len as usize) > self.cfg.max_target || (m.has_cl && m.cl > self.cfg.max_content_length) || (!m.has_auth_or_host && self.cfg.require_authority_or_host) {
+        if is_client_req {
+            if (m.path_len as usize) > cfg.max_target || (m.has_cl && m.cl > cfg.max_content_length) || (!m.has_auth_or_host && cfg.require_authority_or_host) {
                 return Ok(None);
             }
             let expected_body = m.has_cl.then_some(m.cl);
-            self.check_body_len(expected_body, false)?;
+            Self::check_body_len_raw(check_body, body_len, fin, expected_body, false)?;
             return Ok(Some(OutboundChecked {
                 method: Some(if m.method_code == 1 { RequestMethod::Head } else { RequestMethod::Other }),
                 expected_body,
@@ -3313,10 +3320,17 @@ impl<'a> OutboundValidator<'a> for OutboundVal<'a, '_> {
                 ..OutboundChecked::default()
             }));
         }
-        if m.has_cl && m.cl > self.cfg.max_content_length {
+        if m.has_cl && m.cl > cfg.max_content_length {
             return Ok(None);
         }
-        self.finish_response(m.status, m.has_cl.then_some(m.cl), None).map(Some)
+        Self::finish_response_raw(req_m, (check_body, body_len, fin), m.status, m.has_cl.then_some(m.cl), None).map(Some)
+    }
+}
+impl<'a> OutboundValidator<'a> for OutboundVal<'a, '_> {
+    type Output = OutboundChecked<'a>;
+    #[inline(always)]
+    fn check_cached(&self, m: OutboundMeta) -> Result<Option<Self::Output>, H3Error> {
+        Self::check_cached_raw(m, self.cfg, self.peer_max, self.req_m, self.hdr_len, (self.is_trailers, self.is_client_req, self.track_prio), (self.body_len, self.fin, self.check_body))
     }
     #[inline]
     fn step(&mut self, k: &'a [u8], v: &'a [u8], safe_reg: bool, safe_trl: bool) -> Result<OutboundStep, H3Error> {

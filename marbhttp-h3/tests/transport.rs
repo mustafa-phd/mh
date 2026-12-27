@@ -1485,3 +1485,15 @@ fn p1_a4290b52_send_extension_frame_hardening_and_wt_isolation() {
     let (mut drv_small, _) = mk_ext_drv(H3Config::new().with_max_total_buffered_bytes(16), false);
     assert_eq!(drv_small.send_extension_frame(&mut tr_cap, 0, ext_ty, &[b'z'; 64], false), Err(H3Error::FrameTooLarge));
 }
+
+#[test]
+fn p2_fdeb63ea_uni_stream_stopped_on_critical_stream_emits_connection_close() {
+    for crit_id in [3u64, 7, 11] {
+        let (mut drv, mut tr) = drv_tr(srv());
+        drv.open_local_control_stream(&mut tr, 3).unwrap();
+        drv.set_local_qpack_encoder_stream(7);
+        drv.set_local_qpack_decoder_stream(11);
+        assert_eq!(drv.process_event(&mut tr, TransportEvent::UniStreamStopped { stream_id: crit_id, error_code: H3ErrorCode::NoError }, |_, _| {}), Err(H3Error::ClosedCriticalStream));
+        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream], "critical uni stream {crit_id} must emit CONNECTION_CLOSE");
+    }
+}
