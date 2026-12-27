@@ -132,24 +132,31 @@ impl ExtensionsInner {
         table.rehash_keys(|old_i, new_i| next_entries[new_i] = entries[old_i].take());
         *entries = next_entries;
     }
+    #[inline(always)]
+    fn map_find(table: &KeyTable<false>, entries: &[Option<(TypeId, Box<dyn AnyClone>)>], tid: TypeId) -> Option<usize> {
+        if table.len == 0 {
+            return None;
+        }
+        table.find_by(hash_type_id(tid, table.seed), |i| entries[i].as_ref().is_some_and(|e| e.0 == tid))
+    }
+    #[inline(always)]
+    fn map_probe_or_grow(table: &mut KeyTable<false>, entries: &mut Vec<Option<(TypeId, Box<dyn AnyClone>)>>, tid: TypeId) -> (u64, usize, bool) {
+        let h = hash_type_id(tid, table.ensure_seed());
+        let (slot, existed) = match table.probe_insert_by(h, |i| entries[i].as_ref().is_some_and(|e| e.0 == tid)) {
+            Some(found) => found,
+            None => {
+                Self::grow_map(table, entries);
+                (find_empty_slot::<false>(&table.keys, table.seed, h), false)
+            }
+        };
+        (h, slot, existed)
+    }
     #[inline]
     fn get_any(&self, tid: TypeId) -> Option<&dyn Any> {
         match self {
-            Self::Small { entries, len, .. } => {
-                for slot in &entries[..*len as usize] {
-                    if let Some((id, val)) = slot
-                        && *id == tid
-                    {
-                        return Some(val.as_ref().as_any());
-                    }
-                }
-                None
-            }
+            Self::Small { entries, len, .. } => entries[..*len as usize].iter().find_map(|s| s.as_ref().filter(|(id, _)| *id == tid).map(|(_, v)| v.as_ref().as_any())),
             Self::Map { table, entries } => {
-                if table.len == 0 {
-                    return None;
-                }
-                let i = table.find_by(hash_type_id(tid, table.seed), |i| entries[i].as_ref().is_some_and(|e| e.0 == tid))?;
+                let i = Self::map_find(table, entries, tid)?;
                 entries[i].as_ref().map(|(_, v)| v.as_ref().as_any())
             }
         }
@@ -157,21 +164,9 @@ impl ExtensionsInner {
     #[inline]
     fn get_any_mut(&mut self, tid: TypeId) -> Option<&mut dyn Any> {
         match self {
-            Self::Small { entries, len, .. } => {
-                for slot in &mut entries[..*len as usize] {
-                    if let Some((id, val)) = slot
-                        && *id == tid
-                    {
-                        return Some(val.as_mut().as_any_mut());
-                    }
-                }
-                None
-            }
+            Self::Small { entries, len, .. } => entries[..*len as usize].iter_mut().find_map(|s| s.as_mut().filter(|(id, _)| *id == tid).map(|(_, v)| v.as_mut().as_any_mut())),
             Self::Map { table, entries } => {
-                if table.len == 0 {
-                    return None;
-                }
-                let i = table.find_by(hash_type_id(tid, table.seed), |i| entries[i].as_ref().is_some_and(|e| e.0 == tid))?;
+                let i = Self::map_find(table, entries, tid)?;
                 entries[i].as_mut().map(|(_, v)| v.as_mut().as_any_mut())
             }
         }
@@ -199,14 +194,7 @@ impl ExtensionsInner {
             self.promote_to_map();
         }
         let Self::Map { table, entries } = self else { unreachable!() };
-        let h = hash_type_id(tid, table.ensure_seed());
-        let (slot, existed) = match table.probe_insert_by(h, |i| entries[i].as_ref().is_some_and(|e| e.0 == tid)) {
-            Some(found) => found,
-            None => {
-                Self::grow_map(table, entries);
-                (find_empty_slot::<false>(&table.keys, table.seed, h), false)
-            }
-        };
+        let (h, slot, existed) = Self::map_probe_or_grow(table, entries, tid);
         if existed {
             entries[slot].replace((tid, val)).map(|(_, prev)| prev)
         } else {
@@ -242,14 +230,7 @@ impl ExtensionsInner {
             self.promote_to_map();
         }
         let Self::Map { table, entries } = self else { unreachable!() };
-        let h = hash_type_id(tid, table.ensure_seed());
-        let (slot, existed) = match table.probe_insert_by(h, |i| entries[i].as_ref().is_some_and(|e| e.0 == tid)) {
-            Some(found) => found,
-            None => {
-                Self::grow_map(table, entries);
-                (find_empty_slot::<false>(&table.keys, table.seed, h), false)
-            }
-        };
+        let (h, slot, existed) = Self::map_probe_or_grow(table, entries, tid);
         if !existed {
             let val: Box<dyn AnyClone> = Box::new(f.take().expect("unused closure")());
             table.keys[slot] = h;
@@ -277,10 +258,7 @@ impl ExtensionsInner {
                 None
             }
             Self::Map { table, entries } => {
-                if table.len == 0 {
-                    return None;
-                }
-                let i = table.find_by(hash_type_id(tid, table.seed), |i| entries[i].as_ref().is_some_and(|e| e.0 == tid))?;
+                let i = Self::map_find(table, entries, tid)?;
                 let removed = entries[i].take().map(|(_, v)| v);
                 table.delete_at(i, |dst, src| entries[dst] = entries[src].take());
                 removed

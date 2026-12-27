@@ -1702,23 +1702,7 @@ mod sfv_escape {
             (item.params.get(b"a"), item.params.get(b"b"), item.params.get(b"e"), item.params.get(b"f")),
             (Some(BareItem::Integer(1)), Some(BareItem::Integer(20)), Some(BareItem::Integer(5)), Some(BareItem::Integer(6)))
         );
-        let mut p8: Vec<ParamEntry<'_>> = (0..8)
-            .map(|i| {
-                (
-                    match i {
-                        0 => b"k0".as_slice(),
-                        1 => b"k1",
-                        2 => b"k2",
-                        3 => b"k3",
-                        4 => b"k4",
-                        5 => b"k5",
-                        6 => b"k6",
-                        _ => b"k7",
-                    },
-                    BareItem::Integer(i),
-                )
-            })
-            .collect();
+        let mut p8: Vec<ParamEntry<'_>> = [b"k0".as_slice(), b"k1", b"k2", b"k3", b"k4", b"k5", b"k6", b"k7"].into_iter().enumerate().map(|(i, k)| (k, BareItem::Integer(i as i64))).collect();
         p8.push((b"k3", BareItem::Integer(99)));
         let mut out = Vec::new();
         encode_params(&p8, &mut out).unwrap();
@@ -1959,48 +1943,29 @@ mod wave_46a_parity {
 
     #[test]
     fn header_map_ergonomics_eq_keys_len_and_utf8_accessors() {
-        let mut a = HeaderMap::new();
-        assert_eq!(a.keys_len(), 0);
-        a.insert(KnownHeader::Host, b"example.com").unwrap();
-        a.append(KnownHeader::SetCookie, b"a=1").unwrap();
-        a.append(KnownHeader::SetCookie, b"b=2").unwrap();
-        a.insert("X-Custom", b"hello").unwrap();
-        a.append("x-custom", b"world").unwrap();
-        assert_eq!(a.len(), 5);
-        assert_eq!(a.keys_len(), 3);
+        let build_map = |entries: &[(&[u8], &[u8])]| {
+            let mut m = HeaderMap::new();
+            for &(k, v) in entries {
+                m.append(k, v).unwrap();
+            }
+            m
+        };
+        let mut a = build_map(&[(b"host", b"example.com"), (b"set-cookie", b"a=1"), (b"set-cookie", b"b=2"), (b"X-Custom", b"hello"), (b"x-custom", b"world")]);
+        assert_eq!((a.len(), a.keys_len()), (5, 3));
 
         // UTF-8 helpers
-        assert_eq!(a.get_str(KnownHeader::Host), Some(Ok("example.com")));
-        assert_eq!(a.get_str(KnownHeader::UserAgent), None);
-        let cookies: Vec<_> = a.get_all_str(KnownHeader::SetCookie).collect();
-        assert_eq!(cookies, vec![Ok("a=1"), Ok("b=2")]);
+        assert_eq!((a.get_str(KnownHeader::Host), a.get_str(KnownHeader::UserAgent)), (Some(Ok("example.com")), None));
+        assert_eq!(a.get_all_str(KnownHeader::SetCookie).collect::<Vec<_>>(), vec![Ok("a=1"), Ok("b=2")]);
 
         // Non-UTF-8 value returns Some(Err(_))
         a.insert("X-Bin", [0x80, 0xff]).unwrap();
-        assert_eq!(a.keys_len(), 4);
-        assert!(matches!(a.get_str("x-bin"), Some(Err(_))));
         let bins: Vec<_> = a.get_all_str("X-Bin").collect();
-        assert_eq!(bins.len(), 1);
-        assert_eq!(bins[0].unwrap_err().valid_up_to(), 0);
+        assert!(a.keys_len() == 4 && matches!(a.get_str("x-bin"), Some(Err(_))) && bins.len() == 1 && bins[0].unwrap_err().valid_up_to() == 0);
 
         // PartialEq / Eq: order-independent keys, order-sensitive multi-values, case-insensitive names
-        let mut b = HeaderMap::new();
-        b.insert("x-bin", [0x80, 0xff]).unwrap();
-        b.insert("X-CUSTOM", b"hello").unwrap();
-        b.append("x-custom", b"world").unwrap();
-        b.append(KnownHeader::SetCookie, b"a=1").unwrap();
-        b.append(KnownHeader::SetCookie, b"b=2").unwrap();
-        b.insert(KnownHeader::Host, b"example.com").unwrap();
+        let mut b = build_map(&[(b"x-bin", &[0x80, 0xff]), (b"X-CUSTOM", b"hello"), (b"x-custom", b"world"), (b"set-cookie", b"a=1"), (b"set-cookie", b"b=2"), (b"host", b"example.com")]);
+        let c = build_map(&[(b"x-bin", &[0x80, 0xff]), (b"x-custom", b"world"), (b"x-custom", b"hello"), (b"set-cookie", b"a=1"), (b"set-cookie", b"b=2"), (b"host", b"example.com")]);
         assert_eq!(a, b);
-
-        // Multi-value order matters
-        let mut c = HeaderMap::new();
-        c.insert("x-bin", [0x80, 0xff]).unwrap();
-        c.insert("x-custom", b"world").unwrap();
-        c.append("x-custom", b"hello").unwrap();
-        c.append(KnownHeader::SetCookie, b"a=1").unwrap();
-        c.append(KnownHeader::SetCookie, b"b=2").unwrap();
-        c.insert(KnownHeader::Host, b"example.com").unwrap();
         assert_ne!(a, c);
 
         // keys_len tracks remove / retain / drain / clear

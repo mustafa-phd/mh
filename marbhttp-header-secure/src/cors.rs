@@ -856,25 +856,17 @@ impl CorsDecision<'_> {
         }
         let mut methods_stack = [0u8; 64];
         let methods_len = if !self.allow_methods.is_empty() {
+            const STD: [CorsMethod<'static>; 9] =
+                [CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch];
             let mut sink = crate::SliceSink::new(&mut methods_stack);
             let mut first = true;
-            for (bit, name) in [
-                (CorsMethod::Get.bit(), b"GET".as_slice()),
-                (CorsMethod::Head.bit(), b"HEAD"),
-                (CorsMethod::Post.bit(), b"POST"),
-                (CorsMethod::Put.bit(), b"PUT"),
-                (CorsMethod::Delete.bit(), b"DELETE"),
-                (CorsMethod::Connect.bit(), b"CONNECT"),
-                (CorsMethod::Options.bit(), b"OPTIONS"),
-                (CorsMethod::Trace.bit(), b"TRACE"),
-                (CorsMethod::Patch.bit(), b"PATCH"),
-            ] {
-                if (self.allow_methods.bits() & bit) != 0 {
+            for m in STD {
+                if self.allow_methods.contains(m) {
                     if !first {
                         let _ = sink.try_extend_from_slice(b", ");
                     }
                     first = false;
-                    let _ = sink.try_extend_from_slice(name);
+                    let _ = sink.try_extend_from_slice(m.as_bytes());
                 }
             }
             sink.len()

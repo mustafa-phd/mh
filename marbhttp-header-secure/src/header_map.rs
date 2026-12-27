@@ -352,9 +352,8 @@ pub struct VacantEntry<'a, K> {
 }
 type ValidatedHdr<'a> = (&'a [u8], &'a [u8], Option<KnownHeader>, bool);
 impl HeaderMap {
-    #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap."]
     #[inline]
-    pub const fn new() -> Self {
+    const fn from_table(custom_table: KeyTable<false>) -> Self {
         Self {
             buf: Vec::new(),
             entries: Vec::new(),
@@ -364,7 +363,7 @@ impl HeaderMap {
             wire_bytes: 0,
             known: None,
             known_mask: [0; 2],
-            custom_table: KeyTable::new(),
+            custom_table,
             custom_chains: Vec::new(),
             may_have_underscore: false,
             may_have_custom_uppercase: false,
@@ -374,27 +373,15 @@ impl HeaderMap {
             max_val_len: 0,
         }
     }
+    #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap."]
+    #[inline]
+    pub const fn new() -> Self {
+        Self::from_table(KeyTable::new())
+    }
     #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap, seeded explicitly with `seed` for custom-header hashing.\n\nIn `no_std` deployments without ASLR handling untrusted input, pass a CSPRNG-derived `seed` to prevent hash-flooding DoS on custom header names."]
     #[inline]
     pub const fn with_seed(seed: u64) -> Self {
-        Self {
-            buf: Vec::new(),
-            entries: Vec::new(),
-            order: IntrusiveList::EMPTY,
-            free_head: SLOT_NONE,
-            len: 0,
-            wire_bytes: 0,
-            known: None,
-            known_mask: [0; 2],
-            custom_table: KeyTable::with_seed(seed),
-            custom_chains: Vec::new(),
-            may_have_underscore: false,
-            may_have_custom_uppercase: false,
-            contiguous: true,
-            sec_mask: 0,
-            max_name_len: 0,
-            max_val_len: 0,
-        }
+        Self::from_table(KeyTable::with_seed(seed))
     }
     #[doc = "Creates an empty [`HeaderMap`] pre-allocated for at least `capacity` header entries."]
     #[inline]
@@ -709,17 +696,22 @@ impl HeaderMap {
             }
         }
     }
-    #[doc = "Removes all header entries while retaining allocated buffer capacity."]
     #[inline]
-    pub fn clear(&mut self) {
-        if self.len == 0 {
-            return;
+    fn reset_empty(&mut self, clear_tables: bool) {
+        if clear_tables {
+            self.clear_tables();
         }
-        self.clear_tables();
         (self.order, self.free_head, self.len, self.wire_bytes, self.may_have_underscore, self.may_have_custom_uppercase, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) =
             (IntrusiveList::EMPTY, SLOT_NONE, 0, 0, false, false, true, 0, 0, 0);
         self.entries.clear();
         self.buf.clear();
+    }
+    #[doc = "Removes all header entries while retaining allocated buffer capacity."]
+    #[inline]
+    pub fn clear(&mut self) {
+        if self.len != 0 {
+            self.reset_empty(true);
+        }
     }
     #[inline(always)]
     fn find_custom_slot(&self, name: &[u8]) -> Option<usize> {
@@ -786,10 +778,8 @@ impl HeaderMap {
     pub fn iter_with_indexing_modes(&self) -> HeaderMapIndexingIter<'_> {
         HeaderMapIndexingIter { map: self, cur: self.order.head().unwrap_or(ORDER_NONE), rem: self.len }
     }
-    #[doc = "Returns `true` if any entry for `key` is marked sensitive (ASCII case-insensitive)."]
     #[inline]
-    pub fn is_sensitive<K: HeaderKey>(&self, key: K) -> bool {
-        let mut cur = self.head_for(key);
+    fn chain_is_sensitive(&self, mut cur: u32) -> bool {
         while cur != SLOT_NONE {
             let e = self.entries[cur as usize];
             if e.is_sensitive() {
@@ -799,19 +789,43 @@ impl HeaderMap {
         }
         false
     }
-    #[doc = "Marks all existing entries for `key` as sensitive (`true`) or non-sensitive (`false`), returning `true` if `key` existed."]
     #[inline]
-    pub fn set_sensitive<K: HeaderKey>(&mut self, key: K, sensitive: bool) -> bool {
-        let mut cur = self.head_for(key);
-        if cur == SLOT_NONE {
-            return false;
-        }
+    fn chain_set_sensitive(&mut self, mut cur: u32, sensitive: bool) {
         while cur != SLOT_NONE {
             let e = &mut self.entries[cur as usize];
             e.set_sensitive(sensitive);
             cur = e.next_same();
         }
+    }
+    #[doc = "Returns `true` if any entry for `key` is marked sensitive (ASCII case-insensitive)."]
+    #[inline]
+    pub fn is_sensitive<K: HeaderKey>(&self, key: K) -> bool {
+        self.chain_is_sensitive(self.head_for(key))
+    }
+    #[doc = "Marks all existing entries for `key` as sensitive (`true`) or non-sensitive (`false`), returning `true` if `key` existed."]
+    #[inline]
+    pub fn set_sensitive<K: HeaderKey>(&mut self, key: K, sensitive: bool) -> bool {
+        let head = self.head_for(key);
+        if head == SLOT_NONE {
+            return false;
+        }
+        self.chain_set_sensitive(head, sensitive);
         true
+    }
+    #[inline]
+    fn promote_chain_head(&mut self, next_same: u32) {
+        let ns = self.entries[next_same as usize];
+        self.entries[next_same as usize].next_same = Slot::pack_next(ns.next_same(), true, ns.known_id(), ns.is_sensitive());
+    }
+    #[inline]
+    fn unlink_non_head(&mut self, mut prev: u32, cur: u32, next_same: u32) -> Option<u32> {
+        while prev != SLOT_NONE && self.entries[prev as usize].next_same() != cur {
+            prev = self.entries[prev as usize].next_same();
+        }
+        (prev != SLOT_NONE).then(|| {
+            self.entries[prev as usize].set_next_same(next_same);
+            prev
+        })
     }
     #[inline]
     fn unlink_single_slot(&mut self, cur: u32, e: Slot) {
@@ -832,22 +846,13 @@ impl HeaderMap {
                     if let Some(k) = self.known.as_mut() {
                         k[kid].0 = next_same;
                     }
-                    let ns = self.entries[next_same as usize];
-                    self.entries[next_same as usize].next_same = Slot::pack_next(ns.next_same(), true, ns.known_id(), ns.is_sensitive());
+                    self.promote_chain_head(next_same);
                 }
-            } else {
-                let mut prev = head;
-                while prev != SLOT_NONE && self.entries[prev as usize].next_same() != cur {
-                    prev = self.entries[prev as usize].next_same();
-                }
-                if prev != SLOT_NONE {
-                    self.entries[prev as usize].set_next_same(next_same);
-                    if cur == tail
-                        && let Some(k) = self.known.as_mut()
-                    {
-                        k[kid].1 = prev;
-                    }
-                }
+            } else if let Some(prev) = self.unlink_non_head(head, cur, next_same)
+                && cur == tail
+                && let Some(k) = self.known.as_mut()
+            {
+                k[kid].1 = prev;
             }
         } else {
             let n = e.name.as_slice(&self.buf);
@@ -860,20 +865,12 @@ impl HeaderMap {
                         self.custom_table.delete_at(slot, |dst, src| chains[dst] = chains[src]);
                     } else {
                         self.custom_chains[slot].0 = next_same;
-                        let ns = self.entries[next_same as usize];
-                        self.entries[next_same as usize].next_same = Slot::pack_next(ns.next_same(), true, ns.known_id(), ns.is_sensitive());
+                        self.promote_chain_head(next_same);
                     }
-                } else {
-                    let mut prev = head;
-                    while prev != SLOT_NONE && self.entries[prev as usize].next_same() != cur {
-                        prev = self.entries[prev as usize].next_same();
-                    }
-                    if prev != SLOT_NONE {
-                        self.entries[prev as usize].set_next_same(next_same);
-                        if cur == tail {
-                            self.custom_chains[slot].1 = prev;
-                        }
-                    }
+                } else if let Some(prev) = self.unlink_non_head(head, cur, next_same)
+                    && cur == tail
+                {
+                    self.custom_chains[slot].1 = prev;
                 }
             }
         }
@@ -905,18 +902,7 @@ impl HeaderMap {
             return;
         }
         if self.len == 0 {
-            self.clear_tables();
-            self.entries.clear();
-            self.buf.clear();
-            self.order = IntrusiveList::EMPTY;
-            self.free_head = SLOT_NONE;
-            self.wire_bytes = 0;
-            self.may_have_underscore = false;
-            self.may_have_custom_uppercase = false;
-            self.contiguous = true;
-            self.sec_mask = 0;
-            self.max_name_len = 0;
-            self.max_val_len = 0;
+            self.reset_empty(true);
         } else if self.should_compact() {
             self.compact();
         }
@@ -1284,9 +1270,7 @@ impl HeaderMap {
         }
         self.unlink_chain(head);
         if self.len == 0 {
-            self.entries.clear();
-            self.buf.clear();
-            (self.free_head, self.may_have_underscore, self.may_have_custom_uppercase, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) = (SLOT_NONE, false, false, true, 0, 0, 0);
+            self.reset_empty(false);
         } else if COMPACT {
             self.maybe_compact();
         }
@@ -1414,25 +1398,13 @@ impl<'a> OccupiedEntry<'a> {
     #[doc = "Returns `true` if any value in this entry is marked sensitive."]
     #[inline]
     pub fn is_sensitive(&self) -> bool {
-        let mut cur = self.chain().0;
-        while cur != SLOT_NONE {
-            let e = self.map.entries[cur as usize];
-            if e.is_sensitive() {
-                return true;
-            }
-            cur = e.next_same();
-        }
-        false
+        self.map.chain_is_sensitive(self.chain().0)
     }
     #[doc = "Marks all values in this entry as sensitive (`true`) or non-sensitive (`false`)."]
     #[inline]
     pub fn set_sensitive(&mut self, sensitive: bool) {
-        let mut cur = self.chain().0;
-        while cur != SLOT_NONE {
-            let e = &mut self.map.entries[cur as usize];
-            e.set_sensitive(sensitive);
-            cur = e.next_same();
-        }
+        let head = self.chain().0;
+        self.map.chain_set_sensitive(head, sensitive);
     }
     #[doc = "Removes all values associated with this entry from the map."]
     #[inline]

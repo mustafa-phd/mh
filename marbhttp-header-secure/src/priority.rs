@@ -279,8 +279,8 @@ pub mod sfv {
         }
     }
     #[inline]
-    fn is_valid_display_string(s: &[u8]) -> bool {
-        let (mut i, mut utf8) = (0usize, Utf8ByteStepper::new());
+    fn scan_display_string_end<const REQUIRE_QUOTE: bool>(s: &[u8], start: usize) -> Option<usize> {
+        let (mut i, mut utf8) = (start, Utf8ByteStepper::new());
         while i < s.len() {
             if utf8.is_complete() {
                 while i + 8 <= s.len() {
@@ -297,9 +297,10 @@ pub mod sfv {
                 }
             }
             let b = match s[i] {
+                b'"' if REQUIRE_QUOTE => return utf8.is_complete().then_some(i),
                 b'%' => {
-                    let Some(&[h0, h1]) = s.get(i + 1..i + 3) else { return false };
-                    let (Some(n0), Some(n1)) = (lower_hex_val(h0), lower_hex_val(h1)) else { return false };
+                    let [h0, h1] = *s.get(i + 1..i + 3)?.first_chunk::<2>()?;
+                    let (n0, n1) = (lower_hex_val(h0)?, lower_hex_val(h1)?);
                     i += 3;
                     (n0 << 4) | n1
                 }
@@ -307,13 +308,17 @@ pub mod sfv {
                     i += 1;
                     c
                 }
-                _ => return false,
+                _ => return None,
             };
             if !utf8.push(b) {
-                return false;
+                return None;
             }
         }
-        utf8.is_complete()
+        (!REQUIRE_QUOTE && utf8.is_complete()).then_some(i)
+    }
+    #[inline(always)]
+    fn is_valid_display_string(s: &[u8]) -> bool {
+        scan_display_string_end::<false>(s, 0).is_some()
     }
     #[inline]
     fn walk_raw_string<'a>(raw: &'a [u8], unescape: bool, err: SfvError, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), SfvError>) -> Result<(), SfvError> {
@@ -522,43 +527,9 @@ pub mod sfv {
                     ensure!(s.get(*i) == Some(&b'"'), SfvError::InvalidSyntax);
                     *i += 1;
                     let start = *i;
-                    let (mut j, mut utf8) = (start, Utf8ByteStepper::new());
-                    while j < s.len() {
-                        if utf8.is_complete() {
-                            while j + 8 <= s.len() {
-                                let w = read_le_u64(s, j);
-                                let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'%');
-                                if m != 0 {
-                                    j += (m.trailing_zeros() >> 3) as usize;
-                                    break;
-                                }
-                                j += 8;
-                            }
-                            if j == s.len() {
-                                return Err(SfvError::InvalidSyntax);
-                            }
-                        }
-                        match s[j] {
-                            b'"' => {
-                                ensure!(utf8.is_complete(), SfvError::InvalidSyntax);
-                                let out = &s[start..j];
-                                *i = j + 1;
-                                return Ok(BareItem::DisplayString(out));
-                            }
-                            b'%' => {
-                                let Some(&[h0, h1]) = s.get(j + 1..j + 3) else { return Err(SfvError::InvalidSyntax) };
-                                let (Some(n0), Some(n1)) = (lower_hex_val(h0), lower_hex_val(h1)) else { return Err(SfvError::InvalidSyntax) };
-                                ensure!(utf8.push((n0 << 4) | n1), SfvError::InvalidSyntax);
-                                j += 3;
-                            }
-                            c if (0x20..=0x7e).contains(&c) => {
-                                ensure!(utf8.push(c), SfvError::InvalidSyntax);
-                                j += 1;
-                            }
-                            _ => return Err(SfvError::InvalidSyntax),
-                        }
-                    }
-                    Err(SfvError::InvalidSyntax)
+                    let end = scan_display_string_end::<true>(s, start).ok_or(SfvError::InvalidSyntax)?;
+                    *i = end + 1;
+                    Ok(BareItem::DisplayString(&s[start..end]))
                 } else {
                     ensure!(*i < s.len(), SfvError::InvalidSyntax);
                     *i += 1;
@@ -1524,25 +1495,16 @@ impl ExtensiblePriority {
     #[doc = "Serializes this [`ExtensiblePriority`] into RFC 9218 Structured Fields wire bytes in `out` (omitting defaults)."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, SinkOverflow> {
-        let (u, mut buf) = (self.urgency.min(7), [0u8; 6]);
-        let len = match (u != Self::DEFAULT.urgency, self.incremental) {
-            (false, false) => 0,
-            (true, false) => {
-                buf[..3].copy_from_slice(&[b'u', b'=', b'0' + u]);
-                3
-            }
-            (false, true) => {
-                buf[0] = b'i';
-                1
-            }
-            (true, true) => {
-                buf[..6].copy_from_slice(&[b'u', b'=', b'0' + u, b',', b' ', b'i']);
-                6
-            }
+        let buf = [b'u', b'=', b'0' + self.urgency.min(7), b',', b' ', b'i'];
+        let sl = match (self.urgency.min(7) != Self::DEFAULT.urgency, self.incremental) {
+            (false, false) => &buf[..0],
+            (true, false) => &buf[..3],
+            (false, true) => &buf[5..6],
+            (true, true) => &buf[..6],
         };
-        if len > 0 {
-            out.try_extend_from_slice(&buf[..len])?;
+        if !sl.is_empty() {
+            out.try_extend_from_slice(sl)?;
         }
-        Ok(len)
+        Ok(sl.len())
     }
 }

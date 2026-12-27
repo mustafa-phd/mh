@@ -1500,7 +1500,7 @@ fn decode_pct_or_form_slow<const FORM: bool>(input: &[u8], first: usize, out: &m
     })
 }
 #[inline(always)]
-fn decoded_to_slice<'a>(input: &'a [u8], buf: &'a mut [u8], f: impl FnOnce(&'a [u8], &mut SliceSink<'a>) -> Result<Decoded<'a>, UriNormalizeError>) -> Result<&'a [u8], UriNormalizeError> {
+fn decoded_to_slice<'a, E>(input: &'a [u8], buf: &'a mut [u8], f: impl FnOnce(&'a [u8], &mut SliceSink<'a>) -> Result<Decoded<'a>, E>) -> Result<&'a [u8], E> {
     let mut sink = SliceSink::new(buf);
     match f(input, &mut sink)? {
         Decoded::Borrowed(s) => Ok(s),
@@ -1664,11 +1664,7 @@ pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet,
 #[doc = "Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe."]
 #[inline]
 pub fn percent_encode_slice<'a>(input: &'a [u8], set: EncodeSet, buf: &'a mut [u8]) -> Result<&'a [u8], SinkOverflow> {
-    let mut sink = SliceSink::new(buf);
-    match percent_encode(input, set, &mut sink)? {
-        Decoded::Borrowed(s) => Ok(s),
-        Decoded::Written(_) => Ok(sink.into_written()),
-    }
+    decoded_to_slice(input, buf, |i, s| percent_encode(i, set, s))
 }
 #[doc = "Percent-encodes `input`, returning [`Cow::Borrowed`] zero-copy when all bytes are safe or [`Cow::Owned`] when encoded."]
 #[cfg(feature = "alloc")]

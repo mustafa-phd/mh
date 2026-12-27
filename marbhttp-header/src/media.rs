@@ -364,26 +364,7 @@ impl<'a> MediaType<'a> {
 crate::impl_typed_header!(MediaType<'a>, MediaError, ContentType);
 impl fmt::Display for MediaType<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(core::str::from_utf8(self.ty).map_err(|_| fmt::Error)?)?;
-        f.write_str("/")?;
-        f.write_str(core::str::from_utf8(self.subtype).map_err(|_| fmt::Error)?)?;
-        if self.params.is_empty() {
-            return Ok(());
-        }
-        for (k, v) in self.params() {
-            f.write_str("; ")?;
-            f.write_str(core::str::from_utf8(k).map_err(|_| fmt::Error)?)?;
-            f.write_str("=")?;
-            let vs = core::str::from_utf8(v).map_err(|_| fmt::Error)?;
-            if !v.is_empty() && crate::simd::scan_token_end(v, 0) == v.len() {
-                f.write_str(vs)?;
-            } else {
-                f.write_str("\"")?;
-                f.write_str(vs)?;
-                f.write_str("\"")?;
-            }
-        }
-        Ok(())
+        self.write_to(|x| f.write_str(core::str::from_utf8(x).map_err(|_| fmt::Error)?))
     }
 }
 #[inline(always)]
