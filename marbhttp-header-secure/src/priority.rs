@@ -1377,19 +1377,20 @@ pub mod sfv {
     pub fn encode_list_members<S: ByteSink + ?Sized>(members: &[MemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
         encode_list_members_dyn(members, &mut crate::sink::DynSinkRef(out))
     }
-    #[inline(never)]
-    fn encode_dict_dyn(entries: &[DictEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, SfvError> {
+    #[inline]
+    fn encode_dict_slice<T>(entries: &[T], out: &mut dyn ByteSink, get_kv: impl Fn(&T) -> (&[u8], MemberEntry<'_>)) -> Result<usize, SfvError> {
         if out.is_unbounded() && !entries.is_empty() {
             out.reserve(entries.len() * 12);
         }
         write_atomic(out, |s| {
             write_dedup_iter(
-                entries.iter().enumerate().map(|(i, &(k, _, _))| {
+                entries.iter().enumerate().map(|(i, e)| {
+                    let k = get_kv(e).0;
                     ensure!(is_valid_key(k), SfvError::InvalidKey);
                     Ok((k, i))
                 }),
                 0usize,
-                |idx, k, i, o| write_dict_kv(idx, k, MemberEntry::Item(entries[i].1, entries[i].2), o),
+                |idx, k, i, o| write_dict_kv(idx, k, get_kv(&entries[i]).1, o),
                 s,
             )
         })
@@ -1397,29 +1398,12 @@ pub mod sfv {
     #[doc = "Transactionally serializes an RFC 9651 Dictionary of `(key, bare, params)` entries into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins)."]
     #[inline(always)]
     pub fn encode_dict<S: ByteSink + ?Sized>(entries: &[DictEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        encode_dict_dyn(entries, &mut crate::sink::DynSinkRef(out))
-    }
-    #[inline(never)]
-    fn encode_dict_members_dyn(entries: &[DictMemberEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, SfvError> {
-        if out.is_unbounded() && !entries.is_empty() {
-            out.reserve(entries.len() * 12);
-        }
-        write_atomic(out, |s| {
-            write_dedup_iter(
-                entries.iter().enumerate().map(|(i, &(k, _))| {
-                    ensure!(is_valid_key(k), SfvError::InvalidKey);
-                    Ok((k, i))
-                }),
-                0usize,
-                |idx, k, i, o| write_dict_kv(idx, k, entries[i].1, o),
-                s,
-            )
-        })
+        encode_dict_slice(entries, &mut crate::sink::DynSinkRef(out), |&(k, b, p)| (k, MemberEntry::Item(b, p)))
     }
     #[doc = "Transactionally serializes an RFC 9651 Dictionary supporting both items and inner lists into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins)."]
     #[inline(always)]
     pub fn encode_dict_members<S: ByteSink + ?Sized>(entries: &[DictMemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        encode_dict_members_dyn(entries, &mut crate::sink::DynSinkRef(out))
+        encode_dict_slice(entries, &mut crate::sink::DynSinkRef(out), |&(k, m)| (k, m))
     }
 }
 

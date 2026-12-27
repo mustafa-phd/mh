@@ -52,8 +52,8 @@ const FS_EXPECT_100: u32 = 1 << 16;
 const FS_BAD_CRLF: u32 = 1 << 17;
 pub(crate) const SEC_LEN_MASK_REQ: u32 = 0x2_44d0;
 pub(crate) const SEC_LEN_MASK_RESP: u32 = 0x2_4480;
-const SEC_HASH_MASK_REQ: u32 = 0x4_3248;
-const SEC_HASH_MASK_RESP: u32 = 0x4_2200;
+const SEC_HASH_MASK_REQ: u64 = (1 << 12) | (1 << 11) | (1 << 28) | (1 << 13) | (1 << 17) | (1 << 22) | (1 << 37);
+const SEC_HASH_MASK_RESP: u64 = (1 << 28) | (1 << 13) | (1 << 17) | (1 << 37);
 #[inline(always)]
 fn parse_cl_fast(vs: &[u8], max_cl: u64) -> Option<u64> {
     (vs.len().wrapping_sub(1) < 19).then(|| parse_cl_le19(vs).filter(|&v| v <= max_cl)).flatten()
@@ -355,60 +355,37 @@ impl FramingState {
             self.host_span = hs;
         }
     }
+    #[cold]
     #[inline(never)]
-    fn scan_fused_other<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl, allow_te_list): (u8, u16, u64, bool), (mut cl_val, mut rem, mut fl): (u64, u64, u8)) -> Option<(u64, u64, u8)> {
+    fn scan_fused_other<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (mut rem, fl): (u64, u8)) -> Option<(u64, u8)> {
         let (no, nl_u) = (hdr.name.off as usize, hdr.name.len as usize);
         let ns = pre.get(no..no + nl_u)?;
-        if nl_u == 14 && (ns[0] | 0x20) == b'c' {
-            if _swar::is_content_length_14(ns) {
-                if (fl & 4) != 0 || (IS_RESP && (code < 200 || code == 204)) {
-                    return None;
-                }
-                (fl, cl_val) = (fl | 4, parse_cl_fast(hdr.value.get(pre)?, max_cl)?);
-            }
-        } else if nl_u == 17 {
-            if _swar::is_transfer_encoding_17(ns) {
-                if (fl & 8) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) {
-                    return None;
-                }
-                if eq_ascii_7(hdr.value.get(pre)?, b"chun", b"nked") {
-                    fl |= 8;
-                } else if allow_te_list {
-                    rem |= 1u64 << idx;
-                } else {
-                    return None;
-                }
-            }
-        } else if IS_RESP {
+        if IS_RESP {
             if eq_ascii_7(ns, b"upgr", b"rade") {
                 rem |= 1u64 << idx;
             }
         } else {
             rem |= 1u64 << idx;
         }
-        Some((cl_val, rem, fl))
+        Some((rem, fl))
     }
     #[inline(always)]
     fn scan_fused_sec_hdr<const IS_RESP: bool>(
         pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl, allow_te): (u8, u16, u64, bool), (mut host_p, mut cl_val, mut rem, mut fl): (u64, u64, u64, u8),
     ) -> Option<(u64, u64, u64, u8)> {
         let (no, nl) = (hdr.name.off as usize, hdr.name.len as usize);
-        let ns = pre.get(no..no + nl)?;
+        let b0 = *pre.get(no)?;
         let hash_bits = if IS_RESP { SEC_HASH_MASK_RESP } else { SEC_HASH_MASK_REQ };
-        if nl == 17 {
-            if (ns[0] | 0x20) == b't' {
-                (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, (ver, code, max_cl, allow_te), (cl_val, rem, fl))?;
-            }
-        } else if ((hash_bits >> ((nl as u32) ^ ((ns[0] & 31) as u32))) & 1) != 0 {
+        if ((hash_bits >> (nl + ((b0 & 31) as usize))) & 1) != 0 {
             if !IS_RESP && nl == 4 {
-                if is_host_name_4(pre, no) {
+                if pre.len() >= no + 4 && is_host_name_4(pre, no) {
                     if (fl & 16) != 0 {
                         return None;
                     }
                     (fl, host_p) = (fl | 16, (hdr.value.off as u64) | ((hdr.value.len as u64) << 32));
                 }
             } else if nl == 10 {
-                if is_connection_name_10(pre, no) {
+                if pre.len() >= no + 10 && is_connection_name_10(pre, no) {
                     let cb = (match_conn_fast(hdr.value.get(pre)?) >> 13) as u8;
                     if (cb & 3) != 0 {
                         fl |= cb;
@@ -416,15 +393,38 @@ impl FramingState {
                         rem |= 1u64 << idx;
                     }
                 }
+            } else if nl == 14 && (b0 | 0x20) == b'c' {
+                let ns = pre.get(no..no + 14)?;
+                if _swar::is_content_length_14(ns) {
+                    if (fl & 4) != 0 || (IS_RESP && (code < 200 || code == 204)) {
+                        return None;
+                    }
+                    (fl, cl_val) = (fl | 4, parse_cl_fast(hdr.value.get(pre)?, max_cl)?);
+                }
+            } else if nl == 17 {
+                let ns = pre.get(no..no + 17)?;
+                if _swar::is_transfer_encoding_17(ns) {
+                    if (fl & 8) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) {
+                        return None;
+                    }
+                    if eq_ascii_7(hdr.value.get(pre)?, b"chun", b"nked") {
+                        fl |= 8;
+                    } else if allow_te {
+                        rem |= 1u64 << idx;
+                    } else {
+                        return None;
+                    }
+                }
             } else {
-                (cl_val, rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, (ver, code, max_cl, allow_te), (cl_val, rem, fl))?;
+                (rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, (rem, fl))?;
             }
         }
         Some((host_p, cl_val, rem, fl))
     }
     #[doc = "Fast masked header framing scan using a precomputed `sec_mask` from the SIMD fused pass (works identically in `std` and `no_std`)."]
     #[doc(hidden)]
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub fn _scan_fused_masked<const IS_RESP: bool>(pre: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
         if init.len() > 64 {
             return None;
@@ -458,13 +458,14 @@ impl FramingState {
         let len_bits = if IS_RESP { SEC_LEN_MASK_RESP } else { SEC_LEN_MASK_REQ };
         let (mut host_p, mut cl_val, mut rem, mut fl) = (0u64, 0u64, 0u64, 0u8);
         let cfg = (ver, code, g.max_content_length, g.allow_te_list);
+        let check_max_n = pre.len() > max_n;
         for (idx, &hdr) in init.iter().enumerate() {
             let nl = hdr.name.len as usize;
             if nl <= 17 {
                 if ((len_bits >> nl) & 1) != 0 {
                     (host_p, cl_val, rem, fl) = Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, cfg, (host_p, cl_val, rem, fl))?;
                 }
-            } else if nl > max_n {
+            } else if check_max_n && nl > max_n {
                 return None;
             }
         }
@@ -765,7 +766,7 @@ type FastScanFail = (usize, u32, u64, u64, u32, [u8; 16]);
 fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_name: usize, max_cl: u64, ver: u8) -> Result<(u32, u64, u64), FastScanFail> {
     let (lim16, lim2) = (buf.len() - 16, buf.len() - 2);
     let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut prev_end, mut name_acc) = (0u32, 0u64, 0u64, 0u32, no0, [0u8; 16]);
-    let (sec_len_bits, sec_hash_bits): (u32, u32) = if RESP { (SEC_LEN_MASK_RESP & 0xFFFF, SEC_HASH_MASK_RESP) } else { (SEC_LEN_MASK_REQ & 0xFFFF, SEC_HASH_MASK_REQ) };
+    let (sec_len_bits, sec_hash_bits): (u32, u64) = if RESP { (SEC_LEN_MASK_RESP & 0xFFFF, SEC_HASH_MASK_RESP) } else { (SEC_LEN_MASK_REQ & 0xFFFF, SEC_HASH_MASK_REQ) };
     for (idx, h) in hs.iter().enumerate() {
         let (prev_crlf, prev_acc) = (crlf_diff, name_acc);
         let (no, nl, vo, vl) = (h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize);
@@ -791,7 +792,7 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             let c = chunk16(buf, no);
             let mask = &LEN_MASK[nl];
             name_acc = or16(name_acc, if TRUSTED { us_mask16(c, mask) } else { bad_alnum_mask16(c, mask) });
-            if ((sec_len_bits >> nl) & 1) != 0 && ((sec_hash_bits >> ((nl as u32) ^ ((c[0] & 31) as u32))) & 1) != 0 {
+            if ((sec_len_bits >> nl) & 1) != 0 && ((sec_hash_bits >> (nl + ((c[0] & 31) as usize))) & 1) != 0 {
                 if !RESP && nl == 4 {
                     if is_host_name_4(buf, no) {
                         if (flags & FS_HOST) != 0 {

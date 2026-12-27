@@ -160,23 +160,12 @@ mod api_symmetry {
         for m in [Method::Post, Method::Connect, Method::Patch] {
             assert!(!m.is_idempotent(), "{m:?} should not be idempotent");
         }
-        assert_eq!(StatusCode::from_u16(99), None);
-        assert_eq!(StatusCode::from_u16(600), None);
-        let c100 = StatusCode::from_u16(100).unwrap();
-        let c199 = StatusCode::from_u16(199).unwrap();
-        let c200 = StatusCode::from_u16(200).unwrap();
-        let c299 = StatusCode::from_u16(299).unwrap();
-        let c300 = StatusCode::from_u16(300).unwrap();
-        let c304 = StatusCode::from_u16(304).unwrap();
-        let c399 = StatusCode::from_u16(399).unwrap();
-        let c400 = StatusCode::from_u16(400).unwrap();
-        let c499 = StatusCode::from_u16(499).unwrap();
-        let c500 = StatusCode::from_u16(500).unwrap();
-        let c599 = StatusCode::from_u16(599).unwrap();
-        assert_eq!((c100.as_u16(), c200.as_u16(), c304.as_u16(), c500.as_u16(), c599.as_u16()), (100, 200, 304, 500, 599));
-        assert!(c100.is_informational() && c199.is_informational() && !c200.is_informational());
-        assert!(!c299.is_redirection() && c300.is_redirection() && c304.is_redirection() && c399.is_redirection() && !c400.is_redirection());
-        assert!(!c499.is_server_error() && c500.is_server_error() && c599.is_server_error());
+        assert_eq!((StatusCode::from_u16(99), StatusCode::from_u16(600)), (None, None));
+        let sc = |c| StatusCode::from_u16(c).unwrap();
+        assert_eq!((sc(100).as_u16(), sc(200).as_u16(), sc(304).as_u16(), sc(500).as_u16(), sc(599).as_u16()), (100, 200, 304, 500, 599));
+        assert!(sc(100).is_informational() && sc(199).is_informational() && !sc(200).is_informational());
+        assert!(!sc(299).is_redirection() && sc(300).is_redirection() && sc(304).is_redirection() && sc(399).is_redirection() && !sc(400).is_redirection());
+        assert!(!sc(499).is_server_error() && sc(500).is_server_error() && sc(599).is_server_error());
     }
     #[test]
     fn content_range_and_http_date_format_without_lut() {
@@ -216,64 +205,19 @@ mod api_symmetry {
         let mut u2 = SliceSink::new(&mut u2_buf);
         p2.unescape_filename(&mut u2).unwrap();
         assert_eq!(u2.as_slice(), b"a \"b\" \\c.txt");
+        let base = ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None };
         let bad_cases: &[(ContentDisposition<'_>, DispositionError)] = &[
-            (ContentDisposition { kind: DispositionType::Other(b"att\r\nX: 1"), name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None }, DispositionError::ControlChar),
-            (ContentDisposition { kind: DispositionType::Other(b"bad type"), name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None }, DispositionError::InvalidType),
-            (ContentDisposition { kind: DispositionType::Attachment, name: Some(b"a\r\nX: 1"), name_quoted: false, filename: None, filename_quoted: false, filename_ext: None }, DispositionError::ControlChar),
-            (
-                ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(b"a.txt\r\nSet-Cookie: x=1"), filename_quoted: false, filename_ext: None },
-                DispositionError::ControlChar,
-            ),
-            (ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(b"a\x00.txt"), filename_quoted: false, filename_ext: None }, DispositionError::ControlChar),
-            (ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(b"a\n.txt"), filename_quoted: true, filename_ext: None }, DispositionError::ControlChar),
-            (
-                ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: Some(b"unescaped\"quote"), filename_quoted: true, filename_ext: None },
-                DispositionError::InvalidQuotedString,
-            ),
-            (
-                ContentDisposition {
-                    kind: DispositionType::Attachment,
-                    name: None,
-                    name_quoted: false,
-                    filename: None,
-                    filename_quoted: false,
-                    filename_ext: Some(ExtValue { charset: b"UTF-8\r\n", language: None, value: b"a.txt" }),
-                },
-                DispositionError::ControlChar,
-            ),
-            (
-                ContentDisposition {
-                    kind: DispositionType::Attachment,
-                    name: None,
-                    name_quoted: false,
-                    filename: None,
-                    filename_quoted: false,
-                    filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en\n"), value: b"a.txt" }),
-                },
-                DispositionError::ControlChar,
-            ),
-            (
-                ContentDisposition {
-                    kind: DispositionType::Attachment,
-                    name: None,
-                    name_quoted: false,
-                    filename: None,
-                    filename_quoted: false,
-                    filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%0D%0Ab.txt" }),
-                },
-                DispositionError::ControlChar,
-            ),
-            (
-                ContentDisposition {
-                    kind: DispositionType::Attachment,
-                    name: None,
-                    name_quoted: false,
-                    filename: None,
-                    filename_quoted: false,
-                    filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%00b.txt" }),
-                },
-                DispositionError::ControlChar,
-            ),
+            (ContentDisposition { kind: DispositionType::Other(b"att\r\nX: 1"), ..base }, DispositionError::ControlChar),
+            (ContentDisposition { kind: DispositionType::Other(b"bad type"), ..base }, DispositionError::InvalidType),
+            (ContentDisposition { name: Some(b"a\r\nX: 1"), ..base }, DispositionError::ControlChar),
+            (ContentDisposition { filename: Some(b"a.txt\r\nSet-Cookie: x=1"), ..base }, DispositionError::ControlChar),
+            (ContentDisposition { filename: Some(b"a\x00.txt"), ..base }, DispositionError::ControlChar),
+            (ContentDisposition { filename: Some(b"a\n.txt"), filename_quoted: true, ..base }, DispositionError::ControlChar),
+            (ContentDisposition { filename: Some(b"unescaped\"quote"), filename_quoted: true, ..base }, DispositionError::InvalidQuotedString),
+            (ContentDisposition { filename_ext: Some(ExtValue { charset: b"UTF-8\r\n", language: None, value: b"a.txt" }), ..base }, DispositionError::ControlChar),
+            (ContentDisposition { filename_ext: Some(ExtValue { charset: b"UTF-8", language: Some(b"en\n"), value: b"a.txt" }), ..base }, DispositionError::ControlChar),
+            (ContentDisposition { filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%0D%0Ab.txt" }), ..base }, DispositionError::ControlChar),
+            (ContentDisposition { filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%00b.txt" }), ..base }, DispositionError::ControlChar),
         ];
         for (cd, expected) in bad_cases {
             let mut out_arr = [0u8; 128];
@@ -947,42 +891,40 @@ mod perf_cliffs {
     }
     #[test]
     fn range_shift_64_overflow_wide_digits_and_short_fast_path() {
-        let mut out = [ByteRangeSpec::From(0); 8];
-        let n = parse_byte_ranges_into(b"bytes=0-9", &mut out).unwrap();
-        assert_eq!(&out[..n], &[ByteRangeSpec::FromTo(0, 9)]);
-        let n = parse_byte_ranges_into(b"bytes=0-0", &mut out).unwrap();
-        assert_eq!(&out[..n], &[ByteRangeSpec::FromTo(0, 0)]);
-        let n = parse_byte_ranges_into(b"bytes=-5", &mut out).unwrap();
-        assert_eq!(&out[..n], &[ByteRangeSpec::Suffix(5)]);
-        let n = parse_byte_ranges_into(b"bytes=10-", &mut out).unwrap();
-        assert_eq!(&out[..n], &[ByteRangeSpec::From(10)]);
-        let n = parse_byte_ranges_into(b"bytes=0-1, 2-3", &mut out).unwrap();
-        assert_eq!(&out[..n], &[ByteRangeSpec::FromTo(0, 1), ByteRangeSpec::FromTo(2, 3)]);
+        use ByteRangeSpec::*;
+        let mut out = [From(0); 8];
+        for &(inp, exp) in &[
+            (b"bytes=0-9".as_slice(), [FromTo(0, 9)].as_slice()),
+            (b"bytes=0-0", &[FromTo(0, 0)]),
+            (b"bytes=-5", &[Suffix(5)]),
+            (b"bytes=10-", &[From(10)]),
+            (b"bytes=0-1, 2-3", &[FromTo(0, 1), FromTo(2, 3)]),
+            (b"bytes=-0", &[Suffix(0)]),
+            (b"bytes=0-999999999999999999", &[FromTo(0, 999_999_999_999_999_999)]),
+            (b"bytes=1000000000-200000000000, -123456789012, 999999999999999999-", &[FromTo(1_000_000_000, 200_000_000_000), Suffix(123_456_789_012), From(999_999_999_999_999_999)]),
+        ] {
+            let n = parse_byte_ranges_into(inp, &mut out).unwrap();
+            assert_eq!(&out[..n], exp);
+        }
         assert_eq!(parse_byte_ranges_into(b"bytes=5-2", &mut out), Err(marbhttp_header::range::RangeError::InvalidBounds));
-        let n = parse_byte_ranges_into(b"bytes=-0", &mut out).unwrap();
-        assert_eq!(&out[..n], &[ByteRangeSpec::Suffix(0)]);
         assert_eq!(parse_byte_ranges_into(b"bytes=", &mut out), Err(marbhttp_header::range::RangeError::Empty));
         for pad in 0usize..12 {
             let mut hdr = b"bytes=0-1, 2-3, 4-5, 6-7, 8-9, 10-11, 12-13, 14-15, 16-17".to_vec();
             hdr.extend_from_slice(b", ");
             hdr.resize(hdr.len() + pad, b' ');
             hdr.extend_from_slice(b"18-19");
-            let mut specs = [ByteRangeSpec::From(0); 16];
+            let mut specs = [From(0); 16];
             assert_eq!(parse_byte_ranges_into(&hdr, &mut specs).unwrap(), 10, "len={}", hdr.len());
-            assert_eq!(specs[9], ByteRangeSpec::FromTo(18, 19));
+            assert_eq!(specs[9], FromTo(18, 19));
         }
         let exact69 = b"bytes=0-1, 2-3, 4-5, 6-7, 8-9, 10-11, 12-13, 14-15, 16-17, 18-19, 20-";
         assert_eq!(exact69.len(), 69);
-        let mut specs = [ByteRangeSpec::From(0); 16];
+        let mut specs = [From(0); 16];
         assert_eq!(parse_byte_ranges_into(exact69, &mut specs).unwrap(), 11);
-        assert_eq!(specs[10], ByteRangeSpec::From(20));
+        assert_eq!(specs[10], From(20));
         let trailing_comma = b"bytes=0-1, 2-3, 4-5, 6-7, 8-9, 10-11, 12-13, 14-15, 16-17, 18-19, 20-,";
         assert_eq!(trailing_comma.len(), 70);
         assert_eq!(parse_byte_ranges_into(trailing_comma, &mut specs), Err(marbhttp_header::range::RangeError::InvalidSyntax));
-        let n = parse_byte_ranges_into(b"bytes=0-999999999999999999", &mut out).unwrap();
-        assert_eq!(&out[..n], &[ByteRangeSpec::FromTo(0, 999_999_999_999_999_999)]);
-        let n = parse_byte_ranges_into(b"bytes=1000000000-200000000000, -123456789012, 999999999999999999-", &mut out).unwrap();
-        assert_eq!(&out[..n], &[ByteRangeSpec::FromTo(1_000_000_000, 200_000_000_000), ByteRangeSpec::Suffix(123_456_789_012), ByteRangeSpec::From(999_999_999_999_999_999)]);
     }
     #[test]
     fn short_non_get_methods_and_digit_headers() {
