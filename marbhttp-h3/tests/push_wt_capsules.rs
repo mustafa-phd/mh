@@ -513,18 +513,16 @@ mod push_wt {
     #[test]
     fn wave26d3_wt_capsule_error_scoping_post_close_and_child_purge() {
         assert_eq!((H3Error::CapsuleError.h3_error_code(), H3Error::CapsuleError.scope()), (H3ErrorCode::MessageError, H3ErrorScope::Stream));
-        let mut cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true).with_webtransport_max_sessions(4).with_enable_h3_datagram(true);
-        let mut srv = H3Connection::new_established(cfg);
-        srv.feed_control_frame(&mk_settings_frame(&[
+        let wt_cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true).with_webtransport_max_sessions(4).with_enable_h3_datagram(true);
+        let wt_sw = mk_settings_frame(&[
             H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
             H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
             H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 4 },
             H3Setting { id: H3SettingId::H3Datagram, value: 1 },
-        ]))
-        .unwrap();
-        let (mut enc, mut fs) = (QpackEncoder::new(0, true), Vec::new());
-        enc.encode_field_section(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt")], &mut fs, None);
-        let req = mk_frame(&H3Frame::Headers { encoded_field_section: &fs });
+        ]);
+        let mut srv = crate::common::srv_cfg(wt_cfg);
+        srv.feed_control_frame(&wt_sw).unwrap();
+        let req = crate::common::mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt")]);
         srv.feed_request_frame(0, &req, false).unwrap();
         let mut resp = Vec::new();
         srv.encode_headers(0, &[(b":status".as_slice(), b"200".as_slice())], &mut resp, None).unwrap();
@@ -557,17 +555,9 @@ mod push_wt {
         assert_eq!(srv.feed_capsule_data(4, b"nope", false, |_, _| {}), Err(H3Error::CapsuleError));
         assert!(srv.feed_capsule_data(4, b"", true, |_, _| {}).is_ok());
         // Outbound uni stream purged when session closes via driver.
-        cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true).with_webtransport_max_sessions(4).with_enable_h3_datagram(true);
-        let (mut sdrv, mut str_tr) = (H3TransportDriver::new(H3Connection::new_established(cfg)), MockTransport::default());
-        sdrv.connection_mut()
-            .feed_control_frame(&mk_settings_frame(&[
-                H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
-                H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
-                H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 4 },
-                H3Setting { id: H3SettingId::H3Datagram, value: 1 },
-            ]))
-            .unwrap();
-        sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req, fin: false }, |_, _| {}).unwrap();
+        let (mut sdrv, mut str_tr) = crate::common::drv_tr(crate::common::srv_cfg(wt_cfg));
+        sdrv.connection_mut().feed_control_frame(&wt_sw).unwrap();
+        crate::common::feed_bidi_ok(&mut sdrv, &mut str_tr, 0, &req, false).unwrap();
         sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], None, false).unwrap();
         sdrv.open_webtransport_uni_stream(&mut str_tr, 15, 0).unwrap();
         sdrv.reset_bidi_stream(0);

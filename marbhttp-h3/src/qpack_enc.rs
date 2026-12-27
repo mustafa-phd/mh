@@ -367,6 +367,10 @@ struct EncTemplate {
     sfx_hdr_len: u8,
     pfx_wire_len: u16,
     sfx_wire_len: u16,
+    var_name_len: u8,
+    var_name_wire_len: u8,
+    var_name: [u8; LIT_NAME_MAX],
+    var_name_wire: [u8; LIT_NAME_WIRE_MAX],
     last_var_hash: u64,
     kv: SecKv,
     wire: [u8; ENC_SEC_WIRE_MAX],
@@ -375,7 +379,21 @@ impl EncTemplate {
     #[cold]
     #[inline(never)]
     fn alloc_boxed() -> Box<Self> {
-        Box::new(Self { valid: false, use_huff: false, pfx_hdr_len: 0, sfx_hdr_len: 0, pfx_wire_len: 0, sfx_wire_len: 0, last_var_hash: 0, kv: SecKv::EMPTY, wire: [0; ENC_SEC_WIRE_MAX] })
+        Box::new(Self {
+            valid: false,
+            use_huff: false,
+            pfx_hdr_len: 0,
+            sfx_hdr_len: 0,
+            pfx_wire_len: 0,
+            sfx_wire_len: 0,
+            var_name_len: 0,
+            var_name_wire_len: 0,
+            var_name: [0; LIT_NAME_MAX],
+            var_name_wire: [0; LIT_NAME_WIRE_MAX],
+            last_var_hash: 0,
+            kv: SecKv::EMPTY,
+            wire: [0; ENC_SEC_WIRE_MAX],
+        })
     }
 }
 #[repr(C, align(64))]
@@ -408,6 +426,11 @@ struct DynSecCache {
     tpl_pfx_wire_len: u8,
     tpl_sfx_wire_len: u8,
     tpl_refs_len: u8,
+    tpl_var_name_len: u8,
+    tpl_var_name_wire_len: u8,
+    tpl_var_use_huff: bool,
+    tpl_var_name: [u8; LIT_NAME_MAX],
+    tpl_var_name_wire: [u8; LIT_NAME_WIRE_MAX],
     tpl_refs: [u64; ENC_SEC_HDR_MAX],
     tpl_wire: [u8; 40],
     tpl_kv: SecKv,
@@ -471,6 +494,11 @@ impl DynSecCache {
             tpl_pfx_wire_len: 0,
             tpl_sfx_wire_len: 0,
             tpl_refs_len: 0,
+            tpl_var_name_len: 0,
+            tpl_var_name_wire_len: 0,
+            tpl_var_use_huff: false,
+            tpl_var_name: [0; LIT_NAME_MAX],
+            tpl_var_name_wire: [0; LIT_NAME_WIRE_MAX],
             tpl_refs: [0; ENC_SEC_HDR_MAX],
             tpl_wire: [0; 40],
             tpl_kv: SecKv::EMPTY,
@@ -504,17 +532,21 @@ fn eq_kv(a: &[u8], b: &[u8]) -> bool {
     eq_bytes_swar(a, b)
 }
 #[inline(always)]
+fn kv_matches_one(kv: &SecKv, meta: (u16, u8, u8), (name, value): (&[u8], &[u8])) -> bool {
+    let (o, nlu, vlu) = (meta.0 as usize, meta.1 as usize, meta.2 as usize);
+    if name.len() != nlu || value.len() != vlu {
+        return false;
+    }
+    let Some(pair) = kv.bytes.get(o..o + nlu + vlu) else {
+        return false;
+    };
+    let (sn, sv) = pair.split_at(nlu);
+    eq_kv(sn, name) && eq_kv(sv, value)
+}
+#[inline(always)]
 fn kv_matches_at(kv: &SecKv, start_idx: usize, headers: &[(&[u8], &[u8])]) -> bool {
-    for (&(off, nl, vl), &(name, value)) in kv.meta[start_idx..].iter().zip(headers) {
-        let (o, nlu, vlu) = (off as usize, nl as usize, vl as usize);
-        if name.len() != nlu || value.len() != vlu {
-            return false;
-        }
-        let Some(pair) = kv.bytes.get(o..o + nlu + vlu) else {
-            return false;
-        };
-        let (sn, sv) = pair.split_at(nlu);
-        if !eq_kv(sn, name) || !eq_kv(sv, value) {
+    for (&meta, &hdr) in kv.meta[start_idx..].iter().zip(headers) {
+        if !kv_matches_one(kv, meta, hdr) {
             return false;
         }
     }
@@ -522,7 +554,10 @@ fn kv_matches_at(kv: &SecKv, start_idx: usize, headers: &[(&[u8], &[u8])]) -> bo
 }
 #[inline(always)]
 fn kv_matches(kv: &SecKv, headers: &[(&[u8], &[u8])]) -> bool {
-    kv_matches_at(kv, 0, headers)
+    let Some((&last, init)) = headers.split_last() else {
+        return true;
+    };
+    kv.meta.get(init.len()).is_some_and(|&m| kv_matches_one(kv, m, last)) && kv_matches_at(kv, 0, init)
 }
 #[inline(always)]
 fn kv_matches_split(kv: &SecKv, pfx: &[(&[u8], &[u8])], sfx: &[(&[u8], &[u8])]) -> bool {
@@ -1346,18 +1381,21 @@ impl QpackEncoder {
                 let mut skip_mixed_warm = false;
                 if headers.len() >= 2
                     && headers.len() <= ENC_SEC_HDR_MAX + 1
-                    && let Some(ds) = self.dyn_sec.as_deref()
-                    && ds.tpl_valid
-                    && ds.tpl_sig == self.dynamic.sig()
-                    && let (pn, sn) = (ds.tpl_pfx_hdr_len as usize, ds.tpl_sfx_hdr_len as usize)
-                    && pn + 1 + sn == headers.len()
-                    && (!has_enc_stream || ds.tpl_drain_ok)
-                    && (ds.tpl_ric == 0 || ds.tpl_ric <= max_abs)
-                    && kv_matches_split(&ds.tpl_kv, &headers[..pn], &headers[pn + 1..])
+                    && self.dyn_sec.as_deref().is_some_and(|ds| {
+                        ds.tpl_valid
+                            && ds.tpl_sig == self.dynamic.sig()
+                            && (ds.tpl_pfx_hdr_len as usize) + 1 + (ds.tpl_sfx_hdr_len as usize) == headers.len()
+                            && (!has_enc_stream || ds.tpl_drain_ok)
+                            && (ds.tpl_ric == 0 || ds.tpl_ric <= max_abs)
+                            && kv_matches_split(&ds.tpl_kv, &headers[..ds.tpl_pfx_hdr_len as usize], &headers[ds.tpl_pfx_hdr_len as usize + 1..])
+                    })
+                    && let Some(ds) = self.dyn_sec.take()
                 {
-                    let (pwl, swl, ric, min_ref, rlen, refs, twire) = (ds.tpl_pfx_wire_len as usize, ds.tpl_sfx_wire_len as usize, ds.tpl_ric, ds.tpl_min_ref, ds.tpl_refs_len as usize, ds.tpl_refs, ds.tpl_wire);
-                    match self.emit_dyn_tpl_slot(framed, stream_id, (&twire[..pwl], &twire[pwl..pwl + swl], &refs[..rlen]), headers[pn], (ric, min_ref, max_abs, drain_before, has_enc_stream), field_section_out) {
-                        Some(Ok(res)) => return res,
+                    let pn = ds.tpl_pfx_hdr_len as usize;
+                    let res = self.emit_dyn_tpl_slot(framed, stream_id, &ds, headers[pn], (max_abs, drain_before, has_enc_stream), field_section_out);
+                    self.dyn_sec = Some(ds);
+                    match res {
+                        Some(Ok(r)) => return r,
                         Some(Err(())) => skip_mixed_warm = true,
                         None => {}
                     }
@@ -1423,12 +1461,33 @@ impl QpackEncoder {
         }
         let swl = wpos - pwl;
         let drain_ok = drain_before == 0 || min_ref >= drain_before;
+        let (vname, _) = headers[var_idx];
+        let (mut vname_buf, mut vname_wire) = ([0u8; LIT_NAME_MAX], [0u8; LIT_NAME_WIRE_MAX]);
+        let (vnl, vnwl) = if self.dynamic.find_name_fast(vname, u64::MAX).is_none() { Self::cache_var_name_wire(vname, self.use_huffman, &mut vname_buf, &mut vname_wire) } else { (0, 0) };
+        let use_huff = self.use_huffman;
         let ds = self.dyn_sec.get_or_insert_with(DynSecCache::alloc_boxed);
         if !store_kv_split(&mut ds.tpl_kv, &headers[..var_idx], &headers[var_idx + 1..]) {
             return;
         }
-        (ds.tpl_sig, ds.tpl_ric, ds.tpl_min_ref, ds.tpl_drain_ok, ds.tpl_valid, ds.tpl_pfx_hdr_len, ds.tpl_sfx_hdr_len, ds.tpl_pfx_wire_len, ds.tpl_sfx_wire_len, ds.tpl_refs_len, ds.tpl_refs, ds.tpl_wire) =
-            (self.dynamic.sig(), ric, min_ref, drain_ok, true, var_idx as u8, (headers.len() - 1 - var_idx) as u8, pwl as u8, swl as u8, rlen as u8, refs, wire);
+        (
+            ds.tpl_sig,
+            ds.tpl_ric,
+            ds.tpl_min_ref,
+            ds.tpl_drain_ok,
+            ds.tpl_valid,
+            ds.tpl_pfx_hdr_len,
+            ds.tpl_sfx_hdr_len,
+            ds.tpl_pfx_wire_len,
+            ds.tpl_sfx_wire_len,
+            ds.tpl_refs_len,
+            ds.tpl_var_name_len,
+            ds.tpl_var_name_wire_len,
+            ds.tpl_var_use_huff,
+            ds.tpl_var_name,
+            ds.tpl_var_name_wire,
+            ds.tpl_refs,
+            ds.tpl_wire,
+        ) = (self.dynamic.sig(), ric, min_ref, drain_ok, true, var_idx as u8, (headers.len() - 1 - var_idx) as u8, pwl as u8, swl as u8, rlen as u8, vnl, vnwl, use_huff, vname_buf, vname_wire, refs, wire);
     }
     #[inline(never)]
     fn emit_dyn_literal_fixed(
@@ -1483,31 +1542,27 @@ impl QpackEncoder {
     }
     #[inline(never)]
     fn emit_dyn_tpl_slot(
-        &mut self, framed: bool, stream_id: Option<u64>, (pwire, swire, prefs): (&[u8], &[u8], &[u64]), (name, value): (&[u8], &[u8]), (mut ric, min_ref, max_abs, drain_before, can_insert): (u64, u64, u64, u64, bool),
-        field_section_out: &mut dyn ByteSink,
+        &mut self, framed: bool, stream_id: Option<u64>, ds: &DynSecCache, (name, value): (&[u8], &[u8]), (max_abs, drain_before, can_insert): (u64, u64, bool), field_section_out: &mut dyn ByteSink,
     ) -> Option<Result<Result<usize, H3Error>, ()>> {
-        const BUF_N: usize = 160;
+        const BUF_N: usize = 128;
         const BODY_START: usize = 8;
+        let (pwl, swl, rlen) = (ds.tpl_pfx_wire_len as usize, ds.tpl_sfx_wire_len as usize, ds.tpl_refs_len as usize);
+        let (pwire, swire, prefs) = (&ds.tpl_wire[..pwl], &ds.tpl_wire[pwl..pwl + swl], &ds.tpl_refs[..rlen]);
+        let (mut ric, min_ref) = (ds.tpl_ric, ds.tpl_min_ref);
         let (base, cap, cur_size, mut buf) = (self.dynamic.insert_count(), self.dynamic.capacity(), self.dynamic.size(), [0u8; BUF_N]);
-        if BODY_START + pwire.len() + swire.len() + 2 > BUF_N {
+        if BODY_START + pwl + swl + 2 > BUF_N {
             return None;
         }
-        copy_short_inline(&mut buf[BODY_START..BODY_START + pwire.len()], pwire);
-        let mut pos = BODY_START + pwire.len();
-        let mut sec = SectionRef::new(0);
-        if stream_id.is_some() {
-            for &a in prefs {
-                sec.push(a);
-            }
-        }
-        let (mode, pair_hash, mut matched_slot) = (effective_indexing_mode(name, IndexingMode::Indexed), seeded_hash_pair(self.dynamic.hash_seed(), name, value), false);
+        copy_short_inline(&mut buf[BODY_START..BODY_START + pwl], pwire);
+        let mut pos = BODY_START + pwl;
+        let vn_hit = ds.tpl_var_name_wire_len != 0 && ds.tpl_var_use_huff == self.use_huffman && (ds.tpl_var_name_len as usize) == name.len() && eq_bytes_swar(&ds.tpl_var_name[..name.len()], name);
+        let (mode, pair_hash, mut matched_slot, mut extra_ref) =
+            (if vn_hit { IndexingMode::Indexed } else { effective_indexing_mode(name, IndexingMode::Indexed) }, seeded_hash_pair(self.dynamic.hash_seed(), name, value), false, None);
         if mode == IndexingMode::Indexed {
             if let Some(abs) = self.dynamic.find_exact_fast_hashed(pair_hash, name, value, max_abs).filter(|&a| a >= drain_before) {
                 let rel = base - abs - 1;
                 ric = ric.max(abs + 1);
-                if stream_id.is_some() {
-                    sec.push(abs);
-                }
+                extra_ref = Some(abs);
                 if !push_short_prefixed(&mut buf, &mut pos, rel, 63, 0x80) {
                     return None;
                 }
@@ -1522,22 +1577,76 @@ impl QpackEncoder {
                 }
             }
         }
-        if !matched_slot && !self.emit_dyn_literal_fixed(&mut buf, &mut pos, (name, value, mode), static_lookup(name, value), (base, max_abs, stream_id.is_some()), (&mut ric, &mut sec)) {
-            return None;
+        if !matched_slot {
+            if vn_hit {
+                let vnwl = ds.tpl_var_name_wire_len as usize;
+                if pos + vnwl > BUF_N {
+                    return None;
+                }
+                copy_short_inline(&mut buf[pos..pos + vnwl], &ds.tpl_var_name_wire[..vnwl]);
+                pos += vnwl;
+                if !push_str_slice(&mut buf, &mut pos, value, (127, 0x80, 0x00), self.use_huffman) {
+                    return None;
+                }
+            } else {
+                let mut sec = SectionRef::new(0);
+                if !self.emit_dyn_literal_fixed(&mut buf, &mut pos, (name, value, mode), static_lookup(name, value), (base, max_abs, stream_id.is_some()), (&mut ric, &mut sec)) {
+                    return None;
+                }
+                if sec.inline_len > 0 {
+                    extra_ref = Some(sec.inline_refs[0]);
+                }
+            }
         }
         if !swire.is_empty() {
-            if pos + swire.len() > BUF_N {
+            if pos + swl > BUF_N {
                 return None;
             }
-            copy_short_inline(&mut buf[pos..pos + swire.len()], swire);
-            pos += swire.len();
+            copy_short_inline(&mut buf[pos..pos + swl], swire);
+            pos += swl;
+        }
+        let total_refs = rlen + usize::from(extra_ref.is_some());
+        if total_refs <= INLINE_SECTION_REFS {
+            let written = match self.write_fixed_dyn_wire(framed, (&mut buf, BODY_START, pos), (base, ric), field_section_out)? {
+                Ok(w) => w,
+                Err(e) => return Some(Ok(Err(e))),
+            };
+            if let Some(sid) = stream_id.filter(|_| ric > 0) {
+                let mut all_refs = [0u64; INLINE_SECTION_REFS];
+                all_refs[..rlen].copy_from_slice(prefs);
+                if let Some(a) = extra_ref {
+                    all_refs[rlen] = a;
+                }
+                self.record_inline_section_refs(sid, ric, &all_refs[..total_refs]);
+            }
+            return Some(Ok(Ok(written)));
+        }
+        let mut sec = SectionRef::new(0);
+        if stream_id.is_some() {
+            for &a in prefs {
+                sec.push(a);
+            }
+            if let Some(a) = extra_ref {
+                sec.push(a);
+            }
         }
         self.finish_fixed_dyn_buf(framed, stream_id, (&mut buf, BODY_START, pos), (base, ric, &mut sec), field_section_out).map(Ok)
     }
-    #[inline(never)]
-    fn finish_fixed_dyn_buf(
-        &mut self, framed: bool, stream_id: Option<u64>, (buf, body_start, pos): (&mut [u8], usize, usize), (base, ric, sec): (u64, u64, &mut SectionRef), field_section_out: &mut dyn ByteSink,
-    ) -> Option<Result<usize, H3Error>> {
+    #[inline(always)]
+    fn record_inline_section_refs(&mut self, sid: u64, ric: u64, rslice: &[u64]) {
+        for &a in rslice {
+            self.dynamic.add_ref(a);
+        }
+        if !self.try_record_inline(sid, ric, rslice) {
+            let mut sec = SectionRef::new(ric);
+            for &a in rslice {
+                sec.push(a);
+            }
+            self.record_section_refs_slow(sid, ric, sec);
+        }
+    }
+    #[inline(always)]
+    fn write_fixed_dyn_wire(&self, framed: bool, (buf, body_start, pos): (&mut [u8], usize, usize), (base, ric): (u64, u64), out: &mut dyn ByteSink) -> Option<Result<usize, H3Error>> {
         let (enc_ric, delta) = if ric == 0 { (0u64, 0u64) } else { (encode_required_insert_count(ric, self.peer_max_table_capacity), base - ric) };
         if enc_ric >= 255 || delta >= 127 {
             return None;
@@ -1545,8 +1654,14 @@ impl QpackEncoder {
         let pstart = body_start - 2;
         (buf[pstart], buf[pstart + 1]) = (enc_ric as u8, delta as u8);
         let ws = if framed { prepend_headers_prefix(buf, pstart, pos - pstart) } else { pstart };
-        let written = match field_section_out.try_extend_from_slice(&buf[ws..pos]).map_err(H3Error::from) {
-            Ok(()) => pos - ws,
+        Some(out.try_extend_from_slice(&buf[ws..pos]).map(|()| pos - ws).map_err(H3Error::from))
+    }
+    #[inline(never)]
+    fn finish_fixed_dyn_buf(
+        &mut self, framed: bool, stream_id: Option<u64>, (buf, body_start, pos): (&mut [u8], usize, usize), (base, ric, sec): (u64, u64, &mut SectionRef), field_section_out: &mut dyn ByteSink,
+    ) -> Option<Result<usize, H3Error>> {
+        let written = match self.write_fixed_dyn_wire(framed, (buf, body_start, pos), (base, ric), field_section_out)? {
+            Ok(w) => w,
             Err(e) => return Some(Err(e)),
         };
         if let Some(sid) = stream_id.filter(|_| ric > 0) {
@@ -1893,25 +2008,24 @@ impl QpackEncoder {
         if let Some((tag, idx, is_long, extra_flags)) = cache_key
             && !flushed
         {
-            let (nl, vl, wl) = (name.len(), value.len(), pos - start);
-            if is_long {
-                if wl <= LONG_LIT_WIRE_MAX {
-                    let slot = &mut cache.long_slots.get_or_insert_with(|| boxed_array(EncodeLitCache::EMPTY_LONG))[idx];
-                    slot.meta = tag | ((wl as u32) << 16) | extra_flags;
-                    slot.name[..nl].copy_from_slice(name);
-                    slot.val[..vl].copy_from_slice(value);
-                    slot.wire[..wl].copy_from_slice(&cache.stage[start..pos]);
-                }
-            } else if wl <= LIT_CACHE_WIRE_MAX {
+            let (nl, vl, wl, meta) = (name.len(), value.len(), pos - start, tag | (((pos - start) as u32) << 16) | extra_flags);
+            let wire = &cache.stage[start..pos];
+            if is_long && wl <= LONG_LIT_WIRE_MAX {
+                let slot = &mut cache.long_slots.get_or_insert_with(|| boxed_array(EncodeLitCache::EMPTY_LONG))[idx];
+                slot.meta = meta;
+                slot.name[..nl].copy_from_slice(name);
+                slot.val[..vl].copy_from_slice(value);
+                slot.wire[..wl].copy_from_slice(wire);
+            } else if !is_long && wl <= LIT_CACHE_WIRE_MAX {
                 let admit_sig = tag ^ (seed as u32) ^ ((name[nl - 1] as u32) << 16) ^ ((value[vl - 1] as u32) << 24) | 1;
                 if cache.lit_admit[idx] != admit_sig {
                     cache.lit_admit[idx] = admit_sig;
                 } else {
                     let slot = &mut cache.slots[idx];
-                    slot.meta = tag | ((wl as u32) << 16) | extra_flags;
+                    slot.meta = meta;
                     slot.name[..nl].copy_from_slice(name);
                     slot.val[..vl].copy_from_slice(value);
-                    slot.wire[..wl].copy_from_slice(&cache.stage[start..pos]);
+                    slot.wire[..wl].copy_from_slice(wire);
                 }
             }
         }
@@ -1995,20 +2109,35 @@ impl QpackEncoder {
             && kv_matches_split(&tpl.kv, &headers[..pn], &headers[pn + 1..])
         {
             let (pwl, swl, start_len) = (tpl.pfx_wire_len as usize, tpl.sfx_wire_len as usize, field_section_out.len());
-            cache.stage[..pwl].copy_from_slice(&tpl.wire[..pwl]);
             let (name, value) = headers[pn];
-            let mut pos = match probe_lit_slot(cache.seed, &cache.slots, cache.long_slots.as_deref(), name, value, IndexingMode::Indexed, use_huff) {
-                LitProbe::Hit(_, w) => {
-                    let mut p = pwl;
-                    if let Err(e) = stage_lit_hit(&mut cache.stage, &mut p, w, field_section_out) {
-                        return Self::rollback_err(field_section_out, start_len, e);
-                    }
+            let vn_hit = tpl.var_name_wire_len != 0 && (tpl.var_name_len as usize) == name.len() && eq_bytes_swar(&tpl.var_name[..name.len()], name);
+            let vnwl = tpl.var_name_wire_len as usize;
+            cache.stage[..pwl].copy_from_slice(&tpl.wire[..pwl]);
+            let mut pos = if vn_hit && pwl + vnwl + 2 + value.len() <= STAGE_FLUSH_LIM {
+                copy_short_inline(&mut cache.stage[pwl..pwl + vnwl], &tpl.var_name_wire[..vnwl]);
+                let mut p = pwl + vnwl;
+                if push_str_slice(&mut cache.stage[..STAGE_FLUSH_LIM], &mut p, value, (127, 0x80, 0x00), use_huff) {
                     p
+                } else {
+                    match Self::encode_static_miss(cache, pwl, field_section_out, (name, value, IndexingMode::Indexed), use_huff, None) {
+                        Ok(p2) => p2,
+                        Err(e) => return Self::rollback_err(field_section_out, start_len, e),
+                    }
                 }
-                LitProbe::Miss(k) => match Self::encode_static_miss(cache, pwl, field_section_out, (name, value, IndexingMode::Indexed), use_huff, k.map(|(t, i, l)| (t, i, l, 0))) {
-                    Ok(p) => p,
-                    Err(e) => return Self::rollback_err(field_section_out, start_len, e),
-                },
+            } else {
+                match probe_lit_slot(cache.seed, &cache.slots, cache.long_slots.as_deref(), name, value, IndexingMode::Indexed, use_huff) {
+                    LitProbe::Hit(_, w) => {
+                        let mut p = pwl;
+                        if let Err(e) = stage_lit_hit(&mut cache.stage, &mut p, w, field_section_out) {
+                            return Self::rollback_err(field_section_out, start_len, e);
+                        }
+                        p
+                    }
+                    LitProbe::Miss(k) => match Self::encode_static_miss(cache, pwl, field_section_out, (name, value, IndexingMode::Indexed), use_huff, k.map(|(t, i, l)| (t, i, l, 0))) {
+                        Ok(p) => p,
+                        Err(e) => return Self::rollback_err(field_section_out, start_len, e),
+                    },
+                }
             };
             if swl > 0
                 && let Some(tpl) = cache.tpl.as_deref()
@@ -2035,7 +2164,7 @@ impl QpackEncoder {
                 && written == pos
                 && let Some(tpl) = cache.tpl.as_deref_mut()
             {
-                let vh = Self::enc_sec_sig64(cache.seed, &headers[pn..pn + 1], use_huff) | 1;
+                let vh = Self::fast_seeded_sig(cache.seed, value) | 1;
                 if tpl.last_var_hash == vh {
                     let sig = Self::enc_sec_sig64(cache.seed, headers, use_huff);
                     let victim = cache.sec_order[ENC_SEC_SLOTS - 1] as usize;
@@ -2176,9 +2305,11 @@ impl QpackEncoder {
             let (pwl, sstart) = (hdr_offs[var_idx] as usize, hdr_offs[var_idx + 1] as usize);
             let swl = pos - sstart;
             if pwl + swl <= ENC_SEC_WIRE_MAX && store_kv_split(&mut tpl.kv, &hdrs[..var_idx], &hdrs[var_idx + 1..]) {
-                let vh = Self::enc_sec_sig64(seed, &hdrs[var_idx..var_idx + 1], use_huff) | 1;
-                (tpl.valid, tpl.use_huff, tpl.pfx_hdr_len, tpl.sfx_hdr_len, tpl.pfx_wire_len, tpl.sfx_wire_len, tpl.last_var_hash) =
-                    (true, use_huff, var_idx as u8, (hdrs.len() - 1 - var_idx) as u8, pwl as u16, swl as u16, vh);
+                let (vname, vval) = hdrs[var_idx];
+                let vh = Self::fast_seeded_sig(seed, vval) | 1;
+                let (vnl, vnwl) = Self::cache_var_name_wire(vname, use_huff, &mut tpl.var_name, &mut tpl.var_name_wire);
+                (tpl.valid, tpl.use_huff, tpl.pfx_hdr_len, tpl.sfx_hdr_len, tpl.pfx_wire_len, tpl.sfx_wire_len, tpl.var_name_len, tpl.var_name_wire_len, tpl.last_var_hash) =
+                    (true, use_huff, var_idx as u8, (hdrs.len() - 1 - var_idx) as u8, pwl as u16, swl as u16, vnl, vnwl, vh);
                 tpl.wire[..pwl].copy_from_slice(&cache.stage[..pwl]);
                 if swl > 0 {
                     tpl.wire[pwl..pwl + swl].copy_from_slice(&cache.stage[sstart..pos]);
@@ -2187,30 +2318,65 @@ impl QpackEncoder {
         }
         Ok(written)
     }
-    #[inline(never)]
-    fn finish_framed_static_stage(&mut self, buf: &mut [u8; STAGE_BUF_LEN], pos: usize, spilled: bool, spill: &mut Vec<u8>, out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
-        let written = if !spilled {
-            let fstart = prepend_headers_prefix(buf, 3, pos - 3);
-            out.try_extend_from_slice(&buf[fstart..pos]).map_err(H3Error::from)?;
-            pos - fstart
-        } else {
-            if pos > 0 {
-                spill.extend_from_slice(&buf[..pos]);
+    #[inline]
+    fn cache_var_name_wire(vname: &[u8], use_huff: bool, dst_name: &mut [u8; LIT_NAME_MAX], dst_wire: &mut [u8; LIT_NAME_WIRE_MAX]) -> (u8, u8) {
+        if vname.len().wrapping_sub(1) < LIT_NAME_MAX && !is_sensitive_header(vname) && static_lookup(vname, b"").is_none() {
+            let mut npos = 0usize;
+            if push_str_slice(dst_wire, &mut npos, vname, (7, 0x08, 0x20), use_huff) && npos <= LIT_NAME_WIRE_MAX {
+                dst_name[..vname.len()].copy_from_slice(vname);
+                return (vname.len() as u8, npos as u8);
             }
-            crate::frame::encode_h3_frame(&crate::frame::H3Frame::Headers { encoded_field_section: &spill[3..] }, out)?
-        };
+        }
+        (0, 0)
+    }
+    #[inline]
+    fn maybe_announce_zero_cap(&mut self, encoder_stream_out: Option<&mut Vec<u8>>) {
         if self.needs_capacity_announcement()
             && self.dynamic.capacity() == 0
             && let Some(enc_out) = encoder_stream_out
         {
             self.ensure_capacity_announced(enc_out);
         }
+    }
+    #[inline(never)]
+    fn finish_framed_static_buf(buf: &mut [u8; STAGE_BUF_LEN], pos: usize, spilled: bool, spill: &mut Vec<u8>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+        if !spilled {
+            let fstart = prepend_headers_prefix(buf, 3, pos - 3);
+            out.try_extend_from_slice(&buf[fstart..pos]).map_err(H3Error::from)?;
+            return Ok(pos - fstart);
+        }
+        if pos > 0 {
+            spill.extend_from_slice(&buf[..pos]);
+        }
+        crate::frame::encode_h3_frame(&crate::frame::H3Frame::Headers { encoded_field_section: &spill[3..] }, out)
+    }
+    fn finish_framed_static_stage(&mut self, buf: &mut [u8; STAGE_BUF_LEN], pos: usize, spilled: bool, spill: &mut Vec<u8>, out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
+        let written = Self::finish_framed_static_buf(buf, pos, spilled, spill, out)?;
+        self.maybe_announce_zero_cap(encoder_stream_out);
         Ok(written)
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn encode_framed_static_fused<'a, S: ByteSink + ?Sized, V: OutboundValidator<'a>>(
         &mut self, headers: &[(&'a [u8], &'a [u8])], out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>, validator: &mut V,
     ) -> Result<Option<(usize, V::Output)>, H3Error> {
+        if !headers.is_empty()
+            && !self.needs_capacity_announcement()
+            && let Some(cache) = self.lit_cache.as_deref()
+            && let Some(secs) = cache.sections.as_deref()
+        {
+            let sec = &secs[(cache.sec_order[0] & 1) as usize];
+            if sec.valid
+                && sec.out_meta.valid
+                && (sec.hdr_len as usize) == headers.len()
+                && sec.use_huff == self.use_huffman
+                && kv_matches(&sec.kv, headers)
+                && let Some(res) = validator.check_cached(sec.out_meta)?
+            {
+                let total = (sec.hdr_pfx_len as usize) + (sec.wire_len as usize);
+                out.try_extend_from_slice(&sec.wire[..total]).map_err(H3Error::from)?;
+                return Ok(Some((total, res)));
+            }
+        }
         self.encode_framed_static_fused_inner(headers, &mut DynSink(out), encoder_stream_out, validator)
     }
     #[inline(never)]
@@ -2251,12 +2417,7 @@ impl QpackEncoder {
                         if ord > 0 {
                             cache.sec_order.swap(0, ord);
                         }
-                        if self.needs_capacity_announcement()
-                            && self.dynamic.capacity() == 0
-                            && let Some(enc_out) = encoder_stream_out
-                        {
-                            self.ensure_capacity_announced(enc_out);
-                        }
+                        self.maybe_announce_zero_cap(encoder_stream_out);
                         return Ok(Some((total, res)));
                     }
                     break;
@@ -2297,22 +2458,8 @@ impl QpackEncoder {
             let wl = pos - 3;
             Self::maybe_admit_enc_sec(cache, Self::enc_sec_sig64(seed, headers, use_huff), headers, use_huff, (3, wl), out_meta);
         }
-        let written = if !spilled {
-            let fstart = prepend_headers_prefix(&mut cache.stage, 3, pos - 3);
-            out.try_extend_from_slice(&cache.stage[fstart..pos]).map_err(H3Error::from)?;
-            pos - fstart
-        } else {
-            if pos > 0 {
-                spill.extend_from_slice(&cache.stage[..pos]);
-            }
-            crate::frame::encode_h3_frame(&crate::frame::H3Frame::Headers { encoded_field_section: &spill[3..] }, out)?
-        };
-        if self.needs_capacity_announcement()
-            && self.dynamic.capacity() == 0
-            && let Some(enc_out) = encoder_stream_out
-        {
-            self.ensure_capacity_announced(enc_out);
-        }
+        let written = Self::finish_framed_static_buf(&mut cache.stage, pos, spilled, &mut spill, out)?;
+        self.maybe_announce_zero_cap(encoder_stream_out);
         Ok(Some((written, res)))
     }
     #[inline]

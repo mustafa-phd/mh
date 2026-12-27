@@ -411,21 +411,6 @@ pub mod frame {
             raw >= 0x21 && (raw - 0x21).is_multiple_of(0x1f)
         }
     }
-    macro_rules! decode_len_u32_branchy {
-        ($w:expr, $tl:expr, $on_err:expr) => {
-            if $w < 0x8000_0000 {
-                if $w < 0x4000_0000 {
-                    (($w >> 24) as usize, $tl + 1)
-                } else {
-                    ((($w >> 16) & 0x3fff) as usize, $tl + 2)
-                }
-            } else if $w < 0xc000_0000 {
-                (($w & 0x3fff_ffff) as usize, $tl + 4)
-            } else {
-                return $on_err;
-            }
-        };
-    }
     impl H3FrameHeader {
         #[cold]
         #[inline(never)]
@@ -629,6 +614,21 @@ pub mod frame {
     }
     #[inline(always)]
     fn parse_h3_frame_fast<const REQ_ONLY: bool>(buf: &[u8], max_payload_len: usize, allow_push: bool) -> Result<(H3Frame<'_>, usize), H3Error> {
+        macro_rules! decode_len {
+            ($w:expr, $tl:expr) => {
+                if $w < 0x8000_0000 {
+                    if $w < 0x4000_0000 {
+                        (($w >> 24) as usize, $tl + 1)
+                    } else {
+                        ((($w >> 16) & 0x3fff) as usize, $tl + 2)
+                    }
+                } else if $w < 0xc000_0000 {
+                    (($w & 0x3fff_ffff) as usize, $tl + 4)
+                } else {
+                    return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push);
+                }
+            };
+        }
         macro_rules! finish_fast {
             ($pl:expr, $hl:expr, |$p:ident| $frame:expr) => {{
                 let total = $hl + $pl;
@@ -643,24 +643,32 @@ pub mod frame {
             let b0 = buf[0];
             if b0 == 0 {
                 let w = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
-                let (pl, hl) = decode_len_u32_branchy!(w, 1usize, parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push));
+                let (pl, hl) = decode_len!(w, 1usize);
                 finish_fast!(pl, hl, |payload| H3Frame::Data { payload });
             }
             if b0 < 64 {
                 if b0.wrapping_sub(2) <= 0x0b {
                     return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push);
                 }
-                let w = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
-                let (pl, hl) = decode_len_u32_branchy!(w, 1usize, parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push));
+                let (pl, hl) = if buf[1] < 0x40 {
+                    (buf[1] as usize, 2usize)
+                } else {
+                    let w = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                    decode_len!(w, 1usize)
+                };
                 finish_fast!(pl, hl, |payload| if b0 == 1 { H3Frame::Headers { encoded_field_section: payload } } else { H3Frame::Unknown { frame_type: b0 as u64, payload } });
             }
             if b0 < 0x80 {
-                let raw = (u16::from_be_bytes([b0, buf[1]]) & 0x3fff) as u64;
+                let raw = (((b0 & 0x3f) as u64) << 8) | (buf[1] as u64);
                 if raw <= 0x0d {
                     return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push);
                 }
-                let w = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]);
-                let (pl, hl) = decode_len_u32_branchy!(w, 2usize, parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push));
+                let (pl, hl) = if buf[2] < 0x40 {
+                    (buf[2] as usize, 3usize)
+                } else {
+                    let w = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]);
+                    decode_len!(w, 2usize)
+                };
                 finish_fast!(pl, hl, |payload| H3Frame::Unknown { frame_type: raw, payload });
             }
         }
@@ -1069,43 +1077,8 @@ pub mod validate {
         }
         h ^ (h >> 32)
     }
-    #[doc = "Validates a decoded HTTP/3 trailing header block and enforces an explicit RFC 9110 §6.5.1 `Trailer` field-name allowlist in O(N + M) expected time."]
-    pub fn validate_h3_trailers_allowlist(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig, allowed_names: &[&[u8]]) -> Result<(), crate::error::H3Error> {
-        validate_h3_trailers(sc, cfg)?;
-        if sc.is_empty() {
-            return Ok(());
-        }
-        ensure!(!allowed_names.is_empty(), crate::error::H3Error::ForbiddenHeader);
-        let seed = crate::default_hash_seed();
-        if allowed_names.len() <= 16 {
-            let mut table = [0u8; 32];
-            for (idx, &a) in allowed_names.iter().enumerate() {
-                let mut slot = (hash_ascii_lower(seed, a) as usize) & 31;
-                while table[slot] != 0 {
-                    if allowed_names[(table[slot] - 1) as usize].eq_ignore_ascii_case(a) {
-                        break;
-                    }
-                    slot = (slot + 1) & 31;
-                }
-                table[slot] = (idx + 1) as u8;
-            }
-            for (name, _) in sc.iter() {
-                let mut slot = (hash_ascii_lower(seed, name) as usize) & 31;
-                let mut found = false;
-                while table[slot] != 0 {
-                    if allowed_names[(table[slot] - 1) as usize].eq_ignore_ascii_case(name) {
-                        found = true;
-                        break;
-                    }
-                    slot = (slot + 1) & 31;
-                }
-                ensure!(found, crate::error::H3Error::ForbiddenHeader);
-            }
-            return Ok(());
-        }
-        let cap = allowed_names.len().saturating_mul(2).next_power_of_two();
-        let mask = cap - 1;
-        let mut table = alloc::vec![0usize; cap];
+    fn check_trailers_in_table(sc: &crate::qpack::QpackScratch, allowed_names: &[&[u8]], seed: u64, table: &mut [usize]) -> Result<(), crate::error::H3Error> {
+        let mask = table.len() - 1;
         for (idx, &a) in allowed_names.iter().enumerate() {
             let mut slot = (hash_ascii_lower(seed, a) as usize) & mask;
             while table[slot] != 0 {
@@ -1129,6 +1102,22 @@ pub mod validate {
             ensure!(found, crate::error::H3Error::ForbiddenHeader);
         }
         Ok(())
+    }
+    #[doc = "Validates a decoded HTTP/3 trailing header block and enforces an explicit RFC 9110 §6.5.1 `Trailer` field-name allowlist in O(N + M) expected time."]
+    pub fn validate_h3_trailers_allowlist(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig, allowed_names: &[&[u8]]) -> Result<(), crate::error::H3Error> {
+        validate_h3_trailers(sc, cfg)?;
+        if sc.is_empty() {
+            return Ok(());
+        }
+        ensure!(!allowed_names.is_empty(), crate::error::H3Error::ForbiddenHeader);
+        let seed = crate::default_hash_seed();
+        if allowed_names.len() <= 16 {
+            let mut table = [0usize; 32];
+            check_trailers_in_table(sc, allowed_names, seed, &mut table)
+        } else {
+            let mut table = alloc::vec![0usize; allowed_names.len().saturating_mul(2).next_power_of_two()];
+            check_trailers_in_table(sc, allowed_names, seed, &mut table)
+        }
     }
 }
 

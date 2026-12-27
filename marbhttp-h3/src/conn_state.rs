@@ -272,31 +272,9 @@ impl WtFlowControlState {
         bail_if!(next > max, err);
         Ok(next)
     }
-    #[inline]
-    pub(crate) fn update_limit(&mut self, is_local: bool, metric: WtFcMetric, val: u64) {
-        let bit = metric.bit();
-        if is_local {
-            match metric {
-                WtFcMetric::Data => self.local_max_data = self.local_max_data.max(val),
-                WtFcMetric::Bidi => self.local_max_streams_bidi = self.local_max_streams_bidi.max(val),
-                WtFcMetric::Uni => self.local_max_streams_uni = self.local_max_streams_uni.max(val),
-            }
-            self.local_mask |= bit;
-            self.enforced_local = true;
-        } else {
-            match metric {
-                WtFcMetric::Data => self.peer_max_data = self.peer_max_data.max(val),
-                WtFcMetric::Bidi => self.peer_max_streams_bidi = self.peer_max_streams_bidi.max(val),
-                WtFcMetric::Uni => self.peer_max_streams_uni = self.peer_max_streams_uni.max(val),
-            }
-            self.peer_mask |= bit;
-            self.enforced_peer = true;
-        }
-    }
-    #[inline]
-    pub(crate) fn check(&self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
-        let mask = if is_local { self.local_mask } else { self.peer_mask };
-        let enforced = (mask & metric.bit()) != 0;
+    #[inline(always)]
+    fn slot(&self, is_local: bool, metric: WtFcMetric) -> (bool, u64, u64) {
+        let enforced = ((if is_local { self.local_mask } else { self.peer_mask }) & metric.bit()) != 0;
         let (cur, max) = match (is_local, metric) {
             (true, WtFcMetric::Data) => (self.local_data_recv, self.local_max_data),
             (true, WtFcMetric::Bidi) => (self.local_streams_bidi_recv, self.local_max_streams_bidi),
@@ -305,21 +283,40 @@ impl WtFlowControlState {
             (false, WtFcMetric::Bidi) => (self.peer_streams_bidi_sent, self.peer_max_streams_bidi),
             (false, WtFcMetric::Uni) => (self.peer_streams_uni_sent, self.peer_max_streams_uni),
         };
+        (enforced, cur, max)
+    }
+    #[inline]
+    pub(crate) fn update_limit(&mut self, is_local: bool, metric: WtFcMetric, val: u64) {
+        let (target, mask, flag) = match (is_local, metric) {
+            (true, WtFcMetric::Data) => (&mut self.local_max_data, &mut self.local_mask, &mut self.enforced_local),
+            (true, WtFcMetric::Bidi) => (&mut self.local_max_streams_bidi, &mut self.local_mask, &mut self.enforced_local),
+            (true, WtFcMetric::Uni) => (&mut self.local_max_streams_uni, &mut self.local_mask, &mut self.enforced_local),
+            (false, WtFcMetric::Data) => (&mut self.peer_max_data, &mut self.peer_mask, &mut self.enforced_peer),
+            (false, WtFcMetric::Bidi) => (&mut self.peer_max_streams_bidi, &mut self.peer_mask, &mut self.enforced_peer),
+            (false, WtFcMetric::Uni) => (&mut self.peer_max_streams_uni, &mut self.peer_mask, &mut self.enforced_peer),
+        };
+        *target = (*target).max(val);
+        *mask |= metric.bit();
+        *flag = true;
+    }
+    #[inline]
+    pub(crate) fn check(&self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
+        let (enforced, cur, max) = self.slot(is_local, metric);
         Self::check_limit(enforced, cur, add, max, metric.err(is_local)).map(|_| ())
     }
     #[inline]
     pub(crate) fn check_and_add(&mut self, is_local: bool, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
-        let mask = if is_local { self.local_mask } else { self.peer_mask };
-        let enforced = (mask & metric.bit()) != 0;
-        let (cur, max) = match (is_local, metric) {
-            (true, WtFcMetric::Data) => (&mut self.local_data_recv, self.local_max_data),
-            (true, WtFcMetric::Bidi) => (&mut self.local_streams_bidi_recv, self.local_max_streams_bidi),
-            (true, WtFcMetric::Uni) => (&mut self.local_streams_uni_recv, self.local_max_streams_uni),
-            (false, WtFcMetric::Data) => (&mut self.peer_data_sent, self.peer_max_data),
-            (false, WtFcMetric::Bidi) => (&mut self.peer_streams_bidi_sent, self.peer_max_streams_bidi),
-            (false, WtFcMetric::Uni) => (&mut self.peer_streams_uni_sent, self.peer_max_streams_uni),
+        let (enforced, cur, max) = self.slot(is_local, metric);
+        let next = Self::check_limit(enforced, cur, add, max, metric.err(is_local))?;
+        let dst = match (is_local, metric) {
+            (true, WtFcMetric::Data) => &mut self.local_data_recv,
+            (true, WtFcMetric::Bidi) => &mut self.local_streams_bidi_recv,
+            (true, WtFcMetric::Uni) => &mut self.local_streams_uni_recv,
+            (false, WtFcMetric::Data) => &mut self.peer_data_sent,
+            (false, WtFcMetric::Bidi) => &mut self.peer_streams_bidi_sent,
+            (false, WtFcMetric::Uni) => &mut self.peer_streams_uni_sent,
         };
-        *cur = Self::check_limit(enforced, *cur, add, max, metric.err(is_local))?;
+        *dst = next;
         Ok(())
     }
 }
@@ -1032,31 +1029,31 @@ impl StreamRegistry {
     }
     #[inline(never)]
     fn finish_fast_data_server_slow(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
-        if let Some(i) = self.find_slot(id) {
+        const SLOW_DISALLOW: u8 = ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED;
+        let st = if let Some(i) = self.find_slot(id) {
             let st = self.fast.as_deref()?.states[i];
-            if (st.flags & (ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED)) != 0 {
+            if (st.flags & SLOW_DISALLOW) != 0 {
                 return None;
             }
             self.clear_fast_slot(i, id);
-            let res = Self::check_fin_body(st, data_len);
-            self.finish_server_meta(id, res.is_err());
-            return Some(res);
-        }
-        if (self.slow_flags & SLOW_STREAMS) != 0 {
+            st
+        } else if (self.slow_flags & SLOW_STREAMS) != 0 {
             let s = self.slow.as_deref_mut()?;
             let st = *s.streams.get(id)?;
-            if (st.flags & (ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED)) != 0 {
+            if (st.flags & SLOW_DISALLOW) != 0 {
                 return None;
             }
             s.streams.remove(id);
             if s.streams.is_empty() {
                 self.slow_flags &= !SLOW_STREAMS;
             }
-            let res = Self::check_fin_body(st, data_len);
-            self.finish_server_meta(id, res.is_err());
-            return Some(res);
-        }
-        None
+            st
+        } else {
+            return None;
+        };
+        let res = Self::check_fin_body(st, data_len);
+        self.finish_server_meta(id, res.is_err());
+        Some(res)
     }
     #[inline(always)]
     pub(crate) fn finish_fast_data_server(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {

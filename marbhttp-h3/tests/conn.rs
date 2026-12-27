@@ -2978,10 +2978,24 @@ mod robustness_guards {
 
 mod api_parity {
 
-    use crate::common::{cli, cli_cfg, drv_tr, mk_data, mk_frame, mk_hdrs, mk_hdrs_raw, mk_req, mk_settings, srv, srv_cfg};
+    use crate::common::{cli, cli_cfg, drv_tr, mk_data, mk_frame, mk_hdrs, mk_hdrs_raw, mk_req, mk_settings, req4, srv, srv_cfg};
     use core::{fmt::Debug, hash::Hash};
     use marbhttp_h3::*;
     use marbhttp_header_secure::{SecureConfig, SecureError};
+    fn wt_cfg(max_sessions: u64) -> H3Config {
+        H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(max_sessions)
+    }
+    fn wt_settings(max_sessions: u64) -> Vec<u8> {
+        mk_settings(&[
+            H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
+            H3Setting { id: H3SettingId::H3Datagram, value: 1 },
+            H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
+            H3Setting { id: H3SettingId::WebTransportMaxSessions, value: max_sessions },
+        ])
+    }
+    fn wt_connect_req<'a>(auth: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 5] {
+        [(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", auth), (b":path", path)]
+    }
 
     #[test]
     fn wave26d_outbound_request_validation_delegation_parity() {
@@ -3130,39 +3144,19 @@ mod api_parity {
             Err(H3Error::ContentLengthMismatch)
         );
         assert_eq!((s.next_goaway_stream_id(), s.active_stream_count()), (0, 0));
-        let mut srv_wt = srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(1));
-        srv_wt
-            .feed_control_frame(&mk_settings(&[
-                H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
-                H3Setting { id: H3SettingId::H3Datagram, value: 1 },
-                H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
-                H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 1 },
-            ]))
-            .unwrap();
-        let frame_wt = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")]);
+        let mut srv_wt = srv_cfg(wt_cfg(1));
+        srv_wt.feed_control_frame(&wt_settings(1)).unwrap();
+        let frame_wt = mk_hdrs(&wt_connect_req(b"wt.example", b"/s"));
         srv_wt.feed_request_frame(0, &frame_wt, false).unwrap();
         assert_eq!((srv_wt.next_goaway_stream_id(), srv_wt.feed_request_frame(4, &frame_wt, false), srv_wt.next_goaway_stream_id()), (4, Err(H3Error::MaxConcurrentStreamsExceeded), 4));
     }
 
     #[test]
     fn p1_qpack_unblocked_error_and_inline_push_promise_error_cleanup() {
-        let sw = mk_settings(&[
-            H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
-            H3Setting { id: H3SettingId::H3Datagram, value: 1 },
-            H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
-            H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 4 },
-        ]);
-        let mut c = cli_cfg(
-            H3Config::new()
-                .with_enable_connect_protocol(true)
-                .with_enable_h3_datagram(true)
-                .with_enable_webtransport(true)
-                .with_webtransport_max_sessions(4)
-                .with_qpack_max_table_capacity(4096)
-                .with_qpack_blocked_streams(4),
-        );
+        let sw = wt_settings(4);
+        let mut c = cli_cfg(wt_cfg(4).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4));
         c.feed_control_frame(&sw).unwrap();
-        c.encode_headers(0, &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")], &mut Vec::new(), None).unwrap();
+        c.encode_headers(0, &wt_connect_req(b"wt.example", b"/s"), &mut Vec::new(), None).unwrap();
         let (mut srv_enc, mut enc_inst, mut bad_resp_fs) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new());
         srv_enc.encode_field_section_for_stream(0, &[(b":status", b"200"), (b"content-length", b"5"), (b"x-dyn-trigger", b"abc")], &mut bad_resp_fs, Some(&mut enc_inst));
         assert!(matches!(c.feed_request_frame(0, &mk_hdrs_raw(&bad_resp_fs), false).unwrap().0, H3Event::HeadersBlocked { stream_id: 0, .. }));
@@ -3173,11 +3167,11 @@ mod api_parity {
         let mut cli2 = cli();
         cli2.feed_control_frame(&sw).unwrap();
         cli2.encode_max_push_id(10, &mut Vec::new()).unwrap();
-        cli2.encode_headers(0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"p.example"), (b":path", b"/")], &mut Vec::new(), None).unwrap();
+        cli2.encode_headers(0, &req4(b"GET", b"p.example", b"/"), &mut Vec::new(), None).unwrap();
         cli2.feed_request_frame(0, &mk_hdrs(&[(b":status", b"103")]), false).unwrap();
         assert_eq!(cli2.active_stream_count(), 1);
         let (mut enc0, mut fs_pp) = (QpackEncoder::new(0, true), Vec::new());
-        enc0.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"p.example"), (b":path", b"/push")], &mut fs_pp, None);
+        enc0.encode_field_section(&req4(b"POST", b"p.example", b"/push"), &mut fs_pp, None);
         assert!(cli2.feed_request_frame(0, &mk_frame(&H3Frame::PushPromise { push_id: 0, encoded_field_section: &fs_pp }), false) == Err(H3Error::InvalidPseudoHeader) && cli2.active_stream_count() == 0);
     }
 
@@ -3231,7 +3225,7 @@ mod api_parity {
             )
         );
         assert_eq!((s.remote_setting(0x21), s.remote_max_push_id()), (Some(99), Some(12)));
-        let wt_cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(4);
+        let wt_cfg = wt_cfg(4);
         let mut c = cli_cfg(wt_cfg);
         c.feed_control_frame(&mk_settings(&[
             H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 300 },
@@ -3245,7 +3239,7 @@ mod api_parity {
         c.encode_headers(0, &[(b":method", b"CONNECT"), (b":authority", b"tunnel.example:443")], &mut out, None).unwrap();
         assert!(!out.is_empty());
         out.clear();
-        c.encode_headers(4, &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")], &mut out, None).unwrap();
+        c.encode_headers(4, &wt_connect_req(b"wt.example", b"/s"), &mut out, None).unwrap();
         assert!(!out.is_empty());
         let (big_val, mut kept) = (vec![b'v'; 250], b"KEEP".to_vec());
         assert_eq!(c.encode_headers(8, &[(b":method", b"CONNECT"), (b":authority", b"tunnel.example:443"), (b"x-pad", &big_val)], &mut kept, None), Err(H3Error::FieldSectionTooLarge));

@@ -359,30 +359,13 @@ fn encode_quic_packet_header_slow<S: ByteSink + ?Sized>(header: &QuicPacketHeade
         }
         QuicPacketHeader::VersionNegotiation { dcid, scid, versions } => {
             bail_if!(dcid.len() > 255 || scid.len() > 255 || versions.is_empty() || (versions.len() & 3) != 0, H3Error::InvalidQuicPacket);
-            let pfx_len = 7 + dcid.len() + scid.len();
-            if pfx_len <= 64 {
-                let mut hdr = [0u8; 64];
-                hdr[0] = 0x80;
-                hdr[5] = dcid.len() as u8;
-                hdr[6..6 + dcid.len()].copy_from_slice(dcid);
-                let s_off = 6 + dcid.len();
-                hdr[s_off] = scid.len() as u8;
-                hdr[s_off + 1..pfx_len].copy_from_slice(scid);
-                crate::write_atomic(out, |out| {
-                    out.reserve(pfx_len + versions.len());
-                    out.try_extend_from_slice(&hdr[..pfx_len])?;
-                    out.try_extend_from_slice(versions)?;
-                    Ok(())
-                })
-            } else {
-                crate::write_atomic(out, |out| {
-                    out.reserve(pfx_len + versions.len());
-                    for p in [&[0x80, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid, versions] {
-                        out.try_extend_from_slice(p)?;
-                    }
-                    Ok(())
-                })
-            }
+            crate::write_atomic(out, |out| {
+                out.reserve(7 + dcid.len() + scid.len() + versions.len());
+                for p in [&[0x80, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid, versions] {
+                    out.try_extend_from_slice(p)?;
+                }
+                Ok(())
+            })
         }
     }
 }

@@ -1471,79 +1471,38 @@ fn stopped_qpack_decoder_stream_closes_connection_with_closed_critical_stream() 
     };
     let setup_drv = || {
         let mut drv = H3TransportDriver::new(srv_cfg(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4)));
-        let tr = crate::common::MockTransport::default();
         drv.set_local_qpack_decoder_stream(11);
-        (drv, tr)
+        (drv, crate::common::MockTransport::default())
     };
-
-    // 1. Direct write failure on process_event(BidiStreamData) with stream error -> ClosedCriticalStream + close_connection once.
-    {
+    let (enc_uni, req_frame) = mk_dyn_setup(0);
+    // 1. Stream error on BidiStreamData -> ClosedCriticalStream + close_connection once.
+    // 2. Connection error on BidiStreamData -> ConnectionClosed without close_connection.
+    for (kind, exp_err, exp_closed) in [(MockErr::Stream, H3Error::ClosedCriticalStream, vec![H3ErrorCode::ClosedCriticalStream]), (MockErr::Conn, H3Error::ConnectionClosed, vec![])] {
         let (mut drv, mut tr) = setup_drv();
-        let (enc_uni, req_frame) = mk_dyn_setup(0);
         feed_uni_ok(&mut drv, &mut tr, 6, &enc_uni, false).unwrap();
-        tr.fail_uni_err = Some((11, MockErr::Stream));
-        let err = drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_frame, fin: true }, |_, _| {});
-        assert_eq!(err, Err(H3Error::ClosedCriticalStream));
-        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
+        tr.fail_uni_err = Some((11, kind));
+        assert_eq!(feed_bidi_ok(&mut drv, &mut tr, 0, &req_frame, true), Err(exp_err));
+        assert_eq!(tr.closed, exp_closed);
     }
-
-    // 2. Connection-level write failure on process_event(BidiStreamData) -> ConnectionClosed without calling close_connection.
-    {
+    // 3-5. BidiStreamReset, reset_stream, and stop_sending_bidi_stream all trigger StreamCancellation -> ClosedCriticalStream.
+    for action in [0u8, 1, 2] {
         let (mut drv, mut tr) = setup_drv();
-        let (enc_uni, req_frame) = mk_dyn_setup(0);
-        feed_uni_ok(&mut drv, &mut tr, 6, &enc_uni, false).unwrap();
-        tr.fail_uni_err = Some((11, MockErr::Conn));
-        let err = drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_frame, fin: true }, |_, _| {});
-        assert_eq!(err, Err(H3Error::ConnectionClosed));
-        assert!(tr.closed.is_empty());
-    }
-
-    // 3. process_event(BidiStreamReset) triggers StreamCancellation on decoder stream -> ClosedCriticalStream + close_connection ONCE.
-    {
-        let (mut drv, mut tr) = setup_drv();
-        let (_enc_uni, req_frame) = mk_dyn_setup(0);
         feed_bidi_ok(&mut drv, &mut tr, 0, &req_frame, false).unwrap();
         tr.fail_uni_err = Some((11, MockErr::Stream));
-        let err = drv.process_event(&mut tr, TransportEvent::BidiStreamReset { stream_id: 0, error_code: H3ErrorCode::RequestCancelled }, |_, _| {});
-        assert_eq!(err, Err(H3Error::ClosedCriticalStream));
-        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
+        let err = match action {
+            0 => drv.process_event(&mut tr, TransportEvent::BidiStreamReset { stream_id: 0, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}),
+            1 => drv.reset_stream(&mut tr, 0, H3ErrorCode::RequestCancelled),
+            _ => drv.stop_sending_bidi_stream(&mut tr, 0, H3ErrorCode::RequestCancelled),
+        };
+        assert_eq!((err, tr.closed.as_slice()), (Err(H3Error::ClosedCriticalStream), [H3ErrorCode::ClosedCriticalStream].as_slice()));
     }
-
-    // 4. reset_stream triggers StreamCancellation on decoder stream -> ClosedCriticalStream + close_connection once.
-    {
-        let (mut drv, mut tr) = setup_drv();
-        let (_enc_uni, req_frame) = mk_dyn_setup(0);
-        feed_bidi_ok(&mut drv, &mut tr, 0, &req_frame, false).unwrap();
-        tr.fail_uni_err = Some((11, MockErr::Stream));
-        let err = drv.reset_stream(&mut tr, 0, H3ErrorCode::RequestCancelled);
-        assert_eq!(err, Err(H3Error::ClosedCriticalStream));
-        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
-    }
-
-    // 5. stop_sending_bidi_stream triggers StreamCancellation on decoder stream -> ClosedCriticalStream + close_connection once.
-    {
-        let (mut drv, mut tr) = setup_drv();
-        let (_enc_uni, req_frame) = mk_dyn_setup(0);
-        feed_bidi_ok(&mut drv, &mut tr, 0, &req_frame, false).unwrap();
-        tr.fail_uni_err = Some((11, MockErr::Stream));
-        let err = drv.stop_sending_bidi_stream(&mut tr, 0, H3ErrorCode::RequestCancelled);
-        assert_eq!(err, Err(H3Error::ClosedCriticalStream));
-        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
-    }
-
-    // 6. Queued pending_decoder_out flushed via flush_pending when decoder stream is stopped -> ClosedCriticalStream + close_connection once.
-    {
-        let (mut drv, mut tr) = setup_drv();
-        let (enc_uni, req_frame) = mk_dyn_setup(0);
-        feed_uni_ok(&mut drv, &mut tr, 6, &enc_uni, false).unwrap();
-        tr.stall_uni_id = Some(11);
-        feed_bidi_ok(&mut drv, &mut tr, 0, &req_frame, true).unwrap();
-        tr.stall_uni_id = None;
-        tr.fail_uni_err = Some((11, MockErr::Stream));
-        let err = drv.flush_pending(&mut tr);
-        assert_eq!(err, Err(H3Error::ClosedCriticalStream));
-        assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream]);
-    }
+    // 6. Queued pending_decoder_out flushed via flush_pending when decoder stream is stopped -> ClosedCriticalStream.
+    let (mut drv, mut tr) = setup_drv();
+    feed_uni_ok(&mut drv, &mut tr, 6, &enc_uni, false).unwrap();
+    tr.stall_uni_id = Some(11);
+    feed_bidi_ok(&mut drv, &mut tr, 0, &req_frame, true).unwrap();
+    (tr.stall_uni_id, tr.fail_uni_err) = (None, Some((11, MockErr::Stream)));
+    assert_eq!((drv.flush_pending(&mut tr), tr.closed.as_slice()), (Err(H3Error::ClosedCriticalStream), [H3ErrorCode::ClosedCriticalStream].as_slice()));
 }
 
 #[test]
@@ -1555,110 +1514,67 @@ fn h3_transport_driver_inline_size_is_bounded() {
 
 #[test]
 fn p1_a4290b52_send_extension_frame_hardening_and_wt_isolation() {
-    use crate::common::MockTransport;
     let ext_ty: u64 = 0x5555;
-
+    let mk_ext_drv = |cfg: H3Config, is_client: bool| {
+        let mut c = if is_client { cli_cfg(cfg) } else { srv_cfg(cfg) };
+        c.register_extension_frame_type(ext_ty).unwrap();
+        drv_tr(c)
+    };
     // 1. Frame type 0x41 rejected on both control and bidi extension frame sends, and unregistered type rejected.
     {
-        let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
-        let mut tr = MockTransport::default();
+        let (mut drv, mut tr) = drv_tr(srv());
         drv.open_local_control_stream(&mut tr, 3).unwrap();
-        assert_eq!(drv.send_control_extension_frame(&mut tr, 0x41, b"x"), Err(H3Error::FrameUnexpected));
-        assert_eq!(drv.send_extension_frame(&mut tr, 0, 0x41, b"x", false), Err(H3Error::FrameUnexpected));
-        assert_eq!(drv.send_extension_frame(&mut tr, 0, 0x02, b"x", false), Err(H3Error::FrameUnexpected));
+        assert_eq!(
+            (drv.send_control_extension_frame(&mut tr, 0x41, b"x"), drv.send_extension_frame(&mut tr, 0, 0x41, b"x", false), drv.send_extension_frame(&mut tr, 0, 0x02, b"x", false)),
+            (Err(H3Error::FrameUnexpected), Err(H3Error::FrameUnexpected), Err(H3Error::FrameUnexpected))
+        );
     }
-
     // 2. Finished stream, informational+FIN, queued FIN, and Content-Length mismatch rejections.
     {
-        let mut conn = H3Connection::new_established(H3Config::new());
-        conn.register_extension_frame_type(ext_ty).unwrap();
-        let mut drv = H3TransportDriver::new(conn);
-        let mut tr = MockTransport::default();
-
-        // Informational response (103) + extension frame with fin=true must fail with FrameUnexpected.
-        drv.send_response(&mut tr, 0, &[(b":status".as_slice(), b"103".as_slice())], None, false).unwrap();
+        let (mut drv, mut tr) = mk_ext_drv(H3Config::new(), false);
+        drv.send_response(&mut tr, 0, &[(b":status", b"103")], None, false).unwrap();
         assert_eq!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"info", true), Err(H3Error::FrameUnexpected));
-        // Extension frame with fin=false during informational phase is allowed.
         assert!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"info", false).unwrap() > 0);
-
-        // Final response with Content-Length: 5; fin=true before 5 body bytes must fail with ContentLengthMismatch.
-        drv.send_response(&mut tr, 0, &[(b":status".as_slice(), b"200".as_slice()), (b"content-length".as_slice(), b"5".as_slice())], None, false).unwrap();
+        drv.send_response(&mut tr, 0, &[(b":status", b"200"), (b"content-length", b"5")], None, false).unwrap();
         assert_eq!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"early", true), Err(H3Error::ContentLengthMismatch));
-        // Send exact 5 bytes of body (fin=false), then close with extension frame (fin=true).
         drv.send_data(&mut tr, 0, b"hello", false).unwrap();
         assert!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"done", true).unwrap() > 0);
-        // Stream is now finished: further extension frames or data must fail with FrameUnexpected.
-        assert_eq!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"late", false), Err(H3Error::FrameUnexpected));
-        assert_eq!(drv.send_data(&mut tr, 0, b"x", false), Err(H3Error::FrameUnexpected));
-
-        // Queued FIN (partially written send_data with fin=true) must block subsequent send_extension_frame.
-        drv.send_response(&mut tr, 4, &[(b":status".as_slice(), b"200".as_slice())], None, false).unwrap();
+        assert_eq!((drv.send_extension_frame(&mut tr, 0, ext_ty, b"late", false), drv.send_data(&mut tr, 0, b"x", false)), (Err(H3Error::FrameUnexpected), Err(H3Error::FrameUnexpected)));
+        drv.send_response(&mut tr, 4, &[(b":status", b"200")], None, false).unwrap();
         tr.budget = Some(1);
         assert_eq!(drv.send_data(&mut tr, 4, b"abc", true).unwrap(), 1);
         assert_eq!(drv.send_extension_frame(&mut tr, 4, ext_ty, b"after-qfin", false), Err(H3Error::FrameUnexpected));
-        tr.budget = None;
     }
-
     // 3. WebTransport bidirectional stream isolation (both directions).
     {
         let wt_cfg = H3Config::new().with_enable_webtransport(true);
-        let mut cli_conn = H3Connection::new_client_established(wt_cfg);
-        cli_conn.register_extension_frame_type(ext_ty).unwrap();
-        let mut srv_conn = H3Connection::new_established(wt_cfg);
-        srv_conn.register_extension_frame_type(ext_ty).unwrap();
-
-        let (mut cli_drv, mut cli_tr) = (H3TransportDriver::new(cli_conn), MockTransport::default());
-        let (mut srv_drv, mut srv_tr) = (H3TransportDriver::new(srv_conn), MockTransport::default());
+        let ((mut cli_drv, mut cli_tr), (mut srv_drv, mut srv_tr)) = (mk_ext_drv(wt_cfg, true), mk_ext_drv(wt_cfg, false));
         cli_drv.open_local_control_stream(&mut cli_tr, 2).unwrap();
         srv_drv.open_local_control_stream(&mut srv_tr, 3).unwrap();
-        let cli_ctrl = cli_tr.uni.pop().unwrap().1;
-        let srv_ctrl = srv_tr.uni.pop().unwrap().1;
-        srv_drv.process_event(&mut srv_tr, TransportEvent::UniStreamData { stream_id: 2, data: &cli_ctrl, fin: false }, |_, _| {}).unwrap();
-        cli_drv.process_event(&mut cli_tr, TransportEvent::UniStreamData { stream_id: 3, data: &srv_ctrl, fin: false }, |_, _| {}).unwrap();
-
-        // Establish WebTransport session on stream 0 via extended CONNECT.
-        let wt_req: &[(&[u8], &[u8])] = &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt")];
-        cli_drv.send_request(&mut cli_tr, 0, wt_req, None, false).unwrap();
-        let conn_req = cli_tr.bidi.pop().unwrap().1;
-        srv_drv.process_event(&mut srv_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &conn_req, fin: false }, |_, _| {}).unwrap();
-        srv_drv.send_response(&mut srv_tr, 0, &[(b":status".as_slice(), b"200".as_slice())], None, false).unwrap();
-        let conn_resp = srv_tr.bidi.pop().unwrap().1;
-        cli_drv.process_event(&mut cli_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &conn_resp, fin: false }, |_, _| {}).unwrap();
-
-        // Client opens WT bidi stream 4 -> send_extension_frame on stream 4 must be rejected.
+        feed_uni_ok(&mut srv_drv, &mut srv_tr, 2, &cli_tr.uni.pop().unwrap().1, false).unwrap();
+        feed_uni_ok(&mut cli_drv, &mut cli_tr, 3, &srv_tr.uni.pop().unwrap().1, false).unwrap();
+        cli_drv.send_request(&mut cli_tr, 0, &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt")], None, false).unwrap();
+        feed_bidi_ok(&mut srv_drv, &mut srv_tr, 0, &cli_tr.bidi.pop().unwrap().1, false).unwrap();
+        srv_drv.send_response(&mut srv_tr, 0, &[(b":status", b"200")], None, false).unwrap();
+        feed_bidi_ok(&mut cli_drv, &mut cli_tr, 0, &srv_tr.bidi.pop().unwrap().1, false).unwrap();
         cli_drv.open_webtransport_bidi_stream(&mut cli_tr, 4, 0).unwrap();
         assert_eq!(cli_drv.send_extension_frame(&mut cli_tr, 4, ext_ty, b"bad", false), Err(H3Error::FrameUnexpected));
-
-        // Server receives peer-opened WT bidi stream 4 -> send_extension_frame on stream 4 must be rejected.
-        let wt_hdr = cli_tr.bidi.pop().unwrap().1;
-        srv_drv.process_event(&mut srv_tr, TransportEvent::BidiStreamData { stream_id: 4, data: &wt_hdr, fin: false }, |_, _| {}).unwrap();
+        feed_bidi_ok(&mut srv_drv, &mut srv_tr, 4, &cli_tr.bidi.pop().unwrap().1, false).unwrap();
         assert_eq!(srv_drv.send_extension_frame(&mut srv_tr, 4, ext_ty, b"bad", false), Err(H3Error::FrameUnexpected));
-
-        // Reverse direction: sending an extension frame on stream 8 marks it as a non-WT HTTP stream,
-        // so opening it as a WebTransport bidi stream afterwards must fail.
         assert!(cli_drv.send_extension_frame(&mut cli_tr, 8, ext_ty, b"ok", false).unwrap() > 0);
         assert_eq!(cli_drv.open_webtransport_bidi_stream(&mut cli_tr, 8, 0), Err(H3Error::IdError));
     }
-
     // 4. Metadata cap (64-stream floor) and buffer budget enforcement in send_extension_frame.
     {
-        let mut conn = H3Connection::new_established(H3Config::new().with_max_concurrent_streams(1));
-        conn.register_extension_frame_type(ext_ty).unwrap();
-        let mut drv = H3TransportDriver::new(conn);
-        let mut tr = MockTransport { stall_bidi: true, ..Default::default() };
+        let (mut drv, mut tr) = mk_ext_drv(H3Config::new().with_max_concurrent_streams(1), false);
+        tr.stall_bidi = true;
         for i in 0u64..64 {
             assert_eq!(drv.send_extension_frame(&mut tr, i * 4, ext_ty, b"ok", false).unwrap(), 0);
         }
-        // 65th distinct buffered stream exceeds metadata_cap() = 64.
         assert_eq!(drv.send_extension_frame(&mut tr, 64 * 4, ext_ty, b"ok", false), Err(H3Error::MaxConcurrentStreamsExceeded));
-        // Existing buffered stream 0 is still allowed within metadata cap.
         assert_eq!(drv.send_extension_frame(&mut tr, 0, ext_ty, b"ok", false).unwrap(), 0);
         tr.stall_bidi = false;
-
-        // Oversized extension frame exceeds max_total_buffered_bytes -> FrameTooLarge.
-        let mut conn_small = H3Connection::new_established(H3Config::new().with_max_total_buffered_bytes(16));
-        conn_small.register_extension_frame_type(ext_ty).unwrap();
-        let mut drv_small = H3TransportDriver::new(conn_small);
+        let (mut drv_small, _) = mk_ext_drv(H3Config::new().with_max_total_buffered_bytes(16), false);
         assert_eq!(drv_small.send_extension_frame(&mut tr, 0, ext_ty, &[b'z'; 64], false), Err(H3Error::FrameTooLarge));
     }
 }

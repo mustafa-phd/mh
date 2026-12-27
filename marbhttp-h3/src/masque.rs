@@ -355,16 +355,15 @@ pub fn encode_route_advertisement<S: ByteSink + ?Sized>(ranges: &[IpAddressRange
                     out.try_push(4)?;
                     out.try_extend_from_slice(&sv.octets())?;
                     out.try_extend_from_slice(&ev.octets())?;
-                    out.try_push(r.ip_protocol)?;
                 }
                 (IpAddr::V6(sv), IpAddr::V6(ev)) => {
                     out.try_push(6)?;
                     out.try_extend_from_slice(&sv.octets())?;
                     out.try_extend_from_slice(&ev.octets())?;
-                    out.try_push(r.ip_protocol)?;
                 }
                 _ => return Err(H3Error::CapsuleError),
             }
+            out.try_push(r.ip_protocol)?;
         }
         Ok(())
     })
