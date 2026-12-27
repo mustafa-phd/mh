@@ -1,12 +1,15 @@
 //! Consolidated connection, framing, flow-control, timer, security, and API-symmetry regression tests.
 
 mod common;
+#[path = "common/ext_connect.rs"]
+mod ext_connect;
 #[path = "common/frames.rs"]
 mod frames;
 #[path = "common/streams.rs"]
 mod streams;
 
 use common::{enc_frame, enc_headers, hdr_f};
+use ext_connect::open_ext_connect;
 use frames::{data_f, rst_f};
 use marbhttp_h2::*;
 use marbhttp_header_secure::{SecureConfig, SecureError};
@@ -1543,16 +1546,6 @@ fn extended_connect_capsule_send_feed_and_reset_cleanup() {
     assert_eq!((srv.capsule_buffered_bytes(), srv.is_extended_connect_stream(ext_sid)), (0, false));
 }
 
-fn open_ext_connect(cli: &mut H2Connection, srv: &mut H2Connection, wire: &mut Vec<u8>, path: &[u8]) -> u32 {
-    wire.clear();
-    let sid = cli.send_request(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"cap.test"), (b":path", path)], false, wire).unwrap();
-    srv.feed_frame(wire).unwrap();
-    wire.clear();
-    srv.send_response(sid, &[(b":status", b"200")], false, wire).unwrap();
-    cli.feed_frame(wire).unwrap();
-    sid
-}
-
 #[test]
 fn capsule_multi_frame_send_splits_and_reassembles() {
     use marbhttp_h2::{Capsule, CAPSULE_TYPE_DATAGRAM};
@@ -1562,7 +1555,7 @@ fn capsule_multi_frame_send_splits_and_reassembles() {
     let mut wire = Vec::new();
     srv.send_local_settings(&mut wire).unwrap();
     cli.feed_frame(&wire).unwrap();
-    let s1 = open_ext_connect(&mut cli, &mut srv, &mut wire, b"/s1");
+    let s1 = open_ext_connect(&mut cli, &mut srv, b"/s1");
 
     let big_payload = vec![0xABu8; 20_000];
     wire.clear();
@@ -1597,8 +1590,8 @@ fn capsule_stream_error_isolation_on_oversized_and_truncated() {
     let mut wire = Vec::new();
     srv.send_local_settings(&mut wire).unwrap();
     cli.feed_frame(&wire).unwrap();
-    let s1 = open_ext_connect(&mut cli, &mut srv, &mut wire, b"/s1");
-    let s3 = open_ext_connect(&mut cli, &mut srv, &mut wire, b"/s3");
+    let s1 = open_ext_connect(&mut cli, &mut srv, b"/s1");
+    let s3 = open_ext_connect(&mut cli, &mut srv, b"/s3");
     assert_eq!((s1, s3), (1, 3));
 
     let mut oversized_hdr = [0u8; 16];
@@ -1619,7 +1612,7 @@ fn capsule_stream_error_isolation_on_oversized_and_truncated() {
 
     assert_eq!(srv.feed_capsule_data(s3, &ok_cap[..ok_cap.len() - 1], true, |_, _| {}), Err(H2Error::CapsuleError));
     assert_eq!((srv.last_stream_error().map(|ctx| ctx.stream_id), srv.is_extended_connect_stream(s3)), (Some(s3), false));
-    let s5 = open_ext_connect(&mut cli, &mut srv, &mut wire, b"/s5");
+    let s5 = open_ext_connect(&mut cli, &mut srv, b"/s5");
     assert_eq!((s5, srv.is_extended_connect_stream(s5)), (5, true));
 }
 
@@ -1700,7 +1693,7 @@ fn outbound_options_asterisk_accepted_under_strict_config() {
 
     // Non-`OPTIONS *` request without `:authority` or `host` is still rejected under `H2Config::strict()`.
     wire.clear();
-    assert!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], true, &mut wire).is_err());
+    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], true, &mut wire), Err(H2Error::HeaderSecurity(SecureError::MissingHost)));
     assert!(wire.is_empty());
 }
 
@@ -1932,4 +1925,49 @@ fn fast_request_path_preserves_rfc9218_priority_across_cache_modes() {
         srv.feed_frame(&frame).unwrap();
         assert_eq!(srv.stream_priority(sid), expected, "prefix-tail priority mismatch on stream {sid}");
     }
+}
+
+#[test]
+fn trailers_allowlist_large_o1_case_insensitive_accept_and_reject() {
+    let cfg = SecureConfig::new();
+    let allowed: [&[u8]; 18] = [
+        b"X-Digest",
+        b"X-Signature",
+        b"X-Trace-00",
+        b"X-Trace-01",
+        b"X-Trace-02",
+        b"X-Trace-03",
+        b"X-Trace-04",
+        b"X-Trace-05",
+        b"X-Trace-06",
+        b"X-Trace-07",
+        b"X-Trace-08",
+        b"X-Trace-09",
+        b"X-Trace-10",
+        b"X-Trace-11",
+        b"X-Trace-12",
+        b"X-Trace-13",
+        b"X-Trace-14",
+        b"X-Trace-15",
+    ];
+    let mut enc = HpackEncoder::new(0);
+    let mut dec = HpackDecoder::new(0);
+    let mut sc = HeaderBlockScratch::new();
+    let mut blk = Vec::new();
+
+    // Accepted trailers (> 2 trailers against > 8 allowed names, exercising the seeded O(1) lookup table).
+    enc.encode_into(&[(b"x-digest", b"sha256=ok"), (b"x-trace-07", b"t7"), (b"x-trace-15", b"t15"), (b"x-signature", b"sig")], &mut blk);
+    dec.decode_into(&blk, &mut sc, 16_384).unwrap();
+    validate_h2_trailers_allowlist(&sc, &cfg, &allowed).unwrap();
+
+    // Forbidden trailer not in the allowlist must be rejected with H2Error::ForbiddenHeader.
+    blk.clear();
+    enc.encode_into(&[(b"x-digest", b"sha256=ok"), (b"x-trace-07", b"t7"), (b"x-not-allowed", b"nope")], &mut blk);
+    dec.decode_into(&blk, &mut sc, 16_384).unwrap();
+    assert_eq!(validate_h2_trailers_allowlist(&sc, &cfg, &allowed), Err(H2Error::ForbiddenHeader));
+
+    // Empty allowlist rejects any non-empty trailer block, accepts empty block.
+    assert_eq!(validate_h2_trailers_allowlist(&sc, &cfg, &[]), Err(H2Error::ForbiddenHeader));
+    sc.clear();
+    validate_h2_trailers_allowlist(&sc, &cfg, &[]).unwrap();
 }

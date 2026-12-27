@@ -430,7 +430,7 @@ fn h2c_upgrade_into_preserves_explicit_hash_seed() {
     // after both successful and failed `from_h2c_upgrade_into` resets.
     let mut c1 = H2Connection::with_seed(cfg, 0xCAFE_BABE_1234_5678);
     let mut c2 = H2Connection::with_seed(cfg, 0xCAFE_BABE_1234_5678);
-    assert!(c1.from_h2c_upgrade_into(cfg, bad_req).is_err());
+    assert_eq!(c1.from_h2c_upgrade_into(cfg, bad_req), Err(H2Error::InvalidH2cUpgrade));
     c1.from_h2c_upgrade_into(cfg, &req).unwrap();
     c2.from_h2c_upgrade_into(cfg, &req).unwrap();
     c1.record_activity(1_000_000);
@@ -447,4 +447,35 @@ fn h2c_upgrade_into_preserves_explicit_hash_seed() {
         distinct.insert(c.next_timeout_us().unwrap());
     }
     assert!(distinct.len() >= 4, "distinct explicit seeds must remain distinct after from_h2c_upgrade_into");
+}
+
+#[test]
+fn h2c_upgrade_spill_with_many_connection_hop_tokens_and_seeded_filter() {
+    let mut raw = String::from("GET /spill-hops HTTP/1.1\r\nHost: hops.example\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nConnection: Upgrade, HTTP2-Settings");
+    for i in 0..12 {
+        raw.push_str(&format!(", X-Hop-{i:02}"));
+    }
+    raw.push_str("\r\n");
+    for i in 0..12 {
+        raw.push_str(&format!("X-Hop-{i:02}: drop-me-{i:02}\r\n"));
+    }
+    for i in 0..20 {
+        raw.push_str(&format!("X-Keep-{i:02}: keep-val-{i:02}-0123456789abcdef\r\n"));
+    }
+    raw.push_str("TE: trailers\r\nPriority: u=2, i\r\n\r\n");
+    assert!(raw.len() > 512, "expected spilled h2c upgrade request");
+
+    let (c1, h1, n1) = H2Connection::from_h2c_upgrade(H2Config::new(), raw.as_bytes()).unwrap();
+    let mut c2 = H2Connection::with_seed(H2Config::new(), 0x5555_AAAA_1111_2222);
+    let (h2, n2) = c2.from_h2c_upgrade_into(H2Config::new(), raw.as_bytes()).unwrap();
+    // 4 pseudos + 20 x-keep-* + te + priority = 26 headers (all 12 x-hop-* stripped).
+    assert_eq!((n1, n2, h1.header_count, h2.header_count), (raw.len(), raw.len(), 26, 26));
+    assert_eq!(c1.header_scratch().iter().collect::<Vec<_>>(), c2.header_scratch().iter().collect::<Vec<_>>());
+    assert_eq!(c1.stream_priority(1), marbhttp_h2::StreamPriority::new(2, true));
+    assert_eq!(c2.stream_priority(1), marbhttp_h2::StreamPriority::new(2, true));
+    for (k, _) in c1.header_scratch().iter() {
+        assert!(!k.starts_with(b"x-hop-"), "custom hop-by-hop header {k:?} was not stripped");
+    }
+    assert!(c1.header_scratch().iter().any(|(k, v)| k == b"te" && v == b"trailers"));
+    assert!(c1.header_scratch().iter().any(|(k, v)| k == b"x-keep-19" && v == b"keep-val-19-0123456789abcdef"));
 }

@@ -1,11 +1,11 @@
 //! RFC 7541 HPACK encoder with O(1) seeded dynamic-table indexing, prefix/tail block caching, and single-pass Huffman compression.
 
 use super::{
-    find_static, mix_val_hash, pack_exact_fp, seeded_hash_slice, static_name_hash,
+    find_static, mix_val_hash, next_seed64, pack_exact_fp, seeded_hash_slice, static_name_hash,
     table::{probe_find, probe_insert, DynIndex, DynamicTable},
     DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_LEN,
 };
-use crate::{error::H2Error, sched::next_seed32};
+use crate::error::H2Error;
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
     binary_http::{copy_short_inline, encode_string_prefixed, eq_bytes_swar, is_sensitive_header, read_u32_ne, read_u64_ne, IndexingMode},
@@ -35,20 +35,19 @@ fn push_wire_fast(wire: &[u8; ENC_SEC_WIRE_MAX], wlen: usize, out: &mut Vec<u8>)
 }
 
 #[inline(always)]
-const fn tx_name_bit(name: &[u8]) -> u64 {
-    let len = name.len();
-    let h = if len > 0 { (name[0] as u64) ^ ((name[len - 1] as u64) << 8) ^ ((len as u64) << 16) } else { 0 };
-    1u64 << ((h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as u32)
+fn tx_name_bit(seed: u64, name: &[u8]) -> u64 {
+    1u64 << ((seeded_hash_slice(seed, name) >> 58) as u32)
 }
 
 #[inline(always)]
-fn quick_headers_sig(headers: &[(&[u8], &[u8])], flags: u8) -> u64 {
-    let (n, mut h) = (headers.len(), ((headers.len() as u64) << 8) | (flags as u64));
+fn quick_headers_sig(headers: &[(&[u8], &[u8])], flags: u8, seed: u64) -> u64 {
+    let (n, mut h) = (headers.len(), seed ^ (((headers.len() as u64) << 8) | (flags as u64)));
     for idx in [0, n >> 1, n.saturating_sub(2)] {
         let (k, v) = headers[idx];
         let kb = if k.len() >= 4 { read_u32_ne(&k[k.len() - 4..]) as u64 } else { k.first().copied().unwrap_or(0) as u64 };
         let vb = if v.len() >= 4 { read_u32_ne(&v[v.len() - 4..]) as u64 } else { v.last().copied().unwrap_or(0) as u64 };
-        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((k.len() as u64) << 32) ^ (v.len() as u64) ^ kb ^ vb.rotate_left(13);
+        let vm = if v.len() > 8 { read_u32_ne(&v[v.len() >> 1..]) as u64 } else { 0 };
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((k.len() as u64) << 32) ^ (v.len() as u64) ^ kb ^ vb.rotate_left(13) ^ vm.rotate_left(29);
     }
     h
 }
@@ -145,7 +144,7 @@ impl TxSpillIndex {
     #[cold]
     #[inline(never)]
     fn new(seed: u64) -> Self {
-        let s = if seed != 0 { seed } else { ((next_seed32() as u64) << 32) | (next_seed32() as u64) | 1 };
+        let s = if seed != 0 { seed } else { next_seed64() };
         Self { exact: alloc::vec![(0, 0); 64], names: alloc::vec![(0, 0); 64], exact_used: 0, names_used: 0, seed: s }
     }
 
@@ -261,7 +260,7 @@ impl<'a> TxPendingLog<'a> {
 
     #[inline]
     fn find_exact(&self, name: &[u8], value: &[u8]) -> Option<usize> {
-        if self.len == self.live_start || (self.name_bloom & tx_name_bit(name)) == 0 {
+        if self.len == self.live_start || (self.name_bloom & tx_name_bit(self.hash_seed, name)) == 0 {
             return None;
         }
         if let Some(ix) = self.spill_index.as_deref() {
@@ -290,7 +289,7 @@ impl<'a> TxPendingLog<'a> {
 
     #[inline]
     fn find_name(&self, name: &[u8]) -> Option<usize> {
-        if self.len == self.live_start || (self.name_bloom & tx_name_bit(name)) == 0 {
+        if self.len == self.live_start || (self.name_bloom & tx_name_bit(self.hash_seed, name)) == 0 {
             return None;
         }
         if let Some(ix) = self.spill_index.as_deref() {
@@ -344,7 +343,7 @@ impl<'a> TxPendingLog<'a> {
             self.virt_size = self.virt_size.saturating_sub(self.get(self.live_start).entry_size);
             self.live_start += 1;
         }
-        self.name_bloom |= tx_name_bit(p.name);
+        self.name_bloom |= tx_name_bit(self.hash_seed, p.name);
         let idx = self.len;
         if idx < TX_STACK_CAP {
             self.stack[idx] = p;
@@ -436,7 +435,7 @@ impl HpackEncoder {
     #[cold]
     #[inline(never)]
     fn init_seed(&mut self) -> u64 {
-        let s = ((next_seed32() as u64) << 32) | (next_seed32() as u64) | 1;
+        let s = next_seed64();
         self.hash_seed = s;
         s
     }
@@ -586,9 +585,10 @@ impl HpackEncoder {
     #[inline]
     fn maybe_cache_enc_sec(&mut self, headers: &[(&[u8], &[u8])], flags: u8, wire: &[u8], prefix_wire_len: usize, tail_wire_end: usize) {
         if headers.len().wrapping_sub(1) < ENC_SEC_HDR_MAX && wire.len() <= ENC_SEC_WIRE_MAX {
-            let sig = quick_headers_sig(headers, flags);
+            let hash_seed = self.seed();
+            let sig = quick_headers_sig(headers, flags, hash_seed);
             if sig == self.last_enc_sig {
-                let (dyn_gen, hash_seed) = (if (flags & 2) != 0 { self.dyn_gen } else { 0 }, self.hash_seed);
+                let dyn_gen = if (flags & 2) != 0 { self.dyn_gen } else { 0 };
                 let sec = match self.enc_sec.as_deref_mut() {
                     Some(s) => s,
                     None => Self::alloc_enc_sec(&mut self.enc_sec),

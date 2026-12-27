@@ -1,7 +1,7 @@
 //! RFC 7541 HPACK decoder with HPACK-bomb defense, prefix/tail block caching, and inline-first scratch decoding.
 
 use super::{
-    decode_int, decode_int_fast, split_hpack_str_at, static_entry_meta, static_span_header,
+    decode_int, decode_int_fast, next_seed64, split_hpack_str_at, static_entry_meta, static_span_header,
     table::{compute_fast_req, DynamicTable, FastReqCache, HeaderBlockScratch, EMPTY_FAST_REQ},
     DEFAULT_HEADER_TABLE_SIZE, DYN_META_IS_PRIORITY, HPACK_ENTRY_OVERHEAD, NO_REQ_TABLE_SIZE_UPDATE, RK_AUTH, RK_CL, RK_METHOD, RK_OTHER, RK_PATH, RK_REG, RK_SCHEME, SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN,
     STATIC_META_U32, STATIC_PACKED_BUF, ZERO_SPAN,
@@ -32,19 +32,18 @@ fn next_block_stamp(seed: u32) -> u64 {
 }
 
 #[inline(always)]
-fn quick_wire_sig(block: &[u8], dyn_gen: u64) -> u64 {
+fn quick_wire_sig(block: &[u8], dyn_gen: u64, seed: u64) -> u64 {
     let len = block.len();
-    let (w0, w1, wm) = if len >= 8 {
-        (read_u64_ne(block), read_u64_ne(&block[len - 8..]), read_u32_ne(&block[len >> 1..]) as u64)
+    let (a, b, c) = if len >= 8 {
+        (read_u64_ne(block), read_u64_ne(&block[len - 8..]), read_u64_ne(&block[len >> 1..]))
     } else if len >= 4 {
-        (read_u32_ne(block) as u64, read_u32_ne(&block[len - 4..]) as u64, block[len >> 1] as u64)
+        (read_u32_ne(block) as u64, read_u32_ne(&block[len - 4..]) as u64, 0)
     } else if len > 0 {
-        (block[0] as u64, block[len - 1] as u64, block[len >> 1] as u64)
+        ((block[0] as u64) | ((block[len - 1] as u64) << 8), 0, 0)
     } else {
         (0, 0, 0)
     };
-    let h = (w0 ^ w1.rotate_left(17) ^ (wm << 23) ^ ((len as u64) << 48) ^ dyn_gen).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^ (h >> 32)
+    (a ^ b.rotate_left(17) ^ c.rotate_left(37) ^ seed ^ ((len as u64) << 48) ^ dyn_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 }
 
 #[inline(always)]
@@ -787,7 +786,7 @@ impl HpackDecoder {
             }
             if let Some(parts) = scratch.block.inline_parts_mut() {
                 let (ibuf, ihdrs, mut reads_dyn, mut ins_mask, mut ins_meta, mut ni_mask, mut prio_val) = (parts.buf, parts.headers, false, 0u16, [0u8; 16], 0u32, SPAN_NONE);
-                let Self { dynamic, cache, dyn_priority_count, dyn_gen, last_dec_sig, .. } = self;
+                let Self { dynamic, cache, dyn_priority_count, dyn_gen, last_dec_sig, hash_seed, .. } = self;
                 let (mut prefix_hit, mut prefix_stamp) = (false, 0u64);
                 if prefix_matched
                     && pos == 0
@@ -888,8 +887,11 @@ impl HpackDecoder {
                     (scratch.fast_req_valid, scratch.lazy_rk_packed, scratch.lazy_prov, scratch.lazy_hi_cl, scratch.lazy_flags) =
                         (false, fm.rk_packed, fm.prov, fm.hi_cl.map_or(u8::MAX, |c| c as u8), 1 | (u8::from(fm.hi_ok) << 1));
                     if !prefix_hit && can_cache && hpos <= 16 && bpos <= BLOCK_DEC_MAX && !(reads_dyn && ins_mask != 0) {
+                        if *hash_seed == 0 {
+                            *hash_seed = next_seed64();
+                        }
                         let sig_slice = if hpos > 1 && prev_pos > 0 { &block[..prev_pos] } else { block };
-                        let sig = quick_wire_sig(sig_slice, if reads_dyn { *dyn_gen } else { 0 });
+                        let sig = quick_wire_sig(sig_slice, if reads_dyn { *dyn_gen } else { 0 }, *hash_seed);
                         if sig == *last_dec_sig {
                             let freq = compute_fast_req(&ihdrs[..hpos], &ibuf[..bpos], fm.prov, fm.rk_packed, fm.hi_ok, fm.hi_cl);
                             (scratch.fast_req, scratch.fast_req_valid, scratch.lazy_flags) = (freq.unwrap_or(EMPTY_FAST_REQ), freq.is_some(), 0);
@@ -900,7 +902,7 @@ impl HpackDecoder {
                             };
                             let stamp = Self::cache_block_slot(
                                 cache,
-                                self.hash_seed,
+                                *hash_seed,
                                 (block, &ibuf[..bpos], &ihdrs[..hpos]),
                                 (*dyn_gen, fm.prov, prio_val, scratch.fast_req),
                                 (reads_dyn, freq.is_some(), fm.max_nl, ni_mask as u16, ins_mask, ins_meta),
