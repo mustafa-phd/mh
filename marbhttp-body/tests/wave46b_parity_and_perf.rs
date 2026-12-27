@@ -101,36 +101,25 @@ mod alloc_tests {
 
     #[test]
     fn streaming_deflate_zlib_gzip_roundtrip_all_levels() {
-        let payloads = make_payloads();
-        let levels = [CompressionLevel::None, CompressionLevel::Fast, CompressionLevel::Default];
+        fn check<E: StreamCodec, D: StreamCodec>(enc: &mut E, dec: &mut D, payload: &[u8], steps: (usize, usize, usize, usize), tag: &str) {
+            enc.reset();
+            dec.reset();
+            let c = run_codec_chunked(enc, payload, steps.0, steps.1);
+            let d = run_codec_chunked(dec, &c, steps.2, steps.3);
+            assert_eq!(d, payload, "{tag} mismatch len={}", payload.len());
+        }
 
-        for &level in &levels {
-            let mut def_enc = DeflateEncoder::with_level(level);
-            let mut def_dec = DeflateDecoder::new();
-            let mut zlib_enc = ZlibEncoder::with_level(level);
-            let mut zlib_dec = ZlibDecoder::new();
-            let mut gzip_enc = GzipEncoder::with_level(level);
-            let mut gzip_dec = GzipDecoder::new();
+        let payloads = make_payloads();
+        for level in [CompressionLevel::None, CompressionLevel::Fast, CompressionLevel::Default] {
+            let (mut def_enc, mut def_dec) = (DeflateEncoder::with_level(level), DeflateDecoder::new());
+            let (mut zlib_enc, mut zlib_dec) = (ZlibEncoder::with_level(level), ZlibDecoder::new());
+            let (mut gzip_enc, mut gzip_dec) = (GzipEncoder::with_level(level), GzipDecoder::new());
 
             for payload in &payloads {
-                def_enc.reset();
-                def_dec.reset();
-                let c = run_codec_chunked(&mut def_enc, payload, 1024, 512);
-                let d = run_codec_chunked(&mut def_dec, &c, 777, 1024);
-                assert_eq!(d, *payload, "deflate mismatch at level={level:?} len={}", payload.len());
+                check(&mut def_enc, &mut def_dec, payload, (1024, 512, 777, 1024), "deflate");
                 assert_eq!(def_enc.process(b"x", &mut [0u8; 8], true), Err(CodecError::AlreadyFinished));
-
-                zlib_enc.reset();
-                zlib_dec.reset();
-                let c = run_codec_chunked(&mut zlib_enc, payload, 2048, 256);
-                let d = run_codec_chunked(&mut zlib_dec, &c, 513, 1024);
-                assert_eq!(d, *payload, "zlib mismatch at level={level:?} len={}", payload.len());
-
-                gzip_enc.reset();
-                gzip_dec.reset();
-                let c = run_codec_chunked(&mut gzip_enc, payload, 4096, 128);
-                let d = run_codec_chunked(&mut gzip_dec, &c, 333, 2048);
-                assert_eq!(d, *payload, "gzip mismatch at level={level:?} len={}", payload.len());
+                check(&mut zlib_enc, &mut zlib_dec, payload, (2048, 256, 513, 1024), "zlib");
+                check(&mut gzip_enc, &mut gzip_dec, payload, (4096, 128, 333, 2048), "gzip");
             }
         }
     }
@@ -272,26 +261,21 @@ mod std_tests {
 
     #[test]
     fn codec_writer_and_reader_gzip_zlib_roundtrip() {
-        let payload = b"streaming writer payload 0123456789\n".repeat(400);
-        let mut writer = CodecWriter::<_, _, 4096>::new(Vec::new(), GzipEncoder::with_level(CompressionLevel::Default));
-        for chunk in payload.chunks(37) {
-            writer.write_all(chunk).unwrap();
+        fn roundtrip<E: marbhttp_body::codec::StreamCodec, D: marbhttp_body::codec::StreamCodec>(payload: &[u8], chunk_sz: usize, enc: E, dec: D) -> Vec<u8> {
+            let mut writer = CodecWriter::<_, _, 4096>::new(Vec::new(), enc);
+            for chunk in payload.chunks(chunk_sz) {
+                writer.write_all(chunk).unwrap();
+            }
+            let compressed = writer.finish().unwrap();
+            let mut decoded = Vec::new();
+            CodecReader::<_, _, 4096>::new(Cursor::new(&compressed), dec).read_to_end(&mut decoded).unwrap();
+            assert_eq!(decoded, payload);
+            compressed
         }
-        let compressed = writer.finish().unwrap();
+        let payload = b"streaming writer payload 0123456789\n".repeat(400);
+        let compressed = roundtrip(&payload, 37, GzipEncoder::with_level(CompressionLevel::Default), GzipDecoder::new());
         assert!(compressed.len() < payload.len() / 2);
-
-        let mut reader = CodecReader::<_, _, 4096>::new(Cursor::new(compressed), GzipDecoder::new());
-        let mut decoded = Vec::new();
-        reader.read_to_end(&mut decoded).unwrap();
-        assert_eq!(decoded, payload);
-
-        let mut zwriter = CodecWriter::<_, _, 4096>::new(Vec::new(), ZlibEncoder::with_level(CompressionLevel::Fast));
-        zwriter.write_all(&payload).unwrap();
-        let zcompressed = zwriter.finish().unwrap();
-        let mut zreader = CodecReader::<_, _, 4096>::new(Cursor::new(zcompressed), ZlibDecoder::new());
-        let mut zdecoded = Vec::new();
-        zreader.read_to_end(&mut zdecoded).unwrap();
-        assert_eq!(zdecoded, payload);
+        roundtrip(&payload, payload.len(), ZlibEncoder::with_level(CompressionLevel::Fast), ZlibDecoder::new());
     }
 
     #[test]

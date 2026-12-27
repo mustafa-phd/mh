@@ -161,9 +161,9 @@ impl SecureMultipartEncoder {
         }
     }
     #[inline(always)]
-    fn policy(&self) -> impl FnMut(&[u8], bool, bool) -> Result<(), MultipartError> + use<> {
-        let (u, m) = (self.strict_no_underscores, self.max_header_name);
-        move |n, has_us, ok| check_part_policy(n, has_us, ok, u, m)
+    fn with_policy<R>(&mut self, f: impl FnOnce(&mut MultipartEncoder, fn(&[u8], bool, bool, bool, usize) -> Result<(), MultipartError>, bool, usize) -> Result<R, MultipartError>) -> Result<R, MultipartError> {
+        self.check_boundary()?;
+        f(&mut self.inner, check_part_policy, self.strict_no_underscores, self.max_header_name)
     }
     crate::delegate_methods!(inner => const boundary(&self) -> &[u8] : "Returns the validated boundary bytes."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; const is_finished(&self) -> bool : "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`."; const content_type_len(&self) -> usize : "Returns the exact byte length of the formatted `multipart/form-data; boundary=...` header value."; mut reset(&mut self) -> () : "Resets the encoder for reuse with the same boundary and policy.";);
     #[doc = "Writes the `multipart/form-data; boundary=...` `Content-Type` header value into `out`."]
@@ -174,33 +174,25 @@ impl SecureMultipartEncoder {
     }
     #[doc = "Starts a generic multipart part after validating every header against the security policy."]
     pub fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> {
-        self.check_boundary()?;
-        let p = self.policy();
-        self.inner.start_part_checked(headers, out, p)
+        self.with_policy(|enc, chk, u, m| enc.start_part_checked(headers, out, |n, has_us, ok| chk(n, has_us, ok, u, m)))
     }
     #[doc = "Starts a `multipart/form-data` part after validating any extra headers against the security policy."]
     pub fn start_form_part<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, MultipartError> {
-        self.check_boundary()?;
-        let p = self.policy();
-        self.inner.start_form_part_checked(name, filename, content_type, extra_headers, out, p)
+        self.with_policy(|enc, chk, u, m| enc.start_form_part_checked(name, filename, content_type, extra_headers, out, |n, has_us, ok| chk(n, has_us, ok, u, m)))
     }
     #[doc = "Starts a `multipart/form-data` part, safely escaping `\"` and `\\` in `name` and `filename`, after validating any extra headers against the security policy."]
     pub fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, MultipartError> {
-        self.check_boundary()?;
-        let p = self.policy();
-        self.inner.start_form_part_escaped_checked(name, filename, content_type, extra_headers, out, p)
+        self.with_policy(|enc, chk, u, m| enc.start_form_part_escaped_checked(name, filename, content_type, extra_headers, out, |n, has_us, ok| chk(n, has_us, ok, u, m)))
     }
     #[doc = "Starts a `multipart/form-data` part emitting an RFC 8187 `filename*=UTF-8''...` parameter after validating any extra headers against the security policy."]
     pub fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, MultipartError> {
-        self.check_boundary()?;
-        let p = self.policy();
-        self.inner.start_form_part_utf8_checked(name, filename_utf8, content_type, extra_headers, out, p)
+        self.with_policy(|enc, chk, u, m| enc.start_form_part_utf8_checked(name, filename_utf8, content_type, extra_headers, out, |n, has_us, ok| chk(n, has_us, ok, u, m)))
     }
     #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range`."]
     #[inline]

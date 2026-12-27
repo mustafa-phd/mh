@@ -34,6 +34,24 @@ impl<'a> Body for MultiFrameBody<'a> {
     }
 }
 
+struct NonFusingBody {
+    chunk: &'static [u8],
+    polls: usize,
+}
+impl Body for NonFusingBody {
+    type Data = &'static [u8];
+    type Trailers = ();
+    type Error = &'static str;
+    fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+        self.polls += 1;
+        match self.polls {
+            1 => Ok(Some(BodyFrame::Data(self.chunk))),
+            2 => Ok(None),
+            _ => Err("polled after eof"),
+        }
+    }
+}
+
 #[test]
 fn body_empty_full_limited_and_map_frame_no_std_core() {
     let mut empty: Empty<&[u8], ()> = Empty::new();
@@ -430,23 +448,7 @@ fn no_std_combinators_with_trailers_iter_chain_fuse_inspect_and_dyn() {
     assert_eq!(overflow_chain.size_hint(), SizeHint::new(u64::MAX, None));
 
     // 4. Fuse stops polling inner after Ok(None).
-    struct FlakyAfterEof {
-        polls: usize,
-    }
-    impl Body for FlakyAfterEof {
-        type Data = &'static [u8];
-        type Trailers = ();
-        type Error = &'static str;
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            self.polls += 1;
-            match self.polls {
-                1 => Ok(Some(BodyFrame::Data(b"x"))),
-                2 => Ok(None),
-                _ => Err("polled after eof"),
-            }
-        }
-    }
-    let mut fused: Fuse<FlakyAfterEof> = FlakyAfterEof { polls: 0 }.fuse();
+    let mut fused: Fuse<NonFusingBody> = NonFusingBody { chunk: b"x", polls: 0 }.fuse();
     assert_eq!(fused.next_frame(), Ok(Some(BodyFrame::Data(b"x".as_slice()))));
     assert_eq!(fused.next_frame(), Ok(None));
     assert!(fused.is_end_stream() && fused.size_hint() == SizeHint::with_exact(0));
@@ -774,23 +776,7 @@ fn limited_eof_latching_map_frame_size_hint_and_combinator_accessors() {
     use marbhttp_body::{BodyDataIter, BodyFrames, Chain, Fuse, InspectErr, InspectFrame, IterBody, MapErr, WithTrailers};
 
     // 1. Limited latches EOF without re-polling a non-fusing inner body.
-    struct NonFusingBody {
-        polls: usize,
-    }
-    impl Body for NonFusingBody {
-        type Data = &'static [u8];
-        type Trailers = ();
-        type Error = &'static str;
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            self.polls += 1;
-            match self.polls {
-                1 => Ok(Some(BodyFrame::Data(b"ok"))),
-                2 => Ok(None),
-                _ => Err("polled after eof"),
-            }
-        }
-    }
-    let mut lim = Limited::new(NonFusingBody { polls: 0 }, 10);
+    let mut lim = Limited::new(NonFusingBody { chunk: b"ok", polls: 0 }, 10);
     assert_eq!(lim.limit(), 10);
     assert_eq!(lim.next_frame(), Ok(Some(BodyFrame::Data(b"ok".as_slice()))));
     assert_eq!(lim.remaining(), 8);

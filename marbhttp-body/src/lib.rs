@@ -2747,6 +2747,15 @@ impl ChunkedPullCore {
         }
     }
     #[inline(always)]
+    fn clear_aux(&mut self) {
+        (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining) = (0, 0, 0, 0);
+    }
+    #[inline(always)]
+    fn finish_done(&mut self, read: u64) {
+        self.clear_aux();
+        (self.read, self.state) = (read, PS::Done);
+    }
+    #[inline(always)]
     const fn new() -> Self {
         Self { remaining: 0, total: 0, read: 0, trailer_cursor: 0, trailer_count: 0, budget_bytes: 0, state: PS::Size, scan_phase: 0, hex_digits: 0, flags: 0 }
     }
@@ -2919,7 +2928,7 @@ impl ChunkedPullCore {
         let done_end = |s: &mut Self, te, consumed| -> Result<Step<'a>, P::Error> {
             let nr = s.read.saturating_add(consumed as u64);
             bail_if!(overhead_exceeded(nr, s.total), P::Error::from(BE::OverheadTooLarge));
-            (s.trailer_cursor, s.trailer_count, s.budget_bytes, s.remaining, s.read, s.state) = (0, 0, 0, 0, nr, PS::Done);
+            s.finish_done(nr);
             Ok(Step::End { trailers: if STREAM { &[] } else { &buf[ts..te] }, consumed })
         };
         let done_inc = |s: &mut Self, adv: usize, rem: u64, cur: usize, cnt: usize, rem_b: usize| -> Result<Step<'a>, P::Error> {
@@ -3129,7 +3138,7 @@ impl ChunkedPullCore {
                 _ => return self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer),
             };
             if is_zero_chunk_end(s) {
-                (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining, self.read, self.state) = (0, 0, 0, 0, read + (base + 5) as u64, PS::Done);
+                self.finish_done(read + (base + 5) as u64);
                 return Ok(Step::End { trailers: &[], consumed: base + 5 });
             }
             let ((mb, me, _), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
@@ -3149,7 +3158,8 @@ impl ChunkedPullCore {
     fn step_slow_tx<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
         let ((total, read), (mb, me, st), (max_ext_total, _)) = ((self.total, self.read), policy.limits(), policy.total_budgets());
         if read - total < 102_390 && self.state == PS::Size && buf.len() >= 3 && buf[0] == b'0' && starts_with_crlf(&buf[1..]) {
-            (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining, self.state) = (0, 0, 0, 0, PS::Trailers);
+            self.clear_aux();
+            self.state = PS::Trailers;
             return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 3, on_trailer);
         }
         let rem = match self.state {
@@ -3192,7 +3202,7 @@ impl ChunkedPullCore {
         bail_if!(sz > mb.saturating_sub(self.total), P::Error::from(BE::BodyTooLarge));
         let hdr = buf.len() - after_hdr.len();
         if sz == 0 {
-            (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining) = (0, 0, 0, 0);
+            self.clear_aux();
             if starts_with_crlf(after_hdr) {
                 let consumed = self.commit_advance(hdr + 2)?;
                 self.state = PS::Done;
@@ -3898,6 +3908,24 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             _ => self.step_fixed(buf),
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn step_with_trailers_slow<'a>(&mut self, buf: &'a [u8], on_trailer: &mut dyn FnMut(Trailer<'a>)) -> Result<Step<'a>, P::Error> {
+        if self.core.state == PS::Done {
+            return Ok(Step::End { trailers: &[], consumed: 0 });
+        }
+        match self.kind() {
+            BD_CHUNKED => {
+                if self.core.state == PS::Trailers {
+                    self.core.pull_trailers_inner::<true, P, _>(&self.config, buf, 0, on_trailer)
+                } else {
+                    self.core.step_slow_inner::<true, P, _>(buf, &self.config, on_trailer)
+                }
+            }
+            BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }),
+            _ => self.step_fixed(buf),
+        }
+    }
     #[cfg(feature = "std")]
     #[inline(always)]
     pub(crate) fn is_chunked_kind(&self) -> bool {
@@ -3952,15 +3980,15 @@ impl<P: BodyPolicy> BodyDecoder<P> {
         }
     }
     #[inline(always)]
-    fn step_fast<'a>(&mut self, buf: &'a [u8]) -> Option<Step<'a>> {
+    fn step_fast_or<'a>(&mut self, buf: &'a [u8], slow: impl FnOnce(&mut Self, &'a [u8]) -> Result<Step<'a>, P::Error>) -> Result<Step<'a>, P::Error> {
         if self.core.state == PS::SizeCached {
             if let Some((data, consumed)) = self.core.step_fast_cached(buf, self.config.max_body()) {
-                return Some(Step::Data { data, consumed });
+                return Ok(Step::Data { data, consumed });
             }
         } else if self.core.state == PS::Fixed {
             let n = buf.len() as u64;
             if n == 0 {
-                return Some(if (self.core.remaining | ((self.core.flags & 0x10) as u64)) == 0 {
+                return Ok(if (self.core.remaining | ((self.core.flags & 0x10) as u64)) == 0 {
                     self.core.state = PS::Done;
                     Step::End { trailers: &[], consumed: 0 }
                 } else {
@@ -3969,44 +3997,20 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             }
             if n <= self.core.remaining {
                 (self.core.remaining, self.core.total) = (self.core.remaining - n, self.core.total + n);
-                return Some(Step::Data { data: buf, consumed: buf.len() });
+                return Ok(Step::Data { data: buf, consumed: buf.len() });
             }
         }
-        None
+        slow(self, buf)
     }
     #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."]
     #[inline(always)]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
-        if let Some(s) = self.step_fast(buf) {
-            return Ok(s);
-        }
-        self.step_slow(buf)
-    }
-    #[cold]
-    #[inline(never)]
-    fn step_with_trailers_slow<'a>(&mut self, buf: &'a [u8], on_trailer: &mut dyn FnMut(Trailer<'a>)) -> Result<Step<'a>, P::Error> {
-        if self.core.state == PS::Done {
-            return Ok(Step::End { trailers: &[], consumed: 0 });
-        }
-        match self.kind() {
-            BD_CHUNKED => {
-                if self.core.state == PS::Trailers {
-                    self.core.pull_trailers_inner::<true, P, _>(&self.config, buf, 0, on_trailer)
-                } else {
-                    self.core.step_slow_inner::<true, P, _>(buf, &self.config, on_trailer)
-                }
-            }
-            BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }),
-            _ => self.step_fixed(buf),
-        }
+        self.step_fast_or(buf, Self::step_slow)
     }
     #[doc = "Advances decoding on `buf`, delivering complete chunked trailer lines incrementally to `on_trailer` with constant memory."]
     #[inline(always)]
     pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], mut on_trailer: F) -> Result<Step<'a>, P::Error> {
-        if let Some(s) = self.step_fast(buf) {
-            return Ok(s);
-        }
-        self.step_with_trailers_slow(buf, &mut on_trailer)
+        self.step_fast_or(buf, |s, b| s.step_with_trailers_slow(b, &mut on_trailer))
     }
     #[doc = "Verifies end-of-stream state on connection EOF (or completes a close-delimited body)."]
     #[inline(always)]
@@ -4073,7 +4077,7 @@ impl<P: BodyPolicy> BodyDecoder<P> {
                     if overhead_exceeded(next_read, self.core.total) {
                         return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
                     }
-                    (self.core.remaining, self.core.read, self.core.trailer_cursor, self.core.trailer_count, self.core.budget_bytes, self.core.state) = (0, next_read, 0, 0, 0, PS::Done);
+                    self.core.finish_done(next_read);
                     return Ok(DrainStep::Done { consumed: pos + 5 });
                 }
                 let Some((sz, hdr, _, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext)) else { break };
@@ -4114,8 +4118,8 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             let mut out = CollectedBody { body: alloc::vec::Vec::with_capacity((buf.len() as u64).min(self.config.max_body()).min(64 * 1024) as usize), trailers: alloc::vec::Vec::new() };
             return match decode_chunked_with_trailer_cb_policy(buf, &self.config, |c| out.body.extend_from_slice(c), |t| out.trailers.push((t.name.to_vec(), t.value.to_vec()))) {
                 Ok(consumed) => {
-                    (self.core.remaining, self.core.total, self.core.read, self.core.trailer_cursor, self.core.trailer_count, self.core.budget_bytes, self.core.state) =
-                        (0, out.body.len() as u64, consumed as u64, 0, 0, 0, PS::Done);
+                    self.core.total = out.body.len() as u64;
+                    self.core.finish_done(consumed as u64);
                     Ok((out, consumed))
                 }
                 Err(e) if P::encode_error(&e) == P::encode_error(&P::Error::from(BE::Incomplete)) => Err(e),
@@ -4126,6 +4130,7 @@ impl<P: BodyPolicy> BodyDecoder<P> {
         match self.kind() {
             BD_NO_BODY => Ok((out, 0)),
             BD_CL | BD_CLOSE => match self.step_fixed(buf)? {
+                Step::End { consumed, .. } => Ok((out, consumed)),
                 Step::Data { data, consumed } => {
                     out.body.extend_from_slice(data);
                     if self.kind() == BD_CLOSE {
@@ -4137,15 +4142,11 @@ impl<P: BodyPolicy> BodyDecoder<P> {
                         Err(P::Error::from(BE::Incomplete))
                     }
                 }
-                Step::End { consumed, .. } => Ok((out, consumed)),
-                Step::Incomplete { consumed } => {
-                    if self.kind() == BD_CLOSE {
-                        self.finish_eof()?;
-                        Ok((out, consumed))
-                    } else {
-                        Err(P::Error::from(BE::Incomplete))
-                    }
+                Step::Incomplete { consumed } if self.kind() == BD_CLOSE => {
+                    self.finish_eof()?;
+                    Ok((out, consumed))
                 }
+                Step::Incomplete { .. } => Err(P::Error::from(BE::Incomplete)),
             },
             _ => loop {
                 match self.core.step_with_trailers(&buf[pos..], &self.config, |t| out.trailers.push((t.name.to_vec(), t.value.to_vec())))? {
@@ -4250,37 +4251,36 @@ impl<P: BodyPolicy> BodyDecoder<P> {
         self.core.flags = BD_NO_KEEP_ALIVE | BD_CL;
         self.core.latch_if_needed::<P>(err)
     }
-    #[doc = "Reinitializes the decoder from request headers on a keep-alive connection (updating keep-alive and `Expect` state; fails closed on error including 417)."]
     #[inline]
-    pub fn reset_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&mut self, headers: I, version: u8) -> Result<(), P::Error> {
-        match self.config.framing_keep_alive_and_expect_from_request_headers(headers, version) {
+    fn apply_reset(&mut self, res: Result<(Framing, bool, bool), P::Error>) -> Result<(), P::Error> {
+        match res {
             Ok((f, ka, exp)) => self.reset_with_keep_alive_and_expect(f, ka, exp),
             Err(e) => Err(self.fail_closed_reset(e)),
         }
     }
+    #[doc = "Reinitializes the decoder from request headers on a keep-alive connection (updating keep-alive and `Expect` state; fails closed on error including 417)."]
+    #[inline]
+    pub fn reset_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&mut self, headers: I, version: u8) -> Result<(), P::Error> {
+        let res = self.config.framing_keep_alive_and_expect_from_request_headers(headers, version);
+        self.apply_reset(res)
+    }
     #[doc = "Reinitializes the decoder from response headers on a keep-alive connection (clearing prior `Expect` state; fails closed on error)."]
     #[inline]
     pub fn reset_from_response_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&mut self, headers: I, version: u8, code: u16, method: RequestMethod) -> Result<(), P::Error> {
-        match self.config.framing_and_keep_alive_from_response_headers(headers, version, code, method) {
-            Ok((f, ka)) => self.reset_with_keep_alive_and_expect(f, ka, false),
-            Err(e) => Err(self.fail_closed_reset(e)),
-        }
+        let res = self.config.framing_and_keep_alive_from_response_headers(headers, version, code, method).map(|(f, ka)| (f, ka, false));
+        self.apply_reset(res)
     }
     #[doc = "Reinitializes the decoder from a validated [`SecureOutcome`] on a keep-alive connection (fails closed on error)."]
     #[inline]
     pub fn reset_from_secure_outcome(&mut self, o: &SecureOutcome) -> Result<(), P::Error> {
-        match decide_framing(o.content_length, o.is_chunked, Framing::NoBody) {
-            Ok(f) => self.reset_with_keep_alive_and_expect(f, o.should_keep_alive(), o.has_expect_100_continue()),
-            Err(e) => Err(self.fail_closed_reset(e)),
-        }
+        let res = decide_framing(o.content_length, o.is_chunked, Framing::NoBody).map(|f| (f, o.should_keep_alive(), o.has_expect_100_continue()));
+        self.apply_reset(res)
     }
     #[doc = "Reinitializes the decoder from a validated [`SecureResponseOutcome`] and originating [`RequestMethod`] on a keep-alive connection (fails closed on error)."]
     #[inline]
     pub fn reset_from_secure_response_outcome(&mut self, o: &SecureResponseOutcome, m: RequestMethod) -> Result<(), P::Error> {
-        match decide_response_framing(o.content_length, o.is_chunked, o.code, m) {
-            Ok(f) => self.reset_with_keep_alive_and_expect(f, o.should_keep_alive_for_method(m), false),
-            Err(e) => Err(self.fail_closed_reset(e)),
-        }
+        let res = decide_response_framing(o.content_length, o.is_chunked, o.code, m).map(|f| (f, o.should_keep_alive_for_method(m), false));
+        self.apply_reset(res)
     }
     #[doc = "Constructs a [`BodyDecoder`] from a validated [`SecureOutcome`] with authoritative RFC 9112 keep-alive and `Expect: 100-continue` tracking."]
     #[inline(always)]

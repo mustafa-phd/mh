@@ -53,54 +53,28 @@ fn multipart_rule_cache_aba_in_place_mutation_enforces_updated_policy() {
 #[test]
 fn ndjson_utf8_bom_only_line_emits_empty_record_full_and_streaming() {
     let wire = b"\xEF\xBB\xBF\n\n{\"ok\":true}\n";
-    // Full buffer decode
-    let mut dec = NdjsonDecoder::new(NdjsonConfig::new().with_skip_empty_lines(true));
-    let mut pos = 0;
-    let mut seen_empty = false;
-    let mut seen_json = false;
-    while pos < wire.len() {
-        match dec.step(&wire[pos..]).unwrap() {
-            NdjsonStep::Record { data, consumed } => {
-                if !seen_empty {
-                    assert_eq!(data, b"");
-                    seen_empty = true;
-                } else {
-                    assert_eq!(data, b"{\"ok\":true}");
-                    seen_json = true;
-                }
-                pos += consumed;
-            }
-            NdjsonStep::Incomplete { .. } => break,
-        }
-    }
-    assert!(seen_empty && seen_json);
-
-    // 1-byte streaming decode across BOM boundary
-    let mut dec2 = NdjsonDecoder::new(NdjsonConfig::new().with_skip_empty_lines(true));
-    let mut start = 0usize;
-    let mut end = 0usize;
-    let mut records = 0usize;
-    while end < wire.len() {
-        end += 1;
-        loop {
-            match dec2.step(&wire[start..end]).unwrap() {
-                NdjsonStep::Record { data, consumed } => {
-                    if records == 0 {
-                        assert_eq!(data, b"");
-                    } else {
-                        assert_eq!(data, b"{\"ok\":true}");
+    let expected: [&[u8]; 2] = [b"", b"{\"ok\":true}"];
+    for step_sz in [wire.len(), 1] {
+        let mut dec = NdjsonDecoder::new(NdjsonConfig::new().with_skip_empty_lines(true));
+        let (mut start, mut end, mut records) = (0usize, 0usize, 0usize);
+        while end < wire.len() {
+            end = (end + step_sz).min(wire.len());
+            loop {
+                match dec.step(&wire[start..end]).unwrap() {
+                    NdjsonStep::Record { data, consumed } => {
+                        assert_eq!(data, expected[records]);
+                        records += 1;
+                        start += consumed;
                     }
-                    records += 1;
-                    start += consumed;
-                }
-                NdjsonStep::Incomplete { consumed } => {
-                    start += consumed;
-                    break;
+                    NdjsonStep::Incomplete { consumed } => {
+                        start += consumed;
+                        break;
+                    }
                 }
             }
         }
+        assert_eq!(records, 2);
     }
-    assert_eq!(records, 2);
 }
 
 #[test]
@@ -444,22 +418,12 @@ mod std_regressions {
 
     #[test]
     fn chunked_body_reader_limit_error_keeps_buffer_synchronized() {
-        // Case 1: Single oversized chunk fails atomically without dropping any bytes from buffer.
-        let wire1 = b"a\r\n0123456789\r\n0\r\n\r\n";
-        let mut r1 = BodyReader::<_, _, 64>::new(std::io::Cursor::new(wire1.as_slice()), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
-        let err1 = r1.collect_bounded(4).unwrap_err();
-        assert!(matches!(err1, LimitedError::LimitExceeded(_)));
-        let mut rest1 = Vec::new();
-        r1.read_to_end(&mut rest1).unwrap();
-        assert_eq!(rest1, b"0123456789");
-
-        // Case 2: First chunk fits in limit, second chunk overflows; remaining bytes stay synchronized.
-        let wire2 = b"4\r\n0123\r\n6\r\n456789\r\n0\r\n\r\n";
-        let mut r2 = BodyReader::<_, _, 64>::new(std::io::Cursor::new(wire2.as_slice()), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
-        let err2 = r2.collect_bounded(4).unwrap_err();
-        assert!(matches!(err2, LimitedError::LimitExceeded(_)));
-        let mut rest2 = Vec::new();
-        r2.read_to_end(&mut rest2).unwrap();
-        assert_eq!(rest2, b"456789");
+        for (wire, expected_rest) in [(b"a\r\n0123456789\r\n0\r\n\r\n".as_slice(), b"0123456789".as_slice()), (b"4\r\n0123\r\n6\r\n456789\r\n0\r\n\r\n", b"456789")] {
+            let mut r = BodyReader::<_, _, 64>::new(std::io::Cursor::new(wire), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+            assert!(matches!(r.collect_bounded(4).unwrap_err(), LimitedError::LimitExceeded(_)));
+            let mut rest = Vec::new();
+            r.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest, expected_rest);
+        }
     }
 }

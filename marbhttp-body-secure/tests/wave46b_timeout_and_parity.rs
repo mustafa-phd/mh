@@ -42,12 +42,9 @@ fn body_timeout_guard_enforces_idle_total_and_throughput_and_latches() {
     assert_eq!(g.bytes_received(), 0);
 
     // Total deadline triggers even with steady progress.
-    assert_eq!(g.record_progress(1000, Duration::from_secs(0)), Ok(()));
-    assert_eq!(g.record_progress(1000, Duration::from_secs(4)), Ok(()));
-    assert_eq!(g.record_progress(1000, Duration::from_secs(8)), Ok(()));
-    assert_eq!(g.record_progress(1000, Duration::from_secs(12)), Ok(()));
-    assert_eq!(g.record_progress(1000, Duration::from_secs(16)), Ok(()));
-    assert_eq!(g.record_progress(1000, Duration::from_secs(20)), Ok(()));
+    for t in [0, 4, 8, 12, 16, 20] {
+        assert_eq!(g.record_progress(1000, Duration::from_secs(t)), Ok(()));
+    }
     assert_eq!(g.record_progress(1000, Duration::from_secs(21)), Err(BodyTimeoutError::TotalDeadlineExceeded));
 
     // Throughput guard respects grace period, then rejects trickle reads.
@@ -136,29 +133,12 @@ fn timeout_body_clock_reads_disabled_single_per_frame_and_latched() {
         }
     }
 
-    struct SliceFrames<'a> {
-        frames: &'a [&'a [u8]],
-        idx: usize,
-    }
-    impl<'a> Body for SliceFrames<'a> {
-        type Data = &'a [u8];
-        type Trailers = ();
-        type Error = core::convert::Infallible;
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            if self.idx < self.frames.len() {
-                let f = self.frames[self.idx];
-                self.idx += 1;
-                Ok(Some(BodyFrame::Data(f)))
-            } else {
-                Ok(None)
-            }
-        }
-    }
+    let mk_frames = || IterBody::new([Ok::<BodyFrame<&[u8], ()>, core::convert::Infallible>(BodyFrame::Data(b"abc")), Ok(BodyFrame::Data(b"def"))].into_iter());
 
     // 1. Disabled config: 0 clock reads!
     let clk = CountingClock { now: Cell::new(Duration::from_secs(1)), reads: Cell::new(0) };
     let disabled = BodyTimeoutConfig::new().with_idle_timeout(None).with_total_deadline(None).with_min_bytes_per_sec(0);
-    let mut tb_disabled = TimeoutBody::new(SliceFrames { frames: &[b"abc", b"def"], idx: 0 }, disabled, &clk);
+    let mut tb_disabled = TimeoutBody::new(mk_frames(), disabled, &clk);
     assert!(matches!(tb_disabled.next_frame().unwrap(), Some(BodyFrame::Data(b"abc"))));
     assert!(matches!(tb_disabled.next_frame().unwrap(), Some(BodyFrame::Data(b"def"))));
     assert_eq!(tb_disabled.next_frame().unwrap(), None);
@@ -168,7 +148,7 @@ fn timeout_body_clock_reads_disabled_single_per_frame_and_latched() {
     // 2. Active config: 1 clock read per frame (not 2) + 0 reads after latch!
     let clk2 = CountingClock { now: Cell::new(Duration::from_secs(0)), reads: Cell::new(0) };
     let active = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(20))).with_min_bytes_per_sec(0);
-    let mut tb = TimeoutBody::new(SliceFrames { frames: &[b"abc", b"def"], idx: 0 }, active, &clk2);
+    let mut tb = TimeoutBody::new(mk_frames(), active, &clk2);
     assert!(matches!(tb.next_frame().unwrap(), Some(BodyFrame::Data(b"abc"))));
     assert_eq!(clk2.reads.get(), 1);
     clk2.now.set(Duration::from_secs(10));
