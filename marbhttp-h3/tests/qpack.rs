@@ -1722,4 +1722,194 @@ mod qpack_security {
         enc.apply_decoder_instruction(QpackDecoderInstruction::SectionAck(8)).unwrap();
         assert_eq!(enc.unacked_section_count(), 0);
     }
+
+    #[test]
+    fn p0_provenance_lane_overflow_17_to_24_headers_all_fast_paths() {
+        let sec_cfg = SecureConfig::default();
+        let mk_base = |total: usize, var_idx: usize, var_val: &str, bad_at: Option<(usize, &str, &str)>, path_val: &str| -> Vec<(String, String)> {
+            let mut h: Vec<(String, String)> = vec![(":method".into(), "GET".into()), (":scheme".into(), "https".into()), (":authority".into(), "prov.example".into()), (":path".into(), path_val.into())];
+            for i in 4..total {
+                h.push((format!("x-hdr-{i:02}"), format!("val-{i:02}")));
+            }
+            if var_idx < total {
+                h[var_idx].1 = var_val.into();
+            }
+            if let Some((idx, n, v)) = bad_at {
+                h[idx] = (n.into(), v.into());
+            }
+            h
+        };
+        let encode_block = |enc: &mut QpackEncoder, hdrs: &[(String, String)], es: Option<&mut Vec<u8>>| -> Vec<u8> {
+            let refs: Vec<(&[u8], &[u8])> = hdrs.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())).collect();
+            let mut wire = Vec::new();
+            enc.encode_field_section(&refs, &mut wire, es);
+            wire
+        };
+
+        // Test across 5 decoder fast paths:
+        // 0: static literal fast (cached & fresh), 1: static template, 2: dynamic body,
+        // 3: dynamic template, 4: static literal miss / spill-to-general.
+        for path_kind in 0..5usize {
+            let is_dyn = matches!(path_kind, 2 | 3);
+            let is_tpl = matches!(path_kind, 1 | 3);
+            let cap = if is_dyn { 4096 } else { 0 };
+
+            for total in [17usize, 18, 20, 24] {
+                let (mut enc, mut dec, mut es, mut sc) = (QpackEncoder::with_seed(cap, true, 0x7700 + path_kind as u64), QpackDecoder::with_seed(cap, 16, 0x7700 + path_kind as u64), Vec::new(), QpackScratch::new());
+                if is_dyn {
+                    enc.set_max_blocked_streams(16);
+                }
+
+                // Warm up template or dynamic table for valid 17..=24 header blocks.
+                let warm_cnt = if is_tpl { 3 } else { 2 };
+                for w in 0..warm_cnt {
+                    let var_val = if is_tpl { format!("v-{w}") } else { "val-16".into() };
+                    let hdrs = mk_base(total, 16, &var_val, None, "/ok");
+                    let wire = encode_block(&mut enc, &hdrs, is_dyn.then_some(&mut es));
+                    if is_dyn && !es.is_empty() {
+                        dec.feed_encoder_stream(&es).unwrap();
+                        es.clear();
+                    }
+                    dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                    assert_eq!(sc.len(), total);
+                    let req = validate_h3_request(&sc, &sec_cfg).expect("valid 17..=24 header block must validate");
+                    assert_eq!(req.header_count, total);
+                }
+
+                // 1) Forbidden headers at indices 16..total must NEVER bypass validation via u64 lane wrap.
+                for &(fname, fval) in &[("transfer-encoding", "chunked"), ("connection", "keep-alive"), ("upgrade", "websocket"), ("te", "chunked")] {
+                    let idx = if total > 18 { total - 1 } else { 16 };
+                    let hdrs = mk_base(total, 16, "v-bad", Some((idx, fname, fval)), "/ok");
+                    let wire = encode_block(&mut enc, &hdrs, is_dyn.then_some(&mut es));
+                    if is_dyn && !es.is_empty() {
+                        dec.feed_encoder_stream(&es).unwrap();
+                        es.clear();
+                    }
+                    dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                    assert_eq!(sc.len(), total);
+                    assert!(validate_h3_request(&sc, &sec_cfg).is_err(), "path={path_kind} total={total} idx={idx} forbidden header {fname} must be rejected");
+                }
+
+                // 2) CRLF / NUL values at index 16+ must be rejected.
+                for &bad_val in &["ok\r\nevil: 1", "ok\0evil"] {
+                    let idx = total - 1;
+                    let hdrs = mk_base(total, 16, "v-bad", Some((idx, "x-evil", bad_val)), "/ok");
+                    let wire = encode_block(&mut enc, &hdrs, is_dyn.then_some(&mut es));
+                    if is_dyn && !es.is_empty() {
+                        dec.feed_encoder_stream(&es).unwrap();
+                        es.clear();
+                    }
+                    dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                    assert!(validate_h3_request(&sc, &sec_cfg).is_err(), "path={path_kind} total={total} idx={idx} CRLF/NUL value must be rejected");
+                }
+
+                // 3) Malformed :path at index 3 (in 0..7) alongside 17..24 headers must be rejected.
+                for &bad_path in &["//evil", "/bad\r\n", ""] {
+                    let hdrs = mk_base(total, 16, "v-badpath", None, bad_path);
+                    let wire = encode_block(&mut enc, &hdrs, is_dyn.then_some(&mut es));
+                    if is_dyn && !es.is_empty() {
+                        dec.feed_encoder_stream(&es).unwrap();
+                        es.clear();
+                    }
+                    dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                    assert!(validate_h3_request(&sc, &sec_cfg).is_err(), "path={path_kind} total={total} malformed :path {bad_path:?} must be rejected");
+                }
+
+                // 4) :path at index 16+ (pseudo-header after regular headers) must be rejected.
+                let mut late_path = mk_base(total, 16, "v-late", None, "/ok");
+                late_path.remove(3);
+                late_path.push((":path".into(), "/late".into()));
+                assert_eq!(late_path.len(), total);
+                let wire = encode_block(&mut enc, &late_path, is_dyn.then_some(&mut es));
+                if is_dyn && !es.is_empty() {
+                    dec.feed_encoder_stream(&es).unwrap();
+                    es.clear();
+                }
+                dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                assert!(validate_h3_request(&sc, &sec_cfg).is_err(), "path={path_kind} total={total} :path at index 16+ must be rejected");
+
+                // 5) Path 4 extra: long value forcing buffer spill (>16 headers + large payload).
+                if path_kind == 4 {
+                    let big_val = "a".repeat(512);
+                    let hdrs = mk_base(total, 16, &big_val, Some((total - 1, "connection", "close")), "/ok");
+                    let wire = encode_block(&mut enc, &hdrs, None);
+                    dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                    assert!(validate_h3_request(&sc, &sec_cfg).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p1_eq_bytes_fast_cache_boundary_lengths_and_single_byte_diffs() {
+        let mut dec = QpackDecoder::with_seed(0, 0, 0x8811);
+        let mut sc = QpackScratch::new();
+        // Test empty section (2-byte wire) and exact wire lengths covering all 1..258 byte boundaries.
+        let target_wire_lens: &[usize] = &[2, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 112, 128, 129, 168, 192, 193, 256, 258];
+        for &target_len in target_wire_lens {
+            let mut wire = Vec::with_capacity(target_len);
+            wire.extend_from_slice(&[0x00, 0x00]); // QPACK prefix: RIC=0, DeltaBase=0
+            if target_len > 2 {
+                // Literal field line with static name ref idx 0 (:authority, 0x50) + non-Huffman value.
+                // Overhead: 2 (prefix) + 1 (0x50) + val_len_bytes.
+                // If val_len < 127 => 1 byte length => total = 4 + val_len.
+                // If val_len >= 127 => 2 bytes length (0x7f, val_len - 127) => total = 5 + val_len.
+                let val_len = if target_len <= 130 { target_len - 4 } else { target_len - 5 };
+                wire.push(0x50);
+                encode_prefixed_int(val_len as u64, 7, 0x00, &mut wire);
+                let val_start = wire.len();
+                wire.resize(val_start + val_len, b'a');
+                assert_eq!(wire.len(), target_len);
+
+                // Warm cache + verify cache hit.
+                dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                assert_eq!(sc.get(0), Some((b":authority".as_slice(), &wire[val_start..])));
+                dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                assert_eq!(sc.get(0), Some((b":authority".as_slice(), &wire[val_start..])));
+
+                // Mutate first, middle, and last byte of value; cache MUST NOT return stale bytes.
+                for &pos in &[val_start, val_start + val_len / 2, target_len - 1] {
+                    let mut mutated = wire.clone();
+                    mutated[pos] = b'z';
+                    dec.decode_field_section(&mutated, &mut sc, 65_536).unwrap();
+                    assert_eq!(sc.get(0), Some((b":authority".as_slice(), &mutated[val_start..])), "len={target_len} pos={pos}");
+                    // Restore original and re-verify cache consistency.
+                    dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                    assert_eq!(sc.get(0), Some((b":authority".as_slice(), &wire[val_start..])));
+                }
+            } else {
+                dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+                assert_eq!(sc.len(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn p2_fdeb63ea_non_spilled_max_field_section_size_enforced() {
+        let mut enc = QpackEncoder::with_seed(0, true, 0x9922);
+        let mut dec = QpackDecoder::with_seed(0, 0, 0x9922);
+        let mut sc = QpackScratch::new();
+
+        // 1) decode_static_literal_miss non-spilled return path (fits inline <= 16 hdrs).
+        let hdrs1: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"size.example"), (b":path", b"/item/1"), (b"x-req-id", b"req-0001")];
+        let exact_size1: usize = hdrs1.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
+        let mut wire1 = Vec::new();
+        enc.encode_field_section(hdrs1, &mut wire1, None);
+        assert_eq!(dec.decode_field_section(&wire1, &mut sc, exact_size1 - 1), Err(H3Error::FieldSectionTooLarge));
+        assert!(dec.decode_field_section(&wire1, &mut sc, exact_size1).is_ok());
+
+        // 2) decode_static_template_hit non-spilled return path:
+        // Warm prefix template with 2 requests differing only in x-req-id, then feed 3rd with tight max_size.
+        let hdrs2: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"size.example"), (b":path", b"/item/1"), (b"x-req-id", b"req-0002")];
+        let mut wire2 = Vec::new();
+        enc.encode_field_section(hdrs2, &mut wire2, None);
+        assert!(dec.decode_field_section(&wire2, &mut sc, 65_536).is_ok());
+
+        let hdrs3: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"size.example"), (b":path", b"/item/1"), (b"x-req-id", b"req-0003-longer")];
+        let exact_size3: usize = hdrs3.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
+        let mut wire3 = Vec::new();
+        enc.encode_field_section(hdrs3, &mut wire3, None);
+        assert_eq!(dec.decode_field_section(&wire3, &mut sc, exact_size3 - 1), Err(H3Error::FieldSectionTooLarge));
+        assert!(dec.decode_field_section(&wire3, &mut sc, exact_size3).is_ok());
+    }
 }

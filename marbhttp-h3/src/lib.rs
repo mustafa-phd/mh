@@ -1087,11 +1087,7 @@ pub mod validate {
     }
     #[inline(always)]
     fn hash_ascii_lower(seed: u64, s: &[u8]) -> u64 {
-        let mut h = seed ^ ((s.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        for &b in s {
-            h = (h ^ (b.to_ascii_lowercase() as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        }
-        h ^ (h >> 32)
+        marbhttp_header_secure::_swar::hash_bytes_wy::<true>(s, seed)
     }
     fn check_trailers_in_table(sc: &crate::qpack::QpackScratch, allowed_names: &[&[u8]], seed: u64, table: &mut [usize]) -> Result<(), crate::error::H3Error> {
         let mask = table.len() - 1;
