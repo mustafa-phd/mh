@@ -269,7 +269,8 @@ impl SseDecoder {
                     } else if line[2] == b':' {
                         let v = &line[3..];
                         let val = v.strip_prefix(b" ").unwrap_or(v);
-                        return if find_byte_simd(val, 0).is_some() { Err(self.fail(SE::InvalidField)) } else { Ok(SS::Id { id: val, consumed: pos }) };
+                        let has_nul = if val.len() < 16 { val.contains(&0) } else { find_byte_simd(val, 0).is_some() };
+                        return if has_nul { Err(self.fail(SE::InvalidField)) } else { Ok(SS::Id { id: val, consumed: pos }) };
                     }
                 }
                 b'r' if line.starts_with(b"retry:") => {
@@ -890,6 +891,7 @@ impl SseEventDecoder {
             match self.decoder.step_lines(buf, pos)? {
                 SS::Data { data, consumed } => {
                     if self.has_data {
+                        self.data.reserve(1 + data.len());
                         self.data.push(b'\n');
                     }
                     self.data.extend_from_slice(data);
