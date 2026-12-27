@@ -2486,10 +2486,9 @@ impl H3TransportDriver {
             Some(p) if p.len() <= SMALL_COALESCE_LIMIT && p.len() <= max_payload => {
                 let plen = p.len();
                 if plen < 64 {
-                    let mut tmp = [0u8; 66];
-                    tmp[1] = plen as u8;
-                    tmp[2..2 + plen].copy_from_slice(p);
-                    self.tx_wire_buf.extend_from_slice(&tmp[..2 + plen]);
+                    self.tx_wire_buf.reserve(2 + plen);
+                    self.tx_wire_buf.extend_from_slice(&[0x00, plen as u8]);
+                    self.tx_wire_buf.extend_from_slice(p);
                 } else {
                     self.tx_wire_buf.reserve(3 + plen);
                     self.tx_wire_buf.extend_from_slice(&[0x00, 0x40 | ((plen >> 8) as u8), (plen & 0xff) as u8]);
