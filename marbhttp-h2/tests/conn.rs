@@ -52,6 +52,28 @@ fn make_client() -> H2Connection {
     H2Connection::new(H2Config::new().with_role(H2Role::Client).with_require_preface(false))
 }
 
+fn settings_ack() -> Vec<u8> {
+    enc_frame(&Frame::Settings { ack: true, payload: &[] })
+}
+
+fn pf(wire: &[u8]) -> Frame<'_> {
+    parse_frame(wire, MIN_MAX_FRAME_SIZE).unwrap().0
+}
+
+fn setup_recv_window_srv() -> (H2Connection, Vec<u8>) {
+    let cfg = H2Config::new().with_initial_connection_window_size(2 * 1024 * 1024).with_initial_window_size(DEFAULT_INITIAL_WINDOW_SIZE).with_window_update_threshold(32_768);
+    let mut srv = H2Connection::new(cfg);
+    srv.feed_frame(&req_frame(1, b"POST", b"/bulk", false)).unwrap();
+    srv.feed_frame(&req_frame(3, b"POST", b"/rpc", false)).unwrap();
+    (srv, Vec::new())
+}
+
+fn feed_and_release(srv: &mut H2Connection, sid: u32, byte: u8, len: usize, out: &mut Vec<u8>) {
+    srv.feed_frame(&data_f(sid, false, &vec![byte; len])).unwrap();
+    out.clear();
+    srv.release_capacity(sid, len as u32, out).unwrap();
+}
+
 #[test]
 fn malformed_priority_on_idle_stream_escalates_and_never_leaves_unresettable_context() {
     let (mut s, req, pt) = (H2Connection::new(H2Config::new()), enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")], 0), FrameType::Priority.as_u8());
@@ -583,90 +605,34 @@ fn cross_crate_h3_api_symmetry_aliases() {
 fn public_types_implement_debug_and_hash() {
     fn assert_debug<T: Debug>() {}
     fn assert_hash<T: Hash>() {}
-    assert_debug::<ErrorScope>();
-    assert_debug::<StreamErrorContext>();
-    assert_debug::<ErrorCode>();
-    assert_debug::<H2Error>();
-    assert_debug::<FrameType>();
-    assert_debug::<FrameFlags>();
-    assert_debug::<FrameHeader>();
-    assert_debug::<PrioritySpec>();
-    assert_debug::<SettingId>();
-    assert_debug::<Setting>();
-    assert_debug::<SettingsIter<'_>>();
-    assert_debug::<OriginIter<'_>>();
-    assert_debug::<Frame<'_>>();
-    assert_debug::<DynamicTable>();
-    assert_debug::<HeaderBlockScratch>();
-    assert_debug::<HpackDecoder>();
-    assert_debug::<HpackEncoder>();
-    assert_debug::<IndexingMode>();
-    assert_debug::<PriorityScheduler>();
-    assert_debug::<CleartextProtocol>();
-    assert_debug::<H2Role>();
-    assert_debug::<H2Config>();
-    assert_debug::<StreamState>();
-    assert_debug::<ActiveStreams<'_>>();
-    assert_debug::<H2Event<'_>>();
-    assert_debug::<FeedError>();
-    assert_debug::<FeedOutcome<'_>>();
-    assert_debug::<H2Connection>();
-    assert_hash::<ErrorScope>();
-    assert_hash::<StreamErrorContext>();
-    assert_hash::<ErrorCode>();
-    assert_hash::<H2Error>();
-    assert_hash::<FrameType>();
-    assert_hash::<FrameFlags>();
-    assert_hash::<FrameHeader>();
-    assert_hash::<PrioritySpec>();
-    assert_hash::<SettingId>();
-    assert_hash::<Setting>();
-    assert_hash::<Frame<'_>>();
-    assert_hash::<CleartextProtocol>();
-    assert_hash::<H2Role>();
-    assert_hash::<StreamState>();
-    assert_hash::<FeedError>();
+    assert_debug::<(ErrorScope, StreamErrorContext, ErrorCode, H2Error, FrameType, FrameFlags, FrameHeader, PrioritySpec, SettingId, Setting)>();
+    assert_debug::<(SettingsIter<'_>, OriginIter<'_>, Frame<'_>, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, PriorityScheduler, CleartextProtocol)>();
+    assert_debug::<(H2Role, H2Config, StreamState, ActiveStreams<'_>, H2Event<'_>, FeedError, FeedOutcome<'_>, H2Connection)>();
+    assert_hash::<(ErrorScope, StreamErrorContext, ErrorCode, H2Error, FrameType, FrameFlags, FrameHeader, PrioritySpec, SettingId, Setting)>();
+    assert_hash::<(Frame<'_>, CleartextProtocol, H2Role, StreamState, FeedError)>();
     assert_eq!(format!("{FrameFlags:?}"), "FrameFlags");
 }
 
 #[test]
 fn feed_error_and_frame_hash_distinctness() {
-    let mut feed_errs = HashSet::new();
-    let mut bad_conn = H2Connection::new(H2Config::new());
-    let mut out = Vec::new();
-    let bad_ping = [0, 0, 8, 6, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8];
-    let e1 = bad_conn.feed_frame_into(&bad_ping, &mut out).unwrap_err();
+    let (mut feed_errs, mut bad_conn, mut out) = (HashSet::new(), H2Connection::new(H2Config::new()), Vec::new());
+    let e1 = bad_conn.feed_frame_into(&[0, 0, 8, 6, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8], &mut out).unwrap_err();
     assert_eq!(e1.error, H2Error::InvalidStreamId);
-    let mut ok_conn = H2Connection::new(H2Config::new());
-    let mut ping_wire = Vec::new();
-    encode_frame(&Frame::Ping { ack: false, opaque_data: *b"12345678" }, &mut ping_wire).unwrap();
-    let mut tiny = [0u8; 1];
-    let mut tiny_sink = marbhttp_h2::SliceSink::new(&mut tiny);
-    let e2 = ok_conn.feed_frame_into(&ping_wire, &mut tiny_sink).unwrap_err();
+    let (mut ok_conn, ping_wire, mut tiny) = (H2Connection::new(H2Config::new()), enc_frame(&Frame::Ping { ack: false, opaque_data: *b"12345678" }), [0u8; 1]);
+    let e2 = ok_conn.feed_frame_into(&ping_wire, &mut SliceSink::new(&mut tiny)).unwrap_err();
     assert_eq!(e2.error, H2Error::BufferTooSmall);
-    feed_errs.insert(e1);
-    feed_errs.insert(e2);
-    assert_eq!(feed_errs.len(), 2);
-
-    let mut frames = HashSet::new();
-    frames.insert(Frame::Ping { ack: false, opaque_data: *b"12345678" });
-    frames.insert(Frame::Settings { ack: true, payload: &[] });
-    assert_eq!(frames.len(), 2);
+    feed_errs.extend([e1, e2]);
+    let frames: HashSet<_> = [Frame::Ping { ack: false, opaque_data: *b"12345678" }, Frame::Settings { ack: true, payload: &[] }].into_iter().collect();
+    assert_eq!((feed_errs.len(), frames.len()), (2, 2));
 }
 
 #[test]
 fn inbound_2xx_connect_cl_outbound_secure_config_and_bdp_clamp() {
-    // 1. Inbound 2xx CONNECT response with content-length must be rejected.
-    let mut client = H2Connection::new_client(H2Config::new());
-    let mut out = Vec::new();
+    let (mut client, mut out) = (H2Connection::new_client(H2Config::new()), Vec::new());
     let sid = client.send_request(&[(b":method", b"CONNECT"), (b":authority", b"proxy.example:443")], false, &mut out).unwrap();
-    let mut resp_enc = HpackEncoder::new(0);
-    let mut resp_blk = Vec::new();
-    resp_enc.encode_into(&[(b":status", b"200"), (b"content-length", b"0")], &mut resp_blk);
-    let err = client.feed_frame(&hdr_f(sid, false, true, &resp_blk)).unwrap_err();
-    assert_eq!(err, H2Error::HeaderSecurity(SecureError::UnexpectedBody));
+    let resp_blk = enc_headers(&[(b":status", b"200"), (b"content-length", b"0")], 0);
+    assert_eq!(client.feed_frame(&hdr_f(sid, false, true, &resp_blk)), Err(H2Error::HeaderSecurity(SecureError::UnexpectedBody)));
 
-    // 2. Outbound validate_method & require_authority_or_host enforcement.
     let strict_sec = SecureConfig::new().with_allow_any_method(false).with_require_authority_or_host(true);
     let mut c2 = H2Connection::new_client(H2Config::new().with_header_security(strict_sec));
     out.clear();
@@ -674,7 +640,6 @@ fn inbound_2xx_connect_cl_outbound_secure_config_and_bdp_clamp() {
     assert_eq!(c2.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], true, &mut out), Err(H2Error::HeaderSecurity(SecureError::MissingHost)));
     assert!(c2.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], true, &mut out).is_ok());
 
-    // 3. Unannounced conn window clamp does not overflow MAX_WINDOW_SIZE.
     let mut s = H2Connection::new(H2Config::new().with_initial_connection_window_size(128 * 1024));
     s.replenish_recv_window(0, MAX_WINDOW_SIZE - 128 * 1024 - 16).unwrap();
     out.clear();
@@ -684,68 +649,45 @@ fn inbound_2xx_connect_cl_outbound_secure_config_and_bdp_clamp() {
 
 #[test]
 fn decoupled_encoder_header_table_size_and_ignored_data_conn_window_replenish() {
-    // 1. Decoupled encoder vs decoder dynamic table limits.
-    let cfg = H2Config::new().with_header_table_size(16_384).with_encoder_header_table_size(Some(512));
-    let mut conn = H2Connection::new(cfg);
+    let mut conn = H2Connection::new(H2Config::new().with_header_table_size(16_384).with_encoder_header_table_size(Some(512)));
     assert_eq!(conn.remote_header_table_size(), 512);
     let mut peer_set = Vec::new();
     encode_settings(&[Setting { id: SettingId::HeaderTableSize, value: 8_192 }], &mut peer_set).unwrap();
     conn.feed_frame(&peer_set).unwrap();
     assert_eq!(conn.remote_header_table_size(), 512);
 
-    // 2. Ignored DATA on locally-reset stream automatically replenishes connection window in feed_frame_into.
-    let mut server = H2Connection::new(H2Config::new());
-    let req_blk = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/up")], 0);
-    let mut out = Vec::new();
-    server.feed_frame_into(&hdr_f(1, false, true, &req_blk), &mut out).unwrap();
-    out.clear();
+    let (mut server, mut out) = (H2Connection::new(H2Config::new()), Vec::new());
+    server.feed_frame_into(&req_frame(1, b"POST", b"/up", false), &mut out).unwrap();
     server.send_rst_stream(1, ErrorCode::Cancel, &mut out).unwrap();
     out.clear();
-
-    let payload = [0xABu8; 1024];
-    let data_wire = data_f(1, false, &payload);
+    let data_wire = data_f(1, false, &[0xABu8; 1024]);
     let outcome = server.feed_frame_into(&data_wire, &mut out).unwrap();
-    assert!(matches!(outcome.event, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 1 }));
-    assert_eq!(outcome.written, 13);
-    assert_eq!(server.conn_recv_window(), DEFAULT_INITIAL_WINDOW_SIZE as i64);
-    let (frame, _) = parse_frame(&out, MIN_MAX_FRAME_SIZE).unwrap();
-    assert_eq!(frame, Frame::WindowUpdate { stream_id: 0, increment: 1024 });
+    assert_eq!(
+        (outcome.event, outcome.written, server.conn_recv_window(), pf(&out)),
+        (H2Event::Ignored { frame_type: FrameType::Data, stream_id: 1 }, 13, DEFAULT_INITIAL_WINDOW_SIZE as i64, Frame::WindowUpdate { stream_id: 0, increment: 1024 })
+    );
 }
 
 #[test]
 fn automatic_bdp_window_scaling_in_feed_frame_into() {
-    let mut server = H2Connection::new(H2Config::new().with_initial_connection_window_size(65_535).with_bdp_max_window_size(1_048_576));
+    let (mut server, mut out) = (H2Connection::new(H2Config::new().with_initial_connection_window_size(65_535).with_bdp_max_window_size(1_048_576)), Vec::new());
     server.record_activity(1_000);
+    server.feed_frame_into(&req_frame(1, b"POST", b"/bdp", false), &mut out).unwrap();
 
-    let req_blk = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/bdp")], 0);
-    let mut out = Vec::new();
-    server.feed_frame_into(&hdr_f(1, false, true, &req_blk), &mut out).unwrap();
-
-    // Feed DATA -> triggers automatic BDP PING probe in out.
     out.clear();
-    let chunk = vec![b'd'; 15_000];
-    let data_wire = data_f(1, false, &chunk);
+    let data_wire = data_f(1, false, &vec![b'd'; 15_000]);
     let o1 = server.feed_frame_into(&data_wire, &mut out).unwrap();
-    assert!(matches!(o1.event, H2Event::Data { stream_id: 1, .. }));
-    assert_eq!(o1.written, 17, "expected automatic 17-byte BDP PING probe");
-    let (Frame::Ping { ack: false, opaque_data }, _) = parse_frame(&out, MIN_MAX_FRAME_SIZE).unwrap() else {
-        panic!("expected BDP PING probe");
-    };
-
-    // Feed more DATA so bytes received during probe exceed 2/3 of target (43,690 B), then feed matching PING ACK.
+    assert!(matches!(o1.event, H2Event::Data { stream_id: 1, .. }) && o1.written == 17);
+    let Frame::Ping { ack: false, opaque_data } = pf(&out) else { panic!("expected BDP PING probe") };
     for _ in 0..3 {
         out.clear();
-        let o = server.feed_frame_into(&data_wire, &mut out).unwrap();
-        assert_eq!(o.written, 0, "no second BDP PING while probe is in flight");
+        assert_eq!(server.feed_frame_into(&data_wire, &mut out).unwrap().written, 0);
     }
-
     server.record_activity(21_000);
     out.clear();
     let ack_wire = enc_frame(&Frame::Ping { ack: true, opaque_data });
     let o_ack = server.feed_frame_into(&ack_wire, &mut out).unwrap();
-    assert!(matches!(o_ack.event, H2Event::Ping { ack: true, .. }));
-    assert!(o_ack.written >= 13, "expected automatic connection WINDOW_UPDATE on BDP PING ACK");
-    assert!(server.config().initial_connection_window_size > 65_535);
+    assert!(matches!(o_ack.event, H2Event::Ping { ack: true, .. }) && o_ack.written >= 13 && server.config().initial_connection_window_size > 65_535);
     assert_eq!(server.last_rtt_us(), Some(20_000));
 }
 
@@ -806,14 +748,9 @@ fn h2_error_hash_and_event_helpers() {
 
 #[test]
 fn per_stream_recv_window_grow_and_shrink_absorption() {
-    let cfg = H2Config::new().with_initial_connection_window_size(2 * 1024 * 1024).with_initial_window_size(DEFAULT_INITIAL_WINDOW_SIZE).with_window_update_threshold(32_768);
-    let mut srv = H2Connection::new(cfg);
-    let mut out = Vec::new();
-    srv.feed_frame(&req_frame(1, b"POST", b"/bulk", false)).unwrap();
-    srv.feed_frame(&req_frame(3, b"POST", b"/rpc", false)).unwrap();
+    let (mut srv, mut out) = setup_recv_window_srv();
     assert_eq!((srv.stream_recv_window_target(1), srv.stream_recv_window_target(3), srv.stream_recv_window_target(5)), (Some(DEFAULT_INITIAL_WINDOW_SIZE), Some(DEFAULT_INITIAL_WINDOW_SIZE), None));
-    assert_eq!(srv.set_stream_recv_window_size(0, 100_000, &mut out), Err(H2Error::ProtocolError));
-    assert_eq!(srv.set_stream_recv_window_size(5, 100_000, &mut out), Err(H2Error::ProtocolError));
+    assert_eq!((srv.set_stream_recv_window_size(0, 100_000, &mut out), srv.set_stream_recv_window_size(5, 100_000, &mut out)), (Err(H2Error::ProtocolError), Err(H2Error::ProtocolError)));
 
     let mut tiny = [0u8; 8];
     assert_eq!(srv.set_stream_recv_window_size(1, 512 * 1024, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
@@ -825,70 +762,42 @@ fn per_stream_recv_window_grow_and_shrink_absorption() {
     assert_eq!((srv.stream_recv_window(1), srv.stream_recv_window(3), srv.config().initial_window_size), (Some(512 * 1024), Some(DEFAULT_INITIAL_WINDOW_SIZE as i64), DEFAULT_INITIAL_WINDOW_SIZE));
 
     out.clear();
-    assert_eq!(srv.set_stream_recv_window_size(3, 4_096, &mut out).unwrap(), 0);
-    assert!(out.is_empty());
-    assert_eq!(srv.stream_recv_window_target(3), Some(4_096));
+    assert_eq!((srv.set_stream_recv_window_size(3, 4_096, &mut out).unwrap(), out.is_empty(), srv.stream_recv_window_target(3)), (0, true, Some(4_096)));
 
-    for _ in 0..3 {
-        srv.feed_frame(&data_f(3, false, &[b'a'; 16_384])).unwrap();
-        out.clear();
-        srv.release_capacity(3, 16_384, &mut out).unwrap();
+    for (b, n) in [(b'a', 16_384), (b'a', 16_384), (b'a', 16_384), (b'b', (DEFAULT_INITIAL_WINDOW_SIZE - 4_096 - 3 * 16_384) as usize)] {
+        feed_and_release(&mut srv, 3, b, n, &mut out);
         assert!(!collect_frames(&out).iter().any(|f| matches!(f, Frame::WindowUpdate { stream_id: 3, .. })));
     }
-    let rem_absorb = (DEFAULT_INITIAL_WINDOW_SIZE - 4_096) - 3 * 16_384;
-    srv.feed_frame(&data_f(3, false, &vec![b'b'; rem_absorb as usize])).unwrap();
-    out.clear();
-    srv.release_capacity(3, rem_absorb, &mut out).unwrap();
-    assert!(!collect_frames(&out).iter().any(|f| matches!(f, Frame::WindowUpdate { stream_id: 3, .. })));
     assert_eq!(srv.stream_recv_window(3), Some(4_096));
 }
 
 #[test]
 fn per_stream_recv_window_coalescing_settings_and_cleanup() {
-    let cfg = H2Config::new().with_initial_connection_window_size(2 * 1024 * 1024).with_initial_window_size(DEFAULT_INITIAL_WINDOW_SIZE).with_window_update_threshold(32_768);
-    let mut srv = H2Connection::new(cfg);
-    let mut out = Vec::new();
-    srv.feed_frame(&req_frame(1, b"POST", b"/bulk", false)).unwrap();
-    srv.feed_frame(&req_frame(3, b"POST", b"/rpc", false)).unwrap();
+    let (mut srv, mut out) = setup_recv_window_srv();
     srv.set_stream_recv_window_size(1, 512 * 1024, &mut out).unwrap();
     srv.set_stream_recv_window_size(3, 4_096, &mut out).unwrap();
-    for _ in 0..3 {
-        srv.feed_frame(&data_f(3, false, &[b'a'; 16_384])).unwrap();
-        srv.release_capacity(3, 16_384, &mut out).unwrap();
+    for (b, n) in [(b'a', 16_384), (b'a', 16_384), (b'a', 16_384), (b'b', (DEFAULT_INITIAL_WINDOW_SIZE - 4_096 - 3 * 16_384) as usize)] {
+        feed_and_release(&mut srv, 3, b, n, &mut out);
     }
-    let rem = (DEFAULT_INITIAL_WINDOW_SIZE - 4_096) - 3 * 16_384;
-    srv.feed_frame(&data_f(3, false, &vec![b'b'; rem as usize])).unwrap();
-    srv.release_capacity(3, rem, &mut out).unwrap();
 
-    srv.feed_frame(&data_f(3, false, &[b'c'; 2_000])).unwrap();
-    out.clear();
-    srv.release_capacity(3, 2_000, &mut out).unwrap();
+    feed_and_release(&mut srv, 3, b'c', 2_000, &mut out);
     assert!(!collect_frames(&out).iter().any(|f| matches!(f, Frame::WindowUpdate { stream_id: 3, .. })));
-    srv.feed_frame(&data_f(3, false, &[b'd'; 48])).unwrap();
-    out.clear();
-    srv.release_capacity(3, 48, &mut out).unwrap();
-    assert!(collect_frames(&out).contains(&Frame::WindowUpdate { stream_id: 3, increment: 2_048 }));
-    assert_eq!(srv.stream_recv_window(3), Some(4_096));
+    feed_and_release(&mut srv, 3, b'd', 48, &mut out);
+    assert!(collect_frames(&out).contains(&Frame::WindowUpdate { stream_id: 3, increment: 2_048 }) && srv.stream_recv_window(3) == Some(4_096));
 
-    srv.feed_frame(&data_f(1, false, &[b'x'; 16_384])).unwrap();
-    out.clear();
-    srv.release_capacity(1, 16_384, &mut out).unwrap();
+    feed_and_release(&mut srv, 1, b'x', 16_384, &mut out);
     assert!(!collect_frames(&out).iter().any(|f| matches!(f, Frame::WindowUpdate { stream_id: 1, .. })));
-    srv.feed_frame(&data_f(1, false, &[b'y'; 16_384])).unwrap();
-    out.clear();
-    srv.release_capacity(1, 16_384, &mut out).unwrap();
-    assert!(collect_frames(&out).contains(&Frame::WindowUpdate { stream_id: 1, increment: 32_768 }));
-    assert_eq!(srv.stream_recv_window(1), Some(512 * 1024));
+    feed_and_release(&mut srv, 1, b'y', 16_384, &mut out);
+    assert!(collect_frames(&out).contains(&Frame::WindowUpdate { stream_id: 1, increment: 32_768 }) && srv.stream_recv_window(1) == Some(512 * 1024));
 
     out.clear();
     srv.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: DEFAULT_INITIAL_WINDOW_SIZE + 1_000 }], &mut out).unwrap();
-    srv.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap();
+    srv.feed_frame(&settings_ack()).unwrap();
     assert_eq!((srv.stream_recv_window_target(3), srv.stream_recv_window(3)), (Some(4_096), Some(5_096)));
 
     srv.feed_frame(&data_f(3, true, &[])).unwrap();
     srv.send_response(3, &[(b":status", b"200")], true, &mut out).unwrap();
-    assert_eq!(srv.stream_recv_window_target(3), None);
-    assert_eq!(srv.set_stream_recv_window_size(3, 8_192, &mut out), Err(H2Error::StreamClosed));
+    assert_eq!((srv.stream_recv_window_target(3), srv.set_stream_recv_window_size(3, 8_192, &mut out)), (None, Err(H2Error::StreamClosed)));
 
     out.clear();
     srv.set_stream_recv_window_size(1, u32::MAX, &mut out).unwrap();
@@ -899,66 +808,42 @@ fn per_stream_recv_window_coalescing_settings_and_cleanup() {
 fn keep_alive_while_idle_gates_probing_and_decouples_settings_timeout() {
     let cfg = H2Config::new().with_settings_ack_timeout_us(5_000).with_keep_alive_interval_us(10_000).with_keep_alive_timeout_us(3_000);
     assert!(!cfg.keep_alive_while_idle);
+    let (mut srv, mut out) = (H2Connection::new(cfg), Vec::new());
 
-    let mut srv = H2Connection::new(cfg);
-    let mut out = Vec::new();
-
-    // SETTINGS ACK timeout works even while idle (0 active streams).
     srv.send_local_settings(&mut out).unwrap();
     srv.record_activity(1_000);
-    assert_eq!(srv.next_timeout_us(), Some(6_000));
-    assert_eq!(srv.poll_timers(5_999, &mut out).unwrap(), 0);
-    assert_eq!(srv.poll_timers(6_000, &mut out), Err(H2Error::SettingsTimeout));
+    assert_eq!((srv.next_timeout_us(), srv.poll_timers(5_999, &mut out), srv.poll_timers(6_000, &mut out)), (Some(6_000), Ok(0), Err(H2Error::SettingsTimeout)));
 
-    // Acknowledge SETTINGS: now idle with keep_alive_while_idle = false => no probe, next_timeout_us == None.
-    srv.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap();
+    srv.feed_frame(&settings_ack()).unwrap();
     out.clear();
-    assert_eq!(srv.next_timeout_us(), None);
-    assert_eq!(srv.poll_timers(50_000, &mut out).unwrap(), 0);
-    assert!(out.is_empty());
-    assert_eq!(srv.next_timeout_us(), None);
+    assert_eq!((srv.next_timeout_us(), srv.poll_timers(50_000, &mut out), out.is_empty(), srv.next_timeout_us()), (None, Ok(0), true, None));
 
-    // Open an active stream at t = 50_000: keep-alive probe arms at 50_000 + 10_000 = 60_000.
     srv.feed_frame(&req_frame(1, b"GET", b"/active", false)).unwrap();
-    assert_eq!(srv.active_stream_count(), 1);
-    assert_eq!(srv.next_timeout_us(), Some(60_000));
-    assert_eq!(srv.poll_timers(59_999, &mut out).unwrap(), 0);
-    assert_eq!(srv.poll_timers(60_000, &mut out).unwrap(), 17);
-    let (Frame::Ping { ack: false, opaque_data }, _) = parse_frame(&out, 16_384).unwrap() else {
-        panic!("expected keep-alive PING");
-    };
+    assert_eq!((srv.active_stream_count(), srv.next_timeout_us(), srv.poll_timers(59_999, &mut out), srv.poll_timers(60_000, &mut out)), (1, Some(60_000), Ok(0), Ok(17)));
+    let Frame::Ping { ack: false, opaque_data } = pf(&out) else { panic!("expected keep-alive PING") };
     assert_eq!(srv.next_timeout_us(), Some(63_000));
 
-    // Even if stream 1 closes while PING is in flight, the in-flight PING ACK deadline stays enforced.
     srv.feed_frame(&rst_f(1)).unwrap();
-    assert_eq!(srv.active_stream_count(), 0);
-    assert_eq!(srv.next_timeout_us(), Some(63_000));
-    assert_eq!(srv.poll_timers(62_999, &mut out).unwrap(), 0);
+    assert_eq!((srv.active_stream_count(), srv.next_timeout_us(), srv.poll_timers(62_999, &mut out)), (0, Some(63_000), Ok(0)));
 
-    // ACK the in-flight PING: since connection is now idle again, no further probes are scheduled.
     srv.feed_frame(&enc_frame(&Frame::Ping { ack: true, opaque_data })).unwrap();
     out.clear();
-    assert_eq!(srv.next_timeout_us(), None);
-    assert_eq!(srv.poll_timers(120_000, &mut out).unwrap(), 0);
-    assert!(out.is_empty());
+    assert_eq!((srv.next_timeout_us(), srv.poll_timers(120_000, &mut out), out.is_empty()), (None, Ok(0), true));
 }
 
 #[test]
 fn automated_phase2_goaway_via_ping_ack() {
-    let mut srv = H2Connection::new(H2Config::new().with_graceful_shutdown_timeout_us(50_000));
-    let mut out = Vec::new();
+    let (mut srv, mut out) = (H2Connection::new(H2Config::new().with_graceful_shutdown_timeout_us(50_000)), Vec::new());
     srv.record_activity(1_000);
     srv.feed_frame(&req_frame(1, b"GET", b"/1", false)).unwrap();
     srv.begin_graceful_shutdown(*b"shut0001", &mut out).unwrap();
-    assert_eq!(srv.next_timeout_us(), Some(51_000));
-    assert!(!srv.is_drained());
+    assert_eq!((srv.next_timeout_us(), srv.is_drained()), (Some(51_000), false));
     srv.feed_frame(&req_frame(3, b"GET", b"/3", true)).unwrap();
 
     out.clear();
     let other_ack = enc_frame(&Frame::Ping { ack: true, opaque_data: *b"other999" });
     let o1 = srv.feed_frame_into(&other_ack, &mut out).unwrap();
-    assert_eq!((o1.event, o1.written), (H2Event::Ping { ack: true, opaque_data: *b"other999" }, 0));
-    assert_eq!(srv.local_goaway_last_stream_id(), Some(0x7FFF_FFFF));
+    assert_eq!((o1.event, o1.written, srv.local_goaway_last_stream_id()), (H2Event::Ping { ack: true, opaque_data: *b"other999" }, 0, Some(0x7FFF_FFFF)));
 
     let match_ack = enc_frame(&Frame::Ping { ack: true, opaque_data: *b"shut0001" });
     let mut tiny = [0u8; 8];
@@ -966,11 +851,9 @@ fn automated_phase2_goaway_via_ping_ack() {
     assert_eq!((fe.error, fe.consumed, fe.written), (H2Error::BufferTooSmall, 0, 0));
 
     out.clear();
-    let o2 = srv.feed_frame_into(&match_ack, &mut out).unwrap();
-    assert_eq!(o2.written, 17);
+    assert_eq!(srv.feed_frame_into(&match_ack, &mut out).unwrap().written, 17);
     assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 3, error_code: ErrorCode::NoError, debug_data: &[] }]);
     assert_eq!((srv.local_goaway_last_stream_id(), srv.next_timeout_us(), srv.is_drained()), (Some(3), None, false));
-
     assert_eq!(srv.feed_frame(&req_frame(5, b"GET", b"/5", true)), Err(H2Error::RefusedStream));
     srv.feed_frame(&rst_f(1)).unwrap();
     srv.send_response(3, &[(b":status", b"200")], true, &mut out).unwrap();
@@ -979,30 +862,21 @@ fn automated_phase2_goaway_via_ping_ack() {
 
 #[test]
 fn automated_phase2_goaway_via_fallback_timeout() {
-    let mut srv = H2Connection::new(H2Config::new().with_graceful_shutdown_timeout_us(20_000));
-    let mut out = Vec::new();
+    let (mut srv, mut out) = (H2Connection::new(H2Config::new().with_graceful_shutdown_timeout_us(20_000)), Vec::new());
     srv.feed_frame(&req_frame(1, b"GET", b"/a", true)).unwrap();
     srv.send_response(1, &[(b":status", b"200")], true, &mut out).unwrap();
     assert_eq!(srv.active_stream_count(), 0);
 
     out.clear();
     srv.begin_graceful_shutdown(*b"shut0002", &mut out).unwrap();
-    assert!(!srv.is_drained());
     out.clear();
-    assert_eq!(srv.poll_timers(10_000, &mut out).unwrap(), 0);
-    assert_eq!(srv.next_timeout_us(), Some(30_000));
-    assert_eq!(srv.poll_timers(29_999, &mut out).unwrap(), 0);
-    assert!(!srv.is_drained());
+    assert_eq!((srv.is_drained(), srv.poll_timers(10_000, &mut out), srv.next_timeout_us(), srv.poll_timers(29_999, &mut out)), (false, Ok(0), Some(30_000), Ok(0)));
 
     let mut tiny = [0u8; 8];
-    assert_eq!(srv.poll_timers(30_000, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
-    assert_eq!(srv.next_timeout_us(), Some(30_000));
-
+    assert_eq!((srv.poll_timers(30_000, &mut SliceSink::new(&mut tiny)), srv.next_timeout_us()), (Err(H2Error::BufferTooSmall), Some(30_000)));
     out.clear();
-    assert_eq!(srv.poll_timers(30_000, &mut out).unwrap(), 17);
-    assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 1, error_code: ErrorCode::NoError, debug_data: &[] }]);
-    assert_eq!(srv.next_timeout_us(), None);
-    assert!(srv.is_drained());
+    assert_eq!(srv.poll_timers(30_000, &mut out), Ok(17));
+    assert_eq!((collect_frames(&out), srv.next_timeout_us(), srv.is_drained()), (vec![Frame::GoAway { last_stream_id: 1, error_code: ErrorCode::NoError, debug_data: &[] }], None, true));
 }
 
 #[test]
@@ -1063,31 +937,28 @@ fn outbound_validation_delegation_parity_edge_cases() {
 
 #[test]
 fn set_stream_recv_window_size_handles_negative_windows() {
-    let mut srv = H2Connection::new(H2Config::new().with_initial_window_size(65_535));
-    let mut out = Vec::new();
+    let (mut srv, mut out) = (H2Connection::new(H2Config::new().with_initial_window_size(65_535)), Vec::new());
     srv.feed_frame(&req_frame(1, b"POST", b"/neg", false)).unwrap();
     srv.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 10_000 }], &mut out).unwrap();
     srv.feed_frame(&data_f(1, false, &[b'a'; 16_384])).unwrap();
     srv.feed_frame(&data_f(1, false, &[b'b'; 3_616])).unwrap();
     assert_eq!(srv.stream_recv_window(1), Some(45_535));
-    srv.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap();
+    srv.feed_frame(&settings_ack()).unwrap();
     assert_eq!(srv.stream_recv_window(1), Some(-10_000));
 
     out.clear();
     assert!(srv.set_stream_recv_window_size(1, 32_768, &mut out).unwrap() > 0);
-    assert_eq!(collect_frames(&out), vec![Frame::WindowUpdate { stream_id: 1, increment: 22_768 }]);
-    assert_eq!(srv.stream_recv_window(1), Some(12_768));
+    assert_eq!((collect_frames(&out), srv.stream_recv_window(1)), (vec![Frame::WindowUpdate { stream_id: 1, increment: 22_768 }], Some(12_768)));
 
     srv.feed_frame(&req_frame(3, b"POST", b"/neg-max", false)).unwrap();
     out.clear();
     srv.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut out).unwrap();
     srv.feed_frame(&data_f(3, false, &[b'c'; 5_000])).unwrap();
-    srv.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap();
+    srv.feed_frame(&settings_ack()).unwrap();
     assert_eq!(srv.stream_recv_window(3), Some(-5_000));
     out.clear();
     assert!(srv.set_stream_recv_window_size(3, MAX_WINDOW_SIZE, &mut out).unwrap() > 0);
-    assert_eq!(collect_frames(&out), vec![Frame::WindowUpdate { stream_id: 3, increment: MAX_WINDOW_SIZE }]);
-    assert_eq!(srv.stream_recv_window(3), Some((MAX_WINDOW_SIZE as i64) - 5_000));
+    assert_eq!((collect_frames(&out), srv.stream_recv_window(3)), (vec![Frame::WindowUpdate { stream_id: 3, increment: MAX_WINDOW_SIZE }], Some((MAX_WINDOW_SIZE as i64) - 5_000)));
 }
 
 #[test]
@@ -1099,10 +970,8 @@ fn set_stream_recv_window_size_reserves_pending_settings_headroom() {
     out.clear();
     assert!(srv2.set_stream_recv_window_size(1, MAX_WINDOW_SIZE, &mut out).unwrap() > 0);
     let expected_inc = MAX_WINDOW_SIZE - 1_000_000;
-    assert_eq!(collect_frames(&out), vec![Frame::WindowUpdate { stream_id: 1, increment: expected_inc }]);
-    assert_eq!(srv2.stream_recv_window(1), Some((65_535 + expected_inc) as i64));
-    assert_eq!(srv2.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap().0, H2Event::Settings { ack: true });
-    assert_eq!(srv2.stream_recv_window(1), Some(MAX_WINDOW_SIZE as i64));
+    assert_eq!((collect_frames(&out), srv2.stream_recv_window(1)), (vec![Frame::WindowUpdate { stream_id: 1, increment: expected_inc }], Some((65_535 + expected_inc) as i64)));
+    assert_eq!((srv2.feed_frame(&settings_ack()).unwrap().0, srv2.stream_recv_window(1)), (H2Event::Settings { ack: true }, Some(MAX_WINDOW_SIZE as i64)));
 
     let mut srv3 = H2Connection::new(H2Config::new().with_initial_window_size(65_535));
     srv3.feed_frame(&req_frame(1, b"POST", b"/multi-pending", false)).unwrap();
@@ -1112,17 +981,15 @@ fn set_stream_recv_window_size_reserves_pending_settings_headroom() {
     out.clear();
     srv3.set_stream_recv_window_size(1, MAX_WINDOW_SIZE, &mut out).unwrap();
     assert_eq!(collect_frames(&out), vec![Frame::WindowUpdate { stream_id: 1, increment: MAX_WINDOW_SIZE - 2_000_000 }]);
-    srv3.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap();
+    srv3.feed_frame(&settings_ack()).unwrap();
     assert_eq!(srv3.stream_recv_window(1), Some(MAX_WINDOW_SIZE as i64));
-    srv3.feed_frame(&enc_frame(&Frame::Settings { ack: true, payload: &[] })).unwrap();
+    srv3.feed_frame(&settings_ack()).unwrap();
     assert_eq!(srv3.stream_recv_window(1), Some((MAX_WINDOW_SIZE - 1_500_000) as i64));
 
     let mut srv4 = H2Connection::new(H2Config::new().with_initial_window_size(MAX_WINDOW_SIZE));
     srv4.feed_frame(&req_frame(1, b"POST", b"/max", false)).unwrap();
     out.clear();
-    assert_eq!(srv4.set_stream_recv_window_size(1, MAX_WINDOW_SIZE, &mut out).unwrap(), 0);
-    assert!(out.is_empty());
-    assert_eq!(srv4.stream_recv_window(1), Some(MAX_WINDOW_SIZE as i64));
+    assert_eq!((srv4.set_stream_recv_window_size(1, MAX_WINDOW_SIZE, &mut out).unwrap(), out.is_empty(), srv4.stream_recv_window(1)), (0, true, Some(MAX_WINDOW_SIZE as i64)));
 }
 
 #[test]
@@ -1218,17 +1085,13 @@ fn h2_config_hash_and_strict_authority_enforcement() {
 
 #[test]
 fn hpack_encoder_into_sink_and_transactional_rollback() {
-    use marbhttp_h2::{BoundedVecSink, ByteSink, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, SinkOverflow, SliceSink};
-
     let mut bvs_buf = Vec::new();
     let mut bvs = BoundedVecSink::new(&mut bvs_buf, 16);
     bvs.try_extend_from_slice(b"h2").unwrap();
     assert_eq!(bvs.as_slice(), b"h2");
 
-    let mut enc_vec = HpackEncoder::new(4096);
-    let mut enc_sink = HpackEncoder::new(4096);
+    let (mut enc_vec, mut enc_sink, mut out_vec, mut out_sink) = (HpackEncoder::new(4096), HpackEncoder::new(4096), Vec::new(), Vec::new());
     let headers: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":path", b"/items"), (b"x-custom", b"alpha-beta-gamma")];
-    let (mut out_vec, mut out_sink) = (Vec::new(), Vec::new());
     enc_vec.encode_into(headers, &mut out_vec);
     enc_sink.encode_into_sink(headers, &mut out_sink).unwrap();
     assert_eq!(out_vec, out_sink);
@@ -1243,15 +1106,15 @@ fn hpack_encoder_into_sink_and_transactional_rollback() {
 
     let mut tx_enc = HpackEncoder::new(4096);
     tx_enc.set_max_table_size(2048);
-    let mut tiny_buf = Vec::new();
+    let tx_hdrs = [(b"x-tx-1".as_slice(), b"value-one".as_slice(), IndexingMode::Indexed), (b"x-tx-2", b"value-two", IndexingMode::Indexed)];
+    let (mut tiny_buf, mut full_buf) = (Vec::new(), Vec::new());
     let mut tiny = BoundedVecSink::new(&mut tiny_buf, 6);
     tiny.try_extend_from_slice(b"PRE").unwrap();
-    let err = tx_enc.encode_headers_with_modes_into_sink(&[(b"x-tx-1", b"value-one", IndexingMode::Indexed), (b"x-tx-2", b"value-two", IndexingMode::Indexed)], &mut tiny).unwrap_err();
+    let err = tx_enc.encode_headers_with_modes_into_sink(&tx_hdrs, &mut tiny).unwrap_err();
     assert_eq!((err, tiny.as_slice(), tx_enc.dynamic_table().len(), tx_enc.dynamic_table().size()), (SinkOverflow, b"PRE".as_slice(), 0, 0));
 
-    let mut full_buf = Vec::new();
     let mut full = BoundedVecSink::new(&mut full_buf, 256);
-    tx_enc.encode_headers_with_modes_into_sink(&[(b"x-tx-1", b"value-one", IndexingMode::Indexed), (b"x-tx-2", b"value-two", IndexingMode::Indexed)], &mut full).unwrap();
+    tx_enc.encode_headers_with_modes_into_sink(&tx_hdrs, &mut full).unwrap();
     assert_eq!(tx_enc.dynamic_table().len(), 2);
     let (mut dec2, mut scratch2) = (HpackDecoder::new(4096), HeaderBlockScratch::new());
     dec2.decode_into(full.as_slice(), &mut scratch2, 65536).unwrap();
@@ -1261,68 +1124,43 @@ fn hpack_encoder_into_sink_and_transactional_rollback() {
 #[test]
 fn frame_header_encode_to_vec_and_flag_predicates() {
     let hdr = FrameHeader { length: 42, frame_type: FrameType::Headers, flags: FrameFlags::END_HEADERS | FrameFlags::PADDED | FrameFlags::PRIORITY, stream_id: 7 };
-    assert!(hdr.is_end_headers());
-    assert!(hdr.is_padded());
-    assert!(hdr.is_priority());
-    assert!(!hdr.is_end_stream());
-    assert!(!hdr.is_ack());
-
-    let mut via_vec = Vec::new();
+    assert!(hdr.is_end_headers() && hdr.is_padded() && hdr.is_priority() && !hdr.is_end_stream() && !hdr.is_ack());
+    let (mut via_vec, mut fixed) = (Vec::new(), [0u8; FRAME_HEADER_LEN]);
     hdr.encode_to_vec(&mut via_vec).unwrap();
-    let mut fixed = [0u8; FRAME_HEADER_LEN];
     hdr.encode(&mut fixed).unwrap();
-    assert_eq!(via_vec.as_slice(), &fixed);
-    assert_eq!(FrameHeader::decode(&via_vec).unwrap(), hdr);
+    assert_eq!((via_vec.as_slice(), FrameHeader::decode(&via_vec).unwrap()), (fixed.as_slice(), hdr));
 
     let clear = FrameHeader { length: 0, frame_type: FrameType::Headers, flags: 0, stream_id: 1 };
     assert!(!clear.is_end_headers() && !clear.is_padded() && !clear.is_priority());
 
     let bad = FrameHeader { length: 0, frame_type: FrameType::Data, flags: 0, stream_id: 0x8000_0001 };
     let mut out = b"keep".to_vec();
-    assert_eq!(bad.encode_to_vec(&mut out), Err(H2Error::InvalidStreamId));
-    assert_eq!(out, b"keep");
+    assert_eq!((bad.encode_to_vec(&mut out), out.as_slice()), (Err(H2Error::InvalidStreamId), b"keep".as_slice()));
 }
 
 #[test]
 fn poll_timers_is_transactional_on_concurrent_shutdown_and_keepalive_errors() {
-    // Case 1: graceful-shutdown deadline and keep-alive ACK timeout expire on the same tick.
     let cfg = H2Config::new().with_require_preface(false).with_graceful_shutdown_timeout_us(100).with_keep_alive_interval_us(50).with_keep_alive_timeout_us(50).with_keep_alive_while_idle(true);
-    let mut srv = H2Connection::new(cfg);
-    let mut out = Vec::new();
-    assert_eq!(srv.poll_timers(0, &mut out).unwrap(), 0);
-    // Arm Phase-1 graceful shutdown at t=0 -> deadline at t=100.
+    let (mut srv, mut out) = (H2Connection::new(cfg), Vec::new());
+    assert_eq!(srv.poll_timers(0, &mut out), Ok(0));
     srv.begin_graceful_shutdown(*b"shutping", &mut out).unwrap();
     out.clear();
-    // At t=50, keep-alive PING fires -> ACK deadline at t=100.
-    assert_eq!(srv.poll_timers(50, &mut out).unwrap(), 17);
+    assert_eq!(srv.poll_timers(50, &mut out), Ok(17));
     out.clear();
-    // At t=100, both graceful-shutdown deadline (100) and keep-alive ACK timeout (100) expire.
-    // poll_timers must return KeepAliveTimeout without writing orphaned GOAWAY bytes or clearing shutdown state.
-    assert_eq!(srv.poll_timers(100, &mut out), Err(H2Error::KeepAliveTimeout));
-    assert!(out.is_empty());
-    assert!(!srv.is_drained());
+    assert_eq!((srv.poll_timers(100, &mut out), out.is_empty(), srv.is_drained()), (Err(H2Error::KeepAliveTimeout), true, false));
 
-    // Case 2: graceful-shutdown deadline and keep-alive PING probe fire on the same tick into a too-small SliceSink.
     let cfg2 = H2Config::new().with_require_preface(false).with_graceful_shutdown_timeout_us(100).with_keep_alive_interval_us(100).with_keep_alive_timeout_us(50).with_keep_alive_while_idle(true);
-    let mut srv2 = H2Connection::new(cfg2);
-    let mut scratch = Vec::new();
-    assert_eq!(srv2.poll_timers(0, &mut scratch).unwrap(), 0);
+    let (mut srv2, mut scratch) = (H2Connection::new(cfg2), Vec::new());
+    assert_eq!(srv2.poll_timers(0, &mut scratch), Ok(0));
     srv2.begin_graceful_shutdown(*b"shutping", &mut scratch).unwrap();
-    // Buffer of 20 bytes fits the 17-byte GOAWAY but overflows the 17-byte keep-alive PING (34 bytes total).
     let mut tiny_buf = [0u8; 20];
     let mut tiny = SliceSink::new(&mut tiny_buf);
-    assert_eq!(srv2.poll_timers(100, &mut tiny), Err(H2Error::BufferTooSmall));
-    assert!(tiny.as_slice().is_empty());
-    assert!(!srv2.is_drained());
+    assert_eq!((srv2.poll_timers(100, &mut tiny), tiny.as_slice().is_empty(), srv2.is_drained()), (Err(H2Error::BufferTooSmall), true, false));
 
-    // Retry with a large enough buffer succeeds and emits both GOAWAY and PING atomically.
     let mut full = Vec::new();
-    assert_eq!(srv2.poll_timers(100, &mut full).unwrap(), 34);
+    assert_eq!(srv2.poll_timers(100, &mut full), Ok(34));
     let frames = collect_frames(&full);
-    assert_eq!(frames.len(), 2);
-    assert!(matches!(frames[0], Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::NoError, .. }));
-    assert!(matches!(frames[1], Frame::Ping { ack: false, .. }));
-    assert!(srv2.is_drained());
+    assert!(frames.len() == 2 && matches!(frames[0], Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::NoError, .. }) && matches!(frames[1], Frame::Ping { ack: false, .. }) && srv2.is_drained());
 }
 
 #[test]
@@ -1428,110 +1266,77 @@ fn rfc9113_auto_reset_ignores_pipelined_data_and_preserves_rst_budget() {
 
 #[test]
 fn untested_error_codes_and_frame_types_roundtrip() {
-    // 1. All 6 previously untested RFC 9113 ErrorCodes round-trip cleanly via RST_STREAM & GOAWAY.
     let codes =
         [(ErrorCode::InternalError, 0x2u32), (ErrorCode::SettingsTimeout, 0x4), (ErrorCode::CompressionError, 0x9), (ErrorCode::ConnectError, 0xa), (ErrorCode::InadequateSecurity, 0xc), (ErrorCode::Http11Required, 0xd)];
     for (code, raw) in codes {
-        assert_eq!(ErrorCode::from_u32(raw), code);
-        assert_eq!(code.as_u32(), raw);
+        assert_eq!((ErrorCode::from_u32(raw), code.as_u32()), (code, raw));
         let wire = enc_frame(&Frame::RstStream { stream_id: 1, error_code: code });
-        let (parsed, n) = parse_frame(&wire, 16_384).unwrap();
-        assert_eq!((parsed, n), (Frame::RstStream { stream_id: 1, error_code: code }, 13));
+        assert_eq!(parse_frame(&wire, 16_384).unwrap(), (Frame::RstStream { stream_id: 1, error_code: code }, 13));
     }
-
-    // 2. PushPromise, AltSvc, and Origin Frame round-trips + branchless FrameHeader::encode.
-    let pp = Frame::PushPromise { stream_id: 1, promised_stream_id: 2, end_headers: true, header_block: b"\x82\x87", pad_len: 0 };
-    let pp_wire = enc_frame(&pp);
-    assert_eq!(parse_frame(&pp_wire, 16_384).unwrap().0, pp);
-
-    let altsvc = Frame::AltSvc { stream_id: 0, origin: b"https://example.com", field_value: b"h3=\":443\"; ma=3600" };
-    let altsvc_wire = enc_frame(&altsvc);
-    assert_eq!(parse_frame(&altsvc_wire, 16_384).unwrap().0, altsvc);
-
-    let origin = Frame::Origin { payload: b"\x00\x13https://example.com" };
-    let origin_wire = enc_frame(&origin);
-    assert_eq!(parse_frame(&origin_wire, 16_384).unwrap().0, origin);
-
-    // Exhaustive FrameHeader::encode/decode for every known & unknown FrameType.
+    for f in [
+        Frame::PushPromise { stream_id: 1, promised_stream_id: 2, end_headers: true, header_block: b"\x82\x87", pad_len: 0 },
+        Frame::AltSvc { stream_id: 0, origin: b"https://example.com", field_value: b"h3=\":443\"; ma=3600" },
+        Frame::Origin { payload: b"\x00\x13https://example.com" },
+    ] {
+        let wire = enc_frame(&f);
+        assert_eq!(pf(&wire), f);
+    }
     for b in 0u8..=255 {
-        let fh = marbhttp_h2::FrameHeader { length: 0x0012_3456, frame_type: FrameType::from_u8(b), flags: 0x05, stream_id: 7 };
+        let fh = FrameHeader { length: 0x0012_3456, frame_type: FrameType::from_u8(b), flags: 0x05, stream_id: 7 };
         let mut raw = [0u8; 9];
         fh.encode(&mut raw).unwrap();
-        assert_eq!(marbhttp_h2::FrameHeader::decode(&raw).unwrap(), fh);
+        assert_eq!(FrameHeader::decode(&raw).unwrap(), fh);
     }
 }
 
 #[test]
 fn capsule_codec_and_streaming_reader_limits() {
-    use marbhttp_h2::{decode_capsule, encode_capsule, Capsule, CapsuleReader, CAPSULE_TYPE_DATAGRAM};
-
     for cap in [Capsule::Datagram { payload: b"hello-h2-dgram" }, Capsule::Datagram { payload: b"" }, Capsule::Unknown { capsule_type: 0x1234, value: b"ext-payload" }] {
         let mut wire = Vec::new();
         let n = encode_capsule(&cap, &mut wire).unwrap();
-        assert_eq!(n, wire.len());
-        assert_eq!(decode_capsule(&wire, 1024).unwrap(), (cap, wire.len()));
+        assert_eq!((n, decode_capsule(&wire, 1024).unwrap()), (wire.len(), (cap, wire.len())));
     }
     assert_eq!(CAPSULE_TYPE_DATAGRAM, 0x00);
 
     let mut stream_wire = Vec::new();
     encode_capsule(&Capsule::Datagram { payload: b"chunk1" }, &mut stream_wire).unwrap();
     encode_capsule(&Capsule::Unknown { capsule_type: 0x42, value: b"ext" }, &mut stream_wire).unwrap();
-    let mut reader = CapsuleReader::new(64);
-    let mut got = Vec::new();
+    let (mut reader, mut got) = (CapsuleReader::new(64), Vec::new());
     for &b in &stream_wire {
         reader.feed(&[b], |c| got.push((c.capsule_type(), c.payload().to_vec()))).unwrap();
     }
     reader.finish().unwrap();
     assert_eq!(got, vec![(CAPSULE_TYPE_DATAGRAM, b"chunk1".to_vec()), (0x42, b"ext".to_vec())]);
 
-    let mut small_reader = CapsuleReader::new(4);
-    let mut big_wire = Vec::new();
+    let (mut small_reader, mut big_wire) = (CapsuleReader::new(4), Vec::new());
     encode_capsule(&Capsule::Datagram { payload: b"12345" }, &mut big_wire).unwrap();
     assert_eq!(small_reader.feed(&big_wire, |_| {}), Err(H2Error::CapsuleError));
 
     let mut trunc_reader = CapsuleReader::new(64);
     trunc_reader.feed(&big_wire[..big_wire.len() - 1], |_| {}).unwrap();
-    assert!(!trunc_reader.is_empty());
-    assert_eq!(trunc_reader.finish(), Err(H2Error::CapsuleError));
+    assert!(!trunc_reader.is_empty() && trunc_reader.finish() == Err(H2Error::CapsuleError));
 }
 
 #[test]
 fn extended_connect_capsule_send_feed_and_reset_cleanup() {
-    use marbhttp_h2::{Capsule, CAPSULE_TYPE_DATAGRAM};
-
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true));
-    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
-    let mut wire = Vec::new();
-    srv.send_local_settings(&mut wire).unwrap();
-    cli.feed_frame(&wire).unwrap();
+    let ((mut srv, mut cli), mut wire) = (ext_connect_pair(), Vec::new());
     assert!(cli.remote_enable_connect_protocol());
 
-    wire.clear();
     let get_sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cap.test"), (b":path", b"/")], false, &mut wire).unwrap();
     srv.feed_frame(&wire).unwrap();
     assert!(!cli.is_extended_connect_stream(get_sid) && !srv.is_extended_connect_stream(get_sid));
     assert_eq!(cli.send_capsule(get_sid, &Capsule::Datagram { payload: b"nope" }, false, &mut wire), Err(H2Error::CapsuleError));
     assert_eq!(srv.feed_capsule_data(get_sid, b"\x00\x00", false, |_, _| {}), Err(H2Error::CapsuleError));
 
-    wire.clear();
-    let ext_sid = cli.send_request(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"cap.test"), (b":path", b"/wt")], false, &mut wire).unwrap();
-    assert_eq!(ext_sid, 3);
-    srv.feed_frame(&wire).unwrap();
-    assert!(cli.is_extended_connect_stream(ext_sid) && srv.is_extended_connect_stream(ext_sid));
-
-    wire.clear();
-    srv.send_response(ext_sid, &[(b":status", b"200")], false, &mut wire).unwrap();
-    cli.feed_frame(&wire).unwrap();
+    let ext_sid = open_ext_connect(&mut cli, &mut srv, b"/wt");
+    assert_eq!((ext_sid, cli.is_extended_connect_stream(ext_sid), srv.is_extended_connect_stream(ext_sid)), (3, true, true));
 
     wire.clear();
     cli.send_capsule(ext_sid, &Capsule::Datagram { payload: b"masque-pkt" }, false, &mut wire).unwrap();
-    let H2Event::Data { stream_id: 3, data, end_stream: false } = srv.feed_frame(&wire).unwrap().0 else {
-        panic!("expected Data event on Extended CONNECT stream");
-    };
-    let mut events = Vec::new();
+    let H2Event::Data { stream_id: 3, data, end_stream: false } = srv.feed_frame(&wire).unwrap().0 else { panic!("expected Data") };
+    let (mut events, mut cap_payloads) = (Vec::new(), Vec::new());
     srv.feed_capsule_data(ext_sid, &data[..4], false, |e, _| events.push(e.stream_id())).unwrap();
     assert!(events.is_empty() && srv.capsule_buffered_bytes() > 0);
-    let mut cap_payloads = Vec::new();
     srv.feed_capsule_data(ext_sid, &data[4..], false, |e, _| {
         if let H2Event::Capsule { stream_id, capsule } = e {
             cap_payloads.push((stream_id, capsule.capsule_type(), capsule.payload().to_vec()));
@@ -1547,9 +1352,7 @@ fn extended_connect_capsule_send_feed_and_reset_cleanup() {
 }
 
 fn ext_connect_pair() -> (H2Connection, H2Connection) {
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true));
-    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
-    let mut wire = Vec::new();
+    let (mut srv, mut cli, mut wire) = (H2Connection::new(H2Config::new().with_require_preface(false).with_enable_connect_protocol(true)), make_client(), Vec::new());
     srv.send_local_settings(&mut wire).unwrap();
     cli.feed_frame(&wire).unwrap();
     (srv, cli)
@@ -1557,8 +1360,6 @@ fn ext_connect_pair() -> (H2Connection, H2Connection) {
 
 #[test]
 fn capsule_multi_frame_send_splits_and_reassembles() {
-    use marbhttp_h2::{Capsule, CAPSULE_TYPE_DATAGRAM};
-
     let (mut srv, mut cli) = ext_connect_pair();
     let s1 = open_ext_connect(&mut cli, &mut srv, b"/s1");
     let (big_payload, mut wire) = (vec![0xABu8; 20_000], Vec::new());
@@ -1567,9 +1368,7 @@ fn capsule_multi_frame_send_splits_and_reassembles() {
     while pos < wire.len() {
         let (ev, consumed) = srv.feed_frame(&wire[pos..]).unwrap();
         pos += consumed;
-        let H2Event::Data { stream_id, data, end_stream } = ev else {
-            panic!("expected Data frame");
-        };
+        let H2Event::Data { stream_id, data, end_stream } = ev else { panic!("expected Data frame") };
         assert_eq!(stream_id, s1);
         frame_count += 1;
         let chunk = data.to_vec();
@@ -1580,14 +1379,11 @@ fn capsule_multi_frame_send_splits_and_reassembles() {
         })
         .unwrap();
     }
-    assert!(frame_count >= 2, "expected multi-frame DATA split, got {frame_count}");
-    assert_eq!(decoded_caps, vec![(s1, CAPSULE_TYPE_DATAGRAM, big_payload)]);
+    assert!(frame_count >= 2 && decoded_caps == vec![(s1, CAPSULE_TYPE_DATAGRAM, big_payload)]);
 }
 
 #[test]
 fn capsule_stream_error_isolation_on_oversized_and_truncated() {
-    use marbhttp_h2::{encode_capsule, Capsule, CAPSULE_TYPE_DATAGRAM};
-
     let (mut srv, mut cli) = ext_connect_pair();
     let (s1, s3) = (open_ext_connect(&mut cli, &mut srv, b"/s1"), open_ext_connect(&mut cli, &mut srv, b"/s3"));
     assert_eq!((s1, s3), (1, 3));
@@ -1597,9 +1393,8 @@ fn capsule_stream_error_isolation_on_oversized_and_truncated() {
     assert_eq!(srv.feed_capsule_data(s1, &oversized_hdr[..ohlen], false, |_, _| {}), Err(H2Error::CapsuleError));
     assert_eq!((srv.last_stream_error().map(|ctx| ctx.stream_id), srv.is_extended_connect_stream(s1), srv.capsule_buffered_bytes(), srv.is_extended_connect_stream(s3)), (Some(s1), false, 0, true));
 
-    let mut ok_cap = Vec::new();
+    let (mut ok_cap, mut got_s3) = (Vec::new(), Vec::new());
     encode_capsule(&Capsule::Datagram { payload: b"still-alive" }, &mut ok_cap).unwrap();
-    let mut got_s3 = Vec::new();
     srv.feed_capsule_data(s3, &ok_cap, false, |e, _| {
         if let H2Event::Capsule { stream_id, capsule } = e {
             got_s3.push((stream_id, capsule.payload().to_vec()));
@@ -1607,7 +1402,6 @@ fn capsule_stream_error_isolation_on_oversized_and_truncated() {
     })
     .unwrap();
     assert_eq!(got_s3, vec![(s3, b"still-alive".to_vec())]);
-
     assert_eq!(srv.feed_capsule_data(s3, &ok_cap[..ok_cap.len() - 1], true, |_, _| {}), Err(H2Error::CapsuleError));
     assert_eq!((srv.last_stream_error().map(|ctx| ctx.stream_id), srv.is_extended_connect_stream(s3)), (Some(s3), false));
     let s5 = open_ext_connect(&mut cli, &mut srv, b"/s5");
@@ -1616,19 +1410,12 @@ fn capsule_stream_error_isolation_on_oversized_and_truncated() {
 
 #[test]
 fn stream_table_idle_overflow_reclamation_zero_delta_iws_and_conn_footprint() {
-    use marbhttp_h2::encode_settings;
-
-    // 1. Compact inline H2Connection footprint.
-    assert!(core::mem::size_of::<H2Connection>() <= 8192, "H2Connection size {} exceeded 8192-byte budget", core::mem::size_of::<H2Connection>());
-
-    // 2. StreamTable overflow allocation on >16 concurrent streams and automatic reclamation when idle.
+    assert!(core::mem::size_of::<H2Connection>() <= 8192);
     let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(64));
     let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false).with_max_concurrent_streams(64));
-    assert!(!srv.has_stream_overflow());
-    assert!(!cli.has_stream_overflow());
+    assert!(!srv.has_stream_overflow() && !cli.has_stream_overflow());
 
-    let mut wire = Vec::new();
-    let mut sids = Vec::new();
+    let (mut wire, mut sids) = (Vec::new(), Vec::new());
     for i in 0..24u32 {
         wire.clear();
         let path = format!("/item/{i}");
@@ -1636,44 +1423,31 @@ fn stream_table_idle_overflow_reclamation_zero_delta_iws_and_conn_footprint() {
         srv.feed_frame(&wire).unwrap();
         sids.push(sid);
     }
-    assert!(srv.has_stream_overflow(), "expected server overflow after 24 concurrent streams");
-    assert!(cli.has_stream_overflow(), "expected client overflow after 24 concurrent streams");
+    assert!(srv.has_stream_overflow() && cli.has_stream_overflow());
 
-    // 3. Zero-delta SETTINGS_INITIAL_WINDOW_SIZE (65535 -> 65535) succeeds with active streams and preserves windows.
-    let before_win = cli.stream_send_window(sids[0]).unwrap();
-    let mut zero_delta_settings = Vec::new();
+    let (before_win, mut zero_delta_settings) = (cli.stream_send_window(sids[0]).unwrap(), Vec::new());
     encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 65_535 }], &mut zero_delta_settings).unwrap();
-    let (ev, _) = cli.feed_frame(&zero_delta_settings).unwrap();
-    assert!(matches!(ev, H2Event::Settings { .. }));
+    assert!(matches!(cli.feed_frame(&zero_delta_settings).unwrap().0, H2Event::Settings { .. }));
     assert_eq!(cli.stream_send_window(sids[0]).unwrap(), before_win);
 
-    // Close all 24 streams -> both sides retain bounded overflow capacity within max_concurrent_streams (64)
-    // so subsequent >16-stream bursts avoid reallocation.
     for sid in sids {
         wire.clear();
         srv.send_response(sid, &[(b":status", b"200")], true, &mut wire).unwrap();
         cli.feed_frame(&wire).unwrap();
     }
-    assert_eq!(srv.active_stream_count(), 0);
-    assert_eq!(cli.active_stream_count(), 0);
-    assert!(srv.has_stream_overflow(), "server should retain bounded overflow capacity within max_concurrent_streams");
-    assert!(cli.has_stream_overflow(), "client should retain bounded overflow capacity within max_concurrent_streams");
+    assert_eq!((srv.active_stream_count(), cli.active_stream_count(), srv.has_stream_overflow(), cli.has_stream_overflow()), (0, 0, true, true));
 
-    // Lowering max_concurrent_streams via SETTINGS + ACK below the overflow capacity reclaims idle overflow.
     wire.clear();
     srv.send_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 16 }], &mut wire).unwrap();
     let mut ack = Vec::new();
     cli.send_settings_ack(&mut ack).unwrap();
     srv.feed_frame(&ack).unwrap();
-    assert!(!srv.has_stream_overflow(), "server overflow should be reclaimed when max_concurrent_streams drops below capacity");
+    assert!(!srv.has_stream_overflow());
 }
 
 #[test]
 fn outbound_options_asterisk_accepted_under_strict_config() {
-    let mut cli = H2Connection::new_client(H2Config::strict());
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(true));
-    let mut c2s = Vec::new();
-    let mut s2c = Vec::new();
+    let (mut cli, mut srv, mut c2s, mut s2c, mut wire) = (H2Connection::new_client(H2Config::strict()), H2Connection::new(H2Config::new().with_require_preface(true)), Vec::new(), Vec::new(), Vec::new());
     cli.write_client_preface(&mut c2s).unwrap();
     cli.send_local_settings(&mut c2s).unwrap();
     srv.send_local_settings(&mut s2c).unwrap();
@@ -1681,31 +1455,20 @@ fn outbound_options_asterisk_accepted_under_strict_config() {
     srv.feed_frame(&c2s[pos..]).unwrap();
     cli.feed_frame(&s2c).unwrap();
 
-    // `OPTIONS *` without `:authority` or `host` is valid per RFC 9110 §7.1 / RFC 9113 §8.3.1.
-    let mut wire = Vec::new();
     let sid = cli.send_request(&[(b":method", b"OPTIONS"), (b":scheme", b"https"), (b":path", b"*")], true, &mut wire).unwrap();
-    let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = srv.feed_frame(&wire).unwrap() else {
-        panic!("expected RequestHeaders for OPTIONS *");
-    };
+    let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
     assert_eq!((stream_id, end_stream, head.method(srv.header_scratch()), head.path(srv.header_scratch())), (sid, true, b"OPTIONS".as_slice(), Some(b"*".as_slice())));
 
-    // Non-`OPTIONS *` request without `:authority` or `host` is still rejected under `H2Config::strict()`.
     wire.clear();
-    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], true, &mut wire), Err(H2Error::HeaderSecurity(SecureError::MissingHost)));
-    assert!(wire.is_empty());
+    assert_eq!((cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], true, &mut wire), wire.is_empty()), (Err(H2Error::HeaderSecurity(SecureError::MissingHost)), true));
 }
 
 #[test]
 fn seeded_hpack_and_connection_request_response_head_roundtrip() {
-    use marbhttp_h2::{HeaderBlockScratch, HpackDecoder, HpackEncoder, RequestHead, ResponseHead};
     use marbhttp_header_secure::KnownHeader;
 
-    let mut enc = HpackEncoder::with_seed(4096, 0x1234_5678_9ABC_DEF0);
-    let mut dec = HpackDecoder::with_seed(4096, 0xFEDC_BA98_7654_3210);
-    let mut block = Vec::new();
-    let req_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"seed.test"), (b":path", b"/v1"), (b"x-custom", b"seeded-val")];
-    enc.encode_into(req_hdrs, &mut block);
-    let mut scratch = HeaderBlockScratch::new();
+    let (mut enc, mut dec, mut block, mut scratch) = (HpackEncoder::with_seed(4096, 0x1234_5678_9ABC_DEF0), HpackDecoder::with_seed(4096, 0xFEDC_BA98_7654_3210), Vec::new(), HeaderBlockScratch::new());
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"seed.test"), (b":path", b"/v1"), (b"x-custom", b"seeded-val")], &mut block);
     dec.decode_into(&block, &mut scratch, 16 * 1024).unwrap();
     let hmap = scratch.to_header_map().unwrap();
     assert_eq!((hmap.get(b":method"), hmap.get(b"x-custom")), (None, Some(b"seeded-val".as_slice())));
@@ -1716,14 +1479,12 @@ fn seeded_hpack_and_connection_request_response_head_roundtrip() {
     let req_head = RequestHead::new(b"POST", b"/submit").unwrap().header(KnownHeader::Host, b"api.seed.test").unwrap().header(b"x-trace-id".as_slice(), b"trace-42").unwrap();
     let mut wire = Vec::new();
     let sid = cli.send_request_head(&req_head, b"https", None, true, &mut wire).unwrap();
-    let H2Event::RequestHeaders { stream_id, head, end_stream: true } = srv.feed_frame(&wire).unwrap().0 else {
-        panic!("expected RequestHeaders event");
-    };
+    let H2Event::RequestHeaders { stream_id, head, end_stream: true } = srv.feed_frame(&wire).unwrap().0 else { panic!("expected RequestHeaders") };
     assert_eq!(
         (stream_id, head.method(srv.header_scratch()), head.authority(srv.header_scratch()), head.path(srv.header_scratch())),
         (sid, b"POST".as_slice(), Some(b"api.seed.test".as_slice()), Some(b"/submit".as_slice()))
     );
-    let mut srv_map = marbhttp_h2::HeaderMap::new();
+    let mut srv_map = HeaderMap::new();
     srv.header_scratch().populate_header_map(&mut srv_map).unwrap();
     assert_eq!(srv_map.get(b"x-trace-id"), Some(b"trace-42".as_slice()));
 
@@ -1740,38 +1501,28 @@ fn seeded_hpack_and_connection_request_response_head_roundtrip() {
 
 #[test]
 fn trailer_allowlist_accepts_declared_and_rejects_forbidden_or_pseudo() {
-    use marbhttp_h2::{validate_h2_trailers_allowlist, HeaderBlockScratch, HpackDecoder, HpackEncoder, SecureConfig};
-
-    let mut enc = HpackEncoder::with_seed(4096, 0x1234_5678_9ABC_DEF0);
-    let mut dec = HpackDecoder::with_seed(4096, 0xFEDC_BA98_7654_3210);
-    let cfg = SecureConfig::new();
+    let (mut enc, mut dec, cfg) = (HpackEncoder::with_seed(4096, 0x1234_5678_9ABC_DEF0), HpackDecoder::with_seed(4096, 0xFEDC_BA98_7654_3210), SecureConfig::new());
     let allow: &[&[u8]] = &[b"grpc-status", b"x-checksum"];
-    let decode_block = |enc: &mut HpackEncoder, dec: &mut HpackDecoder, hdrs: &[(&[u8], &[u8])]| {
-        let mut b = Vec::new();
+    type Case<'a> = (&'a [(&'a [u8], &'a [u8])], &'a [&'a [u8]], Result<(), H2Error>);
+    let cases: &[Case<'_>] = &[
+        (&[(b"grpc-status", b"0"), (b"x-checksum", b"abc")], allow, Ok(())),
+        (&[(b"x-undeclared", b"1")], allow, Err(H2Error::ForbiddenHeader)),
+        (&[(b"content-length", b"5")], &[b"content-length"], Err(H2Error::ForbiddenHeader)),
+        (&[(b":status", b"200")], &[b":status"], Err(H2Error::InvalidPseudoHeader)),
+    ];
+    for &(hdrs, al, exp) in cases {
+        let (mut b, mut sc) = (Vec::new(), HeaderBlockScratch::new());
         enc.encode_into(hdrs, &mut b);
-        let mut sc = HeaderBlockScratch::new();
         dec.decode_into(&b, &mut sc, 16 * 1024).unwrap();
-        sc
-    };
-    let sc_ok = decode_block(&mut enc, &mut dec, &[(b"grpc-status", b"0"), (b"x-checksum", b"abc")]);
-    assert_eq!(validate_h2_trailers_allowlist(&sc_ok, &cfg, allow), Ok(()));
-    let sc_undeclared = decode_block(&mut enc, &mut dec, &[(b"x-undeclared", b"1")]);
-    assert_eq!(validate_h2_trailers_allowlist(&sc_undeclared, &cfg, allow), Err(H2Error::ForbiddenHeader));
-    let sc_forbidden = decode_block(&mut enc, &mut dec, &[(b"content-length", b"5")]);
-    assert_eq!(validate_h2_trailers_allowlist(&sc_forbidden, &cfg, &[b"content-length"]), Err(H2Error::ForbiddenHeader));
-    let sc_pseudo = decode_block(&mut enc, &mut dec, &[(b":status", b"200")]);
-    assert_eq!(validate_h2_trailers_allowlist(&sc_pseudo, &cfg, &[b":status"]), Err(H2Error::InvalidPseudoHeader));
+        assert_eq!(validate_h2_trailers_allowlist(&sc, &cfg, al), exp);
+    }
 }
 
 #[test]
 fn stream_table_retains_small_burst_overflow_and_lowers_mixed_case_and_spill_heads() {
-    use marbhttp_h2::{PriorityScheduler, RequestHead, ResponseHead, StreamPriority};
-
-    // 1. StreamTable retains overflow capacity across <=16 stream bursts, then reclaims after >16 spikes.
     let mut srv = H2Connection::with_seed(H2Config::new().with_require_preface(false).with_max_concurrent_streams(64), 0xA1B2_C3D4_E5F6_0708);
     let mut cli = H2Connection::new_client_with_seed(H2Config::new().with_require_preface(false).with_max_concurrent_streams(64), 0x1020_3040_5060_7080);
-    let mut wire = Vec::new();
-    let mut burst_sids = Vec::new();
+    let (mut wire, mut burst_sids) = (Vec::new(), Vec::new());
     for i in 0..8u32 {
         wire.clear();
         let path = format!("/burst/{i}");
@@ -1785,39 +1536,27 @@ fn stream_table_retains_small_burst_overflow_and_lowers_mixed_case_and_spill_hea
         srv.send_response(sid, &[(b":status", b"200")], true, &mut wire).unwrap();
         cli.feed_frame(&wire).unwrap();
     }
-    assert_eq!((srv.active_stream_count(), cli.active_stream_count()), (0, 0));
-    assert!(srv.has_stream_overflow() && cli.has_stream_overflow(), "small <=16 burst overflow should be retained for reuse");
+    assert_eq!((srv.active_stream_count(), cli.active_stream_count(), srv.has_stream_overflow(), cli.has_stream_overflow()), (0, 0, true, true));
 
-    // 2. Zero-alloc stack path (mixed-case <=32 headers) and cold spill path (>32 mixed-case headers).
     let mut req = RequestHead::new(b"POST", b"/spill").unwrap().header(b"Host".as_slice(), b"spill.test").unwrap();
+    let mut resp = ResponseHead::new(200).unwrap();
     for i in 0..36u8 {
-        let name = format!("X-Custom-Header-{i:02}");
-        let val = format!("value-{i:02}");
-        req = req.header(name.as_bytes(), val.as_bytes()).unwrap();
+        req = req.header(format!("X-Custom-Header-{i:02}").as_bytes(), format!("value-{i:02}").as_bytes()).unwrap();
+        resp = resp.header(format!("X-Resp-Hdr-{i:02}").as_bytes(), format!("rv-{i:02}").as_bytes()).unwrap();
     }
     wire.clear();
     let sid = cli.send_request_head(&req, b"https", None, true, &mut wire).unwrap();
-    let H2Event::RequestHeaders { stream_id, head, end_stream: true } = srv.feed_frame(&wire).unwrap().0 else {
-        panic!("expected RequestHeaders");
-    };
-    assert_eq!((stream_id, head.authority(srv.header_scratch()), head.header_count), (sid, Some(b"spill.test".as_slice()), 41));
-    assert_eq!(srv.header_scratch().get(40), Some((b"x-custom-header-35".as_slice(), b"value-35".as_slice())));
+    let H2Event::RequestHeaders { stream_id, head, end_stream: true } = srv.feed_frame(&wire).unwrap().0 else { panic!("expected RequestHeaders") };
+    assert_eq!(
+        (stream_id, head.authority(srv.header_scratch()), head.header_count, srv.header_scratch().get(40)),
+        (sid, Some(b"spill.test".as_slice()), 41, Some((b"x-custom-header-35".as_slice(), b"value-35".as_slice())))
+    );
 
-    let mut resp = ResponseHead::new(200).unwrap();
-    for i in 0..36u8 {
-        let name = format!("X-Resp-Hdr-{i:02}");
-        let val = format!("rv-{i:02}");
-        resp = resp.header(name.as_bytes(), val.as_bytes()).unwrap();
-    }
     wire.clear();
     srv.send_response_head(sid, &resp, true, &mut wire).unwrap();
-    let H2Event::Response { stream_id: rsid, head: rhead, end_stream: true } = cli.feed_frame(&wire).unwrap().0 else {
-        panic!("expected Response");
-    };
-    assert_eq!((rsid, rhead.status, rhead.header_count), (sid, 200, 37));
-    assert_eq!(cli.header_scratch().get(36), Some((b"x-resp-hdr-35".as_slice(), b"rv-35".as_slice())));
+    let H2Event::Response { stream_id: rsid, head: rhead, end_stream: true } = cli.feed_frame(&wire).unwrap().0 else { panic!("expected Response") };
+    assert_eq!((rsid, rhead.status, rhead.header_count, cli.header_scratch().get(36)), (sid, 200, 37, Some((b"x-resp-hdr-35".as_slice(), b"rv-35".as_slice()))));
 
-    // 3. PriorityScheduler::with_seed schedules streams deterministically.
     wire.clear();
     let p1 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.test"), (b":path", b"/low"), (b"priority", b"u=5")], true, &mut wire).unwrap();
     srv.feed_frame(&wire).unwrap();
@@ -1832,61 +1571,33 @@ fn stream_table_retains_small_burst_overflow_and_lowers_mixed_case_and_spill_hea
 
 #[test]
 fn pre_settings_flow_control_large_conn_resize_and_small_stream_iws() {
-    use marbhttp_h2::{parse_frame, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE};
+    let (mut srv, mut out) = (H2Connection::new(H2Config::new().with_require_preface(false).with_initial_connection_window_size(MAX_WINDOW_SIZE)), Vec::new());
+    assert_eq!(srv.set_conn_recv_window_target(MAX_WINDOW_SIZE, &mut out), Ok(13));
+    assert_eq!((pf(&out), srv.conn_recv_window()), (Frame::WindowUpdate { stream_id: 0, increment: MAX_WINDOW_SIZE - DEFAULT_INITIAL_WINDOW_SIZE }, MAX_WINDOW_SIZE as i64));
 
-    // 1. Large initial_connection_window_size (MAX_WINDOW_SIZE) resized before send_local_settings
-    //    must emit WINDOW_UPDATE(0, MAX_WINDOW_SIZE - 65_535) so the peer does not deadlock at 65_535.
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_initial_connection_window_size(MAX_WINDOW_SIZE));
-    let mut out = Vec::new();
-    let written = srv.set_conn_recv_window_target(MAX_WINDOW_SIZE, &mut out).unwrap();
-    assert_eq!(written, 13, "must emit 13-byte WINDOW_UPDATE before send_local_settings");
-    let (frame, _) = parse_frame(&out, 16_384).unwrap();
-    assert_eq!(frame, Frame::WindowUpdate { stream_id: 0, increment: MAX_WINDOW_SIZE - DEFAULT_INITIAL_WINDOW_SIZE });
-    assert_eq!(srv.conn_recv_window(), MAX_WINDOW_SIZE as i64);
-
-    // Also verify pre-SETTINGS resize after partial DATA arrival preserves exact peer credit.
-    let mut srv2 = H2Connection::new(H2Config::new().with_require_preface(false).with_initial_connection_window_size(1_000_000));
-    let mut cli2 = H2Connection::new_client(H2Config::new().with_require_preface(false));
-    let mut wire = Vec::new();
+    let (mut srv2, mut cli2, mut wire) = (H2Connection::new(H2Config::new().with_require_preface(false).with_initial_connection_window_size(1_000_000)), make_client(), Vec::new());
     let sid = cli2.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"win.test"), (b":path", b"/up")], false, &mut wire).unwrap();
     srv2.feed_frame(&wire).unwrap();
-    wire.clear();
-    let chunk = vec![b'x'; 10_000];
-    encode_frame(&Frame::Data { stream_id: sid, end_stream: false, data: &chunk, pad_len: 0 }, &mut wire).unwrap();
-    srv2.feed_frame(&wire).unwrap();
+    srv2.feed_frame(&data_f(sid, false, &vec![b'x'; 10_000])).unwrap();
     out.clear();
-    let w2 = srv2.set_conn_recv_window_target(2_000_000, &mut out).unwrap();
-    assert_eq!(w2, 13);
-    let (frame2, _) = parse_frame(&out, 16_384).unwrap();
-    assert_eq!(frame2, Frame::WindowUpdate { stream_id: 0, increment: 2_000_000 - DEFAULT_INITIAL_WINDOW_SIZE });
-    assert_eq!(srv2.conn_recv_window(), (2_000_000 - 10_000) as i64);
+    assert_eq!(srv2.set_conn_recv_window_target(2_000_000, &mut out), Ok(13));
+    assert_eq!((pf(&out), srv2.conn_recv_window()), (Frame::WindowUpdate { stream_id: 0, increment: 2_000_000 - DEFAULT_INITIAL_WINDOW_SIZE }, (2_000_000 - 10_000) as i64));
 
-    // 2. Small initial_window_size (1024) with stream opened BEFORE send_local_settings:
-    //    send_local_settings must raise active stream recv_window by +(65535 - 1024) so valid
-    //    pipelined DATA is accepted before SETTINGS ACK and SETTINGS ACK does not double-deduct.
-    let mut srv3 = H2Connection::new(H2Config::new().with_require_preface(false).with_initial_window_size(1024));
-    let mut cli3 = H2Connection::new_client(H2Config::new().with_require_preface(false));
+    let (mut srv3, mut cli3) = (H2Connection::new(H2Config::new().with_require_preface(false).with_initial_window_size(1024)), make_client());
     wire.clear();
     let s1 = cli3.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"small.test"), (b":path", b"/pipe")], false, &mut wire).unwrap();
     srv3.feed_frame(&wire).unwrap();
     assert_eq!(srv3.stream_recv_window(s1), Some(1024));
-
     out.clear();
     srv3.send_local_settings(&mut out).unwrap();
     assert_eq!(srv3.stream_recv_window(s1), Some(DEFAULT_INITIAL_WINDOW_SIZE as i64));
 
-    // Peer pipelines 2000 bytes of DATA before receiving/ACKing local SETTINGS.
-    wire.clear();
-    let body = vec![b'd'; 2000];
-    encode_frame(&Frame::Data { stream_id: s1, end_stream: false, data: &body, pad_len: 0 }, &mut wire).unwrap();
-    let (ev, _) = srv3.feed_frame(&wire).unwrap();
+    let body_wire = data_f(s1, false, &vec![b'd'; 2000]);
+    let (ev, _) = srv3.feed_frame(&body_wire).unwrap();
     assert!(matches!(ev, H2Event::Data { stream_id, data, end_stream: false } if stream_id == s1 && data.len() == 2000));
     assert_eq!(srv3.stream_recv_window(s1), Some((DEFAULT_INITIAL_WINDOW_SIZE - 2000) as i64));
 
-    // Peer ACKs local SETTINGS(INITIAL_WINDOW_SIZE=1024) -> exact RFC 9113 §6.9.2 window: 1024 - 2000 = -976.
-    wire.clear();
-    encode_frame(&Frame::Settings { ack: true, payload: &[] }, &mut wire).unwrap();
-    srv3.feed_frame(&wire).unwrap();
+    srv3.feed_frame(&settings_ack()).unwrap();
     assert_eq!(srv3.stream_recv_window(s1), Some(1024 - 2000));
 }
 

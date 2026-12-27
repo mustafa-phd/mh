@@ -574,6 +574,9 @@ impl HpackEncoder {
     #[inline(always)]
     fn diff_short_swar<const MAX: usize>(a: &[u8; MAX], b: &[u8]) -> u64 {
         let n = b.len();
+        if n > MAX {
+            return 1;
+        }
         if MAX > 16 && n >= 16 {
             let mut d = (read_u128_ne(a) ^ read_u128_ne(b)) | (read_u128_ne(&a[n - 16..]) ^ read_u128_ne(&b[n - 16..]));
             if MAX > 32 && n > 32 {
@@ -631,25 +634,19 @@ impl HpackEncoder {
         let n = headers.len();
         let prefix_n = n - 1;
         let diff = if prefix_n == 8 {
-            let ld = Self::kv_len_diff(headers[0].0, headers[0].1, &sec.hdrs[0])
-                | Self::kv_len_diff(headers[1].0, headers[1].1, &sec.hdrs[1])
-                | Self::kv_len_diff(headers[2].0, headers[2].1, &sec.hdrs[2])
-                | Self::kv_len_diff(headers[3].0, headers[3].1, &sec.hdrs[3])
-                | Self::kv_len_diff(headers[4].0, headers[4].1, &sec.hdrs[4])
-                | Self::kv_len_diff(headers[5].0, headers[5].1, &sec.hdrs[5])
-                | Self::kv_len_diff(headers[6].0, headers[6].1, &sec.hdrs[6])
-                | Self::kv_len_diff(headers[7].0, headers[7].1, &sec.hdrs[7]);
+            let (hp, sp) = (&headers[..8], &sec.hdrs[..8]);
+            let mut ld = 0u64;
+            for i in 0..8 {
+                ld |= Self::kv_len_diff(hp[i].0, hp[i].1, &sp[i]);
+            }
             if ld != 0 {
                 return Self::enc_sec_check_mid(sec, headers);
             }
-            Self::kv_body_diff(headers[0].0, headers[0].1, &sec.hdrs[0])
-                | Self::kv_body_diff(headers[1].0, headers[1].1, &sec.hdrs[1])
-                | Self::kv_body_diff(headers[2].0, headers[2].1, &sec.hdrs[2])
-                | Self::kv_body_diff(headers[3].0, headers[3].1, &sec.hdrs[3])
-                | Self::kv_body_diff(headers[4].0, headers[4].1, &sec.hdrs[4])
-                | Self::kv_body_diff(headers[5].0, headers[5].1, &sec.hdrs[5])
-                | Self::kv_body_diff(headers[6].0, headers[6].1, &sec.hdrs[6])
-                | Self::kv_body_diff(headers[7].0, headers[7].1, &sec.hdrs[7])
+            let mut d = 0u64;
+            for i in 0..8 {
+                d |= Self::kv_body_diff(hp[i].0, hp[i].1, &sp[i]);
+            }
+            d
         } else {
             let mut d = 0u64;
             for (&(k, v), h) in headers[..prefix_n].iter().zip(&sec.hdrs) {
@@ -1370,48 +1367,35 @@ impl HpackEncoder {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn emit_varied_path_hit(&mut self, (woff, val_start, suf_start, wlen, nh): (usize, usize, usize, usize, u64), (lk, lv): (&[u8], &[u8]), out: &mut Vec<u8>) -> bool {
-        let Self { dynamic, exact_slots, hash_seed, last_path_miss_fp, use_huffman, enc_cache, .. } = self;
+    #[inline(always)]
+    fn try_emit_varied_dyn(&mut self, is_path: bool, (woff, val_start, suf_start, wlen, nh): (usize, usize, usize, usize, u64), (lk, lv): (&[u8], &[u8]), out: &mut Vec<u8>) -> bool {
+        let Self { dynamic, exact_slots, hash_seed, last_dyn_name_miss_fp, last_path_miss_fp, use_huffman, enc_cache, .. } = self;
         let Some(ec) = enc_cache.as_deref() else { return false };
         let sec = &ec.slot0;
-        if lv == b"/" || eq_bytes_swar(lv, b"/index.html") {
+        if is_path && (lv == b"/" || eq_bytes_swar(lv, b"/index.html")) {
             Self::emit_varied_idx(sec, woff, suf_start, wlen, if lv.len() == 1 { 4 } else { 5 }, out);
             return true;
         }
-        let buf = dynamic.arena.buffer();
-        let he = mix_val_hash(if nh != 0 { nh } else { static_name_hash(*hash_seed, 4) }, lv) as usize;
-        let fp = pack_exact_fp(he as u64, lk.len(), lv.len());
-        if let Some(didx) = Self::probe_dyn_index_in(dynamic, &exact_slots.slots, buf, he, fp, |b, o, m, nl, vl| m == 4 && vl == lv.len() && eq_bytes_swar(&b[o + nl..o + nl + vl], lv)) {
-            Self::emit_varied_idx(sec, woff, suf_start, wlen, didx, out);
-            return true;
-        }
-        if fp != *last_path_miss_fp {
-            *last_path_miss_fp = fp;
-            Self::emit_varied_lit(sec, val_start, suf_start, wlen, lv, *use_huffman, out);
-            return true;
-        }
-        false
-    }
-
-    #[inline(always)]
-    fn try_emit_varied_dyn(&mut self, (woff, val_start, suf_start, wlen, nh): (usize, usize, usize, usize, u64), (lk, lv): (&[u8], &[u8]), out: &mut Vec<u8>) -> bool {
-        let Self { dynamic, exact_slots, hash_seed, last_dyn_name_miss_fp, use_huffman, enc_cache, .. } = self;
-        let Some(ec) = enc_cache.as_deref() else { return false };
-        let sec = &ec.slot0;
-        let nh = if nh != 0 { nh } else { seeded_hash_slice(*hash_seed, lk) };
+        let nh = if nh != 0 {
+            nh
+        } else if is_path {
+            static_name_hash(*hash_seed, 4)
+        } else {
+            seeded_hash_slice(*hash_seed, lk)
+        };
         let he = mix_val_hash(nh, lv) as usize;
         let fp = pack_exact_fp(he as u64, lk.len(), lv.len());
         let buf = dynamic.arena.buffer();
-        if let Some(didx) =
-            Self::probe_dyn_index_in(dynamic, &exact_slots.slots, buf, he, fp, |b, o, _, nl, vl| nl == lk.len() && vl == lv.len() && eq_bytes_swar(&b[o..o + nl], lk) && eq_bytes_swar(&b[o + nl..o + nl + vl], lv))
-        {
+        let hit = Self::probe_dyn_index_in(dynamic, &exact_slots.slots, buf, he, fp, |b, o, m, nl, vl| {
+            vl == lv.len() && (if is_path { m == 4 } else { nl == lk.len() && eq_bytes_swar(&b[o..o + nl], lk) }) && eq_bytes_swar(&b[o + nl..o + nl + vl], lv)
+        });
+        if let Some(didx) = hit {
             Self::emit_varied_idx(sec, woff, suf_start, wlen, didx, out);
             return true;
         }
-        if fp != *last_dyn_name_miss_fp {
-            *last_dyn_name_miss_fp = fp;
+        let miss_fp = if is_path { last_path_miss_fp } else { last_dyn_name_miss_fp };
+        if fp != *miss_fp {
+            *miss_fp = fp;
             Self::emit_varied_lit(sec, val_start, suf_start, wlen, lv, *use_huffman, out);
             return true;
         }
@@ -1443,12 +1427,8 @@ impl HpackEncoder {
                 Self::emit_varied_lit(sec, val_start, suf_start, wlen, lv, self.use_huffman, out);
                 return;
             }
-            if (hflags & EHF_DYN_NON_INS) != 0 && self.hash_seed != 0 {
-                let span = (woff, val_start, suf_start, wlen, nh);
-                let emitted = if (hflags & EHF_PATH_NON_INS) != 0 { self.emit_varied_path_hit(span, (lk, lv), out) } else { self.try_emit_varied_dyn(span, (lk, lv), out) };
-                if emitted {
-                    return;
-                }
+            if (hflags & EHF_DYN_NON_INS) != 0 && self.hash_seed != 0 && self.try_emit_varied_dyn((hflags & EHF_PATH_NON_INS) != 0, (woff, val_start, suf_start, wlen, nh), (lk, lv), out) {
+                return;
             }
             if is_tail {
                 let sec = &self.enc_cache.as_deref().unwrap().slot0;
@@ -1512,7 +1492,7 @@ impl HpackEncoder {
             let _ = encode_hpack_str(lv, self.use_huffman, out);
             return;
         }
-        if (hflags & (EHF_DYN_NON_INS | EHF_PATH_NON_INS)) == EHF_DYN_NON_INS && self.hash_seed != 0 && self.try_emit_varied_dyn((woff, val_start, wlen, wlen, nh), (lk, lv), out) {
+        if (hflags & (EHF_DYN_NON_INS | EHF_PATH_NON_INS)) == EHF_DYN_NON_INS && self.hash_seed != 0 && self.try_emit_varied_dyn(false, (woff, val_start, wlen, wlen, nh), (lk, lv), out) {
             return;
         }
         self.encode_into_varied_hit(0, headers, EncHit::VariedVal(headers.len() - 1), out);
