@@ -264,6 +264,26 @@ pub(super) const fn static_span_header(m: u32) -> SpanHeader {
 }
 
 #[inline(always)]
+pub(super) fn pick_evict_slot<const N: usize>(used: &mut u8, next_evict: &mut u8) -> Option<usize> {
+    if *used == 0 {
+        *used = 1;
+        return None;
+    }
+    Some(if (*used as usize) < N {
+        let i = *used as usize;
+        *used += 1;
+        i
+    } else {
+        let mut e = (*next_evict as usize).max(1);
+        if e >= N {
+            e = 1;
+        }
+        *next_evict = if e + 1 < N { (e + 1) as u8 } else { 1 };
+        e
+    })
+}
+
+#[inline(always)]
 pub(super) fn admit_or_init_sig<C, const N: usize>(
     cache: &mut Option<alloc::boxed::Box<C>>, last_sig: &mut u64, sig: u64, shape_sig: u64, alloc_cache: impl FnOnce(&mut Option<alloc::boxed::Box<C>>) -> &mut C,
     recent_parts: impl FnOnce(&mut C) -> (&mut [u64; N], &mut u8),
@@ -310,42 +330,30 @@ pub(super) trait CacheSlot: Copy {
     fn clear_slot(&mut self);
 }
 
-#[repr(C)]
 #[derive(Clone, Debug)]
 pub(super) struct SlotCache<T: CacheSlot> {
     pub(super) used: u8,
     pub(super) next_evict: u8,
     pub(super) recent_pos: u8,
-    mru: u8,
+    _pad: u8,
     pub(super) tags: [u16; CACHE_SLOTS],
-    extra: Option<alloc::boxed::Box<[T; CACHE_SLOTS]>>,
-    slot0: T,
     pub(super) recent_sigs: [u64; CACHE_RECENT_SIGS],
+    pub(super) slot0: T,
+    extra: Option<alloc::boxed::Box<[T; CACHE_SLOTS - 1]>>,
 }
 
 impl<T: CacheSlot> SlotCache<T> {
     #[inline]
     pub(super) const fn new() -> Self {
-        Self { used: 0, next_evict: 0, recent_pos: 0, mru: 0, tags: [0; CACHE_SLOTS], recent_sigs: [0; CACHE_RECENT_SIGS], slot0: T::EMPTY, extra: None }
-    }
-
-    #[inline(always)]
-    pub(super) const fn mru_idx(&self) -> usize {
-        (self.mru as usize) & (CACHE_SLOTS - 1)
-    }
-
-    #[inline(always)]
-    pub(super) fn mru_slot(&self) -> &T {
-        self.slot(self.mru_idx())
+        Self { used: 0, next_evict: 0, recent_pos: 0, _pad: 0, tags: [0; CACHE_SLOTS], recent_sigs: [0; CACHE_RECENT_SIGS], slot0: T::EMPTY, extra: None }
     }
 
     #[inline(always)]
     pub(super) fn slot(&self, idx: usize) -> &T {
-        let i = idx & (CACHE_SLOTS - 1);
-        if i == 0 {
+        if idx == 0 {
             &self.slot0
         } else if let Some(ex) = self.extra.as_deref() {
-            &ex[i]
+            &ex[(idx - 1) & (CACHE_SLOTS - 1)]
         } else {
             &self.slot0
         }
@@ -353,50 +361,38 @@ impl<T: CacheSlot> SlotCache<T> {
 
     #[inline(always)]
     pub(super) fn slot_mut(&mut self, idx: usize) -> &mut T {
-        let i = idx & (CACHE_SLOTS - 1);
-        if i == 0 {
+        if idx == 0 {
             &mut self.slot0
         } else {
-            let ex = self.extra.get_or_insert_with(|| alloc::boxed::Box::new([T::EMPTY; CACHE_SLOTS]));
-            &mut ex[i]
+            let ex = self.extra.get_or_insert_with(|| alloc::boxed::Box::new([T::EMPTY; CACHE_SLOTS - 1]));
+            &mut ex[(idx - 1) & (CACHE_SLOTS - 1)]
         }
     }
 
     #[inline(always)]
     pub(super) fn has_other_tag(&self, want: u16) -> bool {
-        let used = (self.used as usize).min(CACHE_SLOTS);
-        used > 1 && self.has_other_tag_slow(want, used)
+        let used = self.used as usize;
+        used > 1 && self.tags[1..used].contains(&want)
     }
 
     #[cold]
     #[inline(never)]
-    fn has_other_tag_slow(&self, want: u16, used: usize) -> bool {
-        let mru = self.mru_idx();
-        self.tags[..used].iter().enumerate().any(|(i, &t)| i != mru && t == want)
+    pub(super) fn promote_to_slot0(&mut self, idx: usize) {
+        if idx > 0
+            && let Some(ex) = self.extra.as_deref_mut()
+        {
+            core::mem::swap(&mut self.slot0, &mut ex[(idx - 1) & (CACHE_SLOTS - 1)]);
+            self.tags.swap(0, idx);
+        }
     }
 
     #[inline(always)]
-    pub(super) fn promote(&mut self, idx: usize) {
-        self.mru = (idx & (CACHE_SLOTS - 1)) as u8;
-    }
-
-    #[inline(always)]
-    pub(super) fn alloc_slot(&mut self, tag: u16) -> &mut T {
-        let dst = if (self.used as usize) < CACHE_SLOTS {
-            let i = self.used as usize;
-            self.used += 1;
-            i
-        } else {
-            let mut e = (self.next_evict as usize) & (CACHE_SLOTS - 1);
-            if e == self.mru_idx() {
-                e = (e + 1) & (CACHE_SLOTS - 1);
-            }
-            self.next_evict = ((e + 1) & (CACHE_SLOTS - 1)) as u8;
-            e
-        };
-        self.mru = dst as u8;
-        self.tags[dst] = tag;
-        self.slot_mut(dst)
+    pub(super) fn evict_slot0(&mut self) {
+        if let Some(dst) = pick_evict_slot::<CACHE_SLOTS>(&mut self.used, &mut self.next_evict) {
+            self.tags[dst] = self.tags[0];
+            let prev = self.slot0;
+            *self.slot_mut(dst) = prev;
+        }
     }
 
     #[inline]
@@ -409,7 +405,7 @@ impl<T: CacheSlot> SlotCache<T> {
             }
         }
         if reset_meta {
-            (self.used, self.next_evict, self.recent_pos, self.mru) = (0, 0, 0, 0);
+            (self.used, self.next_evict, self.recent_pos) = (0, 0, 0);
             self.recent_sigs = [0; CACHE_RECENT_SIGS];
         }
     }
