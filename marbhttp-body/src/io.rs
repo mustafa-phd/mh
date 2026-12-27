@@ -578,17 +578,56 @@ where
             Err(e) => Err(e),
         }
     }
-    fn read_close_delim_direct_into<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64, mut remaining: u64) -> Result<(), LimitedError<io::Error>> {
-        let dec_rem = self.decoder.direct_read_remaining_u64();
-        let cap = if CHECK { dec_rem.min(remaining) } else { dec_rem };
+    #[inline]
+    fn read_direct_into<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, cap: u64, remaining: &mut u64) -> Result<usize, LimitedError<io::Error>> {
         let base = dst.len();
         let res = (&mut self.inner).take(cap).read_to_end(dst);
         let got = dst.len() - base;
         self.decoder.advance_direct(got);
         if CHECK {
-            remaining -= got as u64;
+            *remaining -= got as u64;
         }
         res.map_err(LimitedError::Inner)?;
+        Ok(got)
+    }
+    #[inline]
+    fn drain_buffered_into<const CHECK: bool, const CHUNKED: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64, remaining: &mut u64) -> Result<bool, LimitedError<io::Error>> {
+        while !self.buf.is_empty() {
+            let (base_ptr, slice) = self.buf.base_and_slice();
+            let step = if CHUNKED { self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))) } else { self.decoder.step_non_chunked(slice) };
+            match step.map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))? {
+                Step::Data { data, consumed } => {
+                    let n = data.len();
+                    if CHECK && (n as u64) > *remaining {
+                        let off = data.as_ptr() as usize - base_ptr;
+                        (self.data_pos, self.data_end) = (off, off + n);
+                        self.buf.advance(consumed, false);
+                        return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
+                    }
+                    dst.extend_from_slice(data);
+                    if CHECK {
+                        *remaining -= n as u64;
+                    }
+                    self.buf.advance(consumed, true);
+                }
+                Step::End { consumed, .. } => {
+                    self.buf.advance(consumed, true);
+                    return Ok(true);
+                }
+                Step::Incomplete { consumed } => {
+                    self.buf.advance(consumed, true);
+                    if if CHUNKED { !self.buf.is_empty() } else { consumed == 0 } {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+    fn read_close_delim_direct_into<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64, mut remaining: u64) -> Result<(), LimitedError<io::Error>> {
+        let dec_rem = self.decoder.direct_read_remaining_u64();
+        let cap = if CHECK { dec_rem.min(remaining) } else { dec_rem };
+        let got = self.read_direct_into::<CHECK>(dst, cap, &mut remaining)?;
         if (got as u64) == cap {
             let mut probe = [0u8; 1];
             let p = read_no_intr(&mut self.inner, &mut probe).map_err(LimitedError::Inner)?;
@@ -606,47 +645,14 @@ where
     fn read_chunked_into<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64, mut remaining: u64) -> Result<(), LimitedError<io::Error>> {
         let direct_threshold = (BUF.max(64) as u64).min(4096);
         loop {
-            while !self.buf.is_empty() {
-                let (base_ptr, slice) = self.buf.base_and_slice();
-                match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))? {
-                    Step::Data { data, consumed } => {
-                        let n = data.len();
-                        if CHECK && (n as u64) > remaining {
-                            let off = data.as_ptr() as usize - base_ptr;
-                            (self.data_pos, self.data_end) = (off, off + n);
-                            self.buf.advance(consumed, false);
-                            return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
-                        }
-                        dst.extend_from_slice(data);
-                        if CHECK {
-                            remaining -= n as u64;
-                        }
-                        self.buf.advance(consumed, true);
-                    }
-                    Step::End { consumed, .. } => {
-                        self.buf.advance(consumed, true);
-                        return Ok(());
-                    }
-                    Step::Incomplete { consumed } => {
-                        self.buf.advance(consumed, true);
-                        if !self.buf.is_empty() {
-                            break;
-                        }
-                    }
-                }
+            if self.drain_buffered_into::<CHECK, true>(dst, max_bytes, &mut remaining)? {
+                return Ok(());
             }
             if self.buf.is_empty() {
                 let direct = self.decoder.direct_read_remaining_u64();
                 let cap = if CHECK { direct.min(remaining) } else { direct };
                 if cap >= direct_threshold {
-                    let base = dst.len();
-                    let res = (&mut self.inner).take(cap).read_to_end(dst);
-                    let got = dst.len() - base;
-                    self.decoder.advance_direct(got);
-                    if CHECK {
-                        remaining -= got as u64;
-                    }
-                    res.map_err(LimitedError::Inner)?;
+                    let got = self.read_direct_into::<CHECK>(dst, cap, &mut remaining)?;
                     if (got as u64) < cap {
                         self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
                         return Ok(());
@@ -720,34 +726,8 @@ where
                 return self.read_cl_direct_into(dst).map_err(LimitedError::Inner);
             }
         } else if self.decoder.needs_eof() {
-            while !self.buf.is_empty() {
-                let (base_ptr, slice) = self.buf.base_and_slice();
-                match self.decoder.step_non_chunked(slice).map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))? {
-                    Step::Data { data, consumed } => {
-                        let n = data.len();
-                        if CHECK && (n as u64) > remaining {
-                            let off = data.as_ptr() as usize - base_ptr;
-                            (self.data_pos, self.data_end) = (off, off + n);
-                            self.buf.advance(consumed, false);
-                            return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
-                        }
-                        dst.extend_from_slice(data);
-                        if CHECK {
-                            remaining -= n as u64;
-                        }
-                        self.buf.advance(consumed, true);
-                    }
-                    Step::End { consumed, .. } => {
-                        self.buf.advance(consumed, true);
-                        return Ok(());
-                    }
-                    Step::Incomplete { consumed } => {
-                        self.buf.advance(consumed, true);
-                        if consumed == 0 {
-                            break;
-                        }
-                    }
-                }
+            if self.drain_buffered_into::<CHECK, false>(dst, max_bytes, &mut remaining)? {
+                return Ok(());
             }
             if self.buf.is_empty() {
                 return self.read_close_delim_direct_into::<CHECK>(dst, max_bytes, remaining);

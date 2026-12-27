@@ -1845,18 +1845,18 @@ impl MultipartEncoder {
     fn emit_part<S: ByteSink + ?Sized>(&mut self, out: &mut S, f: impl FnOnce(&mut BatchSink<'_, S>) -> Result<(), ME>) -> Result<usize, ME> {
         bail_if!(self.is_finished(), ME::AlreadyFinished);
         let (pre, bnd) = (self.delim_prefix(), &self.boundary[..self.boundary_len as usize]);
+        let run = |b: &mut BatchSink<'_, S>| -> Result<(), ME> {
+            b.put(&[pre, bnd, b"\r\n"])?;
+            f(b)?;
+            b.push(b"\r\n")
+        };
         let n = write_atomic(out, |out| -> Result<(), ME> {
             if out.claim_is_zero_fill() {
-                let mut b = BatchSink::new(out, &mut []);
-                b.put(&[pre, bnd, b"\r\n"])?;
-                f(&mut b)?;
-                b.push(b"\r\n")
+                run(&mut BatchSink::new(out, &mut []))
             } else {
                 let mut scratch = [0u8; 256];
                 let mut b = BatchSink::new(out, &mut scratch);
-                b.put(&[pre, bnd, b"\r\n"])?;
-                f(&mut b)?;
-                b.push(b"\r\n")?;
+                run(&mut b)?;
                 b.flush()
             }
         })?;
@@ -1967,6 +1967,14 @@ impl MultipartEncoder {
         }
         Ok(())
     }
+    #[inline]
+    fn attr_char_prefix(fb: &[u8]) -> usize {
+        let mut pref = 0usize;
+        while pref < fb.len() && is_attr_char(fb[pref]) {
+            pref += 1;
+        }
+        pref
+    }
     #[doc(hidden)]
     #[inline]
     pub fn start_form_part_utf8_checked<'a, S: ByteSink + ?Sized>(
@@ -1977,11 +1985,7 @@ impl MultipartEncoder {
         let first_extra = extra.next();
         if first_extra.is_none() {
             if let Some(fb) = filename_utf8.map(str::as_bytes) {
-                let mut pref = 0usize;
-                while pref < fb.len() && is_attr_char(fb[pref]) {
-                    pref += 1;
-                }
-                if pref == fb.len() {
+                if Self::attr_char_prefix(fb) == fb.len() {
                     bail_if!(self.is_finished(), ME::AlreadyFinished);
                     bail_if!(!is_safe_quoted_param(name) || content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
                     let (ct_pre, ct_val) = match content_type {
@@ -2002,11 +2006,7 @@ impl MultipartEncoder {
             bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
             b.put(&[name, b"\""])?;
             if let Some(fb) = filename_utf8.map(str::as_bytes) {
-                let mut pref = 0usize;
-                while pref < fb.len() && is_attr_char(fb[pref]) {
-                    pref += 1;
-                }
-                Self::write_utf8_filename_params(fb, pref, b)?;
+                Self::write_utf8_filename_params(fb, Self::attr_char_prefix(fb), b)?;
             }
             Ok(())
         })
@@ -3161,43 +3161,59 @@ mod body_builder {
         }
     }
 
+    #[inline]
+    fn tail_buf_mut<E>(items: &mut VecDeque<QueueItem<E>>) -> &mut Vec<u8> {
+        if !matches!(items.back(), Some(QueueItem::Bytes(_))) {
+            items.push_back(QueueItem::Bytes(Vec::new()));
+        }
+        match items.back_mut() {
+            Some(QueueItem::Bytes(buf)) => buf,
+            _ => unreachable!(),
+        }
+    }
+
     impl<E> MultipartBodyBuilder<E> {
+        #[inline(always)]
+        const fn with_encoder(encoder: MultipartEncoder, kind: MultipartKind) -> Self {
+            Self { encoder, kind, items: VecDeque::new(), lower: 0, upper: Some(0) }
+        }
+
         /// Creates a new `multipart/form-data` body builder after validating `boundary` per RFC 2046.
         #[inline]
         pub fn new(boundary: &[u8]) -> Result<Self, ME> {
-            Ok(Self { encoder: MultipartEncoder::new(boundary)?, kind: MultipartKind::FormData, items: VecDeque::new(), lower: 0, upper: Some(0) })
+            Ok(Self::with_encoder(MultipartEncoder::new(boundary)?, MultipartKind::FormData))
         }
 
         /// Creates a new `multipart/form-data` body builder with a 60-character lowercase hex boundary derived from 30 caller-supplied CSPRNG bytes.
         #[inline]
         pub const fn from_random_bytes(bytes: [u8; 30]) -> Self {
-            Self { encoder: MultipartEncoder::from_random_bytes(bytes), kind: MultipartKind::FormData, items: VecDeque::new(), lower: 0, upper: Some(0) }
+            Self::with_encoder(MultipartEncoder::from_random_bytes(bytes), MultipartKind::FormData)
         }
 
         /// Creates a new `multipart/form-data` body builder with a random 60-character lowercase hex boundary.
         #[cfg(feature = "std")]
         #[inline]
         pub fn with_random_boundary() -> Self {
-            Self { encoder: MultipartEncoder::with_random_boundary(), kind: MultipartKind::FormData, items: VecDeque::new(), lower: 0, upper: Some(0) }
+            Self::with_encoder(MultipartEncoder::with_random_boundary(), MultipartKind::FormData)
         }
 
         /// Creates a new `multipart/byteranges` body builder after validating `boundary` per RFC 2046.
         #[inline]
         pub fn byteranges(boundary: &[u8]) -> Result<Self, ME> {
-            Ok(Self { encoder: MultipartEncoder::new(boundary)?, kind: MultipartKind::ByteRanges, items: VecDeque::new(), lower: 0, upper: Some(0) })
+            Ok(Self::with_encoder(MultipartEncoder::new(boundary)?, MultipartKind::ByteRanges))
         }
 
         /// Creates a new `multipart/byteranges` body builder with a 60-character lowercase hex boundary derived from 30 caller-supplied CSPRNG bytes.
         #[inline]
         pub const fn byteranges_from_random_bytes(bytes: [u8; 30]) -> Self {
-            Self { encoder: MultipartEncoder::from_random_bytes(bytes), kind: MultipartKind::ByteRanges, items: VecDeque::new(), lower: 0, upper: Some(0) }
+            Self::with_encoder(MultipartEncoder::from_random_bytes(bytes), MultipartKind::ByteRanges)
         }
 
         /// Creates a new `multipart/byteranges` body builder with a random 60-character lowercase hex boundary.
         #[cfg(feature = "std")]
         #[inline]
         pub fn byteranges_with_random_boundary() -> Self {
-            Self { encoder: MultipartEncoder::with_random_boundary(), kind: MultipartKind::ByteRanges, items: VecDeque::new(), lower: 0, upper: Some(0) }
+            Self::with_encoder(MultipartEncoder::with_random_boundary(), MultipartKind::ByteRanges)
         }
 
         /// Returns the validated boundary bytes.
@@ -3212,28 +3228,27 @@ mod body_builder {
             format_content_type(&self.encoder, self.kind)
         }
 
-        #[inline]
-        fn tail_buf_mut(&mut self) -> &mut Vec<u8> {
-            if !matches!(self.items.back(), Some(QueueItem::Bytes(_))) {
-                self.items.push_back(QueueItem::Bytes(Vec::new()));
+        #[inline(always)]
+        fn require_form_data(&self) -> Result<(), ME> {
+            if self.kind != MultipartKind::FormData {
+                return Err(ME::InvalidField);
             }
-            match self.items.back_mut() {
-                Some(QueueItem::Bytes(buf)) => buf,
-                _ => unreachable!(),
+            Ok(())
+        }
+
+        #[inline(always)]
+        fn check_byterange(&self, start: u64, end: u64, total: u64) -> Result<u64, ME> {
+            if self.kind != MultipartKind::ByteRanges || start > end || end >= total {
+                return Err(ME::InvalidRange);
             }
+            Ok(end - start + 1)
         }
 
         #[inline]
         fn push_in_memory(&mut self, data: Vec<u8>, write_hdr: impl FnOnce(&mut MultipartEncoder, &mut Vec<u8>) -> Result<usize, ME>) -> Result<(), ME> {
-            let hdr_len = {
-                if !matches!(self.items.back(), Some(QueueItem::Bytes(_))) {
-                    self.items.push_back(QueueItem::Bytes(Vec::new()));
-                }
-                let Some(QueueItem::Bytes(buf)) = self.items.back_mut() else { unreachable!() };
-                let n = write_hdr(&mut self.encoder, buf)?;
-                buf.extend_from_slice(&data);
-                n
-            };
+            let buf = tail_buf_mut(&mut self.items);
+            let hdr_len = write_hdr(&mut self.encoder, buf)?;
+            buf.extend_from_slice(&data);
             add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((hdr_len + data.len()) as u64));
             Ok(())
         }
@@ -3244,13 +3259,7 @@ mod body_builder {
             B: Body<Error = E> + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            let hdr_len = {
-                if !matches!(self.items.back(), Some(QueueItem::Bytes(_))) {
-                    self.items.push_back(QueueItem::Bytes(Vec::new()));
-                }
-                let Some(QueueItem::Bytes(buf)) = self.items.back_mut() else { unreachable!() };
-                write_hdr(&mut self.encoder, buf)?
-            };
+            let hdr_len = write_hdr(&mut self.encoder, tail_buf_mut(&mut self.items))?;
             add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(hdr_len as u64));
             add_hint(&mut self.lower, &mut self.upper, body.size_hint());
             self.items.push_back(QueueItem::Stream(Box::new(PartBodyAdapter(body))));
@@ -3259,27 +3268,21 @@ mod body_builder {
 
         /// Adds an in-memory `multipart/form-data` field part (`name` and `value`).
         pub fn field(mut self, name: &[u8], value: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            if self.kind != MultipartKind::FormData {
-                return Err(ME::InvalidField);
-            }
+            self.require_form_data()?;
             self.push_in_memory(value.into(), |enc, buf| enc.start_form_part(name, None, None, [], buf))?;
             Ok(self)
         }
 
         /// Adds an in-memory `multipart/form-data` file part with ASCII `filename` and optional `content_type`.
         pub fn file(mut self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            if self.kind != MultipartKind::FormData {
-                return Err(ME::InvalidField);
-            }
+            self.require_form_data()?;
             self.push_in_memory(data.into(), |enc, buf| enc.start_form_part(name, Some(filename), content_type, [], buf))?;
             Ok(self)
         }
 
         /// Adds an in-memory `multipart/form-data` file part with RFC 8187 UTF-8 `filename*` and optional `content_type`.
         pub fn file_utf8(mut self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            if self.kind != MultipartKind::FormData {
-                return Err(ME::InvalidField);
-            }
+            self.require_form_data()?;
             self.push_in_memory(data.into(), |enc, buf| enc.start_form_part_utf8(name, Some(filename_utf8), content_type, [], buf))?;
             Ok(self)
         }
@@ -3290,9 +3293,7 @@ mod body_builder {
             B: Body<Error = E> + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            if self.kind != MultipartKind::FormData {
-                return Err(ME::InvalidField);
-            }
+            self.require_form_data()?;
             self.push_stream(body, |enc, buf| enc.start_form_part(name, filename, content_type, [], buf))?;
             Ok(self)
         }
@@ -3303,20 +3304,16 @@ mod body_builder {
             B: Body<Error = E> + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            if self.kind != MultipartKind::FormData {
-                return Err(ME::InvalidField);
-            }
+            self.require_form_data()?;
             self.push_stream(body, |enc, buf| enc.start_form_part_utf8(name, filename_utf8, content_type, [], buf))?;
             Ok(self)
         }
 
         /// Adds an in-memory `multipart/byteranges` part with `Content-Type` and `Content-Range: bytes start-end/total`.
         pub fn byterange_bytes(mut self, content_type: &[u8], start: u64, end: u64, total: u64, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            if self.kind != MultipartKind::ByteRanges || start > end || end >= total {
-                return Err(ME::InvalidRange);
-            }
+            let expected = self.check_byterange(start, end, total)?;
             let data = data.into();
-            if (data.len() as u64) != (end - start + 1) {
+            if (data.len() as u64) != expected {
                 return Err(ME::InvalidRange);
             }
             self.push_in_memory(data, |enc, buf| enc.start_byterange_part(content_type, start, end, total, buf))?;
@@ -3329,10 +3326,7 @@ mod body_builder {
             B: Body<Error = E> + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            if self.kind != MultipartKind::ByteRanges || start > end || end >= total {
-                return Err(ME::InvalidRange);
-            }
-            let expected = end - start + 1;
+            let expected = self.check_byterange(start, end, total)?;
             let hint = body.size_hint();
             if hint.lower() > expected || hint.upper().is_some_and(|u| u < expected) {
                 return Err(ME::InvalidRange);
@@ -3343,13 +3337,7 @@ mod body_builder {
 
         /// Finalizes the builder into a pull-based streaming [`MultipartBody`] implementing [`Body`].
         pub fn build(mut self) -> Result<MultipartBody<E>, ME> {
-            let close_len = {
-                let mut enc = self.encoder;
-                let buf = self.tail_buf_mut();
-                let n = enc.finish(buf)?;
-                self.encoder = enc;
-                n
-            };
+            let close_len = self.encoder.finish(tail_buf_mut(&mut self.items))?;
             add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(close_len as u64));
             Ok(MultipartBody { encoder: self.encoder, kind: self.kind, items: self.items, remaining_lower: self.lower, remaining_upper: self.upper, done: false })
         }

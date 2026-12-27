@@ -1471,6 +1471,15 @@ mod inflate {
                 GzipState::Body
             }
         }
+        #[inline(always)]
+        fn account_hdr(&mut self, bytes: &[u8]) -> Result<(), CE> {
+            self.charge_header(bytes.len())?;
+            if (self.flg & 0x02) != 0 && !bytes.is_empty() {
+                self.hdr_crc = crc32_update(self.hdr_crc, bytes);
+            }
+            Ok(())
+        }
+
         #[cold]
         #[inline(never)]
         fn process_optional_header(&mut self, input: &[u8], in_pos: &mut usize) -> Result<bool, CE> {
@@ -1478,10 +1487,7 @@ mod inflate {
                 GzipState::ExtraLen => {
                     let before = *in_pos;
                     let ready = fill_fixed(&mut self.buf, &mut self.buf_len, 2, input, in_pos);
-                    self.charge_header(*in_pos - before)?;
-                    if (self.flg & 0x02) != 0 && *in_pos > before {
-                        self.hdr_crc = crc32_update(self.hdr_crc, &input[before..*in_pos]);
-                    }
+                    self.account_hdr(&input[before..*in_pos])?;
                     if !ready {
                         return Ok(false);
                     }
@@ -1489,10 +1495,7 @@ mod inflate {
                 }
                 GzipState::ExtraData => {
                     let take = usize::from(self.skip_rem).min(input.len() - *in_pos);
-                    self.charge_header(take)?;
-                    if (self.flg & 0x02) != 0 && take > 0 {
-                        self.hdr_crc = crc32_update(self.hdr_crc, &input[*in_pos..*in_pos + take]);
-                    }
+                    self.account_hdr(&input[*in_pos..*in_pos + take])?;
                     *in_pos += take;
                     self.skip_rem -= take as u16;
                     if self.skip_rem > 0 {
@@ -1506,19 +1509,13 @@ mod inflate {
                     let avail = input.len() - *in_pos;
                     let scan_len = avail.min(rem_budget);
                     if let Some(nul) = crate::find_byte_simd(&input[*in_pos..*in_pos + scan_len], 0) {
-                        self.charge_header(nul + 1)?;
-                        if (self.flg & 0x02) != 0 {
-                            self.hdr_crc = crc32_update(self.hdr_crc, &input[*in_pos..*in_pos + nul + 1]);
-                        }
+                        self.account_hdr(&input[*in_pos..*in_pos + nul + 1])?;
                         *in_pos += nul + 1;
                         self.state = self.next_hdr_state(cur);
                     } else if avail > rem_budget {
                         return Err(CE::InvalidData);
                     } else {
-                        self.charge_header(avail)?;
-                        if (self.flg & 0x02) != 0 && avail > 0 {
-                            self.hdr_crc = crc32_update(self.hdr_crc, &input[*in_pos..]);
-                        }
+                        self.account_hdr(&input[*in_pos..])?;
                         *in_pos = input.len();
                         return Ok(false);
                     }
@@ -2925,107 +2922,81 @@ mod deflate {
         }
     }
 
-    /// Pure-Rust, zero-dependency streaming RFC 1950 zlib encoder implementing [`StreamCodec`].
-    #[derive(Clone, Debug)]
-    pub struct ZlibEncoder {
-        core: WrapperEncCore,
-        trailer: ZlibTrailer,
+    macro_rules! impl_wrapper_encoder {
+        ($name:ident, $trailer_ty:ty, $init_trailer:expr, $hdr_expr:expr, $doc:literal, $new_doc:literal, $lvl_doc:literal) => {
+            #[doc = $doc]
+            #[derive(Clone, Debug)]
+            pub struct $name {
+                core: WrapperEncCore,
+                trailer: $trailer_ty,
+            }
+
+            impl Default for $name {
+                #[inline]
+                fn default() -> Self {
+                    Self::new()
+                }
+            }
+
+            impl $name {
+                #[doc = $new_doc]
+                #[inline]
+                pub fn new() -> Self {
+                    Self::with_level(CompressionLevel::Default)
+                }
+
+                #[doc = $lvl_doc]
+                #[inline]
+                pub fn with_level(level: CompressionLevel) -> Self {
+                    Self { core: WrapperEncCore::with_level(level), trailer: $init_trailer }
+                }
+
+                /// Returns the configured [`CompressionLevel`].
+                #[inline(always)]
+                pub const fn level(&self) -> CompressionLevel {
+                    self.core.deflate.level()
+                }
+            }
+
+            impl StreamCodec for $name {
+                fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+                    let level = self.core.deflate.level();
+                    let hdr = ($hdr_expr)(level);
+                    self.core.process(&hdr, input, output, is_eof, &mut self.trailer)
+                }
+
+                #[inline(always)]
+                fn is_finished(&self) -> bool {
+                    self.core.is_finished()
+                }
+
+                fn reset(&mut self) {
+                    self.core.reset();
+                    self.trailer = $init_trailer;
+                }
+            }
+        };
     }
 
-    impl Default for ZlibEncoder {
-        #[inline]
-        fn default() -> Self {
-            Self::new()
-        }
-    }
+    impl_wrapper_encoder!(
+        ZlibEncoder,
+        ZlibTrailer,
+        ZlibTrailer(1),
+        |lvl: CompressionLevel| [0x78u8, lvl.zlib_flg()],
+        "Pure-Rust, zero-dependency streaming RFC 1950 zlib encoder implementing [`StreamCodec`].",
+        "Creates a new streaming RFC 1950 zlib encoder using [`CompressionLevel::Default`].",
+        "Creates a new streaming RFC 1950 zlib encoder with the given [`CompressionLevel`]."
+    );
 
-    impl ZlibEncoder {
-        /// Creates a new streaming RFC 1950 zlib encoder using [`CompressionLevel::Default`].
-        #[inline]
-        pub fn new() -> Self {
-            Self::with_level(CompressionLevel::Default)
-        }
-
-        /// Creates a new streaming RFC 1950 zlib encoder with the given [`CompressionLevel`].
-        #[inline]
-        pub fn with_level(level: CompressionLevel) -> Self {
-            Self { core: WrapperEncCore::with_level(level), trailer: ZlibTrailer(1) }
-        }
-
-        /// Returns the configured [`CompressionLevel`].
-        #[inline(always)]
-        pub const fn level(&self) -> CompressionLevel {
-            self.core.deflate.level()
-        }
-    }
-
-    impl StreamCodec for ZlibEncoder {
-        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            let hdr = [0x78u8, self.core.deflate.level().zlib_flg()];
-            self.core.process(&hdr, input, output, is_eof, &mut self.trailer)
-        }
-
-        #[inline(always)]
-        fn is_finished(&self) -> bool {
-            self.core.is_finished()
-        }
-
-        fn reset(&mut self) {
-            self.core.reset();
-            self.trailer = ZlibTrailer(1);
-        }
-    }
-
-    /// Pure-Rust, zero-dependency streaming RFC 1952 gzip encoder implementing [`StreamCodec`].
-    #[derive(Clone, Debug)]
-    pub struct GzipEncoder {
-        core: WrapperEncCore,
-        trailer: GzipTrailer,
-    }
-
-    impl Default for GzipEncoder {
-        #[inline]
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    impl GzipEncoder {
-        /// Creates a new streaming RFC 1952 gzip encoder using [`CompressionLevel::Default`].
-        #[inline]
-        pub fn new() -> Self {
-            Self::with_level(CompressionLevel::Default)
-        }
-
-        /// Creates a new streaming RFC 1952 gzip encoder with the given [`CompressionLevel`].
-        #[inline]
-        pub fn with_level(level: CompressionLevel) -> Self {
-            Self { core: WrapperEncCore::with_level(level), trailer: GzipTrailer { crc: 0, isize_mod: 0 } }
-        }
-
-        /// Returns the configured [`CompressionLevel`].
-        #[inline(always)]
-        pub const fn level(&self) -> CompressionLevel {
-            self.core.deflate.level()
-        }
-    }
-
-    impl StreamCodec for GzipEncoder {
-        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            let hdr = [0x1Fu8, 0x8B, 8, 0, 0, 0, 0, 0, self.core.deflate.level().gzip_xfl(), 255];
-            self.core.process(&hdr, input, output, is_eof, &mut self.trailer)
-        }
-
-        #[inline(always)]
-        fn is_finished(&self) -> bool {
-            self.core.is_finished()
-        }
-
-        fn reset(&mut self) {
-            self.core.reset();
-            self.trailer = GzipTrailer { crc: 0, isize_mod: 0 };
-        }
-    }
+    impl_wrapper_encoder!(
+        GzipEncoder,
+        GzipTrailer,
+        GzipTrailer { crc: 0, isize_mod: 0 },
+        |lvl: CompressionLevel| [0x1Fu8, 0x8B, 8, 0, 0, 0, 0, 0, lvl.gzip_xfl(), 255],
+        "Pure-Rust, zero-dependency streaming RFC 1952 gzip encoder implementing [`StreamCodec`].",
+        "Creates a new streaming RFC 1952 gzip encoder using [`CompressionLevel::Default`].",
+        "Creates a new streaming RFC 1952 gzip encoder with the given [`CompressionLevel`]."
+    );
 }
 
 #[cfg(feature = "alloc")]
@@ -3195,6 +3166,25 @@ mod std_io {
             }
             Ok(())
         }
+        fn step_read(&mut self, out: &mut [u8]) -> io::Result<(usize, bool)> {
+            loop {
+                self.buf.maybe_reset();
+                if self.buf.is_empty() && !self.eof {
+                    let _ = self.refill()?;
+                }
+                let p = self.codec.process(self.buf.buffered(), out, self.eof).map_err(|e: CodecError| io::Error::new(ErrorKind::InvalidData, e))?;
+                self.buf.advance(p.consumed, true);
+                if p.produced > 0 || p.finished {
+                    return Ok((p.produced, p.finished));
+                }
+                if p.consumed == 0 {
+                    if self.eof {
+                        return Err(io::Error::new(ErrorKind::UnexpectedEof, CodecError::UnexpectedEof));
+                    }
+                    let _ = self.refill()?;
+                }
+            }
+        }
     }
 
     impl<R: Read, C: StreamCodec, const BUF: usize> Read for CodecReader<R, C, BUF> {
@@ -3206,27 +3196,11 @@ mod std_io {
                 self.check_trailing_eof()?;
                 return Ok(0);
             }
-            loop {
-                self.buf.maybe_reset();
-                if self.buf.is_empty() && !self.eof {
-                    let _ = self.refill()?;
-                }
-                let p = self.codec.process(self.buf.buffered(), out, self.eof).map_err(|e: CodecError| io::Error::new(ErrorKind::InvalidData, e))?;
-                self.buf.advance(p.consumed, true);
-                if p.produced > 0 {
-                    return Ok(p.produced);
-                }
-                if p.finished {
-                    self.check_trailing_eof()?;
-                    return Ok(0);
-                }
-                if p.consumed == 0 {
-                    if self.eof {
-                        return Err(io::Error::new(ErrorKind::UnexpectedEof, CodecError::UnexpectedEof));
-                    }
-                    let _ = self.refill()?;
-                }
+            let (produced, finished) = self.step_read(out)?;
+            if produced == 0 && finished {
+                self.check_trailing_eof()?;
             }
+            Ok(produced)
         }
 
         fn read_to_end(&mut self, out: &mut alloc::vec::Vec<u8>) -> io::Result<usize> {
@@ -3239,43 +3213,24 @@ mod std_io {
             let mut chunk = BUF.max(4096);
             let max_chunk = BUF.max(64 * 1024);
             loop {
-                self.buf.maybe_reset();
-                if self.buf.is_empty()
-                    && !self.eof
-                    && let Err(e) = self.refill()
-                {
-                    out.truncate(written);
-                    return Err(e);
-                }
                 if out.len() - written < chunk {
                     out.resize(written + chunk, 0);
                 }
-                match self.codec.process(self.buf.buffered(), &mut out[written..], self.eof) {
-                    Ok(p) => {
-                        written += p.produced;
-                        self.buf.advance(p.consumed, true);
-                        if p.produced >= chunk && chunk < max_chunk {
+                match self.step_read(&mut out[written..]) {
+                    Ok((produced, finished)) => {
+                        written += produced;
+                        if produced >= chunk && chunk < max_chunk {
                             chunk = (chunk * 2).min(max_chunk);
                         }
-                        if p.finished {
+                        if finished {
                             out.truncate(written);
                             self.check_trailing_eof()?;
                             return Ok(written - start);
                         }
-                        if p.produced == 0 && p.consumed == 0 {
-                            if self.eof {
-                                out.truncate(written);
-                                return Err(io::Error::new(ErrorKind::UnexpectedEof, CodecError::UnexpectedEof));
-                            }
-                            if let Err(e) = self.refill() {
-                                out.truncate(written);
-                                return Err(e);
-                            }
-                        }
                     }
                     Err(e) => {
                         out.truncate(written);
-                        return Err(io::Error::new(ErrorKind::InvalidData, e));
+                        return Err(e);
                     }
                 }
             }
