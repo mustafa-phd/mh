@@ -2646,3 +2646,57 @@ fn stream_queues_o1_multiplexed_next_writable_stream() {
     }
     assert_eq!((s.next_writable_stream(), s.active_stream_count()), (None, 0));
 }
+#[test]
+fn h2c_bounded_detection_connection_exclusions_and_single_pass_spill_promotion() {
+    // Bounded method-token scan in detect_cleartext_protocol (32B cap).
+    let exact_32 = [b'A'; 32];
+    let over_33 = [b'A'; 33];
+    let huge_64k = vec![b'X'; 65_536];
+    let mut exact_32_sp = exact_32.to_vec();
+    exact_32_sp.extend_from_slice(b" / HTTP/1.1\r\n");
+    let mut over_33_sp = over_33.to_vec();
+    over_33_sp.extend_from_slice(b" / HTTP/1.1\r\n");
+    assert_eq!(detect_cleartext_protocol(b"GET"), CleartextProtocol::Http1);
+    assert_eq!(detect_cleartext_protocol(&exact_32), CleartextProtocol::Http1);
+    assert_eq!(detect_cleartext_protocol(&exact_32_sp), CleartextProtocol::Http1);
+    assert_eq!(detect_cleartext_protocol(&over_33), CleartextProtocol::Invalid);
+    assert_eq!(detect_cleartext_protocol(&over_33_sp), CleartextProtocol::Invalid);
+    assert_eq!(detect_cleartext_protocol(&huge_64k), CleartextProtocol::Invalid);
+
+    // Connection listing Content-Length or Host is rejected cleanly by framing validation and never desyncs metadata.
+    let cl_conn_bad = b"POST /sync HTTP/1.1\r\nHost: sync.example\r\nConnection: Upgrade, HTTP2-Settings, Content-Length, Host\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), cl_conn_bad).unwrap_err(), H2Error::HeaderSecurity(SecureError::ConnectionListsFramingHeader));
+
+    // Valid Connection with custom hop-by-hop X-Drop keeps Content-Length: 0 synchronized with HeaderBlockScratch.
+    let cl_conn_req = b"POST /sync HTTP/1.1\r\nHost: sync.example\r\nConnection: Upgrade, HTTP2-Settings, X-Drop\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nContent-Length: 0\r\nX-Drop: bye\r\nX-Keep: ok\r\n\r\n";
+    let (c_cl, h_cl, n_cl) = H2Connection::from_h2c_upgrade(H2Config::new(), cl_conn_req).unwrap();
+    assert_eq!((n_cl, h_cl.content_length), (cl_conn_req.len(), Some(0)));
+    assert!(c_cl.header_scratch().iter().any(|(k, v)| k == b"content-length" && v == b"0"));
+    assert!(c_cl.header_scratch().iter().all(|(k, _)| k != b"x-drop"));
+    assert!(c_cl.header_scratch().iter().any(|(k, v)| k == b"x-keep" && v == b"ok"));
+
+    // Warm inline slab promotion on overflow (> 512B and > 24 headers) with extra_hops compaction and Priority.
+    let mut warm = H2Connection::new(H2Config::new().with_require_preface(false));
+    warm.feed_frame(&hdr_f(1, true, true, &std_req(b"GET", b"/warm-slab"))).unwrap();
+    let mut spill_raw = String::from(
+        "POST /promote HTTP/1.1\r\nHost: promote.example\r\nConnection: Upgrade, HTTP2-Settings, X-Strip\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nContent-Length: 0\r\nX-Strip: gone\r\nPriority: u=1, i\r\n",
+    );
+    for i in 0..26 {
+        spill_raw.push_str(&format!("X-Hdr-{i:02}: val-{i:02}-0123456789abcdef\r\n"));
+    }
+    spill_raw.push_str("\r\n");
+    let (h_warm, n_warm) = warm.from_h2c_upgrade_into(H2Config::new(), spill_raw.as_bytes()).unwrap();
+    assert_eq!((n_warm, h_warm.content_length, h_warm.header_count, warm.stream_priority(1)), (spill_raw.len(), Some(0), 32, StreamPriority::new(1, true)));
+    assert_eq!(
+        (h_warm.method(warm.header_scratch()), h_warm.authority(warm.header_scratch()), h_warm.path(warm.header_scratch())),
+        (b"POST".as_slice(), Some(b"promote.example".as_slice()), Some(b"/promote".as_slice()))
+    );
+    assert!(warm.header_scratch().iter().any(|(k, v)| k == b"content-length" && v == b"0"));
+    assert!(warm.header_scratch().iter().all(|(k, _)| k != b"x-strip"));
+    assert!(warm.header_scratch().iter().any(|(k, v)| k == b"x-hdr-25" && v == b"val-25-0123456789abcdef"));
+
+    // Pooled reuse after spill returns cleanly to compact inline-sized upgrade.
+    let (h_reused, n_reused) = warm.from_h2c_upgrade_into(H2Config::new(), cl_conn_req).unwrap();
+    assert_eq!((n_reused, h_reused.content_length), (cl_conn_req.len(), Some(0)));
+    assert!(warm.header_scratch().iter().any(|(k, v)| k == b"content-length" && v == b"0"));
+}

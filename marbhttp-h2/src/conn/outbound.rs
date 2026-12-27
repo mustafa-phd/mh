@@ -74,7 +74,13 @@ impl H2Connection {
 
     #[inline]
     fn open_reserved_local_slot(&mut self, slot: u32) {
-        self.streams.get_slot_mut(slot).state = StreamState::HalfClosedRemote;
+        let (remote_iws, local_iws) = (self.remote_initial_window_size, self.active_initial_window_size);
+        let e = self.streams.get_slot_mut(slot);
+        let delta = (remote_iws as i64) - (e.recv_window as i64);
+        e.send_window = ((e.send_window as i64) + delta).clamp(i32::MIN as i64, MAX_WINDOW_SIZE as i64) as i32;
+        e.recv_window = local_iws as i32;
+        e.state = StreamState::HalfClosedRemote;
+        self.dec_reserved_local_stream();
         self.local_open_streams += 1;
         self.queues.on_reserved_local_opened_slot(&mut self.streams, slot);
     }
@@ -291,7 +297,7 @@ impl H2Connection {
                 ensure!(self.is_peer_initiated(assoc_sid), H2Error::ProtocolError);
                 let assoc = self.streams.get(assoc_sid).ok_or(if self.is_known_closed(assoc_sid) { H2Error::StreamClosed } else { H2Error::ProtocolError })?;
                 ensure!(matches!(assoc.state, StreamState::Open | StreamState::HalfClosedRemote) && !assoc.is_pushed(), H2Error::ProtocolError);
-                ensure!(self.active_stream_count() < self.config.max_local_concurrent_streams as usize, H2Error::MaxConcurrentStreamsExceeded);
+                ensure!(self.reserved_local_streams() < self.config.max_local_concurrent_streams, H2Error::MaxConcurrentStreamsExceeded);
                 Ok(None)
             }
             OutboundPrecond::InfoResponse { stream_id } => {
@@ -453,9 +459,12 @@ impl H2Connection {
             pid,
             StreamInit { state: StreamState::ReservedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: false, method: meta.method, priority: StreamPriority::default() },
         )?;
+        let base_remote_iws = self.remote_initial_window_size as i32;
         if let Some(e) = self.streams.get_mut(pid) {
             e.set_pushed(true);
+            e.recv_window = base_remote_iws;
         }
+        self.cold_mut().reserved_local_streams = self.cold_mut().reserved_local_streams.saturating_add(1);
         Ok(pid)
     }
 

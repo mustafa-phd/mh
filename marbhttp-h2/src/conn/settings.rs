@@ -226,12 +226,17 @@ impl H2Connection {
 
     fn apply_recv_window_delta(&mut self, d: i64) {
         let _ = self.streams.try_for_each_mut(|e| {
-            e.recv_window = ((e.recv_window as i64) + d).min(MAX_WINDOW_SIZE as i64) as i32;
+            if e.state.has_active_recv_window() {
+                e.recv_window = ((e.recv_window as i64) + d).min(MAX_WINDOW_SIZE as i64) as i32;
+            }
             Ok(())
         });
         if let Some(c) = self.cold.as_deref_mut() {
-            c.stream_recv_windows.for_each_mut(|_, w| {
-                w.active = ((w.active as i64) + d).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
+            let streams = &self.streams;
+            c.stream_recv_windows.for_each_mut(|sid, w| {
+                if streams.get(sid as u32).is_some_and(|e| e.state.has_active_recv_window()) {
+                    w.active = ((w.active as i64) + d).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
+                }
             });
         }
     }

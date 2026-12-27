@@ -389,6 +389,49 @@ impl FieldBlock {
         let slab = self.inline.get_or_insert_with(Self::new_inline_slab);
         Some(FieldBlockInlineParts { buf: &mut slab.buf, buf_len: &mut self.inline_buf_len, headers: &mut slab.headers, hdr_len: &mut self.inline_hdr_len, prov_packed: &mut self.inline_prov_packed })
     }
+    #[doc = "Returns mutable references to existing inline storage without allocating a new slab when neither buffer nor header list has spilled to heap."]
+    #[inline(always)]
+    pub fn try_inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
+        if (self.heap_buf.len() | self.heap_headers.len()) != 0 {
+            return None;
+        }
+        let slab = self.inline.as_deref_mut()?;
+        Some(FieldBlockInlineParts { buf: &mut slab.buf, buf_len: &mut self.inline_buf_len, headers: &mut slab.headers, hdr_len: &mut self.inline_hdr_len, prov_packed: &mut self.inline_prov_packed })
+    }
+    #[doc = "Prepares compact heap storage with `reserved_slots` leading placeholder header slots, avoiding eager inline-slab allocation."]
+    #[inline]
+    pub fn prepare_heap_with_reserved(&mut self, reserve_buf: usize, reserve_hdrs: usize, reserved_slots: usize) {
+        (self.inline_buf_len, self.inline_hdr_len) = (0, 0);
+        self.heap_buf.clear();
+        self.heap_headers.clear();
+        if self.heap_buf.capacity() < reserve_buf {
+            self.heap_buf.reserve(reserve_buf);
+        }
+        let hdr_cap = reserve_hdrs.max(reserved_slots);
+        if self.heap_headers.capacity() < hdr_cap {
+            self.heap_headers.reserve(hdr_cap);
+        }
+        self.heap_headers.resize(reserved_slots, Header { name: Span { off: 0, len: 0 }, value: Span { off: 0, len: 0 } });
+    }
+    #[doc = "Promotes `buf_len` bytes and `hdr_len` header spans (preserving leading reserved slots) from the inline slab to heap storage in a single pass."]
+    #[cold]
+    #[inline(never)]
+    pub fn promote_inline_to_heap(&mut self, buf_len: usize, hdr_len: usize, extra_buf: usize, extra_hdrs: usize) {
+        self.heap_buf.clear();
+        self.heap_headers.clear();
+        self.heap_buf.reserve(buf_len.saturating_add(extra_buf));
+        self.heap_headers.reserve(hdr_len.saturating_add(extra_hdrs));
+        if let Some(s) = self.inline.as_deref() {
+            self.heap_buf.extend_from_slice(&s.buf[..buf_len]);
+            self.heap_headers.extend_from_slice(&s.headers[..hdr_len]);
+        }
+        (self.inline_buf_len, self.inline_hdr_len) = (0, 0);
+    }
+    #[doc = "Returns mutable references to the heap byte buffer and header span vector."]
+    #[inline(always)]
+    pub fn heap_parts_mut(&mut self) -> (&mut Vec<u8>, &mut Vec<Header>) {
+        (&mut self.heap_buf, &mut self.heap_headers)
+    }
     #[doc = "Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer for an indexed header (never `never_indexed`)."]
     #[inline(always)]
     pub fn push_packed_pair_indexed(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {

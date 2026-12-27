@@ -445,3 +445,78 @@ fn server_push_interleaved_with_ping_does_not_bypass_control_frame_flood_guard()
     }
     assert!(hit_limit);
 }
+
+#[test]
+fn server_push_uses_reserved_local_cap_under_high_client_concurrency() {
+    let (mut cli, mut srv) = handshake_push_enabled_with(H2Config::new().with_max_concurrent_streams(2), H2Config::new().with_max_concurrent_streams(16).with_max_local_concurrent_streams(3));
+    // Open 6 client-initiated streams (> server's max_local_concurrent_streams = 3).
+    let mut client_sids = Vec::new();
+    for i in 0..6u32 {
+        client_sids.push(open_get_request(&mut cli, &mut srv, b"conc.example", format!("/req-{i}").as_bytes()));
+    }
+    assert_eq!(srv.active_stream_count(), 6);
+
+    // Server can still send up to max_local_concurrent_streams (3) PUSH_PROMISEs despite 6 open client streams.
+    let mut out = Vec::new();
+    let p2 = srv.send_push_promise(client_sids[0], &get_hdrs(b"conc.example", b"/p2"), &mut out).unwrap();
+    let p4 = srv.send_push_promise(client_sids[0], &get_hdrs(b"conc.example", b"/p4"), &mut out).unwrap();
+    let p6 = srv.send_push_promise(client_sids[0], &get_hdrs(b"conc.example", b"/p6"), &mut out).unwrap();
+    assert_eq!((p2, p4, p6), (2, 4, 6));
+
+    // 4th reserved local stream exceeds reserved_local_streams bound (3).
+    assert_eq!(srv.send_push_promise(client_sids[0], &get_hdrs(b"conc.example", b"/p8"), &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+
+    // Opening p2 and p4 hits peer's max_concurrent_streams (2) on local_open_streams, while reclaiming reserved_local_streams.
+    out.clear();
+    srv.send_response(p2, STATUS_200, false, &mut out).unwrap();
+    srv.send_response(p4, STATUS_200, false, &mut out).unwrap();
+    assert_eq!(srv.send_response(p6, STATUS_200, false, &mut out), Err(H2Error::MaxConcurrentStreamsExceeded));
+
+    // Because p2 and p4 moved out of ReservedLocal, server can reserve new streams again.
+    let p8 = srv.send_push_promise(client_sids[0], &get_hdrs(b"conc.example", b"/p8"), &mut out).unwrap();
+    assert_eq!(p8, 8);
+    // Resetting a reserved stream also reclaims reserved_local_streams capacity.
+    srv.send_rst_stream(p6, ErrorCode::Cancel, &mut out).unwrap();
+    let p10 = srv.send_push_promise(client_sids[0], &get_hdrs(b"conc.example", b"/p10"), &mut out).unwrap();
+    assert_eq!(p10, 10);
+}
+
+#[test]
+fn server_push_reserved_stream_windows_sync_on_activation() {
+    let (mut cli, mut srv) = handshake_push_enabled();
+    let sid = open_get_request(&mut cli, &mut srv, b"sync.example", b"/");
+    let mut wire = Vec::new();
+    let p2 = srv.send_push_promise(sid, &get_hdrs(b"sync.example", b"/a.js"), &mut wire).unwrap();
+    let p4 = srv.send_push_promise(sid, &get_hdrs(b"sync.example", b"/b.js"), &mut wire).unwrap();
+    let mut pos = 0;
+    while pos < wire.len() {
+        let (_, n) = cli.feed_frame(&wire[pos..]).unwrap();
+        pos += n;
+    }
+    assert_eq!((srv.stream_state(p2), cli.stream_state(p2)), (StreamState::ReservedLocal, StreamState::ReservedRemote));
+
+    // Client sends WINDOW_UPDATE(+500) on p4 while p4 is ReservedLocal on server.
+    wire.clear();
+    cli.send_window_update(p4, 500, &mut wire).unwrap();
+    srv.feed_frame(&wire).unwrap();
+
+    // Client changes SETTINGS_INITIAL_WINDOW_SIZE to 100_000 (delta = +34_465) and server ACKs it.
+    wire.clear();
+    cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 100_000 }], &mut wire).unwrap();
+    let mut srv_ack = Vec::new();
+    srv.feed_frame_into(&wire, &mut srv_ack).unwrap();
+    cli.feed_frame(&srv_ack).unwrap();
+
+    // Open p2 and p4 from server -> client: windows must reflect new IWS (100_000), preserving +500 on p4.
+    wire.clear();
+    srv.send_response(p2, STATUS_200, false, &mut wire).unwrap();
+    srv.send_response(p4, STATUS_200, false, &mut wire).unwrap();
+    assert_eq!((srv.stream_send_window(p2), srv.stream_send_window(p4)), (Some(100_000), Some(100_500)));
+
+    pos = 0;
+    while pos < wire.len() {
+        let (_, n) = cli.feed_frame(&wire[pos..]).unwrap();
+        pos += n;
+    }
+    assert_eq!((cli.stream_recv_window(p2), cli.stream_recv_window(p4)), (Some(100_000), Some(100_500)));
+}

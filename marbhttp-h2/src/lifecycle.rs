@@ -13,6 +13,7 @@ pub(crate) enum PendingReply {
     SettingsAck,
     PingAck([u8; 8]),
     RstStream(u32, ErrorCode),
+    RstStreamAndConnWindowUpdate(u32, ErrorCode),
     GoAway(u32, ErrorCode, &'static [u8]),
     ConnWindowUpdate,
 }
@@ -590,6 +591,33 @@ impl H2Connection {
             } else {
                 e.pending_release = rep_s;
             }
+        }
+        Ok(written)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn emit_rst_and_conn_window_update(&mut self, stream_id: u32, error_code: ErrorCode, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        let active_conn = self.active_conn_recv_window();
+        let (absorb, rep_conn, emit_conn) = plan_window_release(self.pending_conn_release(), active_conn, self.config.initial_connection_window_size, 0);
+        ensure!(!emit_conn || (rep_conn <= MAX_WINDOW_SIZE && (self.conn_recv_window as i64) + (rep_conn as i64) <= MAX_WINDOW_SIZE as i64), H2Error::WindowOverflow);
+        let written = write_atomic(out, |out| -> Result<(), H2Error> {
+            encode_frame(&Frame::RstStream { stream_id, error_code }, out)?;
+            if emit_conn {
+                encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: rep_conn }, out)?;
+            }
+            Ok(())
+        })?;
+        self.record_local_reset(stream_id);
+        if absorb > 0 {
+            self.cold_mut().active_conn_recv_window = active_conn - absorb;
+        }
+        if emit_conn {
+            self.conn_recv_window += rep_conn as i32;
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.pending_conn_release = 0;
+            }
+        } else if rep_conn > 0 || self.cold.is_some() {
+            self.cold_mut().pending_conn_release = rep_conn;
         }
         Ok(written)
     }
