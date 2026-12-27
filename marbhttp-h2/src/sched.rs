@@ -550,12 +550,16 @@ struct StreamOverflow {
 impl StreamOverflow {
     #[inline]
     fn new(hash_seed: u64) -> Self {
-        let dir_seed = if hash_seed != 0 { (hash_seed ^ (hash_seed >> 32)) as u32 | 1 } else { next_seed32() | 1 };
+        let dir_seed = if hash_seed != 0 { (hash_seed ^ (hash_seed >> 32)) as u32 | 1 } else { 0 };
         Self { entries: Vec::new(), dir: Vec::new(), index: None, active: IntrusiveList::EMPTY, active_links: Vec::new(), free_head: SLOT_NONE, dir_seed, dir_mask: 0 }
     }
     #[inline(always)]
     fn dir_index(&self, sid: u32) -> usize {
-        ((((sid >> 1) ^ (sid >> 16)).wrapping_mul(self.dir_seed)) & self.dir_mask) as usize
+        if self.dir_seed == 0 {
+            ((sid >> 1) & self.dir_mask) as usize
+        } else {
+            ((((sid >> 1) ^ (sid >> 16)).wrapping_mul(self.dir_seed)) & self.dir_mask) as usize
+        }
     }
     #[inline]
     fn reset_retaining_capacity(&mut self) {
@@ -927,6 +931,15 @@ impl StreamTable {
             ov.remove_collision_cold(old_sid);
         }
     }
+    #[inline(always)]
+    pub(crate) fn reset_for_upgrade(&mut self, retain_cap: u32) {
+        self.inline.sid = 0;
+        self.count = 0;
+        self.retain_cap = retain_cap.clamp(16, 4096);
+        if self.overflow.is_some() {
+            self.on_empty_overflow();
+        }
+    }
     #[inline]
     pub(crate) fn has_overflow(&self) -> bool {
         self.overflow.is_some()
@@ -965,6 +978,13 @@ impl StreamQueues {
     #[inline(always)]
     pub(crate) const fn new() -> Self {
         Self { inner: None, lazy_u3: true }
+    }
+    #[inline(always)]
+    pub(crate) fn reset(&mut self) {
+        if self.inner.is_some() {
+            self.inner = None;
+        }
+        self.lazy_u3 = true;
     }
     #[inline(always)]
     pub(crate) const fn is_lazy_u3(&self) -> bool {
@@ -1089,12 +1109,6 @@ impl StreamQueues {
         table.remove_slot(slot);
     }
     #[inline(always)]
-    pub(crate) fn remove_stream(&mut self, table: &mut StreamTable, sid: u32) -> bool {
-        let Some(slot) = table.slot_of(sid) else { return false };
-        self.remove_slot(table, slot);
-        true
-    }
-    #[inline(always)]
     pub(crate) fn on_half_closed_local_slot(&mut self, table: &mut StreamTable, slot: u32) {
         if self.lazy_u3 {
             let _ = self.materialize_inner(table);
@@ -1149,6 +1163,17 @@ impl StreamQueues {
         self.link_slot::<QUEUE_WRITABLE>(table, slot, u);
         if ready {
             self.link_slot::<QUEUE_READY>(table, slot, u);
+        }
+    }
+    #[inline]
+    pub(crate) fn on_reserved_local_opened_slot(&mut self, table: &mut StreamTable, slot: u32) {
+        let e = table.get_slot(slot);
+        let (writable, u, ready) = (e.is_writable(), e.priority.urgency.min(7) as usize, e.is_data_ready());
+        if writable {
+            if self.lazy_u3 && u == 3 {
+                return;
+            }
+            self.on_window_opened_slot(table, slot, u, ready);
         }
     }
     #[inline(always)]

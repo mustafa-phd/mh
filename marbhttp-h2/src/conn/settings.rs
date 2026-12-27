@@ -1,8 +1,8 @@
 //! RFC 9113 §6.5 `SETTINGS` negotiation, transactional ACK application, and peer header-table-size tracking.
 
 use super::{
-    H2Connection, H2Role, DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS, F_CONN_WIN_ANNOUNCED, F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL, F_LOC_PUSH_DISABLED, F_LOC_SETTINGS_SENT, F_REM_EXT_CONNECT, F_REM_NO_PRIO_SET,
-    F_REM_NO_PRIO_VAL, F_REM_PUSH_DISABLED, MAX_PENDING_LOCAL_SETTINGS, MAX_SETTINGS_PARAMS,
+    H2Connection, H2Role, DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS, F_CONN_WIN_ANNOUNCED, F_HAS_REM_MAX_CONCURRENT, F_HAS_REM_MAX_HDR_LIST, F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL, F_LOC_PUSH_DISABLED, F_LOC_SETTINGS_SENT,
+    F_REM_EXT_CONNECT, F_REM_NO_PRIO_SET, F_REM_NO_PRIO_VAL, F_REM_PUSH_DISABLED, MAX_PENDING_LOCAL_SETTINGS, MAX_SETTINGS_PARAMS,
 };
 use crate::{
     error::H2Error,
@@ -110,7 +110,9 @@ impl H2Connection {
             match s.id {
                 SettingId::EnablePush => {
                     ensure!(role != H2Role::Server || s.value == 0, H2Error::ProtocolError);
-                    pending.enable_push = Some(s.value != 0);
+                    if role == H2Role::Client {
+                        pending.enable_push = Some(s.value != 0);
+                    }
                 }
                 SettingId::EnableConnectProtocol => update_connect_protocol(&mut enable_connect, s.value)?,
                 SettingId::NoRfc7540Priorities => update_immutable_bool_setting(&mut no_prio, s.value)?,
@@ -244,7 +246,11 @@ impl H2Connection {
 
     #[inline(always)]
     pub(super) fn commit_remote_settings(&mut self, st: RemoteSettingsState) {
-        (self.remote_max_concurrent_streams, self.remote_initial_window_size, self.remote_max_frame_size, self.remote_max_header_list_size) = (st.mcs, st.iws, st.mfs, st.mhls);
+        (self.remote_initial_window_size, self.remote_max_frame_size) = (st.iws, st.mfs);
+        self.set_flag(F_HAS_REM_MAX_CONCURRENT, st.mcs.is_some());
+        self.remote_max_concurrent_streams = st.mcs.unwrap_or(0);
+        self.set_flag(F_HAS_REM_MAX_HDR_LIST, st.mhls.is_some());
+        self.remote_max_header_list_size = st.mhls.unwrap_or(0);
         self.set_opt_bool_flag(F_REM_NO_PRIO_SET, F_REM_NO_PRIO_VAL, st.nrp);
         self.set_flag(F_REM_EXT_CONNECT, st.ecp);
         if let Some(ep) = st.enable_push {
@@ -290,7 +296,9 @@ impl H2Connection {
                 t.settings_deadline_us = t.last_now_us.filter(|_| !c.pending_local_settings.is_empty() && self.config.settings_ack_timeout_us > 0).map(|now| now.saturating_add(self.config.settings_ack_timeout_us));
             }
         }
-        if let Some(ep) = acked.enable_push {
+        if self.config.role == H2Role::Client
+            && let Some(ep) = acked.enable_push
+        {
             self.set_flag(F_LOC_PUSH_DISABLED, !ep);
             self.config.enable_push = ep;
         }
@@ -336,10 +344,10 @@ impl H2Connection {
         let (orig_iws, mut seen_iws, mut min_delta, mut max_delta, mut final_delta) = (self.remote_initial_window_size as i64, false, 0i64, 0i64, 0i64);
         let (eff_enc_hts, is_client) = (self.effective_encoder_header_table_size(), self.config.role == H2Role::Client);
         let mut st = RemoteSettingsState {
-            mcs: self.remote_max_concurrent_streams,
+            mcs: self.remote_max_concurrent_streams(),
             iws: self.remote_initial_window_size,
             mfs: self.remote_max_frame_size,
-            mhls: self.remote_max_header_list_size,
+            mhls: self.has_flag(F_HAS_REM_MAX_HDR_LIST).then_some(self.remote_max_header_list_size),
             ecp: self.has_flag(F_REM_EXT_CONNECT),
             nrp: self.opt_bool_flag(F_REM_NO_PRIO_SET, F_REM_NO_PRIO_VAL),
             enable_push: None,

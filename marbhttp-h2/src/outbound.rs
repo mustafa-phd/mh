@@ -118,17 +118,22 @@ impl<'a> H2OutboundValidator<'a> {
 }
 
 #[inline]
+fn write_continuation_chunks(stream_id: u32, mut rem: &[u8], max_f: usize, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+    while !rem.is_empty() {
+        let (chunk, next) = rem.split_at(rem.len().min(max_f));
+        encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?;
+        rem = next;
+    }
+    Ok(())
+}
+
+#[inline]
 pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
     let max_f = max_frame_size as usize;
     write_atomic(out, |out| {
-        let (first, mut rem) = block.split_at(block.len().min(max_f));
+        let (first, rem) = block.split_at(block.len().min(max_f));
         encode_frame(&Frame::Headers { stream_id, end_stream, end_headers: rem.is_empty(), priority: None, header_block: first, pad_len: 0 }, out)?;
-        while !rem.is_empty() {
-            let (chunk, next) = rem.split_at(rem.len().min(max_f));
-            encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?;
-            rem = next;
-        }
-        Ok(())
+        write_continuation_chunks(stream_id, rem, max_f, out)
     })
 }
 
@@ -137,13 +142,8 @@ pub(crate) fn write_push_promise_frames(stream_id: u32, promised_stream_id: u32,
     let max_f = max_frame_size as usize;
     let first_max = max_f.saturating_sub(4);
     write_atomic(out, |out| {
-        let (first, mut rem) = block.split_at(block.len().min(first_max));
+        let (first, rem) = block.split_at(block.len().min(first_max));
         encode_frame(&Frame::PushPromise { stream_id, end_headers: rem.is_empty(), promised_stream_id, header_block: first, pad_len: 0 }, out)?;
-        while !rem.is_empty() {
-            let (chunk, next) = rem.split_at(rem.len().min(max_f));
-            encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?;
-            rem = next;
-        }
-        Ok(())
+        write_continuation_chunks(stream_id, rem, max_f, out)
     })
 }
