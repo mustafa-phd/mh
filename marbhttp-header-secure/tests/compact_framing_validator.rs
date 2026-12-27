@@ -9,6 +9,13 @@ use marbhttp_header_secure::{
     _swar, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, Header, HeaderIndex, KnownHeader, SecureConfig, SecureError, SliceSink,
     Span, TE_TOKEN_CHARS, TOKEN_MAP,
 };
+fn find_sp(raw: &[u8], needle: &[u8]) -> Span {
+    let off = raw.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
+    Span { off, len: needle.len() as u32 }
+}
+fn hdr_pair(raw: &[u8], n: &[u8], v: &[u8]) -> Header {
+    Header { name: find_sp(raw, n), value: find_sp(raw, v) }
+}
 #[test]
 fn static_luts_and_swar_scanners() {
     assert_eq!(core::mem::size_of::<HeaderIndex>(), 80);
@@ -27,24 +34,11 @@ fn static_luts_and_swar_scanners() {
 #[test]
 fn header_index_80b_multi_slot_tracking() {
     let raw = b"Host: a.com\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nX-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\n";
-    let sp = |needle: &[u8]| {
-        let off = raw.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
-        Span { off, len: needle.len() as u32 }
-    };
-    let hs = [
-        Header { name: sp(b"Host"), value: sp(b"a.com") },
-        Header { name: sp(b"Set-Cookie"), value: sp(b"a=1") },
-        Header { name: sp(b"Set-Cookie"), value: sp(b"b=2") },
-        Header { name: sp(b"X-Forwarded-For"), value: sp(b"1.1.1.1") },
-        Header { name: sp(b"X-Forwarded-For"), value: sp(b"2.2.2.2") },
-    ];
+    let hs = [hdr_pair(raw, b"Host", b"a.com"), hdr_pair(raw, b"Set-Cookie", b"a=1"), hdr_pair(raw, b"Set-Cookie", b"b=2"), hdr_pair(raw, b"X-Forwarded-For", b"1.1.1.1"), hdr_pair(raw, b"X-Forwarded-For", b"2.2.2.2")];
     let idx = HeaderIndex::from_headers(raw, &hs);
-    assert_eq!(idx.get(KnownHeader::Host, raw, &hs), Some(b"a.com".as_slice()));
-    assert!(!idx.has_multiple(KnownHeader::Host));
-    assert_eq!(idx.get(KnownHeader::SetCookie, raw, &hs), Some(b"a=1".as_slice()));
-    assert!(idx.has_multiple(KnownHeader::SetCookie));
-    assert_eq!(idx.get(KnownHeader::XForwardedFor, raw, &hs), Some(b"1.1.1.1".as_slice()));
-    assert!(idx.has_multiple(KnownHeader::XForwardedFor));
+    for (kh, val, multi) in [(KnownHeader::Host, Some(b"a.com".as_slice()), false), (KnownHeader::SetCookie, Some(b"a=1"), true), (KnownHeader::XForwardedFor, Some(b"1.1.1.1"), true)] {
+        assert_eq!((idx.get(kh, raw, &hs), idx.has_multiple(kh)), (val, multi));
+    }
     assert_eq!(idx.get(KnownHeader::UserAgent, raw, &hs), None);
 }
 #[test]
@@ -162,33 +156,16 @@ fn resumable_framing_handoff_parity() {
     // Request where fast scan validates early headers (Host, User-Agent, Accept) and then hits
     // slow-path headers (Transfer-Encoding: chunked, Expect: 100-continue, Upgrade: h2c).
     let raw = b"POST /upload HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: test\r\nAccept: */*\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
-    let sp = |needle: &[u8]| {
-        let off = raw.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
-        Span { off, len: needle.len() as u32 }
-    };
-    let hs = [
-        Header { name: sp(b"Host"), value: sp(b"api.example.com") },
-        Header { name: sp(b"User-Agent"), value: sp(b"test") },
-        Header { name: sp(b"Accept"), value: sp(b"*/*") },
-        Header { name: sp(b"Expect"), value: sp(b"100-continue") },
-        Header { name: sp(b"Transfer-Encoding"), value: sp(b"chunked") },
-    ];
+    let hs =
+        [hdr_pair(raw, b"Host", b"api.example.com"), hdr_pair(raw, b"User-Agent", b"test"), hdr_pair(raw, b"Accept", b"*/*"), hdr_pair(raw, b"Expect", b"100-continue"), hdr_pair(raw, b"Transfer-Encoding", b"chunked")];
     let cfg = SecureConfig::new();
-    let m1 = validate_request_headers_strict(raw, &hs, &cfg, Some(sp(b"/upload")), 1, Some(sp(b"POST"))).unwrap();
-    let m2 = validate_preparsed_request_headers(raw, &hs, &cfg, Some(sp(b"/upload")), 1, Some(sp(b"POST"))).unwrap();
-    assert_eq!(m1, m2);
-    assert!(m1.is_chunked);
-    assert!(m1.expect_100_continue);
-    assert_eq!(m1.host, Some(sp(b"api.example.com")));
+    let m1 = validate_request_headers_strict(raw, &hs, &cfg, Some(find_sp(raw, b"/upload")), 1, Some(find_sp(raw, b"POST"))).unwrap();
+    let m2 = validate_preparsed_request_headers(raw, &hs, &cfg, Some(find_sp(raw, b"/upload")), 1, Some(find_sp(raw, b"POST"))).unwrap();
+    assert_eq!((m1, m1.is_chunked, m1.expect_100_continue, m1.host), (m2, true, true, Some(find_sp(raw, b"api.example.com"))));
     // Response with early normal headers then 204 + Content-Length (hits fast-scan completion -> resume for error)
     let rraw = b"HTTP/1.1 204 No Content\r\nServer: mh\r\nContent-Length: 5\r\n\r\n";
-    let rsp = |needle: &[u8]| {
-        let off = rraw.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
-        Span { off, len: needle.len() as u32 }
-    };
-    let rhs = [Header { name: rsp(b"Server"), value: rsp(b"mh") }, Header { name: rsp(b"Content-Length"), value: rsp(b"5") }];
-    assert_eq!(validate_response_headers(rraw, &rhs, &cfg, 1, Some(204)), Err(SecureError::UnexpectedBody));
-    assert_eq!(validate_preparsed_response_headers(rraw, &rhs, &cfg, 1, Some(204)), Err(SecureError::UnexpectedBody));
+    let rhs = [hdr_pair(rraw, b"Server", b"mh"), hdr_pair(rraw, b"Content-Length", b"5")];
+    assert_eq!((validate_response_headers(rraw, &rhs, &cfg, 1, Some(204)), validate_preparsed_response_headers(rraw, &rhs, &cfg, 1, Some(204))), (Err(SecureError::UnexpectedBody), Err(SecureError::UnexpectedBody)));
 }
 #[test]
 fn write_http1_block_large_multi_cookie_no_truncation() {
@@ -481,48 +458,56 @@ mod alloc_tests {
     fn sanitize_hop_by_hop_strips_proxy_auth_and_protects_forwarding_and_framing() {
         use marbhttp_header_secure::ResponseHead;
         let mut req = RequestHead::new(b"GET", b"/api").unwrap();
-        req.headers_mut().insert(KnownHeader::Host, b"origin.example").unwrap();
-        req.headers_mut().insert(KnownHeader::ContentLength, b"12").unwrap();
-        req.headers_mut().insert(KnownHeader::Authorization, b"Bearer secret").unwrap();
-        req.headers_mut().insert(KnownHeader::Forwarded, b"for=192.0.2.1;proto=https").unwrap();
-        req.headers_mut().insert(KnownHeader::XForwardedFor, b"192.0.2.1").unwrap();
-        req.headers_mut().insert(KnownHeader::XForwardedHost, b"edge.example").unwrap();
-        req.headers_mut().insert(KnownHeader::XForwardedProto, b"https").unwrap();
-        req.headers_mut().insert(KnownHeader::ProxyAuthorization, b"Basic dXNlcjpwYXNz").unwrap();
-        req.headers_mut().insert(KnownHeader::ProxyAuthenticate, b"Basic realm=\"proxy\"").unwrap();
-        req.headers_mut().insert("Keep-Alive", b"timeout=5").unwrap();
-        req.headers_mut().insert("Proxy-Connection", b"keep-alive").unwrap();
-        req.headers_mut().insert("X-Hop-Custom", b"drop-me").unwrap();
-        req.headers_mut().insert("X-Keep-Custom", b"stay").unwrap();
-        req.headers_mut().insert(KnownHeader::Connection, b"keep-alive, X-Hop-Custom, Host, Content-Length, Authorization, Forwarded, X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto").unwrap();
+        let protected: &[(KnownHeader, &[u8])] = &[
+            (KnownHeader::Host, b"origin.example"),
+            (KnownHeader::ContentLength, b"12"),
+            (KnownHeader::Authorization, b"Bearer secret"),
+            (KnownHeader::Forwarded, b"for=192.0.2.1;proto=https"),
+            (KnownHeader::XForwardedFor, b"192.0.2.1"),
+            (KnownHeader::XForwardedHost, b"edge.example"),
+            (KnownHeader::XForwardedProto, b"https"),
+        ];
+        for &(k, v) in protected {
+            req.headers_mut().insert(k, v).unwrap();
+        }
+        for &(k, v) in &[
+            (KnownHeader::ProxyAuthorization, b"Basic dXNlcjpwYXNz".as_slice()),
+            (KnownHeader::ProxyAuthenticate, b"Basic realm=\"proxy\""),
+            (KnownHeader::Connection, b"keep-alive, X-Hop-Custom, Host, Content-Length, Authorization, Forwarded, X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto"),
+        ] {
+            req.headers_mut().insert(k, v).unwrap();
+        }
+        for (k, v) in [("Keep-Alive", b"timeout=5".as_slice()), ("Proxy-Connection", b"keep-alive"), ("X-Hop-Custom", b"drop-me"), ("X-Keep-Custom", b"stay")] {
+            req.headers_mut().insert(k, v).unwrap();
+        }
         req.sanitize_hop_by_hop(false);
         // Hop-by-hop + Proxy-Auth* + custom nominated header must be stripped.
-        assert!(!req.headers().contains_key(KnownHeader::Connection));
-        assert!(!req.headers().contains_key("Keep-Alive"));
-        assert!(!req.headers().contains_key("Proxy-Connection"));
-        assert!(!req.headers().contains_key(KnownHeader::ProxyAuthorization));
-        assert!(!req.headers().contains_key(KnownHeader::ProxyAuthenticate));
-        assert!(!req.headers().contains_key("X-Hop-Custom"));
+        for k in [KnownHeader::Connection, KnownHeader::ProxyAuthorization, KnownHeader::ProxyAuthenticate] {
+            assert!(!req.headers().contains_key(k));
+        }
+        for k in ["Keep-Alive", "Proxy-Connection", "X-Hop-Custom"] {
+            assert!(!req.headers().contains_key(k));
+        }
         // Protected framing, auth, and forwarding headers must survive Connection nomination.
-        assert_eq!(req.headers().get(KnownHeader::Host), Some(b"origin.example".as_slice()));
-        assert_eq!(req.headers().get(KnownHeader::ContentLength), Some(b"12".as_slice()));
-        assert_eq!(req.headers().get(KnownHeader::Authorization), Some(b"Bearer secret".as_slice()));
-        assert_eq!(req.headers().get(KnownHeader::Forwarded), Some(b"for=192.0.2.1;proto=https".as_slice()));
-        assert_eq!(req.headers().get(KnownHeader::XForwardedFor), Some(b"192.0.2.1".as_slice()));
-        assert_eq!(req.headers().get(KnownHeader::XForwardedHost), Some(b"edge.example".as_slice()));
-        assert_eq!(req.headers().get(KnownHeader::XForwardedProto), Some(b"https".as_slice()));
+        for &(k, v) in protected {
+            assert_eq!(req.headers().get(k), Some(v));
+        }
         assert_eq!(req.headers().get("X-Keep-Custom"), Some(b"stay".as_slice()));
         // ResponseHead also unconditionally strips Proxy-Authenticate / Proxy-Authorization.
         let mut resp = ResponseHead::new(200).unwrap();
-        resp.headers_mut().insert(KnownHeader::ProxyAuthenticate, b"Basic realm=\"corp\"").unwrap();
-        resp.headers_mut().insert(KnownHeader::ProxyAuthorization, b"Basic abc").unwrap();
-        resp.headers_mut().insert(KnownHeader::ContentLength, b"4").unwrap();
-        resp.headers_mut().insert(KnownHeader::Connection, b"Content-Length, X-Resp-Hop").unwrap();
+        for &(k, v) in &[
+            (KnownHeader::ProxyAuthenticate, b"Basic realm=\"corp\"".as_slice()),
+            (KnownHeader::ProxyAuthorization, b"Basic abc"),
+            (KnownHeader::ContentLength, b"4"),
+            (KnownHeader::Connection, b"Content-Length, X-Resp-Hop"),
+        ] {
+            resp.headers_mut().insert(k, v).unwrap();
+        }
         resp.headers_mut().insert("X-Resp-Hop", b"bye").unwrap();
         resp.sanitize_hop_by_hop(false);
-        assert!(!resp.headers().contains_key(KnownHeader::ProxyAuthenticate));
-        assert!(!resp.headers().contains_key(KnownHeader::ProxyAuthorization));
-        assert!(!resp.headers().contains_key(KnownHeader::Connection));
+        for k in [KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Connection] {
+            assert!(!resp.headers().contains_key(k));
+        }
         assert!(!resp.headers().contains_key("X-Resp-Hop"));
         assert_eq!(resp.headers().get(KnownHeader::ContentLength), Some(b"4".as_slice()));
     }
@@ -553,22 +538,15 @@ fn hop_by_hop_and_protected_target_predicates_nostd() {
 }
 #[test]
 fn swar_canonical_helper_exports() {
-    assert!(_swar::is_standard_method(b"GET"));
-    assert!(_swar::is_standard_method(b"CONNECT"));
-    assert!(_swar::is_standard_method(b"OPTIONS"));
-    assert!(!_swar::is_standard_method(b"get"));
-    assert!(!_swar::is_standard_method(b"PURGE"));
-    assert_eq!(_swar::te_list_line(b"gzip, chunked"), Some(true));
-    assert_eq!(_swar::te_list_line(b"chunked"), Some(true));
-    assert_eq!(_swar::te_list_line(b"gzip"), Some(false));
-    assert_eq!(_swar::te_list_line(b"chunked, gzip"), None);
-    assert_eq!(_swar::te_list_line(b""), None);
-    assert!(_swar::no_body_status(100));
-    assert!(_swar::no_body_status(199));
-    assert!(_swar::no_body_status(204));
-    assert!(_swar::no_body_status(304));
-    assert!(!_swar::no_body_status(200));
-    assert!(!_swar::no_body_status(404));
+    for (m, ok) in [(b"GET".as_slice(), true), (b"CONNECT", true), (b"OPTIONS", true), (b"get", false), (b"PURGE", false)] {
+        assert_eq!(_swar::is_standard_method(m), ok);
+    }
+    for (te, exp) in [(b"gzip, chunked".as_slice(), Some(true)), (b"chunked", Some(true)), (b"gzip", Some(false)), (b"chunked, gzip", None), (b"", None)] {
+        assert_eq!(_swar::te_list_line(te), exp);
+    }
+    for (st, nb) in [(100, true), (199, true), (204, true), (304, true), (200, false), (404, false)] {
+        assert_eq!(_swar::no_body_status(st), nb);
+    }
 }
 #[test]
 fn outbound_host_parity_request_and_response() {
@@ -603,24 +581,21 @@ fn outbound_host_parity_request_and_response() {
 }
 #[test]
 fn outbound_push_with_provenance_and_request_method_from_bytes() {
-    assert_eq!(RequestMethod::from_bytes(b"HEAD"), RequestMethod::Head);
-    assert_eq!(RequestMethod::from_bytes(b"CONNECT"), RequestMethod::Connect);
-    assert_eq!(RequestMethod::from_bytes(b"GET"), RequestMethod::Other);
-    assert_eq!(RequestMethod::from_bytes(b"POST"), RequestMethod::Other);
-    assert_eq!(RequestMethod::from_bytes(b"head"), RequestMethod::Other);
-    assert_eq!(RequestMethod::from_bytes(b""), RequestMethod::Other);
+    for (m, exp) in
+        [(b"HEAD".as_slice(), RequestMethod::Head), (b"CONNECT", RequestMethod::Connect), (b"GET", RequestMethod::Other), (b"POST", RequestMethod::Other), (b"head", RequestMethod::Other), (b"", RequestMethod::Other)]
+    {
+        assert_eq!(RequestMethod::from_bytes(m), exp);
+    }
     let cfg = SecureConfig::new();
     let mut req = OutboundHeaderValidator::new(OutboundMode::Request);
-    req.push_with_provenance(b":method", b"HEAD", false, false, &cfg).unwrap();
-    req.push_with_provenance(b":scheme", b"https", false, false, &cfg).unwrap();
-    req.push_with_provenance(b":authority", b"api.example", false, false, &cfg).unwrap();
-    req.push_with_provenance(b":path", b"/ping", false, false, &cfg).unwrap();
-    req.push_with_provenance(b"x-fast", b"ok", true, false, &cfg).unwrap();
-    req.push_with_provenance(b"x-checked", b"val", false, false, &cfg).unwrap();
+    for (k, v, nf) in
+        [(b":method".as_slice(), b"HEAD".as_slice(), false), (b":scheme", b"https", false), (b":authority", b"api.example", false), (b":path", b"/ping", false), (b"x-fast", b"ok", true), (b"x-checked", b"val", false)]
+    {
+        req.push_with_provenance(k, v, nf, false, &cfg).unwrap();
+    }
     assert_eq!(req.header_count(), 6);
     assert!(req.total_list_size() > 6 * 32);
-    let sum = req.finish(&cfg).unwrap();
-    assert_eq!(sum.method, Some(RequestMethod::Head));
+    assert_eq!(req.finish(&cfg).unwrap().method, Some(RequestMethod::Head));
     let mut trl = OutboundHeaderValidator::new(OutboundMode::Trailers);
     trl.push_with_provenance(b"grpc-status", b"0", false, true, &cfg).unwrap();
     assert_eq!(trl.push_with_provenance(b"connection", b"close", false, false, &cfg), Err(BinaryHttpError::ForbiddenHeader));
@@ -629,33 +604,22 @@ fn outbound_push_with_provenance_and_request_method_from_bytes() {
 #[test]
 fn header_index_get_span_and_connection_signals_has_upgrade() {
     let raw = b"Host: example.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n";
-    let sp = |needle: &[u8]| {
-        let off = raw.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
-        Span { off, len: needle.len() as u32 }
-    };
-    let hs = [Header { name: sp(b"Host"), value: sp(b"example.com") }, Header { name: sp(b"Connection"), value: sp(b"keep-alive, Upgrade") }, Header { name: sp(b"Upgrade"), value: sp(b"websocket") }];
+    let hs = [hdr_pair(raw, b"Host", b"example.com"), hdr_pair(raw, b"Connection", b"keep-alive, Upgrade"), hdr_pair(raw, b"Upgrade", b"websocket")];
     let idx = HeaderIndex::from_headers(raw, &hs);
-    assert_eq!(idx.get_span(KnownHeader::Host, raw, &hs), Some(sp(b"example.com")));
-    assert_eq!(idx.get_span(KnownHeader::Upgrade, raw, &hs), Some(sp(b"websocket")));
-    assert_eq!(idx.get_span(KnownHeader::Cookie, raw, &hs), None);
+    assert_eq!(
+        (idx.get_span(KnownHeader::Host, raw, &hs), idx.get_span(KnownHeader::Upgrade, raw, &hs), idx.get_span(KnownHeader::Cookie, raw, &hs)),
+        (Some(find_sp(raw, b"example.com")), Some(find_sp(raw, b"websocket")), None)
+    );
     // Overflow slot (>= 254) lookup via get_span.
-    let mut many = [Header { name: sp(b"Host"), value: sp(b"example.com") }; 256];
-    many[255] = Header { name: sp(b"Upgrade"), value: sp(b"websocket") };
-    let idx_many = HeaderIndex::from_headers(raw, &many);
-    assert_eq!(idx_many.get_span(KnownHeader::Upgrade, raw, &many), Some(sp(b"websocket")));
+    let mut many = [hdr_pair(raw, b"Host", b"example.com"); 256];
+    many[255] = hdr_pair(raw, b"Upgrade", b"websocket");
+    assert_eq!(HeaderIndex::from_headers(raw, &many).get_span(KnownHeader::Upgrade, raw, &many), Some(find_sp(raw, b"websocket")));
     // ConnectionSignals::has_upgrade on upgrade vs non-upgrade requests.
     let cfg = SecureConfig::new();
     let meta_up = validate_request_headers_strict(raw, &hs, &cfg, None, 1, None).unwrap();
-    assert!(meta_up.connection.has_upgrade());
-    assert!(meta_up.connection.has_keep_alive());
-    assert!(!meta_up.connection.has_close());
+    assert!(meta_up.connection.has_upgrade() && meta_up.connection.has_keep_alive() && !meta_up.connection.has_close());
     let raw_no_up = b"Host: example.com\r\nConnection: close\r\n\r\n";
-    let sp2 = |needle: &[u8]| {
-        let off = raw_no_up.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
-        Span { off, len: needle.len() as u32 }
-    };
-    let hs_no_up = [Header { name: sp2(b"Host"), value: sp2(b"example.com") }, Header { name: sp2(b"Connection"), value: sp2(b"close") }];
+    let hs_no_up = [hdr_pair(raw_no_up, b"Host", b"example.com"), hdr_pair(raw_no_up, b"Connection", b"close")];
     let meta_no_up = validate_request_headers_strict(raw_no_up, &hs_no_up, &cfg, None, 1, None).unwrap();
-    assert!(!meta_no_up.connection.has_upgrade());
-    assert!(meta_no_up.connection.has_close());
+    assert!(!meta_no_up.connection.has_upgrade() && meta_no_up.connection.has_close());
 }

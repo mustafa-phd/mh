@@ -2504,6 +2504,41 @@ fn write_scheme_ref(r_scheme: &[u8], after_colon: &[u8], s: &mut dyn ByteSink) -
     }
     write_resolved_pq(after_colon, s)
 }
+#[inline]
+fn write_merged_relative_pq(base_path: &[u8], base_query: Option<&[u8]>, ref_no_frag: &[u8], force_slash: bool, s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+    let (r_path, r_query) = crate::split_byte_swar(ref_no_frag, b'?');
+    ensure!(pchar_valid(r_path, false) && r_query.is_none_or(|q| pchar_valid(q, false)), UriResolveError::InvalidReference);
+    if r_path.is_empty() {
+        if force_slash && base_path.is_empty() {
+            s.try_push(b'/')?;
+        } else {
+            s.try_extend_from_slice(base_path)?;
+        }
+        if let Some(q) = r_query.or(base_query) {
+            s.try_push(b'?')?;
+            s.try_extend_from_slice(q)?;
+        }
+        return Ok(());
+    }
+    let fallback_dir = if force_slash { &b"/"[..] } else { &b""[..] };
+    let (a, b) = if r_path[0] == b'/' {
+        (r_path, &b""[..])
+    } else if base_path.is_empty() {
+        (&b"/"[..], r_path)
+    } else {
+        (base_path.iter().rposition(|&c| c == b'/').map_or(fallback_dir, |pos| &base_path[..=pos]), r_path)
+    };
+    let path_start = s.len();
+    remove_dot_segments_pair(a, b, s)?;
+    if force_slash && s.len() == path_start {
+        s.try_push(b'/')?;
+    }
+    if let Some(q) = r_query {
+        s.try_push(b'?')?;
+        s.try_extend_from_slice(q)?;
+    }
+    Ok(())
+}
 #[inline(never)]
 fn resolve_parsed_reference_dyn(base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriResolveError> {
     ensure!(matches!(base.form, TargetForm::Absolute), UriResolveError::InvalidBaseUri);
@@ -2525,29 +2560,7 @@ fn resolve_parsed_reference_dyn(base: ParsedTarget, base_buf: &[u8], reference: 
         }
         s.try_extend_from_slice(base_host)?;
         write_opt_port(base_auth.port, s)?;
-        let (r_path, r_query) = crate::split_byte_swar(ref_no_frag, b'?');
-        ensure!(pchar_valid(r_path, false) && r_query.is_none_or(|q| pchar_valid(q, false)), UriResolveError::InvalidReference);
-        if r_path.is_empty() {
-            s.try_extend_from_slice(base_path)?;
-            if let Some(q) = r_query.or(base_query) {
-                s.try_push(b'?')?;
-                s.try_extend_from_slice(q)?;
-            }
-            return Ok(());
-        }
-        let (a, b) = if r_path[0] == b'/' {
-            (r_path, &b""[..])
-        } else if base_path.is_empty() {
-            (&b"/"[..], r_path)
-        } else {
-            (base_path.iter().rposition(|&c| c == b'/').map_or(&b""[..], |pos| &base_path[..=pos]), r_path)
-        };
-        remove_dot_segments_pair(a, b, s)?;
-        if let Some(q) = r_query {
-            s.try_push(b'?')?;
-            s.try_extend_from_slice(q)?;
-        }
-        Ok(())
+        write_merged_relative_pq(base_path, base_query, ref_no_frag, false, s)
     })
 }
 #[cfg(feature = "alloc")]
@@ -2561,37 +2574,7 @@ pub(crate) fn resolve_origin_redirect_into(cur_origin: &[u8], reference: &[u8], 
         }
         bail_if!(ref_no_frag.starts_with(b"//"), UriResolveError::InvalidReference);
         let (base_path, base_query) = crate::split_byte_swar(cur_origin, b'?');
-        let (r_path, r_query) = crate::split_byte_swar(ref_no_frag, b'?');
-        ensure!(pchar_valid(r_path, false) && r_query.is_none_or(|q| pchar_valid(q, false)), UriResolveError::InvalidReference);
-        if r_path.is_empty() {
-            if base_path.is_empty() {
-                s.try_push(b'/')?;
-            } else {
-                s.try_extend_from_slice(base_path)?;
-            }
-            if let Some(q) = r_query.or(base_query) {
-                s.try_push(b'?')?;
-                s.try_extend_from_slice(q)?;
-            }
-            return Ok(());
-        }
-        let (a, b) = if r_path[0] == b'/' {
-            (r_path, &b""[..])
-        } else if base_path.is_empty() {
-            (&b"/"[..], r_path)
-        } else {
-            (base_path.iter().rposition(|&c| c == b'/').map_or(&b"/"[..], |pos| &base_path[..=pos]), r_path)
-        };
-        let path_start = s.len();
-        remove_dot_segments_pair(a, b, s)?;
-        if s.len() == path_start {
-            s.try_push(b'/')?;
-        }
-        if let Some(q) = r_query {
-            s.try_push(b'?')?;
-            s.try_extend_from_slice(q)?;
-        }
-        Ok(())
+        write_merged_relative_pq(base_path, base_query, ref_no_frag, true, s)
     })
 }
 #[doc = "Resolves an RFC 3986 §5.2 URI reference against a pre-parsed absolute [`ParsedTarget`] in a single transactional pass.\n\nStrips any `#fragment` component per RFC 9112 request-target rules, preserves valid `%XX` escapes without double-decoding, and enforces `MAX_NORMALIZE_DEPTH` (`256`)."]

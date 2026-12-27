@@ -1024,7 +1024,7 @@ impl HeaderMap {
             self.chain_mut(loc).1 = idx;
         }
     }
-    fn push_validated(&mut self, known: Option<KnownHeader>, name: &[u8], value: &[u8], replace: bool, sensitive: bool) -> (bool, u32) {
+    fn prepare_chain(&mut self, known: Option<KnownHeader>, name: &[u8], replace: bool) -> (EntryLoc, bool, u8, u32) {
         let (loc, existed, known_id) = if let Some(kh) = known {
             let ki = kh.index();
             let mut sm = self.sec_mask;
@@ -1044,6 +1044,10 @@ impl HeaderMap {
         } else {
             SLOT_NONE
         };
+        (loc, existed, known_id, tail)
+    }
+    fn push_validated(&mut self, known: Option<KnownHeader>, name: &[u8], value: &[u8], replace: bool, sensitive: bool) -> (bool, u32) {
+        let (loc, existed, known_id, tail) = self.prepare_chain(known, name, replace);
         let is_head = replace || !existed;
         let idx = self.alloc_entry(name, value, is_head, known_id, sensitive);
         self.link_into_chain(loc, idx, tail, is_head);
@@ -1235,25 +1239,7 @@ impl HeaderMap {
         if known.is_none() {
             self.may_have_custom_uppercase |= has_ascii_upper(raw_name);
         }
-        let (loc, existed, known_id) = if let Some(kh) = known {
-            let ki = kh.index();
-            let mut sm = self.sec_mask;
-            let (l, ex) = self.register_known(ki, &mut sm);
-            self.sec_mask = sm;
-            (l, ex, ki as u8)
-        } else {
-            let (slot, ex) = insert_custom_key(&mut self.custom_table, &mut self.custom_chains, raw_name, &self.entries, &self.buf);
-            (EntryLoc::Custom(slot), ex, KNOWN_NONE)
-        };
-        let tail = if existed {
-            let (head, tail) = *self.chain_mut(loc);
-            if replace {
-                self.unlink_chain(head);
-            }
-            tail
-        } else {
-            SLOT_NONE
-        };
+        let (loc, existed, known_id, tail) = self.prepare_chain(known, raw_name, replace);
         let is_head = replace || !existed;
         let idx = self.alloc_slot_spans(Span { off: buf_start as u32, len: raw_name.len() as u32 }, Span { off: val_start as u32, len: (self.buf.len() - val_start) as u32 }, is_head, known_id, false);
         self.link_into_chain(loc, idx, tail, is_head);

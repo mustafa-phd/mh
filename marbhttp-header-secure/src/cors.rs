@@ -795,48 +795,33 @@ fn validate_header_list(names: &[&[u8]], allow_wildcard_prefix: bool) -> Result<
 }
 #[cfg(feature = "alloc")]
 #[inline]
+fn format_list_into<S: ByteSink + ?Sized>(prefix: Option<&[u8]>, names: &[&[u8]], sink: &mut S) -> Result<(), SinkOverflow> {
+    let mut first = true;
+    if let Some(p) = prefix {
+        sink.try_extend_from_slice(p)?;
+        first = false;
+    }
+    for &name in names {
+        if !first {
+            sink.try_extend_from_slice(b", ")?;
+        }
+        first = false;
+        sink.try_extend_from_slice(name)?;
+    }
+    Ok(())
+}
+#[cfg(feature = "alloc")]
+#[inline]
 fn insert_formatted_list(headers: &mut crate::HeaderMap, key: KnownHeader, prefix: Option<&[u8]>, names: &[&[u8]]) -> Result<(), crate::SecureError> {
     let mut stack = [0u8; 128];
     let mut sink = crate::SliceSink::new(&mut stack);
-    let mut fit = true;
-    let mut first = true;
-    if let Some(p) = prefix {
-        if sink.try_extend_from_slice(p).is_err() {
-            fit = false;
-        }
-        first = false;
-    }
-    if fit {
-        for &name in names {
-            if !first && sink.try_extend_from_slice(b", ").is_err() {
-                fit = false;
-                break;
-            }
-            first = false;
-            if sink.try_extend_from_slice(name).is_err() {
-                fit = false;
-                break;
-            }
-        }
-    }
-    if fit {
+    if format_list_into(prefix, names, &mut sink).is_ok() {
         headers.insert(key, sink.as_slice())?;
         return Ok(());
     }
     let cap = prefix.map_or(0, |p| p.len() + 2) + names.iter().map(|n| n.len() + 2).sum::<usize>();
     let mut buf = alloc::vec::Vec::with_capacity(cap);
-    let mut first = true;
-    if let Some(p) = prefix {
-        buf.extend_from_slice(p);
-        first = false;
-    }
-    for &name in names {
-        if !first {
-            buf.extend_from_slice(b", ");
-        }
-        first = false;
-        buf.extend_from_slice(name);
-    }
+    let _ = format_list_into(prefix, names, &mut buf);
     headers.insert(key, &buf)?;
     Ok(())
 }
