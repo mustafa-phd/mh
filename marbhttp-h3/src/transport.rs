@@ -20,7 +20,7 @@
 
 use crate::{
     conn::{H3Connection, H3Event, H3Role},
-    conn_state::WtFcMetric,
+    conn_state::{CursorBuf, WtFcMetric},
     error::{H3Error, H3ErrorCode},
     frame::{capsule_wire_parts, encode_capsule, encode_webtransport_bidi_header, encode_webtransport_uni_header, Capsule, H3FrameHeader, H3FrameType, H3Priority, UniStreamType, WT_SESSION_GONE},
     qpack::{IndexingMode, QpackDecoderInstruction},
@@ -181,57 +181,6 @@ impl OutStreamTable {
             self.active.insert(sid, ActiveOutEntry { state: st, link: IntrusiveLink { prev: old_tail, next: None } });
             let _ = self.active_order.link_tail(sid, &mut self.active, Self::active_link_mut);
         }
-    }
-}
-#[derive(Clone, Debug, Default)]
-struct CursorBuf {
-    buf: Vec<u8>,
-    pos: usize,
-}
-impl CursorBuf {
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        &self.buf[self.pos..]
-    }
-    #[inline]
-    fn len(&self) -> usize {
-        self.buf.len() - self.pos
-    }
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.pos == self.buf.len()
-    }
-    #[inline]
-    fn clear(&mut self) {
-        self.buf.clear();
-        self.pos = 0;
-    }
-    #[inline]
-    fn compact(&mut self) {
-        if self.pos > 0 {
-            let rem = self.len();
-            self.buf.copy_within(self.pos.., 0);
-            self.buf.truncate(rem);
-            self.pos = 0;
-        }
-    }
-    #[inline]
-    fn consume(&mut self, n: usize) {
-        self.pos = self.pos.saturating_add(n).min(self.buf.len());
-        if self.pos == self.buf.len() {
-            self.clear();
-        } else if self.pos >= 4096 && self.pos * 2 >= self.buf.len() {
-            self.compact();
-        }
-    }
-    #[inline]
-    fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error> {
-        bail_if!(self.len().saturating_add(data.len()) > max_buf, H3Error::FrameTooLarge);
-        if self.pos > 0 && self.buf.len().saturating_add(data.len()) > max_buf {
-            self.compact();
-        }
-        self.buf.extend_from_slice(data);
-        Ok(())
     }
 }
 #[inline(always)]
@@ -2384,16 +2333,45 @@ impl H3TransportDriver {
     pub fn send_control_extension_frame<T: QuicTransport>(&mut self, transport: &mut T, frame_type: u64, payload: &[u8]) -> Result<usize, H3Error> {
         self.send_control_frame(transport, |c, b| c.encode_extension_frame(frame_type, payload, b))
     }
-    #[doc = "Encodes and sends an opt-in HTTP/3 extension frame on bidirectional request `stream_id` (rejects built-in HTTP/3 and reserved HTTP/2 frame types)."]
+    #[doc = "Encodes and sends an opt-in HTTP/3 extension frame on bidirectional request `stream_id` (rejects built-in HTTP/3, reserved HTTP/2, and WebTransport `0x41` frame types, as well as finished/WebTransport streams, queued FINs, Content-Length mismatches, and metadata/buffer cap violations)."]
     pub fn send_extension_frame<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, frame_type: u64, payload: &[u8], fin: bool) -> Result<usize, H3Error> {
         self.conn.ensure_app_data()?;
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
+        bail_if!(self.conn.has_wt_bidi_stream(stream_id) || self.ext.as_deref().is_some_and(|e| e.pending_wt_bidi.contains_key(stream_id) || e.aborted_wt_bidi.contains(stream_id)), H3Error::FrameUnexpected);
+        let mut st = self.bidi_out_state.get(stream_id);
+        let phase = st.phase();
+        bail_if!(phase == OUT_PHASE_FINISHED || (fin && phase == OUT_PHASE_INFO), H3Error::FrameUnexpected);
+        if fin
+            && phase == OUT_PHASE_HEADERS
+            && let Some(exp) = st.expected_body()
+        {
+            bail_if!(st.sent_body != exp, H3Error::ContentLengthMismatch);
+        }
+        if !self.bidi_out.is_empty() {
+            bail_if!(self.bidi_out.has_queued_fin(stream_id), H3Error::FrameUnexpected);
+            if self.bidi_out.len() >= self.conn.metadata_cap() {
+                bail_if!(!self.bidi_out.contains(stream_id), H3Error::MaxConcurrentStreamsExceeded);
+            }
+        } else {
+            bail_if!(self.conn.metadata_cap() == 0, H3Error::MaxConcurrentStreamsExceeded);
+        }
+        let avail = self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes());
         self.tx_wire_buf.clear();
-        self.conn.encode_extension_frame(frame_type, payload, &mut self.tx_wire_buf)?;
+        {
+            let mut sink = BoundedVecSink::new(&mut self.tx_wire_buf, avail);
+            self.conn.encode_extension_frame(frame_type, payload, &mut sink).map_err(|e| if e == H3Error::BufferTooSmall { H3Error::FrameTooLarge } else { e })?;
+        }
         let wire = core::mem::take(&mut self.tx_wire_buf);
         let res = self.send_parts_into::<T, false>(transport, stream_id, &wire, &[], fin, false);
         self.tx_wire_buf = wire;
-        res
+        let sent = res?;
+        if fin {
+            st.set_finished();
+            self.commit_out_stream::<false>(stream_id, 0, st);
+        } else if phase == 0 {
+            self.commit_out_stream::<false>(stream_id, 0, st);
+        }
+        Ok(sent)
     }
     #[inline(always)]
     fn encode_with_qpack_stream<T: QuicTransport, R, F: FnOnce(&mut H3Connection, &mut BoundedVecSink<'_>, Option<&mut Vec<u8>>) -> Result<R, H3Error>>(

@@ -1514,4 +1514,77 @@ mod qpack_security {
         let mut sink_empty = marbhttp_header_secure::BoundedVecSink::new(&mut empty_buf, 16);
         assert_eq!(dec2.emit_insert_count_increment_into(&mut sink_empty).unwrap(), 0);
     }
+
+    #[test]
+    fn p1_7eebd682_seeded_qpack_hash_middle_bytes_and_varied_steady_state() {
+        // 1. Headers sharing identical prefix/suffix bytes and differing only in middle bytes
+        //    must not collapse into a single dynamic-table bucket across different lengths (short, medium, >64B).
+        for seed in [1u64, 0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210] {
+            let mut tbl = QpackDynamicTable::with_seed(16_384, seed);
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for i in 0u16..24 {
+                let mut short_v = *b"prefix-0000-suffix";
+                short_v[7] = b'a' + (i % 26) as u8;
+                short_v[8] = b'0' + (i / 10) as u8;
+                short_v[9] = b'0' + (i % 10) as u8;
+                entries.push((b"x-middle-short".to_vec(), short_v.to_vec()));
+
+                let mut long_v = vec![b'A'; 96];
+                long_v[40] = b'a' + (i % 26) as u8;
+                long_v[41] = b'0' + (i / 10) as u8;
+                long_v[42] = b'0' + (i % 10) as u8;
+                long_v[55] = b'z' - (i % 26) as u8;
+                entries.push((b"x-middle-long".to_vec(), long_v));
+            }
+            for (n, v) in &entries {
+                tbl.insert(n, v).unwrap();
+            }
+            for (idx, (n, v)) in entries.iter().enumerate() {
+                assert_eq!(tbl.find(n, v), Some((idx as u64, true)), "seed={seed:#x} idx={idx}");
+            }
+        }
+
+        // 2. Varied high-cardinality x-request-id stream reaches steady state without thrashing the dynamic table.
+        let base_hdrs: [(&[u8], &[u8]); 8] = [
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"api.example.com"),
+            (b":path", b"/v1/users/profile?include=roles&lang=en"),
+            (b"content-type", b"application/json"),
+            (b"content-length", b"64"),
+            (b"user-agent", b"marbhttp-h3-bench/0.1"),
+            (b"accept", b"application/json"),
+        ];
+        let rids: Vec<String> = (0..64).map(|i| format!("req-0192837465ab-{i:04x}")).collect();
+        let (mut enc, mut out, mut es) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new());
+        enc.encode_field_section_for_stream(0, &base_hdrs, &mut out, Some(&mut es));
+        if out.first().is_some_and(|&b| b != 0) {
+            enc.feed_decoder_stream(&[0x80]).unwrap();
+        }
+        let mut hdrs = [(&[][..], &[][..]); 9];
+        hdrs[..8].copy_from_slice(&base_hdrs);
+        for iter in 0..512usize {
+            hdrs[8] = (b"x-request-id", rids[iter & 63].as_bytes());
+            out.clear();
+            es.clear();
+            enc.encode_field_section_for_stream(0, &hdrs, &mut out, Some(&mut es));
+            if out.first().is_some_and(|&b| b != 0) {
+                enc.feed_decoder_stream(&[0x80]).unwrap();
+            }
+        }
+        let mut non_empty = 0usize;
+        for iter in 0..128usize {
+            hdrs[8] = (b"x-request-id", rids[iter & 63].as_bytes());
+            out.clear();
+            es.clear();
+            enc.encode_field_section_for_stream(0, &hdrs, &mut out, Some(&mut es));
+            if out.first().is_some_and(|&b| b != 0) {
+                enc.feed_decoder_stream(&[0x80]).unwrap();
+            }
+            if !es.is_empty() {
+                non_empty += 1;
+            }
+        }
+        assert_eq!(non_empty, 0, "varied dynamic encoder must reach steady state without thrashing");
+    }
 }
