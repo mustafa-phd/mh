@@ -98,18 +98,22 @@ impl PriorityScheduler {
         self.index.is_empty()
     }
     #[inline(always)]
+    fn node_link<S: core::ops::DerefMut<Target = [SchedNode]>>(v: &mut S, s: u32) -> Option<&mut IntrusiveLink<u32>> {
+        Some(&mut v[s as usize].link)
+    }
+    #[inline(always)]
     fn link_tail(&mut self, slot: u32, u: usize) {
-        self.buckets.push_back(u, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+        self.buckets.push_back(u, slot, &mut self.nodes, Self::node_link);
     }
     #[inline(always)]
     fn unlink_node(&mut self, slot: u32, u: usize) {
-        self.buckets.unlink(u, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+        self.buckets.unlink(u, slot, &mut self.nodes, Self::node_link);
     }
     #[inline(always)]
     fn link_blocked(&mut self, slot: u32) {
         let n = &mut self.nodes[slot as usize];
         (n.blocked, n.blocked_epoch) = (true, self.recheck_epoch);
-        self.blocked.push_back(slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+        self.blocked.push_back(slot, &mut self.nodes, Self::node_link);
         self.blocked_count += 1;
     }
     #[inline(always)]
@@ -118,9 +122,9 @@ impl PriorityScheduler {
         let (l, in_blocked) = (core::mem::replace(&mut n.link, IntrusiveLink::EMPTY), n.blocked_epoch == self.recheck_epoch);
         n.blocked = false;
         if in_blocked {
-            self.blocked.unlink_links(l, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+            self.blocked.unlink_links(l, &mut self.nodes, Self::node_link);
         } else {
-            self.pending_recheck.unlink_links(l, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+            self.pending_recheck.unlink_links(l, &mut self.nodes, Self::node_link);
         }
         self.blocked_count -= 1;
     }
@@ -145,7 +149,7 @@ impl PriorityScheduler {
             let old_u = n.urgency;
             if old_u != u {
                 self.nodes[slot as usize].urgency = u;
-                move_bucket(&mut self.buckets, old_u as usize, u as usize, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+                move_bucket(&mut self.buckets, old_u as usize, u as usize, slot, &mut self.nodes, Self::node_link);
             }
             return;
         }
@@ -234,7 +238,7 @@ impl PriorityScheduler {
         }) {
             let old = core::mem::replace(&mut self.blocked, IntrusiveList::EMPTY);
             if old.head().is_some() {
-                self.pending_recheck.append_list(old, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+                self.pending_recheck.append_list(old, &mut self.nodes, Self::node_link);
                 self.recheck_epoch = self.recheck_epoch.wrapping_add(1);
             }
         }
@@ -288,7 +292,7 @@ impl PriorityScheduler {
                 let nu = prio.urgency.min(7) as usize;
                 if nu != u {
                     self.nodes[c as usize].urgency = nu as u8;
-                    move_bucket(&mut self.buckets, u, nu, c, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+                    move_bucket(&mut self.buckets, u, nu, c, &mut self.nodes, Self::node_link);
                     mask |= 1u8 << nu;
                     if nu < u {
                         jumped = true;
@@ -312,7 +316,7 @@ impl PriorityScheduler {
                 if !requeue_if_incremental {
                     self.drop_node(c, sid, false, u);
                 } else if prio.incremental {
-                    rotate_bucket(&mut self.buckets, u, c, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
+                    rotate_bucket(&mut self.buckets, u, c, &mut self.nodes, Self::node_link);
                 }
                 return Some(sid);
             }
@@ -421,8 +425,7 @@ impl StreamEntry {
         }
     }
     #[inline(always)]
-    pub(crate) fn new_fast(sid: u32, recv_window: u32, send_window: u32, max_body: u64, init: StreamInit) -> Self {
-        let eff_max = if init.method == RequestMethod::Connect { u64::MAX } else { max_body };
+    pub(crate) fn new_fast(sid: u32, recv_window: u32, send_window: u32, eff_max: u64, init: StreamInit) -> Self {
         let in_body = match BodyTracker::new(init.expected, eff_max) {
             Ok(t) => t,
             Err(_) => EMPTY_BODY_TRACKER,

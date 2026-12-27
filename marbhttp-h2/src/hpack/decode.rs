@@ -443,6 +443,18 @@ impl HpackDecoder {
         }
     }
 
+    #[inline(always)]
+    fn finish_lit_value(
+        block: &[u8], (pos, vpos): (usize, usize), (nlen, name_prov, rk, is_prio, mode, r_dyn): (usize, u8, u8, bool, u8, bool), ibuf: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], bpos: usize,
+    ) -> Result<Option<LitMiss>, H2Error> {
+        let (raw_v, next_pos, v_huff) = split_hpack_str_at(block, vpos)?;
+        let vstart = bpos + nlen;
+        let Some((vlen, vf)) = Self::decode_str_inline(raw_v, v_huff, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, ibuf, vstart)? else { return Ok(None) };
+        let (v_ok, p_ok) = classify_lit_value(rk, &ibuf[vstart..vstart + vlen], vf, v_huff);
+        let nwlen = u8::try_from(vpos.saturating_sub(pos)).unwrap_or(0);
+        Ok(Some((next_pos, nlen, nlen + vlen, pack_lit_meta(name_prov, rk, v_ok, p_ok, is_prio), mode, r_dyn, nwlen)))
+    }
+
     #[inline(never)]
     fn decode_lit_other_inline(
         dynamic: &DynamicTable, block: &[u8], (pos, mut vpos): (usize, usize), index: usize, mode: u8, ibuf: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], bpos: usize,
@@ -462,29 +474,20 @@ impl HpackDecoder {
             copy_short_padded(ibuf, bpos, padded, off, nl);
             (nl, meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), (meta >> 4) & 7, (meta & DYN_META_IS_PRIORITY) != 0, true)
         };
-        let nwlen = u8::try_from(vpos.saturating_sub(pos)).unwrap_or(0);
-        let (raw_v, next_pos, v_huff) = split_hpack_str_at(block, vpos)?;
-        let vstart = bpos + nlen;
-        let Some((vlen, vf)) = Self::decode_str_inline(raw_v, v_huff, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, ibuf, vstart)? else { return Ok(None) };
-        let (v_ok, p_ok) = classify_lit_value(rk, &ibuf[vstart..vstart + vlen], vf, v_huff);
-        Ok(Some((next_pos, nlen, nlen + vlen, pack_lit_meta(name_prov, rk, v_ok, p_ok, is_prio), mode, r_dyn, nwlen)))
+        Self::finish_lit_value(block, (pos, vpos), (nlen, name_prov, rk, is_prio, mode, r_dyn), ibuf, bpos)
     }
 
     #[inline(always)]
     fn decode_lit_inline(dynamic: &DynamicTable, block: &[u8], pos: usize, ibuf: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], bpos: usize) -> Result<Option<LitMiss>, H2Error> {
         let Some((index, vpos, mode)) = decode_lit_prefix(block, pos)? else { return Ok(None) };
         if index.wrapping_sub(1) < STATIC_LEN {
-            let (raw_v, next_pos, v_huff) = split_hpack_str_at(block, vpos)?;
             let (o, nlen, _, pf, raw_rk) = static_entry_meta(index);
             if bpos + nlen > FIELD_BLOCK_INLINE_BUF {
                 return Ok(None);
             }
             ibuf[bpos..bpos + 32].copy_from_slice(&STATIC_PACKED_BUF[o..o + 32]);
-            let (name_prov, rk, vstart) = (pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), if raw_rk.wrapping_sub(1) < 2 { RK_OTHER } else { raw_rk }, bpos + nlen);
-            let Some((vlen, vf)) = Self::decode_str_inline(raw_v, v_huff, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, ibuf, vstart)? else { return Ok(None) };
-            let (v_ok, p_ok) = classify_lit_value(rk, &ibuf[vstart..vstart + vlen], vf, v_huff);
-            let nwlen = u8::try_from(vpos.saturating_sub(pos)).unwrap_or(0);
-            return Ok(Some((next_pos, nlen, nlen + vlen, pack_lit_meta(name_prov, rk, v_ok, p_ok, false), mode, false, nwlen)));
+            let (name_prov, rk) = (pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), if raw_rk.wrapping_sub(1) < 2 { RK_OTHER } else { raw_rk });
+            return Self::finish_lit_value(block, (pos, vpos), (nlen, name_prov, rk, false, mode, false), ibuf, bpos);
         }
         Self::decode_lit_other_inline(dynamic, block, (pos, vpos), index, mode, ibuf, bpos)
     }

@@ -175,42 +175,12 @@ pub mod validate {
     #[cold]
     #[inline(never)]
     fn check_trailers_allowlist_hashed(sc: &crate::hpack::HeaderBlockScratch, allowed_names: &[&[u8]]) -> Result<(), crate::error::H2Error> {
-        let seed = marbhttp_header_secure::binary_http::next_intmap_seed();
-        let cap = (allowed_names.len().saturating_mul(2)).next_power_of_two().max(16);
-        let mask = cap - 1;
-        let mut slots = alloc::vec![(0usize, 0u32); cap];
-        for (idx, &a) in allowed_names.iter().enumerate() {
-            let h = marbhttp_header_secure::_swar::hash_bytes_wy::<true>(a, seed);
-            let fp = ((h >> 32) as u32) | 1;
-            let mut i = (h as usize) & mask;
-            loop {
-                if slots[i].0 == 0 {
-                    slots[i] = (idx + 1, fp);
-                    break;
-                }
-                if slots[i].1 == fp && allowed_names[slots[i].0 - 1].eq_ignore_ascii_case(a) {
-                    break;
-                }
-                i = (i + 1) & mask;
-            }
+        let mut set = crate::h2c::CaseInsensitiveNameSet::new(0);
+        for &a in allowed_names {
+            set.insert(a);
         }
         for (name, _) in sc.iter() {
-            let h = marbhttp_header_secure::_swar::hash_bytes_wy::<true>(name, seed);
-            let fp = ((h >> 32) as u32) | 1;
-            let mut i = (h as usize) & mask;
-            let mut found = false;
-            loop {
-                let (tag, sfp) = slots[i];
-                if tag == 0 {
-                    break;
-                }
-                if sfp == fp && allowed_names[tag - 1].eq_ignore_ascii_case(name) {
-                    found = true;
-                    break;
-                }
-                i = (i + 1) & mask;
-            }
-            ensure!(found, crate::error::H2Error::ForbiddenHeader);
+            ensure!(set.contains(name), crate::error::H2Error::ForbiddenHeader);
         }
         Ok(())
     }

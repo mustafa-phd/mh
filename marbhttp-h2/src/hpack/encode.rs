@@ -2,7 +2,7 @@
 
 use super::{
     admit_or_init_sig, find_static, mix_val_hash, next_seed64, pack_exact_fp, seeded_hash_slice, static_name_at, static_name_hash,
-    table::{probe_find, probe_insert, DynIndex, DynamicTable},
+    table::{probe_find, DynIndex, DynamicTable},
     CacheSlot, SlotCache, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_LEN,
 };
 use crate::error::H2Error;
@@ -28,6 +28,9 @@ fn push_wire_fast(wire: &[u8; ENC_SEC_WIRE_MAX], wlen: usize, out: &mut Vec<u8>)
     let (start, avail) = (out.len(), out.capacity() - out.len());
     if wlen <= 16 && avail >= 16 {
         out.extend_from_slice(&wire[..16]);
+        out.truncate(start + wlen);
+    } else if wlen <= 128 && avail >= 128 {
+        out.extend_from_slice(&wire[..128]);
         out.truncate(start + wlen);
     } else if wlen <= 192 && avail >= 192 {
         out.extend_from_slice(&wire[..192]);
@@ -107,13 +110,6 @@ fn encode_hpack_str<S: ByteSink + ?Sized>(input: &[u8], use_huffman: bool, out: 
 }
 
 #[derive(Clone, Copy, Debug)]
-struct EncKv {
-    nl_vl: u64,
-    name: [u8; ENC_SEC_NAME_MAX],
-    val: [u8; ENC_SEC_VAL_MAX],
-}
-
-#[derive(Clone, Copy, Debug)]
 struct EncHdrMeta {
     woff: u16,
     nwlen: u16,
@@ -133,7 +129,9 @@ struct EncSecSlot {
     tail_val_start: u16,
     tail_hflags: u8,
     _pad: [u8; 7],
-    hdrs: [EncKv; ENC_SEC_HDR_MAX],
+    nl_vl: [u64; ENC_SEC_HDR_MAX],
+    names: [[u8; ENC_SEC_NAME_MAX]; ENC_SEC_HDR_MAX],
+    vals: [[u8; ENC_SEC_VAL_MAX]; ENC_SEC_HDR_MAX],
     wire: [u8; ENC_SEC_WIRE_MAX],
     wmeta: [EncHdrMeta; ENC_SEC_HDR_MAX],
     name_hashes: [u64; ENC_SEC_HDR_MAX],
@@ -149,7 +147,6 @@ impl CacheSlot for EncSecSlot {
 
 type EncCache = SlotCache<EncSecSlot>;
 
-const EMPTY_ENC_KV: EncKv = EncKv { nl_vl: 0, name: [0; ENC_SEC_NAME_MAX], val: [0; ENC_SEC_VAL_MAX] };
 const EMPTY_ENC_META: EncHdrMeta = EncHdrMeta { woff: 0, nwlen: 0, flags: 0, _pad: 0 };
 
 const EMPTY_ENC_SEC: EncSecSlot = EncSecSlot {
@@ -162,7 +159,9 @@ const EMPTY_ENC_SEC: EncSecSlot = EncSecSlot {
     tail_val_start: 0,
     tail_hflags: 0,
     _pad: [0; 7],
-    hdrs: [EMPTY_ENC_KV; ENC_SEC_HDR_MAX],
+    nl_vl: [0; ENC_SEC_HDR_MAX],
+    names: [[0; ENC_SEC_NAME_MAX]; ENC_SEC_HDR_MAX],
+    vals: [[0; ENC_SEC_VAL_MAX]; ENC_SEC_HDR_MAX],
     wire: [0; ENC_SEC_WIRE_MAX],
     wmeta: [EMPTY_ENC_META; ENC_SEC_HDR_MAX],
     name_hashes: [0; ENC_SEC_HDR_MAX],
@@ -214,10 +213,8 @@ impl<'a> TxPending<'a> {
 const EMPTY_TX_PENDING: TxPending<'static> = TxPending { name: b"", value: b"", owned_off: u32::MAX, owned_len: 0, hn_opt: None, he_opt: None, static_idx: 0, entry_size: 0 };
 
 struct TxSpillIndex {
-    exact: Vec<(u32, u32)>,
-    names: Vec<(u32, u32)>,
-    exact_used: usize,
-    names_used: usize,
+    exact: DynIndex,
+    names: DynIndex,
     seed: u64,
 }
 
@@ -225,31 +222,21 @@ impl TxSpillIndex {
     #[cold]
     #[inline(never)]
     fn new(seed: u64) -> Self {
-        let s = if seed != 0 { seed } else { next_seed64() };
-        Self { exact: alloc::vec![(0, 0); 64], names: alloc::vec![(0, 0); 64], exact_used: 0, names_used: 0, seed: s }
+        Self { exact: DynIndex::new(), names: DynIndex::new(), seed: if seed != 0 { seed } else { next_seed64() } }
     }
 
     #[inline]
     fn clear(&mut self) {
-        if self.exact_used > 0 {
-            self.exact.fill((0, 0));
-            self.exact_used = 0;
-        }
-        if self.names_used > 0 {
-            self.names.fill((0, 0));
-            self.names_used = 0;
-        }
+        self.exact.clear();
+        self.names.clear();
     }
 
     #[cold]
     #[inline(never)]
     fn grow_and_rehash(&mut self, log_stack: &[TxPending<'_>; TX_STACK_CAP], log_spill: &[TxPending<'_>], owned_names: &[u8], live_start: usize, len: usize, exact: bool) {
-        let cap = ((len - live_start) * 4).max(64).next_power_of_two();
-        let (slots, used) = if exact { (&mut self.exact, &mut self.exact_used) } else { (&mut self.names, &mut self.names_used) };
-        slots.clear();
-        slots.resize(cap, (0, 0));
-        *used = 0;
         let (seed, dropped, count) = (self.seed, live_start as u32, (len - live_start) as u32);
+        let index = if exact { &mut self.exact } else { &mut self.names };
+        index.reset(len - live_start);
         for idx in live_start..len {
             let p = if idx < TX_STACK_CAP { log_stack[idx] } else { log_spill[idx - TX_STACK_CAP] };
             let name = p.name_bytes(owned_names);
@@ -261,7 +248,7 @@ impl TxSpillIndex {
             } else {
                 (hn as usize, hn as u32)
             };
-            probe_insert(slots, used, h, (tag, fp), dropped, count);
+            index.insert(h, (tag, fp), dropped, count);
         }
     }
 
@@ -271,10 +258,10 @@ impl TxSpillIndex {
         let hn = seeded_hash_slice(self.seed, name);
         let he = mix_val_hash(hn, p.value);
         let (tag, dropped, count) = ((idx + 1) as u32, live_start as u32, (len - live_start) as u32);
-        if probe_insert(&mut self.exact, &mut self.exact_used, he as usize, (tag, pack_exact_fp(he, name.len(), p.value.len())), dropped, count) {
+        if self.exact.insert(he as usize, (tag, pack_exact_fp(he, name.len(), p.value.len())), dropped, count) {
             self.grow_and_rehash(log_stack, log_spill, owned_names, live_start, len, true);
         }
-        if probe_insert(&mut self.names, &mut self.names_used, hn as usize, (tag, hn as u32), dropped, count) {
+        if self.names.insert(hn as usize, (tag, hn as u32), dropped, count) {
             self.grow_and_rehash(log_stack, log_spill, owned_names, live_start, len, false);
         }
     }
@@ -355,10 +342,13 @@ impl<'a> TxPendingLog<'a> {
             let (slots, h, fp) = match value {
                 Some(v) => {
                     let he = mix_val_hash(hn, v);
-                    (&ix.exact, he as usize, pack_exact_fp(he, name.len(), v.len()))
+                    (ix.exact.slots.as_slice(), he as usize, pack_exact_fp(he, name.len(), v.len()))
                 }
-                None => (&ix.names, hn as usize, hn as u32),
+                None => (ix.names.slots.as_slice(), hn as usize, hn as u32),
             };
+            if slots.is_empty() {
+                return None;
+            }
             return probe_find(slots, h, fp, |tag| {
                 let idx = (tag - 1) as usize;
                 (idx >= self.live_start && matches(self.get(idx))).then(|| STATIC_LEN + 1 + (self.len - 1 - idx))
@@ -577,7 +567,7 @@ impl HpackEncoder {
         if n > MAX {
             return 1;
         }
-        if MAX > 16 && n >= 16 {
+        if MAX >= 16 && n >= 16 {
             let mut d = (read_u128_ne(a) ^ read_u128_ne(b)) | (read_u128_ne(&a[n - 16..]) ^ read_u128_ne(&b[n - 16..]));
             if MAX > 32 && n > 32 {
                 d |= read_u128_ne(&a[16..]) ^ read_u128_ne(&b[16..]);
@@ -597,12 +587,13 @@ impl HpackEncoder {
     #[inline(never)]
     fn enc_sec_check_mid(sec: &EncSecSlot, headers: &[(&[u8], &[u8])]) -> EncHit {
         let mut diff_idx = usize::MAX;
-        for (i, (&(k, v), h)) in headers.iter().zip(&sec.hdrs).enumerate() {
-            let (nl, vl) = ((h.nl_vl as u32) as usize, (h.nl_vl >> 32) as usize);
-            if k.len() != nl || Self::diff_short_swar(&h.name, k) != 0 {
+        for (i, &(k, v)) in headers.iter().enumerate() {
+            let nl_vl = sec.nl_vl[i];
+            let (nl, vl) = ((nl_vl as u32) as usize, (nl_vl >> 32) as usize);
+            if k.len() != nl || Self::diff_short_swar(&sec.names[i], k) != 0 {
                 return EncHit::Miss;
             }
-            if v.len() != vl || Self::diff_short_swar(&h.val, v) != 0 {
+            if v.len() != vl || Self::diff_short_swar(&sec.vals[i], v) != 0 {
                 if diff_idx != usize::MAX {
                     return EncHit::Miss;
                 }
@@ -617,13 +608,13 @@ impl HpackEncoder {
     }
 
     #[inline(always)]
-    fn kv_len_diff(k: &[u8], v: &[u8], h: &EncKv) -> u64 {
-        ((k.len() as u64) | ((v.len() as u64) << 32)) ^ h.nl_vl
+    fn kv_len_diff(k: &[u8], v: &[u8], nl_vl: u64) -> u64 {
+        ((k.len() as u64) | ((v.len() as u64) << 32)) ^ nl_vl
     }
 
     #[inline(always)]
-    fn kv_body_diff(k: &[u8], v: &[u8], h: &EncKv) -> u64 {
-        Self::diff_short_swar(&h.name, k) | Self::diff_short_swar(&h.val, v)
+    fn kv_body_diff(k: &[u8], v: &[u8], name: &[u8; ENC_SEC_NAME_MAX], val: &[u8; ENC_SEC_VAL_MAX]) -> u64 {
+        Self::diff_short_swar(name, k) | Self::diff_short_swar(val, v)
     }
 
     #[inline(always)]
@@ -634,36 +625,37 @@ impl HpackEncoder {
         let n = headers.len();
         let prefix_n = n - 1;
         let diff = if prefix_n == 8 {
-            let (hp, sp) = (&headers[..8], &sec.hdrs[..8]);
+            let hp = &headers[..8];
             let mut ld = 0u64;
             for i in 0..8 {
-                ld |= Self::kv_len_diff(hp[i].0, hp[i].1, &sp[i]);
+                ld |= Self::kv_len_diff(hp[i].0, hp[i].1, sec.nl_vl[i]);
             }
             if ld != 0 {
                 return Self::enc_sec_check_mid(sec, headers);
             }
             let mut d = 0u64;
             for i in 0..8 {
-                d |= Self::kv_body_diff(hp[i].0, hp[i].1, &sp[i]);
+                d |= Self::kv_body_diff(hp[i].0, hp[i].1, &sec.names[i], &sec.vals[i]);
             }
             d
         } else {
             let mut d = 0u64;
-            for (&(k, v), h) in headers[..prefix_n].iter().zip(&sec.hdrs) {
-                if Self::kv_len_diff(k, v, h) != 0 {
+            for (i, &(k, v)) in headers[..prefix_n].iter().enumerate() {
+                if Self::kv_len_diff(k, v, sec.nl_vl[i]) != 0 {
                     return Self::enc_sec_check_mid(sec, headers);
                 }
-                d |= Self::kv_body_diff(k, v, h);
+                d |= Self::kv_body_diff(k, v, &sec.names[i], &sec.vals[i]);
             }
             d
         };
         if diff != 0 {
             return Self::enc_sec_check_mid(sec, headers);
         }
-        let ((lk, lv), lh) = (headers[prefix_n], &sec.hdrs[prefix_n]);
+        let ((lk, lv), nl_vl) = (headers[prefix_n], sec.nl_vl[prefix_n]);
         let (nl, vl) = (lk.len(), lv.len());
-        if nl == (lh.nl_vl as u32) as usize && Self::diff_short_swar(&lh.name, lk) == 0 {
-            if vl == (lh.nl_vl >> 32) as usize && (vl == 0 || lv[vl - 1] == lh.val[vl - 1]) && Self::diff_short_swar(&lh.val, lv) == 0 {
+        if nl == (nl_vl as u32) as usize && Self::diff_short_swar(&sec.names[prefix_n], lk) == 0 {
+            let lval = &sec.vals[prefix_n];
+            if vl == (nl_vl >> 32) as usize && (vl == 0 || lv[vl - 1] == lval[vl - 1]) && Self::diff_short_swar(lval, lv) == 0 {
                 return EncHit::Exact;
             }
             if sec.tail_val_start > sec.tail_woff {
@@ -699,10 +691,9 @@ impl HpackEncoder {
         let sec = &mut ec.slot0;
         for (i, &(k, v)) in headers.iter().enumerate() {
             let (woff, nwlen, hflags) = wmeta[i];
-            let h = &mut sec.hdrs[i];
-            h.nl_vl = (k.len() as u64) | ((v.len() as u64) << 32);
-            h.name[..k.len()].copy_from_slice(k);
-            h.val[..v.len()].copy_from_slice(v);
+            sec.nl_vl[i] = (k.len() as u64) | ((v.len() as u64) << 32);
+            sec.names[i][..k.len()].copy_from_slice(k);
+            sec.vals[i][..v.len()].copy_from_slice(v);
             sec.wmeta[i] = EncHdrMeta { woff, nwlen, flags: hflags, _pad: 0 };
             sec.name_hashes[i] = if (hflags & EHF_DYN_NON_INS) != 0 && hash_seed != 0 {
                 if (hflags & EHF_PATH_NON_INS) != 0 {
