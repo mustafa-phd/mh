@@ -10,9 +10,7 @@
 //! assert_eq!(&buf[..n], b"max-age=31536000; includeSubDomains; preload");
 //! ```
 
-use crate::{
-    bail_if, doc_err_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, is_ctl_byte, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, skip_ows, walk_quoted_chunks, ByteSink, SinkOverflow, TE_TOKEN_CHARS_STATIC,
-};
+use crate::{bail_if, doc_err_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, is_ctl_byte, is_tchar_byte, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, skip_ows, walk_quoted_chunks, ByteSink, SinkOverflow};
 use core::fmt;
 
 doc_err_enum! { /// Errors returned when parsing an RFC 6797 `Strict-Transport-Security` header value.
@@ -135,7 +133,7 @@ fn parse_unquoted_max_age(input: &[u8], i: &mut usize, dup: bool) -> Result<u64,
         *i += 1;
     }
     let (digit_end, mut all_digits) = (*i, true);
-    if *i < len && TE_TOKEN_CHARS_STATIC[input[*i] as usize] {
+    if *i < len && is_tchar_byte(input[*i]) {
         all_digits = false;
         *i = scan_tchar_end(input, *i + 1);
     }

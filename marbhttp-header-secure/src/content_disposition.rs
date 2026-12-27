@@ -17,8 +17,8 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_8, impl_error_display, is_ctl_byte, read_le_u16, read_le_u64, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, swar_bad_alnum8,
-    swar_bad_vchar8, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, HEX_LUT_STATIC, TE_TOKEN_CHARS_STATIC,
+    _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_8, impl_error_display, is_ctl_byte, is_tchar_byte, read_le_u16, read_le_u64, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, swar_bad_alnum8,
+    swar_bad_vchar8, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, HEX_LUT_STATIC,
 };
 
 doc_enum! { /// Error returned when parsing or decoding a `Content-Disposition` header value.
@@ -74,7 +74,9 @@ fn scan_ext_val<const REJECT_TAB: bool, const STOP_DELIM: bool>(raw: &[u8], i: &
     let ctl = if REJECT_TAB { is_encode_ctl } else { is_ctl_byte };
     while *i < raw.len() {
         while *i + 8 <= raw.len() {
-            let m = swar_bad_alnum8(read_le_u64(raw, *i));
+            let w = read_le_u64(raw, *i);
+            let ok = _swar::word_has_mask(w, b'-') | _swar::word_has_mask(w, b'_') | _swar::word_has_mask(w, b'.');
+            let m = swar_bad_alnum8(w) & !ok;
             if m != 0 {
                 *i += (m.trailing_zeros() >> 3) as usize;
                 break;
@@ -117,34 +119,42 @@ fn check_token_ctl(s: &[u8], pred: impl Fn(u8) -> bool, err: DispositionError) -
 }
 fn validate_ext_parts(charset: &[u8], lang: &[u8], val: &[u8]) -> Result<(), DispositionError> {
     ensure!(!charset.is_empty(), DispositionError::InvalidCharset);
-    check_token_ctl(charset, |b| TE_TOKEN_CHARS_STATIC[b as usize], DispositionError::InvalidCharset)?;
+    check_token_ctl(charset, is_tchar_byte, DispositionError::InvalidCharset)?;
     ensure!(lang.is_empty() || (lang[0] != b'-' && lang[lang.len() - 1] != b'-'), DispositionError::InvalidExtValue);
     check_token_ctl(lang, is_lang_char, DispositionError::InvalidExtValue)?;
     scan_ext_val::<true, false>(val, &mut 0)
 }
 fn parse_ext_value_impl<'a, const REJECT_TAB: bool, const STOP_DELIM: bool>(raw: &'a [u8], i: &mut usize) -> Result<(&'a [u8], ExtValue<'a>), DispositionError> {
-    let ctl = if REJECT_TAB { is_encode_ctl } else { is_ctl_byte };
-    let scan_part = |i: &mut usize, pred: fn(u8) -> bool| -> Result<(&'a [u8], bool), DispositionError> {
-        let (start, mut ok) = (*i, true);
-        while *i < raw.len() {
-            let b = raw[*i];
-            bail_if!(ctl(b), DispositionError::ControlChar);
-            if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) {
-                break;
-            }
-            ok &= pred(b);
-            *i += 1;
-        }
-        ensure!(*i < raw.len() && raw[*i] == b'\'', DispositionError::InvalidExtValue);
-        let s = &raw[start..*i];
-        *i += 1;
-        Ok((s, ok))
-    };
     let v0 = *i;
-    let (charset, cs_ok) = scan_part(i, |b| TE_TOKEN_CHARS_STATIC[b as usize])?;
-    let (lang, lang_ok) = scan_part(i, is_lang_char)?;
-    ensure!(!charset.is_empty() && cs_ok, DispositionError::InvalidCharset);
-    ensure!(lang.is_empty() || (lang_ok && lang[0] != b'-' && lang[lang.len() - 1] != b'-'), DispositionError::InvalidExtValue);
+    let (charset, lang) = if let Some(prefix) = raw.get(v0..v0 + 7)
+        && (prefix == b"UTF-8''" || prefix == b"utf-8''")
+    {
+        *i = v0 + 7;
+        (&prefix[..5], b"".as_slice())
+    } else {
+        let ctl = if REJECT_TAB { is_encode_ctl } else { is_ctl_byte };
+        let scan_part = |i: &mut usize, pred: fn(u8) -> bool| -> Result<(&'a [u8], bool), DispositionError> {
+            let (start, mut ok) = (*i, true);
+            while *i < raw.len() {
+                let b = raw[*i];
+                bail_if!(ctl(b), DispositionError::ControlChar);
+                if b == b'\'' || (STOP_DELIM && matches!(b, b';' | b' ' | b'\t')) {
+                    break;
+                }
+                ok &= pred(b);
+                *i += 1;
+            }
+            ensure!(*i < raw.len() && raw[*i] == b'\'', DispositionError::InvalidExtValue);
+            let s = &raw[start..*i];
+            *i += 1;
+            Ok((s, ok))
+        };
+        let (charset, cs_ok) = scan_part(i, is_tchar_byte)?;
+        let (lang, lang_ok) = scan_part(i, is_lang_char)?;
+        ensure!(!charset.is_empty() && cs_ok, DispositionError::InvalidCharset);
+        ensure!(lang.is_empty() || (lang_ok && lang[0] != b'-' && lang[lang.len() - 1] != b'-'), DispositionError::InvalidExtValue);
+        (charset, lang)
+    };
     let val_start = *i;
     scan_ext_val::<REJECT_TAB, STOP_DELIM>(raw, i)?;
     Ok((&raw[v0..*i], ExtValue { charset, language: (!lang.is_empty()).then_some(lang), value: &raw[val_start..*i] }))
@@ -366,7 +376,7 @@ impl<'a> ContentDisposition<'a> {
         write_atomic(out, |o| {
             if let DispositionType::Other(t) = self.kind {
                 ensure!(!t.is_empty(), DispositionError::InvalidType);
-                check_token_ctl(t, |b| TE_TOKEN_CHARS_STATIC[b as usize], DispositionError::InvalidType)?;
+                check_token_ctl(t, is_tchar_byte, DispositionError::InvalidType)?;
             }
             o.try_extend_from_slice(self.kind.as_bytes())?;
             if let Some(n) = self.name {

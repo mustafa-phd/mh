@@ -3598,8 +3598,8 @@ mod validate_and_auth_perf {
             assert_eq!(auth_unescape(b"a\\\"b\\\\c", &mut s), Ok(5));
             assert_eq!(s.as_slice(), b"a\"b\\c");
         }
-        assert!(auth_unescape(b"dangling\\", &mut SliceSink::new(&mut ubuf)).is_err());
-        assert!(auth_unescape(b"toolong", &mut SliceSink::new(&mut ubuf[..3])).is_err());
+        assert_eq!(auth_unescape(b"dangling\\", &mut SliceSink::new(&mut ubuf)), Err(marbhttp_header_secure::auth::AuthError::InvalidParam));
+        assert_eq!(auth_unescape(b"toolong", &mut SliceSink::new(&mut ubuf[..3])), Err(marbhttp_header_secure::auth::AuthError::BufferTooSmall));
         {
             let mut s = SliceSink::new(&mut ubuf);
             assert_eq!(fwd_unescape(b"plain", &mut s), Ok(5));
@@ -3610,8 +3610,8 @@ mod validate_and_auth_perf {
             assert_eq!(fwd_unescape(b"x\\\"y\\\\z", &mut s), Ok(5));
             assert_eq!(s.as_slice(), b"x\"y\\z");
         }
-        assert!(fwd_unescape(b"dangling\\", &mut SliceSink::new(&mut ubuf)).is_err());
-        assert!(fwd_unescape(b"toolong", &mut SliceSink::new(&mut ubuf[..3])).is_err());
+        assert_eq!(fwd_unescape(b"dangling\\", &mut SliceSink::new(&mut ubuf)), Err(marbhttp_header_secure::forwarded::ForwardedError::InvalidSyntax));
+        assert_eq!(fwd_unescape(b"toolong", &mut SliceSink::new(&mut ubuf[..3])), Err(marbhttp_header_secure::forwarded::ForwardedError::Overflow));
 
         // 3. FieldBlock (arena.rs) direct push / get / clear / provenance flags (alloc)
         #[cfg(feature = "alloc")]

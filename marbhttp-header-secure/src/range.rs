@@ -109,10 +109,7 @@ impl ContentRange {
         }
     }
     #[inline(always)]
-    fn write_into_bytes(&self, buf: &mut [u8]) -> Option<usize> {
-        if !self.is_valid() {
-            return None;
-        }
+    fn write_into_bytes_unchecked(&self, buf: &mut [u8]) -> Option<usize> {
         let mut pos = 0usize;
         match *self {
             Self::Bytes { start, end, complete_len } => {
@@ -140,18 +137,36 @@ impl ContentRange {
         if !self.is_valid() {
             return Err(SinkOverflow);
         }
-        if let Some(dst) = out.try_claim_slice(self.encoded_len()) {
-            return self.write_into_bytes(dst).ok_or(SinkOverflow);
+        let need = self.encoded_len();
+        if let Some(dst) = out.try_claim_slice(need) {
+            return self.write_into_bytes_unchecked(dst).ok_or(SinkOverflow);
         }
-        let mut buf = [0u8; 72];
-        let written = self.write_into_bytes(&mut buf).ok_or(SinkOverflow)?;
-        out.try_extend_from_slice(&buf[..written])?;
-        Ok(written)
+        crate::sink::write_atomic(out, |s| match *self {
+            Self::Bytes { start, end, complete_len } => {
+                s.try_extend_from_slice(b"bytes ")?;
+                crate::_swar::write_u64_sink(start, s)?;
+                s.try_push(b'-')?;
+                crate::_swar::write_u64_sink(end, s)?;
+                s.try_push(b'/')?;
+                if let Some(len) = complete_len {
+                    crate::_swar::write_u64_sink(len, s)
+                } else {
+                    s.try_push(b'*')
+                }
+            }
+            Self::Unsatisfied { complete_len } => {
+                s.try_extend_from_slice(b"bytes */")?;
+                crate::_swar::write_u64_sink(complete_len, s)
+            }
+        })
     }
     #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."]
     #[inline]
     pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
-        let n = self.write_into_bytes(buf)?;
+        if !self.is_valid() {
+            return None;
+        }
+        let n = self.write_into_bytes_unchecked(buf)?;
         core::str::from_utf8(&buf[..n]).ok()
     }
 }

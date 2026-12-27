@@ -370,13 +370,26 @@ pub mod sfv {
         Ok(&s[start..end])
     }
     fn parse_int_or_dec<'a, const VALIDATE: bool>(s: &'a [u8], i: &mut usize, allow_dec: bool) -> Result<BareItem<'a>, SfvError> {
+        let len = s.len();
         let neg = s.get(*i) == Some(&b'-');
         if neg {
             *i += 1;
         }
+        let mut p = *i;
         let (mut val, mut int_digits) = (0i64, 0u8);
-        while let Some(&b) = s.get(*i) {
-            let d = b.wrapping_sub(b'0');
+        while p + 4 <= len && (!VALIDATE || int_digits <= 11) {
+            let w = crate::read_le_u32(s, p);
+            if ((w | w.wrapping_sub(0x3030_3030) | w.wrapping_add(0x4646_4646)) & 0x8080_8080) != 0 {
+                break;
+            }
+            let d = w & 0x0f0f_0f0f;
+            let d = (d * 10 + (d >> 8)) & 0x00ff_00ff;
+            val = val * 10_000 + ((d * 100 + (d >> 16)) & 0x0000_ffff) as i64;
+            int_digits += 4;
+            p += 4;
+        }
+        while p < len {
+            let d = s[p].wrapping_sub(b'0');
             if d > 9 {
                 break;
             }
@@ -384,8 +397,9 @@ pub mod sfv {
                 int_digits += 1;
                 ensure!(int_digits <= 15, SfvError::NumberOutOfRange);
             }
-            (val, *i) = (val * 10 + d as i64, *i + 1);
+            (val, p) = (val * 10 + d as i64, p + 1);
         }
+        *i = p;
         if VALIDATE {
             ensure!(int_digits > 0, SfvError::InvalidSyntax);
         }
@@ -465,14 +479,33 @@ pub mod sfv {
             }
             b':' => {
                 *i += 1;
-                let (out, nx) = split_byte_swar(&s[*i..], b':');
                 if VALIDATE {
-                    ensure!(nx.is_some() && is_valid_sfv_base64(out), SfvError::InvalidSyntax);
+                    let start = *i;
+                    let mut j = start;
+                    while j + 16 <= s.len() && !crate::is_nonzero16(bad_b64_16(crate::chunk16(s, j))) {
+                        j += 16;
+                    }
+                    while j < s.len() && (CHAR_FLAGS[s[j] as usize] & CF_SFV_B64) != 0 {
+                        j += 1;
+                    }
+                    let mut pad = 0usize;
+                    while j < s.len() && s[j] == b'=' && pad < 2 {
+                        j += 1;
+                        pad += 1;
+                    }
+                    ensure!(s.get(j) == Some(&b':'), SfvError::InvalidSyntax);
+                    let out = &s[start..j];
+                    if !out.is_empty() {
+                        ensure!((out.len() & 3) == 0 && b64_trailing_bits_ok(out, pad), SfvError::InvalidSyntax);
+                    }
+                    *i = j + 1;
+                    Ok(BareItem::ByteSequence(out))
                 } else {
+                    let (out, nx) = split_byte_swar(&s[*i..], b':');
                     ensure!(nx.is_some(), SfvError::InvalidSyntax);
+                    *i += out.len() + 1;
+                    Ok(BareItem::ByteSequence(out))
                 }
-                *i += out.len() + 1;
-                Ok(BareItem::ByteSequence(out))
             }
             b'@' => {
                 *i += 1;
@@ -485,18 +518,53 @@ pub mod sfv {
                 *i += 1;
                 if VALIDATE {
                     ensure!(s.get(*i) == Some(&b'"'), SfvError::InvalidSyntax);
+                    *i += 1;
+                    let start = *i;
+                    let (mut j, mut utf8) = (start, Utf8ByteStepper::new());
+                    while j < s.len() {
+                        if utf8.is_complete() {
+                            while j + 8 <= s.len() {
+                                let w = read_le_u64(s, j);
+                                let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'%');
+                                if m != 0 {
+                                    j += (m.trailing_zeros() >> 3) as usize;
+                                    break;
+                                }
+                                j += 8;
+                            }
+                            if j == s.len() {
+                                return Err(SfvError::InvalidSyntax);
+                            }
+                        }
+                        match s[j] {
+                            b'"' => {
+                                ensure!(utf8.is_complete(), SfvError::InvalidSyntax);
+                                let out = &s[start..j];
+                                *i = j + 1;
+                                return Ok(BareItem::DisplayString(out));
+                            }
+                            b'%' => {
+                                let Some(&[h0, h1]) = s.get(j + 1..j + 3) else { return Err(SfvError::InvalidSyntax) };
+                                let (Some(n0), Some(n1)) = (lower_hex_val(h0), lower_hex_val(h1)) else { return Err(SfvError::InvalidSyntax) };
+                                ensure!(utf8.push((n0 << 4) | n1), SfvError::InvalidSyntax);
+                                j += 3;
+                            }
+                            c if (0x20..=0x7e).contains(&c) => {
+                                ensure!(utf8.push(c), SfvError::InvalidSyntax);
+                                j += 1;
+                            }
+                            _ => return Err(SfvError::InvalidSyntax),
+                        }
+                    }
+                    Err(SfvError::InvalidSyntax)
                 } else {
                     ensure!(*i < s.len(), SfvError::InvalidSyntax);
-                }
-                *i += 1;
-                let (out, nx) = split_byte_swar(&s[*i..], b'"');
-                if VALIDATE {
-                    ensure!(nx.is_some() && is_valid_display_string(out), SfvError::InvalidSyntax);
-                } else {
+                    *i += 1;
+                    let (out, nx) = split_byte_swar(&s[*i..], b'"');
                     ensure!(nx.is_some(), SfvError::InvalidSyntax);
+                    *i += out.len() + 1;
+                    Ok(BareItem::DisplayString(out))
                 }
-                *i += out.len() + 1;
-                Ok(BareItem::DisplayString(out))
             }
             b'A'..=b'Z' | b'a'..=b'z' | b'*' => {
                 let start = *i;

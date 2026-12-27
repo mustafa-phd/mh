@@ -721,7 +721,7 @@ mod header_map {
         let mut m2 = HeaderMap::from_headers_with_flags(&raw_ok, &hs_ok, |i| i >= 1).unwrap();
         assert!((!m2.is_sensitive(KnownHeader::Host), m2.is_sensitive(KnownHeader::Authorization), m2.is_sensitive("x-custom-s")) == (true, true, true));
         let (raw_bad, hs_bad) = mk_hdrs(&[(b"X-Ok", b"ok"), (b"Bad Name", b"oops")]);
-        assert!(m2.extend_from_headers_with_flags(&raw_bad, &hs_bad, |_| true).is_err());
+        assert_eq!(m2.extend_from_headers_with_flags(&raw_bad, &hs_bad, |_| true), Err(SecureError::MalformedHeaderName));
         assert_eq!(m2.len(), 3);
         assert!(m2.is_sensitive(KnownHeader::Authorization));
         assert!(m2.is_sensitive("x-custom-s"));
@@ -1789,47 +1789,64 @@ mod sfv_escape {
     }
 }
 
-#[cfg(feature = "alloc")]
-mod wave_46a_parity {
-    use marbhttp_header_secure::auth::{parse_authorization, Credentials};
+mod wave_46a_nostd {
     use marbhttp_header_secure::cookie::{encode_cookies, Cookie, CookieError, SameSite, SetCookie};
-    use marbhttp_header_secure::cors::{CorsAllowedOrigins, CorsHeaderList, CorsMethod, CorsMethodMask, CorsPolicy, CorsRequestHeaders};
-    use marbhttp_header_secure::forwarded::{ForwardedElement, ViaHop};
-    use marbhttp_header_secure::link::{encode_link_value, parse_link, Link, LinkError};
-    use marbhttp_header_secure::{ByteSink, HeaderMap, KnownHeader, SecureConfig, SliceSink};
+    use marbhttp_header_secure::cors::{CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason};
+    use marbhttp_header_secure::link::{encode_link_value, parse_link, LinkError, LinkValue};
+    use marbhttp_header_secure::{hex_nibble, is_tchar_byte, ByteSink, SliceSink, HEX_LUT_STATIC};
 
     #[test]
-    fn rfc8288_link_parse_iter_find_encode_and_errors() {
-        let raw = br#"<https://api.example.com/items?page=2>; rel="next"; type="application/json", </style.css>; rel=preload; as="style"; crossorigin"#;
+    fn rfc8288_link_nostd_parse_encode_roundtrip_and_non_ascii_reject() {
+        let raw = br#"<https://api.example.com/items?page=2>; rel="next"; type="application/json"; title="Page \"2\" \\ Next"; hreflang=en, </style.css>; rel=preload; as="style"; crossorigin"#;
         let link = parse_link(raw).expect("valid Link header");
         assert_eq!(link.as_bytes(), raw);
-        let vals: Vec<_> = link.iter().collect();
-        assert_eq!(vals.len(), 2);
-        assert_eq!(vals[0].target, b"https://api.example.com/items?page=2");
-        assert_eq!(vals[0].rel(), Some(b"next".as_slice()));
-        assert_eq!(vals[0].param(b"TYPE").map(|p| p.value), Some(b"application/json".as_slice()));
-        assert_eq!(vals[1].target, b"/style.css");
-        assert_eq!(vals[1].rel(), Some(b"preload".as_slice()));
-        assert_eq!(vals[1].param(b"as").map(|p| p.value), Some(b"style".as_slice()));
-        assert_eq!(vals[1].param(b"crossorigin").map(|p| p.value), Some(b"".as_slice()));
+        let mut it = link.iter();
+        let v0 = it.next().unwrap();
+        let v1 = it.next().unwrap();
+        assert!(it.next().is_none());
+        assert_eq!(v0.target, b"https://api.example.com/items?page=2");
+        assert_eq!(v0.rel(), Some(b"next".as_slice()));
+        assert!(v0.has_rel(b"NEXT"));
+        assert_eq!(v0.media_type(), Some(b"application/json".as_slice()));
+        assert_eq!(v0.title(), Some(br#"Page \"2\" \\ Next"#.as_slice()));
+        assert_eq!(v0.hreflang(), Some(b"en".as_slice()));
+        assert_eq!(v1.target, b"/style.css");
+        assert_eq!(v1.rel(), Some(b"preload".as_slice()));
+        assert_eq!(v1.param(b"as").map(|p| p.value), Some(b"style".as_slice()));
+        assert_eq!(v1.param(b"crossorigin").map(|p| p.value), Some(b"".as_slice()));
         assert_eq!(link.find_rel(b"NEXT").map(|v| v.target), Some(b"https://api.example.com/items?page=2".as_slice()));
+        assert_eq!(link.find_rel(b"preload").map(|v| v.target), Some(b"/style.css".as_slice()));
         assert_eq!(link.find_rel(b"prev"), None);
 
-        // Round-trip via LinkValue::encode and encode_link_value
+        // Quoted-string parameter round-trip must NOT double-escape \" or \\!
         let mut buf = [0u8; 256];
         let mut sink = SliceSink::new(&mut buf);
-        vals[0].encode(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), br#"<https://api.example.com/items?page=2>; rel=next; type="application/json""#);
+        v0.encode(&mut sink).unwrap();
+        assert_eq!(sink.as_slice(), br#"<https://api.example.com/items?page=2>; rel=next; type="application/json"; title="Page \"2\" \\ Next"; hreflang=en"#);
+        let reparsed = LinkValue::parse(sink.as_slice()).unwrap();
+        assert_eq!(reparsed.title(), v0.title());
 
+        // LinkValue::new and encode_link_value
         let mut sink2 = SliceSink::new(&mut buf);
-        encode_link_value(b"/next", &[(b"rel", b"next"), (b"title", b"Next Page"), (b"nopreload", b"")], &mut sink2).unwrap();
-        assert_eq!(sink2.as_slice(), br#"</next>; rel=next; title="Next Page"; nopreload="""#);
+        LinkValue::new(b"/bare").encode(&mut sink2).unwrap();
+        assert_eq!(sink2.as_slice(), b"</bare>");
+        let mut sink3 = SliceSink::new(&mut buf);
+        encode_link_value(b"/next", &[(b"rel", b"next"), (b"title", b"Next \"Page\""), (b"nopreload", b"")], &mut sink3).unwrap();
+        assert_eq!(sink3.as_slice(), br#"</next>; rel=next; title="Next \"Page\""; nopreload="""#);
+
+        // Non-ASCII bytes in Link target must be rejected per RFC 8288
+        assert_eq!(parse_link(b"</caf\xc3\xa9>; rel=next"), Err(LinkError::InvalidTarget));
+        assert_eq!(LinkValue::parse(b"</bad\x80target>"), Err(LinkError::InvalidTarget));
+        let mut sink_err = SliceSink::new(&mut buf);
+        assert_eq!(LinkValue::new(b"/caf\xc3\xa9").encode(&mut sink_err), Err(LinkError::InvalidTarget));
+        assert_eq!(encode_link_value(b"/\xff", &[], &mut sink_err), Err(LinkError::InvalidTarget));
+        assert!(sink_err.as_slice().is_empty());
 
         // Transactional rollback on overflow
         let mut tiny = [0u8; 8];
         let mut tsink = SliceSink::new(&mut tiny);
         tsink.try_extend_from_slice(b"KEEP").unwrap();
-        assert_eq!(vals[0].encode(&mut tsink), Err(LinkError::Overflow));
+        assert_eq!(v0.encode(&mut tsink), Err(LinkError::Overflow));
         assert_eq!(tsink.as_slice(), b"KEEP");
 
         // Error cases
@@ -1839,8 +1856,101 @@ mod wave_46a_parity {
         assert_eq!(parse_link(b"</bad\r\ntarget>"), Err(LinkError::InvalidTarget));
         assert_eq!(parse_link(b"</ok>; bad param=1"), Err(LinkError::InvalidParameter));
         assert_eq!(parse_link(b"</ok>; title=\"unterminated"), Err(LinkError::InvalidParameter));
+    }
 
-        // TypedHeader integration
+    #[test]
+    fn cookie_nostd_builders_and_get_lookup() {
+        const BUILT: SetCookie<'static> = SetCookie::new(b"__Host-sid", b"abc123")
+            .with_expires(b"Wed, 21 Oct 2015 07:28:00 GMT")
+            .with_max_age(3600)
+            .with_path(b"/")
+            .with_secure(true)
+            .with_http_only(true)
+            .with_same_site(SameSite::Strict)
+            .with_partitioned(true);
+        let mut buf = [0u8; 256];
+        let mut sink = SliceSink::new(&mut buf);
+        BUILT.encode(&mut sink).unwrap();
+        let reparsed = SetCookie::parse(sink.as_slice()).unwrap();
+        assert_eq!(reparsed.name, b"__Host-sid");
+        assert_eq!(reparsed.value, b"abc123");
+        assert_eq!(reparsed.max_age, Some(3600));
+        assert!(reparsed.secure && reparsed.http_only && reparsed.partitioned);
+        assert_eq!(reparsed.same_site, Some(SameSite::Strict));
+
+        let with_dom = SetCookie::new(b"pref", b"dark").with_domain(b"example.com");
+        assert_eq!(with_dom.domain, Some(b"example.com".as_slice()));
+
+        const RM: SetCookie<'static> = SetCookie::removal(b"sid");
+        let mut sink2 = SliceSink::new(&mut buf);
+        RM.encode(&mut sink2).unwrap();
+        assert_eq!(sink2.as_slice(), b"sid=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0");
+
+        let mut sink3 = SliceSink::new(&mut buf);
+        encode_cookies(&[(b"a", b"1"), (b"b", b"two"), (b"c", b"three=3")], &mut sink3).unwrap();
+        assert_eq!(sink3.as_slice(), b"a=1; b=two; c=three=3");
+        let parsed = Cookie::parse(sink3.as_slice()).unwrap();
+        assert_eq!(parsed.as_bytes(), b"a=1; b=two; c=three=3");
+        assert_eq!(parsed.get(b"a"), Some(b"1".as_slice()));
+        assert_eq!(parsed.get(b"b"), Some(b"two".as_slice()));
+        assert_eq!(parsed.get(b"c"), Some(b"three=3".as_slice()));
+        assert_eq!(parsed.get(b"c=three"), None);
+        assert_eq!(parsed.get(b""), None);
+        assert_eq!(parsed.get(b"missing"), None);
+        assert_eq!(parsed.iter().count(), 3);
+
+        let mut sink_err = SliceSink::new(&mut buf);
+        assert_eq!(encode_cookies(&[], &mut sink_err), Err(CookieError::EmptyName));
+        assert_eq!(encode_cookies(&[(b"bad name", b"1")], &mut sink_err), Err(CookieError::InvalidName));
+        assert_eq!(encode_cookies(&[(b"a", b"bad;val")], &mut sink_err), Err(CookieError::InvalidValue));
+        let mut tiny = [0u8; 6];
+        let mut tsink = SliceSink::new(&mut tiny);
+        tsink.try_extend_from_slice(b"OK").unwrap();
+        assert_eq!(encode_cookies(&[(b"a", b"1"), (b"b", b"2")], &mut tsink), Err(CookieError::Overflow));
+        assert_eq!(tsink.as_slice(), b"OK");
+    }
+
+    #[test]
+    fn cors_policy_nostd_authorization_with_wildcard_and_static_lut_helpers() {
+        const AUTH_ONLY: &[&[u8]] = &[b"Authorization"];
+        let mut methods = CorsMethodMask::EMPTY;
+        methods.insert(CorsMethod::Get);
+        methods.insert(CorsMethod::Post);
+        let origin = Some(b"https://app.example.com".as_slice());
+
+        // Wildcard allow_any_header without explicit Authorization rejects Authorization
+        let wild_no_auth = CorsPolicy::new(CorsAllowedOrigins::Any).with_allow_any_header(true).with_methods(methods);
+        assert_eq!(wild_no_auth.evaluate_preflight(origin, Some(b"GET"), Some(b"Authorization")), Err(CorsRejectReason::HeaderNotAllowed));
+
+        // Wildcard allow_any_header WITH explicit Authorization accepts Authorization and preserves it in allow_headers
+        let wild_with_auth = CorsPolicy::new(CorsAllowedOrigins::Any).with_allow_any_header(true).with_headers(AUTH_ONLY).with_methods(methods);
+        let dec = wild_with_auth.evaluate_preflight(origin, Some(b"GET"), Some(b"Authorization, X-Custom")).unwrap();
+        assert!(dec.allow_any_header);
+        assert_eq!(dec.allow_headers, AUTH_ONLY);
+
+        // Static LUT helpers
+        assert!(is_tchar_byte(b'A') && is_tchar_byte(b'-') && !is_tchar_byte(b' ') && !is_tchar_byte(b':'));
+        assert_eq!(hex_nibble(b'0'), 0);
+        assert_eq!(hex_nibble(b'f'), 15);
+        assert_eq!(hex_nibble(b'G'), 0xFF);
+        assert_eq!(HEX_LUT_STATIC[b'A' as usize], 10);
+    }
+}
+
+#[cfg(feature = "alloc")]
+mod wave_46a_parity {
+    use marbhttp_header_secure::auth::{parse_authorization, Credentials};
+    use marbhttp_header_secure::binary_http::BinaryHttpError;
+    use marbhttp_header_secure::cookie::Cookie;
+    use marbhttp_header_secure::cors::{AccessControlAllowOrigin, CorsAllowedOrigins, CorsDecision, CorsHeaderList, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason, CorsRequestHeaders};
+    use marbhttp_header_secure::forwarded::{ForwardedElement, ViaHop};
+    use marbhttp_header_secure::link::{parse_link, Link};
+    use marbhttp_header_secure::{HeaderMap, KnownHeader, SecureConfig, SecureError, SliceSink};
+
+    #[test]
+    fn rfc8288_link_typed_header_integration() {
+        let raw = br#"<https://api.example.com/items?page=2>; rel="next"; type="application/json", </style.css>; rel=preload; as="style"; crossorigin"#;
+        let link = parse_link(raw).expect("valid Link header");
         let mut map = HeaderMap::new();
         map.typed_insert(&link).unwrap();
         let decoded = map.typed_get::<Link<'_>>().unwrap().unwrap();
@@ -1871,7 +1981,7 @@ mod wave_46a_parity {
         assert!(matches!(a.get_str("x-bin"), Some(Err(_))));
         let bins: Vec<_> = a.get_all_str("X-Bin").collect();
         assert_eq!(bins.len(), 1);
-        assert!(bins[0].is_err());
+        assert_eq!(bins[0].unwrap_err().valid_up_to(), 0);
 
         // PartialEq / Eq: order-independent keys, order-sensitive multi-values, case-insensitive names
         let mut b = HeaderMap::new();
@@ -1907,54 +2017,37 @@ mod wave_46a_parity {
     }
 
     #[test]
-    fn cookie_fluent_builders_removal_and_request_encoder() {
-        const BUILT: SetCookie<'static> = SetCookie::new(b"__Host-sid", b"abc123")
-            .with_expires(b"Wed, 21 Oct 2015 07:28:00 GMT")
-            .with_max_age(3600)
-            .with_path(b"/")
-            .with_secure(true)
-            .with_http_only(true)
-            .with_same_site(SameSite::Strict)
-            .with_partitioned(true);
-        let mut buf = [0u8; 256];
-        let mut sink = SliceSink::new(&mut buf);
-        BUILT.encode(&mut sink).unwrap();
-        let reparsed = SetCookie::parse(sink.as_slice()).unwrap();
-        assert_eq!(reparsed.name, b"__Host-sid");
-        assert_eq!(reparsed.value, b"abc123");
-        assert_eq!(reparsed.max_age, Some(3600));
-        assert!(reparsed.secure && reparsed.http_only && reparsed.partitioned);
-        assert_eq!(reparsed.same_site, Some(SameSite::Strict));
+    fn header_map_eq_stale_custom_slots_no_oob_panic_and_cross_seed() {
+        // Regression for HeaderMap::eq OOB panic / stale custom_chains slots after remove + clear/compact.
+        let mut m1 = HeaderMap::with_seed(111);
+        for i in 0..32u32 {
+            let k = format!("x-custom-{i:02}");
+            m1.insert(k.as_bytes(), b"val").unwrap();
+        }
+        // Remove many keys so backward-shift delete leaves stale custom_chains indices
+        for i in 0..30u32 {
+            let k = format!("x-custom-{i:02}");
+            assert!(m1.remove(k.as_bytes()));
+        }
+        // Trigger compaction / clear + re-insert with fewer entries (shrinks entries.len() below stale indices!)
+        m1.clear();
+        m1.insert("x-live", b"1").unwrap();
 
-        let with_dom = SetCookie::new(b"pref", b"dark").with_domain(b"example.com");
-        assert_eq!(with_dom.domain, Some(b"example.com".as_slice()));
+        let mut m2 = HeaderMap::with_seed(111);
+        m2.insert("X-LIVE", b"1").unwrap();
+        assert_eq!(m1, m2);
+        assert_eq!(m2, m1);
 
-        const RM: SetCookie<'static> = SetCookie::removal(b"sid");
-        let mut sink2 = SliceSink::new(&mut buf);
-        RM.encode(&mut sink2).unwrap();
-        assert_eq!(sink2.as_slice(), b"sid=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0");
+        // Cross-seed equality
+        let mut m3 = HeaderMap::with_seed(999);
+        m3.insert("x-live", b"1").unwrap();
+        assert_eq!(m1, m3);
+        assert_eq!(m3, m1);
 
-        // Cookie request encoder & validated wrapper
-        let mut sink3 = SliceSink::new(&mut buf);
-        encode_cookies(&[(b"a", b"1"), (b"b", b"two")], &mut sink3).unwrap();
-        assert_eq!(sink3.as_slice(), b"a=1; b=two");
-        let parsed = Cookie::parse(sink3.as_slice()).unwrap();
-        assert_eq!(parsed.as_bytes(), b"a=1; b=two");
-        assert_eq!(parsed.get(b"a"), Some(b"1".as_slice()));
-        assert_eq!(parsed.get(b"b"), Some(b"two".as_slice()));
-        assert_eq!(parsed.get(b"missing"), None);
-        assert_eq!(parsed.iter().count(), 2);
-
-        // Reject empty / invalid name / invalid value & rollback on overflow
-        let mut sink_err = SliceSink::new(&mut buf);
-        assert_eq!(encode_cookies(&[], &mut sink_err), Err(CookieError::EmptyName));
-        assert_eq!(encode_cookies(&[(b"bad name", b"1")], &mut sink_err), Err(CookieError::InvalidName));
-        assert_eq!(encode_cookies(&[(b"a", b"bad;val")], &mut sink_err), Err(CookieError::InvalidValue));
-        let mut tiny = [0u8; 6];
-        let mut tsink = SliceSink::new(&mut tiny);
-        tsink.try_extend_from_slice(b"OK").unwrap();
-        assert_eq!(encode_cookies(&[(b"a", b"1"), (b"b", b"2")], &mut tsink), Err(CookieError::Overflow));
-        assert_eq!(tsink.as_slice(), b"OK");
+        // Different wire_bytes fast reject
+        let mut m4 = HeaderMap::with_seed(111);
+        m4.insert("x-live", b"12").unwrap();
+        assert_ne!(m1, m4);
     }
 
     #[test]
@@ -1999,7 +2092,7 @@ mod wave_46a_parity {
         assert_eq!(h_pre.get(KnownHeader::Vary), Some(b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers".as_slice()));
 
         // Preflight rejects unlisted header even with >8 custom headers
-        assert!(policy.evaluate_preflight(origin, Some(b"POST"), Some(b"x-custom-01, x-not-allowed")).is_err());
+        assert_eq!(policy.evaluate_preflight(origin, Some(b"POST"), Some(b"x-custom-01, x-not-allowed")), Err(CorsRejectReason::HeaderNotAllowed));
 
         // Wildcard allow_any_header emits `*`
         let wild_policy = CorsPolicy::new(CorsAllowedOrigins::Any).with_allow_any_header(true).with_methods(methods);
@@ -2009,6 +2102,32 @@ mod wave_46a_parity {
         dec_wild.apply_to_headers(&mut h_wild).unwrap();
         assert_eq!(h_wild.get(KnownHeader::AccessControlAllowOrigin), Some(b"*".as_slice()));
         assert_eq!(h_wild.get(KnownHeader::AccessControlAllowHeaders), Some(b"*".as_slice()));
+
+        // Wildcard allow_any_header + explicit Authorization emits `*, Authorization`
+        let wild_auth = CorsPolicy::new(CorsAllowedOrigins::Any).with_allow_any_header(true).with_headers(&[b"Authorization"]).with_methods(methods);
+        let dec_wa = wild_auth.evaluate_preflight(origin, Some(b"GET"), Some(b"Authorization, X-Foo")).unwrap();
+        let mut h_wa = HeaderMap::new();
+        dec_wa.apply_to_headers(&mut h_wa).unwrap();
+        assert_eq!(h_wa.get(KnownHeader::AccessControlAllowHeaders), Some(b"*, Authorization".as_slice()));
+
+        // Transactional apply_to_headers: invalid expose_headers or allow_headers leaves HeaderMap untouched
+        let bad_dec = CorsDecision {
+            allow_origin: AccessControlAllowOrigin::Any,
+            allow_credentials: true,
+            vary_origin: true,
+            allow_methods: methods,
+            max_age: Some(60),
+            allow_headers: &[b"Bad Header\r\n"],
+            allow_any_header: false,
+            expose_headers: &[],
+            vary_request_method: true,
+            vary_request_headers: true,
+        };
+        let mut h_tx = HeaderMap::new();
+        h_tx.insert(KnownHeader::Host, b"keep.example").unwrap();
+        let before = h_tx.clone();
+        assert_eq!(bad_dec.apply_to_headers(&mut h_tx), Err(SecureError::MalformedHeaderValue));
+        assert_eq!(h_tx, before);
     }
 
     #[test]
@@ -2061,6 +2180,6 @@ mod wave_46a_parity {
         for valid in [b"x-http2-id".as_slice(), b"content-md5", b"x-b3-traceid-1234567890", b"h2"] {
             marbhttp_header_secure::binary_http::validate_name(valid, &cfg).unwrap();
         }
-        assert!(marbhttp_header_secure::binary_http::validate_name(b"X-Upper-1", &cfg).is_err());
+        assert_eq!(marbhttp_header_secure::binary_http::validate_name(b"X-Upper-1", &cfg), Err(BinaryHttpError::InvalidHeaderName));
     }
 }

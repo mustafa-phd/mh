@@ -370,6 +370,11 @@ pub mod _swar {
     pub fn skip_ows(s: &[u8], i: usize) -> usize {
         super::skip_ows(s, i)
     }
+    #[doc = "Skips ASCII OWS (`' '` / `'\\t'`) and `sep` bytes starting at `i`."]
+    #[inline(always)]
+    pub fn skip_ows_sep(s: &[u8], i: usize, sep: u8) -> usize {
+        super::skip_ows_sep(s, i, sep)
+    }
     #[doc = "Splits `s` on the first `delim` byte using SWAR 8-byte scanning."]
     #[inline(always)]
     pub fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
@@ -554,27 +559,54 @@ pub(crate) const fn eq_ascii_lower_const<const N: usize>(a: &[u8], lower: &[u8; 
     true
 }
 #[inline(always)]
+fn eq_ascii_ci_u64(wa: u64, wb: u64) -> bool {
+    let diff = wa ^ wb;
+    if diff == 0 {
+        return true;
+    }
+    if (diff & !0x2020_2020_2020_2020) != 0 {
+        return false;
+    }
+    let lc = wa | 0x2020_2020_2020_2020;
+    let lo = lc & 0x7f7f_7f7f_7f7f_7f7f;
+    ((diff << 2) & !((!lc) & (lo + 0x1f1f_1f1f_1f1f_1f1f) & !(lo + 0x0505_0505_0505_0505) & 0x8080_8080_8080_8080)) == 0
+}
+#[inline(always)]
+fn eq_ascii_ci_u32(wa: u32, wb: u32) -> bool {
+    let diff = wa ^ wb;
+    if diff == 0 {
+        return true;
+    }
+    if (diff & !0x2020_2020) != 0 {
+        return false;
+    }
+    let lc = wa | 0x2020_2020;
+    let lo = lc & 0x7f7f_7f7f;
+    ((diff << 2) & !((!lc) & (lo + 0x1f1f_1f1f) & !(lo + 0x0505_0505) & 0x8080_8080)) == 0
+}
+#[inline(always)]
 pub(crate) fn eq_ascii_ci_fast(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     if len != b.len() {
         return false;
     }
-    let mut i = 0usize;
-    while i + 8 <= len {
-        let (wa, wb) = (read_le_u64(a, i), read_le_u64(b, i));
-        let diff = wa ^ wb;
-        if diff != 0 {
-            if (diff & !0x2020_2020_2020_2020) != 0 {
-                return false;
-            }
-            let lc = wa | 0x2020_2020_2020_2020;
-            let lo = lc & 0x7f7f_7f7f_7f7f_7f7f;
-            if ((diff << 2) & !((!lc) & (lo + 0x1f1f_1f1f_1f1f_1f1f) & !(lo + 0x0505_0505_0505_0505) & 0x8080_8080_8080_8080)) != 0 {
-                return false;
-            }
+    if len >= 8 {
+        if len <= 16 {
+            return eq_ascii_ci_u64(read_le_u64(a, 0), read_le_u64(b, 0)) && eq_ascii_ci_u64(read_le_u64(a, len - 8), read_le_u64(b, len - 8));
         }
-        i += 8;
+        let mut i = 0usize;
+        while i + 8 <= len {
+            if !eq_ascii_ci_u64(read_le_u64(a, i), read_le_u64(b, i)) {
+                return false;
+            }
+            i += 8;
+        }
+        return eq_ascii_ci_u64(read_le_u64(a, len - 8), read_le_u64(b, len - 8));
     }
+    if len >= 4 {
+        return eq_ascii_ci_u32(read_le_u32(a, 0), read_le_u32(b, 0)) && eq_ascii_ci_u32(read_le_u32(a, len - 4), read_le_u32(b, len - 4));
+    }
+    let mut i = 0usize;
     while i < len {
         if !a[i].eq_ignore_ascii_case(&b[i]) {
             return false;
@@ -630,8 +662,18 @@ pub const HEX_LUT: [u8; 256] = {
     }
     t
 };
-pub(crate) static TE_TOKEN_CHARS_STATIC: [bool; 256] = TE_TOKEN_CHARS;
-pub(crate) static HEX_LUT_STATIC: [u8; 256] = HEX_LUT;
+#[doc = "Static reference to the shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."]
+pub static HEX_LUT_STATIC: [u8; 256] = HEX_LUT;
+#[doc = "Returns `true` if `b` is a valid RFC 9110 token character (`tchar`), backed by the shared static flag table."]
+#[inline(always)]
+pub fn is_tchar_byte(b: u8) -> bool {
+    (CHAR_FLAGS[b as usize] & CF_AUTH_TCHAR) != 0
+}
+#[doc = "Returns the ASCII hexadecimal nibble value (`0..=15`) for `b`, or `0xFF` if `b` is not a hex digit."]
+#[inline(always)]
+pub fn hex_nibble(b: u8) -> u8 {
+    HEX_LUT_STATIC[b as usize]
+}
 pub(crate) const CF_PCHAR_MASK: u16 = 0x0003;
 pub(crate) const CF_AUTH_TCHAR: u16 = 1 << 2;
 pub(crate) const CF_URI_UNRES: u16 = 1 << 3;
@@ -760,12 +802,19 @@ pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize {
     i
 }
 #[inline(always)]
+pub(crate) fn skip_ows_sep(s: &[u8], mut i: usize, sep: u8) -> usize {
+    while i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == sep) {
+        i += 1;
+    }
+    i
+}
+#[inline(always)]
 pub(crate) fn is_tchar(s: &[u8]) -> bool {
     !s.is_empty() && tchar_name_valid(s)
 }
 #[inline(always)]
 pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize {
-    while i < s.len() && TE_TOKEN_CHARS_STATIC[s[i] as usize] {
+    while i < s.len() && is_tchar_byte(s[i]) {
         i += 1;
     }
     i
@@ -1142,7 +1191,7 @@ pub(crate) fn classify_name_kind(n: &[u8]) -> NameKind {
 fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> {
     let mut has_us = false;
     for &b in n {
-        ensure!(TE_TOKEN_CHARS_STATIC[b as usize], SecureError::MalformedHeaderName);
+        ensure!(is_tchar_byte(b), SecureError::MalformedHeaderName);
         has_us |= b == b'_';
     }
     Ok(has_us)
@@ -1266,22 +1315,26 @@ pub fn host_valid(value: &[u8]) -> bool {
 }
 #[inline]
 pub(crate) fn te_list_line(value: &[u8]) -> Option<bool> {
-    let (mut last, mut cnt) = (b"".as_slice(), 0usize);
-    let ok = !value.is_empty()
-        && value.split(|&b| b == b',').all(|p| {
-            let t = trim_slice_slow(p, 0).0;
-            cnt += usize::from(t.eq_ignore_ascii_case(b"chunked"));
-            last = t;
-            !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS_STATIC[b as usize])
-        });
-    let last_chunked = last.eq_ignore_ascii_case(b"chunked");
-    (ok && (cnt == 0 || (cnt == 1 && last_chunked))).then_some(last_chunked)
+    if value.is_empty() {
+        return None;
+    }
+    let (mut last_chunked, mut cnt) = (false, 0usize);
+    for p in value.split(|&b| b == b',') {
+        let t = trim_ows(p);
+        if t.is_empty() || !tchar_name_valid(t) {
+            return None;
+        }
+        let is_c = eq_ascii_ci_fast(t, b"chunked");
+        cnt += usize::from(is_c);
+        last_chunked = is_c;
+    }
+    (cnt == 0 || (cnt == 1 && last_chunked)).then_some(last_chunked)
 }
 #[doc = "True when `value` is `chunked`, or (with `allow_list`) a tchar token list ending in a single `chunked`."]
 #[inline]
 pub fn te_chunked(value: &[u8], allow_list: bool) -> bool {
     if !allow_list {
-        trim_slice(value, 0).0.eq_ignore_ascii_case(b"chunked")
+        eq_ascii_ci_fast(trim_ows(value), b"chunked")
     } else {
         te_list_line(value) == Some(true)
     }

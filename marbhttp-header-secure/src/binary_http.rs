@@ -16,9 +16,9 @@ pub use crate::sink::write_atomic;
 
 use crate::{
     _swar, bad_val_fast, bail_if, chunk16, doc_enum, doc_struct, eq_ascii_ci_fast, eq_ascii_lower_const, host_valid, http1_status_prefix, impl_error_display, is_all_vchar_sp, is_connect_2xx, is_ctl_byte,
-    is_no_body_response, is_nonzero16, is_standard_method, parse_content_length, read_le_u64, reject_if_forbidden_underscore, scan_all_16, span_bytes, swar_bad_alnum8,
+    is_no_body_response, is_nonzero16, is_standard_method, is_tchar_byte, parse_content_length, read_le_u64, reject_if_forbidden_underscore, scan_all_16, span_bytes, swar_bad_alnum8,
     uri::{bad_pchar, pchar_valid, swar_bad_path_fast4, swar_bad_path_fast8},
-    validate_method, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, CF_CC_NOT_LOWER_TCHAR, CF_CC_UNDERSCORE, CF_PCHAR_MASK, CHAR_FLAGS, TE_TOKEN_CHARS_STATIC,
+    validate_method, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, CF_CC_NOT_LOWER_TCHAR, CF_CC_UNDERSCORE, CF_PCHAR_MASK, CHAR_FLAGS,
 };
 
 /// Defines protocol-specific `RequestHead`, `ResponseHead`, error mapping, and `validate_*` wrappers.
@@ -219,7 +219,7 @@ fn scan_name_colon_tail(s: &[u8], pos: usize, mut i: usize, strict_crlf: bool, t
         }
         if b == b'_' {
             has_us = true;
-        } else if !TE_TOKEN_CHARS_STATIC[b as usize] {
+        } else if !is_tchar_byte(b) {
             name_bad = true;
         }
         i += 1;
@@ -790,7 +790,7 @@ fn validate_pseudo_authority(value: &[u8], cfg: &SecureConfig) -> Result<(), Bin
 #[inline(always)]
 fn validate_pseudo_protocol(value: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-    bail_if!(value.is_empty() || !value.iter().all(|&b| TE_TOKEN_CHARS_STATIC[b as usize]), BinaryHttpError::InvalidPseudoHeader);
+    bail_if!(value.is_empty() || !value.iter().all(|&b| is_tchar_byte(b)), BinaryHttpError::InvalidPseudoHeader);
     Ok(())
 }
 const REQ_FLAG_STATIC_MASKS: u8 = 1 << 0;

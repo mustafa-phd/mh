@@ -1508,7 +1508,7 @@ impl<'a> Iterator for HeaderMapStrValues<'a> {
 impl core::iter::FusedIterator for HeaderMapStrValues<'_> {}
 impl PartialEq for HeaderMap {
     fn eq(&self, other: &Self) -> bool {
-        if self.len != other.len || self.keys_len() != other.keys_len() || self.known_mask != other.known_mask {
+        if self.len != other.len || self.wire_bytes != other.wire_bytes || self.keys_len() != other.keys_len() || self.known_mask != other.known_mask {
             return false;
         }
         for (word_idx, &word) in self.known_mask.iter().enumerate() {
@@ -1525,17 +1525,25 @@ impl PartialEq for HeaderMap {
             }
         }
         if self.custom_table.len != 0 {
-            for &ch in &self.custom_chains {
-                if ch.0 != SLOT_NONE {
-                    let name = self.entries[ch.0 as usize].name.as_slice(&self.buf);
-                    let Some(oslot) = other.find_custom_slot(name) else {
-                        return false;
-                    };
-                    let a = HeaderMapValues { map: self, cur: ch.0 };
-                    let b = HeaderMapValues { map: other, cur: other.custom_chains[oslot].0 };
-                    if !a.eq(b) {
-                        return false;
-                    }
+            let mut remaining = self.custom_table.len;
+            let same_seed = self.custom_table.seed == other.custom_table.seed;
+            for (&k, &ch) in self.custom_table.keys.iter().zip(self.custom_chains.iter()) {
+                if k == INTMAP_EMPTY {
+                    continue;
+                }
+                let name = self.entries[ch.0 as usize].name.as_slice(&self.buf);
+                let oslot = if same_seed { other.custom_table.find_by(k, |s| other.entries[other.custom_chains[s].0 as usize].name.as_slice(&other.buf).eq_ignore_ascii_case(name)) } else { other.find_custom_slot(name) };
+                let Some(oslot) = oslot else {
+                    return false;
+                };
+                let a = HeaderMapValues { map: self, cur: ch.0 };
+                let b = HeaderMapValues { map: other, cur: other.custom_chains[oslot].0 };
+                if !a.eq(b) {
+                    return false;
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
                 }
             }
         }
