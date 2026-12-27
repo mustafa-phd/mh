@@ -1658,7 +1658,7 @@ mod sfv_escape {
 
         // 1. sfv::Params size & >4 overflow + 8/32-entry dedup tiers.
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(core::mem::size_of::<Params<'_>>(), 56);
+        assert_eq!(core::mem::size_of::<Params<'_>>(), 16);
         let item = parse_item(b"1;a=1;b=2;c=3;d=4;e=5;b=20;f=6").unwrap();
         assert_eq!(
             (item.params.get(b"a"), item.params.get(b"b"), item.params.get(b"e"), item.params.get(b"f")),

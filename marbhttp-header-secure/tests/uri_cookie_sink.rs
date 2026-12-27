@@ -1323,4 +1323,63 @@ mod uri_rfc_guards {
             assert_eq!(abs_req.target(), b"http://a/b/g");
         }
     }
+
+    #[test]
+    fn wave55a_compact_spans_non_origin_simd_and_single_pass_resolve() {
+        use core::mem::size_of;
+        use marbhttp_header_secure::auth::{parse_authorization, AuthParamIter, AuthPayload, Challenge, Credentials};
+        use marbhttp_header_secure::sfv::{parse_list, BareItem, InnerList, InnerListIter, Item, ListMember, Params};
+        use marbhttp_header_secure::uri::{parse_target_bytes, resolve_reference_slice, HostKind, TargetForm, UriResolveError};
+
+        // Compact Copy span types (no inline 4-entry span caches).
+        assert_eq!(size_of::<AuthParamIter<'_>>(), 16);
+        assert_eq!(size_of::<AuthPayload<'_>>(), 24);
+        assert!(size_of::<Credentials<'_>>() <= 48);
+        assert!(size_of::<Challenge<'_>>() <= 48);
+        assert_eq!(size_of::<Params<'_>>(), 16);
+        assert!(size_of::<Item<'_>>() <= 40);
+        assert_eq!(size_of::<InnerList<'_>>(), 32);
+        assert_eq!(size_of::<InnerListIter<'_>>(), 24);
+        assert!(size_of::<ListMember<'_>>() <= 48);
+
+        // Unified streaming iteration across <=4 and >4 params in auth and SFV.
+        let Credentials::Digest(iter) = parse_authorization(b"Digest a=\"1\", b=2, c=\"3\", d=4, e=\"5\", f=6").unwrap() else {
+            panic!("expected digest credentials");
+        };
+        let auth_params: Vec<_> = iter.collect::<Result<_, _>>().unwrap();
+        assert_eq!(auth_params.len(), 6);
+        assert_eq!((auth_params[0].name, auth_params[0].value), (b"a".as_slice(), b"1".as_slice()));
+        assert_eq!((auth_params[5].name, auth_params[5].value), (b"f".as_slice(), b"6".as_slice()));
+
+        let list: Vec<_> = parse_list(b"(1 2 3 4 5 6);a=1;b=2;c=3;d=4;e=5").collect::<Result<_, _>>().unwrap();
+        let ListMember::InnerList(il) = list[0] else { panic!("expected inner list") };
+        assert_eq!(il.iter().count(), 6);
+        assert_eq!(il.params.iter().count(), 5);
+        assert_eq!(il.params.get(b"e"), Some(BareItem::Integer(5)));
+
+        // Non-origin URI SIMD/SWAR length boundaries (short <8B, 8..15B SWAR, >=16B SIMD, >16B continuation, non-http IPv6).
+        for (raw, kind, port) in [
+            (b"http://a.co/".as_slice(), HostKind::RegName, None),
+            (b"http://ex.com/a".as_slice(), HostKind::RegName, None),
+            (b"http://a.b.co:80/x".as_slice(), HostKind::RegName, Some(80)),
+            (b"https://subdomain.example.org:8443/p?q=1".as_slice(), HostKind::RegName, Some(8443)),
+            (b"http://[::1]/a".as_slice(), HostKind::Ipv6, None),
+            (b"http://[fe80::1]:80/".as_slice(), HostKind::Ipv6, Some(80)),
+            (b"http://[2001:0db8:85a3::8a2e:0370:7334]:8080/a".as_slice(), HostKind::Ipv6, Some(8080)),
+            (b"ws://[::1]:8080/chat".as_slice(), HostKind::Ipv6, Some(8080)),
+        ] {
+            let t = parse_target_bytes(raw).unwrap();
+            assert_eq!(t.form, TargetForm::Absolute, "raw={raw:?}");
+            let a = t.authority.unwrap();
+            assert_eq!((a.kind, a.port), (kind, port), "raw={raw:?}");
+        }
+
+        // Single-pass resolve_reference edge cases (NUL precedence in fragment, dot segments before ?/#, %XX).
+        let base = b"http://a/b/c/d;p?q";
+        let mut out = [0u8; 256];
+        assert_eq!(resolve_reference_slice(base, b"bad space#frag\x00nul", &mut out), Err(UriResolveError::EmbeddedNul));
+        assert_eq!(resolve_reference_slice(base, b"../g?x=1&y=%20#frag", &mut out).unwrap(), b"http://a/b/g?x=1&y=%20");
+        assert_eq!(resolve_reference_slice(base, b"./h/./i/../j#f", &mut out).unwrap(), b"http://a/b/c/h/j");
+        assert_eq!(resolve_reference_slice(base, b"plain/segment/path?k=v", &mut out).unwrap(), b"http://a/b/c/plain/segment/path?k=v");
+    }
 }

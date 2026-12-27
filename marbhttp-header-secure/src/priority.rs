@@ -48,37 +48,18 @@ pub mod sfv {
         #[doc = "RFC 9651 §3.3.8 Display String (borrowed bytes inside `%\"...\"`)."]
         DisplayString(&'a [u8]),
     }
-    const PARAMS_INLINE: usize = 4;
-    const PARAMS_OVERFLOW: u8 = u8::MAX;
-    const INNER_INLINE: usize = 8;
-    #[derive(Clone, Copy, Debug)]
-    struct ParamSpan {
-        k_off: u16,
-        k_len: u16,
-        v_off: u16,
-        v_len: u16,
-    }
-    impl ParamSpan {
-        const EMPTY: Self = Self { k_off: 0, k_len: 0, v_off: 0, v_len: 0 };
-    }
-    #[derive(Clone, Copy, Debug)]
-    struct InnerItemSpan {
-        bare_off: u16,
-        params_off: u16,
-        params_len: u16,
-    }
-    impl InnerItemSpan {
-        const EMPTY: Self = Self { bare_off: 0, params_off: 0, params_len: 0 };
-    }
-    #[doc = "Zero-copy RFC 9651 §3.1.2 Parameters slice (`;k=v;k2`) with compact bounded inline span index."]
+    #[doc = "Zero-copy RFC 9651 §3.1.2 Parameters slice (`;k=v;k2`)."]
     #[derive(Clone, Copy, Debug)]
     pub struct Params<'a> {
         raw: &'a [u8],
-        entries: [ParamSpan; PARAMS_INLINE],
-        len: u8,
     }
     #[cfg(target_pointer_width = "64")]
-    const _: () = assert!(core::mem::size_of::<Params<'_>>() == 56);
+    const _: () = {
+        assert!(core::mem::size_of::<Params<'_>>() == 16);
+        assert!(core::mem::size_of::<Item<'_>>() <= 40);
+        assert!(core::mem::size_of::<InnerList<'_>>() == 32);
+        assert!(core::mem::size_of::<ListMember<'_>>() <= 48);
+    };
     impl PartialEq for Params<'_> {
         #[inline(always)]
         fn eq(&self, other: &Self) -> bool {
@@ -106,15 +87,12 @@ pub mod sfv {
         #[doc = "Associated parameters."]
         pub params: Params<'a>,
     }
-    #[doc = "Zero-copy RFC 9651 §3.1.1 Inner List (`(item1 item2);params`) with bounded inline item spans."]
+    #[doc = "Zero-copy RFC 9651 §3.1.1 Inner List (`(item1 item2);params`)."]
     #[derive(Clone, Copy, Debug)]
     pub struct InnerList<'a> {
         inner: &'a [u8],
         #[doc = "Parameters attached to the inner list."]
         pub params: Params<'a>,
-        items: [InnerItemSpan; INNER_INLINE],
-        cached_len: u8,
-        tail_off: usize,
     }
     impl PartialEq for InnerList<'_> {
         #[inline(always)]
@@ -134,9 +112,6 @@ pub mod sfv {
     #[derive(Clone, Debug)]
     pub struct InnerListIter<'a> {
         raw: &'a [u8],
-        items: [InnerItemSpan; INNER_INLINE],
-        idx: u8,
-        cached_len: u8,
         pos: usize,
     }
     #[doc = "Member of an RFC 9651 List or Dictionary value (either an [`Item`] or an [`InnerList`])."]
@@ -550,37 +525,17 @@ pub mod sfv {
     }
     #[inline(never)]
     fn parse_params<'a, const VALIDATE: bool>(s: &'a [u8], i: &mut usize) -> Result<Params<'a>, SfvError> {
-        let (start, mut entries, mut len) = (*i, [ParamSpan::EMPTY; PARAMS_INLINE], 0u8);
+        let start = *i;
         while s.get(*i) == Some(&b';') {
             *i += 1;
             skip_sp(s, i);
-            let k_start = *i;
-            let key = parse_key::<VALIDATE>(s, i)?;
-            let k_end = *i;
-            let (v_start, v_end) = if s.get(*i) == Some(&b'=') {
+            parse_key::<VALIDATE>(s, i)?;
+            if s.get(*i) == Some(&b'=') {
                 *i += 1;
-                let vs = *i;
                 parse_bare_item::<VALIDATE>(s, i)?;
-                (vs, *i)
-            } else {
-                (start, start)
-            };
-            if len != PARAMS_OVERFLOW {
-                if let (Ok(k_off), Ok(k_len), Ok(v_off), Ok(v_len)) = (u16::try_from(k_start - start), u16::try_from(k_end - k_start), u16::try_from(v_start - start), u16::try_from(v_end - v_start)) {
-                    if let Some(sp) = entries[..len as usize].iter_mut().find(|sp| sp.k_len == k_len && &s[start + sp.k_off as usize..start + sp.k_off as usize + sp.k_len as usize] == key) {
-                        (sp.v_off, sp.v_len) = (v_off, v_len);
-                    } else if (len as usize) < PARAMS_INLINE {
-                        entries[len as usize] = ParamSpan { k_off, k_len, v_off, v_len };
-                        len += 1;
-                    } else {
-                        len = PARAMS_OVERFLOW;
-                    }
-                } else {
-                    len = PARAMS_OVERFLOW;
-                }
             }
         }
-        Ok(Params { raw: &s[start..*i], entries, len })
+        Ok(Params { raw: &s[start..*i] })
     }
     #[inline(always)]
     fn parse_params_opt<'a, const VALIDATE: bool>(s: &'a [u8], i: &mut usize) -> Result<Params<'a>, SfvError> {
@@ -590,40 +545,15 @@ pub mod sfv {
             Ok(Params::EMPTY)
         }
     }
-    fn skip_params_validated(s: &[u8], i: &mut usize) -> Result<(), SfvError> {
-        while s.get(*i) == Some(&b';') {
-            *i += 1;
-            skip_sp(s, i);
-            parse_key::<true>(s, i)?;
-            if s.get(*i) == Some(&b'=') {
-                *i += 1;
-                parse_bare_item::<true>(s, i)?;
-            }
-        }
-        Ok(())
-    }
     #[inline(never)]
     fn parse_inner_list<'a>(s: &'a [u8], i: &mut usize) -> Result<InnerList<'a>, SfvError> {
         *i += 1;
         skip_sp(s, i);
-        let (inner_start, mut items, mut cached_len, mut tail_off) = (*i, [InnerItemSpan::EMPTY; INNER_INLINE], 0u8, usize::MAX);
+        let inner_start = *i;
         while s.get(*i) != Some(&b')') {
-            let bare_start = *i;
             parse_bare_item::<true>(s, i)?;
-            let p_start = *i;
             if s.get(*i) == Some(&b';') {
-                skip_params_validated(s, i)?;
-            }
-            let p_end = *i;
-            if tail_off == usize::MAX {
-                if (cached_len as usize) < INNER_INLINE
-                    && let (Ok(bare_off), Ok(params_off), Ok(params_len)) = (u16::try_from(bare_start - inner_start), u16::try_from(p_start - inner_start), u16::try_from(p_end - p_start))
-                {
-                    items[cached_len as usize] = InnerItemSpan { bare_off, params_off, params_len };
-                    cached_len += 1;
-                } else {
-                    tail_off = bare_start - inner_start;
-                }
+                parse_params::<true>(s, i)?;
             }
             let mut sp = false;
             while s.get(*i) == Some(&b' ') {
@@ -636,7 +566,7 @@ pub mod sfv {
         }
         let inner = &s[inner_start..*i];
         *i += 1;
-        Ok(InnerList { inner, params: parse_params_opt::<true>(s, i)?, items, cached_len, tail_off: if tail_off == usize::MAX { inner.len() } else { tail_off } })
+        Ok(InnerList { inner, params: parse_params_opt::<true>(s, i)? })
     }
     #[inline]
     fn parse_member<'a>(s: &'a [u8], i: &mut usize) -> Result<ListMember<'a>, SfvError> {
@@ -977,19 +907,6 @@ pub mod sfv {
         if params.is_empty() {
             return Ok(());
         }
-        if params.len != PARAMS_OVERFLOW {
-            for sp in &params.entries[..params.len as usize] {
-                let k = &params.raw[sp.k_off as usize..sp.k_off as usize + sp.k_len as usize];
-                let v = if sp.v_len == 0 {
-                    BareItem::Boolean(true)
-                } else {
-                    let mut pos = sp.v_off as usize;
-                    as_parsed_bare(parse_bare_item::<false>(params.raw, &mut pos)?)
-                };
-                write_param_kv::<true>(k, v, out)?;
-            }
-            return Ok(());
-        }
         write_dedup_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), BareItem::Boolean(true), |_, k, v, o| write_param_kv::<true>(k, v, o), out)
     }
     #[inline(never)]
@@ -1017,7 +934,7 @@ pub mod sfv {
     }
     impl<'a> Params<'a> {
         #[doc = "Empty parameter set."]
-        pub const EMPTY: Self = Self { raw: b"", entries: [ParamSpan::EMPTY; PARAMS_INLINE], len: 0 };
+        pub const EMPTY: Self = Self { raw: b"" };
         #[doc = "Returns the validated raw wire bytes of these parameters."]
         #[inline]
         pub const fn as_bytes(&self) -> &'a [u8] {
@@ -1037,21 +954,6 @@ pub mod sfv {
         #[inline]
         pub fn get(&self, key: &[u8]) -> Option<BareItem<'a>> {
             if self.raw.is_empty() {
-                return None;
-            }
-            if self.len != PARAMS_OVERFLOW {
-                let (klen, k0) = (key.len(), *key.first()?);
-                for sp in &self.entries[..self.len as usize] {
-                    let ko = sp.k_off as usize;
-                    if sp.k_len as usize == klen && self.raw[ko] == k0 && &self.raw[ko..ko + klen] == key {
-                        return if sp.v_len == 0 {
-                            Some(BareItem::Boolean(true))
-                        } else {
-                            let mut pos = sp.v_off as usize;
-                            parse_bare_item::<false>(self.raw, &mut pos).ok()
-                        };
-                    }
-                }
                 return None;
             }
             let mut found = None;
@@ -1092,7 +994,7 @@ pub mod sfv {
         #[doc = "Returns a zero-copy iterator over [`Item`] members of this inner list."]
         #[inline]
         pub const fn iter(&self) -> InnerListIter<'a> {
-            InnerListIter { raw: self.inner, items: self.items, idx: 0, cached_len: self.cached_len, pos: self.tail_off }
+            InnerListIter { raw: self.inner, pos: 0 }
         }
         #[inline(never)]
         fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SfvError> {
@@ -1119,20 +1021,6 @@ pub mod sfv {
         type Item = Item<'a>;
         #[inline]
         fn next(&mut self) -> Option<Self::Item> {
-            if self.idx < self.cached_len {
-                let sp = self.items[self.idx as usize];
-                self.idx += 1;
-                let mut bpos = sp.bare_off as usize;
-                return Some(Item {
-                    bare: parse_bare_item::<false>(self.raw, &mut bpos).ok()?,
-                    params: if sp.params_len == 0 {
-                        Params::EMPTY
-                    } else {
-                        let mut ppos = sp.params_off as usize;
-                        parse_params::<false>(self.raw, &mut ppos).ok()?
-                    },
-                });
-            }
             skip_sp(self.raw, &mut self.pos);
             if self.pos >= self.raw.len() {
                 return None;

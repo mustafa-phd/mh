@@ -2,9 +2,9 @@
 
 use crate::{
     _swar, bad_alnum, bad_alnum_mask16, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast, has_us_le16, host_valid, is_all_vchar_sp,
-    is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64,
-    reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us_mask16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError,
-    SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE,
+    is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32,
+    read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us_mask16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig,
+    SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
 
 /// Incremental framing validator shared by post-parse validators and fused SIMD parsers.
@@ -207,7 +207,7 @@ impl FramingState {
             self.set_err(buf, SecureError::Parse(ParseError::Invalid));
             return;
         }
-        if nl <= 17 && SEC_FIRST_BYTE[nl] != 0 && _swar::maybe_security_header_first(nl, buf[no]) && self.header_sec_outlined(buf, name, value, ver) {
+        if nl <= 17 && SEC_FIRST_BYTE_STATIC[nl] != 0 && maybe_security_header_first_rt(nl, buf[no]) && self.header_sec_outlined(buf, name, value, ver) {
             return;
         }
         if CHECK_US && !name_has_no_us_fast(buf, no, nl) {
@@ -266,11 +266,11 @@ impl FramingState {
                 } else if !self.try_host_4(buf, h, no, ver) {
                     return;
                 }
-            } else if nl <= 17 && SEC_FIRST_BYTE[nl] != 0 {
+            } else if nl <= 17 && SEC_FIRST_BYTE_STATIC[nl] != 0 {
                 if (no as u64 + nl as u64) > blen {
                     self.set_err(buf, SecureError::Parse(ParseError::Invalid));
                     return;
-                } else if _swar::maybe_security_header_first(nl, buf[no]) {
+                } else if maybe_security_header_first_rt(nl, buf[no]) {
                     self.header_sec_inline(buf, h.name, h.value, ver);
                     if self.error.is_some() {
                         return;
