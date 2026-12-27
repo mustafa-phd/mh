@@ -224,13 +224,15 @@ static TABLES: HuffmanTables = build_tables();
 pub fn huffman_encoded_len(input: &[u8]) -> usize {
     (input.iter().map(|&b| (HUFFMAN_ENC[b as usize] & 0xff) as usize).sum::<usize>() + 7) >> 3
 }
+#[doc = "Branchlessly Huffman-encodes `input` into `dst` (requiring at least `max_out + 8` bytes of scratch padding) if the encoded length is `<= max_out`, returning bytes written or `None`."]
 #[inline(always)]
-pub(crate) fn huffman_encode_into_slice_padded(input: &[u8], dst: &mut [u8], max_out: usize) -> Option<usize> {
-    let mut rem_dst = dst.get_mut(..max_out + 8)?;
+pub fn huffman_encode_into_slice_padded(input: &[u8], dst: &mut [u8], max_out: usize) -> Option<usize> {
+    let limit = max_out.checked_add(8)?;
+    let mut rem_dst = dst.get_mut(..limit)?;
     encode_bits_bf64_padded!(input,
             (b8, adv) => { *rem_dst.first_chunk_mut::<8>()? = b8; rem_dst = &mut rem_dst[adv..]; },
             tb => { if rem_dst.len() < 9 { return None; } rem_dst[0] = tb; rem_dst = &mut rem_dst[1..]; });
-    (rem_dst.len() >= 8).then_some(max_out + 8 - rem_dst.len())
+    (rem_dst.len() >= 8).then_some(limit - rem_dst.len())
 }
 #[doc = "Encodes `input` into `dst` if the result fits in `dst.len()`, returning bytes written or `None`."]
 #[inline(always)]
