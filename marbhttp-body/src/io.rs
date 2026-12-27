@@ -947,16 +947,17 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
         Ok(())
     }
     #[inline]
+    fn write_small_chunk_stack<const N: usize>(&mut self, buf: &[u8], is_final: bool) -> io::Result<()> {
+        let mut tmp = [0u8; N];
+        let n = self.encoder.write_small_chunk(buf, is_final, &mut tmp).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+        self.inner.write_all(&tmp[..n])
+    }
+    #[inline]
     fn write_chunked_buf(&mut self, buf: &[u8], is_final: bool) -> io::Result<()> {
         if buf.len() <= 116 {
-            let mut tmp = [0u8; 128];
-            let n = self.encoder.write_small_chunk(buf, is_final, &mut tmp).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-            return self.inner.write_all(&tmp[..n]);
-        }
-        if buf.len() <= 500 {
-            let mut tmp = [0u8; 512];
-            let n = self.encoder.write_small_chunk(buf, is_final, &mut tmp).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-            return self.inner.write_all(&tmp[..n]);
+            return self.write_small_chunk_stack::<128>(buf, is_final);
+        } else if buf.len() <= 500 {
+            return self.write_small_chunk_stack::<512>(buf, is_final);
         }
         let frame = (if is_final { self.encoder.frame_final_chunk(buf) } else { self.encoder.frame_chunk(buf) }).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
         self.write_vectored_frame(frame)

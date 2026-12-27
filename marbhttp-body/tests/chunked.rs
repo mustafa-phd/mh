@@ -1614,4 +1614,38 @@ mod chunked_trailer_and_hash_guards {
         assert_eq!(cd.step(trl_tail), Ok(Step::End { trailers: b"X-A: 1\r\nX-B: 2\r\n", consumed: trl_tail.len() - 4 }));
         assert!(cd.is_done());
     }
+
+    #[test]
+    fn te_list_parser_fast_path_and_chunked_drain_incremental_splits() {
+        use marbhttp_body::{framing_from_headers_with_config, BodyDecoder, Framing};
+        let te_cfg = BodyConfig::new().with_allow_te_list(true);
+        for te in [b"chunked".as_slice(), b"  chunked  ", b"\tCHUNKED\t", b"gzip, chunked", b"gzip , deflate , chunked", b"br,\tchunked "] {
+            assert_eq!(framing_from_headers_with_config([(b"Transfer-Encoding".as_slice(), te)], 1, Framing::NoBody, &te_cfg), Ok(Framing::Chunked));
+        }
+        for te in [b"".as_slice(), b"   ", b"gzip", b"chunked, gzip", b"chunked, chunked", b"gzip, , chunked", b", chunked", b"gzip, chunked,", b"bad token, chunked"] {
+            assert_eq!(framing_from_headers_with_config([(b"Transfer-Encoding".as_slice(), te)], 1, Framing::NoBody, &te_cfg), Err(BodyError::FramingConflict));
+        }
+        let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trl: 1\r\n\r\n";
+        for chunk_sz in [1usize, 2, 3, 7, 13, wire.len()] {
+            let (mut dec, mut start, mut end, mut drained) = (BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap(), 0usize, 0usize, 0usize);
+            while !dec.is_done() {
+                if end < wire.len() {
+                    end = (end + chunk_sz).min(wire.len());
+                }
+                let (used, done) = match dec.drain(&wire[start..end], 16).unwrap() {
+                    DrainStep::Done { consumed } => (consumed, true),
+                    DrainStep::LimitExceeded { consumed } | DrainStep::Incomplete { consumed } => (consumed, false),
+                };
+                start += used;
+                drained += used;
+                if done {
+                    break;
+                }
+                assert!(used > 0 || end < wire.len(), "stalled draining chunked body with chunk_sz={chunk_sz}");
+            }
+            assert!(dec.is_done() && drained == wire.len());
+        }
+        assert!(matches!(BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap().drain(wire, 4).unwrap(), DrainStep::LimitExceeded { .. }));
+        assert_eq!(crate::common::drive_uni(&mut BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap(), wire, wire.len(), false).unwrap().0, b"hello world");
+    }
 }

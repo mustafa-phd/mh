@@ -320,41 +320,26 @@ impl FormDecoder {
         Ok(())
     }
     #[inline(always)]
-    fn validate_chunk<const CHECK_NUL: bool, const CHECK_UTF8: bool>(cfg: &FormConfig, cur_len: &mut usize, ubuf: &mut [u8; 4], ulen: &mut u8, data: &[u8], is_name: bool) -> Result<(), FE> {
-        let next = cur_len.saturating_add(data.len());
-        if next > if is_name { cfg.max_name_bytes } else { cfg.max_value_bytes } {
-            return Err(if is_name { FE::NameTooLong } else { FE::ValueTooLong });
-        } else if CHECK_NUL && cfg.reject_nul && find_byte_simd(data, 0).is_some() {
-            return Err(FE::NullByte);
-        } else if CHECK_UTF8 && cfg.require_utf8 && !data.is_empty() && (*ulen != 0 || !data.is_ascii()) && !check_utf8_buf(ubuf, ulen, data) {
-            return Err(FE::InvalidUtf8);
+    fn emit_checked<'a>(&mut self, data: &'a [u8], consumed: usize, is_name: bool, check_nul: bool, check_utf8: bool) -> Result<FS<'a>, FE> {
+        let next = self.cur_len.saturating_add(data.len());
+        if next > if is_name { self.config.max_name_bytes } else { self.config.max_value_bytes } {
+            return Err(self.fail(if is_name { FE::NameTooLong } else { FE::ValueTooLong }));
+        } else if check_nul && self.config.reject_nul && find_byte_simd(data, 0).is_some() {
+            return Err(self.fail(FE::NullByte));
+        } else if check_utf8 && self.config.require_utf8 && !data.is_empty() && (self.utf8_len != 0 || !data.is_ascii()) && !check_utf8_buf(&mut self.utf8_buf, &mut self.utf8_len, data) {
+            return Err(self.fail(FE::InvalidUtf8));
         }
-        *cur_len = next;
-        Ok(())
-    }
-    #[inline(always)]
-    fn emit<'a>(&mut self, data: &'a [u8], consumed: usize, is_name: bool) -> Result<FS<'a>, FE> {
-        if let Err(e) = Self::validate_chunk::<false, true>(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, data, is_name) {
-            return Err(self.fail(e));
-        }
+        self.cur_len = next;
         Ok(if is_name { FS::Name { data, consumed } } else { FS::Value { data, consumed } })
     }
     #[inline(always)]
-    fn emit_scratch<'a>(&'a mut self, w: usize, consumed: usize, is_name: bool) -> Result<FS<'a>, FE> {
-        if let Err(e) = Self::validate_chunk::<true, true>(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w], is_name) {
-            return Err(self.fail(e));
-        }
-        let data = &self.scratch[..w];
-        Ok(if is_name { FS::Name { data, consumed } } else { FS::Value { data, consumed } })
-    }
-    #[inline(always)]
-    fn emit_scratch_checked<'a>(&'a mut self, w: usize, consumed: usize, is_name: bool, has_nul: bool, has_non_ascii: bool) -> Result<FS<'a>, FE> {
+    fn emit_scratch_checked<'a>(&'a mut self, w: usize, consumed: usize, is_name: bool, check_nul: bool, check_utf8: bool) -> Result<FS<'a>, FE> {
         let next = self.cur_len.saturating_add(w);
         if next > if is_name { self.config.max_name_bytes } else { self.config.max_value_bytes } {
             return Err(self.fail(if is_name { FE::NameTooLong } else { FE::ValueTooLong }));
-        } else if has_nul && self.config.reject_nul {
+        } else if check_nul && self.config.reject_nul && find_byte_simd(&self.scratch[..w], 0).is_some() {
             return Err(self.fail(FE::NullByte));
-        } else if (has_non_ascii || self.utf8_len != 0) && self.config.require_utf8 && w != 0 && !check_utf8_buf(&mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w]) {
+        } else if (check_utf8 || self.utf8_len != 0) && self.config.require_utf8 && w != 0 && !check_utf8_buf(&mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w]) {
             return Err(self.fail(FE::InvalidUtf8));
         }
         self.cur_len = next;
@@ -366,7 +351,7 @@ impl FormDecoder {
         let n = self.carry_len as usize;
         self.scratch[..n].copy_from_slice(&self.carry[..n]);
         self.carry_len = 0;
-        self.emit_scratch(n, consumed, is_name)
+        self.emit_scratch_checked(n, consumed, is_name, true, true)
     }
     #[doc = "Advances form decoding on `buf`, yielding the next [`FormStep`] and exact wire bytes consumed."]
     pub fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FS<'a>, FE> {
@@ -408,7 +393,7 @@ impl FormDecoder {
                     continue;
                 }
                 (self.scratch[0], self.carry_len) = ((HEX_LUT[self.carry[1] as usize] << 4) | HEX_LUT[b as usize], 0);
-                return self.emit_scratch(1, pos, is_name);
+                return self.emit_scratch_checked(1, pos, is_name, true, true);
             }
             let b = buf[pos];
             if b == b'&' || (is_name && b == b'=') {
@@ -428,11 +413,7 @@ impl FormDecoder {
             if b == 0 {
                 self.charge_wire(1)?;
                 pos += 1;
-                let data = &buf[pos - 1..pos];
-                if let Err(e) = Self::validate_chunk::<true, true>(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, data, is_name) {
-                    return Err(self.fail(e));
-                }
-                return Ok(if is_name { FS::Name { data, consumed: pos } } else { FS::Value { data, consumed: pos } });
+                return self.emit_checked(&buf[pos - 1..pos], pos, is_name, true, true);
             }
             if is_form_unquoted(b, is_name) {
                 let start = pos;
@@ -449,7 +430,7 @@ impl FormDecoder {
                     pos += 1;
                 }
                 self.charge_wire(pos - start)?;
-                return self.emit(&buf[start..pos], pos, is_name);
+                return self.emit_checked(&buf[start..pos], pos, is_name, false, true);
             }
             let (mut w, esc_start, mut has_nul, mut hi_bits) = (0usize, pos, false, 0u8);
             while pos < buf.len() && w < self.scratch.len() {
@@ -788,22 +769,21 @@ type FormFieldPair = (alloc::vec::Vec<u8>, alloc::vec::Vec<u8>);
 #[cfg(feature = "alloc")]
 #[doc = "Collects all `(name, value)` pairs from `input` using any [`FormStreamDecoder`], enforcing `max_total_bytes` on cumulative decoded bytes in addition to all decoder limits."]
 pub fn collect_form_bounded<D: FormStreamDecoder>(dec: &mut D, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<FormFieldPair>, FE> {
-    let (mut fields, mut name, mut value, mut pos, mut total) = (alloc::vec::Vec::new(), alloc::vec::Vec::new(), alloc::vec::Vec::new(), 0usize, 0usize);
-    macro_rules! push_data {
-        ($dst:expr, $data:expr) => {{
-            total = total.saturating_add($data.len());
-            bail_if!(total > max_total_bytes, FE::TotalBytesTooLarge);
-            $dst.extend_from_slice($data);
-        }};
-    }
-    while pos < input.len() {
-        match dec.step(&input[pos..])? {
-            FS::Name { data, consumed } => {
-                push_data!(name, data);
-                pos += consumed;
-            }
-            FS::Value { data, consumed } => {
-                push_data!(value, data);
+    let (mut fields, mut name, mut value, mut pos, mut total, mut finishing) = (alloc::vec::Vec::new(), alloc::vec::Vec::new(), alloc::vec::Vec::new(), 0usize, 0usize, false);
+    loop {
+        let step = if finishing {
+            dec.finish()?
+        } else if pos < input.len() {
+            dec.step(&input[pos..])?
+        } else {
+            finishing = true;
+            continue;
+        };
+        match step {
+            FS::Name { data, consumed } | FS::Value { data, consumed } => {
+                total = total.saturating_add(data.len());
+                bail_if!(total > max_total_bytes, FE::TotalBytesTooLarge);
+                (if matches!(step, FS::Name { .. }) { &mut name } else { &mut value }).extend_from_slice(data);
                 pos += consumed;
             }
             FS::FieldEnd { consumed } => {
@@ -813,18 +793,13 @@ pub fn collect_form_bounded<D: FormStreamDecoder>(dec: &mut D, input: &[u8], max
             FS::End { .. } => break,
             FS::Incomplete { consumed } => {
                 pos += consumed;
-                if consumed == 0 {
-                    break;
+                if finishing || consumed == 0 {
+                    if finishing {
+                        break;
+                    }
+                    finishing = true;
                 }
             }
-        }
-    }
-    loop {
-        match dec.finish()? {
-            FS::Name { data, .. } => push_data!(name, data),
-            FS::Value { data, .. } => push_data!(value, data),
-            FS::FieldEnd { .. } => fields.push((core::mem::take(&mut name), core::mem::take(&mut value))),
-            FS::End { .. } | FS::Incomplete { .. } => break,
         }
     }
     Ok(fields)

@@ -163,6 +163,19 @@ impl SseDecoder {
         };
         self.step_lines(buf, pos)
     }
+    #[inline(always)]
+    fn consume_eol_term(&mut self, rem: &[u8], idx: usize) -> usize {
+        if rem[idx] == b'\r' {
+            if idx + 1 < rem.len() {
+                1 + usize::from(rem[idx + 1] == b'\n')
+            } else {
+                self.skip_lf = true;
+                1
+            }
+        } else {
+            1
+        }
+    }
     #[inline]
     fn step_lines<'a>(&mut self, buf: &'a [u8], mut pos: usize) -> Result<SS<'a>, SE> {
         loop {
@@ -183,22 +196,12 @@ impl SseDecoder {
             if self.line_scanned > rem.len() {
                 self.line_scanned = 0;
             }
-            if self.line_scanned == 0 {
-                let b0 = rem[0];
-                if b0 == b'\n' || b0 == b'\r' {
-                    let term = if b0 == b'\n' {
-                        1
-                    } else if rem.len() >= 2 {
-                        1 + usize::from(rem[1] == b'\n')
-                    } else {
-                        self.skip_lf = true;
-                        1
-                    };
-                    self.charge_stream(term)?;
-                    pos += term;
-                    (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0);
-                    return Ok(SS::Dispatch { consumed: pos });
-                }
+            if self.line_scanned == 0 && matches!(rem[0], b'\n' | b'\r') {
+                let term = self.consume_eol_term(rem, 0);
+                self.charge_stream(term)?;
+                pos += term;
+                (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0);
+                return Ok(SS::Dispatch { consumed: pos });
             }
             let eol = match find_eol_simd(&rem[self.line_scanned..rem.len().min(self.config.max_line_bytes.saturating_add(1))]) {
                 Some(rel) => {
@@ -225,19 +228,7 @@ impl SseDecoder {
             if eol > self.config.max_line_bytes {
                 return Err(self.fail(SE::LineTooLong));
             }
-            let (line, term) = (
-                &rem[..eol],
-                if rem[eol] == b'\r' {
-                    if eol + 1 < rem.len() {
-                        1 + usize::from(rem[eol + 1] == b'\n')
-                    } else {
-                        self.skip_lf = true;
-                        1
-                    }
-                } else {
-                    1
-                },
-            );
+            let (line, term) = (&rem[..eol], self.consume_eol_term(rem, eol));
             self.charge_stream(eol + term)?;
             pos += eol + term;
             if line[0] == b':' {
@@ -945,19 +936,9 @@ impl SseEventDecoder {
     }
     #[doc = "Advances decoding on `buf`, suppressing keep-alive/comment-only blank lines and returning the next complete [`OwnedSseEvent`] or [`SseEventStep::Incomplete`]."]
     pub fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SE> {
-        let (dispatched, consumed) = self.step_until_dispatch(buf)?;
-        if !dispatched {
-            return Ok(SseEventStep::Incomplete { consumed });
-        }
-        Ok(SseEventStep::Event {
-            event: OwnedSseEvent {
-                event: if self.event_type.is_empty() { b"message".to_vec() } else { core::mem::take(&mut self.event_type) },
-                data: core::mem::take(&mut self.data),
-                last_event_id: if self.last_event_id.is_empty() { alloc::vec::Vec::new() } else { self.last_event_id.clone() },
-                retry: self.event_retry.take(),
-            },
-            consumed,
-        })
+        let mut event = OwnedSseEvent::default();
+        let (dispatched, consumed) = self.step_into(buf, &mut event)?;
+        Ok(if dispatched { SseEventStep::Event { event, consumed } } else { SseEventStep::Incomplete { consumed } })
     }
 }
 #[cfg(feature = "alloc")]
@@ -1154,26 +1135,8 @@ impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BU
     }
     #[doc = "Reads and returns the next complete WHATWG §9.2 [`OwnedSseEvent`], or `Ok(None)` on EOF."]
     pub fn next_event(&mut self) -> Result<Option<OwnedSseEvent>, SseReadError> {
-        if self.done {
-            return Ok(None);
-        }
-        loop {
-            self.buf.maybe_reset();
-            match self.decoder.step(self.buf.buffered())? {
-                SseEventStep::Event { event, consumed } => {
-                    self.buf.advance(consumed, true);
-                    return Ok(Some(event));
-                }
-                SseEventStep::Incomplete { consumed } => {
-                    self.buf.advance(consumed, true);
-                    if !self.refill()? {
-                        self.decoder.finish_eof()?;
-                        self.done = true;
-                        return Ok(None);
-                    }
-                }
-            }
-        }
+        let mut event = OwnedSseEvent::default();
+        Ok(self.next_event_into(&mut event)?.then_some(event))
     }
     #[doc = "Reads the next complete WHATWG §9.2 event into `out` (reusing its buffers), returning `Ok(true)` if an event was written or `Ok(false)` on EOF."]
     pub fn next_event_into(&mut self, out: &mut OwnedSseEvent) -> Result<bool, SseReadError> {
