@@ -1,4 +1,14 @@
 //! Shared RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman encoder and 12-bit 2-symbol decoder.
+//!
+//! ```
+//! use marbhttp_header_secure::huffman::{huffman_decode_into_slice, huffman_encode_into_slice, huffman_encoded_len};
+//! let mut enc = [0u8; 32];
+//! let n = huffman_encode_into_slice(b"www.example.com", &mut enc).unwrap();
+//! assert_eq!(n, huffman_encoded_len(b"www.example.com"));
+//! let mut dec = [0u8; 32];
+//! let m = huffman_decode_into_slice(&enc[..n], &mut dec).unwrap();
+//! assert_eq!(&dec[..m], b"www.example.com");
+//! ```
 
 use crate::{bail_if, doc_enum, impl_error_display, pub_consts, sink::write_atomic, ByteSink, SinkOverflow};
 #[cfg(feature = "alloc")]
@@ -123,7 +133,7 @@ const FAST_MASK: usize = FAST_SIZE - 1;
 const FAST_SHIFT: u32 = 64 - FAST_BITS;
 const CC_SHIFT: u32 = 12;
 const CC_OWS: u32 = crate::CF_CC_OWS as u32;
-const CC_TO_FLAGS: [u8; 32] = {
+static CC_TO_FLAGS: [u8; 32] = {
     let (mut t, mut i) = ([0u8; 32], 0);
     while i < 32 {
         let (not_lt, has_us, has_ows, not_pc, clean_v) = ((i & 1) != 0, (i & 2) != 0, (i & 4) != 0, (i & 8) != 0, (i & 16) != 0);

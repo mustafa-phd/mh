@@ -311,6 +311,21 @@ pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> {
     let (raw, count, _) = validate_token_list(input, Error::Token)?;
     Ok(Allow { raw: if count == 0 { b"" } else { raw } })
 }
+#[doc = "Encodes a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `out` without allocation."]
+#[inline]
+pub fn encode_allow<S: ByteSink + ?Sized>(methods: &[Method], out: &mut S) -> result::Result<usize, SinkOverflow> {
+    let mut written = 0usize;
+    for (idx, m) in methods.iter().enumerate() {
+        if idx > 0 {
+            out.try_extend_from_slice(b", ")?;
+            written += 2;
+        }
+        let b = m.as_bytes();
+        out.try_extend_from_slice(b)?;
+        written += b.len();
+    }
+    Ok(written)
+}
 #[doc = "Formats a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `dst` without allocation."]
 #[inline]
 pub fn format_allow_into(methods: &[Method], dst: &mut [u8]) -> Option<usize> {
@@ -1736,6 +1751,11 @@ pub mod cond {
     #[inline]
     pub fn parse_age(input: &[u8]) -> Result<u32, CondError> {
         parse_delta_seconds(trim_ows(input)).ok_or(CondError::InvalidAge)
+    }
+    #[doc = "Encodes an RFC 9111 §5.1 `Age` delta-seconds value into `out` without allocation."]
+    #[inline]
+    pub fn encode_age<S: crate::ByteSink + ?Sized>(age: u32, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        crate::range::write_u64_dec_sink(age as u64, out)
     }
     #[doc = "Formats an RFC 9111 §5.1 `Age` delta-seconds value into `dst` without allocation."]
     #[inline]

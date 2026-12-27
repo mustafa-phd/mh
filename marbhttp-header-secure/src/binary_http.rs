@@ -1,5 +1,13 @@
 //! Shared binary HTTP (HTTP/2 & HTTP/3) header validation, framing, body tracking, Huffman/string codecs,
 //! HTTP/1.1 translation, and HPACK/QPACK arena/scratch primitives.
+//!
+//! ```
+//! use marbhttp_header_secure::binary_http::{BodyTracker, RequestMethod};
+//! let mut tracker = BodyTracker::new(Some(5), 1024).unwrap();
+//! tracker.push(5).unwrap();
+//! tracker.finish().unwrap();
+//! assert!(matches!(RequestMethod::from_bytes(b"HEAD"), RequestMethod::Head));
+//! ```
 
 pub use crate::codec::*;
 pub use crate::huffman;
