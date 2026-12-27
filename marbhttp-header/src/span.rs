@@ -308,6 +308,13 @@ pub fn parse_headers_uninit<'h>(b: &[u8], o: &'h mut [MaybeUninit<Header>]) -> R
 }
 #[doc = "Incrementally parses a standalone HTTP/1.x header block across fragmented reads without rescanning completed headers."]
 pub fn parse_headers_resume(b: &[u8], o: &mut [Header], c: &mut ParseCursor) -> Result<(usize, usize), Error> {
+    if c.is_fresh() && (b.starts_with(b"\r\n") || b.starts_with(b"\n") || crate::simd::has_head_terminator(b)) {
+        match dispatch_parse_headers(capped_head(b), slice_as_uninit_mut(o)) {
+            Ok(v) => return Ok(v),
+            Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => {}
+            Err(e) => return Err(cap_inc(e, b.len() > crate::simd::MAX_TOTAL)),
+        }
+    }
     match crate::simd::dispatch_parse_headers_resume(capped_head(b), c.offset as usize, o, c, c.count as usize, 0) {
         Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => Err(Error::Incomplete),
         r => {
@@ -323,7 +330,6 @@ macro_rules! define_span_config { ($($fdoc:literal, $f:ident / $s:ident),*; $edo
                 #[doc = "Builder setter for `allow_relaxed_header_values`."] #[inline(always)] pub const fn $es(mut self, v: bool) -> Self { self.$e = v; self }
                 #[inline(always)] const fn has_resp_hdr_flags(&self) -> bool { self.allow_spaces_after_header_name_in_responses || self.allow_obsolete_multiline_headers_in_responses || self.ignore_invalid_headers_in_responses }
                 #[inline(always)] const fn has_header_body_leniency(&self, r: bool) -> bool { self.allow_relaxed_header_values || if r { self.has_resp_hdr_flags() } else { self.ignore_invalid_headers_in_requests } }
-                #[inline(always)] pub(crate) const fn has_leniency(&self, r: bool) -> bool { self.allow_space_before_first_header_name || self.has_header_body_leniency(r) || if r { self.allow_multiple_spaces_in_response_status_delimiters } else { self.allow_multiple_spaces_in_request_line_delimiters } }
                 #[inline(always)] const fn ignores_invalid_headers(&self, r: bool) -> bool { if r { self.ignore_invalid_headers_in_responses } else { self.ignore_invalid_headers_in_requests } }
                 #[inline(always)] const fn from_secure_response(c: &SecureConfig) -> Self { Self::new().with_allow_spaces_after_header_name_in_responses(c.allow_spaces_after_header_name_in_responses).with_allow_multiple_spaces_in_response_status_delimiters(c.allow_multiple_spaces_in_response_status_delimiters).with_allow_relaxed_header_values(c.allow_relaxed_header_values) }
             } impl From<&crate::ParserConfig> for SpanConfig { #[inline] fn from(c: &crate::ParserConfig) -> Self { Self { $($f: c.$f,)* $e: false } } } }; }
@@ -684,18 +690,18 @@ fn parse_msg_cfg<H: Copy + Default>(
 }
 macro_rules! try_fast_cfg {
     ($b:expr, $c:expr, $cfg:expr, $is_resp:expr, $on_err:expr, |$cap:ident| $call:expr, |$ok:ident| $post:expr) => {
-        if $c.is_none() && !$cfg.has_leniency($is_resp) {
+        if $c.as_deref().is_none_or(|k: &ParseCursor| k.is_fresh() && crate::simd::has_head_terminator($b)) {
             let $cap = capped_head($b);
             match $call {
                 Ok($ok) => {
                     $post;
                     return Ok($ok);
                 }
-                Err(Error::Incomplete) => {
+                Err(Error::Incomplete) if $c.is_none() => {
                     $on_err;
                     return Err(cap_inc(Error::Incomplete, $b.len() > crate::simd::MAX_TOTAL));
                 }
-                Err(Error::TooManyHeaders) if !$cfg.ignores_invalid_headers($is_resp) => {
+                Err(Error::TooManyHeaders) if $c.is_none() && !$cfg.ignores_invalid_headers($is_resp) => {
                     $on_err;
                     return Err(Error::TooManyHeaders);
                 }
@@ -1398,6 +1404,107 @@ fn finish_secure_masked<const IS_RESP: bool>(
     }
     f.finish(b, None, None, ver, IS_RESP.then_some(code))
 }
+#[cold]
+#[inline(never)]
+fn scan_fused_fast_cold<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
+    FramingState::_scan_fused_fast::<IS_RESP>(pre_n, init, ver, code, g)
+}
+#[inline(always)]
+fn parse_cl_digits_fast(v: &[u8], max_cl: u64) -> Option<u64> {
+    if v.is_empty() || v.len() > 20 {
+        return None;
+    }
+    let mut acc = 0u64;
+    for &b in v {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(d as u64)?;
+    }
+    (acc <= max_cl).then_some(acc)
+}
+#[inline]
+fn scan_fused_masked_hot<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
+    let (mut host_p, mut cl_val, mut rem_mask, mut fl) = (0u64, 0u64, 0u64, 0u8);
+    while sec_mask != 0 {
+        let idx = sec_mask.trailing_zeros() as usize;
+        sec_mask &= sec_mask - 1;
+        let h = *init.get(idx)?;
+        let (off, nl) = (h.name.off as usize, h.name.len as usize);
+        if !IS_RESP && nl == 4 {
+            if let Some(w4) = crate::simd::get_le_u32(pre_n, off)
+                && marbhttp_header_secure::_swar::is_host_w4(w4 | 0x2020_2020)
+            {
+                if (fl & 16) != 0 {
+                    return None;
+                }
+                fl |= 16;
+                host_p = (h.value.off as u64) | ((h.value.len as u64) << 32);
+            }
+        } else if nl == 10 {
+            if let Some(w8) = crate::simd::get_le_u64(pre_n, off)
+                && (w8 | 0x2020_2020_2020_2020) == u64::from_le_bytes(*b"connecti")
+                && crate::simd::get_le_u16(pre_n, off + 8).is_some_and(|w2| (w2 | 0x2020) == u16::from_le_bytes(*b"on"))
+            {
+                let (vo, vl) = (h.value.off as usize, h.value.len as usize);
+                if vl == 10
+                    && crate::simd::get_le_u64(pre_n, vo).is_some_and(|v8| (v8 | 0x2020_2000_2020_2020) == u64::from_le_bytes(*b"keep-ali"))
+                    && crate::simd::get_le_u16(pre_n, vo + 8).is_some_and(|v2| (v2 | 0x2020) == u16::from_le_bytes(*b"ve"))
+                {
+                    fl |= 1;
+                } else if vl == 5 && crate::simd::get_le_u32(pre_n, vo).is_some_and(|v4| (v4 | 0x2020_2020) == u32::from_le_bytes(*b"clos")) && pre_n.get(vo + 4).is_some_and(|&b| (b | 0x20) == b'e') {
+                    fl |= 2;
+                } else {
+                    rem_mask |= 1u64 << idx;
+                }
+            }
+        } else if nl == 14 {
+            if let Some(ns) = pre_n.get(off..off + 14) {
+                if marbhttp_header_secure::_swar::is_content_length_14(ns) {
+                    if (fl & 12) != 0 || (IS_RESP && (code < 200 || code == 204)) {
+                        return None;
+                    }
+                    cl_val = parse_cl_digits_fast(h.value.get(pre_n)?, g.max_content_length)?;
+                    fl |= 4;
+                } else if !IS_RESP && (ns[0] | 0x20) == b'h' {
+                    rem_mask |= 1u64 << idx;
+                }
+            }
+        } else if nl == 17 {
+            if let Some(ns) = pre_n.get(off..off + 17)
+                && marbhttp_header_secure::_swar::is_transfer_encoding_17(ns)
+            {
+                if (fl & 12) != 0 {
+                    return None;
+                }
+                let (vo, vl) = (h.value.off as usize, h.value.len as usize);
+                if ver == 1
+                    && !(IS_RESP && (code < 200 || code == 204 || code == 304))
+                    && vl == 7
+                    && crate::simd::get_le_u32(pre_n, vo).is_some_and(|v4| (v4 | 0x2020_2020) == u32::from_le_bytes(*b"chun"))
+                    && crate::simd::get_le_u32(pre_n, vo + 3).is_some_and(|v4| (v4 | 0x2020_2020) == u32::from_le_bytes(*b"nked"))
+                {
+                    fl |= 8;
+                } else {
+                    rem_mask |= 1u64 << idx;
+                }
+            }
+        } else if let Some(&b0) = pre_n.get(off) {
+            let lc = b0 | 0x20;
+            if (nl == 6 && !IS_RESP && lc == b'e') || (nl == 7 && lc == b'u') {
+                rem_mask |= 1u64 << idx;
+            }
+        }
+    }
+    if rem_mask == 0 {
+        Some((host_p, cl_val, 0, fl))
+    } else {
+        let (_, cl2, rem, fl2) = FramingState::_scan_fused_masked::<IS_RESP>(pre_n, init, rem_mask, ver, code, g)?;
+        let fl_all = fl | fl2;
+        ((fl_all & 12) != 12).then_some((host_p, if (fl & 4) != 0 { cl_val } else { cl2 }, rem, fl_all))
+    }
+}
 #[inline]
 fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
     let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
@@ -1409,9 +1516,13 @@ fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (
     }
     let pre_n = pre.get(..n)?;
     let (host_p, cl_val, rem, fl) = if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && pre_n.len() <= g.max_value && g.max_name >= 63 {
-        FramingState::_scan_fused_masked::<false>(pre_n, init, sec_mask, h.version, 0, g)?
+        if sec_mask == 0 {
+            (0, 0, 0, 0)
+        } else {
+            scan_fused_masked_hot::<false>(pre_n, init, sec_mask, h.version, 0, g)?
+        }
     } else {
-        FramingState::_scan_fused_fast::<false>(pre_n, init, h.version, 0, g)?
+        scan_fused_fast_cold::<false>(pre_n, init, h.version, 0, g)?
     };
     let (simple, has_host) = (rem == 0 && (fl & 15) == 0, (fl & 16) != 0);
     if h.version == 1 && !has_host {
@@ -1441,9 +1552,13 @@ fn try_secure_resp_fast(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header],
     }
     let pre_n = pre.get(..n)?;
     let (_, cl_val, rem, fl) = if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && pre_n.len() <= g.max_value && g.max_name >= 63 {
-        FramingState::_scan_fused_masked::<true>(pre_n, init, sec_mask, h.version, h.code, g)?
+        if sec_mask == 0 {
+            (0, 0, 0, 0)
+        } else {
+            scan_fused_masked_hot::<true>(pre_n, init, sec_mask, h.version, h.code, g)?
+        }
     } else {
-        FramingState::_scan_fused_fast::<true>(pre_n, init, h.version, h.code, g)?
+        scan_fused_fast_cold::<true>(pre_n, init, h.version, h.code, g)?
     };
     let m = if rem == 0 {
         SecureMetadata::_new(((fl & 4) != 0).then_some(cl_val), (fl & 8) != 0, None, None, false, ConnectionSignals::_from_bits(fl & 3))
