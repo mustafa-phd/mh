@@ -2373,7 +2373,58 @@ impl H3Connection {
         }
         self.encode_headers_fused_inner::<true, S>(stream_id, headers, flags, out, encoder_stream_out)
     }
+    #[inline(always)]
+    fn has_ascii_upper(b: &[u8]) -> bool {
+        let (chunks, rem) = b.as_chunks::<8>();
+        for &c in chunks {
+            let w = u64::from_ne_bytes(c);
+            let lo = w & 0x7F7F_7F7F_7F7F_7F7F;
+            let ge_a = lo.wrapping_add(0x3F3F_3F3F_3F3F_3F3F);
+            let gt_z = lo.wrapping_add(0x2525_2525_2525_2525);
+            if ((ge_a & !gt_z & !w) & 0x8080_8080_8080_8080) != 0 {
+                return true;
+            }
+        }
+        rem.iter().any(|&c| c.wrapping_sub(b'A') < 26)
+    }
+    #[inline]
+    fn encode_header_map_fast<const N: usize, S: ByteSink + ?Sized>(
+        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, body_len, fin): (bool, usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
+        let mut stack_pairs: [(&[u8], &[u8]); N] = [(&[], &[]); N];
+        let mut n = prefix.len();
+        stack_pairs[..n].copy_from_slice(prefix);
+        for (name, value) in headers.iter() {
+            if skip_host && name.len() == 4 && name.eq_ignore_ascii_case(b"host") {
+                continue;
+            }
+            if Self::has_ascii_upper(name) {
+                return self.encode_header_map_mixed_case(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out);
+            }
+            if n >= N {
+                return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out);
+            }
+            stack_pairs[n] = (name, value);
+            n += 1;
+        }
+        self.encode_headers_checked(stream_id, &stack_pairs[..n], body_len, fin, out, encoder_stream_out)
+    }
+    #[inline]
     fn encode_header_map_checked<S: ByteSink + ?Sized>(
+        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, body_len, fin): (bool, usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
+        let total = prefix.len().saturating_add(headers.len());
+        if total <= 8 {
+            return self.encode_header_map_fast::<8, S>(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out);
+        }
+        if total <= 16 {
+            return self.encode_header_map_fast::<16, S>(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out);
+        }
+        self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out)
+    }
+    #[cold]
+    #[inline(never)]
+    fn encode_header_map_mixed_case<S: ByteSink + ?Sized>(
         &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, body_len, fin): (bool, usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         let mut lower_stack = [0u8; 512];
@@ -2381,19 +2432,16 @@ impl H3Connection {
         let mut stack_pairs: [(&[u8], &[u8]); 32] = [(&[], &[]); 32];
         let mut n = prefix.len();
         stack_pairs[..n].copy_from_slice(prefix);
-        let mut fast = true;
         for (name, value) in headers.iter() {
-            if skip_host && name.eq_ignore_ascii_case(b"host") {
+            if skip_host && name.len() == 4 && name.eq_ignore_ascii_case(b"host") {
                 continue;
             }
             if n >= stack_pairs.len() {
-                fast = false;
-                break;
+                return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out);
             }
-            let norm_name = if name.iter().any(u8::is_ascii_uppercase) {
+            let norm_name = if Self::has_ascii_upper(name) {
                 if name.len() > lower_rem.len() {
-                    fast = false;
-                    break;
+                    return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out);
                 }
                 let (dst, tail) = lower_rem.split_at_mut(name.len());
                 lower_rem = tail;
@@ -2407,10 +2455,7 @@ impl H3Connection {
             stack_pairs[n] = (norm_name, value);
             n += 1;
         }
-        if fast {
-            return self.encode_headers_checked(stream_id, &stack_pairs[..n], body_len, fin, out, encoder_stream_out);
-        }
-        self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out)
+        self.encode_headers_checked(stream_id, &stack_pairs[..n], body_len, fin, out, encoder_stream_out)
     }
     #[cold]
     #[inline(never)]

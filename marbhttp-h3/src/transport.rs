@@ -715,8 +715,21 @@ struct OutPushState {
     push_id: u64,
     out: OutStreamState,
 }
+const NO_ID: u64 = u64::MAX;
+const LOCAL_ENC_OPENED: u8 = 1;
+const LOCAL_DEC_OPENED: u8 = 2;
+#[inline(always)]
+const fn id_opt(v: u64) -> Option<u64> {
+    if v == NO_ID {
+        None
+    } else {
+        Some(v)
+    }
+}
 #[derive(Clone, Debug)]
 struct ExtTransportState {
+    bidi_in: BidiInTable,
+    bidi_out: OutStreamQueue,
     unknown_uni_streams: IntSet,
     pending_uni_types: IntMap<([u8; 8], u8)>,
     control_buf: CursorBuf,
@@ -744,6 +757,8 @@ impl ExtTransportState {
     #[inline(never)]
     fn with_seed(seed: u64) -> Self {
         Self {
+            bidi_in: BidiInTable::with_seed(seed),
+            bidi_out: OutStreamQueue::with_seed(seed),
             unknown_uni_streams: IntSet::with_seed(seed),
             pending_uni_types: IntMap::with_seed(seed),
             control_buf: CursorBuf::default(),
@@ -788,17 +803,14 @@ type TxPartsRem<'a> = (&'a [u8], &'a [u8], Option<H3Error>);
 #[derive(Clone, Debug)]
 pub struct H3TransportDriver {
     conn: H3Connection,
-    bidi_in: BidiInTable,
-    bidi_out: OutStreamQueue,
     bidi_out_state: OutStreamTable,
     tx_wire_buf: Vec<u8>,
-    local_control_stream_id: Option<u64>,
-    local_qpack_encoder_stream_id: Option<u64>,
-    local_qpack_encoder_opened: bool,
-    local_qpack_decoder_stream_id: Option<u64>,
-    local_qpack_decoder_opened: bool,
+    local_control_stream_id: u64,
+    local_qpack_encoder_stream_id: u64,
+    local_qpack_decoder_stream_id: u64,
     ext: Option<Box<ExtTransportState>>,
     hash_seed: u64,
+    local_flags: u8,
 }
 
 impl H3TransportDriver {
@@ -811,17 +823,14 @@ impl H3TransportDriver {
     pub fn with_seed(conn: H3Connection, seed: u64) -> Self {
         Self {
             conn,
-            bidi_in: BidiInTable::with_seed(seed),
-            bidi_out: OutStreamQueue::with_seed(seed),
             bidi_out_state: OutStreamTable::with_seed(seed),
             tx_wire_buf: Vec::new(),
-            local_control_stream_id: None,
-            local_qpack_encoder_stream_id: None,
-            local_qpack_encoder_opened: false,
-            local_qpack_decoder_stream_id: None,
-            local_qpack_decoder_opened: false,
+            local_control_stream_id: NO_ID,
+            local_qpack_encoder_stream_id: NO_ID,
+            local_qpack_decoder_stream_id: NO_ID,
             ext: None,
             hash_seed: seed,
+            local_flags: 0,
         }
     }
     #[doc = "Returns a shared reference to the underlying [`H3Connection`]."]
@@ -832,26 +841,40 @@ impl H3TransportDriver {
     #[doc = "Returns the configured local Control stream ID, if set."]
     #[inline]
     pub const fn local_control_stream_id(&self) -> Option<u64> {
-        self.local_control_stream_id
+        id_opt(self.local_control_stream_id)
     }
     #[doc = "Returns the configured local QPACK encoder stream ID, if set."]
     #[inline]
     pub const fn local_qpack_encoder_stream_id(&self) -> Option<u64> {
-        self.local_qpack_encoder_stream_id
+        id_opt(self.local_qpack_encoder_stream_id)
     }
     #[doc = "Returns the configured local QPACK decoder stream ID, if set."]
     #[inline]
     pub const fn local_qpack_decoder_stream_id(&self) -> Option<u64> {
-        self.local_qpack_decoder_stream_id
+        id_opt(self.local_qpack_decoder_stream_id)
+    }
+    #[inline(always)]
+    fn bidi_out_empty(&self) -> bool {
+        self.ext.as_deref().is_none_or(|e| e.bidi_out.is_empty())
+    }
+    #[inline(always)]
+    fn bidi_out_has_queued_fin(&self, sid: u64) -> bool {
+        self.ext.as_deref().is_some_and(|e| e.bidi_out.has_queued_fin(sid))
+    }
+    #[inline(always)]
+    fn bidi_out_contains(&self, sid: u64) -> bool {
+        self.ext.as_deref().is_some_and(|e| e.bidi_out.contains(sid))
+    }
+    #[inline(always)]
+    fn bidi_out_len(&self) -> usize {
+        self.ext.as_deref().map_or(0, |e| e.bidi_out.len())
     }
     #[doc = "Returns the aggregate bytes currently buffered across all inbound and outbound bidirectional streams, partial HTTP/3 capsules, and queued outbound push / WebTransport unidirectional streams."]
     #[inline]
     pub fn buffered_stream_bytes(&self) -> usize {
-        self.bidi_in
-            .total_bytes()
-            .saturating_add(self.bidi_out.total_bytes())
-            .saturating_add(self.conn.capsule_buffered_bytes())
-            .saturating_add(self.ext.as_deref().map_or(0, |e| e.out_uni.total_bytes().saturating_add(e.in_push_bytes)))
+        self.conn
+            .capsule_buffered_bytes()
+            .saturating_add(self.ext.as_deref().map_or(0, |e| e.bidi_in.total_bytes().saturating_add(e.bidi_out.total_bytes()).saturating_add(e.out_uni.total_bytes()).saturating_add(e.in_push_bytes)))
     }
     #[doc = "Returns the number of currently tracked non-critical/pending unidirectional streams."]
     #[inline]
@@ -861,9 +884,11 @@ impl H3TransportDriver {
     #[doc = "Returns `true` if any outbound control, QPACK, bidirectional, push, or WebTransport stream bytes are queued awaiting QUIC flow control."]
     #[inline]
     pub fn has_pending_writes(&self) -> bool {
-        (self.local_qpack_decoder_stream_id.is_some() && self.conn.has_decoder_stream_bytes())
-            || !self.bidi_out.is_empty()
-            || self.ext.as_deref().is_some_and(|e| !e.pending_control_out.is_empty() || !e.out_uni.is_empty() || !e.pending_encoder_out.is_empty() || !e.tx_enc_buf.is_empty() || !e.pending_decoder_out.is_empty())
+        (self.local_qpack_decoder_stream_id != NO_ID && self.conn.has_decoder_stream_bytes())
+            || self
+                .ext
+                .as_deref()
+                .is_some_and(|e| !e.bidi_out.is_empty() || !e.pending_control_out.is_empty() || !e.out_uni.is_empty() || !e.pending_encoder_out.is_empty() || !e.tx_enc_buf.is_empty() || !e.pending_decoder_out.is_empty())
     }
     #[inline]
     fn max_frame_buf(&self) -> usize {
@@ -899,7 +924,7 @@ impl H3TransportDriver {
     #[doc = "Sets the local Control unidirectional stream ID used to send `SETTINGS`, `GOAWAY`, and `PRIORITY_UPDATE`."]
     #[inline]
     pub fn set_local_control_stream(&mut self, stream_id: u64) {
-        self.local_control_stream_id = Some(stream_id);
+        self.local_control_stream_id = stream_id;
     }
     #[doc = "Returns a mutable reference to the underlying [`H3Connection`]."]
     #[inline]
@@ -913,14 +938,16 @@ impl H3TransportDriver {
             return;
         }
         self.conn.set_stream_priority(stream_id, priority);
-        self.bidi_out.reprioritize(stream_id, priority.urgency);
+        if let Some(e) = self.ext.as_deref_mut() {
+            e.bidi_out.reprioritize(stream_id, priority.urgency);
+        }
     }
     #[doc = "Sets the local QPACK encoder unidirectional stream ID used to flush dynamic table instructions."]
     #[inline]
     pub fn set_local_qpack_encoder_stream(&mut self, stream_id: u64) {
-        if self.local_qpack_encoder_stream_id != Some(stream_id) {
-            self.local_qpack_encoder_stream_id = Some(stream_id);
-            self.local_qpack_encoder_opened = false;
+        if self.local_qpack_encoder_stream_id != stream_id {
+            self.local_qpack_encoder_stream_id = stream_id;
+            self.local_flags &= !LOCAL_ENC_OPENED;
             if let Some(e) = self.ext.as_deref_mut() {
                 e.pending_encoder_out.clear();
                 e.tx_enc_buf.clear();
@@ -930,9 +957,9 @@ impl H3TransportDriver {
     #[doc = "Sets the local QPACK decoder unidirectional stream ID used to flush `SectionAck` / `StreamCancellation`."]
     #[inline]
     pub fn set_local_qpack_decoder_stream(&mut self, stream_id: u64) {
-        if self.local_qpack_decoder_stream_id != Some(stream_id) {
-            self.local_qpack_decoder_stream_id = Some(stream_id);
-            self.local_qpack_decoder_opened = false;
+        if self.local_qpack_decoder_stream_id != stream_id {
+            self.local_qpack_decoder_stream_id = stream_id;
+            self.local_flags &= !LOCAL_DEC_OPENED;
             if let Some(e) = self.ext.as_deref_mut() {
                 e.pending_decoder_out.clear();
             }
@@ -953,10 +980,10 @@ impl H3TransportDriver {
     }
     #[inline]
     fn clear_bidi_driver_state(&mut self, stream_id: u64) {
-        self.bidi_in.remove(stream_id);
-        self.bidi_out.remove(stream_id);
         self.bidi_out_state.remove(stream_id);
         if let Some(e) = self.ext.as_deref_mut() {
+            e.bidi_in.remove(stream_id);
+            e.bidi_out.remove(stream_id);
             e.pending_wt_bidi.remove(stream_id);
             e.aborted_wt_bidi.remove(stream_id);
         }
@@ -1015,10 +1042,10 @@ impl H3TransportDriver {
                     e.out_uni.remove(cid);
                 }
             } else {
-                self.bidi_in.remove(cid);
-                self.bidi_out.remove(cid);
                 self.bidi_out_state.remove(cid);
                 if let Some(e) = self.ext.as_deref_mut() {
+                    e.bidi_in.remove(cid);
+                    e.bidi_out.remove(cid);
                     e.pending_wt_bidi.remove(cid);
                 }
             }
@@ -1117,8 +1144,6 @@ impl H3TransportDriver {
     }
     #[cfg(feature = "tokio-quiche")]
     fn clear_on_close(&mut self) {
-        self.bidi_in = BidiInTable::with_seed(self.hash_seed);
-        self.bidi_out = OutStreamQueue::with_seed(self.hash_seed);
         self.bidi_out_state.clear();
         self.ext = None;
     }
@@ -1153,7 +1178,7 @@ impl H3TransportDriver {
             q.append(rem_tail, max_q)?;
         }
         let urgency = self.conn.stream_priority(sid).urgency;
-        self.bidi_out.insert_and_enqueue(sid, PendingOutEntry { buf: q, fin, ..PendingOutEntry::default() }, urgency);
+        self.ext_mut().bidi_out.insert_and_enqueue(sid, PendingOutEntry { buf: q, fin, ..PendingOutEntry::default() }, urgency);
         Ok(())
     }
     #[cold]
@@ -1249,24 +1274,19 @@ impl H3TransportDriver {
     #[inline]
     fn send_parts_inner<T: QuicTransport, const IS_UNI: bool>(&mut self, transport: &mut T, sid: u64, (head, tail): (&[u8], &[u8]), fin: bool, err0: bool, cancel_untransmitted: bool) -> Result<usize, H3Error> {
         let (max_q, total_len, mut prior) = (self.max_total_stream_buf(), head.len().saturating_add(tail.len()), 0usize);
-        if !IS_UNI && self.bidi_out.is_empty() && !err0 {
+        if !IS_UNI && self.bidi_out_empty() && !err0 {
             bail_if!(self.conn.metadata_cap() == 0, H3Error::MaxConcurrentStreamsExceeded);
             let avail = max_q.saturating_sub(self.buffered_stream_bytes());
             return self.send_parts_clean_bidi(transport, sid, (head, tail), fin, cancel_untransmitted, avail);
         }
         let urgency = if IS_UNI { 0 } else { self.conn.stream_priority(sid).urgency };
-        let existing = if IS_UNI {
-            self.ext.as_deref_mut().and_then(|e| e.out_uni.take_unlinked(sid)).map(|e| (e.buf, e.fin))
-        } else if self.bidi_out.is_empty() {
-            None
-        } else {
-            self.bidi_out.take_unlinked(sid).map(|e| (e.buf, e.fin))
-        };
+        let existing =
+            if IS_UNI { self.ext.as_deref_mut().and_then(|e| e.out_uni.take_unlinked(sid)).map(|e| (e.buf, e.fin)) } else { self.ext.as_deref_mut().and_then(|e| e.bidi_out.take_unlinked(sid)).map(|e| (e.buf, e.fin)) };
         let put_back = |this: &mut Self, buf: CursorBuf, f: bool| {
             if IS_UNI {
                 this.ext_mut().out_uni.insert_and_enqueue(sid, PendingOutEntry { buf, fin: f, ..PendingOutEntry::default() }, 0);
             } else {
-                this.bidi_out.insert_and_enqueue(sid, PendingOutEntry { buf, fin: f, ..PendingOutEntry::default() }, urgency);
+                this.ext_mut().bidi_out.insert_and_enqueue(sid, PendingOutEntry { buf, fin: f, ..PendingOutEntry::default() }, urgency);
             }
         };
         let on_err = |this: &mut Self, tr: &mut T, e: H3Error, unsent: bool| {
@@ -1343,7 +1363,7 @@ impl H3TransportDriver {
                 }
                 Ok(false) => {
                     if !IS_UNI {
-                        bail_if!(self.bidi_out.len() >= self.conn.metadata_cap(), H3Error::MaxConcurrentStreamsExceeded);
+                        bail_if!(self.bidi_out_len() >= self.conn.metadata_cap(), H3Error::MaxConcurrentStreamsExceeded);
                     }
                     put_back(self, CursorBuf::default(), true);
                     Ok(prior)
@@ -1356,7 +1376,7 @@ impl H3TransportDriver {
             };
         }
         if !IS_UNI {
-            bail_if!(self.bidi_out.len() >= self.conn.metadata_cap(), H3Error::MaxConcurrentStreamsExceeded);
+            bail_if!(self.bidi_out_len() >= self.conn.metadata_cap(), H3Error::MaxConcurrentStreamsExceeded);
         };
         self.check_stream_buf_cap(0, total_len)?;
         let (sent, rem) = Self::tx_two_parts::<IS_UNI, T>(transport, sid, (head, tail), fin);
@@ -1402,25 +1422,31 @@ impl H3TransportDriver {
     }
     fn flush_pending_inner<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
         let mut total = 0usize;
-        if let Some(id) = self.local_control_stream_id
+        if let Some(id) = id_opt(self.local_control_stream_id)
             && let Some(e) = self.ext.as_deref_mut()
             && !e.pending_control_out.is_empty()
         {
             total += Self::flush_uni_queue(transport, id, &mut e.pending_control_out)?;
         }
         self.queue_tx_enc_buf();
-        if let Some(id) = self.local_qpack_encoder_stream_id
+        if let Some(id) = id_opt(self.local_qpack_encoder_stream_id)
             && let Some(e) = self.ext.as_deref_mut()
             && !e.pending_encoder_out.is_empty()
         {
             total += Self::flush_uni_queue(transport, id, &mut e.pending_encoder_out)?;
         }
-        if self.local_qpack_decoder_stream_id.is_some() {
+        if self.local_qpack_decoder_stream_id != NO_ID {
             total += self.flush_decoder_out_inner(transport)?;
         }
-        let bidi_res = self.bidi_out.flush_all_bidi(transport, &mut self.conn, &mut self.bidi_out_state);
+        let bidi_res = if let Some(ext) = self.ext.as_deref_mut()
+            && !ext.bidi_out.is_empty()
+        {
+            ext.bidi_out.flush_all_bidi(transport, &mut self.conn, &mut self.bidi_out_state)
+        } else {
+            Ok(0)
+        };
         self.maybe_flush_aborted_wt_children(transport);
-        if self.local_qpack_decoder_stream_id.is_some() && self.conn.has_decoder_stream_bytes() {
+        if self.local_qpack_decoder_stream_id != NO_ID && self.conn.has_decoder_stream_bytes() {
             total += self.flush_decoder_out_inner(transport)?;
         }
         let mut first_err = match bidi_res {
@@ -1486,7 +1512,7 @@ impl H3TransportDriver {
     #[cold]
     #[inline(never)]
     fn flush_decoder_out_inner<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
-        let Some(id) = self.local_qpack_decoder_stream_id else { return Ok(0) };
+        let Some(id) = id_opt(self.local_qpack_decoder_stream_id) else { return Ok(0) };
         let mut total = if let Some(e) = self.ext.as_deref_mut()
             && !e.pending_decoder_out.is_empty()
         {
@@ -1498,12 +1524,12 @@ impl H3TransportDriver {
             return Ok(total);
         }
         let max_out = self.conn.max_decoder_buf();
-        if !self.local_qpack_decoder_opened {
+        if (self.local_flags & LOCAL_DEC_OPENED) == 0 {
             let mut hdr = [0u8; 8];
             let mut sink = marbhttp_header_secure::SliceSink::new(&mut hdr);
             let _ = UniStreamType::QpackDecoder.encode(&mut sink);
             self.ext_mut().pending_decoder_out.append(sink.as_slice(), max_out)?;
-            self.local_qpack_decoder_opened = true;
+            self.local_flags |= LOCAL_DEC_OPENED;
         }
         if self.ext.as_deref().is_none_or(|e| e.pending_decoder_out.is_empty()) {
             let (mut off, len) = (0usize, self.conn.decoder_stream_out_slice().len());
@@ -1536,7 +1562,7 @@ impl H3TransportDriver {
     }
     #[inline(always)]
     fn flush_decoder_out<T: QuicTransport>(&mut self, transport: &mut T) -> Result<(), H3Error> {
-        if self.local_qpack_decoder_stream_id.is_none() {
+        if self.local_qpack_decoder_stream_id == NO_ID {
             return Ok(());
         }
         match self.flush_decoder_out_inner(transport) {
@@ -1573,7 +1599,11 @@ impl H3TransportDriver {
                 match self.conn.feed_control_frame(&slice[pos..]) {
                     Ok((ev, n)) => {
                         match ev {
-                            H3Event::PriorityUpdate { is_push: false, element_id, .. } => self.bidi_out.reprioritize(element_id, self.conn.stream_priority(element_id).urgency),
+                            H3Event::PriorityUpdate { is_push: false, element_id, .. } => {
+                                if let Some(e) = self.ext.as_deref_mut() {
+                                    e.bidi_out.reprioritize(element_id, self.conn.stream_priority(element_id).urgency);
+                                }
+                            }
                             H3Event::CancelPush { push_id } => self.cancel_push_state(transport, push_id),
                             _ => {}
                         }
@@ -1675,7 +1705,7 @@ impl H3TransportDriver {
                                 } else if self.conn.push_stream_id(bsid).is_none() {
                                     self.release_uni_stream(bsid);
                                 }
-                            } else if self.bidi_in.contains(bsid) {
+                            } else if self.ext.as_deref().is_some_and(|e| e.bidi_in.contains(bsid)) {
                                 unblocked_ids.push(bsid);
                             }
                         }
@@ -1704,7 +1734,7 @@ impl H3TransportDriver {
                                 return Err(e);
                             }
                         }
-                    } else if let Some(st) = self.bidi_in.remove(bsid) {
+                    } else if let Some(st) = self.ext.as_deref_mut().and_then(|e| e.bidi_in.remove(bsid)) {
                         let pfin = st.pending_fin;
                         if let Err(e) = self.drain_bidi_state(bsid, st, &[], pfin, on_event) {
                             if e.is_stream_error() {
@@ -1880,10 +1910,11 @@ impl H3TransportDriver {
             Ok(_) => {
                 bail_if!((sid & 0x03) == 0x01, H3Error::FrameUnexpected);
                 if prev_len > 0 {
-                    let mut st = self.bidi_in.remove(sid).unwrap_or_default();
+                    let mut st = self.ext.as_deref_mut().and_then(|e| e.bidi_in.remove(sid)).unwrap_or_default();
                     self.check_stream_buf_cap(st.buf.len(), prev_len)?;
                     st.buf.append(&hdr[..prev_len], self.max_frame_buf())?;
-                    self.bidi_in.insert(sid, st, self.conn.has_active_stream(sid));
+                    let active = self.conn.has_active_stream(sid);
+                    self.ext_mut().bidi_in.insert(sid, st, active);
                 }
                 return Ok(false);
             }
@@ -1911,7 +1942,7 @@ impl H3TransportDriver {
     }
     #[inline]
     fn capsule_budget(&self) -> usize {
-        let non_cap = self.bidi_in.total_bytes().saturating_add(self.bidi_out.total_bytes()).saturating_add(self.ext.as_deref().map_or(0, |e| e.out_uni.total_bytes().saturating_add(e.in_push_bytes)));
+        let non_cap = self.ext.as_deref().map_or(0, |e| e.bidi_in.total_bytes().saturating_add(e.bidi_out.total_bytes()).saturating_add(e.out_uni.total_bytes()).saturating_add(e.in_push_bytes));
         self.max_total_stream_buf().saturating_sub(non_cap)
     }
     #[inline(always)]
@@ -1985,7 +2016,8 @@ impl H3TransportDriver {
         }
         if blocked {
             st.pending_fin = fin;
-            self.bidi_in.insert(sid, st, self.conn.has_active_stream(sid));
+            let active = self.conn.has_active_stream(sid);
+            self.ext_mut().bidi_in.insert(sid, st, active);
             return Ok(true);
         }
         if !st.buf.is_empty() || st.remaining_data > 0 {
@@ -1993,7 +2025,8 @@ impl H3TransportDriver {
                 self.conn.reset_request_stream(sid);
                 return Err(H3Error::FrameError);
             }
-            self.bidi_in.insert(sid, st, self.conn.has_active_stream(sid));
+            let active = self.conn.has_active_stream(sid);
+            self.ext_mut().bidi_in.insert(sid, st, active);
             return Ok(true);
         }
         Ok(false)
@@ -2005,7 +2038,8 @@ impl H3TransportDriver {
                 self.check_stream_buf_cap(st.buf.len(), data.len()).and_then(|()| st.buf.append(data, max_buf)).inspect_err(|_| self.conn.reset_request_stream(sid))?;
             };
             st.pending_fin |= fin;
-            self.bidi_in.insert(sid, st, self.conn.has_active_stream(sid));
+            let active = self.conn.has_active_stream(sid);
+            self.ext_mut().bidi_in.insert(sid, st, active);
             return Ok(());
         }
         let use_buf = !st.buf.is_empty();
@@ -2038,9 +2072,8 @@ impl H3TransportDriver {
     }
     fn handle_bidi_data<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, transport: &mut T, sid: u64, data: &[u8], fin: bool, on_event: &mut F) -> Result<(), H3Error> {
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
-        if !self.ext.as_deref().is_some_and(|e| !e.aborted_wt_bidi.is_empty() || !e.pending_wt_bidi.is_empty())
+        if !self.ext.as_deref().is_some_and(|e| !e.aborted_wt_bidi.is_empty() || !e.pending_wt_bidi.is_empty() || !e.bidi_in.streams.is_empty())
             && !self.conn.has_ext()
-            && self.bidi_in.streams.is_empty()
             && !self.conn.is_stream_blocked(sid)
             && !data.is_empty()
         {
@@ -2092,42 +2125,46 @@ impl H3TransportDriver {
             return self.deliver_wt_in_data::<false, T, F>(transport, sid, session_id, data, fin, on_event);
         }
         if (self.ext.as_deref().is_some_and(|e| e.pending_wt_bidi.contains_key(sid))
-            || (!self.conn.has_active_stream(sid) && !self.bidi_in.contains(sid) && self.conn.active_webtransport_session_count() > 0 && ((sid & 0x03) == 0x01 || matches!(data.first(), Some(&0x40 | &0x80 | &0xc0)))))
+            || (!self.conn.has_active_stream(sid)
+                && !self.ext.as_deref().is_some_and(|e| e.bidi_in.contains(sid))
+                && self.conn.active_webtransport_session_count() > 0
+                && ((sid & 0x03) == 0x01 || matches!(data.first(), Some(&0x40 | &0x80 | &0xc0)))))
             && self.handle_wt_bidi_open_cold(transport, sid, data, fin, on_event)?
         {
             return Ok(());
         }
-        if !self.bidi_in.streams.is_empty() && !self.conn.is_stream_blocked(sid) {
+        if self.ext.as_deref().is_some_and(|e| !e.bidi_in.streams.is_empty()) && !self.conn.is_stream_blocked(sid) {
             let cap_budget = if self.needs_capsule_budget() { self.capsule_budget() } else { usize::MAX };
-            if let Some(st) = self.bidi_in.streams.get_mut(sid)
+            if let Some(ext) = self.ext.as_deref_mut()
+                && let Some(st) = ext.bidi_in.streams.get_mut(sid)
                 && st.buf.is_empty()
                 && st.remaining_data > 0
             {
                 return match Self::drain_bidi_slice(&mut self.conn, sid, data, fin, &mut st.remaining_data, cap_budget, on_event) {
                     Ok((pos, false)) if pos == data.len() && st.remaining_data > 0 && !fin => Ok(()),
                     Ok((pos, false)) if pos == data.len() && st.remaining_data == 0 => {
-                        self.bidi_in.remove(sid);
+                        ext.bidi_in.remove(sid);
                         Ok(())
                     }
                     Ok((pos, blocked)) => {
-                        if let Some(st) = self.bidi_in.remove(sid) {
+                        if let Some(st) = ext.bidi_in.remove(sid) {
                             self.finish_bidi_tail(sid, st, &data[pos..], fin, blocked)?;
                         }
                         Ok(())
                     }
                     Err(e) => {
-                        self.bidi_in.remove(sid);
+                        ext.bidi_in.remove(sid);
                         self.conn.reset_request_stream(sid);
                         Err(e)
                     }
                 };
             }
         }
-        let st = match if self.bidi_in.streams.is_empty() { None } else { self.bidi_in.remove(sid) } {
+        let st = match self.ext.as_deref_mut().and_then(|e| if e.bidi_in.streams.is_empty() { None } else { e.bidi_in.remove(sid) }) {
             Some(st) => st,
             None => {
                 bail_if!(
-                    !self.conn.has_active_stream(sid) && self.conn.active_stream_count() + self.bidi_in.unstarted_count() >= self.conn.config().max_concurrent_streams as usize,
+                    !self.conn.has_active_stream(sid) && self.conn.active_stream_count() + self.ext.as_deref().map_or(0, |e| e.bidi_in.unstarted_count()) >= self.conn.config().max_concurrent_streams as usize,
                     H3Error::MaxConcurrentStreamsExceeded
                 );
                 BidiStreamState::default()
@@ -2151,8 +2188,7 @@ impl H3TransportDriver {
     }
     #[inline]
     fn is_local_critical_uni(&self, sid: u64) -> bool {
-        let s = Some(sid);
-        self.local_control_stream_id == s || self.local_qpack_encoder_stream_id == s || self.local_qpack_decoder_stream_id == s
+        self.local_control_stream_id == sid || self.local_qpack_encoder_stream_id == sid || self.local_qpack_decoder_stream_id == sid
     }
     #[cold]
     #[inline(never)]
@@ -2207,7 +2243,9 @@ impl H3TransportDriver {
             }
             TransportEvent::BidiStreamStopSending { stream_id, error_code } => {
                 bail_if!(stream_id > MAX_VARINT, H3Error::IdError);
-                self.bidi_out.remove(stream_id);
+                if let Some(e) = self.ext.as_deref_mut() {
+                    e.bidi_out.remove(stream_id);
+                }
                 self.bidi_out_state.remove(stream_id);
                 self.conn.clear_stream_priority(stream_id);
                 if self.conn.is_webtransport_session(stream_id) {
@@ -2287,13 +2325,13 @@ impl H3TransportDriver {
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
         self.tx_wire_buf.clear();
         self.conn.encode_local_control_stream(&mut self.tx_wire_buf)?;
-        self.local_control_stream_id = Some(sid);
+        self.local_control_stream_id = sid;
         let max_buf = self.max_frame_buf().min(self.max_total_stream_buf());
         self.send_or_queue_control(transport, sid, max_buf)
     }
     fn send_control_frame<T: QuicTransport, F: FnOnce(&mut H3Connection, &mut Vec<u8>) -> Result<usize, H3Error>>(&mut self, transport: &mut T, encode: F) -> Result<usize, H3Error> {
         self.conn.ensure_app_data()?;
-        let ctrl_id = self.local_control_stream_id.ok_or(H3Error::IdError)?;
+        let ctrl_id = id_opt(self.local_control_stream_id).ok_or(H3Error::IdError)?;
         self.tx_wire_buf.clear();
         encode(&mut self.conn, &mut self.tx_wire_buf)?;
         let max_buf = self.max_frame_buf().min(self.max_total_stream_buf());
@@ -2347,10 +2385,10 @@ impl H3TransportDriver {
         {
             bail_if!(st.sent_body != exp, H3Error::ContentLengthMismatch);
         }
-        if !self.bidi_out.is_empty() {
-            bail_if!(self.bidi_out.has_queued_fin(stream_id), H3Error::FrameUnexpected);
-            if self.bidi_out.len() >= self.conn.metadata_cap() {
-                bail_if!(!self.bidi_out.contains(stream_id), H3Error::MaxConcurrentStreamsExceeded);
+        if !self.bidi_out_empty() {
+            bail_if!(self.bidi_out_has_queued_fin(stream_id), H3Error::FrameUnexpected);
+            if self.bidi_out_len() >= self.conn.metadata_cap() {
+                bail_if!(!self.bidi_out_contains(stream_id), H3Error::MaxConcurrentStreamsExceeded);
             }
         } else {
             bail_if!(self.conn.metadata_cap() == 0, H3Error::MaxConcurrentStreamsExceeded);
@@ -2378,18 +2416,18 @@ impl H3TransportDriver {
         &mut self, transport: &mut T, limit: usize, encode: F,
     ) -> Result<R, H3Error> {
         self.tx_wire_buf.clear();
-        if self.local_qpack_encoder_stream_id.is_none() {
+        if self.local_qpack_encoder_stream_id == NO_ID {
             let mut sink = BoundedVecSink::new(&mut self.tx_wire_buf, limit);
             return encode(&mut self.conn, &mut sink, None).map_err(|e| if e == H3Error::BufferTooSmall { H3Error::FrameTooLarge } else { e });
         }
         self.queue_tx_enc_buf();
-        if let Some(id) = self.local_qpack_encoder_stream_id
+        if let Some(id) = id_opt(self.local_qpack_encoder_stream_id)
             && let Some(e) = self.ext.as_deref_mut()
             && !e.pending_encoder_out.is_empty()
         {
             Self::flush_uni_queue(transport, id, &mut e.pending_encoder_out)?;
         }
-        let saved_blocked = if self.local_qpack_encoder_stream_id.is_some() && self.ext.as_deref().is_some_and(|e| !e.pending_encoder_out.is_empty()) {
+        let saved_blocked = if self.local_qpack_encoder_stream_id != NO_ID && self.ext.as_deref().is_some_and(|e| !e.pending_encoder_out.is_empty()) {
             let p = self.conn.encoder().max_blocked_streams();
             self.conn.encoder_mut().set_max_blocked_streams(0);
             Some(p)
@@ -2407,7 +2445,7 @@ impl H3TransportDriver {
         }
         enc_res.map_err(|e| {
             if prev_enc_len == 0
-                && !self.local_qpack_encoder_opened
+                && (self.local_flags & LOCAL_ENC_OPENED) == 0
                 && let Some(ext) = self.ext.as_deref_mut()
                 && ext.tx_enc_buf.len() <= 1
             {
@@ -2609,12 +2647,12 @@ impl H3TransportDriver {
     ) -> Result<usize, H3Error> {
         let (st, push_id) = self.begin_out_stream::<IS_PUSH>(sid)?;
         Self::check_out_hdr_phase(st, is_trailers)?;
-        let clean_bidi = !IS_PUSH && self.bidi_out.is_empty();
+        let clean_bidi = !IS_PUSH && self.bidi_out_empty();
         if !IS_PUSH {
             if !clean_bidi {
-                bail_if!(self.bidi_out.has_queued_fin(sid), H3Error::FrameUnexpected);
-                if self.bidi_out.len() >= self.conn.metadata_cap() {
-                    bail_if!(!self.bidi_out.contains(sid), H3Error::MaxConcurrentStreamsExceeded);
+                bail_if!(self.bidi_out_has_queued_fin(sid), H3Error::FrameUnexpected);
+                if self.bidi_out_len() >= self.conn.metadata_cap() {
+                    bail_if!(!self.bidi_out_contains(sid), H3Error::MaxConcurrentStreamsExceeded);
                 }
             } else {
                 bail_if!(self.conn.metadata_cap() == 0, H3Error::MaxConcurrentStreamsExceeded);
@@ -2639,7 +2677,7 @@ impl H3TransportDriver {
             Err(e) => {
                 if !IS_PUSH
                     && !e.is_stream_error()
-                    && !self.bidi_out.contains(sid)
+                    && !self.bidi_out_contains(sid)
                     && let Some(prev) = prev_prio
                 {
                     if prev == H3Priority::DEFAULT {
@@ -2652,7 +2690,7 @@ impl H3TransportDriver {
                 return Err(e);
             }
         };
-        if self.local_qpack_encoder_stream_id.is_some() {
+        if self.local_qpack_encoder_stream_id != NO_ID {
             self.flush_qpack_encoder_stream(transport)?;
         }
         self.commit_out_stream::<IS_PUSH>(sid, push_id, Self::next_out_state(fin, is_trailers, is_info, expected_body, body));
@@ -2710,7 +2748,7 @@ impl H3TransportDriver {
         self.conn.ensure_app_data()?;
         bail_if!(stream_id > MAX_VARINT, H3Error::IdError);
         let session_id = if IS_UNI { self.ext.as_deref().and_then(|e| e.out_wt_uni.get(stream_id).copied()) } else { self.conn.webtransport_bidi_outbound_session(stream_id) }.ok_or(H3Error::IdError)?;
-        bail_if!(!self.conn.is_webtransport_session(session_id) || (!IS_UNI && self.bidi_out.has_queued_fin(stream_id)), H3Error::IdError);
+        bail_if!(!self.conn.is_webtransport_session(session_id) || (!IS_UNI && self.bidi_out_has_queued_fin(stream_id)), H3Error::IdError);
         if !data.is_empty() {
             self.conn.check_wt_peer_fc(session_id, WtFcMetric::Data, data.len() as u64)?;
         }
@@ -2722,7 +2760,7 @@ impl H3TransportDriver {
             if IS_UNI && !self.ext.as_deref().is_some_and(|e| e.out_uni.contains(stream_id)) {
                 self.ext_mut().out_wt_uni.remove(stream_id);
                 self.conn.unregister_wt_out_uni_stream(stream_id);
-            } else if !IS_UNI && !self.bidi_out.has_queued_fin(stream_id) {
+            } else if !IS_UNI && !self.bidi_out_has_queued_fin(stream_id) {
                 self.conn.mark_wt_bidi_fin(stream_id, true);
             }
         }
@@ -2837,23 +2875,23 @@ impl H3TransportDriver {
         };
         if ext.tx_enc_buf.is_empty() {
             return;
-        } else if self.local_qpack_encoder_stream_id.is_none() || (!self.local_qpack_encoder_opened && ext.tx_enc_buf.len() <= 1) {
+        } else if self.local_qpack_encoder_stream_id == NO_ID || ((self.local_flags & LOCAL_ENC_OPENED) == 0 && ext.tx_enc_buf.len() <= 1) {
             ext.tx_enc_buf.clear();
             return;
         }
         let max_q = self.conn.config().qpack_max_table_capacity.max(4096).saturating_mul(2).saturating_add(FRAME_HEADER_OVERHEAD).min(self.conn.config().max_total_buffered_bytes);
         let cap = max_q.max(ext.pending_encoder_out.len().saturating_add(ext.tx_enc_buf.len()));
         let _ = ext.pending_encoder_out.append(&ext.tx_enc_buf, cap);
-        self.local_qpack_encoder_opened = true;
+        self.local_flags |= LOCAL_ENC_OPENED;
         ext.tx_enc_buf.clear();
     }
     #[inline]
     fn prepare_qpack_encoder_stream(&mut self) -> Option<u64> {
-        let enc_id = self.local_qpack_encoder_stream_id?;
+        let enc_id = id_opt(self.local_qpack_encoder_stream_id)?;
         let max_q = self.max_qpack_buf();
         if self.ext.as_deref().is_some_and(|e| e.pending_encoder_out.len() >= max_q) {
             return None;
-        } else if !self.local_qpack_encoder_opened && self.ext.as_deref().is_none_or(|e| e.tx_enc_buf.is_empty()) {
+        } else if (self.local_flags & LOCAL_ENC_OPENED) == 0 && self.ext.as_deref().is_none_or(|e| e.tx_enc_buf.is_empty()) {
             let _ = UniStreamType::QpackEncoder.encode(&mut self.ext_mut().tx_enc_buf);
         }
         let peer_cap = usize::try_from(self.conn.peer_settings().qpack_max_table_capacity).unwrap_or(usize::MAX);
@@ -2867,7 +2905,7 @@ impl H3TransportDriver {
     #[inline]
     fn flush_qpack_encoder_stream<T: QuicTransport>(&mut self, transport: &mut T) -> Result<(), H3Error> {
         self.queue_tx_enc_buf();
-        if let Some(id) = self.local_qpack_encoder_stream_id
+        if let Some(id) = id_opt(self.local_qpack_encoder_stream_id)
             && let Some(e) = self.ext.as_deref_mut()
             && !e.pending_encoder_out.is_empty()
         {
@@ -2911,12 +2949,12 @@ impl H3TransportDriver {
         self.conn.ensure_app_data()?;
         bail_if!(sid > MAX_VARINT || (sid & 0x03) != 0x00, H3Error::IdError);
         let _ = Self::check_out_data_len(self.bidi_out_state.get(sid), payload.len(), fin)?;
-        if let Some(mut e) = self.bidi_out.take_unlinked(sid) {
+        if let Some(mut e) = self.ext.as_deref_mut().and_then(|ex| ex.bidi_out.take_unlinked(sid)) {
             let urg = self.conn.stream_priority(sid).urgency;
             match OutStreamQueue::flush_entry::<false, T>(transport, sid, &mut e.buf, &mut e.fin) {
                 Ok(_) => {
                     if !e.buf.is_empty() || e.fin {
-                        self.bidi_out.insert_and_enqueue(sid, e, urg);
+                        self.ext_mut().bidi_out.insert_and_enqueue(sid, e, urg);
                         return Ok((0, 0));
                     }
                 }
@@ -2926,7 +2964,7 @@ impl H3TransportDriver {
                 }
                 Err(err) => {
                     if !e.buf.is_empty() || e.fin {
-                        self.bidi_out.insert_and_enqueue(sid, e, urg);
+                        self.ext_mut().bidi_out.insert_and_enqueue(sid, e, urg);
                     }
                     return Err(err);
                 }
@@ -2973,8 +3011,8 @@ impl H3TransportDriver {
     #[doc = "Sends `STOP_SENDING` for a bidirectional stream, releasing its inbound driver/connection state and flushing any QPACK cancellation."]
     pub fn stop_sending_bidi_stream<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> {
         bail_if!(sid > MAX_VARINT || (sid & 0x02) != 0, H3Error::IdError);
-        self.bidi_in.remove(sid);
         if let Some(e) = self.ext.as_deref_mut() {
+            e.bidi_in.remove(sid);
             e.pending_wt_bidi.remove(sid);
             e.aborted_wt_bidi.remove(sid);
         }

@@ -3711,4 +3711,66 @@ mod api_parity {
         let forbidden = make_scratch(&[(b"content-length", b"10")]);
         assert_eq!(marbhttp_h3::validate_h3_trailers_allowlist(&forbidden, &cfg, &[b"content-length"]), Err(H3Error::ForbiddenHeader));
     }
+
+    #[test]
+    fn outbound_header_map_fast_mixed_case_host_skip_and_large_count() {
+        use marbhttp_header_secure::{RequestHead, ResponseHead};
+        let mut srv = H3Connection::new_established(H3Config::new());
+        let mut cli = H3Connection::new_client_established(H3Config::new());
+
+        // 1. <= 8 lowercase headers (N=8 fast path)
+        let mut resp8 = ResponseHead::new(200).unwrap();
+        resp8.headers_mut().insert(b"content-type", b"application/json").unwrap();
+        resp8.headers_mut().insert(b"cache-control", b"no-store").unwrap();
+        resp8.headers_mut().insert(b"x-req-id", b"fast-8").unwrap();
+        let mut wire = Vec::new();
+        srv.encode_response_head(0, &resp8, &mut wire, None).unwrap();
+        let (ev, _) = cli.feed_request_frame(0, &wire, true).unwrap();
+        assert!(matches!(ev, H3Event::Response { head, .. } if head.status == 200));
+
+        // 2. 9..=16 lowercase headers (N=16 fast path)
+        let mut resp12 = ResponseHead::new(201).unwrap();
+        for i in 0..11 {
+            resp12.headers_mut().insert(format!("x-h-{i:02}").as_bytes(), format!("val-{i:02}").as_bytes()).unwrap();
+        }
+        wire.clear();
+        srv.encode_response_head(4, &resp12, &mut wire, None).unwrap();
+        let (ev, _) = cli.feed_request_frame(4, &wire, true).unwrap();
+        assert!(matches!(ev, H3Event::Response { head, .. } if head.status == 201));
+
+        // 3. Mixed-case names + host skip on request head
+        let mut req = RequestHead::new(b"GET", b"/mixed").unwrap();
+        req.headers_mut().insert(b"Host", b"ignored.example.com").unwrap();
+        req.headers_mut().insert(b"User-Agent", b"MixedCase/1.0").unwrap();
+        req.headers_mut().insert(b"X-Custom-Header", b"abc").unwrap();
+        let mut srv2 = H3Connection::new_established(H3Config::new());
+        wire.clear();
+        cli.encode_request_head(8, &req, b"https", Some(b"auth.example.com"), &mut wire, None).unwrap();
+        let (ev, _) = srv2.feed_request_frame(8, &wire, true).unwrap();
+        match ev {
+            H3Event::RequestHeaders { head, .. } => {
+                assert_eq!(head.authority(srv2.header_scratch()), Some(&b"auth.example.com"[..]));
+                assert_eq!(head.path(srv2.header_scratch()), Some(&b"/mixed"[..]));
+                assert!(srv2.header_scratch().iter().any(|(k, v)| k == b"user-agent" && v == b"MixedCase/1.0"));
+                assert!(!srv2.header_scratch().iter().any(|(k, _)| k == b"host"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 4. > 16 headers (slow heap path)
+        let mut resp20 = ResponseHead::new(200).unwrap();
+        for i in 0..20 {
+            resp20.headers_mut().insert(format!("x-big-{i:02}").as_bytes(), b"v").unwrap();
+        }
+        wire.clear();
+        srv.encode_response_head(12, &resp20, &mut wire, None).unwrap();
+        let (ev, _) = cli.feed_request_frame(12, &wire, true).unwrap();
+        assert!(matches!(ev, H3Event::Response { head, .. } if head.status == 200));
+
+        // 5. Forbidden header rejected
+        let mut resp_bad = ResponseHead::new(200).unwrap();
+        resp_bad.headers_mut().insert(b"connection", b"keep-alive").unwrap();
+        wire.clear();
+        assert!(srv.encode_response_head(16, &resp_bad, &mut wire, None).is_err());
+    }
 }
