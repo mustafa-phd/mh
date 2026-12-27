@@ -112,15 +112,9 @@ mod tests {
             std::thread::spawn(move || { let _ = serve_listener(l, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto")); });
             // Keep an idle H2 connection open so a single-threaded server would block for 2s.
             let idle = h2_connect_client(addr).unwrap();
-            #[cfg(debug_assertions)]
-            let (concurrent_iters, max_wait_ms) = (1usize, 1500u64);
-            #[cfg(not(debug_assertions))]
-            let (concurrent_iters, max_wait_ms) = (1usize, 1500u64);
             let t0 = std::time::Instant::now();
-            for _ in 0..concurrent_iters {
-                assert_eq!(h2c_client_roundtrip(addr, *b"conc1234", b"/health", H2_GET_BODY, b"echo").unwrap(), (true, true, true, true));
-            }
-            assert!(t0.elapsed() < std::time::Duration::from_millis(max_wait_ms), "concurrent H2 connection blocked on idle peer");
+            assert_eq!(h2c_client_roundtrip(addr, *b"conc1234", b"/health", H2_GET_BODY, b"echo").unwrap(), (true, true, true, true));
+            assert!(t0.elapsed() < std::time::Duration::from_millis(1500), "concurrent H2 connection blocked on idle peer");
             drop(idle);
             // Exercise h2spec 6.9.2.2 negative flow-control window with INITIAL_WINDOW_SIZE=3 -> 1.
             let (mut c, mut cli, mut w, mut rb) = h2_connect_and_handshake(addr).unwrap();
@@ -128,15 +122,22 @@ mod tests {
             cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 3 }], &mut w).unwrap();
             let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"localhost"), (b":path", b"/")], true, &mut w).unwrap();
             c.write_all(&w).unwrap();
-            let (mut body, mut saw_end) = (Vec::new(), false);
-            while body.len() < 3 {
-                read_h2_frame(&mut c, &mut rb).unwrap();
-                if let (H2Event::Data { stream_id, data, end_stream }, _) = cli.feed_frame(&rb).unwrap() {
-                    assert_eq!(stream_id, sid);
-                    assert!(!end_stream, "body must exceed initial window of 3 bytes for h2spec 6.9.2.2");
-                    body.extend_from_slice(data);
+            let mut body = Vec::new();
+            fn read_data(c: &mut std::net::TcpStream, cli: &mut marbhttp_h2::H2Connection, rb: &mut Vec<u8>, body: &mut Vec<u8>, sid: u32, target_len: Option<usize>) {
+                let mut saw_end = false;
+                while target_len.map_or(!saw_end, |n| body.len() < n) {
+                    read_h2_frame(c, rb).unwrap();
+                    if let (H2Event::Data { stream_id, data, end_stream }, _) = cli.feed_frame(rb).unwrap() {
+                        assert_eq!(stream_id, sid);
+                        if target_len.is_some() {
+                            assert!(!end_stream, "body must exceed initial window for h2spec 6.9.2.2");
+                        }
+                        body.extend_from_slice(data);
+                        saw_end = end_stream;
+                    }
                 }
             }
+            read_data(&mut c, &mut cli, &mut rb, &mut body, sid, Some(3));
             assert_eq!(body, &H2_GET_BODY[..3]);
             // Shrink INITIAL_WINDOW_SIZE to 1 (stream window becomes -2), then send WINDOW_UPDATE(2) -> 0 and WINDOW_UPDATE(1) -> 1.
             w.clear();
@@ -144,26 +145,12 @@ mod tests {
             cli.send_window_update(sid, 2, &mut w).unwrap();
             cli.send_window_update(sid, 1, &mut w).unwrap();
             c.write_all(&w).unwrap();
-            while body.len() < 4 {
-                read_h2_frame(&mut c, &mut rb).unwrap();
-                if let (H2Event::Data { stream_id, data, end_stream }, _) = cli.feed_frame(&rb).unwrap() {
-                    assert_eq!(stream_id, sid);
-                    assert!(!end_stream);
-                    body.extend_from_slice(data);
-                }
-            }
+            read_data(&mut c, &mut cli, &mut rb, &mut body, sid, Some(4));
             assert_eq!(body, &H2_GET_BODY[..4]);
             w.clear();
             cli.send_window_update(sid, 64, &mut w).unwrap();
             c.write_all(&w).unwrap();
-            while !saw_end {
-                read_h2_frame(&mut c, &mut rb).unwrap();
-                if let (H2Event::Data { stream_id, data, end_stream }, _) = cli.feed_frame(&rb).unwrap() {
-                    assert_eq!(stream_id, sid);
-                    body.extend_from_slice(data);
-                    saw_end = end_stream;
-                }
-            }
+            read_data(&mut c, &mut cli, &mut rb, &mut body, sid, None);
             assert_eq!(body, H2_GET_BODY);
         }
     }
