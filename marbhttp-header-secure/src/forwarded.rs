@@ -9,11 +9,11 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
+    _swar, bail_if, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, is_tchar_byte, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
     skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows, unescape_quoted_to_sink,
     uri::{self, Authority},
-    write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, SinkOverflow, Span, StreamCursor, TE_TOKEN_CHARS_STATIC,
+    write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, SinkOverflow, Span, StreamCursor,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -591,7 +591,7 @@ fn parse_via_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ViaHop<'a>, Opt
         if matches!(b, b' ' | b'\t') || (allow_comma && b == b',') {
             break;
         }
-        all_tchar &= TE_TOKEN_CHARS_STATIC[b as usize];
+        all_tchar &= is_tchar_byte(b);
         i += 1;
     }
     let received_by = &s[rb_start..i];

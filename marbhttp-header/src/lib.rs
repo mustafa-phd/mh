@@ -75,11 +75,8 @@ pub(crate) fn skip_ows(b: &[u8], i: usize) -> usize {
     marbhttp_header_secure::_swar::skip_ows(b, i)
 }
 #[inline(always)]
-pub(crate) fn skip_ows_sep(b: &[u8], mut i: usize, sep: u8) -> usize {
-    while i < b.len() && (matches!(b[i], b' ' | b'\t') || b[i] == sep) {
-        i += 1;
-    }
-    i
+pub(crate) fn skip_ows_sep(b: &[u8], i: usize, sep: u8) -> usize {
+    marbhttp_header_secure::_swar::skip_ows_sep(b, i, sep)
 }
 def_err_enum!(#[doc = "Syntax error returned by the compatibility HTTP/1.x parser APIs."] pub enum Error { HeaderName => "invalid header name", HeaderValue => "invalid header value", NewLine => "invalid new line", Status => "invalid response status", Token => "invalid token", TooManyHeaders => "too many headers", Version => "invalid HTTP version" });
 macro_rules! def_methods { ($($v:ident => $s:literal),* $(,)?) => { #[doc = "Standard RFC 9110 / RFC 5789 HTTP request method."] #[non_exhaustive] #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)] pub enum Method { $(#[doc = $s] $v,)* } impl Method {
@@ -748,6 +745,9 @@ pub mod range {
             let b = match *self {
                 Self::EntityTag(v) | Self::HttpDate(v) => v,
             };
+            if b.is_empty() || b.iter().any(|&c| c < 0x20 || c == 0x7f) {
+                return Err(crate::SinkOverflow);
+            }
             out.try_extend_from_slice(b)?;
             Ok(b.len())
         }
@@ -833,9 +833,9 @@ pub mod range {
         done: bool,
     }
     #[inline(always)]
-    fn parse_one_fast(b: &[u8]) -> Option<(ByteRangeSpec, Option<usize>)> {
-        let (len, mut i) = (b.len(), 0usize);
-        if len == 0 {
+    fn parse_one_spec_fast(b: &[u8], mut i: usize) -> Option<(ByteRangeSpec, usize)> {
+        let len = b.len();
+        if i >= len {
             return None;
         }
         macro_rules! scan_u {
@@ -856,8 +856,8 @@ pub mod range {
             }};
         }
         let (mut a, mut z) = (0u64, 0u64);
-        let spec = if b[0] == b'-' {
-            i = 1;
+        let spec = if b[i] == b'-' {
+            i += 1;
             if !scan_u!(z) {
                 return None;
             }
@@ -876,7 +876,12 @@ pub mod range {
                 ByteRangeSpec::From(a)
             }
         };
-        if i == len {
+        Some((spec, i))
+    }
+    #[inline(always)]
+    fn parse_one_fast(b: &[u8]) -> Option<(ByteRangeSpec, Option<usize>)> {
+        let (spec, mut i) = parse_one_spec_fast(b, 0)?;
+        if i == b.len() {
             return Some((spec, None));
         }
         if b[i] != b',' {
@@ -939,75 +944,14 @@ pub mod range {
         if i >= len || out.is_empty() {
             return None;
         }
-        macro_rules! scan_u {
-            ($v:ident) => {{
-                let (s, lim) = (i, len.min(i + 18));
-                while i < lim {
-                    let d = b[i].wrapping_sub(b'0');
-                    if d > 9 {
-                        break;
-                    }
-                    $v = $v * 10 + d as u64;
-                    i += 1;
-                }
-                if i == lim && i < len && b[i].is_ascii_digit() {
-                    return None;
-                }
-                i > s
-            }};
-        }
-        if b[i] != b'-' {
-            let (mut a, mut z) = (0u64, 0u64);
-            if !scan_u!(a) || i >= len || b[i] != b'-' {
-                return None;
-            }
-            i += 1;
-            out[0] = if scan_u!(z) {
-                if a > z {
-                    return None;
-                }
-                ByteRangeSpec::FromTo(a, z)
-            } else {
-                ByteRangeSpec::From(a)
-            };
-            if i == len {
-                return Some(1);
-            }
-            if b[i] != b',' {
-                return None;
-            }
-            i += 1;
-            if i < len && b[i] == b' ' {
-                i += 1;
-            }
-            cnt = 1;
-        }
         loop {
             if i >= len || cnt >= out.len() {
                 return None;
             }
-            let (mut a, mut z) = (0u64, 0u64);
-            out[cnt] = if b[i] == b'-' {
-                i += 1;
-                if !scan_u!(z) {
-                    return None;
-                }
-                ByteRangeSpec::Suffix(z)
-            } else {
-                if !scan_u!(a) || i >= len || b[i] != b'-' {
-                    return None;
-                }
-                i += 1;
-                if scan_u!(z) {
-                    if a > z {
-                        return None;
-                    }
-                    ByteRangeSpec::FromTo(a, z)
-                } else {
-                    ByteRangeSpec::From(a)
-                }
-            };
+            let (spec, next_i) = parse_one_spec_fast(b, i)?;
+            out[cnt] = spec;
             cnt += 1;
+            i = next_i;
             if i == len {
                 return Some(cnt);
             }

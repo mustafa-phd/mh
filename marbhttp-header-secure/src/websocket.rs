@@ -41,11 +41,8 @@ impl From<SinkOverflow> for WebSocketError {
     }
 }
 #[inline(always)]
-fn skip_ows_comma(s: &[u8], mut i: usize) -> usize {
-    while i < s.len() && matches!(s[i], b' ' | b'\t' | b',') {
-        i += 1;
-    }
-    i
+fn skip_ows_comma(s: &[u8], i: usize) -> usize {
+    crate::skip_ows_sep(s, i, b',')
 }
 #[cold]
 #[inline(never)]

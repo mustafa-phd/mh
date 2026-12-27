@@ -135,14 +135,6 @@ fn classify_coding(tok: &[u8]) -> u8 {
     }
 }
 #[inline(always)]
-fn trim_ows_fast(b: &[u8]) -> &[u8] {
-    if !b.is_empty() && b[0] > b' ' && b[b.len() - 1] > b' ' {
-        b
-    } else {
-        trim_ows(b)
-    }
-}
-#[inline(always)]
 fn parse_qvalue_at<const VALIDATE: bool>(b: &[u8], mut i: usize) -> Result<(u16, usize), MediaError> {
     let len = b.len();
     if VALIDATE {
@@ -442,7 +434,7 @@ struct MediaCand<'a> {
 }
 #[inline]
 fn parse_media_inner<const EXTRACT_META: bool>(input: &[u8]) -> Result<MediaType<'_>, MediaError> {
-    let b = trim_ows_fast(input);
+    let b = trim_ows(input);
     let len = b.len();
     ensure!(len >= 3, MediaError::InvalidMediaType);
     let slash = crate::simd::scan_token_end(b, 0);
@@ -1277,7 +1269,7 @@ fn lang_matches(rtag: &[u8], t: &[u8]) -> bool {
 }
 #[inline(always)]
 fn valid_offered_lang(tag: &[u8]) -> Option<&[u8]> {
-    let t = trim_ows_fast(tag);
+    let t = trim_ows(tag);
     (!t.is_empty() && t != b"*" && scan_lang_tag(t, 0) == Some(t.len())).then_some(t)
 }
 #[doc = "Single zero-copy language-range item from an RFC 9110 §12.5.4 `Accept-Language` header."]

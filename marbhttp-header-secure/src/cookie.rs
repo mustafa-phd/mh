@@ -9,8 +9,8 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, read_le_u16, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar, swar_bad_vchar8,
-    tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS, TE_TOKEN_CHARS_STATIC,
+    _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, is_tchar_byte, read_le_u16, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar,
+    swar_bad_vchar8, tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS,
 };
 
 doc_enum! { /// Error returned when parsing, validating, or encoding a `Cookie` or `Set-Cookie` header fails RFC 6265 / RFC 6265bis checks.
@@ -103,7 +103,7 @@ fn is_valid_cookie_value(val: &[u8]) -> bool {
 #[inline(always)]
 fn parse_cookie_pair(seg: &[u8]) -> Result<(&[u8], &[u8]), CookieError> {
     let mut i = 0usize;
-    while i < seg.len() && TE_TOKEN_CHARS_STATIC[seg[i] as usize] {
+    while i < seg.len() && is_tchar_byte(seg[i]) {
         i += 1;
     }
     if i >= seg.len() {
@@ -162,11 +162,23 @@ impl<'a> Cookie<'a> {
     #[doc = "Looks up the first cookie value matching `name` (case-sensitive per RFC 6265)."]
     #[inline]
     pub fn get(&self, name: &[u8]) -> Option<&'a [u8]> {
-        for res in self.iter() {
-            if let Ok((k, v)) = res
-                && k == name
-            {
-                return Some(v);
+        if name.is_empty() || crate::_swar::find_byte_swar(name, b'=').is_some() {
+            return None;
+        }
+        let mut rest = self.raw;
+        while !rest.is_empty() {
+            let i = crate::skip_ows_sep(rest, 0, b';');
+            if i >= rest.len() {
+                break;
+            }
+            let (seg, next_rest) = match crate::_swar::find_byte_from_swar(rest, i, b';') {
+                Some(semi) => (&rest[i..semi], &rest[semi + 1..]),
+                None => (&rest[i..], b"".as_slice()),
+            };
+            rest = next_rest;
+            let seg = trim_ows(seg);
+            if seg.len() > name.len() && seg[name.len()] == b'=' && &seg[..name.len()] == name {
+                return Some(&seg[name.len() + 1..]);
             }
         }
         None

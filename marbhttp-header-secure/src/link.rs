@@ -13,7 +13,10 @@
 //! ```
 
 use crate::{
-    doc_enum, ensure, eq_ascii_ci_fast, impl_error_display, is_tchar, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, trim_ows, ByteSink, KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName,
+    _swar::{find_byte_from_swar, scan_quoted_end, word_has_mask},
+    doc_enum, ensure, eq_ascii_ci_fast, impl_error_display, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
+    sink::write_atomic,
+    skip_ows, trim_ows, ByteSink, KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName,
 };
 
 doc_enum! { /// Error returned when parsing or encoding an RFC 8288 `Link` header value.
@@ -100,7 +103,7 @@ impl<'a> Iterator for LinkIter<'a> {
             self.rest = b"";
             return None;
         }
-        let Ok((lv, ni)) = scan_link_value(self.rest, i) else {
+        let Some((lv, ni)) = scan_link_value_trusted(self.rest, i) else {
             self.rest = b"";
             return None;
         };
@@ -122,18 +125,68 @@ pub struct Link<'a> {
 
 #[inline(always)]
 fn is_valid_target_byte(b: u8) -> bool {
-    b > 0x20 && b != 0x7f && b != b'<' && b != b'>'
+    b > 0x20 && b < 0x7f && b != b'<' && b != b'>'
+}
+#[inline(always)]
+fn target_stop_mask(w: u64) -> u64 {
+    (((w.wrapping_sub(0x2121_2121_2121_2121) & !w) | w | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080) | word_has_mask(w, b'<') | word_has_mask(w, b'>')
 }
 #[inline(always)]
 fn is_valid_target(t: &[u8]) -> bool {
-    !t.is_empty() && t.iter().all(|&b| is_valid_target_byte(b))
-}
-#[inline(always)]
-fn skip_ows_commas(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b',') {
+    if t.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + 8 <= t.len() {
+        if target_stop_mask(read_le_u64(t, i)) != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    while i < t.len() {
+        if !is_valid_target_byte(t[i]) {
+            return false;
+        }
         i += 1;
     }
-    i
+    true
+}
+#[inline(always)]
+fn skip_ows_commas(b: &[u8], i: usize) -> usize {
+    crate::skip_ows_sep(b, i, b',')
+}
+#[inline(always)]
+fn scan_link_value_trusted(b: &[u8], i: usize) -> Option<(LinkValue<'_>, usize)> {
+    if i >= b.len() || b[i] != b'<' {
+        return None;
+    }
+    let ts = i + 1;
+    let te = find_byte_from_swar(b, ts, b'>')?;
+    let target = &b[ts..te];
+    let ps = skip_ows(b, te + 1);
+    let mut j = ps;
+    let len = b.len();
+    while j < len {
+        let mut k = j;
+        while k + 8 <= len {
+            let w = read_le_u64(b, k);
+            let m = word_has_mask(w, b',') | word_has_mask(w, b'"');
+            if m != 0 {
+                k += (m.trailing_zeros() as usize) >> 3;
+                break;
+            }
+            k += 8;
+        }
+        while k < len && b[k] != b',' && b[k] != b'"' {
+            k += 1;
+        }
+        j = k;
+        if j >= len || b[j] == b',' {
+            break;
+        }
+        j = scan_quoted_end(b, j + 1)? + 1;
+    }
+    Some((LinkValue { target, params: &b[ps..j] }, j))
 }
 #[inline(always)]
 fn scan_link_param(b: &[u8], start: usize) -> Result<(LinkParam<'_>, usize), LinkError> {
@@ -167,6 +220,14 @@ fn scan_link_value(b: &[u8], mut i: usize) -> Result<(LinkValue<'_>, usize), Lin
     ensure!(i < len && b[i] == b'<', LinkError::MissingOpenAngle);
     i += 1;
     let ts = i;
+    while i + 8 <= len {
+        let m = target_stop_mask(read_le_u64(b, i));
+        if m != 0 {
+            i += (m.trailing_zeros() as usize) >> 3;
+            break;
+        }
+        i += 8;
+    }
     while i < len && b[i] != b'>' {
         ensure!(is_valid_target_byte(b[i]), LinkError::InvalidTarget);
         i += 1;
@@ -188,6 +249,29 @@ fn scan_link_value(b: &[u8], mut i: usize) -> Result<(LinkValue<'_>, usize), Lin
     Ok((LinkValue { target, params: &b[ps..i] }, i))
 }
 #[inline(always)]
+fn is_valid_raw_quoted_inner(value: &[u8]) -> bool {
+    let (len, mut i) = (value.len(), 0usize);
+    while i < len {
+        let b = value[i];
+        if b == b'\\' {
+            i += 1;
+            if i >= len {
+                return false;
+            }
+            let c = value[i];
+            if (c < 0x20 && c != b'\t') || c == 0x7f {
+                return false;
+            }
+            i += 1;
+        } else if b == b'"' || (b < 0x20 && b != b'\t') || b == 0x7f {
+            return false;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+#[inline(always)]
 fn write_param<S: ByteSink + ?Sized>(name: &[u8], value: &[u8], out: &mut S) -> Result<(), LinkError> {
     ensure!(is_tchar(name), LinkError::InvalidParameter);
     out.try_extend_from_slice(b"; ")?;
@@ -196,14 +280,44 @@ fn write_param<S: ByteSink + ?Sized>(name: &[u8], value: &[u8], out: &mut S) -> 
     if !value.is_empty() && is_tchar(value) {
         out.try_extend_from_slice(value)?;
     } else {
-        ensure!(value.iter().all(|&b| (b >= 0x20 || b == b'\t') && b != 0x7f), LinkError::InvalidParameter);
         out.try_push(b'"')?;
-        for &ch in value {
-            if matches!(ch, b'"' | b'\\') {
-                out.try_push(b'\\')?;
+        let (len, mut start, mut i) = (value.len(), 0usize, 0usize);
+        while i < len {
+            let ch = value[i];
+            if (ch < 0x20 && ch != b'\t') || ch == 0x7f {
+                return Err(LinkError::InvalidParameter);
             }
-            out.try_push(ch)?;
+            if matches!(ch, b'"' | b'\\') {
+                if i > start {
+                    out.try_extend_from_slice(&value[start..i])?;
+                }
+                out.try_push(b'\\')?;
+                out.try_push(ch)?;
+                start = i + 1;
+            }
+            i += 1;
         }
+        if start < len {
+            out.try_extend_from_slice(&value[start..len])?;
+        }
+        out.try_push(b'"')?;
+    }
+    Ok(())
+}
+#[inline(always)]
+fn write_raw_quoted_param<S: ByteSink + ?Sized>(name: &[u8], raw_inner: &[u8], out: &mut S) -> Result<(), LinkError> {
+    ensure!(is_tchar(name), LinkError::InvalidParameter);
+    if !raw_inner.is_empty() && is_tchar(raw_inner) {
+        out.try_extend_from_slice(b"; ")?;
+        out.try_extend_from_slice(name)?;
+        out.try_push(b'=')?;
+        out.try_extend_from_slice(raw_inner)?;
+    } else {
+        ensure!(is_valid_raw_quoted_inner(raw_inner), LinkError::InvalidParameter);
+        out.try_extend_from_slice(b"; ")?;
+        out.try_extend_from_slice(name)?;
+        out.try_extend_from_slice(b"=\"")?;
+        out.try_extend_from_slice(raw_inner)?;
         out.try_push(b'"')?;
     }
     Ok(())
@@ -266,6 +380,9 @@ impl<'a> LinkValue<'a> {
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
         ensure!(is_valid_target(self.target), LinkError::InvalidTarget);
+        if out.is_unbounded() {
+            out.reserve(self.target.len() + self.params.len() + 2);
+        }
         write_atomic(out, |s| {
             s.try_push(b'<')?;
             s.try_extend_from_slice(self.target)?;
@@ -275,6 +392,8 @@ impl<'a> LinkValue<'a> {
                     ensure!(is_tchar(p.name), LinkError::InvalidParameter);
                     s.try_extend_from_slice(b"; ")?;
                     s.try_extend_from_slice(p.name)?;
+                } else if p.quoted {
+                    write_raw_quoted_param(p.name, p.value, s)?;
                 } else {
                     write_param(p.name, p.value, s)?;
                 }
@@ -355,6 +474,10 @@ pub fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> {
 #[inline]
 pub fn encode_link_value<S: ByteSink + ?Sized>(target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> {
     ensure!(is_valid_target(target), LinkError::InvalidTarget);
+    if out.is_unbounded() {
+        let cap = target.len() + 2 + params.iter().map(|(k, v)| k.len() + v.len() + 5).sum::<usize>();
+        out.reserve(cap);
+    }
     write_atomic(out, |s| {
         s.try_push(b'<')?;
         s.try_extend_from_slice(target)?;

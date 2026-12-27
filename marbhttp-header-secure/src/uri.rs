@@ -2079,7 +2079,7 @@ fn path_no_query_valid(path: &[u8]) -> bool {
 #[inline]
 fn write_host_validated<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -> Result<(), UriBuildError> {
     bail_if!(host.is_empty(), UriBuildError::InvalidHost);
-    if is_bare_ipv6(host) {
+    if host[0] != b'[' && crate::_swar::find_byte_swar(host, b':').is_some() && is_bare_ipv6(host) {
         out.try_push(b'[')?;
         out.try_extend_from_slice(host)?;
         out.try_push(b']')?;
@@ -2222,8 +2222,36 @@ impl<'a> UriBuilder<'a> {
         write_opt_port(port, out)?;
         Ok(())
     }
+    #[inline(always)]
+    fn estimated_len(&self) -> usize {
+        if self.asterisk {
+            return 1;
+        }
+        let mut n = 0usize;
+        if let Some(s) = self.scheme {
+            n += s.len() + 3;
+        }
+        if let Some(a) = self.authority_raw {
+            n += a.len();
+        } else if let Some(h) = self.host {
+            n += h.len() + 2;
+        }
+        if self.port.is_some() {
+            n += 6;
+        }
+        if let Some(p) = self.path {
+            n += p.len();
+        }
+        if let Some(q) = self.query {
+            n += q.len() + 1;
+        }
+        n
+    }
     #[doc = "Validates all components and transactionally writes the formatted URI into `out`."]
     pub fn write_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, UriBuildError> {
+        if out.is_unbounded() {
+            out.reserve(self.estimated_len());
+        }
         write_atomic(out, |s| {
             let no_other = self.scheme.is_none() && self.host.is_none() && self.authority_raw.is_none() && self.port.is_none() && self.query.is_none();
             if self.asterisk || (self.path == Some(b"*") && no_other) {
@@ -2270,13 +2298,16 @@ impl<'a> UriBuilder<'a> {
     #[cfg(feature = "alloc")]
     #[inline]
     pub fn build_vec(&self) -> Result<Vec<u8>, UriBuildError> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.estimated_len());
         self.write_into(&mut out)?;
         Ok(out)
     }
 }
 #[inline(always)]
 fn check_ref_bytes(s: &[u8]) -> Result<(), UriResolveError> {
+    if crate::is_all_vchar_sp(s) {
+        return Ok(());
+    }
     for &b in s {
         bail_if!(b == 0, UriResolveError::EmbeddedNul);
         bail_if!(b < 0x20 || b == 0x7F, UriResolveError::InvalidReference);
@@ -2317,9 +2348,27 @@ fn write_pair_range<S: ByteSink + ?Sized>(a: &[u8], b: &[u8], start: usize, end:
         out.try_extend_from_slice(&b[..end - a.len()])
     }
 }
+#[inline(always)]
+fn has_dot_segment(a: &[u8], b: &[u8]) -> bool {
+    let total = a.len().saturating_add(b.len());
+    let mut i = 0usize;
+    while i < total {
+        let ch = pair_byte(a, b, i);
+        if ch == b'.' && (i == 0 || pair_byte(a, b, i - 1) == b'/') {
+            if i + 1 == total || pair_byte(a, b, i + 1) == b'/' {
+                return true;
+            }
+            if pair_byte(a, b, i + 1) == b'.' && (i + 2 == total || pair_byte(a, b, i + 2) == b'/') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
 #[cold]
 #[inline(never)]
-fn remove_dot_segments_pair_slow(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+fn remove_dot_segments_pair_deep(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     let total = a.len().saturating_add(b.len());
     let mut seg_starts = [0usize; MAX_NORMALIZE_DEPTH];
     let mut depth = 0usize;
@@ -2368,30 +2417,88 @@ fn remove_dot_segments_pair_slow(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> 
     }
     Ok(())
 }
+#[cold]
+#[inline(never)]
+fn remove_dot_segments_pair_slow(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+    let total = a.len().saturating_add(b.len());
+    let base_out = out.len();
+    let mut seg_starts = [0usize; 32];
+    let mut depth = 0usize;
+    let has_leading = pair_byte(a, b, 0) == b'/';
+    let mut i = usize::from(has_leading);
+    let mut trailing_slash = has_leading && total == 1;
+    while i < total {
+        let start = i;
+        while i < total && pair_byte(a, b, i) != b'/' {
+            i += 1;
+        }
+        let seg_len = i - start;
+        let had_slash = i < total;
+        if had_slash {
+            i += 1;
+        }
+        if seg_len == 1 && pair_byte(a, b, start) == b'.' {
+            trailing_slash = true;
+            continue;
+        }
+        if seg_len == 2 && pair_byte(a, b, start) == b'.' && pair_byte(a, b, start + 1) == b'.' {
+            if depth > 0 {
+                depth -= 1;
+                out.truncate(seg_starts[depth]);
+            }
+            trailing_slash = true;
+            continue;
+        }
+        if seg_len == 0 && !had_slash {
+            trailing_slash = true;
+            break;
+        }
+        if depth >= 32 {
+            out.truncate(base_out);
+            return remove_dot_segments_pair_deep(a, b, out);
+        }
+        seg_starts[depth] = out.len();
+        if has_leading || depth > 0 {
+            out.try_push(b'/')?;
+        }
+        if seg_len > 0 {
+            write_pair_range(a, b, start, start + seg_len, out)?;
+        }
+        depth += 1;
+        trailing_slash = had_slash;
+    }
+    if trailing_slash && (depth > 0 || has_leading) {
+        out.try_push(b'/')?;
+    }
+    Ok(())
+}
 #[inline]
 fn remove_dot_segments_pair(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     let total = a.len().saturating_add(b.len());
     if total == 0 {
         return Ok(());
     }
-    if !a.contains(&b'.') && !b.contains(&b'.') {
-        let mut depth = 0usize;
-        let mut i = usize::from(pair_byte(a, b, 0) == b'/');
-        while i < total {
-            let start = i;
-            while i < total && pair_byte(a, b, i) != b'/' {
-                i += 1;
+    let has_dot = crate::_swar::find_byte_swar(a, b'.').is_some() || crate::_swar::find_byte_swar(b, b'.').is_some();
+    if !has_dot || !has_dot_segment(a, b) {
+        if total >= MAX_NORMALIZE_DEPTH {
+            let mut depth = 0usize;
+            let mut i = usize::from(pair_byte(a, b, 0) == b'/');
+            while i < total {
+                let start = i;
+                while i < total && pair_byte(a, b, i) != b'/' {
+                    i += 1;
+                }
+                let seg_len = i - start;
+                let had_slash = i < total;
+                if had_slash {
+                    i += 1;
+                }
+                if seg_len == 0 && !had_slash {
+                    break;
+                }
+                bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriResolveError::PathTooDeep);
+                depth += 1;
             }
-            let seg_len = i - start;
-            let had_slash = i < total;
-            if had_slash {
-                i += 1;
-            }
-            if seg_len == 0 && !had_slash {
-                break;
-            }
-            bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriResolveError::PathTooDeep);
-            depth += 1;
         }
         out.try_extend_from_slice(a)?;
         out.try_extend_from_slice(b)?;
@@ -2524,8 +2631,11 @@ pub fn resolve_parsed_reference<S: ByteSink + ?Sized>(base: ParsedTarget, base_b
 #[doc = "Resolves an RFC 3986 §5.2 URI `reference` against an absolute `base` URI into `out` in a single pass."]
 #[inline]
 pub fn resolve_reference<S: ByteSink + ?Sized>(base: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> {
-    bail_if!(base.contains(&0), UriResolveError::EmbeddedNul);
-    resolve_parsed_reference(parse_target_bytes(base).map_err(|_| UriResolveError::InvalidBaseUri)?, base, reference, out)
+    let parsed = match parse_target_bytes(base) {
+        Ok(p) => p,
+        Err(_) => return Err(if base.contains(&0) { UriResolveError::EmbeddedNul } else { UriResolveError::InvalidBaseUri }),
+    };
+    resolve_parsed_reference(parsed, base, reference, out)
 }
 #[doc = "Alias for [`resolve_reference`] writing the resolved URI into `out`."]
 #[inline]

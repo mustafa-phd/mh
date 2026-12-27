@@ -278,7 +278,7 @@ fn simd_tier_parity_fused_limits_and_lazy_get_all() {
         eval_extra()
     };
     assert!(matches!(base.0, Ok(SecureStatus::Complete(_))));
-    assert!(base.1.is_err());
+    assert_eq!(base.1, Err(span::SecureError::TooLarge));
     assert_eq!(base.2, vec![b"a".to_vec(), b"b".to_vec()]);
     assert_eq!(base.3, Ok(Some(b"42".to_vec())));
     assert!(!base.4);
@@ -288,5 +288,105 @@ fn simd_tier_parity_fused_limits_and_lazy_get_all() {
     for cap in [1u8, 3u8, 7u8] {
         let _g = TierGuard::set(cap);
         assert_eq!(eval_extra(), base, "extra parity mismatch at cap={cap}");
+    }
+}
+
+#[test]
+fn simd_tier_parity_avx2_headers_ranges_percent_uri_and_lazy() {
+    let long_req = b"GET /api/v2/items/%20encoded%2Fpath/0123456789abcdef?q=hello%20world&tag=a%2Bb HTTP/1.1\r\n\
+Host: api.example.com:8443\r\n\
+User-Agent: marbhttp-simd-parity-agent/1.0 (x86_64; AVX2-check)\r\n\
+Accept: application/json, text/plain;q=0.8, */*;q=0.1\r\n\
+Accept-Encoding: br, gzip, zstd\r\n\
+X-Trace-Id: 0123456789abcdef0123456789abcdef\r\n\
+X-Multi: first-value-0123456789abcdef\r\n\
+X-Multi: second-value-fedcba9876543210\r\n\
+Content-Length: 1024\r\n\
+Connection: keep-alive\r\n\r\n";
+
+    let percent_uris: &[&[u8]] =
+        &[b"/a%20b?x=1", b"/hello?q=a%20b", b"/0123456789abcdef/path%2Fseg?k=v", b"/0123456789abcdef?k=val%20encoded&y=2", b"/0123456789abcdef0123456789abcdef%20tail?z=1", b"/bad%ZZescape", b"/bad%2"];
+
+    let range_inputs: &[&[u8]] = &[
+        b"bytes=0-499",
+        b"bytes=0-0, 1-1, 2-2, 3-3, 4-4, 5-5",
+        b"bytes=0-99, 200-299, 400-499, 600-699, 800-899",
+        b"bytes=100000000000000000-200000000000000000, -512, 999-",
+        b"bytes=500-100",
+        b"bytes=0-1, bad",
+        b"items=0-10",
+    ];
+
+    let eval_suite = || {
+        // 1. Standalone header-block parsing + full request parsing (exercises AVX2/SSE/Scalar header scanners)
+        let hdr_block = &long_req[long_req.iter().position(|&b| b == b'\n').unwrap() + 1..];
+        let mut h_spans = [span::Header::default(); 32];
+        let parsed_hdrs = span::parse_headers(hdr_block, &mut h_spans).map(|(n, c)| (n, h_spans[..c].to_vec()));
+        let mut req_n = RequestN::<32>::default();
+        let parsed_req = span::parse_request(long_req, &mut req_n).map(|n| (n, req_n.method, req_n.path, req_n.headers[..req_n.count].to_vec()));
+
+        // 2. Byte-range parsing via both parse_byte_ranges_into (x86 AVX2/SSE2 fast path) and iterator
+        let range_into: Vec<_> = range_inputs
+            .iter()
+            .map(|r| {
+                let mut out = [range::ByteRangeSpec::From(0); 8];
+                range::parse_byte_ranges_into(r, &mut out).map(|n| out[..n].to_vec())
+            })
+            .collect();
+
+        // 3. Percent-encoded origin URIs across request parsing and URI parser
+        let pct_results: Vec<_> = percent_uris
+            .iter()
+            .map(|u| {
+                let mut raw = Vec::with_capacity(u.len() + 40);
+                raw.extend_from_slice(b"GET ");
+                raw.extend_from_slice(u);
+                raw.extend_from_slice(b" HTTP/1.1\r\nHost: ex.com\r\n\r\n");
+                let mut r = RequestN::<8>::default();
+                let sp = span::parse_request(&raw, &mut r).map(|n| (n, r.path.as_slice(&raw).to_vec()));
+                let up = uri::parse_target_bytes(u);
+                (sp, up)
+            })
+            .collect();
+
+        // 4. Lazy header indexing across all known and custom headers
+        let (head, consumed) = lazy::parse_head(long_req).unwrap();
+        let mut idx_hdrs = [span::Header::default(); 32];
+        let (idx, hdrs_slice) = lazy::index_headers(long_req, &head, &mut idx_hdrs).unwrap();
+        let lazy_vals = (
+            consumed,
+            hdrs_slice.len(),
+            idx.get(KnownHeader::Host, long_req, hdrs_slice).map(|s| s.to_vec()),
+            idx.get(KnownHeader::UserAgent, long_req, hdrs_slice).map(|s| s.to_vec()),
+            idx.get(KnownHeader::AcceptEncoding, long_req, hdrs_slice).map(|s| s.to_vec()),
+            idx.get(KnownHeader::ContentLength, long_req, hdrs_slice).map(|s| s.to_vec()),
+            lazy::get_all(long_req, &head, b"x-multi").map(|sp| sp.as_slice(long_req).to_vec()).collect::<Vec<_>>(),
+            lazy::get_header_checked(long_req, &head, b"x-trace-id").map(|o| o.map(|sp| sp.as_slice(long_req).to_vec())),
+            lazy::has_folded_line(long_req, &head),
+        );
+
+        (parsed_hdrs, parsed_req, range_into, pct_results, lazy_vals)
+    };
+
+    let base = {
+        let _g = TierGuard::set(0);
+        eval_suite()
+    };
+    assert!(base.0.is_ok());
+    assert!(base.1.is_ok());
+    assert_eq!(base.2[0], Ok(vec![range::ByteRangeSpec::FromTo(0, 499)]));
+    assert_eq!(base.2[4], Err(range::RangeError::InvalidBounds));
+    assert_eq!(base.2[6], Err(range::RangeError::InvalidUnit));
+    assert!(base.3[0].1.is_ok());
+    assert_eq!(base.3[5].1, Err(span::SecureError::MalformedRequestTarget));
+    assert_eq!(base.4 .1, 9);
+    assert_eq!(base.4 .2, Some(b"api.example.com:8443".to_vec()));
+    assert_eq!(base.4 .5, Some(b"1024".to_vec()));
+    assert_eq!(base.4 .6.len(), 2);
+    assert!(!base.4 .8);
+
+    for cap in [1u8, 3u8, 7u8] {
+        let _g = TierGuard::set(cap);
+        assert_eq!(eval_suite(), base, "avx2/range/percent/lazy parity mismatch at cap={cap}");
     }
 }

@@ -1404,8 +1404,25 @@ mod wave_46a_header_tests {
         let sentinel = marbhttp_header::Header { name: "SENTINEL", value: b"KEEP" };
         let mut ch = [sentinel; 8];
         let bad = b"Host: example.com\r\nX-Good: ok\r\nBad Name: oops\r\n\r\n";
-        assert!(parse_headers(bad, &mut ch).is_err());
+        assert_eq!(parse_headers(bad, &mut ch), Err(marbhttp_header::Error::HeaderName));
         assert_eq!((ch[7].name, ch[7].value), ("SENTINEL", b"KEEP".as_slice()));
+
+        // IfRange::encode rejects CWE-113 CRLF/CTL injection and empty values
+        let mut ir_buf = [0u8; 64];
+        for bad_ir in [
+            marbhttp_header::range::IfRange::EntityTag(b"\"abc\"\r\nX-Evil: 1"),
+            marbhttp_header::range::IfRange::HttpDate(b"Wed, 21 Oct 2015 07:28:00 GMT\nSet-Cookie: a=1"),
+            marbhttp_header::range::IfRange::EntityTag(b"\"a\0b\""),
+            marbhttp_header::range::IfRange::EntityTag(b"\"a\x7fb\""),
+            marbhttp_header::range::IfRange::EntityTag(b""),
+        ] {
+            let mut sink = marbhttp_header::SliceSink::new(&mut ir_buf);
+            assert_eq!(bad_ir.encode(&mut sink), Err(marbhttp_header::SinkOverflow));
+            assert!(sink.as_slice().is_empty());
+        }
+        let mut ok_sink = marbhttp_header::SliceSink::new(&mut ir_buf);
+        assert_eq!(marbhttp_header::range::IfRange::EntityTag(b"\"v1\"").encode(&mut ok_sink), Ok(4));
+        assert_eq!(ok_sink.as_slice(), b"\"v1\"");
 
         // Percent-encoded origin URIs across 8..=64B (both with '?' before and after '%20')
         for raw in [

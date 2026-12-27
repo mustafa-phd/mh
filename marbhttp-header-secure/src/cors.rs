@@ -755,18 +755,107 @@ pub struct CorsDecision<'a> {
     #[doc = "Whether `Vary` must include `Access-Control-Request-Headers` (populated for preflight decisions)."]
     pub vary_request_headers: bool,
 }
+const AUTH_HEADER_SLICE: &[&[u8]] = &[b"Authorization"];
+#[cfg(feature = "alloc")]
+const VARY_LUT: [&[u8]; 8] = [
+    b"",
+    b"Origin",
+    b"Access-Control-Request-Method",
+    b"Origin, Access-Control-Request-Method",
+    b"Access-Control-Request-Headers",
+    b"Origin, Access-Control-Request-Headers",
+    b"Access-Control-Request-Method, Access-Control-Request-Headers",
+    b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+];
+#[cfg(feature = "alloc")]
+#[inline]
+fn validate_header_list(names: &[&[u8]], allow_wildcard_prefix: bool) -> Result<(), crate::SecureError> {
+    for &name in names {
+        if !is_tchar(name) || (name == b"*" && (allow_wildcard_prefix || names.len() > 1)) {
+            return Err(crate::SecureError::MalformedHeaderValue);
+        }
+    }
+    Ok(())
+}
+#[cfg(feature = "alloc")]
+#[inline]
+fn insert_formatted_list(headers: &mut crate::HeaderMap, key: KnownHeader, prefix: Option<&[u8]>, names: &[&[u8]]) -> Result<(), crate::SecureError> {
+    let mut stack = [0u8; 128];
+    let mut sink = crate::SliceSink::new(&mut stack);
+    let mut fit = true;
+    let mut first = true;
+    if let Some(p) = prefix {
+        if sink.try_extend_from_slice(p).is_err() {
+            fit = false;
+        }
+        first = false;
+    }
+    if fit {
+        for &name in names {
+            if !first && sink.try_extend_from_slice(b", ").is_err() {
+                fit = false;
+                break;
+            }
+            first = false;
+            if sink.try_extend_from_slice(name).is_err() {
+                fit = false;
+                break;
+            }
+        }
+    }
+    if fit {
+        headers.insert(key, sink.as_slice())?;
+        return Ok(());
+    }
+    let cap = prefix.map_or(0, |p| p.len() + 2) + names.iter().map(|n| n.len() + 2).sum::<usize>();
+    let mut buf = alloc::vec::Vec::with_capacity(cap);
+    let mut first = true;
+    if let Some(p) = prefix {
+        buf.extend_from_slice(p);
+        first = false;
+    }
+    for &name in names {
+        if !first {
+            buf.extend_from_slice(b", ");
+        }
+        first = false;
+        buf.extend_from_slice(name);
+    }
+    headers.insert(key, &buf)?;
+    Ok(())
+}
 impl CorsDecision<'_> {
     #[doc = "Writes all CORS response headers (`Access-Control-*` and `Vary`) represented by this decision into `headers`."]
     #[cfg(feature = "alloc")]
     pub fn apply_to_headers(&self, headers: &mut crate::HeaderMap) -> Result<(), crate::SecureError> {
-        let mut buf = alloc::vec::Vec::new();
-        self.allow_origin.encode(&mut buf).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
-        headers.insert(KnownHeader::AccessControlAllowOrigin, &buf)?;
-        if self.allow_credentials {
-            headers.insert(KnownHeader::AccessControlAllowCredentials, b"true")?;
+        let mut origin_stack = [0u8; 128];
+        let origin_heap: alloc::vec::Vec<u8>;
+        let origin_slice: &[u8] = match self.allow_origin {
+            AccessControlAllowOrigin::Any => b"*",
+            AccessControlAllowOrigin::Null => b"null",
+            AccessControlAllowOrigin::Origin(_) => {
+                let mut sink = crate::SliceSink::new(&mut origin_stack);
+                match self.allow_origin.encode(&mut sink) {
+                    Ok(n) => &origin_stack[..n],
+                    Err(CorsError::Overflow) => {
+                        let mut v = alloc::vec::Vec::new();
+                        self.allow_origin.encode(&mut v).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
+                        origin_heap = v;
+                        &origin_heap
+                    }
+                    Err(_) => return Err(crate::SecureError::MalformedHeaderValue),
+                }
+            }
+        };
+        if !self.allow_headers.is_empty() {
+            validate_header_list(self.allow_headers, self.allow_any_header)?;
         }
-        if !self.allow_methods.is_empty() {
-            buf.clear();
+        if !self.expose_headers.is_empty() {
+            validate_header_list(self.expose_headers, false)?;
+        }
+        let mut methods_stack = [0u8; 64];
+        let methods_len = if !self.allow_methods.is_empty() {
+            let mut sink = crate::SliceSink::new(&mut methods_stack);
             let mut first = true;
             for (bit, name) in [
                 (CorsMethod::Get.bit(), b"GET".as_slice()),
@@ -781,44 +870,51 @@ impl CorsDecision<'_> {
             ] {
                 if (self.allow_methods.bits() & bit) != 0 {
                     if !first {
-                        buf.extend_from_slice(b", ");
+                        let _ = sink.try_extend_from_slice(b", ");
                     }
                     first = false;
-                    buf.extend_from_slice(name);
+                    let _ = sink.try_extend_from_slice(name);
                 }
             }
-            headers.insert(KnownHeader::AccessControlAllowMethods, &buf)?;
+            sink.len()
+        } else {
+            0
+        };
+        let mut age_stack = [0u8; 24];
+        let age_len = if let Some(age) = self.max_age {
+            let mut sink = crate::SliceSink::new(&mut age_stack);
+            encode_max_age(age, &mut sink).map_err(|_| crate::SecureError::MalformedHeaderValue)?
+        } else {
+            0
+        };
+        let vary_idx = (self.vary_origin as usize) | ((self.vary_request_method as usize) << 1) | ((self.vary_request_headers as usize) << 2);
+        let vary_slice = VARY_LUT[vary_idx];
+        headers.insert(KnownHeader::AccessControlAllowOrigin, origin_slice)?;
+        if self.allow_credentials {
+            headers.insert(KnownHeader::AccessControlAllowCredentials, b"true")?;
+        }
+        if methods_len != 0 {
+            headers.insert(KnownHeader::AccessControlAllowMethods, &methods_stack[..methods_len])?;
         }
         if self.allow_any_header {
-            headers.insert(KnownHeader::AccessControlAllowHeaders, b"*")?;
+            if self.allow_headers.is_empty() {
+                headers.insert(KnownHeader::AccessControlAllowHeaders, b"*")?;
+            } else if self.allow_headers == AUTH_HEADER_SLICE {
+                headers.insert(KnownHeader::AccessControlAllowHeaders, b"*, Authorization")?;
+            } else {
+                insert_formatted_list(headers, KnownHeader::AccessControlAllowHeaders, Some(b"*"), self.allow_headers)?;
+            }
         } else if !self.allow_headers.is_empty() {
-            buf.clear();
-            encode_header_names(self.allow_headers, &mut buf).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
-            headers.insert(KnownHeader::AccessControlAllowHeaders, &buf)?;
+            insert_formatted_list(headers, KnownHeader::AccessControlAllowHeaders, None, self.allow_headers)?;
         }
         if !self.expose_headers.is_empty() {
-            buf.clear();
-            encode_header_names(self.expose_headers, &mut buf).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
-            headers.insert(KnownHeader::AccessControlExposeHeaders, &buf)?;
+            insert_formatted_list(headers, KnownHeader::AccessControlExposeHeaders, None, self.expose_headers)?;
         }
-        if let Some(age) = self.max_age {
-            buf.clear();
-            encode_max_age(age, &mut buf).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
-            headers.insert(KnownHeader::AccessControlMaxAge, &buf)?;
+        if age_len != 0 {
+            headers.insert(KnownHeader::AccessControlMaxAge, &age_stack[..age_len])?;
         }
-        if self.vary_origin || self.vary_request_method || self.vary_request_headers {
-            buf.clear();
-            let mut first = true;
-            for (flag, name) in [(self.vary_origin, b"Origin".as_slice()), (self.vary_request_method, b"Access-Control-Request-Method"), (self.vary_request_headers, b"Access-Control-Request-Headers")] {
-                if flag {
-                    if !first {
-                        buf.extend_from_slice(b", ");
-                    }
-                    first = false;
-                    buf.extend_from_slice(name);
-                }
-            }
-            headers.append(KnownHeader::Vary, &buf)?;
+        if !vary_slice.is_empty() {
+            headers.append(KnownHeader::Vary, vary_slice)?;
         }
         Ok(())
     }
@@ -986,7 +1082,15 @@ impl<'a> CorsPolicy<'a> {
             vary_origin,
             allow_methods: self.allowed_methods,
             max_age: self.max_age,
-            allow_headers: if emit_any_header { &[] } else { self.allowed_headers },
+            allow_headers: if emit_any_header {
+                if self.allowed_known.contains(KnownHeader::Authorization) {
+                    AUTH_HEADER_SLICE
+                } else {
+                    &[]
+                }
+            } else {
+                self.allowed_headers
+            },
             allow_any_header: emit_any_header,
             expose_headers: &[],
             vary_request_method: true,

@@ -617,8 +617,14 @@ fn websocket_rfc6455_codecs_and_typed_headers() {
     assert!(Upgrade::websocket().contains_websocket());
     assert!(!Upgrade::parse(b"h2c").unwrap().contains_websocket());
     assert_eq!(Upgrade::parse(b"   "), Err(WebSocketError::Empty));
-    for bad in [b"HTTP/".as_slice(), b"/2.0", b"HTTP/2/3", b"ws\r\n", b","] {
-        assert!(Upgrade::parse(bad).is_err(), "bad upgrade {bad:?}");
+    for (bad, expected) in [
+        (b"HTTP/".as_slice(), WebSocketError::InvalidProtocol),
+        (b"/2.0", WebSocketError::InvalidProtocol),
+        (b"HTTP/2/3", WebSocketError::InvalidProtocol),
+        (b"ws\r\n", WebSocketError::InvalidControlByte),
+        (b",", WebSocketError::Empty),
+    ] {
+        assert_eq!(Upgrade::parse(bad), Err(expected), "bad upgrade {bad:?}");
     }
 
     // Sec-WebSocket-Version.

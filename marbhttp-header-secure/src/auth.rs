@@ -206,11 +206,8 @@ fn scan_token(s: &[u8], mut i: usize) -> usize {
     i
 }
 #[inline(always)]
-fn skip_ows_comma(s: &[u8], mut i: usize) -> usize {
-    while i < s.len() && (CHAR_FLAGS[s[i] as usize] & CF_AUTH_OWS_COMMA) != 0 {
-        i += 1;
-    }
-    i
+fn skip_ows_comma(s: &[u8], i: usize) -> usize {
+    crate::skip_ows_sep(s, i, b',')
 }
 #[inline(always)]
 fn skip_ows_opt(s: &[u8], i: usize) -> usize {
@@ -700,7 +697,29 @@ impl<'a> ChallengeIter<'a> {
             let vs = skip_ows_opt(s, eq + 1);
             matches!(s.get(vs), Some(&b) if b == b'"' || (CHAR_FLAGS[b as usize] & CF_AUTH_TCHAR) != 0).then_some((ne, vs))
         };
-        if let Some((mut ne, mut vs)) = probe_param(sp) {
+        let mut i = sp;
+        let (mut tchar_ok, mut t68_ok) = (true, true);
+        while i < len {
+            let f = CHAR_FLAGS[s[i] as usize];
+            if (f & (CF_AUTH_TCHAR | CF_AUTH_T68)) == 0 {
+                break;
+            }
+            tchar_ok &= (f & CF_AUTH_TCHAR) != 0;
+            t68_ok &= (f & CF_AUTH_T68) != 0;
+            i += 1;
+        }
+        let first_param = if i > sp && tchar_ok {
+            let eq = skip_ows_opt(s, i);
+            if s.get(eq) == Some(&b'=') {
+                let vs = skip_ows_opt(s, eq + 1);
+                matches!(s.get(vs), Some(&b) if b == b'"' || (CHAR_FLAGS[b as usize] & CF_AUTH_TCHAR) != 0).then_some((i, vs))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((mut ne, mut vs)) = first_param {
             let (mut ns, mut cache) = (sp, ParamCache::new(0));
             loop {
                 let (v_start, v_end, quoted, nx) = parse_param_val_span(s, vs)?;
@@ -724,14 +743,17 @@ impl<'a> ChallengeIter<'a> {
                 return Ok(Some(Challenge { scheme, payload: AuthPayload::Params(cache.into_iter(&s[sp..after_p])) }));
             }
         }
-        let mut te = sp;
-        while te < len && (CHAR_FLAGS[s[te] as usize] & CF_AUTH_OWS_COMMA) == 0 {
+        let mut te = i;
+        while te < len && s[te] == b'=' {
             te += 1;
         }
-        let tok = &s[sp..te];
-        if !is_valid_token68(tok) {
-            return Err(ctl_or(tok, AuthError::InvalidToken68));
+        if i == sp || !t68_ok || (te < len && (CHAR_FLAGS[s[te] as usize] & CF_AUTH_OWS_COMMA) == 0) {
+            while te < len && (CHAR_FLAGS[s[te] as usize] & CF_AUTH_OWS_COMMA) == 0 {
+                te += 1;
+            }
+            return Err(ctl_or(&s[sp..te], AuthError::InvalidToken68));
         }
+        let tok = &s[sp..te];
         let after_t = skip_ows(s, te);
         if after_t == len {
             (self.rest, self.done) = (b"", true);
