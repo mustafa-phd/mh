@@ -803,15 +803,24 @@ mod inflate {
             n
         }
 
+        #[inline(always)]
+        fn refill_fast64(input: &[u8], ip: &mut usize, bits: &mut u64, nbits: &mut u8) -> bool {
+            let Some(ch) = input[*ip..].first_chunk::<8>() else {
+                return false;
+            };
+            let adv = ((63 - *nbits) >> 3) as usize;
+            let new_nbits = *nbits | 56;
+            *bits |= u64::from_le_bytes(*ch) << *nbits;
+            *bits &= (1u64 << new_nbits) - 1;
+            *nbits = new_nbits;
+            *ip += adv;
+            true
+        }
+
         #[inline(never)]
         fn inflate_huff_loop<const FIXED: bool>(&mut self, input: &[u8], in_pos: &mut usize, output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
-            let mut bits = self.bits;
-            let mut nbits = self.nbits;
-            let mut ip = *in_pos;
-            let mut op = *out_pos;
-            let in_len = input.len();
-            let out_len = output.len();
-            let win_filled = self.win_filled;
+            let (mut bits, mut nbits, mut ip, mut op) = (self.bits, self.nbits, *in_pos, *out_pos);
+            let (in_len, out_len, win_filled) = (input.len(), output.len(), self.win_filled);
 
             let fast_res: Result<bool, CE> = (|| {
                 if in_len.saturating_sub(ip) >= 8 && out_len.saturating_sub(op) >= 258 {
@@ -822,16 +831,8 @@ mod inflate {
                     let dist_fast = dt.map(|t| &t.dist.fast);
 
                     while ip <= in_fast_end && op <= out_fast_end {
-                        if nbits < 32 {
-                            let Some(ch) = input[ip..].first_chunk::<8>() else {
-                                break;
-                            };
-                            let adv = ((63 - nbits) >> 3) as usize;
-                            let new_nbits = nbits | 56;
-                            bits |= u64::from_le_bytes(*ch) << nbits;
-                            bits &= (1u64 << new_nbits) - 1;
-                            nbits = new_nbits;
-                            ip += adv;
+                        if nbits < 32 && !Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits) {
+                            break;
                         }
                         let entry = lit_fast[(bits & FAST_MASK) as usize];
                         let (sym, bu) = if entry != 0 {
@@ -863,16 +864,8 @@ mod inflate {
                             self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
                             return Ok(true);
                         } else if sym <= 285 {
-                            if nbits < 36
-                                && ip <= in_fast_end
-                                && let Some(ch) = input[ip..].first_chunk::<8>()
-                            {
-                                let adv = ((63 - nbits) >> 3) as usize;
-                                let new_nbits = nbits | 56;
-                                bits |= u64::from_le_bytes(*ch) << nbits;
-                                bits &= (1u64 << new_nbits) - 1;
-                                nbits = new_nbits;
-                                ip += adv;
+                            if nbits < 36 && ip <= in_fast_end {
+                                let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
                             }
                             let idx = (sym - 257) as usize;
                             let (mut mlen, le) = (usize::from(LEN_BASE[idx]), LEN_EXTRA[idx]);
@@ -2751,16 +2744,8 @@ mod deflate {
             } else if !self.tables.is_empty() {
                 self.tables[..HASH_SIZE].fill(0);
             }
-            self.pos = 0;
-            self.end = 0;
-            self.block_raw_start = 0;
-            self.tok_len = 0;
             self.out_buf.clear();
-            self.out_pos = 0;
-            self.bit_buf = 0;
-            self.bit_len = 0;
-            self.finished_encoding = false;
-            self.done = false;
+            (self.pos, self.end, self.block_raw_start, self.tok_len, self.out_pos, self.bit_buf, self.bit_len, self.finished_encoding, self.done) = (0, 0, 0, 0, 0, 0, 0, false, false);
         }
     }
 
@@ -2987,6 +2972,11 @@ mod std_io {
 
     const MAX_STALLED_INPUT_BYTES: usize = 64 * 1024;
 
+    #[inline(always)]
+    fn invalid_data(e: CodecError) -> io::Error {
+        io::Error::new(ErrorKind::InvalidData, e)
+    }
+
     /// Streaming [`std::io::Write`] adapter applying any [`StreamCodec`] (such as [`crate::codec::GzipEncoder`]) to an underlying writer.
     #[derive(Debug)]
     pub struct CodecWriter<W, C, const BUF: usize = 8192> {
@@ -3034,7 +3024,7 @@ mod std_io {
         pub fn finish(mut self) -> io::Result<W> {
             self.ensure_out();
             loop {
-                let p = self.codec.process(&[], &mut self.out, true).map_err(|e: CodecError| io::Error::new(ErrorKind::InvalidData, e))?;
+                let p = self.codec.process(&[], &mut self.out, true).map_err(invalid_data)?;
                 if p.produced > 0 {
                     self.writer.write_all(&self.out[..p.produced])?;
                 }
@@ -3056,7 +3046,7 @@ mod std_io {
             }
             self.ensure_out();
             loop {
-                let p = self.codec.process(buf, &mut self.out, false).map_err(|e: CodecError| io::Error::new(ErrorKind::InvalidData, e))?;
+                let p = self.codec.process(buf, &mut self.out, false).map_err(invalid_data)?;
                 if p.produced > 0 {
                     self.writer.write_all(&self.out[..p.produced])?;
                 }
@@ -3115,7 +3105,7 @@ mod std_io {
         #[inline]
         fn refill(&mut self) -> io::Result<bool> {
             let cap = BUF.max(64).max(MAX_STALLED_INPUT_BYTES);
-            self.buf.refill_state(&mut self.reader, &mut self.eof, cap, |e| e, || io::Error::new(ErrorKind::InvalidData, CodecError::InvalidData))
+            self.buf.refill_state(&mut self.reader, &mut self.eof, cap, |e| e, || invalid_data(CodecError::InvalidData))
         }
 
         fn check_trailing_eof(&mut self) -> io::Result<()> {
@@ -3124,12 +3114,12 @@ mod std_io {
             }
             self.trailing_checked = true;
             if !self.buf.is_empty() {
-                return Err(io::Error::new(ErrorKind::InvalidData, CodecError::InvalidData));
+                return Err(invalid_data(CodecError::InvalidData));
             }
             if !self.eof {
                 let mut probe = [0u8; 1];
                 if crate::io::read_no_intr(&mut self.reader, &mut probe)? > 0 {
-                    return Err(io::Error::new(ErrorKind::InvalidData, CodecError::InvalidData));
+                    return Err(invalid_data(CodecError::InvalidData));
                 }
                 self.eof = true;
             }
@@ -3141,7 +3131,7 @@ mod std_io {
                 if self.buf.is_empty() && !self.eof {
                     let _ = self.refill()?;
                 }
-                let p = self.codec.process(self.buf.buffered(), out, self.eof).map_err(|e: CodecError| io::Error::new(ErrorKind::InvalidData, e))?;
+                let p = self.codec.process(self.buf.buffered(), out, self.eof).map_err(invalid_data)?;
                 self.buf.advance(p.consumed, true);
                 if p.produced > 0 || p.finished {
                     return Ok((p.produced, p.finished));
