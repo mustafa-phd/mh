@@ -359,13 +359,18 @@ impl<T: CacheSlot> SlotCache<T> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn alloc_extra() -> alloc::boxed::Box<[T; CACHE_SLOTS - 1]> {
+        alloc::boxed::Box::new([T::EMPTY; CACHE_SLOTS - 1])
+    }
+
     #[inline(always)]
     pub(super) fn slot_mut(&mut self, idx: usize) -> &mut T {
         if idx == 0 {
             &mut self.slot0
         } else {
-            let ex = self.extra.get_or_insert_with(|| alloc::boxed::Box::new([T::EMPTY; CACHE_SLOTS - 1]));
-            &mut ex[(idx - 1) & (CACHE_SLOTS - 1)]
+            &mut self.extra.get_or_insert_with(Self::alloc_extra)[(idx - 1) & (CACHE_SLOTS - 1)]
         }
     }
 

@@ -166,8 +166,7 @@ impl H2Connection {
     pub(crate) fn validate_recv_window_inc(&mut self, stream_id: u32, increment: u32) -> Result<(), H2Error> {
         ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow);
         let cur = if stream_id == 0 { self.conn_recv_window } else { self.active_stream_mut(stream_id)?.recv_window };
-        ensure!((cur as i64) + (increment as i64) <= MAX_WINDOW_SIZE as i64, H2Error::WindowOverflow);
-        Ok(())
+        crate::lifecycle::validate_window_inc(cur, increment)
     }
 
     /// Transactionally replenishes the connection or stream receive window and encodes `WINDOW_UPDATE` into `out`.

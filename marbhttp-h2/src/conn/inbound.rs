@@ -851,18 +851,18 @@ impl H2Connection {
     }
 
     #[inline(always)]
-    fn consume_rejected_data(&mut self, conn_win: i32, flow_len: i32) {
+    fn consume_conn_recv_window(&mut self, conn_win: i32, flow_len: i32, release_bytes: u32) {
         (self.conn_recv_window, self.last_data_flow_len) = (conn_win - flow_len, flow_len as u32);
-        if flow_len > 0 {
+        if release_bytes != 0 {
             let c = self.cold_mut();
-            c.pending_conn_release = c.pending_conn_release.saturating_add(flow_len as u32);
+            c.pending_conn_release = c.pending_conn_release.saturating_add(release_bytes);
         }
     }
 
     #[cold]
     #[inline(never)]
     fn reject_data_slot(&mut self, slot: u32, conn_win: i32, flow_len: i32, err: H2Error) -> H2Error {
-        self.consume_rejected_data(conn_win, flow_len);
+        self.consume_conn_recv_window(conn_win, flow_len, flow_len.max(0) as u32);
         self.remove_stream_slot(slot);
         err
     }
@@ -929,11 +929,7 @@ impl H2Connection {
             if end_stream && !close_both {
                 entry.state = StreamState::HalfClosedRemote;
             }
-            (self.conn_recv_window, self.last_data_flow_len) = (conn_win - flow_len, flow_len as u32);
-            if pad_bytes != 0 {
-                let c = self.cold_mut();
-                c.pending_conn_release = c.pending_conn_release.saturating_add(pad_bytes);
-            }
+            self.consume_conn_recv_window(conn_win, flow_len, pad_bytes);
             if close_both {
                 self.finish_data_remove(slot);
             }
@@ -956,7 +952,7 @@ impl H2Connection {
         let goaway_refused = self.is_goaway_refused(stream_id);
         ensure!(self.is_known_closed(stream_id) || goaway_refused, H2Error::ProtocolError);
         ensure!(flow_len == 0 || flow_len <= conn_win, H2Error::FlowControlError);
-        self.consume_rejected_data(conn_win, flow_len);
+        self.consume_conn_recv_window(conn_win, flow_len, flow_len.max(0) as u32);
         if !goaway_refused && let Some(err) = self.closed_stream_error(stream_id) {
             return Err(err);
         }
