@@ -12,11 +12,11 @@ use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, UrgencyBuckets};
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct DecoderOutBuf {
+pub(crate) struct CursorBuf {
     buf: Vec<u8>,
     head: usize,
 }
-impl DecoderOutBuf {
+impl CursorBuf {
     #[inline(always)]
     pub(crate) const fn new() -> Self {
         Self { buf: Vec::new(), head: 0 }
@@ -34,8 +34,13 @@ impl DecoderOutBuf {
         &self.buf[self.head..]
     }
     #[inline]
-    pub(crate) fn compact_for(&mut self, extra: usize, max_buf: usize) {
-        if self.head > 0 && self.buf.len().saturating_add(extra) > max_buf {
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+        self.head = 0;
+    }
+    #[inline]
+    pub(crate) fn compact(&mut self) {
+        if self.head > 0 {
             let rem = self.buf.len() - self.head;
             self.buf.copy_within(self.head.., 0);
             self.buf.truncate(rem);
@@ -43,8 +48,21 @@ impl DecoderOutBuf {
         }
     }
     #[inline]
+    pub(crate) fn compact_for(&mut self, extra: usize, max_buf: usize) {
+        if self.head > 0 && self.buf.len().saturating_add(extra) > max_buf {
+            self.compact();
+        }
+    }
+    #[inline]
     pub(crate) fn extend_from_slice(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
+    }
+    #[inline]
+    pub(crate) fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error> {
+        bail_if!(self.len().saturating_add(data.len()) > max_buf, H3Error::FrameTooLarge);
+        self.compact_for(data.len(), max_buf);
+        self.buf.extend_from_slice(data);
+        Ok(())
     }
     #[inline]
     pub(crate) fn vec_mut(&mut self) -> &mut Vec<u8> {
@@ -66,15 +84,11 @@ impl DecoderOutBuf {
     pub(crate) fn consume(&mut self, n: usize) {
         let rem = self.len();
         if n >= rem {
-            self.buf.clear();
-            self.head = 0;
+            self.clear();
         } else if n > 0 {
             self.head += n;
             if self.head >= 4096 && self.head.saturating_mul(2) >= self.buf.len() {
-                let left = self.buf.len() - self.head;
-                self.buf.copy_within(self.head.., 0);
-                self.buf.truncate(left);
-                self.head = 0;
+                self.compact();
             }
         }
     }
@@ -1148,7 +1162,7 @@ impl StreamRegistry {
         Ok(())
     }
     #[inline]
-    pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut DecoderOutBuf, max_decoder_buf: usize) -> bool {
+    pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut CursorBuf, max_decoder_buf: usize) -> bool {
         let cancelled = qpack.cancel_stream(id);
         self.remove(id, role, false);
         self.clear_request_method(id);
@@ -1243,25 +1257,30 @@ impl H3PriorityScheduler {
     fn unlink_node(&mut self, slot: u32, u: usize) {
         self.buckets.unlink(u, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
     }
+    #[inline(always)]
+    fn update_tracked(&mut self, slot: u32, priority: H3Priority) {
+        let u = priority.urgency.min(7);
+        let n = &mut self.nodes[slot as usize];
+        n.incremental = priority.incremental;
+        if n.blocked {
+            n.urgency = u;
+            return;
+        }
+        let old_u = n.urgency;
+        if old_u != u {
+            n.urgency = u;
+            self.unlink_node(slot, old_u as usize);
+            self.link_tail(slot, u as usize);
+        }
+    }
     #[doc = "Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries."]
     #[inline]
     pub fn push(&mut self, stream_id: u64, priority: H3Priority) {
-        let u = priority.urgency.min(7);
         if let Some(&slot) = self.index.get(stream_id) {
-            let n = &mut self.nodes[slot as usize];
-            n.incremental = priority.incremental;
-            if n.blocked {
-                n.urgency = u;
-                return;
-            }
-            let old_u = n.urgency;
-            if old_u != u {
-                n.urgency = u;
-                self.unlink_node(slot, old_u as usize);
-                self.link_tail(slot, u as usize);
-            }
+            self.update_tracked(slot, priority);
             return;
         }
+        let u = priority.urgency.min(7);
         let node = SchedNode { sid: stream_id, link: IntrusiveLink::EMPTY, urgency: u, incremental: priority.incremental, blocked: false };
         let slot = if self.free_head != SCHED_SLOT_NONE {
             let s = self.free_head;
@@ -1281,10 +1300,12 @@ impl H3PriorityScheduler {
     pub fn push_from_connection(&mut self, stream_id: u64, conn: &crate::conn::H3Connection) {
         self.push(stream_id, conn.stream_priority(stream_id));
     }
-    #[doc = "Updates `stream_id`'s bucket when its RFC 9218 [`H3Priority`] changes in O(1)."]
+    #[doc = "Updates an already-tracked `stream_id`'s bucket when its RFC 9218 [`H3Priority`] changes in O(1); untracked or removed streams are ignored."]
     #[inline]
     pub fn reprioritize(&mut self, stream_id: u64, priority: H3Priority) {
-        self.push(stream_id, priority);
+        if let Some(&slot) = self.index.get(stream_id) {
+            self.update_tracked(slot, priority);
+        }
     }
     #[doc = "Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse, returning `true` if present."]
     #[inline]

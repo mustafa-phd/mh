@@ -3607,4 +3607,108 @@ mod api_parity {
         assert_eq!(resp_hm.get(b"x-overflow-header-name-padding-00"), Some(b"v-00".as_slice()));
         assert_eq!(resp_hm.get(b"x-overflow-header-name-padding-39"), Some(b"v-39".as_slice()));
     }
+
+    #[test]
+    fn p1_a4290b52_extension_frame_0x41_rejected_and_priority_scheduler_correctness() {
+        use marbhttp_header_secure::ExtensiblePriority;
+        // 1. Frame type 0x41 collides with WebTransport bidi stream header and must be rejected.
+        let mut conn = H3Connection::new_established(H3Config::new());
+        assert_eq!(conn.register_extension_frame_type(0x41), Err(H3Error::FrameUnexpected));
+        let mut out = Vec::new();
+        assert_eq!(conn.encode_extension_frame(0x41, b"wt", &mut out), Err(H3Error::FrameUnexpected));
+        assert!(out.is_empty());
+
+        // 2. H3PriorityScheduler::reprioritize updates only tracked streams and never inserts untracked/closed streams.
+        let mut sched = marbhttp_h3::H3PriorityScheduler::new();
+        assert_eq!(sched.len(), 0);
+        assert!(sched.is_empty());
+        assert_eq!(sched.active_len(), 0);
+        assert_eq!(sched.next_stream(), None);
+
+        // Reprioritizing an untracked stream must be a no-op.
+        sched.reprioritize(4, ExtensiblePriority { urgency: 1, incremental: false });
+        assert!(!sched.contains(4));
+        assert_eq!(sched.len(), 0);
+        assert_eq!(sched.active_len(), 0);
+        assert_eq!(sched.next_stream(), None);
+
+        // Blocking/unblocking untracked streams must be no-ops.
+        sched.on_stream_blocked(4);
+        sched.on_stream_writable(4);
+        assert!(!sched.contains(4));
+
+        // Track streams 0 and 4, then block 0, reprioritize 0 while blocked, and unblock 0.
+        sched.push(0, ExtensiblePriority { urgency: 5, incremental: false });
+        sched.push(4, ExtensiblePriority { urgency: 3, incremental: false });
+        assert_eq!(sched.len(), 2);
+        assert_eq!(sched.active_len(), 2);
+        assert_eq!(sched.next_stream().map(|(id, _)| id), Some(4));
+
+        sched.on_stream_blocked(0);
+        assert_eq!(sched.active_len(), 1);
+        assert_eq!(sched.next_stream().map(|(id, _)| id), Some(4));
+        // Reprioritizing blocked stream 0 keeps it blocked until writable, then surfaces at urgency 1.
+        sched.reprioritize(0, ExtensiblePriority { urgency: 1, incremental: true });
+        assert_eq!(sched.active_len(), 1);
+        assert_eq!(sched.next_stream().map(|(id, _)| id), Some(4));
+        sched.on_stream_writable(0);
+        assert_eq!(sched.active_len(), 2);
+        assert_eq!(sched.next_stream(), Some((0, ExtensiblePriority { urgency: 1, incremental: true })));
+
+        // Removing a blocked stream decrements len/blocked cleanly, and reprioritizing a removed stream does not resurrect it.
+        sched.on_stream_blocked(0);
+        assert!(sched.remove(0));
+        assert!(!sched.contains(0));
+        assert_eq!(sched.len(), 1);
+        assert_eq!(sched.active_len(), 1);
+        sched.reprioritize(0, ExtensiblePriority { urgency: 0, incremental: false });
+        assert!(!sched.contains(0));
+        assert_eq!(sched.len(), 1);
+
+        // Slab slot reuse across repeated push/remove cycles.
+        let mut sched2 = marbhttp_h3::H3PriorityScheduler::default();
+        for round in 0u64..16 {
+            let sid = round * 4;
+            sched2.push(sid, ExtensiblePriority { urgency: (round % 8) as u8, incremental: round % 2 == 0 });
+            assert_eq!(sched2.next_stream().map(|(id, _)| id), Some(sid));
+            assert!(sched2.remove(sid));
+            assert!(sched2.is_empty());
+        }
+    }
+
+    #[test]
+    fn p1_7eebd682_trailer_allowlist_stack_and_heap_o1_paths() {
+        let cfg = marbhttp_header_secure::SecureConfig::new();
+        let make_scratch = |hdrs: &[(&[u8], &[u8])]| {
+            let (mut enc, mut dec, mut wire, mut sc) = (marbhttp_h3::QpackEncoder::new(0, false), marbhttp_h3::QpackDecoder::new(0, 0), Vec::new(), marbhttp_h3::QpackScratch::new());
+            enc.encode_field_section(hdrs, &mut wire, None);
+            dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+            sc
+        };
+
+        // Empty trailers succeed even with empty allowlist; non-empty trailers fail with empty allowlist.
+        let empty = make_scratch(&[]);
+        marbhttp_h3::validate_h3_trailers_allowlist(&empty, &cfg, &[]).unwrap();
+        let one = make_scratch(&[(b"x-checksum", b"abc123")]);
+        assert_eq!(marbhttp_h3::validate_h3_trailers_allowlist(&one, &cfg, &[]), Err(H3Error::ForbiddenHeader));
+
+        // Stack fast-path (<= 16 allowlist entries): case-insensitive and handles duplicates.
+        let stack_allow: &[&[u8]] = &[b"X-Checksum", b"x-checksum", b"Grpc-Status", b"grpc-message"];
+        let ok_stack = make_scratch(&[(b"x-checksum", b"sha256=deadbeef"), (b"grpc-status", b"0")]);
+        marbhttp_h3::validate_h3_trailers_allowlist(&ok_stack, &cfg, stack_allow).unwrap();
+        let bad_stack = make_scratch(&[(b"x-checksum", b"ok"), (b"x-unlisted", b"nope")]);
+        assert_eq!(marbhttp_h3::validate_h3_trailers_allowlist(&bad_stack, &cfg, stack_allow), Err(H3Error::ForbiddenHeader));
+
+        // Heap O(1) hash-table path (> 16 allowlist entries, e.g. 64 entries).
+        let heap_owned: Vec<Vec<u8>> = (0..64).map(|i| format!("X-Allowed-Trailer-{i:02}").into_bytes()).collect();
+        let heap_refs: Vec<&[u8]> = heap_owned.iter().map(|v| v.as_slice()).collect();
+        let ok_heap = make_scratch(&[(b"x-allowed-trailer-00", b"v0"), (b"x-allowed-trailer-31", b"v31"), (b"x-allowed-trailer-63", b"v63")]);
+        marbhttp_h3::validate_h3_trailers_allowlist(&ok_heap, &cfg, &heap_refs).unwrap();
+        let bad_heap = make_scratch(&[(b"x-allowed-trailer-00", b"v0"), (b"x-allowed-trailer-64", b"v64")]);
+        assert_eq!(marbhttp_h3::validate_h3_trailers_allowlist(&bad_heap, &cfg, &heap_refs), Err(H3Error::ForbiddenHeader));
+
+        // Forbidden trailer (e.g. content-length) must remain rejected even if listed in allowlist.
+        let forbidden = make_scratch(&[(b"content-length", b"10")]);
+        assert_eq!(marbhttp_h3::validate_h3_trailers_allowlist(&forbidden, &cfg, &[b"content-length"]), Err(H3Error::ForbiddenHeader));
+    }
 }

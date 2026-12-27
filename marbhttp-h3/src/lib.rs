@@ -1061,11 +1061,72 @@ pub mod validate {
         }
         inner::validate_with_priority_slow(sc, cfg)
     }
-    #[doc = "Validates a decoded HTTP/3 trailing header block and enforces an explicit RFC 9110 §6.5.1 `Trailer` field-name allowlist."]
+    #[inline(always)]
+    fn hash_ascii_lower(seed: u64, s: &[u8]) -> u64 {
+        let mut h = seed ^ ((s.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for &b in s {
+            h = (h ^ (b.to_ascii_lowercase() as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        h ^ (h >> 32)
+    }
+    #[doc = "Validates a decoded HTTP/3 trailing header block and enforces an explicit RFC 9110 §6.5.1 `Trailer` field-name allowlist in O(N + M) expected time."]
     pub fn validate_h3_trailers_allowlist(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig, allowed_names: &[&[u8]]) -> Result<(), crate::error::H3Error> {
         validate_h3_trailers(sc, cfg)?;
+        if sc.is_empty() {
+            return Ok(());
+        }
+        ensure!(!allowed_names.is_empty(), crate::error::H3Error::ForbiddenHeader);
+        let seed = crate::default_hash_seed();
+        if allowed_names.len() <= 16 {
+            let mut table = [0u8; 32];
+            for (idx, &a) in allowed_names.iter().enumerate() {
+                let mut slot = (hash_ascii_lower(seed, a) as usize) & 31;
+                while table[slot] != 0 {
+                    if allowed_names[(table[slot] - 1) as usize].eq_ignore_ascii_case(a) {
+                        break;
+                    }
+                    slot = (slot + 1) & 31;
+                }
+                table[slot] = (idx + 1) as u8;
+            }
+            for (name, _) in sc.iter() {
+                let mut slot = (hash_ascii_lower(seed, name) as usize) & 31;
+                let mut found = false;
+                while table[slot] != 0 {
+                    if allowed_names[(table[slot] - 1) as usize].eq_ignore_ascii_case(name) {
+                        found = true;
+                        break;
+                    }
+                    slot = (slot + 1) & 31;
+                }
+                ensure!(found, crate::error::H3Error::ForbiddenHeader);
+            }
+            return Ok(());
+        }
+        let cap = allowed_names.len().saturating_mul(2).next_power_of_two();
+        let mask = cap - 1;
+        let mut table = alloc::vec![0usize; cap];
+        for (idx, &a) in allowed_names.iter().enumerate() {
+            let mut slot = (hash_ascii_lower(seed, a) as usize) & mask;
+            while table[slot] != 0 {
+                if allowed_names[table[slot] - 1].eq_ignore_ascii_case(a) {
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            table[slot] = idx + 1;
+        }
         for (name, _) in sc.iter() {
-            ensure!(allowed_names.iter().any(|a| a.eq_ignore_ascii_case(name)), crate::error::H3Error::ForbiddenHeader);
+            let mut slot = (hash_ascii_lower(seed, name) as usize) & mask;
+            let mut found = false;
+            while table[slot] != 0 {
+                if allowed_names[table[slot] - 1].eq_ignore_ascii_case(name) {
+                    found = true;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            ensure!(found, crate::error::H3Error::ForbiddenHeader);
         }
         Ok(())
     }
