@@ -553,9 +553,22 @@ fn encode_component_inner<const CHECK: bool>(raw: &[u8], first: usize, reject_nu
     if first == raw.len() {
         return out.try_extend_from_slice(raw).map_err(FE::from);
     }
-    let (mut i, mut utf8_ok) = (first, !CHECK || !require_utf8);
+    let (mut i, mut utf8_ok, mut stage, mut slen) = (first, !CHECK || !require_utf8, [0u8; 64], 0usize);
+    macro_rules! flush {
+        () => {
+            if slen > 0 {
+                out.try_extend_from_slice(&stage[..slen])?;
+                slen = 0;
+            }
+        };
+    }
     if first > 0 {
-        out.try_extend_from_slice(&raw[..first])?;
+        if first <= stage.len() {
+            stage[..first].copy_from_slice(&raw[..first]);
+            slen = first;
+        } else {
+            out.try_extend_from_slice(&raw[..first])?;
+        }
     }
     while i < raw.len() {
         let b = raw[i];
@@ -572,17 +585,33 @@ fn encode_component_inner<const CHECK: bool>(raw: &[u8], first: usize, reject_nu
                 utf8_ok = true;
             }
         }
+        if slen + 3 > stage.len() {
+            flush!();
+        }
         if b == b' ' {
-            out.try_push(b'+')?;
+            stage[slen] = b'+';
+            slen += 1;
         } else {
-            out.try_extend_from_slice(&[b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0xF) as usize]])?;
+            stage[slen] = b'%';
+            stage[slen + 1] = HEX_UPPER[(b >> 4) as usize];
+            stage[slen + 2] = HEX_UPPER[(b & 0xF) as usize];
+            slen += 3;
         }
         i += 1;
         if i < raw.len() && is_form_safe(raw[i]) {
             let run = 1 + find_form_unsafe(&raw[i + 1..]);
-            out.try_extend_from_slice(&raw[i..i + run])?;
+            if slen + run <= stage.len() {
+                stage[slen..slen + run].copy_from_slice(&raw[i..i + run]);
+                slen += run;
+            } else {
+                flush!();
+                out.try_extend_from_slice(&raw[i..i + run])?;
+            }
             i += run;
         }
+    }
+    if slen > 0 {
+        out.try_extend_from_slice(&stage[..slen])?;
     }
     Ok(())
 }

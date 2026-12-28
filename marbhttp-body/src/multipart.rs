@@ -3288,14 +3288,18 @@ mod body_builder {
     }
 
     #[inline]
-    fn tail_buf_mut<E>(items: &mut VecDeque<QueueItem<E>>) -> &mut Vec<u8> {
-        if !matches!(items.back(), Some(QueueItem::Bytes(_))) {
-            items.push_back(QueueItem::Bytes(Vec::new()));
-        }
-        match items.back_mut() {
-            Some(QueueItem::Bytes(buf)) => buf,
-            _ => unreachable!(),
-        }
+    fn with_tail_buf<E, R>(items: &mut VecDeque<QueueItem<E>>, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        let mut buf = match items.pop_back() {
+            Some(QueueItem::Bytes(b)) => b,
+            Some(other) => {
+                items.push_back(other);
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        let r = f(&mut buf);
+        items.push_back(QueueItem::Bytes(buf));
+        r
     }
 
     impl<E> MultipartBodyBuilder<E> {
@@ -3372,13 +3376,18 @@ mod body_builder {
 
         #[inline]
         fn push_in_memory(&mut self, data: Vec<u8>, write_hdr: impl FnOnce(&mut MultipartEncoder, &mut Vec<u8>) -> Result<usize, ME>) -> Result<(), ME> {
-            let buf = tail_buf_mut(&mut self.items);
-            let hdr_len = write_hdr(&mut self.encoder, buf)?;
             let data_len = data.len();
-            if data_len <= 256 {
-                buf.extend_from_slice(&data);
-            } else {
-                self.items.push_back(QueueItem::Bytes(data));
+            let (hdr_len, push_separate) = with_tail_buf(&mut self.items, |buf| -> Result<_, ME> {
+                let hdr_len = write_hdr(&mut self.encoder, buf)?;
+                if data_len <= 256 {
+                    buf.extend_from_slice(&data);
+                    Ok((hdr_len, None))
+                } else {
+                    Ok((hdr_len, Some(data)))
+                }
+            })?;
+            if let Some(d) = push_separate {
+                self.items.push_back(QueueItem::Bytes(d));
             }
             add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((hdr_len + data_len) as u64));
             Ok(())
@@ -3390,7 +3399,7 @@ mod body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            let hdr_len = write_hdr(&mut self.encoder, tail_buf_mut(&mut self.items))?;
+            let hdr_len = with_tail_buf(&mut self.items, |buf| write_hdr(&mut self.encoder, buf))?;
             add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(hdr_len as u64));
             add_hint(&mut self.lower, &mut self.upper, body.size_hint());
             self.items.push_back(QueueItem::Stream(Box::new(PartBodyAdapter(body))));
@@ -3553,7 +3562,7 @@ mod body_builder {
 
         /// Finalizes the builder into a pull-based streaming [`MultipartBody`] implementing [`Body`].
         pub fn build(mut self) -> Result<MultipartBody<E>, ME> {
-            let close_len = self.encoder.finish(tail_buf_mut(&mut self.items))?;
+            let close_len = with_tail_buf(&mut self.items, |buf| self.encoder.finish(buf))?;
             add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(close_len as u64));
             Ok(MultipartBody { encoder: self.encoder, kind: self.kind, items: self.items, remaining_lower: self.lower, remaining_upper: self.upper, done: false })
         }
@@ -3610,8 +3619,9 @@ mod body_builder {
             loop {
                 match self.items.front_mut() {
                     Some(QueueItem::Bytes(_)) => {
-                        let Some(QueueItem::Bytes(v)) = self.items.pop_front() else { unreachable!() };
-                        if !v.is_empty() {
+                        if let Some(QueueItem::Bytes(v)) = self.items.pop_front()
+                            && !v.is_empty()
+                        {
                             self.consume_hint(v.len());
                             if self.items.is_empty() {
                                 self.done = true;
