@@ -3,7 +3,7 @@
 use super::{is_builtin_frame_type, H2Connection, H2Role, StreamState, FLAG_METHOD_MASK, F_HAS_REM_MAX_HDR_LIST, GOAWAY_NONE};
 use crate::{
     error::{ErrorCode, H2Error},
-    frame::{encode_frame, write_client_preface, Capsule, Frame, FrameFlags, FrameHeader, FrameType, StreamPriority, FRAME_HEADER_LEN, MAX_WINDOW_SIZE, STREAM_ID_MASK},
+    frame::{encode_frame, write_client_preface, write_frame_parts, Capsule, Frame, FrameFlags, FrameHeader, FrameType, StreamPriority, FRAME_HEADER_LEN, MAX_WINDOW_SIZE, STREAM_ID_MASK},
     hpack::{HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE},
     outbound::{write_header_frames, write_push_promise_frames, H2OutboundKind, H2OutboundMeta, H2OutboundValidator, OutboundEncoder, OutboundHeaders},
     sched::{StreamInit, QUEUE_READY, QUEUE_WRITABLE, SLOT_NONE},
@@ -430,11 +430,7 @@ impl H2Connection {
         if wire.len() <= max_f as usize {
             let mut hdr = [0u8; FRAME_HEADER_LEN];
             FrameHeader { length: wire.len() as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut hdr)?;
-            write_atomic(out, |out| -> Result<(), H2Error> {
-                out.try_extend_from_slice(&hdr)?;
-                out.try_extend_from_slice(wire)?;
-                Ok(())
-            })
+            write_atomic(out, |out| write_frame_parts(&hdr, wire, &[], 0, out))
         } else {
             write_header_frames(stream_id, end_stream, wire, max_f, out)
         }
@@ -637,19 +633,15 @@ impl H2Connection {
                 return encode_frame(&Frame::Data { stream_id, end_stream, data: &[], pad_len: 0 }, out).map(|_| ());
             }
             let (mut r0, mut r1) = (p0, p1);
+            let mut hdr = [0u8; FRAME_HEADER_LEN];
             while !r0.is_empty() || !r1.is_empty() {
                 let take0 = r0.len().min(max_f);
                 let take1 = r1.len().min(max_f - take0);
                 let is_last = take0 == r0.len() && take1 == r1.len();
-                FrameHeader { length: (take0 + take1) as u32, frame_type: FrameType::Data, flags: if end_stream && is_last { FrameFlags::END_STREAM } else { 0 }, stream_id }.encode_into(out)?;
-                if take0 > 0 {
-                    out.try_extend_from_slice(&r0[..take0])?;
-                    r0 = &r0[take0..];
-                }
-                if take1 > 0 {
-                    out.try_extend_from_slice(&r1[..take1])?;
-                    r1 = &r1[take1..];
-                }
+                FrameHeader { length: (take0 + take1) as u32, frame_type: FrameType::Data, flags: if end_stream && is_last { FrameFlags::END_STREAM } else { 0 }, stream_id }.encode(&mut hdr)?;
+                write_frame_parts(&hdr, &r0[..take0], &r1[..take1], 0, out)?;
+                r0 = &r0[take0..];
+                r1 = &r1[take1..];
             }
             Ok(())
         })?;
