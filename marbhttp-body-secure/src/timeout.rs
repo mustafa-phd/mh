@@ -341,15 +341,34 @@ where
         if let Some(err) = self.guard.latched_error() {
             return Err(TimeoutBodyError::Timeout(err));
         }
-        let frame = self.inner.next_frame().map_err(TimeoutBodyError::Body)?;
+        let pre = if self.guard.config.is_disabled() {
+            None
+        } else {
+            let now = self.clock.now();
+            let total_elapsed = self.guard.check_deadlines(now)?;
+            Some((now, total_elapsed))
+        };
+        let frame = match self.inner.next_frame() {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some((_, total_elapsed)) = pre {
+                    self.guard.check_throughput(total_elapsed)?;
+                }
+                return Err(TimeoutBodyError::Body(e));
+            }
+        };
         let bytes = match frame {
             Some(BodyFrame::Data(ref data)) => data.as_ref().len(),
             _ => 0,
         };
-        if self.guard.config.is_disabled() {
-            self.guard.bytes_received = self.guard.bytes_received.saturating_add(bytes as u64);
+        if let Some((now, total_elapsed)) = pre {
+            if bytes > 0 {
+                self.guard.bytes_received = self.guard.bytes_received.saturating_add(bytes as u64);
+                self.guard.last_progress_at = Some(now);
+            }
+            self.guard.check_throughput(total_elapsed)?;
         } else {
-            self.guard.record_progress(bytes, self.clock.now())?;
+            self.guard.bytes_received = self.guard.bytes_received.saturating_add(bytes as u64);
         }
         Ok(frame)
     }

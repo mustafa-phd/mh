@@ -557,13 +557,21 @@ mod std_body_tests {
         assert!(!rb_excess.is_end_stream() && rb_excess.size_hint() == SizeHint::with_exact(0));
         let excess_err = rb_excess.next_frame().unwrap_err();
         assert_eq!((excess_err.kind(), excess_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>())), (ErrorKind::InvalidData, Some(&marbhttp_body::BodyError::BodyTooLarge)));
-        assert!(rb_excess.is_end_stream() && rb_excess.next_frame().unwrap().is_none());
+        let excess_err2 = rb_excess.next_frame().unwrap_err();
+        assert_eq!(
+            (rb_excess.is_end_stream(), excess_err2.kind(), excess_err2.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>())),
+            (true, ErrorKind::InvalidData, Some(&marbhttp_body::BodyError::BodyTooLarge))
+        );
 
         let mut rb_short = ReadBody::<_, 4>::with_exact_len(Cursor::new(b"ab".as_slice()), 5);
         assert_eq!(rb_short.next_frame().unwrap(), Some(BodyFrame::Data(b"ab".to_vec())));
         let short_err = rb_short.next_frame().unwrap_err();
         assert_eq!((short_err.kind(), short_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>())), (ErrorKind::UnexpectedEof, Some(&marbhttp_body::BodyError::Incomplete)));
-        assert!(rb_short.is_end_stream() && rb_short.next_frame().unwrap().is_none());
+        let short_err2 = rb_short.next_frame().unwrap_err();
+        assert_eq!(
+            (rb_short.is_end_stream(), short_err2.kind(), short_err2.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>())),
+            (true, ErrorKind::UnexpectedEof, Some(&marbhttp_body::BodyError::Incomplete))
+        );
 
         let mut rb_zero_ok = ReadBody::<_, 8>::with_exact_len(Cursor::new(b"".as_slice()), 0);
         assert!(rb_zero_ok.size_hint() == SizeHint::with_exact(0) && rb_zero_ok.next_frame().unwrap().is_none() && rb_zero_ok.is_end_stream());

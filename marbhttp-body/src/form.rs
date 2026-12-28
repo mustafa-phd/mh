@@ -140,25 +140,31 @@ pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_pe
     if out.is_unbounded() {
         out.reserve(raw.len());
     }
-    let mut written = 0usize;
-    if i > 0 {
-        out.try_extend_from_slice(&raw[..i])?;
-        written = i;
-    }
-    while i < raw.len() {
-        if raw[i] == b'+' || raw[i] == b'%' {
-            let b = decode_esc_byte(raw, &mut i, strict_percent)?;
-            out.try_push(b)?;
-            written += 1;
-        } else {
-            let s = i;
-            i = next_form_run(raw, i);
-            let run = i - s;
-            out.try_extend_from_slice(&raw[s..i])?;
-            written += run;
+    let res: Result<usize, FE> = (|| {
+        let mut written = 0usize;
+        if i > 0 {
+            out.try_extend_from_slice(&raw[..i])?;
+            written = i;
         }
+        while i < raw.len() {
+            if raw[i] == b'+' || raw[i] == b'%' {
+                let b = decode_esc_byte(raw, &mut i, strict_percent)?;
+                out.try_push(b)?;
+                written += 1;
+            } else {
+                let s = i;
+                i = next_form_run(raw, i);
+                let run = i - s;
+                out.try_extend_from_slice(&raw[s..i])?;
+                written += run;
+            }
+        }
+        Ok(written)
+    })();
+    if res.is_err() {
+        out.truncate(base);
     }
-    Ok(written)
+    res
 }
 #[doc = "Decodes one `application/x-www-form-urlencoded` field component into `buf`, returning the decoded subslice."]
 #[inline]

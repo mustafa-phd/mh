@@ -100,6 +100,11 @@ fn scan_line_fused<const CHECK_RS: bool>(bytes: &[u8]) -> (Option<usize>, bool, 
         }
         if CHECK_RS && b == RS {
             saw_rs = true;
+            i += 1;
+            let (adv, na) = scan_swar_prefix::<false, false, true>(&bytes[i..]);
+            non_ascii |= na;
+            i += adv;
+            continue;
         }
         non_ascii |= (b & 0x80) != 0;
         i += 1;
@@ -454,18 +459,19 @@ pub struct NdjsonReader<R, const BUF: usize = 4096> {
     buf: crate::io::SpillBuf<BUF>,
     eof: bool,
     done: bool,
+    latched_err: Option<NE>,
 }
 #[cfg(feature = "std")]
 impl<R, const BUF: usize> NdjsonReader<R, BUF> {
     #[doc = "Wraps `reader` and `decoder` into a streaming NDJSON / JSON-seq reader."]
     #[inline(always)]
     pub const fn new(reader: R, decoder: NdjsonDecoder) -> Self {
-        Self { reader, decoder, buf: crate::io::SpillBuf::new(), eof: false, done: false }
+        Self { reader, decoder, buf: crate::io::SpillBuf::new(), eof: false, done: false, latched_err: None }
     }
     #[doc = "Wraps `reader` and `decoder` seeded with leftover `prefill` bytes."]
     #[inline]
     pub fn with_prefill(reader: R, decoder: NdjsonDecoder, prefill: &[u8]) -> Self {
-        Self { reader, decoder, buf: crate::io::SpillBuf::with_prefill(prefill), eof: false, done: false }
+        Self { reader, decoder, buf: crate::io::SpillBuf::with_prefill(prefill), eof: false, done: false, latched_err: None }
     }
     #[doc = "Returns a shared reference to the underlying decoder."]
     #[inline(always)]
@@ -497,12 +503,22 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
     }
     #[doc = "Reads the next record into `out` (clearing and reusing its buffer), returning `Ok(true)` if a record was read or `Ok(false)` at EOF."]
     pub fn next_record_into(&mut self, out: &mut alloc::vec::Vec<u8>) -> Result<bool, NdjsonReadError> {
+        if let Some(e) = self.latched_err {
+            return Err(NdjsonReadError::Ndjson(e));
+        }
         if self.done {
             return Ok(false);
         }
         loop {
             self.buf.maybe_reset();
-            match self.decoder.step(self.buf.buffered())? {
+            let step = match self.decoder.step(self.buf.buffered()) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.latched_err = Some(e);
+                    return Err(NdjsonReadError::Ndjson(e));
+                }
+            };
+            match step {
                 NS::Record { data, consumed } => {
                     out.clear();
                     out.extend_from_slice(data);
@@ -511,9 +527,24 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
                 }
                 NS::Incomplete { consumed } => {
                     self.buf.advance(consumed, true);
-                    if !self.refill()? {
+                    let refilled = match self.refill() {
+                        Ok(v) => v,
+                        Err(NdjsonReadError::Ndjson(e)) => {
+                            self.latched_err = Some(e);
+                            return Err(NdjsonReadError::Ndjson(e));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if !refilled {
+                        let tail = match self.decoder.finish_eof(self.buf.buffered()) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                self.latched_err = Some(e);
+                                return Err(NdjsonReadError::Ndjson(e));
+                            }
+                        };
                         self.done = true;
-                        if let Some(rec) = self.decoder.finish_eof(self.buf.buffered())? {
+                        if let Some(rec) = tail {
                             out.clear();
                             out.extend_from_slice(rec);
                             let n = self.buf.buffered().len();

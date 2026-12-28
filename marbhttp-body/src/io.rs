@@ -1016,17 +1016,22 @@ pub struct ReadBody<R, const BUF: usize = 8192> {
     scratch: std::vec::Vec<u8>,
     next_want: usize,
     eof: bool,
+    latched_err: u8,
 }
 impl<R, const BUF: usize> ReadBody<R, BUF> {
+    const ERR_NONE: u8 = 0;
+    const ERR_TRAILING: u8 = 1;
+    const ERR_INCOMPLETE: u8 = 2;
+
     #[doc = "Wraps `inner` into a streaming [`Body`] with unbounded [`SizeHint`]."]
     #[inline(always)]
     pub const fn new(inner: R) -> Self {
-        Self { inner, remaining: None, scratch: std::vec::Vec::new(), next_want: 0, eof: false }
+        Self { inner, remaining: None, scratch: std::vec::Vec::new(), next_want: 0, eof: false, latched_err: Self::ERR_NONE }
     }
     #[doc = "Wraps `inner` into a streaming [`Body`] enforcing an exact `len`-byte payload with an exact [`SizeHint`] (returning an error on premature EOF or excess trailing bytes)."]
     #[inline(always)]
     pub const fn with_exact_len(inner: R, len: u64) -> Self {
-        Self { inner, remaining: Some(len), scratch: std::vec::Vec::new(), next_want: 0, eof: false }
+        Self { inner, remaining: Some(len), scratch: std::vec::Vec::new(), next_want: 0, eof: false, latched_err: Self::ERR_NONE }
     }
     #[doc = "Returns a shared reference to the underlying reader."]
     #[inline(always)]
@@ -1043,12 +1048,24 @@ impl<R, const BUF: usize> ReadBody<R, BUF> {
     pub fn into_inner(self) -> R {
         self.inner
     }
+    #[cold]
+    #[inline(never)]
+    fn latched_io_error(&self) -> io::Error {
+        if self.latched_err == Self::ERR_TRAILING {
+            to_io_err(ErrorKind::InvalidData, crate::BodyError::BodyTooLarge)
+        } else {
+            to_io_err(ErrorKind::UnexpectedEof, crate::BodyError::Incomplete)
+        }
+    }
 }
 impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
     type Data = std::vec::Vec<u8>;
     type Trailers = ();
     type Error = io::Error;
     fn next_frame(&mut self) -> io::Result<Option<BodyFrame<Self::Data, Self::Trailers>>> {
+        if self.latched_err != Self::ERR_NONE {
+            return Err(self.latched_io_error());
+        }
         if self.eof {
             return Ok(None);
         }
@@ -1057,7 +1074,11 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
                 let mut p = [0u8; 1];
                 let n = read_no_intr(&mut self.inner, &mut p)?;
                 self.eof = true;
-                return if n > 0 { Err(to_io_err(ErrorKind::InvalidData, crate::BodyError::BodyTooLarge)) } else { Ok(None) };
+                if n > 0 {
+                    self.latched_err = Self::ERR_TRAILING;
+                    return Err(self.latched_io_error());
+                }
+                return Ok(None);
             }
             Some(rem) => rem.min(BUF.max(1) as u64) as usize,
             None => BUF.max(1),
@@ -1069,22 +1090,17 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
         } else {
             self.next_want.min(max_read)
         };
-        let mut buf = if !self.scratch.is_empty() {
-            let mut b = core::mem::take(&mut self.scratch);
-            if b.len() < want {
-                b.resize(want, 0);
-            }
-            b
-        } else {
-            alloc::vec![0u8; want]
-        };
-        let n = read_no_intr(&mut self.inner, &mut buf[..want])?;
+        if self.scratch.len() < want {
+            self.scratch.resize(want, 0);
+        }
+        let n = read_no_intr(&mut self.inner, &mut self.scratch[..want])?;
         if n == 0 {
             self.eof = true;
             if let Some(rem) = self.remaining {
                 self.remaining = Some(0);
                 if rem > 0 {
-                    return Err(to_io_err(ErrorKind::UnexpectedEof, crate::BodyError::Incomplete));
+                    self.latched_err = Self::ERR_INCOMPLETE;
+                    return Err(self.latched_io_error());
                 }
             }
             return Ok(None);
@@ -1094,13 +1110,12 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
         } else if n == want && want < max_read {
             self.next_want = want.saturating_mul(4).min(max_read);
         }
-        if n >= want / 2 || self.remaining == Some(0) {
-            buf.truncate(n);
-            return Ok(Some(BodyFrame::Data(buf)));
+        if self.remaining == Some(0) && n >= self.scratch.len() / 2 {
+            let mut out = core::mem::take(&mut self.scratch);
+            out.truncate(n);
+            return Ok(Some(BodyFrame::Data(out)));
         }
-        let out = buf[..n].to_vec();
-        self.scratch = buf;
-        Ok(Some(BodyFrame::Data(out)))
+        Ok(Some(BodyFrame::Data(self.scratch[..n].to_vec())))
     }
     #[inline(always)]
     fn is_end_stream(&self) -> bool {

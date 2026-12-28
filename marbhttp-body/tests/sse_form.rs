@@ -546,4 +546,28 @@ fn std_sse_and_form_readers_and_read_error_sources() {
             && sio.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::ConnectionAborted)
             && !format!("{sio}").is_empty()
     );
+
+    // Fallback ByteSink without try_claim_slice must still roll back atomically on decode error
+    struct FallbackSink(Vec<u8>);
+    impl marbhttp_body::ByteSink for FallbackSink {
+        fn try_push(&mut self, b: u8) -> Result<(), marbhttp_body::SinkOverflow> {
+            self.0.push(b);
+            Ok(())
+        }
+        fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), marbhttp_body::SinkOverflow> {
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn truncate(&mut self, len: usize) {
+            self.0.truncate(len);
+        }
+    }
+    let mut sink = FallbackSink(b"prefix:".to_vec());
+    assert_eq!(marbhttp_body::form::form_decode_into(b"hello+world%20%ZZ", &mut sink, true), Err(FormError::InvalidPercentEncoding));
+    assert_eq!(sink.0, b"prefix:");
+    assert_eq!(marbhttp_body::form::form_decode_into(b"hello+world%21", &mut sink, true), Ok(12));
+    assert_eq!(sink.0, b"prefix:hello world!");
 }

@@ -980,7 +980,12 @@ where
                     let bytes = d.as_ref();
                     if !bytes.is_empty() {
                         if out.body.is_empty() {
-                            let hint = (bytes.len() as u64).saturating_add(self.inner.size_hint().lower).min(64 * 1024) as usize;
+                            let sh = self.inner.size_hint();
+                            let hint = if let Some(exact) = sh.exact() {
+                                (bytes.len() as u64).saturating_add(exact).min(16 * 1024 * 1024) as usize
+                            } else {
+                                (bytes.len() as u64).saturating_add(sh.lower).min(64 * 1024) as usize
+                            };
                             out.body.reserve(hint);
                         }
                         out.body.extend_from_slice(bytes);

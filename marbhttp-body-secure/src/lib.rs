@@ -321,12 +321,28 @@ const fn known_set(mask: &mut [u64; 2], idx: usize) {
 }
 #[inline(always)]
 fn hash_header_ci(name: &[u8]) -> u32 {
-    let mut h = 0x811c_9dc5u32;
-    for &b in name {
-        h ^= (b | 0x20) as u32;
-        h = h.wrapping_mul(0x0100_0193);
+    const P1: u64 = 0xA076_1D64_78BD_642F;
+    const P2: u64 = 0xE703_7ED1_A0B4_28DB;
+    const P3: u64 = 0x8EBC_6AF0_9C88_C6E3;
+    const LOWER8: u64 = 0x2020_2020_2020_2020;
+    let mut h = P1 ^ (name.len() as u64).wrapping_mul(P2);
+    let (chunks, rem) = name.as_chunks::<8>();
+    for c in chunks {
+        let w = u64::from_le_bytes(*c) | LOWER8;
+        let m = u128::from(h ^ w).wrapping_mul(u128::from(P3));
+        h = (m as u64) ^ ((m >> 64) as u64);
     }
-    h ^ (h >> 16)
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b | 0x20) << (i * 8);
+        }
+        let m = u128::from(h ^ tail).wrapping_mul(u128::from(P2));
+        h = (m as u64) ^ ((m >> 64) as u64);
+    }
+    let m = u128::from(h ^ P1).wrapping_mul(u128::from(P3));
+    let mixed = (m as u64) ^ ((m >> 64) as u64);
+    (mixed ^ (mixed >> 32)) as u32
 }
 #[doc = "Compiled O(1) trailer allowlist using a 128-bit [`KnownHeader`] bitmask plus up to [`MAX_CUSTOM_ALLOWLIST`] (16) custom names indexed by a 32-slot open-addressed hash table."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
