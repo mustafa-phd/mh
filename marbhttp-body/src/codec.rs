@@ -19,8 +19,41 @@ define_body_error!(
         UnexpectedEof => "compressed stream ended unexpectedly before trailer",
         UnsupportedMethod => "unsupported compression method or header flags",
         AlreadyFinished => "streaming codec already finished",
+        UnsupportedEncoding => "unsupported Content-Encoding value",
+        EncodingDepthExceeded => "Content-Encoding stacking depth exceeds maximum limit",
     }
 );
+
+/// Default maximum number of stacked non-identity `Content-Encoding` layers allowed (`4`).
+pub const DEFAULT_MAX_ENCODING_DEPTH: usize = 4;
+
+/// Supported HTTP `Content-Encoding` coding tokens (RFC 9110 §8.4).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContentEncoding {
+    /// No content coding (`identity`).
+    Identity,
+    /// RFC 1952 gzip compression (`gzip` or `x-gzip`).
+    Gzip,
+    /// RFC 1950 zlib-wrapped DEFLATE compression (`deflate`, per RFC 9110 §8.4.2).
+    Deflate,
+}
+
+impl ContentEncoding {
+    /// Parses a single trimmed `Content-Encoding` coding token case-insensitively.
+    #[inline]
+    pub fn from_token(token: &[u8]) -> Result<Self, CE> {
+        if token.eq_ignore_ascii_case(b"identity") {
+            Ok(Self::Identity)
+        } else if token.eq_ignore_ascii_case(b"gzip") || token.eq_ignore_ascii_case(b"x-gzip") {
+            Ok(Self::Gzip)
+        } else if token.eq_ignore_ascii_case(b"deflate") {
+            Ok(Self::Deflate)
+        } else {
+            Err(CE::UnsupportedEncoding)
+        }
+    }
+}
 
 define_config_builders!(
     #[doc = "Security limits protecting streaming decoders against decompression bombs (zip bombs)."]
@@ -55,6 +88,15 @@ pub struct CodecProgress {
 pub trait StreamCodec {
     /// Processes as many bytes as possible from `input` into `output`, returning bytes consumed/produced and completion status.
     fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE>;
+    /// Flushes buffered encoder state to a byte-aligned synchronization boundary (such as an RFC 1951
+    /// empty stored block `0x00 0x00 0xFF 0xFF`) without terminating the stream.
+    ///
+    /// Returns [`CodecProgress`] with `consumed == 0`; `finished == true` indicates all bytes up to the
+    /// sync point have been written into `output` (or the stream is already finished).
+    #[inline]
+    fn sync_flush(&mut self, _output: &mut [u8]) -> Result<CodecProgress, CE> {
+        Ok(CodecProgress { consumed: 0, produced: 0, finished: true })
+    }
     /// Returns `true` once the codec has cleanly finished its stream.
     fn is_finished(&self) -> bool;
     /// Resets the codec to its initial state for reuse on a new stream.
@@ -240,6 +282,17 @@ impl<C: StreamCodec> StreamCodec for BoundedDecoder<C> {
         Ok(p)
     }
 
+    #[inline]
+    fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+        if let Some(err) = self.guard.latched_error() {
+            return Err(err);
+        }
+        let cap = self.guard.max_safe_out_cap(0).min(output.len());
+        let p = self.inner.sync_flush(&mut output[..cap])?;
+        self.guard.record(p.consumed, p.produced)?;
+        Ok(p)
+    }
+
     #[inline(always)]
     fn is_finished(&self) -> bool {
         self.guard.latched_error().is_none() && self.inner.is_finished()
@@ -365,7 +418,10 @@ mod inflate {
     use alloc::vec::Vec;
     use marbhttp_header_secure::bail_if;
 
-    use super::{adler32_update, bit_rev_u16, crc32_update, CodecError as CE, CodecProgress, StreamCodec, CL_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA};
+    use super::{
+        adler32_update, bit_rev_u16, crc32_update, CodecError as CE, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec, CL_ORDER, DEFAULT_MAX_ENCODING_DEPTH,
+        DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA,
+    };
     use crate::body::{Body, BodyFrame};
     use crate::SizeHint;
 
@@ -1663,6 +1719,22 @@ mod inflate {
         }
     }
 
+    impl<B: Body> CodecBody<B, ContentEncodingDecoder> {
+        /// Wraps `inner` in a streaming decompression [`CodecBody`] configured from a `Content-Encoding`
+        /// header value using [`DEFAULT_MAX_ENCODING_DEPTH`].
+        #[inline]
+        pub fn from_content_encoding(inner: B, content_encoding: &[u8]) -> Result<Self, CE> {
+            Ok(Self::new(inner, ContentEncodingDecoder::from_header(content_encoding)?))
+        }
+
+        /// Wraps `inner` in a streaming decompression [`CodecBody`] configured from a `Content-Encoding`
+        /// header value with an explicit maximum stacking depth `max_depth`.
+        #[inline]
+        pub fn from_content_encoding_with_max_depth(inner: B, content_encoding: &[u8], max_depth: usize) -> Result<Self, CE> {
+            Ok(Self::new(inner, ContentEncodingDecoder::from_header_with_max_depth(content_encoding, max_depth)?))
+        }
+    }
+
     impl<B, C, const OUT: usize> CodecBody<B, C, OUT>
     where
         B: Body,
@@ -1875,10 +1947,370 @@ mod inflate {
             }
         }
     }
+
+    /// Parses an HTTP `Content-Encoding` header value into non-identity [`ContentEncoding`] layers
+    /// ordered in RFC 9110 §8.4 decoding order (reverse of application order), enforcing `max_depth`.
+    pub fn parse_content_encoding(header_value: &[u8], max_depth: usize) -> Result<Vec<ContentEncoding>, CE> {
+        let mut layers = Vec::new();
+        for part in header_value.split(|&b| b == b',') {
+            let tok = marbhttp_header_secure::trim_ows(part);
+            if tok.is_empty() {
+                continue;
+            }
+            match ContentEncoding::from_token(tok)? {
+                ContentEncoding::Identity => {}
+                enc => {
+                    if layers.len() >= max_depth {
+                        return Err(CE::EncodingDepthExceeded);
+                    }
+                    layers.push(enc);
+                }
+            }
+        }
+        layers.reverse();
+        Ok(layers)
+    }
+
+    #[derive(Clone, Debug)]
+    enum LayerCodec {
+        Gzip(GzipDecoder),
+        Deflate(ZlibDecoder),
+    }
+
+    impl LayerCodec {
+        #[inline]
+        fn from_encoding(enc: ContentEncoding) -> Option<Self> {
+            match enc {
+                ContentEncoding::Identity => None,
+                ContentEncoding::Gzip => Some(Self::Gzip(GzipDecoder::new())),
+                ContentEncoding::Deflate => Some(Self::Deflate(ZlibDecoder::new())),
+            }
+        }
+
+        #[inline]
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            match self {
+                Self::Gzip(d) => d.process(input, output, is_eof),
+                Self::Deflate(d) => d.process(input, output, is_eof),
+            }
+        }
+
+        #[inline(always)]
+        fn is_finished(&self) -> bool {
+            match self {
+                Self::Gzip(d) => d.is_finished(),
+                Self::Deflate(d) => d.is_finished(),
+            }
+        }
+
+        #[inline]
+        fn reset(&mut self) {
+            match self {
+                Self::Gzip(d) => d.reset(),
+                Self::Deflate(d) => d.reset(),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct StackLayer {
+        codec: LayerCodec,
+        guard: Option<DecompressionGuard>,
+    }
+
+    impl StackLayer {
+        #[inline]
+        fn new(codec: LayerCodec, guard_cfg: Option<DecompressionGuardConfig>) -> Self {
+            Self { codec, guard: guard_cfg.map(DecompressionGuard::new) }
+        }
+
+        #[inline]
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            if let Some(ref mut g) = self.guard {
+                if let Some(err) = g.latched_error() {
+                    return Err(err);
+                }
+                let cap = g.max_safe_out_cap(input.len()).min(output.len());
+                let p = self.codec.process(input, &mut output[..cap], is_eof)?;
+                g.record(p.consumed, p.produced)?;
+                Ok(p)
+            } else {
+                self.codec.process(input, output, is_eof)
+            }
+        }
+
+        #[inline(always)]
+        fn is_finished(&self) -> bool {
+            self.guard.as_ref().is_none_or(|g| g.latched_error().is_none()) && self.codec.is_finished()
+        }
+
+        #[inline]
+        fn reset(&mut self) {
+            self.codec.reset();
+            if let Some(ref mut g) = self.guard {
+                g.reset();
+            }
+        }
+    }
+
+    const INTER_BUF_CAP: usize = 8192;
+
+    #[derive(Clone, Debug)]
+    struct InterBuf {
+        buf: Vec<u8>,
+        pos: usize,
+        len: usize,
+    }
+
+    impl InterBuf {
+        #[inline]
+        fn new() -> Self {
+            Self { buf: alloc::vec![0u8; INTER_BUF_CAP], pos: 0, len: 0 }
+        }
+
+        #[inline(always)]
+        fn is_empty(&self) -> bool {
+            self.pos == self.len
+        }
+
+        #[inline(always)]
+        fn readable(&self) -> &[u8] {
+            &self.buf[self.pos..self.len]
+        }
+
+        #[inline(always)]
+        fn consume(&mut self, n: usize) {
+            self.pos += n;
+            if self.pos == self.len {
+                (self.pos, self.len) = (0, 0);
+            }
+        }
+
+        #[inline]
+        fn writable(&mut self) -> &mut [u8] {
+            if self.pos > 0 && self.len == self.buf.len() {
+                let live = self.len - self.pos;
+                self.buf.copy_within(self.pos..self.len, 0);
+                (self.pos, self.len) = (0, live);
+            }
+            &mut self.buf[self.len..]
+        }
+
+        #[inline(always)]
+        fn commit(&mut self, n: usize) {
+            self.len += n;
+        }
+
+        #[inline(always)]
+        fn reset(&mut self) {
+            (self.pos, self.len) = (0, 0);
+        }
+    }
+
+    /// Dynamic header-driven streaming `Content-Encoding` decoder supporting `identity`, `gzip`/`x-gzip`,
+    /// `deflate`, and stacked coding chains (e.g. `deflate, gzip`) in RFC 9110 §8.4 reverse application order.
+    #[derive(Clone, Debug)]
+    pub struct ContentEncodingDecoder {
+        identity: IdentityCodec,
+        layers: Vec<StackLayer>,
+        inter: Vec<InterBuf>,
+        latched_err: Option<CE>,
+    }
+
+    impl ContentEncodingDecoder {
+        /// Parses `content_encoding` and builds a streaming decoder using [`DEFAULT_MAX_ENCODING_DEPTH`].
+        #[inline]
+        pub fn from_header(content_encoding: &[u8]) -> Result<Self, CE> {
+            Self::from_header_with_max_depth(content_encoding, DEFAULT_MAX_ENCODING_DEPTH)
+        }
+
+        /// Parses `content_encoding` and builds a streaming decoder enforcing `max_depth`.
+        #[inline]
+        pub fn from_header_with_max_depth(content_encoding: &[u8], max_depth: usize) -> Result<Self, CE> {
+            let encodings = parse_content_encoding(content_encoding, max_depth)?;
+            Ok(Self::build(&encodings, None))
+        }
+
+        /// Parses `content_encoding` and builds a streaming decoder enforcing `max_depth` and per-layer
+        /// [`DecompressionGuardConfig`] limits across every stacked layer.
+        #[inline]
+        pub fn from_header_guarded(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig) -> Result<Self, CE> {
+            let encodings = parse_content_encoding(content_encoding, max_depth)?;
+            Ok(Self::build(&encodings, Some(guard)))
+        }
+
+        /// Builds a streaming decoder from an explicit slice of [`ContentEncoding`] values in decode order
+        /// (outermost first; [`ContentEncoding::Identity`] entries are ignored).
+        #[inline]
+        pub fn from_encodings(encodings: &[ContentEncoding]) -> Self {
+            Self::build(encodings, None)
+        }
+
+        fn build(encodings: &[ContentEncoding], guard_cfg: Option<DecompressionGuardConfig>) -> Self {
+            let mut layers = Vec::with_capacity(encodings.len());
+            for &enc in encodings {
+                if let Some(lc) = LayerCodec::from_encoding(enc) {
+                    layers.push(StackLayer::new(lc, guard_cfg));
+                }
+            }
+            let inter_count = layers.len().saturating_sub(1);
+            let mut inter = Vec::with_capacity(inter_count);
+            for _ in 0..inter_count {
+                inter.push(InterBuf::new());
+            }
+            Self { identity: IdentityCodec::new(), layers, inter, latched_err: None }
+        }
+
+        /// Returns the number of active non-identity decompression layers (`0` for `identity`).
+        #[inline(always)]
+        pub fn depth(&self) -> usize {
+            self.layers.len()
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn latch(&mut self, err: CE) -> CE {
+            self.latched_err = Some(err);
+            err
+        }
+
+        #[inline(always)]
+        fn all_layers_finished(&self) -> bool {
+            self.layers.iter().all(StackLayer::is_finished) && self.inter.iter().all(InterBuf::is_empty)
+        }
+    }
+
+    impl StreamCodec for ContentEncodingDecoder {
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            if let Some(err) = self.latched_err {
+                return Err(err);
+            }
+            match self.layers.len() {
+                0 => self.identity.process(input, output, is_eof),
+                1 => match self.layers[0].process(input, output, is_eof) {
+                    Ok(p) => Ok(p),
+                    Err(e) => Err(self.latch(e)),
+                },
+                n => {
+                    if self.all_layers_finished() {
+                        if !input.is_empty() {
+                            return Err(self.latch(CE::AlreadyFinished));
+                        }
+                        return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+                    }
+                    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+                    loop {
+                        let mut progressed = false;
+                        // Stage 0: external input -> inter[0]
+                        if !self.layers[0].is_finished() && (in_pos < input.len() || is_eof) {
+                            let dst = self.inter[0].writable();
+                            if !dst.is_empty() {
+                                let p = match self.layers[0].process(&input[in_pos..], dst, is_eof) {
+                                    Ok(p) => p,
+                                    Err(e) => return Err(self.latch(e)),
+                                };
+                                in_pos += p.consumed;
+                                self.inter[0].commit(p.produced);
+                                if p.consumed > 0 || p.produced > 0 || p.finished {
+                                    progressed = true;
+                                }
+                            }
+                        }
+                        // Intermediate stages 1..n-1: inter[i-1] -> inter[i]
+                        for i in 1..n - 1 {
+                            if self.layers[i].is_finished() {
+                                if !self.inter[i - 1].is_empty() {
+                                    return Err(self.latch(CE::InvalidData));
+                                }
+                                continue;
+                            }
+                            let prev_done = self.layers[i - 1].is_finished();
+                            if !self.inter[i - 1].is_empty() || prev_done {
+                                let (left, right) = self.inter.split_at_mut(i);
+                                let src = &mut left[i - 1];
+                                let dst_buf = &mut right[0];
+                                let dst = dst_buf.writable();
+                                if !dst.is_empty() {
+                                    let p = match self.layers[i].process(src.readable(), dst, prev_done) {
+                                        Ok(p) => p,
+                                        Err(e) => return Err(self.latch(e)),
+                                    };
+                                    src.consume(p.consumed);
+                                    dst_buf.commit(p.produced);
+                                    if p.consumed > 0 || p.produced > 0 || p.finished {
+                                        progressed = true;
+                                    }
+                                    if p.finished && !src.is_empty() {
+                                        return Err(self.latch(CE::InvalidData));
+                                    }
+                                }
+                            }
+                        }
+                        // Final stage n-1: inter[n-2] -> external output
+                        let last = n - 1;
+                        if self.layers[last].is_finished() {
+                            if !self.inter[last - 1].is_empty() {
+                                return Err(self.latch(CE::InvalidData));
+                            }
+                        } else {
+                            let prev_done = self.layers[last - 1].is_finished();
+                            if (!self.inter[last - 1].is_empty() || prev_done) && out_pos < output.len() {
+                                let src = &mut self.inter[last - 1];
+                                let p = match self.layers[last].process(src.readable(), &mut output[out_pos..], prev_done) {
+                                    Ok(p) => p,
+                                    Err(e) => return Err(self.latch(e)),
+                                };
+                                src.consume(p.consumed);
+                                out_pos += p.produced;
+                                if p.consumed > 0 || p.produced > 0 || p.finished {
+                                    progressed = true;
+                                }
+                                if p.finished && !src.is_empty() {
+                                    return Err(self.latch(CE::InvalidData));
+                                }
+                            }
+                        }
+                        if self.all_layers_finished() {
+                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
+                        }
+                        if !progressed || out_pos == output.len() {
+                            if !progressed && is_eof && in_pos == input.len() && out_pos == 0 && !output.is_empty() {
+                                return Err(self.latch(CE::UnexpectedEof));
+                            }
+                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                        }
+                    }
+                }
+            }
+        }
+
+        #[inline]
+        fn is_finished(&self) -> bool {
+            if self.latched_err.is_some() {
+                return false;
+            }
+            if self.layers.is_empty() {
+                self.identity.is_finished()
+            } else {
+                self.all_layers_finished()
+            }
+        }
+
+        fn reset(&mut self) {
+            self.identity.reset();
+            for l in &mut self.layers {
+                l.reset();
+            }
+            for b in &mut self.inter {
+                b.reset();
+            }
+            self.latched_err = None;
+        }
+    }
 }
 
 #[cfg(feature = "alloc")]
-pub use inflate::{CodecBody, DeflateDecoder, GzipDecoder, ZlibDecoder};
+pub use inflate::{parse_content_encoding, CodecBody, ContentEncodingDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 
 #[cfg(feature = "alloc")]
 mod deflate {
@@ -2257,6 +2689,7 @@ mod deflate {
         bit_buf: u64,
         bit_len: u8,
         finished_encoding: bool,
+        sync_flushing: bool,
         done: bool,
     }
 
@@ -2277,7 +2710,22 @@ mod deflate {
         /// Creates a new streaming raw DEFLATE encoder with the given [`CompressionLevel`].
         #[inline]
         pub fn with_level(level: CompressionLevel) -> Self {
-            Self { level, win: Vec::new(), tables: Vec::new(), pos: 0, end: 0, block_raw_start: 0, tok_len: 0, out_buf: Vec::new(), out_pos: 0, bit_buf: 0, bit_len: 0, finished_encoding: false, done: false }
+            Self {
+                level,
+                win: Vec::new(),
+                tables: Vec::new(),
+                pos: 0,
+                end: 0,
+                block_raw_start: 0,
+                tok_len: 0,
+                out_buf: Vec::new(),
+                out_pos: 0,
+                bit_buf: 0,
+                bit_len: 0,
+                finished_encoding: false,
+                sync_flushing: false,
+                done: false,
+            }
         }
 
         /// Returns the configured [`CompressionLevel`].
@@ -2335,6 +2783,12 @@ mod deflate {
             self.out_buf.extend_from_slice(&(!len16).to_le_bytes());
             self.out_buf.extend_from_slice(&self.win);
             self.win.clear();
+        }
+
+        fn emit_sync_marker(&mut self) {
+            put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0, 3);
+            self.flush_bits();
+            self.out_buf.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
         }
 
         fn slide_window(&mut self) {
@@ -2692,11 +3146,11 @@ mod deflate {
             }
         }
 
-        fn encode_lz77(&mut self, is_eof: bool, out_limit: usize) {
+        fn encode_lz77(&mut self, is_eof: bool, force_flush: bool, out_limit: usize) {
             let max_chain = self.level.max_chain();
             let nice_match = self.level.nice_match();
             let max_insert = self.level.max_insert();
-            let min_lookahead = if is_eof { 1 } else { MAX_MATCH };
+            let min_lookahead = if is_eof || force_flush { 1 } else { MAX_MATCH };
             let mut misses = 0usize;
 
             while self.end - self.pos >= min_lookahead && self.out_buf.len() < out_limit {
@@ -2848,6 +3302,7 @@ mod deflate {
             if self.out_pos < self.out_buf.len() {
                 return Ok(CodecProgress { consumed: 0, produced: out_pos, finished: false });
             }
+            self.sync_flushing = false;
             if self.finished_encoding {
                 self.done = true;
                 return Ok(CodecProgress { consumed: 0, produced: out_pos, finished: true });
@@ -2960,7 +3415,7 @@ mod deflate {
                     in_pos += take;
                 }
                 let at_eof = is_eof && in_pos == input.len();
-                self.encode_lz77(at_eof, out_limit);
+                self.encode_lz77(at_eof, false, out_limit);
                 out_pos += self.drain_out(&mut output[out_pos..]);
                 if self.out_pos < self.out_buf.len() || out_pos == output.len() {
                     break;
@@ -2979,6 +3434,46 @@ mod deflate {
             Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: self.done })
         }
 
+        fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+            if self.done {
+                return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+            }
+            if self.finished_encoding {
+                let produced = self.drain_out(output);
+                let drained = self.out_pos == self.out_buf.len();
+                if drained {
+                    self.done = true;
+                    self.sync_flushing = false;
+                }
+                return Ok(CodecProgress { consumed: 0, produced, finished: drained });
+            }
+            if !self.sync_flushing {
+                if self.level == CompressionLevel::None {
+                    if !self.win.is_empty() {
+                        self.emit_stored_block(false);
+                    }
+                    self.emit_sync_marker();
+                } else {
+                    if !self.win.is_empty() {
+                        if self.pos < self.end {
+                            self.encode_lz77(false, true, usize::MAX);
+                        }
+                        if self.tok_len > 0 {
+                            self.flush_block(false);
+                        }
+                    }
+                    self.emit_sync_marker();
+                }
+                self.sync_flushing = true;
+            }
+            let produced = self.drain_out(output);
+            let drained = self.out_pos == self.out_buf.len();
+            if drained {
+                self.sync_flushing = false;
+            }
+            Ok(CodecProgress { consumed: 0, produced, finished: drained })
+        }
+
         #[inline(always)]
         fn is_finished(&self) -> bool {
             self.done
@@ -2991,7 +3486,7 @@ mod deflate {
                 self.tables[..HASH_SIZE].fill(0);
             }
             self.out_buf.clear();
-            (self.pos, self.end, self.block_raw_start, self.tok_len, self.out_pos, self.bit_buf, self.bit_len, self.finished_encoding, self.done) = (0, 0, 0, 0, 0, 0, 0, false, false);
+            (self.pos, self.end, self.block_raw_start, self.tok_len, self.out_pos, self.bit_buf, self.bit_len, self.finished_encoding, self.sync_flushing, self.done) = (0, 0, 0, 0, 0, 0, 0, false, false, false);
         }
     }
 
@@ -3090,6 +3585,29 @@ mod deflate {
                 }
             }
         }
+
+        #[inline]
+        fn sync_flush(&mut self, hdr: &[u8], output: &mut [u8]) -> Result<CodecProgress, CE> {
+            let mut out_pos = 0usize;
+            loop {
+                match self.state {
+                    WrapperEncState::Header => {
+                        if !emit_fixed(hdr, &mut self.buf_pos, output, &mut out_pos) {
+                            return Ok(CodecProgress { consumed: 0, produced: out_pos, finished: false });
+                        }
+                        self.buf_pos = 0;
+                        self.state = WrapperEncState::Body;
+                    }
+                    WrapperEncState::Body => {
+                        let p = self.deflate.sync_flush(&mut output[out_pos..])?;
+                        return Ok(CodecProgress { consumed: 0, produced: out_pos + p.produced, finished: p.finished });
+                    }
+                    WrapperEncState::Trailer | WrapperEncState::Done => {
+                        return Ok(CodecProgress { consumed: 0, produced: out_pos, finished: true });
+                    }
+                }
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -3172,6 +3690,12 @@ mod deflate {
                     self.core.process(&hdr, input, output, is_eof, &mut self.trailer)
                 }
 
+                fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+                    let level = self.core.deflate.level();
+                    let hdr = ($hdr_expr)(level);
+                    self.core.sync_flush(&hdr, output)
+                }
+
                 #[inline(always)]
                 fn is_finished(&self) -> bool {
                     self.core.is_finished()
@@ -3213,7 +3737,7 @@ pub use deflate::{CompressionLevel, DeflateEncoder, GzipEncoder, ZlibEncoder};
 mod std_io {
     use std::io::{self, ErrorKind, Read, Write};
 
-    use super::{CodecError, StreamCodec};
+    use super::{CodecError, ContentEncodingDecoder, StreamCodec};
     use crate::io::SpillBuf;
 
     const MAX_STALLED_INPUT_BYTES: usize = 64 * 1024;
@@ -3305,8 +3829,22 @@ mod std_io {
             }
         }
 
-        #[inline]
         fn flush(&mut self) -> io::Result<()> {
+            if !self.codec.is_finished() {
+                self.ensure_out();
+                loop {
+                    let p = self.codec.sync_flush(&mut self.out).map_err(invalid_data)?;
+                    if p.produced > 0 {
+                        self.writer.write_all(&self.out[..p.produced])?;
+                    }
+                    if p.finished {
+                        break;
+                    }
+                    if p.produced == 0 {
+                        return Err(io::Error::new(ErrorKind::WriteZero, CodecError::UnexpectedEof));
+                    }
+                }
+            }
             self.writer.flush()
         }
     }
@@ -3345,6 +3883,22 @@ mod std_io {
         #[inline]
         pub fn into_inner(self) -> R {
             self.reader
+        }
+    }
+
+    impl<R> CodecReader<R, ContentEncodingDecoder> {
+        /// Wraps `reader` in a streaming decompression [`CodecReader`] configured from a
+        /// `Content-Encoding` header value using [`super::DEFAULT_MAX_ENCODING_DEPTH`].
+        #[inline]
+        pub fn from_content_encoding(reader: R, content_encoding: &[u8]) -> Result<Self, CodecError> {
+            Ok(Self::new(reader, ContentEncodingDecoder::from_header(content_encoding)?))
+        }
+
+        /// Wraps `reader` in a streaming decompression [`CodecReader`] configured from a
+        /// `Content-Encoding` header value with an explicit maximum stacking depth `max_depth`.
+        #[inline]
+        pub fn from_content_encoding_with_max_depth(reader: R, content_encoding: &[u8], max_depth: usize) -> Result<Self, CodecError> {
+            Ok(Self::new(reader, ContentEncodingDecoder::from_header_with_max_depth(content_encoding, max_depth)?))
         }
     }
 

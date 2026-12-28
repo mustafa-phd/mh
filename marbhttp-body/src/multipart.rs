@@ -3170,7 +3170,7 @@ mod body_builder {
 
     enum QueueItem<E> {
         Bytes(Vec<u8>),
-        Stream(Box<dyn ErasedPartBody<E>>),
+        Stream(Box<dyn ErasedPartBody<E> + Send>),
     }
 
     fn format_content_type(encoder: &MultipartEncoder, kind: MultipartKind) -> String {
@@ -3318,7 +3318,7 @@ mod body_builder {
         #[inline]
         fn push_stream<B>(&mut self, body: B, write_hdr: impl FnOnce(&mut MultipartEncoder, &mut Vec<u8>) -> Result<usize, ME>) -> Result<(), ME>
         where
-            B: Body<Error = E> + 'static,
+            B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
             let hdr_len = write_hdr(&mut self.encoder, tail_buf_mut(&mut self.items))?;
@@ -3329,45 +3329,98 @@ mod body_builder {
         }
 
         /// Adds an in-memory `multipart/form-data` field part (`name` and `value`).
-        pub fn field(mut self, name: &[u8], value: impl Into<Vec<u8>>) -> Result<Self, ME> {
+        pub fn field(self, name: &[u8], value: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            self.field_with_headers(name, value, core::iter::empty())
+        }
+
+        /// Adds an in-memory `multipart/form-data` field part with additional per-part headers.
+        pub fn field_with_headers<'a>(mut self, name: &[u8], value: impl Into<Vec<u8>>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<Self, ME> {
             self.require_form_data()?;
-            self.push_in_memory(value.into(), |enc, buf| enc.start_form_part(name, None, None, [], buf))?;
+            self.push_in_memory(value.into(), |enc, buf| enc.start_form_part(name, None, None, extra_headers, buf))?;
             Ok(self)
         }
 
         /// Adds an in-memory `multipart/form-data` file part with ASCII `filename` and optional `content_type`.
-        pub fn file(mut self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+        pub fn file(self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            self.file_with_headers(name, filename, content_type, core::iter::empty(), data)
+        }
+
+        /// Adds an in-memory `multipart/form-data` file part with ASCII `filename`, optional `content_type`, and additional per-part headers.
+        pub fn file_with_headers<'a>(mut self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
             self.require_form_data()?;
-            self.push_in_memory(data.into(), |enc, buf| enc.start_form_part(name, Some(filename), content_type, [], buf))?;
+            self.push_in_memory(data.into(), |enc, buf| enc.start_form_part(name, Some(filename), content_type, extra_headers, buf))?;
             Ok(self)
         }
 
         /// Adds an in-memory `multipart/form-data` file part with RFC 8187 UTF-8 `filename*` and optional `content_type`.
-        pub fn file_utf8(mut self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+        pub fn file_utf8(self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            self.file_utf8_with_headers(name, filename_utf8, content_type, core::iter::empty(), data)
+        }
+
+        /// Adds an in-memory `multipart/form-data` file part with RFC 8187 UTF-8 `filename*`, optional `content_type`, and additional per-part headers.
+        pub fn file_utf8_with_headers<'a>(
+            mut self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>,
+        ) -> Result<Self, ME> {
             self.require_form_data()?;
-            self.push_in_memory(data.into(), |enc, buf| enc.start_form_part_utf8(name, Some(filename_utf8), content_type, [], buf))?;
+            self.push_in_memory(data.into(), |enc, buf| enc.start_form_part_utf8(name, Some(filename_utf8), content_type, extra_headers, buf))?;
             Ok(self)
         }
 
-        /// Adds a pull-based streaming `multipart/form-data` part backed by any [`Body`].
-        pub fn stream_part<B>(mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, body: B) -> Result<Self, ME>
+        /// Adds a pull-based streaming `multipart/form-data` part backed by any `Send` [`Body`].
+        pub fn stream_part<B>(self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, body: B) -> Result<Self, ME>
         where
-            B: Body<Error = E> + 'static,
+            B: Body<Error = E> + Send + 'static,
+            B::Data: Into<Vec<u8>>,
+        {
+            self.stream_part_with_headers(name, filename, content_type, core::iter::empty(), body)
+        }
+
+        /// Adds a pull-based streaming `multipart/form-data` part with additional per-part headers backed by any `Send` [`Body`].
+        pub fn stream_part_with_headers<'a, B>(mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
+        where
+            B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
             self.require_form_data()?;
-            self.push_stream(body, |enc, buf| enc.start_form_part(name, filename, content_type, [], buf))?;
+            self.push_stream(body, |enc, buf| enc.start_form_part(name, filename, content_type, extra_headers, buf))?;
             Ok(self)
         }
 
-        /// Adds a pull-based streaming `multipart/form-data` part with RFC 8187 UTF-8 `filename*` backed by any [`Body`].
-        pub fn stream_part_utf8<B>(mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, body: B) -> Result<Self, ME>
+        /// Adds a pull-based streaming `multipart/form-data` part with RFC 8187 UTF-8 `filename*` backed by any `Send` [`Body`].
+        pub fn stream_part_utf8<B>(self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, body: B) -> Result<Self, ME>
         where
-            B: Body<Error = E> + 'static,
+            B: Body<Error = E> + Send + 'static,
+            B::Data: Into<Vec<u8>>,
+        {
+            self.stream_part_utf8_with_headers(name, filename_utf8, content_type, core::iter::empty(), body)
+        }
+
+        /// Adds a pull-based streaming `multipart/form-data` part with RFC 8187 UTF-8 `filename*` and additional per-part headers backed by any `Send` [`Body`].
+        pub fn stream_part_utf8_with_headers<'a, B>(
+            mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B,
+        ) -> Result<Self, ME>
+        where
+            B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
             self.require_form_data()?;
-            self.push_stream(body, |enc, buf| enc.start_form_part_utf8(name, filename_utf8, content_type, [], buf))?;
+            self.push_stream(body, |enc, buf| enc.start_form_part_utf8(name, filename_utf8, content_type, extra_headers, buf))?;
+            Ok(self)
+        }
+
+        /// Adds a generic in-memory multipart part with caller-specified `headers` and payload `data`.
+        pub fn part_with_headers<'a>(mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            self.push_in_memory(data.into(), |enc, buf| enc.start_part(headers, buf))?;
+            Ok(self)
+        }
+
+        /// Adds a generic pull-based streaming multipart part with caller-specified `headers` backed by any `Send` [`Body`].
+        pub fn stream_with_headers<'a, B>(mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
+        where
+            B: Body<Error = E> + Send + 'static,
+            B::Data: Into<Vec<u8>>,
+        {
+            self.push_stream(body, |enc, buf| enc.start_part(headers, buf))?;
             Ok(self)
         }
 
@@ -3382,10 +3435,10 @@ mod body_builder {
             Ok(self)
         }
 
-        /// Adds a pull-based streaming `multipart/byteranges` part backed by any [`Body`].
+        /// Adds a pull-based streaming `multipart/byteranges` part backed by any `Send` [`Body`].
         pub fn byterange_stream<B>(mut self, content_type: &[u8], start: u64, end: u64, total: u64, body: B) -> Result<Self, ME>
         where
-            B: Body<Error = E> + 'static,
+            B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
             let expected = self.check_byterange(start, end, total)?;
