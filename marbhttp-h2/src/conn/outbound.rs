@@ -457,7 +457,8 @@ impl H2Connection {
                     Ok(Ok((plen, _, _))) => {
                         let hdr_count = match headers {
                             OutboundHeaders::Pairs(h) => h.len(),
-                            _ => 0,
+                            OutboundHeaders::Head { .. } => usize::MAX,
+                            OutboundHeaders::Modes(_) => 0,
                         };
                         if hdr_count > 0
                             && let Some(ob) = self.outbound.as_deref_mut()
@@ -470,7 +471,7 @@ impl H2Connection {
                         return self.validate_and_write_headers_slow((stream_id, end_stream, kind_tag), headers, precond, hdr_count, &mut val, out);
                     }
                     Ok(Err((p, pbytes))) => {
-                        let prefix_len = if matches!(headers, OutboundHeaders::Pairs(_)) {
+                        let prefix_len = if matches!(headers, OutboundHeaders::Pairs(_) | OutboundHeaders::Head { .. }) {
                             if p > 0
                                 && let Some(ob) = self.outbound.as_deref_mut()
                             {

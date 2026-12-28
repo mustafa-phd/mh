@@ -275,7 +275,7 @@ fn for_each_http2_setting(input: &[u8], max_frame_size: u32, max_bytes: usize, m
     ensure!(dl <= max_frame_size as usize && dl.is_multiple_of(6), H2Error::FrameSizeError);
     for chunk in input.as_chunks::<8>().0 {
         let b = decode_b64url_setting8(chunk)?;
-        let s = Setting { id: SettingId::from_u16(u16::from_be_bytes([b[0], b[1]])), value: u32::from_be_bytes([b[2], b[3], b[4], b[5]]) };
+        let s = Setting::from_bytes(&b);
         s.validate()?;
         on_setting(s, b)?;
     }
@@ -589,13 +589,11 @@ fn classify_h2c_hdr(n: &[u8]) -> H2cHdr {
         2 if is_te_2(n) => H2cHdr::Te,
         4 if _swar::eq_ascii_4(n, 0, b"host") => H2cHdr::Host,
         7 if _swar::eq_ascii_4(n, 0, b"upgr") && _swar::eq_ascii_4(n, 3, b"rade") => H2cHdr::Upgrade,
-        10 if _swar::eq_ascii_8(n, 0, b"connecti") && (u16::from_le_bytes([n[8], n[9]]) | 0x2020) == u16::from_le_bytes(*b"on") => H2cHdr::Conn,
-        10 if n[4] == b'-' && _swar::eq_ascii_4(n, 0, b"keep") && _swar::eq_ascii_4(n, 5, b"aliv") && (n[9] | 0x20) == b'e' => H2cHdr::Drop,
+        10 if _swar::is_connection_10(n, 0) => H2cHdr::Conn,
+        10 if _swar::is_keep_alive_10(n, 0) => H2cHdr::Drop,
         14 if n[4] == b'2' && n[5] == b'-' && _swar::eq_ascii_4(n, 0, b"http") && _swar::eq_ascii_8(n, 6, b"settings") => H2cHdr::Settings,
         14 if _swar::is_content_length_14(n) => H2cHdr::ContentLength,
-        16 if n[5] == b'-' && _swar::eq_ascii_4(n, 0, b"prox") && (n[4] | 0x20) == b'y' && _swar::eq_ascii_8(n, 6, b"connecti") && (u16::from_le_bytes([n[14], n[15]]) | 0x2020) == u16::from_le_bytes(*b"on") => {
-            H2cHdr::Drop
-        }
+        16 if n[5] == b'-' && _swar::eq_ascii_4(n, 0, b"prox") && (n[4] | 0x20) == b'y' && _swar::is_connection_10(n, 6) => H2cHdr::Drop,
         17 if _swar::is_transfer_encoding_17(n) => H2cHdr::TransferEncoding,
         _ => H2cHdr::Keep,
     }

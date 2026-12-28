@@ -303,6 +303,7 @@ pub(super) fn admit_or_init_sig<C, const N: usize>(
 
 pub(super) const CACHE_SLOTS: usize = 8;
 pub(super) const CACHE_RECENT_SIGS: usize = 8;
+const INIT_ORDER: [u8; CACHE_SLOTS] = [0, 1, 2, 3, 4, 5, 6, 7];
 
 pub(super) trait CacheSlot {
     fn empty() -> Self;
@@ -315,6 +316,7 @@ pub(super) struct SlotCache<T: CacheSlot> {
     slots: [T; CACHE_SLOTS],
     pub(super) used: u8,
     pub(super) recent_pos: u8,
+    order: [u8; CACHE_SLOTS],
     pub(super) tags: [u16; CACHE_SLOTS],
     pub(super) recent_sigs: [u64; CACHE_RECENT_SIGS],
 }
@@ -322,22 +324,22 @@ pub(super) struct SlotCache<T: CacheSlot> {
 impl<T: CacheSlot> SlotCache<T> {
     #[inline]
     pub(super) fn new() -> Self {
-        Self { slots: core::array::from_fn(|_| T::empty()), used: 0, recent_pos: 0, tags: [0; CACHE_SLOTS], recent_sigs: [0; CACHE_RECENT_SIGS] }
+        Self { slots: core::array::from_fn(|_| T::empty()), used: 0, recent_pos: 0, order: INIT_ORDER, tags: [0; CACHE_SLOTS], recent_sigs: [0; CACHE_RECENT_SIGS] }
     }
 
     #[inline(always)]
     pub(super) fn mru(&self) -> Option<&T> {
-        (self.used > 0).then_some(&self.slots[0])
-    }
-
-    #[inline(always)]
-    pub(super) fn mru_slot(&self) -> &T {
-        &self.slots[0]
+        (self.used > 0).then(|| &self.slots[self.order[0] as usize])
     }
 
     #[inline(always)]
     pub(super) fn slot(&self, rank: usize) -> &T {
-        &self.slots[rank & (CACHE_SLOTS - 1)]
+        &self.slots[self.order[rank & (CACHE_SLOTS - 1)] as usize]
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_mut(&mut self, rank: usize) -> &mut T {
+        &mut self.slots[self.order[rank & (CACHE_SLOTS - 1)] as usize]
     }
 
     #[inline(always)]
@@ -358,7 +360,7 @@ impl<T: CacheSlot> SlotCache<T> {
     #[inline]
     pub(super) fn promote_to_mru(&mut self, rank: usize) {
         if rank > 0 && rank < self.used as usize {
-            self.slots[..=rank].rotate_right(1);
+            self.order[..=rank].rotate_right(1);
             self.tags[..=rank].rotate_right(1);
         }
     }
@@ -368,16 +370,16 @@ impl<T: CacheSlot> SlotCache<T> {
         let used = self.used as usize;
         if used < CACHE_SLOTS {
             if used > 0 {
-                self.slots[..=used].rotate_right(1);
+                self.order[..=used].rotate_right(1);
                 self.tags[..=used].rotate_right(1);
             }
             self.used = (used + 1) as u8;
         } else {
-            self.slots.rotate_right(1);
+            self.order.rotate_right(1);
             self.tags.rotate_right(1);
         }
         self.tags[0] = tag;
-        &mut self.slots[0]
+        &mut self.slots[self.order[0] as usize]
     }
 
     #[inline]
@@ -387,7 +389,7 @@ impl<T: CacheSlot> SlotCache<T> {
             s.clear_slot();
         }
         if reset_meta {
-            (self.used, self.recent_pos) = (0, 0);
+            (self.used, self.recent_pos, self.order) = (0, 0, INIT_ORDER);
             self.recent_sigs = [0; CACHE_RECENT_SIGS];
         }
     }
