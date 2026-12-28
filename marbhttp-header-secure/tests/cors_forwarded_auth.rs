@@ -580,46 +580,38 @@ fn websocket_rfc6455_codecs_and_typed_headers() {
         assert_eq!(classify_known_header(raw), Some(expected));
     }
 
-    // RFC 6455 Section 1.2 canonical test vector.
+    // RFC 6455 Section 1.2 canonical test vector + key/accept validation edge cases.
     let key = SecWebSocketKey::parse(b"dGhlIHNhbXBsZSBub25jZQ==").unwrap();
     let accept = SecWebSocketAccept::from(key);
-    assert_eq!(accept.as_bytes(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
-    assert_eq!(SecWebSocketAccept::parse(accept.as_bytes()), Ok(accept));
-    assert_eq!(SecWebSocketKey::from_nonce(*b"the sample nonce"), key);
-
-    // Key validation edge cases: length, non-Base64, missing padding, non-canonical trailing bits, CTLs.
-    assert_eq!(SecWebSocketKey::parse(b""), Err(WebSocketError::Empty));
-    for bad in [
-        b"dGhlIHNhbXBsZSBub25jZQ=".as_slice(),
-        b"dGhlIHNhbXBsZSBub25jZQ===",
-        b"dGhlIHNhbXBsZSBub25jZQ=A",
-        b"dGhlIHNhbXBsZSBub25jZR==", // trailing bits != 0 ('R' = 17, 17 & 0x0f != 0)
-        b"dGhlIHNhbXBsZSBub25jZ!== ",
+    assert_eq!((accept.as_bytes(), SecWebSocketAccept::parse(accept.as_bytes()), SecWebSocketKey::from_nonce(*b"the sample nonce")), (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", Ok(accept), key));
+    for (bad, err) in [
+        (b"".as_slice(), WebSocketError::Empty),
+        (b"dGhlIHNhbXBsZSBub25jZQ=", WebSocketError::InvalidKey),
+        (b"dGhlIHNhbXBsZSBub25jZQ===", WebSocketError::InvalidKey),
+        (b"dGhlIHNhbXBsZSBub25jZQ=A", WebSocketError::InvalidKey),
+        (b"dGhlIHNhbXBsZSBub25jZR==", WebSocketError::InvalidKey),
+        (b"dGhlIHNhbXBsZSBub25jZ!== ", WebSocketError::InvalidKey),
+        (b"dGhl\r\nNhbXBsZSBub25jZQ==", WebSocketError::InvalidControlByte),
     ] {
-        assert_eq!(SecWebSocketKey::parse(bad), Err(WebSocketError::InvalidKey), "bad key {bad:?}");
+        assert_eq!(SecWebSocketKey::parse(bad), Err(err), "bad key {bad:?}");
     }
-    assert_eq!(SecWebSocketKey::parse(b"dGhl\r\nNhbXBsZSBub25jZQ=="), Err(WebSocketError::InvalidControlByte));
-    // Accept validation edge cases.
-    assert_eq!(SecWebSocketAccept::parse(b""), Err(WebSocketError::Empty));
-    for bad in [
-        b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo".as_slice(),
-        b"s3pPLMBiTxaQ9kYGzzhZRbK+xOp=", // trailing bits != 0 ('p' = 41, 41 & 3 != 0)
-        b"s3pPLMBiTxaQ9kYGzzhZRbK+xO==",
+    for (bad, err) in [
+        (b"".as_slice(), WebSocketError::Empty),
+        (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo", WebSocketError::InvalidAccept),
+        (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOp=", WebSocketError::InvalidAccept),
+        (b"s3pPLMBiTxaQ9kYGzzhZRbK+xO==", WebSocketError::InvalidAccept),
+        (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo\n", WebSocketError::InvalidControlByte),
     ] {
-        assert_eq!(SecWebSocketAccept::parse(bad), Err(WebSocketError::InvalidAccept), "bad accept {bad:?}");
+        assert_eq!(SecWebSocketAccept::parse(bad), Err(err), "bad accept {bad:?}");
     }
-    assert_eq!(SecWebSocketAccept::parse(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo\n"), Err(WebSocketError::InvalidControlByte));
 
-    // Upgrade header.
+    // Upgrade & Sec-WebSocket-Version headers.
     let up = Upgrade::parse(b"h2c, HTTP/2.0, WebSocket").unwrap();
-    assert!(up.contains_websocket());
-    let protos: Vec<_> = up.iter().collect();
-    assert_eq!(protos, vec![UpgradeProtocol { name: b"h2c", version: None }, UpgradeProtocol { name: b"HTTP", version: Some(b"2.0") }, UpgradeProtocol { name: b"WebSocket", version: None },]);
-    assert!(Upgrade::websocket().contains_websocket());
-    assert!(!Upgrade::parse(b"h2c").unwrap().contains_websocket());
-    assert_eq!(Upgrade::parse(b"   "), Err(WebSocketError::Empty));
+    assert!(up.contains_websocket() && Upgrade::websocket().contains_websocket() && !Upgrade::parse(b"h2c").unwrap().contains_websocket());
+    assert_eq!(up.iter().collect::<Vec<_>>(), vec![UpgradeProtocol { name: b"h2c", version: None }, UpgradeProtocol { name: b"HTTP", version: Some(b"2.0") }, UpgradeProtocol { name: b"WebSocket", version: None }]);
     for (bad, expected) in [
-        (b"HTTP/".as_slice(), WebSocketError::InvalidProtocol),
+        (b"   ".as_slice(), WebSocketError::Empty),
+        (b"HTTP/", WebSocketError::InvalidProtocol),
         (b"/2.0", WebSocketError::InvalidProtocol),
         (b"HTTP/2/3", WebSocketError::InvalidProtocol),
         (b"ws\r\n", WebSocketError::InvalidControlByte),
@@ -627,36 +619,54 @@ fn websocket_rfc6455_codecs_and_typed_headers() {
     ] {
         assert_eq!(Upgrade::parse(bad), Err(expected), "bad upgrade {bad:?}");
     }
-
-    // Sec-WebSocket-Version.
-    assert_eq!(SecWebSocketVersion::parse(b" 13 "), Ok(SecWebSocketVersion::V13));
-    assert_eq!(SecWebSocketVersion::V13.as_bytes(), b"13");
-    for bad in [b"12".as_slice(), b"14", b"13, 8"] {
-        assert_eq!(SecWebSocketVersion::parse(bad), Err(WebSocketError::InvalidVersion));
+    assert_eq!((SecWebSocketVersion::parse(b" 13 "), SecWebSocketVersion::V13.as_bytes()), (Ok(SecWebSocketVersion::V13), b"13".as_slice()));
+    for (bad, err) in [
+        (b"".as_slice(), WebSocketError::Empty),
+        (b"12", WebSocketError::InvalidVersion),
+        (b"14", WebSocketError::InvalidVersion),
+        (b"13, 8", WebSocketError::InvalidVersion),
+        (b"13\r\n", WebSocketError::InvalidControlByte),
+    ] {
+        assert_eq!(SecWebSocketVersion::parse(bad), Err(err));
     }
-    assert_eq!(SecWebSocketVersion::parse(b"13\r\n"), Err(WebSocketError::InvalidControlByte));
-    assert_eq!(SecWebSocketVersion::parse(b""), Err(WebSocketError::Empty));
 
-    // Sec-WebSocket-Protocol + negotiate.
+    // Sec-WebSocket-Protocol + negotiate + Sec-WebSocket-Extensions.
     let sp = SecWebSocketProtocol::parse(b"graphql-ws, chat, superchat").unwrap();
-    assert_eq!(sp.negotiate(&[b"mqtt", b"chat", b"graphql-ws"]), Some(b"graphql-ws".as_slice()));
-    assert_eq!(sp.negotiate(&[b"mqtt", b"superchat"]), Some(b"superchat".as_slice()));
-    assert_eq!(sp.negotiate(&[b"mqtt"]), None);
-    assert_eq!(SecWebSocketProtocol::single(b"chat").unwrap().as_bytes(), b"chat");
-    assert_eq!(SecWebSocketProtocol::single(b"bad proto"), Err(WebSocketError::InvalidSubprotocol));
-    assert_eq!(SecWebSocketProtocol::parse(b"a, , b").unwrap().iter().collect::<Vec<_>>(), vec![b"a".as_slice(), b"b"]);
-    assert_eq!(SecWebSocketProtocol::parse(b"a, bad proto, b"), Err(WebSocketError::InvalidSubprotocol));
-
-    // Sec-WebSocket-Extensions (token + quoted-string params).
+    assert_eq!(
+        (
+            sp.negotiate(&[b"mqtt", b"chat", b"graphql-ws"]),
+            sp.negotiate(&[b"mqtt", b"superchat"]),
+            sp.negotiate(&[b"mqtt"]),
+            SecWebSocketProtocol::single(b"chat").unwrap().as_bytes(),
+            SecWebSocketProtocol::single(b"bad proto"),
+            SecWebSocketProtocol::parse(b"a, , b").unwrap().iter().collect::<Vec<_>>(),
+            SecWebSocketProtocol::parse(b"a, bad proto, b"),
+        ),
+        (Some(b"graphql-ws".as_slice()), Some(b"superchat".as_slice()), None, b"chat".as_slice(), Err(WebSocketError::InvalidSubprotocol), vec![b"a".as_slice(), b"b"], Err(WebSocketError::InvalidSubprotocol))
+    );
     let exts = SecWebSocketExtensions::parse(br#"permessage-deflate; client_max_window_bits; server_max_window_bits="12", x-custom; key="a\"b""#).unwrap();
     let ext_vec: Vec<_> = exts.iter().collect();
-    assert_eq!((ext_vec.len(), ext_vec[0].name, ext_vec[1].name), (2, b"permessage-deflate".as_slice(), b"x-custom".as_slice()));
     let p0: Vec<_> = ext_vec[0].params().collect();
     assert_eq!(
-        (p0.len(), (p0[0].name, p0[0].value, p0[0].quoted), (p0[1].name, p0[1].value, p0[1].quoted)),
-        (2, (b"client_max_window_bits".as_slice(), None, false), (b"server_max_window_bits".as_slice(), Some(b"12".as_slice()), true))
+        (
+            ext_vec.len(),
+            ext_vec[0].name,
+            ext_vec[1].name,
+            p0.len(),
+            (p0[0].name, p0[0].value, p0[0].quoted),
+            (p0[1].name, p0[1].value, p0[1].quoted),
+            SecWebSocketExtensions::parse(b"permessage-deflate; bad=\"unterminated")
+        ),
+        (
+            2,
+            b"permessage-deflate".as_slice(),
+            b"x-custom".as_slice(),
+            2,
+            (b"client_max_window_bits".as_slice(), None, false),
+            (b"server_max_window_bits".as_slice(), Some(b"12".as_slice()), true),
+            Err(WebSocketError::InvalidExtension)
+        )
     );
-    assert_eq!(SecWebSocketExtensions::parse(b"permessage-deflate; bad=\"unterminated"), Err(WebSocketError::InvalidExtension));
 
     // Encode into SliceSink + transactional overflow check.
     let mut tiny = [0u8; 4];

@@ -85,6 +85,8 @@ pub use http1_encode::{encode_http1_request_head_map, encode_http1_request_head_
 pub use known_header::{classify_known_header, is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 pub use priority::{sfv, ExtensiblePriority};
 pub use range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
+#[doc(hidden)]
+pub use sink::write_atomic;
 #[cfg(feature = "alloc")]
 pub use sink::BoundedVecSink;
 pub use sink::{as_dyn_sink, ByteSink, DynSinkRef, SinkOverflow, SliceSink};

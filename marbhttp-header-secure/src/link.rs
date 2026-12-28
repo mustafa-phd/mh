@@ -16,7 +16,7 @@ use crate::{
     _swar::{find_byte_from_swar, scan_quoted_end, word_has_mask},
     doc_enum, ensure, eq_ascii_ci_fast, impl_error_display, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
-    skip_ows, trim_ows, ByteSink, KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName,
+    skip_ows, trim_ows, ByteSink, SinkOverflow,
 };
 
 doc_enum! { /// Error returned when parsing or encoding an RFC 8288 `Link` header value.
@@ -435,20 +435,6 @@ impl<'a> Link<'a> {
             s.try_extend_from_slice(self.raw)?;
             Ok(())
         })
-    }
-}
-
-impl<'a> TypedHeader<'a> for Link<'a> {
-    type DecodeError = LinkError;
-    type EncodeError = LinkError;
-    const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::Link);
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
     }
 }
 

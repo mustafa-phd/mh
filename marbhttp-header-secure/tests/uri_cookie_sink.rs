@@ -521,32 +521,24 @@ fn sfv_rfc9651_parse_and_encode() {
 fn vec_bytesink_try_claim_slice_and_rollback() {
     use marbhttp_header_secure::{auth::encode_basic, encode_http1_request_head, huffman, ByteSink, SecureConfig};
     let mut v = Vec::new();
-    assert_eq!(v.try_claim_slice(0).map(|s| s.len()), Some(0));
-    assert!(v.is_empty());
+    assert_eq!((v.try_claim_slice(0).map(|s| s.len()), v.is_empty()), (Some(0), true));
     v.try_claim_slice(4).unwrap().copy_from_slice(b"HEAD");
     v.try_claim_slice(3).unwrap().copy_from_slice(b" / ");
-    assert_eq!(v.as_slice(), b"HEAD / ");
-    assert!(v.try_claim_slice(usize::MAX).is_none());
-    assert_eq!(v.as_slice(), b"HEAD / ");
+    assert_eq!((v.try_claim_slice(usize::MAX).is_none(), v.as_slice()), (true, b"HEAD / ".as_slice()));
     // Transactional rollback on Vec<u8> via public encoders:
-    assert_eq!(encode_basic(b"bad:user", b"pw", &mut v), Err(marbhttp_header_secure::auth::AuthError::InvalidSyntax));
     assert_eq!(
-        encode_http1_request_head(b"GET", b"/bad\r\n", &[(b"host", b"example.com")], &SecureConfig::default(), &mut v),
-        Err(marbhttp_header_secure::Http1EncodeError::Security(marbhttp_header_secure::SecureError::MalformedRequestTarget))
+        (encode_basic(b"bad:user", b"pw", &mut v), encode_http1_request_head(b"GET", b"/bad\r\n", &[(b"host", b"example.com")], &SecureConfig::default(), &mut v), v.as_slice()),
+        (Err(marbhttp_header_secure::auth::AuthError::InvalidSyntax), Err(marbhttp_header_secure::Http1EncodeError::Security(marbhttp_header_secure::SecureError::MalformedRequestTarget)), b"HEAD / ".as_slice())
     );
-    assert_eq!(v.as_slice(), b"HEAD / ");
-    let mut enc = Vec::new();
+    let (mut enc, mut auth_out, mut huff, mut dec) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let n = encode_http1_request_head(b"GET", b"/v1/items", &[(b"host", b"example.com"), (b"accept", b"application/json")], &SecureConfig::default(), &mut enc).unwrap();
-    assert_eq!(n, enc.len());
-    assert_eq!(enc, b"GET /v1/items HTTP/1.1\r\nhost: example.com\r\naccept: application/json\r\n\r\n");
-    let mut auth_out = Vec::new();
     let an = encode_basic(b"aladdin", b"opensesame", &mut auth_out).unwrap();
-    assert_eq!((an, auth_out.as_slice()), (auth_out.len(), b"Basic YWxhZGRpbjpvcGVuc2VzYW1l".as_slice()));
-    let mut huff = Vec::new();
     huffman::huffman_encode_into(b"www.example.com", &mut huff).unwrap();
-    let mut dec = Vec::new();
     huffman::huffman_decode(&huff, &mut dec, 64).unwrap();
-    assert_eq!(dec, b"www.example.com");
+    assert_eq!(
+        (n, enc.as_slice(), an, auth_out.as_slice(), dec.as_slice()),
+        (enc.len(), b"GET /v1/items HTTP/1.1\r\nhost: example.com\r\naccept: application/json\r\n\r\n".as_slice(), auth_out.len(), b"Basic YWxhZGRpbjpvcGVuc2VzYW1l".as_slice(), b"www.example.com".as_slice())
+    );
 }
 
 mod uri_rfc_guards {
@@ -1045,18 +1037,23 @@ mod uri_rfc_guards {
         use marbhttp_header_secure::{SinkOverflow, SliceSink};
 
         // Zero-copy borrowed fast path when all bytes are in EncodeSet.
-        let clean = b"azAZ09-._~";
-        let mut buf = [0u8; 64];
-        assert_eq!(percent_encoded_len(clean, EncodeSet::Unreserved), clean.len());
-        assert_eq!(percent_encode(clean, EncodeSet::Unreserved, &mut SliceSink::new(&mut buf)), Ok(Decoded::Borrowed(clean.as_slice())));
-        assert_eq!(percent_encode_slice(clean, EncodeSet::Unreserved, &mut buf), Ok(clean.as_slice()));
-        assert!(matches!(percent_encode_cow(clean, EncodeSet::Unreserved), std::borrow::Cow::Borrowed(s) if s == clean));
+        let (clean, mut buf) = (b"azAZ09-._~", [0u8; 64]);
+        assert_eq!(
+            (
+                percent_encoded_len(clean, EncodeSet::Unreserved),
+                percent_encode(clean, EncodeSet::Unreserved, &mut SliceSink::new(&mut buf)),
+                percent_encode_slice(clean, EncodeSet::Unreserved, &mut buf),
+                matches!(percent_encode_cow(clean, EncodeSet::Unreserved), std::borrow::Cow::Borrowed(s) if s == clean)
+            ),
+            (clean.len(), Ok(Decoded::Borrowed(clean.as_slice())), Ok(clean.as_slice()), true)
+        );
 
         // Character set differences across all 5 EncodeSet variants.
-        let sample = b"a b/c?d:e@f!$&'()*+,;=%\x00\xFF";
-        let mut out = Vec::new();
-        assert_eq!((percent_encode(sample, EncodeSet::Unreserved, &mut out), out.len()), (Ok(Decoded::Written(out.len())), percent_encoded_len(sample, EncodeSet::Unreserved)));
-        assert_eq!(out, b"a%20b%2Fc%3Fd%3Ae%40f%21%24%26%27%28%29%2A%2B%2C%3B%3D%25%00%FF");
+        let (sample, mut out) = (b"a b/c?d:e@f!$&'()*+,;=%\x00\xFF", Vec::new());
+        assert_eq!(
+            (percent_encode(sample, EncodeSet::Unreserved, &mut out), out.len(), out.as_slice()),
+            (Ok(Decoded::Written(out.len())), percent_encoded_len(sample, EncodeSet::Unreserved), b"a%20b%2Fc%3Fd%3Ae%40f%21%24%26%27%28%29%2A%2B%2C%3B%3D%25%00%FF".as_slice())
+        );
         for (set, exp) in [
             (EncodeSet::PathSegment, b"a%20b%2Fc%3Fd:e@f!$&'()*+,;=%25%00%FF".as_slice()),
             (EncodeSet::Path, b"a%20b/c%3Fd:e@f!$&'()*+,;=%25%00%FF"),
@@ -1066,21 +1063,24 @@ mod uri_rfc_guards {
             assert_eq!(percent_encode_cow(sample, set).as_ref(), exp);
         }
 
-        // Overflow rollback on SliceSink.
+        // Overflow rollback on SliceSink + WHATWG form_decode.
         let mut tiny = [0u8; 4];
         let mut sink = SliceSink::new(&mut tiny);
         assert_eq!((percent_encode(b"a b", EncodeSet::Unreserved, &mut sink), sink.as_slice().len()), (Err(SinkOverflow), 0));
-
-        // WHATWG form_decode: '+' -> ' ', '%2B' -> '+', zero-copy borrowed when clean, percent_decode keeps '+' literal.
-        assert_eq!(form_decode(b"hello_world", &mut SliceSink::new(&mut buf)), Ok(Decoded::Borrowed(b"hello_world".as_slice())));
-        assert!(matches!(form_decode_cow(b"hello_world"), Ok(std::borrow::Cow::Borrowed(b"hello_world"))));
-        assert_eq!(form_decode_slice(b"a+b%2Bc%20d", &mut buf), Ok(b"a b+c d".as_slice()));
-        assert_eq!(form_decode_cow(b"a+b%2Bc+d").unwrap().as_ref(), b"a b+c d");
-        assert_eq!(percent_decode_slice(b"a+b%2Bc", &mut buf), Ok(b"a+b+c".as_slice()));
+        assert_eq!(
+            (
+                form_decode(b"hello_world", &mut SliceSink::new(&mut [0u8; 64])),
+                matches!(form_decode_cow(b"hello_world"), Ok(std::borrow::Cow::Borrowed(b"hello_world"))),
+                form_decode_slice(b"a+b%2Bc%20d", &mut [0u8; 64]).map(<[u8]>::to_vec),
+                form_decode_cow(b"a+b%2Bc+d").unwrap().as_ref(),
+                percent_decode_slice(b"a+b%2Bc", &mut buf),
+                form_decode_slice(b"a+b+c", &mut tiny)
+            ),
+            (Ok(Decoded::Borrowed(b"hello_world".as_slice())), true, Ok(b"a b+c d".to_vec()), b"a b+c d".as_slice(), Ok(b"a+b+c".as_slice()), Err(UriNormalizeError::BufferTooSmall))
+        );
         for &(raw, err) in &[(b"a%ZZb".as_slice(), UriNormalizeError::InvalidPercentEncoding), (b"a%00b", UriNormalizeError::EmbeddedNul), (b"a\0b", UriNormalizeError::EmbeddedNul)] {
             assert_eq!(form_decode_slice(raw, &mut buf), Err(err));
         }
-        assert_eq!(form_decode_slice(b"a+b+c", &mut tiny), Err(UriNormalizeError::BufferTooSmall));
 
         // SIMD/SWAR boundary lengths (0, 7, 8, 15, 16, 17, 31, 32, 33) across all 5 EncodeSets & rare safe bytes.
         let mut big = [0u8; 128];

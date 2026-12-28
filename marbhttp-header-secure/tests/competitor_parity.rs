@@ -249,32 +249,23 @@ mod alloc_tests {
         assert!(map.capacity() >= 8);
         map.reserve(16);
         assert!(map.capacity() >= 16);
-
-        map.append(KnownHeader::SetCookie, b"a=1").unwrap();
-        map.append(KnownHeader::SetCookie, b"b=2").unwrap();
-        map.append(KnownHeader::SetCookie, b"c=3").unwrap();
-        map.append(b"X-Multi", b"m1").unwrap();
-        map.append(b"X-Multi", b"m2").unwrap();
-
-        // take_first removes only the first value and keeps remaining values & key visibility
-        assert_eq!((map.take_first(KnownHeader::SetCookie), map.get(KnownHeader::SetCookie)), (Some(b"a=1".to_vec()), Some(b"b=2".as_slice())));
-        assert_eq!(map.get_all(KnownHeader::SetCookie).collect::<Vec<_>>(), vec![b"b=2".as_slice(), b"c=3"]);
-        assert!(map.keys().any(|k| k.eq_ignore_ascii_case(b"set-cookie")));
-
-        // remove_all removes all remaining values in insertion order
+        for (k, v) in [(b"Set-Cookie".as_slice(), b"a=1".as_slice()), (b"Set-Cookie", b"b=2"), (b"Set-Cookie", b"c=3"), (b"X-Multi", b"m1"), (b"X-Multi", b"m2")] {
+            map.append(k, v).unwrap();
+        }
+        assert_eq!(
+            (map.take_first(KnownHeader::SetCookie), map.get(KnownHeader::SetCookie), map.get_all(KnownHeader::SetCookie).collect::<Vec<_>>(), map.keys().any(|k| k.eq_ignore_ascii_case(b"set-cookie"))),
+            (Some(b"a=1".to_vec()), Some(b"b=2".as_slice()), vec![b"b=2".as_slice(), b"c=3"], true)
+        );
         assert_eq!((map.remove_all(KnownHeader::SetCookie), map.contains_key(KnownHeader::SetCookie), map.remove_all(KnownHeader::SetCookie).is_empty()), (vec![b"b=2".to_vec(), b"c=3".to_vec()], false, true));
+        assert_eq!(
+            (map.take_first(b"x-multi"), map.get(b"X-Multi").map(<[u8]>::to_vec), map.take_first(b"X-Multi"), map.contains_key(b"x-multi")),
+            (Some(b"m1".to_vec()), Some(b"m2".to_vec()), Some(b"m2".to_vec()), false)
+        );
 
-        // take_first on custom multi-value header
-        assert_eq!((map.take_first(b"x-multi"), map.get(b"X-Multi")), (Some(b"m1".to_vec()), Some(b"m2".as_slice())));
-        assert_eq!((map.take_first(b"X-Multi"), map.contains_key(b"x-multi")), (Some(b"m2".to_vec()), false));
-
-        // remove_value returns first value and removes all entries for key
         for v in [b"first".as_slice(), b"second"] {
             map.append(b"X-Drop", v).unwrap();
         }
         assert_eq!((map.remove_value(b"x-drop"), map.contains_key(b"x-drop"), map.remove_value(b"x-drop")), (Some(b"first".to_vec()), false, None));
-
-        // Existing remove -> bool stays 100% compatible
         map.insert(KnownHeader::Host, b"example.com").unwrap();
         assert!(map.remove(KnownHeader::Host) && !map.remove(KnownHeader::Host));
 
@@ -285,95 +276,77 @@ mod alloc_tests {
         });
         assert_eq!(map.get_all(b"X-Tag").collect::<Vec<_>>(), vec![b"v1".as_slice(), b"v2"]);
         let Entry::Occupied(occ) = map.entry(b"x-tag") else { panic!("expected occupied entry") };
-        assert_eq!(occ.remove_all(), vec![b"v1".to_vec(), b"v2".to_vec()]);
-        assert!(!map.contains_key(b"x-tag"));
-
+        assert_eq!((occ.remove_all(), map.contains_key(b"x-tag")), (vec![b"v1".to_vec(), b"v2".to_vec()], false));
         map.insert(KnownHeader::Accept, b"text/plain").unwrap();
         let Entry::Occupied(occ) = map.entry(KnownHeader::Accept) else { panic!("expected occupied entry") };
         assert_eq!(occ.remove_value(), b"text/plain".to_vec());
 
-        // shrink_to_fit compacts and releases spare capacity
+        // shrink_to_fit, IntoIterator, FromIterator, Extend, try_from_iter, try_extend
         for i in 0..32u8 {
             map.append(b"X-Tmp", [b'a' + (i % 26)]).unwrap();
         }
         map.remove(b"x-tmp");
         map.insert(KnownHeader::Host, b"keep.example").unwrap();
         map.shrink_to_fit();
-        assert_eq!(map.len(), 1);
-        assert_eq!(map.get(KnownHeader::Host), Some(b"keep.example".as_slice()));
+        assert_eq!((map.len(), map.get(KnownHeader::Host)), (1, Some(b"keep.example".as_slice())));
+        assert_eq!(map.into_iter().collect::<Vec<_>>(), vec![(b"host".to_vec(), b"keep.example".to_vec())]);
 
-        // IntoIterator for HeaderMap (owned)
-        let owned_pairs: Vec<(Vec<u8>, Vec<u8>)> = map.into_iter().collect();
-        assert_eq!(owned_pairs, vec![(b"host".to_vec(), b"keep.example".to_vec())]);
-
-        // FromIterator & Extend (skips invalid without panicking)
         let collected: HeaderMap = [(b"Host".as_slice(), b"ex.com".as_slice()), (b"Bad\r\nName", b"v"), (b"X-Ok", b"1")].into_iter().collect();
-        assert_eq!(collected.len(), 2);
-        assert_eq!(collected.get(KnownHeader::Host), Some(b"ex.com".as_slice()));
-        assert_eq!(collected.get(b"x-ok"), Some(b"1".as_slice()));
-
         let mut ext_map = HeaderMap::new();
         ext_map.extend([(KnownHeader::Server, b"mh".as_slice()), (KnownHeader::Date, b"bad\r\nval")]);
-        assert_eq!(ext_map.len(), 1);
-        assert_eq!(ext_map.get(KnownHeader::Server), Some(b"mh".as_slice()));
-
-        // try_from_iter & atomic try_extend
+        assert_eq!(
+            (collected.len(), collected.get(KnownHeader::Host), collected.get(b"x-ok"), ext_map.len(), ext_map.get(KnownHeader::Server)),
+            (2, Some(b"ex.com".as_slice()), Some(b"1".as_slice()), 1, Some(b"mh".as_slice()))
+        );
         let built = HeaderMap::try_from_iter([(KnownHeader::Host, b"a.test".as_slice()), (KnownHeader::Accept, b"*/*")]).unwrap();
-        assert_eq!(built.len(), 2);
-        assert!(matches!(HeaderMap::try_from_iter([(b"X-Ok".as_slice(), b"1".as_slice()), (b"X-Bad", b"v\r\n")]), Err(SecureError::MalformedHeaderValue)));
-
         let mut atomic = built.clone();
-        assert!(atomic.try_extend([(b"X-New".as_slice(), b"ok".as_slice()), (b"X-Bad", b"nope\n")]).is_err());
-        assert_eq!(atomic, built);
+        assert!(
+            built.len() == 2
+                && matches!(HeaderMap::try_from_iter([(b"X-Ok".as_slice(), b"1".as_slice()), (b"X-Bad", b"v\r\n")]), Err(SecureError::MalformedHeaderValue))
+                && atomic.try_extend([(b"X-New".as_slice(), b"ok".as_slice()), (b"X-Bad", b"nope\n")]).is_err()
+                && atomic == built
+        );
     }
 
     #[test]
     fn request_and_response_head_eq_and_typed_getters() {
         let req1 = RequestHead::new(b"GET", b"/items").unwrap().header(KnownHeader::Host, b"api.example").unwrap().header(b"X-Id", b"42").unwrap();
         let req2 = RequestHead::new(b"GET", b"/items").unwrap().header(b"X-Id", b"42").unwrap().header(KnownHeader::Host, b"api.example").unwrap();
-        assert_eq!(req1, req2);
-        assert_eq!(req1.get_header(KnownHeader::Host), Some(b"api.example".as_slice()));
-        assert_eq!(req1.get_header_str(b"x-id"), Some(Ok("42")));
-        assert_eq!(req1.get_all_headers(KnownHeader::Host).collect::<Vec<_>>(), vec![b"api.example".as_slice()]);
-
-        let req_diff = RequestHead::new(b"POST", b"/items").unwrap().header(KnownHeader::Host, b"api.example").unwrap();
-        assert_ne!(req1, req_diff);
+        assert!(req1 == req2 && req1 != RequestHead::new(b"POST", b"/items").unwrap().header(KnownHeader::Host, b"api.example").unwrap());
+        assert_eq!(
+            (req1.get_header(KnownHeader::Host), req1.get_header_str(b"x-id"), req1.get_all_headers(KnownHeader::Host).collect::<Vec<_>>()),
+            (Some(b"api.example".as_slice()), Some(Ok("42")), vec![b"api.example".as_slice()])
+        );
 
         let hsts = StrictTransportSecurity { max_age: 31_536_000, include_sub_domains: true, preload: false };
         let resp1 = ResponseHead::new(200).unwrap().typed_header(&hsts).unwrap();
         let resp2 = ResponseHead::new(200).unwrap().header(KnownHeader::StrictTransportSecurity, b"max-age=31536000; includeSubDomains").unwrap();
-        assert_eq!(resp1, resp2);
-        assert_eq!(resp1.typed_try_get::<StrictTransportSecurity>(), Ok(Some(hsts)));
-        assert_eq!(resp1.typed_get::<StrictTransportSecurity>(), Some(Ok(hsts)));
-        assert_eq!(resp1.typed_get_all::<StrictTransportSecurity>().collect::<Vec<_>>(), vec![Ok(hsts)]);
-
-        let resp_diff = ResponseHead::new(404).unwrap();
-        assert_ne!(resp1, resp_diff);
+        assert!(resp1 == resp2 && resp1 != ResponseHead::new(404).unwrap());
+        assert_eq!(
+            (resp1.typed_try_get::<StrictTransportSecurity>(), resp1.typed_get::<StrictTransportSecurity>(), resp1.typed_get_all::<StrictTransportSecurity>().collect::<Vec<_>>()),
+            (Ok(Some(hsts)), Some(Ok(hsts)), vec![Ok(hsts)])
+        );
     }
 
     #[test]
     fn query_builder_and_content_disposition_to_string() {
         let mut qb = QueryBuilder::with_capacity(32);
         qb.pair("q", "a & b").unwrap().flag("pretty").unwrap().pair("city", "München").unwrap();
-        assert_eq!(qb.as_str(), "q=a%20%26%20b&pretty&city=M%C3%BCnchen");
-        assert_eq!(qb.to_string(), "q=a%20%26%20b&pretty&city=M%C3%BCnchen");
+        assert_eq!((qb.to_string(), qb.pair("evil", "1\r\nX: 2")), ("q=a%20%26%20b&pretty&city=M%C3%BCnchen".to_string(), Err(UriBuildError::InvalidControlByte)));
+        assert_eq!(
+            (qb.as_str(), UriBuilder::new().path(b"/search").query(qb.as_bytes()).build_vec().unwrap(), QueryBuilder::new().append_pair("k", "v").unwrap().append_flag("f").unwrap().into_string()),
+            ("q=a%20%26%20b&pretty&city=M%C3%BCnchen", b"/search?q=a%20%26%20b&pretty&city=M%C3%BCnchen".to_vec(), "k=v&f".to_string())
+        );
 
-        // Rejects CTL atomically without mutating existing buffer
-        assert_eq!(qb.pair("evil", "1\r\nX: 2"), Err(UriBuildError::InvalidControlByte));
-        assert_eq!(qb.as_str(), "q=a%20%26%20b&pretty&city=M%C3%BCnchen");
-
-        // Integrates cleanly with UriBuilder
-        let uri = UriBuilder::new().path(b"/search").query(qb.as_bytes()).build_vec().unwrap();
-        assert_eq!(uri, b"/search?q=a%20%26%20b&pretty&city=M%C3%BCnchen");
-
-        let qb2 = QueryBuilder::new().append_pair("k", "v").unwrap().append_flag("f").unwrap();
-        assert_eq!(qb2.into_string(), "k=v&f");
-
-        // ContentDisposition::encode_to_string and encode_with_filename_utf8_to_string
         let cd = ContentDisposition::form_data().with_name(b"avatar").with_filename(b"pic.png");
-        assert_eq!(cd.encode_to_string().unwrap(), "form-data; name=\"avatar\"; filename=\"pic.png\"");
-        assert_eq!(cd.encode_with_filename_utf8_to_string(Some(b"fr"), "été.png").unwrap(), "form-data; name=\"avatar\"; filename=\"pic.png\"; filename*=UTF-8'fr'%C3%A9t%C3%A9.png");
-        assert_eq!(cd.encode_with_filename_utf8_to_string(None, "bad\r\n.png"), Err(DispositionError::ControlChar));
+        assert_eq!(
+            (cd.encode_to_string(), cd.encode_with_filename_utf8_to_string(Some(b"fr"), "été.png"), cd.encode_with_filename_utf8_to_string(None, "bad\r\n.png")),
+            (
+                Ok("form-data; name=\"avatar\"; filename=\"pic.png\"".to_string()),
+                Ok("form-data; name=\"avatar\"; filename=\"pic.png\"; filename*=UTF-8'fr'%C3%A9t%C3%A9.png".to_string()),
+                Err(DispositionError::ControlChar)
+            )
+        );
     }
 }
 

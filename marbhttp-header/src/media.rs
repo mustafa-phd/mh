@@ -1557,7 +1557,7 @@ fn validate_token_field(s: &[u8], invalid_err: MediaTypeBuildError) -> Result<()
 fn write_media_head_dyn(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
     validate_token_field(ty, MediaTypeBuildError::InvalidType)?;
     validate_token_field(subtype, MediaTypeBuildError::InvalidSubtype)?;
-    crate::uri::write_atomic(out, |o| {
+    marbhttp_header_secure::write_atomic(out, |o| {
         o.try_extend_from_slice(ty)?;
         o.try_push(b'/')?;
         o.try_extend_from_slice(subtype)?;
@@ -1569,7 +1569,7 @@ fn write_media_head_dyn(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink
 #[inline(never)]
 fn write_media_param_dyn(name: &[u8], value: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
     validate_token_field(name, MediaTypeBuildError::InvalidParamName)?;
-    crate::uri::write_atomic(out, |o| {
+    marbhttp_header_secure::write_atomic(out, |o| {
         o.try_extend_from_slice(b"; ")?;
         o.try_extend_from_slice(name)?;
         o.try_push(b'=')?;
@@ -1673,7 +1673,7 @@ impl<'a, S: crate::ByteSink + ?Sized> MediaTypeBuilder<'a, S> {
 
 #[inline(never)]
 fn encode_media_type_dyn(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn crate::ByteSink) -> Result<usize, MediaTypeBuildError> {
-    crate::uri::write_atomic(out, |o| {
+    marbhttp_header_secure::write_atomic(out, |o| {
         write_media_head_dyn(ty, subtype, o)?;
         for &(k, v) in params {
             write_media_param_dyn(k, v, o)?;

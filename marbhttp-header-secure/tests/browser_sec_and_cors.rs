@@ -164,9 +164,13 @@ fn cors_policy_edge_cases_error_variants_and_preindexed_tables() {
 
     // Uncovered CorsRejectReason variants: InvalidOrigin, MissingRequestMethod, InvalidRequestMethod, InvalidRequestHeaders.
     assert_eq!(open.evaluate_actual(Some(b"not-an-origin")), Err(CorsRejectReason::InvalidOrigin));
-    assert_eq!(open.evaluate_preflight(Some(b"https://app.example.com"), None, None), Err(CorsRejectReason::MissingRequestMethod));
-    assert_eq!(open.evaluate_preflight(Some(b"https://app.example.com"), Some(b"BAD METHOD"), None), Err(CorsRejectReason::InvalidRequestMethod));
-    assert_eq!(open.evaluate_preflight(Some(b"https://app.example.com"), Some(b"GET"), Some(b"Bad Header")), Err(CorsRejectReason::InvalidRequestHeaders));
+    for (method, hdrs, err) in [
+        (None, None, CorsRejectReason::MissingRequestMethod),
+        (Some(b"BAD METHOD".as_slice()), None, CorsRejectReason::InvalidRequestMethod),
+        (Some(b"GET"), Some(b"Bad Header".as_slice()), CorsRejectReason::InvalidRequestHeaders),
+    ] {
+        assert_eq!(open.evaluate_preflight(Some(b"https://app.example.com"), method, hdrs), Err(err));
+    }
 
     // Pre-indexed 128-origin allowlist + with_seed + >8 / >64 custom header allowlist + PartialEq / Debug.
     let origin_strs: Vec<String> = (0..128).map(|i| format!("https://tenant{i:03}.example.com")).collect();
@@ -176,13 +180,12 @@ fn cors_policy_edge_cases_error_variants_and_preindexed_tables() {
 
     let pol = CorsPolicy::new(CorsAllowedOrigins::List(&origin_refs)).with_methods(methods).with_headers(&hdr_refs);
     let pol_seeded = pol.with_seed(0xdead_beef_cafe_babe);
-    assert_eq!(pol, pol_seeded);
-    assert!(format!("{pol:?}").contains("CorsPolicy"));
+    assert!(pol == pol_seeded && format!("{pol:?}").contains("CorsPolicy"));
 
     for p in [&pol, &pol_seeded] {
-        assert!(p.evaluate_actual(Some(b"https://tenant000.example.com")).is_ok());
-        assert!(p.evaluate_actual(Some(b"HTTPS://TENANT064.EXAMPLE.COM")).is_ok());
-        assert!(p.evaluate_actual(Some(b"https://tenant127.example.com")).is_ok());
+        for ok_o in [b"https://tenant000.example.com".as_slice(), b"HTTPS://TENANT064.EXAMPLE.COM", b"https://tenant127.example.com"] {
+            assert!(p.evaluate_actual(Some(ok_o)).is_ok());
+        }
         assert_eq!(p.evaluate_actual(Some(b"https://tenant128.example.com")), Err(CorsRejectReason::OriginNotAllowed));
         assert!(p.evaluate_preflight(Some(b"https://tenant127.example.com"), Some(b"POST"), Some(b"x-tenant-hdr-00, X-Tenant-Hdr-71")).is_ok());
         assert_eq!(p.evaluate_preflight(Some(b"https://tenant127.example.com"), Some(b"POST"), Some(b"x-tenant-hdr-99")), Err(CorsRejectReason::HeaderNotAllowed));
@@ -205,34 +208,35 @@ fn uncovered_public_apis_and_error_variants() {
     use marbhttp_header_secure::websocket::{SecWebSocketAccept, SecWebSocketKey, SecWebSocketVersion};
     use marbhttp_header_secure::{validate_preparsed_request_headers, validate_request_headers_strict, SecureConfig, TypedHeaderName};
 
-    // varint: decode_varint_minimal, encode_varint_into, VarIntError::NonMinimal
+    // varint, capsule, range, typed & HeaderIndex::typed_get_combined
     let mut vbuf = [0u8; 16];
     let mut vsink = SliceSink::new(&mut vbuf);
-    assert_eq!(encode_varint_into(42, &mut vsink), Ok(1));
-    assert_eq!(encode_varint_into(16_384, &mut vsink), Ok(4));
-    assert_eq!(decode_varint_minimal(&vsink.as_slice()[..1]), Ok((42, 1)));
-    assert_eq!(decode_varint_minimal(&vsink.as_slice()[1..]), Ok((16_384, 4)));
-    assert_eq!(decode_varint_minimal(&[0x40, 0x25]), Err(VarIntError::NonMinimal));
-
-    // capsule: VarIntOverflow
-    let mut chdr = [0u8; 16];
-    assert_eq!(encode_raw_capsule_header(MAX_VARINT + 1, 0, &mut chdr), Err(CapsuleCodecError::VarIntOverflow));
-
-    // range: ResolvedByteRange::content_range, ContentRange::unsatisfied, RangeError variants
-    let r = ResolvedByteRange { start: 10, end: 29 };
-    assert_eq!(r.content_range(Some(100)), ContentRange::Bytes { start: 10, end: 29, complete_len: Some(100) });
-    assert_eq!(ContentRange::unsatisfied(100), ContentRange::Unsatisfied { complete_len: 100 });
-    assert_eq!(parse_content_range(b"items 0-5/10"), Err(RangeError::InvalidUnit));
-    assert_eq!(RangeError::TooManyRanges.to_string(), "too many byte ranges");
-    assert_eq!(RangeError::TooManyOverlaps.to_string(), "too many overlapping byte ranges");
-
-    // typed & HeaderIndex::typed_get_combined
-    assert_eq!(TypedHeaderName::Known(KnownHeader::Host).as_known(), Some(KnownHeader::Host));
-    assert_eq!(TypedHeaderName::Custom(b"x-foo").as_known(), None);
+    assert_eq!((encode_varint_into(42, &mut vsink), encode_varint_into(16_384, &mut vsink)), (Ok(1), Ok(4)));
+    assert_eq!((decode_varint_minimal(&vsink.as_slice()[..1]), decode_varint_minimal(&vsink.as_slice()[1..]), decode_varint_minimal(&[0x40, 0x25])), (Ok((42, 1)), Ok((16_384, 4)), Err(VarIntError::NonMinimal)));
+    assert_eq!(encode_raw_capsule_header(MAX_VARINT + 1, 0, &mut [0u8; 16]), Err(CapsuleCodecError::VarIntOverflow));
+    assert_eq!(
+        (
+            ResolvedByteRange { start: 10, end: 29 }.content_range(Some(100)),
+            ContentRange::unsatisfied(100),
+            parse_content_range(b"items 0-5/10"),
+            RangeError::TooManyRanges.to_string(),
+            RangeError::TooManyOverlaps.to_string(),
+            TypedHeaderName::Known(KnownHeader::Host).as_known(),
+            TypedHeaderName::Custom(b"x-foo").as_known(),
+        ),
+        (
+            ContentRange::Bytes { start: 10, end: 29, complete_len: Some(100) },
+            ContentRange::Unsatisfied { complete_len: 100 },
+            Err(RangeError::InvalidUnit),
+            "too many byte ranges".to_string(),
+            "too many overlapping byte ranges".to_string(),
+            Some(KnownHeader::Host),
+            None,
+        )
+    );
     let raw = b"Priority: u=4\r\nPriority: i\r\n";
     let hdrs = [Header { name: Span { off: 0, len: 8 }, value: Span { off: 10, len: 3 } }, Header { name: Span { off: 15, len: 8 }, value: Span { off: 25, len: 1 } }];
-    let idx = HeaderIndex::from_headers(raw, &hdrs);
-    let prio = idx.typed_get_combined::<ExtensiblePriority>(raw, &hdrs).unwrap().unwrap();
+    let prio = HeaderIndex::from_headers(raw, &hdrs).typed_get_combined::<ExtensiblePriority>(raw, &hdrs).unwrap().unwrap();
     assert_eq!((prio.urgency, prio.incremental), (4, true));
 
     // uri: UriBuilder::write_slice, UriBuildError variants, UriResolveError::InvalidReference
@@ -317,9 +321,5 @@ fn uncovered_alloc_apis_and_header_map_retain_repeated_values() {
     }
     map.insert(KnownHeader::Host, b"example.com").unwrap();
     map.retain(|name, val| if name.eq_ignore_ascii_case(b"host") { true } else { val.last().is_some_and(|&b| (b - b'0').is_multiple_of(2)) });
-    assert_eq!(map.get(KnownHeader::Host), Some(b"example.com".as_slice()));
-    assert_eq!(map.get_all(KnownHeader::SetCookie).count(), 128);
-    assert_eq!(map.get_all(b"x-repeat").count(), 128);
-    assert_eq!(map.keys_len(), 3);
-    assert_eq!(map.len(), 257);
+    assert_eq!((map.get(KnownHeader::Host), map.get_all(KnownHeader::SetCookie).count(), map.get_all(b"x-repeat").count(), map.keys_len(), map.len()), (Some(b"example.com".as_slice()), 128, 128, 3, 257));
 }

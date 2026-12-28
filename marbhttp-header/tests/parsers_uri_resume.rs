@@ -619,31 +619,28 @@ mod avx2_compaction_guards {
         }
         hdr40.extend_from_slice(b"Cookie: session=end\r\n\r\n");
         let (h40, n40) = parse_head(&hdr40).unwrap();
-        assert_eq!(n40, hdr40.len());
-        assert_eq!(get_header(&hdr40, &h40, b"x").unwrap().as_slice(&hdr40), b"single");
-        assert_eq!(get_header(&hdr40, &h40, b"x-header-00").unwrap().as_slice(&hdr40), b"value-00-padding-padding-padding-padding");
-        assert_eq!(get_header(&hdr40, &h40, b"x-header-39").unwrap().as_slice(&hdr40), b"value-39-padding-padding-padding-padding");
-        assert_eq!(get_header(&hdr40, &h40, b"cookie").unwrap().as_slice(&hdr40), b"session=end");
-        assert_eq!(get_header(&hdr40, &h40, b"X-Missing"), None);
+        assert_eq!((n40, get_header(&hdr40, &h40, b"X-Missing")), (hdr40.len(), None));
+        for (name, exp) in
+            [(b"x".as_slice(), b"single".as_slice()), (b"x-header-00", b"value-00-padding-padding-padding-padding"), (b"x-header-39", b"value-39-padding-padding-padding-padding"), (b"cookie", b"session=end")]
+        {
+            assert_eq!(get_header(&hdr40, &h40, name).unwrap().as_slice(&hdr40), exp);
+        }
         for eol in [b"\r\n".as_slice(), b"\n".as_slice()] {
-            let mut long_cookies = Vec::from(b"GET /cookies HTTP/1.1\r\nHost: ex.com\r\n".as_slice());
-            let mut exp = Vec::new();
+            let (mut long_cookies, mut exp) = (Vec::from(b"GET /cookies HTTP/1.1\r\nHost: ex.com\r\n".as_slice()), Vec::new());
             for i in 0..8 {
                 let val = format!("c{i}={}", "0123456789abcdef".repeat(22));
                 assert!(val.len() >= 355);
-                long_cookies.extend_from_slice(b"Cookie: ");
-                long_cookies.extend_from_slice(val.as_bytes());
-                long_cookies.extend_from_slice(eol);
+                for part in [b"Cookie: ".as_slice(), val.as_bytes(), eol] {
+                    long_cookies.extend_from_slice(part);
+                }
                 exp.push(val.into_bytes());
             }
-            long_cookies.extend_from_slice(b"X-Last: z");
-            long_cookies.extend_from_slice(eol);
-            long_cookies.extend_from_slice(eol);
+            for part in [b"X-Last: z".as_slice(), eol, eol] {
+                long_cookies.extend_from_slice(part);
+            }
             let (hc, nc) = parse_head(&long_cookies).unwrap();
-            assert_eq!(nc, long_cookies.len());
             let got: Vec<Vec<u8>> = get_all(&long_cookies, &hc, b"cookie").map(|s| s.as_slice(&long_cookies).to_vec()).collect();
-            assert_eq!(got, exp);
-            assert_eq!(get_header(&long_cookies, &hc, b"x-last").unwrap().as_slice(&long_cookies), b"z");
+            assert_eq!((nc, got, get_header(&long_cookies, &hc, b"x-last").unwrap().as_slice(&long_cookies)), (long_cookies.len(), exp, b"z".as_slice()));
         }
     }
     #[test]

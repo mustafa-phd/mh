@@ -12,33 +12,23 @@ fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> (R, 
 
 #[test]
 fn query_builder_roundtrip_and_encoding() {
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    let mut qb = QueryBuilder::with_leading_question_mark(&mut sink);
-    assert!(qb.is_empty());
-    qb.append_pair(b"q", b"hello world & a=b+c#frag").unwrap().append_flag(b"debug").unwrap().append_pair(b"utf8", "café".as_bytes()).unwrap();
-    assert!(!qb.is_empty());
-    let n = qb.finish();
-    assert_eq!(&buf[..n], b"?q=hello%20world%20%26%20a%3Db%2Bc%23frag&debug&utf8=caf%C3%A9");
+    let (n, raw) = with_sink::<128, _>(|sink| {
+        let mut qb = QueryBuilder::with_leading_question_mark(sink);
+        assert!(qb.is_empty());
+        qb.append_pair(b"q", b"hello world & a=b+c#frag").unwrap().append_flag(b"debug").unwrap().append_pair(b"utf8", "café".as_bytes()).unwrap();
+        assert!(!qb.is_empty());
+        qb.finish()
+    });
+    assert_eq!(&raw[..n], b"?q=hello%20world%20%26%20a%3Db%2Bc%23frag&debug&utf8=caf%C3%A9");
 
     // Valid as part of an origin-form request-target.
-    let mut target_buf = [0u8; 160];
-    target_buf[..7].copy_from_slice(b"/search");
-    target_buf[7..7 + n].copy_from_slice(&buf[..n]);
-    let parsed = parse_target_bytes(&target_buf[..7 + n]).unwrap();
-    let q_bytes = parsed.path_and_query.unwrap().query.unwrap().get(&target_buf[..7 + n]).unwrap();
-    let mut it = QueryIter::new(q_bytes);
+    let target_buf = [b"/search".as_slice(), &raw[..n]].concat();
+    let q_bytes = parse_target_bytes(&target_buf).unwrap().path_and_query.unwrap().query.unwrap().get(&target_buf).unwrap();
+    let (mut it, mut dec_buf) = (QueryIter::new(q_bytes), [0u8; 64]);
     let (k0, v0) = it.next().unwrap();
-    assert_eq!(k0, b"q");
-    let mut dec_buf = [0u8; 64];
-    let dec = percent_decode(v0, &mut dec_buf).unwrap();
-    assert_eq!(dec.as_bytes(), b"hello world & a=b+c#frag");
-    assert_eq!(it.next(), Some((b"debug".as_slice(), b"".as_slice())));
+    assert_eq!((k0, percent_decode(v0, &mut dec_buf).unwrap().as_bytes(), it.next()), (b"q".as_slice(), b"hello world & a=b+c#frag".as_slice(), Some((b"debug".as_slice(), b"".as_slice()))));
     let (k2, v2) = it.next().unwrap();
-    assert_eq!(k2, b"utf8");
-    let dec2 = percent_decode(v2, &mut dec_buf).unwrap();
-    assert_eq!(dec2.as_bytes(), "café".as_bytes());
-    assert_eq!(it.next(), None);
+    assert_eq!((k2, percent_decode(v2, &mut dec_buf).unwrap().as_bytes(), it.next()), (b"utf8".as_slice(), "café".as_bytes(), None));
 }
 
 #[test]
@@ -64,14 +54,15 @@ fn query_builder_rejects_ctl_and_rolls_back_atomically() {
     assert_eq!(&buf[..n], b"a=1");
 
     // Slice helper atomic rollback.
-    let mut small = [0u8; 6];
-    assert_eq!(encode_query_pairs_slice(&[(b"a", b"1"), (b"b", b"2345")], &mut small).unwrap_err(), QueryBuildError::BufferTooSmall);
     let mut ok_buf = [0u8; 32];
-    let s = encode_query_pairs_slice(&[(b"k", b"v"), (b"x", b"y=z")], &mut ok_buf).unwrap();
-    assert_eq!(s, "k=v&x=y%3Dz");
-    let mut sink2 = SliceSink::new(&mut ok_buf);
-    assert_eq!(encode_query_pairs(&[(b"a", b"1\r\n")], &mut sink2), Err(QueryBuildError::ControlChar));
-    assert_eq!(sink2.len(), 0);
+    assert_eq!(
+        (
+            encode_query_pairs_slice(&[(b"a", b"1"), (b"b", b"2345")], &mut [0u8; 6]),
+            encode_query_pairs_slice(&[(b"k", b"v"), (b"x", b"y=z")], &mut ok_buf),
+            with_sink::<32, _>(|s| encode_query_pairs(&[(b"a", b"1\r\n")], s))
+        ),
+        (Err(QueryBuildError::BufferTooSmall), Ok("k=v&x=y%3Dz"), (Err(QueryBuildError::ControlChar), Vec::new()))
+    );
 }
 
 #[test]
@@ -169,33 +160,31 @@ fn alloc_string_builder_helpers() {
 #[test]
 fn single_pass_builder_rollback_and_edge_cases() {
     // MediaTypeBuilder: token prefix followed by quotes/backslashes/spaces, and rollback on CTL mid-value.
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    let mut mtb = MediaTypeBuilder::new(b"text", b"plain", &mut sink).unwrap();
-    mtb.param(b"quoted", br#"prefix_token "a\b" tail"#).unwrap();
-    let len_before = mtb.len();
-    assert_eq!(mtb.param(b"bad", b"prefix_token with space\r\nEvil: 1").unwrap_err(), MediaTypeBuildError::ControlChar);
-    assert_eq!(mtb.len(), len_before);
-    let n = mtb.finish();
-    assert_eq!(&buf[..n], br#"text/plain; quoted="prefix_token \"a\\b\" tail""#);
+    let (n, raw) = with_sink::<128, _>(|sink| {
+        let mut mtb = MediaTypeBuilder::new(b"text", b"plain", sink).unwrap();
+        mtb.param(b"quoted", br#"prefix_token "a\b" tail"#).unwrap();
+        let len_before = mtb.len();
+        assert_eq!((mtb.param(b"bad", b"prefix_token with space\r\nEvil: 1").unwrap_err(), mtb.len()), (MediaTypeBuildError::ControlChar, len_before));
+        mtb.finish()
+    });
+    assert_eq!(&raw[..n], br#"text/plain; quoted="prefix_token \"a\\b\" tail""#);
 
     // ContentDispositionBuilder: rollback on CTL in filename_utf8 after valid filename.
     let mut cd_buf = [0u8; 128];
     let mut cd_sink = SliceSink::new(&mut cd_buf);
     cd_sink.try_extend_from_slice(b"pfx:").unwrap();
-    assert_eq!(ContentDispositionBuilder::attachment().filename(b"ok.txt").filename_utf8("bad\r\n.txt").encode(&mut cd_sink), Err(DispositionError::ControlChar));
-    assert_eq!(cd_sink.as_slice(), b"pfx:");
-    assert_eq!(ContentDispositionBuilder::attachment().filename_utf8_with_lang("ok.txt", "en\r").encode(&mut cd_sink), Err(DispositionError::ControlChar));
-    assert_eq!(cd_sink.as_slice(), b"pfx:");
+    for b in [ContentDispositionBuilder::attachment().filename(b"ok.txt").filename_utf8("bad\r\n.txt"), ContentDispositionBuilder::attachment().filename_utf8_with_lang("ok.txt", "en\r")] {
+        assert_eq!((b.encode(&mut cd_sink), cd_sink.as_slice()), (Err(DispositionError::ControlChar), b"pfx:".as_slice()));
+    }
 
     // QueryBuilder: rollback on CTL in value after valid key.
-    let mut q_buf = [0u8; 64];
-    let mut q_sink = SliceSink::new(&mut q_buf);
-    let mut qb = QueryBuilder::with_leading_question_mark(&mut q_sink);
-    qb.append_pair(b"a", b"1").unwrap();
-    assert_eq!(qb.append_pair(b"valid_key", b"prefix\nctl").unwrap_err(), QueryBuildError::ControlChar);
-    assert_eq!(qb.finish(), 4);
-    assert_eq!(&q_buf[..4], b"?a=1");
+    let (qn, qraw) = with_sink::<64, _>(|q_sink| {
+        let mut qb = QueryBuilder::with_leading_question_mark(q_sink);
+        qb.append_pair(b"a", b"1").unwrap();
+        assert_eq!(qb.append_pair(b"valid_key", b"prefix\nctl").unwrap_err(), QueryBuildError::ControlChar);
+        qb.finish()
+    });
+    assert_eq!((qn, qraw.as_slice()), (4, b"?a=1".as_slice()));
 }
 
 #[cfg(feature = "alloc")]

@@ -53,61 +53,53 @@ fn redirect_resolver_prevents_cwe601_and_host_corruption() {
 #[test]
 fn cors_wildcard_rejects_authorization_and_o1_preflight() {
     let any = CorsHeaderList::parse(b"*").unwrap();
-    assert!(!any.allows_known(KnownHeader::Authorization));
-    assert!(!any.allows(b"Authorization"));
-    assert!(!any.allows(b"authorization"));
-    assert!(any.allows_known(KnownHeader::ContentType));
-    assert!(any.allows(b"X-Custom-Header"));
+    assert!(!any.allows_known(KnownHeader::Authorization) && !any.allows(b"Authorization") && !any.allows(b"authorization") && any.allows_known(KnownHeader::ContentType) && any.allows(b"X-Custom-Header"));
 
     let mut methods = CorsMethodMask::EMPTY;
     methods.insert(CorsMethod::Post);
     let policy_any = CorsPolicy::new(CorsAllowedOrigins::Any).with_methods(methods).with_allow_any_header(true);
-    assert!(policy_any.evaluate_preflight(Some(b"https://app.example"), Some(b"POST"), Some(b"Content-Type, X-Trace")).is_ok());
-    assert_eq!(policy_any.evaluate_preflight(Some(b"https://app.example"), Some(b"POST"), Some(b"Content-Type, Authorization")), Err(CorsRejectReason::HeaderNotAllowed));
-
-    // Explicitly listing Authorization alongside wildcard permits it.
     let policy_any_with_auth = policy_any.with_headers(&[b"Authorization"]);
-    assert!(policy_any_with_auth.evaluate_preflight(Some(b"https://app.example"), Some(b"POST"), Some(b"Authorization, X-Trace")).is_ok());
-
-    // Explicit allowlist with known + custom headers.
     let policy_explicit = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example")).with_methods(methods).with_headers(&[b"Content-Type", b"Authorization", b"X-Api-Key"]);
-    assert!(policy_explicit.evaluate_preflight(Some(b"https://app.example"), Some(b"POST"), Some(b"content-type, AUTHORIZATION, x-api-key")).is_ok());
-    assert_eq!(policy_explicit.evaluate_preflight(Some(b"https://app.example"), Some(b"POST"), Some(b"Content-Type, X-Forbidden")), Err(CorsRejectReason::HeaderNotAllowed));
-    assert_eq!(policy_explicit.evaluate_preflight(Some(b"https://app.example"), Some(b"POST"), Some(b"Accept")), Err(CorsRejectReason::HeaderNotAllowed));
+    for (pol, hdrs, exp_err) in [
+        (&policy_any, b"Content-Type, X-Trace".as_slice(), None),
+        (&policy_any, b"Content-Type, Authorization", Some(CorsRejectReason::HeaderNotAllowed)),
+        (&policy_any_with_auth, b"Authorization, X-Trace", None),
+        (&policy_explicit, b"content-type, AUTHORIZATION, x-api-key", None),
+        (&policy_explicit, b"Content-Type, X-Forbidden", Some(CorsRejectReason::HeaderNotAllowed)),
+        (&policy_explicit, b"Accept", Some(CorsRejectReason::HeaderNotAllowed)),
+    ] {
+        assert_eq!(pol.evaluate_preflight(Some(b"https://app.example"), Some(b"POST"), Some(hdrs)).err(), exp_err);
+    }
 }
 
 #[test]
 fn referrer_policy_o1_dispatch_all_variants() {
-    let cases = [
-        (b"origin".as_slice(), ReferrerPolicy::Origin),
-        (b"ORIGIN", ReferrerPolicy::Origin),
-        (b"unsafe-url", ReferrerPolicy::UnsafeUrl),
-        (b"no-referrer", ReferrerPolicy::NoReferrer),
-        (b"same-origin", ReferrerPolicy::SameOrigin),
-        (b"SAME-ORIGIN", ReferrerPolicy::SameOrigin),
-        (b"strict-origin", ReferrerPolicy::StrictOrigin),
-        (b"origin-when-cross-origin", ReferrerPolicy::OriginWhenCrossOrigin),
-        (b"no-referrer-when-downgrade", ReferrerPolicy::NoReferrerWhenDowngrade),
-        (b"strict-origin-when-cross-origin", ReferrerPolicy::StrictOriginWhenCrossOrigin),
-    ];
-    for (raw, expected) in cases {
-        assert_eq!(ReferrerPolicy::parse(raw), Ok(expected));
+    for (raw, expected) in [
+        (b"origin".as_slice(), Ok(ReferrerPolicy::Origin)),
+        (b"ORIGIN", Ok(ReferrerPolicy::Origin)),
+        (b"unsafe-url", Ok(ReferrerPolicy::UnsafeUrl)),
+        (b"no-referrer", Ok(ReferrerPolicy::NoReferrer)),
+        (b"same-origin", Ok(ReferrerPolicy::SameOrigin)),
+        (b"SAME-ORIGIN", Ok(ReferrerPolicy::SameOrigin)),
+        (b"strict-origin", Ok(ReferrerPolicy::StrictOrigin)),
+        (b"origin-when-cross-origin", Ok(ReferrerPolicy::OriginWhenCrossOrigin)),
+        (b"no-referrer-when-downgrade", Ok(ReferrerPolicy::NoReferrerWhenDowngrade)),
+        (b"strict-origin-when-cross-origin", Ok(ReferrerPolicy::StrictOriginWhenCrossOrigin)),
+        (b"   ", Err(BrowserSecError::Empty)),
+        (b"xame-origin", Err(BrowserSecError::InvalidValue)),
+        (b"no-referrez", Err(BrowserSecError::InvalidValue)),
+    ] {
+        assert_eq!(ReferrerPolicy::parse(raw), expected);
     }
-    assert_eq!(ReferrerPolicy::parse(b"   "), Err(BrowserSecError::Empty));
-    assert_eq!(ReferrerPolicy::parse(b"xame-origin"), Err(BrowserSecError::InvalidValue));
-    assert_eq!(ReferrerPolicy::parse(b"no-referrez"), Err(BrowserSecError::InvalidValue));
 }
 
 #[cfg(feature = "alloc")]
 #[test]
 fn header_map_retain_is_unwind_safe_and_preserves_invariants() {
     let mut map = HeaderMap::new();
-    map.insert(KnownHeader::Host, b"example.com").unwrap();
-    map.append(KnownHeader::Accept, b"text/html").unwrap();
-    map.append(KnownHeader::Accept, b"application/json").unwrap();
-    map.append(b"x-custom", b"one").unwrap();
-    map.append(b"x-custom", b"two").unwrap();
-    map.insert(b"x-keep", b"stay").unwrap();
+    for (k, v) in [(b"Host".as_slice(), b"example.com".as_slice()), (b"Accept", b"text/html"), (b"Accept", b"application/json"), (b"x-custom", b"one"), (b"x-custom", b"two"), (b"x-keep", b"stay")] {
+        map.append(k, v).unwrap();
+    }
 
     // Panic mid-retain after removing head of Accept and head of x-custom.
     let res = catch_unwind(AssertUnwindSafe(|| {
@@ -123,14 +115,19 @@ fn header_map_retain_is_unwind_safe_and_preserves_invariants() {
     assert!(res.is_err());
 
     // Map must remain 100% consistent after caught panic!
-    assert_eq!(map.len(), 4);
-    assert_eq!(map.get(KnownHeader::Host), Some(b"example.com".as_slice()));
-    assert_eq!(map.get(KnownHeader::Accept), Some(b"application/json".as_slice()));
-    assert_eq!(map.get_all(KnownHeader::Accept).collect::<Vec<_>>(), vec![b"application/json"]);
-    assert_eq!(map.get(b"x-custom"), Some(b"two".as_slice()));
-    assert_eq!(map.get_all(b"x-custom").collect::<Vec<_>>(), vec![b"two"]);
-    assert_eq!(map.get(b"x-keep"), Some(b"stay".as_slice()));
-    assert_eq!(map.keys().count(), 4);
+    assert_eq!(
+        (
+            map.len(),
+            map.keys().count(),
+            map.get(KnownHeader::Host),
+            map.get(KnownHeader::Accept),
+            map.get_all(KnownHeader::Accept).collect::<Vec<_>>(),
+            map.get(b"x-custom"),
+            map.get_all(b"x-custom").collect::<Vec<_>>(),
+            map.get(b"x-keep"),
+        ),
+        (4, 4, Some(b"example.com".as_slice()), Some(b"application/json".as_slice()), vec![b"application/json".as_slice()], Some(b"two".as_slice()), vec![b"two".as_slice()], Some(b"stay".as_slice()))
+    );
 
     // Subsequent mutations and HTTP/1.1 encoding succeed cleanly.
     map.insert(KnownHeader::ContentLength, b"0").unwrap();
@@ -199,20 +196,13 @@ fn extensions_small_to_map_and_unwind_safety() {
 
 #[test]
 fn unified_leading_empty_lines_and_strict_crlf_parity() {
-    let raw_1 = b"\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-    let raw_2 = b"\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-    let raw_lf = b"\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-
-    let cfg_def = SecureConfig::default(); // max_leading_empty_lines = 1, strict_crlf = true
-    assert!(verify_http1_request_head(raw_1, &cfg_def).is_ok());
-    assert_eq!(verify_http1_request_head(raw_2, &cfg_def), Err(SecureError::TooManyLeadingEmptyLines));
-    assert_eq!(verify_http1_request_head(raw_lf, &cfg_def), Err(SecureError::BareLineEnding));
-
-    let cfg_2 = SecureConfig::default().with_max_leading_empty_lines(2);
-    assert!(verify_http1_request_head(raw_2, &cfg_2).is_ok());
-
-    let cfg_lax = SecureConfig::default().with_strict_crlf(false).with_max_leading_empty_lines(1);
-    assert!(verify_http1_request_head(raw_lf, &cfg_lax).is_ok());
+    let (raw_1, raw_2, raw_lf) = (b"\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    let (cfg_def, cfg_2, cfg_lax) = (SecureConfig::default(), SecureConfig::default().with_max_leading_empty_lines(2), SecureConfig::default().with_strict_crlf(false).with_max_leading_empty_lines(1));
+    for (raw, cfg, exp_err) in
+        [(raw_1.as_slice(), &cfg_def, None), (raw_2, &cfg_def, Some(SecureError::TooManyLeadingEmptyLines)), (raw_lf, &cfg_def, Some(SecureError::BareLineEnding)), (raw_2, &cfg_2, None), (raw_lf, &cfg_lax, None)]
+    {
+        assert_eq!(verify_http1_request_head(raw, cfg).err(), exp_err);
+    }
 
     // validate_request_headers_strict also enforces max_leading_empty_lines.
     let hs = [Header { name: Span { off: 20, len: 4 }, value: Span { off: 26, len: 11 } }];

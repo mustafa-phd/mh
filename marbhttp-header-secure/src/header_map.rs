@@ -189,11 +189,7 @@ impl crate::ByteSink for AppendOnlyVecSink<'_> {
     }
     #[inline(always)]
     fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
-        let s = self.buf.len();
-        let e = s.checked_add(len)?;
-        self.buf.try_reserve(len).ok()?;
-        self.buf.resize(e, 0);
-        Some(&mut self.buf[s..e])
+        self.buf.try_claim_slice(len)
     }
     #[inline(always)]
     fn claim_is_zero_fill(&self) -> bool {
