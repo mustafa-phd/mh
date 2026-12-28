@@ -172,6 +172,9 @@ pub fn mk_hdrs(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
 pub fn req4<'a>(m: &'a [u8], a: &'a [u8], p: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
     [(b":method", m), (b":scheme", b"https"), (b":authority", a), (b":path", p)]
 }
+pub fn req5<'a>(m: &'a [u8], a: &'a [u8], p: &'a [u8], k: &'a [u8], v: &'a [u8]) -> [(&'a [u8], &'a [u8]); 5] {
+    [(b":method", m), (b":scheme", b"https"), (b":authority", a), (b":path", p), (k, v)]
+}
 pub fn mk_req(m: &[u8], a: &[u8], p: &[u8]) -> Vec<u8> {
     mk_hdrs(&req4(m, a, p))
 }

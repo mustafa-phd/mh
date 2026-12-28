@@ -64,8 +64,14 @@ pub const fn masque_max_datagram_payload_size(max_quic_datagram: usize, stream_i
     h3_max.checked_sub(ctx_len)
 }
 #[inline(never)]
-fn encode_masque_datagram_dyn(context_id: u64, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+fn encode_masque_datagram_inner(stream_id: Option<u64>, context_id: u64, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+    if let Some(sid) = stream_id {
+        bail_if!((sid & 0x03) != 0 || sid > MAX_VARINT, H3Error::IdError);
+    }
     write_atomic(out, |out| {
+        if let Some(sid) = stream_id {
+            encode_varint_into(sid >> 2, out)?;
+        }
         encode_varint_into(context_id, out)?;
         if !payload.is_empty() {
             out.try_extend_from_slice(payload)?;
@@ -76,7 +82,7 @@ fn encode_masque_datagram_dyn(context_id: u64, payload: &[u8], out: &mut dyn Byt
 #[doc = "Encodes a MASQUE datagram payload (`Context ID` VarInt + `payload`) directly into `out` with zero heap allocations."]
 #[inline(always)]
 pub fn encode_masque_datagram<S: ByteSink + ?Sized>(context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
-    encode_masque_datagram_dyn(context_id, payload, &mut as_dyn_sink(out))
+    encode_masque_datagram_inner(None, context_id, payload, &mut as_dyn_sink(out))
 }
 #[doc = "Decodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + payload). Returns `(client_bidi_stream_id, context_id, payload)`."]
 #[inline]
@@ -85,22 +91,10 @@ pub fn decode_h3_masque_datagram(buf: &[u8]) -> Result<(u64, u64, &[u8]), H3Erro
     let (context_id, payload) = decode_masque_datagram(rest)?;
     Ok((stream_id, context_id, payload))
 }
-#[inline(never)]
-fn encode_h3_masque_datagram_dyn(stream_id: u64, context_id: u64, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
-    bail_if!((stream_id & 0x03) != 0 || stream_id > MAX_VARINT, H3Error::IdError);
-    write_atomic(out, |out| {
-        encode_varint_into(stream_id >> 2, out)?;
-        encode_varint_into(context_id, out)?;
-        if !payload.is_empty() {
-            out.try_extend_from_slice(payload)?;
-        }
-        Ok(())
-    })
-}
 #[doc = "Encodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + `payload`) into `out`."]
 #[inline(always)]
 pub fn encode_h3_masque_datagram<S: ByteSink + ?Sized>(stream_id: u64, context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
-    encode_h3_masque_datagram_dyn(stream_id, context_id, payload, &mut as_dyn_sink(out))
+    encode_masque_datagram_inner(Some(stream_id), context_id, payload, &mut as_dyn_sink(out))
 }
 
 /// A single assigned IP prefix entry from an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` capsule.
@@ -443,7 +437,7 @@ pub fn expand_connect_udp_template(template: &str, target_host: &str, target_por
     out.push_str(parts.lit1);
     out.push_str(v1);
     out.push_str(parts.lit2);
-    bail_if!(out.split(['?', '#']).next().unwrap_or(&out).as_bytes().split(|&b| b == b'/').any(is_dot_segment), H3Error::InvalidPseudoHeader);
+    bail_if!(has_dot_segments(&out), H3Error::InvalidPseudoHeader);
     Ok(out)
 }
 
@@ -469,8 +463,16 @@ struct ParsedConnectUdpTemplate<'a> {
     lit2: &'a str,
     host_first: bool,
 }
+#[inline]
+fn has_invalid_uri_chars(s: &str) -> bool {
+    s.as_bytes().iter().any(|&b| b <= 0x20 || b == 0x7f || matches!(b, b'#' | b'\\'))
+}
+#[inline]
+fn has_dot_segments(s: &str) -> bool {
+    s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment)
+}
 fn parse_udp_template(template: &str) -> Result<ParsedConnectUdpTemplate<'_>, H3Error> {
-    bail_if!(template.as_bytes().iter().any(|&b| b <= 0x20 || b == 0x7f || matches!(b, b'#' | b'\\')), H3Error::InvalidPseudoHeader);
+    bail_if!(has_invalid_uri_chars(template), H3Error::InvalidPseudoHeader);
     let parts = parse_udp_template_parts(template)?;
     bail_if!(parts.lit1.is_empty(), H3Error::InvalidPseudoHeader);
     Ok(parts)
@@ -508,8 +510,7 @@ fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
 #[doc = "Server-side RFC 9298 §3 `CONNECT-UDP` URI-template parser extracting and validating `(target_host, target_port)` from `request_target`.\n\nMatches `template` literals strictly, percent-decodes `target_host`, normalizes bracketed IPv6 literals to canonical unbracketed form, and rejects path traversal (`.` / `..` / `%2e`), path/query smuggling delimiters, duplicate or missing template variables, invalid ports (`0`, `> 65535`, leading zeros, non-digits), invalid percent-encoding, and non-IPv4/IPv6/DNS hosts (including `host:port` smuggling)."]
 pub fn parse_connect_udp_template(template: &str, request_target: &str) -> Result<ConnectUdpTarget, H3Error> {
     let tpl = parse_udp_template(template)?;
-    bail_if!(request_target.is_empty() || request_target.as_bytes().iter().any(|&b| b <= 0x20 || b == 0x7f || matches!(b, b'#' | b'\\')), H3Error::InvalidPseudoHeader);
-    bail_if!(request_target.split('?').next().unwrap_or(request_target).as_bytes().split(|&b| b == b'/').any(is_dot_segment), H3Error::InvalidPseudoHeader);
+    bail_if!(request_target.is_empty() || has_invalid_uri_chars(request_target) || has_dot_segments(request_target), H3Error::InvalidPseudoHeader);
     let rest = request_target.strip_prefix(tpl.lit0).ok_or(H3Error::InvalidPseudoHeader)?;
     let mid = rest.strip_suffix(tpl.lit2).ok_or(H3Error::InvalidPseudoHeader)?;
     let (raw_host, raw_port) = if tpl.host_first {

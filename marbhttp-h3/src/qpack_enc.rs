@@ -307,20 +307,31 @@ pub(crate) trait OutboundValidator<'a> {
 }
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]
-struct LitSlot {
+struct LitCacheSlot<const N: usize, const V: usize, const W: usize> {
     meta: u32,
-    name: [u8; LIT_CACHE_NAME_MAX],
-    val: [u8; LIT_CACHE_VAL_MAX],
-    wire: [u8; LIT_CACHE_WIRE_MAX],
+    name: [u8; N],
+    val: [u8; V],
+    wire: [u8; W],
 }
-#[repr(C, align(64))]
-#[derive(Clone, Debug)]
-struct LongLitSlot {
-    meta: u32,
-    name: [u8; LONG_LIT_NAME_MAX],
-    val: [u8; LONG_LIT_VAL_MAX],
-    wire: [u8; LONG_LIT_WIRE_MAX],
+impl<const N: usize, const V: usize, const W: usize> LitCacheSlot<N, V, W> {
+    const EMPTY: Self = Self { meta: 0x0000_f000, name: [0; N], val: [0; V], wire: [0; W] };
+    #[inline(always)]
+    fn hit(&self, tag: u32, name: &[u8], value: &[u8]) -> Option<(u32, &[u8])> {
+        if (self.meta & 0xffff) == tag && eq_bytes_eqlen(&self.name[..name.len()], name) && eq_bytes_eqlen(&self.val[..value.len()], value) {
+            return Some((self.meta, &self.wire[..((self.meta >> 16) & 0xff) as usize]));
+        }
+        None
+    }
+    #[inline(always)]
+    fn store(&mut self, meta: u32, name: &[u8], value: &[u8], wire: &[u8]) {
+        self.meta = meta;
+        self.name[..name.len()].copy_from_slice(name);
+        self.val[..value.len()].copy_from_slice(value);
+        self.wire[..wire.len()].copy_from_slice(wire);
+    }
 }
+type LitSlot = LitCacheSlot<LIT_CACHE_NAME_MAX, LIT_CACHE_VAL_MAX, LIT_CACHE_WIRE_MAX>;
+type LongLitSlot = LitCacheSlot<LONG_LIT_NAME_MAX, LONG_LIT_VAL_MAX, LONG_LIT_WIRE_MAX>;
 #[derive(Clone, Copy, Debug)]
 struct LitNameSlot {
     tag: u16,
@@ -639,8 +650,6 @@ impl SecKv {
     const EMPTY: Self = Self { meta: [(0, 0, 0); SEC_KV_HDR_MAX], bytes: [0; SEC_KV_BYTES] };
 }
 impl EncodeLitCache {
-    const EMPTY_SLOT: LitSlot = LitSlot { meta: 0x0000_f000, name: [0; LIT_CACHE_NAME_MAX], val: [0; LIT_CACHE_VAL_MAX], wire: [0; LIT_CACHE_WIRE_MAX] };
-    const EMPTY_LONG: LongLitSlot = LongLitSlot { meta: 0x0000_f000, name: [0; LONG_LIT_NAME_MAX], val: [0; LONG_LIT_VAL_MAX], wire: [0; LONG_LIT_WIRE_MAX] };
     const EMPTY_NAME: LitNameSlot = LitNameSlot { tag: 0, wire_len: 0, name_len: 0, name: [0; LIT_NAME_MAX], wire: [0; LIT_NAME_WIRE_MAX] };
     #[cold]
     #[inline(never)]
@@ -651,7 +660,7 @@ impl EncodeLitCache {
             tpl_staged: false,
             lit_admit: [0; LIT_CACHE_SLOTS],
             sections: EncSecCache::empty(),
-            slots: boxed_array(Self::EMPTY_SLOT),
+            slots: boxed_array(LitSlot::EMPTY),
             long_slots: None,
             name_slots: None,
             stage: [0u8; STAGE_BUF_LEN],
@@ -783,15 +792,7 @@ struct BufLitSink<'a> {
 impl LitNameSink for BufLitSink<'_> {
     #[inline(always)]
     fn write_cached(&mut self, wire: &[u8]) -> Result<bool, H3Error> {
-        let (wl, mut flushed) = (wire.len(), false);
-        if *self.pos + wl > STAGE_FLUSH_LIM {
-            self.out.try_extend_from_slice(&self.buf[..*self.pos])?;
-            *self.pos = 0;
-            flushed = true;
-        }
-        copy_short_inline(&mut self.buf[*self.pos..*self.pos + wl], wire);
-        *self.pos += wl;
-        Ok(flushed)
+        stage_lit_hit(self.buf, self.pos, wire, self.out)
     }
     #[inline(always)]
     fn encode_fresh(&mut self, name: &[u8], pfx: u8, use_huff: bool, slot: &mut LitNameSlot, tag: u16) -> Result<bool, H3Error> {
@@ -864,22 +865,16 @@ fn probe_lit_slot<'a>(seed: u64, slots: &'a [LitSlot; LIT_CACHE_SLOTS], long_slo
         if vl.wrapping_sub(1) < LIT_CACHE_VAL_MAX {
             let tag_len = (nl as u32) | ((vl as u32) << 5);
             let (idx, tag) = (lit_slot_idx(seed, tag_len, name, value), tag_len | ((mode_key(raw_mode, use_huff) as u32) << 13));
-            let s = &slots[idx];
-            if (s.meta & 0xffff) == tag && eq_bytes_eqlen(&s.name[..nl], name) && eq_bytes_eqlen(&s.val[..vl], value) {
-                let wl = ((s.meta >> 16) & 0xff) as usize;
-                return LitProbe::Hit(s.meta, &s.wire[..wl]);
+            if let Some((meta, wire)) = slots[idx].hit(tag, name, value) {
+                return LitProbe::Hit(meta, wire);
             }
             return LitProbe::Miss(Some((tag, idx, false)));
         }
         if vl.wrapping_sub(1) < LONG_LIT_VAL_MAX {
             let tag_len = (nl as u32) | ((vl as u32) << 5);
             let (idx, tag) = (long_lit_idx(seed, tag_len, name, value), tag_len | ((mode_key(raw_mode, use_huff) as u32) << 13));
-            if let Some(ls) = long_slots {
-                let s = &ls[idx];
-                if (s.meta & 0xffff) == tag && eq_bytes_eqlen(&s.name[..nl], name) && eq_bytes_eqlen(&s.val[..vl], value) {
-                    let wl = ((s.meta >> 16) & 0xff) as usize;
-                    return LitProbe::Hit(s.meta, &s.wire[..wl]);
-                }
+            if let Some((meta, wire)) = long_slots.and_then(|ls| ls[idx].hit(tag, name, value)) {
+                return LitProbe::Hit(meta, wire);
             }
             return LitProbe::Miss(Some((tag, idx, true)));
         }
@@ -1457,20 +1452,24 @@ impl QpackEncoder {
         self.record_dyn_sec_refs_slow(sid, ric, ref_rels, refs_len);
     }
     #[inline(always)]
+    fn clear_inline_slot(&mut self) {
+        let (n, committed) = (self.inline_refs_len as usize, self.inline_refs_committed);
+        (self.inline_sid, self.inline_refs_len, self.inline_count, self.total_unacked_sections, self.blocked_streams_count, self.inline_refs_committed) = (u64::MAX, 0, 0, 0, 0, false);
+        if committed {
+            for i in 0..n {
+                self.dynamic.release_ref(self.inline_refs[i]);
+            }
+        }
+    }
+    #[inline(always)]
     fn ack_inline_section(&mut self) {
-        let (ric, n) = (self.inline_ric, self.inline_refs_len as usize);
+        let ric = self.inline_ric;
         if self.inline_count > 1 {
             self.inline_count -= 1;
             self.total_unacked_sections -= 1;
             self.blocked_streams_count = 0;
         } else {
-            let committed = self.inline_refs_committed;
-            (self.inline_sid, self.inline_refs_len, self.inline_count, self.total_unacked_sections, self.blocked_streams_count, self.inline_refs_committed) = (u64::MAX, 0, 0, 0, 0, false);
-            if committed {
-                for i in 0..n {
-                    self.dynamic.release_ref(self.inline_refs[i]);
-                }
-            }
+            self.clear_inline_slot();
         }
         if ric > self.known_received_count {
             self.known_received_count = ric;
@@ -1506,13 +1505,7 @@ impl QpackEncoder {
             }
             QpackDecoderInstruction::StreamCancellation(stream_id) => {
                 if self.inline_sid == stream_id && stream_id != u64::MAX {
-                    let (n, committed) = (self.inline_refs_len as usize, self.inline_refs_committed);
-                    (self.inline_sid, self.inline_refs_len, self.inline_count, self.total_unacked_sections, self.blocked_streams_count, self.inline_refs_committed) = (u64::MAX, 0, 0, 0, 0, false);
-                    if committed {
-                        for i in 0..n {
-                            self.dynamic.release_ref(self.inline_refs[i]);
-                        }
-                    }
+                    self.clear_inline_slot();
                     return Ok(());
                 }
                 let krc = self.known_received_count;
@@ -1825,15 +1818,8 @@ impl QpackEncoder {
                     return None;
                 }
                 matched_slot = true;
-            } else if can_insert {
-                let esz = name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
-                if cur_size.saturating_add(esz).saturating_mul(4) < cap.saturating_mul(3) || self.check_dyn_admit(pair_hash) {
-                    self.flush_inline_refs();
-                    let (mut ts, mut td) = (cur_size, self.dynamic.dropped_count());
-                    if self.dynamic.sim_evict(esz, &mut ts, &mut td, min_ref) {
-                        return Some(Err(()));
-                    }
-                }
+            } else if can_insert && self.should_fallback_for_insert(name, value, cur_size, cap, min_ref, Some(pair_hash)) {
+                return Some(Err(()));
             }
         }
         if !matched_slot {
@@ -2155,21 +2141,24 @@ impl QpackEncoder {
             }
             let (name, value) = headers[i];
             let (mode, static_hit) = (effective_indexing_mode(name, IndexingMode::Indexed), static_lookup(name, value));
-            if mode == IndexingMode::Indexed && can_insert {
-                let esz = name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
-                if cur_size.saturating_add(esz).saturating_mul(4) < cap.saturating_mul(3) || self.check_dyn_admit(seeded_hash_pair(self.dynamic.hash_seed(), name, value)) {
-                    self.flush_inline_refs();
-                    let (mut ts, mut td) = (cur_size, self.dynamic.dropped_count());
-                    if self.dynamic.sim_evict(esz, &mut ts, &mut td, min_ref) {
-                        return None;
-                    }
-                }
+            if mode == IndexingMode::Indexed && can_insert && self.should_fallback_for_insert(name, value, cur_size, cap, min_ref, None) {
+                return None;
             }
             if !self.emit_dyn_literal_fixed(&mut buf, &mut pos, (name, value, mode), static_hit, (base, max_abs, stream_id.is_some()), (&mut ric, &mut sec)) {
                 return None;
             }
         }
         self.finish_fixed_dyn_buf(framed, stream_id, (&mut buf, BODY_START, pos), (base, ric, &mut sec), field_section_out)
+    }
+    #[inline(always)]
+    fn should_fallback_for_insert(&mut self, name: &[u8], value: &[u8], cur_size: usize, cap: usize, min_ref: u64, pair_hash: Option<u64>) -> bool {
+        let esz = name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
+        if cur_size.saturating_add(esz).saturating_mul(4) < cap.saturating_mul(3) || self.check_dyn_admit(pair_hash.unwrap_or_else(|| seeded_hash_pair(self.dynamic.hash_seed(), name, value))) {
+            self.flush_inline_refs();
+            let (mut ts, mut td) = (cur_size, self.dynamic.dropped_count());
+            return self.dynamic.sim_evict(esz, &mut ts, &mut td, min_ref);
+        }
+        false
     }
     #[cold]
     #[inline(never)]
@@ -2245,21 +2234,13 @@ impl QpackEncoder {
             let (nl, vl, wl, meta) = (name.len(), value.len(), pos - start, tag | (((pos - start) as u32) << 16) | extra_flags);
             let wire = &cache.stage[start..pos];
             if is_long && wl <= LONG_LIT_WIRE_MAX {
-                let slot = &mut cache.long_slots.get_or_insert_with(|| boxed_array(EncodeLitCache::EMPTY_LONG))[idx];
-                slot.meta = meta;
-                slot.name[..nl].copy_from_slice(name);
-                slot.val[..vl].copy_from_slice(value);
-                slot.wire[..wl].copy_from_slice(wire);
+                cache.long_slots.get_or_insert_with(|| boxed_array(LongLitSlot::EMPTY))[idx].store(meta, name, value, wire);
             } else if !is_long && wl <= LIT_CACHE_WIRE_MAX {
                 let admit_sig = tag ^ (seed as u32) ^ ((name[nl - 1] as u32) << 16) ^ ((value[vl - 1] as u32) << 24) | 1;
                 if cache.lit_admit[idx] != admit_sig {
                     cache.lit_admit[idx] = admit_sig;
                 } else {
-                    let slot = &mut cache.slots[idx];
-                    slot.meta = meta;
-                    slot.name[..nl].copy_from_slice(name);
-                    slot.val[..vl].copy_from_slice(value);
-                    slot.wire[..wl].copy_from_slice(wire);
+                    cache.slots[idx].store(meta, name, value, wire);
                 }
             }
         }
