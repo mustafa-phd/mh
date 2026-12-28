@@ -477,8 +477,7 @@ mod alloc_tests {
 
         // Mixed form-data + utf8 + stream_part
         let bnd = b"wave46b-boundary";
-        let mut body = MultipartBodyBuilder::new(bnd)
-            .unwrap()
+        let mut body = mk_mb(bnd)
             .field(b"user", b"alice".to_vec())
             .unwrap()
             .file(b"doc", b"notes.txt", Some(b"text/plain"), b"hello file".to_vec())
@@ -494,27 +493,19 @@ mod alloc_tests {
         let wire = Collect::new(&mut body).collect().unwrap().body;
         assert!(body.is_end_stream() && body.size_hint().exact() == Some(0) && wire.len() as u64 == expected_exact);
         let decoded = MultipartDecoder::new(bnd, MultipartConfig::new()).unwrap().collect_bounded(&wire, 1024).unwrap();
-        let bodies: Vec<&[u8]> = decoded.iter().map(|p| p.body.as_slice()).collect();
-        assert_eq!(bodies, vec![b"alice".as_slice(), b"hello file", b"%PDF", b"streamed-bytes"]);
+        assert_eq!(decoded.iter().map(|p| p.body.as_slice()).collect::<Vec<_>>(), vec![b"alice".as_slice(), b"hello file", b"%PDF", b"streamed-bytes"]);
 
         let simple = mk_mb(bnd).field(b"k", b"val".to_vec()).unwrap().file(b"f", b"a.txt", Some(b"text/plain"), b"12345".to_vec()).unwrap().build().unwrap();
         assert_eq!(simple.size_hint().exact(), MultipartEncoder::form_data_wire_len(bnd, &[FormPartSpec::new(b"k", 3), FormPartSpec::new(b"f", 5).with_filename(b"a.txt").with_content_type(b"text/plain")]));
 
         let rbnd = b"range-b";
-        let mut rbody = MultipartBodyBuilder::byteranges(rbnd)
-            .unwrap()
-            .byterange_bytes(b"text/plain", 0, 4, 20, b"hello".to_vec())
-            .unwrap()
-            .byterange_stream(b"text/plain", 10, 14, 20, Full::new(b"world".as_slice()))
-            .unwrap()
-            .build()
-            .unwrap();
+        let mut rbody = mk_br(rbnd).byterange_bytes(b"text/plain", 0, 4, 20, b"hello".to_vec()).unwrap().byterange_stream(b"text/plain", 10, 14, 20, Full::new(b"world".as_slice())).unwrap().build().unwrap();
         let exp_rlen = byteranges_wire_len(rbnd, b"text/plain", 20, &[(0, 4), (10, 14)]);
         assert_eq!((rbody.content_type().as_str(), rbody.size_hint().exact()), ("multipart/byteranges; boundary=range-b", exp_rlen));
         assert_eq!(Collect::new(&mut rbody).collect().unwrap().body.len() as u64, exp_rlen.unwrap());
 
         let iter_body = IterBody::new([Ok::<BodyFrame<Vec<u8>, ()>, core::convert::Infallible>(BodyFrame::Data(b"abc".to_vec())), Ok(BodyFrame::Data(b"def".to_vec()))].into_iter());
-        let unsized_mp = MultipartBodyBuilder::new(rbnd).unwrap().stream_part(b"s", None, None, iter_body).unwrap().build().unwrap();
+        let unsized_mp = mk_mb(rbnd).stream_part(b"s", None, None, iter_body).unwrap().build().unwrap();
         assert!(unsized_mp.size_hint().upper().is_none() && Collect::new(unsized_mp).collect().unwrap().body.windows(6).any(|w| w == b"abcdef"));
     }
 }
@@ -710,36 +701,37 @@ mod std_tests {
 
         // Trailing bytes rejected in read() and read_to_end() across gzip, zlib, deflate
         let payload = b"codec reader trailing bytes check";
-        let mut gz = codec_all(GzipEncoder::new(), payload).unwrap();
-        gz.extend_from_slice(b"EXTRA");
-        let e1 = CodecReader::<_, _, 4096>::new(Cursor::new(gz.clone()), GzipDecoder::new()).read_to_end(&mut Vec::new()).unwrap_err();
-        let e2 = read_to_err(CodecReader::<_, _, 4096>::new(Cursor::new(gz), GzipDecoder::new()));
-        for e in [&e1, &e2] {
-            assert_io_err(e, ErrorKind::InvalidData, &CodecError::InvalidData);
+        fn check_trailing<D: StreamCodec>(wire: &[u8], dec: impl Fn() -> D, check_src: bool) {
+            let e1 = CodecReader::<_, _, 4096>::new(Cursor::new(wire), dec()).read_to_end(&mut Vec::new()).unwrap_err();
+            let e2 = read_to_err(CodecReader::<_, _, 4096>::new(Cursor::new(wire), dec()));
+            for e in [&e1, &e2] {
+                if check_src {
+                    assert_io_err(e, ErrorKind::InvalidData, &CodecError::InvalidData);
+                } else {
+                    assert_eq!(e.kind(), ErrorKind::InvalidData);
+                }
+            }
         }
-        let mut z = codec_all(ZlibEncoder::new(), payload).unwrap();
-        z.push(0xAA);
-        assert_eq!(read_to_err(CodecReader::<_, _, 4096>::new(Cursor::new(z.clone()), ZlibDecoder::new())).kind(), ErrorKind::InvalidData);
-        assert_eq!(CodecReader::<_, _, 4096>::new(Cursor::new(z.clone()), ZlibDecoder::new()).read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
+        let gz = [codec_all(GzipEncoder::new(), payload).unwrap().as_slice(), b"EXTRA"].concat();
+        check_trailing(&gz, GzipDecoder::new, true);
+        let z = [codec_all(ZlibEncoder::new(), payload).unwrap().as_slice(), &[0xAA]].concat();
+        check_trailing(&z, ZlibDecoder::new, false);
         let (mut rz_big, mut big_buf) = (CodecReader::<_, _, 4096>::new(Cursor::new(z), ZlibDecoder::new()), [0u8; 128]);
         let n = rz_big.read(&mut big_buf).unwrap();
         assert_eq!(&big_buf[..n], payload);
         assert_eq!(rz_big.read(&mut big_buf).unwrap_err().kind(), ErrorKind::InvalidData);
-        let mut d = codec_all(DeflateEncoder::new(), payload).unwrap();
-        d.push(0xBB);
+        let d = [codec_all(DeflateEncoder::new(), payload).unwrap().as_slice(), &[0xBB]].concat();
         assert_eq!(CodecReader::<_, _, 4096>::new(Cursor::new(d), DeflateDecoder::new()).read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
     }
 
     #[test]
     fn streaming_error_latching_regressions() {
-        use marbhttp_body::codec::{CodecBody, DecompressionGuardConfig, StreamCodec};
-        use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonError, NdjsonReadError, NdjsonReader};
-        use marbhttp_body::{Body, BodyFrame, Full};
+        use marbhttp_body::codec::CodecBody;
+        use marbhttp_body::ndjson::{NdjsonError, NdjsonReadError};
 
         let gz_full = codec_all(GzipEncoder::new(), b"streaming latching regression payload").unwrap();
         let gz_trunc = &gz_full[..gz_full.len() - 4];
-        let (mut gz_trail, mut buf) = (gz_full.clone(), [0u8; 64]);
-        gz_trail.extend_from_slice(b"EXTRA");
+        let (gz_trail, mut buf) = ([gz_full.as_slice(), b"EXTRA"].concat(), [0u8; 64]);
         for (wire, kind, expected) in [(gz_trail.as_slice(), ErrorKind::InvalidData, CodecError::InvalidData), (gz_trunc, ErrorKind::UnexpectedEof, CodecError::UnexpectedEof)] {
             let mut cr = CodecReader::<_, _, 64>::new(Cursor::new(wire), GzipDecoder::new());
             while let Ok(n) = cr.read(&mut buf) {
@@ -760,9 +752,7 @@ mod std_tests {
             assert_io_err(&cr_bomb.read(&mut buf).unwrap_err(), ErrorKind::InvalidData, &CodecError::DecompressedTooLarge);
         }
 
-        let mut gz_body_trail = gz_full.clone();
-        gz_body_trail.push(0x99);
-        for (wire, expected) in [(gz_body_trail, CodecError::InvalidData), (gz_trunc.to_vec(), CodecError::UnexpectedEof)] {
+        for (wire, expected) in [([gz_full.as_slice(), &[0x99]].concat(), CodecError::InvalidData), (gz_trunc.to_vec(), CodecError::UnexpectedEof)] {
             let mut cb = CodecBody::<_, _, 64>::new(Full::new(wire), GzipDecoder::new());
             while let Ok(Some(BodyFrame::Data(_))) = cb.next_frame() {}
             for _ in 0..3 {

@@ -88,12 +88,12 @@ fn secure_sse_decoder_encoder_policy_limits_and_atomicity() {
 
     // Keep-alive & encode_event limits + rollback.
     let mut kbuf = [0u8; 32];
-    let (mut enc_l0, mut s0) = (SecureSseEncoder::new(SecureSseConfig::new().with_max_line_bytes(0)), SliceSink::new(&mut kbuf));
-    assert!(enc_l0.keep_alive(&mut s0) == Err(SseError::LineTooLong) && s0.as_slice().is_empty() && enc_l0.wire_written() == 0);
+    for (c, exp) in [(SecureSseConfig::new().with_max_line_bytes(0), SseError::LineTooLong), (SecureSseConfig::new().with_max_stream_bytes(1), SseError::StreamTooLarge)] {
+        let (mut e, mut s) = (SecureSseEncoder::new(c), SliceSink::new(&mut kbuf));
+        assert!(e.keep_alive(&mut s) == Err(exp) && s.as_slice().is_empty() && e.wire_written() == 0);
+    }
     let (mut enc_l1, mut s1) = (SecureSseEncoder::new(SecureSseConfig::new().with_max_line_bytes(1)), SliceSink::new(&mut kbuf));
     assert_eq!((enc_l1.keep_alive(&mut s1), enc_l1.comment(b"x", &mut s1), s1.as_slice(), enc_l1.wire_written()), (Ok(2), Err(SseError::LineTooLong), b":\n".as_slice(), 2));
-    let (mut enc_s1, mut ss1) = (SecureSseEncoder::new(SecureSseConfig::new().with_max_stream_bytes(1)), SliceSink::new(&mut kbuf));
-    assert!(enc_s1.keep_alive(&mut ss1) == Err(SseError::StreamTooLarge) && ss1.as_slice().is_empty() && enc_s1.wire_written() == 0);
     let (mut enc_s4, mut ss4) = (SecureSseEncoder::new(SecureSseConfig::new().with_max_stream_bytes(4)), SliceSink::new(&mut kbuf));
     assert_eq!((enc_s4.keep_alive(&mut ss4), enc_s4.keep_alive(&mut ss4), enc_s4.keep_alive(&mut ss4), ss4.as_slice(), enc_s4.wire_written()), (Ok(2), Ok(2), Err(SseError::StreamTooLarge), b":\n:\n".as_slice(), 4));
     let mut enc_ovf = SecureSseEncoder::new(SecureSseConfig::new());
@@ -136,16 +136,15 @@ fn secure_sse_decoder_encoder_policy_limits_and_atomicity() {
     assert_eq!((de.step(b"data: 12345678\n"), de.step(b"data: 90123")), (Ok(SseStep::Data { data: b"12345678", consumed: 15 }), Err(SseError::EventTooLarge)));
 
     // Single atomic scope rollback on encode_event.
-    let (mut aenc, mut abuf) = (SecureSseEncoder::new(SecureSseConfig::new().with_max_event_bytes(48).with_max_fields_per_event(4)), [0u8; 128]);
-    let mut asink = SliceSink::new(&mut abuf);
-    assert_eq!(aenc.encode_event(&SseEvent { event: Some(b"ev"), id: Some(b"1"), retry: Some(500), comment: None, data: b"a\nb" }, &mut asink), Err(SseError::TooManyFields));
-    assert!(asink.as_slice().is_empty());
-    assert_eq!(aenc.encode_event(&SseEvent { event: Some(b"ev"), id: Some(b"1"), retry: None, comment: None, data: &[b'0'; 50] }, &mut asink), Err(SseError::EventTooLarge));
-    assert!(asink.as_slice().is_empty());
-    let mut tiny = [0u8; 6];
-    let mut tsink = SliceSink::new(&mut tiny);
-    assert_eq!(aenc.encode_event(&SseEvent { event: Some(b"ev"), id: Some(b"1"), retry: Some(10), comment: None, data: b"hi" }, &mut tsink), Err(SseError::SinkOverflow));
-    assert!(tsink.as_slice().is_empty());
+    let (mut aenc, mut abuf, mut tiny) = (SecureSseEncoder::new(SecureSseConfig::new().with_max_event_bytes(48).with_max_fields_per_event(4)), [0u8; 128], [0u8; 6]);
+    let (mut asink, mut tsink) = (SliceSink::new(&mut abuf), SliceSink::new(&mut tiny));
+    for (ev, err) in [
+        (SseEvent { event: Some(b"ev"), id: Some(b"1"), retry: Some(500), comment: None, data: b"a\nb" }, SseError::TooManyFields),
+        (SseEvent { event: Some(b"ev"), id: Some(b"1"), retry: None, comment: None, data: &[b'0'; 50] }, SseError::EventTooLarge),
+    ] {
+        assert!(aenc.encode_event(&ev, &mut asink) == Err(err) && asink.as_slice().is_empty());
+    }
+    assert!(aenc.encode_event(&SseEvent { event: Some(b"ev"), id: Some(b"1"), retry: Some(10), comment: None, data: b"hi" }, &mut tsink) == Err(SseError::SinkOverflow) && tsink.as_slice().is_empty());
     aenc.encode_event(&SseEvent { event: Some(b"ok"), id: Some(b"2"), retry: None, comment: None, data: b"hi\nthere" }, &mut asink).unwrap();
     assert_eq!(asink.as_slice(), b"event: ok\nid: 2\ndata: hi\ndata: there\n\n");
 }

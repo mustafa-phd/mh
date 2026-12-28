@@ -3796,10 +3796,16 @@ mod std_io {
             res
         }
 
-        fn check_trailing_eof(&mut self) -> io::Result<()> {
-            if let Some(e) = self.latched_err {
-                return Err(Self::latched_io_error(e));
+        #[inline(always)]
+        fn check_latched(&self) -> io::Result<()> {
+            match self.latched_err {
+                Some(e) => Err(Self::latched_io_error(e)),
+                None => Ok(()),
             }
+        }
+
+        fn check_trailing_eof(&mut self) -> io::Result<()> {
+            self.check_latched()?;
             if self.trailing_checked {
                 return Ok(());
             }
@@ -3839,9 +3845,7 @@ mod std_io {
             }
         }
         fn prepare_read(&mut self) -> io::Result<bool> {
-            if let Some(e) = self.latched_err {
-                return Err(Self::latched_io_error(e));
-            }
+            self.check_latched()?;
             if self.codec.is_finished() {
                 self.check_trailing_eof()?;
                 return Ok(true);
@@ -3853,9 +3857,7 @@ mod std_io {
     impl<R: Read, C: StreamCodec, const BUF: usize> Read for CodecReader<R, C, BUF> {
         fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
             if out.is_empty() {
-                if let Some(e) = self.latched_err {
-                    return Err(Self::latched_io_error(e));
-                }
+                self.check_latched()?;
                 return Ok(0);
             }
             if self.prepare_read()? {

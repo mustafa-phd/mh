@@ -1870,7 +1870,7 @@ pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize
     } else {
         scan_short_trailer_line::<CHECK_CTL>(lim)?
     };
-    if col == 0 || (col > 16 && col > max_name) || (max_name < 16 && col > max_name) {
+    if col == 0 || col > max_name {
         return None;
     }
     let after = if rem.get(eol..eol + 2) == Some(b"\r\n") {

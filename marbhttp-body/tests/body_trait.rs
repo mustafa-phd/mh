@@ -347,273 +347,267 @@ fn alloc_collect_box_bodies_with_trailers_merge_and_bounded_vec_sink() {
 }
 
 #[cfg(feature = "std")]
-mod std_body_tests {
-    use super::*;
-    use marbhttp_body::{decode_chunked_with_trailers, BodyConfig, BodyDecoder, BodyEncoder, BodyReader, BodyStreamReader, BodyWriter, Channel, Framing, ReadBody, Sender, TrailerIter};
-    use std::io::{self, BufRead, Cursor, ErrorKind, Read, Write};
-    use std::sync::mpsc::TrySendError;
+use marbhttp_body::{decode_chunked_with_trailers, BodyConfig, BodyDecoder, BodyEncoder, BodyReader, BodyStreamReader, BodyWriter, Channel, Framing, ReadBody, Sender, TrailerIter};
+#[cfg(feature = "std")]
+use std::io::{self, BufRead, Cursor, ErrorKind, Read, Write};
+#[cfg(feature = "std")]
+use std::sync::mpsc::TrySendError;
 
-    fn mk_reader<const N: usize>(data: &[u8], framing: Framing) -> BodyReader<Cursor<&[u8]>, BodyConfig, N> {
-        BodyReader::new(Cursor::new(data), BodyDecoder::new(framing, BodyConfig::new()).unwrap())
-    }
+#[cfg(feature = "std")]
+fn mk_reader<const N: usize>(data: &[u8], framing: Framing) -> BodyReader<Cursor<&[u8]>, BodyConfig, N> {
+    BodyReader::new(Cursor::new(data), BodyDecoder::new(framing, BodyConfig::new()).unwrap())
+}
 
-    fn bw(framing: Framing) -> BodyWriter<Vec<u8>> {
-        BodyWriter::new(Vec::new(), BodyEncoder::new(framing))
-    }
+#[cfg(feature = "std")]
+fn bw(framing: Framing) -> BodyWriter<Vec<u8>> {
+    BodyWriter::new(Vec::new(), BodyEncoder::new(framing))
+}
 
-    type OwnedTrailers = Vec<(Vec<u8>, Vec<u8>)>;
-    fn decode_wire(wire: &[u8]) -> (Vec<u8>, OwnedTrailers) {
-        let mut body = Vec::new();
-        let dec = decode_chunked_with_trailers(wire, &BodyConfig::new(), |c| body.extend_from_slice(c)).unwrap();
-        let trls = TrailerIter::new(dec.trailers, BodyConfig::new())
-            .map(|r| {
-                let t = r.unwrap();
-                (t.name.to_vec(), t.value.to_vec())
-            })
-            .collect();
-        (body, trls)
-    }
+#[cfg(feature = "std")]
+type OwnedTrailers = Vec<(Vec<u8>, Vec<u8>)>;
+#[cfg(feature = "std")]
+fn decode_wire(wire: &[u8]) -> (Vec<u8>, OwnedTrailers) {
+    let mut body = Vec::new();
+    let dec = decode_chunked_with_trailers(wire, &BodyConfig::new(), |c| body.extend_from_slice(c)).unwrap();
+    let trls = TrailerIter::new(dec.trailers, BodyConfig::new())
+        .map(|r| {
+            let t = r.unwrap();
+            (t.name.to_vec(), t.value.to_vec())
+        })
+        .collect();
+    (body, trls)
+}
 
-    #[test]
-    fn body_reader_and_writer_trailers_streaming_and_atomicity() {
-        let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: ok\r\n\r\nGET /next HTTP/1.1\r\n";
-        let mut reader = mk_reader::<64>(wire, Framing::Chunked);
-        let collected = reader.collect_bounded(64).unwrap();
-        assert_eq!(
-            (collected.body.as_slice(), collected.trailers.as_slice(), reader.remaining_wire()),
-            (b"hello world".as_slice(), [(b"X-Check".to_vec(), b"ok".to_vec())].as_slice(), b"GET /next HTTP/1.1\r\n".as_slice())
-        );
-        assert!(matches!(mk_reader::<64>(wire, Framing::Chunked).collect_bounded(4), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 4 }))));
+#[cfg(feature = "std")]
+#[test]
+fn body_reader_and_writer_trailers_streaming_and_atomicity() {
+    let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: ok\r\n\r\nGET /next HTTP/1.1\r\n";
+    let mut reader = mk_reader::<64>(wire, Framing::Chunked);
+    let collected = reader.collect_bounded(64).unwrap();
+    assert_eq!((collected.body.as_slice(), collected.trailers.as_slice(), reader.remaining_wire()), (b"hello world".as_slice(), [(b"X-Check".to_vec(), b"ok".to_vec())].as_slice(), b"GET /next HTTP/1.1\r\n".as_slice()));
+    assert!(matches!(mk_reader::<64>(wire, Framing::Chunked).collect_bounded(4), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 4 }))));
 
-        let mut cl_reader = mk_reader::<32>(b"0123456789PIPE", Framing::ContentLength(10));
-        assert_eq!(cl_reader.size_hint(), SizeHint::with_exact(10));
-        let cl_col = Limited::new(&mut cl_reader, 10).collect().collect().unwrap();
-        assert!(cl_col.body == b"0123456789" && cl_col.trailers.is_empty() && cl_reader.remaining_wire() == b"PIPE");
+    let mut cl_reader = mk_reader::<32>(b"0123456789PIPE", Framing::ContentLength(10));
+    assert_eq!(cl_reader.size_hint(), SizeHint::with_exact(10));
+    let cl_col = Limited::new(&mut cl_reader, 10).collect().collect().unwrap();
+    assert!(cl_col.body == b"0123456789" && cl_col.trailers.is_empty() && cl_reader.remaining_wire() == b"PIPE");
 
-        let mut w = bw(Framing::Chunked);
-        w.write_all(b"hello").unwrap();
-        let (body, trls) = decode_wire(&w.finish_with_trailers([(b"X-Sig".as_slice(), b"abc".as_slice())]).unwrap());
-        assert_eq!((body.as_slice(), trls.as_slice()), (b"hello".as_slice(), [(b"X-Sig".to_vec(), b"abc".to_vec())].as_slice()));
+    let mut w = bw(Framing::Chunked);
+    w.write_all(b"hello").unwrap();
+    let (body, trls) = decode_wire(&w.finish_with_trailers([(b"X-Sig".as_slice(), b"abc".as_slice())]).unwrap());
+    assert_eq!((body.as_slice(), trls.as_slice()), (b"hello".as_slice(), [(b"X-Sig".to_vec(), b"abc".to_vec())].as_slice()));
 
-        let big_val = vec![b'x'; 3000];
-        let mut w_big = bw(Framing::Chunked);
-        w_big.write_all(b"hi").unwrap();
-        let (body_big, trls_big) = decode_wire(&w_big.finish_with_trailers([(b"X-Big-1".as_slice(), big_val.as_slice()), (b"X-Big-2".as_slice(), big_val.as_slice())]).unwrap());
-        assert!(body_big == b"hi" && trls_big.len() == 2 && trls_big[0].1.len() == 3000 && trls_big[1].1.len() == 3000);
+    let big_val = vec![b'x'; 3000];
+    let mut w_big = bw(Framing::Chunked);
+    w_big.write_all(b"hi").unwrap();
+    let (body_big, trls_big) = decode_wire(&w_big.finish_with_trailers([(b"X-Big-1".as_slice(), big_val.as_slice()), (b"X-Big-2".as_slice(), big_val.as_slice())]).unwrap());
+    assert!(body_big == b"hi" && trls_big.len() == 2 && trls_big[0].1.len() == 3000 && trls_big[1].1.len() == 3000);
 
-        // Atomic validation failure both small and >2048B.
-        let mut out = Vec::new();
-        let mut w_bad = BodyWriter::new(&mut out, BodyEncoder::new(Framing::Chunked));
-        w_bad.write_all(b"ok").unwrap();
-        let before_len = w_bad.encoder().wire_written() as usize;
-        let bad_err = w_bad.finish_with_trailers([(b"X-Large".as_slice(), big_val.as_slice()), (b"Bad Name".as_slice(), b"v".as_slice())]).unwrap_err();
-        io_err::assert_io_err(&bad_err, ErrorKind::InvalidInput, &marbhttp_body::EncodeError::InvalidTrailerName);
-        assert_eq!(out.len(), before_len);
+    // Atomic validation failure both small and >2048B.
+    let mut out = Vec::new();
+    let mut w_bad = BodyWriter::new(&mut out, BodyEncoder::new(Framing::Chunked));
+    w_bad.write_all(b"ok").unwrap();
+    let before_len = w_bad.encoder().wire_written() as usize;
+    let bad_err = w_bad.finish_with_trailers([(b"X-Large".as_slice(), big_val.as_slice()), (b"Bad Name".as_slice(), b"v".as_slice())]).unwrap_err();
+    io_err::assert_io_err(&bad_err, ErrorKind::InvalidInput, &marbhttp_body::EncodeError::InvalidTrailerName);
+    assert_eq!(out.len(), before_len);
 
-        // Stream BodyReader -> BodyWriter, Full -> CL BodyWriter, IoErrBody -> BrokenPipe.
-        let src_wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sig: sha256\r\n\r\n";
-        let (sbody, strls) = decode_wire(&bw(Framing::Chunked).write_body(mk_reader::<64>(src_wire, Framing::Chunked)).unwrap());
-        assert_eq!((sbody.as_slice(), strls.as_slice()), (b"hello world".as_slice(), [(b"X-Sig".to_vec(), b"sha256".to_vec())].as_slice()));
-        assert_eq!(bw(Framing::ContentLength(5)).write_body(Full::new(b"exact".as_slice())).unwrap(), b"exact");
+    // Stream BodyReader -> BodyWriter, Full -> CL BodyWriter, IoErrBody -> BrokenPipe.
+    let src_wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sig: sha256\r\n\r\n";
+    let (sbody, strls) = decode_wire(&bw(Framing::Chunked).write_body(mk_reader::<64>(src_wire, Framing::Chunked)).unwrap());
+    assert_eq!((sbody.as_slice(), strls.as_slice()), (b"hello world".as_slice(), [(b"X-Sig".to_vec(), b"sha256".to_vec())].as_slice()));
+    assert_eq!(bw(Framing::ContentLength(5)).write_body(Full::new(b"exact".as_slice())).unwrap(), b"exact");
 
-        let io_err_body = ErrBody::<Vec<u8>, _>::new(|| io::Error::new(ErrorKind::BrokenPipe, "pipe"));
-        assert_eq!(bw(Framing::Chunked).write_body(io_err_body).unwrap_err().kind(), ErrorKind::BrokenPipe);
+    let io_err_body = ErrBody::<Vec<u8>, _>::new(|| io::Error::new(ErrorKind::BrokenPipe, "pipe"));
+    assert_eq!(bw(Framing::Chunked).write_body(io_err_body).unwrap_err().kind(), ErrorKind::BrokenPipe);
 
-        // NoBody, CloseDelimited, and EmptyFinalDataBody.
-        assert!(bw(Framing::NoBody).write_body(Empty::<&[u8], ()>::new()).unwrap().is_empty());
-        let nb_err = bw(Framing::NoBody).write_body(Full::new(b"x".as_slice())).unwrap_err();
-        io_err::assert_io_err(&nb_err, ErrorKind::InvalidInput, &marbhttp_body::EncodeError::LengthOverflow);
-        assert_eq!(bw(Framing::CloseDelimited).write_body(Full::new(b"eof-stream".as_slice())).unwrap(), b"eof-stream");
-        struct EmptyFinalDataBody(bool);
-        impl Body for EmptyFinalDataBody {
-            type Data = &'static [u8];
-            type Trailers = ();
-            type Error = core::convert::Infallible;
-            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-                if self.0 {
-                    return Ok(None);
-                }
-                self.0 = true;
-                Ok(Some(BodyFrame::Data(b"")))
-            }
-            fn is_end_stream(&self) -> bool {
-                self.0
-            }
+    // NoBody, CloseDelimited, and EmptyFinalDataBody.
+    assert!(bw(Framing::NoBody).write_body(Empty::<&[u8], ()>::new()).unwrap().is_empty());
+    let nb_err = bw(Framing::NoBody).write_body(Full::new(b"x".as_slice())).unwrap_err();
+    io_err::assert_io_err(&nb_err, ErrorKind::InvalidInput, &marbhttp_body::EncodeError::LengthOverflow);
+    assert_eq!(bw(Framing::CloseDelimited).write_body(Full::new(b"eof-stream".as_slice())).unwrap(), b"eof-stream");
+    struct EmptyFinalDataBody(bool);
+    impl Body for EmptyFinalDataBody {
+        type Data = &'static [u8];
+        type Trailers = ();
+        type Error = core::convert::Infallible;
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            Ok((!core::mem::replace(&mut self.0, true)).then_some(BodyFrame::Data(b"".as_slice())))
         }
-        assert_eq!(bw(Framing::Chunked).write_body(EmptyFinalDataBody(false)).unwrap(), b"0\r\n\r\n");
+        fn is_end_stream(&self) -> bool {
+            self.0
+        }
     }
+    assert_eq!(bw(Framing::Chunked).write_body(EmptyFinalDataBody(false)).unwrap(), b"0\r\n\r\n");
+}
 
-    #[test]
-    fn body_reader_and_writer_hot_paths_and_direct_read_sync() {
-        struct PanicOnRead;
-        impl Read for PanicOnRead {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                panic!("must reject oversized Content-Length before reading");
-            }
+#[cfg(feature = "std")]
+#[test]
+fn body_reader_and_writer_hot_paths_and_direct_read_sync() {
+    struct PanicOnRead;
+    impl Read for PanicOnRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("must reject oversized Content-Length before reading");
         }
-        let mut r = BodyReader::<_, _, 64>::new(PanicOnRead, BodyDecoder::new(Framing::ContentLength(100), BodyConfig::new()).unwrap());
-        assert!(matches!(r.collect_bounded(50), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 50 }))) && !r.drain(50).unwrap());
-
-        let mut r2 = mk_reader::<64>(b"2\r\nab\r\n2\r\ncd\r\n2\r\nef\r\n0\r\n\r\n", Framing::Chunked);
-        let mut out = [0u8; 16];
-        let n = r2.read(&mut out).unwrap();
-        assert_eq!(&out[..n], b"abcdef");
-        assert_eq!(r2.read(&mut out).unwrap(), 0);
-
-        let payload = vec![b'x'; 5000];
-        let mut r3 = mk_reader::<64>(&payload, Framing::ContentLength(5000));
-        let mut dst = Vec::new();
-        assert_eq!((r3.read_to_end(&mut dst).unwrap(), dst), (5000, payload));
-
-        #[derive(Default)]
-        struct CountingWriter {
-            buf: Vec<u8>,
-            writes: usize,
-        }
-        impl Write for CountingWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.writes += 1;
-                self.buf.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut cw = BodyWriter::new(CountingWriter::default(), BodyEncoder::new(Framing::Chunked));
-        cw.write_all(b"hello").unwrap();
-        assert_eq!(cw.get_ref().writes, 1);
-        cw.write_all(&[b'y'; 200]).unwrap();
-        assert_eq!((cw.get_ref().writes, cw.finish().unwrap().writes), (2, 3));
-
-        let cw2 = BodyWriter::new(CountingWriter::default(), BodyEncoder::new(Framing::Chunked)).write_body(Full::new(b"single-frame".as_slice())).unwrap();
-        assert_eq!((cw2.writes, cw2.buf.as_slice()), (1, b"c\r\nsingle-frame\r\n0\r\n\r\n".as_slice()));
-        let mut cw3 = BodyWriter::new(CountingWriter::default(), BodyEncoder::new(Framing::ContentLength(5)));
-        cw3.write_all(b"exact").unwrap();
-        assert_eq!((cw3.get_ref().writes, cw3.finish().unwrap().buf.as_slice()), (1, b"exact".as_slice()));
-
-        // Direct-read error & EOF decoder sync.
-        struct ScriptedReader(std::collections::VecDeque<io::Result<Vec<u8>>>);
-        impl Read for ScriptedReader {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                let Some(step) = self.0.pop_front() else { return Ok(0) };
-                match step {
-                    Ok(chunk) => {
-                        let n = chunk.len().min(buf.len());
-                        buf[..n].copy_from_slice(&chunk[..n]);
-                        if n < chunk.len() {
-                            self.0.push_front(Ok(chunk[n..].to_vec()));
-                        }
-                        Ok(n)
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-        }
-        let mk_scr = |steps: Vec<io::Result<Vec<u8>>>| BodyReader::<_, _, 64>::new(ScriptedReader(steps.into()), BodyDecoder::new(Framing::ContentLength(10), BodyConfig::new()).unwrap());
-        let mut r_wb = mk_scr(vec![Ok(b"0123".to_vec()), Err(io::Error::new(ErrorKind::WouldBlock, "wait")), Ok(b"456789GET /next HTTP/1.1\r\n".to_vec())]);
-        assert!(matches!(r_wb.collect_bounded(64).unwrap_err(), LimitedError::Inner(ref e) if e.kind() == ErrorKind::WouldBlock));
-        assert_eq!((r_wb.decoder().remaining(), r_wb.decoder().total_decoded(), r_wb.decoder().wire_read()), (Some(6), 4, 4));
-        let rest = r_wb.collect_bounded(64).unwrap();
-        assert_eq!((rest.body.as_slice(), r_wb.decoder().remaining(), r_wb.decoder().total_decoded(), r_wb.decoder().wire_read()), (b"456789".as_slice(), Some(0), 10, 10));
-        let mut pipelined = r_wb.remaining_wire().to_vec();
-        r_wb.into_inner().0.read_to_end(&mut pipelined).unwrap();
-        assert_eq!(pipelined, b"GET /next HTTP/1.1\r\n");
-
-        let mut r_rst = mk_scr(vec![Ok(b"abcd".to_vec()), Err(io::Error::new(ErrorKind::ConnectionReset, "reset"))]);
-        assert!(matches!(r_rst.collect_bounded(64).unwrap_err(), LimitedError::Inner(ref e) if e.kind() == ErrorKind::ConnectionReset));
-        assert_eq!((r_rst.decoder().remaining(), r_rst.decoder().total_decoded(), r_rst.decoder().wire_read()), (Some(6), 4, 4));
-
-        let mut r_eof = mk_scr(vec![Ok(b"wxyz".to_vec())]);
-        assert!(
-            matches!(r_eof.collect_bounded(64).unwrap_err(), LimitedError::Inner(ref e) if e.kind() == ErrorKind::InvalidData && e.get_ref().and_then(|s| s.downcast_ref::<marbhttp_body::BodyError>()) == Some(&marbhttp_body::BodyError::Incomplete))
-        );
-        assert_eq!((r_eof.decoder().remaining(), r_eof.decoder().total_decoded(), r_eof.decoder().wire_read(), r_eof.decoder().is_errored()), (Some(0), 4, 4, true));
     }
+    let mut r = BodyReader::<_, _, 64>::new(PanicOnRead, BodyDecoder::new(Framing::ContentLength(100), BodyConfig::new()).unwrap());
+    assert!(matches!(r.collect_bounded(50), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 50 }))) && !r.drain(50).unwrap());
 
-    #[test]
-    fn std_read_body_stream_reader_channel_and_accessors() {
-        let rb = ReadBody::<_, 4>::with_exact_len(Cursor::new(b"hello world".as_slice()), 11);
-        assert_eq!(rb.size_hint(), SizeHint::with_exact(11));
-        let trailers: &[(&[u8], &[u8])] = &[(b"X-Digest", b"sha256"), (b"X-End", b"ok")];
-        let (decoded, trls) = decode_wire(&bw(Framing::Chunked).write_body(rb.with_trailers(trailers)).unwrap());
-        assert_eq!((decoded.as_slice(), trls.as_slice()), (b"hello world".as_slice(), [(b"X-Digest".to_vec(), b"sha256".to_vec()), (b"X-End".to_vec(), b"ok".to_vec())].as_slice()));
+    let mut r2 = mk_reader::<64>(b"2\r\nab\r\n2\r\ncd\r\n2\r\nef\r\n0\r\n\r\n", Framing::Chunked);
+    let mut out = [0u8; 16];
+    let n = r2.read(&mut out).unwrap();
+    assert_eq!(&out[..n], b"abcdef");
+    assert_eq!(r2.read(&mut out).unwrap(), 0);
 
-        let mut rb_excess = ReadBody::<_, 3>::with_exact_len(Cursor::new(b"abcdef".as_slice()), 4);
-        assert_eq!((rb_excess.next_frame().unwrap(), rb_excess.size_hint(), rb_excess.next_frame().unwrap()), (Some(BodyFrame::Data(b"abc".to_vec())), SizeHint::with_exact(1), Some(BodyFrame::Data(b"d".to_vec()))));
-        assert!(!rb_excess.is_end_stream() && rb_excess.size_hint() == SizeHint::with_exact(0));
-        io_err::assert_io_err(&rb_excess.next_frame().unwrap_err(), ErrorKind::InvalidData, &marbhttp_body::BodyError::BodyTooLarge);
-        io_err::assert_io_err(&rb_excess.next_frame().unwrap_err(), ErrorKind::InvalidData, &marbhttp_body::BodyError::BodyTooLarge);
-        assert!(rb_excess.is_end_stream());
+    let payload = vec![b'x'; 5000];
+    let mut r3 = mk_reader::<64>(&payload, Framing::ContentLength(5000));
+    let mut dst = Vec::new();
+    assert_eq!((r3.read_to_end(&mut dst).unwrap(), dst), (5000, payload));
 
-        let mut rb_short = ReadBody::<_, 4>::with_exact_len(Cursor::new(b"ab".as_slice()), 5);
-        assert_eq!(rb_short.next_frame().unwrap(), Some(BodyFrame::Data(b"ab".to_vec())));
-        io_err::assert_io_err(&rb_short.next_frame().unwrap_err(), ErrorKind::UnexpectedEof, &marbhttp_body::BodyError::Incomplete);
-        io_err::assert_io_err(&rb_short.next_frame().unwrap_err(), ErrorKind::UnexpectedEof, &marbhttp_body::BodyError::Incomplete);
-        assert!(rb_short.is_end_stream());
-
-        let mut rb_zero_ok = ReadBody::<_, 8>::with_exact_len(Cursor::new(b"".as_slice()), 0);
-        assert!(rb_zero_ok.size_hint() == SizeHint::with_exact(0) && rb_zero_ok.next_frame().unwrap().is_none() && rb_zero_ok.is_end_stream());
-        let mut rb_zero_excess = ReadBody::<_, 8>::with_exact_len(Cursor::new(b"unused".as_slice()), 0);
-        io_err::assert_io_err(&rb_zero_excess.next_frame().unwrap_err(), ErrorKind::InvalidData, &marbhttp_body::BodyError::BodyTooLarge);
-        assert!(rb_zero_excess.is_end_stream());
-
-        let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: ok\r\nX-Two: 2\r\n\r\n";
-        let mut stream_reader: BodyStreamReader<_> = mk_reader::<16>(wire, Framing::Chunked).limited(32).into_reader();
-        let (mut out, mut small) = (Vec::new(), [0u8; 3]);
-        let first = stream_reader.read(&mut small).unwrap();
-        out.extend_from_slice(&small[..first]);
-        loop {
-            let chunk = stream_reader.fill_buf().unwrap();
-            if chunk.is_empty() {
-                break;
-            }
-            let n = chunk.len().min(4);
-            out.extend_from_slice(&chunk[..n]);
-            stream_reader.consume(n);
-        }
-        assert_eq!((out.as_slice(), stream_reader.trailers()), (b"hello world".as_slice(), [(b"X-Check".to_vec(), b"ok".to_vec()), (b"X-Two".to_vec(), b"2".to_vec())].as_slice()));
-        assert_eq!((stream_reader.take_trailers().len(), stream_reader.trailers().is_empty()), (2, true));
-
-        let err = mk_reader::<16>(wire, Framing::Chunked).limited(4).into_reader().read_to_end(&mut Vec::new()).unwrap_err();
-        assert!(matches!(err.get_ref().and_then(|e| e.downcast_ref::<LimitedError<io::Error>>()), Some(LimitedError::LimitExceeded(LengthLimitError { limit: 4 }))));
-
-        // Channel + Sender backpressure, ordering, abort, and clone.
-        let (tx, mut ch): (Sender, Channel) = Channel::new(2);
-        let tx_c = tx.clone();
-        assert!(tx.try_send_data(b"1".to_vec()).is_ok() && tx.try_send_trailers(vec![(b"X-T".to_vec(), b"1".to_vec())]).is_ok());
-        assert_eq!((tx.try_send_data(b"3".to_vec()), tx_c.try_send_trailers(vec![(b"X-T2".to_vec(), b"2".to_vec())])), (Err(TrySendError::Full(())), Err(TrySendError::Full(()))));
-        assert_eq!(ch.next_frame().unwrap(), Some(BodyFrame::Data(b"1".to_vec())));
-        assert!(tx.try_send_data(b"3".to_vec()).is_ok());
-        drop((tx, tx_c));
-        assert_eq!((ch.next_frame().unwrap(), ch.next_frame().unwrap(), ch.next_frame().unwrap()), (Some(BodyFrame::Trailers(vec![(b"X-T".to_vec(), b"1".to_vec())])), Some(BodyFrame::Data(b"3".to_vec())), None));
-        assert!(ch.is_end_stream() && ch.size_hint() == SizeHint::with_exact(0));
-        let (tx_disc, ch_disc): (Sender, Channel) = Channel::new(1);
-        drop(ch_disc);
-        assert_eq!(tx_disc.try_send_trailers(vec![(b"X-D".to_vec(), b"0".to_vec())]), Err(TrySendError::Disconnected(())));
-
-        let (tx2, ch2): (Sender, Channel) = Channel::new(2);
-        let producer = std::thread::spawn(move || {
-            for c in [b"chunk-1-".as_slice(), b"chunk-2-", b"chunk-3"] {
-                tx2.send_data(c.to_vec()).unwrap();
-            }
-            tx2.send_trailers(vec![(b"X-Done".to_vec(), b"yes".to_vec())]).unwrap();
-        });
-        let collected = ch2.collect().collect().unwrap();
-        producer.join().unwrap();
-        assert_eq!((collected.body.as_slice(), collected.trailers.as_slice()), (b"chunk-1-chunk-2-chunk-3".as_slice(), [(b"X-Done".to_vec(), b"yes".to_vec())].as_slice()));
-
-        let (tx3, mut ch3): (Sender, Channel) = Channel::new(4);
-        tx3.send_data(b"before-abort".to_vec()).unwrap();
-        tx3.abort(io::Error::new(ErrorKind::BrokenPipe, "upstream reset")).unwrap();
-        assert_eq!((ch3.next_frame().unwrap(), ch3.next_frame().unwrap_err().kind()), (Some(BodyFrame::Data(b"before-abort".to_vec())), ErrorKind::BrokenPipe));
-        assert!(ch3.is_end_stream() && ch3.next_frame().unwrap().is_none());
-
-        let mut rb_acc = ReadBody::<_, 8>::new(Cursor::new(b"hi".as_slice()));
-        assert_eq!(rb_acc.get_ref().position(), 0);
-        rb_acc.get_mut().set_position(1);
-        assert_eq!(rb_acc.into_inner().position(), 1);
-        let mut bsr = BodyStreamReader::new(Full::new(b"sr".as_slice()));
-        assert_eq!((bsr.get_ref().size_hint(), bsr.get_mut().size_hint(), bsr.into_inner().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2), SizeHint::with_exact(2)));
+    #[derive(Default)]
+    struct CountingWriter {
+        buf: Vec<u8>,
+        writes: usize,
     }
+    impl Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut cw = BodyWriter::new(CountingWriter::default(), BodyEncoder::new(Framing::Chunked));
+    cw.write_all(b"hello").unwrap();
+    assert_eq!(cw.get_ref().writes, 1);
+    cw.write_all(&[b'y'; 200]).unwrap();
+    assert_eq!((cw.get_ref().writes, cw.finish().unwrap().writes), (2, 3));
+
+    let cw2 = BodyWriter::new(CountingWriter::default(), BodyEncoder::new(Framing::Chunked)).write_body(Full::new(b"single-frame".as_slice())).unwrap();
+    assert_eq!((cw2.writes, cw2.buf.as_slice()), (1, b"c\r\nsingle-frame\r\n0\r\n\r\n".as_slice()));
+    let mut cw3 = BodyWriter::new(CountingWriter::default(), BodyEncoder::new(Framing::ContentLength(5)));
+    cw3.write_all(b"exact").unwrap();
+    assert_eq!((cw3.get_ref().writes, cw3.finish().unwrap().buf.as_slice()), (1, b"exact".as_slice()));
+
+    // Direct-read error & EOF decoder sync.
+    struct ScriptedReader(std::collections::VecDeque<io::Result<Vec<u8>>>);
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(step) = self.0.pop_front() else { return Ok(0) };
+            let chunk = step?;
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                self.0.push_front(Ok(chunk[n..].to_vec()));
+            }
+            Ok(n)
+        }
+    }
+    let mk_scr = |steps: Vec<io::Result<Vec<u8>>>| BodyReader::<_, _, 64>::new(ScriptedReader(steps.into()), BodyDecoder::new(Framing::ContentLength(10), BodyConfig::new()).unwrap());
+    let mut r_wb = mk_scr(vec![Ok(b"0123".to_vec()), Err(io::Error::new(ErrorKind::WouldBlock, "wait")), Ok(b"456789GET /next HTTP/1.1\r\n".to_vec())]);
+    assert!(matches!(r_wb.collect_bounded(64).unwrap_err(), LimitedError::Inner(ref e) if e.kind() == ErrorKind::WouldBlock));
+    assert_eq!((r_wb.decoder().remaining(), r_wb.decoder().total_decoded(), r_wb.decoder().wire_read()), (Some(6), 4, 4));
+    let rest = r_wb.collect_bounded(64).unwrap();
+    assert_eq!((rest.body.as_slice(), r_wb.decoder().remaining(), r_wb.decoder().total_decoded(), r_wb.decoder().wire_read()), (b"456789".as_slice(), Some(0), 10, 10));
+    let mut pipelined = r_wb.remaining_wire().to_vec();
+    r_wb.into_inner().0.read_to_end(&mut pipelined).unwrap();
+    assert_eq!(pipelined, b"GET /next HTTP/1.1\r\n");
+
+    let mut r_rst = mk_scr(vec![Ok(b"abcd".to_vec()), Err(io::Error::new(ErrorKind::ConnectionReset, "reset"))]);
+    assert!(matches!(r_rst.collect_bounded(64).unwrap_err(), LimitedError::Inner(ref e) if e.kind() == ErrorKind::ConnectionReset));
+    assert_eq!((r_rst.decoder().remaining(), r_rst.decoder().total_decoded(), r_rst.decoder().wire_read()), (Some(6), 4, 4));
+
+    let mut r_eof = mk_scr(vec![Ok(b"wxyz".to_vec())]);
+    assert!(
+        matches!(r_eof.collect_bounded(64).unwrap_err(), LimitedError::Inner(ref e) if e.kind() == ErrorKind::InvalidData && e.get_ref().and_then(|s| s.downcast_ref::<marbhttp_body::BodyError>()) == Some(&marbhttp_body::BodyError::Incomplete))
+    );
+    assert_eq!((r_eof.decoder().remaining(), r_eof.decoder().total_decoded(), r_eof.decoder().wire_read(), r_eof.decoder().is_errored()), (Some(0), 4, 4, true));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn std_read_body_stream_reader_channel_and_accessors() {
+    let rb = ReadBody::<_, 4>::with_exact_len(Cursor::new(b"hello world".as_slice()), 11);
+    assert_eq!(rb.size_hint(), SizeHint::with_exact(11));
+    let trailers: &[(&[u8], &[u8])] = &[(b"X-Digest", b"sha256"), (b"X-End", b"ok")];
+    let (decoded, trls) = decode_wire(&bw(Framing::Chunked).write_body(rb.with_trailers(trailers)).unwrap());
+    assert_eq!((decoded.as_slice(), trls.as_slice()), (b"hello world".as_slice(), [(b"X-Digest".to_vec(), b"sha256".to_vec()), (b"X-End".to_vec(), b"ok".to_vec())].as_slice()));
+
+    fn assert_rb_latched<const N: usize>(rb: &mut ReadBody<Cursor<&[u8]>, N>, kind: ErrorKind, err: &marbhttp_body::BodyError, calls: usize) {
+        for _ in 0..calls {
+            io_err::assert_io_err(&rb.next_frame().unwrap_err(), kind, err);
+        }
+        assert!(rb.is_end_stream());
+    }
+    let mut rb_excess = ReadBody::<_, 3>::with_exact_len(Cursor::new(b"abcdef".as_slice()), 4);
+    assert_eq!((rb_excess.next_frame().unwrap(), rb_excess.size_hint(), rb_excess.next_frame().unwrap()), (Some(BodyFrame::Data(b"abc".to_vec())), SizeHint::with_exact(1), Some(BodyFrame::Data(b"d".to_vec()))));
+    assert!(!rb_excess.is_end_stream() && rb_excess.size_hint() == SizeHint::with_exact(0));
+    assert_rb_latched(&mut rb_excess, ErrorKind::InvalidData, &marbhttp_body::BodyError::BodyTooLarge, 2);
+
+    let mut rb_short = ReadBody::<_, 4>::with_exact_len(Cursor::new(b"ab".as_slice()), 5);
+    assert_eq!(rb_short.next_frame().unwrap(), Some(BodyFrame::Data(b"ab".to_vec())));
+    assert_rb_latched(&mut rb_short, ErrorKind::UnexpectedEof, &marbhttp_body::BodyError::Incomplete, 2);
+
+    let mut rb_zero_ok = ReadBody::<_, 8>::with_exact_len(Cursor::new(b"".as_slice()), 0);
+    assert!(rb_zero_ok.size_hint() == SizeHint::with_exact(0) && rb_zero_ok.next_frame().unwrap().is_none() && rb_zero_ok.is_end_stream());
+    assert_rb_latched(&mut ReadBody::<_, 8>::with_exact_len(Cursor::new(b"unused".as_slice()), 0), ErrorKind::InvalidData, &marbhttp_body::BodyError::BodyTooLarge, 1);
+
+    let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: ok\r\nX-Two: 2\r\n\r\n";
+    let mut stream_reader: BodyStreamReader<_> = mk_reader::<16>(wire, Framing::Chunked).limited(32).into_reader();
+    let (mut out, mut small) = (Vec::new(), [0u8; 3]);
+    let first = stream_reader.read(&mut small).unwrap();
+    out.extend_from_slice(&small[..first]);
+    while let Ok(chunk) = stream_reader.fill_buf() {
+        if chunk.is_empty() {
+            break;
+        }
+        let n = chunk.len().min(4);
+        out.extend_from_slice(&chunk[..n]);
+        stream_reader.consume(n);
+    }
+    assert_eq!((out.as_slice(), stream_reader.trailers()), (b"hello world".as_slice(), [(b"X-Check".to_vec(), b"ok".to_vec()), (b"X-Two".to_vec(), b"2".to_vec())].as_slice()));
+    assert_eq!((stream_reader.take_trailers().len(), stream_reader.trailers().is_empty()), (2, true));
+
+    let err = mk_reader::<16>(wire, Framing::Chunked).limited(4).into_reader().read_to_end(&mut Vec::new()).unwrap_err();
+    assert!(matches!(err.get_ref().and_then(|e| e.downcast_ref::<LimitedError<io::Error>>()), Some(LimitedError::LimitExceeded(LengthLimitError { limit: 4 }))));
+
+    // Channel + Sender backpressure, ordering, abort, and clone.
+    let (tx, mut ch): (Sender, Channel) = Channel::new(2);
+    let tx_c = tx.clone();
+    assert!(tx.try_send_data(b"1".to_vec()).is_ok() && tx.try_send_trailers(vec![(b"X-T".to_vec(), b"1".to_vec())]).is_ok());
+    assert_eq!((tx.try_send_data(b"3".to_vec()), tx_c.try_send_trailers(vec![(b"X-T2".to_vec(), b"2".to_vec())])), (Err(TrySendError::Full(())), Err(TrySendError::Full(()))));
+    assert_eq!(ch.next_frame().unwrap(), Some(BodyFrame::Data(b"1".to_vec())));
+    assert!(tx.try_send_data(b"3".to_vec()).is_ok());
+    drop((tx, tx_c));
+    assert_eq!((ch.next_frame().unwrap(), ch.next_frame().unwrap(), ch.next_frame().unwrap()), (Some(BodyFrame::Trailers(vec![(b"X-T".to_vec(), b"1".to_vec())])), Some(BodyFrame::Data(b"3".to_vec())), None));
+    assert!(ch.is_end_stream() && ch.size_hint() == SizeHint::with_exact(0));
+    let (tx_disc, ch_disc): (Sender, Channel) = Channel::new(1);
+    drop(ch_disc);
+    assert_eq!(tx_disc.try_send_trailers(vec![(b"X-D".to_vec(), b"0".to_vec())]), Err(TrySendError::Disconnected(())));
+
+    let (tx2, ch2): (Sender, Channel) = Channel::new(2);
+    let producer = std::thread::spawn(move || {
+        for c in [b"chunk-1-".as_slice(), b"chunk-2-", b"chunk-3"] {
+            tx2.send_data(c.to_vec()).unwrap();
+        }
+        tx2.send_trailers(vec![(b"X-Done".to_vec(), b"yes".to_vec())]).unwrap();
+    });
+    let collected = ch2.collect().collect().unwrap();
+    producer.join().unwrap();
+    assert_eq!((collected.body.as_slice(), collected.trailers.as_slice()), (b"chunk-1-chunk-2-chunk-3".as_slice(), [(b"X-Done".to_vec(), b"yes".to_vec())].as_slice()));
+
+    let (tx3, mut ch3): (Sender, Channel) = Channel::new(4);
+    tx3.send_data(b"before-abort".to_vec()).unwrap();
+    tx3.abort(io::Error::new(ErrorKind::BrokenPipe, "upstream reset")).unwrap();
+    assert_eq!((ch3.next_frame().unwrap(), ch3.next_frame().unwrap_err().kind()), (Some(BodyFrame::Data(b"before-abort".to_vec())), ErrorKind::BrokenPipe));
+    assert!(ch3.is_end_stream() && ch3.next_frame().unwrap().is_none());
+
+    let mut rb_acc = ReadBody::<_, 8>::new(Cursor::new(b"hi".as_slice()));
+    assert_eq!(rb_acc.get_ref().position(), 0);
+    rb_acc.get_mut().set_position(1);
+    assert_eq!(rb_acc.into_inner().position(), 1);
+    let mut bsr = BodyStreamReader::new(Full::new(b"sr".as_slice()));
+    assert_eq!((bsr.get_ref().size_hint(), bsr.get_mut().size_hint(), bsr.into_inner().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2), SizeHint::with_exact(2)));
 }

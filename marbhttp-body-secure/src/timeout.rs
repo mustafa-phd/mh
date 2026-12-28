@@ -210,6 +210,15 @@ impl BodyTimeoutGuard {
         Ok(())
     }
 
+    #[inline(always)]
+    fn record_bytes_at(&mut self, bytes: usize, now: Duration, total_elapsed: Duration) -> Result<(), BodyTimeoutError> {
+        if bytes > 0 {
+            self.bytes_received = self.bytes_received.saturating_add(bytes as u64);
+            self.last_progress_at = Some(now);
+        }
+        self.check_throughput(total_elapsed)
+    }
+
     /// Checks total deadline, idle timeout, and minimum throughput at monotonic timestamp `now` without recording new bytes.
     #[inline]
     pub fn check(&mut self, now: Duration) -> Result<(), BodyTimeoutError> {
@@ -230,11 +239,7 @@ impl BodyTimeoutGuard {
             return Ok(());
         }
         let total_elapsed = self.check_deadlines(now)?;
-        if bytes > 0 {
-            self.bytes_received = self.bytes_received.saturating_add(bytes as u64);
-            self.last_progress_at = Some(now);
-        }
-        self.check_throughput(total_elapsed)
+        self.record_bytes_at(bytes, now, total_elapsed)
     }
 }
 
@@ -363,11 +368,7 @@ where
             _ => 0,
         };
         if let Some((now, total_elapsed)) = pre {
-            if bytes > 0 {
-                self.guard.bytes_received = self.guard.bytes_received.saturating_add(bytes as u64);
-                self.guard.last_progress_at = Some(now);
-            }
-            self.guard.check_throughput(total_elapsed)?;
+            self.guard.record_bytes_at(bytes, now, total_elapsed)?;
         } else {
             self.guard.bytes_received = self.guard.bytes_received.saturating_add(bytes as u64);
         }

@@ -12,9 +12,16 @@ use marbhttp_body::sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseEvent, 
 use marbhttp_body::SliceSink;
 use test_sink::TestSink;
 
+fn enc_form(pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let (mut enc, mut out) = (FormEncoder::new(), TestSink::default());
+    for &(k, v) in pairs {
+        enc.field(k, v, &mut out).unwrap();
+    }
+    out.0
+}
+
 fn decode_all_chunked(input: &[u8], chunk_size: usize, cfg: FormConfig) -> Result<Fields, FormError> {
-    let mut dec = FormDecoder::new(cfg);
-    drive_form_chunked(&mut dec, input, chunk_size)
+    drive_form_chunked(&mut FormDecoder::new(cfg), input, chunk_size)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,39 +128,27 @@ fn form_decoder_whatwg_strict_lenient_caps_iter_and_encoder_roundtrip() {
     );
     assert_eq!(decode_all_chunked(sink.as_slice(), 1, FormConfig::new()).unwrap(), vec![(b"a b*.-_~!".to_vec(), b"caf\xc3\xa9 &=+".to_vec()), (b"k2".to_vec(), b"v2".to_vec())]);
 
-    let (mut enc2, mut out2) = (FormEncoder::new(), TestSink::default());
-    enc2.field(b"simple_key", b"plain_val-1.2*3", &mut out2).unwrap();
-    enc2.field(b"hello world", b"a+b=c&d\xC3\xA9", &mut out2).unwrap();
-    assert_eq!(out2.0, b"simple_key=plain_val-1.2*3&hello+world=a%2Bb%3Dc%26d%C3%A9");
+    assert_eq!(enc_form(&[(b"simple_key", b"plain_val-1.2*3"), (b"hello world", b"a+b=c&d\xC3\xA9")]), b"simple_key=plain_val-1.2*3&hello+world=a%2Bb%3Dc%26d%C3%A9");
     let mut tiny = [0u8; 4];
     let mut tsink = SliceSink::new(&mut tiny);
-    assert_eq!((enc2.field(b"k", b"12345", &mut tsink), tsink.as_slice()), (Err(FormError::SinkOverflow), b"".as_slice()));
+    assert_eq!((enc.field(b"k", b"12345", &mut tsink), tsink.as_slice()), (Err(FormError::SinkOverflow), b"".as_slice()));
 
-    let (mut enc3, mut buf3) = (FormEncoder::new(), [0u8; 512]);
-    let mut sink3 = SliceSink::new(&mut buf3);
     let expected_pairs: &[(&[u8], &[u8])] =
         &[(b"k", b"v"), (b"short_key", b"a b+c&d=e"), (b"medium_key_16_bb", b"0123456789abcdef value!"), (b"long_key_over_32_bytes_pure_safe_chars", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b")];
-    for &(k, v) in expected_pairs {
-        enc3.field(k, v, &mut sink3).unwrap();
-    }
-    let pairs = decode_all_chunked(sink3.as_slice(), sink3.as_slice().len(), FormConfig::new()).unwrap();
+    let wire3 = enc_form(expected_pairs);
+    let pairs = decode_all_chunked(&wire3, wire3.len(), FormConfig::new()).unwrap();
     assert_eq!(pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect::<Vec<_>>(), expected_pairs);
 }
 
 #[test]
 fn form_batched_decode_error_precedence_overflow_and_bitmask_parity() {
-    let (mut fbuf, mut fenc) = ([0u8; 64], FormEncoder::new());
-    let mut fsink = SliceSink::new(&mut fbuf);
-    fenc.field(b"alpha", b"123_456-7.8*", &mut fsink).unwrap();
-    fenc.field(b"beta", b"ok", &mut fsink).unwrap();
-    assert_eq!(fsink.as_slice(), b"alpha=123_456-7.8*&beta=ok");
+    assert_eq!(enc_form(&[(b"alpha", b"123_456-7.8*"), (b"beta", b"ok")]), b"alpha=123_456-7.8*&beta=ok");
 
     let mut out = [0u8; 128];
     let mut osink = SliceSink::new(&mut out);
     form_decode_into(&b"%E2%82%AC".repeat(30), &mut osink, true).unwrap();
     assert_eq!(osink.as_slice(), "€".repeat(30).as_bytes());
-    let mut mout = [0u8; 64];
-    let mut msink = SliceSink::new(&mut mout);
+    let mut msink = SliceSink::new(&mut out);
     form_decode_into(b"abc+def%20ghi+jkl%2Fmno%3Dpqr+stu", &mut msink, true).unwrap();
     assert_eq!(msink.as_slice(), b"abc def ghi jkl/mno=pqr stu");
     for bad in [b"%ZZ".as_slice(), b"a%2", b"a%"] {
@@ -164,11 +159,9 @@ fn form_batched_decode_error_precedence_overflow_and_bitmask_parity() {
         assert_eq!(lsink.as_slice(), bad);
     }
 
-    let (mut fbuf2, mut fenc2) = ([0u8; 128], FormEncoder::new());
-    let mut fsink2 = SliceSink::new(&mut fbuf2);
-    fenc2.field(b"a b+c", b"x  y+z!@#$%^&*()_short", &mut fsink2).unwrap();
-    assert_eq!(fsink2.as_slice(), b"a+b%2Bc=x++y%2Bz%21%40%23%24%25%5E%26*%28%29_short");
-    assert_eq!(decode_all_chunked(fsink2.as_slice(), fsink2.as_slice().len(), FormConfig::new().with_reject_nul(true).with_require_utf8(true)).unwrap(), vec![(b"a b+c".to_vec(), b"x  y+z!@#$%^&*()_short".to_vec())]);
+    let wire2 = enc_form(&[(b"a b+c", b"x  y+z!@#$%^&*()_short")]);
+    assert_eq!(wire2, b"a+b%2Bc=x++y%2Bz%21%40%23%24%25%5E%26*%28%29_short");
+    assert_eq!(decode_all_chunked(&wire2, wire2.len(), FormConfig::new().with_reject_nul(true).with_require_utf8(true)).unwrap(), vec![(b"a b+c".to_vec(), b"x  y+z!@#$%^&*()_short".to_vec())]);
     assert_eq!(decode_all_chunked(b"k=abc%00def", 11, FormConfig::new().with_reject_nul(true)), Err(FormError::NullByte));
 
     let run_two = |cfg: FormConfig, a: &[u8], b: &[u8]| -> Result<(), FormError> {
@@ -382,14 +375,22 @@ fn sse_incremental_cursor_split_limits_and_error_display() {
     let mut dec5 = SseDecoder::new(SseConfig::new().with_max_event_bytes(20));
     assert_eq!((dec5.step(b"data: 12345678\n"), dec5.step(b"data: 90123")), (Ok(SseStep::Data { data: b"12345678", consumed: 15 }), Err(SseError::EventTooLarge)));
 
-    for e in [SseError::LineTooLong, SseError::TooManyFields, SseError::EventTooLarge, SseError::CommentTooLarge, SseError::StreamTooLarge, SseError::InvalidField, SseError::SinkOverflow] {
-        assert!(!format!("{e}").is_empty() && format!("{e}") != format!("{e:?}"));
+    fn assert_display_ne_debug<E: core::fmt::Display + core::fmt::Debug>(errs: &[E]) {
+        for e in errs {
+            assert!(!format!("{e}").is_empty() && format!("{e}") != format!("{e:?}"));
+        }
     }
-    for e in
-        [FormError::TooManyFields, FormError::NameTooLong, FormError::ValueTooLong, FormError::TotalBytesTooLarge, FormError::InvalidPercentEncoding, FormError::NullByte, FormError::InvalidUtf8, FormError::SinkOverflow]
-    {
-        assert!(!format!("{e}").is_empty() && format!("{e}") != format!("{e:?}"));
-    }
+    assert_display_ne_debug(&[SseError::LineTooLong, SseError::TooManyFields, SseError::EventTooLarge, SseError::CommentTooLarge, SseError::StreamTooLarge, SseError::InvalidField, SseError::SinkOverflow]);
+    assert_display_ne_debug(&[
+        FormError::TooManyFields,
+        FormError::NameTooLong,
+        FormError::ValueTooLong,
+        FormError::TotalBytesTooLarge,
+        FormError::InvalidPercentEncoding,
+        FormError::NullByte,
+        FormError::InvalidUtf8,
+        FormError::SinkOverflow,
+    ]);
 }
 
 #[cfg(feature = "alloc")]
@@ -428,12 +429,16 @@ fn alloc_sse_event_decoder_and_collect_form_bounded() {
         assert_hash_eq(events[0].clone());
     }
 
+    let step_ev = |d: &mut SseEventDecoder, wire: &[u8]| -> (OwnedSseEvent, usize) {
+        let SseEventStep::Event { event, consumed } = d.step(wire).unwrap() else { panic!() };
+        (event, consumed)
+    };
     let mut dec = SseDecoder::new(SseConfig::new()).into_event_decoder();
-    let SseEventStep::Event { event, .. } = dec.step(b"id: good\ndata: a\n\n").unwrap() else { panic!() };
+    let (event, _) = step_ev(&mut dec, b"id: good\ndata: a\n\n");
     assert_eq!((event.last_event_id.as_slice(), dec.step(b"id: bad\x00id\ndata: b\n\n"), dec.last_event_id()), (b"good".as_slice(), Err(SseError::InvalidField), b"good".as_slice()));
 
     let mut tdec = SseDecoder::new(SseConfig::new()).into_event_decoder();
-    let SseEventStep::Event { event, .. } = tdec.step(b"id: committed\ndata: ok\n\n").unwrap() else { panic!() };
+    let (event, _) = step_ev(&mut tdec, b"id: committed\ndata: ok\n\n");
     assert_eq!(
         (event.last_event_id.as_slice(), tdec.step(b"id: uncommitted\ndata: partial\n").unwrap(), tdec.last_event_id()),
         (b"committed".as_slice(), SseEventStep::Incomplete { consumed: 30 }, b"committed".as_slice())
@@ -442,9 +447,9 @@ fn alloc_sse_event_decoder_and_collect_form_bounded() {
     assert_eq!(tdec.last_event_id(), b"committed");
     assert_eq!(tdec.step(b"id: stale\n").unwrap(), SseEventStep::Incomplete { consumed: 10 });
     tdec.reset();
-    let SseEventStep::Event { event: after_reset, .. } = tdec.step(b"data: fresh\n\n").unwrap() else { panic!() };
+    let (after_reset, _) = step_ev(&mut tdec, b"data: fresh\n\n");
     assert_eq!((after_reset.last_event_id.as_slice(), tdec.step(b"id: empty-commit\n\n").unwrap(), tdec.last_event_id()), (b"".as_slice(), SseEventStep::Incomplete { consumed: 18 }, b"empty-commit".as_slice()));
-    let SseEventStep::Event { event: follow, .. } = tdec.step(b"data: next\n\n").unwrap() else { panic!() };
+    let (follow, _) = step_ev(&mut tdec, b"data: next\n\n");
     assert_eq!((follow.last_event_id.as_slice(), tdec.step(b"id:\n\n").unwrap(), tdec.last_event_id()), (b"empty-commit".as_slice(), SseEventStep::Incomplete { consumed: 5 }, b"".as_slice()));
 
     let wire = b"id: 10\ndata: first\n\nevent: custom\ndata: line1\ndata: line2\nretry: 500\n\ndata: third\n\n";
@@ -461,7 +466,7 @@ fn alloc_sse_event_decoder_and_collect_form_bounded() {
     assert_eq!((seeded.last_event_id(), seeded.total_bytes()), (b"seed-42".as_slice(), 0));
     assert_eq!(seeded.decoder_mut().total_bytes(), 0);
     assert_eq!(SseEventDecoder::new(SseConfig::new()).with_last_event_id(b"bad\nid").unwrap_err(), SseError::InvalidField);
-    let SseEventStep::Event { event: sev, consumed } = seeded.step(b"event: tick\nretry: 750\ndata: payload\n\n").unwrap() else { panic!() };
+    let (sev, consumed) = step_ev(&mut seeded, b"event: tick\nretry: 750\ndata: payload\n\n");
     assert_eq!((consumed, seeded.total_bytes(), sev.last_event_id.as_slice()), (38, 38, b"seed-42".as_slice()));
     let borrowed = sev.as_event();
     assert_eq!((borrowed.event, borrowed.data, borrowed.id, borrowed.retry), (Some(b"tick".as_slice()), b"payload".as_slice(), Some(b"seed-42".as_slice()), Some(750)));
@@ -470,7 +475,7 @@ fn alloc_sse_event_decoder_and_collect_form_bounded() {
     assert_eq!(out.0, b"event: tick\nid: seed-42\nretry: 750\ndata: payload\n\n");
 
     let w_bom = b"\xEF\xBB\xBFevent: update\nid: 42\nretry: 1500\ndata: line1\ndata: line2\n\n";
-    let SseEventStep::Event { event: bev, consumed: bc } = SseEventDecoder::new(SseConfig::new()).step(w_bom).unwrap() else { panic!() };
+    let (bev, bc) = step_ev(&mut SseEventDecoder::new(SseConfig::new()), w_bom);
     assert_eq!((bc, bev.event.as_slice(), bev.last_event_id.as_slice(), bev.retry, bev.data.as_slice()), (w_bom.len(), b"update".as_slice(), b"42".as_slice(), Some(1500), b"line1\nline2".as_slice()));
 
     assert_eq!(

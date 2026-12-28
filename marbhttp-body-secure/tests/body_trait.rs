@@ -17,21 +17,27 @@ fn secure_crate_reexports_body_trait_and_combinators() {
 }
 
 #[cfg(feature = "std")]
+fn mk_sec_reader(wire: &[u8]) -> marbhttp_body_secure::SecureBodyReader<std::io::Cursor<&[u8]>, 64> {
+    marbhttp_body_secure::SecureBodyReader::new(
+        std::io::Cursor::new(wire),
+        marbhttp_body_secure::SecureBodyDecoder::new(marbhttp_body_secure::SecureFraming::Chunked, marbhttp_body_secure::SecureBodyConfig::new()).unwrap(),
+    )
+}
+
+#[cfg(feature = "std")]
 #[test]
 fn secure_body_reader_implements_body_and_collect_bounded() {
-    use marbhttp_body_secure::{LengthLimitError, LimitedError, SecureBodyConfig, SecureBodyDecoder, SecureBodyReader, SecureFraming};
-    use std::io::{Cursor, ErrorKind};
+    use marbhttp_body_secure::{LengthLimitError, LimitedError};
+    use std::io::ErrorKind;
     let wire = b"6\r\nsecure\r\n5\r\n body\r\n0\r\nX-Digest: sha256\r\n\r\nGET /next HTTP/1.1\r\n";
-    let mut reader = SecureBodyReader::<_, 64>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::new()).unwrap());
+    let mut reader = mk_sec_reader(wire);
     let collected = reader.collect_bounded(64).unwrap();
     assert_eq!(
         (collected.body.as_slice(), collected.trailers.as_slice(), reader.remaining_wire()),
         (b"secure body".as_slice(), [(b"X-Digest".to_vec(), b"sha256".to_vec())].as_slice(), b"GET /next HTTP/1.1\r\n".as_slice())
     );
-    let mut reader_lim = SecureBodyReader::<_, 64>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::new()).unwrap());
-    assert!(matches!(reader_lim.collect_bounded(5), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 5 }))));
-    let mut bad_reader = SecureBodyReader::<_, 64>::new(Cursor::new(b"2\r\nhi\r\n0\r\nHost: evil.com\r\n\r\n".as_slice()), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::new()).unwrap());
-    match bad_reader.collect_bounded(64) {
+    assert!(matches!(mk_sec_reader(wire).collect_bounded(5), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 5 }))));
+    match mk_sec_reader(b"2\r\nhi\r\n0\r\nHost: evil.com\r\n\r\n").collect_bounded(64) {
         Err(LimitedError::Inner(e)) => io_err::assert_io_err(&e, ErrorKind::InvalidData, &marbhttp_body_secure::SecureBodyError::TrailerFramingHeader),
         other => panic!("expected Inner(InvalidData(TrailerFramingHeader)), got {other:?}"),
     }
@@ -48,27 +54,22 @@ fn secure_crate_reexports_map_err_either_and_box_body() {
     {
         use marbhttp_body_secure::BoxBody;
         let boxed: BoxBody<&'static [u8], (), &'static str> = Full::new(b"sec".as_slice()).map_err(|never| match never {}).boxed();
-        let col = boxed.collect().collect().unwrap();
-        assert_eq!(col.body.as_slice(), b"sec");
+        assert_eq!(boxed.collect().collect().unwrap().body.as_slice(), b"sec");
     }
 }
 
 #[cfg(feature = "std")]
 #[test]
 fn secure_body_writer_write_body_and_atomic_large_trailer_rollback() {
-    use marbhttp_body_secure::{Framing, SecureAllowlistEncodePolicy, SecureBodyConfig, SecureBodyDecoder, SecureBodyEncoder, SecureBodyReader, TrailerAllowlist};
-    use std::io::{Cursor, ErrorKind, Write};
+    use marbhttp_body_secure::{Framing, SecureAllowlistEncodePolicy, SecureBodyConfig, SecureBodyEncoder, TrailerAllowlist};
+    use std::io::{ErrorKind, Write};
 
     let wire = b"4\r\ndata\r\n0\r\nX-Ok: yes\r\n\r\n";
-    let reader = SecureBodyReader::<_, 64>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new()).unwrap());
-    let out_wire = SecureBodyEncoder::new(Framing::Chunked).into_writer(Vec::new()).write_body(reader).unwrap();
-    assert_eq!(out_wire, wire);
+    assert_eq!(SecureBodyEncoder::new(Framing::Chunked).into_writer(Vec::new()).write_body(mk_sec_reader(wire)).unwrap(), wire);
 
     // CompactSecureBodyWriter enforces allowlist during write_body.
     let allow = TrailerAllowlist::from_slice(&[b"X-Allowed"]);
-    let pol = SecureAllowlistEncodePolicy::with_allowlist(SecureBodyConfig::new(), &allow);
-    let reader_bad = SecureBodyReader::<_, 64>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new()).unwrap());
-    let err = pol.body_writer(Vec::new(), Framing::Chunked).write_body(reader_bad).unwrap_err();
+    let err = SecureAllowlistEncodePolicy::with_allowlist(SecureBodyConfig::new(), &allow).body_writer(Vec::new(), Framing::Chunked).write_body(mk_sec_reader(wire)).unwrap_err();
     io_err::assert_io_err(&err, ErrorKind::InvalidInput, &marbhttp_body_secure::EncodeError::ForbiddenTrailer);
 
     // Atomic >2048B trailer rollback on forbidden trailer.
