@@ -358,6 +358,13 @@ fn consume_eol_scalar_meta(buf: &[u8], pos: usize) -> Result<(usize, bool), Erro
 }
 
 /// Cold-path syntax diagnostics reporting the exact error kind and byte offset.
+///
+/// ```
+/// use marbhttp_header::span::diagnostic::{diagnose_request, SyntaxErrorKind};
+///
+/// let err = diagnose_request(b"GET / HTTP/9.9\r\n\r\n").unwrap();
+/// assert_eq!(err.kind, SyntaxErrorKind::Version);
+/// ```
 pub mod diagnostic {
     use super::{is_val_byte, Error, Header, ParseCursor, Span, SpanConfig};
     use crate::ensure;

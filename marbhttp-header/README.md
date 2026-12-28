@@ -3,7 +3,7 @@
 A SIMD-accelerated Rust HTTP/1.x head parser. Zero external runtime
 dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89,
 and `#![no_std]` compatible (alloc-free core with `--no-default-features`;
-Cargo features: `default = ["std"]`, `alloc`, `std`).
+Cargo features: `default = ["std"]`, `alloc`, `std`, `simd-tier-override`).
 
 ## Quickstart
 
@@ -193,9 +193,9 @@ secure mode.
 
 ## Tests
 
-Strict API tests, plus span/lazy/secure/range/cond/media/URI/resume/SIMD-parity
+Strict API tests, plus span/lazy/secure/range/cond/media/URI/resume/builder/SIMD-parity
 tests authored across `tests/suite.rs`, `tests/api_and_perf.rs`,
-`tests/content_and_preconditions.rs`, `tests/parsers_uri_resume.rs`, and `tests/simd_parity.rs`
+`tests/content_and_preconditions.rs`, `tests/parsers_uri_resume.rs`, `tests/builders.rs`, and `tests/simd_parity.rs`
 (run `cargo test --release -p marbhttp-header` and `cargo test --doc -p marbhttp-header`). Span API correctness is covered by
 differential tests (tight == scalar on method/path/headers,
 truncations, empty names at <64/=64/>64 bytes, CONNECT/Host/
@@ -218,10 +218,11 @@ a replacement for a server that only needs 1-2 headers.
 - **`Method` & `StatusCode`**: zero-copy typed wrappers at the crate root (`Method::from_bytes`, `as_bytes`, `is_safe`, `is_idempotent`; `StatusCode::from_u16`, `canonical_reason`, `is_informational`/`is_success`/`is_redirection`/`is_client_error`/`is_server_error`, plus `From`/`TryFrom` conversions).
 - **`marbhttp_header::range`**: zero-allocation `no_std` RFC 9110 §13.1.5 / §14.1.2 / §14.4 range parsers and formatters (`parse_range_header`, `parse_byte_ranges_into`, `resolve_byte_ranges`, `coalesce_byte_ranges`, `resolve_byte_ranges_coalesced`, `parse_content_range`, `ContentRange::format_into`, `format_content_range`, `format_unsatisfied_content_range`, `parse_if_range`).
 - **`marbhttp_header::cond`**: RFC 9110 / RFC 9111 conditional and caching header codecs (`HttpDate`, `parse_http_date`, `EntityTag`, `parse_etag`, `RetryAfter`, `parse_retry_after`, `Preconditions`, `evaluate_preconditions`, `Vary`, `CacheControl`, `parse_cache_control`, `parse_age`).
-- **`marbhttp_header::media`**: RFC 9110 §8.3 / §8.4 / §12.5 MIME type, `Content-Encoding`, and `Accept` / `Accept-Encoding` / `Accept-Language` content negotiation (`MediaType`, `Accept`, `AcceptEncoding`, `AcceptLanguage`, `ContentEncoding`, `ContentCoding`, with `.negotiate(...)` and `parse_*` helpers).
-- **`marbhttp_header::uri`**: SIMD-accelerated RFC 9112 §3.2 / RFC 3986 request-target and authority parsers, `UriBuilder`, path normalization, and percent-decoding (`parse_target`, `parse_target_bytes`, `parse_target_with_browser`, `parse_authority`, `parse_authority_bytes`, `parse_path_and_query`, `UriBuilder`, `normalize_path*`, `percent_decode*`, `is_clean_path`).
+- **`marbhttp_header::media`**: RFC 9110 §8.3 / §8.4 / §12.5 MIME type, `Content-Encoding`, and `Accept` / `Accept-Encoding` / `Accept-Language` content negotiation (`MediaType`, `MediaTypeBuilder`, `encode_media_type`, `format_media_type_into`, `Accept`, `AcceptEncoding`, `AcceptLanguage`, `ContentEncoding`, `ContentCoding`, with `.negotiate(...)` and `parse_*` helpers).
+- **`marbhttp_header::uri`**: SIMD-accelerated RFC 9112 §3.2 / RFC 3986 request-target and authority parsers, `UriBuilder`, structured `QueryBuilder` / `encode_query_pairs*`, path normalization, and percent-decoding (`parse_target`, `parse_target_bytes`, `parse_target_with_browser`, `parse_authority`, `parse_authority_bytes`, `parse_path_and_query`, `UriBuilder`, `QueryBuilder`, `normalize_path*`, `percent_decode*`, `is_clean_path`).
+- **`marbhttp_header::content_disposition`**: RFC 6266 / RFC 8187 `Content-Disposition` parser, decoder, and injection-safe structured builder (`parse_content_disposition`, `ContentDisposition`, `ContentDispositionBuilder`, `encode_rfc8187_utf8`, `DispositionType`, `ExtValue`).
 - **Connection / proxy & chunk helpers**: `is_hop_by_hop_header`, `is_connection_option`, `is_protected_forwarding_header`, `parse_chunk_size_with_max_ext`, and `span::diagnostic` (`diagnose_request`, `diagnose_request_with_config`, `diagnose_response`, `diagnose_response_with_config` with byte offsets and line/column diagnostics).
-- **Re-exports from `marbhttp-header-secure`**: `auth`, `browser_sec`, `content_disposition`, `cookie`, `cors`, `forwarded`, `link`, `sfv`, `websocket`, `parse_hsts`, `StrictTransportSecurity`, `HstsError`, `ExtensiblePriority`, `KnownHeader`, `classify_known_header`, `HeaderIndex`, `IndexedHeaderValuesIter`, `ByteSink`, `SliceSink`, `SinkOverflow`, `encode_http1_request_head`, `encode_http1_response_head`, `canonical_reason`, `RequestMethod`, `ResponseFraming`, `is_hop_by_hop_known`, `is_protected_connection_target`, and (with `alloc` / `std`) `HeaderMap` (including `HeaderMap::with_seed`, `PartialEq`/`Eq`, `keys_len`, `get_str`/`get_all_str`, and `Entry` / `OccupiedEntry` / `VacantEntry`), `Extensions`, `HeaderKey`, `HeaderMapIter`, `HeaderMapKeys`, `HeaderMapValues`, `HeaderMapAllValues`, `HeaderMapStrValues`, `BoundedVecSink`, `RequestHead`, `ResponseHead`, `sanitize_hop_by_hop`, `encode_http1_request_head_map`, `encode_http1_response_head_map`.
+- **Re-exports from `marbhttp-header-secure`**: `auth`, `browser_sec`, `cookie`, `cors`, `forwarded`, `link`, `sfv`, `websocket`, `parse_hsts`, `StrictTransportSecurity`, `HstsError`, `ExtensiblePriority`, `KnownHeader`, `classify_known_header`, `HeaderIndex`, `IndexedHeaderValuesIter`, `ByteSink`, `SliceSink`, `SinkOverflow`, `encode_http1_request_head`, `encode_http1_request_head_version`, `encode_http1_response_head`, `encode_http1_response_head_version`, `canonical_reason`, `RequestMethod`, `ResponseFraming`, `TypedHeader`, `CombinableTypedHeader`, and (with `alloc` / `std`) `HeaderMap` (including `HeaderMap::with_seed`, `PartialEq`/`Eq`, `keys_len`, `get_str`/`get_all_str`, and `Entry` / `OccupiedEntry` / `VacantEntry`), `Extensions`, `HeaderKey`, `HeaderMapIter`, `HeaderMapKeys`, `HeaderMapValues`, `HeaderMapAllValues`, `HeaderMapStrValues`, `BoundedVecSink`, `RequestHead`, `ResponseHead`, `sanitize_hop_by_hop`, `encode_http1_request_head_map`, `encode_http1_request_head_map_version`, `encode_http1_response_head_map`, `encode_http1_response_head_map_version`.
 
 ```rust
 use marbhttp_header::range::{

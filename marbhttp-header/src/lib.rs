@@ -11,14 +11,17 @@
 //! assert_eq!(ParserConfig::default().parse_request(&mut req, raw), Ok(Status::Complete(raw.len())));
 //! assert_eq!((req.method, req.path, req.headers[0].name), (Some("GET"), Some("/items"), "Host"));
 //! ```
+#[cfg(feature = "alloc")]
+extern crate alloc;
 use core::{fmt, mem::MaybeUninit, result, str};
 pub mod lazy;
 pub mod media;
 mod simd;
 pub mod span;
 use marbhttp_header_secure::_swar::{eq_ascii_4, eq_ascii_8};
+pub(crate) use marbhttp_header_secure::as_dyn_sink;
 pub use marbhttp_header_secure::{
-    auth, browser_sec, canonical_reason, classify_known_header, content_disposition, cookie, cors, decode_combined, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head,
+    auth, browser_sec, canonical_reason, classify_known_header, cookie, cors, decode_combined, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head,
     encode_http1_response_head_version, forwarded, host_valid, is_forbidden_trailer_name, link, parse_content_length, parse_hsts, sfv, te_chunked, value_control_free, websocket, ByteSink, CombinableTypedHeader,
     ExtensiblePriority, HeaderIndex, HstsError, Http1EncodeError, IndexedHeaderValuesIter, IndexingMode, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink, StrictTransportSecurity, TypedHeader,
     TypedHeaderName, TypedInsertError,
@@ -146,7 +149,7 @@ pub(crate) fn validate_token_list<E: Copy>(input: &[u8], err: E) -> result::Resu
     }
     Ok((b, count, saw_star))
 }
-#[inline(always)]
+#[inline]
 fn is_canonical_token_list(raw: &[u8]) -> bool {
     let (len, mut i) = (raw.len(), 0usize);
     while i < len {
@@ -192,14 +195,36 @@ pub(crate) fn format_raw_token_list_uninit(raw: &[u8], dst: &mut [MaybeUninit<u8
     }
     Some(pos)
 }
-#[inline]
-pub(crate) fn encode_raw_token_list<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> result::Result<usize, SinkOverflow> {
+#[inline(never)]
+fn encode_raw_token_list_dyn(raw: &[u8], out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
     if is_canonical_token_list(raw) {
         out.try_extend_from_slice(raw)?;
-        Ok(raw.len())
-    } else {
-        encode_token_list(TokenListIter::new(raw), out)
+        return Ok(raw.len());
     }
+    let (start, mut first) = (out.len(), true);
+    for tok in TokenListIter::new(raw) {
+        if (!first && out.try_extend_from_slice(b", ").is_err()) || out.try_extend_from_slice(tok).is_err() {
+            out.truncate(start);
+            return Err(SinkOverflow);
+        }
+        first = false;
+    }
+    Ok(out.len() - start)
+}
+#[inline(always)]
+pub(crate) fn encode_raw_token_list<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> result::Result<usize, SinkOverflow> {
+    encode_raw_token_list_dyn(raw, &mut as_dyn_sink(out))
+}
+#[inline(never)]
+pub(crate) fn encode_mapped_tokens_dyn<T>(items: &[T], as_bytes: fn(&T) -> &[u8], out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
+    let start = out.len();
+    for (idx, item) in items.iter().enumerate() {
+        if (idx > 0 && out.try_extend_from_slice(b", ").is_err()) || out.try_extend_from_slice(as_bytes(item)).is_err() {
+            out.truncate(start);
+            return Err(SinkOverflow);
+        }
+    }
+    Ok(out.len() - start)
 }
 #[inline]
 pub(crate) fn encode_token_list<'a, S: ByteSink + ?Sized>(iter: impl IntoIterator<Item = &'a [u8]>, out: &mut S) -> result::Result<usize, SinkOverflow> {
@@ -309,19 +334,9 @@ pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> {
     Ok(Allow { raw: if count == 0 { b"" } else { raw } })
 }
 #[doc = "Encodes a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `out` without allocation."]
-#[inline]
+#[inline(always)]
 pub fn encode_allow<S: ByteSink + ?Sized>(methods: &[Method], out: &mut S) -> result::Result<usize, SinkOverflow> {
-    let mut written = 0usize;
-    for (idx, m) in methods.iter().enumerate() {
-        if idx > 0 {
-            out.try_extend_from_slice(b", ")?;
-            written += 2;
-        }
-        let b = m.as_bytes();
-        out.try_extend_from_slice(b)?;
-        written += b.len();
-    }
-    Ok(written)
+    encode_mapped_tokens_dyn(methods, |m| m.as_bytes(), &mut as_dyn_sink(out))
 }
 #[doc = "Formats a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `dst` without allocation."]
 #[inline]
@@ -1389,7 +1404,7 @@ pub mod cond {
         pub fn weak_eq(&self, other: &Self) -> bool {
             self.tag == other.tag
         }
-        #[inline(always)]
+        #[inline]
         fn format_into_uninit(&self, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
             if crate::simd::find_etag_stop(self.tag, 0).is_some() {
                 return None;
@@ -1728,7 +1743,7 @@ pub mod cond {
                 $(#[doc = $doc] #[inline(always)] pub const fn $fn(self) -> bool { (self.flags & $bit) != 0 }
                 #[doc = "Consuming builder setter for the corresponding `Cache-Control` flag directive."] #[inline(always)] pub const fn $with(mut self, value: bool) -> Self { if value { self.flags |= $bit; } else { self.flags &= !$bit; } self })*
                 #[doc = "Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present)."] #[inline] pub fn merge(&mut self, other: Self) { self.flags |= other.flags; (self.max_age, self.s_maxage, self.min_fresh, self.stale_while_revalidate, self.stale_if_error) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh), other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error)); self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) }; }
-                #[inline(always)] fn write_directives<E>(&self, mut push: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> { let mut first = true;
+                #[inline] fn write_directives<E>(&self, mut push: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> { let mut first = true;
                     macro_rules! emit_sep { () => { if !first { push(b", ")?; } first = false; }; }
                     if self.flags != 0 {
                         for (bit, name) in [(CC_PUBLIC, b"public".as_slice()), (CC_PRIVATE, b"private"), (CC_NO_CACHE, b"no-cache"), (CC_NO_STORE, b"no-store"), (CC_NO_TRANSFORM, b"no-transform"), (CC_ONLY_IF_CACHED, b"only-if-cached"), (CC_MUST_REVALIDATE, b"must-revalidate"), (CC_PROXY_REVALIDATE, b"proxy-revalidate"), (CC_IMMUTABLE, b"immutable"), (CC_MUST_UNDERSTAND, b"must-understand")] {
@@ -1736,7 +1751,8 @@ pub mod cond {
                     if let Some(v) = self.max_stale { emit_sep!(); push(b"max-stale=")?; if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) { push(&tmp[..n])?; } } else if self.has_max_stale() { emit_sep!(); push(b"max-stale")?; }
                     for (val, pfx) in [(self.max_age, b"max-age=".as_slice()), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] {
                         if let Some(v) = val { emit_sep!(); push(pfx)?; if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) { push(&tmp[..n])?; } } } Ok(()) }
-                #[doc = "Encodes these `Cache-Control` directives into `out` without allocation."] #[inline] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> { let s = out.len(); if self.write_directives(|x| out.try_extend_from_slice(x)).is_err() { out.truncate(s); return Err(crate::SinkOverflow); } Ok(out.len() - s) }
+                #[inline(never)] fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> { let s = out.len(); if self.write_directives(|x| out.try_extend_from_slice(x)).is_err() { out.truncate(s); return Err(crate::SinkOverflow); } Ok(out.len() - s) }
+                #[doc = "Encodes these `Cache-Control` directives into `out` without allocation."] #[inline(always)] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> { self.encode_dyn(&mut crate::as_dyn_sink(out)) }
                 #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { self.encode(&mut crate::SliceSink::new(dst)).ok() }
                 #[doc = "Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`)."] #[inline] pub fn freshness_lifetime(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>) -> Option<u64> {
                     if is_shared && let Some(s) = self.s_maxage { Some(s as u64) } else if let Some(m) = self.max_age { Some(m as u64) } else if let (Some(d), Some(e)) = (date, expires) { Some(e.to_unix_secs().saturating_sub(d.to_unix_secs()).max(0) as u64) } else { None } }
@@ -1890,12 +1906,279 @@ pub mod cond {
     }
 }
 
+/// Zero-allocation RFC 6266 / RFC 8187 `Content-Disposition` parser, encoder, and structured builder.
+///
+/// Re-exports all items from [`marbhttp_header_secure::content_disposition`] and adds
+/// [`content_disposition::ContentDispositionBuilder`] and [`content_disposition::encode_rfc8187_utf8`] for injection-safe header construction.
+///
+/// ```
+/// use marbhttp_header::content_disposition::{
+///     parse_content_disposition, ContentDispositionBuilder, DispositionType,
+/// };
+/// use marbhttp_header::SliceSink;
+///
+/// let mut buf = [0u8; 128];
+/// let n = ContentDispositionBuilder::attachment()
+///     .filename(b"report.pdf")
+///     .filename_utf8("résumé.pdf")
+///     .format_into(&mut buf)
+///     .unwrap();
+/// let parsed = parse_content_disposition(&buf[..n]).unwrap();
+/// assert_eq!(parsed.kind, DispositionType::Attachment);
+/// assert_eq!(parsed.filename, Some(b"report.pdf".as_slice()));
+/// let mut decoded = [0u8; 32];
+/// let mut sink = SliceSink::new(&mut decoded);
+/// parsed.filename_ext.unwrap().decode(&mut sink).unwrap();
+/// assert_eq!(sink.as_slice(), "résumé.pdf".as_bytes());
+/// ```
+pub mod content_disposition {
+    pub use marbhttp_header_secure::content_disposition::*;
+    use marbhttp_header_secure::{as_dyn_sink, is_tchar_byte, ByteSink, SliceSink};
+
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+    #[inline(always)]
+    const fn is_encode_ctl(b: u8) -> bool {
+        b < 0x20 || b == 0x7f
+    }
+
+    #[inline(always)]
+    const fn is_attr_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+    }
+
+    #[inline(always)]
+    const fn is_lang_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'-'
+    }
+
+    #[inline]
+    fn write_quoted_param_dyn(key: &[u8], val: &[u8], out: &mut dyn ByteSink) -> Result<(), DispositionError> {
+        for &b in val {
+            if is_encode_ctl(b) {
+                return Err(DispositionError::ControlChar);
+            }
+        }
+        out.try_extend_from_slice(b"; ")?;
+        out.try_extend_from_slice(key)?;
+        out.try_extend_from_slice(b"=\"")?;
+        for &b in val {
+            if b == b'"' || b == b'\\' {
+                out.try_push(b'\\')?;
+            }
+            out.try_push(b)?;
+        }
+        out.try_push(b'"')?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn encode_rfc8187_utf8_dyn(value: &str, language: Option<&str>, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
+        let lang = language.unwrap_or("").as_bytes();
+        if !lang.is_empty() && (lang[0] == b'-' || lang[lang.len() - 1] == b'-') {
+            return Err(DispositionError::InvalidExtValue);
+        }
+        for &b in lang {
+            if is_encode_ctl(b) {
+                return Err(DispositionError::ControlChar);
+            }
+            if !is_lang_char(b) {
+                return Err(DispositionError::InvalidExtValue);
+            }
+        }
+        let bytes = value.as_bytes();
+        for &b in bytes {
+            if is_encode_ctl(b) {
+                return Err(DispositionError::ControlChar);
+            }
+        }
+        let start = out.len();
+        let mut write = || -> Result<(), DispositionError> {
+            out.try_extend_from_slice(b"UTF-8'")?;
+            if !lang.is_empty() {
+                out.try_extend_from_slice(lang)?;
+            }
+            out.try_push(b'\'')?;
+            for &b in bytes {
+                if is_attr_char(b) {
+                    out.try_push(b)?;
+                } else {
+                    out.try_extend_from_slice(&[b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0x0f) as usize]])?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = write() {
+            out.truncate(start);
+            return Err(e);
+        }
+        Ok(out.len() - start)
+    }
+
+    /// Encodes a UTF-8 value as an RFC 8187 `ext-value` (`UTF-8'<lang>'<percent-encoded>`) into `out`.
+    ///
+    /// Rejects CR, LF, NUL, and all ASCII control characters (`< 0x20` or `0x7F`) with
+    /// [`DispositionError::ControlChar`], and rolls back `out` atomically on error.
+    #[inline(always)]
+    pub fn encode_rfc8187_utf8<S: ByteSink + ?Sized>(value: &str, language: Option<&str>, out: &mut S) -> Result<usize, DispositionError> {
+        encode_rfc8187_utf8_dyn(value, language, &mut as_dyn_sink(out))
+    }
+
+    /// Structured, injection-safe RFC 6266 / RFC 8187 `Content-Disposition` header builder.
+    ///
+    /// Rejects CR, LF, NUL, and control characters in all fields, escapes quotes/backslashes in
+    /// `name` and `filename`, and RFC 8187 percent-encodes `filename*` (`UTF-8''...`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct ContentDispositionBuilder<'a> {
+        kind: DispositionType<'a>,
+        name: Option<&'a [u8]>,
+        filename: Option<&'a [u8]>,
+        filename_utf8: Option<&'a str>,
+        language: Option<&'a str>,
+    }
+
+    impl<'a> ContentDispositionBuilder<'a> {
+        /// Starts a builder with `inline` disposition.
+        #[inline(always)]
+        pub const fn inline() -> Self {
+            Self::new(DispositionType::Inline)
+        }
+
+        /// Starts a builder with `attachment` disposition.
+        #[inline(always)]
+        pub const fn attachment() -> Self {
+            Self::new(DispositionType::Attachment)
+        }
+
+        /// Starts a builder with `form-data` disposition (RFC 7578).
+        #[inline(always)]
+        pub const fn form_data() -> Self {
+            Self::new(DispositionType::FormData)
+        }
+
+        /// Starts a builder with a custom RFC 9110 disposition type token.
+        #[inline(always)]
+        pub const fn custom(kind: &'a [u8]) -> Self {
+            Self::new(DispositionType::Other(kind))
+        }
+
+        /// Starts a builder with an explicit [`DispositionType`].
+        #[inline(always)]
+        pub const fn new(kind: DispositionType<'a>) -> Self {
+            Self { kind, name: None, filename: None, filename_utf8: None, language: None }
+        }
+
+        /// Sets the quoted `name` parameter (commonly used with `form-data`).
+        #[inline(always)]
+        pub const fn name(mut self, name: &'a [u8]) -> Self {
+            self.name = Some(name);
+            self
+        }
+
+        /// Sets the ASCII fallback `filename` quoted-string parameter.
+        #[inline(always)]
+        pub const fn filename(mut self, filename: &'a [u8]) -> Self {
+            self.filename = Some(filename);
+            self
+        }
+
+        /// Sets the RFC 8187 UTF-8 `filename*` parameter (percent-encoded on encode).
+        #[inline(always)]
+        pub const fn filename_utf8(mut self, filename: &'a str) -> Self {
+            self.filename_utf8 = Some(filename);
+            self.language = None;
+            self
+        }
+
+        /// Sets the RFC 8187 UTF-8 `filename*` parameter with a BCP 47 language tag.
+        #[inline(always)]
+        pub const fn filename_utf8_with_lang(mut self, filename: &'a str, language: &'a str) -> Self {
+            self.filename_utf8 = Some(filename);
+            self.language = Some(language);
+            self
+        }
+
+        #[inline(never)]
+        fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
+            let kind = self.kind.as_bytes();
+            if kind.is_empty() {
+                return Err(DispositionError::InvalidType);
+            }
+            for &b in kind {
+                if is_encode_ctl(b) {
+                    return Err(DispositionError::ControlChar);
+                }
+                if !is_tchar_byte(b) {
+                    return Err(DispositionError::InvalidType);
+                }
+            }
+            let start = out.len();
+            let mut write = || -> Result<(), DispositionError> {
+                out.try_extend_from_slice(kind)?;
+                if let Some(name) = self.name {
+                    write_quoted_param_dyn(b"name", name, out)?;
+                }
+                if let Some(filename) = self.filename {
+                    write_quoted_param_dyn(b"filename", filename, out)?;
+                }
+                if let Some(fname_utf8) = self.filename_utf8 {
+                    out.try_extend_from_slice(b"; filename*=")?;
+                    encode_rfc8187_utf8_dyn(fname_utf8, self.language, out)?;
+                }
+                Ok(())
+            };
+            if let Err(e) = write() {
+                out.truncate(start);
+                return Err(e);
+            }
+            Ok(out.len() - start)
+        }
+
+        /// Encodes this `Content-Disposition` header value into `out` atomically without allocation.
+        #[inline(always)]
+        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
+            self.encode_dyn(&mut as_dyn_sink(out))
+        }
+
+        /// Formats this `Content-Disposition` header value into `dst` without allocation.
+        #[inline]
+        pub fn format_into(&self, dst: &mut [u8]) -> Result<usize, DispositionError> {
+            self.encode(&mut SliceSink::new(dst))
+        }
+
+        /// Encodes this `Content-Disposition` header value into a newly allocated `String`.
+        #[cfg(feature = "alloc")]
+        #[inline]
+        pub fn encode_to_string(&self) -> Result<alloc::string::String, DispositionError> {
+            let mut buf = alloc::vec::Vec::new();
+            self.encode(&mut buf)?;
+            alloc::string::String::from_utf8(buf).map_err(|_| DispositionError::InvalidUtf8)
+        }
+    }
+}
+
 /// SIMD/SWAR-accelerated zero-copy RFC 9112 §3.2 request-target and RFC 3986 authority parser.
 ///
 /// Re-exports `marbhttp_header_secure::uri` types, sink helpers (`Decoded`, `UriNormalizeError`,
 /// `percent_decode_to_sink`, `normalize_path_to_sink`), slice helpers (`percent_decode_slice`,
 /// `normalize_path_slice`), and under `alloc`, `percent_decode_cow` and `normalize_path_cow`, while
-/// providing SIMD-accelerated `parse_*`, `is_clean_path`, `percent_decode`, and `normalize_path`.
+/// providing SIMD-accelerated `parse_*`, `is_clean_path`, `percent_decode`, `normalize_path`, and
+/// the structured [`uri::QueryBuilder`] encoder.
+///
+/// ```
+/// use marbhttp_header::uri::{parse_target_bytes, QueryBuilder, TargetForm};
+/// use marbhttp_header::SliceSink;
+///
+/// let target = parse_target_bytes(b"/search?q=rust").unwrap();
+/// assert_eq!(target.form, TargetForm::Origin);
+///
+/// let mut buf = [0u8; 64];
+/// let mut sink = SliceSink::new(&mut buf);
+/// let mut qb = QueryBuilder::with_leading_question_mark(&mut sink);
+/// qb.append_pair(b"q", b"a&b=c").unwrap().append_pair(b"page", b"2").unwrap();
+/// let n = qb.finish();
+/// assert_eq!(&buf[..n], b"?q=a%26b%3Dc&page=2");
+/// ```
 pub mod uri {
     use core::fmt;
     pub use marbhttp_header_secure::uri::{
@@ -1905,7 +2188,7 @@ pub mod uri {
     };
     #[cfg(feature = "alloc")]
     pub use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, percent_decode_cow, percent_encode_cow, resolve_reference_vec};
-    use marbhttp_header_secure::{SecureError, SliceSink, Span};
+    use marbhttp_header_secure::{as_dyn_sink, ByteSink, SecureError, SinkOverflow, SliceSink, Span};
 
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
@@ -2018,5 +2301,176 @@ pub mod uri {
         crate::ensure!(!input.is_empty(), PathNormError::Empty);
         crate::ensure!(input[0] == b'/', PathNormError::InvalidPath);
         map_decoded(marbhttp_header_secure::uri::normalize_path(input, &mut SliceSink::new(out)), out)
+    }
+
+    crate::def_err_enum!(#[doc = "Error returned when building a structured URI query string."] pub enum QueryBuildError {
+        ControlChar => "query parameter contains a forbidden control character (CR/LF/NUL/CTL)",
+        BufferTooSmall => "destination byte sink overflow while encoding query string",
+    });
+
+    impl From<SinkOverflow> for QueryBuildError {
+        #[inline(always)]
+        fn from(_: SinkOverflow) -> Self {
+            Self::BufferTooSmall
+        }
+    }
+
+    #[inline(always)]
+    fn has_ctl_byte(bytes: &[u8]) -> bool {
+        bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+    }
+
+    #[inline]
+    fn write_percent_encoded_dyn(bytes: &[u8], out: &mut dyn ByteSink) -> Result<(), QueryBuildError> {
+        if let Decoded::Borrowed(raw) = percent_encode(bytes, EncodeSet::Unreserved, out)? {
+            out.try_extend_from_slice(raw)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn append_query_entry_dyn(out: &mut dyn ByteSink, sep: Option<u8>, key: &[u8], value: Option<&[u8]>) -> Result<(), QueryBuildError> {
+        if has_ctl_byte(key) || value.is_some_and(has_ctl_byte) {
+            return Err(QueryBuildError::ControlChar);
+        }
+        let start = out.len();
+        let mut write = || -> Result<(), QueryBuildError> {
+            if let Some(s) = sep {
+                out.try_push(s)?;
+            }
+            write_percent_encoded_dyn(key, out)?;
+            if let Some(v) = value {
+                out.try_push(b'=')?;
+                write_percent_encoded_dyn(v, out)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = write() {
+            out.truncate(start);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation, injection-safe structured URI query string builder.
+    ///
+    /// Percent-encodes every key and value using [`EncodeSet::Unreserved`] so `&`, `=`, `+`, `#`,
+    /// `%`, spaces, and non-ASCII bytes cannot smuggle additional parameters, and rejects CR, LF,
+    /// NUL, and all ASCII control characters (`< 0x20` or `0x7F`).
+    pub struct QueryBuilder<'a, S: ByteSink + ?Sized> {
+        out: &'a mut S,
+        start: usize,
+        count: usize,
+        leading_question_mark: bool,
+    }
+
+    impl<S: ByteSink + ?Sized> fmt::Debug for QueryBuilder<'_, S> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("QueryBuilder").field("written", &self.len()).field("count", &self.count).finish()
+        }
+    }
+
+    impl<'a, S: ByteSink + ?Sized> QueryBuilder<'a, S> {
+        /// Creates a new [`QueryBuilder`] writing bare `k=v&k2=v2` query pairs into `out`.
+        #[inline(always)]
+        pub fn new(out: &'a mut S) -> Self {
+            let start = out.len();
+            Self { out, start, count: 0, leading_question_mark: false }
+        }
+
+        /// Creates a new [`QueryBuilder`] that prefixes the first emitted entry with `?`.
+        #[inline(always)]
+        pub fn with_leading_question_mark(out: &'a mut S) -> Self {
+            let start = out.len();
+            Self { out, start, count: 0, leading_question_mark: true }
+        }
+
+        /// Appends a percent-encoded `key=value` pair, rejecting CR/LF/NUL/CTL bytes.
+        ///
+        /// On error, `out` is rolled back atomically to its length prior to this call.
+        #[inline(always)]
+        pub fn append_pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, QueryBuildError> {
+            let sep = if self.count > 0 {
+                Some(b'&')
+            } else if self.leading_question_mark {
+                Some(b'?')
+            } else {
+                None
+            };
+            append_query_entry_dyn(&mut as_dyn_sink(self.out), sep, key, Some(value))?;
+            self.count += 1;
+            Ok(self)
+        }
+
+        /// Appends a percent-encoded bare `key` flag (without `=value`), rejecting CR/LF/NUL/CTL bytes.
+        ///
+        /// On error, `out` is rolled back atomically to its length prior to this call.
+        #[inline(always)]
+        pub fn append_flag(&mut self, key: &[u8]) -> Result<&mut Self, QueryBuildError> {
+            let sep = if self.count > 0 {
+                Some(b'&')
+            } else if self.leading_question_mark {
+                Some(b'?')
+            } else {
+                None
+            };
+            append_query_entry_dyn(&mut as_dyn_sink(self.out), sep, key, None)?;
+            self.count += 1;
+            Ok(self)
+        }
+
+        /// Returns the number of bytes written by this builder so far.
+        #[inline(always)]
+        pub fn len(&self) -> usize {
+            self.out.len() - self.start
+        }
+
+        /// Returns `true` if no query entries have been appended yet.
+        #[inline(always)]
+        pub const fn is_empty(&self) -> bool {
+            self.count == 0
+        }
+
+        /// Finishes building and returns the total number of bytes written to the sink.
+        #[inline(always)]
+        pub fn finish(self) -> usize {
+            self.out.len() - self.start
+        }
+    }
+
+    #[inline(never)]
+    fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, QueryBuildError> {
+        let start = out.len();
+        for (idx, &(k, v)) in pairs.iter().enumerate() {
+            if let Err(e) = append_query_entry_dyn(out, (idx > 0).then_some(b'&'), k, Some(v)) {
+                out.truncate(start);
+                return Err(e);
+            }
+        }
+        Ok(out.len() - start)
+    }
+
+    /// Encodes a slice of `(key, value)` query pairs atomically into `out` without allocation.
+    #[inline(always)]
+    pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, QueryBuildError> {
+        encode_query_pairs_dyn(pairs, &mut as_dyn_sink(out))
+    }
+
+    /// Encodes a slice of `(key, value)` query pairs into `dst` and returns the ASCII `&str`.
+    #[inline]
+    pub fn encode_query_pairs_slice<'a>(pairs: &[(&[u8], &[u8])], dst: &'a mut [u8]) -> Result<&'a str, QueryBuildError> {
+        let n = encode_query_pairs(pairs, &mut SliceSink::new(dst))?;
+        // SAFETY: `percent_encode` with `EncodeSet::Unreserved`, `'='`, and `'&'` emits strictly 7-bit ASCII.
+        Ok(unsafe { crate::simd::ascii_str_unchecked(&dst[..n]) })
+    }
+
+    /// Encodes a slice of `(key, value)` query pairs into a newly allocated `String`.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub fn encode_query_pairs_string(pairs: &[(&[u8], &[u8])]) -> Result<alloc::string::String, QueryBuildError> {
+        let mut buf = alloc::vec::Vec::new();
+        encode_query_pairs(pairs, &mut buf)?;
+        // SAFETY: `encode_query_pairs` emits strictly 7-bit ASCII bytes.
+        Ok(unsafe { alloc::string::String::from_utf8_unchecked(buf) })
     }
 }
