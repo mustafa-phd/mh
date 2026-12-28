@@ -15,8 +15,9 @@
 use core::fmt;
 
 use crate::{
+    _swar::{scan_quoted_end, word_has_mask},
     auth::{b64_pad_len, b64_trailing_bits_ok, ct_b64_enc, ct_b64_val},
-    doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, scan_tchar_end,
+    doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
     skip_ows, trim_ows, value_control_free, ByteSink, SinkOverflow,
 };
@@ -550,8 +551,17 @@ pub struct WebSocketExtensionParam<'a> {
 pub struct WebSocketExtensionParamIter<'a> {
     rest: &'a [u8],
 }
+#[inline(always)]
+fn scan_ws_token_end_trusted(s: &[u8], mut i: usize) -> usize {
+    let len = s.len();
+    while i < len && !matches!(s[i], b';' | b',' | b'=' | b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
 impl<'a> Iterator for WebSocketExtensionParamIter<'a> {
     type Item = WebSocketExtensionParam<'a>;
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let (s, mut i) = (self.rest, skip_ows(self.rest, 0));
         if i >= s.len() || s[i] != b';' {
@@ -559,21 +569,21 @@ impl<'a> Iterator for WebSocketExtensionParamIter<'a> {
             return None;
         }
         i = skip_ows(s, i + 1);
-        let ne = scan_tchar_end(s, i);
+        let ne = scan_ws_token_end_trusted(s, i);
         let name = &s[i..ne];
         i = skip_ows(s, ne);
         if i < s.len() && s[i] == b'=' {
             i = skip_ows(s, i + 1);
             if i < s.len() && s[i] == b'"' {
-                return if let Ok((val, nx, _)) = scan_quoted_checked(s, i + 1, is_ctl_byte, (), ()) {
-                    self.rest = &s[nx..];
-                    Some(WebSocketExtensionParam { name, value: Some(val), quoted: true })
+                return if let Some(end) = scan_quoted_end(s, i + 1) {
+                    self.rest = &s[end + 1..];
+                    Some(WebSocketExtensionParam { name, value: Some(&s[i + 1..end]), quoted: true })
                 } else {
                     self.rest = b"";
                     None
                 };
             }
-            let ve = scan_tchar_end(s, i);
+            let ve = scan_ws_token_end_trusted(s, i);
             self.rest = &s[ve..];
             Some(WebSocketExtensionParam { name, value: Some(&s[i..ve]), quoted: false })
         } else {
@@ -624,6 +634,36 @@ fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize), WebSocke
     }
     Ok((ne, i))
 }
+#[inline(always)]
+fn scan_extension_end_trusted(s: &[u8], start: usize) -> Option<(usize, usize)> {
+    let ne = scan_ws_token_end_trusted(s, start);
+    if ne == start {
+        return None;
+    }
+    let len = s.len();
+    let mut j = ne;
+    while j < len {
+        let mut k = j;
+        while k + 8 <= len {
+            let w = read_le_u64(s, k);
+            let m = word_has_mask(w, b',') | word_has_mask(w, b'"');
+            if m != 0 {
+                k += (m.trailing_zeros() as usize) >> 3;
+                break;
+            }
+            k += 8;
+        }
+        while k < len && s[k] != b',' && s[k] != b'"' {
+            k += 1;
+        }
+        j = k;
+        if j >= len || s[j] == b',' {
+            break;
+        }
+        j = scan_quoted_end(s, j + 1)? + 1;
+    }
+    Some((ne, j))
+}
 #[doc = "Zero-copy iterator over validated [`WebSocketExtension`] offers in [`SecWebSocketExtensions`]."]
 #[derive(Clone, Debug)]
 pub struct SecWebSocketExtensionsIter<'a> {
@@ -631,13 +671,14 @@ pub struct SecWebSocketExtensionsIter<'a> {
 }
 impl<'a> Iterator for SecWebSocketExtensionsIter<'a> {
     type Item = WebSocketExtension<'a>;
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let (s, i) = (self.rest, skip_ows_comma(self.rest, 0));
         if i >= s.len() {
             self.rest = b"";
             return None;
         }
-        let Ok((ne, end)) = scan_extension_end(s, i) else {
+        let Some((ne, end)) = scan_extension_end_trusted(s, i) else {
             self.rest = b"";
             return None;
         };

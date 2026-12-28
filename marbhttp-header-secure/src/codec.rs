@@ -663,6 +663,13 @@ pub mod capsule {
     #[doc = "Decodes a raw RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`, returning `(capsule_type, value, bytes_consumed)`."]
     #[inline]
     pub fn decode_raw_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(u64, &[u8], usize), CapsuleCodecError> {
+        if buf.len() >= 2 && (buf[0] | buf[1]) < 0x40 {
+            let (ty, plen) = (buf[0] as u64, buf[1] as usize);
+            bail_if!(plen > max_capsule_len, CapsuleCodecError::TooLarge);
+            let total = 2 + plen;
+            bail_if!(buf.len() < total, CapsuleCodecError::Incomplete);
+            return Ok((ty, &buf[2..total], total));
+        }
         let ((ty, n1), (length, n2)) = {
             let (t, a) = decode_varint(buf)?;
             ((t, a), decode_varint(&buf[a..])?)
@@ -702,6 +709,16 @@ pub mod capsule {
     #[doc = "Encodes an RFC 9297 §3.2 capsule header plus optional `prefix` and `payload` slices atomically into any [`ByteSink`]."]
     #[inline(always)]
     pub fn encode_raw_capsule_parts<S: ByteSink + ?Sized>(capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut S) -> Result<usize, CapsuleCodecError> {
+        if capsule_type <= 63 && prefix.is_empty() && payload.len() <= 62 {
+            let mut buf = [0u8; 64];
+            let plen = payload.len();
+            (buf[0], buf[1]) = (capsule_type as u8, plen as u8);
+            if plen > 0 {
+                buf[2..2 + plen].copy_from_slice(payload);
+            }
+            out.try_extend_from_slice(&buf[..2 + plen])?;
+            return Ok(2 + plen);
+        }
         encode_raw_capsule_parts_dyn(capsule_type, prefix, payload, &mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reassembler shared by HTTP/2 and HTTP/3."]
@@ -795,13 +812,19 @@ pub mod capsule {
                     continue;
                 }
                 let (ty, length) = if self.hdr_len == 0 {
-                    let Some((ty, l, n)) = dec2(chunk) else {
-                        self.hdr_buf[..chunk.len()].copy_from_slice(chunk);
-                        self.hdr_len = chunk.len() as u8;
-                        break;
-                    };
-                    chunk = &chunk[n..];
-                    (ty, l)
+                    if chunk.len() >= 2 && (chunk[0] | chunk[1]) < 0x40 {
+                        let (ty, l) = (chunk[0] as u64, chunk[1] as u64);
+                        chunk = &chunk[2..];
+                        (ty, l)
+                    } else {
+                        let Some((ty, l, n)) = dec2(chunk) else {
+                            self.hdr_buf[..chunk.len()].copy_from_slice(chunk);
+                            self.hdr_len = chunk.len() as u8;
+                            break;
+                        };
+                        chunk = &chunk[n..];
+                        (ty, l)
+                    }
                 } else {
                     let (prev, take) = (self.hdr_len as usize, (16 - self.hdr_len as usize).min(chunk.len()));
                     self.hdr_buf[prev..prev + take].copy_from_slice(&chunk[..take]);

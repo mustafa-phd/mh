@@ -71,7 +71,7 @@ impl<'a> Iterator for LinkParamsIter<'a> {
             self.rest = b"";
             return None;
         }
-        let Ok((param, ni)) = scan_link_param(self.rest, i) else {
+        let Some((param, ni)) = scan_link_param_trusted(self.rest, i) else {
             self.rest = b"";
             return None;
         };
@@ -189,6 +189,44 @@ fn scan_link_value_trusted(b: &[u8], i: usize) -> Option<(LinkValue<'_>, usize)>
     Some((LinkValue { target, params: &b[ps..j] }, j))
 }
 #[inline(always)]
+fn scan_link_token_end_trusted(b: &[u8], mut i: usize) -> usize {
+    let len = b.len();
+    while i < len && !matches!(b[i], b'=' | b';' | b',' | b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
+#[inline(always)]
+fn scan_link_param_trusted(b: &[u8], start: usize) -> Option<(LinkParam<'_>, usize)> {
+    let ne = scan_link_token_end_trusted(b, start);
+    if ne == start {
+        return None;
+    }
+    let name = &b[start..ne];
+    let mut i = skip_ows(b, ne);
+    if i >= b.len() || matches!(b[i], b';' | b',') {
+        return Some((LinkParam { name, value: b"", quoted: false }, i));
+    }
+    if b[i] != b'=' {
+        return None;
+    }
+    i = skip_ows(b, i + 1);
+    if i >= b.len() {
+        return None;
+    }
+    if b[i] == b'"' {
+        let end = scan_quoted_end(b, i + 1)?;
+        let value = &b[i + 1..end];
+        Some((LinkParam { name, value, quoted: true }, skip_ows(b, end + 1)))
+    } else {
+        let ve = scan_link_token_end_trusted(b, i);
+        if ve == i {
+            return None;
+        }
+        Some((LinkParam { name, value: &b[i..ve], quoted: false }, skip_ows(b, ve)))
+    }
+}
+#[inline(always)]
 fn scan_link_param(b: &[u8], start: usize) -> Result<(LinkParam<'_>, usize), LinkError> {
     let ne = scan_tchar_end(b, start);
     ensure!(ne > start, LinkError::InvalidParameter);
@@ -248,29 +286,6 @@ fn scan_link_value(b: &[u8], mut i: usize) -> Result<(LinkValue<'_>, usize), Lin
     ensure!(i >= len || b[i] == b',', LinkError::InvalidParameter);
     Ok((LinkValue { target, params: &b[ps..i] }, i))
 }
-#[inline(always)]
-fn is_valid_raw_quoted_inner(value: &[u8]) -> bool {
-    let (len, mut i) = (value.len(), 0usize);
-    while i < len {
-        let b = value[i];
-        if b == b'\\' {
-            i += 1;
-            if i >= len {
-                return false;
-            }
-            let c = value[i];
-            if (c < 0x20 && c != b'\t') || c == 0x7f {
-                return false;
-            }
-            i += 1;
-        } else if b == b'"' || (b < 0x20 && b != b'\t') || b == 0x7f {
-            return false;
-        } else {
-            i += 1;
-        }
-    }
-    true
-}
 #[inline(never)]
 fn write_param(name: &[u8], value: &[u8], out: &mut dyn ByteSink) -> Result<(), LinkError> {
     ensure!(is_tchar(name), LinkError::InvalidParameter);
@@ -300,24 +315,6 @@ fn write_param(name: &[u8], value: &[u8], out: &mut dyn ByteSink) -> Result<(), 
         if start < len {
             out.try_extend_from_slice(&value[start..len])?;
         }
-        out.try_push(b'"')?;
-    }
-    Ok(())
-}
-#[inline(never)]
-fn write_raw_quoted_param(name: &[u8], raw_inner: &[u8], out: &mut dyn ByteSink) -> Result<(), LinkError> {
-    ensure!(is_tchar(name), LinkError::InvalidParameter);
-    if !raw_inner.is_empty() && is_tchar(raw_inner) {
-        out.try_extend_from_slice(b"; ")?;
-        out.try_extend_from_slice(name)?;
-        out.try_push(b'=')?;
-        out.try_extend_from_slice(raw_inner)?;
-    } else {
-        ensure!(is_valid_raw_quoted_inner(raw_inner), LinkError::InvalidParameter);
-        out.try_extend_from_slice(b"; ")?;
-        out.try_extend_from_slice(name)?;
-        out.try_extend_from_slice(b"=\"")?;
-        out.try_extend_from_slice(raw_inner)?;
         out.try_push(b'"')?;
     }
     Ok(())
@@ -387,14 +384,18 @@ impl<'a> LinkValue<'a> {
             s.try_extend_from_slice(self.target)?;
             s.try_push(b'>')?;
             for p in self.params() {
+                s.try_extend_from_slice(b"; ")?;
+                s.try_extend_from_slice(p.name)?;
                 if !p.quoted && p.value.is_empty() {
-                    ensure!(is_tchar(p.name), LinkError::InvalidParameter);
-                    s.try_extend_from_slice(b"; ")?;
-                    s.try_extend_from_slice(p.name)?;
-                } else if p.quoted {
-                    write_raw_quoted_param(p.name, p.value, s)?;
+                    continue;
+                }
+                if p.quoted && (p.value.is_empty() || !is_tchar(p.value)) {
+                    s.try_extend_from_slice(b"=\"")?;
+                    s.try_extend_from_slice(p.value)?;
+                    s.try_push(b'"')?;
                 } else {
-                    write_param(p.name, p.value, s)?;
+                    s.try_push(b'=')?;
+                    s.try_extend_from_slice(p.value)?;
                 }
             }
             Ok(())
