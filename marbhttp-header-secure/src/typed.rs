@@ -7,7 +7,9 @@ use crate::{
     cors::{AccessControlAllowOrigin, CorsError, CorsHeaderList, CorsMethod, CorsMethods, CorsRequestHeaders, Origin},
     forwarded::{ForwardedElement, ForwardedError, ViaHop},
     hsts::{HstsError, StrictTransportSecurity},
+    link::{Link, LinkError},
     priority::{sfv::SfvError, ExtensiblePriority},
+    range::{ContentRange, RangeError},
     websocket::{SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, WebSocketError},
     ByteSink, KnownHeader, SecureError, SinkOverflow,
 };
@@ -133,6 +135,8 @@ impl_typed_headers! {
     SecWebSocketAccept => (TypedHeaderName::Known(KnownHeader::SecWebSocketAccept), WebSocketError, SinkOverflow, Self::parse, Self::encode);
     SecWebSocketVersion => (TypedHeaderName::Known(KnownHeader::SecWebSocketVersion), WebSocketError, SinkOverflow, Self::parse, Self::encode);
     SecWebSocketProtocol<'a> => (TypedHeaderName::Known(KnownHeader::SecWebSocketProtocol), WebSocketError, SinkOverflow, Self::parse, Self::encode);
+    ContentRange => (TypedHeaderName::Known(KnownHeader::ContentRange), RangeError, SinkOverflow, Self::parse, Self::encode);
+    Link<'a> => (TypedHeaderName::Known(KnownHeader::Link), LinkError, LinkError, Self::parse, Self::encode);
     SecWebSocketExtensions<'a> => (TypedHeaderName::Known(KnownHeader::SecWebSocketExtensions), WebSocketError, SinkOverflow, Self::parse, Self::encode);
 }
 impl<'a> CombinableTypedHeader<'a> for ExtensiblePriority {
@@ -142,18 +146,8 @@ impl<'a> CombinableTypedHeader<'a> for ExtensiblePriority {
     }
 }
 #[cfg(feature = "alloc")]
-impl<'a> TypedHeader<'a> for crate::cookie::Cookies<'a> {
-    type DecodeError = CookieError;
-    type EncodeError = CookieError;
-    const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::Cookie);
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+impl_typed_headers! {
+    crate::cookie::Cookies<'a> => (TypedHeaderName::Known(KnownHeader::Cookie), CookieError, CookieError, Self::parse, Self::encode);
 }
 #[cfg(feature = "alloc")]
 impl<'a> CombinableTypedHeader<'a> for crate::cookie::Cookies<'a> {

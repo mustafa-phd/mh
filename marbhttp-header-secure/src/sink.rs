@@ -346,3 +346,27 @@ impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
         self.0.try_extend_zeros(c)
     }
 }
+#[inline]
+pub(crate) fn write_percent_encoded_from<E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut dyn ByteSink, is_ctl: impl Fn(u8) -> bool, is_safe: impl Fn(u8) -> bool, ctl_err: E) -> Result<(), E> {
+    let (mut run, mut i) = (0usize, start);
+    while i < input.len() {
+        let b = input[i];
+        if is_ctl(b) {
+            return Err(ctl_err);
+        }
+        if !is_safe(b) {
+            if i > run {
+                out.try_extend_from_slice(&input[run..i])?;
+            }
+            out.try_extend_from_slice(&[b'%', crate::_swar::HEX_UPPER_STATIC[(b >> 4) as usize], crate::_swar::HEX_UPPER_STATIC[(b & 0x0f) as usize]])?;
+            i += 1;
+            run = i;
+        } else {
+            i += 1;
+        }
+    }
+    if run < input.len() {
+        out.try_extend_from_slice(&input[run..])?;
+    }
+    Ok(())
+}

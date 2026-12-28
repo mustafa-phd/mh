@@ -2526,55 +2526,39 @@ mod security_and_api_parity {
         for &(n, v) in &hdrs {
             map.append(n, v).unwrap();
         }
-
-        // Request parity (Vec + SliceSink)
-        let (mut v_slice, mut v_map) = (Vec::new(), Vec::new());
-        let n_s = encode_http1_request_head(b"POST", b"/v1/items?limit=10", &hdrs, &cfg, &mut v_slice).unwrap();
-        let n_m = encode_http1_request_head_map(b"POST", b"/v1/items?limit=10", &map, &cfg, &mut v_map).unwrap();
-        assert_eq!(n_s, n_m);
-        assert_eq!(v_slice, v_map);
+        let (mut v_slice, mut v_map, mut r_slice, mut r_map) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (n_s, n_m) = (encode_http1_request_head(b"POST", b"/v1/items?limit=10", &hdrs, &cfg, &mut v_slice).unwrap(), encode_http1_request_head_map(b"POST", b"/v1/items?limit=10", &map, &cfg, &mut v_map).unwrap());
+        let (rn_s, rn_m) = (encode_http1_response_head(201, &hdrs, &cfg, &mut r_slice).unwrap(), encode_http1_response_head_map(201, &map, &cfg, &mut r_map).unwrap());
+        assert_eq!((n_s, &v_slice, rn_s, &r_slice), (n_m, &v_map, rn_m, &r_map));
 
         // SliceSink exact capacity + every underflow boundary rolls back cleanly
         let mut exact = vec![0u8; n_s];
         let mut sink = SliceSink::new(&mut exact);
-        assert_eq!(encode_http1_request_head(b"POST", b"/v1/items?limit=10", &hdrs, &cfg, &mut sink), Ok(n_s));
-        assert_eq!(sink.as_slice(), v_slice.as_slice());
-
+        assert_eq!((encode_http1_request_head(b"POST", b"/v1/items?limit=10", &hdrs, &cfg, &mut sink), sink.as_slice()), (Ok(n_s), v_slice.as_slice()));
         for cap in 0..n_s {
             let mut buf = vec![0xAAu8; cap + 4];
             let mut s = SliceSink::new(&mut buf[..cap]);
-            assert_eq!(encode_http1_request_head(b"POST", b"/v1/items?limit=10", &hdrs, &cfg, &mut s), Err(Http1EncodeError::BufferTooSmall));
-            assert_eq!(s.len(), 0);
+            assert_eq!((encode_http1_request_head(b"POST", b"/v1/items?limit=10", &hdrs, &cfg, &mut s), s.len()), (Err(Http1EncodeError::BufferTooSmall), 0));
         }
 
-        // Validation error mid-header rolls back Vec prefix
+        // Validation error mid-header rolls back Vec prefix for request and response
         let mut bad_hdrs = hdrs.clone();
         bad_hdrs.push((b"X-Bad", b"ok\r\nInjected: 1"));
-        let mut pre = b"KEEP".to_vec();
-        assert_eq!(encode_http1_request_head(b"GET", b"/", &bad_hdrs, &cfg, &mut pre), Err(Http1EncodeError::Security(SecureError::MalformedHeaderValue)));
-        assert_eq!(pre, b"KEEP");
-
-        // Response parity + rollback
-        let (mut r_slice, mut r_map) = (Vec::new(), Vec::new());
-        let rn_s = encode_http1_response_head(201, &hdrs, &cfg, &mut r_slice).unwrap();
-        let rn_m = encode_http1_response_head_map(201, &map, &cfg, &mut r_map).unwrap();
-        assert_eq!(rn_s, rn_m);
-        assert_eq!(r_slice, r_map);
-
-        let mut pre_r = b"KEEP".to_vec();
-        assert_eq!(encode_http1_response_head(200, &bad_hdrs, &cfg, &mut pre_r), Err(Http1EncodeError::Security(SecureError::MalformedHeaderValue)));
-        assert_eq!(pre_r, b"KEEP");
+        let (mut pre, mut pre_r) = (b"KEEP".to_vec(), b"KEEP".to_vec());
+        assert_eq!(
+            (encode_http1_request_head(b"GET", b"/", &bad_hdrs, &cfg, &mut pre), pre.as_slice(), encode_http1_response_head(200, &bad_hdrs, &cfg, &mut pre_r), pre_r.as_slice()),
+            (Err(Http1EncodeError::Security(SecureError::MalformedHeaderValue)), b"KEEP".as_slice(), Err(Http1EncodeError::Security(SecureError::MalformedHeaderValue)), b"KEEP".as_slice())
+        );
     }
 
     #[cfg(feature = "alloc")]
     #[test]
     fn request_response_head_builders_and_hop_by_hop_sanitization() {
         let cfg = SecureConfig::new();
-        assert_eq!(RequestHead::new(b"", b"/").unwrap_err(), SecureError::UnknownMethod);
-        assert_eq!(RequestHead::new(b"GET", b"/bad target").unwrap_err(), SecureError::MalformedRequestTarget);
-        assert_eq!(ResponseHead::new(99).unwrap_err(), SecureError::Parse(ParseError::Invalid));
-        assert_eq!(ResponseHead::new(600).unwrap_err(), SecureError::Parse(ParseError::Invalid));
-
+        assert_eq!(
+            (RequestHead::new(b"", b"/").unwrap_err(), RequestHead::new(b"GET", b"/bad target").unwrap_err(), ResponseHead::new(99).unwrap_err(), ResponseHead::new(600).unwrap_err()),
+            (SecureError::UnknownMethod, SecureError::MalformedRequestTarget, SecureError::Parse(ParseError::Invalid), SecureError::Parse(ParseError::Invalid))
+        );
         let mut req = RequestHead::new(b"GET", b"/proxy").unwrap();
         for (k, v) in [
             (KnownHeader::Host, b"origin.example".as_slice()),
@@ -2590,33 +2574,25 @@ mod security_and_api_parity {
         for (k, v) in [(b"Keep-Alive".as_slice(), b"timeout=5".as_slice()), (b"Proxy-Connection", b"keep-alive"), (b"X-Custom-Hop", b"secret"), (b"X-End-To-End", b"keep")] {
             req = req.header(k, v).unwrap();
         }
-
-        // Keep TE: trailers
         let mut req_keep = req.clone();
         req_keep.sanitize_hop_by_hop(true);
-        assert_eq!(req_keep.headers().get(KnownHeader::Host), Some(b"origin.example".as_slice()));
-        assert_eq!(req_keep.headers().get(b"x-end-to-end"), Some(b"keep".as_slice()));
-        assert_eq!(req_keep.headers().get(KnownHeader::Te), Some(b"trailers".as_slice()));
+        assert_eq!(
+            (req_keep.headers().get(KnownHeader::Host), req_keep.headers().get(b"x-end-to-end"), req_keep.headers().get(KnownHeader::Te)),
+            (Some(b"origin.example".as_slice()), Some(b"keep".as_slice()), Some(b"trailers".as_slice()))
+        );
         for dropped in [b"connection".as_slice(), b"keep-alive", b"proxy-connection", b"trailer", b"transfer-encoding", b"upgrade", b"x-custom-hop", b"content-language"] {
             assert!(!req_keep.headers().contains_key(dropped), "should drop {}", core::str::from_utf8(dropped).unwrap());
         }
-
-        // Drop TE when keep_te_trailers is false
         req.sanitize_hop_by_hop(false);
-        assert!(!req.headers().contains_key(KnownHeader::Te));
-
-        // Also test TE without trailers is dropped even when keep_te_trailers == true
         let mut map = HeaderMap::new();
         map.insert(KnownHeader::Te, b"gzip, deflate").unwrap();
         sanitize_hop_by_hop(&mut map, true);
-        assert!(!map.contains_key(KnownHeader::Te));
+        assert!(!req.headers().contains_key(KnownHeader::Te) && !map.contains_key(KnownHeader::Te));
 
-        // ResponseHead encoding with canonical reason
         let resp = ResponseHead::new(404).unwrap().header(KnownHeader::ContentLength, b"0").unwrap();
-        assert_eq!(resp.reason(), "Not Found");
         let mut out = Vec::new();
         resp.encode_http1(&cfg, &mut out).unwrap();
-        assert_eq!(out, b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
+        assert_eq!((resp.reason(), out.as_slice()), ("Not Found", b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".as_slice()));
     }
 
     #[test]
@@ -3214,32 +3190,25 @@ mod validate_and_auth_perf {
         };
 
         // 1. VarInt boundary round-trips (1, 2, 4, 8 byte encodings) + overflow & incomplete errors.
+        let mut buf = [0u8; 8];
         for &(v, expected_len) in &[(0u64, 1usize), (63, 1), (64, 2), (16_383, 2), (16_384, 4), (1_073_741_823, 4), (1_073_741_824, 8), (MAX_VARINT, 8)] {
-            assert_eq!(varint_len(v), Some(expected_len));
-            let mut buf = [0u8; 8];
             let n = encode_varint(v, &mut buf).unwrap();
-            assert_eq!(n, expected_len);
-            let (dec, consumed) = decode_varint(&buf[..n]).unwrap();
-            assert_eq!((dec, consumed), (v, expected_len));
+            assert_eq!((varint_len(v), n, decode_varint(&buf[..n]).unwrap()), (Some(expected_len), expected_len, (v, expected_len)));
             if n > 1 {
                 assert_eq!(decode_varint(&buf[..n - 1]), Err(VarIntError::Incomplete));
             }
         }
-        assert_eq!(varint_len(MAX_VARINT + 1), None);
-        let mut buf = [0u8; 8];
-        assert_eq!(encode_varint(MAX_VARINT + 1, &mut buf), Err(VarIntError::Overflow));
-        assert_eq!(decode_varint(&[]), Err(VarIntError::Incomplete));
+        assert_eq!((varint_len(MAX_VARINT + 1), encode_varint(MAX_VARINT + 1, &mut buf), decode_varint(&[])), (None, Err(VarIntError::Overflow), Err(VarIntError::Incomplete)));
 
         // 2. Shared RFC 9297 raw capsule encode/decode + RawCapsuleReader streaming & limits.
         let mut hdr = [0u8; 16];
         let hlen = encode_raw_capsule_header(CAPSULE_TYPE_DATAGRAM, 5, &mut hdr).unwrap();
-        assert_eq!(&hdr[..hlen], &[0x00, 0x05]);
         let (total, wire_vec) = super::with_sink::<32, _>(|s| encode_raw_capsule_parts(0x1234, b"", b"hello", s).unwrap());
         let wire = wire_vec.as_slice();
-        assert_eq!(total, wire.len());
-        let (ty, payload, consumed) = decode_raw_capsule(wire, 64).unwrap();
-        assert_eq!((ty, payload, consumed), (0x1234, b"hello".as_slice(), wire.len()));
-        assert_eq!(decode_raw_capsule(wire, 4), Err(CapsuleCodecError::TooLarge));
+        assert_eq!(
+            (&hdr[..hlen], total, decode_raw_capsule(wire, 64), decode_raw_capsule(wire, 4)),
+            ([0x00, 0x05].as_slice(), wire.len(), Ok((0x1234, b"hello".as_slice(), wire.len())), Err(CapsuleCodecError::TooLarge))
+        );
 
         #[cfg(feature = "alloc")]
         {
@@ -3392,36 +3361,33 @@ mod validate_and_auth_perf {
             use marbhttp_header_secure::RequestHead;
             let cfg = SecureConfig::default();
             let mut v = OutboundHeaderValidator::new(OutboundMode::Request);
-            v.push_regular(b"x", b"1", false, false, &cfg).unwrap();
-            v.push_regular(b"te", b"trailers", false, false, &cfg).unwrap();
-            v.push_regular(b"age", b"10", false, false, &cfg).unwrap();
-            v.push_regular(b"via", b"1.1 proxy", false, false, &cfg).unwrap();
-
+            for (k, val) in [(b"x".as_slice(), b"1".as_slice()), (b"te", b"trailers"), (b"age", b"10"), (b"via", b"1.1 proxy")] {
+                v.push_regular(k, val, false, false, &cfg).unwrap();
+            }
             let run_req = |pairs: &[(&[u8], &[u8])]| -> String {
                 let (buf, m, a, p, _, hdrs) = super::mk_req(b"GET", Some(b"/"), Some(b"example.com"), None, pairs);
                 let mut out = Vec::new();
                 write_http1_request(m, a, p, None, &hdrs, &buf, &mut out).unwrap();
                 String::from_utf8(out).unwrap()
             };
-            assert!(run_req(&[(b"accept", b"*/*")]).starts_with("GET / HTTP/1.1\r\n"));
-            assert!(run_req(&[(b"cookie", b"a=1")]).contains("cookie: a=1\r\n"));
-            assert!(run_req(&[(b"cookie", b"a=1"), (b"cookie", b"b=2")]).contains("cookie: a=1; b=2\r\n"));
             let many_cookies: Vec<(&[u8], &[u8])> = (0..40).map(|_| (b"cookie".as_slice(), b"k=v".as_slice())).collect();
-            assert_eq!(run_req(&many_cookies).matches("k=v").count(), 40);
+            assert!(
+                run_req(&[(b"accept", b"*/*")]).starts_with("GET / HTTP/1.1\r\n")
+                    && run_req(&[(b"cookie", b"a=1")]).contains("cookie: a=1\r\n")
+                    && run_req(&[(b"cookie", b"a=1"), (b"cookie", b"b=2")]).contains("cookie: a=1; b=2\r\n")
+                    && run_req(&many_cookies).matches("k=v").count() == 40
+            );
 
             // 6. RequestHead inline (<=16B method, <=64B target) vs heap transitions
             let mut cfg_custom = cfg;
             cfg_custom.allow_any_method = true;
             let mut head = RequestHead::new(b"GET", b"/api/v1/users").unwrap();
             assert_eq!((head.method(), head.target()), (b"GET".as_slice(), b"/api/v1/users".as_slice()));
-            let long_method = b"CUSTOM-LONG-HTTP-METHOD-NAME";
-            let long_target = b"/api/v1/organizations/1234567890/projects/abcdefghijklmnopqrstuvwxyz/items?page=1";
-            head.set_method(long_method, &cfg_custom).unwrap();
-            head.set_target(long_target, &cfg_custom).unwrap();
-            assert_eq!((head.method(), head.target()), (long_method.as_slice(), long_target.as_slice()));
-            head.set_method(b"POST", &cfg_custom).unwrap();
-            head.set_target(b"/short", &cfg_custom).unwrap();
-            assert_eq!((head.method(), head.target()), (b"POST".as_slice(), b"/short".as_slice()));
+            for (m, t) in [(b"CUSTOM-LONG-HTTP-METHOD-NAME".as_slice(), b"/api/v1/organizations/1234567890/projects/abcdefghijklmnopqrstuvwxyz/items?page=1".as_slice()), (b"POST", b"/short")] {
+                head.set_method(m, &cfg_custom).unwrap();
+                head.set_target(t, &cfg_custom).unwrap();
+                assert_eq!((head.method(), head.target()), (m, t));
+            }
         }
     }
 }

@@ -2090,19 +2090,9 @@ pub mod uri {
         }
     }
 
-    #[inline(always)]
-    pub(crate) fn write_atomic<E>(out: &mut dyn ByteSink, f: impl FnOnce(&mut dyn ByteSink) -> Result<(), E>) -> Result<usize, E> {
-        let start = out.len();
-        if let Err(e) = f(out) {
-            out.truncate(start);
-            return Err(e);
-        }
-        Ok(out.len() - start)
-    }
-
     #[inline(never)]
     fn append_query_entry_dyn(out: &mut dyn ByteSink, sep: Option<u8>, key: &[u8], value: Option<&[u8]>) -> Result<(), QueryBuildError> {
-        write_atomic(out, |o| {
+        marbhttp_header_secure::write_atomic(out, |o| {
             if let Some(s) = sep {
                 o.try_push(s)?;
             }

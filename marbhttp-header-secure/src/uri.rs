@@ -1674,26 +1674,7 @@ fn percent_encode_slow(input: &[u8], set: EncodeSet, first: usize, out: &mut dyn
     if out.is_unbounded() {
         out.reserve(input.len().saturating_add(16));
     }
-    write_atomic(out, |o| {
-        let (mut run, mut i) = (0usize, first);
-        while i < input.len() {
-            if !is_encode_safe(input[i], set) {
-                if i > run {
-                    o.try_extend_from_slice(&input[run..i])?;
-                }
-                let b = input[i];
-                o.try_extend_from_slice(&[b'%', _swar::HEX_UPPER_STATIC[(b >> 4) as usize], _swar::HEX_UPPER_STATIC[(b & 0x0f) as usize]])?;
-                i += 1;
-                run = i;
-            } else {
-                i += 1;
-            }
-        }
-        if run < input.len() {
-            o.try_extend_from_slice(&input[run..])?;
-        }
-        Ok(())
-    })
+    write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, o, |_| false, |b| is_encode_safe(b, set), SinkOverflow))
 }
 #[doc = "Percent-encodes `input` (RFC 3986 §2.1) using `set`, returning [`Decoded::Borrowed`] zero-copy when all bytes are already safe."]
 #[inline]
@@ -2784,25 +2765,7 @@ const fn is_query_ctl(b: u8) -> bool {
     b < 0x20 || b == 0x7F
 }
 fn write_query_component_inner(input: &[u8], out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
-    let (mut run, mut i) = (0usize, 0usize);
-    while i < input.len() {
-        let b = input[i];
-        bail_if!(is_query_ctl(b), UriBuildError::InvalidControlByte);
-        if !is_encode_safe(b, EncodeSet::Unreserved) {
-            if i > run {
-                out.try_extend_from_slice(&input[run..i])?;
-            }
-            out.try_extend_from_slice(&[b'%', _swar::HEX_UPPER_STATIC[(b >> 4) as usize], _swar::HEX_UPPER_STATIC[(b & 0x0f) as usize]])?;
-            i += 1;
-            run = i;
-        } else {
-            i += 1;
-        }
-    }
-    if run < input.len() {
-        out.try_extend_from_slice(&input[run..])?;
-    }
-    Ok(())
+    crate::sink::write_percent_encoded_from(input, 0, out, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte)
 }
 #[inline(never)]
 fn write_query_component_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {

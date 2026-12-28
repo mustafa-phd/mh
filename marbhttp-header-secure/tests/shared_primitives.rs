@@ -71,13 +71,11 @@ fn swar_scan_token_end_and_has_ascii_upper() {
 #[test]
 fn static_luts_match_const_definitions() {
     for b in 0..=255u8 {
-        assert_eq!(TE_TOKEN_CHARS_STATIC[b as usize], TE_TOKEN_CHARS[b as usize]);
-        assert_eq!(_swar::CHAR_FLAGS[b as usize], _swar::CHAR_FLAGS_CONST[b as usize]);
+        assert_eq!((TE_TOKEN_CHARS_STATIC[b as usize], _swar::CHAR_FLAGS[b as usize]), (TE_TOKEN_CHARS[b as usize], _swar::CHAR_FLAGS_CONST[b as usize]));
     }
-    assert_eq!(HEX_LUT_STATIC[b'0' as usize], 0);
-    assert_eq!(HEX_LUT_STATIC[b'a' as usize], 10);
-    assert_eq!(HEX_LUT_STATIC[b'F' as usize], 15);
-    assert_eq!(HEX_LUT_STATIC[b'g' as usize], 0xFF);
+    for (ch, exp) in [(b'0', 0), (b'a', 10), (b'F', 15), (b'g', 0xFF)] {
+        assert_eq!(HEX_LUT_STATIC[ch as usize], exp);
+    }
 }
 
 #[test]
@@ -147,21 +145,12 @@ fn outbound_header_validator_step_and_cache_meta() {
 
 #[test]
 fn origin_payload_iter_valid_and_truncated() {
-    let payload = b"\x00\x13https://example.com\x00\x00\x00\x12http://a.test:8080";
-    let mut it = OriginPayloadIter::new(payload);
-    assert_eq!(it.next(), Some(Ok(b"https://example.com".as_slice())));
-    assert_eq!(it.next(), Some(Ok(b"".as_slice())));
-    assert_eq!(it.next(), Some(Ok(b"http://a.test:8080".as_slice())));
-    assert_eq!(it.next(), None);
-    assert_eq!(it.remaining(), b"");
-
-    let mut trunc_len = OriginPayloadIter::new(b"\x00");
-    assert_eq!(trunc_len.next(), Some(Err(OriginPayloadError::Truncated)));
-    assert_eq!(trunc_len.next(), None);
-
-    let mut trunc_body = OriginPayloadIter::new(b"\x00\x05abc");
-    assert_eq!(trunc_body.next(), Some(Err(OriginPayloadError::Truncated)));
-    assert_eq!(trunc_body.next(), None);
+    let mut it = OriginPayloadIter::new(b"\x00\x13https://example.com\x00\x00\x00\x12http://a.test:8080");
+    assert_eq!((it.next(), it.next(), it.next(), it.next(), it.remaining()), (Some(Ok(b"https://example.com".as_slice())), Some(Ok(b"".as_slice())), Some(Ok(b"http://a.test:8080".as_slice())), None, b"".as_slice()));
+    for raw in [b"\x00".as_slice(), b"\x00\x05abc"] {
+        let mut trunc = OriginPayloadIter::new(raw);
+        assert_eq!((trunc.next(), trunc.next()), (Some(Err(OriginPayloadError::Truncated)), None));
+    }
 }
 
 #[test]
@@ -211,38 +200,28 @@ fn slab_priority_scheduler_h2_and_h3_flows() {
 
     // H3 u64 round-robin incremental + non-incremental
     let mut h3: SlabPriorityScheduler<u64> = SlabPriorityScheduler::with_seed(0x1234_5678);
-    h3.push(0, ExtensiblePriority { urgency: 3, incremental: true });
-    h3.push(4, ExtensiblePriority { urgency: 3, incremental: true });
-    h3.push(8, ExtensiblePriority { urgency: 1, incremental: false });
-    assert_eq!(h3.len(), 3);
-    assert_eq!(h3.peek_next(), Some(8));
-    assert_eq!(h3.next_stream(), Some(8));
-    assert_eq!(h3.next_stream(), Some(8)); // non-incremental stays head
+    for (id, urgency, incremental) in [(0, 3, true), (4, 3, true), (8, 1, false)] {
+        h3.push(id, ExtensiblePriority { urgency, incremental });
+    }
+    assert_eq!((h3.len(), h3.peek_next(), h3.next_stream(), h3.next_stream()), (3, Some(8), Some(8), Some(8)));
     assert!(h3.reprioritize(8, ExtensiblePriority { urgency: 5, incremental: false }));
-    assert_eq!(h3.next_stream(), Some(0)); // incremental rotates 0 -> 4
-    assert_eq!(h3.next_stream(), Some(4));
-    assert_eq!(h3.next_stream(), Some(0));
+    assert_eq!((h3.next_stream(), h3.next_stream(), h3.next_stream()), (Some(0), Some(4), Some(0)));
 
     // H2 u32 blocked + pending_recheck + select_next
     let mut h2: SlabPriorityScheduler<u32> = SlabPriorityScheduler::new();
-    h2.push(1, ExtensiblePriority { urgency: 0, incremental: false });
-    h2.push(3, ExtensiblePriority { urgency: 0, incremental: true });
-    h2.push(5, ExtensiblePriority { urgency: 2, incremental: false });
+    for (id, urgency, incremental) in [(1, 0, false), (3, 0, true), (5, 2, false)] {
+        h2.push(id, ExtensiblePriority { urgency, incremental });
+    }
     let picked = h2.select_next(|id| match id {
         1 => StreamSelectAction::Block,
         3 => StreamSelectAction::Remove,
         _ => StreamSelectAction::Select,
     });
-    assert_eq!(picked, Some(5));
-    assert_eq!((h2.active_len(), h2.blocked_len(), h2.len()), (1, 1, 2));
-    assert!(!h2.contains(3));
+    assert_eq!((picked, h2.active_len(), h2.blocked_len(), h2.len(), h2.contains(3)), (Some(5), 1, 1, 2, false));
 
     h2.move_blocked_to_pending_recheck();
     h2.drain_pending_recheck(|id| if id == 1 { PendingRecheckAction::Unblock } else { PendingRecheckAction::KeepBlocked });
-    assert_eq!((h2.active_len(), h2.blocked_len()), (2, 0));
-    assert_eq!(h2.peek_next(), Some(1));
-    assert!(h2.remove(1));
-    assert_eq!(h2.peek_next(), Some(5));
+    assert_eq!((h2.active_len(), h2.blocked_len(), h2.peek_next(), h2.remove(1), h2.peek_next()), (2, 0, Some(1), true, Some(5)));
     h2.clear();
     assert!(h2.is_empty());
 }

@@ -48,31 +48,33 @@ fn check_all_tiers<T: PartialEq + core::fmt::Debug>(base: &T, label: &str, f: im
     }
 }
 
-fn build_request_corpus() -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = vec![
-        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec(),
-        b"POST /api/v1/items?a=1&b=2 HTTP/1.1\r\nHost: api.example.com:8443\r\nUser-Agent: marb-tier-test/1.0\r\nAccept: text/html, application/json;q=0.9, */*;q=0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 123\r\nX-Trace-Id: 0123456789abcdef0123456789abcdef\r\nConnection: keep-alive\r\n\r\n".to_vec(),
-        b"GET /bad\x01path HTTP/1.1\r\nHost: ex.com\r\n\r\n".to_vec(),
-        b"GET /ok HTTP/1.1\r\nHost: ex.com\r\nX_Under: 1\r\n\r\n".to_vec(),
-        b"GET /ok HTTP/1.1\r\nHost: ex.com\nAccept: */*\r\n\r\n".to_vec(),
-        b"GET /short HTTP/1.1\r\nHost: ex.com\r\n".to_vec(),
-        b"GET /badhdr HTTP/1.1\r\nHost: ex.com\r\nBad Name: val\r\n\r\n".to_vec(),
-        b"GET /badval HTTP/1.1\r\nHost: ex.com\r\nX-A: a\x00b\r\n\r\n".to_vec(),
-    ];
-    for pad in [0usize, 1, 7, 15, 16, 31, 32, 47, 48, 63, 64, 79, 80, 95, 96, 127, 128, 192] {
-        let mut req = b"GET /p HTTP/1.1\r\nHost: ex.com\r\nX-Pad: ".to_vec();
-        req.extend(core::iter::repeat_n(b'a', pad));
-        req.extend_from_slice(b"\r\nX-End: ok\r\n\r\n");
-        out.push(req);
+fn push_padded(out: &mut Vec<Vec<u8>>, pre: &[u8], fill: u8, pads: &[usize], suf: &[u8]) {
+    for &pad in pads {
+        let mut msg = Vec::with_capacity(pre.len() + pad + suf.len());
+        msg.extend_from_slice(pre);
+        msg.extend(core::iter::repeat_n(fill, pad));
+        msg.extend_from_slice(suf);
+        out.push(msg);
     }
-    let mut long_name = b"GET /long-name HTTP/1.1\r\nHost: ex.com\r\n".to_vec();
-    long_name.extend(core::iter::repeat_n(b'x', 72));
-    long_name.extend_from_slice(b": value\r\nContent-Length: 0\r\n\r\n");
-    out.push(long_name);
-    let mut long_path = b"GET /".to_vec();
-    long_path.extend(core::iter::repeat_n(b'p', 80));
-    long_path.extend_from_slice(b"?q=1 HTTP/1.1\r\nHost: ex.com\r\n\r\n");
-    out.push(long_path);
+}
+
+fn build_request_corpus() -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = [
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".as_slice(),
+        b"POST /api/v1/items?a=1&b=2 HTTP/1.1\r\nHost: api.example.com:8443\r\nUser-Agent: marb-tier-test/1.0\r\nAccept: text/html, application/json;q=0.9, */*;q=0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 123\r\nX-Trace-Id: 0123456789abcdef0123456789abcdef\r\nConnection: keep-alive\r\n\r\n",
+        b"GET /bad\x01path HTTP/1.1\r\nHost: ex.com\r\n\r\n",
+        b"GET /ok HTTP/1.1\r\nHost: ex.com\r\nX_Under: 1\r\n\r\n",
+        b"GET /ok HTTP/1.1\r\nHost: ex.com\nAccept: */*\r\n\r\n",
+        b"GET /short HTTP/1.1\r\nHost: ex.com\r\n",
+        b"GET /badhdr HTTP/1.1\r\nHost: ex.com\r\nBad Name: val\r\n\r\n",
+        b"GET /badval HTTP/1.1\r\nHost: ex.com\r\nX-A: a\x00b\r\n\r\n",
+    ]
+    .into_iter()
+    .map(Vec::from)
+    .collect();
+    push_padded(&mut out, b"GET /p HTTP/1.1\r\nHost: ex.com\r\nX-Pad: ", b'a', &[0, 1, 7, 15, 16, 31, 32, 47, 48, 63, 64, 79, 80, 95, 96, 127, 128, 192], b"\r\nX-End: ok\r\n\r\n");
+    push_padded(&mut out, b"GET /long-name HTTP/1.1\r\nHost: ex.com\r\n", b'x', &[72], b": value\r\nContent-Length: 0\r\n\r\n");
+    push_padded(&mut out, b"GET /", b'p', &[80], b"?q=1 HTTP/1.1\r\nHost: ex.com\r\n\r\n");
     let mut many = b"GET /many HTTP/1.1\r\nHost: ex.com\r\n".to_vec();
     for i in 0..70u32 {
         many.extend_from_slice(format!("X-H-{i:02}: val-{i:02}\r\n").as_bytes());
@@ -83,20 +85,18 @@ fn build_request_corpus() -> Vec<Vec<u8>> {
 }
 
 fn build_response_corpus() -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = vec![
-        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\nETag: \"abc123\"\r\nServer: marbhttp/1.0\r\nX-Extra: 0123456789abcdefghijklmnopqrstuvwxyz\r\n\r\n".to_vec(),
-        b"HTTP/1.1 999 Bad\r\n\r\n".to_vec(),
-        b"HTTP/1.1 200 OK\r\nX_Under: 1\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n".to_vec(),
-        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_vec(),
-    ];
-    for pad in [0usize, 15, 31, 47, 63, 76, 95, 127, 160] {
-        let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Pad: ".to_vec();
-        resp.extend(core::iter::repeat_n(b'z', pad));
-        resp.extend_from_slice(b"\r\n\r\n");
-        out.push(resp);
-    }
+    let mut out: Vec<Vec<u8>> = [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\nETag: \"abc123\"\r\nServer: marbhttp/1.0\r\nX-Extra: 0123456789abcdefghijklmnopqrstuvwxyz\r\n\r\n",
+        b"HTTP/1.1 999 Bad\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX_Under: 1\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n",
+    ]
+    .into_iter()
+    .map(Vec::from)
+    .collect();
+    push_padded(&mut out, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Pad: ", b'z', &[0, 15, 31, 47, 63, 76, 95, 127, 160], b"\r\n\r\n");
     out
 }
 
@@ -254,13 +254,7 @@ fn simd_tier_parity_fused_limits_and_lazy_get_all() {
 
     let base = eval_base(eval_extra);
     assert!(matches!(base.0, Ok(SecureStatus::Complete(_))));
-    assert_eq!(base.1, Err(span::SecureError::TooLarge));
-    assert_eq!(base.2, vec![b"a".to_vec(), b"b".to_vec()]);
-    assert_eq!(base.3, Ok(Some(b"42".to_vec())));
-    assert!(!base.4);
-    assert_eq!(base.5, Some(b"42".to_vec()));
-    assert_eq!(base.6, Ok(req.len()));
-
+    assert_eq!((base.1, &base.2, &base.3, base.4, &base.5, base.6), (Err(span::SecureError::TooLarge), &vec![b"a".to_vec(), b"b".to_vec()], &Ok(Some(b"42".to_vec())), false, &Some(b"42".to_vec()), Ok(req.len())));
     check_all_tiers(&base, "extra", eval_extra);
 }
 
@@ -350,20 +344,21 @@ Connection: keep-alive\r\n\r\n";
     };
 
     let base = eval_base(eval_suite);
-    assert!(base.0.is_ok());
-    assert!(base.1[0].is_ok() && base.1[1].is_ok() && base.1[2] == Err(span::Error::Invalid));
-    assert!(base.2.is_ok());
-    assert_eq!(base.3[0], Ok(vec![range::ByteRangeSpec::FromTo(0, 499)]));
-    assert_eq!(base.3[4], Err(range::RangeError::InvalidBounds));
-    assert_eq!(base.3[6], Err(range::RangeError::InvalidUnit));
-    assert!(base.4[0].1.is_ok());
-    assert_eq!(base.4[5].1, Err(span::SecureError::MalformedRequestTarget));
-    assert_eq!(base.5 .1, 9);
-    assert_eq!(base.5 .2, Some(b"api.example.com:8443".to_vec()));
-    assert_eq!(base.5 .5, Some(b"1024".to_vec()));
-    assert_eq!(base.5 .6.len(), 2);
-    assert!(!base.5 .8);
-
+    assert!(base.0.is_ok() && base.1[0].is_ok() && base.1[1].is_ok() && base.1[2] == Err(span::Error::Invalid) && base.2.is_ok() && base.4[0].1.is_ok());
+    assert_eq!(
+        (&base.3[0], &base.3[4], &base.3[6], &base.4[5].1, base.5 .1, &base.5 .2, &base.5 .5, base.5 .6.len(), base.5 .8),
+        (
+            &Ok(vec![range::ByteRangeSpec::FromTo(0, 499)]),
+            &Err(range::RangeError::InvalidBounds),
+            &Err(range::RangeError::InvalidUnit),
+            &Err(span::SecureError::MalformedRequestTarget),
+            9,
+            &Some(b"api.example.com:8443".to_vec()),
+            &Some(b"1024".to_vec()),
+            2,
+            false
+        )
+    );
     check_all_tiers(&base, "avx2/range/percent/lazy", eval_suite);
 }
 
@@ -409,16 +404,17 @@ fn avx2_fused_secure_request_parity_across_tiers() {
     };
 
     let base = eval_base(eval_all);
-    assert!(base[0].is_ok());
-    assert!(base[1].as_ref().unwrap().3 && base[1].as_ref().unwrap().4);
-    assert_eq!(base[2], Err(span::SecureError::DuplicateHost));
-    assert_eq!(base[3], Err(span::SecureError::ContentLengthAndTransferEncoding));
-    assert_eq!(base[4], Err(span::SecureError::ConnectionListsFramingHeader));
-    assert_eq!(base[5], Err(span::SecureError::UnderscoreInHeaderName));
-    assert_eq!(base[6].as_ref().unwrap().2, Some(42));
-    assert_eq!(base[7], Err(span::SecureError::DuplicateHost));
-    assert_eq!(base[8], Err(span::SecureError::UnderscoreInHeaderName));
-
+    assert!(base[0].is_ok() && base[1].as_ref().unwrap().3 && base[1].as_ref().unwrap().4 && base[6].as_ref().unwrap().2 == Some(42));
+    for (idx, err) in [
+        (2, span::SecureError::DuplicateHost),
+        (3, span::SecureError::ContentLengthAndTransferEncoding),
+        (4, span::SecureError::ConnectionListsFramingHeader),
+        (5, span::SecureError::UnderscoreInHeaderName),
+        (7, span::SecureError::DuplicateHost),
+        (8, span::SecureError::UnderscoreInHeaderName),
+    ] {
+        assert_eq!(base[idx], Err(err));
+    }
     check_all_tiers(&base, "fused secure request", eval_all);
 }
 
@@ -457,13 +453,16 @@ fn simd_tier_parity_resume_full_header_slice() {
 
     let base = eval_base(eval_resume_full);
     for &(r1, r2) in &base.0 {
-        assert_eq!(r1, Err(span::Error::Incomplete));
-        assert_eq!(r2, Err(span::Error::TooManyHeaders));
+        assert_eq!((r1, r2), (Err(span::Error::Incomplete), Err(span::Error::TooManyHeaders)));
     }
-    assert_eq!(base.1, (Err(span::Error::Incomplete), Err(span::Error::TooManyHeaders)));
-    assert_eq!(base.2, (Ok(SecureStatus::Partial), Err(span::SecureError::TooLarge)));
-    assert_eq!(base.3, (Err(span::Error::Incomplete), Err(span::Error::TooManyHeaders)));
-    assert_eq!(base.4, (Ok(SecureResponseStatus::Partial), Err(span::SecureError::TooLarge)));
-
+    assert_eq!(
+        (base.1, base.2, base.3, base.4),
+        (
+            (Err(span::Error::Incomplete), Err(span::Error::TooManyHeaders)),
+            (Ok(SecureStatus::Partial), Err(span::SecureError::TooLarge)),
+            (Err(span::Error::Incomplete), Err(span::Error::TooManyHeaders)),
+            (Ok(SecureResponseStatus::Partial), Err(span::SecureError::TooLarge)),
+        )
+    );
     check_all_tiers(&base, "resume full header slice", eval_resume_full);
 }

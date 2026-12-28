@@ -490,25 +490,7 @@ fn write_ext_value_inner(charset: &[u8], language: Option<&[u8]>, raw_value: &[u
     out.try_push(b'\'')?;
     out.try_extend_from_slice(lang)?;
     out.try_push(b'\'')?;
-    let (mut run, mut i) = (0usize, 0usize);
-    while i < raw_value.len() {
-        let b = raw_value[i];
-        bail_if!(is_encode_ctl(b), DispositionError::ControlChar);
-        if !is_attr_char(b) {
-            if i > run {
-                out.try_extend_from_slice(&raw_value[run..i])?;
-            }
-            out.try_extend_from_slice(&[b'%', _swar::HEX_UPPER_STATIC[(b >> 4) as usize], _swar::HEX_UPPER_STATIC[(b & 0x0f) as usize]])?;
-            i += 1;
-            run = i;
-        } else {
-            i += 1;
-        }
-    }
-    if run < raw_value.len() {
-        out.try_extend_from_slice(&raw_value[run..])?;
-    }
-    Ok(())
+    crate::sink::write_percent_encoded_from(raw_value, 0, out, is_encode_ctl, is_attr_char, DispositionError::ControlChar)
 }
 #[inline(never)]
 fn encode_ext_value_dyn(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, DispositionError> {

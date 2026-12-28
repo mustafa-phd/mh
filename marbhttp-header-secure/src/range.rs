@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-use crate::{doc_err_enum, ensure, eq_ascii_4, read_le_u64, trim_ows, ByteSink, KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName};
+use crate::{doc_err_enum, ensure, eq_ascii_4, read_le_u64, trim_ows, ByteSink, SinkOverflow};
 
 doc_err_enum! { /// Errors returned when parsing or resolving an HTTP `Range`, `Content-Range`, or `If-Range` header.
 #[non_exhaustive] #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)] pub enum RangeError {
@@ -137,28 +137,13 @@ impl ContentRange {
         if !self.is_valid() {
             return Err(SinkOverflow);
         }
-        let need = self.encoded_len();
-        if let Some(dst) = out.try_claim_slice(need) {
+        if let Some(dst) = out.try_claim_slice(self.encoded_len()) {
             return self.write_into_bytes_unchecked(dst).ok_or(SinkOverflow);
         }
-        crate::sink::write_atomic(out, |s| match *self {
-            Self::Bytes { start, end, complete_len } => {
-                s.try_extend_from_slice(b"bytes ")?;
-                crate::_swar::write_u64_sink(start, s)?;
-                s.try_push(b'-')?;
-                crate::_swar::write_u64_sink(end, s)?;
-                s.try_push(b'/')?;
-                if let Some(len) = complete_len {
-                    crate::_swar::write_u64_sink(len, s)
-                } else {
-                    s.try_push(b'*')
-                }
-            }
-            Self::Unsatisfied { complete_len } => {
-                s.try_extend_from_slice(b"bytes */")?;
-                crate::_swar::write_u64_sink(complete_len, s)
-            }
-        })
+        let mut buf = [0u8; 72];
+        let written = self.write_into_bytes_unchecked(&mut buf).ok_or(SinkOverflow)?;
+        out.try_extend_from_slice(&buf[..written])?;
+        Ok(written)
     }
     #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."]
     #[inline]
@@ -168,19 +153,6 @@ impl ContentRange {
         }
         let n = self.write_into_bytes_unchecked(buf)?;
         core::str::from_utf8(&buf[..n]).ok()
-    }
-}
-impl<'a> TypedHeader<'a> for ContentRange {
-    type DecodeError = RangeError;
-    type EncodeError = SinkOverflow;
-    const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::ContentRange);
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
     }
 }
 impl fmt::Display for ContentRange {

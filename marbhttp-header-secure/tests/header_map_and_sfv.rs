@@ -635,12 +635,8 @@ mod header_map {
 
         // Redacted Debug on HeaderMap, RequestHead, ResponseHead.
         let dbg_map = format!("{map:?}");
-        for expected in ["Sensitive", "api.example.com", "theme=dark"] {
-            assert!(dbg_map.contains(expected));
-        }
-        for redacted in ["super-secret-jwt", "sid=secret-1", "raw-key-123", "entry-secret"] {
-            assert!(!dbg_map.contains(redacted));
-        }
+        assert!(["Sensitive", "api.example.com", "theme=dark"].into_iter().all(|s| dbg_map.contains(s)));
+        assert!(["super-secret-jwt", "sid=secret-1", "raw-key-123", "entry-secret"].into_iter().all(|s| !dbg_map.contains(s)));
 
         let req = RequestHead::new(b"GET", b"/v1")
             .unwrap()
@@ -650,25 +646,19 @@ mod header_map {
             .unwrap()
             .append_sensitive_header(KnownHeader::Cookie, b"tok=xyz")
             .unwrap();
-        let dbg_req = format!("{req:?}");
-        assert!(dbg_req.contains("Sensitive") && !dbg_req.contains("top-secret") && !dbg_req.contains("tok=xyz"));
+        let (dbg_req, dbg_resp) = (format!("{req:?}"), format!("{:?}", ResponseHead::new(200).unwrap().sensitive_header(KnownHeader::SetCookie, b"session=secret-cookie").unwrap()));
+        assert!(dbg_req.contains("Sensitive") && !dbg_req.contains("top-secret") && !dbg_req.contains("tok=xyz") && dbg_resp.contains("Sensitive") && !dbg_resp.contains("secret-cookie"));
 
-        let resp = ResponseHead::new(200).unwrap().sensitive_header(KnownHeader::SetCookie, b"session=secret-cookie").unwrap();
-        let dbg_resp = format!("{resp:?}");
-        assert!(dbg_resp.contains("Sensitive") && !dbg_resp.contains("secret-cookie"));
-
-        // iter_with_flags and iter_with_indexing_modes.
+        // iter_with_flags, iter_with_indexing_modes, from_headers_with_flags + rollback_extend.
         let (flags, modes): (Vec<_>, Vec<_>) = (map.iter_with_flags().collect(), map.iter_with_indexing_modes().collect());
         assert_eq!((flags.len(), modes.len()), (map.len(), map.len()));
         for ((n1, v1, sens), (n2, v2, mode)) in flags.iter().zip(modes.iter()) {
             assert_eq!((n1, v1, *mode), (n2, v2, if *sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed }));
         }
-
-        // from_headers_with_flags + rollback_extend preserves SENSITIVE_BIT.
         let (raw_ok, hs_ok) = super::pack_hdrs(&[(b"Host", b"h.example"), (b"Authorization", b"Bearer s1"), (b"X-Custom-S", b"secret")]);
         let mut m2 = HeaderMap::from_headers_with_flags(&raw_ok, &hs_ok, |i| i >= 1).unwrap();
-        assert!(!m2.is_sensitive(KnownHeader::Host) && m2.is_sensitive(KnownHeader::Authorization) && m2.is_sensitive("x-custom-s"));
         let (raw_bad, hs_bad) = super::pack_hdrs(&[(b"X-Ok", b"ok"), (b"Bad Name", b"oops")]);
+        assert!(!m2.is_sensitive(KnownHeader::Host) && m2.is_sensitive(KnownHeader::Authorization) && m2.is_sensitive("x-custom-s"));
         assert_eq!(m2.extend_from_headers_with_flags(&raw_bad, &hs_bad, |_| true), Err(SecureError::MalformedHeaderName));
         assert!(m2.len() == 3 && m2.is_sensitive(KnownHeader::Authorization) && m2.is_sensitive("x-custom-s") && !m2.contains_key("X-Ok"));
 
@@ -688,15 +678,21 @@ mod header_map {
         // HeaderMap::retain: known + custom + multi-value + sensitive preservation.
         let mut rmap = HeaderMap::new();
         rmap.insert(KnownHeader::Host, b"example.com").unwrap();
-        rmap.append_sensitive(KnownHeader::Cookie, b"a=1").unwrap();
-        rmap.append(KnownHeader::Cookie, b"b=2").unwrap();
-        rmap.append_sensitive(KnownHeader::Cookie, b"c=3").unwrap();
+        for (v, sens) in [(b"a=1".as_slice(), true), (b"b=2", false), (b"c=3", true)] {
+            if sens {
+                rmap.append_sensitive(KnownHeader::Cookie, v).unwrap();
+            } else {
+                rmap.append(KnownHeader::Cookie, v).unwrap();
+            }
+        }
         rmap.insert("X-Drop", b"bye").unwrap();
         rmap.insert_sensitive("X-Keep", b"secret-keep").unwrap();
         rmap.retain(|name, val| !name.eq_ignore_ascii_case(b"x-drop") && val != b"b=2");
-        assert_eq!((rmap.len(), rmap.contains_key("x-drop"), rmap.get(KnownHeader::Host)), (4, false, Some(b"example.com".as_slice())));
-        assert_eq!(rmap.get_all(KnownHeader::Cookie).collect::<Vec<_>>(), vec![b"a=1".as_slice(), b"c=3"]);
         let dbg_rmap = format!("{rmap:?}");
+        assert_eq!(
+            (rmap.len(), rmap.contains_key("x-drop"), rmap.get(KnownHeader::Host), rmap.get_all(KnownHeader::Cookie).collect::<Vec<_>>()),
+            (4, false, Some(b"example.com".as_slice()), vec![b"a=1".as_slice(), b"c=3"])
+        );
         assert!(rmap.is_sensitive(KnownHeader::Cookie) && rmap.is_sensitive("x-keep") && !dbg_rmap.contains("a=1") && !dbg_rmap.contains("c=3") && !dbg_rmap.contains("secret-keep"));
         rmap.retain(|_, _| false);
         assert!(rmap.is_empty() && !rmap.contains_key(KnownHeader::Host));
@@ -704,11 +700,7 @@ mod header_map {
         assert_eq!(rmap.get(KnownHeader::Host), Some(b"reused.example".as_slice()));
 
         // HeaderMap::drain: order, ExactSizeIterator, early drop clears map, capacity reuse.
-        let mut dmap = HeaderMap::new();
-        dmap.insert(KnownHeader::Host, b"drain.example").unwrap();
-        dmap.append(KnownHeader::Cookie, b"k1=v1").unwrap();
-        dmap.append(KnownHeader::Cookie, b"k2=v2").unwrap();
-        dmap.insert("X-Tail", b"end").unwrap();
+        let mut dmap = super::mk_map(&[(b"host", b"drain.example"), (b"cookie", b"k1=v1"), (b"cookie", b"k2=v2"), (b"X-Tail", b"end")]);
         {
             let mut dr = dmap.drain();
             assert_eq!((dr.len(), dr.next(), dr.len()), (4, Some((b"host".to_vec(), b"drain.example".to_vec())), 3));
@@ -745,10 +737,8 @@ mod header_map {
         assert!(ext.is_empty());
 
         let req_ext = RequestHead::new(b"GET", b"/ext").unwrap().extension(TraceId(777));
-        assert_eq!((req_ext.extensions().get::<TraceId>(), req_ext.clone().extensions().get::<TraceId>()), (Some(&TraceId(777)), Some(&TraceId(777))));
-
         let mut resp_ext = ResponseHead::new(200).unwrap().with_extensions(cloned);
-        assert_eq!(resp_ext.extensions().get::<TraceId>(), Some(&TraceId(99)));
+        assert_eq!((req_ext.extensions().get::<TraceId>(), req_ext.clone().extensions().get::<TraceId>(), resp_ext.extensions().get::<TraceId>()), (Some(&TraceId(777)), Some(&TraceId(777)), Some(&TraceId(99))));
         resp_ext.extensions_mut().insert(TraceId(100));
         assert_eq!(resp_ext.extensions().get::<TraceId>(), Some(&TraceId(100)));
     }
@@ -1389,21 +1379,15 @@ mod sfv_escape {
         use marbhttp_header_secure::{sanitize_hop_by_hop, Header, HeaderMap, KnownHeader, Span};
         // Single Connection: keep-alive / close fast paths + clean TE: trailers preserving contiguous
         for conn in [b"keep-alive".as_slice(), b"close", b"KEEP-ALIVE"] {
-            let mut h = HeaderMap::new();
-            h.append(b"host", b"example.com").unwrap();
-            h.append(b"connection", conn).unwrap();
-            h.append(b"te", b"trailers").unwrap();
-            h.append(b"proxy-authorization", b"Basic abc").unwrap();
+            let mut h = super::mk_map(&[(b"host", b"example.com"), (b"connection", conn), (b"te", b"trailers"), (b"proxy-authorization", b"Basic abc")]);
             sanitize_hop_by_hop(&mut h, true);
-            assert_eq!(h.get(KnownHeader::Connection), None);
-            assert_eq!(h.get(KnownHeader::ProxyAuthorization), None);
-            assert_eq!(h.get(KnownHeader::Te), Some(b"trailers".as_slice()));
-            assert_eq!(h.get(KnownHeader::Host), Some(b"example.com".as_slice()));
+            assert_eq!(
+                (h.get(KnownHeader::Connection), h.get(KnownHeader::ProxyAuthorization), h.get(KnownHeader::Te), h.get(KnownHeader::Host)),
+                (None, None, Some(b"trailers".as_slice()), Some(b"example.com".as_slice()))
+            );
         }
         // Stack-spill (> 16 nominated headers and > 256B) + protected headers preserved
-        let mut h = HeaderMap::new();
-        h.append(b"host", b"example.com").unwrap();
-        h.append(b"authorization", b"Bearer tok").unwrap();
+        let mut h = super::mk_map(&[(b"host", b"example.com"), (b"authorization", b"Bearer tok")]);
         let mut conn_val = String::from("host, authorization");
         for i in 0..20 {
             let name = format!("x-custom-hop-header-{i:02}-padding");
@@ -1413,10 +1397,10 @@ mod sfv_escape {
         }
         h.append(b"connection", conn_val.as_bytes()).unwrap();
         sanitize_hop_by_hop(&mut h, true);
-        assert_eq!(h.get(KnownHeader::Host), Some(b"example.com".as_slice()));
-        assert_eq!(h.get(KnownHeader::Authorization), Some(b"Bearer tok".as_slice()));
-        assert_eq!(h.get(b"x-custom-hop-header-00-padding"), None);
-        assert_eq!(h.get(b"x-custom-hop-header-19-padding"), None);
+        assert_eq!(
+            (h.get(KnownHeader::Host), h.get(KnownHeader::Authorization), h.get(b"x-custom-hop-header-00-padding"), h.get(b"x-custom-hop-header-19-padding")),
+            (Some(b"example.com".as_slice()), Some(b"Bearer tok".as_slice()), None, None)
+        );
         // HeaderMap empty-map fast-path rollback on error leaves map empty
         let mut map = HeaderMap::new();
         let raw = b"hostexample.combad\x00namev";
@@ -1447,47 +1431,47 @@ mod sfv_escape {
             assert_enc_err(128, expected, |s| append_forwarded(Some(bad), &hop, s));
         }
         // ContentDisposition single-pass filename* error precedence + >32B batched percent-decoding
-        assert_eq!(parse_content_disposition(b"attachment; filename*=; a=1"), Err(DispositionError::InvalidParameter));
-        assert_eq!(parse_content_disposition(b"attachment; filename*=UTF-8''a; filename*=UTF-8''b"), Err(DispositionError::DuplicateParameter));
-        assert_eq!(parse_content_disposition(b"attachment; filename*=UTF-8''a%2; b=1"), Err(DispositionError::InvalidPercentEncoding));
-        assert_eq!(parse_content_disposition(b"attachment; filename*=UTF-8''a%\x01; b=1"), Err(DispositionError::InvalidPercentEncoding));
+        for &(raw, err) in &[
+            (b"attachment; filename*=; a=1".as_slice(), DispositionError::InvalidParameter),
+            (b"attachment; filename*=UTF-8''a; filename*=UTF-8''b", DispositionError::DuplicateParameter),
+            (b"attachment; filename*=UTF-8''a%2; b=1", DispositionError::InvalidPercentEncoding),
+            (b"attachment; filename*=UTF-8''a%\x01; b=1", DispositionError::InvalidPercentEncoding),
+            (b"; filename=a", DispositionError::InvalidType),
+            (b"attachment; filename=\"unclosed", DispositionError::InvalidQuotedString),
+            (b"attachment; filename*=''abc", DispositionError::InvalidCharset),
+        ] {
+            assert_eq!(parse_content_disposition(raw), Err(err), "raw={raw:?}");
+        }
+        for bad_strict in [b"attachment; filename*=UTF-8\t''a".as_slice(), b"attachment; filename*=UTF-8'en\t'a"] {
+            assert_eq!(marbhttp_header_secure::content_disposition::_parse_disposition_raw_strict(bad_strict), Err(DispositionError::ControlChar));
+        }
         let many_pct = b"%C3%A9".repeat(25); // 50 decoded bytes (> 32B batch buffer)
         let ext = ExtValue { charset: b"UTF-8", language: None, value: &many_pct };
-        assert_eq!(enc_with(128, |s| ext.decode(s)), "é".repeat(25).as_bytes());
         let cd = ContentDisposition::parse(b"attachment; filename=\"a.txt\"; filename*=UTF-8'en'b%20c.txt").unwrap();
-        assert_eq!(enc_with(128, |s| cd.encode(s)), b"attachment; filename=\"a.txt\"; filename*=UTF-8'en'b%20c.txt");
-        // SFV write_params 4..=32 direct slice dedup + invalid key rejection
+        assert_eq!((enc_with(128, |s| ext.decode(s)), enc_with(128, |s| cd.encode(s))), ("é".repeat(25).into_bytes(), b"attachment; filename=\"a.txt\"; filename*=UTF-8'en'b%20c.txt".to_vec()));
+        // SFV write_params 4..=32 direct slice dedup + invalid key rejection + duplicate dictionary keys
         let params_6: [ParamEntry<'_>; 6] =
             [(b"k1", BareItem::Integer(1)), (b"k2", BareItem::Integer(2)), (b"k3", BareItem::Integer(3)), (b"k4", BareItem::Integer(4)), (b"k2", BareItem::Integer(20)), (b"k5", BareItem::Boolean(true))];
-        assert_eq!(enc_with(128, |s| encode_params(&params_6, s)), b";k1=1;k2=20;k3=3;k4=4;k5");
         assert_eq!(
-            encode_params(&[(b"a", BareItem::Integer(1)), (b"b", BareItem::Integer(2)), (b"c", BareItem::Integer(3)), (b"BAD", BareItem::Integer(4))], &mut SliceSink::new(&mut [0u8; 64])),
-            Err(SfvError::InvalidKey)
+            (
+                enc_with(128, |s| encode_params(&params_6, s)),
+                encode_params(&[(b"a", BareItem::Integer(1)), (b"b", BareItem::Integer(2)), (b"c", BareItem::Integer(3)), (b"BAD", BareItem::Integer(4))], &mut SliceSink::new(&mut [0u8; 64])),
+                enc_with(128, |s| marbhttp_header_secure::sfv::encode_dict(&[(b"a", BareItem::Integer(1), &[]), (b"b", BareItem::Integer(2), &[]), (b"a", BareItem::Integer(3), &[(b"x", BareItem::Boolean(true))])], s)),
+                enc_with(128, |s| encode_dict_members(
+                    &[(b"k1", MemberEntry::Item(BareItem::Integer(1), &[])), (b"k2", MemberEntry::Item(BareItem::Boolean(true), &[])), (b"k1", MemberEntry::InnerList(&[(BareItem::Token(b"v"), &[])], &[]))],
+                    s,
+                ))
+            ),
+            (b";k1=1;k2=20;k3=3;k4=4;k5".to_vec(), Err(SfvError::InvalidKey), b"a=3;x, b=2".to_vec(), b"k1=(v), k2".to_vec())
         );
-        // RFC 9651 duplicate dictionary keys: last-write-wins in encode_dict & encode_dict_members
-        assert_eq!(
-            enc_with(128, |s| marbhttp_header_secure::sfv::encode_dict(&[(b"a", BareItem::Integer(1), &[]), (b"b", BareItem::Integer(2), &[]), (b"a", BareItem::Integer(3), &[(b"x", BareItem::Boolean(true))])], s)),
-            b"a=3;x, b=2"
-        );
-        assert_eq!(
-            enc_with(128, |s| encode_dict_members(
-                &[(b"k1", MemberEntry::Item(BareItem::Integer(1), &[])), (b"k2", MemberEntry::Item(BareItem::Boolean(true), &[])), (b"k1", MemberEntry::InnerList(&[(BareItem::Token(b"v"), &[])], &[]))],
-                s,
-            )),
-            b"k1=(v), k2"
-        );
-        // ContentDisposition: ControlChar on HTAB in ext-value charset/lang + InvalidType, InvalidQuotedString, InvalidCharset
-        assert_eq!(marbhttp_header_secure::content_disposition::_parse_disposition_raw_strict(b"attachment; filename*=UTF-8\t''a"), Err(DispositionError::ControlChar));
-        assert_eq!(marbhttp_header_secure::content_disposition::_parse_disposition_raw_strict(b"attachment; filename*=UTF-8'en\t'a"), Err(DispositionError::ControlChar));
-        assert_eq!(parse_content_disposition(b"; filename=a"), Err(DispositionError::InvalidType));
-        assert_eq!(parse_content_disposition(b"attachment; filename=\"unclosed"), Err(DispositionError::InvalidQuotedString));
-        assert_eq!(parse_content_disposition(b"attachment; filename*=''abc"), Err(DispositionError::InvalidCharset));
         // Framing::StreamDelimited & IndexingMode::{WithoutIndexing, NeverIndexed}
         use marbhttp_header_secure::binary_http::{expected_response_body_len, response_framing, Framing, IndexingMode, RequestMethod};
-        assert_eq!(response_framing(200, None, RequestMethod::Other), Framing::StreamDelimited);
-        assert_eq!(expected_response_body_len(200, None, RequestMethod::Other), None);
-        assert_ne!(IndexingMode::WithoutIndexing, IndexingMode::NeverIndexed);
-        assert_ne!(IndexingMode::Indexed, IndexingMode::WithoutIndexing);
+        assert!(
+            response_framing(200, None, RequestMethod::Other) == Framing::StreamDelimited
+                && expected_response_body_len(200, None, RequestMethod::Other).is_none()
+                && IndexingMode::WithoutIndexing != IndexingMode::NeverIndexed
+                && IndexingMode::Indexed != IndexingMode::WithoutIndexing
+        );
     }
     #[cfg(feature = "alloc")]
     #[test]
@@ -1699,22 +1683,13 @@ mod wave_46a_nostd {
         methods.insert(CorsMethod::Post);
         let origin = Some(b"https://app.example.com".as_slice());
 
-        // Wildcard allow_any_header without explicit Authorization rejects Authorization
+        // Wildcard allow_any_header without/with explicit Authorization + Static LUT helpers
         let wild_no_auth = CorsPolicy::new(CorsAllowedOrigins::Any).with_allow_any_header(true).with_methods(methods);
-        assert_eq!(wild_no_auth.evaluate_preflight(origin, Some(b"GET"), Some(b"Authorization")), Err(CorsRejectReason::HeaderNotAllowed));
-
-        // Wildcard allow_any_header WITH explicit Authorization accepts Authorization and preserves it in allow_headers
         let wild_with_auth = CorsPolicy::new(CorsAllowedOrigins::Any).with_allow_any_header(true).with_headers(AUTH_ONLY).with_methods(methods);
         let dec = wild_with_auth.evaluate_preflight(origin, Some(b"GET"), Some(b"Authorization, X-Custom")).unwrap();
-        assert!(dec.allow_any_header);
-        assert_eq!(dec.allow_headers, AUTH_ONLY);
-
-        // Static LUT helpers
+        assert_eq!((wild_no_auth.evaluate_preflight(origin, Some(b"GET"), Some(b"Authorization")), dec.allow_any_header, dec.allow_headers), (Err(CorsRejectReason::HeaderNotAllowed), true, AUTH_ONLY));
         assert!(is_tchar_byte(b'A') && is_tchar_byte(b'-') && !is_tchar_byte(b' ') && !is_tchar_byte(b':'));
-        assert_eq!(hex_nibble(b'0'), 0);
-        assert_eq!(hex_nibble(b'f'), 15);
-        assert_eq!(hex_nibble(b'G'), 0xFF);
-        assert_eq!(HEX_LUT_STATIC[b'A' as usize], 10);
+        assert_eq!((hex_nibble(b'0'), hex_nibble(b'f'), hex_nibble(b'G'), HEX_LUT_STATIC[b'A' as usize]), (0, 15, 0xFF, 10));
     }
 }
 
@@ -1759,16 +1734,11 @@ mod wave_46a_parity {
         assert_ne!(a, c);
 
         // keys_len tracks remove / retain / drain / clear
-        assert!(a.remove("X-Bin"));
-        assert_eq!(a.keys_len(), 3);
+        assert!(a.remove("X-Bin") && a.keys_len() == 3);
         a.retain(|name, _| !name.eq_ignore_ascii_case(b"x-custom"));
-        assert_eq!(a.keys_len(), 2);
-        let drained: Vec<_> = a.drain().collect();
-        assert_eq!(drained.len(), 3);
-        assert_eq!(a.keys_len(), 0);
+        assert_eq!((a.keys_len(), a.drain().count(), a.keys_len()), (2, 3, 0));
         b.clear();
-        assert_eq!(b.keys_len(), 0);
-        assert_eq!(a, b);
+        assert_eq!((b.keys_len(), &a), (0, &b));
     }
 
     #[test]
@@ -1788,21 +1758,11 @@ mod wave_46a_parity {
         m1.clear();
         m1.insert("x-live", b"1").unwrap();
 
-        let mut m2 = HeaderMap::with_seed(111);
+        let (mut m2, mut m3, mut m4) = (HeaderMap::with_seed(111), HeaderMap::with_seed(999), HeaderMap::with_seed(111));
         m2.insert("X-LIVE", b"1").unwrap();
-        assert_eq!(m1, m2);
-        assert_eq!(m2, m1);
-
-        // Cross-seed equality
-        let mut m3 = HeaderMap::with_seed(999);
         m3.insert("x-live", b"1").unwrap();
-        assert_eq!(m1, m3);
-        assert_eq!(m3, m1);
-
-        // Different wire_bytes fast reject
-        let mut m4 = HeaderMap::with_seed(111);
         m4.insert("x-live", b"12").unwrap();
-        assert_ne!(m1, m4);
+        assert!(m1 == m2 && m2 == m1 && m1 == m3 && m3 == m1 && m1 != m4);
     }
 
     #[test]

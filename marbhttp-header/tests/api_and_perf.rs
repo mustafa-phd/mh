@@ -979,34 +979,25 @@ mod perf_cliffs {
         use marbhttp_header::Allow;
         // Leading empty lines: exact span offsets & strict_crlf handling
         let raw_crlf = b"\r\n\r\nGET /lead HTTP/1.1\r\nHost: example.com\r\nContent-Length: 7\r\n\r\n";
-        let mut req = RequestN::<16>::default();
-        let cfg = SecureConfig::default().with_max_leading_empty_lines(2);
-        let SecureStatus::Complete(out) = parse_request_secure(raw_crlf, &mut req, &cfg).unwrap() else {
-            panic!("expected Complete");
-        };
-        assert_eq!((out.consumed, out.content_length, out.header_count), (raw_crlf.len(), Some(7), 2));
-        assert_eq!((req.method.as_slice(raw_crlf), req.path.as_slice(raw_crlf)), (b"GET".as_slice(), b"/lead".as_slice()));
-        assert_eq!(req.headers_slice()[0].name.as_slice(raw_crlf), b"Host");
-        assert_eq!(req.headers_slice()[0].value.as_slice(raw_crlf), b"example.com");
-        assert_eq!(req.headers_slice()[1].name.as_slice(raw_crlf), b"Content-Length");
-        assert_eq!(req.headers_slice()[1].value.as_slice(raw_crlf), b"7");
+        let (mut req, cfg) = (RequestN::<16>::default(), SecureConfig::default().with_max_leading_empty_lines(2));
+        let SecureStatus::Complete(out) = parse_request_secure(raw_crlf, &mut req, &cfg).unwrap() else { panic!("expected Complete") };
+        assert_eq!((out.consumed, out.content_length, out.header_count, req.method.as_slice(raw_crlf), req.path.as_slice(raw_crlf)), (raw_crlf.len(), Some(7), 2, b"GET".as_slice(), b"/lead".as_slice()));
+        let hs = req.headers_slice();
+        assert_eq!(
+            (hs[0].name.as_slice(raw_crlf), hs[0].value.as_slice(raw_crlf), hs[1].name.as_slice(raw_crlf), hs[1].value.as_slice(raw_crlf)),
+            (b"Host".as_slice(), b"example.com".as_slice(), b"Content-Length".as_slice(), b"7".as_slice())
+        );
         let raw_lf = b"\nGET /lf HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let mut strict_cfg = SecureConfig::default().with_max_leading_empty_lines(2);
-        strict_cfg.strict_crlf = true;
+        let (mut strict_cfg, mut lax_cfg) = (cfg, cfg);
+        (strict_cfg.strict_crlf, lax_cfg.strict_crlf) = (true, false);
         assert_eq!(parse_request_secure(raw_lf, &mut RequestN::<16>::default(), &strict_cfg), Err(SecureError::BareLineEnding));
-        let mut lax_cfg = SecureConfig::default().with_max_leading_empty_lines(2);
-        lax_cfg.strict_crlf = false;
         let mut lax_req = RequestN::<16>::default();
-        let SecureStatus::Complete(lax_out) = parse_request_secure(raw_lf, &mut lax_req, &lax_cfg).unwrap() else {
-            panic!("expected Complete for lax bare LF");
-        };
+        let SecureStatus::Complete(lax_out) = parse_request_secure(raw_lf, &mut lax_req, &lax_cfg).unwrap() else { panic!("expected Complete for lax bare LF") };
         assert_eq!((lax_out.consumed, lax_req.path.as_slice(raw_lf)), (raw_lf.len(), b"/lf".as_slice()));
         // Formatter edge cases (u64 boundaries, leap day, buffer-too-small, token lists)
         let mut buf = [0u8; 128];
         let dt = HttpDate { year: 2024, month: 2, day: 29, hour: 23, minute: 59, second: 59 };
-        assert_eq!(dt.format_into(&mut buf), Some("Thu, 29 Feb 2024 23:59:59 GMT"));
-        assert_eq!(dt.format_into(&mut buf[..28]), None);
-        assert_eq!(format!("{dt}"), "Thu, 29 Feb 2024 23:59:59 GMT");
+        assert_eq!((dt.format_into(&mut buf), dt.format_into(&mut [0u8; 28]), format!("{dt}").as_str()), (Some("Thu, 29 Feb 2024 23:59:59 GMT"), None, "Thu, 29 Feb 2024 23:59:59 GMT"));
         for (s, e, len, exp) in [
             (0u64, 0u64, Some(1u64), "bytes 0-0/1"),
             (0, 9, Some(10), "bytes 0-9/10"),
@@ -1015,18 +1006,16 @@ mod perf_cliffs {
             (1, 2, None, "bytes 1-2/*"),
         ] {
             let cr = ContentRange::Bytes { start: s, end: e, complete_len: len };
-            assert_eq!(cr.format_into(&mut buf), Some(exp));
-            assert_eq!(format!("{cr}"), exp);
-            assert_eq!(cr.format_into(&mut buf[..exp.len() - 1]), None);
+            let mut small = [0u8; 64];
+            assert_eq!((cr.format_into(&mut buf), format!("{cr}").as_str(), cr.format_into(&mut small[..exp.len() - 1])), (Some(exp), exp, None));
         }
-        assert_eq!(RetryAfter::DelaySeconds(u64::MAX).format_into(&mut buf), Some("18446744073709551615"));
-        assert_eq!(RetryAfter::DelaySeconds(0).format_into(&mut buf), Some("0"));
-        assert_eq!(format!("{}", EntityTag { weak: true, tag: b"abc" }), "W/\"abc\"");
+        assert_eq!(
+            (RetryAfter::DelaySeconds(u64::MAX).format_into(&mut buf), RetryAfter::DelaySeconds(0).format_into(&mut [0u8; 8]), format!("{}", EntityTag { weak: true, tag: b"abc" }).as_str()),
+            (Some("18446744073709551615"), Some("0"), "W/\"abc\"")
+        );
         let mut cc = CacheControl::default().with_private(true).with_no_store(true);
         cc.max_age = Some(u32::MAX);
-        let allow = Allow::parse(b"GET, , POST , HEAD").unwrap();
-        let vary = Vary::parse(b"Accept-Encoding, , User-Agent").unwrap();
-        let ce = parse_content_encoding(b"gzip, , br").unwrap();
+        let (allow, vary, ce) = (Allow::parse(b"GET, , POST , HEAD").unwrap(), Vary::parse(b"Accept-Encoding, , User-Agent").unwrap(), parse_content_encoding(b"gzip, , br").unwrap());
         let check_fmt = |got: &[u8], disp: String, exp: &str| assert_eq!((got, disp.as_str()), (exp.as_bytes(), exp));
         let n = cc.format_into(&mut buf).unwrap();
         check_fmt(&buf[..n], format!("{cc}"), "private, no-store, max-age=4294967295");
@@ -1054,17 +1043,14 @@ mod perf_cliffs {
             v.hash(&mut h);
             h.finish()
         }
-        assert_eq!(hash_of(&ParserConfig::new()), hash_of(&ParserConfig::new()));
         let mut pc_mod = ParserConfig::new();
         pc_mod.allow_spaces_after_header_name_in_responses(true);
-        assert_ne!(hash_of(&ParserConfig::new()), hash_of(&pc_mod));
-        assert_eq!(hash_of(&SpanConfig::new()), hash_of(&SpanConfig::new()));
         let mut sc_mod = SpanConfig::new();
         sc_mod.allow_relaxed_header_values = true;
-        assert_ne!(hash_of(&SpanConfig::new()), hash_of(&sc_mod));
+        assert!(hash_of(&ParserConfig::new()) == hash_of(&ParserConfig::new()) && hash_of(&ParserConfig::new()) != hash_of(&pc_mod));
+        assert!(hash_of(&SpanConfig::new()) == hash_of(&SpanConfig::new()) && hash_of(&SpanConfig::new()) != hash_of(&sc_mod));
         // Re-exports: content_disposition and alloc HeaderMap / BoundedVecSink types
-        let cd = marbhttp_header::content_disposition::parse_content_disposition(b"attachment; filename=\"report.pdf\"").unwrap();
-        assert_eq!(cd.filename, Some(b"report.pdf".as_slice()));
+        assert_eq!(marbhttp_header::content_disposition::parse_content_disposition(b"attachment; filename=\"report.pdf\"").unwrap().filename, Some(b"report.pdf".as_slice()));
         #[cfg(feature = "alloc")]
         {
             use marbhttp_header::{
@@ -1075,31 +1061,17 @@ mod perf_cliffs {
             sink.try_extend_from_slice(b"ok").unwrap();
             assert_eq!(sink.as_slice(), b"ok");
             let mut map = HeaderMap::new();
-            match map.entry(b"x-test".as_slice()) {
-                Entry::Vacant(v) => {
-                    let v: VacantEntry<'_, &[u8]> = v;
-                    v.insert_sensitive(b"1").unwrap();
-                }
-                Entry::Occupied(_) => panic!("expected vacant"),
-            }
-            match map.entry(b"x-test".as_slice()) {
-                Entry::Occupied(mut o) => {
-                    let o_ref: &mut OccupiedEntry<'_> = &mut o;
-                    o_ref.append(b"2").unwrap();
-                }
-                Entry::Vacant(_) => panic!("expected occupied"),
-            }
-            let keys: HeaderMapKeys<'_> = map.keys();
-            assert_eq!(keys.count(), 1);
-            let vals: HeaderMapAllValues<'_> = map.values();
-            assert_eq!(vals.count(), 2);
-            let flags_it: HeaderMapFlagsIter<'_> = map.iter_with_flags();
-            assert_eq!(flags_it.count(), 2);
-            let idx_it: HeaderMapIndexingIter<'_> = map.iter_with_indexing_modes();
-            assert_eq!(idx_it.collect::<Vec<_>>()[0].2, IndexingMode::NeverIndexed);
+            let Entry::Vacant(v) = map.entry(b"x-test".as_slice()) else { panic!("expected vacant") };
+            let v: VacantEntry<'_, &[u8]> = v;
+            v.insert_sensitive(b"1").unwrap();
+            let Entry::Occupied(mut o) = map.entry(b"x-test".as_slice()) else { panic!("expected occupied") };
+            let o_ref: &mut OccupiedEntry<'_> = &mut o;
+            o_ref.append(b"2").unwrap();
+            let (keys, vals, flags_it, idx_it): (HeaderMapKeys<'_>, HeaderMapAllValues<'_>, HeaderMapFlagsIter<'_>, HeaderMapIndexingIter<'_>) =
+                (map.keys(), map.values(), map.iter_with_flags(), map.iter_with_indexing_modes());
             let mut ext = Extensions::new();
             ext.insert(7u32);
-            assert_eq!(ext.get::<u32>(), Some(&7u32));
+            assert_eq!((keys.count(), vals.count(), flags_it.count(), idx_it.collect::<Vec<_>>()[0].2, ext.get::<u32>()), (1, 2, 2, IndexingMode::NeverIndexed, Some(&7u32)));
             let dr: HeaderMapDrain<'_> = map.drain();
             assert_eq!(dr.count(), 2);
         }
@@ -1108,12 +1080,11 @@ mod perf_cliffs {
             use marbhttp_header::uri::{resolve_reference_slice, UriBuilder};
             use marbhttp_header::websocket::{SecWebSocketAccept, SecWebSocketKey};
             let key = SecWebSocketKey::parse(b"dGhlIHNhbXBsZSBub25jZQ==").unwrap();
-            assert_eq!(SecWebSocketAccept::from(key).as_bytes(), b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
             let mut out = [0u8; 64];
-            assert_eq!(resolve_reference_slice(b"http://a/b/c/d;p?q", b"../g", &mut out).unwrap(), b"http://a/b/g");
             let mut s = marbhttp_header::SliceSink::new(&mut out);
             UriBuilder::new().path(b"/reexport").write_into(&mut s).unwrap();
-            assert_eq!(s.as_slice(), b"/reexport");
+            assert_eq!((SecWebSocketAccept::from(key).as_bytes(), s.as_slice()), (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", b"/reexport".as_slice()));
+            assert_eq!(resolve_reference_slice(b"http://a/b/c/d;p?q", b"../g", &mut out).unwrap(), b"http://a/b/g");
         }
         // From<UriNormalizeError> for PathNormError
         for (src, dst) in [
@@ -1163,20 +1134,15 @@ mod wave_46a_header_tests {
 
     #[test]
     fn accept_sizes_chunked_negotiation_and_codec_format_parity() {
-        // Shrunk Accept and AcceptLanguage stack sizes
-        assert!(core::mem::size_of::<Accept<'_>>() <= 128);
-        assert!(core::mem::size_of::<AcceptLanguage<'_>>() <= 80);
-
-        // >8 ranges still parse & negotiate cleanly via fallback scan
+        // Shrunk Accept and AcceptLanguage stack sizes + >8 ranges negotiate via fallback / chunked paths
+        assert!(core::mem::size_of::<Accept<'_>>() <= 128 && core::mem::size_of::<AcceptLanguage<'_>>() <= 80);
         let many_accept = Accept::parse(b"a/1;q=0.1, a/2;q=0.2, a/3;q=0.3, a/4;q=0.4, a/5;q=0.5, a/6;q=0.6, a/7;q=0.7, a/8;q=0.8, a/9;q=0.9, application/json;q=1.0").unwrap();
-        assert_eq!(many_accept.iter().count(), 10);
         let offered: Vec<&[u8]> = (0..40).map(|i| if i == 37 { b"application/json".as_slice() } else { b"text/plain".as_slice() }).collect();
-        // >32 offered exercises negotiate_core_chunked
-        assert_eq!(many_accept.negotiate(&offered), Some(b"application/json".as_slice()));
-
         let many_lang = AcceptLanguage::parse(b"aa;q=0.1, bb;q=0.2, cc;q=0.3, dd;q=0.4, ee;q=0.5, ff;q=0.6, gg;q=0.7, hh;q=0.8, en-US;q=0.95").unwrap();
-        assert_eq!(many_lang.iter().count(), 9);
-        assert_eq!(many_lang.negotiate(&[b"fr", b"en-US", b"de"]), Some(b"en-US".as_slice()));
+        assert_eq!(
+            (many_accept.iter().count(), many_accept.negotiate(&offered), many_lang.iter().count(), many_lang.negotiate(&[b"fr", b"en-US", b"de"])),
+            (10, Some(b"application/json".as_slice()), 9, Some(b"en-US".as_slice()))
+        );
 
         // Direct encoding / Display parity for MediaType, EntityTag, CacheControl, ContentEncoding
         let check_fmt = |encode: fn(&mut SliceSink<'_>) -> usize, disp: String, expected: &str| {
@@ -1198,23 +1164,17 @@ mod wave_46a_header_tests {
     #[test]
     fn lenient_single_pass_compat_error_non_clobber_and_uri_percent_prefix() {
         // Lenient SpanConfig & ParserConfig
-        let raw_space = b"GET  /hello  HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let mut sreq = Request::default();
-        let scfg = SpanConfig::new().with_allow_multiple_spaces_in_request_line_delimiters(true);
-        assert_eq!(parse_request_with_config(raw_space, &mut sreq, &scfg), Ok(raw_space.len()));
-        assert_eq!(sreq.path.as_slice(raw_space), b"/hello");
-
-        let mut hdrs = [EMPTY_HEADER; 8];
+        let (raw_space, mut sreq, mut hdrs) = (b"GET  /hello  HTTP/1.1\r\nHost: example.com\r\n\r\n", Request::default(), [EMPTY_HEADER; 8]);
+        let (scfg, pcfg) = (SpanConfig::new().with_allow_multiple_spaces_in_request_line_delimiters(true), ParserConfig::default().with_allow_multiple_spaces_in_request_line_delimiters(true));
         let mut creq = marbhttp_header::Request::new(&mut hdrs);
-        let pcfg = ParserConfig::default().with_allow_multiple_spaces_in_request_line_delimiters(true);
-        assert_eq!(pcfg.parse_request(&mut creq, raw_space), Ok(Status::Complete(raw_space.len())));
-        assert_eq!(creq.path, Some("/hello"));
+        assert_eq!(
+            (parse_request_with_config(raw_space, &mut sreq, &scfg), sreq.path.as_slice(raw_space), pcfg.parse_request(&mut creq, raw_space), creq.path),
+            (Ok(raw_space.len()), b"/hello".as_slice(), Ok(Status::Complete(raw_space.len())), Some("/hello"))
+        );
 
         // Compat parse_headers error does not clobber untouched tail slots
-        let sentinel = marbhttp_header::Header { name: "SENTINEL", value: b"KEEP" };
-        let mut ch = [sentinel; 8];
-        let bad = b"Host: example.com\r\nX-Good: ok\r\nBad Name: oops\r\n\r\n";
-        assert_eq!(parse_headers(bad, &mut ch), Err(marbhttp_header::Error::HeaderName));
+        let mut ch = [marbhttp_header::Header { name: "SENTINEL", value: b"KEEP" }; 8];
+        assert_eq!(parse_headers(b"Host: example.com\r\nX-Good: ok\r\nBad Name: oops\r\n\r\n", &mut ch), Err(marbhttp_header::Error::HeaderName));
         assert_eq!((ch[7].name, ch[7].value), ("SENTINEL", b"KEEP".as_slice()));
 
         // IfRange::encode rejects CWE-113 CRLF/CTL injection and empty values
@@ -1257,14 +1217,11 @@ mod wave_46a_header_tests {
         use marbhttp_header::{HeaderMap, HeaderMapStrValues, KnownHeader};
 
         let mut map = HeaderMap::new();
-        let ir_etag = IfRange::parse(br#""abc123""#).unwrap();
-        map.typed_insert(&ir_etag).unwrap();
-        assert_eq!(map.typed_get::<IfRange<'_>>().unwrap().unwrap(), ir_etag);
-
-        let ir_date = IfRange::parse(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
-        map.typed_insert(&ir_date).unwrap();
-        assert_eq!(map.typed_get::<IfRange<'_>>().unwrap().unwrap(), ir_date);
-
+        for raw in [br#""abc123""#.as_slice(), b"Wed, 21 Oct 2015 07:28:00 GMT"] {
+            let ir = IfRange::parse(raw).unwrap();
+            map.typed_insert(&ir).unwrap();
+            assert_eq!(map.typed_get::<IfRange<'_>>().unwrap().unwrap(), ir);
+        }
         let link = marbhttp_header::link::parse_link(b"</p2>; rel=next").unwrap();
         map.typed_insert(&link).unwrap();
         let vals: HeaderMapStrValues<'_> = map.get_all_str(KnownHeader::Link);
@@ -1283,27 +1240,29 @@ mod wave_55a2_header_simd_tests {
 
     #[test]
     fn fused_secure_single_pass_sec_mask_edge_cases() {
-        // 0 headers on HTTP/1.0 request and HTTP/1.1 response
-        let mut req = Request::default();
+        let (mut req, mut resp) = (Request::default(), Response::default());
         assert!(matches!(parse_request_secure_default(b"GET / HTTP/1.0\r\n\r\n", &mut req), Ok(SecureStatus::Complete(o)) if o.header_count == 0));
-        let mut resp = Response::default();
         assert!(matches!(parse_response_secure_default(b"HTTP/1.1 204 No Content\r\n\r\n", &mut resp), Ok(SecureResponseStatus::Complete(o)) if o.header_count == 0));
 
-        // Transfer-Encoding: chunked on response (200 OK ok, 204/304 rejected, HTTP/1.0 rejected)
+        // Transfer-Encoding: chunked on response (200 OK ok, 304 / HTTP/1.0 rejected)
         let te_ok = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
         assert!(matches!(parse_response_secure_default(te_ok, &mut resp), Ok(SecureResponseStatus::Complete(o)) if o.is_chunked && o.connection.has_keep_alive()));
-        let te_304 = b"HTTP/1.1 304 Not Modified\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert!(parse_response_secure_default(te_304, &mut resp).is_err());
-        let te_10 = b"HTTP/1.0 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert!(parse_response_secure_default(te_10, &mut resp).is_err());
+        for bad_resp in [
+            b"HTTP/1.1 304 Not Modified\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            b"HTTP/1.0 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            assert!(parse_response_secure_default(bad_resp, &mut resp).is_err());
+        }
 
         // CL + TE conflict and duplicate TE/CL/Host rejected
         assert_eq!(
-            parse_request_secure_default(b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nUser-Agent: ua/1\r\n\r\n", &mut req),
-            Err(SecureError::ContentLengthAndTransferEncoding)
+            (
+                parse_request_secure_default(b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nUser-Agent: ua/1\r\n\r\n", &mut req),
+                parse_request_secure_default(b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nUser-Agent: ua/1\r\n\r\n", &mut req).is_err(),
+                parse_request_secure_default(b"GET /x HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\nUser-Agent: ua/1\r\nAccept: */*\r\n\r\n", &mut req)
+            ),
+            (Err(SecureError::ContentLengthAndTransferEncoding), true, Err(SecureError::DuplicateHost))
         );
-        assert!(parse_request_secure_default(b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nUser-Agent: ua/1\r\n\r\n", &mut req).is_err());
-        assert_eq!(parse_request_secure_default(b"GET /x HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\nUser-Agent: ua/1\r\nAccept: */*\r\n\r\n", &mut req), Err(SecureError::DuplicateHost));
 
         // HTTP2-Settings header (len 14, 'h') must be detected by sec_mask
         let h2c = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n";
@@ -1372,23 +1331,21 @@ mod wave_55a2_header_simd_tests {
             .with_ignore_invalid_headers_in_responses(true)
             .with_allow_relaxed_header_values(true);
 
-        let (mut r_strict, mut r_cfg) = (Request::default(), Request::default());
-        assert_eq!(parse_request(strict_req, &mut r_strict), parse_request_with_config(strict_req, &mut r_cfg, &cfg));
-        assert_eq!(r_strict.count, r_cfg.count);
-        assert_eq!(parse_request_with_config(lenient_req, &mut r_cfg, &cfg), Ok(lenient_req.len()));
+        let (mut r_strict, mut r_cfg, mut s_strict, mut s_cfg) = (Request::default(), Request::default(), Response::default(), Response::default());
+        assert_eq!(
+            (parse_request(strict_req, &mut r_strict), r_strict.count, parse_request_with_config(lenient_req, &mut r_cfg, &cfg)),
+            (parse_request_with_config(strict_req, &mut r_cfg, &cfg), r_cfg.count, Ok(lenient_req.len()))
+        );
+        assert_eq!(
+            (parse_response(strict_resp, &mut s_strict), s_strict.count, parse_response_with_config(lenient_resp, &mut s_cfg, &cfg)),
+            (parse_response_with_config(strict_resp, &mut s_cfg, &cfg), s_cfg.count, Ok(lenient_resp.len()))
+        );
 
-        let (mut s_strict, mut s_cfg) = (Response::default(), Response::default());
-        assert_eq!(parse_response(strict_resp, &mut s_strict), parse_response_with_config(strict_resp, &mut s_cfg, &cfg));
-        assert_eq!(s_strict.count, s_cfg.count);
-        assert_eq!(parse_response_with_config(lenient_resp, &mut s_cfg, &cfg), Ok(lenient_resp.len()));
-
-        // Compat ParserConfig also handles strict inputs via SIMD and lenient inputs via fallback
         let mut pcfg = ParserConfig::default();
         pcfg.allow_multiple_spaces_in_request_line_delimiters(true).ignore_invalid_headers_in_requests(true);
         let mut ch = [marbhttp_header::EMPTY_HEADER; 16];
         let mut creq = marbhttp_header::Request::new(&mut ch);
-        assert_eq!(pcfg.parse_request(&mut creq, strict_req), Ok(Status::Complete(strict_req.len())));
-        assert_eq!(creq.headers.len(), 4);
+        assert_eq!((pcfg.parse_request(&mut creq, strict_req), creq.headers.len()), (Ok(Status::Complete(strict_req.len())), 4));
     }
 
     #[test]

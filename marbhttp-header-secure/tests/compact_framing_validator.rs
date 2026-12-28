@@ -49,16 +49,17 @@ fn sfv_params_dedup_many_unique_keys_nostd_compatible() {
     item.encode(&mut sink).unwrap();
     let out = sink.as_slice();
     // Last-wins deduplication: k00=100, k19=119, k39=139, and each key appears once.
-    assert!(out.windows(8).any(|w| w == b";k00=100"));
-    assert!(!out.windows(6).any(|w| w == b";k00=0"));
-    assert!(out.windows(8).any(|w| w == b";k19=119"));
-    assert!(out.windows(8).any(|w| w == b";k39=139"));
-    assert_eq!(out.iter().filter(|&&b| b == b';').count(), 40);
+    assert!(
+        out.windows(8).any(|w| w == b";k00=100")
+            && !out.windows(6).any(|w| w == b";k00=0")
+            && out.windows(8).any(|w| w == b";k19=119")
+            && out.windows(8).any(|w| w == b";k39=139")
+            && out.iter().filter(|&&b| b == b';').count() == 40
+    );
     // Direct Params::encode with >=4 params and no duplicates.
-    let item2 = Item::parse(b"1;a=1;b=2;c=3;d=4;e=5").unwrap();
     let mut s2_buf = [0u8; 64];
     let mut s2 = SliceSink::new(&mut s2_buf);
-    item2.params.encode(&mut s2).unwrap();
+    Item::parse(b"1;a=1;b=2;c=3;d=4;e=5").unwrap().params.encode(&mut s2).unwrap();
     assert_eq!(s2.as_slice(), b";a=1;b=2;c=3;d=4;e=5");
 }
 #[test]
@@ -69,35 +70,30 @@ fn auth_cached_and_fallback_param_iter() {
             (p.name == key).then_some(p.value)
         })
     }
-    // <= 8 params (served from inline ParamSpan cache)
-    let hdr8 = b"Digest username=\"alice\", realm=\"r\", nonce=\"n\", uri=\"/\", response=\"00\", qop=auth, nc=00000001, cnonce=\"c\"";
-    let Credentials::Digest(it) = parse_authorization(hdr8).unwrap() else {
+    let Credentials::Digest(it) = parse_authorization(b"Digest username=\"alice\", realm=\"r\", nonce=\"n\", uri=\"/\", response=\"00\", qop=auth, nc=00000001, cnonce=\"c\"").unwrap() else {
         panic!("expected Digest");
     };
-    let copy_it = it;
-    assert_eq!(it.count(), 8);
-    assert_eq!(find_val(copy_it, b"username"), Some(b"alice".as_slice()));
-    assert_eq!(find_val(copy_it, b"cnonce"), Some(b"c".as_slice()));
-    assert_eq!(find_val(copy_it, b"qop"), Some(b"auth".as_slice()));
-    // > 8 params (exceeds 8-slot cache -> falls back cleanly)
-    let hdr10 = b"Digest p1=v1, p2=\"v2\", p3=v3, p4=v4, p5=v5, p6=v6, p7=v7, p8=v8, p9=\"v9\", p10=v10";
-    let Credentials::Digest(it10) = parse_authorization(hdr10).unwrap() else {
+    let Credentials::Digest(it10) = parse_authorization(b"Digest p1=v1, p2=\"v2\", p3=v3, p4=v4, p5=v5, p6=v6, p7=v7, p8=v8, p9=\"v9\", p10=v10").unwrap() else {
         panic!("expected Digest");
     };
-    assert_eq!(it10.count(), 10);
-    assert_eq!(find_val(it10, b"p1"), Some(b"v1".as_slice()));
-    assert_eq!(find_val(it10, b"p9"), Some(b"v9".as_slice()));
-    assert_eq!(find_val(it10, b"p10"), Some(b"v10".as_slice()));
-    // ChallengeIter with > 8 params
-    let www = b"Bearer a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8, i=9, j=\"10\"";
-    let mut challenges = parse_challenges(www);
-    let ch = challenges.next().unwrap().unwrap();
-    assert_eq!(ch.scheme, AuthScheme::Bearer);
-    let AuthPayload::Params(params) = ch.payload else {
-        panic!("expected Params challenge");
-    };
-    assert_eq!(params.count(), 10);
-    assert_eq!(find_val(params, b"j"), Some(b"10".as_slice()));
+    let ch = parse_challenges(b"Bearer a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8, i=9, j=\"10\"").next().unwrap().unwrap();
+    let AuthPayload::Params(params) = ch.payload else { panic!("expected Params challenge") };
+    assert_eq!(
+        (
+            it.count(),
+            find_val(it, b"username"),
+            find_val(it, b"cnonce"),
+            find_val(it, b"qop"),
+            it10.count(),
+            find_val(it10, b"p1"),
+            find_val(it10, b"p9"),
+            find_val(it10, b"p10"),
+            ch.scheme,
+            params.count(),
+            find_val(params, b"j")
+        ),
+        (8, Some(b"alice".as_slice()), Some(b"c".as_slice()), Some(b"auth".as_slice()), 10, Some(b"v1".as_slice()), Some(b"v9".as_slice()), Some(b"v10".as_slice()), AuthScheme::Bearer, 10, Some(b"10".as_slice()))
+    );
 }
 #[test]
 fn uri_normalize_path_resumes_past_64_segments_without_reparse() {
@@ -239,21 +235,24 @@ mod alloc_tests {
     #[test]
     fn request_and_response_head_builder_append_with_and_into_headers() {
         use marbhttp_header_secure::ResponseHead;
-        let mut custom_map = HeaderMap::new();
+        let (mut custom_map, mut resp_map) = (HeaderMap::new(), HeaderMap::new());
         custom_map.insert(KnownHeader::Host, b"replaced.example").unwrap();
-        let req =
-            RequestHead::new(b"GET", b"/items").unwrap().header(KnownHeader::Host, b"initial.example").unwrap().with_headers(custom_map).append_header(b"x-tag", b"one").unwrap().append_header(b"x-tag", b"two").unwrap();
-        let req_headers = req.into_headers();
-        assert_eq!(req_headers.get(KnownHeader::Host), Some(b"replaced.example".as_slice()));
-        let tags: Vec<&[u8]> = req_headers.get_all(b"x-tag").collect();
-        assert_eq!(tags, alloc::vec![b"one".as_slice(), b"two".as_slice()]);
-        let mut resp_map = HeaderMap::new();
         resp_map.insert(KnownHeader::Server, b"mh").unwrap();
-        let resp = ResponseHead::new(200).unwrap().with_headers(resp_map).append_header(KnownHeader::SetCookie, b"a=1").unwrap().append_header(KnownHeader::SetCookie, b"b=2").unwrap();
-        let resp_headers = resp.into_headers();
-        assert_eq!(resp_headers.get(KnownHeader::Server), Some(b"mh".as_slice()));
-        let cookies: Vec<&[u8]> = resp_headers.get_all(KnownHeader::SetCookie).collect();
-        assert_eq!(cookies, alloc::vec![b"a=1".as_slice(), b"b=2".as_slice()]);
+        let req_headers = RequestHead::new(b"GET", b"/items")
+            .unwrap()
+            .header(KnownHeader::Host, b"initial.example")
+            .unwrap()
+            .with_headers(custom_map)
+            .append_header(b"x-tag", b"one")
+            .unwrap()
+            .append_header(b"x-tag", b"two")
+            .unwrap()
+            .into_headers();
+        let resp_headers = ResponseHead::new(200).unwrap().with_headers(resp_map).append_header(KnownHeader::SetCookie, b"a=1").unwrap().append_header(KnownHeader::SetCookie, b"b=2").unwrap().into_headers();
+        assert_eq!(
+            (req_headers.get(KnownHeader::Host), req_headers.get_all(b"x-tag").collect::<Vec<_>>(), resp_headers.get(KnownHeader::Server), resp_headers.get_all(KnownHeader::SetCookie).collect::<Vec<_>>()),
+            (Some(b"replaced.example".as_slice()), alloc::vec![b"one".as_slice(), b"two".as_slice()], Some(b"mh".as_slice()), alloc::vec![b"a=1".as_slice(), b"b=2".as_slice()])
+        );
     }
     #[test]
     fn binary_http_macro_heads_methods_and_http1_translation() {
@@ -339,25 +338,18 @@ mod alloc_tests {
     }
     #[test]
     fn field_block_lazy_inline_clear_and_clone() {
-        let empty = FieldBlock::new();
-        let empty_clone = empty.clone();
-        assert!(empty.is_empty() && empty_clone.is_empty());
         let mut fb = FieldBlock::new();
+        assert!(fb.is_empty() && fb.clone().is_empty());
         fb.push(b"host", b"example.com");
         fb.push(b"x-a", b"1");
         let cloned = fb.clone();
-        assert_eq!(cloned.len(), 2);
-        assert_eq!(cloned.get(0), Some((b"host".as_slice(), b"example.com".as_slice())));
+        assert_eq!((cloned.len(), cloned.get(0)), (2, Some((b"host".as_slice(), b"example.com".as_slice()))));
         fb.clear();
         assert!(fb.is_empty());
         fb.push(b"x-reused", b"yes");
-        assert_eq!(fb.get(0), Some((b"x-reused".as_slice(), b"yes".as_slice())));
-        // Spill past inline slab and clone
-        let big = [b'a'; 1500];
-        fb.push(b"x-big", &big);
+        fb.push(b"x-big", &[b'a'; 1500]);
         let spilled_clone = fb.clone();
-        assert_eq!(spilled_clone.len(), 2);
-        assert_eq!(spilled_clone.get(1).unwrap().1.len(), 1500);
+        assert_eq!((fb.get(0), spilled_clone.len(), spilled_clone.get(1).unwrap().1.len()), (Some((b"x-reused".as_slice(), b"yes".as_slice())), 2, 1500));
     }
     #[test]
     fn request_head_strict_target_validation_and_unified_map_encode() {
