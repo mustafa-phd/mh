@@ -27,7 +27,7 @@ pub use crate::form::collect_form_bounded;
 pub use crate::form::{FormReadError, FormWriteError, SecureFormReader, SecureFormWriter};
 pub use crate::form::{FormStreamDecoder, FormStreamEncoder, SecureFormConfig, SecureFormDecoder, SecureFormEncoder};
 #[cfg(feature = "alloc")]
-pub use crate::multipart::{collect_multipart_bounded_with_rules, MultipartBody, MultipartBodyBuilder, MultipartConstraints};
+pub use crate::multipart::{collect_multipart_bounded_with_rules, MultipartBody, MultipartBodyBuilder, MultipartConstraints, SecureMultipartBodyBuilder};
 pub use crate::multipart::{ContentRange, MultipartRuleMatcher, MultipartStreamEncoder, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
 #[cfg(feature = "std")]
 pub use crate::multipart::{MultipartReadError, MultipartWriteError, RandomBoundaryEncoder, SecureMultipartField, SecureMultipartPartWriter, SecureMultipartReader, SecureMultipartWriter};
@@ -36,9 +36,9 @@ pub use crate::sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseStr
 pub use crate::sse::{SecureSseEventDecoder, SseStreamDecoder};
 #[cfg(feature = "std")]
 pub use crate::sse::{SecureSseReader, SecureSseWriter, SseReadError, SseWriteError};
-#[cfg(feature = "std")]
-pub use crate::timeout::StdMonotonicClock;
 pub use crate::timeout::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard, SecureTimeoutConfig, TimeoutBody, TimeoutBodyError};
+#[cfg(feature = "std")]
+pub use crate::timeout::{StdMonotonicClock, TimeoutReader};
 pub use marbhttp_body::{
     body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, ndjson, outbound_request_framing, outbound_response_framing, Body, BodyDataIter, BodyFrame,
     BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, DecodedChunked, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair, IterBody,
@@ -1076,23 +1076,33 @@ impl Default for SecureNdjsonConfig {
         Self::new()
     }
 }
-#[doc = "Hardened streaming decompression-bomb guard configuration with conservative output and expansion-ratio caps."]
+#[doc = "Hardened streaming decompression-bomb guard configuration with conservative output, expansion-ratio, and encoding-stack depth caps."]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecureDecompressionConfig {
     #[doc = "Underlying decompression guard limits."]
     pub inner: marbhttp_body::codec::DecompressionGuardConfig,
+    #[doc = "Maximum number of stacked non-identity `Content-Encoding` layers allowed (default: `4`)."]
+    pub max_encoding_depth: usize,
 }
 impl SecureDecompressionConfig {
-    #[doc = "Creates a hardened decompression config (`8` MiB max output, `50x` max expansion ratio, `8` KiB grace bytes)."]
+    #[doc = "Creates a hardened decompression config (`8` MiB max output, `50x` max expansion ratio, `8` KiB grace bytes, max encoding stack depth `4`)."]
     #[inline(always)]
     pub const fn new() -> Self {
-        Self { inner: marbhttp_body::codec::DecompressionGuardConfig::new().with_max_output_bytes(8 * 1024 * 1024).with_max_expansion_ratio(50).with_ratio_grace_bytes(8 * 1024) }
+        Self {
+            inner: marbhttp_body::codec::DecompressionGuardConfig::new().with_max_output_bytes(8 * 1024 * 1024).with_max_expansion_ratio(50).with_ratio_grace_bytes(8 * 1024),
+            max_encoding_depth: marbhttp_body::codec::DEFAULT_MAX_ENCODING_DEPTH,
+        }
     }
     #[doc = "Replaces the underlying [`marbhttp_body::codec::DecompressionGuardConfig`] limits."]
     #[inline(always)]
     pub const fn with_limits(mut self, limits: marbhttp_body::codec::DecompressionGuardConfig) -> Self {
         (self.inner = limits, self).1
+    }
+    #[doc = "Sets the maximum number of stacked non-identity `Content-Encoding` layers allowed."]
+    #[inline(always)]
+    pub const fn with_max_encoding_depth(mut self, max_encoding_depth: usize) -> Self {
+        (self.max_encoding_depth = max_encoding_depth, self).1
     }
     delegate_inner_builders!(
         with_max_output_bytes(u64) : "Sets the maximum total decompressed output bytes allowed before aborting.";
@@ -1103,6 +1113,29 @@ impl SecureDecompressionConfig {
     #[inline(always)]
     pub const fn wrap<C>(self, codec: C) -> marbhttp_body::codec::BoundedDecoder<C> {
         marbhttp_body::codec::BoundedDecoder::new(codec, self.inner)
+    }
+    #[cfg(feature = "alloc")]
+    #[doc = "Parses `content_encoding` and builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] enforcing `self.max_encoding_depth` and `self.inner` across both individual layers and the full stacked chain."]
+    #[inline]
+    pub fn decoder_for_encoding(self, content_encoding: &[u8]) -> Result<marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>, marbhttp_body::codec::CodecError> {
+        let dec = marbhttp_body::codec::ContentEncodingDecoder::from_header_guarded(content_encoding, self.max_encoding_depth, self.inner)?;
+        Ok(self.wrap(dec))
+    }
+    #[cfg(feature = "alloc")]
+    #[doc = "Wraps `body` in a decompression-bomb-guarded [`marbhttp_body::codec::CodecBody`] dispatched from `content_encoding`."]
+    #[inline]
+    pub fn body_for_encoding<B: Body>(
+        self, body: B, content_encoding: &[u8],
+    ) -> Result<marbhttp_body::codec::CodecBody<B, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>>, marbhttp_body::codec::CodecError> {
+        Ok(marbhttp_body::codec::CodecBody::new(body, self.decoder_for_encoding(content_encoding)?))
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Wraps `reader` in a decompression-bomb-guarded [`marbhttp_body::codec::CodecReader`] dispatched from `content_encoding`."]
+    #[inline]
+    pub fn reader_for_encoding<R>(
+        self, reader: R, content_encoding: &[u8],
+    ) -> Result<marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>>, marbhttp_body::codec::CodecError> {
+        Ok(marbhttp_body::codec::CodecReader::new(reader, self.decoder_for_encoding(content_encoding)?))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded gzip [`marbhttp_body::codec::CodecReader`]."]

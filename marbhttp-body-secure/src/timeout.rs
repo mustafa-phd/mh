@@ -385,6 +385,102 @@ where
     }
 }
 
+/// Streaming [`std::io::Read`] adapter enforcing [`BodyTimeoutConfig`] directly on `Read::read`
+/// without per-chunk allocation or [`Body`] round-tripping.
+///
+/// Timeout and throughput violations are mapped to [`std::io::ErrorKind::TimedOut`] carrying the
+/// underlying [`BodyTimeoutError`] payload for structured inspection via [`std::io::Error::get_ref`].
+#[cfg(feature = "std")]
+#[derive(Clone, Debug)]
+pub struct TimeoutReader<R, C = StdMonotonicClock> {
+    inner: R,
+    guard: BodyTimeoutGuard,
+    clock: C,
+}
+
+#[cfg(feature = "std")]
+impl<R> TimeoutReader<R, StdMonotonicClock> {
+    /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by [`StdMonotonicClock`].
+    #[inline]
+    pub fn new(inner: R, config: BodyTimeoutConfig) -> Self {
+        Self::with_clock(inner, config, StdMonotonicClock::new())
+    }
+}
+
+#[cfg(feature = "std")]
+impl<R, C> TimeoutReader<R, C> {
+    /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by an injectable `clock`.
+    #[inline(always)]
+    pub const fn with_clock(inner: R, config: BodyTimeoutConfig, clock: C) -> Self {
+        Self { inner, guard: BodyTimeoutGuard::new(config), clock }
+    }
+
+    /// Returns a shared reference to the wrapped reader.
+    #[inline(always)]
+    pub const fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
+    /// Returns a mutable reference to the wrapped reader.
+    #[inline(always)]
+    pub const fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    /// Returns a shared reference to the [`BodyTimeoutGuard`].
+    #[inline(always)]
+    pub const fn guard(&self) -> &BodyTimeoutGuard {
+        &self.guard
+    }
+
+    /// Returns a shared reference to the [`BodyClock`].
+    #[inline(always)]
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
+
+    /// Consumes this adapter and returns the wrapped reader.
+    #[inline]
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn timeout_to_io(err: BodyTimeoutError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, err)
+}
+
+#[cfg(feature = "std")]
+impl<R: std::io::Read, C: BodyClock> std::io::Read for TimeoutReader<R, C> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(err) = self.guard.latched_error() {
+            return Err(timeout_to_io(err));
+        }
+        if self.guard.config.is_disabled() {
+            let n = self.inner.read(buf)?;
+            self.guard.bytes_received = self.guard.bytes_received.saturating_add(n as u64);
+            return Ok(n);
+        }
+        let pre_now = self.clock.now();
+        self.guard.check_deadlines(pre_now).map_err(timeout_to_io)?;
+        match self.inner.read(buf) {
+            Ok(n) => {
+                let post_now = self.clock.now();
+                self.guard.record_progress(n, post_now).map_err(timeout_to_io)?;
+                Ok(n)
+            }
+            Err(e) => {
+                let post_now = self.clock.now();
+                self.guard.check(post_now).map_err(timeout_to_io)?;
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Combined [`SecureBodyConfig`] and [`BodyTimeoutConfig`] pairing structural body limits with slow-body timeout enforcement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecureTimeoutConfig {
@@ -418,6 +514,20 @@ impl SecureTimeoutConfig {
     #[inline]
     pub fn wrap_body_std<B>(&self, body: B) -> TimeoutBody<B, StdMonotonicClock> {
         TimeoutBody::with_std_clock(body, self.timeout)
+    }
+
+    /// Wraps `reader` in a [`TimeoutReader`] using `self.timeout` and [`StdMonotonicClock`].
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn wrap_reader<R>(&self, reader: R) -> TimeoutReader<R, StdMonotonicClock> {
+        TimeoutReader::new(reader, self.timeout)
+    }
+
+    /// Wraps `reader` in a [`TimeoutReader`] using `self.timeout` and an injectable `clock`.
+    #[cfg(feature = "std")]
+    #[inline(always)]
+    pub const fn wrap_reader_with_clock<R, C>(&self, reader: R, clock: C) -> TimeoutReader<R, C> {
+        TimeoutReader::with_clock(reader, self.timeout, clock)
     }
 }
 

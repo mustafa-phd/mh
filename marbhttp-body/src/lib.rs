@@ -35,9 +35,9 @@ pub use crate::body::{
 };
 #[cfg(feature = "alloc")]
 pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
-pub use crate::codec::{adler32_update, crc32_update, BoundedDecoder, CodecError, CodecProgress, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec};
+pub use crate::codec::{adler32_update, crc32_update, BoundedDecoder, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec, DEFAULT_MAX_ENCODING_DEPTH};
 #[cfg(feature = "alloc")]
-pub use crate::codec::{CodecBody, CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
+pub use crate::codec::{parse_content_encoding, CodecBody, CompressionLevel, ContentEncodingDecoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
 #[cfg(feature = "std")]
 pub use crate::codec::{CodecReader, CodecWriter};
 pub use crate::encode::{
