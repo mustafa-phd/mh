@@ -74,7 +74,8 @@ pub use head::{sanitize_hop_by_hop, RequestHead, ResponseHead};
 pub use header_map::HeaderMapOutboundIter;
 #[cfg(feature = "alloc")]
 pub use header_map::{
-    Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapStrValues, HeaderMapValues, OccupiedEntry, VacantEntry,
+    Entry, HeaderKey, HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIntoIter, HeaderMapIter, HeaderMapKeys, HeaderMapStrValues, HeaderMapValues, OccupiedEntry,
+    VacantEntry,
 };
 pub use hsts::{parse_hsts, HstsError, StrictTransportSecurity};
 pub(crate) use http1_encode::http1_status_prefix;

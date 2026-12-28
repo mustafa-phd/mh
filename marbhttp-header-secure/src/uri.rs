@@ -9,7 +9,7 @@
 //! ```
 
 #[cfg(feature = "alloc")]
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use crate::{
     _swar, bail_if, byte_mask_16, chunk16, doc_enum, doc_struct, ensure, impl_error_display, parse_cl_le19, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, span_bytes, swar_out4, swar_out8, ByteSink,
@@ -2788,4 +2788,253 @@ pub fn resolve_reference_vec(base: &[u8], reference: &[u8]) -> Result<Vec<u8>, U
     let mut out = Vec::with_capacity(base.len().saturating_add(reference.len()));
     resolve_reference(base, reference, &mut out)?;
     Ok(out)
+}
+#[inline(always)]
+const fn is_query_ctl(b: u8) -> bool {
+    b < 0x20 || b == 0x7F
+}
+fn write_query_component_inner(input: &[u8], out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
+    let (mut run, mut i) = (0usize, 0usize);
+    while i < input.len() {
+        let b = input[i];
+        bail_if!(is_query_ctl(b), UriBuildError::InvalidControlByte);
+        if !is_encode_safe(b, EncodeSet::Unreserved) {
+            if i > run {
+                out.try_extend_from_slice(&input[run..i])?;
+            }
+            out.try_extend_from_slice(&[b'%', _swar::HEX_UPPER_STATIC[(b >> 4) as usize], _swar::HEX_UPPER_STATIC[(b & 0x0f) as usize]])?;
+            i += 1;
+            run = i;
+        } else {
+            i += 1;
+        }
+    }
+    if run < input.len() {
+        out.try_extend_from_slice(&input[run..])?;
+    }
+    Ok(())
+}
+#[doc = "Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986 `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection."]
+#[inline]
+pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, UriBuildError> {
+    let mut sink = crate::sink::DynSinkRef(out);
+    if sink.is_unbounded() {
+        sink.reserve(input.len());
+    }
+    write_atomic(&mut sink, |o| write_query_component_inner(input, o))
+}
+#[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]
+pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
+    let mut sink = crate::sink::DynSinkRef(out);
+    if sink.is_unbounded() {
+        let est: usize = pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+        sink.reserve(est);
+    }
+    write_atomic(&mut sink, |o| {
+        for (idx, &(k, v)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                o.try_push(b'&')?;
+            }
+            write_query_component_inner(k, o)?;
+            o.try_push(b'=')?;
+            write_query_component_inner(v, o)?;
+        }
+        Ok(())
+    })
+}
+#[doc = "Zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter."]
+pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {
+    out: &'a mut S,
+    has_pair: bool,
+    written: usize,
+}
+impl<'a, S: ByteSink + ?Sized> QueryEncoder<'a, S> {
+    #[doc = "Creates a new [`QueryEncoder`] writing into `out`."]
+    #[inline]
+    pub fn new(out: &'a mut S) -> Self {
+        Self { out, has_pair: false, written: 0 }
+    }
+    #[doc = "Transactionally appends a percent-encoded `key=value` parameter (preceded by `&` if not the first parameter)."]
+    pub fn pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, UriBuildError> {
+        let need_amp = self.has_pair;
+        let mut sink = crate::sink::DynSinkRef(self.out);
+        let n = write_atomic(&mut sink, |o| {
+            if need_amp {
+                o.try_push(b'&')?;
+            }
+            write_query_component_inner(key, o)?;
+            o.try_push(b'=')?;
+            write_query_component_inner(value, o)
+        })?;
+        self.has_pair = true;
+        self.written += n;
+        Ok(self)
+    }
+    #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key` (preceded by `&` if not the first parameter)."]
+    pub fn flag(&mut self, key: &[u8]) -> Result<&mut Self, UriBuildError> {
+        let need_amp = self.has_pair;
+        let mut sink = crate::sink::DynSinkRef(self.out);
+        let n = write_atomic(&mut sink, |o| {
+            if need_amp {
+                o.try_push(b'&')?;
+            }
+            write_query_component_inner(key, o)
+        })?;
+        self.has_pair = true;
+        self.written += n;
+        Ok(self)
+    }
+    #[doc = "Returns the total number of bytes written by this encoder so far."]
+    #[inline(always)]
+    pub const fn bytes_written(&self) -> usize {
+        self.written
+    }
+}
+#[cfg(feature = "alloc")]
+struct AsciiStringSink<'a>(&'a mut String);
+#[cfg(feature = "alloc")]
+impl ByteSink for AsciiStringSink<'_> {
+    #[inline(always)]
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        self.0.push(byte as char);
+        Ok(())
+    }
+    #[inline(always)]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        self.0.reserve(bytes.len());
+        for &b in bytes {
+            self.0.push(b as char);
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[inline(always)]
+    fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+}
+#[cfg(feature = "alloc")]
+#[doc = "Owned, injection-safe RFC 3986 query string builder producing a validated ASCII `String` or `&[u8]` suitable for [`UriBuilder::query`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically without mutating the buffer on error."]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct QueryBuilder {
+    buf: String,
+    has_pair: bool,
+}
+#[cfg(feature = "alloc")]
+impl QueryBuilder {
+    #[doc = "Creates an empty [`QueryBuilder`] without allocating."]
+    #[inline]
+    pub const fn new() -> Self {
+        Self { buf: String::new(), has_pair: false }
+    }
+    #[doc = "Creates an empty [`QueryBuilder`] pre-allocated for at least `capacity` bytes."]
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self { buf: String::with_capacity(capacity), has_pair: false }
+    }
+    #[doc = "Transactionally appends a percent-encoded `key=value` parameter."]
+    #[inline]
+    pub fn pair(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> {
+        let need_amp = self.has_pair;
+        let (k, v) = (key.as_ref(), value.as_ref());
+        let mut sink = AsciiStringSink(&mut self.buf);
+        let mut dyn_sink = crate::sink::DynSinkRef(&mut sink);
+        write_atomic(&mut dyn_sink, |o| {
+            if need_amp {
+                o.try_push(b'&')?;
+            }
+            write_query_component_inner(k, o)?;
+            o.try_push(b'=')?;
+            write_query_component_inner(v, o)
+        })?;
+        self.has_pair = true;
+        Ok(self)
+    }
+    #[doc = "Fluent builder variant of [`Self::pair`]."]
+    #[inline]
+    pub fn append_pair(mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<Self, UriBuildError> {
+        self.pair(key, value)?;
+        Ok(self)
+    }
+    #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key`."]
+    #[inline]
+    pub fn flag(&mut self, key: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> {
+        let need_amp = self.has_pair;
+        let k = key.as_ref();
+        let mut sink = AsciiStringSink(&mut self.buf);
+        let mut dyn_sink = crate::sink::DynSinkRef(&mut sink);
+        write_atomic(&mut dyn_sink, |o| {
+            if need_amp {
+                o.try_push(b'&')?;
+            }
+            write_query_component_inner(k, o)
+        })?;
+        self.has_pair = true;
+        Ok(self)
+    }
+    #[doc = "Fluent builder variant of [`Self::flag`]."]
+    #[inline]
+    pub fn append_flag(mut self, key: impl AsRef<[u8]>) -> Result<Self, UriBuildError> {
+        self.flag(key)?;
+        Ok(self)
+    }
+    #[doc = "Returns the encoded query bytes (without leading `?`)."]
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.buf.as_bytes()
+    }
+    #[doc = "Returns the encoded query string (without leading `?`)."]
+    #[inline(always)]
+    pub fn as_str(&self) -> &str {
+        self.buf.as_str()
+    }
+    #[doc = "Returns the encoded byte length."]
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+    #[doc = "Returns `true` if no parameters have been appended."]
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+    #[doc = "Clears all appended parameters while retaining allocated capacity."]
+    #[inline]
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.has_pair = false;
+    }
+    #[doc = "Writes the encoded query bytes into `out`."]
+    #[inline]
+    pub fn write_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, UriBuildError> {
+        out.try_extend_from_slice(self.buf.as_bytes())?;
+        Ok(self.buf.len())
+    }
+    #[doc = "Consumes this builder and returns the encoded `String` (without leading `?`)."]
+    #[inline(always)]
+    pub fn into_string(self) -> String {
+        self.buf
+    }
+    #[doc = "Consumes this builder and returns the encoded `Vec<u8>` (without leading `?`)."]
+    #[inline(always)]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf.into_bytes()
+    }
+}
+#[cfg(feature = "alloc")]
+impl core::fmt::Display for QueryBuilder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.buf)
+    }
 }

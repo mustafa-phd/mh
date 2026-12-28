@@ -22,8 +22,8 @@
 
 use crate::{
     canonical_reason, classify_known_header, encode_http1_request_head_map_version, encode_http1_response_head_map_version, ensure, eq_ascii_ci_fast, is_hop_by_hop_known,
-    known_header::is_protected_connection_target_known, trim_ows, uri::UriBuilder, validate::validate_method_slice, ByteSink, Extensions, Header, HeaderKey, HeaderMap, Http1EncodeError, KnownHeader, ParseError,
-    SecureConfig, SecureError, Span, TypedHeader, TypedInsertError,
+    known_header::is_protected_connection_target_known, trim_ows, uri::UriBuilder, validate::validate_method_slice, ByteSink, CombinableTypedHeader, Extensions, Header, HeaderKey, HeaderMap, HeaderMapValues,
+    Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError, Span, TypedHeader, TypedInsertError,
 };
 use alloc::vec::Vec;
 
@@ -64,6 +64,46 @@ macro_rules! impl_head_map_methods {
         pub fn append_typed_header<'a, H: TypedHeader<'a>>(mut self, value: &H) -> Result<Self, TypedInsertError<H::EncodeError>> {
             self.headers.typed_append(value)?;
             Ok(self)
+        }
+        #[doc = concat!("Returns the first raw value for `key` on this ", $kind, " head, if present.")]
+        #[inline]
+        pub fn get_header<K: HeaderKey>(&self, key: K) -> Option<&[u8]> {
+            self.headers.get(key)
+        }
+        #[doc = concat!("Returns the first UTF-8 value for `key` on this ", $kind, " head, or `None` if absent.")]
+        #[inline]
+        pub fn get_header_str<K: HeaderKey>(&self, key: K) -> Option<Result<&str, core::str::Utf8Error>> {
+            self.headers.get_str(key)
+        }
+        #[doc = concat!("Returns an iterator over all raw values for `key` on this ", $kind, " head in insertion order.")]
+        #[inline]
+        pub fn get_all_headers<K: HeaderKey>(&self, key: K) -> HeaderMapValues<'_> {
+            self.headers.get_all(key)
+        }
+        #[doc = concat!("Looks up and decodes the first [`TypedHeader`] value on this ", $kind, " head.")]
+        #[inline]
+        pub fn typed_get<'a, H: TypedHeader<'a>>(&'a self) -> Option<Result<H, H::DecodeError>> {
+            self.headers.typed_get()
+        }
+        #[doc = concat!("Looks up and decodes the first [`TypedHeader`] value on this ", $kind, " head, returning `Ok(None)` if absent.")]
+        #[inline]
+        pub fn typed_try_get<'a, H: TypedHeader<'a>>(&'a self) -> Result<Option<H>, H::DecodeError> {
+            self.headers.typed_try_get()
+        }
+        #[doc = concat!("Returns an iterator decoding all values for [`TypedHeader`] `H` on this ", $kind, " head in insertion order.")]
+        #[inline]
+        pub fn typed_get_all<'a, H: TypedHeader<'a> + 'a>(&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a {
+            self.headers.typed_get_all()
+        }
+        #[doc = concat!("Decodes and combines all values for [`CombinableTypedHeader`] `H` on this ", $kind, " head in insertion order.")]
+        #[inline]
+        pub fn typed_get_combined<'a, H: CombinableTypedHeader<'a>>(&'a self) -> Option<Result<H, H::DecodeError>> {
+            self.headers.typed_get_combined()
+        }
+        #[doc = concat!("Decodes and combines all values for [`CombinableTypedHeader`] `H` on this ", $kind, " head, returning `Ok(None)` if absent.")]
+        #[inline]
+        pub fn typed_try_get_combined<'a, H: CombinableTypedHeader<'a>>(&'a self) -> Result<Option<H>, H::DecodeError> {
+            self.headers.typed_try_get_combined()
         }
         #[doc = "Returns the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1)."]
         #[inline(always)]
@@ -282,6 +322,13 @@ impl<const N: usize> SmallBytes<N> {
         }
     }
 }
+impl<const N: usize> PartialEq for SmallBytes<N> {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl<const N: usize> Eq for SmallBytes<N> {}
 struct SmallBytesSink<const N: usize>(SmallBytes<N>);
 impl<const N: usize> SmallBytesSink<N> {
     #[inline(always)]
@@ -468,6 +515,13 @@ impl RequestHead {
         encode_http1_request_head_map_version(self.method.as_slice(), self.target.as_slice(), self.version, &self.headers, cfg, out)
     }
 }
+impl PartialEq for RequestHead {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version && self.method == other.method && self.target == other.target && self.headers == other.headers
+    }
+}
+impl Eq for RequestHead {}
 #[doc = "Owned HTTP/1.x response head builder backed by [`HeaderMap`] and lazily boxed [`Extensions`]."]
 #[derive(Clone, Debug)]
 pub struct ResponseHead {
@@ -513,3 +567,10 @@ impl ResponseHead {
         encode_http1_response_head_map_version(self.version, self.status, &self.headers, cfg, out)
     }
 }
+impl PartialEq for ResponseHead {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.status == other.status && self.version == other.version && self.headers == other.headers
+    }
+}
+impl Eq for ResponseHead {}

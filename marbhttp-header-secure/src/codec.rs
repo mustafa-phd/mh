@@ -6,6 +6,15 @@ use crate::{bail_if, doc_enum, huffman, impl_error_display, pub_consts, sink::wr
 use alloc::vec::Vec;
 
 /// Shared RFC 7541 §5.1 / RFC 9204 §4.1.1 variable-length prefixed integer codec.
+///
+/// ```
+/// use marbhttp_header_secure::{prefixed_int, SliceSink};
+/// let mut buf = [0u8; 8];
+/// let mut sink = SliceSink::new(&mut buf);
+/// prefixed_int::encode_into(1337, 5, 0x20, &mut sink).unwrap();
+/// let (val, used) = prefixed_int::decode(sink.as_slice(), 5).unwrap();
+/// assert_eq!((val, used), (1337, sink.as_slice().len()));
+/// ```
 pub mod prefixed_int {
     use crate::{doc_enum, impl_error_display, ByteSink, SinkOverflow};
     #[cfg(feature = "alloc")]
@@ -533,6 +542,13 @@ pub const fn unpack_prov16(prov: u64) -> crate::binary_http::ValidationProvenanc
 }
 
 /// Shared RFC 9000 §16 QUIC variable-length integer (`u64` up to `2^62 - 1`) codec.
+///
+/// ```
+/// use marbhttp_header_secure::varint::{decode_varint_minimal, encode_varint};
+/// let mut buf = [0u8; 8];
+/// let n = encode_varint(15_293, &mut buf).unwrap();
+/// assert_eq!(decode_varint_minimal(&buf[..n]).unwrap(), (15_293, n));
+/// ```
 pub mod varint {
     use crate::{bail_if, doc_err_enum, pub_consts, ByteSink, SinkOverflow};
 
@@ -608,6 +624,15 @@ pub mod varint {
 }
 
 /// Shared RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) framing helpers.
+///
+/// ```
+/// use marbhttp_header_secure::{capsule::{decode_raw_capsule, encode_raw_capsule_parts, CAPSULE_TYPE_DATAGRAM}, SliceSink};
+/// let mut buf = [0u8; 32];
+/// let mut sink = SliceSink::new(&mut buf);
+/// encode_raw_capsule_parts(CAPSULE_TYPE_DATAGRAM, b"", b"ping", &mut sink).unwrap();
+/// let (ty, payload, used) = decode_raw_capsule(sink.as_slice(), 64).unwrap();
+/// assert_eq!((ty, payload, used), (CAPSULE_TYPE_DATAGRAM, b"ping".as_slice(), sink.as_slice().len()));
+/// ```
 pub mod capsule {
     use super::varint::{decode_varint, encode_varint, VarIntError};
     use crate::{bail_if, doc_err_enum, pub_consts, sink::write_atomic, ByteSink, SinkOverflow};

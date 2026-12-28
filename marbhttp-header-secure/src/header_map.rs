@@ -122,6 +122,14 @@ impl Slot {
         self.next_same = (self.next_same & !SLOT_NONE) | next;
     }
     #[inline(always)]
+    fn set_head(&mut self, is_head: bool) {
+        if is_head {
+            self.next_same |= HEAD_BIT;
+        } else {
+            self.next_same &= !HEAD_BIT;
+        }
+    }
+    #[inline(always)]
     fn set_sensitive(&mut self, sensitive: bool) {
         if sensitive {
             self.next_same |= SENSITIVE_BIT;
@@ -304,6 +312,13 @@ pub struct HeaderMapOutboundIter<'a> {
 #[derive(Debug)]
 pub struct HeaderMapDrain<'a> {
     map: &'a mut HeaderMap,
+    cur: u32,
+    rem: usize,
+}
+#[doc = "Owning insertion-order iterator yielding `(name, value)` byte vectors from a consumed [`HeaderMap`]."]
+#[derive(Debug)]
+pub struct HeaderMapIntoIter {
+    map: HeaderMap,
     cur: u32,
     rem: usize,
 }
@@ -618,6 +633,53 @@ impl HeaderMap {
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+    #[doc = "Returns the number of header entries this map can hold without reallocating its slot table."]
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+    #[doc = "Reserves capacity for at least `additional` more header entries."]
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        let free = self.entries.len().saturating_sub(self.len);
+        let needed = additional.saturating_sub(free);
+        if needed > 0 {
+            self.entries.reserve(needed);
+        }
+        self.buf.reserve(additional.saturating_mul(32));
+    }
+    #[doc = "Compacts dead slots/bytes if any and shrinks internal buffers as much as possible."]
+    pub fn shrink_to_fit(&mut self) {
+        if self.len == 0 {
+            self.reset_empty(true);
+            self.buf.shrink_to_fit();
+            self.entries.shrink_to_fit();
+            self.known = None;
+            self.custom_table.keys.clear();
+            self.custom_table.keys.shrink_to_fit();
+            self.custom_chains.clear();
+            self.custom_chains.shrink_to_fit();
+            return;
+        }
+        let live = self.wire_bytes.saturating_sub(self.len * 4);
+        if !self.contiguous || self.entries.len() > self.len || self.buf.len() > live {
+            self.compact();
+        }
+        self.buf.shrink_to_fit();
+        self.entries.shrink_to_fit();
+        if self.known_mask == [0, 0] {
+            self.known = None;
+        }
+        if self.custom_table.len == 0 {
+            self.custom_table.keys.clear();
+            self.custom_table.keys.shrink_to_fit();
+            self.custom_chains.clear();
+            self.custom_chains.shrink_to_fit();
+        } else {
+            self.custom_table.keys.shrink_to_fit();
+            self.custom_chains.shrink_to_fit();
+        }
     }
     #[inline(always)]
     pub(crate) const fn may_have_underscore(&self) -> bool {
@@ -1251,6 +1313,123 @@ impl HeaderMap {
         };
         self.remove_loc(loc)
     }
+    #[inline]
+    fn find_loc<K: HeaderKey>(&self, key: K) -> Option<EntryLoc> {
+        if let Some(kh) = key.known() {
+            self.known_has(kh.index()).then_some(EntryLoc::Known(kh))
+        } else {
+            self.find_custom_slot(key.as_bytes()).map(EntryLoc::Custom)
+        }
+    }
+    #[inline]
+    fn remove_value_loc(&mut self, loc: EntryLoc) -> Option<Vec<u8>> {
+        let head = match loc {
+            EntryLoc::Known(kh) => self.known_head(kh.index()),
+            EntryLoc::Custom(s) => self.custom_chains[s].0,
+        };
+        if head == SLOT_NONE {
+            return None;
+        }
+        let val = self.entries[head as usize].value.as_slice(&self.buf).to_vec();
+        self.remove_loc(loc);
+        Some(val)
+    }
+    #[inline]
+    fn remove_all_loc(&mut self, loc: EntryLoc) -> Vec<Vec<u8>> {
+        let mut cur = match loc {
+            EntryLoc::Known(kh) => self.known_head(kh.index()),
+            EntryLoc::Custom(s) => self.custom_chains[s].0,
+        };
+        if cur == SLOT_NONE {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        while cur != SLOT_NONE {
+            let e = self.entries[cur as usize];
+            out.push(e.value.as_slice(&self.buf).to_vec());
+            cur = e.next_same();
+        }
+        self.remove_loc(loc);
+        out
+    }
+    #[doc = "Removes all entries matching `key` (ASCII case-insensitive), returning the first removed value if present."]
+    #[inline]
+    pub fn remove_value<K: HeaderKey>(&mut self, key: K) -> Option<Vec<u8>> {
+        let loc = self.find_loc(key)?;
+        self.remove_value_loc(loc)
+    }
+    #[doc = "Removes all entries matching `key` (ASCII case-insensitive), returning all removed values in insertion order."]
+    #[inline]
+    pub fn remove_all<K: HeaderKey>(&mut self, key: K) -> Vec<Vec<u8>> {
+        match self.find_loc(key) {
+            Some(loc) => self.remove_all_loc(loc),
+            None => Vec::new(),
+        }
+    }
+    #[doc = "Removes only the first entry matching `key` (ASCII case-insensitive) in insertion order and returns its value, leaving any subsequent values for `key` intact."]
+    pub fn take_first<K: HeaderKey>(&mut self, key: K) -> Option<Vec<u8>> {
+        let loc = self.find_loc(key)?;
+        let head = match loc {
+            EntryLoc::Known(kh) => self.known_head(kh.index()),
+            EntryLoc::Custom(s) => self.custom_chains[s].0,
+        };
+        if head == SLOT_NONE {
+            return None;
+        }
+        let e = self.entries[head as usize];
+        let next = e.next_same();
+        let val = e.value.as_slice(&self.buf).to_vec();
+        if next == SLOT_NONE {
+            self.remove_loc(loc);
+            return Some(val);
+        }
+        self.order.unlink_links(e.order, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order));
+        (self.entries[head as usize].order, self.entries[head as usize].next_same) = (IntrusiveLink::EMPTY, self.free_head);
+        self.wire_bytes -= e.name.len as usize + e.value.len as usize + 4;
+        self.free_head = head;
+        self.len -= 1;
+        self.contiguous = false;
+        self.entries[next as usize].set_head(true);
+        self.chain_mut(loc).0 = next;
+        self.maybe_compact();
+        Some(val)
+    }
+    #[doc = "Validates and appends all `(name, value)` pairs from `iter` atomically (no mutation on error)."]
+    pub fn try_extend<K: HeaderKey, V: AsRef<[u8]>>(&mut self, iter: impl IntoIterator<Item = (K, V)>) -> Result<(), SecureError> {
+        let snap = ExtendSnap {
+            buf_len: self.buf.len(),
+            entries_len: self.entries.len(),
+            order: self.order,
+            free_head: self.free_head,
+            len: self.len,
+            wire_bytes: self.wire_bytes,
+            may_have_underscore: self.may_have_underscore,
+            may_have_custom_uppercase: self.may_have_custom_uppercase,
+            contiguous: self.contiguous,
+            sec_mask: self.sec_mask,
+            max_name_len: self.max_name_len,
+            max_val_len: self.max_val_len,
+        };
+        let it = iter.into_iter();
+        let (lower, _) = it.size_hint();
+        if lower > 0 {
+            self.reserve(lower);
+        }
+        for (k, v) in it {
+            if let Err(e) = self.append(k, v) {
+                self.rollback_extend(snap);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+    #[doc = "Constructs a [`HeaderMap`] from an iterator of `(name, value)` pairs, validating every entry."]
+    #[inline]
+    pub fn try_from_iter<K: HeaderKey, V: AsRef<[u8]>>(iter: impl IntoIterator<Item = (K, V)>) -> Result<Self, SecureError> {
+        let mut map = Self::new();
+        map.try_extend(iter)?;
+        Ok(map)
+    }
     #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from this map in place."]
     #[inline]
     pub fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) {
@@ -1270,6 +1449,14 @@ impl<'a, K: HeaderKey> Entry<'a, K> {
             Self::Occupied(e) => Ok(e.into_value()),
             Self::Vacant(v) => v.insert_and_get(f().as_ref()),
         }
+    }
+    #[doc = "Provides in-place mutable access to an occupied entry before any potential inserts into the map."]
+    #[inline]
+    pub fn and_modify(mut self, f: impl FnOnce(&mut OccupiedEntry<'a>)) -> Self {
+        if let Self::Occupied(ref mut e) = self {
+            f(e);
+        }
+        self
     }
 }
 impl<'a> OccupiedEntry<'a> {
@@ -1362,6 +1549,16 @@ impl<'a> OccupiedEntry<'a> {
     pub fn remove(self) -> bool {
         self.map.remove_loc(self.loc)
     }
+    #[doc = "Removes all values associated with this entry from the map, returning the first value."]
+    #[inline]
+    pub fn remove_value(self) -> Vec<u8> {
+        self.map.remove_value_loc(self.loc).unwrap_or_default()
+    }
+    #[doc = "Removes all values associated with this entry from the map, returning all of them in insertion order."]
+    #[inline]
+    pub fn remove_all(self) -> Vec<Vec<u8>> {
+        self.map.remove_all_loc(self.loc)
+    }
 }
 impl<'a, K: HeaderKey> VacantEntry<'a, K> {
     #[doc = "Returns a reference to the key that would be inserted."]
@@ -1443,6 +1640,59 @@ impl<'a> IntoIterator for &'a HeaderMap {
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+impl IntoIterator for HeaderMap {
+    type Item = (Vec<u8>, Vec<u8>);
+    type IntoIter = HeaderMapIntoIter;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        let (cur, rem) = (self.order.head().unwrap_or(ORDER_NONE), self.len);
+        HeaderMapIntoIter { map: self, cur, rem }
+    }
+}
+impl Iterator for HeaderMapIntoIter {
+    type Item = (Vec<u8>, Vec<u8>);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur == ORDER_NONE {
+            return None;
+        }
+        let e = self.map.entries[self.cur as usize];
+        (self.cur, self.rem) = (e.order.next, self.rem - 1);
+        Some((e.name.as_slice(&self.map.buf).to_vec(), e.value.as_slice(&self.map.buf).to_vec()))
+    }
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.rem, Some(self.rem))
+    }
+}
+impl ExactSizeIterator for HeaderMapIntoIter {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.rem
+    }
+}
+impl core::iter::FusedIterator for HeaderMapIntoIter {}
+impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::Extend<(K, V)> for HeaderMap {
+    #[doc = "Appends all valid `(name, value)` pairs from `iter` in order, skipping any entry that fails header validation.\n\nUse [`HeaderMap::try_extend`] when you need fallible, atomic error reporting on invalid entries."]
+    fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
+        let it = iter.into_iter();
+        let (lower, _) = it.size_hint();
+        if lower > 0 {
+            self.reserve(lower);
+        }
+        for (k, v) in it {
+            let _ = self.append(k, v);
+        }
+    }
+}
+impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::FromIterator<(K, V)> for HeaderMap {
+    #[doc = "Collects all valid `(name, value)` pairs from `iter` into a [`HeaderMap`], skipping any entry that fails header validation.\n\nUse [`HeaderMap::try_from_iter`] when you need fallible error reporting on invalid entries."]
+    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
+        let mut map = Self::new();
+        map.extend(iter);
+        map
     }
 }
 impl_order_iter!(HeaderMapIter, (&'a [u8], &'a [u8]), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf)));
