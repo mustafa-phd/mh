@@ -17,8 +17,6 @@ pub mod media;
 mod simd;
 pub mod span;
 use marbhttp_header_secure::_swar::{eq_ascii_4, eq_ascii_8};
-use marbhttp_header_secure::HEX_LUT;
-pub(crate) use marbhttp_header_secure::TOKEN_MAP;
 pub use marbhttp_header_secure::{
     auth, browser_sec, canonical_reason, classify_known_header, content_disposition, cookie, cors, decode_combined, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head,
     encode_http1_response_head_version, forwarded, host_valid, is_forbidden_trailer_name, link, parse_content_length, parse_hsts, sfv, te_chunked, value_control_free, websocket, ByteSink, CombinableTypedHeader,
@@ -30,6 +28,7 @@ pub use marbhttp_header_secure::{
     encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version, sanitize_hop_by_hop, BoundedVecSink, Entry, Extensions, HeaderKey,
     HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapStrValues, HeaderMapValues, OccupiedEntry, RequestHead, ResponseHead, VacantEntry,
 };
+pub(crate) use marbhttp_header_secure::{hex_nibble, is_tchar_byte};
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwarding_header};
 
@@ -600,7 +599,7 @@ fn validate_chunk_ext(s: &[u8], mut i: usize, max_ext: Option<usize>) -> result:
     };
     let bws = |p: &mut usize| scan(p, |c| matches!(c, b' ' | b'\t'));
     let tok = |p: &mut usize| -> result::Result<Option<()>, InvalidChunkSize> {
-        if scan(p, |c| TOKEN_MAP[c as usize])? {
+        if scan(p, is_tchar_byte)? {
             Ok(Some(()))
         } else if nb(*p)?.is_none() {
             Ok(None)
@@ -668,7 +667,7 @@ fn validate_chunk_ext(s: &[u8], mut i: usize, max_ext: Option<usize>) -> result:
 fn parse_chunk_size_inner(buf: &[u8], max_ext: Option<usize>) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
     let (len, mut pos, mut size) = (buf.len(), 0usize, 0u64);
     while pos < len.min(16) {
-        let d = HEX_LUT[buf[pos] as usize];
+        let d = hex_nibble(buf[pos]);
         if d == 0xFF {
             break;
         }
@@ -678,7 +677,7 @@ fn parse_chunk_size_inner(buf: &[u8], max_ext: Option<usize>) -> result::Result<
     if pos >= len {
         return Ok(Status::Partial);
     }
-    ensure!(pos != 0 && !(pos == 16 && HEX_LUT[buf[pos] as usize] != 0xFF), InvalidChunkSize);
+    ensure!(pos != 0 && !(pos == 16 && hex_nibble(buf[pos]) != 0xFF), InvalidChunkSize);
     if pos + 1 < len && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
         return Ok(Status::Complete((pos + 2, size)));
     }
