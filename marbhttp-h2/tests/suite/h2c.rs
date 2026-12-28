@@ -482,3 +482,34 @@ fn h2c_client_upgrade_errors_and_transactional_sink_rollback() {
     assert!(n > CLIENT_PREFACE.len() && seeded.stream_state(1) == StreamState::HalfClosedLocal);
     assert_eq!(seeded.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"seed.example"), (b":path", b"/")], true, &mut Vec::new()).unwrap(), 3);
 }
+
+#[test]
+fn h2c_client_upgrade_with_method_supports_head_and_rejects_connect() {
+    let mut out = Vec::new();
+    assert_eq!(H2Connection::from_client_h2c_upgrade_with_method(H2Config::new(), RequestMethod::Connect, &mut out).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    assert!(out.is_empty());
+    assert_eq!(H2Connection::from_client_h2c_upgrade_with_method_and_seed(H2Config::new(), RequestMethod::Connect, 0xCAFE_BABE, &mut out).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    assert!(out.is_empty());
+
+    let head_upg = upg_req("HEAD", "/meta", "head.example", "AAMAAABk", "");
+    for seeded in [false, true] {
+        let mut cli_out = Vec::new();
+        let (mut cli, _) = if seeded {
+            H2Connection::from_client_h2c_upgrade_with_method_and_seed(H2Config::new(), RequestMethod::Head, 0x1234_5678_9ABC_DEF0, &mut cli_out).unwrap()
+        } else {
+            H2Connection::from_client_h2c_upgrade_with_method(H2Config::new(), RequestMethod::Head, &mut cli_out).unwrap()
+        };
+        let (mut srv, _, _) = upg_ok(H2Config::new(), &head_upg);
+        let mut s2c = Vec::new();
+        srv.send_local_settings(&mut s2c).unwrap();
+        let pos = srv.feed_preface(&cli_out).unwrap();
+        srv.feed_frame(&cli_out[pos..]).unwrap();
+        cli.feed_frame(&s2c).unwrap();
+
+        s2c.clear();
+        srv.send_response(1, &[(b":status", b"200"), (b"content-length", b"100")], true, &mut s2c).unwrap();
+        let (ev, consumed) = cli.feed_frame(&s2c).unwrap();
+        assert!(matches!(ev, H2Event::Response { stream_id: 1, head, end_stream: true } if head.status == 200 && head.content_length == Some(100)));
+        assert_eq!((consumed, cli.stream_state(1)), (s2c.len(), StreamState::Closed));
+    }
+}

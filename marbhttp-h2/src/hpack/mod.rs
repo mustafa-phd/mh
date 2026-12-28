@@ -343,7 +343,16 @@ impl<T: CacheSlot> SlotCache<T> {
     #[inline(always)]
     pub(super) fn has_other_tag(&self, want: u16) -> bool {
         let used = self.used as usize;
-        used > 1 && self.tags[1..used].contains(&want)
+        if used <= 1 {
+            return false;
+        }
+        let mut hit = false;
+        let mut i = 1usize;
+        while i < CACHE_SLOTS {
+            hit |= (i < used) & (self.tags[i] == want);
+            i += 1;
+        }
+        hit
     }
 
     #[inline]
