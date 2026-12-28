@@ -26,7 +26,7 @@ use crate::{
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
     _swar,
-    binary_http::{as_dyn_sink, copy_short_inline, http1_target_to_path, is_valid_strict_pchar, next_intmap_seed, path_valid, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS},
+    binary_http::{as_dyn_sink, copy_short_inline, http1_target_to_path, is_valid_strict_pchar, next_intmap_seed, path_valid},
     host_valid, matches_obfuscated_header, trim_ows, validate_method, ByteSink, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS_STATIC,
 };
 
@@ -659,19 +659,6 @@ pub(crate) struct H2cParsedMeta<'a> {
     pub(crate) is_head: bool,
     pub(crate) consumed: usize,
 }
-struct H2cHeapCtx<'a> {
-    method: &'a [u8],
-    host: &'a [u8],
-    path_pre: &'a [u8],
-    path_tail: &'a [u8],
-    content_length: Option<u64>,
-    extra_hops: Option<&'a CaseInsensitiveNameSet<'a>>,
-    prio: Option<StreamPriority>,
-    kept_bytes: usize,
-    pseudo_bytes: usize,
-    max_headers: usize,
-    max_header_list_size: usize,
-}
 
 #[inline(never)]
 pub(crate) fn precheck_h2c_upgrade<'a>(config: &H2Config, raw: &'a [u8]) -> Result<H2cPreLine<'a>, H2Error> {
@@ -716,22 +703,6 @@ pub(crate) fn precheck_h2c_upgrade<'a>(config: &H2Config, raw: &'a [u8]) -> Resu
     Ok(H2cPreLine { buf, truncated, line_end, method_sp, path_sp, method, raw_target, version, fast_origin_target })
 }
 
-#[inline]
-fn push_h2c_heap_pair(buf: &mut Vec<u8>, headers: &mut Vec<SpanHeader>, name: &[u8], value: &[u8], lower_name: bool) -> Result<(), H2Error> {
-    let (nl, vl) = (name.len(), value.len());
-    let total = nl.checked_add(vl).ok_or(H2Error::HeaderListTooLarge)?;
-    let no = buf.len();
-    ensure!(no.checked_add(total).is_some_and(|e| e <= u32::MAX as usize), H2Error::HeaderListTooLarge);
-    buf.reserve(total);
-    buf.extend_from_slice(name);
-    if lower_name {
-        buf[no..no + nl].make_ascii_lowercase();
-    }
-    buf.extend_from_slice(value);
-    headers.push(SpanHeader { name: Span { off: no as u32, len: nl as u32 }, value: Span { off: (no + nl) as u32, len: vl as u32 } });
-    Ok(())
-}
-
 #[inline(always)]
 fn check_h2c_header_limits(hi: usize, pseudo_bytes: usize, kept_bytes: usize, max_headers: usize, max_header_list_size: usize) -> Result<(), H2Error> {
     ensure!(hi <= max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
@@ -766,22 +737,6 @@ fn write_h2c_pseudos_into_slice(buf: &mut [u8], bp: &mut usize, headers: &mut [S
     let a_sp = write_h2c_pseudo(buf, bp, &mut headers[2], b":authority", b"", host);
     let p_sp = write_h2c_pseudo(buf, bp, &mut headers[3], b":path", path_pre, path_tail);
     H2RequestHead { method: m_sp, scheme: Some(s_sp), authority: Some(a_sp), path: Some(p_sp), protocol: None, host: None, content_length, regular_start: 4, header_count: hi }
-}
-
-#[inline]
-fn finalize_h2c_heap(scratch: &mut HeaderBlockScratch, ctx: H2cHeapCtx<'_>) -> Result<(H2RequestHead, StreamPriority), H2Error> {
-    let (buf, headers) = scratch.h2c_heap_parts_mut();
-    let (mut prio, mut kept_bytes, mut hi) = (ctx.prio, ctx.kept_bytes, headers.len());
-    if let Some(eh) = ctx.extra_hops {
-        (hi, kept_bytes) = compact_extra_hops(buf, headers, hi, eh, &mut prio);
-        headers.truncate(hi);
-    }
-    check_h2c_header_limits(hi, ctx.pseudo_bytes, kept_bytes, ctx.max_headers, ctx.max_header_list_size)?;
-    let mut bp = buf.len();
-    let end = bp.checked_add(ctx.pseudo_bytes).filter(|&e| e <= u32::MAX as usize).ok_or(H2Error::HeaderListTooLarge)?;
-    buf.resize(end, 0);
-    let head = write_h2c_pseudos_into_slice(buf, &mut bp, headers, (ctx.method, ctx.host, ctx.path_pre, ctx.path_tail), ctx.content_length, hi);
-    Ok((head, prio.unwrap_or(StreamPriority::DEFAULT)))
 }
 
 #[cold]
@@ -821,7 +776,8 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
     let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings, mut priority_val, mut extra_hops) =
         (false, false, false, None::<&'a [u8]>, None::<&'a [u8]>, None::<CaseInsensitiveNameSet<'a>>);
     let est_buf = (pre.buf.len() - headers_start).min(512);
-    let (mut bp, mut hi, mut use_inline) = (0usize, 4usize, scratch.begin_h2c_write(est_buf, 12));
+    scratch.begin_h2c_write(est_buf, 12);
+    let (hbuf, hhdrs) = scratch.h2c_heap_parts_mut();
     loop {
         if pos >= pre.buf.len() {
             return Err(eof_err(pre.truncated));
@@ -911,35 +867,17 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
         if keep {
             let (nl, vl) = if is_te_trailers { (2, 8) } else { (name.len(), value.len()) };
             kept_bytes = kept_bytes.saturating_add(nl + vl);
-            if use_inline
-                && hi < FIELD_BLOCK_INLINE_HDRS
-                && bp + nl + vl <= FIELD_BLOCK_INLINE_BUF
-                && let Some(parts) = scratch.try_inline_parts_mut()
-            {
-                let no = bp;
-                if is_te_trailers {
-                    parts.buf[bp..bp + 10].copy_from_slice(b"tetrailers");
-                    bp += 10;
-                } else {
-                    copy_lower_ascii(&mut parts.buf[bp..bp + nl], name);
-                    bp += nl;
-                    copy_short_inline(&mut parts.buf[bp..bp + vl], value);
-                    bp += vl;
-                }
-                parts.headers[hi] = SpanHeader { name: Span { off: no as u32, len: nl as u32 }, value: Span { off: (no + nl) as u32, len: vl as u32 } };
-                hi += 1;
+            let no = hbuf.len();
+            let total = nl.checked_add(vl).ok_or(H2Error::HeaderListTooLarge)?;
+            let end = no.checked_add(total).filter(|&e| e <= u32::MAX as usize).ok_or(H2Error::HeaderListTooLarge)?;
+            hbuf.resize(end, 0);
+            if is_te_trailers {
+                hbuf[no..end].copy_from_slice(b"tetrailers");
             } else {
-                if use_inline {
-                    use_inline = false;
-                    scratch.promote_inline_to_heap(bp, hi, nl + vl, 16);
-                }
-                let (hbuf, hhdrs) = scratch.h2c_heap_parts_mut();
-                if is_te_trailers {
-                    push_h2c_heap_pair(hbuf, hhdrs, b"te", b"trailers", false)?;
-                } else {
-                    push_h2c_heap_pair(hbuf, hhdrs, name, value, true)?;
-                }
+                copy_lower_ascii(&mut hbuf[no..no + nl], name);
+                copy_short_inline(&mut hbuf[no + nl..end], value);
             }
+            hhdrs.push(SpanHeader { name: Span { off: no as u32, len: nl as u32 }, value: Span { off: (no + nl) as u32, len: vl as u32 } });
         }
         pos = eol + 2;
     }
@@ -959,35 +897,15 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
     let (path_pre, path_tail) = if fast_origin { (b"".as_slice(), pre.raw_target) } else { resolve_slow_path(pre.raw_target, pre.method, cfg)? };
     let pseudo_bytes = pre.method.len() + 4 + host.len() + path_pre.len() + path_tail.len() + 29;
     let mut prio = if extra_hops.is_none() { priority_val.map(StreamPriority::parse_or_default) } else { None };
-    if use_inline {
-        if bp + pseudo_bytes <= FIELD_BLOCK_INLINE_BUF
-            && let Some(parts) = scratch.try_inline_parts_mut()
-        {
-            if let Some(eh) = extra_hops.as_ref() {
-                (hi, kept_bytes) = compact_extra_hops(parts.buf, parts.headers, hi, eh, &mut prio);
-            }
-            check_h2c_header_limits(hi, pseudo_bytes, kept_bytes, cfg.max_headers, config.max_header_list_size)?;
-            let head = write_h2c_pseudos_into_slice(parts.buf, &mut bp, parts.headers, (pre.method, host, path_pre, path_tail), content_length, hi);
-            (*parts.buf_len, *parts.hdr_len) = (bp, hi);
-            return Ok(H2cParsedMeta { head, priority: prio.unwrap_or(StreamPriority::DEFAULT), settings_raw, is_head: pre.method == b"HEAD", consumed: pos });
-        }
-        scratch.promote_inline_to_heap(bp, hi, pseudo_bytes, 0);
+    let mut hi = hhdrs.len();
+    if let Some(eh) = extra_hops.as_ref() {
+        (hi, kept_bytes) = compact_extra_hops(hbuf, hhdrs, hi, eh, &mut prio);
+        hhdrs.truncate(hi);
     }
-    let (head, priority) = finalize_h2c_heap(
-        scratch,
-        H2cHeapCtx {
-            method: pre.method,
-            host,
-            path_pre,
-            path_tail,
-            content_length,
-            extra_hops: extra_hops.as_ref(),
-            prio,
-            kept_bytes,
-            pseudo_bytes,
-            max_headers: cfg.max_headers,
-            max_header_list_size: config.max_header_list_size,
-        },
-    )?;
-    Ok(H2cParsedMeta { head, priority, settings_raw, is_head: pre.method == b"HEAD", consumed: pos })
+    check_h2c_header_limits(hi, pseudo_bytes, kept_bytes, cfg.max_headers, config.max_header_list_size)?;
+    let mut bp = hbuf.len();
+    let end = bp.checked_add(pseudo_bytes).filter(|&e| e <= u32::MAX as usize).ok_or(H2Error::HeaderListTooLarge)?;
+    hbuf.resize(end, 0);
+    let head = write_h2c_pseudos_into_slice(hbuf, &mut bp, hhdrs, (pre.method, host, path_pre, path_tail), content_length, hi);
+    Ok(H2cParsedMeta { head, priority: prio.unwrap_or(StreamPriority::DEFAULT), settings_raw, is_head: pre.method == b"HEAD", consumed: pos })
 }

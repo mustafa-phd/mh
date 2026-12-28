@@ -669,7 +669,7 @@ impl StreamTable {
             && ov.free_head == SLOT_NONE
             && ov.entries.len() < ov.entries.capacity()
             && ov.active_links.is_empty()
-            && ((ov.dir.is_empty() && ov.sorted && sid > ov.last_sid) || (!ov.dir.is_empty() && ((self.count as usize) + 1) < ov.dir.len()))
+            && ((ov.dir.is_empty() && ov.sorted && ov.entries.last().is_none_or(|e| sid > e.sid)) || (!ov.dir.is_empty() && ((self.count as usize) + 1) < ov.dir.len()))
         {
             let slot = (INLINE_SLOTS + ov.entries.len()) as u32;
             ov.entries.push(entry);

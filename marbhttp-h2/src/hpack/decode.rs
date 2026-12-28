@@ -169,17 +169,17 @@ struct BlockSlot {
     list_size: u32,
     wire_len: u16,
     ins_mask: u16,
-    wire_inline: [u8; WIRE_INLINE_MAX],
     tail_vpos: u16,
     tail_vstart: u16,
     dec_len: u16,
+    hdr_len: u8,
+    flags: u8,
     wire_off: u16,
     max_name_len: u16,
     never_indexed_mask: u32,
-    hdr_len: u8,
-    flags: u8,
-    rk_packed: u64,
+    wire_inline: [u8; WIRE_INLINE_MAX],
     prov: u64,
+    rk_packed: u64,
     priority_val: Span,
     fast_req: FastReqCache,
     buf: Vec<u8>,
@@ -918,6 +918,20 @@ impl HpackDecoder {
     }
 
     #[inline(always)]
+    fn eq_wire_prefix(wire_inline: &[u8; WIRE_INLINE_MAX], block: &[u8], tv: usize) -> bool {
+        if (8..=16).contains(&tv) {
+            let (mut a0, mut b0, mut a1, mut b1) = ([0u8; 8], [0u8; 8], [0u8; 8], [0u8; 8]);
+            a0.copy_from_slice(&wire_inline[..8]);
+            b0.copy_from_slice(&block[..8]);
+            a1.copy_from_slice(&wire_inline[tv - 8..tv]);
+            b1.copy_from_slice(&block[tv - 8..tv]);
+            ((u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1))) == 0
+        } else {
+            eq_bytes_swar(&wire_inline[..tv], &block[..tv])
+        }
+    }
+
+    #[inline(always)]
     fn decode_loop(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
         let len = block.len();
         if let Some(cache) = self.cache.as_deref() {
@@ -935,7 +949,7 @@ impl HpackDecoder {
                         return Ok(());
                     }
                     let tv = slot.tail_vpos as usize;
-                    if tv > 0 && len > tv && tv <= WIRE_INLINE_MAX && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && eq_bytes_swar(&slot.wire_inline[..tv], &block[..tv]) {
+                    if tv > 0 && len > tv && tv <= WIRE_INLINE_MAX && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && Self::eq_wire_prefix(&slot.wire_inline, block, tv) {
                         match Self::try_decode_tail_fast(slot, block, tv, max_list, scratch) {
                             Ok(true) => return Ok(()),
                             Ok(false) => {}
@@ -1045,7 +1059,7 @@ impl HpackDecoder {
                 scratch.clear();
             }
             if let Some(parts) = scratch.block.inline_parts_mut() {
-                let (ibuf, ihdrs, mut reads_dyn, mut ins_mask, mut ni_mask, mut prio_val) = (parts.buf, parts.headers, false, 0u16, 0u32, SPAN_NONE);
+                let (ibuf, ihdrs, mut reads_dyn, mut ins_mask, mut ni_mask, mut prio_val) = (parts.buf, parts.headers, false, 0u32, 0u32, SPAN_NONE);
                 let (mut hdr_wire_off, mut hdr_name_wlen, mut hdr_meta, mut prev_pos) = ([0u16; 16], [0u16; 16], [0u8; 16], 0usize);
                 let Self { dynamic, cache, dyn_priority_count, dyn_gen, last_dec_sig, hash_seed, .. } = self;
                 let res: Result<(), H2Error> = (|| {
@@ -1119,9 +1133,7 @@ impl HpackDecoder {
                         bpos += total;
                         pos = next_pos;
                         if mode == 2 {
-                            if hpos < 16 {
-                                ins_mask |= 1u16 << hpos;
-                            }
+                            ins_mask |= 1u32 << hpos;
                             Self::insert_dyn_packed_tracked(dynamic, dyn_priority_count, &ibuf[name_off..bpos], nlen, meta);
                             *dyn_gen = dyn_gen.wrapping_add(1);
                         }
@@ -1143,12 +1155,13 @@ impl HpackDecoder {
                         if Self::try_admit_cache(cache, hash_seed, last_dec_sig, *dyn_gen, reads_dyn, sig_slice, ssig_fn) {
                             let freq = compute_fast_req(&ihdrs[..hpos], &ibuf[..bpos], fm.prov, fm.rk_packed, fm.hi_ok, fm.hi_cl);
                             (scratch.fast_req, scratch.fast_req_valid, scratch.lazy_flags) = (freq.unwrap_or(EMPTY_FAST_REQ), freq.is_some(), 0);
+                            debug_assert!(ins_mask <= u16::MAX as u32);
                             scratch.block_stamp = Self::cache_block_slot(
                                 cache,
                                 *hash_seed,
                                 (block, &ibuf[..bpos], &ihdrs[..hpos]),
                                 (*dyn_gen, fm.prov, fm.rk_packed, prio_val, scratch.fast_req),
-                                (reads_dyn, freq.is_some(), fm.max_nl, ni_mask, ins_mask),
+                                (reads_dyn, freq.is_some(), fm.max_nl, ni_mask, ins_mask as u16),
                                 (hpos <= 16).then_some((&hdr_wire_off, &hdr_name_wlen, &hdr_meta)),
                             );
                         }

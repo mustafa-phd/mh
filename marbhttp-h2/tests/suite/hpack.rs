@@ -1212,3 +1212,39 @@ fn hpack_outbound_send_head_preserves_custom_sensitive_across_cache_and_isolatio
         assert!(map.is_sensitive(b"x-api-secret") && map.is_sensitive(b"x-custom-token"));
     }
 }
+
+#[test]
+fn hpack_decode_cache_preserves_insertions_after_16_headers() {
+    fn build_late_insert_block(total_hdrs: usize, insert_idx: usize, val_len: usize) -> Vec<u8> {
+        let mut blk = Vec::new();
+        for i in 0..total_hdrs {
+            if i == insert_idx {
+                let name = b"x-late";
+                let val = vec![b'a'; val_len];
+                blk.push(0x40);
+                encode_int(name.len(), 7, 0x00, &mut blk);
+                blk.extend_from_slice(name);
+                encode_int(val.len(), 7, 0x00, &mut blk);
+                blk.extend_from_slice(&val);
+            } else {
+                blk.push(0x82); // :method: GET (static index 2, no dynamic insert)
+            }
+        }
+        blk
+    }
+
+    for (total_hdrs, insert_idx, val_len) in [(17, 16, 4), (24, 23, 4), (25, 16, 4), (25, 23, 4), (20, 16, 600)] {
+        let blk = build_late_insert_block(total_hdrs, insert_idx, val_len);
+        let (mut dec, mut sc) = (HpackDecoder::default(), HeaderBlockScratch::new());
+        for round in 1..=4 {
+            dec.decode_into(&blk, &mut sc, 65_536).unwrap();
+            assert_eq!(sc.len(), total_hdrs);
+            assert_eq!(dec.dynamic_table().len(), round, "failed for total={total_hdrs} insert_idx={insert_idx} val_len={val_len} round={round}");
+        }
+        // Index the 4th dynamic table entry (static 61 + 4 = 65 -> 0x80 | 65 = 0xC1)
+        let ref_blk = [0x80u8 | 65];
+        dec.decode_into(&ref_blk, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.len(), 1);
+        assert_eq!(sc.get(0).map(|(k, v)| (k, v.len())), Some((b"x-late".as_slice(), val_len)));
+    }
+}

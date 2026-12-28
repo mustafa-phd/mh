@@ -30,6 +30,9 @@ macro_rules! wire_enum {
             #[inline(always)] pub const fn $from(v: $repr) -> Self { match v { $($val => Self::$var,)* other => Self::Unknown(other) } }
             /// Returns the raw wire identifier.
             #[inline(always)] pub const fn $as(self) -> $repr {
+                if let Self::Unknown(v) = self {
+                    return v;
+                }
                 match self {
                     $(Self::$var => $val,)*
                     Self::Unknown(v) => v,

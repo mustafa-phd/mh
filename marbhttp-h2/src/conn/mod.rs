@@ -570,7 +570,7 @@ impl H2Connection {
         self.cold.as_deref().is_some_and(|c| c.continuation.is_some())
     }
     #[inline]
-    pub(crate) fn normalize_config(mut config: H2Config) -> (H2Config, usize, u16) {
+    pub(crate) fn normalize_config_in_place(config: &mut H2Config) -> (usize, u16) {
         (config.max_frame_size, config.initial_window_size, config.initial_connection_window_size, config.window_update_threshold, config.bdp_max_window_size, config.header_security.allow_extended_connect) = (
             config.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE),
             config.initial_window_size.min(MAX_WINDOW_SIZE),
@@ -583,20 +583,47 @@ impl H2Connection {
         let flags = (u16::from(!config.require_preface) * F_FAST_READY)
             | (u16::from(config.initial_connection_window_size == DEFAULT_INITIAL_WINDOW_SIZE) * F_CONN_WIN_ANNOUNCED)
             | (u16::from(config.role == H2Role::Server) * F_SERVER);
+        (enc_cap, flags)
+    }
+    #[inline]
+    pub(crate) fn normalize_config(mut config: H2Config) -> (H2Config, usize, u16) {
+        let (enc_cap, flags) = Self::normalize_config_in_place(&mut config);
         (config, enc_cap, flags)
     }
     #[inline(never)]
-    fn reset_for_upgrade(&mut self, config: H2Config) {
-        let mut fresh = Self::new(config);
-        self.hpack.reset_for_upgrade(fresh.config.header_table_size);
+    fn reset_for_upgrade(&mut self, config: &H2Config) {
+        self.config = *config;
+        let (enc_cap, flags) = Self::normalize_config_in_place(&mut self.config);
+        self.hpack.reset_for_upgrade(self.config.header_table_size);
         self.scratch.clear();
-        self.streams.reset_for_upgrade(fresh.config.max_concurrent_streams);
+        self.outbound = None;
+        self.streams.reset_for_upgrade(self.config.max_concurrent_streams);
         self.queues.reset();
-        core::mem::swap(&mut self.hpack, &mut fresh.hpack);
-        core::mem::swap(&mut self.scratch, &mut fresh.scratch);
-        core::mem::swap(&mut self.streams, &mut fresh.streams);
-        core::mem::swap(&mut self.queues, &mut fresh.queues);
-        *self = fresh;
+        self.cold = None;
+        self.last_remote_stream_id = 0;
+        self.last_local_stream_id = 0;
+        self.next_local_stream_id = if self.config.role == H2Role::Client { 1 } else { 2 };
+        self.local_open_streams = 0;
+        self.remote_open_streams = 0;
+        self.conn_recv_window = self.config.initial_connection_window_size as i32;
+        self.conn_send_window = DEFAULT_INITIAL_WINDOW_SIZE as i32;
+        self.last_data_flow_len = 0;
+        self.last_consumed_frame_len = 0;
+        self.remote_initial_window_size = DEFAULT_INITIAL_WINDOW_SIZE;
+        self.remote_max_frame_size = MIN_MAX_FRAME_SIZE;
+        self.remote_max_header_list_size = 0;
+        self.active_max_frame_size = self.config.max_frame_size;
+        self.active_max_concurrent_streams = self.config.max_concurrent_streams;
+        self.active_max_header_list_size = self.config.max_header_list_size;
+        self.active_initial_window_size = self.config.initial_window_size;
+        self.remote_header_table_size = DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32;
+        self.remote_max_concurrent_streams = 0;
+        self.local_goaway_last_stream_id = GOAWAY_NONE;
+        self.remote_goaway_last_stream_id = GOAWAY_NONE;
+        self.rst_stream_count = 0;
+        self.control_frame_streak = 0;
+        self.last_stream_error = None;
+        self.flags = flags;
     }
     /// Creates a new [`H2Connection`] using `config` (defaults to [`H2Role::Server`]).
     #[inline]
@@ -1119,16 +1146,16 @@ impl H2Connection {
         );
         Ok((parsed.head, parsed.consumed))
     }
-    /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes into an existing pooled [`H2Connection`], reusing its inline header scratch without heap allocation (RFC 7540 §3.2). On error, `self` is left cleanly reset.
+    /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes into an existing pooled [`H2Connection`], reusing its retained header scratch capacity without heap allocation (RFC 7540 §3.2). On error, `self` is left cleanly reset.
     pub fn from_h2c_upgrade_into(&mut self, config: H2Config, raw: &[u8]) -> Result<(H2RequestHead, usize), H2Error> {
         let pre = match precheck_h2c_upgrade(&config, raw) {
             Ok(p) => p,
             Err(e) => {
-                self.reset_for_upgrade(config);
+                self.reset_for_upgrade(&config);
                 return Err(e);
             }
         };
-        self.reset_for_upgrade(config);
+        self.reset_for_upgrade(&config);
         self.finish_h2c_upgrade_prechecked(raw, pre).inspect_err(|_| {
             self.scratch.clear();
             self.cold = None;
@@ -1155,8 +1182,9 @@ impl H2Connection {
         Self::from_h2c_upgrade_new(config, raw, Some(seed))
     }
     #[inline(never)]
-    fn from_client_h2c_upgrade_inner(config: H2Config, seed: Option<u64>, out: &mut dyn ByteSink) -> Result<(Self, usize), H2Error> {
+    fn from_client_h2c_upgrade_inner(config: H2Config, method: RequestMethod, seed: Option<u64>, out: &mut dyn ByteSink) -> Result<(Self, usize), H2Error> {
         ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
+        ensure!(method != RequestMethod::Connect, H2Error::InvalidH2cUpgrade);
         ensure!(config.max_local_concurrent_streams > 0, H2Error::MaxConcurrentStreamsExceeded);
         let mut conn = Self::new_maybe_seeded(config.with_role(H2Role::Client), seed);
         let written = marbhttp_header_secure::binary_http::write_atomic(out, |out| -> Result<(), H2Error> {
@@ -1166,20 +1194,27 @@ impl H2Connection {
         })?;
         conn.last_local_stream_id = 1;
         conn.next_local_stream_id = 3;
-        conn.insert_stream(
-            1,
-            StreamInit { state: StreamState::HalfClosedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method: RequestMethod::Other, priority: StreamPriority::DEFAULT },
-        )?;
+        conn.insert_stream(1, StreamInit { state: StreamState::HalfClosedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: StreamPriority::DEFAULT })?;
         Ok((conn, written))
     }
     /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake after receiving `101 Switching Protocols` (RFC 7540 §3.2): atomically writes the 24-byte client connection preface and initial local `SETTINGS` into `out`, seeds stream 1 as [`StreamState::HalfClosedLocal`], and advances the next client stream ID to `3`.
     #[inline(always)]
     pub fn from_client_h2c_upgrade(config: H2Config, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
-        Self::from_client_h2c_upgrade_inner(config, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        Self::from_client_h2c_upgrade_inner(config, RequestMethod::Other, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake with an explicit `no_std` CSPRNG hash seed.
     #[inline(always)]
     pub fn from_client_h2c_upgrade_with_seed(config: H2Config, seed: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
-        Self::from_client_h2c_upgrade_inner(config, Some(seed), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        Self::from_client_h2c_upgrade_inner(config, RequestMethod::Other, Some(seed), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+    }
+    /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake for an explicit HTTP/1.1 request [`RequestMethod`] (e.g. [`RequestMethod::Head`]); rejects [`RequestMethod::Connect`] with [`H2Error::InvalidH2cUpgrade`].
+    #[inline(always)]
+    pub fn from_client_h2c_upgrade_with_method(config: H2Config, method: RequestMethod, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
+        Self::from_client_h2c_upgrade_inner(config, method, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+    }
+    /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake for an explicit HTTP/1.1 request [`RequestMethod`] and `no_std` CSPRNG hash seed; rejects [`RequestMethod::Connect`] with [`H2Error::InvalidH2cUpgrade`].
+    #[inline(always)]
+    pub fn from_client_h2c_upgrade_with_method_and_seed(config: H2Config, method: RequestMethod, seed: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
+        Self::from_client_h2c_upgrade_inner(config, method, Some(seed), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
 }

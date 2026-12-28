@@ -437,25 +437,9 @@ impl HeaderBlockScratch {
     }
 
     #[inline(always)]
-    pub(crate) fn begin_h2c_write(&mut self, reserve_buf: usize, reserve_hdrs: usize) -> bool {
+    pub(crate) fn begin_h2c_write(&mut self, reserve_buf: usize, reserve_hdrs: usize) {
         self.reset_for_fresh_write();
-        if self.block.try_inline_parts_mut().is_some() {
-            true
-        } else {
-            self.block.prepare_heap_with_reserved(reserve_buf, reserve_hdrs, 4);
-            false
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn try_inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-        self.block.try_inline_parts_mut()
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn promote_inline_to_heap(&mut self, buf_len: usize, hdr_len: usize, extra_buf: usize, extra_hdrs: usize) {
-        self.block.promote_inline_to_heap(buf_len, hdr_len, extra_buf, extra_hdrs);
+        self.block.prepare_heap_with_reserved(reserve_buf, reserve_hdrs, 4);
     }
 
     #[inline(always)]
