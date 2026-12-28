@@ -6,11 +6,14 @@ use super::{
 };
 use crate::{
     error::H2Error,
-    frame::{encode_frame, encode_settings_unchecked, encode_settings_with, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE},
+    frame::{encode_frame, encode_settings_unchecked, encode_settings_with_dyn, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE},
     hpack::DEFAULT_HEADER_TABLE_SIZE,
     lifecycle::PendingLocalSettings,
 };
-use marbhttp_header_secure::{binary_http::write_atomic, ByteSink};
+use marbhttp_header_secure::{
+    binary_http::{as_dyn_sink, write_atomic},
+    ByteSink,
+};
 
 #[inline(always)]
 fn track_min_final(min_slot: &mut Option<usize>, final_slot: &mut Option<usize>, val: usize) {
@@ -128,11 +131,16 @@ impl H2Connection {
     }
 
     /// Encodes a `SETTINGS` frame into `out`, validating parameters and queuing changes to take effect on `SETTINGS ACK`.
+    #[inline(always)]
     pub fn send_settings(&mut self, settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_settings_dyn(settings, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    pub(crate) fn send_settings_dyn(&mut self, settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded);
         ensure!(settings.len().checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
         let (role, mut enable_connect, mut no_prio, mut pending) = (self.config.role, self.config.enable_connect_protocol, self.opt_bool_flag(F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL), PendingLocalSettings::default());
-        let written = encode_settings_with(settings, out, |s| {
+        let written = encode_settings_with_dyn(settings, out, &mut |s| {
             s.validate()?;
             match s.id {
                 SettingId::EnablePush => {
@@ -172,7 +180,12 @@ impl H2Connection {
     }
 
     /// Encodes this connection's local [`H2Config`](super::H2Config) parameters plus custom `SettingId::Unknown` extension settings in one atomic `SETTINGS` frame (plus connection `WINDOW_UPDATE` if `initial_connection_window_size > 65_535`).
+    #[inline(always)]
     pub fn send_local_settings_with_extensions(&mut self, extensions: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_local_settings_with_extensions_dyn(extensions, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_local_settings_with_extensions_dyn(&mut self, extensions: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded);
         for &s in extensions {
             ensure!(matches!(s.id, SettingId::Unknown(_)), H2Error::ProtocolError);
@@ -259,7 +272,7 @@ impl H2Connection {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn commit_remote_settings(&mut self, st: RemoteSettingsState) {
         (self.remote_initial_window_size, self.remote_max_frame_size) = (st.iws, st.mfs);
         self.set_flag(F_HAS_REM_MAX_CONCURRENT, st.mcs.is_some());

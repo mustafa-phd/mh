@@ -1155,7 +1155,8 @@ impl H2Connection {
     pub fn from_h2c_upgrade_with_seed(config: H2Config, raw: &[u8], seed: u64) -> Result<(Self, H2RequestHead, usize), H2Error> {
         Self::from_h2c_upgrade_new(config, raw, Some(seed))
     }
-    fn from_client_h2c_upgrade_inner(config: H2Config, seed: Option<u64>, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
+    #[inline(never)]
+    fn from_client_h2c_upgrade_inner(config: H2Config, seed: Option<u64>, out: &mut dyn ByteSink) -> Result<(Self, usize), H2Error> {
         ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
         ensure!(config.max_local_concurrent_streams > 0, H2Error::MaxConcurrentStreamsExceeded);
         let cfg = config.with_role(H2Role::Client);
@@ -1177,11 +1178,13 @@ impl H2Connection {
         Ok((conn, written))
     }
     /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake after receiving `101 Switching Protocols` (RFC 7540 §3.2): atomically writes the 24-byte client connection preface and initial local `SETTINGS` into `out`, seeds stream 1 as [`StreamState::HalfClosedLocal`], and advances the next client stream ID to `3`.
+    #[inline(always)]
     pub fn from_client_h2c_upgrade(config: H2Config, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
-        Self::from_client_h2c_upgrade_inner(config, None, out)
+        Self::from_client_h2c_upgrade_inner(config, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake with an explicit `no_std` CSPRNG hash seed.
+    #[inline(always)]
     pub fn from_client_h2c_upgrade_with_seed(config: H2Config, seed: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
-        Self::from_client_h2c_upgrade_inner(config, Some(seed), out)
+        Self::from_client_h2c_upgrade_inner(config, Some(seed), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
 }

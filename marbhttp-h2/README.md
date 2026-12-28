@@ -41,7 +41,7 @@ with `marbhttp-header-secure`.
   - **Extensions (`ALTSVC` RFC 7838, `ORIGIN` RFC 8336, Extensible Priorities RFC 9218, Custom Frames/Settings, & RFC 9297 Capsules)**:
     `Frame::{AltSvc, Origin, PriorityUpdate}`, `H2Event::{AltSvc, Origin, ExtensionFrame, Capsule}`,
     `send_altsvc`, `send_origin`, `send_priority_update`, `send_extension_frame`,
-    `set_extension_frame_type`, `RemoteExtensionSettings`, `StreamPriority`,
+    `register_extension_frame_type`, `unregister_extension_frame_type`, `RemoteExtensionSettings`, `StreamPriority`,
     RFC 9297 HTTP Capsules (`Capsule`/`H2Capsule`, `CapsuleReader`/`H2CapsuleReader`,
     `decode_capsule`, `encode_capsule`, `send_capsule`), and
     the RFC 9218 `PriorityScheduler` (`H2PriorityScheduler`, `PriorityScheduler::with_seed`,
@@ -78,9 +78,11 @@ with `marbhttp-header-secure`.
     Rapid Reset (CVE-2023-44487) / control-frame & empty-`DATA` flood guards,
     and leak-free rejected-stream handling.
 - **`h2c`**: Cleartext `h2c` prior-knowledge detection (`detect_cleartext_protocol`),
-  `ByteSink`-generic `decode_base64url_no_pad_into` / `decode_http2_settings_into`,
+  `ByteSink`-generic `encode_base64url_no_pad_into` / `decode_base64url_no_pad_into` /
+  `encode_http2_settings` / `encode_config_http2_settings` / `decode_http2_settings_into`,
   and hardened HTTP/1.1 `Upgrade: h2c` handling (`H2Connection::from_h2c_upgrade`,
-  `H2Connection::from_h2c_upgrade_with_seed`) that rejects body-bearing upgrades
+  `H2Connection::from_h2c_upgrade_with_seed`, `H2Connection::from_client_h2c_upgrade`,
+  `H2Connection::from_client_h2c_upgrade_with_seed`) that rejects body-bearing upgrades
   (CWE-444) and safely translates absolute-form targets without promoting query
   strings into `:path`.
 

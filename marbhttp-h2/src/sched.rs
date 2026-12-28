@@ -7,7 +7,7 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
-    binary_http::{next_intmap_seed, BodyTracker, IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList, RequestMethod, UrgencyBuckets},
+    binary_http::{next_intmap_seed, BodyTracker, IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList, PendingRecheckAction, RequestMethod, SlabPriorityScheduler, StreamSelectAction, UrgencyBuckets},
     impl_default,
 };
 
@@ -23,24 +23,11 @@ pub(crate) fn next_seed32() -> u32 {
 }
 
 #[inline(always)]
-fn move_bucket<S>(b: &mut UrgencyBuckets<u32>, old_u: usize, new_u: usize, slot: u32, store: &mut S, mut link_of: impl FnMut(&mut S, u32) -> Option<&mut IntrusiveLink<u32>>) {
-    b.unlink(old_u, slot, store, &mut link_of);
-    b.push_back(new_u, slot, store, link_of);
-}
-#[inline(always)]
-fn rotate_bucket<S>(b: &mut UrgencyBuckets<u32>, u: usize, slot: u32, store: &mut S, link_of: impl FnMut(&mut S, u32) -> Option<&mut IntrusiveLink<u32>>) {
+fn rotate_bucket<S>(b: &mut UrgencyBuckets<u32>, u: usize, slot: u32, store: &mut S, mut link_of: impl FnMut(&mut S, u32) -> Option<&mut IntrusiveLink<u32>>) {
     if b.tail(u) != Some(slot) {
-        move_bucket(b, u, u, slot, store, link_of);
+        b.unlink(u, slot, store, &mut link_of);
+        b.push_back(u, slot, store, link_of);
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SchedNode {
-    sid: u32,
-    link: IntrusiveLink<u32>,
-    blocked_epoch: u64,
-    urgency: u8,
-    blocked: bool,
 }
 
 /// Bounded O(1) writable-only RFC 9218 §9 priority scheduler using a reusable slab, intrusive urgency buckets (`0..=7`), and O(1) blocked-stream unlinking.
@@ -56,128 +43,37 @@ struct SchedNode {
 /// ```
 #[derive(Clone, Debug)]
 pub struct PriorityScheduler {
-    nodes: Vec<SchedNode>,
-    free_head: u32,
-    buckets: UrgencyBuckets<u32>,
-    blocked: IntrusiveList<u32>,
-    pending_recheck: IntrusiveList<u32>,
-    recheck_epoch: u64,
-    blocked_count: u32,
+    inner: SlabPriorityScheduler<u32>,
     last_window_epoch: u64,
-    index: IntMap<u32>,
 }
 impl_default!(PriorityScheduler => Self::new());
 impl PriorityScheduler {
-    #[inline]
-    const fn new_with_index(index: IntMap<u32>) -> Self {
-        Self {
-            nodes: Vec::new(),
-            free_head: SLOT_NONE,
-            buckets: UrgencyBuckets::EMPTY,
-            blocked: IntrusiveList::EMPTY,
-            pending_recheck: IntrusiveList::EMPTY,
-            recheck_epoch: 0,
-            blocked_count: 0,
-            last_window_epoch: 0,
-            index,
-        }
-    }
     #[doc = "Creates an empty [`PriorityScheduler`]."]
     #[inline]
     pub const fn new() -> Self {
-        Self::new_with_index(IntMap::new())
+        Self { inner: SlabPriorityScheduler::new(), last_window_epoch: 0 }
     }
     #[doc = "Creates an empty [`PriorityScheduler`] with a caller-supplied 64-bit hash seed for `no_std` collision resistance."]
     #[inline]
     pub const fn with_seed(seed: u64) -> Self {
-        Self::new_with_index(IntMap::with_seed(seed))
+        Self { inner: SlabPriorityScheduler::with_seed(seed), last_window_epoch: 0 }
     }
     #[doc = "Returns `true` if no streams are currently queued."]
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-    #[inline(always)]
-    fn node_link<S: core::ops::DerefMut<Target = [SchedNode]>>(v: &mut S, s: u32) -> Option<&mut IntrusiveLink<u32>> {
-        Some(&mut v[s as usize].link)
-    }
-    #[inline(always)]
-    fn link_tail(&mut self, slot: u32, u: usize) {
-        self.buckets.push_back(u, slot, &mut self.nodes, Self::node_link);
-    }
-    #[inline(always)]
-    fn unlink_node(&mut self, slot: u32, u: usize) {
-        self.buckets.unlink(u, slot, &mut self.nodes, Self::node_link);
-    }
-    #[inline(always)]
-    fn link_blocked(&mut self, slot: u32) {
-        let n = &mut self.nodes[slot as usize];
-        (n.blocked, n.blocked_epoch) = (true, self.recheck_epoch);
-        self.blocked.push_back(slot, &mut self.nodes, Self::node_link);
-        self.blocked_count += 1;
-    }
-    #[inline(always)]
-    fn unlink_blocked(&mut self, slot: u32) {
-        let n = &mut self.nodes[slot as usize];
-        let (l, in_blocked) = (core::mem::replace(&mut n.link, IntrusiveLink::EMPTY), n.blocked_epoch == self.recheck_epoch);
-        n.blocked = false;
-        if in_blocked {
-            self.blocked.unlink_links(l, &mut self.nodes, Self::node_link);
-        } else {
-            self.pending_recheck.unlink_links(l, &mut self.nodes, Self::node_link);
-        }
-        self.blocked_count -= 1;
-    }
-    #[inline(always)]
-    fn free_node(&mut self, slot: u32) {
-        self.nodes[slot as usize].link.next = self.free_head;
-        self.free_head = slot;
+        self.inner.active_len() == 0 && self.inner.blocked_len() == 0
     }
     #[doc = "Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries."]
     #[inline]
     pub fn push(&mut self, stream_id: u32, priority: StreamPriority) {
-        if stream_id == 0 {
-            return;
+        if stream_id != 0 {
+            self.inner.push(stream_id, priority);
         }
-        let u = priority.urgency.min(7);
-        if let Some(&slot) = self.index.get(stream_id as u64) {
-            let n = &mut self.nodes[slot as usize];
-            if n.blocked {
-                n.urgency = u;
-                return;
-            }
-            let old_u = n.urgency;
-            if old_u != u {
-                self.nodes[slot as usize].urgency = u;
-                move_bucket(&mut self.buckets, old_u as usize, u as usize, slot, &mut self.nodes, Self::node_link);
-            }
-            return;
-        }
-        let node = SchedNode { sid: stream_id, link: IntrusiveLink::EMPTY, blocked_epoch: 0, urgency: u, blocked: false };
-        let slot = if self.free_head != SLOT_NONE {
-            let s = self.free_head;
-            self.free_head = self.nodes[s as usize].link.next;
-            self.nodes[s as usize] = node;
-            s
-        } else {
-            let s = self.nodes.len() as u32;
-            self.nodes.push(node);
-            s
-        };
-        self.index.insert(stream_id as u64, slot);
-        self.link_tail(slot, u as usize);
     }
     #[doc = "Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse."]
     #[inline]
     pub fn remove(&mut self, stream_id: u32) {
-        let Some(slot) = self.index.remove(stream_id as u64) else { return };
-        if self.nodes[slot as usize].blocked {
-            self.unlink_blocked(slot);
-        } else {
-            let u = self.nodes[slot as usize].urgency as usize;
-            self.unlink_node(slot, u);
-        }
-        self.free_node(slot);
+        let _ = self.inner.remove(stream_id);
     }
     #[doc = "Updates `stream_id`'s bucket when its RFC 9218 [`StreamPriority`] changes in O(1)."]
     #[inline]
@@ -187,80 +83,30 @@ impl PriorityScheduler {
     #[doc = "Unlinks flow-control-blocked `stream_id` from writable urgency queues in O(1) until unblocked."]
     #[inline]
     pub fn on_stream_blocked(&mut self, stream_id: u32) {
-        let Some(&slot) = self.index.get(stream_id as u64) else { return };
-        if !self.nodes[slot as usize].blocked {
-            let u = self.nodes[slot as usize].urgency as usize;
-            self.unlink_node(slot, u);
-            self.link_blocked(slot);
-        }
+        let _ = self.inner.mark_blocked(stream_id);
     }
     #[doc = "Re-links previously blocked `stream_id` into its writable urgency queue in O(1) on `WINDOW_UPDATE`."]
     #[inline]
     pub fn on_window_update(&mut self, stream_id: u32) {
-        let Some(&slot) = self.index.get(stream_id as u64) else { return };
-        if self.nodes[slot as usize].blocked {
-            self.unlink_blocked(slot);
-            let u = self.nodes[slot as usize].urgency as usize;
-            self.link_tail(slot, u);
-        }
-    }
-    #[inline(always)]
-    fn relink_unblocked_prio(&mut self, slot: u32, prio: StreamPriority) {
-        self.unlink_blocked(slot);
-        let u = prio.urgency.min(7);
-        self.nodes[slot as usize].urgency = u;
-        self.link_tail(slot, u as usize);
-    }
-    #[inline(always)]
-    fn relink_unblocked(&mut self, slot: u32, sid: u32, conn: &H2Connection) {
-        self.relink_unblocked_prio(slot, conn.stream_priority(sid));
-    }
-    #[inline(always)]
-    fn drop_node(&mut self, slot: u32, sid: u32, blocked: bool, u: usize) {
-        if blocked {
-            self.unlink_blocked(slot);
-        } else {
-            self.unlink_node(slot, u);
-        }
-        self.free_node(slot);
-        self.index.remove(sid as u64);
+        let _ = self.inner.mark_unblocked(stream_id);
     }
     #[cold]
     #[inline(never)]
     fn sync_unblocked(&mut self, conn: &H2Connection) {
         let epoch = conn.window_epoch();
         if !conn.for_each_unblocked_since(self.last_window_epoch, |sid| {
-            if let Some(&slot) = self.index.get(sid as u64)
-                && self.nodes[slot as usize].blocked
-            {
-                self.relink_unblocked(slot, sid, conn);
+            if self.inner.mark_unblocked(sid) {
+                let _ = self.inner.reprioritize(sid, conn.stream_priority(sid));
             }
         }) {
-            let old = core::mem::replace(&mut self.blocked, IntrusiveList::EMPTY);
-            if old.head().is_some() {
-                self.pending_recheck.append_list(old, &mut self.nodes, Self::node_link);
-                self.recheck_epoch = self.recheck_epoch.wrapping_add(1);
-            }
+            self.inner.move_blocked_to_pending_recheck();
+            self.inner.drain_pending_recheck(|sid| match conn.stream_sched_info(sid) {
+                Some((StreamState::Open | StreamState::HalfClosedRemote, _, send_win)) if send_win > 0 => PendingRecheckAction::Unblock,
+                Some((StreamState::Open | StreamState::HalfClosedRemote, _, _)) => PendingRecheckAction::KeepBlocked,
+                _ => PendingRecheckAction::Remove,
+            });
         }
         self.last_window_epoch = epoch;
-    }
-    #[cold]
-    #[inline(never)]
-    fn drain_pending_recheck(&mut self, conn: &H2Connection) {
-        while let Some(c) = self.pending_recheck.head() {
-            let sid = self.nodes[c as usize].sid;
-            match conn.stream_sched_info(sid) {
-                Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) => {
-                    if send_win > 0 {
-                        self.relink_unblocked_prio(c, prio);
-                    } else {
-                        self.unlink_blocked(c);
-                        self.link_blocked(c);
-                    }
-                }
-                _ => self.drop_node(c, sid, true, 0),
-            }
-        }
     }
     #[doc = "Pops the next highest-priority writable stream in O(1) amortized using writable-only urgency queues with immediate unlinking of flow-control-blocked streams."]
     #[inline]
@@ -269,62 +115,43 @@ impl PriorityScheduler {
             return None;
         }
         let epoch = conn.window_epoch();
-        if self.blocked_count > 0 && epoch != self.last_window_epoch {
+        if self.inner.blocked_len() > 0 && epoch != self.last_window_epoch {
             self.sync_unblocked(conn);
         }
-        if self.pending_recheck.head().is_some() {
-            self.drain_pending_recheck(conn);
-        }
-        let mut mask = self.buckets.mask();
-        while mask != 0 {
-            let u = mask.trailing_zeros() as usize;
-            let (mut jumped, mut cur, stop) = (false, self.buckets.head(u), self.buckets.tail(u));
-            while let Some(c) = cur {
-                let (next, sid, at_stop) = (u32::from_link(self.nodes[c as usize].link.next), self.nodes[c as usize].sid, Some(c) == stop);
-                let Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) = conn.stream_sched_info(sid) else {
-                    self.drop_node(c, sid, false, u);
-                    if at_stop {
-                        break;
+        loop {
+            let (mut picked, mut blocked_any) = (None, false);
+            let sid = self.inner.select_next(|sid| match conn.stream_sched_info(sid) {
+                Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) => {
+                    if send_win <= 0 {
+                        blocked_any = true;
+                        StreamSelectAction::Block
+                    } else {
+                        picked = Some(prio);
+                        StreamSelectAction::Select
                     }
-                    cur = next;
-                    continue;
-                };
-                let nu = prio.urgency.min(7) as usize;
-                if nu != u {
-                    self.nodes[c as usize].urgency = nu as u8;
-                    move_bucket(&mut self.buckets, u, nu, c, &mut self.nodes, Self::node_link);
-                    mask |= 1u8 << nu;
-                    if nu < u {
-                        jumped = true;
-                        break;
-                    } else if at_stop {
-                        break;
-                    }
-                    cur = next;
-                    continue;
                 }
-                if send_win <= 0 {
-                    self.unlink_node(c, u);
-                    self.link_blocked(c);
-                    self.last_window_epoch = epoch;
-                    if at_stop {
-                        break;
-                    }
-                    cur = next;
-                    continue;
-                }
-                if !requeue_if_incremental {
-                    self.drop_node(c, sid, false, u);
-                } else if prio.incremental {
-                    rotate_bucket(&mut self.buckets, u, c, &mut self.nodes, Self::node_link);
-                }
-                return Some(sid);
+                _ => StreamSelectAction::Remove,
+            });
+            if blocked_any {
+                self.last_window_epoch = epoch;
             }
-            if !jumped {
-                mask &= !(1u8 << u);
+            let (sid, prio) = (sid?, picked?);
+            let nu = prio.urgency.min(7);
+            let stored = self.inner.priority(sid);
+            if stored.is_some_and(|sp| sp.urgency != nu) {
+                let _ = self.inner.reprioritize(sid, prio);
+                continue;
             }
+            if !requeue_if_incremental {
+                let _ = self.inner.remove(sid);
+            } else if stored.is_some_and(|sp| sp.incremental != prio.incremental) {
+                let _ = self.inner.reprioritize(sid, prio);
+                if prio.incremental {
+                    let _ = self.inner.next_stream();
+                }
+            }
+            return Some(sid);
         }
-        None
     }
 }
 

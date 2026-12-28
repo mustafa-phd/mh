@@ -43,6 +43,14 @@ macro_rules! wire_enum {
 }
 
 /// RFC 9113 HTTP/2 error codes, error scoping, and unified `H2Error` type.
+///
+/// ```
+/// use marbhttp_h2::error::{ErrorCode, ErrorScope, H2Error};
+/// assert_eq!(H2Error::StreamClosed.error_code(), ErrorCode::StreamClosed);
+/// assert_eq!(H2Error::StreamClosed.scope(), ErrorScope::Stream);
+/// assert!(H2Error::ProtocolError.is_connection_error());
+/// assert!(H2Error::Incomplete.is_local_error());
+/// ```
 pub mod error {
     use core::fmt;
     use marbhttp_header_secure::{SecureError, SinkOverflow};
@@ -124,7 +132,15 @@ pub mod hpack;
 mod lifecycle;
 mod outbound;
 mod sched;
-#[doc = "RFC 7541 Appendix B static Huffman codec backed by [`marbhttp_header_secure::huffman`]."]
+/// RFC 7541 Appendix B static Huffman codec backed by [`marbhttp_header_secure::huffman`].
+///
+/// ```
+/// use marbhttp_h2::huffman::{huffman_decode, huffman_encode};
+/// let (mut enc, mut dec) = (Vec::new(), Vec::new());
+/// huffman_encode(b"www.example.com", &mut enc);
+/// huffman_decode(&enc, &mut dec, 64).unwrap();
+/// assert_eq!(dec, b"www.example.com");
+/// ```
 pub mod huffman {
     use crate::error::H2Error;
     use alloc::vec::Vec;
@@ -139,7 +155,21 @@ pub mod huffman {
         })
     }
 }
-#[doc = "RFC 9113 §8.2/§8.3 and RFC 8441 HTTP/2 header validation integrated with `marbhttp-header-secure`."]
+/// RFC 9113 §8.2/§8.3 and RFC 8441 HTTP/2 header validation integrated with `marbhttp-header-secure`.
+///
+/// ```
+/// use marbhttp_h2::hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder};
+/// use marbhttp_h2::validate::{validate_h2_request, validate_h2_trailers_allowlist};
+/// use marbhttp_h2::SecureConfig;
+/// let (mut enc, mut dec, mut sc, mut block) = (HpackEncoder::default(), HpackDecoder::default(), HeaderBlockScratch::new(), Vec::new());
+/// enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], &mut block);
+/// dec.decode_into(&block, &mut sc, 4096).unwrap();
+/// let head = validate_h2_request(&sc, &SecureConfig::new()).unwrap();
+/// assert_eq!(head.method(&sc), b"GET");
+/// sc.clear();
+/// sc.push_raw(b"x-checksum", b"ok").unwrap();
+/// validate_h2_trailers_allowlist(&sc, &SecureConfig::new(), &[b"X-Checksum"]).unwrap();
+/// ```
 pub mod validate {
     pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
     mod inner {
@@ -172,32 +202,10 @@ pub mod validate {
         }
         inner::validate_req_cold(sc, cfg)
     }
-    #[cold]
-    #[inline(never)]
-    fn check_trailers_allowlist_hashed(sc: &crate::hpack::HeaderBlockScratch, allowed_names: &[&[u8]]) -> Result<(), crate::error::H2Error> {
-        let mut set = crate::h2c::CaseInsensitiveNameSet::new(0);
-        for &a in allowed_names {
-            set.insert(a);
-        }
-        for (name, _) in sc.iter() {
-            ensure!(set.contains(name), crate::error::H2Error::ForbiddenHeader);
-        }
-        Ok(())
-    }
     #[doc = "Validates a decoded HTTP/2 trailing header block and enforces an explicit RFC 9110 §6.5.1 `Trailer` field-name allowlist."]
     pub fn validate_h2_trailers_allowlist(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig, allowed_names: &[&[u8]]) -> Result<(), crate::error::H2Error> {
         validate_h2_trailers(sc, cfg)?;
-        if sc.is_empty() {
-            return Ok(());
-        }
-        ensure!(!allowed_names.is_empty(), crate::error::H2Error::ForbiddenHeader);
-        if allowed_names.len() > 8 && sc.len() > 2 {
-            return check_trailers_allowlist_hashed(sc, allowed_names);
-        }
-        for (name, _) in sc.iter() {
-            ensure!(allowed_names.iter().any(|a| a.eq_ignore_ascii_case(name)), crate::error::H2Error::ForbiddenHeader);
-        }
-        Ok(())
+        marbhttp_header_secure::binary_http::validate_trailers_allowlist(sc.headers(), sc.buffer(), allowed_names).map_err(map_err)
     }
 }
 pub use conn::{ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};

@@ -263,7 +263,7 @@ pub(super) const fn static_span_header(m: u32) -> SpanHeader {
     SpanHeader { name: Span { off: o, len: nl }, value: Span { off: o + nl, len: t - nl } }
 }
 
-#[inline(always)]
+#[inline]
 pub(super) fn admit_or_init_sig<C, const N: usize>(
     cache: &mut Option<alloc::boxed::Box<C>>, last_sig: &mut u64, sig: u64, shape_sig: u64, alloc_cache: impl FnOnce(&mut Option<alloc::boxed::Box<C>>) -> &mut C,
     recent_parts: impl FnOnce(&mut C) -> (&mut [u64; N], &mut u8),

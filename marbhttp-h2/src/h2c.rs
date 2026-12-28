@@ -1,4 +1,20 @@
 //! Cleartext HTTP/2 (`h2c`) protocol detection, `HTTP2-Settings` encoding/decoding, and fused single-pass HTTP/1.1 `Upgrade: h2c` parsing (RFC 7540 §3.2 / RFC 9113 §3.4).
+//!
+//! ```
+//! use marbhttp_h2::frame::{Setting, SettingId, CLIENT_PREFACE};
+//! use marbhttp_h2::h2c::{
+//!     decode_http2_settings_into, detect_cleartext_protocol, encode_http2_settings, CleartextProtocol,
+//! };
+//!
+//! assert_eq!(detect_cleartext_protocol(CLIENT_PREFACE), CleartextProtocol::H2cPriorKnowledge);
+//! assert_eq!(detect_cleartext_protocol(b"GET / HTTP/1.1\r\n"), CleartextProtocol::Http1);
+//!
+//! let mut encoded = Vec::new();
+//! encode_http2_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 100 }], &mut encoded).unwrap();
+//! let mut raw = Vec::new();
+//! let n = decode_http2_settings_into(&encoded, 16_384, &mut raw).unwrap();
+//! assert_eq!(n, 6);
+//! ```
 
 use crate::{
     conn::{collect_local_settings, H2Config, H2Connection, H2Role, RemoteSettingsState, MAX_SETTINGS_PARAMS},
@@ -10,8 +26,8 @@ use crate::{
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
     _swar,
-    binary_http::{copy_short_inline, http1_target_to_path, is_valid_strict_pchar, next_intmap_seed, path_valid, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS},
-    host_valid, matches_obfuscated_header, trim_ows, validate_method, ByteSink, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS,
+    binary_http::{as_dyn_sink, copy_short_inline, http1_target_to_path, is_valid_strict_pchar, next_intmap_seed, path_valid, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS},
+    host_valid, matches_obfuscated_header, trim_ows, validate_method, ByteSink, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS_STATIC,
 };
 
 /// Standard HTTP/1.1 `101 Switching Protocols` response for accepted `h2c` upgrades (RFC 7540 §3.2).
@@ -69,7 +85,7 @@ pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
     for (i, &b) in buf[..scan_len].iter().enumerate() {
         if b == b' ' {
             return if i == 0 { CleartextProtocol::Invalid } else { CleartextProtocol::Http1 };
-        } else if !TE_TOKEN_CHARS[b as usize] {
+        } else if !TE_TOKEN_CHARS_STATIC[b as usize] {
             return CleartextProtocol::Invalid;
         }
     }
@@ -122,7 +138,7 @@ fn b64url_decoded_len(n: usize) -> Result<usize, H2Error> {
 }
 #[cold]
 #[inline(never)]
-fn decode_base64url_into_sink_chunks<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), H2Error> {
+fn decode_base64url_into_sink_chunks(input: &[u8], out: &mut dyn ByteSink) -> Result<(), H2Error> {
     let (chunks, tail) = input.as_chunks::<4>();
     for ch in chunks {
         out.try_extend_from_slice(&decode_b64url_quad(ch)?)?;
@@ -134,7 +150,12 @@ fn decode_base64url_into_sink_chunks<S: ByteSink + ?Sized>(input: &[u8], out: &m
     Ok(())
 }
 #[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
+#[inline(always)]
 pub fn decode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, H2Error> {
+    decode_base64url_no_pad_into_dyn(input, &mut as_dyn_sink(out))
+}
+#[inline(never)]
+fn decode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let (dl, start) = (b64url_decoded_len(input.len())?, out.len());
     if let Some(dst) = out.try_claim_slice(dl) {
         decode_base64url_into_slice(input, dst).inspect_err(|_| out.truncate(start))?;
@@ -183,7 +204,7 @@ fn encode_base64url_into_slice(input: &[u8], dst: &mut [u8]) {
 }
 #[cold]
 #[inline(never)]
-fn encode_base64url_into_sink_chunks<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), H2Error> {
+fn encode_base64url_into_sink_chunks(input: &[u8], out: &mut dyn ByteSink) -> Result<(), H2Error> {
     let (chunks, tail) = input.as_chunks::<3>();
     for &[b0, b1, b2] in chunks {
         out.try_extend_from_slice(&encode_b64url_triple(b0, b1, b2))?;
@@ -196,7 +217,12 @@ fn encode_base64url_into_sink_chunks<S: ByteSink + ?Sized>(input: &[u8], out: &m
     Ok(())
 }
 #[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
+#[inline(always)]
 pub fn encode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, H2Error> {
+    encode_base64url_no_pad_into_dyn(input, &mut as_dyn_sink(out))
+}
+#[inline(never)]
+fn encode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let (el, start) = (b64url_encoded_len(input.len()), out.len());
     if let Some(dst) = out.try_claim_slice(el) {
         encode_base64url_into_slice(input, dst);
@@ -223,7 +249,12 @@ const fn encode_b64url_setting(s: Setting) -> [u8; 8] {
     [q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]]
 }
 #[doc = "Validates and encodes `settings` as an unpadded base64url `HTTP2-Settings` header value (RFC 7540 §3.2.1 / RFC 9113 §3.2.1) into any [`ByteSink`], returning bytes written and rolling back `out` on error."]
+#[inline(always)]
 pub fn encode_http2_settings<S: ByteSink + ?Sized>(settings: &[Setting], out: &mut S) -> Result<usize, H2Error> {
+    encode_http2_settings_dyn(settings, &mut as_dyn_sink(out))
+}
+#[inline(never)]
+fn encode_http2_settings_dyn(settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     ensure!(settings.len().checked_mul(6).is_some_and(|l| l <= MAX_MAX_FRAME_SIZE as usize), H2Error::FrameSizeError);
     let el = settings.len() * 8;
     let start = out.len();
@@ -245,11 +276,16 @@ pub fn encode_http2_settings<S: ByteSink + ?Sized>(settings: &[Setting], out: &m
     Ok(el)
 }
 #[doc = "Encodes a client [`H2Config`]'s local `SETTINGS` parameters as an unpadded base64url `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], returning bytes written."]
+#[inline(always)]
 pub fn encode_config_http2_settings<S: ByteSink + ?Sized>(config: &H2Config, out: &mut S) -> Result<usize, H2Error> {
+    encode_config_http2_settings_dyn(config, &mut as_dyn_sink(out))
+}
+#[inline(never)]
+fn encode_config_http2_settings_dyn(config: &H2Config, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let (norm, _, _) = H2Connection::normalize_config(config.with_role(H2Role::Client));
     let mut settings = [Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_SETTINGS_PARAMS];
     let n = collect_local_settings(&norm, &mut settings);
-    encode_http2_settings(&settings[..n], out)
+    encode_http2_settings_dyn(&settings[..n], out)
 }
 #[inline(always)]
 fn decode_b64url_setting8(&[c0, c1, c2, c3, c4, c5, c6, c7]: &[u8; 8]) -> Result<[u8; 6], H2Error> {
@@ -271,7 +307,12 @@ fn for_each_http2_setting(input: &[u8], max_frame_size: u32, max_bytes: usize, m
     Ok(())
 }
 #[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], returning bytes written and rolling back `out` on error."]
+#[inline(always)]
 pub fn decode_http2_settings_into<S: ByteSink + ?Sized>(input: &[u8], max_frame_size: u32, out: &mut S) -> Result<usize, H2Error> {
+    decode_http2_settings_into_dyn(input, max_frame_size, &mut as_dyn_sink(out))
+}
+#[inline(never)]
+fn decode_http2_settings_into_dyn(input: &[u8], max_frame_size: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let start = out.len();
     for_each_http2_setting(input, max_frame_size, usize::MAX, |_, b| {
         out.try_extend_from_slice(&b)?;
@@ -304,7 +345,7 @@ pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, eff_e
 fn bloom_mask(h: u64) -> u64 {
     (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
 }
-pub(crate) struct CaseInsensitiveNameSet<'a> {
+struct CaseInsensitiveNameSet<'a> {
     bloom: u64,
     seed: u64,
     names: Vec<&'a [u8]>,
@@ -313,7 +354,7 @@ pub(crate) struct CaseInsensitiveNameSet<'a> {
 impl<'a> CaseInsensitiveNameSet<'a> {
     #[cold]
     #[inline(never)]
-    pub(crate) fn new(hash_seed: u64) -> Self {
+    fn new(hash_seed: u64) -> Self {
         Self { bloom: 0, seed: if hash_seed != 0 { hash_seed } else { next_intmap_seed() }, names: Vec::new(), slots: Vec::new() }
     }
     #[inline]
@@ -609,7 +650,7 @@ fn copy_lower_ascii(dst: &mut [u8], src: &[u8]) {
         i += 1;
     }
 }
-#[inline(always)]
+#[inline]
 fn resolve_slow_path<'a>(raw_target: &'a [u8], method: &[u8], cfg: &SecureConfig) -> Result<(&'a [u8], &'a [u8]), H2Error> {
     let (pre, tail) = http1_target_to_path(raw_target);
     if pre.is_empty() && tail.len() == raw_target.len() {

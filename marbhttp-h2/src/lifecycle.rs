@@ -6,7 +6,10 @@ use crate::{
     frame::{encode_frame, encode_settings, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, STREAM_ID_MASK},
     sched::{next_seed32, StreamTable},
 };
-use marbhttp_header_secure::{binary_http::write_atomic, ByteSink};
+use marbhttp_header_secure::{
+    binary_http::{as_dyn_sink, write_atomic},
+    ByteSink,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PendingReply {
@@ -133,9 +136,14 @@ fn plan_window_release(total: u32, active: u32, target: u32, threshold: u32) -> 
 
 impl H2Connection {
     #[doc = "Phase 1 of RFC 9113 §6.8 graceful shutdown: sends `GOAWAY(2^31 - 1, NO_ERROR)` + `PING` and arms automatic Phase-2 `GOAWAY` on matching `PING ACK` or fallback timeout."]
+    #[inline(always)]
     pub fn begin_graceful_shutdown(&mut self, ping_data: [u8; 8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.begin_graceful_shutdown_dyn(ping_data, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn begin_graceful_shutdown_dyn(&mut self, ping_data: [u8; 8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let (prev, prev_dl) = (self.local_goaway_last_stream_id, self.timers().map(|t| (t.idle_deadline_us, t.max_age_deadline_us)));
-        let written = write_atomic(out, |out| self.send_goaway(STREAM_ID_MASK, ErrorCode::NoError, &[], out).and_then(|_| self.send_ping(ping_data, false, out)).map(|_| ())).inspect_err(|_| {
+        let written = write_atomic(out, |out| self.send_goaway_dyn(STREAM_ID_MASK, ErrorCode::NoError, &[], out).and_then(|_| self.send_ping(ping_data, false, out)).map(|_| ())).inspect_err(|_| {
             self.local_goaway_last_stream_id = prev;
             if let (Some((idle_dl, age_dl)), Some(t)) = (prev_dl, self.timers_mut_existing()) {
                 (t.idle_deadline_us, t.max_age_deadline_us) = (idle_dl, age_dl);
@@ -147,8 +155,13 @@ impl H2Connection {
         Ok(written)
     }
     #[doc = "Phase 2 of RFC 9113 §6.8 graceful shutdown: sends `GOAWAY(last_remote_stream_id, NO_ERROR)`."]
+    #[inline(always)]
     pub fn finish_graceful_shutdown(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        let w = self.send_goaway(self.last_remote_stream_id, ErrorCode::NoError, &[], out)?;
+        self.finish_graceful_shutdown_dyn(&mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn finish_graceful_shutdown_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        let w = self.send_goaway_dyn(self.last_remote_stream_id, ErrorCode::NoError, &[], out)?;
         if let Some(t) = self.timers_mut_existing() {
             (t.graceful_shutdown_ping, t.graceful_shutdown_deadline_us) = (None, None);
         }
@@ -200,7 +213,12 @@ impl H2Connection {
         }
     }
     #[doc = "Drives sans-IO `SETTINGS ACK` timeout, Phase-2 graceful-shutdown fallback, keep-alive `PING` probing/ACK timeout, and server idle/max-age connection rotation at `now_us`, writing any emitted frames into `out`."]
+    #[inline(always)]
     pub fn poll_timers(&mut self, now_us: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.poll_timers_dyn(now_us, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn poll_timers_dyn(&mut self, now_us: u64, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let now = self.note_now_us(now_us);
         let (s_to, ka_int, ka_to) = (self.config.settings_ack_timeout_us, self.config.keep_alive_interval_us, self.config.keep_alive_timeout_us);
         if s_to > 0 {
@@ -250,9 +268,9 @@ impl H2Connection {
         });
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             if do_shutdown || do_idle {
-                self.finish_graceful_shutdown(out)?;
+                self.finish_graceful_shutdown_dyn(out)?;
             } else if let Some((_, opaque)) = rot_ping {
-                self.begin_graceful_shutdown(opaque, out)?;
+                self.begin_graceful_shutdown_dyn(opaque, out)?;
             }
             if let Some((_, opaque)) = ka_probe {
                 self.send_ping(opaque, false, out)?;
@@ -403,17 +421,27 @@ impl H2Connection {
         self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().rev().find_map(|p| p.initial_window_size.map(|(_, _, f)| f))).unwrap_or(self.active_initial_window_size)
     }
     #[doc = "Resizes local `SETTINGS_INITIAL_WINDOW_SIZE` safely within RFC 9113 §6.9.2 bounds, emitting a `SETTINGS` frame when changed."]
+    #[inline(always)]
     pub fn set_stream_recv_window_target(&mut self, target: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.set_stream_recv_window_target_dyn(target, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn set_stream_recv_window_target_dyn(&mut self, target: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let base = self.effective_stream_initial_window_size();
         let safe = clamp_stream_window_target(target, base, self.active_initial_window_size, &self.streams);
         if safe == base {
             Ok(0)
         } else {
-            self.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: safe }], out)
+            self.send_settings_dyn(&[Setting { id: SettingId::InitialWindowSize, value: safe }], out)
         }
     }
     #[doc = "Resizes an individual active stream's receive-window target at runtime (`0..=2^31 - 1`), emitting a stream `WINDOW_UPDATE` on growth or absorbing shrinkage during [`Self::release_capacity`]."]
+    #[inline(always)]
     pub fn set_stream_recv_window_size(&mut self, stream_id: u32, target: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.set_stream_recv_window_size_dyn(stream_id, target, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn set_stream_recv_window_size_dyn(&mut self, stream_id: u32, target: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(stream_id != 0, H2Error::ProtocolError);
         let (recv_window, can_recv) = {
             let e = self.active_stream_mut(stream_id)?;
@@ -468,14 +496,19 @@ impl H2Connection {
         }
     }
     #[doc = "Resizes the connection receive-window target at runtime (`65_535..=2^31 - 1`), emitting a `WINDOW_UPDATE` if increased."]
+    #[inline(always)]
     pub fn set_conn_recv_window_target(&mut self, target: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.set_conn_recv_window_target_dyn(target, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn set_conn_recv_window_target_dyn(&mut self, target: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let (clamped, inc) = self.plan_conn_window(target);
         let w = if inc > 0 { encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: inc }, out)? } else { 0 };
         self.commit_conn_window_update(clamped, inc);
         Ok(w)
     }
-    #[inline]
-    pub(crate) fn send_bdp_ping_inner(&mut self, now_us: Option<u64>, opaque_data: [u8; 8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    #[inline(never)]
+    pub(crate) fn send_bdp_ping_inner(&mut self, now_us: Option<u64>, opaque_data: [u8; 8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let now = now_us.map(|ts| self.note_now_us(ts));
         let w = self.send_ping(opaque_data, false, out)?;
         let bdp = &mut self.timers_mut().bdp;
@@ -491,10 +524,12 @@ impl H2Connection {
     /// assert_eq!(conn.send_bdp_ping(1_000, *b"bdp00001", &mut wire).unwrap(), 17);
     /// assert_eq!(conn.on_bdp_ping_ack(*b"bdp00001", 6_000, 1_048_576, &mut wire).unwrap(), None);
     /// ```
+    #[inline(always)]
     pub fn send_bdp_ping(&mut self, now_us: u64, opaque_data: [u8; 8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_bdp_ping_inner(Some(now_us), opaque_data, out)
+        self.send_bdp_ping_inner(Some(now_us), opaque_data, &mut as_dyn_sink(out))
     }
-    pub(crate) fn on_bdp_ping_ack_inner(&mut self, opaque_data: [u8; 8], now_us: Option<u64>, max_window: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<u32>, H2Error> {
+    #[inline(never)]
+    pub(crate) fn on_bdp_ping_ack_inner(&mut self, opaque_data: [u8; 8], now_us: Option<u64>, max_window: u32, out: &mut dyn ByteSink) -> Result<Option<u32>, H2Error> {
         let now = now_us.map(|ts| self.note_now_us(ts));
         let Some((ping_sent_us, bytes)) = self.timers().and_then(|t| t.bdp.match_ack(opaque_data)) else { return Ok(None) };
         let cap = max_window.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE);
@@ -546,8 +581,9 @@ impl H2Connection {
         Ok(conn_plan.map(|(c, _)| c).or(stream_iws))
     }
     #[doc = "Transactionally processes a matching `PING ACK` at `now_us` for BDP auto-tuning up to `max_window`."]
+    #[inline(always)]
     pub fn on_bdp_ping_ack(&mut self, opaque_data: [u8; 8], now_us: u64, max_window: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<u32>, H2Error> {
-        self.on_bdp_ping_ack_inner(opaque_data, Some(now_us), max_window, out)
+        self.on_bdp_ping_ack_inner(opaque_data, Some(now_us), max_window, &mut as_dyn_sink(out))
     }
     #[doc = "Replenishes the connection (`stream_id == 0`) or stream receive flow-control window."]
     pub fn replenish_recv_window(&mut self, stream_id: u32, increment: u32) -> Result<(), H2Error> {
@@ -556,12 +592,14 @@ impl H2Connection {
         Ok(())
     }
     #[doc = "Transactionally releases `consumed` bytes of received `DATA` capacity, emitting coalesced `WINDOW_UPDATE` frames once [`crate::H2Config::window_update_threshold`] is reached."]
+    #[inline(always)]
     pub fn release_capacity(&mut self, stream_id: u32, consumed: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.release_capacity_inner(stream_id, consumed, self.config.window_update_threshold, out)
+        self.release_capacity_inner(stream_id, consumed, self.config.window_update_threshold, &mut as_dyn_sink(out))
     }
     #[doc = "Flushes all accumulated coalesced receive-window bytes for the connection (and optional `stream_id`) into `out`."]
+    #[inline(always)]
     pub fn flush_window_updates(&mut self, stream_id: Option<u32>, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.release_capacity_inner(stream_id.unwrap_or(0), 0, 0, out)
+        self.release_capacity_inner(stream_id.unwrap_or(0), 0, 0, &mut as_dyn_sink(out))
     }
     #[inline]
     fn plan_conn_window_release(&self, consumed: u32, threshold: u32) -> Result<ConnWindowRelease, H2Error> {
@@ -586,7 +624,8 @@ impl H2Connection {
             self.cold_mut().pending_conn_release = plan.rep_conn;
         }
     }
-    pub(crate) fn release_capacity_inner(&mut self, stream_id: u32, consumed: u32, threshold: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    #[inline(never)]
+    pub(crate) fn release_capacity_inner(&mut self, stream_id: u32, consumed: u32, threshold: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let conn_plan = self.plan_conn_window_release(consumed, threshold)?;
         let (can_recv, tot_s, s_win) = self.streams.get(stream_id).filter(|_| stream_id != 0).map_or((false, 0, 0), |e| {
             let ok = matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal);
@@ -627,7 +666,7 @@ impl H2Connection {
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn emit_rst_and_conn_window_update(&mut self, stream_id: u32, error_code: ErrorCode, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    pub(crate) fn emit_rst_and_conn_window_update(&mut self, stream_id: u32, error_code: ErrorCode, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let conn_plan = self.plan_conn_window_release(0, 0)?;
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             encode_frame(&Frame::RstStream { stream_id, error_code }, out)?;
