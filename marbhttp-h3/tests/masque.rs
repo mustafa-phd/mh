@@ -5,6 +5,25 @@ use marbhttp_h3::*;
 const V4: fn(u8, u8, u8, u8) -> IpAddr = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
 const V6: fn(u16, u16, u16, u16, u16, u16, u16, u16) -> IpAddr = |a, b, c, d, e, f, g, h| IpAddr::V6(Ipv6Addr::new(a, b, c, d, e, f, g, h));
 
+fn setup_masque_pair() -> (H3Connection, H3Connection) {
+    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+    let (mut cli, mut srv, mut c_ctrl, mut s_ctrl) = (H3Connection::new_client_established(cfg), H3Connection::new_established(cfg), Vec::new(), Vec::new());
+    cli.encode_local_control_stream(&mut c_ctrl).unwrap();
+    srv.encode_local_control_stream(&mut s_ctrl).unwrap();
+    let (_, n_c) = srv.open_uni_stream(2, &c_ctrl).unwrap();
+    srv.feed_control_frame(&c_ctrl[n_c..]).unwrap();
+    let (_, n_s) = cli.open_uni_stream(3, &s_ctrl).unwrap();
+    cli.feed_control_frame(&s_ctrl[n_s..]).unwrap();
+    (cli, srv)
+}
+
+fn feed_req_hdrs(cli: &mut H3Connection, srv: &mut H3Connection, sid: u64, hdrs: &[(&[u8], &[u8])], fin: bool) -> H3RequestHead {
+    let mut wire = Vec::new();
+    cli.encode_headers(sid, hdrs, &mut wire, None).unwrap();
+    let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(sid, &wire, fin).unwrap() else { panic!("expected RequestHeaders") };
+    head
+}
+
 #[test]
 fn masque_datagram_context_id_roundtrip_and_h3_composition() {
     let mut wire = Vec::new();
@@ -103,34 +122,23 @@ fn masque_connect_udp_uri_template_expansion_and_errors() {
 
 #[test]
 fn masque_end_to_end_connect_udp_and_connect_ip_over_h3_connection() {
-    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
-    let (mut cli, mut srv, mut c_ctrl, mut s_ctrl) = (H3Connection::new_client_established(cfg), H3Connection::new_established(cfg), Vec::new(), Vec::new());
-    cli.encode_local_control_stream(&mut c_ctrl).unwrap();
-    srv.encode_local_control_stream(&mut s_ctrl).unwrap();
-    let (_, n_c) = srv.open_uni_stream(2, &c_ctrl).unwrap();
-    srv.feed_control_frame(&c_ctrl[n_c..]).unwrap();
-    let (_, n_s) = cli.open_uni_stream(3, &s_ctrl).unwrap();
-    cli.feed_control_frame(&s_ctrl[n_s..]).unwrap();
-
+    let (mut cli, mut srv) = setup_masque_pair();
     let path = expand_connect_udp_template("/.well-known/masque/udp/{target_host}/{target_port}/", "192.0.2.6", 443).unwrap();
-    let resp_hdrs = masque_response_headers();
-    let (mut req0, mut resp0) = (Vec::new(), Vec::new());
-    cli.encode_headers(0, &connect_udp_request_headers(b"proxy.example", path.as_bytes()), &mut req0, None).unwrap();
-    let (H3Event::RequestHeaders { stream_id: 0, head, .. }, _) = srv.feed_request_frame(0, &req0, false).unwrap() else { panic!("expected RequestHeaders") };
+    let (resp_hdrs, mut resp) = (masque_response_headers(), Vec::new());
+    let head = feed_req_hdrs(&mut cli, &mut srv, 0, &connect_udp_request_headers(b"proxy.example", path.as_bytes()), false);
     assert_eq!(head.protocol(srv.header_scratch()), Some(PROTOCOL_CONNECT_UDP));
-    srv.encode_headers(0, &resp_hdrs, &mut resp0, None).unwrap();
-    cli.feed_response_frame(0, &resp0, false).unwrap();
+    srv.encode_headers(0, &resp_hdrs, &mut resp, None).unwrap();
+    cli.feed_response_frame(0, &resp, false).unwrap();
 
     let mut h3_masque_dg = Vec::new();
     encode_h3_masque_datagram(0, MASQUE_CONTEXT_ID_ZERO, b"dns-query", &mut h3_masque_dg).unwrap();
     let H3Event::Datagram { stream_id: 0, payload } = srv.feed_datagram(&h3_masque_dg).unwrap() else { panic!("expected Datagram") };
     assert_eq!(decode_masque_context_zero(payload).unwrap(), Some(b"dns-query".as_slice()));
 
-    let (mut req4, mut resp4) = (Vec::new(), Vec::new());
-    cli.encode_headers(4, &connect_ip_request_headers(b"vpn.example", b"/.well-known/masque/ip/*/*/"), &mut req4, None).unwrap();
-    srv.feed_request_frame(4, &req4, false).unwrap();
-    srv.encode_headers(4, &resp_hdrs, &mut resp4, None).unwrap();
-    cli.feed_response_frame(4, &resp4, false).unwrap();
+    feed_req_hdrs(&mut cli, &mut srv, 4, &connect_ip_request_headers(b"vpn.example", b"/.well-known/masque/ip/*/*/"), false);
+    resp.clear();
+    srv.encode_headers(4, &resp_hdrs, &mut resp, None).unwrap();
+    cli.feed_response_frame(4, &resp, false).unwrap();
 
     let assigned = [AssignedAddress { request_id: 0, addr: V4(10, 20, 30, 40), prefix_len: 32 }];
     let (mut assign_cap_wire, mut got_assigned) = (Vec::new(), Vec::new());
@@ -148,78 +156,44 @@ fn masque_end_to_end_connect_udp_and_connect_ip_over_h3_connection() {
 
 #[test]
 fn masque_and_ip_capsule_error_paths_return_specific_errors() {
-    // 1. Odd/unaligned stream ID for H3 MASQUE datagram (quarter stream ID must be bidi client stream, divisible by 4).
     let mut out = Vec::new();
-    assert_eq!(encode_h3_masque_datagram(1, MASQUE_CONTEXT_ID_ZERO, b"x", &mut out), Err(H3Error::IdError));
-    assert_eq!(encode_h3_masque_datagram(2, MASQUE_CONTEXT_ID_ZERO, b"x", &mut out), Err(H3Error::IdError));
-
-    // 2. Truncated/empty context ID in decode_masque_context_zero -> FrameError.
-    assert_eq!(decode_masque_context_zero(&[]), Err(H3Error::FrameError));
-    // Non-zero context ID returns Ok(None).
-    assert_eq!(decode_masque_context_zero(&[0x01, b'a', b'b']), Ok(None));
-
-    // 3. Malformed IP capsules (truncated / invalid IP version / bad prefix len) -> CapsuleError.
-    let bad_assign = marbhttp_h3::Capsule::Unknown { capsule_type: marbhttp_h3::CAPSULE_TYPE_ADDRESS_ASSIGN, value: &[0x00, 0x04, 10, 0] };
-    assert_eq!(decode_ip_capsule(bad_assign).err(), Some(H3Error::CapsuleError));
-    let bad_ver = marbhttp_h3::Capsule::Unknown { capsule_type: marbhttp_h3::CAPSULE_TYPE_ADDRESS_REQUEST, value: &[0x00, 0x05, 10, 0, 0, 1, 32] };
-    assert_eq!(decode_ip_capsule(bad_ver).err(), Some(H3Error::CapsuleError));
-    let bad_route = marbhttp_h3::Capsule::Unknown { capsule_type: marbhttp_h3::CAPSULE_TYPE_ROUTE_ADVERTISEMENT, value: &[0x04, 10, 0, 0, 1] };
-    assert_eq!(decode_ip_capsule(bad_route).err(), Some(H3Error::CapsuleError));
+    for bad_sid in [1u64, 2] {
+        assert_eq!(encode_h3_masque_datagram(bad_sid, MASQUE_CONTEXT_ID_ZERO, b"x", &mut out), Err(H3Error::IdError));
+    }
+    assert_eq!((decode_masque_context_zero(&[]), decode_masque_context_zero(&[0x01, b'a', b'b'])), (Err(H3Error::FrameError), Ok(None)));
+    for (capsule_type, value) in [(CAPSULE_TYPE_ADDRESS_ASSIGN, &[0x00, 0x04, 10, 0][..]), (CAPSULE_TYPE_ADDRESS_REQUEST, &[0x00, 0x05, 10, 0, 0, 1, 32]), (CAPSULE_TYPE_ROUTE_ADVERTISEMENT, &[0x04, 10, 0, 0, 1])] {
+        assert_eq!(decode_ip_capsule(Capsule::Unknown { capsule_type, value }).err(), Some(H3Error::CapsuleError));
+    }
 }
 
 #[test]
 fn masque_connect_udp_server_parser_roundtrips_ipv6_and_smuggling_guards() {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    // 1. Round-trips with expand_connect_udp_template across path, query, and reversed variable templates.
     let templates = ["/.well-known/masque/udp/{target_host}/{target_port}/", "/masque?h={target_host}&p={target_port}", "/udp/{target_port}/{target_host}"];
-    let cases = [
-        ("192.0.2.6", 443u16, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6)))),
-        ("2001:db8::1", 53, Some(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()))),
-        ("dns.example.com", 1, None),
-        ("sub-1.example.org", 65535, None),
-    ];
+    let cases = [("192.0.2.6", 443u16, Some(V4(192, 0, 2, 6))), ("2001:db8::1", 53, Some(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()))), ("dns.example.com", 1, None), ("sub-1.example.org", 65535, None)];
     for tpl in templates {
         for (host, port, expected_ip) in cases {
-            let expanded = expand_connect_udp_template(tpl, host, port).unwrap();
-            let parsed = parse_connect_udp_template(tpl, &expanded).unwrap();
-            assert_eq!(parsed, ConnectUdpTarget { host: host.to_string(), port });
-            assert_eq!(parsed.ip(), expected_ip);
+            let parsed = parse_connect_udp_template(tpl, &expand_connect_udp_template(tpl, host, port).unwrap()).unwrap();
+            assert_eq!((&parsed, parsed.ip()), (&ConnectUdpTarget { host: host.to_string(), port }, expected_ip));
         }
     }
 
-    // 2. Bracketed and percent-encoded IPv6 host forms normalize to canonical IPv6 address.
     let tpl = "/.well-known/masque/udp/{target_host}/{target_port}/";
     let p_br = parse_connect_udp_template(tpl, "/.well-known/masque/udp/[2001:db8::42]/443/").unwrap();
-    assert_eq!(p_br, ConnectUdpTarget { host: "2001:db8::42".to_string(), port: 443 });
-    assert_eq!(p_br.ip(), Some(IpAddr::V6("2001:db8::42".parse::<Ipv6Addr>().unwrap())));
-    let p_pct = parse_connect_udp_template(tpl, "/.well-known/masque/udp/%5B2001%3Adb8%3A%3A42%5D/443/").unwrap();
-    assert_eq!(p_pct, p_br);
+    assert_eq!((&p_br, p_br.ip()), (&ConnectUdpTarget { host: "2001:db8::42".to_string(), port: 443 }, Some(IpAddr::V6("2001:db8::42".parse::<Ipv6Addr>().unwrap()))));
+    assert_eq!(parse_connect_udp_template(tpl, "/.well-known/masque/udp/%5B2001%3Adb8%3A%3A42%5D/443/").unwrap(), p_br);
 
-    // 3. End-to-end parse_connect_udp_request over H3Connection.
-    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
-    let (mut cli, mut srv, mut c_ctrl, mut s_ctrl) = (H3Connection::new_client_established(cfg), H3Connection::new_established(cfg), Vec::new(), Vec::new());
-    cli.encode_local_control_stream(&mut c_ctrl).unwrap();
-    srv.encode_local_control_stream(&mut s_ctrl).unwrap();
-    let (_, n_c) = srv.open_uni_stream(2, &c_ctrl).unwrap();
-    srv.feed_control_frame(&c_ctrl[n_c..]).unwrap();
-    let (_, n_s) = cli.open_uni_stream(3, &s_ctrl).unwrap();
-    cli.feed_control_frame(&s_ctrl[n_s..]).unwrap();
+    let (mut cli, mut srv) = setup_masque_pair();
     let target_path = expand_connect_udp_template(tpl, "2001:db8::9", 8443).unwrap();
-    let mut req_wire = Vec::new();
-    cli.encode_headers(0, &connect_udp_request_headers(b"proxy.example", target_path.as_bytes()), &mut req_wire, None).unwrap();
-    let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(0, &req_wire, false).unwrap() else { panic!("expected RequestHeaders") };
+    let head = feed_req_hdrs(&mut cli, &mut srv, 0, &connect_udp_request_headers(b"proxy.example", target_path.as_bytes()), false);
     assert_eq!(parse_connect_udp_request(tpl, &head, srv.header_scratch()).unwrap(), ConnectUdpTarget { host: "2001:db8::9".to_string(), port: 8443 });
 
-    // Non-connect-udp requests (GET or connect-ip) are rejected.
-    let mut get_wire = Vec::new();
-    cli.encode_headers(4, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"proxy.example"), (b":path", target_path.as_bytes())], &mut get_wire, None).unwrap();
-    let (H3Event::RequestHeaders { head: get_head, .. }, _) = srv.feed_request_frame(4, &get_wire, true).unwrap() else { panic!("expected RequestHeaders") };
-    assert_eq!(parse_connect_udp_request(tpl, &get_head, srv.header_scratch()), Err(H3Error::InvalidPseudoHeader));
-    let mut ip_wire = Vec::new();
-    cli.encode_headers(8, &connect_ip_request_headers(b"proxy.example", target_path.as_bytes()), &mut ip_wire, None).unwrap();
-    let (H3Event::RequestHeaders { head: ip_head, .. }, _) = srv.feed_request_frame(8, &ip_wire, false).unwrap() else { panic!("expected RequestHeaders") };
-    assert_eq!(parse_connect_udp_request(tpl, &ip_head, srv.header_scratch()), Err(H3Error::InvalidPseudoHeader));
+    for (sid, hdrs, fin) in [
+        (4u64, &[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"proxy.example"), (b":path", target_path.as_bytes())][..], true),
+        (8, &connect_ip_request_headers(b"proxy.example", target_path.as_bytes())[..], false),
+    ] {
+        let h = feed_req_hdrs(&mut cli, &mut srv, sid, hdrs, fin);
+        assert_eq!(parse_connect_udp_request(tpl, &h, srv.header_scratch()), Err(H3Error::InvalidPseudoHeader));
+    }
 
     // 4. Duplicate/missing template variables rejected in both expand and parse; adjacent variables rejected in parse.
     for dup_tpl in [
