@@ -81,6 +81,7 @@ define_builder_struct! {
         wt_enabled: bool = false, "Whether to advertise draft-15 `SETTINGS_WT_ENABLED` (`0x2c7cf000`, default `false`)."; wt_max_sessions: u64 = 0, with_wt_max_sessions(clamp_varint_u64(wt_max_sessions)), "Maximum concurrent draft-15 WebTransport sessions (`SETTINGS_WT_MAX_SESSIONS` `0x14e9cd29`, default `0`, or `64` when enabled via [`Self::with_wt_enabled`], clamped to `MAX_VARINT`).";
         wt_initial_max_data: u64 = 0, with_wt_initial_max_data(clamp_varint_u64(wt_initial_max_data)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`, default `0`, clamped to `MAX_VARINT`)."; wt_initial_max_streams_uni: u64 = 0, with_wt_initial_max_streams_uni(clamp_varint_u64(wt_initial_max_streams_uni)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`, default `0`, clamped to `MAX_VARINT`).";
         wt_initial_max_streams_bidi: u64 = 0, with_wt_initial_max_streams_bidi(clamp_varint_u64(wt_initial_max_streams_bidi)), "Draft-15 `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (`0x2b65`, default `0`, clamped to `MAX_VARINT`).";
+        wt_max_buffered_streams: usize = 16, with_wt_max_buffered_streams, "Maximum concurrent early/reordered WebTransport uni/bidi streams buffered awaiting their parent `CONNECT` session (default `16`).";
         max_frame_payload_size: usize = 1_048_576, with_max_frame_payload_size(clamp_varint_usize(max_frame_payload_size)), "Maximum accepted single HTTP/3 frame payload length (default `1_048_576`, clamped to `MAX_VARINT`)."; max_concurrent_streams: u32 = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
         max_uni_streams: usize = 16, with_max_uni_streams, "Maximum concurrent tracked non-critical/pending unidirectional streams (default `16`)."; zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
         header_security: SecureConfig = SecureConfig::new().with_require_authority_or_host(true), with_header_security, "`marbhttp-header-secure` validation policy (defaults to RFC 9114 §4.3.1 `require_authority_or_host = true`)."; max_body: u64 = 16 * 1024 * 1024, with_max_body, "Maximum allowed request/response body size in bytes across `DATA` frames (default `16 MiB`).";
@@ -1498,9 +1499,13 @@ impl H3Connection {
     #[inline(never)]
     fn cleanup_ext_stream_cold(&mut self, id: u64) {
         let max_ab = self.metadata_cap().saturating_mul(2);
+        let cap = self.metadata_cap().max(1);
         if let Some(ext) = self.ext.as_deref_mut() {
+            let was_wt = ext.wt_sessions.contains(id) || ext.wt_pending_server_sessions.contains(id) || ext.wt_pending_client_sessions.contains(id);
             ext.close_wt_session(id, WT_BIDI_IN_FIN, WT_BIDI_OUT_FIN, max_ab);
-            ext.wt_closed_sessions.remove(id >> 2);
+            if was_wt && (id & 0x03) == 0 && id <= MAX_VARINT {
+                ext.wt_closed_sessions.insert_monotonic(id >> 2, cap);
+            }
             ext.ext_connect_pending.remove(id);
             ext.remove_capsule_reader(id);
             if let Some(v) = ext.wt_bidi_streams.remove(id) {
@@ -1613,8 +1618,11 @@ impl H3Connection {
                 self.init_wt_flow_control(stream_id);
             }
         } else {
+            let cap = self.metadata_cap().max(1);
             if let Some(ext) = self.ext.as_deref_mut() {
-                ext.wt_pending_server_sessions.remove(stream_id);
+                if ext.wt_pending_server_sessions.remove(stream_id) {
+                    ext.wt_closed_sessions.insert_monotonic(stream_id >> 2, cap);
+                }
                 ext.remove_capsule_reader(stream_id);
             }
             if !is_2xx && let Some(st) = self.streams.get_mut(stream_id) {
@@ -1631,14 +1639,29 @@ impl H3Connection {
         bail_if!(!ext.wt_sessions.contains(session_id) && !ext.wt_pending_server_sessions.contains(session_id) && used >= max_s, H3Error::MaxConcurrentStreamsExceeded);
         Ok(ext)
     }
+    #[inline]
+    fn mark_wt_session_closed(&mut self, stream_id: u64) {
+        if (stream_id & 0x03) == 0 && stream_id <= MAX_VARINT {
+            let cap = self.metadata_cap();
+            self.ext_mut().wt_closed_sessions.insert_monotonic(stream_id >> 2, cap);
+        }
+    }
     #[cold]
     #[inline(never)]
     fn on_server_wt_connect_cold(&mut self, stream_id: u64, fin: bool) -> Result<(), H3Error> {
-        if !fin {
-            let ext = self.check_wt_session_slot(stream_id)?;
-            if !ext.wt_sessions.contains(stream_id) {
-                ext.wt_pending_server_sessions.insert(stream_id);
+        if fin {
+            self.mark_wt_session_closed(stream_id);
+            return Ok(());
+        }
+        let ext = match self.check_wt_session_slot(stream_id) {
+            Ok(ext) => ext,
+            Err(err) => {
+                self.mark_wt_session_closed(stream_id);
+                return Err(err);
             }
+        };
+        if !ext.wt_sessions.contains(stream_id) {
+            ext.wt_pending_server_sessions.insert(stream_id);
         }
         Ok(())
     }
@@ -1657,9 +1680,17 @@ impl H3Connection {
     #[doc = "Removes `session_id` from active WebTransport sessions and aborts its tracked child streams."]
     pub fn close_webtransport_session(&mut self, session_id: u64) {
         let max_ab = self.metadata_cap().saturating_mul(2);
+        let cap = self.metadata_cap().max(1);
         if let Some(ext) = self.ext.as_deref_mut() {
             ext.close_wt_session(session_id, WT_BIDI_IN_FIN, WT_BIDI_OUT_FIN, max_ab);
+            if (session_id & 0x03) == 0 && session_id <= MAX_VARINT {
+                ext.wt_closed_sessions.insert_monotonic(session_id >> 2, cap);
+            }
         }
+    }
+    #[inline]
+    pub(crate) fn is_webtransport_session_closed(&self, session_id: u64) -> bool {
+        (session_id & 0x03) == 0 && session_id <= MAX_VARINT && self.ext.as_deref().is_some_and(|e| e.wt_closed_sessions.contains(session_id >> 2))
     }
     #[doc = "Marks an active WebTransport `session_id` as draining (e.g. upon sending or receiving `DRAIN_WEBTRANSPORT_SESSION`)."]
     pub fn drain_webtransport_session(&mut self, session_id: u64) {
@@ -1796,19 +1827,26 @@ impl H3Connection {
         ext.add_wt_child(session_id, stream_id);
         Ok(())
     }
+    #[inline]
+    pub(crate) fn bind_webtransport_uni_session(&mut self, stream_id: u64, session_id: u64) -> Result<(), H3Error> {
+        self.ensure_app_data()?;
+        bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != if self.config.role == H3Role::Server { 0x02 } else { 0x03 }, H3Error::IdError);
+        bail_if!(self.ext.as_deref().is_some_and(|e| e.wt_uni_streams.contains_key(stream_id)), H3Error::IdError);
+        bail_if!((session_id & 0x03) != 0 || !self.is_webtransport_session(session_id), H3Error::IdError);
+        bail_if!(self.ext.as_deref().is_some_and(|e| e.wt_uni_streams.len() >= self.config.max_uni_streams), H3Error::MaxConcurrentStreamsExceeded);
+        self.register_wt_inbound_stream(stream_id, session_id, WtFcMetric::Uni)
+    }
     #[doc = "Binds a peer-initiated WebTransport unidirectional stream (`0x54`) by decoding its `session_id` VarInt and validating it against active sessions."]
     pub fn bind_webtransport_uni_stream(&mut self, stream_id: u64, buf: &[u8]) -> Result<(u64, usize), H3Error> {
         self.ensure_app_data()?;
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != if self.config.role == H3Role::Server { 0x02 } else { 0x03 }, H3Error::IdError);
         bail_if!(self.ext.as_deref().is_some_and(|e| e.wt_uni_streams.contains_key(stream_id)), H3Error::IdError);
         let (session_id, n) = decode_varint(buf)?;
-        bail_if!((session_id & 0x03) != 0 || !self.is_webtransport_session(session_id), H3Error::IdError);
-        bail_if!(self.ext.as_deref().is_some_and(|e| e.wt_uni_streams.len() >= self.config.max_uni_streams), H3Error::MaxConcurrentStreamsExceeded);
-        self.register_wt_inbound_stream(stream_id, session_id, WtFcMetric::Uni)?;
+        self.bind_webtransport_uni_session(stream_id, session_id)?;
         Ok((session_id, n))
     }
-    #[doc = "Decodes and binds a WebTransport bidirectional stream signal header (`0x41` + `session_id`), validating against active sessions."]
-    pub fn feed_webtransport_bidi_header(&mut self, stream_id: u64, buf: &[u8]) -> Result<(u64, usize), H3Error> {
+    #[inline]
+    pub(crate) fn bind_webtransport_bidi_session(&mut self, stream_id: u64, session_id: u64) -> Result<(), H3Error> {
         self.ensure_app_data()?;
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != if self.config.role == H3Role::Server { 0x00 } else { 0x01 }, H3Error::IdError);
         bail_if!(
@@ -1821,10 +1859,16 @@ impl H3Connection {
                     || e.ext_connect_pending.contains(stream_id)),
             H3Error::IdError
         );
-        let (session_id, n) = decode_webtransport_bidi_header(buf)?;
-        bail_if!(!self.is_webtransport_session(session_id), H3Error::IdError);
+        bail_if!((session_id & 0x03) != 0 || !self.is_webtransport_session(session_id), H3Error::IdError);
         bail_if!(self.ext.as_deref().is_some_and(|e| e.wt_bidi_streams.len() >= self.metadata_cap()), H3Error::MaxConcurrentStreamsExceeded);
-        self.register_wt_inbound_stream(stream_id, session_id, WtFcMetric::Bidi)?;
+        self.register_wt_inbound_stream(stream_id, session_id, WtFcMetric::Bidi)
+    }
+    #[doc = "Decodes and binds a WebTransport bidirectional stream signal header (`0x41` + `session_id`), validating against active sessions."]
+    pub fn feed_webtransport_bidi_header(&mut self, stream_id: u64, buf: &[u8]) -> Result<(u64, usize), H3Error> {
+        self.ensure_app_data()?;
+        bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != if self.config.role == H3Role::Server { 0x00 } else { 0x01 }, H3Error::IdError);
+        let (session_id, n) = decode_webtransport_bidi_header(buf)?;
+        self.bind_webtransport_bidi_session(stream_id, session_id)?;
         Ok((session_id, n))
     }
     #[doc = "Encodes a client `MAX_PUSH_ID` frame into `out`, enforcing monotonic non-decreasing push IDs."]
@@ -2403,11 +2447,12 @@ impl H3Connection {
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         const LOWER_STACK_CAP: usize = 512;
         let mut stack_pairs: [(&[u8], &[u8]); N] = [(&[], &[]); N];
+        let mut sens_flags = [false; N];
         let mut lower_buf = [0u8; LOWER_STACK_CAP];
         let mut lower_fixups = [(0u16, 0u16, 0u16); N];
-        let (mut n, mut lower_len, mut fixup_len) = (prefix.len(), 0usize, 0usize);
+        let (mut n, mut lower_len, mut fixup_len, mut has_sensitive) = (prefix.len(), 0usize, 0usize, false);
         stack_pairs[..n].copy_from_slice(prefix);
-        for (name, value, known, _) in headers._iter_outbound() {
+        for (name, value, known, sensitive) in headers._iter_outbound() {
             if skip_host && known == Some(KnownHeader::Host) {
                 continue;
             }
@@ -2432,12 +2477,24 @@ impl H3Connection {
             } else {
                 stack_pairs[n] = (name, value);
             }
+            if sensitive {
+                sens_flags[n] = true;
+                has_sensitive = true;
+            }
             n += 1;
         }
         for &(idx, off, len) in &lower_fixups[..fixup_len] {
             stack_pairs[idx as usize].0 = &lower_buf[off as usize..(off as usize) + (len as usize)];
         }
-        self.encode_headers_checked(stream_id, &stack_pairs[..n], body_len, fin, out, encoder_stream_out)
+        if !has_sensitive {
+            return self.encode_headers_checked(stream_id, &stack_pairs[..n], body_len, fin, out, encoder_stream_out);
+        }
+        let mut stack_modes: [(&[u8], &[u8], IndexingMode); N] = [(&[], &[], IndexingMode::Indexed); N];
+        for i in 0..n {
+            let (k, v) = stack_pairs[i];
+            stack_modes[i] = (k, v, if sens_flags[i] { IndexingMode::NeverIndexed } else { IndexingMode::Indexed });
+        }
+        self.encode_headers_with_modes_checked(stream_id, &stack_modes[..n], body_len, fin, out, encoder_stream_out)
     }
     #[inline]
     fn encode_header_map_checked<S: ByteSink + ?Sized>(
@@ -2463,28 +2520,39 @@ impl H3Connection {
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         let mut lower_buf = Vec::new();
         let mut lower_fixups = Vec::new();
-        let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(prefix.len().saturating_add(headers.len()));
-        pairs.extend_from_slice(prefix);
-        for (name, value, known, _) in headers._iter_outbound() {
+        let mut pairs: Vec<(&[u8], &[u8], IndexingMode)> = Vec::with_capacity(prefix.len().saturating_add(headers.len()));
+        let mut has_sensitive = false;
+        pairs.extend(prefix.iter().map(|&(k, v)| (k, v, IndexingMode::Indexed)));
+        for (name, value, known, sensitive) in headers._iter_outbound() {
             if skip_host && known == Some(KnownHeader::Host) {
                 continue;
             }
             if skip_protocol && known.is_none() && name.eq_ignore_ascii_case(b":protocol") {
                 continue;
             }
+            let mode = if sensitive {
+                has_sensitive = true;
+                IndexingMode::NeverIndexed
+            } else {
+                IndexingMode::Indexed
+            };
             if known.is_none() && Self::has_ascii_upper(name) {
                 let start = lower_buf.len();
                 lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
                 lower_fixups.push((pairs.len(), start, lower_buf.len()));
-                pairs.push((&[], value));
+                pairs.push((&[], value, mode));
             } else {
-                pairs.push((name, value));
+                pairs.push((name, value, mode));
             }
         }
         for (idx, start, end) in lower_fixups {
             pairs[idx].0 = &lower_buf[start..end];
         }
-        self.encode_headers_checked(stream_id, &pairs, body_len, fin, out, encoder_stream_out)
+        if has_sensitive {
+            return self.encode_headers_with_modes_checked(stream_id, &pairs, body_len, fin, out, encoder_stream_out);
+        }
+        let plain: Vec<(&[u8], &[u8])> = pairs.iter().map(|&(k, v, _)| (k, v)).collect();
+        self.encode_headers_checked(stream_id, &plain, body_len, fin, out, encoder_stream_out)
     }
     #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
     pub fn encode_request_head<S: ByteSink + ?Sized>(
@@ -3013,9 +3081,20 @@ impl H3Connection {
             }
             self.control_frame_streak = 0;
             self.fast_flags &= !FAST_HAS_STREAK;
+            let cap = self.metadata_cap().max(1);
+            if let Some(ext) = self.ext.as_deref_mut()
+                && ext.wt_pending_client_sessions.remove(stream_id)
+            {
+                ext.wt_closed_sessions.insert_monotonic(stream_id >> 2, cap);
+            }
             self.remove_stream(stream_id);
         } else {
-            let is_wt = is_connect_tunnel && self.ext.as_deref_mut().is_some_and(|e| e.wt_pending_client_sessions.remove(stream_id));
+            let was_wt_pending = self.ext.as_deref_mut().is_some_and(|e| e.wt_pending_client_sessions.remove(stream_id));
+            let is_wt = is_connect_tunnel && was_wt_pending;
+            if was_wt_pending && !is_wt {
+                let cap = self.metadata_cap().max(1);
+                self.ext_mut().wt_closed_sessions.insert_monotonic(stream_id >> 2, cap);
+            }
             let is_ext = is_wt || (is_connect_tunnel && (self.ext.as_deref_mut().is_some_and(|e| e.ext_connect_pending.remove(stream_id)) || self.header_scratch().has_capsule_protocol()));
             if is_wt {
                 self.register_webtransport_session(stream_id)?;
@@ -3197,8 +3276,13 @@ impl H3Connection {
         if fin {
             st.finish_body()?;
         }
-        if !fin && is_wt_connect {
-            let _ = self.check_wt_session_slot(stream_id)?;
+        if is_wt_connect {
+            if fin {
+                self.mark_wt_session_closed(stream_id);
+            } else if let Err(err) = self.check_wt_session_slot(stream_id) {
+                self.mark_wt_session_closed(stream_id);
+                return Err(err);
+            }
         }
         if ric > 0 {
             self.emit_section_ack_cold(stream_id, ric)?;

@@ -166,3 +166,96 @@ fn masque_and_ip_capsule_error_paths_return_specific_errors() {
     let bad_route = marbhttp_h3::Capsule::Unknown { capsule_type: marbhttp_h3::CAPSULE_TYPE_ROUTE_ADVERTISEMENT, value: &[0x04, 10, 0, 0, 1] };
     assert_eq!(decode_ip_capsule(bad_route).err(), Some(H3Error::CapsuleError));
 }
+
+#[test]
+fn masque_connect_udp_server_parser_roundtrips_ipv6_and_smuggling_guards() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    // 1. Round-trips with expand_connect_udp_template across path, query, and reversed variable templates.
+    let templates = ["/.well-known/masque/udp/{target_host}/{target_port}/", "/masque?h={target_host}&p={target_port}", "/udp/{target_port}/{target_host}"];
+    let cases = [
+        ("192.0.2.6", 443u16, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6)))),
+        ("2001:db8::1", 53, Some(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()))),
+        ("dns.example.com", 1, None),
+        ("sub-1.example.org", 65535, None),
+    ];
+    for tpl in templates {
+        for (host, port, expected_ip) in cases {
+            let expanded = expand_connect_udp_template(tpl, host, port).unwrap();
+            let parsed = parse_connect_udp_template(tpl, &expanded).unwrap();
+            assert_eq!(parsed, ConnectUdpTarget { host: host.to_string(), port });
+            assert_eq!(parsed.ip(), expected_ip);
+        }
+    }
+
+    // 2. Bracketed and percent-encoded IPv6 host forms normalize to canonical IPv6 address.
+    let tpl = "/.well-known/masque/udp/{target_host}/{target_port}/";
+    let p_br = parse_connect_udp_template(tpl, "/.well-known/masque/udp/[2001:db8::42]/443/").unwrap();
+    assert_eq!(p_br, ConnectUdpTarget { host: "2001:db8::42".to_string(), port: 443 });
+    assert_eq!(p_br.ip(), Some(IpAddr::V6("2001:db8::42".parse::<Ipv6Addr>().unwrap())));
+    let p_pct = parse_connect_udp_template(tpl, "/.well-known/masque/udp/%5B2001%3Adb8%3A%3A42%5D/443/").unwrap();
+    assert_eq!(p_pct, p_br);
+
+    // 3. End-to-end parse_connect_udp_request over H3Connection.
+    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+    let (mut cli, mut srv, mut c_ctrl, mut s_ctrl) = (H3Connection::new_client_established(cfg), H3Connection::new_established(cfg), Vec::new(), Vec::new());
+    cli.encode_local_control_stream(&mut c_ctrl).unwrap();
+    srv.encode_local_control_stream(&mut s_ctrl).unwrap();
+    let (_, n_c) = srv.open_uni_stream(2, &c_ctrl).unwrap();
+    srv.feed_control_frame(&c_ctrl[n_c..]).unwrap();
+    let (_, n_s) = cli.open_uni_stream(3, &s_ctrl).unwrap();
+    cli.feed_control_frame(&s_ctrl[n_s..]).unwrap();
+    let target_path = expand_connect_udp_template(tpl, "2001:db8::9", 8443).unwrap();
+    let mut req_wire = Vec::new();
+    cli.encode_headers(0, &connect_udp_request_headers(b"proxy.example", target_path.as_bytes()), &mut req_wire, None).unwrap();
+    let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(0, &req_wire, false).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!(parse_connect_udp_request(tpl, &head, srv.header_scratch()).unwrap(), ConnectUdpTarget { host: "2001:db8::9".to_string(), port: 8443 });
+
+    // Non-connect-udp requests (GET or connect-ip) are rejected.
+    let mut get_wire = Vec::new();
+    cli.encode_headers(4, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"proxy.example"), (b":path", target_path.as_bytes())], &mut get_wire, None).unwrap();
+    let (H3Event::RequestHeaders { head: get_head, .. }, _) = srv.feed_request_frame(4, &get_wire, true).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!(parse_connect_udp_request(tpl, &get_head, srv.header_scratch()), Err(H3Error::InvalidPseudoHeader));
+    let mut ip_wire = Vec::new();
+    cli.encode_headers(8, &connect_ip_request_headers(b"proxy.example", target_path.as_bytes()), &mut ip_wire, None).unwrap();
+    let (H3Event::RequestHeaders { head: ip_head, .. }, _) = srv.feed_request_frame(8, &ip_wire, false).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!(parse_connect_udp_request(tpl, &ip_head, srv.header_scratch()), Err(H3Error::InvalidPseudoHeader));
+
+    // 4. Duplicate/missing template variables rejected in both expand and parse; adjacent variables rejected in parse.
+    for dup_tpl in [
+        "/.well-known/masque/udp/{target_host}/{target_host}/{target_port}/",
+        "/.well-known/masque/udp/{target_host}/{target_port}/{target_port}/",
+        "/.well-known/masque/udp/{target_host}/",
+        "/.well-known/masque/udp/{target_port}/",
+    ] {
+        assert_eq!(expand_connect_udp_template(dup_tpl, "example.com", 443), Err(H3Error::InvalidPseudoHeader));
+        assert_eq!(parse_connect_udp_template(dup_tpl, "/.well-known/masque/udp/example.com/443/"), Err(H3Error::InvalidPseudoHeader));
+    }
+    assert_eq!(parse_connect_udp_template("/.well-known/masque/udp/{target_host}{target_port}/", "/.well-known/masque/udp/example.com443/"), Err(H3Error::InvalidPseudoHeader));
+
+    // 5. Invalid ports, path smuggling, traversal, and malformed percent-encoding rejected.
+    for bad_target in [
+        "/.well-known/masque/udp/192.0.2.6/0/",
+        "/.well-known/masque/udp/192.0.2.6/65536/",
+        "/.well-known/masque/udp/192.0.2.6/0443/",
+        "/.well-known/masque/udp/192.0.2.6/443a/",
+        "/.well-known/masque/udp/192.0.2.6/+443/",
+        "/.well-known/masque/udp/192.0.2.6//",
+        "/.well-known/masque/udp/../443/",
+        "/.well-known/masque/udp/%2e%2e/443/",
+        "/.well-known/masque/udp/evil.com%2fadmin/443/",
+        "/.well-known/masque/udp/evil.com%3Ffoo=1/443/",
+        "/.well-known/masque/udp/evil.com%23frag/443/",
+        "/.well-known/masque/udp/user%40evil.com/443/",
+        "/.well-known/masque/udp/evil.com:80/443/",
+        "/.well-known/masque/udp/evil.com%00/443/",
+        "/.well-known/masque/udp/evil%2/443/",
+        "/.well-known/masque/udp/evil%ZZ/443/",
+        "/.well-known/masque/udp/[not-an-ipv6]/443/",
+        "/.well-known/masque/udp//443/",
+        "/other-prefix/192.0.2.6/443/",
+        "/.well-known/masque/udp/192.0.2.6/443/extra",
+    ] {
+        assert_eq!(parse_connect_udp_template(tpl, bad_target), Err(H3Error::InvalidPseudoHeader), "must reject {bad_target}");
+    }
+}

@@ -2024,4 +2024,90 @@ mod qpack_security {
         // Static name idx 0 (:authority), literal value with H=1, len=1, byte=0x00 (not valid Huffman EOS padding).
         assert_eq!(dec0.decode_field_section(&[0x00, 0x00, 0x50, 0x81, 0x00], &mut sc, 4096), Err(H3Error::InvalidHuffman));
     }
+
+    #[test]
+    fn qpack_header_map_sensitive_never_indexed_roundtrip_and_proxy_preservation() {
+        use marbhttp_header_secure::{RequestHead, ResponseHead};
+
+        let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+        let (mut cli, mut srv) = (H3Connection::new_client_established(cfg), H3Connection::new_established(cfg));
+        let (mut c_ctrl, mut s_ctrl) = (Vec::new(), Vec::new());
+        cli.encode_local_control_stream(&mut c_ctrl).unwrap();
+        srv.encode_local_control_stream(&mut s_ctrl).unwrap();
+        let (_, nc) = srv.open_uni_stream(2, &c_ctrl).unwrap();
+        srv.feed_control_frame(&c_ctrl[nc..]).unwrap();
+        let (_, ns) = cli.open_uni_stream(3, &s_ctrl).unwrap();
+        cli.feed_control_frame(&s_ctrl[ns..]).unwrap();
+
+        let mut req_head = RequestHead::new(b"GET", b"/vault").unwrap();
+        req_head.headers_mut().append(b"x-public-tag", b"cacheable-tag-v1").unwrap();
+        req_head.headers_mut().append_sensitive(b"x-custom-secret", b"super-secret-value-999").unwrap();
+
+        // Encode twice to exercise both cold and warm/cached QPACK paths with dynamic table enabled.
+        for sid in [0u64, 4u64] {
+            let (mut req_wire, mut enc_wire) = (Vec::new(), Vec::new());
+            cli.encode_request_head(sid, &req_head, b"https", Some(b"api.example"), &mut req_wire, Some(&mut enc_wire)).unwrap();
+            if !enc_wire.is_empty() {
+                srv.feed_qpack_encoder_stream(&enc_wire).unwrap();
+            }
+            // Sensitive custom header must NEVER be inserted into the dynamic table.
+            let dt = cli.encoder().dynamic_table();
+            let ic = dt.insert_count();
+            let dyn_entries: Vec<(Vec<u8>, Vec<u8>)> = (0..dt.len() as u64).filter_map(|i| dt.get_relative(ic, i).map(|(n, v)| (n.to_vec(), v.to_vec()))).collect();
+            assert!(!dyn_entries.iter().any(|(n, _)| n == b"x-custom-secret"), "sensitive header leaked into dynamic table: {dyn_entries:?}");
+
+            let (H3Event::RequestHeaders { .. }, _) = srv.feed_request_frame(sid, &req_wire, true).unwrap() else { panic!("expected RequestHeaders") };
+            let sc = srv.header_scratch();
+            let secret_ni = sc.iter_with_flags().find(|(n, _, _)| *n == b"x-custom-secret").expect("missing x-custom-secret").2;
+            let public_ni = sc.iter_with_flags().find(|(n, _, _)| *n == b"x-public-tag").expect("missing x-public-tag").2;
+            assert!(secret_ni, "x-custom-secret must be decoded with Never-Indexed (N=1)");
+            assert!(!public_ni, "x-public-tag must not be marked Never-Indexed");
+
+            let decoded_map = sc.to_header_map().unwrap();
+            let dbg = format!("{decoded_map:?}");
+            assert!(!dbg.contains("super-secret-value-999"), "Debug output leaked sensitive value: {dbg}");
+            assert!(dbg.contains("cacheable-tag-v1"), "Debug output should preserve non-sensitive value: {dbg}");
+
+            // Proxy forwarding hop: re-encode decoded_map on a second connection and verify N=1 + no dynamic insertion.
+            let (mut proxy_cli, mut upstream) = (H3Connection::new_client_established(cfg), H3Connection::new_established(cfg));
+            let (mut pc, mut uc) = (Vec::new(), Vec::new());
+            proxy_cli.encode_local_control_stream(&mut pc).unwrap();
+            upstream.encode_local_control_stream(&mut uc).unwrap();
+            let (_, npc) = upstream.open_uni_stream(2, &pc).unwrap();
+            upstream.feed_control_frame(&pc[npc..]).unwrap();
+            let (_, nuc) = proxy_cli.open_uni_stream(3, &uc).unwrap();
+            proxy_cli.feed_control_frame(&uc[nuc..]).unwrap();
+
+            let mut fwd_head = RequestHead::new(b"GET", b"/vault").unwrap();
+            *fwd_head.headers_mut() = decoded_map;
+            let (mut fwd_wire, mut fwd_enc) = (Vec::new(), Vec::new());
+            proxy_cli.encode_request_head(0, &fwd_head, b"https", Some(b"upstream.example"), &mut fwd_wire, Some(&mut fwd_enc)).unwrap();
+            if !fwd_enc.is_empty() {
+                upstream.feed_qpack_encoder_stream(&fwd_enc).unwrap();
+            }
+            let udt = proxy_cli.encoder().dynamic_table();
+            let uic = udt.insert_count();
+            let up_dyn: Vec<Vec<u8>> = (0..udt.len() as u64).filter_map(|i| udt.get_relative(uic, i).map(|(n, _)| n.to_vec())).collect();
+            assert!(!up_dyn.iter().any(|n| n == b"x-custom-secret"), "proxy leaked sensitive header into upstream dynamic table");
+            let (H3Event::RequestHeaders { .. }, _) = upstream.feed_request_frame(0, &fwd_wire, true).unwrap() else { panic!("expected upstream RequestHeaders") };
+            let usc = upstream.header_scratch();
+            let up_secret_ni = usc.iter_with_flags().find(|(n, _, _)| *n == b"x-custom-secret").expect("missing forwarded secret").2;
+            assert!(up_secret_ni, "proxy must preserve N=1 on forwarded sensitive header");
+        }
+
+        // Response path: encode_response_head with sensitive custom header preserves N=1 and Debug redaction.
+        let mut resp_head = ResponseHead::new(200).unwrap();
+        resp_head.headers_mut().append_sensitive(b"x-session-key", b"resp-secret-42").unwrap();
+        let (mut resp_wire, mut resp_enc) = (Vec::new(), Vec::new());
+        srv.encode_response_head(0, &resp_head, &mut resp_wire, Some(&mut resp_enc)).unwrap();
+        if !resp_enc.is_empty() {
+            cli.feed_qpack_encoder_stream(&resp_enc).unwrap();
+        }
+        let (H3Event::Response { .. }, _) = cli.feed_response_frame(0, &resp_wire, true).unwrap() else { panic!("expected Response") };
+        let csc = cli.header_scratch();
+        let r_ni = csc.iter_with_flags().find(|(n, _, _)| *n == b"x-session-key").expect("missing x-session-key").2;
+        assert!(r_ni);
+        let r_map = csc.to_header_map().unwrap();
+        assert!(!format!("{r_map:?}").contains("resp-secret-42"));
+    }
 }

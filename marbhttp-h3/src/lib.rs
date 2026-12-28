@@ -2,7 +2,7 @@
 //! state-machine layer (RFC 9000 / RFC 9001) with zero external runtime dependencies,
 //! `no_std` support, and integration with `marbhttp-header-secure`.
 //!
-//! Enable the optional `tokio-quiche` feature for QUIC transport integration via `TokioQuicheTransport` and [`H3TransportDriver`].
+//! Enable the optional `tokio-quiche` feature for `TokioQuicheTransport` or the optional pure-Rust `quinn-proto` feature for `QuinnProtoTransport` with [`H3TransportDriver`].
 //!
 //! # Quickstart: End-to-End 1-RTT HTTP/3 Request + `DATA` Verification
 //! ```
@@ -33,6 +33,8 @@
 #![deny(missing_docs)]
 
 extern crate alloc;
+#[cfg(feature = "quinn-proto")]
+extern crate std;
 #[macro_use]
 extern crate marbhttp_header_secure;
 
@@ -327,6 +329,8 @@ pub mod frame {
     pub const BIDI_STREAM_WEBTRANSPORT: u64 = 0x41;
     #[doc = "WebTransport over HTTP/3 `WT_SESSION_GONE` (`0x170d7b68`) stream error code."]
     pub const WT_SESSION_GONE: u64 = 0x170d7b68;
+    #[doc = "WebTransport over HTTP/3 `WT_BUFFERED_STREAM_REJECTED` (`0x3994bd84`) stream error code."]
+    pub const WT_BUFFERED_STREAM_REJECTED: u64 = 0x3994_bd84;
     #[doc = "RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`)."]
     pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
     #[doc = "WebTransport `CLOSE_WEBTRANSPORT_SESSION` capsule type identifier (`0x2843`)."]
@@ -1145,6 +1149,8 @@ pub use quic::*;
 #[cfg(feature = "tokio-quiche")]
 pub use transport::TokioQuicheTransport;
 pub use transport::{H3TransportDriver, QuicTransport, TransportEvent};
+#[cfg(feature = "quinn-proto")]
+pub use transport::{QuinnProtoError, QuinnProtoTransport};
 pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, validate_h3_trailers_allowlist, Framing, H3RequestHead, H3ResponseHead, RequestMethod};
 pub use varint::*;
 #[doc = "Alias for [`Framing`] for cross-crate disambiguation with `marbhttp-body::Framing`."]
