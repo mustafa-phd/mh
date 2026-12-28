@@ -790,6 +790,8 @@ pub(crate) fn parse_byte_ranges_fast_x86(input: &[u8], out: &mut [crate::range::
     }
     if input.len() <= 38 {
         dispatch_avx2!(return parse_byte_ranges_avx2_single(input, out));
+    }
+    if input.len() <= 38 {
         return parse_byte_ranges_sse2_single(input, out);
     }
     if input.len() >= 39 {
