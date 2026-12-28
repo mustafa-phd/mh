@@ -169,3 +169,76 @@ fn alloc_string_builder_helpers() {
     assert_eq!(ContentDispositionBuilder::inline().filename_utf8("naïve.txt").encode_to_string().unwrap(), "inline; filename*=UTF-8''na%C3%AFve.txt");
     assert_eq!(ContentDispositionBuilder::attachment().filename(b"\xff").encode_to_string().unwrap_err(), DispositionError::InvalidUtf8);
 }
+
+#[test]
+fn single_pass_builder_rollback_and_edge_cases() {
+    // MediaTypeBuilder: token prefix followed by quotes/backslashes/spaces, and rollback on CTL mid-value.
+    let mut buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut buf);
+    let mut mtb = MediaTypeBuilder::new(b"text", b"plain", &mut sink).unwrap();
+    mtb.param(b"quoted", br#"prefix_token "a\b" tail"#).unwrap();
+    let len_before = mtb.len();
+    assert_eq!(mtb.param(b"bad", b"prefix_token with space\r\nEvil: 1").unwrap_err(), MediaTypeBuildError::ControlChar);
+    assert_eq!(mtb.len(), len_before);
+    let n = mtb.finish();
+    assert_eq!(&buf[..n], br#"text/plain; quoted="prefix_token \"a\\b\" tail""#);
+
+    // ContentDispositionBuilder: rollback on CTL in filename_utf8 after valid filename.
+    let mut cd_buf = [0u8; 128];
+    let mut cd_sink = SliceSink::new(&mut cd_buf);
+    cd_sink.try_extend_from_slice(b"pfx:").unwrap();
+    assert_eq!(ContentDispositionBuilder::attachment().filename(b"ok.txt").filename_utf8("bad\r\n.txt").encode(&mut cd_sink), Err(DispositionError::ControlChar));
+    assert_eq!(cd_sink.as_slice(), b"pfx:");
+    assert_eq!(ContentDispositionBuilder::attachment().filename_utf8_with_lang("ok.txt", "en\r").encode(&mut cd_sink), Err(DispositionError::ControlChar));
+    assert_eq!(cd_sink.as_slice(), b"pfx:");
+
+    // QueryBuilder: rollback on CTL in value after valid key.
+    let mut q_buf = [0u8; 64];
+    let mut q_sink = SliceSink::new(&mut q_buf);
+    let mut qb = QueryBuilder::with_leading_question_mark(&mut q_sink);
+    qb.append_pair(b"a", b"1").unwrap();
+    assert_eq!(qb.append_pair(b"valid_key", b"prefix\nctl").unwrap_err(), QueryBuildError::ControlChar);
+    assert_eq!(qb.finish(), 4);
+    assert_eq!(&q_buf[..4], b"?a=1");
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn erased_bytesink_encoders_match_slice_and_vec() {
+    use marbhttp_header::cond::{encode_age, CacheControl, EntityTag, HttpDate, RetryAfter, Vary};
+    use marbhttp_header::media::{ContentEncoding, MediaType};
+    use marbhttp_header::range::IfRange;
+    use marbhttp_header::Allow;
+
+    fn run_all<S: ByteSink + ?Sized>(sink: &mut S) -> usize {
+        let mut total = 0usize;
+        total += Allow::parse(b"GET, POST").unwrap().encode(sink).unwrap();
+        total += encode_allow(&[Method::Get, Method::Head], sink).unwrap();
+        total += IfRange::parse(b"\"abc\"").unwrap().encode(sink).unwrap();
+        let dt = HttpDate::from_unix_secs(1_445_412_480).unwrap();
+        total += dt.encode(sink).unwrap();
+        total += RetryAfter::DelaySeconds(120).encode(sink).unwrap();
+        total += RetryAfter::Date(dt).encode(sink).unwrap();
+        total += EntityTag { weak: true, tag: b"v1" }.encode(sink).unwrap();
+        total += Vary::parse(b"Accept-Encoding, Origin").unwrap().encode(sink).unwrap();
+        total += Vary::Any.encode(sink).unwrap();
+        total += encode_age(3600, sink).unwrap();
+        total += CacheControl::parse(b"public, max-age=60").unwrap().encode(sink).unwrap();
+        total += MediaType::parse(b"text/plain; charset=utf-8").unwrap().encode(sink).unwrap();
+        total += ContentEncoding::parse(b"gzip, br").unwrap().encode(sink).unwrap();
+        total += encode_content_encoding(&[ContentCoding::Zstd, ContentCoding::Gzip], sink).unwrap();
+        total += ContentDispositionBuilder::attachment().filename(b"a.txt").filename_utf8("é.txt").encode(sink).unwrap();
+        total += encode_rfc8187_utf8("é.txt", Some("fr"), sink).unwrap();
+        total += encode_query_pairs(&[(b"k", b"a b")], sink).unwrap();
+        total += encode_media_type(b"application", b"json", &[(b"charset", b"utf-8")], sink).unwrap();
+        total
+    }
+
+    let mut raw = [0u8; 512];
+    let mut slice_sink = SliceSink::new(&mut raw);
+    let mut vec_sink = Vec::new();
+    let n1 = run_all(&mut slice_sink);
+    let n2 = run_all(&mut vec_sink);
+    assert_eq!(n1, n2);
+    assert_eq!(slice_sink.as_slice(), vec_sink.as_slice());
+}
