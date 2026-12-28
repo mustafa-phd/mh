@@ -1920,10 +1920,6 @@ impl MultipartEncoder {
         self.start_part_checked_kv(headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl))
     }
     #[inline(always)]
-    fn ctl_only(_: &[u8], _: bool, ok: bool) -> Result<(), ME> {
-        ok.then_some(()).ok_or(ME::InvalidField)
-    }
-    #[inline(always)]
     fn ctl_only_kv(_: &[u8], _: &[u8], tok: Option<bool>, ok: bool) -> Result<(), ME> {
         tok.ok_or(ME::InvalidField)?;
         ok.then_some(()).ok_or(ME::InvalidField)
@@ -1957,31 +1953,25 @@ impl MultipartEncoder {
             Ok(())
         })
     }
-    #[inline(always)]
-    fn emit_form_part<'a, S: ByteSink + ?Sized>(
-        &mut self, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
-        write_cd: impl FnMut(&mut BatchSink<'_>) -> Result<(), ME>,
-    ) -> Result<usize, ME> {
-        self.emit_form_part_kv(content_type, extra_headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl), write_cd)
-    }
     #[inline(never)]
-    fn emit_form_part_fast_dyn(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, ME> {
+    fn emit_form_part_fast_dyn(&mut self, name: &[u8], filename: Option<&[u8]>, utf8_ext: bool, content_type: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, ME> {
         bail_if!(self.is_finished(), ME::AlreadyFinished);
         bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
-        let (fn_pre, fn_val, fn_suf) = match filename {
-            Some(f) => (b"; filename=\"".as_slice(), f, b"\"".as_slice()),
-            None => (b"".as_slice(), b"".as_slice(), b"".as_slice()),
+        let (fn_pre, fn_val, fn_ext_pre, fn_ext_val, fn_suf) = match (filename, utf8_ext) {
+            (Some(f), true) => (b"; filename=\"".as_slice(), f, b"\"; filename*=UTF-8''".as_slice(), f, b"".as_slice()),
+            (Some(f), false) => (b"; filename=\"".as_slice(), f, b"".as_slice(), b"".as_slice(), b"\"".as_slice()),
+            (None, _) => (b"".as_slice(), b"".as_slice(), b"".as_slice(), b"".as_slice(), b"".as_slice()),
         };
         let (ct_pre, ct_val) = match content_type {
             Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
             None => (b"".as_slice(), b"".as_slice()),
         };
-        let n = write_segments_dyn(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"", fn_pre, fn_val, fn_suf, ct_pre, ct_val, b"\r\n\r\n"])?;
+        let n = write_segments_dyn(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"", fn_pre, fn_val, fn_ext_pre, fn_ext_val, fn_suf, ct_pre, ct_val, b"\r\n\r\n"])?;
         self.commit_part(n)
     }
     #[inline(always)]
-    fn emit_form_part_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
-        self.emit_form_part_fast_dyn(name, filename, content_type, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+    fn emit_form_part_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, utf8_ext: bool, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
+        self.emit_form_part_fast_dyn(name, filename, utf8_ext, content_type, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[inline]
     pub(crate) fn start_form_part_checked_kv<'a, S: ByteSink + ?Sized>(
@@ -2001,7 +1991,7 @@ impl MultipartEncoder {
             });
         }
         bail_if!(!is_safe_quoted_param(name) || filename.is_some_and(|f| !is_safe_quoted_param(f)), ME::InvalidField);
-        self.emit_form_part_fast(name, filename, content_type, out)
+        self.emit_form_part_fast(name, filename, false, content_type, out)
     }
     #[doc(hidden)]
     #[inline]
@@ -2065,17 +2055,8 @@ impl MultipartEncoder {
         if first_extra.is_none() {
             if let Some(fb) = filename_utf8.map(str::as_bytes) {
                 if Self::attr_char_prefix(fb) == fb.len() {
-                    bail_if!(self.is_finished(), ME::AlreadyFinished);
-                    bail_if!(!is_safe_quoted_param(name) || content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
-                    let (ct_pre, ct_val) = match content_type {
-                        Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
-                        None => (b"".as_slice(), b"".as_slice()),
-                    };
-                    let n = write_segments(
-                        out,
-                        &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"; filename=\"", fb, b"\"; filename*=UTF-8''", fb, ct_pre, ct_val, b"\r\n\r\n"],
-                    )?;
-                    return self.commit_part(n);
+                    bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
+                    return self.emit_form_part_fast(name, Some(fb), true, content_type, out);
                 }
             } else {
                 return self.start_form_part_checked_kv(name, None, content_type, core::iter::empty(), out, check);
@@ -2171,17 +2152,17 @@ impl MultipartEncoder {
         let q: &[u8] = if self.needs_quotes() { b"\"" } else { b"" };
         write_segments(out, &[b"multipart/form-data; boundary=", q, self.boundary(), q])
     }
-    #[doc(hidden)]
     #[inline]
-    pub fn start_form_part_escaped_checked<'a, S: ByteSink + ?Sized>(
-        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+    fn start_form_part_escaped_checked_kv<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+        check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut extra = extra_headers.into_iter();
         let first_extra = extra.next();
         if first_extra.is_none() && is_safe_quoted_param(name) && filename.is_none_or(is_safe_quoted_param) {
-            return self.emit_form_part_fast(name, filename, content_type, out);
+            return self.emit_form_part_fast(name, filename, false, content_type, out);
         }
-        self.emit_form_part(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
+        self.emit_form_part_kv(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
             push_escaped_quoted(name, b)?;
             b.push(b"\"")?;
             if let Some(f) = filename {
@@ -2192,11 +2173,19 @@ impl MultipartEncoder {
             Ok(())
         })
     }
+    #[doc(hidden)]
+    #[inline]
+    pub fn start_form_part_escaped_checked<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+        mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+    ) -> Result<usize, ME> {
+        self.start_form_part_escaped_checked_kv(name, filename, content_type, extra_headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl))
+    }
     #[doc = "Starts a `multipart/form-data` part, safely backslash-escaping `\"` and `\\` in `name` and `filename` while rejecting control characters."]
     pub fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, ME> {
-        self.start_form_part_escaped_checked(name, filename, content_type, extra_headers, out, Self::ctl_only)
+        self.start_form_part_escaped_checked_kv(name, filename, content_type, extra_headers, out, Self::ctl_only_kv)
     }
     #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/form-data` payload matching [`Self::start_form_part`] / [`Self::start_form_part_escaped`] + [`Self::write_body`] + [`Self::finish`]."]
     pub const fn form_data_wire_len(boundary: &[u8], parts: &[FormPartSpec<'_>]) -> Option<u64> {
@@ -3122,26 +3111,30 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> MultipartWriter<W, E> {
     pub fn start_byterange_part(&mut self, content_type: &[u8], start: u64, end: u64, total: u64) -> Result<MultipartPartWriter<'_, W, E>, MultipartWriteError> {
         self.flush_part(|e, s| e.start_byterange_part(content_type, start, end, total, s))
     }
-    #[doc = "Convenience helper writing a complete `multipart/form-data` field (`name` and `value`)."]
-    pub fn write_form_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), MultipartWriteError> {
-        self.ensure_valid_boundary()?;
-        if value.len() <= 256 {
-            return crate::io::run_vec_flush_sink::<_, MultipartWriteError, ME, _>(&mut self.writer, &mut self.scratch, |s| {
-                self.encoder.start_form_part(name, None, None, [], s)?;
-                self.encoder.write_body(value, s)?;
-                Ok(())
-            });
-        }
-        crate::io::run_vec_flush_sink::<_, MultipartWriteError, ME, _>(&mut self.writer, &mut self.scratch, |s| {
-            self.encoder.start_form_part(name, None, None, [], s)?;
-            Ok(())
-        })?;
+    #[inline]
+    fn write_body_direct(&mut self, buf: &[u8]) -> Result<usize, MultipartWriteError> {
         let mut sink = crate::io::DirectWriteSink::new(&mut self.writer);
-        let res = self.encoder.write_body(value, &mut sink);
+        let res = self.encoder.write_body(buf, &mut sink);
         if let Some(e) = sink.take_io_err() {
             return Err(MultipartWriteError::Io(e));
         }
-        res.map(|_| ()).map_err(MultipartWriteError::Multipart)
+        res.map_err(MultipartWriteError::Multipart)
+    }
+    #[doc = "Convenience helper writing a complete `multipart/form-data` field (`name` and `value`)."]
+    pub fn write_form_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), MultipartWriteError> {
+        self.ensure_valid_boundary()?;
+        let inline = value.len() <= 256;
+        crate::io::run_vec_flush_sink::<_, MultipartWriteError, ME, _>(&mut self.writer, &mut self.scratch, |s| {
+            self.encoder.start_form_part(name, None, None, [], s)?;
+            if inline {
+                self.encoder.write_body(value, s)?;
+            }
+            Ok(())
+        })?;
+        if !inline {
+            self.write_body_direct(value)?;
+        }
+        Ok(())
     }
     #[doc = "Writes the closing `--boundary--\\r\\n` delimiter and returns the underlying writer `W`."]
     pub fn finish(mut self) -> Result<W, MultipartWriteError> {
@@ -3162,12 +3155,10 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> std::io::Write for MultipartP
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut sink = crate::io::DirectWriteSink::new(&mut self.writer.writer);
-        let res = self.writer.encoder.write_body(buf, &mut sink);
-        if let Some(e) = sink.take_io_err() {
-            return Err(e);
-        }
-        res.map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+        self.writer.write_body_direct(buf).map_err(|e| match e {
+            MultipartWriteError::Io(io_e) => io_e,
+            MultipartWriteError::Multipart(mp_e) => std::io::Error::new(std::io::ErrorKind::InvalidInput, mp_e),
+        })
     }
     #[inline]
     fn flush(&mut self) -> std::io::Result<()> {
@@ -3230,16 +3221,15 @@ mod body_builder {
             MultipartKind::FormData => b"multipart/form-data; boundary=".as_slice(),
             MultipartKind::ByteRanges => b"multipart/byteranges; boundary=".as_slice(),
         };
-        let b = encoder.boundary();
-        let needs_q = super::boundary_needs_quotes(b);
-        let mut out = Vec::with_capacity(prefix.len() + b.len() + if needs_q { 2 } else { 0 });
+        let (b, q) = (encoder.boundary(), super::boundary_needs_quotes(encoder.boundary()));
+        let mut out = Vec::with_capacity(prefix.len() + b.len() + if q { 2 } else { 0 });
         out.extend_from_slice(prefix);
-        if needs_q {
+        if q {
             out.push(b'"');
-            out.extend_from_slice(b);
+        }
+        out.extend_from_slice(b);
+        if q {
             out.push(b'"');
-        } else {
-            out.extend_from_slice(b);
         }
         String::from_utf8(out).unwrap_or_default()
     }

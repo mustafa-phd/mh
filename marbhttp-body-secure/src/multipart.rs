@@ -157,9 +157,14 @@ impl SecureMultipartEncoder {
         }
     }
     #[inline(always)]
-    fn with_policy<R>(&mut self, f: impl FnOnce(&mut MultipartEncoder, fn(&[u8], bool, bool, bool, usize) -> Result<(), MultipartError>, bool, usize) -> Result<R, MultipartError>) -> Result<R, MultipartError> {
+    fn with_policy_sink<S: ByteSink + ?Sized>(
+        &mut self, out: &mut S, f: impl FnOnce(&mut MultipartEncoder, &mut dyn ByteSink, &mut dyn FnMut(&[u8], bool, bool) -> Result<(), MultipartError>) -> Result<usize, MultipartError>,
+    ) -> Result<usize, MultipartError> {
         self.check_boundary()?;
-        f(&mut self.inner, check_part_policy, self.strict_no_underscores, self.max_header_name)
+        let (u, m) = (self.strict_no_underscores, self.max_header_name);
+        let mut sink = marbhttp_header_secure::binary_http::as_dyn_sink(out);
+        let mut chk = |n: &[u8], has_us: bool, ok: bool| check_part_policy(n, has_us, ok, u, m);
+        f(&mut self.inner, &mut sink, &mut chk)
     }
     crate::delegate_methods!(inner => const boundary(&self) -> &[u8] : "Returns the validated boundary bytes."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; const is_finished(&self) -> bool : "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`."; const content_type_len(&self) -> usize : "Returns the exact byte length of the formatted `multipart/form-data; boundary=...` header value."; mut reset(&mut self) -> () : "Resets the encoder for reuse with the same boundary and policy.";);
     #[inline(never)]
@@ -175,32 +180,28 @@ impl SecureMultipartEncoder {
     #[doc = "Starts a generic multipart part after validating every header against the security policy."]
     #[inline(always)]
     pub fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> {
-        let mut sink = marbhttp_header_secure::binary_http::as_dyn_sink(out);
-        self.with_policy(|enc, chk, u, m| enc.start_part_checked(headers, &mut sink as &mut dyn ByteSink, |n, has_us, ok| chk(n, has_us, ok, u, m)))
+        self.with_policy_sink(out, |enc, sink, chk| enc.start_part_checked(headers, sink, chk))
     }
     #[doc = "Starts a `multipart/form-data` part after validating any extra headers against the security policy."]
     #[inline(always)]
     pub fn start_form_part<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, MultipartError> {
-        let mut sink = marbhttp_header_secure::binary_http::as_dyn_sink(out);
-        self.with_policy(|enc, chk, u, m| enc.start_form_part_checked(name, filename, content_type, extra_headers, &mut sink as &mut dyn ByteSink, |n, has_us, ok| chk(n, has_us, ok, u, m)))
+        self.with_policy_sink(out, |enc, sink, chk| enc.start_form_part_checked(name, filename, content_type, extra_headers, sink, chk))
     }
     #[doc = "Starts a `multipart/form-data` part, safely escaping `\"` and `\\` in `name` and `filename`, after validating any extra headers against the security policy."]
     #[inline(always)]
     pub fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, MultipartError> {
-        let mut sink = marbhttp_header_secure::binary_http::as_dyn_sink(out);
-        self.with_policy(|enc, chk, u, m| enc.start_form_part_escaped_checked(name, filename, content_type, extra_headers, &mut sink as &mut dyn ByteSink, |n, has_us, ok| chk(n, has_us, ok, u, m)))
+        self.with_policy_sink(out, |enc, sink, chk| enc.start_form_part_escaped_checked(name, filename, content_type, extra_headers, sink, chk))
     }
     #[doc = "Starts a `multipart/form-data` part emitting an RFC 8187 `filename*=UTF-8''...` parameter after validating any extra headers against the security policy."]
     #[inline(always)]
     pub fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, MultipartError> {
-        let mut sink = marbhttp_header_secure::binary_http::as_dyn_sink(out);
-        self.with_policy(|enc, chk, u, m| enc.start_form_part_utf8_checked(name, filename_utf8, content_type, extra_headers, &mut sink as &mut dyn ByteSink, |n, has_us, ok| chk(n, has_us, ok, u, m)))
+        self.with_policy_sink(out, |enc, sink, chk| enc.start_form_part_utf8_checked(name, filename_utf8, content_type, extra_headers, sink, chk))
     }
     #[inline(never)]
     fn start_byterange_part_dyn(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut dyn ByteSink) -> Result<usize, MultipartError> {

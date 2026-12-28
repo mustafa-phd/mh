@@ -50,25 +50,18 @@ mod alloc_tests {
         let wire = drain_body_data(body.boxed()).unwrap();
         assert!(wire.windows(16).any(|w| w == b"X-Digest: sha256"));
 
-        // CRLF injection in header value rejected.
-        assert_eq!(
-            MultipartBodyBuilder::<core::convert::Infallible>::new(b"b").unwrap().field_with_headers(b"k", b"v", [(b"X-Test".as_slice(), b"ok\r\nEvil: 1".as_slice())]).unwrap_err(),
-            MultipartError::ForbiddenHeader
-        );
-
-        // CRLF / invalid token in header name rejected.
-        assert_eq!(MultipartBodyBuilder::<core::convert::Infallible>::new(b"b").unwrap().field_with_headers(b"k", b"v", [(b"X-Bad\r\nName".as_slice(), b"1".as_slice())]).unwrap_err(), MultipartError::MalformedHeader);
-
-        // Underscore in header name rejected by default strict_no_underscores = true.
-        assert_eq!(MultipartBodyBuilder::<core::convert::Infallible>::new(b"b").unwrap().field_with_headers(b"k", b"v", [(b"X_Custom".as_slice(), b"1".as_slice())]).unwrap_err(), MultipartError::ForbiddenHeader);
+        // Header injection, malformed token, and strict underscore rejections.
+        let mk_b = |bnd: &[u8], cfg: SecureMultipartConfig| SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(bnd, cfg).unwrap();
+        for (k, v, err) in
+            [(b"X-Test".as_slice(), b"ok\r\nEvil: 1".as_slice(), MultipartError::ForbiddenHeader), (b"X-Bad\r\nName", b"1", MultipartError::MalformedHeader), (b"X_Custom", b"1", MultipartError::ForbiddenHeader)]
+        {
+            assert_eq!(MultipartBodyBuilder::<core::convert::Infallible>::new(b"b").unwrap().field_with_headers(b"k", b"v", [(k, v)]).unwrap_err(), err);
+        }
 
         // Obfuscated framing header rejected even when strict_no_underscores = false.
         let relaxed = SecureMultipartConfig::new().with_strict_no_underscores(false);
-        assert!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", relaxed).unwrap().field_with_headers(b"k", b"v", [(b"X_Custom".as_slice(), b"1".as_slice())]).is_ok());
-        assert_eq!(
-            SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", relaxed).unwrap().field_with_headers(b"k", b"v", [(b"Content_Length".as_slice(), b"5".as_slice())]).unwrap_err(),
-            MultipartError::ForbiddenHeader
-        );
+        assert!(mk_b(b"b", relaxed).field_with_headers(b"k", b"v", [(b"X_Custom".as_slice(), b"1".as_slice())]).is_ok());
+        assert_eq!(mk_b(b"b", relaxed).field_with_headers(b"k", b"v", [(b"Content_Length".as_slice(), b"5".as_slice())]).unwrap_err(), MultipartError::ForbiddenHeader);
 
         // Quote/CRLF injection in part name and filename rejected.
         assert_eq!(MultipartBodyBuilder::<core::convert::Infallible>::new(b"b").unwrap().field(b"bad\"name", b"v").unwrap_err(), MultipartError::InvalidField);
@@ -85,34 +78,19 @@ mod alloc_tests {
             .with_max_total_header_bytes(24);
         assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"12345", tight).unwrap_err(), MultipartError::InvalidBoundary);
         assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::from_random_bytes_with_config([1u8; 30], tight).unwrap_err(), MultipartError::InvalidBoundary);
-        assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"1234", tight).unwrap().field(b"a", b"1").unwrap().field(b"b", b"2").unwrap_err(), MultipartError::TooManyParts);
-        assert_eq!(
-            SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"1234", tight)
-                .unwrap()
-                .field_with_headers(b"a", b"1", [(b"X-A".as_slice(), b"1".as_slice()), (b"X-B".as_slice(), b"2".as_slice())])
-                .unwrap_err(),
-            MultipartError::TooManyHeaders
-        );
-        assert_eq!(
-            SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"1234", tight).unwrap().field_with_headers(b"a", b"1", [(b"X-LongName".as_slice(), b"1".as_slice())]).unwrap_err(),
-            MultipartError::ForbiddenHeader
-        );
+        assert_eq!(mk_b(b"1234", tight).field(b"a", b"1").unwrap().field(b"b", b"2").unwrap_err(), MultipartError::TooManyParts);
+        for (hdrs, err) in [
+            ([(b"X-A".as_slice(), b"1".as_slice()), (b"X-B", b"2")].as_slice(), MultipartError::TooManyHeaders),
+            (&[(b"X-LongName", b"1")], MultipartError::ForbiddenHeader),
+            (&[(b"X-A", b"01234567890123456789")], MultipartError::HeaderLineTooLong),
+        ] {
+            assert_eq!(mk_b(b"1234", tight).field_with_headers(b"a", b"1", hdrs.iter().copied()).unwrap_err(), err);
+        }
         // Single-pass header byte budget enforcement across multiple parts and stream_part_with_headers.
-        assert_eq!(
-            SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"1234", tight).unwrap().field_with_headers(b"a", b"1", [(b"X-A".as_slice(), b"01234567890123456789".as_slice())]).unwrap_err(),
-            MultipartError::HeaderLineTooLong
-        );
         let tight_bytes = SecureMultipartConfig::new().with_max_header_bytes_per_part(24).with_max_total_header_bytes(32);
+        assert_eq!(mk_b(b"1234", tight_bytes).field_with_headers(b"a", b"1", [(b"X-A".as_slice(), b"12345678".as_slice()), (b"X-B", b"12345678")]).unwrap_err(), MultipartError::HeaderBytesTooLarge);
         assert_eq!(
-            SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"1234", tight_bytes)
-                .unwrap()
-                .field_with_headers(b"a", b"1", [(b"X-A".as_slice(), b"12345678".as_slice()), (b"X-B".as_slice(), b"12345678".as_slice())])
-                .unwrap_err(),
-            MultipartError::HeaderBytesTooLarge
-        );
-        assert_eq!(
-            SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"1234", tight_bytes)
-                .unwrap()
+            mk_b(b"1234", tight_bytes)
                 .field_with_headers(b"a", b"1", [(b"X-A".as_slice(), b"123456789012".as_slice())])
                 .unwrap()
                 .stream_part_with_headers(b"b", None, None, [(b"X-B".as_slice(), b"123456789012".as_slice())], Full::new(b"x"))
@@ -160,13 +138,14 @@ mod clock;
 #[cfg(feature = "std")]
 mod std_tests {
     use core::time::Duration;
-    use std::io::{self, Cursor, ErrorKind, Read, Write};
+    use std::io::{self, Cursor, ErrorKind, Read};
 
-    use marbhttp_body_secure::codec::{CodecError, CodecWriter, GzipEncoder, ZlibEncoder};
+    use marbhttp_body_secure::codec::{CodecError, GzipEncoder, ZlibEncoder};
     use marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutError, TimeoutReader};
     use marbhttp_body_secure::{SecureBodyConfig, SecureDecompressionConfig};
 
     use super::clock::CountingClock as TestClock;
+    use super::codec_driver::codec_all;
     use super::io_err::assert_io_err;
 
     struct WouldBlockReader {
@@ -258,12 +237,7 @@ mod std_tests {
     }
 
     fn compress_deflate_gzip(data: &[u8]) -> Vec<u8> {
-        let mut zw = CodecWriter::<_, _, 8192>::new(Vec::new(), ZlibEncoder::new());
-        zw.write_all(data).unwrap();
-        let zl = zw.finish().unwrap();
-        let mut gw = CodecWriter::<_, _, 8192>::new(Vec::new(), GzipEncoder::new());
-        gw.write_all(&zl).unwrap();
-        gw.finish().unwrap()
+        codec_all(GzipEncoder::new(), &codec_all(ZlibEncoder::new(), data).unwrap()).unwrap()
     }
 
     #[test]

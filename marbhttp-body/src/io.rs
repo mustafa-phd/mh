@@ -574,12 +574,15 @@ where
             return Ok(());
         }
         dst.reserve(rem.min(256 * 1024) as usize);
-        let (base, res) = (dst.len(), (&mut self.inner).take(rem).read_to_end(dst));
-        self.decoder.advance_direct(dst.len() - base);
-        match res {
-            Ok(_) if self.decoder.is_done() => Ok(()),
-            Ok(_) => self.finish_eof_io(),
-            Err(e) => Err(e),
+        let mut unused = 0u64;
+        self.read_direct_into::<false>(dst, rem, &mut unused).map_err(|e| match e {
+            LimitedError::Inner(io_err) => io_err,
+            LimitedError::LimitExceeded(lim) => to_io_err(ErrorKind::InvalidData, lim),
+        })?;
+        if self.decoder.is_done() {
+            Ok(())
+        } else {
+            self.finish_eof_io()
         }
     }
     #[inline]

@@ -796,7 +796,7 @@ impl marbhttp_body::EncodePolicy for SecureEncodePolicy {
         check_outbound_trailer(count, total_bytes, name, value, has_us, self.limits, self.allowlist_ref())
     }
 }
-impl_default!(SecureAllowlistEncodePolicy<'_> => Self::new(SC::new(), None); SecureEncodePolicy => Self::new(SC::new()); ChunkedEncoder => Self::new(););
+impl_default!(SecureAllowlistEncodePolicy<'_> => Self::new(SC::new(), None); SecureEncodePolicy => Self::new(SC::new()); ChunkedEncoder => Self::new(); SecureNdjsonConfig => Self::new(); SecureDecompressionConfig => Self::new(););
 #[cold]
 #[inline(never)]
 fn validate_large_allowlist(allowlist: &[&[u8]]) -> Result<(), EncodeError> {
@@ -1027,12 +1027,6 @@ impl SecureNdjsonConfig {
         marbhttp_body::ndjson::NdjsonWriter::new(writer, self.encoder())
     }
 }
-impl Default for SecureNdjsonConfig {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
 #[doc = "Hardened streaming decompression-bomb guard configuration with conservative output, expansion-ratio, and encoding-stack depth caps."]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1111,11 +1105,5 @@ impl SecureDecompressionConfig {
     #[inline]
     pub fn deflate_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::DeflateDecoder>> {
         marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::DeflateDecoder::new()))
-    }
-}
-impl Default for SecureDecompressionConfig {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
     }
 }
