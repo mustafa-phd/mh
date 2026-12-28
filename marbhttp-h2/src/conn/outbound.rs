@@ -247,14 +247,24 @@ impl H2Connection {
     }
 
     /// Encodes an RFC 9218 `PRIORITY_UPDATE` frame (`0x10`) into `out` (client role only).
+    #[inline(always)]
     pub fn send_priority_update(&mut self, prioritized_element_id: u32, priority_field_value: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_priority_update_dyn(prioritized_element_id, priority_field_value, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_priority_update_dyn(&mut self, prioritized_element_id: u32, priority_field_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         ensure!(4usize.saturating_add(priority_field_value.len()) <= self.remote_max_frame_size as usize, H2Error::FrameSizeError);
         encode_frame(&Frame::PriorityUpdate { push: false, prioritized_element_id, priority_field_value }, out)
     }
 
     /// Encodes an RFC 7838 `ALTSVC` frame (`0x0a`) into `out` (server role only).
+    #[inline(always)]
     pub fn send_altsvc(&mut self, stream_id: u32, origin: &[u8], field_value: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_altsvc_dyn(stream_id, origin, field_value, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_altsvc_dyn(&mut self, stream_id: u32, origin: &[u8], field_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
         ensure!((stream_id == 0) != origin.is_empty(), H2Error::ProtocolError);
@@ -276,9 +286,25 @@ impl H2Connection {
             plen = plen.checked_add(2 + o.len()).ok_or(H2Error::FrameSizeError)?;
         }
         ensure!(plen <= self.remote_max_frame_size as usize, H2Error::FrameSizeError);
-        out.reserve(FRAME_HEADER_LEN + plen);
+        let total = FRAME_HEADER_LEN + plen;
+        out.reserve(total);
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        FrameHeader { length: plen as u32, frame_type: FrameType::Origin, flags: 0, stream_id: 0 }.encode(&mut hdr)?;
+        if let Some(dst) = out.try_claim_slice(total) {
+            dst[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+            let mut off = FRAME_HEADER_LEN;
+            for &o in origins {
+                dst[off..off + 2].copy_from_slice(&(o.len() as u16).to_be_bytes());
+                off += 2;
+                if !o.is_empty() {
+                    dst[off..off + o.len()].copy_from_slice(o);
+                    off += o.len();
+                }
+            }
+            return Ok(total);
+        }
         write_atomic(out, |out| -> Result<(), H2Error> {
-            FrameHeader { length: plen as u32, frame_type: FrameType::Origin, flags: 0, stream_id: 0 }.encode_into(out)?;
+            out.try_extend_from_slice(&hdr)?;
             for &o in origins {
                 out.try_extend_from_slice(&(o.len() as u16).to_be_bytes())?;
                 if !o.is_empty() {
@@ -290,7 +316,12 @@ impl H2Connection {
     }
 
     /// Encodes a validated HTTP/2 extension frame into `out`, rejecting core RFC 9113 (`0x00..=0x09`) and built-in handled (`0x0a`, `0x0c`, `0x10`, `0x11`) frame types and enforcing `STREAM_ID_MASK` and `remote_max_frame_size`.
+    #[inline(always)]
     pub fn send_extension_frame(&mut self, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_extension_frame_dyn(frame_type, flags, stream_id, payload, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_extension_frame_dyn(&mut self, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(!is_builtin_frame_type(frame_type), H2Error::ProtocolError);
         ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
         ensure!(payload.len() <= self.remote_max_frame_size as usize, H2Error::FrameSizeError);
@@ -656,8 +687,12 @@ impl H2Connection {
     /// Encodes `DATA` frame(s) respecting peer `max_frame_size` and deducting connection & stream send windows.
     #[inline(always)]
     pub fn send_data(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_data_dyn(stream_id, data, end_stream, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_data_dyn(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let slot = self.check_send_data_slot(stream_id, data.len(), end_stream)?;
-        self.write_data_parts(stream_id, slot, data, &[], end_stream, &mut as_dyn_sink(out))
+        self.write_data_parts(stream_id, slot, data, &[], end_stream, out)
     }
 
     /// Encodes as much of `data` as fits in available send windows, returning `(payload_bytes_sent, wire_bytes_written)`.

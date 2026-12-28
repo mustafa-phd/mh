@@ -289,7 +289,7 @@ impl HeaderBlockScratch {
         self.block.clear();
         for i in 0..n {
             let m = STATIC_META_U32[(self.static_indices[i] & 0x7F) as usize];
-            self.block.push_packed_pair_padded(&STATIC_PACKED_BUF, (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 24) as u8) & 0x0F);
+            self.block.push_packed_pair_padded(STATIC_PACKED_BUF, (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 24) as u8) & 0x0F);
         }
     }
 

@@ -19,7 +19,7 @@ use marbhttp_header_secure::{
 const ENC_SEC_HDR_MAX: usize = 32;
 const ENC_SEC_KV_MAX: usize = 4096;
 const ENC_SEC_WIRE_MAX: usize = 2048;
-const TX_STACK_CAP: usize = 16;
+const TX_STACK_CAP: usize = 8;
 const SENSITIVE_STATIC_MASK: u64 = (1u64 << 23) | (1u64 << 32) | (1u64 << 49) | (1u64 << 55);
 const VOLATILE_STATIC_MASK: u64 = (1u64 << 21) | (1u64 << 33) | (1u64 << 34) | (1u64 << 36) | (1u64 << 40) | (1u64 << 41) | (1u64 << 44) | (1u64 << 46) | (1u64 << 53);
 const EHF_STATIC_NON_INS: u8 = 1;
@@ -1246,16 +1246,22 @@ impl HpackEncoder {
         Ok(all_indexed)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn encode_slice_transactional<S: ByteSink + ?Sized>(&mut self, headers: EncSlice<'_>, allow_insert: bool, out: &mut S) -> Result<bool, SinkOverflow> {
+        let mut log = TxPendingLog::new(self.dynamic.size(), self.hash_seed);
+        let all_indexed = Self::for_each_enc_slice(headers, |n, v, mode| self.encode_one_deferred(n, v, mode, allow_insert, &mut log, out))?;
+        if log.len > 0 || log.cleared_real || log.pending_miss_fp.is_some() || log.pending_path_miss_fp.is_some() {
+            self.commit_tx_log(&log);
+        }
+        Ok(all_indexed)
+    }
+
     #[inline(never)]
     fn encode_slice_into<S: ByteSink + ?Sized>(&mut self, headers: EncSlice<'_>, transactional: bool, out: &mut S) -> Result<bool, SinkOverflow> {
         let allow_insert = self.dynamic.max_size() > 0;
         if transactional {
-            let mut log = TxPendingLog::new(self.dynamic.size(), self.hash_seed);
-            let all_indexed = Self::for_each_enc_slice(headers, |n, v, mode| self.encode_one_deferred(n, v, mode, allow_insert, &mut log, out))?;
-            if log.len > 0 || log.cleared_real || log.pending_miss_fp.is_some() || log.pending_path_miss_fp.is_some() {
-                self.commit_tx_log(&log);
-            }
-            Ok(all_indexed)
+            self.encode_slice_transactional(headers, allow_insert, out)
         } else {
             Self::for_each_enc_slice(headers, |n, v, mode| self.encode_one_immediate(n, v, mode, allow_insert, out).map(|r| r.0))
         }
@@ -1272,28 +1278,36 @@ impl HpackEncoder {
 
     #[cold]
     #[inline(never)]
-    fn push_and_encode_lowered_deferred<'a>(
-        &self, (name, first_up, value): (&[u8], usize, &'a [u8]), (mode, allow_insert): (IndexingMode, bool), val: &mut crate::outbound::H2OutboundValidator<'a>, log: &mut TxPendingLog<'a>, out: &mut Vec<u8>,
-    ) -> Result<(), H2Error> {
+    fn with_lowered_name<R>(name: &[u8], first_up: usize, heap: &mut Vec<u8>, f: impl FnOnce(&[u8]) -> R) -> R {
         let mut stack = [0u8; 256];
-        let mut heap = Vec::new();
-        let ln: &[u8] = if name.len() <= stack.len() {
+        if name.len() <= stack.len() {
             stack[..first_up].copy_from_slice(&name[..first_up]);
             for (d, &b) in stack[first_up..name.len()].iter_mut().zip(&name[first_up..]) {
                 *d = b.to_ascii_lowercase();
             }
-            &stack[..name.len()]
+            f(&stack[..name.len()])
         } else {
-            heap.reserve_exact(name.len());
+            heap.clear();
+            heap.reserve(name.len());
             heap.extend_from_slice(&name[..first_up]);
             heap.extend(name[first_up..].iter().map(u8::to_ascii_lowercase));
-            &heap
-        };
-        val.push(ln, value)?;
-        if let Ok((_, ins, miss_fp, _, _)) = self.encode_header_core(ln, value, mode, allow_insert, Some(log), out) {
-            self.record_tx_outcome(None, ln, value, ins, miss_fp, log);
+            f(heap)
         }
-        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_and_encode_lowered_deferred<'a>(
+        &self, (name, first_up, value): (&[u8], usize, &'a [u8]), (mode, allow_insert): (IndexingMode, bool), val: &mut crate::outbound::H2OutboundValidator<'a>, log: &mut TxPendingLog<'a>, out: &mut Vec<u8>,
+    ) -> Result<(), H2Error> {
+        let mut heap = Vec::new();
+        Self::with_lowered_name(name, first_up, &mut heap, |ln| {
+            val.push(ln, value)?;
+            if let Ok((_, ins, miss_fp, _, _)) = self.encode_header_core(ln, value, mode, allow_insert, Some(log), out) {
+                self.record_tx_outcome(None, ln, value, ins, miss_fp, log);
+            }
+            Ok(())
+        })
     }
 
     #[inline(never)]
@@ -1990,7 +2004,6 @@ impl HpackEncoder {
         self.with_tx_sink(out, |s, out| {
             let (allow_insert, all_lower) = (s.dynamic.max_size() > 0, headers._all_custom_names_lowercase());
             let mut log = TxPendingLog::new(s.dynamic.size(), s.hash_seed);
-            let mut stack = [0u8; 256];
             let mut heap = Vec::new();
             for (name, value, known, sens) in headers._iter_outbound() {
                 let mode = if sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
@@ -1999,21 +2012,11 @@ impl HpackEncoder {
                     && has_ascii_upper(name)
                     && let Some(first_up) = name.iter().position(u8::is_ascii_uppercase)
                 {
-                    let ln: &[u8] = if name.len() <= stack.len() {
-                        stack[..first_up].copy_from_slice(&name[..first_up]);
-                        for (d, &b) in stack[first_up..name.len()].iter_mut().zip(&name[first_up..]) {
-                            *d = b.to_ascii_lowercase();
-                        }
-                        &stack[..name.len()]
-                    } else {
-                        heap.clear();
-                        heap.reserve(name.len());
-                        heap.extend_from_slice(&name[..first_up]);
-                        heap.extend(name[first_up..].iter().map(u8::to_ascii_lowercase));
-                        &heap
-                    };
-                    let (_, ins, miss_fp, _, _) = s.encode_header_core(ln, value, mode, allow_insert, Some(&log), out)?;
-                    s.record_tx_outcome(None, ln, value, ins, miss_fp, &mut log);
+                    Self::with_lowered_name(name, first_up, &mut heap, |ln| -> Result<(), SinkOverflow> {
+                        let (_, ins, miss_fp, _, _) = s.encode_header_core(ln, value, mode, allow_insert, Some(&log), out)?;
+                        s.record_tx_outcome(None, ln, value, ins, miss_fp, &mut log);
+                        Ok(())
+                    })?;
                 } else {
                     s.encode_one_deferred(name, value, mode, allow_insert, &mut log, out)?;
                 }

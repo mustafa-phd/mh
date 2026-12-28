@@ -457,94 +457,88 @@ impl BidiStreamTable {
         self.prio = None;
     }
     fn flush_all_bidi<T: QuicTransport>(&mut self, transport: &mut T, conn: &mut H3Connection) -> Result<usize, H3Error> {
-        if self.out_queue_count == 0 {
-            return Ok(0);
-        }
-        let (mut total, mut first_err) = (0usize, None);
+        flush_prio_queue::<false, T, _, _>(
+            self,
+            transport,
+            conn,
+            |c, sid| {
+                let pr = c.stream_priority(sid);
+                Some((pr.urgency, pr.incremental))
+            },
+            |c, sid| {
+                c.clear_stream_priority(sid);
+                c.mark_wt_bidi_fin(sid, true);
+            },
+            |c, sid| {
+                c.clear_stream_priority(sid);
+                if c.is_webtransport_session(sid) {
+                    c.close_webtransport_session(sid);
+                }
+                c.mark_wt_bidi_fin(sid, true);
+            },
+        )
+    }
+}
+trait PrioOutQueue {
+    fn is_prio_empty(&self) -> bool;
+    fn clear_stalled(&mut self);
+    fn highest_urgency(&self) -> Option<usize>;
+    fn unlink_head(&mut self, u: usize) -> Option<u64>;
+    fn push_prio_sid(&mut self, u: usize, sid: u64);
+    fn get_out_mut(&mut self, sid: u64) -> Option<&mut PendingOutEntry>;
+    fn sub_out_bytes(&mut self, consumed: usize);
+    fn push_stalled(&mut self, u: u8, sid: u64);
+    fn take_done(&mut self, sid: u64);
+    fn drop_out(&mut self, sid: u64);
+    fn requeue_all_stalled(&mut self);
+}
+impl PrioOutQueue for BidiStreamTable {
+    #[inline]
+    fn is_prio_empty(&self) -> bool {
+        self.out_queue_count == 0
+    }
+    #[inline]
+    fn clear_stalled(&mut self) {
         if let Some(p) = self.prio.as_deref_mut() {
             p.stalled_buf.clear();
         }
-        while let Some(u) = self.prio.as_deref().and_then(|p| p.prio.highest_urgency()) {
-            let Some(sid) = self.unlink_prio_head(u) else {
-                break;
-            };
-            let pr = conn.stream_priority(sid);
-            let actual_u = pr.urgency.min(7) as usize;
-            if actual_u != u {
-                self.push_prio(actual_u, sid);
-                continue;
-            }
-            let Some(entry) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut()) else {
-                continue;
-            };
-            let (had_fin, before_len) = (entry.fin, entry.buf.len());
-            let step = if pr.incremental {
-                OutStreamQueue::flush_step::<false, T>(transport, sid, &mut entry.buf, &mut entry.fin)
-            } else {
-                OutStreamQueue::flush_entry::<false, T>(transport, sid, &mut entry.buf, &mut entry.fin).map(|n| (n, false))
-            };
-            let (consumed, rem) = (before_len.saturating_sub(entry.buf.len()), !entry.buf.is_empty() || entry.fin);
-            let retries_after = match &step {
-                Ok((n, progressed)) => {
-                    if *n > 0 || *progressed {
-                        entry.err_retries = 0;
-                    }
-                    entry.err_retries
-                }
-                Err(e) if !e.is_stream_error() => {
-                    entry.err_retries = entry.err_retries.saturating_add(1);
-                    entry.err_retries
-                }
-                Err(_) => entry.err_retries,
-            };
-            self.out_bytes = self.out_bytes.saturating_sub(consumed);
-            match step {
-                Ok((n, progressed)) => {
-                    total += n;
-                    if rem {
-                        if progressed {
-                            self.push_prio(u, sid);
-                        } else if let Some(p) = self.prio.as_deref_mut() {
-                            p.stalled_buf.push((u as u8, sid));
-                        }
-                    } else {
-                        let _ = self.take_out_queue_entry(sid);
-                        if had_fin {
-                            conn.clear_stream_priority(sid);
-                            conn.mark_wt_bidi_fin(sid, true);
-                        }
-                    }
-                }
-                Err(e) if e.is_stream_error() => {
-                    self.remove_out(sid);
-                    conn.clear_stream_priority(sid);
-                    if conn.is_webtransport_session(sid) {
-                        conn.close_webtransport_session(sid);
-                    }
-                    conn.mark_wt_bidi_fin(sid, true);
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                    if rem && retries_after < MAX_OUT_ERR_RETRIES {
-                        if let Some(p) = self.prio.as_deref_mut() {
-                            p.stalled_buf.push((u as u8, sid));
-                        }
-                    } else {
-                        self.remove_out(sid);
-                        conn.clear_stream_priority(sid);
-                        if conn.is_webtransport_session(sid) {
-                            conn.close_webtransport_session(sid);
-                        }
-                        conn.mark_wt_bidi_fin(sid, true);
-                    }
-                }
-            }
+    }
+    #[inline]
+    fn highest_urgency(&self) -> Option<usize> {
+        self.prio.as_deref().and_then(|p| p.prio.highest_urgency())
+    }
+    #[inline]
+    fn unlink_head(&mut self, u: usize) -> Option<u64> {
+        self.unlink_prio_head(u)
+    }
+    #[inline]
+    fn push_prio_sid(&mut self, u: usize, sid: u64) {
+        self.push_prio(u, sid);
+    }
+    #[inline]
+    fn get_out_mut(&mut self, sid: u64) -> Option<&mut PendingOutEntry> {
+        self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
+    }
+    #[inline]
+    fn sub_out_bytes(&mut self, consumed: usize) {
+        self.out_bytes = self.out_bytes.saturating_sub(consumed);
+    }
+    #[inline]
+    fn push_stalled(&mut self, u: u8, sid: u64) {
+        if let Some(p) = self.prio.as_deref_mut() {
+            p.stalled_buf.push((u, sid));
         }
+    }
+    #[inline]
+    fn take_done(&mut self, sid: u64) {
+        let _ = self.take_out_queue_entry(sid);
+    }
+    #[inline]
+    fn drop_out(&mut self, sid: u64) {
+        self.remove_out(sid);
+    }
+    #[inline]
+    fn requeue_all_stalled(&mut self) {
         if let Some(mut s) = self.prio.as_deref_mut().map(|p| core::mem::take(&mut p.stalled_buf)) {
             for &(u, id) in &s {
                 self.push_prio(u as usize, id);
@@ -554,8 +548,92 @@ impl BidiStreamTable {
                 p.stalled_buf = s;
             }
         }
-        first_err.map_or(Ok(total), Err)
     }
+}
+fn flush_prio_queue<const IS_UNI: bool, T: QuicTransport, Q: PrioOutQueue, C>(
+    q: &mut Q, transport: &mut T, ctx: &mut C, mut get_prio: impl FnMut(&C, u64) -> Option<(u8, bool)>, mut on_fin: impl FnMut(&mut C, u64), mut on_drop: impl FnMut(&mut C, u64),
+) -> Result<usize, H3Error> {
+    if q.is_prio_empty() {
+        return Ok(0);
+    }
+    let (mut total, mut first_err) = (0usize, None);
+    q.clear_stalled();
+    while let Some(u) = q.highest_urgency() {
+        let Some(sid) = q.unlink_head(u) else {
+            break;
+        };
+        let Some((actual_u_raw, incremental)) = get_prio(ctx, sid) else {
+            q.take_done(sid);
+            on_drop(ctx, sid);
+            continue;
+        };
+        let actual_u = actual_u_raw.min(7) as usize;
+        if actual_u != u {
+            q.push_prio_sid(actual_u, sid);
+            continue;
+        }
+        let Some(entry) = q.get_out_mut(sid) else {
+            continue;
+        };
+        let (had_fin, before_len) = (entry.fin, entry.buf.len());
+        let step = if incremental {
+            OutStreamQueue::flush_step::<IS_UNI, T>(transport, sid, &mut entry.buf, &mut entry.fin)
+        } else {
+            OutStreamQueue::flush_entry::<IS_UNI, T>(transport, sid, &mut entry.buf, &mut entry.fin).map(|n| (n, false))
+        };
+        let (consumed, rem) = (before_len.saturating_sub(entry.buf.len()), !entry.buf.is_empty() || entry.fin);
+        let retries_after = match &step {
+            Ok((n, progressed)) => {
+                if *n > 0 || *progressed {
+                    entry.err_retries = 0;
+                }
+                entry.err_retries
+            }
+            Err(e) if !e.is_stream_error() => {
+                entry.err_retries = entry.err_retries.saturating_add(1);
+                entry.err_retries
+            }
+            Err(_) => entry.err_retries,
+        };
+        q.sub_out_bytes(consumed);
+        match step {
+            Ok((n, progressed)) => {
+                total += n;
+                if rem {
+                    if progressed {
+                        q.push_prio_sid(u, sid);
+                    } else {
+                        q.push_stalled(u as u8, sid);
+                    }
+                } else {
+                    q.take_done(sid);
+                    if had_fin {
+                        on_fin(ctx, sid);
+                    }
+                }
+            }
+            Err(e) if e.is_stream_error() => {
+                q.drop_out(sid);
+                on_drop(ctx, sid);
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                if rem && retries_after < MAX_OUT_ERR_RETRIES {
+                    q.push_stalled(u as u8, sid);
+                } else {
+                    q.drop_out(sid);
+                    on_drop(ctx, sid);
+                }
+            }
+        }
+    }
+    q.requeue_all_stalled();
+    first_err.map_or(Ok(total), Err)
 }
 #[inline(always)]
 const fn max_data_payload_for_capacity(cap: usize) -> usize {
@@ -727,89 +805,55 @@ impl OutStreamQueue {
         Ok(total)
     }
     fn flush_with<const IS_UNI: bool, T: QuicTransport, C>(
-        &mut self, transport: &mut T, ctx: &mut C, mut get_prio: impl FnMut(&C, u64) -> Option<(u8, bool)>, mut on_fin: impl FnMut(&mut C, u64), mut on_drop: impl FnMut(&mut C, u64),
+        &mut self, transport: &mut T, ctx: &mut C, get_prio: impl FnMut(&C, u64) -> Option<(u8, bool)>, on_fin: impl FnMut(&mut C, u64), on_drop: impl FnMut(&mut C, u64),
     ) -> Result<usize, H3Error> {
-        if self.entries.is_empty() {
-            return Ok(0);
-        }
-        let (mut total, mut first_err) = (0usize, None);
+        flush_prio_queue::<IS_UNI, T, _, _>(self, transport, ctx, get_prio, on_fin, on_drop)
+    }
+}
+impl PrioOutQueue for OutStreamQueue {
+    #[inline]
+    fn is_prio_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    #[inline]
+    fn clear_stalled(&mut self) {
         self.stalled_buf.clear();
-        while let Some(u) = self.prio.highest_urgency() {
-            let Some(sid) = self.unlink_prio_head(u) else {
-                break;
-            };
-            let Some((actual_u_raw, incremental)) = get_prio(ctx, sid) else {
-                let _ = self.take_entry(sid);
-                on_drop(ctx, sid);
-                continue;
-            };
-            let actual_u = actual_u_raw.min(7) as usize;
-            if actual_u != u {
-                self.push_prio(actual_u, sid);
-                continue;
-            }
-            let Some(entry) = self.entries.get_mut(sid) else {
-                continue;
-            };
-            let (had_fin, before_len) = (entry.fin, entry.buf.len());
-            let step = if incremental {
-                Self::flush_step::<IS_UNI, T>(transport, sid, &mut entry.buf, &mut entry.fin)
-            } else {
-                Self::flush_entry::<IS_UNI, T>(transport, sid, &mut entry.buf, &mut entry.fin).map(|n| (n, false))
-            };
-            let (consumed, rem) = (before_len.saturating_sub(entry.buf.len()), !entry.buf.is_empty() || entry.fin);
-            let retries_after = match &step {
-                Ok((n, progressed)) => {
-                    if *n > 0 || *progressed {
-                        entry.err_retries = 0;
-                    }
-                    entry.err_retries
-                }
-                Err(e) if !e.is_stream_error() => {
-                    entry.err_retries = entry.err_retries.saturating_add(1);
-                    entry.err_retries
-                }
-                Err(_) => entry.err_retries,
-            };
-            self.total_bytes = self.total_bytes.saturating_sub(consumed);
-            match step {
-                Ok((n, progressed)) => {
-                    total += n;
-                    if rem {
-                        if progressed {
-                            self.push_prio(u, sid);
-                        } else {
-                            self.stalled_buf.push((u as u8, sid));
-                        }
-                    } else {
-                        let _ = self.take_entry(sid);
-                        if had_fin {
-                            on_fin(ctx, sid);
-                        }
-                    }
-                }
-                Err(e) if e.is_stream_error() => {
-                    let _ = self.take_entry(sid);
-                    on_drop(ctx, sid);
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                    if rem && retries_after < MAX_OUT_ERR_RETRIES {
-                        self.stalled_buf.push((u as u8, sid));
-                    } else {
-                        let _ = self.take_entry(sid);
-                        on_drop(ctx, sid);
-                    }
-                }
-            }
-        }
+    }
+    #[inline]
+    fn highest_urgency(&self) -> Option<usize> {
+        self.prio.highest_urgency()
+    }
+    #[inline]
+    fn unlink_head(&mut self, u: usize) -> Option<u64> {
+        self.unlink_prio_head(u)
+    }
+    #[inline]
+    fn push_prio_sid(&mut self, u: usize, sid: u64) {
+        self.push_prio(u, sid);
+    }
+    #[inline]
+    fn get_out_mut(&mut self, sid: u64) -> Option<&mut PendingOutEntry> {
+        self.entries.get_mut(sid)
+    }
+    #[inline]
+    fn sub_out_bytes(&mut self, consumed: usize) {
+        self.total_bytes = self.total_bytes.saturating_sub(consumed);
+    }
+    #[inline]
+    fn push_stalled(&mut self, u: u8, sid: u64) {
+        self.stalled_buf.push((u, sid));
+    }
+    #[inline]
+    fn take_done(&mut self, sid: u64) {
+        let _ = self.take_entry(sid);
+    }
+    #[inline]
+    fn drop_out(&mut self, sid: u64) {
+        let _ = self.take_entry(sid);
+    }
+    #[inline]
+    fn requeue_all_stalled(&mut self) {
         self.requeue_stalled();
-        first_err.map_or(Ok(total), Err)
     }
 }
 

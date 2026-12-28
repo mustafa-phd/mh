@@ -47,26 +47,6 @@ const REF_COUNT_MASK: u32 = (1u32 << 20) - 1;
 const SAFE_META_MASK: u32 = !REF_COUNT_MASK;
 const DYN_CACHE_WIRE_MAX: usize = 128;
 const INLINE_PROV16_MAX_HDRS: usize = 16;
-#[inline(never)]
-pub(crate) fn eq_bytes_long(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let (ac, ar) = a.as_chunks::<32>();
-    let (bc, _) = b.as_chunks::<32>();
-    for (x, y) in ac.iter().zip(bc.iter()) {
-        if x != y {
-            return false;
-        }
-    }
-    if !ar.is_empty() {
-        let (Some(al), Some(bl)) = (a.last_chunk::<32>(), b.last_chunk::<32>()) else {
-            return false;
-        };
-        return al == bl;
-    }
-    true
-}
 #[inline(always)]
 pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
     let n = a.len();
@@ -95,7 +75,25 @@ pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
         }
         return true;
     }
-    eq_bytes_swar(a, b)
+    if n >= 8 {
+        if n <= 16 {
+            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
+                return false;
+            };
+            return ((u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1))) == 0;
+        }
+        let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else {
+            return false;
+        };
+        return ((u128::from_ne_bytes(a0) ^ u128::from_ne_bytes(b0)) | (u128::from_ne_bytes(a1) ^ u128::from_ne_bytes(b1))) == 0;
+    }
+    if n >= 4 {
+        let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
+            return false;
+        };
+        return ((u32::from_ne_bytes(a0) ^ u32::from_ne_bytes(b0)) | (u32::from_ne_bytes(a1) ^ u32::from_ne_bytes(b1))) == 0;
+    }
+    n == 0 || ((a[0] ^ b[0]) | (a[n >> 1] ^ b[n >> 1]) | (a[n - 1] ^ b[n - 1])) == 0
 }
 #[inline(always)]
 pub(crate) fn is_capsule_protocol_true(val: &[u8]) -> bool {
@@ -754,10 +752,19 @@ impl QpackScratch {
             f.pfx.valid = false;
         }
     }
+    #[inline(always)]
+    fn set_fast_meta(&mut self, swl: u16, dwl: u16, hdr_len: u8, req_valid: bool, has_cap: bool) {
+        (self.fast_static_wire_len, self.fast_dyn_wire_len, self.fast_hdr_len, self.fast_req_valid, self.has_capsule_protocol) = (swl, dwl, hdr_len, req_valid, has_cap);
+    }
+    #[inline(always)]
+    fn reset_fast_meta(&mut self, has_cap: bool) {
+        self.set_fast_meta(0, 0, 0, false, has_cap);
+    }
     #[doc = "Clears stored bytes, headers, and provenance masks while retaining heap capacity."]
     #[inline(always)]
     pub fn clear(&mut self) {
-        (self.static_len, self.static_mask, self.static_block8, self.fast_static_wire_len, self.fast_dyn_wire_len, self.fast_hdr_len, self.fast_req_valid, self.has_capsule_protocol) = (0, 0, 0, 0, 0, 0, false, false);
+        (self.static_len, self.static_mask, self.static_block8) = (0, 0, 0);
+        self.reset_fast_meta(false);
         self.invalidate_pfx();
         if self.block_used {
             self.clear_block_cold();
@@ -2753,8 +2760,8 @@ impl QpackDecoder {
         scratch.invalidate_pfx();
         scratch.static_wire[..body.len()].copy_from_slice(body);
         scratch.static_block8 = if body.len() == 6 { u64::from_ne_bytes([0, 0, body[0], body[1], body[2], body[3], body[4], body[5]]) } else { 0 };
-        (scratch.static_len, scratch.static_mask, scratch.fast_static_wire_len, scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid, scratch.has_capsule_protocol) =
-            (body.len() as u8, mask, 0, 0, 0, false, false);
+        (scratch.static_len, scratch.static_mask) = (body.len() as u8, mask);
+        scratch.reset_fast_meta(false);
         Ok(0)
     }
     #[doc = "Decodes a QPACK-encoded HTTP/3 field section into `scratch`, returning `Required Insert Count`."]
@@ -2793,7 +2800,7 @@ impl QpackDecoder {
         Self::copy_sec_slot_to_parts(&mut parts, fast, (&sec.dec[..sec.dec_len as usize], &sec.headers[..sec.hdr_len as usize], sec.prov, sec.req));
         let (ric, shl, srv, scap) = (sec.ric, sec.hdr_len, sec.req_valid, sec.has_capsule);
         scratch.sync_block_prov();
-        (scratch.fast_static_wire_len, scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid, scratch.has_capsule_protocol) = (0, 0, shl, srv, scap);
+        scratch.set_fast_meta(0, 0, shl, srv, scap);
         Some(ric)
     }
     #[inline(always)]
@@ -2955,7 +2962,7 @@ impl QpackDecoder {
             let sec_sz = buf_len + hdr_len * QPACK_ENTRY_OVERHEAD;
             bail_if!(sec_sz > max_size, H3Error::FieldSectionTooLarge);
             scratch.block_prov = unpack_prov16(prov);
-            (scratch.fast_static_wire_len, scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid, scratch.has_capsule_protocol) = (0, 0, 0, false, has_cap);
+            scratch.reset_fast_meta(has_cap);
             let _ = self.decode_general(&body[off..], 0, RicTracker::new(0), sec_sz, scratch, max_size)?;
             return Ok(0);
         }
@@ -2965,7 +2972,7 @@ impl QpackDecoder {
         (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (buf_len, hdr_len, prov);
         let req_valid = acc.finish(&mut fast.req, &parts.buf[..buf_len], hdr_len);
         scratch.block_prov = unpack_prov16(prov);
-        (scratch.fast_static_wire_len, scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid, scratch.has_capsule_protocol) = (0, 0, hdr_len as u8, req_valid, has_cap);
+        scratch.set_fast_meta(0, 0, hdr_len as u8, req_valid, has_cap);
         Ok(0)
     }
     #[inline(always)]
@@ -3367,8 +3374,7 @@ impl QpackDecoder {
         let fast = scratch.fast_mut();
         fast.pfx.valid = false;
         fast.set_last_static_wire(body, slot.section_size as usize);
-        (scratch.fast_static_wire_len, scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid, scratch.has_capsule_protocol) =
-            (if body.len() > 8 && hl != 0 { (body.len() + 2) as u16 } else { 0 }, 0, slot.hdr_len, false, slot.has_capsule);
+        scratch.set_fast_meta(if body.len() > 8 && hl != 0 { (body.len() + 2) as u16 } else { 0 }, 0, slot.hdr_len, false, slot.has_capsule);
     }
     #[cold]
     #[inline(never)]
@@ -3402,7 +3408,7 @@ impl QpackDecoder {
     }
     #[inline(never)]
     fn decode_static_literal_miss(&mut self, body: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> {
-        (scratch.fast_static_wire_len, scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid, scratch.has_capsule_protocol) = (0, 0, 0, false, false);
+        scratch.reset_fast_meta(false);
         let first_lit = self.field_cache.is_none() && !self.lit_decode_seen;
         let seed = self.dynamic.hash_seed();
         let body_sig = if (8..=DEC_SEC_WIRE_MAX).contains(&body.len()) { seeded_hash_slice(seed, body) | 1 } else { 0 };
@@ -3447,7 +3453,7 @@ impl QpackDecoder {
             let sec_sz = bl + hl * QPACK_ENTRY_OVERHEAD;
             bail_if!(sec_sz > max_size, H3Error::FieldSectionTooLarge);
             scratch.block_prov = unpack_prov16(prov);
-            (scratch.fast_static_wire_len, scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid, scratch.has_capsule_protocol) = (0, 0, 0, false, has_cap);
+            scratch.reset_fast_meta(has_cap);
             let (_, final_sz) = self.decode_general(&body[consumed..], 0, RicTracker::new(0), sec_sz, scratch, max_size)?;
             self.cache_general_static_section(body, final_sz, scratch);
             Ok(0)
@@ -3656,7 +3662,7 @@ impl QpackDecoder {
             if let Some(res) = self.try_dyn_template_match(tail, (sig, base, ric), scratch, max_field_section_size)? {
                 return Ok(res);
             }
-            (scratch.fast_static_wire_len, scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid, scratch.has_capsule_protocol) = (0, 0, 0, false, false);
+            scratch.reset_fast_meta(false);
             if let Some((fast, mut parts)) = scratch.fast_and_block_inline() {
                 let (mut min_idx, mut acc, mut has_cap) = (u64::MAX, FastReqAcc::new(), false);
                 let (mut pos, mut buf_len, mut hdr_i, mut prov) = Self::try_init_method_scheme(tail, &mut parts, &mut fast.req, &mut acc).unwrap_or((0, 0, 0, 0));
@@ -3700,7 +3706,7 @@ impl QpackDecoder {
                     bail_if!(section_size > max_field_section_size, H3Error::FieldSectionTooLarge);
                     (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (buf_len, hdr_i, prov);
                     scratch.block_prov = unpack_prov16(prov);
-                    (scratch.fast_static_wire_len, scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid, scratch.has_capsule_protocol) = (0, 0, 0, false, has_cap);
+                    scratch.reset_fast_meta(has_cap);
                     let (res, final_sz) = self.decode_general(&tail[pos..], base, RicTracker { ric, max_ref: if min_idx == u64::MAX { 0 } else { base - min_idx } }, section_size, scratch, max_field_section_size)?;
                     if let Some(fw) = full_wire {
                         Self::maybe_cache_dyn_wire(scratch, fw, final_sz, sig, res);

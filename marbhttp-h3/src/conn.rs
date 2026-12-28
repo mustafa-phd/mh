@@ -426,8 +426,8 @@ impl H3Event<'_> {
 
 macro_rules! define_encode_hdr_methods {
     ($($doc:literal => $(@fused $fused:tt)? $(@push $push:tt)? $fn_name:ident / $chk_name:ident($arg:ident: $ty:ty, $is_trl:expr, $iter:expr, $enc_m:ident);)*) => {
-        $(#[doc = $doc] pub fn $fn_name<S: ByteSink + ?Sized>(&mut self, stream_id: u64, $arg: $ty, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> { self.$chk_name(stream_id, $arg, 0, false, out, encoder_stream_out).map(|(w, _, _, _)| w) }
-        pub(crate) fn $chk_name<S: ByteSink + ?Sized>(&mut self, stream_id: u64, $arg: $ty, body_len: usize, fin: bool, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
+        $(#[doc = $doc] #[inline(always)] pub fn $fn_name<S: ByteSink + ?Sized>(&mut self, stream_id: u64, $arg: $ty, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> { self.$chk_name(stream_id, $arg, 0, false, &mut as_dyn_sink(out), encoder_stream_out).map(|(w, _, _, _)| w) }
+        pub(crate) fn $chk_name(&mut self, stream_id: u64, $arg: $ty, body_len: usize, fin: bool, out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
             self.ensure_open()?; define_encode_hdr_methods!(@guard self, stream_id $(, $push)?);
             let track_prio = !$is_trl && self.config.role == H3Role::Server && (stream_id & 0x03) == 0;
             define_encode_hdr_methods!(@body self, stream_id, $arg, $is_trl, $iter, $enc_m, body_len, fin, track_prio, out, encoder_stream_out $(, $fused)?)
@@ -1394,16 +1394,24 @@ impl H3Connection {
         self.encode_priority_update(is_push, element_id, priority_field_value, out)
     }
     #[doc = "Encodes an RFC 9218 `PRIORITY_UPDATE` frame for a request or push stream into any [`ByteSink`] (client role only)."]
-    #[inline]
+    #[inline(always)]
     pub fn encode_priority_update<S: ByteSink + ?Sized>(&self, is_push: bool, element_id: u64, priority_field_value: &[u8], out: &mut S) -> Result<usize, H3Error> {
+        self.encode_priority_update_dyn(is_push, element_id, priority_field_value, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn encode_priority_update_dyn(&self, is_push: bool, element_id: u64, priority_field_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role == H3Role::Server, H3Error::FrameUnexpected);
         bail_if!(!is_push && (element_id & 0x03) != 0, H3Error::IdError);
         encode_h3_frame(&if is_push { H3Frame::PriorityUpdatePush { element_id, priority_field_value } } else { H3Frame::PriorityUpdateRequest { element_id, priority_field_value } }, out)
     }
     #[doc = "Encodes an RFC 9412 `ORIGIN` (`0x0c`) frame advertising `origins` into any [`ByteSink`] (server role only)."]
-    #[inline]
+    #[inline(always)]
     pub fn encode_origin<S: ByteSink + ?Sized>(&self, origins: &[&[u8]], out: &mut S) -> Result<usize, H3Error> {
+        self.encode_origin_dyn(origins, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn encode_origin_dyn(&self, origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Server, H3Error::FrameUnexpected);
         encode_h3_origin(origins, out)
@@ -2387,8 +2395,8 @@ impl H3Connection {
         ))
     }
     #[inline(always)]
-    fn encode_headers_modes_fused<S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], (is_trailers, body_len, fin, track_prio): (bool, usize, bool, bool), out: &mut S, mut encoder_stream_out: Option<&mut Vec<u8>>,
+    fn encode_headers_modes_fused(
+        &mut self, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], (is_trailers, body_len, fin, track_prio): (bool, usize, bool, bool), out: &mut dyn ByteSink, mut encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         let (is_client_req, req_m, base_prio) = self.prepare_outbound_ctx(stream_id, is_trailers, track_prio)?;
         let mut val = Self::make_outbound_val(&self.config.header_security, self.peer_settings.max_field_section_size, req_m, base_prio, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true));
@@ -2396,11 +2404,11 @@ impl H3Connection {
             self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
             return Ok((written, checked.expected_body, checked.is_info, checked.merged_prio));
         }
-        self.encode_headers_modes_fallback_cold(stream_id, headers, (is_trailers, is_client_req, body_len, fin, track_prio), &mut as_dyn_sink(out), encoder_stream_out)
+        self.encode_headers_modes_fallback_cold(stream_id, headers, (is_trailers, is_client_req, body_len, fin, track_prio), out, encoder_stream_out)
     }
     #[inline(always)]
-    fn encode_headers_fused_inner<const STATIC: bool, S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (is_trailers, body_len, fin, track_prio): (bool, usize, bool, bool), out: &mut S, mut encoder_stream_out: Option<&mut Vec<u8>>,
+    fn encode_headers_fused_inner<const STATIC: bool>(
+        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (is_trailers, body_len, fin, track_prio): (bool, usize, bool, bool), out: &mut dyn ByteSink, mut encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         let (is_client_req, req_m, base_prio) = self.prepare_outbound_ctx(stream_id, is_trailers, track_prio)?;
         if STATIC
@@ -2421,35 +2429,43 @@ impl H3Connection {
             self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
             return Ok((written, checked.expected_body, checked.is_info, checked.merged_prio));
         }
-        self.encode_headers_fallback_cold(stream_id, headers, (is_trailers, is_client_req, body_len, fin, track_prio), &mut as_dyn_sink(out), encoder_stream_out)
+        self.encode_headers_fallback_cold(stream_id, headers, (is_trailers, is_client_req, body_len, fin, track_prio), out, encoder_stream_out)
     }
     #[cold]
     #[inline(never)]
     fn encode_headers_dyn_cold(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], flags: (bool, usize, bool, bool), out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
-        self.encode_headers_fused_inner::<false, dyn ByteSink>(stream_id, headers, flags, out, encoder_stream_out)
+        self.encode_headers_fused_inner::<false>(stream_id, headers, flags, out, encoder_stream_out)
     }
     #[inline(always)]
-    fn encode_headers_fused<S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], flags: (bool, usize, bool, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+    fn encode_headers_fused(
+        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], flags: (bool, usize, bool, bool), out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         if !self.encoder.is_static_only() {
-            return self.encode_headers_dyn_cold(stream_id, headers, flags, &mut as_dyn_sink(out), encoder_stream_out);
+            return self.encode_headers_dyn_cold(stream_id, headers, flags, out, encoder_stream_out);
         }
-        self.encode_headers_fused_inner::<true, S>(stream_id, headers, flags, out, encoder_stream_out)
+        self.encode_headers_fused_inner::<true>(stream_id, headers, flags, out, encoder_stream_out)
     }
-    #[inline]
-    fn encode_header_map_fast<const N: usize>(
+    #[cold]
+    #[inline(never)]
+    fn encode_header_map_sensitive_stack(
+        &mut self, stream_id: u64, pairs: &[(&[u8], &[u8])], sens_mask: u16, (body_len, fin): (usize, bool), out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
+        let mut stack_modes: [(&[u8], &[u8], IndexingMode); 16] = [(&[], &[], IndexingMode::Indexed); 16];
+        for (i, &(k, v)) in pairs.iter().enumerate() {
+            stack_modes[i] = (k, v, if ((sens_mask >> i) & 1) != 0 { IndexingMode::NeverIndexed } else { IndexingMode::Indexed });
+        }
+        self.encode_headers_with_modes_checked(stream_id, &stack_modes[..pairs.len()], body_len, fin, out, encoder_stream_out)
+    }
+    #[inline(never)]
+    fn encode_header_map_fast(
         &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol, body_len, fin): (bool, bool, usize, bool), out: &mut dyn ByteSink,
         encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
-        const LOWER_STACK_CAP: usize = 512;
-        let mut stack_pairs: [(&[u8], &[u8]); N] = [(&[], &[]); N];
-        let mut sens_flags = [false; N];
-        let mut lower_buf = [0u8; LOWER_STACK_CAP];
-        let mut lower_fixups = [(0u16, 0u16, 0u16); N];
-        let (mut n, mut lower_len, mut fixup_len, mut has_sensitive) = (prefix.len(), 0usize, 0usize, false);
+        let all_lower = headers._all_custom_names_lowercase();
+        let mut stack_pairs: [(&[u8], &[u8]); 16] = [(&[], &[]); 16];
+        let (mut n, mut sens_mask) = (prefix.len(), 0u16);
         stack_pairs[..n].copy_from_slice(prefix);
         for (name, value, known, sensitive) in headers._iter_outbound() {
             if skip_host && known == Some(KnownHeader::Host) {
@@ -2458,56 +2474,26 @@ impl H3Connection {
             if skip_protocol && known.is_none() && name.eq_ignore_ascii_case(b":protocol") {
                 continue;
             }
-            if n >= N {
+            if n >= 16 || (known.is_none() && !all_lower && has_ascii_upper(name)) {
                 return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, skip_protocol, body_len, fin), out, encoder_stream_out);
             }
-            if known.is_none() && has_ascii_upper(name) {
-                let end = lower_len + name.len();
-                if end > LOWER_STACK_CAP {
-                    return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, skip_protocol, body_len, fin), out, encoder_stream_out);
-                }
-                for (dst, &b) in lower_buf[lower_len..end].iter_mut().zip(name) {
-                    *dst = b.to_ascii_lowercase();
-                }
-                lower_fixups[fixup_len] = (n as u16, lower_len as u16, name.len() as u16);
-                fixup_len += 1;
-                lower_len = end;
-                stack_pairs[n] = (&[], value);
-            } else {
-                stack_pairs[n] = (name, value);
-            }
+            stack_pairs[n] = (name, value);
             if sensitive {
-                sens_flags[n] = true;
-                has_sensitive = true;
+                sens_mask |= 1u16 << n;
             }
             n += 1;
         }
-        for &(idx, off, len) in &lower_fixups[..fixup_len] {
-            stack_pairs[idx as usize].0 = &lower_buf[off as usize..(off as usize) + (len as usize)];
-        }
-        if !has_sensitive {
+        if sens_mask == 0 {
             return self.encode_headers_checked(stream_id, &stack_pairs[..n], body_len, fin, out, encoder_stream_out);
         }
-        let mut stack_modes: [(&[u8], &[u8], IndexingMode); N] = [(&[], &[], IndexingMode::Indexed); N];
-        for i in 0..n {
-            let (k, v) = stack_pairs[i];
-            stack_modes[i] = (k, v, if sens_flags[i] { IndexingMode::NeverIndexed } else { IndexingMode::Indexed });
-        }
-        self.encode_headers_with_modes_checked(stream_id, &stack_modes[..n], body_len, fin, out, encoder_stream_out)
+        self.encode_header_map_sensitive_stack(stream_id, &stack_pairs[..n], sens_mask, (body_len, fin), out, encoder_stream_out)
     }
     #[inline]
     fn encode_header_map_checked(
         &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, flags: (bool, bool, usize, bool), out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
-        let total = prefix.len().saturating_add(headers.len());
-        if total <= 8 {
-            return self.encode_header_map_fast::<8>(stream_id, prefix, headers, flags, out, encoder_stream_out);
-        }
-        if total <= 16 {
-            return self.encode_header_map_fast::<16>(stream_id, prefix, headers, flags, out, encoder_stream_out);
-        }
-        if total <= 64 {
-            return self.encode_header_map_fast::<64>(stream_id, prefix, headers, flags, out, encoder_stream_out);
+        if prefix.len().saturating_add(headers.len()) <= 16 {
+            return self.encode_header_map_fast(stream_id, prefix, headers, flags, out, encoder_stream_out);
         }
         self.encode_header_map_slow(stream_id, prefix, headers, flags, out, encoder_stream_out)
     }
@@ -2520,7 +2506,6 @@ impl H3Connection {
         let mut lower_buf = Vec::new();
         let mut lower_fixups = Vec::new();
         let mut pairs: Vec<(&[u8], &[u8], IndexingMode)> = Vec::with_capacity(prefix.len().saturating_add(headers.len()));
-        let mut has_sensitive = false;
         pairs.extend(prefix.iter().map(|&(k, v)| (k, v, IndexingMode::Indexed)));
         for (name, value, known, sensitive) in headers._iter_outbound() {
             if skip_host && known == Some(KnownHeader::Host) {
@@ -2529,12 +2514,7 @@ impl H3Connection {
             if skip_protocol && known.is_none() && name.eq_ignore_ascii_case(b":protocol") {
                 continue;
             }
-            let mode = if sensitive {
-                has_sensitive = true;
-                IndexingMode::NeverIndexed
-            } else {
-                IndexingMode::Indexed
-            };
+            let mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
             if known.is_none() && has_ascii_upper(name) {
                 let start = lower_buf.len();
                 lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
@@ -2547,11 +2527,7 @@ impl H3Connection {
         for (idx, start, end) in lower_fixups {
             pairs[idx].0 = &lower_buf[start..end];
         }
-        if has_sensitive {
-            return self.encode_headers_with_modes_checked(stream_id, &pairs, body_len, fin, out, encoder_stream_out);
-        }
-        let plain: Vec<(&[u8], &[u8])> = pairs.iter().map(|&(k, v, _)| (k, v)).collect();
-        self.encode_headers_checked(stream_id, &plain, body_len, fin, out, encoder_stream_out)
+        self.encode_headers_with_modes_checked(stream_id, &pairs, body_len, fin, out, encoder_stream_out)
     }
     #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
     #[inline(always)]
