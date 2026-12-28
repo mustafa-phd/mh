@@ -207,8 +207,8 @@ untrusted bodies.
 ## Tests
 
 Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
-`tests/multipart.rs`, `tests/sse_form.rs`, and `tests/streaming_codecs.rs`,
-covering: `Body` trait
+`tests/competitor_parity.rs`, `tests/multipart.rs`, `tests/sse_form.rs`, and
+`tests/streaming_codecs.rs`, covering: `Body` trait
 combinators (`Empty`, `Full`, `Limited`, `MapFrame`, `MapErr`, `Either`,
 `BoxBody`, `Collect`, `BodyWriter::write_body`), CL exact/short/over-limit,
 CL pull slices, chunked simple/extensions/trailers, in-place chunked decoding,

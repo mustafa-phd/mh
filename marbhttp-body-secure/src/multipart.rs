@@ -456,12 +456,12 @@ mod secure_body_builder {
         }
 
         #[inline]
-        fn check_header_budget(cfg: SecureMultipartConfig, budget: &mut [usize; 3], name: &[u8], val: &[u8], tok: Option<bool>, ctl_ok: bool) -> Result<(), ME> {
+        fn charge_header_budget(cfg: SecureMultipartConfig, budget: &mut [usize; 3], name: &[u8], val_len: usize, tok: Option<bool>, ctl_ok: bool) -> Result<(), ME> {
             budget[0] += 1;
             bail_if!(budget[0] > cfg.inner.max_part_headers, ME::TooManyHeaders);
             let Some(has_us) = tok else { return Err(ME::MalformedHeader) };
             check_part_policy(name, has_us, ctl_ok, cfg.strict_no_underscores, cfg.max_header_name)?;
-            let line_len = name.len().saturating_add(2).saturating_add(val.len());
+            let line_len = name.len().saturating_add(2).saturating_add(val_len);
             bail_if!(line_len > cfg.inner.max_part_header_line, ME::HeaderLineTooLong);
             let wire_line = line_len.saturating_add(2);
             budget[1] = budget[1].saturating_add(wire_line);
@@ -472,12 +472,26 @@ mod secure_body_builder {
         }
 
         #[inline]
-        fn push_checked<F>(&mut self, base_headers: usize, f: F) -> Result<(), ME>
+        fn check_header_budget(cfg: SecureMultipartConfig, budget: &mut [usize; 3], name: &[u8], val: &[u8], tok: Option<bool>, ctl_ok: bool) -> Result<(), ME> {
+            Self::charge_header_budget(cfg, budget, name, val.len(), tok, ctl_ok)
+        }
+
+        #[inline]
+        fn push_checked<F>(&mut self, spec: PartHeaderSpec<'_>, f: F) -> Result<(), ME>
         where
             F: FnOnce(&mut RawMultipartBodyBuilder<E>, &mut dyn FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>) -> Result<(), ME>,
         {
             self.check_part_slot()?;
-            let (cfg, mut budget) = (self.config, [base_headers, 0usize, self.total_header_bytes]);
+            let (cfg, mut budget) = (self.config, [0usize, 0usize, self.total_header_bytes]);
+            if !matches!(spec, PartHeaderSpec::Raw) {
+                self.inner.check_form_data()?;
+            }
+            if let Some((cd_len, ct_len)) = spec.synthesized_header_lens()? {
+                Self::charge_header_budget(cfg, &mut budget, b"Content-Disposition", cd_len, Some(false), true)?;
+                if let Some(ct_len) = ct_len {
+                    Self::charge_header_budget(cfg, &mut budget, b"Content-Type", ct_len, Some(false), true)?;
+                }
+            }
             let mut chk = |n: &[u8], v: &[u8], tok: Option<bool>, ctl: bool| Self::check_header_budget(cfg, &mut budget, n, v, tok, ctl);
             f(&mut self.inner, &mut chk)?;
             (self.part_count, self.total_header_bytes) = (self.part_count + 1, budget[2]);
@@ -485,18 +499,18 @@ mod secure_body_builder {
         }
 
         #[inline]
-        fn push_bytes<'a, 'b>(mut self, spec: PartHeaderSpec<'a>, base_headers: usize, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, data: Vec<u8>) -> Result<Self, ME> {
-            self.push_checked(base_headers, |inner, chk| inner.push_part_bytes_checked(spec, headers, data, chk))?;
+        fn push_bytes<'a, 'b>(mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, data: Vec<u8>) -> Result<Self, ME> {
+            self.push_checked(spec, |inner, chk| inner.push_part_bytes_checked(spec, headers, data, chk))?;
             Ok(self)
         }
 
         #[inline]
-        fn push_stream<'a, 'b, B>(mut self, spec: PartHeaderSpec<'a>, base_headers: usize, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, body: B) -> Result<Self, ME>
+        fn push_stream<'a, 'b, B>(mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, body: B) -> Result<Self, ME>
         where
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_checked(base_headers, |inner, chk| inner.push_part_stream_checked(spec, headers, body, chk))?;
+            self.push_checked(spec, |inner, chk| inner.push_part_stream_checked(spec, headers, body, chk))?;
             Ok(self)
         }
 
@@ -507,7 +521,7 @@ mod secure_body_builder {
 
         /// Adds a policy-checked in-memory `multipart/form-data` field part with additional per-part headers.
         pub fn field_with_headers<'a>(self, name: &[u8], value: impl Into<Vec<u8>>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<Self, ME> {
-            self.push_bytes(PartHeaderSpec::Form { name, filename: None, content_type: None }, 1, extra_headers, value.into())
+            self.push_bytes(PartHeaderSpec::Form { name, filename: None, content_type: None }, extra_headers, value.into())
         }
 
         /// Adds a policy-checked in-memory `multipart/form-data` file part.
@@ -517,7 +531,7 @@ mod secure_body_builder {
 
         /// Adds a policy-checked in-memory `multipart/form-data` file part with additional per-part headers.
         pub fn file_with_headers<'a>(self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            self.push_bytes(PartHeaderSpec::Form { name, filename: Some(filename), content_type }, 1 + usize::from(content_type.is_some()), extra_headers, data.into())
+            self.push_bytes(PartHeaderSpec::Form { name, filename: Some(filename), content_type }, extra_headers, data.into())
         }
 
         /// Adds a policy-checked in-memory `multipart/form-data` file part with RFC 8187 UTF-8 `filename*`.
@@ -529,7 +543,7 @@ mod secure_body_builder {
         pub fn file_utf8_with_headers<'a>(
             self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>,
         ) -> Result<Self, ME> {
-            self.push_bytes(PartHeaderSpec::FormUtf8 { name, filename_utf8: Some(filename_utf8), content_type }, 1 + usize::from(content_type.is_some()), extra_headers, data.into())
+            self.push_bytes(PartHeaderSpec::FormUtf8 { name, filename_utf8: Some(filename_utf8), content_type }, extra_headers, data.into())
         }
 
         /// Adds a policy-checked pull-based streaming `multipart/form-data` part backed by any `Send` [`Body`].
@@ -547,7 +561,7 @@ mod secure_body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_stream(PartHeaderSpec::Form { name, filename, content_type }, 1 + usize::from(content_type.is_some()), extra_headers, body)
+            self.push_stream(PartHeaderSpec::Form { name, filename, content_type }, extra_headers, body)
         }
 
         /// Adds a policy-checked pull-based streaming `multipart/form-data` part with RFC 8187 UTF-8 `filename*`.
@@ -565,12 +579,12 @@ mod secure_body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_stream(PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type }, 1 + usize::from(content_type.is_some()), extra_headers, body)
+            self.push_stream(PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type }, extra_headers, body)
         }
 
         /// Adds a policy-checked generic in-memory multipart part with caller-specified `headers`.
         pub fn part_with_headers<'a>(self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            self.push_bytes(PartHeaderSpec::Raw, 0, headers, data.into())
+            self.push_bytes(PartHeaderSpec::Raw, headers, data.into())
         }
 
         /// Adds a policy-checked generic pull-based streaming multipart part with caller-specified `headers`.
@@ -579,20 +593,40 @@ mod secure_body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_stream(PartHeaderSpec::Raw, 0, headers, body)
+            self.push_stream(PartHeaderSpec::Raw, headers, body)
         }
 
         #[inline]
-        fn push_byterange(mut self, f: impl FnOnce(RawMultipartBodyBuilder<E>) -> Result<RawMultipartBodyBuilder<E>, ME>) -> Result<Self, ME> {
+        fn push_byterange(
+            mut self, content_type: &[u8], range: (u64, u64, u64), check_len: impl FnOnce(u64) -> Result<(), ME>, f: impl FnOnce(RawMultipartBodyBuilder<E>) -> Result<RawMultipartBodyBuilder<E>, ME>,
+        ) -> Result<Self, ME> {
             self.check_part_slot()?;
+            let (start, end, total) = range;
+            let expected = self.inner.check_byterange_range(start, end, total)?;
+            check_len(expected)?;
+            bail_if!(content_type.is_empty() || !marbhttp_header_secure::value_control_free(content_type), ME::InvalidField);
+            let mut budget = [0usize, 0usize, self.total_header_bytes];
+            Self::charge_header_budget(self.config, &mut budget, b"Content-Type", content_type.len(), Some(false), true)?;
+            let cr_len = 8usize.saturating_add(marbhttp_body::multipart::_u64_dec_len(start)).saturating_add(marbhttp_body::multipart::_u64_dec_len(end)).saturating_add(marbhttp_body::multipart::_u64_dec_len(total));
+            Self::charge_header_budget(self.config, &mut budget, b"Content-Range", cr_len, Some(false), true)?;
             self.inner = f(self.inner)?;
-            self.part_count += 1;
+            (self.part_count, self.total_header_bytes) = (self.part_count + 1, budget[2]);
             Ok(self)
         }
 
         /// Adds a policy-checked in-memory `multipart/byteranges` part.
         pub fn byterange_bytes(self, content_type: &[u8], start: u64, end: u64, total: u64, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            self.push_byterange(|inner| inner.byterange_bytes(content_type, start, end, total, data))
+            let data = data.into();
+            let data_len = data.len() as u64;
+            self.push_byterange(
+                content_type,
+                (start, end, total),
+                |expected| {
+                    bail_if!(data_len != expected, ME::InvalidRange);
+                    Ok(())
+                },
+                |inner| inner.byterange_bytes(content_type, start, end, total, data),
+            )
         }
 
         /// Adds a policy-checked pull-based streaming `multipart/byteranges` part.
@@ -601,7 +635,16 @@ mod secure_body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_byterange(|inner| inner.byterange_stream(content_type, start, end, total, body))
+            let hint = body.size_hint();
+            self.push_byterange(
+                content_type,
+                (start, end, total),
+                |expected| {
+                    bail_if!(hint.lower() > expected || hint.upper().is_some_and(|u| u < expected), ME::InvalidRange);
+                    Ok(())
+                },
+                |inner| inner.byterange_stream(content_type, start, end, total, body),
+            )
         }
 
         /// Finalizes the builder into a pull-based streaming [`MultipartBody`] implementing [`Body`] and `Send`.

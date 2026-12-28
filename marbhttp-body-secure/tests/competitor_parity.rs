@@ -80,21 +80,21 @@ fn secure_multipart_body_builder_send_and_policy_enforcement() {
         .with_max_boundary_len(4)
         .with_max_parts(1)
         .with_max_part_headers(2)
-        .with_max_header_name(6)
-        .with_max_part_header_line(20)
-        .with_max_header_bytes_per_part(24)
-        .with_max_total_header_bytes(24);
+        .with_max_header_name(19)
+        .with_max_part_header_line(40)
+        .with_max_header_bytes_per_part(66)
+        .with_max_total_header_bytes(66);
     assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"12345", tight).unwrap_err(), MultipartError::InvalidBoundary);
     assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::from_random_bytes_with_config([1u8; 30], tight).unwrap_err(), MultipartError::InvalidBoundary);
     assert_eq!(mk_b(b"1234", tight).field(b"a", b"1").unwrap().field(b"b", b"2").unwrap_err(), MultipartError::TooManyParts);
     for (hdrs, err) in [
         ([(b"X-A".as_slice(), b"1".as_slice()), (b"X-B", b"2")].as_slice(), MultipartError::TooManyHeaders),
-        (&[(b"X-LongName", b"1")], MultipartError::ForbiddenHeader),
-        (&[(b"X-A", b"01234567890123456789")], MultipartError::HeaderLineTooLong),
+        (&[(b"X-Long-Extra-Header1", b"1")], MultipartError::ForbiddenHeader),
+        (&[(b"X-A", b"012345678901234567890123456789012345")], MultipartError::HeaderLineTooLong),
     ] {
         assert_eq!(mk_b(b"1234", tight).field_with_headers(b"a", b"1", hdrs.iter().copied()).unwrap_err(), err);
     }
-    let tight_bytes = SecureMultipartConfig::new().with_max_header_bytes_per_part(24).with_max_total_header_bytes(32);
+    let tight_bytes = SecureMultipartConfig::new().with_max_header_bytes_per_part(66).with_max_total_header_bytes(110);
     assert_eq!(mk_b(b"1234", tight_bytes).field_with_headers(b"a", b"1", [(b"X-A".as_slice(), b"12345678".as_slice()), (b"X-B", b"12345678")]).unwrap_err(), MultipartError::HeaderBytesTooLarge);
     assert_eq!(
         mk_b(b"1234", tight_bytes)
@@ -104,6 +104,94 @@ fn secure_multipart_body_builder_send_and_policy_enforcement() {
             .unwrap_err(),
         MultipartError::HeaderBytesTooLarge
     );
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn secure_multipart_body_builder_synthesized_header_budgets() {
+    let mk_form = |cfg: SecureMultipartConfig| SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"bnd", cfg).unwrap();
+    let mk_br = |cfg: SecureMultipartConfig| SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"bnd", cfg).unwrap();
+
+    // 1. field(b"a", b"1"): Content-Disposition: form-data; name="a"\r\n => name=19, line=40, wire=42, count=1.
+    let field_exact = SecureMultipartConfig::new().with_max_part_headers(1).with_max_header_name(19).with_max_part_header_line(40).with_max_header_bytes_per_part(42).with_max_total_header_bytes(42);
+    assert!(mk_form(field_exact).field(b"a", b"1").is_ok());
+    assert_eq!(mk_form(field_exact.with_max_part_headers(0)).field(b"a", b"1").unwrap_err(), MultipartError::TooManyHeaders);
+    assert_eq!(mk_form(field_exact.with_max_header_name(18)).field(b"a", b"1").unwrap_err(), MultipartError::ForbiddenHeader);
+    assert_eq!(mk_form(field_exact.with_max_part_header_line(39)).field(b"a", b"1").unwrap_err(), MultipartError::HeaderLineTooLong);
+    assert_eq!(mk_form(field_exact.with_max_header_bytes_per_part(41)).field(b"a", b"1").unwrap_err(), MultipartError::HeaderBytesTooLarge);
+    assert_eq!(mk_form(field_exact.with_max_total_header_bytes(41)).field(b"a", b"1").unwrap_err(), MultipartError::HeaderBytesTooLarge);
+    assert_eq!(mk_form(field_exact.with_max_total_header_bytes(83)).field(b"a", b"1").unwrap().field(b"b", b"2").unwrap_err(), MultipartError::HeaderBytesTooLarge);
+    assert!(mk_form(field_exact.with_max_total_header_bytes(84)).field(b"a", b"1").unwrap().field(b"b", b"2").is_ok());
+
+    // 2. file(b"f", b"a.txt", Some(b"text/plain"), b"x"): CD line=58/wire=60 + CT line=24/wire=26 => count=2, wire=86.
+    let file_exact = SecureMultipartConfig::new().with_max_part_headers(2).with_max_header_name(19).with_max_part_header_line(58).with_max_header_bytes_per_part(86).with_max_total_header_bytes(86);
+    assert!(mk_form(file_exact).file(b"f", b"a.txt", Some(b"text/plain"), b"x").is_ok());
+    assert_eq!(mk_form(file_exact.with_max_part_headers(1)).file(b"f", b"a.txt", Some(b"text/plain"), b"x").unwrap_err(), MultipartError::TooManyHeaders);
+    assert_eq!(mk_form(file_exact.with_max_header_name(18)).file(b"f", b"a.txt", Some(b"text/plain"), b"x").unwrap_err(), MultipartError::ForbiddenHeader);
+    assert_eq!(mk_form(file_exact.with_max_part_header_line(57)).file(b"f", b"a.txt", Some(b"text/plain"), b"x").unwrap_err(), MultipartError::HeaderLineTooLong);
+    assert_eq!(mk_form(file_exact.with_max_header_bytes_per_part(85)).file(b"f", b"a.txt", Some(b"text/plain"), b"x").unwrap_err(), MultipartError::HeaderBytesTooLarge);
+    assert_eq!(mk_form(file_exact.with_max_total_header_bytes(85)).file(b"f", b"a.txt", Some(b"text/plain"), b"x").unwrap_err(), MultipartError::HeaderBytesTooLarge);
+
+    // 3. file_utf8(b"f", "r\u{00e9}.txt", Some(b"text/plain"), b"x"):
+    //    `r\u{00e9}.txt` = 7 UTF-8 bytes (5 attr_char + 2 non-attr => 11 pct-encoded bytes).
+    //    CD val = 18+1+32+7+11 = 69, CD line = 19+2+69 = 90, CD wire = 92; CT wire = 26 => part wire = 118.
+    let utf8_exact = SecureMultipartConfig::new().with_max_part_headers(2).with_max_header_name(19).with_max_part_header_line(90).with_max_header_bytes_per_part(118).with_max_total_header_bytes(118);
+    assert!(mk_form(utf8_exact).file_utf8(b"f", "r\u{00e9}.txt", Some(b"text/plain"), b"x").is_ok());
+    assert_eq!(mk_form(utf8_exact.with_max_part_headers(1)).file_utf8(b"f", "r\u{00e9}.txt", Some(b"text/plain"), b"x").unwrap_err(), MultipartError::TooManyHeaders);
+    assert_eq!(mk_form(utf8_exact.with_max_header_name(18)).file_utf8(b"f", "r\u{00e9}.txt", Some(b"text/plain"), b"x").unwrap_err(), MultipartError::ForbiddenHeader);
+    assert_eq!(mk_form(utf8_exact.with_max_part_header_line(89)).file_utf8(b"f", "r\u{00e9}.txt", Some(b"text/plain"), b"x").unwrap_err(), MultipartError::HeaderLineTooLong);
+    assert_eq!(mk_form(utf8_exact.with_max_header_bytes_per_part(117)).file_utf8(b"f", "r\u{00e9}.txt", Some(b"text/plain"), b"x").unwrap_err(), MultipartError::HeaderBytesTooLarge);
+    assert_eq!(mk_form(utf8_exact.with_max_total_header_bytes(117)).file_utf8(b"f", "r\u{00e9}.txt", Some(b"text/plain"), b"x").unwrap_err(), MultipartError::HeaderBytesTooLarge);
+
+    // 4. stream_part & stream_part_utf8 enforce identical synthesized header budgets.
+    assert!(mk_form(file_exact).stream_part(b"f", Some(b"a.txt"), Some(b"text/plain"), Full::new(b"x")).is_ok());
+    assert_eq!(mk_form(file_exact.with_max_part_headers(1)).stream_part(b"f", Some(b"a.txt"), Some(b"text/plain"), Full::new(b"x")).unwrap_err(), MultipartError::TooManyHeaders);
+    assert_eq!(mk_form(file_exact.with_max_header_name(18)).stream_part(b"f", Some(b"a.txt"), Some(b"text/plain"), Full::new(b"x")).unwrap_err(), MultipartError::ForbiddenHeader);
+    assert_eq!(mk_form(file_exact.with_max_part_header_line(57)).stream_part(b"f", Some(b"a.txt"), Some(b"text/plain"), Full::new(b"x")).unwrap_err(), MultipartError::HeaderLineTooLong);
+    assert_eq!(mk_form(file_exact.with_max_header_bytes_per_part(85)).stream_part(b"f", Some(b"a.txt"), Some(b"text/plain"), Full::new(b"x")).unwrap_err(), MultipartError::HeaderBytesTooLarge);
+    assert_eq!(mk_form(file_exact.with_max_total_header_bytes(85)).stream_part(b"f", Some(b"a.txt"), Some(b"text/plain"), Full::new(b"x")).unwrap_err(), MultipartError::HeaderBytesTooLarge);
+
+    assert!(mk_form(utf8_exact).stream_part_utf8(b"f", Some("r\u{00e9}.txt"), Some(b"text/plain"), Full::new(b"x")).is_ok());
+    assert_eq!(mk_form(utf8_exact.with_max_part_headers(1)).stream_part_utf8(b"f", Some("r\u{00e9}.txt"), Some(b"text/plain"), Full::new(b"x")).unwrap_err(), MultipartError::TooManyHeaders);
+    assert_eq!(mk_form(utf8_exact.with_max_header_name(18)).stream_part_utf8(b"f", Some("r\u{00e9}.txt"), Some(b"text/plain"), Full::new(b"x")).unwrap_err(), MultipartError::ForbiddenHeader);
+    assert_eq!(mk_form(utf8_exact.with_max_part_header_line(89)).stream_part_utf8(b"f", Some("r\u{00e9}.txt"), Some(b"text/plain"), Full::new(b"x")).unwrap_err(), MultipartError::HeaderLineTooLong);
+    assert_eq!(mk_form(utf8_exact.with_max_header_bytes_per_part(117)).stream_part_utf8(b"f", Some("r\u{00e9}.txt"), Some(b"text/plain"), Full::new(b"x")).unwrap_err(), MultipartError::HeaderBytesTooLarge);
+    assert_eq!(mk_form(utf8_exact.with_max_total_header_bytes(117)).stream_part_utf8(b"f", Some("r\u{00e9}.txt"), Some(b"text/plain"), Full::new(b"x")).unwrap_err(), MultipartError::HeaderBytesTooLarge);
+
+    // 5. byterange_bytes & byterange_stream:
+    //    Content-Type: text/plain\r\n (name=12, line=24, wire=26) + Content-Range: bytes 0-3/10\r\n (name=13, line=27, wire=29) => count=2, wire=55.
+    let br_exact = SecureMultipartConfig::new().with_max_part_headers(2).with_max_header_name(13).with_max_part_header_line(27).with_max_header_bytes_per_part(55).with_max_total_header_bytes(55);
+    assert!(mk_br(br_exact).byterange_bytes(b"text/plain", 0, 3, 10, b"abcd").is_ok());
+    assert_eq!(mk_br(br_exact.with_max_part_headers(1)).byterange_bytes(b"text/plain", 0, 3, 10, b"abcd").unwrap_err(), MultipartError::TooManyHeaders);
+    assert_eq!(mk_br(br_exact.with_max_header_name(12)).byterange_bytes(b"text/plain", 0, 3, 10, b"abcd").unwrap_err(), MultipartError::ForbiddenHeader);
+    assert_eq!(mk_br(br_exact.with_max_part_header_line(26)).byterange_bytes(b"text/plain", 0, 3, 10, b"abcd").unwrap_err(), MultipartError::HeaderLineTooLong);
+    assert_eq!(mk_br(br_exact.with_max_header_bytes_per_part(54)).byterange_bytes(b"text/plain", 0, 3, 10, b"abcd").unwrap_err(), MultipartError::HeaderBytesTooLarge);
+    assert_eq!(mk_br(br_exact.with_max_total_header_bytes(54)).byterange_bytes(b"text/plain", 0, 3, 10, b"abcd").unwrap_err(), MultipartError::HeaderBytesTooLarge);
+    assert_eq!(
+        mk_br(br_exact.with_max_total_header_bytes(109)).byterange_bytes(b"text/plain", 0, 3, 10, b"abcd").unwrap().byterange_bytes(b"text/plain", 4, 7, 10, b"efgh").unwrap_err(),
+        MultipartError::HeaderBytesTooLarge
+    );
+    assert!(mk_br(br_exact.with_max_total_header_bytes(110)).byterange_bytes(b"text/plain", 0, 3, 10, b"abcd").unwrap().byterange_bytes(b"text/plain", 4, 7, 10, b"efgh").is_ok());
+
+    assert!(mk_br(br_exact).byterange_stream(b"text/plain", 0, 3, 10, Full::new(b"abcd")).is_ok());
+    assert_eq!(mk_br(br_exact.with_max_part_headers(1)).byterange_stream(b"text/plain", 0, 3, 10, Full::new(b"abcd")).unwrap_err(), MultipartError::TooManyHeaders);
+    assert_eq!(mk_br(br_exact.with_max_header_name(12)).byterange_stream(b"text/plain", 0, 3, 10, Full::new(b"abcd")).unwrap_err(), MultipartError::ForbiddenHeader);
+    assert_eq!(mk_br(br_exact.with_max_part_header_line(26)).byterange_stream(b"text/plain", 0, 3, 10, Full::new(b"abcd")).unwrap_err(), MultipartError::HeaderLineTooLong);
+    assert_eq!(mk_br(br_exact.with_max_header_bytes_per_part(54)).byterange_stream(b"text/plain", 0, 3, 10, Full::new(b"abcd")).unwrap_err(), MultipartError::HeaderBytesTooLarge);
+    assert_eq!(mk_br(br_exact.with_max_total_header_bytes(54)).byterange_stream(b"text/plain", 0, 3, 10, Full::new(b"abcd")).unwrap_err(), MultipartError::HeaderBytesTooLarge);
+
+    // 6. Error precedence: InvalidField / InvalidRange beat header budget limits on invalid inputs.
+    let zero_hdrs = SecureMultipartConfig::new().with_max_part_headers(0).with_max_header_name(1).with_max_part_header_line(1).with_max_header_bytes_per_part(1).with_max_total_header_bytes(1);
+    assert_eq!(mk_form(zero_hdrs).field(b"bad\"name", b"1").unwrap_err(), MultipartError::InvalidField);
+    assert_eq!(mk_form(zero_hdrs).file(b"f", b"bad\r\n.txt", None, b"1").unwrap_err(), MultipartError::InvalidField);
+    assert_eq!(mk_form(zero_hdrs).file_utf8(b"f", "bad\x07.txt", None, b"1").unwrap_err(), MultipartError::InvalidField);
+    assert_eq!(mk_form(zero_hdrs).file(b"f", b"ok.txt", Some(b""), b"1").unwrap_err(), MultipartError::InvalidField);
+    assert_eq!(mk_br(zero_hdrs).field(b"a", b"1").unwrap_err(), MultipartError::InvalidField);
+    assert_eq!(mk_br(zero_hdrs).byterange_bytes(b"text/plain", 5, 2, 10, b"abcd").unwrap_err(), MultipartError::InvalidRange);
+    assert_eq!(mk_br(zero_hdrs).byterange_bytes(b"text/plain", 0, 3, 10, b"ab").unwrap_err(), MultipartError::InvalidRange);
+    assert_eq!(mk_br(zero_hdrs).byterange_stream(b"text/plain", 0, 3, 10, Full::new(b"ab")).unwrap_err(), MultipartError::InvalidRange);
+    assert_eq!(mk_form(zero_hdrs).byterange_bytes(b"text/plain", 0, 3, 10, b"abcd").unwrap_err(), MultipartError::InvalidRange);
+    assert_eq!(mk_br(zero_hdrs).byterange_bytes(b"bad\r\nct", 0, 3, 10, b"abcd").unwrap_err(), MultipartError::InvalidField);
 }
 
 #[cfg(feature = "alloc")]

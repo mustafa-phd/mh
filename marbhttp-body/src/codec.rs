@@ -3125,9 +3125,10 @@ mod deflate {
                 nice_match: self.level.nice_match(),
                 max_insert: self.level.max_insert(),
             };
-            let mut head = vec![0u16; hash_size];
-            let mut prev = vec![0u16; prev_len];
-            let mut tokens = vec![0u16; end.min(TOK_CAP) + 2];
+            let tok_cap = end.min(TOK_CAP) + 2;
+            let mut tables = vec![0u16; hash_size + prev_len + tok_cap];
+            let (head, rest) = tables.split_at_mut(hash_size);
+            let (prev, tokens) = rest.split_at_mut(prev_len);
             let mut freqs = BlockFreqsBuf::new();
             let (mut pos, mut misses) = (0usize, 0usize);
 
@@ -3135,7 +3136,7 @@ mod deflate {
                 let block_start = pos;
                 freqs.reset();
                 let tok_len;
-                (pos, tok_len) = lz77_scan_block(input, (pos, end, 1, end), (&mut head, &mut prev), (&mut tokens, 0), &mut freqs, params, &mut misses);
+                (pos, tok_len) = lz77_scan_block(input, (pos, end, 1, end), (head, prev), (tokens, 0), &mut freqs, params, &mut misses);
                 freqs.lit[256] = 1;
                 let is_final = pos == end;
                 Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], &freqs, is_final);

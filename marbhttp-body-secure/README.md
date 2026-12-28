@@ -183,8 +183,8 @@ with identical security verdicts.
 ## Tests
 
 Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
-`tests/multipart.rs`, `tests/sse_form.rs`, and `tests/streaming_secure.rs`,
-covering: `Body` trait
+`tests/competitor_parity.rs`, `tests/multipart.rs`, `tests/sse_form.rs`, and
+`tests/streaming_secure.rs`, covering: `Body` trait
 integration and `write_body`, secure CL exact/short/over-limit, unified
 `SecureBodyDecoder` + `reset`, in-place secure chunked decoding,
 `SecureTrailerIter` parity, trailer CL/TE/Host rejection, obscured framing

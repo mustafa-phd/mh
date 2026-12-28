@@ -27,7 +27,7 @@ use core::marker::PhantomData;
 
 use marbhttp_header_secure::_swar::{is_ctl_byte, word_has_mask, HEX_LOWER};
 use marbhttp_header_secure::{
-    bail_if, classify_known_header, doc_struct, doc_struct_enum, parse_content_length, trim_ows, Header as SpanHeader, KnownHeader, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS,
+    bail_if, classify_known_header, doc_struct, doc_struct_enum, parse_content_length, trim_ows, Header as SpanHeader, KnownHeader, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS_STATIC,
 };
 
 pub use crate::body::{
@@ -1711,7 +1711,7 @@ fn find_col_slow<const CHECK_CTL: bool>(lim: &[u8], start: usize, eol: usize, ma
             let b = lim[i];
             if b == b':' {
                 return (i > 0).then_some(i);
-            } else if !TE_TOKEN_CHARS[b as usize] || b == b'_' {
+            } else if !TE_TOKEN_CHARS_STATIC[b as usize] || b == b'_' {
                 return None;
             }
             i += 1;
@@ -2103,20 +2103,20 @@ const fn step_ext_phase(phase: SizePhase, b: u8) -> ExtNext {
         (P::PreSemiBws, b';') => N::Phase(P::ExtPreName),
         (P::PreSemiBws, _) => N::BadSize,
         (P::ExtPreName, b' ' | b'\t') => N::Phase(P::ExtPreName),
-        (P::ExtPreName, _) if TE_TOKEN_CHARS[b as usize] => N::Phase(P::ExtName),
+        (P::ExtPreName, _) if TE_TOKEN_CHARS_STATIC[b as usize] => N::Phase(P::ExtName),
         (P::ExtName, b' ' | b'\t') => N::Phase(P::ExtPostNameBws),
         (P::ExtName, b';') => N::Phase(P::ExtPreName),
         (P::ExtName, b'=') => N::Phase(P::ExtPreVal),
-        (P::ExtName, _) if TE_TOKEN_CHARS[b as usize] => N::Phase(P::ExtName),
+        (P::ExtName, _) if TE_TOKEN_CHARS_STATIC[b as usize] => N::Phase(P::ExtName),
         (P::ExtPostNameBws, b' ' | b'\t') => N::Phase(P::ExtPostNameBws),
         (P::ExtPostNameBws, b';') => N::Phase(P::ExtPreName),
         (P::ExtPostNameBws, b'=') => N::Phase(P::ExtPreVal),
         (P::ExtPreVal, b' ' | b'\t') => N::Phase(P::ExtPreVal),
         (P::ExtPreVal, b'"') => N::Phase(P::ExtQuoted),
-        (P::ExtPreVal, _) if TE_TOKEN_CHARS[b as usize] => N::Phase(P::ExtValTok),
+        (P::ExtPreVal, _) if TE_TOKEN_CHARS_STATIC[b as usize] => N::Phase(P::ExtValTok),
         (P::ExtValTok, b' ' | b'\t') => N::Phase(P::ExtPostValBws),
         (P::ExtValTok, b';') => N::Phase(P::ExtPreName),
-        (P::ExtValTok, _) if TE_TOKEN_CHARS[b as usize] => N::Phase(P::ExtValTok),
+        (P::ExtValTok, _) if TE_TOKEN_CHARS_STATIC[b as usize] => N::Phase(P::ExtValTok),
         (P::ExtQuoted, b'"') => N::Phase(P::ExtPostQuoted),
         (P::ExtQuoted, b'\\') => N::Phase(P::ExtQuotedEsc),
         (P::ExtQuoted | P::ExtQuotedEsc, _) if !is_ctl_byte(b) => N::Phase(P::ExtQuoted),
@@ -2130,7 +2130,7 @@ const fn step_ext_phase(phase: SizePhase, b: u8) -> ExtNext {
 #[inline(always)]
 fn scan_simple_ext_end(s: &[u8], start: usize, lim: usize) -> Option<usize> {
     let mut p = start;
-    while p < lim && TE_TOKEN_CHARS[s[p] as usize] {
+    while p < lim && TE_TOKEN_CHARS_STATIC[s[p] as usize] {
         p += 1;
     }
     if p == start {
@@ -2139,7 +2139,7 @@ fn scan_simple_ext_end(s: &[u8], start: usize, lim: usize) -> Option<usize> {
     if p < lim && s[p] == b'=' {
         p += 1;
         let vs = p;
-        while p < lim && TE_TOKEN_CHARS[s[p] as usize] {
+        while p < lim && TE_TOKEN_CHARS_STATIC[s[p] as usize] {
             p += 1;
         }
         if p == vs {
