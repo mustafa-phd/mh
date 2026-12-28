@@ -107,7 +107,7 @@ impl SecureSseEncoder {
     #[doc = "Writes a `data:` payload, splitting multi-line input and enforcing line, event, and stream limits."]
     #[inline(always)]
     pub fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.data_dyn(data, &mut crate::DynSink(out))
+        self.data_dyn(data, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[inline(never)]
     fn event_dyn(&mut self, event_type: &[u8], out: &mut dyn ByteSink) -> Result<usize, SseError> {
@@ -116,7 +116,7 @@ impl SecureSseEncoder {
     #[doc = "Writes an `event: <type>\\n` line after validating limits and rejecting CR/LF/NUL."]
     #[inline(always)]
     pub fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.event_dyn(event_type, &mut crate::DynSink(out))
+        self.event_dyn(event_type, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[inline(never)]
     fn id_dyn(&mut self, id: &[u8], out: &mut dyn ByteSink) -> Result<usize, SseError> {
@@ -125,7 +125,7 @@ impl SecureSseEncoder {
     #[doc = "Writes an `id: <id>\\n` line after validating limits and rejecting CR/LF/NUL."]
     #[inline(always)]
     pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.id_dyn(id, &mut crate::DynSink(out))
+        self.id_dyn(id, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[inline(never)]
     fn retry_dyn(&mut self, millis: u64, out: &mut dyn ByteSink) -> Result<usize, SseError> {
@@ -135,7 +135,7 @@ impl SecureSseEncoder {
     #[doc = "Writes a `retry: <millis>\\n` line after validating limits."]
     #[inline(always)]
     pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SseError> {
-        self.retry_dyn(millis, &mut crate::DynSink(out))
+        self.retry_dyn(millis, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[inline(never)]
     fn comment_dyn(&mut self, text: &[u8], out: &mut dyn ByteSink) -> Result<usize, SseError> {
@@ -151,7 +151,7 @@ impl SecureSseEncoder {
     #[doc = "Writes a `: <text>\\n` comment line after validating limits and rejecting CR/LF/NUL."]
     #[inline(always)]
     pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.comment_dyn(text, &mut crate::DynSink(out))
+        self.comment_dyn(text, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[inline(never)]
     fn keep_alive_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, SseError> {
@@ -162,7 +162,7 @@ impl SecureSseEncoder {
     #[doc = "Writes a keep-alive ping comment (`:\\n`) enforcing line and stream limits."]
     #[inline(always)]
     pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
-        self.keep_alive_dyn(&mut crate::DynSink(out))
+        self.keep_alive_dyn(&mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[inline(never)]
     fn end_event_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, SseError> {
@@ -174,7 +174,7 @@ impl SecureSseEncoder {
     #[doc = "Writes the blank event-dispatch line (`\\n`) and resets per-event counters."]
     #[inline(always)]
     pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
-        self.end_event_dyn(&mut crate::DynSink(out))
+        self.end_event_dyn(&mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[inline(never)]
     fn encode_event_dyn(&mut self, ev: &SseEvent<'_>, out: &mut dyn ByteSink) -> Result<usize, SseError> {
@@ -185,7 +185,7 @@ impl SecureSseEncoder {
     #[doc = "Atomically encodes a complete structured [`SseEvent`] enforcing all [`SecureSseConfig`] line, field, event, comment, and stream limits."]
     #[inline(always)]
     pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> {
-        self.encode_event_dyn(ev, &mut crate::DynSink(out))
+        self.encode_event_dyn(ev, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureSseWriter`]."]

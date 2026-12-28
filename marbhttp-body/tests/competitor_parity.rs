@@ -24,6 +24,30 @@ fn content_encoding_token_parsing_no_std() {
 }
 
 #[cfg(feature = "alloc")]
+#[path = "common/codec_driver.rs"]
+mod codec_driver;
+#[cfg(feature = "alloc")]
+#[path = "mp_common/driver.rs"]
+mod mp_driver;
+
+#[cfg(feature = "alloc")]
+fn decode_incremental<D: marbhttp_body::codec::StreamCodec>(dec: &mut D, input: &[u8], is_eof: bool) -> (alloc::vec::Vec<u8>, bool) {
+    let (mut out, mut tmp, mut pos) = (alloc::vec::Vec::new(), [0u8; 64], 0usize);
+    loop {
+        let p = dec.process(&input[pos..], &mut tmp, is_eof).unwrap();
+        pos += p.consumed;
+        out.extend_from_slice(&tmp[..p.produced]);
+        if p.finished {
+            return (out, true);
+        }
+        if p.consumed == 0 && p.produced == 0 {
+            assert_eq!(pos, input.len());
+            return (out, false);
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
 mod alloc_tests {
     use alloc::vec;
     use alloc::vec::Vec;
@@ -31,8 +55,10 @@ mod alloc_tests {
     use marbhttp_body::codec::{
         parse_content_encoding, CodecBody, CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder,
     };
-    use marbhttp_body::multipart::{MultipartBody, MultipartBodyBuilder, MultipartConfig, MultipartDecoder, MultipartStep};
+    use marbhttp_body::multipart::{MultipartBody, MultipartBodyBuilder, MultipartConfig, MultipartDecoder};
     use marbhttp_body::{Body, BodyFrame, Full};
+
+    use super::{codec_driver, decode_incremental, mp_driver};
 
     fn assert_send<T: Send>() {}
 
@@ -68,38 +94,6 @@ mod alloc_tests {
                 return wire;
             }
             assert!(p.produced > 0);
-        }
-    }
-
-    fn decode_incremental<D: StreamCodec>(dec: &mut D, input: &[u8], is_eof: bool) -> (Vec<u8>, bool) {
-        let mut out = Vec::new();
-        let mut tmp = [0u8; 64];
-        let mut pos = 0usize;
-        loop {
-            let p = dec.process(&input[pos..], &mut tmp, is_eof).unwrap();
-            pos += p.consumed;
-            out.extend_from_slice(&tmp[..p.produced]);
-            if p.finished {
-                return (out, true);
-            }
-            if p.consumed == 0 && p.produced == 0 {
-                assert_eq!(pos, input.len());
-                return (out, false);
-            }
-        }
-    }
-
-    fn encode_all<E: StreamCodec>(mut enc: E, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut tmp = [0u8; 256];
-        let mut pos = 0usize;
-        loop {
-            let p = enc.process(&input[pos..], &mut tmp, true).unwrap();
-            pos += p.consumed;
-            out.extend_from_slice(&tmp[..p.produced]);
-            if p.finished {
-                return out;
-            }
         }
     }
 
@@ -177,35 +171,7 @@ mod alloc_tests {
         assert_eq!(wire.len() as u64, exact);
 
         let mut dec = MultipartDecoder::new(b"parity-bnd", MultipartConfig::new()).unwrap();
-        let mut pos = 0usize;
-        let mut parts = Vec::new();
-        let mut cur_hdrs = Vec::new();
-        let mut cur_body = Vec::new();
-        while pos < wire.len() {
-            match dec.step(&wire[pos..]).unwrap() {
-                MultipartStep::PartStart { consumed } => {
-                    cur_hdrs.clear();
-                    cur_body.clear();
-                    pos += consumed;
-                }
-                MultipartStep::Header { name, value, consumed } => {
-                    cur_hdrs.push((name.to_vec(), value.to_vec()));
-                    pos += consumed;
-                }
-                MultipartStep::HeadersEnd { consumed } => pos += consumed,
-                MultipartStep::Body { data, consumed } => {
-                    cur_body.extend_from_slice(data);
-                    pos += consumed;
-                }
-                MultipartStep::PartEnd { consumed } => {
-                    parts.push((core::mem::take(&mut cur_hdrs), core::mem::take(&mut cur_body)));
-                    pos += consumed;
-                }
-                MultipartStep::Done { .. } | MultipartStep::Incomplete { .. } => {
-                    break;
-                }
-            }
-        }
+        let parts = mp_driver::drive_mp_step(&mut dec, &wire, usize::MAX, None, |n, v, _| (n.to_vec(), v.to_vec())).unwrap();
         assert_eq!(parts.len(), 6);
         assert!(parts[0].0.contains(&(b"X-Part-Id".to_vec(), b"p1".to_vec())));
         assert_eq!(parts[0].1, b"{\"v\":1}");
@@ -231,10 +197,10 @@ mod alloc_tests {
         assert_eq!(parse_content_encoding(b"gzip, deflate, gzip, deflate, gzip", 4), Err(CodecError::EncodingDepthExceeded));
 
         let plain = b"Stacked Content-Encoding test payload! ".repeat(64);
-        let gz = encode_all(GzipEncoder::new(), &plain);
-        let zl = encode_all(ZlibEncoder::new(), &plain);
-        let def_then_gz = encode_all(GzipEncoder::new(), &zl);
-        let gz_then_def = encode_all(ZlibEncoder::new(), &gz);
+        let gz = codec_driver::codec_all(GzipEncoder::new(), &plain).unwrap();
+        let zl = codec_driver::codec_all(ZlibEncoder::new(), &plain).unwrap();
+        let def_then_gz = codec_driver::codec_all(GzipEncoder::new(), &zl).unwrap();
+        let gz_then_def = codec_driver::codec_all(ZlibEncoder::new(), &gz).unwrap();
 
         for (hdr, wire) in [
             (b"identity".as_slice(), plain.as_slice()),
@@ -258,19 +224,7 @@ mod alloc_tests {
         let mut dec = ContentEncodingDecoder::from_header(b"deflate, gzip").unwrap();
         assert_eq!(dec.depth(), 2);
         for _ in 0..2 {
-            let mut out = Vec::new();
-            let mut tmp = [0u8; 17];
-            let mut pos = 0usize;
-            loop {
-                let end = (pos + 5).min(def_then_gz.len());
-                let is_eof = end == def_then_gz.len();
-                let p = dec.process(&def_then_gz[pos..end], &mut tmp, is_eof).unwrap();
-                pos += p.consumed;
-                out.extend_from_slice(&tmp[..p.produced]);
-                if p.finished {
-                    break;
-                }
-            }
+            let out = codec_driver::run_codec_chunked(&mut dec, &def_then_gz, 5, 17).unwrap();
             assert_eq!(out, plain);
             dec.reset();
         }
@@ -310,22 +264,7 @@ mod std_tests {
         }
     }
 
-    fn drain_decoder<D: StreamCodec>(dec: &mut D, input: &[u8], is_eof: bool) -> (Vec<u8>, bool) {
-        let mut out = Vec::new();
-        let mut tmp = [0u8; 64];
-        let mut pos = 0usize;
-        loop {
-            let p = dec.process(&input[pos..], &mut tmp, is_eof).unwrap();
-            pos += p.consumed;
-            out.extend_from_slice(&tmp[..p.produced]);
-            if p.finished {
-                return (out, true);
-            }
-            if p.consumed == 0 && p.produced == 0 {
-                return (out, false);
-            }
-        }
-    }
+    use super::decode_incremental;
 
     fn verify_codec_writer_flush<E: StreamCodec, D: StreamCodec>(enc: E, mut dec: D) {
         let shared = SharedBuf::default();
@@ -335,19 +274,19 @@ mod std_tests {
         w.flush().unwrap();
         let chunk1 = shared.take_bytes();
         assert!(chunk1.ends_with(&[0x00, 0x00, 0xFF, 0xFF]));
-        let (out1, fin1) = drain_decoder(&mut dec, &chunk1, false);
+        let (out1, fin1) = decode_incremental(&mut dec, &chunk1, false);
         assert!(!fin1 && out1 == b"{\"line\":1}\n");
 
         w.write_all(b"{\"line\":2}\n").unwrap();
         w.flush().unwrap();
         let chunk2 = shared.take_bytes();
         assert!(chunk2.ends_with(&[0x00, 0x00, 0xFF, 0xFF]));
-        let (out2, fin2) = drain_decoder(&mut dec, &chunk2, false);
+        let (out2, fin2) = decode_incremental(&mut dec, &chunk2, false);
         assert!(!fin2 && out2 == b"{\"line\":2}\n");
 
         let _ = w.finish().unwrap();
         let tail = shared.take_bytes();
-        let (out3, fin3) = drain_decoder(&mut dec, &tail, true);
+        let (out3, fin3) = decode_incremental(&mut dec, &tail, true);
         assert!(fin3 && out3.is_empty());
     }
 

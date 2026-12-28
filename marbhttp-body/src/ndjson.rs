@@ -372,8 +372,8 @@ impl NdjsonEncoder {
     pub const fn wire_written(&self) -> u64 {
         self.wire_written
     }
-    #[inline]
-    fn write_record_raw<S: ByteSink + ?Sized>(&mut self, record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<usize, NE> {
+    #[inline(never)]
+    fn write_record_raw_dyn(&mut self, record: &[u8], is_seq: bool, total: usize, out: &mut dyn ByteSink) -> Result<usize, NE> {
         let n = if !out.claim_is_zero_fill()
             && let Some(dst) = out.try_claim_slice(total)
         {
@@ -398,16 +398,16 @@ impl NdjsonEncoder {
         (self.records_written, self.wire_written) = (self.records_written + 1, self.wire_written.saturating_add(n as u64));
         Ok(n)
     }
-    #[doc = "Atomically writes one framed record into `out`, rejecting embedded CR, LF, or (for JSON-seq) RS (`0x1E`) bytes."]
-    pub fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE> {
+    #[inline(never)]
+    fn write_record_dyn(&mut self, record: &[u8], out: &mut dyn ByteSink) -> Result<usize, NE> {
         let is_seq = matches!(self.format, NdjsonFormat::JsonSeq);
         let (bad, _) = if is_seq { scan_outbound_fused::<true, false>(record) } else { scan_outbound_fused::<false, false>(record) };
         bail_if!(bad, NE::InvalidRecord);
         let total = record.len().checked_add(1 + usize::from(is_seq)).ok_or(NE::SinkOverflow)?;
-        self.write_record_raw(record, is_seq, total, out)
+        self.write_record_raw_dyn(record, is_seq, total, out)
     }
-    #[doc = "Atomically writes one framed record into `out` while enforcing `cfg`'s DoS limits (`max_record_bytes`, `max_records`, `max_stream_bytes`) and optional UTF-8 validation in a single pass."]
-    pub fn write_record_checked<S: ByteSink + ?Sized>(&mut self, record: &[u8], cfg: &NdjsonConfig, out: &mut S) -> Result<usize, NE> {
+    #[inline(never)]
+    fn write_record_checked_dyn(&mut self, record: &[u8], cfg: &NdjsonConfig, out: &mut dyn ByteSink) -> Result<usize, NE> {
         let is_seq = matches!(self.format, NdjsonFormat::JsonSeq);
         bail_if!(record.len() > cfg.max_record_bytes, NE::RecordTooLarge);
         bail_if!(self.records_written >= cfg.max_records, NE::TooManyRecords);
@@ -421,7 +421,17 @@ impl NdjsonEncoder {
         };
         bail_if!(bad, NE::InvalidRecord);
         bail_if!(cfg.require_utf8 && non_ascii && core::str::from_utf8(record).is_err(), NE::InvalidUtf8);
-        self.write_record_raw(record, is_seq, total, out)
+        self.write_record_raw_dyn(record, is_seq, total, out)
+    }
+    #[doc = "Atomically writes one framed record into `out`, rejecting embedded CR, LF, or (for JSON-seq) RS (`0x1E`) bytes."]
+    #[inline(always)]
+    pub fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE> {
+        self.write_record_dyn(record, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+    }
+    #[doc = "Atomically writes one framed record into `out` while enforcing `cfg`'s DoS limits (`max_record_bytes`, `max_records`, `max_stream_bytes`) and optional UTF-8 validation in a single pass."]
+    #[inline(always)]
+    pub fn write_record_checked<S: ByteSink + ?Sized>(&mut self, record: &[u8], cfg: &NdjsonConfig, out: &mut S) -> Result<usize, NE> {
+        self.write_record_checked_dyn(record, cfg, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`NdjsonWriter`]."]

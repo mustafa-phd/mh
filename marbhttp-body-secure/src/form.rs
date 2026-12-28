@@ -77,7 +77,7 @@ impl SecureFormEncoder {
     #[doc = "Validates `(name, value)` against [`SecureFormConfig`] and encodes the pair atomically into `out`."]
     #[inline(always)]
     pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
-        self.field_dyn(name, value, &mut crate::DynSink(out))
+        self.field_dyn(name, value, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureFormWriter`]."]

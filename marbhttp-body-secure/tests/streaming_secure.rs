@@ -4,37 +4,17 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-use core::cell::Cell;
+#[path = "common/clock.rs"]
+mod clock;
+use clock::CountingClock;
 use core::time::Duration;
 
 use marbhttp_body_secure::sse::SecureSseEncoder;
-use marbhttp_body_secure::timeout::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard, SecureTimeoutConfig, TimeoutBody, TimeoutBodyError};
+use marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard, SecureTimeoutConfig, TimeoutBody, TimeoutBodyError};
 use marbhttp_body_secure::{
     encode_chunk_end_with_compiled_allowlist, encode_chunk_end_with_trailers_config, Body, BodyEncoder, BodyFrame, EncodeError, Framing, IterBody, SecureBodyConfig, SecureChunkedEncoder, SecureNdjsonConfig, SliceSink,
     TrailerAllowlist,
 };
-
-struct CountingClock {
-    now: Cell<Duration>,
-    reads: Cell<usize>,
-}
-
-impl CountingClock {
-    fn new(secs: u64) -> Self {
-        Self { now: Cell::new(Duration::from_secs(secs)), reads: Cell::new(0) }
-    }
-
-    fn advance(&self, delta: Duration) {
-        self.now.set(self.now.get() + delta);
-    }
-}
-
-impl BodyClock for &CountingClock {
-    fn now(&self) -> Duration {
-        self.reads.set(self.reads.get() + 1);
-        self.now.get()
-    }
-}
 
 #[test]
 fn compiled_allowlist_small_slice_fast_path_and_secure_sse_retry() {
