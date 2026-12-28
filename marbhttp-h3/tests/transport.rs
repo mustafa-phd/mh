@@ -1585,3 +1585,233 @@ fn tokio_quiche_poll_readable_isolates_single_stream_error_and_keeps_connection_
     assert!(got_resp4, "client must receive 200 response on healthy stream 4");
     let _ = got_stream4;
 }
+
+#[test]
+fn wt_bidi_fallback_enforces_max_concurrent_streams_and_buffer_caps() {
+    let cfg = wt_cfg(4).with_max_concurrent_streams(2).with_max_total_buffered_bytes(1024);
+    let (mut drv, mut tr) = drv_tr(srv_cfg(cfg));
+    drv.connection_mut().register_webtransport_session(0).unwrap();
+
+    // Two streams enter pending_wt_bidi via [0x40] then fall back to normal HTTP/3 request streams via [0x00].
+    for sid in [4u64, 8] {
+        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: sid, data: &[0x40], fin: false }, |_, _| {}).unwrap();
+        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: sid, data: &[0x00], fin: false }, |_, _| {}).unwrap();
+    }
+    assert_eq!(drv.buffered_stream_bytes(), 4);
+
+    // Subsequent fallback streams must NOT bypass max_concurrent_streams or amplify heap allocations.
+    for i in 3..=200u64 {
+        let sid = i * 4;
+        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: sid, data: &[0x40], fin: false }, |_, _| {}).unwrap();
+        let res = drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: sid, data: &[0x00], fin: false }, |_, _| {});
+        assert_eq!(res, Err(H3Error::MaxConcurrentStreamsExceeded), "stream {sid} must be rejected at max_concurrent_streams");
+    }
+    assert_eq!(drv.buffered_stream_bytes(), 4, "rejected fallback streams must not accumulate buffered bytes");
+
+    // Resetting one stream frees a slot so a new fallback stream is admitted cleanly.
+    drv.reset_bidi_stream(4);
+    drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 1000, data: &[0x40], fin: false }, |_, _| {}).unwrap();
+    drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 1000, data: &[0x00], fin: false }, |_, _| {}).unwrap();
+    assert_eq!(drv.buffered_stream_bytes(), 4);
+}
+
+#[derive(Default)]
+struct PartialErrTransport {
+    bidi: Vec<(u64, Vec<u8>, bool)>,
+    uni: Vec<(u64, Vec<u8>, bool)>,
+    partial_limit: usize,
+    fail_after_partial: bool,
+    hit_partial: bool,
+}
+
+impl PartialErrTransport {
+    fn arm(&mut self, partial_limit: usize) {
+        self.partial_limit = partial_limit;
+        self.fail_after_partial = true;
+        self.hit_partial = false;
+    }
+    fn recover(&mut self) {
+        self.fail_after_partial = false;
+        self.partial_limit = usize::MAX;
+    }
+    fn bidi_wire(&self, sid: u64) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        let mut fin = false;
+        for (id, bytes, f) in &self.bidi {
+            if *id == sid {
+                out.extend_from_slice(bytes);
+                fin |= *f;
+            }
+        }
+        (out, fin)
+    }
+}
+
+impl QuicTransport for PartialErrTransport {
+    type Error = MockErr;
+    fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, Self::Error> {
+        self.send_uni_stream_fin(sid, data, false)
+    }
+    fn send_uni_stream_fin(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, Self::Error> {
+        if self.fail_after_partial {
+            if self.hit_partial {
+                return Err(MockErr::Conn);
+            }
+            self.hit_partial = true;
+            let n = data.len().min(self.partial_limit);
+            self.uni.push((sid, data[..n].to_vec(), fin && n == data.len()));
+            return Ok(n);
+        }
+        self.uni.push((sid, data.to_vec(), fin));
+        Ok(data.len())
+    }
+    fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, Self::Error> {
+        if self.fail_after_partial {
+            if self.hit_partial {
+                return Err(MockErr::Conn);
+            }
+            self.hit_partial = true;
+            let n = data.len().min(self.partial_limit);
+            self.bidi.push((sid, data[..n].to_vec(), fin && n == data.len()));
+            return Ok(n);
+        }
+        self.bidi.push((sid, data.to_vec(), fin));
+        Ok(data.len())
+    }
+    fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+#[test]
+fn outbound_partial_write_backpressure_commits_state_for_flush_recovery() {
+    let mut sdrv = H3TransportDriver::new(srv());
+    let mut tr = PartialErrTransport::default();
+
+    // 1. Partial HEADERS write followed by non-stream backpressure error:
+    //    remainder is queued, stream phase must be committed so flush + send_data succeeds.
+    tr.arm(2);
+    let err = sdrv.send_response(&mut tr, 0, &[(b":status", b"200"), (b"content-length", b"10")], None, false).unwrap_err();
+    assert_eq!(err, H3Error::ConnectionClosed);
+    assert!(sdrv.has_pending_writes());
+
+    tr.recover();
+    assert!(sdrv.flush_pending(&mut tr).unwrap() > 0);
+    assert!(!sdrv.has_pending_writes());
+
+    // 2. Partial DATA write (5 of 10 bytes) followed by non-stream backpressure error:
+    //    content-length sent_body must be committed so flush + remaining 5 bytes succeeds.
+    tr.arm(3);
+    let err = sdrv.send_data(&mut tr, 0, b"hello", false).unwrap_err();
+    assert_eq!(err, H3Error::ConnectionClosed);
+    assert!(sdrv.has_pending_writes());
+
+    tr.recover();
+    assert!(sdrv.flush_pending(&mut tr).unwrap() > 0);
+    assert!(!sdrv.has_pending_writes());
+
+    // Remaining 5 bytes with FIN=true must succeed without ContentLengthMismatch.
+    sdrv.send_data(&mut tr, 0, b"world", true).unwrap();
+
+    // Verify client decodes the complete response + 10-byte body cleanly.
+    let (wire, fin) = tr.bidi_wire(0);
+    assert!(fin);
+    let (mut cdrv, mut ctr) = drv_tr(cli());
+    let mut body = Vec::new();
+    let mut status = None;
+    let mut got_fin = false;
+    cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 0, data: &wire, fin }, |ev, _| match ev {
+        H3Event::Response { head, fin, .. } => {
+            status = Some(head.status);
+            got_fin |= fin;
+        }
+        H3Event::Data { data, fin, .. } => {
+            body.extend_from_slice(data);
+            got_fin |= fin;
+        }
+        _ => {}
+    })
+    .unwrap();
+    assert_eq!((status, body.as_slice(), got_fin), (Some(200), b"helloworld".as_slice(), true));
+
+    // 3. Partial WebTransport bidi stream open + data write backpressure commits registration & flow control.
+    let wt_cfg = wt_cfg(4).with_wt_enabled(true).with_wt_initial_max_data(10).with_wt_initial_max_streams_bidi(2);
+    let mut c_wt = H3TransportDriver::new(cli_cfg(wt_cfg));
+    let mut s_ctrl = Vec::new();
+    srv_cfg(wt_cfg).encode_local_control_stream(&mut s_ctrl).unwrap();
+    let mut wt_tr = PartialErrTransport::default();
+    wt_tr.recover();
+    c_wt.process_event(&mut wt_tr, TransportEvent::UniStreamData { stream_id: 3, data: &s_ctrl, fin: false }, |_, _| {}).unwrap();
+    c_wt.connection_mut().register_webtransport_session(0).unwrap();
+
+    wt_tr.arm(1);
+    assert_eq!(c_wt.open_webtransport_bidi_stream(&mut wt_tr, 4, 0), Err(H3Error::ConnectionClosed));
+    wt_tr.recover();
+    assert!(c_wt.flush_pending(&mut wt_tr).unwrap() > 0);
+    assert_eq!(c_wt.connection().webtransport_flow_control(0).unwrap().peer_streams_bidi_sent, 1);
+
+    wt_tr.arm(2);
+    assert_eq!(c_wt.send_webtransport_bidi_data(&mut wt_tr, 4, b"12345", false), Err(H3Error::ConnectionClosed));
+    wt_tr.recover();
+    assert!(c_wt.flush_pending(&mut wt_tr).unwrap() > 0);
+    assert_eq!(c_wt.connection().webtransport_flow_control(0).unwrap().peer_data_sent, 5);
+    c_wt.send_webtransport_bidi_data(&mut wt_tr, 4, b"67890", true).unwrap();
+    assert_eq!(c_wt.connection().webtransport_flow_control(0).unwrap().peer_data_sent, 10);
+}
+
+#[test]
+fn send_push_promise_on_finished_stream_preserves_qpack_encoder_state() {
+    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
+    let (mut sdrv, mut str_tr) = drv_tr(srv_cfg(cfg));
+    sdrv.set_local_qpack_encoder_stream(7);
+
+    // Feed client control stream with SETTINGS (4096 dynamic table) + MAX_PUSH_ID(4).
+    let mut cli_ctrl = Vec::new();
+    let mut cli_conn = cli_cfg(cfg);
+    cli_conn.encode_local_control_stream(&mut cli_ctrl).unwrap();
+    cli_conn.encode_max_push_id(4, &mut cli_ctrl).unwrap();
+    feed_uni_ok(&mut sdrv, &mut str_tr, 2, &cli_ctrl, false).unwrap();
+
+    // Finish stream 0 completely.
+    sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], None, true).unwrap();
+
+    // Queue a FIN on stream 4 under backpressure.
+    str_tr.stall_bidi = true;
+    sdrv.send_response(&mut str_tr, 4, &[(b":status", b"200")], None, true).unwrap();
+    str_tr.stall_bidi = false;
+
+    let enc_insert_before = sdrv.connection().encoder().dynamic_table().insert_count();
+    let enc_len_before = sdrv.connection().encoder().dynamic_table().len();
+    let enc_stream_bytes_before = uni_bytes(&str_tr.uni, 7).len();
+    let bidi0_len_before = bidi_stream(&str_tr.bidi, 0).0.len();
+
+    let promised: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"push-guard.example"), (b":path", b"/asset.js"), (b"x-custom-push-header", b"must-not-mutate-dynamic-table")];
+
+    // Calling send_push_promise on finished stream 0 or queued-FIN stream 4 must fail BEFORE mutating QPACK encoder.
+    assert_eq!(sdrv.send_push_promise(&mut str_tr, 0, 1, promised), Err(H3Error::FrameUnexpected));
+    assert_eq!(sdrv.send_push_promise(&mut str_tr, 4, 1, promised), Err(H3Error::FrameUnexpected));
+    assert_eq!(sdrv.send_push_promise(&mut str_tr, 1, 1, promised), Err(H3Error::IdError));
+
+    assert_eq!(sdrv.connection().encoder().dynamic_table().insert_count(), enc_insert_before);
+    assert_eq!(sdrv.connection().encoder().dynamic_table().len(), enc_len_before);
+    assert_eq!(uni_bytes(&str_tr.uni, 7).len(), enc_stream_bytes_before);
+    assert_eq!(bidi_stream(&str_tr.bidi, 0).0.len(), bidi0_len_before);
+
+    // The same push_id=1 must still be available and decodable on an open stream 8.
+    sdrv.send_push_promise(&mut str_tr, 8, 1, promised).unwrap();
+    let (mut cdrv, mut ctr) = drv_tr(cli_cfg(cfg));
+    cdrv.open_local_control_stream(&mut ctr, 2).unwrap();
+    cdrv.send_max_push_id(&mut ctr, 4).unwrap();
+    let enc_wire = uni_bytes(&str_tr.uni, 7);
+    if !enc_wire.is_empty() {
+        feed_uni_ok(&mut cdrv, &mut ctr, 7, &enc_wire, false).unwrap();
+    }
+    let mut got_push_id = None;
+    cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 8, data: &bidi_stream(&str_tr.bidi, 8).0, fin: false }, |ev, _| {
+        if let H3Event::PushPromise { stream_id: 8, push_id, .. } = ev {
+            got_push_id = Some(push_id);
+        }
+    })
+    .unwrap();
+    assert_eq!(got_push_id, Some(1));
+}

@@ -1878,6 +1878,7 @@ impl H3Connection {
             H3Error::IdError
         );
         bail_if!(self.peer_goaway_id != NO_ID && push_id >= self.peer_goaway_id, H3Error::RequestRejected);
+        bail_if!(self.has_wt_bidi_stream(stream_id), H3Error::FrameUnexpected);
         let mut val = Self::make_outbound_val(&self.config.header_security, self.peer_settings.max_field_section_size, RequestMethod::Other, H3Priority::DEFAULT, headers.len(), (false, true, false), (0, false, false));
         let (written, method) = if let Some((w, checked)) =
             self.encoder.encode_framed_dyn_fused((stream_id, Some((push_id, self.config.max_frame_payload_size))), headers, out, encoder_stream_out.as_deref_mut(), &mut val, |c| {
