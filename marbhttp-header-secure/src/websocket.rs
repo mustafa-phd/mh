@@ -93,18 +93,33 @@ fn encode_b64_groups(src: &[u8], dst: &mut [u8], groups: usize) {
         g += 1;
     }
 }
+#[inline(always)]
+fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        let b = c[i];
+        r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/');
+    }
+    r
+}
 #[inline]
 fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid_err: WebSocketError) -> Result<[u8; N], WebSocketError> {
     let s = trim_ws_input(input)?;
     if s.len() != N || b64_pad_len(s) != Some(expected_pad) || !b64_trailing_bits_ok(s, expected_pad) {
         return Err(classify_ws_err(s, invalid_err));
     }
-    let (mut bad, data_len, mut i) = (0u8, N - expected_pad, 0usize);
-    while i < data_len {
-        bad |= ct_b64_val(s[i]).1;
-        i += 1;
-    }
-    if bad != 0 {
+    let data_len = N - expected_pad;
+    let is_bad = if (16..=32).contains(&data_len) {
+        crate::is_nonzero16(crate::or16(bad_b64_16(crate::chunk16(s, 0)), bad_b64_16(crate::chunk16(s, data_len - 16))))
+    } else {
+        let (mut bad, mut i) = (0u8, 0usize);
+        while i < data_len {
+            bad |= ct_b64_val(s[i]).1;
+            i += 1;
+        }
+        bad != 0
+    };
+    if is_bad {
         return Err(classify_ws_err(s, invalid_err));
     }
     let mut out = [0u8; N];
@@ -308,41 +323,71 @@ impl SecWebSocketKey {
         Self(out)
     }
 }
-#[inline]
-fn sha1_compress(state: &mut [u32; 5], block: &[u8; 64]) {
-    let (mut w, mut i) = ([0u32; 80], 0usize);
-    while i < 16 {
-        w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+static WS_GUID_WORDS: [u32; 10] = {
+    let mut w = [0u32; 10];
+    let mut i = 0usize;
+    while i < 9 {
+        w[i] = u32::from_be_bytes([WS_GUID[i * 4], WS_GUID[i * 4 + 1], WS_GUID[i * 4 + 2], WS_GUID[i * 4 + 3]]);
         i += 1;
     }
+    w[9] = 0x8000_0000;
+    w
+};
+static WS_ACCEPT_W1: [u32; 80] = {
+    let mut w = [0u32; 80];
+    w[15] = 0x0000_01E0;
+    let mut i = 16usize;
     while i < 80 {
         w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         i += 1;
     }
+    w
+};
+#[inline(always)]
+fn sha1_compress_w(state: &mut [u32; 5], w: &[u32; 80]) {
     let (mut a, mut b, mut c, mut d, mut e) = (state[0], state[1], state[2], state[3], state[4]);
-    i = 0;
+    let mut i = 0usize;
+    while i < 20 {
+        let f = d ^ (b & (c ^ d));
+        (e, d, c, b, a, i) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0x5A82_7999).wrapping_add(w[i]), i + 1);
+    }
+    while i < 40 {
+        let f = b ^ c ^ d;
+        (e, d, c, b, a, i) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0x6ED9_EBA1).wrapping_add(w[i]), i + 1);
+    }
+    while i < 60 {
+        let f = (b & c) | (d & (b | c));
+        (e, d, c, b, a, i) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0x8F1B_BCDC).wrapping_add(w[i]), i + 1);
+    }
     while i < 80 {
-        let (f, k) = match i {
-            0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-            20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
-            _ => (b ^ c ^ d, 0xCA62_C1D6u32),
-        };
-        (e, d, c, b, a, i) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[i]), i + 1);
+        let f = b ^ c ^ d;
+        (e, d, c, b, a, i) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0xCA62_C1D6).wrapping_add(w[i]), i + 1);
     }
-    for (s, v) in state.iter_mut().zip([a, b, c, d, e]) {
-        *s = s.wrapping_add(v);
-    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
 }
 #[inline]
 fn sha1_ws_accept_digest(key: &[u8; 24]) -> [u8; 20] {
-    let (mut b0, mut b1, mut state, mut digest, mut i) = ([0u8; 64], [0u8; 64], [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0], [0u8; 20], 0usize);
-    b0[..24].copy_from_slice(key);
-    b0[24..60].copy_from_slice(WS_GUID);
-    b0[60] = 0x80;
-    (b1[62], b1[63]) = (0x01, 0xE0);
-    sha1_compress(&mut state, &b0);
-    sha1_compress(&mut state, &b1);
+    let mut w0 = [0u32; 80];
+    let mut i = 0usize;
+    while i < 6 {
+        w0[i] = u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+        i += 1;
+    }
+    w0[6..16].copy_from_slice(&WS_GUID_WORDS);
+    i = 16;
+    while i < 80 {
+        w0[i] = (w0[i - 3] ^ w0[i - 8] ^ w0[i - 14] ^ w0[i - 16]).rotate_left(1);
+        i += 1;
+    }
+    let mut state = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    sha1_compress_w(&mut state, &w0);
+    sha1_compress_w(&mut state, &WS_ACCEPT_W1);
+    let mut digest = [0u8; 20];
+    i = 0;
     while i < 5 {
         digest[i * 4..i * 4 + 4].copy_from_slice(&state[i].to_be_bytes());
         i += 1;

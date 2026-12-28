@@ -184,16 +184,19 @@ impl<'a> Origin<'a> {
         let parsed = uri::parse_authority_no_empty_port(auth).ok_or(CorsError::InvalidOrigin)?;
         Ok(Self::Tuple { scheme, host: parsed.host_slice(auth), host_kind: parsed.kind(), port: parsed.port() })
     }
-    #[doc = "Parses an RFC 6454 / Fetch `Origin` header value (`null` or `scheme://host[:port]`)."]
     #[inline]
-    pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
-        let s = trim_ows(input);
+    fn parse_trimmed(s: &'a [u8]) -> Result<Self, CorsError> {
         ensure!(!s.is_empty(), CorsError::Empty);
         if s == b"null" {
             Ok(Self::Null)
         } else {
             Self::parse_tuple_trimmed(s)
         }
+    }
+    #[doc = "Parses an RFC 6454 / Fetch `Origin` header value (`null` or `scheme://host[:port]`)."]
+    #[inline]
+    pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
+        Self::parse_trimmed(trim_ows(input))
     }
     #[inline(never)]
     fn write_into(&self, s: &mut dyn ByteSink) -> Result<(), CorsError> {
@@ -567,7 +570,7 @@ impl<'a> CorsRequestHeaders<'a> {
         if let Some(kh) = classify_known_header(name) {
             self.known.contains(kh)
         } else {
-            self.has_custom && self.iter().any(|h| h.eq_ignore_ascii_case(name))
+            self.has_custom && self.iter().any(|h| crate::eq_ascii_ci_fast(h, name))
         }
     }
     #[doc = "Returns a zero-copy iterator over all validated header name tokens."]
@@ -617,7 +620,7 @@ impl<'a> CorsHeaderList<'a> {
     #[inline]
     pub fn allows(&self, name: &[u8]) -> bool {
         match *self {
-            Self::Any => !name.eq_ignore_ascii_case(b"authorization"),
+            Self::Any => !crate::eq_ascii_ci_fast(name, b"authorization"),
             Self::List(ref l) => l.contains(name),
         }
     }
@@ -1157,9 +1160,8 @@ impl<'a> CorsPolicy<'a> {
     }
     #[inline]
     fn resolve_origin<'b>(&self, origin: Option<&'b [u8]>) -> Result<(AccessControlAllowOrigin<'b>, bool), CorsRejectReason> {
-        let raw = origin.ok_or(CorsRejectReason::MissingOrigin)?;
-        let parsed = Origin::parse(raw).map_err(|_| CorsRejectReason::InvalidOrigin)?;
-        let trimmed = trim_ows(raw);
+        let trimmed = trim_ows(origin.ok_or(CorsRejectReason::MissingOrigin)?);
+        let parsed = Origin::parse_trimmed(trimmed).map_err(|_| CorsRejectReason::InvalidOrigin)?;
         match self.allowed_origins {
             CorsAllowedOrigins::Any => {
                 ensure!(!self.allow_credentials, CorsRejectReason::WildcardWithCredentials);

@@ -448,18 +448,22 @@ impl<'a> ContentDisposition<'a> {
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
         self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
-    #[doc = "Atomically encodes this `Content-Disposition` plus an RFC 8187 UTF-8 `filename*` parameter into `out`, rejecting CR/LF/NUL/CTL injection.\n\nReturns [`DispositionError::DuplicateParameter`] if `self.filename_ext` is already set."]
-    pub fn encode_with_filename_utf8<S: ByteSink + ?Sized>(&self, language: Option<&[u8]>, filename_utf8: &str, out: &mut S) -> Result<usize, DispositionError> {
+    #[inline(never)]
+    fn encode_with_filename_utf8_dyn(&self, language: Option<&[u8]>, filename_utf8: &str, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
         ensure!(self.filename_ext.is_none(), DispositionError::DuplicateParameter);
-        let mut sink = crate::sink::DynSinkRef(out);
-        if sink.is_unbounded() {
-            sink.reserve(self.kind.as_bytes().len() + filename_utf8.len().saturating_mul(3) + 32);
+        if out.is_unbounded() {
+            out.reserve(self.kind.as_bytes().len() + filename_utf8.len().saturating_mul(3) + 32);
         }
-        write_atomic(&mut sink, |o| {
+        write_atomic(out, |o| {
             self.encode_dyn(o)?;
             o.try_extend_from_slice(b"; filename*=")?;
             write_ext_value_inner(b"UTF-8", language, filename_utf8.as_bytes(), o)
         })
+    }
+    #[doc = "Atomically encodes this `Content-Disposition` plus an RFC 8187 UTF-8 `filename*` parameter into `out`, rejecting CR/LF/NUL/CTL injection.\n\nReturns [`DispositionError::DuplicateParameter`] if `self.filename_ext` is already set."]
+    #[inline(always)]
+    pub fn encode_with_filename_utf8<S: ByteSink + ?Sized>(&self, language: Option<&[u8]>, filename_utf8: &str, out: &mut S) -> Result<usize, DispositionError> {
+        self.encode_with_filename_utf8_dyn(language, filename_utf8, &mut crate::sink::DynSinkRef(out))
     }
     #[cfg(feature = "alloc")]
     #[doc = "Validates all fields and encodes this `Content-Disposition` value into a `String`."]
@@ -506,13 +510,17 @@ fn write_ext_value_inner(charset: &[u8], language: Option<&[u8]>, raw_value: &[u
     }
     Ok(())
 }
-#[doc = "Transactionally encodes an RFC 8187 extended parameter value (`charset'language'value-chars`) into `out`, rejecting CR/LF/NUL/CTL bytes (`< 0x20` or `0x7F`)."]
-pub fn encode_ext_value<S: ByteSink + ?Sized>(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut S) -> Result<usize, DispositionError> {
-    let mut sink = crate::sink::DynSinkRef(out);
-    if sink.is_unbounded() {
-        sink.reserve(charset.len() + language.map_or(0, <[u8]>::len) + raw_value.len() + 16);
+#[inline(never)]
+fn encode_ext_value_dyn(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
+    if out.is_unbounded() {
+        out.reserve(charset.len() + language.map_or(0, <[u8]>::len) + raw_value.len() + 16);
     }
-    write_atomic(&mut sink, |o| write_ext_value_inner(charset, language, raw_value, o))
+    write_atomic(out, |o| write_ext_value_inner(charset, language, raw_value, o))
+}
+#[doc = "Transactionally encodes an RFC 8187 extended parameter value (`charset'language'value-chars`) into `out`, rejecting CR/LF/NUL/CTL bytes (`< 0x20` or `0x7F`)."]
+#[inline(always)]
+pub fn encode_ext_value<S: ByteSink + ?Sized>(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut S) -> Result<usize, DispositionError> {
+    encode_ext_value_dyn(charset, language, raw_value, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Transactionally encodes a UTF-8 string as an RFC 8187 `UTF-8'<lang>'<percent-encoded>` value into `out`, rejecting CR/LF/NUL/CTL bytes."]
 #[inline]

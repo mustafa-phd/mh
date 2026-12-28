@@ -175,19 +175,16 @@ fn http1_req_version_bytes(version: u8) -> Result<&'static [u8], Http1EncodeErro
 #[inline]
 fn write_http1_head_extend<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(start_line: &[&[u8]], headers: I, out: &mut S) -> Result<(), SinkOverflow> {
     write_atomic(out, |o| {
-        let mut stage = [0u8; 512];
-        let mut sp = 0usize;
+        let mut dyn_o = crate::sink::DynSinkRef(o);
+        let mut st = H1Stage::new(&mut dyn_o);
         for s in start_line {
-            write_staged(o, &mut stage, &mut sp, s)?;
+            st.push(s)?;
         }
         for (n, v) in headers {
-            write_hdr_staged(o, &mut stage, &mut sp, n, v)?;
+            st.push_hdr(n, v, n.len() + v.len() + 4)?;
         }
-        write_staged(o, &mut stage, &mut sp, b"\r\n")?;
-        if sp > 0 {
-            o.try_extend_from_slice(&stage[..sp])?;
-        }
-        Ok(())
+        st.push(b"\r\n")?;
+        st.flush()
     })?;
     Ok(())
 }
@@ -202,44 +199,78 @@ pub(crate) fn write_hdr_to(dst: &mut [u8], p: &mut usize, n: &[u8], v: &[u8]) {
     (dst[*p], dst[*p + 1]) = (b'\r', b'\n');
     *p += 2;
 }
-#[inline(always)]
-fn write_staged<S: ByteSink + ?Sized>(o: &mut S, stage: &mut [u8; 512], sp: &mut usize, bytes: &[u8]) -> Result<(), SinkOverflow> {
-    if *sp + bytes.len() <= 512 {
-        codec::copy_short_inline(&mut stage[*sp..*sp + bytes.len()], bytes);
-        *sp += bytes.len();
-        return Ok(());
-    }
-    if *sp > 0 {
-        o.try_extend_from_slice(&stage[..*sp])?;
-        *sp = 0;
-    }
-    if bytes.len() <= 512 {
-        codec::copy_short_inline(&mut stage[..bytes.len()], bytes);
-        *sp = bytes.len();
-        Ok(())
-    } else {
-        o.try_extend_from_slice(bytes)
-    }
+pub(crate) struct H1Stage<'a> {
+    buf: [u8; 512],
+    pos: usize,
+    pub(crate) out: &'a mut dyn ByteSink,
 }
-#[inline(always)]
-fn write_hdr_staged<S: ByteSink + ?Sized>(o: &mut S, stage: &mut [u8; 512], sp: &mut usize, n: &[u8], v: &[u8]) -> Result<(), SinkOverflow> {
-    let step = n.len() + v.len() + 4;
-    if *sp + step <= 512 {
-        write_hdr_to(stage, sp, n, v);
-        return Ok(());
+impl<'a> H1Stage<'a> {
+    #[inline(always)]
+    pub(crate) fn new(out: &'a mut dyn ByteSink) -> Self {
+        Self { buf: [0u8; 512], pos: 0, out }
     }
-    if *sp > 0 {
-        o.try_extend_from_slice(&stage[..*sp])?;
-        *sp = 0;
+    #[cold]
+    #[inline(never)]
+    fn flush_slow(&mut self) -> Result<(), SinkOverflow> {
+        self.out.try_extend_from_slice(&self.buf[..self.pos])?;
+        self.pos = 0;
+        Ok(())
     }
-    if step <= 512 {
-        write_hdr_to(stage, sp, n, v);
-        return Ok(());
+    #[inline(always)]
+    pub(crate) fn flush(&mut self) -> Result<(), SinkOverflow> {
+        if self.pos > 0 {
+            self.flush_slow()?;
+        }
+        Ok(())
     }
-    o.try_extend_from_slice(n)?;
-    o.try_extend_from_slice(b": ")?;
-    o.try_extend_from_slice(v)?;
-    o.try_extend_from_slice(b"\r\n")
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, sl: &[u8]) -> Result<(), SinkOverflow> {
+        if self.pos > 0 {
+            self.out.try_extend_from_slice(&self.buf[..self.pos])?;
+            self.pos = 0;
+        }
+        if sl.len() <= 512 {
+            codec::copy_short_inline(&mut self.buf[..sl.len()], sl);
+            self.pos = sl.len();
+            Ok(())
+        } else {
+            self.out.try_extend_from_slice(sl)
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn push(&mut self, sl: &[u8]) -> Result<(), SinkOverflow> {
+        if self.pos + sl.len() <= 512 {
+            codec::copy_short_inline(&mut self.buf[self.pos..self.pos + sl.len()], sl);
+            self.pos += sl.len();
+            return Ok(());
+        }
+        self.push_slow(sl)
+    }
+    #[cold]
+    #[inline(never)]
+    fn push_hdr_slow(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
+        if self.pos > 0 {
+            self.out.try_extend_from_slice(&self.buf[..self.pos])?;
+            self.pos = 0;
+        }
+        if step <= 512 {
+            write_hdr_to(&mut self.buf, &mut self.pos, n, v);
+            return Ok(());
+        }
+        self.out.try_extend_from_slice(n)?;
+        self.out.try_extend_from_slice(b": ")?;
+        self.out.try_extend_from_slice(v)?;
+        self.out.try_extend_from_slice(b"\r\n")
+    }
+    #[inline(always)]
+    pub(crate) fn push_hdr(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
+        if self.pos + step <= 512 {
+            write_hdr_to(&mut self.buf, &mut self.pos, n, v);
+            return Ok(());
+        }
+        self.push_hdr_slow(n, v, step)
+    }
 }
 #[inline(always)]
 fn finish_req_checks(method: &[u8], target: &[u8], host_val: Option<&[u8]>, version: u8, cl: Option<u64>, te: bool, cfg: &SecureConfig) -> Result<(), Http1EncodeError> {
@@ -294,22 +325,20 @@ fn encode_http1_stream<'a, const PREVALIDATED: bool, I: IntoIterator<Item = (&'a
         let mut total = base;
         let mut fr = if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) };
         let mut host_val = None;
-        let mut stage = [0u8; 512];
-        let mut sp = 0usize;
+        let mut dyn_o = crate::sink::DynSinkRef(o);
+        let mut st = H1Stage::new(&mut dyn_o);
         for s in start_line {
-            write_staged(o, &mut stage, &mut sp, s)?;
+            st.push(s)?;
         }
         for (n, v) in headers {
             let step = n.len().checked_add(v.len()).and_then(|s| s.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
             total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
             ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
             validate_one_header::<PREVALIDATED>(n, v, &mut fr, cfg, (is_req, version, may_have_us), &mut host_val)?;
-            write_hdr_staged(o, &mut stage, &mut sp, n, v)?;
+            st.push_hdr(n, v, step)?;
         }
-        write_staged(o, &mut stage, &mut sp, b"\r\n")?;
-        if sp > 0 {
-            o.try_extend_from_slice(&stage[..sp])?;
-        }
+        st.push(b"\r\n")?;
+        st.flush()?;
         finish(&fr, host_val)
     })
 }

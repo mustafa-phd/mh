@@ -439,9 +439,16 @@ impl RequestHead {
         Ok(Self { method: SmallBytes::from_slice(m), target: SmallBytes::from_slice(t), version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
     }
     #[inline]
-    fn build_target_from_uri(builder: &UriBuilder<'_>) -> Result<SmallBytes<64>, SecureError> {
+    fn build_target_from_uri(method: &[u8], builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<SmallBytes<64>, SecureError> {
         let mut sink = SmallBytesSink::<64>::new();
-        builder.write_into(&mut sink).map_err(|_| SecureError::MalformedRequestTarget)?;
+        let (len, form) = builder.write_into_with_form_dyn(&mut crate::sink::DynSinkRef(&mut sink)).map_err(|_| SecureError::MalformedRequestTarget)?;
+        ensure!(len <= cfg.max_target && u32::try_from(len).is_ok(), SecureError::TargetTooLarge);
+        let form_ok = match form {
+            crate::uri::TargetForm::Origin | crate::uri::TargetForm::Absolute => method != b"CONNECT",
+            crate::uri::TargetForm::Authority => method == b"CONNECT",
+            crate::uri::TargetForm::Asterisk => method == b"OPTIONS",
+        };
+        ensure!(form_ok, SecureError::MalformedRequestTarget);
         Ok(sink.into_inner())
     }
     #[doc = "Creates a new HTTP/1.1 request head from `method` and a validated [`UriBuilder`]."]
@@ -449,8 +456,7 @@ impl RequestHead {
     pub fn with_uri_builder(method: impl AsRef<[u8]>, builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<Self, SecureError> {
         let m = method.as_ref();
         validate_method_slice(m, cfg)?;
-        let target = Self::build_target_from_uri(builder)?;
-        Self::validate_req_target(m, target.as_slice(), cfg)?;
+        let target = Self::build_target_from_uri(m, builder, cfg)?;
         Ok(Self { method: SmallBytes::from_slice(m), target, version: 1, headers: HeaderMap::new(), extensions: Extensions::new() })
     }
     #[doc = "Constructs an owned [`RequestHead`] from parsed wire spans referencing `raw`."]
@@ -493,9 +499,7 @@ impl RequestHead {
     #[doc = "Atomically formats `builder`, validates the resulting target against `cfg`, and updates this request head's target."]
     #[inline]
     pub fn set_target_from_builder(&mut self, builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<(), SecureError> {
-        let target = Self::build_target_from_uri(builder)?;
-        Self::validate_req_target(self.method.as_slice(), target.as_slice(), cfg)?;
-        self.target = target;
+        self.target = Self::build_target_from_uri(self.method.as_slice(), builder, cfg)?;
         Ok(())
     }
     #[doc = "Resolves an RFC 3986 §5.2 redirect `location` against the current request target, validates it against `cfg`, and updates this request head's target atomically."]

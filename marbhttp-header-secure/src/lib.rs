@@ -906,6 +906,18 @@ pub(crate) static LEN_MASK: [[u8; 16]; 17] = {
     }
     t
 };
+pub(crate) static TAIL_LEN_MASK: [[u8; 16]; 17] = {
+    let (mut t, mut l) = ([[0u8; 16]; 17], 0usize);
+    while l <= 16 {
+        let mut i = 16 - l;
+        while i < 16 {
+            t[l][i] = 0xff;
+            i += 1;
+        }
+        l += 1;
+    }
+    t
+};
 pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
 pub(crate) static SEC_FIRST_BYTE_STATIC: [u8; 18] = SEC_FIRST_BYTE;
 #[inline(always)]
@@ -1164,6 +1176,15 @@ pub(crate) fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] {
     r
 }
 #[inline(always)]
+pub(crate) fn bad_val_fast_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
+    let b = bad_val_fast(c);
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = b[i] & mask[i];
+    }
+    r
+}
+#[inline(always)]
 pub(crate) fn bad_alnum_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
     let b = bad_alnum(c);
     let mut r = [0u8; 16];
@@ -1215,6 +1236,20 @@ fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> {
         has_us |= b == b'_';
     }
     Ok(has_us)
+}
+#[inline(always)]
+pub(crate) fn has_underscore_fast(n: &[u8]) -> bool {
+    let l = n.len();
+    if l >= 16 {
+        !scan_all_16(n, us16)
+    } else if l >= 8 {
+        (_swar::word_has_mask(read_le_u64(n, 0), b'_') | _swar::word_has_mask(read_le_u64(n, l - 8), b'_')) != 0
+    } else if l >= 4 {
+        let (w0, w1) = (read_le_u32(n, 0) as u64, read_le_u32(n, l - 4) as u64);
+        _swar::word_has_mask(w0 | (w1 << 32), b'_') != 0
+    } else {
+        n.contains(&b'_')
+    }
 }
 #[inline(always)]
 pub(crate) fn name_has_no_us_fast(b: &[u8], no: usize, nl: usize) -> bool {

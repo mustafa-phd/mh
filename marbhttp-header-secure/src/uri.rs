@@ -2304,15 +2304,17 @@ impl<'a> UriBuilder<'a> {
         n
     }
     #[inline(never)]
-    fn write_into_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+    pub(crate) fn write_into_with_form_dyn(&self, out: &mut dyn ByteSink) -> Result<(usize, TargetForm), UriBuildError> {
         if out.is_unbounded() {
             out.reserve(self.estimated_len());
         }
-        write_atomic(out, |s| {
+        let mut form = TargetForm::Origin;
+        let n = write_atomic(out, |s| {
             let no_other = self.scheme.is_none() && self.host.is_none() && self.authority_raw.is_none() && self.port.is_none() && self.query.is_none();
             if self.asterisk || (self.path == Some(b"*") && no_other) {
                 ensure!(no_other, UriBuildError::InvalidPath);
                 s.try_push(b'*')?;
+                form = TargetForm::Asterisk;
                 return Ok(());
             }
             if let Some(scheme) = self.scheme {
@@ -2329,10 +2331,12 @@ impl<'a> UriBuilder<'a> {
                     validate_build_path(path)?;
                     s.try_extend_from_slice(path)?;
                 }
+                form = TargetForm::Absolute;
                 return write_opt_build_query(self.query, s);
             }
             if self.host.is_some() || self.authority_raw.is_some() {
                 ensure!(self.path.is_none() && self.query.is_none(), UriBuildError::MissingComponent);
+                form = TargetForm::Authority;
                 return self.write_authority_parts(true, s);
             }
             ensure!(self.port.is_none(), UriBuildError::MissingComponent);
@@ -2341,12 +2345,13 @@ impl<'a> UriBuilder<'a> {
             validate_build_path(path)?;
             s.try_extend_from_slice(path)?;
             write_opt_build_query(self.query, s)
-        })
+        })?;
+        Ok((n, form))
     }
     #[doc = "Validates all components and transactionally writes the formatted URI into `out`."]
     #[inline(always)]
     pub fn write_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, UriBuildError> {
-        self.write_into_dyn(&mut crate::sink::DynSinkRef(out))
+        self.write_into_with_form_dyn(&mut crate::sink::DynSinkRef(out)).map(|(n, _)| n)
     }
     #[doc = "Validates and formats this URI into a caller-supplied stack slice `dst`."]
     #[inline]
@@ -2539,15 +2544,13 @@ fn write_pair_range<S: ByteSink + ?Sized>(a: &[u8], b: &[u8], start: usize, end:
 }
 #[inline]
 fn slice_has_dot_segment(a: &[u8]) -> bool {
-    if a.is_empty() || crate::_swar::find_byte_swar(a, b'.').is_none() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < a.len() {
-        if a[i] == b'.' && (i == 0 || a[i - 1] == b'/') && is_dot_segment_at(a, i) {
+    let mut off = 0usize;
+    while let Some(rel) = crate::_swar::find_byte_swar(&a[off..], b'.') {
+        let i = off + rel;
+        if (i == 0 || a[i - 1] == b'/') && is_dot_segment_at(a, i) {
             return true;
         }
-        i += 1;
+        off = i + 1;
     }
     false
 }
@@ -2617,27 +2620,28 @@ fn remove_dot_segments_pair_slow(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> 
     let _ = remove_dot_segments_pair_inner(a, b, &mut deep, out)?;
     Ok(())
 }
+#[inline(always)]
+fn count_slashes_simd(s: &[u8]) -> usize {
+    let ((chunks, rem), mut n) = (s.as_chunks::<16>(), 0usize);
+    for c in chunks {
+        n += crate::byte_mask_16(c, b'/').count_ones() as usize;
+    }
+    for &b in rem {
+        n += usize::from(b == b'/');
+    }
+    n
+}
 #[cold]
 #[inline(never)]
 fn check_pair_depth(a: &[u8], b: &[u8]) -> Result<(), UriResolveError> {
-    let (total, mut depth) = (a.len().saturating_add(b.len()), 0usize);
-    let mut i = usize::from(pair_byte(a, b, 0) == b'/');
-    while i < total {
-        let start = i;
-        while i < total && pair_byte(a, b, i) != b'/' {
-            i += 1;
-        }
-        let seg_len = i - start;
-        let had_slash = i < total;
-        if had_slash {
-            i += 1;
-        }
-        if seg_len == 0 && !had_slash {
-            break;
-        }
-        bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriResolveError::PathTooDeep);
-        depth += 1;
+    let total = a.len().saturating_add(b.len());
+    if total == 0 {
+        return Ok(());
     }
+    let lead = usize::from(pair_byte(a, b, 0) == b'/');
+    let slashes = count_slashes_simd(a) + count_slashes_simd(b) - lead;
+    let trailing = usize::from(total > lead && pair_byte(a, b, total - 1) != b'/');
+    bail_if!(slashes + trailing > MAX_NORMALIZE_DEPTH, UriResolveError::PathTooDeep);
     Ok(())
 }
 #[inline]
@@ -2814,23 +2818,20 @@ fn write_query_component_inner(input: &[u8], out: &mut dyn ByteSink) -> Result<(
     }
     Ok(())
 }
-#[doc = "Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986 `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection."]
-#[inline]
-pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, UriBuildError> {
-    let mut sink = crate::sink::DynSinkRef(out);
-    if sink.is_unbounded() {
-        sink.reserve(input.len());
+#[inline(never)]
+fn write_query_component_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+    if out.is_unbounded() {
+        out.reserve(input.len());
     }
-    write_atomic(&mut sink, |o| write_query_component_inner(input, o))
+    write_atomic(out, |o| write_query_component_inner(input, o))
 }
-#[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]
-pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
-    let mut sink = crate::sink::DynSinkRef(out);
-    if sink.is_unbounded() {
+#[inline(never)]
+fn write_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+    if out.is_unbounded() {
         let est: usize = pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
-        sink.reserve(est);
+        out.reserve(est);
     }
-    write_atomic(&mut sink, |o| {
+    write_atomic(out, |o| {
         for (idx, &(k, v)) in pairs.iter().enumerate() {
             if idx > 0 {
                 o.try_push(b'&')?;
@@ -2841,6 +2842,36 @@ pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &
         }
         Ok(())
     })
+}
+#[inline(never)]
+fn write_query_pair_dyn(need_amp: bool, key: &[u8], value: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+    write_atomic(out, |o| {
+        if need_amp {
+            o.try_push(b'&')?;
+        }
+        write_query_component_inner(key, o)?;
+        o.try_push(b'=')?;
+        write_query_component_inner(value, o)
+    })
+}
+#[inline(never)]
+fn write_query_flag_dyn(need_amp: bool, key: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+    write_atomic(out, |o| {
+        if need_amp {
+            o.try_push(b'&')?;
+        }
+        write_query_component_inner(key, o)
+    })
+}
+#[doc = "Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986 `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection."]
+#[inline(always)]
+pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, UriBuildError> {
+    write_query_component_dyn(input, &mut crate::sink::DynSinkRef(out))
+}
+#[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]
+#[inline(always)]
+pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
+    write_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter."]
 pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {
@@ -2855,31 +2886,17 @@ impl<'a, S: ByteSink + ?Sized> QueryEncoder<'a, S> {
         Self { out, has_pair: false, written: 0 }
     }
     #[doc = "Transactionally appends a percent-encoded `key=value` parameter (preceded by `&` if not the first parameter)."]
+    #[inline]
     pub fn pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, UriBuildError> {
-        let need_amp = self.has_pair;
-        let mut sink = crate::sink::DynSinkRef(self.out);
-        let n = write_atomic(&mut sink, |o| {
-            if need_amp {
-                o.try_push(b'&')?;
-            }
-            write_query_component_inner(key, o)?;
-            o.try_push(b'=')?;
-            write_query_component_inner(value, o)
-        })?;
+        let n = write_query_pair_dyn(self.has_pair, key, value, &mut crate::sink::DynSinkRef(self.out))?;
         self.has_pair = true;
         self.written += n;
         Ok(self)
     }
     #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key` (preceded by `&` if not the first parameter)."]
+    #[inline]
     pub fn flag(&mut self, key: &[u8]) -> Result<&mut Self, UriBuildError> {
-        let need_amp = self.has_pair;
-        let mut sink = crate::sink::DynSinkRef(self.out);
-        let n = write_atomic(&mut sink, |o| {
-            if need_amp {
-                o.try_push(b'&')?;
-            }
-            write_query_component_inner(key, o)
-        })?;
+        let n = write_query_flag_dyn(self.has_pair, key, &mut crate::sink::DynSinkRef(self.out))?;
         self.has_pair = true;
         self.written += n;
         Ok(self)
@@ -2946,18 +2963,8 @@ impl QueryBuilder {
     #[doc = "Transactionally appends a percent-encoded `key=value` parameter."]
     #[inline]
     pub fn pair(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> {
-        let need_amp = self.has_pair;
-        let (k, v) = (key.as_ref(), value.as_ref());
         let mut sink = AsciiStringSink(&mut self.buf);
-        let mut dyn_sink = crate::sink::DynSinkRef(&mut sink);
-        write_atomic(&mut dyn_sink, |o| {
-            if need_amp {
-                o.try_push(b'&')?;
-            }
-            write_query_component_inner(k, o)?;
-            o.try_push(b'=')?;
-            write_query_component_inner(v, o)
-        })?;
+        write_query_pair_dyn(self.has_pair, key.as_ref(), value.as_ref(), &mut crate::sink::DynSinkRef(&mut sink))?;
         self.has_pair = true;
         Ok(self)
     }
@@ -2970,16 +2977,8 @@ impl QueryBuilder {
     #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key`."]
     #[inline]
     pub fn flag(&mut self, key: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> {
-        let need_amp = self.has_pair;
-        let k = key.as_ref();
         let mut sink = AsciiStringSink(&mut self.buf);
-        let mut dyn_sink = crate::sink::DynSinkRef(&mut sink);
-        write_atomic(&mut dyn_sink, |o| {
-            if need_amp {
-                o.try_push(b'&')?;
-            }
-            write_query_component_inner(k, o)
-        })?;
+        write_query_flag_dyn(self.has_pair, key.as_ref(), &mut crate::sink::DynSinkRef(&mut sink))?;
         self.has_pair = true;
         Ok(self)
     }

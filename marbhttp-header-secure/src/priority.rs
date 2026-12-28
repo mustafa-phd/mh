@@ -963,16 +963,50 @@ pub mod sfv {
         #[doc = "Looks up `key`, returning the last value per RFC 9651 §3.1.2 overwrite rules."]
         #[inline]
         pub fn get(&self, key: &[u8]) -> Option<BareItem<'a>> {
-            if self.raw.is_empty() {
+            let s = self.raw;
+            if s.is_empty() {
                 return None;
             }
-            let mut found = None;
-            for (k, v) in self.iter() {
-                if k == key {
-                    found = Some(v);
+            let (mut pos, mut found_val_pos) = (0usize, None::<Option<usize>>);
+            while s.get(pos) == Some(&b';') {
+                pos += 1;
+                skip_sp(s, &mut pos);
+                let k = parse_key::<false>(s, &mut pos).ok()?;
+                if s.get(pos) == Some(&b'=') {
+                    pos += 1;
+                    if k == key {
+                        found_val_pos = Some(Some(pos));
+                    }
+                    pos = match s.get(pos).copied() {
+                        Some(b'"') => {
+                            let mut p = pos + 1;
+                            while p < s.len() {
+                                p = crate::scan_clean_quoted(s, p);
+                                if p >= s.len() {
+                                    break;
+                                }
+                                if s[p] == b'\\' {
+                                    p = (p + 2).min(s.len());
+                                } else if s[p] == b'"' {
+                                    p += 1;
+                                    break;
+                                } else {
+                                    p += 1;
+                                }
+                            }
+                            p
+                        }
+                        Some(b'%') if s.get(pos + 1) == Some(&b'"') => (crate::find_byte_from(s, pos + 2, b'"') + 1).min(s.len()),
+                        _ => crate::find_byte_from(s, pos, b';'),
+                    };
+                } else if k == key {
+                    found_val_pos = Some(None);
                 }
             }
-            found
+            match found_val_pos? {
+                None => Some(BareItem::Boolean(true)),
+                Some(mut vpos) => parse_bare_item::<false>(s, &mut vpos).ok(),
+            }
         }
         #[doc = "Transactionally serializes these parsed parameters in canonical RFC 9651 form without double-escaping strings."]
         #[inline(always)]

@@ -683,10 +683,10 @@ fn validate_host_header(buf: &[u8], value: &[u8], h_val: Span, is_sv: bool, auth
     st.host = Some(h_val);
     Ok(())
 }
-type RegHdrCb<'a> = dyn FnMut(&[u8], &[u8], Span, bool, bool) -> Result<(), BinaryHttpError> + 'a;
-#[cold]
-#[inline(never)]
-fn walk_reg_slow(headers: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, shift: usize, cfg: &SecureConfig, on_hdr: &mut RegHdrCb<'_>) -> Result<(), BinaryHttpError> {
+#[inline(always)]
+fn walk_reg_slow(
+    headers: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, shift: usize, cfg: &SecureConfig, mut on_hdr: impl FnMut(&[u8], &[u8], Span, bool, bool) -> Result<(), BinaryHttpError>,
+) -> Result<(), BinaryHttpError> {
     let (mut vn, mut vv, mut nf) = if static_masks && shift < 64 { (prov.valid_name >> shift, prov.valid_value >> shift, prov.non_forbidden >> shift) } else { (0, 0, 0) };
     for &h in headers {
         let (name, value) = (span_bytes(buf, h.name)?, span_bytes(buf, h.value)?);
@@ -705,7 +705,7 @@ fn walk_reg_slow(headers: &[Header], buf: &[u8], prov: ValidationProvenance, sta
 #[inline(never)]
 fn validate_request_reg_slow(headers: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, regular_start: usize, authority: Option<Span>, cfg: &SecureConfig) -> Result<RegReqState, BinaryHttpError> {
     let mut st = RegReqState::default();
-    walk_reg_slow(&headers[regular_start..], buf, prov, static_masks, regular_start, cfg, &mut |name, value, hval, is_sv, is_nf| match (name.len(), name[0]) {
+    walk_reg_slow(&headers[regular_start..], buf, prov, static_masks, regular_start, cfg, |name, value, hval, is_sv, is_nf| match (name.len(), name[0]) {
         (4, b'h') if name == b"host" => validate_host_header(buf, value, hval, is_sv, authority, &mut st, cfg),
         (8, b'p') if name == b"priority" => {
             validate_regular_val(name, value, is_sv, is_nf, cfg)?;
@@ -723,7 +723,7 @@ fn validate_request_reg_slow(headers: &[Header], buf: &[u8], prov: ValidationPro
 #[inline(never)]
 fn validate_response_reg_slow(rest: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, cfg: &SecureConfig) -> Result<Option<u64>, BinaryHttpError> {
     let mut content_length = None;
-    walk_reg_slow(rest, buf, prov, static_masks, 1, cfg, &mut |name, value, _, is_sv, is_nf| {
+    walk_reg_slow(rest, buf, prov, static_masks, 1, cfg, |name, value, _, is_sv, is_nf| {
         if name.len() == 14 && name == b"content-length" {
             parse_cl_checked(value, &mut content_length, cfg)
         } else {
@@ -735,7 +735,7 @@ fn validate_response_reg_slow(rest: &[Header], buf: &[u8], prov: ValidationProve
 #[cold]
 #[inline(never)]
 fn validate_trailers_slow(headers: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
-    walk_reg_slow(headers, buf, prov, static_masks, 0, cfg, &mut |name, value, _, is_sv, _| {
+    walk_reg_slow(headers, buf, prov, static_masks, 0, cfg, |name, value, _, is_sv, _| {
         bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
         bail_if!(crate::is_forbidden_trailer_name(name), BinaryHttpError::ForbiddenHeader);
         if is_sv {
@@ -1483,59 +1483,6 @@ struct H1BlockMeta {
     host_span: Option<Span>,
     expect_100: bool,
 }
-struct H1Stage<'a> {
-    buf: [u8; 512],
-    pos: usize,
-    out: &'a mut dyn ByteSink,
-}
-impl<'a> H1Stage<'a> {
-    #[inline]
-    fn flush(&mut self) -> Result<(), BinaryHttpError> {
-        if self.pos > 0 {
-            self.out.try_extend_from_slice(&self.buf[..self.pos])?;
-            self.pos = 0;
-        }
-        Ok(())
-    }
-    #[inline(never)]
-    fn push(&mut self, sl: &[u8]) -> Result<(), BinaryHttpError> {
-        if sl.len() > self.buf.len() - self.pos {
-            self.flush()?;
-        }
-        if sl.len() <= self.buf.len() {
-            self.buf[self.pos..self.pos + sl.len()].copy_from_slice(sl);
-            self.pos += sl.len();
-        } else {
-            self.out.try_extend_from_slice(sl)?;
-        }
-        Ok(())
-    }
-    #[inline(never)]
-    fn push_hdr(&mut self, name: &[u8], val: &[u8], step: usize) -> Result<(), BinaryHttpError> {
-        if step > self.buf.len() - self.pos {
-            self.flush()?;
-        }
-        if step <= self.buf.len() {
-            let p = self.pos;
-            self.buf[p..p + name.len()].copy_from_slice(name);
-            let p = p + name.len();
-            self.buf[p] = b':';
-            self.buf[p + 1] = b' ';
-            let p = p + 2;
-            self.buf[p..p + val.len()].copy_from_slice(val);
-            let p = p + val.len();
-            self.buf[p] = b'\r';
-            self.buf[p + 1] = b'\n';
-            self.pos = p + 2;
-        } else {
-            self.out.try_extend_from_slice(name)?;
-            self.out.try_extend_from_slice(b": ")?;
-            self.out.try_extend_from_slice(val)?;
-            self.out.try_extend_from_slice(b"\r\n")?;
-        }
-        Ok(())
-    }
-}
 #[inline(never)]
 fn write_http1_block(
     (prefix, prefix_len): (&[&[u8]], usize), headers: &[Header], buf: &[u8], (forbid_cl, synth_host): (bool, Option<Span>), (max_hosts, expect_host): (usize, Option<&[u8]>), cfg: Option<&SecureConfig>,
@@ -1550,7 +1497,7 @@ fn write_http1_block(
     }
     let mut meta = H1BlockMeta { exact_total: 0, emitted_count: 0, content_length: None, host_span: None, expect_100: false };
     write_atomic(out, |o| {
-        let mut st = H1Stage { buf: [0u8; 512], pos: 0, out: o };
+        let mut st = crate::http1_encode::H1Stage::new(o);
         for s in prefix {
             st.push(s)?;
         }
@@ -1564,11 +1511,16 @@ fn write_http1_block(
             if !lower_name_fast_ok(name) {
                 validate_h1_name_slow(name, cfg.map(|c| c.strict_no_underscores))?;
             }
-            bail_if!(is_forbidden_regular(name, val), BinaryHttpError::ForbiddenHeader);
-            validate_value_syntax(val)?;
             let mut is_cookie = false;
             match (name.len(), name[0]) {
+                (2, b't') if name == b"te" && val != b"trailers" => return Err(BinaryHttpError::ForbiddenHeader),
+                (7, b'u') if name == b"upgrade" => return Err(BinaryHttpError::ForbiddenHeader),
+                (10, b'c') if name == b"connection" => return Err(BinaryHttpError::ForbiddenHeader),
+                (10, b'k') if name == b"keep-alive" => return Err(BinaryHttpError::ForbiddenHeader),
+                (16, b'p') if name == b"proxy-connection" => return Err(BinaryHttpError::ForbiddenHeader),
+                (17, b't') if name == b"transfer-encoding" => return Err(BinaryHttpError::ForbiddenHeader),
                 (4, b'h') if name == b"host" => {
+                    validate_value_syntax(val)?;
                     hosts += 1;
                     bail_if!(hosts > max_hosts, BinaryHttpError::HeaderSecurity(SecureError::DuplicateHost));
                     if expect_host != Some(val) {
@@ -1580,6 +1532,7 @@ fn write_http1_block(
                     host_pos = Some((nc_total + 6, val.len()));
                 }
                 (6, b'c') if name == b"cookie" => {
+                    validate_value_syntax(val)?;
                     is_cookie = true;
                     if cookies == 0 {
                         first_cookie = h.value;
@@ -1590,11 +1543,13 @@ fn write_http1_block(
                     cookie_vlen = cookie_vlen.checked_add(val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
                 }
                 (6, b'e') if name == b"expect" => {
-                    if val.eq_ignore_ascii_case(b"100-continue") {
+                    validate_value_syntax(val)?;
+                    if eq_ascii_ci_fast(val, b"100-continue") {
                         expect_100 = true;
                     }
                 }
                 (14, b'c') if name == b"content-length" => {
+                    validate_value_syntax(val)?;
                     bail_if!(forbid_cl, BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
                     bail_if!(cl_val.is_some(), BinaryHttpError::HeaderSecurity(SecureError::DuplicateContentLength));
                     let cl = parse_content_length(val).ok_or(BinaryHttpError::HeaderSecurity(SecureError::MalformedContentLength))?;
@@ -1603,7 +1558,7 @@ fn write_http1_block(
                     }
                     cl_val = Some(cl);
                 }
-                _ => {}
+                _ => validate_value_syntax(val)?,
             }
             if !is_cookie {
                 let step = name.len().checked_add(val.len()).and_then(|n| n.checked_add(4)).ok_or(BinaryHttpError::BufferTooSmall)?;
