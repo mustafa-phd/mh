@@ -13,7 +13,7 @@
 //! assert_eq!((mt.ty, mt.subtype, mt.boundary(), mt.charset()), (b"multipart".as_slice(), b"form-data".as_slice(), Some(b"----abc;123".as_slice()), Some(b"utf-8".as_slice())));
 //! ```
 
-use crate::{def_err_enum, ensure, format_token_list_into, skip_ows, skip_ows_sep, validate_token_list, TokenListIter};
+use crate::{def_err_enum, ensure, skip_ows, skip_ows_sep, validate_token_list, TokenListIter};
 use core::{fmt, mem::MaybeUninit};
 use marbhttp_header_secure::{
     _swar::{eq_ascii_4, eq_ascii_8, find_byte_from_swar, find_byte_swar},
@@ -343,17 +343,7 @@ impl<'a> MediaType<'a> {
         Ok(())
     }
     #[inline(never)]
-    fn encode_slow_dyn(&self, canonical: bool, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
-        let s = out.len();
-        if self.write_params_to(canonical, |x| out.try_extend_from_slice(x)).is_err() {
-            out.truncate(s);
-            return Err(crate::SinkOverflow);
-        }
-        Ok(out.len() - s)
-    }
-    #[doc = "Encodes this `MediaType` (including parameters) into `out` without allocation."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+    fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
         let has_p = !self.params.is_empty();
         let canonical = !has_p || is_canonical_params(self.params);
         if canonical {
@@ -374,7 +364,17 @@ impl<'a> MediaType<'a> {
                 return Ok(total);
             }
         }
-        self.encode_slow_dyn(canonical, &mut crate::as_dyn_sink(out))
+        let s = out.len();
+        if self.write_params_to(canonical, |x| out.try_extend_from_slice(x)).is_err() {
+            out.truncate(s);
+            return Err(crate::SinkOverflow);
+        }
+        Ok(out.len() - s)
+    }
+    #[doc = "Encodes this `MediaType` (including parameters) into `out` without allocation."]
+    #[inline(always)]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        self.encode_dyn(&mut crate::as_dyn_sink(out))
     }
     #[doc = "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small."]
     #[inline]
@@ -687,30 +687,19 @@ fn param_val_eq_escaped(a: &[u8], b: &[u8]) -> bool {
     }
 }
 const HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
-const HASH_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
-#[inline(always)]
-fn hash_step_ci(mut h: u64, b: &[u8]) -> u64 {
-    for &c in b {
-        h = (h ^ ((c | 0x20) as u64)).wrapping_mul(HASH_MUL);
-    }
-    h
-}
-#[inline(always)]
-fn hash_finish(h: u64) -> usize {
-    (h ^ (h >> 32)) as usize
-}
 #[inline(always)]
 fn hash_bytes_ci(b: &[u8]) -> usize {
-    hash_finish(hash_step_ci(HASH_SEED ^ (b.len() as u64), b))
+    marbhttp_header_secure::_swar::hash_bytes_wy::<true>(b, HASH_SEED) as usize
 }
 #[inline(always)]
 fn hash_media_ci(ty: &[u8], sub: &[u8]) -> usize {
-    hash_finish(hash_step_ci(hash_step_ci(HASH_SEED ^ ((ty.len() as u64) << 16) ^ (sub.len() as u64), ty) ^ 0xff, sub))
+    let h = marbhttp_header_secure::_swar::hash_bytes_wy::<true>(ty, HASH_SEED);
+    marbhttp_header_secure::_swar::hash_bytes_wy::<true>(sub, h) as usize
 }
 #[inline(always)]
 fn hash_lang_primary_ci(tag: &[u8]) -> usize {
     let end = find_byte_swar(tag, b'-').unwrap_or(tag.len());
-    hash_finish(hash_step_ci(HASH_SEED, &tag[..end]))
+    hash_bytes_ci(&tag[..end])
 }
 #[cold]
 #[inline(never)]
@@ -1591,15 +1580,19 @@ pub fn parse_content_encoding(input: &[u8]) -> Result<ContentEncoding<'_>, Media
     ensure!(count > 0, MediaError::InvalidContentEncoding);
     Ok(ContentEncoding { raw })
 }
+#[inline]
+fn coding_bytes(c: &ContentCoding) -> &[u8] {
+    c.as_str().as_bytes()
+}
 #[doc = "Encodes a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `out` without allocation."]
 #[inline(always)]
 pub fn encode_content_encoding<S: crate::ByteSink + ?Sized>(codings: &[ContentCoding], out: &mut S) -> Result<usize, crate::SinkOverflow> {
-    crate::encode_mapped_tokens_dyn(codings, |c| c.as_str().as_bytes(), &mut crate::as_dyn_sink(out))
+    crate::encode_mapped_tokens_dyn(codings, coding_bytes, &mut crate::as_dyn_sink(out))
 }
 #[doc = "Formats a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `dst` without allocation."]
 #[inline]
 pub fn format_content_encoding_into(codings: &[ContentCoding], dst: &mut [u8]) -> Option<usize> {
-    format_token_list_into(codings.iter().map(|c| c.as_str().as_bytes()), dst)
+    encode_content_encoding(codings, &mut crate::SliceSink::new(dst)).ok()
 }
 
 crate::def_err_enum!(#[doc = "Error returned when building a structured RFC 9110 `Content-Type` media-type."] pub enum MediaTypeBuildError {
@@ -1625,18 +1618,14 @@ const fn is_encode_ctl(b: u8) -> bool {
 
 #[inline]
 fn validate_token_field(s: &[u8], invalid_err: MediaTypeBuildError) -> Result<(), MediaTypeBuildError> {
-    if s.is_empty() {
-        return Err(invalid_err);
+    if !s.is_empty() && crate::simd::scan_token_end(s, 0) == s.len() {
+        return Ok(());
     }
-    for &b in s {
-        if is_encode_ctl(b) {
-            return Err(MediaTypeBuildError::ControlChar);
-        }
-        if !crate::is_tchar_byte(b) {
-            return Err(invalid_err);
-        }
+    if s.iter().any(|&b| is_encode_ctl(b)) {
+        Err(MediaTypeBuildError::ControlChar)
+    } else {
+        Err(invalid_err)
     }
-    Ok(())
 }
 
 #[inline(never)]
@@ -1660,28 +1649,40 @@ fn write_media_head_dyn(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink
 #[inline(never)]
 fn write_media_param_dyn(name: &[u8], value: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
     validate_token_field(name, MediaTypeBuildError::InvalidParamName)?;
-    for &b in value {
-        if is_encode_ctl(b) {
-            return Err(MediaTypeBuildError::ControlChar);
-        }
-    }
     let start = out.len();
     let mut write = || -> Result<(), MediaTypeBuildError> {
         out.try_extend_from_slice(b"; ")?;
         out.try_extend_from_slice(name)?;
         out.try_push(b'=')?;
-        if !value.is_empty() && crate::simd::scan_token_end(value, 0) == value.len() {
-            out.try_extend_from_slice(value)?;
-        } else {
-            out.try_push(b'"')?;
-            for &b in value {
-                if b == b'"' || b == b'\\' {
-                    out.try_push(b'\\')?;
-                }
-                out.try_push(b)?;
-            }
-            out.try_push(b'"')?;
+        if value.is_empty() {
+            out.try_extend_from_slice(b"\"\"")?;
+            return Ok(());
         }
+        let tok_end = crate::simd::scan_token_end(value, 0);
+        if tok_end == value.len() {
+            out.try_extend_from_slice(value)?;
+            return Ok(());
+        }
+        out.try_push(b'"')?;
+        let (mut run, mut i) = (0usize, tok_end);
+        while i < value.len() {
+            let b = value[i];
+            if is_encode_ctl(b) {
+                return Err(MediaTypeBuildError::ControlChar);
+            }
+            if b == b'"' || b == b'\\' {
+                if i > run {
+                    out.try_extend_from_slice(&value[run..i])?;
+                }
+                out.try_extend_from_slice(&[b'\\', b])?;
+                run = i + 1;
+            }
+            i += 1;
+        }
+        if run < value.len() {
+            out.try_extend_from_slice(&value[run..])?;
+        }
+        out.try_push(b'"')?;
         Ok(())
     };
     if let Err(e) = write() {

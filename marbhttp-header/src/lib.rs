@@ -226,22 +226,6 @@ pub(crate) fn encode_mapped_tokens_dyn<T>(items: &[T], as_bytes: fn(&T) -> &[u8]
     }
     Ok(out.len() - start)
 }
-#[inline]
-pub(crate) fn encode_token_list<'a, S: ByteSink + ?Sized>(iter: impl IntoIterator<Item = &'a [u8]>, out: &mut S) -> result::Result<usize, SinkOverflow> {
-    let (start, mut first) = (out.len(), true);
-    for tok in iter {
-        if (!first && out.try_extend_from_slice(b", ").is_err()) || out.try_extend_from_slice(tok).is_err() {
-            out.truncate(start);
-            return Err(SinkOverflow);
-        }
-        first = false;
-    }
-    Ok(out.len() - start)
-}
-#[inline]
-pub(crate) fn format_token_list_into<'a>(iter: impl IntoIterator<Item = &'a [u8]>, dst: &mut [u8]) -> Option<usize> {
-    encode_token_list(iter, &mut SliceSink::new(dst)).ok()
-}
 macro_rules! def_token_list_iter {
     ($doc:literal, $name:ident) => {
         #[doc = $doc]
@@ -333,15 +317,19 @@ pub fn parse_allow(input: &[u8]) -> result::Result<Allow<'_>, Error> {
     let (raw, count, _) = validate_token_list(input, Error::Token)?;
     Ok(Allow { raw: if count == 0 { b"" } else { raw } })
 }
+#[inline]
+fn method_bytes(m: &Method) -> &[u8] {
+    m.as_bytes()
+}
 #[doc = "Encodes a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `out` without allocation."]
 #[inline(always)]
 pub fn encode_allow<S: ByteSink + ?Sized>(methods: &[Method], out: &mut S) -> result::Result<usize, SinkOverflow> {
-    encode_mapped_tokens_dyn(methods, |m| m.as_bytes(), &mut as_dyn_sink(out))
+    encode_mapped_tokens_dyn(methods, method_bytes, &mut as_dyn_sink(out))
 }
 #[doc = "Formats a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `dst` without allocation."]
 #[inline]
 pub fn format_allow_into(methods: &[Method], dst: &mut [u8]) -> Option<usize> {
-    format_token_list_into(methods.iter().map(|m| m.as_bytes()), dst)
+    encode_allow(methods, &mut SliceSink::new(dst)).ok()
 }
 #[doc = "Validated RFC 9110 HTTP status code (`100..=599`)."]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -754,9 +742,8 @@ pub mod range {
         pub fn parse(input: &'a [u8]) -> Result<Self, RangeError> {
             parse_if_range(input)
         }
-        #[doc = "Encodes this `If-Range` value into `out` without allocation."]
-        #[inline]
-        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        #[inline(never)]
+        fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
             let b = match *self {
                 Self::EntityTag(v) | Self::HttpDate(v) => v,
             };
@@ -766,14 +753,23 @@ pub mod range {
             out.try_extend_from_slice(b)?;
             Ok(b.len())
         }
+        #[doc = "Encodes this `If-Range` value into `out` without allocation."]
+        #[inline(always)]
+        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            self.encode_dyn(&mut crate::as_dyn_sink(out))
+        }
     }
     crate::impl_typed_header!(IfRange<'a>, RangeError, IfRange);
-    pub(crate) use marbhttp_header_secure::_swar::{write_u64_slice as write_u64_dec, write_u64_uninit as write_u64_dec_uninit, DEC_PAIRS};
-    #[inline(always)]
-    pub(crate) fn write_u64_dec_sink<S: crate::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+    pub(crate) use marbhttp_header_secure::_swar::{write_u64_slice as write_u64_dec, write_u64_uninit as write_u64_dec_uninit};
+    #[inline(never)]
+    fn write_u64_dec_sink_dyn(v: u64, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
         let b = out.len();
         marbhttp_header_secure::_swar::write_u64_sink(v, out)?;
         Ok(out.len() - b)
+    }
+    #[inline(always)]
+    pub(crate) fn write_u64_dec_sink<S: crate::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        write_u64_dec_sink_dyn(v, &mut crate::as_dyn_sink(out))
     }
     impl ByteRangeSpec {
         #[doc = "Resolves this range spec against `entity_len`, returning `None` if unsatisfiable or inverted."]
@@ -1103,8 +1099,6 @@ pub mod cond {
     }
     const DAYS_4_INIT: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
     const MONTHS_4_INIT: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
-    static DAYS_4: [[u8; 4]; 7] = DAYS_4_INIT;
-    static MONTHS_4: [[u8; 4]; 12] = MONTHS_4_INIT;
     #[inline(always)]
     const fn day_hash(b0: u8, b1: u8) -> usize {
         ((b0 as usize).wrapping_add((b1 as usize).wrapping_mul(14)) >> 1) & 7
@@ -1181,13 +1175,15 @@ pub mod cond {
         ensure!(day >= 1 && (day <= 28 || day <= days_in_month(year, month)), CondError::InvalidDate);
         Ok(HttpDate { year, month, day, hour, minute, second })
     }
-    #[inline(always)]
-    fn civil_era_doe(year: u16, m: u8, d: u8) -> (u32, u32) {
-        let y = (year as u32) + 400 - u32::from(m <= 2);
-        let (era, yoe) = (y / 400, y % 400);
-        (era, yoe * 365 + yoe / 4 - yoe / 100 + (153 * (if m > 2 { m - 3 } else { m + 9 }) as u32 + 2) / 5 + d as u32 - 1)
-    }
     impl HttpDate {
+        #[inline(always)]
+        const fn as_sec(self) -> marbhttp_header_secure::cookie::HttpDate {
+            marbhttp_header_secure::cookie::HttpDate { year: self.year, month: self.month, day: self.day, hour: self.hour, minute: self.minute, second: self.second }
+        }
+        #[inline(always)]
+        const fn from_sec(d: marbhttp_header_secure::cookie::HttpDate) -> Self {
+            Self { year: d.year, month: d.month, day: d.day, hour: d.hour, minute: d.minute, second: d.second }
+        }
         #[doc = "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`)."]
         #[inline]
         pub fn parse(input: &[u8]) -> Result<Self, CondError> {
@@ -1196,84 +1192,50 @@ pub mod cond {
         #[doc = "Constructs an [`HttpDate`] from signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1), returning `None` outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`."]
         #[inline]
         pub const fn from_unix_secs(secs: i64) -> Option<Self> {
-            if secs < -62_167_219_200 || secs > 253_402_300_799 {
-                return None;
+            match marbhttp_header_secure::cookie::HttpDate::from_unix_secs(secs) {
+                Some(d) => Some(Self::from_sec(d)),
+                None => None,
             }
-            let (z, tod) = ((secs.div_euclid(86_400) + 865_565) as u32, secs.rem_euclid(86_400) as u32);
-            let (era, doe) = (z / 146_097, z % 146_097);
-            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
-            let year = (yoe + era * 400 + if month <= 2 { 1 } else { 0 } - 400) as u16;
-            Some(Self { year, month, day: (doy - (153 * mp + 2) / 5 + 1) as u8, hour: (tod / 3_600) as u8, minute: ((tod % 3_600) / 60) as u8, second: (tod % 60) as u8 })
         }
         #[cfg(feature = "std")]
         #[doc = "Converts a `std::time::SystemTime` to an [`HttpDate`] (truncating sub-second precision), returning `None` if outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`."]
         #[inline]
         pub fn from_system_time(time: std::time::SystemTime) -> Option<Self> {
-            Self::from_unix_secs(match time.duration_since(std::time::UNIX_EPOCH) {
-                Ok(d) => i64::try_from(d.as_secs()).ok()?,
-                Err(e) => {
-                    let d = e.duration();
-                    i64::try_from(d.as_secs()).ok()?.checked_add(i64::from(d.subsec_nanos() != 0))?.checked_neg()?
-                }
-            })
+            marbhttp_header_secure::cookie::HttpDate::from_system_time(time).map(Self::from_sec)
         }
         #[cfg(feature = "std")]
         #[doc = "Converts this [`HttpDate`] to a `std::time::SystemTime`, returning `None` if invalid or out of platform `SystemTime` range."]
         #[inline]
         pub fn to_system_time(self) -> Option<std::time::SystemTime> {
-            if !self.is_valid() {
-                return None;
-            }
-            let secs = self.to_unix_secs();
-            if secs >= 0 {
-                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs as u64))
-            } else {
-                std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(secs.unsigned_abs()))
-            }
+            self.as_sec().to_system_time()
         }
         #[doc = "Converts this UTC date/time to signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1)."]
         #[inline]
         pub fn to_unix_secs(self) -> i64 {
-            let (era, doe) = civil_era_doe(self.year, self.month, self.day);
-            ((era as i64) * 146_097 + (doe as i64) - 865_565) * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64
-        }
-        #[inline(always)]
-        fn is_valid(self) -> bool {
-            self.year <= 9999 && (1..=12).contains(&self.month) && self.day >= 1 && (self.day <= 28 || self.day <= days_in_month(self.year, self.month)) && self.hour <= 23 && self.minute <= 59 && self.second <= 60
+            self.as_sec().to_unix_secs()
         }
         #[inline(always)]
         fn format_array(self) -> Option<[u8; 29]> {
-            if !self.is_valid() {
-                return None;
-            }
-            #[inline(always)]
-            const fn d2(v: u8) -> [u8; 2] {
-                let i = (v as usize) * 2;
-                [crate::range::DEC_PAIRS[i], crate::range::DEC_PAIRS[i + 1]]
-            }
-            let (day4, mon4) = (DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize], MONTHS_4[((self.month - 1) as usize).min(11)]);
-            let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
-            Some([
-                day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M',
-                b'T',
-            ])
+            self.as_sec().to_imf_fixdate()
         }
-        #[doc = "Encodes this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `out`."]
-        #[inline]
-        pub fn encode<S: crate::ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        #[inline(never)]
+        fn encode_dyn(self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
             out.try_extend_from_slice(&self.format_array().ok_or(crate::SinkOverflow)?)?;
             Ok(29)
+        }
+        #[doc = "Encodes this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `out`."]
+        #[inline(always)]
+        pub fn encode<S: crate::ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            self.encode_dyn(&mut crate::as_dyn_sink(out))
         }
         #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."]
         #[inline]
         pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-            let mut sink = crate::SliceSink::new(buf);
-            self.encode(&mut sink).ok()?;
-            // SAFETY: `encode` writes only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
-            Some(unsafe { crate::simd::ascii_str_unchecked(sink.into_written()) })
+            let arr = self.format_array()?;
+            let out = buf.get_mut(..29)?;
+            out.copy_from_slice(&arr);
+            // SAFETY: `format_array` writes only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
+            Some(unsafe { crate::simd::ascii_str_unchecked(out) })
         }
     }
     crate::impl_typed_header!(HttpDate, CondError, Date, copy);
@@ -1298,13 +1260,17 @@ pub mod cond {
         pub fn parse(input: &[u8]) -> Result<Self, CondError> {
             parse_retry_after(input)
         }
-        #[doc = "Encodes this `Retry-After` value into `out` without allocation."]
-        #[inline]
-        pub fn encode<S: crate::ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        #[inline(never)]
+        fn encode_dyn(self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
             match self {
                 Self::DelaySeconds(s) => crate::range::write_u64_dec_sink(s, out),
-                Self::Date(d) => d.encode(out),
+                Self::Date(d) => d.encode_dyn(out),
             }
+        }
+        #[doc = "Encodes this `Retry-After` value into `out` without allocation."]
+        #[inline(always)]
+        pub fn encode<S: crate::ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            self.encode_dyn(&mut crate::as_dyn_sink(out))
         }
         #[doc = "Formats this `Retry-After` value into `buf` without allocation, returning `None` if `buf` is too small or an inner [`HttpDate`] is invalid."]
         #[inline]
@@ -1421,9 +1387,8 @@ pub mod cond {
             }
             Some(total)
         }
-        #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `out` without allocation, returning `Err(SinkOverflow)` if `out` overflows or `self.tag` contains invalid `etagc` bytes."]
-        #[inline]
-        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        #[inline(never)]
+        fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
             if crate::simd::find_etag_stop(self.tag, 0).is_some() {
                 return Err(crate::SinkOverflow);
             }
@@ -1446,6 +1411,11 @@ pub mod cond {
                 return Err(crate::SinkOverflow);
             }
             Ok(total)
+        }
+        #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `out` without allocation, returning `Err(SinkOverflow)` if `out` overflows or `self.tag` contains invalid `etagc` bytes."]
+        #[inline(always)]
+        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            self.encode_dyn(&mut crate::as_dyn_sink(out))
         }
         #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes."]
         #[inline]
@@ -1667,9 +1637,8 @@ pub mod cond {
         pub fn contains(&self, header_name: &[u8]) -> bool {
             self.is_any() || self.iter().any(|f| crate::simd::eq_ci(f, header_name))
         }
-        #[doc = "Encodes this `Vary` header value into `out` without allocation."]
-        #[inline]
-        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        #[inline(never)]
+        fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
             match *self {
                 Self::Any => {
                     out.try_push(b'*')?;
@@ -1677,6 +1646,11 @@ pub mod cond {
                 }
                 Self::Fields(b) => crate::encode_raw_token_list(b, out),
             }
+        }
+        #[doc = "Encodes this `Vary` header value into `out` without allocation."]
+        #[inline(always)]
+        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+            self.encode_dyn(&mut crate::as_dyn_sink(out))
         }
         #[doc = "Formats this `Vary` header value into `dst` without allocation, returning `None` if `dst` is too small."]
         #[inline]
@@ -1933,86 +1907,11 @@ pub mod cond {
 /// ```
 pub mod content_disposition {
     pub use marbhttp_header_secure::content_disposition::*;
-    use marbhttp_header_secure::{as_dyn_sink, is_tchar_byte, ByteSink, SliceSink};
-
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-
-    #[inline(always)]
-    const fn is_encode_ctl(b: u8) -> bool {
-        b < 0x20 || b == 0x7f
-    }
-
-    #[inline(always)]
-    const fn is_attr_char(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
-    }
-
-    #[inline(always)]
-    const fn is_lang_char(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || b == b'-'
-    }
-
-    #[inline]
-    fn write_quoted_param_dyn(key: &[u8], val: &[u8], out: &mut dyn ByteSink) -> Result<(), DispositionError> {
-        for &b in val {
-            if is_encode_ctl(b) {
-                return Err(DispositionError::ControlChar);
-            }
-        }
-        out.try_extend_from_slice(b"; ")?;
-        out.try_extend_from_slice(key)?;
-        out.try_extend_from_slice(b"=\"")?;
-        for &b in val {
-            if b == b'"' || b == b'\\' {
-                out.try_push(b'\\')?;
-            }
-            out.try_push(b)?;
-        }
-        out.try_push(b'"')?;
-        Ok(())
-    }
+    use marbhttp_header_secure::{as_dyn_sink, ByteSink, SliceSink};
 
     #[inline(never)]
     fn encode_rfc8187_utf8_dyn(value: &str, language: Option<&str>, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
-        let lang = language.unwrap_or("").as_bytes();
-        if !lang.is_empty() && (lang[0] == b'-' || lang[lang.len() - 1] == b'-') {
-            return Err(DispositionError::InvalidExtValue);
-        }
-        for &b in lang {
-            if is_encode_ctl(b) {
-                return Err(DispositionError::ControlChar);
-            }
-            if !is_lang_char(b) {
-                return Err(DispositionError::InvalidExtValue);
-            }
-        }
-        let bytes = value.as_bytes();
-        for &b in bytes {
-            if is_encode_ctl(b) {
-                return Err(DispositionError::ControlChar);
-            }
-        }
-        let start = out.len();
-        let mut write = || -> Result<(), DispositionError> {
-            out.try_extend_from_slice(b"UTF-8'")?;
-            if !lang.is_empty() {
-                out.try_extend_from_slice(lang)?;
-            }
-            out.try_push(b'\'')?;
-            for &b in bytes {
-                if is_attr_char(b) {
-                    out.try_push(b)?;
-                } else {
-                    out.try_extend_from_slice(&[b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0x0f) as usize]])?;
-                }
-            }
-            Ok(())
-        };
-        if let Err(e) = write() {
-            out.truncate(start);
-            return Err(e);
-        }
-        Ok(out.len() - start)
+        encode_utf8_ext_value(language.map(str::as_bytes), value, out)
     }
 
     /// Encodes a UTF-8 value as an RFC 8187 `ext-value` (`UTF-8'<lang>'<percent-encoded>`) into `out`.
@@ -2098,40 +1997,26 @@ pub mod content_disposition {
             self
         }
 
+        #[inline(always)]
+        const fn as_disposition(&self) -> ContentDisposition<'a> {
+            let mut cd = ContentDisposition::new(self.kind);
+            if let Some(name) = self.name {
+                cd = cd.with_name(name);
+            }
+            if let Some(filename) = self.filename {
+                cd = cd.with_filename(filename);
+            }
+            cd
+        }
+
         #[inline(never)]
         fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
-            let kind = self.kind.as_bytes();
-            if kind.is_empty() {
-                return Err(DispositionError::InvalidType);
+            let cd = self.as_disposition();
+            if let Some(fname_utf8) = self.filename_utf8 {
+                cd.encode_with_filename_utf8(self.language.map(str::as_bytes), fname_utf8, out)
+            } else {
+                cd.encode(out)
             }
-            for &b in kind {
-                if is_encode_ctl(b) {
-                    return Err(DispositionError::ControlChar);
-                }
-                if !is_tchar_byte(b) {
-                    return Err(DispositionError::InvalidType);
-                }
-            }
-            let start = out.len();
-            let mut write = || -> Result<(), DispositionError> {
-                out.try_extend_from_slice(kind)?;
-                if let Some(name) = self.name {
-                    write_quoted_param_dyn(b"name", name, out)?;
-                }
-                if let Some(filename) = self.filename {
-                    write_quoted_param_dyn(b"filename", filename, out)?;
-                }
-                if let Some(fname_utf8) = self.filename_utf8 {
-                    out.try_extend_from_slice(b"; filename*=")?;
-                    encode_rfc8187_utf8_dyn(fname_utf8, self.language, out)?;
-                }
-                Ok(())
-            };
-            if let Err(e) = write() {
-                out.truncate(start);
-                return Err(e);
-            }
-            Ok(out.len() - start)
         }
 
         /// Encodes this `Content-Disposition` header value into `out` atomically without allocation.
@@ -2150,9 +2035,12 @@ pub mod content_disposition {
         #[cfg(feature = "alloc")]
         #[inline]
         pub fn encode_to_string(&self) -> Result<alloc::string::String, DispositionError> {
-            let mut buf = alloc::vec::Vec::new();
-            self.encode(&mut buf)?;
-            alloc::string::String::from_utf8(buf).map_err(|_| DispositionError::InvalidUtf8)
+            let cd = self.as_disposition();
+            if let Some(fname_utf8) = self.filename_utf8 {
+                cd.encode_with_filename_utf8_to_string(self.language.map(str::as_bytes), fname_utf8)
+            } else {
+                cd.encode_to_string()
+            }
         }
     }
 }
@@ -2316,32 +2204,24 @@ pub mod uri {
     }
 
     #[inline(always)]
-    fn has_ctl_byte(bytes: &[u8]) -> bool {
-        bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
-    }
-
-    #[inline]
-    fn write_percent_encoded_dyn(bytes: &[u8], out: &mut dyn ByteSink) -> Result<(), QueryBuildError> {
-        if let Decoded::Borrowed(raw) = percent_encode(bytes, EncodeSet::Unreserved, out)? {
-            out.try_extend_from_slice(raw)?;
+    fn map_uri_build_err(e: UriBuildError) -> QueryBuildError {
+        match e {
+            UriBuildError::BufferTooSmall => QueryBuildError::BufferTooSmall,
+            _ => QueryBuildError::ControlChar,
         }
-        Ok(())
     }
 
     #[inline(never)]
     fn append_query_entry_dyn(out: &mut dyn ByteSink, sep: Option<u8>, key: &[u8], value: Option<&[u8]>) -> Result<(), QueryBuildError> {
-        if has_ctl_byte(key) || value.is_some_and(has_ctl_byte) {
-            return Err(QueryBuildError::ControlChar);
-        }
         let start = out.len();
         let mut write = || -> Result<(), QueryBuildError> {
             if let Some(s) = sep {
                 out.try_push(s)?;
             }
-            write_percent_encoded_dyn(key, out)?;
+            marbhttp_header_secure::uri::encode_query_component(key, out).map_err(map_uri_build_err)?;
             if let Some(v) = value {
                 out.try_push(b'=')?;
-                write_percent_encoded_dyn(v, out)?;
+                marbhttp_header_secure::uri::encode_query_component(v, out).map_err(map_uri_build_err)?;
             }
             Ok(())
         };
@@ -2440,14 +2320,7 @@ pub mod uri {
 
     #[inline(never)]
     fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, QueryBuildError> {
-        let start = out.len();
-        for (idx, &(k, v)) in pairs.iter().enumerate() {
-            if let Err(e) = append_query_entry_dyn(out, (idx > 0).then_some(b'&'), k, Some(v)) {
-                out.truncate(start);
-                return Err(e);
-            }
-        }
-        Ok(out.len() - start)
+        marbhttp_header_secure::uri::encode_query_pairs(pairs, out).map_err(map_uri_build_err)
     }
 
     /// Encodes a slice of `(key, value)` query pairs atomically into `out` without allocation.
