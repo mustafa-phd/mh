@@ -682,70 +682,133 @@ crate::doc_err_enum! { /// Reason a CORS actual or preflight request was rejecte
         HeaderNotAllowed => "One or more requested headers are not permitted by the policy.", "requested header not allowed by CORS policy";
     }
 }
+const CORS_ORIGIN_TAB: usize = 256;
+const CORS_ORIGIN_MASK: usize = CORS_ORIGIN_TAB - 1;
+const CORS_ORIGIN_MAX: usize = 192;
+const CORS_HEADER_TAB: usize = 128;
+const CORS_HEADER_MASK: usize = CORS_HEADER_TAB - 1;
+const CORS_HEADER_MAX: usize = 96;
 #[inline(always)]
-const fn hash_ci_const(s: &[u8]) -> u64 {
-    let (mut h, mut i) = (0x517c_c1b7_2722_0a95u64 ^ (s.len() as u64), 0usize);
-    while i < s.len() {
-        h = (h ^ ((s[i] | 0x20) as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        i += 1;
-    }
-    h ^ (h >> 32)
+const fn read_le_u32_const(s: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3]])
 }
 #[inline(always)]
-const fn bloom_bits_ci(s: &[u8]) -> u64 {
-    let h = hash_ci_const(s);
+const fn read_le_u64_const(s: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3], s[off + 4], s[off + 5], s[off + 6], s[off + 7]])
+}
+#[inline(always)]
+const fn hash_ci_seeded(bytes: &[u8], seed: u64) -> u64 {
+    const K0: u64 = 0xa076_1d64_78bd_642f;
+    const K1: u64 = 0xe703_7ed1_a0b4_28db;
+    const LOWER64: u64 = 0x2020_2020_2020_2020;
+    let (len, mut h) = (bytes.len(), seed ^ K0);
+    let (a, b) = if len >= 8 {
+        if len <= 16 {
+            (read_le_u64_const(bytes, 0) | LOWER64, read_le_u64_const(bytes, len - 8) | LOWER64)
+        } else {
+            let mut i = 0usize;
+            while i + 16 <= len {
+                h = crate::wymix((read_le_u64_const(bytes, i) | LOWER64) ^ h, (read_le_u64_const(bytes, i + 8) | LOWER64) ^ K1);
+                i += 16;
+            }
+            (read_le_u64_const(bytes, len - 16) | LOWER64, read_le_u64_const(bytes, len - 8) | LOWER64)
+        }
+    } else if len >= 4 {
+        ((read_le_u32_const(bytes, 0) | 0x2020_2020) as u64, (read_le_u32_const(bytes, len - 4) | 0x2020_2020) as u64)
+    } else if len > 0 {
+        ((((bytes[0] | 0x20) as u64) << 16) | (((bytes[len >> 1] | 0x20) as u64) << 8) | ((bytes[len - 1] | 0x20) as u64), 0)
+    } else {
+        (0, 0)
+    };
+    crate::wymix(crate::wymix(a ^ h, b ^ K1) ^ (len as u64).wrapping_mul(K0), K0 ^ seed)
+}
+#[inline(always)]
+const fn bloom_bits_ci(s: &[u8], seed: u64) -> u64 {
+    let h = hash_ci_seeded(s, seed);
     (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
 }
-#[cold]
-#[inline(never)]
-fn check_custom_headers_indexed(parsed_hdrs: &CorsRequestHeaders<'_>, allowed_headers: &[&[u8]], bloom: u64) -> Result<(), CorsRejectReason> {
-    const TAB: usize = 64;
-    const MASK: usize = TAB - 1;
-    let mut tab = [0u16; TAB];
-    let mut overflow = false;
-    for (i, &a) in allowed_headers.iter().enumerate() {
-        if classify_known_header(a).is_some() {
-            continue;
-        }
-        if i >= u16::MAX as usize {
-            overflow = true;
-            break;
-        }
-        let mut slot = (hash_ci_const(a) as usize) & MASK;
-        let mut probed = 0usize;
-        while tab[slot] != 0 && probed < TAB {
-            slot = (slot + 1) & MASK;
-            probed += 1;
-        }
-        if probed == TAB {
-            overflow = true;
-            break;
-        }
-        tab[slot] = (i + 1) as u16;
+#[inline(always)]
+const fn eq_ascii_ci_const(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    for h in parsed_hdrs.iter() {
-        if classify_known_header(h).is_some() {
-            continue;
+    let mut i = 0usize;
+    while i < a.len() {
+        if !a[i].eq_ignore_ascii_case(&b[i]) {
+            return false;
         }
-        ensure!((bloom & bloom_bits_ci(h)) == bloom_bits_ci(h), CorsRejectReason::HeaderNotAllowed);
-        if !overflow {
-            let mut slot = (hash_ci_const(h) as usize) & MASK;
-            let mut found = false;
-            let mut probed = 0usize;
-            while tab[slot] != 0 && probed < TAB {
-                if h.eq_ignore_ascii_case(allowed_headers[(tab[slot] - 1) as usize]) {
-                    found = true;
-                    break;
-                }
-                slot = (slot + 1) & MASK;
-                probed += 1;
+        i += 1;
+    }
+    true
+}
+#[inline(always)]
+const fn derive_list_seed(items: &[&[u8]], salt: u64) -> u64 {
+    let mut s = crate::_swar::splitmix64(salt ^ (items.len() as u64));
+    if !items.is_empty() {
+        s = crate::_swar::splitmix64(s ^ hash_ci_seeded(items[0], s));
+        s = crate::_swar::splitmix64(s ^ hash_ci_seeded(items[items.len() - 1], s));
+    }
+    s | 1
+}
+const fn build_origin_index(list: &[&[u8]], seed: u64) -> ([u8; CORS_ORIGIN_TAB], bool) {
+    let mut tab = [0u8; CORS_ORIGIN_TAB];
+    if list.len() <= 4 || list.len() > CORS_ORIGIN_MAX {
+        return (tab, false);
+    }
+    let mut i = 0usize;
+    while i < list.len() {
+        let a = list[i];
+        let mut slot = (hash_ci_seeded(a, seed) as usize) & CORS_ORIGIN_MASK;
+        while tab[slot] != 0 {
+            if eq_ascii_ci_const(list[(tab[slot] - 1) as usize], a) {
+                break;
             }
-            ensure!(found, CorsRejectReason::HeaderNotAllowed);
-        } else {
-            ensure!(allowed_headers.iter().any(|a| h.eq_ignore_ascii_case(a)), CorsRejectReason::HeaderNotAllowed);
+            slot = (slot + 1) & CORS_ORIGIN_MASK;
         }
+        if tab[slot] == 0 {
+            tab[slot] = (i + 1) as u8;
+        }
+        i += 1;
     }
-    Ok(())
+    (tab, true)
+}
+const fn build_header_index(headers: &[&[u8]], seed: u64) -> (KnownHeaderMask, u64, bool, [u8; CORS_HEADER_TAB], bool) {
+    let mut known_bits = 0u128;
+    let mut custom_bloom = 0u64;
+    let mut has_custom = false;
+    let mut tab = [0u8; CORS_HEADER_TAB];
+    let mut indexed = headers.len() <= u8::MAX as usize;
+    let mut custom_count = 0usize;
+    let mut i = 0usize;
+    while i < headers.len() {
+        let a = headers[i];
+        match crate::known_header::classify_known_header_const(a) {
+            Some(kh) => known_bits |= 1u128 << kh.index(),
+            None => {
+                has_custom = true;
+                custom_bloom |= bloom_bits_ci(a, seed);
+                if indexed {
+                    let mut slot = (hash_ci_seeded(a, seed) as usize) & CORS_HEADER_MASK;
+                    while tab[slot] != 0 {
+                        if eq_ascii_ci_const(headers[(tab[slot] - 1) as usize], a) {
+                            break;
+                        }
+                        slot = (slot + 1) & CORS_HEADER_MASK;
+                    }
+                    if tab[slot] == 0 {
+                        if custom_count < CORS_HEADER_MAX {
+                            tab[slot] = (i + 1) as u8;
+                            custom_count += 1;
+                        } else {
+                            indexed = false;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    (KnownHeaderMask(known_bits), custom_bloom, has_custom, tab, indexed && has_custom)
 }
 #[doc = "Response header directives produced by [`CorsPolicy::evaluate_actual`] or [`CorsPolicy::evaluate_preflight`]."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -908,7 +971,7 @@ impl CorsDecision<'_> {
     }
 }
 #[doc = "Zero-allocation Fetch-compliant CORS policy evaluator for actual and preflight requests."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct CorsPolicy<'a> {
     allowed_origins: CorsAllowedOrigins<'a>,
     allowed_methods: CorsMethodMask,
@@ -916,15 +979,54 @@ pub struct CorsPolicy<'a> {
     expose_headers: &'a [&'a [u8]],
     allowed_known: KnownHeaderMask,
     allowed_custom_bloom: u64,
+    origin_seed: u64,
+    header_seed: u64,
+    origin_index: [u8; CORS_ORIGIN_TAB],
+    header_index: [u8; CORS_HEADER_TAB],
+    origin_indexed: bool,
+    header_indexed: bool,
     allowed_has_custom: bool,
     allow_any_header: bool,
     allow_credentials: bool,
     max_age: Option<u64>,
 }
+impl PartialEq for CorsPolicy<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.allowed_origins == other.allowed_origins
+            && self.allowed_methods == other.allowed_methods
+            && self.allowed_headers == other.allowed_headers
+            && self.expose_headers == other.expose_headers
+            && self.allow_any_header == other.allow_any_header
+            && self.allow_credentials == other.allow_credentials
+            && self.max_age == other.max_age
+    }
+}
+impl Eq for CorsPolicy<'_> {}
+impl core::fmt::Debug for CorsPolicy<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CorsPolicy")
+            .field("allowed_origins", &self.allowed_origins)
+            .field("allowed_methods", &self.allowed_methods)
+            .field("allowed_headers", &self.allowed_headers)
+            .field("expose_headers", &self.expose_headers)
+            .field("allow_any_header", &self.allow_any_header)
+            .field("allow_credentials", &self.allow_credentials)
+            .field("max_age", &self.max_age)
+            .finish()
+    }
+}
 impl<'a> CorsPolicy<'a> {
     #[doc = "Creates a restrictive CORS policy for `allowed_origins` permitting `GET`, `HEAD`, and `POST` without credentials."]
     #[inline]
     pub const fn new(allowed_origins: CorsAllowedOrigins<'a>) -> Self {
+        let (origin_seed, origin_index, origin_indexed) = match allowed_origins {
+            CorsAllowedOrigins::List(l) => {
+                let seed = derive_list_seed(l, 0x243f_6a88_85a3_08d3);
+                let (tab, ok) = build_origin_index(l, seed);
+                (seed, tab, ok)
+            }
+            _ => (0x243f_6a88_85a3_08d3, [0u8; CORS_ORIGIN_TAB], false),
+        };
         Self {
             allowed_origins,
             allowed_methods: CorsMethodMask(CorsMethod::Get.bit() | CorsMethod::Head.bit() | CorsMethod::Post.bit()),
@@ -932,11 +1034,39 @@ impl<'a> CorsPolicy<'a> {
             expose_headers: &[],
             allowed_known: KnownHeaderMask::EMPTY,
             allowed_custom_bloom: 0,
+            origin_seed,
+            header_seed: 0x1319_8a2e_0370_7345,
+            origin_index,
+            header_index: [0u8; CORS_HEADER_TAB],
+            origin_indexed,
+            header_indexed: false,
             allowed_has_custom: false,
             allow_any_header: false,
             allow_credentials: false,
             max_age: None,
         }
+    }
+    #[doc = "Re-seeds the internal origin and custom-header lookup tables with `seed`."]
+    #[inline]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        let oseed = crate::_swar::splitmix64(seed ^ 0x243f_6a88_85a3_08d3) | 1;
+        let hseed = crate::_swar::splitmix64(seed ^ 0x1319_8a2e_0370_7345) | 1;
+        self.origin_seed = oseed;
+        self.header_seed = hseed;
+        if let CorsAllowedOrigins::List(l) = self.allowed_origins {
+            let (tab, ok) = build_origin_index(l, oseed);
+            self.origin_index = tab;
+            self.origin_indexed = ok;
+        }
+        if !self.allowed_headers.is_empty() {
+            let (known, bloom, has_custom, tab, indexed) = build_header_index(self.allowed_headers, hseed);
+            self.allowed_known = known;
+            self.allowed_custom_bloom = bloom;
+            self.allowed_has_custom = has_custom;
+            self.header_index = tab;
+            self.header_indexed = indexed;
+        }
+        self
     }
     #[doc = "Sets the permitted standard HTTP methods bitmask."]
     #[inline]
@@ -947,24 +1077,15 @@ impl<'a> CorsPolicy<'a> {
     #[doc = "Sets the list of permitted request header names (matched ASCII case-insensitively)."]
     #[inline]
     pub const fn with_headers(mut self, headers: &'a [&'a [u8]]) -> Self {
-        let mut known_bits = 0u128;
-        let mut custom_bloom = 0u64;
-        let mut has_custom = false;
-        let mut i = 0usize;
-        while i < headers.len() {
-            match crate::known_header::classify_known_header_const(headers[i]) {
-                Some(kh) => known_bits |= 1u128 << kh.index(),
-                None => {
-                    has_custom = true;
-                    custom_bloom |= bloom_bits_ci(headers[i]);
-                }
-            }
-            i += 1;
-        }
+        let seed = derive_list_seed(headers, self.header_seed);
+        let (known, bloom, has_custom, tab, indexed) = build_header_index(headers, seed);
         self.allowed_headers = headers;
-        self.allowed_known = KnownHeaderMask(known_bits);
-        self.allowed_custom_bloom = custom_bloom;
+        self.allowed_known = known;
+        self.allowed_custom_bloom = bloom;
         self.allowed_has_custom = has_custom;
+        self.header_seed = seed;
+        self.header_index = tab;
+        self.header_indexed = indexed;
         self
     }
     #[doc = "Sets the list of response header names to expose via `Access-Control-Expose-Headers`."]
@@ -992,6 +1113,41 @@ impl<'a> CorsPolicy<'a> {
         self
     }
     #[inline]
+    fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool {
+        if self.origin_indexed {
+            let mut slot = (hash_ci_seeded(trimmed, self.origin_seed) as usize) & CORS_ORIGIN_MASK;
+            loop {
+                let e = self.origin_index[slot];
+                if e == 0 {
+                    return false;
+                }
+                if crate::eq_ascii_ci_fast(trimmed, list[(e - 1) as usize]) {
+                    return true;
+                }
+                slot = (slot + 1) & CORS_ORIGIN_MASK;
+            }
+        }
+        list.iter().any(|a| crate::eq_ascii_ci_fast(trimmed, a))
+    }
+    #[inline]
+    fn custom_header_allowed(&self, h: &[u8]) -> bool {
+        if self.header_indexed {
+            let mut slot = (hash_ci_seeded(h, self.header_seed) as usize) & CORS_HEADER_MASK;
+            loop {
+                let e = self.header_index[slot];
+                if e == 0 {
+                    return false;
+                }
+                if crate::eq_ascii_ci_fast(h, self.allowed_headers[(e - 1) as usize]) {
+                    return true;
+                }
+                slot = (slot + 1) & CORS_HEADER_MASK;
+            }
+        }
+        let bits = bloom_bits_ci(h, self.header_seed);
+        (self.allowed_custom_bloom & bits) == bits && self.allowed_headers.iter().any(|a| crate::eq_ascii_ci_fast(h, a))
+    }
+    #[inline]
     fn resolve_origin<'b>(&self, origin: Option<&'b [u8]>) -> Result<(AccessControlAllowOrigin<'b>, bool), CorsRejectReason> {
         let raw = origin.ok_or(CorsRejectReason::MissingOrigin)?;
         let parsed = Origin::parse(raw).map_err(|_| CorsRejectReason::InvalidOrigin)?;
@@ -1002,11 +1158,11 @@ impl<'a> CorsPolicy<'a> {
                 Ok((AccessControlAllowOrigin::Any, false))
             }
             CorsAllowedOrigins::Exact(a) => {
-                ensure!(matches!(parsed, Origin::Tuple { .. }) && trimmed.eq_ignore_ascii_case(a), CorsRejectReason::OriginNotAllowed);
+                ensure!(matches!(parsed, Origin::Tuple { .. }) && crate::eq_ascii_ci_fast(trimmed, a), CorsRejectReason::OriginNotAllowed);
                 Ok((AccessControlAllowOrigin::Origin(parsed), true))
             }
             CorsAllowedOrigins::List(l) => {
-                ensure!(matches!(parsed, Origin::Tuple { .. }) && l.iter().any(|a| trimmed.eq_ignore_ascii_case(a)), CorsRejectReason::OriginNotAllowed);
+                ensure!(matches!(parsed, Origin::Tuple { .. }) && self.origin_list_contains(l, trimmed), CorsRejectReason::OriginNotAllowed);
                 Ok((AccessControlAllowOrigin::Origin(parsed), true))
             }
         }
@@ -1051,14 +1207,9 @@ impl<'a> CorsPolicy<'a> {
                 ensure!((parsed_hdrs.known_mask().bits() & !self.allowed_known.bits()) == 0, CorsRejectReason::HeaderNotAllowed);
                 if parsed_hdrs.has_custom() {
                     ensure!(self.allowed_has_custom, CorsRejectReason::HeaderNotAllowed);
-                    if self.allowed_headers.len() > 8 {
-                        check_custom_headers_indexed(&parsed_hdrs, self.allowed_headers, self.allowed_custom_bloom)?;
-                    } else {
-                        for h in parsed_hdrs.iter() {
-                            if classify_known_header(h).is_none() {
-                                ensure!((self.allowed_custom_bloom & bloom_bits_ci(h)) == bloom_bits_ci(h), CorsRejectReason::HeaderNotAllowed);
-                                ensure!(self.allowed_headers.iter().any(|a| h.eq_ignore_ascii_case(a)), CorsRejectReason::HeaderNotAllowed);
-                            }
+                    for h in parsed_hdrs.iter() {
+                        if classify_known_header(h).is_none() {
+                            ensure!(self.custom_header_allowed(h), CorsRejectReason::HeaderNotAllowed);
                         }
                     }
                 }

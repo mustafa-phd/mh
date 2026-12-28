@@ -789,7 +789,7 @@ pub mod sfv {
     fn try_dedup_32<'a, V: Copy>(
         init: &[(&'a [u8], V)], iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>, out: &mut dyn ByteSink,
     ) -> Result<(), SfvError> {
-        dedup_stack_table::<32, 64, V>(0x517c_c1b7_2722_0a95, init, iter, default_v, emit, out, |entries, first, rest, dv, em, o| {
+        dedup_stack_table::<32, 64, V>(_swar::next_intmap_seed(), init, iter, default_v, emit, out, |entries, first, rest, dv, em, o| {
             #[cfg(feature = "alloc")]
             {
                 let _ = dv;

@@ -1,6 +1,6 @@
-#![cfg(feature = "alloc")]
-
+#[cfg(feature = "alloc")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(feature = "alloc")]
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -10,10 +10,12 @@ use marbhttp_header_secure::{
     binary_http::verify_http1_request_head,
     browser_sec::{BrowserSecError, ReferrerPolicy},
     cors::{CorsAllowedOrigins, CorsHeaderList, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason},
-    uri::UriBuilder,
-    Extensions, Header, HeaderMap, KnownHeader, RequestHead, SecureConfig, SecureError, Span,
+    Header, KnownHeader, SecureConfig, SecureError, Span,
 };
+#[cfg(feature = "alloc")]
+use marbhttp_header_secure::{uri::UriBuilder, Extensions, HeaderMap, RequestHead};
 
+#[cfg(feature = "alloc")]
 #[test]
 fn redirect_resolver_prevents_cwe601_and_host_corruption() {
     let cfg = SecureConfig::new();
@@ -108,6 +110,7 @@ fn referrer_policy_o1_dispatch_all_variants() {
     assert_eq!(ReferrerPolicy::parse(b"no-referrez"), Err(BrowserSecError::InvalidValue));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn header_map_retain_is_unwind_safe_and_preserves_invariants() {
     let mut map = HeaderMap::new();
@@ -148,12 +151,14 @@ fn header_map_retain_is_unwind_safe_and_preserves_invariants() {
     assert!(out.starts_with(b"GET / HTTP/1.1\r\n"));
 }
 
+#[cfg(feature = "alloc")]
 #[derive(Clone)]
 struct PanicOnDrop {
     should_panic: bool,
     drops: Arc<AtomicUsize>,
 }
 
+#[cfg(feature = "alloc")]
 impl Drop for PanicOnDrop {
     fn drop(&mut self) {
         self.drops.fetch_add(1, Ordering::SeqCst);
@@ -163,6 +168,7 @@ impl Drop for PanicOnDrop {
     }
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn extensions_small_to_map_and_unwind_safety() {
     #[derive(Clone, Debug, PartialEq, Eq)]

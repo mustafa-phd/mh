@@ -3,7 +3,7 @@
 use crate::{
     _swar, bad_alnum, bad_alnum_mask16, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast, has_us_le16, host_valid, is_all_vchar_sp,
     is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32,
-    read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us_mask16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig,
+    read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, us_mask16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig,
     SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
 
@@ -723,33 +723,6 @@ pub(crate) fn validate_method_slice(m: &[u8], config: &SecureConfig) -> Result<(
 pub fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> {
     validate_method_slice(span_bytes(buf, method)?, config)
 }
-#[inline(never)]
-fn check_long_name<const TRUSTED: bool>(buf: &[u8], (no, nl, vo, ve): (usize, usize, usize, usize), max_name: usize, ver: u8, flags: u32) -> Option<u32> {
-    if nl == 0 || nl > 32 || nl > max_name || (no as u64 + nl as u64) > buf.len() as u64 {
-        return None;
-    }
-    let n = &buf[no..no + nl];
-    if nl == 17 && _swar::is_transfer_encoding_17(n) {
-        return ((flags & (FS_TE | FS_CL)) == 0 && ver == 1 && eq_ascii_7(&buf[vo..ve], b"chun", b"nked")).then_some(flags | FS_TE | FS_CHUNK);
-    }
-    let ok = if TRUSTED { name_has_no_us_fast(buf, no, nl) } else { !is_nonzero16(or16(bad_alnum(chunk16(n, 0)), bad_alnum(chunk16(n, nl - 16)))) };
-    ok.then_some(flags)
-}
-#[cold]
-#[inline(never)]
-fn scan_fast_sec_other<const RESP: bool>(buf: &[u8], (no, nl, vo, ve): (usize, usize, usize, usize), b0: u8, max_cl: u64, flags: u32) -> Option<(u32, u64)> {
-    if nl == 14 {
-        let b0 = b0 | 0x20;
-        if b0 == b'c' {
-            return ((flags & (FS_CL | FS_TE)) == 0 && _swar::is_content_length_14(&buf[no..no + 14])).then(|| parse_cl_fast(&buf[vo..ve], max_cl).map(|v| (flags | FS_CL, v))).flatten();
-        } else if !RESP && b0 == b'h' {
-            return None;
-        }
-    } else if (nl == 6 && !RESP && (b0 | 0x20) == b'e') || (nl == 7 && (b0 | 0x20) == b'u') {
-        return None;
-    }
-    Some((flags, 0))
-}
 struct ResumeState {
     idx: usize,
     fr: Option<FramingState>,
@@ -808,21 +781,43 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                         }
                         flags |= b;
                     }
-                } else {
-                    let Some((nf, cv)) = scan_fast_sec_other::<RESP>(buf, (no, nl, vo, ve), c[0], max_cl, flags) else {
-                        return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc));
-                    };
-                    if (nf & FS_CL) != (flags & FS_CL) {
-                        cl_value = cv;
+                } else if nl == 14 && (c[0] | 0x20) == b'c' {
+                    if _swar::is_content_length_14(&buf[no..no + 14]) {
+                        if (flags & (FS_CL | FS_TE)) != 0 {
+                            return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc));
+                        }
+                        let Some(cv) = parse_cl_fast(&buf[vo..ve], max_cl) else {
+                            return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc));
+                        };
+                        (flags, cl_value) = (flags | FS_CL, cv);
                     }
-                    flags = nf;
+                } else if (nl == 14 && !RESP && (c[0] | 0x20) == b'h') || (nl == 6 && !RESP && (c[0] | 0x20) == b'e') || (nl == 7 && (c[0] | 0x20) == b'u') {
+                    return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc));
                 }
             }
         } else {
-            let Some(nf) = check_long_name::<TRUSTED>(buf, (no, nl, vo, ve), max_name, ver, flags) else {
+            if nl == 0 || nl > max_name || (no as u64 + nl as u64) > buf.len() as u64 {
                 return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc));
-            };
-            flags = nf;
+            }
+            if nl <= 32 {
+                if nl == 17 && (buf[no] | 0x20) == b't' && _swar::is_transfer_encoding_17(&buf[no..no + 17]) {
+                    if (flags & (FS_TE | FS_CL)) != 0 || ver != 1 || !eq_ascii_7(&buf[vo..ve], b"chun", b"nked") {
+                        return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc));
+                    }
+                    flags |= FS_TE | FS_CHUNK;
+                } else {
+                    let (c0, c1) = (chunk16(buf, no), chunk16(buf, no + nl - 16));
+                    name_acc = or16(name_acc, if TRUSTED { or16(us16(c0), us16(c1)) } else { or16(bad_alnum(c0), bad_alnum(c1)) });
+                }
+            } else {
+                let n = &buf[no..no + nl];
+                let (chunks, _) = n.as_chunks::<16>();
+                for c in chunks {
+                    name_acc = or16(name_acc, if TRUSTED { us16(c) } else { bad_alnum(c) });
+                }
+                let tail = chunk16(n, nl - 16);
+                name_acc = or16(name_acc, if TRUSTED { us16(tail) } else { bad_alnum(tail) });
+            }
         }
     }
     if is_nonzero16(name_acc) || crlf_diff != 0 {
