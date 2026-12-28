@@ -940,8 +940,13 @@ pub enum TransportEvent<'a> {
     StatelessReset,
 }
 macro_rules! define_send_hdr_methods {
-    ($($doc:literal => $fn_name:ident($(@push $is_push:expr,)? $(@role $role:ident,)? $(@merge_prio $merge:expr,)? $(@prio $prio:ident,)? $($arg:ident: $ty:ty),+) => ($body_expr:expr, $fin_expr:expr, $is_trl:expr, $enc_m:ident, $hdr_arg:ident);)*) => {
-        $(#[doc = $doc] #[inline] pub fn $fn_name<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, $($arg: $ty),+) -> Result<usize, H3Error> { $(bail_if!(self.conn.role() != H3Role::$role, H3Error::FrameUnexpected);)? let (body, fin) = ($body_expr, $fin_expr); let blen = body.map_or(0, <[u8]>::len); self.send_headers_common::<{ define_send_hdr_methods!(@flag $($is_push)?) }, { define_send_hdr_methods!(@flag $($merge)?) }, T, _>(transport, stream_id, body, (fin, $is_trl), define_send_hdr_methods!(@opt $($prio)?), |c, w, e| c.$enc_m(stream_id, $hdr_arg, blen, fin, w, e)) })*
+    ($($doc:literal => $fn_name:ident($(@push $is_push:expr,)? $(@role $role:ident,)? $(@merge_prio $merge:expr,)? $(@prio $prio:ident,)? $(@fast_pairs $fp:tt,)? $($arg:ident: $ty:ty),+) => ($body_expr:expr, $fin_expr:expr, $is_trl:expr, $enc_m:ident, $hdr_arg:ident);)*) => {
+        $(#[doc = $doc] #[inline] pub fn $fn_name<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, $($arg: $ty),+) -> Result<usize, H3Error> { $(bail_if!(self.conn.role() != H3Role::$role, H3Error::FrameUnexpected);)? const MERGE_PRIO: bool = define_send_hdr_methods!(@flag $($merge)?); let (body, fin) = ($body_expr, $fin_expr); let blen = body.map_or(0, <[u8]>::len); $(define_send_hdr_methods!(@try_fast $fp, self, transport, stream_id, $hdr_arg, body, fin, MERGE_PRIO);)? self.send_headers_common::<{ define_send_hdr_methods!(@flag $($is_push)?) }, MERGE_PRIO, T, _>(transport, stream_id, body, (fin, $is_trl), define_send_hdr_methods!(@opt $($prio)?), |c, w, e| c.$enc_m(stream_id, $hdr_arg, blen, fin, w, e)) })*
+    };
+    (@try_fast yes, $self:ident, $tr:ident, $sid:ident, $hdrs:ident, $body:ident, $fin:ident, $merge:expr) => {
+        if let Some(res) = $self.try_send_headers_cached_fast::<$merge, T>($tr, $sid, $hdrs, $body, $fin) {
+            return res;
+        }
     };
     (@flag) => { false }; (@flag $b:expr) => { $b };
     (@opt) => { None }; (@opt $p:ident) => { Some($p) };
@@ -3160,6 +3165,85 @@ impl H3TransportDriver {
         }
         self.commit_out_stream::<IS_PUSH>(sid, push_id, st);
     }
+    #[inline(always)]
+    fn try_send_headers_cached_fast<const MERGE_PRIO: bool, T: QuicTransport>(&mut self, transport: &mut T, sid: u64, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Option<Result<usize, H3Error>> {
+        if !fin || self.conn.has_ext() || self.local_qpack_encoder_stream_id != NO_ID || !self.bidi_out_empty() {
+            return None;
+        }
+        let body_len = body.map_or(0, <[u8]>::len);
+        if body_len > 96 || body_len > self.conn.config().max_frame_payload_size {
+            return None;
+        }
+        let (st, _) = match self.begin_out_stream::<false>(sid) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if st.phase() != 0 || self.conn.metadata_cap() == 0 {
+            return None;
+        }
+        let data_wire_len = if body_len == 0 {
+            0
+        } else if body_len < 64 {
+            2 + body_len
+        } else {
+            3 + body_len
+        };
+        let avail = self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes());
+        if data_wire_len > avail || data_wire_len >= 128 {
+            return None;
+        }
+        let max_hdr = (128 - data_wire_len).min(avail - data_wire_len);
+        let track_prio = self.conn.role() == H3Role::Server && (sid & 0x03) == 0;
+        let mut stack = [0u8; 128];
+        let hlen = match self.conn.try_encode_headers_cached_into_slice(sid, headers, (body_len, true, track_prio, MERGE_PRIO), &mut stack[..max_hdr]) {
+            Ok(Some(n)) => n,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut total = hlen;
+        if let Some(p) = body.filter(|p| !p.is_empty()) {
+            let plen = p.len();
+            if plen < 64 {
+                (stack[total], stack[total + 1]) = (0x00, plen as u8);
+                total += 2;
+            } else {
+                (stack[total], stack[total + 1], stack[total + 2]) = (0x00, 0x40 | ((plen >> 8) as u8), (plen & 0xff) as u8);
+                total += 3;
+            }
+            marbhttp_header_secure::binary_http::copy_short_inline(&mut stack[total..total + plen], p);
+            total += plen;
+        }
+        match transport.send_bidi_stream(sid, &stack[..total], true) {
+            Ok(n) if n >= total => {
+                self.conn.clear_stream_priority(sid);
+                self.bidi.record_out_state(sid, OutStreamState::FINISHED, self.conn.metadata_cap());
+                Some(Ok(total))
+            }
+            Ok(0) => {
+                if let Err(e) = self.queue_clean_bidi_remainder(sid, &stack[..total], &[], true) {
+                    return Some(Err(e));
+                }
+                self.bidi.record_out_state(sid, OutStreamState::FINISHED, self.conn.metadata_cap());
+                Some(Ok(0))
+            }
+            Ok(n) => {
+                let (sent, send_err) = match self.send_parts_clean_bidi(transport, sid, (&stack[n..total], &[]), true, false, avail - n) {
+                    Ok(m) => (n + m, None),
+                    Err((e, _)) => (n, Some(e)),
+                };
+                self.bidi.record_out_state(sid, OutStreamState::FINISHED, self.conn.metadata_cap());
+                Some(send_err.map_or(Ok(sent), Err))
+            }
+            Err(e) => {
+                let err = OutStreamQueue::map_tx_err(transport, e);
+                let (e, committed) = self.handle_clean_bidi_tx_err(transport, sid, err, 0, true, (&stack[..total], &[], true));
+                if committed {
+                    self.bidi.record_out_state(sid, OutStreamState::FINISHED, self.conn.metadata_cap());
+                }
+                Some(Err(e))
+            }
+        }
+    }
     #[inline]
     fn send_headers_common<
         const IS_PUSH: bool,
@@ -3461,13 +3545,13 @@ impl H3TransportDriver {
         "Encodes and sends a server Push response (`HEADERS` plus optional `DATA`) on opened push stream `uni_stream_id` (server role only)." => send_push_response(@push true, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_push_headers_checked, headers);
         "Encodes and sends a server Push response with per-header [`IndexingMode`] controls on opened push stream `uni_stream_id` (server role only)." => send_push_response_with_modes(@push true, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_push_headers_with_modes_checked, headers);
         "Sends trailing `HEADERS` with `FIN = true` on opened push stream `uni_stream_id` (server role only)." => send_push_trailers(@push true, trailers: &[(&[u8], &[u8])]) => (None, true, true, encode_push_trailers_checked, trailers);
-        "Encodes and sends a `HEADERS` frame on bidirectional `stream_id`." => send_headers(headers: &[(&[u8], &[u8])], fin: bool) => (None, fin, false, encode_headers_checked, headers);
+        "Encodes and sends a `HEADERS` frame on bidirectional `stream_id`." => send_headers(@fast_pairs yes, headers: &[(&[u8], &[u8])], fin: bool) => (None, fin, false, encode_headers_checked, headers);
         "Encodes and sends a `HEADERS` frame on bidirectional `stream_id` with per-header [`IndexingMode`] controls." => send_headers_with_modes(headers: &[(&[u8], &[u8], IndexingMode)], fin: bool) => (None, fin, false, encode_headers_with_modes_checked, headers);
-        "Encodes an HTTP/3 request (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (client role only)." => send_request(@role Client, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_checked, headers);
+        "Encodes an HTTP/3 request (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (client role only)." => send_request(@role Client, @fast_pairs yes, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_checked, headers);
         "Encodes an HTTP/3 request with per-header [`IndexingMode`] controls and sends it on `stream_id` (client role only)." => send_request_with_modes(@role Client, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_with_modes_checked, headers);
         "Sends a trailing `HEADERS` frame on `stream_id` with `FIN = true`." => send_trailers(trailers: &[(&[u8], &[u8])]) => (None, true, true, encode_trailers_checked, trailers);
         "Sends a trailing `HEADERS` frame on `stream_id` with per-header [`IndexingMode`] controls and `FIN = true`." => send_trailers_with_modes(trailers: &[(&[u8], &[u8], IndexingMode)]) => (None, true, true, encode_trailers_with_modes_checked, trailers);
-        "Encodes an HTTP/3 response (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (server role only), merging any valid outbound `priority` response headers per RFC 9218 §8." => send_response(@role Server, @merge_prio true, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_checked, headers);
+        "Encodes an HTTP/3 response (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (server role only), merging any valid outbound `priority` response headers per RFC 9218 §8." => send_response(@role Server, @merge_prio true, @fast_pairs yes, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_checked, headers);
         "Encodes an HTTP/3 response with per-header [`IndexingMode`] controls and sends it on `stream_id` (server role only), merging any valid outbound `priority` response headers per RFC 9218 §8." => send_response_with_modes(@role Server, @merge_prio true, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_with_modes_checked, headers);
         "Encodes and sends an HTTP/3 response on `stream_id` (server role only) with an explicit RFC 9218 [`H3Priority`] override (the explicit `priority` argument takes precedence over any `priority` response header)." => send_response_with_priority(@role Server, @prio priority, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool, priority: H3Priority) => (body, fin, false, encode_headers_checked, headers);
         "Encodes and sends an HTTP/3 response with per-header [`IndexingMode`] controls on `stream_id` (server role only) with an explicit RFC 9218 [`H3Priority`] override (the explicit `priority` argument takes precedence over any `priority` response header)." => send_response_with_modes_and_priority(@role Server, @prio priority, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool, priority: H3Priority) => (body, fin, false, encode_headers_with_modes_checked, headers);
