@@ -10,9 +10,11 @@ use std::{
     time::Duration,
 };
 
+pub mod bytesink_mono;
 pub mod kani_proofs;
 pub mod parser_competitors;
 pub mod timing;
+pub use marbhttp_header_secure::is_tchar_byte as is_tchar;
 pub use timing::{bench_ns_per_iter, lower_quartile};
 
 #[macro_export]
@@ -117,10 +119,6 @@ impl BaselineGate {
     fn is_regressed(&self, key: &str, role: BenchRole, ns: f64) -> bool {
         (self.gate_all || role.is_gated()) && self.baselines.get(key).is_some_and(|&b| is_regression_over_threshold(b, ns, self.max_regression_pct, self.min_delta_ns))
     }
-    #[cfg(test)]
-    fn measure_with_confirm<F: FnMut() -> usize>(&self, key: &str, role: BenchRole, spec: TimingSpec, f: F) -> f64 {
-        bench_gated_ns_per_iter(Some(self), key, role, spec, f)
-    }
 }
 pub fn bench_gated_ns_per_iter<F: FnMut() -> usize>(gate: Option<&BaselineGate>, key: &str, role: BenchRole, spec: TimingSpec, mut f: F) -> f64 {
     let mut best = bench_ns_per_iter(spec.warmup, spec.round, spec.rounds, spec.batch, &mut f);
@@ -166,9 +164,6 @@ impl TableRunner {
         }
         self.report.push_with_role(key, bytes, ns, BenchRole::Gated);
     }
-}
-pub const fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
 }
 pub fn gib_per_sec(bytes: usize, ns: f64) -> f64 {
     if ns > 0.0 {
@@ -452,10 +447,6 @@ pub fn format_tsv_simple(rep: &BenchReport) -> String {
     let mut o = String::from("workload\tns_per_op\tgibs\n");
     rep.results.iter().for_each(|e| _ = writeln!(o, "{}\t{:.3}\t{:.4}", e.key, e.ns_per_iter, gib_per_sec(e.payload_bytes, e.ns_per_iter)));
     o
-}
-#[cfg(test)]
-fn finish_benchmark(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) -> i32 {
-    finish_benchmark_inner(cli, rep, pre, None)
 }
 pub fn finish_or_exit(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) {
     let c = finish_benchmark_inner(cli, rep, pre, None);
@@ -4852,7 +4843,7 @@ mod tests {
                 && ra.regressed_rows()[0].key == "h"
                 && ra.format_summary().contains("Baseline check FAILED")
         );
-        assert_eq!((finish_benchmark(&ccli(false), &rc, Some(&rb)), finish_benchmark(&ccli(true), &rc, Some(&rb)), finish_benchmark(&ccli(false), &rg, Some(&rb))), (0, 1, 1));
+        assert_eq!((finish_benchmark_inner(&ccli(false), &rc, Some(&rb), None), finish_benchmark_inner(&ccli(true), &rc, Some(&rb), None), finish_benchmark_inner(&ccli(false), &rg, Some(&rb), None)), (0, 1, 1));
     }
     #[test]
     fn comparison_rejects_invalid_and_empty_overlaps() {
@@ -4861,8 +4852,8 @@ mod tests {
         let (empty, curr, disj, ro) = (BenchReport::new("allbench"), mk("allbench", &[("a", 41, 10.0, g)]), mk("allbench", &[("b", 41, 10.0, g)]), mk("allbench", &[("h", 41, 20.0, rf)]));
         [(&empty, &empty), (&empty, &curr), (&disj, &curr)].iter().for_each(|(b, c)| assert!(cmp(b, c, false).unwrap_err().contains("zero overlapping workloads")));
         assert!(
-            finish_benchmark(&ccli(false), &curr, Some(&empty)) == 2
-                && finish_benchmark(&ccli(false), &curr, Some(&disj)) == 2
+            finish_benchmark_inner(&ccli(false), &curr, Some(&empty), None) == 2
+                && finish_benchmark_inner(&ccli(false), &curr, Some(&disj), None) == 2
                 && cmp(&ro, &ro, false).unwrap_err().contains("zero overlapping gated workloads")
                 && cmp(&ro, &ro, true).unwrap().passed()
         );
@@ -4873,7 +4864,7 @@ mod tests {
         });
         let (p1, p2) = (mk("competitors", &[("k", 41, 10.0, g)]), mk("competitors", &[("k", 42, 10.0, g)]));
         let err = cmp(&p1, &p2, false).unwrap_err();
-        assert!(err.contains("k") && err.contains("41") && err.contains("42") && finish_benchmark(&ccli(false), &p2, Some(&p1)) == 2);
+        assert!(err.contains("k") && err.contains("41") && err.contains("42") && finish_benchmark_inner(&ccli(false), &p2, Some(&p1), None) == 2);
     }
     #[test]
     fn cli_arg_parsing_handles_valid_and_invalid_flags() {
@@ -4920,12 +4911,12 @@ mod tests {
             (mk("h2bench", &[("fast", 16, 1e9, BenchRole::Gated), ("slow", 16, 0.0001, BenchRole::Gated), ("ref", 16, 0.0001, BenchRole::Reference)]), TimingSpec::new(Duration::ZERO, Duration::ZERO, 1, 1), 0, 0, 0);
         let gate = BaselineGate::from_cli(&ccli(false), Some(&base)).unwrap();
         let _ = (
-            gate.measure_with_confirm("fast", BenchRole::Gated, spec, || inc(&mut cf)),
-            gate.measure_with_confirm("slow", BenchRole::Gated, spec, || {
+            bench_gated_ns_per_iter(Some(&gate), "fast", BenchRole::Gated, spec, || inc(&mut cf)),
+            bench_gated_ns_per_iter(Some(&gate), "slow", BenchRole::Gated, spec, || {
                 std::thread::sleep(Duration::from_micros(50));
                 inc(&mut cs)
             }),
-            gate.measure_with_confirm("ref", BenchRole::Reference, spec, || {
+            bench_gated_ns_per_iter(Some(&gate), "ref", BenchRole::Reference, spec, || {
                 std::thread::sleep(Duration::from_micros(50));
                 inc(&mut cr)
             }),
