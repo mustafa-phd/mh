@@ -1117,6 +1117,14 @@ pub(crate) fn bad_alnum_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
     r
 }
 #[inline(always)]
+pub(crate) fn us16(c: &[u8; 16]) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = if c[i] == b'_' { 0xff } else { 0 };
+    }
+    r
+}
+#[inline(always)]
 pub(crate) fn us_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
     let mut r = [0u8; 16];
     for i in 0..16 {
@@ -1185,6 +1193,8 @@ pub(crate) fn classify_name_untrusted(b: &[u8], no: usize, nl: usize) -> Result<
         masked_nonzero16(bad_alnum(chunk16(b, no)), nl) && validate_tchar_slow(n)?
     } else if (17..=32).contains(&nl) {
         is_nonzero16(or16(bad_alnum(chunk16(n, 0)), bad_alnum(chunk16(n, nl - 16)))) && validate_tchar_slow(n)?
+    } else if nl > 32 {
+        !scan_all_16(n, bad_alnum) && validate_tchar_slow(n)?
     } else {
         validate_tchar_slow(n)?
     };

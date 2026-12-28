@@ -820,99 +820,45 @@ impl HeaderMap {
         self.chain_set_sensitive(head, sensitive);
         true
     }
-    #[inline]
-    fn promote_chain_head(&mut self, next_same: u32) {
-        let ns = self.entries[next_same as usize];
-        self.entries[next_same as usize].next_same = Slot::pack_next(ns.next_same(), true, ns.known_id(), ns.is_sensitive());
-    }
-    #[inline]
-    fn unlink_non_head(&mut self, mut prev: u32, cur: u32, next_same: u32) -> Option<u32> {
-        while prev != SLOT_NONE && self.entries[prev as usize].next_same() != cur {
-            prev = self.entries[prev as usize].next_same();
-        }
-        (prev != SLOT_NONE).then(|| {
-            self.entries[prev as usize].set_next_same(next_same);
-            prev
-        })
-    }
-    #[inline]
-    fn unlink_single_slot(&mut self, cur: u32, e: Slot) {
-        let kid = e.known_id() as usize;
-        let next_same = e.next_same();
-        if kid < KnownHeader::COUNT {
-            let (head, tail) = self.known.as_ref().map_or((SLOT_NONE, SLOT_NONE), |k| k[kid]);
-            if cur == head {
-                if next_same == SLOT_NONE {
-                    if let Some(k) = self.known.as_mut() {
-                        k[kid] = (SLOT_NONE, SLOT_NONE);
-                    }
-                    self.known_clear(kid);
-                    if kid < 7 {
-                        self.sec_mask &= !(1u8 << kid);
-                    }
-                } else {
-                    if let Some(k) = self.known.as_mut() {
-                        k[kid].0 = next_same;
-                    }
-                    self.promote_chain_head(next_same);
-                }
-            } else if let Some(prev) = self.unlink_non_head(head, cur, next_same)
-                && cur == tail
-                && let Some(k) = self.known.as_mut()
-            {
-                k[kid].1 = prev;
-            }
-        } else {
-            let n = e.name.as_slice(&self.buf);
-            let h = hash_name_ci(n, self.custom_table.seed);
-            if let Some(slot) = self.custom_table.find_by(h, |s| eq_ascii_ci_fast(self.entries[self.custom_chains[s].0 as usize].name.as_slice(&self.buf), n)) {
-                let (head, tail) = self.custom_chains[slot];
-                if cur == head {
-                    if next_same == SLOT_NONE {
-                        let chains = &mut self.custom_chains;
-                        self.custom_table.delete_at(slot, |dst, src| chains[dst] = chains[src]);
-                    } else {
-                        self.custom_chains[slot].0 = next_same;
-                        self.promote_chain_head(next_same);
-                    }
-                } else if let Some(prev) = self.unlink_non_head(head, cur, next_same)
-                    && cur == tail
-                {
-                    self.custom_chains[slot].1 = prev;
-                }
-            }
-        }
-        self.order.unlink_links(e.order, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order));
-        self.entries[cur as usize].order = IntrusiveLink::EMPTY;
-        self.entries[cur as usize].next_same = self.free_head;
-        self.wire_bytes -= e.name.len as usize + e.value.len as usize + 4;
-        self.free_head = cur;
-        self.len -= 1;
-        self.contiguous = false;
-    }
     #[doc = "Retains only entries for which `f(name, value)` returns `true`, preserving insertion order."]
     pub fn retain(&mut self, mut f: impl FnMut(&[u8], &[u8]) -> bool) {
+        struct RetainGuard<'a> {
+            map: &'a mut HeaderMap,
+            any_removed: bool,
+        }
+        impl Drop for RetainGuard<'_> {
+            fn drop(&mut self) {
+                if !self.any_removed {
+                    return;
+                }
+                if self.map.len == 0 {
+                    self.map.reset_empty(true);
+                } else if self.map.should_compact() {
+                    self.map.compact();
+                } else {
+                    self.map.rebuild_tables_from_order();
+                }
+            }
+        }
         if self.len == 0 {
             return;
         }
-        let mut cur = self.order.head().unwrap_or(ORDER_NONE);
-        let mut any_removed = false;
+        let mut guard = RetainGuard { map: self, any_removed: false };
+        let mut cur = guard.map.order.head().unwrap_or(ORDER_NONE);
         while cur != ORDER_NONE {
-            let e = self.entries[cur as usize];
+            let e = guard.map.entries[cur as usize];
             let next_order = e.order.next;
-            if !f(e.name.as_slice(&self.buf), e.value.as_slice(&self.buf)) {
-                self.unlink_single_slot(cur, e);
-                any_removed = true;
+            if !f(e.name.as_slice(&guard.map.buf), e.value.as_slice(&guard.map.buf)) {
+                guard.map.order.unlink_links(e.order, &mut guard.map.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order));
+                guard.map.entries[cur as usize].order = IntrusiveLink::EMPTY;
+                guard.map.entries[cur as usize].next_same = guard.map.free_head;
+                guard.map.wire_bytes -= e.name.len as usize + e.value.len as usize + 4;
+                guard.map.free_head = cur;
+                guard.map.len -= 1;
+                guard.map.contiguous = false;
+                guard.any_removed = true;
             }
             cur = next_order;
-        }
-        if !any_removed {
-            return;
-        }
-        if self.len == 0 {
-            self.reset_empty(true);
-        } else if self.should_compact() {
-            self.compact();
         }
     }
     #[doc = "Returns a draining iterator yielding all `(name, value)` entries in insertion order and clearing the map on drop while retaining allocated capacity."]
