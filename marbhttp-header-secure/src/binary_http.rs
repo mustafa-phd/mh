@@ -997,13 +997,14 @@ fn trailer_allow_table_contains(allowed: &[&[u8]], seed: u64, tab: &[usize], nam
 }
 #[cold]
 #[inline(never)]
-fn validate_trailer_allowlist_large<'a>(allowed: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
+fn validate_trailer_allowlist_large<'a>(first: &'a [u8], allowed: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
     #[cfg(feature = "alloc")]
     {
         let cap = allowed.len().saturating_mul(2).next_power_of_two().max(TRAILER_ALLOW_STACK_CAP);
         let seed = _swar::next_intmap_seed();
         let mut tab = alloc::vec![0usize; cap];
         build_trailer_allow_table(allowed, seed, &mut tab);
+        bail_if!(!trailer_allow_table_contains(allowed, seed, &tab, first), BinaryHttpError::ForbiddenHeader);
         while let Some(name) = next_name()? {
             bail_if!(!trailer_allow_table_contains(allowed, seed, &tab, name), BinaryHttpError::ForbiddenHeader);
         }
@@ -1011,6 +1012,7 @@ fn validate_trailer_allowlist_large<'a>(allowed: &[&[u8]], next_name: &mut dyn F
     }
     #[cfg(not(feature = "alloc"))]
     {
+        bail_if!(!allowed.iter().any(|&a| eq_ascii_ci_fast(first, a)), BinaryHttpError::ForbiddenHeader);
         while let Some(name) = next_name()? {
             bail_if!(!allowed.iter().any(|&a| eq_ascii_ci_fast(name, a)), BinaryHttpError::ForbiddenHeader);
         }
@@ -1018,22 +1020,33 @@ fn validate_trailer_allowlist_large<'a>(allowed: &[&[u8]], next_name: &mut dyn F
     }
 }
 fn validate_trailer_allowlist_core<'a>(allowed: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
+    let Some(first) = next_name()? else {
+        return Ok(());
+    };
     if allowed.is_empty() {
-        return match next_name()? {
-            Some(_) => Err(BinaryHttpError::ForbiddenHeader),
-            None => Ok(()),
-        };
+        return Err(BinaryHttpError::ForbiddenHeader);
+    }
+    if allowed.len() <= 8 {
+        let mut cur = first;
+        loop {
+            bail_if!(!allowed.iter().any(|&a| eq_ascii_ci_fast(cur, a)), BinaryHttpError::ForbiddenHeader);
+            let Some(next) = next_name()? else {
+                return Ok(());
+            };
+            cur = next;
+        }
     }
     if allowed.len() <= 16 {
         let seed = _swar::splitmix64((allowed.as_ptr() as usize as u64) ^ (allowed.len() as u64)) | 1;
         let mut tab = [0usize; TRAILER_ALLOW_STACK_CAP];
         build_trailer_allow_table(allowed, seed, &mut tab);
+        bail_if!(!trailer_allow_table_contains(allowed, seed, &tab, first), BinaryHttpError::ForbiddenHeader);
         while let Some(name) = next_name()? {
             bail_if!(!trailer_allow_table_contains(allowed, seed, &tab, name), BinaryHttpError::ForbiddenHeader);
         }
         return Ok(());
     }
-    validate_trailer_allowlist_large(allowed, next_name)
+    validate_trailer_allowlist_large(first, allowed, next_name)
 }
 /// Validates that every trailer name in `trailers` appears in `allowed` (ASCII case-insensitively), using a zero-allocation stack table for up to 16 allowed names and a seeded heap fallback above 16 under `alloc`.
 #[inline]

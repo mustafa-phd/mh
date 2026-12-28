@@ -437,26 +437,48 @@ fn prepare_resp_head(version: u8, status: u16, hdr_count: usize, cfg: &SecureCon
     let base = prefix.len().checked_add(reason.len()).and_then(|n| n.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
     Ok((prefix, reason, base))
 }
-#[doc = "Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) request head into `out` in a single pass with atomic rollback on error."]
-pub fn encode_http1_request_head_version<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], version: u8, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
+#[inline]
+fn sum_headers_total(base: usize, headers: &[(&[u8], &[u8])], max_head: usize) -> Result<usize, Http1EncodeError> {
+    let mut total = base;
+    for &(n, v) in headers {
+        let step = n.len().checked_add(v.len()).and_then(|s| s.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+        total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+        ensure!(total <= max_head, Http1EncodeError::Security(SecureError::TooLarge));
+    }
+    Ok(total)
+}
+#[inline(never)]
+fn encode_http1_request_head_dyn(method: &[u8], target: &[u8], version: u8, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut dyn ByteSink) -> Result<usize, Http1EncodeError> {
     let (vb, base) = prepare_req_head(method, target, version, headers.len(), cfg)?;
-    encode_http1_stream::<false, _, _>((&[method, b" ", target, vb], base, None), headers.iter().copied(), cfg, (true, version, true), out, |fr, hv| {
+    let total = sum_headers_total(base, headers, cfg.max_head)?;
+    encode_http1_stream::<false, _, _>((&[method, b" ", target, vb], base, Some(total)), headers.iter().copied(), cfg, (true, version, true), out, |fr, hv| {
         let (cl, te) = fr.finish_framing(version, None)?;
         finish_req_checks(method, target, hv, version, cl, te, cfg)
     })
+}
+#[doc = "Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) request head into `out` in a single pass with atomic rollback on error."]
+#[inline(always)]
+pub fn encode_http1_request_head_version<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], version: u8, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
+    encode_http1_request_head_dyn(method, target, version, headers, cfg, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Validates and encodes an outbound HTTP/1.1 request head into `out` in a single pass with atomic rollback on error, returning bytes written."]
 #[inline]
 pub fn encode_http1_request_head<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
     encode_http1_request_head_version(method, target, 1, headers, cfg, out)
 }
-#[doc = "Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) response head into `out` in a single pass with atomic rollback on error."]
-pub fn encode_http1_response_head_version<S: ByteSink + ?Sized>(version: u8, status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
+#[inline(never)]
+fn encode_http1_response_head_dyn(version: u8, status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut dyn ByteSink) -> Result<usize, Http1EncodeError> {
     let (prefix, reason, base) = prepare_resp_head(version, status, headers.len(), cfg)?;
-    encode_http1_stream::<false, _, _>((&[prefix.as_slice(), reason, b"\r\n"], base, None), headers.iter().copied(), cfg, (false, version, true), out, |fr, _| {
+    let total = sum_headers_total(base, headers, cfg.max_head)?;
+    encode_http1_stream::<false, _, _>((&[prefix.as_slice(), reason, b"\r\n"], base, Some(total)), headers.iter().copied(), cfg, (false, version, true), out, |fr, _| {
         fr.finish_framing(version, Some(status))?;
         Ok(())
     })
+}
+#[doc = "Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) response head into `out` in a single pass with atomic rollback on error."]
+#[inline(always)]
+pub fn encode_http1_response_head_version<S: ByteSink + ?Sized>(version: u8, status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
+    encode_http1_response_head_dyn(version, status, headers, cfg, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Validates and encodes an outbound HTTP/1.1 response head (with canonical RFC 9110 reason phrase) into `out` in a single pass with atomic rollback on error, returning bytes written."]
 #[inline]

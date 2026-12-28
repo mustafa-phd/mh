@@ -173,7 +173,10 @@ impl ExtensionsInner {
     }
     #[inline]
     fn contains(&self, tid: TypeId) -> bool {
-        self.get_any(tid).is_some()
+        match self {
+            Self::Small { entries, len, .. } => entries[..*len as usize].iter().any(|s| s.as_ref().is_some_and(|(id, _)| *id == tid)),
+            Self::Map { table, entries } => Self::map_find(table, entries, tid).is_some(),
+        }
     }
     #[inline]
     fn insert_boxed(&mut self, tid: TypeId, val: Box<dyn AnyClone>) -> Option<Box<dyn AnyClone>> {

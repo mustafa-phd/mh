@@ -1642,6 +1642,10 @@ fn find_first_encode_unsafe_from(input: &[u8], set: EncodeSet, mut i: usize) -> 
     None
 }
 #[inline(always)]
+const fn swar_bad_unreserved8(w: u64) -> u64 {
+    (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & swar_out8(w, b'-', b'.') & !_swar::word_has_mask(w, b'_') & !_swar::word_has_mask(w, b'~'))) & 0x8080_8080_8080_8080
+}
+#[inline(always)]
 fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
     let len = input.len();
     if len >= 16 {
@@ -1653,6 +1657,22 @@ fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
             i += 16;
         }
         return (!rem.is_empty() && crate::is_nonzero16(bad_encode_16(chunk16(input, len - 16), set))).then(|| find_first_encode_unsafe_from(input, set, i)).flatten();
+    }
+    if matches!(set, EncodeSet::Unreserved) {
+        if len >= 8 {
+            if (swar_bad_unreserved8(read_le_u64(input, 0)) | swar_bad_unreserved8(read_le_u64(input, len - 8))) == 0 {
+                return None;
+            }
+        } else {
+            let mut i = 0usize;
+            while i < len {
+                if !is_encode_safe(input[i], EncodeSet::Unreserved) {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            return None;
+        }
     }
     find_first_encode_unsafe_from(input, set, 0)
 }
@@ -2369,6 +2389,34 @@ type ScannedRefPq<'a> = (&'a [u8], Option<&'a [u8]>, bool);
 fn scan_ref_pq_single_pass(s: &[u8], mut i: usize) -> Result<ScannedRefPq<'_>, UriResolveError> {
     let (len, mut query_pos, mut path_has_dot_seg, mut end) = (s.len(), None, false, s.len());
     while i < len {
+        while i + 16 <= len {
+            let c = chunk16(s, i);
+            if u128::from_ne_bytes(bad_pchar(c)) != 0 {
+                break;
+            }
+            if query_pos.is_none() {
+                let qm = byte_mask_16(c, b'?');
+                if qm != 0 {
+                    query_pos = Some(i + qm.trailing_zeros() as usize);
+                }
+                if !path_has_dot_seg {
+                    let mut dm = byte_mask_16(c, b'.');
+                    let q_lim = query_pos.unwrap_or(usize::MAX);
+                    while dm != 0 {
+                        let pos = i + dm.trailing_zeros() as usize;
+                        if pos >= q_lim {
+                            break;
+                        }
+                        if is_dot_segment_in_ref(s, pos) {
+                            path_has_dot_seg = true;
+                            break;
+                        }
+                        dm &= dm - 1;
+                    }
+                }
+            }
+            i += 16;
+        }
         while i + 8 <= len {
             let w = read_le_u64(s, i);
             if _swar_bad_pchar8(w) != 0 {
@@ -2765,14 +2813,20 @@ const fn is_query_ctl(b: u8) -> bool {
     b < 0x20 || b == 0x7F
 }
 fn write_query_component_inner(input: &[u8], out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
-    crate::sink::write_percent_encoded_from(input, 0, out, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte)
+    match find_first_encode_unsafe(input, EncodeSet::Unreserved) {
+        None => {
+            out.try_extend_from_slice(input)?;
+            Ok(())
+        }
+        Some(first) => crate::sink::write_percent_encoded_from(input, first, out, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte),
+    }
 }
 #[inline(never)]
-fn write_query_component_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+fn write_query_component_dyn(input: &[u8], first: usize, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
     if out.is_unbounded() {
-        out.reserve(input.len());
+        out.reserve(input.len().saturating_add(16));
     }
-    write_atomic(out, |o| write_query_component_inner(input, o))
+    write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte))
 }
 #[inline(never)]
 fn write_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
@@ -2807,13 +2861,44 @@ fn write_query_entry_dyn(need_amp: bool, key: &[u8], value: Option<&[u8]>, out: 
     })
 }
 #[doc = "Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986 `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection."]
-#[inline(always)]
+#[inline]
 pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, UriBuildError> {
-    write_query_component_dyn(input, &mut crate::sink::DynSinkRef(out))
+    match find_first_encode_unsafe(input, EncodeSet::Unreserved) {
+        None => {
+            out.try_extend_from_slice(input)?;
+            Ok(input.len())
+        }
+        Some(first) => write_query_component_dyn(input, first, &mut crate::sink::DynSinkRef(out)),
+    }
 }
 #[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]
-#[inline(always)]
+#[inline]
 pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
+    if pairs.is_empty() {
+        return Ok(0);
+    }
+    let mut total = 0usize;
+    let mut all_safe = true;
+    for (idx, &(k, v)) in pairs.iter().enumerate() {
+        if find_first_encode_unsafe(k, EncodeSet::Unreserved).is_some() || find_first_encode_unsafe(v, EncodeSet::Unreserved).is_some() {
+            all_safe = false;
+            break;
+        }
+        total += usize::from(idx > 0) + k.len() + 1 + v.len();
+    }
+    if all_safe {
+        if out.is_unbounded() {
+            out.reserve(total);
+        }
+        let start = out.len();
+        for (idx, &(k, v)) in pairs.iter().enumerate() {
+            if (idx > 0 && out.try_push(b'&').is_err()) || out.try_extend_from_slice(k).is_err() || out.try_push(b'=').is_err() || out.try_extend_from_slice(v).is_err() {
+                out.truncate(start);
+                return Err(SinkOverflow.into());
+            }
+        }
+        return Ok(total);
+    }
     write_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter."]
@@ -2830,7 +2915,19 @@ impl<'a, S: ByteSink + ?Sized> QueryEncoder<'a, S> {
     }
     #[inline]
     fn push_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, UriBuildError> {
-        let n = write_query_entry_dyn(self.has_pair, key, value, &mut crate::sink::DynSinkRef(self.out))?;
+        let n = if find_first_encode_unsafe(key, EncodeSet::Unreserved).is_none() && value.is_none_or(|v| find_first_encode_unsafe(v, EncodeSet::Unreserved).is_none()) {
+            let start = self.out.len();
+            let err = (self.has_pair && self.out.try_push(b'&').is_err())
+                || self.out.try_extend_from_slice(key).is_err()
+                || value.is_some_and(|v| self.out.try_push(b'=').is_err() || self.out.try_extend_from_slice(v).is_err());
+            if err {
+                self.out.truncate(start);
+                return Err(SinkOverflow.into());
+            }
+            self.out.len() - start
+        } else {
+            write_query_entry_dyn(self.has_pair, key, value, &mut crate::sink::DynSinkRef(self.out))?
+        };
         self.has_pair = true;
         self.written += n;
         Ok(self)
@@ -2862,9 +2959,13 @@ impl ByteSink for AsciiStringSink<'_> {
     }
     #[inline(always)]
     fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        self.0.reserve(bytes.len());
-        for &b in bytes {
-            self.0.push(b as char);
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            self.0.push_str(s);
+        } else {
+            self.0.reserve(bytes.len());
+            for &b in bytes {
+                self.0.push(b as char);
+            }
         }
         Ok(())
     }

@@ -1407,6 +1407,14 @@ pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
     let l = value.len();
     #[cfg(target_feature = "avx2")]
     {
+        #[inline(always)]
+        fn is_zero_32(acc: [u8; 32]) -> bool {
+            let mut any = 0u8;
+            for &b in &acc {
+                any |= b;
+            }
+            any == 0
+        }
         if l <= 64
             && let (Some(f), Some(t)) = (value.first_chunk::<32>(), value.last_chunk::<32>())
         {
@@ -1414,7 +1422,7 @@ pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
             for i in 0..32 {
                 acc[i] = f[i].wrapping_sub(0x20).saturating_sub(0x5e) | t[i].wrapping_sub(0x20).saturating_sub(0x5e);
             }
-            return !is_nonzero16(or16(*chunk16(&acc, 0), *chunk16(&acc, 16)));
+            return is_zero_32(acc);
         }
         let (mut acc, (chunks, _)) = ([0u8; 32], value.as_chunks::<32>());
         for ch in chunks {
@@ -1427,7 +1435,7 @@ pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
                 acc[i] |= tail[i].wrapping_sub(0x20).saturating_sub(0x5e);
             }
         }
-        !is_nonzero16(or16(*chunk16(&acc, 0), *chunk16(&acc, 16)))
+        is_zero_32(acc)
     }
     #[cfg(not(target_feature = "avx2"))]
     {

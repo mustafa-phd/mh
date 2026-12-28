@@ -1918,17 +1918,27 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
         self.rotate_if_incremental(u, idx);
         Some(key)
     }
-    /// Scans active streams in RFC 9218 priority order until `decide` selects a stream or no active streams remain.
+    /// Scans active streams in RFC 9218 priority order, passing `(key, stored_priority)` directly from the slab slot to `decide` without redundant `IntMap` probes.
+    ///
+    /// When `decide` returns [`StreamSelectAction::Select`], removes the stream directly from the slab if `requeue_if_incremental` is `false`, or rotates incremental streams round-robin if `true`.
     #[inline]
-    pub fn select_next(&mut self, mut decide: impl FnMut(K) -> StreamSelectAction) -> Option<K> {
+    pub fn pop_or_rotate_next(&mut self, requeue_if_incremental: bool, mut decide: impl FnMut(K, crate::ExtensiblePriority) -> StreamSelectAction) -> Option<(K, crate::ExtensiblePriority)> {
         loop {
             let u = self.buckets.highest_urgency()?;
             let idx = self.buckets.head(u)?;
-            let key = self.nodes[idx as usize].key;
-            match decide(key) {
+            let n = self.nodes[idx as usize];
+            let prio = crate::ExtensiblePriority { urgency: n.urgency, incremental: n.incremental };
+            match decide(n.key, prio) {
                 StreamSelectAction::Select => {
-                    self.rotate_if_incremental(u, idx);
-                    return Some(key);
+                    if requeue_if_incremental {
+                        self.rotate_if_incremental(u, idx);
+                    } else {
+                        self.detach_active(u, idx);
+                        self.active_len -= 1;
+                        let _ = self.index.remove(n.key.into());
+                        self.free_slot(idx);
+                    }
+                    return Some((n.key, prio));
                 }
                 StreamSelectAction::Block => {
                     self.detach_active(u, idx);
@@ -1938,11 +1948,16 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
                 StreamSelectAction::Remove => {
                     self.detach_active(u, idx);
                     self.active_len -= 1;
-                    let _ = self.index.remove(key.into());
+                    let _ = self.index.remove(n.key.into());
                     self.free_slot(idx);
                 }
             }
         }
+    }
+    /// Scans active streams in RFC 9218 priority order until `decide` selects a stream or no active streams remain.
+    #[inline]
+    pub fn select_next(&mut self, mut decide: impl FnMut(K) -> StreamSelectAction) -> Option<K> {
+        self.pop_or_rotate_next(true, |k, _| decide(k)).map(|(k, _)| k)
     }
     /// Removes all tracked streams while retaining allocated slab and map capacity.
     #[inline]

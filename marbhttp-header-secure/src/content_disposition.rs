@@ -486,10 +486,20 @@ impl<'a> ContentDisposition<'a> {
 fn write_ext_value_inner(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut dyn ByteSink) -> Result<(), DispositionError> {
     let lang = language.unwrap_or(b"");
     validate_ext_header(charset, lang)?;
-    out.try_extend_from_slice(charset)?;
-    out.try_push(b'\'')?;
-    out.try_extend_from_slice(lang)?;
-    out.try_push(b'\'')?;
+    let prefix_len = charset.len() + lang.len() + 2;
+    if prefix_len <= 64 {
+        let mut hdr = [0u8; 64];
+        hdr[..charset.len()].copy_from_slice(charset);
+        hdr[charset.len()] = b'\'';
+        hdr[charset.len() + 1..charset.len() + 1 + lang.len()].copy_from_slice(lang);
+        hdr[prefix_len - 1] = b'\'';
+        out.try_extend_from_slice(&hdr[..prefix_len])?;
+    } else {
+        out.try_extend_from_slice(charset)?;
+        out.try_push(b'\'')?;
+        out.try_extend_from_slice(lang)?;
+        out.try_push(b'\'')?;
+    }
     crate::sink::write_percent_encoded_from(raw_value, 0, out, is_encode_ctl, is_attr_char, DispositionError::ControlChar)
 }
 #[inline(never)]

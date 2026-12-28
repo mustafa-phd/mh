@@ -903,14 +903,17 @@ pub fn domain_matches(request_host: &[u8], cookie_domain: &[u8]) -> bool {
     if request_host.is_empty() || cd.is_empty() || cd.starts_with(b".") || cd.ends_with(b".") {
         return false;
     }
-    if request_host.eq_ignore_ascii_case(cd) {
+    if crate::eq_ascii_ci_fast(request_host, cd) {
         return true;
     }
-    if request_host.len() <= cd.len() || is_ip_literal(request_host) {
+    if request_host.len() <= cd.len() {
         return false;
     }
     let split = request_host.len() - cd.len();
-    request_host[split - 1] == b'.' && request_host[split..].eq_ignore_ascii_case(cd)
+    if request_host[split - 1] != b'.' || !crate::eq_ascii_ci_fast(&request_host[split..], cd) {
+        return false;
+    }
+    !is_ip_literal(request_host)
 }
 #[doc = "Returns `true` if `request_path` path-matches `cookie_path` per RFC 6265 §5.1.4."]
 #[inline]
