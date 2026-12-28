@@ -493,7 +493,7 @@ pub mod diagnostic {
     }
     pub(crate) fn scalar_req_line(b: &[u8], multi: bool, utf8: bool) -> Result<(Span, Span, u8, usize), DiagOutcome> {
         let (mut p, mut sp, path_ok): (usize, [Span; 2], fn(u8) -> bool) = (leading_empty(b)?, [Span::default(); 2], if utf8 { |c| c >= 0x21 && c != 0x7f } else { |c| (33..=126).contains(&c) });
-        for (i, (k, ok)) in [(SyntaxErrorKind::Method, (|c| crate::TOKEN_MAP[c as usize]) as fn(u8) -> bool), (SyntaxErrorKind::Path, path_ok)].into_iter().enumerate() {
+        for (i, (k, ok)) in [(SyntaxErrorKind::Method, crate::is_tchar_byte as fn(u8) -> bool), (SyntaxErrorKind::Path, path_ok)].into_iter().enumerate() {
             let st = p;
             loop {
                 let &c = b.get(p).ok_or(DiagOutcome::Incomplete)?;
@@ -599,7 +599,7 @@ pub mod diagnostic {
                 return Err(err(SyntaxErrorKind::TooManyHeaders, pos));
             }
             let (ns, mut p) = (pos, pos);
-            while p < tot && crate::TOKEN_MAP[b[p] as usize] {
+            while p < tot && crate::is_tchar_byte(b[p]) {
                 p += 1;
             }
             let ne = p;
@@ -832,7 +832,7 @@ fn request_line_method_from(b: &[u8], ms: usize, sc: usize, c: &mut ParseCursor)
     }
     let mut e = sc;
     while e < tot && b[e] != b' ' {
-        ensure!(crate::TOKEN_MAP[b[e] as usize], Error::Invalid);
+        ensure!(crate::is_tchar_byte(b[e]), Error::Invalid);
         e += 1;
     }
     if e >= tot {
@@ -852,7 +852,7 @@ fn scalar_parse_request_resume<const FUSED: bool>(b: &[u8], o: &mut RequestHead,
         if c.phase != 3 {
             let (ms, ps, lead_crlf, known) = if c.phase == 6 {
                 let (tot, ms, sc, lc) = (b.len(), c.offset as usize, c.scan as usize, (c.flags & CUR_NON_CRLF) == 0);
-                ensure!(c.count == 0 && c.aux == 0 && ms < tot && sc > ms && sc <= tot && (ms == 0 || b[ms - 1] == b'\n') && crate::TOKEN_MAP[b[ms] as usize] && crate::TOKEN_MAP[b[sc - 1] as usize], Error::Invalid);
+                ensure!(c.count == 0 && c.aux == 0 && ms < tot && sc > ms && sc <= tot && (ms == 0 || b[ms - 1] == b'\n') && crate::is_tchar_byte(b[ms]) && crate::is_tchar_byte(b[sc - 1]), Error::Invalid);
                 let (mspan, ps, km) = request_line_method_from(b, ms, sc, c)?;
                 (mspan, ps, lc, km)
             } else {
@@ -1030,7 +1030,7 @@ fn match_known_method(buf: &[u8], pos: usize) -> Option<(usize, usize, u8)> {
 fn method_token_len_slow(buf: &[u8], pos: usize) -> Result<(usize, usize), Error> {
     let mut e = pos;
     while e < buf.len() && buf[e] != b' ' {
-        ensure!(crate::TOKEN_MAP[buf[e] as usize], Error::Invalid);
+        ensure!(crate::is_tchar_byte(buf[e]), Error::Invalid);
         e += 1;
     }
     if e >= buf.len() {

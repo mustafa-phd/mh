@@ -656,4 +656,99 @@ mod precondition_caching {
         assert!(ae.gzip() && ae.br() && !ae.deflate() && ae.is_rejected(AcceptEncoding::DEFLATE));
         assert_eq!(ae.negotiate(&[ContentCoding::Gzip, ContentCoding::Br, ContentCoding::Deflate]), Some(ContentCoding::Br));
     }
+    #[test]
+    fn encode_helpers_error_variants_and_media_layout_guards() {
+        use marbhttp_header::{
+            cond::{encode_age, CondError},
+            encode_allow,
+            media::{encode_content_encoding, Accept, AcceptLanguage, ContentCoding, MediaError, MediaType, OfferedLanguages, OfferedMedia},
+            range::{parse_content_range, RangeError},
+            uri::PathNormError,
+            Error as CompatError, Method, SinkOverflow, SliceSink,
+        };
+        // encode_content_encoding
+        let mut buf = [0u8; 32];
+        let mut s = SliceSink::new(&mut buf);
+        assert_eq!(encode_content_encoding(&[], &mut s), Ok(0));
+        assert_eq!(encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br, ContentCoding::Zstd], &mut s), Ok(14));
+        assert_eq!(s.as_slice(), b"gzip, br, zstd");
+        let mut tiny = [0u8; 4];
+        assert_eq!(encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br], &mut SliceSink::new(&mut tiny)), Err(SinkOverflow));
+
+        // encode_age
+        let mut abuf = [0u8; 24];
+        let mut asink = SliceSink::new(&mut abuf);
+        assert_eq!(encode_age(0, &mut asink), Ok(1));
+        assert_eq!(asink.as_slice(), b"0");
+        let mut asink2 = SliceSink::new(&mut abuf);
+        assert_eq!(encode_age(u32::MAX, &mut asink2), Ok(10));
+        assert_eq!(asink2.as_slice(), b"4294967295");
+        let mut atiny = [0u8; 3];
+        assert_eq!(encode_age(12345, &mut SliceSink::new(&mut atiny)), Err(SinkOverflow));
+
+        // encode_allow
+        let mut lbuf = [0u8; 32];
+        let mut lsink = SliceSink::new(&mut lbuf);
+        assert_eq!(encode_allow(&[], &mut lsink), Ok(0));
+        assert_eq!(encode_allow(&[Method::Get, Method::Head, Method::Options], &mut lsink), Ok(18));
+        assert_eq!(lsink.as_slice(), b"GET, HEAD, OPTIONS");
+        let mut ltiny = [0u8; 5];
+        assert_eq!(encode_allow(&[Method::Get, Method::Post], &mut SliceSink::new(&mut ltiny)), Err(SinkOverflow));
+
+        // RangeError & Display coverage across error enums
+        assert_eq!(parse_content_range(b"bytes bad"), Err(RangeError::InvalidSyntax));
+        for e in [RangeError::InvalidUnit, RangeError::InvalidSyntax, RangeError::Overflow, RangeError::InvalidBounds, RangeError::Empty, RangeError::TooManyRanges, RangeError::TooManyOverlaps] {
+            assert!(!e.to_string().is_empty());
+        }
+        for e in [
+            MediaError::InvalidAcceptEncoding,
+            MediaError::InvalidWeight,
+            MediaError::InvalidMediaType,
+            MediaError::InvalidParameter,
+            MediaError::InvalidAccept,
+            MediaError::InvalidAcceptLanguage,
+            MediaError::InvalidContentEncoding,
+        ] {
+            assert!(!e.to_string().is_empty());
+        }
+        for e in [CondError::InvalidDate, CondError::InvalidETag, CondError::InvalidCacheControl, CondError::InvalidVary, CondError::InvalidAge, CondError::InvalidRetryAfter] {
+            assert!(!e.to_string().is_empty());
+        }
+        for e in [CompatError::HeaderName, CompatError::HeaderValue, CompatError::NewLine, CompatError::Status, CompatError::Token, CompatError::TooManyHeaders, CompatError::Version] {
+            assert!(!e.to_string().is_empty());
+        }
+        for e in
+            [PathNormError::Empty, PathNormError::InvalidPath, PathNormError::InvalidPercentEncoding, PathNormError::EmbeddedNul, PathNormError::BufferTooSmall, PathNormError::PathTraversal, PathNormError::PathTooDeep]
+        {
+            assert!(!e.to_string().is_empty());
+        }
+
+        // Compact media struct size guards + canonical/non-canonical MediaType::encode parity + OfferedLanguages OWS
+        assert!(core::mem::size_of::<Accept<'_>>() <= 80);
+        assert!(core::mem::size_of::<AcceptLanguage<'_>>() <= 56);
+        assert!(core::mem::size_of::<OfferedMedia<'_>>() <= 1024);
+        assert!(core::mem::size_of::<OfferedLanguages<'_>>() <= 640);
+
+        for &(raw, expected) in &[
+            (b"text/html; charset=utf-8".as_slice(), b"text/html; charset=utf-8".as_slice()),
+            (b"text/html; charset=\"utf-8\"".as_slice(), b"text/html; charset=utf-8".as_slice()),
+            (b"text/html;  a=1;  b=2; ".as_slice(), b"text/html; a=1; b=2".as_slice()),
+            (b"multipart/form-data; boundary=\"--a;b\"; charset=utf-8".as_slice(), b"multipart/form-data; boundary=\"--a;b\"; charset=utf-8".as_slice()),
+        ] {
+            let mt = MediaType::parse(raw).unwrap();
+            let mut out = [0u8; 96];
+            let n = mt.format_into(&mut out).unwrap();
+            assert_eq!(&out[..n], expected);
+            assert_eq!(mt.to_string().as_bytes(), expected);
+        }
+
+        let ows_langs = OfferedLanguages::new(&[b" fr-FR ", b" en-GB ", b" de-DE ", b" ja-JP "]);
+        let al = AcceptLanguage::parse(b"en-gb;q=0.9, fr;q=0.5").unwrap();
+        assert_eq!(al.negotiate_offered(&ows_langs), Some(b" en-GB ".as_slice()));
+
+        // Accept overflow (>4 ranges) with extension params after ;q=
+        let acc = Accept::parse(b"a/1;q=0.1;ext=1, a/2;q=0.2;ext=\"x,y\", a/3;q=0.3, a/4;q=0.4, a/5;q=0.9;ext=z, */*;q=0.05").unwrap();
+        assert_eq!(acc.iter().count(), 6);
+        assert_eq!(acc.negotiate(&[b"a/1", b"a/5"]), Some(b"a/5".as_slice()));
+    }
 }

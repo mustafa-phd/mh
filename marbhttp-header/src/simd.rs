@@ -45,7 +45,7 @@ pub(crate) enum PathScan {
 pub(crate) fn path_scan(buf: &[u8], mut pos: usize) -> PathScan {
     let total = buf.len();
     #[cfg(target_arch = "x86_64")]
-    if total.saturating_sub(pos) >= 16 {
+    if allow_sse2_fast() && total.saturating_sub(pos) >= 16 {
         // SAFETY: SSE2 is baseline on x86_64; each `c` from `first_chunk::<16>()` is 16 bytes.
         unsafe {
             let (v_off, v_lim) = (_mm_set1_epi8(0x5f), _mm_set1_epi8(-35i8));
@@ -177,16 +177,18 @@ pub(crate) fn find_etag_stop(b: &[u8], mut i: usize) -> Option<usize> {
     }
     None
 }
+#[inline(always)]
+const fn swar_bad_token8(w: u64) -> u64 {
+    swar_bad_alnum8(w) & !(word_has_mask(w, b'.') | word_has_mask(w, b'+') | word_has_mask(w, b'_'))
+}
 #[inline]
 pub(crate) fn scan_token_end(input: &[u8], mut i: usize) -> usize {
     while let Some(c) = input.get(i..).and_then(<[u8]>::first_chunk::<8>) {
-        let w = u64::from_le_bytes(*c);
-        let ok = word_has_mask(w, b'-') | word_has_mask(w, b'.') | word_has_mask(w, b'+') | word_has_mask(w, b'_');
-        let bad = swar_bad_alnum8(w) & !ok;
+        let bad = swar_bad_token8(u64::from_le_bytes(*c));
         if bad != 0 {
             let o = (bad.trailing_zeros() as usize) >> 3;
             i += o;
-            if !crate::TOKEN_MAP[c[o] as usize] {
+            if !crate::is_tchar_byte(c[o]) {
                 return i;
             }
             i += 1;
@@ -194,7 +196,33 @@ pub(crate) fn scan_token_end(input: &[u8], mut i: usize) -> usize {
         }
         i += 8;
     }
-    while i < input.len() && crate::TOKEN_MAP[input[i] as usize] {
+    if let Some(c) = input.get(i..).and_then(<[u8]>::first_chunk::<4>) {
+        let bad = swar_bad_token8((u32::from_le_bytes(*c) as u64) | 0x6161_6161_0000_0000);
+        if bad == 0 {
+            i += 4;
+        } else {
+            let o = (bad.trailing_zeros() as usize) >> 3;
+            i += o;
+            if !crate::is_tchar_byte(c[o]) {
+                return i;
+            }
+            i += 1;
+        }
+    }
+    if let Some(c) = input.get(i..).and_then(<[u8]>::first_chunk::<2>) {
+        let bad = swar_bad_token8((u16::from_le_bytes(*c) as u64) | 0x6161_6161_6161_0000);
+        if bad == 0 {
+            i += 2;
+        } else {
+            let o = (bad.trailing_zeros() as usize) >> 3;
+            i += o;
+            if !crate::is_tchar_byte(c[o]) {
+                return i;
+            }
+            i += 1;
+        }
+    }
+    while i < input.len() && crate::is_tchar_byte(input[i]) {
         i += 1;
     }
     i
@@ -781,6 +809,9 @@ fn parse_byte_ranges_sse2(input: &[u8], out: &mut [crate::range::ByteRangeSpec])
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn parse_byte_ranges_fast_x86(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> {
+    if !allow_sse2_fast() {
+        return Err((6, 0));
+    }
     if input.len() >= 32 {
         dispatch_avx2!(return parse_byte_ranges_avx2(input, out));
     }
@@ -803,7 +834,7 @@ pub(crate) fn path_scan_fused(buf: &[u8], mut pos: usize, path_ok: &mut bool) ->
             Err(np) => pos = np,
         });
         #[cfg(any(feature = "simd-tier-override", not(target_feature = "sse4.2")))]
-        if total.saturating_sub(pos) >= 16 {
+        if allow_sse2_fast() && total.saturating_sub(pos) >= 16 {
             // SAFETY: SSE2 is baseline on x86_64; each `c` from `first_chunk::<16>()` is 16 bytes.
             unsafe {
                 let (v_off, v_lim) = (_mm_set1_epi8(0x5f), _mm_set1_epi8(-35i8));
@@ -865,7 +896,7 @@ def_avx2_fn!(x64 fn scan_reason_fast_avx2(buf: &[u8], rs: usize) -> Option<(Span
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn scan_reason_fast_sse2(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
-    if rs + 16 <= buf.len() {
+    if allow_sse2_fast() && rs + 16 <= buf.len() {
         // SAFETY: SSE2 is baseline on x86_64; `rs + 16 <= buf.len()`.
         let m = unsafe { _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_set1_epi8(33), _mm_add_epi8(load16_sse2(buf, rs), _mm_set1_epi8(1)))) as u32 };
         if m != 0 {
@@ -1082,7 +1113,7 @@ fn host_short_check(b: &[u8], off: usize, len: usize, bh: u32, dm: u32) -> bool 
 #[inline]
 pub(crate) fn host_valid_fast(buf: &[u8], hs: Span) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if host_valid_fast_sse2(buf, hs) {
+    if allow_sse2_fast() && host_valid_fast_sse2(buf, hs) {
         return true;
     }
     marbhttp_header_secure::host_valid(hs.as_slice(buf))
@@ -1664,6 +1695,9 @@ def_avx2_fn!(x64 fn parse_headers_short_avx2(buf: &[u8], headers: &mut [MaybeUni
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn parse_headers_short_fast(buf: &[u8], headers: &mut [MaybeUninit<Header>]) -> Option<(usize, usize)> {
+    if !allow_sse2_fast() {
+        return None;
+    }
     let len = buf.len();
     if !(16..=64).contains(&len) {
         return None;
@@ -2329,7 +2363,7 @@ fn blank_search_swar(buf: &[u8], hs: usize) -> Option<usize> {
 pub(crate) fn find_blank_line(head: &[u8], hs: usize) -> Option<usize> {
     let tot = head.len();
     #[cfg(target_arch = "x86_64")]
-    if (16..32).contains(&tot) {
+    if allow_sse2_fast() && (16..32).contains(&tot) {
         // SAFETY: SSE2 is baseline on x86_64 and `tot >= 16`.
         return unsafe { blank_search_sse2(head, hs, tot) };
     }
@@ -2847,7 +2881,7 @@ fn extract_value_span_slow(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
         #[cfg(target_arch = "x86_64")]
         {
             let mut p = vs;
-            if p + 16 <= he {
+            if allow_sse2_fast() && p + 16 <= he {
                 // SAFETY: SSE2 is baseline on x86_64 and `p + 16 <= he <= buf.len()`.
                 unsafe {
                     let (cr, lf) = (_mm_set1_epi8(13), _mm_set1_epi8(10));
@@ -2871,7 +2905,7 @@ fn extract_value_span_slow(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
 #[inline(always)]
 fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
     #[cfg(target_arch = "x86_64")]
-    {
+    if allow_sse2_fast() {
         let (tot, vs) = (buf.len(), v0 + usize::from(v0 < he && buf[v0] == b' '));
         if tot >= 16 && vs < he && buf[vs] > b' ' {
             // SAFETY: SSE2 is baseline on x86_64 and `tot >= 16`.
@@ -3033,12 +3067,14 @@ pub(crate) fn get_header_slow<const CHK: bool>(buf: &[u8], hs: usize, he: usize,
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 static PCHAR_LO_T: [u8; 16] = [46, 63, 62, 62, 63, 62, 63, 63, 63, 63, 63, 23, 21, 23, 53, 31];
 #[cfg(target_arch = "x86_64")]
+static CHAR_FLAGS_LUT: [u16; 256] = marbhttp_header_secure::_swar::CHAR_FLAGS_CONST;
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn step_origin_special(s: &[u8], i: usize, br: bool) -> usize {
-    match marbhttp_header_secure::_swar::CHAR_FLAGS_CONST[s[i] as usize] & 3 {
+    match CHAR_FLAGS_LUT[s[i] as usize] & 3 {
         1 => 1,
         2 if br => 1,
-        3 if s.get(i + 1..i + 3).is_some_and(|x| (crate::HEX_LUT[x[0] as usize] | crate::HEX_LUT[x[1] as usize]) != 0xFF) => 3,
+        3 if s.get(i + 1..i + 3).is_some_and(|x| (crate::hex_nibble(x[0]) | crate::hex_nibble(x[1])) != 0xFF) => 3,
         _ => 0,
     }
 }
@@ -3208,7 +3244,7 @@ pub(crate) fn scan_pq_origin(s: &[u8], br: bool) -> u32 {
     }
     let mut qp = None;
     for (i, &b) in s.iter().enumerate() {
-        if (marbhttp_header_secure::_swar::CHAR_FLAGS_CONST[b as usize] & 3) != 1 {
+        if (CHAR_FLAGS_LUT[b as usize] & 3) != 1 {
             return parse_origin_slow(s, i, qp, br);
         }
         if b == b'?' && qp.is_none() {

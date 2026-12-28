@@ -1,30 +1,50 @@
-#![cfg(feature = "simd-tier-override")]
-
 use marbhttp_header::{
     lazy, range,
     span::{self, KnownHeader, ParseCursor, RequestN, ResponseN, SecureConfig, SecureResponseStatus, SecureStatus},
     uri, Request, Response, Status as CompatStatus, EMPTY_HEADER,
 };
-use std::sync::Mutex;
 
-static TIER_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(feature = "simd-tier-override")]
+mod tier_override {
+    use std::sync::Mutex;
 
-struct TierGuard {
-    prev: u8,
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
+    static TIER_LOCK: Mutex<()> = Mutex::new(());
 
-impl TierGuard {
-    fn set(mask: u8) -> Self {
-        let lock = TIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = marbhttp_header::__set_simd_tier_cap(mask);
-        Self { prev, _lock: lock }
+    pub struct TierGuard {
+        prev: u8,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl TierGuard {
+        pub fn set(mask: u8) -> Self {
+            let lock = TIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = marbhttp_header::__set_simd_tier_cap(mask);
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for TierGuard {
+        fn drop(&mut self) {
+            marbhttp_header::__set_simd_tier_cap(self.prev);
+        }
     }
 }
 
-impl Drop for TierGuard {
-    fn drop(&mut self) {
-        marbhttp_header::__set_simd_tier_cap(self.prev);
+fn eval_base<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "simd-tier-override")]
+    let _g = tier_override::TierGuard::set(0);
+    f()
+}
+
+fn check_all_tiers<T: PartialEq + core::fmt::Debug>(base: &T, label: &str, f: impl Fn() -> T) {
+    #[cfg(feature = "simd-tier-override")]
+    for cap in [1u8, 3u8, 7u8] {
+        let _g = tier_override::TierGuard::set(cap);
+        assert_eq!(&f(), base, "{label} parity mismatch at cap={cap}");
+    }
+    #[cfg(not(feature = "simd-tier-override"))]
+    {
+        assert_eq!(&f(), base, "{label} determinism mismatch");
     }
 }
 
@@ -175,23 +195,16 @@ fn simd_tier_differential_parity_all_apis() {
     let resps = build_response_corpus();
     let cfg = SecureConfig::default().with_max_headers(80);
 
-    let base_reqs: Vec<ReqSnapshot>;
-    let base_resps: Vec<RespSnapshot>;
-    {
-        let _g = TierGuard::set(0); // scalar
-        base_reqs = reqs.iter().map(|r| eval_req(r, &cfg)).collect();
-        base_resps = resps.iter().map(|r| eval_resp(r, &cfg)).collect();
+    let (base_reqs, base_resps): (Vec<ReqSnapshot>, Vec<RespSnapshot>) = eval_base(|| (reqs.iter().map(|r| eval_req(r, &cfg)).collect(), resps.iter().map(|r| eval_resp(r, &cfg)).collect()));
+    for (i, r) in base_reqs.iter().enumerate() {
+        assert_eq!(r.sec, r.sec_resume_full, "req sec vs resume_full mismatch at idx={i}");
+        assert_eq!(r.sec, r.sec_resume_split, "req sec vs resume_split mismatch at idx={i}");
     }
-
-    for cap in [1u8, 3u8, 7u8] {
-        let _g = TierGuard::set(cap);
-        for (i, r) in reqs.iter().enumerate() {
-            assert_eq!(eval_req(r, &cfg), base_reqs[i], "req parity mismatch at tier cap={cap} idx={i} len={}", r.len());
-        }
-        for (i, r) in resps.iter().enumerate() {
-            assert_eq!(eval_resp(r, &cfg), base_resps[i], "resp parity mismatch at tier cap={cap} idx={i} len={}", r.len());
-        }
+    for (i, r) in base_resps.iter().enumerate() {
+        assert_eq!(r.sec, r.sec_resume_full, "resp sec vs resume_full mismatch at idx={i}");
+        assert_eq!(r.sec, r.sec_resume_split, "resp sec vs resume_split mismatch at idx={i}");
     }
+    check_all_tiers(&(base_reqs, base_resps), "req/resp", || (reqs.iter().map(|r| eval_req(r, &cfg)).collect(), resps.iter().map(|r| eval_resp(r, &cfg)).collect()));
 }
 
 #[test]
@@ -225,24 +238,13 @@ fn simd_tier_parity_uri_and_range_boundaries() {
         b"bytes=99999999999999999999-100",
     ];
 
-    let base_targets: Vec<_>;
-    let base_ranges: Vec<_>;
-    {
-        let _g = TierGuard::set(0);
-        base_targets = targets.iter().map(|t| uri::parse_target_bytes(t)).collect();
-        base_ranges = ranges.iter().map(|r| range::parse_range_header(r).and_then(|it| it.collect::<Result<Vec<_>, _>>())).collect();
-    }
-
-    for cap in [1u8, 3u8, 7u8] {
-        let _g = TierGuard::set(cap);
-        for (i, t) in targets.iter().enumerate() {
-            assert_eq!(uri::parse_target_bytes(t), base_targets[i], "uri parity mismatch at cap={cap} idx={i} len={}", t.len());
-        }
-        for (i, r) in ranges.iter().enumerate() {
-            let got = range::parse_range_header(r).and_then(|it| it.collect::<Result<Vec<_>, _>>());
-            assert_eq!(got, base_ranges[i], "range parity mismatch at cap={cap} idx={i}");
-        }
-    }
+    let eval_ur = || {
+        let ts: Vec<_> = targets.iter().map(|t| uri::parse_target_bytes(t)).collect();
+        let rs: Vec<_> = ranges.iter().map(|r| range::parse_range_header(r).and_then(|it| it.collect::<Result<Vec<_>, _>>())).collect();
+        (ts, rs)
+    };
+    let base = eval_base(eval_ur);
+    check_all_tiers(&base, "uri/range", eval_ur);
 }
 
 #[test]
@@ -273,10 +275,7 @@ fn simd_tier_parity_fused_limits_and_lazy_get_all() {
         (ok_res, err_res, dups, checked, folded, cl, res_plain)
     };
 
-    let base = {
-        let _g = TierGuard::set(0);
-        eval_extra()
-    };
+    let base = eval_base(eval_extra);
     assert!(matches!(base.0, Ok(SecureStatus::Complete(_))));
     assert_eq!(base.1, Err(span::SecureError::TooLarge));
     assert_eq!(base.2, vec![b"a".to_vec(), b"b".to_vec()]);
@@ -285,10 +284,7 @@ fn simd_tier_parity_fused_limits_and_lazy_get_all() {
     assert_eq!(base.5, Some(b"42".to_vec()));
     assert_eq!(base.6, Ok(req.len()));
 
-    for cap in [1u8, 3u8, 7u8] {
-        let _g = TierGuard::set(cap);
-        assert_eq!(eval_extra(), base, "extra parity mismatch at cap={cap}");
-    }
+    check_all_tiers(&base, "extra", eval_extra);
 }
 
 #[test]
@@ -318,10 +314,18 @@ Connection: keep-alive\r\n\r\n";
     ];
 
     let eval_suite = || {
-        // 1. Standalone header-block parsing + full request parsing (exercises AVX2/SSE/Scalar header scanners)
+        // 1. Standalone header-block parsing (short 16..=64B fast path + long) + full request parsing
         let hdr_block = &long_req[long_req.iter().position(|&b| b == b'\n').unwrap() + 1..];
         let mut h_spans = [span::Header::default(); 32];
         let parsed_hdrs = span::parse_headers(hdr_block, &mut h_spans).map(|(n, c)| (n, h_spans[..c].to_vec()));
+        let short_hdr_blocks: &[&[u8]] = &[b"Host: ex.com\r\nX-A: 1\r\n\r\n", b"Host: api.example.com\r\nAccept: */*\r\n\r\n", b"Host: ex.com\r\nBad Name: 1\r\n\r\n"];
+        let short_hdrs: Vec<_> = short_hdr_blocks
+            .iter()
+            .map(|hb| {
+                let mut hs = [span::Header::default(); 8];
+                span::parse_headers(hb, &mut hs).map(|(n, c)| (n, hs[..c].to_vec()))
+            })
+            .collect();
         let mut req_n = RequestN::<32>::default();
         let parsed_req = span::parse_request(long_req, &mut req_n).map(|n| (n, req_n.method, req_n.path, req_n.headers[..req_n.count].to_vec()));
 
@@ -365,30 +369,25 @@ Connection: keep-alive\r\n\r\n";
             lazy::has_folded_line(long_req, &head),
         );
 
-        (parsed_hdrs, parsed_req, range_into, pct_results, lazy_vals)
+        (parsed_hdrs, short_hdrs, parsed_req, range_into, pct_results, lazy_vals)
     };
 
-    let base = {
-        let _g = TierGuard::set(0);
-        eval_suite()
-    };
+    let base = eval_base(eval_suite);
     assert!(base.0.is_ok());
-    assert!(base.1.is_ok());
-    assert_eq!(base.2[0], Ok(vec![range::ByteRangeSpec::FromTo(0, 499)]));
-    assert_eq!(base.2[4], Err(range::RangeError::InvalidBounds));
-    assert_eq!(base.2[6], Err(range::RangeError::InvalidUnit));
-    assert!(base.3[0].1.is_ok());
-    assert_eq!(base.3[5].1, Err(span::SecureError::MalformedRequestTarget));
-    assert_eq!(base.4 .1, 9);
-    assert_eq!(base.4 .2, Some(b"api.example.com:8443".to_vec()));
-    assert_eq!(base.4 .5, Some(b"1024".to_vec()));
-    assert_eq!(base.4 .6.len(), 2);
-    assert!(!base.4 .8);
+    assert!(base.1[0].is_ok() && base.1[1].is_ok() && base.1[2] == Err(span::Error::Invalid));
+    assert!(base.2.is_ok());
+    assert_eq!(base.3[0], Ok(vec![range::ByteRangeSpec::FromTo(0, 499)]));
+    assert_eq!(base.3[4], Err(range::RangeError::InvalidBounds));
+    assert_eq!(base.3[6], Err(range::RangeError::InvalidUnit));
+    assert!(base.4[0].1.is_ok());
+    assert_eq!(base.4[5].1, Err(span::SecureError::MalformedRequestTarget));
+    assert_eq!(base.5 .1, 9);
+    assert_eq!(base.5 .2, Some(b"api.example.com:8443".to_vec()));
+    assert_eq!(base.5 .5, Some(b"1024".to_vec()));
+    assert_eq!(base.5 .6.len(), 2);
+    assert!(!base.5 .8);
 
-    for cap in [1u8, 3u8, 7u8] {
-        let _g = TierGuard::set(cap);
-        assert_eq!(eval_suite(), base, "avx2/range/percent/lazy parity mismatch at cap={cap}");
-    }
+    check_all_tiers(&base, "avx2/range/percent/lazy", eval_suite);
 }
 
 #[test]
@@ -432,10 +431,7 @@ fn avx2_fused_secure_request_parity_across_tiers() {
             .collect::<Vec<_>>()
     };
 
-    let base = {
-        let _g = TierGuard::set(0);
-        eval_all()
-    };
+    let base = eval_base(eval_all);
     assert!(base[0].is_ok());
     assert!(base[1].as_ref().unwrap().3 && base[1].as_ref().unwrap().4);
     assert_eq!(base[2], Err(span::SecureError::DuplicateHost));
@@ -446,8 +442,5 @@ fn avx2_fused_secure_request_parity_across_tiers() {
     assert_eq!(base[7], Err(span::SecureError::DuplicateHost));
     assert_eq!(base[8], Err(span::SecureError::UnderscoreInHeaderName));
 
-    for cap in [1u8, 3u8, 7u8] {
-        let _g = TierGuard::set(cap);
-        assert_eq!(eval_all(), base, "fused secure request parity mismatch at cap={cap}");
-    }
+    check_all_tiers(&base, "fused secure request", eval_all);
 }
