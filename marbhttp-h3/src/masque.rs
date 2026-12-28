@@ -386,47 +386,64 @@ fn is_dot_segment(seg: &[u8]) -> bool {
     let Some(n1) = is_dot_token(seg) else { return false };
     n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len())
 }
-#[doc = "Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.\n\nPercent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped before encoding). Rejects empty templates/hosts, port `0`, dot-segment path traversal (`.` / `..` or `%2e` equivalents), unclosed/stray braces, unknown or duplicate variables, or templates missing either required variable."]
-pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, H3Error> {
-    bail_if!(template.is_empty() || target_host.is_empty() || target_port == 0, H3Error::InvalidPseudoHeader);
-    let host = target_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(target_host);
-    bail_if!(host.is_empty() || host.contains('[') || host.contains(']') || is_dot_segment(host.as_bytes()), H3Error::InvalidPseudoHeader);
-    let (bytes, mut out, mut i, mut saw_host, mut saw_port) = (template.as_bytes(), String::with_capacity(template.len() + host.len() + 8), 0usize, false, false);
+fn parse_udp_template_parts(template: &str) -> Result<ParsedConnectUdpTemplate<'_>, H3Error> {
+    bail_if!(template.is_empty(), H3Error::InvalidPseudoHeader);
+    let (bytes, mut i, mut var_count) = (template.as_bytes(), 0usize, 0u8);
+    let (mut lit0_end, mut var1_end, mut lit1_end, mut var2_end) = (0usize, 0usize, 0usize, 0usize);
+    let (mut saw_host, mut saw_port, mut host_first) = (false, false, false);
     while i < bytes.len() {
         match bytes[i] {
             b'{' => {
                 let start = i + 1;
                 let rel_end = bytes[start..].iter().position(|&b| b == b'}').ok_or(H3Error::InvalidPseudoHeader)?;
-                match &template[start..start + rel_end] {
+                let is_host = match &template[start..start + rel_end] {
                     "target_host" => {
                         bail_if!(saw_host, H3Error::InvalidPseudoHeader);
-                        let encoded = percent_encode_cow(host.as_bytes(), EncodeSet::Unreserved);
-                        out.push_str(core::str::from_utf8(&encoded).map_err(|_| H3Error::InvalidPseudoHeader)?);
                         saw_host = true;
+                        true
                     }
                     "target_port" => {
                         bail_if!(saw_port, H3Error::InvalidPseudoHeader);
-                        let mut d = [0u8; 5];
-                        if let Some(n) = write_u64_slice(target_port as u64, &mut d) {
-                            for &c in &d[..n] {
-                                out.push(c as char);
-                            }
-                        }
                         saw_port = true;
+                        false
                     }
                     _ => return Err(H3Error::InvalidPseudoHeader),
+                };
+                let end = start + rel_end + 1;
+                if var_count == 0 {
+                    (lit0_end, var1_end, host_first) = (i, end, is_host);
+                } else {
+                    (lit1_end, var2_end) = (i, end);
                 }
-                i = start + rel_end + 1;
+                var_count += 1;
+                i = end;
             }
             b'}' => return Err(H3Error::InvalidPseudoHeader),
-            _ => {
-                let next = bytes[i..].iter().position(|&b| b == b'{' || b == b'}').map_or(bytes.len(), |p| i + p);
-                out.push_str(&template[i..next]);
-                i = next;
-            }
+            _ => i += 1,
         }
     }
-    bail_if!(!saw_host || !saw_port || out.split(['?', '#']).next().unwrap_or(&out).as_bytes().split(|&b| b == b'/').any(is_dot_segment), H3Error::InvalidPseudoHeader);
+    bail_if!(!saw_host || !saw_port || var_count != 2, H3Error::InvalidPseudoHeader);
+    Ok(ParsedConnectUdpTemplate { lit0: &template[..lit0_end], lit1: &template[var1_end..lit1_end], lit2: &template[var2_end..], host_first })
+}
+#[doc = "Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.\n\nPercent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped before encoding). Rejects empty templates/hosts, port `0`, dot-segment path traversal (`.` / `..` or `%2e` equivalents), unclosed/stray braces, unknown or duplicate variables, or templates missing either required variable."]
+pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, H3Error> {
+    bail_if!(target_host.is_empty() || target_port == 0, H3Error::InvalidPseudoHeader);
+    let host = target_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(target_host);
+    bail_if!(host.is_empty() || host.contains('[') || host.contains(']') || is_dot_segment(host.as_bytes()), H3Error::InvalidPseudoHeader);
+    let parts = parse_udp_template_parts(template)?;
+    let enc_host = percent_encode_cow(host.as_bytes(), EncodeSet::Unreserved);
+    let enc_host = core::str::from_utf8(&enc_host).map_err(|_| H3Error::InvalidPseudoHeader)?;
+    let mut port_buf = [0u8; 5];
+    let port_len = write_u64_slice(target_port as u64, &mut port_buf).unwrap_or(0);
+    let port_str = core::str::from_utf8(&port_buf[..port_len]).map_err(|_| H3Error::InvalidPseudoHeader)?;
+    let (v0, v1) = if parts.host_first { (enc_host, port_str) } else { (port_str, enc_host) };
+    let mut out = String::with_capacity(template.len() + enc_host.len() + port_str.len());
+    out.push_str(parts.lit0);
+    out.push_str(v0);
+    out.push_str(parts.lit1);
+    out.push_str(v1);
+    out.push_str(parts.lit2);
+    bail_if!(out.split(['?', '#']).next().unwrap_or(&out).as_bytes().split(|&b| b == b'/').any(is_dot_segment), H3Error::InvalidPseudoHeader);
     Ok(out)
 }
 
@@ -453,45 +470,10 @@ struct ParsedConnectUdpTemplate<'a> {
     host_first: bool,
 }
 fn parse_udp_template(template: &str) -> Result<ParsedConnectUdpTemplate<'_>, H3Error> {
-    bail_if!(template.is_empty() || template.as_bytes().iter().any(|&b| b <= 0x20 || b == 0x7f || matches!(b, b'#' | b'\\')), H3Error::InvalidPseudoHeader);
-    let (bytes, mut i, mut var_count) = (template.as_bytes(), 0usize, 0u8);
-    let (mut lit0_end, mut var1_end, mut lit1_end, mut var2_end) = (0usize, 0usize, 0usize, 0usize);
-    let (mut saw_host, mut saw_port, mut host_first) = (false, false, false);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => {
-                let start = i + 1;
-                let rel_end = bytes[start..].iter().position(|&b| b == b'}').ok_or(H3Error::InvalidPseudoHeader)?;
-                let is_host = match &template[start..start + rel_end] {
-                    "target_host" => {
-                        bail_if!(saw_host, H3Error::InvalidPseudoHeader);
-                        saw_host = true;
-                        true
-                    }
-                    "target_port" => {
-                        bail_if!(saw_port, H3Error::InvalidPseudoHeader);
-                        saw_port = true;
-                        false
-                    }
-                    _ => return Err(H3Error::InvalidPseudoHeader),
-                };
-                if var_count == 0 {
-                    lit0_end = i;
-                    var1_end = start + rel_end + 1;
-                    host_first = is_host;
-                } else {
-                    lit1_end = i;
-                    var2_end = start + rel_end + 1;
-                }
-                var_count += 1;
-                i = start + rel_end + 1;
-            }
-            b'}' => return Err(H3Error::InvalidPseudoHeader),
-            _ => i += 1,
-        }
-    }
-    bail_if!(!saw_host || !saw_port || var_count != 2 || var1_end == lit1_end, H3Error::InvalidPseudoHeader);
-    Ok(ParsedConnectUdpTemplate { lit0: &template[..lit0_end], lit1: &template[var1_end..lit1_end], lit2: &template[var2_end..], host_first })
+    bail_if!(template.as_bytes().iter().any(|&b| b <= 0x20 || b == 0x7f || matches!(b, b'#' | b'\\')), H3Error::InvalidPseudoHeader);
+    let parts = parse_udp_template_parts(template)?;
+    bail_if!(parts.lit1.is_empty(), H3Error::InvalidPseudoHeader);
+    Ok(parts)
 }
 fn parse_connect_udp_port(raw: &str) -> Result<u16, H3Error> {
     let b = raw.as_bytes();

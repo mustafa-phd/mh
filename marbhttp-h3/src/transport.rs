@@ -1029,17 +1029,10 @@ struct OutPushState {
     push_id: u64,
     out: OutStreamState,
 }
+use crate::conn::id_opt;
 const NO_ID: u64 = u64::MAX;
 const LOCAL_ENC_OPENED: u8 = 1;
 const LOCAL_DEC_OPENED: u8 = 2;
-#[inline(always)]
-const fn id_opt(v: u64) -> Option<u64> {
-    if v == NO_ID {
-        None
-    } else {
-        Some(v)
-    }
-}
 #[derive(Clone, Debug)]
 struct BufferedWtStream {
     session_id: u64,
@@ -3646,12 +3639,90 @@ impl H3TransportDriver {
     }
 }
 
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+struct StoppedStreamQueue {
+    streams: Vec<(u64, u64)>,
+    seen: IntSet,
+}
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+impl StoppedStreamQueue {
+    #[inline]
+    fn with_seed(seed: u64) -> Self {
+        Self { streams: Vec::new(), seen: IntSet::with_seed(seed) }
+    }
+    #[cold]
+    #[inline(never)]
+    fn record(&mut self, sid: u64, code: u64) {
+        if self.streams.len() < 1024 && !self.seen.contains(sid) {
+            self.seen.insert(sid);
+            self.streams.push((sid, code));
+        }
+    }
+    #[inline]
+    fn take(&mut self) -> Vec<(u64, u64)> {
+        self.seen.clear();
+        core::mem::take(&mut self.streams)
+    }
+}
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+#[inline]
+fn stream_data_event(stream_id: u64, data: &[u8], fin: bool) -> TransportEvent<'_> {
+    if (stream_id & 0x02) != 0 {
+        TransportEvent::UniStreamData { stream_id, data, fin }
+    } else {
+        TransportEvent::BidiStreamData { stream_id, data, fin }
+    }
+}
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+#[inline]
+fn stream_reset_event(stream_id: u64, code: u64) -> TransportEvent<'static> {
+    let error_code = H3ErrorCode::from_u64(code);
+    if (stream_id & 0x02) != 0 {
+        TransportEvent::UniStreamReset { stream_id, error_code }
+    } else {
+        TransportEvent::BidiStreamReset { stream_id, error_code }
+    }
+}
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+#[inline]
+fn stream_stopped_event(stream_id: u64, code: u64) -> TransportEvent<'static> {
+    let error_code = H3ErrorCode::from_u64(code);
+    if (stream_id & 0x02) != 0 {
+        TransportEvent::UniStreamStopped { stream_id, error_code }
+    } else {
+        TransportEvent::BidiStreamStopSending { stream_id, error_code }
+    }
+}
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+#[inline]
+fn dispatch_adapter_event<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(transport: &mut T, driver: &mut H3TransportDriver, ev: TransportEvent<'_>, on_event: &mut F) -> Result<(), H3Error> {
+    match driver.process_event(transport, ev, on_event) {
+        Err(e) if e.is_connection_error() => Err(e),
+        _ => Ok(()),
+    }
+}
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+#[inline]
+fn poll_adapter_stopped<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(transport: &mut T, stopped: Vec<(u64, u64)>, driver: &mut H3TransportDriver, on_event: &mut F) -> Result<(), H3Error> {
+    for (stream_id, code) in stopped {
+        dispatch_adapter_event(transport, driver, stream_stopped_event(stream_id, code), on_event)?;
+    }
+    Ok(())
+}
+#[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+#[inline]
+fn sync_adapter_zero_rtt(driver: &mut H3TransportDriver) -> Result<(), H3Error> {
+    if !driver.connection().lifecycle().zero_rtt_accepted() && driver.connection().lifecycle().zero_rtt_policy() != crate::quic::ZeroRttPolicy::Disabled {
+        driver.connection_mut().lifecycle_mut().on_zero_rtt_packet(&QuicPacketHeader::ZeroRtt { version: crate::quic::QUIC_VERSION_1, dcid: &[], scid: &[], payload_len: 0, pn_len: 1 })?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "tokio-quiche")]
 #[doc = "Minimal [`QuicTransport`] adapter wrapping a mutable [`tokio_quiche::quic::QuicheConnection`] with O(1) stream dispatch."]
 pub struct TokioQuicheTransport<'a> {
     conn: &'a mut tokio_quiche::quic::QuicheConnection,
-    stopped_streams: Vec<(u64, u64)>,
-    stopped_seen: IntSet,
+    stopped: StoppedStreamQueue,
 }
 #[cfg(feature = "tokio-quiche")]
 impl core::fmt::Debug for TokioQuicheTransport<'_> {
@@ -3669,7 +3740,7 @@ impl<'a> TokioQuicheTransport<'a> {
     #[doc = "Wraps a mutable `tokio-quiche` connection handle with an explicit HashDoS `seed`."]
     #[inline]
     pub fn with_seed(conn: &'a mut tokio_quiche::quic::QuicheConnection, seed: u64) -> Self {
-        Self { conn, stopped_streams: Vec::new(), stopped_seen: IntSet::with_seed(seed) }
+        Self { conn, stopped: StoppedStreamQueue::with_seed(seed) }
     }
     #[doc = "Returns a shared reference to the underlying `tokio-quiche` connection."]
     #[inline]
@@ -3681,38 +3752,18 @@ impl<'a> TokioQuicheTransport<'a> {
     pub fn connection_mut(&mut self) -> &mut tokio_quiche::quic::QuicheConnection {
         self.conn
     }
-    #[cold]
-    #[inline(never)]
-    fn record_stopped(&mut self, sid: u64, code: u64) {
-        if self.stopped_streams.len() < 1024 && !self.stopped_seen.contains(sid) {
-            self.stopped_seen.insert(sid);
-            self.stopped_streams.push((sid, code));
-        }
-    }
     #[inline]
     fn is_disabled_zero_rtt(&self, driver: &H3TransportDriver) -> bool {
         !self.conn.is_established() && self.conn.is_in_early_data() && driver.connection().lifecycle().zero_rtt_policy() == crate::quic::ZeroRttPolicy::Disabled
     }
-    #[inline]
-    fn dispatch_event<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, driver: &mut H3TransportDriver, ev: TransportEvent<'_>, on_event: &mut F) -> Result<(), H3Error> {
-        match driver.process_event(self, ev, on_event) {
-            Err(e) if e.is_connection_error() => Err(e),
-            _ => Ok(()),
-        }
-    }
     #[doc = "Delivers any peer `STOP_SENDING` signals captured from `stream_send` into `driver` as `BidiStreamStopSending` or `UniStreamStopped` events."]
     #[inline]
     pub fn poll_stopped<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, driver: &mut H3TransportDriver, mut on_event: F) -> Result<(), H3Error> {
-        if self.stopped_streams.is_empty() {
+        if self.stopped.streams.is_empty() {
             return Ok(());
         }
-        self.stopped_seen.clear();
-        for (stream_id, code) in core::mem::take(&mut self.stopped_streams) {
-            let error_code = H3ErrorCode::from_u64(code);
-            let ev = if (stream_id & 0x02) != 0 { TransportEvent::UniStreamStopped { stream_id, error_code } } else { TransportEvent::BidiStreamStopSending { stream_id, error_code } };
-            self.dispatch_event(driver, ev, &mut on_event)?;
-        }
-        Ok(())
+        let stopped = self.stopped.take();
+        poll_adapter_stopped(self, stopped, driver, &mut on_event)
     }
     #[doc = "Synchronizes QUIC handshake/ALPN/0-RTT/close lifecycle state from `tokio-quiche` into `driver`."]
     pub fn sync_lifecycle(&mut self, driver: &mut H3TransportDriver) -> Result<(), H3Error> {
@@ -3732,9 +3783,8 @@ impl<'a> TokioQuicheTransport<'a> {
         if !alpn.is_empty() && !driver.connection().lifecycle().alpn_h3_negotiated() {
             driver.connection_mut().lifecycle_mut().on_handshake_alpn(alpn)?;
         }
-        if !self.conn.is_established() && self.conn.is_in_early_data() && !driver.connection().lifecycle().zero_rtt_accepted() && driver.connection().lifecycle().zero_rtt_policy() != crate::quic::ZeroRttPolicy::Disabled
-        {
-            driver.connection_mut().lifecycle_mut().on_zero_rtt_packet(&QuicPacketHeader::ZeroRtt { version: crate::quic::QUIC_VERSION_1, dcid: &[], scid: &[], payload_len: 0, pn_len: 1 })?;
+        if !self.conn.is_established() && self.conn.is_in_early_data() {
+            sync_adapter_zero_rtt(driver)?;
         }
         if self.conn.is_established() && !driver.connection().lifecycle().handshake_confirmed() {
             driver.connection_mut().lifecycle_mut().confirm_handshake()?;
@@ -3749,7 +3799,7 @@ impl<'a> TokioQuicheTransport<'a> {
             match self.conn.dgram_recv(scratch) {
                 Ok(len) => {
                     if !disabled_zero_rtt {
-                        self.dispatch_event(driver, TransportEvent::Datagram { data: &scratch[..len] }, &mut on_event)?;
+                        dispatch_adapter_event(self, driver, TransportEvent::Datagram { data: &scratch[..len] }, &mut on_event)?;
                     }
                 }
                 Err(Qe::Done) => break,
@@ -3778,8 +3828,7 @@ impl<'a> TokioQuicheTransport<'a> {
                             driver.isolate_bidi_stream_error(self, stream_id, H3Error::ZeroRttReplayRejected);
                             break;
                         }
-                        let ev = if is_uni { TransportEvent::UniStreamData { stream_id, data: &scratch[..len], fin } } else { TransportEvent::BidiStreamData { stream_id, data: &scratch[..len], fin } };
-                        match driver.process_event(self, ev, &mut on_event) {
+                        match driver.process_event(self, stream_data_event(stream_id, &scratch[..len], fin), &mut on_event) {
                             Ok(()) if fin => break,
                             Ok(()) => {}
                             Err(e) if e.is_stream_error() => break,
@@ -3789,20 +3838,16 @@ impl<'a> TokioQuicheTransport<'a> {
                     Err(Qe::Done) => break,
                     Err(Qe::BufferTooShort) => return Err(H3Error::BufferTooSmall),
                     Err(Qe::StreamReset(code)) => {
-                        let error_code = H3ErrorCode::from_u64(code);
-                        let ev = if is_uni { TransportEvent::UniStreamReset { stream_id, error_code } } else { TransportEvent::BidiStreamReset { stream_id, error_code } };
-                        self.dispatch_event(driver, ev, &mut on_event)?;
+                        dispatch_adapter_event(self, driver, stream_reset_event(stream_id, code), &mut on_event)?;
                         break;
                     }
                     Err(Qe::StreamStopped(code)) => {
-                        let error_code = H3ErrorCode::from_u64(code);
-                        let ev = if is_uni { TransportEvent::UniStreamStopped { stream_id, error_code } } else { TransportEvent::BidiStreamStopSending { stream_id, error_code } };
-                        self.dispatch_event(driver, ev, &mut on_event)?;
+                        dispatch_adapter_event(self, driver, stream_stopped_event(stream_id, code), &mut on_event)?;
                         break;
                     }
                     Err(Qe::InvalidStreamState(_)) => {
                         if is_uni {
-                            self.dispatch_event(driver, TransportEvent::UniStreamClosed { stream_id }, &mut on_event)?;
+                            dispatch_adapter_event(self, driver, TransportEvent::UniStreamClosed { stream_id }, &mut on_event)?;
                         } else {
                             driver.isolate_bidi_stream_error(self, stream_id, H3Error::StreamStopped);
                             driver.maybe_flush_aborted_wt_children(self);
@@ -3821,7 +3866,7 @@ impl<'a> TokioQuicheTransport<'a> {
             Ok(n) => Ok(Some(n)),
             Err(Qe::Done | Qe::StreamLimit) => Ok(None),
             Err(Qe::StreamStopped(code)) => {
-                self.record_stopped(sid, code);
+                self.stopped.record(sid, code);
                 Err(Qe::StreamStopped(code))
             }
             Err(e) => Err(e),
@@ -3936,8 +3981,7 @@ pub struct QuinnProtoTransport<'a> {
     conn: &'a mut quinn_proto::Connection,
     now: std::time::Instant,
     max_dgram_size: Option<usize>,
-    stopped_streams: Vec<(u64, u64)>,
-    stopped_seen: IntSet,
+    stopped: StoppedStreamQueue,
 }
 #[cfg(feature = "quinn-proto")]
 impl<'a> QuinnProtoTransport<'a> {
@@ -3945,7 +3989,7 @@ impl<'a> QuinnProtoTransport<'a> {
     #[inline]
     pub fn new(conn: &'a mut quinn_proto::Connection, now: std::time::Instant) -> Self {
         let max_dgram_size = conn.datagrams().max_size();
-        Self { conn, now, max_dgram_size, stopped_streams: Vec::new(), stopped_seen: IntSet::with_seed(crate::default_hash_seed()) }
+        Self { conn, now, max_dgram_size, stopped: StoppedStreamQueue::with_seed(crate::default_hash_seed()) }
     }
     #[doc = "Updates the current timestamp used when closing the underlying `quinn-proto` connection."]
     #[inline]
@@ -3975,34 +4019,14 @@ impl<'a> QuinnProtoTransport<'a> {
     fn varint(v: u64) -> quinn_proto::VarInt {
         quinn_proto::VarInt::try_from(v).unwrap_or(quinn_proto::VarInt::MAX)
     }
-    #[cold]
-    #[inline(never)]
-    fn record_stopped(&mut self, sid: u64, code: u64) {
-        if self.stopped_streams.len() < 1024 && !self.stopped_seen.contains(sid) {
-            self.stopped_seen.insert(sid);
-            self.stopped_streams.push((sid, code));
-        }
-    }
-    #[inline]
-    fn dispatch_event<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, driver: &mut H3TransportDriver, ev: TransportEvent<'_>, on_event: &mut F) -> Result<(), H3Error> {
-        match driver.process_event(self, ev, on_event) {
-            Err(e) if e.is_connection_error() => Err(e),
-            _ => Ok(()),
-        }
-    }
     #[doc = "Delivers any peer `STOP_SENDING` signals captured during stream writes into `driver`."]
     #[inline]
     pub fn poll_stopped<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, driver: &mut H3TransportDriver, mut on_event: F) -> Result<(), H3Error> {
-        if self.stopped_streams.is_empty() {
+        if self.stopped.streams.is_empty() {
             return Ok(());
         }
-        self.stopped_seen.clear();
-        for (stream_id, code) in core::mem::take(&mut self.stopped_streams) {
-            let error_code = H3ErrorCode::from_u64(code);
-            let ev = if (stream_id & 0x02) != 0 { TransportEvent::UniStreamStopped { stream_id, error_code } } else { TransportEvent::BidiStreamStopSending { stream_id, error_code } };
-            self.dispatch_event(driver, ev, &mut on_event)?;
-        }
-        Ok(())
+        let stopped = self.stopped.take();
+        poll_adapter_stopped(self, stopped, driver, &mut on_event)
     }
     #[doc = "Synchronizes QUIC handshake/0-RTT/close lifecycle state from `quinn-proto` into `driver`."]
     pub fn sync_lifecycle(&mut self, driver: &mut H3TransportDriver) -> Result<(), H3Error> {
@@ -4015,8 +4039,8 @@ impl<'a> QuinnProtoTransport<'a> {
             driver.clear_on_close();
             return Ok(());
         }
-        if self.conn.is_handshaking() && self.conn.has_0rtt() && !driver.connection().lifecycle().zero_rtt_accepted() && driver.connection().lifecycle().zero_rtt_policy() != crate::quic::ZeroRttPolicy::Disabled {
-            driver.connection_mut().lifecycle_mut().on_zero_rtt_packet(&QuicPacketHeader::ZeroRtt { version: crate::quic::QUIC_VERSION_1, dcid: &[], scid: &[], payload_len: 0, pn_len: 1 })?;
+        if self.conn.is_handshaking() && self.conn.has_0rtt() {
+            sync_adapter_zero_rtt(driver)?;
         }
         if !self.conn.is_handshaking() && !driver.connection().lifecycle().handshake_confirmed() {
             if !driver.connection().lifecycle().alpn_h3_negotiated() {
@@ -4029,7 +4053,6 @@ impl<'a> QuinnProtoTransport<'a> {
     #[doc = "Drains all currently available ordered bytes (and FIN or RESET) from `stream_id` into `driver`."]
     pub fn drain_stream_readable<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, driver: &mut H3TransportDriver, stream_id: u64, on_event: &mut F) -> Result<(), H3Error> {
         let id = Self::stream_id(stream_id).map_err(|_| H3Error::IdError)?;
-        let is_uni = (stream_id & 0x02) != 0;
         loop {
             let next_item = {
                 let mut recv = self.conn.recv_stream(id);
@@ -4043,24 +4066,18 @@ impl<'a> QuinnProtoTransport<'a> {
                 res
             };
             match next_item {
-                Ok(Some(chunk)) => {
-                    let ev = if is_uni { TransportEvent::UniStreamData { stream_id, data: &chunk.bytes, fin: false } } else { TransportEvent::BidiStreamData { stream_id, data: &chunk.bytes, fin: false } };
-                    match driver.process_event(self, ev, &mut *on_event) {
-                        Ok(()) => {}
-                        Err(e) if e.is_stream_error() => break,
-                        Err(e) => return Err(e),
-                    }
-                }
+                Ok(Some(chunk)) => match driver.process_event(self, stream_data_event(stream_id, &chunk.bytes, false), &mut *on_event) {
+                    Ok(()) => {}
+                    Err(e) if e.is_stream_error() => break,
+                    Err(e) => return Err(e),
+                },
                 Ok(None) => {
-                    let ev = if is_uni { TransportEvent::UniStreamData { stream_id, data: &[], fin: true } } else { TransportEvent::BidiStreamData { stream_id, data: &[], fin: true } };
-                    self.dispatch_event(driver, ev, on_event)?;
+                    dispatch_adapter_event(self, driver, stream_data_event(stream_id, &[], true), on_event)?;
                     break;
                 }
                 Err(quinn_proto::ReadError::Blocked) => break,
                 Err(quinn_proto::ReadError::Reset(code)) => {
-                    let error_code = H3ErrorCode::from_u64(code.into_inner());
-                    let ev = if is_uni { TransportEvent::UniStreamReset { stream_id, error_code } } else { TransportEvent::BidiStreamReset { stream_id, error_code } };
-                    self.dispatch_event(driver, ev, on_event)?;
+                    dispatch_adapter_event(self, driver, stream_reset_event(stream_id, code.into_inner()), on_event)?;
                     break;
                 }
             }
@@ -4073,13 +4090,10 @@ impl<'a> QuinnProtoTransport<'a> {
         self.poll_stopped(driver, &mut on_event)?;
         while let Some(ev) = self.conn.poll() {
             match ev {
-                quinn_proto::Event::Connected => self.sync_lifecycle(driver)?,
-                quinn_proto::Event::ConnectionLost { .. } => {
-                    self.sync_lifecycle(driver)?;
-                }
+                quinn_proto::Event::Connected | quinn_proto::Event::ConnectionLost { .. } => self.sync_lifecycle(driver)?,
                 quinn_proto::Event::DatagramReceived => {
                     while let Some(dg) = self.conn.datagrams().recv() {
-                        self.dispatch_event(driver, TransportEvent::Datagram { data: &dg }, &mut on_event)?;
+                        dispatch_adapter_event(self, driver, TransportEvent::Datagram { data: &dg }, &mut on_event)?;
                     }
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Opened { dir }) => {
@@ -4094,10 +4108,7 @@ impl<'a> QuinnProtoTransport<'a> {
                     let _ = driver.flush_pending(self)?;
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Stopped { id, error_code }) => {
-                    let stream_id = u64::from(id);
-                    let code = H3ErrorCode::from_u64(error_code.into_inner());
-                    let te = if (stream_id & 0x02) != 0 { TransportEvent::UniStreamStopped { stream_id, error_code: code } } else { TransportEvent::BidiStreamStopSending { stream_id, error_code: code } };
-                    self.dispatch_event(driver, te, &mut on_event)?;
+                    dispatch_adapter_event(self, driver, stream_stopped_event(u64::from(id), error_code.into_inner()), &mut on_event)?;
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Finished { .. } | quinn_proto::StreamEvent::Available { .. }) | quinn_proto::Event::HandshakeDataReady | quinn_proto::Event::DatagramsUnblocked => {}
             }
@@ -4110,7 +4121,7 @@ impl<'a> QuinnProtoTransport<'a> {
             Ok(()) => Ok(true),
             Err(quinn_proto::FinishError::Stopped(code)) => {
                 let c = code.into_inner();
-                self.record_stopped(sid, c);
+                self.stopped.record(sid, c);
                 Err(QuinnProtoError::Stopped(c))
             }
             Err(quinn_proto::FinishError::ClosedStream) => Err(QuinnProtoError::ClosedStream),
@@ -4135,7 +4146,7 @@ impl<'a> QuinnProtoTransport<'a> {
             Err(quinn_proto::WriteError::Blocked) => Ok(0),
             Err(quinn_proto::WriteError::Stopped(code)) => {
                 let c = code.into_inner();
-                self.record_stopped(sid, c);
+                self.stopped.record(sid, c);
                 Err(QuinnProtoError::Stopped(c))
             }
             Err(quinn_proto::WriteError::ClosedStream) => Err(QuinnProtoError::ClosedStream),

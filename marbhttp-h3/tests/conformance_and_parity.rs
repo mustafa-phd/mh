@@ -144,57 +144,41 @@ fn generic_rfc9297_capsule_vs_webtransport_capsule_separation() {
 
 #[test]
 fn wt_independent_flow_control_and_stream_scoped_overrun_and_closed_session_preservation() {
-    // Configure ONLY wt_initial_max_data = 10 (uni/bidi stream limits = 0 => unenforced, no deadlock).
     let cfg = H3Config::new().with_enable_connect_protocol(true).with_wt_enabled(true).with_wt_initial_max_data(10);
     let mut server = srv_cfg(cfg);
-    let mut tr = common::MockTransport::default();
-    let mut drv = marbhttp_h3::H3TransportDriver::new(server.clone());
-
-    // Open WebTransport session on stream 0 via Extended CONNECT + 200 OK.
+    let (mut drv, mut tr) = drv_tr(server.clone());
     let wt_req = mk_hdrs(&wt_req_hdrs(b"wt.example", b"/s"));
     feed_bidi_ok(&mut drv, &mut tr, 0, &wt_req, false).unwrap();
     drv.send_response(&mut tr, 0, &[(b":status", b"200")], None, false).unwrap();
 
     let fc = drv.connection().webtransport_flow_control(0).unwrap();
-    assert!(fc.is_local_data_enforced());
-    assert!(!fc.is_local_streams_bidi_enforced());
-    assert!(!fc.is_local_streams_uni_enforced());
+    assert!(fc.is_local_data_enforced() && !fc.is_local_streams_bidi_enforced() && !fc.is_local_streams_uni_enforced());
 
-    // Non-minimal 4-byte varint encoding of 0x41 WT bidi signal: [0x80, 0x00, 0x00, 0x41] + session 0 + 5 bytes payload.
     let mut bidi_open = vec![0x80, 0x00, 0x00, 0x41, 0x00];
     bidi_open.extend_from_slice(b"hello");
     feed_bidi_ok(&mut drv, &mut tr, 4, &bidi_open, false).unwrap();
-
-    // Exceeding wt_initial_max_data (5 + 6 > 10) must return stream-scoped BodyTooLarge, NOT close the connection.
     let err = feed_bidi_ok(&mut drv, &mut tr, 4, b"123456", false).unwrap_err();
-    assert_eq!(err, H3Error::BodyTooLarge);
-    assert!(err.is_stream_error());
-    assert!(tr.closed.is_empty());
+    assert!(err == H3Error::BodyTooLarge && err.is_stream_error() && tr.closed.is_empty());
 
-    // Closed WT session must record ST_WT_CLOSED even when trailing data after CLOSE_WEBTRANSPORT_SESSION causes CapsuleError.
     let mut close_and_trailing = Vec::new();
     encode_capsule(&Capsule::CloseWebTransportSession { error_code: 0, message: b"bye" }, &mut close_and_trailing).unwrap();
-    close_and_trailing.extend_from_slice(&[0x00, 0x01, 0xaa]); // trailing capsule after close
+    close_and_trailing.extend_from_slice(&[0x00, 0x01, 0xaa]);
     server.feed_request_frame(0, &wt_req, false).unwrap();
-    let mut resp = Vec::new();
-    server.encode_headers(0, &[(b":status", b"200")], &mut resp, None).unwrap();
+    server.encode_headers(0, &[(b":status", b"200")], &mut Vec::new(), None).unwrap();
     let mut got_close = false;
-    let err = server.feed_capsule_data(0, &close_and_trailing, false, |ev, _| {
-        if matches!(ev, H3Event::WebTransportSessionClose { .. }) {
-            got_close = true;
-        }
-    });
-    assert!(got_close);
-    assert_eq!(err, Err(H3Error::CapsuleError));
-    // Subsequent capsule data on the closed session must STILL fail with CapsuleError!
+    let err = server.feed_capsule_data(0, &close_and_trailing, false, |ev, _| got_close |= matches!(ev, H3Event::WebTransportSessionClose { .. }));
+    assert!(got_close && err == Err(H3Error::CapsuleError));
     assert_eq!(server.feed_capsule_data(0, &[0x00, 0x00], false, |_, _| {}), Err(H3Error::CapsuleError));
 
-    // Stream IDs > MAX_VARINT must be rejected in feed_capsule_data and driver WT/capsule/datagram APIs.
     let too_big = 1u64 << 62;
     assert_eq!(server.feed_capsule_data(too_big, &[], false, |_, _| {}), Err(H3Error::FrameUnexpected));
-    assert_eq!(drv.open_webtransport_uni_stream(&mut tr, too_big | 3, 0), Err(H3Error::IdError));
-    assert_eq!(drv.open_webtransport_bidi_stream(&mut tr, too_big | 1, 0), Err(H3Error::IdError));
-    assert_eq!(drv.send_capsule(&mut tr, too_big, &Capsule::Datagram { payload: b"x" }, false), Err(H3Error::IdError));
+    for r in [
+        drv.open_webtransport_uni_stream(&mut tr, too_big | 3, 0).map(|_| ()),
+        drv.open_webtransport_bidi_stream(&mut tr, too_big | 1, 0).map(|_| ()),
+        drv.send_capsule(&mut tr, too_big, &Capsule::Datagram { payload: b"x" }, false).map(|_| ()),
+    ] {
+        assert_eq!(r, Err(H3Error::IdError));
+    }
     assert_eq!(drv.send_datagram(&mut tr, too_big, b"x"), Err(H3Error::SettingsError));
 }
 
@@ -299,47 +283,44 @@ fn stream_registry_o1_scaling_past_32_concurrent_streams() {
 
 #[test]
 fn max_varint_stream_id_guards_all_driver_and_conn_entry_points() {
-    let (mut drv, mut tr) = drv_tr(srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_wt_enabled(true)));
-    let mut cli_conn = cli();
-
-    let bad_bidi_ids = [MAX_VARINT + 1, u64::MAX - 3];
-    let bad_uni_ids = [MAX_VARINT + 2, MAX_VARINT + 3, u64::MAX - 1, u64::MAX];
-
-    for bad in bad_bidi_ids {
-        // Incomplete/empty bidi frames must be rejected before touching BidiInTable / StreamRegistry.
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: bad, data: &[0x01], fin: false }, |_, _| {}), Err(H3Error::IdError));
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: bad, data: &[], fin: false }, |_, _| {}), Err(H3Error::IdError));
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::BidiStreamReset { stream_id: bad, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}), Err(H3Error::IdError));
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::BidiStreamStopSending { stream_id: bad, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}), Err(H3Error::IdError));
-        assert_eq!(drv.send_data_partial(&mut tr, bad, b"abc", true), Err(H3Error::IdError));
-        assert_eq!(drv.reset_stream(&mut tr, bad, H3ErrorCode::RequestCancelled), Err(H3Error::IdError));
-        assert_eq!(drv.stop_sending_bidi_stream(&mut tr, bad, H3ErrorCode::RequestCancelled), Err(H3Error::IdError));
-        assert_eq!(drv.send_webtransport_bidi_data(&mut tr, bad, b"x", true), Err(H3Error::IdError));
+    let ((mut drv, mut tr), mut cli_conn) = (drv_tr(srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_wt_enabled(true))), cli());
+    for bad in [MAX_VARINT + 1, u64::MAX - 3] {
+        for r in [
+            drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: bad, data: &[0x01], fin: false }, |_, _| {}),
+            drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: bad, data: &[], fin: false }, |_, _| {}),
+            drv.process_event(&mut tr, TransportEvent::BidiStreamReset { stream_id: bad, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}),
+            drv.process_event(&mut tr, TransportEvent::BidiStreamStopSending { stream_id: bad, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}),
+            drv.send_data_partial(&mut tr, bad, b"abc", true).map(|_| ()),
+            drv.reset_stream(&mut tr, bad, H3ErrorCode::RequestCancelled),
+            drv.stop_sending_bidi_stream(&mut tr, bad, H3ErrorCode::RequestCancelled),
+            drv.send_webtransport_bidi_data(&mut tr, bad, b"x", true).map(|_| ()),
+        ] {
+            assert_eq!(r, Err(H3Error::IdError));
+        }
         drv.set_stream_priority(bad, H3Priority::new(1, true));
         assert_eq!(drv.connection().stream_priority(bad), H3Priority::DEFAULT);
         drv.connection_mut().register_request_method(bad, RequestMethod::Head);
     }
-
-    for bad in bad_uni_ids {
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: bad, data: &[], fin: false }, |_, _| {}), Err(H3Error::IdError));
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: bad, data: &[0x00], fin: false }, |_, _| {}), Err(H3Error::IdError));
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::UniStreamClosed { stream_id: bad }, |_, _| {}), Err(H3Error::IdError));
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::UniStreamReset { stream_id: bad, error_code: H3ErrorCode::NoError }, |_, _| {}), Err(H3Error::IdError));
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::UniStreamStopped { stream_id: bad, error_code: H3ErrorCode::NoError }, |_, _| {}), Err(H3Error::IdError));
-        assert_eq!(drv.stop_sending_uni_stream(&mut tr, bad, H3ErrorCode::NoError), Err(H3Error::IdError));
-        assert_eq!(drv.open_local_control_stream(&mut tr, bad), Err(H3Error::IdError));
-        assert_eq!(drv.reset_stream(&mut tr, bad, H3ErrorCode::NoError), Err(H3Error::IdError));
-        assert_eq!(drv.send_webtransport_uni_data(&mut tr, bad, b"x", true), Err(H3Error::IdError));
-        assert_eq!(cli_conn.close_uni_stream(bad), Err(H3Error::IdError));
-        assert_eq!(cli_conn.finish_push_stream(bad), Err(H3Error::IdError));
+    for bad in [MAX_VARINT + 2, MAX_VARINT + 3, u64::MAX - 1, u64::MAX] {
+        for r in [
+            drv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: bad, data: &[], fin: false }, |_, _| {}),
+            drv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: bad, data: &[0x00], fin: false }, |_, _| {}),
+            drv.process_event(&mut tr, TransportEvent::UniStreamClosed { stream_id: bad }, |_, _| {}),
+            drv.process_event(&mut tr, TransportEvent::UniStreamReset { stream_id: bad, error_code: H3ErrorCode::NoError }, |_, _| {}),
+            drv.process_event(&mut tr, TransportEvent::UniStreamStopped { stream_id: bad, error_code: H3ErrorCode::NoError }, |_, _| {}),
+            drv.stop_sending_uni_stream(&mut tr, bad, H3ErrorCode::NoError),
+            drv.open_local_control_stream(&mut tr, bad).map(|_| ()),
+            drv.reset_stream(&mut tr, bad, H3ErrorCode::NoError),
+            drv.send_webtransport_uni_data(&mut tr, bad, b"x", true).map(|_| ()),
+            cli_conn.close_uni_stream(bad),
+            cli_conn.finish_push_stream(bad),
+        ] {
+            assert_eq!(r, Err(H3Error::IdError));
+        }
         cli_conn.set_push_priority(bad, H3Priority::new(2, true));
         assert_eq!(cli_conn.push_priority(bad), H3Priority::DEFAULT);
     }
-
-    assert_eq!(drv.buffered_stream_bytes(), 0);
-    assert_eq!(drv.tracked_uni_stream_count(), 0);
-    assert_eq!(drv.connection().active_stream_count(), 0);
-    assert_eq!(drv.local_control_stream_id(), None);
+    assert_eq!((drv.buffered_stream_bytes(), drv.tracked_uni_stream_count(), drv.connection().active_stream_count(), drv.local_control_stream_id()), (0, 0, 0, None));
 }
 
 #[test]
@@ -541,31 +522,20 @@ fn error_code_variants_and_webtransport_error_mapping() {
 
 #[test]
 fn h3_with_seed_propagation_aliases_reexports_and_trailers_allowlist() {
-    use marbhttp_h3::{is_forbidden_trailer_name, qpack::QpackDecodeStatus, validate_h3_trailers_allowlist, H3Capsule, H3CapsuleReader, H3TransportDriver, HeaderMap, RequestHead, ResponseHead, SecureConfig};
+    use marbhttp_h3::{is_forbidden_trailer_name, qpack::QpackDecodeStatus, validate_h3_trailers_allowlist, H3Capsule, H3CapsuleReader, H3TransportDriver, SecureConfig};
 
-    // 1. Root re-exports & dual-stack H3Capsule / H3CapsuleReader aliases
-    assert!(is_forbidden_trailer_name(b"content-length"));
-    assert!(!is_forbidden_trailer_name(b"x-checksum"));
-    let mut hm = HeaderMap::with_seed(0x4242);
+    assert!(is_forbidden_trailer_name(b"content-length") && !is_forbidden_trailer_name(b"x-checksum"));
+    let (mut hm, mut req, mut resp) = (HeaderMap::with_seed(0x4242), RequestHead::new(b"GET", b"/").unwrap(), ResponseHead::new(200).unwrap());
     hm.insert(b"x-test", b"ok").unwrap();
-    let mut req = RequestHead::new(b"GET", b"/").unwrap();
     req.headers_mut().insert(b"x-test", b"ok").unwrap();
-    let mut resp = ResponseHead::new(200).unwrap();
     resp.headers_mut().insert(b"x-test", b"ok").unwrap();
 
-    let cap: H3Capsule<'_> = H3Capsule::Datagram { payload: b"h3-cap" };
-    let mut cwire = Vec::new();
+    let (cap, mut cwire, mut cr, mut got_caps) = (H3Capsule::Datagram { payload: b"h3-cap" }, Vec::new(), H3CapsuleReader::new(64), Vec::new());
     encode_capsule(&cap, &mut cwire).unwrap();
-    let mut cr = H3CapsuleReader::new(64);
-    let mut got_caps = Vec::new();
     cr.feed(&cwire, |c| got_caps.push(c.payload().to_vec())).unwrap();
     assert_eq!(got_caps, vec![b"h3-cap".to_vec()]);
 
-    // 2. validate_h3_trailers_allowlist parity with validate_h2_trailers_allowlist
-    let mut enc = QpackEncoder::with_seed(0, true, 0x1010);
-    let mut dec = QpackDecoder::with_seed(0, 0, 0x2020);
-    let mut sc = QpackScratch::new();
-    let mut fs = Vec::new();
+    let (mut enc, mut dec, mut sc, mut fs) = (QpackEncoder::with_seed(0, true, 0x1010), QpackDecoder::with_seed(0, 0, 0x2020), QpackScratch::new(), Vec::new());
     enc.encode_field_section(&[(b"x-checksum", b"sha256=abc"), (b"grpc-status", b"0")], &mut fs, None);
     assert_eq!(dec.decode_field_section(&fs, &mut sc, 4096).unwrap(), 0);
     validate_h3_trailers_allowlist(&sc, &SecureConfig::default(), &[b"X-Checksum", b"grpc-status"]).unwrap();
@@ -575,7 +545,6 @@ fn h3_with_seed_propagation_aliases_reexports_and_trailers_allowlist() {
     assert_eq!(dec.decode_field_section(&fs, &mut sc, 4096).unwrap(), 0);
     assert_eq!(validate_h3_trailers_allowlist(&sc, &SecureConfig::default(), &[b"content-length"]), Err(H3Error::ForbiddenHeader));
 
-    // 3. Seeded H3Connection + H3TransportDriver + remote_wt_* aliases + lazy table propagation (>32 streams, blocked QPACK, WT)
     let scfg = H3Config::new()
         .with_enable_connect_protocol(true)
         .with_wt_enabled(true)
@@ -591,37 +560,39 @@ fn h3_with_seed_propagation_aliases_reexports_and_trailers_allowlist() {
     let (mut str_tr, mut ctr) = (common::MockTransport::default(), common::MockTransport::default());
 
     sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
-    let ctrl_bytes: Vec<u8> = str_tr.uni.iter().filter(|(s, _)| *s == 3).flat_map(|(_, b)| b.iter().copied()).collect();
+    let ctrl_bytes = common::uni_bytes(&str_tr.uni, 3);
     cdrv.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 3, data: &ctrl_bytes, fin: false }, |_, _| {}).unwrap();
-    let cconn = cdrv.connection();
-    assert_eq!((cconn.remote_wt_max_sessions(), cconn.peer_wt_max_sessions()), (4, 4));
-    assert_eq!((cconn.remote_wt_initial_max_data(), cconn.peer_wt_initial_max_data()), (1024, 1024));
-    assert_eq!((cconn.remote_wt_initial_max_streams_uni(), cconn.peer_wt_initial_max_streams_uni()), (3, 3));
-    assert_eq!((cconn.remote_wt_initial_max_streams_bidi(), cconn.peer_wt_initial_max_streams_bidi()), (5, 5));
+    let cc = cdrv.connection();
+    assert_eq!(
+        (
+            cc.remote_wt_max_sessions(),
+            cc.peer_wt_max_sessions(),
+            cc.remote_wt_initial_max_data(),
+            cc.peer_wt_initial_max_data(),
+            cc.remote_wt_initial_max_streams_uni(),
+            cc.peer_wt_initial_max_streams_uni(),
+            cc.remote_wt_initial_max_streams_bidi(),
+            cc.peer_wt_initial_max_streams_bidi()
+        ),
+        (4, 4, 1024, 1024, 3, 3, 5, 5)
+    );
 
-    // Exercise >32 concurrent streams to force seeded SlowStreamMaps allocation in StreamRegistry
     let req_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"seed.test"), (b":path", b"/item"), (b"content-length", b"1")];
     for i in 0..36u64 {
         let sid = i * 4;
         cdrv.send_request(&mut ctr, sid, req_hdrs, None, false).unwrap();
         let (bytes, fin) = common::bidi_stream(&ctr.bidi, sid);
-        sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: sid, data: &bytes, fin }, |_, _| {}).unwrap();
+        feed_bidi_ok(&mut sdrv, &mut str_tr, sid, &bytes, fin).unwrap();
     }
     assert_eq!(sdrv.connection().active_stream_count(), 36);
 
-    // Exercise seeded QpackEncoder::with_seed + QpackDecoder::with_seed blocked stream wakeup
-    let mut dyn_enc = QpackEncoder::with_seed(4096, true, 0x9999);
-    let mut dyn_dec = QpackDecoder::with_seed(4096, 4, 0x8888);
-    let (mut fs_blk, mut enc_inst) = (Vec::new(), Vec::new());
+    let (mut dyn_enc, mut dyn_dec, mut fs_blk, mut enc_inst) = (QpackEncoder::with_seed(4096, true, 0x9999), QpackDecoder::with_seed(4096, 4, 0x8888), Vec::new(), Vec::new());
     dyn_enc.encode_field_section_for_stream(0, &[(b"x-seeded-key", b"seeded-value")], &mut fs_blk, Some(&mut enc_inst));
     if !enc_inst.is_empty() {
-        let st = dyn_dec.decode_field_section_or_block(0, &fs_blk, &mut sc, 4096).unwrap();
-        assert!(matches!(st, QpackDecodeStatus::Blocked { .. }));
-        assert!(dyn_dec.is_stream_blocked(0));
+        assert!(matches!(dyn_dec.decode_field_section_or_block(0, &fs_blk, &mut sc, 4096).unwrap(), QpackDecodeStatus::Blocked { .. }) && dyn_dec.is_stream_blocked(0));
         dyn_dec.feed_encoder_stream(&enc_inst).unwrap();
         assert!(dyn_dec.has_unblocked());
-        let (sid, _ric) = dyn_dec.pop_unblocked(&mut sc).unwrap().unwrap();
-        assert_eq!(sid, 0);
+        assert_eq!(dyn_dec.pop_unblocked(&mut sc).unwrap().unwrap().0, 0);
         assert_eq!(sc.iter().collect::<Vec<_>>(), vec![(b"x-seeded-key".as_slice(), b"seeded-value".as_slice())]);
     }
 }

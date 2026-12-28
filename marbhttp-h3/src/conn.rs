@@ -452,11 +452,21 @@ const FAST_HAS_EXT: u8 = 4;
 const FAST_HAS_STREAK: u8 = 8;
 const FAST_HAS_EXT_CONNECT: u8 = 16;
 #[inline(always)]
-const fn id_opt(v: u64) -> Option<u64> {
+pub(crate) const fn id_opt(v: u64) -> Option<u64> {
     if v == NO_ID {
         None
     } else {
         Some(v)
+    }
+}
+#[inline(always)]
+const fn outbound_mode(is_trailers: bool, is_client_req: bool) -> OutboundMode {
+    if is_trailers {
+        OutboundMode::Trailers
+    } else if is_client_req {
+        OutboundMode::Request
+    } else {
+        OutboundMode::Response
     }
 }
 #[inline]
@@ -2249,13 +2259,7 @@ impl H3Connection {
     ) -> Result<OutboundChecked<'a>, H3Error> {
         let (cfg, peer_max, mut total_size, mut size_exceeded) = (&self.config.header_security, self.peer_settings.max_field_section_size, 0u64, false);
         let eff_cfg = if is_client_req { cfg.with_allow_extended_connect(allow_ext_connect || allow_wt_connect) } else { *cfg };
-        let mut val = OutboundHeaderValidator::new(if is_trailers {
-            OutboundMode::Trailers
-        } else if is_client_req {
-            OutboundMode::Request
-        } else {
-            OutboundMode::Response
-        });
+        let mut val = OutboundHeaderValidator::new(outbound_mode(is_trailers, is_client_req));
         let (mut first_err, mut method_raw, mut protocol, mut has_capsule_hdr, mut prio, mut prio_updated, base_prio) = (
             None::<H3Error>,
             None::<&'a [u8]>,
@@ -2321,13 +2325,7 @@ impl H3Connection {
         cfg: &'c SecureConfig, peer_max: Option<u64>, req_m: RequestMethod, base_prio: H3Priority, hdr_len: usize, (is_trailers, is_client_req, track_prio): (bool, bool, bool),
         (body_len, fin, check_body): (usize, bool, bool),
     ) -> OutboundVal<'a, 'c> {
-        let mode = if is_trailers {
-            OutboundMode::Trailers
-        } else if is_client_req {
-            OutboundMode::Request
-        } else {
-            OutboundMode::Response
-        };
+        let mode = outbound_mode(is_trailers, is_client_req);
         OutboundVal { hdr_len, is_trailers, is_client_req, track_prio, body_len, fin, check_body, peer_max, cfg, req_m, base_prio, val: OutboundHeaderValidator::new(mode), prio: None, prio_updated: false, ok: true }
     }
     #[inline]
