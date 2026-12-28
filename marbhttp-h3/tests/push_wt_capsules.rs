@@ -461,8 +461,15 @@ mod push_wt {
         let (mut bad_uni, mut bad_bidi) = (Vec::new(), Vec::new());
         encode_webtransport_uni_header(4, &mut bad_uni).unwrap();
         encode_webtransport_bidi_header(4, &mut bad_bidi).unwrap();
-        assert_eq!(sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 10, data: &bad_uni, fin: false }, |_, _| {}), Err(H3Error::IdError));
-        assert_eq!(sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 12, data: &bad_bidi, fin: false }, |_, _| {}), Err(H3Error::IdError));
+        str_tr.resets.clear();
+        str_tr.stopped.clear();
+        let closed_before = str_tr.closed.len();
+        sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 10, data: &bad_uni, fin: false }, |_, _| {}).unwrap();
+        sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 12, data: &bad_bidi, fin: false }, |_, _| {}).unwrap();
+        let wt_rej = H3ErrorCode::Unknown(WT_BUFFERED_STREAM_REJECTED);
+        assert_eq!(str_tr.stopped, vec![(10, wt_rej), (12, wt_rej)]);
+        assert_eq!(str_tr.resets, vec![(12, wt_rej)]);
+        assert_eq!(str_tr.closed.len(), closed_before);
         sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &[], fin: true }, |_, _| {}).unwrap();
         assert_eq!((sdrv.connection().is_webtransport_session(0), sdrv.connection().active_webtransport_session_count()), (false, 0));
     }
@@ -1651,5 +1658,107 @@ mod security_dos_and_uni_isolation {
         raw_push.extend_from_slice(&crate::common::mk_frame(&H3Frame::Headers { encoded_field_section: &enc_hdrs }));
         raw_push.extend_from_slice(&crate::common::mk_frame(&H3Frame::Data { payload: b"boom" }));
         assert_eq!(cdrv.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 11, data: &raw_push, fin: true }, |_, _| {}), Err(H3Error::ContentLengthMismatch));
+    }
+
+    #[test]
+    fn wt_early_reordered_stream_buffering_promotion_and_rejection_isolation() {
+        let cfg = crate::wt_cfg(4).with_wt_max_buffered_streams(2);
+        let (mut cdrv, mut ctr, mut sdrv, mut str_tr) = crate::wt::setup_driver_pair(cfg, cfg);
+        let wt_rej = H3ErrorCode::Unknown(WT_BUFFERED_STREAM_REJECTED);
+
+        // 1. Server-side: early WT uni (stream 6, multi-chunk + FIN) and WT bidi (stream 8) arrive BEFORE CONNECT (stream 0).
+        let (mut u6, mut b8, mut u10) = (Vec::new(), Vec::new(), Vec::new());
+        encode_webtransport_uni_header(0, &mut u6).unwrap();
+        u6.extend_from_slice(b"early-uni");
+        encode_webtransport_bidi_header(0, &mut b8).unwrap();
+        b8.extend_from_slice(b"early-bidi");
+        encode_webtransport_uni_header(0, &mut u10).unwrap();
+        u10.extend_from_slice(b"overflow-uni");
+
+        let mut early_events = Vec::new();
+        sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 6, data: &u6[..5], fin: false }, |ev, _| early_events.push(format!("{ev:?}"))).unwrap();
+        sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 6, data: &u6[5..], fin: true }, |ev, _| early_events.push(format!("{ev:?}"))).unwrap();
+        sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 8, data: &b8, fin: false }, |ev, _| early_events.push(format!("{ev:?}"))).unwrap();
+        assert!(early_events.is_empty());
+        assert_eq!((sdrv.buffered_webtransport_stream_count(), sdrv.buffered_webtransport_stream_count_for_session(0)), (2, 2));
+
+        // 3rd early stream exceeds wt_max_buffered_streams(2) -> rejected with WT_BUFFERED_STREAM_REJECTED, H3 connection stays open.
+        sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 10, data: &u10, fin: false }, |_, _| {}).unwrap();
+        assert_eq!(sdrv.buffered_webtransport_stream_count(), 2);
+        assert!(str_tr.stopped.contains(&(10, wt_rej)) && str_tr.closed.is_empty());
+
+        // Now CONNECT arrives on stream 0 and server sends 200 OK -> buffered streams promote in FIFO order (6 then 8).
+        let connect_req = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/early")];
+        cdrv.send_request(&mut ctr, 0, &connect_req, None, false).unwrap();
+        let (req0_wire, _) = crate::common::bidi_stream(&ctr.bidi, 0);
+        sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req0_wire, fin: false }, |_, _| {}).unwrap();
+        assert_eq!(sdrv.buffered_webtransport_stream_count(), 2);
+        sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], None, false).unwrap();
+        let mut promoted = Vec::new();
+        let count = sdrv
+            .drain_buffered_webtransport_streams(&mut str_tr, 0, |ev, _| match ev {
+                H3Event::WebTransportUniData { stream_id, session_id, data, fin } => promoted.push(("uni", stream_id, session_id, data.to_vec(), fin)),
+                H3Event::WebTransportBidiData { stream_id, session_id, data, fin } => promoted.push(("bidi", stream_id, session_id, data.to_vec(), fin)),
+                _ => {}
+            })
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(sdrv.buffered_webtransport_stream_count(), 0);
+        assert_eq!(promoted, vec![("uni", 6, 0, b"early-uni".to_vec(), true), ("bidi", 8, 0, b"early-bidi".to_vec(), false)]);
+
+        // Follow-up data on promoted bidi stream 8 flows directly without re-buffering.
+        let mut after_bidi = Vec::new();
+        sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 8, data: b"-tail", fin: true }, |ev, _| {
+            if let H3Event::WebTransportBidiData { stream_id: 8, session_id: 0, data, fin } = ev {
+                after_bidi.push((data.to_vec(), fin));
+            }
+        })
+        .unwrap();
+        assert_eq!(after_bidi, vec![(b"-tail".to_vec(), true)]);
+
+        // 2. Client-side: server-opened early WT uni (stream 7) & bidi (stream 1) arrive BEFORE 200 OK response on stream 0.
+        let (mut su7, mut sb1) = (Vec::new(), Vec::new());
+        encode_webtransport_uni_header(0, &mut su7).unwrap();
+        su7.extend_from_slice(b"srv-uni");
+        encode_webtransport_bidi_header(0, &mut sb1).unwrap();
+        sb1.extend_from_slice(b"srv-bidi");
+        cdrv.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 7, data: &su7, fin: true }, |_, _| panic!("must buffer until 200")).unwrap();
+        cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 1, data: &sb1, fin: true }, |_, _| panic!("must buffer until 200")).unwrap();
+        assert_eq!(cdrv.buffered_webtransport_stream_count_for_session(0), 2);
+        let (resp0_wire, _) = crate::common::bidi_stream(&str_tr.bidi, 0);
+        let mut cli_promoted = Vec::new();
+        cdrv.process_event(&mut ctr, TransportEvent::BidiStreamData { stream_id: 0, data: &resp0_wire, fin: false }, |ev, _| match ev {
+            H3Event::WebTransportUniData { stream_id, session_id, data, fin } => cli_promoted.push(("uni", stream_id, session_id, data.to_vec(), fin)),
+            H3Event::WebTransportBidiData { stream_id, session_id, data, fin } => cli_promoted.push(("bidi", stream_id, session_id, data.to_vec(), fin)),
+            _ => {}
+        })
+        .unwrap();
+        assert_eq!(cdrv.buffered_webtransport_stream_count(), 0);
+        assert_eq!(cli_promoted, vec![("uni", 7, 0, b"srv-uni".to_vec(), true), ("bidi", 1, 0, b"srv-bidi".to_vec(), true)]);
+
+        // 3. Session rejection (403) drains & rejects buffered streams with WT_BUFFERED_STREAM_REJECTED without killing the H3 connection.
+        let (mut u14, mut b12) = (Vec::new(), Vec::new());
+        encode_webtransport_uni_header(4, &mut u14).unwrap();
+        u14.extend_from_slice(b"orphan-u");
+        encode_webtransport_bidi_header(4, &mut b12).unwrap();
+        b12.extend_from_slice(b"orphan-b");
+        sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 14, data: &u14, fin: false }, |_, _| {}).unwrap();
+        sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 12, data: &b12, fin: false }, |_, _| {}).unwrap();
+        assert_eq!(sdrv.buffered_webtransport_stream_count_for_session(4), 2);
+        cdrv.send_request(&mut ctr, 4, &connect_req, None, false).unwrap();
+        let (req4_wire, _) = crate::common::bidi_stream(&ctr.bidi, 4);
+        sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 4, data: &req4_wire, fin: false }, |_, _| {}).unwrap();
+        str_tr.resets.clear();
+        str_tr.stopped.clear();
+        sdrv.send_response(&mut str_tr, 4, &[(b":status", b"403")], None, true).unwrap();
+        assert_eq!(sdrv.buffered_webtransport_stream_count_for_session(4), 0);
+        assert!(str_tr.stopped.contains(&(14, wt_rej)) && str_tr.resets.contains(&(12, wt_rej)) && str_tr.stopped.contains(&(12, wt_rej)) && str_tr.closed.is_empty());
+
+        // Late stream arriving after session 4 rejection is also rejected immediately with WT_BUFFERED_STREAM_REJECTED.
+        let mut u18 = Vec::new();
+        encode_webtransport_uni_header(4, &mut u18).unwrap();
+        sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 18, data: &u18, fin: true }, |_, _| {}).unwrap();
+        assert!(str_tr.stopped.contains(&(18, wt_rej)) && str_tr.closed.is_empty());
+        assert!(sdrv.connection().is_webtransport_session(0));
     }
 }

@@ -27,10 +27,18 @@ tokio-quiche = [
     "std",
     "dep:tokio-quiche",
 ]
+# Opt-in pure-Rust sans-IO `quinn-proto` transport adapter (`QuinnProtoTransport` in `transport`).
+quinn-proto = [
+    "std",
+    "dep:quinn-proto",
+    "dep:bytes",
+]
 
 [dependencies]
 marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false, features = ["alloc"] }
 tokio-quiche = { version = "0.23", optional = true, default-features = false }
+quinn-proto = { version = "0.11", optional = true, default-features = false }
+bytes = { version = "1", optional = true, default-features = false }
 
 [lib]
 bench = false

@@ -952,11 +952,15 @@ impl QpackScratch {
         self.block_mut().push_with_flags(name, value, static_name, static_val, never_indexed);
         self.sync_block_prov();
     }
-    #[doc = "Populates a [`marbhttp_header_secure::HeaderMap`] with all non-pseudo regular headers in this scratch buffer."]
+    #[doc = "Populates a [`marbhttp_header_secure::HeaderMap`] with all non-pseudo regular headers in this scratch buffer, preserving QPACK Never-Indexed (`N = 1`) flags as sensitive entries."]
     pub fn populate_header_map(&self, map: &mut marbhttp_header_secure::HeaderMap) -> Result<(), H3Error> {
-        for (name, value) in self.iter() {
+        for (name, value, never_indexed) in self.iter_with_flags() {
             if name.first() != Some(&b':') {
-                map.append(name, value)?;
+                if never_indexed {
+                    map.append_sensitive(name, value)?;
+                } else {
+                    map.append(name, value)?;
+                }
             }
         }
         Ok(())
