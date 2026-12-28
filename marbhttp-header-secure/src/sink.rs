@@ -290,7 +290,20 @@ pub fn write_atomic<S: ByteSink + ?Sized, E, F: FnOnce(&mut S) -> Result<(), E>>
         }
     }
 }
-pub(crate) struct DynSinkRef<'a, S: ByteSink + ?Sized>(pub(crate) &'a mut S);
+#[doc = "Zero-cost wrapper that erases a concrete [`ByteSink`] behind `&mut dyn ByteSink` for cold or multi-step encoders."]
+pub struct DynSinkRef<'a, S: ByteSink + ?Sized>(pub(crate) &'a mut S);
+impl<'a, S: ByteSink + ?Sized> DynSinkRef<'a, S> {
+    #[doc = "Wraps a mutable [`ByteSink`] reference so it can be passed as `&mut dyn ByteSink`."]
+    #[inline(always)]
+    pub fn new(sink: &'a mut S) -> Self {
+        Self(sink)
+    }
+}
+#[doc = "Wraps `sink` in a [`DynSinkRef`] so generic callers can invoke `&mut dyn ByteSink` helpers without monomorphization bloat."]
+#[inline(always)]
+pub fn as_dyn_sink<S: ByteSink + ?Sized>(sink: &mut S) -> DynSinkRef<'_, S> {
+    DynSinkRef(sink)
+}
 impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
     #[inline(always)]
     fn try_push(&mut self, b: u8) -> Result<(), SinkOverflow> {

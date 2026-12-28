@@ -9,10 +9,12 @@
 //! assert!(matches!(RequestMethod::from_bytes(b"HEAD"), RequestMethod::Head));
 //! ```
 
+#[doc(hidden)]
+pub use crate::_swar::has_ascii_upper;
 pub use crate::codec::*;
 pub use crate::huffman;
 pub use crate::priority::ExtensiblePriority;
-pub use crate::sink::write_atomic;
+pub use crate::sink::{as_dyn_sink, write_atomic, DynSinkRef};
 
 use crate::{
     _swar, bad_val_fast, bail_if, chunk16, doc_enum, doc_struct, eq_ascii_ci_fast, eq_ascii_lower_const, host_valid, http1_status_prefix, impl_error_display, is_all_vchar_sp, is_connect_2xx, is_ctl_byte,
@@ -43,7 +45,8 @@ macro_rules! define_binary_http_validate { (@core $proto:literal, $req_head:iden
                 #[doc = "Returns the [`RequestMethod`] category for response-framing rules."] #[inline] pub fn request_method(&self, sc: &$scratch) -> $crate::binary_http::RequestMethod { $crate::binary_http::RequestMethod::from_bytes(self.method(sc)) }
                 #[doc = "Returns the binary HTTP body [`Framing`] corresponding to this validated request."] #[inline] pub const fn framing(&self) -> $crate::binary_http::Framing { match self.content_length { Some(cl) => $crate::binary_http::Framing::ContentLength(cl), None => $crate::binary_http::Framing::StreamDelimited } }
                 #[doc = "Serializes this validated request head into an HTTP/1.1 request wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> { if self.protocol.is_some() { return Err(<$err>::InvalidPseudoHeader); } $crate::binary_http::write_http1_request(self.method, self.authority, self.path, self.host, self.regular_headers(sc), sc.buffer(), out).map_err(map_err) }
-                #[doc = "Translates this validated request to HTTP/1.1 wire bytes and verifies it with `marbhttp-header-secure`."] pub fn to_verified_http1(&self, sc: &$scratch, cfg: &$crate::SecureConfig, out: &mut alloc::vec::Vec<u8>) -> Result<$crate::SecureOutcome, $err> { if self.protocol.is_some() { return Err(<$err>::InvalidPseudoHeader); } $crate::binary_http::write_verified_http1_request((self.method, self.authority, self.path, self.host), self.regular_headers(sc), sc.buffer(), cfg, out).map_err(map_err) } }
+                #[doc = "Translates this validated request to HTTP/1.1 wire bytes in any [`ByteSink`] and verifies it with `marbhttp-header-secure`."] pub fn to_verified_http1_into(&self, sc: &$scratch, cfg: &$crate::SecureConfig, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<$crate::SecureOutcome, $err> { if self.protocol.is_some() { return Err(<$err>::InvalidPseudoHeader); } $crate::binary_http::write_verified_http1_request((self.method, self.authority, self.path, self.host), self.regular_headers(sc), sc.buffer(), cfg, out).map_err(map_err) }
+                #[doc = "Translates this validated request to HTTP/1.1 wire bytes and verifies it with `marbhttp-header-secure`."] pub fn to_verified_http1(&self, sc: &$scratch, cfg: &$crate::SecureConfig, out: &mut alloc::vec::Vec<u8>) -> Result<$crate::SecureOutcome, $err> { self.to_verified_http1_into(sc, cfg, out) } }
             #[doc = concat!("Validated ", $proto, " response head with spans indexing into the associated scratch buffer.")] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             pub struct $resp_head { #[doc = "Parsed 3-digit HTTP status code (`100..=599`)."] pub status: u16, #[doc = "Parsed `content-length` value, if present."] pub content_length: Option<u64>, #[doc = "Start index of regular (non-pseudo) headers in the scratch header list."] pub regular_start: usize, #[doc = "Total number of headers (pseudo + regular) in the block."] pub header_count: usize }
             impl From<$crate::binary_http::BinaryResponseHead> for $resp_head { #[inline(always)] fn from(h: $crate::binary_http::BinaryResponseHead) -> Self { Self { status: h.status, content_length: h.content_length, regular_start: h.regular_start, header_count: h.header_count } } }
@@ -960,10 +963,129 @@ fn validate_trailers_core(headers: &[Header], buf: &[u8], prov: ValidationProven
 pub fn validate_trailers<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], provenance: impl Into<ValidationProvenance>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     validate_trailers_core(headers, buf, provenance.into(), STATIC_MASKS, cfg)
 }
+const TRAILER_ALLOW_STACK_CAP: usize = 32;
+#[inline(always)]
+fn build_trailer_allow_table(allowed: &[&[u8]], seed: u64, tab: &mut [usize]) {
+    let mask = tab.len() - 1;
+    for (i, &name) in allowed.iter().enumerate() {
+        let mut slot = (_swar::hash_bytes_wy::<true>(name, seed) as usize) & mask;
+        while tab[slot] != 0 {
+            if eq_ascii_ci_fast(allowed[tab[slot] - 1], name) {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        if tab[slot] == 0 {
+            tab[slot] = i + 1;
+        }
+    }
+}
+#[inline(always)]
+fn trailer_allow_table_contains(allowed: &[&[u8]], seed: u64, tab: &[usize], name: &[u8]) -> bool {
+    let mask = tab.len() - 1;
+    let mut slot = (_swar::hash_bytes_wy::<true>(name, seed) as usize) & mask;
+    loop {
+        let entry = tab[slot];
+        if entry == 0 {
+            return false;
+        }
+        if eq_ascii_ci_fast(allowed[entry - 1], name) {
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+#[cold]
+#[inline(never)]
+fn validate_trailer_allowlist_large<'a>(allowed: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
+    #[cfg(feature = "alloc")]
+    {
+        let cap = allowed.len().saturating_mul(2).next_power_of_two().max(TRAILER_ALLOW_STACK_CAP);
+        let seed = _swar::next_intmap_seed();
+        let mut tab = alloc::vec![0usize; cap];
+        build_trailer_allow_table(allowed, seed, &mut tab);
+        while let Some(name) = next_name()? {
+            bail_if!(!trailer_allow_table_contains(allowed, seed, &tab, name), BinaryHttpError::ForbiddenHeader);
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "alloc"))]
+    {
+        while let Some(name) = next_name()? {
+            bail_if!(!allowed.iter().any(|&a| eq_ascii_ci_fast(name, a)), BinaryHttpError::ForbiddenHeader);
+        }
+        Ok(())
+    }
+}
+fn validate_trailer_allowlist_core<'a>(allowed: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
+    if allowed.is_empty() {
+        return match next_name()? {
+            Some(_) => Err(BinaryHttpError::ForbiddenHeader),
+            None => Ok(()),
+        };
+    }
+    if allowed.len() <= 16 {
+        let seed = _swar::splitmix64((allowed.as_ptr() as usize as u64) ^ (allowed.len() as u64)) | 1;
+        let mut tab = [0usize; TRAILER_ALLOW_STACK_CAP];
+        build_trailer_allow_table(allowed, seed, &mut tab);
+        while let Some(name) = next_name()? {
+            bail_if!(!trailer_allow_table_contains(allowed, seed, &tab, name), BinaryHttpError::ForbiddenHeader);
+        }
+        return Ok(());
+    }
+    validate_trailer_allowlist_large(allowed, next_name)
+}
+/// Validates that every trailer name in `trailers` appears in `allowed` (ASCII case-insensitively), using a zero-allocation stack table for up to 16 allowed names and a seeded heap fallback above 16 under `alloc`.
+#[inline]
+pub fn validate_trailer_allowlist<'a>(trailers: impl IntoIterator<Item = &'a [u8]>, allowed: &[&[u8]]) -> Result<(), BinaryHttpError> {
+    let mut iter = trailers.into_iter();
+    validate_trailer_allowlist_core(allowed, &mut || Ok(iter.next()))
+}
+/// Validates that every decoded trailer [`Header`] name in `headers` (backed by `buf`) appears in `allowed` (ASCII case-insensitively).
+#[inline]
+pub fn validate_trailers_allowlist(headers: &[Header], buf: &[u8], allowed: &[&[u8]]) -> Result<(), BinaryHttpError> {
+    let mut iter = headers.iter();
+    validate_trailer_allowlist_core(allowed, &mut || match iter.next() {
+        Some(h) => Ok(Some(span_bytes(buf, h.name)?)),
+        None => Ok(None),
+    })
+}
 doc_enum! { /// Header block kind validated by [`OutboundHeaderValidator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum OutboundMode { Request => "HTTP/2 or HTTP/3 request header block (`:method`, `:scheme`, `:authority`, `:path`, optional `:protocol`, plus regular headers)."; Response => "HTTP/2 or HTTP/3 response header block (`:status` plus regular headers)."; Trailers => "HTTP/2 or HTTP/3 trailing header block (regular non-forbidden trailer headers only)."; } }
 doc_struct! { /// Summary produced by [`OutboundHeaderValidator::finish`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct OutboundSummary { method: Option<RequestMethod> => "Categorized `:method` for request blocks (`None` for responses and trailers)."; status: Option<u16> => "Parsed `:status` code (`100..=599`, excluding `101`) for response blocks (`None` for requests and trailers)."; content_length: Option<u64> => "Parsed `content-length` value, if present."; header_count: usize => "Total number of headers (pseudo + regular) validated."; total_list_size: usize => "RFC 9113/9114 header list size sum (`sum(name.len() + value.len() + 32)`)."; is_extended_connect: bool => "Whether the request is an RFC 8441 / RFC 9220 Extended `CONNECT` (`:protocol` present)."; has_priority: bool => "Whether a `priority` header (RFC 9218) was observed."; has_capsule_protocol: bool => "Whether a `capsule-protocol` header (RFC 9297) was observed."; } }
+/// Per-header classification returned by [`OutboundHeaderValidator::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboundStepInfo {
+    /// Whether the header was a pseudo-header (name starting with `':'`).
+    pub is_pseudo: bool,
+    /// Whether the header was `priority` (RFC 9218).
+    pub is_priority: bool,
+    /// Whether the header was `capsule-protocol` (RFC 9297).
+    pub is_capsule_protocol: bool,
+}
+/// Cached outbound validation metadata compatible with H2/H3 section caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboundCacheMeta {
+    /// Total number of headers validated.
+    pub header_count: usize,
+    /// Accumulated RFC 9113/9114 header list size (`sum(name.len() + value.len() + 32)`).
+    pub total_list_size: usize,
+    /// Maximum header name length observed.
+    pub max_name_len: usize,
+    /// Maximum header value length observed.
+    pub max_val_len: usize,
+    /// Length of `:path` (`0` when absent).
+    pub path_len: usize,
+    /// Whether `:authority` or `host` was present.
+    pub has_auth_or_host: bool,
+    /// Whether the request `:method` is `GET` or `HEAD`.
+    pub is_get_or_head: bool,
+    /// Whether a `priority` header (RFC 9218) was observed.
+    pub has_priority: bool,
+    /// Whether a `capsule-protocol` header (RFC 9297) was observed.
+    pub has_capsule_protocol: bool,
+}
 /// Zero-allocation streaming outbound HTTP/2 and HTTP/3 header validator shared by request, response, and trailer encoders.
 #[derive(Clone, Copy, Debug)]
 pub struct OutboundHeaderValidator<'a> {
@@ -977,6 +1099,9 @@ pub struct OutboundHeaderValidator<'a> {
     content_length: Option<u64>,
     header_count: usize,
     total_list_size: usize,
+    max_name_len: usize,
+    max_val_len: usize,
+    path_len: usize,
     seen_regular: bool,
     has_host: bool,
     has_priority: bool,
@@ -997,6 +1122,9 @@ impl<'a> OutboundHeaderValidator<'a> {
             content_length: None,
             header_count: 0,
             total_list_size: 0,
+            max_name_len: 0,
+            max_val_len: 0,
+            path_len: 0,
             seen_regular: false,
             has_host: false,
             has_priority: false,
@@ -1013,6 +1141,57 @@ impl<'a> OutboundHeaderValidator<'a> {
     pub const fn total_list_size(&self) -> usize {
         self.total_list_size
     }
+    #[doc = "Returns the maximum header name length observed so far."]
+    #[inline(always)]
+    pub const fn max_name_len(&self) -> usize {
+        self.max_name_len
+    }
+    #[doc = "Returns the maximum header value length observed so far."]
+    #[inline(always)]
+    pub const fn max_val_len(&self) -> usize {
+        self.max_val_len
+    }
+    #[doc = "Returns the `:path` length observed so far (`0` when absent)."]
+    #[inline(always)]
+    pub const fn path_len(&self) -> usize {
+        self.path_len
+    }
+    #[doc = "Returns `true` if either `:authority` or `host` has been observed."]
+    #[inline(always)]
+    pub const fn has_auth_or_host(&self) -> bool {
+        self.authority.is_some() || self.has_host
+    }
+    #[doc = "Returns `true` if `:method` is `GET` or `HEAD`."]
+    #[inline(always)]
+    pub const fn is_get_or_head(&self) -> bool {
+        matches!(self.method, Some(b"GET" | b"HEAD"))
+    }
+    #[doc = "Returns `true` if a `priority` header (RFC 9218) has been observed."]
+    #[inline(always)]
+    pub const fn has_priority(&self) -> bool {
+        self.has_priority
+    }
+    #[doc = "Returns `true` if a `capsule-protocol` header (RFC 9297) has been observed."]
+    #[inline(always)]
+    pub const fn has_capsule_protocol(&self) -> bool {
+        self.has_capsule_protocol
+    }
+    #[doc = "Returns cached outbound validation metadata for H2/H3 section caches."]
+    #[inline(always)]
+    pub const fn cache_meta(&self) -> OutboundCacheMeta {
+        let is_trl = matches!(self.mode, OutboundMode::Trailers);
+        OutboundCacheMeta {
+            header_count: self.header_count,
+            total_list_size: self.total_list_size,
+            max_name_len: self.max_name_len,
+            max_val_len: self.max_val_len,
+            path_len: self.path_len,
+            has_auth_or_host: self.has_auth_or_host(),
+            is_get_or_head: self.is_get_or_head(),
+            has_priority: !is_trl && self.has_priority,
+            has_capsule_protocol: !is_trl && self.has_capsule_protocol,
+        }
+    }
     #[doc = "Feeds one `(name, value)` header (pseudo or regular) without provenance shortcuts."]
     #[inline]
     pub fn push(&mut self, name: &[u8], value: &'a [u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
@@ -1021,16 +1200,28 @@ impl<'a> OutboundHeaderValidator<'a> {
     #[doc = "Feeds one `(name, value)` header (pseudo or regular) with optional `safe_reg` / `safe_trl` provenance flags."]
     #[inline]
     pub fn push_with_provenance(&mut self, name: &[u8], value: &'a [u8], safe_reg: bool, safe_trl: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+        self.step(name, value, safe_reg, safe_trl, cfg).map(|_| ())
+    }
+    #[doc = "Feeds one `(name, value)` header (pseudo or regular) with optional `safe_reg` / `safe_trl` provenance flags, returning per-header [`OutboundStepInfo`] signals."]
+    #[inline]
+    pub fn step(&mut self, name: &[u8], value: &'a [u8], safe_reg: bool, safe_trl: bool, cfg: &SecureConfig) -> Result<OutboundStepInfo, BinaryHttpError> {
         if name.first() == Some(&b':') {
-            self.push_pseudo(name, value, cfg)
+            self.push_pseudo(name, value, cfg)?;
+            Ok(OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false })
         } else {
-            self.push_regular(name, value, safe_reg, safe_trl, cfg)
+            self.push_regular_step(name, value, safe_reg, safe_trl, cfg)
         }
     }
     #[inline(always)]
     fn account(&mut self, nlen: usize, vlen: usize, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
         self.header_count += 1;
         bail_if!(self.header_count > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
+        if nlen > self.max_name_len {
+            self.max_name_len = nlen;
+        }
+        if vlen > self.max_val_len {
+            self.max_val_len = vlen;
+        }
         self.total_list_size = self.total_list_size.saturating_add(nlen).saturating_add(vlen).saturating_add(32);
         Ok(())
     }
@@ -1058,6 +1249,7 @@ impl<'a> OutboundHeaderValidator<'a> {
                 b":path" if self.path.is_none() => {
                     bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
                     self.path = Some(value);
+                    self.path_len = value.len();
                     Ok(())
                 }
                 b":protocol" if cfg.allow_extended_connect && self.protocol.is_none() => {
@@ -1085,6 +1277,10 @@ impl<'a> OutboundHeaderValidator<'a> {
     #[doc = "Feeds one regular or trailer `(name, value)` header without requiring `value` to borrow for `'a`."]
     #[inline]
     pub fn push_regular(&mut self, name: &[u8], value: &[u8], safe_reg: bool, safe_trl: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+        self.push_regular_step(name, value, safe_reg, safe_trl, cfg).map(|_| ())
+    }
+    #[inline]
+    fn push_regular_step(&mut self, name: &[u8], value: &[u8], safe_reg: bool, safe_trl: bool, cfg: &SecureConfig) -> Result<OutboundStepInfo, BinaryHttpError> {
         self.account(name.len(), value.len(), cfg)?;
         bail_if!(name.first() == Some(&b':'), BinaryHttpError::InvalidPseudoHeader);
         self.seen_regular = true;
@@ -1097,7 +1293,7 @@ impl<'a> OutboundHeaderValidator<'a> {
                 bail_if!(crate::is_forbidden_trailer_name(name), BinaryHttpError::ForbiddenHeader);
                 validate_value_inline(value, cfg)?;
             }
-            return Ok(());
+            return Ok(OutboundStepInfo { is_pseudo: false, is_priority: false, is_capsule_protocol: false });
         }
         if safe_reg {
             bail_if!(name.is_empty(), BinaryHttpError::InvalidHeaderName);
@@ -1106,6 +1302,7 @@ impl<'a> OutboundHeaderValidator<'a> {
             validate_name_inline(name, cfg)?;
         }
         bail_if!(!safe_reg && is_forbidden_regular(name, value), BinaryHttpError::ForbiddenHeader);
+        let (mut is_priority, mut is_capsule_protocol) = (false, false);
         let check_val = match (name.len(), name[0]) {
             (4, b'h') if name == b"host" && matches!(self.mode, OutboundMode::Request) => {
                 bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
@@ -1129,6 +1326,7 @@ impl<'a> OutboundHeaderValidator<'a> {
             }
             (8, b'p') if name == b"priority" => {
                 self.has_priority = true;
+                is_priority = true;
                 true
             }
             (14, b'c') if name == b"content-length" => {
@@ -1145,6 +1343,7 @@ impl<'a> OutboundHeaderValidator<'a> {
             }
             (16, b'c') if name == b"capsule-protocol" => {
                 self.has_capsule_protocol = true;
+                is_capsule_protocol = true;
                 true
             }
             _ => true,
@@ -1156,7 +1355,7 @@ impl<'a> OutboundHeaderValidator<'a> {
                 validate_value_inline(value, cfg)?;
             }
         }
-        Ok(())
+        Ok(OutboundStepInfo { is_pseudo: false, is_priority, is_capsule_protocol })
     }
     #[doc = "Finalizes validation of the streamed header block and returns its [`OutboundSummary`]."]
     #[inline]

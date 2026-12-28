@@ -195,8 +195,8 @@ impl<'a> Origin<'a> {
             Self::parse_tuple_trimmed(s)
         }
     }
-    #[inline(always)]
-    fn write_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), CorsError> {
+    #[inline(never)]
+    fn write_into(&self, s: &mut dyn ByteSink) -> Result<(), CorsError> {
         match *self {
             Self::Null => Ok(s.try_extend_from_slice(b"null")?),
             Self::Tuple { scheme, host, port, .. } => {
@@ -217,10 +217,14 @@ impl<'a> Origin<'a> {
             }
         }
     }
-    #[doc = "Transactionally serializes this [`Origin`] into `out`."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CorsError> {
         write_atomic(out, |s| self.write_into(s))
+    }
+    #[doc = "Transactionally serializes this [`Origin`] into `out`."]
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 #[doc = "Parses an RFC 6454 / Fetch `Origin` header value."]
@@ -242,14 +246,18 @@ impl<'a> AccessControlAllowOrigin<'a> {
             Ok(Self::Origin(Origin::parse_tuple_trimmed(s)?))
         }
     }
-    #[doc = "Transactionally serializes this `Access-Control-Allow-Origin` value into `out`."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CorsError> {
         write_atomic(out, |s| match *self {
             Self::Any => Ok(s.try_push(b'*')?),
             Self::Null => Ok(s.try_extend_from_slice(b"null")?),
             Self::Origin(orig) => orig.write_into(s),
         })
+    }
+    #[doc = "Transactionally serializes this `Access-Control-Allow-Origin` value into `out`."]
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 #[doc = "Parses an `Access-Control-Allow-Origin` header value."]
@@ -1198,21 +1206,27 @@ impl<'a> CorsPolicy<'a> {
         ensure!(self.allowed_methods.contains(method), CorsRejectReason::MethodNotAllowed);
         let emit_any_header = self.allow_any_header && !self.allow_credentials;
         if let Some(raw_hdrs) = req_headers {
-            let parsed_hdrs = CorsRequestHeaders::parse(raw_hdrs).map_err(|_| CorsRejectReason::InvalidRequestHeaders)?;
+            let s = trim_ows(raw_hdrs);
+            ensure!(!s.is_empty(), CorsRejectReason::InvalidRequestHeaders);
+            let (mut known, mut custom_denied) = (KnownHeaderMask::EMPTY, false);
+            parse_comma_list(s, |tok| {
+                if let Some(kh) = classify_known_header(tok) {
+                    known.insert(kh);
+                } else {
+                    ensure!(is_tchar(tok) && tok != b"*", CorsError::InvalidHeaderName);
+                    if !emit_any_header && !custom_denied && (!self.allowed_has_custom || !self.custom_header_allowed(tok)) {
+                        custom_denied = true;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|_| CorsRejectReason::InvalidRequestHeaders)?;
             if emit_any_header {
-                if parsed_hdrs.contains_known(KnownHeader::Authorization) && !self.allowed_known.contains(KnownHeader::Authorization) {
+                if known.contains(KnownHeader::Authorization) && !self.allowed_known.contains(KnownHeader::Authorization) {
                     return Err(CorsRejectReason::HeaderNotAllowed);
                 }
             } else {
-                ensure!((parsed_hdrs.known_mask().bits() & !self.allowed_known.bits()) == 0, CorsRejectReason::HeaderNotAllowed);
-                if parsed_hdrs.has_custom() {
-                    ensure!(self.allowed_has_custom, CorsRejectReason::HeaderNotAllowed);
-                    for h in parsed_hdrs.iter() {
-                        if classify_known_header(h).is_none() {
-                            ensure!(self.custom_header_allowed(h), CorsRejectReason::HeaderNotAllowed);
-                        }
-                    }
-                }
+                ensure!((known.bits() & !self.allowed_known.bits()) == 0 && !custom_denied, CorsRejectReason::HeaderNotAllowed);
             }
         }
         Ok(CorsDecision {

@@ -282,6 +282,18 @@ pub fn split_prefixed_string(buf: &[u8], prefix_bits: u8, h_bit_mask: u8) -> Res
     bail_if!(buf.len() < end, StringCodecError::Incomplete);
     Ok((&buf[int_len..end], end, is_huff))
 }
+#[doc = "Decodes an RFC 7541/9204 prefixed string from `buf` into any [`ByteSink`], enforcing `max_out_len` and returning bytes consumed."]
+#[inline]
+pub fn decode_string_prefixed_into<S: ByteSink + ?Sized>(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut S, max_out_len: usize) -> Result<usize, StringCodecError> {
+    let (raw, end, is_huff) = split_prefixed_string(buf, prefix_bits, h_bit_mask)?;
+    if is_huff {
+        huffman::huffman_decode_into(raw, out, max_out_len)?;
+    } else {
+        bail_if!(out.len().saturating_add(raw.len()) > max_out_len, StringCodecError::TooLarge);
+        out.try_extend_from_slice(raw).map_err(|_| StringCodecError::TooLarge)?;
+    }
+    Ok(end)
+}
 #[doc = "Decodes an RFC 7541/9204 prefixed string from `buf` into `out`, enforcing `max_out_len` and returning bytes consumed."]
 #[cfg(feature = "alloc")]
 #[inline]
@@ -295,6 +307,52 @@ pub fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: 
     }
     Ok(end)
 }
+/// Error returned while iterating a 16-bit big-endian length-prefixed RFC 8336 / RFC 9412 `ORIGIN` frame payload.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OriginPayloadError {
+    /// Payload ended mid-length prefix or before the declared origin bytes completed.
+    Truncated,
+}
+impl_error_display!(OriginPayloadError { Truncated => "truncated ORIGIN frame payload" });
+/// Zero-copy iterator over 16-bit big-endian length-prefixed origin entries in an RFC 8336 / RFC 9412 `ORIGIN` frame payload.
+#[derive(Clone, Copy, Debug)]
+pub struct OriginPayloadIter<'a> {
+    rest: &'a [u8],
+}
+impl<'a> OriginPayloadIter<'a> {
+    /// Creates a new [`OriginPayloadIter`] over `payload`.
+    #[inline(always)]
+    pub const fn new(payload: &'a [u8]) -> Self {
+        Self { rest: payload }
+    }
+    /// Returns the remaining unparsed bytes of the payload.
+    #[inline(always)]
+    pub const fn remaining(&self) -> &'a [u8] {
+        self.rest
+    }
+}
+impl<'a> Iterator for OriginPayloadIter<'a> {
+    type Item = Result<&'a [u8], OriginPayloadError>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let Some((&hdr, tail)) = self.rest.split_first_chunk::<2>() else {
+            self.rest = b"";
+            return Some(Err(OriginPayloadError::Truncated));
+        };
+        let len = u16::from_be_bytes(hdr) as usize;
+        let Some((origin, next)) = tail.split_at_checked(len) else {
+            self.rest = b"";
+            return Some(Err(OriginPayloadError::Truncated));
+        };
+        self.rest = next;
+        Some(Ok(origin))
+    }
+}
+impl core::iter::FusedIterator for OriginPayloadIter<'_> {}
 #[doc = "Fast non-cryptographic 64-bit hash over a byte slice for HPACK/QPACK lookup tables."]
 #[inline(always)]
 pub const fn fast_hash_slice(s: &[u8]) -> u64 {
@@ -597,9 +655,8 @@ pub mod capsule {
         let n1 = encode_varint(capsule_type, dst)?;
         Ok(n1 + encode_varint(payload_len, &mut dst[n1..])?)
     }
-    #[doc = "Encodes an RFC 9297 §3.2 capsule header plus optional `prefix` and `payload` slices atomically into any [`ByteSink`]."]
-    #[inline]
-    pub fn encode_raw_capsule_parts<S: ByteSink + ?Sized>(capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut S) -> Result<usize, CapsuleCodecError> {
+    #[inline(never)]
+    fn encode_raw_capsule_parts_dyn(capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, CapsuleCodecError> {
         let mut hdr = [0u8; 16];
         let total_len = (prefix.len() as u64).checked_add(payload.len() as u64).ok_or(CapsuleCodecError::VarIntOverflow)?;
         let hdr_len = encode_raw_capsule_header(capsule_type, total_len, &mut hdr)?;
@@ -616,6 +673,11 @@ pub mod capsule {
             }
             Ok(())
         })
+    }
+    #[doc = "Encodes an RFC 9297 §3.2 capsule header plus optional `prefix` and `payload` slices atomically into any [`ByteSink`]."]
+    #[inline(always)]
+    pub fn encode_raw_capsule_parts<S: ByteSink + ?Sized>(capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut S) -> Result<usize, CapsuleCodecError> {
+        encode_raw_capsule_parts_dyn(capsule_type, prefix, payload, &mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reassembler shared by HTTP/2 and HTTP/3."]
     #[cfg(feature = "alloc")]
@@ -662,6 +724,19 @@ pub mod capsule {
             } else {
                 Err(CapsuleCodecError::Incomplete)
             }
+        }
+        #[doc = "Verifies that no truncated trailing capsule bytes remain at stream end, mapping any error via `map_err`."]
+        #[inline]
+        pub fn finish_or<E>(&self, map_err: impl FnOnce(CapsuleCodecError) -> E) -> Result<(), E> {
+            self.finish().map_err(map_err)
+        }
+        #[doc = "Feeds an incremental stream `DATA` slice, parsing each raw `(capsule_type, payload)` via `parse` and forwarding the parsed capsule to `on_capsule`."]
+        #[inline]
+        pub fn feed_parsed<C, E>(&mut self, chunk: &[u8], map_err: impl Fn(CapsuleCodecError) -> E, mut parse: impl FnMut(u64, &[u8]) -> Result<C, E>, mut on_capsule: impl FnMut(C) -> Result<(), E>) -> Result<usize, E> {
+            self.feed(chunk, map_err, |ty, payload| {
+                let parsed = parse(ty, payload)?;
+                on_capsule(parsed)
+            })
         }
         #[doc = "Resets all buffered partial capsule state."]
         #[inline]
