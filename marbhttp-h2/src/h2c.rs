@@ -244,11 +244,7 @@ fn encode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Res
 #[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written."]
 #[inline]
 pub fn encode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> usize {
-    let el = b64url_encoded_len(input.len());
-    let start = out.len();
-    out.resize(start + el, 0);
-    encode_base64url_into_slice(input, &mut out[start..start + el]);
-    el
+    encode_base64url_no_pad_into_dyn(input, &mut as_dyn_sink(out)).unwrap_or(0)
 }
 #[inline(always)]
 const fn encode_b64url_setting(s: Setting) -> [u8; 8] {
@@ -894,6 +890,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
             ensure!(!(cfg.strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
             ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header(raw, ns, val_sp, pre.version, true);
         } else {
+            let mut feed_framing = false;
             match hdr_kind {
                 H2cHdr::Te => {
                     keep = value.eq_ignore_ascii_case(b"trailers");
@@ -904,7 +901,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                     if framing.is_none() && host_pair.is_none() {
                         host_pair = Some((ns, val_sp));
                     } else {
-                        ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
+                        feed_framing = true;
                     }
                 }
                 H2cHdr::Upgrade => {
@@ -920,30 +917,26 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                     if is_conn_upgrade_settings(value) {
                         (has_conn_upgrade, has_conn_settings) = (true, true);
                     } else {
-                        ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
+                        feed_framing = true;
                         parse_connection_slow(value, &mut has_conn_upgrade, &mut has_conn_settings, hash_seed, &mut extra_hops);
                     }
                 }
-                H2cHdr::Drop => {
-                    keep = false;
-                }
+                H2cHdr::Drop => keep = false,
                 H2cHdr::Settings => {
                     keep = false;
                     ensure!(http2_settings.is_none(), H2Error::InvalidH2cUpgrade);
                     http2_settings = Some(value);
                 }
-                H2cHdr::ContentLength => {
-                    ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
-                }
-                H2cHdr::TransferEncoding => {
-                    keep = false;
-                    ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
-                }
+                H2cHdr::ContentLength => feed_framing = true,
+                H2cHdr::TransferEncoding => (keep, feed_framing) = (false, true),
                 H2cHdr::Keep => {
                     if priority_val.is_none() && is_priority_8(name) {
                         priority_val = Some(value);
                     }
                 }
+            }
+            if feed_framing {
+                ensure_framing(&mut framing, cfg, raw, host_pair, pre.version).header_no_underscores(raw, ns, val_sp, pre.version, true);
             }
         }
         if keep {

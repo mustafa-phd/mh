@@ -587,20 +587,16 @@ impl H2Connection {
     }
     #[inline(never)]
     fn reset_for_upgrade(&mut self, config: H2Config) {
-        let (config, enc_cap, flags) = Self::normalize_config(config);
-        self.hpack.reset_for_upgrade(config.header_table_size);
+        let mut fresh = Self::new(config);
+        self.hpack.reset_for_upgrade(fresh.config.header_table_size);
         self.scratch.clear();
-        self.streams.reset_for_upgrade(config.max_concurrent_streams);
+        self.streams.reset_for_upgrade(fresh.config.max_concurrent_streams);
         self.queues.reset();
-        (self.outbound, self.cold, self.last_stream_error) = (None, None, None);
-        (self.last_remote_stream_id, self.last_local_stream_id, self.next_local_stream_id) = (0, 0, if config.role == H2Role::Client { 1 } else { 2 });
-        (self.local_open_streams, self.remote_open_streams, self.rst_stream_count, self.control_frame_streak) = (0, 0, 0, 0);
-        (self.conn_recv_window, self.conn_send_window, self.last_data_flow_len, self.last_consumed_frame_len) = (config.initial_connection_window_size as i32, DEFAULT_INITIAL_WINDOW_SIZE as i32, 0, 0);
-        (self.remote_initial_window_size, self.remote_max_frame_size, self.remote_max_header_list_size, self.remote_max_concurrent_streams) = (DEFAULT_INITIAL_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, 0, 0);
-        (self.active_max_frame_size, self.active_max_concurrent_streams, self.active_max_header_list_size, self.active_initial_window_size) =
-            (config.max_frame_size, config.max_concurrent_streams, config.max_header_list_size, config.initial_window_size);
-        (self.remote_header_table_size, self.local_goaway_last_stream_id, self.remote_goaway_last_stream_id) = (DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32, GOAWAY_NONE, GOAWAY_NONE);
-        (self.flags, self.config) = (flags, config);
+        core::mem::swap(&mut self.hpack, &mut fresh.hpack);
+        core::mem::swap(&mut self.scratch, &mut fresh.scratch);
+        core::mem::swap(&mut self.streams, &mut fresh.streams);
+        core::mem::swap(&mut self.queues, &mut fresh.queues);
+        *self = fresh;
     }
     /// Creates a new [`H2Connection`] using `config` (defaults to [`H2Role::Server`]).
     #[inline]
@@ -1138,12 +1134,15 @@ impl H2Connection {
             self.cold = None;
         })
     }
-    fn from_h2c_upgrade_new(config: H2Config, raw: &[u8], seed: Option<u64>) -> Result<(Self, H2RequestHead, usize), H2Error> {
-        let pre = precheck_h2c_upgrade(&config, raw)?;
-        let mut conn = match seed {
+    fn new_maybe_seeded(config: H2Config, seed: Option<u64>) -> Self {
+        match seed {
             Some(s) => Self::with_seed(config, s),
             None => Self::new(config),
-        };
+        }
+    }
+    fn from_h2c_upgrade_new(config: H2Config, raw: &[u8], seed: Option<u64>) -> Result<(Self, H2RequestHead, usize), H2Error> {
+        let pre = precheck_h2c_upgrade(&config, raw)?;
+        let mut conn = Self::new_maybe_seeded(config, seed);
         let (head, consumed) = conn.finish_h2c_upgrade_prechecked(raw, pre)?;
         Ok((conn, head, consumed))
     }
@@ -1159,11 +1158,7 @@ impl H2Connection {
     fn from_client_h2c_upgrade_inner(config: H2Config, seed: Option<u64>, out: &mut dyn ByteSink) -> Result<(Self, usize), H2Error> {
         ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
         ensure!(config.max_local_concurrent_streams > 0, H2Error::MaxConcurrentStreamsExceeded);
-        let cfg = config.with_role(H2Role::Client);
-        let mut conn = match seed {
-            Some(s) => Self::with_seed(cfg, s),
-            None => Self::new(cfg),
-        };
+        let mut conn = Self::new_maybe_seeded(config.with_role(H2Role::Client), seed);
         let written = marbhttp_header_secure::binary_http::write_atomic(out, |out| -> Result<(), H2Error> {
             conn.write_client_preface(out)?;
             conn.send_local_settings(out)?;

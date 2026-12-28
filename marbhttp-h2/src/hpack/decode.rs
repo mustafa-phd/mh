@@ -899,13 +899,7 @@ impl HpackDecoder {
         if wire[len - 1] != block[len - 1] || !eq_bytes_swar(wire, block) {
             return false;
         }
-        if scratch.block_stamp != slot.stamp {
-            Self::copy_block_slot(slot, scratch);
-        }
-        if slot.ins_mask != 0 && ((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ slot.stamp)) != 0 {
-            let stamp = slot.stamp;
-            self.replay_block_slot(0, stamp);
-        }
+        self.finish_slot_hit(0, scratch);
         true
     }
 
