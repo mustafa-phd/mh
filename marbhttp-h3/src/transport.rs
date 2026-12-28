@@ -1651,7 +1651,7 @@ impl H3TransportDriver {
         }
         (sent, None)
     }
-    #[inline(always)]
+    #[inline]
     fn send_parts_clean_bidi<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, (head, tail): (&[u8], &[u8]), fin: bool, cancel_untransmitted: bool, avail: usize) -> Result<usize, (H3Error, bool)> {
         let total_len = head.len().saturating_add(tail.len());
         bail_if!(total_len > avail, (H3Error::FrameTooLarge, false));
@@ -2960,7 +2960,7 @@ impl H3TransportDriver {
         ext.out_push_by_id.insert(push_id, uni_stream_id);
         send_err.map_or(Ok(sent), Err)
     }
-    #[inline(always)]
+    #[inline]
     fn encode_hdr_body_wire<'a, T: QuicTransport, F: FnOnce(&mut H3Connection, &mut BoundedVecSink<'_>, Option<&mut Vec<u8>>) -> Result<CheckedHdrOut, H3Error>>(
         &mut self, transport: &mut T, body: Option<&'a [u8]>, avail: usize, encode: F,
     ) -> Result<EncodedHdrBody<'a>, H3Error> {
@@ -3116,7 +3116,7 @@ impl H3TransportDriver {
         }
         self.commit_out_stream::<IS_PUSH>(sid, push_id, st);
     }
-    #[inline(always)]
+    #[inline]
     fn send_headers_common<
         const IS_PUSH: bool,
         const MERGE_PRIO: bool,

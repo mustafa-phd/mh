@@ -9,7 +9,7 @@ use crate::{
     validate::RequestMethod,
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, UrgencyBuckets};
+use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, SlabPriorityScheduler};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CursorBuf {
@@ -989,7 +989,7 @@ impl StreamRegistry {
             self.insert_new(id, state);
         }
     }
-    #[inline(always)]
+    #[inline]
     fn finish_or_release_meta(&mut self, id: u64, remove_method: bool, remove_prio: bool, mark_prio_inactive: bool) {
         if (self.slow_flags & (SLOW_METHODS | SLOW_PRIOS)) == 0 {
             return;
@@ -1188,17 +1188,6 @@ impl StreamRegistry {
     }
 }
 
-const SCHED_SLOT_NONE: u32 = u32::MAX;
-
-#[derive(Clone, Copy, Debug)]
-struct SchedNode {
-    sid: u64,
-    link: IntrusiveLink<u32>,
-    urgency: u8,
-    incremental: bool,
-    blocked: bool,
-}
-
 /// Sans-IO O(1) RFC 9218 §9 HTTP/3 priority scheduler backed by a reusable slab and intrusive urgency buckets (`0..=7`).
 ///
 /// Non-incremental streams (`incremental == false`) are scheduled FIFO within their urgency bucket, while incremental
@@ -1216,11 +1205,7 @@ struct SchedNode {
 /// ```
 #[derive(Clone, Debug)]
 pub struct H3PriorityScheduler {
-    nodes: Vec<SchedNode>,
-    free_head: u32,
-    buckets: UrgencyBuckets<u32>,
-    blocked_count: usize,
-    index: IntMap<u32>,
+    inner: SlabPriorityScheduler<u64>,
 }
 
 impl Default for H3PriorityScheduler {
@@ -1239,156 +1224,73 @@ impl H3PriorityScheduler {
     #[doc = "Creates an empty [`H3PriorityScheduler`] with a caller-supplied 64-bit hash seed for `no_std` collision resistance."]
     #[inline]
     pub const fn with_seed(seed: u64) -> Self {
-        Self { nodes: Vec::new(), free_head: SCHED_SLOT_NONE, buckets: UrgencyBuckets::EMPTY, blocked_count: 0, index: IntMap::with_seed(seed) }
+        Self { inner: SlabPriorityScheduler::with_seed(seed) }
     }
     #[doc = "Returns `true` if no streams are currently tracked (active or blocked)."]
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.inner.is_empty()
     }
     #[doc = "Returns the total number of tracked streams (active plus blocked)."]
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.inner.len()
     }
     #[doc = "Returns the number of currently active (non-blocked) schedulable streams."]
     #[inline(always)]
     pub fn active_len(&self) -> usize {
-        self.index.len().saturating_sub(self.blocked_count)
+        self.inner.active_len()
     }
     #[doc = "Returns `true` if `stream_id` is currently tracked by this scheduler."]
     #[inline(always)]
     pub fn contains(&self, stream_id: u64) -> bool {
-        self.index.contains_key(stream_id)
-    }
-    #[inline(always)]
-    fn link_tail(&mut self, slot: u32, u: usize) {
-        self.buckets.push_back(u, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
-    }
-    #[inline(always)]
-    fn unlink_node(&mut self, slot: u32, u: usize) {
-        self.buckets.unlink(u, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link));
-    }
-    #[inline(always)]
-    fn update_tracked(&mut self, slot: u32, priority: H3Priority) {
-        let u = priority.urgency.min(7);
-        let n = &mut self.nodes[slot as usize];
-        n.incremental = priority.incremental;
-        if n.blocked {
-            n.urgency = u;
-            return;
-        }
-        let old_u = n.urgency;
-        if old_u != u {
-            n.urgency = u;
-            self.unlink_node(slot, old_u as usize);
-            self.link_tail(slot, u as usize);
-        }
+        self.inner.contains(stream_id)
     }
     #[doc = "Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries."]
     #[inline]
     pub fn push(&mut self, stream_id: u64, priority: H3Priority) {
-        if let Some(&slot) = self.index.get(stream_id) {
-            self.update_tracked(slot, priority);
-            return;
-        }
-        let u = priority.urgency.min(7);
-        let node = SchedNode { sid: stream_id, link: IntrusiveLink::EMPTY, urgency: u, incremental: priority.incremental, blocked: false };
-        let slot = if self.free_head != SCHED_SLOT_NONE {
-            let s = self.free_head;
-            self.free_head = self.nodes[s as usize].link.next;
-            self.nodes[s as usize] = node;
-            s
-        } else {
-            let s = self.nodes.len() as u32;
-            self.nodes.push(node);
-            s
-        };
-        self.index.insert(stream_id, slot);
-        self.link_tail(slot, u as usize);
+        self.inner.push(stream_id, priority);
     }
     #[doc = "Queues or reprioritizes `stream_id` using its current RFC 9218 priority from `conn`."]
     #[inline]
     pub fn push_from_connection(&mut self, stream_id: u64, conn: &crate::conn::H3Connection) {
-        self.push(stream_id, conn.stream_priority(stream_id));
+        self.inner.push(stream_id, conn.stream_priority(stream_id));
     }
     #[doc = "Updates an already-tracked `stream_id`'s bucket when its RFC 9218 [`H3Priority`] changes in O(1); untracked or removed streams are ignored."]
     #[inline]
     pub fn reprioritize(&mut self, stream_id: u64, priority: H3Priority) {
-        if let Some(&slot) = self.index.get(stream_id) {
-            self.update_tracked(slot, priority);
-        }
+        let _ = self.inner.reprioritize(stream_id, priority);
     }
     #[doc = "Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse, returning `true` if present."]
     #[inline]
     pub fn remove(&mut self, stream_id: u64) -> bool {
-        let Some(slot) = self.index.remove(stream_id) else {
-            return false;
-        };
-        let n = &mut self.nodes[slot as usize];
-        if n.blocked {
-            n.blocked = false;
-            self.blocked_count = self.blocked_count.saturating_sub(1);
-        } else {
-            let u = n.urgency as usize;
-            self.unlink_node(slot, u);
-        }
-        self.nodes[slot as usize].link.next = self.free_head;
-        self.free_head = slot;
-        true
+        self.inner.remove(stream_id)
     }
     #[doc = "Unlinks flow-control-blocked `stream_id` from active urgency queues in O(1) until [`Self::on_stream_writable`] is called."]
     #[inline]
     pub fn on_stream_blocked(&mut self, stream_id: u64) {
-        let Some(&slot) = self.index.get(stream_id) else {
-            return;
-        };
-        if !self.nodes[slot as usize].blocked {
-            let u = self.nodes[slot as usize].urgency as usize;
-            self.unlink_node(slot, u);
-            self.nodes[slot as usize].blocked = true;
-            self.blocked_count += 1;
-        }
+        let _ = self.inner.mark_blocked(stream_id);
     }
     #[doc = "Re-links a previously blocked `stream_id` into its urgency queue in O(1) when QUIC stream capacity becomes available."]
     #[inline]
     pub fn on_stream_writable(&mut self, stream_id: u64) {
-        let Some(&slot) = self.index.get(stream_id) else {
-            return;
-        };
-        if self.nodes[slot as usize].blocked {
-            let u = self.nodes[slot as usize].urgency as usize;
-            self.nodes[slot as usize].blocked = false;
-            self.blocked_count = self.blocked_count.saturating_sub(1);
-            self.link_tail(slot, u);
-        }
+        let _ = self.inner.mark_unblocked(stream_id);
     }
     #[doc = "Peeks the highest-urgency active `(stream_id, H3Priority)` without rotating incremental buckets."]
     #[inline]
     pub fn peek_next(&self) -> Option<(u64, H3Priority)> {
-        let slot = self.buckets.peek_highest()?;
-        let n = &self.nodes[slot as usize];
-        Some((n.sid, H3Priority { urgency: n.urgency, incremental: n.incremental }))
+        let sid = self.inner.peek_next()?;
+        Some((sid, self.inner.priority(sid)?))
     }
     #[doc = "Selects the next active `(stream_id, H3Priority)` in O(1), rotating incremental streams round-robin and keeping non-incremental streams FIFO."]
     #[inline]
     pub fn next_stream(&mut self) -> Option<(u64, H3Priority)> {
-        let u = self.buckets.highest_urgency()?;
-        let slot = self.buckets.head(u)?;
-        let n = self.nodes[slot as usize];
-        if n.incremental && self.buckets.tail(u) != Some(slot) {
-            self.unlink_node(slot, u);
-            self.link_tail(slot, u);
-        }
-        Some((n.sid, H3Priority { urgency: n.urgency, incremental: n.incremental }))
+        let sid = self.inner.next_stream()?;
+        Some((sid, self.inner.priority(sid)?))
     }
     #[doc = "Removes all tracked streams while retaining allocated slab capacity."]
     #[inline]
     pub fn clear(&mut self) {
-        self.nodes.clear();
-        self.free_head = SCHED_SLOT_NONE;
-        self.buckets = UrgencyBuckets::EMPTY;
-        self.blocked_count = 0;
-        self.index.clear();
+        self.inner.clear();
     }
 }

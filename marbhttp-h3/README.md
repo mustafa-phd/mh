@@ -1,13 +1,13 @@
 # `marbhttp-h3`
 
-Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), Extended CONNECT (RFC 9220), and QUIC packet-header & encryption-level state-machine crate with an optional `tokio-quiche` transport adapter (not a full standalone QUIC transport/TLS stack), integrated with `marbhttp-header-secure`.
+Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), Extended CONNECT (RFC 9220), and QUIC packet-header & encryption-level state-machine crate with optional `tokio-quiche` and pure-Rust `quinn-proto` transport adapters (not a full standalone QUIC transport/TLS stack), integrated with `marbhttp-header-secure`.
 
 ## Architecture
 
 - **`varint`**: RFC 9000 §16 QUIC variable-length integer (`u64` up to `2^62 - 1`) decoder (standard + minimal-length) and encoder.
 - **`quic`**: Full QUIC Long Header (`Initial`, `0-RTT`, `Handshake`, `Retry`, `VersionNegotiation`) and Short Header (`1-RTT`) codecs, `StatelessReset` detector, `CONNECTION_CLOSE` (`0x1c`/`0x1d`) codec, and `QuicLifecycle` state machine (1200B client Initial check, verified-token 3x anti-amplification budget, `h3` ALPN negotiation, `0-RTT` replay guard, key-phase tracking, and connection migration hooks).
 - **`frame`**: RFC 9114 HTTP/3 frame header & typed frame codec (`parse_h3_frame`, `encode_h3_frame`), `SETTINGS` iterator (`H3SettingsIter`, `encode_h3_settings`), RFC 9412 `ORIGIN` (`H3OriginIter`, `encode_h3_origin`), RFC 9218 `PRIORITY_UPDATE` (`H3Priority`, `H3Frame::PriorityUpdateRequest`, `H3Frame::PriorityUpdatePush`), RFC 9297 HTTP/3 Datagrams (`decode_h3_datagram`, `encode_h3_datagram`) & Capsules (`Capsule`/`H3Capsule`, `CapsuleReader`/`H3CapsuleReader`, `decode_capsule`, `encode_capsule`), unidirectional stream types (`UniStreamType`), and strict rejection of reserved HTTP/2 frame/setting IDs. All wire encoders accept `ByteSink` (re-exported alongside `SliceSink`, `SinkOverflow`, `ExtensiblePriority`, `Header`, `HeaderMap`, `RequestHead`, `ResponseHead`, `is_forbidden_trailer_name`, `Span`, `SecureConfig`, `SecureError`, and `H3Framing`).
-- **`masque`**: RFC 9298 (CONNECT-UDP) and RFC 9484 (CONNECT-IP) MASQUE datagram codecs (`decode_masque_datagram`, `encode_masque_datagram`, `decode_h3_masque_datagram`, `encode_h3_masque_datagram`, `masque_max_datagram_payload_size`), zero-copy IP-proxying capsule codecs (`IpCapsule`, `AssignedAddress`, `RequestedAddress`, `IpAddressRange`, `decode_ip_capsule`, `encode_address_assign`, `encode_address_request`, `encode_route_advertisement`), and RFC 6570 URI-template expansion (`expand_connect_udp_template`, `connect_udp_request_headers`, `connect_ip_request_headers`).
+- **`masque`**: RFC 9298 (CONNECT-UDP) and RFC 9484 (CONNECT-IP) MASQUE datagram codecs (`decode_masque_datagram`, `encode_masque_datagram`, `decode_h3_masque_datagram`, `encode_h3_masque_datagram`, `masque_max_datagram_payload_size`), zero-copy IP-proxying capsule codecs (`IpCapsule`, `AssignedAddress`, `RequestedAddress`, `IpAddressRange`, `decode_ip_capsule`, `decode_ip_capsule_raw`, `encode_address_assign`, `encode_address_request`, `encode_route_advertisement`), and RFC 6570 URI-template expansion & parsing (`ConnectUdpTarget`, `expand_connect_udp_template`, `parse_connect_udp_template`, `parse_connect_udp_request`, `connect_udp_request_headers`, `connect_ip_request_headers`, `masque_response_headers`).
 - **`qpack` & `huffman`**: Complete 99-entry RFC 9204 Appendix A static table, contiguous flat-arena dynamic table with capacity/blocked-stream bounds, encoder/decoder stream instruction codecs, 13-bit 2-symbol Huffman codec, zero-per-header-alloc `QpackScratch`, and `no_std` HashDoS seeding (`QpackDynamicTable::with_seed`, `QpackDecoder::with_seed`, `QpackEncoder::with_seed`).
 - **`validate` & `conn`**: End-to-end integration with `marbhttp-header-secure` (`SecureConfig`, CWE-444/CWE-113 smuggling protection, `validate_h3_request`, `validate_h3_response`, `validate_h3_trailers`, `validate_h3_trailers_allowlist`) and HTTP/1.1 wire bridge (`write_http1` / `to_verified_http1`), supporting:
   - **Server & client roles + `no_std` HashDoS seeding** (`H3Role::Server` via `H3Connection::new` / `new_established` / `with_seed` / `with_seed_established`, and `H3Role::Client` via `H3Connection::new_client` / `new_client_established` / `new_client_with_seed` / `new_client_with_seed_established`, with `H3Config::strict()` and `peer_settings_received()`).
@@ -24,6 +24,7 @@ Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_co
 - `alloc`: Explicit `alloc`-only feature for `#![no_std]` targets with an allocator (matching `marbhttp-h2`, `marbhttp-header`, and `marbhttp-body`).
 - `std`: Enables `alloc` and `marbhttp-header-secure/std`.
 - `tokio-quiche`: Opt-in `TokioQuicheTransport` adapter wrapping `&mut tokio_quiche::quic::QuicheConnection` (enables `std`; requires BoringSSL build tools `cmake`, `clang`, `perl`, `go`).
+- `quinn-proto`: Opt-in pure-Rust sans-IO `QuinnProtoTransport` adapter (and `QuinnProtoError`) wrapping `&mut quinn_proto::Connection` (enables `std`; no C/C++ build dependencies).
 
 ## Quickstart
 
@@ -96,7 +97,7 @@ for (id, bytes, f) in str_tr.bidi.drain(..) {
 assert_eq!(statuses, [103, 200]);
 ```
 
-## Integrating with `tokio-quiche`
+## Integrating with `tokio-quiche` or `quinn-proto`
 
 `marbhttp-h3` ships with zero third-party runtime dependencies by default so it compiles offline and in `#![no_std]` environments.
 
@@ -118,6 +119,8 @@ Then wrap your `&mut tokio_quiche::quic::QuicheConnection` in `TokioQuicheTransp
 2. In your `ApplicationOverQuic::process_reads`, call `TokioQuicheTransport::new(qconn).poll_readable(&mut driver, &mut scratch, |ev, conn| { ... })` for O(1) unidirectional/bidirectional stream dispatch.
 3. Emit requests/responses via `driver.send_request(&mut TokioQuicheTransport::new(qconn), ...)` / `send_response` and flush backpressured writes via `driver.flush_pending(&mut TokioQuicheTransport::new(qconn))`.
 
+For a pure-Rust sans-IO QUIC transport with no C/C++ toolchain dependencies, enable `features = ["quinn-proto"]` and wrap `&mut quinn_proto::Connection` in `QuinnProtoTransport::new(conn)` (`marbhttp_h3::transport::QuinnProtoTransport`).
+
 ## Verification
 
 Integration suites live in `tests/conn.rs`, `tests/conformance_and_parity.rs`, `tests/masque.rs`, `tests/push_wt_capsules.rs`, `tests/qpack.rs`, and `tests/transport.rs`:
@@ -126,6 +129,7 @@ Integration suites live in `tests/conn.rs`, `tests/conformance_and_parity.rs`, `
 cargo test -p marbhttp-h3
 cargo test --no-default-features -p marbhttp-h3
 cargo test --no-default-features --features alloc -p marbhttp-h3
+cargo test --features quinn-proto -p marbhttp-h3
 cargo test --features tokio-quiche -p marbhttp-h3
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-h3
 RUSTFLAGS="-C target-cpu=native" cargo test --release -p marbhttp-h3
