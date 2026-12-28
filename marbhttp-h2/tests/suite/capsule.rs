@@ -1,5 +1,5 @@
-use super::common::{enc_frame, ext_connect_pair as setup_ext_connect_pair, open_ext_connect as open_ext_stream};
-use marbhttp_h2::{decode_capsule, encode_capsule, ByteSink, Capsule, CapsuleReader, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, SliceSink, StreamState, CAPSULE_TYPE_DATAGRAM};
+use super::common::{assert_sink_too_small, ext_connect_pair as setup_ext_connect_pair, feed_capsule_collect, open_ext_connect as open_ext_stream, rst_f};
+use marbhttp_h2::{decode_capsule, encode_capsule, Capsule, CapsuleReader, H2Config, H2Connection, H2Error, H2Event, StreamState, CAPSULE_TYPE_DATAGRAM};
 
 fn enc_dgram(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -31,13 +31,7 @@ fn capsule_half_closed_local_eof_complete_and_split() {
     let d2 = send_recv_data(&mut cli, &mut srv, sid, part2, true);
     assert_eq!((srv.stream_state(sid), srv.active_stream_count()), (StreamState::Closed, 0));
 
-    let mut got = Vec::new();
-    srv.feed_capsule_data(sid, &d2, true, |ev, _| {
-        if let H2Event::Capsule { stream_id, capsule } = ev {
-            got.push((stream_id, capsule.capsule_type(), capsule.payload().to_vec()));
-        }
-    })
-    .unwrap();
+    let got = feed_capsule_collect(&mut srv, sid, &d2, true);
     assert_eq!((got, srv.capsule_buffered_bytes()), (vec![(sid, CAPSULE_TYPE_DATAGRAM, b"split-eof-capsule".to_vec())], 0));
     assert_eq!(srv.feed_capsule_data(sid, b"", true, |_, _| {}), Err(H2Error::CapsuleError));
 }
@@ -66,7 +60,7 @@ fn capsule_rst_stream_clears_pending_eof_state_immediately() {
     assert!(srv.capsule_buffered_bytes() > 0);
 
     let _ = send_recv_data(&mut cli, &mut srv, sid, &cap_bytes[4..], true);
-    srv.feed_frame(&enc_frame(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel })).unwrap();
+    srv.feed_frame(&rst_f(sid)).unwrap();
     assert_eq!((srv.capsule_buffered_bytes(), srv.feed_capsule_data(sid, b"", true, |_, _| {})), (0, Err(H2Error::CapsuleError)));
 }
 
@@ -79,9 +73,7 @@ fn capsule_varints_4byte_8byte_is_unknown_and_slicesink_rollback() {
         let mut wire = Vec::new();
         encode_capsule(&cap, &mut wire).unwrap();
         assert_eq!(decode_capsule(&wire, 1024).unwrap(), (cap, wire.len()));
-        let mut tiny = [0u8; 3];
-        let mut sink = SliceSink::new(&mut tiny);
-        assert_eq!((encode_capsule(&cap, &mut sink), sink.len()), (Err(H2Error::BufferTooSmall), 0));
+        assert_sink_too_small(3, |s| encode_capsule(&cap, s));
     }
     assert_eq!(decode_capsule(&[], 1024), Err(H2Error::Incomplete));
     assert_eq!(decode_capsule(&[0x00, 0x05, 1, 2], 1024), Err(H2Error::Incomplete));

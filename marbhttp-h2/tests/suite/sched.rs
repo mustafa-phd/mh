@@ -1,10 +1,22 @@
 //! Consolidated O(1) priority scheduler, stream-table compaction, and urgency-bucket queue tests.
 
-use super::common::{data_f, enc_headers, get4, goaway_f, hdr_f, iws_f, open_stream, rst_f, set_f, wu_f};
-use marbhttp_h2::{ErrorCode, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
+use super::common::{data_f, enc_headers, get4, goaway_f, hdr_f, iws_f, open_stream, post4, post5, rst_f, set1, set_f, srv as default_srv, wu_f, STATUS_200};
+use marbhttp_h2::{ErrorCode, H2Config, H2Connection, H2Event, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
 
 fn srv(max_streams: u32) -> H2Connection {
-    H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(max_streams))
+    H2Connection::new(H2Config::new().with_max_concurrent_streams(max_streams))
+}
+
+fn open_odd(conn: &mut H2Connection, start: u32, count: u32, path: &[u8]) {
+    for i in 0..count {
+        open_stream(conn, start + i * 2, b"GET", path, true);
+    }
+}
+
+fn close_all(conn: &mut H2Connection, sids: impl IntoIterator<Item = u32>) {
+    for sid in sids {
+        conn.close_local(sid);
+    }
 }
 
 fn open_prio(conn: &mut H2Connection, sched: &mut PriorityScheduler, sid: u32, method: &[u8], path: &[u8], end: bool, prio: StreamPriority) {
@@ -33,7 +45,7 @@ fn drain_sorted(sched: &mut PriorityScheduler, conn: &H2Connection) -> Vec<u32> 
 #[test]
 fn stream_table_swap_remove_compaction_and_lazy_queue_parity() {
     let (mut conn, mut out) = (srv(256), Vec::new());
-    let req = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/x"), (b"content-length", b"4")], 0);
+    let req = enc_headers(&post5(b"api.example.com", b"/x", b"content-length", b"4"), 0);
     for i in 0..40u32 {
         let sid = i * 2 + 1;
         assert!(matches!(conn.feed_frame(&hdr_f(sid, false, true, &req)).unwrap().0, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid));
@@ -42,7 +54,7 @@ fn stream_table_swap_remove_compaction_and_lazy_queue_parity() {
     assert_eq!((conn.active_stream_count(), conn.next_writable_stream()), (40, Some(1)));
     assert!(conn.set_stream_priority(31, StreamPriority::new(1, true)) && conn.set_stream_priority(51, StreamPriority::new(1, true)) && conn.set_stream_data_ready(31, true) && conn.set_stream_data_ready(51, true));
     assert_eq!((conn.next_writable_stream(), conn.next_ready_writable_stream()), (Some(31), Some(31)));
-    conn.send_response(31, &[(b":status", b"200")], false, &mut out).unwrap();
+    conn.send_response(31, STATUS_200, false, &mut out).unwrap();
     conn.send_data(31, b"chunk", false, &mut out).unwrap();
     assert_eq!((conn.next_writable_stream(), conn.next_ready_writable_stream()), (Some(51), Some(51)));
     for sid in [3u32, 19, 31, 79, 77, 25, 41, 63] {
@@ -55,7 +67,7 @@ fn stream_table_swap_remove_compaction_and_lazy_queue_parity() {
     conn.feed_frame(&iws_f(32_768)).unwrap();
     assert_eq!(conn.stream_send_window(51), Some(32_768));
 
-    let mut client = H2Connection::new(H2Config::new().with_role(H2Role::Client).with_require_preface(false));
+    let mut client = H2Connection::new_client(H2Config::new());
     let client_req = get4(b"api.example.com", b"/");
     for _ in 0..24 {
         out.clear();
@@ -71,9 +83,9 @@ fn stream_table_swap_remove_compaction_and_lazy_queue_parity() {
 #[test]
 fn o1_stream_table_sparse_inline_and_overflow_sweeps() {
     let (mut cli, mut out, mut sids) = (H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(64)), Vec::new(), Vec::new());
-    let req: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"o1.test"), (b":path", b"/")];
+    let req = post4(b"o1.test", b"/");
     for i in 0..12u32 {
-        let sid = cli.send_request(req, false, &mut out).unwrap();
+        let sid = cli.send_request(&req, false, &mut out).unwrap();
         assert!(cli.has_active_stream(sid));
         cli.set_stream_priority(sid, StreamPriority::new((i % 8) as u8, i.is_multiple_of(2)));
         sids.push(sid);
@@ -86,8 +98,7 @@ fn o1_stream_table_sparse_inline_and_overflow_sweeps() {
     assert_eq!((cli.active_stream_count(), cli.active_streams().len()), (9, 9));
     let mut active: Vec<u32> = cli.active_streams().map(|(id, _)| id).collect();
     active.sort_unstable();
-    let mut expected: Vec<u32> = sids.iter().copied().filter(|id| ![sids[1], sids[3], sids[5]].contains(id)).collect();
-    expected.sort_unstable();
+    let expected: Vec<u32> = sids.iter().copied().filter(|id| ![sids[1], sids[3], sids[5]].contains(id)).collect();
     assert_eq!(active, expected);
     cli.feed_frame(&iws_f(32_768)).unwrap();
     assert!(expected.iter().all(|&sid| cli.stream_send_window(sid) == Some(32_768)) && cli.next_writable_stream().is_some());
@@ -98,14 +109,14 @@ fn o1_stream_table_sparse_inline_and_overflow_sweeps() {
 
 #[test]
 fn priority_scheduler_o1_unlinks_blocked_streams_and_wakes_on_window_update() {
-    let mut client = H2Connection::new(H2Config::new().with_role(H2Role::Client).with_max_local_concurrent_streams(2048));
+    let mut client = H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(2048));
     client.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 2048 }, Setting { id: SettingId::InitialWindowSize, value: 1 }])).unwrap();
     let (mut sched, mut out, mut sids) = (PriorityScheduler::new(), Vec::new(), Vec::with_capacity(128));
-    let req: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/stream")];
+    let req = post4(b"example.com", b"/stream");
     let prio = StreamPriority::new(3, true);
     for i in 0..128 {
         out.clear();
-        let sid = client.send_request(req, false, &mut out).unwrap();
+        let sid = client.send_request(&req, false, &mut out).unwrap();
         client.set_stream_priority(sid, prio);
         sched.push(sid, prio);
         if i < 127 {
@@ -127,17 +138,14 @@ fn priority_scheduler_o1_unlinks_blocked_streams_and_wakes_on_window_update() {
 
 #[test]
 fn urgency_buckets_stream_queues_overflow_compaction_and_priority_order() {
-    let mut conn = H2Connection::new(H2Config::new().with_max_concurrent_streams(64));
+    let mut conn = srv(64);
     for i in 0..16u32 {
         let sid = i * 2 + 1;
         open_stream(&mut conn, sid, b"GET", b"/", true);
-        assert!(conn.set_stream_priority(sid, StreamPriority::new((7 - (i % 8)) as u8, (i & 1) != 0)));
-        assert!(conn.set_stream_data_ready(sid, true));
+        assert!(conn.set_stream_priority(sid, StreamPriority::new((7 - (i % 8)) as u8, (i & 1) != 0)) && conn.set_stream_data_ready(sid, true));
     }
     assert_eq!((conn.next_writable_stream(), conn.next_ready_writable_stream()), (Some(15), Some(15)));
-    for sid in [19u32, 23, 17, 31, 29, 25] {
-        conn.close_local(sid);
-    }
+    close_all(&mut conn, [19, 23, 17, 31, 29, 25]);
     assert_eq!((conn.active_stream_count(), conn.next_writable_stream(), conn.next_ready_writable_stream()), (10, Some(15), Some(15)));
     let mut drained = Vec::new();
     while let Some(sid) = conn.next_writable_stream() {
@@ -170,12 +178,8 @@ fn o1_scheduler_head_close_remap_4000_streams_preserves_fifo() {
 fn o1_lazy_next_writable_stream_at_1024_streams_and_window_updates() {
     const N: u32 = 1_024;
     let mut conn = srv(N + 16);
-    for i in 0..N {
-        open_stream(&mut conn, i * 2 + 1, b"GET", b"/", true);
-    }
-    for _ in 0..10_000 {
-        assert_eq!(conn.next_writable_stream(), Some(1));
-    }
+    open_odd(&mut conn, 1, N, b"/");
+    assert!((0..10_000).all(|_| conn.next_writable_stream() == Some(1)));
     conn.close_local(1);
     assert_eq!(conn.next_writable_stream(), Some(3));
     conn.feed_frame(&iws_f(0)).unwrap();
@@ -218,7 +222,7 @@ fn priority_scheduler_unblocked_burst_gt16_and_freelist_slot_reuse() {
 
 #[test]
 fn priority_scheduler_direct_block_unblock_and_clamped_urgency_gt7() {
-    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut conn = default_srv();
     conn.feed_frame(&iws_f(1)).unwrap();
     let (u1, u6, u8p, u255) = (StreamPriority::new(1, false), StreamPriority::new(6, false), StreamPriority { urgency: 8, incremental: false }, StreamPriority { urgency: 255, incremental: true });
     for (sid, path, p) in [(1, b"/u1".as_slice(), u1), (3, b"/u6", u6), (5, b"/u8", u8p), (7, b"/u255", u255)] {
@@ -232,7 +236,7 @@ fn priority_scheduler_direct_block_unblock_and_clamped_urgency_gt7() {
         sched.push(sid, p);
     }
     let mut out = Vec::new();
-    conn.send_response(1, &[(b":status", b"200")], false, &mut out).unwrap();
+    conn.send_response(1, STATUS_200, false, &mut out).unwrap();
     conn.send_data(1, b"x", false, &mut out).unwrap();
     assert_eq!(conn.stream_send_window(1), Some(0));
 
@@ -258,10 +262,10 @@ fn priority_scheduler_direct_block_unblock_and_clamped_urgency_gt7() {
 
 #[test]
 fn o_active_iteration_after_10k_open_close_cycles() {
-    let mut client = H2Connection::new(H2Config::new().with_role(H2Role::Client).with_require_preface(false).with_max_local_concurrent_streams(2048));
-    client.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 2048 }])).unwrap();
+    let mut client = H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(2048));
+    client.feed_frame(&set1(SettingId::MaxConcurrentStreams, 2048)).unwrap();
     let req = get4(b"o-active.test", b"/");
-    let (resp_200, mut out, mut survivors) = (enc_headers(&[(b":status", b"200")], 0), Vec::new(), Vec::new());
+    let (resp_200, mut out, mut survivors) = (enc_headers(STATUS_200, 0), Vec::new(), Vec::new());
     for wave in 0..100u32 {
         let mut batch = Vec::with_capacity(100);
         for idx in 0..100 {
@@ -319,37 +323,29 @@ fn priority_scheduler_recheck_after_unblocked_ring_overflow_and_iws_bursts() {
 #[test]
 fn stream_table_direct_mapped_sustained_o1_and_collision_cleanup() {
     let mut conn = srv(2048);
-    for i in 0..128u32 {
-        open_stream(&mut conn, i * 2 + 1, b"GET", b"/init", true);
-    }
+    open_odd(&mut conn, 1, 128, b"/init");
     assert_eq!(conn.active_stream_count(), 128);
-    for i in 0..64u32 {
-        conn.close_local(i * 2 + 1);
-    }
+    close_all(&mut conn, (0..64u32).map(|i| i * 2 + 1));
     assert_eq!(conn.active_stream_count(), 64);
 
-    let mut next_sid = 257u32;
     for round in 0..512u32 {
+        let next_sid = 257 + round * 2;
         open_stream(&mut conn, next_sid, b"GET", b"/cycle", true);
         assert_eq!(conn.stream_state(next_sid), StreamState::HalfClosedRemote);
         let old_sid = 129 + round * 2;
         if conn.stream_state(old_sid) != StreamState::Closed {
             conn.close_local(old_sid);
         }
-        next_sid += 2;
     }
     assert_eq!((conn.active_stream_count(), conn.active_streams().count()), (64, 64));
-
     let rem: Vec<u32> = conn.active_streams().map(|(sid, _)| sid).collect();
-    for sid in rem {
-        conn.close_local(sid);
-    }
+    close_all(&mut conn, rem);
     assert_eq!((conn.active_stream_count(), conn.active_streams().count()), (0, 0));
 }
 
 #[test]
 fn stream_table_seeded_dir_hash_strided_bursts_and_fused_scheduler() {
-    let mut conn = H2Connection::with_seed(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256), 0xA5A5_5A5A_1234_5678);
+    let mut conn = H2Connection::with_seed(H2Config::new().with_max_concurrent_streams(256), 0xA5A5_5A5A_1234_5678);
     let mut sched = PriorityScheduler::with_seed(0xA5A5_5A5A_1234_5678);
     let sids: Vec<u32> = (0..48u32)
         .map(|i| {
@@ -360,20 +356,10 @@ fn stream_table_seeded_dir_hash_strided_bursts_and_fused_scheduler() {
         .collect();
     assert!(conn.active_stream_count() == 48 && conn.has_stream_overflow());
     assert_eq!(drain_urgency_ordered(&mut sched, &conn).len(), 48);
-
-    for sid in sids {
-        conn.close_local(sid);
-    }
+    close_all(&mut conn, sids);
     assert!(conn.active_stream_count() == 0 && conn.has_stream_overflow());
-
-    for i in 0..32u32 {
-        let sid = 4097 + i * 2;
-        open_stream(&mut conn, sid, b"GET", b"/reuse", true);
-        assert_eq!(conn.stream_state(sid), StreamState::HalfClosedRemote);
-    }
-    assert_eq!(conn.active_stream_count(), 32);
-    for i in 0..32u32 {
-        conn.close_local(4097 + i * 2);
-    }
+    open_odd(&mut conn, 4097, 32, b"/reuse");
+    assert!((0..32u32).all(|i| conn.stream_state(4097 + i * 2) == StreamState::HalfClosedRemote) && conn.active_stream_count() == 32);
+    close_all(&mut conn, (0..32u32).map(|i| 4097 + i * 2));
     assert!(conn.active_stream_count() == 0 && conn.has_stream_overflow());
 }

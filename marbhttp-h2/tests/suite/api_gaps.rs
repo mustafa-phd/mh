@@ -1,4 +1,4 @@
-use super::common::{assert_sink_too_small, enc_frame, enc_headers, get4, no_pref_cli, no_pref_srv, upg_req};
+use super::common::{assert_sink_too_small, cli, cont_f, enc_headers, get4, pf, pp_f, prio_upd_f, srv, upg_req};
 use marbhttp_h2::{
     decode_base64url_no_pad_into, decode_capsule, decode_http2_settings_into, decode_int, encode_capsule, encode_int, encode_int_into, parse_frame, verify_preface, ByteSink, ErrorCode, ErrorScope, FeedError, Frame,
     FrameHeader, FrameType, H2Capsule, H2CapsuleReader, H2Config, H2Connection, H2Error, H2Event, H2Framing, H2PriorityScheduler, H2Role, PriorityScheduler, RequestHead, ResponseHead, SecureError, Setting, SettingId,
@@ -50,25 +50,22 @@ fn headers_vs_priority_self_dependency_error_scope_asymmetry() {
 
 #[test]
 fn priority_update_push_frame_handling() {
-    let mut srv = no_pref_srv();
-    let wire = enc_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: 2, priority_field_value: b"u=2, i" });
+    let mut srv = srv();
+    let wire = prio_upd_f(true, 2, b"u=2, i");
     let (ev, n) = srv.feed_frame(&wire).unwrap();
     assert_eq!((n, ev, ev.stream_id()), (wire.len(), H2Event::PriorityUpdate { push: true, prioritized_element_id: 2, priority_field_value: b"u=2, i" }, None));
 }
 
 #[test]
 fn split_push_promise_with_continuation_hpack_sync() {
-    let (mut cli, mut out, mut reply) = (no_pref_cli(), Vec::new(), Vec::new());
+    let (mut cli, mut out, mut reply) = (cli(), Vec::new(), Vec::new());
     let sid = cli.send_request(&get4(b"push.test", b"/"), true, &mut out).unwrap();
     let blk = enc_headers(&get4(b"push.test", b"/pushed"), 4096);
     let (p1, p2) = blk.split_at(blk.len() / 2);
-    assert_eq!(cli.feed_frame(&enc_frame(&Frame::PushPromise { stream_id: sid, end_headers: false, promised_stream_id: 2, header_block: p1, pad_len: 0 })).unwrap().0, H2Event::ContinuationPending { stream_id: sid });
-    let cont = enc_frame(&Frame::Continuation { stream_id: sid, end_headers: true, header_block: p2 });
-    let outcome = cli.feed_frame_into(&cont, &mut reply).unwrap();
-    assert_eq!(
-        (outcome.event, parse_frame(&reply, MIN_MAX_FRAME_SIZE).unwrap().0),
-        (H2Event::PushPromiseCancelled { stream_id: sid, promised_stream_id: 2 }, Frame::RstStream { stream_id: 2, error_code: ErrorCode::Cancel })
-    );
+    assert_eq!(cli.feed_frame(&pp_f(sid, false, 2, p1)).unwrap().0, H2Event::ContinuationPending { stream_id: sid });
+    let f2 = cont_f(sid, true, p2);
+    let outcome = cli.feed_frame_into(&f2, &mut reply).unwrap();
+    assert_eq!((outcome.event, pf(&reply).0), (H2Event::PushPromiseCancelled { stream_id: sid, promised_stream_id: 2 }, Frame::RstStream { stream_id: 2, error_code: ErrorCode::Cancel }));
 }
 
 #[test]

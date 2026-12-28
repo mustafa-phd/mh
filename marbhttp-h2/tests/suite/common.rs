@@ -10,16 +10,8 @@ pub fn cli() -> H2Connection {
     H2Connection::new_client(H2Config::new())
 }
 
-pub fn no_pref_srv() -> H2Connection {
-    H2Connection::new(H2Config::new().with_require_preface(false))
-}
-
-pub fn no_pref_cli() -> H2Connection {
-    H2Connection::new_client(H2Config::new().with_require_preface(false))
-}
-
 pub fn cli_srv() -> (H2Connection, H2Connection) {
-    (no_pref_cli(), no_pref_srv())
+    (cli(), srv())
 }
 
 pub fn enc_frame(f: &Frame<'_>) -> Vec<u8> {
@@ -58,6 +50,45 @@ pub fn goaway_f(last_stream_id: u32) -> Vec<u8> {
     enc_frame(&Frame::GoAway { last_stream_id, error_code: ErrorCode::NoError, debug_data: b"" })
 }
 
+pub fn cont_f(stream_id: u32, end_headers: bool, header_block: &[u8]) -> Vec<u8> {
+    enc_frame(&Frame::Continuation { stream_id, end_headers, header_block })
+}
+
+pub fn pp_f(stream_id: u32, end_headers: bool, promised_stream_id: u32, header_block: &[u8]) -> Vec<u8> {
+    enc_frame(&Frame::PushPromise { stream_id, end_headers, promised_stream_id, header_block, pad_len: 0 })
+}
+
+pub fn prio_upd_f(push: bool, prioritized_element_id: u32, priority_field_value: &[u8]) -> Vec<u8> {
+    enc_frame(&Frame::PriorityUpdate { push, prioritized_element_id, priority_field_value })
+}
+
+pub fn enc_raw_settings_hdr(flags: u8, sid: u32, pairs: &[(u16, u32)]) -> Vec<u8> {
+    let len = pairs.len() * 6;
+    let mut out = Vec::with_capacity(9 + len);
+    out.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8, FrameType::Settings.as_u8(), flags]);
+    out.extend_from_slice(&sid.to_be_bytes());
+    for &(id, val) in pairs {
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+    out
+}
+
+pub fn enc_raw_settings(pairs: &[(u16, u32)]) -> Vec<u8> {
+    enc_raw_settings_hdr(0, 0, pairs)
+}
+
+pub fn feed_capsule_collect(srv: &mut H2Connection, sid: u32, data: &[u8], end_stream: bool) -> Vec<(u32, u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    srv.feed_capsule_data(sid, data, end_stream, |e, _| {
+        if let H2Event::Capsule { stream_id, capsule } = e {
+            out.push((stream_id, capsule.capsule_type(), capsule.payload().to_vec()));
+        }
+    })
+    .unwrap();
+    out
+}
+
 pub fn req_f(sid: u32, method: &[u8], path: &[u8], end_stream: bool) -> Vec<u8> {
     let block = enc_headers(&[(b":method", method), (b":scheme", b"https"), (b":authority", b"example.test"), (b":path", path)], 4096);
     hdr_f(sid, end_stream, true, &block)
@@ -69,8 +100,20 @@ pub fn set_f(settings: &[Setting]) -> Vec<u8> {
     out
 }
 
+pub fn set1(id: SettingId, value: u32) -> Vec<u8> {
+    set_f(&[Setting { id, value }])
+}
+
+pub fn send_set1(conn: &mut H2Connection, id: SettingId, value: u32, out: &mut Vec<u8>) -> Result<usize, H2Error> {
+    conn.send_settings(&[Setting { id, value }], out)
+}
+
+pub fn has_hdr(sc: &HeaderBlockScratch, k: &[u8], v: &[u8]) -> bool {
+    sc.iter().any(|(a, b)| a == k && b == v)
+}
+
 pub fn iws_f(value: u32) -> Vec<u8> {
-    set_f(&[Setting { id: SettingId::InitialWindowSize, value }])
+    set1(SettingId::InitialWindowSize, value)
 }
 
 pub fn set_ack_f() -> Vec<u8> {
