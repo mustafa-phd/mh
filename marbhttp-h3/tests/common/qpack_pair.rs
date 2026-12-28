@@ -13,12 +13,18 @@ impl QpackPair {
         Self { enc: QpackEncoder::new(cap, huff), dec: QpackDecoder::new(cap, max_blocked), es: Vec::new(), sc: QpackScratch::new() }
     }
 
+    pub fn sync_es(&mut self) {
+        if !self.es.is_empty() {
+            self.dec.feed_encoder_stream(&self.es).unwrap();
+            self.es.clear();
+        }
+    }
+
     pub fn rt(&mut self, hdrs: &[(&[u8], &[u8])], use_es: bool) -> (Vec<u8>, u64) {
         let mut wire = Vec::new();
         self.enc.encode_field_section(hdrs, &mut wire, use_es.then_some(&mut self.es));
-        if use_es && !self.es.is_empty() {
-            self.dec.feed_encoder_stream(&self.es).unwrap();
-            self.es.clear();
+        if use_es {
+            self.sync_es();
         }
         let ric = self.dec.decode_field_section(&wire, &mut self.sc, 65_536).unwrap();
         (wire, ric)

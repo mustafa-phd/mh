@@ -854,15 +854,20 @@ impl StreamRegistry {
         }
     }
     #[inline]
-    pub(crate) fn clear_priority(&mut self, id: u64) {
-        if (self.slow_flags & SLOW_PRIOS) != 0
+    fn clear_slow_table<T: Copy>(&mut self, flag: u8, id: u64, table: impl FnOnce(&mut SlowStreamMaps) -> &mut InactiveLruTable<T>) {
+        if (self.slow_flags & flag) != 0
             && let Some(s) = self.slow.as_deref_mut()
         {
-            s.priorities.remove(id);
-            if s.priorities.is_empty() {
-                self.slow_flags &= !SLOW_PRIOS;
+            let tbl = table(s);
+            tbl.remove(id);
+            if tbl.is_empty() {
+                self.slow_flags &= !flag;
             }
         }
+    }
+    #[inline]
+    pub(crate) fn clear_priority(&mut self, id: u64) {
+        self.clear_slow_table(SLOW_PRIOS, id, |s| &mut s.priorities);
     }
     #[inline]
     pub(crate) fn register_request_method(&mut self, id: u64, method: RequestMethod, cap: usize) {
@@ -878,14 +883,7 @@ impl StreamRegistry {
     }
     #[inline]
     pub(crate) fn clear_request_method(&mut self, id: u64) {
-        if (self.slow_flags & SLOW_METHODS) != 0
-            && let Some(s) = self.slow.as_deref_mut()
-        {
-            s.request_methods.remove(id);
-            if s.request_methods.is_empty() {
-                self.slow_flags &= !SLOW_METHODS;
-            }
-        }
+        self.clear_slow_table(SLOW_METHODS, id, |s| &mut s.request_methods);
     }
     #[inline]
     pub(crate) fn record_priority(&mut self, id: u64, prio: H3Priority, override_existing: bool, cap: usize, qpack_blocked: bool) {

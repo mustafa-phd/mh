@@ -2,59 +2,37 @@ mod common;
 #[path = "common/wt.rs"]
 mod wt;
 
-struct DriverPair {
-    c: marbhttp_h3::H3TransportDriver,
-    ct: common::MockTransport,
-    s: marbhttp_h3::H3TransportDriver,
-    st: common::MockTransport,
+use common::{req4, req5};
+use wt::{wt_settings, DriverPair};
+
+fn ext_connect_req<'a>(proto: &'a [u8], auth: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 5] {
+    [(b":method", b"CONNECT"), (b":protocol", proto), (b":scheme", b"https"), (b":authority", auth), (b":path", path)]
 }
-impl DriverPair {
-    fn new(cfg: marbhttp_h3::H3Config) -> Self {
-        let (c, ct, s, st) = wt::setup_driver_pair(cfg, cfg);
-        Self { c, ct, s, st }
-    }
-    fn wt(max_sessions: u64) -> Self {
-        let mut p = Self::new(wt::wt_cfg(max_sessions));
-        p.open_wt(0, b"wt.example.com", b"/wt");
-        assert!(p.s.connection().is_webtransport_session(0) && p.c.connection().is_webtransport_session(0));
-        p.clear_io();
-        p
-    }
-    fn open_wt(&mut self, sid: u64, host: &[u8], path: &[u8]) {
-        wt::open_wt_session(&mut self.c, &mut self.ct, &mut self.s, &mut self.st, sid, host, path);
-    }
-    fn clear_io(&mut self) {
-        self.ct.bidi.clear();
-        self.ct.uni.clear();
-        self.st.bidi.clear();
-        self.st.uni.clear();
-    }
-    fn c2s_bidi(&mut self, sid: u64, fin: bool) {
-        let w = common::bidi_stream(&self.ct.bidi, sid).0;
-        common::feed_bidi_ok(&mut self.s, &mut self.st, sid, &w, fin).unwrap();
-    }
-    fn s2c_bidi(&mut self, sid: u64, fin: bool) {
-        let w = common::bidi_stream(&self.st.bidi, sid).0;
-        common::feed_bidi_ok(&mut self.c, &mut self.ct, sid, &w, fin).unwrap();
-    }
-    fn attach_wt_children(&mut self, session_id: u64) {
-        self.c.open_webtransport_uni_stream(&mut self.ct, 6, session_id).unwrap();
-        self.c.send_webtransport_uni_data(&mut self.ct, 6, b"c-uni", false).unwrap();
-        common::feed_uni_ok(&mut self.s, &mut self.st, 6, &common::uni_bytes(&self.ct.uni, 6), false).unwrap();
-        self.s.open_webtransport_uni_stream(&mut self.st, 7, session_id).unwrap();
-        self.s.send_webtransport_uni_data(&mut self.st, 7, b"s-uni", false).unwrap();
-        common::feed_uni_ok(&mut self.c, &mut self.ct, 7, &common::uni_bytes(&self.st.uni, 7), false).unwrap();
-        self.c.open_webtransport_bidi_stream(&mut self.ct, 4, session_id).unwrap();
-        self.c.send_webtransport_bidi_data(&mut self.ct, 4, b"c-bidi", false).unwrap();
-        self.c2s_bidi(4, false);
-        self.s.open_webtransport_bidi_stream(&mut self.st, 1, session_id).unwrap();
-        self.s.send_webtransport_bidi_data(&mut self.st, 1, b"s-bidi", false).unwrap();
-        self.s2c_bidi(1, false);
-        self.ct.resets.clear();
-        self.ct.stopped.clear();
-        self.st.resets.clear();
-        self.st.stopped.clear();
-    }
+fn mk_raw_cap(ty: u64, len: u64, body: &[u8]) -> Vec<u8> {
+    let mut o = Vec::new();
+    marbhttp_h3::encode_varint_vec(ty, &mut o).unwrap();
+    marbhttp_h3::encode_varint_vec(len, &mut o).unwrap();
+    o.extend_from_slice(body);
+    o
+}
+
+fn attach_wt_children(p: &mut DriverPair, session_id: u64) {
+    p.c.open_webtransport_uni_stream(&mut p.ct, 6, session_id).unwrap();
+    p.c.send_webtransport_uni_data(&mut p.ct, 6, b"c-uni", false).unwrap();
+    common::feed_uni_ok(&mut p.s, &mut p.st, 6, &common::uni_bytes(&p.ct.uni, 6), false).unwrap();
+    p.s.open_webtransport_uni_stream(&mut p.st, 7, session_id).unwrap();
+    p.s.send_webtransport_uni_data(&mut p.st, 7, b"s-uni", false).unwrap();
+    common::feed_uni_ok(&mut p.c, &mut p.ct, 7, &common::uni_bytes(&p.st.uni, 7), false).unwrap();
+    p.c.open_webtransport_bidi_stream(&mut p.ct, 4, session_id).unwrap();
+    p.c.send_webtransport_bidi_data(&mut p.ct, 4, b"c-bidi", false).unwrap();
+    p.c2s_bidi(4, false);
+    p.s.open_webtransport_bidi_stream(&mut p.st, 1, session_id).unwrap();
+    p.s.send_webtransport_bidi_data(&mut p.st, 1, b"s-bidi", false).unwrap();
+    p.s2c_bidi(1, false);
+    p.ct.resets.clear();
+    p.ct.stopped.clear();
+    p.st.resets.clear();
+    p.st.stopped.clear();
 }
 fn assert_wt_children_aborted(tr: &common::MockTransport, gone: marbhttp_h3::H3ErrorCode, is_server: bool) {
     let (stopped_uni, reset_uni) = if is_server { (6, 7) } else { (7, 6) };
@@ -62,10 +40,6 @@ fn assert_wt_children_aborted(tr: &common::MockTransport, gone: marbhttp_h3::H3E
 }
 fn bidi_write_order(tr: &common::MockTransport) -> Vec<u64> {
     tr.bidi.iter().map(|(id, _, _)| *id).collect()
-}
-fn wt_settings(max_sessions: u64) -> Vec<u8> {
-    use marbhttp_h3::H3SettingId::{EnableConnectProtocol, EnableWebTransport, H3Datagram, WebTransportMaxSessions};
-    common::mk_settings(&[common::setting(EnableConnectProtocol, 1), common::setting(H3Datagram, 1), common::setting(EnableWebTransport, 1), common::setting(WebTransportMaxSessions, max_sessions)])
 }
 fn mk_wt_uni(session_id: u64, payload: &[u8]) -> Vec<u8> {
     let mut o = Vec::new();
@@ -146,8 +120,7 @@ mod priority_origin {
     fn server_priority_override_reprioritization_and_rfc9218_response_merging() {
         let mut p = DriverPair::new(H3Config::new());
         for (sid, path, pri) in [(0u64, b"/a".as_slice(), b"u=5, i".as_slice()), (4, b"/b", b"u=2")] {
-            let req = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"prio.example.com"), (b":path", path), (b"priority", pri)];
-            p.c.send_request(&mut p.ct, sid, &req, None, true).unwrap();
+            p.c.send_request(&mut p.ct, sid, &crate::req5(b"GET", b"prio.example.com", path, b"priority", pri), None, true).unwrap();
             p.c2s_bidi(sid, true);
         }
         assert_eq!((p.s.connection().stream_priority(0), p.s.connection().stream_priority(4)), (H3Priority::new(5, true), H3Priority::new(2, false)));
@@ -357,7 +330,7 @@ mod push_wt {
         let (mut client, mut server, settings) = (cli(), srv(), mk_settings_frame(&[]));
         client.feed_control_frame(&settings).unwrap();
         server.feed_control_frame(&settings).unwrap();
-        let promised_req = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"cdn.example.com"), (b":path", b"/assets/app.js")];
+        let promised_req = crate::req4(b"GET", b"cdn.example.com", b"/assets/app.js");
         assert_eq!(server.encode_push_promise(0, 0, &promised_req, &mut Vec::new(), None), Err(H3Error::IdError));
         let err = client.feed_request_frame(0, &mk_push_promise_frame(0, &promised_req), false).unwrap_err();
         assert_eq!((err, err.h3_error_code()), (H3Error::IdError, H3ErrorCode::IdError));
@@ -381,7 +354,7 @@ mod push_wt {
             let e = client.feed_request_frame(0, bad_wire, false).unwrap_err();
             assert_eq!((e, e.h3_error_code()), (H3Error::IdError, H3ErrorCode::IdError));
         }
-        let bad_req = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"cdn.example.com"), (b":path", b"/bad"), (b"connection", b"keep-alive")];
+        let bad_req = crate::req5(b"GET", b"cdn.example.com", b"/bad", b"connection", b"keep-alive");
         assert_eq!(client.feed_request_frame(0, &mk_push_promise_frame(2, &bad_req), false).unwrap_err().h3_error_code(), H3ErrorCode::MessageError);
         let srv_err = server.feed_request_frame(0, &pp_wire, false).unwrap_err();
         assert_eq!((srv_err, srv_err.h3_error_code()), (H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected));
@@ -433,7 +406,7 @@ mod push_wt {
         })
         .unwrap();
         assert_eq!(ctrl_evs, vec![("max", 3), ("cancel", 2)]);
-        let promised_req = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"push.example.com"), (b":path", b"/style.css")];
+        let promised_req = crate::req4(b"GET", b"push.example.com", b"/style.css");
         assert_eq!((p.s.send_push_promise(&mut p.st, 0, 2, &promised_req), p.s.open_push_stream(&mut p.st, 7, 2)), (Err(H3Error::IdError), Err(H3Error::IdError)));
         p.s.send_push_promise(&mut p.st, 0, 1, &promised_req).unwrap();
         p.s.open_push_stream(&mut p.st, 7, 1).unwrap();
@@ -528,10 +501,7 @@ mod push_wt {
             (encode_close_webtransport_session(1, &[0xff, 0xfe], &mut Vec::new()), encode_close_webtransport_session(1, &[b'a'; MAX_WEBTRANSPORT_CLOSE_MSG_LEN + 1], &mut Vec::new())),
             (Err(H3Error::FrameError), Err(H3Error::FrameError))
         );
-        let mut bad_drain = Vec::new();
-        encode_varint_vec(CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION, &mut bad_drain).unwrap();
-        encode_varint_vec(1, &mut bad_drain).unwrap();
-        bad_drain.push(0x00);
+        let bad_drain = crate::mk_raw_cap(CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION, 1, &[0x00]);
         assert_eq!((decode_webtransport_capsule(&bad_drain, 64), CapsuleReader::new(64).feed_webtransport(&bad_drain, |_| {})), (Err(H3Error::FrameError), Err(H3Error::FrameError)));
     }
 
@@ -546,27 +516,19 @@ mod push_wt {
         let mut resp = Vec::new();
         srv.encode_headers(0, &[(b":status".as_slice(), b"200".as_slice())], &mut resp, None).unwrap();
         assert!(srv.is_webtransport_session(0));
-        // Malformed capsule inside DATA returns stream-scoped CapsuleError.
-        let mut bad_drain = Vec::new();
-        encode_varint_vec(CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION, &mut bad_drain).unwrap();
-        encode_varint_vec(1, &mut bad_drain).unwrap();
-        bad_drain.push(0);
+        let bad_drain = crate::mk_raw_cap(CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION, 1, &[0]);
         assert_eq!(srv.feed_capsule_data(0, &bad_drain, false, |_, _| {}), Err(H3Error::CapsuleError));
-        // Valid CLOSE_WEBTRANSPORT_SESSION + trailing bytes in same frame returns CapsuleError.
         let mut close_plus_trail = Vec::new();
         encode_close_webtransport_session(0, b"bye", &mut close_plus_trail).unwrap();
         encode_drain_webtransport_session(&mut close_plus_trail).unwrap();
         assert_eq!(srv.feed_capsule_data(0, &close_plus_trail, false, |_, _| {}), Err(H3Error::CapsuleError));
-        // Open a second WT session (sid=4), close it cleanly, then verify non-empty DATA is rejected while clean 0-byte FIN succeeds.
         srv.feed_request_frame(4, &req, false).unwrap();
         resp.clear();
         srv.encode_headers(4, &[(b":status".as_slice(), b"200".as_slice())], &mut resp, None).unwrap();
-        let mut close_only = Vec::new();
+        let (mut close_only, mut saw_close) = (Vec::new(), false);
         encode_close_webtransport_session(7, b"ok", &mut close_only).unwrap();
-        let mut saw_close = false;
         srv.feed_capsule_data(4, &close_only, false, |ev, _| saw_close |= matches!(ev, H3Event::WebTransportSessionClose { session_id: 4, error_code: 7, .. })).unwrap();
         assert!(saw_close && srv.feed_capsule_data(4, b"nope", false, |_, _| {}) == Err(H3Error::CapsuleError) && srv.feed_capsule_data(4, b"", true, |_, _| {}).is_ok());
-        // Outbound uni stream purged when session closes via driver.
         let (mut sdrv, mut str_tr) = drv_tr(srv_cfg(cfg));
         sdrv.connection_mut().feed_control_frame(&wt_sw).unwrap();
         feed_bidi_ok(&mut sdrv, &mut str_tr, 0, &req, false).unwrap();
@@ -578,7 +540,7 @@ mod push_wt {
 
     #[test]
     fn wave26d3_push_goaway_bounds_and_extended_connect_protocol_gating() {
-        let ws_req = mk_headers_frame(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example"), (b":path", b"/chat")]);
+        let ws_req = mk_headers_frame(&crate::ext_connect_req(b"websocket", b"ws.example", b"/chat"));
         assert_eq!(srv().feed_request_frame(0, &ws_req, false), Err(H3Error::InvalidPseudoHeader));
 
         let mut s = srv();
@@ -704,7 +666,7 @@ mod wt_capsules_parity {
         let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
         let mut client = mk_blocked_cli(cfg, 8);
         let (mut enc, mut es, mut pp_fs, mut resp_fs) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new());
-        enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cdn.blocked.test"), (b":path", b"/style.css"), (b"x-push-tag", b"v42")], &mut pp_fs, Some(&mut es));
+        enc.encode_field_section(&crate::req5(b"GET", b"cdn.blocked.test", b"/style.css", b"x-push-tag", b"v42"), &mut pp_fs, Some(&mut es));
         enc.encode_field_section(&[(b":status", b"200"), (b"x-resp-tag", b"ok99")], &mut resp_fs, Some(&mut es));
         let (pp_wire, resp_wire) = (mk_frame(&H3Frame::PushPromise { push_id: 0, encoded_field_section: &pp_fs }), mk_hdrs_raw(&resp_fs));
         assert!(matches!(client.feed_response_frame(0, &pp_wire, false).unwrap().0, H3Event::HeadersBlocked { stream_id: 0 }));
@@ -756,31 +718,25 @@ mod wt_capsules_parity {
         let (mut enc, mut es1, mut hdr_fs, mut es2, mut trl_fs) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         enc.encode_field_section(&[(b":status", b"200"), (b"x-push-hdr", b"dyn-val")], &mut hdr_fs, Some(&mut es1));
         enc.encode_field_section(&[(b"x-push-trailer", b"done")], &mut trl_fs, Some(&mut es2));
-        assert!(matches!(client.feed_push_frame(15, &mk_hdrs_raw(&hdr_fs), false).unwrap().0, H3Event::HeadersBlocked { stream_id: 15 }));
-        assert!(client.is_stream_blocked(15));
+        assert!(matches!(client.feed_push_frame(15, &mk_hdrs_raw(&hdr_fs), false).unwrap().0, H3Event::HeadersBlocked { stream_id: 15 }) && client.is_stream_blocked(15));
         client.feed_qpack_encoder_stream(&es1).unwrap();
-        match client.poll_unblocked().unwrap().unwrap() {
-            H3Event::PushHeaders { stream_id: 15, push_id: 0, head, fin: false } => {
-                assert_eq!(head.status, 200);
-                assert!(client.header_scratch().iter().any(|(k, v)| k == b"x-push-hdr" && v == b"dyn-val"));
-            }
-            other => panic!("expected PushHeaders, got {other:?}"),
-        }
+        assert!(
+            matches!(client.poll_unblocked().unwrap().unwrap(), H3Event::PushHeaders { stream_id: 15, push_id: 0, head, fin: false } if head.status == 200)
+                && client.header_scratch().iter().any(|(k, v)| k == b"x-push-hdr" && v == b"dyn-val")
+        );
         assert!(matches!(client.feed_push_frame(15, &mk_data(b"js-body"), false).unwrap().0, H3Event::PushData { stream_id: 15, push_id: 0, data: b"js-body", fin: false }));
         assert!(matches!(client.feed_push_frame(15, &mk_hdrs_raw(&trl_fs), true).unwrap().0, H3Event::HeadersBlocked { stream_id: 15 }));
         client.feed_qpack_encoder_stream(&es2).unwrap();
         assert!(matches!(client.poll_unblocked().unwrap().unwrap(), H3Event::PushTrailers { stream_id: 15, push_id: 0 }));
         client.encode_goaway(1, &mut Vec::new()).unwrap();
         assert!(client.is_drained());
-
         let (mut cdrv, mut ctr) = mk_blocked_cdrv(cfg, 8);
         feed_bidi_ok(&mut cdrv, &mut ctr, 0, &mk_frame(&H3Frame::PushPromise { push_id: 1, encoded_field_section: &pp_static }), false).unwrap();
         let (mut enc_drv, mut es_all, mut h103, mut h200, mut trl) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         enc_drv.encode_field_section(&[(b":status", b"103"), (b"link", b"</x.css>; rel=preload")], &mut h103, Some(&mut es_all));
         enc_drv.encode_field_section(&[(b":status", b"200"), (b"x-cdn", b"edge-1")], &mut h200, Some(&mut es_all));
         enc_drv.encode_field_section(&[(b"x-digest", b"sha256")], &mut trl, Some(&mut es_all));
-        let push_wire = crate::mk_push_uni(1, &[&mk_hdrs_raw(&h103), &mk_hdrs_raw(&h200), &mk_data(b"hello push"), &mk_hdrs_raw(&trl)]);
-        let mut events = Vec::new();
+        let (push_wire, mut events) = (crate::mk_push_uni(1, &[&mk_hdrs_raw(&h103), &mk_hdrs_raw(&h200), &mk_data(b"hello push"), &mk_hdrs_raw(&trl)]), Vec::new());
         feed_uni(&mut cdrv, &mut ctr, 19, &push_wire, true, |ev, _| match ev {
             H3Event::HeadersBlocked { stream_id: 19 } => events.push("blocked"),
             other => panic!("unexpected: {other:?}"),
@@ -796,7 +752,6 @@ mod wt_capsules_parity {
         })
         .unwrap();
         assert_eq!(events, vec!["blocked", "103", "200", "data", "trailers"]);
-
         let (mut es_c, mut fs_c) = (Vec::new(), Vec::new());
         enc_drv.encode_field_section(&[(b":status", b"200"), (b"x-cancel", b"yes")], &mut fs_c, Some(&mut es_c));
         assert!(!es_c.is_empty());
@@ -804,9 +759,8 @@ mod wt_capsules_parity {
         feed_uni_ok(&mut cdrv, &mut ctr, 23, &crate::mk_push_uni(2, &[&mk_hdrs_raw(&fs_c)]), false).unwrap();
         assert!(cdrv.connection().is_stream_blocked(23));
         cdrv.process_event(&mut ctr, TransportEvent::UniStreamClosed { stream_id: 23 }, |_, _| {}).unwrap();
-        assert!(!cdrv.connection().is_stream_blocked(23));
         cdrv.send_goaway(&mut ctr, 3).unwrap();
-        assert!(cdrv.connection().is_drained());
+        assert!(!cdrv.connection().is_stream_blocked(23) && cdrv.connection().is_drained());
     }
 
     #[test]
@@ -817,7 +771,7 @@ mod wt_capsules_parity {
             assert!(p.s.connection().is_drained());
         };
         let mut p = DriverPair::wt(4);
-        p.attach_wt_children(0);
+        crate::attach_wt_children(&mut p, 0);
         p.s.close_webtransport_session(&mut p.st, 0);
         assert_wt_children_aborted(&p.st, gone, true);
         assert!(!p.s.connection().is_webtransport_session(0));
@@ -829,7 +783,7 @@ mod wt_capsules_parity {
         check_srv_drained(&mut p);
 
         let mut p = DriverPair::wt(4);
-        p.attach_wt_children(0);
+        crate::attach_wt_children(&mut p, 0);
         p.c.send_capsule(&mut p.ct, 0, &Capsule::CloseWebTransportSession { error_code: 7, message: b"bye" }, true).unwrap();
         assert_wt_children_aborted(&p.ct, gone, false);
         assert!(!p.c.connection().is_webtransport_session(0));
@@ -846,7 +800,7 @@ mod wt_capsules_parity {
 
         for mode in 0..3u8 {
             let mut p = DriverPair::wt(4);
-            p.attach_wt_children(0);
+            crate::attach_wt_children(&mut p, 0);
             match mode {
                 0 => feed_bidi_ok(&mut p.s, &mut p.st, 0, &[], true).unwrap(),
                 1 => p.s.process_event(&mut p.st, TransportEvent::BidiStreamReset { stream_id: 0, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}).unwrap(),
@@ -888,8 +842,7 @@ mod wt_capsules_parity {
     #[test]
     fn inbound_extended_connect_capsules_conn_and_driver() {
         let mut p = DriverPair::new(H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true));
-        let udp_req =
-            [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"connect-udp"), (b":scheme", b"https"), (b":authority", b"masque.example.com"), (b":path", b"/.well-known/masque/udp/192.0.2.6/443/")];
+        let udp_req = crate::ext_connect_req(b"connect-udp", b"masque.example.com", b"/.well-known/masque/udp/192.0.2.6/443/");
         p.c.send_request(&mut p.ct, 0, &udp_req, None, false).unwrap();
         p.c2s_bidi(0, false);
         assert!(p.s.connection().is_extended_connect_stream(0));
@@ -1018,11 +971,7 @@ mod security_dos_and_uni_isolation {
             drv.send_response(&mut tr, sid, &[(b":status", b"200")], None, false).unwrap();
         }
         assert_eq!((drv.connection().capsule_buffered_bytes(), drv.buffered_stream_bytes()), (0, 0));
-        let mut partial_cap = Vec::new();
-        encode_varint_vec(0x00, &mut partial_cap).unwrap();
-        encode_varint_vec(500, &mut partial_cap).unwrap();
-        partial_cap.extend_from_slice(&[0xaa; 400]);
-        let partial_data_frame = mk_data(&partial_cap);
+        let partial_data_frame = mk_data(&crate::mk_raw_cap(0x00, 500, &[0xaa; 400]));
         feed_bidi_ok(&mut drv, &mut tr, 0, &partial_data_frame, false).unwrap();
         assert_eq!((drv.connection().capsule_buffered_bytes(), drv.buffered_stream_bytes()), (400, 400));
         feed_bidi_ok(&mut drv, &mut tr, 4, &partial_data_frame, false).unwrap();
@@ -1238,8 +1187,7 @@ mod security_dos_and_uni_isolation {
         cli_wt.feed_request_frame(0, &mk_hdrs(&[(b":status", b"403")]), true).unwrap();
         assert!(cli_wt.is_drained());
 
-        let ext_req = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"connect-udp"), (b":scheme", b"https"), (b":authority", b"udp.example"), (b":path", b"/.well-known/masque/udp/192.0.2.6/443/")];
-        let mut cli_ext = mk_pending(&ext_req);
+        let mut cli_ext = mk_pending(&crate::ext_connect_req(b"connect-udp", b"udp.example", b"/.well-known/masque/udp/192.0.2.6/443/"));
         cli_ext.reset_request_stream(0);
         assert!(cli_ext.is_drained());
     }
@@ -1331,11 +1279,9 @@ mod security_dos_and_uni_isolation {
         for (id, exp) in [(H3SettingId::WtEnabled, 1), (H3SettingId::WtMaxSessions, 4), (H3SettingId::WtInitialMaxData, 16), (H3SettingId::WtInitialMaxStreamsUni, 1), (H3SettingId::WtInitialMaxStreamsBidi, 1)] {
             assert_eq!(cli_c.peer_setting(id.as_u64()), Some(exp));
         }
-
         assert_eq!(encode_h3_settings(&[setting(H3SettingId::WtEnabled, 2)], &mut Vec::new()), Err(H3Error::SettingsError));
         assert_eq!(cli_cfg(d15_cfg).feed_control_frame(&crate::mk_raw_setting_frame(H3SettingId::WtEnabled, 2)), Err(H3Error::SettingsError));
         assert_eq!(cli_cfg(d15_cfg).feed_control_frame(&mk_settings(&[setting(H3SettingId::WtInitialMaxData, 16), setting(H3SettingId::WtInitialMaxData, 32)])), Err(H3Error::SettingsError));
-
         let mut zc = cli_cfg(d15_cfg);
         zc.restore_zero_rtt_settings(PeerSettings::new().with_wt_enabled(true).with_wt_max_sessions(4).with_wt_initial_max_data(32).with_wt_initial_max_streams_uni(2).with_wt_initial_max_streams_bidi(2)).unwrap();
         let down = mk_settings(&[
@@ -1346,7 +1292,6 @@ mod security_dos_and_uni_isolation {
             setting(H3SettingId::WtInitialMaxStreamsBidi, 2),
         ]);
         assert_eq!(zc.feed_control_frame(&down), Err(H3Error::SettingsError));
-
         let caps = [
             Capsule::WtMaxData { max_data: 4096 },
             Capsule::WtMaxStreamsBidi { max_streams: 12 },
@@ -1356,44 +1301,31 @@ mod security_dos_and_uni_isolation {
             Capsule::WtStreamsBlockedUni { limit: 8 },
         ];
         let (mut cap_wire, mut pos) = (Vec::new(), 0);
-        for c in &caps {
+        caps.iter().for_each(|c| {
             encode_capsule(c, &mut cap_wire).unwrap();
-        }
+        });
         for exp in &caps {
             let (got, n) = decode_webtransport_capsule(&cap_wire[pos..], 1024).unwrap();
             assert_eq!(got, *exp);
             pos += n;
         }
-        assert_eq!(pos, cap_wire.len());
-        let mut bad_fc = Vec::new();
-        encode_varint_vec(CAPSULE_TYPE_WT_MAX_DATA, &mut bad_fc).unwrap();
-        encode_varint_vec(2, &mut bad_fc).unwrap();
-        bad_fc.extend_from_slice(&[0x01, 0xff]);
-        assert_eq!(decode_webtransport_capsule(&bad_fc, 64), Err(H3Error::CapsuleError));
+        assert_eq!((pos, decode_webtransport_capsule(&crate::mk_raw_cap(CAPSULE_TYPE_WT_MAX_DATA, 2, &[0x01, 0xff]), 64)), (cap_wire.len(), Err(H3Error::CapsuleError)));
         for h2_id in [0x190b_4d3eu64, 0x190b_4d42] {
-            let (mut h2_wire, mut reenc) = (Vec::new(), Vec::new());
-            encode_varint_vec(h2_id, &mut h2_wire).unwrap();
-            encode_varint_vec(0, &mut h2_wire).unwrap();
-            assert_eq!(decode_webtransport_capsule(&h2_wire, 64), Err(H3Error::CapsuleError));
-            assert_eq!(decode_capsule(&h2_wire, 64).unwrap().0, Capsule::Unknown { capsule_type: h2_id, value: b"" });
+            let (h2_wire, mut reenc) = (crate::mk_raw_cap(h2_id, 0, &[]), Vec::new());
+            assert_eq!((decode_webtransport_capsule(&h2_wire, 64), decode_capsule(&h2_wire, 64).unwrap().0), (Err(H3Error::CapsuleError), Capsule::Unknown { capsule_type: h2_id, value: b"" }));
             encode_capsule(&Capsule::Unknown { capsule_type: h2_id, value: b"" }, &mut reenc).unwrap();
             assert_eq!(reenc, h2_wire);
         }
-
         let mut p = DriverPair::new(d15_cfg);
-        let wt_req_d15 = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"webtransport-h3"), (b":scheme", b"https"), (b":authority", b"wt15.example"), (b":path", b"/s")];
-        p.c.send_request(&mut p.ct, 0, &wt_req_d15, None, false).unwrap();
+        p.c.send_request(&mut p.ct, 0, &crate::ext_connect_req(b"webtransport-h3", b"wt15.example", b"/s"), None, false).unwrap();
         p.c2s_bidi(0, false);
         p.s.send_response(&mut p.st, 0, &[(b":status", b"200")], None, false).unwrap();
         p.s2c_bidi(0, false);
-        assert!(p.s.connection().is_webtransport_session(0) && p.c.connection().is_webtransport_session(0));
-        assert_eq!(p.c.connection().webtransport_flow_control(0).map(|f| f.peer_max_data), Some(16));
-
+        assert!(p.s.connection().is_webtransport_session(0) && p.c.connection().is_webtransport_session(0) && p.c.connection().webtransport_flow_control(0).map(|f| f.peer_max_data) == Some(16));
         p.c.open_webtransport_uni_stream(&mut p.ct, 6, 0).unwrap();
         assert_eq!(p.c.open_webtransport_uni_stream(&mut p.ct, 10, 0), Err(H3Error::MaxConcurrentStreamsExceeded));
         p.c.send_webtransport_uni_data(&mut p.ct, 6, b"0123456789ab", false).unwrap();
         assert_eq!(p.c.send_webtransport_uni_data(&mut p.ct, 6, b"overflow", false), Err(H3Error::BodyTooLarge));
-
         let s0_before = bidi_stream(&p.st.bidi, 0).0.len();
         for cap in [Capsule::WtMaxStreamsUni { max_streams: 2 }, Capsule::WtMaxData { max_data: 64 }, Capsule::WtMaxData { max_data: 32 }, Capsule::WtDataBlocked { limit: 16 }] {
             p.s.send_capsule(&mut p.st, 0, &cap, false).unwrap();
@@ -1410,12 +1342,10 @@ mod security_dos_and_uni_isolation {
         assert_eq!(p.c.connection().webtransport_flow_control(0).map(|f| (f.peer_max_data, f.peer_max_streams_uni)), Some((64, 2)));
         p.c.open_webtransport_uni_stream(&mut p.ct, 10, 0).unwrap();
         p.c.send_webtransport_uni_data(&mut p.ct, 6, b"overflow", true).unwrap();
-
         let c0_before = bidi_stream(&p.ct.bidi, 0).0.len();
         p.c.send_capsule(&mut p.ct, 0, &Capsule::CloseWebTransportSession { error_code: 0, message: b"" }, true).unwrap();
-        assert_eq!(p.c.connection().webtransport_flow_control(0), None);
         feed_bidi_ok(&mut p.s, &mut p.st, 0, &bidi_stream(&p.ct.bidi, 0).0[c0_before..], true).unwrap();
-        assert_eq!(p.s.connection().webtransport_flow_control(0), None);
+        assert_eq!((p.c.connection().webtransport_flow_control(0), p.s.connection().webtransport_flow_control(0)), (None, None));
     }
 
     #[test]
@@ -1466,13 +1396,8 @@ mod security_dos_and_uni_isolation {
         feed_uni(&mut p.s, &mut p.st, 6, &u6[5..], true, |ev, _| panic!("unexpected early: {ev:?}")).unwrap();
         feed_bidi(&mut p.s, &mut p.st, 8, &b8, false, |ev, _| panic!("unexpected early: {ev:?}")).unwrap();
         assert_eq!((p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(0)), (2, 2));
-
-        // 3rd early stream exceeds wt_max_buffered_streams(2) -> rejected with WT_BUFFERED_STREAM_REJECTED, H3 connection stays open.
         feed_uni_ok(&mut p.s, &mut p.st, 10, &u10, false).unwrap();
-        assert_eq!(p.s.buffered_webtransport_stream_count(), 2);
-        assert!(p.st.stopped.contains(&(10, wt_rej)) && p.st.closed.is_empty());
-
-        // Now CONNECT arrives on stream 0 and server sends 200 OK -> buffered streams promote in FIFO order (6 then 8).
+        assert!(p.s.buffered_webtransport_stream_count() == 2 && p.st.stopped.contains(&(10, wt_rej)) && p.st.closed.is_empty());
         let connect_req = wt_req_hdrs(b"wt.example", b"/early");
         p.c.send_request(&mut p.ct, 0, &connect_req, None, false).unwrap();
         p.c2s_bidi(0, false);
@@ -1488,28 +1413,22 @@ mod security_dos_and_uni_isolation {
         assert_eq!((count, p.s.buffered_webtransport_stream_count()), (2, 0));
         assert_eq!(promoted, vec![("uni", 6, 0, b"early-uni".to_vec(), true), ("bidi", 8, 0, b"early-bidi".to_vec(), false)]);
         assert_eq!(crate::collect_wt_bidi(&mut p.s, &mut p.st, 8, b"-tail", true), vec![(8, 0, b"-tail".to_vec(), true)]);
-
         feed_uni(&mut p.c, &mut p.ct, 7, &crate::mk_wt_uni(0, b"srv-uni"), true, |_, _| panic!("must buffer until 200")).unwrap();
         feed_bidi(&mut p.c, &mut p.ct, 1, &crate::mk_wt_bidi(0, b"srv-bidi"), true, |_, _| panic!("must buffer until 200")).unwrap();
         assert_eq!(p.c.buffered_webtransport_stream_count_for_session(0), 2);
-        let (resp0_wire, _) = bidi_stream(&p.st.bidi, 0);
-        let mut cli_promoted = Vec::new();
+        let ((resp0_wire, _), mut cli_promoted) = (bidi_stream(&p.st.bidi, 0), Vec::new());
         feed_bidi(&mut p.c, &mut p.ct, 0, &resp0_wire, false, |ev, _| push_wt(&mut cli_promoted, ev)).unwrap();
         assert_eq!((p.c.buffered_webtransport_stream_count(), cli_promoted), (0, vec![("uni", 7, 0, b"srv-uni".to_vec(), true), ("bidi", 1, 0, b"srv-bidi".to_vec(), true)]));
-
-        // 3. Session rejection (403) drains & rejects buffered streams with WT_BUFFERED_STREAM_REJECTED without killing the H3 connection.
         feed_uni_ok(&mut p.s, &mut p.st, 14, &crate::mk_wt_uni(4, b"orphan-u"), false).unwrap();
         feed_bidi_ok(&mut p.s, &mut p.st, 12, &crate::mk_wt_bidi(4, b"orphan-b"), false).unwrap();
         assert_eq!(p.s.buffered_webtransport_stream_count_for_session(4), 2);
         p.c.send_request(&mut p.ct, 4, &connect_req, None, false).unwrap();
         p.c2s_bidi(4, false);
-        p.st.resets.clear();
-        p.st.stopped.clear();
+        (p.st.resets, p.st.stopped) = (Vec::new(), Vec::new());
         p.s.send_response(&mut p.st, 4, &[(b":status", b"403")], None, true).unwrap();
-        assert_eq!(p.s.buffered_webtransport_stream_count_for_session(4), 0);
-        assert!(p.st.stopped.contains(&(14, wt_rej)) && p.st.resets.contains(&(12, wt_rej)) && p.st.stopped.contains(&(12, wt_rej)) && p.st.closed.is_empty());
-
-        // Late stream arriving after session 4 rejection is also rejected immediately with WT_BUFFERED_STREAM_REJECTED.
+        assert!(
+            p.s.buffered_webtransport_stream_count_for_session(4) == 0 && p.st.stopped.contains(&(14, wt_rej)) && p.st.resets.contains(&(12, wt_rej)) && p.st.stopped.contains(&(12, wt_rej)) && p.st.closed.is_empty()
+        );
         feed_uni_ok(&mut p.s, &mut p.st, 18, &crate::mk_wt_uni(4, b""), true).unwrap();
         assert!(p.st.stopped.contains(&(18, wt_rej)) && p.st.closed.is_empty() && p.s.connection().is_webtransport_session(0));
     }
