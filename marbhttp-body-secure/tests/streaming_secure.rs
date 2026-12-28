@@ -4,8 +4,14 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+#[cfg(feature = "alloc")]
+#[path = "../../marbhttp-body/tests/common/body_drain.rs"]
+mod body_drain;
 #[path = "common/clock.rs"]
 mod clock;
+#[cfg(feature = "std")]
+#[path = "../../marbhttp-body/tests/common/io_err.rs"]
+mod io_err;
 use clock::CountingClock;
 use core::time::Duration;
 
@@ -110,12 +116,9 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
 #[cfg(feature = "alloc")]
 #[test]
 fn secure_multipart_body_builder_reexport_works() {
-    let mut body = marbhttp_body_secure::multipart::MultipartBodyBuilder::<core::convert::Infallible>::new(b"sec-b").unwrap().field(b"token", b"xyz".to_vec()).unwrap().build().unwrap();
-    let (exact, mut total) = (body.size_hint().exact().unwrap(), 0u64);
-    while let Some(BodyFrame::Data(d)) = body.next_frame().unwrap() {
-        total += d.len() as u64;
-    }
-    assert_eq!(total, exact);
+    let body = marbhttp_body_secure::multipart::MultipartBodyBuilder::<core::convert::Infallible>::new(b"sec-b").unwrap().field(b"token", b"xyz".to_vec()).unwrap().build().unwrap();
+    let exact = body.size_hint().exact().unwrap();
+    assert_eq!(body_drain::drain_body_data(body).unwrap().len() as u64, exact);
 }
 
 #[cfg(feature = "std")]
@@ -174,7 +177,7 @@ mod std_secure_tests {
         let dcfg2 = SecureDecompressionConfig::new().with_max_output_bytes(128).with_max_expansion_ratio(20).with_ratio_grace_bytes(64);
         assert_eq!((dcfg2.inner.max_output_bytes, dcfg2.inner.max_expansion_ratio, dcfg2.inner.ratio_grace_bytes), (128, 20, 64));
         let err = dcfg2.gzip_reader(Cursor::new(G1)).read_to_end(&mut Vec::new()).unwrap_err();
-        assert_eq!((err.kind(), err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body_secure::codec::CodecError>())), (ErrorKind::InvalidData, Some(&marbhttp_body_secure::codec::CodecError::DecompressedTooLarge)));
+        super::io_err::assert_io_err(&err, ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::DecompressedTooLarge);
 
         let short_cfg = SecureMultipartConfig::new().with_max_boundary_len(32);
         assert_eq!(
@@ -210,34 +213,25 @@ mod std_secure_tests {
                 Err(std::io::Error::new(ErrorKind::WouldBlock, "stalled"))
             }
         }
-        // Idle timeout fires before polling inner body once clock advances past max_idle
-        let clk_idle = super::CountingClock::new(0);
-        let cfg_idle = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_millis(100))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0);
-        let mut tb_idle = TimeoutBody::new(StalledWouldBlockBody { polls: 0 }, cfg_idle, &clk_idle);
-        assert!(matches!(tb_idle.next_frame(), Err(TimeoutBodyError::Body(ref e)) if e.kind() == ErrorKind::WouldBlock));
-        assert_eq!(tb_idle.inner().polls, 1);
-        clk_idle.advance(Duration::from_millis(150));
-        assert!(matches!(tb_idle.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout))));
-        assert_eq!(tb_idle.inner().polls, 1); // inner body was NOT polled after deadline elapsed
-        assert!(matches!(tb_idle.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout))));
-
-        // Total deadline fires before polling inner body once clock advances past max_total
-        let clk_tot = super::CountingClock::new(0);
-        let cfg_tot = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(10))).with_total_deadline(Some(Duration::from_millis(200))).with_min_bytes_per_sec(0);
-        let mut tb_tot = TimeoutBody::new(StalledWouldBlockBody { polls: 0 }, cfg_tot, &clk_tot);
-        assert!(matches!(tb_tot.next_frame(), Err(TimeoutBodyError::Body(ref e)) if e.kind() == ErrorKind::WouldBlock));
-        assert_eq!(tb_tot.inner().polls, 1);
-        clk_tot.advance(Duration::from_millis(250));
-        assert!(matches!(tb_tot.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::TotalDeadlineExceeded))));
-        assert_eq!(tb_tot.inner().polls, 1);
-
-        // Throughput-too-low fires even when inner body keeps returning WouldBlock
-        let clk_tput = super::CountingClock::new(0);
-        let cfg_tput =
-            BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(10))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(1024).with_throughput_grace(Duration::from_millis(100));
-        let mut tb_tput = TimeoutBody::new(StalledWouldBlockBody { polls: 0 }, cfg_tput, &clk_tput);
-        assert!(matches!(tb_tput.next_frame(), Err(TimeoutBodyError::Body(ref e)) if e.kind() == ErrorKind::WouldBlock));
-        clk_tput.advance(Duration::from_millis(500));
-        assert!(matches!(tb_tput.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::ThroughputTooLow))));
+        for (cfg, advance_ms, expected, check_polls) in [
+            (BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_millis(100))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0), 150, BodyTimeoutError::IdleTimeout, true),
+            (BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(10))).with_total_deadline(Some(Duration::from_millis(200))).with_min_bytes_per_sec(0), 250, BodyTimeoutError::TotalDeadlineExceeded, true),
+            (
+                BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(10))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(1024).with_throughput_grace(Duration::from_millis(100)),
+                500,
+                BodyTimeoutError::ThroughputTooLow,
+                false,
+            ),
+        ] {
+            let clk = super::CountingClock::new(0);
+            let mut tb = TimeoutBody::new(StalledWouldBlockBody { polls: 0 }, cfg, &clk);
+            assert!(matches!(tb.next_frame(), Err(TimeoutBodyError::Body(ref e)) if e.kind() == ErrorKind::WouldBlock));
+            clk.advance(Duration::from_millis(advance_ms));
+            assert!(matches!(tb.next_frame(), Err(TimeoutBodyError::Timeout(e)) if e == expected));
+            if check_polls {
+                assert_eq!(tb.inner().polls, 1);
+                assert!(matches!(tb.next_frame(), Err(TimeoutBodyError::Timeout(e)) if e == expected));
+            }
+        }
     }
 }

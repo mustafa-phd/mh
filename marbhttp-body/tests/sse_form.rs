@@ -34,35 +34,19 @@ fn decode_sse_chunked(input: &[u8], chunk_size: usize, cfg: SseConfig) -> Result
         buf.extend_from_slice(&input[pos..end]);
         pos = end;
         loop {
-            match dec.step(&buf)? {
-                SseStep::Data { data, consumed } => {
-                    out.push(Ev::Data(data.to_vec()));
-                    buf.drain(..consumed);
-                }
-                SseStep::EventType { event, consumed } => {
-                    out.push(Ev::Event(event.to_vec()));
-                    buf.drain(..consumed);
-                }
-                SseStep::Id { id, consumed } => {
-                    out.push(Ev::Id(id.to_vec()));
-                    buf.drain(..consumed);
-                }
-                SseStep::Retry { millis, consumed } => {
-                    out.push(Ev::Retry(millis));
-                    buf.drain(..consumed);
-                }
-                SseStep::Comment { comment, consumed } => {
-                    out.push(Ev::Comment(comment.to_vec()));
-                    buf.drain(..consumed);
-                }
-                SseStep::Dispatch { consumed } => {
-                    out.push(Ev::Dispatch);
-                    buf.drain(..consumed);
-                }
-                SseStep::Incomplete { consumed } => {
-                    buf.drain(..consumed);
-                    break;
-                }
+            let (consumed, ev) = match dec.step(&buf)? {
+                SseStep::Data { data, consumed } => (consumed, Some(Ev::Data(data.to_vec()))),
+                SseStep::EventType { event, consumed } => (consumed, Some(Ev::Event(event.to_vec()))),
+                SseStep::Id { id, consumed } => (consumed, Some(Ev::Id(id.to_vec()))),
+                SseStep::Retry { millis, consumed } => (consumed, Some(Ev::Retry(millis))),
+                SseStep::Comment { comment, consumed } => (consumed, Some(Ev::Comment(comment.to_vec()))),
+                SseStep::Dispatch { consumed } => (consumed, Some(Ev::Dispatch)),
+                SseStep::Incomplete { consumed } => (consumed, None),
+            };
+            buf.drain(..consumed);
+            match ev {
+                Some(e) => out.push(e),
+                None => break,
             }
         }
     }
@@ -548,24 +532,7 @@ fn std_sse_and_form_readers_and_read_error_sources() {
     );
 
     // Fallback ByteSink without try_claim_slice must still roll back atomically on decode error
-    struct FallbackSink(Vec<u8>);
-    impl marbhttp_body::ByteSink for FallbackSink {
-        fn try_push(&mut self, b: u8) -> Result<(), marbhttp_body::SinkOverflow> {
-            self.0.push(b);
-            Ok(())
-        }
-        fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), marbhttp_body::SinkOverflow> {
-            self.0.extend_from_slice(bytes);
-            Ok(())
-        }
-        fn len(&self) -> usize {
-            self.0.len()
-        }
-        fn truncate(&mut self, len: usize) {
-            self.0.truncate(len);
-        }
-    }
-    let mut sink = FallbackSink(b"prefix:".to_vec());
+    let mut sink = TestSink(b"prefix:".to_vec());
     assert_eq!(marbhttp_body::form::form_decode_into(b"hello+world%20%ZZ", &mut sink, true), Err(FormError::InvalidPercentEncoding));
     assert_eq!(sink.0, b"prefix:");
     assert_eq!(marbhttp_body::form::form_decode_into(b"hello+world%21", &mut sink, true), Ok(12));

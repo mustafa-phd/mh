@@ -215,6 +215,24 @@ impl MultipartRuleMatcher for MultipartFieldRules<'_> {
     }
 }
 #[cfg(feature = "alloc")]
+#[inline(always)]
+fn constraint_slot_cap(entry_cap: usize, min_cap: usize) -> usize {
+    if entry_cap == 0 {
+        0
+    } else {
+        (entry_cap.saturating_mul(4).saturating_add(2) / 3).next_power_of_two().max(min_cap)
+    }
+}
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn mix_rule_hash(acc: u64, name_hash: u64, name_len: usize, max_body: Option<u64>) -> u64 {
+    let mb = match max_body {
+        Some(v) => v ^ 0x9E37_79B9_7F4A_7C15,
+        None => 0x517C_C1B7_2722_0A95,
+    };
+    splitmix64(acc ^ name_hash ^ ((name_len as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ mb)
+}
+#[cfg(feature = "alloc")]
 const CONSTRAINT_EMPTY_SLOT: u32 = u32::MAX;
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy, Debug)]
@@ -256,7 +274,7 @@ impl MultipartConstraints {
     #[doc = "Creates an empty runtime constraint set presized for `entry_cap` rules and `name_bytes` total field-name bytes with an explicit hash `seed`."]
     #[inline]
     pub fn with_capacity_and_seed(entry_cap: usize, name_bytes: usize, seed: u64) -> Self {
-        let slot_cap = if entry_cap == 0 { 0 } else { (entry_cap.saturating_mul(4).saturating_add(2) / 3).next_power_of_two().max(8) };
+        let slot_cap = constraint_slot_cap(entry_cap, 8);
         Self {
             names: alloc::vec::Vec::with_capacity(name_bytes),
             entries: alloc::vec::Vec::with_capacity(entry_cap),
@@ -639,12 +657,7 @@ const RULE_INDEX_THRESHOLD: usize = 8;
 fn rules_fingerprint(rules: &[FieldRule<'_>], seed: u64) -> u64 {
     let mut h = splitmix64(seed ^ (rules.len() as u64));
     for r in rules {
-        let name_h = hash_bytes_wy::<false>(r.name, seed);
-        let mb = match r.max_body {
-            Some(v) => v ^ 0x9E37_79B9_7F4A_7C15,
-            None => 0x517C_C1B7_2722_0A95,
-        };
-        h = splitmix64(h ^ name_h ^ ((r.name.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ mb);
+        h = mix_rule_hash(h, hash_bytes_wy::<false>(r.name, seed), r.name.len(), r.max_body);
     }
     h
 }
@@ -664,17 +677,13 @@ impl RuleIndex {
     fn build(rules: &[FieldRule<'_>], is_static_stored: bool) -> Self {
         let seed = next_intmap_seed() | 1;
         let mut fingerprint = if is_static_stored { 0 } else { splitmix64(seed ^ (rules.len() as u64)) };
-        let cap = (rules.len().saturating_mul(4).saturating_add(2) / 3).next_power_of_two().max(16);
+        let cap = constraint_slot_cap(rules.len(), 16).max(16);
         let mask = cap - 1;
         let mut slots = alloc::vec![CONSTRAINT_EMPTY_SLOT; cap];
         for (i, r) in rules.iter().enumerate() {
             let h = hash_bytes_wy::<false>(r.name, seed);
             if !is_static_stored {
-                let mb = match r.max_body {
-                    Some(v) => v ^ 0x9E37_79B9_7F4A_7C15,
-                    None => 0x517C_C1B7_2722_0A95,
-                };
-                fingerprint = splitmix64(fingerprint ^ h ^ ((r.name.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ mb);
+                fingerprint = mix_rule_hash(fingerprint, h, r.name.len(), r.max_body);
             }
             let Ok(idx) = u32::try_from(i) else { continue };
             if idx == CONSTRAINT_EMPTY_SLOT {

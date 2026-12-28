@@ -736,7 +736,7 @@ mod body_reader_trailers_drain {
 
     use std::io::{self, Cursor, ErrorKind, Read};
 
-    use marbhttp_body::{BodyConfig, BodyDecoder, BodyError, BodyReader, Framing, Step};
+    use marbhttp_body::{BodyConfig, BodyDecoder, BodyError, BodyReader, Framing};
     struct DripReader<'a> {
         data: &'a [u8],
         pos: usize,
@@ -863,15 +863,18 @@ mod body_reader_trailers_drain {
         }
         let mut wire = payload.clone();
         wire.extend_from_slice(b"GET /next HTTP/1.1\r\n");
-        let mut reader = BodyReader::<_, BodyConfig, 64>::new(FlakyIntrReader::new(&wire, 2), BodyDecoder::new(Framing::ContentLength(payload.len() as u64), BodyConfig::new()).unwrap());
-        let (mut out, mut got) = (vec![0u8; 128], Vec::new());
-        loop {
-            let n = reader.read(&mut out).unwrap();
-            if n == 0 {
-                break;
+        let read_all = |r: &mut dyn Read, buf: &mut [u8]| -> Vec<u8> {
+            let mut dst = Vec::new();
+            while let Ok(n) = r.read(buf) {
+                if n == 0 {
+                    break;
+                }
+                dst.extend_from_slice(&buf[..n]);
             }
-            got.extend_from_slice(&out[..n]);
-        }
+            dst
+        };
+        let mut reader = BodyReader::<_, BodyConfig, 64>::new(FlakyIntrReader::new(&wire, 2), BodyDecoder::new(Framing::ContentLength(payload.len() as u64), BodyConfig::new()).unwrap());
+        let got = read_all(&mut reader, &mut [0u8; 128]);
         assert!(got == payload && reader.buffered().is_empty() && collect_remaining(reader) == b"GET /next HTTP/1.1\r\n");
 
         let mut rt = BodyReader::<_, BodyConfig, 64>::new(Cursor::new(b"helloPIPELINED".as_slice()), BodyDecoder::new(Framing::ContentLength(5), BodyConfig::new()).unwrap());
@@ -893,14 +896,8 @@ mod body_reader_trailers_drain {
         assert_eq!(collect_remaining(rc), b"NEXT");
 
         let mut rw = BodyReader::<_, BodyConfig, 8>::with_prefill(Cursor::new(b"".as_slice()), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap(), b"10\r\n0123456789abcdef\r\n0\r\n\r\nPIPE");
-        let (mut tiny, mut dec_out) = ([0u8; 3], Vec::new());
-        loop {
-            let n = rw.read(&mut tiny).unwrap();
-            if n == 0 {
-                break;
-            }
-            dec_out.extend_from_slice(&tiny[..n]);
-        }
+        let mut tiny = [0u8; 3];
+        let dec_out = read_all(&mut rw, &mut tiny);
         assert_eq!((dec_out.as_slice(), rw.buffered()), (b"0123456789abcdef".as_slice(), b"PIPE".as_slice()));
 
         let mut rm = BodyReader::<_, BodyConfig, 8>::with_prefill(Cursor::new(b"".as_slice()), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap(), b"10\r\n0123456789abcdef\r\n0\r\n\r\n");
@@ -933,24 +930,8 @@ mod body_reader_trailers_drain {
         }
         wire.extend_from_slice(b"0\r\nX-Check: ok\r\n\r\n");
         for split in [wire.len(), 37, 113, 256] {
-            let (mut dec, mut pos, mut out, mut trailers) = (BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap(), 0, Vec::new(), Vec::new());
-            while !dec.is_done() {
-                let end = (pos + split).min(wire.len());
-                match dec.step(&wire[pos..end]).unwrap() {
-                    Step::Data { data, consumed } => {
-                        out.extend_from_slice(data);
-                        pos += consumed;
-                    }
-                    Step::End { trailers: t, consumed } => {
-                        trailers.extend_from_slice(t);
-                        pos += consumed;
-                    }
-                    Step::Incomplete { consumed } => {
-                        pos += consumed;
-                        assert!(end < wire.len(), "unexpected Incomplete at end of buffer");
-                    }
-                }
-            }
+            let mut dec = BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap();
+            let (out, pos, trailers) = crate::common::drive_uni(&mut dec, &wire, split, false).unwrap();
             assert_eq!((out.as_slice(), trailers.as_slice(), pos), (expected.as_slice(), b"X-Check: ok\r\n".as_slice(), wire.len()));
         }
         let mut dec_err = BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap();
@@ -1146,7 +1127,7 @@ mod chunked_trailer_drain_and_io_guards {
 mod chunked_long_hex_overhead_and_short_trailer_guards {
     use marbhttp_body::{
         decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailer_cb_policy, decode_cl_with_policy, encode_chunk_end, BodyConfig, BodyDecoder, BodyEncoder, BodyError, ChunkedDecoder, ChunkedEncoder,
-        EncodeError, EncodePolicy, Framing, RequestMethod, SliceSink, Step, Trailer, TrailerIter, VectoredChunk,
+        EncodeError, EncodePolicy, Framing, RequestMethod, SliceSink, Trailer, TrailerIter, VectoredChunk,
     };
     #[test]
     fn chunked_long_hex_varied_sizes_and_split_reads() {
@@ -1198,16 +1179,7 @@ mod chunked_long_hex_overhead_and_short_trailer_guards {
             .collect();
         assert_eq!(items, vec![(b"a".as_slice(), b"1".as_slice()), (b"x-b", b"2"), (b"x-16-byte-hdr", b"val"), (b"x-32-byte-trailer-header-name", b"ok-value")]);
         let chunked = [b"4\r\ndata\r\n0\r\n".as_slice(), short_trls, b"\r\n"].concat();
-        let (mut trls, mut dec, mut pos) = (Vec::new(), ChunkedDecoder::new(cfg), 0);
-        loop {
-            match dec.step_with_trailers(&chunked[pos..], |t| trls.push((t.name.to_vec(), t.value.to_vec()))).unwrap() {
-                Step::Data { consumed, .. } | Step::Incomplete { consumed } => pos += consumed,
-                Step::End { consumed, .. } => {
-                    pos += consumed;
-                    break;
-                }
-            }
-        }
+        let (_, pos, trls) = crate::common::drive_trl(&mut ChunkedDecoder::new(cfg), &chunked, chunked.len(), |d, b, cb| d.step_with_trailers(b, cb));
         assert_eq!((pos, trls.len()), (chunked.len(), 4));
         assert!(TrailerIter::new(b": 1\r\n", cfg).any(|r| r == Err(BodyError::MalformedTrailer)) && TrailerIter::new(b"no-colon\r\n", cfg).any(|r| r == Err(BodyError::MalformedTrailer)));
     }
@@ -1530,28 +1502,10 @@ mod chunked_trailer_and_hash_guards {
 
     #[test]
     fn chunked_ext_cache_varying_sizes_and_trailer_line_cap() {
-        use marbhttp_body::{ChunkedDecoder, Step};
+        use marbhttp_body::ChunkedDecoder;
         let wire = b"10;ext=1\r\n0123456789abcdef\r\n10\r\nfedcba9876543210\r\n5\r\nhello\r\n0\r\nX-Ok: yes\r\n\r\n";
         for step_sz in [1, 3, 7, 19, wire.len()] {
-            let (mut dec, mut off, mut out, mut end) = (ChunkedDecoder::new(BodyConfig::new()), 0usize, Vec::new(), step_sz.min(wire.len()));
-            loop {
-                match dec.step(&wire[off..end]).unwrap() {
-                    Step::Data { data, consumed } => {
-                        out.extend_from_slice(data);
-                        off += consumed;
-                    }
-                    Step::End { consumed, .. } => {
-                        off += consumed;
-                        break;
-                    }
-                    Step::Incomplete { consumed } => {
-                        off += consumed;
-                        assert!(end < wire.len());
-                        end = (end + step_sz).min(wire.len());
-                    }
-                }
-                end = end.max(off);
-            }
+            let (out, off, _) = crate::common::drive_ch(wire, BodyConfig::new(), step_sz).unwrap();
             assert_eq!((off, out.as_slice()), (wire.len(), b"0123456789abcdeffedcba9876543210hello".as_slice()));
         }
         let bad = [b"0\r\nX-Big: ".as_slice(), &[b'a'; 1024], b"\r\n\r\n"].concat();

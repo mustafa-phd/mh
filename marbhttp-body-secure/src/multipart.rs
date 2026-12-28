@@ -132,9 +132,7 @@ impl SecureMultipartEncoder {
     #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex RFC 2046 boundary derived from 30 caller-supplied CSPRNG bytes, eagerly returning `Err(MultipartError::InvalidBoundary)` if `config.inner.max_boundary_len < 60`."]
     #[inline]
     pub const fn try_from_random_bytes(bytes: [u8; 30], config: SecureMultipartConfig) -> Result<Self, MultipartError> {
-        if config.inner.max_boundary_len < 60 {
-            return Err(MultipartError::InvalidBoundary);
-        }
+        bail_if!(config.inner.max_boundary_len < 60, MultipartError::InvalidBoundary);
         Ok(Self::from_random_bytes(bytes, config))
     }
     #[cfg(feature = "std")]
@@ -147,9 +145,7 @@ impl SecureMultipartEncoder {
     #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex random boundary, eagerly returning `Err(MultipartError::InvalidBoundary)` if `config.inner.max_boundary_len < 60`."]
     #[inline]
     pub fn try_with_random_boundary(config: SecureMultipartConfig) -> Result<Self, MultipartError> {
-        if config.inner.max_boundary_len < 60 {
-            return Err(MultipartError::InvalidBoundary);
-        }
+        bail_if!(config.inner.max_boundary_len < 60, MultipartError::InvalidBoundary);
         Ok(Self::with_random_boundary(config))
     }
     #[inline(always)]
@@ -385,9 +381,7 @@ mod secure_body_builder {
         /// derived from 30 caller-supplied CSPRNG bytes enforcing `config`.
         #[inline]
         pub const fn from_random_bytes_with_config(bytes: [u8; 30], config: SecureMultipartConfig) -> Result<Self, ME> {
-            if config.inner.max_boundary_len < 60 {
-                return Err(ME::InvalidBoundary);
-            }
+            bail_if!(config.inner.max_boundary_len < 60, ME::InvalidBoundary);
             Ok(Self::wrap(RawMultipartBodyBuilder::from_random_bytes(bytes), config))
         }
 
@@ -404,9 +398,7 @@ mod secure_body_builder {
         #[cfg(feature = "std")]
         #[inline]
         pub fn with_random_boundary_and_config(config: SecureMultipartConfig) -> Result<Self, ME> {
-            if config.inner.max_boundary_len < 60 {
-                return Err(ME::InvalidBoundary);
-            }
+            bail_if!(config.inner.max_boundary_len < 60, ME::InvalidBoundary);
             Ok(Self::wrap(RawMultipartBodyBuilder::with_random_boundary(), config))
         }
 

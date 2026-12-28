@@ -70,20 +70,19 @@ fn secure_multipart_defaults_policies_config_and_encoder_roundtrip() {
         .with_max_epilogue_bytes(64)
         .with_max_boundary_len(40);
     assert_eq!(
-        (
-            bcfg.inner.max_parts,
-            bcfg.inner.max_part_headers,
-            bcfg.inner.max_part_header_line,
-            bcfg.inner.max_header_bytes_per_part,
-            bcfg.inner.max_total_header_bytes,
-            bcfg.inner.max_part_body,
-            bcfg.inner.max_total_body,
-            bcfg.inner.max_preamble_bytes,
-            bcfg.inner.max_epilogue_bytes,
-            bcfg.inner.max_boundary_len,
-            bcfg.inner.strict_crlf
-        ),
-        (12, 8, 512, 1024, 4096, 8192, 16384, 128, 64, 40, true)
+        bcfg.inner,
+        MultipartConfig::new()
+            .with_max_parts(12)
+            .with_max_part_headers(8)
+            .with_max_part_header_line(512)
+            .with_max_header_bytes_per_part(1024)
+            .with_max_total_header_bytes(4096)
+            .with_max_part_body(8192)
+            .with_max_total_body(16384)
+            .with_max_preamble_bytes(128)
+            .with_max_epilogue_bytes(64)
+            .with_max_boundary_len(40)
+            .with_strict_crlf(true)
     );
     #[cfg(feature = "std")]
     assert!(matches!(marbhttp_body_secure::MultipartReadError::from(MultipartError::InvalidBoundary), marbhttp_body_secure::MultipartReadError::Multipart(MultipartError::InvalidBoundary)));
@@ -374,28 +373,16 @@ fn std_secure_multipart_reader_writer_random_boundary_and_constraints() {
 
     let tight_cfg = cfg.with_max_boundary_len(32);
     let (mut tight_enc, mut out) = (SecureMultipartEncoder::from_random_bytes([0x11; 30], tight_cfg), Vec::new());
-    assert_eq!(
-        (
-            tight_enc.write_content_type(&mut out),
-            tight_enc.start_part([], &mut out),
-            tight_enc.start_form_part(b"k", None, None, [], &mut out),
-            tight_enc.start_form_part_escaped(b"k", None, None, [], &mut out),
-            tight_enc.start_form_part_utf8(b"k", None, None, [], &mut out),
-            tight_enc.start_byterange_part(b"text/plain", 0, 1, 2, &mut out),
-            tight_enc.finish(&mut out),
-            out.is_empty()
-        ),
-        (
-            Err(MultipartError::InvalidBoundary),
-            Err(MultipartError::InvalidBoundary),
-            Err(MultipartError::InvalidBoundary),
-            Err(MultipartError::InvalidBoundary),
-            Err(MultipartError::InvalidBoundary),
-            Err(MultipartError::InvalidBoundary),
-            Err(MultipartError::InvalidBoundary),
-            true
-        )
-    );
+    let errs = [
+        tight_enc.write_content_type(&mut out),
+        tight_enc.start_part([], &mut out),
+        tight_enc.start_form_part(b"k", None, None, [], &mut out),
+        tight_enc.start_form_part_escaped(b"k", None, None, [], &mut out),
+        tight_enc.start_form_part_utf8(b"k", None, None, [], &mut out),
+        tight_enc.start_byterange_part(b"text/plain", 0, 1, 2, &mut out),
+        tight_enc.finish(&mut out),
+    ];
+    assert!(out.is_empty() && errs.into_iter().all(|r| r == Err(MultipartError::InvalidBoundary)));
     let tight_w = SecureMultipartEncoder::with_random_boundary(tight_cfg).into_writer(Vec::new());
     assert!(tight_w.content_type().is_empty() && matches!(tight_w.finish(), Err(MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
 }

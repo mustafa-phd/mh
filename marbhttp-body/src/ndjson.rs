@@ -511,6 +511,11 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         let cap = self.decoder.config().max_record_bytes.saturating_add(4);
         self.buf.refill_state(&mut self.reader, &mut self.eof, cap, NdjsonReadError::Io, || NdjsonReadError::Ndjson(NE::RecordTooLarge))
     }
+    #[inline]
+    fn latch(slot: &mut Option<NE>, e: NE) -> NdjsonReadError {
+        *slot = Some(e);
+        NdjsonReadError::Ndjson(e)
+    }
     #[doc = "Reads the next record into `out` (clearing and reusing its buffer), returning `Ok(true)` if a record was read or `Ok(false)` at EOF."]
     pub fn next_record_into(&mut self, out: &mut alloc::vec::Vec<u8>) -> Result<bool, NdjsonReadError> {
         if let Some(e) = self.latched_err {
@@ -521,14 +526,7 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         }
         loop {
             self.buf.maybe_reset();
-            let step = match self.decoder.step(self.buf.buffered()) {
-                Ok(s) => s,
-                Err(e) => {
-                    self.latched_err = Some(e);
-                    return Err(NdjsonReadError::Ndjson(e));
-                }
-            };
-            match step {
+            match self.decoder.step(self.buf.buffered()).map_err(|e| Self::latch(&mut self.latched_err, e))? {
                 NS::Record { data, consumed } => {
                     out.clear();
                     out.extend_from_slice(data);
@@ -537,22 +535,12 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
                 }
                 NS::Incomplete { consumed } => {
                     self.buf.advance(consumed, true);
-                    let refilled = match self.refill() {
-                        Ok(v) => v,
-                        Err(NdjsonReadError::Ndjson(e)) => {
-                            self.latched_err = Some(e);
-                            return Err(NdjsonReadError::Ndjson(e));
-                        }
-                        Err(e) => return Err(e),
-                    };
+                    let refilled = self.refill().map_err(|err| match err {
+                        NdjsonReadError::Ndjson(e) => Self::latch(&mut self.latched_err, e),
+                        other => other,
+                    })?;
                     if !refilled {
-                        let tail = match self.decoder.finish_eof(self.buf.buffered()) {
-                            Ok(t) => t,
-                            Err(e) => {
-                                self.latched_err = Some(e);
-                                return Err(NdjsonReadError::Ndjson(e));
-                            }
-                        };
+                        let tail = self.decoder.finish_eof(self.buf.buffered()).map_err(|e| Self::latch(&mut self.latched_err, e))?;
                         self.done = true;
                         if let Some(rec) = tail {
                             out.clear();

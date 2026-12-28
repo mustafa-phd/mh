@@ -699,26 +699,17 @@ mod secure_chunked_trailer_and_hash_guards {
             SecureBodyEncoder::new(Framing::Chunked).with_trailer_allowlist(TOO_MANY_17_NAMES).finish_with_allowed_trailers([(b"ETag".as_slice(), b"1".as_slice())], &[b"ETag"], &mut SliceSink::new(&mut buf)),
             Err(EncodeError::ForbiddenTrailer)
         );
-        let mut ce = SecureChunkedEncoder::new().with_trailer_allowlist(POLICY_ALLOW);
-        assert_eq!(
-            (
-                ce.finish_with_allowed_trailers([(b"X-Alpha".as_slice(), b"1".as_slice())], rt, &mut SliceSink::new(&mut buf)),
-                ce.finish_with_allowed_trailers([(b"X-Gamma".as_slice(), b"1".as_slice())], rt, &mut SliceSink::new(&mut buf))
-            ),
-            (Err(EncodeError::ForbiddenTrailer), Err(EncodeError::ForbiddenTrailer))
-        );
-        let mut sink = SliceSink::new(&mut buf);
-        assert_eq!((ce.finish_with_allowed_trailers([(b"X-Beta".as_slice(), b"ok".as_slice())], rt, &mut sink), sink.as_slice()), (Ok(17), b"0\r\nX-Beta: ok\r\n\r\n".as_slice()));
-        let mut be = SecureBodyEncoder::new(Framing::Chunked).with_trailer_allowlist(POLICY_ALLOW);
-        assert_eq!(
-            (
-                be.finish_with_allowed_trailers([(b"X-Alpha".as_slice(), b"1".as_slice())], rt, &mut SliceSink::new(&mut buf)),
-                be.finish_with_allowed_trailers([(b"X-Gamma".as_slice(), b"1".as_slice())], rt, &mut SliceSink::new(&mut buf))
-            ),
-            (Err(EncodeError::ForbiddenTrailer), Err(EncodeError::ForbiddenTrailer))
-        );
-        let mut sink2 = SliceSink::new(&mut buf);
-        assert_eq!((be.finish_with_allowed_trailers([(b"X-Beta".as_slice(), b"ok".as_slice())], rt, &mut sink2), sink2.as_slice()), (Ok(17), b"0\r\nX-Beta: ok\r\n\r\n".as_slice()));
+        fn check_policy_intersect(mut f: impl FnMut((&[u8], &[u8]), &mut SliceSink<'_>) -> Result<usize, EncodeError>) {
+            let mut buf = [0u8; 128];
+            for bad in [b"X-Alpha".as_slice(), b"X-Gamma"] {
+                assert_eq!(f((bad, b"1"), &mut SliceSink::new(&mut buf)), Err(EncodeError::ForbiddenTrailer));
+            }
+            let mut sink = SliceSink::new(&mut buf);
+            assert_eq!((f((b"X-Beta", b"ok"), &mut sink), sink.as_slice()), (Ok(17), b"0\r\nX-Beta: ok\r\n\r\n".as_slice()));
+        }
+        let (mut ce, mut be) = (SecureChunkedEncoder::new().with_trailer_allowlist(POLICY_ALLOW), SecureBodyEncoder::new(Framing::Chunked).with_trailer_allowlist(POLICY_ALLOW));
+        check_policy_intersect(|kv, s| ce.finish_with_allowed_trailers([kv], rt, s));
+        check_policy_intersect(|kv, s| be.finish_with_allowed_trailers([kv], rt, s));
 
         // Wave 36a: empty trailer iterator fast path skips 320B TrailerAllowlist build when <= 16,
         // while still failing closed when allowlist overflows (> 16).
@@ -914,24 +905,8 @@ mod secure_chunked_trailer_and_hash_guards {
         assert!(
             core::mem::align_of::<TrailerAllowlist<'_>>() == core::mem::align_of::<u64>() && core::mem::size_of::<CompactSecureChunkedEncoder<'_>>() <= 96 && core::mem::size_of::<CompactSecureBodyEncoder<'_>>() <= 96
         );
-        let names: [&[u8]; 16] = [
-            b"X-Custom-00",
-            b"X-Custom-01",
-            b"X-Custom-02",
-            b"X-Custom-03",
-            b"X-Custom-04",
-            b"X-Custom-05",
-            b"X-Custom-06",
-            b"X-Custom-07",
-            b"X-Custom-08",
-            b"X-Custom-09",
-            b"X-Custom-10",
-            b"X-Custom-11",
-            b"X-Custom-12",
-            b"X-Custom-13",
-            b"X-Custom-14",
-            b"X-Custom-15",
-        ];
+        let owned: Vec<Vec<u8>> = (0..16).map(|i| format!("X-Custom-{i:02}").into_bytes()).collect();
+        let names: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         let allow = TrailerAllowlist::try_from_slice(&names).unwrap();
         for &n in &names {
             let lower: Vec<u8> = n.iter().map(|b| b.to_ascii_lowercase()).collect();

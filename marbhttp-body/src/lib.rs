@@ -992,21 +992,8 @@ pub mod encode {
         #[inline(always)]
         pub(crate) fn write_small_chunk(&mut self, payload: &[u8], is_final: bool, dst: &mut [u8]) -> Result<usize, EE> {
             bail_if!(self.is_finished(), EE::AlreadyFinished);
-            let (hdr, pos) = format_chunk_header(payload.len());
-            let pre = &hdr[pos as usize..];
-            let suf: &[u8] = if is_final {
-                if payload.is_empty() {
-                    b"0\r\n\r\n"
-                } else {
-                    b"\r\n0\r\n\r\n"
-                }
-            } else {
-                b"\r\n"
-            };
-            let total = pre.len() + payload.len() + suf.len();
-            dst[..pre.len()].copy_from_slice(pre);
-            dst[pre.len()..pre.len() + payload.len()].copy_from_slice(payload);
-            dst[pre.len() + payload.len()..total].copy_from_slice(suf);
+            let frame = if is_final { VectoredChunk::new_final(payload) } else { VectoredChunk::new(payload) };
+            let total = frame.write_into(dst).unwrap_or(0);
             (self.a, self.b) = (self.a + payload.len() as u64, self.b + total as u64);
             if is_final {
                 self.state |= BE_FINISHED;
