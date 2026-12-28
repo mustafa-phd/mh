@@ -1432,4 +1432,43 @@ mod security_dos_and_uni_isolation {
         feed_uni_ok(&mut p.s, &mut p.st, 18, &crate::mk_wt_uni(4, b""), true).unwrap();
         assert!(p.st.stopped.contains(&(18, wt_rej)) && p.st.closed.is_empty() && p.s.connection().is_webtransport_session(0));
     }
+
+    #[test]
+    fn p1_wt_drain_flow_control_error_purges_remaining_buffered_streams() {
+        let cfg = wt_cfg(4).with_wt_enabled(true).with_wt_max_sessions(4).with_wt_initial_max_data(5).with_wt_max_buffered_streams(4);
+        let mut p = DriverPair::new(cfg);
+        let wt_rej = H3ErrorCode::Unknown(WT_BUFFERED_STREAM_REJECTED);
+
+        // Buffer 3 early streams for session 0: first uni stream exceeds initial_max_data (5B),
+        // followed by a non-FIN uni stream and a non-FIN bidi stream.
+        feed_uni_ok(&mut p.s, &mut p.st, 6, &crate::mk_wt_uni(0, b"0123456789"), false).unwrap();
+        feed_uni_ok(&mut p.s, &mut p.st, 10, &crate::mk_wt_uni(0, b"rem-uni"), false).unwrap();
+        feed_bidi_ok(&mut p.s, &mut p.st, 8, &crate::mk_wt_bidi(0, b"rem-bidi"), false).unwrap();
+        assert_eq!((p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(0)), (3, 3));
+        assert!(p.s.buffered_stream_bytes() > 0);
+
+        // Establish session 0 via Extended CONNECT + 200 OK.
+        let connect_req = wt_req_hdrs(b"wt.example", b"/fc-purge");
+        p.c.send_request(&mut p.ct, 0, &connect_req, None, false).unwrap();
+        p.c2s_bidi(0, false);
+        p.s.send_response(&mut p.st, 0, &[(b":status", b"200")], None, false).unwrap();
+        (p.st.resets, p.st.stopped) = (Vec::new(), Vec::new());
+
+        // Draining session 0 fails on stream 6 with BodyTooLarge (WT flow control) and MUST purge streams 10 and 8.
+        let err = p.s.drain_buffered_webtransport_streams(&mut p.st, 0, |_, _| {}).unwrap_err();
+        assert_eq!(err, H3Error::BodyTooLarge);
+        assert_eq!((p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(0), p.s.buffered_stream_bytes()), (0, 0, 0));
+        assert!(p.st.stopped.contains(&(10, wt_rej)), "remaining uni stream 10 must receive STOP_SENDING(WT_BUFFERED_STREAM_REJECTED)");
+        assert!(p.st.stopped.contains(&(8, wt_rej)) && p.st.resets.contains(&(8, wt_rej)), "remaining bidi stream 8 must receive RESET_STREAM + STOP_SENDING(WT_BUFFERED_STREAM_REJECTED)");
+
+        // Late non-FIN data on rejected streams 10 and 8 does not re-buffer or leak bytes.
+        let _ = feed_uni_ok(&mut p.s, &mut p.st, 10, b"late-uni", false);
+        let _ = feed_bidi_ok(&mut p.s, &mut p.st, 8, b"late-bidi", false);
+        assert_eq!(p.s.buffered_webtransport_stream_count(), 0);
+
+        // Subsequent early streams for a new session 4 are admitted up to wt_max_buffered_streams.
+        feed_uni_ok(&mut p.s, &mut p.st, 14, &crate::mk_wt_uni(4, b"ok-u"), false).unwrap();
+        feed_bidi_ok(&mut p.s, &mut p.st, 12, &crate::mk_wt_bidi(4, b"ok-b"), false).unwrap();
+        assert_eq!((p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(4)), (2, 2));
+    }
 }

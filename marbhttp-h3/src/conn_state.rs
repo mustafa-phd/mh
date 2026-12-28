@@ -4,7 +4,7 @@ use crate::{
     conn::{H3Role, PeerSettings},
     error::H3Error,
     frame::{CapsuleReader, H3Priority, H3Setting},
-    qpack::{QpackDecoder, QpackDecoderInstruction},
+    qpack::QpackDecoder,
     quic::EncryptionLevel,
     validate::RequestMethod,
 };
@@ -387,6 +387,7 @@ pub(crate) struct ExtConnState {
     pub(crate) custom_settings: Vec<H3Setting>,
     pub(crate) unknown_peer_settings: Vec<H3Setting>,
     pub(crate) extension_frame_types: IntSet,
+    pub(crate) decoder_stream_out: CursorBuf,
     hash_seed: u64,
 }
 impl Default for ExtConnState {
@@ -430,6 +431,7 @@ impl ExtConnState {
             custom_settings: Vec::new(),
             unknown_peer_settings: Vec::new(),
             extension_frame_types: IntSet::with_seed(seed),
+            decoder_stream_out: CursorBuf::new(),
             hash_seed: seed,
         }
     }
@@ -1172,17 +1174,13 @@ impl StreamRegistry {
         Ok(())
     }
     #[inline]
-    pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut CursorBuf, max_decoder_buf: usize) -> bool {
+    pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder) -> bool {
         let cancelled = qpack.cancel_stream(id);
         self.remove(id, role, false);
         self.clear_request_method(id);
         self.clear_priority(id);
         self.remove_blocked(id, false);
-        if cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0 {
-            crate::conn::push_decoder_inst_bounded(QpackDecoderInstruction::StreamCancellation(id), decoder_out, max_decoder_buf);
-            return true;
-        }
-        false
+        cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0
     }
 }
 

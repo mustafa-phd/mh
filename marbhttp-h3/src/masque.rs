@@ -128,7 +128,7 @@ pub struct IpAddressRange {
     pub ip_protocol: u8,
 }
 /// Zero-copy decoded RFC 9484 IP-proxying HTTP Capsule backed by borrowing iterators.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IpCapsule<'a> {
     #[doc = "RFC 9484 §4.7.1 `ADDRESS_ASSIGN` (`0x01`)."]
     AddressAssign(AssignedAddressIter<'a>),
@@ -138,17 +138,17 @@ pub enum IpCapsule<'a> {
     RouteAdvertisement(IpAddressRangeIter<'a>),
 }
 #[doc = "Zero-allocation borrowing iterator over validated [`AssignedAddress`] entries."]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AssignedAddressIter<'a> {
     buf: &'a [u8],
 }
 #[doc = "Zero-allocation borrowing iterator over validated [`RequestedAddress`] entries."]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestedAddressIter<'a> {
     buf: &'a [u8],
 }
 #[doc = "Zero-allocation borrowing iterator over validated [`IpAddressRange`] entries."]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpAddressRangeIter<'a> {
     buf: &'a [u8],
 }

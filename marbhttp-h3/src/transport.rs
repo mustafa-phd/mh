@@ -161,7 +161,8 @@ struct BidiStreamTable {
     streams: IntMap<BidiStreamEntry>,
     active_out_order: IntrusiveList<u64>,
     active_out_count: usize,
-    finished: BoundedIdSet,
+    finished: Option<Box<BoundedIdSet>>,
+    hash_seed: u64,
     in_count: usize,
     unstarted_in: usize,
     in_bytes: usize,
@@ -176,13 +177,30 @@ impl BidiStreamTable {
             streams: IntMap::with_seed(seed),
             active_out_order: IntrusiveList::EMPTY,
             active_out_count: 0,
-            finished: BoundedIdSet::with_seed(seed),
+            finished: None,
+            hash_seed: seed,
             in_count: 0,
             unstarted_in: 0,
             in_bytes: 0,
             out_queue_count: 0,
             out_bytes: 0,
             prio: None,
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn finished_mut(&mut self) -> &mut BoundedIdSet {
+        let seed = self.hash_seed;
+        self.finished.get_or_insert_with(|| Box::new(BoundedIdSet::with_seed(seed)))
+    }
+    #[inline(always)]
+    fn finished_contains(&self, id: u64) -> bool {
+        self.finished.as_deref().is_some_and(|f| f.contains(id))
+    }
+    #[inline(always)]
+    fn finished_remove(&mut self, id: u64) {
+        if let Some(f) = self.finished.as_deref_mut() {
+            f.remove(id);
         }
     }
     #[inline(always)]
@@ -235,14 +253,14 @@ impl BidiStreamTable {
             && let Some(o) = self.streams.get(sid).and_then(|e| e.out_state)
         {
             return o.state;
-        } else if (sid & 0x03) == 0x00 && self.finished.contains(sid >> 2) {
+        } else if (sid & 0x03) == 0x00 && self.finished_contains(sid >> 2) {
             return OutStreamState::FINISHED;
         }
         OutStreamState::default()
     }
     #[inline(always)]
     fn contains_out_state(&self, sid: u64) -> bool {
-        (self.active_out_count > 0 && self.streams.get(sid).is_some_and(|e| e.out_state.is_some())) || ((sid & 0x03) == 0x00 && self.finished.contains(sid >> 2))
+        (self.active_out_count > 0 && self.streams.get(sid).is_some_and(|e| e.out_state.is_some())) || ((sid & 0x03) == 0x00 && self.finished_contains(sid >> 2))
     }
     #[inline(always)]
     fn update_sent_body(&mut self, sid: u64, next_sent: u64) -> bool {
@@ -279,7 +297,7 @@ impl BidiStreamTable {
     fn remove_out_state(&mut self, sid: u64) {
         self.take_active_out_state(sid);
         if (sid & 0x03) == 0x00 {
-            self.finished.remove(sid >> 2);
+            self.finished_remove(sid >> 2);
         }
     }
     #[inline]
@@ -295,7 +313,7 @@ impl BidiStreamTable {
         if st.phase() == OUT_PHASE_FINISHED {
             self.take_active_out_state(sid);
             if cap > 0 && (sid & 0x03) == 0x00 {
-                self.finished.insert_monotonic(sid >> 2, cap);
+                self.finished_mut().insert_monotonic(sid >> 2, cap);
             }
         } else {
             if self.active_out_count > 0
@@ -305,7 +323,7 @@ impl BidiStreamTable {
                 return;
             }
             if (sid & 0x03) == 0x00 {
-                self.finished.remove(sid >> 2);
+                self.finished_remove(sid >> 2);
             }
             if cap == 0 {
                 return;
@@ -418,7 +436,7 @@ impl BidiStreamTable {
             }
         }
         if (sid & 0x03) == 0x00 {
-            self.finished.remove(sid >> 2);
+            self.finished_remove(sid >> 2);
         }
     }
     #[inline]
@@ -439,7 +457,7 @@ impl BidiStreamTable {
             }
         }
         if (sid & 0x03) == 0x00 {
-            self.finished.remove(sid >> 2);
+            self.finished_remove(sid >> 2);
         }
     }
     #[inline]
@@ -461,7 +479,9 @@ impl BidiStreamTable {
         self.streams.clear();
         self.active_out_order = IntrusiveList::EMPTY;
         self.active_out_count = 0;
-        self.finished.clear();
+        if let Some(f) = self.finished.as_deref_mut() {
+            f.clear();
+        }
         self.in_count = 0;
         self.unstarted_in = 0;
         self.in_bytes = 0;
@@ -915,7 +935,7 @@ pub enum TransportEvent<'a> {
 }
 macro_rules! define_send_hdr_methods {
     ($($doc:literal => $fn_name:ident($(@push $is_push:expr,)? $(@role $role:ident,)? $(@merge_prio $merge:expr,)? $(@prio $prio:ident,)? $(@fast_pairs $fp:tt,)? $($arg:ident: $ty:ty),+) => ($body_expr:expr, $fin_expr:expr, $is_trl:expr, $enc_m:ident, $hdr_arg:ident);)*) => {
-        $(#[doc = $doc] #[inline] pub fn $fn_name<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, $($arg: $ty),+) -> Result<usize, H3Error> { $(bail_if!(self.conn.role() != H3Role::$role, H3Error::FrameUnexpected);)? const MERGE_PRIO: bool = define_send_hdr_methods!(@flag $($merge)?); let (body, fin) = ($body_expr, $fin_expr); let blen = body.map_or(0, <[u8]>::len); $(define_send_hdr_methods!(@try_fast $fp, self, transport, stream_id, $hdr_arg, body, fin, MERGE_PRIO);)? self.send_headers_common::<{ define_send_hdr_methods!(@flag $($is_push)?) }, MERGE_PRIO, T, _>(transport, stream_id, body, (fin, $is_trl), define_send_hdr_methods!(@opt $($prio)?), |c, w, e| c.$enc_m(stream_id, $hdr_arg, blen, fin, w, e)) })*
+        $(#[doc = $doc] #[inline] pub fn $fn_name<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, $($arg: $ty),+) -> Result<usize, H3Error> { $(bail_if!(self.conn.role() != H3Role::$role, H3Error::FrameUnexpected);)? const MERGE_PRIO: bool = define_send_hdr_methods!(@flag $($merge)?); let (body, fin) = ($body_expr, $fin_expr); let blen = body.map_or(0, <[u8]>::len); $(define_send_hdr_methods!(@try_fast $fp, self, transport, stream_id, $hdr_arg, body, fin, MERGE_PRIO);)? self.send_headers_common::<{ define_send_hdr_methods!(@flag $($is_push)?) }, MERGE_PRIO, T, _>(transport, stream_id, body, (fin, $is_trl), define_send_hdr_methods!(@opt $($prio)?), |c, w, e| c.$enc_m(stream_id, $hdr_arg, blen, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))) })*
     };
     (@try_fast yes, $self:ident, $tr:ident, $sid:ident, $hdrs:ident, $body:ident, $fin:ident, $merge:expr) => {
         if let Some(res) = $self.try_send_headers_cached_fast::<$merge, T>($tr, $sid, $hdrs, $body, $fin) {
@@ -1395,15 +1415,20 @@ impl H3TransportDriver {
     }
     #[cold]
     #[inline(never)]
-    fn reject_buffered_wt_for_session<T: QuicTransport>(&mut self, transport: &mut T, session_id: u64) {
-        let Some(queue) = self.ext.as_deref_mut().and_then(|e| e.wt_buffered_by_session.remove(session_id)) else {
-            return;
-        };
+    fn reject_buffered_wt_queue<T: QuicTransport>(&mut self, transport: &mut T, queue: VecDeque<u64>) {
         for sid in queue {
             if let Some(entry) = self.ext.as_deref_mut().and_then(|e| e.take_wt_buffered(sid)) {
                 self.reject_wt_buffered_stream(transport, sid, entry.is_uni, entry.fin);
             }
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn reject_buffered_wt_for_session<T: QuicTransport>(&mut self, transport: &mut T, session_id: u64) {
+        let Some(queue) = self.ext.as_deref_mut().and_then(|e| e.wt_buffered_by_session.remove(session_id)) else {
+            return;
+        };
+        self.reject_buffered_wt_queue(transport, queue);
     }
     #[cold]
     #[inline(never)]
@@ -1428,11 +1453,11 @@ impl H3TransportDriver {
         if !self.conn.is_webtransport_session(session_id) {
             return Ok(0);
         }
-        let Some(queue) = self.ext.as_deref_mut().and_then(|e| e.wt_buffered_by_session.remove(session_id)) else {
+        let Some(mut queue) = self.ext.as_deref_mut().and_then(|e| e.wt_buffered_by_session.remove(session_id)) else {
             return Ok(0);
         };
         let mut promoted = 0usize;
-        for sid in queue {
+        while let Some(sid) = queue.pop_front() {
             let Some(entry) = self.ext.as_deref_mut().and_then(|e| e.take_wt_buffered(sid)) else {
                 continue;
             };
@@ -1442,13 +1467,17 @@ impl H3TransportDriver {
                 continue;
             }
             if entry.is_uni {
-                self.deliver_wt_in_data::<true, T, F>(transport, sid, session_id, entry.buf.as_slice(), entry.fin, on_event)?;
+                if let Err(err) = self.deliver_wt_in_data::<true, T, F>(transport, sid, session_id, entry.buf.as_slice(), entry.fin, on_event) {
+                    self.reject_buffered_wt_queue(transport, queue);
+                    return Err(err);
+                }
                 if entry.fin {
                     let _ = self.conn.close_uni_stream(sid);
                     self.release_uni_stream(sid);
                 }
-            } else {
-                self.deliver_wt_in_data::<false, T, F>(transport, sid, session_id, entry.buf.as_slice(), entry.fin, on_event)?;
+            } else if let Err(err) = self.deliver_wt_in_data::<false, T, F>(transport, sid, session_id, entry.buf.as_slice(), entry.fin, on_event) {
+                self.reject_buffered_wt_queue(transport, queue);
+                return Err(err);
             }
             promoted += 1;
         }
@@ -3902,6 +3931,7 @@ impl QuicTransport for TokioQuicheTransport<'_> {
 
 /// Error type returned by [`QuinnProtoTransport`].
 #[cfg(feature = "quinn-proto")]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuinnProtoError {
     #[doc = "The peer sent `STOP_SENDING` for the target stream with the given application error code."]
@@ -3945,8 +3975,13 @@ impl<'a> QuinnProtoTransport<'a> {
     #[doc = "Wraps a mutable `quinn-proto` connection and current timestamp `now` as a [`QuicTransport`]."]
     #[inline]
     pub fn new(conn: &'a mut quinn_proto::Connection, now: std::time::Instant) -> Self {
+        Self::with_seed(conn, now, crate::default_hash_seed())
+    }
+    #[doc = "Wraps a mutable `quinn-proto` connection and current timestamp `now` as a [`QuicTransport`] using an explicit hash `seed` for internal stream tracking."]
+    #[inline]
+    pub fn with_seed(conn: &'a mut quinn_proto::Connection, now: std::time::Instant, seed: u64) -> Self {
         let max_dgram_size = conn.datagrams().max_size();
-        Self { conn, now, max_dgram_size, stopped: StoppedStreamQueue::with_seed(crate::default_hash_seed()) }
+        Self { conn, now, max_dgram_size, stopped: StoppedStreamQueue::with_seed(seed) }
     }
     #[doc = "Updates the current timestamp used when closing the underlying `quinn-proto` connection."]
     #[inline]
