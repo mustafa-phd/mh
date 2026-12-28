@@ -19,6 +19,7 @@ if [ -n "$CORPORA_DIR" ]; then
 fi
 FETCH_CORPORA=0
 ORACLE_TMP_DIR=""
+ORACLE_BIN=""
 H2_SRV_PID=""
 
 cleanup() {
@@ -296,8 +297,6 @@ if [ -n "$CC_BIN" ]; then
     ORACLE_BIN="${ORACLE_TMP_DIR}/c_abi_oracle"
     "$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -o "$ORACLE_BIN" bench/verify/c_abi_oracle.c
     "$ORACLE_BIN"
-    rm -rf "$ORACLE_TMP_DIR"
-    ORACLE_TMP_DIR=""
     record_result "Rust/Formal" "c_abi_oracle.c ($CC_BIN)" "PASS" "C11 wire-invariant & ACSL oracle passed"
 else
     echo "  [SKIP: install gcc or clang] C-ABI oracle (bench/verify/c_abi_oracle.c) skipped."
@@ -333,7 +332,13 @@ fi
 if command -v valgrind >/dev/null 2>&1; then
     echo "  [run] valgrind --error-exitcode=1 --leak-check=full ${TARGET_DIR}/release/proto_harness --self-test"
     valgrind --error-exitcode=1 --leak-check=full "${TARGET_DIR}/release/proto_harness" --self-test
-    record_result "Fuzz/Sanitizers" "Valgrind" "PASS" "proto_harness --self-test (0 leaks, 0 errors)"
+    if [ -n "$ORACLE_BIN" ] && [ -x "$ORACLE_BIN" ]; then
+        echo "  [run] valgrind --error-exitcode=1 --leak-check=full ${ORACLE_BIN}"
+        valgrind --error-exitcode=1 --leak-check=full "$ORACLE_BIN"
+        record_result "Fuzz/Sanitizers" "Valgrind" "PASS" "proto_harness --self-test + c_abi_oracle (0 leaks, 0 errors)"
+    else
+        record_result "Fuzz/Sanitizers" "Valgrind" "PASS" "proto_harness --self-test (0 leaks, 0 errors)"
+    fi
 else
     echo "  [SKIP: install apt install valgrind] Valgrind not installed."
     record_result "Fuzz/Sanitizers" "Valgrind" "SKIP" "install: apt install valgrind"
@@ -504,12 +509,14 @@ else
 fi
 
 if command -v cbmc >/dev/null 2>&1; then
-    echo "  [cbmc] bounded model check on bench/verify/c_abi_oracle.c (main + cbmc_harness_quic_varint)"
+    echo "  [cbmc] bounded model check on bench/verify/c_abi_oracle.c (main + cbmc_harness_quic_varint + cbmc_harness_h1_request_head)"
     cbmc --bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check \
         --function main bench/verify/c_abi_oracle.c
     cbmc -DCBMC --bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check \
         --function cbmc_harness_quic_varint --unwind 10 --unwinding-assertions bench/verify/c_abi_oracle.c
-    record_result "Rust/Formal" "CBMC" "PASS" "main + cbmc_harness_quic_varint (--unwind 10) verified"
+    cbmc -DCBMC --bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check \
+        --function cbmc_harness_h1_request_head --unwind 34 --unwinding-assertions bench/verify/c_abi_oracle.c
+    record_result "Rust/Formal" "CBMC" "PASS" "main + cbmc_harness_quic_varint + cbmc_harness_h1_request_head verified"
 else
     echo "  [SKIP: install apt install cbmc] CBMC not installed locally."
     record_result "Rust/Formal" "CBMC" "SKIP" "install: apt install cbmc / https://github.com/diffblue/cbmc"

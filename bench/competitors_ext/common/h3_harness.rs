@@ -37,8 +37,15 @@ where
     }
 }
 
-pub fn skip_h3_conn_varied(p: &timing::ExtPayload, parser: &str) {
-    let items = timing::unpack_varied_payloads(&p.raw);
-    let wb = items.first().map_or(p.wire_bytes, |b| b.len());
-    timing::print_tsv_skipped("h3", &p.name, parser, wb, "no_standalone_h3_conn");
+pub fn skip_h3_unsupported(p: &timing::ExtPayload, parser: &str) {
+    match p.kind.as_str() {
+        "h3-validate" => timing::print_tsv_skipped("h3", &p.name, parser, p.wire_bytes, "no_standalone_h3_validator"),
+        "h3-conn" => timing::print_tsv_skipped("h3", &p.name, parser, p.wire_bytes, "no_standalone_h3_conn"),
+        "h3-conn-varied" => {
+            let items = timing::unpack_varied_payloads(&p.raw);
+            let wb = items.first().map_or(p.wire_bytes, |b| b.len());
+            timing::print_tsv_skipped("h3", &p.name, parser, wb, "no_standalone_h3_conn");
+        }
+        _ => {}
+    }
 }

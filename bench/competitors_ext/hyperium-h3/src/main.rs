@@ -50,13 +50,7 @@ fn main() {
             ("h3-varied", _) => {
                 h3_harness::run_h3_varied_decode(p, "hyperium-h3", "stateless_only", decode_qpack_stateless)
             }
-            ("h3-validate", _) => {
-                timing::print_tsv_skipped("h3", &p.name, "hyperium-h3", p.wire_bytes, "no_standalone_h3_validator")
-            }
-            ("h3-conn", _) => {
-                timing::print_tsv_skipped("h3", &p.name, "hyperium-h3", p.wire_bytes, "no_standalone_h3_conn")
-            }
-            ("h3-conn-varied", _) => h3_harness::skip_h3_conn_varied(p, "hyperium-h3"),
+            ("h3-validate" | "h3-conn" | "h3-conn-varied", _) => h3_harness::skip_h3_unsupported(p, "hyperium-h3"),
             ("h3-encode", _) => {
                 let (hs, mut out): (Vec<_>, _) = (
                     timing::parse_kv_headers(&p.raw)

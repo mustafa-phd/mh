@@ -3,7 +3,7 @@ use marbhttp_body_secure::{multipart::SecureMultipartConfig, SecureBodyEncoder, 
 use marbhttp_h2::{encode_capsule as encode_h2_capsule, encode_frame, encode_settings, Capsule as H2Capsule, Frame, Setting, SettingId};
 use marbhttp_h3::{encode_capsule as encode_h3_capsule, encode_h3_datagram, encode_h3_frame, encode_h3_settings, Capsule as H3Capsule, H3Frame, H3Setting, H3SettingId};
 use marbhttp_header::{encode_allow, media::encode_content_encoding, media::ContentCoding, Method};
-use marbhttp_header_secure::{cookie::SetCookie, encode_http1_request_head, encode_http1_response_head, uri::normalize_path, ByteSink, SecureConfig, SinkOverflow, SliceSink};
+use marbhttp_header_secure::{cookie::SetCookie, encode_http1_request_head, encode_http1_response_head, uri::normalize_path, ByteSink, SecureConfig, SinkOverflow};
 
 /// Custom wrapper `ByteSink` used as a distinct third sink type for monomorphization checks.
 #[derive(Debug, Default)]
@@ -102,7 +102,8 @@ pub fn exercise_bytesink_encoders<S: ByteSink + ?Sized>(sink: &mut S) -> usize {
 }
 
 /// Runs the encoder suite on a single sink type (`Vec<u8>`).
-pub fn run_single_sink() -> usize {
+#[cfg(test)]
+fn run_single_sink() -> usize {
     let mut vec_sink = Vec::with_capacity(1024);
     let n = exercise_bytesink_encoders(&mut vec_sink);
     n + vec_sink.len()
@@ -110,12 +111,13 @@ pub fn run_single_sink() -> usize {
 
 /// Runs the encoder suite across 3 distinct sink types (`Vec<u8>`, `SliceSink`, `WrapperSink`)
 /// and asserts byte-for-byte parity across all three.
-pub fn run_three_sinks() -> usize {
+#[cfg(test)]
+fn run_three_sinks() -> usize {
     let mut vec_sink = Vec::with_capacity(1024);
     let n1 = exercise_bytesink_encoders(&mut vec_sink);
 
     let mut raw = [0u8; 2048];
-    let mut slice_sink = SliceSink::new(&mut raw);
+    let mut slice_sink = marbhttp_header_secure::SliceSink::new(&mut raw);
     let n2 = exercise_bytesink_encoders(&mut slice_sink);
 
     let mut wrap_sink = WrapperSink::new();

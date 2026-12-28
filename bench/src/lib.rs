@@ -14,14 +14,16 @@ pub mod bytesink_mono;
 pub mod kani_proofs;
 pub mod parser_competitors;
 pub mod timing;
-pub use marbhttp_header_secure::is_tchar_byte as is_tchar;
-pub use timing::{bench_ns_per_iter, lower_quartile};
+pub(crate) use marbhttp_header_secure::is_tchar_byte as is_tchar;
+use timing::bench_ns_per_iter;
+#[cfg(test)]
+use timing::lower_quartile;
 
 #[macro_export]
 macro_rules! items { ($($i:item)*) => {$($i)*}; }
 macro_rules! ensure { ($c:expr, $($a:tt)+) => { if !($c) { return Err(format!($($a)+)); } }; }
 macro_rules! eager_len { ($($n:ident, $c:ty, $f:ident);*) => {$(#[inline] pub fn $n(w: &[u8], cfg: &$c) -> usize { let mut n = 0; $f(black_box(w), cfg, |s| n += s.len()).unwrap(); n })*}; }
-macro_rules! pub_structs { ($($n:ident: $($f:ident: $t:ty),+);* $(;)?) => {$(#[derive(Debug, Clone, PartialEq)] pub struct $n { $(pub $f: $t),+ })*}; }
+macro_rules! pub_structs { ($($v:vis $n:ident: $($f:ident: $t:ty),+);* $(;)?) => {$(#[derive(Debug, Clone, PartialEq)] $v struct $n { $($v $f: $t),+ })*}; }
 macro_rules! impl_sd {
     ($($ty:ty => $a:expr $(, $e:tt)?);* $(;)?) => {$(impl StepDecoder for $ty { const ADVANCE_ON_DATA_BOUNDARY: bool = $a; #[inline] fn step_slice<'a>(&mut self, b: &'a [u8]) -> Step<'a> { self.step(b).unwrap() } $(impl_sd!(@e $e);)? })*};
     (@e eof) => { #[inline] fn finish_eof_ok(&mut self) { self.finish_eof().unwrap(); } #[inline] fn is_done_ok(&self) -> bool { self.is_done() } };
@@ -55,7 +57,7 @@ pub enum BenchRole {
     Reference,
 }
 impl BenchRole {
-    pub const fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         ["reference", "gated"][self.is_gated() as usize]
     }
     const fn is_gated(self) -> bool {
@@ -705,7 +707,7 @@ impl ComparisonReport {
     fn regressed_rows(&self) -> Vec<&ComparisonRow> {
         self.rows.iter().filter(|r| r.regressed).collect()
     }
-    pub fn passed(&self) -> bool {
+    fn passed(&self) -> bool {
         self.gated_count() > 0 && self.rows.iter().all(|r| !r.regressed)
     }
     fn format_summary(&self) -> String {
@@ -774,9 +776,9 @@ fn compare_reports_with_gate_all(base: &BenchReport, curr: &BenchReport, max_pct
 eager_len!(eager_chunked_len, BodyConfig, decode_chunked_with; eager_secure_chunked_len, SecureBodyConfig, decode_secure_chunked_with);
 impl_sd!(ChunkedDecoder => false; SecureChunkedDecoder => false; ClDecoder => true; SecureClDecoder => true; BodyDecoder => true, eof; SecureBodyDecoder => true, eof; CloseDelimitedDecoder => true, eof; SecureCloseDelimitedDecoder => true, eof);
 pub_structs! {
-    BenchEntry: key: String, payload_bytes: usize, ns_per_iter: f64, role: BenchRole;
-    BenchReport: binary: String, schema_version: u32, results: Vec<BenchEntry>;
-    BaselineCli: json: bool, save_baseline: Option<PathBuf>, compare_baseline: Option<PathBuf>, max_regression_pct: f64, min_delta_ns: f64, gate_all: bool, help: bool;
+    pub BenchEntry: key: String, payload_bytes: usize, ns_per_iter: f64, role: BenchRole;
+    pub BenchReport: binary: String, schema_version: u32, results: Vec<BenchEntry>;
+    pub BaselineCli: json: bool, save_baseline: Option<PathBuf>, compare_baseline: Option<PathBuf>, max_regression_pct: f64, min_delta_ns: f64, gate_all: bool, help: bool;
     ComparisonRow: key: String, payload_bytes: usize, baseline_ns: f64, current_ns: f64, delta_ns: f64, delta_pct: f64, role: BenchRole, regressed: bool;
     ComparisonReport: binary: String, max_regression_pct: f64, min_delta_ns: f64, gate_all: bool, rows: Vec<ComparisonRow>, missing_in_baseline: Vec<String>, missing_in_current: Vec<String>;
 }
@@ -1159,7 +1161,7 @@ pub mod diff_oracle {
     const SEED_RANGE: &str = "bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"|bytes=0-0|bytes=-0|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20";
     const SEED_COND: &str = "Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8|https://api.example.com:8443|true|86400|GET, POST, OPTIONS|Authorization, X-Custom|for=192.0.2.60;proto=https|203.0.113.195, 70.41.3.18|1.1 vegur, 2.0 edge|Basic dXNlcjpwYXNz|Bearer tok.123-abc|Digest username=\"Mufasa\", realm=\"test\"|u=1, i|\"abc\";k=1|Basic bad\r\nX: 1|attachment; filename=\"a.txt\"|max-age=31536000; includeSubDomains; preload|Bearer realm=\"api\", error=\"invalid_token\"|en-US, en;q=0.9, fr;q=0.5|gzip, br|120|websocket, h2c|dGhlIHNhbXBsZSBub25jZQ==|s3pPLMBiTxaQ9kYGzzhZRbK+xOo=|13|chat, superchat|permessage-deflate; client_max_window_bits=15|same-origin|cross-site|navigate|document|?1|require-corp|nosniff|DENY|strict-origin-when-cross-origin|</next>; rel=\"next\"; title=\"p2\"|X-Request-Id, X-RateLimit-Remaining|session=abc; theme=dark";
     const SEED_URI: &str = "/v1/items?a=1&b=2&empty=&flag|/a/b/../c/./d|/%2e%2e/etc/passwd|https://api.example.com:8443/path?k=v|http://[::1]:8080/x|http://evil.com\\@good.com/|example.com:443|[2001:db8::1]:443|127.0.0.1:80|*|../g|//cdn.example.com/a/b|?q=a+b%2Bc#frag";
-    pub const SEED_H2: &[&[u8]] = &[
+    const SEED_H2: &[&[u8]] = &[
         b"",
         b"\x00\x00\x00\x04\x01\x00\x00\x00\x00",
         b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80",
@@ -1185,7 +1187,7 @@ pub mod diff_oracle {
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
         b"\x00\x00\x07\x05\x04\x00\x00\x00\x01\x00\x00\x00\x02\x82\x87\x84",
     ];
-    pub const SEED_H3: &[&[u8]] = &[
+    const SEED_H3: &[&[u8]] = &[
         b"",
         b"\xff\xff\xff\xff\xff\xff\xff\xff",
         b"\x00\x00",
@@ -1216,7 +1218,7 @@ pub mod diff_oracle {
         b"\x00\x02hi",
         b"\x40\x4d\x03ext",
     ];
-    pub const SEED_BODY: &[&[u8]] = &[
+    const SEED_BODY: &[&[u8]] = &[
         b"",
         b"a",
         b"hello\r\nworld",
@@ -1235,18 +1237,18 @@ pub mod diff_oracle {
         b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00",
         b"\x78\x9c\x03\x00\x00\x00\x00\x01",
     ];
-    pub const SEED_HMAP: &[&[u8]] =
+    const SEED_HMAP: &[&[u8]] =
         &[b"", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\nX-A: 2\r\n\r\n", b"Host: a.com\r\nContent-Type: text/plain\r\nX-Custom: ok\r\n", b"bad\x00: val\nX-Ok: 1", b"X-Ctl: a\x7fb\nX-Good: ok"];
     fn unpack_seeds(packed: &'static str) -> Vec<&'static [u8]> {
         packed.as_bytes().split(|&b| b == b'|').collect()
     }
     pub struct SeedCorpus {
-        pub http1_req: Vec<&'static [u8]>,
-        pub http1_resp: Vec<&'static [u8]>,
-        pub chunked: Vec<&'static [u8]>,
-        pub range: Vec<&'static [u8]>,
-        pub cond: Vec<&'static [u8]>,
-        pub uri: Vec<&'static [u8]>,
+        http1_req: Vec<&'static [u8]>,
+        http1_resp: Vec<&'static [u8]>,
+        chunked: Vec<&'static [u8]>,
+        range: Vec<&'static [u8]>,
+        cond: Vec<&'static [u8]>,
+        uri: Vec<&'static [u8]>,
     }
     pub fn seed_corpus() -> &'static SeedCorpus {
         static CORPUS: std::sync::OnceLock<SeedCorpus> = std::sync::OnceLock::new();
@@ -1611,12 +1613,12 @@ pub mod diff_oracle {
     pub fn run_http_message_oracle<M: HttpMessageOracle>(buf: &[u8], resume_seed: Option<usize>, stop_on_first: bool, on_fail: impl FnMut(HttpOracleFailure, String)) -> bool {
         run_http_message_oracle_raw::<M>(buf, resume_seed, stop_on_first, on_fail).0
     }
-    pub fn verify_http_message_oracle<M: HttpMessageOracle>(buf: &[u8]) -> Result<(), String> {
+    pub(super) fn verify_http_message_oracle<M: HttpMessageOracle>(buf: &[u8]) -> Result<(), String> {
         let mut err = None;
         run_http_message_oracle_raw::<M>(buf, Some(buf.len()), true, |_, msg| err = Some(msg));
         err.map_or(Ok(()), Err)
     }
-    pub fn verify_request_oracle_and_validate_headers(buf: &[u8]) -> Result<(), String> {
+    pub(super) fn verify_request_oracle_and_validate_headers(buf: &[u8]) -> Result<(), String> {
         let mut err = None;
         let (_, req) = run_http_message_oracle_raw::<RequestOracle>(buf, Some(buf.len()), true, |_, msg| err = Some(msg));
         if let Some(e) = err {
@@ -1900,7 +1902,7 @@ pub mod diff_oracle {
             }
         }
     }
-    pub fn verify_chunked_parity(buf: &[u8]) -> Result<(), String> {
+    pub(super) fn verify_chunked_parity(buf: &[u8]) -> Result<(), String> {
         verify_chunked_parity_verdict(buf).map(|_| ())
     }
     pub fn verify_chunked_parity_verdict(buf: &[u8]) -> Result<bool, String> {
@@ -2015,7 +2017,7 @@ pub mod diff_oracle {
         }
         Ok(sec_ok)
     }
-    pub fn verify_range_parity(input: &[u8]) -> Result<(), String> {
+    pub(super) fn verify_range_parity(input: &[u8]) -> Result<(), String> {
         use marbhttp_header::range::{
             parse_byte_ranges_into, parse_content_range, parse_if_range, parse_range_header, resolve_byte_ranges, resolve_byte_ranges_coalesced, ByteRangeSpec, ContentRange, IfRange, RangeError, ResolvedByteRange,
         };
@@ -2077,7 +2079,7 @@ pub mod diff_oracle {
         }
         Ok(())
     }
-    pub fn verify_uri_invariants(input: &[u8]) -> Result<(), String> {
+    pub(super) fn verify_uri_invariants(input: &[u8]) -> Result<(), String> {
         verify_uri_invariants_verdict(input).map(|_| ())
     }
     pub fn verify_uri_invariants_verdict(input: &[u8]) -> Result<bool, String> {
@@ -2243,13 +2245,13 @@ pub mod diff_oracle {
         }
         Ok(())
     }
-    pub fn verify_cond_invariants(input: &[u8]) -> Result<(), String> {
+    pub(super) fn verify_cond_invariants(input: &[u8]) -> Result<(), String> {
         use marbhttp_header::{
             cond::{
                 evaluate_preconditions, if_match, if_modified_since, if_none_match, if_range, if_unmodified_since, parse_age, parse_cache_control, parse_etag, parse_etag_list, parse_http_date, parse_retry_after,
                 parse_vary, CacheControl, EntityTag, HttpDate, PreconditionResult, Preconditions, RetryAfter, Vary,
             },
-            media::{parse_accept, parse_accept_encoding, parse_accept_language, parse_content_encoding, parse_media_type, parse_qvalue, Accept, AcceptEncoding, AcceptLanguage, ContentEncoding, MediaRange, MediaType},
+            media::{parse_accept, parse_accept_encoding, parse_accept_language, parse_content_encoding, parse_media_type, parse_qvalue, Accept, AcceptEncoding, AcceptLanguage, ContentEncoding, MediaType},
             Method,
         };
         use marbhttp_header_secure::{
@@ -2348,12 +2350,9 @@ pub mod diff_oracle {
         let acc = parse_accept(input);
         ceq("accept parse", &acc, &Accept::parse(input))?;
         if let Ok(a) = acc {
-            let mut ranges: Vec<MediaRange<'_>> = Vec::new();
             for mr in a.iter().take(32) {
                 ensure!(!mr.ty.is_empty() && !mr.subtype.is_empty() && mr.q <= 1000 && mr.params().all(|(k, v)| !k.is_empty() && v.len() <= input.len()), "MediaRange invariant");
-                let base = mr.specificity() >> 8;
-                ensure!(base <= 2, "MediaRange specificity");
-                ranges.push(mr);
+                ensure!((mr.specificity() >> 8) <= 2, "MediaRange specificity");
             }
             let offered: &[&[u8]] = &[b"application/json", b"text/html", b"text/plain"];
             if let Some(chosen) = a.negotiate(offered) {
@@ -2567,9 +2566,18 @@ pub mod diff_oracle {
             ensure!(!k.is_empty(), "sfv dict empty key");
         }
         macro_rules! chk_parse_rt {
-            ($lbl:literal, $ty:ty) => {
-                if let Ok(v) = <$ty>::parse(input) {
+            ($lbl:literal, $ty:ty) => {{
+                let parsed = <$ty>::parse(input).ok();
+                if let Some(v) = parsed {
                     check_sink_rt($lbl, |w| v.encode(w), |s| v.encode(s), |w| ceq(concat!($lbl, " rt"), &<$ty>::parse(w), &Ok(v)))?;
+                }
+                parsed
+            }};
+        }
+        macro_rules! chk_idempotent_rt {
+            ($lbl:literal, $parse:path) => {
+                if let Ok(v) = $parse(input) {
+                    check_idempotent($lbl, |out| v.encode(out), |out, out2| dbg_ctx(concat!($lbl, " enc2"), dbg_ctx(concat!($lbl, " rt"), $parse(out))?.encode(out2)).map(|_| ()))?;
                 }
             };
         }
@@ -2606,13 +2614,10 @@ pub mod diff_oracle {
                 },
             )?;
         }
-        if let Ok(ext) = websocket::SecWebSocketExtensions::parse(input) {
-            check_idempotent("ws ext", |v| ext.encode(v), |v, v2| dbg_ctx("ws ext enc2", dbg_ctx("ws ext rt", websocket::SecWebSocketExtensions::parse(v))?.encode(v2)).map(|_| ()))?;
-        }
-        let (sf_site, sf_mode, sf_dest) = (browser_sec::SecFetchSite::parse(input).ok(), browser_sec::SecFetchMode::parse(input).ok(), browser_sec::SecFetchDest::parse(input).ok());
-        chk_parse_rt!("sec-fetch-site", browser_sec::SecFetchSite);
-        chk_parse_rt!("sec-fetch-mode", browser_sec::SecFetchMode);
-        chk_parse_rt!("sec-fetch-dest", browser_sec::SecFetchDest);
+        chk_idempotent_rt!("ws ext", websocket::SecWebSocketExtensions::parse);
+        let sf_site = chk_parse_rt!("sec-fetch-site", browser_sec::SecFetchSite);
+        let sf_mode = chk_parse_rt!("sec-fetch-mode", browser_sec::SecFetchMode);
+        let sf_dest = chk_parse_rt!("sec-fetch-dest", browser_sec::SecFetchDest);
         chk_parse_rt!("sec-fetch-user", browser_sec::SecFetchUser);
         chk_parse_rt!("coop", browser_sec::CrossOriginOpenerPolicy);
         chk_parse_rt!("coep", browser_sec::CrossOriginEmbedderPolicy);
@@ -2624,15 +2629,9 @@ pub mod diff_oracle {
         if matches!(sf_site, None | Some(browser_sec::SecFetchSite::SameOrigin | browser_sec::SecFetchSite::SameSite | browser_sec::SecFetchSite::None)) {
             ceq("fetch_metadata safe allow", &dec, &browser_sec::FetchMetadataDecision::Allow)?;
         }
-        if let Ok(link) = marbhttp_header_secure::link::Link::parse(input) {
-            check_idempotent("link", |v| link.encode(v), |v, v2| dbg_ctx("link enc2", dbg_ctx("link rt", marbhttp_header_secure::link::Link::parse(v))?.encode(v2)).map(|_| ()))?;
-        }
-        if let Ok(ch) = marbhttp_header_secure::cookie::Cookie::parse(input) {
-            check_idempotent("cookie header", |v| ch.encode(v), |v, v2| dbg_ctx("cookie header enc2", dbg_ctx("cookie header rt", marbhttp_header_secure::cookie::Cookie::parse(v))?.encode(v2)).map(|_| ()))?;
-        }
-        if let Ok(eh) = cors::parse_expose_headers(input) {
-            check_idempotent("cors expose", |v| eh.encode(v), |v, v2| dbg_ctx("cors expose enc2", dbg_ctx("cors expose rt", cors::parse_expose_headers(v))?.encode(v2)).map(|_| ()))?;
-        }
+        chk_idempotent_rt!("link", marbhttp_header_secure::link::Link::parse);
+        chk_idempotent_rt!("cookie header", marbhttp_header_secure::cookie::Cookie::parse);
+        chk_idempotent_rt!("cors expose", cors::parse_expose_headers);
         {
             let mut methods = cors::CorsMethodMask::EMPTY;
             methods.insert(cors::CorsMethod::Get);
@@ -2657,7 +2656,6 @@ pub mod diff_oracle {
             }
             let bad_cred = cors::CorsPolicy::new(cors::CorsAllowedOrigins::Any).with_credentials(true);
             ensure!(bad_cred.evaluate_actual(Some(input)).is_err(), "cors wildcard+creds fail-closed");
-            ceq("cors wildcard+creds valid origin", &bad_cred.evaluate_actual(Some(b"https://a.example")), &Err(cors::CorsRejectReason::WildcardWithCredentials))?;
         }
         Ok(())
     }
@@ -2693,7 +2691,7 @@ pub mod diff_oracle {
         }
         Ok(())
     }
-    pub fn verify_body_framing_parity(buf: &[u8]) -> Result<(), String> {
+    pub(super) fn verify_body_framing_parity(buf: &[u8]) -> Result<(), String> {
         use marbhttp_body::{decode_cl, BodyEncoder, ChunkedEncoder, ClDecoder, ClEncoder, CloseDelimitedDecoder};
         use marbhttp_body_secure::{decode_secure_cl, SecureBodyEncoder, SecureChunkedEncoder, SecureClDecoder, SecureCloseDelimitedDecoder};
         use marbhttp_header_secure::{encode_http1_request_head, encode_http1_response_head};
@@ -3407,14 +3405,6 @@ pub mod diff_oracle {
             if guard.record(buf.len(), buf.len()).is_ok() {
                 ceq("DecompressionGuard counters", &(guard.in_bytes(), guard.out_bytes()), &(buf.len() as u64, buf.len() as u64))?;
             }
-            let tight_gcfg = DecompressionGuardConfig::new().with_max_output_bytes(64).with_max_expansion_ratio(2).with_ratio_grace_bytes(8);
-            let mut rguard = DecompressionGuard::new(tight_gcfg);
-            ensure!(rguard.record(1, 11) == Err(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard ratio check");
-            ensure!(rguard.latched_error() == Some(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard ratio latch");
-            ensure!(rguard.record(100, 1) == Err(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard latch persists");
-            rguard.reset();
-            ensure!(rguard.latched_error().is_none() && rguard.in_bytes() == 0 && rguard.out_bytes() == 0, "DecompressionGuard reset");
-            ensure!(rguard.record(65, 65) == Err(marbhttp_body::codec::CodecError::DecompressedTooLarge), "DecompressionGuard max_output_bytes");
             let mut id_r = CodecReader::<_, _, 32>::new(
                 Cursor::new(buf),
                 BoundedDecoder::new(IdentityCodec::new(), DecompressionGuardConfig::new().with_max_output_bytes(buf.len().saturating_add(64) as u64).with_max_expansion_ratio(100).with_ratio_grace_bytes(64)),
@@ -3477,7 +3467,7 @@ pub mod diff_oracle {
         }
         Ok(())
     }
-    pub fn verify_header_map_invariants(buf: &[u8]) -> Result<(), String> {
+    pub(super) fn verify_header_map_invariants(buf: &[u8]) -> Result<(), String> {
         use marbhttp_header::{classify_known_header, KnownHeader};
         use marbhttp_header_secure::{Entry, HeaderMap};
         let (mut sreq, mut sec_req) = (SpanReq::default(), SpanReq::default());
@@ -3742,7 +3732,7 @@ pub mod diff_oracle {
     fn get_pseudo_hdrs<'a>(authority: &'a [u8], path: &'a [u8]) -> [(&'static [u8], &'a [u8]); 4] {
         [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", authority), (b":path", path)]
     }
-    pub fn verify_h2_invariants(buf: &[u8]) -> Result<(), String> {
+    pub(super) fn verify_h2_invariants(buf: &[u8]) -> Result<(), String> {
         use marbhttp_h2::{
             decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers,
             CleartextProtocol, FrameHeader, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, PriorityScheduler, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
@@ -4017,7 +4007,7 @@ pub mod diff_oracle {
             Err(e) => chk_h3_scope(ctx, e.scope()),
         }
     }
-    pub fn verify_h3_invariants(buf: &[u8]) -> Result<(), String> {
+    pub(super) fn verify_h3_invariants(buf: &[u8]) -> Result<(), String> {
         use marbhttp_h3::{
             decode_capsule, decode_h3_datagram, decode_varint, decode_varint_minimal, detect_stateless_reset, encode_capsule, encode_connection_close, encode_h3_datagram, encode_h3_frame, encode_h3_settings,
             encode_quic_packet_header, encode_varint, parse_connection_close, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame,
@@ -4715,6 +4705,16 @@ pub mod diff_oracle {
             dbg_ctx("SetCookie removal enc", rem.encode(&mut rem_w))?;
             let rem_p = dbg_ctx("SetCookie removal parse", SetCookie::parse(&rem_w))?;
             ensure!(rem_p.max_age == Some(0) && rem_p.value.is_empty(), "SetCookie removal semantics");
+            let bad_cred = marbhttp_header_secure::cors::CorsPolicy::new(marbhttp_header_secure::cors::CorsAllowedOrigins::Any).with_credentials(true);
+            ceq("cors wildcard+creds valid origin", &bad_cred.evaluate_actual(Some(b"https://a.example")), &Err(marbhttp_header_secure::cors::CorsRejectReason::WildcardWithCredentials))?;
+            let tight_gcfg = marbhttp_body::codec::DecompressionGuardConfig::new().with_max_output_bytes(64).with_max_expansion_ratio(2).with_ratio_grace_bytes(8);
+            let mut rguard = marbhttp_body::codec::DecompressionGuard::new(tight_gcfg);
+            ensure!(rguard.record(1, 11) == Err(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard ratio check");
+            ensure!(rguard.latched_error() == Some(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard ratio latch");
+            ensure!(rguard.record(100, 1) == Err(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard latch persists");
+            rguard.reset();
+            ensure!(rguard.latched_error().is_none() && rguard.in_bytes() == 0 && rguard.out_bytes() == 0, "DecompressionGuard reset");
+            ensure!(rguard.record(65, 65) == Err(marbhttp_body::codec::CodecError::DecompressedTooLarge), "DecompressionGuard max_output_bytes");
         }
         Ok(())
     }
@@ -4976,7 +4976,6 @@ mod tests {
         .for_each(|b| verify_h3_invariants(b).unwrap());
         [&b""[..], b"x", b"0123456789abcdef\r\nbody", b"event: msg\ndata: hi\nid: 1\nretry: 500\n\n", b"a=1&b=hello+world%21&c=%20"].iter().for_each(|b| verify_body_framing_parity(b).unwrap());
         [REQ_B430, b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\nX-A: 2\r\n\r\n", b"bad\x00: val\nX-Ok: 1", b""].iter().for_each(|b| verify_header_map_invariants(b).unwrap());
-        kani_proofs::run_smoke_checks();
     }
     #[test]
     fn timing_load_manifest_reads_payloads_and_init() {

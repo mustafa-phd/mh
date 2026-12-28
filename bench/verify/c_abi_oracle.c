@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /*@
@@ -97,19 +98,20 @@ int mh_oracle_check_h1_request_head(const uint8_t *buf, size_t len) {
     while (i < len && buf[i] > 0x20 && buf[i] < 0x7f) {
         ++i;
     }
-    if (i == tstart || i + 10 > len || buf[i] != ' ') {
+    if (i == tstart || i >= len || buf[i] != ' ') {
         return -1;
     }
     ++i;
     /* HTTP/1.0 or HTTP/1.1 + CRLF */
-    if (memcmp(buf + i, "HTTP/1.", 7) != 0 ||
+    if (len - i < 10 ||
+        memcmp(buf + i, "HTTP/1.", 7) != 0 ||
         (buf[i + 7] != '0' && buf[i + 7] != '1') ||
         buf[i + 8] != '\r' || buf[i + 9] != '\n') {
         return -1;
     }
     i += 10;
     /* Header lines: *(tchar+ ":" OWS field-value CRLF) CRLF */
-    while (i + 1 < len) {
+    while (len - i >= 2) {
         if (buf[i] == '\r' && buf[i + 1] == '\n') {
             return 0;
         }
@@ -133,7 +135,7 @@ int mh_oracle_check_h1_request_head(const uint8_t *buf, size_t len) {
             }
             ++i;
         }
-        if (i + 1 >= len || buf[i] != '\r' || buf[i + 1] != '\n') {
+        if (len - i < 2 || buf[i] != '\r' || buf[i + 1] != '\n') {
             return -1;
         }
         i += 2;
@@ -153,9 +155,24 @@ void cbmc_harness_quic_varint(void) {
         __CPROVER_assert(val <= (((uint64_t)1 << 62) - 1), "varint <= 2^62-1");
     }
 }
+void cbmc_harness_h1_request_head(void) {
+    uint8_t buf[32];
+    size_t len;
+    __CPROVER_assume(len <= sizeof(buf));
+    int rc = mh_oracle_check_h1_request_head(buf, len);
+    __CPROVER_assert(rc == 0 || rc == -1, "h1 request head result in {0, -1}");
+}
 #endif
 
 #ifndef CBMC
+static void check_h1_heap_exact(const char *s, size_t len, int expected) {
+    uint8_t *exact = (uint8_t *)malloc(len);
+    assert(exact != NULL);
+    memcpy(exact, s, len);
+    assert(mh_oracle_check_h1_request_head(exact, len) == expected);
+    free(exact);
+}
+
 int main(void) {
     uint64_t val = 0;
     size_t consumed = 0;
@@ -187,6 +204,13 @@ int main(void) {
 
     const char *bare_lf = "GET / HTTP/1.1\nHost: a\n\n";
     assert(mh_oracle_check_h1_request_head((const uint8_t *)bare_lf, strlen(bare_lf)) == -1);
+
+    /* Exact-sized heap buffers (no trailing NUL) to catch 1-byte over-reads under Valgrind. */
+    check_h1_heap_exact("GET /xxxxx HTTP/1.1\r", 20, -1);
+    check_h1_heap_exact("GET / HTTP/1.1\r\n", 16, -1);
+    check_h1_heap_exact("GET / HTTP/1.1\r\n\r\n", 18, 0);
+    check_h1_heap_exact("GET / HTTP/1.1\r\nHost: a\r", 24, -1);
+    check_h1_heap_exact("GET / HTTP/1.1\r\nHost: a\r\n\r", 26, -1);
 
     printf("c_abi_oracle: PASS (QUIC varint RFC 9000 + HTTP/1.1 RFC 9112 invariants)\n");
     return 0;
