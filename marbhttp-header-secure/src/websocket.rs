@@ -115,9 +115,15 @@ fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid
 fn fmt_push(f: &mut fmt::Formatter<'_>, write_to: impl FnOnce(&mut dyn FnMut(&[u8]) -> fmt::Result) -> fmt::Result) -> fmt::Result {
     write_to(&mut |b| f.write_str(core::str::from_utf8(b).unwrap_or("")))
 }
-#[inline(always)]
-fn sink_push<S: ByteSink + ?Sized>(out: &mut S, write_to: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), SinkOverflow>) -> Result<(), SinkOverflow>) -> Result<usize, SinkOverflow> {
+type PushChunk<'a> = dyn FnMut(&[u8]) -> Result<(), SinkOverflow> + 'a;
+#[inline(never)]
+fn sink_push_dyn(out: &mut dyn ByteSink, write_to: &mut dyn FnMut(&mut PushChunk<'_>) -> Result<(), SinkOverflow>) -> Result<usize, SinkOverflow> {
     write_atomic(out, |s| write_to(&mut |b| s.try_extend_from_slice(b)))
+}
+#[inline(always)]
+fn sink_push<S: ByteSink + ?Sized>(out: &mut S, write_to: impl FnOnce(&mut PushChunk<'_>) -> Result<(), SinkOverflow>) -> Result<usize, SinkOverflow> {
+    let mut f = Some(write_to);
+    sink_push_dyn(&mut crate::sink::DynSinkRef(out), &mut |p| f.take().map_or(Ok(()), |cb| cb(p)))
 }
 #[doc = "Single protocol entry (`protocol-name [\"/\" protocol-version]`) in an RFC 9110 §7.8 `Upgrade` header."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

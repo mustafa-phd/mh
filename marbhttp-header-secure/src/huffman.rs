@@ -43,6 +43,25 @@ const HUFFMAN_LENS: [u8; 257] = [
     23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22, 22,
     25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26, 30,
 ];
+macro_rules! encode_bits_bf64_quads {
+    ($input:expr, $max_quad:expr, $push:ident, $fallback:ident) => {{
+        let (quads, rem) = $input.as_chunks::<4>();
+        for &q in quads {
+            let (e0, e1, e2, e3) = (HUFFMAN_ENC[q[0] as usize], HUFFMAN_ENC[q[1] as usize], HUFFMAN_ENC[q[2] as usize], HUFFMAN_ENC[q[3] as usize]);
+            let (l0, l1, l2, l3) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32, (e2 & 0xff) as u32, (e3 & 0xff) as u32);
+            let (l01, c01, l23, c23) = (l0 + l1, ((e0 >> 8) << l1) | (e1 >> 8), l2 + l3, ((e2 >> 8) << l3) | (e3 >> 8));
+            if l01 + l23 <= $max_quad {
+                $push!((c01 << l23) | c23, l01 + l23);
+            } else {
+                $fallback!(e0, l0, e1, l1, e2, l2, e3, l3, c01, l01, c23, l23);
+            }
+        }
+        for &b in rem {
+            let e = HUFFMAN_ENC[b as usize];
+            $push!(e >> 8, (e & 0xff) as u32);
+        }
+    }};
+}
 macro_rules! encode_bits_bf64_padded {
     ($input:expr, ($b8:ident, $adv:ident) => $emit8:expr, $tb:ident => $emit_tail:expr) => {{
         let (mut acc, mut acc_bits) = (0u64, 0u32);
@@ -56,24 +75,15 @@ macro_rules! encode_bits_bf64_padded {
                 (acc, acc_bits) = (word << (total & !7), total & 7);
             }};
         }
-        let (quads, rem) = $input.as_chunks::<4>();
-        for &q in quads {
-            let (e0, e1, e2, e3) = (HUFFMAN_ENC[q[0] as usize], HUFFMAN_ENC[q[1] as usize], HUFFMAN_ENC[q[2] as usize], HUFFMAN_ENC[q[3] as usize]);
-            let (l0, l1, l2, l3) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32, (e2 & 0xff) as u32, (e3 & 0xff) as u32);
-            let (l01, l23) = (l0 + l1, l2 + l3);
-            if l01 + l23 <= 56 {
-                push_le56!(((((e0 >> 8) << l1) | (e1 >> 8)) << l23) | (((e2 >> 8) << l3) | (e3 >> 8)), l01 + l23);
-            } else {
-                push_le56!(e0 >> 8, l0);
-                push_le56!(e1 >> 8, l1);
-                push_le56!(e2 >> 8, l2);
-                push_le56!(e3 >> 8, l3);
-            }
+        macro_rules! fallback_le56 {
+            ($e0:expr, $l0:expr, $e1:expr, $l1:expr, $e2:expr, $l2:expr, $e3:expr, $l3:expr, $_c01:expr, $_l01:expr, $_c23:expr, $_l23:expr) => {{
+                push_le56!($e0 >> 8, $l0);
+                push_le56!($e1 >> 8, $l1);
+                push_le56!($e2 >> 8, $l2);
+                push_le56!($e3 >> 8, $l3);
+            }};
         }
-        for &b in rem {
-            let e = HUFFMAN_ENC[b as usize];
-            push_le56!(e >> 8, (e & 0xff) as u32);
-        }
+        encode_bits_bf64_quads!($input, 56, push_le56, fallback_le56);
         if acc_bits > 0 {
             let $tb = ((acc >> 56) as u8) | (0xffu8 >> acc_bits);
             $emit_tail
@@ -96,22 +106,13 @@ macro_rules! encode_bits_bf64_exact {
                 }
             }};
         }
-        let (quads, rem) = $input.as_chunks::<4>();
-        for &q in quads {
-            let (e0, e1, e2, e3) = (HUFFMAN_ENC[q[0] as usize], HUFFMAN_ENC[q[1] as usize], HUFFMAN_ENC[q[2] as usize], HUFFMAN_ENC[q[3] as usize]);
-            let (l0, l1, l2, l3) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32, (e2 & 0xff) as u32, (e3 & 0xff) as u32);
-            let (l01, c01, l23, c23) = (l0 + l1, ((e0 >> 8) << l1) | (e1 >> 8), l2 + l3, ((e2 >> 8) << l3) | (e3 >> 8));
-            if l01 + l23 < 64 {
-                push_bits!((c01 << l23) | c23, l01 + l23);
-            } else {
-                push_bits!(c01, l01);
-                push_bits!(c23, l23);
-            }
+        macro_rules! fallback_exact {
+            ($_e0:expr, $_l0:expr, $_e1:expr, $_l1:expr, $_e2:expr, $_l2:expr, $_e3:expr, $_l3:expr, $c01:expr, $l01:expr, $c23:expr, $l23:expr) => {{
+                push_bits!($c01, $l01);
+                push_bits!($c23, $l23);
+            }};
         }
-        for &b in rem {
-            let e = HUFFMAN_ENC[b as usize];
-            push_bits!(e >> 8, (e & 0xff) as u32);
-        }
+        encode_bits_bf64_quads!($input, 63, push_bits, fallback_exact);
         if acc_bits > 0 {
             let ($tail, $tb) = ((acc_bits as usize).div_ceil(8), ((acc << (64 - acc_bits)) | (u64::MAX >> acc_bits)).to_be_bytes());
             $emit_tail
@@ -271,22 +272,13 @@ fn encode_shorter_stack<const N: usize, S: ByteSink + ?Sized>(input: &[u8], out:
 }
 #[cold]
 #[inline(never)]
-fn encode_shorter_mid<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Option<usize> {
-    encode_shorter_stack::<520, S>(input, out)
+fn encode_shorter_mid_dyn(input: &[u8], out: &mut dyn ByteSink) -> Option<usize> {
+    encode_shorter_stack::<520, dyn ByteSink>(input, out)
 }
-#[doc = "Single-pass Huffman encoder that writes into `out` only if the encoded length is `< input.len()`."]
-#[inline]
-pub fn huffman_encode_shorter<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Option<usize> {
-    let limit = input.len();
-    if limit <= 1 {
-        return None;
-    } else if limit <= 128 {
-        return encode_shorter_stack::<136, S>(input, out);
-    }
-    if limit <= 512 {
-        return encode_shorter_mid(input, out);
-    }
-    let (start, max_out) = (out.len(), limit - 1);
+#[cold]
+#[inline(never)]
+fn encode_shorter_long_dyn(input: &[u8], out: &mut dyn ByteSink) -> Option<usize> {
+    let (start, max_out) = (out.len(), input.len() - 1);
     if let Some(dst) = out.try_claim_slice(max_out) {
         return match huffman_encode_into_slice(input, dst) {
             Some(hlen) => {
@@ -300,11 +292,25 @@ pub fn huffman_encode_shorter<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
         };
     }
     let hlen = huffman_encoded_len(input);
-    if hlen >= limit {
+    if hlen >= input.len() {
         return None;
     }
     out.reserve(hlen);
     write_atomic(out, |o| huffman_encode_into(input, o)).ok()
+}
+#[doc = "Single-pass Huffman encoder that writes into `out` only if the encoded length is `< input.len()`."]
+#[inline]
+pub fn huffman_encode_shorter<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Option<usize> {
+    let limit = input.len();
+    if limit <= 1 {
+        return None;
+    } else if limit <= 128 {
+        return encode_shorter_stack::<136, S>(input, out);
+    }
+    if limit <= 512 {
+        return encode_shorter_mid_dyn(input, &mut crate::sink::DynSinkRef(out));
+    }
+    encode_shorter_long_dyn(input, &mut crate::sink::DynSinkRef(out))
 }
 #[cold]
 #[inline(never)]
@@ -786,4 +792,36 @@ pub(crate) fn huffman_decode_with_flags(input: &[u8], out: &mut Vec<u8>, max_out
 #[inline]
 pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), HuffmanError> {
     huffman_decode_with_flags(input, out, max_out_len).map(|_| ())
+}
+#[inline(never)]
+fn huffman_decode_into_dyn(input: &[u8], out: &mut dyn ByteSink, max_out_len: usize) -> Result<usize, HuffmanError> {
+    let (old_len, max_possible) = (out.len(), input.len().saturating_mul(8) / 5);
+    let rem_limit = max_out_len.saturating_sub(old_len);
+    if rem_limit >= max_possible && max_possible <= 256 {
+        let mut tmp = [0u8; 264];
+        let (n, _) = huffman_decode_into_slice_checked(input, &mut tmp)?;
+        out.try_extend_from_slice(&tmp[..n]).map_err(|_| HuffmanError::OutputTooLarge)?;
+        return Ok(n);
+    }
+    if out.is_unbounded() {
+        out.reserve(max_possible.min(rem_limit));
+    }
+    write_atomic(out, |o| {
+        let mut buf = [0u8; 520];
+        let mut overflow = false;
+        let res = huffman_decode_fast_core::<true>(input, &mut buf, rem_limit, |chunk| {
+            if !overflow && o.try_extend_from_slice(chunk).is_err() {
+                overflow = true;
+            }
+        });
+        if overflow {
+            return Err(HuffmanError::OutputTooLarge);
+        }
+        res.map(|_| ())
+    })
+}
+#[doc = "Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into any [`ByteSink`], enforcing `max_out_len` and returning bytes written."]
+#[inline(always)]
+pub fn huffman_decode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_out_len: usize) -> Result<usize, HuffmanError> {
+    huffman_decode_into_dyn(input, &mut crate::sink::DynSinkRef(out), max_out_len)
 }

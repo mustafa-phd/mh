@@ -10,6 +10,7 @@
 //! ```
 
 use crate::{
+    _swar::has_ascii_upper,
     arena::{find_empty_slot, IntrusiveLink, IntrusiveList, KeyTable, INTMAP_EMPTY},
     classify_known_header, ensure, eq_ascii_ci_fast, impl_default, tchar_name_valid_no_us, value_control_free, Header, KnownHeader, ParseError, SecureError, Span,
 };
@@ -142,18 +143,6 @@ enum EntryLoc {
 enum VacantLoc {
     Known(KnownHeader),
     Custom(u64, Option<usize>),
-}
-#[inline(always)]
-fn has_ascii_upper(s: &[u8]) -> bool {
-    let (chunks, rem) = s.as_chunks::<8>();
-    for &c in chunks {
-        let w = u64::from_ne_bytes(c);
-        let lo = w & 0x7f7f_7f7f_7f7f_7f7f;
-        if (lo.wrapping_add(0x3f3f_3f3f_3f3f_3f3f) & !lo.wrapping_add(0x2525_2525_2525_2525) & !w & 0x8080_8080_8080_8080) != 0 {
-            return true;
-        }
-    }
-    rem.iter().any(u8::is_ascii_uppercase)
 }
 #[derive(Clone, Copy)]
 struct ExtendSnap {
@@ -395,6 +384,14 @@ impl HeaderMap {
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
         let mut m = Self::new();
+        m.entries.reserve(capacity);
+        m.buf.reserve(capacity.saturating_mul(32));
+        m
+    }
+    #[doc = "Creates an empty [`HeaderMap`] pre-allocated for at least `capacity` header entries and seeded explicitly with `seed` for custom-header hashing."]
+    #[inline]
+    pub fn with_capacity_and_seed(capacity: usize, seed: u64) -> Self {
+        let mut m = Self::with_seed(seed);
         m.entries.reserve(capacity);
         m.buf.reserve(capacity.saturating_mul(32));
         m

@@ -86,7 +86,7 @@ pub use priority::{sfv, ExtensiblePriority};
 pub use range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
 #[cfg(feature = "alloc")]
 pub use sink::BoundedVecSink;
-pub use sink::{ByteSink, SinkOverflow, SliceSink};
+pub use sink::{as_dyn_sink, ByteSink, DynSinkRef, SinkOverflow, SliceSink};
 pub use typed::{decode_combined, CombinableTypedHeader, TypedHeader, TypedHeaderName, TypedInsertError};
 pub(crate) use types::{is_connect_2xx, is_no_body_response};
 pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
@@ -245,6 +245,45 @@ pub mod _swar {
     pub const fn word_has_mask(w: u64, c: u8) -> u64 {
         let z = w ^ (c as u64 * 0x0101_0101_0101_0101);
         z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8
+    }
+    #[doc = "Returns a 4-byte SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."]
+    #[inline(always)]
+    pub const fn word_has_mask4(w: u32, c: u8) -> u32 {
+        let z = w ^ (c as u32 * 0x0101_0101);
+        z.wrapping_sub(0x0101_0101) & !z & 0x8080_8080
+    }
+    #[doc = "Returns `true` if `s` contains any ASCII uppercase letter (`A..=Z`) using 8-byte SWAR."]
+    #[inline(always)]
+    pub fn has_ascii_upper(s: &[u8]) -> bool {
+        let (chunks, rem) = s.as_chunks::<8>();
+        for &c in chunks {
+            let w = u64::from_ne_bytes(c);
+            let lo = w & 0x7f7f_7f7f_7f7f_7f7f;
+            if (lo.wrapping_add(0x3f3f_3f3f_3f3f_3f3f) & !lo.wrapping_add(0x2525_2525_2525_2525) & !w & H8) != 0 {
+                return true;
+            }
+        }
+        rem.iter().any(u8::is_ascii_uppercase)
+    }
+    #[doc = "Scans an RFC 9110 `tchar` token starting at `i` using 8-byte SWAR, returning the index of the first non-`tchar` byte."]
+    #[inline(always)]
+    pub fn scan_token_end(input: &[u8], mut i: usize) -> usize {
+        while let Some(&c) = input.get(i..).and_then(<[u8]>::first_chunk::<8>) {
+            let bad = swar_bad_alnum8(u64::from_le_bytes(c));
+            if bad != 0 {
+                i += (bad.trailing_zeros() >> 3) as usize;
+                if !super::is_tchar_byte(input[i]) {
+                    return i;
+                }
+                i += 1;
+                continue;
+            }
+            i += 8;
+        }
+        while i < input.len() && super::is_tchar_byte(input[i]) {
+            i += 1;
+        }
+        i
     }
     #[doc = "Finds the first occurrence of `needle` in `s` using 8-byte SWAR scanning."]
     #[inline(always)]
@@ -517,6 +556,11 @@ pub mod _swar {
     pub fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
         super::eq_ascii_ci_fast(a, b)
     }
+    #[doc = "ASCII case-insensitive byte-slice equality using 8-byte SWAR, additionally rejecting `':'`, `'\\r'`, or `'\\n'` in the matched bytes."]
+    #[inline(always)]
+    pub fn eq_ascii_ci_no_delim(a: &[u8], b: &[u8]) -> bool {
+        super::eq_ascii_ci_fast_ex::<true>(a, b)
+    }
     #[doc = "Validates short HTTP/1.x fast-path security headers (`Connection`, `Content-Length`) via the canonical framing validator."]
     #[inline]
     pub fn finish_short_secure_headers(buf: &[u8], hdrs: &[super::Header], host: Option<super::Span>, code: Option<u16>, g: &super::SecureConfig) -> Option<super::SecureMetadata> {
@@ -559,9 +603,11 @@ pub mod _swar {
     }
     #[doc = "Shared 256-entry character classification bitflags table (low 2 bits encode RFC 3986 pchar class)."]
     pub const CHAR_FLAGS_CONST: [u16; 256] = super::CHAR_FLAGS_CONST;
+    #[doc = "Static 256-entry character classification bitflags table (low 2 bits encode RFC 3986 pchar class)."]
+    pub static CHAR_FLAGS: [u16; 256] = super::CHAR_FLAGS_CONST;
 }
 pub(crate) use _swar::{
-    eq_ascii_4, eq_ascii_8, hash_bytes_wy, is_ctl_byte, is_standard_method, scan_quoted_checked, skip_ows, skip_ows_sep, split_byte_swar, swar_bad_alnum8, swar_out4, swar_out8, te_list_line, write_u64_sink,
+    eq_ascii_4, eq_ascii_8, hash_bytes_wy, is_ctl_byte, is_standard_method, scan_quoted_checked, skip_ows, skip_ows_sep, split_byte_swar, swar_bad_alnum8, swar_out4, swar_out8, te_list_line, write_u64_sink, CHAR_FLAGS,
 };
 
 #[inline(always)]
@@ -624,7 +670,10 @@ pub(crate) const fn eq_ascii_lower_const<const N: usize>(a: &[u8], lower: &[u8; 
     true
 }
 #[inline(always)]
-fn eq_ascii_ci_u64(wa: u64, wb: u64) -> bool {
+fn eq_ascii_ci_u64<const FORBID_DELIM: bool>(wa: u64, wb: u64) -> bool {
+    if FORBID_DELIM && (_swar::word_has_mask(wa, b':') | _swar::word_has_mask(wa, b'\r') | _swar::word_has_mask(wa, b'\n')) != 0 {
+        return false;
+    }
     let diff = wa ^ wb;
     if diff == 0 {
         return true;
@@ -637,7 +686,10 @@ fn eq_ascii_ci_u64(wa: u64, wb: u64) -> bool {
     ((diff << 2) & !((!lc) & (lo + 0x1f1f_1f1f_1f1f_1f1f) & !(lo + 0x0505_0505_0505_0505) & 0x8080_8080_8080_8080)) == 0
 }
 #[inline(always)]
-fn eq_ascii_ci_u32(wa: u32, wb: u32) -> bool {
+fn eq_ascii_ci_u32<const FORBID_DELIM: bool>(wa: u32, wb: u32) -> bool {
+    if FORBID_DELIM && (_swar::word_has_mask4(wa, b':') | _swar::word_has_mask4(wa, b'\r') | _swar::word_has_mask4(wa, b'\n')) != 0 {
+        return false;
+    }
     let diff = wa ^ wb;
     if diff == 0 {
         return true;
@@ -650,35 +702,40 @@ fn eq_ascii_ci_u32(wa: u32, wb: u32) -> bool {
     ((diff << 2) & !((!lc) & (lo + 0x1f1f_1f1f) & !(lo + 0x0505_0505) & 0x8080_8080)) == 0
 }
 #[inline(always)]
-pub(crate) fn eq_ascii_ci_fast(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn eq_ascii_ci_fast_ex<const FORBID_DELIM: bool>(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     if len != b.len() {
         return false;
     }
     if len >= 8 {
         if len <= 16 {
-            return eq_ascii_ci_u64(read_le_u64(a, 0), read_le_u64(b, 0)) && eq_ascii_ci_u64(read_le_u64(a, len - 8), read_le_u64(b, len - 8));
+            return eq_ascii_ci_u64::<FORBID_DELIM>(read_le_u64(a, 0), read_le_u64(b, 0)) && eq_ascii_ci_u64::<FORBID_DELIM>(read_le_u64(a, len - 8), read_le_u64(b, len - 8));
         }
         let mut i = 0usize;
         while i + 8 <= len {
-            if !eq_ascii_ci_u64(read_le_u64(a, i), read_le_u64(b, i)) {
+            if !eq_ascii_ci_u64::<FORBID_DELIM>(read_le_u64(a, i), read_le_u64(b, i)) {
                 return false;
             }
             i += 8;
         }
-        return eq_ascii_ci_u64(read_le_u64(a, len - 8), read_le_u64(b, len - 8));
+        return eq_ascii_ci_u64::<FORBID_DELIM>(read_le_u64(a, len - 8), read_le_u64(b, len - 8));
     }
     if len >= 4 {
-        return eq_ascii_ci_u32(read_le_u32(a, 0), read_le_u32(b, 0)) && eq_ascii_ci_u32(read_le_u32(a, len - 4), read_le_u32(b, len - 4));
+        return eq_ascii_ci_u32::<FORBID_DELIM>(read_le_u32(a, 0), read_le_u32(b, 0)) && eq_ascii_ci_u32::<FORBID_DELIM>(read_le_u32(a, len - 4), read_le_u32(b, len - 4));
     }
     let mut i = 0usize;
     while i < len {
-        if !a[i].eq_ignore_ascii_case(&b[i]) {
+        let ca = a[i];
+        if (FORBID_DELIM && matches!(ca, b':' | b'\r' | b'\n')) || !ca.eq_ignore_ascii_case(&b[i]) {
             return false;
         }
         i += 1;
     }
     true
+}
+#[inline(always)]
+pub(crate) fn eq_ascii_ci_fast(a: &[u8], b: &[u8]) -> bool {
+    eq_ascii_ci_fast_ex::<false>(a, b)
 }
 #[inline(always)]
 pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool {
@@ -696,12 +753,14 @@ pub const TE_TOKEN_CHARS: [bool; 256] = {
     }
     t
 };
+#[doc = "Static reference to the RFC 9110 tchar table, avoiding duplicated `.rodata` for runtime indexing."]
+pub static TE_TOKEN_CHARS_STATIC: [bool; 256] = TE_TOKEN_CHARS;
 #[doc = "Shared RFC 9110 tchar lookup table alias for sibling crates."]
 #[doc(hidden)]
 pub use TE_TOKEN_CHARS as TOKEN_MAP;
-#[doc = "Shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."]
+#[doc = "Shared static ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."]
 #[doc(hidden)]
-pub const HEX_LUT: [u8; 256] = {
+pub static HEX_LUT: [u8; 256] = {
     let (mut t, mut i) = ([0xFFu8; 256], 0usize);
     while i < 256 {
         (t[i], i) = (
@@ -717,7 +776,7 @@ pub const HEX_LUT: [u8; 256] = {
     t
 };
 #[doc = "Static reference to the shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."]
-pub static HEX_LUT_STATIC: [u8; 256] = HEX_LUT;
+pub use HEX_LUT as HEX_LUT_STATIC;
 #[doc = "Returns `true` if `b` is a valid RFC 9110 token character (`tchar`), backed by the shared static flag table."]
 #[inline(always)]
 pub fn is_tchar_byte(b: u8) -> bool {
@@ -792,7 +851,6 @@ pub(crate) const CHAR_FLAGS_CONST: [u16; 256] = {
     }
     t
 };
-pub(crate) static CHAR_FLAGS: [u16; 256] = CHAR_FLAGS_CONST;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Utf8ByteStepper {
     need: u8,
@@ -862,11 +920,8 @@ pub(crate) fn is_tchar(s: &[u8]) -> bool {
     !s.is_empty() && tchar_name_valid(s)
 }
 #[inline(always)]
-pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize {
-    while i < s.len() && is_tchar_byte(s[i]) {
-        i += 1;
-    }
-    i
+pub(crate) fn scan_tchar_end(s: &[u8], i: usize) -> usize {
+    _swar::scan_token_end(s, i)
 }
 #[inline(always)]
 pub(crate) fn walk_quoted_chunks<'a, const UNESCAPE: bool, E: Copy>(raw: &'a [u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), E>) -> Result<(), E> {

@@ -1641,3 +1641,321 @@ impl<K: IntrusiveKey> UrgencyBuckets<K> {
         }
     }
 }
+/// Decision returned by a [`SlabPriorityScheduler::drain_pending_recheck`] predicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PendingRecheckAction {
+    /// Stream is now writable; move it back into its active urgency bucket.
+    Unblock,
+    /// Stream is still blocked; move it back to the blocked list.
+    KeepBlocked,
+    /// Stream is no longer tracked; remove it from the scheduler.
+    Remove,
+}
+/// Decision returned by a [`SlabPriorityScheduler::select_next`] predicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StreamSelectAction {
+    /// Select this stream as the next candidate (applying incremental round-robin rotation if enabled).
+    Select,
+    /// Stream is currently flow-control blocked; move it to the blocked list and keep scanning.
+    Block,
+    /// Stream is closed or has no data; remove it from the scheduler and keep scanning.
+    Remove,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchedState {
+    Free,
+    Active,
+    Blocked,
+    PendingRecheck,
+}
+#[derive(Clone, Copy, Debug)]
+struct SchedNode<K: Copy> {
+    key: K,
+    urgency: u8,
+    incremental: bool,
+    state: SchedState,
+    link: IntrusiveLink<u32>,
+}
+/// Generic slab-backed O(1) RFC 9218 priority scheduler supporting both HTTP/2 (`u32`) and HTTP/3 (`u64`) stream IDs.
+#[derive(Clone, Debug)]
+pub struct SlabPriorityScheduler<K: Copy + Eq + Into<u64>> {
+    nodes: Vec<SchedNode<K>>,
+    free_head: u32,
+    index: IntMap<u32>,
+    buckets: UrgencyBuckets<u32>,
+    blocked: IntrusiveList<u32>,
+    pending_recheck: IntrusiveList<u32>,
+    active_len: usize,
+    blocked_len: usize,
+}
+impl<K: Copy + Eq + Into<u64>> Default for SlabPriorityScheduler<K> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
+    /// Creates an empty [`SlabPriorityScheduler`] with zero initial heap allocations.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { nodes: Vec::new(), free_head: u32::MAX, index: IntMap::new(), buckets: UrgencyBuckets::EMPTY, blocked: IntrusiveList::EMPTY, pending_recheck: IntrusiveList::EMPTY, active_len: 0, blocked_len: 0 }
+    }
+    /// Creates an empty [`SlabPriorityScheduler`] seeded explicitly with `seed` for stream-ID hashing.
+    #[inline]
+    pub const fn with_seed(seed: u64) -> Self {
+        Self { nodes: Vec::new(), free_head: u32::MAX, index: IntMap::with_seed(seed), buckets: UrgencyBuckets::EMPTY, blocked: IntrusiveList::EMPTY, pending_recheck: IntrusiveList::EMPTY, active_len: 0, blocked_len: 0 }
+    }
+    /// Returns the total number of tracked streams (active + blocked + pending recheck).
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+    /// Returns `true` if no streams are currently tracked.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+    /// Returns the number of active (schedulable) streams across all urgency buckets.
+    #[inline(always)]
+    pub const fn active_len(&self) -> usize {
+        self.active_len
+    }
+    /// Returns the number of blocked streams (including those queued for pending recheck).
+    #[inline(always)]
+    pub const fn blocked_len(&self) -> usize {
+        self.blocked_len
+    }
+    /// Returns `true` if `key` is currently tracked by this scheduler.
+    #[inline(always)]
+    pub fn contains(&self, key: K) -> bool {
+        self.index.contains_key(key.into())
+    }
+    /// Returns the stored [`crate::ExtensiblePriority`] for `key`, if tracked.
+    #[inline]
+    pub fn priority(&self, key: K) -> Option<crate::ExtensiblePriority> {
+        let &idx = self.index.get(key.into())?;
+        let n = self.nodes[idx as usize];
+        Some(crate::ExtensiblePriority { urgency: n.urgency, incremental: n.incremental })
+    }
+    #[inline(always)]
+    fn free_slot(&mut self, idx: u32) {
+        let n = &mut self.nodes[idx as usize];
+        n.state = SchedState::Free;
+        n.link = IntrusiveLink { prev: u32::MAX, next: self.free_head };
+        self.free_head = idx;
+    }
+    /// Inserts `key` with `priority` into its active urgency bucket, or updates its priority if already tracked.
+    #[inline]
+    pub fn push(&mut self, key: K, priority: crate::ExtensiblePriority) {
+        if self.reprioritize(key, priority) {
+            return;
+        }
+        let u = priority.urgency.min(7);
+        let idx = if self.free_head != u32::MAX {
+            let i = self.free_head;
+            self.free_head = self.nodes[i as usize].link.next;
+            let link = self.buckets.link_tail(u as usize, i, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+            self.nodes[i as usize] = SchedNode { key, urgency: u, incremental: priority.incremental, state: SchedState::Active, link };
+            i
+        } else {
+            let i = self.nodes.len() as u32;
+            let link = self.buckets.link_tail(u as usize, i, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+            self.nodes.push(SchedNode { key, urgency: u, incremental: priority.incremental, state: SchedState::Active, link });
+            i
+        };
+        self.index.insert(key.into(), idx);
+        self.active_len += 1;
+    }
+    /// Updates the priority of an already tracked `key`, returning `true` if `key` was present.
+    #[inline]
+    pub fn reprioritize(&mut self, key: K, priority: crate::ExtensiblePriority) -> bool {
+        let Some(&idx) = self.index.get(key.into()) else {
+            return false;
+        };
+        let u = priority.urgency.min(7);
+        let n = self.nodes[idx as usize];
+        if n.state == SchedState::Active && n.urgency != u {
+            let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
+            self.buckets.unlink_links(n.urgency as usize, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+            self.nodes[idx as usize].urgency = u;
+            self.nodes[idx as usize].incremental = priority.incremental;
+            self.buckets.push_back(u as usize, idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+        } else {
+            self.nodes[idx as usize].urgency = u;
+            self.nodes[idx as usize].incremental = priority.incremental;
+        }
+        true
+    }
+    /// Removes `key` from whichever queue it currently occupies, returning `true` if it was present.
+    #[inline]
+    pub fn remove(&mut self, key: K) -> bool {
+        let Some(idx) = self.index.remove(key.into()) else {
+            return false;
+        };
+        let n = self.nodes[idx as usize];
+        let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
+        match n.state {
+            SchedState::Active => {
+                self.buckets.unlink_links(n.urgency as usize, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                self.active_len -= 1;
+            }
+            SchedState::Blocked => {
+                self.blocked.unlink_links(link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                self.blocked_len -= 1;
+            }
+            SchedState::PendingRecheck => {
+                self.pending_recheck.unlink_links(link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                self.blocked_len -= 1;
+            }
+            SchedState::Free => {}
+        }
+        self.free_slot(idx);
+        true
+    }
+    /// Moves an active `key` into the blocked list, returning `true` if its state changed.
+    #[inline]
+    pub fn mark_blocked(&mut self, key: K) -> bool {
+        let Some(&idx) = self.index.get(key.into()) else {
+            return false;
+        };
+        let n = self.nodes[idx as usize];
+        if n.state != SchedState::Active {
+            return false;
+        }
+        let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
+        self.buckets.unlink_links(n.urgency as usize, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+        self.active_len -= 1;
+        self.nodes[idx as usize].state = SchedState::Blocked;
+        self.blocked.push_back(idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+        self.blocked_len += 1;
+        true
+    }
+    /// Moves a blocked (or pending-recheck) `key` back into its active urgency bucket, returning `true` if its state changed.
+    #[inline]
+    pub fn mark_unblocked(&mut self, key: K) -> bool {
+        let Some(&idx) = self.index.get(key.into()) else {
+            return false;
+        };
+        let n = self.nodes[idx as usize];
+        let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
+        match n.state {
+            SchedState::Blocked => {
+                self.blocked.unlink_links(link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+            }
+            SchedState::PendingRecheck => {
+                self.pending_recheck.unlink_links(link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+            }
+            SchedState::Active | SchedState::Free => return false,
+        }
+        self.blocked_len -= 1;
+        self.nodes[idx as usize].state = SchedState::Active;
+        self.buckets.push_back(n.urgency as usize, idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+        self.active_len += 1;
+        true
+    }
+    /// Moves all currently blocked streams onto the pending-recheck queue (e.g. after a connection window update).
+    #[inline]
+    pub fn move_blocked_to_pending_recheck(&mut self) {
+        let mut cur = self.blocked.head();
+        if cur.is_none() {
+            return;
+        }
+        while let Some(idx) = cur {
+            self.nodes[idx as usize].state = SchedState::PendingRecheck;
+            cur = u32::from_link(self.nodes[idx as usize].link.next);
+        }
+        let moved = core::mem::replace(&mut self.blocked, IntrusiveList::EMPTY);
+        self.pending_recheck.append_list(moved, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+    }
+    /// Drains all streams in the pending-recheck queue, applying `decide` to unblock, re-block, or remove each stream.
+    #[inline]
+    pub fn drain_pending_recheck(&mut self, mut decide: impl FnMut(K) -> PendingRecheckAction) {
+        while let Some(idx) = self.pending_recheck.head() {
+            let n = self.nodes[idx as usize];
+            let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
+            self.pending_recheck.unlink_links(link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+            match decide(n.key) {
+                PendingRecheckAction::Unblock => {
+                    self.blocked_len -= 1;
+                    self.nodes[idx as usize].state = SchedState::Active;
+                    self.buckets.push_back(n.urgency as usize, idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                    self.active_len += 1;
+                }
+                PendingRecheckAction::KeepBlocked => {
+                    self.nodes[idx as usize].state = SchedState::Blocked;
+                    self.blocked.push_back(idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                }
+                PendingRecheckAction::Remove => {
+                    self.blocked_len -= 1;
+                    let _ = self.index.remove(n.key.into());
+                    self.free_slot(idx);
+                }
+            }
+        }
+    }
+    /// Peeks the highest-priority active stream key without rotating incremental buckets.
+    #[inline(always)]
+    pub fn peek_next(&self) -> Option<K> {
+        self.buckets.peek_highest().map(|idx| self.nodes[idx as usize].key)
+    }
+    #[inline(always)]
+    fn rotate_if_incremental(&mut self, u: usize, idx: u32) {
+        let n = self.nodes[idx as usize];
+        if n.incremental && n.link.next != u32::MAX {
+            let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
+            self.buckets.unlink_links(u, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+            self.buckets.push_back(u, idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+        }
+    }
+    /// Returns the next active stream key in RFC 9218 priority order, rotating incremental streams round-robin.
+    #[inline]
+    pub fn next_stream(&mut self) -> Option<K> {
+        let u = self.buckets.highest_urgency()?;
+        let idx = self.buckets.head(u)?;
+        let key = self.nodes[idx as usize].key;
+        self.rotate_if_incremental(u, idx);
+        Some(key)
+    }
+    /// Scans active streams in RFC 9218 priority order until `decide` selects a stream or no active streams remain.
+    #[inline]
+    pub fn select_next(&mut self, mut decide: impl FnMut(K) -> StreamSelectAction) -> Option<K> {
+        loop {
+            let u = self.buckets.highest_urgency()?;
+            let idx = self.buckets.head(u)?;
+            let key = self.nodes[idx as usize].key;
+            match decide(key) {
+                StreamSelectAction::Select => {
+                    self.rotate_if_incremental(u, idx);
+                    return Some(key);
+                }
+                StreamSelectAction::Block => {
+                    let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
+                    self.buckets.unlink_links(u, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                    self.active_len -= 1;
+                    self.nodes[idx as usize].state = SchedState::Blocked;
+                    self.blocked.push_back(idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                    self.blocked_len += 1;
+                }
+                StreamSelectAction::Remove => {
+                    let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
+                    self.buckets.unlink_links(u, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                    self.active_len -= 1;
+                    let _ = self.index.remove(key.into());
+                    self.free_slot(idx);
+                }
+            }
+        }
+    }
+    /// Removes all tracked streams while retaining allocated slab and map capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.free_head = u32::MAX;
+        self.index.clear();
+        self.buckets = UrgencyBuckets::EMPTY;
+        self.blocked = IntrusiveList::EMPTY;
+        self.pending_recheck = IntrusiveList::EMPTY;
+        self.active_len = 0;
+        self.blocked_len = 0;
+    }
+}
