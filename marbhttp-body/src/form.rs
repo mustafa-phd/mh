@@ -123,8 +123,8 @@ fn decode_esc_byte(raw: &[u8], i: &mut usize, strict: bool) -> Result<u8, FE> {
     *i += 1;
     Ok(b'%')
 }
-#[doc = "Decodes one `application/x-www-form-urlencoded` field component (`+` -> `0x20`, `%XX` via O(1) LUT) into `out`, returning bytes written."]
-pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_percent: bool) -> Result<usize, FE> {
+#[inline(never)]
+fn form_decode_into_dyn(raw: &[u8], out: &mut dyn ByteSink, strict_percent: bool) -> Result<usize, FE> {
     let mut i = find_form_esc(raw);
     if i == raw.len() {
         out.try_extend_from_slice(raw)?;
@@ -189,6 +189,11 @@ pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_pe
         out.truncate(base);
     }
     res
+}
+#[doc = "Decodes one `application/x-www-form-urlencoded` field component (`+` -> `0x20`, `%XX` via O(1) LUT) into `out`, returning bytes written."]
+#[inline(always)]
+pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_percent: bool) -> Result<usize, FE> {
+    form_decode_into_dyn(raw, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), strict_percent)
 }
 #[doc = "Decodes one `application/x-www-form-urlencoded` field component into `buf`, returning the decoded subslice."]
 #[inline]
@@ -544,7 +549,7 @@ fn find_form_unsafe(s: &[u8]) -> usize {
     i
 }
 #[inline]
-fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], first: usize, reject_nul: bool, require_utf8: bool, other_for_nul: &[u8], out: &mut S) -> Result<(), FE> {
+fn encode_component_inner<const CHECK: bool>(raw: &[u8], first: usize, reject_nul: bool, require_utf8: bool, other_for_nul: &[u8], out: &mut dyn ByteSink) -> Result<(), FE> {
     if first == raw.len() {
         return out.try_extend_from_slice(raw).map_err(FE::from);
     }
@@ -644,8 +649,8 @@ impl FormEncoder {
         }
         FE::SinkOverflow
     }
-    #[inline]
-    fn field_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, out: &mut S) -> Result<usize, FE> {
+    #[inline(never)]
+    fn field_inner_dyn<const CHECK: bool>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, out: &mut dyn ByteSink) -> Result<usize, FE> {
         let (need_amp, base) = (self.fields_written > 0, usize::from(self.fields_written > 0) + 1);
         let rem_budget = if CHECK && let Some(cfg) = cfg {
             bail_if!(self.fields_written >= cfg.max_fields, FE::TooManyFields);
@@ -690,9 +695,9 @@ impl FormEncoder {
             if need_amp {
                 out.try_push(b'&')?;
             }
-            encode_component_inner::<CHECK, _>(name, nf, reject_nul, require_utf8, value, out)?;
+            encode_component_inner::<CHECK>(name, nf, reject_nul, require_utf8, value, out)?;
             out.try_push(b'=')?;
-            encode_component_inner::<CHECK, _>(value, vf, reject_nul, require_utf8, b"", out)?;
+            encode_component_inner::<CHECK>(value, vf, reject_nul, require_utf8, b"", out)?;
             bail_if!(CHECK && ((out.len() - start) as u64) > rem_budget, FE::TotalBytesTooLarge);
             Ok(())
         })
@@ -710,14 +715,14 @@ impl FormEncoder {
         Ok(n)
     }
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn field_checked<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: &FormConfig, out: &mut S) -> Result<usize, FE> {
-        self.field_inner::<true, _>(name, value, Some(cfg), out)
+        self.field_inner_dyn::<true>(name, value, Some(cfg), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, returning wire bytes written."]
-    #[inline]
+    #[inline(always)]
     pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> {
-        self.field_inner::<false, _>(name, value, None, out)
+        self.field_inner_dyn::<false>(name, value, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`FormWriter`]."]

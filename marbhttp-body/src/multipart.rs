@@ -1742,7 +1742,7 @@ fn write_segments_dyn(out: &mut dyn ByteSink, segs: &[&[u8]]) -> Result<usize, M
 }
 #[inline(always)]
 fn write_segments<S: ByteSink + ?Sized>(out: &mut S, segs: &[&[u8]]) -> Result<usize, ME> {
-    write_segments_dyn(&mut crate::DynSink(out), segs)
+    write_segments_dyn(&mut marbhttp_header_secure::binary_http::as_dyn_sink(out), segs)
 }
 #[inline(always)]
 fn copy_at(dst: &mut [u8], p: &mut usize, s: &[u8]) {
@@ -1861,9 +1861,9 @@ impl MultipartEncoder {
         Ok(n)
     }
     #[inline]
-    fn write_headers_checked<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, b: &mut BatchSink<'_>, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<(), ME> {
+    fn write_headers_checked_kv<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, b: &mut BatchSink<'_>, mut check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>) -> Result<(), ME> {
         for (n, v) in headers {
-            check(n, validate_token_name(n).ok_or(ME::InvalidField)?, value_control_free(v))?;
+            check(n, v, validate_token_name(n), value_control_free(v))?;
             b.put(&[n, b": ", v, b"\r\n"])?;
         }
         Ok(())
@@ -1891,26 +1891,37 @@ impl MultipartEncoder {
     }
     #[inline(always)]
     fn emit_part<S: ByteSink + ?Sized>(&mut self, out: &mut S, mut f: impl FnMut(&mut BatchSink<'_>) -> Result<(), ME>) -> Result<usize, ME> {
-        self.emit_part_dyn(&mut crate::DynSink(out), &mut f)
+        self.emit_part_dyn(&mut marbhttp_header_secure::binary_http::as_dyn_sink(out), &mut f)
+    }
+    #[inline]
+    pub(crate) fn start_part_checked_kv<'a, S: ByteSink + ?Sized>(
+        &mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+    ) -> Result<usize, ME> {
+        let mut iter = Some(headers.into_iter());
+        self.emit_part(out, |b| {
+            if let Some(it) = iter.take() {
+                Self::write_headers_checked_kv(it, b, &mut check)?;
+            }
+            Ok(())
+        })
     }
     #[doc(hidden)]
     #[inline(always)]
     pub fn start_part_checked<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<usize, ME> {
-        let mut iter = Some(headers.into_iter());
-        self.emit_part(out, |b| {
-            if let Some(it) = iter.take() {
-                Self::write_headers_checked(it, b, &mut check)?;
-            }
-            Ok(())
-        })
+        self.start_part_checked_kv(headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl))
     }
     #[inline(always)]
     fn ctl_only(_: &[u8], _: bool, ok: bool) -> Result<(), ME> {
         ok.then_some(()).ok_or(ME::InvalidField)
     }
+    #[inline(always)]
+    fn ctl_only_kv(_: &[u8], _: &[u8], tok: Option<bool>, ok: bool) -> Result<(), ME> {
+        tok.ok_or(ME::InvalidField)?;
+        ok.then_some(()).ok_or(ME::InvalidField)
+    }
     #[inline]
-    fn emit_form_part<'a, S: ByteSink + ?Sized>(
-        &mut self, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+    fn emit_form_part_kv<'a, S: ByteSink + ?Sized>(
+        &mut self, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
         mut write_cd: impl FnMut(&mut BatchSink<'_>) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut has_ct = content_type.is_some();
@@ -1924,8 +1935,8 @@ impl MultipartEncoder {
                 b.put(&[b"Content-Type: ", ct, b"\r\n"])?;
             }
             if let Some(it) = iter.take() {
-                Self::write_headers_checked(it, b, |n, has_us, ctl_ok| {
-                    check(n, has_us, ctl_ok)?;
+                Self::write_headers_checked_kv(it, b, |n, v, tok, ctl_ok| {
+                    check(n, v, tok, ctl_ok)?;
                     bail_if!(n.eq_ignore_ascii_case(b"content-disposition"), ME::InvalidField);
                     if n.eq_ignore_ascii_case(b"content-type") {
                         bail_if!(has_ct, ME::InvalidField);
@@ -1936,6 +1947,13 @@ impl MultipartEncoder {
             }
             Ok(())
         })
+    }
+    #[inline(always)]
+    fn emit_form_part<'a, S: ByteSink + ?Sized>(
+        &mut self, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+        write_cd: impl FnMut(&mut BatchSink<'_>) -> Result<(), ME>,
+    ) -> Result<usize, ME> {
+        self.emit_form_part_kv(content_type, extra_headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl), write_cd)
     }
     #[inline(never)]
     fn emit_form_part_fast_dyn(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, ME> {
@@ -1954,16 +1972,16 @@ impl MultipartEncoder {
     }
     #[inline(always)]
     fn emit_form_part_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
-        self.emit_form_part_fast_dyn(name, filename, content_type, &mut crate::DynSink(out))
+        self.emit_form_part_fast_dyn(name, filename, content_type, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
-    #[doc(hidden)]
     #[inline]
-    pub fn start_form_part_checked<'a, S: ByteSink + ?Sized>(
-        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+    pub(crate) fn start_form_part_checked_kv<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+        check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut extra = extra_headers.into_iter();
         if let Some(first) = extra.next() {
-            return self.emit_form_part(content_type, core::iter::once(first).chain(extra), out, check, |b| {
+            return self.emit_form_part_kv(content_type, core::iter::once(first).chain(extra), out, check, |b| {
                 bail_if!(!is_safe_quoted_param(name) || filename.is_some_and(|f| !is_safe_quoted_param(f)), ME::InvalidField);
                 b.put(&[name, b"\""])?;
                 if let Some(f) = filename {
@@ -1975,6 +1993,14 @@ impl MultipartEncoder {
         }
         bail_if!(!is_safe_quoted_param(name) || filename.is_some_and(|f| !is_safe_quoted_param(f)), ME::InvalidField);
         self.emit_form_part_fast(name, filename, content_type, out)
+    }
+    #[doc(hidden)]
+    #[inline]
+    pub fn start_form_part_checked<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+        mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+    ) -> Result<usize, ME> {
+        self.start_form_part_checked_kv(name, filename, content_type, extra_headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl))
     }
     #[inline]
     fn write_utf8_filename_params(fb: &[u8], pref: usize, b: &mut BatchSink<'_>) -> Result<(), ME> {
@@ -2020,11 +2046,10 @@ impl MultipartEncoder {
         }
         pref
     }
-    #[doc(hidden)]
     #[inline]
-    pub fn start_form_part_utf8_checked<'a, S: ByteSink + ?Sized>(
+    pub(crate) fn start_form_part_utf8_checked_kv<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
-        check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+        check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut extra = extra_headers.into_iter();
         let first_extra = extra.next();
@@ -2044,10 +2069,10 @@ impl MultipartEncoder {
                     return self.commit_part(n);
                 }
             } else {
-                return self.start_form_part_checked(name, None, content_type, core::iter::empty(), out, check);
+                return self.start_form_part_checked_kv(name, None, content_type, core::iter::empty(), out, check);
             }
         }
-        self.emit_form_part(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
+        self.emit_form_part_kv(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
             bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
             b.put(&[name, b"\""])?;
             if let Some(fb) = filename_utf8.map(str::as_bytes) {
@@ -2056,24 +2081,32 @@ impl MultipartEncoder {
             Ok(())
         })
     }
+    #[doc(hidden)]
+    #[inline]
+    pub fn start_form_part_utf8_checked<'a, S: ByteSink + ?Sized>(
+        &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
+        mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+    ) -> Result<usize, ME> {
+        self.start_form_part_utf8_checked_kv(name, filename_utf8, content_type, extra_headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl))
+    }
     #[doc = "Starts a new generic multipart part with validated `headers`, returning wire bytes written."]
     pub fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, ME> {
-        self.start_part_checked(headers, out, Self::ctl_only)
+        self.start_part_checked_kv(headers, out, Self::ctl_only_kv)
     }
     #[doc = "Starts a `multipart/form-data` part with `Content-Disposition`, optional `Content-Type`, and extra headers."]
     pub fn start_form_part<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, ME> {
-        self.start_form_part_checked(name, filename, content_type, extra_headers, out, Self::ctl_only)
+        self.start_form_part_checked_kv(name, filename, content_type, extra_headers, out, Self::ctl_only_kv)
     }
     #[doc = "Starts a `multipart/form-data` part emitting an RFC 8187 `filename*=UTF-8''...` parameter (plus safe ASCII fallback `filename`)."]
     pub fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, ME> {
-        self.start_form_part_utf8_checked(name, filename_utf8, content_type, extra_headers, out, Self::ctl_only)
+        self.start_form_part_utf8_checked_kv(name, filename_utf8, content_type, extra_headers, out, Self::ctl_only_kv)
     }
-    #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range: bytes start-end/total`."]
-    pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, ME> {
+    #[inline(never)]
+    fn start_byterange_part_dyn(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut dyn ByteSink) -> Result<usize, ME> {
         bail_if!(self.is_finished(), ME::AlreadyFinished);
         bail_if!(start > end || end >= total, ME::InvalidRange);
         bail_if!(content_type.is_empty() || !value_control_free(content_type), ME::InvalidField);
@@ -2086,8 +2119,13 @@ impl MultipartEncoder {
         p += 1;
         p += write_u64_slice(total, &mut tail[p..]).unwrap_or(0);
         copy_at(&mut tail, &mut p, b"\r\n\r\n");
-        let n = write_segments(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Type: ", content_type, b"\r\nContent-Range: bytes ", &tail[..p]])?;
+        let n = write_segments_dyn(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Type: ", content_type, b"\r\nContent-Range: bytes ", &tail[..p]])?;
         self.commit_part(n)
+    }
+    #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range: bytes start-end/total`."]
+    #[inline(always)]
+    pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, ME> {
+        self.start_byterange_part_dyn(content_type, start, end, total, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[doc = "Writes part payload bytes directly into `out`."]
     #[inline]
@@ -2100,13 +2138,18 @@ impl MultipartEncoder {
         }
         Ok(data.len())
     }
-    #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`, marking the encoder finished."]
-    pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, ME> {
+    #[inline(never)]
+    fn finish_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, ME> {
         bail_if!(self.is_finished(), ME::AlreadyFinished);
-        let n = write_segments(out, &[self.delim_prefix(), self.boundary(), b"--\r\n"])?;
+        let n = write_segments_dyn(out, &[self.delim_prefix(), self.boundary(), b"--\r\n"])?;
         self.flags |= ENC_FLG_FINISHED;
         self.wire_written += n as u64;
         Ok(n)
+    }
+    #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`, marking the encoder finished."]
+    #[inline(always)]
+    pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, ME> {
+        self.finish_dyn(&mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[doc = "Returns the exact byte length of the formatted `multipart/form-data; boundary=...` header value."]
     #[inline]
@@ -3201,6 +3244,32 @@ mod body_builder {
         };
     }
 
+    /// Internal header kind descriptor shared with `marbhttp-body-secure` for single-pass header validation.
+    #[doc(hidden)]
+    #[derive(Clone, Copy)]
+    pub enum PartHeaderSpec<'a> {
+        /// `multipart/form-data` part with ASCII `name`, optional `filename`, and optional `content_type`.
+        Form {
+            /// Field name bytes.
+            name: &'a [u8],
+            /// Optional ASCII filename bytes.
+            filename: Option<&'a [u8]>,
+            /// Optional part `Content-Type` header bytes.
+            content_type: Option<&'a [u8]>,
+        },
+        /// `multipart/form-data` part with ASCII `name`, optional RFC 8187 UTF-8 `filename*`, and optional `content_type`.
+        FormUtf8 {
+            /// Field name bytes.
+            name: &'a [u8],
+            /// Optional UTF-8 filename string.
+            filename_utf8: Option<&'a str>,
+            /// Optional part `Content-Type` header bytes.
+            content_type: Option<&'a [u8]>,
+        },
+        /// Generic raw multipart part with caller-provided headers only.
+        Raw,
+    }
+
     /// Pull-based streaming multipart [`Body`] builder supporting both `multipart/form-data` and `multipart/byteranges`.
     ///
     /// Computes an exact [`SizeHint`] whenever all parts have known sizes (including in-memory fields/files and sized streaming parts).
@@ -3328,6 +3397,43 @@ mod body_builder {
             Ok(())
         }
 
+        #[inline]
+        fn write_part_header_checked<'a, 'b>(
+            enc: &mut MultipartEncoder, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, buf: &mut Vec<u8>, check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+        ) -> Result<usize, ME> {
+            match spec {
+                PartHeaderSpec::Form { name, filename, content_type } => enc.start_form_part_checked_kv(name, filename, content_type, headers, buf, check),
+                PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type } => enc.start_form_part_utf8_checked_kv(name, filename_utf8, content_type, headers, buf, check),
+                PartHeaderSpec::Raw => enc.start_part_checked_kv(headers, buf, check),
+            }
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        pub fn push_part_bytes_checked<'a, 'b>(
+            &mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, data: Vec<u8>, check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+        ) -> Result<(), ME> {
+            if !matches!(spec, PartHeaderSpec::Raw) {
+                self.require_form_data()?;
+            }
+            self.push_in_memory(data, |enc, buf| Self::write_part_header_checked(enc, spec, headers, buf, check))
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        pub fn push_part_stream_checked<'a, 'b, B>(
+            &mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, body: B, check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+        ) -> Result<(), ME>
+        where
+            B: Body<Error = E> + Send + 'static,
+            B::Data: Into<Vec<u8>>,
+        {
+            if !matches!(spec, PartHeaderSpec::Raw) {
+                self.require_form_data()?;
+            }
+            self.push_stream(body, |enc, buf| Self::write_part_header_checked(enc, spec, headers, buf, check))
+        }
+
         /// Adds an in-memory `multipart/form-data` field part (`name` and `value`).
         pub fn field(self, name: &[u8], value: impl Into<Vec<u8>>) -> Result<Self, ME> {
             self.field_with_headers(name, value, core::iter::empty())
@@ -3335,8 +3441,7 @@ mod body_builder {
 
         /// Adds an in-memory `multipart/form-data` field part with additional per-part headers.
         pub fn field_with_headers<'a>(mut self, name: &[u8], value: impl Into<Vec<u8>>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<Self, ME> {
-            self.require_form_data()?;
-            self.push_in_memory(value.into(), |enc, buf| enc.start_form_part(name, None, None, extra_headers, buf))?;
+            self.push_part_bytes_checked(PartHeaderSpec::Form { name, filename: None, content_type: None }, extra_headers, value.into(), MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3347,8 +3452,7 @@ mod body_builder {
 
         /// Adds an in-memory `multipart/form-data` file part with ASCII `filename`, optional `content_type`, and additional per-part headers.
         pub fn file_with_headers<'a>(mut self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            self.require_form_data()?;
-            self.push_in_memory(data.into(), |enc, buf| enc.start_form_part(name, Some(filename), content_type, extra_headers, buf))?;
+            self.push_part_bytes_checked(PartHeaderSpec::Form { name, filename: Some(filename), content_type }, extra_headers, data.into(), MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3361,8 +3465,7 @@ mod body_builder {
         pub fn file_utf8_with_headers<'a>(
             mut self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>,
         ) -> Result<Self, ME> {
-            self.require_form_data()?;
-            self.push_in_memory(data.into(), |enc, buf| enc.start_form_part_utf8(name, Some(filename_utf8), content_type, extra_headers, buf))?;
+            self.push_part_bytes_checked(PartHeaderSpec::FormUtf8 { name, filename_utf8: Some(filename_utf8), content_type }, extra_headers, data.into(), MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3381,8 +3484,7 @@ mod body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.require_form_data()?;
-            self.push_stream(body, |enc, buf| enc.start_form_part(name, filename, content_type, extra_headers, buf))?;
+            self.push_part_stream_checked(PartHeaderSpec::Form { name, filename, content_type }, extra_headers, body, MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3403,14 +3505,13 @@ mod body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.require_form_data()?;
-            self.push_stream(body, |enc, buf| enc.start_form_part_utf8(name, filename_utf8, content_type, extra_headers, buf))?;
+            self.push_part_stream_checked(PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type }, extra_headers, body, MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
         /// Adds a generic in-memory multipart part with caller-specified `headers` and payload `data`.
         pub fn part_with_headers<'a>(mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            self.push_in_memory(data.into(), |enc, buf| enc.start_part(headers, buf))?;
+            self.push_part_bytes_checked(PartHeaderSpec::Raw, headers, data.into(), MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3420,7 +3521,7 @@ mod body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_stream(body, |enc, buf| enc.start_part(headers, buf))?;
+            self.push_part_stream_checked(PartHeaderSpec::Raw, headers, body, MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3556,4 +3657,4 @@ mod body_builder {
 }
 
 #[cfg(feature = "alloc")]
-pub use body_builder::{MultipartBody, MultipartBodyBuilder};
+pub use body_builder::{MultipartBody, MultipartBodyBuilder, PartHeaderSpec};

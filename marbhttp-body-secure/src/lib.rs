@@ -64,49 +64,6 @@ macro_rules! delegate_inner_builders { ($($fn:ident($ty:ty) : $doc:literal;)*) =
 macro_rules! delegate_methods { ($field:tt => $(const $cf:ident(&self) -> $cr:ty : $cd:literal;)* $(mut $mf:ident(&mut $ms:ident $(, $mp:ident: $mt:ty)*) -> $mr:ty : $md:literal;)*) => { $(#[doc = $cd] #[inline(always)] pub const fn $cf(&self) -> $cr { self.$field.$cf() })* $(#[doc = $md] #[inline] pub fn $mf(&mut $ms $(, $mp: $mt)*) -> $mr { $ms.$field.$mf($($mp),*) })* }; }
 macro_rules! define_secure_decoder { ($(#[cfg($cfg_meta:meta)])? $(#[doc = $doc:literal])+ $name:ident($inner:ty, $cfg:ty, $scfg:ident) { $($body:tt)* }) => { $(#[cfg($cfg_meta)])? $(#[doc = $doc])+ #[repr(transparent)] #[derive(Clone, Debug)] pub struct $name { inner: $inner } $(#[cfg($cfg_meta)])? impl $name { #[doc = concat!("Returns a copy of the effective underlying [`", stringify!($cfg), "`] limits.")] #[inline(always)] pub const fn config(&self) -> $cfg { self.inner.config() } #[doc = concat!("Returns a copy of the full [`", stringify!($scfg), "`] policy.")] #[inline(always)] pub const fn secure_config(&self) -> $scfg { $scfg { inner: self.inner.config() } } $($body)* } }; }
 pub(crate) use {define_secure_decoder, delegate_inner_builders, delegate_methods};
-pub(crate) struct DynSink<'a, S: ByteSink + ?Sized>(pub(crate) &'a mut S);
-impl<S: ByteSink + ?Sized> ByteSink for DynSink<'_, S> {
-    #[inline(always)]
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        self.0.try_push(byte)
-    }
-    #[inline(always)]
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        self.0.try_extend_from_slice(bytes)
-    }
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-    #[inline(always)]
-    fn truncate(&mut self, len: usize) {
-        self.0.truncate(len)
-    }
-    #[inline(always)]
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    #[inline(always)]
-    fn reserve(&mut self, additional: usize) {
-        self.0.reserve(additional)
-    }
-    #[inline(always)]
-    fn is_unbounded(&self) -> bool {
-        self.0.is_unbounded()
-    }
-    #[inline(always)]
-    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
-        self.0.try_claim_slice(len)
-    }
-    #[inline(always)]
-    fn claim_is_zero_fill(&self) -> bool {
-        self.0.claim_is_zero_fill()
-    }
-    #[inline(always)]
-    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
-        self.0.try_extend_zeros(count)
-    }
-}
 marbhttp_body::define_body_error!(#[doc = "Errors returned by secure HTTP body decoders and trailer validators."] SecureBodyError { Incomplete => "incomplete HTTP body", BodyTooLarge => "body exceeds configured maximum size", MalformedChunkSize => "malformed chunk size", ChunkSizeOverflow => "chunk size overflow", MalformedChunkExtension => "malformed chunk extension", MissingChunkTerminator => "missing chunk terminator", MalformedTrailer => "malformed trailer", TrailerFramingHeader => "forbidden framing header in trailer", TrailerUnderscore => "underscore not allowed in trailer name", TrailerMalformedName => "malformed trailer header name", TrailerMalformedValue => "malformed trailer header value", TrailerNotAllowed => "trailer header not permitted by allowlist", FramingConflict => "conflicting HTTP body framing headers", MalformedContentLength => "malformed Content-Length header", OverheadTooLarge => "chunked framing overhead exceeds limit", ExpectationFailed => "unsupported HTTP Expect header (417 Expectation Failed)" });
 marbhttp_body::define_config_builders!(#[doc = "Secure-by-default body decoding limits."] SecureBodyConfig {
     max_body: u64 = 16 * 1024 * 1024 => with_max_body : "Maximum decoded body size in bytes (default: 16 MiB).",
@@ -973,7 +930,7 @@ impl SecureNdjsonEncoder {
     #[doc = "Atomically writes one framed record into `out` while enforcing all [`SecureNdjsonConfig`] DoS limits and UTF-8 rules."]
     #[inline(always)]
     pub fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, marbhttp_body::ndjson::NdjsonError> {
-        self.write_record_dyn(record, &mut DynSink(out))
+        self.write_record_dyn(record, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureNdjsonWriter`]."]

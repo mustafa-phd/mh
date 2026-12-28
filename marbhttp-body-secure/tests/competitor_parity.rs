@@ -104,10 +104,38 @@ mod alloc_tests {
             SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"1234", tight).unwrap().field_with_headers(b"a", b"1", [(b"X-LongName".as_slice(), b"1".as_slice())]).unwrap_err(),
             MultipartError::ForbiddenHeader
         );
+        // Single-pass header byte budget enforcement across multiple parts and stream_part_with_headers.
         assert_eq!(
             SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"1234", tight).unwrap().field_with_headers(b"a", b"1", [(b"X-A".as_slice(), b"01234567890123456789".as_slice())]).unwrap_err(),
             MultipartError::HeaderLineTooLong
         );
+        let tight_bytes = SecureMultipartConfig::new().with_max_header_bytes_per_part(24).with_max_total_header_bytes(32);
+        assert_eq!(
+            SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"1234", tight_bytes)
+                .unwrap()
+                .field_with_headers(b"a", b"1", [(b"X-A".as_slice(), b"12345678".as_slice()), (b"X-B".as_slice(), b"12345678".as_slice())])
+                .unwrap_err(),
+            MultipartError::HeaderBytesTooLarge
+        );
+        assert_eq!(
+            SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"1234", tight_bytes)
+                .unwrap()
+                .field_with_headers(b"a", b"1", [(b"X-A".as_slice(), b"123456789012".as_slice())])
+                .unwrap()
+                .stream_part_with_headers(b"b", None, None, [(b"X-B".as_slice(), b"123456789012".as_slice())], Full::new(b"x"))
+                .unwrap_err(),
+            MultipartError::HeaderBytesTooLarge
+        );
+    }
+
+    fn drain_body_err<B: Body<Error = CodecError>>(mut body: B) -> Option<CodecError> {
+        loop {
+            match body.next_frame() {
+                Ok(Some(_)) => {}
+                Ok(None) => return None,
+                Err(e) => return Some(e),
+            }
+        }
     }
 
     #[test]
@@ -138,69 +166,30 @@ mod alloc_tests {
 
         // Ratio bomb rejection across stacked layers.
         let ratio_cfg = SecureDecompressionConfig::new().with_max_output_bytes(1024 * 1024).with_max_expansion_ratio(20).with_ratio_grace_bytes(4096);
-        let mut bomb_body = ratio_cfg.body_for_encoding(Full::new(bomb_stacked.clone()), b"deflate, gzip").unwrap();
-        let mut err = None;
-        loop {
-            match bomb_body.next_frame() {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(err, Some(CodecError::ExpansionRatioExceeded));
+        let bomb_body = ratio_cfg.body_for_encoding(Full::new(bomb_stacked.clone()), b"deflate, gzip").unwrap();
+        assert_eq!(drain_body_err(bomb_body), Some(CodecError::ExpansionRatioExceeded));
 
         // Max output ceiling rejection across stacked layers.
         let cap_cfg = SecureDecompressionConfig::new().with_max_output_bytes(16 * 1024).with_max_expansion_ratio(0);
-        let mut cap_body = cap_cfg.body_for_encoding(Full::new(bomb_stacked), b"deflate, gzip").unwrap();
-        let mut cap_err = None;
-        loop {
-            match cap_body.next_frame() {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(e) => {
-                    cap_err = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(cap_err, Some(CodecError::DecompressedTooLarge));
+        let cap_body = cap_cfg.body_for_encoding(Full::new(bomb_stacked), b"deflate, gzip").unwrap();
+        assert_eq!(drain_body_err(cap_body), Some(CodecError::DecompressedTooLarge));
     }
 }
 
 #[cfg(feature = "std")]
+#[path = "common/clock.rs"]
+mod clock;
+
+#[cfg(feature = "std")]
 mod std_tests {
-    use core::cell::Cell;
     use core::time::Duration;
     use std::io::{self, Cursor, ErrorKind, Read, Write};
 
     use marbhttp_body_secure::codec::{CodecError, CodecWriter, GzipEncoder, ZlibEncoder};
-    use marbhttp_body_secure::timeout::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, TimeoutReader};
+    use marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutError, TimeoutReader};
     use marbhttp_body_secure::{SecureBodyConfig, SecureDecompressionConfig};
 
-    struct TestClock {
-        now: Cell<Duration>,
-        reads: Cell<usize>,
-    }
-
-    impl TestClock {
-        fn new(secs: u64) -> Self {
-            Self { now: Cell::new(Duration::from_secs(secs)), reads: Cell::new(0) }
-        }
-
-        fn advance(&self, delta: Duration) {
-            self.now.set(self.now.get() + delta);
-        }
-    }
-
-    impl BodyClock for &TestClock {
-        fn now(&self) -> Duration {
-            self.reads.set(self.reads.get() + 1);
-            self.now.get()
-        }
-    }
+    use super::clock::CountingClock as TestClock;
 
     struct WouldBlockReader {
         calls: usize,
@@ -309,15 +298,19 @@ mod std_tests {
         assert_eq!((out6.as_slice(), clock6.reads.get(), r6.guard().bytes_received()), (b"fast".as_slice(), 0, 4));
     }
 
-    #[test]
-    fn secure_decompression_reader_for_encoding_and_stacked_bomb() {
-        let plain = b"Secure reader stacked encoding payload! ".repeat(40);
+    fn compress_deflate_gzip(data: &[u8]) -> Vec<u8> {
         let mut zw = CodecWriter::<_, _, 8192>::new(Vec::new(), ZlibEncoder::new());
-        zw.write_all(&plain).unwrap();
+        zw.write_all(data).unwrap();
         let zl = zw.finish().unwrap();
         let mut gw = CodecWriter::<_, _, 8192>::new(Vec::new(), GzipEncoder::new());
         gw.write_all(&zl).unwrap();
-        let stacked = gw.finish().unwrap();
+        gw.finish().unwrap()
+    }
+
+    #[test]
+    fn secure_decompression_reader_for_encoding_and_stacked_bomb() {
+        let plain = b"Secure reader stacked encoding payload! ".repeat(40);
+        let stacked = compress_deflate_gzip(&plain);
 
         let cfg = SecureDecompressionConfig::new();
         let mut r = cfg.reader_for_encoding(Cursor::new(stacked), b"deflate, gzip").unwrap();
@@ -326,13 +319,7 @@ mod std_tests {
         assert_eq!(out, plain);
 
         // Bomb over std::io::Read
-        let zeros = vec![0u8; 256 * 1024];
-        let mut bzw = CodecWriter::<_, _, 8192>::new(Vec::new(), ZlibEncoder::new());
-        bzw.write_all(&zeros).unwrap();
-        let bzl = bzw.finish().unwrap();
-        let mut bgw = CodecWriter::<_, _, 8192>::new(Vec::new(), GzipEncoder::new());
-        bgw.write_all(&bzl).unwrap();
-        let bomb = bgw.finish().unwrap();
+        let bomb = compress_deflate_gzip(&vec![0u8; 256 * 1024]);
 
         let strict = SecureDecompressionConfig::new().with_max_output_bytes(1024 * 1024).with_max_expansion_ratio(20).with_ratio_grace_bytes(4096);
         let mut br = strict.reader_for_encoding(Cursor::new(bomb), b"deflate, gzip").unwrap();

@@ -238,50 +238,6 @@ pub mod multipart;
 pub mod ndjson;
 pub mod sse;
 
-pub(crate) struct DynSink<'a, S: ByteSink + ?Sized>(pub(crate) &'a mut S);
-impl<S: ByteSink + ?Sized> ByteSink for DynSink<'_, S> {
-    #[inline(always)]
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        self.0.try_push(byte)
-    }
-    #[inline(always)]
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        self.0.try_extend_from_slice(bytes)
-    }
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-    #[inline(always)]
-    fn truncate(&mut self, len: usize) {
-        self.0.truncate(len)
-    }
-    #[inline(always)]
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    #[inline(always)]
-    fn reserve(&mut self, additional: usize) {
-        self.0.reserve(additional)
-    }
-    #[inline(always)]
-    fn is_unbounded(&self) -> bool {
-        self.0.is_unbounded()
-    }
-    #[inline(always)]
-    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
-        self.0.try_claim_slice(len)
-    }
-    #[inline(always)]
-    fn claim_is_zero_fill(&self) -> bool {
-        self.0.claim_is_zero_fill()
-    }
-    #[inline(always)]
-    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
-        self.0.try_extend_zeros(count)
-    }
-}
-
 /// Zero-copy, `no_std`, safe outbound HTTP/1.1 body encoders targeting any [`ByteSink`].
 ///
 /// ```
@@ -298,7 +254,7 @@ pub mod encode {
     use crate::{Framing, RequestMethod, SizeHint, HEX_LOWER};
     use marbhttp_header_secure::{
         bail_if,
-        binary_http::{response_framing as bh_resp_framing, write_atomic, Framing as BhFraming},
+        binary_http::{as_dyn_sink, response_framing as bh_resp_framing, write_atomic, Framing as BhFraming},
         value_control_free, ByteSink, SinkOverflow, SliceSink,
     };
 
@@ -368,7 +324,7 @@ pub mod encode {
         (hdr, pos as u8)
     }
     #[inline(always)]
-    fn validate_outbound_trailer(count: usize, total_bytes: &mut usize, name: &[u8], value: &[u8], check: &mut impl FnMut(usize, usize, &[u8], &[u8], bool) -> Result<(), EE>) -> Result<usize, EE> {
+    fn validate_outbound_trailer(count: usize, total_bytes: &mut usize, name: &[u8], value: &[u8], check: &mut (impl FnMut(usize, usize, &[u8], &[u8], bool) -> Result<(), EE> + ?Sized)) -> Result<usize, EE> {
         let has_us = crate::validate_token_name(name).ok_or(EE::InvalidTrailerName)?;
         bail_if!(!value_control_free(value), EE::InvalidTrailerValue);
         let line_len = name.len().checked_add(value.len()).and_then(|n| n.checked_add(4)).ok_or(EE::SinkOverflow)?;
@@ -532,9 +488,8 @@ pub mod encode {
             Framing::NoBody
         })
     }
-    #[doc = "Writes a single HTTP/1.1 chunk (`<hex-len>\\r\\n<data>\\r\\n`) into `out` (`Ok(0)` when empty)."]
-    #[inline]
-    pub fn encode_chunk<S: ByteSink + ?Sized>(data: &[u8], out: &mut S) -> Result<usize, EE> {
+    #[inline(never)]
+    fn encode_chunk_dyn(data: &[u8], out: &mut dyn ByteSink) -> Result<usize, EE> {
         let len = data.len();
         if len == 0 {
             return Ok(0);
@@ -556,27 +511,28 @@ pub mod encode {
             Ok(())
         })
     }
+    #[doc = "Writes a single HTTP/1.1 chunk (`<hex-len>\\r\\n<data>\\r\\n`) into `out` (`Ok(0)` when empty)."]
+    #[inline(always)]
+    pub fn encode_chunk<S: ByteSink + ?Sized>(data: &[u8], out: &mut S) -> Result<usize, EE> {
+        encode_chunk_dyn(data, &mut as_dyn_sink(out))
+    }
     #[doc = "Writes the terminating empty chunk (`0\\r\\n\\r\\n`) with no trailers into `out`."]
     #[inline]
     pub fn encode_chunk_end<S: ByteSink + ?Sized>(out: &mut S) -> Result<usize, EE> {
         out.try_extend_from_slice(b"0\r\n\r\n")?;
         Ok(5)
     }
-    #[doc(hidden)]
-    #[inline]
-    pub fn encode_chunk_end_with_trailers_checked<'a, S: ByteSink + ?Sized, F: FnMut(usize, usize, &[u8], &[u8], bool) -> Result<(), EE>>(
-        trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: F,
-    ) -> Result<usize, EE> {
-        let mut iter = trailers.into_iter();
-        let Some(first) = iter.next() else { return encode_chunk_end(out) };
-        let (lo, _) = iter.size_hint();
+    type TrailerCheck<'a> = dyn FnMut(usize, usize, &[u8], &[u8], bool) -> Result<(), EE> + 'a;
+    #[inline(never)]
+    fn encode_chunk_end_with_trailers_dyn<'a>(first: (&'a [u8], &'a [u8]), rest: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink, check: &mut TrailerCheck<'_>) -> Result<usize, EE> {
+        let (lo, _) = rest.size_hint();
         let est = 9usize.saturating_add(first.0.len()).saturating_add(first.1.len()).saturating_add(lo.min(1024).saturating_mul(32)).min(64 * 1024);
         write_atomic(out, |out| {
             out.reserve(est);
             out.try_extend_from_slice(b"0\r\n")?;
             let mut total_bytes = 0usize;
-            for (i, (name, value)) in core::iter::once(first).chain(iter).enumerate() {
-                let line_len = validate_outbound_trailer(i + 1, &mut total_bytes, name, value, &mut check)?;
+            for (i, (name, value)) in core::iter::once(first).chain(rest).enumerate() {
+                let line_len = validate_outbound_trailer(i + 1, &mut total_bytes, name, value, &mut *check)?;
                 if let Some(dst) = out.try_claim_slice(line_len) {
                     let nl = name.len();
                     dst[..nl].copy_from_slice(name);
@@ -592,6 +548,15 @@ pub mod encode {
             out.try_extend_from_slice(b"\r\n")?;
             Ok(())
         })
+    }
+    #[doc(hidden)]
+    #[inline]
+    pub fn encode_chunk_end_with_trailers_checked<'a, S: ByteSink + ?Sized, F: FnMut(usize, usize, &[u8], &[u8], bool) -> Result<(), EE>>(
+        trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: F,
+    ) -> Result<usize, EE> {
+        let mut iter = trailers.into_iter();
+        let Some(first) = iter.next() else { return encode_chunk_end(out) };
+        encode_chunk_end_with_trailers_dyn(first, &mut iter, &mut as_dyn_sink(out), &mut check)
     }
     #[doc = "Writes the terminating chunk (`0\\r\\n`), validated RFC 9110 trailer lines, and final `\\r\\n` into `out`."]
     #[inline]
@@ -652,9 +617,8 @@ pub mod encode {
         pub fn write_to(&mut self, dst: &mut [u8]) -> usize {
             self.write_partial(&mut SliceSink::new(dst))
         }
-        #[doc = "Writes as many remaining bytes as fit into `out` without failing on small sinks, advancing the cursor."]
-        #[inline]
-        pub fn write_partial<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> usize {
+        #[inline(never)]
+        fn write_partial_dyn(&mut self, out: &mut dyn ByteSink) -> usize {
             let mut written = 0usize;
             for p in &mut self.parts {
                 if p.is_empty() {
@@ -671,6 +635,11 @@ pub mod encode {
                 return written + pushed;
             }
             written
+        }
+        #[doc = "Writes as many remaining bytes as fit into `out` without failing on small sinks, advancing the cursor."]
+        #[inline(always)]
+        pub fn write_partial<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> usize {
+            self.write_partial_dyn(&mut as_dyn_sink(out))
         }
     }
     const RT_FINISHED: u8 = 1;
@@ -751,12 +720,11 @@ pub mod encode {
             }
             Ok(Some(f))
         }
-        #[doc = "Streams validated trailer bytes incrementally into `out` without failing on small sinks."]
-        #[inline]
-        pub fn step<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EE> {
+        #[inline(never)]
+        fn step_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, EE> {
             let mut total = 0usize;
             while self.load_next()? {
-                let n = self.current.write_partial(out);
+                let n = self.current.write_partial_dyn(out);
                 (total, self.wire_written) = (total + n, self.wire_written.saturating_add(n as u64));
                 if !self.current.is_empty() {
                     return Ok(total);
@@ -766,6 +734,11 @@ pub mod encode {
                 }
             }
             Ok(total)
+        }
+        #[doc = "Streams validated trailer bytes incrementally into `out` without failing on small sinks."]
+        #[inline(always)]
+        pub fn step<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EE> {
+            self.step_dyn(&mut as_dyn_sink(out))
         }
         #[doc = "Streams validated trailer bytes incrementally into `dst`, returning bytes written."]
         #[inline]

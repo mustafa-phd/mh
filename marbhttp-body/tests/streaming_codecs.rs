@@ -46,27 +46,10 @@ const BOMB: &[u8] = &[
 ];
 
 #[cfg(feature = "alloc")]
-fn run_codec_chunked<C: StreamCodec>(codec: &mut C, input: &[u8], in_step: usize, out_step: usize) -> Result<alloc::vec::Vec<u8>, CodecError> {
-    let (mut out, mut tmp, mut pos) = (alloc::vec::Vec::new(), alloc::vec![0u8; out_step], 0usize);
-    loop {
-        let end = (pos + in_step).min(input.len());
-        let is_eof = end == input.len();
-        let p = codec.process(&input[pos..end], &mut tmp, is_eof)?;
-        pos += p.consumed;
-        out.extend_from_slice(&tmp[..p.produced]);
-        if p.finished {
-            return Ok(out);
-        }
-        if p.consumed == 0 && p.produced == 0 && is_eof {
-            return Err(CodecError::UnexpectedEof);
-        }
-    }
-}
-
+#[path = "common/codec_driver.rs"]
+mod codec_driver;
 #[cfg(feature = "alloc")]
-fn codec_all<C: StreamCodec>(mut codec: C, input: &[u8]) -> Result<alloc::vec::Vec<u8>, CodecError> {
-    run_codec_chunked(&mut codec, input, input.len().max(1), 256)
-}
+use codec_driver::{codec_all, run_codec_chunked};
 
 #[test]
 fn crc32_adler32_identity_codec_and_decompression_guard_no_std() {
@@ -851,5 +834,44 @@ mod std_tests {
         for _ in 0..3 {
             assert!(matches!(nr_big.next_record(), Err(NdjsonReadError::Ndjson(NdjsonError::RecordTooLarge))));
         }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn deflate_streaming_incremental_freqs_reset_and_huffman_clamping() {
+    use marbhttp_body::codec::{CompressionLevel, DeflateDecoder, DeflateEncoder};
+
+    // 1. Streaming many small chunks across block flushes + window slide + reset/reuse.
+    let mut payload = alloc::vec::Vec::with_capacity(90_000);
+    for i in 0..90_000usize {
+        payload.push(if i % 17 < 12 { b'a' + (i % 13) as u8 } else { ((i * 31) ^ (i >> 3)) as u8 });
+    }
+    let mut enc = DeflateEncoder::with_level(CompressionLevel::Default);
+    for _ in 0..2 {
+        let wire = run_codec_chunked(&mut enc, &payload, 317, 512).unwrap();
+        let decoded = codec_all(DeflateDecoder::new(), &wire).unwrap();
+        assert_eq!(decoded, payload);
+        enc.reset();
+    }
+
+    // 2. Fibonacci-skewed symbol frequencies forcing Moffat-Katajainen Huffman depth > 15 clamping,
+    //    plus 1-symbol, 2-symbol, and 256-symbol dynamic blocks.
+    let mut skewed = alloc::vec::Vec::new();
+    let (mut a, mut b) = (1usize, 1usize);
+    for sym in 0..22u8 {
+        for _ in 0..a {
+            skewed.push(sym);
+            skewed.push(sym ^ 0x80);
+        }
+        let next = a + b;
+        a = b;
+        b = next.min(2048);
+    }
+    let all_256: alloc::vec::Vec<u8> = (0..1024usize).map(|i| (i & 0xFF) as u8).collect();
+    for sample in [alloc::vec![b'Z'; 4096], b"AB".repeat(2048), skewed, all_256] {
+        let wire = codec_all(DeflateEncoder::with_level(CompressionLevel::Default), &sample).unwrap();
+        let decoded = codec_all(DeflateDecoder::new(), &wire).unwrap();
+        assert_eq!(decoded, sample);
     }
 }
