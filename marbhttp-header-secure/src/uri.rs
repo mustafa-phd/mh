@@ -868,10 +868,12 @@ pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
         if len <= 64
             && let (Some(f32), Some(l32)) = (s.first_chunk::<32>(), s.last_chunk::<32>())
         {
-            if bad_path32_nz(f32) {
-                return scan_pchar_16_cold(s);
+            let mut acc = bad_path32(f32);
+            let r2 = bad_path32(l32);
+            for i in 0..32 {
+                acc[i] |= r2[i];
             }
-            return !bad_path32_nz(l32) || scan_pchar_16_cold(&s[len - 32..]);
+            return !crate::is_nonzero16(crate::or16(*chunk16(&acc, 0), *chunk16(&acc, 16))) || scan_pchar_16_cold(s);
         }
         return origin_target_long(s);
     }

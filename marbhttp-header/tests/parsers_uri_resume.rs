@@ -377,33 +377,24 @@ fn uri_short_paths_long_hosts_ipv6_and_ports() {
     }
     let t = parse_target_bytes(b"/v1/items?a=1&b=2&e@mpty=&flag").unwrap();
     assert_eq!((t.path_slice(b"/v1/items?a=1&b=2&e@mpty=&flag"), t.query_slice(b"/v1/items?a=1&b=2&e@mpty=&flag")), (Some(b"/v1/items".as_slice()), Some(b"a=1&b=2&e@mpty=&flag".as_slice())));
-    let raw = b"https://api.production.example.com:8443/v1/items?k=v";
-    let t = parse_target_bytes(raw).unwrap();
-    assert_eq!(
-        (t.form, t.scheme_slice(raw), t.host_slice(raw), t.port(), t.path_slice(raw), t.query_slice(raw)),
-        (TargetForm::Absolute, Some(b"https".as_slice()), Some(b"api.production.example.com".as_slice()), Some(8443), Some(b"/v1/items".as_slice()), Some(b"k=v".as_slice()))
-    );
-    let raw = b"http://very-long-service-name.internal.cluster.local/status";
-    let t = parse_target_bytes(raw).unwrap();
-    assert_eq!((t.host_slice(raw), t.port(), t.path_slice(raw)), (Some(b"very-long-service-name.internal.cluster.local".as_slice()), None, Some(b"/status".as_slice())));
-    assert_eq!(
-        (
-            parse_target_bytes(b"http://example.com:80/a").unwrap().port(),
-            parse_target_bytes(b"http://example.com:65535/a").unwrap().port(),
-            parse_target_bytes(b"http://example.com:0080/a").unwrap().port(),
-            parse_target_bytes(b"http://example.com:/a").unwrap().port()
-        ),
-        (Some(80), Some(65535), Some(80), None)
-    );
-    let raw = b"http://[2001:db8::1]:8080/health?check=full";
-    let t = parse_target_bytes(raw).unwrap();
-    assert_eq!(
-        (t.form, t.host_slice(raw), t.port(), t.path_slice(raw), t.query_slice(raw)),
-        (TargetForm::Absolute, Some(b"[2001:db8::1]".as_slice()), Some(8080), Some(b"/health".as_slice()), Some(b"check=full".as_slice()))
-    );
-    let raw = b"http://[::1]/";
-    let t = parse_target_bytes(raw).unwrap();
-    assert_eq!((t.host_slice(raw), t.port(), t.path_slice(raw)), (Some(b"[::1]".as_slice()), None, Some(b"/".as_slice())));
+    for &(raw, scheme, host, port, path, query) in &[
+        (b"https://api.production.example.com:8443/v1/items?k=v".as_slice(), b"https".as_slice(), b"api.production.example.com".as_slice(), Some(8443u16), b"/v1/items".as_slice(), Some(b"k=v".as_slice())),
+        (b"http://very-long-service-name.internal.cluster.local/status", b"http", b"very-long-service-name.internal.cluster.local", None, b"/status", None),
+        (b"http://[2001:db8::1]:8080/health?check=full", b"http", b"[2001:db8::1]", Some(8080), b"/health", Some(b"check=full")),
+        (b"http://[::1]/", b"http", b"[::1]", None, b"/", None),
+    ] {
+        let t = parse_target_bytes(raw).unwrap();
+        assert_eq!((t.form, t.scheme_slice(raw), t.host_slice(raw), t.port(), t.path_slice(raw), t.query_slice(raw)), (TargetForm::Absolute, Some(scheme), Some(host), port, Some(path), query));
+    }
+    for &(raw, exp) in &[
+        (b"http://example.com:80/a".as_slice(), Some(80u16)),
+        (b"http://example.com:65535/a", Some(65535)),
+        (b"http://example.com:0080/a", Some(80)),
+        (b"http://example.com:/a", None),
+        (b"https://example.com:8443/api/v1?x=1", Some(8443)),
+    ] {
+        assert_eq!(span::uri::parse_target(raw, span::Span { off: 0, len: raw.len() as u32 }).unwrap().authority.unwrap().port, exp);
+    }
     for bad in [b"http://api.production.example.com\x01/v1".as_slice(), b"http://example.com:65536/a", b"http://example.com:80a0/a", b"http://[2001:db8::1/a"] {
         assert_eq!(parse_target_bytes(bad), Err(SecureError::MalformedRequestTarget), "expected err for {:?}", core::str::from_utf8(bad));
     }
@@ -411,31 +402,19 @@ fn uri_short_paths_long_hosts_ipv6_and_ports() {
 #[test]
 fn resumable_two_chunk_path_ok_connect_and_underscore_headers() {
     let cfg = SecureConfig::default();
-    let raw = b"GET /api/v1/items?page=2 HTTP/1.1\r\nHost: example.com\r\nX-Trace-Id: abcdef123456\r\n\r\n";
-    let (mut sreq, mut cur) = (SpanRequest::default(), ParseCursor::new());
-    assert_eq!(span::parse_request_secure_resume(&raw[..48], &mut sreq, &mut cur, &cfg), Ok(SecureStatus::Partial));
-    let Ok(SecureStatus::Complete(out)) = span::parse_request_secure_resume(raw, &mut sreq, &mut cur, &cfg) else {
-        panic!("expected Complete");
+    let two_chunk = |raw: &[u8], split: usize| {
+        let (mut sreq, mut cur) = (SpanRequest::default(), ParseCursor::new());
+        assert_eq!(span::parse_request_secure_resume(&raw[..split], &mut sreq, &mut cur, &cfg), Ok(SecureStatus::Partial));
+        (span::parse_request_secure_resume(raw, &mut sreq, &mut cur, &cfg), sreq)
     };
-    assert_eq!((sreq.method_slice(raw), sreq.path_slice(raw), out.header_count), (b"GET".as_slice(), b"/api/v1/items?page=2".as_slice(), 2));
-    let conn = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
-    let (mut sreq, mut cur) = (SpanRequest::default(), ParseCursor::new());
-    assert_eq!(span::parse_request_secure_resume(&conn[..40], &mut sreq, &mut cur, &cfg), Ok(SecureStatus::Partial));
-    let Ok(SecureStatus::Complete(out)) = span::parse_request_secure_resume(conn, &mut sreq, &mut cur, &cfg) else {
-        panic!("expected Complete");
-    };
-    assert_eq!((sreq.method_slice(conn), sreq.path_slice(conn), out.header_count), (b"CONNECT".as_slice(), b"example.com:443".as_slice(), 1));
-    let bad_hdr = b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX_Bad: 1\r\n\r\n";
-    let (mut sreq, mut cur) = (SpanRequest::default(), ParseCursor::new());
-    assert_eq!(span::parse_request_secure_resume(&bad_hdr[..30], &mut sreq, &mut cur, &cfg), Ok(SecureStatus::Partial));
-    assert_eq!(span::parse_request_secure_resume(bad_hdr, &mut sreq, &mut cur, &cfg), Err(SecureError::UnderscoreInHeaderName));
-}
-#[test]
-fn absolute_target_port_delegation() {
-    let raw = b"https://example.com:8443/api/v1?x=1";
-    assert_eq!(span::uri::parse_target(raw, span::Span { off: 0, len: raw.len() as u32 }).unwrap().authority.unwrap().port, Some(8443));
-    let raw2 = b"http://example.com:80/a";
-    assert_eq!(span::uri::parse_target(raw2, span::Span { off: 0, len: raw2.len() as u32 }).unwrap().authority.unwrap().port, Some(80));
+    for &(raw, split, m, p, cnt) in &[
+        (b"GET /api/v1/items?page=2 HTTP/1.1\r\nHost: example.com\r\nX-Trace-Id: abcdef123456\r\n\r\n".as_slice(), 48usize, b"GET".as_slice(), b"/api/v1/items?page=2".as_slice(), 2usize),
+        (b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", 40, b"CONNECT", b"example.com:443", 1),
+    ] {
+        let (Ok(SecureStatus::Complete(out)), sreq) = two_chunk(raw, split) else { panic!("expected Complete") };
+        assert_eq!((sreq.method_slice(raw), sreq.path_slice(raw), out.header_count), (m, p, cnt));
+    }
+    assert_eq!(two_chunk(b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX_Bad: 1\r\n\r\n", 30).0, Err(SecureError::UnderscoreInHeaderName));
 }
 #[test]
 fn uri_host_dns_label_and_length_parity() {

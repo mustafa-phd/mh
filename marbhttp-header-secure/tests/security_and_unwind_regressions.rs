@@ -20,37 +20,25 @@ use marbhttp_header_secure::{uri::UriBuilder, Extensions, HeaderMap, RequestHead
 fn redirect_resolver_prevents_cwe601_and_host_corruption() {
     let cfg = SecureConfig::new();
 
-    // Explicit http://localhost/evil MUST NOT strip synthetic prefix into /evil.
-    let mut req = RequestHead::new(b"GET", b"/app/page").unwrap();
-    req.resolve_redirect_target(b"http://localhost/evil", &cfg).unwrap();
-    assert_eq!(req.target(), b"http://localhost/evil");
-
-    // Host sharing "localhost" prefix MUST NOT be corrupted into ".evil.com/p" or ":8080/p".
-    let mut req = RequestHead::new(b"GET", b"/app/page").unwrap();
-    req.resolve_redirect_target(b"http://localhost.evil.com/p", &cfg).unwrap();
-    assert_eq!(req.target(), b"http://localhost.evil.com/p");
-
-    let mut req = RequestHead::new(b"GET", b"/app/page").unwrap();
-    req.resolve_redirect_target(b"http://localhost:8080/p?x=1", &cfg).unwrap();
-    assert_eq!(req.target(), b"http://localhost:8080/p?x=1");
+    // Explicit http://localhost* redirects MUST NOT strip synthetic prefix or corrupt host.
+    for loc in [b"http://localhost/evil".as_slice(), b"http://localhost.evil.com/p", b"http://localhost:8080/p?x=1"] {
+        let mut req = RequestHead::new(b"GET", b"/app/page").unwrap();
+        req.resolve_redirect_target(loc, &cfg).unwrap();
+        assert_eq!(req.target(), loc);
+    }
 
     // Scheme-relative redirects against origin-form target MUST be rejected (no scheme to inherit).
     let mut req = RequestHead::new(b"GET", b"/app/page").unwrap();
-    assert_eq!(req.resolve_redirect_target(b"//localhost/evil", &cfg), Err(SecureError::MalformedRequestTarget));
-    assert_eq!(req.target(), b"/app/page");
-    assert_eq!(req.resolve_redirect_target(b"//evil.com/p", &cfg), Err(SecureError::MalformedRequestTarget));
-    assert_eq!(req.target(), b"/app/page");
+    for bad in [b"//localhost/evil".as_slice(), b"//evil.com/p"] {
+        assert_eq!((req.resolve_redirect_target(bad, &cfg), req.target()), (Err(SecureError::MalformedRequestTarget), b"/app/page".as_slice()));
+    }
 
     // Relative, origin-path, query-only, and fragment-only redirects resolve cleanly.
     let mut req = RequestHead::new(b"GET", b"/a/b/c?old=1").unwrap();
-    req.resolve_redirect_target(b"../d?new=2#frag", &cfg).unwrap();
-    assert_eq!(req.target(), b"/a/d?new=2");
-    req.resolve_redirect_target(b"?only=query#x", &cfg).unwrap();
-    assert_eq!(req.target(), b"/a/d?only=query");
-    req.resolve_redirect_target(b"#onlyfrag", &cfg).unwrap();
-    assert_eq!(req.target(), b"/a/d?only=query");
-    req.resolve_redirect_target(b"/root/path", &cfg).unwrap();
-    assert_eq!(req.target(), b"/root/path");
+    for &(loc, exp) in &[(b"../d?new=2#frag".as_slice(), b"/a/d?new=2".as_slice()), (b"?only=query#x", b"/a/d?only=query"), (b"#onlyfrag", b"/a/d?only=query"), (b"/root/path", b"/root/path")] {
+        req.resolve_redirect_target(loc, &cfg).unwrap();
+        assert_eq!(req.target(), exp);
+    }
 
     // Long target (> 256 bytes stack buffer) falls back to heap cleanly.
     let long_seg = vec![b'x'; 300];
@@ -172,66 +160,41 @@ impl Drop for PanicOnDrop {
 #[test]
 fn extensions_small_to_map_and_unwind_safety() {
     #[derive(Clone, Debug, PartialEq, Eq)]
-    struct T1(u32);
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct T2(u32);
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct T3(u32);
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct T4(u32);
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct T5(u32);
+    struct T<const N: usize>(u32);
 
     // Small storage (1..=4 entries) and promotion to Map (5 entries).
     let mut ext = Extensions::new();
-    assert_eq!(ext.insert(T1(1)), None);
-    assert_eq!(ext.insert(T2(2)), None);
-    assert_eq!(ext.insert(T3(3)), None);
-    assert_eq!(ext.insert(T4(4)), None);
-    assert_eq!(ext.len(), 4);
-    assert_eq!(ext.get::<T3>(), Some(&T3(3)));
-    assert_eq!(ext.insert(T5(5)), None);
-    assert_eq!(ext.len(), 5);
-    assert_eq!(ext.get::<T1>(), Some(&T1(1)));
-    assert_eq!(ext.get::<T5>(), Some(&T5(5)));
+    assert_eq!((ext.insert(T::<1>(1)), ext.insert(T::<2>(2)), ext.insert(T::<3>(3)), ext.insert(T::<4>(4))), (None, None, None, None));
+    assert_eq!((ext.len(), ext.get::<T<3>>()), (4, Some(&T::<3>(3))));
+    assert_eq!(ext.insert(T::<5>(5)), None);
+    assert_eq!((ext.len(), ext.get::<T<1>>(), ext.get::<T<5>>()), (5, Some(&T::<1>(1)), Some(&T::<5>(5))));
 
     // Panicking closure in get_or_insert_with must not corrupt Extensions.
-    let r = catch_unwind(AssertUnwindSafe(|| {
+    assert!(catch_unwind(AssertUnwindSafe(|| {
         let _ = ext.get_or_insert_with::<u64, _>(|| panic!("boom"));
-    }));
-    assert!(r.is_err());
-    assert_eq!(ext.len(), 5);
-    assert!(!ext.contains::<u64>());
-    assert_eq!(ext.get::<T5>(), Some(&T5(5)));
+    }))
+    .is_err());
+    assert_eq!((ext.len(), ext.contains::<u64>(), ext.get::<T<5>>()), (5, false, Some(&T::<5>(5))));
 
-    // Panicking Drop during clear() in Small mode must leave Extensions empty & reusable.
+    // Panicking Drop during clear() in both Small and Map modes must leave Extensions empty & reusable.
     let drops = Arc::new(AtomicUsize::new(0));
+    let check_clear_unwind = |mut e: Extensions| {
+        e.insert(PanicOnDrop { should_panic: true, drops: drops.clone() });
+        assert!(catch_unwind(AssertUnwindSafe(|| e.clear())).is_err());
+        assert_eq!((e.is_empty(), e.len(), e.get::<T<1>>()), (true, 0, None));
+        e.insert(T::<2>(20));
+        assert_eq!((e.len(), e.get::<T<2>>()), (1, Some(&T::<2>(20))));
+    };
     let mut small_ext = Extensions::new();
-    small_ext.insert(T1(10));
-    small_ext.insert(PanicOnDrop { should_panic: true, drops: drops.clone() });
-    let r = catch_unwind(AssertUnwindSafe(|| small_ext.clear()));
-    assert!(r.is_err());
-    assert!(small_ext.is_empty());
-    assert_eq!(small_ext.len(), 0);
-    assert_eq!(small_ext.get::<T1>(), None);
-    small_ext.insert(T2(20));
-    assert_eq!(small_ext.get::<T2>(), Some(&T2(20)));
+    small_ext.insert(T::<1>(10));
+    check_clear_unwind(small_ext);
 
-    // Panicking Drop during clear() in Map mode must leave Extensions empty & reusable.
     let mut map_ext = Extensions::new();
-    map_ext.insert(T1(1));
-    map_ext.insert(T2(2));
-    map_ext.insert(T3(3));
-    map_ext.insert(T4(4));
-    map_ext.insert(PanicOnDrop { should_panic: true, drops: drops.clone() });
-    let r = catch_unwind(AssertUnwindSafe(|| map_ext.clear()));
-    assert!(r.is_err());
-    assert!(map_ext.is_empty());
-    assert_eq!(map_ext.len(), 0);
-    assert_eq!(map_ext.get::<T1>(), None);
-    map_ext.insert(T5(50));
-    assert_eq!(map_ext.len(), 1);
-    assert_eq!(map_ext.get::<T5>(), Some(&T5(50)));
+    map_ext.insert(T::<1>(1));
+    map_ext.insert(T::<2>(2));
+    map_ext.insert(T::<3>(3));
+    map_ext.insert(T::<4>(4));
+    check_clear_unwind(map_ext);
 }
 
 #[test]

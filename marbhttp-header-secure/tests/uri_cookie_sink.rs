@@ -557,8 +557,8 @@ mod uri_rfc_guards {
         auth::{decode_basic_into, encode_basic, encode_bearer, encode_challenge, encode_challenge_token68, is_valid_token68, parse_authorization, parse_challenges, AuthError, AuthPayload, AuthScheme, Credentials},
         cookie::{parse_set_cookie, CookieError, SameSite, SetCookie},
         cors::{
-            encode_allow_credentials, encode_allow_methods, encode_header_names, encode_max_age, parse_allow_credentials, parse_allow_headers, parse_allow_methods, parse_allow_origin, parse_expose_headers,
-            parse_max_age, parse_origin, parse_request_headers, parse_request_method, AccessControlAllowOrigin, CorsError, CorsHeaderList, CorsMethod, CorsMethods, Origin,
+            encode_allow_credentials, encode_allow_methods, encode_max_age, parse_allow_credentials, parse_allow_methods, parse_allow_origin, parse_max_age, parse_origin, parse_request_method, AccessControlAllowOrigin,
+            CorsMethod, CorsMethods, Origin,
         },
         forwarded::{append_forwarded, append_via, parse_forwarded, parse_via, parse_x_forwarded_for, ForwardedElement, ForwardedError, Node, NodeId, NodePort, ViaHop},
         sfv::{encode_dict, encode_item, encode_list, parse_dict, parse_item, parse_list, BareItem, ListMember, SfvError},
@@ -621,18 +621,8 @@ mod uri_rfc_guards {
     }
     #[test]
     fn cors_wildcard_classification_and_round_trips() {
-        assert_eq!(
-            (parse_allow_headers(b"*"), parse_allow_headers(b"\t * \t"), parse_expose_headers(b"*"), parse_request_headers(b"*")),
-            (Ok(CorsHeaderList::Any), Ok(CorsHeaderList::Any), Ok(CorsHeaderList::Any), Err(CorsError::InvalidHeaderName))
-        );
-        for bad in [b"*, Authorization".as_slice(), b"Authorization, *", b"*, *", b"X-A, *, X-B", b"*,", b", *"] {
-            assert_eq!((parse_allow_headers(bad), parse_expose_headers(bad), parse_request_headers(bad)), (Err(CorsError::InvalidHeaderName), Err(CorsError::InvalidHeaderName), Err(CorsError::InvalidHeaderName)));
-        }
         let mut buf = [0u8; 128];
         let mut sink = SliceSink::new(&mut buf);
-        assert_eq!((encode_header_names(&[b"*"], &mut sink), sink.as_slice(), parse_allow_headers(sink.as_slice())), (Ok(1), b"*".as_slice(), Ok(CorsHeaderList::Any)));
-        sink.clear();
-        assert_eq!((encode_header_names(&[b"*", b"Content-Type"], &mut sink), sink.as_slice().is_empty()), (Err(CorsError::InvalidHeaderName), true));
         for raw in [b"null".as_slice(), b"https://example.com", b"http://[::1]:8080", b"https://127.0.0.1:443"] {
             let o = parse_origin(raw).unwrap();
             sink.clear();
@@ -736,10 +726,6 @@ mod uri_rfc_guards {
             (chs.len(), (pv[0].name, pv[0].value, pv[0].quoted), (pv[1].name, pv[1].value, pv[1].quoted)),
             (1, (b"realm".as_slice(), br#"a\"b\\c"#.as_slice(), true), (b"scope".as_slice(), b"read write".as_slice(), true))
         );
-        for raw in [b"".as_slice(), b" ", b"\t", b",", b",,,", b" , , \t , "] {
-            let mut it = parse_challenges(raw);
-            assert_eq!((it.next(), it.next()), (Some(Err(AuthError::Empty)), None));
-        }
         for ok in [b"a".as_slice(), b"a=", b"a==", b"a===", b"abc-_~+/==", b"0123456789abcdef=="] {
             assert!(is_valid_token68(ok));
         }
@@ -859,37 +845,6 @@ mod uri_rfc_guards {
             sink.clear();
             assert_eq!((bad_sc.encode(&mut sink), sink.as_slice().is_empty()), (Err(CookieError::InvalidAttribute), true));
         }
-    }
-    #[test]
-    fn uri_long_query_and_deep_normalize_paths() {
-        use marbhttp_header_secure::uri::{normalize_path, Decoded, UriNormalizeError};
-        let long_target = b"/api/v2/organizations/acme-corp/projects/42/deployments?env=production&limit=100&cursor=abc123";
-        let t = parse_target_bytes(long_target).unwrap();
-        assert_eq!(
-            (t.form(), t.path_slice(long_target), t.query_slice(long_target)),
-            (TargetForm::Origin, Some(b"/api/v2/organizations/acme-corp/projects/42/deployments".as_slice()), Some(b"env=production&limit=100&cursor=abc123".as_slice()))
-        );
-        let mut clean_long = Vec::from(b"/seg".as_slice());
-        while clean_long.len() < 600 {
-            clean_long.extend_from_slice(b"/abcdefgh");
-        }
-        let mut scratch_buf = [0u8; 2048];
-        let mut scratch = SliceSink::new(&mut scratch_buf);
-        assert_eq!((normalize_path(&clean_long, &mut scratch).unwrap(), scratch.as_slice().is_empty()), (Decoded::Borrowed(&clean_long), true));
-        for depth in [20usize, 64, 255] {
-            let mut p = Vec::new();
-            for i in 0..depth {
-                p.extend_from_slice(format!("/s{i}").as_bytes());
-            }
-            p.extend_from_slice(b"/./x/..");
-            let mut s = SliceSink::new(&mut scratch_buf);
-            assert!(matches!(normalize_path(&p, &mut s).unwrap(), Decoded::Written(_)) && s.as_slice().starts_with(b"/s0/s1/"));
-        }
-        let mut too_deep = Vec::new();
-        for i in 0..257 {
-            too_deep.extend_from_slice(format!("/d{i}").as_bytes());
-        }
-        assert_eq!(normalize_path(&too_deep, &mut SliceSink::new(&mut scratch_buf)), Err(UriNormalizeError::PathTooDeep));
     }
     #[test]
     fn abs_uri_ipv4_port_and_long_path_single_pass() {
@@ -1058,13 +1013,25 @@ mod uri_rfc_guards {
                 }
             }
         }
-        // Deep-path boundaries: 510, 511, 512 bytes (255, 256, 257 segments)
-        let (p255, p256, p257) = (b"/a".repeat(255), b"/a".repeat(256), b"/a".repeat(257));
+        // Deep-path boundaries: 510, 511, 512 bytes (255, 256, 257 segments) + long clean path & dot-segment collapse
+        let long_target = b"/api/v2/organizations/acme-corp/projects/42/deployments?env=production&limit=100&cursor=abc123";
+        let lt = parse_target_bytes(long_target).unwrap();
+        assert_eq!(
+            (lt.form(), lt.path_slice(long_target), lt.query_slice(long_target)),
+            (TargetForm::Origin, Some(b"/api/v2/organizations/acme-corp/projects/42/deployments".as_slice()), Some(b"env=production&limit=100&cursor=abc123".as_slice()))
+        );
+        let (p255, p256, p257, clean_long) = (b"/a".repeat(255), b"/a".repeat(256), b"/a".repeat(257), b"/abcdefgh".repeat(70));
         let mut p511 = b"/a".repeat(255);
         p511.push(b'b');
-        let mut big = vec![0u8; 1024];
-        for ok in [&p255, &p511, &p256] {
+        let mut big = vec![0u8; 2048];
+        for ok in [&p255, &p511, &p256, &clean_long] {
             assert_eq!(normalize_path(ok, &mut SliceSink::new(&mut big)).unwrap(), Decoded::Borrowed(ok.as_slice()));
+        }
+        for depth in [20usize, 64, 255] {
+            let mut p = (0..depth).flat_map(|i| format!("/s{i}").into_bytes()).collect::<Vec<_>>();
+            p.extend_from_slice(b"/./x/..");
+            let mut s = SliceSink::new(&mut big);
+            assert!(matches!(normalize_path(&p, &mut s).unwrap(), Decoded::Written(_)) && s.as_slice().starts_with(b"/s0/s1/"));
         }
         assert_eq!(normalize_path(&p257, &mut SliceSink::new(&mut big)), Err(UriNormalizeError::PathTooDeep));
     }

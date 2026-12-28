@@ -115,39 +115,30 @@ struct ReqSnapshot {
     lazy_index: Result<LazyIndexTriple, span::Error>,
 }
 
+fn resume_split<T, E>(raw: &[u8], is_partial: fn(&T) -> bool, mut step: impl FnMut(&[u8]) -> Result<T, E>) -> Result<T, E> {
+    match step(&raw[..raw.len() / 2]) {
+        Ok(ref v) if is_partial(v) => step(raw),
+        other => other,
+    }
+}
+
 fn eval_req(raw: &[u8], cfg: &SecureConfig) -> ReqSnapshot {
     let mut compat_buf = [EMPTY_HEADER; 80];
     let mut compat_req = Request::new(&mut compat_buf);
     let compat = compat_req.parse(raw);
     let compat_hdrs = if compat.is_ok() { compat_req.headers.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect() } else { Vec::new() };
-
-    let mut r1 = RequestN::<80>::default();
+    let (mut r1, mut r2, mut r3, mut r4) = (RequestN::<80>::default(), RequestN::<80>::default(), RequestN::<80>::default(), RequestN::<80>::default());
     let span_fast = span::parse_request(raw, &mut r1);
-    let span_count = r1.count;
-
-    let mut r2 = RequestN::<80>::default();
     let sec = span::parse_request_secure(raw, &mut r2, cfg);
-
-    let mut r3 = RequestN::<80>::default();
-    let mut cur3 = ParseCursor::new();
-    let sec_resume_full = span::parse_request_secure_resume(raw, &mut r3, &mut cur3, cfg);
-
-    let mut r4 = RequestN::<80>::default();
+    let sec_resume_full = span::parse_request_secure_resume(raw, &mut r3, &mut ParseCursor::new(), cfg);
     let mut cur4 = ParseCursor::new();
-    let mid = raw.len() / 2;
-    let sec_resume_split = match span::parse_request_secure_resume(&raw[..mid], &mut r4, &mut cur4, cfg) {
-        Ok(SecureStatus::Partial) => span::parse_request_secure_resume(raw, &mut r4, &mut cur4, cfg),
-        other => other,
-    };
-
+    let sec_resume_split = resume_split(raw, |s| matches!(s, SecureStatus::Partial), |b| span::parse_request_secure_resume(b, &mut r4, &mut cur4, cfg));
     let lazy_host = lazy::parse_head(raw).map(|(h, n)| (n, lazy::get_header(raw, &h, b"host")));
     let lazy_index = lazy::parse_head(raw).map(|(h, _)| {
-        let idx = lazy::build_header_index(raw, &h);
-        let hdrs = r1.headers_slice();
+        let (idx, hdrs) = (lazy::build_header_index(raw, &h), r1.headers_slice());
         (idx.get_span(KnownHeader::Host, raw, hdrs), idx.get_span(KnownHeader::ContentLength, raw, hdrs), idx.get_span(KnownHeader::ContentType, raw, hdrs))
     });
-
-    ReqSnapshot { compat, compat_hdrs, span_fast, span_count, sec, sec_resume_full, sec_resume_split, lazy_host, lazy_index }
+    ReqSnapshot { compat, compat_hdrs, span_fast, span_count: r1.count, sec, sec_resume_full, sec_resume_split, lazy_host, lazy_index }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -166,27 +157,13 @@ fn eval_resp(raw: &[u8], cfg: &SecureConfig) -> RespSnapshot {
     let mut compat_resp = Response::new(&mut compat_buf);
     let compat = compat_resp.parse(raw);
     let compat_hdrs = if compat.is_ok() { compat_resp.headers.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect() } else { Vec::new() };
-
-    let mut r1 = ResponseN::<80>::default();
+    let (mut r1, mut r2, mut r3, mut r4) = (ResponseN::<80>::default(), ResponseN::<80>::default(), ResponseN::<80>::default(), ResponseN::<80>::default());
     let span_fast = span::parse_response(raw, &mut r1);
-    let span_count = r1.count;
-
-    let mut r2 = ResponseN::<80>::default();
     let sec = span::parse_response_secure(raw, &mut r2, cfg);
-
-    let mut r3 = ResponseN::<80>::default();
-    let mut cur3 = ParseCursor::new();
-    let sec_resume_full = span::parse_response_secure_resume(raw, &mut r3, &mut cur3, cfg);
-
-    let mut r4 = ResponseN::<80>::default();
+    let sec_resume_full = span::parse_response_secure_resume(raw, &mut r3, &mut ParseCursor::new(), cfg);
     let mut cur4 = ParseCursor::new();
-    let mid = raw.len() / 2;
-    let sec_resume_split = match span::parse_response_secure_resume(&raw[..mid], &mut r4, &mut cur4, cfg) {
-        Ok(SecureResponseStatus::Partial) => span::parse_response_secure_resume(raw, &mut r4, &mut cur4, cfg),
-        other => other,
-    };
-
-    RespSnapshot { compat, compat_hdrs, span_fast, span_count, sec, sec_resume_full, sec_resume_split }
+    let sec_resume_split = resume_split(raw, |s| matches!(s, SecureResponseStatus::Partial), |b| span::parse_response_secure_resume(b, &mut r4, &mut cur4, cfg));
+    RespSnapshot { compat, compat_hdrs, span_fast, span_count: r1.count, sec, sec_resume_full, sec_resume_split }
 }
 
 #[test]
@@ -458,48 +435,24 @@ fn simd_tier_parity_resume_full_header_slice() {
     let cfg = SecureConfig::default();
 
     let eval_resume_full = || {
+        fn check_two<H: Default, T>(sentinel: span::Header, part: &[u8], full: &[u8], mut f: impl FnMut(&[u8], &mut H, &mut [span::Header], &mut ParseCursor) -> T) -> (T, T) {
+            let (mut head, mut cur, mut hs) = (H::default(), ParseCursor::new(), [sentinel; 2]);
+            let r1 = f(part, &mut head, &mut hs, &mut cur);
+            hs[1] = sentinel;
+            let r2 = f(full, &mut head, &mut hs[..1], &mut cur);
+            assert_eq!(hs[1], sentinel);
+            (r1, r2)
+        }
         let mut out = Vec::new();
         for &split in &[hdr_mid_val, hdr_mid_name] {
-            let (mut hs, mut cur) = ([sentinel; 2], ParseCursor::new());
-            let r1 = span::parse_headers_resume(&hdr_raw[..split], &mut hs, &mut cur);
-            hs[1] = sentinel;
-            let r2 = span::parse_headers_resume(hdr_raw, &mut hs[..1], &mut cur);
-            assert_eq!(hs[1], sentinel);
-            out.push((r1, r2));
-
-            let (mut hs_inc, mut cur_inc) = ([sentinel; 2], ParseCursor::new());
-            let r3 = span::parse_headers_resume(&hdr_raw[..split], &mut hs_inc, &mut cur_inc);
-            hs_inc[1] = sentinel;
-            let r4 = span::parse_headers_resume(&hdr_raw[..split + 3], &mut hs_inc[..1], &mut cur_inc);
-            assert_eq!(hs_inc[1], sentinel);
-            out.push((r3, r4));
+            out.push(check_two::<(), _>(sentinel, &hdr_raw[..split], hdr_raw, |b, _, hs, c| span::parse_headers_resume(b, hs, c)));
+            out.push(check_two::<(), _>(sentinel, &hdr_raw[..split], &hdr_raw[..split + 3], |b, _, hs, c| span::parse_headers_resume(b, hs, c)));
         }
-
-        let (mut rhead, mut rcur, mut rhs) = (span::RequestHead::default(), ParseCursor::new(), [sentinel; 2]);
-        let rr1 = span::parse_request_resume_with_headers(&req_raw[..req_mid_val], &mut rhead, &mut rhs, &mut rcur);
-        rhs[1] = sentinel;
-        let rr2 = span::parse_request_resume_with_headers(req_raw, &mut rhead, &mut rhs[..1], &mut rcur);
-        assert_eq!(rhs[1], sentinel);
-
-        let (mut srhead, mut srcur, mut srhs) = (span::RequestHead::default(), ParseCursor::new(), [sentinel; 2]);
-        let sr1 = span::parse_request_secure_resume_with_headers(&req_raw[..req_mid_val], &mut srhead, &mut srhs, &mut srcur, &cfg);
-        srhs[1] = sentinel;
-        let sr2 = span::parse_request_secure_resume_with_headers(req_raw, &mut srhead, &mut srhs[..1], &mut srcur, &cfg);
-        assert_eq!(srhs[1], sentinel);
-
-        let (mut phead, mut pcur, mut phs) = (span::ResponseHead::default(), ParseCursor::new(), [sentinel; 2]);
-        let pr1 = span::parse_response_resume_with_headers(&resp_raw[..resp_mid_val], &mut phead, &mut phs, &mut pcur);
-        phs[1] = sentinel;
-        let pr2 = span::parse_response_resume_with_headers(resp_raw, &mut phead, &mut phs[..1], &mut pcur);
-        assert_eq!(phs[1], sentinel);
-
-        let (mut sphead, mut spcur, mut sphs) = (span::ResponseHead::default(), ParseCursor::new(), [sentinel; 2]);
-        let sp1 = span::parse_response_secure_resume_with_headers(&resp_raw[..resp_mid_val], &mut sphead, &mut sphs, &mut spcur, &cfg);
-        sphs[1] = sentinel;
-        let sp2 = span::parse_response_secure_resume_with_headers(resp_raw, &mut sphead, &mut sphs[..1], &mut spcur, &cfg);
-        assert_eq!(sphs[1], sentinel);
-
-        (out, (rr1, rr2), (sr1, sr2), (pr1, pr2), (sp1, sp2))
+        let rr = check_two::<span::RequestHead, _>(sentinel, &req_raw[..req_mid_val], req_raw, span::parse_request_resume_with_headers);
+        let sr = check_two::<span::RequestHead, _>(sentinel, &req_raw[..req_mid_val], req_raw, |b, h, hs, c| span::parse_request_secure_resume_with_headers(b, h, hs, c, &cfg));
+        let pr = check_two::<span::ResponseHead, _>(sentinel, &resp_raw[..resp_mid_val], resp_raw, span::parse_response_resume_with_headers);
+        let sp = check_two::<span::ResponseHead, _>(sentinel, &resp_raw[..resp_mid_val], resp_raw, |b, h, hs, c| span::parse_response_secure_resume_with_headers(b, h, hs, c, &cfg));
+        (out, rr, sr, pr, sp)
     };
 
     let base = eval_base(eval_resume_full);

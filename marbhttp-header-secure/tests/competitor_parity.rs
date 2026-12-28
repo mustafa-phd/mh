@@ -213,16 +213,11 @@ mod alloc_tests {
         map.append(KnownHeader::Cookie, b"d=\"4\"; a=later").unwrap();
 
         let cookies = map.typed_try_get_combined::<Cookies<'_>>().unwrap().unwrap();
-        assert_eq!(cookies.header_count(), 3);
-        assert!(!cookies.is_empty());
-        assert_eq!(cookies.get(b"a"), Some(b"1".as_slice()));
-        assert_eq!(cookies.get(b"b"), Some(b"2".as_slice()));
-        assert_eq!(cookies.get(b"c"), Some(b"3".as_slice()));
-        assert_eq!(cookies.get(b"d"), Some(b"\"4\"".as_slice()));
-        assert_eq!(cookies.get(b"missing"), None);
-
-        let all: Vec<(&[u8], &[u8])> = cookies.iter().collect();
-        assert_eq!(all, vec![(b"a".as_slice(), b"1".as_slice()), (b"b", b"2"), (b"c", b"3"), (b"d", b"\"4\""), (b"a", b"later")]);
+        assert_eq!((cookies.header_count(), cookies.is_empty()), (3, false));
+        for &(k, exp) in &[(b"a".as_slice(), Some(b"1".as_slice())), (b"b", Some(b"2")), (b"c", Some(b"3")), (b"d", Some(b"\"4\"")), (b"missing", None)] {
+            assert_eq!(cookies.get(k), exp);
+        }
+        assert_eq!(cookies.iter().collect::<Vec<_>>(), vec![(b"a".as_slice(), b"1".as_slice()), (b"b", b"2"), (b"c", b"3"), (b"d", b"\"4\""), (b"a", b"later")]);
 
         // Re-encoding joins multiple headers with "; " per RFC 9113 §8.2.3
         let mut encoded = Vec::new();
@@ -231,15 +226,15 @@ mod alloc_tests {
 
         // Error in second header surfaces cleanly
         let mut bad_map = HeaderMap::new();
-        bad_map.append(KnownHeader::Cookie, b"ok=1").unwrap();
-        bad_map.append(KnownHeader::Cookie, b"bad_pair").unwrap();
+        for v in [b"ok=1".as_slice(), b"bad_pair"] {
+            bad_map.append(KnownHeader::Cookie, v).unwrap();
+        }
         assert_eq!(bad_map.typed_try_get_combined::<Cookies<'_>>(), Err(CookieError::MissingEquals));
 
         // Works directly via RequestHead typed getter
         let req = RequestHead::new(b"GET", b"/").unwrap().append_header(KnownHeader::Cookie, b"x=10").unwrap().append_header(KnownHeader::Cookie, b"y=20").unwrap();
         let req_cookies = req.typed_try_get_combined::<Cookies<'_>>().unwrap().unwrap();
-        assert_eq!(req_cookies.get(b"x"), Some(b"10".as_slice()));
-        assert_eq!(req_cookies.get(b"y"), Some(b"20".as_slice()));
+        assert_eq!((req_cookies.get(b"x"), req_cookies.get(b"y")), (Some(b"10".as_slice()), Some(b"20".as_slice())));
     }
 
     #[test]
@@ -262,33 +257,26 @@ mod alloc_tests {
         map.append(b"X-Multi", b"m2").unwrap();
 
         // take_first removes only the first value and keeps remaining values & key visibility
-        assert_eq!(map.take_first(KnownHeader::SetCookie), Some(b"a=1".to_vec()));
-        assert_eq!(map.get(KnownHeader::SetCookie), Some(b"b=2".as_slice()));
+        assert_eq!((map.take_first(KnownHeader::SetCookie), map.get(KnownHeader::SetCookie)), (Some(b"a=1".to_vec()), Some(b"b=2".as_slice())));
         assert_eq!(map.get_all(KnownHeader::SetCookie).collect::<Vec<_>>(), vec![b"b=2".as_slice(), b"c=3"]);
         assert!(map.keys().any(|k| k.eq_ignore_ascii_case(b"set-cookie")));
 
         // remove_all removes all remaining values in insertion order
-        assert_eq!(map.remove_all(KnownHeader::SetCookie), vec![b"b=2".to_vec(), b"c=3".to_vec()]);
-        assert!(!map.contains_key(KnownHeader::SetCookie));
-        assert!(map.remove_all(KnownHeader::SetCookie).is_empty());
+        assert_eq!((map.remove_all(KnownHeader::SetCookie), map.contains_key(KnownHeader::SetCookie), map.remove_all(KnownHeader::SetCookie).is_empty()), (vec![b"b=2".to_vec(), b"c=3".to_vec()], false, true));
 
         // take_first on custom multi-value header
-        assert_eq!(map.take_first(b"x-multi"), Some(b"m1".to_vec()));
-        assert_eq!(map.get(b"X-Multi"), Some(b"m2".as_slice()));
-        assert_eq!(map.take_first(b"X-Multi"), Some(b"m2".to_vec()));
-        assert!(!map.contains_key(b"x-multi"));
+        assert_eq!((map.take_first(b"x-multi"), map.get(b"X-Multi")), (Some(b"m1".to_vec()), Some(b"m2".as_slice())));
+        assert_eq!((map.take_first(b"X-Multi"), map.contains_key(b"x-multi")), (Some(b"m2".to_vec()), false));
 
         // remove_value returns first value and removes all entries for key
-        map.append(b"X-Drop", b"first").unwrap();
-        map.append(b"X-Drop", b"second").unwrap();
-        assert_eq!(map.remove_value(b"x-drop"), Some(b"first".to_vec()));
-        assert!(!map.contains_key(b"x-drop"));
-        assert_eq!(map.remove_value(b"x-drop"), None);
+        for v in [b"first".as_slice(), b"second"] {
+            map.append(b"X-Drop", v).unwrap();
+        }
+        assert_eq!((map.remove_value(b"x-drop"), map.contains_key(b"x-drop"), map.remove_value(b"x-drop")), (Some(b"first".to_vec()), false, None));
 
         // Existing remove -> bool stays 100% compatible
         map.insert(KnownHeader::Host, b"example.com").unwrap();
-        assert!(map.remove(KnownHeader::Host));
-        assert!(!map.remove(KnownHeader::Host));
+        assert!(map.remove(KnownHeader::Host) && !map.remove(KnownHeader::Host));
 
         // Entry::and_modify + OccupiedEntry::remove_value / remove_all
         map.insert(b"X-Tag", b"v1").unwrap();

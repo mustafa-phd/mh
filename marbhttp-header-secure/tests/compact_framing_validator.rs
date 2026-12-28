@@ -201,6 +201,17 @@ mod alloc_tests {
         assert!(core::mem::size_of::<HeaderMap>() <= 200);
         assert!(core::mem::size_of::<FieldBlock>() <= 200);
     }
+    fn pack_hdr_pairs(pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<Header>) {
+        let (mut raw, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
+        for &(n, v) in pairs {
+            let no = raw.len() as u32;
+            raw.extend_from_slice(n);
+            let vo = raw.len() as u32;
+            raw.extend_from_slice(v);
+            hs.push(Header { name: Span { off: no, len: n.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } });
+        }
+        (raw, hs)
+    }
     #[test]
     fn header_map_clear_reuse_extend_over_64_and_entry_compaction() {
         let mut m = HeaderMap::new();
@@ -211,15 +222,9 @@ mod alloc_tests {
         m.insert(KnownHeader::Host, b"b.example").unwrap();
         assert_eq!(m.get(KnownHeader::Host), Some(b"b.example".as_slice()));
         // extend_from_headers with >64 headers
-        let (mut raw, mut hs) = (Vec::new(), Vec::new());
-        for i in 0..80 {
-            let (n, v) = (format!("X-Hdr-{i}"), format!("val-{i}"));
-            let no = raw.len() as u32;
-            raw.extend_from_slice(n.as_bytes());
-            let vo = raw.len() as u32;
-            raw.extend_from_slice(v.as_bytes());
-            hs.push(Header { name: Span { off: no, len: n.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } });
-        }
+        let owned: Vec<(alloc::string::String, alloc::string::String)> = (0..80).map(|i| (format!("X-Hdr-{i}"), format!("val-{i}"))).collect();
+        let pairs: Vec<(&[u8], &[u8])> = owned.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())).collect();
+        let (raw, hs) = pack_hdr_pairs(&pairs);
         m.extend_from_headers(&raw, &hs).unwrap();
         assert_eq!((m.len(), m.get("x-hdr-79")), (81, Some(b"val-79".as_slice())));
         // OccupiedEntry::insert churn triggering arena compaction on custom key
@@ -260,14 +265,7 @@ mod alloc_tests {
         }
         impl MockScratch {
             fn from_pairs(pairs: &[(&[u8], &[u8])]) -> Self {
-                let (mut buf, mut hdrs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-                for &(n, v) in pairs {
-                    let no = buf.len() as u32;
-                    buf.extend_from_slice(n);
-                    let vo = buf.len() as u32;
-                    buf.extend_from_slice(v);
-                    hdrs.push(Header { name: Span { off: no, len: n.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } });
-                }
+                let (buf, hdrs) = pack_hdr_pairs(pairs);
                 Self { buf, hdrs }
             }
             fn buffer(&self) -> &[u8] {

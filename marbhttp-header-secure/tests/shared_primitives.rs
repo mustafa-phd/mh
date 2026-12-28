@@ -9,6 +9,13 @@ use marbhttp_header_secure::{
     ByteSink, DynSinkRef, Header, SecureConfig, SinkOverflow, SliceSink, Span, HEX_LUT_STATIC, TE_TOKEN_CHARS, TE_TOKEN_CHARS_STATIC,
 };
 
+fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> (R, Vec<u8>) {
+    let mut buf = [0u8; N];
+    let mut sink = SliceSink::new(&mut buf);
+    let r = f(&mut sink);
+    (r, sink.as_slice().to_vec())
+}
+
 #[test]
 fn swar_eq_ascii_ci_no_delim_all_lengths() {
     // 0..=3 bytes (scalar tail), 4..=7 bytes (u32), 8..=16 bytes (u64), >16 bytes (loop)
@@ -44,21 +51,21 @@ fn swar_eq_ascii_ci_no_delim_all_lengths() {
 
 #[test]
 fn swar_scan_token_end_and_has_ascii_upper() {
-    assert_eq!(_swar::scan_token_end(b"", 0), 0);
-    assert_eq!(_swar::scan_token_end(b"abc", 5), 5);
-    assert_eq!(_swar::scan_token_end(b"Content-Type: text/plain", 0), 12);
-    assert_eq!(_swar::scan_token_end(b"x_custom.token!#$%&'*+^_`|~0123456789=val", 0), 37);
-    assert_eq!(_swar::scan_token_end(b"  token;param", 2), 7);
-    assert_eq!(_swar::scan_token_end(b"abcdefghijklmno\x00rest", 0), 15);
-    assert_eq!(_swar::scan_token_end(b"0123456789abcdef_ghijklmnop ", 0), 27);
-
-    assert!(!_swar::has_ascii_upper(b""));
-    assert!(!_swar::has_ascii_upper(b"content-type-0123456789_!@#"));
-    assert!(_swar::has_ascii_upper(b"A"));
-    assert!(_swar::has_ascii_upper(b"abcdefgH"));
-    assert!(_swar::has_ascii_upper(b"0123456789abcdefZ"));
-    assert!(binary_http::has_ascii_upper(b"x-Test-Header"));
-    assert!(!binary_http::has_ascii_upper(b"x-test-header"));
+    for &(inp, start, exp) in &[
+        (b"".as_slice(), 0usize, 0usize),
+        (b"abc", 5, 5),
+        (b"Content-Type: text/plain", 0, 12),
+        (b"x_custom.token!#$%&'*+^_`|~0123456789=val", 0, 37),
+        (b"  token;param", 2, 7),
+        (b"abcdefghijklmno\x00rest", 0, 15),
+        (b"0123456789abcdef_ghijklmnop ", 0, 27),
+    ] {
+        assert_eq!(_swar::scan_token_end(inp, start), exp);
+    }
+    for &(inp, exp) in &[(b"".as_slice(), false), (b"content-type-0123456789_!@#", false), (b"A", true), (b"abcdefgH", true), (b"0123456789abcdefZ", true)] {
+        assert_eq!(_swar::has_ascii_upper(inp), exp);
+    }
+    assert!(binary_http::has_ascii_upper(b"x-Test-Header") && !binary_http::has_ascii_upper(b"x-test-header"));
 }
 
 #[test]
@@ -91,15 +98,8 @@ fn dyn_sink_ref_forwards_all_operations() {
         Ok(())
     }
 
-    let mut buf = [0u8; 10];
-    let mut sink = SliceSink::new(&mut buf);
-    write_via_dyn(&mut as_dyn_sink(&mut sink)).unwrap();
-    assert_eq!(sink.as_slice(), b"ABC\0\0X");
-
-    let mut buf2 = [0u8; 10];
-    let mut sink2 = SliceSink::new(&mut buf2);
-    write_via_dyn(&mut DynSinkRef::new(&mut sink2)).unwrap();
-    assert_eq!(sink2.as_slice(), b"ABC\0\0X");
+    assert_eq!(with_sink::<10, _>(|s| write_via_dyn(&mut as_dyn_sink(s)).unwrap()).1, b"ABC\0\0X");
+    assert_eq!(with_sink::<10, _>(|s| write_via_dyn(&mut DynSinkRef::new(s)).unwrap()).1, b"ABC\0\0X");
 }
 
 #[test]
@@ -128,27 +128,21 @@ fn trailer_allowlist_stack_and_large_paths() {
 fn outbound_header_validator_step_and_cache_meta() {
     let cfg = SecureConfig::default();
     let mut v = OutboundHeaderValidator::new(OutboundMode::Request);
-    assert_eq!(v.step(b":method", b"GET", false, false, &cfg).unwrap(), OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false });
-    assert_eq!(v.step(b":scheme", b"https", false, false, &cfg).unwrap(), OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false });
-    assert_eq!(v.step(b":authority", b"example.com", false, false, &cfg).unwrap(), OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false });
-    assert_eq!(v.step(b":path", b"/v1/items?a=1", false, false, &cfg).unwrap(), OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false });
-    assert_eq!(v.step(b"priority", b"u=1, i", true, false, &cfg).unwrap(), OutboundStepInfo { is_pseudo: false, is_priority: true, is_capsule_protocol: false });
-    assert_eq!(v.step(b"capsule-protocol", b"?1", true, false, &cfg).unwrap(), OutboundStepInfo { is_pseudo: false, is_priority: false, is_capsule_protocol: true });
-
+    for &(n, val, reg, exp) in &[
+        (b":method".as_slice(), b"GET".as_slice(), false, OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false }),
+        (b":scheme", b"https", false, OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false }),
+        (b":authority", b"example.com", false, OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false }),
+        (b":path", b"/v1/items?a=1", false, OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false }),
+        (b"priority", b"u=1, i", true, OutboundStepInfo { is_pseudo: false, is_priority: true, is_capsule_protocol: false }),
+        (b"capsule-protocol", b"?1", true, OutboundStepInfo { is_pseudo: false, is_priority: false, is_capsule_protocol: true }),
+    ] {
+        assert_eq!(v.step(n, val, reg, false, &cfg).unwrap(), exp);
+    }
     let meta = v.cache_meta();
-    assert_eq!(meta.header_count, 6);
-    assert_eq!(meta.max_name_len, 16);
-    assert_eq!(meta.max_val_len, 13);
-    assert_eq!(meta.path_len, 13);
-    assert!(meta.has_auth_or_host);
-    assert!(meta.is_get_or_head);
-    assert!(meta.has_priority);
-    assert!(meta.has_capsule_protocol);
-
+    assert_eq!((meta.header_count, meta.max_name_len, meta.max_val_len, meta.path_len), (6, 16, 13, 13));
+    assert!(meta.has_auth_or_host && meta.is_get_or_head && meta.has_priority && meta.has_capsule_protocol);
     let summary = v.finish(&cfg).unwrap();
-    assert!(summary.has_priority);
-    assert!(summary.has_capsule_protocol);
-    assert_eq!(summary.header_count, 6);
+    assert!(summary.has_priority && summary.has_capsule_protocol && summary.header_count == 6);
 }
 
 #[test]
@@ -173,50 +167,25 @@ fn origin_payload_iter_valid_and_truncated() {
 #[test]
 fn huffman_and_prefixed_string_into_slice_sink() {
     // Small & large (> 512 bytes) Huffman round-trip through ByteSink (no_std)
-    let mut large = [0u8; 600];
-    for (i, b) in large.iter_mut().enumerate() {
-        *b = b'a' + (i % 26) as u8;
-    }
-    let mut enc_buf = [0u8; 700];
-    let mut enc_sink = SliceSink::new(&mut enc_buf);
-    let hlen = huffman_encode_shorter(&large, &mut enc_sink).expect("ascii compresses");
-    assert_eq!(hlen, enc_sink.len());
-    assert!(hlen < large.len());
-
-    let mut dec_buf = [0u8; 700];
-    let mut dec_sink = SliceSink::new(&mut dec_buf);
-    let written = huffman_decode_into(enc_sink.as_slice(), &mut dec_sink, 700).unwrap();
-    assert_eq!(written, large.len());
-    assert_eq!(dec_sink.as_slice(), &large[..]);
+    let large: [u8; 600] = core::array::from_fn(|i| b'a' + (i % 26) as u8);
+    let (hlen, enc) = with_sink::<700, _>(|s| huffman_encode_shorter(&large, s).expect("ascii compresses"));
+    assert!(hlen == enc.len() && hlen < large.len());
+    assert_eq!(with_sink::<700, _>(|s| huffman_decode_into(&enc, s, 700).unwrap()), (large.len(), large.to_vec()));
 
     // Overflow rolls back transactionally
     let mut small_dec = [0u8; 10];
     let mut small_sink = SliceSink::new(&mut small_dec);
     small_sink.try_extend_from_slice(b"OK").unwrap();
-    assert_eq!(huffman_decode_into(enc_sink.as_slice(), &mut small_sink, 10), Err(HuffmanError::OutputTooLarge));
-    assert_eq!(small_sink.as_slice(), b"OK");
+    assert_eq!((huffman_decode_into(&enc, &mut small_sink, 10), small_sink.as_slice()), (Err(HuffmanError::OutputTooLarge), b"OK".as_slice()));
 
     // Prefixed string decode into SliceSink (both Huffman and literal)
-    let mut wire = [0u8; 64];
-    let mut w_sink = SliceSink::new(&mut wire);
-    encode_string_prefixed(b"www.example.com", 7, 0x80, 0x00, true, &mut w_sink).unwrap();
-    let mut out_buf = [0u8; 32];
-    let mut out_sink = SliceSink::new(&mut out_buf);
-    let consumed = decode_string_prefixed_into(w_sink.as_slice(), 7, 0x80, &mut out_sink, 32).unwrap();
-    assert_eq!(consumed, w_sink.len());
-    assert_eq!(out_sink.as_slice(), b"www.example.com");
-
-    let mut tiny = [0u8; 4];
-    let mut tiny_sink = SliceSink::new(&mut tiny);
-    assert_eq!(decode_string_prefixed_into(w_sink.as_slice(), 7, 0x80, &mut tiny_sink, 4), Err(StringCodecError::TooLarge));
+    let (_, w_wire) = with_sink::<64, _>(|s| encode_string_prefixed(b"www.example.com", 7, 0x80, 0x00, true, s).unwrap());
+    assert_eq!(with_sink::<32, _>(|s| decode_string_prefixed_into(&w_wire, 7, 0x80, s, 32).unwrap()), (w_wire.len(), b"www.example.com".to_vec()));
+    assert_eq!(with_sink::<4, _>(|s| decode_string_prefixed_into(&w_wire, 7, 0x80, s, 4)).0, Err(StringCodecError::TooLarge));
 
     // Capsule parts encode into SliceSink
-    let mut cap_buf = [0u8; 32];
-    let mut cap_sink = SliceSink::new(&mut cap_buf);
-    let cn = capsule::encode_raw_capsule_parts(0x00, b"pre:", b"data", &mut cap_sink).unwrap();
-    assert_eq!(cn, cap_sink.len());
-    let (ty, payload, used) = capsule::decode_raw_capsule(cap_sink.as_slice(), 32).unwrap();
-    assert_eq!((ty, payload, used), (0x00, b"pre:data".as_slice(), cn));
+    let (cn, cap) = with_sink::<32, _>(|s| capsule::encode_raw_capsule_parts(0x00, b"pre:", b"data", s).unwrap());
+    assert_eq!((cn, capsule::decode_raw_capsule(&cap, 32).unwrap()), (cap.len(), (0x00, b"pre:data".as_slice(), cn)));
 }
 
 #[test]
@@ -231,10 +200,7 @@ fn cors_preflight_single_pass_precedence_and_origin_encode() {
     assert_eq!(policy.evaluate_preflight(Some(b"https://app.example"), Some(b"POST"), Some(b"x-denied, bad\x00header")), Err(CorsRejectReason::InvalidRequestHeaders));
 
     let orig = Origin::parse(b"https://app.example:8443").unwrap();
-    let mut obuf = [0u8; 32];
-    let mut osink = SliceSink::new(&mut obuf);
-    let n = orig.encode(&mut osink).unwrap();
-    assert_eq!(&osink.as_slice()[..n], b"https://app.example:8443");
+    assert_eq!(with_sink::<32, _>(|s| orig.encode(s).unwrap()).1, b"https://app.example:8443");
 }
 
 #[cfg(feature = "alloc")]

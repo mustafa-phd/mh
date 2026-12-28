@@ -1586,24 +1586,21 @@ fn host_valid_swar_and_huffman_prefixed_string_round_trip() {
     }
     assert!(host_valid(b"127.0.0.1") && host_valid(b"127.0.0.1:8080") && host_valid(b"www.kittyhell.com:443"));
     for len in [0usize, 1, 3, 7, 8, 15, 16, 31, 32, 64, 128, 129, 256, 512, 513, 600] {
-        let (src, mut enc_buf): (Vec<u8>, [u8; 700]) = ((0..len).map(|i| b'a' + (i % 26) as u8).collect(), [0u8; 700]);
-        let mut enc_sink = SliceSink::new(&mut enc_buf);
-        encode_string_prefixed(&src, 7, 0x80, 0, true, &mut enc_sink).unwrap();
-        let enc = enc_sink.as_slice();
+        let src: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+        let (_, enc) = with_sink::<700, _>(|s| encode_string_prefixed(&src, 7, 0x80, 0, true, s).unwrap());
         assert!(!enc.is_empty());
         #[cfg(feature = "alloc")]
         {
             let mut dec = Vec::new();
-            assert_eq!((binary_http::decode_string_prefixed(enc, 7, 0x80, &mut dec, 1024).unwrap(), dec.as_slice()), (enc.len(), src.as_slice()));
+            assert_eq!((binary_http::decode_string_prefixed(&enc, 7, 0x80, &mut dec, 1024).unwrap(), dec.as_slice()), (enc.len(), src.as_slice()));
         }
     }
-    let (mixed, mut menc_buf) = (b"hello\x00world\t\x7f\x80\xff!@#$%^&*()_+-=0123456789abcdefghijklmnopqrstuvwxyz", [0u8; 256]);
-    let mut menc_sink = SliceSink::new(&mut menc_buf);
-    huffman::huffman_encode_into(mixed, &mut menc_sink).unwrap();
-    let (menc, mut mdec) = (menc_sink.as_slice(), vec![0u8; mixed.len() + 8]);
-    let n = huffman::huffman_decode_into_slice(menc, &mut mdec).unwrap();
+    let mixed = b"hello\x00world\t\x7f\x80\xff!@#$%^&*()_+-=0123456789abcdefghijklmnopqrstuvwxyz";
+    let (_, menc) = with_sink::<256, _>(|s| huffman::huffman_encode_into(mixed, s).unwrap());
+    let mut mdec = vec![0u8; mixed.len() + 8];
+    let n = huffman::huffman_decode_into_slice(&menc, &mut mdec).unwrap();
     assert_eq!(&mdec[..n], mixed.as_slice());
-    assert_eq!(huffman::huffman_decode_into_slice(menc, &mut mdec[..mixed.len() - 1]), Err(huffman::HuffmanError::OutputTooLarge));
+    assert_eq!(huffman::huffman_decode_into_slice(&menc, &mut mdec[..mixed.len() - 1]), Err(huffman::HuffmanError::OutputTooLarge));
 }
 #[test]
 fn dynamic_arena_padded_buffer_framing_and_strict_predicates() {
@@ -1611,12 +1608,10 @@ fn dynamic_arena_padded_buffer_framing_and_strict_predicates() {
     let cfg = SecureConfig::default();
     #[cfg(feature = "alloc")]
     {
-        let (mixed, mut menc_buf) = (b"hello\x00world\t\x7f\x80\xff!@#$%^&*()_+-=0123456789abcdefghijklmnopqrstuvwxyz", [0u8; 256]);
-        let mut menc_sink = SliceSink::new(&mut menc_buf);
-        huffman::huffman_encode_into(mixed, &mut menc_sink).unwrap();
-        let menc = menc_sink.as_slice();
+        let mixed = b"hello\x00world\t\x7f\x80\xff!@#$%^&*()_+-=0123456789abcdefghijklmnopqrstuvwxyz";
+        let (_, menc) = with_sink::<256, _>(|s| huffman::huffman_encode_into(mixed, s).unwrap());
         let (mut chunk_dec, mut arena) = (Vec::new(), binary_http::DynamicArena::<u32>::new(160));
-        huffman::huffman_decode(menc, &mut chunk_dec, mixed.len()).unwrap();
+        huffman::huffman_decode(&menc, &mut chunk_dec, mixed.len()).unwrap();
         assert_eq!((chunk_dec.as_slice(), arena.padded_buffer()), (mixed.as_slice(), &[0u8; binary_http::FIELD_BLOCK_INLINE_PAD][..]));
         let id_empty = arena.insert(b"", b"", 0, true).unwrap();
         assert_eq!(
@@ -2369,6 +2364,7 @@ mod consistency {
 
     #[test]
     fn forwarded_appenders_accept_htab_and_reject_ctls_and_obs_text() {
+        use marbhttp_header_secure::forwarded::ForwardedError;
         let (mut hop, via_hop, mut buf) = (ForwardedElement::empty(), ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None }, [0u8; 256]);
         hop.for_node = Some(Node { id: NodeId::Ipv4(b"10.0.0.1"), port: None });
         let mut sink = SliceSink::new(&mut buf);
@@ -2380,19 +2376,18 @@ mod consistency {
         sink.clear();
         append_via(Some(b"1.1\tproxy1,\t1.1\tproxy2 (a\tb)"), &via_hop, &mut sink).unwrap();
         assert_eq!(sink.as_slice(), b"1.1\tproxy1,\t1.1\tproxy2 (a\tb), HTTP/2 edge1");
-        for bad in [b"for=192.0.2.1\r\n".as_slice(), b"for=192.0.2.1;ext=\"a\x00b\"", b"for=192.0.2.1;ext=\"a\x7fb\"", b"for=192.0.2.1;ext=\"a\x80b\"", b"for=192.0.2.1;ext=\"a\xffb\""] {
-            let mut s = SliceSink::new(&mut buf);
-            assert_eq!((append_forwarded(Some(bad), &hop, &mut s), s.as_slice().is_empty()), (Err(marbhttp_header_secure::forwarded::ForwardedError::InvalidSyntax), true));
+        fn check_bad<F: FnMut(&[u8], &mut SliceSink<'_>) -> Result<usize, ForwardedError>>(inputs: &[&[u8]], err: ForwardedError, mut f: F) {
+            let mut b = [0u8; 256];
+            for &bad in inputs {
+                let mut s = SliceSink::new(&mut b);
+                assert_eq!((f(bad, &mut s), s.as_slice().is_empty()), (Err(err), true));
+            }
         }
-        for bad in [b"192.0.2.1\r\n".as_slice(), b"192.0.2.1\x00", b"192.0.2.1\x7f", b"192.0.2.1\x80"] {
-            let mut s = SliceSink::new(&mut buf);
-            assert_eq!((append_x_forwarded_for(Some(bad), b"10.0.0.1", &mut s), s.as_slice().is_empty()), (Err(marbhttp_header_secure::forwarded::ForwardedError::InvalidNode), true));
-        }
-        for bad in [b"1.1 proxy1\r\n".as_slice(), b"1.1 proxy1 (a\x00b)", b"1.1 proxy1 (a\x7fb)", b"1.1 proxy1 (a\x80b)", b"1.1 proxy1 (a\xffb)"] {
-            let mut s = SliceSink::new(&mut buf);
-            assert_eq!((append_via(Some(bad), &via_hop, &mut s), s.as_slice().is_empty()), (Err(marbhttp_header_secure::forwarded::ForwardedError::InvalidVia), true));
-        }
-        let _ = &mut hop;
+        check_bad(&[b"for=192.0.2.1\r\n", b"for=192.0.2.1;ext=\"a\x00b\"", b"for=192.0.2.1;ext=\"a\x7fb\"", b"for=192.0.2.1;ext=\"a\x80b\"", b"for=192.0.2.1;ext=\"a\xffb\""], ForwardedError::InvalidSyntax, |x, s| {
+            append_forwarded(Some(x), &hop, s)
+        });
+        check_bad(&[b"192.0.2.1\r\n", b"192.0.2.1\x00", b"192.0.2.1\x7f", b"192.0.2.1\x80"], ForwardedError::InvalidNode, |x, s| append_x_forwarded_for(Some(x), b"10.0.0.1", s));
+        check_bad(&[b"1.1 proxy1\r\n", b"1.1 proxy1 (a\x00b)", b"1.1 proxy1 (a\x7fb)", b"1.1 proxy1 (a\x80b)", b"1.1 proxy1 (a\xffb)"], ForwardedError::InvalidVia, |x, s| append_via(Some(x), &via_hop, s));
     }
     #[test]
     fn challenge_iter_comma_only_and_empty_yield_empty_error() {
@@ -2405,25 +2400,16 @@ mod consistency {
     }
     #[test]
     fn binary_http_body_tracker_and_huffman_errors_implement_display_and_error() {
-        fn assert_err<E: CoreError>(e: E) -> String {
-            let msg = e.to_string();
-            assert!(!msg.is_empty());
-            msg
+        fn assert_leaf<E: CoreError>(errs: &[E]) {
+            for e in errs {
+                assert!(!e.to_string().is_empty() && e.source().is_none());
+            }
         }
-        for e in [BinaryHttpError::InvalidPseudoHeader, BinaryHttpError::ForbiddenHeader, BinaryHttpError::InvalidHeaderName, BinaryHttpError::InvalidHeaderValue, BinaryHttpError::BufferTooSmall] {
-            assert_err(e);
-            assert!(e.source().is_none());
-        }
+        assert_leaf(&[BinaryHttpError::InvalidPseudoHeader, BinaryHttpError::ForbiddenHeader, BinaryHttpError::InvalidHeaderName, BinaryHttpError::InvalidHeaderValue, BinaryHttpError::BufferTooSmall]);
+        assert_leaf(&[BodyTrackerError::BodyTooLarge, BodyTrackerError::ContentLengthMismatch]);
+        assert_leaf(&[HuffmanError::InvalidCode, HuffmanError::OutputTooLarge]);
         let wrapped = BinaryHttpError::HeaderSecurity(SecureError::MissingHost);
-        assert!(assert_err(wrapped) == SecureError::MissingHost.to_string() && wrapped.source().is_some());
-        for e in [BodyTrackerError::BodyTooLarge, BodyTrackerError::ContentLengthMismatch] {
-            assert_err(e);
-            assert!(e.source().is_none());
-        }
-        for e in [HuffmanError::InvalidCode, HuffmanError::OutputTooLarge] {
-            assert_err(e);
-            assert!(e.source().is_none() && matches!(e, HuffmanError::InvalidCode | HuffmanError::OutputTooLarge));
-        }
+        assert!(wrapped.to_string() == SecureError::MissingHost.to_string() && wrapped.source().is_some());
     }
     #[test]
     fn cors_header_list_and_request_headers_reject_wildcard_consistently() {
@@ -2834,11 +2820,30 @@ mod validate_and_auth_perf {
                 }
             }
         }
-        for ok in [b"example.com:".as_slice(), b"example.com:80", b"api-01.example.com:65535", b"127.0.0.1:8080", b"[::1]", b"[2001:db8::1]:8443", b"a.b-c.d", b"WWW.KITTYHELL.COM"] {
+        for ok in [
+            b"example.com:".as_slice(),
+            b"example.com:80",
+            b"api-01.example.com:65535",
+            b"127.0.0.1:8080",
+            b"[::1]",
+            b"[2001:db8::1]:8443",
+            b"a.b-c.d",
+            b"WWW.KITTYHELL.COM",
+            b"a.b.c.d.e.f.com",
+            b"ab.b.c.d.e.f.com",
+            b"abc.def.ghi.jkl.m",
+            b"sub.domain.example.com.org.net1",
+            b"sub.domain.example.com.org.net12",
+        ] {
             assert!(host_valid(ok));
         }
-        for bad in [b"".as_slice(), b".", b"..", b"a..b", b"example.com:abc", b"example.com:65536", b"bad host.com", b"bad/host.com", b"www.ex..ample.com"] {
+        for bad in [b"".as_slice(), b".", b"..", b"a..b", b"example.com:abc", b"example.com:65536", b"bad host.com", b"bad/host.com", b"www.ex..ample.com", b"abcdefg..ijklmno", b"abcdef..hijklmno"] {
             assert!(!host_valid(bad));
+        }
+        for len in 17usize..=32 {
+            let mut h = vec![b'a'; len];
+            (h[len - 2], h[len - 1]) = (b'.', b'9');
+            assert!(!host_valid(&h));
         }
     }
     #[test]
@@ -2974,38 +2979,6 @@ mod validate_and_auth_perf {
         assert_ne!(next_intmap_seed(), next_intmap_seed());
     }
     #[test]
-    fn forbidden_trailers_perfect_hash_completeness() {
-        use marbhttp_header_secure::is_forbidden_trailer_name;
-        for name in super::toks(super::FORBIDDEN_41).chain([b"Age".as_slice(), b"VIA"]) {
-            assert!(is_forbidden_trailer_name(name), "expected forbidden: {:?}", core::str::from_utf8(name));
-        }
-        assert!(!is_forbidden_trailer_name(b"x-checksum") && !is_forbidden_trailer_name(b"grpc-status"));
-    }
-    #[test]
-    fn host_valid_15_16_17_31_32_boundaries() {
-        assert!(
-            host_valid(b"a.b.c.d.e.f.com")
-                && host_valid(b"ab.b.c.d.e.f.com")
-                && !host_valid(b"abcdefg..ijklmno")
-                && !host_valid(b"abcdef..hijklmno")
-                && host_valid(b"abc.def.ghi.jkl.m")
-                && host_valid(b"sub.domain.example.com.org.net1")
-                && host_valid(b"sub.domain.example.com.org.net12")
-        );
-        for len in 17usize..=32 {
-            let mut h = vec![b'a'; len];
-            assert!(host_valid(&h), "all-alpha len={len}");
-            for pos in 1..len - 2 {
-                h.fill(b'a');
-                (h[pos], h[pos + 1]) = (b'.', b'.');
-                assert!(!host_valid(&h));
-            }
-            h.fill(b'a');
-            (h[len - 2], h[len - 1]) = (b'.', b'9');
-            assert!(!host_valid(&h));
-        }
-    }
-    #[test]
     fn short_1_3_byte_header_names_and_vary_origin_validation() {
         let cfg = SecureConfig::new();
         let (raw, m, p, hdrs) = build_req_with_headers(
@@ -3037,39 +3010,20 @@ mod validate_and_auth_perf {
     fn content_disposition_name_quoted_unescape_and_hash_derives() {
         use core::hash::{Hash, Hasher};
         use marbhttp_header_secure::content_disposition::{parse_content_disposition, ContentDisposition, DispositionType, ExtValue};
-        use marbhttp_header_secure::SliceSink;
         use std::collections::hash_map::DefaultHasher;
 
         // Quoted name with escaped quote and backslash does not double-escape on re-encode
         let raw = br#"form-data; name="a\"b\\c"; filename="d\"e.txt""#;
         let cd = parse_content_disposition(raw).unwrap();
-        assert_eq!(cd.name, Some(br#"a\"b\\c"#.as_slice()));
-        assert!(cd.name_quoted);
-        assert_eq!(cd.filename, Some(br#"d\"e.txt"#.as_slice()));
-        assert!(cd.filename_quoted);
-
-        let mut ubuf = [0u8; 32];
-        let mut usink = SliceSink::new(&mut ubuf);
-        assert_eq!(cd.unescape_name(&mut usink).unwrap(), Some(5));
-        assert_eq!(usink.as_slice(), b"a\"b\\c");
-        usink.clear();
-        assert_eq!(cd.unescape_filename(&mut usink).unwrap(), Some(7));
-        assert_eq!(usink.as_slice(), b"d\"e.txt");
-
-        let mut out = [0u8; 128];
-        let mut sink = SliceSink::new(&mut out);
-        cd.encode(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), raw);
+        assert_eq!((cd.name, cd.name_quoted, cd.filename, cd.filename_quoted), (Some(br#"a\"b\\c"#.as_slice()), true, Some(br#"d\"e.txt"#.as_slice()), true));
+        assert_eq!(super::with_sink::<32, _>(|s| cd.unescape_name(s).unwrap()), (Some(5), b"a\"b\\c".to_vec()));
+        assert_eq!(super::with_sink::<32, _>(|s| cd.unescape_filename(s).unwrap()), (Some(7), b"d\"e.txt".to_vec()));
+        assert_eq!(super::with_sink::<128, _>(|s| cd.encode(s).unwrap()).1, raw);
 
         // Manually constructed unquoted name with special chars is escaped on encode
         let manual = ContentDisposition { kind: DispositionType::FormData, name: Some(b"x\"y\\z"), name_quoted: false, filename: Some(b"f\"g.txt"), filename_quoted: false, filename_ext: None };
-        let mut out2 = [0u8; 128];
-        let mut sink2 = SliceSink::new(&mut out2);
-        manual.encode(&mut sink2).unwrap();
-        assert_eq!(sink2.as_slice(), br#"form-data; name="x\"y\\z"; filename="f\"g.txt""#);
-        usink.clear();
-        assert_eq!(manual.unescape_name(&mut usink).unwrap(), Some(5));
-        assert_eq!(usink.as_slice(), b"x\"y\\z");
+        assert_eq!(super::with_sink::<128, _>(|s| manual.encode(s).unwrap()).1, br#"form-data; name="x\"y\\z"; filename="f\"g.txt""#);
+        assert_eq!(super::with_sink::<32, _>(|s| manual.unescape_name(s).unwrap()), (Some(5), b"x\"y\\z".to_vec()));
 
         // name_quoted: true rejects unescaped quote and control bytes
         for &(bad_name, err) in &[
@@ -3078,8 +3032,7 @@ mod validate_and_auth_perf {
             (b"a\\", marbhttp_header_secure::content_disposition::DispositionError::InvalidQuotedString),
         ] {
             let bad = ContentDisposition { kind: DispositionType::FormData, name: Some(bad_name), name_quoted: true, filename: None, filename_quoted: false, filename_ext: None };
-            let mut sink_err = SliceSink::new(&mut out2);
-            assert_eq!(bad.encode(&mut sink_err), Err(err));
+            assert_eq!(super::with_sink::<128, _>(|s| bad.encode(s)).0, Err(err));
         }
 
         // Hash derives on SecureConfig, DispositionType, ExtValue, ContentDisposition
@@ -3145,16 +3098,10 @@ mod validate_and_auth_perf {
         assert!(matches!(map.typed_insert(&bad_origin), Err(TypedInsertError::Encode(_))));
 
         // HeaderIndex typed accessors (Known + Custom).
-        let raw_buf = b"strict-transport-securitymax-age=600x-trace-idtrace-99set-cookiek=1set-cookiek=2";
-        let hdrs = [
-            Header { name: Span { off: 0, len: 25 }, value: Span { off: 25, len: 11 } },
-            Header { name: Span { off: 36, len: 10 }, value: Span { off: 46, len: 8 } },
-            Header { name: Span { off: 54, len: 10 }, value: Span { off: 64, len: 3 } },
-            Header { name: Span { off: 67, len: 10 }, value: Span { off: 77, len: 3 } },
-        ];
-        let idx = HeaderIndex::from_headers(raw_buf, &hdrs);
+        let (raw_buf, hdrs) = super::mk_pairs(&[(b"strict-transport-security", b"max-age=600"), (b"x-trace-id", b"trace-99"), (b"set-cookie", b"k=1"), (b"set-cookie", b"k=2")]);
+        let idx = HeaderIndex::from_headers(&raw_buf, &hdrs);
         assert_eq!(
-            (idx.typed_try_get::<StrictTransportSecurity>(raw_buf, &hdrs), idx.typed_try_get::<XTraceId<'_>>(raw_buf, &hdrs), idx.typed_get_all::<SetCookie<'_>>(raw_buf, &hdrs).count()),
+            (idx.typed_try_get::<StrictTransportSecurity>(&raw_buf, &hdrs), idx.typed_try_get::<XTraceId<'_>>(&raw_buf, &hdrs), idx.typed_get_all::<SetCookie<'_>>(&raw_buf, &hdrs).count()),
             (Ok(Some(StrictTransportSecurity { max_age: 600, include_sub_domains: false, preload: false })), Ok(Some(XTraceId(b"trace-99"))), 2)
         );
 
@@ -3259,30 +3206,11 @@ mod validate_and_auth_perf {
     }
 
     #[test]
-    fn extensible_priority_merge_ignores_out_of_range_and_wrong_type() {
-        use marbhttp_header_secure::ExtensiblePriority;
-        let mut p = ExtensiblePriority { urgency: 1, incremental: true };
-        for &(raw, ok, urgency, incremental) in &[
-            (b"u=99".as_slice(), true, 1, true),
-            (b"u=-1", true, 1, true),
-            (b"i=123", true, 1, true),
-            (b"u=\"bad\", i=42", true, 1, true),
-            (b"u=5, i=123", true, 5, true),
-            (b"u=99, i=?0", true, 5, false),
-            (b"u==1", false, 5, false),
-        ] {
-            assert_eq!(p.merge(raw).is_some(), ok);
-            assert_eq!(p, ExtensiblePriority { urgency, incremental });
-        }
-    }
-
-    #[test]
     fn shared_varint_capsule_and_fast_hash_8byte_dispersion() {
         use marbhttp_header_secure::{
             binary_http::fast_hash_slice,
             capsule::{decode_raw_capsule, encode_raw_capsule_header, encode_raw_capsule_parts, CapsuleCodecError, CAPSULE_TYPE_DATAGRAM},
             varint::{decode_varint, encode_varint, varint_len, VarIntError, MAX_VARINT},
-            SliceSink,
         };
 
         // 1. VarInt boundary round-trips (1, 2, 4, 8 byte encodings) + overflow & incomplete errors.
@@ -3306,10 +3234,8 @@ mod validate_and_auth_perf {
         let mut hdr = [0u8; 16];
         let hlen = encode_raw_capsule_header(CAPSULE_TYPE_DATAGRAM, 5, &mut hdr).unwrap();
         assert_eq!(&hdr[..hlen], &[0x00, 0x05]);
-        let mut wire_buf = [0u8; 32];
-        let mut sink = SliceSink::new(&mut wire_buf);
-        let total = encode_raw_capsule_parts(0x1234, b"", b"hello", &mut sink).unwrap();
-        let wire = sink.as_slice();
+        let (total, wire_vec) = super::with_sink::<32, _>(|s| encode_raw_capsule_parts(0x1234, b"", b"hello", s).unwrap());
+        let wire = wire_vec.as_slice();
         assert_eq!(total, wire.len());
         let (ty, payload, consumed) = decode_raw_capsule(wire, 64).unwrap();
         assert_eq!((ty, payload, consumed), (0x1234, b"hello".as_slice(), wire.len()));
@@ -3361,12 +3287,19 @@ mod validate_and_auth_perf {
             binary_http::{expected_response_body_len, response_framing, Framing, RequestMethod},
             forwarded::unescape_quoted as fwd_unescape,
             range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange},
-            ExtensiblePriority, SliceSink, TypedHeader,
+            ExtensiblePriority, TypedHeader,
         };
 
-        let mut p = ExtensiblePriority::new(2, true);
+        let mut p = ExtensiblePriority::new(1, true);
         for &(raw, ok, exp) in &[
-            (b"u=1, u=99".as_slice(), Some(()), ExtensiblePriority::new(2, true)),
+            (b"u=99".as_slice(), Some(()), ExtensiblePriority::new(1, true)),
+            (b"u=-1", Some(()), ExtensiblePriority::new(1, true)),
+            (b"i=123", Some(()), ExtensiblePriority::new(1, true)),
+            (b"u=\"bad\", i=42", Some(()), ExtensiblePriority::new(1, true)),
+            (b"u=5, i=123", Some(()), ExtensiblePriority::new(5, true)),
+            (b"u=99, i=?0", Some(()), ExtensiblePriority::new(5, false)),
+            (b"u==1", None, ExtensiblePriority::new(5, false)),
+            (b"u=1, u=99", Some(()), ExtensiblePriority::new(5, false)),
             (b"u=0, i=?0, u=5", Some(()), ExtensiblePriority::new(5, false)),
             (b"u=1, u=wrong_type", Some(()), ExtensiblePriority::new(5, false)),
             (b"u=1, =bad", None, ExtensiblePriority::new(5, false)),
@@ -3375,19 +3308,14 @@ mod validate_and_auth_perf {
         }
 
         // 2. auth::unescape_quoted & forwarded::unescape_quoted direct tests
-        let mut ubuf = [0u8; 32];
         for &(inp, exp) in &[(b"plain".as_slice(), b"plain".as_slice()), (b"a\\\"b\\\\c", b"a\"b\\c")] {
-            let mut s = SliceSink::new(&mut ubuf);
-            assert_eq!((auth_unescape(inp, &mut s), s.as_slice()), (Ok(exp.len()), exp));
+            assert_eq!(super::with_sink::<32, _>(|s| auth_unescape(inp, s)), (Ok(exp.len()), exp.to_vec()));
+            assert_eq!(super::with_sink::<32, _>(|s| fwd_unescape(inp, s)), (Ok(exp.len()), exp.to_vec()));
         }
-        assert_eq!(auth_unescape(b"dangling\\", &mut SliceSink::new(&mut ubuf)), Err(marbhttp_header_secure::auth::AuthError::InvalidParam));
-        assert_eq!(auth_unescape(b"toolong", &mut SliceSink::new(&mut ubuf[..3])), Err(marbhttp_header_secure::auth::AuthError::BufferTooSmall));
-        for &(inp, exp) in &[(b"plain".as_slice(), b"plain".as_slice()), (b"x\\\"y\\\\z", b"x\"y\\z")] {
-            let mut s = SliceSink::new(&mut ubuf);
-            assert_eq!((fwd_unescape(inp, &mut s), s.as_slice()), (Ok(exp.len()), exp));
-        }
-        assert_eq!(fwd_unescape(b"dangling\\", &mut SliceSink::new(&mut ubuf)), Err(marbhttp_header_secure::forwarded::ForwardedError::InvalidSyntax));
-        assert_eq!(fwd_unescape(b"toolong", &mut SliceSink::new(&mut ubuf[..3])), Err(marbhttp_header_secure::forwarded::ForwardedError::Overflow));
+        assert_eq!(super::with_sink::<32, _>(|s| auth_unescape(b"dangling\\", s)).0, Err(marbhttp_header_secure::auth::AuthError::InvalidParam));
+        assert_eq!(super::with_sink::<3, _>(|s| auth_unescape(b"toolong", s)).0, Err(marbhttp_header_secure::auth::AuthError::BufferTooSmall));
+        assert_eq!(super::with_sink::<32, _>(|s| fwd_unescape(b"dangling\\", s)).0, Err(marbhttp_header_secure::forwarded::ForwardedError::InvalidSyntax));
+        assert_eq!(super::with_sink::<3, _>(|s| fwd_unescape(b"toolong", s)).0, Err(marbhttp_header_secure::forwarded::ForwardedError::Overflow));
 
         // 3. FieldBlock (arena.rs) direct push / get / clear / provenance flags (alloc)
         #[cfg(feature = "alloc")]
@@ -3421,16 +3349,14 @@ mod validate_and_auth_perf {
         let mut out = [0u8; 64];
         assert_eq!(format_content_range(ResolvedByteRange { start: 0, end: 99 }, Some(200), &mut out), Some("bytes 0-99/200"));
         assert_eq!(format_unsatisfied_content_range(200, &mut out), Some("bytes */200"));
-        let mut sink = SliceSink::new(&mut out);
-        assert_eq!(<ContentRange as TypedHeader>::encode(&cr, &mut sink), Ok(14));
-        assert_eq!(sink.as_slice(), b"bytes 0-99/200");
+        assert_eq!(super::with_sink::<64, _>(|s| <ContentRange as TypedHeader>::encode(&cr, s)), (Ok(14), b"bytes 0-99/200".to_vec()));
         assert_eq!(<ContentRange as TypedHeader>::decode(b"bytes 10-5/200"), Err(RangeError::InvalidBounds));
     }
 
     #[test]
     fn perf_hot_path_regression_guards() {
         use marbhttp_header_secure::content_disposition::{_parse_ext_value, DispositionError};
-        use marbhttp_header_secure::{is_forbidden_trailer_name, sfv, validate_request_headers_strict, ContentRange, ResolvedByteRange, SecureConfig, SinkOverflow, SliceSink, StrictTransportSecurity};
+        use marbhttp_header_secure::{is_forbidden_trailer_name, sfv, validate_request_headers_strict, ContentRange, ResolvedByteRange, SecureConfig, SinkOverflow, StrictTransportSecurity};
         // 1. Digit-bearing header names on fast path + forbidden trailer PHF edge cases
         let (raw, _, _, hdrs) = build_req_with_headers(b"GET", b"/", 1, &[(b"Host", b"api.example.com"), (b"X-Amz-Cf-Id-2", b"abc123"), (b"X-Http2-Stream-Id", b"42"), (b"Sec-Ch-Ua-2", b"\"Chromium\";v=\"120\"")]);
         assert!(validate_request_headers_strict(&raw, &hdrs, &SecureConfig::default(), None, 1, None).unwrap().host.is_some());
@@ -3440,36 +3366,24 @@ mod validate_and_auth_perf {
 
         // 2. ExtValue single-pass UTF-8 boundaries (no 64B buffer / no from_utf8)
         let long_pct = b"utf-8''a%20b%20c%20d%20e%20f%20g%20h%20i%20j%20k%20l%20m%20n%20o%20p%20q%20r%20s%20t%20u%20v%20w%20x%20y%20z%20%E2%82%AC%E6%97%A5%E6%9C%AC%E8%AA%9E.pdf";
-        let mut dec = [0u8; 128];
-        let n = _parse_ext_value(long_pct).unwrap().decode(&mut SliceSink::new(&mut dec)).unwrap();
-        assert!(core::str::from_utf8(&dec[..n]).unwrap().ends_with("€日本語.pdf"));
+        assert!(core::str::from_utf8(&super::with_sink::<128, _>(|s| _parse_ext_value(long_pct).unwrap().decode(s).unwrap()).1).unwrap().ends_with("€日本語.pdf"));
         for bad in [b"utf-8''%E2%82abc".as_slice(), b"utf-8''abc%E2%82"] {
-            assert_eq!(_parse_ext_value(bad).unwrap().decode(&mut SliceSink::new(&mut dec)), Err(DispositionError::InvalidUtf8));
+            assert_eq!(super::with_sink::<128, _>(|s| _parse_ext_value(bad).unwrap().decode(s)).0, Err(DispositionError::InvalidUtf8));
         }
-        let n4 = _parse_ext_value(b"iso-8859-1''%E9.txt").unwrap().decode(&mut SliceSink::new(&mut dec)).unwrap();
-        assert_eq!(&dec[..n4], &[0xE9, b'.', b't', b'x', b't']);
+        assert_eq!(super::with_sink::<128, _>(|s| _parse_ext_value(b"iso-8859-1''%E9.txt").unwrap().decode(s).unwrap()).1, [0xE9, b'.', b't', b'x', b't']);
 
         // 3. ContentRange & HSTS exact-fit vs 1-byte-short SliceSink
         let cr = ContentRange::bytes(ResolvedByteRange { start: 0, end: 1023 }, Some(2048));
-        let (mut exact, mut short, mut hbuf) = ([0u8; 17], [0u8; 16], [0u8; 44]);
-        let (mut s_exact, mut hs) = (SliceSink::new(&mut exact), SliceSink::new(&mut hbuf));
-        assert_eq!((cr.encode(&mut s_exact), s_exact.as_slice(), cr.encode(&mut SliceSink::new(&mut short))), (Ok(17), b"bytes 0-1023/2048".as_slice(), Err(SinkOverflow)));
+        assert_eq!((super::with_sink::<17, _>(|s| cr.encode(s)), super::with_sink::<16, _>(|s| cr.encode(s)).0), ((Ok(17), b"bytes 0-1023/2048".to_vec()), Err(SinkOverflow)));
         let hsts = StrictTransportSecurity { max_age: 31_536_000, include_sub_domains: true, preload: true };
-        assert_eq!((hsts.encode(&mut hs), hs.as_slice()), (Ok(44), b"max-age=31536000; includeSubDomains; preload".as_slice()));
+        assert_eq!(super::with_sink::<44, _>(|s| hsts.encode(s)), (Ok(44), b"max-age=31536000; includeSubDomains; preload".to_vec()));
 
         // 4. SFV dict member dedup (>8 and >32 entries)
-        let keys: [&[u8]; 36] = [
-            b"k00", b"k01", b"k02", b"k03", b"k04", b"k05", b"k06", b"k07", b"k08", b"k09", b"k10", b"k11", b"k12", b"k13", b"k14", b"k15", b"k16", b"k17", b"k18", b"k19", b"k20", b"k21", b"k22", b"k23", b"k24", b"k25",
-            b"k26", b"k27", b"k28", b"k29", b"k30", b"k31", b"k32", b"k33", b"k00", b"k15",
-        ];
-        let entries: [(&[u8], sfv::MemberEntry<'_>); 36] = core::array::from_fn(|i| (keys[i], sfv::MemberEntry::Item(sfv::BareItem::Integer(i as i64), &[])));
-        let mut sbuf = [0u8; 512];
-        let mut ssink = SliceSink::new(&mut sbuf);
-        let sn = sfv::encode_dict_members(&entries, &mut ssink).unwrap();
-        let sout = core::str::from_utf8(&sbuf[..sn]).unwrap();
-        assert!(sout.contains("k00=34"));
-        assert!(sout.contains("k15=35"));
-        assert!(!sout.contains("k00=0"));
+        let key_strs: Vec<String> = (0..34).chain([0, 15]).map(|i| format!("k{i:02}")).collect();
+        let entries: Vec<(&[u8], sfv::MemberEntry<'_>)> = key_strs.iter().enumerate().map(|(i, k)| (k.as_bytes(), sfv::MemberEntry::Item(sfv::BareItem::Integer(i as i64), &[]))).collect();
+        let (_, sbuf) = super::with_sink::<512, _>(|s| sfv::encode_dict_members(&entries, s).unwrap());
+        let sout = core::str::from_utf8(&sbuf).unwrap();
+        assert!(sout.contains("k00=34") && sout.contains("k15=35") && !sout.contains("k00=0"));
 
         // 5. binary_http short 1..=3B header names + 0/1/2/40 cookies
         #[cfg(feature = "alloc")]

@@ -10,52 +10,70 @@ use marbhttp_header_secure::{
 #[test]
 fn browser_security_headers_round_trip_and_errors() {
     assert_eq!(KnownHeader::COUNT, 70);
+    for &(raw, exp) in &[
+        (b"same-origin".as_slice(), Ok(SecFetchSite::SameOrigin)),
+        (b"cross-site", Ok(SecFetchSite::CrossSite)),
+        (b"same-site", Ok(SecFetchSite::SameSite)),
+        (b"none", Ok(SecFetchSite::None)),
+        (b"", Err(BrowserSecError::Empty)),
+        (b"Cross-Site", Err(BrowserSecError::InvalidValue)),
+    ] {
+        assert_eq!(SecFetchSite::parse(raw), exp);
+    }
+    assert_eq!(
+        (
+            SecFetchMode::parse(b"navigate"),
+            SecFetchMode::parse(b"cors"),
+            SecFetchDest::parse(b"document"),
+            SecFetchDest::parse(b"empty"),
+            SecFetchUser::parse(b"?1"),
+            CrossOriginOpenerPolicy::parse(b"same-origin"),
+            CrossOriginEmbedderPolicy::parse(b"require-corp"),
+            CrossOriginResourcePolicy::parse(b"same-site"),
+            XContentTypeOptions::parse(b"NOSNIFF"),
+            XFrameOptions::parse(b"DENY"),
+            XFrameOptions::parse(b"SAMEORIGIN"),
+            ReferrerPolicy::parse(b"strict-origin-when-cross-origin"),
+        ),
+        (
+            Ok(SecFetchMode::Navigate),
+            Ok(SecFetchMode::Cors),
+            Ok(SecFetchDest::Document),
+            Ok(SecFetchDest::Empty),
+            Ok(SecFetchUser::UserActivated),
+            Ok(CrossOriginOpenerPolicy::SameOrigin),
+            Ok(CrossOriginEmbedderPolicy::RequireCorp),
+            Ok(CrossOriginResourcePolicy::SameSite),
+            Ok(XContentTypeOptions::NoSniff),
+            Ok(XFrameOptions::Deny),
+            Ok(XFrameOptions::SameOrigin),
+            Ok(ReferrerPolicy::StrictOriginWhenCrossOrigin),
+        )
+    );
+
     let mut buf = [0u8; 64];
-
-    assert_eq!(SecFetchSite::parse(b"same-origin").unwrap(), SecFetchSite::SameOrigin);
-    assert_eq!(SecFetchSite::parse(b"cross-site").unwrap(), SecFetchSite::CrossSite);
-    assert_eq!(SecFetchSite::parse(b"same-site").unwrap(), SecFetchSite::SameSite);
-    assert_eq!(SecFetchSite::parse(b"none").unwrap(), SecFetchSite::None);
-    assert_eq!(SecFetchSite::parse(b""), Err(BrowserSecError::Empty));
-    assert_eq!(SecFetchSite::parse(b"Cross-Site"), Err(BrowserSecError::InvalidValue));
-
-    assert_eq!(SecFetchMode::parse(b"navigate").unwrap(), SecFetchMode::Navigate);
-    assert_eq!(SecFetchMode::parse(b"cors").unwrap(), SecFetchMode::Cors);
-    assert_eq!(SecFetchDest::parse(b"document").unwrap(), SecFetchDest::Document);
-    assert_eq!(SecFetchDest::parse(b"empty").unwrap(), SecFetchDest::Empty);
-    assert_eq!(SecFetchUser::parse(b"?1").unwrap(), SecFetchUser::UserActivated);
-
-    assert_eq!(CrossOriginOpenerPolicy::parse(b"same-origin").unwrap(), CrossOriginOpenerPolicy::SameOrigin);
-    assert_eq!(CrossOriginEmbedderPolicy::parse(b"require-corp").unwrap(), CrossOriginEmbedderPolicy::RequireCorp);
-    assert_eq!(CrossOriginResourcePolicy::parse(b"same-site").unwrap(), CrossOriginResourcePolicy::SameSite);
-    assert_eq!(XContentTypeOptions::parse(b"NOSNIFF").unwrap(), XContentTypeOptions::NoSniff);
-    assert_eq!(XFrameOptions::parse(b"DENY").unwrap(), XFrameOptions::Deny);
-    assert_eq!(XFrameOptions::parse(b"SAMEORIGIN").unwrap(), XFrameOptions::SameOrigin);
-    assert_eq!(ReferrerPolicy::parse(b"strict-origin-when-cross-origin").unwrap(), ReferrerPolicy::StrictOriginWhenCrossOrigin);
-
     let mut sink = SliceSink::new(&mut buf);
     let n = ReferrerPolicy::StrictOriginWhenCrossOrigin.encode(&mut sink).unwrap();
-    assert_eq!(&sink.as_slice()[..n], b"strict-origin-when-cross-origin");
-    assert_eq!(CrossOriginOpenerPolicy::NAME.as_bytes(), b"cross-origin-opener-policy");
+    assert_eq!((&sink.as_slice()[..n], CrossOriginOpenerPolicy::NAME.as_bytes()), (b"strict-origin-when-cross-origin".as_slice(), b"cross-origin-opener-policy".as_slice()));
 }
 
 #[test]
 fn fetch_metadata_csrf_resource_isolation_policy() {
-    // Non-supporting browsers / same-origin / same-site / user-initiated allowed
-    assert_eq!(evaluate_fetch_metadata(None, None, None, false), FetchMetadataDecision::Allow);
-    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::SameOrigin), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), false), FetchMetadataDecision::Allow);
-    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::SameSite), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), false), FetchMetadataDecision::Allow);
-    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::None), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), true), FetchMetadataDecision::Allow);
-
-    // Cross-site safe top-level navigation allowed unless object/embed
-    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), true), FetchMetadataDecision::Allow);
-    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Object), true), FetchMetadataDecision::Reject);
-    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Embed), true), FetchMetadataDecision::Reject);
-
-    // Cross-site state-changing or non-navigate requests rejected
-    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), false), FetchMetadataDecision::Reject);
-    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), true), FetchMetadataDecision::Reject);
-    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::NoCors), Some(SecFetchDest::Image), true), FetchMetadataDecision::Reject);
+    use FetchMetadataDecision::*;
+    for (site, mode, dest, safe, exp) in [
+        (None, None, None, false, Allow),
+        (Some(SecFetchSite::SameOrigin), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), false, Allow),
+        (Some(SecFetchSite::SameSite), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), false, Allow),
+        (Some(SecFetchSite::None), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), true, Allow),
+        (Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), true, Allow),
+        (Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Object), true, Reject),
+        (Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Embed), true, Reject),
+        (Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), false, Reject),
+        (Some(SecFetchSite::CrossSite), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), true, Reject),
+        (Some(SecFetchSite::CrossSite), Some(SecFetchMode::NoCors), Some(SecFetchDest::Image), true, Reject),
+    ] {
+        assert_eq!(evaluate_fetch_metadata(site, mode, dest, safe), exp);
+    }
 }
 
 #[test]

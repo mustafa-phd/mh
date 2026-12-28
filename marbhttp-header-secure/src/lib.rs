@@ -188,6 +188,22 @@ pub mod _swar {
     pub const fn splitmix64(x: u64) -> u64 {
         splitmix64_mix(x.wrapping_add(0x9e37_79b9_7f4a_7c15))
     }
+    #[inline(always)]
+    const fn read_le_u32_const(s: &[u8], off: usize) -> u32 {
+        if off + 4 <= s.len() {
+            u32::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3]])
+        } else {
+            0
+        }
+    }
+    #[inline(always)]
+    const fn read_le_u64_const(s: &[u8], off: usize) -> u64 {
+        if off + 8 <= s.len() {
+            u64::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3], s[off + 4], s[off + 5], s[off + 6], s[off + 7]])
+        } else {
+            0
+        }
+    }
     #[doc = "Computes a fast 64-bit keyed hash over `bytes` (16-byte stride, optionally ASCII-lowercased when `LOWER_CASE` is `true`)."]
     #[inline(always)]
     pub const fn hash_bytes_wy<const LOWER_CASE: bool>(bytes: &[u8], seed: u64) -> u64 {
@@ -196,17 +212,17 @@ pub mod _swar {
         let (mask64, mask32, mask8, len, mut h) = (if LOWER_CASE { LOWER } else { 0 }, if LOWER_CASE { 0x2020_2020u32 } else { 0 }, if LOWER_CASE { 0x20u8 } else { 0 }, bytes.len(), seed ^ K0);
         let (a, b) = if len >= 8 {
             if len <= 16 {
-                (read_le_u64(bytes, 0) | mask64, read_le_u64(bytes, len - 8) | mask64)
+                (read_le_u64_const(bytes, 0) | mask64, read_le_u64_const(bytes, len - 8) | mask64)
             } else {
                 let mut i = 0;
                 while i + 16 <= len {
-                    h = super::wymix((read_le_u64(bytes, i) | mask64) ^ h, (read_le_u64(bytes, i + 8) | mask64) ^ K1);
+                    h = super::wymix((read_le_u64_const(bytes, i) | mask64) ^ h, (read_le_u64_const(bytes, i + 8) | mask64) ^ K1);
                     i += 16;
                 }
-                (read_le_u64(bytes, len - 16) | mask64, read_le_u64(bytes, len - 8) | mask64)
+                (read_le_u64_const(bytes, len - 16) | mask64, read_le_u64_const(bytes, len - 8) | mask64)
             }
         } else if len >= 4 {
-            ((super::read_le_u32(bytes, 0) | mask32) as u64, (super::read_le_u32(bytes, len - 4) | mask32) as u64)
+            ((read_le_u32_const(bytes, 0) | mask32) as u64, (read_le_u32_const(bytes, len - 4) | mask32) as u64)
         } else if len > 0 {
             ((((bytes[0] | mask8) as u64) << 16) | (((bytes[len >> 1] | mask8) as u64) << 8) | ((bytes[len - 1] | mask8) as u64), 0)
         } else {
@@ -616,20 +632,12 @@ pub(crate) fn read_le_u16(s: &[u8], off: usize) -> u16 {
     s.get(off..).and_then(<[u8]>::first_chunk::<2>).map_or(0, |&c| u16::from_le_bytes(c))
 }
 #[inline(always)]
-pub(crate) const fn read_le_u32(s: &[u8], off: usize) -> u32 {
-    if off + 4 <= s.len() {
-        u32::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3]])
-    } else {
-        0
-    }
+pub(crate) fn read_le_u32(s: &[u8], off: usize) -> u32 {
+    s.get(off..).and_then(<[u8]>::first_chunk::<4>).map_or(0, |&c| u32::from_le_bytes(c))
 }
 #[inline(always)]
-pub(crate) const fn read_le_u64(s: &[u8], off: usize) -> u64 {
-    if off + 8 <= s.len() {
-        u64::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3], s[off + 4], s[off + 5], s[off + 6], s[off + 7]])
-    } else {
-        0
-    }
+pub(crate) fn read_le_u64(s: &[u8], off: usize) -> u64 {
+    s.get(off..).and_then(<[u8]>::first_chunk::<8>).map_or(0, |&c| u64::from_le_bytes(c))
 }
 #[inline(always)]
 pub(crate) fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] {
@@ -1202,16 +1210,16 @@ pub(crate) fn us16(c: &[u8; 16]) -> [u8; 16] {
     r
 }
 #[inline(always)]
-pub(crate) fn us_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        r[i] = (if c[i] == b'_' { 0xff } else { 0 }) & mask[i];
+pub(crate) fn us_bits_16(c: &[u8; 16]) -> u16 {
+    let mut m = 0u16;
+    for (i, &b) in c.iter().enumerate() {
+        m |= u16::from(b == b'_') << i;
     }
-    r
+    m
 }
 #[inline(always)]
 pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool {
-    is_nonzero16(us_mask16(c, &LEN_MASK[nl]))
+    ((us_bits_16(c) as u32) & ((1u32 << nl) - 1)) != 0
 }
 #[inline(always)]
 pub(crate) fn classify_name_kind(n: &[u8]) -> NameKind {
@@ -1384,31 +1392,68 @@ pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores:
     ensure!(!(strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)), SecureError::UnderscoreInHeaderName);
     Ok(())
 }
+#[cfg(not(target_feature = "avx2"))]
 #[inline(always)]
-fn bad_val_fast32(c: &[u8; 32]) -> [u8; 32] {
-    let mut r = [0u8; 32];
-    for i in 0..32 {
-        r[i] = c[i].wrapping_sub(0x20).saturating_sub(0x5e);
+fn max_sub20_16(mut a: [u8; 16], c: &[u8; 16]) -> [u8; 16] {
+    for i in 0..16 {
+        a[i] = a[i].max(c[i].wrapping_sub(0x20));
     }
-    r
-}
-#[inline(always)]
-fn or32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
-    let mut r = [0u8; 32];
-    for i in 0..32 {
-        r[i] = a[i] | b[i];
-    }
-    r
+    a
 }
 #[inline(always)]
 pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
     let l = value.len();
-    let (mut acc, (chunks, _)) = ([0u8; 32], value.as_chunks::<32>());
-    for ch in chunks {
-        acc = or32(acc, bad_val_fast32(ch));
+    #[cfg(target_feature = "avx2")]
+    {
+        if l <= 64
+            && let (Some(f), Some(t)) = (value.first_chunk::<32>(), value.last_chunk::<32>())
+        {
+            let mut acc = [0u8; 32];
+            for i in 0..32 {
+                acc[i] = f[i].wrapping_sub(0x20).saturating_sub(0x5e) | t[i].wrapping_sub(0x20).saturating_sub(0x5e);
+            }
+            return !is_nonzero16(or16(*chunk16(&acc, 0), *chunk16(&acc, 16)));
+        }
+        let (mut acc, (chunks, _)) = ([0u8; 32], value.as_chunks::<32>());
+        for ch in chunks {
+            for i in 0..32 {
+                acc[i] |= ch[i].wrapping_sub(0x20).saturating_sub(0x5e);
+            }
+        }
+        if let Some(tail) = value.last_chunk::<32>() {
+            for i in 0..32 {
+                acc[i] |= tail[i].wrapping_sub(0x20).saturating_sub(0x5e);
+            }
+        }
+        !is_nonzero16(or16(*chunk16(&acc, 0), *chunk16(&acc, 16)))
     }
-    acc = or32(acc, bad_val_fast32(value[l - 32..].try_into().unwrap()));
-    !is_nonzero16(or16(*chunk16(&acc, 0), *chunk16(&acc, 16)))
+    #[cfg(not(target_feature = "avx2"))]
+    {
+        let (mut a0, mut a1) = ([0u8; 16], [0u8; 16]);
+        if l <= 64 {
+            a0 = max_sub20_16(a0, chunk16(value, 0));
+            a1 = max_sub20_16(a1, chunk16(value, 16));
+        } else {
+            let (chunks, rem) = value.as_chunks::<64>();
+            for ch in chunks {
+                a0 = max_sub20_16(a0, chunk16(ch, 0));
+                a1 = max_sub20_16(a1, chunk16(ch, 16));
+                a0 = max_sub20_16(a0, chunk16(ch, 32));
+                a1 = max_sub20_16(a1, chunk16(ch, 48));
+            }
+            if rem.len() > 32 {
+                a0 = max_sub20_16(a0, chunk16(rem, 0));
+                a1 = max_sub20_16(a1, chunk16(rem, 16));
+            }
+        }
+        a0 = max_sub20_16(a0, chunk16(value, l - 32));
+        a1 = max_sub20_16(a1, chunk16(value, l - 16));
+        let mut bad = [0u8; 16];
+        for i in 0..16 {
+            bad[i] = a0[i].max(a1[i]).saturating_sub(0x5e);
+        }
+        !is_nonzero16(bad)
+    }
 }
 #[inline(always)]
 pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
@@ -1416,7 +1461,11 @@ pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
     if l >= 32 {
         is_all_vchar_sp_ge32(value)
     } else if l >= 16 {
-        !is_nonzero16(or16(bad_val_fast(chunk16(value, 0)), bad_val_fast(chunk16(value, l - 16))))
+        let (a, b, mut bad) = (chunk16(value, 0), chunk16(value, l - 16), [0u8; 16]);
+        for i in 0..16 {
+            bad[i] = a[i].wrapping_sub(0x20).max(b[i].wrapping_sub(0x20)).saturating_sub(0x5e);
+        }
+        !is_nonzero16(bad)
     } else if l >= 8 {
         (swar_bad_vchar8(read_le_u64(value, 0)) | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0
     } else if l >= 4 {
