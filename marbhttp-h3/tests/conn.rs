@@ -3747,4 +3747,34 @@ mod api_parity {
         assert_eq!(head.status, 202);
         assert_eq!(c.header_scratch().len(), 21);
     }
+
+    #[test]
+    fn encode_push_promise_on_wt_bidi_stream_leaves_qpack_encoder_intact() {
+        let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true).with_qpack_max_table_capacity(4096);
+        let mut s = srv_cfg(cfg);
+        let mut cli_ctrl = Vec::new();
+        let mut c = cli_cfg(cfg);
+        c.encode_local_control_stream(&mut cli_ctrl).unwrap();
+        c.encode_max_push_id(2, &mut cli_ctrl).unwrap();
+        let (_, n0) = s.open_uni_stream(2, &cli_ctrl).unwrap();
+        let mut pos = n0;
+        while pos < cli_ctrl.len() {
+            let (_, n) = s.feed_control_frame(&cli_ctrl[pos..]).unwrap();
+            pos += n;
+        }
+        s.register_webtransport_session(0).unwrap();
+        s.feed_webtransport_bidi_header(4, &[0x40, 0x41, 0x00]).unwrap();
+        let mut enc_out = Vec::new();
+        s.encoder_mut().set_max_table_capacity(4096, Some(&mut enc_out));
+        enc_out.clear();
+        let insert_before = s.encoder().dynamic_table().insert_count();
+        let promised: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"wt-push.example"), (b":path", b"/no-mutate"), (b"x-push-probe", b"untouched")];
+        let mut wire = Vec::new();
+        assert_eq!(s.encode_push_promise(4, 1, promised, &mut wire, Some(&mut enc_out)), Err(H3Error::FrameUnexpected));
+        assert!(wire.is_empty());
+        assert!(enc_out.is_empty());
+        assert_eq!(s.encoder().dynamic_table().insert_count(), insert_before);
+        // Same push_id=1 still succeeds on a normal client request stream 8.
+        assert!(s.encode_push_promise(8, 1, promised, &mut wire, Some(&mut enc_out)).unwrap() > 0);
+    }
 }
