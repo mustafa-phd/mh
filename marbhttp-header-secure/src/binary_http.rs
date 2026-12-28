@@ -160,6 +160,8 @@ pub struct BodyTracker {
 }
 const _: () = assert!(core::mem::size_of::<BodyTracker>() == 16);
 impl BodyTracker {
+    #[doc = "Unbounded stream-delimited tracker (`expected: None`, `max_body: u64::MAX`)."]
+    pub const UNBOUNDED: Self = Self { remaining: u64::MAX, has_expected: false };
     #[doc = "Creates a new tracker for an optional `expected` `content-length` and `max_body` cap."]
     #[inline(always)]
     pub const fn new(expected: Option<u64>, max_body: u64) -> Result<Self, BodyTrackerError> {

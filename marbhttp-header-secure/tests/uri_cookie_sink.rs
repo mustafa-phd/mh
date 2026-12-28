@@ -909,6 +909,9 @@ mod uri_rfc_guards {
         assert_eq!((stream.push(5), stream.finish(), stream.push(4), stream.push(3), stream.push(1)), (Ok(()), Ok(()), Err(BodyTrackerError::BodyTooLarge), Ok(()), Err(BodyTrackerError::BodyTooLarge)));
         let mut tunnel = BodyTracker::new(None, u64::MAX).unwrap();
         assert_eq!((tunnel.push(usize::MAX), tunnel.finish()), (Ok(()), Ok(())));
+        const UNBOUNDED_CONST: BodyTracker = BodyTracker::UNBOUNDED;
+        let mut unbounded = UNBOUNDED_CONST;
+        assert_eq!((unbounded.push(0), unbounded.push(1024), unbounded.push(usize::MAX - 1024), unbounded.finish()), (Ok(()), Ok(()), Ok(()), Ok(())));
         let mut max_cl = BodyTracker::new(Some(u64::MAX), u64::MAX).unwrap();
         assert_eq!((max_cl.push(1), max_cl.finish()), (Ok(()), Err(BodyTrackerError::ContentLengthMismatch)));
     }
