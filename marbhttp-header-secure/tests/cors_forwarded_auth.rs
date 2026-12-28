@@ -13,6 +13,13 @@ use marbhttp_header_secure::{
     ByteSink, Header, HeaderIndex, KnownHeader, SliceSink, Span,
 };
 
+fn enc_with<const N: usize, E: core::fmt::Debug>(f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, E>) -> Vec<u8> {
+    let mut buf = [0u8; N];
+    let mut sink = SliceSink::new(&mut buf);
+    f(&mut sink).unwrap();
+    sink.as_slice().to_vec()
+}
+
 #[test]
 fn known_header_x_forwarded_host_and_65_variants() {
     assert_eq!(KnownHeader::COUNT, 70);
@@ -79,11 +86,19 @@ fn cors_origin_and_all_access_control_headers() {
             assert_eq!(parse_origin(bad), Err(err), "bad={bad:?}");
         }
     }
-    let (acao, mut buf, mut tiny) = (parse_allow_origin(b"https://app.example.com:8443").unwrap(), [0u8; 64], [0u8; 8]);
-    let (mut sink, mut tsink) = (SliceSink::new(&mut buf), SliceSink::new(&mut tiny));
-    acao.encode(&mut sink).unwrap();
+    let acao = parse_allow_origin(b"https://app.example.com:8443").unwrap();
+    let mut tiny = [0u8; 8];
+    let mut tsink = SliceSink::new(&mut tiny);
     assert_eq!(
-        (parse_allow_origin(b"*").unwrap(), parse_allow_origin(b"null").unwrap(), sink.as_slice(), acao.encode(&mut tsink), tsink.as_slice(), parse_allow_credentials(b"true"), parse_allow_credentials(b" true ")),
+        (
+            parse_allow_origin(b"*").unwrap(),
+            parse_allow_origin(b"null").unwrap(),
+            enc_with::<64, _>(|s| acao.encode(s)).as_slice(),
+            acao.encode(&mut tsink),
+            tsink.as_slice(),
+            parse_allow_credentials(b"true"),
+            parse_allow_credentials(b" true ")
+        ),
         (AccessControlAllowOrigin::Any, AccessControlAllowOrigin::Null, b"https://app.example.com:8443".as_slice(), Err(CorsError::Overflow), b"".as_slice(), Ok(true), Ok(true))
     );
     for &(bad, err) in
@@ -91,8 +106,7 @@ fn cors_origin_and_all_access_control_headers() {
     {
         assert_eq!(parse_allow_credentials(bad), Err(err));
     }
-    sink.clear();
-    assert_eq!((encode_allow_credentials(false, &mut sink), encode_allow_credentials(true, &mut sink), sink.as_slice()), (Err(CorsError::InvalidCredentials), Ok(4), b"true".as_slice()));
+    assert_eq!((encode_allow_credentials(false, &mut SliceSink::new(&mut [0u8; 8])), enc_with::<8, _>(|s| encode_allow_credentials(true, s)).as_slice()), (Err(CorsError::InvalidCredentials), b"true".as_slice()));
     for &(raw, exp) in &[
         (b"0".as_slice(), Ok(0)),
         (b" 86400 ", Ok(86400)),
@@ -103,25 +117,21 @@ fn cors_origin_and_all_access_control_headers() {
     ] {
         assert_eq!(parse_max_age(raw), exp);
     }
-    sink.clear();
-    encode_max_age(86400, &mut sink).unwrap();
     assert_eq!(
-        (sink.as_slice(), parse_request_method(b"POST").unwrap(), parse_request_method(b"PROPFIND").unwrap(), parse_request_method(b"GET POST"), parse_request_method(b""), parse_allow_methods(b"*").unwrap()),
+        (
+            enc_with::<16, _>(|s| encode_max_age(86400, s)).as_slice(),
+            parse_request_method(b"POST").unwrap(),
+            parse_request_method(b"PROPFIND").unwrap(),
+            parse_request_method(b"GET POST"),
+            parse_request_method(b""),
+            parse_allow_methods(b"*").unwrap()
+        ),
         (b"86400".as_slice(), CorsMethod::Post, CorsMethod::Other(b"PROPFIND"), Err(CorsError::InvalidMethod), Err(CorsError::Empty), CorsMethods::Any)
     );
     let acam = parse_allow_methods(b"GET, POST, PATCH, PURGE").unwrap();
     assert!(acam.allows(CorsMethod::Get) && acam.allows(CorsMethod::Patch) && acam.allows(CorsMethod::Other(b"PURGE")) && !acam.allows(CorsMethod::Delete) && !acam.allows(CorsMethod::Other(b"MKCOL")));
-    let mut check_enc = |exp: &[u8], f: &dyn Fn(&mut SliceSink<'_>)| {
-        sink.clear();
-        f(&mut sink);
-        assert_eq!(sink.as_slice(), exp);
-    };
-    check_enc(b"GET, POST, PATCH, PURGE", &|s| {
-        acam.encode(s).unwrap();
-    });
-    check_enc(b"GET, OPTIONS", &|s| {
-        encode_allow_methods(&[CorsMethod::Get, CorsMethod::Options], s).unwrap();
-    });
+    assert_eq!(enc_with::<64, _>(|s| acam.encode(s)), b"GET, POST, PATCH, PURGE");
+    assert_eq!(enc_with::<64, _>(|s| encode_allow_methods(&[CorsMethod::Get, CorsMethod::Options], s)), b"GET, OPTIONS");
     let (req_h, exp_h) = (parse_request_headers(b"Authorization, Content-Type, X-Forwarded-Host, X-Custom-Token").unwrap(), parse_expose_headers(b"ETag, X-Request-Id").unwrap());
     assert!(
         req_h.contains_known(KnownHeader::Authorization)
@@ -138,12 +148,8 @@ fn cors_origin_and_all_access_control_headers() {
             && parse_request_headers(b"X-Bad\r\nName") == Err(CorsError::InvalidHeaderName)
             && parse_request_headers(b"X-A, , X-B") == Err(CorsError::InvalidHeaderName)
     );
-    check_enc(b"ETag, X-Request-Id", &|s| {
-        exp_h.encode(s).unwrap();
-    });
-    check_enc(b"Content-Type, X-Trace", &|s| {
-        encode_header_names(&[b"Content-Type", b"X-Trace"], s).unwrap();
-    });
+    assert_eq!(enc_with::<64, _>(|s| exp_h.encode(s)), b"ETag, X-Request-Id");
+    assert_eq!(enc_with::<64, _>(|s| encode_header_names(&[b"Content-Type", b"X-Trace"], s)), b"Content-Type, X-Trace");
 }
 #[test]
 fn forwarded_xff_proto_host_and_via() {
@@ -167,11 +173,9 @@ fn forwarded_xff_proto_host_and_via() {
     hop.for_node = Some(Node { id: NodeId::Ipv6(b"::1"), port: Some(NodePort::Numeric(443)) });
     hop.host = Some(b"api.example.com:8443");
     hop.proto = Some(b"https");
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    append_forwarded(Some(b"for=192.0.2.1"), &hop, &mut sink).unwrap();
-    let reparsed: Vec<_> = parse_forwarded(sink.as_slice()).collect::<Result<_, _>>().unwrap();
-    assert_eq!((sink.as_slice(), reparsed.len(), reparsed[1].for_node), (br#"for=192.0.2.1, for="[::1]:443";host="api.example.com:8443";proto=https"#.as_slice(), 2, hop.for_node));
+    let fwd_wire = enc_with::<128, _>(|s| append_forwarded(Some(b"for=192.0.2.1"), &hop, s));
+    let reparsed: Vec<_> = parse_forwarded(&fwd_wire).collect::<Result<_, _>>().unwrap();
+    assert_eq!((fwd_wire.as_slice(), reparsed.len(), reparsed[1].for_node), (br#"for=192.0.2.1, for="[::1]:443";host="api.example.com:8443";proto=https"#.as_slice(), 2, hop.for_node));
     for &(bad, err) in &[
         (b"".as_slice(), ForwardedError::Empty),
         (b"for=192.0.2.1;for=192.0.2.2", ForwardedError::InvalidSyntax),
@@ -189,19 +193,12 @@ fn forwarded_xff_proto_host_and_via() {
         assert_eq!(resolve_x_forwarded_for_client(xff, i).unwrap(), exp);
     }
     assert_eq!(parse_x_forwarded_for(b"192.0.2.1, bogus").find_map(Result::err), Some(ForwardedError::InvalidNode));
-    sink.clear();
-    append_x_forwarded_for(Some(b"192.0.2.1"), b"2001:db8::2", &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"192.0.2.1, 2001:db8::2");
+    assert_eq!(enc_with::<128, _>(|s| append_x_forwarded_for(Some(b"192.0.2.1"), b"2001:db8::2", s)), b"192.0.2.1, 2001:db8::2");
     assert_eq!(
         (parse_x_forwarded_proto(b" https ").unwrap(), parse_x_forwarded_proto(b"9bad"), parse_x_forwarded_host(b"edge.example.com:8443").unwrap().port(), parse_x_forwarded_host(b"edge.example.com:")),
         (b"https".as_slice(), Err(ForwardedError::InvalidProto), Some(8443), Err(ForwardedError::InvalidHost))
     );
-    sink.clear();
-    encode_x_forwarded_proto(b"https", &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"https");
-    sink.clear();
-    encode_x_forwarded_host(b"[::1]:8443", &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"[::1]:8443");
+    assert_eq!((enc_with::<32, _>(|s| encode_x_forwarded_proto(b"https", s)), enc_with::<32, _>(|s| encode_x_forwarded_host(b"[::1]:8443", s))), (b"https".to_vec(), b"[::1]:8443".to_vec()));
     let hops: Vec<_> = parse_via(b"1.0 fred, 1.1 p.example.net:8080 (Apache/1.1 (nested, comma)), HTTP/2 edge1").collect::<Result<_, _>>().unwrap();
     assert_eq!(
         (hops.len(), hops[0], hops[1].comment, hops[2]),
@@ -212,10 +209,8 @@ fn forwarded_xff_proto_host_and_via() {
             ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None }
         )
     );
-    sink.clear();
-    append_via(Some(b"1.1 proxy1"), &hops[2], &mut sink).unwrap();
     assert!(
-        sink.as_slice() == b"1.1 proxy1, HTTP/2 edge1"
+        enc_with::<64, _>(|s| append_via(Some(b"1.1 proxy1"), &hops[2], s)) == b"1.1 proxy1, HTTP/2 edge1"
             && parse_via(b"1.1 proxy (unclosed").find_map(Result::err) == Some(ForwardedError::InvalidVia)
             && parse_via(b"1.1").find_map(Result::err) == Some(ForwardedError::InvalidVia)
     );
@@ -353,12 +348,9 @@ fn auth_credentials_basic_ct_and_challenges() {
         (4, AuthScheme::Other(b"Newauth"), 3, AuthScheme::Basic, AuthScheme::Other(b"Negotiate"), AuthScheme::Other(b"Custom"))
     );
     assert!(matches!(chs[2].payload, AuthPayload::Token68(b"YII=")) && matches!(chs[3].payload, AuthPayload::Empty));
-    sink.clear();
-    encode_challenge(AuthScheme::Basic, &[(b"realm", br#"api "v1""#), (b"charset", b"UTF-8")], &mut sink).unwrap();
-    assert_eq!((sink.as_slice(), parse_challenges(sink.as_slice()).collect::<Result<Vec<_>, _>>().unwrap().len()), (br#"Basic realm="api \"v1\"", charset="UTF-8""#.as_slice(), 1));
-    sink.clear();
-    encode_challenge_token68(AuthScheme::Other(b"Negotiate"), b"YII=", &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"Negotiate YII=");
+    let ch_wire = enc_with::<128, _>(|s| encode_challenge(AuthScheme::Basic, &[(b"realm", br#"api "v1""#), (b"charset", b"UTF-8")], s));
+    assert_eq!((ch_wire.as_slice(), parse_challenges(&ch_wire).collect::<Result<Vec<_>, _>>().unwrap().len()), (br#"Basic realm="api \"v1\"", charset="UTF-8""#.as_slice(), 1));
+    assert_eq!(enc_with::<64, _>(|s| encode_challenge_token68(AuthScheme::Other(b"Negotiate"), b"YII=", s)), b"Negotiate YII=");
 }
 #[test]
 fn auth_simd_token68_and_chunked_basic_boundaries() {
@@ -465,15 +457,10 @@ fn proxy_header_appenders_reject_malformed_existing() {
         ],
         |bad, s| append_via(Some(bad), &via_hop, s),
     );
-    let mut sink = SliceSink::new(&mut buf);
-    append_forwarded(Some(b" \t "), &hop, &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"for=10.0.0.1");
-    sink.clear();
-    append_x_forwarded_for(Some(b"   "), b"10.0.0.1", &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"10.0.0.1");
-    sink.clear();
-    append_via(Some(b" \t "), &via_hop, &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"HTTP/2 edge1");
+    assert_eq!(
+        (enc_with::<64, _>(|s| append_forwarded(Some(b" \t "), &hop, s)), enc_with::<64, _>(|s| append_x_forwarded_for(Some(b"   "), b"10.0.0.1", s)), enc_with::<64, _>(|s| append_via(Some(b" \t "), &via_hop, s))),
+        (b"for=10.0.0.1".to_vec(), b"10.0.0.1".to_vec(), b"HTTP/2 edge1".to_vec())
+    );
 }
 #[test]
 fn cors_method_bit_known_header_mask_bits_u64_and_known_mask() {
@@ -528,10 +515,7 @@ fn forwarded_uppercase_and_mixed_case_unknown() {
         (with_port.by.unwrap().id, with_port.by.unwrap().port, with_port.for_node.unwrap().id, with_port.for_node.unwrap().port),
         (NodeId::Unknown, Some(NodePort::Numeric(8080)), NodeId::Unknown, Some(NodePort::Obfuscated(b"_obf")))
     );
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    with_port.encode(&mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"by=\"unknown:8080\";for=\"unknown:_obf\";host=example.com;proto=https");
+    assert_eq!(enc_with::<128, _>(|s| with_port.encode(s)), b"by=\"unknown:8080\";for=\"unknown:_obf\";host=example.com;proto=https");
 }
 #[test]
 fn rsplit_byte_swar_no_adjacent_borrow_false_split() {
@@ -568,10 +552,9 @@ fn forwarded_xff_via_swar_and_round_trip() {
     el.host = Some(b"api.example.com:8443");
     el.proto = Some(b"https");
     el.push_extension(b"x-trace", b"prefix_01234567\"quoted\\slash_89abcdef").unwrap();
-    let (mut raw_buf, mut raw_out) = ([0u8; 256], [0u8; 256]);
-    let mut buf = SliceSink::new(&mut raw_buf);
-    el.encode(&mut buf).unwrap();
-    let parsed = parse_forwarded(buf.as_slice()).next().unwrap().unwrap();
+    let mut raw_out = [0u8; 256];
+    let fwd_wire = enc_with::<256, _>(|s| el.encode(s));
+    let parsed = parse_forwarded(&fwd_wire).next().unwrap().unwrap();
     assert_eq!((parsed.for_node, parsed.by, parsed.host, parsed.proto), (el.for_node, el.by, el.host, el.proto));
     let hop = ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"[::1]:8080", comment: Some(b"(edge (v2))") };
     let mut out = SliceSink::new(&mut raw_out);
@@ -676,10 +659,9 @@ fn websocket_rfc6455_codecs_and_typed_headers() {
     assert_eq!(SecWebSocketExtensions::parse(b"permessage-deflate; bad=\"unterminated"), Err(WebSocketError::InvalidExtension));
 
     // Encode into SliceSink + transactional overflow check.
-    let (mut buf, mut tiny) = ([0u8; 64], [0u8; 4]);
-    let (mut sink, mut tsink) = (SliceSink::new(&mut buf), SliceSink::new(&mut tiny));
-    accept.encode(&mut sink).unwrap();
-    assert_eq!((sink.as_slice(), accept.encode(&mut tsink), tsink.is_empty()), (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".as_slice(), Err(marbhttp_header_secure::SinkOverflow), true));
+    let mut tiny = [0u8; 4];
+    let mut tsink = SliceSink::new(&mut tiny);
+    assert_eq!((enc_with::<64, _>(|s| accept.encode(s)).as_slice(), accept.encode(&mut tsink), tsink.is_empty()), (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".as_slice(), Err(marbhttp_header_secure::SinkOverflow), true));
 
     // TypedHeader round-trip via HeaderIndex, HeaderMap, RequestHead, ResponseHead.
     let raw_req = b"Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, superchat\r\nSec-WebSocket-Extensions: permessage-deflate\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";

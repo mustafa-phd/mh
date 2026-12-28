@@ -1,5 +1,12 @@
 //! API symmetry, cross-crate parity, and performance/regression guard integration tests.
 
+fn with_sink<const N: usize, R>(f: impl FnOnce(&mut marbhttp_header::SliceSink<'_>) -> R) -> (R, Vec<u8>) {
+    let mut buf = [0u8; N];
+    let mut sink = marbhttp_header::SliceSink::new(&mut buf);
+    let r = f(&mut sink);
+    (r, sink.as_slice().to_vec())
+}
+
 mod api_symmetry {
     use marbhttp_header::{
         canonical_reason, cookie, encode_http1_request_head, encode_http1_response_head, host_valid, is_forbidden_trailer_name, parse_content_length, sfv, te_chunked, uri, value_control_free, ByteSink,
@@ -10,14 +17,10 @@ mod api_symmetry {
         let cfg = marbhttp_header::span::SecureConfig::new();
         assert_eq!((canonical_reason(200), parse_content_length(b"42")), ("OK", Some(42)));
         assert!(host_valid(b"example.com:8080") && is_forbidden_trailer_name(b"Content-Length") && te_chunked(b"chunked", false) && value_control_free(b"hello"));
-        let mut buf = [0u8; 256];
-        let mut sink = SliceSink::new(&mut buf);
-        let n = encode_http1_request_head(b"GET", b"/ping", &[(b"Host", b"example.com")], &cfg, &mut sink).unwrap();
-        assert_eq!(&sink.as_slice()[..n], b"GET /ping HTTP/1.1\r\nHost: example.com\r\n\r\n");
-        let mut rsink = SliceSink::new(&mut buf);
-        let rn = encode_http1_response_head(200, &[(b"Content-Length", b"0")], &cfg, &mut rsink).unwrap();
-        assert_eq!(&rsink.as_slice()[..rn], b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-        let mut tsink = SliceSink::new(&mut buf[..2]);
+        assert_eq!(super::with_sink::<256, _>(|s| encode_http1_request_head(b"GET", b"/ping", &[(b"Host", b"example.com")], &cfg, s)).1, b"GET /ping HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        assert_eq!(super::with_sink::<256, _>(|s| encode_http1_response_head(200, &[(b"Content-Length", b"0")], &cfg, s)).1, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let mut tiny = [0u8; 2];
+        let mut tsink = SliceSink::new(&mut tiny);
         let _: Result<(), SinkOverflow> = tsink.try_extend_from_slice(b"abc");
         let _: Result<usize, Http1EncodeError> = encode_http1_request_head(b"GET", b"/", &[], &cfg, &mut tsink);
         let (_m, _f, _p, _c, _i): (RequestMethod, ResponseFraming, _, _, _) =
@@ -29,12 +32,8 @@ mod api_symmetry {
         assert_eq!(uri::percent_decode_slice(b"hello%20world", &mut out).unwrap(), b"hello world");
         assert_eq!(uri::normalize_path_slice(b"/a/b/../c", &mut out).unwrap(), b"/a/c");
         let _dec: uri::Decoded<'_> = uri::Decoded::Borrowed(b"/ok");
-        let mut ssink = SliceSink::new(&mut out);
-        assert_eq!(uri::percent_decode_to_sink(b"hi%21", &mut ssink).unwrap(), uri::Decoded::Written(3));
-        assert_eq!(ssink.as_slice(), b"hi!");
-        let mut nsink = SliceSink::new(&mut out);
-        assert_eq!(uri::normalize_path_to_sink(b"/a/b/../c", &mut nsink).unwrap(), uri::Decoded::Written(4));
-        assert_eq!(nsink.as_slice(), b"/a/c");
+        assert_eq!(super::with_sink::<64, _>(|s| uri::percent_decode_to_sink(b"hi%21", s).unwrap()), (uri::Decoded::Written(3), b"hi!".to_vec()));
+        assert_eq!(super::with_sink::<64, _>(|s| uri::normalize_path_to_sink(b"/a/b/../c", s).unwrap()), (uri::Decoded::Written(4), b"/a/c".to_vec()));
         assert_eq!(uri::normalize_path_slice(b"/../secret", &mut out).unwrap_err(), uri::UriNormalizeError::PathTraversal);
         #[cfg(feature = "alloc")]
         {
@@ -42,10 +41,10 @@ mod api_symmetry {
             let mut hm = marbhttp_header::HeaderMap::new();
             hm.insert("Host", "example.com").unwrap();
             assert_eq!(hm.get("host"), Some(b"example.com".as_slice()));
-            let mut rbuf = [0u8; 128];
-            let mut rsink = SliceSink::new(&mut rbuf);
-            let n = marbhttp_header::encode_http1_request_head_map(b"GET", b"/", &hm, &marbhttp_header::span::SecureConfig::new(), &mut rsink).unwrap();
-            assert_eq!(&rsink.as_slice()[..n], b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+            assert_eq!(
+                super::with_sink::<128, _>(|s| marbhttp_header::encode_http1_request_head_map(b"GET", b"/", &hm, &marbhttp_header::span::SecureConfig::new(), s).unwrap()).1,
+                b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+            );
         }
     }
     #[test]
@@ -157,22 +156,16 @@ mod api_symmetry {
     #[test]
     fn content_disposition_round_trip_and_crlf_injection_guards() {
         use marbhttp_header_secure::content_disposition::{parse_content_disposition, ContentDisposition, DispositionError, DispositionType, ExtValue};
-        let (raw, mut buf, mut ubuf) = (b"attachment; filename=\"a \\\"quoted\\\" \\\\file.txt\"", [0u8; 256], [0u8; 64]);
+        let raw = b"attachment; filename=\"a \\\"quoted\\\" \\\\file.txt\"";
         let parsed = parse_content_disposition(raw).unwrap();
-        let mut sink = SliceSink::new(&mut buf);
-        parsed.encode(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), raw);
-        let reparsed = parse_content_disposition(sink.as_slice()).unwrap();
-        assert_eq!(reparsed, parsed);
-        let mut unesc = SliceSink::new(&mut ubuf);
-        reparsed.unescape_filename(&mut unesc).unwrap();
-        assert_eq!(unesc.as_slice(), b"a \"quoted\" \\file.txt");
+        let (_, enc_raw) = super::with_sink::<256, _>(|s| parsed.encode(s).unwrap());
+        assert_eq!(enc_raw, raw);
+        let reparsed = parse_content_disposition(&enc_raw).unwrap();
+        assert_eq!((reparsed, super::with_sink::<64, _>(|s| reparsed.unescape_filename(s).unwrap()).1.as_slice()), (parsed, b"a \"quoted\" \\file.txt".as_slice()));
         let manual = ContentDisposition { kind: DispositionType::Attachment, name: Some(b"up\"load"), name_quoted: false, filename: Some(b"a \"b\" \\c.txt"), filename_quoted: false, filename_ext: None };
-        let mut enc = SliceSink::new(&mut buf);
-        manual.encode(&mut enc).unwrap();
-        let mut u2 = SliceSink::new(&mut ubuf);
-        parse_content_disposition(enc.as_slice()).unwrap().unescape_filename(&mut u2).unwrap();
-        assert_eq!(u2.as_slice(), b"a \"b\" \\c.txt");
+        let (_, enc_manual) = super::with_sink::<256, _>(|s| manual.encode(s).unwrap());
+        assert_eq!(super::with_sink::<64, _>(|s| parse_content_disposition(&enc_manual).unwrap().unescape_filename(s).unwrap()).1, b"a \"b\" \\c.txt");
+        let mut buf = [0u8; 128];
         let base = ContentDisposition { kind: DispositionType::Attachment, name: None, name_quoted: false, filename: None, filename_quoted: false, filename_ext: None };
         for (cd, expected) in [
             (ContentDisposition { kind: DispositionType::Other(b"att\r\nX: 1"), ..base }, DispositionError::ControlChar),
@@ -187,7 +180,7 @@ mod api_symmetry {
             (ContentDisposition { filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%0D%0Ab.txt" }), ..base }, DispositionError::ControlChar),
             (ContentDisposition { filename_ext: Some(ExtValue { charset: b"UTF-8", language: None, value: b"a%00b.txt" }), ..base }, DispositionError::ControlChar),
         ] {
-            let mut out = SliceSink::new(&mut buf[..128]);
+            let mut out = SliceSink::new(&mut buf);
             out.try_extend_from_slice(b"KEEP:").unwrap();
             assert_eq!((cd.encode(&mut out), out.as_slice()), (Err(expected), b"KEEP:".as_slice()), "encode must roll back sink atomically on error");
         }
@@ -1225,7 +1218,6 @@ mod wave_46a_header_tests {
         assert_eq!((ch[7].name, ch[7].value), ("SENTINEL", b"KEEP".as_slice()));
 
         // IfRange::encode rejects CWE-113 CRLF/CTL injection and empty values
-        let mut ir_buf = [0u8; 64];
         for bad_ir in [
             marbhttp_header::range::IfRange::EntityTag(b"\"abc\"\r\nX-Evil: 1"),
             marbhttp_header::range::IfRange::HttpDate(b"Wed, 21 Oct 2015 07:28:00 GMT\nSet-Cookie: a=1"),
@@ -1233,13 +1225,9 @@ mod wave_46a_header_tests {
             marbhttp_header::range::IfRange::EntityTag(b"\"a\x7fb\""),
             marbhttp_header::range::IfRange::EntityTag(b""),
         ] {
-            let mut sink = marbhttp_header::SliceSink::new(&mut ir_buf);
-            assert_eq!(bad_ir.encode(&mut sink), Err(marbhttp_header::SinkOverflow));
-            assert!(sink.as_slice().is_empty());
+            assert_eq!(super::with_sink::<64, _>(|s| bad_ir.encode(s)), (Err(marbhttp_header::SinkOverflow), Vec::new()));
         }
-        let mut ok_sink = marbhttp_header::SliceSink::new(&mut ir_buf);
-        assert_eq!(marbhttp_header::range::IfRange::EntityTag(b"\"v1\"").encode(&mut ok_sink), Ok(4));
-        assert_eq!(ok_sink.as_slice(), b"\"v1\"");
+        assert_eq!(super::with_sink::<64, _>(|s| marbhttp_header::range::IfRange::EntityTag(b"\"v1\"").encode(s)), (Ok(4), b"\"v1\"".to_vec()));
 
         // Percent-encoded origin URIs across 8..=64B (both with '?' before and after '%20')
         for raw in [

@@ -3,6 +3,13 @@ use marbhttp_header::media::{encode_content_encoding, encode_media_type, format_
 use marbhttp_header::uri::{encode_query_pairs, encode_query_pairs_slice, parse_target_bytes, percent_decode, QueryBuildError, QueryBuilder, QueryIter};
 use marbhttp_header::{encode_allow, ByteSink, Method, SinkOverflow, SliceSink};
 
+fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> (R, Vec<u8>) {
+    let mut buf = [0u8; N];
+    let mut sink = SliceSink::new(&mut buf);
+    let r = f(&mut sink);
+    (r, sink.as_slice().to_vec())
+}
+
 #[test]
 fn query_builder_roundtrip_and_encoding() {
     let mut buf = [0u8; 128];
@@ -69,46 +76,42 @@ fn query_builder_rejects_ctl_and_rolls_back_atomically() {
 
 #[test]
 fn media_type_builder_roundtrip_quoting_and_rejection() {
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    let mut mtb = MediaTypeBuilder::new(b"text", b"plain", &mut sink).unwrap();
-    mtb.charset(b"utf-8").unwrap().param(b"note", br#"hello "world" \ path"#).unwrap().param(b"empty", b"").unwrap();
-    let n = mtb.finish();
-    assert_eq!(&buf[..n], br#"text/plain; charset=utf-8; note="hello \"world\" \\ path"; empty="""#);
-
-    let parsed = parse_media_type(&buf[..n]).unwrap();
-    assert!(parsed.is_type(b"text", b"plain"));
-    assert_eq!(parsed.charset(), Some(b"utf-8".as_slice()));
+    let (n, raw) = with_sink::<128, _>(|sink| {
+        let mut mtb = MediaTypeBuilder::new(b"text", b"plain", sink).unwrap();
+        mtb.charset(b"utf-8").unwrap().param(b"note", br#"hello "world" \ path"#).unwrap().param(b"empty", b"").unwrap();
+        mtb.finish()
+    });
+    assert_eq!(&raw[..n], br#"text/plain; charset=utf-8; note="hello \"world\" \\ path"; empty="""#);
+    let parsed = parse_media_type(&raw[..n]).unwrap();
     let mut unesc_buf = [0u8; 64];
-    assert_eq!(parsed.param_unescaped(b"note", &mut unesc_buf), Some(br#"hello "world" \ path"#.as_slice()));
-    assert_eq!(parsed.param(b"empty"), Some(b"".as_slice()));
+    assert!(parsed.is_type(b"text", b"plain"));
+    assert_eq!((parsed.charset(), parsed.param_unescaped(b"note", &mut unesc_buf), parsed.param(b"empty")), (Some(b"utf-8".as_slice()), Some(br#"hello "world" \ path"#.as_slice()), Some(b"".as_slice())));
 
     // Multipart boundary helper.
-    let mut mp_buf = [0u8; 96];
-    let mut mp_sink = SliceSink::new(&mut mp_buf);
-    let mut mp = MediaTypeBuilder::new(b"multipart", b"form-data", &mut mp_sink).unwrap();
-    mp.boundary(b"----Boundary123").unwrap();
-    let mn = mp.finish();
-    assert_eq!(&mp_buf[..mn], b"multipart/form-data; boundary=----Boundary123");
-    assert_eq!(parse_media_type(&mp_buf[..mn]).unwrap().boundary(), Some(b"----Boundary123".as_slice()));
+    let (_, mp_raw) = with_sink::<96, _>(|s| {
+        let mut mp = MediaTypeBuilder::new(b"multipart", b"form-data", s).unwrap();
+        mp.boundary(b"----Boundary123").unwrap();
+        mp.finish()
+    });
+    assert_eq!((mp_raw.as_slice(), parse_media_type(&mp_raw).unwrap().boundary()), (b"multipart/form-data; boundary=----Boundary123".as_slice(), Some(b"----Boundary123".as_slice())));
 }
 
 #[test]
 fn media_type_builder_rejects_injection_and_invalid_tokens() {
     let mut buf = [0u8; 64];
-    assert_eq!(format_media_type_into(b"", b"json", &[], &mut buf), Err(MediaTypeBuildError::InvalidType));
-    assert_eq!(format_media_type_into(b"text/html", b"plain", &[], &mut buf), Err(MediaTypeBuildError::InvalidType));
-    assert_eq!(format_media_type_into(b"text\r\n", b"plain", &[], &mut buf), Err(MediaTypeBuildError::ControlChar));
-    assert_eq!(format_media_type_into(b"text", b"plain\nEvil: 1", &[], &mut buf), Err(MediaTypeBuildError::ControlChar));
-    assert_eq!(format_media_type_into(b"text", b"plain", &[(b"bad name", b"v")], &mut buf), Err(MediaTypeBuildError::InvalidParamName));
-    assert_eq!(format_media_type_into(b"text", b"plain", &[(b"charset", b"utf-8\r\nX-Injected: 1")], &mut buf), Err(MediaTypeBuildError::ControlChar));
-    assert_eq!(format_media_type_into(b"text", b"plain", &[(b"charset", b"utf-8\0")], &mut buf), Err(MediaTypeBuildError::ControlChar));
-
+    for &(ty, sub, params, err) in &[
+        (b"".as_slice(), b"json".as_slice(), &[][..], MediaTypeBuildError::InvalidType),
+        (b"text/html", b"plain", &[], MediaTypeBuildError::InvalidType),
+        (b"text\r\n", b"plain", &[], MediaTypeBuildError::ControlChar),
+        (b"text", b"plain\nEvil: 1", &[], MediaTypeBuildError::ControlChar),
+        (b"text", b"plain", &[(b"bad name".as_slice(), b"v".as_slice())], MediaTypeBuildError::InvalidParamName),
+        (b"text", b"plain", &[(b"charset", b"utf-8\r\nX-Injected: 1")], MediaTypeBuildError::ControlChar),
+        (b"text", b"plain", &[(b"charset", b"utf-8\0")], MediaTypeBuildError::ControlChar),
+    ] {
+        assert_eq!(format_media_type_into(ty, sub, params, &mut buf), Err(err));
+    }
     // Atomic rollback on overflow.
-    let mut small = [0u8; 12];
-    let mut sink = SliceSink::new(&mut small);
-    assert_eq!(encode_media_type(b"application", b"json", &[(b"charset", b"utf-8")], &mut sink), Err(MediaTypeBuildError::BufferTooSmall));
-    assert_eq!(sink.len(), 0);
+    assert_eq!(with_sink::<12, _>(|s| encode_media_type(b"application", b"json", &[(b"charset", b"utf-8")], s)), (Err(MediaTypeBuildError::BufferTooSmall), Vec::new()));
 }
 
 #[test]
@@ -118,43 +121,36 @@ fn content_disposition_builder_rfc8187_and_injection_rejection() {
     assert_eq!(&buf[..n], br#"attachment; filename="my \"report\" \\ 2026.pdf"; filename*=UTF-8'en'r%C3%A9sum%C3%A9%202026.pdf"#);
 
     let parsed = parse_content_disposition(&buf[..n]).unwrap();
-    assert_eq!(parsed.kind, DispositionType::Attachment);
     let ext = parsed.filename_ext.unwrap();
-    assert_eq!(ext.charset, b"UTF-8");
-    assert_eq!(ext.language, Some(b"en".as_slice()));
-    let mut dec_buf = [0u8; 64];
-    let mut dec_sink = SliceSink::new(&mut dec_buf);
-    ext.decode(&mut dec_sink).unwrap();
-    assert_eq!(dec_sink.as_slice(), "résumé 2026.pdf".as_bytes());
+    assert_eq!(
+        (parsed.kind, ext.charset, ext.language, with_sink::<64, _>(|s| ext.decode(s).unwrap()).1.as_slice()),
+        (DispositionType::Attachment, b"UTF-8".as_slice(), Some(b"en".as_slice()), "résumé 2026.pdf".as_bytes())
+    );
 
     // form-data with name and filename.
     let n2 = ContentDispositionBuilder::form_data().name(b"avatar").filename(b"pic.png").format_into(&mut buf).unwrap();
     assert_eq!(&buf[..n2], b"form-data; name=\"avatar\"; filename=\"pic.png\"");
 
     // Reject CR/LF/NUL/CTL in every field.
-    assert_eq!(ContentDispositionBuilder::custom(b"att\r\n").format_into(&mut buf), Err(DispositionError::ControlChar));
-    assert_eq!(ContentDispositionBuilder::custom(b"bad type").format_into(&mut buf), Err(DispositionError::InvalidType));
-    assert_eq!(ContentDispositionBuilder::attachment().filename(b"a\r\nb.pdf").format_into(&mut buf), Err(DispositionError::ControlChar));
-    assert_eq!(ContentDispositionBuilder::attachment().filename_utf8("a\nb.pdf").format_into(&mut buf), Err(DispositionError::ControlChar));
-    assert_eq!(ContentDispositionBuilder::attachment().filename_utf8("a\0b.pdf").format_into(&mut buf), Err(DispositionError::ControlChar));
-    assert_eq!(ContentDispositionBuilder::attachment().filename_utf8_with_lang("a.pdf", "-en").format_into(&mut buf), Err(DispositionError::InvalidExtValue));
+    for (builder, err) in [
+        (ContentDispositionBuilder::custom(b"att\r\n"), DispositionError::ControlChar),
+        (ContentDispositionBuilder::custom(b"bad type"), DispositionError::InvalidType),
+        (ContentDispositionBuilder::attachment().filename(b"a\r\nb.pdf"), DispositionError::ControlChar),
+        (ContentDispositionBuilder::attachment().filename_utf8("a\nb.pdf"), DispositionError::ControlChar),
+        (ContentDispositionBuilder::attachment().filename_utf8("a\0b.pdf"), DispositionError::ControlChar),
+        (ContentDispositionBuilder::attachment().filename_utf8_with_lang("a.pdf", "-en"), DispositionError::InvalidExtValue),
+    ] {
+        assert_eq!(builder.format_into(&mut buf), Err(err));
+    }
 
     // Standalone RFC 8187 encoder + atomic rollback on overflow.
-    let mut small = [0u8; 8];
-    let mut sink = SliceSink::new(&mut small);
-    assert_eq!(encode_rfc8187_utf8("résumé.pdf", None, &mut sink), Err(DispositionError::BufferTooSmall));
-    assert_eq!(sink.len(), 0);
+    assert_eq!(with_sink::<8, _>(|s| encode_rfc8187_utf8("résumé.pdf", None, s)), (Err(DispositionError::BufferTooSmall), Vec::new()));
 }
 
 #[test]
 fn token_list_encoders_rollback_atomically_on_overflow() {
-    let mut small = [0u8; 5];
-    let mut sink = SliceSink::new(&mut small);
-    assert_eq!(encode_allow(&[Method::Get, Method::Post], &mut sink), Err(SinkOverflow));
-    assert_eq!(sink.len(), 0);
-
-    assert_eq!(encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br], &mut sink), Err(SinkOverflow));
-    assert_eq!(sink.len(), 0);
+    assert_eq!(with_sink::<5, _>(|s| encode_allow(&[Method::Get, Method::Post], s)), (Err(SinkOverflow), Vec::new()));
+    assert_eq!(with_sink::<5, _>(|s| encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br], s)), (Err(SinkOverflow), Vec::new()));
 }
 
 #[cfg(feature = "alloc")]

@@ -3,7 +3,7 @@
 use crate::{
     _swar, bad_alnum, bad_alnum_mask16, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast, has_underscore_fast, has_us_le16,
     host_valid, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16,
-    read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, us_mask16, value_control_free, ConnectionSignals, Header, ParseError,
+    read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, us_bits_16, value_control_free, ConnectionSignals, Header, ParseError,
     SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
 
@@ -723,8 +723,22 @@ pub(crate) fn validate_method_slice(m: &[u8], config: &SecureConfig) -> Result<(
 pub fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> {
     validate_method_slice(span_bytes(buf, method)?, config)
 }
-const SEC_XOR_MASK_REQ: u32 = (1 << (4 ^ 8)) | (1 << (6 ^ 5)) | (1 << (7 ^ 21)) | (1 << (10 ^ 3)) | (1 << (14 ^ 3)) | (1 << (14 ^ 8));
-const SEC_XOR_MASK_RESP: u32 = (1 << (7 ^ 21)) | (1 << (10 ^ 3)) | (1 << (14 ^ 3));
+static SEC_FIRST_BITS_REQ: [u32; 17] = {
+    let mut t = [0u32; 17];
+    t[4] = 1 << (b'h' & 31);
+    t[6] = 1 << (b'e' & 31);
+    t[7] = 1 << (b'u' & 31);
+    t[10] = 1 << (b'c' & 31);
+    t[14] = (1 << (b'c' & 31)) | (1 << (b'h' & 31));
+    t
+};
+static SEC_FIRST_BITS_RESP: [u32; 17] = {
+    let mut t = [0u32; 17];
+    t[7] = 1 << (b'u' & 31);
+    t[10] = 1 << (b'c' & 31);
+    t[14] = 1 << (b'c' & 31);
+    t
+};
 #[cold]
 #[inline(never)]
 fn scan_fast_sec_other<const RESP: bool>(buf: &[u8], (no, nl, vo, ve): (usize, usize, usize, usize), b0: u8, max_cl: u64, flags: u32) -> Option<(u32, u64)> {
@@ -754,16 +768,18 @@ fn scan_long_name_bad<const TRUSTED: bool>(n: &[u8]) -> u32 {
 }
 #[inline(always)]
 fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_name: usize, max_cl: u64, ver: u8) -> Option<(u32, u64, u64)> {
-    let (lim16, lim2) = (buf.len() - 16, buf.len() - 2);
+    let (blen, lim16, lim2) = (buf.len(), buf.len() - 16, (buf.len() - 2) as u64);
     let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut prev_end, mut name_acc) = (0u32, 0u64, 0u64, 0u32, no0, [0u8; 16]);
-    let (sec_len_bits, sec_xor_bits): (u32, u32) = if RESP { (SEC_LEN_MASK_RESP & 0xFFFF, SEC_XOR_MASK_RESP) } else { (SEC_LEN_MASK_REQ & 0xFFFF, SEC_XOR_MASK_REQ) };
+    let sec_first_bits = if RESP { &SEC_FIRST_BITS_RESP } else { &SEC_FIRST_BITS_REQ };
     for h in hs {
-        let (no, nl, vo, vl) = (h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize);
-        let (nm1, ve) = (nl.wrapping_sub(1), vo.wrapping_add(vl));
-        if ve < vo || ve > lim2 {
+        let (no, nl) = (h.name.off as usize, h.name.len as usize);
+        let ve_u64 = h.value.off as u64 + h.value.len as u64;
+        if ve_u64 > lim2 {
             return None;
         }
+        let ve = ve_u64 as usize;
         if !TRUSTED {
+            let (vo, vl) = (h.value.off as usize, h.value.len as usize);
             crlf_diff |= u32::from((no < prev_end) | ((vo as u64) < (no as u64 + nl as u64)));
             prev_end = ve + 2;
             if vl > 0 {
@@ -774,23 +790,27 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             }
         }
         crlf_diff |= (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
-        if nm1 < 16 {
+        if nl.wrapping_sub(1) < 16 {
             if no > lim16 {
                 return None;
             }
             let c = chunk16(buf, no);
-            let mask = &LEN_MASK[nl];
-            name_acc = or16(name_acc, if TRUSTED { us_mask16(c, mask) } else { bad_alnum_mask16(c, mask) });
-            if ((sec_len_bits >> nl) & (sec_xor_bits >> (nl ^ ((c[0] & 31) as usize))) & 1) != 0 {
+            if TRUSTED {
+                crlf_diff |= (us_bits_16(c) as u32) & ((1u32 << nl) - 1);
+            } else {
+                name_acc = or16(name_acc, bad_alnum_mask16(c, &LEN_MASK[nl]));
+            }
+            if ((sec_first_bits[nl] >> (c[0] & 31)) & 1) != 0 {
+                let (vo, vl) = (h.value.off as usize, h.value.len as usize);
                 if !RESP && nl == 4 {
-                    if is_host_name_4(buf, no) {
+                    if is_host_name_4(c, 0) {
                         if (flags & FS_HOST) != 0 {
                             return None;
                         }
                         (flags, host_p) = (flags | FS_HOST, (vo as u64) | ((vl as u64) << 32));
                     }
                 } else if nl == 10 {
-                    if is_connection_name_10(buf, no) {
+                    if is_connection_name_10(c, 0) {
                         let b = match_conn_fast(&buf[vo..ve]);
                         if b == 0 {
                             return None;
@@ -806,25 +826,30 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                 }
             }
         } else {
-            if nl == 0 || nl > max_name || (no as u64 + nl as u64) > buf.len() as u64 {
+            if nl == 0 || nl > max_name || (no as u64 + nl as u64) > blen as u64 {
                 return None;
             }
             if nl <= 32 {
                 if nl == 17 && (buf[no] | 0x20) == b't' && _swar::is_transfer_encoding_17(&buf[no..no + 17]) {
+                    let vo = h.value.off as usize;
                     if (flags & (FS_TE | FS_CL)) != 0 || ver != 1 || !eq_ascii_7(&buf[vo..ve], b"chun", b"nked") {
                         return None;
                     }
                     flags |= FS_TE | FS_CHUNK;
                 } else {
                     let (c0, c1) = (chunk16(buf, no), chunk16(buf, no + nl - 16));
-                    name_acc = or16(name_acc, if TRUSTED { or16(us16(c0), us16(c1)) } else { or16(bad_alnum(c0), bad_alnum(c1)) });
+                    if TRUSTED {
+                        crlf_diff |= (us_bits_16(c0) | us_bits_16(c1)) as u32;
+                    } else {
+                        name_acc = or16(name_acc, or16(bad_alnum(c0), bad_alnum(c1)));
+                    }
                 }
             } else {
                 crlf_diff |= scan_long_name_bad::<TRUSTED>(&buf[no..no + nl]);
             }
         }
     }
-    (!is_nonzero16(name_acc) && crlf_diff == 0).then_some((flags, host_p, cl_value))
+    (crlf_diff == 0 && (TRUSTED || !is_nonzero16(name_acc))).then_some((flags, host_p, cl_value))
 }
 #[inline(always)]
 fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>) -> Option<SecureMetadata> {
@@ -839,7 +864,10 @@ fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[He
                 return None;
             }
             let m = &buf[..ml];
-            if !is_standard_method(m) || (ml == 7 && m == b"CONNECT") {
+            let ok = (ml == 3 && (read_le_u32(buf, 0) & 0x00ff_ffff) == u32::from_le_bytes(*b"GET\0"))
+                || (ml == 4 && read_le_u32(buf, 0) == u32::from_le_bytes(*b"POST"))
+                || (is_standard_method(m) && !(ml == 7 && m == b"CONNECT"));
+            if !ok {
                 return None;
             }
         }
