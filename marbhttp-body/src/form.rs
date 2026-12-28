@@ -64,6 +64,30 @@ impl From<SinkOverflow> for FE {
     }
 }
 #[inline(always)]
+fn scan_form_unquoted_run(s: &[u8], is_name: bool) -> (usize, bool) {
+    let (mut i, mut hi) = (0usize, 0u64);
+    let (chunks, _) = s.as_chunks::<8>();
+    for c in chunks {
+        let w = u64::from_ne_bytes(*c);
+        let m = word_has_mask(w, 0) | word_has_mask(w, b'&') | word_has_mask(w, b'+') | word_has_mask(w, b'%') | if is_name { word_has_mask(w, b'=') } else { 0 };
+        if m != 0 {
+            break;
+        }
+        hi |= w & 0x8080_8080_8080_8080;
+        i += 8;
+    }
+    let mut hi_tail = 0u8;
+    while i < s.len() {
+        let c = s[i];
+        if !is_form_unquoted(c, is_name) {
+            break;
+        }
+        hi_tail |= c;
+        i += 1;
+    }
+    (i, hi != 0 || (hi_tail & 0x80) != 0)
+}
+#[inline(always)]
 fn find_form_esc(s: &[u8]) -> usize {
     let mut i = if s.len() >= 8 { find_simd_swar(s, |b| (b == b'+') | (b == b'%'), |w| word_has_mask(w, b'+') | word_has_mask(w, b'%')) } else { 0 };
     while i < s.len() && s[i] != b'+' && s[i] != b'%' {
@@ -326,13 +350,13 @@ impl FormDecoder {
         Ok(())
     }
     #[inline(always)]
-    fn emit_checked<'a>(&mut self, data: &'a [u8], consumed: usize, is_name: bool, check_nul: bool, check_utf8: bool) -> Result<FS<'a>, FE> {
+    fn emit_checked<'a>(&mut self, data: &'a [u8], consumed: usize, is_name: bool, check_nul: bool, has_non_ascii: bool) -> Result<FS<'a>, FE> {
         let next = self.cur_len.saturating_add(data.len());
         if next > if is_name { self.config.max_name_bytes } else { self.config.max_value_bytes } {
             return Err(self.fail(if is_name { FE::NameTooLong } else { FE::ValueTooLong }));
         } else if check_nul && self.config.reject_nul && find_byte_simd(data, 0).is_some() {
             return Err(self.fail(FE::NullByte));
-        } else if check_utf8 && self.config.require_utf8 && !data.is_empty() && (self.utf8_len != 0 || !data.is_ascii()) && !check_utf8_buf(&mut self.utf8_buf, &mut self.utf8_len, data) {
+        } else if self.config.require_utf8 && !data.is_empty() && (self.utf8_len != 0 || has_non_ascii) && !check_utf8_buf(&mut self.utf8_buf, &mut self.utf8_len, data) {
             return Err(self.fail(FE::InvalidUtf8));
         }
         self.cur_len = next;
@@ -419,24 +443,14 @@ impl FormDecoder {
             if b == 0 {
                 self.charge_wire(1)?;
                 pos += 1;
-                return self.emit_checked(&buf[pos - 1..pos], pos, is_name, true, true);
+                return self.emit_checked(&buf[pos - 1..pos], pos, is_name, true, false);
             }
             if is_form_unquoted(b, is_name) {
                 let start = pos;
-                pos += if is_name {
-                    find_simd_swar(
-                        &buf[pos..],
-                        |c| (c == 0) | (c == b'&') | (c == b'+') | (c == b'%') | (c == b'='),
-                        |w| word_has_mask(w, 0) | word_has_mask(w, b'&') | word_has_mask(w, b'+') | word_has_mask(w, b'%') | word_has_mask(w, b'='),
-                    )
-                } else {
-                    find_simd_swar(&buf[pos..], |c| (c == 0) | (c == b'&') | (c == b'+') | (c == b'%'), |w| word_has_mask(w, 0) | word_has_mask(w, b'&') | word_has_mask(w, b'+') | word_has_mask(w, b'%'))
-                };
-                while pos < buf.len() && is_form_unquoted(buf[pos], is_name) {
-                    pos += 1;
-                }
-                self.charge_wire(pos - start)?;
-                return self.emit_checked(&buf[start..pos], pos, is_name, false, true);
+                let (run, has_non_ascii) = scan_form_unquoted_run(&buf[pos..], is_name);
+                pos += run;
+                self.charge_wire(run)?;
+                return self.emit_checked(&buf[start..pos], pos, is_name, false, has_non_ascii);
             }
             let (mut w, esc_start, mut has_nul, mut hi_bits) = (0usize, pos, false, 0u8);
             while pos < buf.len() && w < self.scratch.len() {

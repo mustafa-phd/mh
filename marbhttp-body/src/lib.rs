@@ -35,11 +35,11 @@ pub use crate::body::{
 };
 #[cfg(feature = "alloc")]
 pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
-#[cfg(feature = "std")]
-pub use crate::codec::CodecReader;
 pub use crate::codec::{adler32_update, crc32_update, BoundedDecoder, CodecError, CodecProgress, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec};
 #[cfg(feature = "alloc")]
-pub use crate::codec::{CodecBody, DeflateDecoder, GzipDecoder, ZlibDecoder};
+pub use crate::codec::{CodecBody, CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
+#[cfg(feature = "std")]
+pub use crate::codec::{CodecReader, CodecWriter};
 pub use crate::encode::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, encode_chunk_end_with_trailers, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyEncoder, ChunkedEncoder,
     ClEncoder, EncodeError, EncodePolicy, ResumableTrailerEncoder, VectoredChunk, VectoredTrailer,
@@ -56,10 +56,10 @@ pub use crate::multipart::{
     MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartRuleMatcher, MultipartStep, MultipartStreamEncoder,
 };
 #[cfg(feature = "alloc")]
-pub use crate::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartConstraints};
+pub use crate::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartBody, MultipartBodyBuilder, MultipartConstraints};
 #[cfg(feature = "std")]
 pub use crate::multipart::{MultipartField, MultipartPartWriter, MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};
-pub use crate::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonError, NdjsonFormat, NdjsonStep};
+pub use crate::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonError, NdjsonFormat, NdjsonStep, NdjsonStreamEncoder};
 #[cfg(feature = "std")]
 pub use crate::ndjson::{NdjsonReadError, NdjsonReader, NdjsonWriteError, NdjsonWriter};
 #[cfg(feature = "alloc")]
@@ -238,7 +238,62 @@ pub mod multipart;
 pub mod ndjson;
 pub mod sse;
 
+pub(crate) struct DynSink<'a, S: ByteSink + ?Sized>(pub(crate) &'a mut S);
+impl<S: ByteSink + ?Sized> ByteSink for DynSink<'_, S> {
+    #[inline(always)]
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        self.0.try_push(byte)
+    }
+    #[inline(always)]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        self.0.try_extend_from_slice(bytes)
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[inline(always)]
+    fn truncate(&mut self, len: usize) {
+        self.0.truncate(len)
+    }
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional)
+    }
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        self.0.is_unbounded()
+    }
+    #[inline(always)]
+    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.0.try_claim_slice(len)
+    }
+    #[inline(always)]
+    fn claim_is_zero_fill(&self) -> bool {
+        self.0.claim_is_zero_fill()
+    }
+    #[inline(always)]
+    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
+        self.0.try_extend_zeros(count)
+    }
+}
+
 /// Zero-copy, `no_std`, safe outbound HTTP/1.1 body encoders targeting any [`ByteSink`].
+///
+/// ```
+/// use marbhttp_body::{encode::ChunkedEncoder, SliceSink};
+///
+/// let mut buf = [0u8; 32];
+/// let mut sink = SliceSink::new(&mut buf);
+/// let mut enc = ChunkedEncoder::new();
+/// enc.write_chunk(b"hi", &mut sink).unwrap();
+/// enc.finish(&mut sink).unwrap();
+/// assert_eq!(sink.as_slice(), b"2\r\nhi\r\n0\r\n\r\n");
+/// ```
 pub mod encode {
     use crate::{Framing, RequestMethod, SizeHint, HEX_LOWER};
     use marbhttp_header_secure::{
@@ -3444,27 +3499,6 @@ impl ChunkedPullCore {
         }
     }
 }
-#[inline]
-fn te_list_line_fast(value: &[u8]) -> Option<bool> {
-    if value.is_empty() {
-        return None;
-    }
-    let (mut cnt, mut last_chunked) = (0usize, false);
-    for p in value.split(|&b| b == b',') {
-        let t = trim_ows(p);
-        if t.is_empty() || !t.iter().all(|&b| marbhttp_header_secure::TE_TOKEN_CHARS[b as usize]) {
-            return None;
-        }
-        last_chunked = t.len() == 7 && t.eq_ignore_ascii_case(b"chunked");
-        if last_chunked {
-            cnt += 1;
-            if cnt > 1 {
-                return None;
-            }
-        }
-    }
-    (cnt == 0 || last_chunked).then_some(last_chunked)
-}
 const FA_CLOSE: u16 = 1 << 0;
 const FA_KEEP_ALIVE: u16 = 1 << 1;
 const FA_EXP_100: u16 = 1 << 2;
@@ -3533,7 +3567,7 @@ impl FramingAccum {
                 }
                 bail_if!(version == 0 || (self.flags & FA_CHUNK) != 0, BE::FramingConflict);
                 self.flags |= FA_TE;
-                if te_list_line_fast(vb).ok_or(BE::FramingConflict)? {
+                if marbhttp_header_secure::_swar::te_list_line(vb).ok_or(BE::FramingConflict)? {
                     self.flags |= FA_CHUNK;
                 }
                 Ok(())
@@ -4105,7 +4139,7 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             let mut rem_ext = max_ext_total.saturating_sub(self.core.budget_bytes as usize);
             while pos < limit {
                 let rem = &buf[pos..limit];
-                if rem.len() >= 5 && rem[0] == b'0' && starts_with_crlf(&rem[1..]) && starts_with_crlf(&rem[3..]) {
+                if is_zero_chunk_end(rem) {
                     let next_read = self.core.read.saturating_add(5);
                     if overhead_exceeded(next_read, self.core.total) {
                         return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));

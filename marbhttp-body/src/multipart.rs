@@ -1146,24 +1146,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
                 self.flags |= MP_FLG_CD_NAME_NO_ESC;
                 rules.match_field(raw_name)
             }
-            Some(bs) => {
-                let (mut stack, mut len, mut overflowed) = ([0u8; 256], bs.min(256), bs > 256);
-                stack[..len].copy_from_slice(&raw_name[..len]);
-                walk_param_strict(&raw_name[bs..], |c| {
-                    if !overflowed && len < stack.len() {
-                        stack[len] = c;
-                        len += 1;
-                    } else {
-                        overflowed = true;
-                    }
-                    Ok(())
-                })?;
-                if !overflowed {
-                    rules.match_field(&stack[..len])
-                } else {
-                    rules.match_escaped_long(raw_name, stack.len())
-                }
-            }
+            Some(bs) => match_escaped_field(rules, raw_name, bs)?,
         };
         if let Some(max_body) = matched {
             self.flags |= MP_FLG_ALLOWED;
@@ -1380,6 +1363,22 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             DecState::Errored => Err(self.latched()),
         }
     }
+}
+#[cold]
+#[inline(never)]
+fn match_escaped_field<M: MultipartRuleMatcher + ?Sized>(rules: &M, raw_name: &[u8], bs: usize) -> Result<Option<Option<u64>>, ME> {
+    let (mut stack, mut len, mut overflowed) = ([0u8; 256], bs.min(256), bs > 256);
+    stack[..len].copy_from_slice(&raw_name[..len]);
+    walk_param_strict(&raw_name[bs..], |c| {
+        if !overflowed && len < stack.len() {
+            stack[len] = c;
+            len += 1;
+        } else {
+            overflowed = true;
+        }
+        Ok(())
+    })?;
+    Ok(if !overflowed { rules.match_field(&stack[..len]) } else { rules.match_escaped_long(raw_name, stack.len()) })
 }
 #[doc = "Zero-copy parsed `Content-Disposition` header value (RFC 6266 / RFC 7578)."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1607,7 +1606,7 @@ const fn escaped_quoted_len(s: &[u8]) -> Option<usize> {
     Some(n)
 }
 #[inline]
-fn push_escaped_quoted<S: ByteSink + ?Sized>(s: &[u8], b: &mut BatchSink<'_, S>) -> Result<(), ME> {
+fn push_escaped_quoted(s: &[u8], b: &mut BatchSink<'_>) -> Result<(), ME> {
     let mut i = 0;
     while i < s.len() {
         let run = scan_clean_quoted(&s[i..]);
@@ -1653,14 +1652,14 @@ impl<'a> FormPartSpec<'a> {
         (self.content_type = Some(content_type), self).1
     }
 }
-struct BatchSink<'a, S: ByteSink + ?Sized> {
-    out: &'a mut S,
+struct BatchSink<'a> {
+    out: &'a mut dyn ByteSink,
     buf: &'a mut [u8],
     pos: usize,
 }
-impl<'a, S: ByteSink + ?Sized> BatchSink<'a, S> {
+impl<'a> BatchSink<'a> {
     #[inline(always)]
-    fn new(out: &'a mut S, buf: &'a mut [u8]) -> Self {
+    fn new(out: &'a mut dyn ByteSink, buf: &'a mut [u8]) -> Self {
         Self { out, buf, pos: 0 }
     }
     #[inline]
@@ -1702,8 +1701,8 @@ impl<'a, S: ByteSink + ?Sized> BatchSink<'a, S> {
         Ok(())
     }
 }
-#[inline]
-fn write_segments<S: ByteSink + ?Sized>(out: &mut S, segs: &[&[u8]]) -> Result<usize, ME> {
+#[inline(never)]
+fn write_segments_dyn(out: &mut dyn ByteSink, segs: &[&[u8]]) -> Result<usize, ME> {
     let mut total = 0usize;
     for s in segs {
         total = total.saturating_add(s.len());
@@ -1740,6 +1739,10 @@ fn write_segments<S: ByteSink + ?Sized>(out: &mut S, segs: &[&[u8]]) -> Result<u
         }
         Ok(())
     })
+}
+#[inline(always)]
+fn write_segments<S: ByteSink + ?Sized>(out: &mut S, segs: &[&[u8]]) -> Result<usize, ME> {
+    write_segments_dyn(&mut crate::DynSink(out), segs)
 }
 #[inline(always)]
 fn copy_at(dst: &mut [u8], p: &mut usize, s: &[u8]) {
@@ -1858,18 +1861,18 @@ impl MultipartEncoder {
         Ok(n)
     }
     #[inline]
-    fn write_headers_checked<'a, S: ByteSink + ?Sized>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, b: &mut BatchSink<'_, S>, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<(), ME> {
+    fn write_headers_checked<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, b: &mut BatchSink<'_>, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<(), ME> {
         for (n, v) in headers {
             check(n, validate_token_name(n).ok_or(ME::InvalidField)?, value_control_free(v))?;
             b.put(&[n, b": ", v, b"\r\n"])?;
         }
         Ok(())
     }
-    #[inline]
-    fn emit_part<S: ByteSink + ?Sized>(&mut self, out: &mut S, f: impl FnOnce(&mut BatchSink<'_, S>) -> Result<(), ME>) -> Result<usize, ME> {
+    #[inline(never)]
+    fn emit_part_dyn(&mut self, out: &mut dyn ByteSink, f: &mut dyn FnMut(&mut BatchSink<'_>) -> Result<(), ME>) -> Result<usize, ME> {
         bail_if!(self.is_finished(), ME::AlreadyFinished);
         let (pre, bnd) = (self.delim_prefix(), &self.boundary[..self.boundary_len as usize]);
-        let run = |b: &mut BatchSink<'_, S>| -> Result<(), ME> {
+        let mut run = |b: &mut BatchSink<'_>| -> Result<(), ME> {
             b.put(&[pre, bnd, b"\r\n"])?;
             f(b)?;
             b.push(b"\r\n")
@@ -1886,10 +1889,20 @@ impl MultipartEncoder {
         })?;
         self.commit_part(n)
     }
+    #[inline(always)]
+    fn emit_part<S: ByteSink + ?Sized>(&mut self, out: &mut S, mut f: impl FnMut(&mut BatchSink<'_>) -> Result<(), ME>) -> Result<usize, ME> {
+        self.emit_part_dyn(&mut crate::DynSink(out), &mut f)
+    }
     #[doc(hidden)]
-    #[inline]
-    pub fn start_part_checked<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<usize, ME> {
-        self.emit_part(out, |b| Self::write_headers_checked(headers, b, check))
+    #[inline(always)]
+    pub fn start_part_checked<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<usize, ME> {
+        let mut iter = Some(headers.into_iter());
+        self.emit_part(out, |b| {
+            if let Some(it) = iter.take() {
+                Self::write_headers_checked(it, b, &mut check)?;
+            }
+            Ok(())
+        })
     }
     #[inline(always)]
     fn ctl_only(_: &[u8], _: bool, ok: bool) -> Result<(), ME> {
@@ -1898,9 +1911,10 @@ impl MultipartEncoder {
     #[inline]
     fn emit_form_part<'a, S: ByteSink + ?Sized>(
         &mut self, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
-        write_cd: impl FnOnce(&mut BatchSink<'_, S>) -> Result<(), ME>,
+        mut write_cd: impl FnMut(&mut BatchSink<'_>) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut has_ct = content_type.is_some();
+        let mut iter = Some(extra_headers.into_iter());
         self.emit_part(out, |b| {
             bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
             b.push(b"Content-Disposition: form-data; name=\"")?;
@@ -1909,19 +1923,22 @@ impl MultipartEncoder {
             if let Some(ct) = content_type {
                 b.put(&[b"Content-Type: ", ct, b"\r\n"])?;
             }
-            Self::write_headers_checked(extra_headers, b, |n, has_us, ctl_ok| {
-                check(n, has_us, ctl_ok)?;
-                bail_if!(n.eq_ignore_ascii_case(b"content-disposition"), ME::InvalidField);
-                if n.eq_ignore_ascii_case(b"content-type") {
-                    bail_if!(has_ct, ME::InvalidField);
-                    has_ct = true;
-                }
-                Ok(())
-            })
+            if let Some(it) = iter.take() {
+                Self::write_headers_checked(it, b, |n, has_us, ctl_ok| {
+                    check(n, has_us, ctl_ok)?;
+                    bail_if!(n.eq_ignore_ascii_case(b"content-disposition"), ME::InvalidField);
+                    if n.eq_ignore_ascii_case(b"content-type") {
+                        bail_if!(has_ct, ME::InvalidField);
+                        has_ct = true;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
         })
     }
-    #[inline]
-    fn emit_form_part_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
+    #[inline(never)]
+    fn emit_form_part_fast_dyn(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, ME> {
         bail_if!(self.is_finished(), ME::AlreadyFinished);
         bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
         let (fn_pre, fn_val, fn_suf) = match filename {
@@ -1932,8 +1949,12 @@ impl MultipartEncoder {
             Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
             None => (b"".as_slice(), b"".as_slice()),
         };
-        let n = write_segments(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"", fn_pre, fn_val, fn_suf, ct_pre, ct_val, b"\r\n\r\n"])?;
+        let n = write_segments_dyn(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"", fn_pre, fn_val, fn_suf, ct_pre, ct_val, b"\r\n\r\n"])?;
         self.commit_part(n)
+    }
+    #[inline(always)]
+    fn emit_form_part_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
+        self.emit_form_part_fast_dyn(name, filename, content_type, &mut crate::DynSink(out))
     }
     #[doc(hidden)]
     #[inline]
@@ -1956,7 +1977,7 @@ impl MultipartEncoder {
         self.emit_form_part_fast(name, filename, content_type, out)
     }
     #[inline]
-    fn write_utf8_filename_params<S: ByteSink + ?Sized>(fb: &[u8], pref: usize, b: &mut BatchSink<'_, S>) -> Result<(), ME> {
+    fn write_utf8_filename_params(fb: &[u8], pref: usize, b: &mut BatchSink<'_>) -> Result<(), ME> {
         if pref == fb.len() {
             return b.put(&[b"; filename=\"", fb, b"\"; filename*=UTF-8''", fb]);
         }

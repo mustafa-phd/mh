@@ -7,7 +7,7 @@ features: `default = ["std"]`, `alloc`, `std`; alloc-free core when both
 `std` and `alloc` features are off; `alloc` enables `BoxBody`, `LocalBoxBody`,
 `SyncBoxBody`, `Collect`, `CollectedBody`, `collect_secure_body_bounded`,
 `collect_multipart_bounded_with_rules`, `MultipartConstraints`, `MultipartBodyBuilder`,
-`MultipartBody`, `BoundedVecSink`, `SecureSseEventDecoder`, and `SecureFormStreamDecoder`;
+`MultipartBody`, `BoundedVecSink`, `SecureSseEventDecoder`, and `collect_form_bounded`;
 `std` enables `SecureBodyReader`, `SecureBodyWriter`, `CompactSecureBodyWriter`,
 `BodyStreamReader`, `ReadBody`, `Channel`, `Sender`, `StdMonotonicClock`,
 `SecureMultipartReader`, `SecureMultipartField`, `SecureMultipartWriter`,
@@ -140,9 +140,9 @@ models).
     `validate_boundary`, `decode_rfc8187_utf8`, `unescape_quoted_string`,
     `FormPartSpec`, and `byteranges_wire_len`.
 - **Hardened `form` & `sse` codecs** (`form` and `sse` modules, re-exported at crate root):
-  - `SecureFormConfig`, `SecureFormDecoder`, `SecureFormEncoder`, `alloc`
-    `SecureFormStreamDecoder` / `collect_secure_form_bounded`, and `std`
-    `SecureFormReader` (`FormReadError`) with conservative DoS caps, strict `%XX`,
+  - `SecureFormConfig`, `SecureFormDecoder`, `SecureFormEncoder`, `no_std`
+    `FormStreamDecoder` / `FormStreamEncoder`, `alloc` `collect_form_bounded`, and `std`
+    `SecureFormReader` (`FormReadError`) / `SecureFormWriter` (`FormWriteError`) with conservative DoS caps, strict `%XX`,
     NUL rejection, and UTF-8 validation by default.
   - `SecureSseConfig`, `SecureSseDecoder`, `SecureSseEncoder`, `alloc`
     `SecureSseEventDecoder`, and `std` `SecureSseReader` (`SseReadError`) /
@@ -183,8 +183,8 @@ with identical security verdicts.
 ## Tests
 
 Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
-`tests/multipart.rs`, `tests/sse_form.rs`, `tests/streaming_secure.rs`, and
-`tests/wave46b_timeout_and_parity.rs`, covering: `Body` trait
+`tests/multipart.rs`, `tests/sse_form.rs`, and `tests/streaming_secure.rs`,
+covering: `Body` trait
 integration and `write_body`, secure CL exact/short/over-limit, unified
 `SecureBodyDecoder` + `reset`, in-place secure chunked decoding,
 `SecureTrailerIter` parity, trailer CL/TE/Host rejection, obscured framing

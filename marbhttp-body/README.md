@@ -165,9 +165,9 @@ yields).
   - `std`-gated `CodecReader` (`std::io::Read`) and `CodecWriter` (`std::io::Write`).
 - **Streaming `form` (`application/x-www-form-urlencoded`) codec** (`form` module, re-exported at crate root):
   - Zero-allocation `no_std` WHATWG URL §5 pull decoder (`FormDecoder`, `FormConfig`,
-    `FormStep`, `FormError`), slice iterator (`FormIter`), stateless decoders
-    (`form_decode_into`, `form_decode_slice`), encoder (`FormEncoder`),
-    `alloc` `FormStreamDecoder` / `collect_form_bounded`, and `std` `FormReader` (`FormReadError`).
+    `FormStep`, `FormError`, `FormStreamDecoder`), slice iterator (`FormIter`), stateless decoders
+    (`form_decode_into`, `form_decode_slice`), encoder (`FormEncoder`, `FormStreamEncoder`),
+    `alloc` `collect_form_bounded`, and `std` `FormReader` (`FormReadError`) / `FormWriter` (`FormWriteError`).
 - **Streaming `sse` (`text/event-stream`) codec** (`sse` module, re-exported at crate root):
   - Zero-copy `no_std` WHATWG HTML §9.2 pull decoder (`SseDecoder`, `SseConfig`,
     `SseStep`, `SseError`), injection-safe encoder (`SseEncoder`),
@@ -207,8 +207,8 @@ untrusted bodies.
 ## Tests
 
 Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
-`tests/multipart.rs`, `tests/sse_form.rs`, `tests/streaming_codecs.rs`, and
-`tests/wave46b_parity_and_perf.rs`, covering: `Body` trait
+`tests/multipart.rs`, `tests/sse_form.rs`, and `tests/streaming_codecs.rs`,
+covering: `Body` trait
 combinators (`Empty`, `Full`, `Limited`, `MapFrame`, `MapErr`, `Either`,
 `BoxBody`, `Collect`, `BodyWriter::write_body`), CL exact/short/over-limit,
 CL pull slices, chunked simple/extensions/trailers, in-place chunked decoding,
