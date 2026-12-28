@@ -12,6 +12,8 @@ use crate::{
     _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, is_tchar_byte, read_le_u16, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar,
     swar_bad_vchar8, tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS,
 };
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 
 doc_enum! { /// Error returned when parsing, validating, or encoding a `Cookie` or `Set-Cookie` header fails RFC 6265 / RFC 6265bis checks.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CookieError {
@@ -22,13 +24,49 @@ doc_enum! { /// Error returned when parsing, validating, or encoding a `Cookie` 
 } }
 doc_enum! { /// Parsed `SameSite` attribute value from a `Set-Cookie` response header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SameSite { Strict => "`SameSite=Strict`."; Lax => "`SameSite=Lax`."; None => "`SameSite=None`."; } }
+#[doc = "Parsed RFC 9110 §5.6.7 / RFC 6265 `Expires` HTTP-date in GMT/UTC."]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HttpDate {
+    #[doc = "Four-digit Gregorian year (`0000`..=`9999`)."]
+    pub year: u16,
+    #[doc = "Month of year (`1`..=`12`)."]
+    pub month: u8,
+    #[doc = "Day of month (`1`..=`31`)."]
+    pub day: u8,
+    #[doc = "Hour of day (`0`..=`23`)."]
+    pub hour: u8,
+    #[doc = "Minute of hour (`0`..=`59`)."]
+    pub minute: u8,
+    #[doc = "Second of minute (`0`..=`60`, allowing leap second `60` per RFC 9110)."]
+    pub second: u8,
+}
 #[doc = "Zero-copy iterator over RFC 6265 §4.2.1 `Cookie` request header `(name, value)` pairs."]
 #[derive(Clone, Debug)]
 pub struct CookieIter<'a>(StreamCursor<'a>);
+#[doc = "Zero-copy iterator over `(name, value)` pairs across multiple `Cookie` request header values (HTTP/2 & HTTP/3)."]
+#[derive(Clone, Debug)]
+pub struct MultiCookieIter<'a, I> {
+    headers: I,
+    current: Option<CookieIter<'a>>,
+    failed: bool,
+}
 #[doc = "Validated zero-copy RFC 6265 §4.2.1 `Cookie` request header value."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cookie<'a> {
     raw: &'a [u8],
+}
+#[cfg(feature = "alloc")]
+#[doc = "Validated, combinable multi-header RFC 6265 `Cookie` collection supporting HTTP/2 and HTTP/3 split `Cookie` headers.\n\nImplements [`crate::TypedHeader`] and [`crate::CombinableTypedHeader`] so `HeaderMap::typed_get_combined::<Cookies>()` decodes all `Cookie` headers without silently losing pairs."]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cookies<'a> {
+    parts: Vec<Cookie<'a>>,
+}
+#[cfg(feature = "alloc")]
+#[doc = "Infallible zero-copy iterator over validated `(name, value)` pairs in a [`Cookies`] collection."]
+#[derive(Clone, Debug)]
+pub struct CookiesIter<'b, 'a> {
+    parts: core::slice::Iter<'b, Cookie<'a>>,
+    current: Option<CookieIter<'a>>,
 }
 #[doc = "Zero-copy parsed RFC 6265 §4.1.1 `Set-Cookie` response header."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,4 +516,437 @@ pub fn parse_set_cookie(header: &[u8]) -> Result<SetCookie<'_>, CookieError> {
 #[inline]
 pub fn parse_set_cookie_strict(header: &[u8]) -> Result<SetCookie<'_>, CookieError> {
     SetCookie::parse_strict(header)
+}
+impl<'a, I: Iterator<Item = &'a [u8]>> MultiCookieIter<'a, I> {
+    #[doc = "Creates a [`MultiCookieIter`] yielding `(name, value)` pairs across all `Cookie` header values in `headers`."]
+    #[inline]
+    pub const fn new(headers: I) -> Self {
+        Self { headers, current: None, failed: false }
+    }
+}
+impl<'a, I: Iterator<Item = &'a [u8]>> Iterator for MultiCookieIter<'a, I> {
+    type Item = Result<(&'a [u8], &'a [u8]), CookieError>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        if let Some(cur) = self.current.as_mut()
+            && let Some(item) = cur.next()
+        {
+            if item.is_err() {
+                self.failed = true;
+            }
+            return Some(item);
+        }
+        let next_hdr = trim_ows(self.headers.next()?);
+        if next_hdr.is_empty() {
+            self.failed = true;
+            return Some(Err(CookieError::EmptyName));
+        }
+        let mut it = CookieIter::new(next_hdr);
+        match it.next() {
+            Some(Ok(pair)) => {
+                self.current = Some(it);
+                Some(Ok(pair))
+            }
+            Some(Err(e)) => {
+                self.failed = true;
+                Some(Err(e))
+            }
+            None => {
+                self.failed = true;
+                Some(Err(CookieError::EmptyName))
+            }
+        }
+    }
+}
+impl<'a, I: Iterator<Item = &'a [u8]>> core::iter::FusedIterator for MultiCookieIter<'a, I> {}
+#[doc = "Parses multiple RFC 6265 `Cookie` request header values (e.g. HTTP/2 or HTTP/3 split headers) into a zero-copy [`MultiCookieIter`]."]
+#[inline]
+pub fn parse_cookies_multi<'a, I: IntoIterator<Item = &'a [u8]>>(headers: I) -> MultiCookieIter<'a, I::IntoIter> {
+    MultiCookieIter::new(headers.into_iter())
+}
+#[doc = "Validates and finds the first cookie matching `name` (case-sensitive per RFC 6265) across multiple `Cookie` header values."]
+#[inline]
+pub fn find_cookie_multi<'a>(headers: impl IntoIterator<Item = &'a [u8]>, name: &[u8]) -> Result<Option<&'a [u8]>, CookieError> {
+    let mut found = None;
+    for res in parse_cookies_multi(headers) {
+        let (k, v) = res?;
+        if found.is_none() && k == name {
+            found = Some(v);
+        }
+    }
+    Ok(found)
+}
+#[cfg(feature = "alloc")]
+impl<'a> Cookies<'a> {
+    #[doc = "Parses and validates a single `Cookie` header value into a combinable [`Cookies`] collection."]
+    #[inline]
+    pub fn parse(input: &'a [u8]) -> Result<Self, CookieError> {
+        Ok(Self { parts: alloc::vec![Cookie::parse(input)?] })
+    }
+    #[doc = "Parses and validates multiple `Cookie` header values (e.g. from `HeaderMap::get_all(KnownHeader::Cookie)`) into a [`Cookies`] collection."]
+    pub fn from_headers<I: IntoIterator<Item = &'a [u8]>>(headers: I) -> Result<Self, CookieError> {
+        let mut parts = Vec::new();
+        for h in headers {
+            parts.push(Cookie::parse(h)?);
+        }
+        ensure!(!parts.is_empty(), CookieError::EmptyName);
+        Ok(Self { parts })
+    }
+    #[doc = "Validates and appends another `Cookie` header value to this collection."]
+    #[inline]
+    pub fn combine(&mut self, input: &'a [u8]) -> Result<(), CookieError> {
+        self.parts.push(Cookie::parse(input)?);
+        Ok(())
+    }
+    #[doc = "Returns the first cookie value matching `name` (case-sensitive per RFC 6265) across all combined `Cookie` headers."]
+    #[inline]
+    pub fn get(&self, name: &[u8]) -> Option<&'a [u8]> {
+        for part in &self.parts {
+            if let Some(v) = part.get(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+    #[doc = "Returns an infallible zero-copy iterator over all `(name, value)` pairs across all combined `Cookie` headers."]
+    #[inline]
+    pub fn iter(&self) -> CookiesIter<'_, 'a> {
+        CookiesIter { parts: self.parts.iter(), current: None }
+    }
+    #[doc = "Returns the underlying validated [`Cookie`] header slices."]
+    #[inline(always)]
+    pub fn headers(&self) -> &[Cookie<'a>] {
+        &self.parts
+    }
+    #[doc = "Returns the number of `Cookie` header lines combined in this collection."]
+    #[inline(always)]
+    pub fn header_count(&self) -> usize {
+        self.parts.len()
+    }
+    #[doc = "Returns `true` if this collection contains no `Cookie` headers."]
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+    #[doc = "Transactionally encodes all combined `Cookie` headers into `out`, joining multiple headers with `\"; \"` per RFC 9113 §8.2.3."]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CookieError> {
+        ensure!(!self.parts.is_empty(), CookieError::EmptyName);
+        if out.is_unbounded() {
+            let est: usize = self.parts.iter().map(|p| p.as_bytes().len() + 2).sum();
+            out.reserve(est);
+        }
+        write_atomic(out, |s| {
+            for (idx, part) in self.parts.iter().enumerate() {
+                if idx > 0 {
+                    s.try_extend_from_slice(b"; ")?;
+                }
+                s.try_extend_from_slice(part.as_bytes())?;
+            }
+            Ok(())
+        })
+    }
+}
+#[cfg(feature = "alloc")]
+impl<'b, 'a> Iterator for CookiesIter<'b, 'a> {
+    type Item = (&'a [u8], &'a [u8]);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(cur) = self.current.as_mut()
+                && let Some(Ok(pair)) = cur.next()
+            {
+                return Some(pair);
+            }
+            let part = self.parts.next()?;
+            self.current = Some(part.iter());
+        }
+    }
+}
+#[cfg(feature = "alloc")]
+impl core::iter::FusedIterator for CookiesIter<'_, '_> {}
+const DAYS_4: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
+const MONTHS_4: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
+#[inline(always)]
+const fn is_day3(b: &[u8]) -> bool {
+    matches!(&[b[0], b[1], b[2]], b"Sun" | b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat")
+}
+#[inline(always)]
+const fn parse_month3(b: &[u8]) -> Option<u8> {
+    match &[b[0], b[1], b[2]] {
+        b"Jan" => Some(1),
+        b"Feb" => Some(2),
+        b"Mar" => Some(3),
+        b"Apr" => Some(4),
+        b"May" => Some(5),
+        b"Jun" => Some(6),
+        b"Jul" => Some(7),
+        b"Aug" => Some(8),
+        b"Sep" => Some(9),
+        b"Oct" => Some(10),
+        b"Nov" => Some(11),
+        b"Dec" => Some(12),
+        _ => None,
+    }
+}
+#[inline(always)]
+const fn parse_dec2(b: &[u8]) -> Option<u8> {
+    let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0'));
+    if d0 <= 9 && d1 <= 9 {
+        Some(d0 * 10 + d1)
+    } else {
+        None
+    }
+}
+#[inline(always)]
+const fn parse_dec4(b: &[u8]) -> Option<u16> {
+    let (d0, d1, d2, d3) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0'), b[2].wrapping_sub(b'0'), b[3].wrapping_sub(b'0'));
+    if d0 <= 9 && d1 <= 9 && d2 <= 9 && d3 <= 9 {
+        Some((d0 as u16) * 1000 + (d1 as u16) * 100 + (d2 as u16) * 10 + (d3 as u16))
+    } else {
+        None
+    }
+}
+#[inline(always)]
+const fn parse_hms(b: &[u8]) -> Option<(u8, u8, u8)> {
+    if b[2] != b':' || b[5] != b':' {
+        return None;
+    }
+    let (Some(h), Some(m), Some(s)) = (parse_dec2(b), parse_dec2(&[b[3], b[4]]), parse_dec2(&[b[6], b[7]])) else {
+        return None;
+    };
+    if h <= 23 && m <= 59 && s <= 60 {
+        Some((h, m, s))
+    } else {
+        None
+    }
+}
+#[inline(always)]
+const fn days_in_month(y: u16, m: u8) -> u8 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + ((y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)) as u8,
+        _ => 0,
+    }
+}
+#[inline(always)]
+const fn civil_era_doe(year: u16, m: u8, d: u8) -> (u32, u32) {
+    let y = (year as u32) + 400 - (m <= 2) as u32;
+    let (era, yoe) = (y / 400, y % 400);
+    (era, yoe * 365 + yoe / 4 - yoe / 100 + (153 * (if m > 2 { m - 3 } else { m + 9 }) as u32 + 2) / 5 + d as u32 - 1)
+}
+#[inline(always)]
+fn build_http_date(year: u16, month: u8, day: u8, (hour, minute, second): (u8, u8, u8)) -> Result<HttpDate, CookieError> {
+    ensure!(day >= 1 && (day <= 28 || day <= days_in_month(year, month)), CookieError::InvalidAttribute);
+    Ok(HttpDate { year, month, day, hour, minute, second })
+}
+impl HttpDate {
+    #[doc = "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, `asctime-date`) or RFC 6265 hyphenated 4-digit-year `Expires` date."]
+    pub fn parse(input: &[u8]) -> Result<Self, CookieError> {
+        let b = trim_ows(input);
+        if b.len() == 29 && b[3] == b',' && b[4] == b' ' && (b[7] == b' ' || b[7] == b'-') && b[11] == b[7] && b[16] == b' ' && &b[25..29] == b" GMT" {
+            ensure!(is_day3(b), CookieError::InvalidAttribute);
+            return build_http_date(
+                parse_dec4(&b[12..16]).ok_or(CookieError::InvalidAttribute)?,
+                parse_month3(&b[8..11]).ok_or(CookieError::InvalidAttribute)?,
+                parse_dec2(&b[5..7]).ok_or(CookieError::InvalidAttribute)?,
+                parse_hms(&b[17..25]).ok_or(CookieError::InvalidAttribute)?,
+            );
+        }
+        if b.len() == 24 && b[3] == b' ' && b[7] == b' ' && b[10] == b' ' && b[19] == b' ' {
+            ensure!(is_day3(b), CookieError::InvalidAttribute);
+            let day = if b[8] == b' ' {
+                let d1 = b[9].wrapping_sub(b'0');
+                ensure!(d1 <= 9, CookieError::InvalidAttribute);
+                d1
+            } else {
+                parse_dec2(&b[8..10]).ok_or(CookieError::InvalidAttribute)?
+            };
+            return build_http_date(
+                parse_dec4(&b[20..24]).ok_or(CookieError::InvalidAttribute)?,
+                parse_month3(&b[4..7]).ok_or(CookieError::InvalidAttribute)?,
+                day,
+                parse_hms(&b[11..19]).ok_or(CookieError::InvalidAttribute)?,
+            );
+        }
+        let comma = b.len().checked_sub(24).ok_or(CookieError::InvalidAttribute)?;
+        ensure!(b[comma] == b',' && matches!(&b[..comma], b"Sunday" | b"Monday" | b"Tuesday" | b"Wednesday" | b"Thursday" | b"Friday" | b"Saturday"), CookieError::InvalidAttribute);
+        let r = &b[comma + 1..];
+        ensure!(r.len() == 23 && r[0] == b' ' && r[3] == b'-' && r[7] == b'-' && r[10] == b' ' && &r[19..23] == b" GMT", CookieError::InvalidAttribute);
+        let y2 = parse_dec2(&r[8..10]).ok_or(CookieError::InvalidAttribute)? as u16;
+        build_http_date(
+            if y2 >= 70 { 1900 + y2 } else { 2000 + y2 },
+            parse_month3(&r[4..7]).ok_or(CookieError::InvalidAttribute)?,
+            parse_dec2(&r[1..3]).ok_or(CookieError::InvalidAttribute)?,
+            parse_hms(&r[11..19]).ok_or(CookieError::InvalidAttribute)?,
+        )
+    }
+    #[doc = "Constructs an [`HttpDate`] from signed Unix timestamp seconds since `1970-01-01T00:00:00Z`, returning `None` outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`."]
+    #[inline]
+    pub const fn from_unix_secs(secs: i64) -> Option<Self> {
+        if secs < -62_167_219_200 || secs > 253_402_300_799 {
+            return None;
+        }
+        let (z, tod) = ((secs.div_euclid(86_400) + 865_565) as u32, secs.rem_euclid(86_400) as u32);
+        let (era, doe) = (z / 146_097, z % 146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+        let year = (yoe + era * 400 + if month <= 2 { 1 } else { 0 } - 400) as u16;
+        Some(Self { year, month, day: (doy - (153 * mp + 2) / 5 + 1) as u8, hour: (tod / 3_600) as u8, minute: ((tod % 3_600) / 60) as u8, second: (tod % 60) as u8 })
+    }
+    #[doc = "Converts this UTC date/time to signed Unix timestamp seconds since `1970-01-01T00:00:00Z`."]
+    #[inline]
+    pub const fn to_unix_secs(self) -> i64 {
+        let (era, doe) = civil_era_doe(self.year, self.month, self.day);
+        ((era as i64) * 146_097 + (doe as i64) - 865_565) * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Converts a `std::time::SystemTime` to an [`HttpDate`] (truncating sub-second precision), returning `None` if outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`."]
+    #[inline]
+    pub fn from_system_time(time: std::time::SystemTime) -> Option<Self> {
+        Self::from_unix_secs(match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_secs()).ok()?,
+            Err(e) => {
+                let d = e.duration();
+                i64::try_from(d.as_secs()).ok()?.checked_add(i64::from(d.subsec_nanos() != 0))?.checked_neg()?
+            }
+        })
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Converts this [`HttpDate`] to a `std::time::SystemTime`, returning `None` if invalid or out of platform `SystemTime` range."]
+    #[inline]
+    pub fn to_system_time(self) -> Option<std::time::SystemTime> {
+        if !self.is_valid() {
+            return None;
+        }
+        let secs = self.to_unix_secs();
+        if secs >= 0 {
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs as u64))
+        } else {
+            std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(secs.unsigned_abs()))
+        }
+    }
+    #[inline(always)]
+    const fn is_valid(self) -> bool {
+        self.year <= 9999 && self.month >= 1 && self.month <= 12 && self.day >= 1 && (self.day <= 28 || self.day <= days_in_month(self.year, self.month)) && self.hour <= 23 && self.minute <= 59 && self.second <= 60
+    }
+    #[doc = "Formats this date into a canonical 29-byte RFC 9110 `IMF-fixdate` array, returning `None` if any field is out of range."]
+    #[inline]
+    pub const fn to_imf_fixdate(self) -> Option<[u8; 29]> {
+        if !self.is_valid() {
+            return None;
+        }
+        const fn d2(v: u8) -> [u8; 2] {
+            let i = (v as usize) * 2;
+            [_swar::DEC_PAIRS[i], _swar::DEC_PAIRS[i + 1]]
+        }
+        let day4 = DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize];
+        let mon4 = MONTHS_4[(self.month - 1) as usize];
+        let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
+        Some([
+            day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M',
+            b'T',
+        ])
+    }
+    #[doc = "Encodes this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `out`."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, SinkOverflow> {
+        let arr = self.to_imf_fixdate().ok_or(SinkOverflow)?;
+        out.try_extend_from_slice(&arr)?;
+        Ok(29)
+    }
+}
+impl core::fmt::Display for HttpDate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let arr = self.to_imf_fixdate().ok_or(core::fmt::Error)?;
+        f.write_str(core::str::from_utf8(&arr).map_err(|_| core::fmt::Error)?)
+    }
+}
+#[inline]
+fn is_ip_literal(host: &[u8]) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host.first() == Some(&b'[') && host.last() == Some(&b']') {
+        return crate::uri::is_bare_ipv6(&host[1..host.len() - 1]);
+    }
+    if crate::_swar::find_byte_swar(host, b':').is_some() {
+        return crate::uri::is_bare_ipv6(host);
+    }
+    crate::uri::_fast_canonical_ipv4(host)
+}
+#[doc = "Returns `true` if `request_host` domain-matches `cookie_domain` per RFC 6265 §5.1.3.\n\nStrips a single leading `.` from `cookie_domain` (per RFC 6265 §5.2.3), performs ASCII case-insensitive comparison, and forbids suffix-matching against IPv4 or IPv6 literals."]
+pub fn domain_matches(request_host: &[u8], cookie_domain: &[u8]) -> bool {
+    let cd = cookie_domain.strip_prefix(b".").unwrap_or(cookie_domain);
+    if request_host.is_empty() || cd.is_empty() || cd.starts_with(b".") || cd.ends_with(b".") {
+        return false;
+    }
+    if request_host.eq_ignore_ascii_case(cd) {
+        return true;
+    }
+    if request_host.len() <= cd.len() || is_ip_literal(request_host) {
+        return false;
+    }
+    let split = request_host.len() - cd.len();
+    request_host[split - 1] == b'.' && request_host[split..].eq_ignore_ascii_case(cd)
+}
+#[doc = "Returns `true` if `request_path` path-matches `cookie_path` per RFC 6265 §5.1.4."]
+#[inline]
+pub fn path_matches(request_path: &[u8], cookie_path: &[u8]) -> bool {
+    if cookie_path.is_empty() || request_path.len() < cookie_path.len() {
+        return false;
+    }
+    if !request_path[..cookie_path.len()].eq(cookie_path) {
+        return false;
+    }
+    request_path.len() == cookie_path.len() || cookie_path.ends_with(b"/") || request_path[cookie_path.len()] == b'/'
+}
+#[doc = "Computes the RFC 6265 §5.1.4 default-path for a given request URI path."]
+#[inline]
+pub fn default_path(request_path: &[u8]) -> &[u8] {
+    if request_path.first() != Some(&b'/') {
+        return b"/";
+    }
+    match request_path[1..].iter().rposition(|&b| b == b'/') {
+        Some(pos) => &request_path[..pos + 1],
+        None => b"/",
+    }
+}
+impl SetCookie<'_> {
+    #[doc = "Parses the raw `Expires` attribute (if present) into a typed [`HttpDate`]."]
+    #[inline]
+    pub fn expires_date(&self) -> Option<Result<HttpDate, CookieError>> {
+        self.expires.map(HttpDate::parse)
+    }
+    #[doc = "Returns `Some(true)` if `Expires` is present, valid, and strictly earlier than or equal to `now`; `Some(false)` if in the future; `None` if `Expires` is absent or unparseable."]
+    #[inline]
+    pub fn is_expired_at(&self, now: HttpDate) -> Option<bool> {
+        self.expires_date()?.ok().map(|exp| exp <= now)
+    }
+    #[doc = "Returns `true` if this cookie has a `Domain` attribute that domain-matches `request_host` per RFC 6265 §5.1.3.\n\nReturns `false` for host-only cookies (`self.domain.is_none()`); use [`Self::matches_request_host`] when you also have the origin host."]
+    #[inline]
+    pub fn matches_domain(&self, request_host: &[u8]) -> bool {
+        self.domain.is_some_and(|d| domain_matches(request_host, d))
+    }
+    #[doc = "Returns `true` if this cookie should be sent to `request_host` given that it was set by `origin_host` per RFC 6265 §5.1.3 / §5.3.\n\nHost-only cookies (`self.domain.is_none()`) match only `request_host.eq_ignore_ascii_case(origin_host)`. Domain cookies match iff both `origin_host` and `request_host` domain-match `self.domain`."]
+    #[inline]
+    pub fn matches_request_host(&self, request_host: &[u8], origin_host: &[u8]) -> bool {
+        if request_host.is_empty() || origin_host.is_empty() {
+            return false;
+        }
+        match self.domain {
+            None => request_host.eq_ignore_ascii_case(origin_host),
+            Some(d) => domain_matches(origin_host, d) && domain_matches(request_host, d),
+        }
+    }
+    #[doc = "Returns `true` if `request_path` path-matches this cookie's `Path` attribute (defaulting to `\"/\"` if absent) per RFC 6265 §5.1.4."]
+    #[inline]
+    pub fn matches_path(&self, request_path: &[u8]) -> bool {
+        path_matches(request_path, self.path.unwrap_or(b"/"))
+    }
 }

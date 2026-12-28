@@ -13,6 +13,16 @@
 use crate::{doc_struct, impl_default, ByteSink, SinkOverflow};
 
 /// Zero-allocation RFC 9651 Structured Field Values parser and [`ByteSink`] serializer.
+///
+/// ```
+/// use marbhttp_header_secure::{sfv::{encode_item, parse_item, BareItem}, SliceSink};
+/// let item = parse_item(b"42;foo=bar").unwrap();
+/// assert_eq!(item.bare, BareItem::Integer(42));
+/// let mut buf = [0u8; 32];
+/// let mut sink = SliceSink::new(&mut buf);
+/// encode_item(item.bare, &[(b"foo", BareItem::Token(b"bar"))], &mut sink).unwrap();
+/// assert_eq!(sink.as_slice(), b"42;foo=bar");
+/// ```
 pub mod sfv {
     use crate::{
         _swar,

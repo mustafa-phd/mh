@@ -141,3 +141,24 @@ impl<'a> CombinableTypedHeader<'a> for ExtensiblePriority {
         self.merge(value).ok_or(SfvError::InvalidSyntax)
     }
 }
+#[cfg(feature = "alloc")]
+impl<'a> TypedHeader<'a> for crate::cookie::Cookies<'a> {
+    type DecodeError = CookieError;
+    type EncodeError = CookieError;
+    const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::Cookie);
+    #[inline]
+    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
+        Self::parse(value)
+    }
+    #[inline]
+    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
+        Self::encode(self, out)
+    }
+}
+#[cfg(feature = "alloc")]
+impl<'a> CombinableTypedHeader<'a> for crate::cookie::Cookies<'a> {
+    #[inline]
+    fn combine_value(&mut self, value: &'a [u8]) -> Result<(), Self::DecodeError> {
+        self.combine(value)
+    }
+}

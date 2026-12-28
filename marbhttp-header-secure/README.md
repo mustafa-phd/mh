@@ -100,23 +100,41 @@ its spans to it.)
   `LinkParam`, `LinkIter`, `LinkParamsIter`, `parse_link`, `encode_link_value`,
   `LinkError`).
 - **`content_disposition`**: Zero-copy, allocation-free RFC 6266 / RFC 8187
-  `Content-Disposition` parser, `filename*` extended-value decoder, and
-  `ByteSink` encoder (`ContentDisposition`, `DispositionType`, `ExtValue`,
+  `Content-Disposition` parser, fluent `const fn` builders
+  (`ContentDisposition::new`, `inline`, `attachment`, `form_data`, `with_name`,
+  `with_filename`, `with_filename_ext`), `filename*` extended-value decoder and
+  injection-safe encoders (`encode_ext_value`, `encode_utf8_ext_value`,
+  `ContentDisposition::encode_with_filename_utf8`, plus `encode_to_string` /
+  `encode_with_filename_utf8_to_string` under `alloc`/`std`), and `ByteSink`
+  encoder (`ContentDisposition`, `DispositionType`, `ExtValue`,
   `parse_content_disposition`, `DispositionError`).
 - **`cookie`**: Zero-copy, allocation-free RFC 6265 `Cookie` and `Set-Cookie`
-  header parsers, fluent `const fn` builders (`SetCookie::with_*`,
-  `SetCookie::removal`), and encoders (`Cookie`, `CookieIter`, `encode_cookies`,
-  `SetCookie`, `SetCookie::parse`, `SetCookie::parse_strict`, `SameSite`,
-  `parse_set_cookie`, `CookieError`).
+  header parsers, multi-header `Cookie` decoding for HTTP/2 & HTTP/3
+  (`MultiCookieIter`, `parse_cookies_multi`, `find_cookie_multi`, plus
+  `CombinableTypedHeader`-enabled `Cookies` / `CookiesIter` under `alloc`/`std`),
+  typed `HttpDate` parsing for `Set-Cookie` `Expires` (`SetCookie::expires_date`,
+  `is_expired_at`), RFC 6265 domain/path matching (`domain_matches`,
+  `path_matches`, `default_path`, `SetCookie::matches_domain`,
+  `matches_request_host`, `matches_path`), fluent `const fn` builders
+  (`SetCookie::with_*`, `SetCookie::removal`), and encoders (`Cookie`,
+  `CookieIter`, `encode_cookies`, `SetCookie`, `SetCookie::parse`,
+  `SetCookie::parse_strict`, `SameSite`, `parse_set_cookie`,
+  `parse_set_cookie_strict`, `CookieError`).
 - **`uri`**: Zero-copy, allocation-free RFC 9112 §3.2 request-target and
-  RFC 3986 authority parser, `UriBuilder`, query iterator, path normalizer, and
-  percent-decoder (`parse_target`, `parse_target_bytes`,
+  RFC 3986 authority parser, `UriBuilder`, query iterator and injection-safe
+  query encoders (`QueryIter`, `QueryEncoder`, `encode_query_component`,
+  `encode_query_pairs`, plus `QueryBuilder` under `alloc`/`std`), path
+  normalizer, relative URI reference resolver (`resolve_reference`,
+  `resolve_parsed_reference`, `resolve_reference_slice`, `resolve_reference_vec`),
+  and percent-encoder/decoder (`parse_target`, `parse_target_bytes`,
   `parse_target_with_browser`, `parse_authority`, `parse_authority_bytes`,
   `parse_path_and_query`, `normalize_path`, `normalize_path_slice`,
   `normalize_path_cow`, `percent_decode`, `percent_decode_slice`,
-  `percent_decode_cow`, `UriBuilder`, `UriBuildError`, `ParsedTarget`,
-  `TargetForm`, `Authority`, `HostKind`, `PathAndQuery`, `QueryIter`,
-  `Decoded`, `UriNormalizeError`).
+  `percent_decode_cow`, `percent_encode`, `percent_encode_slice`,
+  `percent_encode_cow`, `percent_encoded_len`, `EncodeSet`, `form_decode`,
+  `form_decode_slice`, `form_decode_cow`, `UriBuilder`, `UriBuildError`,
+  `UriResolveError`, `ParsedTarget`, `TargetForm`, `Authority`, `HostKind`,
+  `PathAndQuery`, `Decoded`, `UriNormalizeError`).
 - **`websocket`**: Zero-copy, allocation-free RFC 6455 WebSocket upgrade header
   parsers and `ByteSink` encoders (`Upgrade`, `UpgradeProtocol`, `UpgradeIter`,
   `SecWebSocketKey`, `SecWebSocketAccept`, `SecWebSocketVersion`,
@@ -147,13 +165,22 @@ its spans to it.)
   `canonical_reason`, `Http1EncodeError`, plus `encode_http1_request_head_map`
   and `encode_http1_response_head_map` under `alloc`/`std`).
 - **Owned heads & hop-by-hop sanitization (`head`, `alloc`/`std`, re-exported at crate root)**:
-  `RequestHead`, `ResponseHead`, and RFC 9110 §7.6.1 `sanitize_hop_by_hop`
-  (also available as `HeaderMap::sanitize_hop_by_hop`, `RequestHead::sanitize_hop_by_hop`,
-  and `ResponseHead::sanitize_hop_by_hop`).
+  `RequestHead` and `ResponseHead` (implementing `PartialEq`/`Eq` with typed and
+  raw header getters `typed_get`, `typed_try_get`, `typed_get_all`,
+  `typed_get_combined`, `typed_try_get_combined`, `get_header`, `get_header_str`,
+  `get_all_headers`), plus RFC 9110 §7.6.1 `sanitize_hop_by_hop` (also available
+  as `HeaderMap::sanitize_hop_by_hop`, `RequestHead::sanitize_hop_by_hop`, and
+  `ResponseHead::sanitize_hop_by_hop`).
 - **`HeaderMap` & `Entry` API (`alloc`/`std`, re-exported at crate root)**:
   case-insensitive, validated header multimap (`HeaderMap`, `HeaderMap::with_seed`,
-  `HeaderKey`, `HeaderMap::entry`, `Entry`, `OccupiedEntry`, `VacantEntry`,
-  `HeaderMapIter`, `HeaderMapKeys`, `HeaderMapValues`, `HeaderMapAllValues`).
+  `HeaderMap::with_capacity`, `HeaderMap::with_capacity_and_seed`, `capacity`,
+  `reserve`, `shrink_to_fit`, `remove`, `remove_value`, `remove_all`,
+  `take_first`, `try_from_iter`, `try_extend`, `FromIterator`, `Extend`,
+  `IntoIterator`, `PartialEq`/`Eq`, `HeaderKey`, `HeaderMap::entry`, `Entry`,
+  `Entry::and_modify`, `OccupiedEntry`, `VacantEntry`, `HeaderMapIter`,
+  `HeaderMapIntoIter`, `HeaderMapDrain`, `HeaderMapKeys`, `HeaderMapValues`,
+  `HeaderMapAllValues`, `HeaderMapStrValues`, `HeaderMapFlagsIter`,
+  `HeaderMapIndexingIter`).
   Under `std`, custom-header hashing is seeded from `RandomState`; on `no_std`
   targets without ASLR handling untrusted input, construct with
   `HeaderMap::with_seed` using a CSPRNG-derived seed to prevent hash-flooding DoS.
@@ -166,8 +193,9 @@ its spans to it.)
   `DictIter`, `InnerList`, `Item`, `BareItem`, `Params`, `ParamsIter`,
   `encode_item`, `encode_list`, `encode_dict`, `encode_inner_list`,
   `encode_params`, `unescape_string`, `SfvError`).
-- **HPACK / QPACK prefixed integers (`prefixed_int`, re-exported at crate root)**:
-  RFC 7541 §5.1 / RFC 9204 §4.1.1 integer encoding and decoding helpers.
+- **Wire codec primitives (`prefixed_int`, `varint`, `capsule`, `IndexingMode`, re-exported at crate root)**:
+  RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integers, RFC 9000 §16 QUIC VarInts,
+  and RFC 9297 §3.2 HTTP Capsules.
 - **`ByteSink`, `SliceSink`, & `BoundedVecSink` (`sink`, re-exported at crate root)**:
   zero-copy output abstraction shared across `marbhttp-body`, `marbhttp-h2`,
   and `marbhttp-h3`, with `SliceSink` for fixed buffers, `BoundedVecSink`
@@ -205,10 +233,15 @@ decode, or validate the body: that is `marbhttp-body-secure`.
 ## Tests
 
 Integration suites live in `tests/suite.rs`, `tests/compact_framing_validator.rs`,
-`tests/cors_forwarded_auth.rs`, `tests/header_map_and_sfv.rs`, and
-`tests/uri_cookie_sink.rs`, covering: duplicates, duplicate TE, CL+TE, TE policy,
+`tests/cors_forwarded_auth.rs`, `tests/browser_sec_and_cors.rs`,
+`tests/header_map_and_sfv.rs`, `tests/security_and_unwind_regressions.rs`,
+`tests/shared_primitives.rs`, `tests/uri_cookie_sink.rs`, and
+`tests/competitor_parity.rs`, covering: duplicates, duplicate TE, CL+TE, TE policy,
 Host rules, obscured names, tchar, value control, malformed CL/Host, metadata,
 response rules, forged version, limits, CONNECT, the Connection-header vector
 (legal tokens like keep-alive pass; only framing-header nominations are rejected),
-HSTS, `HeaderMap` / `HeaderMap::with_seed`, `sanitize_hop_by_hop`, SFV, CORS,
-`Forwarded`, auth, cookies, and URI normalization.
+HSTS, `HeaderMap` / `HeaderMap::with_seed` / capacity & removal ergonomics,
+`RequestHead` / `ResponseHead` equality & typed getters, `sanitize_hop_by_hop`,
+SFV, CORS, browser security headers, `Forwarded`, auth, multi-header cookies,
+typed `HttpDate` `Expires` & RFC 6265 domain/path matching, structured query and
+RFC 8187 `Content-Disposition` builders, and URI normalization.
