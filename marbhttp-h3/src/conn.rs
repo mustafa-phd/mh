@@ -2407,6 +2407,27 @@ impl H3Connection {
         self.encode_headers_modes_fallback_cold(stream_id, headers, (is_trailers, is_client_req, body_len, fin, track_prio), out, encoder_stream_out)
     }
     #[inline(always)]
+    pub(crate) fn try_encode_headers_cached_into_slice(
+        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (body_len, fin, track_prio, merge_prio): (usize, bool, bool, bool), dst: &mut [u8],
+    ) -> Result<Option<usize>, H3Error> {
+        if !self.encoder.is_static_only() {
+            return Ok(None);
+        }
+        let (is_client_req, req_m, _) = self.prepare_outbound_ctx(stream_id, false, track_prio)?;
+        if let Some((wire, checked)) = self.encoder.try_encode_framed_static_cached_slice(headers, |meta| {
+            OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (false, is_client_req, track_prio), (body_len, fin, true))
+        })? {
+            if wire.len() > dst.len() || (merge_prio && checked.merged_prio.is_some()) {
+                return Ok(None);
+            }
+            let wlen = wire.len();
+            marbhttp_header_secure::binary_http::copy_short_inline(&mut dst[..wlen], wire);
+            self.apply_outbound_post_state(stream_id, checked, false, fin);
+            return Ok(Some(wlen));
+        }
+        Ok(None)
+    }
+    #[inline(always)]
     fn encode_headers_fused_inner<const STATIC: bool>(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (is_trailers, body_len, fin, track_prio): (bool, usize, bool, bool), out: &mut dyn ByteSink, mut encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
@@ -3171,7 +3192,7 @@ impl H3Connection {
             && encoded_field_section.len() >= 2
             && (encoded_field_section[0] | encoded_field_section[1]) == 0
         {
-            if let Err(e) = self.qpack.decode_field_section_inline(encoded_field_section, &mut self.scratch, self.config.max_field_section_size) {
+            if let Err(e) = self.qpack.decode_static_body_inline(&encoded_field_section[2..], &mut self.scratch, self.config.max_field_section_size) {
                 self.reset_request_stream(stream_id);
                 return Err(e);
             }

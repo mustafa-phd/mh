@@ -616,8 +616,23 @@ pub mod frame {
             );
             plen = plen.checked_add(varint_len(s.id.as_u64()).ok_or(H3Error::VarIntOverflow)? as u64 + varint_len(s.value).ok_or(H3Error::VarIntOverflow)? as u64).ok_or(H3Error::FrameTooLarge)?;
         }
+        let mut hdr = [0u8; 16];
+        let mut hdr_sink = marbhttp_header_secure::SliceSink::new(&mut hdr);
+        let hlen = H3FrameHeader { frame_type: H3FrameType::Settings, length: plen }.encode(&mut hdr_sink)?;
+        let total = usize::try_from(plen).ok().and_then(|p| hlen.checked_add(p)).ok_or(H3Error::FrameTooLarge)?;
+        if total <= 256 {
+            let mut stack = [0u8; 256];
+            stack[..hlen].copy_from_slice(&hdr[..hlen]);
+            let mut off = hlen;
+            for s in settings {
+                off += encode_varint(s.id.as_u64(), &mut stack[off..])?;
+                off += encode_varint(s.value, &mut stack[off..])?;
+            }
+            out.try_extend_from_slice(&stack[..off])?;
+            return Ok(off);
+        }
         crate::write_atomic(out, |out| {
-            H3FrameHeader { frame_type: H3FrameType::Settings, length: plen }.encode(out)?;
+            out.try_extend_from_slice(&hdr[..hlen])?;
             for s in settings {
                 encode_varint_vec(s.id.as_u64(), out)?;
                 encode_varint_vec(s.value, out)?;

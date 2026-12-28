@@ -47,53 +47,98 @@ const REF_COUNT_MASK: u32 = (1u32 << 20) - 1;
 const SAFE_META_MASK: u32 = !REF_COUNT_MASK;
 const DYN_CACHE_WIRE_MAX: usize = 128;
 const INLINE_PROV16_MAX_HDRS: usize = 16;
+#[cold]
+#[inline(never)]
+fn eq_bytes_long(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+#[inline(always)]
+pub(crate) fn eq_diff_eqlen(a: &[u8], b: &[u8]) -> u64 {
+    let n = a.len();
+    if n >= 8 {
+        if n <= 16 {
+            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
+                return 1;
+            };
+            return (u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1));
+        }
+        if n <= 32 {
+            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else {
+                return 1;
+            };
+            let d = (u128::from_ne_bytes(a0) ^ u128::from_ne_bytes(b0)) | (u128::from_ne_bytes(a1) ^ u128::from_ne_bytes(b1));
+            return (d as u64) | ((d >> 64) as u64);
+        }
+        if n <= 64 {
+            let (Some(a0), Some(b0), Some(a1), Some(b1)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) else {
+                return 1;
+            };
+            return u64::from(!((a0 == b0) & (a1 == b1)));
+        }
+        return u64::from(!eq_bytes_long(a, b));
+    }
+    if n >= 4 {
+        let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
+            return 1;
+        };
+        return ((u32::from_ne_bytes(a0) ^ u32::from_ne_bytes(b0)) | (u32::from_ne_bytes(a1) ^ u32::from_ne_bytes(b1))) as u64;
+    }
+    if n == 0 {
+        return 0;
+    }
+    ((a[0] ^ b[0]) | (a[n >> 1] ^ b[n >> 1]) | (a[n - 1] ^ b[n - 1])) as u64
+}
+#[cold]
+#[inline(never)]
+fn eq_diff_name_cold(a: &[u8], b: &[u8]) -> u64 {
+    eq_diff_eqlen(a, b)
+}
+#[inline(always)]
+pub(crate) fn eq_diff_name(a: &[u8], b: &[u8]) -> u64 {
+    let n = a.len();
+    if n >= 8 {
+        if n <= 16 {
+            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
+                return 1;
+            };
+            return (u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1));
+        }
+    } else if n >= 4 {
+        let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
+            return 1;
+        };
+        return ((u32::from_ne_bytes(a0) ^ u32::from_ne_bytes(b0)) | (u32::from_ne_bytes(a1) ^ u32::from_ne_bytes(b1))) as u64;
+    }
+    eq_diff_name_cold(a, b)
+}
+#[inline(always)]
+pub(crate) fn eq_bytes_eqlen(a: &[u8], b: &[u8]) -> bool {
+    eq_diff_eqlen(a, b) == 0
+}
 #[inline(always)]
 pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
     let n = a.len();
     if n != b.len() {
         return false;
     }
-    if n >= 32 {
-        if n <= 64 {
-            let (Some(a0), Some(b0), Some(al), Some(bl)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) else {
+    if n >= 64 {
+        if n <= 128 {
+            let (Some(a0), Some(b0), Some(al), Some(bl)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>()) else {
                 return false;
             };
-            return a0 == b0 && al == bl;
+            return (a0 == b0) & (al == bl);
         }
-        let (ac, ar) = a.as_chunks::<32>();
-        let (bc, _) = b.as_chunks::<32>();
-        for (x, y) in ac.iter().zip(bc.iter()) {
-            if x != y {
-                return false;
-            }
-        }
-        if !ar.is_empty() {
-            let (Some(al), Some(bl)) = (a.last_chunk::<32>(), b.last_chunk::<32>()) else {
+        if n <= 192 {
+            let (Some(a0), Some(b0), Some(am), Some(bm), Some(al), Some(bl)) =
+                (a.first_chunk::<64>(), b.first_chunk::<64>(), a[64..].first_chunk::<64>(), b[64..].first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>())
+            else {
                 return false;
             };
-            return al == bl;
+            return (a0 == b0) & (am == bm) & (al == bl);
         }
-        return true;
+        return eq_bytes_long(a, b);
     }
-    if n >= 8 {
-        if n <= 16 {
-            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
-                return false;
-            };
-            return ((u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1))) == 0;
-        }
-        let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else {
-            return false;
-        };
-        return ((u128::from_ne_bytes(a0) ^ u128::from_ne_bytes(b0)) | (u128::from_ne_bytes(a1) ^ u128::from_ne_bytes(b1))) == 0;
-    }
-    if n >= 4 {
-        let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
-            return false;
-        };
-        return ((u32::from_ne_bytes(a0) ^ u32::from_ne_bytes(b0)) | (u32::from_ne_bytes(a1) ^ u32::from_ne_bytes(b1))) == 0;
-    }
-    n == 0 || ((a[0] ^ b[0]) | (a[n >> 1] ^ b[n >> 1]) | (a[n - 1] ^ b[n - 1])) == 0
+    eq_bytes_eqlen(a, b)
 }
 #[inline(always)]
 pub(crate) fn is_capsule_protocol_true(val: &[u8]) -> bool {
@@ -1760,7 +1805,7 @@ impl RicTracker {
     }
 }
 
-const FIELD_SETS: usize = 32;
+const FIELD_SETS: usize = 64;
 const FIELD_WAYS: usize = 4;
 const FIELD_WIRE_MAX: usize = 48;
 const FIELD_DEC_MAX: usize = 64;
@@ -2039,8 +2084,8 @@ fn read_u64_ne(b: &[u8], off: usize) -> u64 {
     b.get(off..).map_or(0, shared_read_u64_ne)
 }
 #[inline(always)]
-fn field_set_idx(seed: u64, wire: &[u8]) -> usize {
-    (seeded_hash_slice(seed, wire) >> 59) as usize
+fn field_set_idx(seed: u64, f8: u64, l8: u64, wlen: usize) -> usize {
+    (((f8 ^ l8.rotate_left(19) ^ seed ^ (wlen as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize
 }
 #[inline(always)]
 fn literal_wire_len_fast(cur: &[u8]) -> Option<usize> {
@@ -2865,34 +2910,38 @@ impl QpackDecoder {
         *buf_len += sdl;
         true
     }
+    #[inline(always)]
+    pub(crate) fn decode_static_body_inline(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
+        if max_field_section_size >= FAST_STATIC_MIN_BUDGET
+            && let Some(fast) = scratch.fast.as_deref()
+            && fast.pfx.valid
+            && !fast.pfx.is_dyn
+            && let pwl = fast.pfx.wire_len as usize
+            && let swl = fast.pfx.sfx_wire_len()
+            && body.len() >= pwl + swl
+            && eq_bytes_fast(&body[..pwl], &fast.pfx.wire[..pwl])
+            && (swl == 0 || fast.pfx.sfx.as_deref().is_some_and(|s| eq_bytes_fast(&body[body.len() - swl..], &s.wire[..swl])))
+        {
+            return self.decode_static_template_hit(body, scratch, max_field_section_size);
+        }
+        if body.is_empty() {
+            scratch.clear();
+            return Ok(0);
+        }
+        if body.len() <= 8 && max_field_section_size >= 8 * MAX_STATIC_FAST_ENTRY_SIZE {
+            let n = body.len();
+            if (scratch.static_len as usize) == n && eq_bytes_swar(&scratch.static_wire[..n], body) {
+                return Ok(0);
+            }
+            return self.decode_static_short_miss(body, scratch, max_field_section_size);
+        }
+        self.decode_static_literal_uncached(body, scratch, max_field_section_size)
+    }
     #[inline(never)]
     fn decode_field_section_slow(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
         bail_if!(block.len() < 2, H3Error::QpackDecompressionFailed);
         if (block[0] | block[1]) == 0 {
-            let body = &block[2..];
-            if body.is_empty() {
-                scratch.clear();
-                return Ok(0);
-            } else if body.len() <= 8 && max_field_section_size >= 8 * MAX_STATIC_FAST_ENTRY_SIZE {
-                let n = body.len();
-                if (scratch.static_len as usize) == n && eq_bytes_swar(&scratch.static_wire[..n], body) {
-                    return Ok(0);
-                }
-                return self.decode_static_short_miss(body, scratch, max_field_section_size);
-            }
-            if max_field_section_size >= FAST_STATIC_MIN_BUDGET
-                && let Some(fast) = scratch.fast.as_deref()
-                && fast.pfx.valid
-                && !fast.pfx.is_dyn
-                && let pwl = fast.pfx.wire_len as usize
-                && let swl = fast.pfx.sfx_wire_len()
-                && body.len() >= pwl + swl
-                && eq_bytes_fast(&body[..pwl], &fast.pfx.wire[..pwl])
-                && (swl == 0 || fast.pfx.sfx.as_deref().is_some_and(|s| eq_bytes_fast(&body[body.len() - swl..], &s.wire[..swl])))
-            {
-                return self.decode_static_template_hit(body, scratch, max_field_section_size);
-            }
-            return self.decode_static_literal_uncached(body, scratch, max_field_section_size);
+            return self.decode_static_body_inline(&block[2..], scratch, max_field_section_size);
         }
         let has_dyn_pfx = scratch.fast.as_deref().is_some_and(|f| f.pfx.valid && f.pfx.is_dyn);
         if !has_dyn_pfx && let Some(ric) = self.try_dyn_dec_cache(block, scratch, max_field_section_size) {
@@ -3209,7 +3258,7 @@ impl QpackDecoder {
         {
             let wire = &cur[..wlen];
             let (f8, l8) = (read_u64_ne(wire, 0), read_u64_ne(wire, wlen - 8));
-            let set = &mut c.slots[field_set_idx(c.seed, wire)];
+            let set = &mut c.slots[field_set_idx(c.seed, f8, l8, wlen)];
             let victim = if let Some(i) = set.iter().position(|s| s.wire_len == 0) {
                 i
             } else if let Some(i) = set.iter().position(|s| (s.flags & FL_HOT) == 0) {
@@ -3242,7 +3291,7 @@ impl QpackDecoder {
             && let Some(wlen) = literal_wire_len_fast(cur)
         {
             let (f8, l8) = (read_u64_ne(cur, 0), read_u64_ne(cur, wlen - 8));
-            let set = &mut c.slots[field_set_idx(c.seed, &cur[..wlen])];
+            let set = &mut c.slots[field_set_idx(c.seed, f8, l8, wlen)];
             for s in set.iter_mut() {
                 if (s.wire_len as usize) == wlen && ((s.first8 ^ f8) | (s.last8 ^ l8)) == 0 && (wlen <= 16 || Self::wire_mid_eq(&s.mid, &cur[..wlen])) {
                     if (s.flags & FL_HOT) == 0 {
