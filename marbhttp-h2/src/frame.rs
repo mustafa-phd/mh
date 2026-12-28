@@ -151,9 +151,10 @@ pub(crate) fn decode_raw_header(hdr: &[u8; FRAME_HEADER_LEN]) -> RawHeader {
 }
 #[inline(always)]
 fn setting_ok_12(p: &[u8; 12]) -> bool {
-    let a = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-    let b = u32::from_le_bytes([p[6], p[7], p[8], p[9]]);
-    ((a.wrapping_sub(0x0000_0300) | b.wrapping_sub(0x0000_0300)) & 0x0080_FEFF) == 0
+    let (mut a, mut b) = ([0u8; 4], [0u8; 4]);
+    a.copy_from_slice(&p[0..4]);
+    b.copy_from_slice(&p[6..10]);
+    ((u32::from_le_bytes(a).wrapping_sub(0x0000_0300) | u32::from_le_bytes(b).wrapping_sub(0x0000_0300)) & 0x0080_FEFF) == 0
 }
 #[inline(always)]
 fn be_u32(b: &[u8]) -> u32 {
@@ -486,6 +487,47 @@ fn validate_settings_payload(ack: bool, payload: &[u8], validate_entries: bool) 
     }
     Ok(())
 }
+#[inline(always)]
+fn copy_frame_parts(dst: &mut [u8], hdr: &[u8; FRAME_HEADER_LEN], p0: &[u8], p1: &[u8], pad_zeros: usize) {
+    dst[..FRAME_HEADER_LEN].copy_from_slice(hdr);
+    let mut off = FRAME_HEADER_LEN;
+    if !p0.is_empty() {
+        dst[off..off + p0.len()].copy_from_slice(p0);
+        off += p0.len();
+    }
+    if !p1.is_empty() {
+        dst[off..off + p1.len()].copy_from_slice(p1);
+        off += p1.len();
+    }
+    if pad_zeros != 0 {
+        dst[off..off + pad_zeros].fill(0);
+    }
+}
+#[inline]
+pub(crate) fn write_frame_parts(hdr: &[u8; FRAME_HEADER_LEN], p0: &[u8], p1: &[u8], pad_zeros: usize, out: &mut dyn ByteSink) -> Result<(), H2Error> {
+    let total = FRAME_HEADER_LEN + p0.len() + p1.len() + pad_zeros;
+    if let Some(dst) = out.try_claim_slice(total) {
+        copy_frame_parts(dst, hdr, p0, p1, pad_zeros);
+        return Ok(());
+    }
+    if total <= 512 {
+        let mut buf = [0u8; 512];
+        copy_frame_parts(&mut buf[..total], hdr, p0, p1, pad_zeros);
+        out.try_extend_from_slice(&buf[..total])?;
+        return Ok(());
+    }
+    out.try_extend_from_slice(hdr)?;
+    if !p0.is_empty() {
+        out.try_extend_from_slice(p0)?;
+    }
+    if !p1.is_empty() {
+        out.try_extend_from_slice(p1)?;
+    }
+    if pad_zeros != 0 {
+        out.try_extend_zeros(pad_zeros)?;
+    }
+    Ok(())
+}
 #[inline]
 fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body: &[u8; N], out: &mut dyn ByteSink) -> Result<(), H2Error> {
     let mut hdr = [0u8; FRAME_HEADER_LEN];
@@ -500,27 +542,20 @@ fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body:
 fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body: &[u8], pad_len: u8, out: &mut dyn ByteSink) -> Result<(), H2Error> {
     let payload_len = prefix.len().checked_add(body.len()).and_then(|n| n.checked_add(if pad_len > 0 { 1 + pad_len as usize } else { 0 })).ok_or(H2Error::FrameSizeError)?;
     ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
-    out.reserve(FRAME_HEADER_LEN + payload_len);
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     FrameHeader { length: payload_len as u32, frame_type, flags: flags | flag_if!(pad_len > 0, FrameFlags::PADDED), stream_id: sid }.encode(&mut hdr)?;
     debug_assert!(prefix.len() <= 8);
-    let mut head = [0u8; FRAME_HEADER_LEN + 1 + 8];
-    head[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-    let mut n = FRAME_HEADER_LEN;
+    let mut pre = [0u8; 9];
+    let mut pn = 0usize;
     if pad_len > 0 {
-        head[n] = pad_len;
-        n += 1;
+        pre[0] = pad_len;
+        pn = 1;
     }
     if !prefix.is_empty() {
-        head[n..n + prefix.len()].copy_from_slice(prefix);
-        n += prefix.len();
+        pre[pn..pn + prefix.len()].copy_from_slice(prefix);
+        pn += prefix.len();
     }
-    out.try_extend_from_slice(&head[..n])?;
-    out.try_extend_from_slice(body)?;
-    if pad_len > 0 {
-        out.try_extend_zeros(pad_len as usize)?;
-    }
-    Ok(())
+    write_frame_parts(&hdr, &pre[..pn], body, pad_len as usize, out)
 }
 #[inline(never)]
 fn encode_frame_dyn(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
@@ -586,14 +621,16 @@ fn encode_frame_dyn(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, 
             let olen = u16::try_from(origin.len()).map_err(|_| H2Error::FrameSizeError)?;
             let plen = 2usize.checked_add(origin.len()).and_then(|n| n.checked_add(field_value.len())).ok_or(H2Error::FrameSizeError)?;
             ensure!(plen <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
-            out.reserve(FRAME_HEADER_LEN + plen);
-            FrameHeader { length: plen as u32, frame_type: FrameType::AltSvc, flags: 0, stream_id }.encode_into(out)?;
-            out.try_extend_from_slice(&olen.to_be_bytes())?;
-            if !origin.is_empty() {
-                out.try_extend_from_slice(origin)?;
+            let mut hdr = [0u8; FRAME_HEADER_LEN];
+            FrameHeader { length: plen as u32, frame_type: FrameType::AltSvc, flags: 0, stream_id }.encode(&mut hdr)?;
+            if origin.is_empty() {
+                write_frame_parts(&hdr, &olen.to_be_bytes(), field_value, 0, out)
+            } else {
+                out.reserve(FRAME_HEADER_LEN + plen);
+                write_frame_parts(&hdr, &olen.to_be_bytes(), origin, 0, out)?;
+                out.try_extend_from_slice(field_value)?;
+                Ok(())
             }
-            out.try_extend_from_slice(field_value)?;
-            Ok(())
         }
         Frame::Origin { payload } => {
             OriginIter::new(payload).try_for_each(|e| e.map(|_| ()))?;

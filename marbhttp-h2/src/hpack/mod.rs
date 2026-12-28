@@ -309,35 +309,35 @@ pub(super) trait CacheSlot {
     fn clear_slot(&mut self);
 }
 
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub(super) struct SlotCache<T: CacheSlot> {
+    slots: [T; CACHE_SLOTS],
     pub(super) used: u8,
     pub(super) recent_pos: u8,
-    pub(super) order: [u8; CACHE_SLOTS],
     pub(super) tags: [u16; CACHE_SLOTS],
     pub(super) recent_sigs: [u64; CACHE_RECENT_SIGS],
-    slots: [T; CACHE_SLOTS],
 }
 
 impl<T: CacheSlot> SlotCache<T> {
     #[inline]
     pub(super) fn new() -> Self {
-        Self { used: 0, recent_pos: 0, order: [0, 1, 2, 3, 4, 5, 6, 7], tags: [0; CACHE_SLOTS], recent_sigs: [0; CACHE_RECENT_SIGS], slots: core::array::from_fn(|_| T::empty()) }
+        Self { slots: core::array::from_fn(|_| T::empty()), used: 0, recent_pos: 0, tags: [0; CACHE_SLOTS], recent_sigs: [0; CACHE_RECENT_SIGS] }
     }
 
     #[inline(always)]
     pub(super) fn mru(&self) -> Option<&T> {
-        (self.used > 0).then(|| &self.slots[(self.order[0] as usize) & (CACHE_SLOTS - 1)])
+        (self.used > 0).then_some(&self.slots[0])
     }
 
     #[inline(always)]
     pub(super) fn mru_slot(&self) -> &T {
-        &self.slots[(self.order[0] as usize) & (CACHE_SLOTS - 1)]
+        &self.slots[0]
     }
 
     #[inline(always)]
     pub(super) fn slot(&self, rank: usize) -> &T {
-        &self.slots[(self.order[rank & (CACHE_SLOTS - 1)] as usize) & (CACHE_SLOTS - 1)]
+        &self.slots[rank & (CACHE_SLOTS - 1)]
     }
 
     #[inline(always)]
@@ -346,38 +346,29 @@ impl<T: CacheSlot> SlotCache<T> {
         used > 1 && self.tags[1..used].contains(&want)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn promote_to_mru(&mut self, rank: usize) {
         if rank > 0 && rank < self.used as usize {
-            let phys = self.order[rank];
-            let tag = self.tags[rank];
-            self.order.copy_within(0..rank, 1);
-            self.tags.copy_within(0..rank, 1);
-            self.order[0] = phys;
-            self.tags[0] = tag;
+            self.slots[..=rank].rotate_right(1);
+            self.tags[..=rank].rotate_right(1);
         }
     }
 
     #[inline]
     pub(super) fn alloc_mru(&mut self, tag: u16) -> &mut T {
         let used = self.used as usize;
-        let phys = if used < CACHE_SLOTS {
-            let phys = used;
+        if used < CACHE_SLOTS {
             if used > 0 {
-                self.order.copy_within(0..used, 1);
-                self.tags.copy_within(0..used, 1);
+                self.slots[..=used].rotate_right(1);
+                self.tags[..=used].rotate_right(1);
             }
             self.used = (used + 1) as u8;
-            phys
         } else {
-            let lru_phys = (self.order[CACHE_SLOTS - 1] as usize) & (CACHE_SLOTS - 1);
-            self.order.copy_within(0..CACHE_SLOTS - 1, 1);
-            self.tags.copy_within(0..CACHE_SLOTS - 1, 1);
-            lru_phys
-        };
-        self.order[0] = phys as u8;
+            self.slots.rotate_right(1);
+            self.tags.rotate_right(1);
+        }
         self.tags[0] = tag;
-        &mut self.slots[phys]
+        &mut self.slots[0]
     }
 
     #[inline]
@@ -388,7 +379,6 @@ impl<T: CacheSlot> SlotCache<T> {
         }
         if reset_meta {
             (self.used, self.recent_pos) = (0, 0);
-            self.order = [0, 1, 2, 3, 4, 5, 6, 7];
             self.recent_sigs = [0; CACHE_RECENT_SIGS];
         }
     }

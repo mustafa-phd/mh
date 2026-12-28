@@ -59,22 +59,12 @@ fn b64_dec(b: u8) -> u8 {
     B64URL_DEC[(b & 0x7F) as usize] | ((b as i8 >> 7) as u8)
 }
 
-#[doc = "Fast, zero-allocation cleartext protocol detector (RFC 9113 §3.4)."]
-#[inline]
-pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
-    if let Some(head) = buf.first_chunk::<24>() {
-        if head[0] == b'P' {
-            if head == CLIENT_PREFACE {
-                return CleartextProtocol::H2cPriorKnowledge;
-            } else if &head[..4] == b"PRI " {
-                return CleartextProtocol::Invalid;
-            }
-        } else if &head[..4] == b"GET " || &head[..4] == b"PUT " {
-            return CleartextProtocol::Http1;
-        }
-    } else if buf.is_empty() {
+#[cold]
+#[inline(never)]
+fn detect_cleartext_slow(buf: &[u8]) -> CleartextProtocol {
+    if buf.is_empty() {
         return CleartextProtocol::Incomplete;
-    } else if buf[0] == b'P' {
+    } else if buf.len() < 24 && buf[0] == b'P' {
         if CLIENT_PREFACE.starts_with(buf) {
             return CleartextProtocol::Incomplete;
         } else if buf.starts_with(b"PRI ") {
@@ -94,6 +84,26 @@ pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
     } else {
         CleartextProtocol::Http1
     }
+}
+
+#[doc = "Fast, zero-allocation cleartext protocol detector (RFC 9113 §3.4)."]
+#[inline(always)]
+pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
+    if let Some(head) = buf.first_chunk::<24>() {
+        let mut w4 = [0u8; 4];
+        w4.copy_from_slice(&head[..4]);
+        let w = u32::from_ne_bytes(w4);
+        if w == u32::from_ne_bytes(*b"GET ") || w == u32::from_ne_bytes(*b"PUT ") {
+            return CleartextProtocol::Http1;
+        }
+        if head == CLIENT_PREFACE {
+            return CleartextProtocol::H2cPriorKnowledge;
+        }
+        if w == u32::from_ne_bytes(*b"PRI ") {
+            return CleartextProtocol::Invalid;
+        }
+    }
+    detect_cleartext_slow(buf)
 }
 
 #[inline(always)]

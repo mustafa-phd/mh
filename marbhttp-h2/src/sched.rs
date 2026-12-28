@@ -566,6 +566,18 @@ impl StreamTable {
         }
     }
     #[inline(always)]
+    fn sorted_entry_idx(ov: &StreamOverflow, sid: u32) -> Option<usize> {
+        if let Some(first) = ov.entries.first()
+            && sid >= first.sid
+        {
+            let idx = ((sid - first.sid) >> 1) as usize;
+            if ov.entries.get(idx).is_some_and(|e| e.sid == sid) {
+                return Some(idx);
+            }
+        }
+        ov.entries.binary_search_by_key(&sid, |e| e.sid).ok()
+    }
+    #[inline(always)]
     pub(crate) fn slot_of_nonzero(&self, sid: u32) -> Option<u32> {
         if self.inline.sid == sid {
             return Some(0);
@@ -575,7 +587,7 @@ impl StreamTable {
             return Some(ov.last_slot);
         }
         if ov.dir.is_empty() && ov.sorted {
-            return ov.entries.binary_search_by_key(&sid, |e| e.sid).ok().map(|i| (INLINE_SLOTS + i) as u32);
+            return Self::sorted_entry_idx(ov, sid).map(|i| (INLINE_SLOTS + i) as u32);
         }
         ov.lookup_dir_or_index(sid)
     }
@@ -616,6 +628,13 @@ impl StreamTable {
             return Some((s, &mut ov.entries[(s as usize) - INLINE_SLOTS]));
         }
         if ov.dir.is_empty() && !ov.entries.is_empty() {
+            if ov.sorted
+                && let Some(idx) = Self::sorted_entry_idx(ov, sid)
+            {
+                let s = (INLINE_SLOTS + idx) as u32;
+                (ov.last_sid, ov.last_slot) = (sid, s);
+                return Some((s, &mut ov.entries[idx]));
+            }
             ov.rebuild_dir(count * 4, hash_seed);
         }
         let s = ov.lookup_dir_or_index(sid)?;
