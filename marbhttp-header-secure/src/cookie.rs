@@ -744,18 +744,9 @@ fn build_http_date(year: u16, month: u8, day: u8, (hour, minute, second): (u8, u
     Ok(HttpDate { year, month, day, hour, minute, second })
 }
 impl HttpDate {
-    #[doc = "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, `asctime-date`) or RFC 6265 hyphenated 4-digit-year `Expires` date."]
-    pub fn parse(input: &[u8]) -> Result<Self, CookieError> {
-        let b = trim_ows(input);
-        if b.len() == 29 && b[3] == b',' && b[4] == b' ' && (b[7] == b' ' || b[7] == b'-') && b[11] == b[7] && b[16] == b' ' && &b[25..29] == b" GMT" {
-            ensure!(is_day3(b), CookieError::InvalidAttribute);
-            return build_http_date(
-                parse_dec4(&b[12..16]).ok_or(CookieError::InvalidAttribute)?,
-                parse_month3(&b[8..11]).ok_or(CookieError::InvalidAttribute)?,
-                parse_dec2(&b[5..7]).ok_or(CookieError::InvalidAttribute)?,
-                parse_hms(&b[17..25]).ok_or(CookieError::InvalidAttribute)?,
-            );
-        }
+    #[cold]
+    #[inline(never)]
+    fn parse_obs(b: &[u8]) -> Result<Self, CookieError> {
         if b.len() == 24 && b[3] == b' ' && b[7] == b' ' && b[10] == b' ' && b[19] == b' ' {
             ensure!(is_day3(b), CookieError::InvalidAttribute);
             let day = if b[8] == b' ' {
@@ -783,6 +774,32 @@ impl HttpDate {
             parse_dec2(&r[1..3]).ok_or(CookieError::InvalidAttribute)?,
             parse_hms(&r[11..19]).ok_or(CookieError::InvalidAttribute)?,
         )
+    }
+    #[inline]
+    fn parse_inner<const ALLOW_HYPHEN_4Y: bool>(input: &[u8]) -> Result<Self, CookieError> {
+        let b = trim_ows(input);
+        let sep_ok = if ALLOW_HYPHEN_4Y { (b.len() == 29) && (b[7] == b' ' || b[7] == b'-') && b[11] == b[7] } else { (b.len() == 29) && b[7] == b' ' && b[11] == b' ' };
+        if sep_ok && b[3] == b',' && b[4] == b' ' && b[16] == b' ' && &b[25..29] == b" GMT" {
+            ensure!(is_day3(b), CookieError::InvalidAttribute);
+            return build_http_date(
+                parse_dec4(&b[12..16]).ok_or(CookieError::InvalidAttribute)?,
+                parse_month3(&b[8..11]).ok_or(CookieError::InvalidAttribute)?,
+                parse_dec2(&b[5..7]).ok_or(CookieError::InvalidAttribute)?,
+                parse_hms(&b[17..25]).ok_or(CookieError::InvalidAttribute)?,
+            );
+        }
+        Self::parse_obs(b)
+    }
+    #[doc = "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, `asctime-date`) or RFC 6265 hyphenated 4-digit-year `Expires` date."]
+    #[inline]
+    pub fn parse(input: &[u8]) -> Result<Self, CookieError> {
+        Self::parse_inner::<true>(input)
+    }
+    #[doc = "Parses a strict RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`)."]
+    #[doc(hidden)]
+    #[inline]
+    pub fn _parse_rfc9110(input: &[u8]) -> Result<Self, CookieError> {
+        Self::parse_inner::<false>(input)
     }
     #[doc = "Constructs an [`HttpDate`] from signed Unix timestamp seconds since `1970-01-01T00:00:00Z`, returning `None` outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`."]
     #[inline]

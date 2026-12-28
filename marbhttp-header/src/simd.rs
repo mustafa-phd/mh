@@ -759,11 +759,66 @@ fn parse_byte_ranges_sse2(input: &[u8], out: &mut [crate::range::ByteRangeSpec])
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
+fn parse_byte_ranges_sse2_single(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> {
+    use crate::range::{swar_dec4_le, ByteRangeSpec};
+    let (len, out_ptr, bptr) = (input.len(), out.as_mut_ptr(), input.as_ptr());
+    let rem = len - 6;
+    // SAFETY: SSE2 is baseline on x86_64; caller ensures 20 <= len <= 38, so 14 <= rem <= 32 and all 16-byte loads are in-bounds.
+    unsafe {
+        let m16 = |v| {
+            let (vd, vc, vs) = (_mm_cmpeq_epi8(v, _mm_set1_epi8(b'-' as i8)), _mm_cmpeq_epi8(v, _mm_set1_epi8(b',' as i8)), _mm_cmpeq_epi8(v, _mm_set1_epi8(b' ' as i8)));
+            let vbad = _mm_andnot_si128(_mm_or_si128(_mm_or_si128(vd, vc), vs), _mm_cmpgt_epi8(_mm_add_epi8(v, _mm_set1_epi8(80)), _mm_set1_epi8(-119)));
+            (_mm_movemask_epi8(vbad) as u32, _mm_movemask_epi8(vd) as u32, _mm_movemask_epi8(vc) as u32, _mm_movemask_epi8(vs) as u32)
+        };
+        let (bad, mut dash, comma, space): (u64, u64, u64, u64) = if rem > 16 {
+            let ((a0, b0, c0, s0), (a1, b1, c1, s1), sh) = (m16(_mm_loadu_si128(bptr.add(6).cast())), m16(_mm_loadu_si128(bptr.add(len - 16).cast())), rem - 16);
+            (a0 as u64 | ((a1 as u64) << sh), b0 as u64 | ((b1 as u64) << sh), c0 as u64 | ((c1 as u64) << sh), s0 as u64 | ((s1 as u64) << sh))
+        } else {
+            let ((a, b, c, s), r) = (m16(_mm_loadu_si128(bptr.add(len - 16).cast())), 16 - rem);
+            ((a >> r) as u64, (b >> r) as u64, (c >> r) as u64, (s >> r) as u64)
+        };
+        let mut sep = comma | (1u64 << rem);
+        let num_ranges = sep.count_ones() as usize;
+        if (bad | (space & !(comma << 1))) != 0 || dash.count_ones() as usize != num_ranges || num_ranges > out.len() {
+            return Err((6, 0));
+        }
+        let (ptr, mut pos, mut count) = (bptr.add(6), 0usize, 0usize);
+        while sep != 0 {
+            let (d1, after) = (dash.trailing_zeros() as usize, sep.trailing_zeros() as usize);
+            dash &= dash - 1;
+            sep &= sep - 1;
+            if d1 < pos || d1 >= after {
+                return Err((6 + pos, count));
+            }
+            let (n1, n2) = (d1 - pos, after - d1 - 1);
+            let spec = if ((n1.wrapping_sub(1)) | (n2.wrapping_sub(1))) < 4 {
+                let s = swar_dec4_le(core::ptr::read_unaligned(ptr.add(d1).sub(4).cast::<u32>()).to_le() & (0x0f0f_0f0fu32 << ((4 - n1) << 3)));
+                let e = swar_dec4_le(core::ptr::read_unaligned(ptr.add(after).sub(4).cast::<u32>()).to_le() & (0x0f0f_0f0fu32 << ((4 - n2) << 3)));
+                if s <= e {
+                    ByteRangeSpec::FromTo(s, e)
+                } else {
+                    return Err((6 + pos, count));
+                }
+            } else {
+                return Err((6 + pos, count));
+            };
+            out_ptr.add(count).write(spec);
+            count += 1;
+            pos = after + 1 + (((space >> (after + 1)) & 1) as usize);
+        }
+        Ok(count)
+    }
+}
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
 pub(crate) fn parse_byte_ranges_fast_x86(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> {
     if !allow_sse2_fast() {
         return Err((6, 0));
     }
-    if input.len() >= 32 {
+    if input.len() <= 38 {
+        return parse_byte_ranges_sse2_single(input, out);
+    }
+    if input.len() >= 39 {
         dispatch_avx2!(return parse_byte_ranges_avx2(input, out));
     }
     parse_byte_ranges_sse2(input, out)

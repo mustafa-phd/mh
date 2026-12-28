@@ -1047,126 +1047,73 @@ fn negotiate_core<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(
     best
 }
 #[inline]
-fn score_media_inner<const HAS_PARAMS: bool>(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], buckets: &CandBuckets, scores: &mut [(u16, u16)], rsp: u16, rq: u16, new_q: u16) {
-    macro_rules! run {
-        ($pred:expr) => {
-            for (c, sc) in cands.iter().zip(scores.iter_mut()) {
-                if !is_dominated(*sc, rsp, rq) && ($pred)(c) && (!HAS_PARAMS || mr.matches_params(c.params)) {
-                    *sc = (rsp, new_q);
-                }
-            }
-        };
-    }
+fn score_media_core<'a, const HAS_PARAMS: bool>(mr: &MediaRange<'_>, buckets: &CandBuckets, scores: &mut [(u16, u16)], rsp: u16, rq: u16, new_q: u16, get: impl Fn(usize) -> (&'a [u8], &'a [u8], &'a [u8])) {
     match mr.specificity >> 8 {
         0 => {
-            if !HAS_PARAMS {
-                for sc in scores.iter_mut() {
-                    if !is_dominated(*sc, rsp, rq) {
-                        *sc = (rsp, new_q);
-                    }
+            for (i, sc) in scores.iter_mut().enumerate() {
+                if !is_dominated(*sc, rsp, rq) && (!HAS_PARAMS || mr.matches_params(get(i).2)) {
+                    *sc = (rsp, new_q);
                 }
-            } else {
-                run!(|_: &MediaCand<'_>| true);
             }
         }
         1 => {
             let (tl, t0) = (mr.ty.len(), mr.ty[0] | 0x20);
-            run!(|c: &MediaCand<'_>| c.ty.len() == tl && (c.ty[0] | 0x20) == t0 && eq_ci(mr.ty, c.ty));
-        }
-        _ => {
-            if buckets.indexed {
-                let (mut cur, tl, sl) = (buckets.head[hash_media_ci(mr.ty, mr.subtype) & 63], mr.ty.len(), mr.subtype.len());
-                while cur != 0xFF {
-                    let i = cur as usize;
-                    cur = buckets.next[i];
-                    let (c, sc) = (&cands[i], &mut scores[i]);
-                    if !is_dominated(*sc, rsp, rq) && c.subtype.len() == sl && c.ty.len() == tl && eq_ci(mr.subtype, c.subtype) && eq_ci(mr.ty, c.ty) && (!HAS_PARAMS || mr.matches_params(c.params)) {
+            for (i, sc) in scores.iter_mut().enumerate() {
+                if !is_dominated(*sc, rsp, rq) {
+                    let (ty, _, params) = get(i);
+                    if ty.len() == tl && (ty[0] | 0x20) == t0 && eq_ci(mr.ty, ty) && (!HAS_PARAMS || mr.matches_params(params)) {
                         *sc = (rsp, new_q);
                     }
                 }
-            } else {
-                let (sl, s0) = (mr.subtype.len(), mr.subtype[0] | 0x20);
-                run!(|c: &MediaCand<'_>| c.subtype.len() == sl && (c.subtype[0] | 0x20) == s0 && eq_ci(mr.subtype, c.subtype) && eq_ci(mr.ty, c.ty));
             }
         }
+        _ => {
+            let (tl, sl, s0) = (mr.ty.len(), mr.subtype.len(), mr.subtype[0] | 0x20);
+            let check = |i: usize, sc: &mut (u16, u16)| {
+                if !is_dominated(*sc, rsp, rq) {
+                    let (ty, sub, params) = get(i);
+                    if sub.len() == sl && ty.len() == tl && (sub[0] | 0x20) == s0 && eq_ci(mr.subtype, sub) && eq_ci(mr.ty, ty) && (!HAS_PARAMS || mr.matches_params(params)) {
+                        *sc = (rsp, new_q);
+                    }
+                }
+            };
+            if buckets.indexed {
+                let mut cur = buckets.head[hash_media_ci(mr.ty, mr.subtype) & 63];
+                while cur != 0xFF {
+                    let i = cur as usize;
+                    cur = buckets.next[i];
+                    check(i, &mut scores[i]);
+                }
+            } else {
+                for (i, sc) in scores.iter_mut().enumerate() {
+                    check(i, sc);
+                }
+            }
+        }
+    }
+}
+#[inline(always)]
+fn score_media_dispatch<'a>(mr: &MediaRange<'_>, buckets: &CandBuckets, scores: &mut [(u16, u16)], get: impl Fn(usize) -> (&'a [u8], &'a [u8], &'a [u8])) {
+    let (rsp, rq) = (mr.specificity + 1, mr.q);
+    let new_q = if rq == 0 { u16::MAX } else { rq };
+    if mr.params.is_empty() {
+        score_media_core::<false>(mr, buckets, scores, rsp, rq, new_q, get);
+    } else {
+        score_media_core::<true>(mr, buckets, scores, rsp, rq, new_q, get);
     }
 }
 #[inline(always)]
 fn score_media_range(mr: &MediaRange<'_>, cands: &[MediaCand<'_>], buckets: &CandBuckets, scores: &mut [(u16, u16)]) {
-    let (rsp, rq) = (mr.specificity + 1, mr.q);
-    let new_q = if rq == 0 { u16::MAX } else { rq };
-    if mr.params.is_empty() {
-        score_media_inner::<false>(mr, cands, buckets, scores, rsp, rq, new_q);
-    } else {
-        score_media_inner::<true>(mr, cands, buckets, scores, rsp, rq, new_q);
-    }
-}
-#[inline]
-fn score_media_offered_inner<const HAS_PARAMS: bool>(mr: &MediaRange<'_>, offered: &OfferedMedia<'_>, scores: &mut [(u16, u16)], rsp: u16, rq: u16, new_q: u16) {
-    let n = offered.len as usize;
-    let (raw, spans) = (&offered.raw[..n], &offered.spans[..n]);
-    match mr.specificity >> 8 {
-        0 => {
-            for (i, sc) in scores.iter_mut().enumerate() {
-                if !is_dominated(*sc, rsp, rq) && (!HAS_PARAMS || mr.matches_params(spans[i].params(raw[i]))) {
-                    *sc = (rsp, new_q);
-                }
-            }
-        }
-        1 => {
-            let tl = mr.ty.len();
-            for (i, sc) in scores.iter_mut().enumerate() {
-                if !is_dominated(*sc, rsp, rq) && spans[i].ty_len as usize == tl && eq_ci(mr.ty, spans[i].ty(raw[i])) && (!HAS_PARAMS || mr.matches_params(spans[i].params(raw[i]))) {
-                    *sc = (rsp, new_q);
-                }
-            }
-        }
-        _ => {
-            let (tl, sl) = (mr.ty.len(), mr.subtype.len());
-            if offered.buckets.indexed {
-                let mut cur = offered.buckets.head[hash_media_ci(mr.ty, mr.subtype) & 63];
-                while cur != 0xFF {
-                    let i = cur as usize;
-                    cur = offered.buckets.next[i];
-                    let sc = &mut scores[i];
-                    if !is_dominated(*sc, rsp, rq)
-                        && spans[i].sub_len as usize == sl
-                        && spans[i].ty_len as usize == tl
-                        && eq_ci(mr.subtype, spans[i].subtype(raw[i]))
-                        && eq_ci(mr.ty, spans[i].ty(raw[i]))
-                        && (!HAS_PARAMS || mr.matches_params(spans[i].params(raw[i])))
-                    {
-                        *sc = (rsp, new_q);
-                    }
-                }
-            } else {
-                for (i, sc) in scores.iter_mut().enumerate() {
-                    if !is_dominated(*sc, rsp, rq)
-                        && spans[i].sub_len as usize == sl
-                        && spans[i].ty_len as usize == tl
-                        && eq_ci(mr.subtype, spans[i].subtype(raw[i]))
-                        && eq_ci(mr.ty, spans[i].ty(raw[i]))
-                        && (!HAS_PARAMS || mr.matches_params(spans[i].params(raw[i])))
-                    {
-                        *sc = (rsp, new_q);
-                    }
-                }
-            }
-        }
-    }
+    score_media_dispatch(mr, buckets, scores, |i| (cands[i].ty, cands[i].subtype, cands[i].params));
 }
 #[inline(always)]
 fn score_media_range_offered(mr: &MediaRange<'_>, offered: &OfferedMedia<'_>, scores: &mut [(u16, u16)]) {
-    let (rsp, rq) = (mr.specificity + 1, mr.q);
-    let new_q = if rq == 0 { u16::MAX } else { rq };
-    if mr.params.is_empty() {
-        score_media_offered_inner::<false>(mr, offered, scores, rsp, rq, new_q);
-    } else {
-        score_media_offered_inner::<true>(mr, offered, scores, rsp, rq, new_q);
-    }
+    let n = offered.len as usize;
+    let (raw, spans) = (&offered.raw[..n], &offered.spans[..n]);
+    score_media_dispatch(mr, &offered.buckets, scores, |i| (spans[i].ty(raw[i]), spans[i].subtype(raw[i]), spans[i].params(raw[i])));
 }
 #[inline]
-fn score_lang_range(lr: &LanguageRange<'_>, cands: &[&[u8]], buckets: &CandBuckets, scores: &mut [(u16, u16)]) {
+fn score_lang_inner<const TRIM: bool>(lr: &LanguageRange<'_>, cands: &[&[u8]], buckets: &CandBuckets, scores: &mut [(u16, u16)]) {
     let (rq, new_q) = (lr.q, if lr.q == 0 { u16::MAX } else { lr.q });
     if lr.tag == b"*" {
         for sc in scores.iter_mut() {
@@ -1176,7 +1123,8 @@ fn score_lang_range(lr: &LanguageRange<'_>, cands: &[&[u8]], buckets: &CandBucke
         }
     } else {
         let (rlen, r0, rsp) = (lr.tag.len(), lr.tag[0] | 0x20, lr.tag.len().min(u16::MAX as usize - 1) as u16 + 1);
-        let check = |t: &[u8], sc: &mut (u16, u16)| {
+        let check = |c: &[u8], sc: &mut (u16, u16)| {
+            let t = if TRIM { trim_ows(c) } else { c };
             if !is_dominated(*sc, rsp, rq) && t.len() >= rlen && (t[0] | 0x20) == r0 && (t.len() == rlen || t[rlen] == b'-') && eq_ci(&t[..rlen], lr.tag) {
                 *sc = (rsp, new_q);
             }
@@ -1189,46 +1137,23 @@ fn score_lang_range(lr: &LanguageRange<'_>, cands: &[&[u8]], buckets: &CandBucke
                 check(cands[i], &mut scores[i]);
             }
         } else {
-            for (&t, sc) in cands.iter().zip(scores.iter_mut()) {
-                check(t, sc);
+            for (&c, sc) in cands.iter().zip(scores.iter_mut()) {
+                check(c, sc);
             }
         }
     }
 }
-#[inline]
+#[inline(always)]
+fn score_lang_range(lr: &LanguageRange<'_>, cands: &[&[u8]], buckets: &CandBuckets, scores: &mut [(u16, u16)]) {
+    score_lang_inner::<false>(lr, cands, buckets, scores);
+}
+#[inline(always)]
 fn score_lang_range_offered(lr: &LanguageRange<'_>, offered: &OfferedLanguages<'_>, scores: &mut [(u16, u16)]) {
     let raw = &offered.raw[..offered.len as usize];
-    if !offered.has_ows {
-        score_lang_range(lr, raw, &offered.buckets, scores);
-        return;
-    }
-    let (rq, new_q) = (lr.q, if lr.q == 0 { u16::MAX } else { lr.q });
-    if lr.tag == b"*" {
-        for sc in scores.iter_mut() {
-            if !is_dominated(*sc, 1, rq) {
-                *sc = (1, new_q);
-            }
-        }
+    if offered.has_ows {
+        score_lang_inner::<true>(lr, raw, &offered.buckets, scores);
     } else {
-        let (rlen, r0, rsp) = (lr.tag.len(), lr.tag[0] | 0x20, lr.tag.len().min(u16::MAX as usize - 1) as u16 + 1);
-        let check = |c: &[u8], sc: &mut (u16, u16)| {
-            let t = trim_ows(c);
-            if !is_dominated(*sc, rsp, rq) && t.len() >= rlen && (t[0] | 0x20) == r0 && (t.len() == rlen || t[rlen] == b'-') && eq_ci(&t[..rlen], lr.tag) {
-                *sc = (rsp, new_q);
-            }
-        };
-        if offered.buckets.indexed {
-            let mut cur = offered.buckets.head[hash_lang_primary_ci(lr.tag) & 63];
-            while cur != 0xFF {
-                let i = cur as usize;
-                cur = offered.buckets.next[i];
-                check(raw[i], &mut scores[i]);
-            }
-        } else {
-            for (&c, sc) in raw.iter().zip(scores.iter_mut()) {
-                check(c, sc);
-            }
-        }
+        score_lang_inner::<false>(lr, raw, &offered.buckets, scores);
     }
 }
 #[derive(Copy, Clone, Debug)]

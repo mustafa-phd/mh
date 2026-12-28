@@ -1079,7 +1079,7 @@ fn parse_abs_host_fast(ps: &[u8], a_start: usize) -> Option<(usize, Option<u16>,
 }
 #[doc = "Internal fast path for non-origin HTTP request targets (absolute-form, authority-form, asterisk-form)."]
 #[doc(hidden)]
-#[inline(never)]
+#[inline(always)]
 pub fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     let len = ps.len();
     if let Some(ss) = fast_http_scheme_len(ps) {
@@ -1104,7 +1104,7 @@ pub fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<Pa
     }
     parse_target_other(ps, base_off, br)
 }
-#[inline]
+#[inline(always)]
 fn parse_target_fast_entry(_buf: &[u8], span: Span, ps: &[u8], br: bool) -> Result<ParsedTarget, SecureError> {
     let len = ps.len();
     if len == 0 {
