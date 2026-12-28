@@ -291,7 +291,24 @@ impl ExtensionsInner {
     }
 }
 
-#[doc = "Lazily allocated type map for attaching arbitrary `Clone + Send + Sync + 'static` state to [`crate::RequestHead`] and [`crate::ResponseHead`].\n\nEmpty instances occupy a single pointer word and perform zero heap allocations."]
+/// Lazily allocated type map for attaching arbitrary `Clone + Send + Sync + 'static` state to [`crate::RequestHead`] and [`crate::ResponseHead`].
+///
+/// Empty instances occupy a single pointer word and perform zero heap allocations.
+///
+/// # Examples
+/// ```
+/// use marbhttp_header_secure::Extensions;
+///
+/// #[derive(Clone, Debug, PartialEq, Eq)]
+/// struct RequestId(u64);
+///
+/// let mut ext = Extensions::new();
+/// assert!(ext.is_empty());
+/// assert_eq!(ext.insert(RequestId(42)), None);
+/// assert_eq!(ext.get::<RequestId>(), Some(&RequestId(42)));
+/// assert_eq!(ext.remove::<RequestId>(), Some(RequestId(42)));
+/// assert!(ext.is_empty());
+/// ```
 #[derive(Clone, Default)]
 pub struct Extensions {
     map: Option<Box<ExtensionsInner>>,

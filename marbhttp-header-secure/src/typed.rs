@@ -3,7 +3,7 @@
 use crate::{
     auth::{parse_authorization, AuthError, Credentials},
     content_disposition::{ContentDisposition, DispositionError},
-    cookie::{Cookie, CookieError, SetCookie},
+    cookie::{Cookie, CookieError, HttpDate, SetCookie},
     cors::{AccessControlAllowOrigin, CorsError, CorsHeaderList, CorsMethod, CorsMethods, CorsRequestHeaders, Origin},
     forwarded::{ForwardedElement, ForwardedError, ViaHop},
     hsts::{HstsError, StrictTransportSecurity},
@@ -121,6 +121,7 @@ impl_typed_headers! {
     Credentials<'a> => (TypedHeaderName::Known(KnownHeader::Authorization), AuthError, AuthError, parse_authorization, Self::encode);
     Cookie<'a> => (TypedHeaderName::Known(KnownHeader::Cookie), CookieError, CookieError, Self::parse, Self::encode);
     SetCookie<'a> => (TypedHeaderName::Known(KnownHeader::SetCookie), CookieError, CookieError, Self::parse, Self::encode);
+    HttpDate => (TypedHeaderName::Known(KnownHeader::Date), CookieError, SinkOverflow, Self::_parse_rfc9110, |s: &Self, o| Self::encode(*s, o));
     ContentDisposition<'a> => (TypedHeaderName::Known(KnownHeader::ContentDisposition), DispositionError, DispositionError, Self::parse, Self::encode);
     Origin<'a> => (TypedHeaderName::Known(KnownHeader::Origin), CorsError, CorsError, crate::cors::parse_origin, Self::encode);
     AccessControlAllowOrigin<'a> => (TypedHeaderName::Known(KnownHeader::AccessControlAllowOrigin), CorsError, CorsError, crate::cors::parse_allow_origin, Self::encode);

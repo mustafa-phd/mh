@@ -1593,8 +1593,7 @@ pub enum EncodeSet {
     Userinfo = 16,
 }
 #[inline(always)]
-const fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
-    let f = crate::CHAR_FLAGS_CONST[b as usize];
+const fn is_encode_safe_flags(b: u8, f: u16, set: EncodeSet) -> bool {
     match set {
         EncodeSet::Unreserved => (f & crate::CF_URI_UNRES) != 0,
         EncodeSet::Query => (f & CF_PCHAR_MASK) == 1,
@@ -1602,6 +1601,14 @@ const fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
         EncodeSet::PathSegment => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/',
         EncodeSet::Userinfo => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/' && b != b'@',
     }
+}
+#[inline(always)]
+fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
+    is_encode_safe_flags(b, crate::CHAR_FLAGS[b as usize], set)
+}
+#[inline(always)]
+const fn is_encode_safe_const(b: u8, set: EncodeSet) -> bool {
+    is_encode_safe_flags(b, crate::CHAR_FLAGS_CONST[b as usize], set)
 }
 #[inline(always)]
 fn bad_encode_16(c: &[u8; 16], set: EncodeSet) -> [u8; 16] {
@@ -1681,7 +1688,7 @@ fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
 pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
     let (mut extra, mut i) = (0usize, 0usize);
     while i < input.len() {
-        if !is_encode_safe(input[i], set) {
+        if !is_encode_safe_const(input[i], set) {
             extra += 2;
         }
         i += 1;
@@ -2901,7 +2908,7 @@ pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &
     }
     write_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out))
 }
-#[doc = "Zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter."]
+#[doc = "Canonical zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter. Prefer this type for streaming sink encoding; see `QueryStringBuilder` (requires `alloc`) for owned `String` construction."]
 pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {
     out: &'a mut S,
     has_pair: bool,

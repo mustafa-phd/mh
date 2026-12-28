@@ -367,6 +367,26 @@ pub mod _swar {
     pub const fn is_host_w4(w4_lower: u32) -> bool {
         w4_lower == u32::from_le_bytes(*b"host")
     }
+    #[doc = "Returns `true` when `b[off..off + 10]` is ASCII case-insensitively `\"connection\"`."]
+    #[inline(always)]
+    pub fn is_connection_10(b: &[u8], off: usize) -> bool {
+        off + 10 <= b.len() && (read_le_u64(b, off) | LOWER) == u64::from_le_bytes(*b"connecti") && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"on")
+    }
+    #[doc = "Returns `true` when `b[off..off + 10]` is ASCII case-insensitively `\"keep-alive\"`."]
+    #[inline(always)]
+    pub fn is_keep_alive_10(b: &[u8], off: usize) -> bool {
+        off + 10 <= b.len() && (read_le_u64(b, off) | 0x2020_2000_2020_2020) == u64::from_le_bytes(*b"keep-ali") && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"ve")
+    }
+    #[doc = "Returns `true` when `b[off..off + 5]` is ASCII case-insensitively `\"close\"`."]
+    #[inline(always)]
+    pub fn is_close_5(b: &[u8], off: usize) -> bool {
+        off + 5 <= b.len() && (super::read_le_u32(b, off) | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (b[off + 4] | 0x20) == b'e'
+    }
+    #[doc = "Returns `true` when `b[off..off + 7]` is ASCII case-insensitively `\"chunked\"`."]
+    #[inline(always)]
+    pub fn is_chunked_7(b: &[u8], off: usize) -> bool {
+        off + 7 <= b.len() && (super::read_le_u32(b, off) | 0x2020_2020) == u32::from_le_bytes(*b"chun") && (super::read_le_u32(b, off + 3) | 0x2020_2020) == u32::from_le_bytes(*b"nked")
+    }
     #[doc = "Canonical bitmask of request security header name lengths (6, 7, 10, 14, 15, 17)."]
     pub const SEC_LEN_MASK_REQ: u64 = super::validate::SEC_LEN_MASK_REQ as u64;
     #[doc = "Canonical bitmask of response security header name lengths (7, 10, 14, 17)."]
@@ -624,6 +644,158 @@ pub mod _swar {
     pub const CHAR_FLAGS_CONST: [u16; 256] = super::CHAR_FLAGS_CONST;
     #[doc = "Static 256-entry character classification bitflags table (low 2 bits encode RFC 3986 pchar class)."]
     pub static CHAR_FLAGS: [u16; 256] = super::CHAR_FLAGS_CONST;
+}
+/// Canonical internal RFC 9112 §7.1 chunk-size and chunk-extension parser shared across workspace crates.
+#[doc(hidden)]
+pub mod _chunk {
+    use super::{_swar, hex_nibble, is_tchar_byte};
+
+    /// Malformed RFC 9112 §7.1 chunk-size or chunk-extension syntax.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct InvalidChunkSize;
+
+    impl core::fmt::Display for InvalidChunkSize {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("invalid chunk size")
+        }
+    }
+
+    impl core::error::Error for InvalidChunkSize {}
+
+    /// Validates an optional RFC 9112 §7.1.1 chunk-ext sequence starting at `i` in `s`,
+    /// returning `Ok(Some(eol_pos))` on complete extension, `Ok(None)` if truncated, or `Err(InvalidChunkSize)` if invalid.
+    #[inline(never)]
+    pub fn validate_chunk_ext(s: &[u8], mut i: usize, max_ext: Option<usize>) -> Result<Option<usize>, InvalidChunkSize> {
+        let total = s.len();
+        if i >= total {
+            return Ok(None);
+        } else if matches!(s[i], b'\r' | b'\n') {
+            return Ok(Some(i));
+        }
+        if matches!(s[i], b' ' | b'\t') {
+            i = _swar::skip_ows(&s[..max_ext.map_or(total, |m| total.min(i.saturating_add(m)))], i);
+            if i >= total {
+                return Ok(None);
+            }
+        }
+        ensure!(s[i] == b';', InvalidChunkSize);
+        let lim = max_ext.map_or(total, |m| total.min((i + 1).saturating_add(m)));
+        let nb = |p| {
+            if p < lim {
+                Ok(Some(s[p]))
+            } else if p >= total {
+                Ok(None)
+            } else {
+                Err(InvalidChunkSize)
+            }
+        };
+        let scan = |p: &mut usize, pred: fn(u8) -> bool| -> Result<bool, InvalidChunkSize> {
+            let st = *p;
+            while *p < lim && pred(s[*p]) {
+                *p += 1;
+            }
+            ensure!(!(*p >= lim && *p < total && pred(s[*p])), InvalidChunkSize);
+            Ok(*p > st)
+        };
+        let bws = |p: &mut usize| scan(p, |c| matches!(c, b' ' | b'\t'));
+        let tok = |p: &mut usize| -> Result<Option<()>, InvalidChunkSize> {
+            if scan(p, is_tchar_byte)? {
+                Ok(Some(()))
+            } else if nb(*p)?.is_none() {
+                Ok(None)
+            } else {
+                Err(InvalidChunkSize)
+            }
+        };
+        let mut pos = i;
+        loop {
+            pos += 1;
+            bws(&mut pos)?;
+            if tok(&mut pos)?.is_none() {
+                return Ok(None);
+            }
+            let mut had = bws(&mut pos)?;
+            let b = if pos < total && matches!(s[pos], b'\r' | b'\n') {
+                s[pos]
+            } else {
+                let Some(c) = nb(pos)? else {
+                    return Ok(None);
+                };
+                c
+            };
+            if b == b'=' {
+                pos += 1;
+                bws(&mut pos)?;
+                let Some(v0) = nb(pos)? else {
+                    return Ok(None);
+                };
+                if v0 == b'"' {
+                    pos += 1;
+                    loop {
+                        let Some(q) = nb(pos)? else {
+                            return Ok(None);
+                        };
+                        pos += 1;
+                        if q == b'"' {
+                            break;
+                        }
+                        let c = if q == b'\\' {
+                            let Some(e) = nb(pos)? else {
+                                return Ok(None);
+                            };
+                            pos += 1;
+                            e
+                        } else {
+                            q
+                        };
+                        ensure!(!_swar::is_ctl_byte(c), InvalidChunkSize);
+                    }
+                } else if tok(&mut pos)?.is_none() {
+                    return Ok(None);
+                }
+                had = bws(&mut pos)?;
+            }
+            match s.get(pos) {
+                None => return Ok(None),
+                Some(b';') if pos < lim => continue,
+                Some(b'\r' | b'\n') if !had => return Ok(Some(pos)),
+                _ => return Err(InvalidChunkSize),
+            }
+        }
+    }
+
+    /// Parses an RFC 9112 §7.1 chunk-size line (`hex[;ext]\r\n`), returning `Ok(Some((consumed, size)))`, `Ok(None)` if incomplete, or `Err(InvalidChunkSize)` if invalid.
+    #[inline(always)]
+    pub fn parse_chunk_size(buf: &[u8], max_ext: Option<usize>) -> Result<Option<(usize, u64)>, InvalidChunkSize> {
+        let (len, mut pos, mut size) = (buf.len(), 0usize, 0u64);
+        while pos < len.min(16) {
+            let d = hex_nibble(buf[pos]);
+            if d == 0xFF {
+                break;
+            }
+            size = (size << 4) | (d as u64);
+            pos += 1;
+        }
+        if pos >= len {
+            return Ok(None);
+        }
+        ensure!(pos != 0 && !(pos == 16 && hex_nibble(buf[pos]) != 0xFF), InvalidChunkSize);
+        if pos + 1 < len && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Ok(Some((pos + 2, size)));
+        }
+        if buf[pos] != b'\r' {
+            pos = match validate_chunk_ext(buf, pos, max_ext)? {
+                Some(p) if buf[p] == b'\r' => p,
+                None => return Ok(None),
+                _ => return Err(InvalidChunkSize),
+            };
+        }
+        match buf.get(pos + 1) {
+            None => Ok(None),
+            Some(b'\n') => Ok(Some((pos + 2, size))),
+            Some(_) => Err(InvalidChunkSize),
+        }
+    }
 }
 pub(crate) use _swar::{
     eq_ascii_4, eq_ascii_8, hash_bytes_wy, is_ctl_byte, is_standard_method, scan_quoted_checked, skip_ows, skip_ows_sep, split_byte_swar, swar_bad_alnum8, swar_out4, swar_out8, te_list_line, write_u64_sink, CHAR_FLAGS,

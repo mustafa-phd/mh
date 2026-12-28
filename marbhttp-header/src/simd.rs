@@ -81,11 +81,12 @@ pub(crate) fn ascii_or_empty(sl: &[u8]) -> &str {
 }
 #[inline(always)]
 pub(crate) fn eq_ci(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && name_eq_ci_unchecked(a, b)
+    a.len() == b.len() && (a.is_empty() || (((a[0] ^ b[0]) & !0x20) == 0 && (a == b || eq_ci_slow(a, b))))
 }
-#[inline(always)]
-pub(crate) const fn is_qdtext(c: u8) -> bool {
-    !marbhttp_header_secure::_swar::is_ctl_byte(c)
+#[cold]
+#[inline(never)]
+fn eq_ci_slow(a: &[u8], b: &[u8]) -> bool {
+    name_eq_ci_unchecked(a, b)
 }
 #[inline(always)]
 pub(crate) fn fold_byte(b: u8) -> (u8, u8) {

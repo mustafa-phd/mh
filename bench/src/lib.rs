@@ -2259,7 +2259,7 @@ pub mod diff_oracle {
             cookie::{parse_cookies, parse_set_cookie, SetCookie},
         };
         let (d, e, c, ae, mt, sck) = (parse_http_date(input), parse_etag(input), parse_cache_control(input), parse_accept_encoding(input), parse_media_type(input), parse_set_cookie(input));
-        ceq("cond date", &d, &HttpDate::parse(input))?;
+        ceq("cond date", &d.ok(), &HttpDate::_parse_rfc9110(input).ok())?;
         ceq("cond etag", &e, &EntityTag::parse(input))?;
         ceq("cond cc", &c, &CacheControl::parse(input))?;
         ceq("ae parse", &ae, &AcceptEncoding::parse(input))?;

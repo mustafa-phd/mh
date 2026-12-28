@@ -6,7 +6,7 @@ This document summarizes the workspace-wide security architecture, safe-usage bo
 
 - **`#![forbid(unsafe_code)]`**: enforced on `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`, `marbhttp-h2`, and `marbhttp-h3`.
 - **`marbhttp-header`**: restricts `unsafe` to SIMD and slice fast paths with `#![deny(unsafe_op_in_unsafe_fn)]`, verified across all 5 x86_64 SIMD tiers (`scalar`, `x86-64-v2`, `x86-64-v3`, non-BMI `avx2`, and `avx512`) and Miri.
-- **Zero third-party runtime dependencies**: all 6 library crates have zero external runtime dependencies (optional `marbhttp-h3` feature `tokio-quiche` is opt-in and off by default).
+- **Zero third-party runtime dependencies**: all 6 library crates have zero external runtime dependencies (optional `marbhttp-h3` features `tokio-quiche` and `quinn-proto` are opt-in and off by default).
 - **Alloc-free `no_std` core**: `marbhttp-header`, `marbhttp-header-secure`, `marbhttp-body`, and `marbhttp-body-secure` compile and pass Clippy with `--no-default-features` without `alloc`. `marbhttp-h2` and `marbhttp-h3` support `no_std` + `alloc`.
 
 ## Security Boundaries by Crate

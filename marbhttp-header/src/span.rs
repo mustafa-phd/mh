@@ -73,7 +73,7 @@ impl<const N: usize> RequestN<N> {
     /// Finds the first `Host` header span and parses it into a zero-copy [`uri::Authority`].
     #[inline]
     pub fn parse_host(&self, buf: &[u8]) -> Option<Result<uri::Authority, SecureError>> {
-        let h = self.headers_slice().iter().find(|h| h.name.len == 4 && h.name.get(buf).is_some_and(|n| marbhttp_header_secure::_swar::is_host_w4(u32::from_le_bytes([n[0], n[1], n[2], n[3]]) | 0x2020_2020)))?;
+        let h = self.headers_slice().iter().find(|h| h.name.len == 4 && h.name.get(buf).is_some_and(|n| marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(n, 0) | 0x2020_2020)))?;
         Some(uri::parse_authority(buf, h.value))
     }
 }
@@ -1157,7 +1157,7 @@ fn version_and_crlf_slow(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Er
 pub(crate) fn version_and_crlf_meta(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> {
     if let Some(c) = buf.get(pos..).and_then(<[u8]>::first_chunk::<10>) {
         let ver = parse_http_version_u64(crate::simd::read_le_u64(c, 0))?;
-        let nl = u16::from_le_bytes([c[8], c[9]]);
+        let nl = crate::simd::read_le_u16(c, 8);
         return if nl == u16::from_le_bytes(*b"\r\n") {
             Ok((ver, pos + 10, true))
         } else if c[8] == b'\n' {
@@ -1450,17 +1450,11 @@ fn scan_fused_masked_hot<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], mut
                 host_p = (h.value.off as u64) | ((h.value.len as u64) << 32);
             }
         } else if nl == 10 {
-            if let Some(w8) = crate::simd::get_le_u64(pre_n, off)
-                && (w8 | 0x2020_2020_2020_2020) == u64::from_le_bytes(*b"connecti")
-                && crate::simd::get_le_u16(pre_n, off + 8).is_some_and(|w2| (w2 | 0x2020) == u16::from_le_bytes(*b"on"))
-            {
+            if marbhttp_header_secure::_swar::is_connection_10(pre_n, off) {
                 let (vo, vl) = (h.value.off as usize, h.value.len as usize);
-                if vl == 10
-                    && crate::simd::get_le_u64(pre_n, vo).is_some_and(|v8| (v8 | 0x2020_2000_2020_2020) == u64::from_le_bytes(*b"keep-ali"))
-                    && crate::simd::get_le_u16(pre_n, vo + 8).is_some_and(|v2| (v2 | 0x2020) == u16::from_le_bytes(*b"ve"))
-                {
+                if vl == 10 && marbhttp_header_secure::_swar::is_keep_alive_10(pre_n, vo) {
                     fl |= 1;
-                } else if vl == 5 && crate::simd::get_le_u32(pre_n, vo).is_some_and(|v4| (v4 | 0x2020_2020) == u32::from_le_bytes(*b"clos")) && pre_n.get(vo + 4).is_some_and(|&b| (b | 0x20) == b'e') {
+                } else if vl == 5 && marbhttp_header_secure::_swar::is_close_5(pre_n, vo) {
                     fl |= 2;
                 } else {
                     rem_mask |= 1u64 << idx;
@@ -1486,12 +1480,7 @@ fn scan_fused_masked_hot<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], mut
                     return None;
                 }
                 let (vo, vl) = (h.value.off as usize, h.value.len as usize);
-                if ver == 1
-                    && !(IS_RESP && (code < 200 || code == 204 || code == 304))
-                    && vl == 7
-                    && crate::simd::get_le_u32(pre_n, vo).is_some_and(|v4| (v4 | 0x2020_2020) == u32::from_le_bytes(*b"chun"))
-                    && crate::simd::get_le_u32(pre_n, vo + 3).is_some_and(|v4| (v4 | 0x2020_2020) == u32::from_le_bytes(*b"nked"))
-                {
+                if ver == 1 && !(IS_RESP && (code < 200 || code == 204 || code == 304)) && vl == 7 && marbhttp_header_secure::_swar::is_chunked_7(pre_n, vo) {
                     fl |= 8;
                 } else {
                     rem_mask |= 1u64 << idx;
