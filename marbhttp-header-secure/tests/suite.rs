@@ -2983,6 +2983,51 @@ mod validate_and_auth_perf {
         }
     }
     #[test]
+    fn huffman_slice_short_and_long_boundaries_and_flags() {
+        use marbhttp_header_secure::huffman::{
+            huffman_decode_into_slice_checked, huffman_encode_into_slice, HuffmanError, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE, HUFF_FLAG_HAS_OWS, HUFF_FLAG_HAS_UNDERSCORE,
+            HUFF_FLAG_LOWER_TCHAR,
+        };
+        let mut enc = [0u8; 128];
+        let mut dec = [0u8; 128];
+        let samples: &[(&[u8], u8)] = &[
+            (b"", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR),
+            (b"a", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
+            (b"x-request-id", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
+            (b"req-0192837465abcdef", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
+            (b"x_custom_hdr", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_HAS_UNDERSCORE | HUFF_FLAG_LOWER_TCHAR),
+            (b"a b", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_HAS_OWS),
+            (b" leading", HUFF_FLAG_HAS_OWS),
+            (b"trailing ", HUFF_FLAG_HAS_OWS),
+            (b"req-0192837465abcdef-0123456789abcdef", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
+        ];
+        for &(plain, exp_flags) in samples {
+            let elen = huffman_encode_into_slice(plain, &mut enc).unwrap();
+            let (n, fl) = huffman_decode_into_slice_checked(&enc[..elen], &mut dec).unwrap();
+            assert_eq!((n, &dec[..n], fl), (plain.len(), plain, exp_flags));
+            let mut exact = vec![0u8; plain.len()];
+            let (n2, fl2) = huffman_decode_into_slice_checked(&enc[..elen], &mut exact).unwrap();
+            assert_eq!((n2, exact.as_slice(), fl2), (plain.len(), plain, exp_flags));
+            if !plain.is_empty() {
+                let mut short = vec![0u8; plain.len() - 1];
+                assert_eq!(huffman_decode_into_slice_checked(&enc[..elen], &mut short), Err(HuffmanError::OutputTooLarge));
+            }
+        }
+        for len in 1..=32usize {
+            let plain: Vec<u8> = (0..len).map(|i| b"0123456789abcdefreq-xyz"[i % 23]).collect();
+            let elen = huffman_encode_into_slice(&plain, &mut enc).unwrap();
+            let (n, fl) = huffman_decode_into_slice_checked(&enc[..elen], &mut dec).unwrap();
+            assert_eq!((n, &dec[..n], fl & HUFF_FLAG_CLEAN_VALUE), (len, plain.as_slice(), HUFF_FLAG_CLEAN_VALUE));
+            let mut with_slow = plain.clone();
+            with_slow[len / 2] = b'~';
+            let elen_s = huffman_encode_into_slice(&with_slow, &mut enc).unwrap();
+            let (ns, fls) = huffman_decode_into_slice_checked(&enc[..elen_s], &mut dec).unwrap();
+            assert_eq!((ns, &dec[..ns], fls & HUFF_FLAG_CLEAN_VALUE), (len, with_slow.as_slice(), HUFF_FLAG_CLEAN_VALUE));
+        }
+        assert_eq!(huffman_decode_into_slice_checked(&[0xff], &mut dec), Err(HuffmanError::InvalidCode));
+        assert_eq!(huffman_decode_into_slice_checked(&[0xff, 0xff, 0xff, 0xff], &mut dec), Err(HuffmanError::InvalidCode));
+    }
+    #[test]
     fn content_disposition_name_quoted_unescape_and_hash_derives() {
         use core::hash::{Hash, Hasher};
         use marbhttp_header_secure::content_disposition::{parse_content_disposition, ContentDisposition, DispositionType, ExtValue};
