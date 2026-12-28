@@ -13,7 +13,7 @@ use crate::{
     error::H3Error,
     varint::{decode_varint, encode_varint, encode_varint_vec, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B},
 };
-use marbhttp_header_secure::ByteSink;
+use marbhttp_header_secure::{binary_http::as_dyn_sink, ByteSink};
 #[doc = "QUIC version 1 (RFC 9000)."]
 pub const QUIC_VERSION_1: u32 = 0x0000_0001;
 #[doc = "QUIC version 2 (RFC 9369)."]
@@ -307,7 +307,7 @@ fn check_long_hdr(version: u32, dcid: &[u8], scid: &[u8], pn_len: u8) -> Result<
 }
 #[cold]
 #[inline(never)]
-fn encode_quic_packet_header_slow<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
+fn encode_quic_packet_header_slow(header: &QuicPacketHeader<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
     match *header {
         QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } => {
             bail_if!(dcid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket);
@@ -398,7 +398,7 @@ pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader
             out.try_extend_from_slice(&[0xc0 | (pn_len - 1), 0, 0, 0, 1, 8, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], 8, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 0, p[0], p[1]])?;
             Ok(26)
         }
-        _ => encode_quic_packet_header_slow(header, out),
+        _ => encode_quic_packet_header_slow(header, &mut as_dyn_sink(out)),
     }
 }
 #[doc = "Detects an RFC 9000 §10.3 Stateless Reset datagram in constant time over the trailing 16-byte token."]
@@ -426,8 +426,8 @@ pub fn parse_connection_close(buf: &[u8]) -> Result<(ConnectionCloseFrame<'_>, u
     let reason = &buf[pos..pos + reason_len];
     Ok((frame_type.map_or(ConnectionCloseFrame::Application { error_code, reason }, |frame_type| ConnectionCloseFrame::Transport { error_code, frame_type, reason }), pos + reason_len))
 }
-#[doc = "Encodes an RFC 9000 §19.19 `CONNECTION_CLOSE` frame into any [`ByteSink`]."]
-pub fn encode_connection_close<S: ByteSink + ?Sized>(frame: &ConnectionCloseFrame<'_>, out: &mut S) -> Result<usize, H3Error> {
+#[inline(never)]
+fn encode_connection_close_dyn(frame: &ConnectionCloseFrame<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
     let (ty, error_code, frame_type, reason) = match *frame {
         ConnectionCloseFrame::Transport { error_code, frame_type, reason } => (FRAME_CONNECTION_CLOSE_TRANSPORT, error_code, Some(frame_type), reason),
         ConnectionCloseFrame::Application { error_code, reason } => (FRAME_CONNECTION_CLOSE_APP, error_code, None, reason),
@@ -450,6 +450,11 @@ pub fn encode_connection_close<S: ByteSink + ?Sized>(frame: &ConnectionCloseFram
             Ok(())
         })
     }
+}
+#[doc = "Encodes an RFC 9000 §19.19 `CONNECTION_CLOSE` frame into any [`ByteSink`]."]
+#[inline(always)]
+pub fn encode_connection_close<S: ByteSink + ?Sized>(frame: &ConnectionCloseFrame<'_>, out: &mut S) -> Result<usize, H3Error> {
+    encode_connection_close_dyn(frame, &mut as_dyn_sink(out))
 }
 #[doc = "Returns `true` if `method` is an RFC 9110 §9.2.1 safe HTTP method permitted on `0-RTT`."]
 #[inline]

@@ -1949,11 +1949,8 @@ impl DecSecCache {
 #[cold]
 #[inline(never)]
 pub(crate) fn boxed_array<T: Clone, const N: usize>(val: T) -> Box<[T; N]> {
-    let boxed_slice: Box<[T]> = alloc::vec![val; N].into_boxed_slice();
-    match Box::<[T; N]>::try_from(boxed_slice) {
-        Ok(arr) => arr,
-        Err(_) => unreachable!(),
-    }
+    let boxed_slice: Box<[T]> = alloc::vec![val.clone(); N].into_boxed_slice();
+    Box::<[T; N]>::try_from(boxed_slice).unwrap_or_else(|_| Box::new(core::array::from_fn(|_| val.clone())))
 }
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]

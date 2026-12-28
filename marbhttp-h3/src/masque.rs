@@ -22,6 +22,7 @@ use alloc::string::{String, ToString};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use marbhttp_header_secure::{
     _swar::write_u64_slice,
+    binary_http::as_dyn_sink,
     uri::{percent_decode_cow, percent_encode_cow, EncodeSet},
     ByteSink,
 };
@@ -62,9 +63,8 @@ pub const fn masque_max_datagram_payload_size(max_quic_datagram: usize, stream_i
     let Some(ctx_len) = varint_len(context_id) else { return None };
     h3_max.checked_sub(ctx_len)
 }
-#[doc = "Encodes a MASQUE datagram payload (`Context ID` VarInt + `payload`) directly into `out` with zero heap allocations."]
-#[inline]
-pub fn encode_masque_datagram<S: ByteSink + ?Sized>(context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
+#[inline(never)]
+fn encode_masque_datagram_dyn(context_id: u64, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
     write_atomic(out, |out| {
         encode_varint_into(context_id, out)?;
         if !payload.is_empty() {
@@ -73,6 +73,11 @@ pub fn encode_masque_datagram<S: ByteSink + ?Sized>(context_id: u64, payload: &[
         Ok(())
     })
 }
+#[doc = "Encodes a MASQUE datagram payload (`Context ID` VarInt + `payload`) directly into `out` with zero heap allocations."]
+#[inline(always)]
+pub fn encode_masque_datagram<S: ByteSink + ?Sized>(context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
+    encode_masque_datagram_dyn(context_id, payload, &mut as_dyn_sink(out))
+}
 #[doc = "Decodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + payload). Returns `(client_bidi_stream_id, context_id, payload)`."]
 #[inline]
 pub fn decode_h3_masque_datagram(buf: &[u8]) -> Result<(u64, u64, &[u8]), H3Error> {
@@ -80,9 +85,8 @@ pub fn decode_h3_masque_datagram(buf: &[u8]) -> Result<(u64, u64, &[u8]), H3Erro
     let (context_id, payload) = decode_masque_datagram(rest)?;
     Ok((stream_id, context_id, payload))
 }
-#[doc = "Encodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + `payload`) into `out`."]
-#[inline]
-pub fn encode_h3_masque_datagram<S: ByteSink + ?Sized>(stream_id: u64, context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
+#[inline(never)]
+fn encode_h3_masque_datagram_dyn(stream_id: u64, context_id: u64, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
     bail_if!((stream_id & 0x03) != 0 || stream_id > MAX_VARINT, H3Error::IdError);
     write_atomic(out, |out| {
         encode_varint_into(stream_id >> 2, out)?;
@@ -92,6 +96,11 @@ pub fn encode_h3_masque_datagram<S: ByteSink + ?Sized>(stream_id: u64, context_i
         }
         Ok(())
     })
+}
+#[doc = "Encodes a combined RFC 9297 HTTP/3 Datagram + MASQUE Context ID (`Quarter Stream ID` + `Context ID` + `payload`) into `out`."]
+#[inline(always)]
+pub fn encode_h3_masque_datagram<S: ByteSink + ?Sized>(stream_id: u64, context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
+    encode_h3_masque_datagram_dyn(stream_id, context_id, payload, &mut as_dyn_sink(out))
 }
 
 /// A single assigned IP prefix entry from an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` capsule.
@@ -297,14 +306,15 @@ pub fn decode_ip_capsule<'a>(capsule: Capsule<'a>) -> Result<IpCapsule<'a>, H3Er
     }
 }
 #[inline]
-fn write_ip_octets<S: ByteSink + ?Sized>(addr: IpAddr, out: &mut S) -> Result<(), H3Error> {
+fn write_ip_octets(addr: IpAddr, out: &mut dyn ByteSink) -> Result<(), H3Error> {
     match addr {
         IpAddr::V4(v4) => out.try_extend_from_slice(&v4.octets())?,
         IpAddr::V6(v6) => out.try_extend_from_slice(&v6.octets())?,
     }
     Ok(())
 }
-fn encode_addr_capsule_iter<S: ByteSink + ?Sized, I: ExactSizeIterator<Item = (u64, IpAddr, u8)> + Clone>(capsule_type: u64, is_request: bool, entries: I, out: &mut S) -> Result<usize, H3Error> {
+#[inline(never)]
+fn encode_addr_capsule_iter<I: ExactSizeIterator<Item = (u64, IpAddr, u8)> + Clone>(capsule_type: u64, is_request: bool, entries: I, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
     bail_if!(entries.len() > MAX_MASQUE_IP_ENTRIES, H3Error::CapsuleError);
     let mut payload_len = 0u64;
     for (req_id, addr, prefix_len) in entries.clone() {
@@ -326,15 +336,17 @@ fn encode_addr_capsule_iter<S: ByteSink + ?Sized, I: ExactSizeIterator<Item = (u
     })
 }
 #[doc = "Validates and encodes an RFC 9484 §4.7.1 `ADDRESS_ASSIGN` (`0x01`) capsule directly into `out`."]
+#[inline(always)]
 pub fn encode_address_assign<S: ByteSink + ?Sized>(entries: &[AssignedAddress], out: &mut S) -> Result<usize, H3Error> {
-    encode_addr_capsule_iter(CAPSULE_TYPE_ADDRESS_ASSIGN, false, entries.iter().map(|e| (e.request_id, e.addr, e.prefix_len)), out)
+    encode_addr_capsule_iter(CAPSULE_TYPE_ADDRESS_ASSIGN, false, entries.iter().map(|e| (e.request_id, e.addr, e.prefix_len)), &mut as_dyn_sink(out))
 }
 #[doc = "Validates and encodes an RFC 9484 §4.7.2 `ADDRESS_REQUEST` (`0x02`) capsule directly into `out`."]
+#[inline(always)]
 pub fn encode_address_request<S: ByteSink + ?Sized>(entries: &[RequestedAddress], out: &mut S) -> Result<usize, H3Error> {
-    encode_addr_capsule_iter(CAPSULE_TYPE_ADDRESS_REQUEST, true, entries.iter().map(|e| (e.request_id, e.addr, e.prefix_len)), out)
+    encode_addr_capsule_iter(CAPSULE_TYPE_ADDRESS_REQUEST, true, entries.iter().map(|e| (e.request_id, e.addr, e.prefix_len)), &mut as_dyn_sink(out))
 }
-#[doc = "Validates and encodes an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` (`0x03`) capsule directly into `out`."]
-pub fn encode_route_advertisement<S: ByteSink + ?Sized>(ranges: &[IpAddressRange], out: &mut S) -> Result<usize, H3Error> {
+#[inline(never)]
+fn encode_route_advertisement_dyn(ranges: &[IpAddressRange], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
     bail_if!(ranges.len() > MAX_MASQUE_IP_ENTRIES, H3Error::CapsuleError);
     let mut payload_len = 0u64;
     for &r in ranges {
@@ -352,6 +364,11 @@ pub fn encode_route_advertisement<S: ByteSink + ?Sized>(ranges: &[IpAddressRange
         }
         Ok(())
     })
+}
+#[doc = "Validates and encodes an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` (`0x03`) capsule directly into `out`."]
+#[inline(always)]
+pub fn encode_route_advertisement<S: ByteSink + ?Sized>(ranges: &[IpAddressRange], out: &mut S) -> Result<usize, H3Error> {
+    encode_route_advertisement_dyn(ranges, &mut as_dyn_sink(out))
 }
 
 #[inline]

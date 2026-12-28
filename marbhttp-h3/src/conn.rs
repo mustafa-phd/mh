@@ -31,9 +31,9 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
-    _swar::swar_out8,
-    binary_http::{expected_response_body_len, is_forbidden_regular, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, parse_status, IntSet, OutboundHeaderValidator, OutboundMode},
-    host_valid, is_forbidden_trailer_name, parse_content_length, ByteSink, KnownHeader, SecureConfig, SecureError, SliceSink,
+    _swar::has_ascii_upper,
+    binary_http::{as_dyn_sink, expected_response_body_len, IntSet, OutboundHeaderValidator, OutboundMode},
+    is_forbidden_trailer_name, ByteSink, KnownHeader, SecureConfig, SecureError, SliceSink,
 };
 /// Endpoint role of an [`H3Connection`] (RFC 9114 §3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -493,7 +493,6 @@ pub struct H3Connection {
     control_frame_streak: u32,
     max_received_stream_id_plus1: u64,
     config: H3Config,
-    effective_header_sec: SecureConfig,
     streams: StreamRegistry,
     qpack: QpackDecoder,
     scratch: QpackScratch,
@@ -543,6 +542,7 @@ impl H3Connection {
         encoder.set_max_blocked_streams(0);
         encoder.set_max_tracked_sections((config.max_concurrent_streams as usize).saturating_mul(2).max(64));
         let allow_ext_connect = config.enable_connect_protocol || config.enable_webtransport || config.webtransport_max_sessions > 0 || config.wt_enabled || config.wt_max_sessions > 0;
+        config.header_security = config.header_security.with_allow_extended_connect(allow_ext_connect);
         let fast_flags = if config.role == H3Role::Server && config.qpack_blocked_streams == 0 && config.max_concurrent_streams > 0 && config.max_field_section_size >= crate::qpack::FAST_STATIC_MIN_BUDGET {
             FAST_CFG_SERVER
         } else {
@@ -553,7 +553,6 @@ impl H3Connection {
         let qpack = qpack.with_max_blocked_bytes(max_bb);
         Self {
             fast_flags,
-            effective_header_sec: config.header_security.with_allow_extended_connect(allow_ext_connect),
             qpack,
             encoder,
             scratch: QpackScratch::new(),
@@ -1153,7 +1152,12 @@ impl H3Connection {
         }
     }
     #[doc = "Encodes a validated HTTP/3 extension frame into `out`, rejecting RFC 9114 reserved HTTP/2 frame types, built-in HTTP/3 frame types, and payloads exceeding `max_frame_payload_size`."]
+    #[inline(always)]
     pub fn encode_extension_frame<S: ByteSink + ?Sized>(&self, frame_type: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
+        self.encode_extension_frame_dyn(frame_type, payload, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn encode_extension_frame_dyn(&self, frame_type: u64, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         Self::validate_extension_frame_type(frame_type)?;
         bail_if!(payload.len() > self.config.max_frame_payload_size, H3Error::FrameTooLarge);
@@ -1367,6 +1371,10 @@ impl H3Connection {
         if payload.len() <= max {
             return encode_h3_frame(&H3Frame::Data { payload }, out);
         }
+        Self::encode_data_chunked_dyn(payload, max, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn encode_data_chunked_dyn(payload: &[u8], max: usize, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         bail_if!(max == 0, H3Error::FrameTooLarge);
         crate::write_atomic(out, |out| {
             for chunk in payload.chunks(max) {
@@ -1428,7 +1436,12 @@ impl H3Connection {
         Ok(H3Event::Datagram { stream_id, payload })
     }
     #[doc = "Records and encodes a graceful `GOAWAY` frame for the local Control stream, enforcing monotonic non-increasing IDs."]
+    #[inline(always)]
     pub fn encode_goaway<S: ByteSink + ?Sized>(&mut self, id: u64, out: &mut S) -> Result<usize, H3Error> {
+        self.encode_goaway_dyn(id, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn encode_goaway_dyn(&mut self, id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!((self.config.role == H3Role::Server && (id & 0x03) != 0) || (self.local_goaway_id != NO_ID && id > self.local_goaway_id), H3Error::IdError);
         let written = encode_h3_frame(&H3Frame::GoAway { id }, out)?;
@@ -1872,7 +1885,12 @@ impl H3Connection {
         Ok((session_id, n))
     }
     #[doc = "Encodes a client `MAX_PUSH_ID` frame into `out`, enforcing monotonic non-decreasing push IDs."]
+    #[inline(always)]
     pub fn encode_max_push_id<S: ByteSink + ?Sized>(&mut self, push_id: u64, out: &mut S) -> Result<usize, H3Error> {
+        self.encode_max_push_id_dyn(push_id, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn encode_max_push_id_dyn(&mut self, push_id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Client, H3Error::FrameUnexpected);
         bail_if!(self.local_max_push_id().is_some_and(|prev| push_id < prev), H3Error::IdError);
@@ -1902,7 +1920,12 @@ impl H3Connection {
         Ok(())
     }
     #[doc = "Encodes a `CANCEL_PUSH` frame into `out`, enforcing `MAX_PUSH_ID` bounds."]
+    #[inline(always)]
     pub fn encode_cancel_push<S: ByteSink + ?Sized>(&mut self, push_id: u64, out: &mut S) -> Result<usize, H3Error> {
+        self.encode_cancel_push_dyn(push_id, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn encode_cancel_push_dyn(&mut self, push_id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         let max_id = if self.config.role == H3Role::Server { self.peer_max_push_id() } else { self.local_max_push_id() };
         bail_if!(max_id.is_none_or(|m| push_id > m), H3Error::IdError);
@@ -1911,7 +1934,12 @@ impl H3Connection {
         Ok(written)
     }
     #[doc = "Encodes a server `PUSH_PROMISE` frame on `stream_id` into `out`, validating headers and `MAX_PUSH_ID` / duplicate guards."]
-    pub fn encode_push_promise<S: ByteSink + ?Sized>(&mut self, stream_id: u64, push_id: u64, headers: &[(&[u8], &[u8])], out: &mut S, mut encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
+    #[inline(always)]
+    pub fn encode_push_promise<S: ByteSink + ?Sized>(&mut self, stream_id: u64, push_id: u64, headers: &[(&[u8], &[u8])], out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
+        self.encode_push_promise_dyn(stream_id, push_id, headers, &mut as_dyn_sink(out), encoder_stream_out)
+    }
+    #[inline(never)]
+    fn encode_push_promise_dyn(&mut self, stream_id: u64, push_id: u64, headers: &[(&[u8], &[u8])], out: &mut dyn ByteSink, mut encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Server, H3Error::FrameUnexpected);
         bail_if!(
@@ -1946,7 +1974,12 @@ impl H3Connection {
         Ok(written)
     }
     #[doc = "Encodes a server Push unidirectional stream header (`0x01` + `push_id` VarInt) into `out`, enforcing `MAX_PUSH_ID` and duplicate guards."]
+    #[inline(always)]
     pub fn encode_push_stream_header<S: ByteSink + ?Sized>(&mut self, push_id: u64, out: &mut S) -> Result<usize, H3Error> {
+        self.encode_push_stream_header_dyn(push_id, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn encode_push_stream_header_dyn(&mut self, push_id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         bail_if!(self.config.role != H3Role::Server, H3Error::StreamCreationError);
         bail_if!(self.peer_max_push_id().is_none_or(|m| push_id > m) || self.ext.as_deref().is_some_and(|e| e.opened_push_ids.contains(push_id) || e.cancelled_pushes.contains(push_id)), H3Error::IdError);
@@ -2280,37 +2313,14 @@ impl H3Connection {
         cfg: &'c SecureConfig, peer_max: Option<u64>, req_m: RequestMethod, base_prio: H3Priority, hdr_len: usize, (is_trailers, is_client_req, track_prio): (bool, bool, bool),
         (body_len, fin, check_body): (usize, bool, bool),
     ) -> OutboundVal<'a, 'c> {
-        OutboundVal {
-            hdr_len,
-            is_trailers,
-            is_client_req,
-            track_prio,
-            body_len,
-            fin,
-            check_body,
-            peer_max,
-            cfg,
-            req_m,
-            base_prio,
-            total_size: 0,
-            count: 0,
-            max_name: 0,
-            max_val: 0,
-            path_len: 0,
-            cl: None,
-            in_reg: is_trailers,
-            status: None,
-            method: None,
-            is_get_or_head: false,
-            scheme: false,
-            auth: None,
-            host: None,
-            has_path: false,
-            has_priority: false,
-            prio: None,
-            prio_updated: false,
-            ok: true,
-        }
+        let mode = if is_trailers {
+            OutboundMode::Trailers
+        } else if is_client_req {
+            OutboundMode::Request
+        } else {
+            OutboundMode::Response
+        };
+        OutboundVal { hdr_len, is_trailers, is_client_req, track_prio, body_len, fin, check_body, peer_max, cfg, req_m, base_prio, val: OutboundHeaderValidator::new(mode), prio: None, prio_updated: false, ok: true }
     }
     #[inline]
     fn apply_outbound_post_state(&mut self, stream_id: u64, checked: OutboundChecked<'_>, is_trailers: bool, fin: bool) {
@@ -2350,16 +2360,16 @@ impl H3Connection {
     }
     #[cold]
     #[inline(never)]
-    fn encode_headers_fallback_cold<S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (is_trailers, is_client_req, body_len, fin, track_prio): (bool, bool, usize, bool, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+    fn encode_headers_fallback_cold(
+        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (is_trailers, is_client_req, body_len, fin, track_prio): (bool, bool, usize, bool, bool), out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         let checked = self.check_outbound_headers_slow(stream_id, (is_trailers, is_client_req, self.peer_settings.enable_connect_protocol, self.peer_enable_webtransport(), track_prio), headers.iter().copied())?;
         self.finish_outbound_headers(stream_id, checked, (is_trailers, body_len, fin), |enc| enc.encode_framed_headers(stream_id, headers, out, encoder_stream_out))
     }
     #[cold]
     #[inline(never)]
-    fn encode_headers_modes_fallback_cold<S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], (is_trailers, is_client_req, body_len, fin, track_prio): (bool, bool, usize, bool, bool), out: &mut S,
+    fn encode_headers_modes_fallback_cold(
+        &mut self, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], (is_trailers, is_client_req, body_len, fin, track_prio): (bool, bool, usize, bool, bool), out: &mut dyn ByteSink,
         encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         let checked =
@@ -2386,7 +2396,7 @@ impl H3Connection {
             self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
             return Ok((written, checked.expected_body, checked.is_info, checked.merged_prio));
         }
-        self.encode_headers_modes_fallback_cold(stream_id, headers, (is_trailers, is_client_req, body_len, fin, track_prio), out, encoder_stream_out)
+        self.encode_headers_modes_fallback_cold(stream_id, headers, (is_trailers, is_client_req, body_len, fin, track_prio), &mut as_dyn_sink(out), encoder_stream_out)
     }
     #[inline(always)]
     fn encode_headers_fused_inner<const STATIC: bool, S: ByteSink + ?Sized>(
@@ -2411,38 +2421,27 @@ impl H3Connection {
             self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
             return Ok((written, checked.expected_body, checked.is_info, checked.merged_prio));
         }
-        self.encode_headers_fallback_cold(stream_id, headers, (is_trailers, is_client_req, body_len, fin, track_prio), out, encoder_stream_out)
+        self.encode_headers_fallback_cold(stream_id, headers, (is_trailers, is_client_req, body_len, fin, track_prio), &mut as_dyn_sink(out), encoder_stream_out)
     }
     #[cold]
     #[inline(never)]
-    fn encode_headers_dyn_cold<S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], flags: (bool, usize, bool, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+    fn encode_headers_dyn_cold(
+        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], flags: (bool, usize, bool, bool), out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
-        self.encode_headers_fused_inner::<false, S>(stream_id, headers, flags, out, encoder_stream_out)
+        self.encode_headers_fused_inner::<false, dyn ByteSink>(stream_id, headers, flags, out, encoder_stream_out)
     }
     #[inline(always)]
     fn encode_headers_fused<S: ByteSink + ?Sized>(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], flags: (bool, usize, bool, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         if !self.encoder.is_static_only() {
-            return self.encode_headers_dyn_cold(stream_id, headers, flags, out, encoder_stream_out);
+            return self.encode_headers_dyn_cold(stream_id, headers, flags, &mut as_dyn_sink(out), encoder_stream_out);
         }
         self.encode_headers_fused_inner::<true, S>(stream_id, headers, flags, out, encoder_stream_out)
     }
-    #[inline(always)]
-    fn has_ascii_upper(b: &[u8]) -> bool {
-        let (chunks, rem) = b.as_chunks::<8>();
-        for &c in chunks {
-            let w = u64::from_ne_bytes(c);
-            if (!swar_out8(w & 0x7F7F_7F7F_7F7F_7F7F, b'A', b'Z') & !w & 0x8080_8080_8080_8080) != 0 {
-                return true;
-            }
-        }
-        rem.iter().any(u8::is_ascii_uppercase)
-    }
     #[inline]
-    fn encode_header_map_fast<const N: usize, S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol, body_len, fin): (bool, bool, usize, bool), out: &mut S,
+    fn encode_header_map_fast<const N: usize>(
+        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol, body_len, fin): (bool, bool, usize, bool), out: &mut dyn ByteSink,
         encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         const LOWER_STACK_CAP: usize = 512;
@@ -2462,7 +2461,7 @@ impl H3Connection {
             if n >= N {
                 return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, skip_protocol, body_len, fin), out, encoder_stream_out);
             }
-            if known.is_none() && Self::has_ascii_upper(name) {
+            if known.is_none() && has_ascii_upper(name) {
                 let end = lower_len + name.len();
                 if end > LOWER_STACK_CAP {
                     return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, skip_protocol, body_len, fin), out, encoder_stream_out);
@@ -2497,25 +2496,25 @@ impl H3Connection {
         self.encode_headers_with_modes_checked(stream_id, &stack_modes[..n], body_len, fin, out, encoder_stream_out)
     }
     #[inline]
-    fn encode_header_map_checked<S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, flags: (bool, bool, usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+    fn encode_header_map_checked(
+        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, flags: (bool, bool, usize, bool), out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         let total = prefix.len().saturating_add(headers.len());
         if total <= 8 {
-            return self.encode_header_map_fast::<8, S>(stream_id, prefix, headers, flags, out, encoder_stream_out);
+            return self.encode_header_map_fast::<8>(stream_id, prefix, headers, flags, out, encoder_stream_out);
         }
         if total <= 16 {
-            return self.encode_header_map_fast::<16, S>(stream_id, prefix, headers, flags, out, encoder_stream_out);
+            return self.encode_header_map_fast::<16>(stream_id, prefix, headers, flags, out, encoder_stream_out);
         }
         if total <= 64 {
-            return self.encode_header_map_fast::<64, S>(stream_id, prefix, headers, flags, out, encoder_stream_out);
+            return self.encode_header_map_fast::<64>(stream_id, prefix, headers, flags, out, encoder_stream_out);
         }
         self.encode_header_map_slow(stream_id, prefix, headers, flags, out, encoder_stream_out)
     }
     #[cold]
     #[inline(never)]
-    fn encode_header_map_slow<S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol, body_len, fin): (bool, bool, usize, bool), out: &mut S,
+    fn encode_header_map_slow(
+        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol, body_len, fin): (bool, bool, usize, bool), out: &mut dyn ByteSink,
         encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         let mut lower_buf = Vec::new();
@@ -2536,7 +2535,7 @@ impl H3Connection {
             } else {
                 IndexingMode::Indexed
             };
-            if known.is_none() && Self::has_ascii_upper(name) {
+            if known.is_none() && has_ascii_upper(name) {
                 let start = lower_buf.len();
                 lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
                 lower_fixups.push((pairs.len(), start, lower_buf.len()));
@@ -2555,13 +2554,22 @@ impl H3Connection {
         self.encode_headers_checked(stream_id, &plain, body_len, fin, out, encoder_stream_out)
     }
     #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
+    #[inline(always)]
     pub fn encode_request_head<S: ByteSink + ?Sized>(
         &mut self, stream_id: u64, head: &marbhttp_header_secure::RequestHead, scheme: &[u8], authority: Option<&[u8]>, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<usize, H3Error> {
         self.encode_request_head_checked(stream_id, head, (scheme, authority), (0, false), out, encoder_stream_out).map(|(w, _, _, _)| w)
     }
+    #[inline(always)]
     pub(crate) fn encode_request_head_checked<S: ByteSink + ?Sized>(
         &mut self, stream_id: u64, head: &marbhttp_header_secure::RequestHead, (scheme, authority): (&[u8], Option<&[u8]>), (body_len, fin): (usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
+        self.encode_request_head_checked_dyn(stream_id, head, (scheme, authority), (body_len, fin), &mut as_dyn_sink(out), encoder_stream_out)
+    }
+    #[inline(never)]
+    fn encode_request_head_checked_dyn(
+        &mut self, stream_id: u64, head: &marbhttp_header_secure::RequestHead, (scheme, authority): (&[u8], Option<&[u8]>), (body_len, fin): (usize, bool), out: &mut dyn ByteSink,
+        encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         bail_if!(self.config.role != H3Role::Client, H3Error::FrameUnexpected);
         let method = head.method();
@@ -2593,11 +2601,19 @@ impl H3Connection {
         self.encode_header_map_checked(stream_id, &prefix[..plen], head.headers(), (authority.is_some(), protocol.is_some(), body_len, fin), out, encoder_stream_out)
     }
     #[doc = "Encodes a server response `HEADERS` frame from a [`marbhttp_header_secure::ResponseHead`] into any [`ByteSink`] (server role only)."]
+    #[inline(always)]
     pub fn encode_response_head<S: ByteSink + ?Sized>(&mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
         self.encode_response_head_checked(stream_id, head, 0, false, out, encoder_stream_out).map(|(w, _, _, _)| w)
     }
+    #[inline(always)]
     pub(crate) fn encode_response_head_checked<S: ByteSink + ?Sized>(
         &mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, body_len: usize, fin: bool, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
+        self.encode_response_head_checked_dyn(stream_id, head, body_len, fin, &mut as_dyn_sink(out), encoder_stream_out)
+    }
+    #[inline(never)]
+    fn encode_response_head_checked_dyn(
+        &mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, body_len: usize, fin: bool, out: &mut dyn ByteSink, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         bail_if!(self.config.role != H3Role::Server, H3Error::FrameUnexpected);
         let st = head.status();
@@ -2606,7 +2622,12 @@ impl H3Connection {
         self.encode_header_map_checked(stream_id, &prefix, head.headers(), (false, false, body_len, fin), out, encoder_stream_out)
     }
     #[doc = "Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`]."]
+    #[inline(always)]
     pub fn encode_local_control_stream<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H3Error> {
+        self.encode_local_control_stream_dyn(&mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn encode_local_control_stream_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         self.ensure_app_data()?;
         crate::write_atomic(out, |out| {
             UniStreamType::Control.encode(out)?;
@@ -3178,7 +3199,7 @@ impl H3Connection {
                 self.reset_request_stream(stream_id);
                 return Err(e);
             }
-            if let Some((h, false)) = self.scratch.try_fast_request(&self.effective_header_sec)
+            if let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security)
                 && let Some(res) = self.try_accept_fast_request(stream_id, h.content_length, fin)
             {
                 res?;
@@ -3218,7 +3239,7 @@ impl H3Connection {
     fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
         if (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY)) == FAST_CFG_SERVER
             && level == EncryptionLevel::OneRtt
-            && let Some(h) = self.scratch.try_cached_static_request(encoded_field_section, &self.effective_header_sec)
+            && let Some(h) = self.scratch.try_cached_static_request(encoded_field_section, &self.config.header_security)
             && let Some(res) = self.try_accept_fast_request(stream_id, h.content_length, fin)
         {
             res?;
@@ -3230,7 +3251,7 @@ impl H3Connection {
     #[inline(never)]
     fn validate_request_slow(&self, level: EncryptionLevel) -> Result<(H3RequestHead, Option<marbhttp_header_secure::Span>, u8), H3Error> {
         let scratch = self.header_scratch();
-        let (head, priority) = validate_h3_request_with_priority(scratch, &self.effective_header_sec)?;
+        let (head, priority) = validate_h3_request_with_priority(scratch, &self.config.header_security)?;
         let method = head.method(scratch);
         if level != EncryptionLevel::OneRtt {
             self.lifecycle.check_method_allowed_at_level(level, method)?;
@@ -3258,7 +3279,7 @@ impl H3Connection {
             bail_if!(self.local_goaway_id != NO_ID && stream_id >= self.local_goaway_id, H3Error::RequestRejected);
         }
         let (head, priority, rflags) = if level == EncryptionLevel::OneRtt
-            && let Some((h, is_head)) = self.header_scratch().try_fast_request(&self.effective_header_sec)
+            && let Some((h, is_head)) = self.header_scratch().try_fast_request(&self.config.header_security)
         {
             (H3RequestHead::from(h), None, u8::from(is_head))
         } else {
@@ -3373,21 +3394,7 @@ struct OutboundVal<'a, 'c> {
     cfg: &'c SecureConfig,
     req_m: RequestMethod,
     base_prio: H3Priority,
-    total_size: u64,
-    count: usize,
-    max_name: usize,
-    max_val: usize,
-    path_len: usize,
-    cl: Option<u64>,
-    in_reg: bool,
-    status: Option<u16>,
-    method: Option<RequestMethod>,
-    is_get_or_head: bool,
-    scheme: bool,
-    auth: Option<&'a [u8]>,
-    host: Option<&'a [u8]>,
-    has_path: bool,
-    has_priority: bool,
+    val: OutboundHeaderValidator<'a>,
     prio: Option<H3Priority>,
     prio_updated: bool,
     ok: bool,
@@ -3458,141 +3465,70 @@ impl<'a> OutboundValidator<'a> for OutboundVal<'a, '_> {
     }
     #[inline]
     fn step(&mut self, k: &'a [u8], v: &'a [u8], safe_reg: bool, safe_trl: bool) -> Result<OutboundStep, H3Error> {
-        self.total_size = self.total_size.saturating_add((k.len() as u64).saturating_add(v.len() as u64).saturating_add(32));
-        bail_if!(self.peer_max.is_some_and(|limit| self.total_size > limit), H3Error::FieldSectionTooLarge);
-        self.count += 1;
-        self.max_name = self.max_name.max(k.len());
-        self.max_val = self.max_val.max(v.len());
-        if !self.ok || self.count > self.cfg.max_headers || k.is_empty() || k.len() > self.cfg.max_name || v.len() > self.cfg.max_value {
+        let next_size = (self.val.total_list_size() as u64).saturating_add(k.len() as u64).saturating_add(v.len() as u64).saturating_add(32);
+        bail_if!(self.peer_max.is_some_and(|limit| next_size > limit), H3Error::FieldSectionTooLarge);
+        if !self.ok || (k == b":method" && v == b"CONNECT") || k == b":protocol" {
             self.ok = false;
             return Ok(OutboundStep::AbortFastPath);
         }
-        if !self.in_reg && k[0] == b':' {
-            if self.is_client_req {
-                match k {
-                    b":method" if self.method.is_none() => match v {
-                        b"GET" => {
-                            self.method = Some(RequestMethod::Other);
-                            self.is_get_or_head = true;
-                        }
-                        b"HEAD" => {
-                            self.method = Some(RequestMethod::Head);
-                            self.is_get_or_head = true;
-                        }
-                        b"POST" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" => self.method = Some(RequestMethod::Other),
-                        _ => {
-                            self.ok = false;
-                            return Ok(OutboundStep::AbortFastPath);
-                        }
-                    },
-                    b":scheme" if !self.scheme && (v == b"https" || v == b"http") => self.scheme = true,
-                    b":authority" if self.auth.is_none() && host_valid(v) => self.auth = Some(v),
-                    b":path" if !self.has_path && !v.is_empty() && v[0] == b'/' && (v.len() == 1 || v[1] != b'/') && v.len() <= self.cfg.max_target && is_valid_strict_pchar(v) => {
-                        self.has_path = true;
-                        self.path_len = v.len();
-                    }
-                    _ => {
-                        self.ok = false;
-                        return Ok(OutboundStep::AbortFastPath);
-                    }
-                }
-            } else if k == b":status"
-                && self.status.is_none()
-                && let Some(c) = parse_status(v)
-            {
-                self.status = Some(c);
-            } else {
-                self.ok = false;
-                return Ok(OutboundStep::AbortFastPath);
-            }
-            return Ok(OutboundStep::Continue(0));
-        }
-        self.in_reg = true;
-        if safe_reg && (!self.is_trailers || safe_trl) {
-            return Ok(OutboundStep::Continue(0));
-        }
-        if k[0] == b':' || !is_valid_strict_header_name(k) || !is_valid_strict_header_value(v) || is_forbidden_regular(k, v) {
+        let Ok(info) = self.val.step(k, v, safe_reg, safe_trl, self.cfg) else {
             self.ok = false;
             return Ok(OutboundStep::AbortFastPath);
-        }
-        let is_forb_trl = is_forbidden_trailer_name(k);
-        if self.is_trailers && is_forb_trl {
-            self.ok = false;
-            return Ok(OutboundStep::AbortFastPath);
-        }
-        if k == b"host" {
-            if self.is_client_req {
-                if self.host.is_some() || self.auth.is_some_and(|a| !a.eq_ignore_ascii_case(v)) || (self.auth.is_none() && !host_valid(v)) {
-                    self.ok = false;
-                    return Ok(OutboundStep::AbortFastPath);
-                }
-                self.host = Some(v);
-            }
+        };
+        if info.is_pseudo {
             return Ok(OutboundStep::Continue(0));
         }
-        if k == b"content-length" {
-            if !self.is_trailers {
-                if self.cl.is_none()
-                    && let Some(n) = parse_content_length(v).filter(|&n| n <= self.cfg.max_content_length)
-                {
-                    self.cl = Some(n);
-                } else {
-                    self.ok = false;
-                    return Ok(OutboundStep::AbortFastPath);
-                }
-            }
-            return Ok(OutboundStep::Continue(0));
-        }
-        if k == b"priority" {
-            self.has_priority = true;
+        if info.is_priority {
             if self.track_prio && self.prio.get_or_insert(self.base_prio).merge(v).is_some() {
                 self.prio_updated = true;
             }
             return Ok(OutboundStep::Continue(0));
         }
-        Ok(OutboundStep::Continue(1 | if !is_forb_trl { 2 } else { 0 }))
+        if (safe_reg && (!self.is_trailers || safe_trl)) || info.is_capsule_protocol || k == b"host" || k == b"content-length" {
+            return Ok(OutboundStep::Continue(0));
+        }
+        Ok(OutboundStep::Continue(1 | if !is_forbidden_trailer_name(k) { 2 } else { 0 }))
     }
-    #[inline(always)]
+    #[inline]
     fn finish(&self) -> Result<Option<(OutboundMeta, Self::Output)>, H3Error> {
         if !self.ok {
             return Ok(None);
         }
+        let Ok(summary) = self.val.finish(self.cfg) else {
+            return Ok(None);
+        };
+        let cm = self.val.cache_meta();
         let base_meta = OutboundMeta {
-            valid: self.max_name <= (u16::MAX as usize) && self.max_val <= (u16::MAX as usize) && self.path_len <= (u16::MAX as usize),
+            valid: cm.max_name_len <= (u16::MAX as usize) && cm.max_val_len <= (u16::MAX as usize) && cm.path_len <= (u16::MAX as usize),
             is_trailers: self.is_trailers,
             is_client_req: self.is_client_req,
-            has_auth_or_host: self.auth.is_some() || self.host.is_some(),
-            has_cl: self.cl.is_some(),
-            has_priority: self.has_priority,
-            method_code: if self.method == Some(RequestMethod::Head) {
+            has_auth_or_host: cm.has_auth_or_host,
+            has_cl: summary.content_length.is_some(),
+            has_priority: cm.has_priority,
+            method_code: if summary.method == Some(RequestMethod::Head) {
                 1
-            } else if self.is_get_or_head {
+            } else if cm.is_get_or_head {
                 0
             } else {
                 2
             },
-            status: self.status.unwrap_or(0),
-            max_name: self.max_name as u16,
-            max_val: self.max_val as u16,
-            path_len: self.path_len as u16,
-            cl: self.cl.unwrap_or(0),
-            total_size: self.total_size,
+            status: summary.status.unwrap_or(0),
+            max_name: cm.max_name_len as u16,
+            max_val: cm.max_val_len as u16,
+            path_len: cm.path_len as u16,
+            cl: summary.content_length.unwrap_or(0),
+            total_size: cm.total_list_size as u64,
         };
         if self.is_trailers {
             return Ok(Some((base_meta, OutboundChecked::default())));
         }
         if self.is_client_req {
-            if let Some(m) = self.method
-                && self.scheme
-                && self.has_path
-                && (self.auth.is_some() || self.host.is_some() || !self.cfg.require_authority_or_host)
-            {
-                self.check_body_len(self.cl, false)?;
-                return Ok(Some((base_meta, OutboundChecked { method: Some(m), expected_body: self.cl, is_get_or_head: self.is_get_or_head, ..OutboundChecked::default() })));
-            }
-        } else if let Some(c) = self.status {
-            return self.finish_response(c, self.cl, self.prio_updated.then_some(self.prio).flatten()).map(|out| Some((base_meta, out)));
+            self.check_body_len(summary.content_length, false)?;
+            return Ok(Some((base_meta, OutboundChecked { method: summary.method, expected_body: summary.content_length, is_get_or_head: cm.is_get_or_head, ..OutboundChecked::default() })));
         }
-        Ok(None)
+        let Some(c) = summary.status else {
+            return Ok(None);
+        };
+        self.finish_response(c, summary.content_length, self.prio_updated.then_some(self.prio).flatten()).map(|out| Some((base_meta, out)))
     }
 }
