@@ -1,6 +1,10 @@
 use crate::common::{bidi_stream, cli_cfg, drv_tr, feed_bidi_ok, feed_uni_ok, srv_cfg, uni_bytes, MockTransport};
 use marbhttp_h3::{H3Config, H3TransportDriver};
 
+pub fn wt_cfg(max_sessions: u64) -> H3Config {
+    H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(max_sessions)
+}
+
 pub fn wt_req_hdrs<'a>(authority: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 5] {
     [(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", authority), (b":path", path)]
 }
