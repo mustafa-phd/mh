@@ -3677,7 +3677,7 @@ pub use deflate::{CompressionLevel, DeflateEncoder, GzipEncoder, ZlibEncoder};
 mod std_io {
     use std::io::{self, ErrorKind, Read, Write};
 
-    use super::{CodecError, ContentEncodingDecoder, StreamCodec};
+    use super::{CodecError, CodecProgress, ContentEncodingDecoder, StreamCodec};
     use crate::io::SpillBuf;
 
     const MAX_STALLED_INPUT_BYTES: usize = 64 * 1024;
@@ -3730,22 +3730,27 @@ mod std_io {
             }
         }
 
-        /// Finalizes the codec stream (flushing all pending compressed/decoded bytes and trailers), flushes the underlying writer, and returns `W`.
-        pub fn finish(mut self) -> io::Result<W> {
+        fn drain_loop(&mut self, stall_kind: ErrorKind, mut step: impl FnMut(&mut C, &mut [u8]) -> Result<CodecProgress, CodecError>) -> io::Result<()> {
             self.ensure_out();
             loop {
-                let p = self.codec.process(&[], &mut self.out, true).map_err(invalid_data)?;
+                let p = step(&mut self.codec, &mut self.out).map_err(invalid_data)?;
                 if p.produced > 0 {
                     self.writer.write_all(&self.out[..p.produced])?;
                 }
                 if p.finished {
-                    self.writer.flush()?;
-                    return Ok(self.writer);
+                    return Ok(());
                 }
                 if p.produced == 0 {
-                    return Err(io::Error::new(ErrorKind::UnexpectedEof, CodecError::UnexpectedEof));
+                    return Err(io::Error::new(stall_kind, CodecError::UnexpectedEof));
                 }
             }
+        }
+
+        /// Finalizes the codec stream (flushing all pending compressed/decoded bytes and trailers), flushes the underlying writer, and returns `W`.
+        pub fn finish(mut self) -> io::Result<W> {
+            self.drain_loop(ErrorKind::UnexpectedEof, |c, out| c.process(&[], out, true))?;
+            self.writer.flush()?;
+            Ok(self.writer)
         }
     }
 
@@ -3771,19 +3776,7 @@ mod std_io {
 
         fn flush(&mut self) -> io::Result<()> {
             if !self.codec.is_finished() {
-                self.ensure_out();
-                loop {
-                    let p = self.codec.sync_flush(&mut self.out).map_err(invalid_data)?;
-                    if p.produced > 0 {
-                        self.writer.write_all(&self.out[..p.produced])?;
-                    }
-                    if p.finished {
-                        break;
-                    }
-                    if p.produced == 0 {
-                        return Err(io::Error::new(ErrorKind::WriteZero, CodecError::UnexpectedEof));
-                    }
-                }
+                self.drain_loop(ErrorKind::WriteZero, |c, out| c.sync_flush(out))?;
             }
             self.writer.flush()
         }
@@ -3922,18 +3915,27 @@ mod std_io {
                 }
             }
         }
+        fn prepare_read(&mut self) -> io::Result<bool> {
+            if let Some(e) = self.latched_err {
+                return Err(Self::latched_io_error(e));
+            }
+            if self.codec.is_finished() {
+                self.check_trailing_eof()?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
     }
 
     impl<R: Read, C: StreamCodec, const BUF: usize> Read for CodecReader<R, C, BUF> {
         fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-            if let Some(e) = self.latched_err {
-                return Err(Self::latched_io_error(e));
-            }
             if out.is_empty() {
+                if let Some(e) = self.latched_err {
+                    return Err(Self::latched_io_error(e));
+                }
                 return Ok(0);
             }
-            if self.codec.is_finished() {
-                self.check_trailing_eof()?;
+            if self.prepare_read()? {
                 return Ok(0);
             }
             let (produced, finished) = self.step_read(out)?;
@@ -3944,11 +3946,7 @@ mod std_io {
         }
 
         fn read_to_end(&mut self, out: &mut alloc::vec::Vec<u8>) -> io::Result<usize> {
-            if let Some(e) = self.latched_err {
-                return Err(Self::latched_io_error(e));
-            }
-            if self.codec.is_finished() {
-                self.check_trailing_eof()?;
+            if self.prepare_read()? {
                 return Ok(0);
             }
             let start = out.len();

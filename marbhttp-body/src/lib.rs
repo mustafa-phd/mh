@@ -1534,10 +1534,16 @@ pub trait BodyPolicy: Copy {
 }
 #[inline(always)]
 fn mask32(c: &[u8; 32], f: impl Fn(u8) -> bool) -> u32 {
-    let (mut m, mut i) = (0u32, 0);
+    let mut flags = [0u8; 32];
+    let mut i = 0;
     while i < 32 {
-        m |= u32::from(f(c[i])) << i;
+        flags[i] = u8::from(f(c[i]));
         i += 1;
+    }
+    let (mut m, mut j) = (0u32, 0);
+    while j < 32 {
+        m |= (flags[j] as u32) << j;
+        j += 1;
     }
     m
 }
@@ -1843,12 +1849,12 @@ pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize
             lim.len() - 32 + m1.trailing_zeros() as usize
         };
         let col = if CHECK_CTL {
-            let (c0_lo, c0_rest) = c0.split_first_chunk::<16>()?;
+            let c0_lo = c0.first_chunk::<16>()?;
             let c = mask16(c0_lo, |b| !is_common_hdr_byte(b)).trailing_zeros() as usize;
             if c > 0 && c <= 16 && c0[c] == b':' {
                 c
             } else if c == 16 {
-                let c0_hi = c0_rest.first_chunk::<16>()?;
+                let c0_hi = c0[16..].first_chunk::<16>()?;
                 let c2 = 16 + mask16(c0_hi, |b| !is_common_hdr_byte(b)).trailing_zeros() as usize;
                 if c2 < 32 && c0[c2] == b':' {
                     c2
@@ -1877,12 +1883,12 @@ pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize
     } else {
         scan_short_trailer_line::<CHECK_CTL>(lim)?
     };
-    if eol > max_line || col == 0 || col > max_name {
+    if col == 0 || (col > 16 && col > max_name) || (max_name < 16 && col > max_name) {
         return None;
     }
-    let after = if starts_with_crlf(&rem[eol..]) {
+    let after = if rem.get(eol..eol + 2) == Some(b"\r\n") {
         eol + 2
-    } else if !strict_crlf && rem[eol] == b'\n' {
+    } else if !strict_crlf && rem.get(eol) == Some(&b'\n') {
         eol + 1
     } else {
         return None;
@@ -1900,7 +1906,7 @@ pub fn find_colon_swar(s: &[u8]) -> usize {
 pub fn scan_trailers_block<'a, const HAS_CB: bool, const CHECK_CTL: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(
     buf: &'a [u8], (pos, cnt, lim, rem_bytes): (usize, usize, usize, usize), strict_crlf: bool, (max_trailers, max_line, max_name): (usize, usize, usize), mut check_name: F, mut on_trl: T,
 ) -> FastTrailerScan {
-    let Some(s) = strict_crlf.then(|| buf.get(pos..)).flatten() else {
+    let Some(s) = (strict_crlf && max_name >= 16).then(|| buf.get(pos..)).flatten() else {
         return FastTrailerScan::Partial { pos, count: cnt, bytes: 0 };
     };
     let (max_consumed, mut cur, mut count) = (lim.saturating_sub(pos), 0usize, cnt);
@@ -1918,12 +1924,13 @@ pub fn scan_trailers_block<'a, const HAS_CB: bool, const CHECK_CTL: bool, F: FnM
             break;
         }
         let Some((col, eol, line_len)) = scan_trailer_line_fast::<CHECK_CTL>(rem, max_line, max_name, true) else { break };
-        if cur + line_len > hard_end || !check_name(&rem[..col]) {
+        let Some(name) = rem.get(..col) else { break };
+        if cur + line_len > hard_end || !check_name(name) {
             break;
         }
         count += 1;
         if HAS_CB {
-            on_trl(Trailer { name: &rem[..col], value: trim_ows(&rem[col + 1..eol]) });
+            on_trl(Trailer { name, value: trim_ows(&rem[col + 1..eol]) });
         }
         cur += line_len;
     }
@@ -1942,19 +1949,20 @@ pub fn scan_standalone_trailers_fast<'a, const HAS_CB: bool, const CHECK_CTL: bo
 pub fn scan_standalone_trailers_fast_fold<'a, const HAS_CB: bool, const CHECK_CTL: bool, B, F: FnMut(&[u8]) -> bool, T: FnMut(B, Trailer<'a>) -> B>(
     raw: &'a [u8], strict_crlf: bool, (max_trailers, max_line, max_name, max_total_bytes): (usize, usize, usize, usize), mut check_name: F, mut init: B, mut on_trl: T,
 ) -> (usize, usize, B) {
-    if !strict_crlf || raw.is_empty() || raw.len() > max_total_bytes {
+    if !strict_crlf || max_name < 16 || raw.is_empty() || raw.len() > max_total_bytes {
         return (0, 0, init);
     }
     let (mut cur, mut count) = (0usize, 0usize);
     while cur < raw.len() && count < max_trailers {
         let rem = &raw[cur..];
         let Some((col, eol, line_len)) = scan_trailer_line_fast::<CHECK_CTL>(rem, max_line, max_name, true) else { break };
-        if !check_name(&rem[..col]) {
+        let Some(name) = rem.get(..col) else { break };
+        if !check_name(name) {
             break;
         }
         count += 1;
         if HAS_CB {
-            init = on_trl(init, Trailer { name: &rem[..col], value: trim_ows(&rem[col + 1..eol]) });
+            init = on_trl(init, Trailer { name, value: trim_ows(&rem[col + 1..eol]) });
         }
         cur += line_len;
     }
@@ -2638,14 +2646,14 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
         while let Some((sz_raw, hdr, n_hex_raw, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext_total)) {
             let (n_hex, sz) = (n_hex_raw & 7, sz_raw & 0xFFFF);
             let (end, step_cur) = (hdr + sz, hdr + sz + 2);
-            if step_cur > rem.len() || !starts_with_crlf(&rem[end..]) {
+            if step_cur > rem.len() {
                 break;
             }
             if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) {
                 return Err(E::from(BE::OverheadTooLarge));
             }
-            rem_ext_total -= ext_used;
             if let Some(m) = UniformChunkMatcher::try_new::<CHK>(rem, n_hex, sz, (buf.len() - rem.len()) as u64, mb - rem_max) {
+                rem_ext_total -= ext_used;
                 let (p0, step) = (m.p0, m.step);
                 let (step4, step8, o1, o2, o3) = (step * 4, step * 8, step, step * 2, step * 3);
                 macro_rules! emit4 {
@@ -2694,16 +2702,15 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
                         rem = &rem[o2..];
                     }
                 }
-                while rem.len() >= step + 2 {
+                if rem.len() >= step + 2 {
                     let s0 = &rem[..step];
-                    if !m.matches1(s0) {
-                        break;
+                    if m.matches1(s0) {
+                        if CHK {
+                            rem_max -= sz as u64;
+                        }
+                        on_data(&s0[p0..step]);
+                        rem = &rem[step..];
                     }
-                    if CHK {
-                        rem_max -= sz as u64;
-                    }
-                    on_data(&s0[p0..step]);
-                    rem = &rem[step..];
                 }
                 let pos = buf.len() - rem.len();
                 if UniformChunkMatcher::match_crlf_zero_end::<CHK, E>(rem, pos as u64, mb - rem_max)? {
@@ -2722,6 +2729,10 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
                     }
                 }
             } else {
+                if !starts_with_crlf(&rem[end..]) {
+                    break;
+                }
+                rem_ext_total -= ext_used;
                 if CHK {
                     rem_max -= sz as u64;
                 }
