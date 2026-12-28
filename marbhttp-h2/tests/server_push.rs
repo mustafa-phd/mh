@@ -520,3 +520,86 @@ fn server_push_reserved_stream_windows_sync_on_activation() {
     }
     assert_eq!((cli.stream_recv_window(p2), cli.stream_recv_window(p4)), (Some(100_000), Some(100_500)));
 }
+
+#[test]
+fn server_push_reserved_local_rejects_window_update_and_detects_activation_overflow() {
+    let (mut cli, mut srv) = handshake_push_enabled();
+    let sid = open_get_request(&mut cli, &mut srv, b"win.example", b"/");
+    let mut wire = Vec::new();
+    let p2 = srv.send_push_promise(sid, &get_hdrs(b"win.example", b"/p2"), &mut wire).unwrap();
+    let p4 = srv.send_push_promise(sid, &get_hdrs(b"win.example", b"/p4"), &mut wire).unwrap();
+    let mut pos = 0;
+    while pos < wire.len() {
+        let (_, n) = cli.feed_frame(&wire[pos..]).unwrap();
+        pos += n;
+    }
+    assert_eq!((srv.stream_state(p2), cli.stream_state(p2)), (StreamState::ReservedLocal, StreamState::ReservedRemote));
+
+    // RFC 9113 §5.1: server MUST NOT send WINDOW_UPDATE on a ReservedLocal stream, and doing so
+    // must not corrupt the stashed base_remote_iws.
+    wire.clear();
+    assert_eq!(srv.send_window_update(p2, 4096, &mut wire), Err(H2Error::ProtocolError));
+    assert!(wire.is_empty());
+    assert_eq!(srv.replenish_recv_window(p2, 4096), Err(H2Error::ProtocolError));
+    assert!(wire.is_empty());
+
+    // Client raises SETTINGS_INITIAL_WINDOW_SIZE to 80_000 and server ACKs it.
+    wire.clear();
+    cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 80_000 }], &mut wire).unwrap();
+    let mut ack = Vec::new();
+    srv.feed_frame_into(&wire, &mut ack).unwrap();
+    cli.feed_frame(&ack).unwrap();
+
+    // Opening p2 must produce exact send_window = 80_000 (not corrupted by the rejected WINDOW_UPDATE).
+    wire.clear();
+    srv.send_response(p2, STATUS_200, false, &mut wire).unwrap();
+    assert_eq!(srv.stream_send_window(p2), Some(80_000));
+    cli.feed_frame(&wire).unwrap();
+    assert_eq!(cli.stream_recv_window(p2), Some(80_000));
+
+    // Overflow check on ReservedLocal activation: client sends huge WINDOW_UPDATE on p4 while reserved,
+    // then raises SETTINGS_INITIAL_WINDOW_SIZE so activation delta overflows MAX_WINDOW_SIZE (2^31 - 1).
+    let max_win: u32 = (1u32 << 31) - 1;
+    let inc = max_win - 80_000;
+    wire.clear();
+    cli.send_window_update(p4, inc, &mut wire).unwrap();
+    srv.feed_frame(&wire).unwrap();
+
+    wire.clear();
+    cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 90_000 }], &mut wire).unwrap();
+    ack.clear();
+    srv.feed_frame_into(&wire, &mut ack).unwrap();
+    cli.feed_frame(&ack).unwrap();
+
+    // Server activating p4 (end_stream=false) must fail transactionally with WindowOverflow instead of clamping.
+    wire.clear();
+    assert_eq!(srv.send_response(p4, STATUS_200, false, &mut wire), Err(H2Error::WindowOverflow));
+    assert!(wire.is_empty());
+    assert_eq!(srv.stream_state(p4), StreamState::ReservedLocal);
+
+    // Overflow check on ReservedRemote activation: push p6, client sends WINDOW_UPDATE to max_win - 90_000,
+    // then client raises its local IWS to 100_000, and server sends HEADERS on p6 -> client must return WindowOverflow.
+    let mut cli2 = H2Connection::new(H2Config::new().with_role(marbhttp_h2::H2Role::Client).with_enable_push(true).with_require_preface(false));
+    let mut srv2 = H2Connection::new(H2Config::new().with_enable_push(true).with_require_preface(false));
+    let mut w2 = Vec::new();
+    cli2.send_settings(&[Setting { id: SettingId::EnablePush, value: 1 }], &mut w2).unwrap();
+    let mut a2 = Vec::new();
+    srv2.feed_frame_into(&w2, &mut a2).unwrap();
+    cli2.feed_frame(&a2).unwrap();
+    let s1 = open_get_request(&mut cli2, &mut srv2, b"win2.example", b"/");
+    w2.clear();
+    let p6 = srv2.send_push_promise(s1, &get_hdrs(b"win2.example", b"/p6"), &mut w2).unwrap();
+    cli2.feed_frame(&w2).unwrap();
+    // Client sends WINDOW_UPDATE on p6 (ReservedRemote) bringing recv_window to max_win - 10,
+    // without forwarding it to server (or forwarding to server with smaller delta), then raises local IWS by +1000.
+    w2.clear();
+    cli2.send_window_update(p6, max_win - 65_535 - 10, &mut w2).unwrap();
+    w2.clear();
+    cli2.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 66_535 }], &mut w2).unwrap();
+    a2.clear();
+    srv2.feed_frame_into(&w2, &mut a2).unwrap();
+    cli2.feed_frame(&a2).unwrap();
+    w2.clear();
+    srv2.send_response(p6, STATUS_200, false, &mut w2).unwrap();
+    assert_eq!(cli2.feed_frame(&w2), Err(H2Error::WindowOverflow));
+}

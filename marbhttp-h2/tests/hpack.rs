@@ -7,7 +7,7 @@ use marbhttp_h2::{
     encode_int, encode_settings, huffman_encode_into, validate_h2_request, validate_h2_trailers, ByteSink, DynamicTable, H2Config, H2Connection, H2Error, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder,
     IndexingMode, RequestHead, RequestMethod, ResponseHead, Setting, SettingId, SliceSink, StreamPriority,
 };
-use marbhttp_header_secure::{SecureConfig, SecureError};
+use marbhttp_header_secure::{HeaderMap, SecureConfig, SecureError, SinkOverflow};
 
 fn decode_req(block: &[u8]) -> HeaderBlockScratch {
     let (mut dec, mut sc) = (HpackDecoder::default(), HeaderBlockScratch::new());
@@ -947,7 +947,7 @@ fn hpack_p0_four_header_literal_path_and_authority_tail_fast_req_spans() {
     }
     // Invalid :path tail -> valid :path tail transition must reload fast_req cleanly
     rt_decode(&mut enc, &mut dec, &mut sc, &get4(b"api.example.com", b"//double-slash-invalid"));
-    assert!(validate_h2_request(&sc, &sec).is_err());
+    assert_eq!(validate_h2_request(&sc, &sec), Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)));
     rt_decode(&mut enc, &mut dec, &mut sc, &get4(b"api.example.com", b"/ok"));
     assert_eq!(validate_h2_request(&sc, &sec).unwrap().path(&sc), Some(b"/ok".as_slice()));
 
@@ -960,7 +960,7 @@ fn hpack_p0_four_header_literal_path_and_authority_tail_fast_req_spans() {
     }
     let too_long_path = b"/this-path-exceeds-twenty-four-bytes";
     rt_decode(&mut enc_mt, &mut dec_mt, &mut sc_mt, &get4(b"api.example.com", too_long_path));
-    assert!(validate_h2_request(&sc_mt, &strict_sec).is_err());
+    assert_eq!(validate_h2_request(&sc_mt, &strict_sec), Err(H2Error::HeaderSecurity(SecureError::TargetTooLarge)));
     rt_decode(&mut enc_mt, &mut dec_mt, &mut sc_mt, &get4(b"api.example.com", b"/short"));
     assert_eq!(validate_h2_request(&sc_mt, &strict_sec).unwrap().path(&sc_mt), Some(b"/short".as_slice()));
 
@@ -973,7 +973,7 @@ fn hpack_p0_four_header_literal_path_and_authority_tail_fast_req_spans() {
         assert_eq!((stream_id, head.path(srv.header_scratch()), head.authority(srv.header_scratch())), (sid, Some(p), Some(b"conn.example".as_slice())));
     }
     let over_frame = hdr_f(11, true, true, &enc_headers(&get4(b"conn.example", too_long_path), 0));
-    assert!(srv.feed_frame(&over_frame).is_err());
+    assert_eq!(srv.feed_frame(&over_frame), Err(H2Error::HeaderSecurity(SecureError::TargetTooLarge)));
 
     // 4-header requests with literal :authority tail (shorter, longer, invalid->valid, reused H2Connection)
     fn auth_tail<'a>(path: &'a [u8], auth: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
@@ -987,7 +987,7 @@ fn hpack_p0_four_header_literal_path_and_authority_tail_fast_req_spans() {
         assert_eq!((head.authority(&sc_a), head.path(&sc_a)), (Some(a), Some(b"/v1/auth-tail".as_slice())));
     }
     rt_decode(&mut enc_a, &mut dec_a, &mut sc_a, &auth_tail(b"/v1/auth-tail", b"bad host name"));
-    assert!(validate_h2_request(&sc_a, &sec).is_err());
+    assert_eq!(validate_h2_request(&sc_a, &sec), Err(H2Error::HeaderSecurity(SecureError::MalformedHost)));
     rt_decode(&mut enc_a, &mut dec_a, &mut sc_a, &auth_tail(b"/v1/auth-tail", b"ok.example.com"));
     assert_eq!(validate_h2_request(&sc_a, &sec).unwrap().authority(&sc_a), Some(b"ok.example.com".as_slice()));
 
@@ -1106,16 +1106,155 @@ fn hpack_varied_path_tail_mid_prefix_huffman_fallback_and_sink_overflow_parity()
     assert_eq!(enc_tx.encode_into_slice(&hdrs, &mut tiny), None);
     assert_eq!(enc_tx.dynamic_table().len(), 0);
     let mut tiny_sink = SliceSink::new(&mut tiny);
-    assert!(enc_tx.encode_into_sink(&hdrs, &mut tiny_sink).is_err());
+    assert_eq!(enc_tx.encode_into_sink(&hdrs, &mut tiny_sink), Err(SinkOverflow));
     assert_eq!((tiny_sink.len(), enc_tx.dynamic_table().len()), (0, 0));
     let mode_hdrs = [(b"x-mode-hdr".as_slice(), b"mode-value-123456".as_slice(), IndexingMode::Indexed)];
-    assert!(enc_tx.encode_headers_with_modes_into_sink(&mode_hdrs, &mut tiny_sink).is_err());
+    assert_eq!(enc_tx.encode_headers_with_modes_into_sink(&mode_hdrs, &mut tiny_sink), Err(SinkOverflow));
     assert_eq!((tiny_sink.len(), enc_tx.dynamic_table().len()), (0, 0));
-    assert!(enc_tx.encode_never_indexed_into_sink(b"authorization", b"Bearer secret-token-value", &mut tiny_sink).is_err());
+    assert_eq!(enc_tx.encode_never_indexed_into_sink(b"authorization", b"Bearer secret-token-value", &mut tiny_sink), Err(SinkOverflow));
     assert_eq!(tiny_sink.len(), 0);
     // Full buffer succeeds and decodes identically
     let mut full = [0u8; 256];
     let n = enc_tx.encode_into_slice(&hdrs, &mut full).unwrap();
     dec_tx.decode_into(&full[..n], &mut sc_tx, 65_536).unwrap();
     assert_scratch_eq(&sc_tx, &hdrs);
+}
+
+#[test]
+fn hpack_p1_aborted_varied_match_clears_scratch_no_corruption() {
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(0);
+    let slot_a = get5(b"alpha.example.com", b"/v1/alpha", b"x-req-id", b"aaa-001");
+    let slot_b = get5(b"beta.example.com", b"/v1/beta", b"x-req-id", b"bbb-001");
+    // Admit both slot_a and slot_b into the decoder block cache.
+    for _ in 0..3 {
+        rt_decode(&mut enc, &mut dec, &mut sc, &slot_a);
+        assert_scratch_eq(&sc, &slot_a);
+    }
+    for _ in 0..3 {
+        rt_decode(&mut enc, &mut dec, &mut sc, &slot_b);
+        assert_scratch_eq(&sc, &slot_b);
+    }
+    // Re-decode slot_a so scratch.block_stamp == slot_a.stamp.
+    rt_decode(&mut enc, &mut dec, &mut sc, &slot_a);
+    assert_scratch_eq(&sc, &slot_a);
+
+    // Now decode a varied-tail variant of slot_b whose value exceeds FIELD_BLOCK_INLINE_BUF (384B),
+    // forcing try_decode_varied_at to overwrite parts.buf/parts.headers from slot_b and then abort (Ok(false)).
+    let huge_val = vec![b'z'; 420];
+    let slot_b_overflow = get5(b"beta.example.com", b"/v1/beta", b"x-req-id", &huge_val);
+    rt_decode(&mut enc, &mut dec, &mut sc, &slot_b_overflow);
+    assert_scratch_eq(&sc, &slot_b_overflow);
+
+    // Immediately decode a varied-tail variant of slot_a AND exact slot_a: must never observe slot_b data.
+    let slot_a_varied = get5(b"alpha.example.com", b"/v1/alpha", b"x-req-id", b"aaa-002");
+    rt_decode(&mut enc, &mut dec, &mut sc, &slot_a_varied);
+    assert_scratch_eq(&sc, &slot_a_varied);
+    rt_decode(&mut enc, &mut dec, &mut sc, &slot_a);
+    assert_scratch_eq(&sc, &slot_a);
+
+    // Also test abort when max_header_list_size is exceeded inside try_decode_varied_at / try_decode_tail_fast:
+    // scratch must be cleared so subsequent slot_a decode does not skip copying.
+    let slot_b_med = get5(b"beta.example.com", b"/v1/beta", b"x-req-id", b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let wire_b_med = enc_headers(&slot_b_med, 0);
+    assert_eq!(dec.decode_into(&wire_b_med, &mut sc, 210), Err(H2Error::HeaderListTooLarge));
+    rt_decode(&mut enc, &mut dec, &mut sc, &slot_a_varied);
+    assert_scratch_eq(&sc, &slot_a_varied);
+    rt_decode(&mut enc, &mut dec, &mut sc, &slot_a);
+    assert_scratch_eq(&sc, &slot_a);
+}
+
+#[test]
+fn hpack_p1_alternating_8_blocks_lifted_browser_caps_and_outbound_headermap() {
+    let sec = SecureConfig::new();
+    // 1. 8 alternating blocks through HpackEncoder, HpackDecoder, and H2Connection::feed_frame
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut cli = H2Connection::new(H2Config::new().with_role(marbhttp_h2::H2Role::Client).with_require_preface(false));
+    let mut wire = Vec::new();
+    for round in 0..4u32 {
+        for idx in 0..8u32 {
+            let auth = format!("svc-{idx}.example.com");
+            let path = format!("/v1/resource/{idx}/items");
+            let route = format!("route-{idx}");
+            let hdrs = get5(auth.as_bytes(), path.as_bytes(), b"x-route", route.as_bytes());
+            rt_decode(&mut enc, &mut dec, &mut sc, &hdrs);
+            assert_scratch_eq(&sc, &hdrs);
+            wire.clear();
+            let sid = cli.send_request(&hdrs, true, &mut wire).unwrap();
+            let (H2Event::RequestHeaders { stream_id, head, end_stream: true }, _) = srv.feed_frame(&wire).unwrap() else {
+                panic!("expected RequestHeaders at round={round} idx={idx}");
+            };
+            assert_eq!((stream_id, head.authority(srv.header_scratch()), head.path(srv.header_scratch())), (sid, Some(auth.as_bytes()), Some(path.as_bytes())));
+        }
+    }
+
+    // 2. Realistic browser/API headers (>12 headers, >384B decoded, >16B names, >48B values)
+    let ua = b"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+    let cookie = b"session_id=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U; theme=dark";
+    let authz = b"Bearer eyJhbGciOiJSUzI1NiIsImtpZCI6ImtleS0xIn0.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJzdWIiOiJ1c2VyLTQyIn0.sig";
+    let browser_hdrs: &[(&[u8], &[u8])] = &[
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":authority", b"app.example.com"),
+        (b":path", b"/api/v2/dashboard/summary?org=acme&include=metrics,alerts,billing"),
+        (b"user-agent", ua),
+        (b"accept", b"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"),
+        (b"accept-language", b"en-US,en;q=0.9,de;q=0.8"),
+        (b"accept-encoding", b"gzip, deflate, br, zstd"),
+        (b"cookie", cookie),
+        (b"authorization", authz),
+        (b"if-modified-since", b"Wed, 21 Oct 2015 07:28:00 GMT"),
+        (b"cache-control", b"max-age=0"),
+        (b"sec-fetch-dest", b"document"),
+        (b"sec-fetch-mode", b"navigate"),
+        (b"sec-fetch-site", b"same-origin"),
+        (b"x-forwarded-proto-custom", b"https"),
+    ];
+    let (mut benc, mut bdec, mut bsc) = enc_dec_sc(4096);
+    for _ in 0..4 {
+        let w = rt_decode(&mut benc, &mut bdec, &mut bsc, browser_hdrs);
+        assert!(!w.is_empty());
+        assert_scratch_eq(&bsc, browser_hdrs);
+        let head = validate_h2_request(&bsc, &sec).unwrap();
+        assert_eq!(head.authority(&bsc), Some(b"app.example.com".as_slice()));
+    }
+
+    // 3. Outbound H2Connection::send_request_head & send_response_head (HeaderMap warm direct + block cache)
+    let mut hm_req = HeaderMap::new();
+    for &(k, v) in &browser_hdrs[4..] {
+        hm_req.append(k, v).unwrap();
+    }
+    let req_head = RequestHead::new(b"GET", b"/api/v2/dashboard/summary?org=acme&include=metrics,alerts,billing").unwrap().with_headers(hm_req);
+    let mut hm_resp = HeaderMap::new();
+    hm_resp.append(b"content-type", b"application/json; charset=utf-8").unwrap();
+    hm_resp.append(b"cache-control", b"private, max-age=60, must-revalidate").unwrap();
+    hm_resp.append(b"etag", b"\"v2-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"").unwrap();
+    hm_resp.append(b"x-request-trace-id", b"trace-0192837465abcdef-9988776655443322").unwrap();
+    let resp_head = ResponseHead::new(200).unwrap().with_headers(hm_resp);
+
+    let mut c2 = H2Connection::new(H2Config::new().with_role(marbhttp_h2::H2Role::Client).with_require_preface(false));
+    let mut s2 = H2Connection::new(H2Config::new().with_require_preface(false));
+    for _ in 0..4 {
+        wire.clear();
+        let sid = c2.send_request_head(&req_head, b"https", Some(b"app.example.com"), true, &mut wire).unwrap();
+        let (H2Event::RequestHeaders { stream_id, head, end_stream: true }, _) = s2.feed_frame(&wire).unwrap() else {
+            panic!("expected RequestHeaders");
+        };
+        assert_eq!((stream_id, head.authority(s2.header_scratch()), head.header_count), (sid, Some(b"app.example.com".as_slice()), browser_hdrs.len()));
+
+        wire.clear();
+        s2.send_response_head(sid, &resp_head, true, &mut wire).unwrap();
+        let (H2Event::Response { stream_id: rsid, head: rhead, end_stream: true }, _) = c2.feed_frame(&wire).unwrap() else {
+            panic!("expected Response");
+        };
+        assert_eq!((rsid, rhead.status, rhead.header_count), (sid, 200, 5));
+    }
+
+    // 4. Cached outbound block still enforces peer SETTINGS_MAX_HEADER_LIST_SIZE if peer lowers it
+    let mut settings_wire = Vec::new();
+    encode_settings(&[Setting { id: SettingId::MaxHeaderListSize, value: 128 }], &mut settings_wire).unwrap();
+    c2.feed_frame(&settings_wire).unwrap();
+    wire.clear();
+    assert_eq!(c2.send_request_head(&req_head, b"https", Some(b"app.example.com"), true, &mut wire), Err(H2Error::HeaderListTooLarge));
+    assert!(wire.is_empty());
 }
