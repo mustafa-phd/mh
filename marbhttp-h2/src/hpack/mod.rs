@@ -52,7 +52,7 @@ pub(super) const STATIC_ARENA_LEN: usize = {
     }
     s
 };
-const STATIC_PACKED_BYTES: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = {
+pub(super) const STATIC_PACKED_BUF: &[u8] = &{
     let (mut buf, mut off, mut i) = ([0u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD], 0usize, 0usize);
     while i < STATIC_RAW.len() {
         let ((k, v), mut j, mut m) = (STATIC_RAW[i], 0usize, 0usize);
@@ -69,7 +69,6 @@ const STATIC_PACKED_BYTES: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = {
     }
     buf
 };
-pub(super) static STATIC_PACKED_BUF: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = STATIC_PACKED_BYTES;
 pub(super) static STATIC_META_U32: [u32; 64] = {
     let (mut m, mut off, mut i) = ([0u32; 64], 0usize, 1usize);
     while i <= STATIC_RAW.len() {
@@ -97,7 +96,7 @@ pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
     while i < 61 {
         let (k, v) = STATIC_RAW[i];
         let (nl, vl) = (k.len(), v.len());
-        t[i] = (STATIC_PACKED_BYTES.split_at(off).1.split_at(nl).0, STATIC_PACKED_BYTES.split_at(off + nl).1.split_at(vl).0);
+        t[i] = (STATIC_PACKED_BUF.split_at(off).1.split_at(nl).0, STATIC_PACKED_BUF.split_at(off + nl).1.split_at(vl).0);
         off += nl + vl;
         i += 1;
     }

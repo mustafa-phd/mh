@@ -648,10 +648,14 @@ pub(crate) fn encode_settings_with_dyn(settings: &[Setting], out: &mut dyn ByteS
 pub(crate) fn encode_settings_unchecked(settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     encode_settings_with_dyn(settings, out, &mut |_| Ok(()))
 }
+#[inline(never)]
+fn encode_settings_dyn(settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    encode_settings_with_dyn(settings, out, &mut |s| s.validate())
+}
 #[doc = "Encodes a slice of [`Setting`] parameters into a `SETTINGS` frame on any [`ByteSink`]."]
 #[inline(always)]
 pub fn encode_settings(settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-    encode_settings_with_dyn(settings, &mut as_dyn_sink(out), &mut |s| s.validate())
+    encode_settings_dyn(settings, &mut as_dyn_sink(out))
 }
 
 #[inline(always)]
@@ -699,10 +703,14 @@ pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>
     let (ty, value, total) = capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?;
     Ok((make_capsule(ty, value), total))
 }
-#[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."]
-#[inline]
-pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H2Error> {
+#[inline(never)]
+fn encode_capsule_dyn(capsule: &Capsule<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     capsule::encode_raw_capsule_parts(capsule.capsule_type(), &[], capsule.payload(), out).map_err(map_capsule_err)
+}
+#[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."]
+#[inline(always)]
+pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H2Error> {
+    encode_capsule_dyn(capsule, &mut as_dyn_sink(out))
 }
 #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental HTTP/2 `DATA` slices."]
 #[derive(Clone, Debug)]

@@ -571,8 +571,26 @@ pub mod frame {
         for &o in origins {
             plen = plen.checked_add(2 + u16::try_from(o.len()).map_err(|_| H3Error::FrameError)? as u64).ok_or(H3Error::FrameTooLarge)?;
         }
+        let mut hdr = [0u8; 16];
+        let mut hdr_sink = marbhttp_header_secure::SliceSink::new(&mut hdr);
+        let hlen = H3FrameHeader { frame_type: H3FrameType::Origin, length: plen }.encode(&mut hdr_sink)?;
+        let total = usize::try_from(plen).ok().and_then(|p| hlen.checked_add(p)).ok_or(H3Error::FrameTooLarge)?;
+        out.reserve(total);
+        if let Some(dst) = out.try_claim_slice(total) {
+            dst[..hlen].copy_from_slice(&hdr[..hlen]);
+            let mut off = hlen;
+            for &o in origins {
+                dst[off..off + 2].copy_from_slice(&(o.len() as u16).to_be_bytes());
+                off += 2;
+                if !o.is_empty() {
+                    dst[off..off + o.len()].copy_from_slice(o);
+                    off += o.len();
+                }
+            }
+            return Ok(total);
+        }
         crate::write_atomic(out, |out| {
-            H3FrameHeader { frame_type: H3FrameType::Origin, length: plen }.encode(out)?;
+            out.try_extend_from_slice(&hdr[..hlen])?;
             for &o in origins {
                 out.try_extend_from_slice(&(o.len() as u16).to_be_bytes())?;
                 if !o.is_empty() {
@@ -992,12 +1010,16 @@ pub mod frame {
         bail_if!(ty > MAX_VARINT, H3Error::VarIntOverflow);
         Ok((ty, prefix_len, payload))
     }
-    #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."]
-    #[inline]
-    pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> {
+    #[inline(never)]
+    fn encode_capsule_dyn(capsule: &Capsule<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         let mut varint_buf = [0u8; 8];
         let (ty, prefix_len, payload) = capsule_wire_parts(capsule, &mut varint_buf)?;
         marbhttp_header_secure::capsule::encode_raw_capsule_parts(ty, &varint_buf[..prefix_len], payload, out).map_err(map_capsule_err)
+    }
+    #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."]
+    #[inline(always)]
+    pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> {
+        encode_capsule_dyn(capsule, &mut as_dyn_sink(out))
     }
     #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental `H3Event::Data` slices."]
     #[derive(Clone, Debug)]
