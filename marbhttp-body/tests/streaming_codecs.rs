@@ -773,6 +773,43 @@ mod std_tests {
                 assert!(matches!(nr.next_record(), Err(NdjsonReadError::Ndjson(e)) if e == expected));
             }
         }
+
+        // NdjsonReader::next_record_into_sink with SliceSink / BoundedVecSink / Vec<u8> and clean SinkOverflow recovery.
+        {
+            use marbhttp_body::{BoundedVecSink, SliceSink};
+            let cfg = NdjsonConfig::new().with_allow_trailing_without_lf(true);
+            let wire = b"{\"a\":1}\n{\"long\":\"0123456789\"}\n{\"tail\":\"abcdef\"}";
+            let mut nr = NdjsonReader::<_, 32>::new(Cursor::new(wire.as_slice()), NdjsonDecoder::new(cfg));
+
+            let mut small = [0u8; 8];
+            let mut ss = SliceSink::new(&mut small);
+            assert!(nr.next_record_into_sink(&mut ss).unwrap());
+            assert_eq!(ss.as_slice(), b"{\"a\":1}");
+            assert_eq!(nr.decoder().record_count(), 1);
+
+            // Second record overflows 8-byte SliceSink; state must remain clean and uncorrupted.
+            assert!(matches!(nr.next_record_into_sink(&mut ss), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))));
+            assert!(ss.as_slice().is_empty());
+            assert_eq!(nr.decoder().record_count(), 1);
+
+            // Retry with BoundedVecSink (too small, then large enough) recovers the exact same record.
+            let mut bvec = Vec::new();
+            assert!(matches!(nr.next_record_into_sink(&mut BoundedVecSink::new(&mut bvec, 10)), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))));
+            assert!(bvec.is_empty());
+            assert_eq!(nr.decoder().record_count(), 1);
+            assert!(nr.next_record_into_sink(&mut BoundedVecSink::new(&mut bvec, 32)).unwrap());
+            assert_eq!(bvec, b"{\"long\":\"0123456789\"}");
+            assert_eq!(nr.decoder().record_count(), 2);
+
+            // Final trailing EOF record overflows 8-byte SliceSink; done must NOT latch, retry into Vec succeeds.
+            assert!(matches!(nr.next_record_into_sink(&mut ss), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))));
+            assert_eq!(nr.decoder().record_count(), 2);
+            let mut vec_out = b"stale".to_vec();
+            assert!(nr.next_record_into(&mut vec_out).unwrap());
+            assert_eq!(vec_out, b"{\"tail\":\"abcdef\"}");
+            assert_eq!(nr.decoder().record_count(), 3);
+            assert!(!nr.next_record_into_sink(&mut ss).unwrap());
+        }
     }
 }
 

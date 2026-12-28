@@ -516,8 +516,8 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         *slot = Some(e);
         NdjsonReadError::Ndjson(e)
     }
-    #[doc = "Reads the next record into `out` (clearing and reusing its buffer), returning `Ok(true)` if a record was read or `Ok(false)` at EOF."]
-    pub fn next_record_into(&mut self, out: &mut alloc::vec::Vec<u8>) -> Result<bool, NdjsonReadError> {
+    #[inline(never)]
+    fn next_record_into_sink_dyn(&mut self, out: &mut dyn ByteSink) -> Result<bool, NdjsonReadError> {
         if let Some(e) = self.latched_err {
             return Err(NdjsonReadError::Ndjson(e));
         }
@@ -526,10 +526,15 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         }
         loop {
             self.buf.maybe_reset();
+            let saved = self.decoder.clone();
             match self.decoder.step(self.buf.buffered()).map_err(|e| Self::latch(&mut self.latched_err, e))? {
                 NS::Record { data, consumed } => {
-                    out.clear();
-                    out.extend_from_slice(data);
+                    out.truncate(0);
+                    if out.try_extend_from_slice(data).is_err() {
+                        out.truncate(0);
+                        self.decoder = saved;
+                        return Err(NdjsonReadError::Ndjson(NE::SinkOverflow));
+                    }
                     self.buf.advance(consumed, true);
                     return Ok(true);
                 }
@@ -540,20 +545,36 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
                         other => other,
                     })?;
                     if !refilled {
+                        let saved_eof = self.decoder.clone();
                         let tail = self.decoder.finish_eof(self.buf.buffered()).map_err(|e| Self::latch(&mut self.latched_err, e))?;
-                        self.done = true;
                         if let Some(rec) = tail {
-                            out.clear();
-                            out.extend_from_slice(rec);
+                            out.truncate(0);
+                            if out.try_extend_from_slice(rec).is_err() {
+                                out.truncate(0);
+                                self.decoder = saved_eof;
+                                return Err(NdjsonReadError::Ndjson(NE::SinkOverflow));
+                            }
                             let n = self.buf.buffered().len();
                             self.buf.advance(n, true);
+                            self.done = true;
                             return Ok(true);
                         }
+                        self.done = true;
                         return Ok(false);
                     }
                 }
             }
         }
+    }
+    #[doc = "Reads the next record into any [`ByteSink`] `out` (clearing and reusing it), returning `Ok(true)` if a record was read or `Ok(false)` at EOF.\n\nIf `out` overflows, returns `Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))` without advancing the stream or corrupting reader state, allowing retry with a larger sink."]
+    #[inline(always)]
+    pub fn next_record_into_sink<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<bool, NdjsonReadError> {
+        self.next_record_into_sink_dyn(&mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+    }
+    #[doc = "Reads the next record into `out` (clearing and reusing its buffer), returning `Ok(true)` if a record was read or `Ok(false)` at EOF."]
+    #[inline]
+    pub fn next_record_into(&mut self, out: &mut alloc::vec::Vec<u8>) -> Result<bool, NdjsonReadError> {
+        self.next_record_into_sink(out)
     }
     #[doc = "Reads and returns the next record as an owned `Vec<u8>`, or `Ok(None)` at EOF."]
     pub fn next_record(&mut self) -> Result<Option<alloc::vec::Vec<u8>>, NdjsonReadError> {
