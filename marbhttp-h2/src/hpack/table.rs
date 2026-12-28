@@ -338,12 +338,16 @@ impl HeaderBlockScratch {
         ValidationProvenance { valid_name: p & 0xFFFF, valid_value: (p >> 16) & 0xFFFF, non_forbidden: (p >> 32) & 0xFFFF, valid_pchar: p >> 48 }
     }
 
-    /// Populates a [`marbhttp_header_secure::HeaderMap`] with all non-pseudo regular headers in this scratch buffer.
+    /// Populates a [`marbhttp_header_secure::HeaderMap`] with all non-pseudo regular headers in this scratch buffer, preserving HPACK Never-Indexed flags as sensitive entries.
     #[inline]
     pub fn populate_header_map(&self, map: &mut marbhttp_header_secure::HeaderMap) -> Result<(), H2Error> {
-        for (n, v) in self.iter() {
+        for (n, v, never_indexed) in self.iter_with_never_indexed() {
             if !n.starts_with(b":") {
-                map.append(n, v)?;
+                if never_indexed {
+                    map.append_sensitive(n, v)?;
+                } else {
+                    map.append(n, v)?;
+                }
             }
         }
         Ok(())

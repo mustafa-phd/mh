@@ -94,6 +94,33 @@ impl RemoteSettingsState {
     }
 }
 
+#[inline]
+pub(crate) fn collect_local_settings(config: &super::H2Config, out: &mut [Setting; MAX_SETTINGS_PARAMS]) -> usize {
+    let mut n = 0usize;
+    let mut push = |id, value| {
+        out[n] = Setting { id, value };
+        n += 1;
+    };
+    push(SettingId::HeaderTableSize, config.header_table_size.min(u32::MAX as usize) as u32);
+    if config.role == H2Role::Client {
+        push(SettingId::EnablePush, u32::from(config.enable_push));
+    }
+    for (id, v) in [
+        (SettingId::MaxConcurrentStreams, config.max_concurrent_streams),
+        (SettingId::InitialWindowSize, config.initial_window_size),
+        (SettingId::MaxFrameSize, config.max_frame_size),
+        (SettingId::MaxHeaderListSize, config.max_header_list_size.min(u32::MAX as usize) as u32),
+    ] {
+        push(id, v);
+    }
+    for (cond, id) in [(config.enable_connect_protocol, SettingId::EnableConnectProtocol), (config.no_rfc7540_priorities, SettingId::NoRfc7540Priorities)] {
+        if cond {
+            push(id, 1);
+        }
+    }
+    n
+}
+
 impl H2Connection {
     /// Encodes a `SETTINGS ACK` frame into `out`.
     pub fn send_settings_ack(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
@@ -157,28 +184,8 @@ impl H2Connection {
             self.push_pending_local_settings(PendingLocalSettings::default());
             return Ok(w);
         }
-        let (mut settings, mut n) = ([Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_SETTINGS_PARAMS], 0usize);
-        let mut push = |id, value| {
-            settings[n] = Setting { id, value };
-            n += 1;
-        };
-        push(SettingId::HeaderTableSize, self.config.header_table_size.min(u32::MAX as usize) as u32);
-        if self.config.role == H2Role::Client {
-            push(SettingId::EnablePush, u32::from(self.config.enable_push));
-        }
-        for (id, v) in [
-            (SettingId::MaxConcurrentStreams, self.config.max_concurrent_streams),
-            (SettingId::InitialWindowSize, self.config.initial_window_size),
-            (SettingId::MaxFrameSize, self.config.max_frame_size),
-            (SettingId::MaxHeaderListSize, self.config.max_header_list_size.min(u32::MAX as usize) as u32),
-        ] {
-            push(id, v);
-        }
-        for (cond, id) in [(self.config.enable_connect_protocol, SettingId::EnableConnectProtocol), (self.config.no_rfc7540_priorities, SettingId::NoRfc7540Priorities)] {
-            if cond {
-                push(id, 1);
-            }
-        }
+        let mut settings = [Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_SETTINGS_PARAMS];
+        let n = collect_local_settings(&self.config, &mut settings);
         ensure!(n.checked_add(extensions.len()).is_some_and(|tot| tot <= MAX_SETTINGS_PARAMS), H2Error::ControlFrameLimitExceeded);
         let total = n + extensions.len();
         ensure!(total.checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);

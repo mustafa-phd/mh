@@ -7,7 +7,8 @@ mod common;
 use b64::b64url_no_pad;
 use common::{enc_frame, enc_headers, hdr_f};
 use marbhttp_h2::{
-    decode_http2_settings, encode_settings, parse_frame, Frame, FrameType, H2Config, H2Connection, H2Error, H2Event, H2RequestHead, H2Role, RequestMethod, Setting, SettingId, SliceSink, StreamPriority, StreamState,
+    decode_base64url_no_pad, decode_http2_settings, encode_base64url_no_pad, encode_base64url_no_pad_into, encode_config_http2_settings, encode_http2_settings, encode_settings, parse_frame, Frame, FrameType, H2Config,
+    H2Connection, H2Error, H2Event, H2RequestHead, H2Role, RequestMethod, Setting, SettingId, SliceSink, StreamPriority, StreamState, CLIENT_PREFACE,
 };
 use marbhttp_header_secure::{SecureConfig, SecureError};
 
@@ -392,4 +393,206 @@ fn h2c_upgrade_spill_with_many_connection_hop_tokens_and_seeded_filter() {
     assert!(c1.header_scratch().iter().all(|(k, _)| !k.starts_with(b"x-hop-")));
     assert!(c1.header_scratch().iter().any(|(k, v)| k == b"te" && v == b"trailers"));
     assert!(c1.header_scratch().iter().any(|(k, v)| k == b"x-keep-19" && v == b"keep-val-19-0123456789abcdef"));
+}
+
+#[test]
+fn h2c_client_base64url_and_http2_settings_encode_roundtrip_and_rollback() {
+    for input in [b"".as_slice(), b"a", b"ab", b"abc", b"abcd", b"\xfb\xff\xfe", b"\x00\x10\x83\x10Q\x87 \x92\x8b0\xd3\x8fA\x14\x93QU\x97a\x96\x9b"] {
+        let mut via_vec = Vec::new();
+        let n1 = encode_base64url_no_pad(input, &mut via_vec);
+        let mut via_sink = Vec::new();
+        let n2 = encode_base64url_no_pad_into(input, &mut via_sink).unwrap();
+        assert_eq!((n1, n2, via_vec.as_slice()), (via_vec.len(), via_sink.len(), via_sink.as_slice()));
+        assert_eq!(via_vec, b64url_no_pad(input));
+        assert!(!via_vec.contains(&b'='));
+        let mut decoded = Vec::new();
+        decode_base64url_no_pad(&via_vec, &mut decoded).unwrap();
+        assert_eq!(decoded.as_slice(), input);
+    }
+
+    let mut tiny = [0u8; 3];
+    let mut tiny_sink = SliceSink::new(&mut tiny);
+    assert_eq!(encode_base64url_no_pad_into(b"abc", &mut tiny_sink), Err(H2Error::BufferTooSmall));
+    assert!(tiny_sink.as_slice().is_empty());
+
+    let settings = [
+        Setting { id: SettingId::HeaderTableSize, value: 2048 },
+        Setting { id: SettingId::EnablePush, value: 0 },
+        Setting { id: SettingId::MaxConcurrentStreams, value: 64 },
+        Setting { id: SettingId::InitialWindowSize, value: 131_072 },
+        Setting { id: SettingId::MaxFrameSize, value: 32_768 },
+        Setting { id: SettingId::Unknown(0xF001), value: 99 },
+    ];
+    let mut encoded = Vec::new();
+    let written = encode_http2_settings(&settings, &mut encoded).unwrap();
+    assert_eq!(written, settings.len() * 8);
+    assert_eq!(encoded.len(), written);
+    assert!(!encoded.contains(&b'='));
+
+    let parse_raw_settings = |raw: &[u8]| -> Vec<Setting> {
+        assert_eq!(raw.len() % 6, 0);
+        raw.as_chunks::<6>().0.iter().map(|c| Setting { id: SettingId::from_u16(u16::from_be_bytes([c[0], c[1]])), value: u32::from_be_bytes([c[2], c[3], c[4], c[5]]) }).collect()
+    };
+
+    let mut decoded_raw = Vec::new();
+    decode_http2_settings(&encoded, 16_384, &mut decoded_raw).unwrap();
+    assert_eq!(parse_raw_settings(&decoded_raw).as_slice(), settings.as_slice());
+
+    // Empty settings list encodes to 0 bytes and decodes back to empty.
+    let mut empty_out = Vec::new();
+    assert_eq!(encode_http2_settings(&[], &mut empty_out), Ok(0));
+    decoded_raw.clear();
+    decode_http2_settings(&empty_out, 16_384, &mut decoded_raw).unwrap();
+    assert!(decoded_raw.is_empty());
+
+    // Invalid setting values roll back output cleanly.
+    for (bad_setting, expected) in [
+        (Setting { id: SettingId::EnablePush, value: 2 }, H2Error::ProtocolError),
+        (Setting { id: SettingId::InitialWindowSize, value: 0x8000_0000 }, H2Error::FlowControlError),
+        (Setting { id: SettingId::MaxFrameSize, value: 16_383 }, H2Error::ProtocolError),
+        (Setting { id: SettingId::MaxFrameSize, value: 16_777_216 }, H2Error::ProtocolError),
+    ] {
+        let mut out = b"keep:".to_vec();
+        assert_eq!(encode_http2_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 10 }, bad_setting], &mut out), Err(expected));
+        assert_eq!(out, b"keep:");
+    }
+
+    // SliceSink overflow rolls back cleanly.
+    let mut small_buf = [0u8; 12];
+    let mut small_sink = SliceSink::new(&mut small_buf);
+    assert_eq!(encode_http2_settings(&settings[..2], &mut small_sink), Err(H2Error::BufferTooSmall));
+    assert!(small_sink.as_slice().is_empty());
+
+    // encode_config_http2_settings round-trips all configured local settings.
+    let cfg = H2Config::new()
+        .with_header_table_size(2048)
+        .with_enable_push(false)
+        .with_max_concurrent_streams(64)
+        .with_initial_window_size(131_072)
+        .with_max_frame_size(32_768)
+        .with_max_header_list_size(32_768)
+        .with_enable_connect_protocol(true)
+        .with_no_rfc7540_priorities(true);
+    let mut cfg_b64 = Vec::new();
+    let cfg_len = encode_config_http2_settings(&cfg, &mut cfg_b64).unwrap();
+    assert_eq!(cfg_len, cfg_b64.len());
+    decoded_raw.clear();
+    decode_http2_settings(&cfg_b64, 16_384, &mut decoded_raw).unwrap();
+    let decoded_settings = parse_raw_settings(&decoded_raw);
+    assert!(decoded_settings.contains(&Setting { id: SettingId::HeaderTableSize, value: 2048 }));
+    assert!(decoded_settings.contains(&Setting { id: SettingId::EnablePush, value: 0 }));
+    assert!(decoded_settings.contains(&Setting { id: SettingId::MaxConcurrentStreams, value: 64 }));
+    assert!(decoded_settings.contains(&Setting { id: SettingId::InitialWindowSize, value: 131_072 }));
+    assert!(decoded_settings.contains(&Setting { id: SettingId::MaxFrameSize, value: 32_768 }));
+    assert!(decoded_settings.contains(&Setting { id: SettingId::MaxHeaderListSize, value: 32_768 }));
+    assert!(decoded_settings.contains(&Setting { id: SettingId::EnableConnectProtocol, value: 1 }));
+    assert!(decoded_settings.contains(&Setting { id: SettingId::NoRfc7540Priorities, value: 1 }));
+}
+
+#[test]
+fn h2c_client_upgrade_handshake_stream1_response_and_stream3_followup() {
+    let cli_cfg = H2Config::new().with_header_table_size(2048).with_enable_push(false).with_max_concurrent_streams(64).with_initial_window_size(131_072).with_max_frame_size(32_768);
+    let mut settings_hdr = Vec::new();
+    encode_config_http2_settings(&cli_cfg, &mut settings_hdr).unwrap();
+    let settings_str = core::str::from_utf8(&settings_hdr).unwrap();
+
+    // 1. Client sends HTTP/1.1 Upgrade: h2c request; server accepts via from_h2c_upgrade.
+    let upgrade_req = upg_req("GET", "/upgrade-target", "h2c.example", settings_str, "X-Client: marbhttp\r\n");
+    let (mut srv, req_head, consumed) = H2Connection::from_h2c_upgrade(H2Config::new(), &upgrade_req).unwrap();
+    assert_eq!(consumed, upgrade_req.len());
+    assert_eq!(req_head.path(srv.header_scratch()), Some(b"/upgrade-target".as_slice()));
+    assert_eq!(srv.stream_state(1), StreamState::HalfClosedRemote);
+    assert_eq!(srv.remote_header_table_size(), 2048);
+    assert_eq!(srv.remote_max_concurrent_streams(), Some(64));
+    assert_eq!(srv.remote_initial_window_size(), 131_072);
+    assert_eq!(srv.remote_max_frame_size(), 32_768);
+
+    // 2. After 101 Switching Protocols, client completes h2c upgrade: emits preface + SETTINGS and seeds stream 1.
+    let mut cli_to_srv = Vec::new();
+    let (mut cli, written) = H2Connection::from_client_h2c_upgrade(cli_cfg, &mut cli_to_srv).unwrap();
+    assert_eq!(written, cli_to_srv.len());
+    assert!(cli_to_srv.starts_with(CLIENT_PREFACE));
+    let (first_frame, _) = parse_frame(&cli_to_srv[CLIENT_PREFACE.len()..], 16_384).unwrap();
+    assert!(matches!(first_frame, Frame::Settings { ack: false, .. }));
+    assert_eq!((cli.stream_state(1), cli.active_stream_count()), (StreamState::HalfClosedLocal, 1));
+
+    // 3. Server sends initial SETTINGS; server feeds client's preface + SETTINGS (auto-ACKs).
+    let mut srv_to_cli = Vec::new();
+    srv.send_local_settings(&mut srv_to_cli).unwrap();
+    let pref_used = srv.feed_preface(&cli_to_srv).unwrap();
+    assert_eq!(pref_used, CLIENT_PREFACE.len());
+    let srv_set_out = srv.feed_frame_into(&cli_to_srv[pref_used..], &mut srv_to_cli).unwrap();
+    assert_eq!(pref_used + srv_set_out.consumed, cli_to_srv.len());
+    assert!(matches!(srv_set_out.event, H2Event::Settings { ack: false }));
+
+    // 4. Client feeds server's SETTINGS (auto-ACKs) and server's SETTINGS ACK.
+    let mut cli_acks = Vec::new();
+    let cli_set_out = cli.feed_frame_into(&srv_to_cli, &mut cli_acks).unwrap();
+    assert!(matches!(cli_set_out.event, H2Event::Settings { ack: false }));
+    let n_s1 = cli_set_out.consumed;
+    let cli_ack_out = cli.feed_frame_into(&srv_to_cli[n_s1..], &mut cli_acks).unwrap();
+    assert!(matches!(cli_ack_out.event, H2Event::Settings { ack: true }));
+    assert_eq!(n_s1 + cli_ack_out.consumed, srv_to_cli.len());
+    assert!(matches!(srv.feed_frame(&cli_acks).unwrap().0, H2Event::Settings { ack: true }));
+
+    // 5. Server sends 103 Early Hints + 200 OK + DATA on upgraded stream 1.
+    let mut resp_wire = Vec::new();
+    srv.send_informational_response(1, &[(b":status", b"103"), (b"link", b"</style.css>; rel=preload")], &mut resp_wire).unwrap();
+    srv.send_response(1, &[(b":status", b"200"), (b"content-type", b"text/plain")], false, &mut resp_wire).unwrap();
+    srv.send_data(1, b"upgraded-body", true, &mut resp_wire).unwrap();
+
+    let mut pos = 0;
+    let (ev1, c1) = cli.feed_frame(&resp_wire[pos..]).unwrap();
+    pos += c1;
+    assert!(matches!(ev1, H2Event::InformationalResponse { stream_id: 1, head } if head.status == 103));
+    let (ev2, c2) = cli.feed_frame(&resp_wire[pos..]).unwrap();
+    pos += c2;
+    assert!(matches!(ev2, H2Event::Response { stream_id: 1, head, end_stream: false } if head.status == 200));
+    let (ev3, c3) = cli.feed_frame(&resp_wire[pos..]).unwrap();
+    pos += c3;
+    assert_eq!(pos, resp_wire.len());
+    assert!(matches!(ev3, H2Event::Data { stream_id: 1, data: b"upgraded-body", end_stream: true }));
+    assert_eq!(cli.stream_state(1), StreamState::Closed);
+
+    // 6. Subsequent client requests start at stream ID 3, then 5.
+    let mut req3_wire = Vec::new();
+    let sid3 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"h2c.example"), (b":path", b"/next")], true, &mut req3_wire).unwrap();
+    assert_eq!(sid3, 3);
+    let (ev_req3, _) = srv.feed_frame(&req3_wire).unwrap();
+    assert!(matches!(ev_req3, H2Event::RequestHeaders { stream_id: 3, end_stream: true, .. }));
+    assert_eq!(srv.header_scratch().iter().find(|(k, _)| *k == b":path").map(|(_, v)| v), Some(b"/next".as_slice()));
+
+    let mut resp3_wire = Vec::new();
+    srv.send_response(3, &[(b":status", b"204")], true, &mut resp3_wire).unwrap();
+    assert!(matches!(cli.feed_frame(&resp3_wire).unwrap().0, H2Event::Response { stream_id: 3, head, end_stream: true } if head.status == 204));
+
+    let mut req5_wire = Vec::new();
+    let sid5 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"h2c.example"), (b":path", b"/five")], true, &mut req5_wire).unwrap();
+    assert_eq!(sid5, 5);
+}
+
+#[test]
+fn h2c_client_upgrade_errors_and_transactional_sink_rollback() {
+    let mut out = Vec::new();
+    assert_eq!(H2Connection::from_client_h2c_upgrade(H2Config::new().with_allow_h2c_upgrade(false), &mut out).unwrap_err(), H2Error::H2cUpgradeDisabled);
+    assert!(out.is_empty());
+
+    assert_eq!(H2Connection::from_client_h2c_upgrade(H2Config::new().with_max_local_concurrent_streams(0), &mut out).unwrap_err(), H2Error::MaxConcurrentStreamsExceeded);
+    assert!(out.is_empty());
+
+    // Overflow during preface or SETTINGS rolls back SliceSink atomically.
+    for cap in [0usize, 10, CLIENT_PREFACE.len(), CLIENT_PREFACE.len() + 8] {
+        let mut buf = vec![0u8; cap];
+        let mut sink = SliceSink::new(&mut buf);
+        assert_eq!(H2Connection::from_client_h2c_upgrade(H2Config::new(), &mut sink).unwrap_err(), H2Error::BufferTooSmall);
+        assert!(sink.as_slice().is_empty());
+    }
+
+    // Seeded constructor succeeds and initializes stream 1 + next stream 3.
+    let (mut seeded, n) = H2Connection::from_client_h2c_upgrade_with_seed(H2Config::new().with_require_preface(false), 0x1234_5678_9ABC_DEF0, &mut out).unwrap();
+    assert!(n > CLIENT_PREFACE.len());
+    assert_eq!(seeded.stream_state(1), StreamState::HalfClosedLocal);
+    let mut req_wire = Vec::new();
+    let sid = seeded.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"seed.example"), (b":path", b"/")], true, &mut req_wire).unwrap();
+    assert_eq!(sid, 3);
 }
