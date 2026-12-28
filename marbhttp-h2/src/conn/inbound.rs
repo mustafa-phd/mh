@@ -776,12 +776,14 @@ impl H2Connection {
     }
 
     #[inline]
-    fn open_reserved_remote_slot(&mut self, slot: u32) {
+    fn open_reserved_remote_slot(&mut self, slot: u32) -> Result<(), H2Error> {
         let (local_iws, remote_iws) = (self.active_initial_window_size, self.remote_initial_window_size);
         let (sid, delta) = {
             let e = self.streams.get_slot_mut(slot);
             let delta = (local_iws as i64) - (e.send_window as i64);
-            e.recv_window = ((e.recv_window as i64) + delta).clamp(i32::MIN as i64, MAX_WINDOW_SIZE as i64) as i32;
+            let next = (e.recv_window as i64) + delta;
+            ensure!((i32::MIN as i64..=MAX_WINDOW_SIZE as i64).contains(&next), H2Error::WindowOverflow);
+            e.recv_window = next as i32;
             e.send_window = remote_iws as i32;
             e.state = StreamState::HalfClosedLocal;
             (e.sid, delta)
@@ -793,6 +795,7 @@ impl H2Connection {
         }
         self.dec_reserved_remote_stream();
         self.remote_open_streams += 1;
+        Ok(())
     }
 
     #[inline(never)]
@@ -803,7 +806,7 @@ impl H2Connection {
             let max_info = self.config.max_informational_responses;
             if let Some(slot) = self.streams.slot_of(stream_id) {
                 if self.streams.get_slot(slot).state == StreamState::ReservedRemote {
-                    self.open_reserved_remote_slot(slot);
+                    self.open_reserved_remote_slot(slot)?;
                 }
                 let e = self.streams.get_slot_mut(slot);
                 e.informational_count = e.informational_count.saturating_add(1);
@@ -840,7 +843,7 @@ impl H2Connection {
                     self.remove_stream_slot(slot);
                     self.record_clean_completion();
                 } else {
-                    self.open_reserved_remote_slot(slot);
+                    self.open_reserved_remote_slot(slot)?;
                 }
             } else if end_stream {
                 self.close_stream_side_slot(slot, StreamState::HalfClosedLocal, StreamState::HalfClosedRemote);

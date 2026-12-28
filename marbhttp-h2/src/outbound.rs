@@ -30,12 +30,34 @@ pub(crate) enum H2OutboundKind {
     Response { informational: bool, is_connect: bool },
     Trailers,
 }
-#[derive(Clone, Copy)]
+
+impl H2OutboundKind {
+    #[inline(always)]
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            Self::Request { allow_connect_proto: false } => 1,
+            Self::Request { allow_connect_proto: true } => 2,
+            Self::Response { informational: false, is_connect: false } => 3,
+            Self::Response { informational: false, is_connect: true } => 4,
+            Self::Response { informational: true, is_connect: false } => 5,
+            Self::Response { informational: true, is_connect: true } => 6,
+            Self::Trailers => 7,
+            Self::PushPromise => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct H2OutboundMeta {
     pub(crate) method: RequestMethod,
     pub(crate) status: u16,
     pub(crate) content_length: Option<u64>,
     pub(crate) is_ext_connect: bool,
+    pub(crate) total_list_size: u32,
+}
+
+impl H2OutboundMeta {
+    pub(crate) const EMPTY: Self = Self { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, total_list_size: 0 };
 }
 
 pub(crate) struct H2OutboundValidator<'a> {
@@ -79,19 +101,20 @@ impl<'a> H2OutboundValidator<'a> {
     pub(crate) fn finish(&self) -> Result<H2OutboundMeta, H2Error> {
         let s = self.inner.finish(&self.cfg).map_err(map_err)?;
         ensure!(self.max_list.is_none_or(|lim| s.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
+        let total_list_size = s.total_list_size.min(u32::MAX as usize) as u32;
         match self.kind {
-            H2OutboundKind::Request { .. } => Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: s.content_length, is_ext_connect: s.is_extended_connect }),
+            H2OutboundKind::Request { .. } => Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: s.content_length, is_ext_connect: s.is_extended_connect, total_list_size }),
             H2OutboundKind::PushPromise => {
                 ensure!(s.content_length.is_none(), H2Error::ProtocolError);
-                Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: None, is_ext_connect: false })
+                Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: None, is_ext_connect: false, total_list_size })
             }
             H2OutboundKind::Response { informational, is_connect } => {
                 let status = s.status.unwrap_or(0);
                 ensure!(if informational { status < 200 } else { status >= 200 }, H2Error::InvalidPseudoHeader);
                 ensure!(!(is_connect && status < 300 && s.content_length.is_some()), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
-                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: s.content_length, is_ext_connect: false })
+                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: s.content_length, is_ext_connect: false, total_list_size })
             }
-            H2OutboundKind::Trailers => Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false }),
+            H2OutboundKind::Trailers => Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, total_list_size }),
         }
     }
 }
