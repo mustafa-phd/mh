@@ -379,24 +379,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("marb_h2_export_{}", std::process::id()));
         export_h2_payloads(&dir, &H2Payloads::build()).unwrap();
         let man = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
-        assert!(
-            man.contains("hpack-decode-req")
-                && man.contains("hpack_warm_dyn")
-                && man.contains("hpack_dyn_eviction")
-                && man.contains("hpack_validate")
-                && man.contains("h2-frame-decode")
-                && man.contains("frame_header_encode")
-                && man.contains("hpack_varied_encode_dyn")
-                && man.contains("e2e_h2_conn_varied")
-        );
-        assert!(
-            dir.join("h2_hpack_decode_req.bin.init").exists()
-                && dir.join("h2_hpack_warm_dyn.bin.init").exists()
-                && dir.join("h2_hpack_dyn_eviction.bin.init").exists()
-                && dir.join("h2_hpack_validate.bin").exists()
-                && dir.join("h2_frame_header_encode.bin").exists()
-                && dir.join("h2_hpack_varied_decode_dyn.bin.init").exists()
-        );
+        assert!(["hpack-decode-req", "hpack_warm_dyn", "hpack_dyn_eviction", "hpack_validate", "h2-frame-decode", "frame_header_encode", "hpack_varied_encode_dyn", "e2e_h2_conn_varied"].iter().all(|k| man.contains(k)));
+        assert!(["h2_hpack_decode_req.bin.init", "h2_hpack_warm_dyn.bin.init", "h2_hpack_dyn_eviction.bin.init", "h2_hpack_validate.bin", "h2_frame_header_encode.bin", "h2_hpack_varied_decode_dyn.bin.init"]
+            .iter()
+            .all(|f| dir.join(f).exists()));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

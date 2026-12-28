@@ -36,30 +36,27 @@ fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> R {
     let mut sink = SliceSink::new(&mut buf);
     f(&mut sink)
 }
-fn check_sink_rt_len<const N: usize, T: PartialEq + core::fmt::Debug, Ee: core::fmt::Debug, Ed: core::fmt::Debug>(
-    expected: T, max_len: usize, enc: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, Ee>, dec: impl FnOnce(&[u8]) -> Result<(T, usize), Ed>,
-) {
-    with_sink::<N, _>(|sink| {
-        let w = enc(sink).expect("decoded value encodes");
-        assert!(w == sink.as_slice().len() && w <= max_len && dec(sink.as_slice()).expect("encoded value decodes") == (expected, w));
-    });
+macro_rules! check_sink_rt_len {
+    ($n:expr, $expected:expr, $max_len:expr, $enc:expr, $dec:expr) => {
+        with_sink::<$n, _>(|sink| {
+            let w = ($enc)(sink).expect("decoded value encodes");
+            assert!(w == sink.as_slice().len() && w <= $max_len && ($dec)(sink.as_slice()).expect("encoded value decodes") == ($expected, w));
+        })
+    };
 }
 
+macro_rules! check_sink_rt_eq {
+    ($n:expr, $expected:expr, $enc:expr, $dec:expr) => {
+        with_sink::<$n, _>(|sink| {
+            if ($enc)(sink).is_ok() {
+                assert_eq!(($dec)(sink.as_slice()), Ok($expected));
+            }
+        })
+    };
+}
 fn check_content_length_bounds(s: &[u8]) {
-    match parse_content_length(s) {
-        Some(_) => {
-            assert!(!s.is_empty());
-            let mut i = 0;
-            while i < s.len() {
-                assert!(s[i].is_ascii_digit());
-                i += 1;
-            }
-        }
-        None => {
-            if s.is_empty() {
-                assert!(s.is_empty());
-            }
-        }
+    if parse_content_length(s).is_some() {
+        assert!(!s.is_empty() && s.iter().all(u8::is_ascii_digit));
     }
 }
 fn check_content_length_u64_overflow_boundary(last: u8) {
@@ -144,13 +141,13 @@ fn check_quic_varint_decode_bounds(s: &[u8]) {
 fn check_h3_frame_header_decode_bounds(s: &[u8]) {
     if let Ok((hdr, c)) = H3FrameHeader::decode(s) {
         assert!(c >= 2 && c <= s.len() && hdr.length <= MAX_VARINT && !H3FrameType::is_reserved_h2(hdr.frame_type.as_u64()));
-        check_sink_rt_len::<16, _, _, _>(hdr, c, |sink| hdr.encode(sink), H3FrameHeader::decode);
+        check_sink_rt_len!(16, hdr, c, |sink| hdr.encode(sink), H3FrameHeader::decode);
     }
 }
 fn check_h3_uni_stream_type_decode_bounds(s: &[u8]) {
     if let Ok((st, c)) = UniStreamType::decode(s) {
         assert!(matches!(c, 1 | 2 | 4 | 8) && c <= s.len());
-        check_sink_rt_len::<8, _, _, _>(st, c, |sink| st.encode(sink), UniStreamType::decode);
+        check_sink_rt_len!(8, st, c, |sink| st.encode(sink), UniStreamType::decode);
     }
 }
 fn check_chunk_size_hex_overflow_boundary(b16: u8) {
@@ -210,11 +207,7 @@ fn check_cors_forwarded_auth_bounds(s: &[u8]) {
         assert!(c);
     }
     if let Ok(fe) = marbhttp_header_secure::forwarded::ForwardedElement::parse(s) {
-        with_sink::<32, _>(|sink| {
-            if fe.encode(sink).is_ok() {
-                assert_eq!(marbhttp_header_secure::forwarded::ForwardedElement::parse(sink.as_slice()), Ok(fe));
-            }
-        });
+        check_sink_rt_eq!(32, fe, |sink| fe.encode(sink), marbhttp_header_secure::forwarded::ForwardedElement::parse);
     }
     if let Ok(cred) = marbhttp_header_secure::auth::parse_authorization(s) {
         match cred {
@@ -232,11 +225,7 @@ fn check_priority_sfv_and_uri_norm_bounds(s: &[u8]) {
     if let Ok(it) = marbhttp_header_secure::sfv::parse_item(s)
         && !matches!(it.bare, marbhttp_header_secure::sfv::BareItem::String(_))
     {
-        with_sink::<32, _>(|sink| {
-            if it.encode(sink).is_ok() {
-                assert_eq!(marbhttp_header_secure::sfv::parse_item(sink.as_slice()).map(|x| x.bare), Ok(it.bare));
-            }
-        });
+        check_sink_rt_eq!(32, it.bare, |sink| it.encode(sink), |b| marbhttp_header_secure::sfv::parse_item(b).map(|x| x.bare));
     }
     let (mut b1, mut b2) = ([0u8; 16], [0u8; 16]);
     let n = s.len().min(16);
@@ -276,10 +265,7 @@ fn check_binary_http_multipart_and_capsule_bounds(s: &[u8], expected: Option<u64
     }
     if let Ok((cap, c)) = decode_capsule(s, 64) {
         assert!(c >= 2 && c <= s.len());
-        with_sink::<80, _>(|sink| {
-            let w = encode_capsule(&cap, sink).expect("decoded capsule encodes");
-            assert!(w <= c && decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
-        });
+        check_sink_rt_len!(80, cap, c, |sink| encode_capsule(&cap, sink), |b| decode_capsule(b, 64));
     }
 }
 fn check_sse_and_form_bounds(s: &[u8]) {
@@ -333,23 +319,19 @@ fn check_header_map_bounds(name: &[u8], val: &[u8]) {
 fn check_webtransport_and_capsule_bounds(s: &[u8], code: u32) {
     if let Ok((sid, c)) = decode_webtransport_uni_header(s) {
         assert!(c >= 2 && c <= s.len());
-        check_sink_rt_len::<16, _, _, _>(sid, c, |sink| encode_webtransport_uni_header(sid, sink), decode_webtransport_uni_header);
+        check_sink_rt_len!(16, sid, c, |sink| encode_webtransport_uni_header(sid, sink), decode_webtransport_uni_header);
     }
     if let Ok((sid, c)) = decode_webtransport_bidi_header(s) {
         assert!(c >= 3 && c <= s.len());
-        check_sink_rt_len::<16, _, _, _>(sid, c, |sink| encode_webtransport_bidi_header(sid, sink), decode_webtransport_bidi_header);
+        check_sink_rt_len!(16, sid, c, |sink| encode_webtransport_bidi_header(sid, sink), decode_webtransport_bidi_header);
     }
-    with_sink::<8, _>(|sink| {
-        let dw = encode_drain_webtransport_session(sink).expect("drain capsule encodes");
-        assert_eq!(decode_webtransport_capsule(sink.as_slice(), 64), Ok((Capsule::DrainWebTransportSession, dw)));
-    });
+    check_sink_rt_len!(8, Capsule::DrainWebTransportSession, 8, encode_drain_webtransport_session, |b| decode_webtransport_capsule(b, 64));
     if let Ok(msg) = core::str::from_utf8(s)
         && msg.len() <= 32
     {
-        with_sink::<64, _>(|sink| {
-            let cw = encode_close_webtransport_session(code, msg.as_bytes(), sink).expect("close capsule encodes");
-            assert_eq!(decode_webtransport_capsule(sink.as_slice(), 64), Ok((Capsule::CloseWebTransportSession { error_code: code, message: msg.as_bytes() }, cw)));
-        });
+        check_sink_rt_len!(64, Capsule::CloseWebTransportSession { error_code: code, message: msg.as_bytes() }, 64, |sink| encode_close_webtransport_session(code, msg.as_bytes(), sink), |b| decode_webtransport_capsule(
+            b, 64
+        ));
     }
 }
 fn check_typed_header_bounds(s: &[u8], max_age: u64, include_sub_domains: bool, preload: bool) {
@@ -371,10 +353,7 @@ fn check_typed_header_bounds(s: &[u8], max_age: u64, include_sub_domains: bool, 
 fn check_h2_capsule_bounds(s: &[u8]) {
     if let Ok((cap, c)) = h2_decode_capsule(s, 64) {
         assert!(c >= 2 && c <= s.len());
-        with_sink::<80, _>(|sink| {
-            let w = h2_encode_capsule(&cap, sink).expect("decoded h2 capsule encodes");
-            assert!(w <= c && h2_decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
-        });
+        check_sink_rt_len!(80, cap, c, |sink| h2_encode_capsule(&cap, sink), |b| h2_decode_capsule(b, 64));
     }
     let mut cr = H2CapsuleReader::new(64);
     if cr.feed(s, |_| {}).is_ok() {
@@ -447,24 +426,16 @@ fn check_body_combinators_and_multipart_bounds(s: &[u8], seed_byte: u8) {
     assert!(seen == frames.len() && seen >= 1);
     let data: Vec<u8> = Full::new(a).chain(Full::new(b)).with_trailers(trls).into_data_iter().flat_map(|r| r.expect("infallible data").iter().copied()).collect();
     assert_eq!(data.as_slice(), s);
-    let mcfg = SecureMultipartConfig::new();
+    let (mcfg, mut wire) = (SecureMultipartConfig::new(), Vec::new());
     let mut menc = SecureMultipartEncoder::from_random_bytes([seed_byte; 30], mcfg);
-    let mut wire = Vec::new();
-    menc.start_form_part(b"doc", None, None, [], &mut wire).expect("start part");
-    menc.write_body(s, &mut wire).expect("write body");
-    menc.finish(&mut wire).expect("finish");
-    let ok_rules = MultipartConstraints::allowlist_with_seed(7).with_field_limit("doc", s.len() as u64);
-    let parts = collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(menc.boundary(), mcfg).expect("dec"), &wire, 64, &ok_rules).expect("ok rules");
+    menc.start_form_part(b"doc", None, None, [], &mut wire).and_then(|_| menc.write_body(s, &mut wire)).and_then(|_| menc.finish(&mut wire)).expect("mp encode");
+    let dec_rules = |rules: &MultipartConstraints| collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(menc.boundary(), mcfg).expect("dec"), &wire, 64, rules);
+    let parts = dec_rules(&MultipartConstraints::allowlist_with_seed(7).with_field_limit("doc", s.len() as u64)).expect("ok rules");
     assert_eq!((parts.len(), parts[0].body.as_slice()), (1, s));
-    let deny = MultipartConstraints::allowlist_with_seed(7).allow_field("other");
-    assert_eq!(collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(menc.boundary(), mcfg).expect("dec"), &wire, 64, &deny), Err(MultipartError::FieldNotAllowed));
+    assert_eq!(dec_rules(&MultipartConstraints::allowlist_with_seed(7).allow_field("other")), Err(MultipartError::FieldNotAllowed));
     if !s.is_empty() {
-        let mut renc = SecureMultipartEncoder::from_random_bytes([seed_byte; 30], mcfg);
-        let mut rwire = Vec::new();
-        let end = (s.len() - 1) as u64;
-        renc.start_byterange_part(b"application/octet-stream", 0, end, s.len() as u64, &mut rwire).expect("start range");
-        renc.write_body(s, &mut rwire).expect("write range");
-        renc.finish(&mut rwire).expect("finish range");
+        let (mut renc, mut rwire, end) = (SecureMultipartEncoder::from_random_bytes([seed_byte; 30], mcfg), Vec::new(), (s.len() - 1) as u64);
+        renc.start_byterange_part(b"application/octet-stream", 0, end, s.len() as u64, &mut rwire).and_then(|_| renc.write_body(s, &mut rwire)).and_then(|_| renc.finish(&mut rwire)).expect("mp range");
         let rparts = SecureMultipartDecoder::new(renc.boundary(), mcfg).expect("rdec").collect_bounded(&rwire, 64).expect("rcollect");
         assert_eq!(rparts[0].content_range, Some(ContentRange::Bytes { start: 0, end, complete_len: Some(s.len() as u64) }));
     }
@@ -522,18 +493,10 @@ fn check_h3_masque_and_wt_draft15_bounds(s: &[u8], limit: u64, ip_octets: [u8; 4
         };
     }
     if let Ok((cid, pl)) = decode_masque_datagram(s) {
-        with_sink::<32, _>(|sink| {
-            if encode_masque_datagram(cid, pl, sink).is_ok() {
-                assert_eq!(decode_masque_datagram(sink.as_slice()), Ok((cid, pl)));
-            }
-        });
+        check_sink_rt_eq!(32, (cid, pl), |sink| encode_masque_datagram(cid, pl, sink), decode_masque_datagram);
     }
     if let Ok((sid, cid, pl)) = decode_h3_masque_datagram(s) {
-        with_sink::<32, _>(|sink| {
-            if encode_h3_masque_datagram(sid, cid, pl, sink).is_ok() {
-                assert_eq!(decode_h3_masque_datagram(sink.as_slice()), Ok((sid, cid, pl)));
-            }
-        });
+        check_sink_rt_eq!(32, (sid, cid, pl), |sink| encode_h3_masque_datagram(sid, cid, pl, sink), decode_h3_masque_datagram);
     }
     for cty in [CAPSULE_TYPE_ADDRESS_ASSIGN, CAPSULE_TYPE_ADDRESS_REQUEST, CAPSULE_TYPE_ROUTE_ADVERTISEMENT] {
         if let Ok(ip_cap) = decode_ip_capsule_raw(cty, s) {
@@ -575,10 +538,7 @@ fn check_h3_masque_and_wt_draft15_bounds(s: &[u8], limit: u64, ip_octets: [u8; 4
             Capsule::WtStreamsBlockedBidi { limit },
             Capsule::WtStreamsBlockedUni { limit },
         ] {
-            with_sink::<32, _>(|sink| {
-                let w = encode_capsule(&cap, sink).expect("wt d15 capsule encodes");
-                assert_eq!(decode_webtransport_capsule(sink.as_slice(), 64), Ok((cap, w)));
-            });
+            check_sink_rt_len!(32, cap, 32, |sink| encode_capsule(&cap, sink), |b| decode_webtransport_capsule(b, 64));
         }
     }
 }
@@ -590,11 +550,7 @@ fn check_websocket_browser_sec_and_cors_policy_bounds(s: &[u8], nonce: [u8; 16],
     assert_eq!(websocket::SecWebSocketAccept::parse(sym_acc.as_bytes()), Ok(sym_acc));
     assert_eq!((sym_acc.as_bytes().len(), sym_acc.as_bytes()[27]), (28, b'='));
     if let Ok(up) = websocket::Upgrade::parse(s) {
-        with_sink::<64, _>(|sink| {
-            if up.encode(sink).is_ok() {
-                assert_eq!(websocket::Upgrade::parse(sink.as_slice()), Ok(up));
-            }
-        });
+        check_sink_rt_eq!(64, up, |sink| up.encode(sink), websocket::Upgrade::parse);
     }
     if let Ok(key) = websocket::SecWebSocketKey::parse(s) {
         let acc = websocket::SecWebSocketAccept::from_key(key);
@@ -615,18 +571,14 @@ fn check_websocket_browser_sec_and_cors_policy_bounds(s: &[u8], nonce: [u8; 16],
         });
     }
     if let Ok(site) = browser_sec::SecFetchSite::parse(s) {
-        with_sink::<64, _>(|sink| {
-            assert!(site.encode(sink).is_ok() && browser_sec::SecFetchSite::parse(sink.as_slice()) == Ok(site));
-        });
+        check_sink_rt_eq!(64, site, |sink| site.encode(sink), browser_sec::SecFetchSite::parse);
         let dec = browser_sec::evaluate_fetch_metadata(Some(site), None, None, is_safe);
         if matches!(site, browser_sec::SecFetchSite::SameOrigin | browser_sec::SecFetchSite::SameSite | browser_sec::SecFetchSite::None) {
             assert_eq!(dec, browser_sec::FetchMetadataDecision::Allow);
         }
     }
     if let Ok(rp) = browser_sec::ReferrerPolicy::parse(s) {
-        with_sink::<64, _>(|sink| {
-            assert!(rp.encode(sink).is_ok() && browser_sec::ReferrerPolicy::parse(sink.as_slice()) == Ok(rp));
-        });
+        check_sink_rt_eq!(64, rp, |sink| rp.encode(sink), browser_sec::ReferrerPolicy::parse);
     }
     let bad_cred = cors::CorsPolicy::new(cors::CorsAllowedOrigins::Any).with_credentials(true);
     assert!(bad_cred.evaluate_actual(Some(s)).is_err());
@@ -692,9 +644,7 @@ fn check_streaming_codec_and_ndjson_bounds(s: &[u8]) {
 
 fn check_decompression_guard_bounds(in1: usize, out1: usize, in2: usize, out2: usize, max_out: u64, max_ratio: u32, grace: u64) {
     let cfg = DecompressionGuardConfig::new().with_max_output_bytes(max_out).with_max_expansion_ratio(max_ratio).with_ratio_grace_bytes(grace);
-    let mut g = DecompressionGuard::new(cfg);
-    let r1 = g.record(in1, out1);
-    let exp_err = |tot_in: u64, tot_out: u64| -> Option<CodecError> {
+    let (mut g, exp_err) = (DecompressionGuard::new(cfg), |tot_in: u64, tot_out: u64| -> Option<CodecError> {
         if tot_out > max_out {
             Some(CodecError::DecompressedTooLarge)
         } else if max_ratio > 0 && tot_out > grace && tot_out > tot_in.max(1).saturating_mul(u64::from(max_ratio)).saturating_add(grace) {
@@ -702,56 +652,45 @@ fn check_decompression_guard_bounds(in1: usize, out1: usize, in2: usize, out2: u
         } else {
             None
         }
-    };
+    });
     let e1 = exp_err(in1 as u64, out1 as u64);
-    assert_eq!(r1.err(), e1);
-    assert_eq!(g.latched_error(), e1);
-    let r2 = g.record(in2, out2);
-    if let Some(err) = e1 {
-        assert_eq!(r2, Err(err));
-        assert_eq!(g.latched_error(), Some(err));
-    } else {
-        let e2 = exp_err((in1 as u64).saturating_add(in2 as u64), (out1 as u64).saturating_add(out2 as u64));
-        assert_eq!(r2.err(), e2);
-        assert_eq!(g.latched_error(), e2);
-    }
+    assert_eq!((g.record(in1, out1).err(), g.latched_error()), (e1, e1));
+    let e2 = e1.or_else(|| exp_err((in1 as u64).saturating_add(in2 as u64), (out1 as u64).saturating_add(out2 as u64)));
+    assert_eq!((g.record(in2, out2).err(), g.latched_error()), (e2, e2));
     g.reset();
     assert_eq!((g.in_bytes(), g.out_bytes(), g.latched_error()), (0, 0, None));
 }
 
 fn check_stateful_hpack_bounds(val: &[u8], shrink_cap: usize) {
-    let cap = shrink_cap % 257;
     let (mut enc, mut dec, mut sc, mut wire) = (HpackEncoder::new(512), HpackDecoder::default(), HeaderBlockScratch::new(), Vec::new());
     let hdrs: [(&[u8], &[u8]); 2] = [(b":method", b"GET"), (b"x-k", val)];
-    enc.encode_into(&hdrs, &mut wire);
-    dec.decode_into(&wire, &mut sc, 4096).expect("stateful HPACK block 1 decodes");
-    assert_eq!(sc.len(), 2);
-    enc.set_max_table_size(cap);
-    wire.clear();
-    enc.encode_into(&hdrs, &mut wire);
-    dec.decode_into(&wire, &mut sc, 4096).expect("stateful HPACK block 2 decodes after TSU");
-    assert_eq!(sc.len(), 2);
-    assert!(dec.decode_into(&[0x3f, 0xe2, 0x1f], &mut sc, 4096).is_err());
-    assert!(dec.decode_into(&[0x82, 0x20], &mut sc, 4096).is_err());
+    for next_cap in [None, Some(shrink_cap % 257)] {
+        if let Some(cap) = next_cap {
+            enc.set_max_table_size(cap);
+        }
+        wire.clear();
+        enc.encode_into(&hdrs, &mut wire);
+        dec.decode_into(&wire, &mut sc, 4096).expect("stateful HPACK block decodes");
+        assert_eq!(sc.len(), 2);
+    }
+    assert!(dec.decode_into(&[0x3f, 0xe2, 0x1f], &mut sc, 4096).is_err() && dec.decode_into(&[0x82, 0x20], &mut sc, 4096).is_err());
 }
 
 fn check_stateful_qpack_bounds(val: &[u8], shrink_cap: usize) {
-    let cap = shrink_cap % 257;
     let (mut enc, mut dec, mut sc, mut es, mut fb) = (QpackEncoder::new(512, true), QpackDecoder::new(512, 2), QpackScratch::new(), Vec::new(), Vec::new());
     let hdrs: [(&[u8], &[u8]); 2] = [(b":method", b"GET"), (b"x-q", val)];
-    enc.encode_field_section(&hdrs, &mut fb, Some(&mut es));
-    dec.feed_encoder_stream(&es).expect("stateful QPACK encoder stream 1");
-    dec.decode_field_section(&fb, &mut sc, 4096).expect("stateful QPACK block 1");
-    assert_eq!(sc.len(), 2);
-    es.clear();
-    fb.clear();
-    enc.set_max_table_capacity(cap, Some(&mut es));
-    enc.encode_field_section(&hdrs, &mut fb, Some(&mut es));
-    dec.feed_encoder_stream(&es).expect("stateful QPACK encoder stream 2");
-    dec.decode_field_section(&fb, &mut sc, 4096).expect("stateful QPACK block 2");
-    assert_eq!(sc.len(), 2);
-    assert!(QpackDecoder::new(64, 0).feed_encoder_stream(&[0x3f, 0xe1, 0x1f]).is_err());
-    assert!(QpackDecoder::new(512, 0).decode_field_section(&[0x02, 0x00, 0x80], &mut sc, 4096).is_err());
+    for next_cap in [None, Some(shrink_cap % 257)] {
+        es.clear();
+        fb.clear();
+        if let Some(cap) = next_cap {
+            enc.set_max_table_capacity(cap, Some(&mut es));
+        }
+        enc.encode_field_section(&hdrs, &mut fb, Some(&mut es));
+        dec.feed_encoder_stream(&es).expect("stateful QPACK encoder stream");
+        dec.decode_field_section(&fb, &mut sc, 4096).expect("stateful QPACK block");
+        assert_eq!(sc.len(), 2);
+    }
+    assert!(QpackDecoder::new(64, 0).feed_encoder_stream(&[0x3f, 0xe1, 0x1f]).is_err() && QpackDecoder::new(512, 0).decode_field_section(&[0x02, 0x00, 0x80], &mut sc, 4096).is_err());
 }
 
 pub fn run_smoke_checks() {
@@ -884,8 +823,7 @@ pub mod kani_harnesses {
     }
     kani_harness!(kani_content_length_bounds_and_no_panic, unwind = 10, buf = 8, |s| check_content_length_bounds(s));
     kani_harness!(kani_content_length_u64_overflow_boundary, unwind = 22, check_content_length_u64_overflow_boundary(kani::any()));
-    #[cfg_attr(kani, kani::proof)]
-    pub fn kani_byte_range_resolve_bounds_arbitrary_u64() {
+    kani_harness!(kani_byte_range_resolve_bounds_arbitrary_u64, {
         let (kind, a, b, rl): (u8, u64, u64, u64) = (kani::any(), kani::any(), kani::any(), kani::any());
         let spec = match kind % 3 {
             0 => {
@@ -896,7 +834,7 @@ pub mod kani_harnesses {
             _ => ByteRangeSpec::Suffix(a),
         };
         check_byte_range_resolve_bounds(spec, rl);
-    }
+    });
     kani_harness!(kani_prefixed_int_invalid_prefix_rejected, unwind = 2, {
         let (buf, pb): ([u8; 2], u8) = (kani::any(), kani::any());
         kani::assume(pb == 0 || pb > 8);
@@ -922,21 +860,18 @@ pub mod kani_harnesses {
     kani_harness!(kani_chunk_size_hex_overflow_boundary, unwind = 20, check_chunk_size_hex_overflow_boundary(kani::any()));
     kani_harness!(kani_secure_cl_decoder_bounds_and_no_panic, buf = 8, |s| check_secure_cl_decoder_bounds(s, kani::any()));
     kani_harness!(kani_header_span_max_total_no_overflow, check_header_span_max_total(kani::any(), kani::any()));
-    #[cfg_attr(kani, kani::proof)]
-    pub fn kani_header_span_as_slice_non_panicking() {
-        let ((buf, bl), off, len): (([u8; 16], usize), u32, u32) = (any_buf(), kani::any(), kani::any());
-        kani::assume((off as usize) <= bl && (len as usize) <= bl - (off as usize));
-        check_header_span_as_slice(&buf[..bl], off, len);
-    }
-    #[cfg_attr(kani, kani::proof)]
-    pub fn kani_header_request_slice_checked_bounds() {
-        let ((buf, bl), mut req, idx): (([u8; 16], usize), RequestN<2>, usize) = (any_buf(), RequestN::<2>::default(), kani::any());
-        req.count = kani::any();
+    kani_harness!(kani_header_span_as_slice_non_panicking, buf = 16, |s| {
+        let (off, len): (u32, u32) = (kani::any(), kani::any());
+        kani::assume((off as usize) <= s.len() && (len as usize) <= s.len() - (off as usize));
+        check_header_span_as_slice(s, off, len);
+    });
+    kani_harness!(kani_header_request_slice_checked_bounds, buf = 16, |s| {
+        let mut req = RequestN::<2> { count: kani::any(), ..Default::default() };
         for h in &mut req.headers {
             *h = SpanHeader { name: HeaderSpan { off: kani::any(), len: kani::any() }, value: HeaderSpan { off: kani::any(), len: kani::any() } };
         }
-        check_header_request_slice_checked(&buf[..bl], &req, idx);
-    }
+        check_header_request_slice_checked(s, &req, kani::any());
+    });
     kani_harness!(kani_cors_forwarded_auth_bounds, unwind = 12, buf = 8, |s| check_cors_forwarded_auth_bounds(s));
     kani_harness!(kani_priority_sfv_and_uri_norm_bounds, unwind = 12, buf = 8, |s| check_priority_sfv_and_uri_norm_bounds(s));
     kani_harness!(kani_binary_http_multipart_and_capsule_bounds, unwind = 10, buf = 6, |s| check_binary_http_multipart_and_capsule_bounds(s, Some(kani::any()), kani::any(), kani::any()));

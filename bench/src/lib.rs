@@ -2290,16 +2290,20 @@ pub mod diff_oracle {
                 ensure!(offered.contains(&chosen) && lang.quality(chosen) > 0, "AcceptLanguage negotiate invariant");
             }
         }
+        fn chk_fmt_list<T: std::fmt::Display>(lbl: &str, input: &[u8], val: &T, fmt: impl FnOnce(&T, &mut [u8]) -> Option<usize>, check: impl FnOnce(&[u8]) -> Result<(), String>) -> Result<(), String> {
+            let mut buf = vec![0u8; input.len().saturating_mul(2) + 8];
+            let n = fmt(val, &mut buf).ok_or_else(|| format!("{lbl} format_into"))?;
+            cbytes(&format!("{lbl} display"), &buf[..n], val.to_string().as_bytes())?;
+            check(&buf[..n])
+        }
         let ce = parse_content_encoding(input);
         ceq("ce parse", &ce, &ContentEncoding::parse(input))?;
         if let Ok(enc) = ce {
-            let mut cbuf = vec![0u8; input.len().saturating_mul(2) + 8];
-            let cn = enc.format_into(&mut cbuf).ok_or("ce format_into")?;
-            cbytes("ce display", &cbuf[..cn], enc.to_string().as_bytes())?;
-            let crt = dbg_ctx("ce rt", ContentEncoding::parse(&cbuf[..cn]))?;
-            for tok in enc.iter() {
-                ensure!(!tok.is_empty() && enc.contains(tok) && crt.contains(tok), "ce token missing");
-            }
+            chk_fmt_list("ce", input, &enc, ContentEncoding::format_into, |b| {
+                let rt = dbg_ctx("ce rt", ContentEncoding::parse(b))?;
+                ensure!(enc.iter().all(|t| !t.is_empty() && enc.contains(t) && rt.contains(t)), "ce token missing");
+                Ok(())
+            })?;
         }
         if let Ok(dt) = d {
             let (mut s28, mut s29) = ([0u8; 28], [0u8; 29]);
@@ -2335,17 +2339,13 @@ pub mod diff_oracle {
         let v = parse_vary(input);
         ceq("vary parse", &v, &Vary::parse(input))?;
         if let Ok(vary) = v {
-            let mut vbuf = vec![0u8; input.len().saturating_mul(2) + 8];
-            let vn = vary.format_into(&mut vbuf).ok_or("vary format_into")?;
-            cbytes("vary display", &vbuf[..vn], vary.to_string().as_bytes())?;
-            let vrt = dbg_ctx("vary rt", Vary::parse(&vbuf[..vn]))?;
-            ceq("vary is_any", &vary.is_any(), &vrt.is_any())?;
-            for field in vary.iter() {
-                ensure!(!field.is_empty() && vary.contains(field) && vrt.contains(field), "vary field missing");
-            }
-            if vary.is_any() {
-                ensure!(vary.contains(b"X-Anything") && vary.iter().next().is_none(), "vary any invariant");
-            }
+            chk_fmt_list("vary", input, &vary, Vary::format_into, |b| {
+                let rt = dbg_ctx("vary rt", Vary::parse(b))?;
+                ceq("vary is_any", &vary.is_any(), &rt.is_any())?;
+                ensure!(vary.iter().all(|f| !f.is_empty() && vary.contains(f) && rt.contains(f)), "vary field missing");
+                ensure!(!vary.is_any() || (vary.contains(b"X-Anything") && vary.iter().next().is_none()), "vary any invariant");
+                Ok(())
+            })?;
         }
         let acc = parse_accept(input);
         ceq("accept parse", &acc, &Accept::parse(input))?;
@@ -2431,29 +2431,33 @@ pub mod diff_oracle {
             dbg(m.encode(&mut w))?;
             ceq("cors method rt", &cors::parse_request_method(&w), &Ok(m))?;
         }
+        fn chk_cors_list<E: std::fmt::Debug>(
+            lbl: &str, all_ok: bool, enc_v: impl FnOnce(&mut Vec<u8>) -> Result<usize, E>, enc_s: impl Fn(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<usize, E>,
+            check_rt: impl FnOnce(&[u8]) -> Result<(), String>,
+        ) -> Result<Vec<u8>, String> {
+            ensure!(all_ok, "{lbl} contains/allows");
+            let w = check_sink_enc(lbl, enc_v, enc_s)?;
+            check_rt(&w)?;
+            Ok(w)
+        }
         if let Ok(ms) = cors::parse_allow_methods(input) {
             let mlist: Vec<_> = ms.iter().collect();
-            ensure!(mlist.iter().all(|&m| ms.allows(m)), "cors methods allows");
-            let w = check_sink_enc("cors methods", |w| ms.encode(w), |s| ms.encode(s))?;
-            ceq("cors methods rt", &mlist, &dbg(cors::parse_allow_methods(&w))?.iter().collect::<Vec<_>>())?;
+            let w =
+                chk_cors_list("cors methods", mlist.iter().all(|&m| ms.allows(m)), |v| ms.encode(v), |s| ms.encode(s), |b| ceq("cors methods rt", &mlist, &dbg(cors::parse_allow_methods(b))?.iter().collect::<Vec<_>>()))?;
             if !mlist.is_empty() {
-                cbytes("cors encode_allow_methods vs enc", &check_sink_enc("cors encode_allow_methods", |w| cors::encode_allow_methods(&mlist, w), |s| cors::encode_allow_methods(&mlist, s))?, &w)?;
+                cbytes("cors encode_allow_methods vs enc", &check_sink_enc("cors encode_allow_methods", |v| cors::encode_allow_methods(&mlist, v), |s| cors::encode_allow_methods(&mlist, s))?, &w)?;
             }
         }
         if let Ok(rh) = cors::parse_request_headers(input) {
             let hlist: Vec<_> = rh.iter().collect();
-            ensure!(hlist.iter().all(|&h| rh.contains(h)), "cors rh contains");
-            let w = check_sink_enc("cors rh", |w| rh.encode(w), |s| rh.encode(s))?;
-            ceq("cors rh rt", &hlist, &dbg(cors::parse_request_headers(&w))?.iter().collect::<Vec<_>>())?;
+            let w = chk_cors_list("cors rh", hlist.iter().all(|&h| rh.contains(h)), |v| rh.encode(v), |s| rh.encode(s), |b| ceq("cors rh rt", &hlist, &dbg(cors::parse_request_headers(b))?.iter().collect::<Vec<_>>()))?;
             if !hlist.is_empty() {
-                cbytes("cors encode_header_names vs enc", &check_sink_enc("cors encode_header_names", |w| cors::encode_header_names(&hlist, w), |s| cors::encode_header_names(&hlist, s))?, &w)?;
+                cbytes("cors encode_header_names vs enc", &check_sink_enc("cors encode_header_names", |v| cors::encode_header_names(&hlist, v), |s| cors::encode_header_names(&hlist, s))?, &w)?;
             }
         }
         if let Ok(ah) = cors::parse_allow_headers(input) {
             let hlist: Vec<_> = ah.iter().collect();
-            ensure!(hlist.iter().all(|&h| ah.allows(h)), "cors ah allows");
-            let w = check_sink_enc("cors ah", |w| ah.encode(w), |s| ah.encode(s))?;
-            ceq("cors ah rt", &hlist, &dbg(cors::parse_allow_headers(&w))?.iter().collect::<Vec<_>>())?;
+            chk_cors_list("cors ah", hlist.iter().all(|&h| ah.allows(h)), |v| ah.encode(v), |s| ah.encode(s), |b| ceq("cors ah rt", &hlist, &dbg(cors::parse_allow_headers(b))?.iter().collect::<Vec<_>>()))?;
         }
         if let Ok(els) = forwarded::parse_forwarded(input).collect::<Result<Vec<_>, _>>() {
             for el in &els {
@@ -2551,9 +2555,10 @@ pub mod diff_oracle {
                 }
                 _ => it,
             };
-            check_sink_rt("sfv item", |w| norm.encode(w), |s| norm.encode(s), |w| ceq("sfv item rt", &sfv::parse_item(w).map(|x| x.bare), &Ok(it.bare)))?;
-            check_sink_rt("sfv encode_parsed", |w| it.encode_parsed(w), |s| it.encode_parsed(s), |w| ceq("sfv encode_parsed rt", &sfv::parse_item(w).map(|x| x.bare), &Ok(it.bare)))?;
-            check_sink_rt("sfv encode_item", |w| sfv::encode_item(norm.bare, &[], w), |s| sfv::encode_item(norm.bare, &[], s), |w| ceq("sfv encode_item rt", &sfv::parse_item(w).map(|x| x.bare), &Ok(it.bare)))?;
+            let chk_sfv_bare = |lbl: &str, w: &[u8]| ceq(lbl, &sfv::parse_item(w).map(|x| x.bare), &Ok(it.bare));
+            check_sink_rt("sfv item", |w| norm.encode(w), |s| norm.encode(s), |w| chk_sfv_bare("sfv item rt", w))?;
+            check_sink_rt("sfv encode_parsed", |w| it.encode_parsed(w), |s| it.encode_parsed(s), |w| chk_sfv_bare("sfv encode_parsed rt", w))?;
+            check_sink_rt("sfv encode_item", |w| sfv::encode_item(norm.bare, &[], w), |s| sfv::encode_item(norm.bare, &[], s), |w| chk_sfv_bare("sfv encode_item rt", w))?;
         }
         for m in sfv::parse_list(input).take(16).flatten() {
             if let sfv::ListMember::InnerList(il) = m {
@@ -2592,15 +2597,13 @@ pub mod diff_oracle {
                 },
             )?;
         }
-        if let Ok(key) = websocket::SecWebSocketKey::parse(input) {
-            check_sink_rt("ws key", |w| key.encode(w), |s| key.encode(s), |w| ceq("ws key rt", &websocket::SecWebSocketKey::parse(w), &Ok(key)))?;
+        if let Some(key) = chk_parse_rt!("ws key", websocket::SecWebSocketKey) {
             let acc = websocket::SecWebSocketAccept::from_key(key);
             check_sink_rt("ws accept from_key", |w| acc.encode(w), |s| acc.encode(s), |w| ceq("ws accept from_key rt", &websocket::SecWebSocketAccept::parse(w), &Ok(acc)))?;
         }
         chk_parse_rt!("ws accept", websocket::SecWebSocketAccept);
-        if let Ok(ver) = websocket::SecWebSocketVersion::parse(input) {
+        if let Some(ver) = chk_parse_rt!("ws version", websocket::SecWebSocketVersion) {
             ceq("ws version v13", &ver.as_u8(), &13)?;
-            check_sink_rt("ws version", |w| ver.encode(w), |s| ver.encode(s), |w| ceq("ws version rt", &websocket::SecWebSocketVersion::parse(w), &Ok(ver)))?;
         }
         if let Ok(proto) = websocket::SecWebSocketProtocol::parse(input) {
             check_idempotent(
@@ -2737,12 +2740,11 @@ pub mod diff_oracle {
             }
             Err(ovh)
         }
-        fn drive_sse(buf: &[u8], cap: usize, secure: bool) -> Result<Vec<(u8, Vec<u8>)>, marbhttp_body::sse::SseError> {
-            use marbhttp_body::sse::{SseConfig, SseDecoder, SseError, SseStep as Ss};
-            let (mut evs, mut d, mut sd) =
-                (Vec::new(), (!secure).then(|| SseDecoder::new(SseConfig::default())), secure.then(|| marbhttp_body_secure::sse::SecureSseDecoder::new(marbhttp_body_secure::sse::SecureSseConfig::default())));
+        fn drive_sse_with(buf: &[u8], cap: usize, mut step: impl FnMut(&[u8]) -> Result<marbhttp_body::sse::SseStep<'_>, marbhttp_body::sse::SseError>) -> Result<Vec<(u8, Vec<u8>)>, marbhttp_body::sse::SseError> {
+            use marbhttp_body::sse::{SseError, SseStep as Ss};
+            let mut evs = Vec::new();
             feed_chunks(buf, cap, SseError::InvalidField, |sl| {
-                let (tag, bytes, consumed) = match if let Some(sd) = &mut sd { sd.step(sl)? } else { d.as_mut().unwrap().step(sl)? } {
+                let (tag, bytes, consumed) = match step(sl)? {
                     Ss::Data { data, consumed } => (0, data.to_vec(), consumed),
                     Ss::EventType { event, consumed } => (1, event.to_vec(), consumed),
                     Ss::Id { id, consumed } => (2, id.to_vec(), consumed),
@@ -2754,12 +2756,20 @@ pub mod diff_oracle {
                 evs.push((tag, bytes));
                 Ok((consumed, false, false))
             })?;
-            if let Some(sd) = &mut sd {
-                sd.finish_eof()?
-            } else {
-                d.as_mut().unwrap().finish_eof()?
-            }
             Ok(evs)
+        }
+        fn drive_sse(buf: &[u8], cap: usize, secure: bool) -> Result<Vec<(u8, Vec<u8>)>, marbhttp_body::sse::SseError> {
+            if secure {
+                let mut d = marbhttp_body_secure::sse::SecureSseDecoder::new(marbhttp_body_secure::sse::SecureSseConfig::default());
+                let evs = drive_sse_with(buf, cap, |sl| d.step(sl))?;
+                d.finish_eof()?;
+                Ok(evs)
+            } else {
+                let mut d = marbhttp_body::sse::SseDecoder::new(marbhttp_body::sse::SseConfig::default());
+                let evs = drive_sse_with(buf, cap, |sl| d.step(sl))?;
+                d.finish_eof()?;
+                Ok(evs)
+            }
         }
         let full = buf.len().max(1);
         if let Ok(ref evs) = chk_split_sec("sse", full, split, |c, s| drive_sse(buf, c, s))? {
@@ -2826,10 +2836,7 @@ pub mod diff_oracle {
                     Ok((c, false, !disp))
                 } else {
                     match if let Some(sd) = &mut sd { sd.step(sl)? } else { d.as_mut().unwrap().step(sl)? } {
-                        SseEventStep::Event { event, consumed } => {
-                            evs.push(event);
-                            Ok((consumed, false, false))
-                        }
+                        SseEventStep::Event { event, consumed } => (evs.push(event), Ok((consumed, false, false))).1,
                         SseEventStep::Incomplete { consumed } => Ok((consumed, false, true)),
                     }
                 }
@@ -2846,39 +2853,33 @@ pub mod diff_oracle {
         let sse_ev_rt = dbg_ctx("sse_event rt", drive_sse_events(&sw, split, false, false))?;
         ensure!(sse_ev_rt.len() == 1 && sse_ev_rt[0].event == b"msg" && sse_ev_rt[0].last_event_id == b"1" && sse_ev_rt[0].retry == Some(retry_ms), "sse_event rt mismatch");
         fn drive_form(buf: &[u8], cap: usize, secure: bool) -> Result<HeaderPairs, marbhttp_body::form::FormError> {
-            use marbhttp_body::form::{FormConfig, FormDecoder, FormError, FormStep as Fs};
-            let (mut out, mut k, mut v, mut done_end) = (Vec::new(), Vec::new(), Vec::new(), false);
-            let (mut d, mut sd) = ((!secure).then(|| FormDecoder::new(FormConfig::default())), secure.then(|| marbhttp_body_secure::form::SecureFormDecoder::new(marbhttp_body_secure::form::SecureFormConfig::default())));
-            feed_chunks(buf, cap, FormError::InvalidPercentEncoding, |sl| match if let Some(sd) = &mut sd { sd.step(sl)? } else { d.as_mut().unwrap().step(sl)? } {
-                Fs::Name { data, consumed } => {
-                    k.extend_from_slice(data);
-                    Ok((consumed, false, false))
-                }
-                Fs::Value { data, consumed } => {
-                    v.extend_from_slice(data);
-                    Ok((consumed, false, false))
-                }
-                Fs::FieldEnd { consumed } => {
-                    out.push((std::mem::take(&mut k), std::mem::take(&mut v)));
-                    Ok((consumed, false, false))
-                }
-                Fs::End { consumed } => {
-                    done_end = true;
-                    Ok((consumed, true, false))
-                }
-                Fs::Incomplete { consumed } => Ok((consumed, false, true)),
-            })?;
-            if done_end {
-                return Ok(out);
+            use marbhttp_body::form::{FormError, FormStep as Fs};
+            macro_rules! run_form {
+                ($dec:expr) => {{
+                    let (mut d, mut out, mut k, mut v, mut done_end) = ($dec, Vec::new(), Vec::new(), Vec::new(), false);
+                    feed_chunks(buf, cap, FormError::InvalidPercentEncoding, |sl| match d.step(sl)? {
+                        Fs::Name { data, consumed } => (k.extend_from_slice(data), Ok((consumed, false, false))).1,
+                        Fs::Value { data, consumed } => (v.extend_from_slice(data), Ok((consumed, false, false))).1,
+                        Fs::FieldEnd { consumed } => (out.push((std::mem::take(&mut k), std::mem::take(&mut v))), Ok((consumed, false, false))).1,
+                        Fs::End { consumed } => (done_end = true, Ok((consumed, true, false))).1,
+                        Fs::Incomplete { consumed } => Ok((consumed, false, true)),
+                    })?;
+                    while !done_end {
+                        match d.finish()? {
+                            Fs::Name { data, .. } => k.extend_from_slice(data),
+                            Fs::Value { data, .. } => v.extend_from_slice(data),
+                            Fs::FieldEnd { .. } => out.push((std::mem::take(&mut k), std::mem::take(&mut v))),
+                            Fs::End { .. } => break,
+                            Fs::Incomplete { .. } => return Err(FormError::InvalidPercentEncoding),
+                        }
+                    }
+                    Ok(out)
+                }};
             }
-            loop {
-                match if let Some(sd) = &mut sd { sd.finish()? } else { d.as_mut().unwrap().finish()? } {
-                    Fs::Name { data, .. } => k.extend_from_slice(data),
-                    Fs::Value { data, .. } => v.extend_from_slice(data),
-                    Fs::FieldEnd { .. } => out.push((std::mem::take(&mut k), std::mem::take(&mut v))),
-                    Fs::End { .. } => return Ok(out),
-                    Fs::Incomplete { .. } => return Err(FormError::InvalidPercentEncoding),
-                }
+            if secure {
+                run_form!(marbhttp_body_secure::form::SecureFormDecoder::new(marbhttp_body_secure::form::SecureFormConfig::default()))
+            } else {
+                run_form!(marbhttp_body::form::FormDecoder::new(marbhttp_body::form::FormConfig::default()))
             }
         }
         let form_norm = chk_split_sec("form", full, split, |c, s| drive_form(buf, c, s))?;
@@ -2910,40 +2911,29 @@ pub mod diff_oracle {
             ceq("sform rt", &dbg_ctx("sform rt", drive_form(&sfw, split, true))?, &exp_form)?;
         }
         fn drive_mp(buf: &[u8], cap: usize, secure: bool) -> Result<Vec<(HeaderPairs, Vec<u8>)>, marbhttp_body::multipart::MultipartError> {
-            use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartStep as Ms};
-            let (mut parts, mut cur_h, mut cur_b, mut md, mut sd) = (
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                if secure { None } else { Some(MultipartDecoder::new(b"bnd", MultipartConfig::default())?) },
-                if secure { Some(marbhttp_body_secure::multipart::SecureMultipartDecoder::new(b"bnd", marbhttp_body_secure::multipart::SecureMultipartConfig::default())?) } else { None },
-            );
-            feed_chunks(buf, cap, marbhttp_body::multipart::MultipartError::PrematureEof, |sl| match if let Some(sd) = &mut sd { sd.step(sl)? } else { md.as_mut().unwrap().step(sl)? } {
+            use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartError, MultipartStep as Ms};
+            let (mut parts, mut cur_h, mut cur_b) = (Vec::new(), Vec::new(), Vec::new());
+            let mut run_step = |step: Ms<'_>| match step {
                 Ms::PartStart { consumed } => {
                     cur_h.clear();
                     cur_b.clear();
                     Ok((consumed, false, false))
                 }
-                Ms::Header { name, value, consumed } => {
-                    cur_h.push((name.to_vec(), value.to_vec()));
-                    Ok((consumed, false, false))
-                }
+                Ms::Header { name, value, consumed } => (cur_h.push((name.to_vec(), value.to_vec())), Ok((consumed, false, false))).1,
                 Ms::HeadersEnd { consumed } => Ok((consumed, false, false)),
-                Ms::Body { data, consumed } => {
-                    cur_b.extend_from_slice(data);
-                    Ok((consumed, false, false))
-                }
-                Ms::PartEnd { consumed } => {
-                    parts.push((std::mem::take(&mut cur_h), std::mem::take(&mut cur_b)));
-                    Ok((consumed, false, false))
-                }
+                Ms::Body { data, consumed } => (cur_b.extend_from_slice(data), Ok((consumed, false, false))).1,
+                Ms::PartEnd { consumed } => (parts.push((std::mem::take(&mut cur_h), std::mem::take(&mut cur_b))), Ok((consumed, false, false))).1,
                 Ms::Done { consumed } => Ok((consumed, true, false)),
                 Ms::Incomplete { consumed } => Ok((consumed, false, true)),
-            })?;
-            if let Some(sd) = &mut sd {
+            };
+            if secure {
+                let mut sd = marbhttp_body_secure::multipart::SecureMultipartDecoder::new(b"bnd", marbhttp_body_secure::multipart::SecureMultipartConfig::default())?;
+                feed_chunks(buf, cap, MultipartError::PrematureEof, |sl| run_step(sd.step(sl)?))?;
                 sd.finish_eof()?;
             } else {
-                md.as_mut().unwrap().finish_eof()?;
+                let mut md = MultipartDecoder::new(b"bnd", MultipartConfig::default())?;
+                feed_chunks(buf, cap, MultipartError::PrematureEof, |sl| run_step(md.step(sl)?))?;
+                md.finish_eof()?;
             }
             Ok(parts)
         }
@@ -2993,19 +2983,22 @@ pub mod diff_oracle {
             cbytes("SecureMultipartWriter vs encoder", &dbg_ctx("SecureMultipartWriter finish", smw.finish())?, &smpw)?;
         }
         {
-            let ((mut ew1, mut ew2), (mut m1, mut m2)) = ((Vec::new(), Vec::new()), mp_pair());
-            let (re1, re2) = (m1.start_form_part_escaped(b"f", Some(fbuf), None, [], &mut ew1), m2.start_form_part_escaped(b"f", Some(fbuf), None, [], &mut ew2));
-            if re2.is_ok() {
-                ceq("mp escaped parity", &re1, &re2)?;
-                cbytes("mp escaped wire", &ew1, &ew2)?;
-            }
-            if let Ok(utf8_fn) = std::str::from_utf8(fbuf) {
-                let ((mut uw1, mut uw2), (mut u1, mut u2)) = ((Vec::new(), Vec::new()), mp_pair());
-                let (ru1, ru2) = (u1.start_form_part_utf8(b"f", Some(utf8_fn), None, [], &mut uw1), u2.start_form_part_utf8(b"f", Some(utf8_fn), None, [], &mut uw2));
-                if ru2.is_ok() {
-                    ceq("mp utf8 parity", &ru1, &ru2)?;
-                    cbytes("mp utf8 wire", &uw1, &uw2)?;
+            type MpRes = Result<usize, marbhttp_body::multipart::MultipartError>;
+            let chk_mp_start = |lbl: &str,
+                                f: &dyn Fn(&mut marbhttp_body::multipart::MultipartEncoder, &mut Vec<u8>) -> MpRes,
+                                g: &dyn Fn(&mut marbhttp_body_secure::multipart::SecureMultipartEncoder, &mut Vec<u8>) -> MpRes|
+             -> Result<(), String> {
+                let ((mut w1, mut w2), (mut m1, mut m2)) = ((Vec::new(), Vec::new()), mp_pair());
+                let (r1, r2) = (f(&mut m1, &mut w1), g(&mut m2, &mut w2));
+                if r2.is_ok() {
+                    ceq(&format!("{lbl} parity"), &r1, &r2)?;
+                    cbytes(&format!("{lbl} wire"), &w1, &w2)?;
                 }
+                Ok(())
+            };
+            chk_mp_start("mp escaped", &|m, w| m.start_form_part_escaped(b"f", Some(fbuf), None, [], w), &|m, w| m.start_form_part_escaped(b"f", Some(fbuf), None, [], w))?;
+            if let Ok(utf8_fn) = std::str::from_utf8(fbuf) {
+                chk_mp_start("mp utf8", &|m, w| m.start_form_part_utf8(b"f", Some(utf8_fn), None, [], w), &|m, w| m.start_form_part_utf8(b"f", Some(utf8_fn), None, [], w))?;
             }
         }
         if !buf.windows(5).any(|w| w == b"--bnd") {
@@ -3037,29 +3030,20 @@ pub mod diff_oracle {
         let mut trl_ref = Vec::new();
         let trl_ref_res = marbhttp_body::encode_chunk_end_with_trailers(trls, &mut trl_ref);
         let (mut rte_step, mut rte_vec, mut step_out, mut vec_out) = (marbhttp_body::ResumableTrailerEncoder::new(&trls), marbhttp_body::ResumableTrailerEncoder::new(&trls), Vec::new(), Vec::new());
-        let mut step_res = Ok(());
-        while !rte_step.is_finished() {
+        let step_res = (|| {
             let mut tmp = [0u8; 5];
-            match rte_step.write_to(&mut tmp) {
-                Ok(n) => step_out.extend_from_slice(&tmp[..n]),
-                Err(e) => {
-                    step_res = Err(e);
-                    break;
-                }
+            while !rte_step.is_finished() {
+                let n = rte_step.write_to(&mut tmp)?;
+                step_out.extend_from_slice(&tmp[..n]);
             }
-        }
-        let mut vec_res = Ok(());
-        while let Some(fr) = match rte_vec.next_vectored() {
-            Ok(v) => v,
-            Err(e) => {
-                vec_res = Err(e);
-                None
+            Ok::<(), marbhttp_body::EncodeError>(())
+        })();
+        let vec_res = (|| {
+            while let Some(fr) = rte_vec.next_vectored()? {
+                fr.slices().iter().for_each(|sl| vec_out.extend_from_slice(sl));
             }
-        } {
-            for sl in fr.slices() {
-                vec_out.extend_from_slice(sl);
-            }
-        }
+            Ok::<(), marbhttp_body::EncodeError>(())
+        })();
         ceq("ResumableTrailerEncoder ok parity", &(trl_ref_res.is_ok(), step_res.is_ok(), vec_res.is_ok()), &(trl_ref_res.is_ok(), trl_ref_res.is_ok(), trl_ref_res.is_ok()))?;
         if trl_ref_res.is_ok() {
             ceq(
@@ -3203,14 +3187,14 @@ pub mod diff_oracle {
         tail_r.extend_from_slice(&w_chk[pf_len + cur_r.position() as usize..]);
         ceq("BodyReader chunked rt", &(r_out.as_slice(), &got_trls_r, tail_r.as_slice()), &(buf, &exp_trls, pipe.as_slice()))?;
         let mut sbr = mk_sbr(&w_chk, SecureFraming::Chunked, sc)?;
-        loop {
+        let mut tmp;
+        while {
             let chunk = dbg_ctx("SecureBodyReader fill_buf", sbr.fill_buf())?;
-            if chunk.is_empty() {
-                break;
-            }
             sr_out.extend_from_slice(chunk);
-            let n = chunk.len();
-            sbr.consume(n);
+            tmp = chunk.len();
+            tmp > 0
+        } {
+            sbr.consume(tmp);
         }
         ceq("SecureBodyReader chunked rt", &(sr_out.as_slice(), sbr.trailers()), &(buf, exp_trls.as_slice()))?;
         let mut dr = mk_sbr(&w_chk, SecureFraming::Chunked, sc)?;
@@ -3219,17 +3203,21 @@ pub mod diff_oracle {
         tail_d.extend_from_slice(&w_chk[cur_d.position() as usize..]);
         cbytes("SecureBodyReader drain tail", &tail_d, pipe)?;
         let n = buf.len() as u64;
-        let mut cl_w = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::ContentLength(n)));
-        let mut scl_w: SecureBodyWriter<_> = SecureBodyEncoder::new(SecureFraming::ContentLength(n)).into_writer(Vec::new());
-        dbg_ctx("cl bw", cl_w.write_all(buf))?;
-        dbg_ctx("cl sbw", scl_w.write_all(buf))?;
+        let (mut cl_w, mut scl_w) = (BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::ContentLength(n))), SecureBodyEncoder::new(SecureFraming::ContentLength(n)).into_writer(Vec::new()));
+        dbg_ctx("cl bw", cl_w.write_all(buf).and_then(|()| scl_w.write_all(buf)))?;
         let (cl_wire, scl_wire) = (dbg_ctx("cl bw fin", cl_w.finish())?, dbg_ctx("cl sbw fin", scl_w.finish())?);
         ceq("BodyWriter CL", &(cl_wire.as_slice(), scl_wire.as_slice()), &(buf, buf))?;
-        let (mut cl_r, mut scl_r, mut cd_r, mut scd_r) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        dbg_ctx("BodyReader CL", mk_br(&cl_wire, Framing::ContentLength(n), fc)?.read_to_end(&mut cl_r))?;
-        dbg_ctx("SecureBodyReader CL", mk_sbr(&scl_wire, SecureFraming::ContentLength(n), sc)?.read_to_end(&mut scl_r))?;
-        dbg_ctx("BodyReader Close", mk_br(buf, Framing::CloseDelimited, fc)?.read_to_end(&mut cd_r))?;
-        dbg_ctx("SecureBodyReader Close", mk_sbr(buf, SecureFraming::CloseDelimited, sc)?.read_to_end(&mut scd_r))?;
+        fn read_all(lbl: &str, mut r: impl std::io::Read) -> Result<Vec<u8>, String> {
+            let mut out = Vec::new();
+            dbg_ctx(lbl, r.read_to_end(&mut out))?;
+            Ok(out)
+        }
+        let (cl_r, scl_r, cd_r, scd_r) = (
+            read_all("BodyReader CL", mk_br(&cl_wire, Framing::ContentLength(n), fc)?)?,
+            read_all("SecureBodyReader CL", mk_sbr(&scl_wire, SecureFraming::ContentLength(n), sc)?)?,
+            read_all("BodyReader Close", mk_br(buf, Framing::CloseDelimited, fc)?)?,
+            read_all("SecureBodyReader Close", mk_sbr(buf, SecureFraming::CloseDelimited, sc)?)?,
+        );
         ceq("BodyReader CL+Close", &(cl_r.as_slice(), scl_r.as_slice(), cd_r.as_slice(), scd_r.as_slice()), &(buf, buf, buf, buf))?;
         let (mut raw_out, mut sraw_out) = (Vec::new(), Vec::new());
         let (mut raw_br, mut raw_sbr) = (mk_br(buf, Framing::Chunked, fc)?, mk_sbr(buf, SecureFraming::Chunked, sc)?);
@@ -3279,16 +3267,12 @@ pub mod diff_oracle {
             let (mut seen_frames, mut seen_errs) = (0usize, 0usize);
             let (p1, p2) = buf.split_at(buf.len() / 2);
             let trl_slice: &[(&[u8], &[u8])] = &[(b"X-Comb", b"ok")];
-            let chained = Full::new(p1).chain(Full::new(p2)).with_trailers(trl_slice).fuse().inspect_frame(|_| seen_frames += 1);
-            let mut frames_vec = Vec::new();
-            for fr in chained.into_frames() {
-                frames_vec.push(dbg_ctx("BodyFrames", fr)?);
-            }
+            let frames_vec: Vec<_> = Full::new(p1).chain(Full::new(p2)).with_trailers(trl_slice).fuse().inspect_frame(|_| seen_frames += 1).into_frames().map(|fr| dbg_ctx("BodyFrames", fr)).collect::<Result<_, _>>()?;
             ensure!(seen_frames == frames_vec.len() && seen_frames >= 1, "InspectFrame/BodyFrames count");
-            let mut data_acc = Vec::new();
-            for d in Full::new(p1).chain(Full::new(p2)).with_trailers(trl_slice).into_data_iter() {
-                data_acc.extend_from_slice(dbg_ctx("BodyDataIter", d)?);
-            }
+            let data_acc: Vec<u8> = Full::new(p1).chain(Full::new(p2)).with_trailers(trl_slice).into_data_iter().try_fold(Vec::new(), |mut acc, d| {
+                acc.extend_from_slice(dbg_ctx("BodyDataIter", d)?);
+                Ok::<_, String>(acc)
+            })?;
             cbytes("Chain+WithTrailers+BodyDataIter", &data_acc, buf)?;
             if !buf.is_empty() {
                 let mut err_b = Full::new(buf).limited((buf.len() - 1) as u64).inspect_err(|_| seen_errs += 1);
@@ -3299,8 +3283,7 @@ pub mod diff_oracle {
             let rb_col = dbg_ctx("ReadBody collect", rb.with_trailers(trl_slice).collect().collect())?;
             ceq("ReadBody+WithTrailers rt", &(rb_col.body.as_slice(), rb_col.trailers.as_slice()), &(buf, [(b"X-Comb".to_vec(), b"ok".to_vec())].as_slice()))?;
             let (tx, ch): (marbhttp_body::Sender, marbhttp_body::Channel) = marbhttp_body::Channel::new(4);
-            dbg_ctx("Channel send_data", tx.try_send_data(p1.to_vec()))?;
-            dbg_ctx("Channel send_data 2", tx.try_send_data(p2.to_vec()))?;
+            dbg_ctx("Channel send_data", tx.try_send_data(p1.to_vec()).and_then(|()| tx.try_send_data(p2.to_vec())))?;
             dbg_ctx("Channel send_trailers", tx.send_trailers(vec![(b"X-Ch".to_vec(), b"1".to_vec())]))?;
             drop(tx);
             let ch_col = dbg_ctx("Channel collect", ch.collect().collect())?;
@@ -3308,37 +3291,19 @@ pub mod diff_oracle {
         }
         {
             use marbhttp_body_secure::multipart::{collect_multipart_bounded_with_rules, ContentRange, MultipartConstraints, MultipartError, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
-            let mcfg = SecureMultipartConfig::new();
-            let mut seed30 = [0x5au8; 30];
-            for (i, &b) in buf.iter().take(30).enumerate() {
-                seed30[i] ^= b;
-            }
+            let (mcfg, mut seed30) = (SecureMultipartConfig::new(), [0x5au8; 30]);
+            seed30.iter_mut().zip(buf).for_each(|(s, &b)| *s ^= b);
             let mut menc = SecureMultipartEncoder::from_random_bytes(seed30, mcfg);
-            let part_body = &buf[..buf.len().min(64)];
-            let mut mwire = Vec::new();
-            dbg_ctx("mp start", menc.start_form_part(b"doc", Some(b"f.bin"), Some(b"application/octet-stream"), [], &mut mwire))?;
-            dbg_ctx("mp body", menc.write_body(part_body, &mut mwire))?;
-            dbg_ctx("mp fin", menc.finish(&mut mwire))?;
-            let ok_rules = MultipartConstraints::allowlist_with_seed(99).with_field_limit("doc", part_body.len() as u64);
-            let mparts = dbg_ctx("mp rules ok", collect_multipart_bounded_with_rules(&mut dbg_ctx("mp dec", SecureMultipartDecoder::new(menc.boundary(), mcfg))?, &mwire, 256, &ok_rules))?;
+            let (part_body, mut mwire) = (&buf[..buf.len().min(64)], Vec::new());
+            dbg_ctx("mp enc", menc.start_form_part(b"doc", Some(b"f.bin"), Some(b"application/octet-stream"), [], &mut mwire).and_then(|_| menc.write_body(part_body, &mut mwire)).and_then(|_| menc.finish(&mut mwire)))?;
+            let dec_rules = |rules: &MultipartConstraints| -> Result<_, MultipartError> { collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(menc.boundary(), mcfg)?, &mwire, 256, rules) };
+            let mparts = dbg_ctx("mp rules ok", dec_rules(&MultipartConstraints::allowlist_with_seed(99).with_field_limit("doc", part_body.len() as u64)))?;
             ceq("mp rules rt", &(mparts.len(), mparts[0].name_str(), mparts[0].body.as_slice()), &(1, Some("doc"), part_body))?;
-            let deny_rules = MultipartConstraints::allowlist_with_seed(99).allow_field("other");
-            ensure!(
-                collect_multipart_bounded_with_rules(&mut dbg_ctx("mp dec deny", SecureMultipartDecoder::new(menc.boundary(), mcfg))?, &mwire, 256, &deny_rules) == Err(MultipartError::FieldNotAllowed),
-                "MultipartConstraints allowlist failed"
-            );
+            ensure!(dec_rules(&MultipartConstraints::allowlist_with_seed(99).allow_field("other")) == Err(MultipartError::FieldNotAllowed), "MultipartConstraints allowlist failed");
             if !part_body.is_empty() {
-                let tight_rules = MultipartConstraints::allowlist_with_seed(99).with_field_limit("doc", (part_body.len() - 1) as u64);
-                ensure!(
-                    collect_multipart_bounded_with_rules(&mut dbg_ctx("mp dec tight", SecureMultipartDecoder::new(menc.boundary(), mcfg))?, &mwire, 256, &tight_rules) == Err(MultipartError::PartBodyTooLarge),
-                    "MultipartConstraints limit failed"
-                );
-                let (end_off, tot_len) = ((part_body.len() - 1) as u64, (part_body.len() + 4) as u64);
-                let mut renc = SecureMultipartEncoder::from_random_bytes(seed30, mcfg);
-                let mut rwire = Vec::new();
-                dbg_ctx("mp cr start", renc.start_byterange_part(b"application/octet-stream", 0, end_off, tot_len, &mut rwire))?;
-                dbg_ctx("mp cr body", renc.write_body(part_body, &mut rwire))?;
-                dbg_ctx("mp cr fin", renc.finish(&mut rwire))?;
+                ensure!(dec_rules(&MultipartConstraints::allowlist_with_seed(99).with_field_limit("doc", (part_body.len() - 1) as u64)) == Err(MultipartError::PartBodyTooLarge), "MultipartConstraints limit failed");
+                let (end_off, tot_len, mut renc, mut rwire) = ((part_body.len() - 1) as u64, (part_body.len() + 4) as u64, SecureMultipartEncoder::from_random_bytes(seed30, mcfg), Vec::new());
+                dbg_ctx("mp cr enc", renc.start_byterange_part(b"application/octet-stream", 0, end_off, tot_len, &mut rwire).and_then(|_| renc.write_body(part_body, &mut rwire)).and_then(|_| renc.finish(&mut rwire)))?;
                 let rparts = dbg_ctx("mp cr dec", dbg_ctx("mp cr new", SecureMultipartDecoder::new(renc.boundary(), mcfg))?.collect_bounded(&rwire, 256))?;
                 ceq("mp ContentRange capture", &rparts[0].content_range, &Some(ContentRange::Bytes { start: 0, end: end_off, complete_len: Some(tot_len) }))?;
             }
@@ -3431,18 +3396,10 @@ pub mod diff_oracle {
                 let (mut dec, mut pos) = (NdjsonDecoder::new(ncfg), 0usize);
                 while pos < buf.len() {
                     match dec.step(&buf[pos..]) {
-                        Ok(NdjsonStep::Record { consumed, .. }) => {
-                            ensure!(consumed > 0 && pos + consumed <= buf.len(), "ndjson consumed");
-                            pos += consumed;
-                        }
-                        Ok(NdjsonStep::Incomplete { consumed }) => {
-                            ensure!(pos + consumed <= buf.len(), "ndjson inc");
-                            if consumed == 0 {
-                                break;
-                            }
-                            pos += consumed;
-                        }
-                        Err(_) => break,
+                        Ok(NdjsonStep::Record { consumed, .. }) if consumed > 0 && pos + consumed <= buf.len() => pos += consumed,
+                        Ok(NdjsonStep::Incomplete { consumed }) if consumed > 0 && pos + consumed <= buf.len() => pos += consumed,
+                        Ok(NdjsonStep::Incomplete { consumed: 0 }) | Err(_) => break,
+                        Ok(_) => return Err("ndjson consumed oob".into()),
                     }
                 }
                 let mut nw = NdjsonWriter::new(Vec::new(), NdjsonEncoder::new(fmt));
@@ -3885,43 +3842,36 @@ pub mod diff_oracle {
             matches!(dbg_ctx("feed_altsvc", ext_cli.feed_frame(&ext_w))?, (H2Event::AltSvc { stream_id: 0, origin: b"https://example.com", field_value }, n) if field_value == altsvc_val && n == ext_w.len()),
             "ALTSVC rt mismatch"
         );
-        let mut sched = PriorityScheduler::new();
-        let u1 = buf.first().map_or(3, |&b| b & 7);
-        let u3 = buf.get(1).map_or(1, |&b| b & 7);
+        let (mut sched, u1, u3) = (PriorityScheduler::new(), buf.first().map_or(3, |&b| b & 7), buf.get(1).map_or(1, |&b| b & 7));
+        let (p1, p3) = (StreamPriority { urgency: u1, incremental: buf.first().is_some_and(|&b| b & 8 != 0) }, StreamPriority { urgency: u3, incremental: buf.get(1).is_some_and(|&b| b & 8 != 0) });
         ext_w.clear();
         let s1 = dbg_ctx("sched req1", ext_cli.send_request(&get_pseudo_hdrs(b"a.com", b"/1"), false, &mut ext_w))?;
         let s3 = dbg_ctx("sched req3", ext_cli.send_request(&get_pseudo_hdrs(b"a.com", b"/3"), false, &mut ext_w))?;
-        let p1 = StreamPriority { urgency: u1, incremental: buf.first().is_some_and(|&b| b & 8 != 0) };
-        let p3 = StreamPriority { urgency: u3, incremental: buf.get(1).is_some_and(|&b| b & 8 != 0) };
-        let (mut pv1, mut pv3) = (Vec::new(), Vec::new());
-        dbg_ctx("p1 enc", p1.encode(&mut pv1))?;
-        dbg_ctx("p3 enc", p3.encode(&mut pv3))?;
-        dbg_ctx("send_prio1", ext_cli.send_priority_update(s1, &pv1, &mut ext_w))?;
-        dbg_ctx("send_prio3", ext_cli.send_priority_update(s3, &pv3, &mut ext_w))?;
+        for (sid, pr) in [(s1, p1), (s3, p3)] {
+            let mut pv = Vec::new();
+            dbg_ctx("prio enc", pr.encode(&mut pv))?;
+            dbg_ctx("send_prio", ext_cli.send_priority_update(sid, &pv, &mut ext_w))?;
+        }
         let mut ppos = 0usize;
         while ppos < ext_w.len() {
-            let (_, n) = dbg_ctx("srv feed sched", ext_srv.feed_frame(&ext_w[ppos..]))?;
-            ppos += n;
+            ppos += dbg_ctx("srv feed sched", ext_srv.feed_frame(&ext_w[ppos..]))?.1;
         }
-        sched.push(s1, p1);
-        sched.push(s3, p3);
+        let push_both = |sched: &mut PriorityScheduler| {
+            sched.push(s1, p1);
+            sched.push(s3, p3);
+        };
+        push_both(&mut sched);
         let first = sched.next_stream(&ext_srv, true).ok_or("PriorityScheduler returned None")?;
-        ensure!(
-            if u3 < u1 {
-                first == s3
-            } else if u1 < u3 {
-                first == s1
-            } else {
-                first == s1 || first == s3
-            },
-            "PriorityScheduler urgency ordering violated"
-        );
-        sched.push(s1, p1);
-        sched.push(s3, p3);
+        let ok_order = match u1.cmp(&u3) {
+            std::cmp::Ordering::Less => first == s1,
+            std::cmp::Ordering::Greater => first == s3,
+            std::cmp::Ordering::Equal => first == s1 || first == s3,
+        };
+        ensure!(ok_order, "PriorityScheduler urgency ordering violated");
+        push_both(&mut sched);
         sched.on_stream_blocked(s1);
         ensure!(sched.next_stream(&ext_srv, false).is_some(), "PriorityScheduler sync_unblocked returned None");
-        sched.push(s1, p1);
-        sched.push(s3, p3);
+        push_both(&mut sched);
         sched.on_stream_blocked(s1);
         ceq("PriorityScheduler blocked", &sched.next_stream(&ext_srv, false), &Some(s3))?;
         sched.on_window_update(s1);
@@ -4024,12 +3974,10 @@ pub mod diff_oracle {
             ensure!(n <= buf.len(), "uni n={n}");
             check_enc_rt!("h3 uni", ust, |v| ust.encode(v), |s| ust.encode(s), UniStreamType::decode);
         }
-        if let Ok((sid, pl)) = decode_h3_datagram(buf) {
-            let mut d = Vec::new();
-            if encode_h3_datagram(sid, pl, &mut d).is_ok() {
-                check_slice_sink("h3 dgram", &d, |s| encode_h3_datagram(sid, pl, s))?;
-                ceq("h3 dgram rt", &dbg(decode_h3_datagram(&d))?, &(sid, pl))?;
-            }
+        if let Ok((sid, pl)) = decode_h3_datagram(buf)
+            && let Ok(d) = check_sink_enc("h3 dgram", |v| encode_h3_datagram(sid, pl, v), |s| encode_h3_datagram(sid, pl, s))
+        {
+            ceq("h3 dgram rt", &dbg(decode_h3_datagram(&d))?, &(sid, pl))?;
         }
         if let Ok((cap, n)) = decode_capsule(buf, 65_536) {
             ensure!(n <= buf.len(), "cap n={n}");
@@ -4097,14 +4045,16 @@ pub mod diff_oracle {
                     ceq("qpack dyn unblock rt", &pairs, &qpack_pairs(&sc_blk))?;
                 }
             }
-            dbg(ddyn.feed_encoder_stream(&es).and_then(|_| ddyn.decode_field_section(&db, &mut sc2, 65_536)))?;
-            ceq("qpack dyn rt", &pairs, &qpack_pairs(&sc2))?;
-            es.clear();
-            db.clear();
-            qenc_dyn.set_max_table_capacity(128, Some(&mut es));
-            qenc_dyn.encode_field_section(&refs, &mut db, Some(&mut es));
-            dbg(ddyn.feed_encoder_stream(&es).and_then(|_| ddyn.decode_field_section(&db, &mut sc2, 65_536)))?;
-            ceq("qpack dyn shrink rt", &pairs, &qpack_pairs(&sc2))?;
+            for (lbl, cap) in [("qpack dyn rt", None), ("qpack dyn shrink rt", Some(128))] {
+                if let Some(c) = cap {
+                    es.clear();
+                    db.clear();
+                    qenc_dyn.set_max_table_capacity(c, Some(&mut es));
+                    qenc_dyn.encode_field_section(&refs, &mut db, Some(&mut es));
+                }
+                dbg(ddyn.feed_encoder_stream(&es).and_then(|_| ddyn.decode_field_section(&db, &mut sc2, 65_536)))?;
+                ceq(lbl, &pairs, &qpack_pairs(&sc2))?;
+            }
         }
         static QPACK_WARM: std::sync::OnceLock<(Vec<u8>, Vec<u8>, QpackDecoder)> = std::sync::OnceLock::new();
         let (ws, wb, warm_dec) = QPACK_WARM.get_or_init(|| {
@@ -4224,6 +4174,26 @@ pub mod diff_oracle {
             ensure!(got, "{msg}");
             Ok(())
         }
+        fn collect_uni(
+            &mut self, ctx: &str, fin_last: bool, dst: &mut marbhttp_h3::transport::H3TransportDriver, dst_tx: &mut Self, mut pick: impl FnMut(marbhttp_h3::H3Event<'_>) -> Option<&[u8]>,
+        ) -> Result<Vec<u8>, String> {
+            let mut out = Vec::new();
+            self.deliver_uni_opts(ctx, fin_last, dst, dst_tx, |ev| {
+                if let Some(d) = pick(ev) {
+                    out.extend_from_slice(d);
+                }
+            })?;
+            Ok(out)
+        }
+        fn collect_bidi(&mut self, ctx: &str, dst: &mut marbhttp_h3::transport::H3TransportDriver, dst_tx: &mut Self, mut pick: impl FnMut(marbhttp_h3::H3Event<'_>) -> Option<&[u8]>) -> Result<Vec<u8>, String> {
+            let mut out = Vec::new();
+            self.deliver_bidi(ctx, dst, dst_tx, |ev| {
+                if let Some(d) = pick(ev) {
+                    out.extend_from_slice(d);
+                }
+            })?;
+            Ok(out)
+        }
     }
     impl marbhttp_h3::transport::QuicTransport for MemQuic {
         type Error = ();
@@ -4303,7 +4273,7 @@ pub mod diff_oracle {
             decode_capsule, decode_webtransport_bidi_header, decode_webtransport_capsule, decode_webtransport_uni_header, encode_close_webtransport_session, encode_webtransport_bidi_header,
             encode_webtransport_uni_header,
             transport::{H3TransportDriver, TransportEvent},
-            Capsule, H3Connection, H3Role,
+            Capsule, H3Connection, H3Event, H3Role,
         };
         if let Ok((sid, n)) = decode_webtransport_uni_header(buf) {
             ensure!(n <= buf.len(), "wt uni n={n}");
@@ -4325,40 +4295,34 @@ pub mod diff_oracle {
         let payload = &buf[..buf.len().min(64)];
         dbg_ctx("wt open uni", cli.open_webtransport_uni_stream(&mut cli_tx, 6, 0))?;
         dbg_ctx("wt send uni", cli.send_webtransport_uni_data(&mut cli_tx, 6, payload, true))?;
-        let mut got_uni = Vec::new();
-        cli_tx.deliver_uni_opts("srv feed wt uni", true, &mut srv, &mut srv_tx, |ev| {
-            if let marbhttp_h3::H3Event::WebTransportUniData { data, .. } = ev {
-                got_uni.extend_from_slice(data);
-            }
+        let got_uni = cli_tx.collect_uni("srv feed wt uni", true, &mut srv, &mut srv_tx, |ev| match ev {
+            H3Event::WebTransportUniData { data, .. } => Some(data),
+            _ => None,
         })?;
         cbytes("wt uni rt", &got_uni, payload)?;
         dbg_ctx("wt open bidi", cli.open_webtransport_bidi_stream(&mut cli_tx, 4, 0))?;
         dbg_ctx("wt send bidi", cli.send_webtransport_bidi_data(&mut cli_tx, 4, payload, true))?;
-        let mut got_bidi = Vec::new();
-        cli_tx.deliver_bidi("srv feed wt bidi", &mut srv, &mut srv_tx, |ev| {
-            if let marbhttp_h3::H3Event::WebTransportBidiData { data, .. } = ev {
-                got_bidi.extend_from_slice(data);
-            }
+        let got_bidi = cli_tx.collect_bidi("srv feed wt bidi", &mut srv, &mut srv_tx, |ev| match ev {
+            H3Event::WebTransportBidiData { data, .. } => Some(data),
+            _ => None,
         })?;
         cbytes("wt bidi rt", &got_bidi, payload)?;
         dbg_ctx("wt send capsule", cli.send_capsule(&mut cli_tx, 0, &Capsule::Datagram { payload }, false))?;
-        let mut got_cap = Vec::new();
-        cli_tx.deliver_bidi("srv feed capsule", &mut srv, &mut srv_tx, |ev| {
-            if let marbhttp_h3::H3Event::Data { data, .. } = ev {
-                got_cap.extend_from_slice(data);
-            }
+        let got_cap = cli_tx.collect_bidi("srv feed capsule", &mut srv, &mut srv_tx, |ev| match ev {
+            H3Event::Data { data, .. } => Some(data),
+            _ => None,
         })?;
         ceq("wt capsule data rt", &dbg_ctx("wt cap dec", decode_capsule(&got_cap, 65_536))?, &(Capsule::Datagram { payload }, got_cap.len()))?;
         dbg_ctx("wt send dgram", cli.send_datagram(&mut cli_tx, 0, payload))?;
         let mut got_dg = None;
         cli_tx.deliver_dgrams("srv feed dgram", &mut srv, &mut srv_tx, |ev| {
-            if let marbhttp_h3::H3Event::Datagram { stream_id: 0, payload: p } = ev {
+            if let H3Event::Datagram { stream_id: 0, payload: p } = ev {
                 got_dg = Some(p.to_vec());
             }
         })?;
         cbytes("wt dgram rt", got_dg.as_deref().ok_or("missing H3Event::Datagram")?, payload)?;
         dbg_ctx("wt send drain", cli.send_capsule(&mut cli_tx, 0, &Capsule::DrainWebTransportSession, false))?;
-        cli_tx.expect_bidi("srv feed drain", "missing WebTransportSessionDrain", &mut srv, &mut srv_tx, |ev| matches!(ev, marbhttp_h3::H3Event::WebTransportSessionDrain { session_id: 0 }))?;
+        cli_tx.expect_bidi("srv feed drain", "missing WebTransportSessionDrain", &mut srv, &mut srv_tx, |ev| matches!(ev, H3Event::WebTransportSessionDrain { session_id: 0 }))?;
         let wt_code = u32::from(buf.first().copied().unwrap_or(7));
         dbg_ctx("wt send close", cli.send_capsule(&mut cli_tx, 0, &Capsule::CloseWebTransportSession { error_code: wt_code, message: b"done" }, true))?;
         cli_tx.expect_bidi(
@@ -4366,7 +4330,7 @@ pub mod diff_oracle {
             "missing WebTransportSessionClose",
             &mut srv,
             &mut srv_tx,
-            |ev| matches!(ev, marbhttp_h3::H3Event::WebTransportSessionClose { session_id: 0, error_code, message: b"done" } if error_code == wt_code),
+            |ev| matches!(ev, H3Event::WebTransportSessionClose { session_id: 0, error_code, message: b"done" } if error_code == wt_code),
         )?;
         {
             let (mut p_cli, mut p_srv) = h3_push_established_pair()?.clone();
@@ -4375,8 +4339,8 @@ pub mod diff_oracle {
             dbg_ctx("h3 send_push_data", p_srv.send_push_data(&mut p_srv_tx, 7, payload, false))?;
             dbg_ctx("h3 send_push_trailers", p_srv.send_push_trailers(&mut p_srv_tx, 7, &[(b"x-push-digest", b"ok")]))?;
             p_srv_tx.deliver_uni_opts("cli feed push uni", true, &mut p_cli, &mut p_cli_tx, |ev| match ev {
-                marbhttp_h3::H3Event::PushData { stream_id: 7, push_id: 0, data, .. } => got_pd.extend_from_slice(data),
-                marbhttp_h3::H3Event::PushTrailers { stream_id: 7, push_id: 0 } => got_pt = true,
+                H3Event::PushData { stream_id: 7, push_id: 0, data, .. } => got_pd.extend_from_slice(data),
+                H3Event::PushTrailers { stream_id: 7, push_id: 0 } => got_pt = true,
                 _ => {}
             })?;
             ensure!(got_pt, "missing PushTrailers");
@@ -4384,16 +4348,13 @@ pub mod diff_oracle {
         }
         dbg_ctx("h3 flush", cli.flush_pending(&mut cli_tx))?;
         ensure!(!cli.has_pending_writes(), "MemQuic should leave no pending writes");
-        let mut fdrv = H3TransportDriver::new(H3Connection::new_established(wt_h3_cfg(H3Role::Server)));
-        let mut ftx = MemQuic::default();
+        let (mut fdrv, mut ftx) = (H3TransportDriver::new(H3Connection::new_established(wt_h3_cfg(H3Role::Server))), MemQuic::default());
         for (tag, ev) in [
             ("fdrv bidi", TransportEvent::BidiStreamData { stream_id: 8, data: buf, fin: true }),
             ("fdrv uni", TransportEvent::UniStreamData { stream_id: 10, data: buf, fin: false }),
             ("fdrv dgram", TransportEvent::Datagram { data: buf }),
         ] {
-            if let Err(e) = fdrv.process_event(&mut ftx, ev, |_, _| {}) {
-                chk_h3_scope(tag, e.scope())?;
-            }
+            chk_h3_err(tag, fdrv.process_event(&mut ftx, ev, |_, _| {}))?;
         }
         let mut fpush = H3Connection::new_client_established(wt_h3_cfg(H3Role::Client));
         chk_h3_err("fpush bind", fpush.bind_push_stream(7, buf))?;
@@ -4629,19 +4590,14 @@ pub mod diff_oracle {
                 .with_wt_initial_max_streams_uni(1)
                 .with_wt_initial_max_streams_bidi(1);
             let (mut dcli, mut dsrv) = h3_establish_wt_pair(H3Connection::new_client_established(d15_cfg), H3Connection::new_established(d15_cfg), b"webtransport-h3", b"wt15.example", b"/s", false)?;
-            let (mut dctx, mut dstx) = (MemQuic::default(), MemQuic::default());
+            let (mut dctx, mut dstx, mut got_d15_fc) = (MemQuic::default(), MemQuic::default(), 0usize);
             dbg_ctx("d15 open uni 1", dcli.open_webtransport_uni_stream(&mut dctx, 6, 0))?;
             ensure!(dcli.open_webtransport_uni_stream(&mut dctx, 10, 0) == Err(H3Error::MaxConcurrentStreamsExceeded), "d15 uni stream credit");
             dbg_ctx("d15 send uni data", dcli.send_webtransport_uni_data(&mut dctx, 6, b"0123456789ab", false))?;
             ensure!(dcli.send_webtransport_uni_data(&mut dctx, 6, b"overflow", false) == Err(H3Error::BodyTooLarge), "d15 data credit");
             dbg_ctx("d15 grant uni", dsrv.send_capsule(&mut dstx, 0, &Capsule::WtMaxStreamsUni { max_streams: 2 }, false))?;
             dbg_ctx("d15 grant data", dsrv.send_capsule(&mut dstx, 0, &Capsule::WtMaxData { max_data: 64 }, false))?;
-            let mut got_d15_fc = 0usize;
-            dstx.deliver_bidi("d15 cli fc", &mut dcli, &mut dctx, |ev| {
-                if matches!(ev, H3Event::WebTransportMaxStreamsUni { .. } | H3Event::WebTransportMaxData { .. }) {
-                    got_d15_fc += 1;
-                }
-            })?;
+            dstx.deliver_bidi("d15 cli fc", &mut dcli, &mut dctx, |ev| got_d15_fc += usize::from(matches!(ev, H3Event::WebTransportMaxStreamsUni { .. } | H3Event::WebTransportMaxData { .. })))?;
             ceq("d15 fc events", &got_d15_fc, &2)?;
             dbg_ctx("d15 open uni 2", dcli.open_webtransport_uni_stream(&mut dctx, 10, 0))?;
             dbg_ctx("d15 send uni data 2", dcli.send_webtransport_uni_data(&mut dctx, 6, b"overflow", true))?;
@@ -4679,9 +4635,9 @@ pub mod diff_oracle {
             dbg_ctx("timeout guard ok", guard.record_progress(128, Duration::from_secs(1)))?;
             ceq("timeout guard idle err", &guard.check(Duration::from_secs(7)), &Err(BodyTimeoutError::IdleTimeout))?;
             guard.reset();
-            dbg_ctx("timeout guard start", guard.record_progress(16, Duration::from_secs(0)))?;
-            dbg_ctx("timeout guard mid", guard.record_progress(16, Duration::from_secs(4)))?;
-            dbg_ctx("timeout guard mid2", guard.record_progress(16, Duration::from_secs(8)))?;
+            for secs in [0, 4, 8] {
+                dbg_ctx("timeout guard prog", guard.record_progress(16, Duration::from_secs(secs)))?;
+            }
             ceq("timeout guard total err", &guard.check(Duration::from_secs(11)), &Err(BodyTimeoutError::TotalDeadlineExceeded))?;
 
             use marbhttp_header_secure::{
@@ -4707,14 +4663,14 @@ pub mod diff_oracle {
             ensure!(rem_p.max_age == Some(0) && rem_p.value.is_empty(), "SetCookie removal semantics");
             let bad_cred = marbhttp_header_secure::cors::CorsPolicy::new(marbhttp_header_secure::cors::CorsAllowedOrigins::Any).with_credentials(true);
             ceq("cors wildcard+creds valid origin", &bad_cred.evaluate_actual(Some(b"https://a.example")), &Err(marbhttp_header_secure::cors::CorsRejectReason::WildcardWithCredentials))?;
-            let tight_gcfg = marbhttp_body::codec::DecompressionGuardConfig::new().with_max_output_bytes(64).with_max_expansion_ratio(2).with_ratio_grace_bytes(8);
-            let mut rguard = marbhttp_body::codec::DecompressionGuard::new(tight_gcfg);
-            ensure!(rguard.record(1, 11) == Err(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard ratio check");
-            ensure!(rguard.latched_error() == Some(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard ratio latch");
-            ensure!(rguard.record(100, 1) == Err(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard latch persists");
+            let mut rguard = marbhttp_body::codec::DecompressionGuard::new(marbhttp_body::codec::DecompressionGuardConfig::new().with_max_output_bytes(64).with_max_expansion_ratio(2).with_ratio_grace_bytes(8));
+            let ratio_err = marbhttp_body::codec::CodecError::ExpansionRatioExceeded;
+            ensure!(rguard.record(1, 11) == Err(ratio_err) && rguard.latched_error() == Some(ratio_err) && rguard.record(100, 1) == Err(ratio_err), "DecompressionGuard ratio/latch");
             rguard.reset();
-            ensure!(rguard.latched_error().is_none() && rguard.in_bytes() == 0 && rguard.out_bytes() == 0, "DecompressionGuard reset");
-            ensure!(rguard.record(65, 65) == Err(marbhttp_body::codec::CodecError::DecompressedTooLarge), "DecompressionGuard max_output_bytes");
+            ensure!(
+                rguard.latched_error().is_none() && rguard.in_bytes() == 0 && rguard.out_bytes() == 0 && rguard.record(65, 65) == Err(marbhttp_body::codec::CodecError::DecompressedTooLarge),
+                "DecompressionGuard reset/ceiling"
+            );
         }
         Ok(())
     }
