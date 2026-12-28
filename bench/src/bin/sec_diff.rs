@@ -281,6 +281,30 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
             record_capped(&mut r.fails[11], usize::MAX, || format!("H2-SMUG-ACCEPTED CASE {i}"));
         }
     }
+    {
+        use marbhttp_h2::HpackEncoder;
+        let (mut st_enc, mut st_dec, mut st_sc, mut wire) = (HpackEncoder::new(4096), HpackDecoder::default(), HeaderBlockScratch::new(), Vec::new());
+        let poison_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.example"), (b"x-poison", b"ok\r\nX-Smug: 1")];
+        for blk_idx in 0..2 {
+            wire.clear();
+            st_enc.encode_into(poison_hdrs, &mut wire);
+            if st_dec.decode_into(&wire, &mut st_sc, 65_536).is_ok() && validate_h2_request(&st_sc, &sec_cfg).is_ok() {
+                record_capped(&mut r.fails[11], usize::MAX, || format!("H2-STATEFUL-HPACK-POISON-ACCEPTED BLK {blk_idx}"));
+            }
+        }
+        for (i, &bad_tsu) in [&b"\x82\x20"[..], b"\x3f\xe2\x1f"].iter().enumerate() {
+            if st_dec.decode_into(bad_tsu, &mut st_sc, 65_536).is_ok() {
+                record_capped(&mut r.fails[11], usize::MAX, || format!("H2-STATEFUL-HPACK-TSU-ACCEPTED CASE {i}"));
+            }
+        }
+        st_enc.set_max_table_size(128);
+        let ok_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/ok"), (b":authority", b"a.example"), (b"x-trace", b"seq-2")];
+        wire.clear();
+        st_enc.encode_into(ok_hdrs, &mut wire);
+        if st_dec.decode_into(&wire, &mut st_sc, 65_536).is_err() || validate_h2_request(&st_sc, &sec_cfg).is_err() {
+            record_capped(&mut r.fails[11], usize::MAX, || "H2-STATEFUL-HPACK-SHRINK-FAILED".into());
+        }
+    }
     for (i, &raw) in h3_res.iter().enumerate() {
         if parse_h3_frame(raw, 65_536).is_ok() {
             record_capped(&mut r.fails[12], usize::MAX, || format!("H3-RESERVED-FRAME-ACCEPTED CASE {i}"));
@@ -289,6 +313,65 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
     for (i, &blk) in h3_smug.iter().enumerate() {
         if h3d.decode_field_section(blk, &mut h3s, 65_536).is_ok() && validate_h3_request(&h3s, &sec_cfg).is_ok() {
             record_capped(&mut r.fails[12], usize::MAX, || format!("H3-SMUG-QPACK-ACCEPTED CASE {i}"));
+        }
+    }
+    {
+        use marbhttp_h3::QpackEncoder;
+        let (mut qenc, mut qdec, mut qsc, mut es, mut fb) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 4), QpackScratch::new(), Vec::new(), Vec::new());
+        let poison_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.example"), (b"x-poison", b"ok\r\nX-Smug: 1")];
+        for blk_idx in 0..2 {
+            es.clear();
+            fb.clear();
+            qenc.encode_field_section(poison_hdrs, &mut fb, Some(&mut es));
+            if qdec.feed_encoder_stream(&es).is_ok() && qdec.decode_field_section(&fb, &mut qsc, 65_536).is_ok() && validate_h3_request(&qsc, &sec_cfg).is_ok() {
+                record_capped(&mut r.fails[12], usize::MAX, || format!("H3-STATEFUL-QPACK-POISON-ACCEPTED BLK {blk_idx}"));
+            }
+        }
+        if QpackDecoder::new(64, 0).feed_encoder_stream(&[0x3f, 0xe1, 0x1f]).is_ok() {
+            record_capped(&mut r.fails[12], usize::MAX, || "H3-STATEFUL-QPACK-CAP-OVERFLOW-ACCEPTED".into());
+        }
+        if QpackDecoder::new(4096, 0).decode_field_section(&[0x02, 0x00, 0x80], &mut qsc, 65_536).is_ok() {
+            record_capped(&mut r.fails[12], usize::MAX, || "H3-STATEFUL-QPACK-RIC-OOB-ACCEPTED".into());
+        }
+    }
+    {
+        use marbhttp_body::codec::{BoundedDecoder, CodecError, DecompressionGuard, DecompressionGuardConfig, GzipDecoder, GzipEncoder, StreamCodec as _};
+        let gcfg = DecompressionGuardConfig::new().with_max_output_bytes(128).with_max_expansion_ratio(4).with_ratio_grace_bytes(16);
+        let mut g = DecompressionGuard::new(gcfg);
+        if g.record(1, 21) != Err(CodecError::ExpansionRatioExceeded) || g.latched_error() != Some(CodecError::ExpansionRatioExceeded) {
+            record_capped(&mut r.fails[13], usize::MAX, || "DECOMP-GUARD-RATIO-FAILED".into());
+        }
+        g.reset();
+        if g.record(200, 129) != Err(CodecError::DecompressedTooLarge) || g.latched_error() != Some(CodecError::DecompressedTooLarge) {
+            record_capped(&mut r.fails[13], usize::MAX, || "DECOMP-GUARD-CEILING-FAILED".into());
+        }
+        let bomb_plain = vec![b'A'; 4096];
+        let mut gz_wire = vec![0u8; 512];
+        let mut genc = GzipEncoder::new();
+        if let Ok(p) = genc.process(&bomb_plain, &mut gz_wire, true) {
+            gz_wire.truncate(p.produced);
+            let mut bdec = BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(5).with_ratio_grace_bytes(32));
+            let mut out = [0u8; 256];
+            let mut pos = 0usize;
+            let mut rejected = false;
+            for _ in 0..32 {
+                match bdec.process(&gz_wire[pos..], &mut out, true) {
+                    Ok(step) => {
+                        pos += step.consumed;
+                        if step.finished {
+                            break;
+                        }
+                    }
+                    Err(CodecError::ExpansionRatioExceeded | CodecError::DecompressedTooLarge) => {
+                        rejected = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !rejected {
+                record_capped(&mut r.fails[13], usize::MAX, || "DECOMP-GUARD-GZIP-BOMB-ACCEPTED".into());
+            }
         }
     }
     println!("chunked={} range={} h2={} h3={} body={} cond={} uri={} hmap={} fails={:?}", r.totals[2], r.totals[5], r.totals[6], r.totals[7], r.totals[8], r.totals[9], r.totals[10], r.totals[11], r.fails);

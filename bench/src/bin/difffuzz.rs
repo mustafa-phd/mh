@@ -175,11 +175,18 @@ fn gen_structured(rng: &mut Rng, kind: u8, seeds: &[&[u8]], out: &mut Vec<u8>) {
                     out.extend_from_slice(pl);
                 }
             } else {
-                if rng.below(4) == 0 {
-                    out.extend_from_slice(&[0x3f, 0xe1, 0x1f]);
+                if rng.below(3) == 0 {
+                    out.extend_from_slice(rng.pick(&[&b"\x3f\xe1\x1f"[..], b"\x20", b"\x3f\x61"]));
                 }
                 out.extend_from_slice(&[0x82, 0x87, 0x84]);
-                out.extend_from_slice(rng.pick(&[&b"\x00\x11transfer-encoding\x07chunked"[..], b"\x00\x03x-a\x0bv\r\nX-Smug: 1", b"\x40\x07x-trace\x05dyn-1\xbe", b"\x00\x04Host\x05a.com", b"\x00\x02te\x08trailers"]));
+                out.extend_from_slice(rng.pick(&[
+                    &b"\x00\x11transfer-encoding\x07chunked"[..],
+                    b"\x00\x03x-a\x0bv\r\nX-Smug: 1",
+                    b"\x40\x07x-trace\x05dyn-1\xbe",
+                    b"\x40\x07x-trace\x05dyn-1\x40\x06x-next\x05dyn-2\xbe\xbf",
+                    b"\x00\x04Host\x05a.com",
+                    b"\x00\x02te\x08trailers",
+                ]));
             }
         }
         5 => out.extend_from_slice(rng.pick(seeds)),
@@ -210,7 +217,7 @@ fn gen_structured(rng: &mut Rng, kind: u8, seeds: &[&[u8]], out: &mut Vec<u8>) {
                 }
             }
             2 => out.extend_from_slice(rng.pick(&[&b"\x01\x00"[..], b"\x54\x00", b"\x41\x00", b"\xb8\xae\x00", b"\x68\x43\x04\x00\x00\x00\x00"])),
-            _ => out.extend_from_slice(b"\x3f\xe1\x1f\xc0\x07api.com"),
+            _ => out.extend_from_slice(rng.pick(&[&b"\x3f\xe1\x1f\xc0\x07api.com"[..], b"\x3f\x61\x45x-dyn\x03val", b"\x02\x00\x80\xd1\xd7\xc1"])),
         },
         8 => match rng.below(4) {
             0 => push_all(out, &[*rng.pick(UP), *rng.pick(UQ)]),
@@ -226,6 +233,9 @@ fn gen_structured(rng: &mut Rng, kind: u8, seeds: &[&[u8]], out: &mut Vec<u8>) {
             b":keepalive\r\ndata: line1\r\ndata: line2\r\n\r\n",
             b"a=1&b=hello+world%21&c=%20",
             b"k=%00&bad=%ZZ&u=%ff",
+            b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            b"\x78\x9c\x03\x00\x00\x00\x00\x01",
+            b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xed\xc1\x01\x0d\x00\x00\x00\xc2\xa0\xf7\x4f\x6d\x0e\x37\xa0\x00\x00\x00",
         ])),
         _ => {
             let len = rng.below(48);

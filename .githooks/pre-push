@@ -54,8 +54,9 @@ for tool in cmake clang perl go; do
 done
 if [ -z "$missing_quiche_tools" ]; then
     run_step cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
+    run_step cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests
 else
-    printf '[pre-push] SKIP: cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings (missing build tools: %s)\n' "$missing_quiche_tools"
+    printf '[pre-push] SKIP: marbhttp-h3 --features tokio-quiche clippy/tests (missing build tools: %s)\n' "$missing_quiche_tools"
 fi
 run_step sh -n .githooks/pre-commit .githooks/pre-push
 run_step bash -n bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh

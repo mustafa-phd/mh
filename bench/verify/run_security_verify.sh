@@ -13,6 +13,10 @@ FUZZ_SECS=10
 RUN_FUZZ=1
 SHOW_INVENTORY=0
 CORPORA_DIR="${MH_CORPORA_DIR:-}"
+EXPLICIT_CORPORA_DIR=0
+if [ -n "$CORPORA_DIR" ]; then
+    EXPLICIT_CORPORA_DIR=1
+fi
 FETCH_CORPORA=0
 ORACLE_TMP_DIR=""
 H2_SRV_PID=""
@@ -78,11 +82,13 @@ while [ "$#" -gt 0 ]; do
         --corpora-dir)
             [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "error: --corpora-dir requires a non-empty path" >&2; exit 2; }
             CORPORA_DIR="$2"
+            EXPLICIT_CORPORA_DIR=1
             shift 2
             ;;
         --corpora-dir=*)
             CORPORA_DIR="${1#--corpora-dir=}"
             [ -n "$CORPORA_DIR" ] || { echo "error: --corpora-dir cannot be empty" >&2; exit 2; }
+            EXPLICIT_CORPORA_DIR=1
             shift
             ;;
         --fetch-corpora)
@@ -209,6 +215,22 @@ case "$(uname -m)" in
         ;;
 esac
 
+missing_quiche_tools=""
+for tool in cmake clang perl go; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        missing_quiche_tools="${missing_quiche_tools:+${missing_quiche_tools}, }${tool}"
+    fi
+done
+if [ -z "$missing_quiche_tools" ]; then
+    printf '  [run] marbhttp-h3 --features tokio-quiche (clippy + tests)\n'
+    cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
+    cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests
+    record_result "Core" "marbhttp-h3 (tokio-quiche)" "PASS" "tokio-quiche clippy + lib/integration tests passed"
+else
+    printf '  [SKIP: install %s] marbhttp-h3 --features tokio-quiche skipped.\n' "$missing_quiche_tools"
+    record_result "Core" "marbhttp-h3 (tokio-quiche)" "SKIP" "missing build tools: ${missing_quiche_tools}"
+fi
+
 if [ -z "$CORPORA_DIR" ]; then
     DEFAULT_CORPORA_DIR="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/mh_corpora"
     if [ "$FETCH_CORPORA" -eq 1 ] || [ -d "$DEFAULT_CORPORA_DIR" ]; then
@@ -221,10 +243,15 @@ if [ "$FETCH_CORPORA" -eq 1 ]; then
     bash bench/verify/fetch_official_corpora.sh --dir "$CORPORA_DIR"
 fi
 
+if [ "$EXPLICIT_CORPORA_DIR" -eq 1 ] && [ ! -d "$CORPORA_DIR" ]; then
+    echo "error: configured corpora directory not found: $CORPORA_DIR (refusing false pass)" >&2
+    exit 1
+fi
+
 if [ -n "$CORPORA_DIR" ] && [ -d "$CORPORA_DIR" ]; then
-    printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112/9113/9114/9651/3986 + 8 official corpora)\n' "$CORPORA_DIR"
-    cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR"
-    record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC suite + official corpora (${CORPORA_DIR})"
+    printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112/9113/9114/9651/3986 + 8 official corpora)\n' "$CORPORA_DIR"
+    cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR" --strict
+    record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC suite + 8 official corpora (${CORPORA_DIR})"
 else
     printf '  [run] rfc_conformance (RFC 9110/9111/9112/9113/9114/9651/3986)\n'
     cargo run --release -p bench --bin rfc_conformance
