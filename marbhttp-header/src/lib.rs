@@ -567,134 +567,12 @@ pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Re
     }
     parse_headers_slow(src, dst)
 }
-#[inline(never)]
-fn validate_chunk_ext(s: &[u8], mut i: usize, max_ext: Option<usize>) -> result::Result<Option<usize>, InvalidChunkSize> {
-    let total = s.len();
-    if i >= total {
-        return Ok(None);
-    } else if matches!(s[i], b'\r' | b'\n') {
-        return Ok(Some(i));
-    }
-    if matches!(s[i], b' ' | b'\t') {
-        i = skip_ows(&s[..max_ext.map_or(total, |m| total.min(i.saturating_add(m)))], i);
-        if i >= total {
-            return Ok(None);
-        }
-    }
-    ensure!(s[i] == b';', InvalidChunkSize);
-    let lim = max_ext.map_or(total, |m| total.min((i + 1).saturating_add(m)));
-    let nb = |p| {
-        if p < lim {
-            Ok(Some(s[p]))
-        } else if p >= total {
-            Ok(None)
-        } else {
-            Err(InvalidChunkSize)
-        }
-    };
-    let scan = |p: &mut usize, pred: fn(u8) -> bool| -> result::Result<bool, InvalidChunkSize> {
-        let st = *p;
-        while *p < lim && pred(s[*p]) {
-            *p += 1;
-        }
-        ensure!(!(*p >= lim && *p < total && pred(s[*p])), InvalidChunkSize);
-        Ok(*p > st)
-    };
-    let bws = |p: &mut usize| scan(p, |c| matches!(c, b' ' | b'\t'));
-    let tok = |p: &mut usize| -> result::Result<Option<()>, InvalidChunkSize> {
-        if scan(p, is_tchar_byte)? {
-            Ok(Some(()))
-        } else if nb(*p)?.is_none() {
-            Ok(None)
-        } else {
-            Err(InvalidChunkSize)
-        }
-    };
-    let mut pos = i;
-    loop {
-        pos += 1;
-        bws(&mut pos)?;
-        if tok(&mut pos)?.is_none() {
-            return Ok(None);
-        }
-        let mut had = bws(&mut pos)?;
-        let b = if pos < total && matches!(s[pos], b'\r' | b'\n') {
-            s[pos]
-        } else {
-            let Some(c) = nb(pos)? else {
-                return Ok(None);
-            };
-            c
-        };
-        if b == b'=' {
-            pos += 1;
-            bws(&mut pos)?;
-            let Some(v0) = nb(pos)? else {
-                return Ok(None);
-            };
-            if v0 == b'"' {
-                pos += 1;
-                loop {
-                    let Some(q) = nb(pos)? else {
-                        return Ok(None);
-                    };
-                    pos += 1;
-                    if q == b'"' {
-                        break;
-                    }
-                    let c = if q == b'\\' {
-                        let Some(e) = nb(pos)? else {
-                            return Ok(None);
-                        };
-                        pos += 1;
-                        e
-                    } else {
-                        q
-                    };
-                    ensure!(simd::is_qdtext(c), InvalidChunkSize);
-                }
-            } else if tok(&mut pos)?.is_none() {
-                return Ok(None);
-            }
-            had = bws(&mut pos)?;
-        }
-        match s.get(pos) {
-            None => return Ok(None),
-            Some(b';') if pos < lim => continue,
-            Some(b'\r' | b'\n') if !had => return Ok(Some(pos)),
-            _ => return Err(InvalidChunkSize),
-        }
-    }
-}
 #[inline(always)]
 fn parse_chunk_size_inner(buf: &[u8], max_ext: Option<usize>) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
-    let (len, mut pos, mut size) = (buf.len(), 0usize, 0u64);
-    while pos < len.min(16) {
-        let d = hex_nibble(buf[pos]);
-        if d == 0xFF {
-            break;
-        }
-        size = (size << 4) | (d as u64);
-        pos += 1;
-    }
-    if pos >= len {
-        return Ok(Status::Partial);
-    }
-    ensure!(pos != 0 && !(pos == 16 && hex_nibble(buf[pos]) != 0xFF), InvalidChunkSize);
-    if pos + 1 < len && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
-        return Ok(Status::Complete((pos + 2, size)));
-    }
-    if buf[pos] != b'\r' {
-        pos = match validate_chunk_ext(buf, pos, max_ext)? {
-            Some(p) if buf[p] == b'\r' => p,
-            None => return Ok(Status::Partial),
-            _ => return Err(InvalidChunkSize),
-        };
-    }
-    match buf.get(pos + 1) {
-        None => Ok(Status::Partial),
-        Some(b'\n') => Ok(Status::Complete((pos + 2, size))),
-        Some(_) => Err(InvalidChunkSize),
+    match marbhttp_header_secure::_chunk::parse_chunk_size(buf, max_ext) {
+        Ok(Some(v)) => Ok(Status::Complete(v)),
+        Ok(None) => Ok(Status::Partial),
+        Err(_) => Err(InvalidChunkSize),
     }
 }
 #[doc = "Parses a chunked transfer-coding size line (`hex[;ext]\\r\\n`), returning `(consumed, size)`. Prefer [`parse_chunk_size_with_max_ext`] for untrusted input to bound extension scanning."]
@@ -1081,93 +959,7 @@ pub mod cond {
     use marbhttp_header_secure::trim_ows;
 
     def_err_enum!(#[doc = "Errors returned when parsing HTTP-date, ETag, Cache-Control, Vary, Age, or Retry-After header values."] pub enum CondError { InvalidDate => "invalid HTTP-date", InvalidETag => "invalid entity-tag", InvalidCacheControl => "invalid Cache-Control directive", InvalidVary => "invalid Vary header", InvalidAge => "invalid Age header", InvalidRetryAfter => "invalid Retry-After header" });
-    #[doc = "Parsed RFC 9110 §5.6.7 HTTP-date in GMT/UTC."]
-    #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    pub struct HttpDate {
-        #[doc = "Four-digit Gregorian year (`0000`..=`9999`)."]
-        pub year: u16,
-        #[doc = "Month of year (`1`..=`12`)."]
-        pub month: u8,
-        #[doc = "Day of month (`1`..=`31`)."]
-        pub day: u8,
-        #[doc = "Hour of day (`0`..=`23`)."]
-        pub hour: u8,
-        #[doc = "Minute of hour (`0`..=`59`)."]
-        pub minute: u8,
-        #[doc = "Second of minute (`0`..=`60`, allowing leap second `60` per RFC 9110)."]
-        pub second: u8,
-    }
-    impl HttpDate {
-        #[inline(always)]
-        const fn as_sec(self) -> marbhttp_header_secure::cookie::HttpDate {
-            marbhttp_header_secure::cookie::HttpDate { year: self.year, month: self.month, day: self.day, hour: self.hour, minute: self.minute, second: self.second }
-        }
-        #[inline(always)]
-        const fn from_sec(d: marbhttp_header_secure::cookie::HttpDate) -> Self {
-            Self { year: d.year, month: d.month, day: d.day, hour: d.hour, minute: d.minute, second: d.second }
-        }
-        #[doc = "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`)."]
-        #[inline]
-        pub fn parse(input: &[u8]) -> Result<Self, CondError> {
-            parse_http_date(input)
-        }
-        #[doc = "Constructs an [`HttpDate`] from signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1), returning `None` outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`."]
-        #[inline]
-        pub const fn from_unix_secs(secs: i64) -> Option<Self> {
-            match marbhttp_header_secure::cookie::HttpDate::from_unix_secs(secs) {
-                Some(d) => Some(Self::from_sec(d)),
-                None => None,
-            }
-        }
-        #[cfg(feature = "std")]
-        #[doc = "Converts a `std::time::SystemTime` to an [`HttpDate`] (truncating sub-second precision), returning `None` if outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`."]
-        #[inline]
-        pub fn from_system_time(time: std::time::SystemTime) -> Option<Self> {
-            marbhttp_header_secure::cookie::HttpDate::from_system_time(time).map(Self::from_sec)
-        }
-        #[cfg(feature = "std")]
-        #[doc = "Converts this [`HttpDate`] to a `std::time::SystemTime`, returning `None` if invalid or out of platform `SystemTime` range."]
-        #[inline]
-        pub fn to_system_time(self) -> Option<std::time::SystemTime> {
-            self.as_sec().to_system_time()
-        }
-        #[doc = "Converts this UTC date/time to signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1)."]
-        #[inline]
-        pub fn to_unix_secs(self) -> i64 {
-            self.as_sec().to_unix_secs()
-        }
-        #[inline(always)]
-        fn format_array(self) -> Option<[u8; 29]> {
-            self.as_sec().to_imf_fixdate()
-        }
-        #[inline(never)]
-        fn encode_dyn(self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
-            out.try_extend_from_slice(&self.format_array().ok_or(crate::SinkOverflow)?)?;
-            Ok(29)
-        }
-        #[doc = "Encodes this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `out`."]
-        #[inline(always)]
-        pub fn encode<S: crate::ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-            self.encode_dyn(&mut crate::as_dyn_sink(out))
-        }
-        #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."]
-        #[inline]
-        pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-            let arr = self.format_array()?;
-            let out = buf.get_mut(..29)?;
-            out.copy_from_slice(&arr);
-            // SAFETY: `format_array` writes only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
-            Some(unsafe { crate::simd::ascii_str_unchecked(out) })
-        }
-    }
-    crate::impl_typed_header!(HttpDate, CondError, Date, copy);
-    impl fmt::Display for HttpDate {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let arr = self.format_array().ok_or(fmt::Error)?;
-            // SAFETY: `arr` contains only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
-            f.write_str(unsafe { crate::simd::ascii_str_unchecked(&arr) })
-        }
-    }
+    pub use marbhttp_header_secure::cookie::HttpDate;
     #[doc = "Parsed RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."]
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum RetryAfter {
@@ -1186,7 +978,7 @@ pub mod cond {
         fn encode_dyn(self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
             match self {
                 Self::DelaySeconds(s) => crate::range::write_u64_dec_sink(s, out),
-                Self::Date(d) => d.encode_dyn(out),
+                Self::Date(d) => d.encode(out),
             }
         }
         #[doc = "Encodes this `Retry-After` value into `out` without allocation."]
@@ -1230,7 +1022,7 @@ pub mod cond {
     #[doc = "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`)."]
     #[inline]
     pub fn parse_http_date(input: &[u8]) -> Result<HttpDate, CondError> {
-        marbhttp_header_secure::cookie::HttpDate::_parse_rfc9110(input).map(HttpDate::from_sec).map_err(|_| CondError::InvalidDate)
+        HttpDate::_parse_rfc9110(input).map_err(|_| CondError::InvalidDate)
     }
     #[doc = "Parsed RFC 9110 §8.8.3 HTTP `ETag` (`\"opaque-tag\"` or `W/\"opaque-tag\"`)."]
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2082,11 +1874,13 @@ pub mod uri {
         }
     }
 
-    #[inline(always)]
-    fn map_uri_build_err(e: UriBuildError) -> QueryBuildError {
-        match e {
-            UriBuildError::BufferTooSmall => QueryBuildError::BufferTooSmall,
-            _ => QueryBuildError::ControlChar,
+    impl From<UriBuildError> for QueryBuildError {
+        #[inline(always)]
+        fn from(e: UriBuildError) -> Self {
+            match e {
+                UriBuildError::BufferTooSmall => Self::BufferTooSmall,
+                _ => Self::ControlChar,
+            }
         }
     }
 
@@ -2096,10 +1890,10 @@ pub mod uri {
             if let Some(s) = sep {
                 o.try_push(s)?;
             }
-            marbhttp_header_secure::uri::encode_query_component(key, o).map_err(map_uri_build_err)?;
+            marbhttp_header_secure::uri::encode_query_component(key, o)?;
             if let Some(v) = value {
                 o.try_push(b'=')?;
-                marbhttp_header_secure::uri::encode_query_component(v, o).map_err(map_uri_build_err)?;
+                marbhttp_header_secure::uri::encode_query_component(v, o)?;
             }
             Ok(())
         })
@@ -2111,6 +1905,10 @@ pub mod uri {
     /// Percent-encodes every key and value using [`EncodeSet::Unreserved`] so `&`, `=`, `+`, `#`,
     /// `%`, spaces, and non-ASCII bytes cannot smuggle additional parameters, and rejects CR, LF,
     /// NUL, and all ASCII control characters (`< 0x20` or `0x7F`).
+    ///
+    /// Note: [`marbhttp_header_secure::uri::QueryEncoder`] is the canonical zero-allocation
+    /// streaming sink encoder for RFC 3986 query strings; [`QueryBuilder`] adds optional leading
+    /// `?` support and [`QueryBuildError`] ergonomics.
     pub struct QueryBuilder<'a, S: ByteSink + ?Sized> {
         out: &'a mut S,
         start: usize,
@@ -2190,7 +1988,7 @@ pub mod uri {
 
     #[inline(never)]
     fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, QueryBuildError> {
-        marbhttp_header_secure::uri::encode_query_pairs(pairs, out).map_err(map_uri_build_err)
+        Ok(marbhttp_header_secure::uri::encode_query_pairs(pairs, out)?)
     }
 
     /// Encodes a slice of `(key, value)` query pairs atomically into `out` without allocation.

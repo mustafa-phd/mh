@@ -389,15 +389,7 @@ impl fmt::Display for MediaType<'_> {
         self.write_params_to(canonical, |x| f.write_str(core::str::from_utf8(x).map_err(|_| fmt::Error)?))
     }
 }
-#[inline(always)]
-fn eq_ci(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && (a.is_empty() || (((a[0] ^ b[0]) & !0x20) == 0 && (a == b || eq_ci_slow(a, b))))
-}
-#[cold]
-#[inline(never)]
-fn eq_ci_slow(a: &[u8], b: &[u8]) -> bool {
-    crate::simd::name_eq_ci_unchecked(a, b)
-}
+use crate::simd::eq_ci;
 #[inline]
 fn is_canonical_params(params: &[u8]) -> bool {
     let (len, mut i) = (params.len(), 0usize);

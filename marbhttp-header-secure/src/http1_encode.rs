@@ -10,7 +10,7 @@
 //! ```
 
 use crate::{
-    _swar, classify_name_kind, codec, doc_enum, ensure, host_valid,
+    classify_name_kind, codec, doc_enum, ensure, host_valid,
     sink::write_atomic,
     tchar_name_valid_no_us, trim_slice, uri,
     validate::{validate_method_slice, FramingState, NameKind, FS_HOST},
@@ -140,7 +140,7 @@ fn validate_one_header<'a, const PREVALIDATED: bool>(
         ensure!(value_control_free(value), SecureError::MalformedHeaderValue);
         u
     };
-    if us || _swar::maybe_security_header_first(name.len(), name[0]) {
+    if us || crate::maybe_security_header_first_rt(name.len(), name[0]) {
         let kind = if us { NameKind::Other } else { classify_name_kind(name) };
         if us || kind != NameKind::Other {
             let vb = trim_slice(value, 0).0;

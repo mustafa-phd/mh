@@ -877,6 +877,14 @@ impl HttpDate {
         out.try_extend_from_slice(&arr)?;
         Ok(29)
     }
+    #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."]
+    #[inline]
+    pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
+        let arr = self.to_imf_fixdate()?;
+        let out = buf.get_mut(..29)?;
+        out.copy_from_slice(&arr);
+        core::str::from_utf8(out).ok()
+    }
 }
 impl core::fmt::Display for HttpDate {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

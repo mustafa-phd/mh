@@ -1877,9 +1877,10 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
     pub fn drain_pending_recheck(&mut self, mut decide: impl FnMut(K) -> PendingRecheckAction) {
         while let Some(idx) = self.pending_recheck.head() {
             let n = self.nodes[idx as usize];
+            let action = decide(n.key);
             let link = self.take_link(idx);
             self.pending_recheck.unlink_links(link, &mut *self.nodes, Self::node_link);
-            match decide(n.key) {
+            match action {
                 PendingRecheckAction::Unblock => {
                     self.blocked_len -= 1;
                     self.enqueue_active(n.urgency as usize, idx);

@@ -65,7 +65,8 @@ no trailing whitespace before CRLF, no trailer handling).
   (RFC 8441), and `h2c` upgrade codec.
 - `marbhttp-h3`: zero external runtime dependencies by default (depends
   only on `marbhttp-header-secure`; optional `tokio-quiche` feature for
-  `TokioQuicheTransport`), `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`
+  `TokioQuicheTransport` and `quinn-proto` feature for
+  `QuinnProtoTransport`), `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`
   HTTP/3 (RFC 9114), QPACK (RFC 9204), Server Push, WebTransport /
   Capsules, client/server roles, `1xx` informational responses, Extended
   CONNECT (RFC 9220), QUIC packet/lifecycle (RFC 9000/9001), and

@@ -209,3 +209,136 @@ fn unified_leading_empty_lines_and_strict_crlf_parity() {
     assert_eq!(marbhttp_header_secure::validate_request_headers_strict(raw_2, &hs, &cfg_def, Some(Span { off: 8, len: 1 }), 1, Some(Span { off: 4, len: 3 })), Err(SecureError::TooManyLeadingEmptyLines));
     assert!(marbhttp_header_secure::validate_request_headers_strict(raw_2, &hs, &cfg_2, Some(Span { off: 8, len: 1 }), 1, Some(Span { off: 4, len: 3 })).is_ok());
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn header_map_extend_and_try_extend_are_unwind_safe() {
+    let raw = b"Host: example.com\r\nAccept: text/html\r\nX-Custom: val\r\n";
+    let hs = [
+        Header { name: Span { off: 0, len: 4 }, value: Span { off: 6, len: 11 } },
+        Header { name: Span { off: 19, len: 6 }, value: Span { off: 27, len: 9 } },
+        Header { name: Span { off: 38, len: 8 }, value: Span { off: 48, len: 3 } },
+    ];
+
+    // 1. Empty-map fast path: panic mid-loop in is_sensitive must roll back to clean empty state.
+    let mut empty_map = HeaderMap::new();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = empty_map.extend_from_headers_with_flags(raw, &hs, |i| {
+            if i == 1 {
+                panic!("is_sensitive panic on empty fast path");
+            }
+            false
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!((empty_map.len(), empty_map.is_empty(), empty_map.iter().count()), (0, true, 0));
+    // Subsequent insert + remove must not underflow wire_bytes.
+    empty_map.insert(KnownHeader::Host, b"after.example").unwrap();
+    assert!(empty_map.remove(KnownHeader::Host));
+    assert!(empty_map.is_empty());
+
+    // 2. Non-empty path: panic mid-loop in is_sensitive must roll back to exact prior snapshot.
+    let mut non_empty = HeaderMap::new();
+    non_empty.insert(KnownHeader::Server, b"mh").unwrap();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = non_empty.extend_from_headers_with_flags(raw, &hs, |i| {
+            if i == 2 {
+                panic!("is_sensitive panic on non-empty path");
+            }
+            false
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!((non_empty.len(), non_empty.iter().count(), non_empty.get(KnownHeader::Server), non_empty.get(KnownHeader::Host)), (1, 1, Some(b"mh".as_slice()), None));
+
+    // 3. try_extend: panicking iterator must roll back partial insertions.
+    struct PanicIter(usize);
+    impl Iterator for PanicIter {
+        type Item = (&'static [u8], &'static [u8]);
+        fn next(&mut self) -> Option<Self::Item> {
+            self.0 += 1;
+            match self.0 {
+                1 => Some((b"accept", b"text/plain")),
+                2 => panic!("iterator panic during try_extend"),
+                _ => None,
+            }
+        }
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = non_empty.try_extend(PanicIter(0));
+    }));
+    assert!(res.is_err());
+    assert_eq!((non_empty.len(), non_empty.iter().count(), non_empty.get(KnownHeader::Server), non_empty.get(KnownHeader::Accept)), (1, 1, Some(b"mh".as_slice()), None));
+    assert!(non_empty.remove(KnownHeader::Server));
+    assert!(non_empty.is_empty());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn slab_priority_scheduler_drain_pending_recheck_is_unwind_safe() {
+    use marbhttp_header_secure::{
+        binary_http::{PendingRecheckAction, SlabPriorityScheduler},
+        ExtensiblePriority,
+    };
+
+    let prio = ExtensiblePriority { urgency: 3, incremental: true };
+
+    // Case A: panic on middle stream; earlier transition commits, remaining streams stay validly linked.
+    let mut sched = SlabPriorityScheduler::<u32>::new();
+    for id in [1u32, 3, 5, 7] {
+        sched.push(id, prio);
+        assert!(sched.mark_blocked(id));
+    }
+    sched.move_blocked_to_pending_recheck();
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        sched.drain_pending_recheck(|id| match id {
+            1 => PendingRecheckAction::Unblock,
+            3 => panic!("decide panic on stream 3"),
+            _ => PendingRecheckAction::KeepBlocked,
+        });
+    }));
+    assert!(res.is_err());
+
+    // Stream 1 was unblocked; streams 3, 5, 7 remain queued in pending_recheck.
+    // Removing stream 3 must NOT wipe streams 5 and 7.
+    assert!(sched.remove(3));
+    assert!(sched.mark_unblocked(5));
+    let mut drained = Vec::new();
+    sched.drain_pending_recheck(|id| {
+        drained.push(id);
+        PendingRecheckAction::Unblock
+    });
+    assert_eq!(drained, vec![7]);
+
+    let mut active = Vec::new();
+    while let Some(id) = sched.next_stream() {
+        active.push(id);
+        assert!(sched.remove(id));
+    }
+    assert_eq!(active, vec![1, 5, 7]);
+
+    // Case B: panic on head stream followed immediately by mark_unblocked(head) must preserve tail.
+    let mut sched2 = SlabPriorityScheduler::<u32>::new();
+    for id in [11u32, 13] {
+        sched2.push(id, prio);
+        assert!(sched2.mark_blocked(id));
+    }
+    sched2.move_blocked_to_pending_recheck();
+    let res2 = catch_unwind(AssertUnwindSafe(|| {
+        sched2.drain_pending_recheck(|id| {
+            if id == 11 {
+                panic!("decide panic on head stream");
+            }
+            PendingRecheckAction::Unblock
+        });
+    }));
+    assert!(res2.is_err());
+    assert!(sched2.mark_unblocked(11));
+    let mut drained2 = Vec::new();
+    sched2.drain_pending_recheck(|id| {
+        drained2.push(id);
+        PendingRecheckAction::Unblock
+    });
+    assert_eq!(drained2, vec![13]);
+}

@@ -53,8 +53,9 @@ mislabelled.
 
 Normal parses ALL headers into spans (`marbhttp-header/src/span.rs`).
 Its checklist, each covered by tests in `marbhttp-header/tests/`
-(`suite.rs`, `api_and_perf.rs`, `content_and_preconditions.rs`, and
-`parsers_uri_resume.rs`, plus the differential tests around it):
+(`suite.rs`, `api_and_perf.rs`, `content_and_preconditions.rs`,
+`parsers_uri_resume.rs`, `builders.rs`, and `simd_parity.rs`, plus the
+differential tests around it):
 
 - Method: any token method (tchar bytes ended by one
   space). The 9-method whitelist (GET POST HEAD PUT

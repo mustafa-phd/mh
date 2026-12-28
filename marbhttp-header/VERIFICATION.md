@@ -131,7 +131,7 @@ cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-di
 cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```
 
-- Optional tool-gated HTTP/3 `tokio-quiche` Clippy (run automatically by `.githooks/pre-push` when `cmake`, `clang`, `perl`, and `go` are installed): `cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings`
+- Optional HTTP/3 transport-adapter Clippy (`quinn-proto` is pure Rust; `tokio-quiche` is run automatically by `.githooks/pre-push` when `cmake`, `clang`, `perl`, and `go` are installed): `cargo clippy --no-deps -p marbhttp-h3 --features quinn-proto --all-targets -- -D warnings` and `cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings`
 
 - Differential & security parity: `cargo run --release --bin difffuzz -p bench` and `cargo run --release --bin sec_diff -p bench`
 - HTTP/2 & HTTP/3 benchmarks: `cargo run --release --bin h2bench -p bench` and `cargo run --release --bin h3bench -p bench`

@@ -227,3 +227,36 @@ fn erased_bytesink_encoders_match_slice_and_vec() {
     assert_eq!(n1, n2);
     assert_eq!(slice_sink.as_slice(), vec_sink.as_slice());
 }
+
+#[test]
+fn query_build_error_from_uri_build_error_and_unified_http_date() {
+    use core::hash::{Hash, Hasher};
+    use marbhttp_header::uri::UriBuildError;
+
+    assert_eq!(QueryBuildError::from(UriBuildError::BufferTooSmall), QueryBuildError::BufferTooSmall);
+    assert_eq!(QueryBuildError::from(UriBuildError::InvalidControlByte), QueryBuildError::ControlChar);
+
+    // cond::HttpDate and marbhttp_header_secure::cookie::HttpDate are the exact same type with Hash.
+    let d_cond: marbhttp_header::cond::HttpDate = marbhttp_header::cond::parse_http_date(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
+    let d_sec: marbhttp_header_secure::cookie::HttpDate = d_cond;
+    assert_eq!(d_cond, d_sec);
+
+    struct SimpleHasher(u64);
+    impl Hasher for SimpleHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = self.0.wrapping_mul(31).wrapping_add(b as u64);
+            }
+        }
+    }
+    let (mut h1, mut h2) = (SimpleHasher(0), SimpleHasher(0));
+    d_cond.hash(&mut h1);
+    d_sec.hash(&mut h2);
+    assert_eq!(h1.finish(), h2.finish());
+
+    let mut dbuf = [0u8; 29];
+    assert_eq!(d_sec.format_into(&mut dbuf), Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+}
