@@ -12,10 +12,7 @@ use core::arch::x86 as arch;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64 as arch;
 use core::mem::MaybeUninit;
-use marbhttp_header_secure::{
-    _swar::{swar_bad_alnum8, word_has_mask},
-    trim_ows as trim_ows_slice, HeadMeta,
-};
+use marbhttp_header_secure::{_swar::word_has_mask, trim_ows as trim_ows_slice, HeadMeta};
 pub(crate) const MAX_TOTAL: usize = 1_048_576;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 static TCHAR_A: [u8; 16] = [58, 63, 62, 63, 63, 63, 63, 63, 62, 62, 61, 21, 52, 21, 61, 28];
@@ -178,54 +175,8 @@ pub(crate) fn find_etag_stop(b: &[u8], mut i: usize) -> Option<usize> {
     None
 }
 #[inline(always)]
-const fn swar_bad_token8(w: u64) -> u64 {
-    swar_bad_alnum8(w) & !(word_has_mask(w, b'.') | word_has_mask(w, b'+') | word_has_mask(w, b'_'))
-}
-#[inline]
-pub(crate) fn scan_token_end(input: &[u8], mut i: usize) -> usize {
-    while let Some(c) = input.get(i..).and_then(<[u8]>::first_chunk::<8>) {
-        let bad = swar_bad_token8(u64::from_le_bytes(*c));
-        if bad != 0 {
-            let o = (bad.trailing_zeros() as usize) >> 3;
-            i += o;
-            if !crate::is_tchar_byte(c[o]) {
-                return i;
-            }
-            i += 1;
-            continue;
-        }
-        i += 8;
-    }
-    if let Some(c) = input.get(i..).and_then(<[u8]>::first_chunk::<4>) {
-        let bad = swar_bad_token8((u32::from_le_bytes(*c) as u64) | 0x6161_6161_0000_0000);
-        if bad == 0 {
-            i += 4;
-        } else {
-            let o = (bad.trailing_zeros() as usize) >> 3;
-            i += o;
-            if !crate::is_tchar_byte(c[o]) {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    if let Some(c) = input.get(i..).and_then(<[u8]>::first_chunk::<2>) {
-        let bad = swar_bad_token8((u16::from_le_bytes(*c) as u64) | 0x6161_6161_6161_0000);
-        if bad == 0 {
-            i += 2;
-        } else {
-            let o = (bad.trailing_zeros() as usize) >> 3;
-            i += o;
-            if !crate::is_tchar_byte(c[o]) {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    while i < input.len() && crate::is_tchar_byte(input[i]) {
-        i += 1;
-    }
-    i
+pub(crate) fn scan_token_end(input: &[u8], i: usize) -> usize {
+    marbhttp_header_secure::_swar::scan_token_end(input, i)
 }
 #[inline(always)]
 pub(crate) fn scan_quoted_string_end(b: &[u8], i: usize) -> Option<usize> {
@@ -2791,35 +2742,13 @@ pub(crate) fn has_folded_line_simd(buf: &[u8], mut pos: usize, he: usize) -> boo
     }
     (pos..he).any(|p| buf[p] == b'\n' && p + 1 < he && matches!(buf[p + 1], b' ' | b'\t'))
 }
-macro_rules! define_swar_name_ops { ($($eq:ident, $forb:ident, $ty:ty, $rep:expr);* $(,)?) => { $(#[inline(always)] fn $forb(w: $ty) -> bool { let (a, b, c) = (w ^ ($rep * 0x3a), w ^ ($rep * 0x0d), w ^ ($rep * 0x0a)); (((a.wrapping_sub($rep) & !a) | (b.wrapping_sub($rep) & !b) | (c.wrapping_sub($rep) & !c)) & ($rep * 0x80)) != 0 } #[inline(always)] fn $eq(wa: $ty, wb: $ty) -> bool { let d = wa ^ wb; if d == 0 { return true; }
-    if (d & !($rep * 0x20)) != 0 { return false; } let lc = wa | ($rep * 0x20); let lo = lc & ($rep * 0x7f); ((d << 2) & !((!lc) & (lo + $rep * 0x1f) & !(lo + $rep * 0x05) & ($rep * 0x80))) == 0 })* }; }
-define_swar_name_ops!(swar_eq_ci_u64, has_forbidden_u64, u64, 0x0101_0101_0101_0101u64; swar_eq_ci_u32, has_forbidden_u32, u32, 0x0101_0101u32);
 #[inline(always)]
 fn name_eq_ci_impl<const CHK: bool>(hay: &[u8], name: &[u8]) -> bool {
-    let len = name.len();
-    macro_rules! eq_at {
-        ($rd:ident, $forb:ident, $eq:ident, $off:expr) => {{
-            let (wa, wb) = ($rd(hay, $off), $rd(name, $off));
-            $eq(wa, wb) && (!CHK || !$forb(wb))
-        }};
+    if CHK {
+        marbhttp_header_secure::_swar::eq_ascii_ci_no_delim(hay, name)
+    } else {
+        marbhttp_header_secure::_swar::eq_ascii_ci(hay, name)
     }
-    if len >= 8 {
-        let mut i = 0;
-        while i + 8 <= len {
-            if !eq_at!(read_le_u64, has_forbidden_u64, swar_eq_ci_u64, i) {
-                return false;
-            }
-            i += 8;
-        }
-        return i == len || eq_at!(read_le_u64, has_forbidden_u64, swar_eq_ci_u64, len - 8);
-    }
-    if len >= 4 {
-        return eq_at!(read_le_u32, has_forbidden_u32, swar_eq_ci_u32, 0) && (len == 4 || eq_at!(read_le_u32, has_forbidden_u32, swar_eq_ci_u32, len - 4));
-    }
-    (0..len).all(|i| {
-        let (a, b) = (hay[i], name[i]);
-        (a == b || ((a ^ b) == 0x20 && (a | 0x20).wrapping_sub(b'a') <= 25)) && !(CHK && matches!(b, b':' | b'\r' | b'\n'))
-    })
 }
 #[inline(always)]
 pub(crate) fn name_eq_ci_unchecked(hay: &[u8], name: &[u8]) -> bool {
@@ -3067,11 +2996,9 @@ pub(crate) fn get_header_slow<const CHK: bool>(buf: &[u8], hs: usize, he: usize,
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 static PCHAR_LO_T: [u8; 16] = [46, 63, 62, 62, 63, 62, 63, 63, 63, 63, 63, 23, 21, 23, 53, 31];
 #[cfg(target_arch = "x86_64")]
-static CHAR_FLAGS_LUT: [u16; 256] = marbhttp_header_secure::_swar::CHAR_FLAGS_CONST;
-#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn step_origin_special(s: &[u8], i: usize, br: bool) -> usize {
-    match CHAR_FLAGS_LUT[s[i] as usize] & 3 {
+    match marbhttp_header_secure::_swar::CHAR_FLAGS[s[i] as usize] & 3 {
         1 => 1,
         2 if br => 1,
         3 if s.get(i + 1..i + 3).is_some_and(|x| (crate::hex_nibble(x[0]) | crate::hex_nibble(x[1])) != 0xFF) => 3,
@@ -3244,7 +3171,7 @@ pub(crate) fn scan_pq_origin(s: &[u8], br: bool) -> u32 {
     }
     let mut qp = None;
     for (i, &b) in s.iter().enumerate() {
-        if (CHAR_FLAGS_LUT[b as usize] & 3) != 1 {
+        if (marbhttp_header_secure::_swar::CHAR_FLAGS[b as usize] & 3) != 1 {
             return parse_origin_slow(s, i, qp, br);
         }
         if b == b'?' && qp.is_none() {
