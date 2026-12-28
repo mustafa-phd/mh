@@ -145,3 +145,24 @@ fn masque_end_to_end_connect_udp_and_connect_ip_over_h3_connection() {
     .unwrap();
     assert_eq!(got_assigned, assigned);
 }
+
+#[test]
+fn masque_and_ip_capsule_error_paths_return_specific_errors() {
+    // 1. Odd/unaligned stream ID for H3 MASQUE datagram (quarter stream ID must be bidi client stream, divisible by 4).
+    let mut out = Vec::new();
+    assert_eq!(encode_h3_masque_datagram(1, MASQUE_CONTEXT_ID_ZERO, b"x", &mut out), Err(H3Error::IdError));
+    assert_eq!(encode_h3_masque_datagram(2, MASQUE_CONTEXT_ID_ZERO, b"x", &mut out), Err(H3Error::IdError));
+
+    // 2. Truncated/empty context ID in decode_masque_context_zero -> FrameError.
+    assert_eq!(decode_masque_context_zero(&[]), Err(H3Error::FrameError));
+    // Non-zero context ID returns Ok(None).
+    assert_eq!(decode_masque_context_zero(&[0x01, b'a', b'b']), Ok(None));
+
+    // 3. Malformed IP capsules (truncated / invalid IP version / bad prefix len) -> CapsuleError.
+    let bad_assign = marbhttp_h3::Capsule::Unknown { capsule_type: marbhttp_h3::CAPSULE_TYPE_ADDRESS_ASSIGN, value: &[0x00, 0x04, 10, 0] };
+    assert_eq!(decode_ip_capsule(bad_assign).err(), Some(H3Error::CapsuleError));
+    let bad_ver = marbhttp_h3::Capsule::Unknown { capsule_type: marbhttp_h3::CAPSULE_TYPE_ADDRESS_REQUEST, value: &[0x00, 0x05, 10, 0, 0, 1, 32] };
+    assert_eq!(decode_ip_capsule(bad_ver).err(), Some(H3Error::CapsuleError));
+    let bad_route = marbhttp_h3::Capsule::Unknown { capsule_type: marbhttp_h3::CAPSULE_TYPE_ROUTE_ADVERTISEMENT, value: &[0x04, 10, 0, 0, 1] };
+    assert_eq!(decode_ip_capsule(bad_route).err(), Some(H3Error::CapsuleError));
+}

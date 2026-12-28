@@ -2397,73 +2397,92 @@ impl H3Connection {
     }
     #[inline]
     fn encode_header_map_fast<const N: usize, S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, body_len, fin): (bool, usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol, body_len, fin): (bool, bool, usize, bool), out: &mut S,
+        encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
+        const LOWER_STACK_CAP: usize = 512;
         let mut stack_pairs: [(&[u8], &[u8]); N] = [(&[], &[]); N];
-        let mut n = prefix.len();
+        let mut lower_buf = [0u8; LOWER_STACK_CAP];
+        let mut lower_fixups = [(0u16, 0u16, 0u16); N];
+        let (mut n, mut lower_len, mut fixup_len) = (prefix.len(), 0usize, 0usize);
         stack_pairs[..n].copy_from_slice(prefix);
         for (name, value, known, _) in headers._iter_outbound() {
             if skip_host && known == Some(KnownHeader::Host) {
                 continue;
             }
-            if (known.is_none() && Self::has_ascii_upper(name)) || n >= N {
-                return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out);
+            if skip_protocol && known.is_none() && name.eq_ignore_ascii_case(b":protocol") {
+                continue;
             }
-            stack_pairs[n] = (name, value);
+            if n >= N {
+                return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, skip_protocol, body_len, fin), out, encoder_stream_out);
+            }
+            if known.is_none() && Self::has_ascii_upper(name) {
+                let end = lower_len + name.len();
+                if end > LOWER_STACK_CAP {
+                    return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, skip_protocol, body_len, fin), out, encoder_stream_out);
+                }
+                for (dst, &b) in lower_buf[lower_len..end].iter_mut().zip(name) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                lower_fixups[fixup_len] = (n as u16, lower_len as u16, name.len() as u16);
+                fixup_len += 1;
+                lower_len = end;
+                stack_pairs[n] = (&[], value);
+            } else {
+                stack_pairs[n] = (name, value);
+            }
             n += 1;
+        }
+        for &(idx, off, len) in &lower_fixups[..fixup_len] {
+            stack_pairs[idx as usize].0 = &lower_buf[off as usize..(off as usize) + (len as usize)];
         }
         self.encode_headers_checked(stream_id, &stack_pairs[..n], body_len, fin, out, encoder_stream_out)
     }
     #[inline]
     fn encode_header_map_checked<S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, body_len, fin): (bool, usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, flags: (bool, bool, usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         let total = prefix.len().saturating_add(headers.len());
         if total <= 8 {
-            return self.encode_header_map_fast::<8, S>(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out);
+            return self.encode_header_map_fast::<8, S>(stream_id, prefix, headers, flags, out, encoder_stream_out);
         }
         if total <= 16 {
-            return self.encode_header_map_fast::<16, S>(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out);
+            return self.encode_header_map_fast::<16, S>(stream_id, prefix, headers, flags, out, encoder_stream_out);
         }
-        self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, body_len, fin), out, encoder_stream_out)
+        if total <= 64 {
+            return self.encode_header_map_fast::<64, S>(stream_id, prefix, headers, flags, out, encoder_stream_out);
+        }
+        self.encode_header_map_slow(stream_id, prefix, headers, flags, out, encoder_stream_out)
     }
     #[cold]
     #[inline(never)]
     fn encode_header_map_slow<S: ByteSink + ?Sized>(
-        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, body_len, fin): (bool, usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+        &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol, body_len, fin): (bool, bool, usize, bool), out: &mut S,
+        encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
-        enum NameRef<'a> {
-            Borrowed(&'a [u8]),
-            Lower(usize, usize),
-        }
         let mut lower_buf = Vec::new();
-        let mut entries = Vec::with_capacity(prefix.len() + headers.len());
-        for &(k, v) in prefix {
-            entries.push((NameRef::Borrowed(k), v));
-        }
+        let mut lower_fixups = Vec::new();
+        let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(prefix.len().saturating_add(headers.len()));
+        pairs.extend_from_slice(prefix);
         for (name, value, known, _) in headers._iter_outbound() {
             if skip_host && known == Some(KnownHeader::Host) {
                 continue;
             }
-            let nr = if known.is_none() && Self::has_ascii_upper(name) {
+            if skip_protocol && known.is_none() && name.eq_ignore_ascii_case(b":protocol") {
+                continue;
+            }
+            if known.is_none() && Self::has_ascii_upper(name) {
                 let start = lower_buf.len();
                 lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
-                NameRef::Lower(start, lower_buf.len())
+                lower_fixups.push((pairs.len(), start, lower_buf.len()));
+                pairs.push((&[], value));
             } else {
-                NameRef::Borrowed(name)
-            };
-            entries.push((nr, value));
+                pairs.push((name, value));
+            }
         }
-        let pairs: Vec<(&[u8], &[u8])> = entries
-            .into_iter()
-            .map(|(nr, v)| {
-                let k = match nr {
-                    NameRef::Borrowed(b) => b,
-                    NameRef::Lower(s, e) => &lower_buf[s..e],
-                };
-                (k, v)
-            })
-            .collect();
+        for (idx, start, end) in lower_fixups {
+            pairs[idx].0 = &lower_buf[start..end];
+        }
         self.encode_headers_checked(stream_id, &pairs, body_len, fin, out, encoder_stream_out)
     }
     #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
@@ -2476,13 +2495,33 @@ impl H3Connection {
         &mut self, stream_id: u64, head: &marbhttp_header_secure::RequestHead, (scheme, authority): (&[u8], Option<&[u8]>), (body_len, fin): (usize, bool), out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
     ) -> Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error> {
         bail_if!(self.config.role != H3Role::Client, H3Error::FrameUnexpected);
-        let auth = authority.or_else(|| head.headers().get(b"host"));
-        let (prefix, plen) = if let Some(a) = auth {
-            ([(b":method".as_slice(), head.method()), (b":scheme", scheme), (b":authority", a), (b":path", head.target())], 4)
+        let method = head.method();
+        let is_connect = method == b"CONNECT";
+        let protocol = if is_connect { head.headers().get(b":protocol") } else { None };
+        let mut prefix = [(&[][..], &[][..]); 5];
+        let mut plen = 0usize;
+        prefix[plen] = (b":method", method);
+        plen += 1;
+        if is_connect && protocol.is_none() {
+            if let Some(a) = authority.or_else(|| head.headers().get(b"host")).or_else(|| (!head.target().is_empty()).then_some(head.target())) {
+                prefix[plen] = (b":authority", a);
+                plen += 1;
+            }
         } else {
-            ([(b":method".as_slice(), head.method()), (b":scheme", scheme), (b":path", head.target()), (&[], &[])], 3)
-        };
-        self.encode_header_map_checked(stream_id, &prefix[..plen], head.headers(), (authority.is_some(), body_len, fin), out, encoder_stream_out)
+            prefix[plen] = (b":scheme", scheme);
+            plen += 1;
+            if let Some(a) = authority.or_else(|| head.headers().get(b"host")) {
+                prefix[plen] = (b":authority", a);
+                plen += 1;
+            }
+            prefix[plen] = (b":path", head.target());
+            plen += 1;
+            if let Some(proto) = protocol {
+                prefix[plen] = (b":protocol", proto);
+                plen += 1;
+            }
+        }
+        self.encode_header_map_checked(stream_id, &prefix[..plen], head.headers(), (authority.is_some(), protocol.is_some(), body_len, fin), out, encoder_stream_out)
     }
     #[doc = "Encodes a server response `HEADERS` frame from a [`marbhttp_header_secure::ResponseHead`] into any [`ByteSink`] (server role only)."]
     pub fn encode_response_head<S: ByteSink + ?Sized>(&mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
@@ -2495,7 +2534,7 @@ impl H3Connection {
         let st = head.status();
         let status_bytes = [b'0' + ((st / 100) as u8), b'0' + (((st / 10) % 10) as u8), b'0' + ((st % 10) as u8)];
         let prefix = [(b":status".as_slice(), status_bytes.as_slice())];
-        self.encode_header_map_checked(stream_id, &prefix, head.headers(), (false, body_len, fin), out, encoder_stream_out)
+        self.encode_header_map_checked(stream_id, &prefix, head.headers(), (false, false, body_len, fin), out, encoder_stream_out)
     }
     #[doc = "Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`]."]
     pub fn encode_local_control_stream<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H3Error> {
