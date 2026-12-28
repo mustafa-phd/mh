@@ -1097,84 +1097,6 @@ pub mod cond {
         #[doc = "Second of minute (`0`..=`60`, allowing leap second `60` per RFC 9110)."]
         pub second: u8,
     }
-    const DAYS_4_INIT: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
-    const MONTHS_4_INIT: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
-    #[inline(always)]
-    const fn day_hash(b0: u8, b1: u8) -> usize {
-        ((b0 as usize).wrapping_add((b1 as usize).wrapping_mul(14)) >> 1) & 7
-    }
-    #[inline(always)]
-    const fn month_hash(b1: u8, b2: u8) -> usize {
-        (((b1 as usize) << 1).wrapping_add((b2 as usize).wrapping_mul(11)) >> 1) & 15
-    }
-    static DAY_LUT: [u32; 8] = {
-        let (mut lut, mut i) = ([0u32; 8], 0usize);
-        while i < 7 {
-            let (b0, b1, b2) = (DAYS_4_INIT[i][0], DAYS_4_INIT[i][1], DAYS_4_INIT[i][2]);
-            let h = day_hash(b0, b1);
-            assert!(lut[h] == 0);
-            lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000;
-            i += 1;
-        }
-        lut
-    };
-    static MONTH_LUT: [u32; 16] = {
-        let (mut lut, mut i) = ([0u32; 16], 0usize);
-        while i < 12 {
-            let (b0, b1, b2) = (MONTHS_4_INIT[i][0], MONTHS_4_INIT[i][1], MONTHS_4_INIT[i][2]);
-            let h = month_hash(b1, b2);
-            assert!(lut[h] == 0);
-            lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24);
-            i += 1;
-        }
-        lut
-    };
-    #[inline(always)]
-    fn is_day3(b: &[u8]) -> bool {
-        DAY_LUT[day_hash(b[0], b[1])] == ((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | 0x0100_0000)
-    }
-    #[inline(always)]
-    fn dec2(b: &[u8]) -> Option<u8> {
-        let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0'));
-        (d0 <= 9 && d1 <= 9).then(|| d0 * 10 + d1)
-    }
-    #[inline(always)]
-    fn dec4(b: &[u8]) -> Option<u16> {
-        let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]).wrapping_sub(0x3030_3030);
-        (((w | w.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0) == 0).then(|| crate::range::swar_dec4_le(w) as u16)
-    }
-    #[inline(always)]
-    fn parse_month(b: &[u8]) -> Option<u8> {
-        let e = MONTH_LUT[month_hash(b[1], b[2])];
-        ((e & 0x00ff_ffff) == ((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16))).then_some((e >> 24) as u8)
-    }
-    #[inline(always)]
-    fn days_in_month(y: u16, m: u8) -> u8 {
-        match m {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 => 28 + u8::from((y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)),
-            _ => 0,
-        }
-    }
-    #[inline(always)]
-    fn parse_hms(b: &[u8]) -> Option<(u8, u8, u8)> {
-        let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        if (w & 0x0000_ff00_00ff_0000) != 0x0000_3a00_003a_0000 {
-            return None;
-        }
-        let d = ((w & !0x0000_ff00_00ff_0000) | 0x0000_3000_0030_0000).wrapping_sub(0x3030_3030_3030_3030);
-        if ((d | d.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0) != 0 {
-            return None;
-        }
-        let (h, m, s) = (((d & 0xf) * 10 + ((d >> 8) & 0xf)) as u8, (((d >> 24) & 0xf) * 10 + ((d >> 32) & 0xf)) as u8, (((d >> 48) & 0xf) * 10 + ((d >> 56) & 0xf)) as u8);
-        (h <= 23 && m <= 59 && s <= 60).then_some((h, m, s))
-    }
-    #[inline(always)]
-    fn build_date(year: u16, month: u8, day: u8, (hour, minute, second): (u8, u8, u8)) -> Result<HttpDate, CondError> {
-        ensure!(day >= 1 && (day <= 28 || day <= days_in_month(year, month)), CondError::InvalidDate);
-        Ok(HttpDate { year, month, day, hour, minute, second })
-    }
     impl HttpDate {
         #[inline(always)]
         const fn as_sec(self) -> marbhttp_header_secure::cookie::HttpDate {
@@ -1308,43 +1230,7 @@ pub mod cond {
     #[doc = "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`)."]
     #[inline]
     pub fn parse_http_date(input: &[u8]) -> Result<HttpDate, CondError> {
-        let b = trim_ows(input);
-        if b.len() == 29
-            && ((u16::from_le_bytes([b[3], b[4]]) ^ u16::from_le_bytes(*b", ")) as u32
-                | ((b[7] ^ b' ') | (b[11] ^ b' ') | (b[16] ^ b' ')) as u32
-                | (u32::from_le_bytes([b[25], b[26], b[27], b[28]]) ^ u32::from_le_bytes(*b" GMT")))
-                == 0
-        {
-            ensure!(is_day3(b), CondError::InvalidDate);
-            return build_date(
-                dec4(&b[12..16]).ok_or(CondError::InvalidDate)?,
-                parse_month(&b[8..11]).ok_or(CondError::InvalidDate)?,
-                dec2(&b[5..7]).ok_or(CondError::InvalidDate)?,
-                parse_hms(&b[17..25]).ok_or(CondError::InvalidDate)?,
-            );
-        }
-        parse_http_date_obs(b)
-    }
-    #[cold]
-    #[inline(never)]
-    fn parse_http_date_obs(b: &[u8]) -> Result<HttpDate, CondError> {
-        if b.len() == 24 && b[3] == b' ' && b[7] == b' ' && b[10] == b' ' && b[19] == b' ' {
-            ensure!(is_day3(b), CondError::InvalidDate);
-            let day = if b[8] == b' ' {
-                let d1 = b[9].wrapping_sub(b'0');
-                ensure!(d1 <= 9, CondError::InvalidDate);
-                d1
-            } else {
-                dec2(&b[8..10]).ok_or(CondError::InvalidDate)?
-            };
-            return build_date(dec4(&b[20..24]).ok_or(CondError::InvalidDate)?, parse_month(&b[4..7]).ok_or(CondError::InvalidDate)?, day, parse_hms(&b[11..19]).ok_or(CondError::InvalidDate)?);
-        }
-        let comma = b.len().checked_sub(24).ok_or(CondError::InvalidDate)?;
-        ensure!(b[comma] == b',' && matches!(&b[..comma], b"Sunday" | b"Monday" | b"Tuesday" | b"Wednesday" | b"Thursday" | b"Friday" | b"Saturday"), CondError::InvalidDate);
-        let r = &b[comma + 1..];
-        ensure!(r.len() == 23 && r[0] == b' ' && r[3] == b'-' && r[7] == b'-' && r[10] == b' ' && &r[19..23] == b" GMT", CondError::InvalidDate);
-        let y2 = dec2(&r[8..10]).ok_or(CondError::InvalidDate)? as u16;
-        build_date(if y2 >= 70 { 1900 + y2 } else { 2000 + y2 }, parse_month(&r[4..7]).ok_or(CondError::InvalidDate)?, dec2(&r[1..3]).ok_or(CondError::InvalidDate)?, parse_hms(&r[11..19]).ok_or(CondError::InvalidDate)?)
+        marbhttp_header_secure::cookie::HttpDate::_parse_rfc9110(input).map(HttpDate::from_sec).map_err(|_| CondError::InvalidDate)
     }
     #[doc = "Parsed RFC 9110 §8.8.3 HTTP `ETag` (`\"opaque-tag\"` or `W/\"opaque-tag\"`)."]
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2094,31 +1980,24 @@ pub mod uri {
         };
         Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) })
     }
+    #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
     #[inline(always)]
-    fn parse_target_fallback(buf: &[u8], span: Span, br: bool) -> Result<ParsedTarget, SecureError> {
+    pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
         #[cfg(target_arch = "x86_64")]
         {
             let ps = span.get(buf).ok_or(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid))?;
             if ps.is_empty() {
                 return Err(SecureError::MalformedRequestTarget);
             }
-            marbhttp_header_secure::uri::_parse_target_non_origin(ps, span.off, br)
+            if ps[0] == b'/' {
+                return parse_origin_fast(ps, span.off, allow_browser_target);
+            }
+            marbhttp_header_secure::uri::_parse_target_non_origin(ps, span.off, allow_browser_target)
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            marbhttp_header_secure::uri::parse_target_with_browser(buf, span, br)
+            marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target)
         }
-    }
-    #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
-    #[inline(always)]
-    pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(ps) = span.get(buf)
-            && ps.first() == Some(&b'/')
-        {
-            return parse_origin_fast(ps, span.off, allow_browser_target);
-        }
-        parse_target_fallback(buf, span, allow_browser_target)
     }
     #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."]
     #[inline]

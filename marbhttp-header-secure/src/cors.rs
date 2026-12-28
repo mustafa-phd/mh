@@ -1057,6 +1057,16 @@ impl<'a> CorsPolicy<'a> {
             max_age: None,
         }
     }
+    #[inline]
+    const fn apply_header_index(&mut self, headers: &'a [&'a [u8]], seed: u64) {
+        let (known, bloom, has_custom, tab, indexed) = build_header_index(headers, seed);
+        self.allowed_known = known;
+        self.allowed_custom_bloom = bloom;
+        self.allowed_has_custom = has_custom;
+        self.header_seed = seed;
+        self.header_index = tab;
+        self.header_indexed = indexed;
+    }
     #[doc = "Re-seeds the internal origin and custom-header lookup tables with `seed`."]
     #[inline]
     pub const fn with_seed(mut self, seed: u64) -> Self {
@@ -1070,12 +1080,7 @@ impl<'a> CorsPolicy<'a> {
             self.origin_indexed = ok;
         }
         if !self.allowed_headers.is_empty() {
-            let (known, bloom, has_custom, tab, indexed) = build_header_index(self.allowed_headers, hseed);
-            self.allowed_known = known;
-            self.allowed_custom_bloom = bloom;
-            self.allowed_has_custom = has_custom;
-            self.header_index = tab;
-            self.header_indexed = indexed;
+            self.apply_header_index(self.allowed_headers, hseed);
         }
         self
     }
@@ -1089,14 +1094,8 @@ impl<'a> CorsPolicy<'a> {
     #[inline]
     pub const fn with_headers(mut self, headers: &'a [&'a [u8]]) -> Self {
         let seed = derive_list_seed(headers, self.header_seed);
-        let (known, bloom, has_custom, tab, indexed) = build_header_index(headers, seed);
         self.allowed_headers = headers;
-        self.allowed_known = known;
-        self.allowed_custom_bloom = bloom;
-        self.allowed_has_custom = has_custom;
-        self.header_seed = seed;
-        self.header_index = tab;
-        self.header_indexed = indexed;
+        self.apply_header_index(headers, seed);
         self
     }
     #[doc = "Sets the list of response header names to expose via `Access-Control-Expose-Headers`."]
@@ -1124,36 +1123,31 @@ impl<'a> CorsPolicy<'a> {
         self
     }
     #[inline]
+    fn probe_ci_table(tab: &[u8], list: &[&[u8]], key: &[u8], seed: u64) -> bool {
+        let mask = tab.len() - 1;
+        let mut slot = (hash_ci_seeded(key, seed) as usize) & mask;
+        loop {
+            let e = tab[slot];
+            if e == 0 {
+                return false;
+            }
+            if crate::eq_ascii_ci_fast(key, list[(e - 1) as usize]) {
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    #[inline]
     fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool {
         if self.origin_indexed {
-            let mut slot = (hash_ci_seeded(trimmed, self.origin_seed) as usize) & CORS_ORIGIN_MASK;
-            loop {
-                let e = self.origin_index[slot];
-                if e == 0 {
-                    return false;
-                }
-                if crate::eq_ascii_ci_fast(trimmed, list[(e - 1) as usize]) {
-                    return true;
-                }
-                slot = (slot + 1) & CORS_ORIGIN_MASK;
-            }
+            return Self::probe_ci_table(&self.origin_index, list, trimmed, self.origin_seed);
         }
         list.iter().any(|a| crate::eq_ascii_ci_fast(trimmed, a))
     }
     #[inline]
     fn custom_header_allowed(&self, h: &[u8]) -> bool {
         if self.header_indexed {
-            let mut slot = (hash_ci_seeded(h, self.header_seed) as usize) & CORS_HEADER_MASK;
-            loop {
-                let e = self.header_index[slot];
-                if e == 0 {
-                    return false;
-                }
-                if crate::eq_ascii_ci_fast(h, self.allowed_headers[(e - 1) as usize]) {
-                    return true;
-                }
-                slot = (slot + 1) & CORS_HEADER_MASK;
-            }
+            return Self::probe_ci_table(&self.header_index, self.allowed_headers, h, self.header_seed);
         }
         let bits = bloom_bits_ci(h, self.header_seed);
         (self.allowed_custom_bloom & bits) == bits && self.allowed_headers.iter().any(|a| crate::eq_ascii_ci_fast(h, a))

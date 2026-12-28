@@ -906,18 +906,6 @@ pub(crate) static LEN_MASK: [[u8; 16]; 17] = {
     }
     t
 };
-pub(crate) static TAIL_LEN_MASK: [[u8; 16]; 17] = {
-    let (mut t, mut l) = ([[0u8; 16]; 17], 0usize);
-    while l <= 16 {
-        let mut i = 16 - l;
-        while i < 16 {
-            t[l][i] = 0xff;
-            i += 1;
-        }
-        l += 1;
-    }
-    t
-};
 pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
 pub(crate) static SEC_FIRST_BYTE_STATIC: [u8; 18] = SEC_FIRST_BYTE;
 #[inline(always)]
@@ -1008,9 +996,13 @@ pub(crate) fn write_i64_sink<S: ByteSink + ?Sized>(v: i64, out: &mut S) -> Resul
 }
 #[inline(always)]
 pub(crate) fn byte_mask_16(c: &[u8; 16], target: u8) -> u16 {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = c[i] ^ target;
+    }
     let mut m = 0u16;
-    for (i, &b) in c.iter().enumerate() {
-        m |= u16::from(b == target) << i;
+    for (i, &b) in r.iter().enumerate() {
+        m |= u16::from(b == 0) << i;
     }
     m
 }
@@ -1172,15 +1164,6 @@ pub(crate) fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] {
     let mut r = [0u8; 16];
     for i in 0..16 {
         r[i] = c[i].wrapping_sub(0x20).saturating_sub(0x5e);
-    }
-    r
-}
-#[inline(always)]
-pub(crate) fn bad_val_fast_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
-    let b = bad_val_fast(c);
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        r[i] = b[i] & mask[i];
     }
     r
 }
@@ -1385,21 +1368,36 @@ pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores:
     Ok(())
 }
 #[inline(always)]
+fn bad_val_fast32(c: &[u8; 32]) -> [u8; 32] {
+    let mut r = [0u8; 32];
+    for i in 0..32 {
+        r[i] = c[i].wrapping_sub(0x20).saturating_sub(0x5e);
+    }
+    r
+}
+#[inline(always)]
+fn or32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let mut r = [0u8; 32];
+    for i in 0..32 {
+        r[i] = a[i] | b[i];
+    }
+    r
+}
+#[inline(always)]
+pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
+    let l = value.len();
+    let (mut acc, (chunks, _)) = ([0u8; 32], value.as_chunks::<32>());
+    for ch in chunks {
+        acc = or32(acc, bad_val_fast32(ch));
+    }
+    acc = or32(acc, bad_val_fast32(value[l - 32..].try_into().unwrap()));
+    !is_nonzero16(or16(*chunk16(&acc, 0), *chunk16(&acc, 16)))
+}
+#[inline(always)]
 pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
     let l = value.len();
     if l >= 32 {
-        let (mut acc, (chunks, _)) = ([0u8; 32], value.as_chunks::<32>());
-        for ch in chunks {
-            for i in 0..32 {
-                acc[i] |= ch[i].wrapping_sub(0x20).saturating_sub(0x5e);
-            }
-        }
-        if let Some(tail) = value.last_chunk::<32>() {
-            for i in 0..32 {
-                acc[i] |= tail[i].wrapping_sub(0x20).saturating_sub(0x5e);
-            }
-        }
-        !is_nonzero16(or16(*chunk16(&acc, 0), *chunk16(&acc, 16)))
+        is_all_vchar_sp_ge32(value)
     } else if l >= 16 {
         !is_nonzero16(or16(bad_val_fast(chunk16(value, 0)), bad_val_fast(chunk16(value, l - 16))))
     } else if l >= 8 {

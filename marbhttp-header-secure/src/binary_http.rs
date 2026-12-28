@@ -1511,16 +1511,11 @@ fn write_http1_block(
             if !lower_name_fast_ok(name) {
                 validate_h1_name_slow(name, cfg.map(|c| c.strict_no_underscores))?;
             }
+            bail_if!(is_forbidden_regular(name, val), BinaryHttpError::ForbiddenHeader);
+            validate_value_syntax(val)?;
             let mut is_cookie = false;
             match (name.len(), name[0]) {
-                (2, b't') if name == b"te" && val != b"trailers" => return Err(BinaryHttpError::ForbiddenHeader),
-                (7, b'u') if name == b"upgrade" => return Err(BinaryHttpError::ForbiddenHeader),
-                (10, b'c') if name == b"connection" => return Err(BinaryHttpError::ForbiddenHeader),
-                (10, b'k') if name == b"keep-alive" => return Err(BinaryHttpError::ForbiddenHeader),
-                (16, b'p') if name == b"proxy-connection" => return Err(BinaryHttpError::ForbiddenHeader),
-                (17, b't') if name == b"transfer-encoding" => return Err(BinaryHttpError::ForbiddenHeader),
                 (4, b'h') if name == b"host" => {
-                    validate_value_syntax(val)?;
                     hosts += 1;
                     bail_if!(hosts > max_hosts, BinaryHttpError::HeaderSecurity(SecureError::DuplicateHost));
                     if expect_host != Some(val) {
@@ -1532,7 +1527,6 @@ fn write_http1_block(
                     host_pos = Some((nc_total + 6, val.len()));
                 }
                 (6, b'c') if name == b"cookie" => {
-                    validate_value_syntax(val)?;
                     is_cookie = true;
                     if cookies == 0 {
                         first_cookie = h.value;
@@ -1543,13 +1537,11 @@ fn write_http1_block(
                     cookie_vlen = cookie_vlen.checked_add(val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
                 }
                 (6, b'e') if name == b"expect" => {
-                    validate_value_syntax(val)?;
                     if eq_ascii_ci_fast(val, b"100-continue") {
                         expect_100 = true;
                     }
                 }
                 (14, b'c') if name == b"content-length" => {
-                    validate_value_syntax(val)?;
                     bail_if!(forbid_cl, BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
                     bail_if!(cl_val.is_some(), BinaryHttpError::HeaderSecurity(SecureError::DuplicateContentLength));
                     let cl = parse_content_length(val).ok_or(BinaryHttpError::HeaderSecurity(SecureError::MalformedContentLength))?;
@@ -1558,7 +1550,7 @@ fn write_http1_block(
                     }
                     cl_val = Some(cl);
                 }
-                _ => validate_value_syntax(val)?,
+                _ => {}
             }
             if !is_cookie {
                 let step = name.len().checked_add(val.len()).and_then(|n| n.checked_add(4)).ok_or(BinaryHttpError::BufferTooSmall)?;
