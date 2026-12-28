@@ -356,6 +356,18 @@ impl H2Connection {
     }
 
     #[inline]
+    fn check_reserved_local_open(&self, e: &crate::sched::StreamEntry, max_out: u32, check_window: bool) -> Result<(), H2Error> {
+        if e.state == StreamState::ReservedLocal {
+            ensure!(self.local_open_streams < max_out, H2Error::MaxConcurrentStreamsExceeded);
+            if check_window {
+                let next = (e.send_window as i64) + ((self.remote_initial_window_size as i64) - (e.recv_window as i64));
+                ensure!((i32::MIN as i64..=MAX_WINDOW_SIZE as i64).contains(&next), H2Error::WindowOverflow);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn check_outbound_precond(&self, precond: OutboundPrecond, meta: H2OutboundMeta) -> Result<Option<u64>, H2Error> {
         let max_out = self.remote_max_concurrent_streams().map_or(self.config.max_local_concurrent_streams, |m| m.min(self.config.max_local_concurrent_streams));
         match precond {
@@ -377,24 +389,12 @@ impl H2Connection {
             }
             OutboundPrecond::InfoResponse { stream_id } => {
                 let slot = self.writable_stream_slot(stream_id, false)?;
-                let e = self.streams.get_slot(slot);
-                if e.state == StreamState::ReservedLocal {
-                    ensure!(self.local_open_streams < max_out, H2Error::MaxConcurrentStreamsExceeded);
-                    let next = (e.send_window as i64) + ((self.remote_initial_window_size as i64) - (e.recv_window as i64));
-                    ensure!((i32::MIN as i64..=MAX_WINDOW_SIZE as i64).contains(&next), H2Error::WindowOverflow);
-                }
+                self.check_reserved_local_open(self.streams.get_slot(slot), max_out, true)?;
                 Ok(None)
             }
             OutboundPrecond::FinalResponse { slot_res, end_stream } => {
                 let (slot, method) = slot_res?;
-                let e = self.streams.get_slot(slot);
-                if e.state == StreamState::ReservedLocal {
-                    ensure!(self.local_open_streams < max_out, H2Error::MaxConcurrentStreamsExceeded);
-                    if !end_stream {
-                        let next = (e.send_window as i64) + ((self.remote_initial_window_size as i64) - (e.recv_window as i64));
-                        ensure!((i32::MIN as i64..=MAX_WINDOW_SIZE as i64).contains(&next), H2Error::WindowOverflow);
-                    }
-                }
+                self.check_reserved_local_open(self.streams.get_slot(slot), max_out, !end_stream)?;
                 let expected = expected_response_body_len(meta.status, meta.content_length, method);
                 ensure!(!(end_stream && expected.is_some_and(|cl| cl != 0)), H2Error::ContentLengthMismatch);
                 Ok(expected)
