@@ -14,6 +14,7 @@ macro_rules! th { (err $f:expr; $($s:expr => $e:expr),* $(,)?) => { $(for x in p
 fn toks(s: &[u8]) -> impl Iterator<Item = &[u8]> {
     s.split(|&b| b == b' ').filter(|x| !x.is_empty())
 }
+const FORBIDDEN_41: &[u8] = b"te age via date host vary range cookie expect pragma expires trailer upgrade warning if-match if-range location forwarded connection keep-alive set-cookie retry-after content-type max-forwards authorization cache-control content-range if-none-match content-length http2-settings content-encoding content-location proxy-connection www-authenticate if-modified-since transfer-encoding proxy-authenticate authentication-info if-unmodified-since proxy-authorization proxy-authentication-info";
 fn pipes(s: &[u8]) -> impl Iterator<Item = &[u8]> {
     s.split(|&b| b == b'|')
 }
@@ -1855,19 +1856,24 @@ fn security_case_insensitive_trusted_host_port_len_and_sink_regressions() {
     );
     #[cfg(feature = "alloc")]
     {
-        let (mut sbuf, mut rbuf, mut h_buf, mut p_buf) = ([0u8; 256], [0u8; 256], [0u8; 1024], [0u8; 1024]);
-        let (mut ss, mut rs, mut hs, mut ps) = (SliceSink::new(&mut sbuf), SliceSink::new(&mut rbuf), SliceSink::new(&mut h_buf), SliceSink::new(&mut p_buf));
-        let (mut vv, mut rv, mut hv, mut pv) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (hdrs, long_val) = ([(b"Host".as_slice(), b"api.example.com".as_slice()), (b"Accept", b"application/json")], b"https://cdn.example.com/assets/app/bundle-0123456789abcdef.js?v=42&lang=en-US&enc=br".repeat(8));
-        assert_eq!((encode_http1_request_head(b"GET", b"/v1/items", &hdrs, &cfg, &mut ss).unwrap(), ss.as_slice()), (encode_http1_request_head(b"GET", b"/v1/items", &hdrs, &cfg, &mut vv).unwrap(), vv.as_slice()));
-        assert_eq!(
-            (encode_http1_response_head(200, &[(b"Content-Type", b"text/plain")], &cfg, &mut rs).unwrap(), rs.as_slice()),
-            (encode_http1_response_head(200, &[(b"Content-Type", b"text/plain")], &cfg, &mut rv).unwrap(), rv.as_slice())
+        let (mut sbuf, mut vv, hdrs, long_val) = (
+            [0u8; 1024],
+            Vec::new(),
+            [(b"Host".as_slice(), b"api.example.com".as_slice()), (b"Accept", b"application/json")],
+            b"https://cdn.example.com/assets/app/bundle-0123456789abcdef.js?v=42&lang=en-US&enc=br".repeat(8),
         );
-        assert_eq!((huffman::huffman_encode_shorter(&long_val, &mut hs), hs.as_slice()), (huffman::huffman_encode_shorter(&long_val, &mut hv), hv.as_slice()));
-        binary_http::encode_string_prefixed(&long_val, 7, 0x80, 0, true, &mut ps).unwrap();
-        binary_http::encode_string_prefixed(&long_val, 7, 0x80, 0, true, &mut pv).unwrap();
-        assert_eq!(ps.as_slice(), pv.as_slice());
+        macro_rules! parity {
+            ($($call:tt)+) => {{
+                let mut ss = SliceSink::new(&mut sbuf);
+                vv.clear();
+                let (a, b) = (($($call)+)(&mut ss), ($($call)+)(&mut vv));
+                assert_eq!((a, ss.as_slice()), (b, vv.as_slice()));
+            }};
+        }
+        parity!(|s| encode_http1_request_head(b"GET", b"/v1/items", &hdrs, &cfg, s).unwrap());
+        parity!(|s| encode_http1_response_head(200, &[(b"Content-Type", b"text/plain")], &cfg, s).unwrap());
+        parity!(|s| huffman::huffman_encode_shorter(&long_val, s));
+        parity!(|s| binary_http::encode_string_prefixed(&long_val, 7, 0x80, 0, true, s).unwrap());
     }
 }
 #[test]
@@ -2306,51 +2312,9 @@ fn string_codec_arena_compaction_and_verify_http1_swar() {
 }
 #[test]
 fn forbidden_trailer_name_41_entry_rfc9110_matcher() {
-    const ALL_41: &[&[u8]] = &[
-        b"te",
-        b"age",
-        b"via",
-        b"date",
-        b"host",
-        b"vary",
-        b"range",
-        b"cookie",
-        b"expect",
-        b"pragma",
-        b"expires",
-        b"trailer",
-        b"upgrade",
-        b"warning",
-        b"if-match",
-        b"if-range",
-        b"location",
-        b"forwarded",
-        b"connection",
-        b"keep-alive",
-        b"set-cookie",
-        b"retry-after",
-        b"content-type",
-        b"max-forwards",
-        b"authorization",
-        b"cache-control",
-        b"content-range",
-        b"if-none-match",
-        b"content-length",
-        b"http2-settings",
-        b"content-encoding",
-        b"content-location",
-        b"proxy-connection",
-        b"www-authenticate",
-        b"if-modified-since",
-        b"transfer-encoding",
-        b"proxy-authenticate",
-        b"authentication-info",
-        b"if-unmodified-since",
-        b"proxy-authorization",
-        b"proxy-authentication-info",
-    ];
-    assert_eq!(ALL_41.len(), 41);
-    for &name in ALL_41 {
+    let all_41: Vec<&[u8]> = toks(FORBIDDEN_41).collect();
+    assert_eq!(all_41.len(), 41);
+    for &name in &all_41 {
         let (upper, mixed): (Vec<u8>, Vec<u8>) = (name.iter().map(u8::to_ascii_uppercase).collect(), name.iter().enumerate().map(|(i, &b)| if i % 2 == 0 { b.to_ascii_uppercase() } else { b }).collect());
         assert!(is_forbidden_trailer_name(name) && is_forbidden_trailer_name(&upper) && is_forbidden_trailer_name(&mixed));
     }
@@ -2358,7 +2322,7 @@ fn forbidden_trailer_name_41_entry_rfc9110_matcher() {
         assert!(!is_forbidden_trailer_name(allowed));
     }
     let (cfg, all_clean) = (SecureConfig::default(), binary_http::ValidationProvenance { valid_name: u64::MAX, valid_value: u64::MAX, non_forbidden: u64::MAX, valid_pchar: u64::MAX });
-    for &name in ALL_41 {
+    for &name in &all_41 {
         let (buf, hdrs) = mk_pairs(&[(name, b"1")]);
         assert_eq!(
             (binary_http::validate_trailers::<true>(&hdrs, &buf, all_clean, &cfg), binary_http::validate_trailers::<false>(&hdrs, &buf, all_clean, &cfg)),
@@ -2625,30 +2589,21 @@ mod security_and_api_parity {
         assert_eq!(ResponseHead::new(99).unwrap_err(), SecureError::Parse(ParseError::Invalid));
         assert_eq!(ResponseHead::new(600).unwrap_err(), SecureError::Parse(ParseError::Invalid));
 
-        let mut req = RequestHead::new(b"GET", b"/proxy")
-            .unwrap()
-            .header(KnownHeader::Host, b"origin.example")
-            .unwrap()
-            .header(KnownHeader::Connection, b"keep-alive, te, X-Custom-Hop, Content-Language")
-            .unwrap()
-            .header(b"Keep-Alive", b"timeout=5")
-            .unwrap()
-            .header(b"Proxy-Connection", b"keep-alive")
-            .unwrap()
-            .header(KnownHeader::Te, b"gzip, trailers")
-            .unwrap()
-            .header(KnownHeader::Trailer, b"X-Checksum")
-            .unwrap()
-            .header(KnownHeader::TransferEncoding, b"chunked")
-            .unwrap()
-            .header(KnownHeader::Upgrade, b"h2c")
-            .unwrap()
-            .header(b"X-Custom-Hop", b"secret")
-            .unwrap()
-            .header(KnownHeader::ContentLanguage, b"en")
-            .unwrap()
-            .header(b"X-End-To-End", b"keep")
-            .unwrap();
+        let mut req = RequestHead::new(b"GET", b"/proxy").unwrap();
+        for (k, v) in [
+            (KnownHeader::Host, b"origin.example".as_slice()),
+            (KnownHeader::Connection, b"keep-alive, te, X-Custom-Hop, Content-Language"),
+            (KnownHeader::Te, b"gzip, trailers"),
+            (KnownHeader::Trailer, b"X-Checksum"),
+            (KnownHeader::TransferEncoding, b"chunked"),
+            (KnownHeader::Upgrade, b"h2c"),
+            (KnownHeader::ContentLanguage, b"en"),
+        ] {
+            req = req.header(k, v).unwrap();
+        }
+        for (k, v) in [(b"Keep-Alive".as_slice(), b"timeout=5".as_slice()), (b"Proxy-Connection", b"keep-alive"), (b"X-Custom-Hop", b"secret"), (b"X-End-To-End", b"keep")] {
+            req = req.header(k, v).unwrap();
+        }
 
         // Keep TE: trailers
         let mut req_keep = req.clone();
@@ -2939,40 +2894,20 @@ mod validate_and_auth_perf {
     }
     #[test]
     fn validate_fast_long_names_hosts_queries_and_bulk_ctl_guards() {
-        let parse_raw = |raw: &[u8]| {
-            let line_end = raw.windows(2).position(|w| w == b"\r\n").unwrap();
-            let sp1 = raw[..line_end].iter().position(|&b| b == b' ').unwrap();
-            let sp2 = sp1 + 1 + raw[sp1 + 1..line_end].iter().position(|&b| b == b' ').unwrap();
-            let (mut pos, mut hdrs) = (line_end + 2, Vec::new());
-            while pos < raw.len() && &raw[pos..pos + 2] != b"\r\n" {
-                let eol = pos + raw[pos..].windows(2).position(|w| w == b"\r\n").unwrap();
-                let colon = pos + raw[pos..eol].iter().position(|&b| b == b':').unwrap();
-                let mut vs = colon + 1;
-                while vs < eol && raw[vs] == b' ' {
-                    vs += 1;
-                }
-                hdrs.push(Header { name: Span { off: pos as u32, len: (colon - pos) as u32 }, value: Span { off: vs as u32, len: (eol - vs) as u32 } });
-                pos = eol + 2;
-            }
-            (Span { off: 0, len: sp1 as u32 }, Span { off: (sp1 + 1) as u32, len: (sp2 - sp1 - 1) as u32 }, hdrs)
-        };
         let cfg = SecureConfig::default();
         let raw = b"GET /a?b=1 HTTP/1.1\r\nHost: [2001:db8::1]:8443\r\nUpgrade-Insecure-Requests: 1\r\nAccess-Control-Request-Headers: content-type\r\n\r\n";
-        let (m, p, hs) = parse_raw(raw);
+        let ((m, p), hs) = (super::rline(raw), super::split(raw, true));
         let meta1 = validate_request_headers_strict(raw, &hs, &cfg, Some(p), 1, Some(m)).unwrap();
         assert_eq!((meta1, meta1.host.unwrap().as_slice(raw)), (validate_preparsed_request_headers(raw, &hs, &cfg, Some(p), 1, Some(m)).unwrap(), b"[2001:db8::1]:8443".as_slice()));
         let te_raw = b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let (m, p, hs) = parse_raw(te_raw);
-        assert!(validate_request_headers_strict(te_raw, &hs, &cfg, Some(p), 1, Some(m)).unwrap().is_chunked);
+        assert!(super::req(te_raw, &cfg, 1, false).unwrap().is_chunked);
         let cl_te_raw = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let (m, p, hs) = parse_raw(cl_te_raw);
-        assert_eq!(validate_request_headers_strict(cl_te_raw, &hs, &cfg, Some(p), 1, Some(m)), Err(SecureError::ContentLengthAndTransferEncoding));
+        assert_eq!(super::req(cl_te_raw, &cfg, 1, false), Err(SecureError::ContentLengthAndTransferEncoding));
         for bad_byte in [0x00u8, 0x07, b'\r', b'\n', 0x7F] {
-            let mut bad = b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX-Test: abcdXefgh\r\n\r\n".to_vec();
-            let x_pos = bad.windows(9).position(|w| w == b"abcdXefgh").unwrap() + 4;
-            bad[x_pos] = bad_byte;
-            let hs = [Header { name: Span { off: 18, len: 4 }, value: Span { off: 24, len: 11 } }, Header { name: Span { off: 37, len: 6 }, value: Span { off: 45, len: 9 } }];
-            assert_eq!(validate_request_headers_strict(&bad, &hs, &cfg, Some(Span { off: 4, len: 3 }), 1, Some(Span { off: 0, len: 3 })), Err(SecureError::MalformedHeaderValue));
+            let mut val = *b"abcdXefgh";
+            val[4] = bad_byte;
+            let (bad, m, p, hs) = build_req_with_headers(b"GET", b"/ok", 1, &[(b"Host", b"example.com"), (b"X-Test", &val)]);
+            assert_eq!(validate_request_headers_strict(&bad, &hs, &cfg, Some(p), 1, Some(m)), Err(SecureError::MalformedHeaderValue));
         }
         // FramingState::crlf_ok tracks bare LF vs strict CRLF
         let mut fs_ok = FramingState::new(&cfg);
@@ -3041,49 +2976,7 @@ mod validate_and_auth_perf {
     #[test]
     fn forbidden_trailers_perfect_hash_completeness() {
         use marbhttp_header_secure::is_forbidden_trailer_name;
-        for &name in &[
-            b"te".as_slice(),
-            b"Age",
-            b"VIA",
-            b"date",
-            b"host",
-            b"vary",
-            b"range",
-            b"cookie",
-            b"expect",
-            b"pragma",
-            b"expires",
-            b"trailer",
-            b"upgrade",
-            b"warning",
-            b"if-match",
-            b"if-range",
-            b"location",
-            b"forwarded",
-            b"connection",
-            b"keep-alive",
-            b"set-cookie",
-            b"retry-after",
-            b"content-type",
-            b"max-forwards",
-            b"authorization",
-            b"cache-control",
-            b"content-range",
-            b"if-none-match",
-            b"content-length",
-            b"http2-settings",
-            b"content-encoding",
-            b"content-location",
-            b"proxy-connection",
-            b"www-authenticate",
-            b"if-modified-since",
-            b"transfer-encoding",
-            b"proxy-authenticate",
-            b"authentication-info",
-            b"if-unmodified-since",
-            b"proxy-authorization",
-            b"proxy-authentication-info",
-        ] {
+        for name in super::toks(super::FORBIDDEN_41).chain([b"Age".as_slice(), b"VIA"]) {
             assert!(is_forbidden_trailer_name(name), "expected forbidden: {:?}", core::str::from_utf8(name));
         }
         assert!(!is_forbidden_trailer_name(b"x-checksum") && !is_forbidden_trailer_name(b"grpc-status"));
@@ -3114,21 +3007,16 @@ mod validate_and_auth_perf {
     }
     #[test]
     fn short_1_3_byte_header_names_and_vary_origin_validation() {
-        let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nTe: trailers\r\nAge: 10\r\nVia: 1.1 p\r\nX: 1\r\nVary: Accept-Encoding\r\nOrigin: https://example.com\r\n\r\n";
-        let hdrs = [
-            Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } },
-            Header { name: Span { off: 35, len: 2 }, value: Span { off: 39, len: 8 } },
-            Header { name: Span { off: 49, len: 3 }, value: Span { off: 54, len: 2 } },
-            Header { name: Span { off: 58, len: 3 }, value: Span { off: 63, len: 5 } },
-            Header { name: Span { off: 70, len: 1 }, value: Span { off: 73, len: 1 } },
-            Header { name: Span { off: 76, len: 4 }, value: Span { off: 82, len: 15 } },
-            Header { name: Span { off: 99, len: 6 }, value: Span { off: 107, len: 19 } },
-        ];
         let cfg = SecureConfig::new();
-        assert_eq!(validate_request_headers_strict(raw, &hdrs, &cfg, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap().host.unwrap().as_slice(raw), b"example.com");
-        let bad = b"GET / HTTP/1.1\r\nHost: example.com\r\nX_1: 1\r\n\r\n";
-        let bad_hdrs = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }, Header { name: Span { off: 35, len: 3 }, value: Span { off: 40, len: 1 } }];
-        assert_eq!(validate_request_headers_strict(bad, &bad_hdrs, &cfg, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })), Err(SecureError::UnderscoreInHeaderName));
+        let (raw, m, p, hdrs) = build_req_with_headers(
+            b"GET",
+            b"/",
+            1,
+            &[(b"Host", b"example.com"), (b"Te", b"trailers"), (b"Age", b"10"), (b"Via", b"1.1 p"), (b"X", b"1"), (b"Vary", b"Accept-Encoding"), (b"Origin", b"https://example.com")],
+        );
+        assert_eq!(validate_request_headers_strict(&raw, &hdrs, &cfg, Some(p), 1, Some(m)).unwrap().host.unwrap().as_slice(&raw), b"example.com");
+        let (bad, bm, bp, bad_hdrs) = build_req_with_headers(b"GET", b"/", 1, &[(b"Host", b"example.com"), (b"X_1", b"1")]);
+        assert_eq!(validate_request_headers_strict(&bad, &bad_hdrs, &cfg, Some(bp), 1, Some(bm)), Err(SecureError::UnderscoreInHeaderName));
     }
     #[test]
     fn huffman_late_slow_symbol_resume_slice() {
@@ -3332,55 +3220,42 @@ mod validate_and_auth_perf {
     #[test]
     fn ext_value_batched_utf8_chunk_boundaries_and_errors() {
         use marbhttp_header_secure::content_disposition::{DispositionError, ExtValue};
+        let dec = |charset: &[u8], val: &str| {
+            let mut out = Vec::new();
+            let res = ExtValue { charset, language: None, value: val.as_bytes() }.decode(&mut out);
+            (res, out)
+        };
         // Prefix with `%61` so decoding enters the 64-byte `pct` batch buffer and
         // 2/3/4-byte UTF-8 sequences genuinely straddle the 64-byte chunk boundary.
         for prefix_len in 59..=65 {
             let prefix = "a".repeat(prefix_len);
             for (pct, ch) in [("%C3%A9", "é"), ("%E2%82%AC", "€"), ("%F0%9F%98%80", "😀")] {
-                let val = format!("%61{prefix}{pct}tail");
-                let ext = ExtValue { charset: b"UTF-8", language: None, value: val.as_bytes() };
-                let mut out = Vec::new();
-                let n = ext.decode(&mut out).unwrap();
+                let (res, out) = dec(b"UTF-8", &format!("%61{prefix}{pct}tail"));
                 let expected = format!("a{prefix}{ch}tail").into_bytes();
-                assert_eq!(n, expected.len());
-                assert_eq!(out, expected);
+                assert_eq!((res.unwrap(), out), (expected.len(), expected));
             }
         }
 
         // Truncated UTF-8 sequence at EOF right at/past the 64-byte boundary.
         for prefix_len in [0, 61, 62, 63] {
-            let prefix = "b".repeat(prefix_len);
-            let val = format!("%62{prefix}%E2%82");
-            let ext = ExtValue { charset: b"UTF-8", language: None, value: val.as_bytes() };
-            let mut out = Vec::new();
-            assert_eq!(ext.decode(&mut out), Err(DispositionError::InvalidUtf8));
-            assert!(out.is_empty());
+            let (res, out) = dec(b"UTF-8", &format!("%62{}%E2%82", "b".repeat(prefix_len)));
+            assert_eq!((res, out.is_empty()), (Err(DispositionError::InvalidUtf8), true));
         }
 
         // Invalid UTF-8 continuation split across the 64-byte boundary.
-        let val = format!("%63{}%E2%82%28tail", "c".repeat(62));
-        let ext = ExtValue { charset: b"UTF-8", language: None, value: val.as_bytes() };
-        let mut out = Vec::new();
-        assert_eq!(ext.decode(&mut out), Err(DispositionError::InvalidUtf8));
-        assert!(out.is_empty());
+        let (res, out) = dec(b"UTF-8", &format!("%63{}%E2%82%28tail", "c".repeat(62)));
+        assert_eq!((res, out.is_empty()), (Err(DispositionError::InvalidUtf8), true));
 
         // Control bytes rejected even past the first 64-byte batch (and atomic rollback).
         for ctl in ["%00", "%0D", "%0A", "%7F"] {
-            let val = format!("%64{}{ctl}x", "d".repeat(65));
-            let ext = ExtValue { charset: b"UTF-8", language: None, value: val.as_bytes() };
-            let mut out = Vec::new();
-            assert_eq!(ext.decode(&mut out), Err(DispositionError::ControlChar));
-            assert!(out.is_empty());
+            let (res, out) = dec(b"UTF-8", &format!("%64{}{ctl}x", "d".repeat(65)));
+            assert_eq!((res, out.is_empty()), (Err(DispositionError::ControlChar), true));
         }
 
         // Non-UTF-8 charset (ISO-8859-1) spanning >64 bytes decodes raw bytes without UTF-8 validation.
-        let val = format!("%65{}%E9%FF", "e".repeat(65));
-        let ext = ExtValue { charset: b"ISO-8859-1", language: None, value: val.as_bytes() };
-        let mut out = Vec::new();
-        ext.decode(&mut out).unwrap();
-        let mut expected = vec![b'e'; 66];
-        expected.extend_from_slice(&[0xE9, 0xFF]);
-        assert_eq!(out, expected);
+        let (res, out) = dec(b"ISO-8859-1", &format!("%65{}%E9%FF", "e".repeat(65)));
+        assert!(res.is_ok());
+        assert_eq!(out, [vec![b'e'; 66], vec![0xE9, 0xFF]].concat());
     }
 
     #[test]
@@ -3555,17 +3430,10 @@ mod validate_and_auth_perf {
     #[test]
     fn perf_hot_path_regression_guards() {
         use marbhttp_header_secure::content_disposition::{_parse_ext_value, DispositionError};
-        use marbhttp_header_secure::{is_forbidden_trailer_name, sfv, validate_request_headers_strict, ContentRange, Header, ResolvedByteRange, SecureConfig, SinkOverflow, SliceSink, Span, StrictTransportSecurity};
+        use marbhttp_header_secure::{is_forbidden_trailer_name, sfv, validate_request_headers_strict, ContentRange, ResolvedByteRange, SecureConfig, SinkOverflow, SliceSink, StrictTransportSecurity};
         // 1. Digit-bearing header names on fast path + forbidden trailer PHF edge cases
-        let raw = b"Host: api.example.com\r\nX-Amz-Cf-Id-2: abc123\r\nX-Http2-Stream-Id: 42\r\nSec-Ch-Ua-2: \"Chromium\";v=\"120\"\r\n\r\n";
-        let hdrs = [
-            Header { name: Span { off: 0, len: 4 }, value: Span { off: 6, len: 15 } },
-            Header { name: Span { off: 23, len: 13 }, value: Span { off: 38, len: 6 } },
-            Header { name: Span { off: 46, len: 17 }, value: Span { off: 65, len: 2 } },
-            Header { name: Span { off: 69, len: 11 }, value: Span { off: 82, len: 18 } },
-        ];
-        let s = validate_request_headers_strict(raw, &hdrs, &SecureConfig::default(), None, 1, None).unwrap();
-        assert!(s.host.is_some());
+        let (raw, _, _, hdrs) = build_req_with_headers(b"GET", b"/", 1, &[(b"Host", b"api.example.com"), (b"X-Amz-Cf-Id-2", b"abc123"), (b"X-Http2-Stream-Id", b"42"), (b"Sec-Ch-Ua-2", b"\"Chromium\";v=\"120\"")]);
+        assert!(validate_request_headers_strict(&raw, &hdrs, &SecureConfig::default(), None, 1, None).unwrap().host.is_some());
         for (name, forbidden) in [(b"Te".as_slice(), true), (b"CONTENT-LENGTH", true), (b"t", false), (b"te2", false), (b"x-trailer-digest", false)] {
             assert_eq!(is_forbidden_trailer_name(name), forbidden);
         }
@@ -3616,18 +3484,9 @@ mod validate_and_auth_perf {
             v.push_regular(b"via", b"1.1 proxy", false, false, &cfg).unwrap();
 
             let run_req = |pairs: &[(&[u8], &[u8])]| -> String {
-                let mut buf = Vec::new();
-                let push = |b: &mut Vec<u8>, s: &[u8]| -> Span {
-                    let off = b.len() as u32;
-                    b.extend_from_slice(s);
-                    Span { off, len: s.len() as u32 }
-                };
-                let m = push(&mut buf, b"GET");
-                let a = push(&mut buf, b"example.com");
-                let p = push(&mut buf, b"/");
-                let hdrs: Vec<Header> = pairs.iter().map(|&(k, val)| Header { name: push(&mut buf, k), value: push(&mut buf, val) }).collect();
+                let (buf, m, a, p, _, hdrs) = super::mk_req(b"GET", Some(b"/"), Some(b"example.com"), None, pairs);
                 let mut out = Vec::new();
-                write_http1_request(m, Some(a), Some(p), None, &hdrs, &buf, &mut out).unwrap();
+                write_http1_request(m, a, p, None, &hdrs, &buf, &mut out).unwrap();
                 String::from_utf8(out).unwrap()
             };
             assert!(run_req(&[(b"accept", b"*/*")]).starts_with("GET / HTTP/1.1\r\n"));

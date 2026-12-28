@@ -700,42 +700,8 @@ const CORS_HEADER_TAB: usize = 128;
 const CORS_HEADER_MASK: usize = CORS_HEADER_TAB - 1;
 const CORS_HEADER_MAX: usize = 96;
 #[inline(always)]
-const fn read_le_u32_const(s: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3]])
-}
-#[inline(always)]
-const fn read_le_u64_const(s: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3], s[off + 4], s[off + 5], s[off + 6], s[off + 7]])
-}
-#[inline(always)]
-const fn hash_ci_seeded(bytes: &[u8], seed: u64) -> u64 {
-    const K0: u64 = 0xa076_1d64_78bd_642f;
-    const K1: u64 = 0xe703_7ed1_a0b4_28db;
-    const LOWER64: u64 = 0x2020_2020_2020_2020;
-    let (len, mut h) = (bytes.len(), seed ^ K0);
-    let (a, b) = if len >= 8 {
-        if len <= 16 {
-            (read_le_u64_const(bytes, 0) | LOWER64, read_le_u64_const(bytes, len - 8) | LOWER64)
-        } else {
-            let mut i = 0usize;
-            while i + 16 <= len {
-                h = crate::wymix((read_le_u64_const(bytes, i) | LOWER64) ^ h, (read_le_u64_const(bytes, i + 8) | LOWER64) ^ K1);
-                i += 16;
-            }
-            (read_le_u64_const(bytes, len - 16) | LOWER64, read_le_u64_const(bytes, len - 8) | LOWER64)
-        }
-    } else if len >= 4 {
-        ((read_le_u32_const(bytes, 0) | 0x2020_2020) as u64, (read_le_u32_const(bytes, len - 4) | 0x2020_2020) as u64)
-    } else if len > 0 {
-        ((((bytes[0] | 0x20) as u64) << 16) | (((bytes[len >> 1] | 0x20) as u64) << 8) | ((bytes[len - 1] | 0x20) as u64), 0)
-    } else {
-        (0, 0)
-    };
-    crate::wymix(crate::wymix(a ^ h, b ^ K1) ^ (len as u64).wrapping_mul(K0), K0 ^ seed)
-}
-#[inline(always)]
 const fn bloom_bits_ci(s: &[u8], seed: u64) -> u64 {
-    let h = hash_ci_seeded(s, seed);
+    let h = crate::hash_bytes_wy::<true>(s, seed);
     (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
 }
 #[inline(always)]
@@ -756,8 +722,8 @@ const fn eq_ascii_ci_const(a: &[u8], b: &[u8]) -> bool {
 const fn derive_list_seed(items: &[&[u8]], salt: u64) -> u64 {
     let mut s = crate::_swar::splitmix64(salt ^ (items.len() as u64));
     if !items.is_empty() {
-        s = crate::_swar::splitmix64(s ^ hash_ci_seeded(items[0], s));
-        s = crate::_swar::splitmix64(s ^ hash_ci_seeded(items[items.len() - 1], s));
+        s = crate::_swar::splitmix64(s ^ crate::hash_bytes_wy::<true>(items[0], s));
+        s = crate::_swar::splitmix64(s ^ crate::hash_bytes_wy::<true>(items[items.len() - 1], s));
     }
     s | 1
 }
@@ -769,7 +735,7 @@ const fn build_origin_index(list: &[&[u8]], seed: u64) -> ([u8; CORS_ORIGIN_TAB]
     let mut i = 0usize;
     while i < list.len() {
         let a = list[i];
-        let mut slot = (hash_ci_seeded(a, seed) as usize) & CORS_ORIGIN_MASK;
+        let mut slot = (crate::hash_bytes_wy::<true>(a, seed) as usize) & CORS_ORIGIN_MASK;
         while tab[slot] != 0 {
             if eq_ascii_ci_const(list[(tab[slot] - 1) as usize], a) {
                 break;
@@ -799,7 +765,7 @@ const fn build_header_index(headers: &[&[u8]], seed: u64) -> (KnownHeaderMask, u
                 has_custom = true;
                 custom_bloom |= bloom_bits_ci(a, seed);
                 if indexed {
-                    let mut slot = (hash_ci_seeded(a, seed) as usize) & CORS_HEADER_MASK;
+                    let mut slot = (crate::hash_bytes_wy::<true>(a, seed) as usize) & CORS_HEADER_MASK;
                     while tab[slot] != 0 {
                         if eq_ascii_ci_const(headers[(tab[slot] - 1) as usize], a) {
                             break;
@@ -1125,7 +1091,7 @@ impl<'a> CorsPolicy<'a> {
     #[inline]
     fn probe_ci_table(tab: &[u8], list: &[&[u8]], key: &[u8], seed: u64) -> bool {
         let mask = tab.len() - 1;
-        let mut slot = (hash_ci_seeded(key, seed) as usize) & mask;
+        let mut slot = (crate::hash_bytes_wy::<true>(key, seed) as usize) & mask;
         loop {
             let e = tab[slot];
             if e == 0 {

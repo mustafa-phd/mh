@@ -183,15 +183,6 @@ pub mod sfv {
         (w | (swar_out8(w, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-') & !_swar::word_has_mask(w, b'_'))) & 0x8080_8080_8080_8080
     }
     #[inline(always)]
-    fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] {
-        let mut r = [0u8; 16];
-        for i in 0..16 {
-            let b = c[i];
-            r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/');
-        }
-        r
-    }
-    #[inline(always)]
     fn scan_tail(s: &[u8], mut i: usize, flag: u16, swar_bad: impl Fn(u64) -> u64) -> usize {
         let Some(&b) = s.get(i) else {
             return i;
@@ -247,7 +238,7 @@ pub mod sfv {
         let Some(pad) = b64_pad_len(b) else { return false };
         let body = &b[..b.len() - pad];
         if body.len() >= 16 {
-            if !scan_all_16(body, bad_b64_16) {
+            if !scan_all_16(body, crate::bad_b64_16) {
                 return false;
             }
         } else if body.iter().any(|&c| (CHAR_FLAGS[c as usize] & CF_SFV_B64) == 0) {
@@ -474,7 +465,7 @@ pub mod sfv {
                 if VALIDATE {
                     let start = *i;
                     let mut j = start;
-                    while j + 16 <= s.len() && !crate::is_nonzero16(bad_b64_16(crate::chunk16(s, j))) {
+                    while j + 16 <= s.len() && !crate::is_nonzero16(crate::bad_b64_16(crate::chunk16(s, j))) {
                         j += 16;
                     }
                     while j < s.len() && (CHAR_FLAGS[s[j] as usize] & CF_SFV_B64) != 0 {

@@ -666,41 +666,31 @@ mod precondition_caching {
             uri::PathNormError,
             Error as CompatError, Method, SinkOverflow, SliceSink,
         };
-        // encode_content_encoding
-        let mut buf = [0u8; 32];
+        // encode_content_encoding, encode_age, encode_allow
+        let (mut buf, mut tiny) = ([0u8; 32], [0u8; 5]);
         let mut s = SliceSink::new(&mut buf);
-        assert_eq!(encode_content_encoding(&[], &mut s), Ok(0));
-        assert_eq!(encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br, ContentCoding::Zstd], &mut s), Ok(14));
-        assert_eq!(s.as_slice(), b"gzip, br, zstd");
-        let mut tiny = [0u8; 4];
-        assert_eq!(encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br], &mut SliceSink::new(&mut tiny)), Err(SinkOverflow));
+        assert_eq!((encode_content_encoding(&[], &mut s), encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br, ContentCoding::Zstd], &mut s), s.as_slice()), (Ok(0), Ok(14), b"gzip, br, zstd".as_slice()));
+        assert_eq!(encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br], &mut SliceSink::new(&mut tiny[..4])), Err(SinkOverflow));
 
-        // encode_age
-        let mut abuf = [0u8; 24];
-        let mut asink = SliceSink::new(&mut abuf);
-        assert_eq!(encode_age(0, &mut asink), Ok(1));
-        assert_eq!(asink.as_slice(), b"0");
-        let mut asink2 = SliceSink::new(&mut abuf);
-        assert_eq!(encode_age(u32::MAX, &mut asink2), Ok(10));
-        assert_eq!(asink2.as_slice(), b"4294967295");
-        let mut atiny = [0u8; 3];
-        assert_eq!(encode_age(12345, &mut SliceSink::new(&mut atiny)), Err(SinkOverflow));
+        s.clear();
+        assert_eq!((encode_age(0, &mut s), s.as_slice()), (Ok(1), b"0".as_slice()));
+        s.clear();
+        assert_eq!((encode_age(u32::MAX, &mut s), s.as_slice()), (Ok(10), b"4294967295".as_slice()));
+        assert_eq!(encode_age(12345, &mut SliceSink::new(&mut tiny[..3])), Err(SinkOverflow));
 
-        // encode_allow
-        let mut lbuf = [0u8; 32];
-        let mut lsink = SliceSink::new(&mut lbuf);
-        assert_eq!(encode_allow(&[], &mut lsink), Ok(0));
-        assert_eq!(encode_allow(&[Method::Get, Method::Head, Method::Options], &mut lsink), Ok(18));
-        assert_eq!(lsink.as_slice(), b"GET, HEAD, OPTIONS");
-        let mut ltiny = [0u8; 5];
-        assert_eq!(encode_allow(&[Method::Get, Method::Post], &mut SliceSink::new(&mut ltiny)), Err(SinkOverflow));
+        s.clear();
+        assert_eq!((encode_allow(&[], &mut s), encode_allow(&[Method::Get, Method::Head, Method::Options], &mut s), s.as_slice()), (Ok(0), Ok(18), b"GET, HEAD, OPTIONS".as_slice()));
+        assert_eq!(encode_allow(&[Method::Get, Method::Post], &mut SliceSink::new(&mut tiny)), Err(SinkOverflow));
 
         // RangeError & Display coverage across error enums
-        assert_eq!(parse_content_range(b"bytes bad"), Err(RangeError::InvalidSyntax));
-        for e in [RangeError::InvalidUnit, RangeError::InvalidSyntax, RangeError::Overflow, RangeError::InvalidBounds, RangeError::Empty, RangeError::TooManyRanges, RangeError::TooManyOverlaps] {
-            assert!(!e.to_string().is_empty());
+        fn assert_display<E: core::fmt::Display>(errs: &[E]) {
+            for e in errs {
+                assert!(!e.to_string().is_empty());
+            }
         }
-        for e in [
+        assert_eq!(parse_content_range(b"bytes bad"), Err(RangeError::InvalidSyntax));
+        assert_display(&[RangeError::InvalidUnit, RangeError::InvalidSyntax, RangeError::Overflow, RangeError::InvalidBounds, RangeError::Empty, RangeError::TooManyRanges, RangeError::TooManyOverlaps]);
+        assert_display(&[
             MediaError::InvalidAcceptEncoding,
             MediaError::InvalidWeight,
             MediaError::InvalidMediaType,
@@ -708,20 +698,18 @@ mod precondition_caching {
             MediaError::InvalidAccept,
             MediaError::InvalidAcceptLanguage,
             MediaError::InvalidContentEncoding,
-        ] {
-            assert!(!e.to_string().is_empty());
-        }
-        for e in [CondError::InvalidDate, CondError::InvalidETag, CondError::InvalidCacheControl, CondError::InvalidVary, CondError::InvalidAge, CondError::InvalidRetryAfter] {
-            assert!(!e.to_string().is_empty());
-        }
-        for e in [CompatError::HeaderName, CompatError::HeaderValue, CompatError::NewLine, CompatError::Status, CompatError::Token, CompatError::TooManyHeaders, CompatError::Version] {
-            assert!(!e.to_string().is_empty());
-        }
-        for e in
-            [PathNormError::Empty, PathNormError::InvalidPath, PathNormError::InvalidPercentEncoding, PathNormError::EmbeddedNul, PathNormError::BufferTooSmall, PathNormError::PathTraversal, PathNormError::PathTooDeep]
-        {
-            assert!(!e.to_string().is_empty());
-        }
+        ]);
+        assert_display(&[CondError::InvalidDate, CondError::InvalidETag, CondError::InvalidCacheControl, CondError::InvalidVary, CondError::InvalidAge, CondError::InvalidRetryAfter]);
+        assert_display(&[CompatError::HeaderName, CompatError::HeaderValue, CompatError::NewLine, CompatError::Status, CompatError::Token, CompatError::TooManyHeaders, CompatError::Version]);
+        assert_display(&[
+            PathNormError::Empty,
+            PathNormError::InvalidPath,
+            PathNormError::InvalidPercentEncoding,
+            PathNormError::EmbeddedNul,
+            PathNormError::BufferTooSmall,
+            PathNormError::PathTraversal,
+            PathNormError::PathTooDeep,
+        ]);
 
         // Compact media struct size guards + canonical/non-canonical MediaType::encode parity + OfferedLanguages OWS
         assert!(core::mem::size_of::<Accept<'_>>() <= 80);

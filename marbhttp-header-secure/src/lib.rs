@@ -190,7 +190,7 @@ pub mod _swar {
     }
     #[doc = "Computes a fast 64-bit keyed hash over `bytes` (16-byte stride, optionally ASCII-lowercased when `LOWER_CASE` is `true`)."]
     #[inline(always)]
-    pub fn hash_bytes_wy<const LOWER_CASE: bool>(bytes: &[u8], seed: u64) -> u64 {
+    pub const fn hash_bytes_wy<const LOWER_CASE: bool>(bytes: &[u8], seed: u64) -> u64 {
         const K0: u64 = 0xa076_1d64_78bd_642f;
         const K1: u64 = 0xe703_7ed1_a0b4_28db;
         let (mask64, mask32, mask8, len, mut h) = (if LOWER_CASE { LOWER } else { 0 }, if LOWER_CASE { 0x2020_2020u32 } else { 0 }, if LOWER_CASE { 0x20u8 } else { 0 }, bytes.len(), seed ^ K0);
@@ -616,12 +616,29 @@ pub(crate) fn read_le_u16(s: &[u8], off: usize) -> u16 {
     s.get(off..).and_then(<[u8]>::first_chunk::<2>).map_or(0, |&c| u16::from_le_bytes(c))
 }
 #[inline(always)]
-pub(crate) fn read_le_u32(s: &[u8], off: usize) -> u32 {
-    s.get(off..).and_then(<[u8]>::first_chunk::<4>).map_or(0, |&c| u32::from_le_bytes(c))
+pub(crate) const fn read_le_u32(s: &[u8], off: usize) -> u32 {
+    if off + 4 <= s.len() {
+        u32::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3]])
+    } else {
+        0
+    }
 }
 #[inline(always)]
-pub(crate) fn read_le_u64(s: &[u8], off: usize) -> u64 {
-    s.get(off..).and_then(<[u8]>::first_chunk::<8>).map_or(0, |&c| u64::from_le_bytes(c))
+pub(crate) const fn read_le_u64(s: &[u8], off: usize) -> u64 {
+    if off + 8 <= s.len() {
+        u64::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3], s[off + 4], s[off + 5], s[off + 6], s[off + 7]])
+    } else {
+        0
+    }
+}
+#[inline(always)]
+pub(crate) fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        let b = c[i];
+        r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/');
+    }
+    r
 }
 #[inline(always)]
 pub(crate) fn chunk16(s: &[u8], off: usize) -> &[u8; 16] {

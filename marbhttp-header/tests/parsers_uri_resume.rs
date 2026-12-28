@@ -787,63 +787,38 @@ mod avx2_compaction_guards {
             parse_headers_resume, parse_request_resume_with_headers, parse_request_secure_resume_with_headers, parse_response_resume_with_headers, parse_response_secure_resume_with_headers, Error as SpanErr,
             Header as SpanHdr, ParseCursor, RequestHead, ResponseHead, SecureConfig, SecureError, SecureResponseStatus, SecureStatus, Span,
         };
-        let sentinel = SpanHdr { name: Span { off: 0xDEAD_BEEF, len: 0xCAFE_BABE }, value: Span { off: 0x1234_5678, len: 0x9ABC_DEF0 } };
+        const SENTINEL: SpanHdr = SpanHdr { name: Span { off: 0xDEAD_BEEF, len: 0xCAFE_BABE }, value: Span { off: 0x1234_5678, len: 0x9ABC_DEF0 } };
+        fn check_oob<R: PartialEq + core::fmt::Debug>(parts: (&[u8], &[u8]), full_cap: usize, expected: (R, R), check_fresh: bool, mut f: impl FnMut(&[u8], &mut [SpanHdr], &mut ParseCursor) -> R) {
+            let (mut hs, mut cur) = ([SENTINEL; 3], ParseCursor::new());
+            assert_eq!(f(parts.0, &mut hs[..full_cap + 1], &mut cur), expected.0);
+            assert_eq!(cur.header_count(), full_cap);
+            hs[full_cap] = SENTINEL;
+            assert_eq!(f(parts.1, &mut hs[..full_cap], &mut cur), expected.1);
+            assert_eq!(hs[full_cap], SENTINEL);
+            assert!(!check_fresh || cur.is_fresh());
+        }
         // >= 32 bytes to exercise AVX2 resume path on AVX2 CPUs, plus < 32 bytes for SWAR fallback.
-        let hdr_inputs: &[(&[u8], usize, usize)] = &[
-            (b"Host: example.com\r\nX-Long-Header-Name: partial_value_0123456789\r\n\r\n", b"Host: example.com\r\nX-Long-Header-Name: partial".len(), 1),
+        for &(raw, split, full_cap) in &[
+            (b"Host: example.com\r\nX-Long-Header-Name: partial_value_0123456789\r\n\r\n".as_slice(), b"Host: example.com\r\nX-Long-Header-Name: partial".len(), 1),
             (b"Host: example.com\r\nX-Long-Header-Name: partial_value_0123456789\r\n\r\n", b"Host: example.com\r\nX-Long-Hea".len(), 1),
             (b"X-Very-Long-Header-Name-0123456789: val_0123456789abcdef\r\n\r\n", b"X-Very-Long-Header-Name-0123456789: val".len(), 0),
             (b"A: 1\r\nB: 234\r\n\r\n", b"A: 1\r\nB: 2".len(), 1),
-        ];
-        for &(raw, split, full_cap) in hdr_inputs {
-            // Complete second chunk with full header slice
-            let mut hs = [sentinel; 3];
-            let mut cur = ParseCursor::new();
-            assert_eq!(parse_headers_resume(&raw[..split], &mut hs[..full_cap + 1], &mut cur), Err(SpanErr::Incomplete));
-            assert_eq!(cur.header_count(), full_cap);
-            hs[full_cap] = sentinel;
-            assert_eq!(parse_headers_resume(raw, &mut hs[..full_cap], &mut cur), Err(SpanErr::TooManyHeaders));
-            assert_eq!(hs[full_cap], sentinel);
-            assert!(cur.is_fresh());
-            // Still-incomplete second chunk with full header slice must also return TooManyHeaders without OOB write
-            let mut hs2 = [sentinel; 3];
-            let mut cur2 = ParseCursor::new();
-            assert_eq!(parse_headers_resume(&raw[..split], &mut hs2[..full_cap + 1], &mut cur2), Err(SpanErr::Incomplete));
-            hs2[full_cap] = sentinel;
-            assert_eq!(parse_headers_resume(&raw[..split + 2], &mut hs2[..full_cap], &mut cur2), Err(SpanErr::TooManyHeaders));
-            assert_eq!(hs2[full_cap], sentinel);
-            assert!(cur2.is_fresh());
+        ] {
+            for part2 in [raw, &raw[..split + 2]] {
+                check_oob((&raw[..split], part2), full_cap, (Err(SpanErr::Incomplete), Err(SpanErr::TooManyHeaders)), true, parse_headers_resume);
+            }
         }
-        // Request resume with headers (raw + secure)
+        let cfg = SecureConfig::default();
+        // Request & response resume with headers (raw + secure)
         let req_raw = b"GET /api/v1/items HTTP/1.1\r\nHost: api.example.com\r\nX-Second-Header: some_long_value_0123456789\r\n\r\n";
         let req_split = b"GET /api/v1/items HTTP/1.1\r\nHost: api.example.com\r\nX-Second-Header: some_lo".len();
-        let (mut rhead, mut rcur, mut rhs) = (RequestHead::default(), ParseCursor::new(), [sentinel; 2]);
-        assert_eq!(parse_request_resume_with_headers(&req_raw[..req_split], &mut rhead, &mut rhs, &mut rcur), Err(SpanErr::Incomplete));
-        assert_eq!(rcur.header_count(), 1);
-        rhs[1] = sentinel;
-        assert_eq!(parse_request_resume_with_headers(req_raw, &mut rhead, &mut rhs[..1], &mut rcur), Err(SpanErr::TooManyHeaders));
-        assert_eq!(rhs[1], sentinel);
-        let cfg = SecureConfig::default();
-        let (mut srhead, mut srcur, mut srhs) = (RequestHead::default(), ParseCursor::new(), [sentinel; 2]);
-        assert_eq!(parse_request_secure_resume_with_headers(&req_raw[..req_split], &mut srhead, &mut srhs, &mut srcur, &cfg), Ok(SecureStatus::Partial));
-        assert_eq!(srcur.header_count(), 1);
-        srhs[1] = sentinel;
-        assert_eq!(parse_request_secure_resume_with_headers(req_raw, &mut srhead, &mut srhs[..1], &mut srcur, &cfg), Err(SecureError::TooLarge));
-        assert_eq!(srhs[1], sentinel);
-        // Response resume with headers (raw + secure)
+        let mut rhead = RequestHead::default();
+        check_oob((&req_raw[..req_split], req_raw), 1, (Err(SpanErr::Incomplete), Err(SpanErr::TooManyHeaders)), false, |b, h, c| parse_request_resume_with_headers(b, &mut rhead, h, c));
+        check_oob((&req_raw[..req_split], req_raw), 1, (Ok(SecureStatus::Partial), Err(SecureError::TooLarge)), false, |b, h, c| parse_request_secure_resume_with_headers(b, &mut rhead, h, c, &cfg));
         let resp_raw = b"HTTP/1.1 200 OK\r\nServer: marbhttp/1.0\r\nX-Second-Header: some_long_value_0123456789\r\n\r\n";
         let resp_split = b"HTTP/1.1 200 OK\r\nServer: marbhttp/1.0\r\nX-Second-Header: some_lo".len();
-        let (mut phead, mut pcur, mut phs) = (ResponseHead::default(), ParseCursor::new(), [sentinel; 2]);
-        assert_eq!(parse_response_resume_with_headers(&resp_raw[..resp_split], &mut phead, &mut phs, &mut pcur), Err(SpanErr::Incomplete));
-        assert_eq!(pcur.header_count(), 1);
-        phs[1] = sentinel;
-        assert_eq!(parse_response_resume_with_headers(resp_raw, &mut phead, &mut phs[..1], &mut pcur), Err(SpanErr::TooManyHeaders));
-        assert_eq!(phs[1], sentinel);
-        let (mut sphead, mut spcur, mut sphs) = (ResponseHead::default(), ParseCursor::new(), [sentinel; 2]);
-        assert_eq!(parse_response_secure_resume_with_headers(&resp_raw[..resp_split], &mut sphead, &mut sphs, &mut spcur, &cfg), Ok(SecureResponseStatus::Partial));
-        assert_eq!(spcur.header_count(), 1);
-        sphs[1] = sentinel;
-        assert_eq!(parse_response_secure_resume_with_headers(resp_raw, &mut sphead, &mut sphs[..1], &mut spcur, &cfg), Err(SecureError::TooLarge));
-        assert_eq!(sphs[1], sentinel);
+        let mut phead = ResponseHead::default();
+        check_oob((&resp_raw[..resp_split], resp_raw), 1, (Err(SpanErr::Incomplete), Err(SpanErr::TooManyHeaders)), false, |b, h, c| parse_response_resume_with_headers(b, &mut phead, h, c));
+        check_oob((&resp_raw[..resp_split], resp_raw), 1, (Ok(SecureResponseStatus::Partial), Err(SecureError::TooLarge)), false, |b, h, c| parse_response_secure_resume_with_headers(b, &mut phead, h, c, &cfg));
     }
 }

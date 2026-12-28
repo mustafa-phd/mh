@@ -740,23 +740,10 @@ impl<M: Copy + Default> DynamicArena<M> {
             self.entries[self.head.wrapping_add(i) & mask].off -= dead as u32;
         }
     }
-    #[inline]
-    fn evict_entries_to(&mut self, limit: usize) {
-        let (entries, mut head, mut count, mut size, mut dropped) = (self.entries.as_slice(), self.head, self.count, self.size, self.dropped);
-        let mask = entries.len().wrapping_sub(1);
-        while size > limit && count > 0 {
-            let old = entries[head];
-            (head, count, size, dropped) = (head.wrapping_add(1) & mask, count - 1, size - old.size(), dropped + 1);
-        }
-        (self.head, self.count, self.size, self.dropped) = (head, count, size, dropped);
-    }
     /// Evicts oldest entries until `self.size <= limit`, resetting the arena write cursor if empty.
     #[inline]
     pub fn evict_to(&mut self, limit: usize) {
-        self.evict_entries_to(limit);
-        if self.count == 0 {
-            (self.data_len, self.head) = (0, 0);
-        }
+        let _ = self.try_evict_to::<core::convert::Infallible>(limit, |_, _| Ok(true));
     }
     #[doc = "Fallibly validates oldest-to-newest entries via `can_evict(abs_idx, &meta)` before committing eviction to `limit`."]
     #[inline]
@@ -856,9 +843,9 @@ impl<M: Copy + Default> DynamicArena<M> {
             None => self.buf.copy_within(src_start..src_start + add, dst_off),
         }
         self.data_len = dst_off + add;
-        self.evict_entries_to(self.capacity - entry_size);
+        self.evict_to(self.capacity - entry_size);
         let new_off = if self.count == 0 {
-            self.buf.copy_within(dst_off..self.data_len, 0);
+            self.buf.copy_within(dst_off..dst_off + add, 0);
             (self.data_len, self.head) = (add, 0);
             0
         } else {
@@ -1517,7 +1504,7 @@ impl<K: IntrusiveKey> IntrusiveList<K> {
     }
     #[doc = "Appends `key` at the tail, updating previous tail via `link_of`, and returns `key`'s new [`IntrusiveLink`]."]
     #[inline(always)]
-    pub fn link_tail<S>(&mut self, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> IntrusiveLink<K> {
+    pub fn link_tail<S: ?Sized>(&mut self, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> IntrusiveLink<K> {
         let (old_tail, k) = (self.tail, key.to_link());
         if let Some(t) = K::from_link(old_tail) {
             if let Some(tl) = link_of(store, t) {
@@ -1531,7 +1518,7 @@ impl<K: IntrusiveKey> IntrusiveList<K> {
     }
     #[doc = "Appends `key` at the tail, updating both `key` and previous tail via `link_of`."]
     #[inline(always)]
-    pub fn push_back<S>(&mut self, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
+    pub fn push_back<S: ?Sized>(&mut self, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
         let l = self.link_tail(key, store, &mut link_of);
         if let Some(n) = link_of(store, key) {
             *n = l;
@@ -1539,7 +1526,7 @@ impl<K: IntrusiveKey> IntrusiveList<K> {
     }
     #[doc = "Unlinks detached `link`, updating neighbors and `head`/`tail`; returns `true` if empty."]
     #[inline(always)]
-    pub fn unlink_links<S>(&mut self, link: IntrusiveLink<K>, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> bool {
+    pub fn unlink_links<S: ?Sized>(&mut self, link: IntrusiveLink<K>, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> bool {
         if let Some(p) = K::from_link(link.prev) {
             if let Some(pl) = link_of(store, p) {
                 pl.next = link.next;
@@ -1558,7 +1545,7 @@ impl<K: IntrusiveKey> IntrusiveList<K> {
     }
     #[doc = "Splices all nodes of `other` onto the tail of `self` in O(1)."]
     #[inline(always)]
-    pub fn append_list<S>(&mut self, other: Self, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
+    pub fn append_list<S: ?Sized>(&mut self, other: Self, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
         let Some(oh) = K::from_link(other.head) else { return };
         if let Some(ot) = K::from_link(self.tail) {
             let _ = (link_of(store, ot).map(|tl| tl.next = other.head), link_of(store, oh).map(|hl| hl.prev = self.tail));
@@ -1615,26 +1602,26 @@ impl<K: IntrusiveKey> UrgencyBuckets<K> {
     }
     #[doc = "Appends `key` to bucket `u` updating previous tail, sets bit `u`, and returns `key`'s new link."]
     #[inline(always)]
-    pub fn link_tail<S>(&mut self, u: usize, key: K, store: &mut S, link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> IntrusiveLink<K> {
+    pub fn link_tail<S: ?Sized>(&mut self, u: usize, key: K, store: &mut S, link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> IntrusiveLink<K> {
         self.mask |= 1u8 << u;
         self.buckets[u].link_tail(key, store, link_of)
     }
     #[doc = "Appends `key` to bucket `u` updating both `key` and previous tail, and sets bit `u`."]
     #[inline(always)]
-    pub fn push_back<S>(&mut self, u: usize, key: K, store: &mut S, link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
+    pub fn push_back<S: ?Sized>(&mut self, u: usize, key: K, store: &mut S, link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
         self.buckets[u].push_back(key, store, link_of);
         self.mask |= 1u8 << u;
     }
     #[doc = "Unlinks detached `link` from bucket `u`, clearing bit `u` if empty."]
     #[inline(always)]
-    pub fn unlink_links<S>(&mut self, u: usize, link: IntrusiveLink<K>, store: &mut S, link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
+    pub fn unlink_links<S: ?Sized>(&mut self, u: usize, link: IntrusiveLink<K>, store: &mut S, link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
         if self.buckets[u].unlink_links(link, store, link_of) {
             self.mask &= !(1u8 << u);
         }
     }
     #[doc = "Unlinks `key` from bucket `u`, resetting `key`'s link to [`IntrusiveLink::EMPTY`], and clears bit `u` if empty."]
     #[inline(always)]
-    pub fn unlink<S>(&mut self, u: usize, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
+    pub fn unlink<S: ?Sized>(&mut self, u: usize, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
         if let Some(l) = link_of(store, key) {
             let link = core::mem::replace(l, IntrusiveLink::EMPTY);
             self.unlink_links(u, link, store, link_of);
@@ -1738,6 +1725,31 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
         Some(crate::ExtensiblePriority { urgency: n.urgency, incremental: n.incremental })
     }
     #[inline(always)]
+    fn node_link(ns: &mut [SchedNode<K>], k: u32) -> Option<&mut IntrusiveLink<u32>> {
+        ns.get_mut(k as usize).map(|n| &mut n.link)
+    }
+    #[inline(always)]
+    fn take_link(&mut self, idx: u32) -> IntrusiveLink<u32> {
+        core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY)
+    }
+    #[inline(always)]
+    fn detach_active(&mut self, u: usize, idx: u32) {
+        let link = self.take_link(idx);
+        self.buckets.unlink_links(u, link, &mut *self.nodes, Self::node_link);
+    }
+    #[inline(always)]
+    fn enqueue_active(&mut self, u: usize, idx: u32) {
+        self.nodes[idx as usize].state = SchedState::Active;
+        self.buckets.push_back(u, idx, &mut *self.nodes, Self::node_link);
+        self.active_len += 1;
+    }
+    #[inline(always)]
+    fn enqueue_blocked(&mut self, idx: u32) {
+        self.nodes[idx as usize].state = SchedState::Blocked;
+        self.blocked.push_back(idx, &mut *self.nodes, Self::node_link);
+        self.blocked_len += 1;
+    }
+    #[inline(always)]
     fn free_slot(&mut self, idx: u32) {
         let n = &mut self.nodes[idx as usize];
         n.state = SchedState::Free;
@@ -1751,18 +1763,21 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
             return;
         }
         let u = priority.urgency.min(7);
-        let idx = if self.free_head != u32::MAX {
+        let reuse = self.free_head != u32::MAX;
+        let idx = if reuse {
             let i = self.free_head;
             self.free_head = self.nodes[i as usize].link.next;
-            let link = self.buckets.link_tail(u as usize, i, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-            self.nodes[i as usize] = SchedNode { key, urgency: u, incremental: priority.incremental, state: SchedState::Active, link };
             i
         } else {
-            let i = self.nodes.len() as u32;
-            let link = self.buckets.link_tail(u as usize, i, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-            self.nodes.push(SchedNode { key, urgency: u, incremental: priority.incremental, state: SchedState::Active, link });
-            i
+            self.nodes.len() as u32
         };
+        let link = self.buckets.link_tail(u as usize, idx, &mut *self.nodes, Self::node_link);
+        let node = SchedNode { key, urgency: u, incremental: priority.incremental, state: SchedState::Active, link };
+        if reuse {
+            self.nodes[idx as usize] = node;
+        } else {
+            self.nodes.push(node);
+        }
         self.index.insert(key.into(), idx);
         self.active_len += 1;
     }
@@ -1774,15 +1789,11 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
         };
         let u = priority.urgency.min(7);
         let n = self.nodes[idx as usize];
+        self.nodes[idx as usize].urgency = u;
+        self.nodes[idx as usize].incremental = priority.incremental;
         if n.state == SchedState::Active && n.urgency != u {
-            let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
-            self.buckets.unlink_links(n.urgency as usize, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-            self.nodes[idx as usize].urgency = u;
-            self.nodes[idx as usize].incremental = priority.incremental;
-            self.buckets.push_back(u as usize, idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-        } else {
-            self.nodes[idx as usize].urgency = u;
-            self.nodes[idx as usize].incremental = priority.incremental;
+            self.detach_active(n.urgency as usize, idx);
+            self.buckets.push_back(u as usize, idx, &mut *self.nodes, Self::node_link);
         }
         true
     }
@@ -1793,18 +1804,18 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
             return false;
         };
         let n = self.nodes[idx as usize];
-        let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
+        let link = self.take_link(idx);
         match n.state {
             SchedState::Active => {
-                self.buckets.unlink_links(n.urgency as usize, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                self.buckets.unlink_links(n.urgency as usize, link, &mut *self.nodes, Self::node_link);
                 self.active_len -= 1;
             }
             SchedState::Blocked => {
-                self.blocked.unlink_links(link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                self.blocked.unlink_links(link, &mut *self.nodes, Self::node_link);
                 self.blocked_len -= 1;
             }
             SchedState::PendingRecheck => {
-                self.pending_recheck.unlink_links(link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                self.pending_recheck.unlink_links(link, &mut *self.nodes, Self::node_link);
                 self.blocked_len -= 1;
             }
             SchedState::Free => {}
@@ -1822,12 +1833,9 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
         if n.state != SchedState::Active {
             return false;
         }
-        let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
-        self.buckets.unlink_links(n.urgency as usize, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+        self.detach_active(n.urgency as usize, idx);
         self.active_len -= 1;
-        self.nodes[idx as usize].state = SchedState::Blocked;
-        self.blocked.push_back(idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-        self.blocked_len += 1;
+        self.enqueue_blocked(idx);
         true
     }
     /// Moves a blocked (or pending-recheck) `key` back into its active urgency bucket, returning `true` if its state changed.
@@ -1837,20 +1845,17 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
             return false;
         };
         let n = self.nodes[idx as usize];
-        let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
-        match n.state {
-            SchedState::Blocked => {
-                self.blocked.unlink_links(link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-            }
-            SchedState::PendingRecheck => {
-                self.pending_recheck.unlink_links(link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-            }
-            SchedState::Active | SchedState::Free => return false,
+        if !matches!(n.state, SchedState::Blocked | SchedState::PendingRecheck) {
+            return false;
+        }
+        let link = self.take_link(idx);
+        if n.state == SchedState::Blocked {
+            self.blocked.unlink_links(link, &mut *self.nodes, Self::node_link);
+        } else {
+            self.pending_recheck.unlink_links(link, &mut *self.nodes, Self::node_link);
         }
         self.blocked_len -= 1;
-        self.nodes[idx as usize].state = SchedState::Active;
-        self.buckets.push_back(n.urgency as usize, idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-        self.active_len += 1;
+        self.enqueue_active(n.urgency as usize, idx);
         true
     }
     /// Moves all currently blocked streams onto the pending-recheck queue (e.g. after a connection window update).
@@ -1865,25 +1870,23 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
             cur = u32::from_link(self.nodes[idx as usize].link.next);
         }
         let moved = core::mem::replace(&mut self.blocked, IntrusiveList::EMPTY);
-        self.pending_recheck.append_list(moved, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+        self.pending_recheck.append_list(moved, &mut *self.nodes, Self::node_link);
     }
     /// Drains all streams in the pending-recheck queue, applying `decide` to unblock, re-block, or remove each stream.
     #[inline]
     pub fn drain_pending_recheck(&mut self, mut decide: impl FnMut(K) -> PendingRecheckAction) {
         while let Some(idx) = self.pending_recheck.head() {
             let n = self.nodes[idx as usize];
-            let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
-            self.pending_recheck.unlink_links(link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+            let link = self.take_link(idx);
+            self.pending_recheck.unlink_links(link, &mut *self.nodes, Self::node_link);
             match decide(n.key) {
                 PendingRecheckAction::Unblock => {
                     self.blocked_len -= 1;
-                    self.nodes[idx as usize].state = SchedState::Active;
-                    self.buckets.push_back(n.urgency as usize, idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-                    self.active_len += 1;
+                    self.enqueue_active(n.urgency as usize, idx);
                 }
                 PendingRecheckAction::KeepBlocked => {
                     self.nodes[idx as usize].state = SchedState::Blocked;
-                    self.blocked.push_back(idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                    self.blocked.push_back(idx, &mut *self.nodes, Self::node_link);
                 }
                 PendingRecheckAction::Remove => {
                     self.blocked_len -= 1;
@@ -1902,9 +1905,8 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
     fn rotate_if_incremental(&mut self, u: usize, idx: u32) {
         let n = self.nodes[idx as usize];
         if n.incremental && n.link.next != u32::MAX {
-            let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
-            self.buckets.unlink_links(u, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-            self.buckets.push_back(u, idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+            self.detach_active(u, idx);
+            self.buckets.push_back(u, idx, &mut *self.nodes, Self::node_link);
         }
     }
     /// Returns the next active stream key in RFC 9218 priority order, rotating incremental streams round-robin.
@@ -1929,16 +1931,12 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
                     return Some(key);
                 }
                 StreamSelectAction::Block => {
-                    let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
-                    self.buckets.unlink_links(u, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                    self.detach_active(u, idx);
                     self.active_len -= 1;
-                    self.nodes[idx as usize].state = SchedState::Blocked;
-                    self.blocked.push_back(idx, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
-                    self.blocked_len += 1;
+                    self.enqueue_blocked(idx);
                 }
                 StreamSelectAction::Remove => {
-                    let link = core::mem::replace(&mut self.nodes[idx as usize].link, IntrusiveLink::EMPTY);
-                    self.buckets.unlink_links(u, link, &mut self.nodes, |ns, k| ns.get_mut(k as usize).map(|n| &mut n.link));
+                    self.detach_active(u, idx);
                     self.active_len -= 1;
                     let _ = self.index.remove(key.into());
                     self.free_slot(idx);
