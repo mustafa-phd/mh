@@ -9,7 +9,10 @@
 //! ```
 
 use crate::error::{ErrorCode, H2Error};
-use marbhttp_header_secure::{binary_http::write_atomic, capsule, ByteSink, ExtensiblePriority};
+use marbhttp_header_secure::{
+    binary_http::{as_dyn_sink, write_atomic, OriginPayloadIter},
+    capsule, ByteSink, ExtensiblePriority,
+};
 
 pub_consts! {
     "RFC 9113 §3.4 client connection preface (24 bytes)." => CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -274,34 +277,23 @@ impl Iterator for SettingsIter<'_> {
 #[doc = "Zero-copy iterator over 16-bit length-prefixed ASCII origin entries in an `ORIGIN` frame payload (RFC 8336 §2)."]
 #[derive(Clone, Copy, Debug)]
 pub struct OriginIter<'a> {
-    payload: &'a [u8],
+    inner: OriginPayloadIter<'a>,
 }
 impl<'a> OriginIter<'a> {
     #[doc = "Creates an iterator over an `ORIGIN` frame payload."]
     #[inline]
     pub const fn new(payload: &'a [u8]) -> Self {
-        Self { payload }
+        Self { inner: OriginPayloadIter::new(payload) }
     }
 }
 impl<'a> Iterator for OriginIter<'a> {
     type Item = Result<&'a [u8], H2Error>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.payload.is_empty() {
-            return None;
-        }
-        let Some((hdr, rest)) = self.payload.split_first_chunk::<2>() else {
-            self.payload = &[];
-            return Some(Err(H2Error::FrameSizeError));
-        };
-        let Some((entry, rem)) = rest.split_at_checked(u16::from_be_bytes(*hdr) as usize) else {
-            self.payload = &[];
-            return Some(Err(H2Error::FrameSizeError));
-        };
-        self.payload = rem;
-        Some(Ok(entry))
+        self.inner.next().map(|r| r.map_err(|_| H2Error::FrameSizeError))
     }
 }
+impl core::iter::FusedIterator for OriginIter<'_> {}
 
 #[inline]
 fn strip_padding(payload: &[u8], padded: bool) -> Result<(&[u8], u8), H2Error> {
@@ -349,10 +341,12 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
                 }
                 return Some((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
             }
-        } else if raw.w0 == 0x0000_0c04 && (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || setting_ok_12(payload.first_chunk::<12>().unwrap())) {
+        } else if raw.w0 == 0x0000_0c04 && (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || payload.first_chunk::<12>().is_some_and(setting_ok_12)) {
             return Some((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
-        } else if raw.w0 == 0x0000_0408 {
-            let inc = u32::from_be_bytes(*payload.first_chunk::<4>().unwrap()) & STREAM_ID_MASK;
+        } else if raw.w0 == 0x0000_0408
+            && let Some(&b) = payload.first_chunk::<4>()
+        {
+            let inc = u32::from_be_bytes(b) & STREAM_ID_MASK;
             if inc != 0 {
                 return Some((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
             }
@@ -492,8 +486,8 @@ fn validate_settings_payload(ack: bool, payload: &[u8], validate_entries: bool) 
     }
     Ok(())
 }
-#[inline(always)]
-fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body: &[u8; N], out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+#[inline]
+fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body: &[u8; N], out: &mut dyn ByteSink) -> Result<(), H2Error> {
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     FrameHeader { length: N as u32, frame_type, flags, stream_id: sid }.encode(&mut hdr)?;
     let mut buf = [0u8; 17];
@@ -503,7 +497,7 @@ fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body:
     Ok(())
 }
 #[inline]
-fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body: &[u8], pad_len: u8, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body: &[u8], pad_len: u8, out: &mut dyn ByteSink) -> Result<(), H2Error> {
     let payload_len = prefix.len().checked_add(body.len()).and_then(|n| n.checked_add(if pad_len > 0 { 1 + pad_len as usize } else { 0 })).ok_or(H2Error::FrameSizeError)?;
     ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
     out.reserve(FRAME_HEADER_LEN + payload_len);
@@ -528,8 +522,8 @@ fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body:
     }
     Ok(())
 }
-#[doc = "Encodes a [`Frame`] onto any [`ByteSink`], returning the number of bytes written."]
-pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+#[inline(never)]
+fn encode_frame_dyn(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     write_atomic(out, |out| match *frame {
         Frame::Data { stream_id, end_stream, data, pad_len } => {
             check_sid!(stream_id);
@@ -616,8 +610,13 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Re
         }
     })
 }
-#[inline]
-pub(crate) fn encode_settings_with(settings: &[Setting], out: &mut (impl ByteSink + ?Sized), mut on_setting: impl FnMut(Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
+#[doc = "Encodes a [`Frame`] onto any [`ByteSink`], returning the number of bytes written."]
+#[inline(always)]
+pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    encode_frame_dyn(frame, &mut as_dyn_sink(out))
+}
+#[inline(never)]
+pub(crate) fn encode_settings_with_dyn(settings: &[Setting], out: &mut dyn ByteSink, on_setting: &mut dyn FnMut(Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
     let payload_len = settings.len().checked_mul(6).ok_or(H2Error::FrameSizeError)?;
     ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
     let total = FRAME_HEADER_LEN + payload_len;
@@ -645,13 +644,14 @@ pub(crate) fn encode_settings_with(settings: &[Setting], out: &mut (impl ByteSin
         Ok(())
     })
 }
-#[inline]
-pub(crate) fn encode_settings_unchecked(settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-    encode_settings_with(settings, out, |_| Ok(()))
+#[inline(always)]
+pub(crate) fn encode_settings_unchecked(settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    encode_settings_with_dyn(settings, out, &mut |_| Ok(()))
 }
 #[doc = "Encodes a slice of [`Setting`] parameters into a `SETTINGS` frame on any [`ByteSink`]."]
+#[inline(always)]
 pub fn encode_settings(settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-    encode_settings_with(settings, out, |s| s.validate())
+    encode_settings_with_dyn(settings, &mut as_dyn_sink(out), &mut |s| s.validate())
 }
 
 #[inline(always)]

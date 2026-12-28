@@ -120,7 +120,7 @@ impl<'a> H2OutboundValidator<'a> {
 }
 
 #[inline]
-fn write_continuation_chunks(stream_id: u32, mut rem: &[u8], max_f: usize, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+fn write_continuation_chunks(stream_id: u32, mut rem: &[u8], max_f: usize, out: &mut dyn ByteSink) -> Result<(), H2Error> {
     while !rem.is_empty() {
         let (chunk, next) = rem.split_at(rem.len().min(max_f));
         encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?;
@@ -130,7 +130,7 @@ fn write_continuation_chunks(stream_id: u32, mut rem: &[u8], max_f: usize, out: 
 }
 
 #[inline]
-pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let max_f = max_frame_size as usize;
     write_atomic(out, |out| {
         let (first, rem) = block.split_at(block.len().min(max_f));
@@ -140,7 +140,7 @@ pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8]
 }
 
 #[inline]
-pub(crate) fn write_push_promise_frames(stream_id: u32, promised_stream_id: u32, block: &[u8], max_frame_size: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+pub(crate) fn write_push_promise_frames(stream_id: u32, promised_stream_id: u32, block: &[u8], max_frame_size: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let max_f = max_frame_size as usize;
     let first_max = max_f.saturating_sub(4);
     write_atomic(out, |out| {
