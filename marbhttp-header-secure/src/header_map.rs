@@ -879,6 +879,68 @@ impl HeaderMap {
         self.chain_set_sensitive(head, sensitive);
         true
     }
+    #[inline]
+    fn unlink_single_from_tables(&mut self, cur: u32, e: Slot) {
+        let (next_same, ki) = (e.next_same(), e.known_id() as usize);
+        if ki < KnownHeader::COUNT {
+            let mut became_empty = false;
+            if let Some(known) = self.known.as_mut() {
+                let chain = &mut known[ki];
+                if chain.0 == cur {
+                    if next_same == SLOT_NONE {
+                        *chain = (SLOT_NONE, SLOT_NONE);
+                        became_empty = true;
+                    } else {
+                        chain.0 = next_same;
+                        self.entries[next_same as usize].set_head(true);
+                    }
+                } else {
+                    let mut p = chain.0;
+                    while p != SLOT_NONE {
+                        let np = self.entries[p as usize].next_same();
+                        if np == cur {
+                            self.entries[p as usize].set_next_same(next_same);
+                            if chain.1 == cur {
+                                chain.1 = p;
+                            }
+                            break;
+                        }
+                        p = np;
+                    }
+                }
+            }
+            if became_empty {
+                self.known_clear(ki);
+                if ki < 7 {
+                    self.sec_mask &= !(1u8 << ki);
+                }
+            }
+        } else if let Some(slot) = self.find_custom_slot(e.name.as_slice(&self.buf)) {
+            let (head, tail) = self.custom_chains[slot];
+            if head == cur {
+                if next_same == SLOT_NONE {
+                    let chains = &mut self.custom_chains;
+                    self.custom_table.delete_at(slot, |dst, src| chains[dst] = chains[src]);
+                } else {
+                    self.custom_chains[slot].0 = next_same;
+                    self.entries[next_same as usize].set_head(true);
+                }
+            } else {
+                let mut p = head;
+                while p != SLOT_NONE {
+                    let np = self.entries[p as usize].next_same();
+                    if np == cur {
+                        self.entries[p as usize].set_next_same(next_same);
+                        if tail == cur {
+                            self.custom_chains[slot].1 = p;
+                        }
+                        break;
+                    }
+                    p = np;
+                }
+            }
+        }
+    }
     #[doc = "Retains only entries for which `f(name, value)` returns `true`, preserving insertion order."]
     pub fn retain(&mut self, mut f: impl FnMut(&[u8], &[u8]) -> bool) {
         struct RetainGuard<'a> {
@@ -891,11 +953,9 @@ impl HeaderMap {
                     return;
                 }
                 if self.map.len == 0 {
-                    self.map.reset_empty(true);
+                    self.map.reset_empty(false);
                 } else if self.map.should_compact() {
                     self.map.compact();
-                } else {
-                    self.map.rebuild_tables_from_order();
                 }
             }
         }
@@ -908,6 +968,7 @@ impl HeaderMap {
             let e = guard.map.entries[cur as usize];
             let next_order = e.order.next;
             if !f(e.name.as_slice(&guard.map.buf), e.value.as_slice(&guard.map.buf)) {
+                guard.map.unlink_single_from_tables(cur, e);
                 guard.map.order.unlink_links(e.order, &mut guard.map.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order));
                 guard.map.entries[cur as usize].order = IntrusiveLink::EMPTY;
                 guard.map.entries[cur as usize].next_same = guard.map.free_head;
@@ -1749,16 +1810,20 @@ impl PartialEq for HeaderMap {
         if self.len != other.len || self.wire_bytes != other.wire_bytes || self.keys_len() != other.keys_len() || self.known_mask != other.known_mask {
             return false;
         }
-        for (word_idx, &word) in self.known_mask.iter().enumerate() {
-            let mut m = word;
-            while m != 0 {
-                let bit = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let ki = (word_idx << 6) + bit;
-                let a = HeaderMapValues { map: self, cur: self.known.as_ref().map_or(SLOT_NONE, |k| k[ki].0) };
-                let b = HeaderMapValues { map: other, cur: other.known.as_ref().map_or(SLOT_NONE, |k| k[ki].0) };
-                if !a.eq(b) {
-                    return false;
+        if (self.known_mask[0] | self.known_mask[1]) != 0
+            && let (Some(sk), Some(ok)) = (self.known.as_deref(), other.known.as_deref())
+        {
+            for (word_idx, &word) in self.known_mask.iter().enumerate() {
+                let mut m = word;
+                while m != 0 {
+                    let bit = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let ki = (word_idx << 6) + bit;
+                    let a = HeaderMapValues { map: self, cur: sk[ki].0 };
+                    let b = HeaderMapValues { map: other, cur: ok[ki].0 };
+                    if !a.eq(b) {
+                        return false;
+                    }
                 }
             }
         }
@@ -1770,7 +1835,7 @@ impl PartialEq for HeaderMap {
                     continue;
                 }
                 let name = self.entries[ch.0 as usize].name.as_slice(&self.buf);
-                let oslot = if same_seed { other.custom_table.find_by(k, |s| other.entries[other.custom_chains[s].0 as usize].name.as_slice(&other.buf).eq_ignore_ascii_case(name)) } else { other.find_custom_slot(name) };
+                let oslot = if same_seed { other.custom_table.find_by(k, |s| eq_ascii_ci_fast(other.entries[other.custom_chains[s].0 as usize].name.as_slice(&other.buf), name)) } else { other.find_custom_slot(name) };
                 let Some(oslot) = oslot else {
                     return false;
                 };

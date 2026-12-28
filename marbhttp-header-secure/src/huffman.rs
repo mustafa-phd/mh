@@ -793,16 +793,9 @@ pub(crate) fn huffman_decode_with_flags(input: &[u8], out: &mut Vec<u8>, max_out
 pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), HuffmanError> {
     huffman_decode_with_flags(input, out, max_out_len).map(|_| ())
 }
+#[cold]
 #[inline(never)]
-fn huffman_decode_into_dyn(input: &[u8], out: &mut dyn ByteSink, max_out_len: usize) -> Result<usize, HuffmanError> {
-    let (old_len, max_possible) = (out.len(), input.len().saturating_mul(8) / 5);
-    let rem_limit = max_out_len.saturating_sub(old_len);
-    if rem_limit >= max_possible && max_possible <= 256 {
-        let mut tmp = [0u8; 264];
-        let (n, _) = huffman_decode_into_slice_checked(input, &mut tmp)?;
-        out.try_extend_from_slice(&tmp[..n]).map_err(|_| HuffmanError::OutputTooLarge)?;
-        return Ok(n);
-    }
+fn huffman_decode_into_chunked(input: &[u8], out: &mut dyn ByteSink, max_possible: usize, rem_limit: usize) -> Result<usize, HuffmanError> {
     if out.is_unbounded() {
         out.reserve(max_possible.min(rem_limit));
     }
@@ -819,6 +812,18 @@ fn huffman_decode_into_dyn(input: &[u8], out: &mut dyn ByteSink, max_out_len: us
         }
         res.map(|_| ())
     })
+}
+#[inline(never)]
+fn huffman_decode_into_dyn(input: &[u8], out: &mut dyn ByteSink, max_out_len: usize) -> Result<usize, HuffmanError> {
+    let (old_len, max_possible) = (out.len(), input.len().saturating_mul(8) / 5);
+    let rem_limit = max_out_len.saturating_sub(old_len);
+    if rem_limit >= max_possible && max_possible <= 256 {
+        let mut tmp = [0u8; 264];
+        let (n, _) = huffman_decode_into_slice_checked(input, &mut tmp)?;
+        out.try_extend_from_slice(&tmp[..n]).map_err(|_| HuffmanError::OutputTooLarge)?;
+        return Ok(n);
+    }
+    huffman_decode_into_chunked(input, out, max_possible, rem_limit)
 }
 #[doc = "Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into any [`ByteSink`], enforcing `max_out_len` and returning bytes written."]
 #[inline(always)]

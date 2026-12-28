@@ -1,10 +1,10 @@
 //! HTTP/1.x security validation, incremental framing state machine, and trusted/strict header scanners.
 
 use crate::{
-    _swar, bad_alnum, bad_alnum_mask16, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast, has_us_le16, host_valid, is_all_vchar_sp,
-    is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32,
-    read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, us_mask16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig,
-    SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
+    _swar, bad_alnum, bad_alnum_mask16, bad_val, bad_val_fast, bad_val_fast_mask16, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast,
+    has_underscore_fast, has_us_le16, host_valid, is_all_vchar_sp, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16,
+    parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, us_mask16,
+    value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC, TAIL_LEN_MASK,
 };
 
 /// Incremental framing validator shared by post-parse validators and fused SIMD parsers.
@@ -308,8 +308,8 @@ impl FramingState {
             self.error = Some(SecureError::MalformedHeaderName);
             return;
         }
-        let us = name.contains(&b'_');
-        let kind = if us || name.len() > 17 { NameKind::Other } else { classify_name_kind(name) };
+        let us = has_underscore_fast(name);
+        let kind = if us || !maybe_security_header_first_rt(name.len(), name[0]) { NameKind::Other } else { classify_name_kind(name) };
         if kind == NameKind::Other && !us {
             return;
         }
@@ -735,11 +735,28 @@ enum FastOutcome {
     Fallback,
 }
 type FastScanFail = (usize, u32, u64, u64, u32, [u8; 16]);
+#[cold]
+#[inline(never)]
+fn scan_val_vchar_slow(v: &[u8]) -> u32 {
+    u32::from(!is_all_vchar_sp(v))
+}
+#[cold]
+#[inline(never)]
+fn scan_long_name_bad<const TRUSTED: bool>(n: &[u8]) -> u32 {
+    let mut acc = [0u8; 16];
+    let (chunks, _) = n.as_chunks::<16>();
+    for c in chunks {
+        acc = or16(acc, if TRUSTED { us16(c) } else { bad_alnum(c) });
+    }
+    let tail = chunk16(n, n.len() - 16);
+    acc = or16(acc, if TRUSTED { us16(tail) } else { bad_alnum(tail) });
+    u32::from(is_nonzero16(acc))
+}
 #[inline(always)]
 fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_name: usize, max_cl: u64, ver: u8) -> Result<(u32, u64, u64), FastScanFail> {
     let (lim16, lim2) = (buf.len() - 16, buf.len() - 2);
     let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut prev_end, mut name_acc) = (0u32, 0u64, 0u64, 0u32, no0, [0u8; 16]);
-    let (sec_len_bits, sec_hash_bits): (u32, u64) = if RESP { (SEC_LEN_MASK_RESP & 0xFFFF, SEC_HASH_MASK_RESP) } else { (SEC_LEN_MASK_REQ & 0xFFFF, SEC_HASH_MASK_REQ) };
+    let sec_len_bits: u32 = if RESP { SEC_LEN_MASK_RESP & 0xFFFF } else { SEC_LEN_MASK_REQ & 0xFFFF };
     for (idx, h) in hs.iter().enumerate() {
         let (prev_crlf, prev_acc) = (crlf_diff, name_acc);
         let (no, nl, vo, vl) = (h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize);
@@ -751,10 +768,20 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             crlf_diff |= u32::from((no < prev_end) | ((vo as u64) < (no as u64 + nl as u64)));
             prev_end = ve + 2;
             if vl > 0 {
-                if !is_all_vchar_sp(&buf[vo..ve]) {
-                    return Err((idx, flags, host_p, cl_value, prev_crlf, prev_acc));
-                }
                 crlf_diff |= u32::from((buf[vo] == b' ') | (buf[ve - 1] == b' '));
+                if vl <= 16 {
+                    if vo <= lim16 {
+                        name_acc = or16(name_acc, bad_val_fast_mask16(chunk16(buf, vo), &LEN_MASK[vl]));
+                    } else if ve >= 16 {
+                        name_acc = or16(name_acc, bad_val_fast_mask16(chunk16(buf, ve - 16), &TAIL_LEN_MASK[vl]));
+                    } else {
+                        crlf_diff |= scan_val_vchar_slow(&buf[vo..ve]);
+                    }
+                } else if vl <= 32 {
+                    name_acc = or16(name_acc, or16(bad_val_fast(chunk16(buf, vo)), bad_val_fast(chunk16(buf, ve - 16))));
+                } else {
+                    crlf_diff |= scan_val_vchar_slow(&buf[vo..ve]);
+                }
             }
         }
         crlf_diff |= (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
@@ -765,7 +792,7 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             let c = chunk16(buf, no);
             let mask = &LEN_MASK[nl];
             name_acc = or16(name_acc, if TRUSTED { us_mask16(c, mask) } else { bad_alnum_mask16(c, mask) });
-            if ((sec_len_bits >> nl) & 1) != 0 && ((sec_hash_bits >> (nl + ((c[0] & 31) as usize))) & 1) != 0 {
+            if ((sec_len_bits >> nl) & 1) != 0 {
                 if !RESP && nl == 4 {
                     if is_host_name_4(buf, no) {
                         if (flags & FS_HOST) != 0 {
@@ -810,13 +837,7 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                     name_acc = or16(name_acc, if TRUSTED { or16(us16(c0), us16(c1)) } else { or16(bad_alnum(c0), bad_alnum(c1)) });
                 }
             } else {
-                let n = &buf[no..no + nl];
-                let (chunks, _) = n.as_chunks::<16>();
-                for c in chunks {
-                    name_acc = or16(name_acc, if TRUSTED { us16(c) } else { bad_alnum(c) });
-                }
-                let tail = chunk16(n, nl - 16);
-                name_acc = or16(name_acc, if TRUSTED { us16(tail) } else { bad_alnum(tail) });
+                crlf_diff |= scan_long_name_bad::<TRUSTED>(&buf[no..no + nl]);
             }
         }
     }
