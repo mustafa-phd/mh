@@ -974,6 +974,13 @@ impl HpackEncoder {
     }
 
     #[cold]
+    fn finalize_enc_sec(sec: &mut EncSecSlot, wire: &[u8], wire_in_buf: bool, (dyn_gen, flags, meta): (u64, u8, u16), tail: (u64, u16, u16, u8), (out_kind, out_meta): (u8, H2OutboundMeta)) {
+        let wire_off = Self::write_sec_wire(sec, wire, wire_in_buf);
+        (sec.dyn_gen, sec.dyn_gen_mask, sec.tail_name_hash, sec.wire_off, sec.wire_len, sec.meta, sec.tail_woff, sec.tail_val_start, sec.tail_hflags, sec.out_kind, sec.out_meta) =
+            (dyn_gen, if (flags & 2) != 0 { u64::MAX } else { 0 }, tail.0, wire_off, wire.len() as u16, meta, tail.1, tail.2, tail.3, out_kind, out_meta);
+    }
+
+    #[cold]
     #[inline(never)]
     fn store_enc_sec(
         cache: &mut Option<Box<EncCache>>, (hash_seed, flags, dyn_gen): (u64, u8, u64), headers: &[(&[u8], &[u8])], wire: &[u8], wmeta: &[(u16, u16, u8); ENC_SEC_HDR_MAX], out_info: Option<(u8, H2OutboundMeta)>,
@@ -1014,19 +1021,13 @@ impl HpackEncoder {
                 kv.val[..v.len()].copy_from_slice(v);
             }
         }
-        let wire_off = Self::write_sec_wire(sec, wire, wire_in_buf);
-        let last = n - 1;
-        let lh = sec.entries[last];
-        let (out_kind, out_meta) = out_info.unwrap_or((0, H2OutboundMeta::EMPTY));
-        (sec.dyn_gen, sec.dyn_gen_mask, sec.tail_name_hash, sec.wire_off, sec.wire_len, sec.meta, sec.tail_woff, sec.tail_val_start, sec.tail_hflags, sec.out_kind, sec.out_meta) =
-            (dyn_gen, if (flags & 2) != 0 { u64::MAX } else { 0 }, sec.name_hashes[last], wire_off, wire.len() as u16, meta, lh.woff, lh.woff.saturating_add(lh.nwlen), lh.flags, out_kind, out_meta);
+        let (last, lh) = (n - 1, sec.entries[n - 1]);
+        Self::finalize_enc_sec(sec, wire, wire_in_buf, (dyn_gen, flags, meta), (sec.name_hashes[last], lh.woff, lh.woff.saturating_add(lh.nwlen), lh.flags), out_info.unwrap_or((0, H2OutboundMeta::EMPTY)));
     }
 
     #[cold]
     #[inline(never)]
-    fn store_enc_sec_head(
-        cache: &mut Option<Box<EncCache>>, prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, (skip_host, flags, dyn_gen): (bool, u8, u64), wire: &[u8], (out_kind, out_meta): (u8, H2OutboundMeta),
-    ) {
+    fn store_enc_sec_head(cache: &mut Option<Box<EncCache>>, prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, (skip_host, flags, dyn_gen): (bool, u8, u64), wire: &[u8], out_info: (u8, H2OutboundMeta)) {
         if wire.len() > ENC_SEC_WIRE_MAX {
             return;
         }
@@ -1060,9 +1061,7 @@ impl HpackEncoder {
             }
         }
         sec.inline_kv = false;
-        let wire_off = Self::write_sec_wire(sec, wire, wire_in_buf);
-        (sec.dyn_gen, sec.dyn_gen_mask, sec.tail_name_hash, sec.wire_off, sec.wire_len, sec.meta, sec.tail_woff, sec.tail_val_start, sec.tail_hflags, sec.out_kind, sec.out_meta) =
-            (dyn_gen, if (flags & 2) != 0 { u64::MAX } else { 0 }, 0, wire_off, wire.len() as u16, meta, 0, 0, 0, out_kind, out_meta);
+        Self::finalize_enc_sec(sec, wire, wire_in_buf, (dyn_gen, flags, meta), (0, 0, 0, 0), out_info);
     }
 
     #[inline]
@@ -1993,26 +1992,6 @@ impl HpackEncoder {
         self.encode_into_miss(headers, out);
     }
 
-    #[inline(never)]
-    fn encode_into_varied_tail(&mut self, headers: &[(&[u8], &[u8])], flags: u8, out: &mut Vec<u8>) {
-        let Some(ec) = self.enc_cache.as_deref() else {
-            self.encode_into_miss(headers, out);
-            return;
-        };
-        let sec = ec.slot(0);
-        let (lk, lv) = headers[headers.len() - 1];
-        let (woff, val_start, hflags, wlen, nh) = (sec.tail_woff as usize, sec.tail_val_start as usize, sec.tail_hflags, sec.wire_len as usize, sec.tail_name_hash);
-        if self.emit_varied_val_core((woff, val_start, hflags, wlen, wlen, nh), (lk, lv), flags, out) {
-            return;
-        }
-        if let Some(ec) = self.enc_cache.as_deref() {
-            push_wire_fast(&ec.slot(0).wire()[..woff], out);
-            self.encode_tail_fallback(lk, lv, out);
-        } else {
-            self.encode_into_miss(headers, out);
-        }
-    }
-
     /// Encodes a slice of `(name, value)` header pairs into `out`.
     #[inline(always)]
     pub fn encode_into(&mut self, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>) {
@@ -2030,13 +2009,9 @@ impl HpackEncoder {
                     return;
                 }
                 EncHit::VariedVal(_) | EncHit::VariedTail if !ec.has_other_tag(want_meta) => {
-                    if matches!(hit, EncHit::VariedVal(k) if k + 1 == n) {
-                        if flags <= 1 || (sec.tail_hflags & EHF_STATIC_NON_INS) != 0 {
-                            push_slot_wire_fast(sec, sec.tail_val_start as usize, out);
-                            let _ = encode_hpack_str(headers[n - 1].1, self.use_huffman, out);
-                        } else {
-                            self.encode_into_varied_tail(headers, flags, out);
-                        }
+                    if matches!(hit, EncHit::VariedVal(k) if k + 1 == n) && (flags <= 1 || (sec.tail_hflags & EHF_STATIC_NON_INS) != 0) {
+                        push_slot_wire_fast(sec, sec.tail_val_start as usize, out);
+                        let _ = encode_hpack_str(headers[n - 1].1, self.use_huffman, out);
                     } else {
                         self.encode_into_varied_hit(0, headers, hit, out);
                     }

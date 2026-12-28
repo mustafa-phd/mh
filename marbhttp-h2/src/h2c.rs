@@ -128,36 +128,23 @@ fn decode_b64url_tail(tail: &[u8]) -> Result<([u8; 2], usize), H2Error> {
         _ => Ok(([0, 0], 0)),
     }
 }
-#[inline]
-fn decode_base64url_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, H2Error> {
-    let (mut w, (chunks, tail)) = (0usize, input.as_chunks::<4>());
+#[inline(always)]
+fn decode_base64url_chunks(input: &[u8], mut emit: impl FnMut(&[u8]) -> Result<(), H2Error>) -> Result<(), H2Error> {
+    let (chunks, tail) = input.as_chunks::<4>();
     for ch in chunks {
-        let b = decode_b64url_quad(ch)?;
-        dst[w..w + 3].copy_from_slice(&b);
-        w += 3;
+        emit(&decode_b64url_quad(ch)?)?;
     }
     let (tb, tn) = decode_b64url_tail(tail)?;
-    dst[w..w + tn].copy_from_slice(&tb[..tn]);
-    Ok(w + tn)
+    if tn != 0 {
+        emit(&tb[..tn])?;
+    }
+    Ok(())
 }
 #[inline(always)]
 fn b64url_decoded_len(n: usize) -> Result<usize, H2Error> {
     let r = n & 3;
     ensure!(r != 1, H2Error::InvalidH2cUpgrade);
     Ok((n / 4) * 3 + r.saturating_sub(1))
-}
-#[cold]
-#[inline(never)]
-fn decode_base64url_into_sink_chunks(input: &[u8], out: &mut dyn ByteSink) -> Result<(), H2Error> {
-    let (chunks, tail) = input.as_chunks::<4>();
-    for ch in chunks {
-        out.try_extend_from_slice(&decode_b64url_quad(ch)?)?;
-    }
-    let (tb, tn) = decode_b64url_tail(tail)?;
-    if tn != 0 {
-        out.try_extend_from_slice(&tb[..tn])?;
-    }
-    Ok(())
 }
 #[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
 #[inline(always)]
@@ -167,11 +154,17 @@ pub fn decode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mu
 #[inline(never)]
 fn decode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let (dl, start) = (b64url_decoded_len(input.len())?, out.len());
-    if let Some(dst) = out.try_claim_slice(dl) {
-        decode_base64url_into_slice(input, dst).inspect_err(|_| out.truncate(start))?;
-        return Ok(dl);
-    }
-    decode_base64url_into_sink_chunks(input, out).inspect_err(|_| out.truncate(start))?;
+    let res = if let Some(dst) = out.try_claim_slice(dl) {
+        let mut w = 0usize;
+        decode_base64url_chunks(input, |b| {
+            dst[w..w + b.len()].copy_from_slice(b);
+            w += b.len();
+            Ok(())
+        })
+    } else {
+        decode_base64url_chunks(input, |b| Ok(out.try_extend_from_slice(b)?))
+    };
+    res.inspect_err(|_| out.truncate(start))?;
     Ok(dl)
 }
 #[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written."]
@@ -193,35 +186,15 @@ const fn b64url_encoded_len(n: usize) -> usize {
             _ => 3,
         }
 }
-#[inline]
-fn encode_base64url_into_slice(input: &[u8], dst: &mut [u8]) {
-    let (mut w, (chunks, tail)) = (0usize, input.as_chunks::<3>());
-    for &[b0, b1, b2] in chunks {
-        dst[w..w + 4].copy_from_slice(&encode_b64url_triple(b0, b1, b2));
-        w += 4;
-    }
-    match *tail {
-        [b0] => {
-            dst[w] = B64URL_ENC[(b0 >> 2) as usize];
-            dst[w + 1] = B64URL_ENC[((b0 & 3) << 4) as usize];
-        }
-        [b0, b1] => {
-            let q = encode_b64url_triple(b0, b1, 0);
-            dst[w..w + 3].copy_from_slice(&q[..3]);
-        }
-        _ => {}
-    }
-}
-#[cold]
-#[inline(never)]
-fn encode_base64url_into_sink_chunks(input: &[u8], out: &mut dyn ByteSink) -> Result<(), H2Error> {
+#[inline(always)]
+fn encode_base64url_chunks(input: &[u8], mut emit: impl FnMut(&[u8]) -> Result<(), H2Error>) -> Result<(), H2Error> {
     let (chunks, tail) = input.as_chunks::<3>();
     for &[b0, b1, b2] in chunks {
-        out.try_extend_from_slice(&encode_b64url_triple(b0, b1, b2))?;
+        emit(&encode_b64url_triple(b0, b1, b2))?;
     }
     match *tail {
-        [b0] => out.try_extend_from_slice(&[B64URL_ENC[(b0 >> 2) as usize], B64URL_ENC[((b0 & 3) << 4) as usize]])?,
-        [b0, b1] => out.try_extend_from_slice(&encode_b64url_triple(b0, b1, 0)[..3])?,
+        [b0] => emit(&[B64URL_ENC[(b0 >> 2) as usize], B64URL_ENC[((b0 & 3) << 4) as usize]])?,
+        [b0, b1] => emit(&encode_b64url_triple(b0, b1, 0)[..3])?,
         _ => {}
     }
     Ok(())
@@ -235,10 +208,15 @@ pub fn encode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mu
 fn encode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let (el, start) = (b64url_encoded_len(input.len()), out.len());
     if let Some(dst) = out.try_claim_slice(el) {
-        encode_base64url_into_slice(input, dst);
+        let mut w = 0usize;
+        let _ = encode_base64url_chunks(input, |b| {
+            dst[w..w + b.len()].copy_from_slice(b);
+            w += b.len();
+            Ok(())
+        });
         return Ok(el);
     }
-    encode_base64url_into_sink_chunks(input, out).inspect_err(|_| out.truncate(start))?;
+    encode_base64url_chunks(input, |b| Ok(out.try_extend_from_slice(b)?)).inspect_err(|_| out.truncate(start))?;
     Ok(el)
 }
 #[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written."]
@@ -262,22 +240,13 @@ pub fn encode_http2_settings<S: ByteSink + ?Sized>(settings: &[Setting], out: &m
 #[inline(never)]
 fn encode_http2_settings_dyn(settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     ensure!(settings.len().checked_mul(6).is_some_and(|l| l <= MAX_MAX_FRAME_SIZE as usize), H2Error::FrameSizeError);
-    let el = settings.len() * 8;
-    let start = out.len();
     for &s in settings {
         s.validate()?;
     }
-    if let Some(dst) = out.try_claim_slice(el) {
-        for (i, &s) in settings.iter().enumerate() {
-            dst[i * 8..i * 8 + 8].copy_from_slice(&encode_b64url_setting(s));
-        }
-        return Ok(el);
-    }
+    let (el, start) = (settings.len() * 8, out.len());
+    out.reserve(el);
     for &s in settings {
-        if let Err(e) = out.try_extend_from_slice(&encode_b64url_setting(s)) {
-            out.truncate(start);
-            return Err(e.into());
-        }
+        out.try_extend_from_slice(&encode_b64url_setting(s)).inspect_err(|_| out.truncate(start))?;
     }
     Ok(el)
 }

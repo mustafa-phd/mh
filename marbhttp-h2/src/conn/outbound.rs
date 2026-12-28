@@ -286,23 +286,9 @@ impl H2Connection {
             plen = plen.checked_add(2 + o.len()).ok_or(H2Error::FrameSizeError)?;
         }
         ensure!(plen <= self.remote_max_frame_size as usize, H2Error::FrameSizeError);
-        let total = FRAME_HEADER_LEN + plen;
-        out.reserve(total);
+        out.reserve(FRAME_HEADER_LEN + plen);
         let mut hdr = [0u8; FRAME_HEADER_LEN];
         FrameHeader { length: plen as u32, frame_type: FrameType::Origin, flags: 0, stream_id: 0 }.encode(&mut hdr)?;
-        if let Some(dst) = out.try_claim_slice(total) {
-            dst[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-            let mut off = FRAME_HEADER_LEN;
-            for &o in origins {
-                dst[off..off + 2].copy_from_slice(&(o.len() as u16).to_be_bytes());
-                off += 2;
-                if !o.is_empty() {
-                    dst[off..off + o.len()].copy_from_slice(o);
-                    off += o.len();
-                }
-            }
-            return Ok(total);
-        }
         write_atomic(out, |out| -> Result<(), H2Error> {
             out.try_extend_from_slice(&hdr)?;
             for &o in origins {

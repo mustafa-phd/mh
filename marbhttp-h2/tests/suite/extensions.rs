@@ -1,15 +1,5 @@
-mod common;
-
-use common::{enc_frame, enc_headers, hdr_f};
+use super::common::{enc_frame, enc_headers, hdr_f, no_pref_cli, no_pref_srv};
 use marbhttp_h2::{parse_frame, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Error, H2Event, Setting, SettingId, SettingsIter, MIN_MAX_FRAME_SIZE};
-
-fn no_pref_srv() -> H2Connection {
-    H2Connection::new(H2Config::new().with_require_preface(false))
-}
-
-fn no_pref_cli() -> H2Connection {
-    H2Connection::new_client(H2Config::new().with_require_preface(false))
-}
 
 #[test]
 fn extension_settings_handshake_and_unknown_rejection() {

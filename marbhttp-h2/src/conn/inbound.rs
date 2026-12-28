@@ -704,14 +704,15 @@ impl H2Connection {
             }
             return Err(err);
         }
-        let cont = self.cold.as_deref_mut().and_then(|c| c.continuation.as_mut()).ok_or(H2Error::UnexpectedContinuation)?;
+        let c = self.cold.as_deref_mut().ok_or(H2Error::UnexpectedContinuation)?;
+        let cont = c.continuation.as_mut().ok_or(H2Error::UnexpectedContinuation)?;
         cont.header_block.extend_from_slice(header_block);
         if !end_headers {
             return Ok(H2Event::ContinuationPending { stream_id });
         }
-        let c = self.cold.as_deref_mut().and_then(|c| c.continuation.take()).ok_or(H2Error::UnexpectedContinuation)?;
+        let cont = c.continuation.take().ok_or(H2Error::UnexpectedContinuation)?;
         self.sync_fast_ready();
-        self.finalize_header_block(c.stream_id, c.end_stream, c.kind, &c.header_block)
+        self.finalize_header_block(cont.stream_id, cont.end_stream, cont.kind, &cont.header_block)
     }
 
     #[cold]

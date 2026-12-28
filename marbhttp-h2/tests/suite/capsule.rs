@@ -1,10 +1,4 @@
-#[path = "common/ext_connect.rs"]
-mod ext_connect;
-#[path = "common/frame.rs"]
-mod frame;
-
-use ext_connect::{ext_connect_pair as setup_ext_connect_pair, open_ext_connect as open_ext_stream};
-use frame::enc_frame;
+use super::common::{enc_frame, ext_connect_pair as setup_ext_connect_pair, open_ext_connect as open_ext_stream};
 use marbhttp_h2::{decode_capsule, encode_capsule, ByteSink, Capsule, CapsuleReader, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, SliceSink, StreamState, CAPSULE_TYPE_DATAGRAM};
 
 fn enc_dgram(payload: &[u8]) -> Vec<u8> {
