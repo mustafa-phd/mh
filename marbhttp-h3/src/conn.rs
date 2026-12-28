@@ -16,7 +16,8 @@ pub use crate::transport;
 use crate::{
     conn_state::{
         BlockedKind, BlockedPushMeta, BlockedQueue, BlockedStreamMeta, CursorBuf, ExtConnState, PushStreamState, RequestStreamState, StreamRegistry, WtFcMetric, WtFlowControlState, PUSH_AWAIT_FINAL, PUSH_HDRS_RECV,
-        PUSH_TRAILERS_PEND, PUSH_TRAILERS_RECV, ST_AWAIT_FINAL, ST_CONNECT, ST_EXT_CONNECT, ST_TRAILERS_PEND, ST_TRAILERS_RECV, ST_WT_CLOSED,
+        PUSH_TRAILERS_PEND, PUSH_TRAILERS_RECV, ST_AWAIT_FINAL, ST_CONNECT, ST_EXT_CONNECT, ST_TRAILERS_PEND, ST_TRAILERS_RECV, ST_WT_CLOSED, WT_ST_ACTIVE, WT_ST_DRAINING, WT_ST_EXT_CONNECT_PENDING,
+        WT_ST_PENDING_CLIENT, WT_ST_PENDING_SERVER,
     },
     error::{H3Error, H3ErrorCode},
     frame::{
@@ -879,16 +880,7 @@ impl H3Connection {
             && self.local_goaway_id < if self.config.role == H3Role::Server { MAX_CLIENT_BIDI_STREAM_ID } else { MAX_VARINT }
             && self.streams.is_idle()
             && self.qpack.blocked_stream_count() == 0
-            && self.ext.as_deref().is_none_or(|e| {
-                e.push_streams.is_empty()
-                    && e.wt_sessions.is_empty()
-                    && e.wt_pending_server_sessions.is_empty()
-                    && e.wt_pending_client_sessions.is_empty()
-                    && e.ext_connect_pending.is_empty()
-                    && e.wt_uni_streams.is_empty()
-                    && e.wt_out_uni_streams.is_empty()
-                    && e.wt_bidi_streams.is_empty()
-            })
+            && self.ext.as_deref().is_none_or(|e| e.push_streams.is_empty() && e.wt_session_states.is_empty() && e.wt_uni_streams.is_empty() && e.wt_out_uni_streams.is_empty() && e.wt_bidi_streams.is_empty())
     }
     #[doc = "Returns the highest server push ID received via `PUSH_PROMISE` or push stream binding so far, if any."]
     #[inline]
@@ -903,7 +895,7 @@ impl H3Connection {
     #[doc = "Returns `true` if `session_id` is currently an active WebTransport session marked as draining."]
     #[inline]
     pub fn is_webtransport_session_draining(&self, session_id: u64) -> bool {
-        self.ext.as_deref().is_some_and(|e| e.wt_draining_sessions.contains(session_id))
+        self.ext.as_deref().is_some_and(|e| e.wt_has_state(session_id, WT_ST_DRAINING))
     }
     #[doc = "Returns the O(1) draft-15 [`WtFlowControlState`] for an active WebTransport `session_id`, if tracked."]
     #[inline]
@@ -948,12 +940,12 @@ impl H3Connection {
     #[doc = "Returns `true` if `session_id` is currently an active WebTransport session."]
     #[inline]
     pub fn is_webtransport_session(&self, session_id: u64) -> bool {
-        self.ext.as_deref().is_some_and(|e| e.wt_sessions.contains(session_id))
+        self.ext.as_deref().is_some_and(|e| e.wt_has_state(session_id, WT_ST_ACTIVE))
     }
     #[doc = "Returns the number of currently active WebTransport sessions."]
     #[inline]
     pub fn active_webtransport_session_count(&self) -> usize {
-        self.ext.as_deref().map_or(0, |e| e.wt_sessions.len())
+        self.ext.as_deref().map_or(0, ExtConnState::wt_active_count)
     }
     #[doc = "Returns the aggregate partial capsule bytes currently buffered across all Extended CONNECT and WebTransport streams."]
     #[inline]
@@ -963,12 +955,12 @@ impl H3Connection {
     #[doc = "Returns the bound WebTransport session ID for unidirectional `stream_id`, if any."]
     #[inline]
     pub fn webtransport_uni_session(&self, stream_id: u64) -> Option<u64> {
-        self.ext.as_deref().and_then(|e| e.wt_uni_streams.get(stream_id).copied().filter(|&s| e.wt_sessions.contains(s)))
+        self.ext.as_deref().and_then(|e| e.wt_uni_streams.get(stream_id).copied().filter(|&s| e.wt_has_state(s, WT_ST_ACTIVE)))
     }
     #[doc = "Returns the bound WebTransport session ID for bidirectional `stream_id`, if any."]
     #[inline]
     pub fn webtransport_bidi_session(&self, stream_id: u64) -> Option<u64> {
-        self.ext.as_deref().and_then(|e| e.wt_bidi_streams.get(stream_id).map(|&v| v & MAX_VARINT).filter(|&s| e.wt_sessions.contains(s)))
+        self.ext.as_deref().and_then(|e| e.wt_bidi_streams.get(stream_id).map(|&v| v & MAX_VARINT).filter(|&s| e.wt_has_state(s, WT_ST_ACTIVE)))
     }
     #[doc = "Returns the bound push ID for unidirectional push `stream_id`, if any."]
     #[inline]
@@ -1027,7 +1019,7 @@ impl H3Connection {
     }
     #[inline]
     pub(crate) fn webtransport_bidi_outbound_session(&self, stream_id: u64) -> Option<u64> {
-        self.ext.as_deref().and_then(|e| e.wt_bidi_streams.get(stream_id).filter(|&&v| (v & WT_BIDI_OUT_FIN) == 0).map(|&v| v & MAX_VARINT).filter(|&s| e.wt_sessions.contains(s)))
+        self.ext.as_deref().and_then(|e| e.wt_bidi_streams.get(stream_id).filter(|&&v| (v & WT_BIDI_OUT_FIN) == 0).map(|&v| v & MAX_VARINT).filter(|&s| e.wt_has_state(s, WT_ST_ACTIVE)))
     }
     #[inline]
     pub(crate) fn can_register_wt_bidi_stream(&self, stream_id: u64) -> Result<(), H3Error> {
@@ -1220,10 +1212,18 @@ impl H3Connection {
             Ok(())
         }
     }
-    #[inline]
-    pub(crate) fn ensure_app_data(&self) -> Result<EncryptionLevel, H3Error> {
+    #[cold]
+    #[inline(never)]
+    fn ensure_app_data_slow(&self) -> Result<EncryptionLevel, H3Error> {
         self.ensure_open()?;
         self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState)
+    }
+    #[inline(always)]
+    pub(crate) fn ensure_app_data(&self) -> Result<EncryptionLevel, H3Error> {
+        if self.lifecycle.is_one_rtt_open() {
+            return Ok(EncryptionLevel::OneRtt);
+        }
+        self.ensure_app_data_slow()
     }
     #[inline]
     pub(crate) fn metadata_cap(&self) -> usize {
@@ -1364,7 +1364,7 @@ impl H3Connection {
         self.streams.record_priority(stream_id, priority, true, cap, self.qpack.is_stream_blocked(stream_id));
     }
     #[doc = "Releases stored RFC 9218 [`H3Priority`] metadata for `stream_id`."]
-    #[inline]
+    #[inline(always)]
     pub fn clear_stream_priority(&mut self, stream_id: u64) {
         self.streams.clear_priority(stream_id);
     }
@@ -1552,7 +1552,7 @@ impl H3Connection {
     fn ext_mut(&mut self) -> &mut ExtConnState {
         self.fast_flags |= FAST_HAS_EXT;
         let seed = self.hash_seed();
-        self.ext.get_or_insert_with(|| Box::new(ExtConnState::with_seed(seed)))
+        self.ext.get_or_insert_with(|| ExtConnState::alloc_boxed(seed))
     }
     #[cold]
     #[inline(never)]
@@ -1560,12 +1560,12 @@ impl H3Connection {
         let max_ab = self.metadata_cap().saturating_mul(2);
         let cap = self.metadata_cap().max(1);
         if let Some(ext) = self.ext.as_deref_mut() {
-            let was_wt = ext.wt_sessions.contains(id) || ext.wt_pending_server_sessions.contains(id) || ext.wt_pending_client_sessions.contains(id);
+            let was_wt = ext.wt_has_state(id, WT_ST_ACTIVE | WT_ST_PENDING_SERVER | WT_ST_PENDING_CLIENT);
             ext.close_wt_session(id, WT_BIDI_IN_FIN, WT_BIDI_OUT_FIN, max_ab);
             if was_wt && (id & 0x03) == 0 && id <= MAX_VARINT {
                 ext.wt_closed_sessions.insert_monotonic(id >> 2, cap);
             }
-            ext.ext_connect_pending.remove(id);
+            ext.wt_clear_flag(id, WT_ST_EXT_CONNECT_PENDING);
             ext.remove_capsule_reader(id);
             if let Some(v) = ext.wt_bidi_streams.remove(id) {
                 ext.remove_wt_child(v & MAX_VARINT, id);
@@ -1652,14 +1652,13 @@ impl H3Connection {
         let Some(proto) = proto else { return Ok((false, false)) };
         if Self::is_wt_protocol(proto) && self.local_enable_webtransport() {
             let cap = usize::try_from(self.effective_wt_max_sessions()).unwrap_or(usize::MAX).min(self.metadata_cap());
-            let (used, already) =
-                self.ext.as_deref().map_or((0, false), |e| (e.wt_sessions.len().saturating_add(e.wt_pending_client_sessions.len()), e.wt_sessions.contains(stream_id) || e.wt_pending_client_sessions.contains(stream_id)));
+            let (used, already) = self.ext.as_deref().map_or((0, false), |e| (e.wt_active_count().saturating_add(e.wt_pending_client_count()), e.wt_has_state(stream_id, WT_ST_ACTIVE | WT_ST_PENDING_CLIENT)));
             bail_if!(cap == 0 || (!already && used >= cap), H3Error::MaxConcurrentStreamsExceeded);
             return Ok((true, true));
         }
         if Self::is_capsule_protocol(proto, has_capsule_hdr) {
             let cap = self.metadata_cap();
-            bail_if!(self.ext.as_deref().is_some_and(|e| !e.ext_connect_pending.contains(stream_id) && e.ext_connect_pending.len() >= cap), H3Error::MaxConcurrentStreamsExceeded);
+            bail_if!(self.ext.as_deref().is_some_and(|e| !e.wt_has_state(stream_id, WT_ST_EXT_CONNECT_PENDING) && e.ext_connect_pending_count() >= cap), H3Error::MaxConcurrentStreamsExceeded);
             return Ok((true, false));
         }
         Ok((false, false))
@@ -1669,8 +1668,8 @@ impl H3Connection {
     fn on_server_response_connect_cold(&mut self, stream_id: u64, is_2xx: bool, fin: bool) {
         if is_2xx && !fin {
             if self.ext.as_deref_mut().is_some_and(|ext| {
-                ext.wt_pending_server_sessions.remove(stream_id) && {
-                    ext.wt_sessions.insert(stream_id);
+                ext.wt_clear_flag(stream_id, WT_ST_PENDING_SERVER) && {
+                    ext.wt_set_flag(stream_id, WT_ST_ACTIVE);
                     true
                 }
             }) {
@@ -1679,7 +1678,7 @@ impl H3Connection {
         } else {
             let cap = self.metadata_cap().max(1);
             if let Some(ext) = self.ext.as_deref_mut() {
-                if ext.wt_pending_server_sessions.remove(stream_id) {
+                if ext.wt_clear_flag(stream_id, WT_ST_PENDING_SERVER) {
                     ext.wt_closed_sessions.insert_monotonic(stream_id >> 2, cap);
                 }
                 ext.remove_capsule_reader(stream_id);
@@ -1694,8 +1693,8 @@ impl H3Connection {
         bail_if!((session_id & 0x03) != 0 || session_id > MAX_VARINT, H3Error::IdError);
         let max_s = self.effective_wt_max_sessions();
         let ext = self.ext_mut();
-        let used = ext.wt_sessions.len().saturating_add(ext.wt_pending_server_sessions.len()) as u64;
-        bail_if!(!ext.wt_sessions.contains(session_id) && !ext.wt_pending_server_sessions.contains(session_id) && used >= max_s, H3Error::MaxConcurrentStreamsExceeded);
+        let used = ext.wt_active_count().saturating_add(ext.wt_pending_server_count()) as u64;
+        bail_if!(!ext.wt_has_state(session_id, WT_ST_ACTIVE | WT_ST_PENDING_SERVER) && used >= max_s, H3Error::MaxConcurrentStreamsExceeded);
         Ok(ext)
     }
     #[inline]
@@ -1719,8 +1718,8 @@ impl H3Connection {
                 return Err(err);
             }
         };
-        if !ext.wt_sessions.contains(stream_id) {
-            ext.wt_pending_server_sessions.insert(stream_id);
+        if !ext.wt_has_state(stream_id, WT_ST_ACTIVE) {
+            ext.wt_set_flag(stream_id, WT_ST_PENDING_SERVER);
         }
         Ok(())
     }
@@ -1729,9 +1728,9 @@ impl H3Connection {
         self.ensure_open()?;
         let fc = self.default_wt_fc();
         let ext = self.check_wt_session_slot(session_id)?;
-        ext.wt_pending_server_sessions.remove(session_id);
+        ext.wt_clear_flag(session_id, WT_ST_PENDING_SERVER);
         ext.wt_closed_sessions.remove(session_id >> 2);
-        ext.wt_sessions.insert(session_id);
+        ext.wt_set_flag(session_id, WT_ST_ACTIVE);
         ext.wt_flow_control.insert(session_id, fc);
         self.fast_flags |= FAST_HAS_EXT_CONNECT;
         Ok(())
@@ -1754,7 +1753,7 @@ impl H3Connection {
     #[doc = "Marks an active WebTransport `session_id` as draining (e.g. upon sending or receiving `DRAIN_WEBTRANSPORT_SESSION`)."]
     pub fn drain_webtransport_session(&mut self, session_id: u64) {
         if self.is_webtransport_session(session_id) {
-            self.ext_mut().wt_draining_sessions.insert(session_id);
+            self.ext_mut().wt_set_flag(session_id, WT_ST_DRAINING);
         }
     }
     #[cold]
@@ -1764,8 +1763,8 @@ impl H3Connection {
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn feed_capsules_inner<F: FnMut(H3Event<'_>, &H3Connection)>(
-        &mut self, stream_id: u64, (is_wt, fin): (bool, bool), reader: Option<CapsuleReader>, max_budget: usize, data: &[u8], on_event: &mut F,
+    pub(crate) fn feed_capsules_inner(
+        &mut self, stream_id: u64, (is_wt, fin): (bool, bool), reader: Option<CapsuleReader>, max_budget: usize, data: &[u8], on_event: &mut dyn FnMut(H3Event<'_>, &H3Connection),
     ) -> Result<(), H3Error> {
         let rem_budget = max_budget.min(self.config.max_total_buffered_bytes).saturating_sub(self.capsule_buffered_bytes());
         let max_cap = self.config.max_frame_payload_size.min(rem_budget);
@@ -1922,11 +1921,7 @@ impl H3Connection {
         bail_if!(
             self.streams.has_active(stream_id)
                 || self.streams.has_blocked(stream_id)
-                || self.ext.as_deref().is_some_and(|e| e.wt_bidi_streams.contains_key(stream_id)
-                    || e.wt_sessions.contains(stream_id)
-                    || e.wt_pending_server_sessions.contains(stream_id)
-                    || e.wt_pending_client_sessions.contains(stream_id)
-                    || e.ext_connect_pending.contains(stream_id)),
+                || self.ext.as_deref().is_some_and(|e| e.wt_bidi_streams.contains_key(stream_id) || e.wt_has_state(stream_id, WT_ST_ACTIVE | WT_ST_PENDING_SERVER | WT_ST_PENDING_CLIENT | WT_ST_EXT_CONNECT_PENDING)),
             H3Error::IdError
         );
         bail_if!((session_id & 0x03) != 0 || !self.is_webtransport_session(session_id), H3Error::IdError);
@@ -2360,10 +2355,12 @@ impl H3Connection {
         let mode = outbound_mode(is_trailers, is_client_req);
         OutboundVal { hdr_len, is_trailers, is_client_req, track_prio, body_len, fin, check_body, peer_max, cfg, req_m, base_prio, val: OutboundHeaderValidator::new(mode), prio: None, prio_updated: false, ok: true }
     }
-    #[inline]
+    #[inline(always)]
     fn apply_outbound_post_state(&mut self, stream_id: u64, checked: OutboundChecked<'_>, is_trailers: bool, fin: bool) {
         if let Some(m) = checked.method {
-            self.register_request_method(stream_id, m);
+            if m != RequestMethod::Other {
+                self.register_request_method(stream_id, m);
+            }
         } else if !is_trailers && !checked.is_info && self.config.role == H3Role::Server {
             self.streams.clear_request_method(stream_id);
             if (stream_id & 0x03) == 0 && (!checked.is_2xx || (self.fast_flags & FAST_HAS_EXT) != 0) {
@@ -2389,9 +2386,9 @@ impl H3Connection {
         self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
         if checked.method.is_some() {
             if is_wt_connect {
-                self.ext_mut().wt_pending_client_sessions.insert(stream_id);
+                self.ext_mut().wt_set_flag(stream_id, WT_ST_PENDING_CLIENT);
             } else if is_ext_connect {
-                self.ext_mut().ext_connect_pending.insert(stream_id);
+                self.ext_mut().wt_set_flag(stream_id, WT_ST_EXT_CONNECT_PENDING);
             }
         }
         Ok((written, checked.expected_body, checked.is_info, checked.merged_prio))
@@ -2435,7 +2432,7 @@ impl H3Connection {
         if !self.encoder.is_static_only() {
             return Ok(None);
         }
-        let (is_client_req, req_m, _) = self.prepare_outbound_ctx(stream_id, false, track_prio)?;
+        let (is_client_req, req_m, _) = self.prepare_outbound_ctx(stream_id, false, false)?;
         if let Some((wire, checked)) = self.encoder.try_encode_framed_static_cached_slice(headers, |meta| {
             OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (false, is_client_req, track_prio), (body_len, fin, true))
         })? {
@@ -3105,17 +3102,17 @@ impl H3Connection {
             self.emit_section_ack_cold(stream_id, ric)?;
             self.control_frame_streak = 0;
             self.fast_flags &= !FAST_HAS_STREAK;
-            if self.ext.as_deref_mut().is_some_and(|ext| ext.wt_pending_client_sessions.remove(stream_id)) {
+            if self.ext.as_deref_mut().is_some_and(|ext| ext.wt_clear_flag(stream_id, WT_ST_PENDING_CLIENT)) {
                 self.mark_wt_session_closed(stream_id);
             }
             self.remove_stream(stream_id);
         } else {
-            let was_wt_pending = self.ext.as_deref_mut().is_some_and(|e| e.wt_pending_client_sessions.remove(stream_id));
+            let was_wt_pending = self.ext.as_deref_mut().is_some_and(|e| e.wt_clear_flag(stream_id, WT_ST_PENDING_CLIENT));
             let is_wt = is_connect_tunnel && was_wt_pending;
             if was_wt_pending && !is_wt {
                 self.mark_wt_session_closed(stream_id);
             }
-            let is_ext = is_wt || (is_connect_tunnel && (self.ext.as_deref_mut().is_some_and(|e| e.ext_connect_pending.remove(stream_id)) || self.header_scratch().has_capsule_protocol()));
+            let is_ext = is_wt || (is_connect_tunnel && (self.ext.as_deref_mut().is_some_and(|e| e.wt_clear_flag(stream_id, WT_ST_EXT_CONNECT_PENDING)) || self.header_scratch().has_capsule_protocol()));
             if is_wt {
                 self.register_webtransport_session(stream_id)?;
             }
