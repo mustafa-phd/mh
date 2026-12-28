@@ -1031,21 +1031,18 @@ mod perf_cliffs {
         assert_eq!(format!("{}", EntityTag { weak: true, tag: b"abc" }), "W/\"abc\"");
         let mut cc = CacheControl::default().with_private(true).with_no_store(true);
         cc.max_age = Some(u32::MAX);
-        let n = cc.format_into(&mut buf).unwrap();
-        assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "private, no-store, max-age=4294967295");
-        assert_eq!(format!("{cc}"), "private, no-store, max-age=4294967295");
         let allow = Allow::parse(b"GET, , POST , HEAD").unwrap();
-        let an = allow.format_into(&mut buf).unwrap();
-        assert_eq!(&buf[..an], b"GET, POST, HEAD");
-        assert_eq!(format!("{allow}"), "GET, POST, HEAD");
         let vary = Vary::parse(b"Accept-Encoding, , User-Agent").unwrap();
-        let vn = vary.format_into(&mut buf).unwrap();
-        assert_eq!(&buf[..vn], b"Accept-Encoding, User-Agent");
-        assert_eq!(format!("{vary}"), "Accept-Encoding, User-Agent");
         let ce = parse_content_encoding(b"gzip, , br").unwrap();
-        let cn = ce.format_into(&mut buf).unwrap();
-        assert_eq!(&buf[..cn], b"gzip, br");
-        assert_eq!(format!("{ce}"), "gzip, br");
+        let check_fmt = |got: &[u8], disp: String, exp: &str| assert_eq!((got, disp.as_str()), (exp.as_bytes(), exp));
+        let n = cc.format_into(&mut buf).unwrap();
+        check_fmt(&buf[..n], format!("{cc}"), "private, no-store, max-age=4294967295");
+        let n = allow.format_into(&mut buf).unwrap();
+        check_fmt(&buf[..n], format!("{allow}"), "GET, POST, HEAD");
+        let n = vary.format_into(&mut buf).unwrap();
+        check_fmt(&buf[..n], format!("{vary}"), "Accept-Encoding, User-Agent");
+        let n = ce.format_into(&mut buf).unwrap();
+        check_fmt(&buf[..n], format!("{ce}"), "gzip, br");
     }
     #[test]
     fn api_harmonization_and_header_dedup_parity() {
@@ -1326,21 +1323,17 @@ mod wave_55a2_header_simd_tests {
         assert!(matches!(parse_request_secure(h2c, &mut req, &cfg), Ok(SecureStatus::Complete(o)) if o.upgrade.is_some()));
 
         // Exactly 64 headers (uses sec_mask) and 65 headers (falls back to cold scan)
-        let mut raw64 = b"GET /many HTTP/1.1\r\nHost: example.com\r\n".to_vec();
-        for i in 0..62 {
-            raw64.extend_from_slice(format!("X-H-{i:02}: val-{i:02}\r\n").as_bytes());
-        }
-        raw64.extend_from_slice(b"Connection: close\r\n\r\n");
-        let mut req68: RequestN<68> = RequestN::default();
-        let cfg68 = SecureConfig::new().with_max_headers(68);
-        assert!(matches!(parse_request_secure(&raw64, &mut req68, &cfg68), Ok(SecureStatus::Complete(o)) if o.header_count == 64 && o.connection.has_close()));
-
-        let mut raw65 = b"GET /many HTTP/1.1\r\nHost: example.com\r\n".to_vec();
-        for i in 0..63 {
-            raw65.extend_from_slice(format!("X-H-{i:02}: val-{i:02}\r\n").as_bytes());
-        }
-        raw65.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
-        assert!(matches!(parse_request_secure(&raw65, &mut req68, &cfg68), Ok(SecureStatus::Complete(o)) if o.header_count == 65 && o.connection.has_keep_alive()));
+        let mk_many = |n_extra: usize, conn: &str| {
+            let mut raw = b"GET /many HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+            for i in 0..n_extra {
+                raw.extend_from_slice(format!("X-H-{i:02}: val-{i:02}\r\n").as_bytes());
+            }
+            raw.extend_from_slice(format!("Connection: {conn}\r\n\r\n").as_bytes());
+            raw
+        };
+        let (mut req68, cfg68) = (RequestN::<68>::default(), SecureConfig::new().with_max_headers(68));
+        assert!(matches!(parse_request_secure(&mk_many(62, "close"), &mut req68, &cfg68), Ok(SecureStatus::Complete(o)) if o.header_count == 64 && o.connection.has_close()));
+        assert!(matches!(parse_request_secure(&mk_many(63, "keep-alive"), &mut req68, &cfg68), Ok(SecureStatus::Complete(o)) if o.header_count == 65 && o.connection.has_keep_alive()));
 
         // Header name >= 64B must trigger sec_ok = false fallback and respect max_name
         let long_name = "X-".to_string() + &"a".repeat(66);
@@ -1421,53 +1414,30 @@ mod wave_55a2_header_simd_tests {
         resp_with_body.extend_from_slice(&[b'y'; 96]);
 
         // Request resume (inline, with_headers, secure, secure_default)
-        let (mut r1, mut r2) = (Request::default(), Request::default());
-        let mut c1 = ParseCursor::new();
-        assert_eq!(parse_request_resume(&req_with_body, &mut r1, &mut c1), Ok(head_req.len()));
-        assert_eq!(parse_request(&req_with_body, &mut r2), Ok(head_req.len()));
-        assert_eq!(r1.count, r2.count);
-
-        let mut rh = marbhttp_header::span::RequestHead::default();
-        let mut hs = [Header::default(); 16];
-        let mut c2 = ParseCursor::new();
-        assert_eq!(parse_request_resume_with_headers(&req_with_body, &mut rh, &mut hs, &mut c2), Ok(head_req.len()));
-
-        let mut c3 = ParseCursor::new();
-        let mut r3 = Request::default();
+        let (mut r1, mut r2, mut r3, mut hs) = (Request::default(), Request::default(), Request::default(), [Header::default(); 16]);
+        assert_eq!((parse_request_resume(&req_with_body, &mut r1, &mut ParseCursor::new()), parse_request(&req_with_body, &mut r2), r1.count), (Ok(head_req.len()), Ok(head_req.len()), r2.count));
+        assert_eq!(parse_request_resume_with_headers(&req_with_body, &mut marbhttp_header::span::RequestHead::default(), &mut hs, &mut ParseCursor::new()), Ok(head_req.len()));
+        assert!(matches!(parse_request_secure_default_resume(&req_with_body, &mut r3, &mut ParseCursor::new()), Ok(SecureStatus::Complete(o)) if o.consumed == head_req.len() && o.content_length == Some(128)));
         assert!(matches!(
-            parse_request_secure_default_resume(&req_with_body, &mut r3, &mut c3),
-            Ok(SecureStatus::Complete(o)) if o.consumed == head_req.len() && o.content_length == Some(128)
-        ));
-        let mut c4 = ParseCursor::new();
-        assert!(matches!(
-            parse_request_secure_resume(&req_with_body, &mut r3, &mut c4, &SecureConfig::default()),
+            parse_request_secure_resume(&req_with_body, &mut r3, &mut ParseCursor::new(), &SecureConfig::default()),
             Ok(SecureStatus::Complete(o)) if o.consumed == head_req.len() && o.content_length == Some(128)
         ));
 
         // Response resume (inline, with_headers, secure_default)
-        let mut s1 = Response::default();
-        let mut cs1 = ParseCursor::new();
-        assert_eq!(parse_response_resume(&resp_with_body, &mut s1, &mut cs1), Ok(head_resp.len()));
-        let mut sh = marbhttp_header::span::ResponseHead::default();
-        let mut cs2 = ParseCursor::new();
-        assert_eq!(parse_response_resume_with_headers(&resp_with_body, &mut sh, &mut hs, &mut cs2), Ok(head_resp.len()));
-        let mut cs3 = ParseCursor::new();
-        let mut s3: ResponseN<16> = ResponseN::default();
+        assert_eq!(parse_response_resume(&resp_with_body, &mut Response::default(), &mut ParseCursor::new()), Ok(head_resp.len()));
+        assert_eq!(parse_response_resume_with_headers(&resp_with_body, &mut marbhttp_header::span::ResponseHead::default(), &mut hs, &mut ParseCursor::new()), Ok(head_resp.len()));
         assert!(matches!(
-            parse_response_secure_default_resume(&resp_with_body, &mut s3, &mut cs3),
+            parse_response_secure_default_resume(&resp_with_body, &mut ResponseN::<16>::default(), &mut ParseCursor::new()),
             Ok(SecureResponseStatus::Complete(o)) if o.consumed == head_resp.len() && o.content_length == Some(96)
         ));
 
         // Headers-only resume with trailing body
         let hdr_block = b"Host: example.com\r\nX-One: 1\r\nX-Two: 2\r\nX-Three: 3\r\n\r\nTRAILING_BODY_BYTES";
-        let mut ch = ParseCursor::new();
-        assert_eq!(parse_headers_resume(hdr_block, &mut hs, &mut ch), Ok((hdr_block.len() - 19, 4)));
+        assert_eq!(parse_headers_resume(hdr_block, &mut hs, &mut ParseCursor::new()), Ok((hdr_block.len() - 19, 4)));
 
         // Incomplete head (no terminator) still returns Incomplete and preserves cursor progress
-        let partial = &head_req[..head_req.len() - 4];
-        let mut cp = ParseCursor::new();
-        let mut rp = Request::default();
-        assert_eq!(parse_request_resume(partial, &mut rp, &mut cp), Err(Error::Incomplete));
+        let (mut cp, mut rp) = (ParseCursor::new(), Request::default());
+        assert_eq!(parse_request_resume(&head_req[..head_req.len() - 4], &mut rp, &mut cp), Err(Error::Incomplete));
         assert!(!cp.is_fresh());
         assert_eq!(parse_request_resume(&req_with_body, &mut rp, &mut cp), Ok(head_req.len()));
     }

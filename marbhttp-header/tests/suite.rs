@@ -1624,18 +1624,15 @@ fn short_fast_secure_host_forged_count_and_resumable_parity() {
         let (mut r_norm, mut r_reuse, mut r_sec) = (SRequest::default(), SRequest::default(), SRequest::default());
         let n = span::parse_request(buf, &mut r_norm).unwrap();
         assert_eq!(n, buf.len());
+        let check_zero = |hs: &[SHeader]| assert!(hs.iter().all(|h| (h.name.off, h.name.len, h.value.off, h.value.len) == (0, 0, 0, 0)));
         span::parse_request(seed, &mut r_reuse).unwrap();
         assert_eq!((r_reuse.count, span::parse_request(buf, &mut r_reuse).unwrap(), r_reuse.headers_slice()), (5, n, r_norm.headers_slice()));
-        for h in &r_reuse.headers[r_reuse.count..5] {
-            assert_eq!((h.name.off, h.name.len, h.value.off, h.value.len), (0, 0, 0, 0));
-        }
+        check_zero(&r_reuse.headers[r_reuse.count..5]);
         span::parse_request(seed, &mut r_sec).unwrap();
         match (span::parse_request_secure(buf, &mut r_sec, &cfg), sv_req(buf, r_norm.headers_slice(), &cfg, Some(r_norm.path), r_norm.version, Some(r_norm.method))) {
             (Ok(SecureStatus::Complete(o)), Ok(em)) => {
                 assert_eq!((o.consumed, o.header_count, o.host, r_sec.headers_slice()), (n, r_norm.count, em.host, r_norm.headers_slice()));
-                for h in &r_sec.headers[r_sec.count..5] {
-                    assert_eq!((h.name.off, h.name.len, h.value.off, h.value.len), (0, 0, 0, 0));
-                }
+                check_zero(&r_sec.headers[r_sec.count..5]);
             }
             (Err(ge), Err(ee)) => assert_eq!(ge, ee),
             (g, e) => panic!("secure mismatch for {:?}: got={g:?} exp={e:?}", core::str::from_utf8(buf)),
@@ -1647,21 +1644,23 @@ fn short_fast_secure_host_forged_count_and_resumable_parity() {
             assert_eq!(lazy::get_header(buf, &lh, &upper).map(|s| s.as_slice(buf)), Some(h.value.as_slice(buf)));
         }
     }
-    for tl in [31usize, 32, 48, 49, 64, 65, 80, 81] {
-        let mut msg = pad(b"GET / HTTP/1.1\r\nHost: ", tl - 26, b'a', b"\r\n\r\n");
-        assert_eq!(req(&msg), Ok(tl));
-        assert!(matches!(sec_c(&msg, &cfg), Ok(SecureStatus::Complete(o)) if o.consumed == tl));
+    let check_lf = |mut msg: Vec<u8>, tl: usize, is_resp: bool| {
+        if is_resp {
+            assert_eq!(resp(&msg), Ok(tl));
+            assert!(matches!(sresp_c(&msg, &cfg), Ok(SecureResponseStatus::Complete(o)) if o.consumed == tl));
+        } else {
+            assert_eq!(req(&msg), Ok(tl));
+            assert!(matches!(sec_c(&msg, &cfg), Ok(SecureStatus::Complete(o)) if o.consumed == tl));
+        }
         msg[tl - 2] = b'\n';
         msg.pop();
-        assert_eq!(sec_c(&msg, &cfg), Err(SE::BareLineEnding));
+        assert_eq!(if is_resp { sresp_c(&msg, &cfg).map(|_| ()) } else { sec_c(&msg, &cfg).map(|_| ()) }, Err(SE::BareLineEnding));
+    };
+    for tl in [31usize, 32, 48, 49, 64, 65, 80, 81] {
+        check_lf(pad(b"GET / HTTP/1.1\r\nHost: ", tl - 26, b'a', b"\r\n\r\n"), tl, false);
     }
     for tl in [19usize, 31, 32, 64, 76, 77] {
-        let mut msg = if tl == 19 { b"HTTP/1.1 200 OK\r\n\r\n".to_vec() } else { pad(b"HTTP/1.1 200 OK\r\nX: ", tl - 24, b'z', b"\r\n\r\n") };
-        assert_eq!(resp(&msg), Ok(tl));
-        assert!(matches!(sresp_c(&msg, &cfg), Ok(SecureResponseStatus::Complete(o)) if o.consumed == tl));
-        msg[tl - 2] = b'\n';
-        msg.pop();
-        assert_eq!(sresp_c(&msg, &cfg), Err(SE::BareLineEnding));
+        check_lf(if tl == 19 { b"HTTP/1.1 200 OK\r\n\r\n".to_vec() } else { pad(b"HTTP/1.1 200 OK\r\nX: ", tl - 24, b'z', b"\r\n\r\n") }, tl, true);
     }
     let mut big = Vec::from(&b"GET /big HTTP/1.1\r\n"[..]);
     for i in 0..16 {
@@ -1891,20 +1890,16 @@ fn range_cond_multi_value_and_rfc_formatter_parity() {
     ] {
         assert_eq!(parse_if_range(raw), Ok(exp));
     }
-    for &(bad, err) in &[
-        (&b""[..], RangeError::Empty),
-        (b"   ", RangeError::Empty),
-        (b"W/\"weak\"", RangeError::InvalidSyntax),
-        (b"w/\"weak\"", RangeError::InvalidSyntax),
-        (b"\"unclosed", RangeError::InvalidSyntax),
-        (b"\"inner\"quote\"", RangeError::InvalidSyntax),
-        (b"\"ctl\x01\"", RangeError::InvalidSyntax),
-        (b"not a date", RangeError::InvalidSyntax),
-        (b"2015-10-21", RangeError::InvalidSyntax),
-        (b"Wed, 32 Oct 2015 07:28:00 GMT", RangeError::InvalidSyntax),
-        (b"Wed, 21 Foo 2015 07:28:00 GMT", RangeError::InvalidSyntax),
+    for (err, cases) in [
+        (RangeError::Empty, &[b"".as_slice(), b"   "][..]),
+        (
+            RangeError::InvalidSyntax,
+            &[b"W/\"weak\"".as_slice(), b"w/\"weak\"", b"\"unclosed", b"\"inner\"quote\"", b"\"ctl\x01\"", b"not a date", b"2015-10-21", b"Wed, 32 Oct 2015 07:28:00 GMT", b"Wed, 21 Foo 2015 07:28:00 GMT"][..],
+        ),
     ] {
-        assert_eq!(parse_if_range(bad), Err(err));
+        for &bad in cases {
+            assert_eq!(parse_if_range(bad), Err(err));
+        }
     }
     let (raw_mv, mut sresp, exp_mv) = (b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nContent-Type: text/plain\r\nset-cookie: b=2\r\nX-Pad: 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\r\nSET-COOKIE: c=3\r\n\r\n", SResponse::default(), vec![&b"a=1"[..], &b"b=2"[..], &b"c=3"[..]]);
     span::parse_response(raw_mv, &mut sresp).unwrap();
@@ -2263,56 +2258,33 @@ fn uri_fast_path_rfc3986_equivalence_and_edge_cases() {
 }
 #[test]
 fn secure_resume_chunk_boundary_every_offset_parity() {
-    let strict = SecureConfig::default();
-    let lax_us = SecureConfig::default().with_strict_no_underscores(false);
-    let check_req = |raw: &[u8], cfg: &SecureConfig, exp_err: Option<SE>| {
-        let single = span::parse_request_secure(raw, &mut SRequest::default(), cfg);
+    fn check_resume<R: Default, S: PartialEq + core::fmt::Debug>(
+        raw: &[u8], cfg: &SecureConfig, exp_err: Option<SE>, partial: &S, single_fn: fn(&[u8], &mut R, &SecureConfig) -> Result<S, SE>, resume_fn: fn(&[u8], &mut R, &mut ParseCursor, &SecureConfig) -> Result<S, SE>,
+    ) {
+        let single = single_fn(raw, &mut R::default(), cfg);
         if let Some(e) = exp_err {
-            assert_eq!(single, Err(e), "single-shot req mismatch for {:?}", core::str::from_utf8(raw));
+            assert_eq!(single, Err(e), "single-shot mismatch for {:?}", core::str::from_utf8(raw));
         }
         for split in 1..raw.len() {
-            let (mut req, mut cur) = (SRequest::default(), ParseCursor::new());
-            let res = match span::parse_request_secure_resume(&raw[..split], &mut req, &mut cur, cfg) {
-                Ok(SecureStatus::Partial) => span::parse_request_secure_resume(raw, &mut req, &mut cur, cfg),
+            let (mut dst, mut cur) = (R::default(), ParseCursor::new());
+            let res = match resume_fn(&raw[..split], &mut dst, &mut cur, cfg) {
+                Ok(ref s) if s == partial => resume_fn(raw, &mut dst, &mut cur, cfg),
                 other => other,
             };
-            assert_eq!(res, single, "2-chunk split={split} req mismatch for {:?}", core::str::from_utf8(raw));
+            assert_eq!(res, single, "2-chunk split={split} mismatch for {:?}", core::str::from_utf8(raw));
         }
         for step in [1usize, 2] {
-            let (mut req, mut cur, mut k) = (SRequest::default(), ParseCursor::new(), step.min(raw.len()));
+            let (mut dst, mut cur, mut k) = (R::default(), ParseCursor::new(), step.min(raw.len()));
             let res = loop {
-                match span::parse_request_secure_resume(&raw[..k], &mut req, &mut cur, cfg) {
-                    Ok(SecureStatus::Partial) if k < raw.len() => k = (k + step).min(raw.len()),
+                match resume_fn(&raw[..k], &mut dst, &mut cur, cfg) {
+                    Ok(ref s) if s == partial && k < raw.len() => k = (k + step).min(raw.len()),
                     other => break other,
                 }
             };
-            assert_eq!(res, single, "{step}-byte chunk req mismatch for {:?}", core::str::from_utf8(raw));
+            assert_eq!(res, single, "{step}-byte chunk mismatch for {:?}", core::str::from_utf8(raw));
         }
-    };
-    let check_resp = |raw: &[u8], cfg: &SecureConfig, exp_err: Option<SE>| {
-        let single = span::parse_response_secure(raw, &mut SResponse::default(), cfg);
-        if let Some(e) = exp_err {
-            assert_eq!(single, Err(e), "single-shot resp mismatch for {:?}", core::str::from_utf8(raw));
-        }
-        for split in 1..raw.len() {
-            let (mut resp, mut cur) = (SResponse::default(), ParseCursor::new());
-            let res = match span::parse_response_secure_resume(&raw[..split], &mut resp, &mut cur, cfg) {
-                Ok(SecureResponseStatus::Partial) => span::parse_response_secure_resume(raw, &mut resp, &mut cur, cfg),
-                other => other,
-            };
-            assert_eq!(res, single, "2-chunk split={split} resp mismatch for {:?}", core::str::from_utf8(raw));
-        }
-        for step in [1usize, 2] {
-            let (mut resp, mut cur, mut k) = (SResponse::default(), ParseCursor::new(), step.min(raw.len()));
-            let res = loop {
-                match span::parse_response_secure_resume(&raw[..k], &mut resp, &mut cur, cfg) {
-                    Ok(SecureResponseStatus::Partial) if k < raw.len() => k = (k + step).min(raw.len()),
-                    other => break other,
-                }
-            };
-            assert_eq!(res, single, "{step}-byte chunk resp mismatch for {:?}", core::str::from_utf8(raw));
-        }
-    };
+    }
+    let (strict, lax_us) = (SecureConfig::default(), SecureConfig::default().with_strict_no_underscores(false));
     for &(raw, cfg, exp) in &[
         (&b"GET / HTTP/1.1\r\nHost: a.com\r\nX_Bad: v\r\n\r\n"[..], &strict, Some(SE::UnderscoreInHeaderName)),
         (b"GET / HTTP/1.1\r\nHost: a.com\r\nX_Bawd: v\r\n\r\n", &strict, Some(SE::UnderscoreInHeaderName)),
@@ -2329,7 +2301,7 @@ fn secure_resume_chunk_boundary_every_offset_parity() {
         (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Ws : v\r\n\r\n", &strict, Some(SE::Parse(PErr::Invalid))),
         (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Lf: v\n\r\n", &strict, Some(SE::BareLineEnding)),
     ] {
-        check_req(raw, cfg, exp);
+        check_resume::<SRequest, _>(raw, cfg, exp, &SecureStatus::Partial, span::parse_request_secure, span::parse_request_secure_resume);
     }
     for &(raw, cfg, exp) in &[
         (&b"HTTP/1.1 200 OK\r\nX-A: 1\r\nX_Bad: v\r\n\r\n"[..], &strict, Some(SE::UnderscoreInHeaderName)),
@@ -2343,7 +2315,7 @@ fn secure_resume_chunk_boundary_every_offset_parity() {
         (b"HTTP/1.1 200 OK\r\nX-Ws : v\r\n\r\n", &strict, Some(SE::Parse(PErr::Invalid))),
         (b"HTTP/1.1 200 OK\r\nX-Lf: v\n\r\n", &strict, Some(SE::BareLineEnding)),
     ] {
-        check_resp(raw, cfg, exp);
+        check_resume::<SResponse, _>(raw, cfg, exp, &SecureResponseStatus::Partial, span::parse_response_secure, span::parse_response_secure_resume);
     }
 }
 #[test]

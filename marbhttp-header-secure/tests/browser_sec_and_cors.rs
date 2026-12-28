@@ -221,11 +221,15 @@ fn uncovered_public_apis_and_error_variants() {
     let mut ubuf = [0u8; 64];
     let built = UriBuilder::new().scheme(b"https").host(b"example.com").port(8443).path(b"/v1").query(b"a=1").write_slice(&mut ubuf).unwrap();
     assert_eq!(built, b"https://example.com:8443/v1?a=1");
-    assert_eq!(UriBuilder::new().write_slice(&mut ubuf), Err(UriBuildError::MissingComponent));
-    assert_eq!(UriBuilder::new().scheme(b"https").authority(b"bad host").write_slice(&mut ubuf), Err(UriBuildError::InvalidAuthority));
-    assert_eq!(UriBuilder::new().host(b"example.com").write_slice(&mut ubuf), Err(UriBuildError::InvalidPort));
-    assert_eq!(UriBuilder::new().path(b"/v1").query(b"bad q").write_slice(&mut ubuf), Err(UriBuildError::InvalidQuery));
-    assert_eq!(UriBuilder::new().path(b"/v1").query(b"bad\x01q").write_slice(&mut ubuf), Err(UriBuildError::InvalidControlByte));
+    for (b, err) in [
+        (UriBuilder::new(), UriBuildError::MissingComponent),
+        (UriBuilder::new().scheme(b"https").authority(b"bad host"), UriBuildError::InvalidAuthority),
+        (UriBuilder::new().host(b"example.com"), UriBuildError::InvalidPort),
+        (UriBuilder::new().path(b"/v1").query(b"bad q"), UriBuildError::InvalidQuery),
+        (UriBuilder::new().path(b"/v1").query(b"bad\x01q"), UriBuildError::InvalidControlByte),
+    ] {
+        assert_eq!(b.write_slice(&mut ubuf), Err(err));
+    }
     let mut rbuf = [0u8; 64];
     let mut rsink = SliceSink::new(&mut rbuf);
     assert_eq!(resolve_reference_into(b"https://example.com/a", b"/bad\x01ref", &mut rsink), Err(UriResolveError::InvalidReference));
@@ -269,27 +273,21 @@ fn uncovered_alloc_apis_and_header_map_retain_repeated_values() {
     let mut wire = Vec::new();
     encode_raw_capsule_parts(0x00, b"", b"hello", &mut wire).unwrap();
     let mut seen = Vec::new();
-    reader
-        .feed(
-            &wire[..3],
-            |e| e,
-            |ty, payload| {
-                seen.push((ty, payload.to_vec()));
-                Ok(())
-            },
-        )
-        .unwrap();
+    let feed = |reader: &mut RawCapsuleReader, seen: &mut Vec<(u64, Vec<u8>)>, chunk: &[u8]| {
+        reader
+            .feed(
+                chunk,
+                |e| e,
+                |ty, payload| {
+                    seen.push((ty, payload.to_vec()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+    };
+    feed(&mut reader, &mut seen, &wire[..3]);
     assert!(reader.buffered_len() > 0 && seen.is_empty());
-    reader
-        .feed(
-            &wire[3..],
-            |e| e,
-            |ty, payload| {
-                seen.push((ty, payload.to_vec()));
-                Ok(())
-            },
-        )
-        .unwrap();
+    feed(&mut reader, &mut seen, &wire[3..]);
     assert_eq!(reader.buffered_len(), 0);
     assert_eq!(seen, vec![(0, b"hello".to_vec())]);
 

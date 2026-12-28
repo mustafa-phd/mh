@@ -119,11 +119,14 @@ fn check_token_ctl(s: &[u8], pred: impl Fn(u8) -> bool, err: DispositionError) -
     ensure!(ok, err);
     Ok(())
 }
-fn validate_ext_parts(charset: &[u8], lang: &[u8], val: &[u8]) -> Result<(), DispositionError> {
+fn validate_ext_header(charset: &[u8], lang: &[u8]) -> Result<(), DispositionError> {
     ensure!(!charset.is_empty(), DispositionError::InvalidCharset);
     check_token_ctl(charset, is_tchar_byte, DispositionError::InvalidCharset)?;
     ensure!(lang.is_empty() || (lang[0] != b'-' && lang[lang.len() - 1] != b'-'), DispositionError::InvalidExtValue);
-    check_token_ctl(lang, is_lang_char, DispositionError::InvalidExtValue)?;
+    check_token_ctl(lang, is_lang_char, DispositionError::InvalidExtValue)
+}
+fn validate_ext_parts(charset: &[u8], lang: &[u8], val: &[u8]) -> Result<(), DispositionError> {
+    validate_ext_header(charset, lang)?;
     scan_ext_val::<true, false>(val, &mut 0)
 }
 fn parse_ext_value_impl<'a, const REJECT_TAB: bool, const STOP_DELIM: bool>(raw: &'a [u8], i: &mut usize) -> Result<(&'a [u8], ExtValue<'a>), DispositionError> {
@@ -482,10 +485,7 @@ impl<'a> ContentDisposition<'a> {
 }
 fn write_ext_value_inner(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut dyn ByteSink) -> Result<(), DispositionError> {
     let lang = language.unwrap_or(b"");
-    ensure!(!charset.is_empty(), DispositionError::InvalidCharset);
-    check_token_ctl(charset, is_tchar_byte, DispositionError::InvalidCharset)?;
-    ensure!(lang.is_empty() || (lang[0] != b'-' && lang[lang.len() - 1] != b'-'), DispositionError::InvalidExtValue);
-    check_token_ctl(lang, is_lang_char, DispositionError::InvalidExtValue)?;
+    validate_ext_header(charset, lang)?;
     out.try_extend_from_slice(charset)?;
     out.try_push(b'\'')?;
     out.try_extend_from_slice(lang)?;

@@ -49,11 +49,6 @@ fn nonzero_mask_16(a: [u8; 16]) -> u16 {
     }
     m
 }
-#[inline(always)]
-const fn word_has_mask4(w: u32, c: u8) -> u32 {
-    let z = w ^ (c as u32 * 0x0101_0101);
-    z.wrapping_sub(0x0101_0101) & !z & 0x8080_8080
-}
 #[doc = "Returns a SWAR bitmask for non-fast-pchar bytes in an 8-byte word."]
 #[doc(hidden)]
 #[inline(always)]
@@ -62,7 +57,7 @@ pub const fn _swar_bad_pchar8(w: u64) -> u64 {
 }
 #[inline(always)]
 const fn swar_bad_pchar4(w: u32) -> u32 {
-    (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & (swar_out4(w, 0x26, 0x3f) | word_has_mask4(w | 0x0202_0202, b'>')) & !word_has_mask4(w, b'_'))) & 0x8080_8080
+    (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & (swar_out4(w, 0x26, 0x3f) | _swar::word_has_mask4(w | 0x0202_0202, b'>')) & !_swar::word_has_mask4(w, b'_'))) & 0x8080_8080
 }
 #[inline(always)]
 pub(crate) fn bad_pchar(c: &[u8; 16]) -> [u8; 16] {
@@ -806,7 +801,7 @@ fn scan_pq_fast(buf: &[u8], off: usize, len: usize, base_off: u32) -> Option<Pat
         if (swar_bad_pchar4(w0) | swar_bad_pchar4(w1)) != 0 {
             return None;
         }
-        pick_q(word_has_mask4(w0, b'?') as u64, || word_has_mask4(w1, b'?') as u64, len - 4, 3)
+        pick_q(_swar::word_has_mask4(w0, b'?') as u64, || _swar::word_has_mask4(w1, b'?') as u64, len - 4, 3)
     } else {
         return None;
     };
@@ -1596,19 +1591,8 @@ pub enum EncodeSet {
     Userinfo = 16,
 }
 #[inline(always)]
-const fn is_encode_safe_const(b: u8, set: EncodeSet) -> bool {
+const fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
     let f = crate::CHAR_FLAGS_CONST[b as usize];
-    match set {
-        EncodeSet::Unreserved => (f & crate::CF_URI_UNRES) != 0,
-        EncodeSet::Query => (f & CF_PCHAR_MASK) == 1,
-        EncodeSet::Path => (f & CF_PCHAR_MASK) == 1 && b != b'?',
-        EncodeSet::PathSegment => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/',
-        EncodeSet::Userinfo => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/' && b != b'@',
-    }
-}
-#[inline(always)]
-fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
-    let f = CHAR_FLAGS[b as usize];
     match set {
         EncodeSet::Unreserved => (f & crate::CF_URI_UNRES) != 0,
         EncodeSet::Query => (f & CF_PCHAR_MASK) == 1,
@@ -1675,7 +1659,7 @@ fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
 pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
     let (mut extra, mut i) = (0usize, 0usize);
     while i < input.len() {
-        if !is_encode_safe_const(input[i], set) {
+        if !is_encode_safe(input[i], set) {
             extra += 2;
         }
         i += 1;
@@ -2844,23 +2828,17 @@ fn write_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Re
     })
 }
 #[inline(never)]
-fn write_query_pair_dyn(need_amp: bool, key: &[u8], value: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+fn write_query_entry_dyn(need_amp: bool, key: &[u8], value: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
     write_atomic(out, |o| {
         if need_amp {
             o.try_push(b'&')?;
         }
         write_query_component_inner(key, o)?;
-        o.try_push(b'=')?;
-        write_query_component_inner(value, o)
-    })
-}
-#[inline(never)]
-fn write_query_flag_dyn(need_amp: bool, key: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
-    write_atomic(out, |o| {
-        if need_amp {
-            o.try_push(b'&')?;
+        if let Some(v) = value {
+            o.try_push(b'=')?;
+            write_query_component_inner(v, o)?;
         }
-        write_query_component_inner(key, o)
+        Ok(())
     })
 }
 #[doc = "Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986 `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection."]
@@ -2885,21 +2863,22 @@ impl<'a, S: ByteSink + ?Sized> QueryEncoder<'a, S> {
     pub fn new(out: &'a mut S) -> Self {
         Self { out, has_pair: false, written: 0 }
     }
-    #[doc = "Transactionally appends a percent-encoded `key=value` parameter (preceded by `&` if not the first parameter)."]
     #[inline]
-    pub fn pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, UriBuildError> {
-        let n = write_query_pair_dyn(self.has_pair, key, value, &mut crate::sink::DynSinkRef(self.out))?;
+    fn push_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, UriBuildError> {
+        let n = write_query_entry_dyn(self.has_pair, key, value, &mut crate::sink::DynSinkRef(self.out))?;
         self.has_pair = true;
         self.written += n;
         Ok(self)
     }
+    #[doc = "Transactionally appends a percent-encoded `key=value` parameter (preceded by `&` if not the first parameter)."]
+    #[inline]
+    pub fn pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, UriBuildError> {
+        self.push_entry(key, Some(value))
+    }
     #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key` (preceded by `&` if not the first parameter)."]
     #[inline]
     pub fn flag(&mut self, key: &[u8]) -> Result<&mut Self, UriBuildError> {
-        let n = write_query_flag_dyn(self.has_pair, key, &mut crate::sink::DynSinkRef(self.out))?;
-        self.has_pair = true;
-        self.written += n;
-        Ok(self)
+        self.push_entry(key, None)
     }
     #[doc = "Returns the total number of bytes written by this encoder so far."]
     #[inline(always)]
@@ -2960,13 +2939,17 @@ impl QueryBuilder {
     pub fn with_capacity(capacity: usize) -> Self {
         Self { buf: String::with_capacity(capacity), has_pair: false }
     }
+    #[inline]
+    fn push_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, UriBuildError> {
+        let mut sink = AsciiStringSink(&mut self.buf);
+        write_query_entry_dyn(self.has_pair, key, value, &mut crate::sink::DynSinkRef(&mut sink))?;
+        self.has_pair = true;
+        Ok(self)
+    }
     #[doc = "Transactionally appends a percent-encoded `key=value` parameter."]
     #[inline]
     pub fn pair(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> {
-        let mut sink = AsciiStringSink(&mut self.buf);
-        write_query_pair_dyn(self.has_pair, key.as_ref(), value.as_ref(), &mut crate::sink::DynSinkRef(&mut sink))?;
-        self.has_pair = true;
-        Ok(self)
+        self.push_entry(key.as_ref(), Some(value.as_ref()))
     }
     #[doc = "Fluent builder variant of [`Self::pair`]."]
     #[inline]
@@ -2977,10 +2960,7 @@ impl QueryBuilder {
     #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key`."]
     #[inline]
     pub fn flag(&mut self, key: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> {
-        let mut sink = AsciiStringSink(&mut self.buf);
-        write_query_flag_dyn(self.has_pair, key.as_ref(), &mut crate::sink::DynSinkRef(&mut sink))?;
-        self.has_pair = true;
-        Ok(self)
+        self.push_entry(key.as_ref(), None)
     }
     #[doc = "Fluent builder variant of [`Self::flag`]."]
     #[inline]

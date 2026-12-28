@@ -55,23 +55,29 @@ fn cors_origin_and_all_access_control_headers() {
     ] {
         assert_eq!(parse_origin(raw).unwrap(), exp);
     }
-    for &(bad, err) in &[
-        (b"".as_slice(), CorsError::Empty),
-        (b"   ", CorsError::Empty),
-        (b"NULL", CorsError::InvalidOrigin),
-        (b"Null", CorsError::InvalidOrigin),
-        (b"https://user@example.com", CorsError::InvalidOrigin),
-        (b"https://example.com/", CorsError::InvalidOrigin),
-        (b"https://example.com/path", CorsError::InvalidOrigin),
-        (b"https://example.com?q=1", CorsError::InvalidOrigin),
-        (b"https://example.com#frag", CorsError::InvalidOrigin),
-        (b"https://example.com:", CorsError::InvalidOrigin),
-        (b"https://[::1]:", CorsError::InvalidOrigin),
-        (b"https://example.com:99999", CorsError::InvalidOrigin),
-        (b"https://example.com\r\n", CorsError::InvalidOrigin),
-        (b"1http://example.com", CorsError::InvalidOrigin),
+    for (err, cases) in [
+        (CorsError::Empty, &[b"".as_slice(), b"   "][..]),
+        (
+            CorsError::InvalidOrigin,
+            &[
+                b"NULL".as_slice(),
+                b"Null",
+                b"https://user@example.com",
+                b"https://example.com/",
+                b"https://example.com/path",
+                b"https://example.com?q=1",
+                b"https://example.com#frag",
+                b"https://example.com:",
+                b"https://[::1]:",
+                b"https://example.com:99999",
+                b"https://example.com\r\n",
+                b"1http://example.com",
+            ][..],
+        ),
     ] {
-        assert_eq!(parse_origin(bad), Err(err), "bad={bad:?}");
+        for &bad in cases {
+            assert_eq!(parse_origin(bad), Err(err), "bad={bad:?}");
+        }
     }
     let (acao, mut buf, mut tiny) = (parse_allow_origin(b"https://app.example.com:8443").unwrap(), [0u8; 64], [0u8; 8]);
     let (mut sink, mut tsink) = (SliceSink::new(&mut buf), SliceSink::new(&mut tiny));
@@ -105,12 +111,17 @@ fn cors_origin_and_all_access_control_headers() {
     );
     let acam = parse_allow_methods(b"GET, POST, PATCH, PURGE").unwrap();
     assert!(acam.allows(CorsMethod::Get) && acam.allows(CorsMethod::Patch) && acam.allows(CorsMethod::Other(b"PURGE")) && !acam.allows(CorsMethod::Delete) && !acam.allows(CorsMethod::Other(b"MKCOL")));
-    sink.clear();
-    acam.encode(&mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"GET, POST, PATCH, PURGE");
-    sink.clear();
-    encode_allow_methods(&[CorsMethod::Get, CorsMethod::Options], &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"GET, OPTIONS");
+    let mut check_enc = |exp: &[u8], f: &dyn Fn(&mut SliceSink<'_>)| {
+        sink.clear();
+        f(&mut sink);
+        assert_eq!(sink.as_slice(), exp);
+    };
+    check_enc(b"GET, POST, PATCH, PURGE", &|s| {
+        acam.encode(s).unwrap();
+    });
+    check_enc(b"GET, OPTIONS", &|s| {
+        encode_allow_methods(&[CorsMethod::Get, CorsMethod::Options], s).unwrap();
+    });
     let (req_h, exp_h) = (parse_request_headers(b"Authorization, Content-Type, X-Forwarded-Host, X-Custom-Token").unwrap(), parse_expose_headers(b"ETag, X-Request-Id").unwrap());
     assert!(
         req_h.contains_known(KnownHeader::Authorization)
@@ -127,12 +138,12 @@ fn cors_origin_and_all_access_control_headers() {
             && parse_request_headers(b"X-Bad\r\nName") == Err(CorsError::InvalidHeaderName)
             && parse_request_headers(b"X-A, , X-B") == Err(CorsError::InvalidHeaderName)
     );
-    sink.clear();
-    exp_h.encode(&mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"ETag, X-Request-Id");
-    sink.clear();
-    encode_header_names(&[b"Content-Type", b"X-Trace"], &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"Content-Type, X-Trace");
+    check_enc(b"ETag, X-Request-Id", &|s| {
+        exp_h.encode(s).unwrap();
+    });
+    check_enc(b"Content-Type, X-Trace", &|s| {
+        encode_header_names(&[b"Content-Type", b"X-Trace"], s).unwrap();
+    });
 }
 #[test]
 fn forwarded_xff_proto_host_and_via() {

@@ -93,15 +93,6 @@ fn encode_b64_groups(src: &[u8], dst: &mut [u8], groups: usize) {
         g += 1;
     }
 }
-#[inline(always)]
-fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        let b = c[i];
-        r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/');
-    }
-    r
-}
 #[inline]
 fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid_err: WebSocketError) -> Result<[u8; N], WebSocketError> {
     let s = trim_ws_input(input)?;
@@ -110,7 +101,7 @@ fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid
     }
     let data_len = N - expected_pad;
     let is_bad = if (16..=32).contains(&data_len) {
-        crate::is_nonzero16(crate::or16(bad_b64_16(crate::chunk16(s, 0)), bad_b64_16(crate::chunk16(s, data_len - 16))))
+        crate::is_nonzero16(crate::or16(crate::bad_b64_16(crate::chunk16(s, 0)), crate::bad_b64_16(crate::chunk16(s, data_len - 16))))
     } else {
         let (mut bad, mut i) = (0u8, 0usize);
         while i < data_len {

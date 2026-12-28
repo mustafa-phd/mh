@@ -101,49 +101,19 @@ fn auth_cached_and_fallback_param_iter() {
 }
 #[test]
 fn uri_normalize_path_resumes_past_64_segments_without_reparse() {
+    let mut out = [0u8; 800];
+    let mut norm = |inp: &[u8]| {
+        let mut sink = SliceSink::new(&mut out);
+        normalize_path(inp, &mut sink).map(|_| sink.as_slice().to_vec())
+    };
     // Prefix-overflow: 70 clean segments followed by a dot segment.
-    let mut input = [0u8; 512];
-    let mut pos = 0usize;
-    for _ in 0..70 {
-        input[pos..pos + 3].copy_from_slice(b"/s1");
-        pos += 3;
-    }
-    input[pos..pos + 6].copy_from_slice(b"/../ok");
-    pos += 6;
-    let mut out = [0u8; 512];
-    let mut sink = SliceSink::new(&mut out);
-    normalize_path(&input[..pos], &mut sink).unwrap();
-    let res = sink.as_slice();
-    assert!(res.ends_with(b"/s1/ok"));
-    assert_eq!(res.len(), 69 * 3 + 3);
+    let res = norm(&[b"/s1".repeat(70), b"/../ok".to_vec()].concat()).unwrap();
+    assert!(res.ends_with(b"/s1/ok") && res.len() == 69 * 3 + 3);
     // Loop-overflow: dot segment early, then 70 more segments, then `..`.
-    let mut input2 = [0u8; 512];
-    let mut pos2 = 0usize;
-    input2[..7].copy_from_slice(b"/a/../b");
-    pos2 += 7;
-    for _ in 0..70 {
-        input2[pos2..pos2 + 3].copy_from_slice(b"/s2");
-        pos2 += 3;
-    }
-    input2[pos2..pos2 + 7].copy_from_slice(b"/../end");
-    pos2 += 7;
-    let mut out2 = [0u8; 512];
-    let mut sink2 = SliceSink::new(&mut out2);
-    normalize_path(&input2[..pos2], &mut sink2).unwrap();
-    let res2 = sink2.as_slice();
-    assert!(res2.starts_with(b"/b/s2"));
-    assert!(res2.ends_with(b"/s2/end"));
-    assert_eq!(res2.len(), 2 + 69 * 3 + 4);
+    let res2 = norm(&[b"/a/../b".as_slice(), &b"/s2".repeat(70), b"/../end"].concat()).unwrap();
+    assert!(res2.starts_with(b"/b/s2") && res2.ends_with(b"/s2/end") && res2.len() == 2 + 69 * 3 + 4);
     // >256 depth still fails with PathTooDeep.
-    let mut deep = [0u8; 800];
-    let mut dp = 0usize;
-    for _ in 0..260 {
-        deep[dp..dp + 2].copy_from_slice(b"/a");
-        dp += 2;
-    }
-    let mut out3 = [0u8; 800];
-    let mut sink3 = SliceSink::new(&mut out3);
-    assert_eq!(normalize_path(&deep[..dp], &mut sink3), Err(UriNormalizeError::PathTooDeep));
+    assert_eq!(norm(&b"/a".repeat(260)), Err(UriNormalizeError::PathTooDeep));
 }
 #[test]
 fn resumable_framing_handoff_parity() {
@@ -163,35 +133,22 @@ fn resumable_framing_handoff_parity() {
 }
 #[test]
 fn write_http1_block_large_multi_cookie_no_truncation() {
-    let mut raw = [0u8; 2048];
-    let mut pos = 0usize;
+    let (mut raw, mut pos, v_chunk, mut out) = ([0u8; 2048], 0usize, [b'x'; 400], [0u8; 2048]);
     let mut add = |s: &[u8]| {
         let off = pos as u32;
         raw[pos..pos + s.len()].copy_from_slice(s);
         pos += s.len();
         Span { off, len: s.len() as u32 }
     };
-    let m = add(b"GET");
-    let p = add(b"/cookies");
-    let a = add(b"example.com");
-    let c_name = add(b"cookie");
-    let v_chunk = [b'x'; 400];
-    let v1 = add(&v_chunk);
-    let v2 = add(&v_chunk);
-    let v3 = add(&v_chunk);
-    let reg = [Header { name: c_name, value: v1 }, Header { name: c_name, value: v2 }, Header { name: c_name, value: v3 }];
-    let mut out = [0u8; 2048];
+    let (m, p, a, c_name) = (add(b"GET"), add(b"/cookies"), add(b"example.com"), add(b"cookie"));
+    let reg = [add(&v_chunk), add(&v_chunk), add(&v_chunk)].map(|value| Header { name: c_name, value });
     let mut sink = SliceSink::new(&mut out);
     write_http1_request(m, Some(a), Some(p), None, &reg, &raw[..pos], &mut sink).unwrap();
-    let wire = sink.as_slice();
-    // 3 * 400 + 2 * 2 ("; ") = 1204 bytes of cookie value, no truncation!
-    let expected_prefix = b"GET /cookies HTTP/1.1\r\nhost: example.com\r\ncookie: ";
-    assert!(wire.starts_with(expected_prefix));
-    assert!(wire.ends_with(b"\r\n\r\n"));
+    let (wire, expected_prefix) = (sink.as_slice(), b"GET /cookies HTTP/1.1\r\nhost: example.com\r\ncookie: ");
+    assert!(wire.starts_with(expected_prefix) && wire.ends_with(b"\r\n\r\n"));
     let cookie_val = &wire[expected_prefix.len()..wire.len() - 4];
-    assert_eq!(cookie_val.len(), 1204);
-    assert_eq!(&cookie_val[400..402], b"; ");
-    assert_eq!(&cookie_val[802..804], b"; ");
+    // 3 * 400 + 2 * 2 ("; ") = 1204 bytes of cookie value, no truncation!
+    assert_eq!((cookie_val.len(), &cookie_val[400..402], &cookie_val[802..804]), (1204, b"; ".as_slice(), b"; ".as_slice()));
 }
 #[test]
 fn outbound_header_validator_streaming_matrix() {
@@ -250,17 +207,13 @@ mod alloc_tests {
         m.insert(KnownHeader::Host, b"a.example").unwrap();
         m.insert("X-One", b"1").unwrap();
         m.clear();
-        assert!(m.is_empty());
-        assert!(!m.contains_key(KnownHeader::Host));
-        assert!(!m.contains_key("x-one"));
+        assert!(m.is_empty() && !m.contains_key(KnownHeader::Host) && !m.contains_key("x-one"));
         m.insert(KnownHeader::Host, b"b.example").unwrap();
         assert_eq!(m.get(KnownHeader::Host), Some(b"b.example".as_slice()));
         // extend_from_headers with >64 headers
-        let mut raw = Vec::new();
-        let mut hs = Vec::new();
+        let (mut raw, mut hs) = (Vec::new(), Vec::new());
         for i in 0..80 {
-            let n = format!("X-Hdr-{i}");
-            let v = format!("val-{i}");
+            let (n, v) = (format!("X-Hdr-{i}"), format!("val-{i}"));
             let no = raw.len() as u32;
             raw.extend_from_slice(n.as_bytes());
             let vo = raw.len() as u32;
@@ -268,18 +221,13 @@ mod alloc_tests {
             hs.push(Header { name: Span { off: no, len: n.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } });
         }
         m.extend_from_headers(&raw, &hs).unwrap();
-        assert_eq!(m.len(), 81);
-        assert_eq!(m.get("x-hdr-79"), Some(b"val-79".as_slice()));
+        assert_eq!((m.len(), m.get("x-hdr-79")), (81, Some(b"val-79".as_slice())));
         // OccupiedEntry::insert churn triggering arena compaction on custom key
         let mut churn = HeaderMap::new();
         churn.insert("X-Churn", b"init").unwrap();
         for i in 0..120 {
-            let big = format!("value-{i:04}-payload-for-compaction");
-            if let Entry::Occupied(mut occ) = churn.entry("X-Churn") {
-                occ.insert(big.as_bytes()).unwrap();
-            } else {
-                panic!("expected occupied entry");
-            }
+            let Entry::Occupied(mut occ) = churn.entry("X-Churn") else { panic!("expected occupied entry") };
+            occ.insert(format!("value-{i:04}-payload-for-compaction").as_bytes()).unwrap();
         }
         assert_eq!(churn.get("x-churn"), Some(b"value-0119-payload-for-compaction".as_slice()));
     }
@@ -415,24 +363,18 @@ mod alloc_tests {
     }
     #[test]
     fn request_head_strict_target_validation_and_unified_map_encode() {
-        // Strict rejections
-        assert_eq!(RequestHead::new(b"GET", b"//evil.com").unwrap_err(), SecureError::MalformedRequestTarget);
-        assert_eq!(RequestHead::new(b"GET", b"*").unwrap_err(), SecureError::MalformedRequestTarget);
-        assert_eq!(RequestHead::new(b"CONNECT", b"/path").unwrap_err(), SecureError::MalformedRequestTarget);
-        assert_eq!(RequestHead::new(b"GET", b"relative-no-slash").unwrap_err(), SecureError::MalformedRequestTarget);
-        // Strict valid forms
-        assert!(RequestHead::new(b"OPTIONS", b"*").is_ok());
-        assert!(RequestHead::new(b"CONNECT", b"tunnel.example:443").is_ok());
-        assert!(RequestHead::new(b"GET", b"http://example.com/a?b=1").is_ok());
+        for (m, t) in [(b"GET".as_slice(), b"//evil.com".as_slice()), (b"GET", b"*"), (b"CONNECT", b"/path"), (b"GET", b"relative-no-slash")] {
+            assert_eq!(RequestHead::new(m, t).unwrap_err(), SecureError::MalformedRequestTarget);
+        }
+        for (m, t) in [(b"OPTIONS".as_slice(), b"*".as_slice()), (b"CONNECT", b"tunnel.example:443"), (b"GET", b"http://example.com/a?b=1")] {
+            assert!(RequestHead::new(m, t).is_ok());
+        }
         // Map encode fallback path (underscore header with strict_no_underscores=false)
-        let mut m = HeaderMap::new();
+        let (mut m, mut resp_map, cfg, mut out) = (HeaderMap::new(), HeaderMap::new(), SecureConfig::new().with_strict_no_underscores(false), Vec::new());
         m.insert(KnownHeader::Host, b"example.com").unwrap();
         m.insert("X_Under", b"1").unwrap();
-        let cfg = SecureConfig::new().with_strict_no_underscores(false);
-        let mut out = Vec::new();
         let n = encode_http1_request_head_map(b"GET", b"/ok", &m, &cfg, &mut out).unwrap();
         assert_eq!(&out[..n], b"GET /ok HTTP/1.1\r\nhost: example.com\r\nX_Under: 1\r\n\r\n");
-        let mut resp_map = HeaderMap::new();
         resp_map.insert("X_Under", b"1").unwrap();
         out.clear();
         let rn = encode_http1_response_head_map(200, &resp_map, &cfg, &mut out).unwrap();
@@ -466,17 +408,12 @@ mod alloc_tests {
         }
         req.sanitize_hop_by_hop(false);
         // Hop-by-hop + Proxy-Auth* + custom nominated header must be stripped.
-        for k in [KnownHeader::Connection, KnownHeader::ProxyAuthorization, KnownHeader::ProxyAuthenticate] {
-            assert!(!req.headers().contains_key(k));
-        }
-        for k in ["Keep-Alive", "Proxy-Connection", "X-Hop-Custom"] {
-            assert!(!req.headers().contains_key(k));
-        }
-        // Protected framing, auth, and forwarding headers must survive Connection nomination.
-        for &(k, v) in protected {
-            assert_eq!(req.headers().get(k), Some(v));
-        }
-        assert_eq!(req.headers().get("X-Keep-Custom"), Some(b"stay".as_slice()));
+        assert!(
+            [KnownHeader::Connection, KnownHeader::ProxyAuthorization, KnownHeader::ProxyAuthenticate].iter().all(|&k| !req.headers().contains_key(k))
+                && ["Keep-Alive", "Proxy-Connection", "X-Hop-Custom"].iter().all(|&k| !req.headers().contains_key(k))
+                && protected.iter().all(|&(k, v)| req.headers().get(k) == Some(v))
+                && req.headers().get("X-Keep-Custom") == Some(b"stay".as_slice())
+        );
         // ResponseHead also unconditionally strips Proxy-Authenticate / Proxy-Authorization.
         let mut resp = ResponseHead::new(200).unwrap();
         for &(k, v) in &[
@@ -489,11 +426,11 @@ mod alloc_tests {
         }
         resp.headers_mut().insert("X-Resp-Hop", b"bye").unwrap();
         resp.sanitize_hop_by_hop(false);
-        for k in [KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Connection] {
-            assert!(!resp.headers().contains_key(k));
-        }
-        assert!(!resp.headers().contains_key("X-Resp-Hop"));
-        assert_eq!(resp.headers().get(KnownHeader::ContentLength), Some(b"4".as_slice()));
+        assert!(
+            [KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Connection].iter().all(|&k| !resp.headers().contains_key(k))
+                && !resp.headers().contains_key("X-Resp-Hop")
+                && resp.headers().get(KnownHeader::ContentLength) == Some(b"4".as_slice())
+        );
     }
 }
 #[test]
