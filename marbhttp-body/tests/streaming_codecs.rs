@@ -770,4 +770,86 @@ mod std_tests {
         d.push(0xBB);
         assert_eq!(CodecReader::<_, _, 4096>::new(Cursor::new(d), DeflateDecoder::new()).read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn streaming_error_latching_regressions() {
+        use marbhttp_body::codec::{CodecBody, DecompressionGuardConfig, StreamCodec};
+        use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonError, NdjsonReadError, NdjsonReader};
+        use marbhttp_body::{Body, BodyFrame, Full};
+
+        let payload = b"streaming latching regression payload";
+
+        // 1. CodecReader trailing bytes stay strictly latched across subsequent reads
+        let mut gz_trail = codec_all(GzipEncoder::new(), payload).unwrap();
+        gz_trail.extend_from_slice(b"EXTRA");
+        let mut cr = CodecReader::<_, _, 64>::new(Cursor::new(gz_trail), GzipDecoder::new());
+        let mut buf = [0u8; 64];
+        while let Ok(n) = cr.read(&mut buf) {
+            assert!(n > 0, "CodecReader returned clean EOF on trailing bytes");
+        }
+        for _ in 0..3 {
+            let err = cr.read(&mut buf).unwrap_err();
+            assert_eq!((err.kind(), err.get_ref().and_then(|s| s.downcast_ref::<CodecError>())), (ErrorKind::InvalidData, Some(&CodecError::InvalidData)));
+        }
+
+        // 2. CodecReader truncated stream stays strictly latched on UnexpectedEof
+        let gz_full = codec_all(GzipEncoder::new(), payload).unwrap();
+        let gz_trunc = &gz_full[..gz_full.len() - 4];
+        let mut cr_trunc = CodecReader::<_, _, 64>::new(Cursor::new(gz_trunc), GzipDecoder::new());
+        let _ = cr_trunc.read(&mut buf);
+        for _ in 0..3 {
+            let err = cr_trunc.read(&mut buf).unwrap_err();
+            assert_eq!((err.kind(), err.get_ref().and_then(|s| s.downcast_ref::<CodecError>())), (ErrorKind::UnexpectedEof, Some(&CodecError::UnexpectedEof)));
+        }
+
+        // 3. BoundedDecoder decompression bomb stays strictly latched in CodecReader and is_finished() is false
+        let zeros = vec![0u8; 4096];
+        let gz_bomb = codec_all(GzipEncoder::new(), &zeros).unwrap();
+        let mut bdec = BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(0));
+        let mut out_tmp = [0u8; 1024];
+        let bomb_err = bdec.process(&gz_bomb, &mut out_tmp, true).unwrap_err();
+        assert_eq!(bomb_err, CodecError::DecompressedTooLarge);
+        assert!(!bdec.is_finished());
+        let mut cr_bomb = CodecReader::<_, _, 64>::new(Cursor::new(gz_bomb), BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(0)));
+        let mut drained = Vec::new();
+        let first_err = cr_bomb.read_to_end(&mut drained).unwrap_err();
+        assert_eq!((first_err.kind(), first_err.get_ref().and_then(|s| s.downcast_ref::<CodecError>())), (ErrorKind::InvalidData, Some(&CodecError::DecompressedTooLarge)));
+        for _ in 0..3 {
+            let err = cr_bomb.read(&mut buf).unwrap_err();
+            assert_eq!((err.kind(), err.get_ref().and_then(|s| s.downcast_ref::<CodecError>())), (ErrorKind::InvalidData, Some(&CodecError::DecompressedTooLarge)));
+        }
+
+        // 4. CodecBody trailing bytes and truncated stream stay strictly latched across next_frame()
+        let mut gz_body_trail = codec_all(GzipEncoder::new(), payload).unwrap();
+        gz_body_trail.push(0x99);
+        let mut cb_trail = CodecBody::<_, _, 64>::new(Full::new(gz_body_trail), GzipDecoder::new());
+        while let Ok(Some(BodyFrame::Data(_))) = cb_trail.next_frame() {}
+        for _ in 0..3 {
+            assert_eq!(cb_trail.next_frame().unwrap_err(), CodecError::InvalidData);
+        }
+
+        let mut cb_trunc = CodecBody::<_, _, 64>::new(Full::new(gz_trunc.to_vec()), GzipDecoder::new());
+        while let Ok(Some(BodyFrame::Data(_))) = cb_trunc.next_frame() {}
+        for _ in 0..3 {
+            assert_eq!(cb_trunc.next_frame().unwrap_err(), CodecError::UnexpectedEof);
+        }
+
+        // 5. NdjsonReader errors at EOF (TruncatedRecord, InvalidUtf8) and mid-stream (RecordTooLarge) stay strictly latched
+        let mut nr_trunc = NdjsonReader::<_, 32>::new(Cursor::new(b"{\"a\":1}\n{\"b\":2}".as_slice()), NdjsonDecoder::new(NdjsonConfig::new().with_allow_trailing_without_lf(false)));
+        assert_eq!(nr_trunc.next_record().unwrap(), Some(b"{\"a\":1}".to_vec()));
+        for _ in 0..3 {
+            assert!(matches!(nr_trunc.next_record(), Err(NdjsonReadError::Ndjson(NdjsonError::TruncatedRecord))));
+        }
+
+        let mut nr_utf8 = NdjsonReader::<_, 32>::new(Cursor::new(b"{\"a\":1}\n\xFF\xFE".as_slice()), NdjsonDecoder::new(NdjsonConfig::new().with_require_utf8(true).with_allow_trailing_without_lf(true)));
+        assert_eq!(nr_utf8.next_record().unwrap(), Some(b"{\"a\":1}".to_vec()));
+        for _ in 0..3 {
+            assert!(matches!(nr_utf8.next_record(), Err(NdjsonReadError::Ndjson(NdjsonError::InvalidUtf8))));
+        }
+
+        let mut nr_big = NdjsonReader::<_, 32>::new(Cursor::new(b"123456789\n".as_slice()), NdjsonDecoder::new(NdjsonConfig::new().with_max_record_bytes(4)));
+        for _ in 0..3 {
+            assert!(matches!(nr_big.next_record(), Err(NdjsonReadError::Ndjson(NdjsonError::RecordTooLarge))));
+        }
+    }
 }

@@ -4148,7 +4148,7 @@ impl<P: BodyPolicy> BodyDecoder<P> {
     #[doc = "Collects the entire remaining body and validated trailers from `buf` into a bounded [`CollectedBody`] respecting `max_body` and trailer limits, returning `(collected, consumed)`."]
     pub fn collect_bounded(&mut self, buf: &[u8]) -> Result<(CollectedBody, usize), P::Error> {
         if self.kind() == BD_CHUNKED && self.core.state == PS::Size && self.core.total == 0 && self.core.read == 0 {
-            let mut out = CollectedBody { body: alloc::vec::Vec::with_capacity((buf.len() as u64).min(self.config.max_body()).min(64 * 1024) as usize), trailers: alloc::vec::Vec::new() };
+            let mut out = CollectedBody { body: alloc::vec::Vec::with_capacity((buf.len() as u64).min(self.config.max_body()) as usize), trailers: alloc::vec::Vec::new() };
             return match decode_chunked_with_trailer_cb_policy(buf, &self.config, |c| out.body.extend_from_slice(c), |t| out.trailers.push((t.name.to_vec(), t.value.to_vec()))) {
                 Ok(consumed) => {
                     self.core.total = out.body.len() as u64;

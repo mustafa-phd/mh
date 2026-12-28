@@ -206,5 +206,58 @@ mod std_secure_tests {
         let mut tbody = SecureBodyConfig::new().with_timeout(BodyTimeoutConfig::new()).wrap_body_std(Full::new(b"fast-body".as_slice()));
         assert!(matches!(tbody.next_frame().unwrap(), Some(BodyFrame::Data(b"fast-body"))));
         assert_eq!((tbody.next_frame().unwrap(), tbody.guard().bytes_received()), (None, 9));
+
+        // Decompression bomb via SecureDecompressionConfig::gzip_reader stays strictly latched on repeated reads
+        let mut bomb_reader = dcfg.gzip_reader(Cursor::new(BOMB));
+        let mut tmp = [0u8; 64];
+        assert_eq!(bomb_reader.read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
+        for _ in 0..3 {
+            assert_eq!(bomb_reader.read(&mut tmp).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+
+        // TimeoutBody checks clock BEFORE polling inner body so stalled WouldBlock sockets always time out
+        use core::time::Duration;
+        use marbhttp_body_secure::timeout::{BodyTimeoutError, TimeoutBody, TimeoutBodyError};
+        struct StalledWouldBlockBody {
+            polls: usize,
+        }
+        impl Body for StalledWouldBlockBody {
+            type Data = &'static [u8];
+            type Trailers = ();
+            type Error = std::io::Error;
+            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+                self.polls += 1;
+                Err(std::io::Error::new(ErrorKind::WouldBlock, "stalled"))
+            }
+        }
+        // Idle timeout fires before polling inner body once clock advances past max_idle
+        let clk_idle = super::CountingClock::new(0);
+        let cfg_idle = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_millis(100))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0);
+        let mut tb_idle = TimeoutBody::new(StalledWouldBlockBody { polls: 0 }, cfg_idle, &clk_idle);
+        assert!(matches!(tb_idle.next_frame(), Err(TimeoutBodyError::Body(ref e)) if e.kind() == ErrorKind::WouldBlock));
+        assert_eq!(tb_idle.inner().polls, 1);
+        clk_idle.advance(Duration::from_millis(150));
+        assert!(matches!(tb_idle.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout))));
+        assert_eq!(tb_idle.inner().polls, 1); // inner body was NOT polled after deadline elapsed
+        assert!(matches!(tb_idle.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout))));
+
+        // Total deadline fires before polling inner body once clock advances past max_total
+        let clk_tot = super::CountingClock::new(0);
+        let cfg_tot = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(10))).with_total_deadline(Some(Duration::from_millis(200))).with_min_bytes_per_sec(0);
+        let mut tb_tot = TimeoutBody::new(StalledWouldBlockBody { polls: 0 }, cfg_tot, &clk_tot);
+        assert!(matches!(tb_tot.next_frame(), Err(TimeoutBodyError::Body(ref e)) if e.kind() == ErrorKind::WouldBlock));
+        assert_eq!(tb_tot.inner().polls, 1);
+        clk_tot.advance(Duration::from_millis(250));
+        assert!(matches!(tb_tot.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::TotalDeadlineExceeded))));
+        assert_eq!(tb_tot.inner().polls, 1);
+
+        // Throughput-too-low fires even when inner body keeps returning WouldBlock
+        let clk_tput = super::CountingClock::new(0);
+        let cfg_tput =
+            BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(10))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(1024).with_throughput_grace(Duration::from_millis(100));
+        let mut tb_tput = TimeoutBody::new(StalledWouldBlockBody { polls: 0 }, cfg_tput, &clk_tput);
+        assert!(matches!(tb_tput.next_frame(), Err(TimeoutBodyError::Body(ref e)) if e.kind() == ErrorKind::WouldBlock));
+        clk_tput.advance(Duration::from_millis(500));
+        assert!(matches!(tb_tput.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::ThroughputTooLow))));
     }
 }

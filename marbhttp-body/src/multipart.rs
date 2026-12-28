@@ -474,7 +474,9 @@ fn compute_kmp_lps(pat: &[u8], lps: &mut [u8; MAX_DELIM_LEN]) {
 }
 #[cold]
 #[inline(never)]
-fn find_boundary_kmp(buf: &[u8], start: usize, pat: &[u8], lps: &[u8; MAX_DELIM_LEN], strict: bool) -> Option<(usize, usize)> {
+fn find_boundary_kmp(buf: &[u8], start: usize, pat: &[u8], strict: bool) -> Option<(usize, usize)> {
+    let mut lps = [0u8; MAX_DELIM_LEN];
+    compute_kmp_lps(pat, &mut lps);
     let (m, mut bi, mut j, first) = (pat.len(), start, 0usize, pat[0]);
     while bi < buf.len() {
         if j == 0 {
@@ -580,10 +582,29 @@ fn walk_param_strict(raw: &[u8], mut f: impl FnMut(u8) -> Result<(), ME>) -> Res
 #[inline]
 fn unescape_param_vec(raw: &[u8]) -> Result<alloc::vec::Vec<u8>, ME> {
     let mut out = alloc::vec::Vec::with_capacity(raw.len());
-    walk_param_strict(raw, |c| {
-        out.push(c);
-        Ok(())
-    })?;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let start = i;
+        while i < raw.len() {
+            let b = raw[i];
+            if b == b'\\' {
+                break;
+            }
+            bail_if!(is_strict_ctl(b), ME::InvalidContentDisposition);
+            i += 1;
+        }
+        if i > start {
+            out.extend_from_slice(&raw[start..i]);
+        }
+        if i < raw.len() {
+            i += 1;
+            bail_if!(i >= raw.len(), ME::InvalidContentDisposition);
+            let esc = raw[i];
+            bail_if!(is_strict_ctl(esc), ME::InvalidContentDisposition);
+            out.push(esc);
+            i += 1;
+        }
+    }
     Ok(out)
 }
 #[inline]
@@ -608,7 +629,6 @@ const MP_FLG_CD_NAME_NO_ESC: u8 = 4;
 const MP_FLG_CD_FN_NO_ESC: u8 = 8;
 const MP_FLG_AT_DELIM: u8 = 16;
 const MP_FLG_SEEN_CD: u8 = 32;
-const MP_FLG_KMP_READY: u8 = 64;
 const MP_FLG_HAS_RULES: u8 = 128;
 const NEEDLE_LEN_MASK: u8 = 0x7F;
 const NEEDLE_FLG_ALLOWLIST: u8 = 0x80;
@@ -643,16 +663,23 @@ struct RuleIndex {
 impl RuleIndex {
     fn build(rules: &[FieldRule<'_>], is_static_stored: bool) -> Self {
         let seed = next_intmap_seed() | 1;
-        let fingerprint = if is_static_stored { 0 } else { rules_fingerprint(rules, seed) };
+        let mut fingerprint = if is_static_stored { 0 } else { splitmix64(seed ^ (rules.len() as u64)) };
         let cap = (rules.len().saturating_mul(4).saturating_add(2) / 3).next_power_of_two().max(16);
         let mask = cap - 1;
         let mut slots = alloc::vec![CONSTRAINT_EMPTY_SLOT; cap];
         for (i, r) in rules.iter().enumerate() {
-            let Ok(idx) = u32::try_from(i) else { break };
-            if idx == CONSTRAINT_EMPTY_SLOT {
-                break;
-            }
             let h = hash_bytes_wy::<false>(r.name, seed);
+            if !is_static_stored {
+                let mb = match r.max_body {
+                    Some(v) => v ^ 0x9E37_79B9_7F4A_7C15,
+                    None => 0x517C_C1B7_2722_0A95,
+                };
+                fingerprint = splitmix64(fingerprint ^ h ^ ((r.name.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ mb);
+            }
+            let Ok(idx) = u32::try_from(i) else { continue };
+            if idx == CONSTRAINT_EMPTY_SLOT {
+                continue;
+            }
             let mut pos = (h as usize) & mask;
             loop {
                 let slot = slots[pos];
@@ -737,9 +764,8 @@ pub struct MultipartDecoder<P = MultipartConfig> {
     rule_index: Option<alloc::boxed::Box<RuleIndex>>,
     last_cd: CdCache,
     needle: [u8; MAX_DELIM_LEN],
-    kmp_lps: [u8; MAX_DELIM_LEN],
 }
-const _: () = assert!(core::mem::size_of::<MultipartDecoder>() <= 344);
+const _: () = assert!(core::mem::size_of::<MultipartDecoder>() <= 272);
 impl<P: MultipartPolicy> MultipartDecoder<P> {
     #[doc = "Creates a new streaming multipart decoder for `boundary` and `config`."]
     pub fn new(boundary: &[u8], config: P) -> Result<Self, ME> {
@@ -756,7 +782,6 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             rule_index: None,
             last_cd: CdCache::EMPTY,
             needle,
-            kmp_lps: [0u8; MAX_DELIM_LEN],
             needle_len: (boundary.len() + 4) as u8,
             state: DecState::Preamble,
             latched_err: 0,
@@ -833,7 +858,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             self.part_phase_bytes,
             self.total_body_bytes,
             self.last_cd,
-        ) = (DecState::Preamble, 0, self.flags & (MP_FLG_KMP_READY | MP_FLG_HAS_RULES), 0, 0, 0, 0, HDR_COLON_NONE, base.max_part_body, 0, 0, CdCache::EMPTY);
+        ) = (DecState::Preamble, 0, self.flags & MP_FLG_HAS_RULES, 0, 0, 0, 0, HDR_COLON_NONE, base.max_part_body, 0, 0, CdCache::EMPTY);
         #[cfg(feature = "alloc")]
         if self.rule_index.as_ref().is_some_and(|idx| !idx.is_static_stored) {
             self.rule_index = None;
@@ -910,8 +935,11 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
     }
     #[inline]
     fn step_with_rules_inner<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>, is_static_stored: bool) -> Result<MS<'a>, ME> {
+        if self.state != DecState::Headers {
+            return self.step_inner::<MultipartFieldRules<'_>>(buf, None).map_err(|e| self.latch(e));
+        }
         #[cfg(feature = "alloc")]
-        if rules.rules.len() > RULE_INDEX_THRESHOLD {
+        if rules.rules.len() > RULE_INDEX_THRESHOLD && (self.phase_bytes != 0 || buf.first().is_some_and(|&b| (b | 0x20) == b'c')) {
             let idx_box = match self.rule_index.take() {
                 Some(idx) if (is_static_stored && idx.matches_static_stored(rules.rules)) || (!is_static_stored && idx.matches_slice(rules.rules)) => idx,
                 _ => alloc::boxed::Box::new(RuleIndex::build(rules.rules, is_static_stored)),
@@ -961,11 +989,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             pos = i + 1;
             misses += if near { 8 } else { 1 };
             if misses >= 32 && misses.saturating_mul(16) > pos {
-                if (self.flags & MP_FLG_KMP_READY) == 0 {
-                    compute_kmp_lps(&self.needle[pat_start..pat_end], &mut self.kmp_lps);
-                    self.flags |= MP_FLG_KMP_READY;
-                }
-                return find_boundary_kmp(buf, pos, &self.needle[pat_start..pat_end], &self.kmp_lps, strict);
+                return find_boundary_kmp(buf, pos, &self.needle[pat_start..pat_end], strict);
             }
         }
         None
@@ -1024,7 +1048,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
         let next = self.part_count.checked_add(1).ok_or(ME::TooManyParts)?;
         bail_if!(next > base.max_parts, ME::TooManyParts);
         (self.part_count, self.part_header_count, self.part_phase_bytes, self.phase_bytes, self.hdr_colon, self.flags, self.active_part_max_body, self.last_cd, self.state) =
-            (next, 0, 0, 0, HDR_COLON_NONE, self.flags & (MP_FLG_KMP_READY | MP_FLG_HAS_RULES), base.max_part_body, CdCache::EMPTY, DecState::Headers);
+            (next, 0, 0, 0, HDR_COLON_NONE, self.flags & MP_FLG_HAS_RULES, base.max_part_body, CdCache::EMPTY, DecState::Headers);
         Ok(())
     }
     #[inline]
@@ -3028,11 +3052,23 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> MultipartWriter<W, E> {
     #[doc = "Convenience helper writing a complete `multipart/form-data` field (`name` and `value`)."]
     pub fn write_form_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), MultipartWriteError> {
         self.ensure_valid_boundary()?;
+        if value.len() <= 256 {
+            return crate::io::run_vec_flush_sink::<_, MultipartWriteError, ME, _>(&mut self.writer, &mut self.scratch, |s| {
+                self.encoder.start_form_part(name, None, None, [], s)?;
+                self.encoder.write_body(value, s)?;
+                Ok(())
+            });
+        }
         crate::io::run_vec_flush_sink::<_, MultipartWriteError, ME, _>(&mut self.writer, &mut self.scratch, |s| {
             self.encoder.start_form_part(name, None, None, [], s)?;
-            self.encoder.write_body(value, s)?;
             Ok(())
-        })
+        })?;
+        let mut sink = crate::io::DirectWriteSink::new(&mut self.writer);
+        let res = self.encoder.write_body(value, &mut sink);
+        if let Some(e) = sink.take_io_err() {
+            return Err(MultipartWriteError::Io(e));
+        }
+        res.map(|_| ()).map_err(MultipartWriteError::Multipart)
     }
     #[doc = "Writes the closing `--boundary--\\r\\n` delimiter and returns the underlying writer `W`."]
     pub fn finish(mut self) -> Result<W, MultipartWriteError> {
@@ -3248,8 +3284,13 @@ mod body_builder {
         fn push_in_memory(&mut self, data: Vec<u8>, write_hdr: impl FnOnce(&mut MultipartEncoder, &mut Vec<u8>) -> Result<usize, ME>) -> Result<(), ME> {
             let buf = tail_buf_mut(&mut self.items);
             let hdr_len = write_hdr(&mut self.encoder, buf)?;
-            buf.extend_from_slice(&data);
-            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((hdr_len + data.len()) as u64));
+            let data_len = data.len();
+            if data_len <= 256 {
+                buf.extend_from_slice(&data);
+            } else {
+                self.items.push_back(QueueItem::Bytes(data));
+            }
+            add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((hdr_len + data_len) as u64));
             Ok(())
         }
 
