@@ -56,13 +56,7 @@ fn main() {
                     decode_qpack_once(&mut dec, buf, exp)
                 });
             }
-            ("h3-validate", _) => {
-                timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_standalone_h3_validator")
-            }
-            ("h3-conn", _) => {
-                timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_standalone_h3_conn")
-            }
-            ("h3-conn-varied", _) => h3_harness::skip_h3_conn_varied(p, "quiche"),
+            ("h3-validate" | "h3-conn" | "h3-conn-varied", _) => h3_harness::skip_h3_unsupported(p, "quiche"),
             ("h3-encode", _) => {
                 let (hs, mut enc, mut out): (Vec<_>, _, _) = (
                     timing::parse_kv_headers(&p.raw)

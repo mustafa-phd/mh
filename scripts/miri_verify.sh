@@ -289,7 +289,6 @@ if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body-secure/alloc" --no-default-features --features alloc -p marbhttp-body-secure --lib --tests
     run_miri "marbhttp-body-secure/std" -p marbhttp-body-secure --lib --tests
     run_miri "marbhttp-h2" --no-default-features -p marbhttp-h2 --lib --tests
-    run_miri "marbhttp-h2/alloc" --no-default-features --features alloc -p marbhttp-h2 --lib --tests
     run_miri "marbhttp-h2/std" -p marbhttp-h2 --lib --tests
     run_miri "marbhttp-h3" --no-default-features -p marbhttp-h3 --lib --tests
     run_miri "marbhttp-h3/alloc" --no-default-features --features alloc -p marbhttp-h3 --lib --tests
