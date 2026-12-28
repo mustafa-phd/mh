@@ -1,16 +1,14 @@
 //! Integration tests for opt-in RFC 9113 §8.4 HTTP/2 Server Push (`ENABLE_PUSH`, `send_push_promise`, and `H2Event::PushPromise`).
 
-use super::common::{assert_sink_too_small, cli, data_f, enc_frame, enc_headers, exchange_iws, exchange_settings, get4, get5, hdr_f, owned_req, pf, ping_f, post4, send_req_sid, send_resp_feed, srv, wu_f, STATUS_200};
+use super::common::{
+    assert_sink_too_small, cli, data_f, enc_headers, exchange_iws, exchange_settings, feed_all, get4, get5, hdr_f, owned_req, pf, ping_f, post4, pp_f, prio_upd_f, send_req_sid, send_resp_feed, srv, wu_f, STATUS_200,
+};
 use marbhttp_h2::{encode_frame, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, HpackEncoder, IndexingMode, Setting, SettingId, SliceSink, StreamPriority, StreamState};
 
 fn pp_frame(enc: &mut HpackEncoder, stream_id: u32, promised_stream_id: u32, hdrs: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut blk = Vec::new();
     enc.encode_into(hdrs, &mut blk);
-    enc_frame(&Frame::PushPromise { stream_id, end_headers: true, promised_stream_id, header_block: &blk, pad_len: 0 })
-}
-
-fn feed_all(conn: &mut H2Connection, wire: &[u8]) {
-    super::common::feed_all(conn, wire, |_| {});
+    pp_f(stream_id, true, promised_stream_id, &blk)
 }
 
 fn push_and_feed(srv: &mut H2Connection, cli: &mut H2Connection, sid: u32, auth: &[u8], path: &[u8]) -> u32 {
@@ -116,21 +114,21 @@ fn server_push_full_e2e_get_head_info_data_trailers() {
     srv.send_response(pid_head, &[(b":status", b"200"), (b"content-length", b"100")], true, &mut s2c).unwrap();
     assert_eq!((srv.stream_state(pid_get), srv.stream_state(pid_head)), (StreamState::Closed, StreamState::Closed));
 
-    let mut pos = 0;
-    let (H2Event::InformationalResponse { stream_id: s, head: h }, n) = cli.feed_frame(&s2c[pos..]).unwrap() else { panic!("expected 103") };
-    assert_eq!((s, h.status, cli.stream_state(2)), (2, 103, StreamState::HalfClosedLocal));
-    pos += n;
-    let (H2Event::Response { stream_id: s, head: h, end_stream }, n) = cli.feed_frame(&s2c[pos..]).unwrap() else { panic!("expected 200") };
-    assert_eq!((s, h.status, end_stream), (2, 200, false));
-    pos += n;
-    let (H2Event::Data { stream_id: s, data, end_stream }, n) = cli.feed_frame(&s2c[pos..]).unwrap() else { panic!("expected DATA") };
-    assert_eq!((s, data, end_stream), (2, b"body{margin".as_slice(), false));
-    pos += n;
-    let (H2Event::Trailers { stream_id: s }, n) = cli.feed_frame(&s2c[pos..]).unwrap() else { panic!("expected Trailers") };
-    assert_eq!((s, cli.stream_state(2)), (2, StreamState::Closed));
-    pos += n;
-    let (H2Event::Response { stream_id: s, head: h, end_stream }, n) = cli.feed_frame(&s2c[pos..]).unwrap() else { panic!("expected HEAD 200") };
-    assert_eq!((s, h.status, end_stream, cli.stream_state(4), pos + n), (4, 200, true, StreamState::Closed, s2c.len()));
+    let (mut pos, mut step) = (0, 0u8);
+    while pos < s2c.len() {
+        let (ev, n) = cli.feed_frame(&s2c[pos..]).unwrap();
+        pos += n;
+        match (step, ev) {
+            (0, H2Event::InformationalResponse { stream_id: 2, head }) => assert_eq!((head.status, cli.stream_state(2)), (103, StreamState::HalfClosedLocal)),
+            (1, H2Event::Response { stream_id: 2, head, end_stream: false }) => assert_eq!(head.status, 200),
+            (2, H2Event::Data { stream_id: 2, data: b"body{margin", end_stream: false }) => {}
+            (3, H2Event::Trailers { stream_id: 2 }) => assert_eq!(cli.stream_state(2), StreamState::Closed),
+            (4, H2Event::Response { stream_id: 4, head, end_stream: true }) => assert_eq!((head.status, cli.stream_state(4)), (200, StreamState::Closed)),
+            other => panic!("unexpected step/event: {other:?}"),
+        }
+        step += 1;
+    }
+    assert_eq!(step, 5);
 
     send_resp_feed(&mut srv, &mut cli, sid, STATUS_200, true);
     assert_eq!((srv.active_stream_count(), cli.active_stream_count()), (0, 0));
@@ -145,7 +143,7 @@ fn server_push_continuation_splitting_and_client_cancel() {
     assert_eq!(pid, 2);
 
     let (mut saw_cont, mut saw_push) = (false, false);
-    super::common::feed_all(&mut cli, &s2c, |ev| match ev {
+    feed_all(&mut cli, &s2c, |ev| match ev {
         H2Event::ContinuationPending { stream_id } => {
             assert_eq!(stream_id, sid);
             saw_cont = true;
@@ -212,8 +210,7 @@ fn server_push_directional_and_reserved_stream_concurrency() {
     assert_eq!(srv.stream_state(2), StreamState::HalfClosedRemote);
 
     let mut blocked = Vec::new();
-    assert_eq!(srv.send_response(4, STATUS_200, false, &mut blocked), Err(H2Error::MaxConcurrentStreamsExceeded));
-    assert!(blocked.is_empty());
+    assert_eq!((srv.send_response(4, STATUS_200, false, &mut blocked), blocked.is_empty()), (Err(H2Error::MaxConcurrentStreamsExceeded), true));
 
     assert!(matches!(cli.feed_frame(&s2c).unwrap().0, H2Event::Response { stream_id: 2, end_stream: false, .. }));
     assert_eq!(cli.stream_state(2), StreamState::HalfClosedLocal);
@@ -285,8 +282,7 @@ fn server_push_priority_update_reorders_active_pushed_streams() {
     assert_eq!((p2, p4), (2, 4));
 
     for (pid, val, exp) in [(p4, b"u=0, i".as_slice(), StreamPriority::new(0, true)), (p2, b"u=6".as_slice(), StreamPriority::new(6, false))] {
-        let f = enc_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: pid, priority_field_value: val });
-        assert_eq!(srv.feed_frame(&f).unwrap().0, H2Event::PriorityUpdate { push: true, prioritized_element_id: pid, priority_field_value: val });
+        assert_eq!(srv.feed_frame(&prio_upd_f(true, pid, val)).unwrap().0, H2Event::PriorityUpdate { push: true, prioritized_element_id: pid, priority_field_value: val });
         assert_eq!(srv.stream_priority(pid), exp);
     }
 
@@ -296,12 +292,11 @@ fn server_push_priority_update_reorders_active_pushed_streams() {
     assert!(srv.set_stream_data_ready(p2, true) && srv.set_stream_data_ready(p4, true));
     assert_eq!(srv.next_writable_stream(), Some(p4));
 
-    srv.feed_frame(&enc_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: p2, priority_field_value: b"u=1, i" })).unwrap();
+    srv.feed_frame(&prio_upd_f(true, p2, b"u=1, i")).unwrap();
     assert_eq!(srv.stream_priority(p2), StreamPriority::new(1, true));
 
     let orig_s1 = srv.stream_priority(sid);
-    let f98 = enc_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: 98, priority_field_value: b"u=0" });
-    assert_eq!(srv.feed_frame(&f98).unwrap().0, H2Event::PriorityUpdate { push: true, prioritized_element_id: 98, priority_field_value: b"u=0" });
+    assert_eq!(srv.feed_frame(&prio_upd_f(true, 98, b"u=0")).unwrap().0, H2Event::PriorityUpdate { push: true, prioritized_element_id: 98, priority_field_value: b"u=0" });
     assert_eq!(encode_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: sid, priority_field_value: b"u=0" }, &mut Vec::new()), Err(H2Error::InvalidStreamId));
     assert_eq!(srv.stream_priority(sid), orig_s1);
 }
@@ -362,31 +357,26 @@ fn server_push_reserved_remote_cap_prevents_client_oom_and_reclaims_capacity() {
     cli.send_rst_stream(2, ErrorCode::Cancel, &mut Vec::new()).unwrap();
     assert_eq!(cli.active_stream_count(), 12);
 
-    let mut resp_blk = Vec::new();
-    enc.encode_into(STATUS_200, &mut resp_blk);
-    assert!(matches!(cli.feed_frame(&hdr_f(4, true, true, &resp_blk)).unwrap().0, H2Event::Response { stream_id: 4, end_stream: true, .. }));
+    assert!(matches!(cli.feed_frame(&hdr_f(4, true, true, &enc_headers(STATUS_200, 4096))).unwrap().0, H2Event::Response { stream_id: 4, end_stream: true, .. }));
     assert_eq!(cli.active_stream_count(), 11);
 
     for _ in 0..2 {
-        let raw = pp_frame(&mut enc, sid, next_pid, &get4(b"oom.example", b"/reclaimed.js"));
-        assert!(matches!(cli.feed_frame(&raw).unwrap().0, H2Event::PushPromise { promised_stream_id, .. } if promised_stream_id == next_pid));
+        assert!(matches!(cli.feed_frame(&pp_frame(&mut enc, sid, next_pid, &get4(b"oom.example", b"/reclaimed.js"))).unwrap().0, H2Event::PushPromise { promised_stream_id, .. } if promised_stream_id == next_pid));
         next_pid += 2;
     }
     assert_eq!(cli.active_stream_count(), 13);
 
-    let mut escalated = false;
-    for _ in 0..80 {
+    assert!((0..80).any(|_| {
         let raw = pp_frame(&mut enc, sid, next_pid, &get4(b"oom.example", b"/flood.js"));
         next_pid += 2;
         match cli.feed_frame(&raw).unwrap_err() {
-            H2Error::RapidResetLimitExceeded => {
-                escalated = true;
-                break;
+            H2Error::RapidResetLimitExceeded => true,
+            err => {
+                assert_eq!(err, H2Error::MaxConcurrentStreamsExceeded);
+                false
             }
-            err => assert_eq!(err, H2Error::MaxConcurrentStreamsExceeded),
         }
-    }
-    assert!(escalated);
+    }));
 }
 
 #[test]
@@ -444,7 +434,7 @@ fn server_push_reserved_stream_windows_sync_on_activation() {
     srv.send_response(p2, STATUS_200, false, &mut wire).unwrap();
     srv.send_response(p4, STATUS_200, false, &mut wire).unwrap();
     assert_eq!((srv.stream_send_window(p2), srv.stream_send_window(p4)), (Some(100_000), Some(100_500)));
-    feed_all(&mut cli, &wire);
+    feed_all(&mut cli, &wire, |_| {});
     assert_eq!((cli.stream_recv_window(p2), cli.stream_recv_window(p4)), (Some(100_000), Some(100_500)));
 }
 
@@ -472,8 +462,7 @@ fn server_push_reserved_local_rejects_window_update_and_detects_activation_overf
     assert_eq!(srv.send_response(p4, STATUS_200, false, &mut wire), Err(H2Error::WindowOverflow));
     assert!(wire.is_empty() && srv.stream_state(p4) == StreamState::ReservedLocal);
 
-    let mut cli2 = H2Connection::new(H2Config::new().with_role(marbhttp_h2::H2Role::Client).with_enable_push(true).with_require_preface(false));
-    let mut srv2 = H2Connection::new(H2Config::new().with_enable_push(true).with_require_preface(false));
+    let (mut cli2, mut srv2) = (H2Connection::new_client(H2Config::new().with_enable_push(true)), H2Connection::new(H2Config::new().with_enable_push(true)));
     exchange_settings(&mut cli2, &mut srv2, &[Setting { id: SettingId::EnablePush, value: 1 }]);
     let s1 = open_get_request(&mut cli2, &mut srv2, b"win2.example", b"/");
     let p6 = push_and_feed(&mut srv2, &mut cli2, s1, b"win2.example", b"/p6");

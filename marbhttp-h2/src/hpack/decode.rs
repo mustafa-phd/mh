@@ -350,12 +350,8 @@ impl HpackDecoder {
     #[inline(always)]
     fn account_evictions_for_insert(dynamic: &DynamicTable, dyn_priority_count: &mut u16, esz: usize) {
         let max_sz = dynamic.max_size();
-        if *dyn_priority_count > 0 {
-            if esz > max_sz {
-                *dyn_priority_count = 0;
-            } else if dynamic.size() + esz > max_sz {
-                Self::account_evictions_before(dynamic, dyn_priority_count, max_sz - esz);
-            }
+        if *dyn_priority_count > 0 && dynamic.size().saturating_add(esz) > max_sz {
+            Self::account_evictions_before(dynamic, dyn_priority_count, max_sz.saturating_sub(esz));
         }
     }
 
@@ -1142,18 +1138,12 @@ impl HpackDecoder {
                     (scratch.fast_req_valid, scratch.lazy_rk_packed, scratch.lazy_prov, scratch.lazy_hi_cl, scratch.lazy_flags) =
                         (false, fm.rk_packed, fm.prov, fm.hi_cl.map_or(u8::MAX, |c| c as u8), 1 | (u8::from(fm.hi_ok) << 1));
                     if can_cache && hpos <= BLOCK_HDR_MAX && bpos <= BLOCK_DEC_MAX && !(reads_dyn && ins_mask != 0) && (hpos <= 16 || ins_mask == 0) {
-                        if *hash_seed == 0 {
-                            *hash_seed = next_seed64();
-                        }
-                        let dkey = if reads_dyn { *dyn_gen } else { 0 };
                         let sig_slice = if hpos > 1 && hpos <= 16 && prev_pos > 0 { &block[..prev_pos] } else { block };
-                        let sig = wire_sig(sig_slice, dkey, *hash_seed);
-                        let ssig = if hpos > 1 && hpos <= 16 && ins_mask == 0 { shape_sig(block, hpos, &hdr_wire_off, &hdr_name_wlen, dkey, *hash_seed) } else { 0 };
-                        let seed = *hash_seed;
-                        if admit_or_init_sig(cache, last_dec_sig, sig, ssig, |c| Self::alloc_cache(c, seed), |dc| (&mut dc.slots.recent_sigs, &mut dc.slots.recent_pos)) {
+                        let ssig_fn = |dkey, seed| if hpos > 1 && hpos <= 16 && ins_mask == 0 { shape_sig(block, hpos, &hdr_wire_off, &hdr_name_wlen, dkey, seed) } else { 0 };
+                        if Self::try_admit_cache(cache, hash_seed, last_dec_sig, *dyn_gen, reads_dyn, sig_slice, ssig_fn) {
                             let freq = compute_fast_req(&ihdrs[..hpos], &ibuf[..bpos], fm.prov, fm.rk_packed, fm.hi_ok, fm.hi_cl);
                             (scratch.fast_req, scratch.fast_req_valid, scratch.lazy_flags) = (freq.unwrap_or(EMPTY_FAST_REQ), freq.is_some(), 0);
-                            let stamp = Self::cache_block_slot(
+                            scratch.block_stamp = Self::cache_block_slot(
                                 cache,
                                 *hash_seed,
                                 (block, &ibuf[..bpos], &ihdrs[..hpos]),
@@ -1161,7 +1151,6 @@ impl HpackDecoder {
                                 (reads_dyn, freq.is_some(), fm.max_nl, ni_mask, ins_mask),
                                 (hpos <= 16).then_some((&hdr_wire_off, &hdr_name_wlen, &hdr_meta)),
                             );
-                            scratch.block_stamp = stamp;
                         }
                     }
                     return Ok(());
@@ -1257,27 +1246,27 @@ impl HpackDecoder {
                         }
                     }
                 }
-                if !ni_overflow {
-                    if self.hash_seed == 0 {
-                        self.hash_seed = next_seed64();
-                    }
-                    let dkey = if reads_dyn { self.dyn_gen } else { 0 };
-                    let sig = wire_sig(block, dkey, self.hash_seed);
-                    let seed = self.hash_seed;
-                    if admit_or_init_sig(&mut self.cache, &mut self.last_dec_sig, sig, 0, |c| Self::alloc_cache(c, seed), |dc| (&mut dc.slots.recent_sigs, &mut dc.slots.recent_pos)) {
-                        let stamp = Self::cache_block_slot(
-                            &mut self.cache,
-                            seed,
-                            (block, scratch.buffer(), scratch.headers()),
-                            (self.dyn_gen, 0, 0, scratch.priority_val, EMPTY_FAST_REQ),
-                            (reads_dyn, false, max_nl, ni_mask, 0),
-                            None,
-                        );
-                        scratch.block_stamp = stamp;
-                    }
+                if !ni_overflow && Self::try_admit_cache(&mut self.cache, &mut self.hash_seed, &mut self.last_dec_sig, self.dyn_gen, reads_dyn, block, |_, _| 0) {
+                    scratch.block_stamp = Self::cache_block_slot(
+                        &mut self.cache,
+                        self.hash_seed,
+                        (block, scratch.buffer(), scratch.headers()),
+                        (self.dyn_gen, 0, 0, scratch.priority_val, EMPTY_FAST_REQ),
+                        (reads_dyn, false, max_nl, ni_mask, 0),
+                        None,
+                    );
                 }
             }
         }
         Ok(())
+    }
+
+    #[inline(always)]
+    fn try_admit_cache(cache: &mut Option<Box<DecCache>>, hash_seed: &mut u64, last_dec_sig: &mut u64, dyn_gen: u64, reads_dyn: bool, sig_slice: &[u8], ssig_fn: impl FnOnce(u64, u64) -> u64) -> bool {
+        if *hash_seed == 0 {
+            *hash_seed = next_seed64();
+        }
+        let (dkey, seed) = (if reads_dyn { dyn_gen } else { 0 }, *hash_seed);
+        admit_or_init_sig(cache, last_dec_sig, wire_sig(sig_slice, dkey, seed), ssig_fn(dkey, seed), |c| Self::alloc_cache(c, seed), |dc| (&mut dc.slots.recent_sigs, &mut dc.slots.recent_pos))
     }
 }

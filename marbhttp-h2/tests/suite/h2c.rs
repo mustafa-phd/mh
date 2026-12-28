@@ -1,9 +1,9 @@
 //! Consolidated `h2c` upgrade, `HTTP2-Settings`, and root-target boundary regression tests.
 
-use super::common::{assert_sink_too_small, b64url_no_pad, cli, data_f, enc_headers, encode_settings_b64, hdr_f, no_pref_srv, pf, root_req, send_req_feed, send_resp_feed, set_ack_f, set_f, upg_err, upg_ok, upg_req};
+use super::common::{assert_sink_too_small, b64url_no_pad, cli, data_f, enc_headers, encode_settings_b64, hdr_f, pf, post4, root_req, send_req_feed, send_resp_feed, set_ack_f, set_f, srv, upg_err, upg_ok, upg_req};
 use marbhttp_h2::{
     decode_base64url_no_pad, decode_http2_settings, encode_base64url_no_pad, encode_base64url_no_pad_into, encode_config_http2_settings, encode_http2_settings, encode_settings, parse_frame, Frame, FrameType, H2Config,
-    H2Connection, H2Error, H2Event, H2Role, RequestMethod, Setting, SettingId, SliceSink, StreamPriority, StreamState, CLIENT_PREFACE,
+    H2Connection, H2Error, H2Event, H2Role, RequestMethod, Setting, SettingId, SettingsIter, SliceSink, StreamPriority, StreamState, CLIENT_PREFACE,
 };
 use marbhttp_header_secure::{SecureConfig, SecureError};
 
@@ -66,10 +66,8 @@ fn h2c_head_method_and_local_settings_ack_state() {
     timed.send_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 64 }], &mut out).unwrap();
     assert_eq!((timed.next_timeout_us(), timed.poll_timers(7_000, &mut out)), (Some(7_000), Err(H2Error::SettingsTimeout)));
 
-    let mut bdp = H2Connection::new(
-        H2Config::new().with_require_preface(false).with_initial_connection_window_size(1_048_576).with_initial_window_size(65_535).with_bdp_auto_tune_stream_window(true).with_settings_ack_timeout_us(5_000),
-    );
-    bdp.feed_frame(&hdr_f(1, false, true, &enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"bdp.example"), (b":path", b"/upload")], 0))).unwrap();
+    let mut bdp = H2Connection::new(H2Config::new().with_initial_connection_window_size(1_048_576).with_initial_window_size(65_535).with_bdp_auto_tune_stream_window(true).with_settings_ack_timeout_us(5_000));
+    bdp.feed_frame(&hdr_f(1, false, true, &enc_headers(&post4(b"bdp.example", b"/upload"), 0))).unwrap();
     out.clear();
     bdp.send_bdp_ping(10_000, *b"BDPPROBE", &mut out).unwrap();
     let chunk = vec![b'x'; 16_000];
@@ -101,7 +99,7 @@ fn frame_type_lut_single_parse_feed_into_and_h2c_max_target_zero_parity() {
     }
     assert_eq!((FrameType::from_u8(0x0), FrameType::from_u8(0x11), FrameType::from_u8(0xfe)), (FrameType::Data, FrameType::PriorityUpdatePush, FrameType::Unknown(0xfe)));
 
-    let (mut conn, settings) = (no_pref_srv(), set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 64 }]));
+    let (mut conn, settings) = (srv(), set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 64 }]));
     let err = conn.feed_frame_into(&settings, &mut SliceSink::new(&mut [0u8; 4])).unwrap_err();
     assert_eq!((err.error, err.consumed, err.written), (H2Error::BufferTooSmall, 0, 0));
     let out = conn.feed_frame_into(&settings, &mut SliceSink::new(&mut [0u8; 16])).unwrap();
@@ -212,22 +210,22 @@ fn h2c_root_target_method_preservation_and_role_gating() {
 
 #[test]
 fn h2c_root_target_malformed_upgrade_headers_and_scheme_rules() {
-    let invalid_h2c: &[(&[u8], H2Error)] = &[
-        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
-        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
-        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c, h2\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
-        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
-        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
-        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\r\n", H2Error::InvalidH2cUpgrade),
-        (b"GET / HTTP/1.0\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
-        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nTransfer-Encoding: chunked\r\n\r\n", H2Error::InvalidH2cUpgrade),
-        (b"GET / HTTP/1.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::HeaderSecurity(SecureError::MissingHost)),
-        (b"GET / HTTP/1.1\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::HeaderSecurity(SecureError::BareLineEnding)),
-        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\n", H2Error::Incomplete),
-        (b"GET https://secure.example/ HTTP/1.1\r\nHost: secure.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", H2Error::InvalidH2cUpgrade),
-    ];
-    for &(raw, expected) in invalid_h2c {
-        assert_eq!(upg_err(H2Config::new(), raw), expected);
+    let mk = |head: &str, hdrs: &str| format!("{head}\r\n{hdrs}\r\n\r\n").into_bytes();
+    for (raw, expected) in [
+        (mk("GET / HTTP/1.1", "Host: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABk"), H2Error::InvalidH2cUpgrade),
+        (mk("GET / HTTP/1.1", "Host: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2\r\nHTTP2-Settings: AAMAAABk"), H2Error::InvalidH2cUpgrade),
+        (mk("GET / HTTP/1.1", "Host: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c, h2\r\nHTTP2-Settings: AAMAAABk"), H2Error::InvalidH2cUpgrade),
+        (mk("GET / HTTP/1.1", "Host: ex.com\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk"), H2Error::InvalidH2cUpgrade),
+        (mk("GET / HTTP/1.1", "Host: ex.com\r\nConnection: HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk"), H2Error::InvalidH2cUpgrade),
+        (mk("GET / HTTP/1.1", "Host: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c"), H2Error::InvalidH2cUpgrade),
+        (mk("GET / HTTP/1.0", "Host: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk"), H2Error::InvalidH2cUpgrade),
+        (root_req("GET", "ex.com", "AAMAAABk", "Transfer-Encoding: chunked\r\n"), H2Error::InvalidH2cUpgrade),
+        (mk("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk"), H2Error::HeaderSecurity(SecureError::MissingHost)),
+        (b"GET / HTTP/1.1\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n".to_vec(), H2Error::HeaderSecurity(SecureError::BareLineEnding)),
+        (b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\n".to_vec(), H2Error::Incomplete),
+        (upg_req("GET", "https://secure.example/", "secure.example", "AAMAAABk", ""), H2Error::InvalidH2cUpgrade),
+    ] {
+        assert_eq!(upg_err(H2Config::new(), &raw), expected);
     }
     assert_eq!(upg_err(H2Config::new(), &root_req("GET", "bad host", "AAMAAABk", "")), H2Error::HeaderSecurity(SecureError::MalformedHost));
     assert_eq!(upg_err(H2Config::new(), &root_req("GET", "ex.com", "AAMAAABk", "Host: ex.com\r\n")), H2Error::HeaderSecurity(SecureError::DuplicateHost));
@@ -375,43 +373,25 @@ fn h2c_client_base64url_and_http2_settings_encode_roundtrip_and_rollback() {
 
     assert_sink_too_small(3, |s| encode_base64url_no_pad_into(b"abc", s));
 
-    let settings = [
-        (SettingId::HeaderTableSize, 2048),
-        (SettingId::EnablePush, 0),
-        (SettingId::MaxConcurrentStreams, 64),
-        (SettingId::InitialWindowSize, 131_072),
-        (SettingId::MaxFrameSize, 32_768),
-        (SettingId::Unknown(0xF001), 99),
-    ]
-    .map(|(id, value)| Setting { id, value });
+    use SettingId::*;
+    let settings = [(HeaderTableSize, 2048), (EnablePush, 0), (MaxConcurrentStreams, 64), (InitialWindowSize, 131_072), (MaxFrameSize, 32_768), (Unknown(0xF001), 99)].map(|(id, value)| Setting { id, value });
     let mut encoded = Vec::new();
     let written = encode_http2_settings(&settings, &mut encoded).unwrap();
     assert_eq!((written, encoded.len(), encoded.contains(&b'=')), (settings.len() * 8, written, false));
 
-    let parse_raw_settings = |raw: &[u8]| -> Vec<Setting> {
-        assert_eq!(raw.len() % 6, 0);
-        raw.as_chunks::<6>().0.iter().map(|c| Setting { id: SettingId::from_u16(u16::from_be_bytes([c[0], c[1]])), value: u32::from_be_bytes([c[2], c[3], c[4], c[5]]) }).collect()
-    };
-
-    let mut decoded_raw = Vec::new();
+    let (mut decoded_raw, mut empty_out) = (Vec::new(), Vec::new());
     decode_http2_settings(&encoded, 16_384, &mut decoded_raw).unwrap();
-    assert_eq!(parse_raw_settings(&decoded_raw).as_slice(), settings.as_slice());
-
-    let mut empty_out = Vec::new();
+    assert_eq!(SettingsIter::new(&decoded_raw).map(Result::unwrap).collect::<Vec<_>>(), settings);
     assert_eq!(encode_http2_settings(&[], &mut empty_out), Ok(0));
     decoded_raw.clear();
     decode_http2_settings(&empty_out, 16_384, &mut decoded_raw).unwrap();
     assert!(decoded_raw.is_empty());
 
-    for (id, value, expected) in [
-        (SettingId::EnablePush, 2, H2Error::ProtocolError),
-        (SettingId::InitialWindowSize, 0x8000_0000, H2Error::FlowControlError),
-        (SettingId::MaxFrameSize, 16_383, H2Error::ProtocolError),
-        (SettingId::MaxFrameSize, 16_777_216, H2Error::ProtocolError),
-    ] {
+    for (id, value, expected) in
+        [(EnablePush, 2, H2Error::ProtocolError), (InitialWindowSize, 0x8000_0000, H2Error::FlowControlError), (MaxFrameSize, 16_383, H2Error::ProtocolError), (MaxFrameSize, 16_777_216, H2Error::ProtocolError)]
+    {
         let mut out = b"keep:".to_vec();
-        assert_eq!(encode_http2_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 10 }, Setting { id, value }], &mut out), Err(expected));
-        assert_eq!(out, b"keep:");
+        assert_eq!((encode_http2_settings(&[Setting { id: MaxConcurrentStreams, value: 10 }, Setting { id, value }], &mut out), out.as_slice()), (Err(expected), b"keep:".as_slice()));
     }
 
     assert_sink_too_small(12, |s| encode_http2_settings(&settings[..2], s));
@@ -429,12 +409,8 @@ fn h2c_client_base64url_and_http2_settings_encode_roundtrip_and_rollback() {
     assert_eq!(encode_config_http2_settings(&cfg, &mut cfg_b64).unwrap(), cfg_b64.len());
     decoded_raw.clear();
     decode_http2_settings(&cfg_b64, 16_384, &mut decoded_raw).unwrap();
-    let decoded_settings = parse_raw_settings(&decoded_raw);
-    for s in settings[..5].iter().copied().chain([
-        Setting { id: SettingId::MaxHeaderListSize, value: 32_768 },
-        Setting { id: SettingId::EnableConnectProtocol, value: 1 },
-        Setting { id: SettingId::NoRfc7540Priorities, value: 1 },
-    ]) {
+    let decoded_settings: Vec<_> = SettingsIter::new(&decoded_raw).map(Result::unwrap).collect();
+    for s in settings[..5].iter().copied().chain([Setting { id: MaxHeaderListSize, value: 32_768 }, Setting { id: EnableConnectProtocol, value: 1 }, Setting { id: NoRfc7540Priorities, value: 1 }]) {
         assert!(decoded_settings.contains(&s));
     }
 }
@@ -502,7 +478,7 @@ fn h2c_client_upgrade_errors_and_transactional_sink_rollback() {
     for cap in [0usize, 10, CLIENT_PREFACE.len(), CLIENT_PREFACE.len() + 8] {
         assert_sink_too_small(cap, |s| H2Connection::from_client_h2c_upgrade(H2Config::new(), s).map(|(_, n)| n));
     }
-    let (mut seeded, n) = H2Connection::from_client_h2c_upgrade_with_seed(H2Config::new().with_require_preface(false), 0x1234_5678_9ABC_DEF0, &mut out).unwrap();
+    let (mut seeded, n) = H2Connection::from_client_h2c_upgrade_with_seed(H2Config::new(), 0x1234_5678_9ABC_DEF0, &mut out).unwrap();
     assert!(n > CLIENT_PREFACE.len() && seeded.stream_state(1) == StreamState::HalfClosedLocal);
     assert_eq!(seeded.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"seed.example"), (b":path", b"/")], true, &mut Vec::new()).unwrap(), 3);
 }

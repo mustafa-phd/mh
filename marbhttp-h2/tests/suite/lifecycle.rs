@@ -1,30 +1,22 @@
-use super::common::{data_f, pf, ping_f, req_f, STATUS_200};
+use super::common::{assert_sink_too_small, data_f, pf, ping_f, req_f, STATUS_200};
 use marbhttp_h2::{ErrorCode, ErrorScope, Frame, H2Config, H2Connection, H2Error, H2Event, SliceSink};
-
-fn ping_frame(opaque: u8) -> Vec<u8> {
-    ping_f(false, [opaque; 8])
-}
-
-fn req_headers(sid: u32, end_stream: bool) -> Vec<u8> {
-    req_f(sid, b"GET", b"/", end_stream)
-}
 
 fn ping_at(conn: &mut H2Connection, t: u64, opaque: u8, out: &mut Vec<u8>) {
     conn.record_activity(t);
-    conn.feed_frame_into(&ping_frame(opaque), out).unwrap();
+    conn.feed_frame_into(&ping_f(false, [opaque; 8]), out).unwrap();
 }
 
 #[test]
 fn ping_strike_enforcement_active_stream_and_goaway_debug_data() {
     let mut srv = H2Connection::new(H2Config::new().with_keep_alive_min_ping_interval_us(300_000_000).with_keep_alive_max_ping_strikes(2));
-    srv.feed_frame(&req_headers(1, false)).unwrap();
+    srv.feed_frame(&req_f(1, b"GET", b"/", false)).unwrap();
     let mut out = Vec::new();
     for (t, id) in [(1_000_000_000, 1), (1_300_000_000, 2), (1_310_000_000, 3), (1_320_000_000, 4)] {
         ping_at(&mut srv, t, id, &mut out);
     }
     out.clear();
     srv.record_activity(1_330_000_000);
-    let fe = srv.feed_frame_into(&ping_frame(5), &mut out).unwrap_err();
+    let fe = srv.feed_frame_into(&ping_f(false, [5; 8]), &mut out).unwrap_err();
     assert_eq!((fe.error, fe.error.error_code(), fe.error.scope()), (H2Error::PingStrikeLimitExceeded, ErrorCode::EnhanceYourCalm, ErrorScope::Connection));
     assert_eq!(pf(&out).0, Frame::GoAway { last_stream_id: 1, error_code: ErrorCode::EnhanceYourCalm, debug_data: b"too_many_pings" });
 }
@@ -34,22 +26,22 @@ fn ping_strike_idle_2h_minimum_and_permit_without_stream() {
     let mut srv = H2Connection::new(H2Config::new().with_keep_alive_min_ping_interval_us(60_000_000).with_keep_alive_max_ping_strikes(1));
     for (t, id) in [(10_000_000, 1), (10_000_000 + 3_600_000_000, 2)] {
         srv.record_activity(t);
-        srv.feed_frame(&ping_frame(id)).unwrap();
+        srv.feed_frame(&ping_f(false, [id; 8])).unwrap();
     }
     srv.record_activity(10_000_000 + 7_200_000_000);
-    assert_eq!(srv.feed_frame(&ping_frame(3)), Err(H2Error::PingStrikeLimitExceeded));
+    assert_eq!(srv.feed_frame(&ping_f(false, [3; 8])), Err(H2Error::PingStrikeLimitExceeded));
 
     let mut srv2 = H2Connection::new(H2Config::new().with_keep_alive_min_ping_interval_us(60_000_000).with_keep_alive_permit_without_stream(true).with_keep_alive_max_ping_strikes(0));
     srv2.record_activity(10_000_000);
-    srv2.feed_frame(&ping_frame(1)).unwrap();
+    srv2.feed_frame(&ping_f(false, [1; 8])).unwrap();
     srv2.record_activity(70_000_000);
-    assert_eq!(srv2.feed_frame(&ping_frame(2)).unwrap().0, H2Event::Ping { ack: false, opaque_data: [2; 8] });
+    assert_eq!(srv2.feed_frame(&ping_f(false, [2; 8])).unwrap().0, H2Event::Ping { ack: false, opaque_data: [2; 8] });
 }
 
 #[test]
 fn ping_strike_outbound_headers_data_reset_and_bounded_sink_and_bypass() {
     let mut srv = H2Connection::new(H2Config::new().with_keep_alive_min_ping_interval_us(300_000_000).with_keep_alive_max_ping_strikes(1));
-    srv.feed_frame(&req_headers(1, false)).unwrap();
+    srv.feed_frame(&req_f(1, b"GET", b"/", false)).unwrap();
     let mut out = Vec::new();
     ping_at(&mut srv, 1_000_000, 1, &mut out);
     ping_at(&mut srv, 2_000_000, 2, &mut out);
@@ -59,7 +51,7 @@ fn ping_strike_outbound_headers_data_reset_and_bounded_sink_and_bypass() {
     ping_at(&mut srv, 4_000_000, 4, &mut out);
 
     srv.record_activity(5_000_000);
-    let fe = srv.feed_frame_into(&ping_frame(5), &mut SliceSink::new(&mut [0u8; 20])).unwrap_err();
+    let fe = srv.feed_frame_into(&ping_f(false, [5; 8]), &mut SliceSink::new(&mut [0u8; 20])).unwrap_err();
     assert_eq!((fe.error, fe.written), (H2Error::PingStrikeLimitExceeded, 0));
     out.clear();
     assert_eq!(srv.drain_pending_into(&mut out), Ok(31));
@@ -74,9 +66,9 @@ fn ping_strike_outbound_headers_data_reset_and_bounded_sink_and_bypass() {
 fn connection_idle_rotation_cancels_on_stream_and_rearms_on_close() {
     let (mut srv, mut out) = (H2Connection::new(H2Config::new().with_max_connection_idle_us(5_000_000)), Vec::new());
     assert_eq!((srv.poll_timers(1_000_000, &mut out), srv.next_timeout_us()), (Ok(0), Some(6_000_000)));
-    srv.feed_frame(&req_headers(1, true)).unwrap();
+    srv.feed_frame(&req_f(1, b"GET", b"/", true)).unwrap();
     assert_eq!((srv.next_timeout_us(), srv.poll_timers(10_000_000, &mut out), out.is_empty()), (None, Ok(0), true));
-    srv.send_response(1, &[(b":status", b"200")], true, &mut out).unwrap();
+    srv.send_response(1, STATUS_200, true, &mut out).unwrap();
     assert_eq!((srv.active_stream_count(), srv.next_timeout_us()), (0, Some(15_000_000)));
     out.clear();
     assert_eq!(srv.poll_timers(15_000_000, &mut out), Ok(17));
@@ -94,7 +86,7 @@ fn connection_max_age_two_phase_rotation_jitter_and_grace_expiry() {
     }
     let cfg = H2Config::new().with_max_connection_age_us(10_000_000).with_max_connection_age_jitter_pct(0).with_max_connection_age_grace_us(3_000_000).with_graceful_shutdown_timeout_us(1_000_000);
     let (mut srv, mut out) = (H2Connection::new(cfg), Vec::new());
-    srv.feed_frame(&req_headers(1, false)).unwrap();
+    srv.feed_frame(&req_f(1, b"GET", b"/", false)).unwrap();
     assert_eq!((srv.poll_timers(1_000_000, &mut out), srv.next_timeout_us()), (Ok(0), Some(11_000_000)));
     assert_eq!(srv.poll_timers(11_000_000, &mut out), Ok(34));
     let (f1, n1) = pf(&out);
@@ -111,9 +103,9 @@ fn connection_max_age_two_phase_rotation_jitter_and_grace_expiry() {
 fn connection_rotation_grace_clears_on_drain_rollback_and_manual_override() {
     let cfg = H2Config::new().with_max_connection_age_us(10_000_000).with_max_connection_age_jitter_pct(0).with_max_connection_age_grace_us(5_000_000);
     let (mut srv, mut out) = (H2Connection::new(cfg), Vec::new());
-    srv.feed_frame(&req_headers(1, true)).unwrap();
+    srv.feed_frame(&req_f(1, b"GET", b"/", true)).unwrap();
     srv.poll_timers(1_000_000, &mut out).unwrap();
-    assert_eq!(srv.poll_timers(11_000_000, &mut SliceSink::new(&mut [0u8; 10])), Err(H2Error::BufferTooSmall));
+    assert_sink_too_small(10, |sk| srv.poll_timers(11_000_000, sk));
     assert_eq!((srv.local_goaway_last_stream_id(), srv.next_timeout_us()), (None, Some(11_000_000)));
 
     srv.poll_timers(11_000_000, &mut out).unwrap();
@@ -141,17 +133,17 @@ fn idle_refresh_monotonic_clock_ping_strike_reset_and_shutdown_rollback() {
     srv.record_activity(2_000_000);
     assert_eq!((srv.next_timeout_us(), srv.poll_timers(8_000_000, &mut Vec::new())), (Some(9_000_000), Ok(0)));
 
-    let mut ping_srv = H2Connection::new(H2Config::new().with_require_preface(false).with_keep_alive_min_ping_interval_us(1_000_000).with_keep_alive_permit_without_stream(true).with_keep_alive_max_ping_strikes(1));
+    let mut ping_srv = H2Connection::new(H2Config::new().with_keep_alive_min_ping_interval_us(1_000_000).with_keep_alive_permit_without_stream(true).with_keep_alive_max_ping_strikes(1));
     let mut out = Vec::new();
     for t in [1_000_000, 1_100_000, 3_000_000, 3_100_000] {
         ping_at(&mut ping_srv, t, 1, &mut out);
     }
     ping_srv.record_activity(3_200_000);
-    assert_eq!(ping_srv.feed_frame_into(&ping_frame(1), &mut out).unwrap_err().error, H2Error::PingStrikeLimitExceeded);
+    assert_eq!(ping_srv.feed_frame_into(&ping_f(false, [1; 8]), &mut out).unwrap_err().error, H2Error::PingStrikeLimitExceeded);
 
     let mut sd_srv = H2Connection::new(H2Config::new().with_max_connection_idle_us(5_000_000).with_max_connection_age_us(10_000_000).with_max_connection_age_jitter_pct(0));
     sd_srv.record_activity(1_000_000);
-    assert_eq!(sd_srv.begin_graceful_shutdown(*b"rollbk01", &mut SliceSink::new(&mut [0u8; 20])), Err(H2Error::BufferTooSmall));
+    assert_sink_too_small(20, |sk| sd_srv.begin_graceful_shutdown(*b"rollbk01", sk));
     assert_eq!((sd_srv.local_goaway_last_stream_id(), sd_srv.next_timeout_us()), (None, Some(6_000_000)));
     out.clear();
     assert_eq!(sd_srv.begin_graceful_shutdown(*b"rollbk01", &mut out), Ok(34));
@@ -179,7 +171,7 @@ fn deterministic_connection_age_jitter_with_seed() {
 
 #[test]
 fn auto_bdp_does_not_poison_epoch0_timers_or_wedge_on_bounded_sink() {
-    let cfg = H2Config::new().with_require_preface(false).with_bdp_max_window_size(1_048_576).with_max_connection_idle_us(5_000_000).with_max_connection_age_us(20_000_000).with_max_connection_age_jitter_pct(0);
+    let cfg = H2Config::new().with_bdp_max_window_size(1_048_576).with_max_connection_idle_us(5_000_000).with_max_connection_age_us(20_000_000).with_max_connection_age_jitter_pct(0);
     let (mut srv, mut out) = (H2Connection::new(cfg), Vec::new());
     srv.feed_frame_into(&req_f(1, b"POST", b"/stream", false), &mut out).unwrap();
     assert_eq!(srv.next_timeout_us(), None);
