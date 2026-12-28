@@ -71,39 +71,33 @@ fn gen_http1(rng: &mut Rng, resp: bool, out: &mut Vec<u8>) {
         (b"Cache-Control", b"no-store"),
         (b"X-Id", b"42"),
     ];
+    let eol = match rng.below(12) {
+        0 => &b"\n"[..],
+        1 if !resp => b"\r",
+        _ => b"\r\n",
+    };
     if resp {
-        let (eol, &(code, reason)) = (if rng.below(12) == 0 { &b"\n"[..] } else { b"\r\n" }, rng.pick(C));
+        let &(code, reason) = rng.pick(C);
         push_all(out, &[if rng.below(4) == 0 { &b"HTTP/1.0 "[..] } else { b"HTTP/1.1 " }, code, b" ", reason, eol]);
-        for _ in 0..rng.below(4) {
-            let &(k, v) = rng.pick(SH);
-            push_all(out, &[k, b": ", v, eol]);
-        }
-        out.extend_from_slice(eol);
     } else {
-        let (sp, eol) = (
-            if rng.below(10) == 0 { &b"\t"[..] } else { b" " },
-            match rng.below(12) {
-                0 => &b"\n"[..],
-                1 => b"\r",
-                _ => b"\r\n",
-            },
-        );
+        let sp = if rng.below(10) == 0 { &b"\t"[..] } else { b" " };
         push_all(out, &[*rng.pick(M), sp, *rng.pick(T), sp, *rng.pick(V), eol]);
-        for _ in 0..1 + rng.below(5) {
-            let &(k, v) = rng.pick(RH);
-            if rng.below(12) == 0 {
-                out.push(if rng.below(2) == 0 { b' ' } else { b'\t' });
-            }
-            out.extend_from_slice(k);
-            if rng.below(12) == 0 {
-                out.push(b' ');
-            }
-            push_all(out, &[b": ", v, eol]);
+    }
+    let (hdrs, count) = if resp { (SH, rng.below(4)) } else { (RH, 1 + rng.below(5)) };
+    for _ in 0..count {
+        let &(k, v) = rng.pick(hdrs);
+        if !resp && rng.below(12) == 0 {
+            out.push(if rng.below(2) == 0 { b' ' } else { b'\t' });
         }
-        out.extend_from_slice(eol);
-        if rng.below(6) == 0 {
-            out.extend_from_slice(b"GET /smug HTTP/1.1\r\nHost: b\r\n\r\n");
+        out.extend_from_slice(k);
+        if !resp && rng.below(12) == 0 {
+            out.push(b' ');
         }
+        push_all(out, &[b": ", v, eol]);
+    }
+    out.extend_from_slice(eol);
+    if !resp && rng.below(6) == 0 {
+        out.extend_from_slice(b"GET /smug HTTP/1.1\r\nHost: b\r\n\r\n");
     }
 }
 
@@ -126,13 +120,11 @@ fn gen_structured(rng: &mut Rng, kind: u8, seeds: &[&[u8]], out: &mut Vec<u8>) {
                 } else {
                     let _ = std::io::Write::write_fmt(out, format_args!("{sz:x}"));
                 }
-                out.extend_from_slice(rng.pick(EXTS));
-                out.extend_from_slice(eol);
+                push_all(out, &[*rng.pick(EXTS), eol]);
                 out.extend(std::iter::repeat_n(b'x', if rng.below(10) == 0 { sz.saturating_sub(1) } else { sz }));
                 out.extend_from_slice(eol);
             }
-            out.extend_from_slice(b"0");
-            out.extend_from_slice(eol);
+            push_all(out, &[b"0", eol]);
             if rng.below(3) == 0 {
                 out.extend_from_slice(rng.pick(TRLS));
             }
@@ -170,9 +162,7 @@ fn gen_structured(rng: &mut Rng, kind: u8, seeds: &[&[u8]], out: &mut Vec<u8>) {
                         _ => b"\x00\x00\x00\x00",
                     };
                     let l = pl.len() as u32;
-                    out.extend_from_slice(&[(l >> 16) as u8, (l >> 8) as u8, l as u8, ft, fl]);
-                    out.extend_from_slice(&sid.to_be_bytes());
-                    out.extend_from_slice(pl);
+                    push_all(out, &[&[(l >> 16) as u8, (l >> 8) as u8, l as u8, ft, fl], &sid.to_be_bytes(), pl]);
                 }
             } else {
                 if rng.below(3) == 0 {

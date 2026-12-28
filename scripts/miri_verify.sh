@@ -207,34 +207,34 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body-secure/streaming_secure_std" -p marbhttp-body-secure --test streaming_secure -- \
         std_secure_tests::secure_writers_ndjson_decompression_caps_and_std_timeout_body
     run_miri "marbhttp-body-secure/std_body_trait" -p marbhttp-body-secure --test body_trait
-    run_miri "marbhttp-h2/sched" --no-default-features -p marbhttp-h2 --test sched
-    run_miri "marbhttp-h2/conn_quick" --no-default-features -p marbhttp-h2 --test conn -- \
-        inbound_2xx_connect_cl_outbound_secure_config_and_bdp_clamp \
-        extended_connect_capsule_send_feed_and_reset_cleanup
-    run_miri "marbhttp-h2/capsule_quick" --no-default-features -p marbhttp-h2 --test capsule -- \
-        capsule_half_closed_local_eof_complete_and_split
-    run_miri "marbhttp-h2/extensions_quick" --no-default-features -p marbhttp-h2 --test extensions -- \
-        extension_frame_register_unregister_dispatch_and_send_validation
-    run_miri "marbhttp-h2/lifecycle_quick" --no-default-features -p marbhttp-h2 --test lifecycle -- \
-        ping_strike_enforcement_active_stream_and_goaway_debug_data
-    run_miri "marbhttp-h2/api_gaps_quick" --no-default-features -p marbhttp-h2 --test api_gaps -- \
-        split_push_promise_with_continuation_hpack_sync
-    run_miri "marbhttp-h2/hpack_quick" --no-default-features -p marbhttp-h2 --test hpack -- \
-        dynamic_table_set_max_size_and_decoder_protocol_max_table_size \
-        hpack_decode_mixed_literal_before_dynamic_indexed \
-        hpack_encode_never_indexed_flushes_pending_dynamic_table_size_updates \
-        hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks \
-        hpack_stale_lazy_flags_reset_across_all_decode_paths \
-        hpack_tx_pending_wraparound_clears_real_table_and_rolls_back_atomically
-    run_miri "marbhttp-h2/h2c_quick" --no-default-features -p marbhttp-h2 --test h2c -- \
-        static_table_single_rodata_buffer_and_fused_h2c_settings
+    run_miri "marbhttp-h2/sched" --no-default-features -p marbhttp-h2 --test suite -- sched::
+    run_miri "marbhttp-h2/conn_quick" --no-default-features -p marbhttp-h2 --test suite -- \
+        conn::inbound_2xx_connect_cl_outbound_secure_config_and_bdp_clamp \
+        conn::extended_connect_capsule_send_feed_and_reset_cleanup
+    run_miri "marbhttp-h2/capsule_quick" --no-default-features -p marbhttp-h2 --test suite -- \
+        capsule::capsule_half_closed_local_eof_complete_and_split
+    run_miri "marbhttp-h2/extensions_quick" --no-default-features -p marbhttp-h2 --test suite -- \
+        extensions::extension_frame_register_unregister_dispatch_and_send_validation
+    run_miri "marbhttp-h2/lifecycle_quick" --no-default-features -p marbhttp-h2 --test suite -- \
+        lifecycle::ping_strike_enforcement_active_stream_and_goaway_debug_data
+    run_miri "marbhttp-h2/api_gaps_quick" --no-default-features -p marbhttp-h2 --test suite -- \
+        api_gaps::split_push_promise_with_continuation_hpack_sync
+    run_miri "marbhttp-h2/hpack_quick" --no-default-features -p marbhttp-h2 --test suite -- \
+        hpack::dynamic_table_set_max_size_and_decoder_protocol_max_table_size \
+        hpack::hpack_decode_mixed_literal_before_dynamic_indexed \
+        hpack::hpack_encode_never_indexed_flushes_pending_dynamic_table_size_updates \
+        hpack::hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks \
+        hpack::hpack_stale_lazy_flags_reset_across_all_decode_paths \
+        hpack::hpack_tx_pending_wraparound_clears_real_table_and_rolls_back_atomically
+    run_miri "marbhttp-h2/h2c_quick" --no-default-features -p marbhttp-h2 --test suite -- \
+        h2c::static_table_single_rodata_buffer_and_fused_h2c_settings
     run_miri "marbhttp-h2/suite_quick" --no-default-features -p marbhttp-h2 --test suite -- \
         rfc7541_c1_to_c6_vectors_and_huffman_limits \
         rfc7838_altsvc_and_rfc8336_origin_frame_codec \
         rfc7838_altsvc_and_rfc8336_origin_conn_apis_and_flood_guards
-    run_miri "marbhttp-h2/server_push_quick" --no-default-features -p marbhttp-h2 --test server_push -- \
-        server_push_disabled_by_default_for_security \
-        server_push_full_e2e_get_head_info_data_trailers
+    run_miri "marbhttp-h2/server_push_quick" --no-default-features -p marbhttp-h2 --test suite -- \
+        server_push::server_push_disabled_by_default_for_security \
+        server_push::server_push_full_e2e_get_head_info_data_trailers
     run_miri "marbhttp-h3/qpack_quick" --no-default-features -p marbhttp-h3 --test qpack -- \
         qpack_security::p0_provenance_lane_overflow_17_to_24_headers_all_fast_paths \
         qpack_security::qpack_cache_detects_single_byte_diff_beyond_byte_40 \

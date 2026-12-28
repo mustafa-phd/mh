@@ -365,18 +365,12 @@ pub fn chumsky_uri_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<E
         .then_ignore(end())
 }
 pub fn chumsky_range_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>> {
+    fn score_range(s: Option<&[u8]>, e: Option<&[u8]>) -> usize {
+        let _ = black_box((parse_u64_opt(s), parse_u64_opt(e)));
+        1
+    }
     let (digits, ows) = (cf1!(|b: u8| b.is_ascii_digit()), any().filter(|&b: &u8| is_ows(b)).repeated());
-    let spec = digits
-        .then_ignore(just(b'-'))
-        .then(digits.or_not())
-        .map(|(s, e)| {
-            let _ = black_box((parse_u64_opt(Some(s)), parse_u64_opt(e)));
-            1usize
-        })
-        .or(just(b'-').ignore_then(digits).map(|e| {
-            let _ = black_box((None::<u64>, parse_u64_opt(Some(e))));
-            1usize
-        }));
+    let spec = digits.then_ignore(just(b'-')).then(digits.or_not()).map(|(s, e)| score_range(Some(s), e)).or(just(b'-').ignore_then(digits).map(|e| score_range(None, Some(e))));
     just(b"bytes=").ignore_then(spec.then(ows.then_ignore(just(b',')).then_ignore(ows).ignore_then(spec).repeated().count())).then_ignore(end()).map(|(first, rest)| first + rest)
 }
 
