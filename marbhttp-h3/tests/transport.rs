@@ -1497,3 +1497,91 @@ fn p2_fdeb63ea_uni_stream_stopped_on_critical_stream_emits_connection_close() {
         assert_eq!(tr.closed, vec![H3ErrorCode::ClosedCriticalStream], "critical uni stream {crit_id} must emit CONNECTION_CLOSE");
     }
 }
+
+#[test]
+fn unified_bidi_table_reprioritizes_without_ext_and_cleans_up() {
+    let (mut drv, mut tr) = drv_tr(srv());
+    let mut ctrl_wire = Vec::new();
+    let cli_c = cli();
+    cli_c.encode_local_control_stream(&mut ctrl_wire).unwrap();
+    cli_c.encode_priority_update(false, 4, b"u=1", &mut ctrl_wire).unwrap();
+    // Stall bidi writes so streams 0 and 4 queue in the unified BidiStreamTable.
+    tr.stall_bidi = true;
+    drv.send_response(&mut tr, 0, &[(b":status", b"200")], None, true).unwrap();
+    drv.send_response(&mut tr, 4, &[(b":status", b"200")], None, true).unwrap();
+    // Feed peer control stream with PRIORITY_UPDATE elevating stream 4 to urgency 1.
+    feed_uni_ok(&mut drv, &mut tr, 2, &ctrl_wire, false).unwrap();
+    tr.stall_bidi = false;
+    drv.flush_pending(&mut tr).unwrap();
+    // Stream 4 (urgency 1) must be flushed before stream 0 (default urgency 3).
+    assert_eq!(tr.bidi.len(), 2);
+    assert_eq!(tr.bidi[0].0, 4);
+    assert_eq!(tr.bidi[1].0, 0);
+}
+
+#[cfg(feature = "tokio-quiche")]
+#[test]
+fn tokio_quiche_poll_readable_isolates_single_stream_error_and_keeps_connection_alive() {
+    use marbhttp_h3::TokioQuicheTransport;
+    let (mut pair, mut cdrv, mut sdrv) = setup_loopback_h3(H3Config::new(), false);
+    let mut scratch = [0u8; 4096];
+
+    // Send an invalid request on stream 0 (bad/malformed frame) and a valid request on stream 4 concurrently.
+    {
+        let mut bad_frame = Vec::new();
+        marbhttp_h3::encode_h3_frame(&marbhttp_h3::H3Frame::Data { payload: b"before-headers" }, &mut bad_frame).unwrap();
+        pair.client.stream_send(0, &bad_frame, true).unwrap();
+        let mut ctr = TokioQuicheTransport::new(&mut pair.client);
+        // Stream 4: valid GET request.
+        cdrv.send_request(&mut ctr, 4, &req4(b"GET", b"healthy.loopback", b"/ok"), None, true).unwrap();
+    }
+    pair.exchange();
+
+    // Server polls readable: stream 0 has a stream-scoped error or reset, while stream 4 must still be delivered!
+    let mut got_stream4 = false;
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair.server);
+        let _ = str_tr.poll_readable(&mut sdrv, &mut scratch, |ev, _| {
+            if let H3Event::RequestHeaders { stream_id: 4, .. } = ev {
+                got_stream4 = true;
+            }
+        });
+    }
+    // Start a fresh loopback pair, open two streams (0 and 4), shut down stream 0's read side on the server
+    // before polling so quiche returns InvalidStreamState/Done on stream 0 while stream 4 succeeds!
+    let (mut pair2, mut cdrv2, mut sdrv2) = setup_loopback_h3(H3Config::new(), false);
+    {
+        let mut ctr = TokioQuicheTransport::new(&mut pair2.client);
+        cdrv2.send_request(&mut ctr, 0, &req4(b"GET", b"aborted.loopback", b"/abort"), None, false).unwrap();
+        cdrv2.send_request(&mut ctr, 4, &req4(b"GET", b"healthy.loopback", b"/alive"), None, true).unwrap();
+    }
+    pair2.exchange();
+    // Shut down server's Read half on stream 0 so quiche::stream_recv(0) fails with InvalidStreamState/Done.
+    let _ = pair2.server.stream_shutdown(0, tokio_quiche::quiche::Shutdown::Read, H3ErrorCode::RequestCancelled.as_u64());
+    let mut got_alive = false;
+    {
+        let mut str_tr = TokioQuicheTransport::new(&mut pair2.server);
+        str_tr
+            .poll_readable(&mut sdrv2, &mut scratch, |ev, _| {
+                if let H3Event::RequestHeaders { stream_id: 4, .. } = ev {
+                    got_alive = true;
+                }
+            })
+            .expect("single-stream error on stream 0 must NOT tear down the QUIC connection");
+        assert!(got_alive, "healthy stream 4 must still be delivered");
+        sdrv2.send_response(&mut str_tr, 4, &[(b":status", b"200")], None, true).unwrap();
+    }
+    assert!(!pair2.server.is_closed(), "QUIC connection must remain open after single-stream isolation");
+    pair2.exchange();
+    let mut got_resp4 = false;
+    TokioQuicheTransport::new(&mut pair2.client)
+        .poll_readable(&mut cdrv2, &mut scratch, |ev, _| {
+            if let H3Event::Response { stream_id: 4, head, .. } = ev {
+                assert_eq!(head.status, 200);
+                got_resp4 = true;
+            }
+        })
+        .unwrap();
+    assert!(got_resp4, "client must receive 200 response on healthy stream 4");
+    let _ = got_stream4;
+}

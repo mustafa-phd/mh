@@ -1912,4 +1912,116 @@ mod qpack_security {
         assert_eq!(dec.decode_field_section(&wire3, &mut sc, exact_size3 - 1), Err(H3Error::FieldSectionTooLarge));
         assert!(dec.decode_field_section(&wire3, &mut sc, exact_size3).is_ok());
     }
+
+    #[test]
+    fn qpack_alternating_endpoints_and_over256b_authenticated_requests_preserve_never_indexed() {
+        let mut enc = QpackEncoder::with_seed(0, true, 0x4242);
+        let mut dec = QpackDecoder::with_seed(0, 0, 0x4242);
+        let mut sc = QpackScratch::new();
+
+        // Build 2 distinct >300B authenticated requests with sensitive NeverIndexed Authorization + Cookie headers.
+        let jwt_a = format!("Bearer {}", "eyJhbGciOiJSUzI1NiJ9.".repeat(10));
+        let cookie_a = format!("session_id={}; theme=dark; pref=compact", "a1b2c3d4e5f6".repeat(8));
+        let jwt_b = format!("Bearer {}", "eyJhbGciOiJFUzI1NiJ9.".repeat(10));
+        let cookie_b = format!("session_id={}; theme=light; pref=wide", "9f8e7d6c5b4a".repeat(8));
+
+        let req_a: Vec<(&[u8], &[u8])> = vec![
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"api.example.com"),
+            (b":path", b"/v1/users/profile"),
+            (b"authorization", jwt_a.as_bytes()),
+            (b"cookie", cookie_a.as_bytes()),
+            (b"x-trace-id", b"trace-aaaa-0001"),
+        ];
+        let req_b: Vec<(&[u8], &[u8])> = vec![
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"api.example.com"),
+            (b":path", b"/v1/orders/submit"),
+            (b"authorization", jwt_b.as_bytes()),
+            (b"cookie", cookie_b.as_bytes()),
+            (b"x-trace-id", b"trace-bbbb-0002"),
+        ];
+
+        // Alternate A, B, A, B, A, B — verifies immediate LRU admission, >256B wire caching,
+        // and exact preservation of NeverIndexed flags across both cold decode and DecSecCache LRU hits.
+        let mut wire_a0 = Vec::new();
+        let mut wire_b0 = Vec::new();
+        for round in 0..6 {
+            let (req, ref_wire) = if round % 2 == 0 { (&req_a, &mut wire_a0) } else { (&req_b, &mut wire_b0) };
+            let mut wire = Vec::new();
+            enc.encode_field_section(req, &mut wire, None);
+            assert!(wire.len() > 256, "test request must exceed 256B wire size (got {})", wire.len());
+            if ref_wire.is_empty() {
+                *ref_wire = wire.clone();
+            } else {
+                assert_eq!(&wire, ref_wire, "cached encoded wire must match round 0");
+            }
+            dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+            assert_eq!(sc.len(), req.len());
+            for (i, &(exp_n, exp_v)) in req.iter().enumerate() {
+                assert_eq!(sc.get(i), Some((exp_n, exp_v)), "round {round} header {i} mismatch");
+                let expect_ni = exp_n == b"authorization" || exp_n == b"cookie";
+                assert_eq!(sc.is_never_indexed(i), expect_ni, "round {round} header {i} never_indexed mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn qpack_encoder_intmap_ric_buckets_large_krc_jump() {
+        let mut enc = QpackEncoder::with_seed(16_384, true, 0x7777);
+        enc.set_max_blocked_streams(200);
+        let mut enc_stream = Vec::new();
+        let mut fs = Vec::new();
+
+        // Create 80 distinct blocked streams with RICs spanning > 64 so advance_krc_slow exercises the >64 jump path.
+        for i in 0u64..80 {
+            let val = format!("unique-dynamic-val-{i:04}");
+            fs.clear();
+            enc.encode_field_section_for_stream(i * 4, &[(b"x-dyn-key", val.as_bytes())], &mut fs, Some(&mut enc_stream));
+        }
+        assert_eq!(enc.potentially_blocked_stream_count(), 80);
+        let ic = enc.dynamic_table().insert_count();
+        assert!(ic >= 80);
+
+        // Jump KRC by 70 (> 64 threshold) in one InsertCountIncrement.
+        enc.apply_decoder_instruction(QpackDecoderInstruction::InsertCountIncrement(70)).unwrap();
+        assert_eq!(enc.potentially_blocked_stream_count(), ic - 70);
+
+        // Advance remaining KRC to clear all blocked streams.
+        enc.apply_decoder_instruction(QpackDecoderInstruction::InsertCountIncrement(ic - 70)).unwrap();
+        assert_eq!(enc.potentially_blocked_stream_count(), 0);
+    }
+
+    #[test]
+    fn qpack_uncovered_error_paths_return_specific_errors() {
+        // 1. Decoder stream errors on QpackEncoder.
+        let mut enc = QpackEncoder::with_seed(4096, true, 0x1111);
+        assert_eq!(enc.apply_decoder_instruction(QpackDecoderInstruction::SectionAck(0)), Err(H3Error::QpackDecoderStreamError));
+        assert_eq!(enc.apply_decoder_instruction(QpackDecoderInstruction::InsertCountIncrement(0)), Err(H3Error::QpackDecoderStreamError));
+        assert_eq!(enc.apply_decoder_instruction(QpackDecoderInstruction::InsertCountIncrement(1)), Err(H3Error::QpackDecoderStreamError));
+
+        // 2. Encoder stream errors on QpackDecoder.
+        let mut dec = QpackDecoder::with_seed(256, 4, 0x2222);
+        // SetDynamicTableCapacity > max_table_capacity (256) -> QpackTableCapacityExceeded.
+        let mut bad_cap = Vec::new();
+        marbhttp_h3::encode_encoder_instruction(&marbhttp_h3::QpackEncoderInstruction::SetDynamicTableCapacity(512), false, &mut bad_cap);
+        assert_eq!(dec.feed_encoder_stream(&bad_cap), Err(H3Error::QpackTableCapacityExceeded));
+        // Duplicate with empty table -> QpackEncoderStreamError.
+        let mut bad_dup = Vec::new();
+        marbhttp_h3::encode_encoder_instruction(&marbhttp_h3::QpackEncoderInstruction::Duplicate(0), false, &mut bad_dup);
+        assert_eq!(dec.feed_encoder_stream(&bad_dup), Err(H3Error::QpackEncoderStreamError));
+
+        // 3. Field section decompression failures on QpackDecoder.
+        let mut sc = QpackScratch::new();
+        // Non-zero RIC when max_table_capacity == 0 -> QpackDecompressionFailed.
+        let mut dec0 = QpackDecoder::with_seed(0, 0, 0x3333);
+        assert_eq!(dec0.decode_field_section(&[0x01, 0x00], &mut sc, 4096), Err(H3Error::QpackDecompressionFailed));
+        // Invalid static index 99 (out of 0..99 range): 0xc0 | 63 = 0xff, followed by 99 - 63 = 36 -> QpackDecompressionFailed.
+        assert_eq!(dec0.decode_field_section(&[0x00, 0x00, 0xff, 36], &mut sc, 4096), Err(H3Error::QpackDecompressionFailed));
+        // Invalid Huffman padding (non-1s padding bits in literal value) -> InvalidHuffman.
+        // Static name idx 0 (:authority), literal value with H=1, len=1, byte=0x00 (not valid Huffman EOS padding).
+        assert_eq!(dec0.decode_field_section(&[0x00, 0x00, 0x50, 0x81, 0x00], &mut sc, 4096), Err(H3Error::InvalidHuffman));
+    }
 }

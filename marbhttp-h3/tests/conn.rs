@@ -3652,4 +3652,99 @@ mod api_parity {
         wire.clear();
         assert!(s.encode_response_head(16, &resp_bad, &mut wire, None).is_err());
     }
+
+    #[test]
+    fn encode_request_head_connect_rfc9114_and_extended_connect() {
+        use marbhttp_header_secure::RequestHead;
+        let cfg = H3Config::new().with_enable_connect_protocol(true);
+        let (mut cli_conn, mut srv_conn) = (H3Connection::new_client_established(cfg), H3Connection::new_established(cfg));
+        let (mut c_ctrl, mut s_ctrl) = (Vec::new(), Vec::new());
+        cli_conn.encode_local_control_stream(&mut c_ctrl).unwrap();
+        srv_conn.encode_local_control_stream(&mut s_ctrl).unwrap();
+        let (_, nc) = srv_conn.open_uni_stream(2, &c_ctrl).unwrap();
+        srv_conn.feed_control_frame(&c_ctrl[nc..]).unwrap();
+        let (_, ns) = cli_conn.open_uni_stream(3, &s_ctrl).unwrap();
+        cli_conn.feed_control_frame(&s_ctrl[ns..]).unwrap();
+
+        // 1. Standard CONNECT via encode_request_head: must omit :scheme and :path per RFC 9114 §4.4.
+        let req_std = RequestHead::new(b"CONNECT", b"proxy.example:443").unwrap();
+        let mut wire = Vec::new();
+        cli_conn.encode_request_head(0, &req_std, b"https", Some(b"proxy.example:443"), &mut wire, None).unwrap();
+        let (H3Event::RequestHeaders { stream_id: 0, head, .. }, _) = srv_conn.feed_request_frame(0, &wire, false).unwrap() else {
+            panic!("expected RequestHeaders for standard CONNECT");
+        };
+        let sc = srv_conn.header_scratch();
+        assert_eq!(head.method(sc), b"CONNECT");
+        assert_eq!(head.authority(sc), Some(b"proxy.example:443".as_slice()));
+        assert_eq!(head.scheme(sc), None);
+        assert_eq!(head.path(sc), None);
+        assert!(!sc.iter().any(|(k, _)| k == b":scheme" || k == b":path"));
+
+        // 2. Standard CONNECT falling back to target when authority arg is None.
+        let req_target = RequestHead::new(b"CONNECT", b"tunnel.example:8443").unwrap();
+        wire.clear();
+        cli_conn.encode_request_head(4, &req_target, b"https", None, &mut wire, None).unwrap();
+        let (H3Event::RequestHeaders { stream_id: 4, head, .. }, _) = srv_conn.feed_request_frame(4, &wire, false).unwrap() else {
+            panic!("expected RequestHeaders for target-authority CONNECT");
+        };
+        let sc = srv_conn.header_scratch();
+        assert_eq!(head.authority(sc), Some(b"tunnel.example:8443".as_slice()));
+        assert_eq!(head.scheme(sc), None);
+        assert_eq!(head.path(sc), None);
+
+        // 3. Extended CONNECT with :protocol via encode_request must emit :method, :scheme, :authority, :path, :protocol.
+        wire.clear();
+        let ext_hdrs = marbhttp_h3::connect_udp_request_headers(b"proxy.example", b"/.well-known/masque/udp/192.0.2.6/443/");
+        cli_conn.encode_headers(8, &ext_hdrs, &mut wire, None).unwrap();
+        let (H3Event::RequestHeaders { stream_id: 8, head, .. }, _) = srv_conn.feed_request_frame(8, &wire, false).unwrap() else {
+            panic!("expected RequestHeaders for Extended CONNECT");
+        };
+        let sc = srv_conn.header_scratch();
+        assert_eq!(head.method(sc), b"CONNECT");
+        assert_eq!(head.scheme(sc), Some(b"https".as_slice()));
+        assert_eq!(head.authority(sc), Some(b"proxy.example".as_slice()));
+        assert_eq!(head.path(sc), Some(b"/.well-known/masque/udp/192.0.2.6/443/".as_slice()));
+        assert_eq!(head.protocol(sc), Some(b"connect-udp".as_slice()));
+        assert_eq!(sc.iter().filter(|(k, _)| *k == b":protocol").count(), 1);
+    }
+
+    #[test]
+    fn outbound_response_head_over_16_headers_and_mixed_case_names() {
+        use marbhttp_header_secure::ResponseHead;
+        let (mut s, mut c, mut wire) = (srv(), cli(), Vec::new());
+
+        // 24 headers with mixed-case custom names (exercises stack N=64 + inline lowercase buffer).
+        let mut resp = ResponseHead::new(200).unwrap();
+        for i in 0..24 {
+            let name = format!("X-Custom-Mixed-{i:02}");
+            let val = format!("value-{i:02}");
+            resp.headers_mut().insert(name.as_bytes(), val.as_bytes()).unwrap();
+        }
+        s.encode_response_head(0, &resp, &mut wire, None).unwrap();
+        let (H3Event::Response { stream_id: 0, head, .. }, _) = c.feed_response_frame(0, &wire, true).unwrap() else {
+            panic!("expected Response");
+        };
+        assert_eq!(head.status, 200);
+        let sc = c.header_scratch();
+        assert_eq!(sc.len(), 25); // :status + 24 headers
+        for i in 0..24 {
+            let exp_name = format!("x-custom-mixed-{i:02}");
+            let exp_val = format!("value-{i:02}");
+            assert!(sc.iter().any(|(k, v)| k == exp_name.as_bytes() && v == exp_val.as_bytes()), "missing {exp_name}");
+        }
+
+        // >512B total uppercase header names (exercises slow path fallback cleanly).
+        let mut resp_huge = ResponseHead::new(202).unwrap();
+        for i in 0..20 {
+            let name = format!("X-VERY-LONG-UPPERCASE-HEADER-NAME-PADDING-{i:02}");
+            resp_huge.headers_mut().insert(name.as_bytes(), b"ok").unwrap();
+        }
+        wire.clear();
+        s.encode_response_head(4, &resp_huge, &mut wire, None).unwrap();
+        let (H3Event::Response { stream_id: 4, head, .. }, _) = c.feed_response_frame(4, &wire, true).unwrap() else {
+            panic!("expected Response");
+        };
+        assert_eq!(head.status, 202);
+        assert_eq!(c.header_scratch().len(), 21);
+    }
 }
