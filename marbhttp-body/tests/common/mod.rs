@@ -178,18 +178,21 @@ pub fn drive_ip_trl<P: BodyPolicy<Error: Debug>>(w: &[u8], c: P, cap: usize) -> 
 pub fn assert_avx2_trailer_straddle<P: BodyPolicy<Error: Copy + Debug + PartialEq>>(
     cfg: P, bad_bytes: &[u8], bad_err: P::Error, bad_second_lines: &[(&[u8], P::Error)], mut on_ok_block: impl FnMut(&[u8]), mut on_bad_block: impl FnMut(&[u8], P::Error),
 ) {
+    let check_ok = |block: &[u8], wire: &[u8], expected: &[Trailer<'_>]| {
+        let dec = decode_chunked_with_trailers_policy(wire, &cfg, |_| {}).unwrap();
+        let trls: Vec<_> = TrailerIter::new(dec.trailers, cfg).map(Result::unwrap).collect();
+        let mut ip_buf = wire.to_vec();
+        assert_eq!((trls.as_slice(), decode_chunked_in_place_policy(&mut ip_buf, &cfg).unwrap().trailers(&ip_buf)), (expected, block));
+    };
+    let check_err = |wire: &[u8], err: P::Error| {
+        assert_eq!((decode_chunked_with_trailers_policy(wire, &cfg, |_| {}), decode_chunked_in_place_policy(&mut wire.to_vec(), &cfg), ChunkedDecoder::new(cfg).step(wire)), (Err(err), Err(err), Err(err)));
+    };
     for val_len in 8..=68 {
         let val = vec![b'a'; val_len];
         let block = [b"X-Hdr: ".as_slice(), &val, b"\r\n"].concat();
         let wire = [b"0\r\n".as_slice(), &block, b"\r\n"].concat();
         on_ok_block(&block);
-        let dec = decode_chunked_with_trailers_policy(&wire, &cfg, |_| {}).unwrap();
-        let trls: Vec<_> = TrailerIter::new(dec.trailers, cfg).map(|r| r.unwrap()).collect();
-        assert_eq!(trls, vec![Trailer { name: b"X-Hdr", value: &val }]);
-        let mut ip_buf = wire.clone();
-        let ip = decode_chunked_in_place_policy(&mut ip_buf, &cfg).unwrap();
-        assert_eq!(ip.trailers(&ip_buf), block.as_slice());
-
+        check_ok(&block, &wire, &[Trailer { name: b"X-Hdr", value: &val }]);
         for &bad_b in bad_bytes {
             for pos in [0, 15, 16, 31, 32, 33, 47, 48, 63, 64] {
                 if pos < val_len {
@@ -198,9 +201,7 @@ pub fn assert_avx2_trailer_straddle<P: BodyPolicy<Error: Copy + Debug + PartialE
                     let bblock = [b"X-Bad: ".as_slice(), &bv, b"\r\n"].concat();
                     let bwire = [b"0\r\n".as_slice(), &bblock, b"\r\n"].concat();
                     on_bad_block(&bblock, bad_err);
-                    assert_eq!(decode_chunked_with_trailers_policy(&bwire, &cfg, |_| {}), Err(bad_err), "val_len={val_len} bad_b={bad_b:#x} pos={pos}");
-                    assert_eq!(decode_chunked_in_place_policy(&mut bwire.clone(), &cfg), Err(bad_err));
-                    assert_eq!(ChunkedDecoder::new(cfg).step(&bwire), Err(bad_err));
+                    check_err(&bwire, bad_err);
                 }
             }
         }
@@ -210,17 +211,9 @@ pub fn assert_avx2_trailer_straddle<P: BodyPolicy<Error: Copy + Debug + PartialE
         let block = [b"X-One: ".as_slice(), &v1, b"\r\nX-Two: ", v2, b"\r\n"].concat();
         let wire = [b"0\r\n".as_slice(), &block, b"\r\n"].concat();
         on_ok_block(&block);
-        let dec = decode_chunked_with_trailers_policy(&wire, &cfg, |_| {}).unwrap();
-        let trls: Vec<_> = TrailerIter::new(dec.trailers, cfg).map(|r| r.unwrap()).collect();
-        assert_eq!(trls, vec![Trailer { name: b"X-One", value: &v1 }, Trailer { name: b"X-Two", value: v2 }]);
-        let mut ip_buf = wire.clone();
-        assert_eq!(decode_chunked_in_place_policy(&mut ip_buf, &cfg).unwrap().trailers(&ip_buf), block.as_slice());
-
+        check_ok(&block, &wire, &[Trailer { name: b"X-One", value: &v1 }, Trailer { name: b"X-Two", value: v2 }]);
         for &(bad_line, err) in bad_second_lines {
-            let bad_wire = [b"0\r\nX-One: ".as_slice(), &v1, b"\r\n", bad_line, b"\r\n\r\n"].concat();
-            assert_eq!(decode_chunked_with_trailers_policy(&bad_wire, &cfg, |_| {}), Err(err));
-            assert_eq!(decode_chunked_in_place_policy(&mut bad_wire.clone(), &cfg), Err(err));
-            assert_eq!(ChunkedDecoder::new(cfg).step(&bad_wire), Err(err));
+            check_err(&[b"0\r\nX-One: ".as_slice(), &v1, b"\r\n", bad_line, b"\r\n\r\n"].concat(), err);
         }
     }
 }

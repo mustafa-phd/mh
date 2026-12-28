@@ -1914,10 +1914,14 @@ impl MultipartEncoder {
             Ok(())
         })
     }
+    #[inline(always)]
+    fn adapt_checked(mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME> {
+        move |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl)
+    }
     #[doc(hidden)]
     #[inline(always)]
-    pub fn start_part_checked<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<usize, ME> {
-        self.start_part_checked_kv(headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl))
+    pub fn start_part_checked<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> Result<usize, ME> {
+        self.start_part_checked_kv(headers, out, Self::adapt_checked(check))
     }
     #[inline(always)]
     fn ctl_only_kv(_: &[u8], _: &[u8], tok: Option<bool>, ok: bool) -> Result<(), ME> {
@@ -1996,10 +2000,9 @@ impl MultipartEncoder {
     #[doc(hidden)]
     #[inline]
     pub fn start_form_part_checked<'a, S: ByteSink + ?Sized>(
-        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
-        mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
-        self.start_form_part_checked_kv(name, filename, content_type, extra_headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl))
+        self.start_form_part_checked_kv(name, filename, content_type, extra_headers, out, Self::adapt_checked(check))
     }
     #[inline]
     fn write_utf8_filename_params(fb: &[u8], pref: usize, b: &mut BatchSink<'_>) -> Result<(), ME> {
@@ -2075,9 +2078,9 @@ impl MultipartEncoder {
     #[inline]
     pub fn start_form_part_utf8_checked<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
-        mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+        check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
-        self.start_form_part_utf8_checked_kv(name, filename_utf8, content_type, extra_headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl))
+        self.start_form_part_utf8_checked_kv(name, filename_utf8, content_type, extra_headers, out, Self::adapt_checked(check))
     }
     #[doc = "Starts a new generic multipart part with validated `headers`, returning wire bytes written."]
     pub fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, ME> {
@@ -2176,10 +2179,9 @@ impl MultipartEncoder {
     #[doc(hidden)]
     #[inline]
     pub fn start_form_part_escaped_checked<'a, S: ByteSink + ?Sized>(
-        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
-        mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
+        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
-        self.start_form_part_escaped_checked_kv(name, filename, content_type, extra_headers, out, |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl))
+        self.start_form_part_escaped_checked_kv(name, filename, content_type, extra_headers, out, Self::adapt_checked(check))
     }
     #[doc = "Starts a `multipart/form-data` part, safely backslash-escaping `\"` and `\\` in `name` and `filename` while rejecting control characters."]
     pub fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(
@@ -3031,20 +3033,11 @@ impl<W, E: MultipartStreamEncoder> MultipartWriter<W, E> {
     }
     #[inline]
     fn ensure_valid_boundary(&mut self) -> Result<(), ME> {
-        match self.boundary_state {
-            BOUNDARY_VALID => Ok(()),
-            BOUNDARY_INVALID => Err(ME::InvalidBoundary),
-            _ => match validate_boundary(self.encoder.boundary(), MAX_BOUNDARY_LEN) {
-                Ok(()) => {
-                    self.boundary_state = BOUNDARY_VALID;
-                    Ok(())
-                }
-                Err(e) => {
-                    self.boundary_state = BOUNDARY_INVALID;
-                    Err(e)
-                }
-            },
+        let res = self.validate_enc_boundary();
+        if self.boundary_state == BOUNDARY_UNCHECKED {
+            self.boundary_state = if res.is_ok() { BOUNDARY_VALID } else { BOUNDARY_INVALID };
         }
+        res
     }
     #[doc = "Returns the validated boundary bytes."]
     #[inline(always)]

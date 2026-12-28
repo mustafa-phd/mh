@@ -472,11 +472,21 @@ mod secure_body_builder {
         }
 
         #[inline]
-        fn push_bytes<'a, 'b>(mut self, spec: PartHeaderSpec<'a>, base_headers: usize, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, data: Vec<u8>) -> Result<Self, ME> {
+        fn push_checked<F>(&mut self, base_headers: usize, f: F) -> Result<(), ME>
+        where
+            F: FnOnce(&mut RawMultipartBodyBuilder<E>, &mut dyn FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>) -> Result<(), ME>,
+        {
             self.check_part_slot()?;
             let (cfg, mut budget) = (self.config, [base_headers, 0usize, self.total_header_bytes]);
-            self.inner.push_part_bytes_checked(spec, headers, data, |n, v, tok, ctl| Self::check_header_budget(cfg, &mut budget, n, v, tok, ctl))?;
+            let mut chk = |n: &[u8], v: &[u8], tok: Option<bool>, ctl: bool| Self::check_header_budget(cfg, &mut budget, n, v, tok, ctl);
+            f(&mut self.inner, &mut chk)?;
             (self.part_count, self.total_header_bytes) = (self.part_count + 1, budget[2]);
+            Ok(())
+        }
+
+        #[inline]
+        fn push_bytes<'a, 'b>(mut self, spec: PartHeaderSpec<'a>, base_headers: usize, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, data: Vec<u8>) -> Result<Self, ME> {
+            self.push_checked(base_headers, |inner, chk| inner.push_part_bytes_checked(spec, headers, data, chk))?;
             Ok(self)
         }
 
@@ -486,10 +496,7 @@ mod secure_body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.check_part_slot()?;
-            let (cfg, mut budget) = (self.config, [base_headers, 0usize, self.total_header_bytes]);
-            self.inner.push_part_stream_checked(spec, headers, body, |n, v, tok, ctl| Self::check_header_budget(cfg, &mut budget, n, v, tok, ctl))?;
-            (self.part_count, self.total_header_bytes) = (self.part_count + 1, budget[2]);
+            self.push_checked(base_headers, |inner, chk| inner.push_part_stream_checked(spec, headers, body, chk))?;
             Ok(self)
         }
 
@@ -575,24 +582,26 @@ mod secure_body_builder {
             self.push_stream(PartHeaderSpec::Raw, 0, headers, body)
         }
 
-        /// Adds a policy-checked in-memory `multipart/byteranges` part.
-        pub fn byterange_bytes(mut self, content_type: &[u8], start: u64, end: u64, total: u64, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+        #[inline]
+        fn push_byterange(mut self, f: impl FnOnce(RawMultipartBodyBuilder<E>) -> Result<RawMultipartBodyBuilder<E>, ME>) -> Result<Self, ME> {
             self.check_part_slot()?;
-            self.inner = self.inner.byterange_bytes(content_type, start, end, total, data)?;
+            self.inner = f(self.inner)?;
             self.part_count += 1;
             Ok(self)
         }
 
+        /// Adds a policy-checked in-memory `multipart/byteranges` part.
+        pub fn byterange_bytes(self, content_type: &[u8], start: u64, end: u64, total: u64, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            self.push_byterange(|inner| inner.byterange_bytes(content_type, start, end, total, data))
+        }
+
         /// Adds a policy-checked pull-based streaming `multipart/byteranges` part.
-        pub fn byterange_stream<B>(mut self, content_type: &[u8], start: u64, end: u64, total: u64, body: B) -> Result<Self, ME>
+        pub fn byterange_stream<B>(self, content_type: &[u8], start: u64, end: u64, total: u64, body: B) -> Result<Self, ME>
         where
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.check_part_slot()?;
-            self.inner = self.inner.byterange_stream(content_type, start, end, total, body)?;
-            self.part_count += 1;
-            Ok(self)
+            self.push_byterange(|inner| inner.byterange_stream(content_type, start, end, total, body))
         }
 
         /// Finalizes the builder into a pull-based streaming [`MultipartBody`] implementing [`Body`] and `Send`.

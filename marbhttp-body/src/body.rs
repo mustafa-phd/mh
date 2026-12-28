@@ -633,13 +633,9 @@ type OwnedTrailers = alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>
 impl MergeTrailers<OwnedTrailers> for OwnedTrailers {
     type Output = Self;
     #[inline]
-    fn merge_trailers(mut self, mut extra: Self) -> Self {
-        if self.is_empty() {
-            extra
-        } else {
-            self.append(&mut extra);
-            self
-        }
+    fn merge_trailers(mut self, extra: Self) -> Self {
+        extra.extend_trailers(&mut self);
+        self
     }
     #[inline(always)]
     fn from_extra(extra: Self) -> Self {
@@ -655,10 +651,7 @@ impl MergeTrailers<&[(&[u8], &[u8])]> for OwnedTrailers {
     type Output = Self;
     #[inline]
     fn merge_trailers(mut self, extra: &[(&[u8], &[u8])]) -> Self {
-        self.reserve(extra.len());
-        for &(k, v) in extra {
-            self.push((k.to_vec(), v.to_vec()));
-        }
+        extra.extend_trailers(&mut self);
         self
     }
     #[inline]
@@ -694,10 +687,7 @@ where
     type Error = B::Error;
     #[inline]
     fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
-        if self.inner_done {
-            return Ok(self.trailers.take().map(|t| BodyFrame::Trailers(B::Trailers::from_extra(t))));
-        }
-        loop {
+        while !self.inner_done {
             match self.inner.next_frame()? {
                 Some(BodyFrame::Data(d)) => return Ok(Some(BodyFrame::Data(d))),
                 Some(BodyFrame::Trailers(t)) => {
@@ -707,12 +697,10 @@ where
                         return Ok(Some(BodyFrame::Trailers(out)));
                     }
                 }
-                None => {
-                    self.inner_done = true;
-                    return Ok(self.trailers.take().map(|t| BodyFrame::Trailers(B::Trailers::from_extra(t))));
-                }
+                None => self.inner_done = true,
             }
         }
+        Ok(self.trailers.take().map(|t| BodyFrame::Trailers(B::Trailers::from_extra(t))))
     }
     #[inline(always)]
     fn is_end_stream(&self) -> bool {

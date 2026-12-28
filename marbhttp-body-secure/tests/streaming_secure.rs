@@ -197,35 +197,29 @@ mod std_secure_tests {
         // TimeoutBody checks clock BEFORE polling inner body so stalled WouldBlock sockets always time out
         use core::time::Duration;
         use marbhttp_body_secure::timeout::{BodyTimeoutError, TimeoutBody, TimeoutBodyError};
-        struct StalledWouldBlockBody {
-            polls: usize,
-        }
+        struct StalledWouldBlockBody(usize);
         impl Body for StalledWouldBlockBody {
             type Data = &'static [u8];
             type Trailers = ();
             type Error = std::io::Error;
             fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-                self.polls += 1;
+                self.0 += 1;
                 Err(std::io::Error::new(ErrorKind::WouldBlock, "stalled"))
             }
         }
+        let base_t = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(10))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0);
         for (cfg, advance_ms, expected, check_polls) in [
-            (BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_millis(100))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0), 150, BodyTimeoutError::IdleTimeout, true),
-            (BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(10))).with_total_deadline(Some(Duration::from_millis(200))).with_min_bytes_per_sec(0), 250, BodyTimeoutError::TotalDeadlineExceeded, true),
-            (
-                BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(10))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(1024).with_throughput_grace(Duration::from_millis(100)),
-                500,
-                BodyTimeoutError::ThroughputTooLow,
-                false,
-            ),
+            (base_t.with_idle_timeout(Some(Duration::from_millis(100))), 150, BodyTimeoutError::IdleTimeout, true),
+            (base_t.with_total_deadline(Some(Duration::from_millis(200))), 250, BodyTimeoutError::TotalDeadlineExceeded, true),
+            (base_t.with_min_bytes_per_sec(1024).with_throughput_grace(Duration::from_millis(100)), 500, BodyTimeoutError::ThroughputTooLow, false),
         ] {
             let clk = super::CountingClock::new(0);
-            let mut tb = TimeoutBody::new(StalledWouldBlockBody { polls: 0 }, cfg, &clk);
+            let mut tb = TimeoutBody::new(StalledWouldBlockBody(0), cfg, &clk);
             assert!(matches!(tb.next_frame(), Err(TimeoutBodyError::Body(ref e)) if e.kind() == ErrorKind::WouldBlock));
             clk.advance(Duration::from_millis(advance_ms));
             assert!(matches!(tb.next_frame(), Err(TimeoutBodyError::Timeout(e)) if e == expected));
             if check_polls {
-                assert_eq!(tb.inner().polls, 1);
+                assert_eq!(tb.inner().0, 1);
                 assert!(matches!(tb.next_frame(), Err(TimeoutBodyError::Timeout(e)) if e == expected));
             }
         }
