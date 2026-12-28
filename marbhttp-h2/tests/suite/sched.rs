@@ -1,37 +1,10 @@
 //! Consolidated O(1) priority scheduler, stream-table compaction, and urgency-bucket queue tests.
 
-mod common;
-#[path = "common/frames.rs"]
-mod frames;
-#[path = "common/settings.rs"]
-mod settings;
-#[path = "common/streams.rs"]
-mod streams;
-
-use common::{enc_frame, enc_headers, hdr_f};
-use frames::{data_f, rst_f};
-use marbhttp_h2::{ErrorCode, Frame, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
-use settings::set_f;
-use streams::open_stream;
-
-fn get4<'a>(auth: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
-    [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", auth), (b":path", path)]
-}
+use super::common::{data_f, enc_headers, get4, goaway_f, hdr_f, iws_f, open_stream, rst_f, set_f, wu_f};
+use marbhttp_h2::{ErrorCode, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
 
 fn srv(max_streams: u32) -> H2Connection {
     H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(max_streams))
-}
-
-fn iws_f(value: u32) -> Vec<u8> {
-    set_f(&[Setting { id: SettingId::InitialWindowSize, value }])
-}
-
-fn wu_f(stream_id: u32, increment: u32) -> Vec<u8> {
-    enc_frame(&Frame::WindowUpdate { stream_id, increment })
-}
-
-fn goaway_f(last_stream_id: u32) -> Vec<u8> {
-    enc_frame(&Frame::GoAway { last_stream_id, error_code: ErrorCode::NoError, debug_data: b"" })
 }
 
 fn open_prio(conn: &mut H2Connection, sched: &mut PriorityScheduler, sid: u32, method: &[u8], path: &[u8], end: bool, prio: StreamPriority) {

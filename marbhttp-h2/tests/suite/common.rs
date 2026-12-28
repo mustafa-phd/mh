@@ -1,0 +1,228 @@
+use marbhttp_h2::*;
+
+pub const STATUS_200: &[(&[u8], &[u8])] = &[(b":status", b"200")];
+
+pub fn srv() -> H2Connection {
+    H2Connection::new(H2Config::new())
+}
+
+pub fn cli() -> H2Connection {
+    H2Connection::new_client(H2Config::new())
+}
+
+pub fn no_pref_srv() -> H2Connection {
+    H2Connection::new(H2Config::new().with_require_preface(false))
+}
+
+pub fn no_pref_cli() -> H2Connection {
+    H2Connection::new_client(H2Config::new().with_require_preface(false))
+}
+
+pub fn cli_srv() -> (H2Connection, H2Connection) {
+    (no_pref_cli(), no_pref_srv())
+}
+
+pub fn enc_frame(f: &Frame<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_frame(f, &mut out).unwrap();
+    out
+}
+
+pub fn enc_headers(h: &[(&[u8], &[u8])], table_size: usize) -> Vec<u8> {
+    let (mut enc, mut blk) = (HpackEncoder::new(table_size), Vec::new());
+    enc.encode_into(h, &mut blk);
+    blk
+}
+
+pub fn hdr_f(sid: u32, end_stream: bool, end_headers: bool, block: &[u8]) -> Vec<u8> {
+    enc_frame(&Frame::Headers { stream_id: sid, end_stream, end_headers, priority: None, header_block: block, pad_len: 0 })
+}
+
+pub fn data_f(sid: u32, end_stream: bool, data: &[u8]) -> Vec<u8> {
+    enc_frame(&Frame::Data { stream_id: sid, end_stream, data, pad_len: 0 })
+}
+
+pub fn rst_f(sid: u32) -> Vec<u8> {
+    enc_frame(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel })
+}
+
+pub fn wu_f(stream_id: u32, increment: u32) -> Vec<u8> {
+    enc_frame(&Frame::WindowUpdate { stream_id, increment })
+}
+
+pub fn ping_f(ack: bool, opaque_data: [u8; 8]) -> Vec<u8> {
+    enc_frame(&Frame::Ping { ack, opaque_data })
+}
+
+pub fn goaway_f(last_stream_id: u32) -> Vec<u8> {
+    enc_frame(&Frame::GoAway { last_stream_id, error_code: ErrorCode::NoError, debug_data: b"" })
+}
+
+pub fn req_f(sid: u32, method: &[u8], path: &[u8], end_stream: bool) -> Vec<u8> {
+    let block = enc_headers(&[(b":method", method), (b":scheme", b"https"), (b":authority", b"example.test"), (b":path", path)], 4096);
+    hdr_f(sid, end_stream, true, &block)
+}
+
+pub fn set_f(settings: &[Setting]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_settings(settings, &mut out).unwrap();
+    out
+}
+
+pub fn iws_f(value: u32) -> Vec<u8> {
+    set_f(&[Setting { id: SettingId::InitialWindowSize, value }])
+}
+
+pub fn set_ack_f() -> Vec<u8> {
+    enc_frame(&Frame::Settings { ack: true, payload: &[] })
+}
+
+pub fn pf(wire: &[u8]) -> (Frame<'_>, usize) {
+    parse_frame(wire, MIN_MAX_FRAME_SIZE).unwrap()
+}
+
+pub fn collect_frames(wire: &[u8]) -> Vec<Frame<'_>> {
+    let (mut frames, mut pos) = (Vec::new(), 0);
+    while pos < wire.len() {
+        let (f, n) = pf(&wire[pos..]);
+        frames.push(f);
+        pos += n;
+    }
+    frames
+}
+
+pub fn feed_all<'a>(c: &mut H2Connection, w: &'a [u8], mut f: impl FnMut(H2Event<'a>)) {
+    let mut pos = 0;
+    while pos < w.len() {
+        let (ev, n) = c.feed_frame(&w[pos..]).unwrap();
+        pos += n;
+        f(ev);
+    }
+}
+
+pub fn get4<'a>(auth: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
+    [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", auth), (b":path", path)]
+}
+
+pub fn get5<'a>(auth: &'a [u8], path: &'a [u8], k: &'a [u8], v: &'a [u8]) -> [(&'a [u8], &'a [u8]); 5] {
+    [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", auth), (b":path", path), (k, v)]
+}
+
+pub fn post4<'a>(auth: &'a [u8], path: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
+    [(b":method", b"POST"), (b":scheme", b"https"), (b":authority", auth), (b":path", path)]
+}
+
+pub fn post5<'a>(auth: &'a [u8], path: &'a [u8], k: &'a [u8], v: &'a [u8]) -> [(&'a [u8], &'a [u8]); 5] {
+    [(b":method", b"POST"), (b":scheme", b"https"), (b":authority", auth), (b":path", path), (k, v)]
+}
+
+pub fn open_stream(conn: &mut H2Connection, sid: u32, method: &[u8], path: &[u8], end_stream: bool) {
+    let blk = enc_headers(&[(b":method", method), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", path)], 0);
+    conn.feed_frame(&hdr_f(sid, end_stream, true, &blk)).unwrap();
+}
+
+pub fn ext_connect_pair(srv_cfg: H2Config) -> (H2Connection, H2Connection) {
+    let (mut srv, mut cli, mut wire) = (H2Connection::new(srv_cfg.with_enable_connect_protocol(true)), H2Connection::new_client(H2Config::new()), Vec::new());
+    srv.send_local_settings(&mut wire).unwrap();
+    cli.feed_frame(&wire).unwrap();
+    (srv, cli)
+}
+
+pub fn open_ext_connect(cli: &mut H2Connection, srv: &mut H2Connection, path: &[u8]) -> u32 {
+    let mut wire = Vec::new();
+    let sid = cli.send_request(&[(b":method", b"CONNECT"), (b":protocol", b"connect-udp"), (b":scheme", b"https"), (b":authority", b"proxy.test"), (b":path", path)], false, &mut wire).unwrap();
+    srv.feed_frame(&wire).unwrap();
+    wire.clear();
+    srv.send_response(sid, STATUS_200, false, &mut wire).unwrap();
+    cli.feed_frame(&wire).unwrap();
+    sid
+}
+
+pub fn upg_ok(cfg: H2Config, raw: &[u8]) -> (H2Connection, H2RequestHead, usize) {
+    H2Connection::from_h2c_upgrade(cfg, raw).unwrap()
+}
+
+pub fn upg_err(cfg: H2Config, raw: &[u8]) -> H2Error {
+    H2Connection::from_h2c_upgrade(cfg, raw).unwrap_err()
+}
+
+pub fn b64url_no_pad(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_base64url_no_pad(input, &mut out);
+    out
+}
+
+pub fn encode_settings_b64(pairs: &[(u16, u32)]) -> String {
+    let mut raw = Vec::with_capacity(pairs.len() * 6);
+    for &(id, val) in pairs {
+        raw.extend_from_slice(&id.to_be_bytes());
+        raw.extend_from_slice(&val.to_be_bytes());
+    }
+    String::from_utf8(b64url_no_pad(&raw)).unwrap()
+}
+
+pub fn upg_req(method: &str, target: &str, host: &str, settings_b64: &str, extra_headers: &str) -> Vec<u8> {
+    format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings_b64}\r\n{extra_headers}\r\n").into_bytes()
+}
+
+pub fn root_req(method: &str, host: &str, settings_b64: &str, extra: &str) -> Vec<u8> {
+    upg_req(method, "/", host, settings_b64, extra)
+}
+
+pub fn send_req_feed(cli: &mut H2Connection, srv: &mut H2Connection, hdrs: &[(&[u8], &[u8])], end: bool) -> (u32, H2RequestHead, usize) {
+    let mut wire = Vec::new();
+    let sid = cli.send_request(hdrs, end, &mut wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id, head, end_stream }, consumed) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!((stream_id, end_stream, consumed), (sid, end, wire.len()));
+    (sid, head, wire.len())
+}
+
+pub fn send_req_sid(cli: &mut H2Connection, srv: &mut H2Connection, hdrs: &[(&[u8], &[u8])], end: bool) -> u32 {
+    send_req_feed(cli, srv, hdrs, end).0
+}
+
+pub fn send_resp_feed(srv: &mut H2Connection, cli: &mut H2Connection, sid: u32, hdrs: &[(&[u8], &[u8])], end: bool) -> usize {
+    let mut wire = Vec::new();
+    let n = srv.send_response(sid, hdrs, end, &mut wire).unwrap();
+    cli.feed_frame(&wire).unwrap();
+    n
+}
+
+pub fn exchange_settings(from: &mut H2Connection, to: &mut H2Connection, settings: &[Setting]) {
+    let (mut wire, mut ack) = (Vec::new(), Vec::new());
+    from.send_settings(settings, &mut wire).unwrap();
+    to.feed_frame_into(&wire, &mut ack).unwrap();
+    assert_eq!(from.feed_frame(&ack).unwrap().0, H2Event::Settings { ack: true });
+}
+
+pub fn exchange_iws(from: &mut H2Connection, to: &mut H2Connection, value: u32) {
+    exchange_settings(from, to, &[Setting { id: SettingId::InitialWindowSize, value }]);
+}
+
+pub fn enc_dec_sc(table_size: usize) -> (HpackEncoder, HpackDecoder, HeaderBlockScratch) {
+    (HpackEncoder::new(table_size), HpackDecoder::new(table_size), HeaderBlockScratch::new())
+}
+
+pub fn rt_decode(enc: &mut HpackEncoder, dec: &mut HpackDecoder, sc: &mut HeaderBlockScratch, hdrs: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    enc.encode_into(hdrs, &mut wire);
+    dec.decode_into(&wire, sc, 65_536).unwrap();
+    wire
+}
+
+pub fn owned_req(method: &str, auth: &str, path: &str, extra: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let mut v = vec![(":method".into(), method.into()), (":scheme".into(), "https".into()), (":authority".into(), auth.into()), (":path".into(), path.into())];
+    v.extend(extra);
+    v
+}
+
+pub fn check_sink(cap: usize, f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, H2Error>, exp: Result<usize, H2Error>) {
+    let mut buf = vec![0xA5u8; cap];
+    let mut sink = SliceSink::new(&mut buf);
+    assert_eq!(f(&mut sink), exp);
+    assert_eq!(sink.into_written().len(), exp.unwrap_or(0));
+}
+
+pub fn assert_sink_too_small(cap: usize, f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, H2Error>) {
+    check_sink(cap, f, Err(H2Error::BufferTooSmall));
+}

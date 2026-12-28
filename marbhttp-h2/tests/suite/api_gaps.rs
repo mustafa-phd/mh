@@ -1,10 +1,4 @@
-#[path = "common/frame.rs"]
-mod frame;
-#[path = "common/headers.rs"]
-mod headers;
-
-use frame::enc_frame;
-use headers::enc_headers;
+use super::common::{assert_sink_too_small, enc_frame, enc_headers, get4, no_pref_cli, no_pref_srv, upg_req};
 use marbhttp_h2::{
     decode_base64url_no_pad_into, decode_capsule, decode_http2_settings_into, decode_int, encode_capsule, encode_int, encode_int_into, parse_frame, verify_preface, ByteSink, ErrorCode, ErrorScope, FeedError, Frame,
     FrameHeader, FrameType, H2Capsule, H2CapsuleReader, H2Config, H2Connection, H2Error, H2Event, H2Framing, H2PriorityScheduler, H2Role, PriorityScheduler, RequestHead, ResponseHead, SecureError, Setting, SettingId,
@@ -41,7 +35,7 @@ fn unknown_error_code_setting_id_h2framing_and_error_sources() {
 
 #[test]
 fn headers_vs_priority_self_dependency_error_scope_asymmetry() {
-    let blk = enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"dep.test"), (b":path", b"/")], 0);
+    let blk = enc_headers(&get4(b"dep.test", b"/"), 0);
     for (frame_type, flags, tail, err, scope) in
         [(FrameType::Headers, 0x24u8, blk.as_slice(), H2Error::ProtocolError, ErrorScope::Connection), (FrameType::Priority, 0, &[], H2Error::StreamProtocolError, ErrorScope::Stream)]
     {
@@ -56,7 +50,7 @@ fn headers_vs_priority_self_dependency_error_scope_asymmetry() {
 
 #[test]
 fn priority_update_push_frame_handling() {
-    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut srv = no_pref_srv();
     let wire = enc_frame(&Frame::PriorityUpdate { push: true, prioritized_element_id: 2, priority_field_value: b"u=2, i" });
     let (ev, n) = srv.feed_frame(&wire).unwrap();
     assert_eq!((n, ev, ev.stream_id()), (wire.len(), H2Event::PriorityUpdate { push: true, prioritized_element_id: 2, priority_field_value: b"u=2, i" }, None));
@@ -64,9 +58,9 @@ fn priority_update_push_frame_handling() {
 
 #[test]
 fn split_push_promise_with_continuation_hpack_sync() {
-    let (mut cli, mut out, mut reply) = (H2Connection::new_client(H2Config::new().with_require_preface(false)), Vec::new(), Vec::new());
-    let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"push.test"), (b":path", b"/")], true, &mut out).unwrap();
-    let blk = enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"push.test"), (b":path", b"/pushed")], 4096);
+    let (mut cli, mut out, mut reply) = (no_pref_cli(), Vec::new(), Vec::new());
+    let sid = cli.send_request(&get4(b"push.test", b"/"), true, &mut out).unwrap();
+    let blk = enc_headers(&get4(b"push.test", b"/pushed"), 4096);
     let (p1, p2) = blk.split_at(blk.len() / 2);
     assert_eq!(cli.feed_frame(&enc_frame(&Frame::PushPromise { stream_id: sid, end_headers: false, promised_stream_id: 2, header_block: p1, pad_len: 0 })).unwrap().0, H2Event::ContinuationPending { stream_id: sid });
     let cont = enc_frame(&Frame::Continuation { stream_id: sid, end_headers: true, header_block: p2 });
@@ -138,9 +132,7 @@ fn api_symmetry_bytesink_and_seeded_constructors() {
     b64_sink.try_extend_from_slice(b"pre:").unwrap();
     assert_eq!((decode_base64url_no_pad_into(b"aGVsbG8", &mut b64_sink).unwrap(), b64_sink.as_slice()), (5, b"pre:hello".as_slice()));
     assert_eq!((decode_base64url_no_pad_into(b"!!!!", &mut b64_sink), b64_sink.as_slice()), (Err(H2Error::InvalidH2cUpgrade), b"pre:hello".as_slice()));
-    let mut small = [0u8; 4];
-    let mut small_sink = SliceSink::new(&mut small);
-    assert_eq!((decode_base64url_no_pad_into(b"aGVsbG8", &mut small_sink), small_sink.is_empty()), (Err(H2Error::BufferTooSmall), true));
+    assert_sink_too_small(4, |s| decode_base64url_no_pad_into(b"aGVsbG8", s));
 
     struct NoClaimSink(Vec<u8>);
     impl ByteSink for NoClaimSink {
@@ -167,15 +159,13 @@ fn api_symmetry_bytesink_and_seeded_constructors() {
     ssink.try_push(0xAA).unwrap();
     let sn = decode_http2_settings_into(b"AAMAAABk", MIN_MAX_FRAME_SIZE, &mut ssink).unwrap();
     assert_eq!((sn, &ssink.as_slice()[..1], &ssink.as_slice()[1..]), (6, [0xAA].as_slice(), &[0, 3, 0, 0, 0, 100][..]));
-    let mut stiny = [0u8; 4];
-    let mut stiny_sink = SliceSink::new(&mut stiny);
-    assert_eq!((decode_http2_settings_into(b"AAMAAABk", MIN_MAX_FRAME_SIZE, &mut stiny_sink), stiny_sink.is_empty()), (Err(H2Error::BufferTooSmall), true));
+    assert_sink_too_small(4, |s| decode_http2_settings_into(b"AAMAAABk", MIN_MAX_FRAME_SIZE, s));
 
     let mut sched = H2PriorityScheduler::with_seed(0xCAFE_BABE);
     sched.push(1, StreamPriority::new(2, false));
     assert!(!sched.is_empty());
     assert_eq!(H2Connection::with_role_and_seed(H2Config::new(), H2Role::Client, 0x1234_5678).role(), H2Role::Client);
-    let upgrade_req = b"GET /seeded HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
-    let (conn, head, consumed) = H2Connection::from_h2c_upgrade_with_seed(H2Config::new(), upgrade_req, 0x9988_7766).unwrap();
+    let upgrade_req = upg_req("GET", "/seeded", "example.com", "AAMAAABk", "");
+    let (conn, head, consumed) = H2Connection::from_h2c_upgrade_with_seed(H2Config::new(), &upgrade_req, 0x9988_7766).unwrap();
     assert_eq!((consumed, head.path(conn.header_scratch())), (upgrade_req.len(), Some(b"/seeded".as_slice())));
 }

@@ -1,23 +1,17 @@
-mod common;
-
-use common::{enc_frame, enc_headers, hdr_f};
-use marbhttp_h2::{parse_frame, ErrorCode, ErrorScope, Frame, H2Config, H2Connection, H2Error, H2Event, SliceSink, MIN_MAX_FRAME_SIZE};
+use super::common::{data_f, pf, ping_f, req_f, STATUS_200};
+use marbhttp_h2::{ErrorCode, ErrorScope, Frame, H2Config, H2Connection, H2Error, H2Event, SliceSink};
 
 fn ping_frame(opaque: u8) -> Vec<u8> {
-    enc_frame(&Frame::Ping { ack: false, opaque_data: [opaque; 8] })
+    ping_f(false, [opaque; 8])
 }
 
 fn req_headers(sid: u32, end_stream: bool) -> Vec<u8> {
-    hdr_f(sid, end_stream, true, &enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"srv.test"), (b":path", b"/")], 0))
+    req_f(sid, b"GET", b"/", end_stream)
 }
 
 fn ping_at(conn: &mut H2Connection, t: u64, opaque: u8, out: &mut Vec<u8>) {
     conn.record_activity(t);
     conn.feed_frame_into(&ping_frame(opaque), out).unwrap();
-}
-
-fn pf(wire: &[u8]) -> (Frame<'_>, usize) {
-    parse_frame(wire, MIN_MAX_FRAME_SIZE).unwrap()
 }
 
 #[test]
@@ -59,7 +53,7 @@ fn ping_strike_outbound_headers_data_reset_and_bounded_sink_and_bypass() {
     let mut out = Vec::new();
     ping_at(&mut srv, 1_000_000, 1, &mut out);
     ping_at(&mut srv, 2_000_000, 2, &mut out);
-    srv.send_response(1, &[(b":status", b"200")], false, &mut out).unwrap();
+    srv.send_response(1, STATUS_200, false, &mut out).unwrap();
     ping_at(&mut srv, 3_000_000, 3, &mut out);
     srv.send_data(1, b"ok", false, &mut out).unwrap();
     ping_at(&mut srv, 4_000_000, 4, &mut out);
@@ -125,8 +119,8 @@ fn connection_rotation_grace_clears_on_drain_rollback_and_manual_override() {
     srv.poll_timers(11_000_000, &mut out).unwrap();
     let (Frame::Ping { opaque_data, .. }, _) = pf(&out[17..]) else { panic!("expected PING") };
     out.clear();
-    srv.feed_frame_into(&enc_frame(&Frame::Ping { ack: true, opaque_data }), &mut out).unwrap();
-    srv.send_response(1, &[(b":status", b"200")], true, &mut out).unwrap();
+    srv.feed_frame_into(&ping_f(true, opaque_data), &mut out).unwrap();
+    srv.send_response(1, STATUS_200, true, &mut out).unwrap();
     assert!(srv.is_drained());
     assert_eq!((srv.next_timeout_us(), srv.poll_timers(20_000_000, &mut out)), (None, Ok(0)));
 
@@ -187,21 +181,21 @@ fn deterministic_connection_age_jitter_with_seed() {
 fn auto_bdp_does_not_poison_epoch0_timers_or_wedge_on_bounded_sink() {
     let cfg = H2Config::new().with_require_preface(false).with_bdp_max_window_size(1_048_576).with_max_connection_idle_us(5_000_000).with_max_connection_age_us(20_000_000).with_max_connection_age_jitter_pct(0);
     let (mut srv, mut out) = (H2Connection::new(cfg), Vec::new());
-    srv.feed_frame_into(&hdr_f(1, false, true, &enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"bdp.test"), (b":path", b"/stream")], 0)), &mut out).unwrap();
+    srv.feed_frame_into(&req_f(1, b"POST", b"/stream", false), &mut out).unwrap();
     assert_eq!(srv.next_timeout_us(), None);
 
-    let data_small = enc_frame(&Frame::Data { stream_id: 1, end_stream: false, data: b"hello", pad_len: 0 });
+    let data_small = data_f(1, false, b"hello");
     out.clear();
     srv.feed_frame_into(&data_small, &mut out).unwrap();
     assert_eq!((out.len(), srv.next_timeout_us()), (17, None));
     let (Frame::Ping { ack: false, opaque_data: opaque1 }, _) = pf(&out) else { panic!("expected auto-BDP PING") };
 
-    let big_data = enc_frame(&Frame::Data { stream_id: 1, end_stream: false, data: &vec![b'z'; 16_384], pad_len: 0 });
+    let big_data = data_f(1, false, &vec![b'z'; 16_384]);
     for _ in 0..3 {
         out.clear();
         srv.feed_frame_into(&big_data, &mut out).unwrap();
     }
-    srv.feed_frame_into(&enc_frame(&Frame::Ping { ack: true, opaque_data: opaque1 }), &mut SliceSink::new(&mut [0u8; 4])).unwrap();
+    srv.feed_frame_into(&ping_f(true, opaque1), &mut SliceSink::new(&mut [0u8; 4])).unwrap();
     assert_eq!(srv.next_timeout_us(), None);
 
     out.clear();

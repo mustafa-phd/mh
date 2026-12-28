@@ -1,51 +1,14 @@
 //! Consolidated `h2c` upgrade, `HTTP2-Settings`, and root-target boundary regression tests.
 
-#[path = "common/b64.rs"]
-mod b64;
-mod common;
-
-use b64::b64url_no_pad;
-use common::{enc_frame, enc_headers, hdr_f};
+use super::common::{assert_sink_too_small, b64url_no_pad, cli, data_f, enc_headers, encode_settings_b64, hdr_f, no_pref_srv, pf, root_req, send_req_feed, send_resp_feed, set_ack_f, set_f, upg_err, upg_ok, upg_req};
 use marbhttp_h2::{
     decode_base64url_no_pad, decode_http2_settings, encode_base64url_no_pad, encode_base64url_no_pad_into, encode_config_http2_settings, encode_http2_settings, encode_settings, parse_frame, Frame, FrameType, H2Config,
-    H2Connection, H2Error, H2Event, H2RequestHead, H2Role, RequestMethod, Setting, SettingId, SliceSink, StreamPriority, StreamState, CLIENT_PREFACE,
+    H2Connection, H2Error, H2Event, H2Role, RequestMethod, Setting, SettingId, SliceSink, StreamPriority, StreamState, CLIENT_PREFACE,
 };
 use marbhttp_header_secure::{SecureConfig, SecureError};
 
-fn encode_settings_b64(pairs: &[(u16, u32)]) -> String {
-    let mut raw = Vec::with_capacity(pairs.len() * 6);
-    for &(id, val) in pairs {
-        raw.extend_from_slice(&id.to_be_bytes());
-        raw.extend_from_slice(&val.to_be_bytes());
-    }
-    String::from_utf8(b64url_no_pad(&raw)).unwrap()
-}
-
-fn upg_req(method: &str, target: &str, host: &str, settings_b64: &str, extra_headers: &str) -> Vec<u8> {
-    format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings_b64}\r\n{extra_headers}\r\n").into_bytes()
-}
-
-fn root_req(method: &str, host: &str, settings_b64: &str, extra: &str) -> Vec<u8> {
-    upg_req(method, "/", host, settings_b64, extra)
-}
-
-fn upg_ok(cfg: H2Config, raw: &[u8]) -> (H2Connection, H2RequestHead, usize) {
-    H2Connection::from_h2c_upgrade(cfg, raw).unwrap()
-}
-
-fn upg_err(cfg: H2Config, raw: &[u8]) -> H2Error {
-    H2Connection::from_h2c_upgrade(cfg, raw).unwrap_err()
-}
-
 fn cfg_sec(sec: SecureConfig) -> H2Config {
     H2Config::new().with_header_security(sec)
-}
-
-fn assert_sink_too_small(cap: usize, f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, H2Error>) {
-    let mut buf = vec![0u8; cap];
-    let mut sink = SliceSink::new(&mut buf);
-    assert_eq!(f(&mut sink), Err(H2Error::BufferTooSmall));
-    assert!(sink.as_slice().is_empty());
 }
 
 #[test]
@@ -82,8 +45,7 @@ fn h2c_head_method_and_local_settings_ack_state() {
     srv.send_response(1, &[(b":status", b"200"), (b"content-length", b"4096")], true, &mut out).unwrap();
     assert_eq!((consumed, head.request_method(srv.header_scratch()), srv.stream_state(1)), (head_upg.len(), RequestMethod::Head, StreamState::Closed));
 
-    let (mut sender, mut peer, mut f1, mut f2, mut f3, ack) =
-        (H2Connection::new(H2Config::new().with_initial_window_size(65_535)), H2Connection::new_client(H2Config::new()), Vec::new(), Vec::new(), Vec::new(), enc_frame(&Frame::Settings { ack: true, payload: &[] }));
+    let (mut sender, mut peer, mut f1, mut f2, mut f3, ack) = (H2Connection::new(H2Config::new().with_initial_window_size(65_535)), cli(), Vec::new(), Vec::new(), Vec::new(), set_ack_f());
     sender.send_local_settings(&mut f1).unwrap();
     sender.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 131_072 }], &mut f2).unwrap();
     assert_eq!((sender.send_local_settings(&mut f3).unwrap(), parse_frame(&f3, 16_384).unwrap(), sender.pending_settings_acks()), (9, (Frame::Settings { ack: false, payload: &[] }, 9), 3));
@@ -112,7 +74,7 @@ fn h2c_head_method_and_local_settings_ack_state() {
     bdp.send_bdp_ping(10_000, *b"BDPPROBE", &mut out).unwrap();
     let chunk = vec![b'x'; 16_000];
     for _ in 0..4 {
-        bdp.feed_frame(&enc_frame(&Frame::Data { stream_id: 1, end_stream: false, data: &chunk, pad_len: 0 })).unwrap();
+        bdp.feed_frame(&data_f(1, false, &chunk)).unwrap();
     }
     out.clear();
     assert!(bdp.on_bdp_ping_ack(*b"BDPPROBE", 20_000, 1_048_576, &mut out).unwrap().is_some());
@@ -139,8 +101,7 @@ fn frame_type_lut_single_parse_feed_into_and_h2c_max_target_zero_parity() {
     }
     assert_eq!((FrameType::from_u8(0x0), FrameType::from_u8(0x11), FrameType::from_u8(0xfe)), (FrameType::Data, FrameType::PriorityUpdatePush, FrameType::Unknown(0xfe)));
 
-    let (mut conn, mut settings) = (H2Connection::new(H2Config::new().with_require_preface(false)), Vec::new());
-    encode_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 64 }], &mut settings).unwrap();
+    let (mut conn, settings) = (no_pref_srv(), set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 64 }]));
     let err = conn.feed_frame_into(&settings, &mut SliceSink::new(&mut [0u8; 4])).unwrap_err();
     assert_eq!((err.error, err.consumed, err.written), (H2Error::BufferTooSmall, 0, 0));
     let out = conn.feed_frame_into(&settings, &mut SliceSink::new(&mut [0u8; 16])).unwrap();
@@ -404,14 +365,10 @@ fn h2c_upgrade_spill_with_many_connection_hop_tokens_and_seeded_filter() {
 #[test]
 fn h2c_client_base64url_and_http2_settings_encode_roundtrip_and_rollback() {
     for input in [b"".as_slice(), b"a", b"ab", b"abc", b"abcd", b"\xfb\xff\xfe", b"\x00\x10\x83\x10Q\x87 \x92\x8b0\xd3\x8fA\x14\x93QU\x97a\x96\x9b"] {
-        let mut via_vec = Vec::new();
-        let n1 = encode_base64url_no_pad(input, &mut via_vec);
-        let mut via_sink = Vec::new();
-        let n2 = encode_base64url_no_pad_into(input, &mut via_sink).unwrap();
-        assert_eq!((n1, n2, via_vec.as_slice()), (via_vec.len(), via_sink.len(), via_sink.as_slice()));
+        let (mut via_vec, mut via_sink, mut decoded) = (Vec::new(), Vec::new(), Vec::new());
+        let (n1, n2) = (encode_base64url_no_pad(input, &mut via_vec), encode_base64url_no_pad_into(input, &mut via_sink).unwrap());
+        assert_eq!((n1, n2, via_vec.as_slice(), via_vec.contains(&b'=')), (via_vec.len(), via_sink.len(), via_sink.as_slice(), false));
         assert_eq!(via_vec, b64url_no_pad(input));
-        assert!(!via_vec.contains(&b'='));
-        let mut decoded = Vec::new();
         decode_base64url_no_pad(&via_vec, &mut decoded).unwrap();
         assert_eq!(decoded.as_slice(), input);
     }
@@ -498,7 +455,7 @@ fn h2c_client_upgrade_handshake_stream1_response_and_stream3_followup() {
     let mut cli_to_srv = Vec::new();
     let (mut cli, written) = H2Connection::from_client_h2c_upgrade(cli_cfg, &mut cli_to_srv).unwrap();
     assert!(written == cli_to_srv.len() && cli_to_srv.starts_with(CLIENT_PREFACE));
-    assert!(matches!(parse_frame(&cli_to_srv[CLIENT_PREFACE.len()..], 16_384).unwrap().0, Frame::Settings { ack: false, .. }));
+    assert!(matches!(pf(&cli_to_srv[CLIENT_PREFACE.len()..]).0, Frame::Settings { ack: false, .. }));
     assert_eq!((cli.stream_state(1), cli.active_stream_count()), (StreamState::HalfClosedLocal, 1));
 
     let (mut srv_to_cli, mut cli_acks) = (Vec::new(), Vec::new());
@@ -525,14 +482,11 @@ fn h2c_client_upgrade_handshake_stream1_response_and_stream3_followup() {
     assert!(matches!(ev3, H2Event::Data { stream_id: 1, data: b"upgraded-body", end_stream: true }));
     assert_eq!((c1 + c2 + c3, cli.stream_state(1)), (wire.len(), StreamState::Closed));
 
-    wire.clear();
-    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"h2c.example"), (b":path", b"/next")], true, &mut wire).unwrap(), 3);
-    assert!(matches!(srv.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id: 3, end_stream: true, .. }));
+    assert_eq!(send_req_feed(&mut cli, &mut srv, &[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"h2c.example"), (b":path", b"/next")], true).0, 3);
     assert_eq!(srv.header_scratch().iter().find(|(k, _)| *k == b":path").map(|(_, v)| v), Some(b"/next".as_slice()));
 
-    wire.clear();
-    srv.send_response(3, &[(b":status", b"204")], true, &mut wire).unwrap();
-    assert!(matches!(cli.feed_frame(&wire).unwrap().0, H2Event::Response { stream_id: 3, head, end_stream: true } if head.status == 204));
+    send_resp_feed(&mut srv, &mut cli, 3, &[(b":status", b"204")], true);
+    assert_eq!(cli.stream_state(3), StreamState::Closed);
 
     wire.clear();
     assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"h2c.example"), (b":path", b"/five")], true, &mut wire).unwrap(), 5);
