@@ -1471,4 +1471,46 @@ mod security_dos_and_uni_isolation {
         feed_bidi_ok(&mut p.s, &mut p.st, 12, &crate::mk_wt_bidi(4, b"ok-b"), false).unwrap();
         assert_eq!((p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(4)), (2, 2));
     }
+
+    #[test]
+    fn p1_42df55d3_wt_early_stream_reset_cycles_no_unbounded_leak() {
+        let cfg = wt_cfg(4).with_wt_enabled(true).with_wt_max_sessions(4).with_wt_max_buffered_streams(1);
+        let mut p = DriverPair::new(cfg);
+
+        // 1,000 early stream open-and-reset cycles on the same session and across many distinct sessions
+        // with wt_max_buffered_streams = 1 must unlink in O(1) and leave zero retained counts or bytes.
+        for i in 0..1000u64 {
+            let sid = if i < 500 { 0 } else { (i - 499) * 4 };
+            if (i & 1) == 0 {
+                let uni_id = 6 + i * 4;
+                feed_uni_ok(&mut p.s, &mut p.st, uni_id, &crate::mk_wt_uni(sid, b"early-u"), false).unwrap();
+                assert_eq!((p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(sid)), (1, 1));
+                p.s.process_event(&mut p.st, TransportEvent::UniStreamReset { stream_id: uni_id, error_code: H3ErrorCode::NoError }, |_, _| {}).unwrap();
+            } else {
+                let bidi_id = 4 + i * 4;
+                feed_bidi_ok(&mut p.s, &mut p.st, bidi_id, &crate::mk_wt_bidi(sid, b"early-b"), false).unwrap();
+                assert_eq!((p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(sid)), (1, 1));
+                p.s.process_event(&mut p.st, TransportEvent::BidiStreamReset { stream_id: bidi_id, error_code: H3ErrorCode::NoError }, |_, _| {}).unwrap();
+            }
+            assert_eq!((p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(sid), p.s.buffered_stream_bytes()), (0, 0, 0));
+        }
+
+        // Verify normal early stream buffering and promotion still work after 1,000 reset cycles.
+        feed_uni_ok(&mut p.s, &mut p.st, 100_006, &crate::mk_wt_uni(0, b"after-resets"), true).unwrap();
+        assert_eq!((p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(0)), (1, 1));
+        let connect_req = wt_req_hdrs(b"wt.example", b"/after-reset-cycles");
+        p.c.send_request(&mut p.ct, 0, &connect_req, None, false).unwrap();
+        p.c2s_bidi(0, false);
+        p.s.send_response(&mut p.st, 0, &[(b":status", b"200")], None, false).unwrap();
+        let mut promoted = Vec::new();
+        let count =
+            p.s.drain_buffered_webtransport_streams(&mut p.st, 0, |ev, _| {
+                if let H3Event::WebTransportUniData { stream_id, session_id, data, fin } = ev {
+                    promoted.push((stream_id, session_id, data.to_vec(), fin));
+                }
+            })
+            .unwrap();
+        assert_eq!((count, p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(0), p.s.buffered_stream_bytes()), (1, 0, 0, 0));
+        assert_eq!(promoted, vec![(100_006, 0, b"after-resets".to_vec(), true)]);
+    }
 }

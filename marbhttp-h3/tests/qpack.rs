@@ -1751,4 +1751,61 @@ mod qpack_security {
         dec.decode_field_section(fss.as_slice(), &mut scratch, 4096).unwrap();
         assert!(scratch.iter().any(|(k, v)| k == b"x-mixed-case" && v == b"hello-map"));
     }
+
+    #[test]
+    fn p0_bce8f331_template_cache_validation_bypass_rejected() {
+        // Test both static (RIC=0) and dynamic (RIC>0) 3-request sequences where the 3rd request
+        // omits :method / :scheme and must be rejected rather than inheriting poisoned bounds[0].
+        for use_dyn in [false, true] {
+            let cfg = H3Config::new().with_qpack_max_table_capacity(if use_dyn { 4096 } else { 0 });
+            let mut server = H3Connection::with_seed_established(cfg, 0x1234);
+            let mut enc = QpackEncoder::with_seed(if use_dyn { 4096 } else { 0 }, true, 0x5678);
+            if use_dyn {
+                let mut es = Vec::new();
+                enc.set_max_table_capacity(4096, Some(&mut es));
+                server.feed_qpack_encoder_stream(&es).unwrap();
+            }
+            let send = |server: &mut H3Connection, enc: &mut QpackEncoder, sid: u64, hdrs: &[(&[u8], &[u8])]| {
+                let (mut sec, mut es, mut frame) = (Vec::new(), Vec::new(), Vec::new());
+                enc.encode_field_section_for_stream(sid, hdrs, &mut sec, if use_dyn { Some(&mut es) } else { None });
+                if !es.is_empty() {
+                    server.feed_qpack_encoder_stream(&es).unwrap();
+                }
+                marbhttp_h3::frame::encode_h3_frame(&marbhttp_h3::frame::H3Frame::Headers { encoded_field_section: &sec }, &mut frame).unwrap();
+                server.feed_request_frame(sid, &frame, true).map(|(ev, _)| matches!(ev, H3Event::RequestHeaders { .. }))
+            };
+            // Req 1 & Req 2: valid requests with common suffix so template cache captures pfx_h = 0, sfx_h >= 2.
+            let r1: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/a"), (b"x-shared", b"v1")];
+            let r2: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/b"), (b"x-shared", b"v1")];
+            assert_eq!(send(&mut server, &mut enc, 0, r1), Ok(true));
+            assert_eq!(send(&mut server, &mut enc, 4, r2), Ok(true));
+            // Req 3: omits :method and :scheme, sharing the cached suffix. MUST be rejected!
+            let r3: &[(&[u8], &[u8])] = &[(b":authority", b"example.com"), (b":path", b"/c"), (b"x-shared", b"v1")];
+            let res = send(&mut server, &mut enc, 8, r3);
+            assert!(res.is_err(), "use_dyn={use_dyn}: request omitting :method/:scheme must be rejected, got {res:?}");
+        }
+    }
+
+    #[test]
+    fn p0_bce8f331_two_header_section_save_template_no_panic() {
+        // 2-header sections where try_init_method_scheme fuses headers 0..2 leaving bounds[1].0 == u16::MAX.
+        // Both static [0x00, 0x00, 0xd1, 0xd7] and dynamic-prefix [0x00, 0x01, 0xd1, 0xd7] must decode cleanly without panic.
+        let mut dec = QpackDecoder::with_seed(4096, 16, 0x9999);
+        let mut enc = QpackEncoder::with_seed(4096, true, 0x9999);
+        let mut es = Vec::new();
+        enc.set_max_table_capacity(4096, Some(&mut es));
+        let mut dummy_fs = Vec::new();
+        enc.encode_field_section(&[(b"x-seed", b"1")], &mut dummy_fs, Some(&mut es));
+        dec.feed_encoder_stream(&es).unwrap();
+
+        let mut scratch = QpackScratch::new();
+        for wire in [&[0x00u8, 0x00, 0xd1, 0xd7][..], &[0x00u8, 0x01, 0xd1, 0xd7][..]] {
+            // Decode twice to exercise both first-time save_template and second-time diff path.
+            for _ in 0..2 {
+                assert_eq!(dec.decode_field_section(wire, &mut scratch, 8192), Ok(0));
+                let pairs: Vec<(&[u8], &[u8])> = scratch.iter().collect();
+                assert_eq!(pairs, vec![(b":method".as_slice(), b"GET".as_slice()), (b":scheme".as_slice(), b"https".as_slice())]);
+            }
+        }
+    }
 }

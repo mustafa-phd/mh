@@ -355,6 +355,12 @@ impl WtFlowControlState {
     }
 }
 
+pub(crate) const WT_ST_ACTIVE: u8 = 1;
+pub(crate) const WT_ST_PENDING_CLIENT: u8 = 2;
+pub(crate) const WT_ST_PENDING_SERVER: u8 = 4;
+pub(crate) const WT_ST_EXT_CONNECT_PENDING: u8 = 8;
+pub(crate) const WT_ST_DRAINING: u8 = 16;
+
 #[derive(Clone, Debug)]
 pub(crate) struct ExtConnState {
     pub(crate) zero_rtt_peer_settings: Option<PeerSettings>,
@@ -370,11 +376,11 @@ pub(crate) struct ExtConnState {
     pub(crate) blocked_push_meta: IntMap<BlockedQueue<BlockedPushMeta>>,
     pub(crate) push_priorities: PriorityTable,
     pub(crate) push_methods: MethodTable,
-    pub(crate) wt_sessions: IntSet,
-    pub(crate) wt_pending_client_sessions: IntSet,
-    pub(crate) wt_pending_server_sessions: IntSet,
-    pub(crate) ext_connect_pending: IntSet,
-    pub(crate) wt_draining_sessions: IntSet,
+    pub(crate) wt_session_states: IntMap<u8>,
+    wt_active_count: u32,
+    wt_pending_client_count: u32,
+    wt_pending_server_count: u32,
+    ext_connect_pending_count: u32,
     pub(crate) wt_closed_sessions: BoundedIdSet,
     pub(crate) wt_flow_control: IntMap<WtFlowControlState>,
     pub(crate) capsule_readers: IntMap<CapsuleReader>,
@@ -414,11 +420,11 @@ impl ExtConnState {
             blocked_push_meta: IntMap::with_seed(seed),
             push_priorities: PriorityTable::with_seed(seed),
             push_methods: MethodTable::with_seed(seed),
-            wt_sessions: IntSet::with_seed(seed),
-            wt_pending_client_sessions: IntSet::with_seed(seed),
-            wt_pending_server_sessions: IntSet::with_seed(seed),
-            ext_connect_pending: IntSet::with_seed(seed),
-            wt_draining_sessions: IntSet::with_seed(seed),
+            wt_session_states: IntMap::with_seed(seed),
+            wt_active_count: 0,
+            wt_pending_client_count: 0,
+            wt_pending_server_count: 0,
+            ext_connect_pending_count: 0,
             wt_closed_sessions: BoundedIdSet::with_seed(seed),
             wt_flow_control: IntMap::with_seed(seed),
             capsule_readers: IntMap::with_seed(seed),
@@ -434,6 +440,79 @@ impl ExtConnState {
             decoder_stream_out: CursorBuf::new(),
             hash_seed: seed,
         }
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_boxed(seed: u64) -> Box<Self> {
+        Box::new(Self::with_seed(seed))
+    }
+    #[inline]
+    pub(crate) fn wt_has_state(&self, id: u64, mask: u8) -> bool {
+        self.wt_session_states.get(id).is_some_and(|&f| (f & mask) != 0)
+    }
+    #[inline(always)]
+    pub(crate) const fn wt_active_count(&self) -> usize {
+        self.wt_active_count as usize
+    }
+    #[inline(always)]
+    pub(crate) const fn wt_pending_client_count(&self) -> usize {
+        self.wt_pending_client_count as usize
+    }
+    #[inline(always)]
+    pub(crate) const fn wt_pending_server_count(&self) -> usize {
+        self.wt_pending_server_count as usize
+    }
+    #[inline(always)]
+    pub(crate) const fn ext_connect_pending_count(&self) -> usize {
+        self.ext_connect_pending_count as usize
+    }
+    #[inline]
+    fn adj_wt_count(&mut self, bits: u8, add: bool) {
+        let delta = |c: &mut u32| *c = if add { c.saturating_add(1) } else { c.saturating_sub(1) };
+        if (bits & WT_ST_ACTIVE) != 0 {
+            delta(&mut self.wt_active_count);
+        }
+        if (bits & WT_ST_PENDING_CLIENT) != 0 {
+            delta(&mut self.wt_pending_client_count);
+        }
+        if (bits & WT_ST_PENDING_SERVER) != 0 {
+            delta(&mut self.wt_pending_server_count);
+        }
+        if (bits & WT_ST_EXT_CONNECT_PENDING) != 0 {
+            delta(&mut self.ext_connect_pending_count);
+        }
+    }
+    #[inline]
+    pub(crate) fn wt_set_flag(&mut self, id: u64, bit: u8) -> bool {
+        let f = self.wt_session_states.get_or_insert_with(id, || 0);
+        let added = bit & !*f;
+        if added != 0 {
+            *f |= added;
+            self.adj_wt_count(added, true);
+            true
+        } else {
+            false
+        }
+    }
+    #[inline]
+    pub(crate) fn wt_clear_mask(&mut self, id: u64, mask: u8) -> u8 {
+        let Some(f) = self.wt_session_states.get_mut(id) else {
+            return 0;
+        };
+        let cleared = *f & mask;
+        if cleared != 0 {
+            *f &= !mask;
+            let empty = *f == 0;
+            if empty {
+                self.wt_session_states.remove(id);
+            }
+            self.adj_wt_count(cleared, false);
+        }
+        cleared
+    }
+    #[inline]
+    pub(crate) fn wt_clear_flag(&mut self, id: u64, bit: u8) -> bool {
+        self.wt_clear_mask(id, bit) != 0
     }
     #[inline]
     pub(crate) fn insert_capsule_reader(&mut self, stream_id: u64, reader: CapsuleReader) {
@@ -474,10 +553,7 @@ impl ExtConnState {
     }
     #[inline]
     pub(crate) fn close_wt_session(&mut self, session_id: u64, in_fin_bit: u64, out_fin_bit: u64, max_aborted: usize) {
-        self.wt_sessions.remove(session_id);
-        self.wt_pending_client_sessions.remove(session_id);
-        self.wt_pending_server_sessions.remove(session_id);
-        self.wt_draining_sessions.remove(session_id);
+        self.wt_clear_mask(session_id, WT_ST_ACTIVE | WT_ST_PENDING_CLIENT | WT_ST_PENDING_SERVER | WT_ST_DRAINING);
         self.wt_flow_control.remove(session_id);
         self.remove_capsule_reader(session_id);
         if let Some(mut children) = self.wt_session_children.remove(session_id) {
@@ -574,44 +650,36 @@ struct BlockedMetaQueue {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct InactiveEntry<T> {
-    val: T,
+struct InactiveEntry {
+    val: u16,
     in_inactive: bool,
     link: IntrusiveLink<u64>,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct InactiveLruTable<T> {
-    entries: IntMap<InactiveEntry<T>>,
+struct InactiveLruCore {
+    entries: IntMap<InactiveEntry>,
     inactive: IntrusiveList<u64>,
 }
-impl<T> Default for InactiveLruTable<T> {
+impl InactiveLruCore {
     #[inline]
-    fn default() -> Self {
-        Self::with_seed(crate::default_hash_seed())
-    }
-}
-impl<T> InactiveLruTable<T> {
-    #[inline]
-    pub(crate) const fn with_seed(seed: u64) -> Self {
+    const fn with_seed(seed: u64) -> Self {
         Self { entries: IntMap::with_seed(seed), inactive: IntrusiveList::EMPTY }
     }
-}
-impl<T: Copy> InactiveLruTable<T> {
     #[inline]
-    fn link_mut(m: &mut IntMap<InactiveEntry<T>>, k: u64) -> Option<&mut IntrusiveLink<u64>> {
+    fn link_mut(m: &mut IntMap<InactiveEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> {
         m.get_mut(k).map(|e| &mut e.link)
     }
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
     #[inline]
-    pub(crate) fn get_or(&self, id: u64, default: T) -> T {
-        self.entries.get(id).map_or(default, |e| e.val)
+    fn get(&self, id: u64) -> Option<u16> {
+        self.entries.get(id).map(|e| e.val)
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn mark_inactive(&mut self, id: u64) {
+    fn mark_inactive(&mut self, id: u64) {
         let old_tail = self.inactive.tail_link();
         let Some(e) = self.entries.get_mut(id) else { return };
         if e.in_inactive {
@@ -622,7 +690,7 @@ impl<T: Copy> InactiveLruTable<T> {
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn mark_active(&mut self, id: u64) {
+    fn mark_active(&mut self, id: u64) {
         if let Some(link) = (!self.entries.is_empty())
             .then(|| {
                 self.entries.get_mut(id).and_then(|e| {
@@ -637,8 +705,9 @@ impl<T: Copy> InactiveLruTable<T> {
             self.inactive.unlink_links(link, &mut self.entries, Self::link_mut);
         }
     }
-    #[inline]
-    pub(crate) fn remove(&mut self, id: u64) {
+    #[cold]
+    #[inline(never)]
+    fn remove(&mut self, id: u64) {
         if !self.entries.is_empty()
             && let Some(e) = self.entries.remove(id)
             && e.in_inactive
@@ -646,8 +715,9 @@ impl<T: Copy> InactiveLruTable<T> {
             self.inactive.unlink_links(e.link, &mut self.entries, Self::link_mut);
         }
     }
-    #[inline]
-    pub(crate) fn record(&mut self, id: u64, val: T, override_existing: bool, is_active: bool, cap: usize) {
+    #[cold]
+    #[inline(never)]
+    fn record(&mut self, id: u64, val: u16, override_existing: bool, is_active: bool, cap: usize) {
         if let Some(e) = self.entries.get_mut(id) {
             if override_existing {
                 e.val = val;
@@ -664,8 +734,108 @@ impl<T: Copy> InactiveLruTable<T> {
         }
     }
 }
-pub(crate) type PriorityTable = InactiveLruTable<H3Priority>;
-pub(crate) type MethodTable = InactiveLruTable<RequestMethod>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PriorityTable(InactiveLruCore);
+impl Default for PriorityTable {
+    #[inline]
+    fn default() -> Self {
+        Self::with_seed(crate::default_hash_seed())
+    }
+}
+impl PriorityTable {
+    #[inline]
+    pub(crate) const fn with_seed(seed: u64) -> Self {
+        Self(InactiveLruCore::with_seed(seed))
+    }
+    #[inline(always)]
+    const fn pack(p: H3Priority) -> u16 {
+        (p.urgency as u16) | ((p.incremental as u16) << 8)
+    }
+    #[inline(always)]
+    const fn unpack(raw: u16) -> H3Priority {
+        H3Priority { urgency: (raw & 0xff) as u8, incremental: (raw >> 8) != 0 }
+    }
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[inline]
+    pub(crate) fn get_or(&self, id: u64, default: H3Priority) -> H3Priority {
+        self.0.get(id).map_or(default, Self::unpack)
+    }
+    #[inline]
+    pub(crate) fn mark_inactive(&mut self, id: u64) {
+        self.0.mark_inactive(id);
+    }
+    #[inline]
+    pub(crate) fn mark_active(&mut self, id: u64) {
+        self.0.mark_active(id);
+    }
+    #[inline]
+    pub(crate) fn remove(&mut self, id: u64) {
+        self.0.remove(id);
+    }
+    #[inline]
+    pub(crate) fn record(&mut self, id: u64, val: H3Priority, override_existing: bool, is_active: bool, cap: usize) {
+        self.0.record(id, Self::pack(val), override_existing, is_active, cap);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MethodTable(InactiveLruCore);
+impl Default for MethodTable {
+    #[inline]
+    fn default() -> Self {
+        Self::with_seed(crate::default_hash_seed())
+    }
+}
+impl MethodTable {
+    #[inline]
+    pub(crate) const fn with_seed(seed: u64) -> Self {
+        Self(InactiveLruCore::with_seed(seed))
+    }
+    #[inline(always)]
+    const fn pack(m: RequestMethod) -> u16 {
+        match m {
+            RequestMethod::Other => 0,
+            RequestMethod::Head => 1,
+            RequestMethod::Connect => 2,
+        }
+    }
+    #[inline(always)]
+    const fn unpack(raw: u16) -> RequestMethod {
+        match raw {
+            1 => RequestMethod::Head,
+            2 => RequestMethod::Connect,
+            _ => RequestMethod::Other,
+        }
+    }
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[inline]
+    pub(crate) fn get_or(&self, id: u64, default: RequestMethod) -> RequestMethod {
+        self.0.get(id).map_or(default, Self::unpack)
+    }
+    #[inline]
+    pub(crate) fn mark_inactive(&mut self, id: u64) {
+        self.0.mark_inactive(id);
+    }
+    #[inline]
+    pub(crate) fn mark_active(&mut self, id: u64) {
+        self.0.mark_active(id);
+    }
+    #[inline]
+    pub(crate) fn remove(&mut self, id: u64) {
+        self.0.remove(id);
+    }
+    #[inline]
+    pub(crate) fn record(&mut self, id: u64, val: RequestMethod, override_existing: bool, is_active: bool, cap: usize) {
+        self.0.record(id, Self::pack(val), override_existing, is_active, cap);
+    }
+}
 
 const FAST_STREAMS: usize = 32;
 const PROBE_LEN: usize = 4;
@@ -676,17 +846,7 @@ const SLOW_DISPLACED: u8 = 8;
 const SLOW_METHODS: u8 = 16;
 const EMPTY_REQ_STATE: RequestStreamState = RequestStreamState { body_remaining: 0, informational_count: 0, flags: 0 };
 
-#[derive(Clone, Debug)]
-struct FastStreamSlots {
-    slots: [(u64, RequestStreamState); FAST_STREAMS],
-}
-impl FastStreamSlots {
-    #[cold]
-    #[inline(never)]
-    fn alloc_boxed() -> Box<Self> {
-        Box::new(Self { slots: [(0, EMPTY_REQ_STATE); FAST_STREAMS] })
-    }
-}
+type FastStreamSlots = [(u64, RequestStreamState); FAST_STREAMS];
 
 #[derive(Clone, Debug, Default)]
 struct SlowStreamMaps {
@@ -698,8 +858,8 @@ struct SlowStreamMaps {
 impl SlowStreamMaps {
     #[cold]
     #[inline(never)]
-    fn with_seed(seed: u64) -> Self {
-        Self { streams: IntMap::with_seed(seed), blocked_meta: IntMap::with_seed(seed), priorities: PriorityTable::with_seed(seed), request_methods: MethodTable::with_seed(seed) }
+    fn alloc_boxed(seed: u64) -> Box<Self> {
+        Box::new(Self { streams: IntMap::with_seed(seed), blocked_meta: IntMap::with_seed(seed), priorities: PriorityTable::with_seed(seed), request_methods: MethodTable::with_seed(seed) })
     }
 }
 
@@ -725,15 +885,20 @@ impl StreamRegistry {
     pub(crate) const fn with_seed(seed: u64) -> Self {
         Self { active_mask: 0, slow_flags: 0, displaced_count: 0, fast: None, slow: None, blocked_unstarted: 0, hash_seed: seed }
     }
+    #[cold]
+    #[inline(never)]
+    fn alloc_fast() -> Box<FastStreamSlots> {
+        crate::qpack::boxed_array((0, EMPTY_REQ_STATE))
+    }
     #[inline(always)]
     fn fast_mut(&mut self) -> &mut FastStreamSlots {
-        self.fast.get_or_insert_with(FastStreamSlots::alloc_boxed)
+        self.fast.get_or_insert_with(Self::alloc_fast)
     }
     #[cold]
     #[inline(never)]
     fn alloc_slow(&mut self) -> &mut SlowStreamMaps {
         let seed = self.hash_seed;
-        self.slow.insert(Box::new(SlowStreamMaps::with_seed(seed)))
+        self.slow.insert(SlowStreamMaps::alloc_boxed(seed))
     }
     #[inline(always)]
     fn slow_mut(&mut self) -> &mut SlowStreamMaps {
@@ -771,13 +936,13 @@ impl StreamRegistry {
         }
         let fast = self.fast.as_deref()?;
         let base = Self::slot_idx(id);
-        if (mask & (1u32 << base)) != 0 && fast.slots[base].0 == id {
+        if (mask & (1u32 << base)) != 0 && fast[base].0 == id {
             return Some(base);
         }
         if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & 0x0eu32.rotate_left(base as u32)) != 0 {
             for d in 1..PROBE_LEN {
                 let i = (base + d) & (FAST_STREAMS - 1);
-                if (mask & (1u32 << i)) != 0 && fast.slots[i].0 == id {
+                if (mask & (1u32 << i)) != 0 && fast[i].0 == id {
                     return Some(i);
                 }
             }
@@ -806,7 +971,7 @@ impl StreamRegistry {
     #[inline(always)]
     pub(crate) fn get(&self, id: u64) -> Option<&RequestStreamState> {
         if let Some(i) = self.find_slot(id) {
-            self.fast.as_deref().map(|f| &f.slots[i].1)
+            self.fast.as_deref().map(|f| &f[i].1)
         } else if (self.slow_flags & SLOW_STREAMS) == 0 {
             None
         } else {
@@ -816,7 +981,7 @@ impl StreamRegistry {
     #[inline(always)]
     pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut RequestStreamState> {
         if let Some(i) = self.find_slot(id) {
-            self.fast.as_deref_mut().map(|f| &mut f.slots[i].1)
+            self.fast.as_deref_mut().map(|f| &mut f[i].1)
         } else if (self.slow_flags & SLOW_STREAMS) == 0 {
             None
         } else {
@@ -855,21 +1020,27 @@ impl StreamRegistry {
             self.slow.as_deref().map_or(H3Priority::DEFAULT, |s| s.priorities.get_or(id, H3Priority::DEFAULT))
         }
     }
-    #[inline]
-    fn clear_slow_table<T: Copy>(&mut self, flag: u8, id: u64, table: impl FnOnce(&mut SlowStreamMaps) -> &mut InactiveLruTable<T>) {
-        if (self.slow_flags & flag) != 0
-            && let Some(s) = self.slow.as_deref_mut()
-        {
-            let tbl = table(s);
-            tbl.remove(id);
-            if tbl.is_empty() {
+    #[cold]
+    #[inline(never)]
+    fn clear_slow_table_cold(&mut self, flag: u8, id: u64) {
+        if let Some(s) = self.slow.as_deref_mut() {
+            let empty = if flag == SLOW_PRIOS {
+                s.priorities.remove(id);
+                s.priorities.is_empty()
+            } else {
+                s.request_methods.remove(id);
+                s.request_methods.is_empty()
+            };
+            if empty {
                 self.slow_flags &= !flag;
             }
         }
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn clear_priority(&mut self, id: u64) {
-        self.clear_slow_table(SLOW_PRIOS, id, |s| &mut s.priorities);
+        if (self.slow_flags & SLOW_PRIOS) != 0 {
+            self.clear_slow_table_cold(SLOW_PRIOS, id);
+        }
     }
     #[inline]
     pub(crate) fn register_request_method(&mut self, id: u64, method: RequestMethod, cap: usize) {
@@ -883,9 +1054,11 @@ impl StreamRegistry {
             self.slow_flags |= SLOW_METHODS;
         }
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn clear_request_method(&mut self, id: u64) {
-        self.clear_slow_table(SLOW_METHODS, id, |s| &mut s.request_methods);
+        if (self.slow_flags & SLOW_METHODS) != 0 {
+            self.clear_slow_table_cold(SLOW_METHODS, id);
+        }
     }
     #[inline]
     pub(crate) fn record_priority(&mut self, id: u64, prio: H3Priority, override_existing: bool, cap: usize, qpack_blocked: bool) {
@@ -924,7 +1097,7 @@ impl StreamRegistry {
         let base = Self::slot_idx(id);
         if let Some(i) = self.find_free_slot(base) {
             self.active_mask |= 1u32 << i;
-            self.fast_mut().slots[i] = (id, state);
+            self.fast_mut()[i] = (id, state);
             if i != base {
                 self.displaced_count += 1;
                 self.slow_flags |= SLOW_DISPLACED;
@@ -963,7 +1136,7 @@ impl StreamRegistry {
                     Err(e) => return Some(Err(e)),
                 };
                 self.active_mask |= bit;
-                self.fast_mut().slots[base] = (id, state);
+                self.fast_mut()[base] = (id, state);
                 return Some(Ok(()));
             }
         }
@@ -980,7 +1153,7 @@ impl StreamRegistry {
             self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1);
         }
         if let Some(i) = self.find_slot(id) {
-            self.fast_mut().slots[i].1 = state;
+            self.fast_mut()[i].1 = state;
             self.mark_meta_active(id);
         } else if (self.slow_flags & SLOW_STREAMS) != 0 && self.slow.as_deref().is_some_and(|s| s.streams.contains_key(id)) {
             self.insert_overflow(id, state);
@@ -1044,7 +1217,7 @@ impl StreamRegistry {
     fn finish_fast_data_server_slow(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
         const SLOW_DISALLOW: u8 = ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED;
         let st = if let Some(i) = self.find_slot(id) {
-            let st = self.fast.as_deref()?.slots[i].1;
+            let st = self.fast.as_deref()?[i].1;
             if (st.flags & SLOW_DISALLOW) != 0 {
                 return None;
             }
@@ -1076,7 +1249,7 @@ impl StreamRegistry {
             if (self.active_mask & bit) != 0
                 && let Some(fast) = self.fast.as_deref()
             {
-                let (sid, st) = fast.slots[base];
+                let (sid, st) = fast[base];
                 if sid == id {
                     if (st.flags & (ST_TRAILERS_RECV | ST_TRAILERS_PEND | ST_AWAIT_FINAL | ST_CONNECT | ST_WT_CLOSED)) != 0 {
                         return None;
@@ -1093,7 +1266,7 @@ impl StreamRegistry {
     pub(crate) fn remove(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> {
         let removed = if let Some(i) = self.find_slot(id) {
             self.clear_fast_slot(i, id);
-            self.fast.as_deref().map(|f| f.slots[i].1)
+            self.fast.as_deref().map(|f| f[i].1)
         } else if (self.slow_flags & SLOW_STREAMS) == 0 {
             None
         } else {

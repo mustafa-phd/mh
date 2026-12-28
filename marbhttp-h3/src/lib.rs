@@ -659,13 +659,13 @@ pub mod frame {
     }
     #[cold]
     #[inline(never)]
-    fn parse_h3_frame_slow<const REQ_ONLY: bool>(buf: &[u8], max_payload_len: usize, allow_push: bool) -> Result<(H3Frame<'_>, usize), H3Error> {
+    fn parse_h3_frame_slow(buf: &[u8], max_payload_len: usize, req_only: bool, allow_push: bool) -> Result<(H3Frame<'_>, usize), H3Error> {
         let (raw, n1) = decode_varint(buf)?;
-        if !REQ_ONLY {
+        if !req_only {
             bail_if!(H3FrameType::is_reserved_h2(raw), H3Error::FrameUnexpected);
         }
         let (length, n2) = decode_varint(&buf[n1..])?;
-        if REQ_ONLY {
+        if req_only {
             bail_if!(matches!(raw, 0x02..=0x04 | 0x06..=0x09 | 0x0c | 0x0d | 0x0f0700 | 0x0f0701) || (raw == 0x05 && !allow_push), H3Error::FrameUnexpected);
         }
         let (payload, total) = slice_frame_payload(buf, n1 + n2, length, max_payload_len)?;
@@ -706,7 +706,7 @@ pub mod frame {
                 } else if $w < 0xc000_0000 {
                     (($w & 0x3fff_ffff) as usize, $tl + 4)
                 } else {
-                    return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push);
+                    return parse_h3_frame_slow(buf, max_payload_len, REQ_ONLY, allow_push);
                 }
             };
         }
@@ -729,7 +729,7 @@ pub mod frame {
             }
             if b0 < 64 {
                 if b0.wrapping_sub(2) <= 0x0b {
-                    return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push);
+                    return parse_h3_frame_slow(buf, max_payload_len, REQ_ONLY, allow_push);
                 }
                 let (pl, hl) = if buf[1] < 0x40 {
                     (buf[1] as usize, 2usize)
@@ -742,7 +742,7 @@ pub mod frame {
             if b0 < 0x80 {
                 let raw = (((b0 & 0x3f) as u64) << 8) | (buf[1] as u64);
                 if raw <= 0x0d {
-                    return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push);
+                    return parse_h3_frame_slow(buf, max_payload_len, REQ_ONLY, allow_push);
                 }
                 let (pl, hl) = if buf[2] < 0x40 {
                     (buf[2] as usize, 3usize)
@@ -753,7 +753,7 @@ pub mod frame {
                 finish_fast!(pl, hl, |payload| H3Frame::Unknown { frame_type: raw, payload });
             }
         }
-        parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len, allow_push)
+        parse_h3_frame_slow(buf, max_payload_len, REQ_ONLY, allow_push)
     }
     #[inline(always)]
     pub(crate) fn parse_h3_request_frame(buf: &[u8], max_payload_len: usize, allow_push: bool) -> Result<(H3Frame<'_>, usize), H3Error> {
