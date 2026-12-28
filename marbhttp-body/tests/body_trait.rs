@@ -1,8 +1,26 @@
 #[path = "common/hash.rs"]
 mod hash_util;
+#[cfg(feature = "std")]
+#[path = "common/io_err.rs"]
+mod io_err;
 use hash_util::assert_hash_eq;
 use marbhttp_body::{Body, BodyFrame, Empty, Full, LengthLimitError, Limited, LimitedError, MapFrame, SizeHint};
 type TrailerSlice<'a> = &'a [(&'a [u8], &'a [u8])];
+
+struct ErrBody<D, E>(fn() -> E, core::marker::PhantomData<D>);
+impl<D, E> ErrBody<D, E> {
+    fn new(f: fn() -> E) -> Self {
+        Self(f, core::marker::PhantomData)
+    }
+}
+impl<D: AsRef<[u8]>, E> Body for ErrBody<D, E> {
+    type Data = D;
+    type Trailers = ();
+    type Error = E;
+    fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+        Err((self.0)())
+    }
+}
 
 struct MultiFrameBody<'a> {
     frames: &'a [BodyFrame<&'a [u8], TrailerSlice<'a>>],
@@ -87,16 +105,7 @@ fn body_empty_full_limited_and_map_frame_no_std_core() {
     map_mut.get_mut().idx = 2;
     assert_eq!(map_mut.next_frame(), Ok(Some(BodyFrame::Trailers(trls))));
 
-    struct FailingBody;
-    impl Body for FailingBody {
-        type Data = &'static [u8];
-        type Trailers = ();
-        type Error = &'static str;
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            Err("boom")
-        }
-    }
-    assert_eq!(Limited::new(FailingBody, 16).next_frame(), Err(LimitedError::Inner("boom")));
+    assert_eq!(Limited::new(ErrBody::<&'static [u8], _>::new(|| "boom"), 16).next_frame(), Err(LimitedError::Inner("boom")));
 }
 
 #[test]
@@ -123,16 +132,7 @@ fn limited_latches_and_combinators_map_err_either_no_std() {
     assert!(lim_full.get_ref().is_end_stream() && !lim_full.is_end_stream());
     assert_eq!(lim_full.next_frame(), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 3 })));
 
-    struct ErrBody;
-    impl Body for ErrBody {
-        type Data = &'static [u8];
-        type Trailers = ();
-        type Error = u32;
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            Err(42)
-        }
-    }
-    assert_eq!(ErrBody.map_err(|e| e + 1).next_frame(), Err(43));
+    assert_eq!(ErrBody::<&'static [u8], _>::new(|| 42u32).map_err(|e| e + 1).next_frame(), Err(43));
     let mut ok_mapped = MapErr::new(Full::new(b"hi".as_slice()), |_| 0u8);
     assert_eq!((ok_mapped.size_hint(), ok_mapped.next_frame(), ok_mapped.is_end_stream()), (SizeHint::with_exact(2), Ok(Some(BodyFrame::Data(b"hi".as_slice()))), true));
 
@@ -404,10 +404,8 @@ mod std_body_tests {
         w_bad.write_all(b"ok").unwrap();
         let before_len = w_bad.encoder().wire_written() as usize;
         let bad_err = w_bad.finish_with_trailers([(b"X-Large".as_slice(), big_val.as_slice()), (b"Bad Name".as_slice(), b"v".as_slice())]).unwrap_err();
-        assert_eq!(
-            (bad_err.kind(), bad_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::EncodeError>()), out.len()),
-            (ErrorKind::InvalidInput, Some(&marbhttp_body::EncodeError::InvalidTrailerName), before_len)
-        );
+        io_err::assert_io_err(&bad_err, ErrorKind::InvalidInput, &marbhttp_body::EncodeError::InvalidTrailerName);
+        assert_eq!(out.len(), before_len);
 
         // Stream BodyReader -> BodyWriter, Full -> CL BodyWriter, IoErrBody -> BrokenPipe.
         let src_wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sig: sha256\r\n\r\n";
@@ -415,21 +413,13 @@ mod std_body_tests {
         assert_eq!((sbody.as_slice(), strls.as_slice()), (b"hello world".as_slice(), [(b"X-Sig".to_vec(), b"sha256".to_vec())].as_slice()));
         assert_eq!(BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::ContentLength(5))).write_body(Full::new(b"exact".as_slice())).unwrap(), b"exact");
 
-        struct IoErrBody;
-        impl Body for IoErrBody {
-            type Data = Vec<u8>;
-            type Trailers = ();
-            type Error = io::Error;
-            fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-                Err(io::Error::new(ErrorKind::BrokenPipe, "pipe"))
-            }
-        }
-        assert_eq!(BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)).write_body(IoErrBody).unwrap_err().kind(), ErrorKind::BrokenPipe);
+        let io_err_body = ErrBody::<Vec<u8>, _>::new(|| io::Error::new(ErrorKind::BrokenPipe, "pipe"));
+        assert_eq!(BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked)).write_body(io_err_body).unwrap_err().kind(), ErrorKind::BrokenPipe);
 
         // NoBody, CloseDelimited, and EmptyFinalDataBody.
         assert!(BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::NoBody)).write_body(Empty::<&[u8], ()>::new()).unwrap().is_empty());
         let nb_err = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::NoBody)).write_body(Full::new(b"x".as_slice())).unwrap_err();
-        assert_eq!((nb_err.kind(), nb_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::EncodeError>())), (ErrorKind::InvalidInput, Some(&marbhttp_body::EncodeError::LengthOverflow)));
+        io_err::assert_io_err(&nb_err, ErrorKind::InvalidInput, &marbhttp_body::EncodeError::LengthOverflow);
         assert_eq!(BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::CloseDelimited)).write_body(Full::new(b"eof-stream".as_slice())).unwrap(), b"eof-stream");
         struct EmptyFinalDataBody(bool);
         impl Body for EmptyFinalDataBody {
@@ -555,32 +545,21 @@ mod std_body_tests {
         let mut rb_excess = ReadBody::<_, 3>::with_exact_len(Cursor::new(b"abcdef".as_slice()), 4);
         assert_eq!((rb_excess.next_frame().unwrap(), rb_excess.size_hint(), rb_excess.next_frame().unwrap()), (Some(BodyFrame::Data(b"abc".to_vec())), SizeHint::with_exact(1), Some(BodyFrame::Data(b"d".to_vec()))));
         assert!(!rb_excess.is_end_stream() && rb_excess.size_hint() == SizeHint::with_exact(0));
-        let excess_err = rb_excess.next_frame().unwrap_err();
-        assert_eq!((excess_err.kind(), excess_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>())), (ErrorKind::InvalidData, Some(&marbhttp_body::BodyError::BodyTooLarge)));
-        let excess_err2 = rb_excess.next_frame().unwrap_err();
-        assert_eq!(
-            (rb_excess.is_end_stream(), excess_err2.kind(), excess_err2.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>())),
-            (true, ErrorKind::InvalidData, Some(&marbhttp_body::BodyError::BodyTooLarge))
-        );
+        io_err::assert_io_err(&rb_excess.next_frame().unwrap_err(), ErrorKind::InvalidData, &marbhttp_body::BodyError::BodyTooLarge);
+        io_err::assert_io_err(&rb_excess.next_frame().unwrap_err(), ErrorKind::InvalidData, &marbhttp_body::BodyError::BodyTooLarge);
+        assert!(rb_excess.is_end_stream());
 
         let mut rb_short = ReadBody::<_, 4>::with_exact_len(Cursor::new(b"ab".as_slice()), 5);
         assert_eq!(rb_short.next_frame().unwrap(), Some(BodyFrame::Data(b"ab".to_vec())));
-        let short_err = rb_short.next_frame().unwrap_err();
-        assert_eq!((short_err.kind(), short_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>())), (ErrorKind::UnexpectedEof, Some(&marbhttp_body::BodyError::Incomplete)));
-        let short_err2 = rb_short.next_frame().unwrap_err();
-        assert_eq!(
-            (rb_short.is_end_stream(), short_err2.kind(), short_err2.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>())),
-            (true, ErrorKind::UnexpectedEof, Some(&marbhttp_body::BodyError::Incomplete))
-        );
+        io_err::assert_io_err(&rb_short.next_frame().unwrap_err(), ErrorKind::UnexpectedEof, &marbhttp_body::BodyError::Incomplete);
+        io_err::assert_io_err(&rb_short.next_frame().unwrap_err(), ErrorKind::UnexpectedEof, &marbhttp_body::BodyError::Incomplete);
+        assert!(rb_short.is_end_stream());
 
         let mut rb_zero_ok = ReadBody::<_, 8>::with_exact_len(Cursor::new(b"".as_slice()), 0);
         assert!(rb_zero_ok.size_hint() == SizeHint::with_exact(0) && rb_zero_ok.next_frame().unwrap().is_none() && rb_zero_ok.is_end_stream());
         let mut rb_zero_excess = ReadBody::<_, 8>::with_exact_len(Cursor::new(b"unused".as_slice()), 0);
-        let zero_err = rb_zero_excess.next_frame().unwrap_err();
-        assert_eq!(
-            (zero_err.kind(), zero_err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body::BodyError>()), rb_zero_excess.is_end_stream()),
-            (ErrorKind::InvalidData, Some(&marbhttp_body::BodyError::BodyTooLarge), true)
-        );
+        io_err::assert_io_err(&rb_zero_excess.next_frame().unwrap_err(), ErrorKind::InvalidData, &marbhttp_body::BodyError::BodyTooLarge);
+        assert!(rb_zero_excess.is_end_stream());
 
         let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: ok\r\nX-Two: 2\r\n\r\n";
         let mut stream_reader: BodyStreamReader<_> = mk_reader::<16>(wire, Framing::Chunked).limited(32).into_reader();

@@ -453,6 +453,12 @@ mod inflate {
     }
 
     #[inline(always)]
+    fn check_done(input: &[u8]) -> Result<CodecProgress, CE> {
+        bail_if!(!input.is_empty(), CE::AlreadyFinished);
+        Ok(CodecProgress { consumed: 0, produced: 0, finished: true })
+    }
+
+    #[inline(always)]
     fn finish_step(res: Result<bool, CE>, is_eof: bool, in_pos: usize, in_len: usize, out_pos: usize, out_len: usize, latch: impl FnOnce(CE)) -> Result<CodecProgress, CE> {
         match res {
             Ok(finished) => {
@@ -1252,10 +1258,7 @@ mod inflate {
             if let InfState::Errored(e) = self.state {
                 return Err(e);
             } else if matches!(self.state, InfState::Done) {
-                if !input.is_empty() {
-                    return Err(CE::AlreadyFinished);
-                }
-                return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+                return check_done(input);
             }
             let (mut in_pos, mut out_pos) = (0usize, 0usize);
             let res: Result<bool, CE> = (|| loop {
@@ -1364,15 +1367,30 @@ mod inflate {
         }
     }
 
+    #[inline]
+    fn deflate_body_step(
+        deflate: &mut DeflateDecoder, (input, in_pos): (&[u8], &mut usize), (output, out_pos): (&mut [u8], &mut usize), is_eof: bool, (trailer_buf, buf_len): (&mut [u8], &mut u8), mut on_out: impl FnMut(&[u8]),
+    ) -> Result<bool, CE> {
+        let p = deflate.process(&input[*in_pos..], &mut output[*out_pos..], is_eof)?;
+        if p.produced > 0 {
+            on_out(&output[*out_pos..*out_pos + p.produced]);
+            *out_pos += p.produced;
+        }
+        *in_pos += p.consumed;
+        if p.finished {
+            *buf_len = deflate.drain_unused_bytes(trailer_buf) as u8;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     impl StreamCodec for ZlibDecoder {
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
             if let ZlibState::Errored(e) = self.state {
                 return Err(e);
             } else if matches!(self.state, ZlibState::Done) {
-                if !input.is_empty() {
-                    return Err(CE::AlreadyFinished);
-                }
-                return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+                return check_done(input);
             }
             let (mut in_pos, mut out_pos) = (0usize, 0usize);
             let res: Result<bool, CE> = (|| loop {
@@ -1387,14 +1405,7 @@ mod inflate {
                         (self.buf_len, self.state) = (0, ZlibState::Body);
                     }
                     ZlibState::Body => {
-                        let p = self.deflate.process(&input[in_pos..], &mut output[out_pos..], is_eof)?;
-                        if p.produced > 0 {
-                            self.adler = adler32_update(self.adler, &output[out_pos..out_pos + p.produced]);
-                            out_pos += p.produced;
-                        }
-                        in_pos += p.consumed;
-                        if p.finished {
-                            self.buf_len = self.deflate.drain_unused_bytes(&mut self.buf) as u8;
+                        if deflate_body_step(&mut self.deflate, (input, &mut in_pos), (output, &mut out_pos), is_eof, (&mut self.buf, &mut self.buf_len), |s| self.adler = adler32_update(self.adler, s))? {
                             self.state = ZlibState::Trailer;
                         } else {
                             return Ok(false);
@@ -1595,10 +1606,7 @@ mod inflate {
             if let GzipState::Errored(e) = self.state {
                 return Err(e);
             } else if matches!(self.state, GzipState::Done) {
-                if !input.is_empty() {
-                    return Err(CE::AlreadyFinished);
-                }
-                return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+                return check_done(input);
             }
             let (mut in_pos, mut out_pos) = (0usize, 0usize);
             let res: Result<bool, CE> = (|| loop {
@@ -1622,15 +1630,10 @@ mod inflate {
                         }
                     }
                     GzipState::Body => {
-                        let p = self.deflate.process(&input[in_pos..], &mut output[out_pos..], is_eof)?;
-                        if p.produced > 0 {
-                            self.crc = crc32_update(self.crc, &output[out_pos..out_pos + p.produced]);
-                            self.isize_mod = self.isize_mod.wrapping_add(p.produced as u32);
-                            out_pos += p.produced;
-                        }
-                        in_pos += p.consumed;
-                        if p.finished {
-                            self.buf_len = self.deflate.drain_unused_bytes(&mut self.buf[..8]) as u8;
+                        if deflate_body_step(&mut self.deflate, (input, &mut in_pos), (output, &mut out_pos), is_eof, (&mut self.buf[..8], &mut self.buf_len), |s| {
+                            self.crc = crc32_update(self.crc, s);
+                            self.isize_mod = self.isize_mod.wrapping_add(s.len() as u32);
+                        })? {
                             self.state = GzipState::Trailer;
                         } else {
                             return Ok(false);
@@ -1872,13 +1875,9 @@ mod inflate {
                 self.scratch.resize(out_cap, 0);
             }
             loop {
-                let has_pending = self.in_pos < self.pending_in.len();
-                let has_current = self.current_in.as_ref().is_some_and(|d| self.cur_pos < d.as_ref().len());
-                if !has_pending && !has_current && !self.inner_eof {
+                if !self.has_unconsumed_input() && !self.inner_eof {
                     self.pending_in.clear();
-                    self.in_pos = 0;
-                    self.current_in = None;
-                    self.cur_pos = 0;
+                    (self.in_pos, self.current_in, self.cur_pos) = (0, None, 0);
                     self.pull_next_input(false)?;
                 }
                 let (from_pending, slice) = if self.in_pos < self.pending_in.len() {
@@ -1888,12 +1887,7 @@ mod inflate {
                 } else {
                     (false, &[][..])
                 };
-                let p = match self.codec.process(slice, &mut self.scratch, self.inner_eof) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return Err(self.fail(e));
-                    }
-                };
+                let p = self.codec.process(slice, &mut self.scratch, self.inner_eof).map_err(|e| self.fail(e))?;
                 if from_pending {
                     self.in_pos += p.consumed;
                     if self.in_pos >= self.pending_in.len() {
@@ -2202,63 +2196,49 @@ mod inflate {
             }
             match self.layers.len() {
                 0 => self.identity.process(input, output, is_eof),
-                1 => match self.layers[0].process(input, output, is_eof) {
-                    Ok(p) => Ok(p),
-                    Err(e) => Err(self.latch(e)),
-                },
+                1 => self.layers[0].process(input, output, is_eof).map_err(|e| self.latch(e)),
                 n => {
                     if self.all_layers_finished() {
-                        if !input.is_empty() {
-                            return Err(self.latch(CE::AlreadyFinished));
-                        }
-                        return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+                        return check_done(input).map_err(|e| self.latch(e));
                     }
-                    let (mut in_pos, mut out_pos) = (0usize, 0usize);
-                    loop {
-                        let mut progressed = false;
-                        // Stage 0: external input -> inter[0]
-                        if !self.layers[0].is_finished() && (in_pos < input.len() || is_eof) {
-                            let dst = self.inter[0].writable();
-                            if !dst.is_empty() {
-                                let p = match self.layers[0].process(&input[in_pos..], dst, is_eof) {
-                                    Ok(p) => p,
-                                    Err(e) => return Err(self.latch(e)),
-                                };
-                                in_pos += p.consumed;
-                                self.inter[0].commit(p.produced);
-                                progressed |= p.consumed > 0 || p.produced > 0 || p.finished;
+                    let res: Result<CodecProgress, CE> = (|| {
+                        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+                        loop {
+                            let mut progressed = false;
+                            // Stage 0: external input -> inter[0]
+                            if !self.layers[0].is_finished() && (in_pos < input.len() || is_eof) {
+                                let dst = self.inter[0].writable();
+                                if !dst.is_empty() {
+                                    let p = self.layers[0].process(&input[in_pos..], dst, is_eof)?;
+                                    in_pos += p.consumed;
+                                    self.inter[0].commit(p.produced);
+                                    progressed |= p.consumed > 0 || p.produced > 0 || p.finished;
+                                }
                             }
-                        }
-                        // Intermediate stages 1..n-1: inter[i-1] -> inter[i]
-                        for i in 1..n - 1 {
-                            let prev_done = self.layers[i - 1].is_finished();
-                            let (left, right) = self.inter.split_at_mut(i);
-                            let (produced, step_prog) = match Self::step_from_inter(&mut self.layers[i], prev_done, &mut left[i - 1], right[0].writable()) {
-                                Ok(v) => v,
-                                Err(e) => return Err(self.latch(e)),
-                            };
-                            right[0].commit(produced);
+                            // Intermediate stages 1..n-1: inter[i-1] -> inter[i]
+                            for i in 1..n - 1 {
+                                let prev_done = self.layers[i - 1].is_finished();
+                                let (left, right) = self.inter.split_at_mut(i);
+                                let (produced, step_prog) = Self::step_from_inter(&mut self.layers[i], prev_done, &mut left[i - 1], right[0].writable())?;
+                                right[0].commit(produced);
+                                progressed |= step_prog;
+                            }
+                            // Final stage n-1: inter[n-2] -> external output
+                            let last = n - 1;
+                            let prev_done = self.layers[last - 1].is_finished();
+                            let (produced, step_prog) = Self::step_from_inter(&mut self.layers[last], prev_done, &mut self.inter[last - 1], &mut output[out_pos..])?;
+                            out_pos += produced;
                             progressed |= step_prog;
-                        }
-                        // Final stage n-1: inter[n-2] -> external output
-                        let last = n - 1;
-                        let prev_done = self.layers[last - 1].is_finished();
-                        let (produced, step_prog) = match Self::step_from_inter(&mut self.layers[last], prev_done, &mut self.inter[last - 1], &mut output[out_pos..]) {
-                            Ok(v) => v,
-                            Err(e) => return Err(self.latch(e)),
-                        };
-                        out_pos += produced;
-                        progressed |= step_prog;
-                        if self.all_layers_finished() {
-                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
-                        }
-                        if !progressed || out_pos == output.len() {
-                            if !progressed && is_eof && in_pos == input.len() && out_pos == 0 && !output.is_empty() {
-                                return Err(self.latch(CE::UnexpectedEof));
+                            if self.all_layers_finished() {
+                                return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
                             }
-                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                            if !progressed || out_pos == output.len() {
+                                bail_if!(!progressed && is_eof && in_pos == input.len() && out_pos == 0 && !output.is_empty(), CE::UnexpectedEof);
+                                return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
+                            }
                         }
-                    }
+                    })();
+                    res.map_err(|e| self.latch(e))
                 }
             }
         }
@@ -2772,6 +2752,51 @@ mod deflate {
         }
     }
 
+    #[inline(always)]
+    fn flush_bit_buf(out: &mut Vec<u8>, bit_buf: &mut u64, bit_len: &mut u8) {
+        while *bit_len >= 8 {
+            out.push(*bit_buf as u8);
+            *bit_buf >>= 8;
+            *bit_len -= 8;
+        }
+        if *bit_len > 0 {
+            out.push(*bit_buf as u8);
+            (*bit_buf, *bit_len) = (0, 0);
+        }
+    }
+
+    #[inline(always)]
+    fn lz77_scan_block(
+        buf: &[u8], (mut pos, end, min_lookahead, raw_limit): (usize, usize, usize, usize), (head, prev): (&mut [u16], &mut [u16]), (tokens, mut tok_len): (&mut [u16], usize), freqs: &mut BlockFreqsBuf,
+        params: Lz77Params, misses: &mut usize,
+    ) -> (usize, usize) {
+        let tok_cap = tokens.len();
+        while end - pos >= min_lookahead && tok_len + 2 <= tok_cap && pos < raw_limit {
+            let avail = end - pos;
+            let (best_len, best_dist) = find_best_match(buf, pos, avail, head, prev, params);
+            if best_len >= MIN_MATCH {
+                *misses = 0;
+                tokens[tok_len] = 256 + (best_len - MIN_MATCH) as u16;
+                tokens[tok_len + 1] = (best_dist - 1) as u16;
+                tok_len += 2;
+                freqs.record_match(best_len, best_dist);
+                insert_match_hashes(buf, pos, best_len, end, head, prev, params);
+                pos += best_len;
+            } else {
+                *misses += 1;
+                let max_step = avail.saturating_sub(min_lookahead - 1).min(raw_limit - pos).min(tok_cap - tok_len);
+                let step = (1 + (*misses >> 5)).min(16).min(max_step).max(1);
+                for &b in &buf[pos..pos + step] {
+                    tokens[tok_len] = u16::from(b);
+                    tok_len += 1;
+                    freqs.record_lit(b);
+                }
+                pos += step;
+            }
+        }
+        (pos, tok_len)
+    }
+
     /// Pure-Rust, zero-dependency streaming RFC 1951 raw DEFLATE encoder implementing [`StreamCodec`].
     #[derive(Clone, Debug)]
     pub struct DeflateEncoder {
@@ -2846,16 +2871,16 @@ mod deflate {
 
         #[inline(always)]
         fn flush_bits(&mut self) {
-            while self.bit_len >= 8 {
-                self.out_buf.push(self.bit_buf as u8);
-                self.bit_buf >>= 8;
-                self.bit_len -= 8;
+            flush_bit_buf(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len);
+        }
+
+        #[inline(always)]
+        fn finish_drain(&mut self, output: &mut [u8], mut out_pos: usize, consumed: usize) -> CodecProgress {
+            out_pos += self.drain_out(&mut output[out_pos..]);
+            if self.finished_encoding && self.out_buf.is_empty() {
+                self.done = true;
             }
-            if self.bit_len > 0 {
-                self.out_buf.push(self.bit_buf as u8);
-                self.bit_buf = 0;
-                self.bit_len = 0;
-            }
+            CodecProgress { consumed, produced: out_pos, finished: self.done }
         }
 
         #[inline]
@@ -3056,23 +3081,12 @@ mod deflate {
             let fin_bit = u32::from(is_final);
 
             if stored_bits <= fixed_bits {
-                let (mut bb, mut bl) = (*bit_buf, *bit_len);
-                put_bits(out_buf, &mut bb, &mut bl, fin_bit, 3);
-                while bl >= 8 {
-                    out_buf.push(bb as u8);
-                    bb >>= 8;
-                    bl -= 8;
-                }
-                if bl > 0 {
-                    out_buf.push(bb as u8);
-                    bb = 0;
-                    bl = 0;
-                }
+                put_bits(out_buf, bit_buf, bit_len, fin_bit, 3);
+                flush_bit_buf(out_buf, bit_buf, bit_len);
                 let len16 = raw_len as u16;
                 out_buf.extend_from_slice(&len16.to_le_bytes());
                 out_buf.extend_from_slice(&(!len16).to_le_bytes());
                 out_buf.extend_from_slice(raw);
-                (*bit_buf, *bit_len) = (bb, bl);
             } else {
                 let mut bw = BitWriter::new(out_buf, *bit_buf, *bit_len);
                 bw.put_bits(fin_bit | 0b010, 3);
@@ -3118,42 +3132,32 @@ mod deflate {
             };
             let mut head = vec![0u16; hash_size];
             let mut prev = vec![0u16; prev_len];
-            let mut tokens = Vec::with_capacity(end.min(TOK_CAP) + 2);
+            let mut tokens = vec![0u16; end.min(TOK_CAP) + 2];
             let mut freqs = BlockFreqsBuf::new();
             let (mut pos, mut misses) = (0usize, 0usize);
 
             while pos < end {
                 let block_start = pos;
-                tokens.clear();
                 freqs.reset();
-
-                while pos < end && tokens.len() + 2 <= TOK_CAP {
-                    let avail = end - pos;
-                    let (best_len, best_dist) = find_best_match(input, pos, avail, &mut head, &mut prev, params);
-                    if best_len >= MIN_MATCH {
-                        misses = 0;
-                        tokens.push(256 + (best_len - MIN_MATCH) as u16);
-                        tokens.push((best_dist - 1) as u16);
-                        freqs.record_match(best_len, best_dist);
-                        insert_match_hashes(input, pos, best_len, end, &mut head, &mut prev, params);
-                        pos += best_len;
-                    } else {
-                        misses += 1;
-                        let step = (1 + (misses >> 5)).min(16).min(avail).min(TOK_CAP - tokens.len());
-                        for &b in &input[pos..pos + step] {
-                            tokens.push(u16::from(b));
-                            freqs.record_lit(b);
-                        }
-                        pos += step;
-                    }
-                }
+                let tok_len;
+                (pos, tok_len) = lz77_scan_block(input, (pos, end, 1, end), (&mut head, &mut prev), (&mut tokens, 0), &mut freqs, params, &mut misses);
                 freqs.lit[256] = 1;
                 let is_final = pos == end;
-                Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, &tokens, &input[block_start..pos], &freqs, is_final);
+                Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], &freqs, is_final);
                 if is_final {
                     self.flush_bits();
                     self.finished_encoding = true;
                 }
+            }
+        }
+
+        #[inline]
+        fn maybe_slide(&mut self) {
+            if self.pos >= SLIDE_TRIGGER {
+                if self.tok_len > 0 {
+                    self.flush_block(false);
+                }
+                self.slide_window();
             }
         }
 
@@ -3164,12 +3168,7 @@ mod deflate {
             let mut misses = 0usize;
 
             while self.end - self.pos >= min_lookahead && self.out_buf.len() < out_limit {
-                if self.pos >= SLIDE_TRIGGER {
-                    if self.tok_len > 0 {
-                        self.flush_block(false);
-                    }
-                    self.slide_window();
-                }
+                self.maybe_slide();
                 if self.tok_len + 2 > TOK_CAP || self.pos - self.block_raw_start >= MAX_STORED_BLOCK - MAX_MATCH {
                     self.flush_block(false);
                     if self.out_buf.len() >= out_limit {
@@ -3178,43 +3177,13 @@ mod deflate {
                 }
 
                 let freqs = self.freqs.get_or_insert_with(|| Box::new(BlockFreqsBuf::new()));
-                let win = &self.win[..];
                 let (head, rest) = self.tables.split_at_mut(HASH_SIZE);
                 let (prev, tokens) = rest.split_at_mut(WIN_SIZE);
-                let mut pos = self.pos;
-                let end = self.end;
-                let mut tok_len = self.tok_len;
                 let raw_limit = (self.block_raw_start + MAX_STORED_BLOCK - MAX_MATCH).min(SLIDE_TRIGGER);
-
-                while end - pos >= min_lookahead && tok_len + 2 <= TOK_CAP && pos < raw_limit {
-                    let avail = end - pos;
-                    let (best_len, best_dist) = find_best_match(win, pos, avail, head, prev, params);
-                    if best_len >= MIN_MATCH {
-                        misses = 0;
-                        tokens[tok_len] = 256 + (best_len - MIN_MATCH) as u16;
-                        tokens[tok_len + 1] = (best_dist - 1) as u16;
-                        tok_len += 2;
-                        freqs.record_match(best_len, best_dist);
-                        insert_match_hashes(win, pos, best_len, end, head, prev, params);
-                        pos += best_len;
-                    } else {
-                        misses += 1;
-                        let max_step = (avail.saturating_sub(min_lookahead - 1)).min(raw_limit - pos).min(TOK_CAP - tok_len);
-                        let step = (1 + (misses >> 5)).min(16).min(max_step).max(1);
-                        for &b in &win[pos..pos + step] {
-                            tokens[tok_len] = u16::from(b);
-                            tok_len += 1;
-                            freqs.record_lit(b);
-                        }
-                        pos += step;
-                    }
-                }
-                self.pos = pos;
-                self.tok_len = tok_len;
-                if tok_len > 0 {
+                (self.pos, self.tok_len) = lz77_scan_block(&self.win, (self.pos, self.end, min_lookahead, raw_limit), (head, prev), (tokens, self.tok_len), freqs, params, &mut misses);
+                if self.tok_len > 0 {
                     let final_now = is_eof && self.pos == self.end;
-                    let must_flush = final_now || self.tok_len + 2 > TOK_CAP || self.pos - self.block_raw_start >= MAX_STORED_BLOCK - MAX_MATCH || self.pos >= SLIDE_TRIGGER;
-                    if must_flush {
+                    if final_now || self.tok_len + 2 > TOK_CAP || self.pos - self.block_raw_start >= MAX_STORED_BLOCK - MAX_MATCH || self.pos >= SLIDE_TRIGGER {
                         self.flush_block(final_now);
                     }
                 }
@@ -3299,51 +3268,31 @@ mod deflate {
                 if is_eof && !self.finished_encoding {
                     self.emit_stored_block(true);
                     self.finished_encoding = true;
-                    out_pos += self.drain_out(&mut output[out_pos..]);
                 }
-                if self.finished_encoding && self.out_buf.is_empty() {
-                    self.done = true;
-                }
-                return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: self.done });
+                return Ok(self.finish_drain(output, out_pos, in_pos));
             }
 
             if self.win.is_empty() && is_eof && input.len() < MIN_MATCH {
-                let mut bit_buf = self.bit_buf;
-                let mut bit_len = self.bit_len;
-                put_bits(&mut self.out_buf, &mut bit_buf, &mut bit_len, 0b011, 3);
+                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
                 for &b in input {
                     let s = usize::from(b);
-                    put_bits(&mut self.out_buf, &mut bit_buf, &mut bit_len, u32::from(FIXED_LITLEN.0[s]), FIXED_LITLEN.1[s]);
+                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0[s]), FIXED_LITLEN.1[s]);
                 }
-                put_bits(&mut self.out_buf, &mut bit_buf, &mut bit_len, u32::from(FIXED_LITLEN.0[256]), FIXED_LITLEN.1[256]);
-                (self.bit_buf, self.bit_len) = (bit_buf, bit_len);
+                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0[256]), FIXED_LITLEN.1[256]);
                 self.flush_bits();
                 self.finished_encoding = true;
-                out_pos += self.drain_out(&mut output[out_pos..]);
-                if self.out_buf.is_empty() {
-                    self.done = true;
-                }
-                return Ok(CodecProgress { consumed: input.len(), produced: out_pos, finished: self.done });
+                return Ok(self.finish_drain(output, out_pos, input.len()));
             }
 
             if self.win.is_empty() && is_eof && input.len() <= MAX_STORED_BLOCK {
                 self.encode_oneshot(input);
-                out_pos += self.drain_out(&mut output[out_pos..]);
-                if self.out_buf.is_empty() {
-                    self.done = true;
-                }
-                return Ok(CodecProgress { consumed: input.len(), produced: out_pos, finished: self.done });
+                return Ok(self.finish_drain(output, out_pos, input.len()));
             }
 
             self.ensure_lz77_tables(output.len().max(input.len() / 2 + 1024));
             let out_limit = output.len().max(4096);
             loop {
-                if self.pos >= SLIDE_TRIGGER {
-                    if self.tok_len > 0 {
-                        self.flush_block(false);
-                    }
-                    self.slide_window();
-                }
+                self.maybe_slide();
                 let space = self.win.len() - self.end;
                 let take = space.min(input.len() - in_pos);
                 if take > 0 {
@@ -3354,44 +3303,22 @@ mod deflate {
                 let at_eof = is_eof && in_pos == input.len();
                 self.encode_lz77(at_eof, false, out_limit);
                 out_pos += self.drain_out(&mut output[out_pos..]);
-                if self.out_pos < self.out_buf.len() || out_pos == output.len() {
-                    break;
-                }
-                if self.finished_encoding {
-                    self.done = true;
-                    break;
-                }
-                if in_pos == input.len() {
+                if self.out_pos < self.out_buf.len() || out_pos == output.len() || self.finished_encoding || in_pos == input.len() {
                     break;
                 }
             }
-            if self.finished_encoding && self.out_buf.is_empty() {
-                self.done = true;
-            }
-            Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: self.done })
+            Ok(self.finish_drain(output, out_pos, in_pos))
         }
 
         fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
             if self.done {
                 return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
             }
-            if self.finished_encoding {
-                let produced = self.drain_out(output);
-                let drained = self.out_pos == self.out_buf.len();
-                if drained {
-                    self.done = true;
-                    self.sync_flushing = false;
-                }
-                return Ok(CodecProgress { consumed: 0, produced, finished: drained });
-            }
-            if !self.sync_flushing {
-                if self.level == CompressionLevel::None {
-                    if !self.win.is_empty() {
+            if !self.finished_encoding && !self.sync_flushing {
+                if !self.win.is_empty() {
+                    if self.level == CompressionLevel::None {
                         self.emit_stored_block(false);
-                    }
-                    self.emit_sync_marker();
-                } else {
-                    if !self.win.is_empty() {
+                    } else {
                         if self.pos < self.end {
                             self.encode_lz77(false, true, usize::MAX);
                         }
@@ -3399,13 +3326,14 @@ mod deflate {
                             self.flush_block(false);
                         }
                     }
-                    self.emit_sync_marker();
                 }
+                self.emit_sync_marker();
                 self.sync_flushing = true;
             }
             let produced = self.drain_out(output);
             let drained = self.out_pos == self.out_buf.len();
             if drained {
+                self.done |= self.finished_encoding;
                 self.sync_flushing = false;
             }
             Ok(CodecProgress { consumed: 0, produced, finished: drained })

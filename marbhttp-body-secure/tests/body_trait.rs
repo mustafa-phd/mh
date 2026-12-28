@@ -1,3 +1,7 @@
+#[cfg(feature = "std")]
+#[path = "../../marbhttp-body/tests/common/io_err.rs"]
+mod io_err;
+
 use marbhttp_body_secure::{Body, BodyFrame, Empty, Full, Limited, MapFrame, SizeHint};
 #[test]
 fn secure_crate_reexports_body_trait_and_combinators() {
@@ -28,10 +32,7 @@ fn secure_body_reader_implements_body_and_collect_bounded() {
     assert!(matches!(reader_lim.collect_bounded(5), Err(LimitedError::LimitExceeded(LengthLimitError { limit: 5 }))));
     let mut bad_reader = SecureBodyReader::<_, 64>::new(Cursor::new(b"2\r\nhi\r\n0\r\nHost: evil.com\r\n\r\n".as_slice()), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::new()).unwrap());
     match bad_reader.collect_bounded(64) {
-        Err(LimitedError::Inner(e)) => {
-            assert_eq!(e.kind(), ErrorKind::InvalidData);
-            assert_eq!(e.get_ref().and_then(|s| s.downcast_ref::<marbhttp_body_secure::SecureBodyError>()), Some(&marbhttp_body_secure::SecureBodyError::TrailerFramingHeader));
-        }
+        Err(LimitedError::Inner(e)) => io_err::assert_io_err(&e, ErrorKind::InvalidData, &marbhttp_body_secure::SecureBodyError::TrailerFramingHeader),
         other => panic!("expected Inner(InvalidData(TrailerFramingHeader)), got {other:?}"),
     }
 }
@@ -68,8 +69,7 @@ fn secure_body_writer_write_body_and_atomic_large_trailer_rollback() {
     let pol = SecureAllowlistEncodePolicy::with_allowlist(SecureBodyConfig::new(), &allow);
     let reader_bad = SecureBodyReader::<_, 64>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new()).unwrap());
     let err = pol.body_writer(Vec::new(), Framing::Chunked).write_body(reader_bad).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body_secure::EncodeError>()), Some(&marbhttp_body_secure::EncodeError::ForbiddenTrailer));
+    io_err::assert_io_err(&err, ErrorKind::InvalidInput, &marbhttp_body_secure::EncodeError::ForbiddenTrailer);
 
     // Atomic >2048B trailer rollback on forbidden trailer.
     let mut sink = Vec::new();
@@ -78,8 +78,7 @@ fn secure_body_writer_write_body_and_atomic_large_trailer_rollback() {
     let before = w.encoder().wire_written() as usize;
     let big = vec![b'a'; 3000];
     let err2 = w.finish_with_trailers([(b"X-Big".as_slice(), big.as_slice()), (b"Host".as_slice(), b"evil".as_slice())]).unwrap_err();
-    assert_eq!(err2.kind(), ErrorKind::InvalidInput);
-    assert_eq!(err2.get_ref().and_then(|e| e.downcast_ref::<marbhttp_body_secure::EncodeError>()), Some(&marbhttp_body_secure::EncodeError::ForbiddenTrailer));
+    io_err::assert_io_err(&err2, ErrorKind::InvalidInput, &marbhttp_body_secure::EncodeError::ForbiddenTrailer);
     assert_eq!(sink.len(), before);
 }
 

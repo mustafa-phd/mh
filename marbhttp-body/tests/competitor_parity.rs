@@ -24,6 +24,9 @@ fn content_encoding_token_parsing_no_std() {
 }
 
 #[cfg(feature = "alloc")]
+#[path = "common/body_drain.rs"]
+mod body_drain;
+#[cfg(feature = "alloc")]
 #[path = "common/codec_driver.rs"]
 mod codec_driver;
 #[cfg(feature = "alloc")]
@@ -56,9 +59,9 @@ mod alloc_tests {
         parse_content_encoding, CodecBody, CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder,
     };
     use marbhttp_body::multipart::{MultipartBody, MultipartBodyBuilder, MultipartConfig, MultipartDecoder};
-    use marbhttp_body::{Body, BodyFrame, Full};
+    use marbhttp_body::{Body, Full};
 
-    use super::{codec_driver, decode_incremental, mp_driver};
+    use super::{body_drain, codec_driver, decode_incremental, mp_driver};
 
     fn assert_send<T: Send>() {}
 
@@ -161,13 +164,7 @@ mod alloc_tests {
             .unwrap();
 
         let exact = body.size_hint().exact().unwrap();
-        let mut boxed = body.boxed();
-        let mut wire = Vec::new();
-        while let Some(frame) = boxed.next_frame().unwrap() {
-            if let BodyFrame::Data(chunk) = frame {
-                wire.extend_from_slice(&chunk);
-            }
-        }
+        let wire = body_drain::drain_body_data(body.boxed()).unwrap();
         assert_eq!(wire.len() as u64, exact);
 
         let mut dec = MultipartDecoder::new(b"parity-bnd", MultipartConfig::new()).unwrap();
@@ -210,14 +207,8 @@ mod alloc_tests {
             (b"deflate, gzip".as_slice(), def_then_gz.as_slice()),
             (b"gzip, deflate".as_slice(), gz_then_def.as_slice()),
         ] {
-            let mut body = CodecBody::from_content_encoding(Full::new(wire.to_vec()), hdr).unwrap();
-            let mut out = Vec::new();
-            while let Some(frame) = body.next_frame().unwrap() {
-                if let BodyFrame::Data(d) = frame {
-                    out.extend_from_slice(&d);
-                }
-            }
-            assert_eq!(out, plain, "header {:?}", core::str::from_utf8(hdr));
+            let body = CodecBody::from_content_encoding(Full::new(wire.to_vec()), hdr).unwrap();
+            assert_eq!(body_drain::drain_body_data(body).unwrap(), plain, "header {:?}", core::str::from_utf8(hdr));
         }
 
         // Stacked decoding with 5-byte chunks and reset/reuse
@@ -242,7 +233,7 @@ mod std_tests {
 
     use marbhttp_body::codec::{CodecReader, CodecWriter, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder};
     use marbhttp_body::multipart::MultipartBodyBuilder;
-    use marbhttp_body::{Body, BodyFrame};
+    use marbhttp_body::Body;
 
     #[derive(Clone, Default)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -264,29 +255,21 @@ mod std_tests {
         }
     }
 
-    use super::decode_incremental;
+    use super::{body_drain, codec_driver, decode_incremental};
 
     fn verify_codec_writer_flush<E: StreamCodec, D: StreamCodec>(enc: E, mut dec: D) {
         let shared = SharedBuf::default();
         let mut w = CodecWriter::<_, _, 8192>::new(shared.clone(), enc);
-
-        w.write_all(b"{\"line\":1}\n").unwrap();
-        w.flush().unwrap();
-        let chunk1 = shared.take_bytes();
-        assert!(chunk1.ends_with(&[0x00, 0x00, 0xFF, 0xFF]));
-        let (out1, fin1) = decode_incremental(&mut dec, &chunk1, false);
-        assert!(!fin1 && out1 == b"{\"line\":1}\n");
-
-        w.write_all(b"{\"line\":2}\n").unwrap();
-        w.flush().unwrap();
-        let chunk2 = shared.take_bytes();
-        assert!(chunk2.ends_with(&[0x00, 0x00, 0xFF, 0xFF]));
-        let (out2, fin2) = decode_incremental(&mut dec, &chunk2, false);
-        assert!(!fin2 && out2 == b"{\"line\":2}\n");
-
+        for line in [b"{\"line\":1}\n".as_slice(), b"{\"line\":2}\n"] {
+            w.write_all(line).unwrap();
+            w.flush().unwrap();
+            let chunk = shared.take_bytes();
+            assert!(chunk.ends_with(&[0x00, 0x00, 0xFF, 0xFF]));
+            let (out, fin) = decode_incremental(&mut dec, &chunk, false);
+            assert!(!fin && out == line);
+        }
         let _ = w.finish().unwrap();
-        let tail = shared.take_bytes();
-        let (out3, fin3) = decode_incremental(&mut dec, &tail, true);
+        let (out3, fin3) = decode_incremental(&mut dec, &shared.take_bytes(), true);
         assert!(fin3 && out3.is_empty());
     }
 
@@ -300,35 +283,16 @@ mod std_tests {
     #[test]
     fn multipart_body_boxed_sends_across_threads() {
         let body = MultipartBodyBuilder::<io::Error>::new(b"thr-bnd").unwrap().field_with_headers(b"k", b"v", [(b"X-Thread".as_slice(), b"ok".as_slice())]).unwrap().build().unwrap().boxed();
-
-        let handle = std::thread::spawn(move || {
-            let mut b = body;
-            let mut wire = Vec::new();
-            while let Some(frame) = b.next_frame().unwrap() {
-                if let BodyFrame::Data(d) = frame {
-                    wire.extend_from_slice(&d);
-                }
-            }
-            wire
-        });
-        let wire = handle.join().unwrap();
+        let wire = std::thread::spawn(move || body_drain::drain_body_data(body).unwrap()).join().unwrap();
         assert!(wire.windows(12).any(|w| w == b"X-Thread: ok"));
     }
 
     #[test]
     fn codec_reader_from_content_encoding_stacked() {
         let plain = b"CodecReader stacked decompression check! ".repeat(50);
-        let mut zw = CodecWriter::<_, _, 8192>::new(Vec::new(), ZlibEncoder::new());
-        zw.write_all(&plain).unwrap();
-        let deflated = zw.finish().unwrap();
-
-        let mut gw = CodecWriter::<_, _, 8192>::new(Vec::new(), GzipEncoder::new());
-        gw.write_all(&deflated).unwrap();
-        let stacked = gw.finish().unwrap();
-
-        let mut reader = CodecReader::from_content_encoding(Cursor::new(stacked), b"deflate, gzip").unwrap();
+        let stacked = codec_driver::codec_all(GzipEncoder::new(), &codec_driver::codec_all(ZlibEncoder::new(), &plain).unwrap()).unwrap();
         let mut out = Vec::new();
-        reader.read_to_end(&mut out).unwrap();
+        CodecReader::from_content_encoding(Cursor::new(stacked), b"deflate, gzip").unwrap().read_to_end(&mut out).unwrap();
         assert_eq!(out, plain);
     }
 }

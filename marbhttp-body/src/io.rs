@@ -455,6 +455,10 @@ impl<R: Read, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF>
 where
     P::Error: core::error::Error + Send + Sync + 'static,
 {
+    #[inline]
+    fn finish_eof_io(&mut self) -> io::Result<()> {
+        self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))
+    }
     fn refill(&mut self) -> io::Result<bool> {
         let cap = self.spill_cap();
         self.buf.refill_state(&mut self.inner, &mut self.eof, cap, |e| e, || io::Error::new(ErrorKind::InvalidData, "body framing buffer exhausted"))
@@ -484,7 +488,7 @@ where
                 }
             }
             if !self.refill()? {
-                self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?;
+                self.finish_eof_io()?;
                 return Ok(false);
             }
         }
@@ -559,7 +563,7 @@ where
                 return Ok(false);
             }
             if !self.refill()? {
-                self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?;
+                self.finish_eof_io()?;
                 return Ok(self.decoder.is_done());
             }
         }
@@ -574,7 +578,7 @@ where
         self.decoder.advance_direct(dst.len() - base);
         match res {
             Ok(_) if self.decoder.is_done() => Ok(()),
-            Ok(_) => self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e)),
+            Ok(_) => self.finish_eof_io(),
             Err(e) => Err(e),
         }
     }
@@ -640,7 +644,7 @@ where
                 }
             }
         }
-        self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))
+        self.finish_eof_io().map_err(LimitedError::Inner)
     }
     fn read_chunked_into<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64, mut remaining: u64) -> Result<(), LimitedError<io::Error>> {
         let direct_threshold = (BUF.max(64) as u64).min(4096);
@@ -654,15 +658,12 @@ where
                 if cap >= direct_threshold {
                     let got = self.read_direct_into::<CHECK>(dst, cap, &mut remaining)?;
                     if (got as u64) < cap {
-                        self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
-                        return Ok(());
+                        return self.finish_eof_io().map_err(LimitedError::Inner);
                     }
                     if CHECK && cap < direct {
                         let mut probe = [0u8; 1];
-                        let p = read_no_intr(&mut self.inner, &mut probe).map_err(LimitedError::Inner)?;
-                        if p == 0 {
-                            self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
-                            return Ok(());
+                        if read_no_intr(&mut self.inner, &mut probe).map_err(LimitedError::Inner)? == 0 {
+                            return self.finish_eof_io().map_err(LimitedError::Inner);
                         }
                         self.buf = SpillBuf::with_prefill(&probe[..1]);
                         return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
@@ -671,8 +672,7 @@ where
                 }
             }
             if !self.refill().map_err(LimitedError::Inner)? {
-                self.decoder.finish_eof().map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
-                return Ok(());
+                return self.finish_eof_io().map_err(LimitedError::Inner);
             }
         }
     }
@@ -779,7 +779,7 @@ where
                     let cap = out.len().min(direct);
                     let n = read_no_intr(&mut self.inner, &mut out[..cap])?;
                     if n == 0 {
-                        self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?;
+                        self.finish_eof_io()?;
                         return Ok(0);
                     }
                     self.decoder.advance_direct(n);
@@ -1225,32 +1225,26 @@ where
         Ok(n)
     }
     fn read_to_end(&mut self, buf: &mut std::vec::Vec<u8>) -> io::Result<usize> {
-        let start = buf.len();
-        let mut reserved = false;
+        let (start, mut reserved) = (buf.len(), false);
+        let mut push_slice = |s: &[u8], hint_lower: u64| {
+            if !s.is_empty() {
+                if !reserved {
+                    buf.reserve((s.len() as u64).saturating_add(hint_lower).min(64 * 1024) as usize);
+                    reserved = true;
+                }
+                buf.extend_from_slice(s);
+            }
+        };
         if let Some(chunk) = self.chunk.take() {
             let s = chunk.as_ref();
             if self.pos < s.len() {
-                let rem = &s[self.pos..];
-                let hint = (rem.len() as u64).saturating_add(self.inner.size_hint().lower).min(64 * 1024) as usize;
-                buf.reserve(hint);
-                reserved = true;
-                buf.extend_from_slice(rem);
+                push_slice(&s[self.pos..], self.inner.size_hint().lower);
             }
             self.pos = 0;
         }
         while !self.eof {
             match self.inner.next_frame().map_err(body_err_to_io)? {
-                Some(BodyFrame::Data(d)) => {
-                    let s = d.as_ref();
-                    if !s.is_empty() {
-                        if !reserved {
-                            let hint = (s.len() as u64).saturating_add(self.inner.size_hint().lower).min(64 * 1024) as usize;
-                            buf.reserve(hint);
-                            reserved = true;
-                        }
-                        buf.extend_from_slice(s);
-                    }
-                }
+                Some(BodyFrame::Data(d)) => push_slice(d.as_ref(), self.inner.size_hint().lower),
                 Some(BodyFrame::Trailers(t)) => t.extend_trailers(&mut self.trailers),
                 None => self.eof = true,
             }

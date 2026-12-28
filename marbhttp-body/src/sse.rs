@@ -471,15 +471,12 @@ impl SseEncoder {
                 base_len = base_len.checked_add(3).and_then(|n| n.checked_add(text.len())).ok_or(SE::SinkOverflow)?;
             }
         }
-        if let Some(t) = ev.event {
-            check_field!(7usize.saturating_add(t.len()));
-            bail_if!(has_cr_lf_or_nul(t), SE::InvalidField);
-            base_len = base_len.checked_add(8).and_then(|n| n.checked_add(t.len())).ok_or(SE::SinkOverflow)?;
-        }
-        if let Some(id) = ev.id {
-            check_field!(4usize.saturating_add(id.len()));
-            bail_if!(has_cr_lf_or_nul(id), SE::InvalidField);
-            base_len = base_len.checked_add(5).and_then(|n| n.checked_add(id.len())).ok_or(SE::SinkOverflow)?;
+        for (val, pre_len) in [(ev.event, 7usize), (ev.id, 4usize)] {
+            if let Some(v) = val {
+                check_field!(pre_len.saturating_add(v.len()));
+                bail_if!(has_cr_lf_or_nul(v), SE::InvalidField);
+                base_len = base_len.checked_add(pre_len + 1).and_then(|n| n.checked_add(v.len())).ok_or(SE::SinkOverflow)?;
+            }
         }
         let rn = if let Some(ms) = ev.retry {
             let r = u64_dec_len(ms) as usize;

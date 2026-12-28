@@ -619,7 +619,7 @@ mod multipart_cd_and_hash_guards {
 
     #[test]
     fn wave36a_multipart_aligned_boundary_split_and_direct_encoders() {
-        use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartStep};
+        use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartEncoder};
         use marbhttp_body::SliceSink;
 
         // Exercise MultipartEncoder fast paths (empty extra_headers + byterange) on SliceSink (and Vec under alloc).
@@ -647,32 +647,8 @@ mod multipart_cd_and_hash_guards {
 
         // Exercise step_body MP_FLG_AT_DELIM across split boundary suffix (NeedMore -> aligned resume).
         let mut dec = MultipartDecoder::new(b"w36a", MultipartConfig::new()).unwrap();
-        let mut bodies = Vec::new();
-        let mut cur_body = Vec::new();
-        let mut feed_end = 1usize;
-        let mut pos = 0usize;
-        while !dec.is_done() {
-            match dec.step(&wire[pos..feed_end]).unwrap() {
-                MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } => pos += consumed,
-                MultipartStep::Body { data, consumed } => {
-                    cur_body.extend_from_slice(data);
-                    pos += consumed;
-                }
-                MultipartStep::PartEnd { consumed } => {
-                    bodies.push(core::mem::take(&mut cur_body));
-                    pos += consumed;
-                }
-                MultipartStep::Done { consumed } => {
-                    pos += consumed;
-                }
-                MultipartStep::Incomplete { consumed } => {
-                    pos += consumed;
-                    assert!(feed_end < wire.len());
-                    feed_end += 1;
-                }
-            }
-        }
-        dec.finish_eof().unwrap();
+        let parts = super::mp_common::drive_multipart_dec(&mut dec, wire, 1, |_, _, _| ()).unwrap();
+        let bodies: Vec<Vec<u8>> = parts.into_iter().map(|(_, b)| b).collect();
         assert_eq!(bodies, vec![b"hello".to_vec(), b"1234".to_vec()]);
     }
 }
@@ -998,26 +974,7 @@ mod multipart_relocated_and_api_coverage {
 
     #[test]
     fn multipart_field_rules_single_pass_escaped_long_and_ctl_validation() {
-        use marbhttp_body::multipart::MultipartStep;
-        fn run_all(dec: &mut MultipartDecoder, wire: &[u8]) -> Result<(), MultipartError> {
-            let mut pos = 0;
-            loop {
-                match dec.step(&wire[pos..])? {
-                    MultipartStep::PartStart { consumed }
-                    | MultipartStep::Header { consumed, .. }
-                    | MultipartStep::HeadersEnd { consumed }
-                    | MultipartStep::Body { consumed, .. }
-                    | MultipartStep::PartEnd { consumed } => pos += consumed,
-                    MultipartStep::Done { .. } => return Ok(()),
-                    MultipartStep::Incomplete { consumed } => {
-                        pos += consumed;
-                        if consumed == 0 {
-                            return dec.finish_eof();
-                        }
-                    }
-                }
-            }
-        }
+        let run_all = |dec: &mut MultipartDecoder, wire: &[u8]| drive_multipart_dec(dec, wire, usize::MAX, |_, _, _| ()).map(|_| ());
         const RULES: [FieldRule<'static>; 1] = [FieldRule::new(b"a\"b\\c").with_max_body(3)];
         let cfg = MultipartConfig::new();
         let mut dec = MultipartDecoder::new(b"b", cfg).unwrap().with_field_rules(MultipartFieldRules::new(&RULES));
@@ -1028,10 +985,7 @@ mod multipart_relocated_and_api_coverage {
         const LONG_NAME: [u8; 280] = [b'x'; 280];
         const LONG_RULES: [FieldRule<'static>; 1] = [FieldRule::new(&LONG_NAME).with_max_body(2)];
         let mut dec_long = MultipartDecoder::new(b"b", cfg).unwrap().with_field_rules(MultipartFieldRules::new(&LONG_RULES));
-        let mut wire_long = Vec::new();
-        wire_long.extend_from_slice(b"--b\r\nContent-Disposition: form-data; name=\"");
-        wire_long.extend_from_slice(&LONG_NAME);
-        wire_long.extend_from_slice(b"\"\r\n\r\nabc\r\n--b--\r\n");
+        let wire_long = [b"--b\r\nContent-Disposition: form-data; name=\"".as_slice(), &LONG_NAME, b"\"\r\n\r\nabc\r\n--b--\r\n"].concat();
         assert_eq!(run_all(&mut dec_long, &wire_long), Err(MultipartError::PartBodyTooLarge));
 
         // Invalid escape/CTL in quoted name must still be rejected even with non-matching rules.
@@ -1230,35 +1184,22 @@ mod multipart_relocated_and_api_coverage {
         dyn_rules.add_field(b"extra", Some(3));
         let dyn_rules = dyn_rules.with_field_rule(FieldRule::new(b"meta").with_max_body(4));
         assert_eq!((dyn_rules.max_body_for(b"extra"), dyn_rules.max_body_for(b"meta")), (Some(Some(3)), Some(Some(4))));
-        let mut step_dec = MultipartDecoder::new(b"rule-bnd", MultipartConfig::new()).unwrap();
-        let (mut pos, mut body_bytes) = (0usize, 0usize);
-        loop {
-            match step_dec.step_with_constraints(&wire[pos..], &dyn_rules).unwrap() {
-                MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } => pos += consumed,
-                MultipartStep::Body { data, consumed } => {
-                    body_bytes += data.len();
-                    pos += consumed;
+        fn run_constraints(wire: &[u8], c: &MultipartConstraints) -> Result<(usize, usize), MultipartError> {
+            let (mut dec, mut pos, mut body_bytes) = (MultipartDecoder::new(b"rule-bnd", MultipartConfig::new()).unwrap(), 0, 0);
+            loop {
+                match dec.step_with_constraints(&wire[pos..], c)? {
+                    MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } => pos += consumed,
+                    MultipartStep::Body { data, consumed } => {
+                        body_bytes += data.len();
+                        pos += consumed;
+                    }
+                    MultipartStep::Done { consumed } => return Ok((pos + consumed, body_bytes)),
+                    MultipartStep::Incomplete { .. } => panic!("unexpected incomplete"),
                 }
-                MultipartStep::Done { consumed } => {
-                    pos += consumed;
-                    break;
-                }
-                MultipartStep::Incomplete { .. } => panic!("unexpected incomplete"),
             }
         }
-        assert_eq!((pos, body_bytes), (wire.len(), 14));
-        let mut step_deny = MultipartDecoder::new(b"rule-bnd", MultipartConfig::new()).unwrap();
-        let mut p2 = 0usize;
-        let deny_err = loop {
-            match step_deny.step_with_constraints(&wire[p2..], &partial) {
-                Ok(
-                    MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed },
-                ) => p2 += consumed,
-                Ok(MultipartStep::Done { .. } | MultipartStep::Incomplete { .. }) => panic!("expected FieldNotAllowed"),
-                Err(e) => break e,
-            }
-        };
-        assert_eq!(deny_err, MultipartError::FieldNotAllowed);
+        assert_eq!(run_constraints(&wire, &dyn_rules), Ok((wire.len(), 14)));
+        assert_eq!(run_constraints(&wire, &partial), Err(MultipartError::FieldNotAllowed));
     }
 
     #[cfg(feature = "alloc")]
@@ -1516,24 +1457,8 @@ mod multipart_relocated_and_api_coverage {
         use marbhttp_header_secure::{ContentRange, ResolvedByteRange};
 
         // Hash on ResolvedByteRange and ContentRange.
-        fn hash_val<T: core::hash::Hash>(v: &T) -> u64 {
-            #[cfg(feature = "std")]
-            {
-                use core::hash::Hasher;
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                v.hash(&mut h);
-                h.finish()
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                let _ = v;
-                0
-            }
-        }
-        let rbr = ResolvedByteRange { start: 0, end: 9 };
-        assert_eq!(hash_val(&rbr), hash_val(&ResolvedByteRange { start: 0, end: 9 }));
-        let cr = ContentRange::Bytes { start: 0, end: 9, complete_len: Some(100) };
-        assert_eq!(hash_val(&cr), hash_val(&ContentRange::Bytes { start: 0, end: 9, complete_len: Some(100) }));
+        super::hash_util::assert_hash_eq(ResolvedByteRange { start: 0, end: 9 });
+        super::hash_util::assert_hash_eq(ContentRange::Bytes { start: 0, end: 9, complete_len: Some(100) });
 
         // RFC 8187 \t rejection (single-pass).
         let mut dec_buf = [0u8; 64];
@@ -1561,7 +1486,7 @@ mod multipart_relocated_and_api_coverage {
                 assert_eq!(parts[0].filename_str(), Some(name));
                 assert_eq!(parts[0].body.as_slice(), b"payload");
                 let _: marbhttp_body::CollectedPart = parts[0].clone();
-                assert_eq!(hash_val(&parts[0]), hash_val(&parts[0].clone()));
+                super::hash_util::assert_hash_eq(parts[0].clone());
             }
         }
         let mut enc_ctl = MultipartEncoder::new(b"utf8-bnd").unwrap();

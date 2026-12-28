@@ -355,29 +355,30 @@ impl FormDecoder {
         Ok(())
     }
     #[inline(always)]
-    fn emit_checked<'a>(&mut self, data: &'a [u8], consumed: usize, is_name: bool, check_nul: bool, has_non_ascii: bool) -> Result<FS<'a>, FE> {
-        let next = self.cur_len.saturating_add(data.len());
-        if next > if is_name { self.config.max_name_bytes } else { self.config.max_value_bytes } {
-            return Err(self.fail(if is_name { FE::NameTooLong } else { FE::ValueTooLong }));
-        } else if check_nul && self.config.reject_nul && find_byte_simd(data, 0).is_some() {
-            return Err(self.fail(FE::NullByte));
-        } else if self.config.require_utf8 && !data.is_empty() && (self.utf8_len != 0 || has_non_ascii) && !check_utf8_buf(&mut self.utf8_buf, &mut self.utf8_len, data) {
-            return Err(self.fail(FE::InvalidUtf8));
+    fn validate_decoded(cfg: &FormConfig, cur_len: &mut usize, utf8_buf: &mut [u8; 4], utf8_len: &mut u8, data: &[u8], (is_name, check_nul, check_utf8): (bool, bool, bool)) -> Result<(), FE> {
+        let next = cur_len.saturating_add(data.len());
+        if next > if is_name { cfg.max_name_bytes } else { cfg.max_value_bytes } {
+            return Err(if is_name { FE::NameTooLong } else { FE::ValueTooLong });
+        } else if check_nul && cfg.reject_nul && find_byte_simd(data, 0).is_some() {
+            return Err(FE::NullByte);
+        } else if cfg.require_utf8 && !data.is_empty() && (*utf8_len != 0 || check_utf8) && !check_utf8_buf(utf8_buf, utf8_len, data) {
+            return Err(FE::InvalidUtf8);
         }
-        self.cur_len = next;
+        *cur_len = next;
+        Ok(())
+    }
+    #[inline(always)]
+    fn emit_checked<'a>(&mut self, data: &'a [u8], consumed: usize, is_name: bool, check_nul: bool, has_non_ascii: bool) -> Result<FS<'a>, FE> {
+        if let Err(e) = Self::validate_decoded(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, data, (is_name, check_nul, has_non_ascii)) {
+            return Err(self.fail(e));
+        }
         Ok(if is_name { FS::Name { data, consumed } } else { FS::Value { data, consumed } })
     }
     #[inline(always)]
     fn emit_scratch_checked<'a>(&'a mut self, w: usize, consumed: usize, is_name: bool, check_nul: bool, check_utf8: bool) -> Result<FS<'a>, FE> {
-        let next = self.cur_len.saturating_add(w);
-        if next > if is_name { self.config.max_name_bytes } else { self.config.max_value_bytes } {
-            return Err(self.fail(if is_name { FE::NameTooLong } else { FE::ValueTooLong }));
-        } else if check_nul && self.config.reject_nul && find_byte_simd(&self.scratch[..w], 0).is_some() {
-            return Err(self.fail(FE::NullByte));
-        } else if (check_utf8 || self.utf8_len != 0) && self.config.require_utf8 && w != 0 && !check_utf8_buf(&mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w]) {
-            return Err(self.fail(FE::InvalidUtf8));
+        if let Err(e) = Self::validate_decoded(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w], (is_name, check_nul, check_utf8)) {
+            return Err(self.fail(e));
         }
-        self.cur_len = next;
         let data = &self.scratch[..w];
         Ok(if is_name { FS::Name { data, consumed } } else { FS::Value { data, consumed } })
     }

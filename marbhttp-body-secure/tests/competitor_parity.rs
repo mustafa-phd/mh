@@ -7,29 +7,28 @@
 extern crate alloc;
 
 #[cfg(feature = "alloc")]
+#[path = "../../marbhttp-body/tests/common/body_drain.rs"]
+mod body_drain;
+#[cfg(feature = "alloc")]
+#[path = "../../marbhttp-body/tests/common/codec_driver.rs"]
+mod codec_driver;
+#[cfg(feature = "std")]
+#[path = "../../marbhttp-body/tests/common/io_err.rs"]
+mod io_err;
+
+#[cfg(feature = "alloc")]
 mod alloc_tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use marbhttp_body_secure::codec::{CodecError, GzipEncoder, StreamCodec, ZlibEncoder};
+    use marbhttp_body_secure::codec::{CodecError, GzipEncoder, ZlibEncoder};
     use marbhttp_body_secure::multipart::{MultipartBody, MultipartBodyBuilder, MultipartError, SecureMultipartBodyBuilder, SecureMultipartConfig};
-    use marbhttp_body_secure::{Body, BodyFrame, Full, SecureDecompressionConfig};
+    use marbhttp_body_secure::{Body, Full, SecureDecompressionConfig};
+
+    use super::body_drain::drain_body_data;
+    use super::codec_driver::codec_all;
 
     fn assert_send<T: Send>() {}
-
-    fn encode_all<E: StreamCodec>(mut enc: E, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut tmp = [0u8; 256];
-        let mut pos = 0usize;
-        loop {
-            let p = enc.process(&input[pos..], &mut tmp, true).unwrap();
-            pos += p.consumed;
-            out.extend_from_slice(&tmp[..p.produced]);
-            if p.finished {
-                return out;
-            }
-        }
-    }
 
     #[test]
     fn secure_multipart_body_builder_send_and_policy_enforcement() {
@@ -48,13 +47,7 @@ mod alloc_tests {
             .unwrap()
             .build()
             .unwrap();
-        let mut boxed = body.boxed();
-        let mut wire = Vec::new();
-        while let Some(frame) = boxed.next_frame().unwrap() {
-            if let BodyFrame::Data(d) = frame {
-                wire.extend_from_slice(&d);
-            }
-        }
+        let wire = drain_body_data(body.boxed()).unwrap();
         assert!(wire.windows(16).any(|w| w == b"X-Digest: sha256"));
 
         // CRLF injection in header value rejected.
@@ -128,32 +121,16 @@ mod alloc_tests {
         );
     }
 
-    fn drain_body_err<B: Body<Error = CodecError>>(mut body: B) -> Option<CodecError> {
-        loop {
-            match body.next_frame() {
-                Ok(Some(_)) => {}
-                Ok(None) => return None,
-                Err(e) => return Some(e),
-            }
-        }
-    }
-
     #[test]
     fn secure_decompression_stacked_encoding_and_bomb_rejection() {
         let cfg = SecureDecompressionConfig::new();
         assert_eq!(cfg.max_encoding_depth, 4);
 
         let plain = b"Secure stacked Content-Encoding payload ".repeat(32);
-        let stacked = encode_all(GzipEncoder::new(), &encode_all(ZlibEncoder::new(), &plain));
+        let stacked = codec_all(GzipEncoder::new(), &codec_all(ZlibEncoder::new(), &plain).unwrap()).unwrap();
 
-        let mut body = cfg.body_for_encoding(Full::new(stacked.clone()), b"deflate, gzip").unwrap();
-        let mut out = Vec::new();
-        while let Some(frame) = body.next_frame().unwrap() {
-            if let BodyFrame::Data(d) = frame {
-                out.extend_from_slice(&d);
-            }
-        }
-        assert_eq!(out, plain);
+        let body = cfg.body_for_encoding(Full::new(stacked.clone()), b"deflate, gzip").unwrap();
+        assert_eq!(drain_body_data(body).unwrap(), plain);
 
         // Depth limit & unknown encoding rejected.
         assert_eq!(cfg.with_max_encoding_depth(1).body_for_encoding(Full::new(stacked), b"deflate, gzip").unwrap_err(), CodecError::EncodingDepthExceeded);
@@ -161,18 +138,18 @@ mod alloc_tests {
 
         // Stacked decompression bomb: 256 KiB of zeros compressed twice (deflate then gzip).
         let zeros = vec![0u8; 256 * 1024];
-        let bomb_stacked = encode_all(GzipEncoder::new(), &encode_all(ZlibEncoder::new(), &zeros));
+        let bomb_stacked = codec_all(GzipEncoder::new(), &codec_all(ZlibEncoder::new(), &zeros).unwrap()).unwrap();
         assert!(bomb_stacked.len() < 1024);
 
         // Ratio bomb rejection across stacked layers.
         let ratio_cfg = SecureDecompressionConfig::new().with_max_output_bytes(1024 * 1024).with_max_expansion_ratio(20).with_ratio_grace_bytes(4096);
         let bomb_body = ratio_cfg.body_for_encoding(Full::new(bomb_stacked.clone()), b"deflate, gzip").unwrap();
-        assert_eq!(drain_body_err(bomb_body), Some(CodecError::ExpansionRatioExceeded));
+        assert_eq!(drain_body_data(bomb_body), Err(CodecError::ExpansionRatioExceeded));
 
         // Max output ceiling rejection across stacked layers.
         let cap_cfg = SecureDecompressionConfig::new().with_max_output_bytes(16 * 1024).with_max_expansion_ratio(0);
         let cap_body = cap_cfg.body_for_encoding(Full::new(bomb_stacked), b"deflate, gzip").unwrap();
-        assert_eq!(drain_body_err(cap_body), Some(CodecError::DecompressedTooLarge));
+        assert_eq!(drain_body_data(cap_body), Err(CodecError::DecompressedTooLarge));
     }
 }
 
@@ -190,6 +167,7 @@ mod std_tests {
     use marbhttp_body_secure::{SecureBodyConfig, SecureDecompressionConfig};
 
     use super::clock::CountingClock as TestClock;
+    use super::io_err::assert_io_err;
 
     struct WouldBlockReader {
         calls: usize,
@@ -222,10 +200,6 @@ mod std_tests {
         }
     }
 
-    fn timeout_err_kind(err: &io::Error) -> Option<BodyTimeoutError> {
-        err.get_ref().and_then(|e| e.downcast_ref::<BodyTimeoutError>()).copied()
-    }
-
     #[test]
     fn timeout_reader_idle_total_throughput_wouldblock_and_disabled() {
         // 1. Idle timeout + latching + ErrorKind::TimedOut mapping
@@ -233,16 +207,11 @@ mod std_tests {
         let cfg = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(30))).with_min_bytes_per_sec(0);
         let mut r = TimeoutReader::with_clock(Cursor::new(b"hello world".as_slice()), cfg, &clock);
         let mut buf = [0u8; 5];
-        assert_eq!(r.read(&mut buf).unwrap(), 5);
-        assert_eq!(&buf, b"hello");
+        assert_eq!((r.read(&mut buf).unwrap(), &buf), (5, b"hello"));
         clock.advance(Duration::from_secs(6));
-        let err = r.read(&mut buf).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::TimedOut);
-        assert_eq!(timeout_err_kind(&err), Some(BodyTimeoutError::IdleTimeout));
+        assert_io_err(&r.read(&mut buf).unwrap_err(), ErrorKind::TimedOut, &BodyTimeoutError::IdleTimeout);
         // Latched on subsequent read
-        let err2 = r.read(&mut buf).unwrap_err();
-        assert_eq!(err2.kind(), ErrorKind::TimedOut);
-        assert_eq!(timeout_err_kind(&err2), Some(BodyTimeoutError::IdleTimeout));
+        assert_io_err(&r.read(&mut buf).unwrap_err(), ErrorKind::TimedOut, &BodyTimeoutError::IdleTimeout);
 
         // 2. Total deadline
         let clock2 = TestClock::new(0);
@@ -250,14 +219,12 @@ mod std_tests {
         let mut r2 = SecureBodyConfig::new().with_timeout(cfg2).wrap_reader_with_clock(Cursor::new(b"abcdefghijkl".as_slice()), &clock2);
         let mut b1 = [0u8; 2];
         assert_eq!(r2.read(&mut b1).unwrap(), 2);
-        clock2.advance(Duration::from_secs(4));
-        assert_eq!(r2.read(&mut b1).unwrap(), 2);
-        clock2.advance(Duration::from_secs(4));
-        assert_eq!(r2.read(&mut b1).unwrap(), 2);
+        for _ in 0..2 {
+            clock2.advance(Duration::from_secs(4));
+            assert_eq!(r2.read(&mut b1).unwrap(), 2);
+        }
         clock2.advance(Duration::from_secs(3)); // total = 11 > 10, idle = 3 <= 5
-        let err = r2.read(&mut b1).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::TimedOut);
-        assert_eq!(timeout_err_kind(&err), Some(BodyTimeoutError::TotalDeadlineExceeded));
+        assert_io_err(&r2.read(&mut b1).unwrap_err(), ErrorKind::TimedOut, &BodyTimeoutError::TotalDeadlineExceeded);
 
         // 3. Minimum throughput enforcement
         let clock3 = TestClock::new(0);
@@ -266,29 +233,21 @@ mod std_tests {
         let mut b2 = [0u8; 5];
         assert_eq!(r3.read(&mut b2).unwrap(), 5);
         clock3.advance(Duration::from_secs(3)); // 10 bytes in 3s < 300 bytes required
-        let err = r3.read(&mut b2).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::TimedOut);
-        assert_eq!(timeout_err_kind(&err), Some(BodyTimeoutError::ThroughputTooLow));
+        assert_io_err(&r3.read(&mut b2).unwrap_err(), ErrorKind::TimedOut, &BodyTimeoutError::ThroughputTooLow);
 
         // 4. WouldBlock deadline-before-read ordering: deadline checked BEFORE calling inner.read()
         let clock4 = TestClock::new(0);
         let cfg4 = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(None).with_min_bytes_per_sec(0);
         let mut r4 = TimeoutReader::with_clock(WouldBlockReader { calls: 0 }, cfg4, &clock4);
-        let err_wb = r4.read(&mut buf).unwrap_err();
-        assert_eq!(err_wb.kind(), ErrorKind::WouldBlock);
-        assert_eq!(r4.get_ref().calls, 1);
+        assert_eq!((r4.read(&mut buf).unwrap_err().kind(), r4.get_ref().calls), (ErrorKind::WouldBlock, 1));
         clock4.advance(Duration::from_secs(6));
-        let err_to = r4.read(&mut buf).unwrap_err();
-        assert_eq!(err_to.kind(), ErrorKind::TimedOut);
-        assert_eq!(timeout_err_kind(&err_to), Some(BodyTimeoutError::IdleTimeout));
+        assert_io_err(&r4.read(&mut buf).unwrap_err(), ErrorKind::TimedOut, &BodyTimeoutError::IdleTimeout);
         assert_eq!(r4.get_ref().calls, 1, "inner.read() must not be invoked once deadline has expired");
 
         // 5. Blocking read that stalls past idle timeout during inner.read()
         let clock5 = TestClock::new(0);
         let mut r5 = TimeoutReader::with_clock(AdvancingReader { clock: &clock5, delay: Duration::from_secs(6), payload: b"late", sent: false }, cfg4, &clock5);
-        let err_late = r5.read(&mut buf).unwrap_err();
-        assert_eq!(err_late.kind(), ErrorKind::TimedOut);
-        assert_eq!(timeout_err_kind(&err_late), Some(BodyTimeoutError::IdleTimeout));
+        assert_io_err(&r5.read(&mut buf).unwrap_err(), ErrorKind::TimedOut, &BodyTimeoutError::IdleTimeout);
 
         // 6. Disabled config performs zero clock reads
         let clock6 = TestClock::new(0);
@@ -325,7 +284,6 @@ mod std_tests {
         let mut br = strict.reader_for_encoding(Cursor::new(bomb), b"deflate, gzip").unwrap();
         let mut sink = Vec::new();
         let err = br.read_to_end(&mut sink).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidData);
-        assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<CodecError>()), Some(&CodecError::ExpansionRatioExceeded));
+        assert_io_err(&err, ErrorKind::InvalidData, &CodecError::ExpansionRatioExceeded);
     }
 }
