@@ -233,3 +233,30 @@ fn masque_connect_udp_server_parser_roundtrips_ipv6_and_smuggling_guards() {
         assert_eq!(parse_connect_udp_template(tpl, bad_target), Err(H3Error::InvalidPseudoHeader), "must reject {bad_target}");
     }
 }
+
+#[test]
+fn ip_capsule_and_iterators_implement_partial_eq_eq() {
+    let mut assign_wire = Vec::new();
+    encode_address_assign(&[AssignedAddress { request_id: 1, addr: IpAddr::V4([192, 0, 2, 10].into()), prefix_len: 32 }], &mut assign_wire).unwrap();
+    let (cap_a, _) = decode_capsule(&assign_wire, 1024).unwrap();
+    let (cap_b, _) = decode_capsule(&assign_wire, 1024).unwrap();
+    let (ip_a, ip_b) = (decode_ip_capsule(cap_a).unwrap(), decode_ip_capsule(cap_b).unwrap());
+    assert_eq!(ip_a, ip_b);
+    let (IpCapsule::AddressAssign(mut iter_a), IpCapsule::AddressAssign(iter_b)) = (ip_a, ip_b) else { panic!("expected AddressAssign") };
+    assert_eq!(iter_a, iter_b);
+    assert!(iter_a.next().is_some());
+    assert_ne!(iter_a, iter_b);
+
+    let mut req_wire = Vec::new();
+    encode_address_request(&[RequestedAddress { request_id: 2, addr: IpAddr::V4([10, 0, 0, 0].into()), prefix_len: 24 }], &mut req_wire).unwrap();
+    let (rcap_a, _) = decode_capsule(&req_wire, 1024).unwrap();
+    let (rcap_b, _) = decode_capsule(&req_wire, 1024).unwrap();
+    assert_eq!(decode_ip_capsule(rcap_a).unwrap(), decode_ip_capsule(rcap_b).unwrap());
+
+    let mut route_wire = Vec::new();
+    encode_route_advertisement(&[IpAddressRange { start: IpAddr::V4([10, 0, 0, 0].into()), end: IpAddr::V4([10, 0, 0, 255].into()), ip_protocol: 0 }], &mut route_wire).unwrap();
+    let (rt_a, _) = decode_capsule(&route_wire, 1024).unwrap();
+    let (rt_b, _) = decode_capsule(&route_wire, 1024).unwrap();
+    assert_eq!(decode_ip_capsule(rt_a).unwrap(), decode_ip_capsule(rt_b).unwrap());
+    assert_ne!(decode_ip_capsule(rcap_a).unwrap(), decode_ip_capsule(rt_a).unwrap());
+}

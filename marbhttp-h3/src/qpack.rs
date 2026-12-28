@@ -13,6 +13,7 @@ use crate::{error::H3Error, huffman::huffman_decode};
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 pub use marbhttp_header_secure::binary_http::IndexingMode;
 use marbhttp_header_secure::{
+    _swar::hash_bytes_wy,
     binary_http::{
         copy_short_padded, decode_string_prefixed as shared_decode_string, encode_string_prefixed, eq_bytes_swar, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_sensitive_header,
         is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, read_u64_ne as shared_read_u64_ne, split_prefixed_string, unpack_prov16, DynamicArena, FieldBlock, FieldBlockInlineParts, IntMap,
@@ -49,8 +50,8 @@ const DYN_CACHE_WIRE_MAX: usize = 128;
 const INLINE_PROV16_MAX_HDRS: usize = 16;
 #[cold]
 #[inline(never)]
-fn eq_bytes_long(a: &[u8], b: &[u8]) -> bool {
-    a == b
+fn eq_diff_swar_cold(a: &[u8], b: &[u8]) -> u64 {
+    u64::from(!eq_bytes_swar(a, b))
 }
 #[inline(always)]
 pub(crate) fn eq_diff_eqlen(a: &[u8], b: &[u8]) -> u64 {
@@ -75,7 +76,7 @@ pub(crate) fn eq_diff_eqlen(a: &[u8], b: &[u8]) -> u64 {
             };
             return u64::from(!((a0 == b0) & (a1 == b1)));
         }
-        return u64::from(!eq_bytes_long(a, b));
+        return eq_diff_swar_cold(a, b);
     }
     if n >= 4 {
         let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
@@ -88,32 +89,26 @@ pub(crate) fn eq_diff_eqlen(a: &[u8], b: &[u8]) -> u64 {
     }
     ((a[0] ^ b[0]) | (a[n >> 1] ^ b[n >> 1]) | (a[n - 1] ^ b[n - 1])) as u64
 }
-#[cold]
-#[inline(never)]
-fn eq_diff_name_cold(a: &[u8], b: &[u8]) -> u64 {
-    eq_diff_eqlen(a, b)
-}
 #[inline(always)]
 pub(crate) fn eq_diff_name(a: &[u8], b: &[u8]) -> u64 {
     let n = a.len();
-    if n >= 8 {
-        if n <= 16 {
-            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
-                return 1;
-            };
-            return (u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1));
-        }
-    } else if n >= 4 {
+    if (8..=16).contains(&n) {
+        let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
+            return 1;
+        };
+        return (u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1));
+    }
+    if (4..8).contains(&n) {
         let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
             return 1;
         };
         return ((u32::from_ne_bytes(a0) ^ u32::from_ne_bytes(b0)) | (u32::from_ne_bytes(a1) ^ u32::from_ne_bytes(b1))) as u64;
     }
-    eq_diff_name_cold(a, b)
+    eq_diff_swar_cold(a, b)
 }
 #[inline(always)]
 pub(crate) fn eq_bytes_eqlen(a: &[u8], b: &[u8]) -> bool {
-    eq_diff_eqlen(a, b) == 0
+    eq_bytes_swar(a, b)
 }
 #[inline(always)]
 pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
@@ -136,9 +131,8 @@ pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
             };
             return (a0 == b0) & (am == bm) & (al == bl);
         }
-        return eq_bytes_long(a, b);
     }
-    eq_bytes_eqlen(a, b)
+    eq_bytes_swar(a, b)
 }
 #[inline(always)]
 pub(crate) fn is_capsule_protocol_true(val: &[u8]) -> bool {
@@ -1093,67 +1087,7 @@ impl DynIndexPair {
 }
 #[inline(always)]
 pub(crate) fn seeded_hash_slice(seed: u64, s: &[u8]) -> u64 {
-    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
-    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
-    let len = s.len();
-    let mut h = seed ^ ((len as u64).wrapping_mul(K1));
-    if len <= 8 {
-        let w = if len >= 4 {
-            let o = len - 4;
-            (u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u64) | ((u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]) as u64) << 32)
-        } else if len > 0 {
-            (s[0] as u64) | ((s[len >> 1] as u64) << 8) | ((s[len - 1] as u64) << 16)
-        } else {
-            0
-        };
-        h = (h ^ w).wrapping_mul(K2);
-    } else if len <= 16 {
-        let o = len - 8;
-        let a = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
-        let b = u64::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3], s[o + 4], s[o + 5], s[o + 6], s[o + 7]]);
-        h = (h ^ a).wrapping_mul(K1);
-        h = (h ^ b).wrapping_mul(K2);
-    } else if len <= 24 {
-        let o = len - 8;
-        let a = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
-        let b = u64::from_le_bytes([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]);
-        let c = u64::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3], s[o + 4], s[o + 5], s[o + 6], s[o + 7]]);
-        h = (h ^ a).wrapping_mul(K1);
-        h = (h ^ b).wrapping_mul(K2);
-        h = (h ^ c).wrapping_mul(K1);
-    } else if len <= 32 {
-        let (o1, o2) = (len - 16, len - 8);
-        let a = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
-        let b = u64::from_le_bytes([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]);
-        let c = u64::from_le_bytes([s[o1], s[o1 + 1], s[o1 + 2], s[o1 + 3], s[o1 + 4], s[o1 + 5], s[o1 + 6], s[o1 + 7]]);
-        let d = u64::from_le_bytes([s[o2], s[o2 + 1], s[o2 + 2], s[o2 + 3], s[o2 + 4], s[o2 + 5], s[o2 + 6], s[o2 + 7]]);
-        h = (h ^ a).wrapping_mul(K1);
-        h = (h ^ b).wrapping_mul(K2);
-        h = (h ^ c).wrapping_mul(K1);
-        h = (h ^ d).wrapping_mul(K2);
-    } else {
-        let mut i = 0usize;
-        let limit = len.min(64) - 8;
-        while i <= limit {
-            let w = u64::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], s[i + 6], s[i + 7]]);
-            h = (h ^ w).wrapping_mul(K1);
-            i += 8;
-        }
-        if len > 64 {
-            let span = (len - 7) as u64;
-            let (m1, m2) = ((((seed as u32 as u64).wrapping_mul(span)) >> 32) as usize, (((seed >> 32).wrapping_mul(span)) >> 32) as usize);
-            let w1 = u64::from_le_bytes([s[m1], s[m1 + 1], s[m1 + 2], s[m1 + 3], s[m1 + 4], s[m1 + 5], s[m1 + 6], s[m1 + 7]]);
-            let w2 = u64::from_le_bytes([s[m2], s[m2 + 1], s[m2 + 2], s[m2 + 3], s[m2 + 4], s[m2 + 5], s[m2 + 6], s[m2 + 7]]);
-            h = (h ^ w1).wrapping_mul(K2);
-            h = (h ^ w2).wrapping_mul(K1);
-        }
-        let o = len - 8;
-        let tail = u64::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3], s[o + 4], s[o + 5], s[o + 6], s[o + 7]]);
-        h = (h ^ tail).wrapping_mul(K2);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(K2);
-    h ^ (h >> 33)
+    hash_bytes_wy::<false>(s, seed)
 }
 #[inline(always)]
 pub(crate) fn seeded_hash_pair(seed: u64, name: &[u8], value: &[u8]) -> u64 {

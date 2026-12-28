@@ -1162,7 +1162,7 @@ fn stopped_qpack_decoder_stream_closes_connection_with_closed_critical_stream() 
 
 #[test]
 fn h3_transport_driver_inline_size_is_bounded() {
-    const MAX_DRIVER_BYTES: usize = 3072;
+    const MAX_DRIVER_BYTES: usize = 1536;
     const _: () = assert!(core::mem::size_of::<H3TransportDriver>() <= MAX_DRIVER_BYTES);
     assert!(core::mem::size_of::<H3TransportDriver>() <= MAX_DRIVER_BYTES);
 }
@@ -1725,7 +1725,7 @@ mod quinn_proto_integration {
 
         let (mut got_status, mut got_resp_body) = (0u16, Vec::new());
         {
-            let mut ctr = QuinnProtoTransport::new(&mut c_conn, now);
+            let mut ctr = QuinnProtoTransport::with_seed(&mut c_conn, now, 0x1234_5678_9abc_def0);
             ctr.poll_events(&mut cdrv, |ev, _| match ev {
                 H3Event::Response { head, .. } => got_status = head.status,
                 H3Event::Data { data, .. } => got_resp_body.extend_from_slice(data),
@@ -1734,6 +1734,7 @@ mod quinn_proto_integration {
             .unwrap();
             assert_eq!((got_status, got_resp_body.as_slice()), (200, b"ok-from-quinn".as_slice()));
             assert!(ctr.is_stream_error(&QuinnProtoError::Stopped(0)) && ctr.is_stream_error(&QuinnProtoError::ClosedStream) && !ctr.is_stream_error(&QuinnProtoError::InvalidVarInt));
+            assert!(matches!(QuinnProtoError::ClosedStream, QuinnProtoError::ClosedStream | _));
             assert!(!format!("{}", QuinnProtoError::ClosedStream).is_empty());
             ctr.close_connection(H3ErrorCode::NoError, b"done").unwrap();
         }

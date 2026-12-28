@@ -1669,4 +1669,86 @@ mod qpack_security {
         assert!(is_ni(cli.header_scratch(), b"x-session-key"));
         assert!(!format!("{:?}", cli.header_scratch().to_header_map().unwrap()).contains("resp-secret-42"));
     }
+
+    #[test]
+    fn qpack_encoder_into_sinks_and_header_map_transactional_rollback() {
+        let mut enc = QpackEncoder::with_seed(4096, true, 0x1111);
+        enc.set_max_blocked_streams(16);
+        let mut dec = QpackDecoder::with_seed(4096, 16, 0x2222);
+        let mut scratch = QpackScratch::new();
+
+        // 1. encode_field_section_into_sinks with SliceSink + overflow rollback on both sinks.
+        let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":path", b"/sinks"), (b"x-dyn-a", b"alpha-1234567890")];
+        let ic0 = enc.dynamic_table().insert_count();
+        let (mut tiny_fs, mut ok_es) = ([0u8; 2], [0u8; 128]);
+        assert_eq!(enc.encode_field_section_into_sinks(hdrs, &mut SliceSink::new(&mut tiny_fs), Some(&mut SliceSink::new(&mut ok_es))), Err(H3Error::BufferTooSmall));
+        assert_eq!(enc.dynamic_table().insert_count(), ic0);
+        let (mut ok_fs, mut tiny_es) = ([0u8; 128], [0u8; 2]);
+        assert_eq!(enc.encode_field_section_into_sinks(hdrs, &mut SliceSink::new(&mut ok_fs), Some(&mut SliceSink::new(&mut tiny_es))), Err(H3Error::BufferTooSmall));
+        assert_eq!(enc.dynamic_table().insert_count(), ic0);
+
+        let (mut fs_buf, mut es_buf) = ([0u8; 128], [0u8; 128]);
+        let (mut fs_sink, mut es_sink) = (SliceSink::new(&mut fs_buf), SliceSink::new(&mut es_buf));
+        let n = enc.encode_field_section_into_sinks(hdrs, &mut fs_sink, Some(&mut es_sink)).unwrap();
+        assert_eq!(n, fs_sink.as_slice().len());
+        if !es_sink.as_slice().is_empty() {
+            dec.feed_encoder_stream(es_sink.as_slice()).unwrap();
+        }
+        dec.decode_field_section(fs_sink.as_slice(), &mut scratch, 4096).unwrap();
+        assert!(scratch.iter().any(|(k, v)| k == b"x-dyn-a" && v == b"alpha-1234567890"));
+
+        // 2. encode_field_section_for_stream_into_sinks, *_with_modes_into_sinks, *_for_stream_with_modes_into_sinks.
+        let modes: &[(&[u8], &[u8], IndexingMode)] = &[(b":status", b"200", IndexingMode::Indexed), (b"x-secret", b"never-idx", IndexingMode::NeverIndexed)];
+        for (sid, use_modes) in [(4u64, false), (8u64, true), (12u64, true)] {
+            let (mut fs_b, mut es_b) = ([0u8; 128], [0u8; 128]);
+            let (mut fss, mut ess) = (SliceSink::new(&mut fs_b), SliceSink::new(&mut es_b));
+            if !use_modes {
+                enc.encode_field_section_for_stream_into_sinks(sid, hdrs, &mut fss, Some(&mut ess)).unwrap();
+            } else if sid == 8 {
+                enc.encode_field_section_with_modes_into_sinks(modes, &mut fss, Some(&mut ess)).unwrap();
+            } else {
+                enc.encode_field_section_for_stream_with_modes_into_sinks(sid, modes, &mut fss, Some(&mut ess)).unwrap();
+            }
+            if !ess.as_slice().is_empty() {
+                dec.feed_encoder_stream(ess.as_slice()).unwrap();
+            }
+            dec.decode_field_section(fss.as_slice(), &mut scratch, 4096).unwrap();
+            if use_modes {
+                let (_, _, ni) = scratch.iter_with_flags().find(|(k, _, _)| *k == b"x-secret").unwrap();
+                assert!(ni);
+            }
+        }
+
+        // 3. encode_header_map and encode_header_map_into_sinks (including uppercase + >64B name + sensitive + OutputOverflow rollback).
+        let mut hmap = HeaderMap::new();
+        let long_upper = b"X-".iter().chain(&[b'B'; 70]).copied().collect::<Vec<u8>>();
+        let long_lower = long_upper.to_ascii_lowercase();
+        hmap.append(b"X-Mixed-Case", b"hello-map").unwrap();
+        hmap.append(long_upper.as_slice(), b"long-map-val").unwrap();
+        hmap.append_sensitive(b"X-Map-Secret", b"shhh").unwrap();
+
+        let (mut vec_fs, mut vec_es) = (Vec::new(), Vec::new());
+        enc.encode_header_map(&hmap, &mut vec_fs, Some(&mut vec_es));
+        if !vec_es.is_empty() {
+            dec.feed_encoder_stream(&vec_es).unwrap();
+        }
+        dec.decode_field_section(&vec_fs, &mut scratch, 4096).unwrap();
+        assert!(scratch.iter().any(|(k, v)| k == b"x-mixed-case" && v == b"hello-map"));
+        assert!(scratch.iter().any(|(k, v)| k == long_lower.as_slice() && v == b"long-map-val"));
+        assert!(scratch.iter_with_flags().find(|(k, _, _)| *k == b"x-map-secret").unwrap().2);
+
+        let ic_map = enc.dynamic_table().insert_count();
+        let (mut tiny_fs, mut es_b) = ([0u8; 4], [0u8; 256]);
+        assert_eq!(enc.encode_header_map_into_sinks(&hmap, &mut SliceSink::new(&mut tiny_fs), Some(&mut SliceSink::new(&mut es_b))), Err(H3Error::BufferTooSmall));
+        assert_eq!(enc.dynamic_table().insert_count(), ic_map);
+
+        let (mut fs_b, mut es_b) = ([0u8; 256], [0u8; 256]);
+        let (mut fss, mut ess) = (SliceSink::new(&mut fs_b), SliceSink::new(&mut es_b));
+        enc.encode_header_map_into_sinks(&hmap, &mut fss, Some(&mut ess)).unwrap();
+        if !ess.as_slice().is_empty() {
+            dec.feed_encoder_stream(ess.as_slice()).unwrap();
+        }
+        dec.decode_field_section(fss.as_slice(), &mut scratch, 4096).unwrap();
+        assert!(scratch.iter().any(|(k, v)| k == b"x-mixed-case" && v == b"hello-map"));
+    }
 }

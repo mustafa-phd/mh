@@ -3238,7 +3238,7 @@ mod api_parity {
 
     #[test]
     fn h3_connection_inline_size_guard() {
-        const MAX_H3_CONN_BYTES: usize = 2048;
+        const MAX_H3_CONN_BYTES: usize = 1280;
         const _: () = assert!(core::mem::size_of::<H3Connection>() <= MAX_H3_CONN_BYTES);
         assert!(core::mem::size_of::<H3Connection>() <= MAX_H3_CONN_BYTES);
     }
@@ -3511,5 +3511,80 @@ mod api_parity {
         assert!(wire.is_empty() && enc_out.is_empty() && s.encoder().dynamic_table().insert_count() == insert_before);
         // Same push_id=1 still succeeds on a normal client request stream 8.
         assert!(s.encode_push_promise(8, 1, &promised, &mut wire, Some(&mut enc_out)).unwrap() > 0);
+    }
+
+    #[test]
+    fn send_headers_and_trailers_into_sinks_with_transactional_rollback() {
+        let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+        let (mut c, mut s) = exchange_ctrl(cfg);
+        let hdrs = req5(b"POST", b"sink.example", b"/upload", b"x-sink-custom", b"value-for-dynamic-table-insert");
+
+        // 1. Overflow on field-section sink rolls back both sinks and leaves encoder state untouched.
+        let ic_before = c.encoder().dynamic_table().insert_count();
+        let (mut small_out, mut enc_buf) = ([0u8; 4], [0u8; 256]);
+        let (mut out_sink, mut enc_sink) = (SliceSink::new(&mut small_out), SliceSink::new(&mut enc_buf));
+        out_sink.push_byte(0xAA).unwrap();
+        enc_sink.push_byte(0xBB).unwrap();
+        assert_eq!(c.send_headers_into_sinks(0, &hdrs, &mut out_sink, Some(&mut enc_sink)), Err(H3Error::BufferTooSmall));
+        assert_eq!((out_sink.as_slice(), enc_sink.as_slice(), c.encoder().dynamic_table().insert_count()), (&[0xAA][..], &[0xBB][..], ic_before));
+
+        // 2. Overflow on encoder-stream sink rolls back both sinks and leaves encoder state untouched.
+        let (mut big_out, mut tiny_enc) = ([0u8; 256], [0u8; 4]);
+        let (mut out_sink, mut enc_sink) = (SliceSink::new(&mut big_out), SliceSink::new(&mut tiny_enc));
+        out_sink.push_byte(0xCC).unwrap();
+        enc_sink.push_byte(0xDD).unwrap();
+        assert_eq!(c.send_headers_into_sinks(0, &hdrs, &mut out_sink, Some(&mut enc_sink)), Err(H3Error::BufferTooSmall));
+        assert_eq!((out_sink.as_slice(), enc_sink.as_slice(), c.encoder().dynamic_table().insert_count()), (&[0xCC][..], &[0xDD][..], ic_before));
+
+        // 3. Full roundtrip with SliceSink for both out and encoder_stream_out.
+        let (mut out_buf, mut enc_buf) = ([0u8; 256], [0u8; 256]);
+        let (mut out_sink, mut enc_sink) = (SliceSink::new(&mut out_buf), SliceSink::new(&mut enc_buf));
+        let n = c.send_headers_into_sinks(0, &hdrs, &mut out_sink, Some(&mut enc_sink)).unwrap();
+        assert_eq!(n, out_sink.as_slice().len());
+        if !enc_sink.as_slice().is_empty() {
+            s.feed_qpack_encoder_stream(enc_sink.as_slice()).unwrap();
+        }
+        assert!(matches!(s.feed_request_frame(0, out_sink.as_slice(), false).unwrap().0, H3Event::RequestHeaders { stream_id: 0, .. }));
+
+        // 4. Trailers via send_trailers_into_sinks with overflow rollback + success roundtrip.
+        let trl: &[(&[u8], &[u8])] = &[(b"x-checksum", b"sha256-abcdef0123456789")];
+        let ic_trl = c.encoder().dynamic_table().insert_count();
+        let (mut tiny_out, mut enc_buf2) = ([0u8; 2], [0u8; 128]);
+        let (mut out_sink, mut enc_sink) = (SliceSink::new(&mut tiny_out), SliceSink::new(&mut enc_buf2));
+        assert_eq!(c.send_trailers_into_sinks(0, trl, &mut out_sink, Some(&mut enc_sink)), Err(H3Error::BufferTooSmall));
+        assert_eq!((out_sink.as_slice().len(), enc_sink.as_slice().len(), c.encoder().dynamic_table().insert_count()), (0, 0, ic_trl));
+
+        let (mut trl_out, mut trl_enc) = ([0u8; 128], [0u8; 128]);
+        let (mut out_sink, mut enc_sink) = (SliceSink::new(&mut trl_out), SliceSink::new(&mut trl_enc));
+        let tn = c.send_trailers_into_sinks(0, trl, &mut out_sink, Some(&mut enc_sink)).unwrap();
+        assert_eq!(tn, out_sink.as_slice().len());
+        if !enc_sink.as_slice().is_empty() {
+            s.feed_qpack_encoder_stream(enc_sink.as_slice()).unwrap();
+        }
+        assert!(matches!(s.feed_request_frame(0, out_sink.as_slice(), true).unwrap().0, H3Event::Trailers { stream_id: 0 }));
+        assert!(s.header_scratch().iter().any(|(k, v)| k == b"x-checksum" && v == b"sha256-abcdef0123456789"));
+    }
+
+    #[test]
+    fn encode_header_map_slow_streaming_handles_over64b_uppercase_and_sensitive() {
+        let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+        let (mut c, mut s) = exchange_ctrl(cfg);
+        let mut resp = ResponseHead::new(200).unwrap();
+        let long_upper = b"X-".iter().chain(&[b'A'; 72]).copied().collect::<Vec<u8>>();
+        let long_lower = long_upper.to_ascii_lowercase();
+        resp.headers_mut().append(long_upper.as_slice(), b"long-val").unwrap();
+        resp.headers_mut().append_sensitive(b"X-Secret-Slow-Token", b"top-secret-99").unwrap();
+        for i in 0..18 {
+            resp.headers_mut().insert(format!("X-Extra-{i:02}").as_bytes(), format!("v{i:02}").as_bytes()).unwrap();
+        }
+        let (mut wire, mut enc) = (Vec::new(), Vec::new());
+        s.encode_response_head(0, &resp, &mut wire, Some(&mut enc)).unwrap();
+        if !enc.is_empty() {
+            c.feed_qpack_encoder_stream(&enc).unwrap();
+        }
+        assert!(matches!(c.feed_response_frame(0, &wire, true).unwrap().0, H3Event::Response { stream_id: 0, .. }));
+        assert!(c.header_scratch().iter().any(|(k, v)| k == long_lower.as_slice() && v == b"long-val"));
+        let (_, _, sens) = c.header_scratch().iter_with_flags().find(|(k, _, _)| *k == b"x-secret-slow-token").unwrap();
+        assert!(sens, "sensitive header in slow streaming path must remain NeverIndexed");
     }
 }
