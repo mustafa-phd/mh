@@ -18,14 +18,18 @@ const _: usize = MAX_BOUNDARY_LEN;
 const _: fn(&SecureMultipartDecoder) -> &[u8] = SecureMultipartDecoder::boundary;
 const _: fn(&SecureMultipartEncoder) -> &[u8] = SecureMultipartEncoder::boundary;
 
+fn sec_dec(bnd: &[u8], cfg: SecureMultipartConfig) -> SecureMultipartDecoder {
+    SecureMultipartDecoder::new(bnd, cfg).unwrap()
+}
+
 #[test]
 fn secure_multipart_defaults_policies_config_and_encoder_roundtrip() {
     let cfg = SecureMultipartConfig::new();
     assert!(cfg.inner.strict_crlf && cfg.strict_no_underscores && cfg.max_header_name == 256);
     let forced = SecureMultipartConfig::new().with_limits(MultipartConfig::new().with_strict_crlf(false));
-    assert!(forced.inner.strict_crlf && SecureMultipartDecoder::new(b"b", forced).unwrap().step(b"--b\n\nhello\n--b--\n") == Err(MultipartError::MalformedDelimiter));
+    assert!(forced.inner.strict_crlf && sec_dec(b"b", forced).step(b"--b\n\nhello\n--b--\n") == Err(MultipartError::MalformedDelimiter));
 
-    let mut dec = SecureMultipartDecoder::new(b"b", cfg).unwrap();
+    let mut dec = sec_dec(b"b", cfg);
     assert_eq!(
         (dec.step(b"--b\r\nX_Custom: 1\r\n\r\nhi\r\n--b--\r\n"), dec.step(b"X_Custom: 1\r\n\r\nhi\r\n--b--\r\n"), dec.step(b"--b--\r\n"), dec.finish_eof(), dec.is_done()),
         (Ok(MultipartStep::PartStart { consumed: 5 }), Err(MultipartError::ForbiddenHeader), Err(MultipartError::ForbiddenHeader), Err(MultipartError::ForbiddenHeader), false)
@@ -35,7 +39,7 @@ fn secure_multipart_defaults_policies_config_and_encoder_roundtrip() {
         (cfg, b"--b\r\nX-A: a\x01b\r\n\r\nhi\r\n--b--\r\n", MultipartError::MalformedHeader),
         (cfg.with_max_header_name(4), b"--b\r\nX-Five: 1\r\n\r\nhi\r\n--b--\r\n", MultipartError::ForbiddenHeader),
     ] {
-        let mut d = SecureMultipartDecoder::new(b"b", c).unwrap();
+        let mut d = sec_dec(b"b", c);
         assert_eq!((d.step(wire), d.step(&wire[5..])), (Ok(MultipartStep::PartStart { consumed: 5 }), Err(err)));
     }
 
@@ -49,12 +53,12 @@ fn secure_multipart_defaults_policies_config_and_encoder_roundtrip() {
     enc.write_body(b"secure payload", &mut sink).unwrap();
     enc.finish(&mut sink).unwrap();
     assert!(enc.is_finished());
-    let mut dec2 = SecureMultipartDecoder::new(b"sec-bnd", cfg).unwrap();
+    let mut dec2 = sec_dec(b"sec-bnd", cfg);
     let parts = drive_secure_dec(&mut dec2, sink.as_slice(), usize::MAX).unwrap();
     assert_eq!((parts[0].1.as_slice(), dec2.part_count(), dec2.total_body_bytes(), dec2.is_done(), dec2.finish_eof()), (b"secure payload".as_slice(), 1, 14, true, Ok(())));
 
     let dcfg = SecureMultipartConfig::new().with_limits(MultipartConfig::new().with_max_parts(12).with_max_part_body(4096).with_strict_crlf(false));
-    let dec3 = SecureMultipartDecoder::new(b"my-boundary-42", dcfg).unwrap();
+    let dec3 = sec_dec(b"my-boundary-42", dcfg);
     let exposed: MultipartConfig = dec3.config();
     assert!(dec3.boundary() == b"my-boundary-42" && exposed.max_parts == 12 && exposed.max_part_body == 4096 && exposed.strict_crlf && dec3.secure_config().inner == exposed && !dec3.last_header_has_underscore());
 
@@ -69,21 +73,18 @@ fn secure_multipart_defaults_policies_config_and_encoder_roundtrip() {
         .with_max_preamble_bytes(128)
         .with_max_epilogue_bytes(64)
         .with_max_boundary_len(40);
-    assert_eq!(
-        bcfg.inner,
-        MultipartConfig::new()
-            .with_max_parts(12)
-            .with_max_part_headers(8)
-            .with_max_part_header_line(512)
-            .with_max_header_bytes_per_part(1024)
-            .with_max_total_header_bytes(4096)
-            .with_max_part_body(8192)
-            .with_max_total_body(16384)
-            .with_max_preamble_bytes(128)
-            .with_max_epilogue_bytes(64)
-            .with_max_boundary_len(40)
-            .with_strict_crlf(true)
-    );
+    let expected_inner = MultipartConfig::new()
+        .with_max_parts(12)
+        .with_max_part_headers(8)
+        .with_max_part_header_line(512)
+        .with_max_header_bytes_per_part(1024)
+        .with_max_total_header_bytes(4096)
+        .with_max_part_body(8192)
+        .with_max_total_body(16384)
+        .with_max_preamble_bytes(128)
+        .with_max_epilogue_bytes(64)
+        .with_max_boundary_len(40);
+    assert_eq!(bcfg.inner, expected_inner);
     #[cfg(feature = "std")]
     assert!(matches!(marbhttp_body_secure::MultipartReadError::from(MultipartError::InvalidBoundary), marbhttp_body_secure::MultipartReadError::Multipart(MultipartError::InvalidBoundary)));
 }
@@ -128,7 +129,7 @@ fn secure_multipart_byteranges_split_buffer_non_clone_and_overscan_cap() {
         assert_eq!((parts.len(), parts[0].0.as_slice(), parts[0].1.as_slice()), (1, &[(b"X_Custom".to_vec(), b"ok".to_vec())][..], b"body".as_slice()));
     }
     assert_eq!(drive_secure_multipart(b"bnd", b"--bnd\r\nX-Long: ok\r\n\r\nbody\r\n--bnd--\r\n", strict.with_max_header_name(4), 3), Err(MultipartError::ForbiddenHeader));
-    let mut dec = SecureMultipartDecoder::new(b"bnd", strict).unwrap();
+    let mut dec = sec_dec(b"bnd", strict);
     let MultipartStep::PartStart { consumed } = dec.step(us_wire).unwrap() else { panic!() };
     assert_eq!((dec.step(&us_wire[consumed..]), dec.step(&us_wire[consumed..]), dec.finish_eof()), (Err(MultipartError::ForbiddenHeader), Err(MultipartError::ForbiddenHeader), Err(MultipartError::ForbiddenHeader)));
     dec.reset();
@@ -163,14 +164,12 @@ fn secure_multipart_byteranges_split_buffer_non_clone_and_overscan_cap() {
     assert_eq!((parts.len(), parts[0].1.as_slice(), parts[1].1.as_slice()), (2, b"hello".as_slice(), b"world".as_slice()));
 
     // Max header name overscan cap (full + split) and exact 256-byte acceptance.
-    let mut long_hdr = Vec::from(b"--capbnd\r\n".as_slice());
-    long_hdr.extend(core::iter::repeat_n(b'a', 4096));
-    assert_eq!(drive_secure_dec(&mut SecureMultipartDecoder::new(b"capbnd", strict).unwrap(), &long_hdr, usize::MAX), Err(MultipartError::ForbiddenHeader));
-    assert_eq!(drive_secure_dec(&mut SecureMultipartDecoder::new(b"capbnd", strict).unwrap(), &long_hdr, 64), Err(MultipartError::ForbiddenHeader));
-    let mut ok_wire = Vec::from(b"--capbnd\r\n".as_slice());
-    ok_wire.extend(core::iter::repeat_n(b'x', 256));
-    ok_wire.extend_from_slice(b": ok\r\n\r\nbody\r\n--capbnd--\r\n");
-    let ok_parts = drive_secure_dec(&mut SecureMultipartDecoder::new(b"capbnd", strict).unwrap(), &ok_wire, usize::MAX).unwrap();
+    let long_hdr = [b"--capbnd\r\n".as_slice(), &[b'a'; 4096]].concat();
+    for step_sz in [usize::MAX, 64] {
+        assert_eq!(drive_secure_dec(&mut sec_dec(b"capbnd", strict), &long_hdr, step_sz), Err(MultipartError::ForbiddenHeader));
+    }
+    let ok_wire = [b"--capbnd\r\n".as_slice(), &[b'x'; 256], b": ok\r\n\r\nbody\r\n--capbnd--\r\n"].concat();
+    let ok_parts = drive_secure_dec(&mut sec_dec(b"capbnd", strict), &ok_wire, usize::MAX).unwrap();
     assert_eq!((ok_parts.len(), ok_parts[0].1.as_slice()), (1, b"body".as_slice()));
 }
 
@@ -260,33 +259,28 @@ fn alloc_secure_multipart_collect_constraints_and_content_range() {
     enc.start_form_part_utf8(b"doc", Some("report-é.txt"), Some(b"text/plain"), [], &mut sink).unwrap();
     enc.write_body(b"secure-data", &mut sink).unwrap();
     enc.finish(&mut sink).unwrap();
-    let parts = SecureMultipartDecoder::new(b"sec-mp", cfg).unwrap().collect_bounded(sink.as_slice(), 64).unwrap();
+    let parts = sec_dec(b"sec-mp", cfg).collect_bounded(sink.as_slice(), 64).unwrap();
     assert_eq!((parts.len(), parts[0].name_str(), parts[0].filename_str(), parts[0].body.as_slice()), (1, Some("doc"), Some("report-é.txt"), b"secure-data".as_slice()));
-    assert_eq!(SecureMultipartDecoder::new(b"sec-mp", cfg).unwrap().collect_bounded(b"--sec-mp\r\nX_Bad: 1\r\n\r\nhi\r\n--sec-mp--\r\n", 64), Err(MultipartError::ForbiddenHeader));
+    assert_eq!(sec_dec(b"sec-mp", cfg).collect_bounded(b"--sec-mp\r\nX_Bad: 1\r\n\r\nhi\r\n--sec-mp--\r\n", 64), Err(MultipartError::ForbiddenHeader));
 
     let mut rwire = Vec::new();
     let mut enc2 = SecureMultipartEncoder::from_random_bytes([0xab; 30], cfg);
     enc2.start_form_part(b"doc", Some(b"f.txt"), Some(b"text/plain"), [], &mut rwire).unwrap();
     enc2.write_body(b"12345", &mut rwire).unwrap();
     enc2.finish(&mut rwire).unwrap();
-    let ok_parts = collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(enc2.boundary(), cfg).unwrap(), &rwire, 64, &MultipartConstraints::allowlist_with_seed(99).with_field_limit("doc", 5)).unwrap();
+    let collect_rules = |c: &MultipartConstraints| collect_multipart_bounded_with_rules(&mut sec_dec(enc2.boundary(), cfg), &rwire, 64, c);
+    let ok_parts = collect_rules(&MultipartConstraints::allowlist_with_seed(99).with_field_limit("doc", 5)).unwrap();
     assert_eq!((ok_parts.len(), ok_parts[0].name_str(), ok_parts[0].body.as_slice()), (1, Some("doc"), b"12345".as_slice()));
-    assert_eq!(
-        collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(enc2.boundary(), cfg).unwrap(), &rwire, 64, &MultipartConstraints::allowlist_with_seed(99).with_field_limit("doc", 4)),
-        Err(MultipartError::PartBodyTooLarge)
-    );
-    assert_eq!(
-        collect_multipart_bounded_with_rules(&mut SecureMultipartDecoder::new(enc2.boundary(), cfg).unwrap(), &rwire, 64, &MultipartConstraints::allowlist_with_seed(99).allow_field("other")),
-        Err(MultipartError::FieldNotAllowed)
-    );
+    assert_eq!(collect_rules(&MultipartConstraints::allowlist_with_seed(99).with_field_limit("doc", 4)), Err(MultipartError::PartBodyTooLarge));
+    assert_eq!(collect_rules(&MultipartConstraints::allowlist_with_seed(99).allow_field("other")), Err(MultipartError::FieldNotAllowed));
 
     let mut brwire = Vec::new();
     let mut renc = SecureMultipartEncoder::from_random_bytes([0xcd; 30], cfg);
     renc.start_byterange_part(b"application/octet-stream", 2, 5, 20, &mut brwire).unwrap();
     renc.write_body(b"wxyz", &mut brwire).unwrap();
     renc.finish(&mut brwire).unwrap();
-    assert_eq!(SecureMultipartDecoder::new(renc.boundary(), cfg).unwrap().collect_bounded(&brwire, 64).unwrap()[0].content_range, Some(ContentRange::Bytes { start: 2, end: 5, complete_len: Some(20) }));
-    assert_eq!(SecureMultipartDecoder::new(b"sr", cfg).unwrap().collect_bounded(b"--sr\r\nContent-Range: bytes 9-2/10\r\n\r\na\r\n--sr--\r\n", 64), Err(MultipartError::InvalidRange));
+    assert_eq!(sec_dec(renc.boundary(), cfg).collect_bounded(&brwire, 64).unwrap()[0].content_range, Some(ContentRange::Bytes { start: 2, end: 5, complete_len: Some(20) }));
+    assert_eq!(sec_dec(b"sr", cfg).collect_bounded(b"--sr\r\nContent-Range: bytes 9-2/10\r\n\r\na\r\n--sr--\r\n", 64), Err(MultipartError::InvalidRange));
 }
 
 #[cfg(feature = "std")]
@@ -302,7 +296,7 @@ fn std_secure_multipart_reader_writer_random_boundary_and_constraints() {
     enc.start_form_part(b"second", Some(b"a.bin"), Some(b"application/octet-stream"), [], &mut sink).unwrap();
     enc.write_body(b"payload", &mut sink).unwrap();
     enc.finish(&mut sink).unwrap();
-    let mut reader: SecureMultipartReader<_, 64> = SecureMultipartDecoder::new(b"sec-rdr", cfg).unwrap().into_reader(Cursor::new(sink.as_slice().to_vec()));
+    let mut reader: SecureMultipartReader<_, 64> = sec_dec(b"sec-rdr", cfg).into_reader(Cursor::new(sink.as_slice().to_vec()));
     assert_eq!(reader.next_field().unwrap().unwrap().name_str(), Some("first"));
     {
         let mut f2 = reader.next_field().unwrap().unwrap();
@@ -312,20 +306,15 @@ fn std_secure_multipart_reader_writer_random_boundary_and_constraints() {
     }
     assert!(reader.next_field().unwrap().is_none());
     let bad_wire = b"--sec-rdr\r\nX_Evil: 1\r\n\r\nhi\r\n--sec-rdr--\r\n";
-    assert!(matches!(SecureMultipartDecoder::new(b"sec-rdr", cfg).unwrap().into_reader::<_, 64>(Cursor::new(bad_wire.as_slice())).next_field(), Err(MultipartReadError::Multipart(MultipartError::ForbiddenHeader))));
-    let mut tiny_reader: SecureMultipartReader<_, 4> = SecureMultipartDecoder::new(b"sec-rdr", cfg).unwrap().into_reader(Cursor::new(sink.as_slice().to_vec()));
-    {
-        let mut f1 = tiny_reader.next_field().unwrap().unwrap();
-        assert_eq!(f1.name_str(), Some("first"));
-        assert_eq!(f1.text().unwrap(), "ignored-rest");
-    }
-    {
-        let mut f2 = tiny_reader.next_field().unwrap().unwrap();
-        assert_eq!((f2.name_str(), f2.filename_str()), (Some("second"), Some("a.bin")));
-        assert_eq!(f2.text().unwrap(), "payload");
+    assert!(matches!(sec_dec(b"sec-rdr", cfg).into_reader::<_, 64>(Cursor::new(bad_wire.as_slice())).next_field(), Err(MultipartReadError::Multipart(MultipartError::ForbiddenHeader))));
+    let mut tiny_reader: SecureMultipartReader<_, 4> = sec_dec(b"sec-rdr", cfg).into_reader(Cursor::new(sink.as_slice().to_vec()));
+    for (exp_name, exp_fn, exp_text) in [(Some("first"), None, "ignored-rest"), (Some("second"), Some("a.bin"), "payload")] {
+        let mut f = tiny_reader.next_field().unwrap().unwrap();
+        assert_eq!((f.name_str(), f.filename_str()), (exp_name, exp_fn));
+        assert_eq!(f.text().unwrap(), exp_text);
     }
     assert!(tiny_reader.next_field().unwrap().is_none());
-    assert!(matches!(SecureMultipartDecoder::new(b"sec-rdr", cfg).unwrap().into_reader::<_, 4>(Cursor::new(bad_wire.as_slice())).next_field(), Err(MultipartReadError::Multipart(MultipartError::ForbiddenHeader))));
+    assert!(matches!(sec_dec(b"sec-rdr", cfg).into_reader::<_, 4>(Cursor::new(bad_wire.as_slice())).next_field(), Err(MultipartReadError::Multipart(MultipartError::ForbiddenHeader))));
 
     // SecureMultipartWriter roundtrip + forbidden header policy.
     let mut mw: SecureMultipartWriter<Vec<u8>> = SecureMultipartEncoder::new(b"sec-stream", cfg).unwrap().into_writer(Vec::new());

@@ -489,17 +489,15 @@ fn std_sse_and_form_readers_and_read_error_sources() {
     use std::io::{self, Cursor, ErrorKind, Read};
 
     let wire = b"\xEF\xBB\xBFid: 1\nevent: ping\nretry: 500\ndata: line1\ndata: line2\n\ndata: second\n\ndata: trailing_discarded";
-    let mut reader = SseReader::<_, _, 16>::with_prefill(Cursor::new(&wire[10..]), SseEventDecoder::new(SseConfig::new()), &wire[..10]);
-    let mut ev = OwnedSseEvent::default();
-    assert!(reader.next_event_into(&mut ev).unwrap());
-    assert_eq!((ev.event.as_slice(), ev.data.as_slice(), ev.last_event_id.as_slice(), ev.retry), (b"ping".as_slice(), b"line1\nline2".as_slice(), b"1".as_slice(), Some(500)));
-    assert!(reader.next_event_into(&mut ev).unwrap());
-    assert_eq!((ev.event.as_slice(), ev.data.as_slice(), ev.last_event_id.as_slice(), ev.retry), (b"message".as_slice(), b"second".as_slice(), b"1".as_slice(), None));
+    let (mut reader, mut ev) = (SseReader::<_, _, 16>::with_prefill(Cursor::new(&wire[10..]), SseEventDecoder::new(SseConfig::new()), &wire[..10]), OwnedSseEvent::default());
+    for exp in [(b"ping".as_slice(), b"line1\nline2".as_slice(), b"1".as_slice(), Some(500)), (b"message", b"second", b"1", None)] {
+        assert!(reader.next_event_into(&mut ev).unwrap());
+        assert_eq!((ev.event.as_slice(), ev.data.as_slice(), ev.last_event_id.as_slice(), ev.retry), exp);
+    }
     assert!(!reader.next_event_into(&mut ev).unwrap());
 
     let events: Vec<_> = SseReader::<_, _, 32>::new(Cursor::new(b"data: a\n\ndata: b\n\n".as_slice()), SseEventDecoder::new(SseConfig::new())).collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!((events.len(), events[0].data.as_slice(), events[1].data.as_slice()), (2, b"a".as_slice(), b"b".as_slice()));
-
     let long_line = [b"data: ".as_slice(), &[b'x'; 64], b"\n\n"].concat();
     assert!(matches!(SseReader::<_, _, 16>::new(Cursor::new(long_line), SseEventDecoder::new(SseConfig::new().with_max_line_bytes(16))).next_event(), Err(SseReadError::Sse(SseError::LineTooLong))));
 
@@ -514,27 +512,19 @@ fn std_sse_and_form_readers_and_read_error_sources() {
             Err(io::Error::new(ErrorKind::ConnectionAborted, "aborted"))
         }
     }
+    let check_io_src = |err: &dyn core::error::Error| assert!(err.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::ConnectionAborted) && !format!("{err}").is_empty());
     let fe = FormReader::<_, _, 16>::new(Cursor::new(b"a=%ZZ".as_slice()), FormDecoder::new(FormConfig::new())).collect_all(64).unwrap_err();
     assert!(matches!(fe, FormReadError::Form(FormError::InvalidPercentEncoding)) && fe.source().and_then(|e| e.downcast_ref::<FormError>()) == Some(&FormError::InvalidPercentEncoding) && !format!("{fe}").is_empty());
     let fio = FormReader::<_, _, 16>::new(FailReader, FormDecoder::new(FormConfig::new())).collect_all(64).unwrap_err();
-    assert!(
-        matches!(fio, FormReadError::Io(ref e) if e.kind() == ErrorKind::ConnectionAborted)
-            && fio.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::ConnectionAborted)
-            && !format!("{fio}").is_empty()
-    );
+    assert!(matches!(fio, FormReadError::Io(ref e) if e.kind() == ErrorKind::ConnectionAborted));
+    check_io_src(&fio);
     let se = SseReader::<_, _, 16>::new(Cursor::new(b"id: a\x00b\n\n".as_slice()), SseEventDecoder::new(SseConfig::new())).next_event().unwrap_err();
     assert!(matches!(se, SseReadError::Sse(SseError::InvalidField)) && se.source().and_then(|e| e.downcast_ref::<SseError>()) == Some(&SseError::InvalidField) && !format!("{se}").is_empty());
     let sio = SseReader::<_, _, 16>::new(FailReader, SseEventDecoder::new(SseConfig::new())).next_event().unwrap_err();
-    assert!(
-        matches!(sio, SseReadError::Io(ref e) if e.kind() == ErrorKind::ConnectionAborted)
-            && sio.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::ConnectionAborted)
-            && !format!("{sio}").is_empty()
-    );
+    assert!(matches!(sio, SseReadError::Io(ref e) if e.kind() == ErrorKind::ConnectionAborted));
+    check_io_src(&sio);
 
-    // Fallback ByteSink without try_claim_slice must still roll back atomically on decode error
     let mut sink = TestSink(b"prefix:".to_vec());
-    assert_eq!(marbhttp_body::form::form_decode_into(b"hello+world%20%ZZ", &mut sink, true), Err(FormError::InvalidPercentEncoding));
-    assert_eq!(sink.0, b"prefix:");
-    assert_eq!(marbhttp_body::form::form_decode_into(b"hello+world%21", &mut sink, true), Ok(12));
-    assert_eq!(sink.0, b"prefix:hello world!");
+    assert_eq!((marbhttp_body::form::form_decode_into(b"hello+world%20%ZZ", &mut sink, true), sink.0.as_slice()), (Err(FormError::InvalidPercentEncoding), b"prefix:".as_slice()));
+    assert_eq!((marbhttp_body::form::form_decode_into(b"hello+world%21", &mut sink, true), sink.0.as_slice()), (Ok(12), b"prefix:hello world!".as_slice()));
 }

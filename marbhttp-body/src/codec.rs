@@ -270,27 +270,28 @@ impl<C> BoundedDecoder<C> {
     }
 }
 
+impl DecompressionGuard {
+    #[inline]
+    fn guard_step(&mut self, in_len: usize, output: &mut [u8], f: impl FnOnce(&mut [u8]) -> Result<CodecProgress, CE>) -> Result<CodecProgress, CE> {
+        if let Some(err) = self.latched_error() {
+            return Err(err);
+        }
+        let cap = self.max_safe_out_cap(in_len).min(output.len());
+        let p = f(&mut output[..cap])?;
+        self.record(p.consumed, p.produced)?;
+        Ok(p)
+    }
+}
+
 impl<C: StreamCodec> StreamCodec for BoundedDecoder<C> {
     #[inline]
     fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-        if let Some(err) = self.guard.latched_error() {
-            return Err(err);
-        }
-        let cap = self.guard.max_safe_out_cap(input.len()).min(output.len());
-        let p = self.inner.process(input, &mut output[..cap], is_eof)?;
-        self.guard.record(p.consumed, p.produced)?;
-        Ok(p)
+        self.guard.guard_step(input.len(), output, |o| self.inner.process(input, o, is_eof))
     }
 
     #[inline]
     fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
-        if let Some(err) = self.guard.latched_error() {
-            return Err(err);
-        }
-        let cap = self.guard.max_safe_out_cap(0).min(output.len());
-        let p = self.inner.sync_flush(&mut output[..cap])?;
-        self.guard.record(p.consumed, p.produced)?;
-        Ok(p)
+        self.guard.guard_step(0, output, |o| self.inner.sync_flush(o))
     }
 
     #[inline(always)]
@@ -2021,13 +2022,7 @@ mod inflate {
         #[inline]
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
             if let Some(ref mut g) = self.guard {
-                if let Some(err) = g.latched_error() {
-                    return Err(err);
-                }
-                let cap = g.max_safe_out_cap(input.len()).min(output.len());
-                let p = self.codec.process(input, &mut output[..cap], is_eof)?;
-                g.record(p.consumed, p.produced)?;
-                Ok(p)
+                g.guard_step(input.len(), output, |o| self.codec.process(input, o, is_eof))
             } else {
                 self.codec.process(input, output, is_eof)
             }

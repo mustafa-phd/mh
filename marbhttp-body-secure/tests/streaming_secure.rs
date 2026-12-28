@@ -10,6 +10,9 @@ mod body_drain;
 #[path = "common/clock.rs"]
 mod clock;
 #[cfg(feature = "std")]
+#[path = "../../marbhttp-body/tests/common/gzip_fixtures.rs"]
+mod gzip_fixtures;
+#[cfg(feature = "std")]
 #[path = "../../marbhttp-body/tests/common/io_err.rs"]
 mod io_err;
 use clock::CountingClock;
@@ -132,14 +135,7 @@ mod std_secure_tests {
     use marbhttp_body_secure::timeout::BodyTimeoutConfig;
     use marbhttp_body_secure::{Body, BodyFrame, Full, SecureBodyConfig, SecureDecompressionConfig, SecureNdjsonConfig};
 
-    const G1: &[u8] = &[
-        31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 243, 72, 205, 201, 201, 215, 81, 200, 77, 44, 74, 202, 40, 41, 41, 80, 40, 46, 41, 74, 77, 204, 205, 204, 75, 87, 72, 206, 79, 73, 77, 86, 84, 240, 24, 85, 48, 170, 128,
-        190, 10, 0, 134, 165, 12, 232, 148, 2, 0, 0,
-    ];
-    const BOMB: &[u8] = &[
-        31, 139, 8, 0, 118, 200, 47, 107, 2, 255, 237, 193, 1, 1, 0, 0, 0, 128, 144, 254, 175, 238, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 106, 235, 142, 151, 215, 0, 0, 1, 0,
-    ];
+    use super::gzip_fixtures::{BOMB, G1};
 
     #[test]
     fn secure_writers_ndjson_decompression_caps_and_std_timeout_body() {

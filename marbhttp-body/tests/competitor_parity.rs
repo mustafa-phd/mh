@@ -11,16 +11,20 @@ use marbhttp_body::codec::{CodecError, ContentEncoding, DEFAULT_MAX_ENCODING_DEP
 #[test]
 fn content_encoding_token_parsing_no_std() {
     assert_eq!(DEFAULT_MAX_ENCODING_DEPTH, 4);
-    assert_eq!(ContentEncoding::from_token(b"identity"), Ok(ContentEncoding::Identity));
-    assert_eq!(ContentEncoding::from_token(b"IDENTITY"), Ok(ContentEncoding::Identity));
-    assert_eq!(ContentEncoding::from_token(b"gzip"), Ok(ContentEncoding::Gzip));
-    assert_eq!(ContentEncoding::from_token(b"x-gzip"), Ok(ContentEncoding::Gzip));
-    assert_eq!(ContentEncoding::from_token(b"X-GZIP"), Ok(ContentEncoding::Gzip));
-    assert_eq!(ContentEncoding::from_token(b"deflate"), Ok(ContentEncoding::Deflate));
-    assert_eq!(ContentEncoding::from_token(b"DeFlAtE"), Ok(ContentEncoding::Deflate));
-    assert_eq!(ContentEncoding::from_token(b"br"), Err(CodecError::UnsupportedEncoding));
-    assert_eq!(ContentEncoding::from_token(b"zstd"), Err(CodecError::UnsupportedEncoding));
-    assert_eq!(ContentEncoding::from_token(b""), Err(CodecError::UnsupportedEncoding));
+    for (tok, exp) in [
+        (b"identity".as_slice(), Ok(ContentEncoding::Identity)),
+        (b"IDENTITY", Ok(ContentEncoding::Identity)),
+        (b"gzip", Ok(ContentEncoding::Gzip)),
+        (b"x-gzip", Ok(ContentEncoding::Gzip)),
+        (b"X-GZIP", Ok(ContentEncoding::Gzip)),
+        (b"deflate", Ok(ContentEncoding::Deflate)),
+        (b"DeFlAtE", Ok(ContentEncoding::Deflate)),
+        (b"br", Err(CodecError::UnsupportedEncoding)),
+        (b"zstd", Err(CodecError::UnsupportedEncoding)),
+        (b"", Err(CodecError::UnsupportedEncoding)),
+    ] {
+        assert_eq!(ContentEncoding::from_token(tok), exp);
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -101,28 +105,16 @@ mod alloc_tests {
     }
 
     fn verify_sync_flush_pair<E: StreamCodec, D: StreamCodec>(mut enc: E, mut dec: D, out_step: usize) {
-        let frame1 = b"event: message\ndata: {\"seq\":1,\"msg\":\"hello streaming world\"}\n\n";
-        let frame2 = b"event: message\ndata: {\"seq\":2,\"msg\":\"hello streaming world again\"}\n\n";
-        let frame3 = b"event: done\ndata: {\"seq\":3,\"ok\":true}\n\n";
-
-        let w1 = feed_and_sync_flush(&mut enc, frame1, out_step);
-        assert!(w1.ends_with(&[0x00, 0x00, 0xFF, 0xFF]), "flushed chunk must end with RFC 1951 sync-flush marker");
-        let (d1, fin1) = decode_incremental(&mut dec, &w1, false);
-        assert!(!fin1);
-        assert_eq!(d1, frame1);
-
-        let w2 = feed_and_sync_flush(&mut enc, frame2, out_step);
-        assert!(w2.ends_with(&[0x00, 0x00, 0xFF, 0xFF]));
-        let (d2, fin2) = decode_incremental(&mut dec, &w2, false);
-        assert!(!fin2);
-        assert_eq!(d2, frame2);
-
-        let w3 = feed_and_sync_flush(&mut enc, frame3, out_step);
-        assert!(w3.ends_with(&[0x00, 0x00, 0xFF, 0xFF]));
-        let (d3, fin3) = decode_incremental(&mut dec, &w3, false);
-        assert!(!fin3);
-        assert_eq!(d3, frame3);
-
+        for frame in [
+            b"event: message\ndata: {\"seq\":1,\"msg\":\"hello streaming world\"}\n\n".as_slice(),
+            b"event: message\ndata: {\"seq\":2,\"msg\":\"hello streaming world again\"}\n\n",
+            b"event: done\ndata: {\"seq\":3,\"ok\":true}\n\n",
+        ] {
+            let wire = feed_and_sync_flush(&mut enc, frame, out_step);
+            assert!(wire.ends_with(&[0x00, 0x00, 0xFF, 0xFF]), "flushed chunk must end with RFC 1951 sync-flush marker");
+            let (decoded, fin) = decode_incremental(&mut dec, &wire, false);
+            assert!(!fin && decoded == frame);
+        }
         let tail = finish_encoder(&mut enc, out_step);
         let (d4, fin4) = decode_incremental(&mut dec, &tail, true);
         assert!(fin4 && d4.is_empty());
@@ -169,19 +161,18 @@ mod alloc_tests {
 
         let mut dec = MultipartDecoder::new(b"parity-bnd", MultipartConfig::new()).unwrap();
         let parts = mp_driver::drive_mp_step(&mut dec, &wire, usize::MAX, None, |n, v, _| (n.to_vec(), v.to_vec())).unwrap();
-        assert_eq!(parts.len(), 6);
-        assert!(parts[0].0.contains(&(b"X-Part-Id".to_vec(), b"p1".to_vec())));
-        assert_eq!(parts[0].1, b"{\"v\":1}");
-        assert!(parts[1].0.contains(&(b"Content-ID".to_vec(), b"<doc-1>".to_vec())));
-        assert_eq!(parts[1].1, b"report body");
-        assert!(parts[2].0.contains(&(b"X-Lang".to_vec(), b"fr".to_vec())));
-        assert_eq!(parts[2].1, b"bonjour");
-        assert!(parts[3].0.contains(&(b"X-Stream".to_vec(), b"yes".to_vec())));
-        assert_eq!(parts[3].1, b"streamed-bytes");
-        assert!(parts[4].0.contains(&(b"X-Custom".to_vec(), b"42".to_vec())));
-        assert_eq!(parts[4].1, b"raw-part");
-        assert!(parts[5].0.contains(&(b"Content-ID".to_vec(), b"<raw-2>".to_vec())));
-        assert_eq!(parts[5].1, b"raw-stream");
+        let expected: [(&[u8], &[u8], &[u8]); 6] = [
+            (b"X-Part-Id", b"p1", b"{\"v\":1}"),
+            (b"Content-ID", b"<doc-1>", b"report body"),
+            (b"X-Lang", b"fr", b"bonjour"),
+            (b"X-Stream", b"yes", b"streamed-bytes"),
+            (b"X-Custom", b"42", b"raw-part"),
+            (b"Content-ID", b"<raw-2>", b"raw-stream"),
+        ];
+        assert_eq!(parts.len(), expected.len());
+        for (part, (k, v, body)) in parts.iter().zip(expected) {
+            assert!(part.0.contains(&(k.to_vec(), v.to_vec())) && part.1 == body);
+        }
     }
 
     #[test]
