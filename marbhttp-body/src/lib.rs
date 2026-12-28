@@ -25,7 +25,8 @@ extern crate alloc;
 
 use core::marker::PhantomData;
 
-use marbhttp_header_secure::_swar::{is_ctl_byte, word_has_mask, HEX_LOWER};
+use marbhttp_header_secure::_chunk::validate_chunk_ext;
+use marbhttp_header_secure::_swar::{skip_ows, word_has_mask, HEX_LOWER};
 use marbhttp_header_secure::{
     bail_if, classify_known_header, doc_struct, doc_struct_enum, parse_content_length, trim_ows, Header as SpanHeader, KnownHeader, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS_STATIC,
 };
@@ -1299,41 +1300,6 @@ enum CloseState {
     Done,
     Errored,
 }
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SizePhase {
-    Hex,
-    PreSemiBws,
-    ExtPreName,
-    ExtName,
-    ExtPostNameBws,
-    ExtPreVal,
-    ExtValTok,
-    ExtQuoted,
-    ExtQuotedEsc,
-    ExtPostQuoted,
-    ExtPostValBws,
-    Cr,
-}
-impl SizePhase {
-    #[inline(always)]
-    const fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Hex,
-            1 => Self::PreSemiBws,
-            2 => Self::ExtPreName,
-            3 => Self::ExtName,
-            4 => Self::ExtPostNameBws,
-            5 => Self::ExtPreVal,
-            6 => Self::ExtValTok,
-            7 => Self::ExtQuoted,
-            8 => Self::ExtQuotedEsc,
-            9 => Self::ExtPostQuoted,
-            10 => Self::ExtPostValBws,
-            _ => Self::Cr,
-        }
-    }
-}
 #[doc(hidden)]
 #[inline(always)]
 pub const fn starts_with_crlf(s: &[u8]) -> bool {
@@ -1371,7 +1337,6 @@ impl InPlaceDecoded {
 enum ChunkPullState {
     Size,
     SizeCached,
-    SizeCont,
     Data,
     DataCrlf,
     Trailers,
@@ -2087,46 +2052,6 @@ pub fn scan_trailer_line(buf: &[u8], pos: usize, strict_crlf: bool, max_line: us
     }
     scan_trailer_line_checked::<false>(buf, pos, strict_crlf, max_line).map(|o| o.map(|(c, e, a, _)| (c, e, a)))
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExtNext {
-    Phase(SizePhase),
-    Cr,
-    Lf,
-    BadSize,
-    BadExt,
-}
-#[inline(always)]
-const fn step_ext_phase(phase: SizePhase, b: u8) -> ExtNext {
-    use {ExtNext as N, SizePhase as P};
-    match (phase, b) {
-        (P::PreSemiBws, b' ' | b'\t') => N::Phase(P::PreSemiBws),
-        (P::PreSemiBws, b';') => N::Phase(P::ExtPreName),
-        (P::PreSemiBws, _) => N::BadSize,
-        (P::ExtPreName, b' ' | b'\t') => N::Phase(P::ExtPreName),
-        (P::ExtPreName, _) if TE_TOKEN_CHARS_STATIC[b as usize] => N::Phase(P::ExtName),
-        (P::ExtName, b' ' | b'\t') => N::Phase(P::ExtPostNameBws),
-        (P::ExtName, b';') => N::Phase(P::ExtPreName),
-        (P::ExtName, b'=') => N::Phase(P::ExtPreVal),
-        (P::ExtName, _) if TE_TOKEN_CHARS_STATIC[b as usize] => N::Phase(P::ExtName),
-        (P::ExtPostNameBws, b' ' | b'\t') => N::Phase(P::ExtPostNameBws),
-        (P::ExtPostNameBws, b';') => N::Phase(P::ExtPreName),
-        (P::ExtPostNameBws, b'=') => N::Phase(P::ExtPreVal),
-        (P::ExtPreVal, b' ' | b'\t') => N::Phase(P::ExtPreVal),
-        (P::ExtPreVal, b'"') => N::Phase(P::ExtQuoted),
-        (P::ExtPreVal, _) if TE_TOKEN_CHARS_STATIC[b as usize] => N::Phase(P::ExtValTok),
-        (P::ExtValTok, b' ' | b'\t') => N::Phase(P::ExtPostValBws),
-        (P::ExtValTok, b';') => N::Phase(P::ExtPreName),
-        (P::ExtValTok, _) if TE_TOKEN_CHARS_STATIC[b as usize] => N::Phase(P::ExtValTok),
-        (P::ExtQuoted, b'"') => N::Phase(P::ExtPostQuoted),
-        (P::ExtQuoted, b'\\') => N::Phase(P::ExtQuotedEsc),
-        (P::ExtQuoted | P::ExtQuotedEsc, _) if !is_ctl_byte(b) => N::Phase(P::ExtQuoted),
-        (P::ExtPostQuoted | P::ExtPostValBws, b' ' | b'\t') => N::Phase(P::ExtPostValBws),
-        (P::ExtPostQuoted | P::ExtPostValBws, b';') => N::Phase(P::ExtPreName),
-        (P::ExtName | P::ExtValTok | P::ExtPostQuoted, b'\r') => N::Cr,
-        (P::ExtName | P::ExtValTok | P::ExtPostQuoted, b'\n') => N::Lf,
-        _ => N::BadExt,
-    }
-}
 #[inline(always)]
 fn scan_simple_ext_end(s: &[u8], start: usize, lim: usize) -> Option<usize> {
     let mut p = start;
@@ -2148,119 +2073,61 @@ fn scan_simple_ext_end(s: &[u8], start: usize, lim: usize) -> Option<usize> {
     }
     starts_with_crlf(&s[p..]).then_some(p)
 }
-struct SizeScanState {
-    pos: usize,
-    ext_bytes: usize,
-    sz: u64,
-    phase: SizePhase,
-    digits: u8,
-}
-impl SizeScanState {
-    #[inline(always)]
-    const fn new() -> Self {
-        Self { pos: 0, ext_bytes: 0, sz: 0, phase: SizePhase::Hex, digits: 0 }
-    }
-    #[inline]
-    fn scan_ext<'a>(&mut self, s: &'a [u8], me: usize, st: bool) -> R<(u64, &'a [u8])> {
-        let (mut pos, mut ext, mut phase) = (self.pos, self.ext_bytes, self.phase);
-        if phase == SizePhase::ExtPreName
-            && let Some(p) = scan_simple_ext_end(s, pos, s.len().min(pos.saturating_add(me.saturating_sub(ext))))
-        {
-            (self.pos, self.ext_bytes) = (p + 2, ext + (p - pos));
-            return Ok((self.sz, &s[p + 2..]));
-        }
-        while pos < s.len() {
-            let next = step_ext_phase(phase, s[pos]);
-            pos += 1;
-            if let ExtNext::Phase(np) = next {
-                if ext >= me {
-                    return Err(if np == SizePhase::PreSemiBws { BE::MalformedChunkSize } else { BE::MalformedChunkExtension });
-                }
-                (ext, phase) = (ext + 1, np);
-                continue;
-            }
-            (self.pos, self.ext_bytes) = (pos, ext);
-            return match next {
-                ExtNext::Cr => {
-                    self.phase = SizePhase::Cr;
-                    if pos >= s.len() {
-                        Err(BE::Incomplete)
-                    } else if s[pos] == b'\n' {
-                        self.pos = pos + 1;
-                        Ok((self.sz, &s[pos + 1..]))
-                    } else {
-                        Err(BE::MalformedChunkSize)
-                    }
-                }
-                ExtNext::Lf if !st => Ok((self.sz, &s[pos..])),
-                ExtNext::BadExt => Err(BE::MalformedChunkExtension),
-                _ => Err(BE::MalformedChunkSize),
-            };
-        }
-        (self.pos, self.ext_bytes, self.phase) = (pos, ext, phase);
-        Err(BE::Incomplete)
-    }
-    #[inline(always)]
-    fn scan<'a>(&mut self, s: &'a [u8], me: usize, st: bool) -> R<(u64, &'a [u8])> {
-        use SizePhase as SP;
-        if self.phase == SP::Cr {
-            let Some(&b) = s.get(self.pos) else { return Err(BE::Incomplete) };
-            self.pos += 1;
-            return if b == b'\n' { Ok((self.sz, &s[self.pos..])) } else { Err(BE::MalformedChunkSize) };
-        }
-        if self.phase == SP::Hex {
-            let (mut pos, mut sz, mut digits) = (self.pos, self.sz, self.digits);
-            while pos < s.len() {
-                let d = HEX_LUT[s[pos] as usize];
-                if d != 0xFF {
-                    bail_if!(digits >= 16, BE::ChunkSizeOverflow);
-                    (sz, digits, pos) = ((sz << 4) | d as u64, digits + 1, pos + 1);
-                    continue;
-                }
-                if digits == 0 {
-                    return Err(BE::MalformedChunkSize);
-                }
-                if starts_with_crlf(&s[pos..]) {
-                    (self.pos, self.sz, self.digits) = (pos + 2, sz, digits);
-                    return Ok((sz, &s[pos + 2..]));
-                }
-                let b = s[pos];
-                (self.pos, self.sz, self.digits) = (pos + 1, sz, digits);
-                match b {
-                    b'\r' => {
-                        self.phase = SP::Cr;
-                        return if self.pos >= s.len() { Err(BE::Incomplete) } else { Err(BE::MalformedChunkSize) };
-                    }
-                    b'\n' => {
-                        bail_if!(st, BE::MalformedChunkSize);
-                        return Ok((sz, &s[self.pos..]));
-                    }
-                    b';' => {
-                        bail_if!(me == 0, BE::MalformedChunkExtension);
-                        (self.phase, self.ext_bytes) = (SP::ExtPreName, 1);
-                        break;
-                    }
-                    b' ' | b'\t' if me > 0 => {
-                        (self.phase, self.ext_bytes) = (SP::PreSemiBws, 1);
-                        break;
-                    }
-                    _ => return Err(BE::MalformedChunkSize),
-                }
-            }
-            if self.phase == SP::Hex {
-                (self.pos, self.sz, self.digits) = (pos, sz, digits);
-                return Err(BE::Incomplete);
-            }
-        }
-        self.scan_ext(s, me, st)
-    }
-}
 #[cold]
 #[inline(never)]
 fn parse_chunk_size_slow_ext(s: &[u8], me: usize, st: bool) -> R<(u64, &[u8], usize)> {
-    let mut sc = SizeScanState::new();
-    let (sz, rest) = sc.scan(s, me, st)?;
-    Ok((sz, rest, sc.ext_bytes))
+    let (len, mut pos, mut sz) = (s.len(), 0usize, 0u64);
+    while pos < len {
+        let d = HEX_LUT[s[pos] as usize];
+        if d == 0xFF {
+            break;
+        }
+        bail_if!(pos >= 16, BE::ChunkSizeOverflow);
+        (sz, pos) = ((sz << 4) | d as u64, pos + 1);
+    }
+    if pos >= len {
+        return Err(BE::Incomplete);
+    }
+    bail_if!(pos == 0, BE::MalformedChunkSize);
+    if starts_with_crlf(&s[pos..]) {
+        return Ok((sz, &s[pos + 2..], 0));
+    }
+    let ext_start = pos;
+    let (eol, ext_bytes) = match s[pos] {
+        b'\r' => return Err(if pos + 1 >= len { BE::Incomplete } else { BE::MalformedChunkSize }),
+        b'\n' => {
+            bail_if!(st, BE::MalformedChunkSize);
+            return Ok((sz, &s[pos + 1..], 0));
+        }
+        b';' | b' ' | b'\t' => {
+            let bws_end = skip_ows(&s[..len.min(ext_start.saturating_add(me))], ext_start);
+            if bws_end >= len {
+                return Err(BE::Incomplete);
+            }
+            bail_if!(s[bws_end] != b';', BE::MalformedChunkSize);
+            let bws_len = bws_end - ext_start;
+            bail_if!(bws_len >= me, BE::MalformedChunkExtension);
+            match validate_chunk_ext(s, bws_end, Some(me - bws_len - 1)) {
+                Ok(Some(eol)) => (eol, eol - ext_start),
+                Ok(None) => return Err(BE::Incomplete),
+                Err(_) => return Err(BE::MalformedChunkExtension),
+            }
+        }
+        _ => return Err(BE::MalformedChunkSize),
+    };
+    if s[eol] == b'\r' {
+        if eol + 1 >= len {
+            Err(BE::Incomplete)
+        } else if s[eol + 1] == b'\n' {
+            Ok((sz, &s[eol + 2..], ext_bytes))
+        } else {
+            Err(BE::MalformedChunkSize)
+        }
+    } else if !st {
+        Ok((sz, &s[eol + 1..], ext_bytes))
+    } else {
+        Err(BE::MalformedChunkSize)
+    }
 }
 #[inline(always)]
 fn maybe_long_chunk_hdr(s: &[u8]) -> bool {
@@ -2906,33 +2773,8 @@ impl ChunkedPullCore {
             self.step_slow_inner::<true, P, _>(buf, policy, &mut on_trailer as &mut dyn FnMut(Trailer<'a>))
         }
     }
-    #[inline(never)]
-    fn scan_size_incremental<'a>(&mut self, s: &'a [u8], me: usize, max_ext_total: usize, st: bool) -> R<(u64, &'a [u8])> {
-        let eff_me = me.min(max_ext_total.saturating_sub(self.budget_bytes as usize));
-        let mut st_scan = if self.state == PS::SizeCont {
-            SizeScanState { pos: self.trailer_cursor as usize, ext_bytes: self.trailer_count as usize, sz: self.remaining, phase: SizePhase::from_u8(self.scan_phase), digits: self.hex_digits }
-        } else {
-            self.state = PS::SizeCont;
-            SizeScanState::new()
-        };
-        match st_scan.scan(s, eff_me, st) {
-            Ok(res) => {
-                self.budget_bytes = self.budget_bytes.saturating_add(st_scan.ext_bytes.min(u32::MAX as usize) as u32);
-                (self.state, self.trailer_cursor, self.trailer_count, self.scan_phase, self.remaining) = (PS::Size, 0, 0, 0, 0);
-                Ok(res)
-            }
-            Err(BE::Incomplete) => {
-                (self.trailer_cursor, self.trailer_count, self.scan_phase, self.hex_digits, self.remaining) = (st_scan.pos as u32, st_scan.ext_bytes as u32, st_scan.phase as u8, st_scan.digits, st_scan.sz);
-                Err(BE::Incomplete)
-            }
-            Err(e) => Err(e),
-        }
-    }
     #[inline(always)]
     fn parse_streaming_size<'a>(&mut self, rem: &'a [u8], me: usize, max_ext_total: usize, st: bool) -> R<(u64, &'a [u8])> {
-        if self.state == PS::SizeCont {
-            return self.scan_size_incremental(rem, me, max_ext_total, st);
-        }
         if rem.is_empty() {
             return Err(BE::Incomplete);
         }
@@ -2954,7 +2796,11 @@ impl ChunkedPullCore {
             }
             return Ok((sz, &rem[hdr..]));
         }
-        self.scan_size_incremental(rem, me, max_ext_total, st)
+        let (sz, rest, ext) = parse_chunk_size_slow_ext(rem, eff_me, st)?;
+        if ext != 0 {
+            self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
+        }
+        Ok((sz, rest))
     }
     #[inline(always)]
     fn commit_advance(&mut self, adv: usize) -> R<usize> {
@@ -3067,7 +2913,7 @@ impl ChunkedPullCore {
     fn in_place_step_tx<const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'_>)>(&mut self, b: &mut [u8], policy: &P, on_trailer: F) -> Result<InPlaceStep, P::Error> {
         let rw = match self.state {
             PS::Errored => return Err(self.latched_error::<P>()),
-            PS::Size | PS::SizeCached | PS::SizeCont => {
+            PS::Size | PS::SizeCached => {
                 self.flush_cached_read();
                 (0usize, 0usize)
             }
@@ -3190,7 +3036,7 @@ impl ChunkedPullCore {
         self.flush_cached_read();
         let (total, read) = (self.total, self.read);
         if read - total < 102_390 {
-            if buf.is_empty() && matches!(self.state, PS::Size | PS::SizeCont | PS::DataCrlf) {
+            if buf.is_empty() && matches!(self.state, PS::Size | PS::DataCrlf) {
                 return Ok(Step::Incomplete { consumed: 0 });
             }
             let (base, s) = match self.state {
@@ -3244,7 +3090,7 @@ impl ChunkedPullCore {
                 };
                 return Ok(Step::Data { data, consumed: self.commit_advance(adv)? });
             }
-            PS::Size | PS::SizeCached | PS::SizeCont => buf,
+            PS::Size | PS::SizeCached => buf,
             PS::DataCrlf => match self.crlf_step(buf, st)? {
                 Some(rest) => rest,
                 None => return Ok(Step::Incomplete { consumed: 0 }),
@@ -3252,7 +3098,7 @@ impl ChunkedPullCore {
             PS::Trailers => return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 0, on_trailer),
             PS::Done | PS::Fixed => return Ok(Step::End { trailers: &[], consumed: 0 }),
         };
-        let (prev_ext, was_cont) = (self.budget_bytes, self.state == PS::SizeCont);
+        let prev_ext = self.budget_bytes;
         let (sz, after_hdr) = match self.parse_streaming_size(rem, me, max_ext_total, st) {
             Ok(v) => v,
             Err(BE::Incomplete) => {
@@ -3293,7 +3139,6 @@ impl ChunkedPullCore {
         let adv = self.finish_crlf(hdr + rsz, after_data);
         let consumed = self.commit_advance(adv)?;
         if self.state == PS::Size
-            && !was_cont
             && self.budget_bytes == prev_ext
             && self.total >= (self.read >> 2)
             && let Some(n) = (rem.len() - after_hdr.len()).checked_sub(2)
@@ -3345,9 +3190,7 @@ impl ChunkedPullCore {
         loop {
             let rem = &buf[read..];
             let mut fast_u: Option<UniformChunkMatcher> = None;
-            let (sz, ds) = if (ONESHOT || self.state != PS::SizeCont)
-                && let Some((sz, hdr, n_hex, ext)) = parse_chunk_hdr_fast(rem, me.min(rem_ext_total))
-            {
+            let (sz, ds) = if let Some((sz, hdr, n_hex, ext)) = parse_chunk_hdr_fast(rem, me.min(rem_ext_total)) {
                 if ext != 0 {
                     rem_ext_total -= ext;
                     if !ONESHOT {
@@ -3357,7 +3200,7 @@ impl ChunkedPullCore {
                     fast_u = UniformChunkMatcher::try_new::<CHK>(rem, n_hex, sz, base + read as u64, mb - rem_max);
                 }
                 (sz as u64, read + hdr)
-            } else if (ONESHOT || self.state != PS::SizeCont) && is_zero_chunk_end(rem) {
+            } else if is_zero_chunk_end(rem) {
                 let (ds, end, tot) = (read + 3, read + 5, mb - rem_max);
                 chk_ovh!(base + end as u64, tot);
                 set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
