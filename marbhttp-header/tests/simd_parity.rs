@@ -444,3 +444,73 @@ fn avx2_fused_secure_request_parity_across_tiers() {
 
     check_all_tiers(&base, "fused secure request", eval_all);
 }
+
+#[test]
+fn simd_tier_parity_resume_full_header_slice() {
+    let sentinel = span::Header { name: span::Span { off: 0xDEAD_BEEF, len: 0xCAFE_BABE }, value: span::Span { off: 0x1111_2222, len: 0x3333_4444 } };
+    let hdr_raw = b"Host: example.com\r\nX-Long-Header-Name: value_0123456789abcdef0123456789\r\n\r\n";
+    let hdr_mid_val = b"Host: example.com\r\nX-Long-Header-Name: value_0123".len();
+    let hdr_mid_name = b"Host: example.com\r\nX-Long-Hea".len();
+    let req_raw = b"GET /api/v1/items HTTP/1.1\r\nHost: api.example.com\r\nX-Second-Header: value_0123456789abcdef\r\n\r\n";
+    let req_mid_val = b"GET /api/v1/items HTTP/1.1\r\nHost: api.example.com\r\nX-Second-Header: value_01".len();
+    let resp_raw = b"HTTP/1.1 200 OK\r\nServer: marbhttp/1.0\r\nX-Second-Header: value_0123456789abcdef\r\n\r\n";
+    let resp_mid_val = b"HTTP/1.1 200 OK\r\nServer: marbhttp/1.0\r\nX-Second-Header: value_01".len();
+    let cfg = SecureConfig::default();
+
+    let eval_resume_full = || {
+        let mut out = Vec::new();
+        for &split in &[hdr_mid_val, hdr_mid_name] {
+            let (mut hs, mut cur) = ([sentinel; 2], ParseCursor::new());
+            let r1 = span::parse_headers_resume(&hdr_raw[..split], &mut hs, &mut cur);
+            hs[1] = sentinel;
+            let r2 = span::parse_headers_resume(hdr_raw, &mut hs[..1], &mut cur);
+            assert_eq!(hs[1], sentinel);
+            out.push((r1, r2));
+
+            let (mut hs_inc, mut cur_inc) = ([sentinel; 2], ParseCursor::new());
+            let r3 = span::parse_headers_resume(&hdr_raw[..split], &mut hs_inc, &mut cur_inc);
+            hs_inc[1] = sentinel;
+            let r4 = span::parse_headers_resume(&hdr_raw[..split + 3], &mut hs_inc[..1], &mut cur_inc);
+            assert_eq!(hs_inc[1], sentinel);
+            out.push((r3, r4));
+        }
+
+        let (mut rhead, mut rcur, mut rhs) = (span::RequestHead::default(), ParseCursor::new(), [sentinel; 2]);
+        let rr1 = span::parse_request_resume_with_headers(&req_raw[..req_mid_val], &mut rhead, &mut rhs, &mut rcur);
+        rhs[1] = sentinel;
+        let rr2 = span::parse_request_resume_with_headers(req_raw, &mut rhead, &mut rhs[..1], &mut rcur);
+        assert_eq!(rhs[1], sentinel);
+
+        let (mut srhead, mut srcur, mut srhs) = (span::RequestHead::default(), ParseCursor::new(), [sentinel; 2]);
+        let sr1 = span::parse_request_secure_resume_with_headers(&req_raw[..req_mid_val], &mut srhead, &mut srhs, &mut srcur, &cfg);
+        srhs[1] = sentinel;
+        let sr2 = span::parse_request_secure_resume_with_headers(req_raw, &mut srhead, &mut srhs[..1], &mut srcur, &cfg);
+        assert_eq!(srhs[1], sentinel);
+
+        let (mut phead, mut pcur, mut phs) = (span::ResponseHead::default(), ParseCursor::new(), [sentinel; 2]);
+        let pr1 = span::parse_response_resume_with_headers(&resp_raw[..resp_mid_val], &mut phead, &mut phs, &mut pcur);
+        phs[1] = sentinel;
+        let pr2 = span::parse_response_resume_with_headers(resp_raw, &mut phead, &mut phs[..1], &mut pcur);
+        assert_eq!(phs[1], sentinel);
+
+        let (mut sphead, mut spcur, mut sphs) = (span::ResponseHead::default(), ParseCursor::new(), [sentinel; 2]);
+        let sp1 = span::parse_response_secure_resume_with_headers(&resp_raw[..resp_mid_val], &mut sphead, &mut sphs, &mut spcur, &cfg);
+        sphs[1] = sentinel;
+        let sp2 = span::parse_response_secure_resume_with_headers(resp_raw, &mut sphead, &mut sphs[..1], &mut spcur, &cfg);
+        assert_eq!(sphs[1], sentinel);
+
+        (out, (rr1, rr2), (sr1, sr2), (pr1, pr2), (sp1, sp2))
+    };
+
+    let base = eval_base(eval_resume_full);
+    for &(r1, r2) in &base.0 {
+        assert_eq!(r1, Err(span::Error::Incomplete));
+        assert_eq!(r2, Err(span::Error::TooManyHeaders));
+    }
+    assert_eq!(base.1, (Err(span::Error::Incomplete), Err(span::Error::TooManyHeaders)));
+    assert_eq!(base.2, (Ok(SecureStatus::Partial), Err(span::SecureError::TooLarge)));
+    assert_eq!(base.3, (Err(span::Error::Incomplete), Err(span::Error::TooManyHeaders)));
+    assert_eq!(base.4, (Ok(SecureResponseStatus::Partial), Err(span::SecureError::TooLarge)));
+
+    check_all_tiers(&base, "resume full header slice", eval_resume_full);
+}

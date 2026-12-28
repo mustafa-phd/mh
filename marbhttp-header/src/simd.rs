@@ -2099,7 +2099,7 @@ cfg_tier!(avx2 macro_rules! parse_headers_avx2_resume_body {
                 let val_res: Result<(usize, bool, usize), (Error, usize)> = 'val: { let mut sp = $val_start; Ok(packed_headers_avx2_eager!(@scan_val_loop $w, sc, ptr, total, sp, bs, bn, bv, break 'val Err((Error::Incomplete, total)), |cr_at| break 'val Err((Error::Incomplete, cr_at)), break 'val Err((Error::Invalid, 0)))) };
                 let (le, is_cr, next_pos) = match val_res { Ok(v) => v, Err((Error::Incomplete, sc_at)) => save_inc!(2, sc_at, $cp), Err((e, _)) => return Err(e) };
                 if fused && !is_cr { fl |= crate::span::CUR_NON_CRLF; } let ((vs, ve), nlen) = (trim_ows_fast(ptr, $cp, le), $cp - pos); rec_sec!(nlen);
-                *headers.as_mut_ptr().add(cnt) = Header { name: Span { off: pos as u32, len: nlen as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } }; cnt += 1; pos = next_pos; }}; } macro_rules! scan_name_slow { ($nsp_init:expr) => {{
+                debug_assert!(cnt < hcap); *headers.as_mut_ptr().add(cnt) = Header { name: Span { off: pos as u32, len: nlen as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } }; cnt += 1; pos = next_pos; }}; } macro_rules! scan_name_slow { ($nsp_init:expr) => {{
                 let mut nsp = $nsp_init; loop { if nsp >= bs + $w { if nsp >= total { if cnt >= hcap { return Err(Error::TooManyHeaders); } save_inc!(1, total, 0); } bs = nsp.min(total - $w); packed_headers_avx2_eager!(@load_both $w, sc, ptr, bs, bn, bv); }
                     let nm = bn >> (nsp - bs);
                     let cpos = if nm != 0 { nsp + nm.trailing_zeros() as usize } else { let mut sp = bs + $w; loop { if sp >= total { if cnt >= hcap { return Err(Error::TooManyHeaders); } save_inc!(1, total, 0); } bs = sp.min(total - $w); packed_headers_avx2_eager!(@load_both $w, sc, ptr, bs, bn, bv); let m = bn >> (sp - bs); if m != 0 { break sp + m.trailing_zeros() as usize; } sp = bs + $w; } };
@@ -2112,7 +2112,7 @@ cfg_tier!(avx2 macro_rules! parse_headers_avx2_resume_body {
                     if b == b':' { break cpos; }
                     if fused && stop_us && b == b'_' { fl |= crate::span::CUR_US; stop_us = false; sc.4 = _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_A.as_ptr().cast())); packed_headers_avx2_eager!(@load_both $w, sc, ptr, bs, bn, bv); nsp = cpos + 1; continue; } return Err(Error::Invalid);
                 } }}; }
-                if hp != 0 { let (cp, val_start) = if hp == 2 { (ha, hs) } else { let c = scan_name_slow!(hs); (c, c + 1) }; scan_val_resume!(cp, val_start); } loop {
+                if hp != 0 { let (cp, val_start) = if hp == 2 { if cnt >= hcap { return Err(Error::TooManyHeaders); } (ha, hs) } else { let c = scan_name_slow!(hs); (c, c + 1) }; scan_val_resume!(cp, val_start); } loop {
                 if pos >= total { save_inc!(0, 0, 0); }
                 if pos >= bs + $w { bs = pos.min(total - $w); packed_headers_avx2_eager!(@load_both $w, sc, ptr, bs, bn, bv); } let off = pos - bs; let (nm, vm) = (bn >> off, bv >> off);
                 let (cp, val_start) = if nm != 0 { let c = pos + nm.trailing_zeros() as usize; let b = *ptr.add(c); if c != pos && b == b':' { if cnt >= hcap { return Err(Error::TooManyHeaders); }
