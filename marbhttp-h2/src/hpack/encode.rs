@@ -24,6 +24,8 @@ const VOLATILE_STATIC_MASK: u64 = (1u64 << 21) | (1u64 << 33) | (1u64 << 34) | (
 const EHF_STATIC_NON_INS: u8 = 1;
 const EHF_DYN_NON_INS: u8 = 2;
 const EHF_PATH_NON_INS: u8 = 4;
+const EHF_SENSITIVE: u8 = 8;
+const ENC_META_HAS_SENSITIVE: u16 = 0x8000;
 
 #[inline(always)]
 fn read_u128_ne(s: &[u8]) -> u128 {
@@ -87,7 +89,7 @@ fn outbound_headers_sig(headers: OutboundHeaders<'_>, flags: u8, seed: u64) -> O
                 h = seeded_hash_slice(h ^ ((k.len() as u64) << 32) ^ (v.len() as u64), k);
                 h = seeded_hash_slice(h, v);
             }
-            for (k, v, known, _) in hm._iter_outbound() {
+            for (k, v, known, sens) in hm._iter_outbound() {
                 if skip_host && known == Some(KnownHeader::Host) {
                     continue;
                 }
@@ -95,7 +97,7 @@ fn outbound_headers_sig(headers: OutboundHeaders<'_>, flags: u8, seed: u64) -> O
                     return None;
                 }
                 n += 1;
-                h = seeded_hash_slice(h ^ ((k.len() as u64) << 32) ^ (v.len() as u64), k);
+                h = seeded_hash_slice(h ^ ((k.len() as u64) << 32) ^ (v.len() as u64) ^ (u64::from(sens) << 63), k);
                 h = seeded_hash_slice(h, v);
             }
             Some(((h ^ ((n as u64) << 8)) | 1, n))
@@ -727,13 +729,13 @@ impl HpackEncoder {
 
     #[inline]
     fn enc_sec_exact_outbound(sec: &EncSecSlot, headers: OutboundHeaders<'_>, flags: u8, dyn_gen: u64) -> bool {
-        if ((sec.meta >> 8) as u8) != flags || ((sec.dyn_gen ^ dyn_gen) & sec.dyn_gen_mask) != 0 {
+        if (((sec.meta >> 8) as u8) & 0x7F) != flags || ((sec.dyn_gen ^ dyn_gen) & sec.dyn_gen_mask) != 0 {
             return false;
         }
         let (buf, entries) = (sec.buf.as_slice(), sec.entries.as_slice());
         match headers {
             OutboundHeaders::Pairs(h) => {
-                if h.len() != entries.len() {
+                if (sec.meta & ENC_META_HAS_SENSITIVE) != 0 || h.len() != entries.len() {
                     return false;
                 }
                 for (e, &(k, v)) in entries.iter().zip(h) {
@@ -750,12 +752,12 @@ impl HpackEncoder {
                 for &(k, v) in prefix {
                     let Some(&e) = entries.get(i) else { return false };
                     let (off, nl, vl) = (e.kv_off as usize, e.nlen as usize, e.vlen as usize);
-                    if k.len() != nl || v.len() != vl || !eq_bytes_swar(&buf[off..off + nl], k) || !eq_bytes_swar(&buf[off + nl..off + nl + vl], v) {
+                    if (e.flags & EHF_SENSITIVE) != 0 || k.len() != nl || v.len() != vl || !eq_bytes_swar(&buf[off..off + nl], k) || !eq_bytes_swar(&buf[off + nl..off + nl + vl], v) {
                         return false;
                     }
                     i += 1;
                 }
-                for (k, v, known, _) in hm._iter_outbound() {
+                for (k, v, known, sens) in hm._iter_outbound() {
                     if skip_host && known == Some(KnownHeader::Host) {
                         continue;
                     }
@@ -764,7 +766,7 @@ impl HpackEncoder {
                     }
                     let Some(&e) = entries.get(i) else { return false };
                     let (off, nl, vl) = (e.kv_off as usize, e.nlen as usize, e.vlen as usize);
-                    if k.len() != nl || v.len() != vl || !eq_bytes_swar(&buf[off..off + nl], k) || !eq_bytes_swar(&buf[off + nl..off + nl + vl], v) {
+                    if ((e.flags & EHF_SENSITIVE) != 0) != sens || k.len() != nl || v.len() != vl || !eq_bytes_swar(&buf[off..off + nl], k) || !eq_bytes_swar(&buf[off + nl..off + nl + vl], v) {
                         return false;
                     }
                     i += 1;
@@ -843,18 +845,19 @@ impl HpackEncoder {
             return;
         }
         let all_custom_lower = hm._all_custom_names_lowercase();
-        let (mut n, mut kv_total) = (0usize, 0usize);
+        let (mut n, mut kv_total, mut any_sens) = (0usize, 0usize, false);
         for &(k, v) in prefix {
             n += 1;
             kv_total = kv_total.saturating_add(k.len()).saturating_add(v.len());
         }
-        for (k, v, known, _) in hm._iter_outbound() {
+        for (k, v, known, sens) in hm._iter_outbound() {
             if skip_host && known == Some(KnownHeader::Host) {
                 continue;
             }
             if known.is_none() && !all_custom_lower && k.iter().any(u8::is_ascii_uppercase) {
                 return;
             }
+            any_sens |= sens;
             n += 1;
             kv_total = kv_total.saturating_add(k.len()).saturating_add(v.len());
             if n > ENC_SEC_HDR_MAX || kv_total > ENC_SEC_KV_MAX {
@@ -868,7 +871,7 @@ impl HpackEncoder {
             Some(c) => c,
             None => Self::alloc_enc_cache(cache),
         };
-        let meta = (n as u16) | ((flags as u16) << 8);
+        let meta = (n as u16) | ((flags as u16) << 8) | if any_sens { ENC_META_HAS_SENSITIVE } else { 0 };
         let sec = ec.alloc_mru(meta);
         let wire_in_buf = wire.len() > ENC_WIRE_INLINE_MAX;
         sec.buf.clear();
@@ -884,7 +887,7 @@ impl HpackEncoder {
             sec.entries.push(EncHdrEntry { kv_off, nlen: k.len() as u16, vlen: v.len() as u16, woff: 0, nwlen: 0, flags: 0, _pad: 0 });
             sec.name_hashes.push(0);
         }
-        for (k, v, known, _) in hm._iter_outbound() {
+        for (k, v, known, sens) in hm._iter_outbound() {
             if skip_host && known == Some(KnownHeader::Host) {
                 continue;
             }
@@ -892,7 +895,7 @@ impl HpackEncoder {
             sec.buf.extend_from_slice(k);
             sec.buf.extend_from_slice(v);
             sec.nl_vl.push((k.len() as u64) | ((v.len() as u64) << 16) | ((kv_off as u64) << 32));
-            sec.entries.push(EncHdrEntry { kv_off, nlen: k.len() as u16, vlen: v.len() as u16, woff: 0, nwlen: 0, flags: 0, _pad: 0 });
+            sec.entries.push(EncHdrEntry { kv_off, nlen: k.len() as u16, vlen: v.len() as u16, woff: 0, nwlen: 0, flags: u8::from(sens) * EHF_SENSITIVE, _pad: 0 });
             sec.name_hashes.push(0);
         }
         let wire_off = sec.buf.len() as u16;
@@ -1267,7 +1270,7 @@ impl HpackEncoder {
     #[cold]
     #[inline(never)]
     fn push_and_encode_lowered_deferred<'a>(
-        &self, (name, first_up, value): (&[u8], usize, &'a [u8]), allow_insert: bool, val: &mut crate::outbound::H2OutboundValidator<'a>, log: &mut TxPendingLog<'a>, out: &mut Vec<u8>,
+        &self, (name, first_up, value): (&[u8], usize, &'a [u8]), (mode, allow_insert): (IndexingMode, bool), val: &mut crate::outbound::H2OutboundValidator<'a>, log: &mut TxPendingLog<'a>, out: &mut Vec<u8>,
     ) -> Result<(), H2Error> {
         let mut stack = [0u8; 256];
         let mut heap = Vec::new();
@@ -1284,7 +1287,7 @@ impl HpackEncoder {
             &heap
         };
         val.push(ln, value)?;
-        if let Ok((_, ins, miss_fp, _, _)) = self.encode_header_core(ln, value, IndexingMode::Indexed, allow_insert, Some(log), out) {
+        if let Ok((_, ins, miss_fp, _, _)) = self.encode_header_core(ln, value, mode, allow_insert, Some(log), out) {
             self.record_tx_outcome(None, ln, value, ins, miss_fp, log);
         }
         Ok(())
@@ -1315,17 +1318,18 @@ impl HpackEncoder {
                     self.push_and_encode_deferred((n, v), IndexingMode::Indexed, allow_insert, val, &mut log, out)?;
                 }
                 let all_custom_lower = headers._all_custom_names_lowercase();
-                for (name, value, known, _) in headers._iter_outbound() {
+                for (name, value, known, sens) in headers._iter_outbound() {
                     if skip_host && known == Some(KnownHeader::Host) {
                         continue;
                     }
+                    let mode = if sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
                     if known.is_none()
                         && !all_custom_lower
                         && let Some(first_up) = name.iter().position(u8::is_ascii_uppercase)
                     {
-                        self.push_and_encode_lowered_deferred((name, first_up, value), allow_insert, val, &mut log, out)?;
+                        self.push_and_encode_lowered_deferred((name, first_up, value), (mode, allow_insert), val, &mut log, out)?;
                     } else {
-                        self.push_and_encode_deferred((name, value), IndexingMode::Indexed, allow_insert, val, &mut log, out)?;
+                        self.push_and_encode_deferred((name, value), mode, allow_insert, val, &mut log, out)?;
                     }
                 }
             }
@@ -1521,10 +1525,18 @@ impl HpackEncoder {
 
     #[inline(always)]
     fn try_encode_warm_one<'a, E>(
-        &self, (buf, seed, live_real): (&[u8], u64, usize), (n, v): (&'a [u8], &'a [u8]), sink: &mut SliceSink<'_>, (dyn_fp, path_fp): (&mut Option<u32>, &mut Option<u32>),
+        &self, (buf, seed, live_real): (&[u8], u64, usize), (n, v, sens): (&'a [u8], &'a [u8], bool), sink: &mut SliceSink<'_>, (dyn_fp, path_fp): (&mut Option<u32>, &mut Option<u32>),
         validate: &mut impl FnMut(&'a [u8], &'a [u8]) -> Result<(), E>,
     ) -> Result<bool, E> {
         let before = sink.len();
+        if sens {
+            if self.encode_header_core(n, v, IndexingMode::NeverIndexed, false, None, sink).is_err() {
+                sink.truncate(before);
+                return Ok(false);
+            }
+            validate(n, v)?;
+            return Ok(true);
+        }
         match self.find_warm_exact(buf, seed, n, v) {
             Ok(Ok(b)) => {
                 if sink.try_push(b).is_err() {
@@ -1570,26 +1582,26 @@ impl HpackEncoder {
         match headers {
             OutboundHeaders::Pairs(h) => {
                 for (i, &(n, v)) in h.iter().enumerate() {
-                    if !self.try_encode_warm_one((buf, seed, live_real), (n, v), &mut sink, (&mut dyn_fp, &mut path_fp), &mut validate)? {
+                    if !self.try_encode_warm_one((buf, seed, live_real), (n, v, false), &mut sink, (&mut dyn_fp, &mut path_fp), &mut validate)? {
                         return Ok(Err((i, sink.len())));
                     }
                 }
             }
             OutboundHeaders::Head { prefix, headers: hm, skip_host } => {
                 for &(n, v) in prefix {
-                    if !self.try_encode_warm_one((buf, seed, live_real), (n, v), &mut sink, (&mut dyn_fp, &mut path_fp), &mut validate)? {
+                    if !self.try_encode_warm_one((buf, seed, live_real), (n, v, false), &mut sink, (&mut dyn_fp, &mut path_fp), &mut validate)? {
                         return Ok(Err((0, 0)));
                     }
                 }
                 let all_custom_lower = hm._all_custom_names_lowercase();
-                for (n, v, known, _) in hm._iter_outbound() {
+                for (n, v, known, sens) in hm._iter_outbound() {
                     if skip_host && known == Some(KnownHeader::Host) {
                         continue;
                     }
                     if known.is_none() && !all_custom_lower && n.iter().any(u8::is_ascii_uppercase) {
                         return Ok(Err((0, 0)));
                     }
-                    if !self.try_encode_warm_one((buf, seed, live_real), (n, v), &mut sink, (&mut dyn_fp, &mut path_fp), &mut validate)? {
+                    if !self.try_encode_warm_one((buf, seed, live_real), (n, v, sens), &mut sink, (&mut dyn_fp, &mut path_fp), &mut validate)? {
                         return Ok(Err((0, 0)));
                     }
                 }
@@ -1934,5 +1946,50 @@ impl HpackEncoder {
     #[inline]
     pub fn encode_never_indexed_into_sink<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, SinkOverflow> {
         self.with_tx_sink(out, |s, out| s.encode_header_core(name, value, IndexingMode::NeverIndexed, false, None, out).map(|_| ()))
+    }
+
+    /// Encodes all entries of a [`marbhttp_header_secure::HeaderMap`] into `out`, lowercasing custom names and encoding sensitive entries as Never-Indexed (`0x10`).
+    #[inline]
+    pub fn encode_header_map(&mut self, headers: &marbhttp_header_secure::HeaderMap, out: &mut Vec<u8>) {
+        let _ = self.encode_header_map_into_sink(headers, out);
+    }
+
+    /// Transactionally encodes all entries of a [`marbhttp_header_secure::HeaderMap`] into any [`ByteSink`], lowercasing custom names and encoding sensitive entries as Never-Indexed (`0x10`).
+    pub fn encode_header_map_into_sink<S: ByteSink + ?Sized>(&mut self, headers: &marbhttp_header_secure::HeaderMap, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.with_tx_sink(out, |s, out| {
+            let (allow_insert, all_lower) = (s.dynamic.max_size() > 0, headers._all_custom_names_lowercase());
+            let mut log = TxPendingLog::new(s.dynamic.size(), s.hash_seed);
+            let mut stack = [0u8; 256];
+            let mut heap = Vec::new();
+            for (name, value, known, sens) in headers._iter_outbound() {
+                let mode = if sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
+                if known.is_none()
+                    && !all_lower
+                    && let Some(first_up) = name.iter().position(u8::is_ascii_uppercase)
+                {
+                    let ln: &[u8] = if name.len() <= stack.len() {
+                        stack[..first_up].copy_from_slice(&name[..first_up]);
+                        for (d, &b) in stack[first_up..name.len()].iter_mut().zip(&name[first_up..]) {
+                            *d = b.to_ascii_lowercase();
+                        }
+                        &stack[..name.len()]
+                    } else {
+                        heap.clear();
+                        heap.reserve(name.len());
+                        heap.extend_from_slice(&name[..first_up]);
+                        heap.extend(name[first_up..].iter().map(u8::to_ascii_lowercase));
+                        &heap
+                    };
+                    let (_, ins, miss_fp, _, _) = s.encode_header_core(ln, value, mode, allow_insert, Some(&log), out)?;
+                    s.record_tx_outcome(None, ln, value, ins, miss_fp, &mut log);
+                } else {
+                    s.encode_one_deferred(name, value, mode, allow_insert, &mut log, out)?;
+                }
+            }
+            if log.len > 0 || log.cleared_real || log.pending_miss_fp.is_some() || log.pending_path_miss_fp.is_some() {
+                s.commit_tx_log(&log);
+            }
+            Ok(())
+        })
     }
 }

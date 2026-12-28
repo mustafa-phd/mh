@@ -1,9 +1,9 @@
-//! Cleartext HTTP/2 (`h2c`) protocol detection, `HTTP2-Settings` decoding, and fused single-pass HTTP/1.1 `Upgrade: h2c` parsing (RFC 7540 §3.2 / RFC 9113 §3.4).
+//! Cleartext HTTP/2 (`h2c`) protocol detection, `HTTP2-Settings` encoding/decoding, and fused single-pass HTTP/1.1 `Upgrade: h2c` parsing (RFC 7540 §3.2 / RFC 9113 §3.4).
 
 use crate::{
-    conn::{H2Config, H2Role, RemoteSettingsState},
+    conn::{collect_local_settings, H2Config, H2Connection, H2Role, RemoteSettingsState, MAX_SETTINGS_PARAMS},
     error::H2Error,
-    frame::{Setting, SettingId, StreamPriority, CLIENT_PREFACE},
+    frame::{Setting, SettingId, StreamPriority, CLIENT_PREFACE, MAX_MAX_FRAME_SIZE},
     hpack::{HeaderBlockScratch, HPACK_ENTRY_OVERHEAD},
     validate::{map_err, H2RequestHead},
 };
@@ -25,6 +25,7 @@ doc_enum! {
 
 const MAX_H2C_SETTINGS_BYTES: usize = 64 * 6;
 const MAX_DETECT_METHOD_LEN: usize = 32;
+const B64URL_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 static B64URL_DEC: [u8; 128] = {
     let (mut t, mut i) = ([0xFFu8; 128], 0usize);
     while i < 26 {
@@ -146,6 +147,109 @@ pub fn decode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mu
 #[inline]
 pub fn decode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> Result<usize, H2Error> {
     decode_base64url_no_pad_into(input, out)
+}
+#[inline(always)]
+const fn encode_b64url_triple(b0: u8, b1: u8, b2: u8) -> [u8; 4] {
+    let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+    [B64URL_ENC[((n >> 18) & 63) as usize], B64URL_ENC[((n >> 12) & 63) as usize], B64URL_ENC[((n >> 6) & 63) as usize], B64URL_ENC[(n & 63) as usize]]
+}
+#[inline(always)]
+const fn b64url_encoded_len(n: usize) -> usize {
+    (n / 3) * 4
+        + match n % 3 {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        }
+}
+#[inline]
+fn encode_base64url_into_slice(input: &[u8], dst: &mut [u8]) {
+    let (mut w, (chunks, tail)) = (0usize, input.as_chunks::<3>());
+    for &[b0, b1, b2] in chunks {
+        dst[w..w + 4].copy_from_slice(&encode_b64url_triple(b0, b1, b2));
+        w += 4;
+    }
+    match *tail {
+        [b0] => {
+            dst[w] = B64URL_ENC[(b0 >> 2) as usize];
+            dst[w + 1] = B64URL_ENC[((b0 & 3) << 4) as usize];
+        }
+        [b0, b1] => {
+            let q = encode_b64url_triple(b0, b1, 0);
+            dst[w..w + 3].copy_from_slice(&q[..3]);
+        }
+        _ => {}
+    }
+}
+#[cold]
+#[inline(never)]
+fn encode_base64url_into_sink_chunks<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), H2Error> {
+    let (chunks, tail) = input.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        out.try_extend_from_slice(&encode_b64url_triple(b0, b1, b2))?;
+    }
+    match *tail {
+        [b0] => out.try_extend_from_slice(&[B64URL_ENC[(b0 >> 2) as usize], B64URL_ENC[((b0 & 3) << 4) as usize]])?,
+        [b0, b1] => out.try_extend_from_slice(&encode_b64url_triple(b0, b1, 0)[..3])?,
+        _ => {}
+    }
+    Ok(())
+}
+#[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
+pub fn encode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, H2Error> {
+    let (el, start) = (b64url_encoded_len(input.len()), out.len());
+    if let Some(dst) = out.try_claim_slice(el) {
+        encode_base64url_into_slice(input, dst);
+        return Ok(el);
+    }
+    encode_base64url_into_sink_chunks(input, out).inspect_err(|_| out.truncate(start))?;
+    Ok(el)
+}
+#[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written."]
+#[inline]
+pub fn encode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> usize {
+    let el = b64url_encoded_len(input.len());
+    let start = out.len();
+    out.resize(start + el, 0);
+    encode_base64url_into_slice(input, &mut out[start..start + el]);
+    el
+}
+#[inline(always)]
+const fn encode_b64url_setting(s: Setting) -> [u8; 8] {
+    let id = s.id.as_u16().to_be_bytes();
+    let val = s.value.to_be_bytes();
+    let q0 = encode_b64url_triple(id[0], id[1], val[0]);
+    let q1 = encode_b64url_triple(val[1], val[2], val[3]);
+    [q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]]
+}
+#[doc = "Validates and encodes `settings` as an unpadded base64url `HTTP2-Settings` header value (RFC 7540 §3.2.1 / RFC 9113 §3.2.1) into any [`ByteSink`], returning bytes written and rolling back `out` on error."]
+pub fn encode_http2_settings<S: ByteSink + ?Sized>(settings: &[Setting], out: &mut S) -> Result<usize, H2Error> {
+    ensure!(settings.len().checked_mul(6).is_some_and(|l| l <= MAX_MAX_FRAME_SIZE as usize), H2Error::FrameSizeError);
+    let el = settings.len() * 8;
+    let start = out.len();
+    for &s in settings {
+        s.validate()?;
+    }
+    if let Some(dst) = out.try_claim_slice(el) {
+        for (i, &s) in settings.iter().enumerate() {
+            dst[i * 8..i * 8 + 8].copy_from_slice(&encode_b64url_setting(s));
+        }
+        return Ok(el);
+    }
+    for &s in settings {
+        if let Err(e) = out.try_extend_from_slice(&encode_b64url_setting(s)) {
+            out.truncate(start);
+            return Err(e.into());
+        }
+    }
+    Ok(el)
+}
+#[doc = "Encodes a client [`H2Config`]'s local `SETTINGS` parameters as an unpadded base64url `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], returning bytes written."]
+pub fn encode_config_http2_settings<S: ByteSink + ?Sized>(config: &H2Config, out: &mut S) -> Result<usize, H2Error> {
+    let (norm, _, _) = H2Connection::normalize_config(config.with_role(H2Role::Client));
+    let mut settings = [Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_SETTINGS_PARAMS];
+    let n = collect_local_settings(&norm, &mut settings);
+    encode_http2_settings(&settings[..n], out)
 }
 #[inline(always)]
 fn decode_b64url_setting8(&[c0, c1, c2, c3, c4, c5, c6, c7]: &[u8; 8]) -> Result<[u8; 6], H2Error> {

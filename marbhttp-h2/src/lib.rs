@@ -206,7 +206,10 @@ pub use frame::{
     decode_capsule, encode_capsule, encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Capsule, CapsuleReader, Frame, FrameFlags, FrameHeader, FrameType, OriginIter, PrioritySpec, Setting,
     SettingId, SettingsIter, StreamPriority, CAPSULE_TYPE_DATAGRAM, CLIENT_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
 };
-pub use h2c::{decode_base64url_no_pad, decode_base64url_no_pad_into, decode_http2_settings, decode_http2_settings_into, detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
+pub use h2c::{
+    decode_base64url_no_pad, decode_base64url_no_pad_into, decode_http2_settings, decode_http2_settings_into, detect_cleartext_protocol, encode_base64url_no_pad, encode_base64url_no_pad_into,
+    encode_config_http2_settings, encode_http2_settings, CleartextProtocol, H2C_UPGRADE_RESPONSE,
+};
 pub use hpack::{decode_int, encode_int, encode_int_into, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
 pub use marbhttp_header_secure::{is_forbidden_trailer_name, BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span};

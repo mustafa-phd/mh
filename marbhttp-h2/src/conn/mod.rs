@@ -16,7 +16,7 @@ mod inbound;
 mod outbound;
 mod settings;
 
-pub(crate) use settings::RemoteSettingsState;
+pub(crate) use settings::{collect_local_settings, RemoteSettingsState};
 
 use crate::{
     error::{ErrorCode, H2Error, StreamErrorContext},
@@ -172,7 +172,7 @@ pub(crate) const MAX_PENDING_LOCAL_SETTINGS: usize = 64;
 pub(super) const MAX_LOCAL_RESET_STREAMS: usize = 64;
 const MAX_PENDING_EOF_CAPSULES: usize = 64;
 const MAX_REMOTE_EXTENSION_SETTINGS: usize = 32;
-pub(super) const MAX_SETTINGS_PARAMS: usize = 64;
+pub(crate) const MAX_SETTINGS_PARAMS: usize = 64;
 pub(super) const IDLE_MIN_PING_INTERVAL_US: u64 = 7_200_000_000;
 pub(super) const DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS: u32 = 100;
 const RST_DECAY_CLEAN_STREAMS: u8 = 8;
@@ -570,7 +570,7 @@ impl H2Connection {
         self.cold.as_deref().is_some_and(|c| c.continuation.is_some())
     }
     #[inline]
-    fn normalize_config(mut config: H2Config) -> (H2Config, usize, u16) {
+    pub(crate) fn normalize_config(mut config: H2Config) -> (H2Config, usize, u16) {
         (config.max_frame_size, config.initial_window_size, config.initial_connection_window_size, config.window_update_threshold, config.bdp_max_window_size, config.header_security.allow_extended_connect) = (
             config.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE),
             config.initial_window_size.min(MAX_WINDOW_SIZE),
@@ -1154,5 +1154,34 @@ impl H2Connection {
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2) with an explicit `no_std` CSPRNG hash seed.
     pub fn from_h2c_upgrade_with_seed(config: H2Config, raw: &[u8], seed: u64) -> Result<(Self, H2RequestHead, usize), H2Error> {
         Self::from_h2c_upgrade_new(config, raw, Some(seed))
+    }
+    fn from_client_h2c_upgrade_inner(config: H2Config, seed: Option<u64>, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
+        ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
+        ensure!(config.max_local_concurrent_streams > 0, H2Error::MaxConcurrentStreamsExceeded);
+        let cfg = config.with_role(H2Role::Client);
+        let mut conn = match seed {
+            Some(s) => Self::with_seed(cfg, s),
+            None => Self::new(cfg),
+        };
+        let written = marbhttp_header_secure::binary_http::write_atomic(out, |out| -> Result<(), H2Error> {
+            conn.write_client_preface(out)?;
+            conn.send_local_settings(out)?;
+            Ok(())
+        })?;
+        conn.last_local_stream_id = 1;
+        conn.next_local_stream_id = 3;
+        conn.insert_stream(
+            1,
+            StreamInit { state: StreamState::HalfClosedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method: RequestMethod::Other, priority: StreamPriority::DEFAULT },
+        )?;
+        Ok((conn, written))
+    }
+    /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake after receiving `101 Switching Protocols` (RFC 7540 §3.2): atomically writes the 24-byte client connection preface and initial local `SETTINGS` into `out`, seeds stream 1 as [`StreamState::HalfClosedLocal`], and advances the next client stream ID to `3`.
+    pub fn from_client_h2c_upgrade(config: H2Config, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
+        Self::from_client_h2c_upgrade_inner(config, None, out)
+    }
+    /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake with an explicit `no_std` CSPRNG hash seed.
+    pub fn from_client_h2c_upgrade_with_seed(config: H2Config, seed: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
+        Self::from_client_h2c_upgrade_inner(config, Some(seed), out)
     }
 }

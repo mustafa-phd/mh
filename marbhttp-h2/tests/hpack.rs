@@ -1258,3 +1258,169 @@ fn hpack_p1_alternating_8_blocks_lifted_browser_caps_and_outbound_headermap() {
     assert_eq!(c2.send_request_head(&req_head, b"https", Some(b"app.example.com"), true, &mut wire), Err(H2Error::HeaderListTooLarge));
     assert!(wire.is_empty());
 }
+
+#[test]
+fn hpack_header_map_sensitive_never_indexed_direct_and_inbound_redaction() {
+    let mut map = HeaderMap::new();
+    map.append(b"accept", b"application/json").unwrap();
+    map.append_sensitive(b"x-api-secret", b"sk-live-secret-987654").unwrap();
+    map.append_sensitive(b"X-Session-Secret", b"sess-secret-abcdef").unwrap();
+    map.append(b"x-public-tag", b"public-value-123").unwrap();
+
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+
+    // SliceSink overflow rolls back cleanly without mutating dynamic table.
+    let mut tiny = [0u8; 8];
+    let mut tiny_sink = SliceSink::new(&mut tiny);
+    assert_eq!(enc.encode_header_map_into_sink(&map, &mut tiny_sink), Err(SinkOverflow));
+    assert!(tiny_sink.as_slice().is_empty());
+    assert_eq!(enc.dynamic_table().len(), 0);
+
+    for _ in 0..3 {
+        let mut wire = Vec::new();
+        enc.encode_header_map(&map, &mut wire);
+
+        // Dynamic table must never store sensitive headers.
+        for i in 0..enc.dynamic_table().len() {
+            let (k, _) = enc.dynamic_table().get(i).unwrap();
+            assert_ne!(k, b"x-api-secret");
+            assert_ne!(k, b"x-session-secret");
+        }
+
+        dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.len(), 4);
+        assert_eq!(sc.get(0), Some((b"accept".as_slice(), b"application/json".as_slice())));
+        assert!(!sc.is_never_indexed(0));
+        assert_eq!(sc.get(1), Some((b"x-api-secret".as_slice(), b"sk-live-secret-987654".as_slice())));
+        assert!(sc.is_never_indexed(1));
+        assert_eq!(sc.get(2), Some((b"x-session-secret".as_slice(), b"sess-secret-abcdef".as_slice())));
+        assert!(sc.is_never_indexed(2));
+        assert_eq!(sc.get(3), Some((b"x-public-tag".as_slice(), b"public-value-123".as_slice())));
+        assert!(!sc.is_never_indexed(3));
+
+        for decoded_map in [sc.to_header_map().unwrap(), sc.to_header_map_with_seed(0xCAFE_BABE_1234_5678).unwrap()] {
+            assert!(decoded_map.is_sensitive(b"x-api-secret"));
+            assert!(decoded_map.is_sensitive(b"x-session-secret"));
+            assert!(!decoded_map.is_sensitive(b"x-public-tag"));
+            assert!(!decoded_map.is_sensitive(b"accept"));
+            assert_eq!(decoded_map.get(b"x-api-secret"), Some(b"sk-live-secret-987654".as_slice()));
+            let dbg = format!("{decoded_map:?}");
+            assert!(!dbg.contains("sk-live-secret-987654"), "Debug leaked x-api-secret: {dbg}");
+            assert!(!dbg.contains("sess-secret-abcdef"), "Debug leaked x-session-secret: {dbg}");
+            assert!(dbg.contains("public-value-123"), "Debug should show non-sensitive value: {dbg}");
+        }
+    }
+}
+
+#[test]
+fn hpack_outbound_send_head_preserves_custom_sensitive_across_cache_and_isolation() {
+    let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+
+    let mut sens_req_hm = HeaderMap::new();
+    sens_req_hm.append_sensitive(b"x-api-secret", b"super-secret-key-999").unwrap();
+    sens_req_hm.append_sensitive(b"X-Custom-Token", b"tok-secret-777").unwrap();
+    sens_req_hm.append(b"x-tenant", b"acme").unwrap();
+    let sens_req_head = RequestHead::new(b"GET", b"/v1/secrets").unwrap().with_headers(sens_req_hm);
+
+    let mut sens_resp_hm = HeaderMap::new();
+    sens_resp_hm.append_sensitive(b"x-response-secret", b"resp-secret-555").unwrap();
+    sens_resp_hm.append(b"content-type", b"application/json").unwrap();
+    let sens_resp_head = ResponseHead::new(200).unwrap().with_headers(sens_resp_hm);
+
+    let mut wire = Vec::new();
+
+    // Exercise cold, warm-direct, and EncCache block-cache hit paths (5 rounds).
+    for round in 0..5 {
+        wire.clear();
+        let sid = cli.send_request_head(&sens_req_head, b"https", Some(b"sec.example"), true, &mut wire).unwrap();
+        let (H2Event::RequestHeaders { stream_id, end_stream: true, .. }, _) = srv.feed_frame(&wire).unwrap() else {
+            panic!("expected RequestHeaders at round {round}");
+        };
+        assert_eq!(stream_id, sid);
+
+        let sc = srv.header_scratch();
+        let mut saw_api_secret = false;
+        let mut saw_custom_tok = false;
+        for (i, (k, v)) in sc.iter().enumerate() {
+            if k == b"x-api-secret" {
+                assert_eq!(v, b"super-secret-key-999");
+                assert!(sc.is_never_indexed(i), "x-api-secret lost Never-Indexed at round {round}");
+                saw_api_secret = true;
+            } else if k == b"x-custom-token" {
+                assert_eq!(v, b"tok-secret-777");
+                assert!(sc.is_never_indexed(i), "x-custom-token lost Never-Indexed at round {round}");
+                saw_custom_tok = true;
+            } else if k == b"x-tenant" {
+                assert!(!sc.is_never_indexed(i));
+            }
+        }
+        assert!(saw_api_secret && saw_custom_tok);
+        let req_map = sc.to_header_map().unwrap();
+        assert!(req_map.is_sensitive(b"x-api-secret"));
+        assert!(req_map.is_sensitive(b"x-custom-token"));
+        assert!(!req_map.is_sensitive(b"x-tenant"));
+        let req_dbg = format!("{req_map:?}");
+        assert!(!req_dbg.contains("super-secret-key-999") && !req_dbg.contains("tok-secret-777"));
+
+        wire.clear();
+        srv.send_response_head(sid, &sens_resp_head, true, &mut wire).unwrap();
+        let (H2Event::Response { stream_id: rsid, head, end_stream: true }, _) = cli.feed_frame(&wire).unwrap() else {
+            panic!("expected Response at round {round}");
+        };
+        assert_eq!((rsid, head.status), (sid, 200));
+        let rsc = cli.header_scratch();
+        let idx = rsc.iter().position(|(k, _)| k == b"x-response-secret").unwrap();
+        assert!(rsc.is_never_indexed(idx), "x-response-secret lost Never-Indexed at round {round}");
+        let resp_map = rsc.to_header_map().unwrap();
+        assert!(resp_map.is_sensitive(b"x-response-secret"));
+        assert!(!format!("{resp_map:?}").contains("resp-secret-555"));
+    }
+
+    // Cache isolation: send a non-sensitive HeaderMap with the exact same name/value,
+    // plus raw Pairs via send_request, then re-send the sensitive RequestHead.
+    let mut plain_req_hm = HeaderMap::new();
+    plain_req_hm.append(b"x-api-secret", b"super-secret-key-999").unwrap();
+    plain_req_hm.append(b"x-custom-token", b"tok-secret-777").unwrap();
+    plain_req_hm.append(b"x-tenant", b"acme").unwrap();
+    let plain_req_head = RequestHead::new(b"GET", b"/v1/secrets").unwrap().with_headers(plain_req_hm);
+
+    for _ in 0..3 {
+        wire.clear();
+        cli.send_request_head(&plain_req_head, b"https", Some(b"sec.example"), true, &mut wire).unwrap();
+        srv.feed_frame(&wire).unwrap();
+        let idx = srv.header_scratch().iter().position(|(k, _)| k == b"x-api-secret").unwrap();
+        assert!(!srv.header_scratch().is_never_indexed(idx), "non-sensitive Head collided with sensitive cache slot");
+    }
+
+    // Raw Pairs with the exact same fields must also not collide with the sensitive cache slot.
+    let raw_pairs: &[(&[u8], &[u8])] = &[
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":authority", b"sec.example"),
+        (b":path", b"/v1/secrets"),
+        (b"x-api-secret", b"super-secret-key-999"),
+        (b"x-custom-token", b"tok-secret-777"),
+        (b"x-tenant", b"acme"),
+    ];
+    wire.clear();
+    cli.send_request(raw_pairs, true, &mut wire).unwrap();
+    srv.feed_frame(&wire).unwrap();
+    let idx = srv.header_scratch().iter().position(|(k, _)| k == b"x-api-secret").unwrap();
+    assert!(!srv.header_scratch().is_never_indexed(idx), "raw Pairs collided with sensitive cache slot");
+
+    // Re-send sensitive RequestHead AFTER (x-api-secret, super-secret-key-999) is in the dynamic table:
+    // it MUST still encode as Never-Indexed (0x10) and never reference the dynamic table entry.
+    for _ in 0..3 {
+        wire.clear();
+        cli.send_request_head(&sens_req_head, b"https", Some(b"sec.example"), true, &mut wire).unwrap();
+        srv.feed_frame(&wire).unwrap();
+        let sc = srv.header_scratch();
+        let idx_api = sc.iter().position(|(k, _)| k == b"x-api-secret").unwrap();
+        let idx_tok = sc.iter().position(|(k, _)| k == b"x-custom-token").unwrap();
+        assert!(sc.is_never_indexed(idx_api), "sensitive header reused dynamic table entry");
+        assert!(sc.is_never_indexed(idx_tok), "sensitive token reused dynamic table entry");
+        let map = sc.to_header_map().unwrap();
+        assert!(map.is_sensitive(b"x-api-secret") && map.is_sensitive(b"x-custom-token"));
+    }
+}
