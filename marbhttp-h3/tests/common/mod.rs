@@ -1,4 +1,6 @@
-use marbhttp_h3::{encode_h3_frame, encode_h3_settings, H3Config, H3Connection, H3Error, H3ErrorCode, H3Frame, H3Setting, H3TransportDriver, QpackEncoder, QuicTransport, TransportEvent, UniStreamType};
+use marbhttp_h3::{
+    encode_h3_frame, encode_h3_settings, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Setting, H3SettingId, H3TransportDriver, QpackEncoder, QuicTransport, TransportEvent, UniStreamType,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MockErr {
@@ -173,6 +175,9 @@ pub fn req4<'a>(m: &'a [u8], a: &'a [u8], p: &'a [u8]) -> [(&'a [u8], &'a [u8]);
 pub fn mk_req(m: &[u8], a: &[u8], p: &[u8]) -> Vec<u8> {
     mk_hdrs(&req4(m, a, p))
 }
+pub fn setting(id: H3SettingId, value: u64) -> H3Setting {
+    H3Setting { id, value }
+}
 pub fn mk_settings(s: &[H3Setting]) -> Vec<u8> {
     let mut o = Vec::new();
     encode_h3_settings(s, &mut o).unwrap();
@@ -202,9 +207,15 @@ pub fn cli_cfg(c: H3Config) -> H3Connection {
 pub fn drv_tr(c: H3Connection) -> (H3TransportDriver, MockTransport) {
     (H3TransportDriver::new(c), MockTransport::default())
 }
+pub fn feed_bidi<F: FnMut(H3Event<'_>, &H3Connection)>(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool, cb: F) -> Result<(), H3Error> {
+    d.process_event(t, TransportEvent::BidiStreamData { stream_id, data, fin }, cb)
+}
+pub fn feed_uni<F: FnMut(H3Event<'_>, &H3Connection)>(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool, cb: F) -> Result<(), H3Error> {
+    d.process_event(t, TransportEvent::UniStreamData { stream_id, data, fin }, cb)
+}
 pub fn feed_bidi_ok(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-    d.process_event(t, TransportEvent::BidiStreamData { stream_id, data, fin }, |_, _| {})
+    feed_bidi(d, t, stream_id, data, fin, |_, _| {})
 }
 pub fn feed_uni_ok(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-    d.process_event(t, TransportEvent::UniStreamData { stream_id, data, fin }, |_, _| {})
+    feed_uni(d, t, stream_id, data, fin, |_, _| {})
 }

@@ -1970,19 +1970,19 @@ impl H3Connection {
         bail_if!(self.peer_goaway_id != NO_ID && push_id >= self.peer_goaway_id, H3Error::RequestRejected);
         bail_if!(self.has_wt_bidi_stream(stream_id), H3Error::FrameUnexpected);
         let mut val = Self::make_outbound_val(&self.config.header_security, self.peer_settings.max_field_section_size, RequestMethod::Other, H3Priority::DEFAULT, headers.len(), (false, true, false), (0, false, false));
-        let (written, method) = if let Some((w, checked)) =
-            self.encoder.encode_framed_dyn_fused((stream_id, Some((push_id, self.config.max_frame_payload_size))), headers, out, encoder_stream_out.as_deref_mut(), &mut val, |c| {
-                bail_if!(!c.is_get_or_head, H3Error::InvalidPseudoHeader);
-                bail_if!(c.expected_body.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
-                Ok(())
-            })? {
-            (w, checked.method)
-        } else {
-            let checked = self.check_outbound_headers_slow(stream_id, (false, true, false, false, false), headers.iter().copied())?;
-            bail_if!(!checked.is_get_or_head, H3Error::InvalidPseudoHeader);
-            bail_if!(checked.expected_body.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
-            (self.encoder.encode_framed_push_promise(stream_id, (push_id, self.config.max_frame_payload_size), headers, out, encoder_stream_out)?, checked.method)
+        let check_pp = |c: &OutboundChecked<'_>| {
+            bail_if!(!c.is_get_or_head, H3Error::InvalidPseudoHeader);
+            bail_if!(c.expected_body.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
+            Ok(())
         };
+        let (written, method) =
+            if let Some((w, checked)) = self.encoder.encode_framed_dyn_fused((stream_id, Some((push_id, self.config.max_frame_payload_size))), headers, out, encoder_stream_out.as_deref_mut(), &mut val, check_pp)? {
+                (w, checked.method)
+            } else {
+                let checked = self.check_outbound_headers_slow(stream_id, (false, true, false, false, false), headers.iter().copied())?;
+                check_pp(&checked)?;
+                (self.encoder.encode_framed_push_promise(stream_id, (push_id, self.config.max_frame_payload_size), headers, out, encoder_stream_out)?, checked.method)
+            };
         let cap = self.metadata_cap().max(1);
         let ext = self.ext_mut();
         ext.promised_pushes.insert_monotonic(push_id, cap);
@@ -3097,19 +3097,15 @@ impl H3Connection {
             }
             self.control_frame_streak = 0;
             self.fast_flags &= !FAST_HAS_STREAK;
-            let cap = self.metadata_cap().max(1);
-            if let Some(ext) = self.ext.as_deref_mut()
-                && ext.wt_pending_client_sessions.remove(stream_id)
-            {
-                ext.wt_closed_sessions.insert_monotonic(stream_id >> 2, cap);
+            if self.ext.as_deref_mut().is_some_and(|ext| ext.wt_pending_client_sessions.remove(stream_id)) {
+                self.mark_wt_session_closed(stream_id);
             }
             self.remove_stream(stream_id);
         } else {
             let was_wt_pending = self.ext.as_deref_mut().is_some_and(|e| e.wt_pending_client_sessions.remove(stream_id));
             let is_wt = is_connect_tunnel && was_wt_pending;
             if was_wt_pending && !is_wt {
-                let cap = self.metadata_cap().max(1);
-                self.ext_mut().wt_closed_sessions.insert_monotonic(stream_id >> 2, cap);
+                self.mark_wt_session_closed(stream_id);
             }
             let is_ext = is_wt || (is_connect_tunnel && (self.ext.as_deref_mut().is_some_and(|e| e.ext_connect_pending.remove(stream_id)) || self.header_scratch().has_capsule_protocol()));
             if is_wt {

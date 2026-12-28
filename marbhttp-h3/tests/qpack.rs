@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/qpack_pair.rs"]
+mod qpack_pair;
 
 fn sync_enc_dec(enc: &mut marbhttp_h3::QpackEncoder, dec: &mut marbhttp_h3::QpackDecoder, es: &mut Vec<u8>) {
     if !es.is_empty() {
@@ -22,22 +24,12 @@ fn qpack_rt(enc: &mut marbhttp_h3::QpackEncoder, dec: &mut marbhttp_h3::QpackDec
     dec.decode_field_section(&wire, sc, 65_536).unwrap()
 }
 
-fn exchange_ctrl(cfg: marbhttp_h3::H3Config) -> (marbhttp_h3::H3Connection, marbhttp_h3::H3Connection) {
-    let (mut cli_c, mut srv_c, mut c_ctrl, mut s_ctrl) = (common::cli_cfg(cfg), common::srv_cfg(cfg), Vec::new(), Vec::new());
-    cli_c.encode_local_control_stream(&mut c_ctrl).unwrap();
-    srv_c.encode_local_control_stream(&mut s_ctrl).unwrap();
-    let (_, nc) = srv_c.open_uni_stream(2, &c_ctrl).unwrap();
-    srv_c.feed_control_frame(&c_ctrl[nc..]).unwrap();
-    let (_, ns) = cli_c.open_uni_stream(3, &s_ctrl).unwrap();
-    cli_c.feed_control_frame(&s_ctrl[ns..]).unwrap();
-    (cli_c, srv_c)
-}
-
 mod perf_guards {
 
-    use crate::common::{bidi_stream, cli, cli_cfg, drv_tr, mk_data, mk_frame, mk_hdrs as encode_headers_frame, mk_req, req4, srv, srv_cfg, MockTransport as MemTransport};
+    use crate::common::{bidi_stream, cli, cli_cfg, drv_tr, feed_bidi, mk_data, mk_frame, mk_hdrs as encode_headers_frame, mk_hdrs_raw, mk_req, req4, srv, srv_cfg, MockTransport as MemTransport};
+    use crate::qpack_pair::{hdrs_eq, QpackPair};
     use marbhttp_h3::{
-        decode_varint, encode_capsule, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, encode_varint_vec, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request,
+        decode_varint, encode_capsule, encode_prefixed_int, encode_quic_packet_header, encode_varint, encode_varint_vec, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request,
         validate_h3_trailers, varint_len, Capsule, CapsuleReader, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3FrameType, H3Role, H3Setting, H3SettingId, H3TransportDriver,
         IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, MAX_VARINT, QPACK_STATIC_TABLE, QUIC_VERSION_1,
         QUIC_VERSION_2,
@@ -165,7 +157,7 @@ mod perf_guards {
 
     #[test]
     fn qpack_field_cache_exact_wire_verification_and_fallbacks() {
-        let (mut enc, mut dec, mut sc, cfg) = (QpackEncoder::new(0, true), QpackDecoder::new(0, 0), QpackScratch::new(), SecureConfig::new());
+        let (mut qp, cfg) = (QpackPair::new(0, true, 0), SecureConfig::new());
         let hdrs: &[(&[u8], &[u8])] = &[
             (b":method", b"GET"),
             (b":scheme", b"https"),
@@ -174,24 +166,22 @@ mod perf_guards {
             (b"x-custom-correlation-id", b"req-0123456789abcdef-9876543210"),
             (b"x-short", b"a"),
         ];
-        let mut block = Vec::new();
-        enc.encode_field_section(hdrs, &mut block, None);
+        let (block, _) = qp.rt_eq(hdrs, false);
         for _ in 0..2 {
-            dec.decode_field_section(&block, &mut sc, 65_536).unwrap();
-            assert!(validate_h3_request(&sc, &cfg).is_ok());
+            qp.dec.decode_field_section(&block, &mut qp.sc, 65_536).unwrap();
+            assert!(validate_h3_request(&qp.sc, &cfg).is_ok());
         }
-        assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs.to_vec());
         let (mut raw_enc, mut raw_block) = (QpackEncoder::new(0, false), Vec::new());
         let raw_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example.com"), (b":path", b"/"), (b"x-long-header-name", b"0123456789abcdefghij0123456789")];
         raw_enc.encode_field_section(raw_hdrs, &mut raw_block, None);
-        dec.decode_field_section(&raw_block, &mut sc, 65_536).unwrap();
+        qp.dec.decode_field_section(&raw_block, &mut qp.sc, 65_536).unwrap();
         let mut mutated = raw_block.clone();
         let mid = mutated.len() - 12;
         mutated[mid] ^= 0x01;
-        dec.decode_field_section(&mutated, &mut sc, 65_536).unwrap();
-        assert_ne!(sc.get(4).unwrap().1, b"0123456789abcdefghij0123456789");
+        qp.dec.decode_field_section(&mutated, &mut qp.sc, 65_536).unwrap();
+        assert_ne!(qp.sc.get(4).unwrap().1, b"0123456789abcdefghij0123456789");
         let mut ni_block = Vec::new();
-        enc.encode_field_section_with_modes(
+        qp.enc.encode_field_section_with_modes(
             &[
                 (b":method", b"GET", IndexingMode::Indexed),
                 (b":scheme", b"https", IndexingMode::Indexed),
@@ -202,14 +192,12 @@ mod perf_guards {
             &mut ni_block,
             None,
         );
-        dec.decode_field_section(&ni_block, &mut sc, 65_536).unwrap();
-        assert_eq!((sc.is_never_indexed(4), sc.get(4).unwrap()), (true, (b"x-secret".as_slice(), b"top-secret-token".as_slice())));
+        qp.dec.decode_field_section(&ni_block, &mut qp.sc, 65_536).unwrap();
+        assert_eq!((qp.sc.is_never_indexed(4), qp.sc.get(4).unwrap()), (true, (b"x-secret".as_slice(), b"top-secret-token".as_slice())));
         let mut many: Vec<(&[u8], &[u8])> = req4(b"GET", b"many.example", b"/").to_vec();
         many.extend(core::iter::repeat_n((b"x-pad".as_slice(), b"val".as_slice()), 16));
-        let mut many_block = Vec::new();
-        enc.encode_field_section(&many, &mut many_block, None);
-        dec.decode_field_section(&many_block, &mut sc, 65_536).unwrap();
-        assert_eq!((sc.len(), validate_h3_request(&sc, &cfg).is_ok()), (20, true));
+        qp.rt(&many, false);
+        assert_eq!((qp.sc.len(), validate_h3_request(&qp.sc, &cfg).is_ok()), (20, true));
     }
 
     #[test]
@@ -244,22 +232,19 @@ mod perf_guards {
                 assert_eq!(sc.get(2).unwrap(), (b":authority".as_slice(), authority));
                 assert!(matches!(validate_h3_request(&sc, &cfg), Err(H3Error::InvalidHeaderValue | H3Error::HeaderSecurity(_))), "{label} ({pass}) must be rejected");
             }
-            let (mut frame, mut srv) = (Vec::new(), H3Connection::new_established(H3Config::new()));
-            encode_h3_frame(&H3Frame::Headers { encoded_field_section: &block }, &mut frame).unwrap();
+            let (frame, mut srv) = (mk_hdrs_raw(&block), srv());
             for (sid, pass) in [(0u64, "cold"), (4u64, "warm")] {
                 assert!(matches!(srv.feed_request_frame(sid, &frame, true), Err(H3Error::InvalidHeaderValue | H3Error::HeaderSecurity(_))), "{label} ({pass}) must be rejected by server");
             }
         }
-        let (ok_block, mut dec, mut sc, mut ok_frame, mut srv) =
-            (encode_forced_huffman_authority_section(b"api.example.com"), QpackDecoder::new(0, 0), QpackScratch::new(), Vec::new(), H3Connection::new_established(H3Config::new()));
+        let (ok_block, mut dec, mut sc, mut srv) = (encode_forced_huffman_authority_section(b"api.example.com"), QpackDecoder::new(0, 0), QpackScratch::new(), srv());
         dec.decode_field_section(&ok_block, &mut sc, 65_536).unwrap();
-        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &ok_block }, &mut ok_frame).unwrap();
-        assert!(validate_h3_request(&sc, &cfg).is_ok() && srv.feed_request_frame(0, &ok_frame, true).is_ok());
+        assert!(validate_h3_request(&sc, &cfg).is_ok() && srv.feed_request_frame(0, &mk_hdrs_raw(&ok_block), true).is_ok());
     }
 
     #[test]
     fn qpack_encoder_zero_clone_transactional_rollback_on_sink_overflow() {
-        let mut enc = QpackEncoder::new(4096, true);
+        let mut qp = QpackPair::new(4096, true, 16);
         let hdrs: &[(&[u8], &[u8])] = &[
             (b":method", b"GET"),
             (b":scheme", b"https"),
@@ -268,16 +253,12 @@ mod perf_guards {
             (b"x-custom-token", b"value-one-for-dynamic-table"),
             (b"x-another-header", b"value-two-for-dynamic-table"),
         ];
-        let (mut tiny, mut enc_inst) = ([0u8; 4], Vec::new());
+        let mut tiny = [0u8; 4];
         let mut sink = SliceSink::new(&mut tiny);
-        assert_eq!(enc.encode_field_section_into(hdrs, &mut sink, Some(&mut enc_inst)), Err(H3Error::BufferTooSmall));
-        assert_eq!((sink.as_slice().is_empty(), enc_inst.is_empty(), enc.dynamic_table().insert_count(), enc.unacked_section_count()), (true, true, 0, 0));
-        let (mut out, mut inst, mut dec, mut sc) = (Vec::new(), Vec::new(), QpackDecoder::new(4096, 16), QpackScratch::new());
-        enc.encode_field_section_into(hdrs, &mut out, Some(&mut inst)).unwrap();
-        assert!(enc.dynamic_table().insert_count() >= 2);
-        dec.feed_encoder_stream(&inst).unwrap();
-        dec.decode_field_section(&out, &mut sc, 65_536).unwrap();
-        assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs.to_vec());
+        assert_eq!(qp.enc.encode_field_section_into(hdrs, &mut sink, Some(&mut qp.es)), Err(H3Error::BufferTooSmall));
+        assert_eq!((sink.as_slice().is_empty(), qp.es.is_empty(), qp.enc.dynamic_table().insert_count(), qp.enc.unacked_section_count()), (true, true, 0, 0));
+        qp.rt_eq(hdrs, true);
+        assert!(qp.enc.dynamic_table().insert_count() >= 2);
     }
 
     #[test]
@@ -299,12 +280,12 @@ mod perf_guards {
             srv.feed_webtransport_bidi_header(i * 4, &[0x40, 0x41, 0x00]).unwrap();
         }
         assert_eq!(srv.feed_webtransport_bidi_header(65 * 4, &[0x40, 0x41, 0x00]), Err(H3Error::MaxConcurrentStreamsExceeded));
-        let (mut drv, mut tr) = (H3TransportDriver::new(H3Connection::new_established(cfg)), MemTransport::default());
+        let (mut drv, mut tr) = drv_tr(srv_cfg(cfg));
         drv.connection_mut().register_webtransport_session(0).unwrap();
         for i in 1..=64u64 {
-            drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: i * 4, data: &[0x40], fin: false }, |_, _| {}).unwrap();
+            feed_bidi(&mut drv, &mut tr, i * 4, &[0x40], false, |_, _| {}).unwrap();
         }
-        assert_eq!(drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 65 * 4, data: &[0x40], fin: false }, |_, _| {}), Err(H3Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(feed_bidi(&mut drv, &mut tr, 65 * 4, &[0x40], false, |_, _| {}), Err(H3Error::MaxConcurrentStreamsExceeded));
     }
 
     #[test]
@@ -397,12 +378,9 @@ mod perf_guards {
 
     #[test]
     fn inline_stream_table_8_slots_spill_reuse_and_out_of_order_fin() {
-        let mut srv = H3Connection::new_established(H3Config::new().with_max_concurrent_streams(16));
+        let mut srv = srv_cfg(H3Config::new().with_max_concurrent_streams(16));
         let hdr_wire = encode_headers_frame(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"inline.example"), (b":path", b"/v1"), (b"content-length", b"4")]);
-        let mut data_2 = Vec::new();
-        encode_h3_frame(&H3Frame::Data { payload: b"ab" }, &mut data_2).unwrap();
-        let mut data_2_fin = Vec::new();
-        encode_h3_frame(&H3Frame::Data { payload: b"cd" }, &mut data_2_fin).unwrap();
+        let (data_2, data_2_fin) = (mk_data(b"ab"), mk_data(b"cd"));
         for i in 0..12u64 {
             let sid = i * 4;
             assert!(matches!(srv.feed_request_frame(sid, &hdr_wire, false).unwrap().0, H3Event::RequestHeaders { stream_id, fin: false, .. } if stream_id == sid));
@@ -428,24 +406,17 @@ mod perf_guards {
 
     #[test]
     fn qpack_warm_dyn_pre_prefix_cache_invalidates_on_table_mutation_and_size_limit() {
-        let (mut enc, mut dec, mut sc) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 0), QpackScratch::new());
+        let mut qp = QpackPair::new(4096, true, 0);
         let hdrs1: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"warm.example"), (b":path", b"/a"), (b"x-tag", b"v1")];
-        let (mut enc_stream, mut block1) = (Vec::new(), Vec::new());
-        enc.encode_field_section(hdrs1, &mut block1, Some(&mut enc_stream));
-        dec.feed_encoder_stream(&enc_stream).unwrap();
-        let ric1 = dec.decode_field_section(&block1, &mut sc, 65_536).unwrap();
-        assert!(ric1 > 0 && sc.iter().collect::<Vec<_>>() == hdrs1);
-        assert_eq!(dec.decode_field_section(&block1, &mut sc, 65_536).unwrap(), ric1);
-        assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs1);
-        assert_eq!(dec.decode_field_section(&block1, &mut sc, 16), Err(H3Error::FieldSectionTooLarge));
+        let (block1, ric1) = qp.rt_eq(hdrs1, true);
+        assert!(ric1 > 0);
+        assert_eq!(qp.dec.decode_field_section(&block1, &mut qp.sc, 65_536).unwrap(), ric1);
+        hdrs_eq(&qp.sc, hdrs1);
+        assert_eq!(qp.dec.decode_field_section(&block1, &mut qp.sc, 16), Err(H3Error::FieldSectionTooLarge));
         let hdrs2: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"warm.example"), (b":path", b"/b"), (b"x-tag", b"v2")];
-        let (mut enc_stream2, mut block2) = (Vec::new(), Vec::new());
-        enc.encode_field_section(hdrs2, &mut block2, Some(&mut enc_stream2));
-        dec.feed_encoder_stream(&enc_stream2).unwrap();
-        let ric2 = dec.decode_field_section(&block2, &mut sc, 65_536).unwrap();
-        assert!(ric2 > ric1 && sc.iter().collect::<Vec<_>>() == hdrs2);
-        assert_eq!(dec.decode_field_section(&block1, &mut sc, 65_536).unwrap(), ric1);
-        assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs1);
+        assert!(qp.rt_eq(hdrs2, true).1 > ric1);
+        assert_eq!(qp.dec.decode_field_section(&block1, &mut qp.sc, 65_536).unwrap(), ric1);
+        hdrs_eq(&qp.sc, hdrs1);
     }
 
     #[test]
@@ -502,23 +473,10 @@ mod perf_guards {
         encode_capsule(&Capsule::Datagram { payload: b"hello-capsule" }, &mut wire).unwrap();
         encode_capsule(&Capsule::CloseWebTransportSession { error_code: 42, message: b"done" }, &mut wire).unwrap();
         encode_capsule(&Capsule::DrainWebTransportSession, &mut wire).unwrap();
-        for split_mode in 0..3 {
+        for parts in [wire.chunks(1).collect::<Vec<_>>(), vec![&wire[..5], &wire[5..17], &wire[17..]], vec![wire.as_slice()]] {
             let (mut reader, mut out) = (CapsuleReader::new(64), Vec::new());
-            let mut feed_part = |part: &[u8]| reader.feed_webtransport(part, |c| out.push((c.capsule_type(), c.payload().to_vec()))).unwrap();
-            match split_mode {
-                0 => {
-                    for b in wire.chunks(1) {
-                        feed_part(b);
-                    }
-                }
-                1 => {
-                    feed_part(&wire[..5]);
-                    feed_part(&wire[5..17]);
-                    feed_part(&wire[17..]);
-                }
-                _ => {
-                    feed_part(&wire);
-                }
+            for part in parts {
+                reader.feed_webtransport(part, |c| out.push((c.capsule_type(), c.payload().to_vec()))).unwrap();
             }
             reader.finish().unwrap();
             assert_eq!(out, vec![(0, b"hello-capsule".to_vec()), (0x2843, b"done".to_vec()), (0x78ae, Vec::new())]);
@@ -581,13 +539,9 @@ mod perf_guards {
 
     #[test]
     fn qpack_mixed_dynamic_and_literal_inline_decode_and_varied_requests() {
-        let (mut enc, mut dec, mut sc) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 0), QpackScratch::new());
-        let (mut enc_stream, mut seed_blk) = (Vec::new(), Vec::new());
+        let mut qp = QpackPair::new(4096, true, 0);
         let seed: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mixed.example"), (b":path", b"/seed"), (b"user-agent", b"marbhttp-h3/0.1"), (b"x-tenant", b"acme-prod")];
-        enc.encode_field_section(seed, &mut seed_blk, Some(&mut enc_stream));
-        dec.feed_encoder_stream(&enc_stream).unwrap();
-        dec.decode_field_section(&seed_blk, &mut sc, 65_536).unwrap();
-        assert_eq!(sc.iter().collect::<Vec<_>>(), seed);
+        qp.rt_eq(seed, true);
 
         // 64 distinct mixed dynamic + static (>=63 included) + literal Huffman requests.
         let (mut blocks, mut paths, mut rids) = (Vec::with_capacity(64), Vec::with_capacity(64), Vec::with_capacity(64));
@@ -608,52 +562,35 @@ mod perf_guards {
                 (b"x-request-id", rids[i].as_bytes()),
             ];
             // Dynamic-indexed + literal-only (no new dynamic inserts) exercises mixed inline hot loop.
-            let mut blk = Vec::new();
-            enc.encode_field_section(hdrs, &mut blk, None);
-            let ric = dec.decode_field_section(&blk, &mut sc, 65_536).unwrap();
+            let (blk, ric) = qp.rt_eq(hdrs, false);
             assert!(ric > 0);
-            assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
-            let head = validate_h3_request(&sc, &SecureConfig::new()).unwrap();
-            assert_eq!((head.header_count, head.path(&sc)), (hdrs.len(), Some(paths[i].as_bytes())));
+            let head = validate_h3_request(&qp.sc, &SecureConfig::new()).unwrap();
+            assert_eq!((head.header_count, head.path(&qp.sc)), (hdrs.len(), Some(paths[i].as_bytes())));
             blocks.push(blk);
 
             // Also exercise static+literal varied path (2-hit admission avoids thrashing).
             let mut sblk = Vec::new();
             stat_enc.encode_field_section(hdrs, &mut sblk, None);
-            assert_eq!(dec.decode_field_section(&sblk, &mut sc, 65_536).unwrap(), 0);
-            assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+            assert_eq!(qp.dec.decode_field_section(&sblk, &mut qp.sc, 65_536).unwrap(), 0);
+            hdrs_eq(&qp.sc, hdrs);
         }
         // Repeating the same mixed block >= 3 times warms 2-hit admission and returns identical headers.
         for _ in 0..4 {
-            let ric = dec.decode_field_section(&blocks[0], &mut sc, 65_536).unwrap();
-            assert!(ric > 0);
-            assert_eq!(sc.len(), 8);
-            assert_eq!(validate_h3_request(&sc, &SecureConfig::new()).unwrap().path(&sc), Some(paths[0].as_bytes()));
+            let ric = qp.dec.decode_field_section(&blocks[0], &mut qp.sc, 65_536).unwrap();
+            assert!(ric > 0 && qp.sc.len() == 8);
+            assert_eq!(validate_h3_request(&qp.sc, &SecureConfig::new()).unwrap().path(&qp.sc), Some(paths[0].as_bytes()));
         }
     }
 
     #[test]
     fn qpack_varied_encode_two_hit_admission_and_cache_hits() {
-        let (mut stat_enc, mut dyn_enc, mut stat_dec, mut dyn_dec, mut sc) = (QpackEncoder::new(0, true), QpackEncoder::new(4096, true), QpackDecoder::new(0, 0), QpackDecoder::new(4096, 0), QpackScratch::new());
-        let (mut out, mut enc_stream) = (Vec::new(), Vec::new());
+        let (mut stat, mut dynp) = (QpackPair::new(0, true, 0), QpackPair::new(4096, true, 0));
         for i in 0..64usize {
-            let path = format!("/api/v1/orders/{i:04}?fmt=json");
-            let rid = format!("corr-{i:06}-abcdef");
+            let (path, rid) = (format!("/api/v1/orders/{i:04}?fmt=json"), format!("corr-{i:06}-abcdef"));
             let hdrs: &[(&[u8], &[u8])] =
                 &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"enc.example"), (b":path", path.as_bytes()), (b"content-type", b"application/json"), (b"x-request-id", rid.as_bytes())];
-            out.clear();
-            stat_enc.encode_field_section(hdrs, &mut out, None);
-            stat_dec.decode_field_section(&out, &mut sc, 65_536).unwrap();
-            assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
-
-            out.clear();
-            enc_stream.clear();
-            dyn_enc.encode_field_section(hdrs, &mut out, Some(&mut enc_stream));
-            if !enc_stream.is_empty() {
-                dyn_dec.feed_encoder_stream(&enc_stream).unwrap();
-            }
-            dyn_dec.decode_field_section(&out, &mut sc, 65_536).unwrap();
-            assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+            stat.rt_eq(hdrs, false);
+            dynp.rt_eq(hdrs, true);
         }
         // Repeated encode warms 2-hit section cache and stays exact even if caller mutates buffer contents.
         let mut dyn_path = *b"/api/v1/orders/same?v=1";
@@ -662,18 +599,13 @@ mod perf_guards {
                 dyn_path[22] = b'2';
             }
             let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"enc.example"), (b":path", &dyn_path), (b"accept", b"application/json")];
-            out.clear();
-            stat_enc.encode_field_section(hdrs, &mut out, None);
-            stat_dec.decode_field_section(&out, &mut sc, 65_536).unwrap();
-            assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+            stat.rt_eq(hdrs, false);
         }
     }
 
     #[test]
     fn h3_conn_fused_outbound_validation_roundtrip_and_rollback() {
-        let mut cli = H3Connection::new_client_established(H3Config::new());
-        let mut srv = H3Connection::new_established(H3Config::new());
-        let mut wire = Vec::new();
+        let (mut cli, mut srv, mut wire) = (cli(), srv(), Vec::new());
         let req: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"fused.example"), (b":path", b"/health"), (b"accept", b"application/json"), (b"x-trace", b"t-1")];
         // Repeated valid requests exercise miss -> 2-hit admission -> cached OutboundMeta hit.
         for i in 0..4u64 {
@@ -768,7 +700,8 @@ mod perf_guards {
 
 mod security {
 
-    use crate::common::{feed_uni_ok, mk_frame, mk_settings, mk_uni, MockTransport as SecTransport};
+    use crate::common::{cli_cfg, feed_uni_ok, mk_frame, mk_hdrs_raw, mk_settings, mk_uni, MockTransport as SecTransport};
+    use crate::qpack_pair::QpackPair;
     use marbhttp_h3::*;
     fn push_prefixed_int(out: &mut Vec<u8>, bits: u8, mask: u8, val: usize) {
         encode_prefixed_int(val as u64, bits, mask, out);
@@ -815,32 +748,29 @@ mod security {
         let bad_values: &[&[u8]] = &[b"ok\r\nX-Injected: evil", b"ok\nevil", b"ok\revil", b"ok\0evil", b" leading-sp", b"trailing-sp ", b"\tleading-tab", b"trailing-tab\t"];
         let bad_paths: &[&[u8]] = &[b"/ok HTTP/1.1", b"/ok\r\nHost: evil", b"/ok\0smuggle"];
         for post_base in [false, true] {
-            let ok_req = mk_frame(&H3Frame::Headers { encoded_field_section: &build_dyn_req_block(post_base, b"/clean", b"clean") });
+            let ok_req = mk_hdrs_raw(&build_dyn_req_block(post_base, b"/clean", b"clean"));
             for &bad_val in bad_values {
                 let (mut srv, mut cli, mut tsrv) = (H3Connection::new_established(cfg), H3Connection::new_client_established(cfg), H3Connection::new_established(cfg));
                 for c in [&mut srv, &mut cli, &mut tsrv] {
                     c.feed_qpack_encoder_stream(&dyn_inserts).unwrap();
                 }
-                assert_eq!(srv.feed_request_frame(0, &mk_frame(&H3Frame::Headers { encoded_field_section: &build_dyn_req_block(post_base, b"/clean", bad_val) }), true), Err(H3Error::InvalidHeaderValue));
-                assert_eq!(cli.feed_response_frame(0, &mk_frame(&H3Frame::Headers { encoded_field_section: &build_dyn_resp_block(post_base, bad_val) }), true), Err(H3Error::InvalidHeaderValue));
+                assert_eq!(srv.feed_request_frame(0, &mk_hdrs_raw(&build_dyn_req_block(post_base, b"/clean", bad_val)), true), Err(H3Error::InvalidHeaderValue));
+                assert_eq!(cli.feed_response_frame(0, &mk_hdrs_raw(&build_dyn_resp_block(post_base, bad_val)), true), Err(H3Error::InvalidHeaderValue));
                 assert!(tsrv.feed_request_frame(0, &ok_req, false).is_ok());
-                assert_eq!(tsrv.feed_request_frame(0, &mk_frame(&H3Frame::Headers { encoded_field_section: &build_dyn_trailer_block(post_base, bad_val) }), true), Err(H3Error::InvalidHeaderValue));
+                assert_eq!(tsrv.feed_request_frame(0, &mk_hdrs_raw(&build_dyn_trailer_block(post_base, bad_val)), true), Err(H3Error::InvalidHeaderValue));
             }
             for &bad_path in bad_paths {
                 let mut srv = H3Connection::new_established(cfg);
                 srv.feed_qpack_encoder_stream(&dyn_inserts).unwrap();
-                assert!(matches!(
-                    srv.feed_request_frame(0, &mk_frame(&H3Frame::Headers { encoded_field_section: &build_dyn_req_block(post_base, bad_path, b"clean") }), true),
-                    Err(H3Error::InvalidHeaderValue | H3Error::HeaderSecurity(_))
-                ));
+                assert!(matches!(srv.feed_request_frame(0, &mk_hdrs_raw(&build_dyn_req_block(post_base, bad_path, b"clean")), true), Err(H3Error::InvalidHeaderValue | H3Error::HeaderSecurity(_))));
             }
             let (mut srv, mut cli) = (H3Connection::new_established(cfg), H3Connection::new_client_established(cfg));
             srv.feed_qpack_encoder_stream(&dyn_inserts).unwrap();
             cli.feed_qpack_encoder_stream(&dyn_inserts).unwrap();
             let (r_blk, t_blk, resp_blk) = (build_dyn_req_block(post_base, b"/clean/path", b"clean-val"), build_dyn_trailer_block(post_base, b"clean-trailer"), build_dyn_resp_block(post_base, b"clean-resp-val"));
-            assert!(matches!(srv.feed_request_frame(0, &mk_frame(&H3Frame::Headers { encoded_field_section: &r_blk }), false).unwrap().0, H3Event::RequestHeaders { .. }));
-            assert!(matches!(srv.feed_request_frame(0, &mk_frame(&H3Frame::Headers { encoded_field_section: &t_blk }), true).unwrap().0, H3Event::Trailers { .. }));
-            assert!(matches!(cli.feed_response_frame(0, &mk_frame(&H3Frame::Headers { encoded_field_section: &resp_blk }), true).unwrap().0, H3Event::Response { .. }));
+            assert!(matches!(srv.feed_request_frame(0, &mk_hdrs_raw(&r_blk), false).unwrap().0, H3Event::RequestHeaders { .. }));
+            assert!(matches!(srv.feed_request_frame(0, &mk_hdrs_raw(&t_blk), true).unwrap().0, H3Event::Trailers { .. }));
+            assert!(matches!(cli.feed_response_frame(0, &mk_hdrs_raw(&resp_blk), true).unwrap().0, H3Event::Response { .. }));
         }
     }
 
@@ -881,8 +811,8 @@ mod security {
 
     #[test]
     fn p1b_stream_stopped_queues_tx_enc_buf_and_flush_pending_preserves_qpack_sync() {
-        let mut cli = H3Connection::new_client_established(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4));
-        cli.feed_control_frame(&mk_settings(&[H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 }, H3Setting { id: H3SettingId::QpackBlockedStreams, value: 4 }])).unwrap();
+        let mut cli = cli_cfg(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4));
+        cli.feed_control_frame(&mk_settings(&[crate::common::setting(H3SettingId::QpackMaxTableCapacity, 4096), crate::common::setting(H3SettingId::QpackBlockedStreams, 4)])).unwrap();
         let (mut drv, mut tr) = (H3TransportDriver::new(cli), SecTransport { fail_bidi_stream_id: Some(0), ..SecTransport::default() });
         drv.set_local_qpack_encoder_stream(6);
         let hdrs: [(&[u8], &[u8]); 5] = [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"sync.example"), (b":path", b"/first"), (b"x-commit-test", b"alpha-1")];
@@ -901,8 +831,8 @@ mod security {
 
     #[test]
     fn p1b_encoder_backpressure_prevents_unflushed_dynamic_references() {
-        let mut cli = H3Connection::new_client_established(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(64));
-        cli.feed_control_frame(&mk_settings(&[H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 }, H3Setting { id: H3SettingId::QpackBlockedStreams, value: 64 }])).unwrap();
+        let mut cli = cli_cfg(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(64));
+        cli.feed_control_frame(&mk_settings(&[crate::common::setting(H3SettingId::QpackMaxTableCapacity, 4096), crate::common::setting(H3SettingId::QpackBlockedStreams, 64)])).unwrap();
         let (mut drv, mut tr) = (H3TransportDriver::new(cli), SecTransport { stall_uni_id: Some(6), ..SecTransport::default() });
         drv.set_local_qpack_encoder_stream(6);
         for i in 0..40u64 {
@@ -923,7 +853,7 @@ mod security {
     fn p1c_uni_and_control_entrypoints_enforce_app_data_level() {
         let mut cfg = H3Config::new().with_qpack_max_table_capacity(4096);
         cfg.enable_h3_datagram = true;
-        let (settings_bytes, goaway_bytes, mut tmp) = (mk_settings(&[H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 }]), mk_frame(&H3Frame::GoAway { id: 0 }), Vec::new());
+        let (settings_bytes, goaway_bytes, mut tmp) = (mk_settings(&[crate::common::setting(H3SettingId::QpackMaxTableCapacity, 4096)]), mk_frame(&H3Frame::GoAway { id: 0 }), Vec::new());
         let assert_conn_rejects = |c: &mut H3Connection, uni_id: u64, ctrl: &[u8], tmp: &mut Vec<u8>| {
             assert_eq!(
                 (c.open_uni_stream(uni_id, &[0x00]), c.feed_control_frame(ctrl), c.feed_qpack_encoder_stream(&[0x20]), c.feed_qpack_decoder_stream(&[0x01])),
@@ -975,127 +905,97 @@ mod security {
             (b"X-API-Key", b"sk-live-mixed-case-key"),
         ];
         for cap in [0usize, 4096] {
-            let (mut enc, mut dec, mut sc, mut fs, mut enc_stream) = (QpackEncoder::new(cap, true), QpackDecoder::new(cap, 16), QpackScratch::new(), Vec::new(), Vec::new());
-            enc.encode_field_section(SENSITIVE, &mut fs, (cap > 0).then_some(&mut enc_stream));
-            assert_eq!(enc.dynamic_table().len(), 0);
-            if cap > 0 && !enc_stream.is_empty() {
-                dec.feed_encoder_stream(&enc_stream).unwrap();
-            }
-            assert_eq!((dec.dynamic_table().len(), dec.decode_field_section(&fs, &mut sc, 65_536).unwrap(), sc.len()), (0, 0, SENSITIVE.len()));
+            let mut qp = QpackPair::new(cap, true, 16);
+            let (_, ric) = qp.rt(SENSITIVE, cap > 0);
+            assert_eq!((qp.enc.dynamic_table().len(), qp.dec.dynamic_table().len(), ric, qp.sc.len()), (0, 0, 0, SENSITIVE.len()));
             for (i, &(n, v)) in SENSITIVE.iter().enumerate() {
-                assert_eq!((sc.get(i), sc.is_never_indexed(i)), (Some((n, v)), true));
+                assert_eq!((qp.sc.get(i), qp.sc.is_never_indexed(i)), (Some((n, v)), true));
             }
         }
         for mode in [IndexingMode::Indexed, IndexingMode::WithoutIndexing, IndexingMode::NeverIndexed] {
-            let (mut enc, mut dec, mut sc, mut fs, mut enc_stream) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 16), QpackScratch::new(), Vec::new(), Vec::new());
-            enc.encode_field_section_with_modes(&[(b"x-api-key", b"sk-mode-test", mode), (b"X-API-Key", b"sk-mode-upper", mode), (b"x-safe", b"indexable-val", IndexingMode::Indexed)], &mut fs, Some(&mut enc_stream));
-            assert_eq!(enc.dynamic_table().len(), 1);
-            dec.feed_encoder_stream(&enc_stream).unwrap();
-            dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
-            assert_eq!((sc.is_never_indexed(0), sc.is_never_indexed(1), sc.is_never_indexed(2)), (true, true, false));
+            let (mut qp, mut fs) = (QpackPair::new(4096, true, 16), Vec::new());
+            qp.enc.encode_field_section_with_modes(&[(b"x-api-key", b"sk-mode-test", mode), (b"X-API-Key", b"sk-mode-upper", mode), (b"x-safe", b"indexable-val", IndexingMode::Indexed)], &mut fs, Some(&mut qp.es));
+            assert_eq!(qp.enc.dynamic_table().len(), 1);
+            qp.dec.feed_encoder_stream(&qp.es).unwrap();
+            qp.dec.decode_field_section(&fs, &mut qp.sc, 65_536).unwrap();
+            assert_eq!((qp.sc.is_never_indexed(0), qp.sc.is_never_indexed(1), qp.sc.is_never_indexed(2)), (true, true, false));
         }
     }
 
     #[test]
     fn wave26d3_p0_qpack_decoder_cache_confusion_and_65535_oob() {
-        let (mut enc, mut dec, mut sc) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 16), QpackScratch::new());
-        let mut enc_stream = Vec::new();
+        let mut qp = QpackPair::new(4096, true, 16);
         let d1_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/one"), (b"x-tenant", b"tenant-alpha")];
-        let mut d1_wire = Vec::new();
-        enc.encode_field_section(d1_hdrs, &mut d1_wire, Some(&mut enc_stream));
         let long_val = vec![b'b'; 160];
         let d2_hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"b.example"), (b":path", b"/two"), (b"x-tenant", b"tenant-beta"), (b"authorization", long_val.as_slice())];
-        let mut d2_wire = Vec::new();
-        enc.encode_field_section(&d2_hdrs, &mut d2_wire, Some(&mut enc_stream));
+        let (mut d1_wire, mut d2_wire) = (Vec::new(), Vec::new());
+        qp.enc.encode_field_section(d1_hdrs, &mut d1_wire, Some(&mut qp.es));
+        qp.enc.encode_field_section(&d2_hdrs, &mut d2_wire, Some(&mut qp.es));
         assert!(d2_wire.len() > 128, "d2 must exceed DYN_CACHE_WIRE_MAX (128)");
-        dec.feed_encoder_stream(&enc_stream).unwrap();
-
+        qp.dec.feed_encoder_stream(&qp.es).unwrap();
+        let check_dec = |qp: &mut QpackPair, wire: &[u8], exp: &[(&[u8], &[u8])]| {
+            qp.dec.decode_field_section(wire, &mut qp.sc, 65_536).unwrap();
+            assert_eq!(qp.sc.iter().collect::<Vec<_>>(), exp);
+        };
         // 1. D1 -> D2 (>128B) -> D1 must return D1's headers, never D2's!
-        dec.decode_field_section(&d1_wire, &mut sc, 65_536).unwrap();
-        assert_eq!(sc.iter().collect::<Vec<_>>(), d1_hdrs);
-        dec.decode_field_section(&d2_wire, &mut sc, 65_536).unwrap();
-        assert_eq!(sc.iter().collect::<Vec<_>>(), d2_hdrs);
-        dec.decode_field_section(&d1_wire, &mut sc, 65_536).unwrap();
-        assert_eq!(sc.iter().collect::<Vec<_>>(), d1_hdrs);
-
+        check_dec(&mut qp, &d1_wire, d1_hdrs);
+        check_dec(&mut qp, &d2_wire, &d2_hdrs);
+        check_dec(&mut qp, &d1_wire, d1_hdrs);
         // 2. D1 -> short static -> D1 must return D1's headers!
-        let short_static = [0x00u8, 0x00, 0xd1, 0xd7, 0xc1];
-        dec.decode_field_section(&short_static, &mut sc, 65_536).unwrap();
-        assert_eq!(sc.len(), 3);
-        dec.decode_field_section(&d1_wire, &mut sc, 65_536).unwrap();
-        assert_eq!(sc.iter().collect::<Vec<_>>(), d1_hdrs);
-
+        qp.dec.decode_field_section(&[0x00u8, 0x00, 0xd1, 0xd7, 0xc1], &mut qp.sc, 65_536).unwrap();
+        assert_eq!(qp.sc.len(), 3);
+        check_dec(&mut qp, &d1_wire, d1_hdrs);
         // 3. Oversize static-literal (>256B, setting INVALID_WIRE_LEN = 65535) followed by a 65535-byte body must not panic!
-        let mut big_val = vec![b'x'; 300];
-        let mut enc0 = QpackEncoder::new(0, false);
+        let big_val = vec![b'x'; 300];
         let mut over_wire = Vec::new();
-        enc0.encode_field_section(&[(b"x-big", big_val.as_slice())], &mut over_wire, None);
+        QpackEncoder::new(0, false).encode_field_section(&[(b"x-big", big_val.as_slice())], &mut over_wire, None);
         assert!(over_wire.len() > 260);
-        dec.decode_field_section(&over_wire, &mut sc, 65_536).unwrap();
+        qp.dec.decode_field_section(&over_wire, &mut qp.sc, 65_536).unwrap();
         let mut bomb = vec![0x00u8, 0x00];
         bomb.resize(2 + usize::from(u16::MAX), 0xd1);
-        let res = dec.decode_field_section(&bomb, &mut sc, 65_536);
-        assert_eq!(res, Err(H3Error::FieldSectionTooLarge));
-        big_val.clear();
+        assert_eq!(qp.dec.decode_field_section(&bomb, &mut qp.sc, 65_536), Err(H3Error::FieldSectionTooLarge));
     }
 
     #[test]
     fn wave26d3_qpack_encoder_mutated_buffer_partial_miss_and_dyn_max_val() {
         // 1. Mutated-in-place header slice never gets a false cache hit (static-only and warm dynamic).
         for cap in [0usize, 4096] {
-            let (mut enc, mut dec, mut sc) = (QpackEncoder::new(cap, true), QpackDecoder::new(cap, 16), QpackScratch::new());
+            let mut qp = QpackPair::new(cap, true, 16);
             let mut val_buf = *b"req-0192837465abcdef";
-            let (mut fs1, mut fs2, mut enc_s) = (Vec::new(), Vec::new(), Vec::new());
             let h1: [(&[u8], &[u8]); 4] = [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b"x-id", &val_buf)];
-            enc.encode_field_section(&h1, &mut fs1, (cap > 0).then_some(&mut enc_s));
-            if cap > 0 {
-                dec.feed_encoder_stream(&enc_s).unwrap();
-                enc_s.clear();
-            }
+            qp.rt(&h1, cap > 0);
             // Warm cache once more, then mutate val_buf in place!
-            fs1.clear();
-            enc.encode_field_section(&h1, &mut fs1, (cap > 0).then_some(&mut enc_s));
+            qp.rt(&h1, cap > 0);
             val_buf[19] = b'Z';
             let h2: [(&[u8], &[u8]); 4] = [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b"x-id", &val_buf)];
-            enc.encode_field_section(&h2, &mut fs2, (cap > 0).then_some(&mut enc_s));
-            if cap > 0 && !enc_s.is_empty() {
-                dec.feed_encoder_stream(&enc_s).unwrap();
-            }
-            dec.decode_field_section(&fs2, &mut sc, 65_536).unwrap();
-            assert_eq!(sc.get(3), Some((b"x-id".as_slice(), val_buf.as_slice())));
+            qp.rt(&h2, cap > 0);
+            assert_eq!(qp.sc.get(3), Some((b"x-id".as_slice(), val_buf.as_slice())));
         }
 
         // 2. Resumable partial-miss warm dynamic encode (warm prefix + new trailing header).
-        let (mut enc, mut dec, mut sc, mut enc_s, mut fs) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 16), QpackScratch::new(), Vec::new(), Vec::new());
-        let base_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"warm.example"), (b":path", b"/api"), (b"x-warm", b"yes")];
-        enc.encode_field_section(base_hdrs, &mut fs, Some(&mut enc_s));
-        dec.feed_encoder_stream(&enc_s).unwrap();
-        enc_s.clear();
-        fs.clear();
-        let mixed: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"warm.example"), (b":path", b"/api"), (b"x-warm", b"yes"), (b"x-fresh", b"brand-new")];
-        enc.encode_field_section(mixed, &mut fs, Some(&mut enc_s));
-        dec.feed_encoder_stream(&enc_s).unwrap();
-        dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
-        assert_eq!(sc.iter().collect::<Vec<_>>(), mixed);
+        let mut qp = QpackPair::new(4096, true, 16);
+        qp.rt(&[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"warm.example"), (b":path", b"/api"), (b"x-warm", b"yes")], true);
+        qp.rt_eq(&[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"warm.example"), (b":path", b"/api"), (b"x-warm", b"yes"), (b"x-fresh", b"brand-new")], true);
 
         // 3. Dynamic :method / :scheme must respect SecureConfig::max_value via unified FastReqAcc.
-        let (mut dec2, mut enc2, mut enc_s2, mut fs2, mut sc2) = (QpackDecoder::new(4096, 16), QpackEncoder::new(4096, true), Vec::new(), Vec::new(), QpackScratch::new());
-        let req: &[(&[u8], &[u8])] = &[(b":method", b"OPTIONS"), (b":scheme", b"https"), (b":authority", b"a.b"), (b":path", b"/")];
-        enc2.encode_field_section(req, &mut fs2, Some(&mut enc_s2));
-        dec2.feed_encoder_stream(&enc_s2).unwrap();
-        dec2.decode_field_section(&fs2, &mut sc2, 65_536).unwrap();
+        let mut qp2 = QpackPair::new(4096, true, 16);
+        qp2.rt(&[(b":method".as_slice(), b"OPTIONS".as_slice()), (b":scheme", b"https"), (b":authority", b"a.b"), (b":path", b"/")], true);
         let mut cfg = marbhttp_header_secure::SecureConfig::new();
         cfg.max_value = 6; // "OPTIONS" is 7 bytes -> must be rejected!
-        assert_eq!(validate_h3_request(&sc2, &cfg), Err(H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge)));
+        assert_eq!(validate_h3_request(&qp2.sc, &cfg), Err(H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge)));
     }
 }
 
 mod qpack_security {
 
-    use crate::common::{drv_tr, feed_bidi_ok, mk_hdrs_raw, srv_cfg};
-    use crate::{exchange_ctrl, qpack_rt};
+    use crate::common::{drv_tr, feed_bidi, feed_bidi_ok, mk_hdrs_raw, srv_cfg};
+    use crate::qpack_pair::{exchange_ctrl, hdrs_eq, QpackPair};
+    use crate::qpack_rt;
     use marbhttp_h3::*;
     use marbhttp_header_secure::{SecureConfig, SliceSink};
+    fn qp_seed(cap: usize, huff: bool, max_blocked: u64, seed: u64) -> QpackPair {
+        QpackPair { enc: QpackEncoder::with_seed(cap, huff, seed), dec: QpackDecoder::with_seed(cap, max_blocked, seed), es: Vec::new(), sc: QpackScratch::new() }
+    }
     fn encode_lit_static_name(out: &mut Vec<u8>, static_idx: usize, val: &[u8]) {
         if static_idx < 15 {
             out.push(0x50 | (static_idx as u8));
@@ -1204,7 +1104,7 @@ mod qpack_security {
         let (mut drv, mut tr) = drv_tr(srv_cfg(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16)));
         drv.connection_mut().feed_qpack_encoder_stream(&inst).unwrap();
         let (frame, mut saw_head) = (mk_hdrs_raw(&fs), false);
-        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &frame, fin: true }, |ev, c| {
+        feed_bidi(&mut drv, &mut tr, 0, &frame, true, |ev, c| {
             if let H3Event::RequestHeaders { stream_id: 0, head, .. } = ev {
                 let sc = c.header_scratch();
                 assert_eq!((head.method(sc), head.scheme(sc)), (b"HEAD".as_slice(), Some(b"https".as_slice())));
@@ -1225,53 +1125,33 @@ mod qpack_security {
         let hdrs_a: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"longval.example"), (b":path", b"/long"), (b"x-long-value", val_a)];
         let hdrs_b: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"longval.example"), (b":path", b"/long"), (b"x-long-value", val_b)];
         for cap in [0usize, 4096] {
-            let (mut enc, mut dec, mut sc, mut out_a, mut out_b, mut es) = (QpackEncoder::new(cap, true), QpackDecoder::new(cap, 4), QpackScratch::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut qp = QpackPair::new(cap, true, 4);
+            let mut out_a = Vec::new();
             for _ in 0..3 {
-                out_a.clear();
-                es.clear();
-                enc.encode_field_section(hdrs_a, &mut out_a, (cap > 0).then_some(&mut es));
-                if !es.is_empty() {
-                    dec.feed_encoder_stream(&es).unwrap();
-                }
-                dec.decode_field_section(&out_a, &mut sc, 65_536).unwrap();
-                assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs_a);
+                out_a = qp.rt_eq(hdrs_a, cap > 0).0;
             }
-            out_b.clear();
-            es.clear();
-            enc.encode_field_section(hdrs_b, &mut out_b, (cap > 0).then_some(&mut es));
-            if !es.is_empty() {
-                dec.feed_encoder_stream(&es).unwrap();
-            }
+            let (out_b, _) = qp.rt_eq(hdrs_b, cap > 0);
             assert_ne!(out_a, out_b);
-            dec.decode_field_section(&out_b, &mut sc, 65_536).unwrap();
-            assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs_b);
         }
     }
 
     #[test]
     fn qpack_decode_inline_spill_preserves_validation_provenance() {
-        let (mut enc, mut dec, mut sc, mut blk) = (QpackEncoder::new(0, true), QpackDecoder::new(0, 0), QpackScratch::new(), Vec::new());
+        let mut qp = QpackPair::new(0, true, 0);
         let vals: Vec<String> = (0..20usize).map(|i| format!("value-padding-to-exceed-512-byte-inline-buffer-{i:04}")).collect();
         let mut hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"spill.example"), (b":path", b"/spill-test")];
-        for v in &vals {
-            hdrs.push((b"x-custom-spill", v.as_bytes()));
-        }
-        enc.encode_field_section(&hdrs, &mut blk, None);
-        dec.decode_field_section(&blk, &mut sc, 65_536).unwrap();
-        assert_eq!((sc.len(), validate_h3_request(&sc, &SecureConfig::new()).unwrap().header_count), (hdrs.len(), hdrs.len()));
+        hdrs.extend(vals.iter().map(|v| (b"x-custom-spill".as_slice(), v.as_bytes())));
+        qp.rt(&hdrs, false);
+        assert_eq!((qp.sc.len(), validate_h3_request(&qp.sc, &SecureConfig::new()).unwrap().header_count), (hdrs.len(), hdrs.len()));
         for (extra, exp) in [((b"connection".as_slice(), b"keep-alive".as_slice()), H3Error::ForbiddenHeader), ((b"x-bad-val", b"ok\r\nevil: 1"), H3Error::InvalidHeaderValue)] {
             let mut bad = hdrs.clone();
             bad.push(extra);
-            blk.clear();
-            enc.encode_field_section(&bad, &mut blk, None);
-            dec.decode_field_section(&blk, &mut sc, 65_536).unwrap();
-            assert_eq!(validate_h3_request(&sc, &SecureConfig::new()), Err(exp));
+            qp.rt(&bad, false);
+            assert_eq!(validate_h3_request(&qp.sc, &SecureConfig::new()), Err(exp));
         }
         // Direct coverage for QpackDecoder::max_blocked_streams and QpackEncoder::max_blocked_streams.
-        let dec_b = QpackDecoder::new(4096, 17);
-        assert_eq!(dec_b.max_blocked_streams(), 17);
         let mut enc_b = QpackEncoder::new(4096, true);
-        assert_eq!(enc_b.max_blocked_streams(), u64::MAX);
+        assert_eq!((QpackDecoder::new(4096, 17).max_blocked_streams(), enc_b.max_blocked_streams()), (17, u64::MAX));
         enc_b.set_max_blocked_streams(23);
         assert_eq!(enc_b.max_blocked_streams(), 23);
     }
@@ -1343,9 +1223,7 @@ mod qpack_security {
         let (mut big_enc, mut big_dec, mut tiny, mut es2, mut fs2) = (QpackEncoder::new(16_384, true), QpackDecoder::new(16_384, 8), [0u8; 8], Vec::new(), Vec::new());
         let owned: Vec<(String, String)> = (0..24usize).map(|i| (format!("x-overflow-hdr-{i:02}"), format!("overflow-val-{i:02}-payload"))).collect();
         let mut hdrs_24: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"heapmuts.example"), (b":path", b"/24")];
-        for (k, v) in &owned {
-            hdrs_24.push((k.as_bytes(), v.as_bytes()));
-        }
+        hdrs_24.extend(owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())));
         assert_eq!(big_enc.encode_field_section_for_stream_into(0, &hdrs_24, &mut SliceSink::new(&mut tiny), Some(&mut es2)), Err(H3Error::BufferTooSmall));
         assert!(big_enc.dynamic_table().insert_count() == 0 && es2.is_empty());
         big_enc.encode_field_section_for_stream_into(0, &hdrs_24, &mut fs2, Some(&mut es2)).unwrap();
@@ -1357,24 +1235,20 @@ mod qpack_security {
 
     #[test]
     fn audit_over16_mixed_fast_decode_capsule_flag_and_cap_shrink() {
-        let (mut enc, mut dec, mut sc, mut fs, mut es) = (QpackEncoder::new(8192, true), QpackDecoder::new(8192, 8), QpackScratch::new(), Vec::new(), Vec::new());
+        let mut qp = QpackPair::new(8192, true, 8);
         let owned: Vec<(String, String)> = (0..28usize).map(|i| (format!("x-hdr-{i:02}"), format!("val-{i:02}"))).collect();
         let mut hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"over16.example"), (b":path", b"/many")];
-        for (k, v) in &owned {
-            hdrs.push((k.as_bytes(), v.as_bytes()));
-        }
-        enc.encode_field_section(&hdrs, &mut fs, Some(&mut es));
-        dec.feed_encoder_stream(&es).unwrap();
-        dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
-        assert_eq!((sc.len(), validate_h3_request(&sc, &SecureConfig::new()).unwrap().header_count), (32, 32));
+        hdrs.extend(owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())));
+        qp.rt(&hdrs, true);
+        assert_eq!((qp.sc.len(), validate_h3_request(&qp.sc, &SecureConfig::new()).unwrap().header_count), (32, 32));
         // Static-only >16 headers with capsule-protocol: ?1
         let mut cap_hdrs = hdrs[..20].to_vec();
         cap_hdrs.push((b"capsule-protocol", b"?1"));
         let (mut enc0, mut fs0) = (QpackEncoder::new(0, true), Vec::new());
         enc0.encode_field_section(&cap_hdrs, &mut fs0, None);
         for _ in 0..3 {
-            dec.decode_field_section(&fs0, &mut sc, 65_536).unwrap();
-            assert!(sc.iter().any(|(k, v)| k == b"capsule-protocol" && v == b"?1") && validate_h3_request(&sc, &SecureConfig::new()).unwrap().header_count == 21);
+            qp.dec.decode_field_section(&fs0, &mut qp.sc, 65_536).unwrap();
+            assert!(qp.sc.iter().any(|(k, v)| k == b"capsule-protocol" && v == b"?1") && validate_h3_request(&qp.sc, &SecureConfig::new()).unwrap().header_count == 21);
         }
         // Capacity shrink must emit SetDynamicTableCapacity even when 0 mutations occur
         let (mut enc_sh, mut fs_sh, mut es_sh) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new());
@@ -1412,10 +1286,10 @@ mod qpack_security {
                 assert!(wire.iter().any(|&b| (b & 0xf0) == 0x30), "expected N=1 literal-name representation");
                 dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
                 let got: Vec<(&[u8], &[u8])> = sc.iter().collect();
-                assert_eq!(got.len(), hdrs.len());
-                assert_eq!(got[4], (b"x-request-id".as_slice(), v1.as_bytes()));
-                assert_eq!(got[5], (b"x-trace-token".as_slice(), v2.as_bytes()));
-                assert_eq!(got[6], (b"capsule-protocol".as_slice(), b"?1".as_slice()));
+                assert_eq!(
+                    (got.len(), got[4], got[5], got[6]),
+                    (hdrs.len(), (b"x-request-id".as_slice(), v1.as_bytes()), (b"x-trace-token".as_slice(), v2.as_bytes()), (b"capsule-protocol".as_slice(), b"?1".as_slice()))
+                );
             }
         }
 
@@ -1423,16 +1297,18 @@ mod qpack_security {
         let mut enc = QpackEncoder::new(4096, true);
         enc.set_max_blocked_streams(16);
         let (mut fs, mut es) = (Vec::new(), Vec::new());
+        let mut send = |enc: &mut QpackEncoder, sid, k: &[u8], v: &[u8]| {
+            fs.clear();
+            enc.encode_field_section_for_stream(sid, &[(k, v)], &mut fs, Some(&mut es));
+        };
         // Single-stream inline path (stream 4 -> 1-byte SectionAck = 0x84).
-        enc.encode_field_section_for_stream(4, &[(b"x-inline-a", b"val-a")], &mut fs, Some(&mut es));
+        send(&mut enc, 4, b"x-inline-a", b"val-a");
         assert_eq!((enc.unacked_section_count(), enc.known_received_count()), (1, 0));
         assert_eq!(enc.feed_decoder_stream(&[0x80 | 4]).unwrap(), 1);
         assert_eq!((enc.unacked_section_count(), enc.known_received_count(), enc.potentially_blocked_stream_count()), (0, 1, 0));
         // Multi-stream spill (streams 8 and 12 unacked simultaneously), then 1-byte SectionAck for both.
-        fs.clear();
-        enc.encode_field_section_for_stream(8, &[(b"x-inline-b", b"val-b")], &mut fs, Some(&mut es));
-        fs.clear();
-        enc.encode_field_section_for_stream(12, &[(b"x-inline-c", b"val-c")], &mut fs, Some(&mut es));
+        send(&mut enc, 8, b"x-inline-b", b"val-b");
+        send(&mut enc, 12, b"x-inline-c", b"val-c");
         assert_eq!(enc.unacked_section_count(), 2);
         assert_eq!(enc.feed_decoder_stream(&[0x80 | 8, 0x80 | 12]).unwrap(), 2);
         assert_eq!((enc.unacked_section_count(), enc.known_received_count(), enc.potentially_blocked_stream_count()), (0, 3, 0));
@@ -1443,28 +1319,15 @@ mod qpack_security {
     #[test]
     fn sim_evict_accounts_for_uncommitted_same_batch_dynamic_entries() {
         // Table capacity = 128 bytes. Seed with one committed entry (size 32 + 10 + 22 = 64 bytes), unreferenced.
-        let mut enc = QpackEncoder::new(128, false);
-        let mut dec = QpackDecoder::new(128, 16);
-        let (mut fs, mut es, mut sc) = (Vec::new(), Vec::new(), QpackScratch::new());
-        enc.encode_field_section(&[(b"x-seed-key", b"0123456789012345678901")], &mut fs, Some(&mut es));
-        assert_eq!(dec.feed_encoder_stream(&es).unwrap(), es.len());
-        dec.decode_field_section(&fs, &mut sc, 4096).unwrap();
-        assert_eq!(enc.dynamic_table().size(), 64);
+        let mut qp = QpackPair::new(128, false, 16);
+        qp.rt(&[(b"x-seed-key", b"0123456789012345678901")], true);
+        assert_eq!(qp.enc.dynamic_table().size(), 64);
 
         // Now encode a single field section containing:
         // 1) An uncommitted 40-byte entry (32 + 4 + 4 = 40), which fits alongside the committed 64-byte entry.
         // 2) An entry whose size == capacity (128 bytes: 32 + 6 + 90 = 128).
-        // Before the fix, sim_evict's fast path overwrote sim_size = 128 while ignoring the uncommitted 40-byte
-        // entry, causing commit to evict entry #1 which is referenced by the same field section.
         let big_val = [b'v'; 90];
-        let batch: &[(&[u8], &[u8])] = &[(b"x-u1", b"val1"), (b"x-full", &big_val)];
-        fs.clear();
-        es.clear();
-        enc.encode_field_section(batch, &mut fs, Some(&mut es));
-        assert_eq!(dec.feed_encoder_stream(&es).unwrap(), es.len());
-        dec.decode_field_section(&fs, &mut sc, 4096).unwrap();
-        let decoded: Vec<(&[u8], &[u8])> = sc.iter().collect();
-        assert_eq!(decoded, batch);
+        qp.rt_eq(&[(b"x-u1", b"val1"), (b"x-full", &big_val)], true);
     }
 
     #[test]
@@ -1482,16 +1345,10 @@ mod qpack_security {
             (b"accept", b"application/json"),
             (b"x-request-id", b"req-0192837465abcdef"),
         ];
-        let (mut enc_lit, mut dec, mut sc) = (QpackEncoder::new(0, true), QpackDecoder::new(4096, 4), QpackScratch::new());
-        let mut first_wire = Vec::new();
-        enc_lit.encode_field_section(req, &mut first_wire, None);
+        let mut qp = QpackPair::new(0, true, 0);
+        let (first_wire, _) = qp.rt_eq(req, false);
         for _ in 0..6 {
-            let mut w = Vec::new();
-            enc_lit.encode_field_section(req, &mut w, None);
-            assert_eq!(w, first_wire);
-            dec.decode_field_section(&w, &mut sc, 65_536).unwrap();
-            let got: Vec<(&[u8], &[u8])> = sc.iter().collect();
-            assert_eq!(got, req);
+            assert_eq!(qp.rt_eq(req, false).0, first_wire);
         }
 
         // 2. Repeated identical dynamic sections on the same stream stay on the inline fast path
@@ -1499,13 +1356,16 @@ mod qpack_security {
         let mut enc = QpackEncoder::new(4096, true);
         enc.set_max_blocked_streams(16);
         let (mut fs, mut es) = (Vec::new(), Vec::new());
-        enc.encode_field_section_for_stream(0, req, &mut fs, Some(&mut es));
+        let mut enc_s = |enc: &mut QpackEncoder, sid| {
+            fs.clear();
+            es.clear();
+            enc.encode_field_section_for_stream(sid, req, &mut fs, Some(&mut es));
+        };
+        enc_s(&mut enc, 0);
         assert_eq!(enc.unacked_section_count(), 1);
         // Leave the first section unacked and encode+ack 3 more identical sections on stream 0.
         for _ in 0..3 {
-            fs.clear();
-            es.clear();
-            enc.encode_field_section_for_stream(0, req, &mut fs, Some(&mut es));
+            enc_s(&mut enc, 0);
             assert_eq!(enc.unacked_section_count(), 2);
             assert_eq!(enc.feed_decoder_stream(&[0x80]).unwrap(), 1);
             assert_eq!(enc.unacked_section_count(), 1);
@@ -1513,20 +1373,17 @@ mod qpack_security {
         // Encode two more unacked sections on stream 0 (total 3 in flight on inline slot), then spill
         // to slow path by encoding on stream 4, and verify all 4 sections ack cleanly.
         for _ in 0..2 {
-            fs.clear();
-            enc.encode_field_section_for_stream(0, req, &mut fs, Some(&mut es));
+            enc_s(&mut enc, 0);
         }
         assert_eq!(enc.unacked_section_count(), 3);
-        fs.clear();
-        enc.encode_field_section_for_stream(4, req, &mut fs, Some(&mut es));
+        enc_s(&mut enc, 4);
         assert_eq!(enc.unacked_section_count(), 4);
         assert_eq!(enc.feed_decoder_stream(&[0x80, 0x80, 0x80, 0x84]).unwrap(), 4);
         assert_eq!((enc.unacked_section_count(), enc.potentially_blocked_stream_count()), (0, 0));
 
         // StreamCancellation on multi-count inline slot clears all unacked sections and releases refs.
         for _ in 0..2 {
-            fs.clear();
-            enc.encode_field_section_for_stream(8, req, &mut fs, Some(&mut es));
+            enc_s(&mut enc, 8);
         }
         assert_eq!(enc.unacked_section_count(), 2);
         enc.apply_decoder_instruction(QpackDecoderInstruction::StreamCancellation(8)).unwrap();
@@ -1536,16 +1393,14 @@ mod qpack_security {
         let (mut enc2, mut dec2, mut es2, mut fs2) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 4), Vec::new(), Vec::new());
         enc2.encode_field_section(req, &mut fs2, Some(&mut es2));
         dec2.feed_encoder_stream(&es2).unwrap();
-        let mut tiny_buf = Vec::new();
-        let mut tiny = marbhttp_header_secure::BoundedVecSink::new(&mut tiny_buf, 0);
-        assert!(dec2.emit_insert_count_increment_into(&mut tiny).is_err());
-        let mut out_buf = Vec::new();
-        let mut sink = marbhttp_header_secure::BoundedVecSink::new(&mut out_buf, 16);
-        let inc = dec2.emit_insert_count_increment_into(&mut sink).unwrap();
+        let mut emit_cap = |cap| {
+            let mut b = Vec::new();
+            dec2.emit_insert_count_increment_into(&mut marbhttp_header_secure::BoundedVecSink::new(&mut b, cap)).map(|n| (n, b))
+        };
+        assert!(emit_cap(0).is_err());
+        let (inc, out_buf) = emit_cap(16).unwrap();
         assert!(inc > 0 && !out_buf.is_empty());
-        let mut empty_buf = Vec::new();
-        let mut sink_empty = marbhttp_header_secure::BoundedVecSink::new(&mut empty_buf, 16);
-        assert_eq!(dec2.emit_insert_count_increment_into(&mut sink_empty).unwrap(), 0);
+        assert_eq!(emit_cap(16).unwrap().0, 0);
     }
 
     #[test]
@@ -1615,37 +1470,31 @@ mod qpack_security {
 
     #[test]
     fn qpack_multi_slot_alternating_dyn_cache_and_invalidation() {
-        let mut enc = QpackEncoder::with_seed(4096, true, 0x5151);
-        let mut dec = QpackDecoder::with_seed(4096, 0, 0x5151);
+        let mut qp = qp_seed(4096, true, 0, 0x5151);
         let routes: [&[(&[u8], &[u8])]; 4] = [
             &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.example.com"), (b":path", b"/r0"), (b"x-route", b"zero")],
             &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"b.example.com"), (b":path", b"/r1"), (b"x-route", b"one")],
             &[(b":method", b"PUT"), (b":scheme", b"https"), (b":authority", b"c.example.com"), (b":path", b"/r2"), (b"x-route", b"two")],
             &[(b":method", b"DELETE"), (b":scheme", b"https"), (b":authority", b"d.example.com"), (b":path", b"/r3"), (b"x-route", b"three")],
         ];
-        let (mut enc_stream, mut blocks) = (Vec::new(), [Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+        let mut out = Vec::new();
         for _ in 0..3 {
-            for (i, hdrs) in routes.iter().enumerate() {
-                blocks[i].clear();
-                enc.encode_field_section(hdrs, &mut blocks[i], Some(&mut enc_stream));
-                crate::sync_enc_dec(&mut enc, &mut dec, &mut enc_stream);
+            for hdrs in routes {
+                out.clear();
+                qp.enc.encode_field_section(hdrs, &mut out, Some(&mut qp.es));
+                crate::sync_enc_dec(&mut qp.enc, &mut qp.dec, &mut qp.es);
             }
         }
-        let (mut sc, mut out) = (QpackScratch::new(), Vec::new());
         for round in 0..16 {
-            let idx = round % 4;
-            out.clear();
-            enc.encode_field_section(routes[idx], &mut out, None);
-            dec.decode_field_section(&out, &mut sc, 65_536).unwrap();
-            assert_eq!(sc.iter().collect::<Vec<_>>().as_slice(), routes[idx]);
+            qp.rt_eq(routes[round % 4], false);
         }
         // Mutate dynamic table and ensure decode cache invalidates cleanly.
         let extra: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"e.example.com"), (b":path", b"/mut"), (b"x-mutated", b"yes-new-entry")];
         out.clear();
-        enc.encode_field_section(extra, &mut out, Some(&mut enc_stream));
-        crate::sync_enc_dec(&mut enc, &mut dec, &mut enc_stream);
-        dec.decode_field_section(&out, &mut sc, 65_536).unwrap();
-        assert_eq!(sc.iter().collect::<Vec<_>>().as_slice(), extra);
+        qp.enc.encode_field_section(extra, &mut out, Some(&mut qp.es));
+        crate::sync_enc_dec(&mut qp.enc, &mut qp.dec, &mut qp.es);
+        qp.dec.decode_field_section(&out, &mut qp.sc, 65_536).unwrap();
+        hdrs_eq(&qp.sc, extra);
     }
 
     #[test]
@@ -1663,64 +1512,52 @@ mod qpack_security {
             ]
         }
         for cap in [0usize, 4096usize] {
-            let (mut enc, mut dec, mut es, mut wire, mut sc) = (QpackEncoder::with_seed(cap, true, 0x7777), QpackDecoder::with_seed(cap, 0, 0x7777), Vec::new(), Vec::new(), QpackScratch::new());
+            let (mut qp, mut wire) = (qp_seed(cap, true, 0, 0x7777), Vec::new());
             for i in 0..20usize {
                 let path = format!("/v2/items/{i:04}/details");
                 let hdrs = mk_mid(path.as_bytes());
                 wire.clear();
-                enc.encode_field_section(&hdrs, &mut wire, if cap > 0 { Some(&mut es) } else { None });
-                crate::sync_enc_dec(&mut enc, &mut dec, &mut es);
-                dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
-                assert_eq!(sc.iter().collect::<Vec<_>>().as_slice(), hdrs.as_slice());
-                let head = marbhttp_h3::validate_h3_request(&sc, &sec_cfg).unwrap();
-                assert_eq!(head.path(&sc), Some(path.as_bytes()));
+                qp.enc.encode_field_section(&hdrs, &mut wire, (cap > 0).then_some(&mut qp.es));
+                crate::sync_enc_dec(&mut qp.enc, &mut qp.dec, &mut qp.es);
+                qp.dec.decode_field_section(&wire, &mut qp.sc, 65_536).unwrap();
+                hdrs_eq(&qp.sc, &hdrs);
+                assert_eq!(marbhttp_h3::validate_h3_request(&qp.sc, &sec_cfg).unwrap().path(&qp.sc), Some(path.as_bytes()));
             }
-            wire.clear();
-            enc.encode_field_section(&mk_mid(b"/bad\r\npath"), &mut wire, None);
-            dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
-            assert!(marbhttp_h3::validate_h3_request(&sc, &sec_cfg).is_err());
+            qp.rt(&mk_mid(b"/bad\r\npath"), false);
+            assert!(marbhttp_h3::validate_h3_request(&qp.sc, &sec_cfg).is_err());
         }
     }
 
     #[test]
     fn qpack_long_literal_values_cache_roundtrip() {
-        let mut enc = QpackEncoder::with_seed(0, true, 0x9999);
-        let mut dec = QpackDecoder::with_seed(0, 0, 0x9999);
-        let v100 = "a".repeat(100);
-        let v192 = "b".repeat(192);
-        let v240 = "c".repeat(240);
+        let mut qp = qp_seed(0, true, 0, 0x9999);
+        let (v100, v192, v240) = ("a".repeat(100), "b".repeat(192), "c".repeat(240));
         let hdrs: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-security-policy", v100.as_bytes()), (b"x-long-192", v192.as_bytes()), (b"x-long-240", v240.as_bytes())];
-        let mut wire = Vec::new();
-        let mut sc = QpackScratch::new();
         for _ in 0..8 {
-            wire.clear();
-            enc.encode_field_section(hdrs, &mut wire, None);
-            dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
-            let got: Vec<(&[u8], &[u8])> = sc.iter().collect();
-            assert_eq!(got.as_slice(), hdrs);
+            qp.rt_eq(hdrs, false);
         }
     }
 
     #[test]
     fn qpack_val_wire_cache_and_deferred_inline_refcount_roundtrip() {
         for (cap, huff) in [(0usize, true), (0, false), (4096, true), (4096, false)] {
-            let (mut enc, mut dec, mut es, mut wire, mut sc) = (QpackEncoder::with_seed(cap, huff, 0x51d0), QpackDecoder::with_seed(cap, 4, 0x51d0), Vec::new(), Vec::new(), QpackScratch::new());
+            let (mut qp, mut wire) = (qp_seed(cap, huff, 4, 0x51d0), Vec::new());
             if cap > 0 {
-                enc.set_max_blocked_streams(4);
+                qp.enc.set_max_blocked_streams(4);
             }
             for i in 0..140usize {
                 let req_id = if i == 135 { "x".repeat(64) } else { format!("req-{:04x}", i % 64) };
                 let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example.com"), (b":path", b"/v1/items"), (b"x-request-id", req_id.as_bytes())];
                 wire.clear();
-                enc.encode_field_section_for_stream((i as u64) * 4, hdrs, &mut wire, if cap > 0 { Some(&mut es) } else { None });
-                crate::sync_enc_dec(&mut enc, &mut dec, &mut es);
-                dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
-                assert_eq!(sc.iter().collect::<Vec<_>>().as_slice(), hdrs);
+                qp.enc.encode_field_section_for_stream((i as u64) * 4, hdrs, &mut wire, (cap > 0).then_some(&mut qp.es));
+                crate::sync_enc_dec(&mut qp.enc, &mut qp.dec, &mut qp.es);
+                qp.dec.decode_field_section(&wire, &mut qp.sc, 65_536).unwrap();
+                hdrs_eq(&qp.sc, hdrs);
                 if wire.first().is_some_and(|&b| b != 0) {
-                    enc.apply_decoder_instruction(QpackDecoderInstruction::SectionAck((i as u64) * 4)).unwrap();
+                    qp.enc.apply_decoder_instruction(QpackDecoderInstruction::SectionAck((i as u64) * 4)).unwrap();
                 }
             }
-            assert_eq!(enc.unacked_section_count(), 0);
+            assert_eq!(qp.enc.unacked_section_count(), 0);
         }
         // Deferred inline refcounting: 1 -> 2 -> 1 -> spill -> ack -> cancel.
         let (mut enc, mut es, mut wire) = (QpackEncoder::with_seed(4096, true, 0x51d1), Vec::new(), Vec::new());
@@ -1854,31 +1691,25 @@ mod qpack_security {
 
     #[test]
     fn p2_fdeb63ea_non_spilled_max_field_section_size_enforced() {
-        let mut enc = QpackEncoder::with_seed(0, true, 0x9922);
-        let mut dec = QpackDecoder::with_seed(0, 0, 0x9922);
-        let mut sc = QpackScratch::new();
-
+        let mut qp = qp_seed(0, true, 0, 0x9922);
+        let mut wire = Vec::new();
+        let mut run = |id: &[u8], check_tight: bool| {
+            let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"size.example"), (b":path", b"/item/1"), (b"x-req-id", id)];
+            wire.clear();
+            qp.enc.encode_field_section(hdrs, &mut wire, None);
+            if check_tight {
+                let exact: usize = hdrs.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
+                assert_eq!(qp.dec.decode_field_section(&wire, &mut qp.sc, exact - 1), Err(H3Error::FieldSectionTooLarge));
+                assert!(qp.dec.decode_field_section(&wire, &mut qp.sc, exact).is_ok());
+            } else {
+                assert!(qp.dec.decode_field_section(&wire, &mut qp.sc, 65_536).is_ok());
+            }
+        };
         // 1) decode_static_literal_miss non-spilled return path (fits inline <= 16 hdrs).
-        let hdrs1: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"size.example"), (b":path", b"/item/1"), (b"x-req-id", b"req-0001")];
-        let exact_size1: usize = hdrs1.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
-        let mut wire1 = Vec::new();
-        enc.encode_field_section(hdrs1, &mut wire1, None);
-        assert_eq!(dec.decode_field_section(&wire1, &mut sc, exact_size1 - 1), Err(H3Error::FieldSectionTooLarge));
-        assert!(dec.decode_field_section(&wire1, &mut sc, exact_size1).is_ok());
-
-        // 2) decode_static_template_hit non-spilled return path:
-        // Warm prefix template with 2 requests differing only in x-req-id, then feed 3rd with tight max_size.
-        let hdrs2: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"size.example"), (b":path", b"/item/1"), (b"x-req-id", b"req-0002")];
-        let mut wire2 = Vec::new();
-        enc.encode_field_section(hdrs2, &mut wire2, None);
-        assert!(dec.decode_field_section(&wire2, &mut sc, 65_536).is_ok());
-
-        let hdrs3: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"size.example"), (b":path", b"/item/1"), (b"x-req-id", b"req-0003-longer")];
-        let exact_size3: usize = hdrs3.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
-        let mut wire3 = Vec::new();
-        enc.encode_field_section(hdrs3, &mut wire3, None);
-        assert_eq!(dec.decode_field_section(&wire3, &mut sc, exact_size3 - 1), Err(H3Error::FieldSectionTooLarge));
-        assert!(dec.decode_field_section(&wire3, &mut sc, exact_size3).is_ok());
+        run(b"req-0001", true);
+        // 2) decode_static_template_hit non-spilled return path: warm prefix template, then tight max_size.
+        run(b"req-0002", false);
+        run(b"req-0003-longer", true);
     }
 
     #[test]
@@ -1964,14 +1795,13 @@ mod qpack_security {
 
         // 2. Encoder stream errors on QpackDecoder.
         let mut dec = QpackDecoder::with_seed(256, 4, 0x2222);
-        // SetDynamicTableCapacity > max_table_capacity (256) -> QpackTableCapacityExceeded.
-        let mut bad_cap = Vec::new();
-        marbhttp_h3::encode_encoder_instruction(&marbhttp_h3::QpackEncoderInstruction::SetDynamicTableCapacity(512), false, &mut bad_cap);
-        assert_eq!(dec.feed_encoder_stream(&bad_cap), Err(H3Error::QpackTableCapacityExceeded));
-        // Duplicate with empty table -> QpackEncoderStreamError.
-        let mut bad_dup = Vec::new();
-        marbhttp_h3::encode_encoder_instruction(&marbhttp_h3::QpackEncoderInstruction::Duplicate(0), false, &mut bad_dup);
-        assert_eq!(dec.feed_encoder_stream(&bad_dup), Err(H3Error::QpackEncoderStreamError));
+        let enc_inst = |inst| {
+            let mut b = Vec::new();
+            marbhttp_h3::encode_encoder_instruction(&inst, false, &mut b);
+            b
+        };
+        assert_eq!(dec.feed_encoder_stream(&enc_inst(marbhttp_h3::QpackEncoderInstruction::SetDynamicTableCapacity(512))), Err(H3Error::QpackTableCapacityExceeded));
+        assert_eq!(dec.feed_encoder_stream(&enc_inst(marbhttp_h3::QpackEncoderInstruction::Duplicate(0))), Err(H3Error::QpackEncoderStreamError));
 
         // 3. Field section decompression failures on QpackDecoder.
         let mut sc = QpackScratch::new();
@@ -2000,14 +1830,18 @@ mod qpack_security {
         req_head.headers_mut().append(b"x-public-tag", b"cacheable-tag-v1").unwrap();
         req_head.headers_mut().append_sensitive(b"x-custom-secret", b"super-secret-value-999").unwrap();
 
-        for sid in [0u64, 4u64] {
-            let (mut req_wire, mut enc_wire) = (Vec::new(), Vec::new());
-            cli.encode_request_head(sid, &req_head, b"https", Some(b"api.example"), &mut req_wire, Some(&mut enc_wire)).unwrap();
-            if !enc_wire.is_empty() {
-                srv.feed_qpack_encoder_stream(&enc_wire).unwrap();
+        let send_req = |c: &mut H3Connection, s: &mut H3Connection, sid: u64, head: &RequestHead, auth: &[u8]| {
+            let (mut wire, mut enc) = (Vec::new(), Vec::new());
+            c.encode_request_head(sid, head, b"https", Some(auth), &mut wire, Some(&mut enc)).unwrap();
+            if !enc.is_empty() {
+                s.feed_qpack_encoder_stream(&enc).unwrap();
             }
-            assert_no_dyn(&cli, b"x-custom-secret");
-            let (H3Event::RequestHeaders { .. }, _) = srv.feed_request_frame(sid, &req_wire, true).unwrap() else { panic!("expected RequestHeaders") };
+            assert_no_dyn(c, b"x-custom-secret");
+            let (H3Event::RequestHeaders { .. }, _) = s.feed_request_frame(sid, &wire, true).unwrap() else { panic!("expected RequestHeaders") };
+        };
+
+        for sid in [0u64, 4u64] {
+            send_req(&mut cli, &mut srv, sid, &req_head, b"api.example");
             let sc = srv.header_scratch();
             assert!(is_ni(sc, b"x-custom-secret") && !is_ni(sc, b"x-public-tag"));
             let decoded_map = sc.to_header_map().unwrap();
@@ -2017,13 +1851,7 @@ mod qpack_security {
             let (mut proxy_cli, mut upstream) = exchange_ctrl(cfg);
             let mut fwd_head = RequestHead::new(b"GET", b"/vault").unwrap();
             *fwd_head.headers_mut() = decoded_map;
-            let (mut fwd_wire, mut fwd_enc) = (Vec::new(), Vec::new());
-            proxy_cli.encode_request_head(0, &fwd_head, b"https", Some(b"upstream.example"), &mut fwd_wire, Some(&mut fwd_enc)).unwrap();
-            if !fwd_enc.is_empty() {
-                upstream.feed_qpack_encoder_stream(&fwd_enc).unwrap();
-            }
-            assert_no_dyn(&proxy_cli, b"x-custom-secret");
-            let (H3Event::RequestHeaders { .. }, _) = upstream.feed_request_frame(0, &fwd_wire, true).unwrap() else { panic!("expected upstream RequestHeaders") };
+            send_req(&mut proxy_cli, &mut upstream, 0, &fwd_head, b"upstream.example");
             assert!(is_ni(upstream.header_scratch(), b"x-custom-secret"));
         }
 
