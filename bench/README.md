@@ -89,6 +89,9 @@ bash bench/verify/fetch_official_corpora.sh --dir /tmp/mh_corpora
 # non-BMI AVX2, proto_harness + C-ABI oracle, live h2spec against proto_harness --h2-tcp-server
 # when h2spec is installed, auto-detects optional tools, and prints a [PASS]/[SKIP] summary table)
 bash bench/verify/run_security_verify.sh
+
+# ByteSink multi-sink `.text` monomorphization regression check (1 sink `Vec<u8>` vs 3 sinks: `Vec<u8>`, `SliceSink`, `WrapperSink`)
+bash bench/verify/check_bytesink_bloat.sh
 ```
 
 ### Full Verification Tooling Matrix (`bench/verify/run_security_verify.sh`)
