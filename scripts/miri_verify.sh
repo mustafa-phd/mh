@@ -174,9 +174,11 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         crc32_adler32_identity_codec_and_decompression_guard_no_std \
         ndjson_and_json_seq_no_std_streaming_bom_and_all_errors
     run_miri "marbhttp-body/streaming_codecs_alloc" --no-default-features --features alloc -p marbhttp-body --test streaming_codecs -- \
+        crc32_adler32_identity_codec_and_decompression_guard_no_std \
         alloc_tests::deflate_zlib_gzip_reference_vectors_headers_trailing_and_zero_out_slice \
         alloc_tests::gzip_bombs_header_dos_multimember_and_codec_body_trailers_and_trailing \
-        alloc_tests::multipart_constraints_256_rules_and_body_builder_roundtrips
+        alloc_tests::multipart_constraints_256_rules_and_body_builder_roundtrips \
+        alloc_tests::streaming_encoders_all_levels_dynamic_huffman_stored_fallback_and_crc32_lengths
     run_miri "marbhttp-body/streaming_codecs_std" -p marbhttp-body --test streaming_codecs -- \
         std_tests::form_sse_and_ndjson_std_reader_writer_roundtrips \
         std_tests::codec_reader_writer_bombs_stalled_cap_multimember_and_trailing_bytes
@@ -198,6 +200,9 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         secure_ndjson_config_defaults_and_utf8_enforcement \
         body_timeout_guard_and_timeout_body_no_std_and_clock_reads
     run_miri "marbhttp-body-secure/streaming_secure_alloc" --no-default-features --features alloc -p marbhttp-body-secure --test streaming_secure -- \
+        compiled_allowlist_small_slice_fast_path_and_secure_sse_retry \
+        secure_ndjson_config_defaults_and_utf8_enforcement \
+        body_timeout_guard_and_timeout_body_no_std_and_clock_reads \
         secure_multipart_body_builder_reexport_works
     run_miri "marbhttp-body-secure/streaming_secure_std" -p marbhttp-body-secure --test streaming_secure -- \
         std_secure_tests::secure_writers_ndjson_decompression_caps_and_std_timeout_body
@@ -215,8 +220,12 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-h2/api_gaps_quick" --no-default-features -p marbhttp-h2 --test api_gaps -- \
         split_push_promise_with_continuation_hpack_sync
     run_miri "marbhttp-h2/hpack_quick" --no-default-features -p marbhttp-h2 --test hpack -- \
+        dynamic_table_set_max_size_and_decoder_protocol_max_table_size \
+        hpack_decode_mixed_literal_before_dynamic_indexed \
         hpack_encode_never_indexed_flushes_pending_dynamic_table_size_updates \
-        hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks
+        hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks \
+        hpack_stale_lazy_flags_reset_across_all_decode_paths \
+        hpack_tx_pending_wraparound_clears_real_table_and_rolls_back_atomically
     run_miri "marbhttp-h2/h2c_quick" --no-default-features -p marbhttp-h2 --test h2c -- \
         static_table_single_rodata_buffer_and_fused_h2c_settings
     run_miri "marbhttp-h2/suite_quick" --no-default-features -p marbhttp-h2 --test suite -- \
@@ -227,9 +236,14 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         server_push_disabled_by_default_for_security \
         server_push_full_e2e_get_head_info_data_trailers
     run_miri "marbhttp-h3/qpack_quick" --no-default-features -p marbhttp-h3 --test qpack -- \
+        qpack_security::p0_provenance_lane_overflow_17_to_24_headers_all_fast_paths \
         qpack_security::qpack_cache_detects_single_byte_diff_beyond_byte_40 \
         qpack_security::qpack_decode_inline_spill_preserves_validation_provenance \
-        qpack_security::qpack_single_pass_encoder_transactional_rollback_and_post_base_roundtrip
+        qpack_security::qpack_multi_slot_alternating_dyn_cache_and_invalidation \
+        qpack_security::qpack_ric_nonzero_rejects_crlf_in_literal_method_and_scheme \
+        qpack_security::qpack_single_pass_encoder_transactional_rollback_and_post_base_roundtrip \
+        security::p0_dyn_name_ref_literal_rejects_smuggled_values_and_path \
+        security::p1b_encoder_backpressure_prevents_unflushed_dynamic_references
     run_miri "marbhttp-h3/conn_quick" --no-default-features -p marbhttp-h3 --test conn -- \
         api_parity::settings_supports_64_unknown_entries_and_rejects_duplicates_and_overflow \
         api_parity::quic_lifecycle_rejects_packet_number_above_max_varint \
@@ -275,8 +289,10 @@ if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body-secure/alloc" --no-default-features --features alloc -p marbhttp-body-secure --lib --tests
     run_miri "marbhttp-body-secure/std" -p marbhttp-body-secure --lib --tests
     run_miri "marbhttp-h2" --no-default-features -p marbhttp-h2 --lib --tests
+    run_miri "marbhttp-h2/alloc" --no-default-features --features alloc -p marbhttp-h2 --lib --tests
     run_miri "marbhttp-h2/std" -p marbhttp-h2 --lib --tests
     run_miri "marbhttp-h3" --no-default-features -p marbhttp-h3 --lib --tests
+    run_miri "marbhttp-h3/alloc" --no-default-features --features alloc -p marbhttp-h3 --lib --tests
     run_miri "marbhttp-h3/std" -p marbhttp-h3 --lib --tests
 fi
 

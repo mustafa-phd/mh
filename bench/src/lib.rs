@@ -3416,6 +3416,14 @@ pub mod diff_oracle {
             if guard.record(buf.len(), buf.len()).is_ok() {
                 ceq("DecompressionGuard counters", &(guard.in_bytes(), guard.out_bytes()), &(buf.len() as u64, buf.len() as u64))?;
             }
+            let tight_gcfg = DecompressionGuardConfig::new().with_max_output_bytes(64).with_max_expansion_ratio(2).with_ratio_grace_bytes(8);
+            let mut rguard = DecompressionGuard::new(tight_gcfg);
+            ensure!(rguard.record(1, 11) == Err(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard ratio check");
+            ensure!(rguard.latched_error() == Some(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard ratio latch");
+            ensure!(rguard.record(100, 1) == Err(marbhttp_body::codec::CodecError::ExpansionRatioExceeded), "DecompressionGuard latch persists");
+            rguard.reset();
+            ensure!(rguard.latched_error().is_none() && rguard.in_bytes() == 0 && rguard.out_bytes() == 0, "DecompressionGuard reset");
+            ensure!(rguard.record(65, 65) == Err(marbhttp_body::codec::CodecError::DecompressedTooLarge), "DecompressionGuard max_output_bytes");
             let mut id_r = CodecReader::<_, _, 32>::new(
                 Cursor::new(buf),
                 BoundedDecoder::new(IdentityCodec::new(), DecompressionGuardConfig::new().with_max_output_bytes(buf.len().saturating_add(64) as u64).with_max_expansion_ratio(100).with_ratio_grace_bytes(64)),
@@ -3852,7 +3860,10 @@ pub mod diff_oracle {
             HpackEncoder::new(0).encode_into(&refs, &mut eb);
             dbg(HpackDecoder::default().decode_into(&eb, &mut sc2, 65_536))?;
             ceq("hpack static rt", &pairs, &hpack_pairs(&sc2))?;
-            for _ in 0..2 {
+            for step in 0..3 {
+                if step == 2 {
+                    enc.set_max_table_size(128);
+                }
                 eb.clear();
                 enc.encode_into(&refs, &mut eb);
                 dbg(dec2.decode_into(&eb, &mut sc2, 65_536))?;
@@ -4093,7 +4104,8 @@ pub mod diff_oracle {
             QpackEncoder::new(0, true).encode_field_section(&refs, &mut eb, None);
             dbg(dec2.decode_field_section(&eb, &mut sc2, 65_536))?;
             ceq("qpack rt", &pairs, &qpack_pairs(&sc2))?;
-            QpackEncoder::new(4096, true).encode_field_section(&refs, &mut db, Some(&mut es));
+            let mut qenc_dyn = QpackEncoder::new(4096, true);
+            qenc_dyn.encode_field_section(&refs, &mut db, Some(&mut es));
             match dbg(bdec_rt.decode_field_section_or_block(8, &db, &mut sc_blk, 65_536))? {
                 QpackDecodeStatus::Decoded(_) => ceq("qpack blk immediate", &pairs, &qpack_pairs(&sc_blk))?,
                 QpackDecodeStatus::Blocked { .. } => {
@@ -4106,6 +4118,12 @@ pub mod diff_oracle {
             }
             dbg(ddyn.feed_encoder_stream(&es).and_then(|_| ddyn.decode_field_section(&db, &mut sc2, 65_536)))?;
             ceq("qpack dyn rt", &pairs, &qpack_pairs(&sc2))?;
+            es.clear();
+            db.clear();
+            qenc_dyn.set_max_table_capacity(128, Some(&mut es));
+            qenc_dyn.encode_field_section(&refs, &mut db, Some(&mut es));
+            dbg(ddyn.feed_encoder_stream(&es).and_then(|_| ddyn.decode_field_section(&db, &mut sc2, 65_536)))?;
+            ceq("qpack dyn shrink rt", &pairs, &qpack_pairs(&sc2))?;
         }
         static QPACK_WARM: std::sync::OnceLock<(Vec<u8>, Vec<u8>, QpackDecoder)> = std::sync::OnceLock::new();
         let (ws, wb, warm_dec) = QPACK_WARM.get_or_init(|| {
