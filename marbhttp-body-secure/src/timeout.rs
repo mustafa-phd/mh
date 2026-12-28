@@ -239,6 +239,7 @@ impl BodyTimeoutGuard {
 }
 
 /// Error returned by [`TimeoutBody`], distinguishing inner body errors from slow-body timeout violations.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TimeoutBodyError<E> {
     /// Error propagated from the wrapped [`Body`].

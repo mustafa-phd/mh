@@ -344,7 +344,7 @@ static DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 
 static DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
 #[cfg(feature = "alloc")]
-static CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+static CL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 #[cfg(feature = "alloc")]
 #[inline(always)]
@@ -1083,7 +1083,7 @@ mod inflate {
                     let Some(v) = self.take_bits(3) else {
                         return Ok(false);
                     };
-                    let idx = CL_ORDER[usize::from(self.cl_idx)];
+                    let idx = usize::from(CL_ORDER[usize::from(self.cl_idx)]);
                     self.ensure_dyn_tables().cl_lens[idx] = v as u8;
                     self.cl_idx += 1;
                 }
@@ -2440,7 +2440,7 @@ mod deflate {
                     cl_lens[other] = 1;
                 }
                 hclen = 19;
-                while hclen > 4 && cl_lens[CL_ORDER[hclen - 1]] == 0 {
+                while hclen > 4 && cl_lens[usize::from(CL_ORDER[hclen - 1])] == 0 {
                     hclen -= 1;
                 }
                 let mut db = 3u64 + 14 + (hclen as u64) * 3 + extra_bits;
@@ -2501,7 +2501,7 @@ mod deflate {
                 bw.put_bits((hdist - 1) as u32, 5);
                 bw.put_bits((hclen - 4) as u32, 4);
                 for &ord in &CL_ORDER[..hclen] {
-                    bw.put_bits(u32::from(cl_lens[ord]), 3);
+                    bw.put_bits(u32::from(cl_lens[usize::from(ord)]), 3);
                 }
                 for &(sym, extra) in &rle[..rle_len] {
                     let s = usize::from(sym);

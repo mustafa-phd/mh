@@ -100,25 +100,45 @@ impl SecureSseEncoder {
         (self.event_fields, self.event_bytes) = (self.event_fields + 1, self.event_bytes + line_len);
         Ok(n)
     }
-    #[doc = "Writes a `data:` payload, splitting multi-line input and enforcing line, event, and stream limits."]
-    pub fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SseError> {
+    #[inline(never)]
+    fn data_dyn(&mut self, data: &[u8], out: &mut dyn ByteSink) -> Result<usize, SseError> {
         self.inner.data_checked(data, &self.config.inner, &mut self.event_fields, &mut self.event_bytes, out)
     }
-    #[doc = "Writes an `event: <type>\\n` line after validating limits and rejecting CR/LF/NUL."]
-    pub fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SseError> {
+    #[doc = "Writes a `data:` payload, splitting multi-line input and enforcing line, event, and stream limits."]
+    #[inline(always)]
+    pub fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SseError> {
+        self.data_dyn(data, &mut crate::DynSink(out))
+    }
+    #[inline(never)]
+    fn event_dyn(&mut self, event_type: &[u8], out: &mut dyn ByteSink) -> Result<usize, SseError> {
         self.write_checked_field(7usize.saturating_add(event_type.len()), |e| e.event(event_type, out))
     }
-    #[doc = "Writes an `id: <id>\\n` line after validating limits and rejecting CR/LF/NUL."]
-    pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SseError> {
+    #[doc = "Writes an `event: <type>\\n` line after validating limits and rejecting CR/LF/NUL."]
+    #[inline(always)]
+    pub fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SseError> {
+        self.event_dyn(event_type, &mut crate::DynSink(out))
+    }
+    #[inline(never)]
+    fn id_dyn(&mut self, id: &[u8], out: &mut dyn ByteSink) -> Result<usize, SseError> {
         self.write_checked_field(4usize.saturating_add(id.len()), |e| e.id(id, out))
     }
-    #[doc = "Writes a `retry: <millis>\\n` line after validating limits."]
-    pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SseError> {
+    #[doc = "Writes an `id: <id>\\n` line after validating limits and rejecting CR/LF/NUL."]
+    #[inline(always)]
+    pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SseError> {
+        self.id_dyn(id, &mut crate::DynSink(out))
+    }
+    #[inline(never)]
+    fn retry_dyn(&mut self, millis: u64, out: &mut dyn ByteSink) -> Result<usize, SseError> {
         let n = marbhttp_header_secure::_swar::u64_dec_len(millis) as usize;
         self.write_checked_field(7 + n, |e| e.retry_with_len(millis, n, out))
     }
-    #[doc = "Writes a `: <text>\\n` comment line after validating limits and rejecting CR/LF/NUL."]
-    pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SseError> {
+    #[doc = "Writes a `retry: <millis>\\n` line after validating limits."]
+    #[inline(always)]
+    pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SseError> {
+        self.retry_dyn(millis, &mut crate::DynSink(out))
+    }
+    #[inline(never)]
+    fn comment_dyn(&mut self, text: &[u8], out: &mut dyn ByteSink) -> Result<usize, SseError> {
         let (c, line_len, comment_len) = (self.config.inner, if text.is_empty() { 1 } else { 2usize.saturating_add(text.len()) }, if text.is_empty() { 0 } else { 1usize.saturating_add(text.len()) });
         let next_c = self.comment_bytes.saturating_add(comment_len);
         bail_if!(line_len > c.max_line_bytes, SseError::LineTooLong);
@@ -128,25 +148,44 @@ impl SecureSseEncoder {
         self.comment_bytes = next_c;
         Ok(n)
     }
-    #[doc = "Writes a keep-alive ping comment (`:\\n`) enforcing line and stream limits."]
-    pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
+    #[doc = "Writes a `: <text>\\n` comment line after validating limits and rejecting CR/LF/NUL."]
+    #[inline(always)]
+    pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SseError> {
+        self.comment_dyn(text, &mut crate::DynSink(out))
+    }
+    #[inline(never)]
+    fn keep_alive_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, SseError> {
         bail_if!(1 > self.config.inner.max_line_bytes, SseError::LineTooLong);
         self.check_stream(2)?;
         self.inner.keep_alive(out)
     }
-    #[doc = "Writes the blank event-dispatch line (`\\n`) and resets per-event counters."]
-    pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
+    #[doc = "Writes a keep-alive ping comment (`:\\n`) enforcing line and stream limits."]
+    #[inline(always)]
+    pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
+        self.keep_alive_dyn(&mut crate::DynSink(out))
+    }
+    #[inline(never)]
+    fn end_event_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, SseError> {
         self.check_stream(1)?;
         let n = self.inner.end_event(out)?;
         (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0);
         Ok(n)
     }
-    #[doc = "Atomically encodes a complete structured [`SseEvent`] enforcing all [`SecureSseConfig`] line, field, event, comment, and stream limits."]
-    #[inline]
-    pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> {
+    #[doc = "Writes the blank event-dispatch line (`\\n`) and resets per-event counters."]
+    #[inline(always)]
+    pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
+        self.end_event_dyn(&mut crate::DynSink(out))
+    }
+    #[inline(never)]
+    fn encode_event_dyn(&mut self, ev: &SseEvent<'_>, out: &mut dyn ByteSink) -> Result<usize, SseError> {
         let n = self.inner.encode_event_checked(ev, &self.config.inner, self.event_fields, self.event_bytes, self.comment_bytes, out)?;
         (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0);
         Ok(n)
+    }
+    #[doc = "Atomically encodes a complete structured [`SseEvent`] enforcing all [`SecureSseConfig`] line, field, event, comment, and stream limits."]
+    #[inline(always)]
+    pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> {
+        self.encode_event_dyn(ev, &mut crate::DynSink(out))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureSseWriter`]."]

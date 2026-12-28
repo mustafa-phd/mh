@@ -166,50 +166,70 @@ impl SecureMultipartEncoder {
         f(&mut self.inner, check_part_policy, self.strict_no_underscores, self.max_header_name)
     }
     crate::delegate_methods!(inner => const boundary(&self) -> &[u8] : "Returns the validated boundary bytes."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; const is_finished(&self) -> bool : "Returns `true` once [`Self::finish`] has emitted the closing `--boundary--\\r\\n`."; const content_type_len(&self) -> usize : "Returns the exact byte length of the formatted `multipart/form-data; boundary=...` header value."; mut reset(&mut self) -> () : "Resets the encoder for reuse with the same boundary and policy.";);
-    #[doc = "Writes the `multipart/form-data; boundary=...` `Content-Type` header value into `out`."]
-    #[inline]
-    pub fn write_content_type<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, MultipartError> {
+    #[inline(never)]
+    fn write_content_type_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, MultipartError> {
         self.check_boundary()?;
         self.inner.write_content_type(out)
     }
+    #[doc = "Writes the `multipart/form-data; boundary=...` `Content-Type` header value into `out`."]
+    #[inline(always)]
+    pub fn write_content_type<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, MultipartError> {
+        self.write_content_type_dyn(&mut crate::DynSink(out))
+    }
     #[doc = "Starts a generic multipart part after validating every header against the security policy."]
+    #[inline(always)]
     pub fn start_part<'a, S: ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> {
-        self.with_policy(|enc, chk, u, m| enc.start_part_checked(headers, out, |n, has_us, ok| chk(n, has_us, ok, u, m)))
+        let mut sink = crate::DynSink(out);
+        self.with_policy(|enc, chk, u, m| enc.start_part_checked(headers, &mut sink as &mut dyn ByteSink, |n, has_us, ok| chk(n, has_us, ok, u, m)))
     }
     #[doc = "Starts a `multipart/form-data` part after validating any extra headers against the security policy."]
+    #[inline(always)]
     pub fn start_form_part<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, MultipartError> {
-        self.with_policy(|enc, chk, u, m| enc.start_form_part_checked(name, filename, content_type, extra_headers, out, |n, has_us, ok| chk(n, has_us, ok, u, m)))
+        let mut sink = crate::DynSink(out);
+        self.with_policy(|enc, chk, u, m| enc.start_form_part_checked(name, filename, content_type, extra_headers, &mut sink as &mut dyn ByteSink, |n, has_us, ok| chk(n, has_us, ok, u, m)))
     }
     #[doc = "Starts a `multipart/form-data` part, safely escaping `\"` and `\\` in `name` and `filename`, after validating any extra headers against the security policy."]
+    #[inline(always)]
     pub fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, MultipartError> {
-        self.with_policy(|enc, chk, u, m| enc.start_form_part_escaped_checked(name, filename, content_type, extra_headers, out, |n, has_us, ok| chk(n, has_us, ok, u, m)))
+        let mut sink = crate::DynSink(out);
+        self.with_policy(|enc, chk, u, m| enc.start_form_part_escaped_checked(name, filename, content_type, extra_headers, &mut sink as &mut dyn ByteSink, |n, has_us, ok| chk(n, has_us, ok, u, m)))
     }
     #[doc = "Starts a `multipart/form-data` part emitting an RFC 8187 `filename*=UTF-8''...` parameter after validating any extra headers against the security policy."]
+    #[inline(always)]
     pub fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, MultipartError> {
-        self.with_policy(|enc, chk, u, m| enc.start_form_part_utf8_checked(name, filename_utf8, content_type, extra_headers, out, |n, has_us, ok| chk(n, has_us, ok, u, m)))
+        let mut sink = crate::DynSink(out);
+        self.with_policy(|enc, chk, u, m| enc.start_form_part_utf8_checked(name, filename_utf8, content_type, extra_headers, &mut sink as &mut dyn ByteSink, |n, has_us, ok| chk(n, has_us, ok, u, m)))
     }
-    #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range`."]
-    #[inline]
-    pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, MultipartError> {
+    #[inline(never)]
+    fn start_byterange_part_dyn(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut dyn ByteSink) -> Result<usize, MultipartError> {
         self.check_boundary()?;
         self.inner.start_byterange_part(content_type, start, end, total, out)
+    }
+    #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range`."]
+    #[inline(always)]
+    pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, MultipartError> {
+        self.start_byterange_part_dyn(content_type, start, end, total, &mut crate::DynSink(out))
     }
     #[doc = "Writes part payload bytes directly into `out`."]
     #[inline]
     pub fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, MultipartError> {
         self.inner.write_body(data, out)
     }
-    #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`."]
-    #[inline]
-    pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, MultipartError> {
+    #[inline(never)]
+    fn finish_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, MultipartError> {
         self.check_boundary()?;
         self.inner.finish(out)
+    }
+    #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`."]
+    #[inline(always)]
+    pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, MultipartError> {
+        self.finish_dyn(&mut crate::DynSink(out))
     }
     #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/form-data` payload."]
     #[inline(always)]

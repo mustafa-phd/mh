@@ -70,10 +70,14 @@ impl SecureFormEncoder {
         Self { inner: FormEncoder::new(), config }
     }
     crate::delegate_methods!(inner => const fields_written(&self) -> usize : "Returns the number of fields written so far."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; mut reset(&mut self) -> () : "Resets the encoder for reuse while preserving policy.";);
-    #[doc = "Validates `(name, value)` against [`SecureFormConfig`] and encodes the pair atomically into `out`."]
-    #[inline]
-    pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
+    #[inline(never)]
+    fn field_dyn(&mut self, name: &[u8], value: &[u8], out: &mut dyn ByteSink) -> Result<usize, FormError> {
         self.inner.field_checked(name, value, &self.config.inner, out)
+    }
+    #[doc = "Validates `(name, value)` against [`SecureFormConfig`] and encodes the pair atomically into `out`."]
+    #[inline(always)]
+    pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
+        self.field_dyn(name, value, &mut crate::DynSink(out))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureFormWriter`]."]
