@@ -242,6 +242,10 @@ impl PrioritySpec {
     }
 }
 impl Setting {
+    #[inline(always)]
+    pub(crate) const fn from_bytes(b: &[u8; 6]) -> Self {
+        Self { id: SettingId::from_u16(u16::from_be_bytes([b[0], b[1]])), value: u32::from_be_bytes([b[2], b[3], b[4], b[5]]) }
+    }
     #[doc = "Validates this setting's value according to RFC 9113 §6.5.2, RFC 8441 §3, and RFC 9218 §5."]
     #[inline]
     pub const fn validate(&self) -> Result<(), H2Error> {
@@ -271,7 +275,7 @@ impl Iterator for SettingsIter<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         let (c, rest) = self.payload.split_first_chunk::<6>()?;
         self.payload = rest;
-        let s = Setting { id: SettingId::from_u16(u16::from_be_bytes([c[0], c[1]])), value: be_u32(&c[2..6]) };
+        let s = Setting::from_bytes(c);
         Some(s.validate().map(|()| s))
     }
 }

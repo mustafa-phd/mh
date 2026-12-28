@@ -120,7 +120,7 @@ impl PriorityScheduler {
         }
         loop {
             let (mut picked, mut blocked_any) = (None, false);
-            let sid = self.inner.select_next(|sid| match conn.stream_sched_info(sid) {
+            let res = self.inner.pop_or_rotate_next(requeue_if_incremental, |sid, _| match conn.stream_sched_info(sid) {
                 Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) => {
                     if send_win <= 0 {
                         blocked_any = true;
@@ -135,17 +135,14 @@ impl PriorityScheduler {
             if blocked_any {
                 self.last_window_epoch = epoch;
             }
-            let (sid, prio) = (sid?, picked?);
+            let ((sid, stored), prio) = (res?, picked?);
             let nu = prio.urgency.min(7);
-            let stored = self.inner.priority(sid);
-            if stored.is_some_and(|sp| sp.urgency != nu) {
-                let _ = self.inner.reprioritize(sid, prio);
+            if stored.urgency != nu {
+                self.inner.push(sid, prio);
                 continue;
             }
-            if !requeue_if_incremental {
-                let _ = self.inner.remove(sid);
-            } else if stored.is_some_and(|sp| sp.incremental != prio.incremental) {
-                let _ = self.inner.reprioritize(sid, prio);
+            if requeue_if_incremental && stored.incremental != prio.incremental {
+                self.inner.push(sid, prio);
                 if prio.incremental {
                     let _ = self.inner.next_stream();
                 }
@@ -627,13 +624,15 @@ impl StreamTable {
             let s = ov.last_slot;
             return Some((s, &mut ov.entries[(s as usize) - INLINE_SLOTS]));
         }
-        if ov.dir.is_empty() && !ov.entries.is_empty() {
-            if ov.sorted
-                && let Some(idx) = Self::sorted_entry_idx(ov, sid)
-            {
+        if ov.dir.is_empty() {
+            if ov.sorted {
+                let idx = Self::sorted_entry_idx(ov, sid)?;
                 let s = (INLINE_SLOTS + idx) as u32;
                 (ov.last_sid, ov.last_slot) = (sid, s);
                 return Some((s, &mut ov.entries[idx]));
+            }
+            if ov.entries.is_empty() {
+                return None;
             }
             ov.rebuild_dir(count * 4, hash_seed);
         }

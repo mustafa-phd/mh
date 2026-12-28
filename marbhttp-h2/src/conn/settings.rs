@@ -378,7 +378,7 @@ impl H2Connection {
         };
         let (mut ext_buf, mut ext_n) = ([(0u16, 0u32); MAX_SETTINGS_PARAMS], 0usize);
         for c in payload.as_chunks::<6>().0 {
-            let s = Setting { id: SettingId::from_u16(u16::from_be_bytes([c[0], c[1]])), value: u32::from_be_bytes([c[2], c[3], c[4], c[5]]) };
+            let s = Setting::from_bytes(c);
             if let Err(e) = s.validate() {
                 self.last_consumed_frame_len = 0;
                 return Err(e);

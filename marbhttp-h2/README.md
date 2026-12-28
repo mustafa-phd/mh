@@ -149,10 +149,11 @@ assert_eq!((info.status, resp.status, end_stream), (103, 200, false));
 
 ## Tests
 
-Integration suites live in `tests/api_gaps.rs`, `tests/capsule.rs`,
-`tests/conn.rs`, `tests/extensions.rs`, `tests/h2c.rs`, `tests/hpack.rs`,
-`tests/lifecycle.rs`, `tests/sched.rs`, `tests/server_push.rs`, and
-`tests/suite.rs` (run `cargo test -p marbhttp-h2` and
+Integration suites live in `tests/suite/api_gaps.rs`, `tests/suite/capsule.rs`,
+`tests/suite/conn.rs`, `tests/suite/extensions.rs`, `tests/suite/h2c.rs`,
+`tests/suite/hpack.rs`, `tests/suite/lifecycle.rs`, `tests/suite/sched.rs`,
+`tests/suite/server_push.rs`, and `tests/suite/main.rs` (run
+`cargo test -p marbhttp-h2` and
 `cargo test --no-default-features -p marbhttp-h2`).
 
 ## License
