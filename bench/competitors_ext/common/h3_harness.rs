@@ -22,6 +22,15 @@ where
     }
 }
 
+pub fn run_h3_encode<H, P, E>(p: &timing::ExtPayload, parser: &str, parse_hdr: P, mut encode_batch: E)
+where
+    P: Fn(&[u8], &[u8]) -> H,
+    E: FnMut(&[H]) -> usize,
+{
+    let hs: Vec<H> = timing::parse_kv_headers(&p.raw).into_iter().map(|(k, v)| parse_hdr(k, v)).collect();
+    timing::run_ext_row("h3", &p.name, parser, p.wire_bytes, || encode_batch(black_box(hs.as_slice())));
+}
+
 pub fn run_h3_varied_encode<H, P, E>(p: &timing::ExtPayload, parser: &str, dyn_skip_reason: &str, parse_hdr: P, mut encode_batch: E)
 where
     P: Fn(&[u8], &[u8]) -> H,

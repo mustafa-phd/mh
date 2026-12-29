@@ -9,7 +9,7 @@ use std::hint::black_box;
 struct Http1PestParser;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParsedRequest<'a> {
+struct ParsedRequest<'a> {
     method: &'a [u8],
     target: &'a [u8],
     version: u8,
@@ -322,7 +322,7 @@ macro_rules! cf0 {
         any().filter(|&b: &u8| ($p)(b)).repeated().to_slice()
     };
 }
-pub fn chumsky_http1_parser<'a>() -> impl Parser<'a, &'a [u8], ParsedRequest<'a>, extra::Err<EmptyErr>> {
+fn chumsky_http1_req_parser<'a>() -> impl Parser<'a, &'a [u8], ParsedRequest<'a>, extra::Err<EmptyErr>> {
     let (method, target, version) = (cf1!(is_tchar), cf1!(is_target), just(b" HTTP/1.").ignore_then(choice((just(b'0').to(0u8), just(b'1').to(1u8)))));
     let hdr = cf1!(is_tchar).then_ignore(just(b':')).then_ignore(any().filter(|&b: &u8| is_ows(b)).repeated()).then(cf0!(is_not_crlf)).then_ignore(just(b"\r\n")).map(|p| {
         let _ = black_box(p);
@@ -332,13 +332,17 @@ pub fn chumsky_http1_parser<'a>() -> impl Parser<'a, &'a [u8], ParsedRequest<'a>
         ParsedRequest { method, target, version, header_count, consumed: span.end }
     })
 }
+pub fn chumsky_http1_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>> {
+    chumsky_http1_req_parser().map(|r| score_req(Some(r)))
+}
+#[cfg(test)]
 #[inline]
 fn parse_chumsky_with<'a, P: Parser<'a, &'a [u8], ParsedRequest<'a>, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> Option<ParsedRequest<'a>> {
     p.parse(input).into_output()
 }
 #[inline]
-pub fn bench_chumsky_with<'a, P: Parser<'a, &'a [u8], ParsedRequest<'a>, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> usize {
-    score_req(parse_chumsky_with(p, input))
+pub fn bench_chumsky_with<'a, P: Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> usize {
+    parse_chumsky_usize_with(p, input)
 }
 #[inline]
 pub fn parse_chumsky_usize_with<'a, P: Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> usize {
@@ -381,18 +385,18 @@ mod tests {
 
     #[test]
     fn all_parser_combinators_match_marbhttp_on_all_benchmark_payloads() {
-        let (payloads, cp) = (build_http_request_payloads("med", true), chumsky_http1_parser());
+        let (payloads, cp_req, cp) = (build_http_request_payloads("med", true), chumsky_http1_req_parser(), chumsky_http1_parser());
         for (label, buf) in &payloads {
             let mut r = marbhttp_header::span::Request::default();
             let consumed = marbhttp_header::span::parse_request(buf, &mut r).unwrap_or_else(|e| panic!("marbhttp failed on {label}: {e:?}"));
             let (exp, score) = (ParsedRequest { method: r.method_slice(buf), target: r.path_slice(buf), version: r.version, header_count: r.count, consumed }, consumed + r.count);
-            assert_eq!((parse_nom(buf), parse_winnow(buf), parse_pest(buf), parse_chumsky_with(&cp, buf)), (Some(exp), Some(exp), Some(exp), Some(exp)), "{label}");
+            assert_eq!((parse_nom(buf), parse_winnow(buf), parse_pest(buf), parse_chumsky_with(&cp_req, buf)), (Some(exp), Some(exp), Some(exp), Some(exp)), "{label}");
             assert_eq!((bench_nom(buf), bench_winnow(buf), bench_pest(buf), bench_chumsky_with(&cp, buf)), (score, score, score, score), "{label}");
         }
     }
     #[test]
     fn all_parser_combinators_reject_malformed_requests() {
-        let cp = chumsky_http1_parser();
+        let cp_req = chumsky_http1_req_parser();
         for &bad in &[
             &b""[..],
             b"GET / HTTP/1.1\r\nHost: example.com\r\n",
@@ -401,7 +405,7 @@ mod tests {
             b"GET / HTTP/1.1\r\nBad Header: val\r\n\r\n",
             b"GET / HTTP/1.1\r\nMissingColon\r\n\r\n",
         ] {
-            assert_eq!((parse_nom(bad), parse_winnow(bad), parse_pest(bad), parse_chumsky_with(&cp, bad)), (None, None, None, None), "{:?}", String::from_utf8_lossy(bad));
+            assert_eq!((parse_nom(bad), parse_winnow(bad), parse_pest(bad), parse_chumsky_with(&cp_req, bad)), (None, None, None, None), "{:?}", String::from_utf8_lossy(bad));
         }
     }
     #[test]

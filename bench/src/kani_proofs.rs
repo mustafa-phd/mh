@@ -899,7 +899,7 @@ pub fn run_smoke_checks() {
 
 #[cfg(not(kani))]
 mod kani {
-    pub trait Arbitrary {
+    pub(super) trait Arbitrary {
         fn any() -> Self;
     }
     macro_rules! impl_arb_zero {
@@ -911,10 +911,10 @@ mod kani {
             [0u8; N]
         }
     }
-    pub fn any<T: Arbitrary>() -> T {
+    pub(super) fn any<T: Arbitrary>() -> T {
         T::any()
     }
-    pub fn assume(cond: bool) {
+    pub(super) fn assume(cond: bool) {
         debug_assert!(cond || !cond);
     }
 }

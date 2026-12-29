@@ -30,24 +30,42 @@ macro_rules! define_h2_harness {
             }
             if pos != buf.len() || frames != expected_frames { 0 } else { acc }
         }
-        struct H2ConnRunner { dec: hpack::Decoder, scratch: $bytes_mut, wire: Vec<u8>, stream_slots: Vec<(usize, u32)>, open_streams: Vec<u32>, reset_iters: usize, sid_stride: u32, iters: usize, next_sid: u32, last_sid: u32, conn_window: usize, expected_frames: usize }
+        struct H2ConnRunner { dec: hpack::Decoder, scratch: $bytes_mut, wires: Vec<(Vec<u8>, Vec<(usize, u32)>)>, open_streams: Vec<u32>, reset_iters: usize, sid_stride: u32, iters: usize, next_sid: u32, last_sid: u32, conn_window: usize, expected_frames: usize }
         impl H2ConnRunner {
-            fn new(wire: &[u8], reset_iters: usize, expected_frames: usize) -> Self {
-                let (mut pos, mut slots, mut max_slot) = (0usize, Vec::with_capacity(16), 0u32);
-                while pos + 9 <= wire.len() {
-                    let (fl, sid) = (u24_be(&wire[pos..]), u32::from_be_bytes([wire[pos + 5] & 0x7f, wire[pos + 6], wire[pos + 7], wire[pos + 8]]));
-                    if sid != 0 { let slot = (sid - 1) / 2; slots.push((pos + 5, slot)); max_slot = max_slot.max(slot); }
-                    pos += 9 + fl;
-                }
-                Self { dec: hpack::Decoder::new(4096), scratch: <$bytes_mut>::with_capacity(256), wire: wire.to_vec(), stream_slots: slots, open_streams: Vec::with_capacity(16), reset_iters, sid_stride: (max_slot + 1) * 2, iters: 0, next_sid: 1, last_sid: 0, conn_window: 65_535, expected_frames }
+            fn new(wire: &[u8], reset_iters: usize, expected_frames: usize) -> Self { Self::new_varied(&[wire], reset_iters, expected_frames) }
+            fn new_varied(items: &[&[u8]], reset_iters: usize, expected_frames: usize) -> Self {
+                let mut max_slot = 0u32;
+                let wires = items.iter().map(|&wire| {
+                    let (mut pos, mut slots) = (0usize, Vec::with_capacity(16));
+                    while pos + 9 <= wire.len() {
+                        let (fl, sid) = (u24_be(&wire[pos..]), u32::from_be_bytes([wire[pos + 5] & 0x7f, wire[pos + 6], wire[pos + 7], wire[pos + 8]]));
+                        if sid != 0 { let slot = (sid - 1) / 2; slots.push((pos + 5, slot)); max_slot = max_slot.max(slot); }
+                        pos += 9 + fl;
+                    }
+                    (wire.to_vec(), slots)
+                }).collect();
+                Self { dec: hpack::Decoder::new(4096), scratch: <$bytes_mut>::with_capacity(256), wires, open_streams: Vec::with_capacity(16), reset_iters, sid_stride: (max_slot + 1) * 2, iters: 0, next_sid: 1, last_sid: 0, conn_window: 65_535, expected_frames }
             }
-            fn process_wire(&mut self) -> usize {
+            fn prepare_iter(&mut self) -> u32 {
+                if self.iters >= self.reset_iters {
+                    (self.dec, self.iters, self.next_sid, self.last_sid, self.conn_window) = (hpack::Decoder::new(4096), 0, 1, 0, 65_535);
+                    self.open_streams.clear();
+                }
+                let base = self.next_sid;
+                (self.next_sid, self.iters) = (self.next_sid + self.sid_stride, self.iters + 1);
+                base
+            }
+            fn step(&mut self) -> usize { self.step_wire(0) }
+            fn step_wire(&mut self, idx: usize) -> usize {
+                let base = self.prepare_iter();
+                let (wire, slots) = &mut self.wires[idx];
+                for &(off, slot) in slots.iter() { wire[off..off + 4].copy_from_slice(&((base + slot * 2) & 0x7fff_ffff).to_be_bytes()); }
                 let (mut pos, mut acc, mut frames) = (0usize, 0usize, 0usize);
-                while pos + 9 <= self.wire.len() {
-                    let ($fl, ftype, flags, $fh) = (u24_be(&self.wire[pos..]), self.wire[pos + 3], self.wire[pos + 4], $head_parse(&self.wire[pos..pos + 9]));
+                while pos + 9 <= wire.len() {
+                    let ($fl, ftype, flags, $fh) = (u24_be(&wire[pos..]), wire[pos + 3], wire[pos + 4], $head_parse(&wire[pos..pos + 9]));
                     let sid = u32::from($fh.stream_id()); pos += 9;
-                    if pos + $fl > self.wire.len() || $fl > 16_384 { return 0; }
-                    let $ps = &self.wire[pos..pos + $fl]; pos += $fl;
+                    if pos + $fl > wire.len() || $fl > 16_384 { return 0; }
+                    let $ps = &wire[pos..pos + $fl]; pos += $fl;
                     match ftype {
                         0x01 => {
                             if sid == 0 || (sid & 1) == 0 || sid <= self.last_sid { return 0; }
@@ -64,37 +82,7 @@ macro_rules! define_h2_harness {
                     }
                     frames += 1;
                 }
-                if pos != self.wire.len() || frames != self.expected_frames || !self.open_streams.is_empty() { 0 } else { pos + acc }
-            }
-            fn prepare_iter(&mut self) -> u32 {
-                if self.iters >= self.reset_iters {
-                    (self.dec, self.iters, self.next_sid, self.last_sid, self.conn_window) =
-                        (hpack::Decoder::new(4096), 0, 1, 0, 65_535);
-                    self.open_streams.clear();
-                }
-                let base = self.next_sid;
-                (self.next_sid, self.iters) = (self.next_sid + self.sid_stride, self.iters + 1);
-                base
-            }
-            fn step(&mut self) -> usize {
-                let base = self.prepare_iter();
-                for &(off, slot) in &self.stream_slots {
-                    self.wire[off..off + 4].copy_from_slice(&((base + slot * 2) & 0x7fff_ffff).to_be_bytes());
-                }
-                self.process_wire()
-            }
-            fn step_wire(&mut self, src: &[u8]) -> usize {
-                let base = self.prepare_iter();
-                self.wire.clear();
-                self.wire.extend_from_slice(src);
-                let sid_bytes = (base & 0x7fff_ffff).to_be_bytes();
-                let mut pos = 0usize;
-                while pos + 9 <= self.wire.len() {
-                    let fl = u24_be(&self.wire[pos..]);
-                    self.wire[pos + 5..pos + 9].copy_from_slice(&sid_bytes);
-                    pos += 9 + fl;
-                }
-                self.process_wire()
+                if pos != wire.len() || frames != self.expected_frames || !self.open_streams.is_empty() { 0 } else { pos + acc }
             }
         }
         fn main() {
@@ -131,8 +119,8 @@ macro_rules! define_h2_harness {
                     ("h2-conn-varied", _) => {
                         let items = timing::unpack_varied_payloads(&p.raw);
                         let wb = items.first().map_or(p.wire_bytes, |b| b.len());
-                        let mut r = H2ConnRunner::new(items[0], 256, p.expected_count);
-                        timing::run_ext_varied_row("h2", &p.name, $parser, items.len(), wb, |i| r.step_wire(items[i]));
+                        let mut r = H2ConnRunner::new_varied(&items, 256, p.expected_count);
+                        timing::run_ext_varied_row("h2", &p.name, $parser, items.len(), wb, |i| r.step_wire(i));
                     }
                     _ => {}
                 }

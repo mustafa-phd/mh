@@ -86,18 +86,14 @@ items! {
             let hm_ok = hm.len() == 2 && hm.get_all(KnownHeader::CacheControl).collect::<Vec<_>>() == [b"max-age=60".as_slice()] && hm.get(KnownHeader::Host) == Some(b"a.example".as_slice());
             r.check_all(s, &[("content_encoding_decoder_stacked_rt", ce_rt_ok, "ContentEncodingDecoder stacked RT"), ("content_encoding_decoder_depth", ce_depth_ok, "ContentEncodingDecoder depth"), ("zstd_rfc8878_raw_checksum", zstd_raw_ok, "ZstdDecoder raw+checksum"), ("zstd_rfc8878_rle_checksum", zstd_rle_ok, "ZstdDecoder RLE+checksum"), ("zstd_rfc8878_skippable", zstd_skip_ok, "ZstdDecoder skippable+raw"), ("zstd_rfc8878_bad_checksum", zstd_ck_err_ok, "ZstdDecoder bad checksum"), ("zstd_stacked_content_encoding", zstd_stacked_ok, "ContentEncodingDecoder zstd+gzip"), ("content_encoding_encoder_rt", cee_id_ok && cee_gz_ok && cee_def_ok, "ContentEncodingEncoder RT"), ("content_encoding_encoder_zstd_reject", cee_zstd_rej_ok, "ContentEncodingEncoder zstd reject"), ("multipart_body_builder_rt", mp_ok, "MultipartBodyBuilder RT"), ("body_timeout_guard_enforcement", tg_ok, "BodyTimeoutGuard"), ("header_map_retain_chain_rebuild", hm_ok, "HeaderMap::retain")]);
         }
+        r.check_map(s, bench::SHARED_REJECT_H1_REQUESTS, |b| !h1_req_ok(b), "malformed request");
         r.check_map(s, &[
-            ("obs_fold_sp", &b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\n 2\r\n\r\n"[..]), ("obs_fold_htab", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\n\t2\r\n\r\n"), ("obs_fold_cl", b"POST / HTTP/1.1\r\nHost: example.com\r\n Content-Length: 5\r\n\r\n"),
-            ("bare_lf_req_line", b"GET / HTTP/1.1\nHost: example.com\r\n\r\n"), ("bare_lf_headers", b"GET / HTTP/1.1\r\nHost: example.com\n\n"), ("bare_cr_req_line", b"GET / HTTP/1.1\rHost: example.com\r\n\r\n"), ("bare_cr_in_val", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: foo\rbar\r\n\r\n"),
-            ("nul_in_name", b"GET / HTTP/1.1\r\nHo\x00st: example.com\r\n\r\n"), ("nul_in_val", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: a\x00b\r\n\r\n"), ("space_before_colon", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A : 1\r\n\r\n"),
-            ("tab_before_colon", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A\t: 1\r\n\r\n"), ("cl_and_te", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"), ("te_and_cl", b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"),
-            ("dup_cl_conflict", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"), ("dup_te_chunked", b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n"), ("te_nonfinal_chunked", b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"),
-            ("cl_plus_sign", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n"), ("cl_minus_sign", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n"), ("dup_host", b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n"), ("missing_host_11", b"GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n"),
+            ("obs_fold_sp", &b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\n 2\r\n\r\n"[..]), ("obs_fold_htab", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\n\t2\r\n\r\n"),
+            ("bare_lf_req_line", b"GET / HTTP/1.1\nHost: example.com\r\n\r\n"), ("bare_cr_req_line", b"GET / HTTP/1.1\rHost: example.com\r\n\r\n"), ("bare_cr_in_val", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: foo\rbar\r\n\r\n"),
+            ("te_nonfinal_chunked", b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"), ("missing_host_11", b"GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n"),
         ], |b| !h1_req_ok(b), "malformed request");
-        r.check_map(s, &[
-            ("chunk_overflow_17hex", &b"10000000000000000\r\n\r\n"[..]), ("chunk_u64_max", b"ffffffffffffffff\r\n\r\n"), ("chunk_ext_unterminated_quote", b"4;a=\"unterminated\r\nWiki\r\n0\r\n\r\n"), ("chunk_ext_ctl_in_quote", b"4;a=\"\x00\"\r\nWiki\r\n0\r\n\r\n"),
-            ("chunk_bare_lf", b"5\nhello\n0\n\n"), ("chunk_plus_size", b"+5\r\nhello\r\n0\r\n\r\n"), ("chunk_forbidden_trailer_cl", b"0\r\nContent-Length: 5\r\n\r\n"), ("chunk_forbidden_trailer_te", b"0\r\nTransfer-Encoding: chunked\r\n\r\n"), ("chunk_forbidden_trailer_host", b"0\r\nHost: evil.com\r\n\r\n"),
-        ], |b| decode_secure_chunked_with_trailers(b, &scfg, |_| {}).is_err(), "malformed chunk");
+        r.check_map(s, bench::SHARED_REJECT_CHUNKED, |b| decode_secure_chunked_with_trailers(b, &scfg, |_| {}).is_err(), "malformed chunk");
+        r.check_map(s, &[("chunk_ext_unterminated_quote", &b"4;a=\"unterminated\r\nWiki\r\n0\r\n\r\n"[..]), ("chunk_ext_ctl_in_quote", b"4;a=\"\x00\"\r\nWiki\r\n0\r\n\r\n")], |b| decode_secure_chunked_with_trailers(b, &scfg, |_| {}).is_err(), "malformed chunk");
     }
 
     fn run_rfc9113_h2spec_hpack(r: &mut ConformanceReport) {

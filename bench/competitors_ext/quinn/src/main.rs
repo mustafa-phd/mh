@@ -8,12 +8,8 @@ pub use varint::VarInt;
 
 fn decode_varint_once(buf: &[u8], expected_count: usize) -> usize {
     use coding::Codec;
-    let (mut cur, mut acc, mut count) = (Cursor::new(buf), 0usize, 0usize);
-    while (cur.position() as usize) < buf.len() {
-        let start = cur.position() as usize; let Ok(v) = VarInt::decode(&mut cur) else { return 0 };
-        acc = acc.wrapping_add(v.into_inner() as usize).wrapping_add((cur.position() as usize) - start); count += 1;
-    }
-    if expected_count != 0 && count != expected_count { 0 } else { acc }
+    let mut cur = Cursor::new(buf);
+    timing::accum_varints(expected_count, || ((cur.position() as usize) < buf.len()).then(|| { let start = cur.position() as usize; VarInt::decode(&mut cur).map(|v| (v.into_inner(), (cur.position() as usize) - start)) }))
 }
 fn parse_varints(buf: &[u8]) -> Vec<VarInt> {
     use coding::Codec;

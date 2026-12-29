@@ -1,21 +1,11 @@
-use bench::{encode_kv_headers, export_manifest_payloads, pack_varied_payloads, run_proto_bin, TableRunner};
+use bench::{build_varied_request_ids, encode_kv_headers, export_manifest_payloads, next_varied_idx, pack_varied_payloads, proto_req_headers, run_proto_bin, TableRunner, STRESS_RESET_ITERS, VARIED_N};
 use marbhttp_h2::{
     detect_cleartext_protocol, encode_frame, encode_settings, parse_frame, validate_h2_request, CleartextProtocol, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder,
     HpackEncoder, Setting, SettingId, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
 };
 use marbhttp_header_secure::SecureConfig;
 use std::hint::black_box;
-const REQ_HEADERS: &[(&[u8], &[u8])] = &[
-    (b":method", b"POST"),
-    (b":scheme", b"https"),
-    (b":authority", b"api.example.com"),
-    (b":path", b"/v1/users/profile?include=roles&lang=en"),
-    (b"content-type", b"application/json"),
-    (b"content-length", b"64"),
-    (b"user-agent", b"marbhttp-h2-bench/0.1"),
-    (b"accept", b"application/json"),
-    (b"x-request-id", b"req-0192837465abcdef"),
-];
+const REQ_HEADERS: &[(&[u8], &[u8])] = &proto_req_headers(b"marbhttp-h2-bench/0.1");
 const MIXED_WARM: &[(&[u8], &[u8])] = &[(b":authority", b"api.example.com"), (b"user-agent", b"marbhttp-h2-bench/0.1"), (b"accept", b"application/json"), (b"content-type", b"application/json")];
 const MIXED_INDEXED: &[(&[u8], &[u8])] = &[
     (b":method", b"POST"),
@@ -34,8 +24,6 @@ const MIXED_LITERAL: &[(&[u8], &[u8])] = &[
 ];
 const HTTP1_UPGRADE: &[u8] = b"GET /v1/users/profile?include=roles&lang=en HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAgAA\r\nUser-Agent: marbhttp-h2-bench/0.1\r\nAccept: application/json\r\n\r\n";
 const EVICT_TABLE_SIZE: usize = 256;
-const STRESS_RESET_ITERS: usize = 64;
-const VARIED_N: usize = 64;
 struct H2Payloads {
     hdr: FrameHeader,
     hdr_bytes: [u8; 9],
@@ -83,7 +71,7 @@ impl H2Payloads {
         let mut frame_seq_wire = stream_wire.clone();
         encode_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 128 }, Setting { id: SettingId::InitialWindowSize, value: 65_535 }], &mut frame_seq_wire).unwrap();
         encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: 65_536 }, &mut frame_seq_wire).unwrap();
-        let varied_rids: Vec<String> = (0..VARIED_N).map(|i| format!("req-{:016x}", 0x0192_8374_65ab_cdefu64.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)))).collect();
+        let varied_rids = build_varied_request_ids();
         let (mut varied_lit_blocks, mut varied_dyn_init, mut varied_dyn_blocks, mut varied_hdrs_kv, mut varied_stream_wires) =
             (Vec::with_capacity(VARIED_N), Vec::new(), Vec::with_capacity(VARIED_N), Vec::with_capacity(VARIED_N), Vec::with_capacity(VARIED_N));
         let (mut enc_vlit, mut enc_vdyn) = (HpackEncoder::new(0), HpackEncoder::default());
@@ -127,20 +115,19 @@ impl H2Payloads {
         }
     }
 }
+type PrecomputedWire = (Vec<u8>, Vec<(usize, u32)>);
 struct StressRunner {
     conn: H2Connection,
     cfg: H2Config,
-    wire: Vec<u8>,
-    stream_slots: Vec<(usize, u32)>,
+    wires: Vec<PrecomputedWire>,
     reset_iters: usize,
     sid_stride: u32,
     iters: usize,
     next_sid: u32,
 }
 impl StressRunner {
-    fn new(wire: &[u8], cfg: H2Config, reset_iters: usize, sid_stride: u32) -> Self {
-        let (min_s, cfg) = ((reset_iters * (sid_stride as usize / 2)) as u32, cfg.with_require_preface(false));
-        let (cfg, mut pos, mut slots) = (if cfg.max_concurrent_streams < min_s { cfg.with_max_concurrent_streams(min_s) } else { cfg }, 0usize, Vec::with_capacity(16));
+    fn extract_stream_slots(wire: &[u8]) -> Vec<(usize, u32)> {
+        let (mut pos, mut slots) = (0usize, Vec::with_capacity(16));
         while pos + 9 <= wire.len() {
             let h = FrameHeader::decode(&wire[pos..pos + 9]).unwrap();
             if h.stream_id != 0 {
@@ -148,7 +135,17 @@ impl StressRunner {
             }
             pos += 9 + h.length as usize;
         }
-        Self { conn: H2Connection::new(cfg), cfg, wire: wire.to_vec(), stream_slots: slots, reset_iters, sid_stride, iters: 0, next_sid: 1 }
+        slots
+    }
+    fn new_varied(wires: &[Vec<u8>], cfg: H2Config, reset_iters: usize, sid_stride: u32) -> Self {
+        assert!(!wires.is_empty());
+        let (min_s, cfg) = ((reset_iters * (sid_stride as usize / 2)) as u32, cfg.with_require_preface(false));
+        let cfg = if cfg.max_concurrent_streams < min_s { cfg.with_max_concurrent_streams(min_s) } else { cfg };
+        let precomputed = wires.iter().map(|w| (w.clone(), Self::extract_stream_slots(w))).collect();
+        Self { conn: H2Connection::new(cfg), cfg, wires: precomputed, reset_iters, sid_stride, iters: 0, next_sid: 1 }
+    }
+    fn new(wire: &[u8], cfg: H2Config, reset_iters: usize, sid_stride: u32) -> Self {
+        Self::new_varied(&[wire.to_vec()], cfg, reset_iters, sid_stride)
     }
     fn prepare_iter(&mut self) -> u32 {
         if self.iters >= self.reset_iters {
@@ -158,10 +155,15 @@ impl StressRunner {
         (self.next_sid, self.iters) = (self.next_sid + self.sid_stride, self.iters + 1);
         base
     }
-    fn feed_wire(&mut self) -> usize {
+    fn step_idx(&mut self, idx: usize) -> usize {
+        let base = self.prepare_iter();
+        let (wire, slots) = &mut self.wires[idx];
+        for &(off, slot) in slots.iter() {
+            wire[off..off + 4].copy_from_slice(&((base + slot * 2) & 0x7fff_ffff).to_be_bytes());
+        }
         let (mut pos, mut acc) = (0, 0usize);
-        while pos < self.wire.len() {
-            let (ev, n) = self.conn.feed_frame(black_box(&self.wire[pos..])).unwrap();
+        while pos < wire.len() {
+            let (ev, n) = self.conn.feed_frame(black_box(&wire[pos..])).unwrap();
             pos += n;
             acc += match ev {
                 H2Event::RequestHeaders { head, .. } => head.header_count,
@@ -172,24 +174,7 @@ impl StressRunner {
         pos + acc
     }
     fn step(&mut self) -> usize {
-        let base = self.prepare_iter();
-        for &(off, slot) in &self.stream_slots {
-            self.wire[off..off + 4].copy_from_slice(&((base + slot * 2) & 0x7fff_ffff).to_be_bytes());
-        }
-        self.feed_wire()
-    }
-    fn step_wire(&mut self, src: &[u8]) -> usize {
-        let base = self.prepare_iter();
-        self.wire.clear();
-        self.wire.extend_from_slice(src);
-        let sid_bytes = (base & 0x7fff_ffff).to_be_bytes();
-        let mut pos = 0usize;
-        while pos + 9 <= self.wire.len() {
-            let len = ((self.wire[pos] as usize) << 16) | ((self.wire[pos + 1] as usize) << 8) | (self.wire[pos + 2] as usize);
-            self.wire[pos + 5..pos + 9].copy_from_slice(&sid_bytes);
-            pos += 9 + len;
-        }
-        self.feed_wire()
+        self.step_idx(0)
     }
 }
 fn decode_frame_seq(wire: &[u8]) -> usize {
@@ -215,11 +200,6 @@ fn hpack_enc(enc: &mut HpackEncoder, hdrs: &[(&[u8], &[u8])], buf: &mut Vec<u8>)
     buf.clear();
     enc.encode_into(hdrs, buf);
     black_box(buf.as_slice()).len()
-}
-fn next_varied(vidx: &mut usize) -> usize {
-    let i = *vidx & (VARIED_N - 1);
-    *vidx = vidx.wrapping_add(1);
-    i
 }
 fn verify_all(p: &H2Payloads) {
     assert_eq!(FrameHeader::decode(&p.hdr_bytes).unwrap(), p.hdr);
@@ -323,18 +303,18 @@ fn run_all(r: &mut TableRunner, p: &H2Payloads) {
     enc_vdyn.encode_into(&REQ_HEADERS[..8], &mut enc_buf);
     let mut varied_hdrs = [REQ_HEADERS[0]; 9];
     varied_hdrs.copy_from_slice(REQ_HEADERS);
-    r.run("hpack_varied_decode_lit", "hpack decode varied (64 x-request-id, lit)", p.varied_lit_blocks[0].len(), 1, || hpack_dec(&mut dec_vlit, black_box(&p.varied_lit_blocks[next_varied(&mut vidx)]), &mut scratch));
-    r.run("hpack_varied_decode_dyn", "hpack decode varied (64 x-request-id, dyn)", p.varied_dyn_blocks[0].len(), 1, || hpack_dec(&mut dec_vdyn, black_box(&p.varied_dyn_blocks[next_varied(&mut vidx)]), &mut scratch));
+    r.run("hpack_varied_decode_lit", "hpack decode varied (64 x-request-id, lit)", p.varied_lit_blocks[0].len(), 1, || hpack_dec(&mut dec_vlit, black_box(&p.varied_lit_blocks[next_varied_idx(&mut vidx)]), &mut scratch));
+    r.run("hpack_varied_decode_dyn", "hpack decode varied (64 x-request-id, dyn)", p.varied_dyn_blocks[0].len(), 1, || hpack_dec(&mut dec_vdyn, black_box(&p.varied_dyn_blocks[next_varied_idx(&mut vidx)]), &mut scratch));
     r.run("hpack_varied_encode_lit", "hpack encode varied (64 x-request-id, lit)", p.varied_hdrs_kv[0].len(), 1, || {
-        varied_hdrs[8] = (b"x-request-id", p.varied_rids[next_varied(&mut vidx)].as_bytes());
+        varied_hdrs[8] = (b"x-request-id", p.varied_rids[next_varied_idx(&mut vidx)].as_bytes());
         hpack_enc(&mut enc_vlit, black_box(&varied_hdrs), &mut enc_buf)
     });
     r.run("hpack_varied_encode_dyn", "hpack encode varied (64 x-request-id, dyn)", p.varied_hdrs_kv[0].len(), 1, || {
-        varied_hdrs[8] = (b"x-request-id", p.varied_rids[next_varied(&mut vidx)].as_bytes());
+        varied_hdrs[8] = (b"x-request-id", p.varied_rids[next_varied_idx(&mut vidx)].as_bytes());
         hpack_enc(&mut enc_vdyn, black_box(&varied_hdrs), &mut enc_buf)
     });
-    let mut varied_e2e_runner = StressRunner::new(&p.varied_stream_wires[0], h2_cfg, 256, 2);
-    r.run("e2e_h2_conn_varied", "e2e H2Connection varied (64 x-request-id)", p.varied_stream_wires[0].len(), 1, || varied_e2e_runner.step_wire(&p.varied_stream_wires[next_varied(&mut vidx)]));
+    let mut varied_e2e_runner = StressRunner::new_varied(&p.varied_stream_wires, h2_cfg, 256, 2);
+    r.run("e2e_h2_conn_varied", "e2e H2Connection varied (64 x-request-id)", p.varied_stream_wires[0].len(), 1, || varied_e2e_runner.step_idx(next_varied_idx(&mut vidx)));
 }
 fn export_h2_payloads(dir: &std::path::Path, p: &H2Payloads) -> Result<(), String> {
     let (vlit, vdyn, vkv, vconn) = (pack_varied_payloads(&p.varied_lit_blocks), pack_varied_payloads(&p.varied_dyn_blocks), pack_varied_payloads(&p.varied_hdrs_kv), pack_varied_payloads(&p.varied_stream_wires));

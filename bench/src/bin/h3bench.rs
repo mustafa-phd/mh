@@ -2,18 +2,16 @@ use bench::items;
 
 items! {
     use std::hint::black_box;
-    use bench::{encode_kv_headers, export_manifest_payloads, pack_varied_payloads, run_proto_bin, TableRunner};
+    use bench::{build_varied_request_ids, encode_kv_headers, export_manifest_payloads, next_varied_idx, pack_varied_payloads, proto_req_headers, run_proto_bin, TableRunner, STRESS_RESET_ITERS, VARIED_N};
     use marbhttp_h3::{decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, H3Config, H3Connection, H3Event, H3Frame, H3FrameHeader, H3FrameType, H3TransportDriver, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QuicTransport, TransportEvent, QUIC_VERSION_1};
     use marbhttp_header_secure::SecureConfig;
     const STATIC_HEADERS: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"accept", b"*/*"), (b"accept-encoding", b"gzip, deflate, br"), (b"cache-control", b"no-cache")];
-    const REQ_HEADERS: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/users/profile?include=roles&lang=en"), (b"content-type", b"application/json"), (b"content-length", b"64"), (b"user-agent", b"marbhttp-h3-bench/0.1"), (b"accept", b"application/json"), (b"x-request-id", b"req-0192837465abcdef")];
+    const REQ_HEADERS: &[(&[u8], &[u8])] = &proto_req_headers(b"marbhttp-h3-bench/0.1");
     const RESP_HEADERS: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-type", b"application/json"), (b"content-length", b"16")];
     const SECURE_REQ_12: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/orders/2026/summary?limit=50&currency=USD"), (b"accept", b"application/json"), (b"accept-encoding", b"gzip, deflate, br"), (b"accept-language", b"en-US,en;q=0.9"), (b"cache-control", b"no-cache"), (b"user-agent", b"marbhttp-h3-bench/0.1"), (b"origin", b"https://app.example.com"), (b"x-request-id", b"req-0192837465abcdef"), (b"x-forwarded-proto", b"https")];
     const DCID: &[u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08";
     const SCID: &[u8] = b"\xaa\xbb\xcc\xdd\xee\xff\x11\x22";
     const QUIC_VARINTS: &[u64] = &[37, 15_293, 1_000_000, 151_288_809_941_952_652];
-    const STRESS_RESET_ITERS: usize = 64;
-    const VARIED_N: usize = 64;
     struct H3Payloads { vi_wire: Vec<u8>, init_hdr: QuicPacketHeader<'static>, init_hdr_len: usize, init_wire: Vec<u8>, short_hdr: QuicPacketHeader<'static>, short_hdr_len: usize, short_wire: Vec<u8>, fh: H3FrameHeader, fh_wire: Vec<u8>, static_block: Vec<u8>, lit_block: Vec<u8>, secure_12_block: Vec<u8>, enc_stream: Vec<u8>, dyn_block: Vec<u8>, req_headers_kv: Vec<u8>, frame_data_large_wire: Vec<u8>, stream_wire: Vec<u8>, varied_rids: Vec<String>, varied_lit_blocks: Vec<Vec<u8>>, varied_dyn_enc_stream: Vec<u8>, varied_dyn_blocks: Vec<Vec<u8>>, varied_hdrs_kv: Vec<Vec<u8>>, varied_dyn_init_kv: Vec<u8>, varied_stream_wires: Vec<Vec<u8>> }
     impl H3Payloads {
         fn build() -> Self {
@@ -32,7 +30,7 @@ items! {
             (0..4).for_each(|_| _ = encode_h3_frame(&H3Frame::Data { payload: &data_chunk }, &mut frame_data_large_wire).unwrap());
             encode_h3_frame(&H3Frame::Unknown { frame_type: 0x40, payload: &grease }, &mut frame_data_large_wire).unwrap();
             encode_h3_frame(&H3Frame::Headers { encoded_field_section: &lit_block }, &mut stream_wire).unwrap(); encode_h3_frame(&H3Frame::Data { payload: &payload }, &mut stream_wire).unwrap();
-            let varied_rids: Vec<String> = (0..VARIED_N).map(|i| format!("req-0192837465ab-{i:04x}")).collect();
+            let varied_rids = build_varied_request_ids();
             let (mut varied_lit_blocks, mut varied_dyn_blocks, mut varied_hdrs_kv, mut varied_stream_wires, mut varied_dyn_enc_stream) = (Vec::with_capacity(VARIED_N), Vec::with_capacity(VARIED_N), Vec::with_capacity(VARIED_N), Vec::with_capacity(VARIED_N), Vec::new());
             let mut vdyn_enc = QpackEncoder::new(4096, true);
             let mut seed_blk = Vec::new();
@@ -162,12 +160,12 @@ items! {
         enc_out.clear(); enc_dyn_stream.clear(); enc_vdyn.encode_field_section_for_stream(0, &REQ_HEADERS[..8], &mut enc_out, Some(&mut enc_dyn_stream));
         if enc_out.first().is_some_and(|&b| b != 0) { enc_vdyn.feed_decoder_stream(&[0x80]).unwrap(); }
         let mut varied_hdrs = [(&[][..], &[][..]); 9]; varied_hdrs[..8].copy_from_slice(&REQ_HEADERS[..8]);
-        r.run("qpack_varied_decode_lit", "qpack decode varied (64 x-request-id, lit)", p.varied_lit_blocks[0].len(), 1, || { let blk = &p.varied_lit_blocks[vidx & (VARIED_N - 1)]; vidx = vidx.wrapping_add(1); dec_vlit.decode_field_section(black_box(blk), &mut scratch, 65_536).unwrap(); scratch.len() });
-        r.run("qpack_varied_decode_dyn", "qpack decode varied (64 x-request-id, dyn)", p.varied_dyn_blocks[0].len(), 1, || { let blk = &p.varied_dyn_blocks[vidx & (VARIED_N - 1)]; vidx = vidx.wrapping_add(1); dec_vdyn.decode_field_section(black_box(blk), &mut scratch, 65_536).unwrap(); scratch.len() });
-        r.run("qpack_varied_encode_lit", "qpack encode varied (64 x-request-id, lit)", p.varied_hdrs_kv[0].len(), 1, || { let rid = p.varied_rids[vidx & (VARIED_N - 1)].as_bytes(); vidx = vidx.wrapping_add(1); varied_hdrs[8] = (b"x-request-id", rid); enc_out.clear(); enc_vlit.encode_field_section(black_box(&varied_hdrs), &mut enc_out, None); black_box(enc_out.as_slice()).len() });
-        r.run("qpack_varied_encode_dyn", "qpack encode varied (64 x-request-id, dyn)", p.varied_hdrs_kv[0].len(), 1, || { let rid = p.varied_rids[vidx & (VARIED_N - 1)].as_bytes(); vidx = vidx.wrapping_add(1); varied_hdrs[8] = (b"x-request-id", rid); enc_out.clear(); enc_dyn_stream.clear(); enc_vdyn.encode_field_section_for_stream(0, black_box(&varied_hdrs), &mut enc_out, Some(&mut enc_dyn_stream)); if enc_out.first().is_some_and(|&b| b != 0) { enc_vdyn.feed_decoder_stream(black_box(&[0x80])).unwrap(); } black_box(enc_out.as_slice()).len() + black_box(enc_dyn_stream.as_slice()).len() });
+        r.run("qpack_varied_decode_lit", "qpack decode varied (64 x-request-id, lit)", p.varied_lit_blocks[0].len(), 1, || { dec_vlit.decode_field_section(black_box(&p.varied_lit_blocks[next_varied_idx(&mut vidx)]), &mut scratch, 65_536).unwrap(); scratch.len() });
+        r.run("qpack_varied_decode_dyn", "qpack decode varied (64 x-request-id, dyn)", p.varied_dyn_blocks[0].len(), 1, || { dec_vdyn.decode_field_section(black_box(&p.varied_dyn_blocks[next_varied_idx(&mut vidx)]), &mut scratch, 65_536).unwrap(); scratch.len() });
+        r.run("qpack_varied_encode_lit", "qpack encode varied (64 x-request-id, lit)", p.varied_hdrs_kv[0].len(), 1, || { varied_hdrs[8] = (b"x-request-id", p.varied_rids[next_varied_idx(&mut vidx)].as_bytes()); enc_out.clear(); enc_vlit.encode_field_section(black_box(&varied_hdrs), &mut enc_out, None); black_box(enc_out.as_slice()).len() });
+        r.run("qpack_varied_encode_dyn", "qpack encode varied (64 x-request-id, dyn)", p.varied_hdrs_kv[0].len(), 1, || { varied_hdrs[8] = (b"x-request-id", p.varied_rids[next_varied_idx(&mut vidx)].as_bytes()); enc_out.clear(); enc_dyn_stream.clear(); enc_vdyn.encode_field_section_for_stream(0, black_box(&varied_hdrs), &mut enc_out, Some(&mut enc_dyn_stream)); if enc_out.first().is_some_and(|&b| b != 0) { enc_vdyn.feed_decoder_stream(black_box(&[0x80])).unwrap(); } black_box(enc_out.as_slice()).len() + black_box(enc_dyn_stream.as_slice()).len() });
         let mut varied_e2e_runner = H3StressRunner::new(H3Config::new(), 256, 1);
-        r.run("e2e_h3_conn_varied", "e2e 1-RTT H3Connection varied (64 x-request-id)", p.varied_stream_wires[0].len(), 1, || { let sw = &p.varied_stream_wires[vidx & (VARIED_N - 1)]; vidx = vidx.wrapping_add(1); varied_e2e_runner.step(sw) });
+        r.run("e2e_h3_conn_varied", "e2e 1-RTT H3Connection varied (64 x-request-id)", p.varied_stream_wires[0].len(), 1, || varied_e2e_runner.step(&p.varied_stream_wires[next_varied_idx(&mut vidx)]));
     }
     fn export_h3_payloads(dir: &std::path::Path, p: &H3Payloads) -> Result<(), String> {
         let (vlit, vdyn, vkv, vconn) = (pack_varied_payloads(&p.varied_lit_blocks), pack_varied_payloads(&p.varied_dyn_blocks), pack_varied_payloads(&p.varied_hdrs_kv), pack_varied_payloads(&p.varied_stream_wires));
