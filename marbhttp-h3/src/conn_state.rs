@@ -300,10 +300,9 @@ pub(crate) struct ExtConnWtStreams {
     pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>,
 }
 impl ExtConnWtStreams {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self {
+        crate::alloc_boxed_cold(|| Self {
             wt_uni_streams: IntMap::with_seed(seed),
             wt_out_uni_streams: IntMap::with_seed(seed),
             wt_bidi_streams: IntMap::with_seed(seed),
@@ -326,10 +325,9 @@ pub(crate) struct ExtConnWt {
     pub(crate) wt_streams: Box<ExtConnWtStreams>,
 }
 impl ExtConnWt {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self {
+        crate::alloc_boxed_cold(|| Self {
             wt_session_states: IntMap::with_seed(seed),
             wt_active_count: 0,
             wt_pending_client_count: 0,
@@ -368,10 +366,9 @@ pub(crate) struct ExtConnPushIds {
     pub(crate) wt: Box<ExtConnWt>,
 }
 impl ExtConnPushIds {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self {
+        crate::alloc_boxed_cold(|| Self {
             peer_max_push_id: None,
             local_max_push_id: None,
             max_received_push_id_plus1: 0,
@@ -406,10 +403,9 @@ pub(crate) struct ExtConnPush {
     pub(crate) push_ids: Box<ExtConnPushIds>,
 }
 impl ExtConnPush {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self {
+        crate::alloc_boxed_cold(|| Self {
             push_streams: IntMap::with_seed(seed),
             push_id_to_stream: IntMap::with_seed(seed),
             blocked_push_meta: IntMap::with_seed(seed),
@@ -483,10 +479,9 @@ impl ExtConnState {
             push: ExtConnPush::alloc_boxed(seed),
         }
     }
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self::with_seed(seed))
+        crate::alloc_boxed_cold(|| Self::with_seed(seed))
     }
     #[inline]
     pub(crate) fn wt_has_state(&self, id: u64, mask: u8) -> bool {

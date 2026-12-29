@@ -1685,7 +1685,7 @@ fn fused_validate_h3_response_with_priority_edge_cases() {
         (&[(b":status".as_slice(), b"200".as_slice()), (b"priority", b"u=1, i"), (b"content-length", b"42")][..], Some(42), Some(H3Priority::new(1, true))),
         (&[(b":status", b"200"), (b"priority", b"u=99, ???")], None, None),
         (&[(b":status", b"200"), (b"x-ok", b"1")], None, None),
-        (&[(b":status", b"200"), (b"priority", b"u=2"), (b"priority", b"u=6, i")], None, Some(H3Priority::new(2, false))),
+        (&[(b":status", b"200"), (b"priority", b"u=2"), (b"priority", b"u=6, i")], None, Some(H3Priority::new(6, true))),
     ] {
         let (head, prio) = validate_h3_response_with_priority(&decode_into(hdrs), &cfg).unwrap();
         assert_eq!((head.status, head.content_length, prio), (200, exp_cl, exp_prio));

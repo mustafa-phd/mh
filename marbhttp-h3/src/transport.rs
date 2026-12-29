@@ -579,10 +579,9 @@ struct ExtTransportWt {
     aborted_wt_bidi: IntSet,
 }
 impl ExtTransportWt {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self {
+        crate::alloc_boxed_cold(|| Self {
             pending_wt_bidi: IntMap::with_seed(seed),
             wt_buffered_streams: IntMap::with_seed(seed),
             wt_buffered_by_session: IntMap::with_seed(seed),
@@ -606,10 +605,9 @@ struct ExtTransportStreams {
     wt: Box<ExtTransportWt>,
 }
 impl ExtTransportStreams {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self {
+        crate::alloc_boxed_cold(|| Self {
             unknown_uni_streams: IntSet::with_seed(seed),
             pending_uni: IntMap::with_seed(seed),
             push_bufs: IntMap::with_seed(seed),
@@ -661,10 +659,9 @@ impl core::ops::DerefMut for ExtTransportState {
     }
 }
 impl ExtTransportState {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self {
+        crate::alloc_boxed_cold(|| Self {
             control_buf: CursorBuf::default(),
             pending_control_out: CursorBuf::default(),
             qpack_enc_buf: CursorBuf::default(),
@@ -2926,7 +2923,7 @@ impl H3TransportDriver {
         }
         self.commit_out_stream::<IS_PUSH>(sid, push_id, st);
     }
-    #[inline(always)]
+    #[inline]
     fn try_send_headers_cached_fast<const MERGE_PRIO: bool, T: QuicTransport>(&mut self, transport: &mut T, sid: u64, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Option<Result<usize, H3Error>> {
         if !fin || self.conn.has_ext() || self.local_qpack_encoder_stream_id != NO_ID || !self.bidi_out_empty() {
             return None;

@@ -34,7 +34,7 @@ use crate::{
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use marbhttp_header_secure::{
     binary_http::{as_dyn_sink, expected_response_body_len, is_valid_strict_header_value, is_valid_strict_pchar, IntSet, OutboundHeaderValidator, OutboundMode},
-    is_forbidden_trailer_name, ByteSink, KnownHeader, SecureConfig, SecureError, SliceSink,
+    is_forbidden_trailer_name, ByteSink, SecureConfig, SecureError, SliceSink,
 };
 /// Endpoint role of an [`H3Connection`] (RFC 9114 §3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -509,11 +509,6 @@ pub(crate) fn push_decoder_inst_bounded(inst: QpackDecoderInstruction, out: &mut
 
 type OutboundHdrOk = (usize, Option<u64>, bool, Option<H3Priority>);
 type OutboundHdrResult = Result<OutboundHdrOk, H3Error>;
-
-#[inline(always)]
-pub(crate) fn should_skip_header_map_entry(skip_host: bool, skip_protocol: bool, name: &[u8], known: Option<KnownHeader>) -> bool {
-    (skip_host && known == Some(KnownHeader::Host)) || (skip_protocol && known.is_none() && name.eq_ignore_ascii_case(b":protocol"))
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct OutboundChecked<'a> {
@@ -2826,7 +2821,7 @@ impl H3Connection {
         }
         Ok(None)
     }
-    #[inline(always)]
+    #[inline]
     fn encode_headers_fused(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, (is_trailers, body_len, fin, track_prio): (bool, usize, bool, bool), out: &mut dyn ByteSink,
         mut encoder_stream_out: Option<&mut dyn ByteSink>,
@@ -2897,12 +2892,7 @@ impl H3Connection {
             if sens_mask == 0 {
                 enc.encode_framed_headers(stream_id, headers, out, encoder_stream_out)
             } else {
-                let mut modes = [(&[][..], &[][..], IndexingMode::Indexed); crate::qpack_enc::ENC_SEC_HDR_MAX];
-                let n = headers.len().min(modes.len());
-                for i in 0..n {
-                    modes[i] = (headers[i].0, headers[i].1, if ((sens_mask >> i) & 1) != 0 { IndexingMode::NeverIndexed } else { IndexingMode::Indexed });
-                }
-                enc.encode_framed_headers_with_modes(stream_id, &modes[..n], out, encoder_stream_out)
+                enc.encode_framed_headers_with_sens_mask(stream_id, headers, sens_mask, out, encoder_stream_out)
             }
         })?;
         self.inc_stat_1(0);
@@ -2944,12 +2934,10 @@ impl H3Connection {
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
         let track_prio = self.config.role == H3Role::Server && (stream_id & 0x03) == 0;
         let (is_client_req, _, _) = self.prepare_outbound_ctx(stream_id, false, track_prio)?;
-        let (mut lower_arena, mut lower_patch, mut modes) = (Vec::new(), Vec::new(), Vec::with_capacity(prefix.len().saturating_add(headers.len())));
         let checked = self.check_outbound_headers_stream(stream_id, (false, is_client_req, self.peer_settings.enable_connect_protocol, self.peer_enable_webtransport(), track_prio), |emit| {
-            crate::qpack_enc::collect_header_map_modes(prefix, headers, (skip_host, skip_protocol), (&mut lower_arena, &mut lower_patch, &mut modes), emit);
+            crate::qpack_enc::for_each_header_map_entry(prefix, headers, (skip_host, skip_protocol), |name, value, _| emit(name, value));
         })?;
-        crate::qpack_enc::patch_lowered_modes(&lower_arena, lower_patch, &mut modes);
-        self.finish_outbound_headers(stream_id, checked, (false, body_len, fin), |enc| enc.encode_framed_headers_with_modes(stream_id, &modes, out, encoder_stream_out))
+        self.finish_outbound_headers(stream_id, checked, (false, body_len, fin), |enc| enc.encode_header_map_heap_cold((Some(stream_id), true), prefix, headers, (skip_host, skip_protocol), out, encoder_stream_out))
     }
     #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
     #[inline(always)]
@@ -2970,33 +2958,8 @@ impl H3Connection {
         encoder_stream_out: Option<&mut dyn ByteSink>,
     ) -> OutboundHdrResult {
         bail_if!(self.config.role != H3Role::Client, H3Error::FrameUnexpected);
-        let method = head.method();
-        let is_connect = method == b"CONNECT";
-        let protocol = if is_connect { head.headers().get(b":protocol") } else { None };
-        let mut prefix = [(&[][..], &[][..]); 5];
-        let mut plen = 0usize;
-        prefix[plen] = (b":method", method);
-        plen += 1;
-        if is_connect && protocol.is_none() {
-            if let Some(a) = authority.or_else(|| head.headers().get(b"host")).or_else(|| (!head.target().is_empty()).then_some(head.target())) {
-                prefix[plen] = (b":authority", a);
-                plen += 1;
-            }
-        } else {
-            prefix[plen] = (b":scheme", scheme);
-            plen += 1;
-            if let Some(a) = authority.or_else(|| head.headers().get(b"host")) {
-                prefix[plen] = (b":authority", a);
-                plen += 1;
-            }
-            prefix[plen] = (b":path", head.target());
-            plen += 1;
-            if let Some(proto) = protocol {
-                prefix[plen] = (b":protocol", proto);
-                plen += 1;
-            }
-        }
-        self.encode_header_map_checked(stream_id, &prefix[..plen], head.headers(), (authority.is_some(), protocol.is_some(), body_len, fin), out, encoder_stream_out)
+        let pfx = marbhttp_header_secure::binary_http::build_request_head_prefix(head, scheme, authority, true);
+        self.encode_header_map_checked(stream_id, pfx.as_slice(), head.headers(), (pfx.skip_host, pfx.skip_protocol, body_len, fin), out, encoder_stream_out)
     }
     #[doc = "Encodes a server response `HEADERS` frame from a [`marbhttp_header_secure::ResponseHead`] into any [`ByteSink`] (server role only)."]
     #[inline(always)]
@@ -3014,9 +2977,8 @@ impl H3Connection {
         &mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, body_len: usize, fin: bool, out: &mut dyn ByteSink, encoder_stream_out: Option<&mut dyn ByteSink>,
     ) -> OutboundHdrResult {
         bail_if!(self.config.role != H3Role::Server, H3Error::FrameUnexpected);
-        let st = head.status();
-        let status_bytes = [b'0' + ((st / 100) as u8), b'0' + (((st / 10) % 10) as u8), b'0' + ((st % 10) as u8)];
-        let prefix = [(b":status".as_slice(), status_bytes.as_slice())];
+        let status_bytes = marbhttp_header_secure::binary_http::format_status_bytes(head.status());
+        let prefix = marbhttp_header_secure::binary_http::response_head_prefix(&status_bytes);
         self.encode_header_map_checked(stream_id, &prefix, head.headers(), (false, false, body_len, fin), out, encoder_stream_out)
     }
     #[doc = "Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`]."]
@@ -3365,7 +3327,7 @@ impl H3Connection {
         };
         Ok((ev, consumed))
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn try_feed_request_headers_data_fin<'a, F: FnMut(H3Event<'a>, &Self)>(&mut self, stream_id: u64, data: &'a [u8], on_event: &mut F) -> bool {
         if self.lifecycle.is_one_rtt_open()
             && (stream_id & 0xc000_0000_0000_0003) == 0
